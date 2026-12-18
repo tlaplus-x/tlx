@@ -315,6 +315,12 @@ impl Drop for HoldMark {
     }
 }
 
+/// States of `SPLIT_PROBE` on the current thread:
+/// `0` = inactive, `1` = inside `try_split_eval`, `2` = refused external I/O.
+const SPLIT_PROBE_INACTIVE: u8 = 0;
+const SPLIT_PROBE_ACTIVE: u8 = 1;
+const SPLIT_PROBE_ABORTED: u8 = 2;
+
 thread_local! {
     /// Per-thread registers, keyed by interpreter uid (not address: a later
     /// interpreter at the address of a dropped one must not see its
@@ -330,7 +336,14 @@ thread_local! {
     /// `Interp::hold_output`), and the lines held.
     static HOLDING: Cell<bool> = const { Cell::new(false) };
     static HELD: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Whether this thread is inside a speculative action-splitting probe
+    /// (`try_split_eval`) that must refuse irreversible external I/O.
+    static SPLIT_PROBE: Cell<u8> = const { Cell::new(SPLIT_PROBE_INACTIVE) };
 }
+
+pub(crate) use run::{
+    charge_eval_fuel, eval_fuel_active, eval_fuel_exhausted, eval_fuel_remaining, is_dry_eval, split_probe_aborted, tick_eval_fuel,
+};
 
 impl Interp {
     pub fn new(mut prog: Program, cfg: Config) -> EResult<Arc<Interp>> {

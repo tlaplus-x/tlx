@@ -40,6 +40,14 @@ fn fits_parts<'v>(n: usize, mut vs: impl Iterator<Item = &'v Value>) -> bool {
         || n <= MAX_FIT_SCALARS && vs.all(|v| matches!(v, Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::ModelValue(_)))
 }
 
+/// Run a compile-time `tlx_value` constant-inspection query under
+/// [`tlx_eval::Interp::CONST_FOLD_EVAL_FUEL`] so lazy sets with huge domains or
+/// expensive predicates cannot stall compilation.
+#[inline]
+pub(super) fn with_const_fuel<R>(f: impl FnOnce() -> R) -> R {
+    tlx_value::fuel::with_fuel(tlx_eval::Interp::CONST_FOLD_EVAL_FUEL, f)
+}
+
 impl Lowerer<'_> {
     /// Encode a constant into shape `sid` at compile time (preserving witness).
     pub(super) fn const_words(&self, v: &Value, sid: ShapeId) -> Option<Expr> {
@@ -49,7 +57,8 @@ impl Lowerer<'_> {
             return None;
         }
         let mut out = vec![0u64; t.words(sid) as usize];
-        tlx_layout::layout::encode(shape, &v.normalize().ok()?, &mut out).ok()?;
+        let norm = with_const_fuel(|| v.normalize()).ok()?;
+        tlx_layout::layout::encode(shape, &norm, &mut out).ok()?;
         Some(Expr::new(Ty::Enc(sid), ExprKind::ConstWords(out.into())))
     }
 
@@ -62,7 +71,8 @@ impl Lowerer<'_> {
             return None;
         }
         let mut out = vec![0u64; t.words(sid) as usize];
-        tlx_layout::layout::encode_semantic(shape, &v.normalize().ok()?, &mut out).ok()?;
+        let norm = with_const_fuel(|| v.normalize()).ok()?;
+        tlx_layout::layout::encode_semantic(shape, &norm, &mut out).ok()?;
         Some(Expr::new(Ty::Enc(sid), ExprKind::ConstWords(out.into())))
     }
 
@@ -76,7 +86,7 @@ impl Lowerer<'_> {
         if !const_fits_shape_preflight(v, shape) {
             return None;
         }
-        let norm = if v.is_normal() { Cow::Borrowed(v) } else { Cow::Owned(v.normalize().ok()?) };
+        let norm = if v.is_normal() { Cow::Borrowed(v) } else { Cow::Owned(with_const_fuel(|| v.normalize()).ok()?) };
         let mut out = vec![0u64; t.words(sid) as usize];
         encode_set_words_exact_elems(shape, &norm, &mut out)?;
         Some(Expr::new(Ty::Enc(sid), ExprKind::ConstWords(out.into())))
@@ -117,10 +127,10 @@ impl Lowerer<'_> {
         // `P` on all of S on every enumeration (five of them made lowering
         // twice as slow on LoopInvariance/MCBinarySearch).
         let listed = enumerate_listed(v)?;
-        let normalized = listed.as_ref().ok().map(|es| normalize_enumerated(v, es.clone()));
+        let normalized = listed.as_ref().ok().map(|es| with_const_fuel(|| normalize_enumerated(v, es.clone())));
         let card = match &normalized {
             Some(Ok(ns)) => cardinality_of_normalized(v, ns),
-            _ => cardinality(v),
+            _ => with_const_fuel(|| cardinality(v)),
         };
         if !card.is_ok_and(|n| n <= MAX_CONST_ELEMS as i64) {
             return None;
@@ -134,7 +144,7 @@ impl Lowerer<'_> {
             }
         }
         let elem = self.const_elem_shape(v)?;
-        let n = cardinality(v).unwrap_or(0) as usize;
+        let n = with_const_fuel(|| cardinality(v)).unwrap_or(0) as usize;
         let ssid = self.sid(&Shape::Set { elem: Box::new(elem.clone()), max_card: n.max(1), witness: tlx_layout::SetWitness::Enumerated });
         let c = self.const_set_words_exact_elems(v, ssid)?;
         let esid = self.sid(&elem);
@@ -456,7 +466,7 @@ impl Lowerer<'_> {
     /// an atom universe (preferably one already interned, so that elements
     /// compare/index directly with state values).
     fn const_elem_shape(&self, v: &Value) -> Option<Shape> {
-        let elems = enumerate_normalized(v).ok()?;
+        let elems = with_const_fuel(|| enumerate_normalized(v)).ok()?;
         if elems.is_empty() || elems.len() > MAX_CONST_ELEMS {
             return None;
         }
@@ -624,13 +634,15 @@ fn admit_const_set_bounded_with<'a>(
                 raw_cap = raw_cap.min(cap);
             }
             let mut raw = Vec::new();
-            let done = for_each_enumerated(v, &mut |x| {
-                if *visited >= raw_cap {
-                    return Ok(false);
-                }
-                *visited += 1;
-                raw.push(x);
-                Ok(true)
+            let done = with_const_fuel(|| {
+                for_each_enumerated(v, &mut |x| {
+                    if *visited >= raw_cap {
+                        return Ok(false);
+                    }
+                    *visited += 1;
+                    raw.push(x);
+                    Ok(true)
+                })
             });
             if !matches!(done, Ok(true)) {
                 return None;
@@ -908,7 +920,7 @@ fn normalize_admitted_elem(v: &Value, budget: usize) -> Option<Value> {
         return Some(v.clone());
     }
     value_payload_weight(v, budget)?;
-    v.normalize().ok()
+    tlx_value::fuel::with_fuel(tlx_eval::Interp::CONST_FOLD_EVAL_FUEL, || v.normalize()).ok()
 }
 
 /// Least and greatest of `vals` if they are all integers (and not empty).
@@ -930,13 +942,23 @@ fn enumerate_listed(v: &Value) -> Option<tlx_value::Result<Vec<Value>>> {
     let cap = i64::try_from(MAX_LISTED_ELEMS).unwrap_or(i64::MAX).min(tlx_value::limits::growth_limit());
     let cap = usize::try_from(cap).unwrap_or(usize::MAX);
     let mut out = Vec::new();
-    let r = for_each_enumerated(v, &mut |x| {
-        if out.len() == cap {
-            return Ok(false);
+    let mut fuel_aborted = false;
+    let r = with_const_fuel(|| {
+        let res = for_each_enumerated(v, &mut |x| {
+            if out.len() == cap {
+                return Ok(false);
+            }
+            out.push(x);
+            Ok(true)
+        });
+        if res.is_err() && tlx_value::fuel::is_exhausted() {
+            fuel_aborted = true;
         }
-        out.push(x);
-        Ok(true)
+        res
     });
+    if fuel_aborted {
+        return None;
+    }
     match r {
         Ok(true) => Some(Ok(out)),
         Ok(false) => None,

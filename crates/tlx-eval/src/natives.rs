@@ -74,6 +74,10 @@ pub fn is_injective(f: &Value) -> EResult<Value> {
             ))
         }
     };
+    if crate::interp::eval_fuel_active() {
+        let n = values.len() as u64;
+        crate::interp::charge_eval_fuel(n.saturating_mul(n.saturating_sub(1)) / 2)?;
+    }
     for (i, x) in values.iter().enumerate() {
         for y in &values[i + 1..] {
             if tlx_value::order::eq_tlc(x, y)? {
@@ -95,6 +99,10 @@ pub fn all_sub_seqs(s: &Value) -> EResult<Value> {
     if elems.len() >= 31 {
         // TLC allocates an int-sized array of 2^n subsequences and fails too.
         return Err(EvalError::new(format!("AllSubSeqs cannot enumerate 2^{} subsequences", elems.len())));
+    }
+    if crate::interp::eval_fuel_active() {
+        let count = 1u64.checked_shl(elems.len() as u32).unwrap_or(u64::MAX);
+        crate::interp::charge_eval_fuel(count.saturating_mul((elems.len() as u64).max(1)))?;
     }
     let mut out = Vec::with_capacity(1usize << elems.len());
     for mask in 0u32..(1u32 << elems.len()) {

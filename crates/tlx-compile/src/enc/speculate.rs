@@ -769,9 +769,11 @@ fn result(w: &Watch, hints: &Hints, bounds: &[(usize, Shape)], states: usize, se
 /// all messages of a protocol, `msgs \in SUBSET Message`).
 fn type_bounds(base: &InterpModel) -> Vec<(usize, Shape)> {
     let mut out = Vec::new();
-    for e in base.invariant_exprs() {
-        collect_bounds(base, e, 0, &mut out);
-    }
+    base.ip.with_eval_fuel(tlx_eval::Interp::PROBE_PASS_FUEL, || {
+        for e in base.invariant_exprs() {
+            collect_bounds(base, e, 0, &mut out);
+        }
+    });
     out
 }
 
@@ -798,15 +800,19 @@ fn collect_bounds(base: &InterpModel, e: &hir::Expr, depth: usize, out: &mut Vec
             if !const_set_expr(base, &args[1], 0) {
                 return;
             }
-            let Ok(set) = ip.eval(&args[1], &tlx_eval::env::Env::default(), &tlx_eval::eval::Ctx::NONE) else { return };
-            let elem = set_elem_bound(&set);
-            let b = match op {
-                B::In => elem,
-                _ if elem == Shape::Dyn => elem,
-                _ => {
-                    let max_card = tlx_value::ops::cardinality(&set).ok().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
-                    tlx_layout::shape::set_shape(elem, max_card)
-                }
+            let Some(b) = ip.with_eval_fuel(tlx_eval::Interp::CONST_FOLD_EVAL_FUEL, || {
+                let set = ip.eval_pure_bounded(&args[1], &tlx_eval::env::Env::default(), tlx_eval::Interp::CONST_FOLD_EVAL_FUEL).ok()?;
+                let elem = set_elem_bound(&set);
+                Some(match op {
+                    B::In => elem,
+                    _ if elem == Shape::Dyn => elem,
+                    _ => {
+                        let max_card = tlx_value::ops::cardinality(&set).ok().and_then(|n| usize::try_from(n).ok()).unwrap_or(usize::MAX);
+                        tlx_layout::shape::set_shape(elem, max_card)
+                    }
+                })
+            }) else {
+                return;
             };
             if b != Shape::Dyn {
                 out.push((v.idx(), b));

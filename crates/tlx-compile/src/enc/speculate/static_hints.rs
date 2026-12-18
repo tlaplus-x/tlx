@@ -17,29 +17,31 @@ use super::model_strings;
 /// literals), integer ranges (cfg integers, constant intervals/sets) and the
 /// closed values state variables are unioned with (`union_seeds`).
 pub fn hints(base: &InterpModel) -> Hints {
-    let cfg = base.ip.cfg_values();
-    let mut atoms: Vec<Value> = cfg.iter().flat_map(atoms_of).collect();
-    let mut strs = HashSet::new();
-    for f in base.ip.prog.files.iter().filter(|f| !f.path.starts_with("<stdlib>")) {
-        for t in &f.token_texts().1 {
-            if strs.insert(t.clone()) {
-                atoms.push(Value::str(t));
+    base.ip.with_eval_fuel(tlx_eval::Interp::PROBE_PASS_FUEL, || {
+        let cfg = base.ip.cfg_values();
+        let mut atoms: Vec<Value> = cfg.iter().flat_map(atoms_of).collect();
+        let mut strs = HashSet::new();
+        for f in base.ip.prog.files.iter().filter(|f| !f.path.starts_with("<stdlib>")) {
+            for t in &f.token_texts().1 {
+                if strs.insert(t.clone()) {
+                    atoms.push(Value::str(t));
+                }
             }
         }
-    }
-    let mut int_ranges: Vec<(i64, i64)> =
-        cfg.iter().filter_map(|v| if let Value::Int(i) = v { Some((0.min(*i), 0.max(*i))) } else { None }).collect();
-    for v in reachable_const_values(base).iter().chain(cfg.iter()) {
-        match v {
-            Value::Interval(lo, hi) if lo <= hi && hi - lo < 1 << 20 => int_ranges.push((*lo, *hi)),
-            Value::Set(es) if !es.is_empty() && es.iter().all(|e| matches!(e, Value::Int(_))) => {
-                let ints = es.iter().filter_map(|e| if let Value::Int(i) = e { Some(*i) } else { None });
-                int_ranges.push(ints.fold((i64::MAX, i64::MIN), |(a, b), i| (a.min(i), b.max(i))));
+        let mut int_ranges: Vec<(i64, i64)> =
+            cfg.iter().filter_map(|v| if let Value::Int(i) = v { Some((0.min(*i), 0.max(*i))) } else { None }).collect();
+        for v in reachable_const_values(base).iter().chain(cfg.iter()) {
+            match v {
+                Value::Interval(lo, hi) if lo <= hi && hi - lo < 1 << 20 => int_ranges.push((*lo, *hi)),
+                Value::Set(es) if !es.is_empty() && es.iter().all(|e| matches!(e, Value::Int(_))) => {
+                    let ints = es.iter().filter_map(|e| if let Value::Int(i) = e { Some(*i) } else { None });
+                    int_ranges.push(ints.fold((i64::MAX, i64::MIN), |(a, b), i| (a.min(i), b.max(i))));
+                }
+                _ => {}
             }
-            _ => {}
         }
-    }
-    Hints { atoms, int_ranges, seed: union_seeds(base) }
+        Hints { atoms, int_ranges, seed: union_seeds(base) }
+    })
 }
 
 /// The values each state variable is statically assigned or unioned with:
@@ -73,7 +75,7 @@ fn bind_closed_args(base: &InterpModel, strings: &StringMakers<'_>, params: &[hi
     let mut bindings = Vec::new();
     for (&param, arg) in params.iter().zip(args) {
         if seed_term(base, strings, arg, env, 0) {
-            if let Ok(v) = ip.eval(arg, env, &tlx_eval::eval::Ctx::NONE) {
+            if let Ok(v) = ip.eval_pure_bounded(arg, env, tlx_eval::Interp::CONST_FOLD_EVAL_FUEL) {
                 if concrete(&v, 0) {
                     bindings.push((param, Binding::Val(v)));
                 }
@@ -130,7 +132,7 @@ fn exists_envs(base: &InterpModel, strings: &StringMakers<'_>, bounds: &[hir::Bo
                 next.push(cur);
                 continue;
             }
-            let Ok(Value::Set(es)) = base.ip.eval(&b.set, &cur, &tlx_eval::eval::Ctx::NONE) else {
+            let Ok(Value::Set(es)) = base.ip.eval_pure_bounded(&b.set, &cur, tlx_eval::Interp::CONST_FOLD_EVAL_FUEL) else {
                 next.push(cur);
                 continue;
             };
@@ -274,7 +276,7 @@ fn collect_rhs_seeds(
         H::Let { body, .. } => collect_rhs_seeds(base, strings, body, var, env, active, depth + 1, budget, seeds),
         _ => {
             if seed_term(base, strings, rhs, env, 0) {
-                let Ok(v) = ip.eval(rhs, env, &tlx_eval::eval::Ctx::NONE) else { return };
+                let Ok(v) = ip.eval_pure_bounded(rhs, env, tlx_eval::Interp::CONST_FOLD_EVAL_FUEL) else { return };
                 let Value::Set(es) = &v else { return };
                 if es.is_empty() || es.len() > 64 || !es.iter().all(|e| concrete(e, 0)) {
                     return;
@@ -441,7 +443,7 @@ fn reachable_const_values(base: &InterpModel) -> Vec<Value> {
         .filter(|d| !strings.applied(*d))
         .filter_map(|d| {
             let call = hir::Expr::new(H::Apply { op: OpRef::Def(d), args: Vec::new() }, ip.prog.defs[d.idx()].span);
-            ip.eval(&call, &tlx_eval::env::Env::default(), &tlx_eval::eval::Ctx::NONE).ok()
+            ip.eval_pure_bounded(&call, &tlx_eval::env::Env::default(), tlx_eval::Interp::CONST_FOLD_EVAL_FUEL).ok()
         })
         .collect()
 }

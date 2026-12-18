@@ -27,8 +27,12 @@ impl Interp {
         let Some(first) = elems.next() else {
             return Ok(true);
         };
+        let budgeted = crate::interp::eval_fuel_active();
         let mut env2 = env.bind_val(l, first);
         loop {
+            if budgeted {
+                crate::interp::tick_eval_fuel()?;
+            }
             if !f(&env2)? {
                 return Ok(false);
             }
@@ -48,9 +52,16 @@ impl Interp {
     /// `EvalError` or enumeration `ValueError`.
     #[inline]
     pub(crate) fn for_each_rebound_stream(l: LocalId, v: &Value, env: &Env, mut f: impl FnMut(&Env) -> EResult<bool>) -> EResult<bool> {
+        let budgeted = crate::interp::eval_fuel_active();
         let mut env2: Option<Env> = None;
         let mut err = None;
         let done = ops::for_each_enumerated(v, &mut |x| {
+            if budgeted {
+                if let Err(e) = crate::interp::tick_eval_fuel() {
+                    err = Some(e);
+                    return Ok(false);
+                }
+            }
             let cur = match &mut env2 {
                 Some(e) => {
                     if let Err(x) = e.rebind_head(x) {
@@ -100,10 +111,30 @@ impl Interp {
         if any_empty {
             return Ok(true);
         }
-        if has_stream {
-            return self.for_each_stream_slot(&slots, env, f);
+        self.for_each_binding_slots(&slots, has_stream, env, f)
+    }
+
+    /// Enumerate the product of pre-evaluated binding `slots` (first slot
+    /// fastest, matching TLC's `ContextEnumerator`). Shared between
+    /// `for_each_binding` and `collect_split_bindings` so split bounds evaluate
+    /// each domain expression exactly once.
+    pub(crate) fn for_each_binding_slots(
+        self: &Arc<Self>,
+        slots: &[(&BoundVars, Option<LocalId>, BoundElems)],
+        has_stream: bool,
+        env: &Env,
+        f: &mut dyn FnMut(&Env) -> EResult<bool>,
+    ) -> EResult<bool> {
+        if let [(_, Some(l), elems)] = slots {
+            return match elems {
+                BoundElems::Elems(e) => Self::for_each_rebound_elems(*l, e.clone(), env, f),
+                BoundElems::Stream(v) => Self::for_each_rebound_stream(*l, v, env, f),
+            };
         }
-        if let [(_, Some(l0), BoundElems::Elems(e0)), (_, Some(l1), BoundElems::Elems(e1))] = slots.as_slice() {
+        if has_stream {
+            return self.for_each_stream_slot(slots, env, f);
+        }
+        if let [(_, Some(l0), BoundElems::Elems(e0)), (_, Some(l1), BoundElems::Elems(e1))] = slots {
             return for_each_pair(*l0, e0, *l1, e1, env, f);
         }
         // Three or four single-variable slots: one flat frame, whose advancing
@@ -111,15 +142,19 @@ impl Interp {
         if (3..=Env::FLAT_SLOTS).contains(&slots.len()) && slots.iter().all(|s| s.1.is_some()) {
             let mut locals = Vec::with_capacity(slots.len());
             let mut elems = Vec::with_capacity(slots.len());
-            for (_, l, e) in &slots {
+            for (_, l, e) in slots {
                 let BoundElems::Elems(e) = e else { unreachable!() };
                 locals.push(l.expect("a single-variable slot"));
                 elems.push(e);
             }
             return for_each_flat_pos(&locals, &elems, env, &mut |env2, _| f(env2));
         }
+        let budgeted = crate::interp::eval_fuel_active();
         let mut idx = vec![0usize; slots.len()];
         loop {
+            if budgeted {
+                crate::interp::tick_eval_fuel()?;
+            }
             let mut env2 = env.clone();
             for (k, (vars, l, elems)) in slots.iter().enumerate() {
                 let BoundElems::Elems(e) = elems else { unreachable!() };
@@ -238,6 +273,7 @@ impl Interp {
         f: &mut dyn FnMut(&Env) -> EResult<bool>,
     ) -> EResult<bool> {
         let Some(((vars, local, elems), rest)) = slots.split_last() else {
+            crate::interp::tick_eval_fuel()?;
             return f(env);
         };
         let mut step = |x: Value| -> EResult<bool> {
@@ -282,9 +318,13 @@ impl Interp {
 fn for_each_flat_pos(locals: &[LocalId], elems: &[&Elems], env: &Env, f: &mut dyn FnMut(&Env, &[usize]) -> EResult<bool>) -> EResult<bool> {
     let n = locals.len();
     debug_assert!((2..=Env::FLAT_SLOTS).contains(&n) && locals.len() == elems.len());
+    let budgeted = crate::interp::eval_fuel_active();
     let mut idx = vec![0usize; n];
     let mut env2 = env.bind_all((0..n).map(|k| (locals[k], Binding::Val(elems[k].get(0)))));
     loop {
+        if budgeted {
+            crate::interp::tick_eval_fuel()?;
+        }
         if !f(&env2, &idx)? {
             return Ok(false);
         }
@@ -316,6 +356,7 @@ fn for_each_flat_pos(locals: &[LocalId], elems: &[&Elems], env: &Env, f: &mut dy
 /// bindings in place via `rebind_head` (first variable `l0` varies fastest,
 /// matching TLC's `ContextEnumerator`).
 fn for_each_pair(l0: LocalId, e0: &Elems, l1: LocalId, e1: &Elems, env: &Env, f: &mut dyn FnMut(&Env) -> EResult<bool>) -> EResult<bool> {
+    let budgeted = crate::interp::eval_fuel_active();
     let mut env1 = env.bind_val(l1, e1.get(0));
     let mut i1 = 0;
     loop {
@@ -323,6 +364,9 @@ fn for_each_pair(l0: LocalId, e0: &Elems, l1: LocalId, e1: &Elems, env: &Env, f:
             let mut env2 = env1.bind_val(l0, e0.get(0));
             let mut i0 = 0;
             loop {
+                if budgeted {
+                    crate::interp::tick_eval_fuel()?;
+                }
                 if !f(&env2)? {
                     return Ok(false);
                 }

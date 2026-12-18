@@ -546,7 +546,9 @@ impl Interp {
         let mut out = Vec::new();
         match within {
             Some(at) => out.push(Action { name: "Action".into(), expr: next.clone(), env: Env::default(), def: None, at: Some(at) }),
-            None => self.split(next, &Env::default(), "Action".into(), None, &mut out),
+            None => self.with_eval_fuel(Interp::SPLIT_PASS_FUEL, || {
+                self.split(next, &Env::default(), "Action".into(), None, &mut out);
+            }),
         }
         out
     }
@@ -587,7 +589,7 @@ impl Interp {
                 // Use the quantifier's own domain-enumeration rules (including
                 // `-maxSetSize` materialization errors) rather than a bare
                 // cardinality: dropping the binder must not hide a domain error.
-                match self.bound_elems(&b.set, env, &Ctx::NONE).ok()? {
+                match self.with_eval_fuel(Interp::SPLIT_EVAL_FUEL, || self.bound_elems(&b.set, env, &Ctx::NONE)).ok()? {
                     BoundElems::Elems(mut elems) => {
                         elems.next()?;
                     }
@@ -673,7 +675,9 @@ impl Interp {
         let DefKind::Op(body) = &def.kind else {
             return None;
         };
-        let env2 = self.bind_params(&def.params, args, env, &Ctx::NONE, self.def_env(d, env), false, false, false).ok()?;
+        let env2 = self.try_split_eval(Interp::SPLIT_EVAL_FUEL, || {
+            self.bind_params(&def.params, args, env, &Ctx::NONE, self.def_env(d, env), false, false, false).ok()
+        })?;
         Some((def.name.clone(), body, env2))
     }
 

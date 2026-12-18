@@ -1000,16 +1000,20 @@ impl Builder<'_> {
 /// with constant arguments; see `Interp::split_actions`), also through
 /// one-conjunct conjunctions.
 fn leaves(ip: &Arc<Interp>, e: &Expr, env: &Env, out: &mut Vec<(Expr, Env)>) {
+    ip.without_effects(|| ip.with_eval_fuel(Interp::SPLIT_PASS_FUEL, || leaves_inner(ip, e, env, out)));
+}
+
+fn leaves_inner(ip: &Arc<Interp>, e: &Expr, env: &Env, out: &mut Vec<(Expr, Env)>) {
     match &*e.kind {
-        ExprKind::Or(es) => es.iter().for_each(|c| leaves(ip, c, env, out)),
-        ExprKind::And(es) if es.len() == 1 => leaves(ip, &es[0], env, out),
-        ExprKind::Let { body, .. } => leaves(ip, body, env, out),
+        ExprKind::Or(es) => es.iter().for_each(|c| leaves_inner(ip, c, env, out)),
+        ExprKind::And(es) if es.len() == 1 => leaves_inner(ip, &es[0], env, out),
+        ExprKind::Let { body, .. } => leaves_inner(ip, body, env, out),
         ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => match ip.collect_split_bindings(bounds, env) {
-            Some(envs) => envs.iter().for_each(|env2| leaves(ip, body, env2, out)),
+            Some(envs) => envs.iter().for_each(|env2| leaves_inner(ip, body, env2, out)),
             None => out.push((e.clone(), env.clone())),
         },
         ExprKind::Apply { op: OpRef::Def(d), args } => match ip.expand_for_split(*d, args, env) {
-            Some((_, body, env2)) => leaves(ip, body, &env2, out),
+            Some((_, body, env2)) => leaves_inner(ip, body, &env2, out),
             None => out.push((e.clone(), env.clone())),
         },
         _ => out.push((e.clone(), env.clone())),

@@ -47,6 +47,10 @@ path = "tests/liveness_const_operand.rs"
 name = "lazy_fcn_application"
 path = "tests/lazy_fcn_application.rs"
 
+[[test]]
+name = "action_split_fuel"
+path = "tests/action_split_fuel.rs"
+
 [dependencies]
 tlx-base.workspace = true
 tlx-front.workspace = true

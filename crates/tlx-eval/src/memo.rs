@@ -737,7 +737,7 @@ impl Interp {
                     None if n <= MEMO_INLINE => inline[i] = Some(v),
                     None => heap.push(v),
                 },
-                Err(err) if defer_errors && !crate::depth::is_depth_error(&err) => {
+                Err(err) if defer_errors && !err.is_non_cacheable_abort() => {
                     let b = self.bind_deferred_err(&args[i], env, cx, err);
                     push_deferred(&mut deferred, &mut inline, &mut heap, i, b);
                 }
@@ -1134,5 +1134,26 @@ PrimedSum == x + y
             h.finish()
         };
         assert_ne!(hash_of(&enumerated), hash_of(&interval), "FcnDom must participate in hash_repr");
+    }
+
+    #[test]
+    fn large_interval_args_still_memoize_in_unlimited_eval() {
+        let (_guard, _reset) = cache_mem_test();
+        let (_dir, ip) = load_spec(
+            r#"EXTENDS Integers, FiniteSets
+RECURSIVE Fib(_, _)
+Fib(i, S) == IF i <= 1 THEN Cardinality(S) ELSE Fib(i - 1, 1..65537) + Fib(i - 2, 1..65537)
+A == Fib(16, 1..65537)
+"#,
+        );
+        let fib = def_id(&ip, "Fib");
+        let a_def = def_id(&ip, "A");
+        let val = apply_ints(&ip, a_def, &[], &Ctx::NONE);
+        assert_eq!(val, Value::Int(1597 * 65537));
+        let (lookups, hits) = stats_of(ip.uid, fib);
+        assert!(lookups > 0 && hits > 0, "large compact interval keys must remain memoizable, got lookups={lookups}, hits={hits}");
+        assert_eq!((lookups, hits), (31, 14));
+        // The separate cheap-argument check still rejects large intervals.
+        assert!(!is_cheap_value(&Value::Interval(1, 65_537)));
     }
 }

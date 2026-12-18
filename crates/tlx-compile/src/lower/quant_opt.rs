@@ -734,8 +734,8 @@ impl Lowerer<'_> {
             return typed::shapes_comparable(&Shape::Int { lo: 0, hi: 0 }, small_elem);
         }
         if big.max_card <= MAX_CONST_CHECK_CARD as usize {
-            if let Ok(elems) = tlx_value::ops::enumerate(v) {
-                return elems.iter().all(|e| e.normalize().is_ok_and(|n| typed::comparable(small_elem, &n)));
+            if let Ok(elems) = consts::with_const_fuel(|| tlx_value::ops::enumerate(v)) {
+                return elems.iter().all(|e| consts::with_const_fuel(|| e.normalize()).is_ok_and(|n| typed::comparable(small_elem, &n)));
             }
         }
         false
@@ -829,7 +829,8 @@ impl Lowerer<'_> {
                 if card > MAX_CONST_CHECK_CARD {
                     return false;
                 }
-                tlx_value::ops::enumerate(&v).is_ok_and(|es| es.iter().all(|e| matches!(e, Value::Tuple(ts) if ts.len() == ls.len())))
+                consts::with_const_fuel(|| tlx_value::ops::enumerate(&v))
+                    .is_ok_and(|es| es.iter().all(|e| matches!(e, Value::Tuple(ts) if ts.len() == ls.len())))
             }
         }
     }
@@ -838,7 +839,7 @@ impl Lowerer<'_> {
     /// without runtime error, returning `(cardinality, optional_elem_shape,
     /// in_tlc_order)`.
     fn check_const_infallible_set(&self, v: &Value) -> Option<(i64, Option<Shape>, bool)> {
-        if !v.is_set() || tlx_value::ops::materialization_error(v).is_some() {
+        if !v.is_set() || consts::with_const_fuel(|| tlx_value::ops::materialization_error(v)).is_some() {
             return None;
         }
         match v {
@@ -859,7 +860,7 @@ impl Lowerer<'_> {
                 Some((card, Some(Shape::Int { lo: *lo, hi: *hi }), true))
             }
             Value::LazySet(ls) => {
-                let card = tlx_value::ops::cardinality(v).ok()?;
+                let card = consts::with_const_fuel(|| tlx_value::ops::cardinality(v)).ok()?;
                 if card > MAX_CONST_CHECK_CARD {
                     // Only accept large lazy sets known to be structurally
                     // infallible (no predicates/maps that can error).
@@ -868,7 +869,7 @@ impl Lowerer<'_> {
                         _ => None,
                     };
                 }
-                let elems = tlx_value::ops::enumerate(v).ok()?;
+                let elems = consts::with_const_fuel(|| tlx_value::ops::enumerate(v)).ok()?;
                 let elem = if elems.is_empty() { None } else { self.fit_shape(&elems) };
                 Some((card, elem, false))
             }

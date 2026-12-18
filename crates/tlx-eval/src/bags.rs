@@ -164,7 +164,8 @@ pub fn bag_diff(b1: &Value, b2: &Value) -> EResult<Value> {
 
 /// `BagUnion(S)`: the sum of the (distinct) bags in S.
 pub fn bag_union(s: &Value) -> EResult<Value> {
-    let bags = ops::enumerate_normalized(s).map_err(|_| wrong_value("BagUnion", "a finite enumerable set", s))?;
+    let bags = ops::enumerate_normalized(s)
+        .map_err(|_| EvalError::active_speculative_abort().unwrap_or_else(|| wrong_value("BagUnion", "a finite enumerable set", s)))?;
     match bags.len() {
         0 => return Ok(Value::empty_fcn()),
         1 => return Ok(bags[0].clone()),
@@ -210,7 +211,9 @@ pub fn bag_to_set(b: &Value) -> EResult<Value> {
 }
 
 pub fn set_to_bag(s: &Value) -> EResult<Value> {
-    let elems = ops::enumerate_normalized(s).map_err(|_| wrong_value("BagToSet", "a function with a finite domain", s))?;
+    let elems = ops::enumerate_normalized(s).map_err(|_| {
+        EvalError::active_speculative_abort().unwrap_or_else(|| wrong_value("BagToSet", "a function with a finite domain", s))
+    })?;
     Ok(Value::fcn_rcd_from_pairs(elems.into_iter().map(|e| (e, Value::Int(1))).collect())?)
 }
 

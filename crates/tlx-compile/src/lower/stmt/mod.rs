@@ -348,11 +348,16 @@ impl Lowerer<'_> {
 
     /// Environments binding each combination of elements of the constant
     /// `\A` domains, first variable varying fastest.
-    fn forall_instances(&self, bounds: &[hir::Bound], env: &LEnv) -> LResult<Vec<LEnv>> {
+    pub(super) fn forall_instances(&self, bounds: &[hir::Bound], env: &LEnv) -> LResult<Vec<LEnv>> {
+        if self.expr_unwind {
+            return unsupported("shadowed expression fallback");
+        }
+        let max_combos = STMT_BUDGET.saturating_sub(self.stmts).min(WORK_BUDGET.saturating_sub(self.total_work));
+        let budget_err = || unsupported(if self.count_branches { "action lowering work budget exceeded" } else { BUDGET_EXCEEDED });
         let mut domains = Vec::new();
         let mut constant = true;
         for b in bounds {
-            match self.const_value(&b.set, env).map(|set| tlx_value::ops::enumerate(&set)) {
+            match self.const_value(&b.set, env).map(|set| consts::with_const_fuel(|| tlx_value::ops::enumerate(&set))) {
                 Some(Ok(xs)) => domains.push((&b.vars, xs)),
                 _ => constant = false,
             }
@@ -362,20 +367,34 @@ impl Lowerer<'_> {
         }
         let mut combos: Vec<LEnv> = vec![env.clone()];
         for (vars, xs) in domains {
-            // The choices of each binder; a tuple binder binds all its
-            // components at once.
-            let binders: Vec<Vec<Vec<(LocalId, Value)>>> = match vars {
-                BoundVars::Tuple(ls) => vec![xs.iter().map(|x| destructure(ls, x)).collect::<LResult<_>>()?],
-                BoundVars::Many(ls) => ls.iter().map(|l| xs.iter().map(|x| vec![(*l, x.clone())]).collect()).collect(),
-            };
-            for choices in binders {
-                let mut next = Vec::with_capacity(choices.len() * combos.len());
-                for choice in &choices {
-                    for base in &combos {
-                        next.push(choice.iter().fold(base.clone(), |e2, (l, v)| e2.bind(*l, LBind::Ir(val_lit(v.clone())))));
+            match vars {
+                BoundVars::Tuple(ls) => {
+                    let Some(next_len) = xs.len().checked_mul(combos.len()).filter(|&n| n <= max_combos) else {
+                        return budget_err();
+                    };
+                    let choices: Vec<Vec<(LocalId, Value)>> = xs.iter().map(|x| destructure(ls, x)).collect::<LResult<_>>()?;
+                    let mut next = Vec::with_capacity(next_len);
+                    for choice in &choices {
+                        for base in &combos {
+                            next.push(choice.iter().fold(base.clone(), |e2, (l, v)| e2.bind(*l, LBind::Ir(val_lit(v.clone())))));
+                        }
+                    }
+                    combos = next;
+                }
+                BoundVars::Many(ls) => {
+                    for l in ls {
+                        let Some(next_len) = xs.len().checked_mul(combos.len()).filter(|&n| n <= max_combos) else {
+                            return budget_err();
+                        };
+                        let mut next = Vec::with_capacity(next_len);
+                        for x in &xs {
+                            for base in &combos {
+                                next.push(base.bind(*l, LBind::Ir(val_lit(x.clone()))));
+                            }
+                        }
+                        combos = next;
                     }
                 }
-                combos = next;
             }
         }
         Ok(combos)
@@ -1066,17 +1085,19 @@ impl Lowerer<'_> {
         let mut empty = false;
         for s in &sets {
             if tlx_value::ops::bound_kind(s) == tlx_value::ops::BoundKind::Stream {
-                match tlx_value::ops::for_each_enumerated(s, &mut |_| Ok(false)) {
+                match consts::with_const_fuel(|| tlx_value::ops::for_each_enumerated(s, &mut |_| Ok(false))) {
                     Ok(true) => empty = true,
                     Ok(false) => {}
                     Err(_) => return false,
                 }
                 continue;
             }
-            if !s.is_set() || tlx_value::ops::materialization_error(s).is_some() {
-                return false;
-            }
-            let Ok(card) = tlx_value::ops::cardinality(s) else {
+            let Some(card) = consts::with_const_fuel(|| {
+                if !s.is_set() || tlx_value::ops::materialization_error(s).is_some() {
+                    return None;
+                }
+                tlx_value::ops::cardinality(s).ok()
+            }) else {
                 return false;
             };
             if card == 0 {
@@ -1090,9 +1111,9 @@ impl Lowerer<'_> {
     /// fail with a non-set / non-enumerable bound error when iterated).
     pub(super) fn bound_is_valid_set(&self, set: &Expr) -> bool {
         match &*set.kind {
-            ExprKind::Const(v) => {
+            ExprKind::Const(v) => consts::with_const_fuel(|| {
                 v.is_set() && tlx_value::ops::materialization_error(v).is_none() && tlx_value::ops::cardinality(v).is_ok()
-            }
+            }),
             ExprKind::IntRange(_, _)
             | ExprKind::ConstElems { .. }
             | ExprKind::Subsets { .. }

@@ -577,7 +577,7 @@ impl Lowerer<'_> {
     fn union_branches(&mut self, t: &Expr, f: &Expr) -> Option<(Expr, Expr)> {
         let shape = |x: &Expr, me: &Self| match (x.ty, &*x.kind) {
             (Ty::Enc(_), _) => me.shape_of(x.ty).cloned(),
-            (Ty::Val, ExprKind::Const(v)) => v.normalize().ok().map(|v| Shape::of(&v)),
+            (Ty::Val, ExprKind::Const(v)) => consts::with_const_fuel(|| v.normalize()).ok().map(|v| Shape::of(&v)),
             _ => None,
         };
         let (st, sf) = (shape(t, self)?, shape(f, self)?);
@@ -1050,7 +1050,13 @@ impl Lowerer<'_> {
         {
             return None;
         }
-        self.ip.builtin_on_values(op, vs, &tlx_eval::eval::Ctx::NONE).ok()
+        self.ip
+            .without_effects(|| {
+                self.ip.with_eval_fuel(tlx_eval::Interp::CONST_FOLD_EVAL_FUEL, || {
+                    self.ip.builtin_on_values(op, vs, &tlx_eval::eval::Ctx::NONE)
+                })
+            })
+            .ok()
     }
 
     /// A bounded semantic table: 0/1 are values; -1 asks the interpreter to
@@ -1234,7 +1240,7 @@ impl Lowerer<'_> {
                 }
                 // A constant outside the shape, comparable with all its
                 // values without a TLC error: never equal.
-                if v.normalize().is_ok_and(|v| comparable(self.typing.shape(sid), &v)) {
+                if consts::with_const_fuel(|| v.normalize()).is_ok_and(|v| comparable(self.typing.shape(sid), &v)) {
                     let (_, bind) = self.share(enc.clone());
                     return let_in(bind, bool_lit(false));
                 }

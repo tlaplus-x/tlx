@@ -965,7 +965,7 @@ fn collect_pinned_handles(
                         offs.clear();
                         if tlx_layout::layout::ref_offsets(shape, 0, offs).is_some() && !offs.is_empty() {
                             enc_buf.resize(typing.words(sid) as usize, 0);
-                            if let Ok(n) = v.normalize() {
+                            if let Ok(n) = tlx_value::fuel::with_fuel(tlx_eval::Interp::CONST_FOLD_EVAL_FUEL, || v.normalize()) {
                                 if typing.node(sid).encode(&n, enc_buf).is_ok() {
                                     for &o in offs.iter() {
                                         if let Some(&h) = enc_buf.get(o) {

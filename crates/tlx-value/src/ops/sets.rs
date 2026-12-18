@@ -51,7 +51,13 @@ pub fn size(s: &Value) -> Result<i64> {
         Value::Set(e) => Ok(e.len() as i64),
         Value::Interval(lo, hi) => Ok(interval_len(*lo, *hi)? as i64),
         Value::LazySet(l) => match &**l {
-            LazySet::Enum(es) => Ok(normalize_vec(es.clone())?.len() as i64),
+            LazySet::Enum(es) => {
+                if crate::fuel::is_active() && es.len() > 1 {
+                    let n = es.len() as u64;
+                    crate::fuel::precheck(n.saturating_mul((64 - n.leading_zeros() as u64).max(1)))?;
+                }
+                Ok(normalize_vec(es.clone())?.len() as i64)
+            }
             LazySet::KSubset(k, base) => super::ksubset::ksubset_size(*k, base),
             LazySet::Subset(base) => {
                 let n = size(base)?;
@@ -281,17 +287,18 @@ impl std::hash::Hash for ExactValue {
 /// (sorted, distinct) form. Only inert entries qualify: comparing them cannot
 /// fail with effects or force a lazy value, so a failed attempt (incomparable
 /// kinds) is discarded without being observable.
-fn normalize_inert_tail(out: &mut Vec<Value>, s_len: usize) -> bool {
+fn normalize_inert_tail(out: &mut Vec<Value>, s_len: usize) -> Result<bool> {
     if out.len() - s_len < 2 || !out[s_len..].iter().all(self_comparison_is_inert) {
-        return false;
+        return Ok(false);
     }
     match normalize_vec(out[s_len..].to_vec()) {
         Ok(norm) => {
             out.truncate(s_len);
             out.extend(norm);
-            true
+            Ok(true)
         }
-        Err(_) => false,
+        Err(e) if crate::fuel::is_exhausted() => Err(e),
+        Err(_) => Ok(false),
     }
 }
 
@@ -321,7 +328,7 @@ fn append_lazy_enum_rhs(s: &Value, ts: &[Value], out: &mut Vec<Value>) -> Result
         if out.len() as i64 >= limit && e_inert {
             let mut tail = out[s_len..].to_vec();
             tail.push(e.clone());
-            if normalize_inert_tail(&mut tail, 0) && (s_len + tail.len()) as i64 <= limit {
+            if normalize_inert_tail(&mut tail, 0)? && (s_len + tail.len()) as i64 <= limit {
                 out.truncate(s_len);
                 out.extend(tail);
                 seen = out[s_len..].iter().cloned().map(ExactValue).collect();
@@ -330,7 +337,7 @@ fn append_lazy_enum_rhs(s: &Value, ts: &[Value], out: &mut Vec<Value>) -> Result
         }
         crate::limits::push(out, e.clone())?;
     }
-    normalize_inert_tail(out, s_len);
+    normalize_inert_tail(out, s_len)?;
     Ok(())
 }
 

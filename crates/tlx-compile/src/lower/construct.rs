@@ -942,7 +942,8 @@ impl Lowerer<'_> {
             let fail = Expr::new(Ty::Enc(sid), ExprKind::Fail("function of another length than the layout's tuple".into()));
             return Some(let_in(bind, Expr::new(Ty::Enc(sid), ExprKind::If(eq(n, int_lit(k)), built, fail))));
         }
-        let dom = tlx_value::ops::enumerate_normalized(&self.const_domain(&b.set, env, st)?).ok()?;
+        let dom_val = self.const_domain(&b.set, env, st)?;
+        let dom = consts::with_const_fuel(|| tlx_value::ops::enumerate_normalized(&dom_val)).ok()?;
         if dom.len() > 64 {
             return None;
         }
@@ -1097,7 +1098,7 @@ impl Lowerer<'_> {
         if !matches!(dv, Value::Set(_) | Value::Interval(..)) {
             return None; // a lazy function in TLC
         }
-        let dom = tlx_value::ops::enumerate_normalized(&dv).ok()?;
+        let dom = consts::with_const_fuel(|| tlx_value::ops::enumerate_normalized(&dv)).ok()?;
         if dom.is_empty() || dom.len() > 64 || !tlx_layout::shape::fcn_dom_inert(&dom) {
             return None;
         }
@@ -1459,12 +1460,28 @@ impl Lowerer<'_> {
         let mut vars: Vec<(LocalId, Vec<Value>)> = Vec::new();
         for b in bounds {
             let BoundVars::Many(ls) = &b.vars else { return None };
-            let set = tlx_value::ops::enumerate_normalized(&self.const_domain(&b.set, env, st)?).ok()?;
+            let set_val = self.const_domain(&b.set, env, st)?;
+            let set = consts::with_const_fuel(|| tlx_value::ops::enumerate_normalized(&set_val)).ok()?;
             for l in ls {
                 vars.push((*l, set.clone()));
             }
         }
         // The product in lexicographic order must be the shape's domain.
+        let total = if vars.iter().any(|(_, set)| set.is_empty()) {
+            0
+        } else {
+            let mut total = 1usize;
+            for (_, set) in &vars {
+                total = total.checked_mul(set.len())?;
+                if total > dom.len() {
+                    return None;
+                }
+            }
+            total
+        };
+        if total != dom.len() {
+            return None;
+        }
         let mut keys: Vec<Vec<Value>> = vec![Vec::new()];
         for (_, set) in &vars {
             keys = keys.into_iter().flat_map(|k| set.iter().map(move |x| [k.clone(), vec![x.clone()]].concat())).collect();

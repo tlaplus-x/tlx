@@ -89,6 +89,7 @@ mod widening;
 #[test]
 fn all_test_files_registered() {
     const REGISTERED: &[&str] = &[
+        "action_split_fuel",
         "age_projection",
         "archive_elision",
         "atom_type_widening",

@@ -28,6 +28,16 @@ pub enum ConfigErrorKind {
 #[derive(Clone, Debug)]
 pub struct EvalError(Box<EvalErrorData>);
 
+/// Internal speculative-probe abort classification. Never cached in
+/// `ThunkMemo`, `const_cache`, or lazy-function memos, never consumed by
+/// `AssertError`, and never surfaced as a user-visible TLA+ error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SpeculativeAbort {
+    None,
+    FuelExhausted,
+    SplitSideEffect,
+}
+
 #[derive(Clone, Debug)]
 pub struct EvalErrorData {
     pub message: String,
@@ -37,6 +47,7 @@ pub struct EvalErrorData {
     pub kind: ErrorKind,
     /// Startup / configuration error category, when known.
     pub config: Option<ConfigErrorKind>,
+    abort: SpeculativeAbort,
 }
 
 impl std::ops::Deref for EvalError {
@@ -56,7 +67,7 @@ impl std::ops::DerefMut for EvalError {
 impl EvalError {
     #[cold]
     fn make(message: String, span: Option<Span>, kind: ErrorKind) -> EvalError {
-        EvalError(Box::new(EvalErrorData { message, span, kind, config: None }))
+        EvalError(Box::new(EvalErrorData { message, span, kind, config: None, abort: SpeculativeAbort::None }))
     }
 
     pub fn new(message: impl Into<String>) -> EvalError {
@@ -73,7 +84,74 @@ impl EvalError {
 
     #[cold]
     pub fn config(config: ConfigErrorKind, message: impl Into<String>) -> EvalError {
-        EvalError(Box::new(EvalErrorData { message: message.into(), span: None, kind: ErrorKind::General, config: Some(config) }))
+        EvalError(Box::new(EvalErrorData {
+            message: message.into(),
+            span: None,
+            kind: ErrorKind::General,
+            config: Some(config),
+            abort: SpeculativeAbort::None,
+        }))
+    }
+
+    /// Speculative evaluation ran out of its deterministic step budget.
+    /// Construct only through the shared TLS fuel path (`charge_eval_fuel`)
+    /// or `From<ValueError>` when TLS already marks exhaustion.
+    #[cold]
+    pub(crate) fn fuel_exhausted() -> EvalError {
+        EvalError(Box::new(EvalErrorData {
+            message: tlx_value::fuel::FUEL_EXHAUSTED_MSG.into(),
+            span: None,
+            kind: ErrorKind::General,
+            config: None,
+            abort: SpeculativeAbort::FuelExhausted,
+        }))
+    }
+
+    /// Speculative action-splitting probe refused an irreversible external
+    /// side effect (file write or external command).
+    #[cold]
+    pub(crate) fn split_side_effect_aborted() -> EvalError {
+        EvalError(Box::new(EvalErrorData {
+            message: "speculative action split refused external side effect".into(),
+            span: None,
+            kind: ErrorKind::General,
+            config: None,
+            abort: SpeculativeAbort::SplitSideEffect,
+        }))
+    }
+
+    /// Whether this error is a speculative-probe step-budget abort.
+    #[inline]
+    pub fn is_fuel_exhausted(&self) -> bool {
+        self.0.abort == SpeculativeAbort::FuelExhausted
+    }
+
+    /// Whether this error is an internal speculative-probe abort (step fuel
+    /// exhaustion or refused external I/O during action splitting).
+    #[inline]
+    pub(crate) fn is_speculative_abort(&self) -> bool {
+        self.0.abort != SpeculativeAbort::None
+    }
+
+    /// Whether this error is an internal evaluator abort (recursion-depth guard
+    /// or speculative probe abort) that must never be deferred as a lazy
+    /// argument error or cached in `ThunkMemo` / `const_cache` / lazy memos.
+    #[inline]
+    pub(crate) fn is_non_cacheable_abort(&self) -> bool {
+        self.is_speculative_abort() || crate::depth::is_depth_error(self)
+    }
+
+    /// Reconstruct an active thread-local speculative abort (fuel exhaustion or
+    /// refused split I/O) when converting across a `ValueError` boundary.
+    #[inline]
+    pub(crate) fn active_speculative_abort() -> Option<EvalError> {
+        if crate::interp::eval_fuel_exhausted() {
+            return Some(EvalError::fuel_exhausted());
+        }
+        if crate::interp::split_probe_aborted() {
+            return Some(EvalError::split_side_effect_aborted());
+        }
+        None
     }
 
     /// The message, consuming the error.
@@ -103,6 +181,9 @@ impl EvalError {
 
 impl From<ValueError> for EvalError {
     fn from(e: ValueError) -> EvalError {
+        if let Some(abort) = EvalError::active_speculative_abort() {
+            return abort;
+        }
         let kind = match e.kind {
             ValueErrorKind::General => ErrorKind::General,
             ValueErrorKind::FunctionDomain => ErrorKind::FunctionDomain,

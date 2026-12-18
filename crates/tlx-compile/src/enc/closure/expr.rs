@@ -5,7 +5,6 @@
 use std::sync::Arc;
 
 use tlx_eval::env::{Binding, Env, OpVal};
-use tlx_eval::eval::Ctx;
 use tlx_layout::shape::{interval_shape, join_all, set_shape, set_shape_with_witness};
 use tlx_layout::{FcnWitness, SetWitness, Shape};
 use tlx_sema::builtins::Builtin as B;
@@ -148,7 +147,7 @@ impl<'a> Analyzer<'a> {
     /// Shape of a cfg-assigned literal constant or `def_value`, bounded so an
     /// oversized or lazy set is never forced into memory.
     fn eval_const_shape(&self, e: &Expr, env: &Env) -> VShape {
-        match self.base.ip.eval(e, env, &Ctx::NONE) {
+        match self.base.ip.eval_pure_bounded(e, env, tlx_eval::Interp::CONST_FOLD_EVAL_FUEL) {
             Ok(v) => shape_of_value(&v),
             Err(_) => VShape::Shape(Shape::Dyn),
         }
@@ -391,7 +390,7 @@ impl<'a> Analyzer<'a> {
         }
         let ip = &self.base.ip;
         let eval_and_check = |expr: &Expr| -> Option<Value> {
-            let v = ip.eval(expr, &Env::default(), &Ctx::NONE).ok()?;
+            let v = ip.eval_pure_bounded(expr, &Env::default(), tlx_eval::Interp::CONST_FOLD_EVAL_FUEL).ok()?;
             value_within_domain_bound(&v).then_some(v)
         };
         match &*e.kind {

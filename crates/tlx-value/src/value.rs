@@ -276,23 +276,80 @@ impl Value {
     /// `Interval` is kept as is (it is already a canonical, compact set
     /// representation; equality/hash/fingerprint treat it as the set it denotes).
     pub fn normalize(&self) -> crate::Result<Value> {
-        if self.is_normal() {
+        self.normalize_with(false)
+    }
+
+    /// Prepare `self` for infallible `Value::hash` / `Value::eq` map keys:
+    /// shares container traversal and lazy-function materialization with
+    /// [`Self::normalize`], preserves structurally hashable built-in sets
+    /// (`Nat`, `Int`, `STRING`, and `Seq` of a prepared base) via
+    /// `repr::builtin`, validates nested `Interval` spans against TLC's 32-bit
+    /// bound, and charges hashing work under active speculative fuel.
+    pub fn prepare_hash_key(&self) -> crate::Result<Value> {
+        self.normalize_with(true)
+    }
+
+    fn normalize_with(&self, hash_key: bool) -> crate::Result<Value> {
+        if !hash_key && self.is_normal() {
             return Ok(self.clone());
         }
+        if hash_key && crate::fuel::is_active() {
+            crate::fuel::tick()?;
+        }
         Ok(match self {
-            Value::Set(elems) => Value::Set(elems.iter().map(|e| e.normalize()).collect::<crate::Result<_>>()?),
-            Value::Tuple(elems) => Value::Tuple(elems.iter().map(|e| e.normalize()).collect::<crate::Result<_>>()?),
-            Value::Record(fields) => Value::Record(fields.iter().map(|(k, v)| Ok((*k, v.normalize()?))).collect::<crate::Result<_>>()?),
-            Value::Fcn(pairs, d) => {
-                Value::Fcn(pairs.iter().map(|(k, v)| Ok((k.normalize()?, v.normalize()?))).collect::<crate::Result<_>>()?, *d)
+            Value::Interval(lo, hi) if hash_key => {
+                let n = crate::repr::interval_len(*lo, *hi)?;
+                if crate::fuel::is_active() && hi >= lo {
+                    crate::fuel::charge(n as u64)?;
+                }
+                self.clone()
             }
+            Value::Set(elems) => Value::Set(elems.iter().map(|e| e.normalize_with(hash_key)).collect::<crate::Result<_>>()?),
+            Value::Tuple(elems) => Value::Tuple(elems.iter().map(|e| e.normalize_with(hash_key)).collect::<crate::Result<_>>()?),
+            Value::Record(fields) => {
+                Value::Record(fields.iter().map(|(k, v)| Ok((*k, v.normalize_with(hash_key)?))).collect::<crate::Result<_>>()?)
+            }
+            Value::Fcn(pairs, d) => Value::Fcn(
+                pairs.iter().map(|(k, v)| Ok((k.normalize_with(hash_key)?, v.normalize_with(hash_key)?))).collect::<crate::Result<_>>()?,
+                *d,
+            ),
             Value::LazySet(_) => {
+                if hash_key {
+                    if let Some(b) = crate::repr::builtin(self) {
+                        return Ok(match b {
+                            crate::repr::Builtin::Nat | crate::repr::Builtin::Int | crate::repr::Builtin::Str => self.clone(),
+                            crate::repr::Builtin::Seq(inner) => Value::LazySet(Arc::new(LazySet::Seq(inner.normalize_with(true)?))),
+                        });
+                    }
+                }
                 let elems = crate::ops::enumerate_normalized(self)?;
-                Value::Set(elems.iter().map(|e| e.normalize()).collect::<crate::Result<_>>()?)
+                Value::Set(elems.iter().map(|e| e.normalize_with(hash_key)).collect::<crate::Result<_>>()?)
             }
-            Value::LazyFcn(f) => lazy_fcn_to_value(&**f)?.normalize()?,
+            Value::LazyFcn(f) => lazy_fcn_to_value(&**f)?.normalize_with(hash_key)?,
             _ => self.clone(),
         })
+    }
+
+    /// True when `self` can be hashed and compared (`Value::hash`, `Value::eq`,
+    /// `try_total_cmp`) without invoking enumeration or `fuel`: already
+    /// materialized containers, valid `Interval`s within `max_interval` (when
+    /// bounded), and structurally hashable built-ins (`repr::builtin`).
+    pub fn is_hash_key_ready(&self, max_interval: Option<u64>) -> bool {
+        match self {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::ModelValue(_) => true,
+            Value::Interval(lo, hi) => {
+                hi < lo || crate::repr::interval_len(*lo, *hi).is_ok_and(|n| max_interval.is_none_or(|cap| (n as u64) <= cap))
+            }
+            Value::Set(es) | Value::Tuple(es) => es.iter().all(|e| e.is_hash_key_ready(max_interval)),
+            Value::Record(fs) => fs.iter().all(|(_, e)| e.is_hash_key_ready(max_interval)),
+            Value::Fcn(ps, _) => ps.iter().all(|(k, e)| k.is_hash_key_ready(max_interval) && e.is_hash_key_ready(max_interval)),
+            Value::LazySet(_) => match crate::repr::builtin(self) {
+                Some(crate::repr::Builtin::Nat | crate::repr::Builtin::Int | crate::repr::Builtin::Str) => true,
+                Some(crate::repr::Builtin::Seq(inner)) => inner.is_hash_key_ready(max_interval),
+                None => false,
+            },
+            Value::LazyFcn(_) => false,
+        }
     }
 
     /// Fold a bounded remaining-budget cost over the direct children of a
@@ -718,6 +775,10 @@ pub(crate) fn normalize_vec(mut v: Vec<Value>) -> crate::Result<Vec<Value>> {
     if v.len() <= 1 {
         return Ok(v);
     }
+    if crate::fuel::is_active() {
+        let n = v.len() as u64;
+        crate::fuel::charge(n.saturating_mul((64 - n.leading_zeros() as u64).max(1)))?;
+    }
     if v.iter().all(|e| matches!(e, Value::Int(_))) {
         v.sort_unstable_by_key(|e| match e {
             Value::Int(n) => *n,
@@ -748,14 +809,20 @@ pub(crate) fn tlc_sort<T>(mut v: Vec<T>, key: fn(&T) -> &Value, dedup: bool) -> 
         return insertion_sort(v, key, dedup);
     }
     let mut failed = false;
-    v.sort_by(|a, b| match try_total_cmp(key(a), key(b)) {
-        Ok(o) => o,
-        Err(_) => {
-            failed = true;
-            Ordering::Equal
+    v.sort_by(|a, b| {
+        if failed {
+            return Ordering::Equal;
+        }
+        match try_total_cmp(key(a), key(b)) {
+            Ok(o) => o,
+            Err(_) => {
+                failed = true;
+                Ordering::Equal
+            }
         }
     });
     if failed {
+        crate::fuel::check()?;
         return insertion_sort(v, key, dedup);
     }
     let mut out: Vec<T> = Vec::with_capacity(v.len());
