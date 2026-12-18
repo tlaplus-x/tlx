@@ -173,6 +173,11 @@ fn record_index(fields: &[(Sym, Value)], name: Sym) -> Option<usize> {
 /// evaluator can use this to implement TLC's EXCEPT behavior (a key outside
 /// the domain leaves the function unchanged, with a warning).
 pub fn select(f: &Value, arg: &Value) -> Result<Option<Value>> {
+    select_with_lazy(f, arg, false)
+}
+
+/// Like [`select`], propagating `keep_lazy` when `f` is a `Value::LazyFcn`.
+pub fn select_with_lazy(f: &Value, arg: &Value, keep_lazy: bool) -> Result<Option<Value>> {
     match f {
         // (A key the witness does not admit is an error even when absent,
         // `plan::Witness::key_type`.)
@@ -188,7 +193,7 @@ pub fn select(f: &Value, arg: &Value) -> Result<Option<Value>> {
         Value::Fcn(p, d) => Ok(fcn_index(p, *d, arg)?.map(|i| p[i].1.clone())),
         Value::LazyFcn(l) => {
             if member(arg, &l.domain()?)? {
-                Ok(Some(l.apply(arg)?))
+                Ok(Some(l.apply_with_lazy(arg, keep_lazy)?))
             } else {
                 Ok(None)
             }
@@ -197,12 +202,18 @@ pub fn select(f: &Value, arg: &Value) -> Result<Option<Value>> {
     }
 }
 
-/// `f[arg]`
+/// `f[arg]` under strict (`keep_lazy = false`) semantics.
 pub fn apply(f: &Value, arg: &Value) -> Result<Value> {
+    apply_with_lazy(f, arg, false)
+}
+
+/// `f[arg]`, propagating `keep_lazy` when `f` is a `Value::LazyFcn`
+/// (TLC's `Tool.OPCODE_fa` -> `FcnLambdaValue.apply(arg, control)`).
+pub fn apply_with_lazy(f: &Value, arg: &Value, keep_lazy: bool) -> Result<Value> {
     match apply_ref(f, arg)? {
         Some(v) => Ok(v.clone()),
         None => match f {
-            Value::LazyFcn(l) => l.apply(arg),
+            Value::LazyFcn(l) => l.apply_with_lazy(arg, keep_lazy),
             _ => not_a_function(f),
         },
     }
@@ -338,10 +349,13 @@ struct ExceptFcn {
 
 impl LazyFcn for ExceptFcn {
     fn apply(&self, arg: &Value) -> Result<Value> {
+        self.apply_with_lazy(arg, false)
+    }
+    fn apply_with_lazy(&self, arg: &Value, keep_lazy: bool) -> Result<Value> {
         if eq_tlc(arg, &self.key)? {
             Ok(self.val.clone())
         } else {
-            self.base.apply(arg)
+            self.base.apply_with_lazy(arg, keep_lazy)
         }
     }
     fn domain(&self) -> Result<Value> {

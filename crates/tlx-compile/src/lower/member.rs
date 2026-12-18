@@ -278,12 +278,26 @@ impl Lowerer<'_> {
                 let [b] = &bounds[..] else { return None };
                 let BoundVars::Many(vs) = &b.vars else { return None };
                 let [v] = &vs[..] else { return None };
+                let was_unwinding = self.expr_unwind;
+                let mark = self.frame.snapshot();
                 let a = self.expr(&args[0], &senv, st);
+                if self.expr_unwind {
+                    self.frame.restore(mark);
+                    return None;
+                }
                 let t = self.temp(a.ty);
                 let ta = temp_ref(a.ty, t);
-                let dom = self.expr(&b.set, &fenv, st);
+                let dom = self.with_keep_lazy(true, |this| this.expr(&b.set, &fenv, st));
+                if self.expr_unwind {
+                    self.frame.restore(mark);
+                    if !was_unwinding && !self.keep_lazy {
+                        self.expr_unwind = false;
+                    }
+                    return None;
+                }
                 let in_dom = self.member_lowered(ta.clone(), None, dom, &fenv, st);
-                if in_dom.ty != Ty::Bool {
+                if self.expr_unwind || in_dom.ty != Ty::Bool {
+                    self.frame.restore(mark);
                     return None;
                 }
                 let benv = fenv.bind(*v, LBind::Ir(ta));

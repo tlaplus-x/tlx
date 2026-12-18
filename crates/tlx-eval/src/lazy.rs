@@ -3,6 +3,7 @@
 //! infinite sets.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -102,14 +103,182 @@ fn verr(e: EvalError) -> ValueError {
     e.into()
 }
 
-/// Memo results of pure lazy functions survive restarts. Effectful ones
-/// are invalidated with the journal that rolls their evaluations back.
+/// Maximum combined entries (`strict.len() + lazy.len()`) per recomputable
+/// [`LazyMemo`] under normal operation, halved per Stage 1 memory-pressure
+/// shrink step (`tlx_runtime::cache_mem::shrink_shift`) down to
+/// [`MIN_LAZY_MEMO_ENTRIES`].
+const MAX_LAZY_MEMO_ENTRIES: usize = 1 << 16;
+const MIN_LAZY_MEMO_ENTRIES: usize = 1 << 10;
+
+#[inline]
+fn max_lazy_memo_entries() -> usize {
+    let shift = tlx_runtime::cache_mem::shrink_shift().min(usize::BITS - 1);
+    (MAX_LAZY_MEMO_ENTRIES >> shift).max(MIN_LAZY_MEMO_ENTRIES)
+}
+
+#[derive(Default)]
+struct LazyMemoTables {
+    strict: FxMap<Value, tlx_value::Result<Value>>,
+    lazy: FxMap<Value, tlx_value::Result<Value>>,
+    /// FIFO insertion order `(keep_lazy, arg)` for bounded eviction across
+    /// both modes combined (`strict.len() + lazy.len() <= cap`).
+    order: VecDeque<(bool, Value)>,
+}
+
+impl LazyMemoTables {
+    fn get(&self, arg: &Value, keep_lazy: bool) -> Option<tlx_value::Result<Value>> {
+        if !keep_lazy {
+            return self.strict.get(arg).cloned();
+        }
+        if let Some(res) = self.lazy.get(arg) {
+            return Some(res.clone());
+        }
+        // A strictly materialized `Ok(v)` is also valid under `keep_lazy = true`,
+        // while a strict `Err` must not suppress a `keep_lazy = true` evaluation.
+        match self.strict.get(arg) {
+            Some(res @ Ok(_)) => Some(res.clone()),
+            _ => None,
+        }
+    }
+
+    /// Insert `(arg, value)` into `keep_lazy`'s map, enforcing one combined
+    /// budget `cap` across `strict` and `lazy` when `cap` is `Some` via FIFO
+    /// eviction so new entries replace the oldest rather than rejecting new
+    /// recursive frontiers. Returns `true` if the entry was inserted/updated.
+    fn insert(&mut self, arg: Value, keep_lazy: bool, value: tlx_value::Result<Value>, cap: Option<usize>) -> bool {
+        if let Some(cap) = cap {
+            let exists = if keep_lazy { self.lazy.contains_key(&arg) } else { self.strict.contains_key(&arg) };
+            if !exists {
+                if cap == 0 {
+                    return false;
+                }
+                while self.strict.len() + self.lazy.len() >= cap {
+                    let Some((old_lazy, old_arg)) = self.order.pop_front() else {
+                        break;
+                    };
+                    if old_lazy {
+                        self.lazy.remove(&old_arg);
+                    } else {
+                        self.strict.remove(&old_arg);
+                    }
+                }
+                self.order.push_back((keep_lazy, arg.clone()));
+            }
+        }
+        let target = if keep_lazy { &mut self.lazy } else { &mut self.strict };
+        target.insert(arg, value);
+        true
+    }
+
+    fn remove(&mut self, arg: &Value, keep_lazy: bool) {
+        let removed = if keep_lazy { self.lazy.remove(arg).is_some() } else { self.strict.remove(arg).is_some() };
+        if removed && !self.order.is_empty() {
+            if self.order.back().is_some_and(|(l, k)| *l == keep_lazy && k == arg) {
+                self.order.pop_back();
+            } else if let Some(pos) = self.order.iter().position(|(l, k)| *l == keep_lazy && k == arg) {
+                self.order.remove(pos);
+            }
+        }
+    }
+
+    /// Drop every entry and backing allocation in both mode tables and FIFO
+    /// eviction queue.
+    fn clear(&mut self) -> bool {
+        let had = !self.strict.is_empty() || !self.lazy.is_empty();
+        if had || self.strict.capacity() > 0 {
+            self.strict = FxMap::default();
+        }
+        if had || self.lazy.capacity() > 0 {
+            self.lazy = FxMap::default();
+        }
+        if had || self.order.capacity() > 0 {
+            self.order = VecDeque::new();
+        }
+        had
+    }
+
+    #[cfg(test)]
+    fn mode_len(&self, keep_lazy: bool) -> usize {
+        if keep_lazy {
+            self.lazy.len()
+        } else {
+            self.strict.len()
+        }
+    }
+
+    #[cfg(test)]
+    fn total_capacity(&self) -> usize {
+        self.strict.capacity() + self.lazy.capacity() + self.order.capacity()
+    }
+}
+
+/// Shared registry of recomputable [`LazyMemo`] tables owned by [`Interp`],
+/// registered once with [`tlx_runtime::cache_mem::register_shrinker`] so Stage
+/// 1 memory pressure synchronously drops both pure strict and `keep_lazy`
+/// tables (and their backing bucket allocations) without leaking global
+/// shrinker handles or retaining strong references (`CODE-15`).
+#[derive(Default)]
+pub(crate) struct LazyMemoRegistry(Mutex<Vec<Weak<Mutex<LazyMemoTables>>>>);
+
+impl LazyMemoRegistry {
+    fn register(&self, tables: &Arc<Mutex<LazyMemoTables>>) {
+        let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if list.len() == list.capacity() {
+            list.retain(|w| w.strong_count() > 0);
+        }
+        list.push(Arc::downgrade(tables));
+    }
+}
+
+impl tlx_runtime::cache_mem::Shrinker for LazyMemoRegistry {
+    fn shrink(&self) -> bool {
+        let live: Vec<Arc<Mutex<LazyMemoTables>>> = {
+            let mut list = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let mut live = Vec::with_capacity(list.len());
+            list.retain(|w| {
+                if let Some(t) = w.upgrade() {
+                    live.push(t);
+                    true
+                } else {
+                    false
+                }
+            });
+            if list.is_empty() && list.capacity() > 0 {
+                *list = Vec::new();
+            }
+            live
+        };
+        let mut shrank = false;
+        for tables in live {
+            shrank |= tables.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        shrank
+    }
+}
+
+/// Memo results of pure lazy functions survive restarts and participate in
+/// Stage 1 `cache_mem` reclamation under one combined entry budget across
+/// strict (`keep_lazy = false`) and lazy (`keep_lazy = true`) modes. Effectful
+/// ones stay exempt from `cache_mem` shrinking and are invalidated with the
+/// journal that rolls their evaluations back.
+///
+/// Separate strict (`keep_lazy = false`) and lazy (`keep_lazy = true`) tables
+/// prevent a `keep_lazy = true` result (which may hold an unforced `LazyFcn`
+/// or have skipped strict materialization of an inner function) from ever
+/// leaking into a strict (`keep_lazy = false`) caller (`CODE-09`).
 struct LazyMemo {
-    /// (Allocated on first use: most lazy functions memoize nothing.)
-    values: OnceLock<Arc<Mutex<FxMap<Value, tlx_value::Result<Value>>>>>,
+    /// Recomputable (effect-free) strict and `keep_lazy` tables sharing one
+    /// combined admission budget and registered once with `Interp::lazy_memos`.
+    pure: OnceLock<Arc<Mutex<LazyMemoTables>>>,
+    /// Effect-sensitive tables kept out of `cache_mem` reclamation so side
+    /// effects and nondeterministic choices are never silently re-executed.
+    effectful: OnceLock<Arc<Mutex<LazyMemoTables>>>,
     /// Whether the body is not constant-level (computed when first needed:
     /// only when undo records are kept or caching a constant-level error).
     rollback_sensitive: OnceLock<bool>,
+    /// Whether the body is effect-free / deterministic for its immutable
+    /// snapshot so entries can be bounded and reclaimed under memory pressure.
+    recomputable: OnceLock<bool>,
     /// When set (because this memo is shared with `Interp::const_lazy_cache`),
     /// refuse caching any key or value with `has_lazy_callable()` so `Interp`
     /// never acquires an indirect `Arc<Interp>` cycle through cached entries.
@@ -118,7 +287,13 @@ struct LazyMemo {
 
 impl LazyMemo {
     fn new() -> Self {
-        Self { values: OnceLock::new(), rollback_sensitive: OnceLock::new(), no_lazy_callables: AtomicBool::new(false) }
+        Self {
+            pure: OnceLock::new(),
+            effectful: OnceLock::new(),
+            rollback_sensitive: OnceLock::new(),
+            recomputable: OnceLock::new(),
+            no_lazy_callables: AtomicBool::new(false),
+        }
     }
 
     fn forbid_lazy_callables(&self) {
@@ -136,27 +311,71 @@ impl LazyMemo {
         *self.rollback_sensitive.get_or_init(|| !ip.is_constant_in(body, env))
     }
 
-    fn values(&self) -> &Arc<Mutex<FxMap<Value, tlx_value::Result<Value>>>> {
-        self.values.get_or_init(Default::default)
+    fn is_recomputable(&self, ip: &Interp, body: &Expr, env: &Env, snap: &Snap) -> bool {
+        *self.recomputable.get_or_init(|| {
+            !ip.program_has_effects || (ip.is_strictly_effect_free_in(body, env) && !env.has_lazy_callable() && !snap.has_lazy_callable())
+        })
     }
 
-    fn get(&self, arg: &Value) -> Option<tlx_value::Result<Value>> {
-        self.values.get()?.lock().unwrap().get(arg).cloned()
+    fn pure_tables(&self, ip: &Interp) -> &Arc<Mutex<LazyMemoTables>> {
+        self.pure.get_or_init(|| {
+            let tables = Arc::new(Mutex::new(LazyMemoTables::default()));
+            ip.lazy_memos.register(&tables);
+            tables
+        })
     }
 
-    fn insert(&self, ip: &Interp, body: &Expr, env: &Env, arg: Value, value: tlx_value::Result<Value>) {
+    fn get(&self, arg: &Value, keep_lazy: bool) -> Option<tlx_value::Result<Value>> {
+        if let Some(tables) = self.pure.get() {
+            if let Some(res) = tables.lock().unwrap_or_else(|e| e.into_inner()).get(arg, keep_lazy) {
+                return Some(res);
+            }
+        }
+        if let Some(tables) = self.effectful.get() {
+            if let Some(res) = tables.lock().unwrap_or_else(|e| e.into_inner()).get(arg, keep_lazy) {
+                return Some(res);
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert(&self, ip: &Interp, body: &Expr, env: &Env, snap: &Snap, arg: Value, keep_lazy: bool, value: tlx_value::Result<Value>) {
         if !self.allows_entry(&arg, &value) {
             return;
         }
-        self.values().lock().unwrap().insert(arg.clone(), value);
-        if ip.effects_memo_undo_wanted() && self.sensitive(ip, body, env) {
-            let memo = Arc::downgrade(self.values());
+        let recomputable = self.is_recomputable(ip, body, env, snap) && (!ip.program_has_effects || !arg.has_lazy_callable());
+        let (tables, cap) = if recomputable {
+            (self.pure_tables(ip), Some(max_lazy_memo_entries()))
+        } else {
+            (self.effectful.get_or_init(Default::default), None)
+        };
+        let inserted = tables.lock().unwrap_or_else(|e| e.into_inner()).insert(arg.clone(), keep_lazy, value, cap);
+        if inserted && ip.effects_memo_undo_wanted() && self.sensitive(ip, body, env) {
+            let weak = Arc::downgrade(tables);
             ip.effects_memo_undo(Arc::new(move || {
-                if let Some(memo) = memo.upgrade() {
-                    memo.lock().unwrap().remove(&arg);
+                if let Some(tables) = weak.upgrade() {
+                    tables.lock().unwrap_or_else(|e| e.into_inner()).remove(&arg, keep_lazy);
                 }
             }));
         }
+    }
+
+    #[cfg(test)]
+    fn mode_len(&self, keep_lazy: bool) -> usize {
+        let p = self.pure.get().map_or(0, |t| t.lock().unwrap_or_else(|e| e.into_inner()).mode_len(keep_lazy));
+        let e = self.effectful.get().map_or(0, |t| t.lock().unwrap_or_else(|e| e.into_inner()).mode_len(keep_lazy));
+        p + e
+    }
+
+    #[cfg(test)]
+    fn pure_capacity(&self) -> usize {
+        self.pure.get().map_or(0, |t| t.lock().unwrap_or_else(|e| e.into_inner()).total_capacity())
+    }
+
+    #[cfg(test)]
+    fn pure_order_len(&self) -> usize {
+        self.pure.get().map_or(0, |t| t.lock().unwrap_or_else(|e| e.into_inner()).order.len())
     }
 }
 
@@ -230,22 +449,27 @@ impl fmt::Debug for LambdaFcn {
 
 impl LazyFcn for LambdaFcn {
     fn apply(&self, arg: &Value) -> tlx_value::Result<Value> {
+        self.apply_with_lazy(arg, false)
+    }
+
+    fn apply_with_lazy(&self, arg: &Value, keep_lazy: bool) -> tlx_value::Result<Value> {
         let _depth = crate::depth::Guard::enter(self.body.span).map_err(verr)?;
         if !ops::member(arg, &self.domain)? {
             return Err(ValueError::new(format!("Attempted to apply function to argument {arg}, which is not in its domain.")));
         }
         if self.kept {
-            if let Some(res) = self.memo.get(arg) {
+            if let Some(res) = self.memo.get(arg, keep_lazy) {
                 return res;
             }
         }
         let env = self.ip.bind_fn_args(&self.bounds, arg, &self.env).map_err(verr)?;
-        let res = self.ip.eval(&self.body, &env, &self.snap.ctx());
+        let cx = self.snap.ctx().lazy(keep_lazy);
+        let res = self.ip.eval(&self.body, &env, &cx);
         if self.kept {
             match &res {
-                Ok(v) => self.memo.insert(&self.ip, &self.body, &self.env, arg.clone(), Ok(v.clone())),
+                Ok(v) => self.memo.insert(&self.ip, &self.body, &self.env, &self.snap, arg.clone(), keep_lazy, Ok(v.clone())),
                 Err(e) if !crate::depth::is_depth_error(e) && !self.memo.sensitive(&self.ip, &self.body, &self.env) => {
-                    self.memo.insert(&self.ip, &self.body, &self.env, arg.clone(), Err(verr(e.clone())));
+                    self.memo.insert(&self.ip, &self.body, &self.env, &self.snap, arg.clone(), keep_lazy, Err(verr(e.clone())));
                 }
                 Err(_) => {}
             }
@@ -285,9 +509,7 @@ pub(crate) struct RecursiveFcn {
 impl RecursiveFcn {
     pub(crate) fn new(ip: Arc<Interp>, def: DefId, bounds: Vec<Bound>, body: Expr, env: Env, cx: &Ctx) -> EResult<Arc<RecursiveFcn>> {
         let domain = fn_domain(ip.bound_sets(&bounds, &env, cx)?)?;
-        // TLC evaluates the body of a recursive function with KeepLazy
-        // (FcnLambdaValue.makeRecursive).
-        let snap = Snap::of(&cx.lazy(true));
+        let snap = Snap::of(&cx.lazy(false));
         let (env, rebind) = match env.without(let_cache_key(def)) {
             Some(env) => (env, true),
             None => (env, false),
@@ -305,8 +527,12 @@ impl fmt::Debug for RecursiveFcn {
 
 impl LazyFcn for RecursiveFcn {
     fn apply(&self, arg: &Value) -> tlx_value::Result<Value> {
+        self.apply_with_lazy(arg, false)
+    }
+
+    fn apply_with_lazy(&self, arg: &Value, keep_lazy: bool) -> tlx_value::Result<Value> {
         let _depth = crate::depth::Guard::enter(self.body.span).map_err(verr)?;
-        if let Some(res) = self.memo.get(arg) {
+        if let Some(res) = self.memo.get(arg, keep_lazy) {
             return res;
         }
         if !ops::member(arg, &self.domain)? {
@@ -322,8 +548,9 @@ impl LazyFcn for RecursiveFcn {
             None => self.env.clone(),
         };
         let env = self.ip.bind_fn_args(&self.bounds, arg, &env).map_err(verr)?;
-        let v = self.ip.eval(&self.body, &env, &self.snap.ctx()).map_err(verr)?;
-        self.memo.insert(&self.ip, &self.body, &self.env, arg.clone(), Ok(v.clone()));
+        let cx = self.snap.ctx().lazy(keep_lazy);
+        let v = self.ip.eval(&self.body, &env, &cx).map_err(verr)?;
+        self.memo.insert(&self.ip, &self.body, &self.env, &self.snap, arg.clone(), keep_lazy, Ok(v.clone()));
         Ok(v)
     }
 
@@ -682,13 +909,234 @@ Effect[i \in 1..2] == IF i = 1 THEN IF PrintT("memo effect") THEN 1 ELSE 0 ELSE 
         ip.effects_active(true);
         assert_eq!(pure.apply(&Value::Int(2)).unwrap(), Value::Int(2));
         assert_eq!(effect.apply(&Value::Int(2)).unwrap(), Value::Int(2));
-        let entries = pure.memo.values().lock().unwrap().len();
+        let entries = pure.memo.mode_len(false);
         assert!(entries > 0);
         ip.effects_rollback_run().unwrap();
-        assert_eq!(pure.memo.values().lock().unwrap().len(), entries);
-        assert!(effect.memo.values().lock().unwrap().is_empty());
+        assert_eq!(pure.memo.mode_len(false), entries);
+        assert_eq!(effect.memo.mode_len(false), 0);
         assert_eq!(ip.without_effects(|| effect.apply(&Value::Int(2))).unwrap(), Value::Int(2));
-        assert!(effect.memo.values().lock().unwrap().is_empty());
+        assert_eq!(effect.memo.mode_len(false), 0);
+    }
+
+    #[test]
+    fn lazy_memo_pressure_shrinks_both_pure_tables_preserves_effects_and_mode_isolation() {
+        struct ResetPressure;
+        impl Drop for ResetPressure {
+            fn drop(&mut self) {
+                tlx_runtime::cache_mem::reset_pressure();
+            }
+        }
+
+        let _lock = crate::memo::CACHE_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _reset = ResetPressure;
+        tlx_runtime::cache_mem::reset_pressure();
+        let _ = tlx_runtime::cache_mem::shrink();
+        tlx_runtime::cache_mem::reset_pressure();
+
+        let dir = tlx_testkit::TempDir::new("lazy-memo-pressure");
+        let path = dir.join("MemoPressure.tla");
+        std::fs::write(
+            &path,
+            r#"---- MODULE MemoPressure ----
+EXTENDS Naturals, Sequences, TLC
+Variant(tag, val) == [k \in {tag} |-> val]
+VariantGetOrElse(tag, v, default) == IF tag \in DOMAIN v THEN v[tag] ELSE default
+V == VariantGetOrElse("A", Variant("B", CASE FALSE -> <<1>>), <<1, 2, 3>>)
+PureKept == [i \in 1..4 |-> IF i <= 2 THEN i + 10 ELSE Len(V)]
+Effect[i \in 1..2] == IF i = 1 THEN IF PrintT("memo pressure effect") THEN 1 ELSE 0 ELSE Effect[i-1] + 1
+====
+"#,
+        )
+        .unwrap();
+        let ip = Interp::new(tlx_sema::Program::load(&path, &[]).unwrap(), Default::default()).unwrap();
+
+        // Materialize PureKept through `const_lazy_cache` so its `LazyMemo` is
+        // shared across wrappers via `ConstLazyFcn`.
+        let pure_def = ip.root_def("PureKept").unwrap();
+        let pure_val = ip.call_def(pure_def, &Env::default(), &Ctx::NONE.lazy(true), tlx_sema::hir::Span::default()).unwrap();
+        let Value::LazyFcn(pure_fcn) = pure_val else { panic!("expected LazyFcn") };
+        let tmpl = match ip.const_lazy_cache[pure_def.idx()].get() {
+            Some(ConstLazyEntry::LazyFcn(tmpl)) => tmpl.clone(),
+            _ => panic!("expected cached ConstLazyFcn template"),
+        };
+
+        // Populate both strict (`i = 1`) and `keep_lazy` (`i = 3`, which fails
+        // strictly) entries in the pure memo, plus an effectful memo entry.
+        assert_eq!(pure_fcn.apply_with_lazy(&Value::Int(1), false).unwrap(), Value::Int(11));
+        assert_eq!(pure_fcn.apply_with_lazy(&Value::Int(3), true).unwrap(), Value::Int(3));
+        assert!(pure_fcn.apply_with_lazy(&Value::Int(3), false).is_err(), "strict read must not reuse keep_lazy entry before shrink");
+        assert_eq!(tmpl.memo.mode_len(false), 2, "strict table holds i=1 Ok and i=3 Err");
+        assert_eq!(tmpl.memo.mode_len(true), 1, "lazy table holds i=3 Ok");
+        assert!(tmpl.memo.pure_capacity() > 0);
+
+        let eff_def = ip.root_def("Effect").unwrap();
+        let DefKind::Fn { bounds, body } = &ip.prog.defs[eff_def.idx()].kind else { panic!("function") };
+        let eff_fcn = RecursiveFcn::new(ip.clone(), eff_def, bounds.clone(), body.clone(), Env::default(), &Ctx::NONE).unwrap();
+        ip.effects_active(true);
+        assert_eq!(eff_fcn.apply(&Value::Int(1)).unwrap(), Value::Int(1));
+        assert_eq!(eff_fcn.apply(&Value::Int(2)).unwrap(), Value::Int(2));
+        assert_eq!(eff_fcn.memo.mode_len(false), 2);
+
+        // Stage 1 pressure releases BOTH pure tables (strict + lazy) and their
+        // backing bucket allocations while leaving effectful entries intact.
+        assert!(tlx_runtime::cache_mem::shrink(), "pressure shrink must reclaim populated pure LazyMemo tables");
+        assert_eq!(tmpl.memo.mode_len(false), 0, "strict pure table must be cleared");
+        assert_eq!(tmpl.memo.mode_len(true), 0, "lazy pure table must be cleared");
+        assert_eq!(tmpl.memo.pure_capacity(), 0, "backing buckets must be released");
+        assert_eq!(eff_fcn.memo.mode_len(false), 2, "effect-sensitive memo must survive pressure shrink");
+        assert!(!tlx_runtime::cache_mem::Shrinker::shrink(&*ip.lazy_memos), "second shrink with empty pure tables must return false");
+
+        // Rollback still clears the effect-sensitive memo cleanly.
+        ip.effects_rollback_run().unwrap();
+        assert_eq!(eff_fcn.memo.mode_len(false), 0);
+
+        // Subsequent reads after shrink recompute cleanly and still isolate
+        // `keep_lazy = true` results from strict (`keep_lazy = false`) reads.
+        assert_eq!(pure_fcn.apply_with_lazy(&Value::Int(3), true).unwrap(), Value::Int(3));
+        assert!(pure_fcn.apply_with_lazy(&Value::Int(3), false).is_err(), "strict read must remain isolated after shrink");
+        assert_eq!(pure_fcn.apply_with_lazy(&Value::Int(1), false).unwrap(), Value::Int(11));
+
+        // Combined budget with FIFO eviction applies across strict + lazy tables together.
+        let mut tables = LazyMemoTables::default();
+        assert!(tables.insert(Value::Int(1), false, Ok(Value::Int(1)), Some(2)));
+        assert!(tables.insert(Value::Int(2), true, Ok(Value::Int(2)), Some(2)));
+        // Crossing capacity evicts the oldest entry (strict key 1) and admits new key 3.
+        assert!(tables.insert(Value::Int(3), false, Ok(Value::Int(3)), Some(2)));
+        assert_eq!(tables.mode_len(false) + tables.mode_len(true), 2);
+        assert!(tables.get(&Value::Int(1), false).is_none(), "oldest strict key must be evicted");
+        assert_eq!(tables.get(&Value::Int(2), true).and_then(Result::ok), Some(Value::Int(2)));
+        assert_eq!(tables.get(&Value::Int(3), false).and_then(Result::ok), Some(Value::Int(3)));
+        // Next new lazy key evicts the next oldest entry (lazy key 2).
+        assert!(tables.insert(Value::Int(4), true, Ok(Value::Int(4)), Some(2)));
+        assert_eq!(tables.mode_len(false) + tables.mode_len(true), 2);
+        assert!(tables.get(&Value::Int(2), true).is_none(), "oldest lazy key must be evicted");
+        assert_eq!(tables.get(&Value::Int(4), true).and_then(Result::ok), Some(Value::Int(4)));
+        // Updating an existing key stays within cap without evicting siblings.
+        assert!(tables.insert(Value::Int(3), false, Ok(Value::Int(30)), Some(2)));
+        assert_eq!(tables.mode_len(false) + tables.mode_len(true), 2);
+        assert_eq!(tables.get(&Value::Int(3), false).and_then(Result::ok), Some(Value::Int(30)));
+        assert_eq!(tables.get(&Value::Int(4), true).and_then(Result::ok), Some(Value::Int(4)));
+    }
+
+    #[test]
+    fn lazy_memo_undo_keeps_fifo_queue_bounded_and_preserves_order_after_reinsertion() {
+        // Repeated insert + LIFO undo keeps `order` synchronized and empty.
+        let mut tables = LazyMemoTables::default();
+        for i in 0..512i64 {
+            assert!(tables.insert(Value::Int(i), false, Ok(Value::Int(i)), Some(16)));
+            tables.remove(&Value::Int(i), false);
+            assert_eq!(tables.order.len(), 0);
+            assert_eq!(tables.mode_len(false), 0);
+        }
+
+        // Removing a non-tail entry and reinserting moves it to the back of the
+        // FIFO queue without leaving duplicate/stale entries.
+        assert!(tables.insert(Value::Int(1), false, Ok(Value::Int(1)), Some(3)));
+        assert!(tables.insert(Value::Int(2), true, Ok(Value::Int(2)), Some(3)));
+        assert!(tables.insert(Value::Int(3), false, Ok(Value::Int(3)), Some(3)));
+        tables.remove(&Value::Int(2), true);
+        assert_eq!(tables.order.len(), 2);
+        // Reinsert key 2 (now newest behind 1 and 3), then insert key 4: key 1
+        // (oldest) must be evicted while keys 3, 2, 4 remain.
+        assert!(tables.insert(Value::Int(2), true, Ok(Value::Int(20)), Some(3)));
+        assert_eq!(tables.order.len(), 3);
+        assert!(tables.insert(Value::Int(4), false, Ok(Value::Int(4)), Some(3)));
+        assert_eq!(tables.order.len(), 3);
+        assert!(tables.get(&Value::Int(1), false).is_none(), "oldest key 1 must be evicted first");
+        assert_eq!(tables.get(&Value::Int(3), false).and_then(Result::ok), Some(Value::Int(3)));
+        assert_eq!(tables.get(&Value::Int(2), true).and_then(Result::ok), Some(Value::Int(20)));
+        assert_eq!(tables.get(&Value::Int(4), false).and_then(Result::ok), Some(Value::Int(4)));
+        // Next insert (key 5) evicts key 3 (older than reinserted key 2).
+        assert!(tables.insert(Value::Int(5), false, Ok(Value::Int(5)), Some(3)));
+        assert_eq!(tables.order.len(), 3);
+        assert!(tables.get(&Value::Int(3), false).is_none(), "key 3 must be evicted before reinserted key 2");
+        assert_eq!(tables.get(&Value::Int(2), true).and_then(Result::ok), Some(Value::Int(20)));
+
+        // End-to-end: state-dependent pure `RecursiveFcn` under `without_effects`
+        // triggers immediate undo on every call and must leave `order` empty.
+        let dir = tlx_testkit::TempDir::new("lazy-memo-undo-fifo");
+        let path = dir.join("StateRec.tla");
+        std::fs::write(
+            &path,
+            r#"---- MODULE StateRec ----
+EXTENDS Naturals
+VARIABLE y
+F[i \in 0..200] == IF i = 0 THEN y ELSE F[i - 1] + 1
+====
+"#,
+        )
+        .unwrap();
+        let ip = Interp::new(tlx_sema::Program::load(&path, &[]).unwrap(), Default::default()).unwrap();
+        let def = ip.root_def("F").unwrap();
+        let DefKind::Fn { bounds, body } = &ip.prog.defs[def.idx()].kind else { panic!("function") };
+        let state = [Value::Int(10)];
+        let fcn = RecursiveFcn::new(ip.clone(), def, bounds.clone(), body.clone(), Env::default(), &Ctx::state(&state, 0)).unwrap();
+        assert!(fcn.memo.sensitive(&ip, &fcn.body, &fcn.env), "state-dependent body is rollback-sensitive");
+        assert!(fcn.memo.is_recomputable(&ip, &fcn.body, &fcn.env, &fcn.snap), "effect-free body is recomputable");
+        for i in 0..64i64 {
+            assert_eq!(ip.without_effects(|| fcn.apply(&Value::Int(i))).unwrap(), Value::Int(10 + i));
+        }
+        assert_eq!(fcn.memo.mode_len(false), 0, "without_effects undo must clear map entries");
+        assert_eq!(fcn.memo.pure_order_len(), 0, "without_effects undo must not retain FIFO queue entries");
+    }
+
+    #[test]
+    fn recursive_fcn_fifo_eviction_crosses_memo_cap_without_blowup() {
+        tlx_base::stack::run_on_big_stack(tlx_base::stack::EVAL_STACK_SIZE, || {
+            let dir = tlx_testkit::TempDir::new("lazy-memo-fifo-grid");
+            let path = dir.join("Grid.tla");
+            std::fs::write(
+                &path,
+                r#"---- MODULE Grid ----
+EXTENDS Naturals
+Paths[i, j \in 0..300] == IF i = 0 \/ j = 0 THEN 1
+                          ELSE (Paths[i - 1, j] + Paths[i, j - 1]) % 1009
+Result == Paths[300, 300]
+====
+"#,
+            )
+            .unwrap();
+            let ip = Interp::new(tlx_sema::Program::load(&path, &[]).unwrap(), Default::default()).unwrap();
+            let res_def = ip.root_def("Result").unwrap();
+            let val = ip.call_def(res_def, &Env::default(), &Ctx::NONE, tlx_sema::hir::Span::default()).unwrap();
+            assert_eq!(val, Value::Int(257), "Paths[300, 300] = C(600, 300) mod 1009 = 257");
+        });
+    }
+
+    #[test]
+    fn lazy_memo_isolates_keep_lazy_from_strict_reads() {
+        let dir = tlx_testkit::TempDir::new("lazy-memo-mode");
+        let path = dir.join("MemoModes.tla");
+        std::fs::write(
+            &path,
+            r#"---- MODULE MemoModes ----
+EXTENDS Naturals, Sequences
+Variant(tag, val) == [k \in {tag} |-> val]
+VariantGetOrElse(tag, v, default) == IF tag \in DOMAIN v THEN v[tag] ELSE default
+V == VariantGetOrElse("A", Variant("B", CASE FALSE -> <<1>>), <<1, 2, 3>>)
+RecV[i \in {1}] == IF FALSE THEN RecV[i] ELSE Len(V)
+RecF[i \in {1}] == IF FALSE THEN RecF[i] ELSE [u \in {"A", "B"} |-> CASE u = "A" -> 10]
+====
+"#,
+        )
+        .unwrap();
+        let ip = Interp::new(tlx_sema::Program::load(&path, &[]).unwrap(), Default::default()).unwrap();
+        let make = |name| {
+            let def = ip.root_def(name).unwrap();
+            let DefKind::Fn { bounds, body } = &ip.prog.defs[def.idx()].kind else { panic!("function") };
+            RecursiveFcn::new(ip.clone(), def, bounds.clone(), body.clone(), Env::default(), &Ctx::NONE).unwrap()
+        };
+        // Concrete value produced under keep_lazy = true must NOT be reused for keep_lazy = false.
+        let rec_v = make("RecV");
+        assert_eq!(rec_v.apply_with_lazy(&Value::Int(1), true).unwrap(), Value::Int(3));
+        assert!(rec_v.apply_with_lazy(&Value::Int(1), false).is_err(), "strict apply must not reuse keep_lazy memo");
+        assert!(rec_v.apply(&Value::Int(1)).is_err(), "default apply is strict");
+
+        // LazyFcn produced under keep_lazy = true must NOT be reused for keep_lazy = false.
+        let rec_f = make("RecF");
+        let lazy_res = rec_f.apply_with_lazy(&Value::Int(1), true).unwrap();
+        assert!(matches!(lazy_res, Value::LazyFcn(_)));
+        assert!(rec_f.apply_with_lazy(&Value::Int(1), false).is_err(), "strict apply must materialize inner body and fail");
     }
 }
 

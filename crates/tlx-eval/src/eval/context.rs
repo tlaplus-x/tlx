@@ -537,11 +537,20 @@ impl<'a> Ctx<'a> {
         !self.primed && !self.shifted
     }
 
-    /// A state argument may be bound call-by-need: a complete unprimed
-    /// current state with no next state and no `KeepLazy`.
+    /// A state argument may be bound call-by-need: an unprimed, unshifted,
+    /// non-`KeepLazy` evaluation frame over a current state `s0` with a
+    /// non-zero `state_frame_id`.
     #[inline]
     pub(crate) fn can_memo_state_arg(&self) -> bool {
-        self.s0.is_some() && self.s1.is_none() && !self.primed && !self.keep_lazy
+        self.s0.is_some() && !self.primed && !self.shifted && !self.keep_lazy && self.state_frame_id != 0
+    }
+
+    /// Whether this context has a next state `s1` (action/ENABLED), so
+    /// call-by-need state arguments use active-frame memoization keyed by the
+    /// active `state_frame_id` at read time rather than at operator entry.
+    #[inline]
+    pub(crate) fn has_next_state(&self) -> bool {
+        self.s1.is_some()
     }
 
     /// The partial next state read by primed variables (`None` in `Init`).
@@ -693,8 +702,9 @@ impl Interp {
     /// `call_def` under KeepLazy: reuses already-populated strict caches in
     /// O(1), caches KeepLazy misses in dedicated lazy slots (`const_lazy_cache`,
     /// `StateMemo::lazy_defs`, `LetSlot::lazy`) without speculatively forcing
-    /// strict mode on non-constant defs, and keeps `is_recursive_fn` on the
-    /// normal cache so recursive calls share one `RecursiveFcn` memo table.
+    /// strict mode on non-constant defs, and propagates `cx` (`keep_lazy = true`)
+    /// into recursive function domains while keeping their `LetSlot` / `const_cache`
+    /// memo tables shared across recursive calls.
     fn call_def_keep_lazy(self: &Arc<Self>, d: DefId, env: &Env, cx: &Ctx, span: Span) -> EResult<Value> {
         if self.def_const[d.idx()] {
             match self.const_cache[d.idx()].get() {
@@ -702,18 +712,12 @@ impl Interp {
                 Some(Err(_)) => return self.eval_const_lazy(d, span),
                 None => {}
             }
-            if self.is_recursive_fn(d) {
-                return self.call_def_cached(d, env, &cx.lazy(false), span);
-            }
-            if !self.is_recursive(d) {
+            if !self.is_recursive(d) || self.is_recursive_fn(d) {
                 if let Ok(v) = self.call_def_cached(d, env, &cx.lazy(false), span) {
                     return Ok(v);
                 }
             }
             return self.eval_const_lazy(d, span);
-        }
-        if self.is_recursive_fn(d) {
-            return self.call_def_cached(d, env, &cx.lazy(false), span);
         }
         if self.def_state_cacheable[d.idx()] {
             if let Some(m) = cx.state_memo() {

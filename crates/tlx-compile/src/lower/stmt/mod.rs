@@ -497,7 +497,18 @@ impl Lowerer<'_> {
             }
             return unsupported("recursive action deeper than compiled unrolling");
         }
-        let (lets, mut out) = match self.prepare_fn_app(&bounds, args, &fenv, env, st)? {
+        let mark = self.frame.snapshot();
+        let prep = match self.prepare_fn_app(&bounds, args, &fenv, env, st) {
+            Ok(prep) => prep,
+            Err(err) => {
+                self.frame.restore(mark);
+                if !self.may_assign(e, env, st) && !self.may_branch(e, env, 0) {
+                    return self.test(e, env, k, st);
+                }
+                return Err(err);
+            }
+        };
+        let (lets, mut out) = match prep {
             FnAppPrep::Fail { lets, msg } => (lets, Stmt::Error(msg.into())),
             FnAppPrep::Ready { lets, domain_check, tuple_check, env: env2 } => {
                 let body_stmt = match tuple_check {
@@ -633,12 +644,24 @@ impl Lowerer<'_> {
         Ok(FnAppPrep::Ready { lets, domain_check, tuple_check, env: env2 })
     }
 
-    /// Lower and validate one function binder domain `set` into `lets`.
+    /// Lower and validate one function binder domain `set` into `lets` under
+    /// `keep_lazy = true` (matching TLC `OPCODE_fa` in actions).
     /// Returns `Ok(None)` when `set` is statically known not to be a set
     /// (after hoisting `set` into `lets` so any evaluation error inside it
-    /// fires first).
+    /// fires first), and `Err(unsupported)` when `set` requires a `KeepLazy`
+    /// interpreter fallback so the enclosing action application falls back as
+    /// a whole.
     fn lower_fn_domain(&mut self, set: &hir::Expr, fenv: &LEnv, st: &St, lets: &mut Vec<(Temp, Expr)>) -> LResult<Option<LoweredDomain>> {
-        let raw = self.extensional_set_expr(set, fenv, st);
+        let was_unwinding = self.expr_unwind;
+        let mark = (!was_unwinding).then(|| self.frame.snapshot());
+        let raw = self.with_keep_lazy(true, |this| this.extensional_set_expr(set, fenv, st));
+        if self.expr_unwind {
+            if let Some(mark) = mark {
+                self.frame.restore(mark);
+                self.expr_unwind = false;
+            }
+            return unsupported("function domain requires KeepLazy interpreter fallback");
+        }
         if !self.ip.is_builtin_overridden(B::DotDot) {
             if let ExprKind::ValOp { op: B::DotDot, args } = &*raw.kind {
                 if let (Ok(lo), Ok(hi)) = (self.as_int(args[0].clone()), self.as_int(args[1].clone())) {

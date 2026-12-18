@@ -424,6 +424,9 @@ impl Lowerer<'_> {
     /// be iterated with typed elements (typically built from `DOMAIN`s).
     pub(super) fn map_build_into(&mut self, bounds: &[hir::Bound], body: &hir::Expr, env: &LEnv, st: &St, sid: ShapeId) -> Option<Expr> {
         if self.sorted_map_info(Ty::Enc(sid)).is_some() {
+            if self.keep_lazy {
+                return None;
+            }
             return self.sorted_map_build_into(bounds, body, env, st, sid);
         }
         let (key, range, map_w) = self.map_info(Ty::Enc(sid))?;
@@ -439,6 +442,9 @@ impl Lowerer<'_> {
         } else {
             self.expr(&b.set, env, st)
         };
+        if self.expr_unwind {
+            return None;
+        }
         // Preserve TLC iteration order whenever the body may create strings
         // or perform volatile effects; otherwise order only matters for
         // errors, which the interpreter reports.
@@ -448,12 +454,23 @@ impl Lowerer<'_> {
             return None;
         }
         let t = self.temp(ety);
+        if ety == Ty::Int {
+            if let Shape::Int { lo, hi } = &key {
+                self.temp_ranges.insert(t, (*lo, *hi));
+            }
+        }
         let x = temp_ref(ety, t);
         let rank = self.map_key_rank(&key, x.clone(), false)?;
         let (env2, check) = self.bind_elem(&b.vars, &x, env)?;
         let rsid = self.sid(&range);
-        let v = self.expr_into(body, &env2, st, rsid);
+        let v = self.with_keep_lazy(false, |this| this.expr_into(body, &env2, st, rsid));
+        if self.expr_unwind || (self.keep_lazy && !self.total_filter_predicate(&v)) {
+            return None;
+        }
         let value = binders::checked(check, self.coerce_enc(v, rsid));
+        if self.keep_lazy && !self.total_filter_predicate(&value) {
+            return None;
+        }
         Some(Expr::new(Ty::Enc(sid), ExprKind::MapBuild { bind: t, set: src, rank, value, witness }))
     }
 

@@ -146,12 +146,45 @@ fn deferred_argument_errors_are_owned_and_mode_isolated() {
         assert_eq!(state_ip.eval(&local, &frame_bound, &other).unwrap(), Value::Int(2));
     }
 
-    // Cross-mode ThunkMemo isolation: mode 1 Ok never leaks to mode 0, while
-    // mode 0 Ok satisfies mode 1 and clears a pending mode 1 poison bit.
-    let lazy_ok = ThunkMemo::new(0);
-    let _ = lazy_ok.get_or_init(true, || Ok(Value::Int(7)));
-    assert_eq!(lazy_ok.get(true).and_then(|r| r.as_ref().ok()), Some(&Value::Int(7)));
-    assert!(lazy_ok.get(false).is_none(), "keep_lazy Ok must never leak into strict mode");
+    // Cross-mode ThunkMemo semantics (TLC `LazyValue.getCachedValue` +
+    // `EvalControl.semanticallyEquivalent`):
+    // - A `LazyFcn` resolved in mode 1 (`keep_lazy = true`) must never leak
+    //   into mode 0 (strict).
+    // - A concrete non-lazy value (`!v.has_lazy_callable()`) resolved in mode 1
+    //   is reused by subsequent mode 0 reads and clears mode 0 poison.
+    // - Mode 0 Ok satisfies mode 1 and clears a pending mode 1 poison bit.
+    let lazy_fcn_val = ip
+        .eval(
+            &Expr::new(
+                ExprKind::FnConstruct {
+                    bounds: vec![Bound {
+                        vars: BoundVars::Many(vec![param]),
+                        set: Expr::new(ExprKind::SetEnum(vec![Expr::new(ExprKind::Num(1), Span::default())]), Span::default()),
+                    }],
+                    body: Expr::new(ExprKind::Local(param), Span::default()),
+                },
+                Span::default(),
+            ),
+            &Env::default(),
+            &Ctx::NONE.lazy(true),
+        )
+        .unwrap();
+    assert!(lazy_fcn_val.has_lazy_callable(), "KeepLazy FnConstruct yields a LazyFcn");
+    let lazy_callable = ThunkMemo::new(0);
+    let _ = lazy_callable.get_or_init(true, || Ok(lazy_fcn_val.clone()));
+    assert!(lazy_callable.get(true).and_then(|r| r.as_ref().ok()).is_some());
+    assert!(lazy_callable.get(false).is_none(), "keep_lazy LazyFcn must never leak into strict mode");
+
+    let lazy_concrete = ThunkMemo::from_err(0, false, EvalError::new("strict fail"), DeferPurity::Constant);
+    assert!(lazy_concrete.is_poisoned_in(false));
+    let _ = lazy_concrete.get_or_init(true, || Ok(Value::Int(7)));
+    assert_eq!(lazy_concrete.get(true).and_then(|r| r.as_ref().ok()), Some(&Value::Int(7)));
+    assert_eq!(
+        lazy_concrete.get(false).and_then(|r| r.as_ref().ok()),
+        Some(&Value::Int(7)),
+        "concrete non-lazy value resolved under keep_lazy must satisfy subsequent strict reads (TLC LazyValue)"
+    );
+    assert!(!lazy_concrete.is_poisoned_in(false), "concrete keep_lazy Ok must clear strict poison");
 
     let pending_lazy = ThunkMemo::poisoned_pending(0, true, DeferPurity::Constant);
     assert!(pending_lazy.is_poisoned_in(true));
@@ -164,6 +197,68 @@ fn deferred_argument_errors_are_owned_and_mode_isolated() {
     let local = Expr::new(ExprKind::Local(param), Span::default());
     assert!(ip.eval(&local, &strict_bound, &Ctx::NONE).is_err());
     assert!(ip.eval(&local, &lazy_bound, &Ctx::NONE.lazy(true)).is_err());
+}
+
+#[test]
+fn active_frame_thunk_memo_shares_within_frame_and_isolates_branches_and_primes() {
+    let (ip, param, _) = interpreter();
+    let args = [Expr::new(ExprKind::Var(VarId(0)), Span::default())];
+    let state = [Value::Int(42)];
+    let next1 = [Some(Value::Int(10))];
+    let next2 = [Some(Value::Int(20))];
+
+    // Binding in an action context produces an active-frame memo.
+    let bind_cx = Ctx::action(&state, &next1, 0);
+    let bound = ip.bind_params(&[param], &args, &Env::default(), &bind_cx, Env::default(), true, false, false).unwrap();
+    let Some(Binding::Thunk(thunk)) = bound.lookup(param) else { panic!("active-frame thunk") };
+    let memo = thunk.memo.as_ref().expect("active-frame memo");
+    assert!(memo.is_active_frame());
+
+    // After an unrelated assignment advances `state_frame_id`, reads in the
+    // new active frame share across `keep_lazy -> strict` for concrete values.
+    let later_cx = Ctx::action(&state, &next1, 0);
+    assert_ne!(later_cx.state_frame_id(), bind_cx.state_frame_id());
+    let local = Expr::new(ExprKind::Local(param), Span::default());
+    assert_eq!(ip.eval(&local, &bound, &later_cx.lazy(true)).unwrap(), Value::Int(42));
+    assert_eq!(memo.get_active(later_cx.state_frame_id(), false).and_then(Result::ok), Some(Value::Int(42)));
+    assert_eq!(ip.eval(&local, &bound, &later_cx).unwrap(), Value::Int(42));
+
+    // Primed reads bypass and do not clobber the active unprimed frame slot.
+    let primed_cx = later_cx.primed();
+    assert_eq!(ip.eval(&local, &bound, &primed_cx).unwrap(), Value::Int(10));
+    assert_eq!(memo.get_active(later_cx.state_frame_id(), false).and_then(Result::ok), Some(Value::Int(42)));
+
+    // An independent branch (new `state_frame_id`) does not observe the
+    // earlier branch's cached entry, and re-stamps cleanly for its own frame.
+    let branch_cx = Ctx::action(&state, &next2, 0);
+    assert_ne!(branch_cx.state_frame_id(), later_cx.state_frame_id());
+    assert!(memo.get_active(branch_cx.state_frame_id(), false).is_none());
+    assert_eq!(ip.eval(&local, &bound, &branch_cx.lazy(true)).unwrap(), Value::Int(42));
+    assert_eq!(memo.get_active(branch_cx.state_frame_id(), false).and_then(Result::ok), Some(Value::Int(42)));
+    assert!(memo.get_active(later_cx.state_frame_id(), false).is_none());
+
+    // A `LazyFcn` stored under `keep_lazy = true` in an active-frame memo
+    // still never leaks into strict (`keep_lazy = false`) reads.
+    let lazy_fcn = ip
+        .eval(
+            &Expr::new(
+                ExprKind::FnConstruct {
+                    bounds: vec![Bound {
+                        vars: BoundVars::Many(vec![LocalId(0)]),
+                        set: Expr::new(ExprKind::SetEnum(vec![Expr::new(ExprKind::Num(1), Span::default())]), Span::default()),
+                    }],
+                    body: Expr::new(ExprKind::Num(1), Span::default()),
+                },
+                Span::default(),
+            ),
+            &Env::default(),
+            &Ctx::NONE.lazy(true),
+        )
+        .unwrap();
+    let active_lazy = ThunkMemo::active_frame();
+    let _ = active_lazy.store_active(99, true, Ok(lazy_fcn));
+    assert!(active_lazy.get_active(99, true).and_then(Result::ok).is_some());
+    assert!(active_lazy.get_active(99, false).is_none(), "active-frame keep_lazy LazyFcn must never leak into strict mode");
 }
 
 #[test]

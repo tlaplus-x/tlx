@@ -455,20 +455,65 @@ const fn purity_bits(purity: DeferPurity) -> u8 {
     }
 }
 
+#[inline]
+fn read_slot(cells: [Option<&crate::error::EResult<Value>>; 2], keep_lazy: bool) -> Option<&crate::error::EResult<Value>> {
+    if !keep_lazy {
+        if let Some(res @ Ok(v)) = cells[1] {
+            if !v.has_lazy_callable() {
+                return Some(res);
+            }
+        }
+        return cells[0];
+    }
+    if let Some(res) = cells[1] {
+        return Some(res);
+    }
+    match cells[0] {
+        Some(res @ Ok(_)) => Some(res),
+        _ => None,
+    }
+}
+
+struct ActiveFrameSlot {
+    frame_id: u64,
+    cells: [Option<crate::error::EResult<Value>>; 2],
+}
+
+enum MemoStorage {
+    /// Fixed-frame (`owner_frame_id == 0` for constant, or a fixed non-zero
+    /// `state_frame_id`): lock-free write-once cells for strict (`[0]`) and
+    /// `keep_lazy` (`[1]`) outcomes.
+    Fixed { cells: [std::sync::OnceLock<crate::error::EResult<Value>>; 2], owner_frame_id: u64 },
+    /// Active-frame call-by-need cache for action state arguments (matching
+    /// TLC's `LazyValue`): stamped on first unprimed read with the active
+    /// `cx.state_frame_id()`, shared across reads in that exact frame even when
+    /// binding happened before an earlier assignment, and reset when a new
+    /// unprimed frame (such as an independent branch) reads the binding.
+    Active(std::sync::Mutex<ActiveFrameSlot>),
+}
+
 /// Two-mode (`!keep_lazy` and `keep_lazy`), frame-isolated memo cell attached
 /// to a [`Thunk`].
 ///
-/// Each cell is stamped with `owner_frame_id`:
+/// Fixed-frame cells are stamped with `owner_frame_id`:
 /// - `0` when the thunk's expression was proven constant-level (state- and
 ///   action-independent), valid in every `Ctx::state_frame_id`,
 /// - a non-zero monotonic `Ctx::state_frame_id` otherwise, valid only while
 ///   reading in that exact state valuation (`matches_frame`).
 ///
+/// Active-frame cells ([`Self::active_frame`]) are used for action-level
+/// call-by-need state arguments whose binding occurs before assignments or
+/// disjunction branches advance `Ctx::state_frame_id`: they key their cached
+/// strict/lazy slots on the active unprimed `state_frame_id` at read time,
+/// keeping primed reads and independent branches isolated.
+///
 /// Slot `0` caches strict (`!keep_lazy`) outcomes (`Ok(v)` or non-depth
 /// `Err(e)`); slot `1` caches `keep_lazy` outcomes.
 ///
-/// Cross-mode soundness rules:
-/// - `get(false)` reads only slot `0`, so a `LazyFcn` cached under
+/// Cross-mode soundness rules (enforced uniformly by `read_slot`):
+/// - `get(false)` reuses a concrete non-lazy `Ok(v)` (`!v.has_lazy_callable()`)
+///   already resolved in slot `1` (matching TLC's `LazyValue.getCachedValue`),
+///   and otherwise reads slot `0`, so a `LazyFcn` / `CustomSet` cached under
 ///   `keep_lazy = true` never leaks into a strict reader.
 /// - `get(true)` returns slot `1` if populated, or slot `0`'s `Ok(v)` (a
 ///   strictly materialized value is also valid lazily), and never returns
@@ -483,16 +528,28 @@ const fn purity_bits(purity: DeferPurity) -> u8 {
 /// steps skip walking the thunk chain in O(1) without losing `StateLevel` /
 /// `FrameAction` distinctions.
 pub struct ThunkMemo {
-    cells: [std::sync::OnceLock<crate::error::EResult<Value>>; 2],
+    storage: MemoStorage,
     flags: u8,
-    owner_frame_id: u64,
 }
 
 impl ThunkMemo {
-    /// An empty, non-poisoned memo cell scoped to `owner_frame_id` without a
-    /// `DeferPurity` proof.
+    /// An empty, non-poisoned fixed-frame memo cell scoped to `owner_frame_id`
+    /// without a `DeferPurity` proof.
     pub fn new(owner_frame_id: u64) -> Self {
-        Self { cells: Default::default(), flags: 0, owner_frame_id }
+        Self { storage: MemoStorage::Fixed { cells: Default::default(), owner_frame_id }, flags: 0 }
+    }
+
+    /// An empty, non-poisoned active-frame memo cell for action state
+    /// arguments, keyed by the active unprimed `Ctx::state_frame_id` at read
+    /// time.
+    pub(crate) fn active_frame() -> Self {
+        Self { storage: MemoStorage::Active(std::sync::Mutex::new(ActiveFrameSlot { frame_id: 0, cells: [None, None] })), flags: 0 }
+    }
+
+    /// Whether this memo cell is an active-frame cache (`Self::active_frame`).
+    #[inline]
+    pub(crate) fn is_active_frame(&self) -> bool {
+        matches!(self.storage, MemoStorage::Active(_))
     }
 
     /// An empty, non-poisoned memo cell whose expression has already been
@@ -500,7 +557,7 @@ impl ThunkMemo {
     pub(crate) fn effect_free(owner_frame_id: u64, purity: DeferPurity) -> Self {
         debug_assert!(!purity.is_impure());
         debug_assert!(owner_frame_id != 0 || purity == DeferPurity::Constant);
-        Self { cells: Default::default(), flags: purity_bits(purity), owner_frame_id }
+        Self { storage: MemoStorage::Fixed { cells: Default::default(), owner_frame_id }, flags: purity_bits(purity) }
     }
 
     /// A memo cell pre-populated with a non-depth evaluation error in mode
@@ -510,7 +567,7 @@ impl ThunkMemo {
         debug_assert!(owner_frame_id != 0 || purity == DeferPurity::Constant);
         let cells: [std::sync::OnceLock<crate::error::EResult<Value>>; 2] = Default::default();
         let _ = cells[keep_lazy as usize].set(Err(err));
-        Self { cells, flags: mode_bit(keep_lazy) | purity_bits(purity), owner_frame_id }
+        Self { storage: MemoStorage::Fixed { cells, owner_frame_id }, flags: mode_bit(keep_lazy) | purity_bits(purity) }
     }
 
     /// An empty memo cell marked poisoned in mode `keep_lazy` because its
@@ -519,51 +576,93 @@ impl ThunkMemo {
     pub(crate) fn poisoned_pending(owner_frame_id: u64, keep_lazy: bool, purity: DeferPurity) -> Self {
         debug_assert!(!purity.is_impure());
         debug_assert!(owner_frame_id != 0 || purity == DeferPurity::Constant);
-        Self { cells: Default::default(), flags: mode_bit(keep_lazy) | purity_bits(purity), owner_frame_id }
+        Self { storage: MemoStorage::Fixed { cells: Default::default(), owner_frame_id }, flags: mode_bit(keep_lazy) | purity_bits(purity) }
     }
 
-    /// Whether this memo cell is valid for reading/populating in `frame_id`:
-    /// constant-level memos (`owner_frame_id == 0`) match every frame, while
-    /// frame-scoped memos match only their originating `state_frame_id`.
+    /// Whether this fixed-frame memo cell is valid for reading/populating in
+    /// `frame_id`: constant-level memos (`owner_frame_id == 0`) match every
+    /// frame, fixed frame-scoped memos match only their originating
+    /// `state_frame_id`, and active-frame memos return `false` (they are read
+    /// via [`Self::get_active`] / [`Self::store_active`]).
     #[inline]
     pub fn matches_frame(&self, frame_id: u64) -> bool {
-        self.owner_frame_id == 0 || self.owner_frame_id == frame_id
+        match &self.storage {
+            MemoStorage::Fixed { owner_frame_id, .. } => *owner_frame_id == 0 || *owner_frame_id == frame_id,
+            MemoStorage::Active(_) => false,
+        }
     }
 
-    /// The originating `state_frame_id` (`0` for constant-level memos).
+    /// The originating `state_frame_id` (`0` for constant-level or unpopulated
+    /// active-frame memos).
     #[inline]
     pub fn owner_frame_id(&self) -> u64 {
-        self.owner_frame_id
+        match &self.storage {
+            MemoStorage::Fixed { owner_frame_id, .. } => *owner_frame_id,
+            MemoStorage::Active(lock) => lock.lock().unwrap_or_else(|e| e.into_inner()).frame_id,
+        }
     }
 
     /// The cached evaluation outcome usable in mode `keep_lazy`, if already
-    /// populated. Callers must check [`Self::matches_frame`] first.
+    /// populated in this fixed-frame memo. Callers must check
+    /// [`Self::matches_frame`] first.
     #[inline]
     pub fn get(&self, keep_lazy: bool) -> Option<&crate::error::EResult<Value>> {
-        if !keep_lazy {
-            return self.cells[0].get();
-        }
-        if let Some(res) = self.cells[1].get() {
-            return Some(res);
-        }
-        match self.cells[0].get() {
-            Some(res @ Ok(_)) => Some(res),
-            _ => None,
+        match &self.storage {
+            MemoStorage::Fixed { cells, .. } => read_slot([cells[0].get(), cells[1].get()], keep_lazy),
+            MemoStorage::Active(_) => None,
         }
     }
 
-    /// Populate mode `keep_lazy`'s slot if empty and return a reference to the
-    /// stored result. Callers must check [`Self::matches_frame`] first.
+    /// Populate mode `keep_lazy`'s slot if empty in this fixed-frame memo and
+    /// return a reference to the stored result. Callers must check
+    /// [`Self::matches_frame`] first.
     #[inline]
     pub fn get_or_init(&self, keep_lazy: bool, f: impl FnOnce() -> crate::error::EResult<Value>) -> &crate::error::EResult<Value> {
-        self.cells[keep_lazy as usize].get_or_init(f)
+        match &self.storage {
+            MemoStorage::Fixed { cells, .. } => cells[keep_lazy as usize].get_or_init(f),
+            MemoStorage::Active(_) => unreachable!("get_or_init called on active-frame ThunkMemo"),
+        }
+    }
+
+    /// Look up the cached outcome for `frame_id` and `keep_lazy` in an
+    /// active-frame memo. Returns `None` on frame mismatch or cache miss.
+    #[inline]
+    pub(crate) fn get_active(&self, frame_id: u64, keep_lazy: bool) -> Option<crate::error::EResult<Value>> {
+        let MemoStorage::Active(lock) = &self.storage else { return None };
+        let slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.frame_id != frame_id {
+            return None;
+        }
+        read_slot([slot.cells[0].as_ref(), slot.cells[1].as_ref()], keep_lazy).cloned()
+    }
+
+    /// Store `res` for `(frame_id, keep_lazy)` in an active-frame memo,
+    /// resetting any cached entries from an earlier frame so independent
+    /// branches stay isolated while reads in the same active frame share.
+    #[inline]
+    pub(crate) fn store_active(&self, frame_id: u64, keep_lazy: bool, res: crate::error::EResult<Value>) -> crate::error::EResult<Value> {
+        let MemoStorage::Active(lock) = &self.storage else {
+            unreachable!("store_active called on fixed-frame ThunkMemo");
+        };
+        let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.frame_id != frame_id {
+            slot.frame_id = frame_id;
+            slot.cells = [None, None];
+        }
+        slot.cells[keep_lazy as usize].get_or_insert(res).clone()
     }
 
     /// Whether any populated mode slot currently holds an `Ok(v)` matching
     /// `pred`.
     #[inline]
     pub(crate) fn any_ok(&self, pred: impl Fn(&Value) -> bool) -> bool {
-        self.cells.iter().any(|c| c.get().is_some_and(|r| r.as_ref().is_ok_and(&pred)))
+        match &self.storage {
+            MemoStorage::Fixed { cells, .. } => cells.iter().any(|c| c.get().is_some_and(|r| r.as_ref().is_ok_and(&pred))),
+            MemoStorage::Active(lock) => {
+                let slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+                slot.cells.iter().any(|c| c.as_ref().is_some_and(|r| r.as_ref().is_ok_and(&pred)))
+            }
+        }
     }
 
     /// Bitmask of modes (`0b01` strict, `0b10` `keep_lazy`) in which this cell
@@ -571,15 +670,23 @@ impl ThunkMemo {
     /// has not yet resolved to `Ok(_)`.
     #[inline]
     pub fn poisoned_mask(&self) -> u8 {
-        let strict = match self.cells[0].get() {
-            Some(Ok(_)) => false,
-            Some(Err(_)) => true,
-            None => (self.flags & STRICT_MODE_BIT) != 0,
+        let MemoStorage::Fixed { cells, .. } = &self.storage else {
+            return 0;
         };
-        let lazy = match self.cells[1].get() {
+        let concrete_lazy_ok = matches!(cells[1].get(), Some(Ok(v)) if !v.has_lazy_callable());
+        let strict = if concrete_lazy_ok {
+            false
+        } else {
+            match cells[0].get() {
+                Some(Ok(_)) => false,
+                Some(Err(_)) => true,
+                None => (self.flags & STRICT_MODE_BIT) != 0,
+            }
+        };
+        let lazy = match cells[1].get() {
             Some(Ok(_)) => false,
             Some(Err(_)) => true,
-            None => !matches!(self.cells[0].get(), Some(Ok(_))) && (self.flags & LAZY_MODE_BIT) != 0,
+            None => !matches!(cells[0].get(), Some(Ok(_))) && (self.flags & LAZY_MODE_BIT) != 0,
         };
         ((strict as u8) * STRICT_MODE_BIT) | ((lazy as u8) * LAZY_MODE_BIT)
     }

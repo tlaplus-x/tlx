@@ -36,29 +36,37 @@ pub(crate) fn except<U>(
     updates: &[U],
     env: &Env,
     unchanged: Unchanged,
+    keep_lazy: bool,
     mut keys: impl FnMut(&U) -> EResult<Vec<Value>>,
     mut rhs: impl FnMut(&U, &Env) -> EResult<Value>,
 ) -> EResult<Value> {
     let mut v: Option<Value> = None;
     for u in updates {
         let keys = keys(u)?;
-        let next = update(v.as_ref().unwrap_or(&base), &keys, env, unchanged, &mut |env: &Env| rhs(u, env))?;
+        let next = update(v.as_ref().unwrap_or(&base), &keys, env, unchanged, keep_lazy, &mut |env: &Env| rhs(u, env))?;
         v = Some(next);
     }
     Ok(v.unwrap_or_else(|| base.into_owned()))
 }
 
 /// `[v EXCEPT ![k1][k2]... = rhs]` with `@` bound to the old value.
-fn update<F: FnMut(&Env) -> EResult<Value>>(v: &Value, keys: &[Value], env: &Env, unchanged: Unchanged, rhs: &mut F) -> EResult<Value> {
+fn update<F: FnMut(&Env) -> EResult<Value>>(
+    v: &Value,
+    keys: &[Value],
+    env: &Env,
+    unchanged: Unchanged,
+    keep_lazy: bool,
+    rhs: &mut F,
+) -> EResult<Value> {
     match keys.split_first() {
         None => rhs(&env.bind_val(AT, v.clone())),
         Some((k, rest)) => {
             // TLC warns and leaves the function unchanged when the key is
             // not in its domain.
-            let Some(old) = ops::select(v, k)? else {
+            let Some(old) = ops::select_with_lazy(v, k, keep_lazy)? else {
                 return Ok(v.clone());
             };
-            let new = update(&old, rest, env, unchanged, rhs)?;
+            let new = update(&old, rest, env, unchanged, keep_lazy, rhs)?;
             // Preserve the replacement's domain witness even when its
             // function pairs share storage with the old value (`same_rep`).
             if unchanged == Unchanged::Keep && same_rep(&old, &new) && !matches!(v, Value::LazyFcn(_)) {
@@ -106,6 +114,7 @@ mod tests {
             updates,
             &Env::default(),
             unchanged,
+            false,
             |(keys, _)| Ok(keys.clone()),
             |(_, rhs), env| {
                 calls.set(calls.get() + 1);
@@ -193,6 +202,7 @@ mod tests {
             &[1, 2],
             &Env::default(),
             Unchanged::Rebuild,
+            false,
             |&u| if u == 2 { Err(crate::EvalError::new("key failed")) } else { Ok(vec![int(u)]) },
             |_, env| {
                 key_calls.set(key_calls.get() + 1);

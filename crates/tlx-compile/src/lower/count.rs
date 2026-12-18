@@ -235,7 +235,15 @@ impl Lowerer<'_> {
         if depth >= RECURSION_UNROLL {
             return Ok(Expr::new(Ty::Int, ExprKind::Fail("recursion deeper than the compiled unrolling".into())));
         }
-        match self.prepare_fn_app(&bounds, args, &fenv, env, st)? {
+        let mark = self.frame.snapshot();
+        let prep = match self.prepare_fn_app(&bounds, args, &fenv, env, st) {
+            Ok(prep) => prep,
+            Err(err) => {
+                self.frame.restore(mark);
+                return Err(err);
+            }
+        };
+        match prep {
             stmt::FnAppPrep::Fail { lets, msg } => Ok(let_in(lets.into_iter().rev(), Expr::new(Ty::Int, ExprKind::Fail(msg.into())))),
             stmt::FnAppPrep::Ready { lets, domain_check, tuple_check, env: env2 } => {
                 let body_expr = match tuple_check {
