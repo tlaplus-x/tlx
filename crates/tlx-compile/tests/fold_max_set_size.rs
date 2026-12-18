@@ -1,10 +1,14 @@
-//! Regression test for `-maxSetSize` enforcement in filtered
-//! `FoldFunctionOnSet` lowering. Kept in its own test binary because
-//! `tlx_value::limits::set_max_set_size` mutates process-wide state.
+//! Regression tests for `-maxSetSize` enforcement in filtered
+//! `FoldFunctionOnSet` and constant Cartesian product lowering. Kept in its
+//! own test binary because `tlx_value::limits::set_max_set_size` mutates
+//! process-wide state.
+
+#[path = "support/backends.rs"]
+mod backends;
 
 use std::sync::Arc;
 
-use tlx_compile::enc;
+use tlx_compile::enc::{self, EncModel};
 use tlx_runtime::{explore, Options, Outcome};
 use tlx_testkit::diff::Harness;
 use tlx_testkit::{module, spec};
@@ -81,4 +85,85 @@ Inv == f \in [1..hi -> 1..20] /\ DOMAIN f = 1..hi /\ Cardinality(DOMAIN f) = hi
     let (_, compiled_map) = enc::check(base_map, &opts, 4).expect("enc::check");
     assert_eq!(compiled_map.outcome, interp_map.outcome);
     assert_eq!(compiled_map.stats.distinct, interp_map.stats.distinct);
+}
+
+fn assert_const_product_max_set_size_case(mod_name: &str, label: &str, def_a: &str, init_s: &str, inv_expr: &str, expect_err: bool) {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
+    let src = module(
+        mod_name,
+        &format!(
+            r#"EXTENDS Integers, FiniteSets
+VARIABLE s
+{def_a}
+Init == s = {init_s}
+Next == UNCHANGED s
+Inv == {inv_expr}
+"#
+        ),
+    );
+    let h = Harness::new(&src, cfg);
+    let base = Arc::new(spec::load(&src, cfg));
+    base.ip.set_compatibility(true);
+    let interp = explore(base.as_ref(), &opts);
+    if expect_err {
+        assert!(
+            matches!(&interp.outcome, Outcome::Error(e) if e.message.contains("too many elements")),
+            "{label}: expected interpreter maxSetSize error, got {:?}",
+            interp.outcome
+        );
+    } else {
+        assert_eq!(interp.outcome, Outcome::Ok, "{label}: expected interpreter Ok");
+    }
+    for paranoid in [false, true] {
+        for (backend, settings) in backends::backends(paranoid) {
+            let model = EncModel::new(base.clone(), h.layout.clone(), vec![], &settings);
+            let got = explore(&model, &opts);
+            if expect_err {
+                assert!(
+                    matches!(&got.outcome, Outcome::Error(e) if e.message.contains("too many elements")),
+                    "{label} [{backend}, paranoid={paranoid}]: expected maxSetSize error, got {:?}",
+                    got.outcome
+                );
+            } else {
+                assert_eq!(got.outcome, Outcome::Ok, "{label} [{backend}, paranoid={paranoid}]: expected Ok");
+                assert_eq!(got.stats.distinct, interp.stats.distinct, "{label} [{backend}, paranoid={paranoid}] distinct");
+                assert_eq!(got.stats.generated, interp.stats.generated, "{label} [{backend}, paranoid={paranoid}] generated");
+            }
+        }
+    }
+}
+
+/// Under `-maxSetSize 10`, verify constant Cartesian product materialization
+/// limits across interpreter, IR, C, JIT, and `TLX_PARANOID=1` in both
+/// orientations:
+/// 1. Overlapping union with 16 raw elements (> 10) -> 8 distinct fails in
+///    `Cardinality(A \X s)` and `Cardinality(s \X A)`.
+/// 2. Within-limit union (8 raw <= 10) and streaming-exempt `SUBSET (1..3)` /
+///    `SUBSET (1..4)` succeed in `Cardinality`.
+/// 3. Overlapping union with 8 raw elements (<= 10) paired with a 2-element
+///    partner attempts 8 * 2 = 16 product appends in `\A p \in A \X s` / `s \X A`
+///    and fails with `"too many elements"`, while `Cardinality(...) = 8` succeeds.
+#[test]
+fn const_product_respects_max_set_size_before_dedup_both_orientations() {
+    tlx_value::limits::set_max_set_size(10);
+
+    let cases: &[(&str, &str, &str, &str, bool)] = &[
+        ("cup_left_over_max", "A == (SUBSET (1..3)) \\cup (SUBSET (1..3))", "{0}", "Cardinality(A \\X s) = 8", true),
+        ("cup_right_over_max", "A == (SUBSET (1..3)) \\cup (SUBSET (1..3))", "{0}", "Cardinality(s \\X A) = 8", true),
+        ("cup_left_within", "A == (SUBSET {1, 2}) \\cup (SUBSET {1, 2})", "{0}", "Cardinality(A \\X s) = 4", false),
+        ("cup_right_within", "A == (SUBSET {1, 2}) \\cup (SUBSET {1, 2})", "{0}", "Cardinality(s \\X A) = 4", false),
+        ("subset_left_stream", "A == SUBSET (1..3)", "{0}", "Cardinality(A \\X s) = 8", false),
+        ("subset_right_stream", "A == SUBSET (1..3)", "{0}", "Cardinality(s \\X A) = 8", false),
+        ("subset4_left_stream", "A == SUBSET (1..4)", "{0}", "Cardinality(A \\X s) = 16", false),
+        ("subset4_right_stream", "A == SUBSET (1..4)", "{0}", "Cardinality(s \\X A) = 16", false),
+        ("quant_left_over_raw_prod", "A == (SUBSET {1, 2}) \\cup (SUBSET {1, 2})", "{1, 2}", "\\A p \\in A \\X s : p[2] > 0", true),
+        ("quant_right_over_raw_prod", "A == (SUBSET {1, 2}) \\cup (SUBSET {1, 2})", "{1, 2}", "\\A p \\in s \\X A : p[1] > 0", true),
+        ("card_left_over_raw_prod", "A == (SUBSET {1, 2}) \\cup (SUBSET {1, 2})", "{1, 2}", "Cardinality(A \\X s) = 8", false),
+        ("card_right_over_raw_prod", "A == (SUBSET {1, 2}) \\cup (SUBSET {1, 2})", "{1, 2}", "Cardinality(s \\X A) = 8", false),
+    ];
+
+    for (idx, (label, def_a, init_s, inv_expr, expect_err)) in cases.iter().enumerate() {
+        assert_const_product_max_set_size_case(&format!("ConstProdMax{idx}"), label, def_a, init_s, inv_expr, *expect_err);
+    }
 }

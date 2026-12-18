@@ -11,37 +11,10 @@ use tlx_compile::enc::EncModel;
 use tlx_layout::store::StoreRef;
 use tlx_layout::Shape;
 use tlx_runtime::{explore, Options, Outcome};
-use tlx_testkit::diff::{expr_kinds, stmt_kinds, Harness};
+use tlx_testkit::diff::{stmt_kinds, Harness};
 use tlx_testkit::module;
 
-use crate::support;
-
-/// The IR kinds of every lowered action and invariant of `h`.
-fn all_kinds(h: &Harness) -> BTreeSet<&'static str> {
-    let mut kinds = BTreeSet::new();
-    for f in h.actions.iter().flatten() {
-        stmt_kinds(&f.body, &mut kinds);
-    }
-    for p in &h.invariants {
-        expr_kinds(&p.body, &mut kinds);
-    }
-    kinds
-}
-
-/// Native, without boxed nodes, and equal to the interpreter across closure IR,
-/// generated C, and Cranelift JIT.
-fn assert_native_and_agree(h: &Harness, what: &str, seed: u64) {
-    assert!(h.not_native().is_empty(), "{what}: not native: {:?}", h.not_native());
-    let k = all_kinds(h);
-    assert!(!k.contains("ValOp") && !k.contains("Interp"), "{what}: boxed IR {k:?}");
-    let mut report = h.run_reachable(2_000);
-    h.run_random(&mut tlx_testkit::Rng::new(seed), 200, &mut report);
-    report.assert_ok(what);
-    let (ir, native) = report.totals();
-    assert_eq!(native.unsupported, 0, "{what}: {}", report.render());
-    assert!(ir.agree > 0 && native.agree > 0, "{what}: {}", report.render());
-    support::assert_all_tiers_agree(h, what, 2_000, false);
-}
+use crate::support::{self, all_kinds, assert_native_and_agree};
 
 /// Run `src`/`cfg` through the interpreter (`-tlc`, 1 worker) and through every
 /// compiled backend (`ir`, `c`, and `jit` when enabled) under `TLX_PARANOID=1`,

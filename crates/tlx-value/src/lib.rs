@@ -37,6 +37,6 @@ pub use factor_group::{FactorDesc, FactorGroupSpec};
 pub use intern::Sym;
 pub use lazy::{CustomSet, LazyFcn, LazySet};
 pub use scalarset::ScalarsetLayout;
-pub use value::{FcnDom, FcnKind, SymAtom, Value};
+pub use value::{fold_budget_slice, FcnDom, FcnKind, SymAtom, Value};
 
 pub type Result<T> = std::result::Result<T, ValueError>;

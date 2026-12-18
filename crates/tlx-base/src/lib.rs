@@ -10,6 +10,7 @@ pub mod frame;
 pub mod hash;
 pub mod heap;
 pub mod knobs;
+pub mod math;
 pub mod padded;
 pub mod par;
 pub mod partition;

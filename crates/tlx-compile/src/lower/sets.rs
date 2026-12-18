@@ -11,6 +11,7 @@
 mod dotdot;
 mod lazy;
 mod rank;
+mod times;
 mod witness;
 
 use tlx_layout::layout::bitset_universe;
@@ -66,33 +67,6 @@ impl Lowerer<'_> {
             ExprKind::Const(Value::Interval(lo, hi)) => Some(if hi < lo { Shape::Never } else { Shape::Int { lo: *lo, hi: *hi } }),
             _ => None,
         }
-    }
-
-    /// `x` as a bitset when it is a constant set: in the element shape of
-    /// `like` if that is a bitset universe holding every element, else in the
-    /// constant's own shape. Any other `x` is returned unchanged.
-    fn const_bitset_like(&mut self, x: Expr, like: &Expr) -> Expr {
-        let ExprKind::Const(v) = &*x.kind else { return x };
-        let Ok(v) = v.normalize() else { return x };
-        let Ok(elems) = tlx_value::ops::enumerate_normalized(&v) else { return x };
-        let mut candidates = Vec::new();
-        if let Some(Shape::Set { elem, .. }) = self.shape_of(like.ty) {
-            candidates.push((**elem).clone());
-        }
-        if let Shape::Set { elem, .. } = Shape::of(&v) {
-            candidates.push(*elem);
-        }
-        for elem in candidates {
-            let Some(n) = bitset_universe(&elem) else { continue };
-            if !elems.iter().all(|e| elem.contains_semantic(e)) {
-                continue;
-            }
-            let sid = self.sid(&Shape::Set { elem: Box::new(elem), max_card: n as usize, witness: tlx_layout::SetWitness::Enumerated });
-            if let Some(w) = self.const_words(&v, sid) {
-                return w;
-            }
-        }
-        x
     }
 
     pub(super) fn is_bitset(&self, t: Ty) -> bool {
@@ -439,61 +413,6 @@ impl Lowerer<'_> {
         // to the result's size (unlike a set former, which appends per
         // iteration).
         Some(self.within_set_bound(f))
-    }
-
-    /// `A \X B` of two encoded sets whose element universes multiply to a
-    /// small one: the pairs as a bitset of the product universe, the element
-    /// of the product whose components are in `A` and `B`. Both operands are
-    /// evaluated under `mode` (preserving factor enumeration multiplicity
-    /// under `ActionIter`), and neither can fail once it is an encoded set.
-    /// Wider n-ary products (`A \X B \X C`) return `None` to take the general
-    /// path with every factor intact.
-    pub(super) fn typed_times(&mut self, args: &[hir::Expr], env: &LEnv, st: &St, mode: expr::SetMode) -> Option<Expr> {
-        let [a, b] = args else { return None };
-        let x = self.expr_with_mode(a, env, st, mode);
-        let y = self.expr_with_mode(b, env, st, mode);
-        // A constant operand (`{n} \X CardIdx`) is encoded as a bitset in the
-        // element shape of the other operand when its elements fit there, so
-        // the product's tuples share the encoding of that operand's elements.
-        let x = self.const_bitset_like(x, &y);
-        let y = self.const_bitset_like(y, &x);
-        let x = self.strip_set_witness(x);
-        let y = self.strip_set_witness(y);
-        let (Some(Shape::Set { elem: ea, .. }), Some(Shape::Set { elem: eb, .. })) =
-            (self.shape_of(x.ty).cloned(), self.shape_of(y.ty).cloned())
-        else {
-            return None;
-        };
-        if !self.is_bitset(x.ty) || !self.is_bitset(y.ty) || ea.has_dynamic_witness() || eb.has_dynamic_witness() {
-            return None;
-        }
-        let pair = Shape::Tuple(vec![(*ea).clone(), (*eb).clone()].into());
-        // `bitset_universe` already refuses a product beyond the bitset limit.
-        let n = bitset_universe(&pair)?;
-        let fl = FieldLayout::of_shape(&pair)?;
-        let psid = self.sid(&pair);
-        let rsid = self.sid(&Shape::Set { elem: Box::new(pair), max_card: n as usize, witness: tlx_layout::SetWitness::Enumerated });
-        let (esid, fsid) = (self.sid(&ea), self.sid(&eb));
-        let nw = self.words(rsid);
-        let (xs, bx) = self.share(x);
-        let (ys, by) = self.share(y);
-        let t = self.temp(Ty::Enc(psid));
-        let slot = |loc: FieldLoc, sid| Expr::new(Ty::Enc(sid), ExprKind::Slice { base: temp_ref(Ty::Enc(psid), t), loc });
-        let r0 = self.bit_rank(&xs, &slot(fl.locs[0], esid), true)?;
-        let r1 = self.bit_rank(&ys, &slot(fl.locs[1], fsid), true)?;
-        let m0 = Expr::new(Ty::Bool, ExprKind::BitMember { set: xs, rank: r0 });
-        let m1 = Expr::new(Ty::Bool, ExprKind::BitMember { set: ys, rank: r1 });
-        let mut full = vec![0u64; nw as usize];
-        for r in 0..n {
-            full[(r / 64) as usize] |= 1 << (r % 64);
-        }
-        let full = Expr::new(Ty::Enc(rsid), ExprKind::ConstWords(full.into()));
-        let pred = Expr::new(Ty::Bool, ExprKind::And(vec![m0, m1]));
-        let pairs = Expr::new(Ty::Enc(rsid), ExprKind::Filter { bind: t, set: full, pred });
-        // TLC's `SetOfTuplesValue.toSetEnum` appends one tuple per element of
-        // the product, so `-maxSetSize` applies to its size.
-        let pairs = self.within_set_bound(pairs);
-        Some(let_in(bx, let_in(by, pairs)))
     }
 
     /// `S \subseteq T` for an encoded S: `\A x \in S : x \in T`.

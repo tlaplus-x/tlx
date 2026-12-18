@@ -1,8 +1,11 @@
 //! Shared helpers for the consolidated `tlx-compile` integration test binary.
 
-use std::collections::HashSet;
+mod backends;
+
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
+pub(crate) use backends::backends;
 use tlx_compile::enc::EncModel;
 use tlx_compile::settings::Settings;
 use tlx_eval::InterpModel;
@@ -10,45 +13,40 @@ use tlx_layout::infer::{Hints, Observer};
 use tlx_layout::{Layout, Shape};
 use tlx_runtime::fpset::MIN_SLOTS;
 use tlx_runtime::{explore, FpConfig, Model, Options, Outcome, Report};
-use tlx_testkit::diff::Harness;
+use tlx_testkit::diff::{expr_kinds, stmt_kinds, Harness};
 use tlx_testkit::spec;
-
-/// Compiled backend configurations (`ir`, `c`, and `jit` when enabled) for
-/// normal or `TLX_PARANOID=1` exploration.
-pub(crate) fn backends(paranoid: bool) -> Vec<(&'static str, Settings)> {
-    let p = if paranoid { "1" } else { "0" };
-    let ir = Settings::from_lookup(|k| match k {
-        "TLX_NO_NATIVE" => Some("1".into()),
-        "TLX_PARANOID" => Some(p.into()),
-        _ => None,
-    })
-    .unwrap();
-    let c = Settings::from_lookup(|k| match k {
-        "TLX_JIT" => Some("0".into()),
-        "TLX_NATIVE_SYNC" => Some("1".into()),
-        "TLX_PARANOID" => Some(p.into()),
-        _ => None,
-    })
-    .unwrap();
-    #[cfg(feature = "jit")]
-    {
-        let jit = Settings::from_lookup(|k| match k {
-            "TLX_JIT" => Some("only".into()),
-            "TLX_PARANOID" => Some(p.into()),
-            _ => None,
-        })
-        .unwrap();
-        vec![("ir", ir), ("c", c), ("jit", jit)]
-    }
-    #[cfg(not(feature = "jit"))]
-    {
-        vec![("ir", ir), ("c", c)]
-    }
-}
 
 /// Native-only backend configurations (`c`, plus `jit` when enabled).
 pub(crate) fn native_backends(paranoid: bool) -> Vec<(&'static str, Settings)> {
     backends(paranoid).into_iter().filter(|(name, _)| *name != "ir").collect()
+}
+
+/// The IR node kinds of every lowered action and invariant of `h`.
+pub(crate) fn all_kinds(h: &Harness) -> BTreeSet<&'static str> {
+    let mut kinds = BTreeSet::new();
+    for f in h.actions.iter().flatten() {
+        stmt_kinds(&f.body, &mut kinds);
+    }
+    for p in &h.invariants {
+        expr_kinds(&p.body, &mut kinds);
+    }
+    kinds
+}
+
+/// Assert `h` lowers natively with zero boxed (`ValOp`/`Interp`) nodes and
+/// agrees with the interpreter across closure IR, generated C, and Cranelift
+/// JIT on reachable and seeded random states.
+pub(crate) fn assert_native_and_agree(h: &Harness, what: &str, seed: u64) {
+    assert!(h.not_native().is_empty(), "{what}: not native: {:?}", h.not_native());
+    let k = all_kinds(h);
+    assert!(!k.contains("ValOp") && !k.contains("Interp"), "{what}: boxed IR {k:?}");
+    let mut report = h.run_reachable(2_000);
+    h.run_random(&mut tlx_testkit::Rng::new(seed), 200, &mut report);
+    report.assert_ok(what);
+    let (ir, native) = report.totals();
+    assert_eq!(native.unsupported, 0, "{what}: {}", report.render());
+    assert!(ir.agree > 0 && native.agree > 0, "{what}: {}", report.render());
+    assert_all_tiers_agree(h, what, 2_000, false);
 }
 
 /// Observe all reachable states of `base` via BFS and finalize their inferred
