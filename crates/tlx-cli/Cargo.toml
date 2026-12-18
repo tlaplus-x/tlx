@@ -39,6 +39,10 @@ path = "tests/fold_lowering_budget.rs"
 name = "property_classify"
 path = "tests/property_classify.rs"
 
+[[test]]
+name = "liveness_const_operand"
+path = "tests/liveness_const_operand.rs"
+
 [dependencies]
 tlx-base.workspace = true
 tlx-front.workspace = true

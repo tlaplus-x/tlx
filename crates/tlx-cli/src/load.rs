@@ -12,7 +12,7 @@ use tlx_sema::Program;
 use crate::args::{Args, CliInvariant};
 use crate::out;
 use crate::out::code;
-use crate::report::{EXIT_CONFIG_ERROR, EXIT_LIVENESS_EVAL, EXIT_SAFETY_EVAL, EXIT_SETUP_ERROR};
+use crate::report::{EXIT_CONFIG_ERROR, EXIT_EVAL_ERROR, EXIT_LIVENESS_EVAL, EXIT_SAFETY_EVAL, EXIT_SETUP_ERROR};
 use crate::{cfg_name_error, cfg_subst_error};
 
 /// The cfg file: `-config` or `Spec.cfg`; a relative path that does not
@@ -182,6 +182,7 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<InterpModel, ExitCod
             Some(tlx_eval::ConfigErrorKind::Tautology) => (code::TLC_LIVE_FORMULA_TAUTOLOGY, EXIT_LIVENESS_EVAL),
             Some(tlx_eval::ConfigErrorKind::PropertyFalse) => (code::TLC_CONFIG_ID_HAS_VALUE, EXIT_CONFIG_ERROR),
             Some(tlx_eval::ConfigErrorKind::SpecTrivial) => (code::TLC_CONFIG_SPEC_IS_TRIVIAL, EXIT_CONFIG_ERROR),
+            Some(tlx_eval::ConfigErrorKind::Eval) => (out::kind_code(e.kind), EXIT_EVAL_ERROR),
             None => (code::GENERAL, EXIT_SETUP_ERROR),
         };
         out::error(c, &e.message);

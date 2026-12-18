@@ -17,7 +17,7 @@ use tlx_value::Value;
 use super::spec::{is_action_free, temporal_body};
 use crate::enumerate::partial_successors_at_most;
 use crate::env::Env;
-use crate::error::{EResult, EvalError};
+use crate::error::{ConfigErrorKind, EResult, EvalError};
 use crate::eval::Ctx;
 use crate::interp::Interp;
 
@@ -548,10 +548,10 @@ pub(super) fn live_spec(ip: &Arc<Interp>, props: &[(String, Expr)], spec_tempora
     }
     let mut assumptions = Vec::new();
     for e in spec_temporal {
-        b.assumption(e, &Env::default(), &mut assumptions)?;
+        b.assumption(e, &Env::default(), &mut assumptions).map_err(|e| e.with_config(ConfigErrorKind::Eval))?;
     }
     for (name, e) in props {
-        let f = b.formula(e, &Env::default())?;
+        let f = b.formula(e, &Env::default()).map_err(|e| e.with_config(ConfigErrorKind::Eval))?;
         b.spec.alone.push(f.clone());
         // Non-fairness temporal conjuncts of the spec become antecedents.
         let f = if assumptions.is_empty() { f } else { Ltl::Or(vec![Ltl::Not(Box::new(Ltl::And(assumptions.clone()))), f]) };
@@ -906,7 +906,9 @@ impl Builder<'_> {
             ExprKind::Builtin { op: B::Implies, args } => {
                 Ltl::Or(vec![Ltl::Not(Box::new(self.formula(&args[0], env)?)), self.formula(&args[1], env)?])
             }
-            ExprKind::Builtin { op: B::Equiv, args } => {
+            ExprKind::Builtin { op: B::Equiv, args }
+                if super::spec::is_temporal_expr(self.ip, &args[0]) || super::spec::is_temporal_expr(self.ip, &args[1]) =>
+            {
                 let (a, b) = (self.formula(&args[0], env)?, self.formula(&args[1], env)?);
                 Ltl::Or(vec![Ltl::And(vec![a.clone(), b.clone()]), Ltl::And(vec![neg(a), neg(b)])])
             }
@@ -956,17 +958,22 @@ impl Builder<'_> {
         })
     }
 
-    /// Liveness.astToLiveAppl visits propositional children before collapsing
-    /// a state-level formula into one LNStateAST. Thus a constant boolean
-    /// child can fail at startup even when no initial state exists. Do not
-    /// descend into arbitrary value expressions: their evaluation is lazy.
+    /// `Liveness.astToLiveAppl` visits propositional children under `/\`, `\/`,
+    /// `~`, `=>`, `LET`, and `IF` before collapsing a state-level formula into
+    /// one `LNStateAST`, so a constant boolean child there can fail at startup
+    /// even when no initial state exists. `<=>` (`OPCODE_equiv`) is not in
+    /// TLC's propositional switch: it falls through to the level-based default
+    /// branch (`LNStateAST` for state-level, `LNAction` for action-level)
+    /// without visiting its children unless the entire `<=>` is constant. Do
+    /// not descend into `<=>` or arbitrary value expressions: their evaluation
+    /// is deferred to state/action evaluation.
     fn check_constant_subformulas(&self, e: &Expr, env: &Env) -> EResult<()> {
         if self.ip.is_constant_in(e, env) {
             self.ip.eval_bool(e, env, &Ctx::NONE)?;
             return Ok(());
         }
         match &*e.kind {
-            ExprKind::And(xs) | ExprKind::Or(xs) | ExprKind::Builtin { op: B::Not | B::Implies | B::Equiv, args: xs } => {
+            ExprKind::And(xs) | ExprKind::Or(xs) | ExprKind::Builtin { op: B::Not | B::Implies, args: xs } => {
                 for x in xs {
                     self.check_constant_subformulas(x, env)?;
                 }
@@ -1340,5 +1347,33 @@ mod tests {
         // After compaction: action 0 is `Other` (`x' = 2`), action 1 is `Atom` (`x' = 1`).
         assert_eq!(edge(&live, &ip, 0, 1), [0b10]);
         assert_eq!(edge(&live, &ip, 0, 2), [0b01]);
+    }
+
+    #[test]
+    fn action_equiv_builds_single_action_atom_and_const_eval_error_marks_eval() {
+        let dir = tlx_testkit::TempDir::new("live-equiv-unit");
+        let body = "EXTENDS Integers\n\
+            VARIABLE x\n\
+            Init == x \\in {}\n\
+            Next == UNCHANGED x\n\
+            PropOk == []<>(LET d == 0 IN ((CASE FALSE -> FALSE) <=> (x' = x)))\n\
+            PropErr == (1 \\div 0 = 0) ~> (x = 0)\n";
+        let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+        let cfg_ok = tlx_front::cfg::parse_cfg("INIT Init\nNEXT Next\nPROPERTY PropOk\n").unwrap();
+        let prog_ok = tlx_sema::Program::load(&path, &[]).unwrap();
+        let ip_ok = Interp::new(prog_ok, cfg_ok).unwrap();
+        let model_ok = crate::model::InterpModel::new(ip_ok).unwrap();
+        assert_eq!(model_ok.live.state_atoms.len(), 0);
+        assert_eq!(model_ok.live.action_atoms.len(), 1);
+
+        let cfg_err = tlx_front::cfg::parse_cfg("INIT Init\nNEXT Next\nPROPERTY PropErr\n").unwrap();
+        let prog_err = tlx_sema::Program::load(&path, &[]).unwrap();
+        let ip_err = Interp::new(prog_err, cfg_err).unwrap();
+        let err = match crate::model::InterpModel::new(ip_err) {
+            Ok(_) => panic!("expected startup division-by-zero error"),
+            Err(err) => err,
+        };
+        assert_eq!(err.config, Some(ConfigErrorKind::Eval));
+        assert_eq!(err.kind, tlx_runtime::ErrorKind::DivisionByZero);
     }
 }
