@@ -116,17 +116,54 @@ fn max_lazy_memo_entries() -> usize {
     (MAX_LAZY_MEMO_ENTRIES >> shift).max(MIN_LAZY_MEMO_ENTRIES)
 }
 
+/// Maximum `Value::Interval` span accepted directly as an infallible `MemoKey`
+/// (bounds `Value::hash`'s integer loop so lookup, insertion, rehashing, and
+/// FIFO eviction can never overflow `i32` or stall bounded probes).
+const MAX_MEMO_KEY_INTERVAL: u64 = 65_536;
+
+/// Prepare a memo key for lookup or insertion using `tlx_value`'s shared
+/// hash-key readiness/preparation rules while retaining memo-specific
+/// interval and cheap-key limits under speculative fuel.
+fn prepare_memo_key<'a>(arg: &'a Value, skip_under_fuel: bool) -> tlx_value::Result<Option<std::borrow::Cow<'a, Value>>> {
+    if arg.is_hash_key_ready(Some(MAX_MEMO_KEY_INTERVAL)) {
+        if crate::interp::eval_fuel_active() && skip_under_fuel && !crate::memo::is_cheap_value(arg) {
+            return Ok(None);
+        }
+        return Ok(Some(std::borrow::Cow::Borrowed(arg)));
+    }
+    if crate::interp::eval_fuel_active() && skip_under_fuel {
+        return Ok(None);
+    }
+    match arg.prepare_hash_key() {
+        Ok(prepared) if prepared.is_hash_key_ready(Some(MAX_MEMO_KEY_INTERVAL)) => Ok(Some(std::borrow::Cow::Owned(prepared))),
+        Err(e) if tlx_value::fuel::is_exhausted() || crate::interp::split_probe_aborted() => Err(e),
+        _ => Ok(None),
+    }
+}
+
+/// Canonicalized memo key guaranteed infallible in `Hash` and `Eq` across
+/// `FxMap` lookup, insertion, rehashing, FIFO eviction, and rollback removal.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct MemoKey(Value);
+
+impl std::borrow::Borrow<Value> for MemoKey {
+    fn borrow(&self) -> &Value {
+        &self.0
+    }
+}
+
 #[derive(Default)]
 struct LazyMemoTables {
-    strict: FxMap<Value, tlx_value::Result<Value>>,
-    lazy: FxMap<Value, tlx_value::Result<Value>>,
+    strict: FxMap<MemoKey, tlx_value::Result<Value>>,
+    lazy: FxMap<MemoKey, tlx_value::Result<Value>>,
     /// FIFO insertion order `(keep_lazy, arg)` for bounded eviction across
     /// both modes combined (`strict.len() + lazy.len() <= cap`).
-    order: VecDeque<(bool, Value)>,
+    order: VecDeque<(bool, MemoKey)>,
 }
 
 impl LazyMemoTables {
     fn get(&self, arg: &Value, keep_lazy: bool) -> Option<tlx_value::Result<Value>> {
+        debug_assert!(arg.is_hash_key_ready(Some(MAX_MEMO_KEY_INTERVAL)), "LazyMemoTables::get requires an infallible key");
         if !keep_lazy {
             return self.strict.get(arg).cloned();
         }
@@ -145,7 +182,7 @@ impl LazyMemoTables {
     /// budget `cap` across `strict` and `lazy` when `cap` is `Some` via FIFO
     /// eviction so new entries replace the oldest rather than rejecting new
     /// recursive frontiers. Returns `true` if the entry was inserted/updated.
-    fn insert(&mut self, arg: Value, keep_lazy: bool, value: tlx_value::Result<Value>, cap: Option<usize>) -> bool {
+    fn insert(&mut self, arg: MemoKey, keep_lazy: bool, value: tlx_value::Result<Value>, cap: Option<usize>) -> bool {
         if let Some(cap) = cap {
             let exists = if keep_lazy { self.lazy.contains_key(&arg) } else { self.strict.contains_key(&arg) };
             if !exists {
@@ -170,7 +207,7 @@ impl LazyMemoTables {
         true
     }
 
-    fn remove(&mut self, arg: &Value, keep_lazy: bool) {
+    fn remove(&mut self, arg: &MemoKey, keep_lazy: bool) {
         let removed = if keep_lazy { self.lazy.remove(arg).is_some() } else { self.strict.remove(arg).is_some() };
         if removed && !self.order.is_empty() {
             if self.order.back().is_some_and(|(l, k)| *l == keep_lazy && k == arg) {
@@ -325,40 +362,65 @@ impl LazyMemo {
         })
     }
 
-    fn get(&self, arg: &Value, keep_lazy: bool) -> Option<tlx_value::Result<Value>> {
+    fn get_in_tables(&self, key: &Value, keep_lazy: bool) -> Option<tlx_value::Result<Value>> {
         if let Some(tables) = self.pure.get() {
-            if let Some(res) = tables.lock().unwrap_or_else(|e| e.into_inner()).get(arg, keep_lazy) {
+            if let Some(res) = tables.lock().unwrap_or_else(|e| e.into_inner()).get(key, keep_lazy) {
                 return Some(res);
             }
         }
         if let Some(tables) = self.effectful.get() {
-            if let Some(res) = tables.lock().unwrap_or_else(|e| e.into_inner()).get(arg, keep_lazy) {
+            if let Some(res) = tables.lock().unwrap_or_else(|e| e.into_inner()).get(key, keep_lazy) {
                 return Some(res);
             }
         }
         None
     }
 
+    fn get(&self, arg: &Value, keep_lazy: bool) -> tlx_value::Result<Option<tlx_value::Result<Value>>> {
+        if self.pure.get().is_none() && self.effectful.get().is_none() {
+            return Ok(None);
+        }
+        let Some(key) = prepare_memo_key(arg, self.effectful.get().is_none())? else {
+            return Ok(None);
+        };
+        Ok(self.get_in_tables(key.as_ref(), keep_lazy))
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn insert(&self, ip: &Interp, body: &Expr, env: &Env, snap: &Snap, arg: Value, keep_lazy: bool, value: tlx_value::Result<Value>) {
+    fn insert(
+        &self,
+        ip: &Interp,
+        body: &Expr,
+        env: &Env,
+        snap: &Snap,
+        arg: Value,
+        keep_lazy: bool,
+        value: tlx_value::Result<Value>,
+    ) -> tlx_value::Result<()> {
         if !self.allows_entry(&arg, &value) {
-            return;
+            return Ok(());
         }
         let recomputable = self.is_recomputable(ip, body, env, snap) && (!ip.program_has_effects || !arg.has_lazy_callable());
+        let key = match prepare_memo_key(&arg, recomputable)? {
+            Some(std::borrow::Cow::Borrowed(_)) => MemoKey(arg),
+            Some(std::borrow::Cow::Owned(prepared)) => MemoKey(prepared),
+            None => return Ok(()),
+        };
         let (tables, cap) = if recomputable {
             (self.pure_tables(ip), Some(max_lazy_memo_entries()))
         } else {
             (self.effectful.get_or_init(Default::default), None)
         };
-        let inserted = tables.lock().unwrap_or_else(|e| e.into_inner()).insert(arg.clone(), keep_lazy, value, cap);
+        let inserted = tables.lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), keep_lazy, value, cap);
         if inserted && ip.effects_memo_undo_wanted() && self.sensitive(ip, body, env) {
             let weak = Arc::downgrade(tables);
             ip.effects_memo_undo(Arc::new(move || {
                 if let Some(tables) = weak.upgrade() {
-                    tables.lock().unwrap_or_else(|e| e.into_inner()).remove(&arg, keep_lazy);
+                    tables.lock().unwrap_or_else(|e| e.into_inner()).remove(&key, keep_lazy);
                 }
             }));
         }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -458,7 +520,7 @@ impl LazyFcn for LambdaFcn {
             return Err(ValueError::new(format!("Attempted to apply function to argument {arg}, which is not in its domain.")));
         }
         if self.kept {
-            if let Some(res) = self.memo.get(arg, keep_lazy) {
+            if let Some(res) = self.memo.get(arg, keep_lazy)? {
                 return res;
             }
         }
@@ -467,9 +529,9 @@ impl LazyFcn for LambdaFcn {
         let res = self.ip.eval(&self.body, &env, &cx);
         if self.kept {
             match &res {
-                Ok(v) => self.memo.insert(&self.ip, &self.body, &self.env, &self.snap, arg.clone(), keep_lazy, Ok(v.clone())),
-                Err(e) if !crate::depth::is_depth_error(e) && !self.memo.sensitive(&self.ip, &self.body, &self.env) => {
-                    self.memo.insert(&self.ip, &self.body, &self.env, &self.snap, arg.clone(), keep_lazy, Err(verr(e.clone())));
+                Ok(v) => self.memo.insert(&self.ip, &self.body, &self.env, &self.snap, arg.clone(), keep_lazy, Ok(v.clone()))?,
+                Err(e) if !e.is_non_cacheable_abort() && !self.memo.sensitive(&self.ip, &self.body, &self.env) => {
+                    self.memo.insert(&self.ip, &self.body, &self.env, &self.snap, arg.clone(), keep_lazy, Err(verr(e.clone())))?;
                 }
                 Err(_) => {}
             }
@@ -532,7 +594,7 @@ impl LazyFcn for RecursiveFcn {
 
     fn apply_with_lazy(&self, arg: &Value, keep_lazy: bool) -> tlx_value::Result<Value> {
         let _depth = crate::depth::Guard::enter(self.body.span).map_err(verr)?;
-        if let Some(res) = self.memo.get(arg, keep_lazy) {
+        if let Some(res) = self.memo.get(arg, keep_lazy)? {
             return res;
         }
         if !ops::member(arg, &self.domain)? {
@@ -550,7 +612,7 @@ impl LazyFcn for RecursiveFcn {
         let env = self.ip.bind_fn_args(&self.bounds, arg, &env).map_err(verr)?;
         let cx = self.snap.ctx().lazy(keep_lazy);
         let v = self.ip.eval(&self.body, &env, &cx).map_err(verr)?;
-        self.memo.insert(&self.ip, &self.body, &self.env, &self.snap, arg.clone(), keep_lazy, Ok(v.clone()));
+        self.memo.insert(&self.ip, &self.body, &self.env, &self.snap, arg.clone(), keep_lazy, Ok(v.clone()))?;
         Ok(v)
     }
 
@@ -998,21 +1060,21 @@ Effect[i \in 1..2] == IF i = 1 THEN IF PrintT("memo pressure effect") THEN 1 ELS
 
         // Combined budget with FIFO eviction applies across strict + lazy tables together.
         let mut tables = LazyMemoTables::default();
-        assert!(tables.insert(Value::Int(1), false, Ok(Value::Int(1)), Some(2)));
-        assert!(tables.insert(Value::Int(2), true, Ok(Value::Int(2)), Some(2)));
+        assert!(tables.insert(MemoKey(Value::Int(1)), false, Ok(Value::Int(1)), Some(2)));
+        assert!(tables.insert(MemoKey(Value::Int(2)), true, Ok(Value::Int(2)), Some(2)));
         // Crossing capacity evicts the oldest entry (strict key 1) and admits new key 3.
-        assert!(tables.insert(Value::Int(3), false, Ok(Value::Int(3)), Some(2)));
+        assert!(tables.insert(MemoKey(Value::Int(3)), false, Ok(Value::Int(3)), Some(2)));
         assert_eq!(tables.mode_len(false) + tables.mode_len(true), 2);
         assert!(tables.get(&Value::Int(1), false).is_none(), "oldest strict key must be evicted");
         assert_eq!(tables.get(&Value::Int(2), true).and_then(Result::ok), Some(Value::Int(2)));
         assert_eq!(tables.get(&Value::Int(3), false).and_then(Result::ok), Some(Value::Int(3)));
         // Next new lazy key evicts the next oldest entry (lazy key 2).
-        assert!(tables.insert(Value::Int(4), true, Ok(Value::Int(4)), Some(2)));
+        assert!(tables.insert(MemoKey(Value::Int(4)), true, Ok(Value::Int(4)), Some(2)));
         assert_eq!(tables.mode_len(false) + tables.mode_len(true), 2);
         assert!(tables.get(&Value::Int(2), true).is_none(), "oldest lazy key must be evicted");
         assert_eq!(tables.get(&Value::Int(4), true).and_then(Result::ok), Some(Value::Int(4)));
         // Updating an existing key stays within cap without evicting siblings.
-        assert!(tables.insert(Value::Int(3), false, Ok(Value::Int(30)), Some(2)));
+        assert!(tables.insert(MemoKey(Value::Int(3)), false, Ok(Value::Int(30)), Some(2)));
         assert_eq!(tables.mode_len(false) + tables.mode_len(true), 2);
         assert_eq!(tables.get(&Value::Int(3), false).and_then(Result::ok), Some(Value::Int(30)));
         assert_eq!(tables.get(&Value::Int(4), true).and_then(Result::ok), Some(Value::Int(4)));
@@ -1023,31 +1085,32 @@ Effect[i \in 1..2] == IF i = 1 THEN IF PrintT("memo pressure effect") THEN 1 ELS
         // Repeated insert + LIFO undo keeps `order` synchronized and empty.
         let mut tables = LazyMemoTables::default();
         for i in 0..512i64 {
-            assert!(tables.insert(Value::Int(i), false, Ok(Value::Int(i)), Some(16)));
-            tables.remove(&Value::Int(i), false);
+            let k = MemoKey(Value::Int(i));
+            assert!(tables.insert(k.clone(), false, Ok(Value::Int(i)), Some(16)));
+            tables.remove(&k, false);
             assert_eq!(tables.order.len(), 0);
             assert_eq!(tables.mode_len(false), 0);
         }
 
         // Removing a non-tail entry and reinserting moves it to the back of the
         // FIFO queue without leaving duplicate/stale entries.
-        assert!(tables.insert(Value::Int(1), false, Ok(Value::Int(1)), Some(3)));
-        assert!(tables.insert(Value::Int(2), true, Ok(Value::Int(2)), Some(3)));
-        assert!(tables.insert(Value::Int(3), false, Ok(Value::Int(3)), Some(3)));
-        tables.remove(&Value::Int(2), true);
+        assert!(tables.insert(MemoKey(Value::Int(1)), false, Ok(Value::Int(1)), Some(3)));
+        assert!(tables.insert(MemoKey(Value::Int(2)), true, Ok(Value::Int(2)), Some(3)));
+        assert!(tables.insert(MemoKey(Value::Int(3)), false, Ok(Value::Int(3)), Some(3)));
+        tables.remove(&MemoKey(Value::Int(2)), true);
         assert_eq!(tables.order.len(), 2);
         // Reinsert key 2 (now newest behind 1 and 3), then insert key 4: key 1
         // (oldest) must be evicted while keys 3, 2, 4 remain.
-        assert!(tables.insert(Value::Int(2), true, Ok(Value::Int(20)), Some(3)));
+        assert!(tables.insert(MemoKey(Value::Int(2)), true, Ok(Value::Int(20)), Some(3)));
         assert_eq!(tables.order.len(), 3);
-        assert!(tables.insert(Value::Int(4), false, Ok(Value::Int(4)), Some(3)));
+        assert!(tables.insert(MemoKey(Value::Int(4)), false, Ok(Value::Int(4)), Some(3)));
         assert_eq!(tables.order.len(), 3);
         assert!(tables.get(&Value::Int(1), false).is_none(), "oldest key 1 must be evicted first");
         assert_eq!(tables.get(&Value::Int(3), false).and_then(Result::ok), Some(Value::Int(3)));
         assert_eq!(tables.get(&Value::Int(2), true).and_then(Result::ok), Some(Value::Int(20)));
         assert_eq!(tables.get(&Value::Int(4), false).and_then(Result::ok), Some(Value::Int(4)));
         // Next insert (key 5) evicts key 3 (older than reinserted key 2).
-        assert!(tables.insert(Value::Int(5), false, Ok(Value::Int(5)), Some(3)));
+        assert!(tables.insert(MemoKey(Value::Int(5)), false, Ok(Value::Int(5)), Some(3)));
         assert_eq!(tables.order.len(), 3);
         assert!(tables.get(&Value::Int(3), false).is_none(), "key 3 must be evicted before reinserted key 2");
         assert_eq!(tables.get(&Value::Int(2), true).and_then(Result::ok), Some(Value::Int(20)));
@@ -1137,6 +1200,29 @@ RecF[i \in {1}] == IF FALSE THEN RecF[i] ELSE [u \in {"A", "B"} |-> CASE u = "A"
         let lazy_res = rec_f.apply_with_lazy(&Value::Int(1), true).unwrap();
         assert!(matches!(lazy_res, Value::LazyFcn(_)));
         assert!(rec_f.apply_with_lazy(&Value::Int(1), false).is_err(), "strict apply must materialize inner body and fail");
+    }
+
+    #[test]
+    fn lazy_memo_tables_eviction_and_lookup_under_tight_fuel_never_panic() {
+        let grid_lazy = ops::product(vec![ops::interval(1, 30), ops::interval(1, 30)]).unwrap();
+        let grid_norm = grid_lazy.normalize().unwrap();
+        assert!(!grid_lazy.is_hash_key_ready(Some(MAX_MEMO_KEY_INTERVAL)));
+        assert!(grid_norm.is_hash_key_ready(Some(MAX_MEMO_KEY_INTERVAL)));
+
+        let mut tables = LazyMemoTables::default();
+        assert!(tables.insert(MemoKey(grid_norm.clone()), false, Ok(Value::Int(1)), Some(2)));
+        assert!(tables.insert(MemoKey(grid_norm.clone()), true, Ok(Value::Int(2)), Some(2)));
+        // Under a 1-step budget, lookup and FIFO eviction of the normalized
+        // `grid_norm` entries across BOTH strict and keep_lazy modes never touch
+        // fuel or panic.
+        tlx_value::fuel::with_fuel(1, || {
+            assert_eq!(tables.get(&grid_norm, false).unwrap().unwrap(), Value::Int(1));
+            assert_eq!(tables.get(&grid_norm, true).unwrap().unwrap(), Value::Int(2));
+            assert!(tables.insert(MemoKey(Value::Int(10)), false, Ok(Value::Int(10)), Some(2)));
+            assert!(tables.insert(MemoKey(Value::Int(20)), true, Ok(Value::Int(20)), Some(2)));
+            assert!(tables.get(&grid_norm, false).is_none());
+            assert!(tables.get(&grid_norm, true).is_none());
+        });
     }
 }
 

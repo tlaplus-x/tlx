@@ -213,10 +213,11 @@ impl Interp {
         }
     }
 
-    /// The value of `e`. Under `TLX_PARANOID=1`, bypasses `code.rs` so
-    /// cross-checks run against the plain `eval_tree` reference walker.
+    /// The value of `e`. Under `TLX_PARANOID=1` or an active deterministic step
+    /// budget (`with_eval_fuel`), bypasses `code.rs` so evaluation walks
+    /// `eval_tree` and ticks fuel uniformly across modes.
     pub fn eval(self: &Arc<Self>, e: &Expr, env: &Env, cx: &Ctx) -> EResult<Value> {
-        if !self.paranoid {
+        if !self.paranoid && !crate::interp::eval_fuel_active() {
             if let Some(c) = self.code_of(e) {
                 return self.exec(c, env, cx);
             }
@@ -227,11 +228,12 @@ impl Interp {
     /// `eval` by walking the expression (its subexpressions are evaluated by
     /// `eval`).
     pub(crate) fn eval_tree(self: &Arc<Self>, e: &Expr, env: &Env, cx: &Ctx) -> EResult<Value> {
+        crate::interp::tick_eval_fuel()?;
         self.eval_inner(e, env, cx).map_err(|err| err.with_span(e.span))
     }
 
     pub fn eval_bool(self: &Arc<Self>, e: &Expr, env: &Env, cx: &Ctx) -> EResult<bool> {
-        if !self.paranoid {
+        if !self.paranoid && !crate::interp::eval_fuel_active() {
             if let Some(c) = self.code_of(e) {
                 return self.exec_bool(c, env, cx);
             }
@@ -244,11 +246,12 @@ impl Interp {
     /// variable, a bound local, a constant or a part of one of these
     /// (`f[x]`, `r.field`); the same value and errors.
     pub(crate) fn eval_cow<'a>(self: &'a Arc<Self>, e: &'a Expr, env: &'a Env, cx: &Ctx<'a>) -> EResult<Cow<'a>> {
-        if !self.paranoid {
+        if !self.paranoid && !crate::interp::eval_fuel_active() {
             if let Some(c) = self.code_of(e) {
                 return self.exec_cow(c, env, cx);
             }
         }
+        crate::interp::tick_eval_fuel()?;
         match &*e.kind {
             ExprKind::Var(v) => {
                 let r = cx.var_value(*v);
@@ -455,10 +458,17 @@ impl Interp {
         always_true: bool,
         pred: &mut dyn FnMut(&Env) -> EResult<bool>,
     ) -> EResult<Value> {
+        let budgeted = crate::interp::eval_fuel_active();
         if ops::streams_normalized(s) {
             let mut found = None;
             let mut err = None;
             ops::for_each_enumerated(s, &mut |x| {
+                if budgeted {
+                    if let Err(e) = crate::interp::tick_eval_fuel() {
+                        err = Some(e);
+                        return Ok(false);
+                    }
+                }
                 // (`CHOOSE x \in S : TRUE`: binding one variable cannot fail;
                 // runs only after `for_each_enumerated` validates `s` and
                 // yields an element.)
@@ -496,6 +506,9 @@ impl Interp {
                 }
             };
             for x in elems {
+                if budgeted {
+                    crate::interp::tick_eval_fuel()?;
+                }
                 if always_true {
                     return Ok(x.clone());
                 }
@@ -573,7 +586,7 @@ impl Interp {
                                 return cached;
                             }
                             let res = self.eval(&t.expr, &t.env, cx);
-                            if matches!(&res, Err(e) if crate::depth::is_depth_error(e)) {
+                            if matches!(&res, Err(e) if e.is_non_cacheable_abort()) {
                                 return res;
                             }
                             return memo.store_active(frame_id, keep_lazy, res);
@@ -585,7 +598,7 @@ impl Interp {
                             return cached.clone();
                         }
                         let res = self.eval(&t.expr, &t.env, cx);
-                        if matches!(&res, Err(e) if crate::depth::is_depth_error(e)) {
+                        if matches!(&res, Err(e) if e.is_non_cacheable_abort()) {
                             return res;
                         }
                         return memo.get_or_init(cx.keep_lazy(), || res).clone();
@@ -638,39 +651,56 @@ impl Interp {
     /// `-maxSetSize` (`tlx_value::limits::growth_limit()`), returning `None`
     /// so the caller preserves the unsplit action without OOMing.
     pub(crate) fn collect_split_bindings(self: &Arc<Self>, bounds: &[Bound], env: &Env) -> Option<Vec<Env>> {
-        let limit = usize::try_from(tlx_value::limits::growth_limit()).unwrap_or(usize::MAX);
-        let mut has_stream = false;
-        let mut total: usize = 1;
-        for b in bounds {
-            // Check the evaluated set directly via `bound_elems_of` (bypassing
-            // `bound_elems`'s small-SUBSET cache) so `SUBSET`/`kSubset` bounds
-            // always set `has_stream` and remain subject to `total > limit`.
-            let v = self.eval_cow(&b.set, env, &Ctx::NONE).ok()?;
-            let card = match self.bound_elems_of(&v, &b.set).ok()? {
-                BoundElems::Elems(e) => e.len(),
-                BoundElems::Stream(sv) => {
-                    has_stream = true;
-                    usize::try_from(ops::cardinality(&sv).ok()?).ok()?
+        self.try_split_eval(Interp::SPLIT_EVAL_FUEL, || {
+            let limit = usize::try_from(tlx_value::limits::growth_limit()).unwrap_or(usize::MAX);
+            let mut has_stream = false;
+            let mut total: usize = 1;
+            let mut slots: Vec<(&BoundVars, Option<LocalId>, BoundElems)> = Vec::with_capacity(bounds.len());
+            for b in bounds {
+                // Check the evaluated set directly via `bound_elems_of` (bypassing
+                // `bound_elems`'s small-SUBSET cache) so `SUBSET`/`kSubset` bounds
+                // always set `has_stream` and remain subject to `total > limit`.
+                let v = self.eval_cow(&b.set, env, &Ctx::NONE).ok()?;
+                let elems = self.bound_elems_of(&v, &b.set).ok()?;
+                let card = match &elems {
+                    BoundElems::Elems(e) => e.len(),
+                    BoundElems::Stream(sv) => {
+                        has_stream = true;
+                        usize::try_from(ops::cardinality(sv).ok()?).ok()?
+                    }
+                };
+                match &b.vars {
+                    BoundVars::Many(ls) => {
+                        for l in ls {
+                            total = total.checked_mul(card)?;
+                            slots.push((&b.vars, Some(*l), elems.clone()));
+                        }
+                    }
+                    BoundVars::Tuple(_) => {
+                        total = total.checked_mul(card)?;
+                        slots.push((&b.vars, None, elems));
+                    }
                 }
-            };
-            let slots = match &b.vars {
-                BoundVars::Many(ls) => ls.len(),
-                BoundVars::Tuple(_) => 1,
-            };
-            for _ in 0..slots {
-                total = total.checked_mul(card)?;
             }
-        }
-        if has_stream && total > limit {
-            return None;
-        }
-        let mut envs = Vec::with_capacity(total);
-        self.for_each_binding(bounds, env, &Ctx::NONE, &mut |env2| {
-            envs.push(env2.clone());
-            Ok(true)
+            if has_stream && total > limit {
+                return None;
+            }
+            if total == 0 {
+                return Some(Vec::new());
+            }
+            if let Some(rem) = crate::interp::eval_fuel_remaining() {
+                if total as u64 > rem {
+                    return None;
+                }
+            }
+            let mut envs = Vec::with_capacity(total);
+            self.for_each_binding_slots(&slots, has_stream, env, &mut |env2| {
+                envs.push(env2.clone());
+                Ok(true)
+            })
+            .ok()?;
+            Some(envs)
         })
-        .ok()?;
-        Some(envs)
     }
 
     /// Bind a single-variable or tuple binder to `x`.
@@ -759,6 +789,9 @@ impl Interp {
     /// includes the location of the bound and, for Nat, Int and Seq(S), an
     /// explanation; otherwise `e`, the error of the enumeration.
     fn bound_error(&self, v: &Value, set: &Expr, e: EvalError) -> EvalError {
+        if e.is_speculative_abort() {
+            return e;
+        }
         use tlx_value::LazySet;
         let Value::LazySet(l) = v else { return e };
         let at = self.prog.location(set.span);
@@ -802,8 +835,12 @@ impl Interp {
         if set.enum_elements().is_none() && !matches!(set, Value::Interval(..)) {
             return Ok(crate::lazy::lazy_filter(self, vars, set, pred_expr, env, cx));
         }
+        let budgeted = crate::interp::eval_fuel_active();
         let mut out = Vec::new();
         for x in Elems::of(&set)? {
+            if budgeted {
+                crate::interp::tick_eval_fuel()?;
+            }
             let env2 = self.bind_bound_vars(vars, x.clone(), env)?;
             if eval_pred(&env2)? {
                 tlx_value::limits::push(&mut out, x)?;
@@ -852,8 +889,12 @@ impl Interp {
             let f = LambdaFcn::new(self.clone(), bounds.to_vec(), body_expr.clone(), domain, env.clone(), cx, plain);
             return Ok(Value::LazyFcn(f));
         }
+        let budgeted = crate::interp::eval_fuel_active();
         let mut pairs = Vec::new();
         for x in ops::enumerate_normalized(&domain)? {
+            if budgeted {
+                crate::interp::tick_eval_fuel()?;
+            }
             let env2 = self.bind_fn_args(bounds, &x, env)?;
             pairs.push((x, eval_body(&env2)?));
         }

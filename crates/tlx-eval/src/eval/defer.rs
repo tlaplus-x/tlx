@@ -245,6 +245,9 @@ impl Interp {
     /// to an unmemoized `bind_by_name`.
     #[inline(never)]
     pub(crate) fn bind_deferred_err(&self, a: &Expr, env: &Env, cx: &Ctx, err: EvalError) -> Binding {
+        if err.is_non_cacheable_abort() {
+            return self.bind_by_name(a, env);
+        }
         if let Some((owner_frame_id, purity)) = self.thunk_memo_owner(a, env, cx) {
             if let ExprKind::Local(l) = &*a.kind {
                 if let Some(b @ Binding::Thunk(t)) = env.lookup(*l) {
@@ -354,7 +357,7 @@ impl Interp {
         }
         match eval() {
             Ok(v) => Ok(Binding::Val(v)),
-            Err(e) if defer_errors && !crate::depth::is_depth_error(&e) => Ok(self.bind_deferred_err(a, env, cx, e)),
+            Err(e) if defer_errors && !e.is_non_cacheable_abort() => Ok(self.bind_deferred_err(a, env, cx, e)),
             Err(e) => Err(e),
         }
     }

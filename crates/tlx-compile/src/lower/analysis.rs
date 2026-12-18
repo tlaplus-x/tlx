@@ -6,7 +6,6 @@
 mod set_mode;
 
 use tlx_eval::env::{Binding, Env};
-use tlx_eval::eval::Ctx;
 use tlx_eval::Interp;
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::{self, DefKind, ExprKind as H, LocalId, OpRef, QuantKind};
@@ -135,7 +134,10 @@ impl Lowerer<'_> {
                     return None;
                 }
                 if self.ip.is_const_def(d) && !self.ip.is_recursive_fn(d) {
-                    let lazy = matches!(self.ip.eval(f, &Env::default(), &Ctx::NONE), Ok(Value::LazyFcn(_)) | Err(_));
+                    let lazy = matches!(
+                        self.ip.eval_pure_bounded(f, &Env::default(), tlx_eval::Interp::CONST_FOLD_EVAL_FUEL),
+                        Ok(Value::LazyFcn(_)) | Err(_)
+                    );
                     if !lazy {
                         return None;
                     }
@@ -478,7 +480,11 @@ impl Lowerer<'_> {
         // none.)
         if consts.is_empty() && !self.uses_env_locals(e, env) {
             // The value cannot depend on the environment: evaluate it once.
-            let v = if self.strings.expr_in(e, &env.base) { None } else { self.ip.eval(e, &env.base, &Ctx::NONE).ok() };
+            let v = if self.strings.expr_in(e, &env.base) {
+                None
+            } else {
+                self.ip.eval_pure_bounded(e, &env.base, tlx_eval::Interp::CONST_FOLD_EVAL_FUEL).ok()
+            };
             // A constant set over the `-maxSetSize` bound is not folded into
             // the compiled model: TLC fails on a quantifier over such a set
             // (but streams `x' \in S`), and only the interpreter decides the
@@ -496,7 +502,7 @@ impl Lowerer<'_> {
         if self.strings.expr_in(e, &base) {
             return None;
         }
-        self.ip.eval(e, &base, &Ctx::NONE).ok().filter(|v| !tlx_value::ops::over_set_bound(v))
+        self.ip.eval_pure_bounded(e, &base, tlx_eval::Interp::CONST_FOLD_EVAL_FUEL).ok().filter(|v| !tlx_value::ops::over_set_bound(v))
     }
 
     /// Whether definition `d` (transitively) uses a nondeterministic or

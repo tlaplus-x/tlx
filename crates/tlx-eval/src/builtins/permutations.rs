@@ -31,10 +31,26 @@ fn permute_walk(
     Ok(())
 }
 
+/// Deterministic work estimate `n! * max(n, 1)` for materializing all
+/// permutations of an `n`-element set, saturating at `u64::MAX`.
+fn factorial_work_cost(n: usize) -> u64 {
+    let mut fact: u64 = 1;
+    for k in 2..=n as u64 {
+        fact = fact.saturating_mul(k);
+        if fact == u64::MAX {
+            return u64::MAX;
+        }
+    }
+    fact.saturating_mul((n as u64).max(1))
+}
+
 /// Every permutation of `elems`, in `permute_walk`'s visit order, handed to
 /// `leaf` as the completed permutation (`SetToSeqs` and `Permutations`
 /// differ only in the leaf).
 pub(super) fn for_each_permutation(elems: &[Value], mut leaf: impl FnMut(&[Value]) -> EResult<()>) -> EResult<()> {
+    if crate::interp::eval_fuel_active() {
+        crate::interp::charge_eval_fuel(factorial_work_cost(elems.len()))?;
+    }
     permute_walk(elems, &mut Vec::new(), &mut vec![false; elems.len()], &mut leaf)
 }
 

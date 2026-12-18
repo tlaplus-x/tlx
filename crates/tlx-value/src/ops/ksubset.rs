@@ -125,9 +125,15 @@ impl PreparedKSubset {
     }
 
     pub(crate) fn for_each(&self, f: &mut dyn FnMut(Value) -> Result<bool>) -> Result<bool> {
+        let fueled = crate::fuel::is_active();
         match self {
             PreparedKSubset::Empty => Ok(true),
-            PreparedKSubset::SingleEmptySet => f(Value::Set(Vec::new().into())),
+            PreparedKSubset::SingleEmptySet => {
+                if fueled {
+                    crate::fuel::tick()?;
+                }
+                f(Value::Set(Vec::new().into()))
+            }
             PreparedKSubset::Elems { elems, next } => {
                 let Some(start) = next else {
                     return Ok(true);
@@ -135,6 +141,9 @@ impl PreparedKSubset {
                 let n = elems.len();
                 let mut idx = start.clone();
                 loop {
+                    if fueled {
+                        crate::fuel::charge(idx.len().max(1) as u64)?;
+                    }
                     if !f(Value::Set(idx.iter().map(|&i| elems[i].clone()).collect()))? {
                         return Ok(false);
                     }
@@ -146,20 +155,25 @@ impl PreparedKSubset {
         }
     }
 
-    pub(crate) fn pop_first(&mut self) -> Option<Value> {
+    pub(crate) fn pop_first(&mut self) -> Result<Option<Value>> {
         match self {
-            PreparedKSubset::Empty => None,
+            PreparedKSubset::Empty => Ok(None),
             PreparedKSubset::SingleEmptySet => {
                 *self = PreparedKSubset::Empty;
-                Some(Value::Set(Vec::new().into()))
+                Ok(Some(Value::Set(Vec::new().into())))
             }
             PreparedKSubset::Elems { elems, next } => {
-                let idx = next.as_mut()?;
+                let Some(idx) = next.as_mut() else {
+                    return Ok(None);
+                };
+                if crate::fuel::is_active() && idx.len() > 1 {
+                    crate::fuel::charge((idx.len() - 1) as u64)?;
+                }
                 let out = Value::Set(idx.iter().map(|&i| elems[i].clone()).collect());
                 if !next_combination(idx, elems.len()) {
                     *next = None;
                 }
-                Some(out)
+                Ok(Some(out))
             }
         }
     }

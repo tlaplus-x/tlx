@@ -442,23 +442,25 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_stmt_fn(&mut self, name: Arc<str>, e: &hir::Expr, env: LEnv, init: bool) -> LResult<ActionFn> {
-        self.stmts = 0;
-        self.total_work = 0;
-        self.expr_work = 0;
-        self.expr_limit = EXPR_WORK_BUDGET;
-        debug_assert!(self.stmt_stack.is_empty() && self.count_stack.is_empty());
-        self.in_frame(|this| {
-            let st = St::new(this.nvars(), init, false);
-            let mut body = this.go(e, &env, &Cont::default(), &st)?;
-            if this.expr_unwind {
-                return unsupported("shadowed expression fallback");
-            }
-            this.hoist_stmt(&mut body);
-            crate::ir::lut::fold_stmt(&mut body, &this.typing);
-            // The action's temps are the frame's; `ActionFn` keeps them and
-            // the caller's frame comes back.
-            let temps = std::mem::take(&mut this.frame.temps);
-            Ok(ActionFn { name, temps, body })
+        tlx_value::fuel::with_fuel(tlx_eval::Interp::PROBE_PASS_FUEL, || {
+            self.stmts = 0;
+            self.total_work = 0;
+            self.expr_work = 0;
+            self.expr_limit = EXPR_WORK_BUDGET;
+            debug_assert!(self.stmt_stack.is_empty() && self.count_stack.is_empty());
+            self.in_frame(|this| {
+                let st = St::new(this.nvars(), init, false);
+                let mut body = this.go(e, &env, &Cont::default(), &st)?;
+                if this.expr_unwind {
+                    return unsupported("shadowed expression fallback");
+                }
+                this.hoist_stmt(&mut body);
+                crate::ir::lut::fold_stmt(&mut body, &this.typing);
+                // The action's temps are the frame's; `ActionFn` keeps them and
+                // the caller's frame comes back.
+                let temps = std::mem::take(&mut this.frame.temps);
+                Ok(ActionFn { name, temps, body })
+            })
         })
     }
 
@@ -474,24 +476,26 @@ impl<'a> Lowerer<'a> {
     /// emitted state are meaningless. `var` may be an extra variable that
     /// the spec does not declare.
     pub fn lower_value_action(&mut self, name: &str, e: &hir::Expr, var: usize) -> Option<ActionFn> {
-        let sid = *self.typing.var_sid.get(var)?;
-        // No fallible step follows, so the plain swap is the whole scope.
-        let outer = self.frame.swap();
-        self.stmts = 0;
-        self.total_work = 0;
-        self.expr_work = 0;
-        self.expr_limit = EXPR_WORK_BUDGET;
-        let st = St::new(self.nvars(), false, false);
-        self.mat = Some(Materialized::default());
-        let v = self.expr_into(e, &LEnv::new(Env::default()), &st, sid);
-        debug_assert!(!self.expr_unwind);
-        let v = self.coerce_enc(v, sid);
-        let mut value = self.wrap_materialized(v);
-        self.hoist_pred(&mut value);
-        crate::ir::lut::fold_expr(&mut value, &self.typing);
-        let temps = std::mem::take(&mut self.frame.temps);
-        self.frame = outer;
-        Some(ActionFn { name: name.into(), temps, body: Stmt::Assign { var: var as u32, value, body: Box::new(Stmt::Emit) } })
+        tlx_value::fuel::with_fuel(tlx_eval::Interp::PROBE_PASS_FUEL, || {
+            let sid = *self.typing.var_sid.get(var)?;
+            // No fallible step follows, so the plain swap is the whole scope.
+            let outer = self.frame.swap();
+            self.stmts = 0;
+            self.total_work = 0;
+            self.expr_work = 0;
+            self.expr_limit = EXPR_WORK_BUDGET;
+            let st = St::new(self.nvars(), false, false);
+            self.mat = Some(Materialized::default());
+            let v = self.expr_into(e, &LEnv::new(Env::default()), &st, sid);
+            debug_assert!(!self.expr_unwind);
+            let v = self.coerce_enc(v, sid);
+            let mut value = self.wrap_materialized(v);
+            self.hoist_pred(&mut value);
+            crate::ir::lut::fold_expr(&mut value, &self.typing);
+            let temps = std::mem::take(&mut self.frame.temps);
+            self.frame = outer;
+            Some(ActionFn { name: name.into(), temps, body: Stmt::Assign { var: var as u32, value, body: Box::new(Stmt::Emit) } })
+        })
     }
 
     fn lower_pred_fn(&mut self, name: &str, e: &hir::Expr, transition: bool) -> PredFn {
@@ -499,22 +503,24 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_pred_env(&mut self, name: &str, e: &hir::Expr, env: LEnv, transition: bool) -> PredFn {
-        // Infallible operator lowering: the plain swap is the whole scope.
-        let outer = self.frame.swap();
-        self.stmts = 0;
-        self.total_work = 0;
-        self.expr_work = 0;
-        self.expr_limit = EXPR_WORK_BUDGET;
-        let st = St::new(self.nvars(), false, transition);
-        self.mat = Some(Materialized::default());
-        let body = self.bool_expr(e, &env, &st);
-        debug_assert!(!self.expr_unwind);
-        let mut body = self.wrap_materialized(body);
-        self.hoist_pred(&mut body);
-        crate::ir::lut::fold_expr(&mut body, &self.typing);
-        let temps = std::mem::take(&mut self.frame.temps);
-        self.frame = outer;
-        PredFn { name: name.into(), temps, body }
+        tlx_value::fuel::with_fuel(tlx_eval::Interp::PROBE_PASS_FUEL, || {
+            // Infallible operator lowering: the plain swap is the whole scope.
+            let outer = self.frame.swap();
+            self.stmts = 0;
+            self.total_work = 0;
+            self.expr_work = 0;
+            self.expr_limit = EXPR_WORK_BUDGET;
+            let st = St::new(self.nvars(), false, transition);
+            self.mat = Some(Materialized::default());
+            let body = self.bool_expr(e, &env, &st);
+            debug_assert!(!self.expr_unwind);
+            let mut body = self.wrap_materialized(body);
+            self.hoist_pred(&mut body);
+            crate::ir::lut::fold_expr(&mut body, &self.typing);
+            let temps = std::mem::take(&mut self.frame.temps);
+            self.frame = outer;
+            PredFn { name: name.into(), temps, body }
+        })
     }
 
     // ------------------------------------------------------------------
@@ -1279,5 +1285,44 @@ Next == \A i \in {j \in 1..3 : j <= x} : x' = i
         assert!(lw.share(dyn_to_int).1.is_some());
         assert!(lw.share(dyn_to_bool).1.is_some());
         assert!(lw.share(nested_fallible).1.is_some());
+    }
+
+    #[test]
+    fn forall_instances_refuses_product_over_remaining_budget() {
+        // Reduced remaining budget: individual domains (4 <= 5) fit, but their
+        // partial product (4 * 4 = 16 > 5) must be refused before allocation.
+        let small_spec = "\
+---- MODULE SmallForall ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == \\A i, j \\in 1..4 : x' = i + j
+====
+";
+        let m_small = model(small_spec, false);
+        let mut lw_small = lowerer(&m_small);
+        let act_small = action(&m_small, "Next");
+        let hir::ExprKind::Quant { kind: hir::QuantKind::Forall, bounds, .. } = &*act_small.expr.kind else {
+            panic!("expected \\A action");
+        };
+        lw_small.stmts = STMT_BUDGET - 5;
+        let err = lw_small.forall_instances(bounds, &LEnv::new(Env::default())).err().expect("product > remaining budget must fail");
+        assert!(err.0.contains("budget exceeded"), "unexpected error: {}", err.0);
+
+        // Full production budget: unreachable 1000^3 assigning \A branch must
+        // fail cleanly without allocating a billion environments.
+        let huge_spec = "\
+---- MODULE HugeForall ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == IF x = 0 THEN UNCHANGED x
+        ELSE \\A i, j, k \\in 1..1000 : x' = i + j + k
+====
+";
+        let m_huge = model(huge_spec, false);
+        let mut lw_huge = lowerer(&m_huge);
+        let err = lw_huge.lower_action(action(&m_huge, "Next")).expect_err("1000^3 \\A expansion must exceed budget");
+        assert!(err.0.contains("budget exceeded"), "unexpected error: {}", err.0);
     }
 }

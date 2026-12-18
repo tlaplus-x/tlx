@@ -104,7 +104,7 @@ impl Lowerer<'_> {
         non_empty: impl FnOnce(&mut Self) -> Expr,
     ) -> Option<Expr> {
         use FcnWitness as W;
-        if !v.normalize().is_ok_and(|n| typed::comparable(key, &n)) {
+        if !consts::with_const_fuel(|| v.normalize()).is_ok_and(|n| typed::comparable(key, &n)) {
             return None;
         }
         let mty = m.ty;
@@ -702,7 +702,7 @@ impl Lowerer<'_> {
         let Shape::Map { key, range: rs, .. } = shape else { return None };
         let dims = map_dims(shape)?;
         let bw = dims.bitset_words;
-        let ds = tlx_value::ops::enumerate_normalized(dom).ok()?;
+        let ds = consts::with_const_fuel(|| tlx_value::ops::enumerate_normalized(dom)).ok()?;
         if ds.len() > MAX_COERCED_ENTRIES {
             return None;
         }
@@ -747,7 +747,7 @@ impl Lowerer<'_> {
             if let Some(c) = self.const_words_semantic(&v, dsid) {
                 return Some(to_bool(self.typed_eq(c, dom_x)));
             }
-            if v.normalize().is_ok_and(|n| typed::comparable(self.typing.shape(dsid), &n)) {
+            if consts::with_const_fuel(|| v.normalize()).is_ok_and(|n| typed::comparable(self.typing.shape(dsid), &n)) {
                 return Some(bool_lit(false));
             }
             return Some(to_bool(self.typed_eq(const_expr(v), dom_x)));

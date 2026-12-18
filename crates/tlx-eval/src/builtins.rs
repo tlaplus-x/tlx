@@ -8,7 +8,10 @@
 
 mod bags;
 mod folds;
+mod fuel;
 mod permutations;
+
+use fuel::{charge_big_union_fuel, charge_binary_set_fuel};
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -35,12 +38,17 @@ const TO_STRING: &str = "public static tlc2.value.impl.Value tlc2.module.TLC.ToS
 /// EC.TLC_MODULE_VALUE_JAVA_METHOD_OVERRIDE (`MethodValue.eval`). This is
 /// observable by `AssertError`, which compares messages.
 fn java_override<T>(sig: &str, r: tlx_value::Result<T>) -> EResult<T> {
-    r.map_err(|e| match e.kind {
-        tlx_value::ValueErrorKind::General | tlx_value::ValueErrorKind::Overflow => EvalError::new(format!(
-            "Attempted to apply the operator overridden by the Java method\n{sig},\nbut it produced the following error:\n{}",
-            e.message()
-        )),
-        _ => e.into(),
+    r.map_err(|e| {
+        if let Some(abort) = EvalError::active_speculative_abort() {
+            return abort;
+        }
+        match e.kind {
+            tlx_value::ValueErrorKind::General | tlx_value::ValueErrorKind::Overflow => EvalError::new(format!(
+                "Attempted to apply the operator overridden by the Java method\n{sig},\nbut it produced the following error:\n{}",
+                e.message()
+            )),
+            _ => e.into(),
+        }
     })
 }
 
@@ -90,6 +98,9 @@ pub(crate) fn is_compare2(op: B) -> bool {
 /// to its arguments (as `Interp::builtin2` applies it).
 #[inline]
 pub(crate) fn compare2(op: B, a: &Value, b: &Value) -> EResult<bool> {
+    if crate::interp::eval_fuel_active() {
+        charge_binary_set_fuel(op, a, b)?;
+    }
     Ok(match op {
         B::Eq => order::eq_tlc(a, b)?,
         B::Neq => !order::eq_tlc(a, b)?,
@@ -130,7 +141,12 @@ pub(crate) fn builtin1(op: B, a: &Value) -> EResult<Value> {
         B::Tail => ops::tail(a)?,
         B::Domain => ops::domain(a)?,
         B::Neg => Value::Int(arith::neg(int(a, "-")?)?),
-        B::Union => ops::big_union(a)?,
+        B::Union => {
+            if crate::interp::eval_fuel_active() {
+                charge_big_union_fuel(a)?;
+            }
+            ops::big_union(a)?
+        }
         B::Subset => ops::powerset(a)?,
         _ => unreachable!("not a plain unary built-in: {op:?}"),
     })
@@ -348,9 +364,24 @@ impl Interp {
             }
             B::Mod => Value::Int(arith::modulo(int(a, "%")?, int(b, "%")?)?),
             B::DotDot => ops::interval(int(a, "..")?, int(b, "..")?),
-            B::Cup => ops::union(a, b)?,
-            B::Cap => ops::intersect(a, b)?,
-            B::SetMinus => ops::difference(a, b)?,
+            B::Cup => {
+                if crate::interp::eval_fuel_active() {
+                    charge_binary_set_fuel(op, a, b)?;
+                }
+                ops::union(a, b)?
+            }
+            B::Cap => {
+                if crate::interp::eval_fuel_active() {
+                    charge_binary_set_fuel(op, a, b)?;
+                }
+                ops::intersect(a, b)?
+            }
+            B::SetMinus => {
+                if crate::interp::eval_fuel_active() {
+                    charge_binary_set_fuel(op, a, b)?;
+                }
+                ops::difference(a, b)?
+            }
             B::Concat => ops::concat(a, b)?,
             B::Append => ops::append(a, b.clone())?,
             _ => unreachable!("not a plain binary built-in: {op:?}"),
@@ -1017,6 +1048,9 @@ impl Interp {
             ));
         };
         let Err(e) = self.eval(exp, env, cx) else { return Ok(Value::FALSE) };
+        if e.is_speculative_abort() {
+            return Err(e);
+        }
         let Some(rest) = expected.strip_prefix(e.message.as_str()) else { return Ok(Value::FALSE) };
         let located = || e.span.is_some_and(|sp| rest.strip_prefix('\n') == Some(self.prog.location(sp).as_str()));
         Ok(Value::Bool(rest.is_empty() || located()))

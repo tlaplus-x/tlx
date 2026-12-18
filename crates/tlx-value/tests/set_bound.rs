@@ -806,3 +806,38 @@ fn probed_lazy_fcn_domain_honors_max_set_size() {
     let e = ops::prepare_enumerated(&fcn).err().expect("domain > maxSetSize must fail");
     assert_eq!(e.to_string(), too_many(10));
 }
+
+#[test]
+fn fueled_enumeration_preserves_max_set_size_and_exemptions() {
+    let _b = Bound::new(10);
+
+    // Non-exempt lazy sets (Product, Cup) must hit -maxSetSize in BOTH
+    // enumeration order and normalized order under active fuel.
+    let prod = ops::product(vec![interval(1, 4), interval(1, 4)]).unwrap();
+    let e1 = tlx_value::fuel::with_fuel(200_000, || ops::enumerate(&prod)).unwrap_err();
+    assert_eq!(e1.to_string(), too_many(10));
+    let e2 = tlx_value::fuel::with_fuel(200_000, || ops::enumerate_normalized(&prod)).unwrap_err();
+    assert_eq!(e2.to_string(), too_many(10));
+
+    let lazy_cup = Value::LazySet(Arc::new(LazySet::Cup(interval(1, 6), interval(7, 15))));
+    let e3 = tlx_value::fuel::with_fuel(200_000, || ops::enumerate_normalized(&lazy_cup)).unwrap_err();
+    assert_eq!(e3.to_string(), too_many(10));
+
+    // Exempt sets (SUBSET, kSubset, LazySet::Enum, Interval) stay exempt under fuel.
+    let sub = ops::powerset(&interval(1, 4)).unwrap();
+    assert_eq!(tlx_value::fuel::with_fuel(200_000, || ops::enumerate_normalized(&sub)).unwrap().len(), 16);
+
+    let ksub = ops::ksubset(&Value::Int(2), &interval(1, 6)).unwrap();
+    assert_eq!(tlx_value::fuel::with_fuel(200_000, || ops::enumerate_normalized(&ksub)).unwrap().len(), 15);
+
+    let raw_enum = Value::LazySet(Arc::new(LazySet::Enum((1..=12).map(Value::Int).collect())));
+    assert_eq!(tlx_value::fuel::with_fuel(200_000, || ops::enumerate_normalized(&raw_enum)).unwrap().len(), 12);
+
+    assert_eq!(tlx_value::fuel::with_fuel(200_000, || ops::enumerate_normalized(&interval(1, 16))).unwrap().len(), 16);
+
+    // SUBSET overflow still reports Overflow (not too_many_elements or fuel abort).
+    let huge_sub = ops::powerset(&interval(1, 35)).unwrap();
+    let e_ov = tlx_value::fuel::with_fuel(200_000, || ops::enumerate_normalized(&huge_sub)).unwrap_err();
+    assert_eq!(e_ov.kind, tlx_value::ValueErrorKind::Overflow);
+    assert!(!tlx_value::fuel::is_exhausted());
+}

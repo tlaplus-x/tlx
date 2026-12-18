@@ -793,8 +793,9 @@ impl Hashing {
     }
 
     /// A constant: its kind and size, and a digest of its contents (its
-    /// fingerprint, which equal values share; its printed form if it has
-    /// none), computed once per shared value.
+    /// fingerprint when free of lazy callables; a structural hash without
+    /// materializing lazy sets or invoking evaluator code otherwise), computed
+    /// once per shared value.
     fn value(&mut self, v: &Value) {
         let shared = match v {
             Value::Set(a) | Value::Tuple(a) => Some((Arc::as_ptr(a) as *const () as usize, a.len())),
@@ -805,22 +806,116 @@ impl Hashing {
             }
             _ => None,
         };
-        let Some((at, len)) = shared else { return self.str(&format!("{v:?}")) };
+        let Some((at, len)) = shared else {
+            self.value_unshared(v);
+            return;
+        };
         std::hash::Hash::hash(&std::mem::discriminant(v), self);
         self.u64(len as u64);
         let digest = match self.consts.get(&at) {
             Some(&d) => d,
             None => {
-                let d = tlx_value::fingerprint::fingerprint(v).unwrap_or_else(|_| {
-                    let mut h = StableHasher::new();
-                    std::hash::Hasher::write(&mut h, format!("{v:?}").as_bytes());
-                    std::hash::Hasher::finish(&h)
-                });
+                // Containers with nested `LazyFcn` / `LazySet::Custom` bypass
+                // `fingerprint` so hashing never re-enters evaluator code.
+                let d = if v.has_lazy_callable() {
+                    let mut sub = Hashing { fnv: FNV_BASIS, second: StableHasher::new(), consts: Default::default() };
+                    sub.value_structural(v);
+                    sub.second.finish()
+                } else {
+                    tlx_value::fuel::with_fuel(tlx_eval::Interp::CONST_FOLD_EVAL_FUEL, || tlx_value::fingerprint::fingerprint(v))
+                        .unwrap_or_else(|_| {
+                            let mut sub = Hashing { fnv: FNV_BASIS, second: StableHasher::new(), consts: Default::default() };
+                            sub.value_structural(v);
+                            sub.second.finish()
+                        })
+                };
                 self.consts.insert(at, d);
                 d
             }
         };
         self.u64(digest);
+    }
+
+    fn value_unshared(&mut self, v: &Value) {
+        std::hash::Hash::hash(&std::mem::discriminant(v), self);
+        match v {
+            Value::Bool(b) => self.u64(u64::from(*b)),
+            Value::Int(n) => self.u64(*n as u64),
+            Value::Str(s) | Value::ModelValue(s) => self.str(s.as_str()),
+            Value::Interval(lo, hi) => {
+                self.u64(*lo as u64);
+                self.u64(*hi as u64);
+            }
+            Value::LazySet(ls) => self.lazy_set(ls),
+            // Generated code relies only on the region ABI (ids, input/result
+            // shapes) and the host `RegionTable` supplies the live callable at
+            // runtime (see `RegionTable::hash_structure`), so hash an opaque
+            // variant tag without formatting or materializing the callable.
+            Value::LazyFcn(_) => self.u64(0x4c46_434e),
+            Value::Set(_) | Value::Tuple(_) | Value::Record(_) | Value::Fcn(_, _) => self.value_structural(v),
+        }
+    }
+
+    fn lazy_set(&mut self, ls: &tlx_value::LazySet) {
+        use tlx_value::LazySet as L;
+        std::hash::Hash::hash(&std::mem::discriminant(ls), self);
+        match ls {
+            L::Enum(es) | L::Product(es) => {
+                self.u64(es.len() as u64);
+                for e in es.iter() {
+                    self.value(e);
+                }
+            }
+            L::Subset(s) | L::Seq(s) | L::Union(s) => self.value(s),
+            L::KSubset(k, s) => {
+                self.u64(*k as u64);
+                self.value(s);
+            }
+            L::FcnSet(d, r) | L::Cup(d, r) | L::Cap(d, r) | L::Diff(d, r) => {
+                self.value(d);
+                self.value(r);
+            }
+            L::RecordSet(fs) => {
+                self.u64(fs.len() as u64);
+                for (k, s) in fs.iter() {
+                    self.str(k.as_str());
+                    self.value(s);
+                }
+            }
+            L::Nat | L::Int | L::StringSet | L::Any => {}
+            // Same ABI invariant as `Value::LazyFcn`: the host `RegionTable`
+            // supplies the live custom set at runtime, so avoid formatting or
+            // evaluating its predicate during build-cache hashing.
+            L::Custom(_) => self.u64(0x4c43_5553),
+        }
+    }
+
+    fn value_structural(&mut self, v: &Value) {
+        std::hash::Hash::hash(&std::mem::discriminant(v), self);
+        match v {
+            Value::Set(es) | Value::Tuple(es) => {
+                self.u64(es.len() as u64);
+                for e in es.iter() {
+                    self.value(e);
+                }
+            }
+            Value::Record(fs) => {
+                self.u64(fs.len() as u64);
+                for (k, x) in fs.iter() {
+                    self.str(k.as_str());
+                    self.value(x);
+                }
+            }
+            Value::Fcn(ps, dom) => {
+                self.str(&format!("{dom:?}"));
+                self.u64(ps.len() as u64);
+                for (k, x) in ps.iter() {
+                    self.value(k);
+                    self.value(x);
+                }
+            }
+            _ => self.value_unshared(v),
+        }
     }
 }
 

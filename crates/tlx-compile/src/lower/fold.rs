@@ -33,7 +33,7 @@ impl Lowerer<'_> {
         let mut len_bind = None;
         let elems: Vec<(Expr, Option<Expr>)> = match &*s.kind {
             ExprKind::Const(v) => {
-                let es = tlx_value::ops::enumerate_normalized(v).ok()?;
+                let es = consts::with_const_fuel(|| tlx_value::ops::enumerate_normalized(v)).ok()?;
                 if es.len() > 64 {
                     return None;
                 }
@@ -531,7 +531,7 @@ fn enumerate_bounded_subset(v: &Value, max_len: i64) -> Option<Vec<Value>> {
     if n > max_len {
         return None;
     }
-    let elems = tlx_value::ops::enumerate_normalized(v).ok()?;
+    let elems = consts::with_const_fuel(|| tlx_value::ops::enumerate_normalized(v)).ok()?;
     (elems.len() as i64 <= max_len).then_some(elems)
 }
 

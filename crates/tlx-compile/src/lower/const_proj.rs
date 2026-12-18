@@ -383,7 +383,7 @@ impl Lowerer<'_> {
         for leaf in leaves {
             match leaf {
                 Some(v) => {
-                    let norm = v.normalize().ok()?;
+                    let norm = consts::with_const_fuel(|| v.normalize()).ok()?;
                     slot.fill(0);
                     tlx_layout::layout::encode(&shape, &norm, &mut slot).ok()?;
                     // `Recode` reserves `u64::MAX` in word 0 as its error sentinel.
@@ -488,19 +488,21 @@ fn extract_int_table_entries(v: &Value) -> Option<(i64, Vec<Option<Value>>)> {
 }
 
 fn eval_proj_steps(entry: &Value, steps: &[ProjStep]) -> Option<Value> {
-    let mut cur = entry.clone();
-    for step in steps {
-        cur = match step {
-            ProjStep::Field(sym) => tlx_value::ops::field(&cur, *sym).ok()?,
-            ProjStep::Subscript(k) => tlx_value::ops::apply(&cur, k).ok()?,
-            ProjStep::Len => Value::Int(tlx_value::ops::len(&cur).ok()?),
-            ProjStep::InDomain(k) => {
-                let dom = tlx_value::ops::domain(&cur).ok()?;
-                Value::Bool(tlx_value::ops::member(k, &dom).ok()?)
-            }
-        };
-    }
-    Some(cur)
+    consts::with_const_fuel(|| {
+        let mut cur = entry.clone();
+        for step in steps {
+            cur = match step {
+                ProjStep::Field(sym) => tlx_value::ops::field(&cur, *sym).ok()?,
+                ProjStep::Subscript(k) => tlx_value::ops::apply(&cur, k).ok()?,
+                ProjStep::Len => Value::Int(tlx_value::ops::len(&cur).ok()?),
+                ProjStep::InDomain(k) => {
+                    let dom = tlx_value::ops::domain(&cur).ok()?;
+                    Value::Bool(tlx_value::ops::member(k, &dom).ok()?)
+                }
+            };
+        }
+        Some(cur)
+    })
 }
 
 fn is_zero_arity_ref(ip: &Interp, e: &hir::Expr, targets: &[hir::DefId]) -> bool {

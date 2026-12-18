@@ -764,7 +764,17 @@ impl Lowerer<'_> {
         }
         // Do not normalize a deferred enumeration: its element order decides
         // whether membership returns before a later incomparable element.
-        let table = atoms.iter().map(|a| tlx_value::ops::member(a, set).map_or(-1, i32::from)).collect();
+        let table = consts::with_const_fuel(|| {
+            let mut out = Vec::with_capacity(atoms.len());
+            for a in atoms.iter() {
+                match tlx_value::ops::member(a, set) {
+                    Ok(b) => out.push(i32::from(b)),
+                    Err(_) if tlx_value::fuel::is_exhausted() => return None,
+                    Err(_) => out.push(-1),
+                }
+            }
+            Some(out)
+        })?;
         Some(self.truth_error_table(x.clone(), table))
     }
 
@@ -790,7 +800,7 @@ impl Lowerer<'_> {
                     // UNION {S1, S2, ...}: in some Si. Preserve outer-set
                     // normalization so incomparable outer members error as in
                     // `tlx_value::ops::for_each_element`.
-                    let inner = tlx_value::ops::enumerate_normalized(outer).ok()?;
+                    let inner = consts::with_const_fuel(|| tlx_value::ops::enumerate_normalized(outer)).ok()?;
                     if inner.len() > 64 {
                         return None;
                     }
@@ -913,7 +923,7 @@ impl Lowerer<'_> {
         let elem_node = tlx_layout::LayoutNode::new(elem);
         for r in 0..n {
             let v = elem_node.unrank(r);
-            if tlx_value::ops::member(&v, t).ok()? {
+            if consts::with_const_fuel(|| tlx_value::ops::member(&v, t)).ok()? {
                 set_bit(&mut mask, r);
             }
         }

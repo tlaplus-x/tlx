@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use tlx_eval::{env::Env, eval::Ctx, InterpModel};
+use tlx_eval::{env::Env, InterpModel};
 use tlx_layout::{Layout, Shape};
 use tlx_sema::{builtins::Builtin as B, hir::*};
 use tlx_value::{Sym, Value};
@@ -25,7 +25,9 @@ fn shape(base: &InterpModel, e: &Expr, layout: &Layout, remaining: &mut usize, d
         ExprKind::Num(n) => i64::try_from(*n).ok().map(|v| Shape::Int { lo: v, hi: v }),
         ExprKind::Str(s) => Some(Shape::Atom(Arc::from(vec![Value::Str(Sym::new(s))]))),
         ExprKind::Const(_) => {
-            let v = base.ip.eval(e, &Env::default(), &Ctx::NONE).ok()?.normalize().ok()?;
+            let v = base.ip.with_eval_fuel(tlx_eval::Interp::CONST_FOLD_EVAL_FUEL, || {
+                base.ip.eval_pure_bounded(e, &Env::default(), tlx_eval::Interp::CONST_FOLD_EVAL_FUEL).ok()?.normalize().ok()
+            })?;
             Some(Shape::of(&v))
         }
         ExprKind::SetEnum(es) => {

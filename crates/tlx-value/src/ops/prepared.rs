@@ -383,7 +383,13 @@ fn prepare_fcn_set(dom: &Value, range: &Value, stream_custom: bool, probed: Prob
             let raw = collect_with_limit(Some(crate::limits::growth_limit()), |f| p_dom.for_each(f))?;
             normalize_vec(raw)?
         }
-        _ => fcn_dom_elems(dom)?.into_vec(),
+        _ => {
+            let elems = fcn_dom_elems(dom)?;
+            if crate::fuel::is_active() && !matches!(elems, crate::repr::Elems::Owned(_)) {
+                crate::fuel::charge(elems.len() as u64)?;
+            }
+            elems.into_vec()
+        }
     };
     if d.is_empty() {
         // TLC: an FcnRcdValue over the (enumerated) domain.
@@ -452,6 +458,10 @@ fn prepare_inner(s: &Value, stream_custom: bool, probed: Probed) -> Result<Prepa
             LazySet::Enum(es) => {
                 // TLC's `SetEnumValue$Enumerator` normalizes the set in `<init>`,
                 // surfacing incomparable elements or lazy-element errors up front.
+                if crate::fuel::is_active() && es.len() > 1 {
+                    let n = es.len() as u64;
+                    crate::fuel::precheck(n.saturating_mul((64 - n.leading_zeros() as u64).max(1)))?;
+                }
                 Ok(PreparedEnum::new(PreparedKind::Owned(normalize_vec(es.clone())?, 0)))
             }
             LazySet::KSubset(k, base) => Ok(PreparedEnum::new(PreparedKind::KSubset(prepare_ksubset(*k, base)?))),
@@ -654,6 +664,9 @@ impl ProductComps {
         match self {
             ProductComps::Explicit { comps, .. } => Ok(std::mem::take(comps)),
             ProductComps::Repeated { n, range_val, range } => {
+                if crate::fuel::is_active() {
+                    crate::fuel::charge(*n as u64)?;
+                }
                 let mut active = Vec::with_capacity(*n);
                 active.push(std::mem::replace(range.as_mut(), PreparedEnum::new(PreparedKind::Empty)));
                 for _ in 1..*n {
@@ -961,6 +974,10 @@ impl PreparedEnum {
     /// Pull and return the next element without replaying side effects.
     pub fn pop_first(&mut self) -> Result<Option<Value>> {
         self.advanced = true;
+        let fueled = crate::fuel::is_active();
+        if fueled {
+            crate::fuel::tick()?;
+        }
         match &mut self.kind {
             PreparedKind::Empty => Ok(None),
             PreparedKind::Single(_) => {
@@ -999,6 +1016,9 @@ impl PreparedEnum {
                 let Some(idx) = next.as_mut() else {
                     return Ok(None);
                 };
+                if fueled && idx.len() > 1 {
+                    crate::fuel::charge((idx.len() - 1) as u64)?;
+                }
                 let e = elems.as_elems();
                 let subset: Arc<[Value]> = idx.iter().map(|&i| e.get(i).into_owned()).collect();
                 if !subset_step(idx, e.len()) {
@@ -1010,16 +1030,34 @@ impl PreparedEnum {
                 let Some(idx) = next.as_mut() else {
                     return Ok(None);
                 };
+                let width = required.len() + idx.len();
+                if fueled && width > 1 {
+                    crate::fuel::charge((width - 1) as u64)?;
+                }
                 let subset = build_constrained_subset(&elems.as_elems(), required, optional, idx);
                 if !constrained_subset_step(idx, optional.len(), *max_k_opt) {
                     *next = None;
                 }
                 Ok(Some(subset))
             }
-            PreparedKind::KSubset(ks) => Ok(ks.pop_first()),
-            PreparedKind::Product(st) => Ok(st.pop_first()?.map(|vals| Value::Tuple(Arc::from(vals)))),
+            PreparedKind::KSubset(ks) => ks.pop_first(),
+            PreparedKind::Product(st) => {
+                let Some(vals) = st.pop_first()? else {
+                    return Ok(None);
+                };
+                if fueled && vals.len() > 1 {
+                    crate::fuel::charge((vals.len() - 1) as u64)?;
+                }
+                Ok(Some(Value::Tuple(Arc::from(vals))))
+            }
             PreparedKind::RecordSet { shape, state } | PreparedKind::FcnSet { shape, state, .. } => {
-                Ok(state.pop_first()?.map(|vals| build_fcn(shape, &vals)))
+                let Some(vals) = state.pop_first()? else {
+                    return Ok(None);
+                };
+                if fueled && vals.len() > 1 {
+                    crate::fuel::charge((vals.len() - 1) as u64)?;
+                }
+                Ok(Some(build_fcn(shape, &vals)))
             }
             PreparedKind::Cup(a, b) => match a.pop_first()? {
                 Some(v) => Ok(Some(v)),
@@ -1078,11 +1116,20 @@ impl PreparedEnum {
     /// Visit the elements of this prepared enumerator in TLC's enumeration
     /// order; `f` returns `Ok(false)` to stop early.
     pub fn for_each(&self, f: &mut dyn FnMut(Value) -> Result<bool>) -> Result<bool> {
+        let fueled = crate::fuel::is_active();
         match &self.kind {
             PreparedKind::Empty => Ok(true),
-            PreparedKind::Single(v) => f(v.clone()),
+            PreparedKind::Single(v) => {
+                if fueled {
+                    crate::fuel::tick()?;
+                }
+                f(v.clone())
+            }
             PreparedKind::Set(elems, start) => {
                 for e in &elems[*start..] {
+                    if fueled {
+                        crate::fuel::tick()?;
+                    }
                     if !f(e.clone())? {
                         return Ok(false);
                     }
@@ -1091,6 +1138,9 @@ impl PreparedEnum {
             }
             PreparedKind::Owned(elems, start) => {
                 for e in &elems[*start..] {
+                    if fueled {
+                        crate::fuel::tick()?;
+                    }
                     if !f(e.clone())? {
                         return Ok(false);
                     }
@@ -1099,6 +1149,9 @@ impl PreparedEnum {
             }
             PreparedKind::Interval(lo, n) => {
                 for i in 0..*n as i64 {
+                    if fueled {
+                        crate::fuel::tick()?;
+                    }
                     if !f(Value::Int(lo + i))? {
                         return Ok(false);
                     }
@@ -1114,10 +1167,24 @@ impl PreparedEnum {
                 None => Ok(true),
             },
             PreparedKind::KSubset(ks) => ks.for_each(f),
-            PreparedKind::Product(state) => state.for_each(&|vals| Ok(Value::Tuple(Arc::from(vals))), f),
-            PreparedKind::RecordSet { shape, state } | PreparedKind::FcnSet { shape, state, .. } => {
-                state.for_each(&|vals| Ok(build_fcn(shape, vals)), f)
-            }
+            PreparedKind::Product(state) => state.for_each(
+                &|vals| {
+                    if fueled {
+                        crate::fuel::charge(vals.len().max(1) as u64)?;
+                    }
+                    Ok(Value::Tuple(Arc::from(vals)))
+                },
+                f,
+            ),
+            PreparedKind::RecordSet { shape, state } | PreparedKind::FcnSet { shape, state, .. } => state.for_each(
+                &|vals| {
+                    if fueled {
+                        crate::fuel::charge(vals.len().max(1) as u64)?;
+                    }
+                    Ok(build_fcn(shape, vals))
+                },
+                f,
+            ),
             PreparedKind::Union { first, rest, stream_custom } => {
                 for_each_union_members(first.as_deref(), rest, *stream_custom, |m| m.for_each(f))
             }

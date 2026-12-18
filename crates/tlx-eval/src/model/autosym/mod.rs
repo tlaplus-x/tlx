@@ -39,7 +39,6 @@ use tlx_value::{ops, SymAtom, Value};
 
 use super::{behavior, Behavior, InterpModel};
 use crate::env::Env;
-use crate::eval::Ctx;
 use crate::interp::{ConstVal, Interp};
 use shape::Mask;
 
@@ -196,7 +195,7 @@ fn cfg_bound_value(ip: &Arc<Interp>, name: &str) -> Option<(Value, Option<DefId>
                 }
                 let span = ip.prog.defs[d.idx()].span;
                 let e = Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: Vec::new() }, span);
-                let v = ip.without_effects(|| ip.eval(&e, &Env::default(), &Ctx::NONE).ok())?;
+                let v = ip.eval_pure_bounded(&e, &Env::default(), Interp::CONST_FOLD_EVAL_FUEL).ok()?;
                 let src_def = matches!(v, Value::Interval(..)).then_some(d);
                 Some((v, src_def))
             }
@@ -343,7 +342,7 @@ fn model_candidates(ip: &Arc<Interp>, parts: &[Expr]) -> Vec<Candidate> {
             continue;
         }
         let call = Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: Vec::new() }, def.span);
-        let Some(val) = ip.without_effects(|| ip.eval(&call, &Env::default(), &Ctx::NONE).ok()) else {
+        let Some(val) = ip.eval_pure_bounded(&call, &Env::default(), Interp::CONST_FOLD_EVAL_FUEL).ok() else {
             continue;
         };
         let is_bounded_int_set = match &val {
@@ -384,7 +383,7 @@ fn declared_support(model: &InterpModel) -> HashSet<SymAtom> {
     }
     let Some(name) = &model.ip.cfg.symmetry else { return out };
     let Ok(e) = super::def_ref(&model.ip, name) else { return out };
-    let Ok(set) = model.ip.eval(&e, &Env::default(), &Ctx::NONE) else { return out };
+    let Ok(set) = model.ip.eval_pure_bounded(&e, &Env::default(), Interp::CONST_FOLD_EVAL_FUEL) else { return out };
     let _ = ops::for_each_element(&set, &mut |f| {
         if let Ok(keys) = ops::enumerate_normalized(&ops::domain(&f)?) {
             for k in keys {
@@ -504,7 +503,13 @@ pub fn analyze(model: &InterpModel) -> Analysis {
     } else {
         (Vec::new(), false)
     };
-    let cands = if model.has_behavior && !reify_failed { model_candidates(ip, &parts) } else { candidates(ip) };
+    let cands = ip.with_eval_fuel(Interp::PROBE_PASS_FUEL, || {
+        if model.has_behavior && !reify_failed {
+            model_candidates(ip, &parts)
+        } else {
+            candidates(ip)
+        }
+    });
     let declared = declared_support(model);
     let declared_factors: Vec<Vec<SymAtom>> =
         model.symmetry_factors().map_or_else(Vec::new, |fs| fs.into_iter().map(<[SymAtom]>::to_vec).collect());
@@ -542,7 +547,7 @@ pub fn analyze(model: &InterpModel) -> Analysis {
                     for copy in copies {
                         if copy != d && copy == ip.redirect_def(copy) && !ip.def_value.contains_key(&copy) {
                             let call = Expr::new(ExprKind::Apply { op: OpRef::Def(copy), args: Vec::new() }, ip.prog.defs[copy.idx()].span);
-                            if let Some(val) = ip.without_effects(|| ip.eval(&call, &Env::default(), &Ctx::NONE).ok()) {
+                            if let Ok(val) = ip.eval_pure_bounded(&call, &Env::default(), Interp::CONST_FOLD_EVAL_FUEL) {
                                 if scalarset_elems(&val).as_deref() == Some(cands[i].elems.as_slice()) {
                                     int_def_cands.insert(copy, (bit_mask, cands[i].elems.clone()));
                                 }
@@ -578,7 +583,7 @@ pub fn analyze(model: &InterpModel) -> Analysis {
         if reify_failed {
             an.overflow = true;
         } else {
-            an.run(&parts);
+            ip.with_eval_fuel(Interp::PROBE_PASS_FUEL, || an.run(&parts));
         }
     }
     let state_mask = an.vars.iter().fold(0, |a, s| a | s.mask());

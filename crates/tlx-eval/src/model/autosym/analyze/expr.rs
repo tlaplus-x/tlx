@@ -10,7 +10,6 @@ use tlx_value::{Sym, SymAtom, Value};
 use super::super::shape::{self, Lit, OpVal, Sh, ALL};
 use super::{choices::unique_choice, Analyzer, Arg, Atom, AtomKey};
 use crate::env::Env;
-use crate::eval::Ctx;
 use crate::interp::ConstVal;
 
 impl<'a> Analyzer<'a> {
@@ -436,7 +435,7 @@ impl<'a> Analyzer<'a> {
         }
         let ip = self.ip;
         let e = Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: Vec::new() }, def.span);
-        let (r, field_mask) = match ip.eval(&e, &Env::default(), &Ctx::NONE) {
+        let (r, field_mask) = match ip.eval_pure_bounded(&e, &Env::default(), crate::Interp::CONST_FOLD_EVAL_FUEL) {
             Ok(v) => {
                 let field_mask = if self.string_mask != 0 { shape::record_field_mask(&v, self.mask_of) } else { 0 };
                 self.breaker(field_mask, format!("record field name in {}", def.name), def.span);

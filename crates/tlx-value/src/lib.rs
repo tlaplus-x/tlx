@@ -20,6 +20,7 @@ pub mod error;
 pub mod factor_group;
 pub mod fingerprint;
 pub mod fmt;
+pub mod fuel;
 pub mod intern;
 pub mod lazy;
 pub mod limits;

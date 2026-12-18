@@ -74,9 +74,11 @@ fn eval_closed_with_interp(ip: &Arc<Interp>, expr: &Expr) -> Option<(RawConst, b
         return None;
     }
     let val = ip.without_effects(|| {
-        let mut work = MAX_ORACLE_EVAL_WORK;
-        let env = Env::default();
-        check_bounded(ip, expr, &env, &mut work).then(|| ip.eval(expr, &env, &Ctx::NONE).ok()).flatten()
+        ip.with_eval_fuel(Interp::CONST_FOLD_EVAL_FUEL, || {
+            let mut work = MAX_ORACLE_EVAL_WORK;
+            let env = Env::default();
+            check_bounded(ip, expr, &env, &mut work).then(|| ip.eval(expr, &env, &Ctx::NONE).ok()).flatten()
+        })
     })?;
     let is_normal = val.is_normal();
     let mut nodes = 0usize;

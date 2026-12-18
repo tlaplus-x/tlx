@@ -1099,7 +1099,7 @@ impl Lowerer<'_> {
                     return None;
                 }
                 let dom = self.const_domain(&b.set, &penv, st)?;
-                let elems = tlx_value::ops::enumerate(&dom).ok()?;
+                let elems = consts::with_const_fuel(|| tlx_value::ops::enumerate(&dom)).ok()?;
                 // TLC builds the family first: one append per element, before
                 // the union deduplicates.
                 if elems.is_empty() || elems.len() > 64 || elems.len() as i64 > tlx_value::limits::growth_limit() {

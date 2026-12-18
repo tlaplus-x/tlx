@@ -18,9 +18,13 @@ use crate::Result;
 /// Unlike `enumerate`, no size limits are applied (e.g. `\E x \in SUBSET (1..40)`
 /// works if the witness is found early, like in TLC).
 pub fn for_each_element(s: &Value, f: &mut dyn FnMut(Value) -> Result<bool>) -> Result<bool> {
+    let fueled = crate::fuel::is_active();
     match s {
         Value::Set(elems) => {
             for e in elems.iter() {
+                if fueled {
+                    crate::fuel::tick()?;
+                }
                 if !f(e.clone())? {
                     return Ok(false);
                 }
@@ -30,6 +34,9 @@ pub fn for_each_element(s: &Value, f: &mut dyn FnMut(Value) -> Result<bool>) -> 
         Value::Interval(lo, hi) => {
             let n = interval_len(*lo, *hi)?;
             for i in 0..n as i64 {
+                if fueled {
+                    crate::fuel::tick()?;
+                }
                 if !f(Value::Int(lo + i))? {
                     return Ok(false);
                 }
@@ -231,7 +238,11 @@ pub(super) fn for_each_constrained_subset_from(
 ) -> Result<bool> {
     let n_opt = optional.len();
     let mut idx = start.to_vec();
+    let fueled = crate::fuel::is_active();
     loop {
+        if fueled {
+            crate::fuel::charge((required.len() + idx.len()).max(1) as u64)?;
+        }
         if !f(build_constrained_subset(base, required, optional, &idx))? {
             return Ok(false);
         }
@@ -255,7 +266,11 @@ pub(super) fn for_each_subset_from(
 ) -> Result<bool> {
     let n = elems.len();
     let mut idx = start.to_vec();
+    let fueled = crate::fuel::is_active();
     loop {
+        if fueled {
+            crate::fuel::charge(idx.len().max(1) as u64)?;
+        }
         let subset: Arc<[Value]> = idx.iter().map(|&i| elems.get(i).into_owned()).collect();
         if !f(Value::Set(subset))? {
             return Ok(false);
@@ -290,11 +305,16 @@ fn enumerate_subset(s: &Value, base: &Value) -> Result<Vec<Value>> {
         if let Some(e) = materialization_error(s) {
             return Err(e);
         }
+        crate::fuel::check()?;
     }
     let elems = subset_base_elems(base)?;
     if elems.len() >= 31 {
         let s = s.clone();
         return Err(ValueError::lazy(ValueErrorKind::Overflow, move || format!("Overflow when computing the number of elements in:\n{s}")));
+    }
+    if crate::fuel::is_active() {
+        let n = elems.len() as u64;
+        crate::fuel::precheck((1u64 << n).saturating_mul((n / 2).max(1)))?;
     }
     let mut out = Vec::new();
     for_each_subset_from(&elems, &[], &mut |subset| {
@@ -304,11 +324,58 @@ fn enumerate_subset(s: &Value, base: &Value) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+/// Convert a [`SizeFact`] to an O(1) fuel work estimate (`Known(n) -> n`,
+/// `Overflow -> u64::MAX`, `Unknown -> 0`).
+#[inline]
+pub fn size_fact_fuel(fact: SizeFact) -> u64 {
+    match fact {
+        SizeFact::Known(n) => n.max(0) as u64,
+        SizeFact::Overflow => u64::MAX,
+        SizeFact::Unknown => 0,
+    }
+}
+
+#[cold]
+fn precheck_enumerate_fuel(s: &Value) -> Result<()> {
+    let cost = match s {
+        Value::LazySet(l) => match &**l {
+            LazySet::Enum(es) => {
+                let n = es.len() as u64;
+                n.saturating_mul((64 - n.leading_zeros() as u64).max(1))
+            }
+            LazySet::FcnSet(dom, _) => match size_fact(s) {
+                SizeFact::Known(0) | SizeFact::Unknown => 0,
+                fact => {
+                    let dom_cost = size_fact_fuel(size_fact(dom));
+                    dom_cost.saturating_add(size_fact_fuel(fact).saturating_mul(dom_cost.max(1)))
+                }
+            },
+            LazySet::Product(sets) => size_fact_fuel(size_fact(s)).saturating_mul((sets.len() as u64).max(1)),
+            LazySet::RecordSet(fields) => size_fact_fuel(size_fact(s)).saturating_mul((fields.len() as u64).max(1)),
+            LazySet::KSubset(k, _) => size_fact_fuel(size_fact(s)).saturating_mul((*k).max(1) as u64),
+            _ => size_fact_fuel(size_fact(s)),
+        },
+        _ => 0,
+    };
+    if cost > 0 {
+        crate::fuel::precheck(cost)?;
+    }
+    Ok(())
+}
+
 fn enumerate_impl(s: &Value, bounded: bool) -> Result<Vec<Value>> {
     match s {
-        Value::Set(elems) => return Ok(elems.to_vec()),
+        Value::Set(elems) => {
+            if crate::fuel::is_active() {
+                crate::fuel::charge(elems.len() as u64)?;
+            }
+            return Ok(elems.to_vec());
+        }
         Value::Interval(lo, hi) => {
             let n = interval_len(*lo, *hi)?;
+            if crate::fuel::is_active() {
+                crate::fuel::charge(n as u64)?;
+            }
             return Ok((0..n as i64).map(|i| Value::Int(lo + i)).collect());
         }
         Value::LazySet(l) => {
@@ -337,6 +404,9 @@ fn enumerate_impl(s: &Value, bounded: bool) -> Result<Vec<Value>> {
             SizeFact::Known(_) | SizeFact::Unknown => {}
         }
     }
+    if crate::fuel::is_active() {
+        precheck_enumerate_fuel(s)?;
+    }
     let limit = if bounded { Some(crate::limits::growth_limit()) } else { None };
     super::prepared::collect_with_limit(limit, |f| for_each_enumerated(s, f))
 }
@@ -350,9 +420,13 @@ fn enumerate_impl(s: &Value, bounded: bool) -> Result<Vec<Value>> {
 /// element is reached). Used where `x \in S` enumerates the values of a
 /// variable (Init), `isEmpty()`, and `\subseteq`.
 pub fn for_each_enumerated(s: &Value, f: &mut dyn FnMut(Value) -> Result<bool>) -> Result<bool> {
+    let fueled = crate::fuel::is_active();
     match s {
         Value::Set(elems) => {
             for e in elems.iter() {
+                if fueled {
+                    crate::fuel::tick()?;
+                }
                 if !f(e.clone())? {
                     return Ok(false);
                 }
@@ -362,6 +436,9 @@ pub fn for_each_enumerated(s: &Value, f: &mut dyn FnMut(Value) -> Result<bool>) 
         Value::Interval(lo, hi) => {
             let n = interval_len(*lo, *hi)?;
             for i in 0..n as i64 {
+                if fueled {
+                    crate::fuel::tick()?;
+                }
                 if !f(Value::Int(lo + i))? {
                     return Ok(false);
                 }
@@ -484,7 +561,7 @@ fn check_enumerable_size(s: &Value) -> Result<()> {
     }
     match materialization_error(s) {
         Some(e) => Err(e),
-        None => Ok(()),
+        None => crate::fuel::check(),
     }
 }
 

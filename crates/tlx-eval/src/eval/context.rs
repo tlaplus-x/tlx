@@ -752,15 +752,18 @@ impl Interp {
 
     /// Evaluate and cache a 0-ary constant-level definition strictly in
     /// `const_cache` without risking a same-thread `OnceLock` self-deadlock.
+    /// Never caches non-cacheable aborts (recursion-depth / fuel exhaustion) or
+    /// dry-evaluated impure definitions.
     fn eval_const_def(self: &Arc<Self>, d: DefId, span: Span) -> EResult<Value> {
         let slot = &self.const_cache[d.idx()];
         if let Some(res) = slot.get() {
             return res.clone();
         }
+        let dry_impure = crate::interp::is_dry_eval() && !self.def_pure[d.idx()];
         if self.is_recursive(d) && !self.is_recursive_fn(d) {
             let _depth = crate::depth::Guard::enter(span)?;
             let res = self.def_body(d, &Env::default(), &Ctx::NONE, span);
-            if !matches!(&res, Err(e) if crate::depth::is_depth_error(e)) {
+            if !dry_impure && !matches!(&res, Err(e) if e.is_non_cacheable_abort()) {
                 let _ = slot.set(res.clone());
             }
             return res;
@@ -769,7 +772,14 @@ impl Interp {
             let _depth = crate::depth::Guard::enter(span)?;
             return self.def_body(d, &Env::default(), &Ctx::NONE, span);
         };
-        slot.get_or_init(|| self.def_body(d, &Env::default(), &Ctx::NONE, span)).clone()
+        let res = self.def_body(d, &Env::default(), &Ctx::NONE, span);
+        if !dry_impure && !matches!(&res, Err(e) if e.is_non_cacheable_abort()) {
+            let _ = slot.set(res.clone());
+            if let Some(shared) = slot.get() {
+                return shared.clone();
+            }
+        }
+        res
     }
 
     /// Evaluate and cache a 0-ary constant-level definition under `KeepLazy`
@@ -784,10 +794,11 @@ impl Interp {
                 None => self.def_body(d, &Env::default(), &cx, span),
             };
         }
+        let dry_impure = crate::interp::is_dry_eval() && !self.def_pure[d.idx()];
         let _guard = if self.is_recursive(d) && !self.is_recursive_fn(d) {
             let _depth = crate::depth::Guard::enter(span)?;
             let res = self.def_body(d, &Env::default(), &cx, span);
-            if !matches!(&res, Err(e) if crate::depth::is_depth_error(e)) {
+            if !dry_impure && !matches!(&res, Err(e) if e.is_non_cacheable_abort()) {
                 let _ = slot.set(ConstLazyEntry::from_result(&res));
             }
             return res;
@@ -801,7 +812,7 @@ impl Interp {
             }
         };
         let res = self.def_body(d, &Env::default(), &cx, span);
-        if !matches!(&res, Err(e) if crate::depth::is_depth_error(e)) {
+        if !dry_impure && !matches!(&res, Err(e) if e.is_non_cacheable_abort()) {
             let _ = slot.set(ConstLazyEntry::from_result(&res));
             if let Some(shared) = slot.get().and_then(|e| e.to_result(self)) {
                 return shared;
@@ -813,6 +824,9 @@ impl Interp {
     /// `call_def` of a non-builtin definition without overrides.
     pub(crate) fn call_def_cached(self: &Arc<Self>, d: DefId, env: &Env, cx: &Ctx, span: Span) -> EResult<Value> {
         if self.def_const[d.idx()] {
+            if crate::interp::is_dry_eval() && !self.def_pure[d.idx()] && self.const_cache[d.idx()].get().is_none() {
+                return self.eval_const_def(d, span);
+            }
             return local::get(self.uid, Slot::Def(d.idx()), || self.eval_const_def(d, span));
         }
         let state_level = self.def_state_cacheable[d.idx()];

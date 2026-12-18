@@ -70,7 +70,11 @@ fn member_lazy(v: &Value, s: &Value, l: &LazySet) -> Result<bool> {
     };
     match l {
         LazySet::Enum(es) => {
+            let fueled = crate::fuel::is_active();
             for e in es {
+                if fueled {
+                    crate::fuel::tick()?;
+                }
                 if eq_tlc(e, v)? {
                     return Ok(true);
                 }
