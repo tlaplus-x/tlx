@@ -1,0 +1,131 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "bb114364098ed98db5d73421ca4fc815aa4436b99d7002784920d11247994ffd",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "c1cs/c1cs",
+    "revision": "87ba9e70",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": null,
+    "category": [
+      "corpus",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": null,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "bb114364098ed98db5d73421ca4fc815aa4436b99d7002784920d11247994ffd",
+    "counts": {
+      "depth": null,
+      "distinct": null,
+      "generated": null,
+      "result": "skipped"
+    },
+    "date": "2026-12-18 15:38:12",
+    "id": "3562dac342c0ebdfdfd07d68",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-guangzhou-6, spot 0.1582 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": null,
+      "instructions": null,
+      "rss_mib": null,
+      "wall_s": null
+    },
+    "mode": "default",
+    "model": "c1cs/c1cs",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "target/bench/20261217-232456-db5056c9-tencent-x86_64/bench/history/87ba9e70-c1cs16.json/runs/huge:c1cs/c1cs:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 0,
+        "requested": 3
+      },
+      "revision_source": "artifact",
+      "source": "bench/records/68c8c2b4277a31a9bdb7c7d840b33c8640c7db5f0ad45cb64b7e396b45acd928.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": null,
+      "completed_samples": 0,
+      "content_digest": "bb114364098ed98db5d73421ca4fc815aa4436b99d7002784920d11247994ffd",
+      "count_problems": [],
+      "cpu": [],
+      "depth": null,
+      "distinct": null,
+      "env": null,
+      "generated": null,
+      "instructions": [],
+      "load": [
+        2.5,
+        1.9
+      ],
+      "median": 0,
+      "min": 0,
+      "mode": "default",
+      "model": "c1cs/c1cs",
+      "result": "skipped",
+      "rss_mib": [],
+      "samples": [],
+      "skipped": "sample timeout",
+      "tier": "huge",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 20154.003,
+          "maxrss_mib": 23070.8,
+          "result": "timeout",
+          "wall_s": 2569.0506566353697
+        }
+      ],
+      "workers": 16
+    },
+    "revision": "87ba9e70",
+    "samples": {
+      "cpu_s": [],
+      "wall_s": []
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}
