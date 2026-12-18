@@ -15,8 +15,11 @@ pub enum ConfigErrorKind {
     /// (`EC.TLC_CONFIG_SPEC_IS_TRIVIAL`, exit 151).
     SpecTrivial,
     /// A temporal `PROPERTY` is trivially true (e.g. quantified over `{}`)
-    /// (`EC.TLC_LIVE_FORMULA_TAUTOLOGY`, exit 255).
+    /// (`EC.TLC_LIVE_FORMULA_TAUTOLOGY`, exit 77).
     Tautology,
+    /// A TLA+ expression evaluation error raised during startup model/liveness
+    /// translation (`EXIT_EVAL_ERROR`, exit 75).
+    Eval,
 }
 
 /// An evaluation error. Boxed: results of evaluation are moved through
@@ -83,6 +86,16 @@ impl EvalError {
     pub fn with_span(mut self, span: Span) -> EvalError {
         if self.span.is_none() {
             self.span = Some(span);
+        }
+        self
+    }
+
+    /// Attach startup error category `config` if none is set yet, preserving
+    /// the error's message, span and `ErrorKind`.
+    #[cold]
+    pub fn with_config(mut self, config: ConfigErrorKind) -> EvalError {
+        if self.config.is_none() {
+            self.config = Some(config);
         }
         self
     }

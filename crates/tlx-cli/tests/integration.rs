@@ -135,6 +135,7 @@ fn all_test_files_registered() {
         "live_edges",
         "live_mem",
         "live_miss",
+        "liveness_const_operand",
         "max_set_size",
         "maxmem",
         "optimization",
