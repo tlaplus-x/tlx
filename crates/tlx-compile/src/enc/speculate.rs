@@ -165,13 +165,22 @@ fn prerun_shapes_inner(
     let mut seen = HashSet::new();
     let mut queue = VecDeque::new();
     let mut inits = Vec::new();
+    let mut init_dups = 0usize;
+    let mut init_dup_capped = false;
     base.init_states_until(&mut |s| {
         if seen.insert(s.fp) {
+            init_dups = 0;
             obs.state(&chooser, &s.vals);
             if budget.walk_depth > 0 {
                 inits.push(s.clone());
             }
             queue.push_back(s);
+        } else {
+            init_dups += 1;
+            if init_dups >= MAX_PRERUN_CONSECUTIVE_DUPS {
+                init_dup_capped = true;
+                return false;
+            }
         }
         // All initial states (up to the initial-state cap) regardless of time:
         // the search starts with them.
@@ -200,7 +209,7 @@ fn prerun_shapes_inner(
     if !errored && budget.walk_depth > 0 {
         random_walks(base, &inits, budget.walk_depth, start + budget.time, constrain, &mut |v| obs.state(&chooser, v));
     }
-    let settled = !errored && chooser.settled() && (rest || init_sampled);
+    let settled = !errored && chooser.settled() && (rest || init_sampled || init_dup_capped);
     Ok(result(&obs.watch, hints, &chooser.bounds, states, settled))
 }
 
@@ -580,6 +589,77 @@ fn search_exprs(base: &InterpModel) -> impl Iterator<Item = (&hir::Expr, &Env)> 
     base.actions().iter().map(|a| (&a.expr, &a.env)).chain(checks.map(move |e| (e, empty)))
 }
 
+/// Maximum consecutive duplicate states accepted from a single pre-run `Init`
+/// or `Next` enumeration before stopping that state's sampling. Prevents
+/// actions such as `\E s \in SUBSET (1..27) : x' = FALSE` from spinning until
+/// `PrerunBudget::time` expires while distinct-state count stays unchanged.
+const MAX_PRERUN_CONSECUTIVE_DUPS: usize = 1_024;
+
+/// Expand one pre-run frontier state `s`, recording distinct successors into
+/// `shards`/`cut`/`out` and stopping early if `MAX_PRERUN_CONSECUTIVE_DUPS`
+/// consecutive duplicate states are seen without discovering a new state.
+/// Returns whether duplicate capping truncated this state's expansion.
+#[allow(clippy::too_many_arguments)]
+fn expand_frontier_state(
+    base: &InterpModel,
+    constrain: bool,
+    s: &State,
+    shards: &[Mutex<HashSet<u64>>],
+    cut: &[Mutex<HashSet<u64>>],
+    count: &AtomicUsize,
+    within: &(dyn Fn(usize) -> bool + Sync),
+    see: &mut dyn FnMut(&[Value]),
+    out: &mut Vec<State>,
+) -> Result<bool, ModelError> {
+    if constrain && base.has_constraints() && !base.constraint(s)? {
+        return Ok(false);
+    }
+    let mut e = None;
+    let mut dups = 0usize;
+    let mut capped = false;
+    base.successors(s, &mut |t, _| {
+        if constrain && base.has_action_constraints() {
+            match base.action_constraint(s, &t) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // (Encoded by the search all the same:
+                    // observed once, not expanded.)
+                    let k = t.fp as usize % shards.len();
+                    if !shards[k].lock().unwrap().contains(&t.fp) && cut[k].lock().unwrap().insert(t.fp) {
+                        see(&t.vals);
+                        dups = 0;
+                    } else {
+                        dups += 1;
+                        if dups >= MAX_PRERUN_CONSECUTIVE_DUPS {
+                            capped = true;
+                            return false;
+                        }
+                    }
+                    return within(count.load(Ordering::Relaxed));
+                }
+                Err(x) => {
+                    e = Some(x);
+                    return false;
+                }
+            }
+        }
+        if shards[t.fp as usize % shards.len()].lock().unwrap().insert(t.fp) {
+            count.fetch_add(1, Ordering::Relaxed);
+            see(&t.vals);
+            out.push(t);
+            dups = 0;
+        } else {
+            dups += 1;
+            if dups >= MAX_PRERUN_CONSECUTIVE_DUPS {
+                capped = true;
+                return false;
+            }
+        }
+        within(count.load(Ordering::Relaxed))
+    })?;
+    e.map_or(Ok(capped), Err)
+}
+
 /// The BFS of a pre-run (not faithful, see `search_makes_strings`) on
 /// `threads` threads, a level at a time, from `frontier` (with the
 /// fingerprints `seen`), within `within` (of the number of distinct
@@ -626,9 +706,10 @@ fn generation_bfs<'a>(
         let chosen = obs.chosen.clone();
         // Expand the frontier from the next unclaimed state on, observing
         // into `o`: the new states found, whether one did not fit the
-        // layout, whether it stopped before the frontier was done.
-        let expand = |abort: &tlx_base::par::Abort, o: &mut Observed<'a>| -> (Vec<State>, bool, bool) {
-            let (mut out, mut miss, mut halted) = (Vec::new(), false, false);
+        // layout, whether it stopped before the frontier was done, and whether
+        // per-state duplicate capping truncated any state's transitions.
+        let expand = |abort: &tlx_base::par::Abort, o: &mut Observed<'a>| -> (Vec<State>, bool, bool, bool) {
+            let (mut out, mut miss, mut halted, mut capped) = (Vec::new(), false, false, false);
             let mut see = |o: &mut Observed<'a>, vals: &[Value]| {
                 if eager {
                     miss |= o.state(chooser, vals);
@@ -647,60 +728,31 @@ fn generation_bfs<'a>(
                     break;
                 }
                 let s = &frontier[i];
-                let r = (|| -> Result<(), ModelError> {
-                    if constrain && base.has_constraints() && !base.constraint(s)? {
-                        return Ok(());
+                let r = expand_frontier_state(base, constrain, s, &shards, &cut, &count, within, &mut |vals| see(o, vals), &mut out);
+                match r {
+                    Ok(c) => capped |= c,
+                    Err(e) => {
+                        err.lock().unwrap().get_or_insert(e);
+                        stop.store(true, Ordering::Relaxed);
+                        break;
                     }
-                    let mut e = None;
-                    base.successors(s, &mut |t, _| {
-                        if constrain && base.has_action_constraints() {
-                            match base.action_constraint(s, &t) {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    // (Encoded by the search all the same:
-                                    // observed once, not expanded.)
-                                    let k = t.fp as usize % SHARDS;
-                                    if !shards[k].lock().unwrap().contains(&t.fp) && cut[k].lock().unwrap().insert(t.fp) {
-                                        see(o, &t.vals);
-                                    }
-                                    return within(count.load(Ordering::Relaxed));
-                                }
-                                Err(x) => {
-                                    e = Some(x);
-                                    return false;
-                                }
-                            }
-                        }
-                        if shards[t.fp as usize % SHARDS].lock().unwrap().insert(t.fp) {
-                            count.fetch_add(1, Ordering::Relaxed);
-                            see(o, &t.vals);
-                            out.push(t);
-                        }
-                        within(count.load(Ordering::Relaxed))
-                    })?;
-                    e.map_or(Ok(()), Err)
-                })();
-                if let Err(e) = r {
-                    err.lock().unwrap().get_or_insert(e);
-                    stop.store(true, Ordering::Relaxed);
-                    break;
                 }
             }
-            (out, miss, halted)
+            (out, miss, halted, capped)
         };
         let n = threads.min(frontier.len().div_ceil(16));
-        let results: Vec<(Vec<State>, Option<Watch<'a>>, bool, bool)> = if eager {
-            let (out, miss, halted) = expand(&tlx_base::par::Abort::new(), obs);
-            vec![(out, None, miss, halted)]
+        let results: Vec<(Vec<State>, Option<Watch<'a>>, bool, bool, bool)> = if eager {
+            let (out, miss, halted, capped) = expand(&tlx_base::par::Abort::new(), obs);
+            vec![(out, None, miss, halted, capped)]
         } else if n <= 1 {
             let mut o = Observed { watch: obs.watch.fresh(), chosen };
-            let (out, miss, halted) = expand(&tlx_base::par::Abort::new(), &mut o);
-            vec![(out, Some(o.watch), miss, halted)]
+            let (out, miss, halted, capped) = expand(&tlx_base::par::Abort::new(), &mut o);
+            vec![(out, Some(o.watch), miss, halted, capped)]
         } else {
             let pool = tlx_base::par::Pool { threads: n, stack: tlx_base::par::Stack::Eval };
             pool.map_owned((0..n).map(|_| Observed { watch: obs.watch.fresh(), chosen: chosen.clone() }).collect(), |abort, mut o| {
-                let (out, miss, halted) = expand(abort, &mut o);
-                Ok::<_, std::convert::Infallible>((out, Some(o.watch), miss, halted))
+                let (out, miss, halted, capped) = expand(abort, &mut o);
+                Ok::<_, std::convert::Infallible>((out, Some(o.watch), miss, halted, capped))
             })
             .unwrap()
         };
@@ -708,13 +760,14 @@ fn generation_bfs<'a>(
         let mut next = Vec::new();
         let mut miss = false;
         let mut halted = false;
-        for (out, w, m, h) in results {
+        for (out, w, m, h, c) in results {
             next.extend(out);
             if let Some(w) = w {
                 obs.watch.merge(w);
             }
             miss |= m;
             halted |= h;
+            sampled |= c;
         }
         if let Some(e) = err.lock().unwrap().take() {
             let n = count.load(Ordering::Relaxed);

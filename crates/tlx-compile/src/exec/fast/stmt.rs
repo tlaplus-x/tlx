@@ -176,6 +176,19 @@ impl Src {
     /// Bind each element to `bind` and call `f` (false: stop). False if
     /// stopped early.
     pub(crate) fn run(&self, fx: &mut Fx, bind: Slot, f: &mut dyn FnMut(&mut Fx) -> R<bool>) -> R<bool> {
+        self.run_inner(fx, bind, false, f)
+    }
+
+    /// Statement-level successor loop (`Stmt::ForEach`): in batch action/Init
+    /// mode (`fx.batch_emit`), bail out to the streaming interpreter when a
+    /// domain is a streaming powerset/kSubset above `INLINE_STREAM_CAP` instead
+    /// of buffering `O(2^|S|)` states in `StateBatch` or skipping
+    /// `exists_subset` pruning.
+    fn run_stmt(&self, fx: &mut Fx, bind: Slot, f: &mut dyn FnMut(&mut Fx) -> R<bool>) -> R<bool> {
+        self.run_inner(fx, bind, fx.batch_emit, f)
+    }
+
+    fn run_inner(&self, fx: &mut Fx, bind: Slot, bail_large_stream: bool, f: &mut dyn FnMut(&mut Fx) -> R<bool>) -> R<bool> {
         match self {
             Src::Const { words, k, count } => {
                 let Slot::W(off, _) = bind else { return bind_mismatch() };
@@ -235,9 +248,22 @@ impl Src {
                 let l = set.at(fx)?;
                 let ranks: Vec<usize> = super::super::words::bit_ranks(fx.get(l, *n)).collect();
                 // Keep the 24-element cap aligned with C/JIT so >24-element
-                // bases fall back to the streaming interpreter.
+                // bases fall back to the streaming interpreter, and in batch
+                // action/Init mode also refuse ranges whose combination count
+                // exceeds `INLINE_STREAM_CAP` (preserving narrowed small ranges
+                // and first-witness probes such as `CHOOSE` / `ENABLED`).
                 if ranks.len() > 24 {
                     return Err(EvalError::new("too many subsets for compiled iteration"));
+                }
+                if bail_large_stream
+                    && tlx_native::mixed::subset_range_exceeds_cap(
+                        ranks.len() as u32,
+                        *min_card,
+                        *max_card,
+                        tlx_native::mixed::INLINE_STREAM_CAP as usize,
+                    )
+                {
+                    return Err(EvalError::new("typed powerset exceeds inline batch threshold"));
                 }
                 try_for_each_combination(ranks.len() as u32, *min_card, *max_card, |idx| {
                     fx.fr.w[off..off + n].fill(0);
@@ -360,6 +386,9 @@ impl Src {
             }
             Src::Val { set, how } => {
                 let v = set(fx)?;
+                if bail_large_stream && tlx_native::mixed::exceeds_inline_stream_cap(&v) {
+                    return Err(EvalError::new("streaming set domain exceeds inline batch threshold"));
+                }
                 let put = |fx: &mut Fx, x: Value| -> R<()> {
                     match bind {
                         Slot::V(i) => fx.fr.vv[i] = Some(x),
@@ -569,7 +598,7 @@ impl Compiler<'_> {
                 let src = self.src_how(set, how)?;
                 let slot = self.slots[*bind as usize];
                 let body = self.stmt(body)?;
-                Box::new(move |fx, emit| src.run(fx, slot, &mut |fx| body(fx, emit)))
+                Box::new(move |fx, emit| src.run_stmt(fx, slot, &mut |fx| body(fx, emit)))
             }
             Stmt::Assign { var, value, body } => {
                 if let Some(run) = crate::types::collect_unchanged_run(self.t, s, |_| false) {
@@ -707,15 +736,22 @@ impl Compiler<'_> {
                     if fx.counts.len() <= id {
                         fx.counts.resize(id + 1, 0);
                     }
+                    // Path-counting loop: `body` only updates `counts[id]` and
+                    // stops immediately when any element yields 0 paths (never
+                    // emits into `StateBatch`), so stream without batch bailout
+                    // and restore `batch_emit` before running `rest`.
+                    let saved_batch = std::mem::replace(&mut fx.batch_emit, false);
                     let mut total: u64 = 1;
-                    src.run(fx, slot, &mut |fx| {
+                    let r = src.run(fx, slot, &mut |fx| {
                         let saved = std::mem::replace(&mut fx.counts[id], 0);
                         let r = body(fx, emit);
                         let n = std::mem::replace(&mut fx.counts[id], saved);
                         r?;
                         total = total.saturating_mul(n);
                         Ok(total != 0)
-                    })?;
+                    });
+                    fx.batch_emit = saved_batch;
+                    r?;
                     for _ in 0..total {
                         if !rest(fx, emit)? {
                             return Ok(false);

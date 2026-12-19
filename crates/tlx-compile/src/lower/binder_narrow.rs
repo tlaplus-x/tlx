@@ -6,10 +6,12 @@
 //!   (the consumed conjunct is dropped), when `P` is total and effect-free on
 //!   `B`'s elements (`total_filter_predicate`), so `2^|B|` subsets become
 //!   `2^|{e \in B : P(e)}|` in every backend;
-//! - a leading `Cardinality(x) >= k` (or `> k`, `= k`) over a `SUBSET` binder
-//!   lowers the subsets loop's start size to `k`
-//!   (`ExprKind::Subsets::min_card`), keeping the comparison itself (it is
-//!   necessary, not sufficient);
+//! - a leading `Cardinality(x) >= k` (or `> k`, `= k`, `<= k`, `< k`), or an
+//!   empty-set comparison (`x = {}`, `{} = x`, `x \subseteq {}`, `x # {}`,
+//!   `{} # x`, `~(x = {})`, `~(x \subseteq {})`), over a `SUBSET` binder
+//!   narrows the subsets loop's size range (`ExprKind::Subsets::min_card` /
+//!   `max_card`), keeping the comparison itself (it is necessary, not
+//!   sufficient);
 //! - in the default mode a leading binder whose variable the body (and every
 //!   later bound set) never reads is validated once and dropped. TLC expands
 //!   it into duplicates of one body evaluation; `-tlc` keeps those counts.
@@ -128,9 +130,11 @@ impl Lowerer<'_> {
     }
 
     /// `Cardinality(x) <op> k` (or `Cardinality({f(e) : e \in x}) <op> k`)
-    /// with a constant `k`: the necessary `(min_card, max_card)` on `x`'s
-    /// size. The image form is included when `f` is total on every element of
-    /// the bound's base (`|{f(e) : e \in x}| <= |x|`).
+    /// with a constant `k`, or an empty-set comparison (`x = {}`, `{} = x`,
+    /// `x \subseteq {}`, `x # {}`, `{} # x`, `~(x = {})`, `~(x \subseteq {})`):
+    /// the necessary `(min_card, max_card)` on `x`'s size. The image form is
+    /// included when `f` is total on every element of the bound's base
+    /// (`|{f(e) : e \in x}| <= |x|`).
     fn card_bounds(&mut self, e: &hir::Expr, x: LocalId, base: Option<&hir::Expr>, env: &LEnv, st: &St) -> Option<(u32, u32)> {
         let (e, env) = self.resolve_hir(e, env, 0)?;
         let env = &env;
@@ -138,6 +142,9 @@ impl Lowerer<'_> {
             H::Builtin { op, args } | H::Apply { op: OpRef::Builtin(op), args } => (*op, args.as_slice()),
             _ => return None,
         };
+        if let Some(bounds) = self.empty_set_card_bounds(op, args, x, env) {
+            return Some(bounds);
+        }
         let [lhs, rhs] = args else { return None };
         if !matches!(op, B::Ge | B::Gt | B::Eq | B::Le | B::Lt) || self.ip.is_builtin_overridden(B::Cardinality) {
             return None;
@@ -176,6 +183,84 @@ impl Lowerer<'_> {
             }
             _ => return None,
         })
+    }
+
+    /// Empty-set equality, inequality, subset, or negated forms against binder
+    /// `x`: `x = {}`, `{} = x`, `x \subseteq {}`, `~(x # {})` (`max_card = 0`),
+    /// and `x # {}`, `{} # x`, `~(x = {})`, `~({} = x)`, `~(x \subseteq {})`
+    /// (`min_card = 1`). All are pure, total, and error-free on any subset `x`
+    /// and constant empty set.
+    fn empty_set_card_bounds(&self, op: B, args: &[hir::Expr], x: LocalId, env: &LEnv) -> Option<(u32, u32)> {
+        if self.ip.is_builtin_overridden(op) {
+            return None;
+        }
+        let eq_empty = |a: &hir::Expr, b: &hir::Expr, env: &LEnv| -> bool {
+            (self.is_bound_local(a, x, env) && self.is_const_empty_set(b, env))
+                || (self.is_bound_local(b, x, env) && self.is_const_empty_set(a, env))
+        };
+        let subset_empty =
+            |a: &hir::Expr, b: &hir::Expr, env: &LEnv| -> bool { self.is_bound_local(a, x, env) && self.is_const_empty_set(b, env) };
+        match (op, args) {
+            (B::Eq, [a, b]) if eq_empty(a, b, env) => Some((0, 0)),
+            (B::SubsetEq, [a, b]) if subset_empty(a, b, env) => Some((0, 0)),
+            (B::Neq, [a, b]) if eq_empty(a, b, env) => Some((1, u32::MAX)),
+            (B::Not, [inner]) => {
+                let (inner, ienv) = self.resolve_hir(inner, env, 0)?;
+                let (iop, iargs) = match &*inner.kind {
+                    H::Builtin { op, args } | H::Apply { op: OpRef::Builtin(op), args } => (*op, args.as_slice()),
+                    _ => return None,
+                };
+                if self.ip.is_builtin_overridden(iop) {
+                    return None;
+                }
+                match (iop, iargs) {
+                    (B::Eq, [a, b]) if eq_empty(a, b, &ienv) => Some((1, u32::MAX)),
+                    (B::SubsetEq, [a, b]) if subset_empty(a, b, &ienv) => Some((1, u32::MAX)),
+                    (B::Neq, [a, b]) if eq_empty(a, b, &ienv) => Some((0, 0)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `e` refers to the unbound existential local `x` (directly or
+    /// through call-by-name parameter thunks of an inlined helper).
+    fn is_bound_local(&self, e: &hir::Expr, x: LocalId, env: &LEnv) -> bool {
+        let mut cur = e.clone();
+        let mut cur_env = env.clone();
+        for _ in 0..=8 {
+            match &*cur.kind {
+                H::Local(l) if *l == x => return true,
+                H::Local(l) => match cur_env.lookup(*l, &self.ip.prog) {
+                    Some(LBind::Thunk(te, tenv)) => {
+                        cur = te;
+                        cur_env = tenv;
+                    }
+                    _ => return false,
+                },
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Whether `e` is a statically known concrete empty set (`{}`, `1..0`, or
+    /// a constant expression folding to an empty `Value::Set` / empty
+    /// `Value::Interval`), whose equality/subset comparison against any subset
+    /// is total and error-free.
+    fn is_const_empty_set(&self, e: &hir::Expr, env: &LEnv) -> bool {
+        if matches!(&*e.kind, H::SetEnum(es) if es.is_empty()) {
+            return true;
+        }
+        let Some((re, renv)) = self.resolve_hir(e, env, 0) else {
+            return false;
+        };
+        if matches!(&*re.kind, H::SetEnum(es) if es.is_empty()) {
+            return true;
+        }
+        self.const_value(&re, &renv)
+            .is_some_and(|v| matches!(v, Value::Set(ref es) if es.is_empty()) || matches!(v, Value::Interval(lo, hi) if hi < lo))
     }
 
     /// Whether the image element expression `expr` (with the set map's binder

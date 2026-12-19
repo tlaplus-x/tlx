@@ -521,6 +521,12 @@ pub struct Fx<'a> {
     s1_reads: Option<&'a [u32]>,
     /// A next state is in scope (actions, transition predicates).
     has_s1: bool,
+    /// Batch state-generation mode (`run_action_words` / `run_init_words`,
+    /// excluding nested `ENABLED` probes): `EncModel` buffers every emitted
+    /// successor into `StateBatch` before checking invariants, so statement
+    /// loops over large streaming domains (`SUBSET S`, `kSubset(k, S)`) bail
+    /// out to `InterpModel` instead of materializing or buffering `O(2^|S|)`.
+    batch_emit: bool,
     fr: Frame,
     pool: Vec<Frame>,
     counts: Vec<u64>,
@@ -588,6 +594,7 @@ impl<'a> Fx<'a> {
             s1_dec,
             s1_reads: None,
             has_s1,
+            batch_emit: false,
             fr,
             pool,
             counts,
@@ -634,6 +641,7 @@ impl<'a> Fx<'a> {
             s1_dec,
             s1_reads: None,
             has_s1: true,
+            batch_emit: self.batch_emit,
             fr: std::mem::take(&mut self.fr),
             pool,
             counts,
@@ -841,6 +849,7 @@ impl<'a> Fx<'a> {
 pub unsafe fn run_action_words(r: &Run<'_>, a: &ActionProg, s0: &[u64], emit: &mut dyn FnMut(&[u64]) -> R<bool>) -> R<bool> {
     let mut fx = Fx::new(r, a.frame, &a.consts, true);
     fx.s0 = s0;
+    fx.batch_emit = true;
     let mut out = |fx: &mut Fx| emit(fx.s1w());
     let res = (a.body)(&mut fx, &mut out);
     if res.is_ok() {
@@ -854,6 +863,7 @@ pub unsafe fn run_action_words(r: &Run<'_>, a: &ActionProg, s0: &[u64], emit: &m
 pub fn run_init_words(r: &Run<'_>, a: &ActionProg, emit: &mut dyn FnMut(&[u64]) -> R<bool>) -> R<bool> {
     let mut fx = Fx::new(r, a.frame, &a.consts, true);
     fx.init = true;
+    fx.batch_emit = true;
     let mut out = |fx: &mut Fx| emit(fx.s1w());
     let res = (a.body)(&mut fx, &mut out);
     fx.release();
@@ -1298,5 +1308,167 @@ mod tests {
         assert!(p.funcs[3].is_none(), "the caller of two rejected functions is rejected");
         assert_eq!(p.reason(3), Some(&NotCoveredReason::Callee { func: 2, cause: Box::new(NotCoveredReason::Body(REJECTED.into())) }));
         assert_eq!(p.reason(1), Some(&NotCoveredReason::Callee { func: 0, cause: Box::new(NotCoveredReason::Body(REJECTED.into())) }));
+    }
+
+    /// Action batch execution (`run_action_words`) must bail out immediately
+    /// on large boxed streaming domains (`SUBSET (IF x THEN 1..27 ELSE {})`),
+    /// while single-witness `ENABLED` probes inside both invariants
+    /// (`eval_pred_words`) and actions (`run_action_words`) keep streaming in
+    /// O(1) memory without bailing out.
+    #[test]
+    fn batch_action_bails_out_on_large_stream_while_enabled_streams() {
+        let src = tlx_testkit::module(
+            "FastBatchStreamBailout",
+            r#"
+EXTENDS Naturals
+VARIABLE x
+Init == x = TRUE
+BatchAction == \E s \in SUBSET (IF x THEN 1..27 ELSE {}) : s = {} /\ x' = FALSE
+EnabledInAction == ENABLED (\E s \in SUBSET (IF x THEN 1..27 ELSE {}) : x' = FALSE) /\ x' = FALSE
+Next == BatchAction \/ EnabledInAction
+Inv == ENABLED (\E s \in SUBSET (IF x THEN 1..27 ELSE {}) : x' = FALSE)
+"#,
+        );
+        let base = tlx_testkit::spec::load(&src, "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n");
+        let layout = Arc::new(tlx_layout::Layout::new(vec![tlx_layout::Shape::Bool]));
+        let mut lowerer = crate::lower::Lowerer::with_typing(&base.ip, crate::types::Typing::new(layout.clone()));
+        let a0_ir = lowerer.lower_action(&base.actions()[0]).expect("BatchAction lowered");
+        let a1_ir = lowerer.lower_action(&base.actions()[1]).expect("EnabledInAction lowered");
+        let inv_ir = lowerer.lower_pred("Inv", &base.invariant_exprs()[0]);
+        let typing = lowerer.into_typing();
+        let prog = Program::new(&typing);
+        let run = Run::words(&base.ip, &typing, &prog, 1);
+        let mut s_true = vec![0u64; layout.words];
+        layout.encode_state(&[Value::Bool(true)], &mut s_true).expect("encode x=TRUE");
+        let mut s_false = vec![0u64; layout.words];
+        layout.encode_state(&[Value::Bool(false)], &mut s_false).expect("encode x=FALSE");
+
+        let a0 = prog.action(&typing, &a0_ir).expect("BatchAction compiled");
+        let mut emitted = 0usize;
+        // SAFETY: `s_true` and `s_false` were encoded by `layout` matching `typing` and `prog`.
+        let r_big = unsafe {
+            run_action_words(&run, &a0, &s_true, &mut |_| {
+                emitted += 1;
+                Ok(true)
+            })
+        };
+        assert!(r_big.is_err(), "large streaming domain in batch action must bail out");
+        assert_eq!(emitted, 0, "bailout must happen before emitting states");
+
+        // SAFETY: `s_false` was encoded by `layout` matching `typing` and `prog`.
+        let r_small = unsafe {
+            run_action_words(&run, &a0, &s_false, &mut |_| {
+                emitted += 1;
+                Ok(true)
+            })
+        };
+        assert!(r_small.is_ok(), "SUBSET {{}} must run inline: {r_small:?}");
+        assert_eq!(emitted, 1);
+
+        let a1 = prog.action(&typing, &a1_ir).expect("EnabledInAction compiled");
+        let mut enabled_emitted = 0usize;
+        // SAFETY: `s_true` was encoded by `layout` matching `typing` and `prog`.
+        let r_enabled_act = unsafe {
+            run_action_words(&run, &a1, &s_true, &mut |_| {
+                enabled_emitted += 1;
+                Ok(true)
+            })
+        };
+        assert!(r_enabled_act.is_ok(), "ENABLED inside action must stream: {r_enabled_act:?}");
+        assert_eq!(enabled_emitted, 1);
+
+        let p0 = prog.predicate(&typing, &inv_ir).expect("Inv compiled");
+        // SAFETY: `s_true` was encoded by `layout` matching `typing` and `prog`.
+        let r_pred = unsafe { eval_pred_words(&run, &p0, &s_true) };
+        assert!(r_pred.expect("Inv must stream"));
+    }
+
+    /// Typed `ExprKind::Subsets` over a 9-element encoded bitset (`2^9 = 512 > 256`)
+    /// must bail out before emitting in batch action mode (`run_action_words`),
+    /// while narrowed ranges (`s = {}` -> 1 subset), short-circuiting
+    /// `Stmt::Repeat` path-counting loops (both typed and boxed `2^27`), and
+    /// first-witness `ENABLED` probes succeed without bailing out.
+    #[test]
+    fn typed_subsets_batch_cap_refuses_above_256_and_preserves_narrowed_and_enabled() {
+        let src = tlx_testkit::module(
+            "FastTypedSubsetsCap",
+            r#"
+EXTENDS Naturals
+VARIABLES base, chosen
+Init == base = 1..9 /\ chosen = base
+Wide == \E s \in SUBSET base : chosen' = s /\ UNCHANGED base
+Narrow == \E s \in SUBSET base : s = {} /\ chosen' = s /\ UNCHANGED base
+RepeatTyped == (\A s \in SUBSET base : 1 \in s \/ 2 \in s) /\ UNCHANGED <<base, chosen>>
+RepeatBoxed == (\A s \in SUBSET (IF chosen = base THEN 1..27 ELSE {}) : 1 \in s \/ 2 \in s) /\ UNCHANGED <<base, chosen>>
+Next == Wide \/ Narrow \/ RepeatTyped \/ RepeatBoxed
+Inv == ENABLED (\E s \in SUBSET base : chosen' = s /\ UNCHANGED base)
+"#,
+        );
+        let base_model = tlx_testkit::spec::load(&src, "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n");
+        let set9 = tlx_layout::Shape::Set {
+            elem: Box::new(tlx_layout::Shape::Int { lo: 1, hi: 9 }),
+            max_card: 9,
+            witness: tlx_layout::SetWitness::Enumerated,
+        };
+        let layout = Arc::new(tlx_layout::Layout::new(vec![set9.clone(), set9]));
+        let mut lowerer = crate::lower::Lowerer::with_typing(&base_model.ip, crate::types::Typing::new(layout.clone()));
+        let wide_ir = lowerer.lower_action(&base_model.actions()[0]).expect("Wide lowered");
+        let narrow_ir = lowerer.lower_action(&base_model.actions()[1]).expect("Narrow lowered");
+        let repeat_typed_ir = lowerer.lower_action(&base_model.actions()[2]).expect("RepeatTyped lowered");
+        let repeat_boxed_ir = lowerer.lower_action(&base_model.actions()[3]).expect("RepeatBoxed lowered");
+        let inv_ir = lowerer.lower_pred("Inv", &base_model.invariant_exprs()[0]);
+        let typing = lowerer.into_typing();
+        assert!(matches!(repeat_typed_ir.body, Stmt::Repeat { .. }), "expected Stmt::Repeat: {:?}", repeat_typed_ir.body);
+        assert!(matches!(repeat_boxed_ir.body, Stmt::Repeat { .. }), "expected Stmt::Repeat: {:?}", repeat_boxed_ir.body);
+        let prog = Program::new(&typing);
+        let run = Run::words(&base_model.ip, &typing, &prog, 1);
+
+        let full9 = Value::Set((1..=9).map(Value::Int).collect());
+        let mut s_full = vec![0u64; layout.words];
+        layout.encode_state(&[full9.clone(), full9], &mut s_full).expect("encode 9-elem state");
+
+        let wide = prog.action(&typing, &wide_ir).expect("Wide compiled");
+        let mut wide_emitted = 0usize;
+        // SAFETY: `s_full` was encoded by `layout` matching `typing` and `prog`.
+        let r_wide = unsafe {
+            run_action_words(&run, &wide, &s_full, &mut |_| {
+                wide_emitted += 1;
+                Ok(true)
+            })
+        };
+        assert!(r_wide.is_err(), "9-element unnarrowed typed SUBSET must bail out in batch mode");
+        assert_eq!(wide_emitted, 0, "typed SUBSET bailout must happen before buffering any successor");
+
+        let narrow = prog.action(&typing, &narrow_ir).expect("Narrow compiled");
+        let mut narrow_emitted = 0usize;
+        // SAFETY: `s_full` was encoded by `layout` matching `typing` and `prog`.
+        let r_narrow = unsafe {
+            run_action_words(&run, &narrow, &s_full, &mut |_| {
+                narrow_emitted += 1;
+                Ok(true)
+            })
+        };
+        assert!(r_narrow.is_ok(), "narrowed s = {{}} (1 subset) must stay inline: {r_narrow:?}");
+        assert_eq!(narrow_emitted, 1);
+
+        // Short-circuiting path-counting `Stmt::Repeat` loops (both typed 9-element
+        // and boxed 2^27) must succeed with 0 emissions and no bailout.
+        for (label, ir) in [("RepeatTyped", &repeat_typed_ir), ("RepeatBoxed", &repeat_boxed_ir)] {
+            let act = prog.action(&typing, ir).expect(label);
+            let mut emitted = 0usize;
+            // SAFETY: `s_full` was encoded by `layout` matching `typing` and `prog`.
+            let res = unsafe {
+                run_action_words(&run, &act, &s_full, &mut |_| {
+                    emitted += 1;
+                    Ok(true)
+                })
+            };
+            assert!(res.is_ok(), "{label} must stream and short-circuit without bailout: {res:?}");
+            assert_eq!(emitted, 0, "{label} must emit 0 successors");
+        }
+
+        let inv = prog.predicate(&typing, &inv_ir).expect("Inv compiled");
+        // SAFETY: `s_full` was encoded by `layout` matching `typing` and `prog`.
+        assert!(unsafe { eval_pred_words(&run, &inv, &s_full) }.expect("ENABLED over typed SUBSET must stream"));
     }
 }

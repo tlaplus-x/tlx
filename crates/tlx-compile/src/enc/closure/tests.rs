@@ -343,3 +343,25 @@ fn huge_lazy_domain_does_not_materialize_or_exhaust_budget() {
     assert!(!value_within_domain_bound(&nested));
     assert!(matches!(shape_of_value(&nested), VShape::Shape(Shape::Dyn)));
 }
+
+#[test]
+fn large_powerset_expr_yields_dyn_shape() {
+    // `SUBSET (1..16)` stays within the eager powerset base-cardinality cap,
+    // while `SUBSET (1..17)` and `SUBSET (1..27)` fall back to `Shape::Dyn`
+    // rather than synthesizing giant `Shape::Set(_, 1 << card)` layouts.
+    let small = model(
+        "EXTENDS Naturals\nVARIABLE s\n\
+         Init == s = {}\n\
+         Next == s' \\in SUBSET (1..16)",
+    );
+    let set16 = Shape::Set { elem: Box::new(int(1, 16)), max_card: 16, witness: tlx_layout::SetWitness::Enumerated };
+    assert_eq!(closed(&small, vec![set16]), Ok(()));
+
+    let large = model(
+        "EXTENDS Naturals\nVARIABLE s\n\
+         Init == s = {}\n\
+         Next == s' \\in SUBSET (1..27)",
+    );
+    let set27 = Shape::Set { elem: Box::new(int(1, 27)), max_card: 27, witness: tlx_layout::SetWitness::Enumerated };
+    assert!(closed(&large, vec![set27]).is_err(), "SUBSET (1..27) must fall back to Shape::Dyn");
+}

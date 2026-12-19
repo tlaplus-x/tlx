@@ -104,8 +104,13 @@ impl Gen<'_, '_, '_> {
                 self.with_temp(*temp, v, |g| g.stmt(body))?;
             }
             Stmt::ForEach { bind, set, iter, body } => {
+                // Inside a `Stmt::Repeat` path-counting body (`!counts.is_empty()`),
+                // loops count paths rather than emitting successors: pass `None`
+                // so typed `Subsets` streams uncapped and boxed sets route to
+                // the streaming IR closure executor instead of `HostFn::Elems`.
+                let mode = if !self.counts.is_empty() { None } else { Some(false) };
                 let sorted = match iter {
-                    IterMode::Enumerate => Some(false),
+                    IterMode::Enumerate => mode,
                     // `x' \subseteq S` streams `SUBSET S` in normalized order;
                     // `HostFn::Elems` materializes every element upfront, so
                     // route this loop to the streaming closure executor (as a
@@ -113,10 +118,13 @@ impl Gen<'_, '_, '_> {
                     // fallback).
                     IterMode::Normalized => return no("streaming normalized enumeration"),
                     // A quantifier's bound domain: in mixed mode `HostFn::Elems`
-                    // calls `ops::enumerate`, which enforces `-maxSetSize` and
-                    // falls back to the interpreter on overflow or streaming
-                    // domains (`SUBSET S`).
-                    IterMode::Bound => Some(false),
+                    // refuses overflowing domains and streaming domains
+                    // (`SUBSET S`, `kSubset(k, S)`) above `INLINE_STREAM_CAP`
+                    // (or with statically unknown size) in O(1) memory so the
+                    // caller falls back to the streaming interpreter, and
+                    // enforces `-maxSetSize` on materialized domains via
+                    // `ops::enumerate`.
+                    IterMode::Bound => mode,
                 };
                 // A guarded body does nothing where its guard is false.
                 let pred = match &**body {
@@ -222,7 +230,11 @@ impl Gen<'_, '_, '_> {
                 let tot = self.var(one);
                 let done = self.b.create_block();
                 let spec = self.spec_stmt(body, *bind);
-                self.foreach(*bind, set, Some(false), None, spec, &mut |g| {
+                // Path-counting loop: pass `sorted = None` so typed `Subsets`
+                // streams without the batch emission cap (short-circuiting at
+                // `cnt == 0`) and boxed sets decline native materialization to
+                // stream in the IR closure executor instead of `HostFn::Elems`.
+                self.foreach(*bind, set, None, None, spec, &mut |g| {
                     let zero = g.iconst(0);
                     let cnt = g.var(zero);
                     let saved = g.counts.insert(*id, cnt);
@@ -527,7 +539,15 @@ impl Gen<'_, '_, '_> {
             let nw = self.iconst(n as i64);
             let min = self.iconst(i64::from(*min_card));
             let max = if *max_card == u32::MAX { self.iconst(i64::MAX) } else { self.iconst(i64::from(*max_card)) };
-            let ok = self.call_rt(super::rt::subsets_init as *const u8, &[itp, s, nw, min, max]);
+            // Batch successor-emission loops (`Stmt::ForEach` outside `ENABLED`
+            // and `Stmt::Repeat` counting bodies) cap total subset count at
+            // `INLINE_STREAM_CAP` so large typed powersets delegate to the
+            // streaming interpreter instead of buffering `O(2^n)` states;
+            // path-counting `Stmt::Repeat` loops, expression loops, and
+            // `ENABLED` probes pass `0` (unlimited) and short-circuit on demand.
+            let cap = if sorted.is_some() && !self.in_enabled && self.counts.is_empty() { tlx_native::mixed::INLINE_STREAM_CAP } else { 0 };
+            let cap_val = self.iconst(cap);
+            let ok = self.call_rt(super::rt::subsets_init as *const u8, &[itp, s, nw, min, max, cap_val]);
             self.check(ok);
             let t = self.buf(n);
             let (head, blk, exit) = (self.b.create_block(), self.b.create_block(), self.b.create_block());

@@ -51,6 +51,10 @@ path = "tests/lazy_fcn_application.rs"
 name = "action_split_fuel"
 path = "tests/action_split_fuel.rs"
 
+[[test]]
+name = "subset_bound_stream"
+path = "tests/subset_bound_stream.rs"
+
 [dependencies]
 tlx-base.workspace = true
 tlx-front.workspace = true

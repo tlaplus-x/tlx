@@ -289,6 +289,57 @@ pub struct MixedCx {
     pub last_error: Option<String>,
 }
 
+/// Maximum element count of a streaming set domain (`SUBSET S`, `kSubset(k, S)`)
+/// that batch compiled execution (mixed-mode `h->elems` and IR closure
+/// action/Init batches) materializes or buffers inline. Larger or statically
+/// unsized streaming domains bail out so the caller delegates to the streaming
+/// interpreter (`InterpModel`), which applies `exists_subset` pruning and
+/// streams successors directly into the worker sink in O(1) memory.
+pub const INLINE_STREAM_CAP: i64 = 256;
+
+/// Whether `s` is a streaming set domain (`SUBSET S`, `kSubset(k, S)`) whose
+/// size exceeds [`INLINE_STREAM_CAP`] (or is statically unknown/overflowing), so
+/// inline batch execution must bail out to the streaming interpreter.
+#[inline]
+pub fn exceeds_inline_stream_cap(s: &Value) -> bool {
+    ops::bound_kind(s) == ops::BoundKind::Stream
+        && !matches!(ops::size_fact(s), ops::SizeFact::Known(n) if (0..=INLINE_STREAM_CAP).contains(&n))
+}
+
+/// Whether the number of subsets of an `n`-element base with cardinalities in
+/// `min_card..=max_card` exceeds `cap`:
+/// `sum_{k = min_card ..= min(n, max_card)} C(n, k) > cap`.
+#[inline]
+pub fn subset_range_exceeds_cap(n: u32, min_card: u32, max_card: u32, cap: usize) -> bool {
+    let hi = max_card.min(n);
+    if min_card > hi {
+        return false;
+    }
+    let mut remaining = cap;
+    for k in min_card..=hi {
+        let Some(c) = tlx_base::math::binomial_bounded(n as usize, k as usize, remaining) else {
+            return true;
+        };
+        remaining -= c;
+    }
+    false
+}
+
+/// Bitmask over base cardinalities `0..=24` (`bit n == 1` iff
+/// [`subset_range_exceeds_cap`]`(n, min_card, max_card, cap)` is true).
+/// Used by C codegen to emit a single O(1) mask test against `ssn` derived
+/// directly from [`subset_range_exceeds_cap`].
+#[inline]
+pub fn subset_range_refusal_mask(min_card: u32, max_card: u32, cap: usize) -> u32 {
+    let mut mask = 0u32;
+    for n in 0..=24u32 {
+        if subset_range_exceeds_cap(n, min_card, max_card, cap) {
+            mask |= 1u32 << n;
+        }
+    }
+    mask
+}
+
 impl MixedCx {
     pub fn new() -> MixedCx {
         MixedCx::default()
@@ -317,9 +368,18 @@ impl MixedCx {
     }
 
     /// `host->elems`: push the elements of set handle `set`; returns the
-    /// handle of the first one and their number.
+    /// handle of the first one and their number. Refuses overflowing domains
+    /// and streaming domains (`SUBSET S`, `kSubset(k, S)`) above
+    /// [`INLINE_STREAM_CAP`] (or with statically unknown size) in O(1) memory
+    /// so the caller falls back to the streaming interpreter.
     pub(crate) fn elems(&mut self, set: u64, sorted: bool) -> Result<(u64, u64), RegionError> {
         let s = self.arena.get(set);
+        if exceeds_inline_stream_cap(s) {
+            return Err(RegionError("streaming set domain exceeds inline batch threshold".into()));
+        }
+        if ops::bound_kind(s) == ops::BoundKind::Overflow {
+            return Err(RegionError("set domain size overflow".into()));
+        }
         let xs = if sorted { ops::enumerate_normalized(s) } else { ops::enumerate(s) }.map_err(|e| RegionError(e.into_message()))?;
         let n = xs.len() as u64;
         let mut first = (self.arena.epoch as u64) << 32 | (self.arena.slots.len() as u64 + 1);
@@ -447,5 +507,70 @@ mod tests {
         let d = c.get(&[1, 3], dec);
         assert_eq!(&*d, &[Value::Int(1), Value::Int(3)]);
         assert_eq!(c.decodes, 2);
+    }
+
+    #[test]
+    fn elems_refuses_large_streaming_and_overflow_domains_without_allocating() {
+        use tlx_value::LazySet;
+
+        let mut cx = MixedCx::new();
+
+        // Small streaming powersets and kSubsets (<= INLINE_STREAM_CAP) run inline.
+        let small_sub = cx.push(Value::LazySet(Arc::new(LazySet::Subset(Value::Interval(1, 4)))));
+        let (_, n) = cx.elems(small_sub, false).expect("SUBSET (1..4) fits inline cap");
+        assert_eq!(n, 16);
+
+        cx.end_call();
+        let cap_sub = cx.push(Value::LazySet(Arc::new(LazySet::Subset(Value::Interval(1, 8)))));
+        let (_, n) = cx.elems(cap_sub, false).expect("SUBSET (1..8) equals inline cap");
+        assert_eq!(n, INLINE_STREAM_CAP as u64);
+
+        cx.end_call();
+        let small_ksub = cx.push(Value::LazySet(Arc::new(LazySet::KSubset(2, Value::Interval(1, 10)))));
+        let (_, n) = cx.elems(small_ksub, false).expect("kSubset(2, 1..10) fits inline cap");
+        assert_eq!(n, 45);
+
+        // Streaming domains above INLINE_STREAM_CAP, overflowing, or unknown-size,
+        // and overflowing non-streaming domains bail out with zero arena allocations.
+        let refused = [
+            Value::LazySet(Arc::new(LazySet::Subset(Value::Interval(1, 9)))),
+            Value::LazySet(Arc::new(LazySet::Subset(Value::Interval(1, 27)))),
+            Value::LazySet(Arc::new(LazySet::Subset(Value::Interval(1, 31)))),
+            Value::LazySet(Arc::new(LazySet::Subset(Value::LazySet(Arc::new(LazySet::Nat))))),
+            Value::LazySet(Arc::new(LazySet::KSubset(13, Value::Interval(1, 27)))),
+            Value::LazySet(Arc::new(LazySet::FcnSet(Value::Interval(1, 100), Value::Interval(1, 100)))),
+        ];
+        for (idx, val) in refused.into_iter().enumerate() {
+            cx.end_call();
+            let h = cx.push(val);
+            let live_before = cx.live_values();
+            let err = cx.elems(h, false).expect_err(&format!("case {idx} must bail out"));
+            assert!(!err.0.is_empty());
+            assert_eq!(cx.live_values(), live_before, "case {idx} must not allocate into the arena");
+        }
+    }
+
+    #[test]
+    fn subset_range_exceeds_cap_matches_exact_binomial_sums() {
+        let cap = INLINE_STREAM_CAP as usize;
+        assert!(!subset_range_exceeds_cap(0, 0, u32::MAX, cap));
+        assert!(!subset_range_exceeds_cap(8, 0, u32::MAX, cap));
+        assert!(subset_range_exceeds_cap(9, 0, u32::MAX, cap));
+        assert!(!subset_range_exceeds_cap(9, 0, 1, cap)); // 1 + 9 = 10
+        assert!(!subset_range_exceeds_cap(9, 8, 9, cap)); // 9 + 1 = 10
+        assert!(!subset_range_exceeds_cap(24, 0, 0, cap)); // 1
+        assert!(!subset_range_exceeds_cap(24, 0, 1, cap)); // 25
+        assert!(subset_range_exceeds_cap(24, 2, 2, cap)); // C(24, 2) = 276 > 256
+        assert!(subset_range_exceeds_cap(24, 0, u32::MAX, cap)); // 2^24 > 256
+        assert!(!subset_range_exceeds_cap(7, 9, u32::MAX, cap)); // empty range: 0
+        assert!(!subset_range_exceeds_cap(10, 2, 2, cap)); // C(10, 2) = 45 <= 256
+
+        // Refusal mask agrees with `subset_range_exceeds_cap` for every n in 0..=24.
+        for (min_c, max_c) in [(0, u32::MAX), (0, 0), (0, 1), (2, 2), (2, u32::MAX)] {
+            let mask = subset_range_refusal_mask(min_c, max_c, cap);
+            for n in 0..=24u32 {
+                assert_eq!(((mask >> n) & 1) != 0, subset_range_exceeds_cap(n, min_c, max_c, cap), "n={n} range={min_c}..={max_c}");
+            }
+        }
     }
 }

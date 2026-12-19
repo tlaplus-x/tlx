@@ -662,6 +662,7 @@ const EXISTS_NARROW: Case = Case {
 VARIABLES x, base
 Init == x = {} /\ base = {1, 2, 3, 4, 5, 6, 7}
 IsQuorum(Q) == Cardinality(Q) >= 3
+IsEmptySet(Q) == Q = {}
 Delivery ==
   \E E \in SUBSET base :
     /\ \A b \in E : b > 2
@@ -704,13 +705,60 @@ OverUniverse ==
     /\ Cardinality(E) >= 9
     /\ x' = E
     /\ base' = base
+EmptyEq ==
+  \E E \in SUBSET base :
+    /\ E = {}
+    /\ x' = E
+    /\ base' = base
+EmptyEqRev ==
+  \E E \in SUBSET base :
+    /\ {} = E
+    /\ x' = E
+    /\ base' = base
+EmptySubset ==
+  \E E \in SUBSET base :
+    /\ E \subseteq {}
+    /\ x' = E
+    /\ base' = base
+EmptyHelper ==
+  \E E \in SUBSET base :
+    /\ IsEmptySet(E)
+    /\ x' = E
+    /\ base' = base
+NonEmptyNeq ==
+  \E E \in SUBSET base :
+    /\ E # {}
+    /\ \A b \in E : b > 2
+    /\ x' = E
+    /\ base' = base
+NonEmptyNotEq ==
+  \E E \in SUBSET base :
+    /\ ~({} = E)
+    /\ x' = E
+    /\ base' = base
+NonEmptyNotSub ==
+  \E E \in SUBSET base :
+    /\ ~(E \subseteq {})
+    /\ x' = E
+    /\ base' = base
+EmptyContra ==
+  \E E \in SUBSET base :
+    /\ E = {}
+    /\ E # {}
+    /\ x' = E
+    /\ base' = base
 Plain ==
   \E E \in SUBSET base :
     /\ base = base
     /\ \A b \in E : b > 2
     /\ x' = E
     /\ base' = base
-Next == Delivery \/ CardLower \/ CardAndFilter \/ CardUpper \/ ImageLower \/ QuorumHelper \/ CardImage \/ OverUniverse \/ Plain
+Next ==
+  \/ Delivery \/ CardLower \/ CardAndFilter \/ CardUpper \/ ImageLower
+  \/ QuorumHelper \/ CardImage \/ OverUniverse
+  \/ EmptyEq \/ EmptyEqRev \/ EmptySubset \/ EmptyHelper
+  \/ NonEmptyNeq \/ NonEmptyNotEq \/ NonEmptyNotSub \/ EmptyContra
+  \/ Plain
 "#,
     cfg: CFG,
     shapes: None,
@@ -858,6 +906,14 @@ fn exists_binders_narrow_the_subsets_enumeration() {
     assert_eq!(found["CardImage"], [(1, u32::MAX, false)], "non-injective image keeps the upper sizes: {found:?}");
     // A lower bound above the element universe is a valid, empty range.
     assert_eq!(found["OverUniverse"], [(9, u32::MAX, false)], "quorum above the universe: {found:?}");
+    assert_eq!(found["EmptyEq"], [(0, 0, false)], "E = {{}} narrows max_card to 0: {found:?}");
+    assert_eq!(found["EmptyEqRev"], [(0, 0, false)], "{{}} = E narrows max_card to 0: {found:?}");
+    assert_eq!(found["EmptySubset"], [(0, 0, false)], "E \\subseteq {{}} narrows max_card to 0: {found:?}");
+    assert_eq!(found["EmptyHelper"], [(0, 0, false)], "helper IsEmptySet(E) narrows max_card to 0: {found:?}");
+    assert_eq!(found["NonEmptyNeq"], [(1, u32::MAX, true)], "E # {{}} narrows min_card to 1 and lets filter push: {found:?}");
+    assert_eq!(found["NonEmptyNotEq"], [(1, u32::MAX, false)], "~({{}} = E) narrows min_card to 1: {found:?}");
+    assert_eq!(found["NonEmptyNotSub"], [(1, u32::MAX, false)], "~(E \\subseteq {{}}) narrows min_card to 1: {found:?}");
+    assert_eq!(found["EmptyContra"], [(0, u32::MAX, false)], "contradictory empty/nonempty leaves bound unchanged: {found:?}");
     assert_eq!(found["Plain"], [(0, u32::MAX, false)], "the unrecognized leading conjunct must keep the powerset: {found:?}");
 }
 
