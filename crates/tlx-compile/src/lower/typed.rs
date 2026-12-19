@@ -145,6 +145,10 @@ impl Lowerer<'_> {
             }
             H::Builtin { op: Enabled, args } if !st.init && !self.primed => self.typed_enabled(&args[0], env, st),
             H::Builtin { op: Unchanged, args } if !st.init && !self.primed => Some(self.unchanged_typed(&args[0], env, st)),
+            // Match TLC's `Tool.evalApplImpl`: both `[A]_v` and `<<A>>_v`
+            // evaluate `A` before `v' = v` in regular action expressions.
+            // Top-level liveness `<<A>>_v` action atoms instead lower via
+            // `Lowerer::lower_live_action_in` (`!(v' = v) && A`).
             H::BoxAction { action, sub } if !st.init && !self.primed => {
                 let a = self.bool_expr(action, env, st);
                 let u = self.unchanged_typed(sub, env, st);
@@ -635,7 +639,7 @@ impl Lowerer<'_> {
     }
 
     /// `UNCHANGED e` in an expression: `e' = e`, componentwise for tuples.
-    fn unchanged_typed(&mut self, e: &hir::Expr, env: &LEnv, st: &St) -> Expr {
+    pub(super) fn unchanged_typed(&mut self, e: &hir::Expr, env: &LEnv, st: &St) -> Expr {
         if let Some((p, penv)) = self.peel(e, env) {
             if let H::Tuple(es) = &*p.kind {
                 let parts = es.iter().map(|x| self.unchanged_typed(x, &penv, st)).collect();

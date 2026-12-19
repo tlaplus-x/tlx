@@ -249,3 +249,67 @@ fn regions_post_declines_widening_without_setting_expr_unwind() {
     assert!(!lw.expr_unwind, "optional regions_post refusal must never set expr_unwind");
     assert!(matches!(&*out.kind, ExprKind::ValOp { op: B::Neg, .. }), "regions_post must preserve existing usable IR `x`");
 }
+
+#[test]
+fn live_action_angle_checks_subscript_first_while_trans_pred_and_box_keep_action_first() {
+    use tlx_layout::{Layout, Shape};
+    use tlx_testkit::spec;
+
+    let src = "---- MODULE AngleOrderIr ----\n\
+        EXTENDS Sequences\n\
+        VARIABLE b\n\
+        Init == b \\in {TRUE, FALSE}\n\
+        Next == b' = FALSE\n\
+        Angle == <<CASE b -> FALSE>>_b\n\
+        AngleBrokenSub == <<FALSE>>_(Head(<<>>))\n\
+        Box == [CASE b -> FALSE]_b\n\
+        ====\n";
+    let m = spec::load(src, "INIT Init\nNEXT Next\nACTION_CONSTRAINT Angle\n");
+    let def_expr = |name: &str| {
+        let def = m.ip.prog.defs.iter().find(|d| d.name.as_ref() == name).unwrap();
+        let hir::DefKind::Op(expr) = &def.kind else { panic!("not an op") };
+        expr.clone()
+    };
+    let angle = def_expr("Angle");
+    let angle_broken = def_expr("AngleBrokenSub");
+    let boxed = def_expr("Box");
+    let mut lw = Lowerer::with_typing(&m.ip, Typing::new(Arc::new(Layout::new(vec![Shape::Bool]))));
+
+    // Liveness `<<A>>_v` (`LNAction.eval`): `!(v' = v)` first, `A` second.
+    // Homogeneous `Shape::Bool` subscript is statically proven total (`sub_total == true`).
+    let (live_angle, sub_total) = lw.lower_live_action_in("live_angle", &angle, &Env::default());
+    assert!(sub_total, "homogeneous Bool variable subscript must be proven total");
+    let ExprKind::And(parts) = &*live_angle.body.kind else {
+        panic!("expected And for live_angle, got {:?}", live_angle.body.kind);
+    };
+    assert_eq!(parts.len(), 2);
+    assert!(matches!(&*parts[0].kind, ExprKind::Not(_)), "live_angle must test !(v' = v) first: {:?}", parts);
+    assert!(matches!(&*parts[1].kind, ExprKind::If(..)), "live_angle must test CASE action second: {:?}", parts);
+
+    // Fallible subscript and `Shape::Dyn` variable subscript must NOT be marked total.
+    let (_, broken_total) = lw.lower_live_action_in("live_angle_broken", &angle_broken, &Env::default());
+    assert!(!broken_total, "fallible Head(<<>>) subscript must not be marked total");
+    let mut lw_dyn = Lowerer::with_typing(&m.ip, Typing::new(Arc::new(Layout::new(vec![Shape::Dyn]))));
+    let (_, dyn_total) = lw_dyn.lower_live_action_in("live_angle_dyn", &angle, &Env::default());
+    assert!(!dyn_total, "Shape::Dyn variable subscript must not be marked total");
+
+    // Regular transition predicate `<<A>>_v` (`Tool.evalApplImpl`): `A` first, `!(v' = v)` second.
+    let trans_angle = lw.lower_trans_pred("trans_angle", &angle);
+    let ExprKind::And(parts) = &*trans_angle.body.kind else {
+        panic!("expected And for trans_angle, got {:?}", trans_angle.body.kind);
+    };
+    assert_eq!(parts.len(), 2);
+    assert!(matches!(&*parts[0].kind, ExprKind::If(..)), "trans_angle must test CASE action first: {:?}", parts);
+    assert!(matches!(&*parts[1].kind, ExprKind::Not(_)), "trans_angle must test !(v' = v) second: {:?}", parts);
+
+    // `[A]_v` keeps `A` first in both liveness and transition-predicate lowering.
+    let (live_box, box_sub_total) = lw.lower_live_action_in("live_box", &boxed, &Env::default());
+    assert!(!box_sub_total);
+    for pred in [live_box, lw.lower_trans_pred("trans_box", &boxed)] {
+        let ExprKind::Or(parts) = &*pred.body.kind else {
+            panic!("expected Or for {}, got {:?}", pred.name, pred.body.kind);
+        };
+        assert_eq!(parts.len(), 2);
+        assert!(matches!(&*parts[0].kind, ExprKind::If(..)), "{} must test CASE action first: {:?}", pred.name, parts);
+    }
+}

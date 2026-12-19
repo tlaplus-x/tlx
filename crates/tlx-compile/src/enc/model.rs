@@ -165,6 +165,10 @@ pub struct EncModel {
     /// and the index in `aprops` of the first action atom.
     live_state: Vec<Option<usize>>,
     live_action: usize,
+    /// Per liveness action atom: whether its top-level `<<A>>_v` subscript check
+    /// (`v' = v`) is statically proven pure and total over `layout`, allowing
+    /// `action_masks`-skipped edges to omit decoding and checking `v' = v`.
+    live_action_sub_total: Vec<bool>,
     /// CONSTRAINTs compiled after the invariants (index of the first), and
     /// ACTION_CONSTRAINTs after the action properties.
     constraint_at: usize,
@@ -355,13 +359,17 @@ impl EncModel {
             })
             .collect();
         let live_action = aprops.len();
+        let mut live_action_sub_total = Vec::with_capacity(live.action_atoms.len());
         for (k, a) in live.action_atoms.iter().enumerate() {
             let idx = aprops.len();
-            if let Some(p) = reuse.as_mut().and_then(|r| r.reuse_aprop(idx, &mut lw)) {
+            if let Some((p, sub_total)) = reuse.as_mut().and_then(|r| r.reuse_live_action(idx, k, &mut lw)) {
                 reused_preds += 1;
                 aprops.push(p);
+                live_action_sub_total.push(sub_total);
             } else {
-                aprops.push(lw.lower_pred_in(&format!("live_action_{k}"), &a.expr, &a.env, true));
+                let (p, sub_total) = lw.lower_live_action_in(&format!("live_action_{k}"), &a.expr, &a.env);
+                aprops.push(p);
+                live_action_sub_total.push(sub_total);
             }
         }
         drop(reuse);
@@ -429,7 +437,17 @@ impl EncModel {
         };
         if verified.is_ok() {
             if let Some(c) = cache {
-                c.update(&base, &lw, &def_shapes, &actions, &invariants, &aprops);
+                c.update(
+                    &base,
+                    &lw,
+                    super::cache::CompiledItems {
+                        def_shapes: &def_shapes,
+                        actions: &actions,
+                        invariants: &invariants,
+                        aprops: &aprops,
+                        live_action_sub_total: &live_action_sub_total,
+                    },
+                );
             }
         }
         let irreversible_actions =
@@ -568,6 +586,7 @@ impl EncModel {
             aprops,
             live_state,
             live_action,
+            live_action_sub_total,
             constraint_at,
             action_constraint_at,
             exec_ok,

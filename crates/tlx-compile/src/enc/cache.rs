@@ -40,6 +40,7 @@ struct PrevIr {
     actions: Vec<Option<CachedAction>>,
     invariants: Vec<CachedPred>,
     aprops: Vec<CachedPred>,
+    live_action_sub_total: Vec<bool>,
 }
 
 struct CachedAction {
@@ -88,6 +89,15 @@ pub(crate) struct ReuseSession<'a> {
     fn_map: HashMap<u32, u32>,
 }
 
+/// Verified IR items recorded into [`CompileCache::update`].
+pub(crate) struct CompiledItems<'a> {
+    pub(crate) def_shapes: &'a [(DefId, Shape)],
+    pub(crate) actions: &'a [Option<ActionFn>],
+    pub(crate) invariants: &'a [PredFn],
+    pub(crate) aprops: &'a [PredFn],
+    pub(crate) live_action_sub_total: &'a [bool],
+}
+
 impl CompileCache {
     /// Start an incremental reuse session against the new `layout` and
     /// `def_shapes`, advancing `lw`'s `Repeat` id counter past any ids that
@@ -120,15 +130,8 @@ impl CompileCache {
     /// shared `crate::binding` walk, before shape-dependent constant folding
     /// can prune a branch or fold a guard to `FALSE`) and compiled-IR read
     /// summaries (via `Lowerer::expression_summary`).
-    pub(crate) fn update(
-        &mut self,
-        base: &InterpModel,
-        lw: &Lowerer<'_>,
-        def_shapes: &[(DefId, Shape)],
-        actions: &[Option<ActionFn>],
-        invariants: &[PredFn],
-        aprops: &[PredFn],
-    ) {
+    pub(crate) fn update(&mut self, base: &InterpModel, lw: &Lowerer<'_>, items: CompiledItems<'_>) {
+        let CompiledItems { def_shapes, actions, invariants, aprops, live_action_sub_total } = items;
         let typing: &Typing = &lw.typing;
         let nvars = typing.layout.vars.len();
         let actions = actions
@@ -205,6 +208,7 @@ impl CompileCache {
             actions,
             invariants,
             aprops,
+            live_action_sub_total: live_action_sub_total.to_vec(),
         });
     }
 }
@@ -250,6 +254,14 @@ impl ReuseSession<'_> {
         let temps = cached.func.temps.iter().map(|&t| self.remap_ty(t, lw)).collect();
         let body = self.remap_expr(&cached.func.body, lw);
         Some(PredFn { name: cached.func.name.clone(), temps, body })
+    }
+
+    /// Import cached liveness action atom `k` (at `aprops[i]`) together with
+    /// its `sub_total` flag when unaffected by the layout change.
+    pub(crate) fn reuse_live_action(&mut self, i: usize, k: usize, lw: &mut Lowerer<'_>) -> Option<(PredFn, bool)> {
+        let sub_total = *self.prev.live_action_sub_total.get(k)?;
+        let pred = self.reuse_aprop(i, lw)?;
+        Some((pred, sub_total))
     }
 
     fn remap_sid(&mut self, old: ShapeId, lw: &mut Lowerer<'_>) -> ShapeId {
@@ -627,7 +639,11 @@ InvBag == Cardinality(bag) <= 4
         Program::new(&lw0.typing, init0.as_ref(), &acts0, &invs0, &[]).expect("attempt 0 valid");
 
         let mut cache = CompileCache::default();
-        cache.update(&base, &lw0, &[], &acts0, &invs0, &[]);
+        cache.update(
+            &base,
+            &lw0,
+            CompiledItems { def_shapes: &[], actions: &acts0, invariants: &invs0, aprops: &[], live_action_sub_total: &[] },
+        );
 
         // Attempt 1: var 0 (`bag`) widens to max_card 4, shifting offsets of x and y.
         let layout1 = Arc::new(Layout::new(vec![
@@ -709,7 +725,11 @@ InvLate == n = 15 => x <= 1
         let acts0: Vec<_> = base.actions().iter().map(|a| lw0.lower_action(a).ok()).collect();
         let invs0: Vec<_> = base.invariant_exprs().iter().zip(base.invariant_names()).map(|(e, n)| lw0.lower_pred(n, e)).collect();
         let mut cache = CompileCache::default();
-        cache.update(&base, &lw0, &[], &acts0, &invs0, &[]);
+        cache.update(
+            &base,
+            &lw0,
+            CompiledItems { def_shapes: &[], actions: &acts0, invariants: &invs0, aprops: &[], live_action_sub_total: &[] },
+        );
 
         // Attempt 1: n widens to 0..15; neither Late nor InvLate may be reused!
         let layout1 = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 15 }, Shape::Int { lo: 0, hi: 1 }]));
@@ -747,7 +767,11 @@ InvX == x <= 2
         let acts0: Vec<_> = base.actions().iter().map(|a| lw0.lower_action(a).ok()).collect();
         let invs0: Vec<_> = base.invariant_exprs().iter().zip(base.invariant_names()).map(|(e, n)| lw0.lower_pred(n, e)).collect();
         let mut cache = CompileCache::default();
-        cache.update(&base, &lw0, &[], &acts0, &invs0, &[]);
+        cache.update(
+            &base,
+            &lw0,
+            CompiledItems { def_shapes: &[], actions: &acts0, invariants: &invs0, aprops: &[], live_action_sub_total: &[] },
+        );
 
         // Attempt 1: y widens to 0..10. `UseConst` and `InvConst` read y through
         // `CONSTANT C <- Override` and MUST NOT be reused, while `OnlyX` and `InvX` MUST be reused.

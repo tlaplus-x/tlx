@@ -286,3 +286,90 @@ fn eval_particles_short_circuits_and_memoizes_inline_and_heap() {
         assert_eq!((bits[last as usize / 64] >> (last as usize % 64)) & 1, 0);
     }
 }
+
+#[test]
+fn angle_action_atom_short_circuits_stuttering_and_preserves_sub_errors() {
+    let dir = tlx_testkit::TempDir::new("live-angle-order");
+    let body = "EXTENDS Sequences\n\
+        VARIABLE x\n\
+        AngleCase == <<CASE x = 1 -> FALSE>>_x\n\
+        BoxCase == [CASE x = 1 -> FALSE]_x\n\
+        BrokenSubSrc == <<FALSE>>_(Head(<<>>))\n\
+        BrokenSubDst == <<FALSE>>_(IF x = 1 THEN 1 ELSE Head(<<>>))\n\
+        BrokenSubSteps == <<x' = 2>>_(IF x = 1 THEN 1 ELSE Head(<<>>))\n\
+        TypeErrSub == <<FALSE>>_x\n";
+    let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+    let prog = tlx_sema::Program::load(&path, &[]).unwrap();
+    let ip = Interp::new(prog, Default::default()).unwrap();
+    let def_expr = |name: &str| {
+        let def = ip.prog.defs.iter().find(|d| d.name.as_ref() == name).unwrap();
+        let DefKind::Op(expr) = &def.kind else { panic!("not an op") };
+        expr.clone()
+    };
+
+    // 1. Stuttering step short-circuits `A` without poisoning `Steps::off`,
+    //    while a changed step evaluates `A` (and fails when `CASE` has no true arm).
+    let mut live = LiveSpec::default();
+    live.action_atoms.push(Atom { expr: def_expr("AngleCase"), env: Env::default() });
+    live.from_steps.push(FromSteps::Bounded);
+    assert_eq!(live.action_bits(&ip, &[Value::Int(0)], &[Value::Int(0)], 1).unwrap(), [0]);
+    STEPS.with(|steps| assert_eq!(steps.borrow().off, [false], "stuttering step must not enumerate A or poison cache"));
+    assert_eq!(live.action_bits(&ip, &[Value::Int(1)], &[Value::Int(0)], 1).unwrap(), [0]);
+    let err = live.action_bits(&ip, &[Value::Int(0)], &[Value::Int(1)], 1).unwrap_err();
+    assert!(err.to_string().contains("CASE"), "unexpected error: {err}");
+
+    // 2. Direct `eval_action_atom` preserves `[A]_v` order (`A` before `v' = v`).
+    let mut box_live = LiveSpec::default();
+    box_live.action_atoms.push(Atom { expr: def_expr("BoxCase"), env: Env::default() });
+    let err = box_live.eval_action_atom(&ip, 0, &[Value::Int(0)], &[Value::Int(0)], 1).unwrap_err();
+    assert!(err.to_string().contains("CASE"), "BoxAction must still evaluate A first: {err}");
+
+    // 3. `Steps` must not swallow subscript errors on `s`, on `t`, or in `eq_tlc`,
+    //    even when `A` has 0 steps (`FALSE`) or `t` is not in `succ`.
+    for (name, s, t, needle) in [
+        ("BrokenSubSrc", Value::Int(0), Value::Int(0), "Head"),
+        ("BrokenSubSrc", Value::Int(0), Value::Int(1), "Head"),
+        ("BrokenSubDst", Value::Int(1), Value::Int(0), "Head"),
+        ("BrokenSubSteps", Value::Int(1), Value::Int(0), "Head"),
+        ("TypeErrSub", Value::set_from(vec![Value::Int(1)]).unwrap(), Value::str("a"), "equality"),
+    ] {
+        let mut spec = LiveSpec::default();
+        spec.action_atoms.push(Atom { expr: def_expr(name), env: Env::default() });
+        spec.from_steps.push(FromSteps::Bounded);
+        let err = spec.action_bits(&ip, std::slice::from_ref(&s), std::slice::from_ref(&t), 1).unwrap_err();
+        assert!(err.to_string().contains(needle), "{name} ({s} -> {t}): expected {needle}, got {err}");
+    }
+
+    // 4. `ENABLED <<FALSE>>_(Head(<<>>))` falls back from `Steps::enabled` to direct
+    //    `ENABLED` evaluation (which enumerates `FALSE` first and returns `false`),
+    //    while `action_bits` on the same spec still reports the `Head(<<>>)` error.
+    let mut en_spec = LiveSpec::default();
+    let angle = def_expr("BrokenSubSrc");
+    let enabled = Expr::new(ExprKind::Builtin { op: B::Enabled, args: vec![angle.clone()] }, Span::default());
+    en_spec.action_atoms.push(Atom { expr: angle, env: Env::default() });
+    en_spec.from_steps.push(FromSteps::Bounded);
+    en_spec.state_atoms.push(StateAtom::Pred(Atom { expr: enabled, env: Env::default() }));
+    en_spec.enabled_steps.push(Some(0));
+    en_spec.check_state.push(0);
+    assert_eq!(en_spec.state_bits(&ip, &[Value::Int(0)], 1, &[]).unwrap(), [0]);
+    let err = en_spec.action_bits(&ip, &[Value::Int(0)], &[Value::Int(0)], 1).unwrap_err();
+    assert!(err.to_string().contains("Head"), "unexpected error: {err}");
+
+    // 5. `action_masks`-skipped edges (`mask = Some(&[0])`) still validate `v`
+    //    and `eq_tlc(v, v')` (surfacing subscript errors) while skipping `A`.
+    let mut masked_err = LiveSpec::default();
+    masked_err.action_atoms.push(Atom { expr: def_expr("AngleCase"), env: Env::default() });
+    // Valid comparable changed step (0 -> 1): `AngleCase` would fail if `A` ran,
+    // so masked `Ok([0])` proves `A` is still skipped when `sub` succeeds.
+    assert_eq!(masked_err.action_bits_only(&ip, &[Value::Int(0)], &[Value::Int(1)], 1, Some(&[0])).unwrap(), [0]);
+    // Incomparable values on masked edge must surface `eq_tlc` error.
+    let s_set = Value::set_from(vec![Value::Int(1)]).unwrap();
+    let t_str = Value::str("a");
+    let err = masked_err.action_bits_only(&ip, std::slice::from_ref(&s_set), std::slice::from_ref(&t_str), 1, Some(&[0])).unwrap_err();
+    assert!(err.to_string().contains("equality"), "masked incomparable sub must fail: {err}");
+    // Non-variable broken subscript on masked edge must surface `Head` error.
+    let mut masked_head = LiveSpec::default();
+    masked_head.action_atoms.push(Atom { expr: def_expr("BrokenSubDst"), env: Env::default() });
+    let err = masked_head.action_bits_only(&ip, &[Value::Int(1)], &[Value::Int(0)], 1, Some(&[0])).unwrap_err();
+    assert!(err.to_string().contains("Head"), "masked broken sub must fail: {err}");
+}

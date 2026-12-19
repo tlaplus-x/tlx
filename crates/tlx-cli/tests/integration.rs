@@ -91,6 +91,7 @@ fn all_test_files_registered() {
     const REGISTERED: &[&str] = &[
         "action_split_fuel",
         "age_projection",
+        "angle_action_order",
         "archive_elision",
         "atom_type_widening",
         "autosym",

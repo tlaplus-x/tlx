@@ -23,6 +23,12 @@ pub(super) struct Materialized {
     lets: Vec<(Temp, Expr)>,
 }
 
+impl Materialized {
+    pub(super) fn is_empty(&self) -> bool {
+        self.lets.is_empty()
+    }
+}
+
 impl Lowerer<'_> {
     /// Hoist the materialized definitions of a predicate around its body.
     /// The interpreter fallbacks in the body that may evaluate one of them

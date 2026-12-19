@@ -1,0 +1,365 @@
+//! Regression tests for `<<A>>_v` vs `[A]_v` short-circuit evaluation order.
+//!
+//! Matches TLC (`tla2tools.jar`):
+//! - Liveness action atoms (`LNAction.eval`, constructed for `<<A>>_v`, `WF_v(A)`,
+//!   and `SF_v(A)`) evaluate `v' # v` first and short-circuit `A` on stuttering
+//!   steps (`v' = v`), while surfacing errors in `v` even when `A` has no steps.
+//! - Regular action expressions (`Tool.evalApplImpl`, used for `ACTION_CONSTRAINT`,
+//!   `[][A]_v` action properties, and `[A]_v` in liveness where `LNAction.subscript`
+//!   is null) evaluate `A` before `v' = v`.
+//! - `ENABLED <<A>>_v` (`Tool.enabledAppl`) enumerates `A` before checking `v' # v`.
+
+use std::path::Path;
+
+use tlx_testkit::TempDir;
+
+const EXIT_OK: i32 = 0;
+const EXIT_TEMPORAL: i32 = 13;
+const EXIT_ACTION_ERR: i32 = 75;
+const EXIT_EVAL: i32 = 255;
+
+/// Modes spanning interpreter, compiled C, compiled JIT, compiled closure,
+/// paranoid cross-check, `-tlc`, and default mode (`CODE-19`).
+const MODES: &[(&str, &[&str], &[(&str, &str)])] = &[
+    ("-tlc -interp", &["-tlc", "-interp", "-workers", "1", "-deadlock"], &[]),
+    (
+        "-tlc -compile (c)",
+        &["-tlc", "-compile", "-workers", "1", "-deadlock"],
+        &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1"), ("TLX_PRERUN_REUSE", "0")],
+    ),
+    ("-tlc -compile (jit)", &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[("TLX_JIT", "only"), ("TLX_PRERUN_REUSE", "0")]),
+    ("-tlc -compile (closure)", &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[("TLX_NO_NATIVE", "1"), ("TLX_PRERUN_REUSE", "0")]),
+    ("-tlc -compile (paranoid)", &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[("TLX_PARANOID", "1")]),
+    ("default", &["-workers", "1", "-deadlock"], &[]),
+    ("default (paranoid)", &["-compile", "-workers", "1", "-deadlock"], &[("TLX_PARANOID", "1")]),
+];
+
+fn write_spec(tag: &str, name: &str, tla: &str, cfg: &str) -> TempDir {
+    let dir = TempDir::new(tag);
+    dir.write(&format!("{name}.tla"), tla);
+    dir.write(&format!("{name}.cfg"), cfg);
+    dir
+}
+
+fn run(dir: &Path, name: &str, args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
+    let out = tlx_testkit::tlx_default!().check(format!("{name}.tla")).args(args).dir(dir).envs(env.iter().copied()).run();
+    (out.code, out.text())
+}
+
+fn check_cases(tag: &str, cases: &[(&str, &str, &str, i32, &str)]) {
+    for &(name, tla, cfg, expected_exit, needle) in cases {
+        let dir = write_spec(&format!("{tag}-{name}"), "M", tla, cfg);
+        for &(mode, args, env) in MODES {
+            let (code, text) = run(dir.path(), "M", args, env);
+            assert_eq!(code, expected_exit, "{name} [{mode}]: expected exit {expected_exit}, got {code}\n{text}");
+            assert!(text.contains(needle), "{name} [{mode}]: expected output containing {needle:?}\n{text}");
+        }
+    }
+}
+
+#[test]
+fn liveness_angle_action_reproducer_and_variants() {
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let cases: &[(&str, &str, &str, i32, &str)] = &[
+        // Upstream finding reproducer and all 5 variants:
+        (
+            "stutter_short_circuits_case",
+            "---- MODULE M ----\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b\nProp == <>~<>(<<CASE b -> FALSE>>_b)\n====\n",
+            cfg,
+            EXIT_OK,
+            "No error has been found",
+        ),
+        (
+            "stutter_short_circuits_singleton_tuple_sub",
+            "---- MODULE M ----\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b\nProp == <>~<>(<<CASE b -> FALSE>>_<<b>>)\n====\n",
+            cfg,
+            EXIT_OK,
+            "No error has been found",
+        ),
+        (
+            "always_eventually_violated_without_eval_error",
+            "---- MODULE M ----\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b\nProp == []<>(<<CASE b -> FALSE>>_b)\n====\n",
+            cfg,
+            EXIT_TEMPORAL,
+            "Temporal property Prop was violated",
+        ),
+        (
+            "changed_step_still_evaluates_action",
+            "---- MODULE M ----\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = ~b\nSpec == Init /\\ [][Next]_b\nProp == <>~<>(<<CASE b -> FALSE>>_b)\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "CASE",
+        ),
+        (
+            "explicit_guard_variant",
+            "---- MODULE M ----\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b\nProp == []<>(<<b' # b /\\ CASE b -> FALSE>>_b)\n====\n",
+            cfg,
+            EXIT_TEMPORAL,
+            "Temporal property Prop was violated",
+        ),
+        // Additional liveness short-circuiting & broken-subscript guards:
+        (
+            "changed_step_evaluates_head_error",
+            "---- MODULE M ----\nEXTENDS Sequences\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b\nProp == <>~<>(<<Head(<<>>) = b>>_b)\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "Head",
+        ),
+        (
+            "changed_step_short_circuits_second_conjunct_and_stutter_short_circuits_action",
+            "---- MODULE M ----\nEXTENDS Sequences\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b\nProp == <>~<>(<<~b /\\ (Head(<<>>) = b)>>_b)\n====\n",
+            cfg,
+            EXIT_OK,
+            "No error has been found",
+        ),
+        (
+            "broken_subscript_on_src_not_swallowed_when_action_has_zero_steps",
+            "---- MODULE M ----\nEXTENDS Sequences\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b\nProp == []<>(<<FALSE>>_(Head(<<>>)))\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "Head",
+        ),
+        (
+            "broken_subscript_on_dst_not_swallowed_when_action_has_zero_steps",
+            "---- MODULE M ----\nEXTENDS Sequences\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b\nProp == []<>(<<FALSE>>_(IF b THEN 1 ELSE Head(<<>>)))\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "Head",
+        ),
+        // Fairness: `WF`/`SF` taken atom (`<<A>>_v`) short-circuits on `v' = v`,
+        // while `ENABLED <<A>>_v` still enumerates `A` first (matching TLC).
+        (
+            "wf_taken_short_circuits_on_stuttering_step",
+            "---- MODULE M ----\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nA == (b' = ~b) \\/ (b' = b /\\ CASE b -> FALSE)\nSpec == Init /\\ [][Next]_b /\\ WF_b(A)\nProp == <>~b\n====\n",
+            cfg,
+            EXIT_OK,
+            "No error has been found",
+        ),
+        (
+            "sf_taken_short_circuits_on_stuttering_step",
+            "---- MODULE M ----\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nA == (b' = ~b) \\/ (b' = b /\\ CASE b -> FALSE)\nSpec == Init /\\ [][Next]_b /\\ SF_b(A)\nProp == <>~b\n====\n",
+            cfg,
+            EXIT_OK,
+            "No error has been found",
+        ),
+        (
+            "wf_enabled_still_enumerates_action_first",
+            "---- MODULE M ----\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b /\\ WF_b(CASE b -> FALSE)\nProp == <>~b\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "CASE",
+        ),
+    ];
+    check_cases("angle-live", cases);
+}
+
+#[test]
+fn non_liveness_and_box_action_preserve_tlc_eval_appl_order() {
+    let cases: &[(&str, &str, &str, i32, &str)] = &[
+        // `[A]_v` action property evaluates `A` before `v' = v`:
+        (
+            "box_action_property_evaluates_a_first",
+            "---- MODULE M ----\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b\nProp == [][CASE b -> FALSE]_b\n====\n",
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            EXIT_ACTION_ERR,
+            "CASE",
+        ),
+        // `[A]_v` inside a liveness property (`LNAction.subscript == null`) also
+        // delegates to `Tool.evalApplImpl` (`A` before `v' = v`):
+        (
+            "box_action_in_liveness_evaluates_a_first",
+            "---- MODULE M ----\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b\nProp == <>([][CASE b -> FALSE]_b)\n====\n",
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            EXIT_EVAL,
+            "CASE",
+        ),
+        (
+            "box_action_in_liveness_true_short_circuits_broken_sub",
+            "---- MODULE M ----\nEXTENDS Sequences\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b\nProp == <>([][TRUE]_(Head(<<>>)))\n====\n",
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            EXIT_OK,
+            "No error has been found",
+        ),
+        // `ACTION_CONSTRAINT` and `[][...]_v` action properties evaluate via
+        // `Tool.evalApplImpl`, where `<<A>>_v` evaluates `A` before `v' # v`:
+        (
+            "action_constraint_false_short_circuits_broken_sub",
+            "---- MODULE M ----\nEXTENDS Sequences\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nAC == <<FALSE>>_(Head(<<>>))\n====\n",
+            "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\n",
+            EXIT_OK,
+            "No error has been found",
+        ),
+        (
+            "action_constraint_evaluates_a_before_sub",
+            "---- MODULE M ----\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nAC == <<CASE b -> FALSE>>_b\n====\n",
+            "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\n",
+            EXIT_ACTION_ERR,
+            "CASE",
+        ),
+        (
+            "action_property_angle_false_short_circuits_broken_sub",
+            "---- MODULE M ----\nEXTENDS Sequences\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b\nProp == [][<<FALSE>>_(Head(<<>>)) \\/ TRUE]_b\n====\n",
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            EXIT_OK,
+            "No error has been found",
+        ),
+        (
+            "action_property_angle_evaluates_a_before_sub",
+            "---- MODULE M ----\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b\nProp == [][<<CASE b -> FALSE>>_b \\/ UNCHANGED b]_b\n====\n",
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            EXIT_ACTION_ERR,
+            "CASE",
+        ),
+    ];
+    check_cases("angle-asymmetry", cases);
+}
+
+#[test]
+fn liveness_angle_action_syntactic_perturbations() {
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let cases: &[(&str, &str, &str, i32, &str)] = &[
+        (
+            "tuple_sub_both_unchanged_short_circuits",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE b, y\nInit == b \\in {TRUE, FALSE} /\\ y = 0\nNext == b' = FALSE /\\ y' = 0\nSpec == Init /\\ [][Next]_<<b, y>>\nProp == <>~<>(<<CASE b -> FALSE>>_<<b, y>>)\n====\n",
+            cfg,
+            EXIT_OK,
+            "No error has been found",
+        ),
+        (
+            "tuple_sub_second_changed_evaluates_action",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE b, y\nInit == b \\in {TRUE, FALSE} /\\ y = 0\nNext == b' = FALSE /\\ y' = 1 - y\nSpec == Init /\\ [][Next]_<<b, y>>\nProp == <>~<>(<<CASE b -> FALSE>>_<<b, y>>)\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "CASE",
+        ),
+        (
+            "let_bound_subscript_and_action",
+            "---- MODULE M ----\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b\nProp == <>~<>(LET x == b IN <<CASE x -> FALSE>>_x)\n====\n",
+            cfg,
+            EXIT_OK,
+            "No error has been found",
+        ),
+        (
+            "labelled_angle_action",
+            "---- MODULE M ----\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b\nProp == <>~<>(L :: <<CASE b -> FALSE>>_b)\n====\n",
+            cfg,
+            EXIT_OK,
+            "No error has been found",
+        ),
+        (
+            "helper_temporal_operator",
+            "---- MODULE M ----\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nStep(s) == <>~<>(<<CASE s -> FALSE>>_s)\nSpec == Init /\\ [][Next]_b\nProp == Step(b)\n====\n",
+            cfg,
+            EXIT_OK,
+            "No error has been found",
+        ),
+        (
+            "quantified_liveness_angle_action",
+            "---- MODULE M ----\nVARIABLE b\nInit == b \\in {TRUE, FALSE}\nNext == b' = FALSE\nSpec == Init /\\ [][Next]_b\nProp == \\A k \\in {1, 2} : <>~<>(<<CASE b -> FALSE>>_b)\n====\n",
+            cfg,
+            EXIT_OK,
+            "No error has been found",
+        ),
+        // Dynamic `Shape::Dyn` (`Ty::Val`) variable (empty sequence vs record —
+        // comparable in `eq_tlc`, unequal, forcing dynamic equality in `-compile`):
+        (
+            "dynamic_val_subscript_short_circuits",
+            "---- MODULE M ----\nVARIABLE v\nInit == v = <<>> \\/ v = [a |-> 1]\nNext == v' = [a |-> 1]\nSpec == Init /\\ [][Next]_v\nProp == <>~<>(<<CASE v = <<>> -> FALSE>>_v)\n====\n",
+            cfg,
+            EXIT_OK,
+            "No error has been found",
+        ),
+        (
+            "dynamic_val_subscript_type_error_on_changed_step",
+            "---- MODULE M ----\nVARIABLE v\nInit == v = {1} \\/ v = \"a\"\nNext == v' = \"a\"\nSpec == Init /\\ [][Next]_v\nProp == <>~<>(<<FALSE>>_v)\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "equality",
+        ),
+        // `action_masks`-decided disjunct (`label_actions`) vs inlined action:
+        // on the edge generated by `B`, `<<A>>_x` is masked out for `A`, yet
+        // `LNAction.eval` must still evaluate and compare the subscript `x`!
+        (
+            "action_mask_named_disjunct_preserves_sub_type_error",
+            "---- MODULE M ----\nVARIABLE x\nInit == x = {1}\nA == x' = x\nB == x' = \"a\"\nNext == A \\/ B\nSpec == Init /\\ [][Next]_x\nProp == <>~<>(<<A>>_x)\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "equality",
+        ),
+        (
+            "action_mask_inlined_disjunct_preserves_sub_type_error",
+            "---- MODULE M ----\nVARIABLE x\nInit == x = {1}\nA == x' = x\nB == x' = \"a\"\nNext == A \\/ B\nSpec == Init /\\ [][Next]_x\nProp == <>~<>(<<x' = x>>_x)\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "equality",
+        ),
+        (
+            "action_mask_named_disjunct_preserves_broken_sub_error",
+            "---- MODULE M ----\nEXTENDS Sequences\nVARIABLE x\nInit == x = 0\nA == x' = x\nB == x' = 1\nNext == A \\/ B\nSpec == Init /\\ [][Next]_x\nProp == <>~<>(<<A>>_(IF x = 0 THEN 1 ELSE Head(<<>>)))\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "Head",
+        ),
+        (
+            "action_mask_named_disjunct_with_safe_sub_succeeds",
+            "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nA == x = 0 /\\ x' = 1\nB == x' = 2\nNext == A \\/ B\nSpec == Init /\\ [][Next]_x\nProp == <>~<>(<<A>>_x)\n====\n",
+            cfg,
+            EXIT_OK,
+            "No error has been found",
+        ),
+    ];
+    check_cases("angle-perturb", cases);
+}
+
+#[test]
+fn action_mask_escaped_late_outlier_preserves_subscript_error() {
+    let tla = "---- MODULE Late ----\n\
+        EXTENDS Naturals\n\
+        VARIABLES n, x\n\
+        Init == n = 0 /\\ x = TRUE\n\
+        A == UNCHANGED <<n, x>>\n\
+        B == n < 10 /\\ n' = n + 1 /\\ x' = IF n = 9 THEN \"a\" ELSE x\n\
+        Next == A \\/ B\n\
+        Spec == Init /\\ [][Next]_<<n, x>>\n\
+        Prop == <>~<>(<<A>>_x)\n\
+        ====\n";
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let dir = write_spec("angle-escape-late", "Late", tla, cfg);
+
+    // Pre-run (`TLX_PRERUN=3`) proves `x` is Boolean (`live_action_sub_total[0] == true`),
+    // then `n = 9 -> 10` stores `"a"` in the escape table on a `B`-masked edge.
+    let escape_modes: &[(&str, &[&str], &[(&str, &str)])] = &[
+        ("-tlc -interp", &["-tlc", "-interp", "-workers", "1"], &[]),
+        (
+            "-tlc -compile escape",
+            &["-tlc", "-compile", "-workers", "1"],
+            &[("TLX_ESCAPE", "1"), ("TLX_PRERUN", "3"), ("TLX_PRERUN_REUSE", "0")],
+        ),
+        (
+            "-tlc -compile escape paranoid",
+            &["-tlc", "-compile", "-workers", "1"],
+            &[("TLX_ESCAPE", "1"), ("TLX_PRERUN", "3"), ("TLX_PARANOID", "1")],
+        ),
+        (
+            "-tlc -compile escape (c)",
+            &["-tlc", "-compile", "-workers", "1"],
+            &[("TLX_ESCAPE", "1"), ("TLX_PRERUN", "3"), ("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1"), ("TLX_PRERUN_REUSE", "0")],
+        ),
+        (
+            "-tlc -compile escape (jit)",
+            &["-tlc", "-compile", "-workers", "1"],
+            &[("TLX_ESCAPE", "1"), ("TLX_PRERUN", "3"), ("TLX_JIT", "only"), ("TLX_PRERUN_REUSE", "0")],
+        ),
+        (
+            "-tlc -compile no-escape",
+            &["-tlc", "-compile", "-workers", "1"],
+            &[("TLX_ESCAPE", "0"), ("TLX_PRERUN", "3"), ("TLX_PRERUN_REUSE", "0")],
+        ),
+    ];
+
+    for &(mode, args, env) in escape_modes {
+        let (code, text) = run(dir.path(), "Late", args, env);
+        assert_eq!(code, EXIT_EVAL, "late_outlier [{mode}]: expected exit {EXIT_EVAL}, got {code}\n{text}");
+        assert!(text.contains("compare") || text.contains("equality"), "late_outlier [{mode}]: unexpected diagnostic\n{text}");
+    }
+}
