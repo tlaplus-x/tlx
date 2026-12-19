@@ -234,12 +234,22 @@ pub trait LocalRewriter {
     }
 }
 
+/// Replace `e` by `next`, preserving `e`'s outer label and label span when
+/// `e` was a labelled `LabelNode`.
+fn replace_expr(e: &mut Expr, mut next: Expr) {
+    if e.labeled {
+        next.labeled = true;
+        next.span = e.span;
+    }
+    *e = next;
+}
+
 /// Traverse and rewrite `e` in place with binder scoping via `rw`, returning
 /// `false` if any hook returns [`RewriteAction::Abort`].
 pub fn try_rewrite_locals(e: &mut Expr, shadowed: &mut Vec<LocalId>, depth: usize, rw: &mut impl LocalRewriter) -> bool {
     match rw.pre(e, shadowed, depth) {
         RewriteAction::Replace(next) => {
-            *e = next;
+            replace_expr(e, next);
             return true;
         }
         RewriteAction::Abort => return false,
@@ -258,7 +268,7 @@ pub fn try_rewrite_locals(e: &mut Expr, shadowed: &mut Vec<LocalId>, depth: usiz
                 }
             }
             match rw.apply_param(l, args, span, shadowed) {
-                RewriteAction::Replace(next) => *e = next,
+                RewriteAction::Replace(next) => replace_expr(e, next),
                 RewriteAction::Abort => return false,
                 RewriteAction::Keep => {}
             }

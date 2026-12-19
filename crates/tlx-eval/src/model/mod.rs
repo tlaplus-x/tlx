@@ -308,8 +308,10 @@ pub enum Behavior {
     },
     /// An INIT but no next-state action: TLC computes the initial states and,
     /// unless there are none, reports that there is no next-state action
-    /// (EC.TLC_STATES_AND_NO_NEXT_ACTION).
-    InitOnly { init: Expr },
+    /// (EC.TLC_STATES_AND_NO_NEXT_ACTION). A labelled temporal conjunct of a
+    /// SPECIFICATION (e.g. `L :: [][Next]_x`) is not a next-state action but
+    /// keeps its temporal parts.
+    InitOnly { init: Expr, temporal: Vec<Expr>, init_within: Vec<Option<Span>> },
     /// Neither: TLC only checks the ASSUMEs.
     None,
 }
@@ -328,7 +330,7 @@ fn behavior(ip: &Arc<Interp>, cfg: &Config) -> EResult<Behavior> {
             within: None,
             init_within: Vec::new(),
         }),
-        (Some(i), None, None) => Ok(Behavior::InitOnly { init: def_ref(ip, i)? }),
+        (Some(i), None, None) => Ok(Behavior::InitOnly { init: def_ref(ip, i)?, temporal: Vec::new(), init_within: Vec::new() }),
         (_, _, Some(spec)) => {
             let body = def_ref(ip, spec)?;
             let mut inits = Vec::new();
@@ -347,11 +349,19 @@ fn behavior(ip: &Arc<Interp>, cfg: &Config) -> EResult<Behavior> {
                     ));
                 }
             }
-            let (next, sub, within) =
-                next.ok_or_else(|| EvalError::new(format!("Cannot find the next-state relation `[][Next]_vars` in {spec}")))?;
             let (mut inits, init_within): (Vec<Expr>, Vec<Option<Span>>) = inits.into_iter().unzip();
             let init = if inits.len() == 1 { inits.pop().unwrap() } else { Expr::new(ExprKind::And(inits), body.span) };
-            Ok(Behavior::Full { init, next, temporal, sub: Some(sub), within, init_within })
+            match next {
+                Some((next, sub, within)) => Ok(Behavior::Full { init, next, temporal, sub: Some(sub), within, init_within }),
+                None if temporal.is_empty() => {
+                    Err(EvalError::new(format!("Cannot find the next-state relation `[][Next]_vars` in {spec}")))
+                }
+                // A labelled temporal conjunct is not a `[][Next]_vars`
+                // definition, but the behavior still has initial states and no
+                // next-state action: TLC computes the initial states and then
+                // reports EC.TLC_STATES_AND_NO_NEXT_ACTION unless there are none.
+                None => Ok(Behavior::InitOnly { init, temporal, init_within }),
+            }
         }
         (None, None, None) => Ok(Behavior::None),
         _ => Err(EvalError::new("The configuration must specify INIT and NEXT, or SPECIFICATION")),
@@ -446,12 +456,12 @@ impl InterpModel {
                 }
                 (true, false, init, next, temporal, (within, init_within))
             }
-            Behavior::InitOnly { init } => {
+            Behavior::InitOnly { init, temporal, init_within } => {
                 // No next-state action: TLC computes the initial states, then
                 // reports EC.TLC_STATES_AND_NO_NEXT_ACTION unless there are
                 // none (ModelChecker).
                 let f = Expr::new(ExprKind::Bool(false), Default::default());
-                (true, true, init, f, Vec::new(), Default::default())
+                (true, true, init, f, temporal, (None, init_within))
             }
             Behavior::None => {
                 // No behavior spec: TLC only checks the assumptions.
@@ -467,6 +477,18 @@ impl InterpModel {
         let mut invariants = def_refs(&ip, &cfg_invariants)?;
         let mut invariant_names = cfg_invariants;
         let props = properties(&ip, cfg)?;
+        // TLC's SpecProcessor.processConfig (EC.TLC_CONFIG_MISSING_NEXT):
+        // without a next-state action, an invariant, action property or
+        // temporal property cannot be checked; state-level PROPERTY parts
+        // checked only on initial states remain allowed.
+        if no_next
+            && (!invariant_names.is_empty() || !props.invariants.is_empty() || !props.actions.is_empty() || !props.liveness.is_empty())
+        {
+            return Err(EvalError::config(
+                ConfigErrorKind::MissingNext,
+                "The configuration file did not specify the next state predicate.",
+            ));
+        }
         for (name, e) in props.invariants {
             invariants.push(e);
             invariant_names.push(name);
@@ -565,7 +587,7 @@ impl InterpModel {
     /// them in `TLCGet("spec")`.
     pub fn spec_parts(&self) -> SpecParts {
         let temporals = match behavior(&self.ip, &self.ip.cfg) {
-            Ok(Behavior::Full { temporal, .. }) => temporal,
+            Ok(Behavior::Full { temporal, .. } | Behavior::InitOnly { temporal, .. }) => temporal,
             _ => Vec::new(),
         };
         let p = properties(&self.ip, &self.ip.cfg).unwrap_or_default();

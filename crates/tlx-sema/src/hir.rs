@@ -86,16 +86,33 @@ pub enum DefKind {
 }
 
 /// Cheap to clone (shared); use `Arc::make_mut` on `kind` to rewrite.
+///
+/// `labeled` records that SANY's `LabelNode` (`lbl :: e`) wrapped this
+/// expression; `span` is then the outer label span. Labels have no runtime
+/// meaning, but TLC's `SpecProcessor` never decomposes a `LabelNode` while
+/// splitting `SPECIFICATION` or classifying `PROPERTY` parts, so the
+/// `tlx_eval::model` startup and spec analysis must stop at a labelled
+/// expression. Rewrites of an existing `Expr` preserve this flag; synthesized
+/// wrappers leave it `false`.
 #[derive(Clone, Debug)]
 pub struct Expr {
     pub kind: Arc<ExprKind>,
     pub span: Span,
     pub(crate) arena_id: Option<ExprId>,
+    pub labeled: bool,
 }
 
 impl Expr {
     pub fn new(kind: ExprKind, span: Span) -> Expr {
-        Expr { kind: Arc::new(kind), span, arena_id: None }
+        Expr { kind: Arc::new(kind), span, arena_id: None, labeled: false }
+    }
+
+    /// Mark this expression as the body of a TLA+ label and give it the
+    /// label's outer source span.
+    pub fn with_label(mut self, span: Span) -> Expr {
+        self.labeled = true;
+        self.span = span;
+        self
     }
 }
 

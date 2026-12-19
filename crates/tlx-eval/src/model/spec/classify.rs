@@ -33,6 +33,9 @@ use crate::interp::Interp;
 /// checking the conjunction finds the same first violation. A `TRUE`/`FALSE`
 /// literal, boolean constant, or 0-ary constant-level definition is a value
 /// for TLC: TRUE adds nothing, FALSE is an error (TLC_CONFIG_SPEC_IS_TRIVIAL).
+/// A labelled expression is SANY's `LabelNode`, which `SpecProcessor` never
+/// decomposes: it is classified whole by the leaf rule (init predicate,
+/// action property, or liveness obligation).
 pub(crate) fn classify_property(ip: &Arc<Interp>, e: &Expr, name: &str, out: &mut Vec<PropPart>) -> EResult<()> {
     let env = CEnv::default();
     let mut walk =
@@ -190,6 +193,9 @@ fn wrap_quants(walk: &Walk, mut x: Expr) -> Expr {
 /// operators applied to arguments.
 fn classify(ip: &Arc<Interp>, e: &Expr, name: String, subs: bool, env: &CEnv, walk: &mut Walk, out: &mut Vec<PropPart>) -> CResult {
     let loc = |x: &Expr| span_location(ip, x.span);
+    if e.labeled {
+        return classify_leaf(ip, e, name, env, walk, out);
+    }
     if let Some((b, cname)) = startup::trivial_bool_conjunct(ip, e) {
         if !b {
             return Err(ClassifyError::Eval(EvalError::config(
@@ -540,12 +546,16 @@ fn handle_always(ip: &Arc<Interp>, e: &Expr, arg0: &Expr, name: String, env: &CE
     }
     let resolved_arg = lower_expr(ip, arg0, env).ok_or(ClassifyError::Unlowered)?;
     if is_state_level(ip, &resolved_arg, &mut Vec::new()) {
-        let name = match &*arg0.kind {
-            ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => ip.prog.defs[d.idx()].name.to_string(),
-            ExprKind::Var(v) => ip.prog.vars[v.idx()].name.to_string(),
-            ExprKind::Const(c) => ip.prog.consts[c.idx()].name.to_string(),
-            ExprKind::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-            _ => name,
+        let name = if arg0.labeled {
+            name
+        } else {
+            match &*arg0.kind {
+                ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => ip.prog.defs[d.idx()].name.to_string(),
+                ExprKind::Var(v) => ip.prog.vars[v.idx()].name.to_string(),
+                ExprKind::Const(c) => ip.prog.consts[c.idx()].name.to_string(),
+                ExprKind::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+                _ => name,
+            }
         };
         out.push(PropPart::Invariant(name, wrap_quants(walk, resolved_arg)));
     } else {
