@@ -162,14 +162,16 @@ jobs:
           test -f "${smoke_dir}/${archive_dir}/README.md"
           "$bin" check -h >/dev/null
 
-          out="$(TLX_JIT=0 TLX_NATIVE_SYNC=1 TLX_CACHE="$smoke_dir/cache" TLX_PROOF_DIR="$smoke_dir/proofs" "$bin" check tests/specs/A1.tla)"
+          # (TLX_PROBE_MS=0: the interpreter probe would run this 3-state search
+          # itself, and the smoke runs test the native code.)
+          out="$(TLX_PROBE_MS=0 TLX_JIT=0 TLX_NATIVE_SYNC=1 TLX_CACHE="$smoke_dir/cache" TLX_PROOF_DIR="$smoke_dir/proofs" "$bin" check tests/specs/A1.tla)"
           printf '%s\n' "$out"
           grep -Fxq "tlx version ${VERSION}" <<<"$out"
           grep -Fq "compile: native code:" <<<"$out"
           grep -Fq "Model checking completed. No error has been found." <<<"$out"
           grep -Fq "3 distinct states found" <<<"$out"
 
-          out_jit="$(TLX_JIT=1 TLX_CACHE="$smoke_dir/cache-jit" TLX_PROOF_DIR="$smoke_dir/proofs" "$bin" check tests/specs/A1.tla)"
+          out_jit="$(TLX_PROBE_MS=0 TLX_JIT=1 TLX_CACHE="$smoke_dir/cache-jit" TLX_PROOF_DIR="$smoke_dir/proofs" "$bin" check tests/specs/A1.tla)"
           grep -Fq "compile: native code:" <<<"$out_jit"
           grep -Fq "Model checking completed. No error has been found." <<<"$out_jit"
           grep -Fq "3 distinct states found" <<<"$out_jit"
