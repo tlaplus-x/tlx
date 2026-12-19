@@ -162,6 +162,7 @@ fn all_test_files_registered() {
         "set_comparison",
         "signals",
         "sim_liveness",
+        "subset_bound_stream",
         "symcheck",
         "temporal_probes",
         "temporal_symmetry",

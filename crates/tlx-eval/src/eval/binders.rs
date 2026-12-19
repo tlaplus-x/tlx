@@ -13,6 +13,13 @@ use crate::error::EResult;
 use crate::eval::{BoundElems, Ctx, Elems};
 use crate::interp::Interp;
 
+/// Optional per-stream pruning hook for [`Interp::for_each_binding_with`]:
+/// given `(local, stream_val, inner_slots, env, step)`, returns `Some(res)`
+/// when it streams narrowed values into `step`, or `None` to fall back to
+/// unpruned `ops::for_each_enumerated`.
+pub(crate) type StreamPruneHook<'a> = dyn Fn(LocalId, &Value, &[(&BoundVars, Option<LocalId>, BoundElems)], &Env, &mut dyn FnMut(Value) -> EResult<bool>) -> Option<EResult<bool>>
+    + 'a;
+
 impl Interp {
     /// Bind `l` to each element of `elems` in turn, updating the binding frame
     /// in place unless `f` retained a clone of the environment. Stops early and
@@ -107,11 +114,24 @@ impl Interp {
                 };
             }
         }
+        self.for_each_binding_with(bounds, env, cx, &|_, _, _, _, _| None, f)
+    }
+
+    /// Like [`Self::for_each_binding`], using `prune` on streamed slots when
+    /// any domain is [`BoundElems::Stream`].
+    pub(crate) fn for_each_binding_with(
+        self: &Arc<Self>,
+        bounds: &[Bound],
+        env: &Env,
+        cx: &Ctx,
+        prune: &StreamPruneHook<'_>,
+        f: &mut dyn FnMut(&Env) -> EResult<bool>,
+    ) -> EResult<bool> {
         let (slots, any_empty, has_stream) = self.binding_slots(bounds, env, cx)?;
         if any_empty {
             return Ok(true);
         }
-        self.for_each_binding_slots(&slots, has_stream, env, f)
+        self.for_each_binding_slots_with(&slots, has_stream, env, prune, f)
     }
 
     /// Enumerate the product of pre-evaluated binding `slots` (first slot
@@ -125,14 +145,25 @@ impl Interp {
         env: &Env,
         f: &mut dyn FnMut(&Env) -> EResult<bool>,
     ) -> EResult<bool> {
-        if let [(_, Some(l), elems)] = slots {
-            return match elems {
-                BoundElems::Elems(e) => Self::for_each_rebound_elems(*l, e.clone(), env, f),
-                BoundElems::Stream(v) => Self::for_each_rebound_stream(*l, v, env, f),
-            };
+        if let [(_, Some(l), BoundElems::Stream(v))] = slots {
+            return Self::for_each_rebound_stream(*l, v, env, f);
         }
+        self.for_each_binding_slots_with(slots, has_stream, env, &|_, _, _, _, _| None, f)
+    }
+
+    fn for_each_binding_slots_with(
+        self: &Arc<Self>,
+        slots: &[(&BoundVars, Option<LocalId>, BoundElems)],
+        has_stream: bool,
+        env: &Env,
+        prune: &StreamPruneHook<'_>,
+        f: &mut dyn FnMut(&Env) -> EResult<bool>,
+    ) -> EResult<bool> {
         if has_stream {
-            return self.for_each_stream_slot(slots, env, f);
+            return self.for_each_stream_slot_with(slots, env, prune, f);
+        }
+        if let [(_, Some(l), BoundElems::Elems(e))] = slots {
+            return Self::for_each_rebound_elems(*l, e.clone(), env, f);
         }
         if let [(_, Some(l0), BoundElems::Elems(e0)), (_, Some(l1), BoundElems::Elems(e1))] = slots {
             return for_each_pair(*l0, e0, *l1, e1, env, f);
@@ -272,6 +303,18 @@ impl Interp {
         env: &Env,
         f: &mut dyn FnMut(&Env) -> EResult<bool>,
     ) -> EResult<bool> {
+        self.for_each_stream_slot_with(slots, env, &|_, _, _, _, _| None, f)
+    }
+
+    /// Like [`Self::for_each_stream_slot`], invoking `prune` on streamed scalar
+    /// slots before falling back to `ops::for_each_enumerated`.
+    fn for_each_stream_slot_with(
+        self: &Arc<Self>,
+        slots: &[(&BoundVars, Option<LocalId>, BoundElems)],
+        env: &Env,
+        prune: &StreamPruneHook<'_>,
+        f: &mut dyn FnMut(&Env) -> EResult<bool>,
+    ) -> EResult<bool> {
         let Some(((vars, local, elems), rest)) = slots.split_last() else {
             crate::interp::tick_eval_fuel()?;
             return f(env);
@@ -281,7 +324,7 @@ impl Interp {
                 Some(l) => env.bind_val(*l, x),
                 None => self.bind_bound_vars(vars, x, env)?,
             };
-            self.for_each_stream_slot(rest, &env2, f)
+            self.for_each_stream_slot_with(rest, &env2, prune, f)
         };
         match elems {
             BoundElems::Elems(e) => {
@@ -293,6 +336,11 @@ impl Interp {
                 Ok(true)
             }
             BoundElems::Stream(v) => {
+                if let Some(l) = *local {
+                    if let Some(res) = prune(l, v, rest, env, &mut step) {
+                        return res;
+                    }
+                }
                 let mut err = None;
                 let done = ops::for_each_enumerated(v, &mut |x| match step(x) {
                     Ok(go_on) => Ok(go_on),

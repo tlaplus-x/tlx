@@ -53,21 +53,29 @@ pub(crate) fn is_subset_bound(set: &Expr) -> bool {
 /// The reference-mode gate lives only here, so the enumerator and the
 /// diagnostic probe ([`Interp::prunes_powerset_binder`]) cannot disagree.
 pub(crate) fn plan_for(ip: &Interp, vars: &BoundVars, body: &Expr, env: &Env) -> Option<ExistsSubsetPlan> {
+    let BoundVars::Many(ls) = vars else { return None };
+    let [var] = ls.as_slice() else { return None };
+    plan_for_local(ip, *var, body, env, &[])
+}
+
+/// Like [`plan_for`], for one scalar binder variable `var` (including inside a
+/// multi-binder existential), stopping before any leading conjunct that
+/// mentions an unbound inner binder in `forbidden`.
+pub(crate) fn plan_for_local(ip: &Interp, var: LocalId, body: &Expr, env: &Env, forbidden: &[LocalId]) -> Option<ExistsSubsetPlan> {
     if ip.is_reference_eval() {
         return None;
     }
-    ExistsSubsetPlan::compile(ip, vars, body, env)
+    ExistsSubsetPlan::compile_local(ip, var, body, env, forbidden)
 }
 
 impl ExistsSubsetPlan {
-    /// Compile the plan for the single-variable binder `vars` if at least one
-    /// leading conjunct of `body` constrains it.
-    pub(crate) fn compile(ip: &Interp, vars: &BoundVars, body: &Expr, env: &Env) -> Option<Self> {
-        let BoundVars::Many(ls) = vars else { return None };
-        let [var] = ls.as_slice() else { return None };
-        let mut constraints: Vec<(Constraint, Env)> = Vec::new();
-        collect_prefix_constraints(ip, body, *var, env, 0, &mut constraints, &mut false);
-        (!constraints.is_empty()).then_some(Self { constraints })
+    /// Compile the plan for the single binder variable `var` if at least one
+    /// leading conjunct of `body` constrains it without referencing any local
+    /// in `forbidden`.
+    pub(crate) fn compile_local(ip: &Interp, var: LocalId, body: &Expr, env: &Env, forbidden: &[LocalId]) -> Option<Self> {
+        let mut collector = PrefixCollector { ip, target: var, forbidden, out: Vec::new(), stopped: false };
+        collector.collect(body, env, 0);
+        (!collector.out.is_empty()).then_some(Self { constraints: collector.out })
     }
 
     /// Apply the prefix constraints to `base`'s powerset. `Ok(None)` leaves
@@ -111,53 +119,66 @@ impl ExistsSubsetPlan {
     }
 }
 
-/// Record the subset constraints among the leading conjuncts of `e` in order.
-/// The scan stops at the first conjunct that is not a recognized constraint:
-/// constraints after it (or after an unrecognized conjunction inside an
-/// expanded helper) can be evaluated by TLC only after that conjunct holds,
-/// so they must not be moved ahead of it.
-fn collect_prefix_constraints(
-    ip: &Interp,
-    e: &Expr,
+/// Records the subset constraints among the leading conjuncts of an
+/// existential body in order, stopping at the first unrecognized conjunct or
+/// reference to an unbound inner binder in `forbidden` so later constraints
+/// are never moved ahead of an earlier guard that may fail first.
+struct PrefixCollector<'a> {
+    ip: &'a Interp,
     target: LocalId,
-    env: &Env,
-    depth: usize,
-    out: &mut Vec<(Constraint, Env)>,
-    stopped: &mut bool,
-) {
-    if *stopped {
-        return;
+    forbidden: &'a [LocalId],
+    out: Vec<(Constraint, Env)>,
+    stopped: bool,
+}
+
+impl PrefixCollector<'_> {
+    fn mentions_forbidden(&self, e: &Expr) -> bool {
+        !self.forbidden.is_empty() && self.forbidden.iter().any(|&l| tlx_sema::visit::local_uses(&self.ip.prog, e, l) > 0)
     }
-    if depth > MAX_EXPAND {
-        // The expansion cut-off is a residual: constraints after it must not
-        // be moved ahead of the wrapped expression (which may fail first).
-        *stopped = true;
-        return;
-    }
-    match &*e.kind {
-        H::And(es) => {
-            for c in es {
-                collect_prefix_constraints(ip, c, target, env, depth, out, stopped);
-                if *stopped {
+
+    fn collect(&mut self, e: &Expr, env: &Env, depth: usize) {
+        if self.stopped {
+            return;
+        }
+        if depth > MAX_EXPAND {
+            // The expansion cut-off is a residual: constraints after it must not
+            // be moved ahead of the wrapped expression (which may fail first).
+            self.stopped = true;
+            return;
+        }
+        match &*e.kind {
+            H::And(es) => {
+                for c in es {
+                    self.collect(c, env, depth);
+                    if self.stopped {
+                        return;
+                    }
+                }
+                return;
+            }
+            // Expand a pure top-level operator application so constraints defined
+            // in a helper (`IsQuorum(Q) == Cardinality(Q) >= 3` at
+            // `IsQuorum({Node(v) : v \in E})`) are recognized.
+            H::Apply { op: OpRef::Def(d), args } => {
+                if self.mentions_forbidden(e) {
+                    self.stopped = true;
+                    return;
+                }
+                if let Some((body, env2)) = expand_pure_call(self.ip, *d, args, env) {
+                    self.collect(body, &env2, depth + 1);
                     return;
                 }
             }
+            _ => {}
+        }
+        if self.mentions_forbidden(e) {
+            self.stopped = true;
             return;
         }
-        // Expand a pure top-level operator application so constraints defined
-        // in a helper (`IsQuorum(Q) == Cardinality(Q) >= 3` at
-        // `IsQuorum({Node(v) : v \in E})`) are recognized.
-        H::Apply { op: OpRef::Def(d), args } => {
-            if let Some((body, env2)) = expand_pure_call(ip, *d, args, env) {
-                collect_prefix_constraints(ip, body, target, &env2, depth + 1, out, stopped);
-                return;
-            }
+        match recognize_constraint(self.ip, e, Target::Local(self.target), env) {
+            Some(kind) => self.out.push((kind, env.clone())),
+            None => self.stopped = true,
         }
-        _ => {}
-    }
-    match recognize_constraint(ip, e, Target::Local(target), env) {
-        Some(kind) => out.push((kind, env.clone())),
-        None => *stopped = true,
     }
 }
 

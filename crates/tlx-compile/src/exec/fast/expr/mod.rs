@@ -814,6 +814,7 @@ impl<'c> Compiler<'c> {
                     let assigned = std::mem::replace(&mut fx.assigned, a);
                     let s1_dec = std::mem::replace(&mut fx.s1_dec, d);
                     let has_s1 = std::mem::replace(&mut fx.has_s1, true);
+                    let batch_emit = std::mem::replace(&mut fx.batch_emit, false);
                     // (Next-state values cached for a complete next state
                     // do not hold in ENABLED's.)
                     let cache = fx.cache.take();
@@ -830,6 +831,7 @@ impl<'c> Compiler<'c> {
                     let d = std::mem::replace(&mut fx.s1_dec, s1_dec);
                     fx.spare_s1.push((w, a, d));
                     fx.has_s1 = has_s1;
+                    fx.batch_emit = batch_emit;
                     fx.cache = cache;
                     fx.cache_primed = cache_primed;
                     r?;

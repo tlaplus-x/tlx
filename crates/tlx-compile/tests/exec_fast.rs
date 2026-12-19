@@ -102,3 +102,27 @@ fn choose_over_dynamic_bitset_subsets_streams() {
         rep.render()
     );
 }
+
+/// Short-circuiting universal disjunction over a 9-element typed `SUBSET base`
+/// (`2^9 = 512 > INLINE_STREAM_CAP`): lowers to `Stmt::Repeat` and must succeed
+/// with zero emissions and zero bailouts in IR closure, JIT, and C.
+#[test]
+fn repeat_over_typed_subsets_short_circuits_without_bailout() {
+    let spec = r#"
+EXTENDS Naturals
+VARIABLE base
+Init == base = 1..9
+Next == (\A s \in SUBSET base : 1 \in s \/ 2 \in s) /\ UNCHANGED base
+Inv == base = 1..9
+"#;
+    let h = Harness::new(&module("FastRepeatSubsets", spec), "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n");
+    assert!(h.actions[0].as_ref().is_some_and(|a| matches!(a.body, tlx_compile::ir::Stmt::Repeat { .. })));
+    let rep: DiffReport = h.run_reachable(10);
+    rep.assert_ok("repeat over typed SUBSET");
+    let (exec, native) = rep.totals();
+    assert!(
+        exec.agree >= 1 && exec.bailout == 0 && exec.wrong == 0 && native.agree >= 1 && native.bailout == 0 && native.wrong == 0,
+        "{}",
+        rep.render()
+    );
+}

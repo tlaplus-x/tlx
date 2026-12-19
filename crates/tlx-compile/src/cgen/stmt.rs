@@ -103,18 +103,26 @@ impl CGen<'_> {
                 writeln!(out, "{pad}}}").unwrap();
             }
             Stmt::ForEach { bind, set, iter, body } => {
+                // Inside a `Stmt::Repeat` path-counting body, loops count
+                // paths rather than emitting successors: pass `None` so typed
+                // `Subsets` streams uncapped and boxed sets route to the
+                // streaming IR closure executor instead of `h->elems`.
+                let mode = if self.in_count { None } else { Some(false) };
                 let sorted = match iter {
-                    IterMode::Enumerate => Some(false),
+                    IterMode::Enumerate => mode,
                     // `x' \subseteq S` streams `SUBSET S` in normalized order;
                     // `h->elems` materializes every element upfront, so route
                     // this loop to the streaming closure executor (as a host
                     // region inside `ENABLED`, or via action/init fallback).
                     IterMode::Normalized => return no("streaming normalized enumeration"),
                     // A quantifier's bound domain: in mixed mode `h->elems`
-                    // calls `ops::enumerate`, which enforces `-maxSetSize` and
-                    // falls back to the interpreter on overflow or streaming
-                    // domains (`SUBSET S`).
-                    IterMode::Bound => Some(false),
+                    // refuses overflowing domains and streaming domains
+                    // (`SUBSET S`, `kSubset(k, S)`) above `INLINE_STREAM_CAP`
+                    // (or with statically unknown size) in O(1) memory so the
+                    // caller falls back to the streaming interpreter, and
+                    // enforces `-maxSetSize` on materialized domains via
+                    // `ops::enumerate`.
+                    IterMode::Bound => mode,
                 };
                 let h0 = self.handles;
                 let mut inner = String::new();
@@ -215,14 +223,21 @@ impl CGen<'_> {
                 let h0 = self.handles;
                 let mut inner = String::new();
                 writeln!(inner, "{pad}    {{ uint64_t cnt{id} = 0;").unwrap();
-                self.loop_body(*bind, body, |g| g.stmt(body, ind + 3, &mut inner))?;
+                let saved_count = std::mem::replace(&mut self.in_count, true);
+                let body_res = self.loop_body(*bind, body, |g| g.stmt(body, ind + 3, &mut inner));
+                self.in_count = saved_count;
+                body_res?;
                 writeln!(
                     inner,
                     "{pad}    if (!cnt{id}) {{ tot{id} = 0; goto rep{id}_done; }} \
                      if (tot{id} > UINT64_MAX / cnt{id}) tot{id} = UINT64_MAX; else tot{id} *= cnt{id}; }}"
                 )
                 .unwrap();
-                let lp = self.foreach(*bind, set, &inner, ind + 1, h0, Some(false), None)?;
+                // Path-counting loop: pass `sorted = None` so typed `Subsets`
+                // streams without the batch emission cap (short-circuiting at
+                // `cnt == 0`) and boxed sets decline native materialization to
+                // stream in the IR closure executor instead of `h->elems`.
+                let lp = self.foreach(*bind, set, &inner, ind + 1, h0, None, None)?;
                 writeln!(out, "{pad}{{ uint64_t tot{id} = 1;").unwrap();
                 out.push_str(&lp);
                 writeln!(out, "{pad}  rep{id}_done: ;").unwrap();
@@ -471,6 +486,13 @@ impl CGen<'_> {
             writeln!(out, "{pad}{{ const uint64_t *ssS{k} = {s}; uint32_t ssRK{k}[64]; uint32_t ssn{k} = 0;").unwrap();
             writeln!(out, "{pad}for (uint32_t ssw{k} = 0; ssw{k} < {n}; ssw{k}++) {{ uint64_t ssB{k} = ssS{k}[ssw{k}]; while (ssB{k}) {{ if (ssn{k} == 24) return TLX_ERR; ssRK{k}[ssn{k}++] = ssw{k} * 64 + (uint32_t)__builtin_ctzll(ssB{k}); ssB{k} &= ssB{k} - 1; }} }}").unwrap();
             let hi = if *max_card == u32::MAX { format!("ssn{k}") } else { format!("({max_card} < ssn{k} ? {max_card} : ssn{k})") };
+            if sorted.is_some() && !self.in_enabled && !self.in_count {
+                let mask =
+                    tlx_native::mixed::subset_range_refusal_mask(*min_card, *max_card, tlx_native::mixed::INLINE_STREAM_CAP as usize);
+                if mask != 0 {
+                    writeln!(out, "{pad}if ((0x{mask:x}U >> ssn{k}) & 1U) return TLX_ERR;").unwrap();
+                }
+            }
             writeln!(out, "{pad}for (uint32_t ssk{k} = {min_card}; ssk{k} <= {hi}; ssk{k}++) {{ uint32_t ssI{k}[64]; for (uint32_t ssj{k} = 0; ssj{k} < ssk{k}; ssj{k}++) ssI{k}[ssj{k}] = ssj{k};").unwrap();
             writeln!(out, "{pad}for (;;) {{ uint64_t ssT{k}[{n}] = {{0}}; for (uint32_t ssj{k} = 0; ssj{k} < ssk{k}; ssj{k}++) ssT{k}[ssRK{k}[ssI{k}[ssj{k}]] / 64] |= 1ULL << (ssRK{k}[ssI{k}[ssj{k}]] % 64);").unwrap();
             writeln!(out, "{pad}  const uint64_t *{t} = ssT{k};").unwrap();

@@ -13,6 +13,12 @@ use tlx_value::{Sym, Value};
 
 use super::{Abs, Analyzer, VShape, DEPTH, MAX_EXACT_DOMAIN};
 
+/// Maximum base-set cardinality for synthesizing an eager powerset
+/// `Shape::Set(_, 1 << card)` during closure shape analysis (`2^16 = 65_536`).
+/// Larger powersets yield `Shape::Dyn` so layout synthesis never builds giant
+/// powerset `max_card` shapes.
+const MAX_POWERSET_SHAPE_BASE_CARD: usize = 16;
+
 impl<'a> Analyzer<'a> {
     /// The values `e` can take (an over-approximation; `Dyn` when unknown).
     pub(super) fn value(&mut self, e: &Expr, env: &Env) -> VShape {
@@ -643,7 +649,7 @@ impl<'a> Analyzer<'a> {
             B::Subset => match args.first().and_then(VShape::as_set) {
                 Some((elem, card)) => {
                     let inner = set_shape(elem, card);
-                    if card < usize::BITS as usize {
+                    if card <= MAX_POWERSET_SHAPE_BASE_CARD {
                         VShape::Shape(set_shape(inner, 1usize << card))
                     } else {
                         VShape::Shape(Shape::Dyn)

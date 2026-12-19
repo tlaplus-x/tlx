@@ -353,3 +353,41 @@ Next ==
         assert!(!seed.contains(&one), "guard polluted msgs seed with {ghost}: {seed:?}");
     }
 }
+
+#[test]
+fn prerun_caps_duplicate_subset_transitions_and_explores_deeper_levels() {
+    let layout: &Layouts = &|p: Prerun| (p.shapes, Vec::new());
+
+    // Variant 4 shape: 2^27 duplicate transitions to x = FALSE must not spin
+    // until PrerunBudget::time (30s) expires.
+    let m1 = load("VARIABLE x\nInit == x = TRUE\nNext == \\E s \\in SUBSET (IF x THEN 1..27 ELSE {}) : x' = FALSE", "");
+    let h1 = hints(&m1);
+    let t0 = Instant::now();
+    let budget = PrerunBudget { states: 1_000, time: Duration::from_secs(30), walk_depth: 0, settle: 0, workers: 1 };
+    let pre1 = prerun_shapes(&m1, budget, &h1, &[], layout, None).unwrap().unwrap();
+    assert!(t0.elapsed() < Duration::from_secs(5), "prerun spun on duplicate subset transitions: {:?}", t0.elapsed());
+    assert_eq!(pre1.states, 2);
+
+    // Duplicate capping on level 0 must still allow level 1 to expand and
+    // observe deeper shapes (`y = 1`).
+    let m2 = load(
+        "VARIABLES x, y\n\
+         Init == x = 0 /\\ y = 0\n\
+         Next == (x = 0 /\\ \\E s \\in SUBSET (1..27) : x' = 1 /\\ y' = 0) \\/ (x = 1 /\\ x' = 2 /\\ y' = 1)",
+        "",
+    );
+    let h2 = hints(&m2);
+    let t1 = Instant::now();
+    let pre2 = prerun_shapes(&m2, budget, &h2, &[], layout, None).unwrap().unwrap();
+    assert!(t1.elapsed() < Duration::from_secs(5), "2-level duplicate-capped prerun spun: {:?}", t1.elapsed());
+    assert_eq!(pre2.states, 3);
+    assert!(pre2.shapes[1].contains(&Value::Int(1)), "deeper level shape missed: {:?}", pre2.shapes);
+
+    // Duplicate-emitting Init must also stop promptly.
+    let m3 = load("VARIABLE x\nInit == \\E s \\in SUBSET (1..27) : x = FALSE\nNext == x' = x", "");
+    let h3 = hints(&m3);
+    let t2 = Instant::now();
+    let pre3 = prerun_shapes(&m3, budget, &h3, &[], layout, None).unwrap().unwrap();
+    assert!(t2.elapsed() < Duration::from_secs(5), "duplicate Init prerun spun: {:?}", t2.elapsed());
+    assert_eq!(pre3.states, 1);
+}

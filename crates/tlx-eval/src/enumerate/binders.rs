@@ -108,12 +108,12 @@ impl<'a> Enumerator<'a> {
                         if let Value::LazySet(lazy) = &stream {
                             if matches!(&**lazy, LazySet::Subset(_)) {
                                 if let Some(plan) = exists_subset::plan_for(ip, vars, body, env) {
-                                    let mut visitor = ExistsSubsetVisitor { en: self, var: *l, body, env, k, plan: &plan, err: None };
-                                    let done = ops::for_each_enumerated_subsets(&stream, &mut visitor)?;
-                                    return match visitor.err {
-                                        Some(e) => Err(e),
-                                        None => Ok(done),
-                                    };
+                                    let s1 = self.s1.clone();
+                                    let cache = self.cache.clone();
+                                    let cx = ctx_over(self.origin, &s1, &cache, self.frame_id);
+                                    return stream_pruned_subsets(ip, &cx, &stream, &plan, &mut |subset| {
+                                        self.go(body, &env.bind_val(*l, subset), k)
+                                    });
                                 }
                             }
                         }
@@ -136,10 +136,32 @@ impl<'a> Enumerator<'a> {
             return self.try_randomly(envs, |en, env2| en.go(body, &env2, k));
         }
         let mut go_on = true;
-        ip.for_each_binding(bounds, env, &cx, &mut |env2| {
-            go_on = self.go(body, env2, k)?;
-            Ok(go_on)
-        })?;
+        if !ip.is_reference_eval() && bounds.iter().any(|b| exists_subset::is_subset_bound(&b.set)) {
+            let prune = |l: LocalId,
+                         v: &Value,
+                         rest: &[(&BoundVars, Option<LocalId>, BoundElems)],
+                         cur_env: &Env,
+                         step: &mut dyn FnMut(Value) -> EResult<bool>|
+             -> Option<EResult<bool>> {
+                if !matches!(v, Value::LazySet(z) if matches!(&**z, LazySet::Subset(_)))
+                    || !rest.iter().all(|(_, inner_l, _)| inner_l.is_some())
+                {
+                    return None;
+                }
+                let inner_locals: Vec<LocalId> = rest.iter().filter_map(|(_, inner_l, _)| *inner_l).collect();
+                let plan = exists_subset::plan_for_local(ip, l, body, cur_env, &inner_locals)?;
+                Some(stream_pruned_subsets(ip, &cx, v, &plan, step))
+            };
+            ip.for_each_binding_with(bounds, env, &cx, &prune, &mut |env2| {
+                go_on = self.go(body, env2, k)?;
+                Ok(go_on)
+            })?;
+        } else {
+            ip.for_each_binding(bounds, env, &cx, &mut |env2| {
+                go_on = self.go(body, env2, k)?;
+                Ok(go_on)
+            })?;
+        }
         Ok(go_on)
     }
 
@@ -370,54 +392,63 @@ impl<'a> Enumerator<'a> {
 }
 
 /// Streams the pruned powerset of a `\E E \in SUBSET B : body` binder into
-/// the body enumeration. When the plan cannot apply at runtime (a probe fails
-/// or the base is too large), `ops::for_each_enumerated_subsets` falls back to
+/// `visit_fn`. When the plan cannot apply at runtime (a probe fails or the
+/// base is too large), `ops::for_each_enumerated_subsets` falls back to
 /// visiting every subset through `elem`, unchanged.
-struct ExistsSubsetVisitor<'a, 'b, 'c, 'd> {
-    en: &'b mut Enumerator<'a>,
-    var: LocalId,
-    body: &'c Expr,
-    env: &'c Env,
-    k: &'c Cont<'c>,
-    plan: &'d exists_subset::ExistsSubsetPlan,
-    err: Option<EvalError>,
-}
+fn stream_pruned_subsets(
+    ip: &Arc<Interp>,
+    cx: &Ctx<'_>,
+    stream: &Value,
+    plan: &exists_subset::ExistsSubsetPlan,
+    visit_fn: &mut dyn FnMut(Value) -> EResult<bool>,
+) -> EResult<bool> {
+    struct Visitor<'a, 'b> {
+        ip: &'a Arc<Interp>,
+        cx: &'b Ctx<'b>,
+        plan: &'b exists_subset::ExistsSubsetPlan,
+        err: Option<EvalError>,
+        visit_fn: &'b mut dyn FnMut(Value) -> EResult<bool>,
+    }
 
-impl ExistsSubsetVisitor<'_, '_, '_, '_> {
-    fn visit(&mut self, subset: Value) -> tlx_value::Result<bool> {
-        match self.en.go(self.body, &self.env.bind_val(self.var, subset), self.k) {
-            Ok(go_on) => Ok(go_on),
-            Err(e) => {
-                self.err = Some(e);
-                Ok(false)
+    impl Visitor<'_, '_> {
+        fn visit(&mut self, subset: Value) -> tlx_value::Result<bool> {
+            match (self.visit_fn)(subset) {
+                Ok(go_on) => Ok(go_on),
+                Err(e) => {
+                    self.err = Some(e);
+                    Ok(false)
+                }
             }
         }
     }
-}
 
-impl ops::SubsetVisitor for ExistsSubsetVisitor<'_, '_, '_, '_> {
-    fn elem(&mut self, v: Value) -> tlx_value::Result<bool> {
-        self.visit(v)
+    impl ops::SubsetVisitor for Visitor<'_, '_> {
+        fn elem(&mut self, v: Value) -> tlx_value::Result<bool> {
+            self.visit(v)
+        }
+
+        fn subsets(&mut self, base: &ops::SubsetBase<'_>) -> tlx_value::Result<Option<bool>> {
+            let Some(narrowed) = self.plan.narrow(self.ip, self.cx, base)? else { return Ok(None) };
+            if narrowed.is_empty() {
+                return Ok(Some(true));
+            }
+            let done = ops::for_each_constrained_subset(
+                base,
+                &narrowed.required,
+                &narrowed.optional,
+                narrowed.min_card,
+                narrowed.max_card,
+                &mut |subset| self.visit(subset),
+            )?;
+            Ok(Some(done))
+        }
     }
 
-    fn subsets(&mut self, base: &ops::SubsetBase<'_>) -> tlx_value::Result<Option<bool>> {
-        let narrowed = {
-            let cx = self.en.cx();
-            self.plan.narrow(self.en.ip, &cx, base)?
-        };
-        let Some(narrowed) = narrowed else { return Ok(None) };
-        if narrowed.is_empty() {
-            return Ok(Some(true));
-        }
-        let done = ops::for_each_constrained_subset(
-            base,
-            &narrowed.required,
-            &narrowed.optional,
-            narrowed.min_card,
-            narrowed.max_card,
-            &mut |subset| self.visit(subset),
-        )?;
-        Ok(Some(done))
+    let mut visitor = Visitor { ip, cx, plan, err: None, visit_fn };
+    let done = ops::for_each_enumerated_subsets(stream, &mut visitor)?;
+    match visitor.err {
+        Some(e) => Err(e),
+        None => Ok(done),
     }
 }
 

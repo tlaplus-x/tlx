@@ -99,6 +99,8 @@ pub struct CGen<'a> {
     temps: Vec<Ty>,
     /// Inside `ENABLED`: regions see the local scratch next state.
     in_enabled: bool,
+    /// Inside a `Stmt::Repeat` path-counting body (no successor emissions).
+    in_count: bool,
     /// Redirect `Stmt::Emit` inside `ENABLED` or `Stmt::Then::first`.
     emit_target: Option<EmitTarget>,
     /// Which compiled functions (`Typing::funcs`) are native.
@@ -161,6 +163,7 @@ impl<'a> CGen<'a> {
             ntmp: 0,
             temps: Vec::new(),
             in_enabled: false,
+            in_count: false,
             emit_target: None,
             fn_native: Vec::new(),
             in_fn: false,

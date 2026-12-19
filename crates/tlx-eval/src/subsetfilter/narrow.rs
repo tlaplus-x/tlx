@@ -401,7 +401,15 @@ pub(crate) fn apply_constraint(
             Applied::Consumed
         }
         Constraint::SubsetLower { lhs } => apply_subset_lower(probe, lhs, state),
-        Constraint::EmptyCmp { empty } => {
+        Constraint::EmptyCmp { other, empty } => {
+            if let Some(other_expr) = other {
+                let Some(val) = probe.eval_plain(other_expr) else { return Applied::Stop };
+                let concrete_empty =
+                    matches!(val, Value::Set(ref es) if es.is_empty()) || matches!(val, Value::Interval(lo, hi) if hi < lo);
+                if !concrete_empty {
+                    return Applied::Stop;
+                }
+            }
             if *empty {
                 state.max_card = 0;
             } else {

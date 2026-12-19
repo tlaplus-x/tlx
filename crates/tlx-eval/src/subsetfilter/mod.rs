@@ -120,8 +120,11 @@ pub(crate) enum Constraint {
     ImageCard { vars: BoundVars, expr: Expr, op: CardOp, rhs: Expr },
     /// `Cardinality(E) \in set`.
     CardIn { set: Expr },
-    /// `E = {}` (`empty = true`) or `E /= {}` (`empty = false`).
-    EmptyCmp { empty: bool },
+    /// `E = other`, `E /= other`, `~(E = other)`, `~(E /= other)`, or
+    /// `~(E \subseteq other)` where `other` evaluates to a concrete empty set
+    /// (`{}` or an empty interval such as `1..0`). `other: None` is the
+    /// literal `{}` fast path.
+    EmptyCmp { other: Option<Expr>, empty: bool },
 }
 
 impl SubsetPred {
@@ -236,6 +239,48 @@ fn is_target_local(ip: &Interp, e: &Expr, l: LocalId, env: &Env, depth: usize) -
 
 fn is_empty_set_literal(e: &Expr) -> bool {
     matches!(&*e.kind, H::SetEnum(es) if es.is_empty())
+}
+
+/// Unwrap plain, non-recursive, effect-free top-level 0-ary definitions (such
+/// as `Empty == 1..0`) for empty-set guard recognition.
+fn resolve_plain_zero_ary<'a>(ip: &'a Interp, e: &'a Expr, env: &'a Env) -> (&'a Expr, &'a Env) {
+    let mut cur = e;
+    let mut cur_env = env;
+    for _ in 0..=MAX_EXPAND {
+        match &*cur.kind {
+            H::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
+                let Some((rd, body)) = ip.plain_op_body(*d) else { break };
+                if ip.prog.def_is_let(rd) || ip.is_recursive(rd) || ip.def_effectful(rd) {
+                    break;
+                }
+                cur = body;
+                cur_env = &crate::env::Env::EMPTY;
+            }
+            _ => break,
+        }
+    }
+    (cur, cur_env)
+}
+
+/// If one side of `a = b` / `a /= b` is `target` and the other side is pure
+/// and independent of `target`, return `Some(None)` for literal `{}` or
+/// `Some(Some(other))` so runtime narrowing can check whether `other` evaluates
+/// to a concrete empty set (`{}` or an empty interval such as `1..0`).
+fn empty_cmp_other(ip: &Interp, a: &Expr, b: &Expr, target: Target<'_>, env: &Env) -> Option<Option<Expr>> {
+    let check_other = |other: &Expr| -> Option<Option<Expr>> {
+        let (resolved, renv) = resolve_plain_zero_ary(ip, other, env);
+        if !is_pure_independent(ip, resolved, target, renv) {
+            return None;
+        }
+        Some((!is_empty_set_literal(resolved)).then(|| resolved.clone()))
+    };
+    if is_target_expr(ip, a, target, env) {
+        check_other(b)
+    } else if is_target_expr(ip, b, target, env) {
+        check_other(a)
+    } else {
+        None
+    }
 }
 
 fn is_cardinality_of(ip: &Interp, e: &Expr, target: Target<'_>, env: &Env) -> bool {
@@ -357,7 +402,8 @@ pub(crate) fn recognize_constraint(ip: &Interp, e: &Expr, target: Target<'_>, en
 
     let (op, args) = builtin_op(ip, e)?;
     match (op, args) {
-        // `~(...)`: negated existential, negated membership, or `~(E = {})`.
+        // `~(...)`: negated existential, negated membership, negated empty/inequality,
+        // or `~(E \subseteq empty)`.
         (B::Not, [inner]) => {
             if let H::Quant { kind: QuantKind::Exists, bounds, body } = &*inner.kind {
                 if let [b] = bounds.as_slice() {
@@ -377,11 +423,17 @@ pub(crate) fn recognize_constraint(ip: &Interp, e: &Expr, target: Target<'_>, en
                     (B::NotIn, [elem, set]) if is_target_expr(ip, set, target, env) && is_pure_independent(ip, elem, target, env) => {
                         return Some(Constraint::ElemMem { elem: elem.clone(), required: true });
                     }
-                    (B::Eq, [a, b])
-                        if (is_target_expr(ip, a, target, env) && is_empty_set_literal(b))
-                            || (is_target_expr(ip, b, target, env) && is_empty_set_literal(a)) =>
-                    {
-                        return Some(Constraint::EmptyCmp { empty: false });
+                    (B::Eq | B::Neq, [a, b]) => {
+                        if let Some(other) = empty_cmp_other(ip, a, b, target, env) {
+                            return Some(Constraint::EmptyCmp { other, empty: iop == B::Neq });
+                        }
+                    }
+                    (B::SubsetEq, [a, b]) if is_target_expr(ip, a, target, env) => {
+                        let (resolved, renv) = resolve_plain_zero_ary(ip, b, env);
+                        if is_pure_independent(ip, resolved, target, renv) {
+                            let other = (!is_empty_set_literal(resolved)).then(|| resolved.clone());
+                            return Some(Constraint::EmptyCmp { other, empty: false });
+                        }
                     }
                     _ => {}
                 }
@@ -423,10 +475,8 @@ pub(crate) fn recognize_constraint(ip: &Interp, e: &Expr, target: Target<'_>, en
                 _ => unreachable!(),
             };
             if matches!(op, B::Eq | B::Neq) {
-                if (is_target_expr(ip, lhs, target, env) && is_empty_set_literal(rhs))
-                    || (is_target_expr(ip, rhs, target, env) && is_empty_set_literal(lhs))
-                {
-                    return Some(Constraint::EmptyCmp { empty: op == B::Eq });
+                if let Some(other) = empty_cmp_other(ip, lhs, rhs, target, env) {
+                    return Some(Constraint::EmptyCmp { other, empty: op == B::Eq });
                 }
                 if op == B::Eq {
                     let cap_side = if is_empty_set_literal(rhs) {
@@ -685,5 +735,44 @@ EffCounter ==
         assert_eq!(load_and_eval(spec, "UnionSubsets").unwrap(), load_and_eval(spec, "UnionSubsetsRef").unwrap());
         assert!(load_and_eval(spec, "NegCard").unwrap().is_empty());
         assert_eq!(eval_value(spec, "EffCounter").unwrap(), Value::Bool(true));
+    }
+
+    #[test]
+    fn empty_guard_spellings_prune_large_powersets_and_respect_purity_and_overrides() {
+        let spec = r#"---- MODULE Test ----
+EXTENDS Integers, FiniteSets, TLC
+EmptyDef == 1..0
+NegNeq == {E \in SUBSET (1..27) : ~(E # {})}
+NegNeqRev == {E \in SUBSET (1..27) : ~({} # E)}
+EqEmptyInterval == {E \in SUBSET (1..27) : E = 1..0}
+EqEmptyIntervalRev == {E \in SUBSET (1..27) : 1..0 = E}
+EqEmptyDef == {E \in SUBSET (1..27) : E = EmptyDef}
+NegNeqEmptyInterval == {E \in SUBSET (1..27) : ~(E # 1..0)}
+NegSubsetEmpty == {E \in SUBSET {1, 2} : ~(E \subseteq 1..0)}
+NegSubsetEmptyRef == {E \in SUBSET {1, 2} : (TRUE \/ E = {}) /\ ~(E \subseteq 1..0)}
+\* Effectful RHS must NOT be pruned (must run TLCSet on every subset).
+EffEmpty ==
+    /\ TLCSet(9, 0)
+    /\ Cardinality({E \in SUBSET {1, 2} : E = (IF TLCSet(9, TLCGet(9) + 1) THEN 1..0 ELSE {})}) = 1
+    /\ TLCGet(9) = 4
+\* Overridden `..` returning `{1}` (or with side effects) must remain exact.
+MyDotDot(a, b) == {1}
+DotDotOverride == {E \in SUBSET {1, 2} : E = (1..0)}
+EffDotDot(a, b) == IF TLCSet(9, TLCGet(9) + 1) THEN {} ELSE {}
+EffDotDotCheck ==
+    /\ TLCSet(9, 0)
+    /\ Cardinality({E \in SUBSET {1, 2} : E = (1..0)}) = 1
+    /\ TLCGet(9) = 4
+====
+"#;
+        let only_empty = vec![Value::Set(Vec::new().into())];
+        for name in ["NegNeq", "NegNeqRev", "EqEmptyInterval", "EqEmptyIntervalRev", "EqEmptyDef", "NegNeqEmptyInterval"] {
+            assert_eq!(load_and_eval(spec, name).unwrap(), only_empty, "{name}");
+        }
+        assert_eq!(load_and_eval(spec, "NegSubsetEmpty").unwrap(), load_and_eval(spec, "NegSubsetEmptyRef").unwrap());
+        assert_eq!(eval_value(spec, "EffEmpty").unwrap(), Value::Bool(true));
+        let overridden = eval_with_config(spec, "DotDotOverride", "CONSTANT .. <- MyDotDot").unwrap();
+        assert_eq!(ops::enumerate(&overridden).unwrap(), vec![Value::Set(vec![Value::Int(1)].into())]);
+        assert_eq!(eval_with_config(spec, "EffDotDotCheck", "CONSTANT .. <- EffDotDot").unwrap(), Value::Bool(true));
     }
 }
