@@ -446,30 +446,18 @@ impl InterpModel {
     }
 
     fn eval_concrete_state_bits(&self, state: &Arc<[Value]>, level: u32, all_succ: &[Arc<[Value]>]) -> Result<Bits, String> {
-        let mut bits = Bits::new();
-        for (i, atom) in self.live.state_atoms.iter().enumerate() {
-            let holds = match atom {
-                StateAtom::Pred(_) => self.live.eval_state_atom(&self.ip, i, state, level).map_err(|e| self.error(e).message)?,
-                StateAtom::EnabledVia(action_idx, _) => {
-                    let mut enabled = false;
-                    for succ in std::iter::once(state).chain(all_succ.iter()) {
-                        if self
-                            .live
-                            .eval_action_atom(&self.ip, *action_idx as usize, state, succ, level)
-                            .map_err(|e| self.error(e).message)?
-                        {
-                            enabled = true;
-                            break;
-                        }
+        let words = self.live.eval_state_bits_with(|i| match &self.live.state_atoms[i] {
+            StateAtom::Pred(_) => self.live.eval_state_atom(&self.ip, i, state, level).map_err(|e| self.error(e).message),
+            StateAtom::EnabledVia(action_idx, _) => {
+                for succ in std::iter::once(state).chain(all_succ.iter()) {
+                    if self.live.eval_action_atom(&self.ip, *action_idx as usize, state, succ, level).map_err(|e| self.error(e).message)? {
+                        return Ok(true);
                     }
-                    enabled
                 }
-            };
-            if holds {
-                bits.set(i as u32, true);
+                Ok(false)
             }
-        }
-        Ok(bits)
+        })?;
+        Ok(Bits::from_words(&words))
     }
 
     fn eval_concrete_step_bits(&self, src: &Arc<[Value]>, dst: &Arc<[Value]>, level: u32) -> Result<Bits, String> {

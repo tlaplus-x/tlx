@@ -104,10 +104,15 @@ pub struct LiveSpec {
     /// counterexample to name the properties it violates).
     pub alone: Vec<Ltl>,
     pub fairness: Vec<Fair>,
-    /// The state atoms of the tableaux TLC builds for the properties (set
-    /// by the caller, see `tlx_live::tableau_state_atoms`): TLC evaluates
-    /// them on the successors of each state it expands.
-    pub tableau: Vec<u32>,
+    /// State atoms evaluated unconditionally on every expanded state
+    /// (`OrderOfSolution.checkState` + fairness `enabled`), populated by
+    /// `tlx_live::schedule_checks`.
+    pub check_state: Vec<u32>,
+    /// Deduplicated ordered `(atom, positive)` state-literal lists for every
+    /// reachable `TBGraphNode` across the properties' tableaux, populated by
+    /// `tlx_live::schedule_checks` and evaluated with per-particle
+    /// short-circuiting.
+    pub tableau_particles: Vec<Vec<(u32, bool)>>,
     /// Ordered consistency checks, needed only when locating a liveness
     /// evaluation error. Building particles eagerly at startup bypasses
     /// the memory budget of the regular liveness checker.
@@ -158,27 +163,164 @@ pub enum FromSteps {
 const STEPS_BOUND: usize = 64;
 const STEPS_OVER: u32 = 8;
 
+/// Per-state memoization of evaluated state atoms so an atom shared across
+/// `check_state` and multiple tableau particles is evaluated at most once per
+/// state without heap allocation for `<= 64` state atoms.
+enum AtomMemo {
+    Inline { known: u64, value: u64 },
+    Heap(Vec<Option<bool>>),
+}
+
+impl AtomMemo {
+    fn new(n: usize) -> Self {
+        if n <= 64 {
+            Self::Inline { known: 0, value: 0 }
+        } else {
+            Self::Heap(vec![None; n])
+        }
+    }
+
+    #[inline]
+    fn get(&self, i: usize) -> Option<bool> {
+        match self {
+            Self::Inline { known, value } => ((known >> i) & 1 != 0).then(|| (value >> i) & 1 != 0),
+            Self::Heap(v) => v[i],
+        }
+    }
+
+    #[inline]
+    fn set(&mut self, i: usize, b: bool) {
+        match self {
+            Self::Inline { known, value } => {
+                let bit = 1u64 << i;
+                *known |= bit;
+                if b {
+                    *value |= bit;
+                }
+            }
+            Self::Heap(v) => v[i] = Some(b),
+        }
+    }
+
+    #[inline]
+    fn into_bits(self, n: usize) -> Vec<u64> {
+        match self {
+            Self::Inline { value, .. } => {
+                if n == 0 {
+                    Vec::new()
+                } else {
+                    vec![value]
+                }
+            }
+            Self::Heap(v) => {
+                let mut out = vec![0u64; n.div_ceil(64)];
+                for (i, b) in v.into_iter().enumerate() {
+                    if b == Some(true) {
+                        out[i / 64] |= 1 << (i % 64);
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
 impl LiveSpec {
     pub fn is_empty(&self) -> bool {
         self.props.is_empty()
     }
 
-    /// Evaluate the atoms of the tableaux on `s` (see `tableau`), a state
-    /// at `level` (`TLCGet("level")`, as TLC's `s0.getLevel()`).
-    pub fn eval_tableau(&self, ip: &Arc<Interp>, s: &[Value], level: u32) -> EResult<()> {
-        for &i in &self.tableau {
-            self.eval_state_atom(ip, i as usize, s, level)?;
+    /// Evaluate ordered per-particle state-predicate checks with per-particle
+    /// short-circuiting and per-state memoization into `memo`.
+    fn eval_particles_into<E>(
+        particles: &[Vec<(u32, bool)>],
+        memo: &mut AtomMemo,
+        eval: &mut impl FnMut(usize) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        for particle in particles {
+            for &(atom, positive) in particle {
+                if atom == u32::MAX {
+                    break;
+                }
+                let idx = atom as usize;
+                let holds = match memo.get(idx) {
+                    Some(b) => b,
+                    None => {
+                        let b = eval(idx)?;
+                        memo.set(idx, b);
+                        b
+                    }
+                };
+                if holds != positive {
+                    break;
+                }
+            }
         }
         Ok(())
     }
 
+    /// Evaluate `check_state` unconditionally and then `tableau_particles` with
+    /// per-particle short-circuiting, reusing atom verdicts in `memo`.
+    fn eval_state_checks_into<E>(&self, memo: &mut AtomMemo, eval: &mut impl FnMut(usize) -> Result<bool, E>) -> Result<(), E> {
+        for &atom in &self.check_state {
+            let idx = atom as usize;
+            if memo.get(idx).is_none() {
+                let b = eval(idx)?;
+                memo.set(idx, b);
+            }
+        }
+        Self::eval_particles_into(&self.tableau_particles, memo, eval)
+    }
+
+    /// Evaluate `tableau_particles` with per-particle short-circuiting using
+    /// caller-supplied atom evaluator `eval`.
+    pub fn eval_tableau_with<E>(&self, mut eval: impl FnMut(usize) -> Result<bool, E>) -> Result<(), E> {
+        let mut memo = AtomMemo::new(self.state_atoms.len());
+        Self::eval_particles_into(&self.tableau_particles, &mut memo, &mut eval)
+    }
+
+    /// Evaluate `tableau_particles` with per-particle short-circuiting and return
+    /// the packed bitvector of evaluated state atoms (unreached atoms remain 0).
+    pub fn eval_tableau_bits_with<E>(&self, mut eval: impl FnMut(usize) -> Result<bool, E>) -> Result<Vec<u64>, E> {
+        let n = self.state_atoms.len();
+        let mut memo = AtomMemo::new(n);
+        Self::eval_particles_into(&self.tableau_particles, &mut memo, &mut eval)?;
+        Ok(memo.into_bits(n))
+    }
+
+    /// Evaluate `check_state` unconditionally and `tableau_particles` with
+    /// per-particle short-circuiting, returning the packed bitvector of state
+    /// atoms (unreached atoms remain 0).
+    pub fn eval_state_bits_with<E>(&self, mut eval: impl FnMut(usize) -> Result<bool, E>) -> Result<Vec<u64>, E> {
+        let n = self.state_atoms.len();
+        let mut memo = AtomMemo::new(n);
+        self.eval_state_checks_into(&mut memo, &mut eval)?;
+        Ok(memo.into_bits(n))
+    }
+
+    /// Evaluate `check_state` unconditionally and `tableau_particles` with
+    /// per-particle short-circuiting without allocating a packed bitvector.
+    pub fn eval_expanded_state_with<E>(&self, mut eval: impl FnMut(usize) -> Result<bool, E>) -> Result<(), E> {
+        let mut memo = AtomMemo::new(self.state_atoms.len());
+        self.eval_state_checks_into(&mut memo, &mut eval)
+    }
+
+    /// Evaluate the tableaux' ordered per-particle checks on `s` at `level`
+    /// (`TLCGet("level")`, as TLC's `s0.getLevel()`), short-circuiting each
+    /// particle on its first mismatch.
+    pub fn eval_tableau(&self, ip: &Arc<Interp>, s: &[Value], level: u32) -> EResult<()> {
+        let cx = Ctx::state(s, level);
+        self.eval_tableau_with(|i| self.eval_state_atom_ctx(ip, i, &cx))
+    }
+
     /// The bits of the state atoms on state `s` (at `level`) whose outgoing
-    /// steps have the action-atom bits `out`.
+    /// steps have the action-atom bits `out`: evaluates `check_state`
+    /// unconditionally and `tableau_particles` with per-particle short-circuiting.
     pub fn state_bits(&self, ip: &Arc<Interp>, s: &[Value], level: u32, out: &[&[u64]]) -> EResult<Vec<u64>> {
         let cx = Ctx::state(s, level);
         STEPS.with(|steps| {
             let mut steps = steps.borrow_mut();
-            bits(self.state_atoms.len(), |i| match &self.state_atoms[i] {
+            self.eval_state_bits_with(|i| match &self.state_atoms[i] {
                 StateAtom::Pred(a) => {
                     if let Some(t) = self.enabled_steps.get(i).copied().flatten() {
                         steps.from(self, ip, s, level);
@@ -193,26 +335,24 @@ impl LiveSpec {
         })
     }
 
-    /// The bits of the state atoms of the tableaux on `s` (the others 0;
-    /// `EnabledVia` atoms false, as in `state_bits` without outgoing steps).
+    /// The bits of the tableau state atoms reached on `s` via per-particle
+    /// short-circuiting (unreached and non-tableau atoms remain 0).
     pub fn tableau_bits(&self, ip: &Arc<Interp>, s: &[Value], level: u32) -> EResult<Vec<u64>> {
         let cx = Ctx::state(s, level);
-        let mut out = vec![0u64; self.state_atoms.len().div_ceil(64)];
-        for &i in &self.tableau {
-            if let StateAtom::Pred(a) = &self.state_atoms[i as usize] {
-                if ip.eval_bool(&a.expr, &a.env, &cx)? {
-                    out[i as usize / 64] |= 1 << (i % 64);
-                }
-            }
-        }
-        Ok(out)
+        self.eval_tableau_bits_with(|i| self.eval_state_atom_ctx(ip, i, &cx))
+    }
+
+    /// State atom `i` on `cx`, evaluated directly (an `EnabledVia` atom as its
+    /// predicate `ENABLED <<A>>_v`).
+    fn eval_state_atom_ctx(&self, ip: &Arc<Interp>, i: usize, cx: &Ctx<'_>) -> EResult<bool> {
+        let (StateAtom::Pred(a) | StateAtom::EnabledVia(_, a)) = &self.state_atoms[i];
+        ip.eval_bool(&a.expr, &a.env, cx)
     }
 
     /// State atom `i` on `s` (at `level`), evaluated directly (an
     /// `EnabledVia` atom as its predicate `ENABLED <<A>>_v`).
     pub fn eval_state_atom(&self, ip: &Arc<Interp>, i: usize, s: &[Value], level: u32) -> EResult<bool> {
-        let (StateAtom::Pred(a) | StateAtom::EnabledVia(_, a)) = &self.state_atoms[i];
-        ip.eval_bool(&a.expr, &a.env, &Ctx::state(s, level))
+        self.eval_state_atom_ctx(ip, i, &Ctx::state(s, level))
     }
 
     /// Action atom `i` on the step `s -> t` of the behavior graph, if it is
@@ -564,6 +704,23 @@ pub(super) fn live_spec(ip: &Arc<Interp>, props: &[(String, Expr)], spec_tempora
     }
     let (live_states, live_actions) = tlx_live::referenced_atoms(b.spec.props.iter().map(|(_, f)| f), &fairness);
     b.spec.prune_unreferenced_atoms(&live_states, &live_actions);
+    let fairness: Vec<tlx_live::Fairness> =
+        b.spec.fairness.iter().map(|f| tlx_live::Fairness { strong: f.strong, enabled: f.enabled, taken: f.taken }).collect();
+    let mut checks = tlx_live::schedule_checks(b.spec.props.iter().map(|(_, f)| f), &fairness);
+    let n_states = b.spec.state_atoms.len();
+    debug_assert!(checks.check_state.iter().all(|&a| (a as usize) < n_states));
+    // Pruned atoms (already proved unreachable in `TBGraph` by `referenced_atoms`)
+    // live at `n_states..`; drop any fallback singleton referencing one if
+    // `schedule_checks` exceeded its particle cap after `referenced_atoms` succeeded.
+    checks.tableau_particles.retain(|p| {
+        if p.len() == 1 && (p[0].0 as usize) >= n_states {
+            return false;
+        }
+        debug_assert!(p.iter().all(|&(a, _)| (a as usize) < n_states));
+        true
+    });
+    b.spec.check_state = checks.check_state;
+    b.spec.tableau_particles = checks.tableau_particles;
     b.spec.next_steps = b
         .spec
         .action_atoms
@@ -583,14 +740,15 @@ impl LiveSpec {
     /// Keeping pruned atoms as distinct non-constant atom indices (rather than
     /// replacing them with `Ltl::False`) preserves the exact `Ltl` structure
     /// for downstream TLC metadata (`is_tautology`, `branches`,
-    /// `tableau_initial_checks`, `tableau_state_atoms`, `reports_early`) so
+    /// `tableau_initial_checks`, `schedule_checks`, `reports_early`) so
     /// pruning a trailing unreachable atom never collapses a sibling live
     /// predicate. During liveness checking and lasso evaluation, `Bits::get`
     /// reads any index `>= live_len` as `false`, which is semantically
     /// equivalent for every behavior because the pruned atoms are unreachable
     /// in every accepting run.
     fn prune_unreferenced_atoms(&mut self, ref_states: &[u32], ref_actions: &[u32]) {
-        debug_assert!(self.tableau.is_empty());
+        debug_assert!(self.check_state.is_empty());
+        debug_assert!(self.tableau_particles.is_empty());
         debug_assert!(self.next_steps.is_empty());
         debug_assert!(self.action_masks.is_none());
         debug_assert!(self.initial_checks.get().is_none());
@@ -1124,15 +1282,9 @@ impl<S> tlx_runtime::liveness::SearchAtoms<S> for InterpSearchAtoms<'_, S> {
                 .collect::<Vec<_>>();
             live.props.iter().flat_map(|(_, f)| tlx_live::tableau_initial_checks(f, &fairness)).collect()
         });
-        for node in checks {
-            for &(i, positive) in node {
-                if i == u32::MAX || live.eval_state_atom(ip, i as usize, &vs, (self.level)(s)).map_err(|e| self.base.error(e))? != positive
-                {
-                    break;
-                }
-            }
-        }
-        Ok(())
+        let cx = Ctx::state(&vs, (self.level)(s));
+        let mut memo = AtomMemo::new(live.state_atoms.len());
+        LiveSpec::eval_particles_into(checks, &mut memo, &mut |i| live.eval_state_atom_ctx(ip, i, &cx).map_err(|e| self.base.error(e)))
     }
 
     fn expanded(&self, s: &S, succ: &[S]) -> Result<(), tlx_runtime::ModelError> {
@@ -1142,270 +1294,14 @@ impl<S> tlx_runtime::liveness::SearchAtoms<S> for InterpSearchAtoms<'_, S> {
         for vt in std::iter::once(&vs).chain(vts.iter().map(|(v, _)| v)) {
             live.action_bits(ip, &vs, vt, ls).map_err(|e| self.base.error(e))?;
         }
-        for i in 0..live.state_atoms.len() {
-            live.eval_state_atom(ip, i, &vs, ls).map_err(|e| self.base.error(e))?;
-        }
+        let cx = Ctx::state(&vs, ls);
+        live.eval_expanded_state_with(|i| live.eval_state_atom_ctx(ip, i, &cx).map_err(|e| self.base.error(e)))?;
         for (vt, lt) in &vts {
-            for &i in &live.tableau {
-                live.eval_state_atom(ip, i as usize, vt, *lt).map_err(|e| self.base.error(e))?;
-            }
+            live.eval_tableau(ip, vt, *lt).map_err(|e| self.base.error(e))?;
         }
         Ok(())
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fixture(action: &str) -> (Arc<Interp>, LiveSpec) {
-        let dir = tlx_testkit::TempDir::new("live-cache");
-        let body = format!("EXTENDS Naturals\nVARIABLE x\nA == {action}\nAtom == <<A>>_x\nOther == <<x' = 2>>_x\n");
-        let path = dir.write("M.tla", &tlx_testkit::module("M", &body));
-        let mut prog = tlx_sema::Program::load(&path, &[]).unwrap();
-        let Some(RootSymbol::Def(d)) = prog.lookup_root("Atom") else { panic!("missing Atom") };
-        let DefKind::Op(expr) = &prog.defs[d.idx()].kind else { panic!("not an operator") };
-        let atom = Atom { expr: expr.clone(), env: Env::default() };
-        let ip = Interp::new(prog, Default::default()).unwrap();
-        let mut live = LiveSpec::default();
-        live.action_atoms.push(atom);
-        live.from_steps.push(FromSteps::Bounded);
-        (ip, live)
-    }
-
-    fn other(ip: &Interp) -> Expr {
-        let def = ip.prog.defs.iter().find(|d| d.name.as_ref() == "Other").unwrap();
-        let DefKind::Op(expr) = &def.kind else { panic!("not an operator") };
-        expr.clone()
-    }
-
-    fn edge(live: &LiveSpec, ip: &Arc<Interp>, s: i64, t: i64) -> Vec<u64> {
-        live.action_bits(ip, &[Value::Int(s)], &[Value::Int(t)], 1).unwrap()
-    }
-
-    #[test]
-    fn steps_same_address_replacement() {
-        let (ip, mut live) = fixture("x' = 1");
-        assert_eq!(edge(&live, &ip, 0, 1), [1]);
-        let address = &live as *const LiveSpec;
-        let mut replacement = LiveSpec::default();
-        replacement.action_atoms.push(Atom { expr: other(&ip), env: Env::default() });
-        replacement.from_steps.push(FromSteps::Bounded);
-        live = replacement;
-        assert_eq!(&live as *const LiveSpec, address);
-        assert_eq!(edge(&live, &ip, 0, 1), [0]);
-        assert_eq!(edge(&live, &ip, 0, 2), [1]);
-    }
-
-    #[test]
-    fn steps_changed_atom_count() {
-        let (ip, mut live) = fixture("x' = 1");
-        assert_eq!(edge(&live, &ip, 0, 1), [1]);
-        let atom = live.action_atoms[0].clone();
-        live.action_atoms.push(atom);
-        live.from_steps.push(FromSteps::Bounded);
-        assert_eq!(edge(&live, &ip, 0, 1), [3]);
-        live.action_atoms.truncate(1);
-        assert_eq!(edge(&live, &ip, 0, 1), [1]);
-    }
-
-    #[test]
-    fn steps_replaced_atom_same_count() {
-        let (ip, mut live) = fixture("x' = 1");
-        assert_eq!(edge(&live, &ip, 0, 1), [1]);
-        live.action_atoms[0].expr = other(&ip);
-        assert_eq!(edge(&live, &ip, 0, 1), [0]);
-        assert_eq!(edge(&live, &ip, 0, 2), [1]);
-    }
-
-    #[test]
-    fn steps_repeated_spec_hits_cache_and_clone_resets_it() {
-        let (ip, mut live) = fixture("x' = 1");
-        assert_eq!(edge(&live, &ip, 0, 1), [1]);
-        let cached = STEPS.with(|steps| match &steps.borrow().atoms[0] {
-            AngleSteps::Steps(set, _) => set.clone(),
-            _ => panic!("not enumerated"),
-        });
-        assert_eq!(edge(&live, &ip, 0, 2), [0]);
-        STEPS.with(|steps| {
-            let steps = steps.borrow();
-            let AngleSteps::Steps(set, _) = &steps.atoms[0] else { panic!("not enumerated") };
-            assert!(Arc::ptr_eq(set, &cached));
-        });
-        live = live.clone();
-        assert_eq!(edge(&live, &ip, 0, 1), [1]);
-        STEPS.with(|steps| {
-            let steps = steps.borrow();
-            let AngleSteps::Steps(set, _) = &steps.atoms[0] else { panic!("not enumerated") };
-            assert!(!Arc::ptr_eq(set, &cached));
-        });
-    }
-
-    #[test]
-    fn steps_bounded_fallback_and_policy_mutation() {
-        let (ip, mut live) = fixture(r"x' \in 1..65");
-        for s in 0..i64::from(STEPS_OVER) {
-            assert_eq!(edge(&live, &ip, s, 65), [1]);
-            assert_eq!(edge(&live, &ip, s, 66), [0]);
-        }
-        STEPS.with(|steps| {
-            let steps = steps.borrow();
-            assert_eq!(steps.over, [STEPS_OVER]);
-            assert_eq!(steps.off, [true]);
-        });
-        live.from_steps[0] = FromSteps::Covered;
-        assert_eq!(edge(&live, &ip, 7, 65), [1]);
-        STEPS.with(|steps| {
-            let steps = steps.borrow();
-            assert_eq!(steps.over, [0]);
-            assert_eq!(steps.off, [false]);
-            assert!(matches!(steps.atoms[0], AngleSteps::Steps(..)));
-        });
-    }
-
-    #[test]
-    fn steps_failed_enumeration_preserves_direct_evaluation() {
-        let (ip, live) = fixture("x' = x'");
-        assert_eq!(edge(&live, &ip, 0, 1), [1]);
-        assert_eq!(edge(&live, &ip, 0, 0), [0]);
-        assert_eq!(edge(&live, &ip, 1, 2), [1]);
-        STEPS.with(|steps| {
-            let steps = steps.borrow();
-            assert_eq!(steps.off, [true]);
-            assert!(matches!(steps.atoms[0], AngleSteps::Eval));
-        });
-    }
-
-    #[test]
-    fn steps_sequential_models_clear_failed_enumeration() {
-        let mut model = fixture("x' = x'");
-        assert_eq!(edge(&model.1, &model.0, 0, 1), [1]);
-        model = fixture("x' = 2");
-        assert_eq!(edge(&model.1, &model.0, 0, 1), [0]);
-        assert_eq!(edge(&model.1, &model.0, 0, 2), [1]);
-        STEPS.with(|steps| assert_eq!(steps.borrow().off, [false]));
-    }
-
-    #[test]
-    fn steps_state_enabled_observes_atom_mutation() {
-        let (ip, mut live) = fixture("x' = 1");
-        let enabled = Expr::new(ExprKind::Builtin { op: B::Enabled, args: vec![live.action_atoms[0].expr.clone()] }, Span::default());
-        live.state_atoms.push(StateAtom::Pred(Atom { expr: enabled, env: Env::default() }));
-        live.enabled_steps.push(Some(0));
-        assert_eq!(live.state_bits(&ip, &[Value::Int(2)], 1, &[]).unwrap(), [1]);
-        live.action_atoms[0].expr = other(&ip);
-        assert_eq!(live.state_bits(&ip, &[Value::Int(2)], 1, &[]).unwrap(), [0]);
-    }
-    #[test]
-    fn steps_changed_interpreter_invalidates_same_spec() {
-        let (ip, live) = fixture("x' = 1");
-        assert_eq!(edge(&live, &ip, 0, 1), [1]);
-        let (ip2, _) = fixture("x' = 2");
-        assert_eq!(edge(&live, &ip2, 0, 1), [0]);
-        assert_eq!(edge(&live, &ip2, 0, 2), [1]);
-    }
-
-    #[test]
-    fn steps_cache_tracks_bfs_level() {
-        let dir = tlx_testkit::TempDir::new("live-level");
-        let body = "EXTENDS Naturals, TLC\nVARIABLE x\nA == x' = TLCGet(\"level\")\nAtom == <<A>>_x\n";
-        let path = dir.write("M.tla", &tlx_testkit::module("M", body));
-        let mut prog = tlx_sema::Program::load(&path, &[]).unwrap();
-        let Some(RootSymbol::Def(d)) = prog.lookup_root("Atom") else { panic!("missing Atom") };
-        let DefKind::Op(expr) = &prog.defs[d.idx()].kind else { panic!("not an operator") };
-        let atom = Atom { expr: expr.clone(), env: Env::default() };
-        let ip = Interp::new(prog, Default::default()).unwrap();
-        let mut live = LiveSpec::default();
-        live.action_atoms.push(atom.clone());
-        live.from_steps.push(FromSteps::Bounded);
-        let enabled = Expr::new(ExprKind::Builtin { op: B::Enabled, args: vec![atom.expr] }, Span::default());
-        live.state_atoms.push(StateAtom::Pred(Atom { expr: enabled, env: Env::default() }));
-        live.enabled_steps.push(Some(0));
-
-        // Same state `x = 1`, different BFS levels: at level 1, A steps to x' = 1 (no change);
-        // at level 2, A steps to x' = 2 (changes x).
-        assert_eq!(live.action_bits(&ip, &[Value::Int(1)], &[Value::Int(2)], 1).unwrap(), [0]);
-        assert_eq!(live.state_bits(&ip, &[Value::Int(1)], 1, &[]).unwrap(), [0]);
-        assert_eq!(live.action_bits(&ip, &[Value::Int(1)], &[Value::Int(2)], 2).unwrap(), [1]);
-        assert_eq!(live.state_bits(&ip, &[Value::Int(1)], 2, &[]).unwrap(), [1]);
-    }
-
-    #[test]
-    fn prune_unreferenced_atoms_compacts_and_keeps_transitive_actions() {
-        let (ip, mut live) = fixture("x' = 1");
-        let a0 = live.action_atoms[0].clone();
-        let a1 = Atom { expr: other(&ip), env: Env::default() };
-        let a2 = a0.clone();
-        // Actions: 0 (dead), 1 (kept transitively via state 1 EnabledVia), 2 (kept via enabled_steps of state 2 + fairness).
-        live.action_atoms.push(a1);
-        live.action_atoms.push(a2);
-        live.from_steps.push(FromSteps::Covered);
-        live.from_steps.push(FromSteps::Bounded);
-
-        let dummy = Atom { expr: Expr::new(ExprKind::Bool(true), Span::default()), env: Env::default() };
-        // States: 0 (dead), 1 (live EnabledVia(1)), 2 (live Pred with enabled_steps=Some(2)).
-        live.state_atoms.push(StateAtom::Pred(dummy.clone()));
-        live.state_atoms.push(StateAtom::EnabledVia(1, dummy.clone()));
-        live.state_atoms.push(StateAtom::Pred(dummy));
-        live.enabled_steps = vec![None, None, Some(2)];
-        live.fairness.push(Fair { strong: false, enabled: 2, taken: 2 });
-
-        let prop = Ltl::And(vec![Ltl::State(1), Ltl::Or(vec![Ltl::True, Ltl::State(0), Ltl::Action(0)])]);
-        live.props.push(("P".into(), prop.clone()));
-        live.alone.push(prop);
-
-        // Prime thread-local STEPS cache before pruning so we verify generation rotation.
-        assert_eq!(edge(&live, &ip, 0, 1), [0b101]);
-        let gen_actions = live.action_atoms.generation.clone();
-        let gen_from = live.from_steps.generation.clone();
-
-        // Only state 1 and state 2 are marked directly; action 1 must survive via EnabledVia(1)
-        // and action 2 via enabled_steps[2] == Some(2).
-        live.prune_unreferenced_atoms(&[1, 2], &[]);
-
-        assert!(!Arc::ptr_eq(&gen_actions, &live.action_atoms.generation));
-        assert!(!Arc::ptr_eq(&gen_from, &live.from_steps.generation));
-        assert_eq!(live.state_atoms.len(), 2);
-        assert_eq!(live.action_atoms.len(), 2);
-        assert_eq!(&*live.from_steps, &[FromSteps::Covered, FromSteps::Bounded]);
-        assert!(matches!(live.state_atoms[0], StateAtom::EnabledVia(0, _)));
-        assert_eq!(live.enabled_steps, vec![None, Some(1)]);
-        assert_eq!((live.fairness[0].enabled, live.fairness[0].taken), (1, 1));
-        // Live atoms compact to 0..2; pruned state/action 0 move to tail index 2
-        // without altering formula structure.
-        let expected_ltl = Ltl::And(vec![Ltl::State(0), Ltl::Or(vec![Ltl::True, Ltl::State(2), Ltl::Action(2)])]);
-        assert_eq!(live.props[0].1, expected_ltl);
-        assert_eq!(live.alone[0], expected_ltl);
-        // After compaction: action 0 is `Other` (`x' = 2`), action 1 is `Atom` (`x' = 1`).
-        assert_eq!(edge(&live, &ip, 0, 1), [0b10]);
-        assert_eq!(edge(&live, &ip, 0, 2), [0b01]);
-    }
-
-    #[test]
-    fn action_equiv_builds_single_action_atom_and_const_eval_error_marks_eval() {
-        let dir = tlx_testkit::TempDir::new("live-equiv-unit");
-        let body = "EXTENDS Integers\n\
-            VARIABLE x\n\
-            Init == x \\in {}\n\
-            Next == UNCHANGED x\n\
-            PropOk == []<>(LET d == 0 IN ((CASE FALSE -> FALSE) <=> (x' = x)))\n\
-            PropErr == (1 \\div 0 = 0) ~> (x = 0)\n";
-        let path = dir.write("M.tla", &tlx_testkit::module("M", body));
-        let cfg_ok = tlx_front::cfg::parse_cfg("INIT Init\nNEXT Next\nPROPERTY PropOk\n").unwrap();
-        let prog_ok = tlx_sema::Program::load(&path, &[]).unwrap();
-        let ip_ok = Interp::new(prog_ok, cfg_ok).unwrap();
-        let model_ok = crate::model::InterpModel::new(ip_ok).unwrap();
-        assert_eq!(model_ok.live.state_atoms.len(), 0);
-        assert_eq!(model_ok.live.action_atoms.len(), 1);
-
-        let cfg_err = tlx_front::cfg::parse_cfg("INIT Init\nNEXT Next\nPROPERTY PropErr\n").unwrap();
-        let prog_err = tlx_sema::Program::load(&path, &[]).unwrap();
-        let ip_err = Interp::new(prog_err, cfg_err).unwrap();
-        let err = match crate::model::InterpModel::new(ip_err) {
-            Ok(_) => panic!("expected startup division-by-zero error"),
-            Err(err) => err,
-        };
-        assert_eq!(err.config, Some(ConfigErrorKind::Eval));
-        assert_eq!(err.kind, tlx_runtime::ErrorKind::DivisionByZero);
-    }
-}
+mod tests;

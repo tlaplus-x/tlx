@@ -18,7 +18,7 @@ use crate::report::{
     EXIT_EVAL_ERROR, EXIT_GENERAL_ERROR, EXIT_LIVENESS_EVAL,
 };
 use crate::tier::Tier;
-use crate::{autosym, coverage, live, load, out, process, recovery, settings, simulation, stats, symcheck};
+use crate::{autosym, coverage, load, out, process, recovery, settings, simulation, stats, symcheck};
 use crate::{parse_only, print_finished, print_mode, PROGRESS_EVERY, PROGRESS_EVERY_SHORT};
 
 pub(crate) fn check(started: Instant) -> ExitCode {
@@ -147,9 +147,6 @@ fn prepare(started: Instant) -> Result<Prepared, ExitCode> {
     }
     if !a.checksymmetry && a.simulate.is_none() && a.dump.is_none() && (!a.optimize || a.tlc) {
         a.checkpointer = checkpointer(a.checkpoint.is_some(), ck_interval, ck_env, identity, recovery.is_some());
-    }
-    if !a.checksymmetry {
-        model.live.tableau = live::tableau_atoms(&model);
     }
     model.ip.set_run_config(if a.checksymmetry { 1 } else { a.workers }, check_deadlock);
     if let (Some(traces), Some(seed)) = (a.simulate, seed) {

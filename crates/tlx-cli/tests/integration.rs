@@ -165,6 +165,7 @@ fn all_test_files_registered() {
         "sim_liveness",
         "subset_bound_stream",
         "symcheck",
+        "tableau_short_circuit",
         "temporal_probes",
         "temporal_symmetry",
         "threshold_counter_projection",

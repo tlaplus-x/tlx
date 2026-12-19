@@ -288,12 +288,6 @@ fn render<S>(l: &tlx_runtime::liveness::Lasso<S>, view: &TraceView<S>) -> (Strin
     (text, crate::dump_trace::Lasso { states, back_to: l.cycle + 1, back })
 }
 
-/// The state atoms of the tableaux TLC builds for the temporal properties
-/// of `base` (`LiveSpec::tableau`).
-pub fn tableau_atoms(base: &InterpModel) -> Vec<u32> {
-    base.liveness_input().tableau_atoms()
-}
-
 /// Whether TLC may report a violation of a temporal property of `base`
 /// during its search, before the end (see `find_error`).
 pub fn reports_early(base: &InterpModel) -> bool {

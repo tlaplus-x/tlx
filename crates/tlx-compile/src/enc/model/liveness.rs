@@ -20,7 +20,7 @@ impl EncModel {
         }
         let live = &self.base.live;
         let decoded = OnceCell::new();
-        live_bits(live.state_atoms.len(), |k| match &live.state_atoms[k] {
+        live.eval_state_bits_with(|k| match &live.state_atoms[k] {
             StateAtom::EnabledVia(t, _) => Ok(out.iter().any(|b| b[*t as usize / 64] >> (t % 64) & 1 == 1)),
             StateAtom::Pred(_) => self.live_state_atom(s, k, &decoded),
         })
@@ -42,34 +42,32 @@ impl EncModel {
         Ok(holds)
     }
 
-    /// The atoms of the tableaux on `s` (see `AtomBits::tableau`).
-    /// The bits of the tableau state atoms on `s` (`AtomBits::tableau_bits`;
-    /// the others 0, `EnabledVia` atoms false).
-    fn live_tableau_bits(&self, s: &EState) -> Result<Vec<u64>, ModelError> {
+    /// State atom `k` for tableau consistency on `s`: compiled predicate when
+    /// available, direct interpreter evaluation for `EnabledVia`.
+    fn live_tableau_atom(&self, s: &EState, k: usize, decoded: &OnceCell<Arc<[Value]>>) -> Result<bool, ModelError> {
         let live = &self.base.live;
-        let decoded = OnceCell::new();
-        let mut out = vec![0u64; live.state_atoms.len().div_ceil(64)];
-        for &k in &live.tableau {
-            if matches!(live.state_atoms[k as usize], StateAtom::Pred(_)) && self.live_state_atom(s, k as usize, &decoded)? {
-                out[k as usize / 64] |= 1 << (k % 64);
+        match &live.state_atoms[k] {
+            StateAtom::Pred(_) => self.live_state_atom(s, k, decoded),
+            StateAtom::EnabledVia(..) => {
+                let v = decoded.get_or_init(|| self.values(s));
+                live.eval_state_atom(&self.base.ip, k, v, s.level).map_err(|e| self.base.error(e))
             }
         }
-        Ok(out)
     }
 
-    fn live_tableau(&self, s: &EState) -> Result<(), ModelError> {
-        let live = &self.base.live;
+    /// The bits of the tableau state atoms reached on `s` via per-particle
+    /// short-circuiting (`AtomBits::tableau_bits`; unreached and non-tableau
+    /// atoms remain 0).
+    fn live_tableau_bits(&self, s: &EState) -> Result<Vec<u64>, ModelError> {
         let decoded = OnceCell::new();
-        for &k in &live.tableau {
-            match &live.state_atoms[k as usize] {
-                StateAtom::Pred(_) => self.live_state_atom(s, k as usize, &decoded).map(drop)?,
-                StateAtom::EnabledVia(..) => {
-                    let v = decoded.get_or_init(|| self.values(s));
-                    live.eval_state_atom(&self.base.ip, k as usize, v, s.level).map_err(|e| self.base.error(e))?;
-                }
-            }
-        }
-        Ok(())
+        self.base.live.eval_tableau_bits_with(|k| self.live_tableau_atom(s, k, &decoded))
+    }
+
+    /// Evaluate the tableaux' ordered per-particle checks on `s`
+    /// (`AtomBits::tableau`).
+    fn live_tableau(&self, s: &EState) -> Result<(), ModelError> {
+        let decoded = OnceCell::new();
+        self.base.live.eval_tableau_with(|k| self.live_tableau_atom(s, k, &decoded))
     }
 
     /// The action-atom bits of the step `s -> t` for liveness checking;
