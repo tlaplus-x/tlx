@@ -142,6 +142,7 @@ fn all_test_files_registered() {
         "liveness_const_operand",
         "max_set_size",
         "maxmem",
+        "next_fn_fingerprint_exit",
         "optimization",
         "optimization_composition",
         "optimization_confluence",

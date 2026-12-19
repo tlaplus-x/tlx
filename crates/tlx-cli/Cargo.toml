@@ -67,6 +67,10 @@ path = "tests/tableau_short_circuit.rs"
 name = "angle_action_order"
 path = "tests/angle_action_order.rs"
 
+[[test]]
+name = "next_fn_fingerprint_exit"
+path = "tests/next_fn_fingerprint_exit.rs"
+
 [dependencies]
 tlx-base.workspace = true
 tlx-front.workspace = true

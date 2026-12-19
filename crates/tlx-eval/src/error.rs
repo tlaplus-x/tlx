@@ -51,6 +51,10 @@ pub struct EvalErrorData {
     pub kind: ErrorKind,
     /// Startup / configuration error category, when known.
     pub config: Option<ConfigErrorKind>,
+    /// Whether the failure occurred while materializing a plain-domain
+    /// function for state fingerprinting (TLC's `FcnLambdaValue.toFcnRcd()`
+    /// wrapping the body error in `FingerprintException`).
+    pub in_fingerprint: bool,
     abort: SpeculativeAbort,
 }
 
@@ -71,7 +75,7 @@ impl std::ops::DerefMut for EvalError {
 impl EvalError {
     #[cold]
     fn make(message: String, span: Option<Span>, kind: ErrorKind) -> EvalError {
-        EvalError(Box::new(EvalErrorData { message, span, kind, config: None, abort: SpeculativeAbort::None }))
+        EvalError(Box::new(EvalErrorData { message, span, kind, config: None, in_fingerprint: false, abort: SpeculativeAbort::None }))
     }
 
     pub fn new(message: impl Into<String>) -> EvalError {
@@ -93,6 +97,7 @@ impl EvalError {
             span: None,
             kind: ErrorKind::General,
             config: Some(config),
+            in_fingerprint: false,
             abort: SpeculativeAbort::None,
         }))
     }
@@ -107,6 +112,7 @@ impl EvalError {
             span: None,
             kind: ErrorKind::General,
             config: None,
+            in_fingerprint: false,
             abort: SpeculativeAbort::FuelExhausted,
         }))
     }
@@ -120,6 +126,7 @@ impl EvalError {
             span: None,
             kind: ErrorKind::General,
             config: None,
+            in_fingerprint: false,
             abort: SpeculativeAbort::SplitSideEffect,
         }))
     }
@@ -181,6 +188,14 @@ impl EvalError {
         }
         self
     }
+
+    /// Record that this failure came from materializing a plain-domain
+    /// function for state fingerprinting (TLC's `FingerprintException`).
+    #[cold]
+    pub fn in_fingerprint(mut self) -> EvalError {
+        self.0.in_fingerprint = true;
+        self
+    }
 }
 
 impl From<ValueError> for EvalError {
@@ -197,7 +212,13 @@ impl From<ValueError> for EvalError {
             ValueErrorKind::NullPowerNull => ErrorKind::NullPowerNull,
             ValueErrorKind::ApplyEmptySeq => ErrorKind::ApplyEmptySeq,
         };
-        EvalError::of_kind(kind, e.into_message())
+        let in_fingerprint = e.in_fingerprint;
+        let err = EvalError::of_kind(kind, e.into_message());
+        if in_fingerprint {
+            err.in_fingerprint()
+        } else {
+            err
+        }
     }
 }
 
@@ -214,7 +235,13 @@ impl From<EvalError> for ValueError {
             ErrorKind::ApplyEmptySeq => ValueErrorKind::ApplyEmptySeq,
             _ => ValueErrorKind::General,
         };
-        ValueError::of_kind(kind, e.into_message())
+        let in_fingerprint = e.in_fingerprint;
+        let v = ValueError::of_kind(kind, e.into_message());
+        if in_fingerprint {
+            v.in_fingerprint()
+        } else {
+            v
+        }
     }
 }
 

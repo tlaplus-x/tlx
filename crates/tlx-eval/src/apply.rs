@@ -11,7 +11,7 @@
 
 use tlx_value::{ops, Sym, Value};
 
-use crate::error::EResult;
+use crate::error::{EResult, EvalError};
 use crate::eval::Ctx;
 
 /// A value read where it is stored (a state, an environment, a constant)
@@ -66,7 +66,7 @@ pub(crate) fn force_kept(v: Value) -> EResult<Value> {
             let mut pairs = Vec::new();
             let domain = f.domain()?;
             for k in ops::enumerate_normalized(&domain)? {
-                let x = f.apply(&k)?;
+                let x = f.apply(&k).map_err(|e| EvalError::from(e).in_fingerprint())?;
                 pairs.push((k, force_kept(x)?));
             }
             Ok(Value::fcn_over(&domain, pairs)?)
