@@ -406,13 +406,6 @@ impl<'a, M: Model> Concrete<'a, M> {
         self.nodes.get(fp).is_some_and(|id| id & FOUND != 0)
     }
 
-    /// The number of distinct fingerprints among `fps` the search has not
-    /// found.
-    pub(super) fn count_new(&self, fps: impl Iterator<Item = u64>) -> u64 {
-        let mut fresh = tlx_base::hash::IdMap::<()>::default();
-        fps.filter(|&fp| !self.is_found(fp) && fresh.insert(fp, ()).is_none()).count() as u64
-    }
-
     /// Whether the search finds fingerprint `fp` for the first time.
     pub(super) fn find(&mut self, fp: u64) -> bool {
         let id = self.entry(fp);

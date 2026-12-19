@@ -8,7 +8,6 @@ use std::sync::Mutex;
 use tlx_base::hash::IdMap;
 
 use super::concrete::{at_point, violation, Concrete, GcHook, NO_STATE};
-use super::expand::{concrete_bits, ConcreteSuccessors};
 use super::{LiveInput, LiveResult};
 use crate::live::LiveStats;
 use crate::{AtomBits, ErrorContext, ExpandedBatch, Model, ModelError, Options, Outcome, Report, SearchObserver};
@@ -29,21 +28,20 @@ pub trait SearchAtoms<S>: Sync {
 
 /// An observer of a search of `m` (`crate::SearchObserver`) that evaluates
 /// the liveness predicates as TLC does during its search (`atoms`): on each
-/// new initial state the tableau predicates; after expanding a state (also
-/// when its successors failed to compute), the steps to its successors in
-/// the model and the stuttering step, every state predicate on the state and
-/// the tableau predicates on its successors. An error stops the search there
-/// (context `Liveness`). Used to find where TLC reports an error of these
-/// predicates: tlx evaluates them only after the search.
+/// new initial state the tableau predicates; after expanding a state whose
+/// successors generated and passed per-successor checks without error,
+/// violation, or deadlock, the steps to its successors in the model and the
+/// stuttering step, every state predicate on the state and the tableau
+/// predicates on its successors. An error stops the search there (context
+/// `Liveness`). Used to find where TLC reports an error of these predicates:
+/// tlx evaluates them only after the search.
 ///
 /// With `early`, TLC's products are also built during the search (in its
 /// order: one worker), to find where TLC reports a violation it detects
 /// during the search (`tlx_live::ConcreteChecker::fired`); that stops the
 /// search too.
 struct LiveErrors<'a, M: Model> {
-    m: &'a M,
     atoms: &'a dyn SearchAtoms<M::State>,
-    check_deadlock: bool,
     early: Option<Mutex<Early<'a, M>>>,
 }
 
@@ -103,39 +101,9 @@ impl<M: Model> Early<'_, M> {
         self.cx.init_event_with(&mut self.checker, node, conc, &b, &mut hook);
     }
 
-    /// The search expanded `s` with the transitions already generated in `all`:
-    /// whether that completes a violation.
-    fn next_all(&mut self, s: &M::State, all: &[(M::State, u32)]) -> bool {
-        if self.off {
-            return false;
-        }
-        let (m, bits) = (self.cx.m, self.cx.bits);
-        let Some(conc) = self.pending.remove(&m.fingerprint(s)) else {
-            self.off = true;
-            return false;
-        };
-        let mut out = Vec::with_capacity(all.len());
-        for (t, a) in all {
-            let Ok(ok) = crate::admits(m, s, t) else {
-                self.off = true;
-                return false;
-            };
-            out.push((t.clone(), *a, m.fingerprint(t), ok));
-        }
-        let Ok(e) = concrete_bits(m, bits, s, ConcreteSuccessors { all: out }) else {
-            self.off = true;
-            return false;
-        };
-        let pending = &mut self.pending;
-        self.cx.next_event(&mut self.checker, conc, e, None, &mut |id, _, fp| {
-            pending.insert(fp, id);
-        });
-        self.fired = self.checker.fired();
-        self.fired.is_some()
-    }
-
-    /// GC-backed `next` reusing the worker's filtered successor batch `batch`
-    /// and routing atom retries and on-demand expansion through `park`.
+    /// Expand `s` into `self.checker` reusing the worker's filtered successor
+    /// batch `batch` and routing atom retries and on-demand expansion through
+    /// `park`.
     fn next_batch(&mut self, s: &M::State, batch: &ExpandedBatch<'_, M::State>, park: &mut dyn FnMut(&[&M::State], bool) -> bool) -> bool {
         if self.off {
             return false;
@@ -146,7 +114,9 @@ impl<M: Model> Early<'_, M> {
             return false;
         };
         let mut hook = GcHook::Park(park);
-        let Ok(e) = self.cx.concrete_bits_with(s, batch.admitted.to_vec(), batch.rejected_staged, Vec::new(), &[], &mut hook) else {
+        let Ok(e) =
+            self.cx.concrete_bits_with(s, batch.admitted.to_vec(), batch.rejected_staged, batch.rejected_states.to_vec(), &[], &mut hook)
+        else {
             self.off = true;
             return false;
         };
@@ -162,13 +132,6 @@ impl<M: Model> Early<'_, M> {
 impl<M: Model> LiveErrors<'_, M> {
     /// The products of `early` after the search expanded `s`: the error
     /// stopping the search if that completes a violation.
-    fn check_early(&self, s: &M::State, all: &[(M::State, u32)]) -> Result<(), ModelError> {
-        match &self.early {
-            Some(e) if e.lock().unwrap().next_all(s, all) => Err(ModelError::new(FIRED).within(ErrorContext::Liveness)),
-            _ => Ok(()),
-        }
-    }
-
     fn check_early_gc(
         &self,
         s: &M::State,
@@ -225,33 +188,6 @@ impl<M: Model> SearchObserver<M::State> for LiveErrors<'_, M> {
         Ok(())
     }
 
-    fn on_expanded(&self, s: &M::State, all: &[(M::State, u32)], complete: bool) -> Result<(), ModelError> {
-        // (An error counts as a step out of the model: the search reports
-        // an error of the constraints itself, processing the successors.)
-        let in_model = |t: &M::State| crate::admits(self.m, s, t).unwrap_or(false);
-        let succ: Vec<M::State> = all.iter().filter(|(t, _)| in_model(t)).map(|(t, _)| t.clone()).collect();
-        let deadlock = complete && all.is_empty() && self.check_deadlock;
-        let check = || {
-            let live = if deadlock { Ok(()) } else { self.atoms.expanded(s, &succ).map_err(|e| e.within(ErrorContext::Liveness)) };
-            if live.is_ok() && complete && !deadlock {
-                self.check_early(s, all)
-            } else {
-                live
-            }
-        };
-        // TLC evaluates these predicates once the successors are queued; the
-        // search queues them after this check (`buffers`): its statistics
-        // with the successors (one worker, products in TLC's order).
-        match self.early.as_ref().and_then(|e| crate::live::current().map(|p| (e, p))) {
-            Some((e, p)) => {
-                let new = e.lock().unwrap().cx.count_new(succ.iter().map(|t| self.m.fingerprint(t)));
-                let p = LiveStats { generated: p.generated + all.len() as u64, distinct: p.distinct + new, queue: p.queue + new, ..p };
-                at_point(p, check)
-            }
-            None => check(),
-        }
-    }
-
     fn on_expanded_gc(
         &self,
         s: &M::State,
@@ -259,25 +195,24 @@ impl<M: Model> SearchObserver<M::State> for LiveErrors<'_, M> {
         park: &mut dyn FnMut(&[&M::State], bool) -> bool,
     ) -> Result<(), ModelError> {
         let succ: Vec<M::State> = batch.admitted.iter().map(|(t, ..)| t.clone()).collect();
-        let deadlock = batch.complete && batch.total_generated == 0 && self.check_deadlock;
         let mut check = || {
-            let live = if deadlock { Ok(()) } else { self.atoms.expanded(s, &succ).map_err(|e| e.within(ErrorContext::Liveness)) };
-            if live.is_ok() && batch.complete && !deadlock {
+            let live = self.atoms.expanded(s, &succ).map_err(|e| e.within(ErrorContext::Liveness));
+            if live.is_ok() {
                 self.check_early_gc(s, batch, park)
             } else {
                 live
             }
         };
-        match self.early.as_ref().and_then(|e| crate::live::current().map(|p| (e, p))) {
-            Some((_, p)) => {
+        if batch.deferred_queued > 0 {
+            if let Some(p) = crate::live::current() {
                 // `generated`, `distinct`, and `diameter` are already published
                 // as each successor is checked in generation order; add any
                 // multi-worker deferred queue pushes to `queue`.
                 let p = LiveStats { queue: p.queue + batch.deferred_queued, ..p };
-                at_point(p, check)
+                return at_point(p, check);
             }
-            None => check(),
         }
+        check()
     }
 }
 
@@ -334,7 +269,7 @@ pub fn find_error<'a, M: Model>(
         Mutex::new(Early { cx: Concrete::new(m, bits), checker, pending: IdMap::default(), off: false, fired: None })
     });
     let workers = if early.is_some() { 1 } else { opts.workers };
-    let lm = LiveErrors { m, atoms, check_deadlock: opts.check_deadlock, early };
+    let lm = LiveErrors { atoms, early };
     let is_live_error = |r: &Report<M::State>| matches!(&r.outcome, Outcome::Error(e) if matches!(e.context, ErrorContext::Liveness));
     before_search();
     // (TLC's products depend on the order of its search: one worker.)

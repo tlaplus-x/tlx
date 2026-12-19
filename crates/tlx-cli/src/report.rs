@@ -139,11 +139,12 @@ pub(crate) fn finish_with_traces<T: Tier>(m: &T, mut r: Report<T::State>, mut sa
             (Outcome::Ok, Some((live::Liveness::Violated(..), _))) => early && !periodic,
             (Outcome::Ok | Outcome::FpSetFull { .. } | Outcome::Io(_), _) => false,
             (Outcome::Error(e), _) if e.is_store_full() => false,
-            // A violation: the search found none of these errors where TLC
-            // evaluates the predicates before it, if the initial
-            // states were expanded (a state at depth 3 was found). (After an
-            // evaluation error in the next-state relation TLC still checks
-            // the state, and an error there decides its exit status.)
+            // A safety violation: the search found none of these errors where
+            // TLC evaluates the predicates before it, if the initial states
+            // were expanded (a state at depth 3 was found). On any single
+            // state, Next and per-successor checks precede liveness evaluation,
+            // so Outcome::Error(_) still re-searches only to catch a liveness
+            // error on an earlier BFS state whose Next succeeded.
             (Outcome::InvariantViolated(_) | Outcome::ActionPropertyViolated(_) | Outcome::Deadlock, _)
                 if !early && r.live_atoms_ok && r.stats.depth >= 3 =>
             {

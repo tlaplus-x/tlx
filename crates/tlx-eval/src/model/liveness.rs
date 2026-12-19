@@ -1041,6 +1041,31 @@ impl super::InterpModel {
     }
 }
 
+impl LiveSpec {
+    /// All liveness state and action atoms with their captured environments.
+    pub fn atoms(&self) -> impl Iterator<Item = (&Expr, &Env)> {
+        let state = self.state_atoms.iter().map(|a| match a {
+            StateAtom::Pred(a) | StateAtom::EnabledVia(_, a) => (&a.expr, &a.env),
+        });
+        state.chain(self.action_atoms.iter().map(|a| (&a.expr, &a.env)))
+    }
+}
+
+impl super::InterpModel {
+    /// Whether any liveness state or action atom may evaluate an effectful
+    /// builtin (`TLCGet`/`TLCSet`, `Print`/`PrintT`, IO, random, `Trace`).
+    pub fn live_atoms_have_effects(&self) -> bool {
+        let cap = self.live.state_atoms.len() + self.live.action_atoms.len();
+        let mut roots = Vec::with_capacity(cap);
+        let mut envs: Vec<&Env> = Vec::with_capacity(cap);
+        for (expr, env) in self.live.atoms() {
+            roots.push(expr.clone());
+            envs.push(env);
+        }
+        super::spec::reaches_builtin(&self.ip, roots, &envs, |op| self.ip.is_effectful_builtin(op))
+    }
+}
+
 /// The interpreter's atoms on its own states.
 impl AtomBits<super::State> for super::InterpModel {
     fn live_input(&self) -> Option<tlx_runtime::liveness::LiveInput<'_>> {
@@ -1067,6 +1092,9 @@ impl AtomBits<super::State> for super::InterpModel {
     }
     fn has_action_atoms(&self) -> bool {
         !self.live.action_atoms.is_empty()
+    }
+    fn has_effects(&self) -> bool {
+        self.live_atoms_have_effects()
     }
 }
 

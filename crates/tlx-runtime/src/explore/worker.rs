@@ -77,34 +77,58 @@ pub(super) struct WorkerState<'s, 'm, M: Model> {
     /// Whether this worker's frontier/order containers are currently deposited
     /// in `shared.gc_roots[self.me]`.
     roots_deposited: bool,
-    /// Pending buffered observer states in `observed_successors` (kept on
-    /// `WorkerState` so mid-action GC can mark them).
+    /// Pending buffered observer states in `observed_successors` when
+    /// `!SearchObserver::filters_rejected` (kept on `WorkerState` so mid-action
+    /// GC can mark them).
     obs_pending: Vec<(M::State, u32)>,
     /// Admitted buffered observer states when `SearchObserver::filters_rejected`
-    /// is enabled under value-store GC.
+    /// is enabled.
     obs_admitted: Vec<(M::State, u32, u64)>,
+    /// Rejected buffered observer states retained when
+    /// `SearchObserver::wants_rejected_staged` is true and `stage_rejected`
+    /// returns `None` (kept on `WorkerState` for GC rooting).
+    obs_rejected: Vec<M::State>,
     /// The allocator purge epochs this worker observed (see `crate::mem`).
     purge: WorkerPurge,
     /// Cached `Model::can_pipeline_successors` for this run.
     can_pipeline: bool,
+    /// Whether primary-search liveness edge recording (`edges.successor` and
+    /// `edges.found`) must be deferred until the entire source expansion passes
+    /// generation and per-successor safety checks. Pure liveness atoms keep
+    /// streaming even when expansion steps themselves have effects.
+    defer_edges: bool,
+    /// Deferred entries for `edges.successor` / `edges.found` when
+    /// `defer_edges` is true (state-bearing entries rooted in `deposit_roots`
+    /// across `StoreGc`; rejected candidates under `StoreGc` are staged
+    /// store-free or dropped immediately).
+    edge_pending: Vec<PendingEdge<M::State>>,
     /// Failing states already counted in `Model::extra_generated()` whose
     /// `ModelError` was preempted by an earlier buffered failure in `PipeRing`.
     discarded_extra: u64,
 }
 
-/// Deferred queue push/offer for multi-worker filtered observed searches so
-/// other workers cannot steal admitted states before `on_expanded_gc` runs.
+/// One deferred primary-search liveness edge queued until the entire source
+/// expansion completes generation and safety checks.
+enum PendingEdge<S> {
+    State { state: S, fp: u64, action: u32, in_model: bool, is_new_in_model: bool },
+    RejectedStaged { tok: Box<dyn std::any::Any + Send + Sync>, fp: u64, action: u32 },
+}
+
+/// Deferred queue push/offer for multi-worker buffering observed searches so
+/// other workers cannot steal admitted states before `on_expanded` /
+/// `on_expanded_gc` runs.
 enum DeferredEnqueue {
     None,
-    Push { log: LogRef, depth: u32, action: u32 },
+    Push { log: LogRef, depth: u32, action: u32, fp: u64 },
     Offer { fp: u64, action: u32, idx: u64 },
 }
 
-/// Per-expansion state for `observed_successors_filtered` passed into
+/// Per-expansion state for buffering observed searches passed into
 /// `add_successor` so both admitted and rejected candidates share one
-/// generation-ordered stats/check path while rejected handles drop immediately.
-struct FilteredObs<'a, S> {
+/// generation-ordered stats/check path before `on_expanded` / `on_expanded_gc`.
+struct BufferedObs<'a, S> {
     o: &'a dyn super::SearchObserver<S>,
+    filters_rejected: bool,
     wants_staged: bool,
     rejected_staged: Vec<Box<dyn std::any::Any + Send + Sync>>,
     deferred: Vec<DeferredEnqueue>,
@@ -144,6 +168,8 @@ impl<'s, 'm, M: Model> WorkerState<'s, 'm, M> {
         local: Local<'s, 'm, M::State>,
         shard: Shard<'m, M::State>,
     ) -> WorkerState<'s, 'm, M> {
+        let can_pipeline = shared.model.can_pipeline_successors();
+        let defer_edges = shard.edges.is_some() && shared.model.caps().live_atoms.is_some_and(|a| a.has_effects());
         WorkerState {
             shared,
             me,
@@ -166,8 +192,11 @@ impl<'s, 'm, M: Model> WorkerState<'s, 'm, M> {
             roots_deposited: false,
             obs_pending: Vec::new(),
             obs_admitted: Vec::new(),
+            obs_rejected: Vec::new(),
             purge: WorkerPurge::new(&shared.budget),
-            can_pipeline: shared.model.can_pipeline_successors(),
+            can_pipeline,
+            defer_edges,
+            edge_pending: Vec::new(),
             discarded_extra: 0,
         }
     }
@@ -200,6 +229,14 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         }
         for (s, ..) in &self.obs_admitted {
             roots.in_flight.push(s.clone());
+        }
+        for s in &self.obs_rejected {
+            roots.in_flight.push(s.clone());
+        }
+        for p in &self.edge_pending {
+            if let PendingEdge::State { state, .. } = p {
+                roots.in_flight.push(state.clone());
+            }
         }
         roots.extra_handles.clear();
         gc.take_thread_roots(&mut roots.extra_handles);
@@ -458,6 +495,9 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         if let Some(e) = &mut self.shard.edges {
             e.begin();
         }
+        if self.defer_edges {
+            self.edge_pending.clear();
+        }
         let res = if OBS {
             self.observed_successors::<STATS, ORDERED, COV>(task, &mut count, &mut failure)
         } else if self.shared.store_gc.is_some() {
@@ -468,18 +508,27 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             model.successors(&task.state, &mut |t, a| self.successor::<STATS, ORDERED, COV, false>(task, t, a, &mut count, &mut failure, 0))
         };
         if let Some(f) = failure {
+            self.edge_pending.clear();
             return Err(f);
         }
-        res.map_err(|e| (Outcome::Error(e.in_next_state()), task.log))?;
+        if let Err(e) = res {
+            self.edge_pending.clear();
+            return Err((Outcome::Error(e.in_next_state()), task.log));
+        }
         // (The observer stopped the search in the middle of the successors:
         // the state's liveness edges are not complete.)
         if OBS && self.shared.halted.load(Ordering::Relaxed) {
+            self.edge_pending.clear();
             return Ok(());
         }
         // Deadlock: no successor at all was generated (TLC counts stuttering,
         // already-seen and constraint-violating successors).
         if count == 0 && self.shared.opts.check_deadlock {
+            self.edge_pending.clear();
             return Err((Outcome::Deadlock, task.log));
+        }
+        if self.defer_edges {
+            self.drain_deferred_edges(task)?;
         }
         if let Some(edges) = &mut self.shard.edges {
             let fp = model.fingerprint(&task.state);
@@ -779,7 +828,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         count: &mut u64,
         failure: &mut Option<Failure>,
         from: u64,
-        filter: Option<&mut FilteredObs<'m, M::State>>,
+        filter: Option<&mut BufferedObs<'m, M::State>>,
     ) -> bool {
         if OBS {
             if let Some(o) = self.shared.observer {
@@ -811,10 +860,15 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         }
     }
 
-    /// The successors of `task` generated and processed (`successor`) in an
-    /// observed search: as they are generated, or, for an observer that
-    /// buffers them, after `on_expanded` saw them all. The error of the
-    /// observer, else of the generation.
+    /// Generate and process the successors of `task` in an observed search.
+    ///
+    /// Both streaming and buffering observers run per-successor checks
+    /// (constraints, invariants, action properties) in exact generation order
+    /// first. For buffering observers, `on_expanded` / `on_expanded_gc` runs
+    /// only when successor generation and per-successor checks complete without
+    /// error, violation, deadlock, or search halt (matching TLC `Worker.run` +
+    /// `AbstractChecker.setErrState`), and before publishing multi-worker
+    /// deferred queue entries so peers cannot steal admitted states early.
     #[inline(never)]
     fn observed_successors<const STATS: bool, const ORDERED: bool, const COV: bool>(
         &mut self,
@@ -846,18 +900,25 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             return model
                 .successors(&task.state, &mut |t, a| self.successor::<STATS, ORDERED, COV, true>(task, t, a, count, failure, from));
         }
-        if let Some(gc) = self.shared.store_gc {
-            if o.filters_rejected() {
-                return self.observed_successors_filtered::<STATS, ORDERED, COV>(task, count, failure, from, o, gc);
-            }
-        }
         self.obs_pending.clear();
+        self.obs_admitted.clear();
+        self.obs_rejected.clear();
+        let filters_rejected = o.filters_rejected();
+        let mut buf = BufferedObs {
+            o,
+            filters_rejected,
+            wants_staged: filters_rejected && o.wants_rejected_staged(),
+            rejected_staged: Vec::new(),
+            deferred: Vec::new(),
+            deferred_queued: 0,
+            defer_enqueue: self.shared.slots.len() > 1,
+        };
         let res = if let Some(gc) = self.shared.store_gc {
             model
                 .successors_gc(&task.state, &mut |ev| match ev {
                     crate::model::GcEvent::Emit(t, act) => {
-                        self.obs_pending.push((t, act));
-                        true
+                        let fp = model.fingerprint(&t);
+                        self.successor_checked::<STATS, ORDERED, COV, true>(task, t, act, fp, count, failure, from, Some(&mut buf))
                     }
                     crate::model::GcEvent::Collect { force_drop_archive } => {
                         self.park_for_store_gc(&[&task.state], force_drop_archive);
@@ -870,117 +931,101 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
                     }
                 })
         } else {
-            model.successors(&task.state, &mut |t, a| {
-                self.obs_pending.push((t, a));
-                true
+            model.successors(&task.state, &mut |t, act| {
+                let fp = model.fingerprint(&t);
+                self.successor_checked::<STATS, ORDERED, COV, true>(task, t, act, fp, count, failure, from, Some(&mut buf))
             })
         };
-        let observed = o.on_expanded(&task.state, &self.obs_pending, res.is_ok());
-        // Reverse so `pop()` visits in original order while keeping remaining
-        // states rooted in `self.obs_pending` if `successor` parks for GC.
-        self.obs_pending.reverse();
-        while let Some((t, a)) = self.obs_pending.pop() {
-            if !self.successor::<STATS, ORDERED, COV, true>(task, t, a, count, failure, from) {
-                self.obs_pending.clear();
-                break;
-            }
-        }
-        observed.and(res)
-    }
-
-    /// Buffering observed expansion under value-store GC for observers that
-    /// filter rejected candidates (`LiveErrors`): processes every admitted and
-    /// rejected candidate through `successor_checked` in exact generation order
-    /// (publishing per-successor `generated`/`distinct`/`queue` statistics and
-    /// preserving invariant/register side effects), drops rejected handles
-    /// immediately (staging store-free snapshots only when action atoms exist),
-    /// and invokes `on_expanded_gc` before publishing any multi-worker deferred
-    /// queue entries.
-    #[inline(never)]
-    fn observed_successors_filtered<const STATS: bool, const ORDERED: bool, const COV: bool>(
-        &mut self,
-        task: &Task<M::State>,
-        count: &mut u64,
-        failure: &mut Option<Failure>,
-        from: u64,
-        o: &'m dyn super::SearchObserver<M::State>,
-        gc: &'m dyn crate::model::StoreGc<M::State>,
-    ) -> Result<(), ModelError> {
-        let model = self.shared.model;
-        self.obs_admitted.clear();
-        let mut filter = FilteredObs {
-            o,
-            wants_staged: o.wants_rejected_staged(),
-            rejected_staged: Vec::new(),
-            deferred: Vec::new(),
-            deferred_queued: 0,
-            defer_enqueue: self.shared.slots.len() > 1,
-        };
-        let res = model
-            .successors_gc(&task.state, &mut |ev| match ev {
-                crate::model::GcEvent::Emit(t, act) => {
-                    let fp = model.fingerprint(&t);
-                    self.successor_checked::<STATS, ORDERED, COV, true>(task, t, act, fp, count, failure, from, Some(&mut filter))
-                }
-                crate::model::GcEvent::Collect { force_drop_archive } => {
-                    self.park_for_store_gc(&[&task.state], force_drop_archive);
-                    !self.shared.control().stopped()
-                }
-            })
-            .inspect_err(|e| {
-                if e.is_store_full() {
-                    gc.mark_full();
-                }
-            });
-        if failure.is_some() {
+        if res.is_err() || failure.is_some() || self.shared.control().stopped() || (*count == 0 && self.shared.opts.check_deadlock) {
+            self.obs_pending.clear();
             self.obs_admitted.clear();
+            self.obs_rejected.clear();
             return res;
         }
-        let admitted = std::mem::take(&mut self.obs_admitted);
-        let observed = {
-            let batch = super::ExpandedBatch {
-                admitted: &admitted,
-                total_generated: *count,
-                deferred_queued: filter.deferred_queued,
-                rejected_staged: &filter.rejected_staged,
-                complete: res.is_ok(),
+        let observed = if filters_rejected {
+            let admitted = std::mem::take(&mut self.obs_admitted);
+            let rejected = std::mem::take(&mut self.obs_rejected);
+            let res_obs = {
+                let batch = super::ExpandedBatch {
+                    admitted: &admitted,
+                    deferred_queued: buf.deferred_queued,
+                    rejected_staged: &buf.rejected_staged,
+                    rejected_states: &rejected,
+                };
+                let mut park = |extra: &[&M::State], force_drop: bool| {
+                    let mut in_flight = Vec::with_capacity(1 + admitted.len() + rejected.len() + extra.len());
+                    in_flight.push(&task.state);
+                    for (s, ..) in &admitted {
+                        in_flight.push(s);
+                    }
+                    for s in &rejected {
+                        in_flight.push(s);
+                    }
+                    in_flight.extend_from_slice(extra);
+                    self.park_for_store_gc(&in_flight, force_drop);
+                    !self.shared.control().stopped()
+                };
+                o.on_expanded_gc(&task.state, &batch, &mut park)
             };
-            let mut park = |extra: &[&M::State], force_drop: bool| {
-                let mut in_flight = Vec::with_capacity(1 + admitted.len() + extra.len());
-                in_flight.push(&task.state);
-                for (s, ..) in &admitted {
-                    in_flight.push(s);
-                }
-                in_flight.extend_from_slice(extra);
-                self.park_for_store_gc(&in_flight, force_drop);
-                !self.shared.control().stopped()
-            };
-            o.on_expanded_gc(&task.state, &batch, &mut park)
-        };
-        drop(filter.rejected_staged);
-        if filter.defer_enqueue {
-            let mut deferred = filter.deferred;
+            drop(buf.rejected_staged);
             self.obs_admitted = admitted;
+            res_obs
+        } else {
+            o.on_expanded(&task.state, &self.obs_pending)
+        };
+        if observed.is_ok() && buf.defer_enqueue {
+            self.flush_deferred_enqueues::<STATS>(task, filters_rejected, buf.deferred, failure);
+        } else {
+            self.obs_admitted.clear();
+            self.obs_pending.clear();
+        }
+        observed
+    }
+
+    /// Publish deferred multi-worker enqueues in original generation order
+    /// while keeping remaining states rooted on `WorkerState`.
+    fn flush_deferred_enqueues<const STATS: bool>(
+        &mut self,
+        task: &Task<M::State>,
+        filters_rejected: bool,
+        mut deferred: Vec<DeferredEnqueue>,
+        failure: &mut Option<Failure>,
+    ) {
+        deferred.reverse();
+        let mut publish = |this: &mut Self, t: M::State, enq: DeferredEnqueue| -> bool {
+            match enq {
+                DeferredEnqueue::None => true,
+                DeferredEnqueue::Push { log, depth, action, fp } => {
+                    this.shared.note_path(log, depth, &t, Some(action), this.path.clone());
+                    this.local.push_new(Task { state: t, log, depth }, fp);
+                    true
+                }
+                DeferredEnqueue::Offer { fp, action, idx } => match this.offer::<STATS>(task, t, fp, action, idx) {
+                    Ok(()) => true,
+                    Err(f) => {
+                        *failure = Some(f);
+                        false
+                    }
+                },
+            }
+        };
+        if filters_rejected {
             self.obs_admitted.reverse();
-            deferred.reverse();
-            while let Some((t, _, fp)) = self.obs_admitted.pop() {
-                match deferred.pop().expect("deferred enqueue") {
-                    DeferredEnqueue::None => {}
-                    DeferredEnqueue::Push { log, depth, action } => {
-                        self.shared.note_path(log, depth, &t, Some(action), self.path.clone());
-                        self.local.push_new(Task { state: t, log, depth }, fp);
-                    }
-                    DeferredEnqueue::Offer { fp, action, idx } => {
-                        if let Err(f) = self.offer::<STATS>(task, t, fp, action, idx) {
-                            *failure = Some(f);
-                            self.obs_admitted.clear();
-                            break;
-                        }
-                    }
+            while let Some((t, ..)) = self.obs_admitted.pop() {
+                if !publish(self, t, deferred.pop().expect("deferred enqueue")) {
+                    self.obs_admitted.clear();
+                    break;
+                }
+            }
+        } else {
+            self.obs_pending.reverse();
+            while let Some((t, _)) = self.obs_pending.pop() {
+                if !publish(self, t, deferred.pop().expect("deferred enqueue")) {
+                    self.obs_pending.clear();
+                    break;
                 }
             }
         }
-        observed.and(res)
     }
 
     /// Insert `fp` into the seen set, found at its hard limit: grow it (or
@@ -1023,7 +1068,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         fp: u64,
         idx: u64,
         from: u64,
-        filter: Option<&mut FilteredObs<'m, M::State>>,
+        filter: Option<&mut BufferedObs<'m, M::State>>,
     ) -> Result<(), Failure> {
         let model = self.shared.model;
         let span = if STATS { stats::span() } else { stats::Span::Off };
@@ -1036,15 +1081,6 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             Ok(b) => b,
             Err(e) => return Err((Outcome::Error(e), self.append_log(task.log, fp))),
         };
-        if let Some(edges) = &mut self.shard.edges {
-            let r = match edges.successor(&task.state, &t, fp, action, in_model) {
-                Err(e) if e.is_store_full() => {
-                    self.retry_edge(&[&task.state, &t], e, |edges| edges.successor(&task.state, &t, fp, action, in_model))
-                }
-                other => other,
-            };
-            edge_error(model, r, task.log)?;
-        }
         // States outside the model are not added to the seen set, but are
         // checked against the invariants every time they are generated.
         // (At the high watermark, the set asks to grow at a safepoint.)
@@ -1076,13 +1112,6 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
                 self.new_states += 1;
                 if COV {
                     bump(&self.slot.cov, generated_at(action) + 1);
-                }
-                if let Some(edges) = &mut self.shard.edges {
-                    let er = match edges.found(&t) {
-                        Err(e) if e.is_store_full() => self.retry_edge(&[&task.state, &t], e, |edges| edges.found(&t)),
-                        other => other,
-                    };
-                    edge_error(model, er, task.log)?;
                 }
                 // Counted before the checks: TLC reports the depth of a
                 // violating state.
@@ -1131,36 +1160,35 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             }
             Err(e) => return Err((Outcome::Error(e), lr.unwrap_or_else(|| self.append_log(task.log, fp)))),
         }
-        if let Some(f) = filter {
-            if in_model {
-                if f.defer_enqueue {
-                    self.obs_admitted.push((t, action, fp));
-                    if ordered {
-                        f.deferred.push(DeferredEnqueue::Offer { fp, action, idx });
-                    } else if let Some(log) = lr {
-                        f.deferred.push(DeferredEnqueue::Push { log, depth, action });
-                        f.deferred_queued += 1;
+        // Record liveness atoms only after per-successor safety checks
+        // (constraints, invariants, action properties) succeed; when liveness
+        // atoms may have observable effects (`defer_edges`), defer both
+        // `edges.successor` and `edges.found` until the entire source
+        // expansion finishes while releasing constraint-rejected store handles
+        // promptly via `stage_state` (or dropping them when no action atoms exist).
+        if self.shard.edges.is_some() {
+            if self.defer_edges {
+                if in_model {
+                    self.edge_pending.push(PendingEdge::State { state: t.clone(), fp, action, in_model: true, is_new_in_model: new });
+                } else if let Some(atoms) = model.caps().live_atoms.filter(|a| a.has_action_atoms()) {
+                    if let Some(tok) = atoms.stage_state(&t) {
+                        self.edge_pending.push(PendingEdge::RejectedStaged { tok, fp, action });
                     } else {
-                        f.deferred.push(DeferredEnqueue::None);
-                    }
-                } else {
-                    self.obs_admitted.push((t.clone(), action, fp));
-                    if let Some(log) = lr {
-                        self.shared.note_path(log, depth, &t, Some(action), self.path.clone());
-                        self.local.push_new(Task { state: t, log, depth }, fp);
+                        self.edge_pending.push(PendingEdge::State {
+                            state: t.clone(),
+                            fp,
+                            action,
+                            in_model: false,
+                            is_new_in_model: false,
+                        });
                     }
                 }
             } else {
-                if f.wants_staged {
-                    if let Some(tok) = f.o.stage_rejected(&t) {
-                        f.rejected_staged.push(tok);
-                    }
-                }
-                drop(t);
-                if self.shared.store_gc.is_some_and(|gc| gc.needs_gc()) {
-                    self.park_for_store_gc(&[&task.state], false);
-                }
+                self.record_edge_for_successor(task, &t, fp, action, in_model, new && in_model)?;
             }
+        }
+        if let Some(f) = filter {
+            self.buffer_observed_successor(task, t, action, fp, idx, depth, in_model, ordered, lr, f);
             return Ok(());
         }
         if ordered {
@@ -1168,8 +1196,143 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         } else if let (true, Some(log)) = (in_model, lr) {
             self.shared.note_path(log, depth, &t, Some(action), self.path.clone());
             self.local.push_new(Task { state: t, log, depth }, fp);
+        } else if !in_model {
+            drop(t);
+            if self.shared.store_gc.is_some_and(|gc| gc.needs_gc()) {
+                self.park_for_store_gc(&[&task.state], false);
+            }
         }
         Ok(())
+    }
+
+    /// Record `edges.successor` and (for newly admitted states) `edges.found`
+    /// for one transition `task.state -> t`.
+    fn record_edge_for_successor(
+        &mut self,
+        task: &Task<M::State>,
+        t: &M::State,
+        fp: u64,
+        action: u32,
+        in_model: bool,
+        is_new_in_model: bool,
+    ) -> Result<(), Failure> {
+        let model = self.shared.model;
+        if let Some(edges) = &mut self.shard.edges {
+            let r = match edges.successor(&task.state, t, fp, action, in_model) {
+                Err(e) if e.is_store_full() => {
+                    self.retry_edge(&[&task.state, t], e, |edges| edges.successor(&task.state, t, fp, action, in_model))
+                }
+                other => other,
+            };
+            edge_error(model, r, task.log)?;
+        }
+        if is_new_in_model {
+            if let Some(edges) = &mut self.shard.edges {
+                let er = match edges.found(t) {
+                    Err(e) if e.is_store_full() => self.retry_edge(&[&task.state, t], e, |edges| edges.found(t)),
+                    other => other,
+                };
+                edge_error(model, er, task.log)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Drain deferred `edge_pending` entries in original generation order
+    /// after the entire expansion of `task` passed generation and safety
+    /// checks, keeping remaining state-bearing entries rooted in
+    /// `self.edge_pending` across any `StoreGc` safepoint.
+    fn drain_deferred_edges(&mut self, task: &Task<M::State>) -> Result<(), Failure> {
+        let model = self.shared.model;
+        self.edge_pending.reverse();
+        while let Some(entry) = self.edge_pending.pop() {
+            let step = match entry {
+                PendingEdge::State { state, fp, action, in_model, is_new_in_model } => {
+                    self.record_edge_for_successor(task, &state, fp, action, in_model, is_new_in_model)
+                }
+                PendingEdge::RejectedStaged { tok, fp, action } => {
+                    if let Some(edges) = &mut self.shard.edges {
+                        let r = match edges.successor_rejected_staged(&task.state, tok.as_ref(), fp, action) {
+                            Err(e) if e.is_store_full() => self.retry_edge(&[&task.state], e, |edges| {
+                                edges.successor_rejected_staged(&task.state, tok.as_ref(), fp, action)
+                            }),
+                            other => other,
+                        };
+                        edge_error(model, r, task.log)
+                    } else {
+                        Ok(())
+                    }
+                }
+            };
+            if let Err(f) = step {
+                self.edge_pending.clear();
+                return Err(f);
+            }
+        }
+        Ok(())
+    }
+
+    /// Buffer a checked successor `t` for a buffering observer, deferring
+    /// multi-worker queue publication until after `on_expanded` /
+    /// `on_expanded_gc` while dropping constraint-rejected handles early when
+    /// `filters_rejected` is enabled.
+    #[allow(clippy::too_many_arguments)]
+    fn buffer_observed_successor(
+        &mut self,
+        task: &Task<M::State>,
+        t: M::State,
+        action: u32,
+        fp: u64,
+        idx: u64,
+        depth: u32,
+        in_model: bool,
+        ordered: bool,
+        lr: Option<LogRef>,
+        f: &mut BufferedObs<'m, M::State>,
+    ) {
+        if f.filters_rejected && !in_model {
+            if f.wants_staged {
+                if let Some(tok) = f.o.stage_rejected(&t) {
+                    f.rejected_staged.push(tok);
+                    drop(t);
+                } else {
+                    self.obs_rejected.push(t);
+                }
+            } else {
+                drop(t);
+            }
+            if self.shared.store_gc.is_some_and(|gc| gc.needs_gc()) {
+                self.park_for_store_gc(&[&task.state], false);
+            }
+            return;
+        }
+        if f.defer_enqueue {
+            if f.filters_rejected {
+                self.obs_admitted.push((t, action, fp));
+            } else {
+                self.obs_pending.push((t, action));
+            }
+            if ordered {
+                f.deferred.push(DeferredEnqueue::Offer { fp, action, idx });
+            } else if let (true, Some(log)) = (in_model, lr) {
+                f.deferred.push(DeferredEnqueue::Push { log, depth, action, fp });
+                f.deferred_queued += 1;
+            } else {
+                f.deferred.push(DeferredEnqueue::None);
+            }
+        } else if let (true, Some(log)) = (in_model, lr) {
+            if f.filters_rejected {
+                self.obs_admitted.push((t.clone(), action, fp));
+            } else {
+                self.obs_pending.push((t.clone(), action));
+            }
+            self.shared.note_path(log, depth, &t, Some(action), self.path.clone());
+            self.local.push_new(Task { state: t, log, depth }, fp);
+        } else if f.filters_rejected {
+            self.obs_admitted.push((t, action, fp));
+        } else {
+            self.obs_pending.push((t, action));
+        }
     }
 }
 
