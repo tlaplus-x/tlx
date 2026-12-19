@@ -76,8 +76,22 @@ impl EncModel {
         let live = &self.base.live;
         let decoded = OnceCell::new();
         let values = || decoded.get_or_init(|| (self.cached_values(&s.words, true), self.values(t)));
+        let escaped = self.escaped(s) || self.escaped(t);
         live_bits(live.action_atoms.len(), |k| {
             if mask.is_some_and(|m| m[k / 64] >> (k % 64) & 1 == 0) {
+                if escaped || !self.live_action_sub_total[k] {
+                    let (vs, vt) = values();
+                    live.check_masked_action_sub(&self.base.ip, k, vs, vt, s.level).map_err(|e| self.base.error(e))?;
+                } else if self.paranoid {
+                    let (vs, vt) = values();
+                    if let Err(e) = live.check_masked_action_sub(&self.base.ip, k, vs, vt, s.level) {
+                        panic!(
+                            "paranoid: total-marked liveness action atom {k} subscript failed on step\n{}\n->\n{}\nerror: {e}",
+                            self.render(s),
+                            self.render(t)
+                        );
+                    }
+                }
                 return Ok(false);
             }
             let span = stats::span();

@@ -63,6 +63,10 @@ path = "tests/labelled_property.rs"
 name = "tableau_short_circuit"
 path = "tests/tableau_short_circuit.rs"
 
+[[test]]
+name = "angle_action_order"
+path = "tests/angle_action_order.rs"
+
 [dependencies]
 tlx-base.workspace = true
 tlx-front.workspace = true

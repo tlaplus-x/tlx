@@ -467,7 +467,20 @@ impl<'a> Lowerer<'a> {
     /// A state predicate (`transition` false) or transition predicate in
     /// the interpreter environment `env` (e.g. a quantified liveness atom).
     pub fn lower_pred_in(&mut self, name: &str, e: &hir::Expr, env: &Env, transition: bool) -> PredFn {
-        self.lower_pred_env(name, e, LEnv::new(env.clone()), transition)
+        self.lower_pred_env(name, e, LEnv::new(env.clone()), transition, false).0
+    }
+
+    /// A liveness action-atom transition predicate in the interpreter
+    /// environment `env`. Matches TLC's `LNAction.eval`: a top-level `<<A>>_v`
+    /// atom checks `v' # v` first and short-circuits `A` on stuttering steps,
+    /// while non-subscripted atoms (including `[A]_v`) keep `Tool.evalApplImpl`
+    /// evaluation order.
+    ///
+    /// Also returns whether a top-level `<<A>>_v` subscript check (`v' = v`)
+    /// is statically proven pure and total over the current state layout, so
+    /// `action_masks`-skipped edges can omit decoding and checking `v' = v`.
+    pub fn lower_live_action_in(&mut self, name: &str, e: &hir::Expr, env: &Env) -> (PredFn, bool) {
+        self.lower_pred_env(name, e, LEnv::new(env.clone()), true, true)
     }
 
     /// An action that computes the state expression `e` (e.g. the VIEW) in
@@ -499,10 +512,10 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_pred_fn(&mut self, name: &str, e: &hir::Expr, transition: bool) -> PredFn {
-        self.lower_pred_env(name, e, LEnv::new(Env::default()), transition)
+        self.lower_pred_env(name, e, LEnv::new(Env::default()), transition, false).0
     }
 
-    fn lower_pred_env(&mut self, name: &str, e: &hir::Expr, env: LEnv, transition: bool) -> PredFn {
+    fn lower_pred_env(&mut self, name: &str, e: &hir::Expr, env: LEnv, transition: bool, live_action: bool) -> (PredFn, bool) {
         tlx_value::fuel::with_fuel(tlx_eval::Interp::PROBE_PASS_FUEL, || {
             // Infallible operator lowering: the plain swap is the whole scope.
             let outer = self.frame.swap();
@@ -512,14 +525,25 @@ impl<'a> Lowerer<'a> {
             self.expr_limit = EXPR_WORK_BUDGET;
             let st = St::new(self.nvars(), false, transition);
             self.mat = Some(Materialized::default());
-            let body = self.bool_expr(e, &env, &st);
+            let mut sub_total = false;
+            let body = match &*e.kind {
+                hir::ExprKind::AngleAction { action, sub } if live_action => {
+                    debug_assert!(!st.init && !self.primed);
+                    let u = self.unchanged_typed(sub, &env, &st);
+                    let mat_ok = self.mat.as_ref().is_none_or(materialize::Materialized::is_empty);
+                    sub_total = mat_ok && self.total_filter_predicate(&u) && !self.hir_volatile(sub, &env, 0);
+                    let a = self.bool_expr(action, &env, &st);
+                    and(vec![not(u), a])
+                }
+                _ => self.bool_expr(e, &env, &st),
+            };
             debug_assert!(!self.expr_unwind);
             let mut body = self.wrap_materialized(body);
             self.hoist_pred(&mut body);
             crate::ir::lut::fold_expr(&mut body, &self.typing);
             let temps = std::mem::take(&mut self.frame.temps);
             self.frame = outer;
-            PredFn { name: name.into(), temps, body }
+            (PredFn { name: name.into(), temps, body }, sub_total)
         })
     }
 

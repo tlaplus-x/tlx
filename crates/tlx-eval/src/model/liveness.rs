@@ -413,8 +413,52 @@ impl LiveSpec {
     /// Action atom `i` on the step `s -> t` (`s` at `level`).
     pub fn eval_action_atom(&self, ip: &Arc<Interp>, i: usize, s: &[Value], t: &[Value], level: u32) -> EResult<bool> {
         let t1: Vec<Option<Value>> = t.iter().cloned().map(Some).collect();
+        self.eval_action_atom_ctx(ip, i, s, &t1, level)
+    }
+
+    /// Evaluate action atom `i` on `s -> t1` (`s` at `level`), matching TLC's
+    /// `LNAction.eval`: a top-level `<<A>>_v` atom (from `OPCODE_aa`, `WF`, or
+    /// `SF`, where `LNAction.subscript != null`) checks `v' # v` first and
+    /// short-circuits `A` on stuttering steps (`v' = v`), while other action
+    /// atoms (including `[A]_v`, where `LNAction.subscript == null`) delegate
+    /// directly to `Interp::eval_bool` (`Tool.evalApplImpl`).
+    fn eval_action_atom_ctx(&self, ip: &Arc<Interp>, i: usize, s: &[Value], t1: &[Option<Value>], level: u32) -> EResult<bool> {
         let a = &self.action_atoms[i];
-        ip.eval_bool(&a.expr, &a.env, &Ctx::action(s, &t1, level))
+        let cx = Ctx::action(s, t1, level);
+        if let ExprKind::AngleAction { action, sub } = &*a.expr.kind {
+            return Ok(!ip.unchanged(sub, &a.env, &cx)? && ip.eval_bool(action, &a.env, &cx)?);
+        }
+        ip.eval_bool(&a.expr, &a.env, &cx)
+    }
+
+    /// Validate `v` on `s` and `t` and their equality for an `action_masks`-skipped
+    /// `<<A>>_v` atom (`LNAction.eval` checks `v' # v` before `A`, so a masked edge
+    /// can skip `A` only after confirming `v` evaluates and compares on `s -> t`).
+    pub fn check_masked_action_sub(&self, ip: &Arc<Interp>, i: usize, s: &[Value], t: &[Value], level: u32) -> EResult<()> {
+        let mut t1 = None;
+        self.check_masked_action_sub_with(ip, i, s, t, &mut t1, level)
+    }
+
+    fn check_masked_action_sub_with(
+        &self,
+        ip: &Arc<Interp>,
+        i: usize,
+        s: &[Value],
+        t: &[Value],
+        t1: &mut Option<Vec<Option<Value>>>,
+        level: u32,
+    ) -> EResult<()> {
+        let a = &self.action_atoms[i];
+        let ExprKind::AngleAction { sub, .. } = &*a.expr.kind else { return Ok(()) };
+        if let ExprKind::Var(v) = &*sub.kind {
+            if let (Some(vs), Some(vt)) = (s.get(v.idx()), t.get(v.idx())) {
+                let _ = tlx_value::order::eq_tlc(vs, vt)?;
+                return Ok(());
+            }
+        }
+        let t1 = t1.get_or_insert_with(|| t.iter().cloned().map(Some).collect());
+        let _ = ip.unchanged(sub, &a.env, &Ctx::action(s, t1, level))?;
+        Ok(())
     }
 
     /// The bits of the action atoms on the step `s -> t` (`s` at `level`).
@@ -432,15 +476,15 @@ impl LiveSpec {
             let th = std::cell::OnceCell::new();
             let skip = |i: usize| mask.is_some_and(|m| m[i / 64] >> (i % 64) & 1 == 0);
             bits(self.action_atoms.len(), |i| {
-                match skip(i)
-                    .then_some(false)
-                    .or_else(|| self.step_atom(ip, i, s, t, level))
-                    .or_else(|| steps.angle(self, ip, i, s, t, level, &th))
-                {
+                if skip(i) {
+                    self.check_masked_action_sub_with(ip, i, s, t, &mut t1, level)?;
+                    return Ok(false);
+                }
+                match self.step_atom(ip, i, s, t, level).or_else(|| steps.angle(self, ip, i, s, t, level, &th)) {
                     Some(b) => Ok(b),
                     None => {
                         let t1 = t1.get_or_insert_with(|| t.iter().cloned().map(Some).collect());
-                        ip.eval_bool(&self.action_atoms[i].expr, &self.action_atoms[i].env, &Ctx::action(s, t1, level))
+                        self.eval_action_atom_ctx(ip, i, s, t1, level)
                     }
                 }
             })
@@ -456,10 +500,11 @@ thread_local! {
 /// steps from it: the atoms are evaluated on every step of the
 /// behavior graph, and evaluating A on a step costs about as much as
 /// enumerating all A-steps from its first state, which is done once here
-/// instead. `<<A>>_v` holds on `s -> t` iff the enumeration of A from `s`
-/// yields `t` (on the variables A determines: A does not mention the others
-/// primed, so it holds whatever their values) and `v` differs on `s` and
-/// `t`. For the `<<A>>_v` atoms of `LiveSpec::from_steps`: where A's steps
+/// instead. `<<A>>_v` holds on `s -> t` iff `v` differs on `s` and `t`
+/// (checked first, short-circuiting enumeration of A on stuttering steps)
+/// and the enumeration of A from `s` yields `t` (on the variables A
+/// determines: A does not mention the others primed, so it holds whatever
+/// their values). For the `<<A>>_v` atoms of `LiveSpec::from_steps`: where A's steps
 /// are steps of the next-state relation, enumerating A costs at most as
 /// much as generating the successors; other actions are enumerated up to
 /// `STEPS_BOUND` steps. Where A cannot be enumerated (an evaluation fails,
@@ -492,8 +537,8 @@ enum AngleSteps {
     Unknown,
     /// Evaluated on each step.
     Eval,
-    /// No A-step from `src` (`v` is not needed then).
-    None,
+    /// No A-step from `src`, and `v` at `src`.
+    Empty(Value),
     /// The A-steps from `src` and `v` at `src`.
     Steps(Arc<StepSet>, Value),
 }
@@ -582,21 +627,41 @@ impl Steps {
         if spec.from_steps.get(i).copied().unwrap_or_default() == FromSteps::No {
             return None;
         }
-        self.enumerate(spec, ip, i, s, level);
+        // Check `v' # v` before consulting or enumerating `A` (matching TLC's
+        // `LNAction.eval`): stuttering steps short-circuit `A`, while errors in
+        // `v` on `s` or `t` or in `eq_tlc` fall back to direct evaluation.
         match &self.atoms[i] {
-            AngleSteps::None => Some(false),
-            AngleSteps::Steps(succ, _) if !succ.contains(t, th) => Some(false),
-            AngleSteps::Steps(_, v) => {
+            AngleSteps::Unknown => {
+                let vs = ip.eval(sub, &atom.env, &Ctx::state(s, level)).ok()?;
                 let vt = ip.eval(sub, &atom.env, &Ctx::state(t, level + 1)).ok()?;
-                Some(!tlx_value::order::eq_tlc(v, &vt).ok()?)
+                if tlx_value::order::eq_tlc(&vs, &vt).ok()? {
+                    return Some(false);
+                }
+                self.enumerate_with_v(spec, ip, i, s, level, Some(vs));
+                match &self.atoms[i] {
+                    AngleSteps::Empty(_) => Some(false),
+                    AngleSteps::Steps(succ, _) => Some(succ.contains(t, th)),
+                    _ => None,
+                }
             }
-            _ => None,
+            AngleSteps::Empty(v) => {
+                let vt = ip.eval(sub, &atom.env, &Ctx::state(t, level + 1)).ok()?;
+                let _ = tlx_value::order::eq_tlc(v, &vt).ok()?;
+                Some(false)
+            }
+            AngleSteps::Steps(succ, v) => {
+                let vt = ip.eval(sub, &atom.env, &Ctx::state(t, level + 1)).ok()?;
+                let changed = !tlx_value::order::eq_tlc(v, &vt).ok()?;
+                Some(changed && succ.contains(t, th))
+            }
+            AngleSteps::Eval => None,
         }
     }
 
     /// Enumerate the A-steps from `s` (the state of `from`, at `level`) of the
-    /// `<<A>>_v` atom `i` (a `from_steps` one), unless done.
-    fn enumerate(&mut self, spec: &LiveSpec, ip: &Arc<Interp>, i: usize, s: &[Value], level: u32) {
+    /// `<<A>>_v` atom `i` (a `from_steps` one), unless done. `known_v` passes
+    /// an already-evaluated `v` at `s` when the caller checked `v' # v` first.
+    fn enumerate_with_v(&mut self, spec: &LiveSpec, ip: &Arc<Interp>, i: usize, s: &[Value], level: u32, known_v: Option<Value>) {
         if !matches!(self.atoms[i], AngleSteps::Unknown) {
             return;
         }
@@ -611,12 +676,7 @@ impl Steps {
             None
         } else {
             match partial_successors_at_most(ip, s, level, action, &atom.env, bound) {
-                // (Often: A is not enabled.)
-                Ok(Some(succ)) if succ.is_empty() => {
-                    self.atoms[i] = AngleSteps::None;
-                    return;
-                }
-                Ok(Some(succ)) => ip.eval(sub, &atom.env, &Ctx::state(s, level)).ok().map(|v| (succ, v)),
+                Ok(Some(succ)) => known_v.or_else(|| ip.eval(sub, &atom.env, &Ctx::state(s, level)).ok()).map(|v| (succ, v)),
                 Ok(None) => {
                     // Too many steps from this state: on each step.
                     self.over[i] += 1;
@@ -628,6 +688,7 @@ impl Steps {
             }
         };
         self.atoms[i] = match steps {
+            Some((succ, v)) if succ.is_empty() => AngleSteps::Empty(v),
             Some((succ, v)) => AngleSteps::Steps(Arc::new(StepSet::new(succ)), v),
             None => {
                 self.off[i] = true;
@@ -643,9 +704,9 @@ impl Steps {
     /// undetermined, or `v` fails on a step; the predicate is then
     /// evaluated (TLC's ENABLED, with its errors).
     fn enabled(&mut self, spec: &LiveSpec, ip: &Arc<Interp>, i: usize, s: &[Value], level: u32) -> Option<bool> {
-        self.enumerate(spec, ip, i, s, level);
+        self.enumerate_with_v(spec, ip, i, s, level, None);
         let (set, v) = match &self.atoms[i] {
-            AngleSteps::None => return Some(false),
+            AngleSteps::Empty(_) => return Some(false),
             AngleSteps::Steps(set, v) => (set, v),
             _ => return None,
         };

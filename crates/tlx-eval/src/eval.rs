@@ -434,6 +434,11 @@ impl Interp {
             ExprKind::RecordSet(fs) => ops::record_set(self.eval_fields(fs, env, cx)?)?,
             ExprKind::Field { record, field } => self.field_cow(record, field, env, cx)?.into_owned(),
             ExprKind::Except { base, updates } => self.except(base, updates, env, cx)?,
+            // Match TLC's `Tool.evalApplImpl`: both `[A]_v` and `<<A>>_v`
+            // evaluate `A` before `v' = v` in regular action expressions
+            // (`ACTION_CONSTRAINT`, `[][A]_v` action properties, `Next`).
+            // Top-level liveness `<<A>>_v` action atoms instead follow TLC's
+            // `LNAction.eval` (`!(v' = v) && A`) in `model/liveness.rs`.
             ExprKind::BoxAction { action, sub } => {
                 if self.eval_bool(action, env, cx)? {
                     Value::TRUE
