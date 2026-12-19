@@ -286,7 +286,7 @@ mod formula;
 mod product;
 mod tableau;
 
-pub use formula::{check_size, referenced_atoms, tableau_initial_checks, tableau_state_atoms};
+pub use formula::{check_size, referenced_atoms, schedule_checks, tableau_initial_checks, LiveChecks};
 use formula::{has_pem_free_accepting_sink, solutions, Pem, Solution};
 use product::{Pats, TProduct};
 use tableau::particle_tableau;
@@ -375,18 +375,6 @@ mod tests {
         let fair_cases: [&[Fairness]; 3] =
             [&[], &[Fairness { strong: false, enabled: 1, taken: 0 }], &[Fairness { strong: true, enabled: 1, taken: 0 }]];
         let want_for = |sols: &[Solution], fair: &[Fairness]| {
-            fn collect_filtered(f: &F, allow: &std::collections::HashSet<u32>, out: &mut Vec<u32>) {
-                match f {
-                    F::Bool(_) => {}
-                    F::Lit { action, atom, .. } => {
-                        if !*action && allow.contains(atom) && !out.contains(atom) {
-                            out.push(*atom);
-                        }
-                    }
-                    F::And(xs) | F::Or(xs) => xs.iter().for_each(|x| collect_filtered(x, allow, out)),
-                    F::All(x) | F::Even(x) => collect_filtered(x, allow, out),
-                }
-            }
             fn collect_all(f: &F, states: &mut Vec<u32>, actions: &mut Vec<u32>) {
                 match f {
                     F::Bool(_) => {}
@@ -401,7 +389,8 @@ mod tests {
                     F::All(x) | F::Even(x) => collect_all(x, states, actions),
                 }
             }
-            let mut want_atoms = Vec::new();
+            let mut want_check_state: Vec<u32> = fair.iter().map(|f| f.enabled).collect();
+            let mut want_particles: Vec<Vec<(u32, bool)>> = Vec::new();
             let mut want_init = Vec::new();
             let mut ref_states: Vec<u32> = fair.iter().map(|f| f.enabled).collect();
             let mut ref_actions: Vec<u32> = fair.iter().map(|f| f.taken).collect();
@@ -409,20 +398,24 @@ mod tests {
                 for pem in &sol.pems {
                     for e in pem.ae_state.iter().chain(&pem.ae_action).chain(&pem.ea) {
                         collect_all(e, &mut ref_states, &mut ref_actions);
+                        collect_all(e, &mut want_check_state, &mut Vec::new());
                     }
                 }
                 if let Some(tf) = &sol.tf {
                     let (aut, _) = particle_tableau(tf);
-                    let mut reach_s = std::collections::HashSet::new();
                     for st in &aut.states {
                         let mut saw_false = false;
-                        for &(atom, _) in &st.state_lits {
+                        let mut p = Vec::new();
+                        for &(atom, pos) in &st.state_lits {
                             if atom == u32::MAX {
                                 saw_false = true;
                                 break;
                             }
-                            reach_s.insert(atom);
+                            p.push((atom, pos));
                             ref_states.push(atom);
+                        }
+                        if !p.is_empty() && !want_particles.contains(&p) {
+                            want_particles.push(p);
                         }
                         if !saw_false {
                             for &(atom, _) in &st.action_lits {
@@ -430,23 +423,29 @@ mod tests {
                             }
                         }
                     }
-                    collect_filtered(tf, &reach_s, &mut want_atoms);
                     want_init.extend(tableau::initial_checks(tf));
                 }
             }
+            want_check_state.sort_unstable();
+            want_check_state.dedup();
             ref_states.sort_unstable();
             ref_states.dedup();
             ref_actions.sort_unstable();
             ref_actions.dedup();
-            (want_atoms, want_init, (ref_states, ref_actions))
+            (want_check_state, want_particles, want_init, (ref_states, ref_actions))
         };
         for f in &all {
             for fair in fair_cases {
                 assert!(check_size(f, fair).is_ok());
                 let sols = solutions(f, fair);
-                let (want_atoms, want_init, want_ref) = want_for(&sols, fair);
-                let got_atoms = tableau_state_atoms(f, fair);
-                assert_eq!(got_atoms, want_atoms, "tableau_state_atoms order of {f:?} under {fair:?}");
+                let (want_check_state, want_particles, want_init, want_ref) = want_for(&sols, fair);
+                let got = schedule_checks([f], fair);
+                let mut got_check_state = got.check_state.clone();
+                got_check_state.sort_unstable();
+                got_check_state.dedup();
+                assert_eq!(got_check_state.len(), got.check_state.len(), "check_state has duplicates for {f:?} under {fair:?}");
+                assert_eq!(got_check_state, want_check_state, "schedule_checks.check_state of {f:?} under {fair:?}");
+                assert_eq!(got.tableau_particles, want_particles, "schedule_checks.tableau_particles of {f:?} under {fair:?}");
                 assert_eq!(tableau_initial_checks(f, fair), want_init, "tableau_initial_checks of {f:?} under {fair:?}");
                 assert_eq!(referenced_atoms([f], fair), want_ref, "referenced_atoms of {f:?} under {fair:?}");
 
@@ -456,12 +455,21 @@ mod tests {
             }
         }
         // Negated `(<>p0 \/ <>p1) /\ (<>p2 \/ <>p3)` distributes in TLC solution
-        // order `[0, 2, 3, 1]`, not syntactic AST order `[0, 1, 2, 3]`.
+        // order: rows `(0, 2)`, `(0, 3)`, `(1, 2)`, `(1, 3)` produce first-occurrence
+        // atom order `[0, 2, 3, 1]` across their tableau particles.
         let cross = Ltl::Or(vec![
             Ltl::And(vec![Ltl::Always(Box::new(Ltl::Not(Box::new(st(0))))), Ltl::Always(Box::new(Ltl::Not(Box::new(st(1)))))]),
             Ltl::And(vec![Ltl::Always(Box::new(Ltl::Not(Box::new(st(2))))), Ltl::Always(Box::new(Ltl::Not(Box::new(st(3)))))]),
         ]);
-        assert_eq!(tableau_state_atoms(&cross, &[]), vec![0, 2, 3, 1]);
+        let mut cross_atoms = Vec::new();
+        for p in &schedule_checks([&cross], &[]).tableau_particles {
+            for &(a, _) in p {
+                if !cross_atoms.contains(&a) {
+                    cross_atoms.push(a);
+                }
+            }
+        }
+        assert_eq!(cross_atoms, vec![0, 2, 3, 1]);
 
         // Deeper mixed PEM + non-PEM `[]<>[]` cases: stripping a PEM sibling
         // from a conjunction (`([]<>[]p0 /\ <>[]p1) \/ <>p2` and
@@ -471,11 +479,11 @@ mod tests {
         let ev = |x: Ltl| Ltl::Eventually(Box::new(x));
         let nt = |x: Ltl| Ltl::Not(Box::new(x));
         let mixed_cases = [
-            // Negation: `([]<>[]~p0 /\ <>[]~p1) \/ <>~p2` -> atoms `[0, 2]`.
+            // Negation: `([]<>[]~p0 /\ <>[]~p1) \/ <>~p2` -> tableau atoms `[0, 2]`, PEM `[1]`.
             Ltl::And(vec![Ltl::Or(vec![ev(al(ev(st(0)))), al(ev(st(1)))]), al(st(2))]),
-            // Negation: `(<>[]~p2 /\ []<>[]~p0) \/ ~p1` -> atoms `[0, 1]`.
+            // Negation: `(<>[]~p2 /\ []<>[]~p0) \/ ~p1` -> tableau atoms `[0, 1]`, PEM `[2]`.
             Ltl::And(vec![Ltl::Or(vec![al(ev(st(2))), ev(al(ev(st(0))))]), st(1)]),
-            // Negation: `[]<>[]~p0 \/ (p1 /\ <>[]~p2) \/ []<>[]~p3` -> `[1, 0, 3]`.
+            // Negation: `[]<>[]~p0 \/ (p1 /\ <>[]~p2) \/ []<>[]~p3` -> tableau `[1, 0, 3]`, PEM `[2]`.
             Ltl::And(vec![ev(al(ev(st(0)))), Ltl::Or(vec![nt(st(1)), al(ev(st(2)))]), ev(al(ev(st(3))))]),
             // Negation: `([]<>TRUE \/ []<>[]TRUE) /\ p0`. Merged `[]<>(TRUE \/ []TRUE)`
             // stays in the tableau (not re-simplified to `[]<>TRUE`), so no accepting sink.
@@ -484,8 +492,13 @@ mod tests {
         for (idx, mf) in mixed_cases.iter().enumerate() {
             for fair in fair_cases {
                 let sols = solutions(mf, fair);
-                let (want_atoms, want_init, want_ref) = want_for(&sols, fair);
-                assert_eq!(tableau_state_atoms(mf, fair), want_atoms, "mixed case {idx} atoms under {fair:?}");
+                let (want_check_state, want_particles, want_init, want_ref) = want_for(&sols, fair);
+                let got = schedule_checks([mf], fair);
+                let mut got_check_state = got.check_state.clone();
+                got_check_state.sort_unstable();
+                got_check_state.dedup();
+                assert_eq!(got_check_state, want_check_state, "mixed case {idx} check_state under {fair:?}");
+                assert_eq!(got.tableau_particles, want_particles, "mixed case {idx} particles under {fair:?}");
                 assert_eq!(tableau_initial_checks(mf, fair), want_init, "mixed case {idx} init checks under {fair:?}");
                 assert_eq!(referenced_atoms([mf], fair), want_ref, "mixed case {idx} referenced under {fair:?}");
                 let want_early =
@@ -493,8 +506,8 @@ mod tests {
                 assert_eq!(reports_early(mf, fair), want_early, "mixed case {idx} reports_early under {fair:?}");
             }
         }
-        assert_eq!(tableau_state_atoms(&mixed_cases[0], &[]), vec![0, 2]);
-        assert_eq!(tableau_state_atoms(&mixed_cases[1], &[]), vec![0, 1]);
+        assert_eq!(schedule_checks([&mixed_cases[0]], &[]).check_state, vec![1]);
+        assert_eq!(schedule_checks([&mixed_cases[1]], &[]).check_state, vec![2]);
         assert!(!reports_early(&mixed_cases[3], &[]));
         // Wide flat disjunction (100,000 copies of `[]p0`, negated to one flat
         // conjunction) must not overflow the call stack.
@@ -502,7 +515,7 @@ mod tests {
         // same merge path runs on a shorter one.
         let wide = Ltl::Or(vec![al(st(0)); if cfg!(miri) { 100 } else { 100_000 }]);
         assert!(check_size(&wide, &[]).is_ok());
-        assert_eq!(tableau_state_atoms(&wide, &[]), vec![0]);
+        assert_eq!(schedule_checks([&wide], &[]).tableau_particles, vec![vec![(0, false)]]);
         assert_eq!(crate::branches([&wide]), 1);
         // DNF overflow (> i32::MAX disjuncts) is still rejected without allocating.
         let huge_sf: Vec<Fairness> = (0..32).map(|i| Fairness { strong: true, enabled: i, taken: i }).collect();

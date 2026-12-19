@@ -43,20 +43,6 @@ impl LiveInput<'_> {
         self.props.iter().map(|(_, f)| f.clone()).collect()
     }
 
-    /// The state atoms of the tableaux TLC builds for the properties
-    /// (`tlx_live::tableau_state_atoms`), each once.
-    pub fn tableau_atoms(&self) -> Vec<u32> {
-        let mut tableau = Vec::new();
-        for (_, f) in self.props {
-            for i in tlx_live::tableau_state_atoms(f, &self.fairness) {
-                if !tableau.contains(&i) {
-                    tableau.push(i);
-                }
-            }
-        }
-        tableau
-    }
-
     /// Whether TLC may report a violation of a property during its search,
     /// before the end (see `find_error`).
     pub fn reports_early(&self) -> bool {

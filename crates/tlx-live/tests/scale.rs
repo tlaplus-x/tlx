@@ -265,9 +265,7 @@ fn persistence_assumptions_need_no_tableau() {
 
 #[test]
 fn nested_tail_conditions_and_strong_fairness_startup_scale_linearly() {
-    use tlx_live::{
-        branches, check_lasso_csr_stats, check_size, reports_early, tableau_initial_checks, tableau_state_atoms, CheckStats, Csr,
-    };
+    use tlx_live::{branches, check_lasso_csr_stats, check_size, reports_early, schedule_checks, tableau_initial_checks, CheckStats, Csr};
     // `[]( \E k \in 0..16 : s_k => <>[]r_k )` (`bcastFolklore`'s ReliableChan
     // pattern scaled to k = 16): without hoisting `[]<>~r_k` out of `<>`, the
     // negation `<>( /\ (s_k /\ []<>~r_k) )` builds >= 2^16 tableau states.
@@ -318,23 +316,46 @@ fn nested_tail_conditions_and_strong_fairness_startup_scale_linearly() {
     let many_sf: Vec<_> = (0..24).map(|i| sf(i, i)).collect();
     let t0 = Instant::now();
     assert!(check_size(&eventually(st(0)), &many_sf).is_ok());
-    assert_eq!(tableau_state_atoms(&eventually(st(0)), &many_sf), vec![0]);
+    let sf_checks = schedule_checks([&eventually(st(0))], &many_sf);
+    assert_eq!(sf_checks.check_state.len(), 24);
+    assert_eq!(sf_checks.tableau_particles, vec![vec![(0, false)]]);
     assert_eq!(tableau_initial_checks(&eventually(st(0)), &many_sf), vec![vec![(0, false)]]);
     assert!(!reports_early(&always(or(vec![not(st(0)), always(st(1))])), &many_sf));
 
     let pem_conj = or((0..20).map(|i| and(vec![always(eventually(st(2 * i))), eventually(always(st(2 * i + 1)))])).collect());
     assert!(check_size(&pem_conj, &[]).is_ok());
-    assert!(tableau_state_atoms(&pem_conj, &[]).is_empty());
+    let pem_checks = schedule_checks([&pem_conj], &[]);
+    assert_eq!(pem_checks.check_state.len(), 40);
+    assert!(pem_checks.tableau_particles.is_empty());
     assert!(tableau_initial_checks(&pem_conj, &[]).is_empty());
     assert!(!reports_early(&pem_conj, &[]));
     assert_eq!(branches([&pem_conj]), 1);
 
-    // 13 binary choices (8,192 distinct rows) must deduplicate in O(rows), not O(rows^2).
-    // Miri checks 7 choices (128 rows); it cannot afford 8,192.
+    // 13 binary choices (8,192 distinct rows) must stay bounded via fallback without
+    // exhausting startup memory or time. Miri checks 7 choices (128 rows).
     let bin_k = if cfg!(miri) { 7 } else { 13 };
     let bin = or((0..bin_k).map(|i| and(vec![always(st(2 * i)), always(st(2 * i + 1))])).collect());
-    assert_eq!(tableau_state_atoms(&bin, &[]).len(), 2 * bin_k as usize);
+    let bin_checks = schedule_checks([&bin], &[]);
+    let bin_atoms: std::collections::HashSet<u32> = bin_checks.tableau_particles.iter().flat_map(|p| p.iter().map(|&(a, _)| a)).collect();
+    assert_eq!(bin_atoms.len(), 2 * bin_k as usize);
     assert_eq!(branches([&bin]), 1 << bin_k);
+
+    // Wide quantified ReliableChan pattern `[]( \E i \in 0..k : s_i => <>[]r_i )`
+    // under WF has one wide row with k independent eventualities and distinct atoms:
+    // `schedule_checks` must bound width/cloning work before beta descent, fall back
+    // to flat singleton checks, and retain all 2*k state atoms plus fairness enabled.
+    let wide_ks: &[u32] = if cfg!(miri) { &[16] } else { &[16, 64, 4096] };
+    for &wk in wide_ks {
+        let wide_prop = always(or((0..wk).map(|i| or(vec![not(st(i)), eventually(always(st(wk + i)))])).collect()));
+        let t_wide = Instant::now();
+        let checks = schedule_checks([&wide_prop], &[wf(0, 0)]);
+        assert_eq!(checks.check_state, vec![0]);
+        let retained: std::collections::HashSet<u32> = checks.tableau_particles.iter().flat_map(|p| p.iter().map(|&(a, _)| a)).collect();
+        assert_eq!(retained.len(), 2 * wk as usize, "retained atoms for wide k={wk}");
+        assert!(checks.tableau_particles.iter().all(|p| p.len() == 1), "expected flat fallback for wide k={wk}");
+        #[cfg(not(miri))]
+        assert!(t_wide.elapsed().as_secs_f64() < 1.0, "schedule_checks(k={wk}) took {:?}", t_wide.elapsed());
+    }
     // A wall-clock bound measures native performance; interpreter overhead
     // must not be mistaken for a regression.
     #[cfg(not(miri))]

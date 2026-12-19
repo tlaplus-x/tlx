@@ -59,6 +59,10 @@ path = "tests/subset_bound_stream.rs"
 name = "labelled_property"
 path = "tests/labelled_property.rs"
 
+[[test]]
+name = "tableau_short_circuit"
+path = "tests/tableau_short_circuit.rs"
+
 [dependencies]
 tlx-base.workspace = true
 tlx-front.workspace = true

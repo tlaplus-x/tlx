@@ -1,0 +1,288 @@
+use super::*;
+
+fn fixture(action: &str) -> (Arc<Interp>, LiveSpec) {
+    let dir = tlx_testkit::TempDir::new("live-cache");
+    let body = format!("EXTENDS Naturals\nVARIABLE x\nA == {action}\nAtom == <<A>>_x\nOther == <<x' = 2>>_x\n");
+    let path = dir.write("M.tla", &tlx_testkit::module("M", &body));
+    let mut prog = tlx_sema::Program::load(&path, &[]).unwrap();
+    let Some(RootSymbol::Def(d)) = prog.lookup_root("Atom") else { panic!("missing Atom") };
+    let DefKind::Op(expr) = &prog.defs[d.idx()].kind else { panic!("not an operator") };
+    let atom = Atom { expr: expr.clone(), env: Env::default() };
+    let ip = Interp::new(prog, Default::default()).unwrap();
+    let mut live = LiveSpec::default();
+    live.action_atoms.push(atom);
+    live.from_steps.push(FromSteps::Bounded);
+    (ip, live)
+}
+
+fn other(ip: &Interp) -> Expr {
+    let def = ip.prog.defs.iter().find(|d| d.name.as_ref() == "Other").unwrap();
+    let DefKind::Op(expr) = &def.kind else { panic!("not an operator") };
+    expr.clone()
+}
+
+fn edge(live: &LiveSpec, ip: &Arc<Interp>, s: i64, t: i64) -> Vec<u64> {
+    live.action_bits(ip, &[Value::Int(s)], &[Value::Int(t)], 1).unwrap()
+}
+
+#[test]
+fn steps_same_address_replacement() {
+    let (ip, mut live) = fixture("x' = 1");
+    assert_eq!(edge(&live, &ip, 0, 1), [1]);
+    let address = &live as *const LiveSpec;
+    let mut replacement = LiveSpec::default();
+    replacement.action_atoms.push(Atom { expr: other(&ip), env: Env::default() });
+    replacement.from_steps.push(FromSteps::Bounded);
+    live = replacement;
+    assert_eq!(&live as *const LiveSpec, address);
+    assert_eq!(edge(&live, &ip, 0, 1), [0]);
+    assert_eq!(edge(&live, &ip, 0, 2), [1]);
+}
+
+#[test]
+fn steps_changed_atom_count() {
+    let (ip, mut live) = fixture("x' = 1");
+    assert_eq!(edge(&live, &ip, 0, 1), [1]);
+    let atom = live.action_atoms[0].clone();
+    live.action_atoms.push(atom);
+    live.from_steps.push(FromSteps::Bounded);
+    assert_eq!(edge(&live, &ip, 0, 1), [3]);
+    live.action_atoms.truncate(1);
+    assert_eq!(edge(&live, &ip, 0, 1), [1]);
+}
+
+#[test]
+fn steps_replaced_atom_same_count() {
+    let (ip, mut live) = fixture("x' = 1");
+    assert_eq!(edge(&live, &ip, 0, 1), [1]);
+    live.action_atoms[0].expr = other(&ip);
+    assert_eq!(edge(&live, &ip, 0, 1), [0]);
+    assert_eq!(edge(&live, &ip, 0, 2), [1]);
+}
+
+#[test]
+fn steps_repeated_spec_hits_cache_and_clone_resets_it() {
+    let (ip, mut live) = fixture("x' = 1");
+    assert_eq!(edge(&live, &ip, 0, 1), [1]);
+    let cached = STEPS.with(|steps| match &steps.borrow().atoms[0] {
+        AngleSteps::Steps(set, _) => set.clone(),
+        _ => panic!("not enumerated"),
+    });
+    assert_eq!(edge(&live, &ip, 0, 2), [0]);
+    STEPS.with(|steps| {
+        let steps = steps.borrow();
+        let AngleSteps::Steps(set, _) = &steps.atoms[0] else { panic!("not enumerated") };
+        assert!(Arc::ptr_eq(set, &cached));
+    });
+    live = live.clone();
+    assert_eq!(edge(&live, &ip, 0, 1), [1]);
+    STEPS.with(|steps| {
+        let steps = steps.borrow();
+        let AngleSteps::Steps(set, _) = &steps.atoms[0] else { panic!("not enumerated") };
+        assert!(!Arc::ptr_eq(set, &cached));
+    });
+}
+
+#[test]
+fn steps_bounded_fallback_and_policy_mutation() {
+    let (ip, mut live) = fixture(r"x' \in 1..65");
+    for s in 0..i64::from(STEPS_OVER) {
+        assert_eq!(edge(&live, &ip, s, 65), [1]);
+        assert_eq!(edge(&live, &ip, s, 66), [0]);
+    }
+    STEPS.with(|steps| {
+        let steps = steps.borrow();
+        assert_eq!(steps.over, [STEPS_OVER]);
+        assert_eq!(steps.off, [true]);
+    });
+    live.from_steps[0] = FromSteps::Covered;
+    assert_eq!(edge(&live, &ip, 7, 65), [1]);
+    STEPS.with(|steps| {
+        let steps = steps.borrow();
+        assert_eq!(steps.over, [0]);
+        assert_eq!(steps.off, [false]);
+        assert!(matches!(steps.atoms[0], AngleSteps::Steps(..)));
+    });
+}
+
+#[test]
+fn steps_failed_enumeration_preserves_direct_evaluation() {
+    let (ip, live) = fixture("x' = x'");
+    assert_eq!(edge(&live, &ip, 0, 1), [1]);
+    assert_eq!(edge(&live, &ip, 0, 0), [0]);
+    assert_eq!(edge(&live, &ip, 1, 2), [1]);
+    STEPS.with(|steps| {
+        let steps = steps.borrow();
+        assert_eq!(steps.off, [true]);
+        assert!(matches!(steps.atoms[0], AngleSteps::Eval));
+    });
+}
+
+#[test]
+fn steps_sequential_models_clear_failed_enumeration() {
+    let mut model = fixture("x' = x'");
+    assert_eq!(edge(&model.1, &model.0, 0, 1), [1]);
+    model = fixture("x' = 2");
+    assert_eq!(edge(&model.1, &model.0, 0, 1), [0]);
+    assert_eq!(edge(&model.1, &model.0, 0, 2), [1]);
+    STEPS.with(|steps| assert_eq!(steps.borrow().off, [false]));
+}
+
+#[test]
+fn steps_state_enabled_observes_atom_mutation() {
+    let (ip, mut live) = fixture("x' = 1");
+    let enabled = Expr::new(ExprKind::Builtin { op: B::Enabled, args: vec![live.action_atoms[0].expr.clone()] }, Span::default());
+    live.state_atoms.push(StateAtom::Pred(Atom { expr: enabled, env: Env::default() }));
+    live.enabled_steps.push(Some(0));
+    live.check_state.push(0);
+    assert_eq!(live.state_bits(&ip, &[Value::Int(2)], 1, &[]).unwrap(), [1]);
+    live.action_atoms[0].expr = other(&ip);
+    assert_eq!(live.state_bits(&ip, &[Value::Int(2)], 1, &[]).unwrap(), [0]);
+}
+
+#[test]
+fn steps_changed_interpreter_invalidates_same_spec() {
+    let (ip, live) = fixture("x' = 1");
+    assert_eq!(edge(&live, &ip, 0, 1), [1]);
+    let (ip2, _) = fixture("x' = 2");
+    assert_eq!(edge(&live, &ip2, 0, 1), [0]);
+    assert_eq!(edge(&live, &ip2, 0, 2), [1]);
+}
+
+#[test]
+fn steps_cache_tracks_bfs_level() {
+    let dir = tlx_testkit::TempDir::new("live-level");
+    let body = "EXTENDS Naturals, TLC\nVARIABLE x\nA == x' = TLCGet(\"level\")\nAtom == <<A>>_x\n";
+    let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+    let mut prog = tlx_sema::Program::load(&path, &[]).unwrap();
+    let Some(RootSymbol::Def(d)) = prog.lookup_root("Atom") else { panic!("missing Atom") };
+    let DefKind::Op(expr) = &prog.defs[d.idx()].kind else { panic!("not an operator") };
+    let atom = Atom { expr: expr.clone(), env: Env::default() };
+    let ip = Interp::new(prog, Default::default()).unwrap();
+    let mut live = LiveSpec::default();
+    live.action_atoms.push(atom.clone());
+    live.from_steps.push(FromSteps::Bounded);
+    let enabled = Expr::new(ExprKind::Builtin { op: B::Enabled, args: vec![atom.expr] }, Span::default());
+    live.state_atoms.push(StateAtom::Pred(Atom { expr: enabled, env: Env::default() }));
+    live.enabled_steps.push(Some(0));
+    live.check_state.push(0);
+
+    // Same state `x = 1`, different BFS levels: at level 1, A steps to x' = 1 (no change);
+    // at level 2, A steps to x' = 2 (changes x).
+    assert_eq!(live.action_bits(&ip, &[Value::Int(1)], &[Value::Int(2)], 1).unwrap(), [0]);
+    assert_eq!(live.state_bits(&ip, &[Value::Int(1)], 1, &[]).unwrap(), [0]);
+    assert_eq!(live.action_bits(&ip, &[Value::Int(1)], &[Value::Int(2)], 2).unwrap(), [1]);
+    assert_eq!(live.state_bits(&ip, &[Value::Int(1)], 2, &[]).unwrap(), [1]);
+}
+
+#[test]
+fn prune_unreferenced_atoms_compacts_and_keeps_transitive_actions() {
+    let (ip, mut live) = fixture("x' = 1");
+    let a0 = live.action_atoms[0].clone();
+    let a1 = Atom { expr: other(&ip), env: Env::default() };
+    let a2 = a0.clone();
+    // Actions: 0 (dead), 1 (kept transitively via state 1 EnabledVia), 2 (kept via enabled_steps of state 2 + fairness).
+    live.action_atoms.push(a1);
+    live.action_atoms.push(a2);
+    live.from_steps.push(FromSteps::Covered);
+    live.from_steps.push(FromSteps::Bounded);
+
+    let dummy = Atom { expr: Expr::new(ExprKind::Bool(true), Span::default()), env: Env::default() };
+    // States: 0 (dead), 1 (live EnabledVia(1)), 2 (live Pred with enabled_steps=Some(2)).
+    live.state_atoms.push(StateAtom::Pred(dummy.clone()));
+    live.state_atoms.push(StateAtom::EnabledVia(1, dummy.clone()));
+    live.state_atoms.push(StateAtom::Pred(dummy));
+    live.enabled_steps = vec![None, None, Some(2)];
+    live.fairness.push(Fair { strong: false, enabled: 2, taken: 2 });
+
+    let prop = Ltl::And(vec![Ltl::State(1), Ltl::Or(vec![Ltl::True, Ltl::State(0), Ltl::Action(0)])]);
+    live.props.push(("P".into(), prop.clone()));
+    live.alone.push(prop);
+
+    // Prime thread-local STEPS cache before pruning so we verify generation rotation.
+    assert_eq!(edge(&live, &ip, 0, 1), [0b101]);
+    let gen_actions = live.action_atoms.generation.clone();
+    let gen_from = live.from_steps.generation.clone();
+
+    // Only state 1 and state 2 are marked directly; action 1 must survive via EnabledVia(1)
+    // and action 2 via enabled_steps[2] == Some(2).
+    live.prune_unreferenced_atoms(&[1, 2], &[]);
+
+    assert!(!Arc::ptr_eq(&gen_actions, &live.action_atoms.generation));
+    assert!(!Arc::ptr_eq(&gen_from, &live.from_steps.generation));
+    assert_eq!(live.state_atoms.len(), 2);
+    assert_eq!(live.action_atoms.len(), 2);
+    assert_eq!(&*live.from_steps, &[FromSteps::Covered, FromSteps::Bounded]);
+    assert!(matches!(live.state_atoms[0], StateAtom::EnabledVia(0, _)));
+    assert_eq!(live.enabled_steps, vec![None, Some(1)]);
+    assert_eq!((live.fairness[0].enabled, live.fairness[0].taken), (1, 1));
+    // Live atoms compact to 0..2; pruned state/action 0 move to tail index 2
+    // without altering formula structure.
+    let expected_ltl = Ltl::And(vec![Ltl::State(0), Ltl::Or(vec![Ltl::True, Ltl::State(2), Ltl::Action(2)])]);
+    assert_eq!(live.props[0].1, expected_ltl);
+    assert_eq!(live.alone[0], expected_ltl);
+    // After compaction: action 0 is `Other` (`x' = 2`), action 1 is `Atom` (`x' = 1`).
+    assert_eq!(edge(&live, &ip, 0, 1), [0b10]);
+    assert_eq!(edge(&live, &ip, 0, 2), [0b01]);
+}
+
+#[test]
+fn action_equiv_builds_single_action_atom_and_const_eval_error_marks_eval() {
+    let dir = tlx_testkit::TempDir::new("live-equiv-unit");
+    let body = "EXTENDS Integers\n\
+        VARIABLE x\n\
+        Init == x \\in {}\n\
+        Next == UNCHANGED x\n\
+        PropOk == []<>(LET d == 0 IN ((CASE FALSE -> FALSE) <=> (x' = x)))\n\
+        PropErr == (1 \\div 0 = 0) ~> (x = 0)\n";
+    let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+    let cfg_ok = tlx_front::cfg::parse_cfg("INIT Init\nNEXT Next\nPROPERTY PropOk\n").unwrap();
+    let prog_ok = tlx_sema::Program::load(&path, &[]).unwrap();
+    let ip_ok = Interp::new(prog_ok, cfg_ok).unwrap();
+    let model_ok = crate::model::InterpModel::new(ip_ok).unwrap();
+    assert_eq!(model_ok.live.state_atoms.len(), 0);
+    assert_eq!(model_ok.live.action_atoms.len(), 1);
+
+    let cfg_err = tlx_front::cfg::parse_cfg("INIT Init\nNEXT Next\nPROPERTY PropErr\n").unwrap();
+    let prog_err = tlx_sema::Program::load(&path, &[]).unwrap();
+    let ip_err = Interp::new(prog_err, cfg_err).unwrap();
+    let err = match crate::model::InterpModel::new(ip_err) {
+        Ok(_) => panic!("expected startup division-by-zero error"),
+        Err(err) => err,
+    };
+    assert_eq!(err.config, Some(ConfigErrorKind::Eval));
+    assert_eq!(err.kind, tlx_runtime::ErrorKind::DivisionByZero);
+}
+
+#[test]
+fn eval_particles_short_circuits_and_memoizes_inline_and_heap() {
+    for total in [4usize, 70usize] {
+        let mut live = LiveSpec::default();
+        let dummy = Atom { expr: Expr::new(ExprKind::Bool(true), Span::default()), env: Env::default() };
+        for _ in 0..total {
+            live.state_atoms.push(StateAtom::Pred(dummy.clone()));
+        }
+        let last = (total - 1) as u32;
+        let guard = (total - 2) as u32;
+        let pem = 0u32;
+        live.check_state = vec![pem];
+        live.tableau_particles = vec![vec![(guard, true), (last, false)], vec![(guard, false), (pem, true)]];
+
+        let mut calls = vec![0usize; total];
+        let bits = live
+            .eval_state_bits_with(|i| -> Result<bool, ()> {
+                calls[i] += 1;
+                if i == last as usize {
+                    panic!("trailing atom {last} must be short-circuited when guard {guard} is false");
+                }
+                Ok(i == pem as usize)
+            })
+            .unwrap();
+        assert_eq!(calls[pem as usize], 1, "check_state atom reused across particles (total={total})");
+        assert_eq!(calls[guard as usize], 1, "shared tableau atom evaluated once per state (total={total})");
+        assert_eq!(calls[last as usize], 0);
+        assert_eq!(bits[0] & 1, 1);
+        assert_eq!((bits[guard as usize / 64] >> (guard as usize % 64)) & 1, 0);
+        assert_eq!((bits[last as usize / 64] >> (last as usize % 64)) & 1, 0);
+    }
+}

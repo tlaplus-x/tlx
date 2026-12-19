@@ -187,14 +187,11 @@ fn a_property_that_holds_is_not_named() {
 }
 
 #[test]
-fn input_lists_the_tableau_atoms_once() {
-    let props = vec![infinitely_often_zero().remove(0), ("P2".to_string(), Ltl::Eventually(Box::new(Ltl::State(0))))];
-    let alone: Vec<Ltl> = props.iter().map(|(_, f)| f.clone()).collect();
-    let input = LiveInput { props: &props, alone: &alone, fairness: Vec::new(), concrete: false };
-    let atoms = input.tableau_atoms();
-    let mut unique = atoms.clone();
-    unique.dedup();
-    assert_eq!(atoms, unique);
+fn schedule_checks_deduplicates_across_properties() {
+    let props = [infinitely_often_zero().remove(0), ("P2".to_string(), Ltl::Eventually(Box::new(Ltl::State(0))))];
+    let checks = tlx_live::schedule_checks(props.iter().map(|(_, f)| f), &[]);
+    assert_eq!(checks.check_state, vec![0]);
+    assert_eq!(checks.tableau_particles, vec![vec![(0, false)]]);
 }
 
 /// A model whose CONSTRAINT and ACTION_CONSTRAINT fail or hold as told,
