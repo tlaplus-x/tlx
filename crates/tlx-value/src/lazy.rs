@@ -131,4 +131,11 @@ pub trait LazyFcn: Send + Sync + Debug {
     fn kept_lazy(&self) -> bool {
         false
     }
+    /// Whether materializing this function into a concrete function
+    /// (normalization/fingerprinting, TLC's `toFcnRcd()`) wraps body errors
+    /// in `FingerprintException`: true for a plain reducible domain, false
+    /// for a non-plain domain (e.g. `SUBSET S`).
+    fn materialize_in_fingerprint(&self) -> bool {
+        false
+    }
 }

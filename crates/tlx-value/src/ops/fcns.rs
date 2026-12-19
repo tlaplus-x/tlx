@@ -364,6 +364,9 @@ impl LazyFcn for ExceptFcn {
     fn kept_lazy(&self) -> bool {
         self.base.kept_lazy()
     }
+    fn materialize_in_fingerprint(&self) -> bool {
+        self.base.materialize_in_fingerprint()
+    }
 }
 
 /// `[f EXCEPT ![k] = v]` for a single key (the key must be in the domain).

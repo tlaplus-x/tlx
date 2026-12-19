@@ -546,6 +546,10 @@ impl LazyFcn for LambdaFcn {
     fn kept_lazy(&self) -> bool {
         self.kept
     }
+
+    fn materialize_in_fingerprint(&self) -> bool {
+        self.kept || ops::is_plain_fcn_domain(&self.domain)
+    }
 }
 
 /// A recursive function definition `f[x \in S] == body` (memoized).
@@ -555,6 +559,10 @@ pub(crate) struct RecursiveFcn {
     bounds: Vec<Bound>,
     body: Expr,
     domain: Value,
+    /// Whether materializing the domain into a concrete function for
+    /// fingerprinting wraps body errors in `FingerprintException` (plain
+    /// reducible domains and their Cartesian products).
+    plain: bool,
     /// The environment of the definition, without the value cache of `f`
     /// if `f` is a LET definition (`rebind`): that cache holds this
     /// function, which would then hold itself and never be freed (with its
@@ -570,14 +578,16 @@ pub(crate) struct RecursiveFcn {
 
 impl RecursiveFcn {
     pub(crate) fn new(ip: Arc<Interp>, def: DefId, bounds: Vec<Bound>, body: Expr, env: Env, cx: &Ctx) -> EResult<Arc<RecursiveFcn>> {
-        let domain = fn_domain(ip.bound_sets(&bounds, &env, cx)?)?;
+        let sets = ip.bound_sets(&bounds, &env, cx)?;
+        let plain = sets.iter().all(ops::is_plain_fcn_domain);
+        let domain = fn_domain(sets)?;
         let snap = Snap::of(&cx.lazy(false));
         let (env, rebind) = match env.without(let_cache_key(def)) {
             Some(env) => (env, true),
             None => (env, false),
         };
         let memo = LazyMemo::new();
-        Ok(Arc::new_cyclic(|me| RecursiveFcn { ip, def, bounds, body, domain, env, rebind, me: me.clone(), snap, memo }))
+        Ok(Arc::new_cyclic(|me| RecursiveFcn { ip, def, bounds, body, domain, plain, env, rebind, me: me.clone(), snap, memo }))
     }
 }
 
@@ -618,6 +628,10 @@ impl LazyFcn for RecursiveFcn {
 
     fn domain(&self) -> tlx_value::Result<Value> {
         Ok(self.domain.clone())
+    }
+
+    fn materialize_in_fingerprint(&self) -> bool {
+        self.plain
     }
 }
 

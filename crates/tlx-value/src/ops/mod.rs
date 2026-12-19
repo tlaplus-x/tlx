@@ -72,6 +72,18 @@ pub fn is_reducible(s: &Value) -> bool {
     matches!(s, Value::Set(_) | Value::Interval(..)) || matches!(s, Value::LazySet(l) if matches!(**l, LazySet::Enum(_)))
 }
 
+/// Whether `s` is a plain function domain for fingerprinting: an explicit
+/// set or interval, or a Cartesian product of such domains. This is the
+/// domain shape whose full materialization TLC reports as a
+/// `FingerprintException` (`FcnLambdaValue.toFcnRcd()`).
+pub fn is_plain_fcn_domain(s: &Value) -> bool {
+    match s {
+        Value::Set(_) | Value::Interval(..) => true,
+        Value::LazySet(l) => matches!(&**l, LazySet::Product(sets) if sets.iter().all(is_plain_fcn_domain)),
+        _ => false,
+    }
+}
+
 /// Advance `idx`, a strictly increasing combination of indices into `0..n`
 /// (`idx.len() <= n`), to the next combination in lexicographic order;
 /// returns `false`, leaving `idx` unchanged, after the last one. This is the

@@ -100,7 +100,7 @@ pub(crate) fn error_report(e: &ModelError, in_init: bool, run: &Run) -> (u32, St
         }
         _ if simulation => (code::GENERAL, out::unexpected_exception(kind, msg), EXIT_GENERAL_ERROR),
         _ if in_init => (code::GENERAL, out::nested(kind, msg), EXIT_EVAL_ERROR),
-        ErrorContext::NextState if matches!(kind, ErrorKind::General | ErrorKind::Unsupported) => {
+        ErrorContext::NextState if e.in_fingerprint || matches!(kind, ErrorKind::General | ErrorKind::Unsupported) => {
             (code::GENERAL, out::unexpected_exception(kind, msg), EXIT_EVAL_ERROR)
         }
         _ => {

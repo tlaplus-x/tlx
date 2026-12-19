@@ -738,9 +738,10 @@ pub(crate) fn lazy_fcn_to_value(f: &dyn LazyFcn) -> crate::Result<Value> {
         }
     }
     let keys = crate::ops::enumerate_normalized(&dom)?;
+    let in_fingerprint = f.materialize_in_fingerprint();
     let mut pairs = Vec::with_capacity(keys.len());
     for k in keys {
-        let v = f.apply(&k)?;
+        let v = f.apply(&k).map_err(|e| if in_fingerprint { e.in_fingerprint() } else { e })?;
         pairs.push((k, v));
     }
     // (The keys are normalized: sorted and distinct.)

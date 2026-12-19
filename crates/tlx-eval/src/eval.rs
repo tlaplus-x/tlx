@@ -900,10 +900,10 @@ impl Interp {
             if budgeted {
                 crate::interp::tick_eval_fuel()?;
             }
-            let env2 = self.bind_fn_args(bounds, &x, env)?;
-            pairs.push((x, eval_body(&env2)?));
+            let env2 = self.bind_fn_args(bounds, &x, env).map_err(EvalError::in_fingerprint)?;
+            pairs.push((x, eval_body(&env2).map_err(EvalError::in_fingerprint)?));
         }
-        Ok(Value::fcn_over(&domain, pairs)?)
+        Value::fcn_over(&domain, pairs).map_err(|e| EvalError::from(e).in_fingerprint())
     }
 
     pub(super) fn fn_construct(self: &Arc<Self>, bounds: &[Bound], body: &Expr, env: &Env, cx: &Ctx) -> EResult<Value> {

@@ -624,12 +624,14 @@ impl InterpModel {
 
     /// Format an evaluation error with its source location.
     pub fn error(&self, e: EvalError) -> ModelError {
-        match e.span {
+        let in_fingerprint = e.in_fingerprint;
+        let err = match e.span {
             // (TLC's errors of a specific kind do not show a location.)
             Some(sp) if matches!(e.kind, tlx_runtime::ErrorKind::General | tlx_runtime::ErrorKind::FunctionDomain) => {
                 ModelError::of_kind(e.kind, format!("{}\n{}", e.message, tlx_sema::source::begin_text(sp, &self.module_name(sp))))
             }
             _ => ModelError::of_kind(e.kind, e.into_message()),
-        }
+        };
+        err.with_in_fingerprint(in_fingerprint)
     }
 }

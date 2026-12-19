@@ -9,6 +9,10 @@ pub struct ValueError {
     /// The class of the error: TLC reports some of them with their own
     /// message codes (tlc2.output.EC).
     pub kind: ValueErrorKind,
+    /// Whether the failure occurred while materializing a plain-domain
+    /// function for state fingerprinting (TLC's `FcnLambdaValue.toFcnRcd()`
+    /// wrapping the body error in `FingerprintException`).
+    pub in_fingerprint: bool,
     msg: Msg,
 }
 
@@ -49,17 +53,25 @@ pub enum ValueErrorKind {
 
 impl ValueError {
     pub fn new(message: impl Into<String>) -> ValueError {
-        ValueError { msg: Msg::Text(message.into()), kind: ValueErrorKind::General }
+        ValueError { kind: ValueErrorKind::General, in_fingerprint: false, msg: Msg::Text(message.into()) }
     }
 
     pub fn of_kind(kind: ValueErrorKind, message: impl Into<String>) -> ValueError {
-        ValueError { msg: Msg::Text(message.into()), kind }
+        ValueError { kind, in_fingerprint: false, msg: Msg::Text(message.into()) }
     }
 
     /// The message is built by `f` each time it is read (see `Msg::Lazy`);
     /// nothing is cached.
     pub fn lazy(kind: ValueErrorKind, f: impl Fn() -> String + Send + Sync + 'static) -> ValueError {
-        ValueError { msg: Msg::Lazy(Arc::new(f)), kind }
+        ValueError { kind, in_fingerprint: false, msg: Msg::Lazy(Arc::new(f)) }
+    }
+
+    /// Mark that this error arose while materializing a function for state
+    /// fingerprinting (TLC's `FingerprintException`).
+    #[cold]
+    pub fn in_fingerprint(mut self) -> ValueError {
+        self.in_fingerprint = true;
+        self
     }
 
     /// The message text (a lazy error builds it now, by its closure).
