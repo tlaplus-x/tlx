@@ -100,8 +100,10 @@ impl Program {
                 };
                 return self.op_appl(env, prefix, name, args, path, in_arg, span);
             }
-            // Labels have no meaning for evaluation.
-            A::Label { body, .. } => return self.expr(env, body),
+            // Labels have no runtime meaning, but they wrap the expression in
+            // SANY's `LabelNode`: preserve that opacity for `SPECIFICATION` and
+            // `PROPERTY` splitting and report diagnostics at the label's span.
+            A::Label { body, .. } => return Ok(self.expr(env, body)?.with_label(span)),
             A::Lambda { params, body } => {
                 let (params, body) = self.scoped(env, |p, env| (p.bind_names(env, params), p.expr(env, body)));
                 ExprKind::Lambda { params, body: body? }

@@ -242,9 +242,10 @@ fn run(prepared: Prepared, started: Instant) -> ExitCode {
         let opts = a.options(1, false);
         out::info(code::TLC_COMPUTING_INIT, "Computing initial states...");
         let r = explore(&model, &opts);
-        // (Unless the fingerprint set filled up while computing them: the
-        // capacity error is the more accurate report, and `finish` gives it.)
-        if r.stats.distinct > 0 && !matches!(r.outcome, Outcome::FpSetFull { .. }) {
+        // (Only after a successful nonempty initial-state exploration: an
+        // initial-state failure, capacity error or evaluation error decides
+        // the exit status, and `finish` reports it.)
+        if r.stats.distinct > 0 && matches!(r.outcome, Outcome::Ok) {
             print_continued_violations(&model, &r, a.render_opts());
             out::error(code::TLC_STATES_AND_NO_NEXT_ACTION, "No next state actions defined to generate successor states from.");
             print_finished(started);

@@ -182,6 +182,7 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<InterpModel, ExitCod
             Some(tlx_eval::ConfigErrorKind::Tautology) => (code::TLC_LIVE_FORMULA_TAUTOLOGY, EXIT_LIVENESS_EVAL),
             Some(tlx_eval::ConfigErrorKind::PropertyFalse) => (code::TLC_CONFIG_ID_HAS_VALUE, EXIT_CONFIG_ERROR),
             Some(tlx_eval::ConfigErrorKind::SpecTrivial) => (code::TLC_CONFIG_SPEC_IS_TRIVIAL, EXIT_CONFIG_ERROR),
+            Some(tlx_eval::ConfigErrorKind::MissingNext) => (code::TLC_CONFIG_MISSING_NEXT, EXIT_CONFIG_ERROR),
             Some(tlx_eval::ConfigErrorKind::Eval) => (out::kind_code(e.kind), EXIT_EVAL_ERROR),
             None => (code::GENERAL, EXIT_SETUP_ERROR),
         };

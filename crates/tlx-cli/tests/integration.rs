@@ -132,6 +132,7 @@ fn all_test_files_registered() {
         "integration",
         "java_only",
         "keyed_fd_choose_sym",
+        "labelled_property",
         "lazy_fcn_application",
         "live_coverage",
         "live_edges",

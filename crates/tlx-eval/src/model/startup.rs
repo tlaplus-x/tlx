@@ -21,7 +21,12 @@ use crate::{
 /// Returns `Some((value, display_name))` using the written name of the
 /// literal/constant/definition. Compound expressions such as `1 = 2`
 /// return `None` so they remain checked as state predicates, matching TLC.
+/// A labelled expression is SANY's `LabelNode`, never a pre-evaluated
+/// `BoolValue` atom in `SpecProcessor`.
 pub(super) fn trivial_bool_conjunct(ip: &Arc<Interp>, e: &Expr) -> Option<(bool, String)> {
+    if e.labeled {
+        return None;
+    }
     match &*e.kind {
         ExprKind::Bool(b) => Some((*b, if *b { "TRUE" } else { "FALSE" }.to_string())),
         ExprKind::Const(c) => match ip.eval(e, &Env::default(), &Ctx::NONE) {
@@ -114,7 +119,7 @@ impl InterpModel {
             return SpecInit::Some;
         }
         let conjuncts = match &*self.init.kind {
-            ExprKind::And(es) => es.as_slice(),
+            ExprKind::And(es) if !self.init.labeled => es.as_slice(),
             _ => std::slice::from_ref(&self.init),
         };
         let mut left = false;

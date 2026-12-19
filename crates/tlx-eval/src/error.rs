@@ -17,6 +17,10 @@ pub enum ConfigErrorKind {
     /// A temporal `PROPERTY` is trivially true (e.g. quantified over `{}`)
     /// (`EC.TLC_LIVE_FORMULA_TAUTOLOGY`, exit 77).
     Tautology,
+    /// A configuration with no next-state action also has invariants,
+    /// action properties or temporal properties requiring one
+    /// (`EC.TLC_CONFIG_MISSING_NEXT`, exit 151).
+    MissingNext,
     /// A TLA+ expression evaluation error raised during startup model/liveness
     /// translation (`EXIT_EVAL_ERROR`, exit 75).
     Eval,

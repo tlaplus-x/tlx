@@ -80,7 +80,9 @@ fn is_state_level(ip: &Interp, e: &Expr, seen: &mut Vec<DefId>) -> bool {
 /// see `Interp::split_actions`); the temporal conjuncts other than
 /// `[][Next]_vars` (fairness, ...) go to `temporal`; the initial parts to
 /// `inits`, each with the INSTANCE statement it is under. `under`: the
-/// INSTANCE statement `e` is under, if any.
+/// INSTANCE statement `e` is under, if any. A labelled expression is SANY's
+/// `LabelNode`, which `SpecProcessor.processConfigSpec` does not decompose:
+/// it stays one initial part (if state-level) or one temporal conjunct.
 pub(super) type NextPart = (Expr, Expr, Option<Span>);
 
 pub(super) fn split_spec(
@@ -91,6 +93,14 @@ pub(super) fn split_spec(
     next: &mut Option<NextPart>,
     temporal: &mut Vec<Expr>,
 ) {
+    if e.labeled {
+        if is_temporal(ip, e) {
+            temporal.push(e.clone());
+        } else {
+            inits.push((e.clone(), under));
+        }
+        return;
+    }
     match &*e.kind {
         ExprKind::And(es) => es.iter().for_each(|c| split_spec(ip, c, under, inits, next, temporal)),
         ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => match temporal_body(ip, *d) {

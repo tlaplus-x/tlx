@@ -55,6 +55,10 @@ path = "tests/action_split_fuel.rs"
 name = "subset_bound_stream"
 path = "tests/subset_bound_stream.rs"
 
+[[test]]
+name = "labelled_property"
+path = "tests/labelled_property.rs"
+
 [dependencies]
 tlx-base.workspace = true
 tlx-front.workspace = true

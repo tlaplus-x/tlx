@@ -77,7 +77,7 @@ fn hir_arena_indexes_applications_and_nested_expressions() {
     }
     let synthetic = tlx_sema::hir::Expr::new(ExprKind::Num(42), Default::default());
     assert!(prog.expr_id(&synthetic).is_none());
-    assert_eq!(std::mem::size_of::<tlx_sema::hir::Expr>(), 32);
+    assert_eq!(std::mem::size_of::<tlx_sema::hir::Expr>(), 40);
 }
 
 #[test]
