@@ -19,6 +19,10 @@ pub struct ModelError {
     /// error). Used by pipelined expansion to avoid over-counting when an
     /// earlier buffered successor already stopped the search.
     pub counted_generated: bool,
+    /// Whether the failure occurred while materializing a plain-domain
+    /// function for state fingerprinting (TLC's `FcnLambdaValue.toFcnRcd()`
+    /// wrapping the body error in `FingerprintException`).
+    pub in_fingerprint: bool,
 }
 
 impl PartialEq for ModelError {
@@ -99,7 +103,14 @@ impl ModelError {
     }
 
     pub fn of_kind(kind: ErrorKind, message: impl Into<String>) -> ModelError {
-        ModelError { message: message.into(), kind, context: ErrorContext::Other, counted_generated: false }
+        ModelError { message: message.into(), kind, context: ErrorContext::Other, counted_generated: false, in_fingerprint: false }
+    }
+
+    /// Record whether the failure came from function materialization during
+    /// fingerprinting (TLC's `FingerprintException` / `toFcnRcd()`).
+    pub fn with_in_fingerprint(mut self, in_fingerprint: bool) -> ModelError {
+        self.in_fingerprint = in_fingerprint;
+        self
     }
 
     /// Mark that the model already counted the failing state in
