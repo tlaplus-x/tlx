@@ -565,22 +565,6 @@ impl Observed<'_> {
     }
 }
 
-/// The liveness atoms: the predicates the search evaluates on the states
-/// and steps of the behavior graph it records.
-fn live_atoms(base: &InterpModel) -> impl Iterator<Item = &hir::Expr> {
-    live_atoms_in(base).map(|(e, _)| e)
-}
-
-/// The liveness atoms, with their environments.
-fn live_atoms_in(base: &InterpModel) -> impl Iterator<Item = (&hir::Expr, &Env)> {
-    use tlx_eval::model::liveness::StateAtom;
-    let live = &base.live;
-    let state = live.state_atoms.iter().map(|a| match a {
-        StateAtom::Pred(a) | StateAtom::EnabledVia(_, a) => (&a.expr, &a.env),
-    });
-    state.chain(live.action_atoms.iter().map(|a| (&a.expr, &a.env)))
-}
-
 /// The expressions the search evaluates on states and steps (all but the
 /// initial predicate and the liveness atoms), with their environments.
 fn search_exprs(base: &InterpModel) -> impl Iterator<Item = (&hir::Expr, &Env)> {
@@ -921,7 +905,7 @@ fn random_walks(
 /// its variables can take (`StringMakers::for_states`: `Tail`, `SubSeq`
 /// and `\o` on sequences do not count).
 fn model_strings(base: &InterpModel) -> StringMakers<'_> {
-    let actions: Vec<(&hir::Expr, &Env)> = search_exprs(base).chain(live_atoms_in(base)).collect();
+    let actions: Vec<(&hir::Expr, &Env)> = search_exprs(base).chain(base.live.atoms()).collect();
     StringMakers::for_states(&base.ip, base.init_expr(), &actions)
 }
 
@@ -941,7 +925,7 @@ fn search_makes_strings(base: &InterpModel, strings: &StringMakers) -> bool {
 /// Whether evaluating the liveness atoms (on the states and steps of the
 /// behavior graph) may create strings.
 fn live_makes_strings(base: &InterpModel, strings: &StringMakers) -> bool {
-    live_atoms_in(base).any(|(e, env)| strings.expr_in(e, env))
+    base.live.atoms().any(|(e, env)| strings.expr_in(e, env))
 }
 
 /// Whether the report of a faithful pre-run that ends before its budget is
@@ -959,7 +943,7 @@ fn reuse_ok(base: &InterpModel, opts: &Options) -> bool {
         && opts.spill.mode() != SpillMode::Always
         && !opts.fp.fixed
         && !base.search_is_volatile()
-        && !base.exprs_are_volatile(live_atoms(base).cloned().collect())
+        && !base.live_atoms_have_effects()
 }
 
 /// Whether generating the states may create strings: in the initial

@@ -217,6 +217,13 @@ pub trait AtomBits<S> {
     fn has_action_atoms(&self) -> bool {
         true
     }
+    /// Whether any state or action atom may evaluate effectful builtins
+    /// (`TLCGet`/`TLCSet`, `Print`/`PrintT`, IO, random, `TLCExt!Trace`).
+    /// When `true`, workers defer `edges.successor` and `edges.found` until the
+    /// source state's entire expansion passes generation and safety checks.
+    fn has_effects(&self) -> bool {
+        false
+    }
     /// Optional store-free staging of `t` so constraint-rejected candidates
     /// can release their value-store handles while preserving `action_staged`
     /// evaluation under final `TLCGet("stats")` statistics.
@@ -445,6 +452,33 @@ impl<'m, S> EdgeRec<'m, S> {
             Err(e) if e.is_store_full() => return Err(e),
             Err(e) => return self.fail(e),
         };
+        self.record_step(b, fp, action, in_model);
+        Ok(())
+    }
+
+    /// Like `successor`, for a constraint-rejected step (`in_model == false`)
+    /// whose target state was staged store-free via `AtomBits::stage_state`.
+    pub(super) fn successor_rejected_staged(
+        &mut self,
+        s: &S,
+        staged: &(dyn std::any::Any + Send + Sync),
+        fp: u64,
+        action: u32,
+    ) -> Result<(), ModelError> {
+        if self.failed {
+            return Ok(());
+        }
+        let b = match self.atoms.action_staged(s, staged) {
+            Ok(b) => b,
+            Err(e) if e.is_store_full() => return Err(e),
+            Err(e) => return self.fail(e),
+        };
+        self.record_step(b, fp, action, false);
+        Ok(())
+    }
+
+    #[inline]
+    fn record_step(&mut self, b: Vec<u64>, fp: u64, action: u32, in_model: bool) {
         let p = self.actions.intern(b);
         if in_model {
             self.cur_fps.push(fp);
@@ -462,7 +496,6 @@ impl<'m, S> EdgeRec<'m, S> {
                 self.cut_acts.push(action);
             }
         }
-        Ok(())
     }
 
     /// With `masks`: the decided atoms of the steps to a state that several

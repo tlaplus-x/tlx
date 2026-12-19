@@ -303,7 +303,7 @@ fn subst(ip: &Interp, e: &mut Expr, map: &HashMap<LocalId, Expr>) -> bool {
 /// Whether any expression in `stack` or operator/thunk binding in `envs`
 /// transitively reaches a builtin matching `matches_builtin` (or an unresolved
 /// `DefKind::Pending`).
-fn reaches_builtin(ip: &Interp, mut stack: Vec<Expr>, envs: &[&Env], mut matches_builtin: impl FnMut(B) -> bool) -> bool {
+pub(super) fn reaches_builtin(ip: &Interp, mut stack: Vec<Expr>, envs: &[&Env], mut matches_builtin: impl FnMut(B) -> bool) -> bool {
     use crate::env::{Binding, OpVal};
     use std::collections::HashSet;
 

@@ -134,6 +134,9 @@ impl AtomBits<EState> for EncModel {
     fn has_action_atoms(&self) -> bool {
         !self.base.live.action_atoms.is_empty()
     }
+    fn has_effects(&self) -> bool {
+        self.base.has_effects()
+    }
     fn stage_state(&self, t: &EState) -> Option<Box<dyn std::any::Any + Send + Sync>> {
         self.check_state_model(t);
         self.value_store().is_some().then(|| Box::new(self.values(t)) as Box<dyn std::any::Any + Send + Sync>)
