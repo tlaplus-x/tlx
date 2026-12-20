@@ -341,6 +341,23 @@ pub(crate) fn block_report_sigpipe() {
 mod tests {
     use super::{huge_pages_off, ts_calloc, ts_free, ts_malloc, ts_realloc};
 
+    // Test-only mimalloc C entry points from `mimalloc.h` (mimalloc 3.5.3).
+    extern "C" {
+        fn mi_version() -> std::ffi::c_int;
+        fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+        fn mi_reserve_os_memory_ex(
+            size: usize,
+            commit: bool,
+            allow_large: bool,
+            exclusive: bool,
+            arena_id: *mut *mut std::ffi::c_void,
+        ) -> std::ffi::c_int;
+        fn mi_arena_contains(arena_id: *mut std::ffi::c_void, p: *const std::ffi::c_void) -> bool;
+        fn mi_heap_new_in_arena(arena_id: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        fn mi_heap_malloc(heap: *mut std::ffi::c_void, size: usize) -> *mut std::ffi::c_void;
+        fn mi_heap_delete(heap: *mut std::ffi::c_void);
+    }
+
     #[test]
     fn huge_pages_off_under_small_budgets() {
         const MIB: usize = 1 << 20;
@@ -400,5 +417,71 @@ mod tests {
         tlx_base::heap::flush_current_thread();
         assert_eq!(tlx_base::heap::live_heap_bytes(), baseline);
         drop(std::hint::black_box(anchor));
+    }
+
+    #[test]
+    fn mimalloc_supports_16gib_arenas_and_purge_delay_option() {
+        if !std::env::args().any(|a| a == "--exact") {
+            let exe = std::env::current_exe().expect("test binary path");
+            let st = std::process::Command::new(exe)
+                .args(["--exact", "process::tests::mimalloc_supports_16gib_arenas_and_purge_delay_option", "--nocapture"])
+                .env_remove("MIMALLOC_PURGE_DELAY")
+                .status()
+                .expect("spawn isolated mimalloc child");
+            assert!(st.success(), "isolated mimalloc child failed: {st}");
+            return;
+        }
+        // SAFETY: `mi_version` is a pure query with no preconditions.
+        assert!(unsafe { mi_version() } >= 30400, "expected mimalloc >= 3.4.0");
+        super::set_purge_delay();
+        // SAFETY: `MI_OPTION_PURGE_DELAY` is a valid option index in the linked
+        // mimalloc library and `mi_option_get` is a plain query.
+        assert_eq!(unsafe { mi_option_get(super::MI_OPTION_PURGE_DELAY) }, super::PURGE_DELAY_MS);
+        let mut tiny_arena: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: `mi_reserve_os_memory_ex` accepts any size and writes only
+        // the out-parameter on success.
+        let tiny_rc = unsafe { mi_reserve_os_memory_ex(4096, false, false, true, &mut tiny_arena) };
+        assert_ne!(tiny_rc, 0, "sub-minimum arena reservation must fail, got arena {tiny_arena:?}");
+        #[cfg(all(unix, target_pointer_width = "64"))]
+        {
+            // 16 GiB = 262,144 64-KiB slices: the exact arena size rejected by
+            // mimalloc 3.3.2's `info_slices >= MI_ARENA_MAX_CHUNK_OBJ_SLICES`.
+            let mut arena16: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: uncommitted (`commit = false`) reservation maps PROT_NONE
+            // virtual space and commits only mimalloc's slice-bitmap header;
+            // `arena16` is a valid out-parameter.
+            let rc16 = unsafe { mi_reserve_os_memory_ex(16usize << 30, false, false, true, &mut arena16) };
+            assert_eq!(rc16, 0, "16 GiB exclusive arena reservation failed");
+            assert!(!arena16.is_null());
+            // SAFETY: `arena16` is a live exclusive arena reserved above.
+            let heap = unsafe { mi_heap_new_in_arena(arena16) };
+            assert!(!heap.is_null(), "exclusive heap creation in 16 GiB arena failed");
+            for size in [1000usize, 64 << 10] {
+                // SAFETY: `heap` is a live exclusive heap from above; any size
+                // is accepted.
+                let p = unsafe { mi_heap_malloc(heap, size) };
+                assert!(!p.is_null(), "allocation of {size} bytes in 16 GiB arena failed");
+                // SAFETY: `p` is a live allocation of `size` bytes from `heap`,
+                // so writing `size` bytes stays within its bounds.
+                unsafe { std::ptr::write_bytes(p.cast::<u8>(), 0xa5, size) };
+                // SAFETY: `arena16` and `p` are a live arena id and a live
+                // pointer returned from that arena.
+                assert!(unsafe { mi_arena_contains(arena16, p) });
+                // SAFETY: `p` is a live block returned by `mi_heap_malloc`.
+                unsafe { super::mi_free(p) };
+            }
+            // SAFETY: `heap` is a live exclusive heap created above.
+            unsafe { mi_heap_delete(heap) };
+
+            // 24 GiB > 16 GiB exercises the multi-subarena split of
+            // `mi_manage_os_memory_ex2`.
+            let mut arena24: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: uncommitted exclusive reservation as above; 24 GiB is
+            // split into 16 GiB + 8 GiB sub-arenas without touching physical
+            // RSS.
+            let rc24 = unsafe { mi_reserve_os_memory_ex(24usize << 30, false, false, true, &mut arena24) };
+            assert_eq!(rc24, 0, "24 GiB exclusive arena reservation failed");
+            assert!(!arena24.is_null());
+        }
     }
 }
