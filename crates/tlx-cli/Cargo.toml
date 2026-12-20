@@ -80,7 +80,7 @@ tlx-runtime.workspace = true
 tlx-compile.workspace = true
 tlx-live.workspace = true
 tlx-value.workspace = true
-mimalloc = "0.1.52"
+mimalloc = { package = "mold-mimalloc", version = "0.1.52" }
 libc = "0.2"
 
 [features]
