@@ -10,7 +10,7 @@ impl InterpModel {
     /// Certify a disjoint product of full key permutation groups via
     /// `FreshAllocSymCertificate` (supporting both full-state and omitting
     /// tuple-`VIEW` quotients). Does not install the group.
-    pub fn fresh_alloc_symmetry_certificate(&self, groups: &[tlx_sema::optimize::SymGroup]) -> Option<SymmetryCertificate> {
+    pub(crate) fn fresh_alloc_symmetry_certificate(&self, groups: &[tlx_sema::optimize::SymGroup]) -> Option<SymmetryCertificate> {
         if !self.live.is_empty() || self.state_projection || self.tau_action_count > 0 {
             return None;
         }
@@ -37,7 +37,10 @@ impl InterpModel {
     /// full `Permutations(K)` on the allocator sort `K` via
     /// `FreshAllocSymCertificate` (supporting both full-state and omitting
     /// tuple-`VIEW` quotients). Does not install the subgroup.
-    pub fn fresh_alloc_subgroup_symmetry_certificate(&self, subgroup: &tlx_sema::optimize::SymSubgroup) -> Option<SymmetryCertificate> {
+    pub(super) fn fresh_alloc_subgroup_symmetry_certificate(
+        &self,
+        subgroup: &tlx_sema::optimize::SymSubgroup,
+    ) -> Option<SymmetryCertificate> {
         if !self.live.is_empty() || self.state_projection || self.tau_action_count > 0 {
             return None;
         }

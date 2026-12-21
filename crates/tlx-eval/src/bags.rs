@@ -66,7 +66,11 @@ fn add_counts(x: i64, y: i64) -> EResult<i64> {
 /// which fails for values of different kinds (`"c" = 3`), as Bags.java's
 /// linear searches do.
 fn find_key<'a>(k: &Value, keys: impl Iterator<Item = &'a Value>) -> EResult<Option<usize>> {
+    let fueled = crate::interp::eval_fuel_active();
     for (i, x) in keys.enumerate() {
+        if fueled {
+            crate::interp::tick_eval_fuel()?;
+        }
         if tlx_value::order::eq_tlc(k, x)? {
             return Ok(Some(i));
         }
@@ -88,14 +92,14 @@ fn to_value(acc: Vec<(Value, i64)>) -> EResult<Value> {
     Ok(Value::fcn_rcd_from_pairs(acc.into_iter().map(|(k, n)| (k, Value::Int(n))).collect())?)
 }
 
-pub fn is_a_bag(b: &Value) -> EResult<Value> {
+pub(crate) fn is_a_bag(b: &Value) -> EResult<Value> {
     Ok(Value::Bool(match pairs(b)? {
         None => false,
         Some(ps) => ps.iter().all(|(_, v)| matches!(v, Value::Int(i) if *i > 0)),
     }))
 }
 
-pub fn bag_cardinality(b: &Value) -> EResult<Value> {
+pub(crate) fn bag_cardinality(b: &Value) -> EResult<Value> {
     let ps = fcn_pairs(b, "BagCardinality", "a function with a finite domain")?;
     let mut n = 0;
     for (_, v) in &ps {
@@ -108,7 +112,7 @@ pub fn bag_cardinality(b: &Value) -> EResult<Value> {
 }
 
 /// `BagIn(e, B)` (`copies > 0`) and `CopiesIn(e, B)` (the count, 0 if absent).
-pub fn bag_in(e: &Value, b: &Value, copies: bool) -> EResult<Value> {
+pub(crate) fn bag_in(e: &Value, b: &Value, copies: bool) -> EResult<Value> {
     let op = if copies { "CopiesIn" } else { "BagIn" };
     // (TLC fails with a NullPointerException on a non-function.)
     let ps = pairs(b)?.ok_or_else(|| EvalError::new(format!("The second argument of {op} should be a bag, but instead it is:\n{b}")))?;
@@ -121,7 +125,7 @@ pub fn bag_in(e: &Value, b: &Value, copies: bool) -> EResult<Value> {
 }
 
 /// `B1 (+) B2`.
-pub fn bag_cup(b1: &Value, b2: &Value) -> EResult<Value> {
+pub(crate) fn bag_cup(b1: &Value, b2: &Value) -> EResult<Value> {
     if !matches!(is_a_bag(b1)?, Value::Bool(true)) {
         return Err(not_a_bag("first", "(+)", b1));
     }
@@ -145,7 +149,7 @@ pub fn bag_cup(b1: &Value, b2: &Value) -> EResult<Value> {
 }
 
 /// `B1 (-) B2`: the elements of B1 whose count stays positive.
-pub fn bag_diff(b1: &Value, b2: &Value) -> EResult<Value> {
+pub(crate) fn bag_diff(b1: &Value, b2: &Value) -> EResult<Value> {
     let p1 = pairs(b1)?.ok_or_else(|| not_a_bag("first", "(-)", b1))?;
     let p2 = pairs(b2)?.ok_or_else(|| not_a_bag("second", "(-)", b2))?;
     let mut acc = Vec::new();
@@ -163,7 +167,7 @@ pub fn bag_diff(b1: &Value, b2: &Value) -> EResult<Value> {
 }
 
 /// `BagUnion(S)`: the sum of the (distinct) bags in S.
-pub fn bag_union(s: &Value) -> EResult<Value> {
+pub(crate) fn bag_union(s: &Value) -> EResult<Value> {
     let bags = ops::enumerate_normalized(s)
         .map_err(|_| EvalError::active_speculative_abort().unwrap_or_else(|| wrong_value("BagUnion", "a finite enumerable set", s)))?;
     match bags.len() {
@@ -189,7 +193,7 @@ pub fn bag_union(s: &Value) -> EResult<Value> {
 }
 
 /// `B1 \sqsubseteq B2`.
-pub fn sq_subseteq(b1: &Value, b2: &Value) -> EResult<Value> {
+pub(crate) fn sq_subseteq(b1: &Value, b2: &Value) -> EResult<Value> {
     let p1 = fcn_pairs(b1, "\\sqsubseteq", "a function with a finite domain")?;
     let p2 = fcn_pairs(b2, "\\sqsubseteq", "a function with a finite domain")?;
     for (k, v) in p1 {
@@ -205,12 +209,12 @@ pub fn sq_subseteq(b1: &Value, b2: &Value) -> EResult<Value> {
     Ok(Value::TRUE)
 }
 
-pub fn bag_to_set(b: &Value) -> EResult<Value> {
+pub(crate) fn bag_to_set(b: &Value) -> EResult<Value> {
     fcn_pairs(b, "BagToSet", "a function with a finite domain")?;
     Ok(ops::domain(b)?)
 }
 
-pub fn set_to_bag(s: &Value) -> EResult<Value> {
+pub(crate) fn set_to_bag(s: &Value) -> EResult<Value> {
     let elems = ops::enumerate_normalized(s).map_err(|_| {
         EvalError::active_speculative_abort().unwrap_or_else(|| wrong_value("BagToSet", "a function with a finite domain", s))
     })?;
@@ -218,7 +222,7 @@ pub fn set_to_bag(s: &Value) -> EResult<Value> {
 }
 
 /// The pairs of `BagOfAll`'s / `FoldBag`'s bag argument.
-pub fn bag_pairs(b: &Value, op: &str) -> EResult<Vec<(Value, Value)>> {
+pub(crate) fn bag_pairs(b: &Value, op: &str) -> EResult<Vec<(Value, Value)>> {
     pairs(b)?
         .ok_or_else(|| arg_err(format!("The second argument of {op} should be a function with a finite domain, but instead it is:\n{b}")))
 }
@@ -227,7 +231,7 @@ pub fn bag_pairs(b: &Value, op: &str) -> EResult<Vec<(Value, Value)>> {
 /// Bags.java, the counts are not checked: an image seen once keeps its
 /// count as is (`BagOfAll(LAMBDA x : x, <<"a", 3>>)` is `<<"a", 3>>`), and
 /// only counts added up must be integers (a cast to IntValue).
-pub fn bag_of_images(images: Vec<(Value, Value)>, b: &Value) -> EResult<Value> {
+pub(crate) fn bag_of_images(images: Vec<(Value, Value)>, b: &Value) -> EResult<Value> {
     let mut acc: Vec<(Value, Value)> = Vec::new();
     for (k, v) in images {
         match find_key(&k, acc.iter().map(|(x, _)| x))? {

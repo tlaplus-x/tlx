@@ -460,46 +460,46 @@ pub enum ExprKind {
 
 /// Canonical operator names used in `ExprKind::OpAppl` for built-in symbols.
 /// The CST lowering must map every alias to exactly one of these.
-pub mod opnames {
+pub(crate) mod opnames {
     // TLA+ core (always in scope)
-    pub const EQ: &str = "=";
-    pub const NEQ: &str = "/="; // also `#`
-    pub const IN: &str = "\\in";
-    pub const NOTIN: &str = "\\notin";
-    pub const NOT: &str = "~"; // also `\lnot`, `\neg`
-    pub const IMPLIES: &str = "=>";
-    pub const EQUIV: &str = "<=>"; // also `\equiv`
-    pub const PRIME: &str = "'";
-    pub const UNCHANGED: &str = "UNCHANGED";
-    pub const ENABLED: &str = "ENABLED";
-    pub const SUBSET: &str = "SUBSET"; // powerset
-    pub const UNION: &str = "UNION"; // big union
-    pub const DOMAIN: &str = "DOMAIN";
-    pub const CUP: &str = "\\cup"; // also `\union`
-    pub const CAP: &str = "\\cap"; // also `\intersect`
-    pub const SETMINUS: &str = "\\"; // set difference
-    pub const SUBSETEQ: &str = "\\subseteq";
-    pub const TIMES: &str = "\\X"; // also `\times`; n-ary when unparenthesized
-    pub const ALWAYS: &str = "[]";
-    pub const EVENTUALLY: &str = "<>";
-    pub const LEADSTO: &str = "~>";
-    pub const COMPOSE: &str = "\\cdot";
+    pub(crate) const EQ: &str = "=";
+    pub(crate) const NEQ: &str = "/="; // also `#`
+    pub(crate) const IN: &str = "\\in";
+    pub(crate) const NOTIN: &str = "\\notin";
+    pub(crate) const NOT: &str = "~"; // also `\lnot`, `\neg`
+    pub(crate) const IMPLIES: &str = "=>";
+    pub(crate) const EQUIV: &str = "<=>"; // also `\equiv`
+    pub(crate) const PRIME: &str = "'";
+    pub(crate) const UNCHANGED: &str = "UNCHANGED";
+    pub(crate) const ENABLED: &str = "ENABLED";
+    pub(crate) const SUBSET: &str = "SUBSET"; // powerset
+    pub(crate) const UNION: &str = "UNION"; // big union
+    pub(crate) const DOMAIN: &str = "DOMAIN";
+    pub(crate) const CUP: &str = "\\cup"; // also `\union`
+    pub(crate) const CAP: &str = "\\cap"; // also `\intersect`
+    pub(crate) const SETMINUS: &str = "\\"; // set difference
+    pub(crate) const SUBSETEQ: &str = "\\subseteq";
+    pub(crate) const TIMES: &str = "\\X"; // also `\times`; n-ary when unparenthesized
+    pub(crate) const ALWAYS: &str = "[]";
+    pub(crate) const EVENTUALLY: &str = "<>";
+    pub(crate) const LEADSTO: &str = "~>";
+    pub(crate) const COMPOSE: &str = "\\cdot";
     // Standard modules (resolved only if the module is in scope)
-    pub const PLUS: &str = "+";
-    pub const MINUS: &str = "-";
-    pub const NEG: &str = "-."; // unary minus
-    pub const MUL: &str = "*";
-    pub const POW: &str = "^";
-    pub const DIV: &str = "\\div";
-    pub const MOD: &str = "%";
-    pub const LT: &str = "<";
-    pub const GT: &str = ">";
-    pub const LE: &str = "<="; // also `=<`, `\leq`
-    pub const GE: &str = ">="; // also `\geq`
-    pub const DOTDOT: &str = "..";
-    pub const CONCAT: &str = "\\o"; // also `\circ`
-    pub const COLONGT: &str = ":>";
-    pub const ATAT: &str = "@@";
+    pub(crate) const PLUS: &str = "+";
+    pub(crate) const MINUS: &str = "-";
+    pub(crate) const NEG: &str = "-."; // unary minus
+    pub(crate) const MUL: &str = "*";
+    pub(crate) const POW: &str = "^";
+    pub(crate) const DIV: &str = "\\div";
+    pub(crate) const MOD: &str = "%";
+    pub(crate) const LT: &str = "<";
+    pub(crate) const GT: &str = ">";
+    pub(crate) const LE: &str = "<="; // also `=<`, `\leq`
+    pub(crate) const GE: &str = ">="; // also `\geq`
+    pub(crate) const DOTDOT: &str = "..";
+    pub(crate) const CONCAT: &str = "\\o"; // also `\circ`
+    pub(crate) const COLONGT: &str = ":>";
+    pub(crate) const ATAT: &str = "@@";
 }
 
 /// Visit `e` and all of its subexpressions (pre-order), including those of

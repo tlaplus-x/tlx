@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::error::err;
 use crate::intern::Sym;
 use crate::lazy::{LazyFcn, LazySet};
-use crate::order::{cmp_tlc, try_total_cmp};
+use crate::order::{cmp_tlc, try_total_cmp, try_total_cmp_unfueled};
 
 /// A TLA+ value. Cheap to clone (compound values are reference counted).
 ///
@@ -302,6 +302,10 @@ impl Value {
                 if crate::fuel::is_active() && hi >= lo {
                     crate::fuel::charge(n as u64)?;
                 }
+                self.clone()
+            }
+            Value::Str(s) if hash_key => {
+                crate::fuel::charge(s.as_str().len() as u64)?;
                 self.clone()
             }
             Value::Set(elems) => Value::Set(elems.iter().map(|e| e.normalize_with(hash_key)).collect::<crate::Result<_>>()?),
@@ -903,7 +907,7 @@ impl PartialOrd for Value {
 
 impl Ord for Value {
     fn cmp(&self, other: &Value) -> Ordering {
-        match try_total_cmp(self, other) {
+        match try_total_cmp_unfueled(self, other) {
             Ok(o) => o,
             Err(e) => panic!("cannot compare values {self} and {other}: {e}"),
         }
