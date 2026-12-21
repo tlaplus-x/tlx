@@ -12,10 +12,10 @@ mod step;
 use super::{
     domain::{self, Atom, Domain, Domains, Locals},
     sym_groups::{
-        comparable, group_mask_exact, independent, subst_local, validate_typed_groups, ActionKeyRef, GroupInfo, GroupMask, KeyRef,
+        comparable, group_mask_exact, independent, validate_typed_groups, ActionKeyRef, FixedAtomInterner, GroupInfo, GroupMask, KeyRef,
     },
     sym_norm::SymNormalizer,
-    unchanged, variable, Branch,
+    try_subst_local, unchanged, variable, Branch,
 };
 use crate::{hir::*, Program};
 use std::collections::{BTreeMap, BTreeSet};
@@ -58,7 +58,7 @@ struct Emitter<'a> {
     num_consts: usize,
     omitted: Vec<VarId>,
     atoms: Vec<String>,
-    fixed_atoms: Vec<String>,
+    fixed_atoms: FixedAtomInterner,
     next_local: u32,
 }
 
@@ -137,7 +137,9 @@ fn emit(
         return None;
     }
 
+    let max_step_local = steps.iter().map(Branch::max_local).max().unwrap_or(0);
     let max_obs_local = norm_spec.all_exprs().map(super::max_local).max().unwrap_or(0);
+    let next_local = (program.locals.len() as u32).max(max_step_local).max(max_obs_local).checked_add(1)?;
     let mut e = Emitter {
         domains: &domains,
         groups: &groups,
@@ -148,8 +150,8 @@ fn emit(
         num_consts: program.consts.len(),
         omitted,
         atoms: vec![],
-        fixed_atoms: vec![],
-        next_local: (program.locals.len() as u32).max(max_local_in_steps(&steps, norm_spec.invariants)).max(max_obs_local) + 1,
+        fixed_atoms: FixedAtomInterner::default(),
+        next_local,
     };
     let mut cases = Vec::new();
     for b in &steps {
@@ -305,25 +307,6 @@ fn classify_var(
     }
 }
 
-fn max_local_in_steps(steps: &[Branch], obs: &[Expr]) -> u32 {
-    let mut m = 0;
-    for b in steps {
-        for bnd in &b.bounds {
-            for id in bnd.vars.locals() {
-                m = m.max(id.0);
-            }
-            m = m.max(super::max_local(&bnd.set));
-        }
-        for t in &b.terms {
-            m = m.max(super::max_local(t));
-        }
-    }
-    for o in obs {
-        m = m.max(super::max_local(o));
-    }
-    m
-}
-
 impl Emitter<'_> {
     fn is_non_core(&self, v: VarId) -> bool {
         !matches!(self.shapes[v.idx()], VarShape::Core)
@@ -345,5 +328,47 @@ impl Emitter<'_> {
             parts.push(format!("| {gi} => {b}"));
         }
         format!("(fun g => match g.val with {} | _ => false)", parts.join(" "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tlx_front::cfg::parse_cfg;
+
+    #[test]
+    fn fixed_atom_interning_deduplicates_structurally() {
+        let tla = "---- MODULE KeyedFixedAtom ----\nCONSTANT P, Idle, Zero\nVARIABLE s\nInit == s = Idle\nNext == s' = Zero\n====\n";
+        let cfg_src = "INIT Init\nNEXT Next\nCONSTANTS\n  P = {p1, p2}\n  Idle = \"idle\"\n  Zero = 0\n";
+        let dir = tlx_testkit::TempDir::with_spec("keyed-fixed-atom", tla, cfg_src);
+        let program = Program::load(&dir.join("KeyedFixedAtom.tla"), &[]).unwrap();
+        let cfg = parse_cfg(cfg_src).unwrap();
+        let domains = Domains::infer(&program, &cfg, &[], &[]).unwrap();
+        let all_keys = BTreeSet::from([Atom::Model("p1".into()), Atom::Model("p2".into())]);
+        let groups = vec![GroupInfo { keys: all_keys.clone(), size: 2 }];
+        let mut emitter = Emitter {
+            domains: &domains,
+            groups: &groups,
+            all_keys: &all_keys,
+            shapes: vec![VarShape::Core],
+            num_maps: 0,
+            num_slots: 0,
+            num_consts: program.consts.len(),
+            omitted: vec![],
+            atoms: vec![],
+            fixed_atoms: FixedAtomInterner::default(),
+            next_local: 0,
+        };
+        let idle_lit = Expr::new(ExprKind::Str("idle".into()), Span::default());
+        let idle_const = Expr::new(ExprKind::Const(ConstId(1)), Span::default());
+        let zero_lit = Expr::new(ExprKind::Num(0), Span::default());
+        let zero_const = Expr::new(ExprKind::Const(ConstId(2)), Span::default());
+
+        assert_eq!(emitter.key_or_fixed_ref(&idle_lit, &[]), Some((KeyRef::Fixed(0), 0)));
+        assert_eq!(emitter.key_or_fixed_ref(&zero_lit, &[]), Some((KeyRef::Fixed(1), 0)));
+        assert_eq!(emitter.key_or_fixed_ref(&idle_lit, &[]), Some((KeyRef::Fixed(0), 0)));
+        assert_eq!(emitter.key_or_fixed_ref(&idle_const, &[]), Some((KeyRef::Fixed(0), 0)));
+        assert_eq!(emitter.key_or_fixed_ref(&zero_const, &[]), Some((KeyRef::Fixed(1), 0)));
+        assert_eq!(emitter.fixed_atoms.as_slice(), &[Atom::Str("idle".into()), Atom::Num(0)]);
     }
 }

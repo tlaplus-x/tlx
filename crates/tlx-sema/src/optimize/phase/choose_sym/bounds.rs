@@ -2,9 +2,9 @@
 //! including relational `(FixedMap, Flag)` bounds for flag-guarded updates such as
 //! `Elect(p)` (`votes[p] < 2 /\ leaders' = leaders \cup {p}`) followed by `StepLeader`.
 
-use super::super::{variable, Branch};
+use super::super::{expr_alpha_eq_with_bindings, flatten_conjuncts, variable, Branch};
 use super::domain_infer::{exact_k_subset_family, GroupInfo, VarShape};
-use super::{ast_equiv, Domains, GroupMask};
+use super::{Domains, GroupMask};
 use crate::{builtins::Builtin as B, hir::*, Program};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -358,7 +358,7 @@ impl<'a> BranchGuards<'a> {
         let mut out = Self { int_refinements: Vec::new(), active_flags: Vec::new(), shapes, fold_vars };
         let mut flat = Vec::new();
         for term in &b.terms {
-            flatten_and(term, &mut flat);
+            flatten_conjuncts(term, &mut flat);
         }
         for g in flat {
             out.record_guard(g, consts, domains);
@@ -444,7 +444,7 @@ impl<'a> BranchGuards<'a> {
 
     fn apply_refinements(&self, expr: &Expr, mut val: ValBound) -> ValBound {
         for (target, lo, hi) in &self.int_refinements {
-            if ast_equiv(expr, target, self.fold_vars) {
+            if expr_alpha_eq_with_bindings(expr, target, &[], Some(self.fold_vars)) {
                 val = val.refine_int(*lo, *hi);
             }
         }
@@ -454,7 +454,7 @@ impl<'a> BranchGuards<'a> {
     fn key_flags(&self, kexpr: &Expr) -> Vec<VarId> {
         let mut out = Vec::new();
         for (k, fv) in &self.active_flags {
-            if ast_equiv(kexpr, k, self.fold_vars) && !out.contains(fv) {
+            if expr_alpha_eq_with_bindings(kexpr, k, &[], Some(self.fold_vars)) && !out.contains(fv) {
                 out.push(*fv);
             }
         }
@@ -487,7 +487,7 @@ impl<'a> BranchGuards<'a> {
 
 fn collect_choose_flag_vars(pred: &Expr, v: LocalId, shapes: &[VarShape], out: &mut Vec<VarId>) {
     let mut flat = Vec::new();
-    flatten_and(pred, &mut flat);
+    flatten_conjuncts(pred, &mut flat);
     for c in flat {
         match &*c.kind {
             ExprKind::Builtin { op: B::In, args } if args.len() == 2 => {
@@ -517,13 +517,6 @@ fn collect_choose_flag_vars(pred: &Expr, v: LocalId, shapes: &[VarShape], out: &
             }
             _ => {}
         }
-    }
-}
-
-fn flatten_and<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
-    match &*e.kind {
-        ExprKind::And(es) => es.iter().for_each(|x| flatten_and(x, out)),
-        _ => out.push(e),
     }
 }
 
@@ -732,7 +725,7 @@ pub(super) fn infer_model_bounds(
                         if map_unchanged {
                             old_flagged
                         } else if let Some((k_upd, _)) = &single_map_update {
-                            if ast_equiv(&k_clear, k_upd, fold_vars) {
+                            if expr_alpha_eq_with_bindings(&k_clear, k_upd, &[], Some(fold_vars)) {
                                 // The only updated key is simultaneously cleared from the flag!
                                 old_flagged
                             } else {
@@ -750,7 +743,7 @@ pub(super) fn infer_model_bounds(
                             );
                             eval_val_bound(&read, &cur, &locals, Some(&guards), domains, fold_vars, groups, shapes, 0)
                         } else if let Some((k_upd, upd_rhs)) = &single_map_update {
-                            if ast_equiv(&k_set, k_upd, fold_vars) {
+                            if expr_alpha_eq_with_bindings(&k_set, k_upd, &[], Some(fold_vars)) {
                                 eval_val_bound(upd_rhs, &cur, &locals, Some(&guards), domains, fold_vars, groups, shapes, 0)
                             } else {
                                 map_post_entry
@@ -767,7 +760,7 @@ pub(super) fn infer_model_bounds(
                             );
                             eval_val_bound(&read, &cur, &locals, Some(&guards), domains, fold_vars, groups, shapes, 0)
                         } else if let Some((k_upd, upd_rhs)) = &single_map_update {
-                            if ast_equiv(&k_set, k_upd, fold_vars) {
+                            if expr_alpha_eq_with_bindings(&k_set, k_upd, &[], Some(fold_vars)) {
                                 eval_val_bound(upd_rhs, &cur, &locals, Some(&guards), domains, fold_vars, groups, shapes, 0)
                             } else {
                                 map_post_entry.clone()
@@ -778,7 +771,7 @@ pub(super) fn infer_model_bounds(
                         let rest = if map_unchanged {
                             old_flagged
                         } else if let Some((k_upd, _)) = &single_map_update {
-                            if ast_equiv(&k_set, k_upd, fold_vars) {
+                            if expr_alpha_eq_with_bindings(&k_set, k_upd, &[], Some(fold_vars)) {
                                 old_flagged
                             } else {
                                 old_flagged.join(&map_post_entry)

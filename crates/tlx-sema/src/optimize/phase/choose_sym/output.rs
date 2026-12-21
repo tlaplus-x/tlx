@@ -105,8 +105,8 @@ impl Emitter<'_> {
         for (i, atom) in self.atoms.iter().enumerate() {
             writeln!(out, "def atom{i}HIR : String := {}", literal(atom)).unwrap();
         }
-        for (i, fa) in self.fixed_atoms.iter().enumerate() {
-            writeln!(out, "def fixedAtom{i} : String := {}", literal(fa)).unwrap();
+        for (i, fa) in self.fixed_atoms.as_slice().iter().enumerate() {
+            writeln!(out, "def fixedAtom{i} : String := {}", literal(&format!("{fa:?}"))).unwrap();
         }
         for (i, (_, cv)) in self.const_vals.iter().enumerate() {
             writeln!(out, "def constVal{i} : String := {}", literal(cv)).unwrap();

@@ -69,7 +69,7 @@ fn eliminate_rec(e: &Expr, depth: usize) -> Expr {
             rewrite_deterministic_enabled(&args[0]).unwrap_or_else(|| e.clone())
         }
         _ => {
-            let mut out = Expr::new((*e.kind).clone(), e.span);
+            let mut out = e.clone();
             visit::children_mut(&mut out, &mut |c| {
                 *c = eliminate_rec(c, depth + 1);
             });

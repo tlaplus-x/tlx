@@ -21,16 +21,17 @@ mod pure_expr;
 mod step;
 
 use super::domain::{Atom, Domain, Domains, Locals};
-use super::sym_groups::{expr_mentions_moved_str_or_field, subst_local, ActionKeyRef, GroupInfo, GroupMask, KeyRef};
+use super::sym_groups::{expr_mentions_moved_str_or_field, ActionKeyRef, FixedAtomInterner, GroupInfo, GroupMask, KeyRef};
 use super::sym_norm::SymNormalizer;
-use super::{max_local, mentions_any_var, mentions_local, variable, Branch};
-use crate::{builtins::Builtin as B, hir::*, visit, Program};
+use super::{
+    expr_alpha_eq_with_bindings, max_local, mentions_any_local, mentions_any_var, mentions_free_local, mentions_local, variable, Branch,
+};
+use crate::{builtins::Builtin as B, hir::*, Program};
 use bounds::{infer_model_bounds, LocalBounds, ModelBounds};
 use domain_infer::{
-    classify_var, collect_projected_fields, exact_k_subset_family, group_mask_exact, independent, mask_atoms_domain, max_local_in_branches,
-    split_branches, validate_typed_groups, VarShape,
+    classify_var, collect_projected_fields, exact_k_subset_family, group_mask_exact, independent, mask_atoms_domain, split_branches,
+    validate_typed_groups, VarShape,
 };
-use expressions::ast_equiv;
 use invariant::{FlagInitKind, InvPlan, MsgInitKind};
 use pure_expr::AuxScope;
 use std::collections::{BTreeSet, HashMap};
@@ -61,7 +62,7 @@ struct Emitter<'a> {
     num_flags: usize,
     num_msgs: usize,
     atoms: Vec<String>,
-    fixed_atoms: Vec<String>,
+    fixed_atoms: FixedAtomInterner,
     const_vals: Vec<(Option<Expr>, String)>,
     init_metas: usize,
     init_core_vals: usize,
@@ -200,10 +201,10 @@ fn certify_classic(
 
     let next_local = norm
         .local
-        .max(max_local_in_branches(&init_branches))
-        .max(max_local_in_branches(&steps))
+        .max(init_branches.iter().map(Branch::max_local).max().unwrap_or(0))
+        .max(steps.iter().map(Branch::max_local).max().unwrap_or(0))
         .max(norm_spec.all_exprs().map(max_local).max().unwrap_or(0))
-        + 1;
+        .checked_add(1)?;
 
     let mut e = Emitter {
         program,
@@ -223,7 +224,7 @@ fn certify_classic(
         num_flags,
         num_msgs,
         atoms: vec![],
-        fixed_atoms: vec![],
+        fixed_atoms: FixedAtomInterner::default(),
         const_vals: vec![],
         init_metas: 0,
         init_core_vals: 0,
@@ -234,57 +235,6 @@ fn certify_classic(
     };
 
     norm.attach_const_subst(e.finish(&initial, &init_branches, &steps, norm_spec)?)
-}
-
-pub(super) fn mentions_any_local(e: &Expr) -> bool {
-    if matches!(&*e.kind, ExprKind::Local(_)) {
-        return true;
-    }
-    let mut found = false;
-    visit::children(e, &mut |c| found |= mentions_any_local(c));
-    found
-}
-
-fn mentions_free_local(e: &Expr, bound: &BTreeSet<LocalId>) -> bool {
-    match &*e.kind {
-        ExprKind::Local(l) => !bound.contains(l),
-        ExprKind::Quant { bounds, body, .. } | ExprKind::FnConstruct { bounds, body } | ExprKind::SetMap { expr: body, bounds } => {
-            let mut scope = bound.clone();
-            for b in bounds {
-                if mentions_free_local(&b.set, &scope) {
-                    return true;
-                }
-                scope.extend(b.vars.locals().iter().copied());
-            }
-            mentions_free_local(body, &scope)
-        }
-        ExprKind::SetFilter { bound: b, pred } => {
-            if mentions_free_local(&b.set, bound) {
-                return true;
-            }
-            let mut scope = bound.clone();
-            scope.extend(b.vars.locals().iter().copied());
-            mentions_free_local(pred, &scope)
-        }
-        ExprKind::Choose { vars, set, body } => {
-            if set.as_ref().is_some_and(|s| mentions_free_local(s, bound)) {
-                return true;
-            }
-            let mut scope = bound.clone();
-            scope.extend(vars.locals().iter().copied());
-            mentions_free_local(body, &scope)
-        }
-        ExprKind::Lambda { params, body } => {
-            let mut scope = bound.clone();
-            scope.extend(params.iter().copied());
-            mentions_free_local(body, &scope)
-        }
-        _ => {
-            let mut found = false;
-            visit::children(e, &mut |c| found |= mentions_free_local(c, bound));
-            found
-        }
-    }
 }
 
 fn count_unchanged_var(e: &Expr, v: VarId) -> usize {
@@ -356,7 +306,7 @@ impl Emitter<'_> {
     fn intern_const_val(&mut self, expr_opt: Option<&Expr>, doc: String) -> usize {
         let found = self.const_vals.iter().position(|(existing, _)| match (existing.as_ref(), expr_opt) {
             (None, None) => true,
-            (Some(a), Some(b)) => ast_equiv(a, b, self.fold_vars),
+            (Some(a), Some(b)) => expr_alpha_eq_with_bindings(a, b, &[], Some(self.fold_vars)),
             _ => false,
         });
         found.unwrap_or_else(|| {
@@ -601,7 +551,6 @@ impl Emitter<'_> {
         if !matches!(&*kexpr.kind, ExprKind::Local(l) if l == p_id) {
             return None;
         }
-        let no_bound = BTreeSet::new();
         for (fname, fexpr) in fs {
             if fname == key_field {
                 continue;
@@ -609,7 +558,7 @@ impl Emitter<'_> {
             // `MsgInit.eval` (`initMeta` / `initCoreVal`) is a function of `st.core` alone,
             // so neither the comprehension binder `p_id` nor any enclosing `Init` existential
             // witness may occur free in message initialization fields.
-            if mentions_free_local(fexpr, &no_bound)
+            if mentions_free_local(fexpr, None)
                 || self.mentions_non_core(fexpr)
                 || self.contains_any_choose(fexpr)
                 || expr_mentions_moved_str_or_field(fexpr, self.all_keys)
@@ -637,5 +586,74 @@ impl Emitter<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tlx_front::cfg::parse_cfg;
+
+    #[test]
+    fn fixed_atom_interning_deduplicates_structurally() {
+        let tla = "---- MODULE ChooseFixedAtom ----\nCONSTANT P, Idle, Zero\nVARIABLE s\nInit == s = Idle\nNext == s' = Zero\n====\n";
+        let cfg_src = "INIT Init\nNEXT Next\nCONSTANTS\n  P = {p1, p2}\n  Idle = \"idle\"\n  Zero = 0\n";
+        let dir = tlx_testkit::TempDir::with_spec("choose-fixed-atom", tla, cfg_src);
+        let program = Program::load(&dir.join("ChooseFixedAtom.tla"), &[]).unwrap();
+        let cfg = parse_cfg(cfg_src).unwrap();
+        let domains = Domains::infer(&program, &cfg, &[], &[]).unwrap();
+        let all_keys = BTreeSet::from([Atom::Model("p1".into()), Atom::Model("p2".into())]);
+        let groups = vec![GroupInfo { keys: all_keys.clone(), size: 2 }];
+        let empty_folds = HashMap::new();
+        let empty_equiv_keys = super::super::equiv_sym::MovedKeys::default();
+        let dummy = Expr::new(ExprKind::Bool(true), Span::default());
+        let totality = super::super::sym_totality::TotalityChecker::with_const_info(
+            &program,
+            &[],
+            &empty_equiv_keys,
+            std::collections::BTreeMap::new(),
+            &dummy,
+            &dummy,
+            Some(&empty_folds),
+        );
+        let mut emitter = Emitter {
+            program: &program,
+            cfg: &cfg,
+            domains: &domains,
+            model_bounds: infer_model_bounds(&program, &cfg, &domains, &[VarShape::Core], &empty_folds, &groups, &[], &[]),
+            totality: &totality,
+            step_locals: Locals::new(),
+            step_local_bounds: LocalBounds::new(),
+            step_check_env: super::super::sym_totality::CheckEnv::default(),
+            fold_vars: &empty_folds,
+            groups: &groups,
+            all_keys: &all_keys,
+            shapes: vec![VarShape::Core],
+            num_maps: 0,
+            num_slots: 0,
+            num_flags: 0,
+            num_msgs: 0,
+            atoms: vec![],
+            fixed_atoms: FixedAtomInterner::default(),
+            const_vals: vec![],
+            init_metas: 0,
+            init_core_vals: 0,
+            next_local: 0,
+            used_choose: false,
+            req_at_most_one_flags: BTreeSet::new(),
+            req_uniform_msgs: BTreeSet::new(),
+        };
+        let aux = AuxScope::default();
+        let idle_lit = Expr::new(ExprKind::Str("idle".into()), Span::default());
+        let idle_const = Expr::new(ExprKind::Const(ConstId(1)), Span::default());
+        let zero_lit = Expr::new(ExprKind::Num(0), Span::default());
+        let zero_const = Expr::new(ExprKind::Const(ConstId(2)), Span::default());
+
+        assert_eq!(emitter.key_or_fixed_ref(&idle_lit, &[], &aux), Some((KeyRef::Fixed(0), 0)));
+        assert_eq!(emitter.key_or_fixed_ref(&zero_lit, &[], &aux), Some((KeyRef::Fixed(1), 0)));
+        assert_eq!(emitter.key_or_fixed_ref(&idle_lit, &[], &aux), Some((KeyRef::Fixed(0), 0)));
+        assert_eq!(emitter.key_or_fixed_ref(&idle_const, &[], &aux), Some((KeyRef::Fixed(0), 0)));
+        assert_eq!(emitter.key_or_fixed_ref(&zero_const, &[], &aux), Some((KeyRef::Fixed(1), 0)));
+        assert_eq!(emitter.fixed_atoms.as_slice(), &[Atom::Str("idle".into()), Atom::Num(0)]);
     }
 }

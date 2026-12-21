@@ -17,12 +17,12 @@ use std::collections::{BTreeMap, HashMap};
 use tlx_front::cfg::{CfgValue, Config, EffectiveConst};
 
 use crate::hir::*;
-use crate::optimize::phase::choose_sym::domain_infer::{expr_has_choose, max_local_in_branches, split_branches};
+use crate::optimize::phase::choose_sym::domain_infer::{expr_has_choose, split_branches};
 use crate::optimize::phase::equiv_sym::lower::LowerCtx;
 use crate::optimize::phase::equiv_sym::{validate_typed_groups, AtomKey, GroupMask};
 use crate::optimize::phase::sym_norm::SymNormalizer;
 use crate::optimize::phase::sym_totality::{collect_const_info, TotalityChecker};
-use crate::optimize::phase::{cfg_constants_supported, max_local, CheckSpec, SymGroup, SymGroupKind};
+use crate::optimize::phase::{cfg_constants_supported, max_local, Branch, CheckSpec, SymGroup, SymGroupKind};
 use crate::Program;
 
 pub(in crate::optimize::phase::choose_sym) fn certify(
@@ -83,10 +83,10 @@ pub(in crate::optimize::phase::choose_sym) fn certify(
 
     let mut next_local = norm
         .local
-        .max(max_local_in_branches(&init_branches))
-        .max(max_local_in_branches(&step_branches))
+        .max(init_branches.iter().map(Branch::max_local).max().unwrap_or(0))
+        .max(step_branches.iter().map(Branch::max_local).max().unwrap_or(0))
         .max(norm_spec.all_exprs().map(max_local).max().unwrap_or(0))
-        + 1;
+        .checked_add(1)?;
 
     let mut ctx = LowerCtx::new(program, &groups, &all_keys, &consts, &totality);
     ctx.enable_choose_key_free_recheck();

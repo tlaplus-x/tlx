@@ -1,7 +1,7 @@
 //! Explicit equality/quantifier/membership/cardinality IR and payload-only semantic leaves.
 use super::super::sym_groups::{expr_mentions_moved_str_or_field, expr_node_mentions_moved_str_or_field};
 use super::super::{max_local, variable};
-use super::{group_mask_exact, independent, subst_local, Emitter, FieldShape, GroupMask, KeyRef, Locals, VarShape};
+use super::{group_mask_exact, independent, try_subst_local, Emitter, FieldShape, GroupMask, KeyRef, Locals, VarShape};
 use crate::{builtins::Builtin as B, hir::*, visit};
 use std::sync::Arc;
 
@@ -133,7 +133,7 @@ impl Emitter<'_> {
                         };
                         for atom in &fixed {
                             let aexpr = self.domains.atom_expr(atom, bnd.set.span)?;
-                            let sub_body = subst_local(body, id, &aexpr);
+                            let sub_body = try_subst_local(body, id, &aexpr)?;
                             let fpart = if rest_bounds.is_empty() {
                                 self.test(&sub_body, keys)?
                             } else {
@@ -432,7 +432,7 @@ impl Emitter<'_> {
                 let [id] = ids.as_slice() else { return None };
                 let in_dom = self.key_in_set_expr(kref, _kmask, &bound.set, keys)?;
                 let kexpr = self.key_ref_expr(kref, keys, set.span)?;
-                let sub = subst_local(pred, *id, &kexpr);
+                let sub = try_subst_local(pred, *id, &kexpr)?;
                 let pt = self.test(&sub, keys)?;
                 bounded(format!("(Test.conj {in_dom} {pt})"))
             }
@@ -513,14 +513,13 @@ impl Emitter<'_> {
         }
     }
 
-    fn key_or_fixed_ref(&mut self, e: &Expr, keys: &[(LocalId, GroupMask)]) -> Option<(KeyRef, GroupMask)> {
+    pub(super) fn key_or_fixed_ref(&mut self, e: &Expr, keys: &[(LocalId, GroupMask)]) -> Option<(KeyRef, GroupMask)> {
         if let Some((kref, mask, _)) = self.key_ref(e, keys) {
             return Some((kref, mask));
         }
         if let Some(atom) = self.domains.atom_value(e) {
             if !self.all_keys.contains(&atom) {
-                let id = self.fixed_atoms.len();
-                self.fixed_atoms.push(format!("{atom:?}"));
+                let id = self.fixed_atoms.intern(atom);
                 return Some((KeyRef::Fixed(id), 0));
             }
         }

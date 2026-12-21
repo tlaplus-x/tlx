@@ -1,9 +1,9 @@
 //! Choice-free total expression lowering (`PureTest` and `PureExpr`).
 
 use super::super::sym_groups::{expr_mentions_moved_str_or_field, expr_node_mentions_moved_str_or_field};
-use super::super::{max_local, variable};
+use super::super::{max_local, try_subst_local, variable};
 use super::domain_infer::{exact_k_subset_family, group_mask_exact, independent, is_pure_bool_domain, VarShape};
-use super::{subst_local, Emitter, GroupMask, KeyRef, Locals};
+use super::{Emitter, GroupMask, KeyRef, Locals};
 use crate::{builtins::Builtin as B, hir::*, visit};
 use std::sync::Arc;
 
@@ -502,7 +502,7 @@ impl Emitter<'_> {
                 let [id] = ids.as_slice() else { return None };
                 let in_dom = self.key_in_set_pure(kref, kmask, &bound.set, keys, aux)?;
                 let kexpr = self.key_ref_expr(kref, keys, set.span)?;
-                let sub = subst_local(pred, *id, &kexpr);
+                let sub = try_subst_local(pred, *id, &kexpr)?;
                 let pt = self.pure_test(&sub, keys, aux)?;
                 bounded(format!("(PureTest.conj {in_dom} {pt})"))
             }
@@ -783,12 +783,7 @@ impl Emitter<'_> {
         }
         if let Some(atom) = self.domains.atom_value(e) {
             if !self.all_keys.contains(&atom) {
-                let desc = format!("{atom:?}");
-                let id = self.fixed_atoms.iter().position(|x| x == &desc).unwrap_or_else(|| {
-                    let i = self.fixed_atoms.len();
-                    self.fixed_atoms.push(desc);
-                    i
-                });
+                let id = self.fixed_atoms.intern(atom);
                 return Some((KeyRef::Fixed(id), 0));
             }
         }

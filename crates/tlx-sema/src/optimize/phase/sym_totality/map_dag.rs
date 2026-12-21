@@ -16,6 +16,7 @@ use std::sync::Arc;
 use super::progress::branches::{collect_action_branches, ActionBranch, VarUpdate};
 use super::shape::*;
 use super::{CheckEnv, Shape, TotalityChecker};
+use crate::optimize::phase::try_subst_local;
 use crate::{builtins::Builtin as B, hir::*};
 
 pub(super) const MAX_DAG_FUEL: u32 = 32;
@@ -500,17 +501,6 @@ fn check_init_for_var(
     }
 }
 
-fn subst_local(e: &Expr, from: LocalId, to: &Expr) -> Expr {
-    match &*e.kind {
-        ExprKind::Local(l) if *l == from => to.clone(),
-        _ => {
-            let mut out = Expr::new((*e.kind).clone(), e.span);
-            crate::visit::children_mut(&mut out, &mut |c| *c = subst_local(c, from, to));
-            out
-        }
-    }
-}
-
 fn build_branch_env_and_guards(checker: &TotalityChecker<'_>, branch: &ActionBranch) -> (CheckEnv, Vec<Expr>) {
     let mut env = CheckEnv::default();
     let mut guards = branch.guards.clone();
@@ -522,7 +512,9 @@ fn build_branch_env_and_guards(checker: &TotalityChecker<'_>, branch: &ActionBra
             ExprKind::SetFilter { bound, pred } => {
                 if let BoundVars::Many(ids) = &bound.vars {
                     if let [fid] = ids.as_slice() {
-                        guards.push(subst_local(pred, *fid, &local_e));
+                        if let Some(sub) = try_subst_local(pred, *fid, &local_e) {
+                            guards.push(sub);
+                        }
                     }
                 }
                 if let ExprKind::Builtin { op: B::Domain, args } = &*peel_tlc_eval(&bound.set).kind {

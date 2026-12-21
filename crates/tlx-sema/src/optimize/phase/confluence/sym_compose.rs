@@ -13,13 +13,15 @@ use std::fmt::Write;
 use tlx_front::cfg::{CfgValue, Config};
 
 use crate::hir::{Expr, ExprKind, LocalId};
-use crate::{visit, Program};
+use crate::Program;
 
 use super::super::domain::{cfg_atom, Atom};
 use super::super::equiv_sym::{self, lower::LowerCtx, output as sym_out, AtomKey, GroupInfo, GroupMask, MovedKeys};
 use super::super::sym_norm::SymNormalizer;
 use super::super::sym_totality::{collect_const_info, TotalityChecker};
-use super::super::{cfg_constants_supported_with_value_defs, CheckSpec, ConstOracle, OpenCert, SymGroup, SymGroupKind, SymSubgroup};
+use super::super::{
+    cfg_constants_supported_with_value_defs, try_subst_locals, CheckSpec, ConstOracle, OpenCert, SymGroup, SymGroupKind, SymSubgroup,
+};
 use super::analyze::{ConfluenceAnalysis, NormalizedAction, SlotRef, TauNatOp, VarSlots};
 use super::output::{emit_slot_spec, emit_slot_tables};
 use super::{prepare_confluence_analysis, ConfluenceActionInput, MAX_ACTIONS};
@@ -245,15 +247,6 @@ fn partition_action_bindings(bindings: &[(LocalId, CfgValue)], groups: &[GroupIn
     Some(ActionPartition { moved, fixed })
 }
 
-fn subst_fixed(expr: &Expr, fixed: &HashMap<LocalId, Expr>) -> Expr {
-    if fixed.is_empty() {
-        return expr.clone();
-    }
-    let mut cloned = expr.clone();
-    visit::subst_locals(&mut cloned, fixed);
-    cloned
-}
-
 fn intern_str(table: &mut Vec<String>, ids: &mut HashMap<String, usize>, s: String) -> usize {
     if let Some(&id) = ids.get(&s) {
         return id;
@@ -373,17 +366,17 @@ fn lower_composed_model(
             ctx.push_sym_key_local(lid, gi);
         }
         let res = (|| -> Option<()> {
-            let act_e = subst_fixed(&norm_actions[orig_idx].expr, &part.fixed);
+            let act_e = try_subst_locals(&norm_actions[orig_idx].expr, &part.fixed)?;
             let f = ctx.lower_form(&act_e, true)?;
             act_form_id[a_idx] = intern_str(&mut act_forms, &mut act_form_ids, f);
 
             if a_idx < tau_count {
-                let g_e = subst_fixed(&analysis.tau_guard_exprs[a_idx], &part.fixed);
+                let g_e = try_subst_locals(&analysis.tau_guard_exprs[a_idx], &part.fixed)?;
                 let gf = ctx.lower_form(&g_e, false)?;
                 tau_guard_id[a_idx] = intern_str(&mut tau_guard_forms, &mut tau_guard_ids, gf);
 
                 for (&cid, ce) in &analysis.tau_cond_exprs[a_idx] {
-                    let c_e = subst_fixed(ce, &part.fixed);
+                    let c_e = try_subst_locals(ce, &part.fixed)?;
                     let cf = ctx.lower_form(&c_e, false)?;
                     let cf_id = intern_str(&mut tau_cond_forms, &mut tau_cond_ids, cf);
                     tau_cond_id[a_idx].insert(cid, cf_id);
@@ -391,7 +384,7 @@ fn lower_composed_model(
                 for (j, slot) in tau_data_id[a_idx].iter_mut().enumerate() {
                     if analysis.actions[a_idx].writes_data[j] {
                         let rhs = analysis.tau_data_exprs[a_idx][j].as_ref()?;
-                        let d_e = subst_fixed(rhs, &part.fixed);
+                        let d_e = try_subst_locals(rhs, &part.fixed)?;
                         let de = ctx.lower_expr(&d_e, false)?;
                         *slot = intern_str(&mut tau_data_exprs, &mut tau_data_ids, de);
                     }
@@ -399,7 +392,7 @@ fn lower_composed_model(
                 for (k, slot) in tau_nat_id[a_idx].iter_mut().enumerate() {
                     if analysis.actions[a_idx].writes_nat[k] && analysis.tau_nat_ops[a_idx][k] == TauNatOp::Other {
                         let rhs = analysis.tau_nat_exprs[a_idx][k].as_ref()?;
-                        let n_e = subst_fixed(rhs, &part.fixed);
+                        let n_e = try_subst_locals(rhs, &part.fixed)?;
                         let ne = ctx.lower_expr(&n_e, false)?;
                         *slot = intern_str(&mut tau_nat_exprs, &mut tau_nat_ids, ne);
                     }
