@@ -37,6 +37,7 @@ mod map_family;
 mod materialized_def_lazy;
 mod mixed_cgen;
 mod mixed_regions;
+mod native_plan;
 mod native_set_lowering;
 mod operation_matrix;
 mod orbit_prefilter;
@@ -101,6 +102,7 @@ fn all_test_files_registered() {
         "materialized_def_lazy",
         "mixed_cgen",
         "mixed_regions",
+        "native_plan",
         "native_set_lowering",
         "operation_matrix",
         "orbit_prefilter",

@@ -81,15 +81,118 @@ fn regions_are_called_once_at_their_sites() {
     assert_eq!((table.len(), rb.len()), (3, 0));
     assert_eq!(sites, [site(&a, false), site(&b, false), site(&a, false)]);
 
-    let plan = NativePlan { native: NativeSet::default(), regions: table, sites };
+    let plan = NativePlan {
+        native: NativeSet::default(),
+        regions: table,
+        sites,
+        fn_native: Vec::new(),
+        init_mixing: false,
+        action_mixing: Vec::new(),
+        inv_modes: Vec::new(),
+        aprop_modes: Vec::new(),
+        program: None,
+    };
     let oracle = Volatile(false);
     let mut cur = RegionCursor::new(plan.region_plan(&oracle));
     assert!(cur.has_at(&a) && cur.has(site(&b, false)) && !cur.has(site(&c, true)) && !cur.has_at(&c));
+    let mark = cur.checkpoint();
     assert_eq!(cur.take(site(&a, false)), 0);
-    assert_eq!(cur.finish().unwrap_err(), "the JIT code calls 1 of the 3 host regions of the C code");
+    assert_eq!(cur.finish("JIT").unwrap_err(), "the JIT code calls 1 of the 3 planned host regions");
+    // Rollback restores popped regions to the front of their site queues.
+    cur.rollback(mark);
+    assert_eq!(cur.calls(), 0);
+    assert_eq!(cur.take(site(&a, false)), 0);
+    assert_eq!(cur.take(site(&b, false)), 1);
     assert_eq!(cur.take(site(&a, false)), 2);
     assert!(!cur.has_at(&a));
-    assert_eq!(cur.take(site(&b, false)), 1);
     assert_eq!(cur.calls(), 3);
-    assert!(cur.finish().is_ok());
+    assert!(cur.finish_exact_order("C").is_ok());
+    // Out-of-order consumption (region 2 before region 1) is accepted by site-scoped
+    // `finish` (used by JIT, which emits loop headers before bodies) but rejected by
+    // `finish_exact_order` (used by CGen).
+    let mut out_of_order = RegionCursor::new(plan.region_plan(&oracle));
+    assert_eq!(out_of_order.take(site(&a, false)), 0);
+    assert_eq!(out_of_order.take(site(&a, false)), 2);
+    assert_eq!(out_of_order.take(site(&b, false)), 1);
+    assert!(out_of_order.finish("JIT").is_ok());
+    assert_eq!(out_of_order.finish_exact_order("C").unwrap_err(), "the C code called planned host region 2 where region 1 was expected");
+}
+
+#[test]
+fn pred_prefix_cutoff_is_recorded_and_enforced_by_both_backends() {
+    let ty = typing();
+    let boxed_bool = Expr::new(Ty::Bool, ExprKind::Convert(Expr::new(Ty::Val, ExprKind::Const(Value::Bool(true)))));
+    let body = Expr::new(
+        Ty::Bool,
+        ExprKind::Let {
+            temp: 0,
+            value: Expr::new(Ty::Int, ExprKind::Const(Value::Int(1))),
+            body: Expr::new(
+                Ty::Bool,
+                ExprKind::And(vec![
+                    konst(true),
+                    Expr::new(
+                        Ty::Bool,
+                        ExprKind::IntCmp(
+                            CmpOp::Ge,
+                            Expr::new(Ty::Int, ExprKind::Temp(0)),
+                            Expr::new(Ty::Int, ExprKind::Const(Value::Int(0))),
+                        ),
+                    ),
+                    boxed_bool,
+                ]),
+            ),
+        },
+    );
+    let inv = PredFn { name: Arc::from("PrefixInv"), temps: vec![Ty::Int], body };
+    let invs = vec![inv];
+    let verified = crate::verify::Program::new(&ty, None, &[], &invs, &[]).expect("valid IR");
+    let mut plan = build_plan(&verified, None, None);
+
+    assert_eq!(
+        plan.inv_modes,
+        vec![PredMode::Prefix(PredPrefix { let_depth: 1, cutoff: PrefixCutoff::Leading(2) })],
+        "planner must preserve LET depth and leading-operand cutoff"
+    );
+    assert!(crate::cgen::CGen::new(&verified).library(&plan, &[], &["PrefixInv".into()]).is_ok());
+    #[cfg(feature = "jit")]
+    assert!(crate::jit::library_with_plan(&verified, &plan, None, &[], &["PrefixInv".into()]).is_ok());
+
+    // Tampering with the planned cutoff so backends cannot honor it must fail
+    // emission in both CGen and JIT rather than silently emitting a different cutoff.
+    for bad_mode in [PredMode::Prefix(PredPrefix { let_depth: 1, cutoff: PrefixCutoff::Leading(3) }), PredMode::Whole] {
+        plan.inv_modes[0] = bad_mode;
+        assert!(
+            crate::cgen::CGen::new(&verified).library(&plan, &[], &["PrefixInv".into()]).is_err(),
+            "CGen must fail when it cannot honor {bad_mode:?}"
+        );
+        #[cfg(feature = "jit")]
+        assert!(
+            crate::jit::library_with_plan(&verified, &plan, None, &[], &["PrefixInv".into()]).is_err(),
+            "JIT must fail when it cannot honor {bad_mode:?}"
+        );
+    }
+}
+
+#[test]
+fn plan_unrank_classifies_nested_fields_and_scratch_words() {
+    let packed_pair = Shape::Tuple(Arc::from([Shape::Bool, Shape::Bool]));
+    let zero_width = Shape::Int { lo: 0, hi: 0 };
+    let word_bitset = tlx_layout::shape::set_shape(Shape::Int { lo: 0, hi: 3 }, 4);
+    // Non-flat because `word_bitset` is a set (not scalar), while `packed_pair`
+    // is a composite tuple packed into `FieldLoc::Bits` (needs 1 scratch word).
+    let elem = Shape::Tuple(Arc::from([packed_pair, zero_width, word_bitset.clone(), Shape::Bool]));
+    let ty = Typing::new(Arc::new(Layout::new(vec![elem.clone(), word_bitset])));
+
+    let plan = plan_unrank(&ty, &elem).expect("rankable composite tuple");
+    assert_eq!(plan.scratch_words, 1, "one packed composite bitfield requires one scratch word");
+    assert!(plan.buf_words() >= 1);
+    let UnrankKind::Nested(UnrankNode::Product(fields)) = plan.kind else {
+        panic!("expected Nested(Product)");
+    };
+    // Reversed field order: Bool, word_bitset, zero_width, packed_pair.
+    assert_eq!(fields.len(), 4);
+    assert!(matches!(fields[0].target, UnrankFieldTarget::BitsDirect(_)));
+    assert!(matches!(fields[1].target, UnrankFieldTarget::BitsDirect(_) | UnrankFieldTarget::Words { .. }));
+    assert!(matches!(fields[3].target, UnrankFieldTarget::BitsScratch { .. }));
 }

@@ -148,10 +148,10 @@ Next == [i \in 1..3 |-> v' = i][v]
     let (ip, typing, action) = lower_single_action("ActionFnAppTypedNative", ok_spec, vec![Shape::Int { lo: 1, hi: 3 }]);
     let actions = [Some(action.clone())];
     let vprog = tlx_compile::verify::Program::new(&typing, None, &actions, &[], &[]).expect("IR verification");
-    let mut cgen = tlx_compile::cgen::CGen::new(&vprog);
-    let lib = cgen.library(&["Next".into()], &[]);
-    assert_eq!(lib.plan.native.actions, vec![true], "typed interval action FnApp must lower to pure native C without fallback");
-    assert!(lib.plan.sites.is_empty(), "typed interval action FnApp should not require mixed-mode host regions");
+    let plan = tlx_compile::native_plan::build_plan(&vprog, None, None);
+    let _src = tlx_compile::cgen::CGen::new(&vprog).library(&plan, &["Next".into()], &[]).expect("C library");
+    assert_eq!(plan.native.actions, vec![true], "typed interval action FnApp must lower to pure native C without fallback");
+    assert!(plan.sites.is_empty(), "typed interval action FnApp should not require mixed-mode host regions");
     let mut words = vec![0u64; typing.layout.words];
     typing.layout.encode_var_semantic(0, &tlx_value::Value::Int(2), &mut words).unwrap();
     let prog = fast::Program::new(&typing);

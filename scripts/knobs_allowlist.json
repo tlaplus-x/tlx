@@ -2,6 +2,7 @@
   "_symbols": {
     "TLX_ABI_VERSION": "C ABI version constant",
     "TLX_OK": "C ABI status constant",
+    "TLX_OK_EMITTED": "C ABI status constant",
     "TLX_ERR": "C ABI status constant",
     "TLX_STOP": "C ABI status constant",
     "TLX_MISS": "C ABI status constant",

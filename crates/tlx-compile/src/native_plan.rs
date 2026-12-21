@@ -1,28 +1,37 @@
-//! The native plan of a model: which functions are native, which of them
-//! call host regions (mixed mode, docs/mixed-mode.md §4), and where the
-//! regions are called from. Both backends follow one plan, so that their
-//! libraries are interchangeable (same functions, same region table).
+//! Pre-emission native plan of a model (`ARCH-08`): which functions are
+//! native, which of them call host regions (mixed mode,
+//! `docs/mixed-mode.md` §4), and where those regions are called from.
 //!
-//! The C generator (`cgen`) is the reference backend: it makes the plan
-//! while generating (`RegionBuilder`; an expression C cannot compile
-//! becomes a region) and returns it with its source (`cgen::Library`).
-//! The JIT (`jit`) consumes it: it calls the plan's regions at their call
-//! sites (`RegionCursor`) and must reach every one of them exactly once,
-//! and its `NativeSet` must equal the plan's (`enc::native`).
+//! [`build_plan`] constructs a [`NativePlan`] directly over the verified IR
+//! without formatting C text. Both the C generator (`cgen`) and the
+//! Cranelift JIT (`jit`) then consume `&NativePlan` immutably through a
+//! [`RegionCursor`], guaranteeing that both backends share identical native
+//! sets and interchangeable region tables while allowing `Jit::Only`
+//! (`TLX_JIT=1`) to skip C generation completely. `cgen` traverses loop bodies
+//! before loop set expressions (matching `Planner`) and checks exact global
+//! plan order via [`RegionCursor::finish_exact_order`]; `jit` emits loop
+//! headers before loop bodies and checks per-site FIFO order and full region
+//! exhaustion via [`RegionCursor::finish`].
 //!
 //! The decisions shared by the backends live here: which functions may
 //! call regions at all (`RegionOracle::mixes_action`/`mixes_pred`), the
-//! identity of a call site (`site`), and the mixed-mode settings (`Mixed`).
+//! identity of a call site (`site`), the stack-frame budget (`StackBudget`),
+//! and the mixed-mode settings (`Mixed`).
 
-// Only the JIT backend calls the regions of a plan, so without the `jit`
-// feature `RegionCursor` (and its collections) is dead code.
-#[cfg(any(feature = "jit", test))]
+mod build;
+mod expr;
+mod unrank;
+
 use std::collections::{HashMap, VecDeque};
 
 use crate::enc::mixed::{Reads, Region, RegionTable};
 use crate::ir::*;
 use crate::lower::Lowerer;
 use crate::types::Typing;
+
+pub use build::build_plan;
+pub(crate) use build::StackBudget;
+pub(crate) use unrank::{plan_unrank, UnrankFieldTarget, UnrankKind, UnrankNode};
 
 /// Which functions of a generated library are native (the others return
 /// `TLX_UNSUPPORTED`).
@@ -48,14 +57,89 @@ impl NativeSet {
     }
 }
 
-/// The plan of a library: its native functions, the host regions they
-/// call (empty without mixed mode) and, per region, its call site.
+/// Terminal decision at the end of a `Let`-binding chain in a partial-prefix
+/// predicate (`PredMode::Prefix`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrefixCutoff {
+    /// The entire expression after `let_depth` `Let` bindings compiles natively.
+    Whole,
+    /// Only the first `leading` (`>= 1`) operands of a top-level `And` / `Or`
+    /// after `let_depth` `Let` bindings compile natively; remaining operands
+    /// return `TLX_UNSUPPORTED`.
+    Leading(usize),
+}
+
+/// Planned partial-prefix selection for a predicate: descend through exactly
+/// `let_depth` nested `ExprKind::Let` bindings, then emit `cutoff`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PredPrefix {
+    pub(crate) let_depth: usize,
+    pub(crate) cutoff: PrefixCutoff,
+}
+
+/// How a predicate (invariant or action property) was planned for native emission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PredMode {
+    /// Not natively compilable: emit an `UNSUPPORTED` stub.
+    Unsupported,
+    /// Whole predicate compiled with mixed-mode enabled (may call host regions).
+    Mixed,
+    /// Whole predicate compiled natively without mixed mode.
+    Whole,
+    /// Leading natively compilable prefix with exact planned cutoff.
+    Prefix(PredPrefix),
+}
+
+/// Identity of the borrowed `verify::Program` whose `Expr` addresses appear in
+/// [`NativePlan::sites`]. Checked before a backend consumes the plan so a plan
+/// built for one program cannot be paired with another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProgramIdentity {
+    typing: usize,
+    init: usize,
+    actions: (usize, usize),
+    predicates: (usize, usize),
+    transitions: (usize, usize),
+}
+
+impl ProgramIdentity {
+    pub(crate) fn of(p: &crate::verify::Program<'_>) -> Self {
+        Self {
+            typing: p.typing() as *const Typing as usize,
+            init: p.init().map_or(0, |f| f as *const ActionFn as usize),
+            actions: (p.actions().as_ptr() as usize, p.actions().len()),
+            predicates: (p.predicates().as_ptr() as usize, p.predicates().len()),
+            transitions: (p.transitions().as_ptr() as usize, p.transitions().len()),
+        }
+    }
+}
+
+/// The pre-emission plan of a library: its native functions, the host regions
+/// they call (empty without mixed mode) and, per region, its call site.
+///
+/// `sites` stores tagged `&Expr` addresses (`site`) valid for the borrowed
+/// `verify::Program` that built this plan; `program` pins that program
+/// identity so backends (`cgen`, `jit`) refuse mismatched programs before
+/// consulting `sites` (see `docs/unsafe-audit.md`).
 pub struct NativePlan {
     pub native: NativeSet,
     pub regions: RegionTable,
-    /// Per region: where it is called from (`site`), for the other backend
-    /// to make the same calls.
+    /// Per region: where it is called from (`site`), for backends to make
+    /// the same calls in exact plan order.
     pub sites: Vec<usize>,
+    /// Per compiled function (`Typing::funcs`): whether it is native.
+    pub(crate) fn_native: Vec<bool>,
+    /// Whether `init` was planned with mixed mode enabled.
+    pub(crate) init_mixing: bool,
+    /// Per action: whether it was planned with mixed mode enabled.
+    pub(crate) action_mixing: Vec<bool>,
+    /// Per invariant: emission mode selected by planning.
+    pub(crate) inv_modes: Vec<PredMode>,
+    /// Per action property: emission mode selected by planning.
+    pub(crate) aprop_modes: Vec<PredMode>,
+    /// Program whose IR node addresses are stored in `sites` (`None` only in
+    /// synthetic unit tests).
+    pub(crate) program: Option<ProgramIdentity>,
 }
 
 impl NativePlan {
@@ -63,12 +147,36 @@ impl NativePlan {
     pub fn region_plan<'t>(&'t self, oracle: &'t dyn RegionOracle) -> RegionPlan<'t> {
         RegionPlan { oracle, table: &self.regions, sites: &self.sites }
     }
+
+    /// Verify that `verified` is the same program this plan was built for
+    /// (and that its region table and site list agree).
+    pub(crate) fn verify_for(&self, verified: &crate::verify::Program<'_>) -> Result<(), String> {
+        if let Some(expected) = self.program {
+            if expected != ProgramIdentity::of(verified) {
+                return Err("native plan was built for a different verified program".into());
+            }
+        }
+        crate::verify::enforce(self.regions.verify_typing(verified.typing()))?;
+        if self.sites.len() != self.regions.len() {
+            return Err("region plan site count mismatch".into());
+        }
+        Ok(())
+    }
+
+    /// Create a [`RegionCursor`] consuming this plan's regions immutably.
+    pub(crate) fn cursor(&self) -> Option<RegionCursor<'_>> {
+        (!self.regions.is_empty()).then(|| RegionCursor::from_table_and_sites(&self.regions, &self.sites, None))
+    }
 }
 
+// Packing `convert as usize` into bit 0 of an `Expr` pointer requires `Expr`
+// to be at least 2-byte aligned so bit 0 of every valid `&Expr` address is 0.
+const _: () = assert!(std::mem::align_of::<Expr>() >= 2, "native_plan::site requires Expr alignment >= 2");
+
 /// The call site of a region: the address of the IR node it evaluates
-/// (valid while the generated functions are), with the low bit set for
-/// the encoding of the node's value in another representation
-/// (`CGen::encoded`).
+/// (valid while the lowered `ir::Program` owned across `build_plan` ->
+/// `cgen`/`jit` lives), with bit 0 set for the encoding of the node's value
+/// in another representation (`encoded`).
 pub fn site(e: &Expr, convert: bool) -> usize {
     e as *const Expr as usize | convert as usize
 }
@@ -121,15 +229,16 @@ impl RegionOracle for Lowerer<'_> {
     }
 }
 
-/// Mixed-mode generation settings.
+/// Mixed-mode planning settings.
 pub struct Mixed<'a> {
     pub oracle: &'a dyn RegionOracle,
-    /// Testing (`TLX_MIXED_FORCE=k`): also make every k-th expression C
-    /// could compile a region (0: none), to exercise the region calls on
+    /// Testing (`TLX_MIXED_FORCE=k`): also make every k-th expression that
+    /// could compile natively a region (0: none), to exercise region calls on
     /// specs that are natively compilable.
     pub force: u32,
     /// Also mix functions with regions in statement loops that depend on
-    /// the element (see `CGen::check_loop_regions`; the compiled tier always does).
+    /// the element (see `Planner::check_loop_regions`; the compiled tier
+    /// always does).
     pub loops: bool,
 }
 
@@ -165,47 +274,67 @@ impl RegionBuilder {
     }
 }
 
-/// The regions of a plan, as another backend calls them.
+/// The regions of a plan, as a backend calls them when no full [`NativePlan`]
+/// was passed directly.
 pub struct RegionPlan<'t> {
-    /// Decides which functions may call regions (as for C).
+    /// Decides which functions may call regions.
     pub oracle: &'t dyn RegionOracle,
     pub table: &'t RegionTable,
     /// Per region: its call site (`NativePlan::sites`).
     pub sites: &'t [usize],
 }
 
-/// The regions of a plan not called yet, by call site: a backend takes
-/// each region where it reaches its call site, and must take all of them.
-#[cfg(any(feature = "jit", test))]
+/// The regions of a plan not called yet, by call site: both C and JIT backends
+/// take each region where they reach its call site, and must take all of them
+/// in exact plan order.
 pub(crate) struct RegionCursor<'t> {
     #[cfg(feature = "jit")]
-    pub(crate) oracle: &'t dyn RegionOracle,
+    pub(crate) oracle: Option<&'t dyn RegionOracle>,
     pub(crate) table: &'t RegionTable,
     /// The regions not called yet, by call site (in region id order).
     at: HashMap<usize, VecDeque<u32>>,
-    /// Region calls made so far.
-    calls: usize,
+    /// Regions taken so far, in order, so speculative emission can roll back.
+    taken: Vec<(usize, u32)>,
 }
 
-#[cfg(any(feature = "jit", test))]
 impl<'t> RegionCursor<'t> {
+    #[cfg(any(feature = "jit", test))]
     pub(crate) fn new(p: RegionPlan<'t>) -> RegionCursor<'t> {
+        Self::from_table_and_sites(p.table, p.sites, Some(p.oracle))
+    }
+
+    fn from_table_and_sites(table: &'t RegionTable, sites: &[usize], oracle: Option<&'t dyn RegionOracle>) -> RegionCursor<'t> {
         let mut at: HashMap<usize, VecDeque<u32>> = HashMap::new();
-        for (rid, site) in p.sites.iter().enumerate() {
+        for (rid, site) in sites.iter().enumerate() {
             at.entry(*site).or_default().push_back(rid as u32);
         }
+        #[cfg(not(feature = "jit"))]
+        let _ = oracle;
         RegionCursor {
             #[cfg(feature = "jit")]
-            oracle: p.oracle,
-            table: p.table,
+            oracle,
+            table,
             at,
-            calls: 0,
+            taken: Vec::with_capacity(sites.len()),
         }
     }
 
     /// Region calls made so far.
     pub(crate) fn calls(&self) -> usize {
-        self.calls
+        self.taken.len()
+    }
+
+    /// Record a rollback mark for speculative emission (`CGen::snapshot`).
+    pub(crate) fn checkpoint(&self) -> usize {
+        self.taken.len()
+    }
+
+    /// Restore all regions taken since `mark` back to the front of their queues.
+    pub(crate) fn rollback(&mut self, mark: usize) {
+        while self.taken.len() > mark {
+            let (site, rid) = self.taken.pop().expect("taken length checked");
+            self.at.entry(site).or_default().push_front(rid);
+        }
     }
 
     /// Whether a region (still) has its call site at `site`.
@@ -214,21 +343,36 @@ impl<'t> RegionCursor<'t> {
     }
 
     /// Whether a region (still) is called at `e` (either site of it).
+    #[cfg(any(feature = "jit", test))]
     pub(crate) fn has_at(&self, e: &Expr) -> bool {
         self.has(site(e, false)) || self.has(site(e, true))
     }
 
     /// The next region called at `site` (`has`).
     pub(crate) fn take(&mut self, site: usize) -> u32 {
-        self.calls += 1;
-        self.at.get_mut(&site).and_then(VecDeque::pop_front).expect("a region at the site")
+        let rid = self.at.get_mut(&site).and_then(VecDeque::pop_front).expect("a region at the site");
+        self.taken.push((site, rid));
+        rid
     }
 
-    /// Err unless every region of the plan was called exactly once.
-    pub(crate) fn finish(&self) -> Result<(), String> {
+    /// Err unless every region of the plan was called exactly once at its
+    /// planned call site (in FIFO order per site).
+    pub(crate) fn finish(&self, backend: &str) -> Result<(), String> {
         let left: usize = self.at.values().map(VecDeque::len).sum();
-        if left > 0 || self.calls != self.table.len() {
-            return Err(format!("the JIT code calls {} of the {} host regions of the C code", self.calls, self.table.len()));
+        if left > 0 || self.calls() != self.table.len() {
+            return Err(format!("the {backend} code calls {} of the {} planned host regions", self.calls(), self.table.len()));
+        }
+        Ok(())
+    }
+
+    /// Like [`Self::finish`], and also requires regions to have been visited
+    /// in exact global plan order (`0..table.len()`), as `CGen` does.
+    pub(crate) fn finish_exact_order(&self, backend: &str) -> Result<(), String> {
+        self.finish(backend)?;
+        for (expected, &(_, rid)) in self.taken.iter().enumerate() {
+            if rid as usize != expected {
+                return Err(format!("the {backend} code called planned host region {rid} where region {expected} was expected"));
+            }
         }
         Ok(())
     }

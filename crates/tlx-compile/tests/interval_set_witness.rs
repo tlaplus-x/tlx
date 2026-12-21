@@ -88,14 +88,15 @@ fn assert_zero_ref_zero_regions(base: &Arc<InterpModel>, layout: &Arc<Layout>, d
     }
     let refops = tlx_compile::exec::refops::RefOpTable::of(&verified);
     assert!(refops.is_none(), "{label}: expected 0 ref_op calls");
-    let gen = CGen::new(&verified).with_refops(refops).library(base.action_names(), base.invariant_names());
-    assert!(gen.plan.native.init, "{label}: Init not native");
-    assert!(gen.plan.native.actions.iter().all(|&ok| ok), "{label}: actions not all native: {:?}", gen.plan.native.actions);
-    assert!(gen.plan.native.invariants.iter().all(|&ok| ok), "{label}: invariants not all native: {:?}", gen.plan.native.invariants);
+    let plan = tlx_compile::native_plan::build_plan(&verified, refops.as_deref(), None);
+    let _src = CGen::new(&verified).with_refops(refops).library(&plan, base.action_names(), base.invariant_names()).expect("C library");
+    assert!(plan.native.init, "{label}: Init not native");
+    assert!(plan.native.actions.iter().all(|&ok| ok), "{label}: actions not all native: {:?}", plan.native.actions);
+    assert!(plan.native.invariants.iter().all(|&ok| ok), "{label}: invariants not all native: {:?}", plan.native.invariants);
     assert_eq!(
-        gen.plan.native.mixed, 0,
+        plan.native.mixed, 0,
         "{label}: expected 0 host regions, got mixed={} (actions={:?}, invariants={:?})",
-        gen.plan.native.mixed, gen.plan.native.mixed_actions, gen.plan.native.mixed_invariants
+        plan.native.mixed, plan.native.mixed_actions, plan.native.mixed_invariants
     );
 }
 

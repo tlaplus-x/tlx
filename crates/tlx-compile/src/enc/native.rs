@@ -52,7 +52,7 @@ use super::mixed::RegionTable;
 use crate::cgen::CGen;
 use crate::exec::refops::RefOpTable;
 use crate::ir::ActionFn;
-use crate::native_plan::{Mixed, NativeSet, RegionOracle};
+use crate::native_plan::{self, Mixed, NativePlan, NativeSet};
 use crate::settings::{Jit, Settings};
 use crate::types::Typing;
 
@@ -175,26 +175,12 @@ impl Native {
                 break;
             }
             self.started.store(true, Ordering::Release);
-            let cached = stats::on() && cc::cached(src, o).is_some();
-            let t0 = Instant::now();
-            let built = match opt_build.take_if(|_| o.opt == opt.opt) {
-                Some(b) => b.wait_or_cancel(&self.cancelled),
-                None => cc::start(src, o).and_then(|b| b.wait_or_cancel(&self.cancelled)),
-            };
-            stats::add_secs(&format!("C build {}", o.opt), t0.elapsed());
-            stats::set(&format!("C build {} cache", o.opt), Metric::Text(if cached { "hit" } else { "miss" }.into()));
+            let loaded =
+                build_and_load_stage(src, o, opt_build.take_if(|_| o.opt == opt.opt), self.regions.as_ref(), &self.refops, &self.cancelled);
             if self.is_cancelled() {
                 self.stop(opt_build.take());
                 break;
             }
-            let t1 = Instant::now();
-            let check = self.regions.as_ref().map(TableCheck);
-            let refops = self.refops.clone().map(|t| t as Arc<dyn RefOps>);
-            // SAFETY: src comes only from CGen over verified IR, with self's
-            // region/refop tables; generated buffers follow those signatures.
-            // We trust the configured compiler/cache and their path resolution.
-            let loaded = built.and_then(|p| unsafe { NativeLib::load_with(&p, check.as_ref().map(|c| c as &dyn Regions), refops) });
-            stats::add_secs(&format!("native {} load", o.opt), t1.elapsed());
             match loaded {
                 Ok(lib) => {
                     let _ = slot.set(lib);
@@ -296,8 +282,91 @@ impl Drop for NativeHandle {
     }
 }
 
-/// Generate native code for `f`: JIT-compile it and build and load the C
-/// library, in the background unless `sync` (see the module documentation).
+/// Build and load one C stage (`o`) for `src` against `regions` and `refops`.
+fn build_and_load_stage(
+    src: &str,
+    o: &BuildOptions,
+    opt_build: Option<cc::Build>,
+    regions: Option<&RegionTable>,
+    refops: &Option<Arc<RefOpTable>>,
+    cancelled: &AtomicBool,
+) -> Result<NativeLib, String> {
+    let cached = stats::on() && cc::cached(src, o).is_some();
+    let t0 = Instant::now();
+    let built = match opt_build {
+        Some(b) => b.wait_or_cancel(cancelled),
+        None => cc::start(src, o).and_then(|b| b.wait_or_cancel(cancelled)),
+    };
+    stats::add_secs(&format!("C build {}", o.opt), t0.elapsed());
+    stats::set(&format!("C build {} cache", o.opt), Metric::Text(if cached { "hit" } else { "miss" }.into()));
+    if cancelled.load(Ordering::Acquire) {
+        return Err("build cancelled".into());
+    }
+    let t1 = Instant::now();
+    let check = regions.map(TableCheck);
+    let refops = refops.clone().map(|t| t as Arc<dyn RefOps>);
+    // SAFETY: src comes only from CGen over verified IR, with the matching
+    // region/refop tables; generated buffers follow those signatures.
+    // We trust the configured compiler/cache and their path resolution.
+    let loaded = built.and_then(|p| unsafe { NativeLib::load_with(&p, check.as_ref().map(|c| c as &dyn Regions), refops) });
+    stats::add_secs(&format!("native {} load", o.opt), t1.elapsed());
+    loaded
+}
+
+fn new_native(plan: NativePlan, refops: Option<Arc<RefOpTable>>, src: Arc<str>, cc_at_exit: Duration, t0: Instant) -> Arc<Native> {
+    Arc::new(Native {
+        has: plan.native,
+        regions: (!plan.regions.is_empty()).then_some(plan.regions),
+        refops,
+        opt: OnceLock::new(),
+        quick: OnceLock::new(),
+        abandoned: AtomicBool::new(false),
+        cancelled: AtomicBool::new(false),
+        wake: (Mutex::new(()), Condvar::new()),
+        started: AtomicBool::new(false),
+        done: AtomicBool::new(false),
+        events: Mutex::new(Vec::new()),
+        src,
+        cc_at_exit,
+        jit_us: AtomicU64::new(0),
+        restarted: AtomicBool::new(false),
+        t0,
+    })
+}
+
+fn record_jit_ready(native: &Native, compile_time: Duration) {
+    native.jit_us.store(compile_time.as_micros().max(1) as u64, Ordering::Release);
+    native.event(format!(
+        "native code (JIT) ready after {:.3}s (compile {:.3}s)",
+        native.t0.elapsed().as_secs_f64(),
+        compile_time.as_secs_f64()
+    ));
+}
+
+fn emit_c_source(
+    f: &crate::verify::Program<'_>,
+    plan: &NativePlan,
+    refops: &Option<Arc<RefOpTable>>,
+    base: &InterpModel,
+    notes: &mut Vec<String>,
+) -> Option<Arc<str>> {
+    let t0 = Instant::now();
+    match CGen::new(f).with_refops(refops.clone()).library(plan, base.action_names(), base.invariant_names()) {
+        Ok(src) => {
+            stats::add_secs("C generation", t0.elapsed());
+            stats::set("C source bytes", Metric::Count(src.len() as u64));
+            Some(Arc::from(src))
+        }
+        Err(e) => {
+            notes.push(format!("C generation failed: {e}"));
+            None
+        }
+    }
+}
+
+/// Generate native code for `f`: plan once via `native_plan::build_plan`, then
+/// JIT-compile and/or emit+build the C library from that immutable plan
+/// (under `Jit::Only`, C source generation is skipped completely).
 /// None if nothing could be generated or (`sync`) the build failed; a note
 /// says what is native.
 /// `mixed`: generate in mixed mode.
@@ -310,110 +379,113 @@ pub(super) fn build(
     notes: &mut Vec<String>,
 ) -> Option<NativeHandle> {
     let sync = settings.native_sync;
-    let t0 = Instant::now();
-    let oracle = mixed.as_ref().map(|m| m.oracle);
+    let t_plan = Instant::now();
     let refops = RefOpTable::of(f);
-    let mut gen = CGen::new(f).with_refops(refops.clone());
-    if let Some(m) = mixed {
-        gen = gen.with_mixed(m);
-    }
-    let gen = gen.library(base.action_names(), base.invariant_names());
-    stats::add_secs("C generation", t0.elapsed());
-    let plan = gen.plan;
+    let plan = native_plan::build_plan(f, refops.as_deref(), mixed.as_ref());
+    stats::add_secs("native planning", t_plan.elapsed());
     if !plan.regions.is_empty() {
         stats::set("host regions", Metric::Count(plan.regions.len() as u64));
     }
-    stats::set("C source bytes", Metric::Count(gen.src.len() as u64));
     if !plan.native.any() {
         return None;
     }
-    let src: Arc<str> = Arc::from(gen.src);
-    let native = Arc::new(Native {
-        has: plan.native,
-        regions: (!plan.regions.is_empty()).then_some(plan.regions),
-        refops,
-        opt: OnceLock::new(),
-        quick: OnceLock::new(),
-        abandoned: AtomicBool::new(false),
-        cancelled: AtomicBool::new(false),
-        wake: (Mutex::new(()), Condvar::new()),
-        started: AtomicBool::new(false),
-        done: AtomicBool::new(false),
-        events: Mutex::new(Vec::new()),
-        src: src.clone(),
-        cc_at_exit: settings.cc_at_exit,
-        jit_us: AtomicU64::new(0),
-        restarted: AtomicBool::new(false),
-        t0: Instant::now(),
-    });
-    let summary = |n: &Native| summary(&n.has, n.regions.as_ref().map_or(0, RegionTable::len));
+    let t0 = Instant::now();
     let mode = settings.jit;
+    let summary_of = |n: &Native| summary(&n.has, n.regions.as_ref().map_or(0, RegionTable::len));
+
+    // Under `Jit::Only` (`TLX_JIT=1`), compile straight from `&plan` without
+    // invoking `CGen::library` or `cc`. On JIT failure, native-mask mismatch,
+    // or a build without the `jit` feature, return `None` with the diagnostic
+    // so the IR fallback runs instead of falling through to C.
+    if mode == Jit::Only {
+        #[cfg(feature = "jit")]
+        let jit_res = jit(&plan, &refops, f, base, jit_cache.as_deref_mut(), notes);
+        #[cfg(not(feature = "jit"))]
+        let jit_res = jit(&plan, &refops, f, base, notes);
+        let (lib, compile_time) = jit_res?;
+        let native = new_native(plan, refops, Arc::from(""), settings.cc_at_exit, t0);
+        record_jit_ready(&native, compile_time);
+        let _ = native.opt.set(lib);
+        native.done.store(true, Ordering::Release);
+        notes.push(summary_of(&native));
+        return Some(NativeHandle(native));
+    }
+
+    let src = emit_c_source(f, &plan, &refops, base, notes)?;
     // A synchronous C build, or loading a cached C library (a few ms: it
     // was loaded when it was built), replaces the JIT library at once: no
     // JIT then, unless the C library fails.
     let cached = mode == Jit::Tier && cc::cached(&src, &BuildOptions::default()).is_some();
     let sync = sync || cached;
-    let mut jit_lib = None;
-    if mode == Jit::Only || (mode == Jit::Tier && !sync) {
+    if mode == Jit::Tier && !sync {
         #[cfg(feature = "jit")]
-        {
-            jit_lib = jit(&native, f, base, oracle, &plan.sites, jit_cache.as_deref_mut(), notes);
-        }
+        let jit_res = jit(&plan, &refops, f, base, jit_cache.as_deref_mut(), notes);
         #[cfg(not(feature = "jit"))]
-        {
-            jit_lib = jit(&native, f, base, oracle, &plan.sites, notes);
-        }
-    }
-    if let Some(lib) = jit_lib {
-        if mode == Jit::Only {
-            let _ = native.opt.set(lib);
-            native.done.store(true, Ordering::Release);
-            notes.push(summary(&native));
+        let jit_res = jit(&plan, &refops, f, base, notes);
+        if let Some((lib, compile_time)) = jit_res {
+            let native = new_native(plan, refops, src.clone(), settings.cc_at_exit, t0);
+            record_jit_ready(&native, compile_time);
+            let _ = native.quick.set(lib);
+            stats::set("native JIT ready at (since start)", Metric::Secs(stats::since_start().as_secs_f64()));
+            // The C library replaces it after a delay.
+            let delay = settings.cc_delay;
+            let n = native.clone();
+            let spawned = tlx_base::stack::spawn(std::thread::Builder::new().name("tlx-cc".into()), move || {
+                if delay.is_zero() || !n.wait(delay) {
+                    n.build_stages(&src, false);
+                } else {
+                    n.done.store(true, Ordering::Release);
+                }
+            })
+            .is_ok();
+            if !spawned {
+                native.done.store(true, Ordering::Release);
+            }
+            notes.push(summary_of(&native));
             return Some(NativeHandle(native));
         }
-        let _ = native.quick.set(lib);
-        stats::set("native JIT ready at (since start)", Metric::Secs(stats::since_start().as_secs_f64()));
-        // The C library replaces it after a delay.
-        let delay = settings.cc_delay;
-        let n = native.clone();
-        let spawned = tlx_base::stack::spawn(std::thread::Builder::new().name("tlx-cc".into()), move || {
-            if delay.is_zero() || !n.wait(delay) {
-                n.build_stages(&src, false);
-            } else {
-                n.done.store(true, Ordering::Release);
-            }
-        })
-        .is_ok();
-        if !spawned {
-            native.done.store(true, Ordering::Release);
-        }
-        notes.push(summary(&native));
-        return Some(NativeHandle(native));
     }
     if sync {
-        native.build_stages(&src, false);
-        let (events, _) = native.take_events();
-        if native.lib().is_none() {
-            // The C build failed: the JIT library then.
-            #[cfg(feature = "jit")]
-            let lib = if mode == Jit::Tier { jit(&native, f, base, oracle, &plan.sites, jit_cache, notes) } else { None };
-            #[cfg(not(feature = "jit"))]
-            let lib = if mode == Jit::Tier { jit(&native, f, base, oracle, &plan.sites, notes) } else { None };
-            let Some(lib) = lib else {
-                notes.extend(events);
-                return None;
-            };
-            notes.extend(events.into_iter().map(|e| e.replace("native code disabled: ", "C build failed, using the JIT code: ")));
-            let _ = native.opt.set(lib);
-            notes.push(summary(&native));
-            return Some(NativeHandle(native));
+        let opt = BuildOptions::default();
+        let regions_ref = (!plan.regions.is_empty()).then_some(&plan.regions);
+        let never_cancelled = AtomicBool::new(false);
+        match build_and_load_stage(&src, &opt, None, regions_ref, &refops, &never_cancelled) {
+            Ok(lib) => {
+                let native = new_native(plan, refops, src, settings.cc_at_exit, t0);
+                let _ = native.opt.set(lib);
+                native.started.store(true, Ordering::Release);
+                native.done.store(true, Ordering::Release);
+                stats::set(&format!("native {} ready at (since start)", opt.opt), Metric::Secs(stats::since_start().as_secs_f64()));
+                native.event(format!("native code ({}) ready after {:.2}s", opt.opt, native.t0.elapsed().as_secs_f64()));
+                notes.push(summary_of(&native));
+                return Some(NativeHandle(native));
+            }
+            Err(e) => {
+                // The C build failed: fall back to the JIT library under Tier mode.
+                #[cfg(feature = "jit")]
+                let jit_res = if mode == Jit::Tier { jit(&plan, &refops, f, base, jit_cache, notes) } else { None };
+                #[cfg(not(feature = "jit"))]
+                let jit_res = if mode == Jit::Tier { jit(&plan, &refops, f, base, notes) } else { None };
+                let Some((lib, compile_time)) = jit_res else {
+                    notes.push(format!("native code disabled: {e}"));
+                    return None;
+                };
+                notes.push(format!("C build failed, using the JIT code: {e}"));
+                let native = new_native(plan, refops, src, settings.cc_at_exit, t0);
+                record_jit_ready(&native, compile_time);
+                let _ = native.opt.set(lib);
+                native.started.store(true, Ordering::Release);
+                native.done.store(true, Ordering::Release);
+                notes.push(summary_of(&native));
+                return Some(NativeHandle(native));
+            }
         }
-    } else {
-        let quick_first = src.len() >= QUICK_FIRST_BYTES && cc::cached(&src, &BuildOptions::default()).is_none();
-        let n = native.clone();
-        tlx_base::stack::spawn(std::thread::Builder::new().name("tlx-cc".into()), move || n.build_stages(&src, quick_first)).ok()?;
     }
-    notes.push(summary(&native));
+    let quick_first = src.len() >= QUICK_FIRST_BYTES && cc::cached(&src, &BuildOptions::default()).is_none();
+    let native = new_native(plan, refops, src.clone(), settings.cc_at_exit, t0);
+    let n = native.clone();
+    tlx_base::stack::spawn(std::thread::Builder::new().name("tlx-cc".into()), move || n.build_stages(&src, quick_first)).ok()?;
+    notes.push(summary_of(&native));
     Some(NativeHandle(native))
 }
 
@@ -436,40 +508,28 @@ impl Regions for TableCheck<'_> {
     }
 }
 
-/// JIT-compile the model (None unless its native functions and region
-/// calls are the ones of the C library).
+/// JIT-compile the model against the immutable `plan` (None unless its native
+/// functions and region calls match `plan`).
 #[cfg(feature = "jit")]
-#[allow(clippy::too_many_arguments)]
 fn jit(
-    native: &Native,
+    plan: &NativePlan,
+    refops: &Option<Arc<RefOpTable>>,
     f: &crate::verify::Program<'_>,
     base: &InterpModel,
-    oracle: Option<&dyn RegionOracle>,
-    sites: &[usize],
     cache: Option<&mut crate::jit::JitCache>,
     notes: &mut Vec<String>,
-) -> Option<NativeLib> {
-    let regions = match (oracle, &native.regions) {
-        (Some(oracle), Some(table)) => Some(crate::native_plan::RegionPlan { oracle, table, sites }),
-        _ => None,
-    };
-    let r = crate::jit::library_with_cache(f, regions, native.refops.clone(), base.action_names(), base.invariant_names(), cache);
+) -> Option<(NativeLib, Duration)> {
+    let r = crate::jit::library_with_cache(f, Some(plan), refops.clone(), base.action_names(), base.invariant_names(), cache);
     match r {
         Ok(j) => {
             stats::add_secs("JIT compile", j.compile_time);
             stats::set("JIT code bytes", Metric::Count(j.code_bytes as u64));
-            native.jit_us.store(j.compile_time.as_micros().max(1) as u64, Ordering::Release);
-            let (a, b) = (&j.native, &native.has);
+            let (a, b) = (&j.native, &plan.native);
             if a != b {
-                notes.push(format!("JIT disabled: native functions differ from C ({a:?} vs {b:?})"));
+                notes.push(format!("JIT disabled: native functions differ from plan ({a:?} vs {b:?})"));
                 return None;
             }
-            native.event(format!(
-                "native code (JIT) ready after {:.3}s (compile {:.3}s)",
-                native.t0.elapsed().as_secs_f64(),
-                j.compile_time.as_secs_f64()
-            ));
-            Some(j.lib)
+            Some((j.lib, j.compile_time))
         }
         Err(e) => {
             notes.push(format!("JIT disabled: {e}"));
@@ -480,36 +540,35 @@ fn jit(
 
 #[cfg(not(feature = "jit"))]
 fn jit(
-    _: &Native,
+    _: &NativePlan,
+    _: &Option<Arc<RefOpTable>>,
     _: &crate::verify::Program<'_>,
     _: &InterpModel,
-    _: Option<&dyn RegionOracle>,
-    _: &[usize],
     notes: &mut Vec<String>,
-) -> Option<NativeLib> {
+) -> Option<(NativeLib, Duration)> {
     notes.push("TLX_JIT ignored: tlx was built without the `jit` feature".into());
     None
 }
 
 /// A library whose only action computes the VIEW (see
-/// `Lowerer::lower_value_action`): JIT-compiled unless `TLX_JIT=0`, else
-/// (or if the JIT fails) built with C; None if it is not native or the
-/// build failed.
+/// `Lowerer::lower_value_action`): planned once via `native_plan::build_plan`,
+/// JIT-compiled unless `TLX_JIT=0`; under `Jit::Only`, returns `None` with a
+/// diagnostic if JIT is unavailable or fails (never invoking `CGen::library` or
+/// `cc`), whereas `Jit::Tier` falls back to C. None if not native or the build
+/// failed.
 pub(super) fn build_view(typing: &Typing, f: &ActionFn, settings: &Settings, notes: &mut Vec<String>) -> Option<NativeLib> {
     let action = Some(f.clone());
     let actions = std::slice::from_ref(&action);
     let names = ["VIEW".to_string()];
     let verified = crate::verify::enforce(crate::verify::Program::view(typing, actions)).map_err(|e| notes.push(e)).ok()?;
     let refops = RefOpTable::of(&verified);
-    let gen = CGen::new(&verified).with_refops(refops.clone()).library(&names, &[]);
-    if !gen.plan.native.actions[0] {
+    let plan = native_plan::build_plan(&verified, refops.as_deref(), None);
+    if !plan.native.actions[0] {
         return None;
     }
-    // `cfg!` (not `#[cfg]`) keeps `settings` used in a build without the
-    // `jit` feature, where the block it guards is compiled out.
-    if cfg!(feature = "jit") && settings.jit != Jit::Off {
+    if settings.jit != Jit::Off {
         #[cfg(feature = "jit")]
-        match crate::jit::library(&verified, None, refops.clone(), &names, &[]) {
+        match crate::jit::library_with_cache(&verified, Some(&plan), refops.clone(), &names, &[], None) {
             Ok(j) if j.native.actions[0] => {
                 stats::add_secs("JIT compile (VIEW)", j.compile_time);
                 return Some(j.lib);
@@ -517,9 +576,21 @@ pub(super) fn build_view(typing: &Typing, f: &ActionFn, settings: &Settings, not
             Ok(_) => notes.push("JIT disabled for the VIEW: not native".into()),
             Err(e) => notes.push(format!("JIT disabled for the VIEW: {e}")),
         }
+        #[cfg(not(feature = "jit"))]
+        notes.push("TLX_JIT ignored for the VIEW: tlx was built without the `jit` feature".into());
+        if settings.jit == Jit::Only {
+            return None;
+        }
     }
+    let src = match CGen::new(&verified).with_refops(refops.clone()).library(&plan, &names, &[]) {
+        Ok(src) => src,
+        Err(e) => {
+            notes.push(format!("native VIEW disabled: {e}"));
+            return None;
+        }
+    };
     let t0 = Instant::now();
-    let lib = tlx_native::build::build(&gen.src, &Default::default())
+    let lib = tlx_native::build::build(&src, &Default::default())
         // SAFETY: CGen emitted this VIEW from verified IR with these refops,
         // no regions and immutable metadata. Compiler/cache are trusted.
         .and_then(|p| unsafe { NativeLib::load_with(&p, None, refops.map(|t| t as Arc<dyn RefOps>)) });

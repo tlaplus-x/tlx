@@ -11,9 +11,10 @@
 
 /* Return codes of generated functions. */
 #define TLX_OK 0
-#define TLX_STOP 1   /* emit asked to stop */
-#define TLX_ERR (-1) /* runtime error reported through host->error */
-#define TLX_MISS (-2) /* layout miss reported through host->miss */
+#define TLX_STOP 1       /* emit asked to stop */
+#define TLX_OK_EMITTED 2 /* action emitted at least one successor (act_i -> tlx_next/tlx_next_all) */
+#define TLX_ERR (-1)     /* runtime error reported through host->error */
+#define TLX_MISS (-2)    /* layout miss reported through host->miss */
 
 typedef struct tlx_ctx tlx_ctx; /* host-owned, per call */
 

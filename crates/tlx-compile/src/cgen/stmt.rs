@@ -126,7 +126,7 @@ impl CGen<'_> {
                 };
                 let h0 = self.handles;
                 let mut inner = String::new();
-                self.loop_body(*bind, body, |g| g.stmt(body, ind + 2, &mut inner))?;
+                self.stmt(body, ind + 2, &mut inner)?;
                 // (A guarded body does nothing where its guard is false.)
                 let pred = match &**body {
                     Stmt::Guard { cond, .. } => Some(cond),
@@ -170,17 +170,18 @@ impl CGen<'_> {
                         let n = self.words(sid);
                         let d = format!("d{}", self.fresh());
                         let mut code = String::new();
-                        let planned = if value.ty == Ty::Enc(sid) {
-                            let snap = self.snapshot();
-                            let r = self.plan_into(&crate::inplace::plan(value, self.ty), &d, ind.min(8) + 1, &mut code);
-                            if r.is_err() {
-                                self.rollback(snap);
-                                code.clear();
-                            }
-                            r.is_ok()
-                        } else {
-                            false
-                        };
+                        let planned =
+                            if value.ty == Ty::Enc(sid) && !(self.mixing && self.has_region(crate::native_plan::site(value, false))) {
+                                let snap = self.snapshot();
+                                let r = self.plan_into(&crate::inplace::plan(value, self.ty), &d, ind.min(8) + 1, &mut code);
+                                if r.is_err() {
+                                    self.rollback(snap);
+                                    code.clear();
+                                }
+                                r.is_ok()
+                            } else {
+                                false
+                            };
                         if !planned {
                             let src = self.encoded(value, sid)?;
                             writeln!(code, "{pad}  memmove({d}, {src}, {n} * 8);").unwrap();
@@ -224,7 +225,7 @@ impl CGen<'_> {
                 let mut inner = String::new();
                 writeln!(inner, "{pad}    {{ uint64_t cnt{id} = 0;").unwrap();
                 let saved_count = std::mem::replace(&mut self.in_count, true);
-                let body_res = self.loop_body(*bind, body, |g| g.stmt(body, ind + 3, &mut inner));
+                let body_res = self.stmt(body, ind + 3, &mut inner);
                 self.in_count = saved_count;
                 body_res?;
                 writeln!(
@@ -357,20 +358,6 @@ impl CGen<'_> {
             }
         }
         Ok(())
-    }
-
-    /// Generate the body `body` of a statement loop binding `bind` with
-    /// `f`, noting (mixed mode) the temps that depend on the element.
-    fn loop_body(&mut self, bind: Temp, body: &Stmt, f: impl FnOnce(&mut Self) -> R<()>) -> R<()> {
-        if !self.mixing {
-            return f(self);
-        }
-        let mut bound = std::collections::HashSet::from([bind]);
-        crate::lower::stmt_bound_temps(body, &mut bound);
-        self.stmt_loops.push(bound);
-        let r = f(self);
-        self.stmt_loops.pop();
-        r
     }
 
     /// Loop over the elements of an iteration source, binding `bind` and
@@ -584,113 +571,98 @@ impl CGen<'_> {
             }
             d
         };
-        if elem.is_scalar() {
-            let w = tlx_layout::layout::words(elem).max(1);
-            return Ok((w, digits_into(elem, &[elem.cardinality().unwrap_or(1)], 0)));
+        let plan = crate::native_plan::plan_unrank(self.ty, elem).map_err(super::Unsupported)?;
+        if plan.scratch_words > 0 {
+            self.charge_stack_words(plan.scratch_words)?;
         }
-        if let Some(r) = crate::lower::flat_radices(elem) {
-            let w = tlx_layout::layout::words(elem).max(1);
-            let mut d = format!("memset(R{k}, 0, sizeof R{k}); ");
-            d.push_str(&digits_into(elem, &r, 0));
-            return Ok((w, d));
-        }
-        if let Some(arms) = crate::lower::union_radices(elem) {
-            let Shape::Union(arm_shapes) = elem else { unreachable!() };
-            let w = self.words(self.find_sid(elem)?).max(1);
-            let mut d = format!("memset(R{k}, 0, sizeof R{k}); ");
-            for (i, r) in arms.iter().enumerate() {
-                let card: u64 = r.iter().product();
-                write!(d, "if (q{k} < {card}ULL) {{ R{k}[0] = {i}; {}}} else {{ q{k} -= {card}ULL; ", digits_into(&arm_shapes[i], r, 1))
-                    .unwrap();
+        let w = plan.buf_words();
+        match plan.kind {
+            crate::native_plan::UnrankKind::Scalar { card } => Ok((w, digits_into(elem, &[card], 0))),
+            crate::native_plan::UnrankKind::Flat { radices } => {
+                let mut d = format!("memset(R{k}, 0, sizeof R{k}); ");
+                d.push_str(&digits_into(elem, &radices, 0));
+                Ok((w, d))
             }
-            d.push_str(&"} ".repeat(arms.len()));
-            return Ok((w, d));
+            crate::native_plan::UnrankKind::UnionFlat { arms } => {
+                let Shape::Union(arm_shapes) = elem else { unreachable!() };
+                let mut d = format!("memset(R{k}, 0, sizeof R{k}); ");
+                for (i, r) in arms.iter().enumerate() {
+                    let card: u64 = r.iter().product();
+                    write!(
+                        d,
+                        "if (q{k} < {card}ULL) {{ R{k}[0] = {i}; {}}} else {{ q{k} -= {card}ULL; ",
+                        digits_into(&arm_shapes[i], r, 1)
+                    )
+                    .unwrap();
+                }
+                d.push_str(&"} ".repeat(arms.len()));
+                Ok((w, d))
+            }
+            crate::native_plan::UnrankKind::Nested(node) => {
+                let mut d = format!("memset(R{k}, 0, sizeof R{k}); ");
+                let mut fresh = 0;
+                self.emit_unrank_node(&node, &format!("q{k}"), (&format!("R{k}"), 0), k, &mut fresh, &mut d);
+                Ok((w, d))
+            }
         }
-        if crate::lower::rankable(elem) {
-            // Products and unions of those: digits recursively, each part
-            // from its own rank.
-            let w = self.words(self.find_sid(elem)?).max(1);
-            let mut d = format!("memset(R{k}, 0, sizeof R{k}); ");
-            let mut fresh = 0;
-            self.unrank_nested(elem, &format!("q{k}"), 0, k, &mut fresh, &mut d)?;
-            return Ok((w, d));
-        }
-        no("bitset of composite elements")
     }
 
-    /// C code writing the encoding of the value of rank `q` (a variable it
-    /// may modify) of rankable shape `s` into `R{k}[off..]`.
-    fn unrank_nested(&mut self, s: &Shape, q: &str, off: usize, k: usize, fresh: &mut usize, d: &mut String) -> R<()> {
-        self.unrank_nested_into(s, q, (&format!("R{k}"), off), k, fresh, d)
-    }
-
-    fn unrank_nested_into(&mut self, s: &Shape, q: &str, (dst, off): (&str, usize), k: usize, fresh: &mut usize, d: &mut String) -> R<()> {
+    /// Format C statements for a pre-validated [`UnrankNode`] into `dst[off..]`.
+    fn emit_unrank_node(
+        &mut self,
+        node: &crate::native_plan::UnrankNode,
+        q: &str,
+        (dst, off): (&str, usize),
+        k: usize,
+        fresh: &mut usize,
+        d: &mut String,
+    ) {
+        use crate::native_plan::{UnrankFieldTarget, UnrankNode};
         let var = |fresh: &mut usize| {
             *fresh += 1;
             format!("q{k}_{fresh}")
         };
-        match s {
-            Shape::Int { .. } | Shape::Atom(_) | Shape::Bool => {
-                if tlx_layout::layout::words(s) > 0 {
+        match node {
+            UnrankNode::Word { has_word } => {
+                if *has_word {
                     write!(d, "{dst}[{off}] = {q}; ").unwrap();
                 }
             }
-            // A set whose rank is its bitset (none: a set over an empty
-            // universe has no words).
-            Shape::Set { .. } if crate::lower::word_ranked_set(s) => {
-                if self.words(self.find_sid(s)?) > 0 {
-                    write!(d, "{dst}[{off}] = {q}; ").unwrap();
-                }
-            }
-            Shape::Set { .. } if crate::lower::interval_ranked_set(s) => {
-                let tbl_words = crate::lower::interval_unrank_table(s).expect("interval_ranked_set");
-                let items: Vec<String> = tbl_words.iter().map(|w| format!("{w}ULL")).collect();
+            UnrankNode::IntervalSet { table } => {
+                let items: Vec<String> = table.iter().map(|w| format!("{w}ULL")).collect();
                 let tbl = self.static_array("iv", "uint64_t", &items, "0ULL");
                 write!(d, "{dst}[{off}] = {tbl}[{q}]; ").unwrap();
             }
-            Shape::Set { elem, witness: tlx_layout::SetWitness::Interval, .. } if **elem == Shape::Never => {}
-            Shape::Tuple(_) | Shape::Record(_) => {
-                let parts: Vec<Shape> = match s {
-                    Shape::Tuple(es) => es.to_vec(),
-                    Shape::Record(fs) => fs.iter().map(|(_, f)| f.clone()).collect(),
-                    _ => unreachable!(),
-                };
-                let fl = FieldLayout::of_shape(s).expect("Tuple or Record");
-                for (p, loc) in parts.iter().zip(fl.locs.iter().copied()).rev() {
-                    let Some(c) = p.cardinality() else { return no("unranked part without cardinality") };
+            UnrankNode::EmptyIntervalSet => {}
+            UnrankNode::Product(fields) => {
+                for field in fields {
                     let v = var(fresh);
-                    write!(d, "uint64_t {v} = {q} % {c}ULL; {q} /= {c}ULL; ").unwrap();
-                    match loc {
-                        FieldLoc::Bits(pos) => {
-                            if p.is_scalar() || crate::lower::word_ranked_set(p) {
-                                write!(d, "tlx_bset({dst}, {}, {}, {}, {v}); ", off + pos.word, pos.shift, pos.bits).unwrap();
-                            } else {
-                                self.charge_stack_words(1)?;
-                                let sub = var(fresh);
-                                write!(d, "uint64_t {sub}[1] = {{0}}; ").unwrap();
-                                self.unrank_nested_into(p, &v, (&sub, 0), k, fresh, d)?;
-                                write!(d, "tlx_bset({dst}, {}, {}, {}, {sub}[0]); ", off + pos.word, pos.shift, pos.bits).unwrap();
-                            }
+                    write!(d, "uint64_t {v} = {q} % {}ULL; {q} /= {}ULL; ", field.card, field.card).unwrap();
+                    match &field.target {
+                        UnrankFieldTarget::BitsDirect(pos) => {
+                            write!(d, "tlx_bset({dst}, {}, {}, {}, {v}); ", off + pos.word, pos.shift, pos.bits).unwrap();
                         }
-                        FieldLoc::Words(w) => {
-                            if tlx_layout::layout::words(p) > 0 {
-                                self.unrank_nested_into(p, &v, (dst, off + w), k, fresh, d)?;
-                            }
+                        UnrankFieldTarget::BitsScratch { pos, inner } => {
+                            let sub = var(fresh);
+                            write!(d, "uint64_t {sub}[1] = {{0}}; ").unwrap();
+                            self.emit_unrank_node(inner, &v, (&sub, 0), k, fresh, d);
+                            write!(d, "tlx_bset({dst}, {}, {}, {}, {sub}[0]); ", off + pos.word, pos.shift, pos.bits).unwrap();
                         }
+                        UnrankFieldTarget::Words { word_off, inner } => {
+                            self.emit_unrank_node(inner, &v, (dst, off + word_off), k, fresh, d);
+                        }
+                        UnrankFieldTarget::Skip => {}
                     }
                 }
             }
-            Shape::Union(arms) => {
-                for (i, a) in arms.iter().enumerate() {
-                    let Some(c) = a.cardinality() else { return no("unranked arm without cardinality") };
-                    write!(d, "if ({q} < {c}ULL) {{ {dst}[{off}] = {i}; ").unwrap();
-                    self.unrank_nested_into(a, q, (dst, off + 1), k, fresh, d)?;
-                    write!(d, "}} else {{ {q} -= {c}ULL; ").unwrap();
+            UnrankNode::Union(arms) => {
+                for (i, (card, inner)) in arms.iter().enumerate() {
+                    write!(d, "if ({q} < {card}ULL) {{ {dst}[{off}] = {i}; ").unwrap();
+                    self.emit_unrank_node(inner, q, (dst, off + 1), k, fresh, d);
+                    write!(d, "}} else {{ {q} -= {card}ULL; ").unwrap();
                 }
                 d.push_str(&"} ".repeat(arms.len()));
             }
-            _ => return no("bitset of composite elements"),
         }
-        Ok(())
     }
 }

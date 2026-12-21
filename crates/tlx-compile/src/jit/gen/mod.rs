@@ -25,12 +25,14 @@ use cranelift_codegen::ir::types;
 use super::{no, Cx, I32, I64, R};
 use crate::ir::*;
 
-/// Return codes (tlx_abi.h) plus internal `OK_EMITTED` (normalized to `OK`
-/// by `tlx_next` and consumed by `tlx_next_all` for tau prioritization).
-pub(super) const OK: i64 = 0;
-pub(super) const STOP: i64 = 1;
-pub(super) const OK_EMITTED: i64 = 2;
-pub(super) const ERR: i64 = -1;
+/// Return codes derived from the single ABI owner (`tlx_native::native` / `tlx_abi.h`).
+pub(super) const OK: i64 = tlx_native::native::OK as i64;
+pub(super) const STOP: i64 = tlx_native::native::STOP as i64;
+pub(super) const OK_EMITTED: i64 = tlx_native::native::OK_EMITTED as i64;
+pub(super) const ERR: i64 = tlx_native::native::ERR as i64;
+
+// `Gen::action` maps `emitted: 0 | 1` to `OK | OK_EMITTED` via `e << 1`.
+const _: () = assert!(OK == 0 && OK_EMITTED == 2, "Gen::action assumes OK == 0 and OK_EMITTED == 2");
 
 /// Inline copies / clears / comparisons up to this many words.
 const INLINE_WORDS: usize = 16;
@@ -725,7 +727,63 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
         Ok(())
     }
 
-    /// A predicate decided by its native prefix (`CGen::pred_prefix`).
+    /// A predicate decided by its exact planned native prefix (`NativePlan`),
+    /// emitting `prefix.let_depth` `Let` bindings followed by `prefix.cutoff`
+    /// without speculative probing.
+    pub(super) fn pred_prefix_planned(&mut self, p: &PredFn, prefix: crate::native_plan::PredPrefix) -> R<()> {
+        self.set_temps(&p.temps);
+        self.emit_pred_prefix(&p.body, prefix)
+    }
+
+    fn emit_pred_prefix(&mut self, e: &Expr, prefix: crate::native_plan::PredPrefix) -> R<()> {
+        use crate::native_plan::{PredPrefix, PrefixCutoff};
+        if prefix.let_depth > 0 {
+            let ExprKind::Let { temp: t, value, body } = &*e.kind else {
+                return no("planned predicate prefix expected Let");
+            };
+            if value.ty == Ty::Val {
+                return no("boxed value");
+            }
+            let v = self.expr(value)?;
+            let inner = PredPrefix { let_depth: prefix.let_depth - 1, cutoff: prefix.cutoff };
+            return self.with_temp(*t, v, |g| g.emit_pred_prefix(body, inner));
+        }
+        match prefix.cutoff {
+            PrefixCutoff::Whole => {
+                let c = self.bool_expr(e)?;
+                let r = self.b.ins().ireduce(I32, c);
+                self.b.ins().return_(&[r]);
+                self.dead();
+                Ok(())
+            }
+            PrefixCutoff::Leading(decided) => {
+                let (and, xs) = match &*e.kind {
+                    ExprKind::And(xs) => (true, xs),
+                    ExprKind::Or(xs) => (false, xs),
+                    _ => return no("planned predicate prefix expected And/Or"),
+                };
+                if decided == 0 || decided > xs.len() {
+                    return no("planned predicate prefix cutoff out of range");
+                }
+                for x in &xs[..decided] {
+                    let c = self.bool_expr(x)?;
+                    let (exit, cont) = (self.b.create_block(), self.b.create_block());
+                    if and {
+                        self.brif(c, cont, &[], exit, &[]);
+                    } else {
+                        self.brif(c, exit, &[], cont, &[]);
+                    }
+                    self.switch(exit);
+                    self.ret(if and { 0 } else { 1 });
+                    self.switch(cont);
+                }
+                self.ret(tlx_native::native::UNSUPPORTED as i64);
+                Ok(())
+            }
+        }
+    }
+
+    /// A predicate decided by its native prefix (unplanned `jit::library` path).
     pub(super) fn pred_prefix_fn(&mut self, p: &PredFn) -> R<()> {
         self.set_temps(&p.temps);
         self.pred_prefix(&p.body)
