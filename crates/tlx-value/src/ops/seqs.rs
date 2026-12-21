@@ -28,6 +28,7 @@ fn seq_or<'a>(s: &'a Value, slot: &'a mut Option<Value>, msg: impl FnOnce() -> S
 /// `Len(s)` (also the length of a string)
 pub fn len(s: &Value) -> Result<i64> {
     if let Value::Str(x) = s {
+        crate::fuel::charge(x.as_str().len() as u64)?;
         return Ok(x.as_str().chars().count() as i64);
     }
     let mut slot = None;
@@ -39,6 +40,7 @@ pub fn len(s: &Value) -> Result<i64> {
 pub fn append(s: &Value, e: Value) -> Result<Value> {
     let mut slot = None;
     let t = seq_or(s, &mut slot, || format!("Evaluating an expression of the form Append(s, v) when s is not a sequence:\n{s}"))?;
+    crate::fuel::charge((t.len() + 1) as u64)?;
     let mut elems = Vec::with_capacity(t.len() + 1);
     elems.extend_from_slice(t);
     elems.push(e);
@@ -51,7 +53,9 @@ pub fn concat(s: &Value, t: &Value) -> Result<Value> {
         let Value::Str(b) = t else {
             return err(format!("Evaluating an expression of the form t \\o s when s is not a string:\n{t}"));
         };
-        let mut joined = String::with_capacity(a.as_str().len() + b.as_str().len());
+        let total = a.as_str().len() + b.as_str().len();
+        crate::fuel::charge(total as u64)?;
+        let mut joined = String::with_capacity(total);
         joined.push_str(a.as_str());
         joined.push_str(b.as_str());
         return Ok(Value::str(&joined));
@@ -59,13 +63,15 @@ pub fn concat(s: &Value, t: &Value) -> Result<Value> {
     let (mut s1, mut s2) = (None, None);
     let a = seq_or(s, &mut s1, || format!("Evaluating an expression of the form s \\o t when s is not a sequence:\n{s}"))?;
     let b = seq_or(t, &mut s2, || format!("Evaluating an expression of the form t \\o s when s is not a sequence:\n{t}"))?;
+    let total = a.len() + b.len();
+    crate::fuel::charge(total as u64)?;
     if a.is_empty() {
         return Ok(Value::Tuple(Arc::from(b)));
     }
     if b.is_empty() {
         return Ok(Value::Tuple(Arc::from(a)));
     }
-    let mut elems = Vec::with_capacity(a.len() + b.len());
+    let mut elems = Vec::with_capacity(total);
     elems.extend_from_slice(a);
     elems.extend_from_slice(b);
     Ok(Value::Tuple(Arc::from(elems)))
@@ -88,6 +94,7 @@ pub fn tail(s: &Value) -> Result<Value> {
         if chars.next().is_none() {
             return err_of(ValueErrorKind::ApplyEmptySeq, "Attempted to apply Tail to the empty sequence.");
         }
+        crate::fuel::charge(x.as_str().len() as u64)?;
         return Ok(Value::str(chars.as_str()));
     }
     let mut slot = None;
@@ -95,6 +102,7 @@ pub fn tail(s: &Value) -> Result<Value> {
     if t.is_empty() {
         return err_of(ValueErrorKind::ApplyEmptySeq, "Attempted to apply Tail to the empty sequence.");
     }
+    crate::fuel::charge((t.len() - 1) as u64)?;
     Ok(Value::Tuple(Arc::from(&t[1..])))
 }
 
@@ -102,7 +110,10 @@ pub fn tail(s: &Value) -> Result<Value> {
 pub fn subseq(s: &Value, m: i64, n: i64) -> Result<Value> {
     let mut slot = None;
     let (str_chars, seq): (Option<Vec<char>>, Option<&[Value]>) = match s {
-        Value::Str(x) => (Some(x.as_str().chars().collect()), None),
+        Value::Str(x) => {
+            crate::fuel::charge(x.as_str().len() as u64)?;
+            (Some(x.as_str().chars().collect()), None)
+        }
         _ => (None, Some(seq_or(s, &mut slot, || format!("The first argument of SubSeq should be a sequence, but instead it is:\n{s}"))?)),
     };
     if m > n {
@@ -122,7 +133,10 @@ pub fn subseq(s: &Value, m: i64, n: i64) -> Result<Value> {
     let (b, e) = (m as usize - 1, n as usize);
     Ok(match (str_chars, seq) {
         (Some(c), _) => Value::str(&c[b..e].iter().collect::<String>()),
-        (_, Some(t)) => Value::Tuple(Arc::from(&t[b..e])),
+        (_, Some(t)) => {
+            crate::fuel::charge((e - b) as u64)?;
+            Value::Tuple(Arc::from(&t[b..e]))
+        }
         _ => unreachable!(),
     })
 }

@@ -152,11 +152,6 @@ impl Config {
         found
     }
 
-    /// The last unqualified `name = value` entry, ignoring `<-` substitutions.
-    pub fn last_def_value(&self, name: &str) -> Option<&CfgValue> {
-        self.last_def_value_in(None, name)
-    }
-
     /// The last `name <- op` substitution matching `module` (`None` for
     /// unqualified, `Some(m)` for `name <- [m] op`).
     pub fn last_subst_in(&self, module: Option<&str>, name: &str) -> Option<&str> {

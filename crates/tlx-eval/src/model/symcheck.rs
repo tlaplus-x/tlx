@@ -580,7 +580,7 @@ fn run_cross_check(target: &InterpModel, perms: Vec<Perm>, mode: CrossCheckMode<
 
 /// Bounded orbit-simulation cross-check for `GeneratedFreshAllocSymmetry`
 /// groups/subgroups (including omitting reconstructible tuple `VIEW`s).
-pub fn check_orbit_perms(model: &InterpModel, perms: Vec<Perm>, bounds: &Bounds) -> Result<Report, ModelError> {
+pub(crate) fn check_orbit_perms(model: &InterpModel, perms: Vec<Perm>, bounds: &Bounds) -> Result<Report, ModelError> {
     if bounds.states == 0 || bounds.edges == 0 {
         return Err(ModelError::new("symmetry limits must be positive"));
     }
@@ -648,21 +648,16 @@ pub fn check_perms_with_layout(
 
 /// Explore at most `bounds.states` admitted states (filtered by state and
 /// action constraints) and report, per generator group, whether any
-/// generator in that group moves an admitted state. Every group is checked
-/// against the exact same bounded sample of admitted states.
+/// generator in that group moves an admitted state, using per-group
+/// position-directed layouts when `Int` scalarsets are present. Every group
+/// is checked against the exact same bounded sample of admitted states.
 ///
 /// This is the profitability probe of automatic symmetry: a proven group
 /// that fixes every admitted state it reaches reduces nothing, and it must
 /// not displace a group that does reduce. The answer is evidence, not a
-/// proof; leaving a symmetry unapplied is always sound.
-pub fn probe_movement(model: &InterpModel, groups: &[Vec<Perm>], bounds: &Bounds) -> Result<Vec<bool>, ModelError> {
-    probe_movement_with_layout(model, groups, None, bounds)
-}
-
-/// Like [`probe_movement`], using per-group position-directed layouts when
-/// `Int` scalarsets are present. Runs under [`probe::ProbeScope`] so probing
-/// leaves `ip.composed_states`, `ip.init_rejected`, and `-stats` counters
-/// unchanged.
+/// proof; leaving a symmetry unapplied is always sound. Runs under
+/// [`probe::ProbeScope`] so probing leaves `ip.composed_states`,
+/// `ip.init_rejected`, and `-stats` counters unchanged.
 pub fn probe_movement_with_layout(
     model: &InterpModel,
     groups: &[Vec<Perm>],

@@ -433,16 +433,10 @@ pub(super) fn reaches_builtin(ip: &Interp, mut stack: Vec<Expr>, envs: &[&Env], 
 }
 
 impl super::InterpModel {
-    /// Whether evaluating `roots` may evaluate volatile builtins
-    /// (`Interp::is_effectful_builtin`).
-    pub fn exprs_are_volatile(&self, roots: Vec<Expr>) -> bool {
-        reaches_builtin(&self.ip, roots, &[], |op| self.ip.is_effectful_builtin(op))
-    }
-
     /// Whether checking the invariants may evaluate volatile builtins (then
     /// every check counts, see `Model::invariant_key`).
     pub fn invariants_volatile(&self) -> bool {
-        self.exprs_are_volatile(self.invariants.clone())
+        reaches_builtin(&self.ip, self.invariants.clone(), &[], |op| self.ip.is_effectful_builtin(op))
     }
 
     /// Expressions evaluated during state expansion (actions, constraints,

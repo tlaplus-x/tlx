@@ -57,7 +57,7 @@ impl ExplicitGroupSpec {
     /// Whether `key` (`SymAtom::compact_key()`) is moved by at least one
     /// element of this group.
     #[inline]
-    pub fn is_moved_key(&self, key: u64) -> bool {
+    fn is_moved_key(&self, key: u64) -> bool {
         self.moved_keys.binary_search(&key).is_ok()
     }
 

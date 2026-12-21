@@ -39,6 +39,15 @@ pub fn self_comparison_is_inert(v: &Value) -> bool {
     }
 }
 
+#[inline]
+fn charge_cmp<const FUELED: bool>(len: usize) -> Result<()> {
+    if FUELED {
+        crate::fuel::charge(len.max(1) as u64)
+    } else {
+        Ok(())
+    }
+}
+
 /// TLC `compareTo`: errors on incomparable kinds (except untyped model values,
 /// which sort before every non-model value).
 pub fn cmp_tlc(a: &Value, b: &Value) -> Result<Ordering> {
@@ -81,6 +90,7 @@ pub fn cmp_tlc(a: &Value, b: &Value) -> Result<Ordering> {
                 if c != Ordering::Equal {
                     return Ok(c);
                 }
+                charge_cmp::<true>(r.len())?;
                 for (x, y) in r.iter().zip(s.iter()) {
                     let c = x.0.cmp(&y.0);
                     if c != Ordering::Equal {
@@ -175,6 +185,7 @@ pub fn eq_tlc(a: &Value, b: &Value) -> Result<bool> {
                 if r.len() != s.len() || r.iter().zip(s.iter()).any(|(x, y)| x.0 != y.0) {
                     return Ok(false);
                 }
+                charge_cmp::<true>(r.len())?;
                 eq_seq(r.iter().map(|x| &x.1), s.iter().map(|y| &y.1))
             }
             Value::Tuple(u) if u.is_empty() => Ok(false),
@@ -227,6 +238,7 @@ fn cmp_tuples(t: &Arc<[Value]>, u: &Arc<[Value]>) -> Result<Ordering> {
     if c != Ordering::Equal {
         return Ok(c);
     }
+    charge_cmp::<true>(t.len())?;
     for (x, y) in t.iter().zip(u.iter()) {
         let c = match (x, y) {
             (Value::Int(p), Value::Int(q)) => p.cmp(q),
@@ -248,6 +260,7 @@ fn eq_tuples(t: &Arc<[Value]>, u: &Arc<[Value]>) -> Result<bool> {
     if t.len() != u.len() {
         return Ok(false);
     }
+    charge_cmp::<true>(t.len())?;
     for (x, y) in t.iter().zip(u.iter()) {
         let same = match (x, y) {
             (Value::Int(p), Value::Int(q)) => p == q,
@@ -413,6 +426,7 @@ fn set_cmp(a: &Value, b: &Value) -> Result<Ordering> {
     if c != Ordering::Equal {
         return Ok(c);
     }
+    charge_cmp::<true>(ea.len())?;
     for i in 0..ea.len() {
         let c = cmp_tlc(&ea.get(i), &eb.get(i))?;
         if c != Ordering::Equal {
@@ -577,6 +591,7 @@ fn set_eq(a: &Value, b: &Value) -> Result<bool> {
     if ea.len() != eb.len() {
         return Ok(false);
     }
+    charge_cmp::<true>(ea.len())?;
     for i in 0..ea.len() {
         if !eq_tlc(&ea.get(i), &eb.get(i))? {
             return Ok(false);
@@ -593,6 +608,7 @@ fn set_eq(a: &Value, b: &Value) -> Result<bool> {
 /// the components decide. `None` for other kinds.
 fn lazy_set_eq(x: &LazySet, y: &LazySet) -> Result<Option<bool>> {
     use crate::ops::is_empty_checked as empty;
+    charge_cmp::<true>(1)?;
     // Two equal-length component lists that are empty or not alike.
     let components = |xs: &[&Value], ys: &[&Value]| -> Result<bool> {
         let e1 = any_empty(xs)?;
@@ -658,6 +674,7 @@ fn fcn_cmp(x: FcnRef, y: FcnRef) -> Result<Ordering> {
     if plan.length_order != Ordering::Equal {
         return Ok(plan.length_order);
     }
+    charge_cmp::<true>(x.len())?;
     for i in plan.domains {
         let c = try_total_cmp(&x.key(i), &y.key(i))?;
         if c != Ordering::Equal {
@@ -679,6 +696,7 @@ fn fcn_eq(x: FcnRef, y: FcnRef) -> Result<bool> {
     if plan.length_order != Ordering::Equal {
         return Ok(false);
     }
+    charge_cmp::<true>(x.len())?;
     for i in plan.domains {
         if try_total_cmp(&x.key(i), &y.key(i))? != Ordering::Equal {
             return Ok(false);
@@ -713,6 +731,18 @@ pub fn certainly_equal(a: &Value, b: &Value) -> bool {
 /// Infinite built-in sets (`Nat`, `Int`, `STRING`, `Seq(S)`) sort
 /// after all finite sets. Errors only if a lazy value cannot be materialized.
 pub fn try_total_cmp(a: &Value, b: &Value) -> Result<Ordering> {
+    total_cmp_impl::<true>(a, b)
+}
+
+/// Infallible-under-fuel twin of [`try_total_cmp`] for [`Ord::cmp`] and
+/// [`PartialEq::eq`] on prepared hash/map keys (`Value::prepare_hash_key`
+/// charges fuel before insertion/lookup so `HashMap::get` never panics on
+/// fuel exhaustion).
+pub(crate) fn try_total_cmp_unfueled(a: &Value, b: &Value) -> Result<Ordering> {
+    total_cmp_impl::<false>(a, b)
+}
+
+fn total_cmp_impl<const FUELED: bool>(a: &Value, b: &Value) -> Result<Ordering> {
     match (a, b) {
         (Value::Int(x), Value::Int(y)) => return Ok(x.cmp(y)),
         (Value::Str(x), Value::Str(y)) | (Value::ModelValue(x), Value::ModelValue(y)) => return Ok(x.cmp(y)),
@@ -727,7 +757,7 @@ pub fn try_total_cmp(a: &Value, b: &Value) -> Result<Ordering> {
         match (builtin(a), builtin(b)) {
             (Some(x), Some(y)) => {
                 return match (x, y) {
-                    (Builtin::Seq(s), Builtin::Seq(t)) => try_total_cmp(s, t),
+                    (Builtin::Seq(s), Builtin::Seq(t)) => total_cmp_impl::<FUELED>(s, t),
                     _ => Ok(x.rank().cmp(&y.rank())),
                 }
             }
@@ -744,7 +774,7 @@ pub fn try_total_cmp(a: &Value, b: &Value) -> Result<Ordering> {
                 if c != Ordering::Equal {
                     return Ok(c);
                 }
-                return total_seq(x, y);
+                return total_seq::<FUELED>(x, y);
             }
             (Value::Interval(l1, h1), Value::Interval(l2, h2)) => {
                 // Cardinalities computed in i128: `h - l + 1` overflows i64 for
@@ -764,8 +794,9 @@ pub fn try_total_cmp(a: &Value, b: &Value) -> Result<Ordering> {
         if c != Ordering::Equal {
             return Ok(c);
         }
+        charge_cmp::<FUELED>(ea.len())?;
         for i in 0..ea.len() {
-            let c = try_total_cmp(&ea.get(i), &eb.get(i))?;
+            let c = total_cmp_impl::<FUELED>(&ea.get(i), &eb.get(i))?;
             if c != Ordering::Equal {
                 return Ok(c);
             }
@@ -786,13 +817,14 @@ pub fn try_total_cmp(a: &Value, b: &Value) -> Result<Ordering> {
             if c != Ordering::Equal {
                 return Ok(c);
             }
-            return total_seq(x, y);
+            return total_seq::<FUELED>(x, y);
         }
         (Value::Record(x), Value::Record(y)) => {
             let c = x.len().cmp(&y.len());
             if c != Ordering::Equal {
                 return Ok(c);
             }
+            charge_cmp::<FUELED>(x.len())?;
             for (p, q) in x.iter().zip(y.iter()) {
                 let c = p.0.cmp(&q.0);
                 if c != Ordering::Equal {
@@ -800,7 +832,7 @@ pub fn try_total_cmp(a: &Value, b: &Value) -> Result<Ordering> {
                 }
             }
             for (p, q) in x.iter().zip(y.iter()) {
-                let c = try_total_cmp(&p.1, &q.1)?;
+                let c = total_cmp_impl::<FUELED>(&p.1, &q.1)?;
                 if c != Ordering::Equal {
                     return Ok(c);
                 }
@@ -814,14 +846,15 @@ pub fn try_total_cmp(a: &Value, b: &Value) -> Result<Ordering> {
     if plan.length_order != Ordering::Equal {
         return Ok(plan.length_order);
     }
+    charge_cmp::<FUELED>(x.len())?;
     for i in plan.domains {
-        let c = try_total_cmp(&x.key(i), &y.key(i))?;
+        let c = total_cmp_impl::<FUELED>(&x.key(i), &y.key(i))?;
         if c != Ordering::Equal {
             return Ok(c);
         }
     }
     for i in plan.values {
-        let c = try_total_cmp(x.val(i), y.val(i))?;
+        let c = total_cmp_impl::<FUELED>(x.val(i), y.val(i))?;
         if c != Ordering::Equal {
             return Ok(c);
         }
@@ -829,9 +862,10 @@ pub fn try_total_cmp(a: &Value, b: &Value) -> Result<Ordering> {
     Ok(Ordering::Equal)
 }
 
-fn total_seq(a: &[Value], b: &[Value]) -> Result<Ordering> {
+fn total_seq<const FUELED: bool>(a: &[Value], b: &[Value]) -> Result<Ordering> {
+    charge_cmp::<FUELED>(a.len())?;
     for (x, y) in a.iter().zip(b.iter()) {
-        let c = try_total_cmp(x, y)?;
+        let c = total_cmp_impl::<FUELED>(x, y)?;
         if c != Ordering::Equal {
             return Ok(c);
         }

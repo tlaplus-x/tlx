@@ -7,8 +7,8 @@
 //! (CODE-03): `csv` (`CSVRead`/`CSVWrite`/`CSVWriteRecord`), `graph`
 //! (`SimplePath`, `AreConnectedIn`, `IsStronglyConnected`,
 //! `ConnectedComponents`) and `process` (`IOExec`/`IOEnvExec` and their
-//! templates), next to `json` and `stats`. Their public paths are re-exported
-//! here, so the extraction moves no API.
+//! templates), next to `json` and `stats`. Only `json` is exposed outside
+//! `tlx-eval`; the rest are crate-internal helpers re-exported here.
 
 use tlx_value::{ops, order, Sym, Value};
 
@@ -18,15 +18,16 @@ mod csv;
 mod graph;
 pub mod json;
 mod process;
-pub mod stats;
+pub(crate) mod stats;
 
-pub use csv::{csv_read, csv_records, csv_write, csv_write_record};
-pub use graph::{are_connected_in, connected_components, is_strongly_connected, simple_path};
+pub(crate) use csv::{csv_read, csv_records, csv_write, csv_write_record};
+pub(crate) use graph::{are_connected_in, connected_components, is_strongly_connected, simple_path};
+#[cfg(test)]
+pub(crate) use process::io_env_exec;
 pub(crate) use process::PreparedCommand;
-pub use process::{io_env_exec, io_env_exec_template, io_exec, io_exec_template};
 
 /// `IOEnv` (IOUtils): the process environment as a record.
-pub fn io_env() -> Value {
+pub(crate) fn io_env() -> Value {
     let mut fields: Vec<(Sym, Value)> = std::env::vars().map(|(k, v)| (Sym::new(&k), Value::str(&v))).collect();
     fields.sort_by(|a, b| a.0.cmp(&b.0));
     fields.dedup_by(|a, b| a.0 == b.0);
@@ -35,7 +36,7 @@ pub fn io_env() -> Value {
 
 /// `atoi(str)` (IOUtils; the module defines it as `CHOOSE i \in Int :
 /// ToString(i) = str`).
-pub fn atoi(s: &Value) -> EResult<Value> {
+pub(crate) fn atoi(s: &Value) -> EResult<Value> {
     // IOUtils.java `atoi`: Java's Integer.parseInt (an optional sign, then
     // decimal digits, within 32 bits), else an argument error.
     if let Value::Str(t) = s {
@@ -57,7 +58,7 @@ pub fn atoi(s: &Value) -> EResult<Value> {
 /// values. As TLC, a set of records `[a : S, b : T]` (an easy slip for
 /// `[a |-> S, b |-> T]`) counts as the function from its fields to their
 /// sets (TLC's `SetOfRcdsValue.values`).
-pub fn is_injective(f: &Value) -> EResult<Value> {
+pub(crate) fn is_injective(f: &Value) -> EResult<Value> {
     let values: Vec<Value> = match f {
         Value::Tuple(_) | Value::Record(_) | Value::Fcn(..) | Value::LazyFcn(_) => {
             let f = crate::eval::force_lazy_fcn(f.clone())?;
@@ -91,7 +92,7 @@ pub fn is_injective(f: &Value) -> EResult<Value> {
 /// `AllSubSeqs(s)` (SequencesExt.java): every subsequence of `s`, each
 /// keeping the elements in index order (the TLA+ definition folds a
 /// function over `SUBSET DOMAIN s`, whose CHOOSE order can reverse them).
-pub fn all_sub_seqs(s: &Value) -> EResult<Value> {
+pub(crate) fn all_sub_seqs(s: &Value) -> EResult<Value> {
     let s = crate::eval::force_seq(s.clone())?;
     let Value::Tuple(elems) = &s else {
         return Err(EvalError::new(format!("The argument of AllSubSeqs should be a sequence, but instead it is:\n{s}")));
@@ -129,7 +130,7 @@ pub fn all_sub_seqs(s: &Value) -> EResult<Value> {
 /// fails with an index error). tlx computes the exact coefficient instead and
 /// reports the overflow error as soon as a partial coefficient cannot fit
 /// (D-32).
-pub fn choose(n: &Value, k: &Value) -> EResult<Value> {
+pub(crate) fn choose(n: &Value, k: &Value) -> EResult<Value> {
     let n = natural(n, "first")?;
     let k = natural(k, "second")?;
     // `k > n` is 0 in the override (and in TLA+).
@@ -181,14 +182,14 @@ fn natural(v: &Value, which: &str) -> EResult<i32> {
 /// the maximum number of leftmost matches). The definition's membership test
 /// compares `s` with overlapping windows of `t` too, so its comparison errors
 /// are observable; the implementation compares every window.
-pub fn replace_all_sub_seqs(r: &Value, s: &Value, t: &Value) -> EResult<Value> {
+pub(crate) fn replace_all_sub_seqs(r: &Value, s: &Value, t: &Value) -> EResult<Value> {
     // TLC's `@Evaluation` override matches three strings on the values it is
     // given, and the definition's two identity guards compare the values
     // without reading a function's entries: return `r` or `t` unchanged.
     // Coercing them to sequences here would evaluate entries the caller never
     // reads (and can make an unreachable entry's error observable).
     if let (Value::Str(r), Value::Str(s), Value::Str(t)) = (r, s, t) {
-        return Ok(Value::Str(replace_all_str(r, s, t)));
+        return Ok(Value::Str(replace_all_str(r, s, t)?));
     }
     if order::eq_tlc(s, t)? {
         return Ok(r.clone());
@@ -202,7 +203,7 @@ pub fn replace_all_sub_seqs(r: &Value, s: &Value, t: &Value) -> EResult<Value> {
         let rf = crate::eval::force_seq(r.clone())?;
         let tf = crate::eval::force_seq(t.clone())?;
         if let (Value::Tuple(r), Value::Tuple(t)) = (&rf, &tf) {
-            return Ok(Value::tuple(interleave_seq(r, t)));
+            return Ok(Value::tuple(interleave_seq(r, t)?));
         }
         return Err(definition_error(r, s, t));
     }
@@ -244,6 +245,7 @@ fn subseqs_contains(s: &[Value], t: &[Value]) -> EResult<bool> {
     if s.len() > t.len() {
         return Ok(false);
     }
+    crate::interp::charge_eval_fuel(((t.len() - s.len() + 1) as u64).saturating_mul(s.len().max(1) as u64))?;
     let mut found = false;
     for i in 0..=t.len() - s.len() {
         let mut same = true;
@@ -273,6 +275,8 @@ fn partition_comparable(t: &[Value]) -> EResult<()> {
     {
         return Ok(());
     }
+    let n = t.len() as u64;
+    crate::interp::charge_eval_fuel(n.saturating_mul(n.saturating_sub(1)) / 2)?;
     for (i, x) in t.iter().enumerate() {
         for y in &t[i + 1..] {
             order::eq_tlc(x, y)?;
@@ -284,6 +288,7 @@ fn partition_comparable(t: &[Value]) -> EResult<()> {
 /// The definition's partition result: the leftmost non-overlapping
 /// occurrences of `s` in `t` replaced by `r` (`s` occurs in `t`).
 fn greedy_replace(r: &[Value], s: &[Value], t: &[Value]) -> EResult<Vec<Value>> {
+    crate::interp::charge_eval_fuel(t.len().max(1) as u64)?;
     let mut out = Vec::with_capacity(t.len() + r.len());
     let (mut i, mut done) = (0, 0);
     while i + s.len() <= t.len() {
@@ -295,6 +300,7 @@ fn greedy_replace(r: &[Value], s: &[Value], t: &[Value]) -> EResult<Vec<Value>> 
             }
         }
         if matched {
+            crate::interp::charge_eval_fuel(r.len() as u64)?;
             out.extend_from_slice(&t[done..i]);
             out.extend_from_slice(r);
             i += s.len();
@@ -309,8 +315,10 @@ fn greedy_replace(r: &[Value], s: &[Value], t: &[Value]) -> EResult<Vec<Value>> 
 
 /// `r` interleaved before every element of `t` (the empty-`s` branch:
 /// `FlattenSeq(FlattenSeq(Interleave(...)))`).
-fn interleave_seq(r: &[Value], t: &[Value]) -> Vec<Value> {
-    let mut out = Vec::with_capacity(r.len() * (t.len() + 1) + t.len());
+fn interleave_seq(r: &[Value], t: &[Value]) -> EResult<Vec<Value>> {
+    let out_len = r.len().saturating_mul(t.len().saturating_add(1)).saturating_add(t.len());
+    crate::interp::charge_eval_fuel(out_len.max(1) as u64)?;
+    let mut out = Vec::with_capacity(out_len);
     out.extend_from_slice(r);
     for (i, x) in t.iter().enumerate() {
         if i != 0 {
@@ -318,15 +326,17 @@ fn interleave_seq(r: &[Value], t: &[Value]) -> Vec<Value> {
         }
         out.push(x.clone());
     }
-    out
+    Ok(out)
 }
 
 /// `StringUtils.replace(t, s, r)`, or with an empty `s` the interleaving of
 /// `r` before every character of `t` (TLC's `replaceAllSubSeq`).
-fn replace_all_str(r: &Sym, s: &Sym, t: &Sym) -> Sym {
+fn replace_all_str(r: &Sym, s: &Sym, t: &Sym) -> EResult<Sym> {
     let (r, s, t) = (r.as_str(), s.as_str(), t.as_str());
-    let mut out = String::with_capacity(t.len() + r.len());
     if s.is_empty() {
+        let out_len = r.len().saturating_mul(t.chars().count().saturating_add(1)).saturating_add(t.len());
+        crate::interp::charge_eval_fuel(out_len.max(1) as u64)?;
+        let mut out = String::with_capacity(out_len);
         out.push_str(r);
         for (i, c) in t.chars().enumerate() {
             if i != 0 {
@@ -334,16 +344,19 @@ fn replace_all_str(r: &Sym, s: &Sym, t: &Sym) -> Sym {
             }
             out.push(c);
         }
-        return Sym::new(&out);
+        return Ok(Sym::new(&out));
     }
+    crate::interp::charge_eval_fuel(t.len().max(1) as u64)?;
+    let mut out = String::with_capacity(t.len() + r.len());
     let mut end = 0;
     while let Some(pos) = t[end..].find(s) {
+        crate::interp::charge_eval_fuel(r.len() as u64)?;
         out.push_str(&t[end..end + pos]);
         out.push_str(r);
         end += pos + s.len();
     }
     out.push_str(&t[end..]);
-    Sym::new(&out)
+    Ok(Sym::new(&out))
 }
 
 #[cfg(test)]

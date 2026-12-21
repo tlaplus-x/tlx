@@ -609,10 +609,14 @@ HelperSpanLarge == {s \\in [1..2 -> 1..2] :
                       s[1] = 3 /\\ (\\A n \\in {10000000} : Cardinality(Span(n) \\ {1, 2}) > 0)}
 LetSpanLarge == {s \\in [1..2 -> 1..2] :
                    s[1] = 3 /\\ (\\A n \\in {10000000} : LET x == Span(n) IN Cardinality(x \\ {1, 2}) > 0)}
+ChooseSpanLarge == {s \\in [1..2 -> 1..2] :
+                      s[1] = 3 /\\ (CHOOSE n \\in {10000000} : Cardinality(Span(n) \\ {1, 2}) > 0) = 10000000}
 ChooseSpanSmall == {s \\in [1..2 -> 1..2] :
                       s[1] = 3 /\\ (CHOOSE n \\in {10} : Cardinality(Span(n) \\ {1, 2}) > 0) = 10}
 HelperSpanSmall == {s \\in [1..2 -> 1..2] :
                       s[1] = 3 /\\ (\\A n \\in {10} : Cardinality(Span(n) \\ {1, 2}) > 0)}
+BigPower == {s \\in [1..2 -> 1..2] : s[1] = 3 /\\ s[2] \\in SUBSET Nodes}
+ExpLetChain == {s \\in [1..2 -> 1..2] : s[1] = 3 /\\ (LET p1(x) == x + x p2(x) == p1(x) + p1(x + 1) p3(x) == p2(x) + p2(x + 1) p4(x) == p3(x) + p3(x + 1) p5(x) == p4(x) + p4(x + 1) p6(x) == p5(x) + p5(x + 1) p7(x) == p6(x) + p6(x + 1) p8(x) == p7(x) + p7(x + 1) p9(x) == p8(x) + p8(x + 1) p10(x) == p9(x) + p9(x + 1) p11(x) == p10(x) + p10(x + 1) p12(x) == p11(x) + p11(x + 1) IN p12(1) > 0)}
 BigFcnSet == [1..2 -> 1..1000]
 BigFcnSet6 == [1..6 -> 1..4]
 WrappedBigFcnSet == {BigFcnSet6}
@@ -642,7 +646,9 @@ SmallExceedsTightBudget == {s \\in [1..2 -> 1..2] :
             "LargeSetMinus",
             "HelperSpanLarge",
             "LetSpanLarge",
-            "ChooseSpanSmall",
+            "ChooseSpanLarge",
+            "BigPower",
+            "ExpLetChain",
             "LazyEqInline",
             "LazyEqConstDefs",
             "LazySetEnumDefs",
@@ -655,6 +661,14 @@ SmallExceedsTightBudget == {s \\in [1..2 -> 1..2] :
         ] {
             assert!(compile_filter_pred(spec, name).is_none(), "{name}: unbounded speculative work must be declined");
         }
+        assert!(
+            compile_filter_pred(spec, "ChooseSpanSmall").is_some(),
+            "small constant CHOOSE over Span(10) must fold under default budget"
+        );
+        assert!(
+            compile_filter_pred_with_budget(spec, "ChooseSpanSmall", 8).is_none(),
+            "tight work budget must decline CHOOSE over Span(10) \\ {{1, 2}}"
+        );
         assert!(
             compile_filter_pred_with_budget(spec, "HelperSpanSmall", 8).is_none(),
             "tight work budget must decline Span(10) \\ {{1, 2}}"
@@ -768,20 +782,28 @@ WideAppendUnroll(t) == \\A i \\in 1..50 : Len(Append(t, i)) > i
 SmallAppend(t) == \\A i \\in 1..5 : Len(Append(t, i)) > i
 WideExcept(t) == \\A i \\in 1..300 : [t EXCEPT ![1] = i][1] = i
 WideSetEnum(t) == \\A i \\in 1..300 : Cardinality({t, {i}}) > 0
-WideSetMap(t) == {t : i \\in 1..300} # {}
+WideSetMap(t) == {[t EXCEPT ![1] = i] : i \\in 1..300} # {}
+WideSetMapCard(t) == Cardinality({t : i \\in 1..500}) > 0
+WideSetMapNonEmpty(t) == {t : i \\in 1..300} # {}
 FAppend == {s \\in [1..2 -> 1..2] : s[1] = 3 /\\ WideAppend([j \\in 1..800 |-> j])}
 FAppendUnroll == {s \\in [1..2 -> 1..2] : s[1] = 3 /\\ WideAppendUnroll([j \\in 1..800 |-> j])}
 FSmall == {s \\in [1..2 -> 1..2] : s[1] = 3 /\\ SmallAppend([j \\in 1..4 |-> j])}
 FExcept == {s \\in [1..2 -> 1..2] : s[1] = 3 /\\ WideExcept([j \\in 1..800 |-> j])}
 FSetEnum == {s \\in [1..2 -> 1..2] : s[1] = 3 /\\ WideSetEnum([j \\in 1..800 |-> j])}
 FSetMap == {s \\in [1..2 -> 1..2] : s[1] = 3 /\\ WideSetMap([j \\in 1..800 |-> j])}
+FSetMapCard == {s \\in [1..2 -> 1..2] : s[1] = 3 /\\ WideSetMapCard([j \\in 1..800 |-> j])}
+FSetMapNonEmpty == {s \\in [1..2 -> 1..2] : s[1] = 3 /\\ WideSetMapNonEmpty([j \\in 1..800 |-> j])}
 ";
-        for name in ["FAppend", "FAppendUnroll", "FExcept", "FSetEnum", "FSetMap"] {
+        for name in ["FAppend", "FAppendUnroll", "FExcept", "FSetEnum", "FSetMap", "FSetMapCard"] {
             assert!(
                 compile_filter_pred(spec, name).is_none(),
                 "{name}: quantified copies/comparisons over large helper parameter must be declined"
             );
         }
+        assert!(
+            compile_filter_pred_with_budget(spec, "FSetMapNonEmpty", 2000).is_none(),
+            "FSetMapNonEmpty: tight fuel budget must decline building 800-elem tuple + 300-elem lazy map"
+        );
         assert!(compile_filter_pred(spec, "FSmall").is_some(), "small quantified Append over helper parameter must still compile");
     }
 
@@ -851,5 +873,68 @@ EffectReg == {s \\in [1..2 -> 1..4] : s[1] = IF TLCSet(1, 1) THEN 1 ELSE 2}
         assert!(compile_filter_pred(spec, "BadDiv").is_none(), "failing constant div-by-zero must fall back");
         assert!(compile_filter_pred(spec, "EffectPrint").is_none(), "PrintT must not be evaluated at compile time");
         assert!(compile_filter_pred(spec, "EffectReg").is_none(), "TLCSet must not be evaluated at compile time");
+    }
+
+    #[test]
+    fn declines_unbounded_replace_all_and_exponential_dag_equality() {
+        let t32 = format!("<<{}>>", (1..=32).map(|i| i.to_string()).collect::<Vec<_>>().join(", "));
+        let dag = |p: &str, rec: bool| {
+            (1..=6)
+                .map(|i| {
+                    let prev = if i == 1 { "1".to_string() } else { format!("{p}{}", i - 1) };
+                    if rec {
+                        let fs = (1..=8).map(|k| format!("k{k} |-> {prev}")).collect::<Vec<_>>().join(", ");
+                        format!("{p}{i} == [{fs}]")
+                    } else {
+                        format!("{p}{i} == <<{}>>", vec![prev; 8].join(", "))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        let (ta, tb, ra, rb) = (dag("a", false), dag("b", false), dag("a", true), dag("b", true));
+        let spec = format!(
+            "\
+EXTENDS Integers, Sequences, SequencesExt, FiniteSets, TLCExt, Graphs
+Hash(x) == TLCFP(x)
+ReplaceInterleaveLarge == {{s \\in [1..2 -> 1..2] : s[1] = 3 /\\ Len(ReplaceAllSubSeqs({t32}, <<>>, ReplaceAllSubSeqs({t32}, <<>>, {t32}))) > 0}}
+ReplaceGreedyLarge == {{s \\in [1..2 -> 1..2] : s[1] = 3 /\\ Len(ReplaceAllSubSeqs({t32}, <<1>>, [i \\in 1..200 |-> 1])) > 0}}
+ReplaceSmall == {{s \\in [1..2 -> 1..2] : s[1] = 3 /\\ Len(ReplaceAllSubSeqs(<<9>>, <<1>>, <<1, 2, 1>>)) = 3 /\\ Len(ReplaceAllSubSeqs(<<9>>, <<>>, <<1, 2>>)) = 5}}
+ExpTupleEq == {{s \\in [1..2 -> 1..2] : s[1] = 3 /\\ (LET {ta} {tb} IN a6 = b6)}}
+ExpRecordEq == {{s \\in [1..2 -> 1..2] : s[1] = 3 /\\ (LET {ra} {rb} IN a6 = b6)}}
+ExpSetCmp == {{s \\in [1..2 -> 1..2] : s[1] = 3 /\\ (LET {ta} {tb} IN Cardinality({{a6, b6}}) = 1)}}
+ExpTlcfp == {{s \\in [1..2 -> 1..2] : s[1] = 3 /\\ (LET {ta} IN TLCFP(a6) = 0)}}
+HashLargeInterval == {{s \\in [1..2 -> 1..2] : s[1] = 3 /\\ Hash(1..1000000) = 0}}
+HashExpTuple == {{s \\in [1..2 -> 1..2] : s[1] = 3 /\\ (LET {ta} IN Hash(a6) = 0)}}
+HashSmall == {{s \\in [1..2 -> 1..2] : s[1] = 3 /\\ Hash(<<1, 2>>) = TLCFP(<<1, 2>>)}}
+SmallNestedEq == {{s \\in [1..2 -> 1..2] : s[1] = 3 /\\ (LET a1 == <<1, 2>> a2 == <<a1, a1>> b1 == <<1, 2>> b2 == <<b1, b1>> IN a2 = b2)}}
+GraphLookupVal == AreConnectedIn({{i : i \\in 1..296}}, 1..296, [node |-> {{1..296}}, edge |-> {{}}])
+GraphLookupFuel == {{s \\in [1..2 -> 1..2] : s[1] = 3 /\\ AreConnectedIn({{i : i \\in 1..296}}, 1..296, [node |-> {{1..296}}, edge |-> {{}}])}}
+"
+        );
+        for name in [
+            "ReplaceInterleaveLarge",
+            "ReplaceGreedyLarge",
+            "ExpTupleEq",
+            "ExpRecordEq",
+            "ExpSetCmp",
+            "ExpTlcfp",
+            "HashLargeInterval",
+            "HashExpTuple",
+        ] {
+            assert!(compile_filter_pred(&spec, name).is_none(), "{name}: unbounded speculative op must be declined");
+        }
+        assert!(compile_filter_pred(&spec, "ReplaceSmall").is_some(), "small ReplaceAllSubSeqs must fold");
+        assert!(compile_filter_pred(&spec, "SmallNestedEq").is_some(), "small nested tuple equality must fold");
+        assert!(compile_filter_pred(&spec, "HashSmall").is_some(), "small helper TLCFP must fold");
+        // Prepared-key HashMap lookup under tight fuel must never panic on Ord::cmp,
+        // while unbudgeted evaluation succeeds and returns TRUE.
+        let _ = compile_filter_pred(&spec, "GraphLookupFuel");
+        let dir = tlx_testkit::TempDir::new("seqfilter-graph-lookup");
+        let path = dir.write("G.tla", &tlx_testkit::module("G", &spec));
+        let ip = Interp::new(tlx_sema::Program::load(&path, &[]).expect("load"), Default::default()).expect("interp");
+        let def = ip.root_def("GraphLookupVal").expect("GraphLookupVal");
+        let call = Expr::new(H::Apply { op: OpRef::Def(def), args: vec![] }, Default::default());
+        assert_eq!(ip.eval(&call, &Env::default(), &crate::eval::Ctx::NONE).expect("unbudgeted graph lookup"), Value::TRUE);
     }
 }

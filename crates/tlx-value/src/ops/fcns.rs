@@ -390,6 +390,7 @@ pub fn except(f: &Value, key: &Value, v: Value) -> Result<Value> {
     match f {
         Value::Tuple(t) => match key {
             Value::Int(i) if *i >= 1 && *i <= t.len() as i64 => {
+                crate::fuel::charge(t.len() as u64)?;
                 let mut elems = t.to_vec();
                 elems[*i as usize - 1] = v;
                 Ok(Value::Tuple(Arc::from(elems)))
@@ -400,6 +401,7 @@ pub fn except(f: &Value, key: &Value, v: Value) -> Result<Value> {
         Value::Record(r) => match key {
             Value::Str(s) => match record_index(r, *s) {
                 Some(i) => {
+                    crate::fuel::charge(r.len() as u64)?;
                     let mut fields = r.to_vec();
                     fields[i].1 = v;
                     Ok(Value::Record(Arc::from(fields)))
@@ -410,6 +412,7 @@ pub fn except(f: &Value, key: &Value, v: Value) -> Result<Value> {
         },
         Value::Fcn(p, d) => match fcn_index(p, *d, key)? {
             Some(i) => {
+                crate::fuel::charge(p.len() as u64)?;
                 let mut pairs = p.to_vec();
                 pairs[i].1 = v;
                 Ok(Value::Fcn(Arc::from(pairs), *d))
@@ -479,6 +482,7 @@ fn fcn_merge_canonical(f: &Value, g: &Value) -> Result<Value> {
         // TLC builds an FcnRcdValue (TLC.combineFcn).
         return Ok(Value::empty_fcn());
     }
+    crate::fuel::charge((fr.len() + gr.len()) as u64)?;
     match (fv, gv) {
         (Value::Tuple(a), Value::Tuple(b)) => {
             if b.len() <= a.len() {

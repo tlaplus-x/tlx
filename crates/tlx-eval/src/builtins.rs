@@ -585,7 +585,10 @@ impl Interp {
                     }
                 },
                 // (TLC: FP64.Hash of the fingerprint, an int.)
-                B::TLCFP => Value::Int(i64::from(tlx_value::fingerprint::fingerprint(&a[0].normalize()?)? as u32 as i32)),
+                B::TLCFP => {
+                    let v = if crate::interp::eval_fuel_active() { a[0].prepare_hash_key()?.normalize()? } else { a[0].normalize()? };
+                    Value::Int(i64::from(tlx_value::fingerprint::fingerprint(&v)? as u32 as i32))
+                }
                 B::CsvWrite => crate::natives::csv_write(&a[0], &a[1], &a[2], |path, bytes| {
                     self.with_file_write(path, crate::interp::effects::FileWrite::Append, bytes, "CSVWrite")
                 })?,

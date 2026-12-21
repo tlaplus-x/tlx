@@ -108,25 +108,9 @@ impl PreparedCommand {
     }
 }
 
-/// `IOExec(command)` (IOUtils): runs the program `command[1]` with the
-/// arguments `command[2..]` (all strings).
-pub fn io_exec(command: &Value) -> EResult<Value> {
-    PreparedCommand::io_exec(command)?.run()
-}
-
 /// `IOEnvExec(env, command)`: `IOExec` with the variables of record `env`
 /// added to the environment.
-pub fn io_env_exec(env: &Value, command: &Value) -> EResult<Value> {
+#[cfg(test)]
+pub(crate) fn io_env_exec(env: &Value, command: &Value) -> EResult<Value> {
     PreparedCommand::io_env_exec(env, command)?.run()
-}
-
-/// `IOExecTemplate(template, parameters)`: each element of the template is
-/// `String.format(element, parameters...)` (all strings).
-pub fn io_exec_template(template: &Value, params: &Value) -> EResult<Value> {
-    PreparedCommand::io_exec_template(template, params)?.run()
-}
-
-/// `IOEnvExecTemplate(env, template, parameters)`.
-pub fn io_env_exec_template(env: &Value, template: &Value, params: &Value) -> EResult<Value> {
-    PreparedCommand::io_env_exec_template(env, template, params)?.run()
 }

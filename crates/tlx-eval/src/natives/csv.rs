@@ -88,7 +88,7 @@ pub(super) fn java_format(template: &str, args: &[String]) -> EResult<String> {
 /// `CSVWrite(template, val, file)` (CSV): appends the line
 /// `String.format(template, val[1], val[2], ...)` to `file`. The writer
 /// receives serialized bytes after value evaluation and validation.
-pub fn csv_write(template: &Value, val: &Value, file: &Value, write: impl FnOnce(&str, &[u8]) -> EResult<()>) -> EResult<Value> {
+pub(crate) fn csv_write(template: &Value, val: &Value, file: &Value, write: impl FnOnce(&str, &[u8]) -> EResult<()>) -> EResult<Value> {
     let template = string_arg(template, "CSVWrite")?;
     let args: Vec<String> = seq_elems(val, "CSVWrite")?.iter().map(|v| v.to_string()).collect();
     let line = java_format(template, &args)? + "\n";
@@ -99,7 +99,7 @@ pub fn csv_write(template: &Value, val: &Value, file: &Value, write: impl FnOnce
 
 /// `CSVRecords(file)` (CSV): the number of lines of `file` (0 if it does
 /// not exist).
-pub fn csv_records(file: &Value) -> EResult<Value> {
+pub(crate) fn csv_records(file: &Value) -> EResult<Value> {
     let path = string_arg(file, "CSVRecords")?;
     match std::fs::read_to_string(path) {
         Ok(text) => Ok(Value::Int(json::java_lines(&text).len() as i64)),
@@ -121,7 +121,7 @@ pub(super) fn unquoted(v: &Value) -> String {
 /// appends the field names (if `headers`) and then the field values (as
 /// TLC prints them), each line joined by `delim`, in the record's
 /// (normalized) field order.
-pub fn csv_write_record(
+pub(crate) fn csv_write_record(
     rec: &Value,
     delim: &Value,
     headers: &Value,
@@ -187,7 +187,7 @@ fn java_split<'s>(s: &'s str, regex: &str) -> EResult<Vec<&'s str>> {
 /// record `[columns[i] |-> part i]` of strings per line of `file` (each
 /// line split at `delimiter`, a Java regex); `<<>>` if the file does not
 /// exist.
-pub fn csv_read(columns: &Value, delim: &Value, file: &Value) -> EResult<Value> {
+pub(crate) fn csv_read(columns: &Value, delim: &Value, file: &Value) -> EResult<Value> {
     let columns = crate::eval::force_seq(columns.clone())?;
     let Value::Tuple(cols) = &columns else {
         return Err(EvalError::of_kind(

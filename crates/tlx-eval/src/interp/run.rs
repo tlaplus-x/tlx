@@ -859,9 +859,21 @@ impl Interp {
         tlx_value::fuel::with_fuel(fuel, f)
     }
 
-    /// Evaluate `e` under a deterministic evaluation-step budget (`fuel`).
-    pub fn eval_bounded(self: &Arc<Self>, e: &tlx_sema::hir::Expr, env: &Env, cx: &Ctx, fuel: u64) -> EResult<Value> {
-        self.with_eval_fuel(fuel, || self.eval(e, env, cx))
+    /// Speculatively evaluate `e` in a constant context (`Ctx::NONE`) without
+    /// lasting side effects (`without_effects`), refusing irreversible external
+    /// commands/file writes, and under a deterministic evaluation-step budget
+    /// (`fuel`), returning `(result, fuel_used)`.
+    pub(crate) fn eval_pure_with_fuel_used(self: &Arc<Self>, e: &tlx_sema::hir::Expr, env: &Env, fuel: u64) -> (EResult<Value>, u64) {
+        let _probe = SplitProbeGuard::enter();
+        self.without_effects(|| {
+            self.with_eval_fuel(fuel, || {
+                let before = tlx_value::fuel::remaining().unwrap_or(fuel);
+                let res = self.eval(e, env, &Ctx::NONE);
+                let used =
+                    if tlx_value::fuel::is_exhausted() { before } else { before.saturating_sub(tlx_value::fuel::remaining().unwrap_or(0)) };
+                (res, used)
+            })
+        })
     }
 
     /// Speculatively evaluate `e` in a constant context (`Ctx::NONE`) without
@@ -869,8 +881,7 @@ impl Interp {
     /// commands/file writes, and under a deterministic evaluation-step budget
     /// (`fuel`).
     pub fn eval_pure_bounded(self: &Arc<Self>, e: &tlx_sema::hir::Expr, env: &Env, fuel: u64) -> EResult<Value> {
-        let _probe = SplitProbeGuard::enter();
-        self.without_effects(|| self.with_eval_fuel(fuel, || self.eval(e, env, &Ctx::NONE)))
+        self.eval_pure_with_fuel_used(e, env, fuel).0
     }
 
     /// Run an action-splitting probe under deterministic step fuel (`fuel`),
