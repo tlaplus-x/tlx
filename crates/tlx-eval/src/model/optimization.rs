@@ -6,10 +6,10 @@ mod erasure_sym;
 mod fresh_alloc;
 
 use std::collections::{HashMap, HashSet};
-use std::ops::Deref;
 
 use tlx_runtime::ModelError;
 use tlx_sema::hir::*;
+pub use tlx_sema::optimize::{ProofCertKind, ProofCertificate as SymmetryCertificate};
 use tlx_value::Value;
 
 use crate::{env::Env, error::EResult, eval::Ctx};
@@ -17,72 +17,6 @@ use crate::{env::Env, error::EResult, eval::Ctx};
 use super::probe::{self, Admit, BfsVisitor, Visit};
 use super::{behavior, Behavior, FpMode, InterpModel, State};
 use const_oracle::InterpConstOracle;
-
-/// Typed scope/family of a connected symmetry Lean certificate emitted by
-/// [`InterpModel`]'s certifiers, carried through installation to both the
-/// runtime liveness gate and the CLI proof coverage report without scraping
-/// rendered Lean text.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SymmetryCertKind {
-    /// Safety-only symmetry certificate (`GeneratedSymmetry`,
-    /// `GeneratedEquivSymmetry`, `GeneratedErasedSymmetry`,
-    /// `GeneratedErasedEquivSymmetry`, `GeneratedFieldSymmetry`,
-    /// `GeneratedThresholdSymmetry`, `GeneratedSubgroupSymmetry`, or
-    /// `GeneratedChooseSymmetry`).
-    Safety,
-    /// Orbit-simulation safety symmetry certificate (`GeneratedFreshAllocSymmetry`),
-    /// where `Next` commutes up to a fresh-slot transposition in `G` (and optional
-    /// reconstructible tuple `VIEW`) rather than pointwise with the same permutation.
-    OrbitSafety,
-    /// Full-group temporal equivariant-symmetry certificate
-    /// (`GeneratedTemporalSymmetry`).
-    Temporal,
-    /// Constant-stabilizing temporal subgroup-symmetry certificate
-    /// (`GeneratedTemporalSubgroupSymmetry`).
-    TemporalSubgroup,
-}
-
-impl SymmetryCertKind {
-    /// Whether this certificate proves liveness soundness on the recorded
-    /// quotient behavior graph.
-    pub fn is_temporal(self) -> bool {
-        matches!(self, Self::Temporal | Self::TemporalSubgroup)
-    }
-
-    /// Whether this certificate proves orbit simulation (not pointwise
-    /// equivariance) on `Next` transitions.
-    pub fn is_orbit_simulation(self) -> bool {
-        matches!(self, Self::OrbitSafety)
-    }
-}
-
-/// A connected Lean symmetry certificate together with its typed
-/// [`SymmetryCertKind`].
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SymmetryCertificate {
-    pub kind: SymmetryCertKind,
-    pub lean: String,
-}
-
-impl SymmetryCertificate {
-    pub fn new(kind: SymmetryCertKind, lean: String) -> Self {
-        Self { kind, lean }
-    }
-}
-
-impl Deref for SymmetryCertificate {
-    type Target = str;
-
-    fn deref(&self) -> &str {
-        &self.lean
-    }
-}
-
-impl AsRef<str> for SymmetryCertificate {
-    fn as_ref(&self) -> &str {
-        &self.lean
-    }
-}
 
 /// Which certified state-projection and partial-order reductions may be applied.
 ///
@@ -494,8 +428,8 @@ impl InterpModel {
                     if needs_merge_witness && !self.projection_merges(&projection) {
                         continue;
                     }
-                    let Some(certificate) = projection.certificate else { continue };
-                    self.projection_certificate = Some(certificate.into());
+                    let (Some(certificate), Some(cert_kind)) = (projection.certificate, projection.cert_kind) else { continue };
+                    self.projection_certificate = Some((cert_kind, certificate.into()));
                     self.mathematical_counter_arithmetic = projection.mathematical_counter_arithmetic;
                     self.ordered_projection = projection.ordered.map(Into::into);
                     self.view = Some(projection.view);
@@ -686,7 +620,7 @@ impl InterpModel {
     }
 
     /// Certify a disjoint product of full key permutation groups, returning the
-    /// connected Lean certificate (with its typed [`SymmetryCertKind`]) and
+    /// connected Lean certificate (with its exhaustive [`ProofCertKind`]) and
     /// optional per-variable `ScalarsetLayout`s (present whenever any group has
     /// `SymGroupKind::Int`).
     pub fn symmetry_certificate_with_layout(
@@ -757,10 +691,7 @@ impl InterpModel {
                 groups,
                 Some(&oracle),
             )?;
-            return Some((
-                SymmetryCertificate::new(SymmetryCertKind::Temporal, certified.certificate),
-                convert_var_layouts(certified.var_layouts),
-            ));
+            return Some((SymmetryCertificate::new(certified.kind, certified.certificate), convert_var_layouts(certified.var_layouts)));
         }
         if self.state_projection {
             if has_int {
@@ -775,7 +706,7 @@ impl InterpModel {
                 groups,
                 self.view.as_ref()?,
             )?;
-            Some((SymmetryCertificate::new(SymmetryCertKind::Safety, cert), None))
+            Some((cert, None))
         } else if let Some(retained) = self.tuple_view_vars() {
             // A declared tuple `VIEW`: a full-retention view is a bijection on
             // states (plain symmetry certificate); an omitting view composes
@@ -786,10 +717,7 @@ impl InterpModel {
             }
             if has_int {
                 let certified = self.certify_full_symmetry_groups(&next, spec, groups, &oracle)?;
-                return Some((
-                    SymmetryCertificate::new(SymmetryCertKind::Safety, certified.certificate),
-                    convert_var_layouts(certified.var_layouts),
-                ));
+                return Some((SymmetryCertificate::new(certified.kind, certified.certificate), convert_var_layouts(certified.var_layouts)));
             }
             let span = self.view.as_ref()?.span;
             if let Some(cert) = tlx_sema::optimize::symmetry_view_certificate_with_typed_groups(
@@ -802,7 +730,7 @@ impl InterpModel {
                 &retained,
                 span,
             ) {
-                return Some((SymmetryCertificate::new(SymmetryCertKind::Safety, cert), None));
+                return Some((cert, None));
             }
             if allow_orbit {
                 self.fresh_alloc_symmetry_certificate(groups).map(|c| (c, None))
@@ -811,10 +739,7 @@ impl InterpModel {
             }
         } else {
             if let Some(certified) = self.certify_full_symmetry_groups(&next, spec, groups, &oracle) {
-                return Some((
-                    SymmetryCertificate::new(SymmetryCertKind::Safety, certified.certificate),
-                    convert_var_layouts(certified.var_layouts),
-                ));
+                return Some((SymmetryCertificate::new(certified.kind, certified.certificate), convert_var_layouts(certified.var_layouts)));
             }
             if allow_orbit {
                 self.fresh_alloc_symmetry_certificate(groups).map(|c| (c, None))
@@ -873,7 +798,7 @@ impl InterpModel {
                 subgroup,
                 Some(&oracle),
             )?;
-            return Some((SymmetryCertificate::new(SymmetryCertKind::TemporalSubgroup, c.certificate), convert_var_layouts(c.var_layouts)));
+            return Some((SymmetryCertificate::new(c.kind, c.certificate), convert_var_layouts(c.var_layouts)));
         }
         if let Some(c) = tlx_sema::optimize::subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
             &self.ip.prog,
@@ -884,7 +809,7 @@ impl InterpModel {
             subgroup,
             Some(&oracle),
         ) {
-            return Some((SymmetryCertificate::new(SymmetryCertKind::Safety, c.certificate), convert_var_layouts(c.var_layouts)));
+            return Some((SymmetryCertificate::new(c.kind, c.certificate), convert_var_layouts(c.var_layouts)));
         }
         if allow_orbit {
             self.fresh_alloc_subgroup_symmetry_certificate(subgroup).map(|c| (c, None))
@@ -928,10 +853,9 @@ impl InterpModel {
                 combined,
                 Some(&oracle),
             )
-            .map(|c| SymmetryCertificate::new(SymmetryCertKind::Temporal, c.certificate));
+            .map(|c| SymmetryCertificate::new(c.kind, c.certificate));
         }
-        self.certify_full_symmetry_groups(&next, spec, combined, &oracle)
-            .map(|c| SymmetryCertificate::new(SymmetryCertKind::Safety, c.certificate))
+        self.certify_full_symmetry_groups(&next, spec, combined, &oracle).map(|c| SymmetryCertificate::new(c.kind, c.certificate))
     }
 
     /// Certify a disjoint product of full key permutation groups via the
@@ -953,7 +877,7 @@ impl InterpModel {
             let next = self.symmetry_cert_next()?;
             let init_props = self.init_prop_exprs();
             let spec = self.check_spec(&init_props);
-            if let Some(lean) = tlx_sema::optimize::choose_symmetry_certificate_with_typed_groups(
+            if let Some(cert) = tlx_sema::optimize::choose_symmetry_certificate_with_typed_groups(
                 &self.ip.prog,
                 &self.ip.cfg,
                 &self.init,
@@ -961,7 +885,7 @@ impl InterpModel {
                 spec,
                 groups,
             ) {
-                return Some(SymmetryCertificate::new(SymmetryCertKind::Safety, lean));
+                return Some(cert);
             }
         }
         if allow_orbit {
@@ -973,17 +897,23 @@ impl InterpModel {
 
     /// Retain the proof of the automatic group actually installed by the caller.
     pub fn record_symmetry_certificate(&mut self, certificate: SymmetryCertificate) {
+        debug_assert!(certificate.kind.covers_symmetry(), "symmetry certificate kind {:?} does not cover symmetry", certificate.kind);
         let temporal = !self.live.is_empty() && certificate.kind.is_temporal();
-        self.symmetry_cert_kind = Some(certificate.kind);
         if temporal {
             self.warnings.retain(|w| w.kind != super::WarningKind::LivenessSymmetry);
         }
-        self.projection_certificate = Some(certificate.lean.into());
+        self.projection_certificate = Some((certificate.kind, certificate.lean.into()));
     }
 
     /// The accepted pass's generated proof; generation never invokes Lean.
     pub fn projection_certificate(&self) -> Option<&str> {
-        self.projection_certificate.as_deref()
+        self.projection_certificate.as_ref().map(|(_, s)| s.as_ref())
+    }
+
+    /// The accepted pass's generated proof paired with its exhaustive
+    /// [`ProofCertKind`].
+    pub fn projection_certificate_with_kind(&self) -> Option<(ProofCertKind, &str)> {
+        self.projection_certificate.as_ref().map(|(kind, s)| (*kind, s.as_ref()))
     }
 
     pub fn mathematical_counter_arithmetic(&self) -> bool {
@@ -1306,7 +1236,7 @@ View == <<logVars, serverVars>>
         let comp_dir = tlx_testkit::TempDir::with_spec("rep-order-comp", &comp_spec, view_omit_cfg);
         let comp_prog = Program::load(&comp_dir.join("NestedView.tla"), &[]).unwrap();
         let mut comp_view = InterpModel::new(Interp::new(comp_prog, tlx_front::cfg::parse_cfg(view_omit_cfg).unwrap()).unwrap()).unwrap();
-        comp_view.record_symmetry_certificate(SymmetryCertificate::new(SymmetryCertKind::Safety, "-- synthetic".into()));
+        comp_view.record_symmetry_certificate(SymmetryCertificate::new(ProofCertKind::KeyedSymmetry, "-- synthetic".into()));
         assert!(comp_view.representative_order());
     }
 
@@ -1355,7 +1285,7 @@ Sym == Permutations(Proc)
         let mut m = load(plain_cfg);
         let groups = vec![tlx_sema::optimize::SymGroup::model(vec!["p1".to_owned(), "p2".to_owned()])];
         let cert = m.symmetry_certificate(&groups).expect("certified temporal symmetry");
-        assert_eq!(cert.kind, SymmetryCertKind::Temporal);
+        assert_eq!(cert.kind, ProofCertKind::TemporalSymmetry);
         assert!(cert.contains("GeneratedTemporalSymmetry"), "{}", cert.lean);
         let mv = |s: &str| tlx_value::SymAtom::Model(tlx_value::Sym::new(s));
         let swap = std::collections::HashMap::from([

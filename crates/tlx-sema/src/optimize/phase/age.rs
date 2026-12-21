@@ -110,6 +110,7 @@ pub fn age_projection_with_spec(
             continue;
         };
         projection.certificate = Some(certificate);
+        projection.cert_kind = Some(super::ProofCertKind::RelativeAge);
         return Some(projection);
     }
     None
@@ -326,6 +327,7 @@ impl Proof<'_> {
                 .chain(std::iter::once(format!("{}.logical-clock", program.vars[self.clock.idx()].name)))
                 .collect(),
             certificate: None,
+            cert_kind: None,
             mathematical_counter_arithmetic: false,
         }
     }

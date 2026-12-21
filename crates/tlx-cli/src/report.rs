@@ -110,7 +110,6 @@ pub(crate) fn finish_with_traces<T: Tier>(m: &T, mut r: Report<T::State>, mut sa
     let base = m.base();
     let init = run.sim.as_ref().map_or_else(|| "Initial predicate".to_string(), |sim| sim.init_label.clone());
     let view = live::TraceView::new(m, init, run.render);
-    explain_incomplete(m, &mut r, saved.as_ref().and_then(SavedTraces::trace));
     let recorded = match &r.live_graph {
         Some(Ok(g)) => g.anon_bytes(),
         _ => 0,
@@ -215,12 +214,11 @@ pub(crate) fn finish_with_traces<T: Tier>(m: &T, mut r: Report<T::State>, mut sa
         Some(saved) => saved.to_vec(),
         None => r.trace.iter().map(|t| (m.values(&t.state), t.action)).collect(),
     });
-    // (And of a liveness violation, the lasso shown.)
-    let lasso = if dump_trace::requested() {
+    // (And of a liveness violation, the lasso carried directly on the violation.)
+    let lasso: Option<dump_trace::Lasso> = if dump_trace::requested() {
         match (&r.outcome, &lv) {
-            (Outcome::TemporalViolated { counterexample, .. }, _) | (_, Some((live::Liveness::Violated(_, counterexample), _))) => {
-                dump_trace::kept_lasso(counterexample)
-            }
+            (Outcome::TemporalViolated { lasso, .. }, _) => lasso.as_deref().cloned(),
+            (_, Some((live::Liveness::Violated(_, _, lasso), _))) => lasso.clone(),
             _ => None,
         }
     } else {
@@ -285,8 +283,8 @@ fn verify_paranoid_witnesses<T: Tier>(
         &mut witness_index,
     );
 
-    if let Some((live::Liveness::Violated(properties, counterexample), _)) = lv {
-        verify_liveness_counterexample(base, properties, counterexample, inject_at, &mut witness_index);
+    if let Some((live::Liveness::Violated(properties, _, lasso), _)) = lv {
+        verify_liveness_counterexample(base, properties, lasso.as_ref(), inject_at, &mut witness_index);
     }
 }
 
@@ -343,8 +341,8 @@ fn verify_outcome_witness(
                 panic!("TLX_PARANOID: invalid counterexample witness: {err}");
             }
         }
-        Outcome::TemporalViolated { properties, counterexample } => {
-            verify_liveness_counterexample(base, properties, counterexample, inject_at, witness_index);
+        Outcome::TemporalViolated { properties, lasso, .. } => {
+            verify_liveness_counterexample(base, properties, lasso.as_deref(), inject_at, witness_index);
         }
         _ => {}
     }
@@ -353,17 +351,17 @@ fn verify_outcome_witness(
 fn verify_liveness_counterexample(
     base: &InterpModel,
     properties: &[String],
-    counterexample: &str,
+    lasso: Option<&dump_trace::Lasso>,
     inject_at: Option<u64>,
     witness_index: &mut u64,
 ) {
-    let Some(lasso) = dump_trace::kept_lasso(counterexample) else {
+    let Some(lasso) = lasso else {
         panic!("TLX_PARANOID: invalid counterexample witness: missing captured liveness lasso");
     };
     let Some(cycle) = lasso.back_to.checked_sub(1) else {
         panic!("TLX_PARANOID: invalid counterexample witness: liveness lasso has invalid cycle index 0");
     };
-    let mut states: Vec<Arc<[tlx_value::Value]>> = lasso.states.into_iter().map(|(v, _)| v).collect();
+    let mut states: Vec<Arc<[tlx_value::Value]>> = lasso.states.iter().map(|(v, _)| v.clone()).collect();
     corrupt_witness_if_injected(&mut states, inject_at, witness_index);
     if let Err(err) = base.verify_liveness_witness(properties, &states, cycle) {
         panic!("TLX_PARANOID: invalid counterexample witness: {err}");
@@ -388,33 +386,6 @@ fn corrupt_witness_if_injected(states: &mut Vec<Arc<[tlx_value::Value]>>, inject
         }
     }
     states.clear();
-}
-
-/// An incomplete state reported by a compiled tier (by its message only):
-/// found again with the interpreter, which shows the state.
-pub(crate) fn explain_incomplete<T: Tier>(m: &T, r: &mut Report<T::State>, saved_trace: Option<&[(Arc<[tlx_value::Value]>, Option<u32>)]>) {
-    let base = m.base();
-    let Outcome::Error(e) = &r.outcome else { return };
-    if matches!(e.context, ErrorContext::IncompleteState { .. })
-        || !e.message.contains(" is not completely specified. The following variable(s) are not defined: ")
-    {
-        return;
-    }
-    let found = if e.message.starts_with("The initial state ") {
-        base.init_states(&mut |_| {}).err()
-    } else if let Some((vals, len)) = saved_trace
-        .and_then(|s| s.last().map(|(v, _)| (v.clone(), s.len())))
-        .or_else(|| r.trace.last().map(|last| (m.values(&last.state), r.trace.len())))
-    {
-        let vals: Vec<Option<tlx_value::Value>> = vals.iter().cloned().map(Some).collect();
-        let Ok(s) = base.make_state(&vals, len as u32, "the last state") else { return };
-        (0..base.action_names().len()).find_map(|i| base.successors_of(&s, i, &mut |_, _| true).err())
-    } else {
-        None
-    };
-    if let Some(found) = found.filter(|f| matches!(f.context, ErrorContext::IncompleteState { .. })) {
-        r.outcome = Outcome::Error(found);
-    }
 }
 
 /// Record the statistics of the search of `r` for `TLCGet("stats")` (and
@@ -534,15 +505,14 @@ fn interpreted_liveness(
     view: &live::TraceView<tlx_eval::model::State>,
     guard: tlx_runtime::mem::RssGuard,
 ) -> live::Liveness {
-    let printing = !base.ip.print_suppressed();
-    base.ip.set_suppress_print(true);
-    // (The first search's request to stop would end this one at once.)
-    base.ip.undo_exit();
-    let r = tlx_runtime::explore(
-        base,
-        &Options { progress: None, coverage: false, coverage_report: None, checkpoint: None, workers, ..opts.clone() },
-    );
-    base.ip.set_suppress_print(!printing);
+    let r = base.ip.with_suppressed_print(|| {
+        // (The first search's request to stop would end this one at once.)
+        base.ip.undo_exit();
+        tlx_runtime::explore(
+            base,
+            &Options { progress: None, coverage: false, coverage_report: None, checkpoint: None, workers, ..opts.clone() },
+        )
+    });
     match (r.live_error, r.live_witness, r.live_graph, r.outcome) {
         (Some(e), _, _, _) | (_, _, _, Outcome::Error(e)) => live::Liveness::Error(e),
         (_, Some(witness), _, Outcome::Ok) => live::rendered(base, witness.replay(base, &base.liveness_input()), view, false),

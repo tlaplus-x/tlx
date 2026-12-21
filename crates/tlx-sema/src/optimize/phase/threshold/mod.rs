@@ -219,7 +219,14 @@ pub fn threshold_counter_projection_with_spec(
     let view = build_view(program, &counters, init.span);
     let fields = counters.iter().map(|c| format!("{}<={}", program.vars[c.var.idx()].name, c.cap)).collect();
 
-    Some(FieldProjection { ordered: None, view, fields, certificate: Some(certificate), mathematical_counter_arithmetic })
+    Some(FieldProjection {
+        ordered: None,
+        view,
+        fields,
+        certificate: Some(certificate),
+        cert_kind: Some(super::ProofCertKind::ThresholdCounter),
+        mathematical_counter_arithmetic,
+    })
 }
 
 pub(super) fn build_view(program: &Program, counters: &[CounterSpec], span: Span) -> Expr {

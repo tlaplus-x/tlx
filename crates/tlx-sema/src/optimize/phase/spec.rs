@@ -122,10 +122,159 @@ impl ScalarsetLayout {
     }
 }
 
-/// A certified symmetry proof together with optional position-directed
-/// per-variable layouts (present whenever any `SymGroupKind::Int` group is active).
+/// Exhaustive typed family of every connected rule-IR Lean certificate emitted
+/// by `tlx-sema::optimize`, carried from the emitter through `InterpModel` to
+/// both [`crate::optimize::projection_lean`] and CLI proof coverage reporting
+/// without scraping rendered Lean text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ProofCertKind {
+    /// Unobserved-variable / record-field erasure (`GeneratedErasure`).
+    Erasure,
+    /// Phase-dependent dead-field projection (`GeneratedField`).
+    PhaseField,
+    /// Sequence-length projection (`GeneratedLength`).
+    SequenceLength,
+    /// Finite history summary projection (`GeneratedHistory`).
+    History,
+    /// Relative-age or composed age+history projection (`GeneratedAge` / `GeneratedAgeHistory`).
+    RelativeAge,
+    /// Ordered allocation or live-version projection (`GeneratedOrdered` / `GeneratedNested` / `GeneratedLive`).
+    OrderedAllocation,
+    /// Threshold-counter saturation projection (`GeneratedThresholdCounter`).
+    ThresholdCounter,
+    /// Well-founded tau-confluence action prioritization (`GeneratedConfluence`).
+    Confluence,
+    /// Composed tau-confluence prioritization × symmetry (`GeneratedConfluenceSymmetry`).
+    ConfluenceSymmetry,
+    /// Specialized keyed-state full permutation symmetry (`GeneratedSymmetry`).
+    KeyedSymmetry,
+    /// Generic recursive equivariant value symmetry (`GeneratedEquivSymmetry`).
+    EquivSymmetry,
+    /// Constant-stabilizing permutation subgroup symmetry (`GeneratedSubgroupSymmetry`).
+    SubgroupSymmetry,
+    /// Choice-irrelevant `CHOOSE` symmetry (`GeneratedChooseSymmetry`).
+    ChooseSymmetry,
+    /// Keyed functional-dependency `CHOOSE` symmetry (`GeneratedKeyedChooseSymmetry`).
+    KeyedChooseSymmetry,
+    /// Fresh-slot allocator orbit-simulation symmetry (`GeneratedFreshAllocSymmetry`),
+    /// optionally composed with an omitting reconstructible tuple `VIEW`.
+    FreshAllocSymmetry,
+    /// Full-group temporal equivariant symmetry (`GeneratedTemporalSymmetry`).
+    TemporalSymmetry,
+    /// Constant-stabilizing temporal subgroup symmetry (`GeneratedTemporalSubgroupSymmetry`).
+    TemporalSubgroupSymmetry,
+    /// Composed erasure × keyed symmetry (`GeneratedErasedSymmetry`).
+    ErasedKeyedSymmetry,
+    /// Composed erasure × equivariant symmetry (`GeneratedErasedEquivSymmetry`).
+    ErasedEquivSymmetry,
+    /// Composed phase-field projection × equivariant symmetry (`GeneratedFieldSymmetry`).
+    FieldSymmetry,
+    /// Composed threshold-counter projection × equivariant symmetry (`GeneratedThresholdSymmetry`).
+    ThresholdSymmetry,
+}
+
+impl ProofCertKind {
+    /// Every variant of [`ProofCertKind`], for exhaustive coverage tests.
+    pub const ALL: [Self; 21] = [
+        Self::Erasure,
+        Self::PhaseField,
+        Self::SequenceLength,
+        Self::History,
+        Self::RelativeAge,
+        Self::OrderedAllocation,
+        Self::ThresholdCounter,
+        Self::Confluence,
+        Self::ConfluenceSymmetry,
+        Self::KeyedSymmetry,
+        Self::EquivSymmetry,
+        Self::SubgroupSymmetry,
+        Self::ChooseSymmetry,
+        Self::KeyedChooseSymmetry,
+        Self::FreshAllocSymmetry,
+        Self::TemporalSymmetry,
+        Self::TemporalSubgroupSymmetry,
+        Self::ErasedKeyedSymmetry,
+        Self::ErasedEquivSymmetry,
+        Self::FieldSymmetry,
+        Self::ThresholdSymmetry,
+    ];
+
+    /// Whether this certificate proves liveness soundness on the recorded
+    /// quotient behavior graph.
+    pub fn is_temporal(self) -> bool {
+        matches!(self, Self::TemporalSymmetry | Self::TemporalSubgroupSymmetry)
+    }
+
+    /// Whether this certificate proves orbit simulation (not pointwise
+    /// equivariance) on `Next` transitions.
+    pub fn is_orbit_simulation(self) -> bool {
+        matches!(self, Self::FreshAllocSymmetry)
+    }
+
+    /// Whether this certificate covers the installed symmetry group (standalone
+    /// or composed with a projection/confluence reduction), as opposed to a
+    /// projection-only certificate over an uncertified declared `.cfg` `SYMMETRY`.
+    pub fn covers_symmetry(self) -> bool {
+        match self {
+            Self::Erasure
+            | Self::PhaseField
+            | Self::SequenceLength
+            | Self::History
+            | Self::RelativeAge
+            | Self::OrderedAllocation
+            | Self::ThresholdCounter
+            | Self::Confluence => false,
+            Self::ConfluenceSymmetry
+            | Self::KeyedSymmetry
+            | Self::EquivSymmetry
+            | Self::SubgroupSymmetry
+            | Self::ChooseSymmetry
+            | Self::KeyedChooseSymmetry
+            | Self::FreshAllocSymmetry
+            | Self::TemporalSymmetry
+            | Self::TemporalSubgroupSymmetry
+            | Self::ErasedKeyedSymmetry
+            | Self::ErasedEquivSymmetry
+            | Self::FieldSymmetry
+            | Self::ThresholdSymmetry => true,
+        }
+    }
+}
+
+/// A connected Lean rule-IR certificate together with its exhaustive
+/// [`ProofCertKind`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProofCertificate {
+    pub kind: ProofCertKind,
+    pub lean: String,
+}
+
+impl ProofCertificate {
+    pub fn new(kind: ProofCertKind, lean: String) -> Self {
+        Self { kind, lean }
+    }
+}
+
+impl std::ops::Deref for ProofCertificate {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.lean
+    }
+}
+
+impl AsRef<str> for ProofCertificate {
+    fn as_ref(&self) -> &str {
+        &self.lean
+    }
+}
+
+/// A certified symmetry proof together with its typed [`ProofCertKind`] and
+/// optional position-directed per-variable layouts (present whenever any
+/// `SymGroupKind::Int` group is active).
 #[derive(Clone, Debug)]
 pub struct CertifiedSymmetry {
+    pub kind: ProofCertKind,
     pub certificate: String,
     pub var_layouts: Option<Vec<ScalarsetLayout>>,
 }
@@ -309,6 +458,8 @@ pub struct FieldProjection {
     pub fields: Vec<String>,
     /// Generated certificate for the supported rule IR, never implicitly verified.
     pub certificate: Option<String>,
+    /// Exhaustive typed family of [`Self::certificate`], present whenever `certificate` is `Some`.
+    pub cert_kind: Option<ProofCertKind>,
     /// When present, replaces the identity VIEW with a structural runtime key.
     pub ordered: Option<OrderedPlan>,
     /// True when a threshold-counter projection relies on mathematical

@@ -83,10 +83,12 @@ pub fn sequence_length_projection_with_spec(
         Some(c) => Some(expand.attach_const_subst(c)?),
         None => None,
     };
+    let cert_kind = certificate.as_ref().map(|_| super::ProofCertKind::SequenceLength);
     Some(FieldProjection {
         ordered: None,
         view: Expr::new(ExprKind::Tuple(values), init.span),
         certificate,
+        cert_kind,
         fields: projected.iter().map(|v| format!("{}.contents", program.vars[v.idx()].name)).collect(),
         mathematical_counter_arithmetic: false,
     })

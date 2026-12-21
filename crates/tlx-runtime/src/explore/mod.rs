@@ -234,17 +234,32 @@ impl OutdegreeHist {
     }
 }
 
+/// A concrete liveness counterexample lasso carried alongside a rendered
+/// counterexample for `-dumpTrace` export and `TLX_PARANOID=1` witness
+/// validation: each state's decoded variable values and incoming action
+/// (`None` for the initial state), plus the closing edge back to 1-based state
+/// `back_to` by action `back` (`None` for TLC's `UnnamedAction`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TemporalLasso {
+    pub states: Vec<(Arc<[tlx_value::Value]>, Option<u32>)>,
+    pub back_to: usize,
+    pub back: Option<u32>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Ok,
     InvariantViolated(String),
     /// A state-predicate part of a PROPERTY is false in an initial state.
     InitPropertyViolated(String),
-    /// A temporal property is violated by a simulated behavior: the
-    /// properties it violates and the counterexample, already rendered.
+    /// A temporal property is violated by a simulated or early-detected
+    /// behavior: the violated properties, the rendered counterexample, and
+    /// optionally the concrete lasso witness when `-dumpTrace` or
+    /// `TLX_PARANOID=1` is active.
     TemporalViolated {
         properties: Vec<String>,
         counterexample: String,
+        lasso: Option<Box<TemporalLasso>>,
     },
     ActionPropertyViolated(String),
     Deadlock,

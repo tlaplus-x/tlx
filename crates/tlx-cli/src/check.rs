@@ -5,10 +5,9 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use tlx_eval::model::{StateRenderOpts, WarningKind};
+use tlx_eval::model::{check_supported_literals, BadLiteral, StateRenderOpts, WarningKind};
 use tlx_eval::InterpModel;
 use tlx_runtime::{explore, ErrorContext, Model, Options, Outcome, Report};
-use tlx_sema::Program;
 
 use crate::args::{parse_args, Args};
 use crate::out::code;
@@ -172,18 +171,14 @@ fn prepare(started: Instant) -> Result<Prepared, ExitCode> {
     }
     // TLC rejects integer literals it cannot represent and real number
     // literals while it processes the specification.
-    match bad_literal(&model.ip.prog) {
-        Some(BadLiteral::Big(n)) => {
-            out::error(code::TLC_INTEGER_TOO_BIG, &format!("TLC can't handle a number this big.\n{n}"));
-            print_finished(started);
-            return Err(ExitCode::from(EXIT_GENERAL_ERROR));
-        }
-        Some(BadLiteral::Real(d)) => {
-            out::error(code::TLC_CANT_HANDLE_REAL_NUMBERS, &format!("TLC can't handle real numbers.\n{d}"));
-            print_finished(started);
-            return Err(ExitCode::from(EXIT_CONFIG_ERROR));
-        }
-        None => {}
+    if let Err(bad) = check_supported_literals(&model.ip.prog) {
+        let (c, exit) = match &bad {
+            BadLiteral::Big(_) => (code::TLC_INTEGER_TOO_BIG, EXIT_GENERAL_ERROR),
+            BadLiteral::Real(_) => (code::TLC_CANT_HANDLE_REAL_NUMBERS, EXIT_CONFIG_ERROR),
+        };
+        out::error(c, &bad.message());
+        print_finished(started);
+        return Err(ExitCode::from(exit));
     }
     // TLC (ModelChecker.modelCheckImpl) refuses temporal properties that
     // are tautologies before it checks the assumptions.
@@ -375,37 +370,6 @@ fn explore_dumping<M: Tier>(
         out::warning(code::GENERAL, &format!("cannot write {}: {e}", path.display()));
     }
     r
-}
-
-/// An integer literal of the specification that does not fit in TLC's
-/// 32-bit integers, if any.
-enum BadLiteral {
-    Big(i128),
-    Real(std::sync::Arc<str>),
-}
-
-fn bad_literal(prog: &Program) -> Option<BadLiteral> {
-    use tlx_sema::hir::{DefKind, Expr, ExprKind};
-    fn find(e: &Expr) -> Option<BadLiteral> {
-        match &*e.kind {
-            ExprKind::Num(n) if *n > i32::MAX as i128 => return Some(BadLiteral::Big(*n)),
-            ExprKind::Decimal(d) => return Some(BadLiteral::Real(d.clone())),
-            _ => {}
-        }
-        let mut found = None;
-        tlx_sema::visit::children(e, &mut |c| {
-            if found.is_none() {
-                found = find(c);
-            }
-        });
-        found
-    }
-    let bodies = prog.defs.iter().flat_map(|d| match &d.kind {
-        DefKind::Op(body) => vec![body],
-        DefKind::Fn { bounds, body } => bounds.iter().map(|b| &b.set).chain([body]).collect(),
-        DefKind::Pending => vec![],
-    });
-    bodies.chain(&prog.assumes).find_map(find)
 }
 
 /// TLC's warning about PROPERTYs that are state predicates (only checked

@@ -181,7 +181,14 @@ pub fn unobserved_projection_with_spec_avoiding(
             fields.push(format!("{}.{f}", program.vars[v.idx()].name));
         }
     }
-    Some(FieldProjection { view, fields, certificate: Some(certificate), ordered: None, mathematical_counter_arithmetic: false })
+    Some(FieldProjection {
+        view,
+        fields,
+        certificate: Some(certificate),
+        cert_kind: Some(super::ProofCertKind::Erasure),
+        ordered: None,
+        mathematical_counter_arithmetic: false,
+    })
 }
 
 fn build_erasure_view(program: &Program, omitted_whole: &[VarId], partial: &BTreeMap<VarId, PartialRecordPlan>, span: Span) -> Expr {

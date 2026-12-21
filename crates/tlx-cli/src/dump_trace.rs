@@ -25,9 +25,10 @@
 //! lasso is the one tlx shows (liveness traces are tier 3, see
 //! docs/compat.md §0).
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use tlx_eval::model::{ActionInfo, InterpModel, Location};
+pub use tlx_runtime::TemporalLasso as Lasso;
 use tlx_sema::source::Field;
 use tlx_value::Value;
 
@@ -38,34 +39,6 @@ pub enum Format {
 }
 
 static REQUESTS: OnceLock<Vec<(Format, String)>> = OnceLock::new();
-
-/// A liveness counterexample as shown: its states (values) with the action
-/// of the step into each (None: an initial state), and the step closing
-/// the lasso: to state number `back_to` (1-based), by action `back` (None:
-/// an unknown action, TLC's `UnnamedAction`).
-#[derive(Clone)]
-pub struct Lasso {
-    pub states: Vec<(Arc<[Value]>, Option<u32>)>,
-    pub back_to: usize,
-    pub back: Option<u32>,
-}
-
-/// The lassos shown while `-dumpTrace` is requested, by the text showing
-/// them (a liveness violation is reported by its text).
-static LASSOS: Mutex<Vec<(String, Lasso)>> = Mutex::new(Vec::new());
-
-/// Keep `lasso`, shown as `text`, for `-dumpTrace` or `TLX_PARANOID=1`
-/// witness verification.
-pub fn keep_lasso(text: &str, lasso: Lasso) {
-    if capture_lasso() {
-        LASSOS.lock().unwrap_or_else(|e| e.into_inner()).push((text.to_string(), lasso));
-    }
-}
-
-/// The lasso shown as `text`, if kept.
-pub fn kept_lasso(text: &str) -> Option<Lasso> {
-    LASSOS.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|(t, _)| t == text).map(|(_, l)| l.clone())
-}
 
 /// The `-dumpTrace` options of the command line, in their order.
 pub fn set(requests: Vec<(Format, String)>) {

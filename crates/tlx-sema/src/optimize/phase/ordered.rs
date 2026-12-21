@@ -196,10 +196,12 @@ fn candidate(program: &Program, cfg: &Config, init: &Expr, next: &Expr, spec: su
         Some(c) => Some(expand.attach_const_subst(c)?),
         None => None,
     };
+    let cert_kind = certificate.as_ref().map(|_| super::ProofCertKind::OrderedAllocation);
     Some(FieldProjection {
         view: Expr::new(ExprKind::Tuple(values), init.span),
         fields,
         certificate,
+        cert_kind,
         ordered: Some(plan),
         mathematical_counter_arithmetic: false,
     })

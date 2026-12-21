@@ -285,7 +285,7 @@ fn symmetry_certificate_inner(
         output::render(program, &groups, &mut ctx, init, &forms, var_layouts.as_deref())?
     };
     let cert = norm.attach_const_subst(open)?;
-    Some(CertifiedSymmetry { certificate: cert, var_layouts })
+    Some(CertifiedSymmetry { kind: super::ProofCertKind::EquivSymmetry, certificate: cert, var_layouts })
 }
 
 /// Generate a connected `SubgroupSymRule` certificate covering invariants,
@@ -371,7 +371,7 @@ pub fn subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
     let forms = owned_forms.as_forms();
     let open = output::render_subgroup(program, &groups, &generators, &mut ctx, init, &forms, var_layouts.as_deref())?;
     let cert = norm.attach_const_subst(open)?;
-    Some(CertifiedSymmetry { certificate: cert, var_layouts })
+    Some(CertifiedSymmetry { kind: super::ProofCertKind::SubgroupSymmetry, certificate: cert, var_layouts })
 }
 
 fn validate_group_info(g: &SymGroup, all_keys: &mut MovedKeys, seen_source_defs: &mut HashSet<Arc<str>>) -> Option<GroupInfo> {

@@ -6,7 +6,7 @@ use tlx_front::cfg::Config;
 use crate::hir::Expr;
 use crate::Program;
 
-use super::spec::{model_groups, CertifiedSymmetry, CheckSpec, SymGroup, SymGroupKind};
+use super::spec::{model_groups, CertifiedSymmetry, CheckSpec, ProofCertKind, ProofCertificate, SymGroup, SymGroupKind};
 use super::{choose_sym, equiv_sym, keyed, liveness, threshold};
 
 /// Structural shape of an open Lean certificate before finalization.
@@ -287,12 +287,17 @@ pub fn symmetry_certificate_with_typed_groups_and_layout_with_oracle(
         return equiv_sym::symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, groups, oracle);
     }
     keyed::symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, groups)
+        .map(|certificate| CertifiedSymmetry { kind: ProofCertKind::KeyedSymmetry, certificate, var_layouts: None })
         .or_else(|| {
             equiv_sym::symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, groups, oracle)
-                .map(|c| c.certificate)
         })
-        .or_else(|| choose_sym::choose_symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, groups))
-        .map(|certificate| CertifiedSymmetry { certificate, var_layouts: None })
+        .or_else(|| {
+            choose_sym::choose_symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, groups).map(|c| CertifiedSymmetry {
+                kind: c.kind,
+                certificate: c.lean,
+                var_layouts: None,
+            })
+        })
 }
 
 /// Certify unobserved-variable erasure followed by symmetry for the exact
@@ -325,7 +330,7 @@ pub fn symmetry_projection_certificate_with_spec(
     view: &Expr,
 ) -> Option<String> {
     let typed = model_groups(groups);
-    symmetry_projection_certificate_with_typed_groups(program, cfg, init, next, spec, &typed, view)
+    symmetry_projection_certificate_with_typed_groups(program, cfg, init, next, spec, &typed, view).map(|c| c.lean)
 }
 
 /// Typed-group counterpart of [`symmetry_projection_certificate_with_spec`] supporting
@@ -338,11 +343,21 @@ pub fn symmetry_projection_certificate_with_typed_groups(
     spec: CheckSpec<'_>,
     groups: &[SymGroup],
     view: &Expr,
-) -> Option<String> {
+) -> Option<ProofCertificate> {
     keyed::symmetry_projection_certificate_with_typed_groups(program, cfg, init, next, spec, groups, view)
-        .or_else(|| equiv_sym::symmetry_projection_certificate_with_typed_groups(program, cfg, init, next, spec, groups, view))
-        .or_else(|| liveness::sym::symmetry_projection_certificate_with_typed_groups(program, cfg, init, next, spec, groups, view))
-        .or_else(|| threshold::sym::symmetry_projection_certificate_with_typed_groups(program, cfg, init, next, spec, groups, view))
+        .map(|lean| ProofCertificate::new(ProofCertKind::ErasedKeyedSymmetry, lean))
+        .or_else(|| {
+            equiv_sym::symmetry_projection_certificate_with_typed_groups(program, cfg, init, next, spec, groups, view)
+                .map(|lean| ProofCertificate::new(ProofCertKind::ErasedEquivSymmetry, lean))
+        })
+        .or_else(|| {
+            liveness::sym::symmetry_projection_certificate_with_typed_groups(program, cfg, init, next, spec, groups, view)
+                .map(|lean| ProofCertificate::new(ProofCertKind::FieldSymmetry, lean))
+        })
+        .or_else(|| {
+            threshold::sym::symmetry_projection_certificate_with_typed_groups(program, cfg, init, next, spec, groups, view)
+                .map(|lean| ProofCertificate::new(ProofCertKind::ThresholdSymmetry, lean))
+        })
 }
 
 #[cfg(test)]

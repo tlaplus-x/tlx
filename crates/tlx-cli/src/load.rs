@@ -3,7 +3,7 @@
 //! file), parse the specification and the configuration, and build the
 //! interpreted model, printing TLC's error messages and exit codes.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use tlx_eval::{Interp, InterpModel};
@@ -15,33 +15,9 @@ use crate::out::code;
 use crate::report::{EXIT_CONFIG_ERROR, EXIT_EVAL_ERROR, EXIT_LIVENESS_EVAL, EXIT_SAFETY_EVAL, EXIT_SETUP_ERROR};
 use crate::{cfg_name_error, cfg_subst_error};
 
-/// The cfg file: `-config` or `Spec.cfg`; a relative path that does not
-/// exist is taken relative to the spec's directory. A `-config` name
-/// without the `.cfg` or `.tla` extension that does not exist as given gets
-/// `.cfg` (TLC always appends it).
+/// Locate the configuration file for `a` via `tlx_front::cfg::resolve_cfg_path`.
 pub(crate) fn cfg_path(a: &Args) -> PathBuf {
-    let p = a.config.clone().unwrap_or_else(|| a.spec.with_extension("cfg"));
-    let in_spec_dir =
-        |p: &Path| if p.is_relative() && !p.exists() { a.spec.parent().unwrap_or(Path::new(".")).join(p) } else { p.to_path_buf() };
-    let found = in_spec_dir(&p);
-    let known = matches!(p.extension().and_then(|e| e.to_str()), Some("cfg" | "tla"));
-    if !found.exists() && !known {
-        let mut with_ext = p.into_os_string();
-        with_ext.push(".cfg");
-        return in_spec_dir(Path::new(&with_ext));
-    }
-    found
-}
-
-/// The text of the configuration at `path`: the file, or the
-/// `---- CONFIG Name ----` section of a `.tla` file (TLC's
-/// MonolithSpecExtractor; Name is the file name without `.tla`).
-fn cfg_text(path: &Path) -> std::io::Result<String> {
-    let text = std::fs::read_to_string(path)?;
-    match (path.extension().and_then(|e| e.to_str()), path.file_stem().and_then(|n| n.to_str())) {
-        (Some("tla"), Some(name)) => Ok(tlx_front::cfg::config_section(&text, name)),
-        _ => Ok(text),
-    }
+    tlx_front::cfg::resolve_cfg_path(&a.spec, a.config.as_deref())
 }
 
 /// Parse the spec and the cfg and set up the interpreted model, printing
@@ -63,7 +39,7 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<InterpModel, ExitCod
         out::error(code::GENERAL, "Parsing or semantic analysis failed.");
         ExitCode::from(EXIT_SETUP_ERROR)
     })?;
-    let cfg_text = cfg_text(&cfg_path).map_err(|e| {
+    let cfg_text = tlx_front::cfg::read_cfg_text(&cfg_path).map_err(|e| {
         out::error(code::GENERAL, &format!("cannot read {}: {e}", cfg_path.display()));
         ExitCode::from(EXIT_SETUP_ERROR)
     })?;

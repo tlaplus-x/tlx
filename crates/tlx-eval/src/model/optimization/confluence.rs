@@ -8,7 +8,7 @@ use std::sync::Arc;
 use tlx_sema::hir::Expr;
 
 use super::const_oracle::InterpConstOracle;
-use super::{value_to_cfg_scalar, SymmetryCertKind, SymmetryCertificate};
+use super::{value_to_cfg_scalar, ProofCertKind, SymmetryCertificate};
 use crate::model::probe;
 use crate::model::{behavior, Behavior, FpMode, InterpModel, State};
 
@@ -73,7 +73,7 @@ impl InterpModel {
             groups,
             Some(&oracle),
         )?;
-        Some(SymmetryCertificate::new(SymmetryCertKind::Safety, lean))
+        Some(SymmetryCertificate::new(ProofCertKind::ConfluenceSymmetry, lean))
     }
 
     /// Certify composed well-founded tau-confluence prioritization × constant-
@@ -105,7 +105,7 @@ impl InterpModel {
             subgroup,
             Some(&oracle),
         )?;
-        Some(SymmetryCertificate::new(SymmetryCertKind::Safety, lean))
+        Some(SymmetryCertificate::new(ProofCertKind::ConfluenceSymmetry, lean))
     }
 
     /// Derive and install certified well-founded tau-confluence action
@@ -165,7 +165,7 @@ impl InterpModel {
         self.actions = order.iter().map(|&i| opt_actions[i].take().unwrap()).collect();
         self.action_names = order.iter().map(|&i| opt_names[i].take().unwrap()).collect();
         self.tau_action_count = plan.tau_actions.len();
-        self.projection_certificate = Some(plan.certificate.into());
+        self.projection_certificate = Some((plan.cert_kind, plan.certificate.into()));
         Some(("tau-confluence-prioritization", plan.names))
     }
 

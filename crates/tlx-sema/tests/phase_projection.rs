@@ -565,6 +565,7 @@ Inv == /\ \A a \in Actors : r[a].mode \in {{"idle", "busy"}}
             &groups,
             &base_proj.view,
         )
+        .map(|c| c.lean)
     };
 
     // Non-shadowing `LAMBDA x` (both direct and via higher-order `OpArg` `UseLam`) inside

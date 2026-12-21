@@ -475,6 +475,46 @@ fn incomplete_states() {
             "{extra:?} {out}"
         );
     }
+
+    // Verify compiled tier (`TLX_PRERUN_REUSE=0`, forcing `EncModel` execution
+    // across native/JIT/IR) produces the exact same `IncompleteState` error
+    // diagnostics as `-interp` for both `Init` and `Next`.
+    let normalize_output = |text: &str| -> Vec<String> {
+        text.lines()
+            .filter(|l| {
+                !l.starts_with("Starting...")
+                    && !l.starts_with("Finished in ")
+                    && !l.starts_with("Finished computing initial states:")
+                    && !l.starts_with("tlx version ")
+                    && !l.starts_with("Running ")
+                    && !l.starts_with("Optimizations:")
+                    && !l.starts_with("compile:")
+            })
+            .map(str::to_string)
+            .collect()
+    };
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/specs");
+    for (spec, expected_code) in [("IS1.tla", 255), ("IS2.tla", 75)] {
+        let interp = tlx_testkit::tlx!().args(["check", spec, "-interp", "-tlc", "-workers", "1"]).dir(&dir).run();
+        assert_eq!(interp.code, expected_code, "{spec} interp: {}", interp.text());
+        let want = normalize_output(&interp.stdout);
+        for (label, env) in [
+            ("compile-default", &[("TLX_PRERUN_REUSE", "0")][..]),
+            ("compile-ir", &[("TLX_PRERUN_REUSE", "0"), ("TLX_NO_NATIVE", "1"), ("TLX_JIT", "0")][..]),
+            ("compile-paranoid", &[("TLX_PRERUN_REUSE", "0"), ("TLX_PARANOID", "1")][..]),
+        ] {
+            let compiled =
+                tlx_testkit::tlx!().args(["check", spec, "-compile", "-tlc", "-workers", "1"]).envs(env.iter().copied()).dir(&dir).run();
+            assert_eq!(compiled.code, expected_code, "{spec} {label}: {}", compiled.text());
+            assert_eq!(
+                normalize_output(&compiled.stdout),
+                want,
+                "{spec} {label} differed from -interp:\n--- interp ---\n{}\n--- compiled ---\n{}",
+                interp.stdout,
+                compiled.stdout
+            );
+        }
+    }
 }
 
 #[test]

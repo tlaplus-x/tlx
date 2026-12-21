@@ -42,12 +42,12 @@ use crate::error::{ConfigErrorKind, EResult, EvalError};
 use crate::eval::{same_rep, Ctx, DefCache, StateMemo};
 use crate::interp::Interp;
 pub use checkpoint::{restore_strings, strings_snapshot, STRINGS_FILE};
-pub use optimization::{ProjectionMode, ReducedProbe, SymmetryCertKind, SymmetryCertificate};
+pub use optimization::{ProjectionMode, ProofCertKind, ReducedProbe, SymmetryCertificate};
 pub(crate) use report::fmt_state;
 pub use report::{location_record, ActionInfo, StateRenderOpts};
 use spec::PropPart;
 pub use spec::TAUTOLOGY;
-pub use startup::SpecInit;
+pub use startup::{check_supported_literals, BadLiteral, SpecInit};
 pub use symmetry::StateVals;
 use symmetry::{ChosenPerm, Group, Perm};
 pub use witness::SafetyWitnessKind;
@@ -171,12 +171,9 @@ pub struct InterpModel {
     /// the composed certificate's key.
     view_projection: bool,
     ordered_projection: Option<Arc<tlx_sema::optimize::OrderedPlan>>,
-    /// Optional Lean certificate emitted with the accepted projection.
-    projection_certificate: Option<Arc<str>>,
-    /// Typed scope/family of the active symmetry certificate when one was
-    /// installed (`Temporal` / `TemporalSubgroup` authorize recorded
-    /// quotient-graph liveness in default mode).
-    symmetry_cert_kind: Option<SymmetryCertKind>,
+    /// Optional Lean certificate emitted with the accepted projection or
+    /// symmetry reduction, paired with its exhaustive [`ProofCertKind`].
+    projection_certificate: Option<(ProofCertKind, Arc<str>)>,
     /// True when the active threshold-counter projection relies on mathematical
     /// natural-number semantics rather than proved-in-range machine arithmetic.
     mathematical_counter_arithmetic: bool,
@@ -566,7 +563,6 @@ impl InterpModel {
             view_projection: false,
             ordered_projection: None,
             projection_certificate: None,
-            symmetry_cert_kind: None,
             mathematical_counter_arithmetic: false,
             alias,
             postconditions,
@@ -667,12 +663,12 @@ impl InterpModel {
     /// Whether the active symmetry group was certified for temporal/liveness
     /// checking via `TemporalSymCertificate`.
     pub fn has_certified_temporal_symmetry(&self) -> bool {
-        !self.live.is_empty() && self.symmetry_cert_kind.is_some_and(SymmetryCertKind::is_temporal)
+        !self.live.is_empty() && self.projection_cert_kind().is_some_and(ProofCertKind::is_temporal)
     }
 
-    /// Typed scope/family of the installed symmetry certificate, if any.
-    pub fn symmetry_cert_kind(&self) -> Option<SymmetryCertKind> {
-        self.symmetry_cert_kind
+    /// Exhaustive typed family of the installed Lean certificate, if any.
+    pub fn projection_cert_kind(&self) -> Option<ProofCertKind> {
+        self.projection_certificate.as_ref().map(|(kind, _)| *kind)
     }
 
     /// Number of leading actions (`0..tau_action_count`) certified for
@@ -717,7 +713,6 @@ impl InterpModel {
         // Any prior projection-only certificate no longer covers the combined
         // reduction until the caller records the new composed certificate.
         self.projection_certificate = None;
-        self.symmetry_cert_kind = None;
         self.claim = claim;
         self.fp_mode = FpMode::Reduced;
         Ok(())
@@ -752,7 +747,6 @@ impl InterpModel {
         if self.state_projection {
             self.install_view_projection();
         }
-        self.symmetry_cert_kind = None;
         self.record_symmetry_certificate(certificate);
         self.claim = claim;
         self.fp_mode = FpMode::Reduced;
@@ -777,7 +771,7 @@ impl InterpModel {
     pub fn check_symmetry_claim(&self, s: &State) {
         let Some(c) = &self.claim else { return };
         // (An evaluation error is the search's to report.)
-        let mismatch = if self.symmetry_cert_kind.is_some_and(SymmetryCertKind::is_orbit_simulation) {
+        let mismatch = if self.projection_cert_kind().is_some_and(ProofCertKind::is_orbit_simulation) {
             symcheck::compare_state_orbit(&c.plain, self, s, &c.gens, usize::MAX)
         } else {
             symcheck::compare_state(&c.plain, s, &c.gens, c.var_layouts.as_deref(), c.tau_count, usize::MAX)
@@ -828,7 +822,7 @@ impl InterpModel {
         if !self.live.is_empty() && !self.has_certified_temporal_symmetry() {
             return true;
         }
-        if !self.group.is_empty() && self.symmetry_cert_kind.is_none() {
+        if !self.group.is_empty() && !self.projection_cert_kind().is_some_and(ProofCertKind::covers_symmetry) {
             return true;
         }
         if self.has_view() {
@@ -1209,11 +1203,21 @@ impl InterpModel {
 
     /// Initial states until `out` returns false (for bounded pre-runs).
     pub fn init_states_until(&self, out: &mut dyn FnMut(State) -> bool) -> Result<(), ModelError> {
+        let mut incomplete = None;
         let mut emit = |s1: &[Option<Value>]| {
+            if let Some(e) = self.incomplete(s1, None) {
+                let msg = e.message.clone();
+                incomplete = Some(e);
+                return Err(EvalError::new(msg));
+            }
             let st = self.make_state(s1, 1, "The initial state")?;
             Ok(out(st))
         };
-        self.ip.init_states(&self.init, &mut emit).map_err(|e| self.error(e))
+        let r = self.ip.init_states(&self.init, &mut emit);
+        if let Some(e) = incomplete {
+            return Err(e);
+        }
+        r.map_err(|e| self.error(e))
     }
 
     /// Successors of `s` under action instance `i` only (interpreted).
