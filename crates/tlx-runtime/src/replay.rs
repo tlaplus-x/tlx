@@ -4,10 +4,12 @@
 //! lasso replay (`liveness::recorded`) both re-execute the model after the
 //! search: once to find the initial state, then once per step to find the
 //! next successor. This module owns that enumeration, sharing the GC-aware
-//! `init_states_gc` / `action_successors_gc` loops and the root collection
-//! (`take_thread_roots` plus the states the caller keeps live). Each caller
-//! keeps its own error policy, because a safety trace treats a non-budget
-//! error as "unavailable" while a liveness replay propagates it.
+//! `init_states_gc` / `action_successors_gc` loops, the root collection
+//! (`take_thread_roots` plus the states the caller keeps live), and the
+//! GC-aware admission predicates (`init_constraint_admitted` /
+//! `step_admitted`) shared by recorded liveness replay. Each caller keeps its
+//! own error policy for the enumeration itself, because a safety trace treats
+//! a non-budget error as "unavailable" while a liveness replay propagates it.
 
 use crate::model::{GcEvent, Model, ModelError, StoreGc};
 
@@ -53,6 +55,60 @@ pub(crate) type Accept<'a, S> = dyn FnMut(S, u32, &mut dyn FnMut(&[&S]) -> bool)
 pub(crate) struct Found<T> {
     pub(crate) item: Option<T>,
     pub(crate) error: Option<ModelError>,
+}
+
+/// Classify a replay admission predicate result: an ordinary TLA+ evaluation
+/// error rejects the candidate (`Ok(false)`), while `StoreFull` (latching
+/// `gc.mark_full()` when a value store is present) and `LayoutMiss` abort the
+/// replay (`Err(e)`).
+fn classify_admission<S>(gc: Option<&dyn StoreGc<S>>, result: Result<bool, ModelError>) -> Result<bool, ModelError> {
+    match result {
+        Ok(admitted) => Ok(admitted),
+        Err(e) if e.is_store_full() => {
+            if let Some(gc) = gc {
+                gc.mark_full();
+            }
+            Err(e)
+        }
+        Err(e) if e.is_layout_miss() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// Whether replay admits initial state `s` under the model's `CONSTRAINT`,
+/// using the GC-aware predicate when `store_gc` is active and rooting `s`
+/// through `collect` when it collects. Propagates `StoreFull` and
+/// `LayoutMiss`; an ordinary evaluation error rejects the candidate.
+pub(crate) fn init_constraint_admitted<M: Model>(
+    m: &M,
+    store_gc: Option<&dyn StoreGc<M::State>>,
+    s: &M::State,
+    collect: &mut dyn FnMut(&[&M::State]) -> bool,
+) -> Result<bool, ModelError> {
+    let result = match store_gc {
+        Some(_) => m.constraint_gc(s, &mut |_| collect(&[s])),
+        None => m.constraint(s),
+    };
+    classify_admission(store_gc, result)
+}
+
+/// Whether replay admits the step `s -> t` (`CONSTRAINT` on `t`, then
+/// `ACTION_CONSTRAINT` on `(s, t)`), using `admits_gc` when `store_gc` is
+/// active and rooting `t` through `collect` when it collects. Propagates
+/// `StoreFull` and `LayoutMiss`; an ordinary evaluation error rejects the
+/// step.
+pub(crate) fn step_admitted<M: Model>(
+    m: &M,
+    store_gc: Option<&dyn StoreGc<M::State>>,
+    s: &M::State,
+    t: &M::State,
+    collect: &mut dyn FnMut(&[&M::State]) -> bool,
+) -> Result<bool, ModelError> {
+    let result = match store_gc {
+        Some(_) => crate::model::admits_gc(m, s, t, &mut |_| collect(&[t])),
+        None => crate::admits(m, s, t),
+    };
+    classify_admission(store_gc, result)
 }
 
 /// Find the initial state that `accept` accepts, re-executing the model as

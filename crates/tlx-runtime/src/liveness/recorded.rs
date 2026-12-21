@@ -217,18 +217,7 @@ fn replay<M: Model>(m: &M, first: Option<u64>, steps: &[ReplayStep]) -> Result<V
                 if m.fingerprint(&s) != first {
                     return Ok(None);
                 }
-                match store_gc {
-                    Some(gc) => match m.constraint_gc(&s, &mut |_| collect(&[&s])) {
-                        Ok(true) => Ok(Some(s)),
-                        Ok(false) => Ok(None),
-                        Err(e) if e.is_store_full() => {
-                            gc.mark_full();
-                            Err(e)
-                        }
-                        Err(_) => Ok(None),
-                    },
-                    None => Ok(m.constraint(&s).ok().filter(|&admitted| admitted).map(|_| s)),
-                }
+                Ok(crate::replay::init_constraint_admitted(m, store_gc, &s, collect)?.then_some(s))
             };
         let init = crate::replay::find_init_state(m, store_gc, &mut retained, &mut accept)?;
         if let Some(e) = init.error {
@@ -258,29 +247,14 @@ fn replay<M: Model>(m: &M, first: Option<u64>, steps: &[ReplayStep]) -> Result<V
             };
             let mut accept =
                 |t: M::State, _action: u32, collect: &mut dyn FnMut(&[&M::State]) -> bool| -> Result<Option<M::State>, ModelError> {
-                    let admitted = match store_gc {
-                        Some(_) => crate::model::admits_gc(m, &cur, &t, &mut |_| collect(&[&t])),
-                        None => crate::admits(m, &cur, &t),
-                    };
-                    match admitted {
-                        Ok(true) => {
-                            if index == e {
-                                Ok(Some(t))
-                            } else {
-                                index += 1;
-                                Ok(None)
-                            }
-                        }
-                        Ok(false) => Ok(None),
-                        Err(e) => match store_gc {
-                            Some(gc) if e.is_store_full() => {
-                                gc.mark_full();
-                                Err(e)
-                            }
-                            // (An error counts as a step out of the model: the search
-                            // evaluated these steps without one, so the path is lost.)
-                            _ => Ok(None),
-                        },
+                    if !crate::replay::step_admitted(m, store_gc, &cur, &t, collect)? {
+                        return Ok(None);
+                    }
+                    if index == e {
+                        Ok(Some(t))
+                    } else {
+                        index += 1;
+                        Ok(None)
                     }
                 };
             match crate::replay::find_next_state(m, &cur, store_gc, &mut retained, &mut accept) {

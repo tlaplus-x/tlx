@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use tlx_live::{Fairness, Ltl};
 use tlx_runtime::io::{Spill, SpillConfig, SpillMode};
-use tlx_runtime::liveness::{self, LiveInput, LiveResult};
+use tlx_runtime::liveness::{self, LiveInput, LiveResult, SearchAtoms};
 use tlx_runtime::mem::RssGuard;
 use tlx_runtime::{admits, explore, AtomBits, Caps, ErrorKind, GcResult, Model, ModelError, Options, Outcome, StoreGc};
 
@@ -914,4 +914,323 @@ fn recorded_replay_propagates_store_full_errors() {
         LiveResult::OutOfMemory(m) => panic!("expected StoreFull on action_successors_gc, got OutOfMemory({m})"),
     }
     assert!(m.marked_full.load(Ordering::Relaxed), "expected gc.mark_full() on action_successors_gc StoreFull");
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LayoutFault {
+    None,
+    InitConstraint,
+    StepAction,
+    OrdinarySiblingError,
+}
+
+/// A toy model whose CONSTRAINT / ACTION_CONSTRAINT can inject a recoverable
+/// layout miss or an ordinary evaluation error during recorded liveness replay.
+/// State 0 emits state 1 twice (so an ordinary error on the first sibling
+/// transition can still fall through to the valid second sibling), and state 1
+/// loops on itself to yield a `[]<>(x = 0)` counterexample.
+struct ReplayLayoutModel {
+    with_gc: bool,
+    fault: std::sync::atomic::AtomicU8,
+    admit_calls: AtomicU32,
+    marked_full: AtomicBool,
+    acts: Vec<String>,
+}
+
+impl ReplayLayoutModel {
+    fn new(with_gc: bool) -> Self {
+        Self {
+            with_gc,
+            fault: std::sync::atomic::AtomicU8::new(LayoutFault::None as u8),
+            admit_calls: AtomicU32::new(0),
+            marked_full: AtomicBool::new(false),
+            acts: vec!["Next".into()],
+        }
+    }
+
+    fn fault(&self) -> LayoutFault {
+        match self.fault.load(Ordering::Relaxed) {
+            1 => LayoutFault::InitConstraint,
+            2 => LayoutFault::StepAction,
+            3 => LayoutFault::OrdinarySiblingError,
+            _ => LayoutFault::None,
+        }
+    }
+
+    fn set_fault(&self, fault: LayoutFault) {
+        self.fault.store(fault as u8, Ordering::Relaxed);
+        self.admit_calls.store(0, Ordering::Relaxed);
+        self.marked_full.store(false, Ordering::Relaxed);
+    }
+
+    fn layout_miss() -> ModelError {
+        ModelError::of_kind(ErrorKind::LayoutMiss, "layout miss during replay")
+    }
+
+    fn constraint_impl(&self, s: &u32) -> Result<bool, ModelError> {
+        if *s == 0 && self.fault() == LayoutFault::InitConstraint {
+            return Err(Self::layout_miss());
+        }
+        Ok(true)
+    }
+
+    fn action_constraint_impl(&self, s: &u32, t: &u32) -> Result<bool, ModelError> {
+        let call = self.admit_calls.fetch_add(1, Ordering::Relaxed);
+        if *s == 0 && *t == 1 {
+            match self.fault() {
+                LayoutFault::StepAction => return Err(Self::layout_miss()),
+                LayoutFault::OrdinarySiblingError if call == 0 => {
+                    return Err(ModelError::new("ordinary evaluation error on sibling transition"));
+                }
+                _ => {}
+            }
+        }
+        Ok(true)
+    }
+}
+
+impl StoreGc<u32> for ReplayLayoutModel {
+    fn enter_scope(&self) -> Box<dyn std::any::Any + Send + Sync> {
+        Box::new(())
+    }
+    fn needs_gc(&self) -> bool {
+        false
+    }
+    fn mark_full(&self) {
+        self.marked_full.store(true, Ordering::Relaxed);
+    }
+    fn mark_state(&self, _s: &u32, _mark: &mut dyn FnMut(u64)) {}
+    fn mark_words(&self, _words: &[u64], _mark: &mut dyn FnMut(u64)) {}
+    fn collect(&self, visit_roots: &mut dyn FnMut(&mut dyn FnMut(u64)) -> Result<(), String>) -> Result<GcResult, String> {
+        visit_roots(&mut |_| {})?;
+        Ok(GcResult::default())
+    }
+}
+
+impl Model for ReplayLayoutModel {
+    type State = u32;
+    fn coarse_fingerprint(&self) -> bool {
+        false
+    }
+    fn check_init_property(&self, _s: &u32) -> Result<Option<String>, ModelError> {
+        Ok(None)
+    }
+    fn constraint(&self, s: &u32) -> Result<bool, ModelError> {
+        self.constraint_impl(s)
+    }
+    fn constraint_gc(&self, s: &u32, _collect: &mut dyn FnMut(bool) -> bool) -> Result<bool, ModelError> {
+        self.constraint_impl(s)
+    }
+    fn action_constraint(&self, s: &u32, t: &u32) -> Result<bool, ModelError> {
+        self.action_constraint_impl(s, t)
+    }
+    fn action_constraint_gc(&self, s: &u32, t: &u32, _collect: &mut dyn FnMut(bool) -> bool) -> Result<bool, ModelError> {
+        self.action_constraint_impl(s, t)
+    }
+    fn check_transition(&self, _s: &u32, _t: &u32) -> Result<Option<usize>, ModelError> {
+        Ok(None)
+    }
+    fn action_property_names(&self) -> &[String] {
+        &[]
+    }
+    fn extra_generated(&self) -> u64 {
+        0
+    }
+    fn stop_requested(&self) -> bool {
+        false
+    }
+    fn init_states(&self, out: &mut dyn FnMut(u32)) -> Result<(), ModelError> {
+        out(0);
+        Ok(())
+    }
+    fn successors(&self, s: &u32, out: &mut dyn FnMut(u32, u32) -> bool) -> Result<(), ModelError> {
+        if *s == 0 {
+            let _ = out(1, 0);
+            let _ = out(1, 0);
+        } else {
+            let _ = out(1, 0);
+        }
+        Ok(())
+    }
+    fn fingerprint(&self, s: &u32) -> u64 {
+        (*s as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+    fn check_invariants(&self, _s: &u32) -> Result<Option<usize>, ModelError> {
+        Ok(None)
+    }
+    fn invariant_names(&self) -> &[String] {
+        &[]
+    }
+    fn action_names(&self) -> &[String] {
+        &self.acts
+    }
+    fn render(&self, s: &u32) -> String {
+        format!("/\\ x = {s}")
+    }
+    fn caps(&self) -> Caps<'_, u32> {
+        Caps { format: None, live_atoms: Some(self), effects: None, checkpoint: None, gc: if self.with_gc { Some(self) } else { None } }
+    }
+}
+
+impl AtomBits<u32> for ReplayLayoutModel {
+    fn state(&self, s: &u32, out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
+        let enabled = out.iter().any(|b| b[0] & 1 == 1);
+        Ok(vec![u64::from(*s == 0) | u64::from(enabled) << 1])
+    }
+    fn action(&self, s: &u32, t: &u32) -> Result<Vec<u64>, ModelError> {
+        Ok(vec![u64::from(s != t)])
+    }
+}
+
+fn run_recorded_layout_case(m: &ReplayLayoutModel, fault: LayoutFault) -> LiveResult<u32> {
+    let props = infinitely_often_zero();
+    let alone: Vec<Ltl> = props.iter().map(|(_, f)| f.clone()).collect();
+    let input = LiveInput { props: &props, alone: &alone, fairness: Vec::new(), concrete: false };
+    m.set_fault(LayoutFault::None);
+    let r = explore(m, &Options { workers: 1, check_deadlock: false, ..Default::default() });
+    assert_eq!(r.outcome, Outcome::Ok);
+    let recorded = r.live_graph.expect("recorded graph");
+    m.set_fault(fault);
+    liveness::check(m, &input, m, 1, usize::MAX, Some(recorded), RssGuard::new(usize::MAX, 0), None)
+}
+
+#[test]
+fn recorded_replay_propagates_layout_miss_and_skips_ordinary_sibling_errors() {
+    for with_gc in [false, true] {
+        let m = ReplayLayoutModel::new(with_gc);
+        assert!(matches!(run_recorded_layout_case(&m, LayoutFault::None), LiveResult::Violated(_)), "with_gc={with_gc}");
+
+        match run_recorded_layout_case(&m, LayoutFault::InitConstraint) {
+            LiveResult::Error(e) => assert!(e.is_layout_miss(), "with_gc={with_gc}: expected LayoutMiss, got: {e}"),
+            LiveResult::Holds => panic!("with_gc={with_gc}: expected LayoutMiss, got Holds"),
+            LiveResult::Violated(_) => panic!("with_gc={with_gc}: expected LayoutMiss, got Violated"),
+            LiveResult::OutOfMemory(msg) => panic!("with_gc={with_gc}: expected LayoutMiss, got OutOfMemory({msg})"),
+        }
+
+        match run_recorded_layout_case(&m, LayoutFault::StepAction) {
+            LiveResult::Error(e) => assert!(e.is_layout_miss(), "with_gc={with_gc}: expected LayoutMiss, got: {e}"),
+            LiveResult::Holds => panic!("with_gc={with_gc}: expected LayoutMiss, got Holds"),
+            LiveResult::Violated(_) => panic!("with_gc={with_gc}: expected LayoutMiss, got Violated"),
+            LiveResult::OutOfMemory(msg) => panic!("with_gc={with_gc}: expected LayoutMiss, got OutOfMemory({msg})"),
+        }
+
+        match run_recorded_layout_case(&m, LayoutFault::OrdinarySiblingError) {
+            LiveResult::Violated(v) => assert_eq!(v.names, ["P"], "with_gc={with_gc}"),
+            LiveResult::Holds => panic!("with_gc={with_gc}: expected sibling violation, got Holds"),
+            LiveResult::Error(e) => panic!("with_gc={with_gc}: expected sibling violation, got Error({e})"),
+            LiveResult::OutOfMemory(msg) => panic!("with_gc={with_gc}: expected sibling violation, got OutOfMemory({msg})"),
+        }
+    }
+}
+
+struct LiveAtomsGc {
+    collects: AtomicUsize,
+    marked: Mutex<Vec<u64>>,
+}
+
+impl StoreGc<u32> for LiveAtomsGc {
+    fn enter_scope(&self) -> Box<dyn std::any::Any + Send + Sync> {
+        Box::new(())
+    }
+    fn needs_gc(&self) -> bool {
+        false
+    }
+    fn mark_full(&self) {}
+    fn mark_state(&self, s: &u32, mark: &mut dyn FnMut(u64)) {
+        mark(*s as u64);
+    }
+    fn mark_words(&self, words: &[u64], mark: &mut dyn FnMut(u64)) {
+        for &w in words {
+            mark(w);
+        }
+    }
+    fn collect(&self, visit_roots: &mut dyn FnMut(&mut dyn FnMut(u64)) -> Result<(), String>) -> Result<GcResult, String> {
+        self.collects.fetch_add(1, Ordering::SeqCst);
+        let mut marked = self.marked.lock().unwrap();
+        visit_roots(&mut |h| marked.push(h))?;
+        Ok(GcResult::default())
+    }
+}
+
+struct LiveErrorsGcModel {
+    gc: LiveAtomsGc,
+    acts: Vec<String>,
+}
+
+impl Model for LiveErrorsGcModel {
+    type State = u32;
+    tlx_runtime::model_without_checks!();
+    fn init_states(&self, out: &mut dyn FnMut(u32)) -> Result<(), ModelError> {
+        out(0);
+        Ok(())
+    }
+    fn successors(&self, s: &u32, out: &mut dyn FnMut(u32, u32) -> bool) -> Result<(), ModelError> {
+        out((*s + 1) % 2, 0);
+        Ok(())
+    }
+    fn fingerprint(&self, s: &u32) -> u64 {
+        (*s as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+    fn check_invariants(&self, _s: &u32) -> Result<Option<usize>, ModelError> {
+        Ok(None)
+    }
+    fn invariant_names(&self) -> &[String] {
+        &[]
+    }
+    fn action_names(&self) -> &[String] {
+        &self.acts
+    }
+    fn render(&self, s: &u32) -> String {
+        format!("/\\ x = {s}")
+    }
+    fn caps(&self) -> Caps<'_, u32> {
+        Caps { format: None, live_atoms: Some(self), effects: None, checkpoint: None, gc: Some(&self.gc) }
+    }
+}
+
+impl AtomBits<u32> for LiveErrorsGcModel {
+    fn state(&self, s: &u32, _out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
+        Ok(vec![u64::from(*s == 0)])
+    }
+    fn action(&self, s: &u32, t: &u32) -> Result<Vec<u64>, ModelError> {
+        Ok(vec![u64::from(s != t)])
+    }
+}
+
+struct RetryAtoms {
+    init_calls: AtomicUsize,
+    expanded_calls: AtomicUsize,
+}
+
+impl SearchAtoms<u32> for RetryAtoms {
+    fn init(&self, _s: &u32) -> Result<(), ModelError> {
+        if self.init_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(ModelError::of_kind(ErrorKind::StoreFull, "atoms init store full"));
+        }
+        Ok(())
+    }
+    fn expanded(&self, _s: &u32, _succ: &[u32]) -> Result<(), ModelError> {
+        if self.expanded_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(ModelError::of_kind(ErrorKind::StoreFull, "atoms expanded store full"));
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn live_errors_retries_store_full_atoms_through_gc_park() {
+    let m =
+        LiveErrorsGcModel { gc: LiveAtomsGc { collects: AtomicUsize::new(0), marked: Mutex::new(Vec::new()) }, acts: vec!["Next".into()] };
+    let props = infinitely_often_zero();
+    let alone: Vec<Ltl> = props.iter().map(|(_, f)| f.clone()).collect();
+    let input = LiveInput { props: &props, alone: &alone, fairness: Vec::new(), concrete: false };
+    let atoms = RetryAtoms { init_calls: AtomicUsize::new(0), expanded_calls: AtomicUsize::new(0) };
+    let opts = Options { workers: 1, check_deadlock: false, ..Default::default() };
+    let found = liveness::find_error(&m, &input, &m, &atoms, &opts, false, &|| {});
+    assert!(found.is_none(), "retried atoms complete without a liveness error");
+    assert_eq!(atoms.init_calls.load(Ordering::SeqCst), 2, "init atom retried after park");
+    assert!(atoms.expanded_calls.load(Ordering::SeqCst) >= 2, "expanded atom retried after park");
+    assert!(m.gc.collects.load(Ordering::SeqCst) >= 2, "GC ran for both retries");
+    let marked = m.gc.marked.lock().unwrap().clone();
+    assert!(marked.contains(&0) && marked.contains(&1), "park rooted the state and its successors: {marked:?}");
 }
