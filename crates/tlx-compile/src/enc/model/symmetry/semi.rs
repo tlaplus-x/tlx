@@ -35,8 +35,22 @@ pub(in crate::enc::model) const SEMI_DEDUP_MAX_COSETS: usize = 16;
 thread_local! {
     /// Scratch buffers for `orbit_fp_semi_factorized`:
     /// `(best_canon_words, cand_canon_words, coset_words)`.
-    static SEMI_BUF: RefCell<(Vec<u64>, Vec<u64>, Vec<u64>)> =
-        const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    static SEMI_BUF: RefCell<crate::enc::model::TlsScratch<(Vec<u64>, Vec<u64>, Vec<u64>)>> =
+        const { RefCell::new(crate::enc::model::TlsScratch::new((Vec::new(), Vec::new(), Vec::new()))) };
+}
+
+#[cfg(test)]
+pub(in crate::enc::model) fn with_semi_buf_for_test<R>(f: impl FnOnce(&mut (Vec<u64>, Vec<u64>, Vec<u64>)) -> R) -> (R, usize) {
+    SEMI_BUF.with(|b| {
+        let mut s = b.borrow_mut();
+        let r = s.with_mut(f);
+        (r, s.retained_bytes())
+    })
+}
+
+#[cfg(test)]
+pub(in crate::enc::model) fn semi_buf_retained_bytes() -> usize {
+    SEMI_BUF.with(|b| b.borrow().retained_bytes())
 }
 
 /// One incremental pruning step in `orbit_fp_semi_pruned`: either a whole moved
@@ -300,23 +314,23 @@ pub(in crate::enc::model) fn orbit_fp_semi_factorized(
         return orbit_fp_semi_pruned(semi, layout, words);
     }
     SEMI_BUF.with(|b| {
-        let mut b = b.borrow_mut();
-        let (best, cand, coset_buf) = &mut *b;
-        // Coset 0 (identity in H): zero-copy `words`.
-        canonical_words_factorized(&semi.factor, layout, words, sem, None, best);
-        coset_buf.resize(words.len(), 0);
-        for (ci, plans) in semi.cosets.iter().enumerate() {
-            apply_coset_words(layout, plans, semi.has_ref_or_dyn, words, coset_buf);
-            if !semi.has_ref_or_dyn && coset_buf.as_slice() == words {
-                continue;
+        b.borrow_mut().with_mut(|(best, cand, coset_buf)| {
+            // Coset 0 (identity in H): zero-copy `words`.
+            canonical_words_factorized(&semi.factor, layout, words, sem, None, best);
+            coset_buf.resize(words.len(), 0);
+            for (ci, plans) in semi.cosets.iter().enumerate() {
+                apply_coset_words(layout, plans, semi.has_ref_or_dyn, words, coset_buf);
+                if !semi.has_ref_or_dyn && coset_buf.as_slice() == words {
+                    continue;
+                }
+                let coset_map = semi.has_ref_or_dyn.then_some(&semi.raw_cosets[ci]);
+                canonical_words_factorized(&semi.factor, layout, coset_buf, sem, coset_map, cand);
+                if cand.as_slice() < best.as_slice() {
+                    std::mem::swap(best, cand);
+                }
             }
-            let coset_map = semi.has_ref_or_dyn.then_some(&semi.raw_cosets[ci]);
-            canonical_words_factorized(&semi.factor, layout, coset_buf, sem, coset_map, cand);
-            if cand.as_slice() < best.as_slice() {
-                std::mem::swap(best, cand);
-            }
-        }
-        fp_words(best)
+            fp_words(best)
+        })
     })
 }
 
@@ -588,53 +602,81 @@ fn orbit_fp_semi_pruned(semi: &SemiFactorSymmetry, layout: &Layout, words: &[u64
     let fg = &fsym.fg;
     let nwords = words.len();
     SEMI_BUF.with(|b| {
-        let mut b = b.borrow_mut();
-        let (best, cand, coset_buf) = &mut *b;
-        best.resize(nwords, 0);
-        cand.resize(nwords, 0);
-        coset_buf.resize(nwords, 0);
+        b.borrow_mut().with_mut(|(best, cand, coset_buf)| {
+            best.resize(nwords, 0);
+            cand.resize(nwords, 0);
+            coset_buf.resize(nwords, 0);
 
-        let (live_mask, cached_step0) = prefilter_step0_cosets(semi, layout, words, coset_buf, cand);
-        for &i in semi.inv_vars.iter() {
-            let FieldLoc::Words(o) = layout.var_loc(i) else { unreachable!() };
-            let w = layout.node(i).words();
-            best[o..o + w].copy_from_slice(&words[o..o + w]);
-        }
+            let (live_mask, cached_step0) = prefilter_step0_cosets(semi, layout, words, coset_buf, cand);
+            for &i in semi.inv_vars.iter() {
+                let FieldLoc::Words(o) = layout.var_loc(i) else { unreachable!() };
+                let w = layout.node(i).words();
+                best[o..o + w].copy_from_slice(&words[o..o + w]);
+            }
 
-        FACTOR_SCRATCH.with(|fs| {
-            let mut scratch = fs.borrow_mut();
-            let mut img = ImgBuf::default();
-            let mut have_best = false;
-            let mut rem = live_mask;
-            'coset: while rem != 0 {
-                let c = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                let mut part = std::mem::take(&mut scratch.part);
-                part.reset(fg);
-                let mut active = RefineResult::One(part);
-                let mut pinned = false;
-                let mut cmp_so_far = Ordering::Equal;
-                for (si, step) in semi.prune_steps.iter().enumerate() {
-                    let dst_r = step.dst_off..step.dst_off + step.words;
-                    let raw: &[u64] = if c == 0 {
-                        &words[dst_r.clone()]
-                    } else if si == 0 && cached_step0 == Some(c) {
-                        &coset_buf[dst_r.clone()]
-                    } else {
-                        let (src_off, ref cplan) = step.cosets[c - 1];
-                        if cplan.is_identity() {
-                            &words[src_off..src_off + step.words]
-                        } else {
-                            // SAFETY: valid words from the matching encoder/program.
-                            unsafe { cplan.apply_unchecked(&words[src_off..src_off + step.words], &mut coset_buf[dst_r.clone()]) };
+            FACTOR_SCRATCH.with(|fs| {
+                let mut scratch = fs.borrow_mut();
+                let mut img = ImgBuf::default();
+                let mut have_best = false;
+                let mut rem = live_mask;
+                'coset: while rem != 0 {
+                    let c = rem.trailing_zeros() as usize;
+                    rem &= rem - 1;
+                    let mut part = std::mem::take(&mut scratch.part);
+                    part.reset(fg);
+                    let mut active = RefineResult::One(part);
+                    let mut pinned = false;
+                    let mut cmp_so_far = Ordering::Equal;
+                    for (si, step) in semi.prune_steps.iter().enumerate() {
+                        let dst_r = step.dst_off..step.dst_off + step.words;
+                        let raw: &[u64] = if c == 0 {
+                            &words[dst_r.clone()]
+                        } else if si == 0 && cached_step0 == Some(c) {
                             &coset_buf[dst_r.clone()]
-                        }
-                    };
-                    let (plan, node) = step_plan_node(fsym, layout, step);
-                    if !have_best {
-                        if step.factor_is_id {
-                            best[dst_r].copy_from_slice(raw);
                         } else {
+                            let (src_off, ref cplan) = step.cosets[c - 1];
+                            if cplan.is_identity() {
+                                &words[src_off..src_off + step.words]
+                            } else {
+                                // SAFETY: valid words from the matching encoder/program.
+                                unsafe { cplan.apply_unchecked(&words[src_off..src_off + step.words], &mut coset_buf[dst_r.clone()]) };
+                                &coset_buf[dst_r.clone()]
+                            }
+                        };
+                        let (plan, node) = step_plan_node(fsym, layout, step);
+                        if !have_best {
+                            if step.factor_is_id {
+                                best[dst_r].copy_from_slice(raw);
+                            } else {
+                                active = step_factor_slice(
+                                    fsym,
+                                    plan,
+                                    node,
+                                    step.wide_bitset,
+                                    raw,
+                                    active,
+                                    &mut pinned,
+                                    &mut img,
+                                    &mut scratch,
+                                    &mut best[dst_r],
+                                );
+                            }
+                            continue;
+                        }
+                        if step.factor_is_id {
+                            cand[dst_r.clone()].copy_from_slice(raw);
+                        } else {
+                            if cmp_so_far == Ordering::Equal && !step.wide_bitset {
+                                if let FactorPlan::Fcn {
+                                    dom: DomMap::DirectFactor { len, .. }, slot: SlotLayout::Words(rw), range, ..
+                                } = plan
+                                {
+                                    if coset_fcn_cannot_beat_best(range, *len, *rw, raw, &best[dst_r.clone()]) {
+                                        return_active(active, &mut scratch);
+                                        continue 'coset;
+                                    }
+                                }
+                            }
                             active = step_factor_slice(
                                 fsym,
                                 plan,
@@ -645,62 +687,36 @@ fn orbit_fp_semi_pruned(semi: &SemiFactorSymmetry, layout: &Layout, words: &[u64
                                 &mut pinned,
                                 &mut img,
                                 &mut scratch,
-                                &mut best[dst_r],
+                                &mut cand[dst_r.clone()],
                             );
                         }
-                        continue;
-                    }
-                    if step.factor_is_id {
-                        cand[dst_r.clone()].copy_from_slice(raw);
-                    } else {
-                        if cmp_so_far == Ordering::Equal && !step.wide_bitset {
-                            if let FactorPlan::Fcn { dom: DomMap::DirectFactor { len, .. }, slot: SlotLayout::Words(rw), range, .. } = plan
-                            {
-                                if coset_fcn_cannot_beat_best(range, *len, *rw, raw, &best[dst_r.clone()]) {
+                        if cmp_so_far == Ordering::Equal {
+                            match cmp_words_mode(WordOrder::Orbit, plan, node, step.wide_bitset, &cand[dst_r.clone()], &best[dst_r]) {
+                                Ordering::Greater => {
                                     return_active(active, &mut scratch);
                                     continue 'coset;
                                 }
+                                Ordering::Less => cmp_so_far = Ordering::Less,
+                                Ordering::Equal => {}
                             }
                         }
-                        active = step_factor_slice(
-                            fsym,
-                            plan,
-                            node,
-                            step.wide_bitset,
-                            raw,
-                            active,
-                            &mut pinned,
-                            &mut img,
-                            &mut scratch,
-                            &mut cand[dst_r.clone()],
-                        );
                     }
-                    if cmp_so_far == Ordering::Equal {
-                        match cmp_words_mode(WordOrder::Orbit, plan, node, step.wide_bitset, &cand[dst_r.clone()], &best[dst_r]) {
-                            Ordering::Greater => {
-                                return_active(active, &mut scratch);
-                                continue 'coset;
-                            }
-                            Ordering::Less => cmp_so_far = Ordering::Less,
-                            Ordering::Equal => {}
+                    return_active(active, &mut scratch);
+                    if !have_best {
+                        have_best = true;
+                    } else if cmp_so_far == Ordering::Less {
+                        for &i in semi.inv_vars.iter() {
+                            let FieldLoc::Words(o) = layout.var_loc(i) else { unreachable!() };
+                            let w = layout.node(i).words();
+                            cand[o..o + w].copy_from_slice(&best[o..o + w]);
                         }
+                        std::mem::swap(best, cand);
                     }
                 }
-                return_active(active, &mut scratch);
-                if !have_best {
-                    have_best = true;
-                } else if cmp_so_far == Ordering::Less {
-                    for &i in semi.inv_vars.iter() {
-                        let FieldLoc::Words(o) = layout.var_loc(i) else { unreachable!() };
-                        let w = layout.node(i).words();
-                        cand[o..o + w].copy_from_slice(&best[o..o + w]);
-                    }
-                    std::mem::swap(best, cand);
-                }
-            }
-        });
+            });
 
-        fp_words(best)
+            fp_words(best)
+        })
     })
 }
 

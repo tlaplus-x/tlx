@@ -358,9 +358,27 @@ pub(super) fn symmetry_order(layout: &Layout) -> Vec<usize> {
 thread_local! {
     /// Scratch buffers of explicit `orbit_fp`: the least encoding so far and the
     /// permuted one.
-    static ORBIT_BUF: RefCell<(Vec<u64>, Vec<u64>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    static ORBIT_BUF: RefCell<super::TlsScratch<(Vec<u64>, Vec<u64>)>> =
+        const { RefCell::new(super::TlsScratch::new((Vec::new(), Vec::new()))) };
     /// Scratch buffers of factorized word-level canonicalization.
     static FACTOR_SCRATCH: RefCell<FactorScratch> = RefCell::new(FactorScratch::default());
+}
+
+#[cfg(test)]
+pub(super) use self::semi::{semi_buf_retained_bytes, with_semi_buf_for_test};
+
+#[cfg(test)]
+pub(super) fn with_orbit_buf_for_test<R>(f: impl FnOnce(&mut (Vec<u64>, Vec<u64>)) -> R) -> (R, usize) {
+    ORBIT_BUF.with(|b| {
+        let mut s = b.borrow_mut();
+        let r = s.with_mut(f);
+        (r, s.retained_bytes())
+    })
+}
+
+#[cfg(test)]
+pub(super) fn orbit_buf_retained_bytes() -> usize {
+    ORBIT_BUF.with(|b| b.borrow().retained_bytes())
 }
 
 /// Permute one packed word group `(word, fields)` of `words` into zeroed `dst`.
@@ -712,109 +730,109 @@ pub(super) fn orbit_fp_explicit(
     ref_digests: Option<&RefDigests<'_>>,
 ) -> Result<u64, ModelError> {
     ORBIT_BUF.with(|b| {
-        let mut b = b.borrow_mut();
-        let (best, buf) = &mut *b;
-        let mut base = Vec::new();
-        let sem = sem.filter(|s| s.state_needs_canonical(layout));
-        let start: &[u64] = match sem {
-            Some(s) => {
-                s.semantic_state(layout, words, &mut base);
-                &base
-            }
-            None => words,
-        };
-        buf.clear();
-        buf.resize(words.len(), 0);
-        best.clear();
-        'perm: for (pi, plans) in group.iter().enumerate() {
-            let cur: &[u64] = if best.is_empty() { start } else { best };
-            let mut less = false;
-            for &i in order {
-                match layout.var_loc(i) {
-                    FieldLoc::Words(lo) => {
-                        let hi = lo + layout.node(i).words();
-                        let ref_digest = ref_digests.filter(|_| sem.is_some_and(|s| s.ref_vars[i]));
-                        let nested_ref_digest = ref_digests.is_some() && sem.is_some_and(|s| !s.var_refs[i].is_empty());
-                        match (ref_digest, nested_ref_digest) {
-                            (Some(rd), _) => {
-                                debug_assert_eq!(hi, lo + 1, "a value store slot is one handle");
-                                buf[lo] = rd.digest(i, pi)?;
-                            }
-                            (None, true) => {
-                                // Pressure path for composite variables containing nested
-                                // `Shape::Ref` fields (`Record`/`Tuple`/`Fcn`): write each
-                                // permuted handle's semantic digest directly without calling
-                                // `Store::freeze` so store pressure never mixes a permuted
-                                // inline sibling with an unpermuted `Ref` handle.
-                                // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                                unsafe { plans[i].apply_ref_digested_unchecked(&words[lo..hi], &mut buf[lo..hi]) };
-                                if plans[i].is_identity() {
+        b.borrow_mut().with_mut(|(best, buf)| {
+            let mut base = Vec::new();
+            let sem = sem.filter(|s| s.state_needs_canonical(layout));
+            let start: &[u64] = match sem {
+                Some(s) => {
+                    s.semantic_state(layout, words, &mut base);
+                    &base
+                }
+                None => words,
+            };
+            buf.clear();
+            buf.resize(words.len(), 0);
+            best.clear();
+            'perm: for (pi, plans) in group.iter().enumerate() {
+                let cur: &[u64] = if best.is_empty() { start } else { best };
+                let mut less = false;
+                for &i in order {
+                    match layout.var_loc(i) {
+                        FieldLoc::Words(lo) => {
+                            let hi = lo + layout.node(i).words();
+                            let ref_digest = ref_digests.filter(|_| sem.is_some_and(|s| s.ref_vars[i]));
+                            let nested_ref_digest = ref_digests.is_some() && sem.is_some_and(|s| !s.var_refs[i].is_empty());
+                            match (ref_digest, nested_ref_digest) {
+                                (Some(rd), _) => {
+                                    debug_assert_eq!(hi, lo + 1, "a value store slot is one handle");
+                                    buf[lo] = rd.digest(i, pi)?;
+                                }
+                                (None, true) => {
+                                    // Pressure path for composite variables containing nested
+                                    // `Shape::Ref` fields (`Record`/`Tuple`/`Fcn`): write each
+                                    // permuted handle's semantic digest directly without calling
+                                    // `Store::freeze` so store pressure never mixes a permuted
+                                    // inline sibling with an unpermuted `Ref` handle.
+                                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                                    unsafe { plans[i].apply_ref_digested_unchecked(&words[lo..hi], &mut buf[lo..hi]) };
+                                    if plans[i].is_identity() {
+                                        if let Some(s) = sem {
+                                            if let Some(store) = &s.store {
+                                                let pin = store.pin();
+                                                for &off in &s.state[s.var_refs[i].clone()] {
+                                                    buf[off] = pin.digest(buf[off]);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                (None, false) => {
+                                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                                    unsafe { plans[i].apply_unchecked(&words[lo..hi], &mut buf[lo..hi]) };
                                     if let Some(s) = sem {
                                         if let Some(store) = &s.store {
-                                            let pin = store.pin();
-                                            for &off in &s.state[s.var_refs[i].clone()] {
-                                                buf[off] = pin.digest(buf[off]);
+                                            let refs = &s.state[s.var_refs[i].clone()];
+                                            if !refs.is_empty() {
+                                                let pin = store.pin();
+                                                for &off in refs {
+                                                    buf[off] = pin.digest(buf[off]);
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
-                            (None, false) => {
-                                // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                                unsafe { plans[i].apply_unchecked(&words[lo..hi], &mut buf[lo..hi]) };
-                                if let Some(s) = sem {
-                                    if let Some(store) = &s.store {
-                                        let refs = &s.state[s.var_refs[i].clone()];
-                                        if !refs.is_empty() {
-                                            let pin = store.pin();
-                                            for &off in refs {
-                                                buf[off] = pin.digest(buf[off]);
-                                            }
-                                        }
-                                    }
+                            if sem.is_some() && layout.node(i).has_dynamic_witness() {
+                                layout.node(i).canonicalize_words(&mut buf[lo..hi]);
+                            }
+                            if !less {
+                                match buf[lo..hi].cmp(&cur[lo..hi]) {
+                                    Ordering::Greater => continue 'perm,
+                                    Ordering::Less => less = true,
+                                    Ordering::Equal => {}
                                 }
                             }
                         }
-                        if sem.is_some() && layout.node(i).has_dynamic_witness() {
-                            layout.node(i).canonicalize_words(&mut buf[lo..hi]);
-                        }
-                        if !less {
-                            match buf[lo..hi].cmp(&cur[lo..hi]) {
-                                Ordering::Greater => continue 'perm,
-                                Ordering::Less => less = true,
-                                Ordering::Equal => {}
-                            }
-                        }
-                    }
-                    FieldLoc::Bits(pos) => {
-                        let raw = pos.extract(words);
-                        let out_w = if plans[i].is_identity() {
-                            raw
-                        } else {
-                            let mut tmp = [0u64];
-                            // SAFETY: packed variables are witness-free <= 63-bit scalars, bitsets, or fixed-width composites (never `Dyn` or `Ref`).
-                            unsafe { plans[i].apply_unchecked(&[raw], &mut tmp) };
-                            tmp[0]
-                        };
-                        pos.insert(buf, out_w);
-                        if !less {
-                            match out_w.cmp(&pos.extract(cur)) {
-                                Ordering::Greater => continue 'perm,
-                                Ordering::Less => less = true,
-                                Ordering::Equal => {}
+                        FieldLoc::Bits(pos) => {
+                            let raw = pos.extract(words);
+                            let out_w = if plans[i].is_identity() {
+                                raw
+                            } else {
+                                let mut tmp = [0u64];
+                                // SAFETY: packed variables are witness-free <= 63-bit scalars, bitsets, or fixed-width composites (never `Dyn` or `Ref`).
+                                unsafe { plans[i].apply_unchecked(&[raw], &mut tmp) };
+                                tmp[0]
+                            };
+                            pos.insert(buf, out_w);
+                            if !less {
+                                match out_w.cmp(&pos.extract(cur)) {
+                                    Ordering::Greater => continue 'perm,
+                                    Ordering::Less => less = true,
+                                    Ordering::Equal => {}
+                                }
                             }
                         }
                     }
                 }
-            }
-            if less {
-                if best.is_empty() {
-                    best.resize(words.len(), 0);
+                if less {
+                    if best.is_empty() {
+                        best.resize(words.len(), 0);
+                    }
+                    std::mem::swap(best, buf);
                 }
-                std::mem::swap(best, buf);
             }
-        }
-        Ok(fp_words(if best.is_empty() { start } else { best }))
+            Ok(fp_words(if best.is_empty() { start } else { best }))
+        })
     })
 }
 

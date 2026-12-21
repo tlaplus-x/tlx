@@ -23,11 +23,26 @@ const DYN_ORBIT_CACHE_SLOTS: usize = 1024;
 thread_local! {
     /// Scratch buffers of `sym_view_fp`: the best permuted encoding so far,
     /// the candidate permutation's encoding, and the winning factorized image.
-    static PERM_BUF: RefCell<(Vec<u64>, Vec<u64>, Vec<u16>)> = const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
+    static PERM_BUF: RefCell<super::TlsScratch<(Vec<u64>, Vec<u64>, Vec<u16>)>> =
+        const { RefCell::new(super::TlsScratch::new((Vec::new(), Vec::new(), Vec::new()))) };
     /// Direct-mapped `(group_id, dyn_handle) -> orbit_cmp_safe` cache (Dyn
     /// handles are process-global and immutable; `group_id != 0`, CODE-11).
     static DYN_ORBIT_CACHE: RefCell<[(u64, u64, bool); DYN_ORBIT_CACHE_SLOTS]> =
         const { RefCell::new([(0, 0, false); DYN_ORBIT_CACHE_SLOTS]) };
+}
+
+#[cfg(test)]
+pub(super) fn with_perm_buf_for_test<R>(f: impl FnOnce(&mut (Vec<u64>, Vec<u64>, Vec<u16>)) -> R) -> (R, usize) {
+    PERM_BUF.with(|b| {
+        let mut s = b.borrow_mut();
+        let r = s.with_mut(f);
+        (r, s.retained_bytes())
+    })
+}
+
+#[cfg(test)]
+pub(super) fn perm_buf_retained_bytes() -> usize {
+    PERM_BUF.with(|b| b.borrow().retained_bytes())
 }
 
 /// Cached orbit-comparison safety for a trusted published `Dyn` handle of state
@@ -342,47 +357,47 @@ impl EncModel {
         }
         let mut store_full = false;
         let word_res = PERM_BUF.with(|b| {
-            let mut b = b.borrow_mut();
-            let (best_buf, _, img_buf) = &mut *b;
-            let non_id = choose_least_factor_img(fsym, order, &self.layout, words, img_buf)?;
-            if !non_id {
+            b.borrow_mut().with_mut(|(best_buf, _, img_buf)| {
+                let non_id = choose_least_factor_img(fsym, order, &self.layout, words, img_buf)?;
+                if !non_id {
+                    if self.paranoid {
+                        self.check_sym_view_least_state(words, false, best_buf);
+                    }
+                    return Some(self.view_fp(v, words, level));
+                }
+                if !self.paranoid {
+                    if let View::Projected(p) = v {
+                        return match self.projected_view_permuted_factor_fp(fsym, p, img_buf, words) {
+                            Some(fp) => Some(Ok(fp)),
+                            None => {
+                                store_full = true;
+                                None
+                            }
+                        };
+                    }
+                }
+                apply_factor_img(fsym, &self.layout, img_buf, words, best_buf);
+                if has_store && tlx_layout::store::take_full_hit() {
+                    store_full = true;
+                    return None;
+                }
                 if self.paranoid {
-                    self.check_sym_view_least_state(words, false, best_buf);
+                    self.check_sym_view_least_state(words, true, best_buf);
                 }
-                return Some(self.view_fp(v, words, level));
-            }
-            if !self.paranoid {
-                if let View::Projected(p) = v {
-                    return match self.projected_view_permuted_factor_fp(fsym, p, img_buf, words) {
-                        Some(fp) => Some(Ok(fp)),
-                        None => {
-                            store_full = true;
-                            None
-                        }
-                    };
-                }
-            }
-            apply_factor_img(fsym, &self.layout, img_buf, words, best_buf);
-            if has_store && tlx_layout::store::take_full_hit() {
-                store_full = true;
-                return None;
-            }
-            if self.paranoid {
-                self.check_sym_view_least_state(words, true, best_buf);
-            }
-            let fp = self.view_fp(v, best_buf, level);
-            if self.paranoid {
-                if let (Ok(want), View::Projected(p)) = (&fp, v) {
-                    if let Some(got) = self.projected_view_permuted_factor_fp(fsym, p, img_buf, words) {
-                        if got != *want {
-                            mismatch(format_args!(
-                                "VIEW+SYMMETRY projected_view_permuted_factor_fp mismatch: direct {got:#018x} != full {want:#018x}"
-                            ));
+                let fp = self.view_fp(v, best_buf, level);
+                if self.paranoid {
+                    if let (Ok(want), View::Projected(p)) = (&fp, v) {
+                        if let Some(got) = self.projected_view_permuted_factor_fp(fsym, p, img_buf, words) {
+                            if got != *want {
+                                mismatch(format_args!(
+                                    "VIEW+SYMMETRY projected_view_permuted_factor_fp mismatch: direct {got:#018x} != full {want:#018x}"
+                                ));
+                            }
                         }
                     }
                 }
-            }
-            Some(fp)
+                Some(fp)
+            })
         });
         if store_full {
             return self.sym_view_fp_values(v, words, level);
@@ -410,13 +425,13 @@ impl EncModel {
             }
         }
         PERM_BUF.with(|b| {
-            let mut b = b.borrow_mut();
-            let buf = &mut b.0;
-            apply_factor_img(fsym, &self.layout, &img, words, buf);
-            if has_store && tlx_layout::store::take_full_hit() {
-                return self.sym_view_fp_values(v, words, level);
-            }
-            self.view_fp(v, buf, level)
+            b.borrow_mut().with_mut(|(buf, _, _)| {
+                apply_factor_img(fsym, &self.layout, &img, words, buf);
+                if has_store && tlx_layout::store::take_full_hit() {
+                    return self.sym_view_fp_values(v, words, level);
+                }
+                self.view_fp(v, buf, level)
+            })
         })
     }
 
@@ -442,13 +457,13 @@ impl EncModel {
             }
         }
         let word_res = PERM_BUF.with(|b| {
-            let mut b = b.borrow_mut();
-            let (best_buf, _, _) = &mut *b;
-            let non_id = choose_least_semi_factor_words(semi, order, &self.layout, words, best_buf)?;
-            if self.paranoid {
-                self.check_sym_view_least_state(words, non_id, best_buf);
-            }
-            Some(self.view_fp(v, if non_id { best_buf } else { words }, level))
+            b.borrow_mut().with_mut(|(best_buf, _, _)| {
+                let non_id = choose_least_semi_factor_words(semi, order, &self.layout, words, best_buf)?;
+                if self.paranoid {
+                    self.check_sym_view_least_state(words, non_id, best_buf);
+                }
+                Some(self.view_fp(v, if non_id { best_buf } else { words }, level))
+            })
         });
         if let Some(fp) = word_res {
             return fp;
@@ -464,27 +479,27 @@ impl EncModel {
             return self.view_fp(v, words, level);
         };
         PERM_BUF.with(|b| {
-            let mut b = b.borrow_mut();
-            let (buf, tmp, _) = &mut *b;
-            let after_h: &[u64] = match coset_opt {
-                Some(ci) => {
-                    tmp.resize(words.len(), 0);
-                    apply_coset_words(&self.layout, &semi.cosets[ci], false, words, tmp);
-                    tmp.as_slice()
+            b.borrow_mut().with_mut(|(buf, tmp, _)| {
+                let after_h: &[u64] = match coset_opt {
+                    Some(ci) => {
+                        tmp.resize(words.len(), 0);
+                        apply_coset_words(&self.layout, &semi.cosets[ci], false, words, tmp);
+                        tmp.as_slice()
+                    }
+                    None => words,
+                };
+                let winning: &[u64] = match f_img_opt.as_deref() {
+                    Some(img) => {
+                        apply_factor_img(&semi.factor, &self.layout, img, after_h, buf);
+                        buf.as_slice()
+                    }
+                    None => after_h,
+                };
+                if has_store && tlx_layout::store::take_full_hit() {
+                    return self.sym_view_fp_values(v, words, level);
                 }
-                None => words,
-            };
-            let winning: &[u64] = match f_img_opt.as_deref() {
-                Some(img) => {
-                    apply_factor_img(&semi.factor, &self.layout, img, after_h, buf);
-                    buf.as_slice()
-                }
-                None => after_h,
-            };
-            if has_store && tlx_layout::store::take_full_hit() {
-                return self.sym_view_fp_values(v, words, level);
-            }
-            self.view_fp(v, winning, level)
+                self.view_fp(v, winning, level)
+            })
         })
     }
 
@@ -512,52 +527,52 @@ impl EncModel {
         let direct_projected = !self.paranoid && matches!(v, View::Projected(_));
         let mut store_full = false;
         let word_res = PERM_BUF.with(|b| {
-            let mut b = b.borrow_mut();
-            let (best_buf, cand_buf, _) = &mut *b;
-            let least = self.least_perm_words(plans, order, words, !direct_projected, best_buf, cand_buf)?;
-            if direct_projected {
-                return match least {
-                    None => Some(self.view_fp(v, words, level)),
-                    Some(bp) => match v {
-                        View::Projected(p) => match self.projected_view_permuted_explicit_fp(plans, p, bp, words) {
-                            Ok(Some(fp)) => Some(Ok(fp)),
-                            Ok(None) => {
-                                store_full = true;
-                                None
-                            }
-                            Err(e) => Some(Err(e)),
+            b.borrow_mut().with_mut(|(best_buf, cand_buf, _)| {
+                let least = self.least_perm_words(plans, order, words, !direct_projected, best_buf, cand_buf)?;
+                if direct_projected {
+                    return match least {
+                        None => Some(self.view_fp(v, words, level)),
+                        Some(bp) => match v {
+                            View::Projected(p) => match self.projected_view_permuted_explicit_fp(plans, p, bp, words) {
+                                Ok(Some(fp)) => Some(Ok(fp)),
+                                Ok(None) => {
+                                    store_full = true;
+                                    None
+                                }
+                                Err(e) => Some(Err(e)),
+                            },
+                            View::Compiled(_) => unreachable!(),
                         },
-                        View::Compiled(_) => unreachable!(),
-                    },
+                    };
+                }
+                // Completing the chosen representative permutes its remaining
+                // variables, which may intern value-store images. A full store
+                // keeps the old handle in the encoding, so retry after reclamation
+                // instead of fingerprinting a partially permuted state.
+                if has_store && tlx_layout::store::take_full_hit() {
+                    store_full = true;
+                    return None;
+                }
+                if self.paranoid {
+                    self.check_sym_view_least(group, words, least, best_buf);
+                }
+                let fp = match least {
+                    None => self.view_fp(v, words, level),
+                    Some(_) => self.view_fp(v, best_buf, level),
                 };
-            }
-            // Completing the chosen representative permutes its remaining
-            // variables, which may intern value-store images. A full store
-            // keeps the old handle in the encoding, so retry after reclamation
-            // instead of fingerprinting a partially permuted state.
-            if has_store && tlx_layout::store::take_full_hit() {
-                store_full = true;
-                return None;
-            }
-            if self.paranoid {
-                self.check_sym_view_least(group, words, least, best_buf);
-            }
-            let fp = match least {
-                None => self.view_fp(v, words, level),
-                Some(_) => self.view_fp(v, best_buf, level),
-            };
-            if self.paranoid {
-                if let (Ok(want), Some(bp), View::Projected(p)) = (&fp, least, v) {
-                    if let Ok(Some(got)) = self.projected_view_permuted_explicit_fp(plans, p, bp, words) {
-                        if got != *want {
-                            mismatch(format_args!(
-                                "VIEW+SYMMETRY projected_view_permuted_explicit_fp mismatch: direct {got:#018x} != full {want:#018x}"
-                            ));
+                if self.paranoid {
+                    if let (Ok(want), Some(bp), View::Projected(p)) = (&fp, least, v) {
+                        if let Ok(Some(got)) = self.projected_view_permuted_explicit_fp(plans, p, bp, words) {
+                            if got != *want {
+                                mismatch(format_args!(
+                                    "VIEW+SYMMETRY projected_view_permuted_explicit_fp mismatch: direct {got:#018x} != full {want:#018x}"
+                                ));
+                            }
                         }
                     }
                 }
-            }
-            Some(fp)
+                Some(fp)
+            })
         });
         if store_full {
             // The failed insertion requested a collection; subsequent
@@ -587,17 +602,17 @@ impl EncModel {
             }
         }
         PERM_BUF.with(|b| {
-            let mut b = b.borrow_mut();
-            let buf = &mut b.0;
-            buf.resize(words.len(), 0);
-            for (i, plan) in group[p].iter().enumerate() {
-                // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                unsafe { self.apply_var_perm(plan, i, words, buf) };
-            }
-            if has_store && tlx_layout::store::take_full_hit() {
-                return self.sym_view_fp_values(v, words, level);
-            }
-            self.view_fp(v, buf, level)
+            b.borrow_mut().with_mut(|(buf, _, _)| {
+                buf.resize(words.len(), 0);
+                for (i, plan) in group[p].iter().enumerate() {
+                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                    unsafe { self.apply_var_perm(plan, i, words, buf) };
+                }
+                if has_store && tlx_layout::store::take_full_hit() {
+                    return self.sym_view_fp_values(v, words, level);
+                }
+                self.view_fp(v, buf, level)
+            })
         })
     }
 

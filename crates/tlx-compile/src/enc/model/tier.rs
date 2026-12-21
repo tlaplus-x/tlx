@@ -290,15 +290,12 @@ impl EncModel {
         let gc_gen = self.store_gc_gen();
         MIXED.with(|m| match m.try_borrow_mut() {
             Ok(mut m) => {
-                let (id, gen, cx) = &mut *m;
                 // The decoded-state cache holds states of this model's layout
-                // (and pre-GC handles become stale after a value-store sweep).
-                if *id != self.id || *gen != gc_gen {
-                    *id = self.id;
-                    *gen = gc_gen;
-                    cx.cache.clear();
-                }
-                let r = f(Mixed { cx: &mut *cx, regions: &regions, level });
+                // (and pre-GC handles become stale after a value-store sweep;
+                // Stage 1 cache_mem pressure resets the MixedCx arena & cache).
+                m.prepare(self.id, gc_gen);
+                m.note_used();
+                let r = f(Mixed { cx: &mut m.cx, regions: &regions, level });
                 if stats::on() {
                     let (evals, errors) = table.drain_counts();
                     if let Some((kind, i)) = func {

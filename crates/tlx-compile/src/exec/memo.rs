@@ -865,25 +865,7 @@ mod tests {
         assert_ne!(e1[..3], e2[..3]);
     }
 
-    static PRESSURE_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    struct PressureGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
-
-    impl PressureGuard {
-        fn lock() -> Self {
-            let g = PRESSURE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            cache_mem::reset_pressure();
-            let _ = cache_mem::shrink();
-            cache_mem::reset_pressure();
-            Self(g)
-        }
-    }
-
-    impl Drop for PressureGuard {
-        fn drop(&mut self) {
-            cache_mem::reset_pressure();
-        }
-    }
+    use super::super::PressureGuard;
 
     #[test]
     fn eviction_replaces_and_scope_clears() {
