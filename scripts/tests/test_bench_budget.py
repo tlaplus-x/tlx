@@ -2,7 +2,7 @@
 
 from benchmarking import baselines as bench_baselines
 from benchmarking import models as bench_models, machine as bench_machine
-from benchmarking import bench_records, runner, tlcbase
+from benchmarking import legacy, runner, tlcbase
 from benchmarking.commands import ab as ab_pass, run as run_pass, scale as scale_pass
 from benchmarking.report import compare_runs, counts_check, scale_counts
 import argparse
@@ -23,12 +23,11 @@ from benchmarking import bench_budget as budget
 from benchmarking import bench_disk
 from benchmarking import bench_liveness
 from benchmarking import bench_profile
-from benchmarking import bench_records
 from benchmarking import suite_run
 from benchmarking import bench_smoke
 from benchmarking import bench_ttfr
 from types import SimpleNamespace
-from cloud import cloud_common
+from cloud import config as cloud_config, staging as cloud_staging
 import cloud_verify
 import tlc
 
@@ -297,7 +296,7 @@ class BenchBudget(unittest.TestCase):
              patch.object(cloud_verify, 'make_provider') as provider, \
              patch.object(cloud_verify, 'release_preflight', return_value=(True, 'prelaunch build ok')), \
              patch.object(bench_smoke, 'preflight', side_effect=subprocess.TimeoutExpired('smoke', 60)), \
-             patch.object(cloud_verify, 'log'), self.assertRaises(cloud_common.CloudStop) as raised:
+             patch.object(cloud_verify, 'log'), self.assertRaises(cloud_config.CloudStop) as raised:
             cloud_verify.run(args)
         self.assertEqual(raised.exception.code, 23)
         self.assertIn('prelaunch bench smoke refused', str(raised.exception))
@@ -488,7 +487,7 @@ class BenchBudget(unittest.TestCase):
                  patch.object(bench_liveness, 'measure', side_effect=measure), \
                  patch.object(bench_liveness, 'parse', return_value={'result': 'liveness failure', 'distinct': 4}), \
                  patch.object(bench_liveness.subprocess, 'check_output', return_value='rev-after'), \
-                 patch.object(bench_records, 'ingest'), contextlib.redirect_stdout(io.StringIO()):
+                 patch.object(legacy, 'ingest'), contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(SystemExit) as raised:
                     bench_liveness.run(args)
         self.assertIn('pass(es) skipped at the deadline', str(raised.exception))
@@ -615,7 +614,7 @@ class BenchBudget(unittest.TestCase):
         self.assertFalse(bench_ttfr.same(bench_ttfr.short({**reduced, 'compatibility': True}), ref, {}))
 
     def test_cloud_passes_share_one_absolute_deadline(self):
-        script = cloud_common.bench_script('/home/test', 'clang', 'fake', [],
+        script = cloud_staging.bench_script('/home/test', 'clang', 'fake', [],
                                           ['run --models A', 'disk --models B'], deadline_at=900)
         self.assertEqual(script.count('--deadline-at 900'), 2)
         self.assertIn('python3 -u', script)

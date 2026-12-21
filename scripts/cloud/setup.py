@@ -21,7 +21,8 @@ import shlex
 import time
 from typing import Any, Callable
 
-from cloud.config import ROOT, log, warning
+from tlxlib import ROOT
+from cloud.config import log, warning
 
 
 def env_proxy():

@@ -13,7 +13,7 @@ import tarfile
 import tempfile
 import tomllib
 
-from benchmarking import bench_records, suite as suite_schema
+from benchmarking import performance_doc, records as store_records, suite as suite_schema
 ROOT = Path(__file__).resolve().parents[2]
 INPUTS = ('bench/README.md', 'bench/suite.json', 'bench/report-policy.json',
           'bench/repr-models.toml', 'bench/repr-configs/', 'bench/stress/', 'bench/scaling/')
@@ -68,15 +68,15 @@ def verify_report(root):
     if issues:
         raise ValueError('; '.join(issues))
     policy = json.loads((root / 'bench/report-policy.json').read_text())
-    records = bench_records.load_records(root)
+    records = store_records.load_records(root)
     if not records:
         raise ValueError('snapshot has no measurement records')
-    rendered = bench_records.render(records, suite, stale_after=policy['stale_after_revisions'],
+    rendered = performance_doc.render(records, suite, stale_after=policy['stale_after_revisions'],
                                     ages=policy['ages'], baseline_inputs=policy.get('baseline_inputs'),
                                     report_note=policy.get('report_note'))
     if rendered != (root / REPORT).read_text():
         raise ValueError('snapshot measurements and policy do not reproduce docs/performance.md')
-    chart = bench_records.render_chart(records)
+    chart = performance_doc.render_chart(records)
     chart_path = root / CHART
     if chart is not None:
         if not chart_path.exists() or chart_path.read_text() != chart:

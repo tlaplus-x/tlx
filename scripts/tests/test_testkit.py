@@ -15,7 +15,7 @@ class FakeClockTests(testkit.GuardedTestCase):
         self.assertEqual(clock.sleeps, [5])
 
     def test_with_fake_time_injects_the_clock_into_a_real_backoff_loop(self):
-        from cloud import cloud_common
+        from cloud import transport as cloud_transport
 
         calls = []
 
@@ -28,8 +28,8 @@ class FakeClockTests(testkit.GuardedTestCase):
         # retry_network backs off 5 + 10 + 20 s in real time; the fake clock
         # runs it to completion without waiting (the incident this rule fixes).
         result, clock = testkit.with_fake_time(
-            cloud_common.retry_network, flaky, "unit", budget=600,
-            retry=cloud_common.is_network_error, clock=testkit.FakeClock())
+            cloud_transport.retry_network, flaky, "unit", budget=600,
+            retry=cloud_transport.is_network_error, clock=testkit.FakeClock())
         self.assertEqual(result, "done")
         self.assertEqual(clock.sleeps, [5, 10, 20])
 

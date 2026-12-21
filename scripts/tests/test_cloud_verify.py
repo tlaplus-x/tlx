@@ -9,15 +9,16 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from cloud import cloud_aliyun
 from cloud import cloud_aws
-from cloud import cloud_common
 from cloud import cloud_tencent
 from cloud import cloud_tencent_selfterm
 import cloud_verify
 import testkit
 from cloud import allowlist as cloud_allowlist, remote as cloud_remote, session as cloud_session, setup as cloud_setup
 from cloud import (preflight as cloud_preflight, staging as cloud_staging, transport as cloud_transport,
-                   admission as cloud_admission, ledger as cloud_ledger, config as cloud_config)
-from cloud.cloud_common import Offer, auto_release_time, cargo_config, deadman_user_data, latest_prices, rank_offers, rust_script
+                   admission as cloud_admission, config as cloud_config,
+                   receipt as cloud_receipt)
+from cloud.config import Offer, auto_release_time, deadman_user_data, latest_prices, rank_offers
+from cloud.staging import cargo_config, rust_script
 
 UTC = datetime.timezone.utc
 
@@ -31,14 +32,6 @@ _config_dir = None
 _env_patch = None
 
 
-def read_source(name):
-    """The text of a harness script, read with the file closed: asserting on the
-    source is how a pure test locks an ordering that a mock cannot observe, and
-    a leaked handle only shows up as a ResourceWarning in a full-suite run."""
-    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), name), encoding="utf-8") as f:
-        return f.read()
-
-
 def write_config(directory, cfg, name="cloud.json"):
     path = os.path.join(directory, name)
     with open(path, "w", encoding="utf-8") as f:
@@ -49,7 +42,7 @@ def write_config(directory, cfg, name="cloud.json"):
 def setUpModule():
     global _config_dir, _env_patch
     _config_dir = tempfile.TemporaryDirectory()
-    _env_patch = mock.patch.dict(os.environ, {cloud_common.CONFIG_ENV: write_config(_config_dir.name, FAKE_CONFIG)})
+    _env_patch = mock.patch.dict(os.environ, {cloud_config.CONFIG_ENV: write_config(_config_dir.name, FAKE_CONFIG)})
     _env_patch.start()
 
 
@@ -85,7 +78,7 @@ class CliTransport(unittest.TestCase):
                 self.assertNotIn("https_proxy", kw["env"])
                 prefixes = ("ALIYUN_", "ALICLOUD_", "ALIBABA_CLOUD_") if argv[0] == "aliyun" else ("TENCENTCLOUD_", "QCLOUD_")
                 self.assertFalse(any(k.startswith(prefixes) for k in kw["env"]))
-                self.assertEqual(kw["env"][cloud_common.CONFIG_ENV], os.environ[cloud_common.CONFIG_ENV])
+                self.assertEqual(kw["env"][cloud_config.CONFIG_ENV], os.environ[cloud_config.CONFIG_ENV])
 
     def test_real_cli_child_rejects_bad_json_without_cloud_access(self):
         # Exercise the actual subprocess boundary with a local executable only.
@@ -110,8 +103,8 @@ class CliTransport(unittest.TestCase):
     def test_missing_timeout_bad_json_empty_and_provider_errors(self):
         from cloud import transport
         for call, argv, error in self.calls():
-            for raised, expected in [(FileNotFoundError(), cloud_common.AccountError),
-                                     (transport.subprocess.TimeoutExpired(argv, 120), cloud_common.InfraError)]:
+            for raised, expected in [(FileNotFoundError(), cloud_config.AccountError),
+                                     (transport.subprocess.TimeoutExpired(argv, 120), cloud_config.InfraError)]:
                 with self.subTest(argv=argv, raised=raised), mock.patch.object(transport.subprocess, "run", side_effect=raised):
                     with self.assertRaises(expected):
                         call()
@@ -226,19 +219,19 @@ class CloudConfig(unittest.TestCase):
     def with_config(self, cfg):
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
-        return mock.patch.dict(os.environ, {cloud_common.CONFIG_ENV: write_config(d.name, cfg)})
+        return mock.patch.dict(os.environ, {cloud_config.CONFIG_ENV: write_config(d.name, cfg)})
 
     def refusal(self, make):
-        with self.assertRaises(cloud_common.CloudStop) as cm:
+        with self.assertRaises(cloud_config.CloudStop) as cm:
             make()
         return str(cm.exception)
 
     def test_loads_the_configured_identity(self):
-        self.assertEqual(cloud_common.cloud_identity("tencent"), FAKE_CONFIG["tencent"])
+        self.assertEqual(cloud_config.cloud_identity("tencent"), FAKE_CONFIG["tencent"])
         self.assertEqual(cloud_aws.AwsProvider().account, "123456789012")
 
     def test_missing_file_refuses_every_provider(self):
-        with mock.patch.dict(os.environ, {cloud_common.CONFIG_ENV: "/nonexistent/tlx-cloud.json"}):
+        with mock.patch.dict(os.environ, {cloud_config.CONFIG_ENV: "/nonexistent/tlx-cloud.json"}):
             for make in (cloud_aws.AwsProvider, cloud_aliyun.AliyunProvider, cloud_tencent.TencentProvider):
                 msg = self.refusal(make)
                 self.assertIn("no cloud config /nonexistent/tlx-cloud.json; refusing to run", msg)
@@ -316,15 +309,15 @@ class Prices(unittest.TestCase):
 class LaunchCleanup(unittest.TestCase):
     def test_other_live_launch_of_the_same_owner_is_not_a_leak(self):
         rows = [("region", "own-launch", "TERMINATING"), ("region", "concurrent-launch", "RUNNING")]
-        self.assertEqual(cloud_common.active_launch_leftovers(rows, {"own-launch"}), [])
+        self.assertEqual(cloud_transport.active_launch_leftovers(rows, {"own-launch"}), [])
 
     def test_current_launch_still_running_is_a_leak(self):
         row = ("region", "own-launch", "RUNNING")
-        self.assertEqual(cloud_common.active_launch_leftovers([row], {"own-launch"}), [row])
+        self.assertEqual(cloud_transport.active_launch_leftovers([row], {"own-launch"}), [row])
 
     def test_failed_attempts_are_checked_with_the_successful_launch(self):
         rows = [("region", "failed-attempt", "STOPPED"), ("region", "successful-launch", "TERMINATED")]
-        self.assertEqual(cloud_common.active_launch_leftovers(rows, {"failed-attempt", "successful-launch"}), rows[:1])
+        self.assertEqual(cloud_transport.active_launch_leftovers(rows, {"failed-attempt", "successful-launch"}), rows[:1])
 
 
 class Planning(unittest.TestCase):
@@ -425,7 +418,7 @@ class Planning(unittest.TestCase):
 
     def test_missing_profile_is_an_account_error(self):
         # FAKE_CONFIG's aliyun profile does not exist.
-        with self.assertRaises(cloud_common.AccountError):
+        with self.assertRaises(cloud_config.AccountError):
             cloud_aliyun.AliyunProvider().check_account()
 
 
@@ -621,7 +614,7 @@ class Tencent(unittest.TestCase):
         p.on_demand = True
         ranked = rank_offers(p.offers(["SA5.4XLARGE32"], "x86_64", ["ap-shanghai"]))
         self.assertEqual([(o.zone, o.market) for o in ranked], [("z5", "spot"), ("z8", "spot"), ("z5", "on-demand")])
-        with self.assertRaises(cloud_common.CloudStop):
+        with self.assertRaises(cloud_config.CloudStop):
             p.offers(["SA5.4XLARGE32"], "arm64", ["ap-shanghai"])
 
     def test_security_group_rules(self):
@@ -722,7 +715,7 @@ class Tencent(unittest.TestCase):
         # timeout (InfraError) or malformed success JSON must stop before the
         # launch call, and a risk-control refusal must keep its fatal stop.
         E = cloud_tencent.TencentError
-        for failure in (cloud_common.InfraError("tccli cam GetRole timed out", cloud_common.INFRA_FAIL),
+        for failure in (cloud_config.InfraError("tccli cam GetRole timed out", cloud_config.INFRA_FAIL),
                         json.JSONDecodeError("Expecting value", "", 0)):
             with self.subTest(failure=type(failure).__name__):
                 f = self.fake({"GetRole": failure, "RunInstances": {"InstanceIdSet": ["ins-1"]}})
@@ -731,7 +724,7 @@ class Tencent(unittest.TestCase):
                 self.assertEqual(f.apis(), ["GetRole"])
         f = self.fake({"GetRole": E("OperationDenied.RiskControl", "blocked", []),
                        "RunInstances": {"InstanceIdSet": ["ins-1"]}})
-        with self.assertRaisesRegex(cloud_common.InfraError, "risk control"):
+        with self.assertRaisesRegex(cloud_config.InfraError, "risk control"):
             self.provider().launch(self.machine(), ["1.2.3.4"], False, 30, "x86_64")
         self.assertEqual(f.apis(), ["GetRole"])
 
@@ -740,13 +733,13 @@ class Tencent(unittest.TestCase):
         p = self.provider()
         # Sold out: the next offer; risk control, missing permissions: stop, with the right message.
         self.fake({"RunInstances": E("ResourcesSoldOut.SpecifiedInstanceType", "sold out", [])})
-        with self.assertRaises(cloud_common.SkipOffer):
+        with self.assertRaises(cloud_config.SkipOffer):
             p.launch(self.machine(), ["1.2.3.4"], False, 30, "x86_64")
         self.fake({"RunInstances": E("OperationDenied.RiskControl", "x", [])})
-        with self.assertRaisesRegex(cloud_common.InfraError, "risk control"):
+        with self.assertRaisesRegex(cloud_config.InfraError, "risk control"):
             p.launch(self.machine(), ["1.2.3.4"], False, 30, "x86_64")
         self.fake({"RunInstances": E("AuthFailure.UnauthorizedOperation", "not authorized (cvm:RunInstances)", [])})
-        with self.assertRaisesRegex(cloud_common.InfraError, "CAM policy") as cm:
+        with self.assertRaisesRegex(cloud_config.InfraError, "CAM policy") as cm:
             p.launch(self.machine(), ["1.2.3.4"], False, 30, "x86_64")
         self.assertNotIn("blocked", str(cm.exception))
 
@@ -767,7 +760,7 @@ class Tencent(unittest.TestCase):
         p.check_deadman(m)
         # Not armed: an InfraError (the caller then terminates the instance).
         m.ssh = lambda script, check=True, capture=False: Proc(1, "no shutdown scheduled\n")
-        with self.assertRaisesRegex(cloud_common.InfraError, "not armed: no shutdown scheduled"):
+        with self.assertRaisesRegex(cloud_config.InfraError, "not armed: no shutdown scheduled"):
             p.check_deadman(m)
 
     def test_expired_and_reap(self):
@@ -802,7 +795,7 @@ class Tencent(unittest.TestCase):
 
     def test_wrong_identity_aborts(self):
         self.fake({"GetCallerIdentity": {"Arn": "qcs::cam:1:uin/2", "Type": "CAMUser"}})
-        with self.assertRaises(cloud_common.AccountError):
+        with self.assertRaises(cloud_config.AccountError):
             cloud_tencent.TencentProvider().check_account()
         self.fake({"GetCallerIdentity": {"Arn": FAKE_CONFIG["tencent"]["arn"], "Type": "CAMUser"}})
         self.assertIn("100000000002", cloud_tencent.TencentProvider().check_account())
@@ -917,10 +910,10 @@ class Scripts(unittest.TestCase):
         self.assertIn("https://sh.rustup.rs", rust_script("upstream", "1.93.0", "x86_64"))
         s = rust_script("upload", "1.93.0", "arm64", "/x/rust-1.93.0-aarch64-unknown-linux-gnu.tar.xz")
         self.assertIn("./rust-1.93.0-aarch64-unknown-linux-gnu/install.sh --prefix=$HOME/rust", s)
-        self.assertEqual(cloud_common.rust_tarball_url("1.93.0", "x86_64"),
+        self.assertEqual(cloud_staging.rust_tarball_url("1.93.0", "x86_64"),
                          "https://static.rust-lang.org/dist/rust-1.93.0-x86_64-unknown-linux-gnu.tar.xz")
-        with self.assertRaises(cloud_common.InfraError):
-            cloud_common.rust_tarball_url("stable", "arm64")
+        with self.assertRaises(cloud_config.InfraError):
+            cloud_staging.rust_tarball_url("stable", "arm64")
 
     def test_cargo_config(self):
         self.assertIsNone(cargo_config("upstream"))
@@ -930,11 +923,11 @@ class Scripts(unittest.TestCase):
 
 class Bench(unittest.TestCase):
     def test_bench_bin(self):
-        self.assertEqual(cloud_common.parse_bench_bin("nostats=HEAD:no-stats"), ("nostats", "HEAD", "no-stats"))
-        self.assertEqual(cloud_common.parse_bench_bin("base=bcd7ede"), ("base", "bcd7ede", ""))
+        self.assertEqual(cloud_receipt.parse_bench_bin("nostats=HEAD:no-stats"), ("nostats", "HEAD", "no-stats"))
+        self.assertEqual(cloud_receipt.parse_bench_bin("base=bcd7ede"), ("base", "bcd7ede", ""))
         for bad in ("base", "=HEAD", "a b=HEAD", "x="):
             with self.assertRaises(ValueError):
-                cloud_common.parse_bench_bin(bad)
+                cloud_receipt.parse_bench_bin(bad)
 
     def test_args(self):
         a = cloud_verify.parse_args(["--bench", "run --tlc", "--bench-bin", "b=HEAD~1", "--max-minutes", "150"])
@@ -943,7 +936,7 @@ class Bench(unittest.TestCase):
             cloud_verify.parse_args(["--bench-bin", "b=HEAD"])
 
     def test_script(self):
-        s = cloud_common.bench_script("/root", "clang", "aliyun ecs.c8y.4xlarge (z, spot 0.5 CNY/h)",
+        s = cloud_staging.bench_script("/root", "clang", "aliyun ecs.c8y.4xlarge (z, spot 0.5 CNY/h)",
                                       [("nostats", "a" * 40, "no-stats")], ["table --measure-tlc", "run --tlc"])
         self.assertIn("TLX_BENCH_MACHINE='aliyun ecs.c8y.4xlarge (z, spot 0.5 CNY/h)'", s)
         self.assertIn("rm -f corpus/out/bench-tlc.json", s)
@@ -970,7 +963,7 @@ class Bench(unittest.TestCase):
         # (bench_machine.TLX, tlxlib.build_tlx, the release rlibs
         # bench_liveness.probe links, coverage's test-release build), and each
         # binary is still copied to the path its commands name.
-        s = cloud_common.bench_script("/home/ubuntu", "clang", "m", [("v0_1_2", "b" * 40, "")],
+        s = cloud_staging.bench_script("/home/ubuntu", "clang", "m", [("v0_1_2", "b" * 40, "")],
                                       ["suite --bin target/bench-bins/v0_1_2/tlx"])
         self.assertIn("export CARGO_TARGET_DIR=/home/ubuntu/tlx/target", s)
         self.assertIn('cp "$CARGO_TARGET_DIR/release/tlx" target/bench-bins/v0_1_2/tlx', s)
@@ -984,7 +977,7 @@ class Bench(unittest.TestCase):
         # HEAD's; building target/release/tlx for it paid a cold release build
         # of the whole workspace on every --bench launch for nothing.
         build = "cargo build -q --release -p tlx || exit 1"
-        skip = cloud_common.bench_script("/root", "clang", "m", [], ["suite --bin target/bench-bins/v/tlx"],
+        skip = cloud_staging.bench_script("/root", "clang", "m", [], ["suite --bin target/bench-bins/v/tlx"],
                                          skip_head_build=True)
         self.assertNotIn(build, skip)
         self.assertNotIn("echo '== cargo build --release'", skip)
@@ -993,14 +986,14 @@ class Bench(unittest.TestCase):
         self.assertIn("python3 -u scripts/bench.py suite --bin target/bench-bins/v/tlx || rc=1", skip)
         # A command that resolves to HEAD keeps it, and the build writes its own
         # target/release/tlx (CARGO_TARGET_DIR is that directory).
-        keep = cloud_common.bench_script("/root", "clang", "m", [], ["suite --bin target/release/tlx"])
+        keep = cloud_staging.bench_script("/root", "clang", "m", [], ["suite --bin target/release/tlx"])
         self.assertIn(build, keep)
         self.assertNotIn("rm -f target/release/tlx", keep)
 
     def test_the_remote_clippy_runs_only_when_the_local_preflight_did_not_cover_it(self):
         clippy = "cargo clippy --workspace --release --all-targets -- -D warnings || exit 1"
-        self.assertIn(clippy, cloud_common.bench_script("/root", "clang", "m", [], ["run"]))
-        self.assertNotIn(clippy, cloud_common.bench_script("/root", "clang", "m", [], ["run"],
+        self.assertIn(clippy, cloud_staging.bench_script("/root", "clang", "m", [], ["run"]))
+        self.assertNotIn(clippy, cloud_staging.bench_script("/root", "clang", "m", [], ["run"],
                                                           skip_remote_clippy=True))
 
     def test_a_command_that_names_its_own_binaries_needs_no_head_binary(self):
@@ -1012,7 +1005,7 @@ class Bench(unittest.TestCase):
                      ["ab --bin a=target/bench-bins/a/tlx --bin b=target/bench-bins/b/tlx --models X"],
                      ["disk --bin v0_1_2=target/bench-bins/v0_1_2/tlx --models X"]):
             with self.subTest(cmds=cmds):
-                self.assertFalse(cloud_common.head_binary_needed(cmds))
+                self.assertFalse(cloud_receipt.head_binary_needed(cmds))
         for cmds in ([], ["run --tlc"], ["suite"], ["suite --bin /home/ubuntu/tlx/target/release/tlx"],
                      ["suite --bin target/bench-bins/v/tlx --base-bin target/release/tlx"],
                      ["ab --bin main=target/release/tlx --bin b=target/bench-bins/b/tlx"],
@@ -1026,14 +1019,14 @@ class Bench(unittest.TestCase):
                      ["liveness --before-bin target/bench-bins/b/tlx --after-bin target/bench-bins/a/tlx"],
                      ["table --measure-tlc"], ["tlcbase --missing", "run --tlc"]):
             with self.subTest(cmds=cmds):
-                self.assertTrue(cloud_common.head_binary_needed(cmds))
+                self.assertTrue(cloud_receipt.head_binary_needed(cmds))
 
     def test_the_local_clippy_stands_in_for_the_instance_only_on_linux(self):
         # A macOS Clippy only sees macOS cfg branches: a Linux-only lint would
         # reach the timed run if the instance skipped its own check.
-        self.assertFalse(cloud_common.remote_clippy_needed(True, "linux"))
-        self.assertTrue(cloud_common.remote_clippy_needed(True, "darwin"))
-        self.assertTrue(cloud_common.remote_clippy_needed(False, "linux"))
+        self.assertFalse(cloud_preflight.remote_clippy_needed(True, "linux"))
+        self.assertTrue(cloud_preflight.remote_clippy_needed(True, "darwin"))
+        self.assertTrue(cloud_preflight.remote_clippy_needed(False, "linux"))
 
 
 class Oracle(unittest.TestCase):
@@ -1044,7 +1037,7 @@ class Oracle(unittest.TestCase):
             cloud_verify.parse_args(["--oracle", "tlc", "--bench", "run"])
 
     def test_script(self):
-        s = cloud_common.oracle_script("/root", ["tlc --source external --tier medium -j 4", "tlc --source external --tier large"])
+        s = cloud_staging.oracle_script("/root", ["tlc --source external --tier medium -j 4", "tlc --source external --tier large"])
         self.assertIn("export TLX_CLOUD_HOST=1 TLX_JAVA=$(command -v java)", s)
         self.assertLess(s.index("run 1 tlc --source external --tier medium -j 4 &"),
                         s.index("run 2 tlc --source external --tier large &"))
@@ -1052,22 +1045,22 @@ class Oracle(unittest.TestCase):
         self.assertTrue(s.endswith("exit $rc\n"))
 
     def test_external_corpora_are_uploaded(self):
-        self.assertIn("--include=/external/***", cloud_common.THIRD_PARTY_FILTER)
-        self.assertLess(cloud_common.THIRD_PARTY_FILTER.index("--include=/external/***"), cloud_common.THIRD_PARTY_FILTER.index("--exclude=*"))
+        self.assertIn("--include=/external/***", cloud_config.THIRD_PARTY_FILTER)
+        self.assertLess(cloud_config.THIRD_PARTY_FILTER.index("--include=/external/***"), cloud_config.THIRD_PARTY_FILTER.index("--exclude=*"))
 
     def test_the_declared_trace_inputs_reach_the_cloud_bundle(self):
         # The staging fix is only usable in the cloud if the input a root-relative
-        # model declares (corpus.MODEL_INPUTS, named relative to the corpus root =
+        # model declares (manifest.MODEL_INPUTS, named relative to the corpus root =
         # third_party/Examples) is in the uploaded third_party/ tree. A dry run
         # proves the real rsync pattern keeps it and still drops the jars the
         # filter excludes. The bytes are synthetic: the filter is about paths, and
         # a quality CI checkout (--tests-only) has no third_party/Examples.
-        import corpus
+        from modelcheck import manifest
         if not shutil.which('rsync'):
             self.skipTest('rsync is not installed')
-        self.assertTrue(corpus.MODEL_INPUTS, "no declared model inputs to package")
-        for model_id, inputs in corpus.MODEL_INPUTS.items():
-            self.assertIn(model_id, corpus.ROOT_RELATIVE_MODELS)
+        self.assertTrue(manifest.MODEL_INPUTS, "no declared model inputs to package")
+        for model_id, inputs in manifest.MODEL_INPUTS.items():
+            self.assertIn(model_id, manifest.ROOT_RELATIVE_MODELS)
             for name in inputs:
                 with tempfile.TemporaryDirectory() as base:
                     src, dst = os.path.join(base, 'src'), os.path.join(base, 'dst')
@@ -1077,7 +1070,7 @@ class Oracle(unittest.TestCase):
                         stream.write('{"N": 1}\n')
                     with open(os.path.join(src, 'tla2tools.jar'), 'w') as stream:
                         stream.write('x')
-                    p = subprocess.run(['rsync', '-ni', '-a', *cloud_common.THIRD_PARTY_FILTER, src + '/', dst + '/'],
+                    p = subprocess.run(['rsync', '-ni', '-a', *cloud_config.THIRD_PARTY_FILTER, src + '/', dst + '/'],
                                        capture_output=True, text=True)
                     self.assertEqual(p.returncode, 0, p.stderr)
                     self.assertIn(os.path.join('Examples', *name.split('/')), p.stdout)
@@ -1180,12 +1173,12 @@ class ResultTransferReceipt(unittest.TestCase):
     which returns the replacement mock: keeping that instead of the patcher
     left the global `time.sleep` mocked for every later test module)."""
 
-    @mock.patch.object(cloud_common.time, "sleep")
+    @mock.patch.object(time, "sleep")
     def test_required_transfer_recovers_on_a_later_attempt(self, sleep):
         # rsync 23 (partial transfer) once, then success: no raise, one retry.
         m = FakeMachine(23, 0, 0, 0)
         with tempfile.TemporaryDirectory() as d:
-            cloud_common.fetch_bench_results(m, d)
+            cloud_staging.fetch_bench_results(m, d)
             self.assertEqual(m.args(0), ["rsync", "-az", "-e", "ssh -i /key",
                                          "root@192.0.2.1:tlx/bench/", os.path.join(d, "bench") + "/"])
         self.assertEqual(len(m.calls), 4)  # bench/ twice, the cache, bench.out
@@ -1198,16 +1191,16 @@ class ResultTransferReceipt(unittest.TestCase):
         m.run(["rsync", "-az"], check=False)
         self.assertEqual(m.calls[0], (["rsync", "-az"], {"check": False}))
 
-    @mock.patch.object(cloud_common.time, "sleep")
+    @mock.patch.object(time, "sleep")
     def test_required_transfer_exhaustion_is_an_infra_error(self, sleep):
         m = FakeMachine(23)
         with tempfile.TemporaryDirectory() as d:
             # A clock that jumps on every reading bounds the retry budget in a
             # few attempts instead of ten real minutes.
-            with mock.patch.object(cloud_common.time, "monotonic", FakeClock(100.0)):
-                with self.assertRaises(cloud_common.InfraError) as raised:
-                    cloud_common.fetch_bench_results(m, d)
-        self.assertEqual(raised.exception.code, cloud_common.INFRA_FAIL)
+            with mock.patch.object(time, "monotonic", FakeClock(100.0)):
+                with self.assertRaises(cloud_config.InfraError) as raised:
+                    cloud_staging.fetch_bench_results(m, d)
+        self.assertEqual(raised.exception.code, cloud_config.INFRA_FAIL)
         self.assertNotEqual(raised.exception.code, 0)
         self.assertIn("still failing after", str(raised.exception))
         self.assertIn("required transfer failed:", str(raised.exception))
@@ -1217,7 +1210,7 @@ class ResultTransferReceipt(unittest.TestCase):
         # but the last slept once.
         self.assertEqual(len(m.calls), sleep.call_count + 1)
         self.assertGreaterEqual(len(m.calls), 3)
-        self.assertLessEqual(len(m.calls), cloud_common.RESULT_TRANSFER_RETRY_SECS // 100 + 4)
+        self.assertLessEqual(len(m.calls), cloud_transport.RESULT_TRANSFER_RETRY_SECS // 100 + 4)
         self.assertEqual(m.args(0)[0], "rsync")
 
     def test_optional_bench_tlc_cache_missing_is_not_a_failure(self):
@@ -1225,7 +1218,7 @@ class ResultTransferReceipt(unittest.TestCase):
         # TLC -workers N), the last required copy ok: no raise.
         m = FakeMachine(0, 23, 0)
         with tempfile.TemporaryDirectory() as d:
-            cloud_common.fetch_bench_results(m, d)
+            cloud_staging.fetch_bench_results(m, d)
         self.assertEqual(len(m.calls), 3)
         self.assertTrue(m.args(1)[-2].endswith("corpus/out/bench-tlc.json"))
         self.assertIs(m.calls[1][1].get("check"), False)  # optional: never checked
@@ -1233,41 +1226,41 @@ class ResultTransferReceipt(unittest.TestCase):
     def test_best_effort_periodic_copies_never_raise(self):
         m = FakeMachine(23)
         with tempfile.TemporaryDirectory() as d:
-            cloud_common.fetch_bench_results(m, d, quiet=True)
-            cloud_common.fetch_oracle_results(m, os.path.join(d, "oracle"), quiet=True)
+            cloud_staging.fetch_bench_results(m, d, quiet=True)
+            cloud_staging.fetch_oracle_results(m, os.path.join(d, "oracle"), quiet=True)
         self.assertEqual(len(m.calls), 5)  # bench/ + cache + bench.out + oracle files + oracle.out
         self.assertTrue(all(c[1].get("check") is False for c in m.calls))
 
-    @mock.patch.object(cloud_common.time, "sleep")
+    @mock.patch.object(time, "sleep")
     def test_oracle_required_transfers_are_strict(self, sleep):
         m = FakeMachine(0, 23)  # tlc*.json ok, verify.out -> oracle.out always fails
         with tempfile.TemporaryDirectory() as d:
-            with mock.patch.object(cloud_common.time, "monotonic", FakeClock(100.0)):
-                with self.assertRaises(cloud_common.InfraError):
-                    cloud_common.fetch_oracle_results(m, os.path.join(d, "oracle"))
-        self.assertIn("--include=" + cloud_common.ORACLE_FILES, m.args(0))
+            with mock.patch.object(time, "monotonic", FakeClock(100.0)):
+                with self.assertRaises(cloud_config.InfraError):
+                    cloud_staging.fetch_oracle_results(m, os.path.join(d, "oracle"))
+        self.assertIn("--include=" + cloud_config.ORACLE_FILES, m.args(0))
         self.assertEqual(len(m.calls), 1 + sleep.call_count + 1)  # + the failed oracle-files copy
 
     def test_an_interrupted_required_transfer_is_not_retried(self):
         # An interrupt (Ctrl-C / the signal handler) propagates as-is: it must
         # not be swallowed by the retry loop nor turned into an infra error.
-        for interrupt in (KeyboardInterrupt(), cloud_common.Interrupted("signal 15")):
+        for interrupt in (KeyboardInterrupt(), cloud_config.Interrupted("signal 15")):
             with self.subTest(interrupt=type(interrupt).__name__):
                 m = FakeMachine(interrupt)
                 with tempfile.TemporaryDirectory() as d:
                     with self.assertRaises(type(interrupt)):
-                        cloud_common.fetch_bench_results(m, d)
+                        cloud_staging.fetch_bench_results(m, d)
                 self.assertEqual(len(m.calls), 1)
 
     def test_a_failed_required_receipt_cannot_exit_zero(self):
         # The required fetch raises inside cloud_verify.run; main()'s CloudStop
         # handler turns it into the infra exit code, never 0 (HARNESS-06).
-        failure = cloud_common.InfraError("required transfer failed after 3 attempts: bench results (rsync exit 23)")
+        failure = cloud_config.InfraError("required transfer failed after 3 attempts: bench results (rsync exit 23)")
         with mock.patch.object(cloud_verify, "run", side_effect=failure), \
              mock.patch.object(sys, "argv", ["cloud_verify.py", "--quick"]), \
              mock.patch.object(cloud_verify, "log"):
             rc = cloud_verify.main()
-        self.assertEqual(rc, cloud_common.INFRA_FAIL)
+        self.assertEqual(rc, cloud_config.INFRA_FAIL)
         self.assertNotEqual(rc, 0)
 
 
@@ -1325,7 +1318,7 @@ class FullGateMarker(unittest.TestCase):
                 "rev-parse --git-path tlx-merge-gate": "tlx-merge-gate",
                 "write-tree": "t" * 12, "rev-parse HEAD": "h" * 12})), \
              mock.patch.object(cloud_preflight, "clean_worktree", return_value=True):
-            return cloud_common.full_gate_marker(self.dir.name)
+            return cloud_preflight.full_gate_marker(self.dir.name)
 
     def test_a_full_scope_marker_of_this_tree_is_accepted(self):
         marker = self.write_marker()
@@ -1344,11 +1337,11 @@ class FullGateMarker(unittest.TestCase):
             with mock.patch.object(cloud_preflight, "git", side_effect=self.fake_git(**{
                     "rev-parse --git-path tlx-merge-gate": "tlx-merge-gate",
                     "write-tree": "t" * 12, "rev-parse HEAD": "h" * 12})):
-                self.assertIsNone(cloud_common.full_gate_marker(self.dir.name))
+                self.assertIsNone(cloud_preflight.full_gate_marker(self.dir.name))
 
     def test_no_marker_at_all_is_not_a_crash(self):
         with mock.patch.object(cloud_preflight, "clean_worktree", return_value=True):
-            self.assertIsNone(cloud_common.full_gate_marker(self.dir.name))
+            self.assertIsNone(cloud_preflight.full_gate_marker(self.dir.name))
 
 
 class ClippyPreflight(unittest.TestCase):
@@ -1373,7 +1366,7 @@ class ClippyPreflight(unittest.TestCase):
     def test_this_repository_declares_workspace_lints(self):
         # If this stops holding, verify.py's build suite stops running Clippy
         # remotely too, and the preflight silently follows it.
-        self.assertTrue(cloud_common.workspace_lints())
+        self.assertTrue(cloud_preflight.workspace_lints())
 
     def test_a_failing_command_refuses_with_its_whole_argv(self):
         self.manifest()
@@ -1383,8 +1376,8 @@ class ClippyPreflight(unittest.TestCase):
             seen.append((argv, kw))
             return 101
 
-        with mock.patch.object(cloud_common.shutil, "which", return_value="/usr/bin/cargo"):
-            ok, note, ran = cloud_common.clippy_preflight(self.root, runner=runner, marker={})
+        with mock.patch.object(shutil, "which", return_value="/usr/bin/cargo"):
+            ok, note, ran = cloud_preflight.clippy_preflight(self.root, runner=runner, marker={})
         self.assertFalse(ok)
         self.assertFalse(ran)
         self.assertIn("prelaunch clippy failed (exit 101)", note)
@@ -1394,8 +1387,8 @@ class ClippyPreflight(unittest.TestCase):
 
     def test_a_clean_command_is_the_passing_control(self):
         self.manifest()
-        with mock.patch.object(cloud_common.shutil, "which", return_value="/usr/bin/cargo"):
-            ok, note, ran = cloud_common.clippy_preflight(self.root, runner=lambda argv, **kw: 0, marker={})
+        with mock.patch.object(shutil, "which", return_value="/usr/bin/cargo"):
+            ok, note, ran = cloud_preflight.clippy_preflight(self.root, runner=lambda argv, **kw: 0, marker={})
         self.assertTrue(ok)
         self.assertTrue(ran)
         self.assertEqual(note, "prelaunch clippy passed")
@@ -1403,22 +1396,22 @@ class ClippyPreflight(unittest.TestCase):
     def test_a_full_scope_marker_skips_the_command(self):
         self.manifest()
         marker = {"version": 1, "scope": "full", "tree": "t" * 12, "head": "h" * 12}
-        ok, note, ran = cloud_common.clippy_preflight(self.root, marker=marker, runner=self.fail_if_run)
+        ok, note, ran = cloud_preflight.clippy_preflight(self.root, marker=marker, runner=self.fail_if_run)
         self.assertTrue(ok)
         self.assertTrue(ran)          # the marker records that this exact tree was linted
         self.assertIn("merge_gate marker covers tree", note)
 
     def test_a_revision_without_workspace_lints_is_skipped(self):
         self.manifest("[workspace]\nmembers = []\n")
-        ok, note, ran = cloud_common.clippy_preflight(self.root, runner=self.fail_if_run)
+        ok, note, ran = cloud_preflight.clippy_preflight(self.root, runner=self.fail_if_run)
         self.assertTrue(ok)
         self.assertFalse(ran)
         self.assertIn("no [workspace.lints]", note)
 
     def test_a_machine_without_local_cargo_is_skipped_not_refused(self):
         self.manifest()
-        with mock.patch.object(cloud_common.shutil, "which", return_value=None):
-            ok, note, ran = cloud_common.clippy_preflight(self.root)
+        with mock.patch.object(shutil, "which", return_value=None):
+            ok, note, ran = cloud_preflight.clippy_preflight(self.root)
         self.assertTrue(ok)
         self.assertFalse(ran)
         self.assertIn("no local cargo", note)
@@ -1426,14 +1419,14 @@ class ClippyPreflight(unittest.TestCase):
     def test_a_launch_of_another_revision_is_skipped(self):
         self.manifest()
         with mock.patch.object(cloud_preflight, "git", return_value="h" * 12):
-            ok, note, ran = cloud_common.clippy_preflight(self.root, rev="a" * 12, runner=self.fail_if_run)
+            ok, note, ran = cloud_preflight.clippy_preflight(self.root, rev="a" * 12, runner=self.fail_if_run)
         self.assertTrue(ok)
         self.assertFalse(ran)
         self.assertIn("is not this worktree's HEAD", note)
 
     def test_a_dry_run_skips_the_expensive_check(self):
         self.manifest()
-        ok, note, ran = cloud_common.clippy_preflight(self.root, dry_run=True, runner=self.fail_if_run)
+        ok, note, ran = cloud_preflight.clippy_preflight(self.root, dry_run=True, runner=self.fail_if_run)
         self.assertTrue(ok)
         self.assertFalse(ran)
         self.assertIn("dry run provisions nothing", note)
@@ -1458,7 +1451,7 @@ class ReleasePreflight(unittest.TestCase):
             state["missing"] = False        # the build produced the binary
             return 0
 
-        ok, note = cloud_common.release_preflight(build=build, binary=self.BIN,
+        ok, note = cloud_preflight.release_preflight(build=build, binary=self.BIN,
                                                   stale=lambda b: b if state["missing"] else None)
         self.assertTrue(ok)
         self.assertEqual(note, "prelaunch build ok")
@@ -1467,7 +1460,7 @@ class ReleasePreflight(unittest.TestCase):
         self.assertEqual(seen[0][1:], ["build", "--release", "-p", "tlx"])
 
     def test_a_failing_build_refuses_naming_the_build_not_the_stale_file(self):
-        ok, note = cloud_common.release_preflight(build=lambda argv: 101, binary=self.BIN,
+        ok, note = cloud_preflight.release_preflight(build=lambda argv: 101, binary=self.BIN,
                                                   stale=lambda b: "crates/tlx-eval/src/lib.rs")
         self.assertFalse(ok)
         self.assertIn("the release build failed (exit 101)", note)
@@ -1478,7 +1471,7 @@ class ReleasePreflight(unittest.TestCase):
         # The pre-change failure mode, kept as the reason the check exists: the
         # build "succeeded" and the tree still looks stale - the operator has to
         # be told which file, not left with a bare STOP mid-launch.
-        ok, note = cloud_common.release_preflight(build=lambda argv: 0, binary=self.BIN,
+        ok, note = cloud_preflight.release_preflight(build=lambda argv: 0, binary=self.BIN,
                                                   stale=lambda b: "crates/tlx-native/src/tlx_abi.h")
         self.assertFalse(ok)
         self.assertIn("still older than crates/tlx-native/src/tlx_abi.h", note)
@@ -1487,14 +1480,14 @@ class ReleasePreflight(unittest.TestCase):
     def test_an_up_to_date_binary_is_not_built(self):
         def fail_if_run(argv):
             raise AssertionError(f"no build may run here: {argv}")
-        ok, note = cloud_common.release_preflight(build=fail_if_run, binary=self.BIN, stale=lambda b: None)
+        ok, note = cloud_preflight.release_preflight(build=fail_if_run, binary=self.BIN, stale=lambda b: None)
         self.assertTrue(ok)
         self.assertIn("up to date", note)
 
     def test_a_dry_run_builds_nothing(self):
         def fail_if_run(argv):
             raise AssertionError(f"a dry run must not build: {argv}")
-        ok, note = cloud_common.release_preflight(build=fail_if_run, dry_run=True, binary=self.BIN,
+        ok, note = cloud_preflight.release_preflight(build=fail_if_run, dry_run=True, binary=self.BIN,
                                                   stale=lambda b: "crates/x.rs")
         self.assertTrue(ok)
         self.assertIn("dry run provisions nothing", note)
@@ -1513,7 +1506,7 @@ class ReleasePreflightLaunchRefusal(unittest.TestCase):
              mock.patch.object(cloud_verify, "release_preflight",
                                return_value=(False, "the release build failed (exit 101)")) as preflight, \
              mock.patch.object(cloud_verify, "make_provider", return_value=provider):
-            with self.assertRaises(cloud_common.CloudStop) as raised:
+            with self.assertRaises(cloud_config.CloudStop) as raised:
                 cloud_verify.run_checked(a, cloud_verify.Cancel())
         self.assertEqual(raised.exception.code, 23)
         self.assertIn("the release build failed (exit 101)", str(raised.exception))
@@ -1554,16 +1547,16 @@ class NetworkRetry(unittest.TestCase):
     finished run or leaving a billed instance (HARNESS-06, HARNESS-09)."""
 
     def test_transient_failures_are_recognised_by_type_and_by_text(self):
-        self.assertTrue(cloud_common.is_network_error(socket.gaierror("Name or service not known")))
-        self.assertTrue(cloud_common.is_network_error(ConnectionRefusedError("refused")))
-        self.assertTrue(cloud_common.is_network_error(TimeoutError("read timed out")))
+        self.assertTrue(cloud_transport.is_network_error(socket.gaierror("Name or service not known")))
+        self.assertTrue(cloud_transport.is_network_error(ConnectionRefusedError("refused")))
+        self.assertTrue(cloud_transport.is_network_error(TimeoutError("read timed out")))
         # A provider CLI wraps the DNS failure in its own message.
-        self.assertTrue(cloud_common.is_network_error(
+        self.assertTrue(cloud_transport.is_network_error(
             Exception("code:CliError message:Name resolution error ... cvm.tencentcloudapi.com")))
-        self.assertFalse(cloud_common.is_network_error(ValueError("invalid parameter")))
-        self.assertFalse(cloud_common.is_network_error(cloud_common.InfraError("terminate refused")))
+        self.assertFalse(cloud_transport.is_network_error(ValueError("invalid parameter")))
+        self.assertFalse(cloud_transport.is_network_error(cloud_config.InfraError("terminate refused")))
 
-    @mock.patch.object(cloud_common.time, "sleep")
+    @mock.patch.object(time, "sleep")
     def test_it_recovers_after_transient_failures(self, sleep):
         calls = []
 
@@ -1573,17 +1566,17 @@ class NetworkRetry(unittest.TestCase):
                 raise socket.gaierror("Temporary failure in name resolution")
             return "listed"
 
-        self.assertEqual(cloud_common.retry_network(fn, "list instances", monotonic=FakeClock(1.0)), "listed")
+        self.assertEqual(cloud_transport.retry_network(fn, "list instances", monotonic=FakeClock(1.0)), "listed")
         self.assertEqual(len(calls), 3)
         self.assertEqual(sleep.call_count, 2)
 
-    @mock.patch.object(cloud_common.time, "sleep")
+    @mock.patch.object(time, "sleep")
     def test_exhaustion_is_a_bounded_infra_error(self, sleep):
         def fn():
             raise socket.gaierror("Name resolution error")
 
-        with self.assertRaises(cloud_common.InfraError) as raised:
-            cloud_common.retry_network(fn, "fetch results", monotonic=FakeClock(50.0))
+        with self.assertRaises(cloud_config.InfraError) as raised:
+            cloud_transport.retry_network(fn, "fetch results", monotonic=FakeClock(50.0))
         self.assertIn("still failing after", str(raised.exception))
         self.assertIn("Name resolution error", str(raised.exception))
         self.assertGreaterEqual(sleep.call_count, 3)
@@ -1597,26 +1590,26 @@ class NetworkRetry(unittest.TestCase):
             raise ValueError("invalid parameter")
 
         with self.assertRaises(ValueError):
-            cloud_common.retry_network(fn, "x")
+            cloud_transport.retry_network(fn, "x")
         self.assertEqual(len(calls), 1)
 
     def test_an_interrupt_is_not_retried_and_is_not_wrapped(self):
         def fn():
-            raise cloud_common.Interrupted("signal 15")
+            raise cloud_config.Interrupted("signal 15")
 
-        with self.assertRaises(cloud_common.Interrupted):
-            cloud_common.retry_network(fn, "x")
+        with self.assertRaises(cloud_config.Interrupted):
+            cloud_transport.retry_network(fn, "x")
 
     def test_the_deadline_reserves_time_to_terminate_before_the_switch(self):
         clock = FakeClock(0.0)  # a stopped clock, so only the offsets differ
         # 300 s to the dead-man's switch and 120 s reserved: 180 s of retry.
-        self.assertEqual(cloud_common.network_deadline(300.0, reserve=120, budget=600,
+        self.assertEqual(cloud_transport.network_deadline(300.0, reserve=120, budget=600,
                                                        now=lambda: 0.0, monotonic=clock), 180.0)
         # Plenty of time: the 600 s budget is the cap, not the switch.
-        self.assertEqual(cloud_common.network_deadline(100000.0, budget=600,
+        self.assertEqual(cloud_transport.network_deadline(100000.0, budget=600,
                                                        now=lambda: 0.0, monotonic=clock), 600.0)
         # Already inside the reserve: no time to retry, the instance is freed.
-        self.assertEqual(cloud_common.network_deadline(100.0, reserve=120, budget=600,
+        self.assertEqual(cloud_transport.network_deadline(100.0, reserve=120, budget=600,
                                                        now=lambda: 0.0, monotonic=clock), 0.0)
 
 
@@ -1629,8 +1622,8 @@ class BoundedRetry(testkit.GuardedTestCase):
 
     def test_a_passing_attempt_returns_without_sleeping(self):
         clock = testkit.FakeClock()
-        result = cloud_common.retry_bounded(lambda: "ok", "unit", retry=lambda r: False,
-                                            clock=cloud_common.RetryClock(clock, clock.sleep))
+        result = cloud_transport.retry_bounded(lambda: "ok", "unit", retry=lambda r: False,
+                                            clock=cloud_transport.RetryClock(clock, clock.sleep))
         self.assertEqual(result, "ok")
         self.assertEqual(clock.sleeps, [])
 
@@ -1642,45 +1635,45 @@ class BoundedRetry(testkit.GuardedTestCase):
             attempts.append(clock())
             return "still failing"
 
-        result = cloud_common.retry_bounded(attempt, "unit", retry=lambda r: True, tries=3,
-                                            gap=5, clock=cloud_common.RetryClock(clock, clock.sleep))
+        result = cloud_transport.retry_bounded(attempt, "unit", retry=lambda r: True, tries=3,
+                                            gap=5, clock=cloud_transport.RetryClock(clock, clock.sleep))
         self.assertEqual(result, "still failing")
         self.assertEqual(len(attempts), 3)  # not a fourth attempt after the bound
         self.assertEqual(clock.sleeps, [5, 5])  # slept between attempts, never after the last
 
     def test_until_releases_the_loop_once_the_clock_passes_it(self):
         clock = testkit.FakeClock()
-        cloud_common.retry_bounded(lambda: "x", "unit", retry=lambda r: True, until=12.0,
-                                   gap=5, clock=cloud_common.RetryClock(clock, clock.sleep))
+        cloud_transport.retry_bounded(lambda: "x", "unit", retry=lambda r: True, until=12.0,
+                                   gap=5, clock=cloud_transport.RetryClock(clock, clock.sleep))
         self.assertEqual(clock.sleeps, [5, 5, 5])
 
     def test_an_already_expired_until_runs_no_attempt(self):
         clock = testkit.FakeClock(100.0)
         calls = []
-        result = cloud_common.retry_bounded(lambda: calls.append(1), "unit", retry=lambda r: True,
-                                            until=50.0, clock=cloud_common.RetryClock(clock, clock.sleep))
+        result = cloud_transport.retry_bounded(lambda: calls.append(1), "unit", retry=lambda r: True,
+                                            until=50.0, clock=cloud_transport.RetryClock(clock, clock.sleep))
         self.assertIsNone(result)
         self.assertEqual(calls, [])
 
     def test_a_callable_gap_gets_the_attempt_number(self):
         clock = testkit.FakeClock()
-        cloud_common.retry_bounded(lambda: "x", "unit", retry=lambda r: True, tries=3,
+        cloud_transport.retry_bounded(lambda: "x", "unit", retry=lambda r: True, tries=3,
                                    gap=lambda attempt_no: attempt_no,
-                                   clock=cloud_common.RetryClock(clock, clock.sleep))
+                                   clock=cloud_transport.RetryClock(clock, clock.sleep))
         self.assertEqual(clock.sleeps, [1, 2])
 
     def test_on_retry_reports_each_repeat(self):
         seen = []
         clock = testkit.FakeClock()
-        cloud_common.retry_bounded(lambda: "x", "unit", retry=lambda r: True, tries=3, gap=1,
-                                   clock=cloud_common.RetryClock(clock, clock.sleep),
+        cloud_transport.retry_bounded(lambda: "x", "unit", retry=lambda r: True, tries=3, gap=1,
+                                   clock=cloud_transport.RetryClock(clock, clock.sleep),
                                    on_retry=lambda attempt_no, result: seen.append((attempt_no, result)))
         self.assertEqual(seen, [(1, "x"), (2, "x")])
 
     def test_the_clock_is_built_from_the_sleep_and_monotonic_keywords(self):
         # with_fake_time injects sleep/monotonic by name; retry_bounded builds its
         # own RetryClock from them, so a caller need not know RetryClock exists.
-        result, clock = testkit.with_fake_time(cloud_common.retry_bounded, lambda: "x", "unit",
+        result, clock = testkit.with_fake_time(cloud_transport.retry_bounded, lambda: "x", "unit",
                                                retry=lambda r: True, tries=2, gap=4)
         self.assertEqual(result, "x")
         self.assertEqual(clock.sleeps, [4])
@@ -1694,7 +1687,7 @@ class MigratedRetryLoops(testkit.GuardedTestCase):
 
     def test_wait_ssh_polls_the_provider_ports_without_real_waiting(self):
         provider = mock.Mock(ssh_ports=[22, 2222])
-        m = cloud_common.Machine(provider, Offer(1, "region", "zone", "type", 16))
+        m = cloud_transport.Machine(provider, Offer(1, "region", "zone", "type", 16))
         m.ip = "203.0.113.7"
         down = mock.Mock(returncode=255, stdout="")
         up = mock.Mock(returncode=0, stdout="203.0.113.7 55555 22\n")
@@ -1718,7 +1711,7 @@ class MigratedRetryLoops(testkit.GuardedTestCase):
              mock.patch.object(cloud_staging, "log"), mock.patch.object(cloud_staging, "warning"):
             subprocess_mod.PIPE = object()
             subprocess_mod.Popen.return_value.stdout = iter([])
-            code, logdir = cloud_common.run_remote_verify(m, ["python3", "verify.py", "--release"],
+            code, logdir = cloud_staging.run_remote_verify(m, ["python3", "verify.py", "--release"],
                                                           now=clock, sleep=clock.sleep)
         self.assertEqual((code, logdir), (0, None))
         self.assertEqual(m.ssh_cmd.call_count, 2)  # two streaming attempts
@@ -1743,7 +1736,7 @@ class MigratedRetryLoops(testkit.GuardedTestCase):
              mock.patch.object(cloud_staging, "log"), mock.patch.object(cloud_staging, "warning"):
             subprocess_mod.PIPE = object()
             subprocess_mod.Popen.side_effect = lambda *a, **k: mock.Mock(stdout=stream())
-            code, logdir = cloud_common.run_remote_verify(m, ["python3", "verify.py", "--release"],
+            code, logdir = cloud_staging.run_remote_verify(m, ["python3", "verify.py", "--release"],
                                                           now=clock, sleep=clock.sleep)
         self.assertEqual((code, logdir), (0, None))
         self.assertEqual(len(clock.sleeps), 25)  # every reconnect happened, none aborted
@@ -1759,11 +1752,11 @@ class MigratedRetryLoops(testkit.GuardedTestCase):
              mock.patch.object(cloud_staging, "log"), mock.patch.object(cloud_staging, "warning"):
             subprocess_mod.PIPE = object()
             subprocess_mod.Popen.return_value.stdout = iter([])
-            with self.assertRaises(cloud_common.InfraError) as raised:
-                cloud_common.run_remote_verify(m, ["python3", "verify.py", "--release"],
+            with self.assertRaises(cloud_config.InfraError) as raised:
+                cloud_staging.run_remote_verify(m, ["python3", "verify.py", "--release"],
                                                now=clock, sleep=clock.sleep)
         self.assertIn("final result fetch", str(raised.exception))
-        self.assertEqual(clock(), m.dead_at - cloud_common.FETCH_MARGIN_SECS)
+        self.assertEqual(clock(), m.dead_at - cloud_staging.FETCH_MARGIN_SECS)
         self.assertGreater(len(clock.sleeps), 20)
 
 
@@ -1772,38 +1765,38 @@ class TerminateUntilGone(unittest.TestCase):
     an explicit LEFTOVER line instead of leaving a billed instance silently
     (HARNESS-09)."""
 
-    @mock.patch.object(cloud_common.time, "sleep")
+    @mock.patch.object(time, "sleep")
     def test_a_network_failure_is_retried_until_the_instance_is_gone(self, sleep):
         p = FakeProvider(ConnectionError("Name resolution error"), True)
         m = mock.Mock(id="ins-1", region="ap-guangzhou")
-        self.assertTrue(cloud_common.terminate_until_gone(p, m, monotonic=FakeClock(1.0)))
+        self.assertTrue(cloud_transport.terminate_until_gone(p, m, monotonic=FakeClock(1.0)))
         self.assertEqual(p.calls, 2)
 
-    @mock.patch.object(cloud_common.time, "sleep")
+    @mock.patch.object(time, "sleep")
     def test_a_persistent_network_failure_prints_a_leftover_line(self, sleep):
         p = FakeProvider(socket.gaierror("no such host"), hint="tccli cvm TerminateInstances --region ap-beijing")
         m = mock.Mock(id="ins-2", region="ap-beijing")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.assertFalse(cloud_common.terminate_until_gone(p, m, monotonic=FakeClock(100.0)))
+            self.assertFalse(cloud_transport.terminate_until_gone(p, m, monotonic=FakeClock(100.0)))
         self.assertIn("LEFTOVER INSTANCE ins-2 ap-beijing: terminate with", out.getvalue())
         self.assertIn("tccli cvm TerminateInstances", out.getvalue())
         self.assertGreaterEqual(p.calls, 2)
 
-    @mock.patch.object(cloud_common.time, "sleep")
+    @mock.patch.object(time, "sleep")
     def test_a_refusal_that_cannot_terminate_is_left_over(self, sleep):
         p = FakeProvider(False)
         m = mock.Mock(id="ins-3", region="ap-shanghai")
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.assertFalse(cloud_common.terminate_until_gone(p, m, monotonic=FakeClock(100.0)))
+            self.assertFalse(cloud_transport.terminate_until_gone(p, m, monotonic=FakeClock(100.0)))
         self.assertIn("LEFTOVER INSTANCE ins-3", out.getvalue())
 
     def test_a_non_network_error_is_raised(self):
-        p = FakeProvider(cloud_common.InfraError("TerminateInstances refused: fatal"))
+        p = FakeProvider(cloud_config.InfraError("TerminateInstances refused: fatal"))
         m = mock.Mock(id="ins-4", region="ap-guangzhou")
-        with self.assertRaises(cloud_common.InfraError):
-            cloud_common.terminate_until_gone(p, m)
+        with self.assertRaises(cloud_config.InfraError):
+            cloud_transport.terminate_until_gone(p, m)
 
 
 class PeriodicFetch(unittest.TestCase):
@@ -1815,7 +1808,7 @@ class PeriodicFetch(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             m = CopyingMachine(0, ConnectionError("Name resolution error"), 0)
             stop = StopAfter(3)
-            cloud_remote.periodic_fetch(stop, lambda: cloud_common.fetch_results(m, "remote-logs", d, quiet=True))
+            cloud_remote.periodic_fetch(stop, lambda: cloud_staging.fetch_results(m, "remote-logs", d, quiet=True))
             self.assertEqual(stop.calls, 4)     # three copies, then stopped
             self.assertEqual(len(m.calls), 6)   # 3 copies x (log directory + run output)
             # The copies that arrived are still on this machine after the outage.
@@ -1824,8 +1817,8 @@ class PeriodicFetch(unittest.TestCase):
     def test_a_periodic_copy_never_raises_on_a_failed_transfer(self):
         m = FakeMachine(23)
         with tempfile.TemporaryDirectory() as d:
-            cloud_common.fetch_results(m, "remote-logs", d, quiet=True)  # nonzero rsync exit: ignored
-            cloud_common.fetch_oracle_results(m, os.path.join(d, "oracle"), quiet=True)
+            cloud_staging.fetch_results(m, "remote-logs", d, quiet=True)  # nonzero rsync exit: ignored
+            cloud_staging.fetch_oracle_results(m, os.path.join(d, "oracle"), quiet=True)
         self.assertEqual(len(m.calls), 4)  # logdir + output + oracle files + oracle.out
         self.assertTrue(all(c[1].get("check") is False for c in m.calls))
 
@@ -1835,9 +1828,9 @@ class FetchReceipt(unittest.TestCase):
     (HARNESS-06)."""
 
     def test_the_stamp_is_utc_and_none_without_a_fetch(self):
-        self.assertIsNone(cloud_common.fetch_stamp(None))
-        self.assertIsNone(cloud_common.fetch_stamp(0))
-        self.assertEqual(cloud_common.fetch_stamp(1.0), "1970-01-01T00:00:01Z")
+        self.assertIsNone(cloud_receipt.fetch_stamp(None))
+        self.assertIsNone(cloud_receipt.fetch_stamp(0))
+        self.assertEqual(cloud_receipt.fetch_stamp(1.0), "1970-01-01T00:00:01Z")
 
 
 class CloudReceipt(unittest.TestCase):
@@ -1859,7 +1852,7 @@ class CloudReceipt(unittest.TestCase):
         return m
 
     def test_a_launched_receipt_binds_the_revision_the_bins_and_the_exit(self):
-        r = cloud_common.cloud_receipt(self.args(), "a" * 40, 0, phases={"boot": 1.0, "bench": 2.0},
+        r = cloud_receipt.cloud_receipt(self.args(), "a" * 40, 0, phases={"boot": 1.0, "bench": 2.0},
                                        rust="1.90", crates="/c", machine=self.machine(),
                                        bins=[("base", "b" * 40, "")], then_results=[], fetched_at=1.0, currency="CNY")
         self.assertEqual(r["rev"], "a" * 40)
@@ -1875,9 +1868,9 @@ class CloudReceipt(unittest.TestCase):
         # A refused or failed launch that already fetched something must not
         # vanish: the receipt states the exit status and keeps the failure
         # visible, with only the fields a machine could state omitted.
-        r = cloud_common.cloud_receipt(self.args(), "a" * 40, cloud_common.INFRA_FAIL, phases={}, rust="1.90",
+        r = cloud_receipt.cloud_receipt(self.args(), "a" * 40, cloud_config.INFRA_FAIL, phases={}, rust="1.90",
                                        crates="/c", machine=None, bins=[], then_results=[], fetched_at=None, currency="CNY")
-        self.assertEqual(r["verify_exit"], cloud_common.INFRA_FAIL)
+        self.assertEqual(r["verify_exit"], cloud_config.INFRA_FAIL)
         self.assertNotIn("instance", r)
         self.assertNotIn("wall_s", r)
         self.assertEqual(r["phases_s"], {})
@@ -1889,18 +1882,16 @@ class RemoteDeadline(unittest.TestCase):
 
     def test_no_deadline_without_a_launch_time(self):
         m = mock.Mock(spec=[])
-        self.assertIsNone(cloud_common.remote_deadline(m, 1000.0))
-        self.assertEqual(cloud_common.deadline_cmd(["bash", "x.sh"], None), ["bash", "x.sh"])
+        self.assertIsNone(cloud_staging.remote_deadline(m, 1000.0))
 
     def test_deadline_boundaries_before_at_and_after_the_fetch_margin(self):
         # HARNESS-08: no floor below the fetch margin. A positive budget this
         # close to the dead-man's switch started a job whose results could not
         # be copied back before the shutdown (2026-10-07).
         m = mock.Mock(dead_at=10_000.0)
-        self.assertEqual(cloud_common.remote_deadline(m, 10_000.0 - 3600), 3600 - cloud_common.FETCH_MARGIN_SECS)  # before
-        self.assertEqual(cloud_common.remote_deadline(m, 10_000.0 - cloud_common.FETCH_MARGIN_SECS), 0)  # at the cutoff
-        self.assertLess(cloud_common.remote_deadline(m, 10_000.0 - 100), 0)  # inside the margin
-        self.assertEqual(cloud_common.deadline_cmd(["bash", "x.sh"], 120), ["timeout", "--signal=TERM", "--kill-after=30", "120s", "bash", "x.sh"])
+        self.assertEqual(cloud_staging.remote_deadline(m, 10_000.0 - 3600), 3600 - cloud_staging.FETCH_MARGIN_SECS)  # before
+        self.assertEqual(cloud_staging.remote_deadline(m, 10_000.0 - cloud_staging.FETCH_MARGIN_SECS), 0)  # at the cutoff
+        self.assertLess(cloud_staging.remote_deadline(m, 10_000.0 - 100), 0)  # inside the margin
 
     def test_the_pre_fix_floor_is_the_known_bad_state(self):
         # HARNESS-11 fail-repair-pass on one fixture: the known bad state is the
@@ -1908,20 +1899,20 @@ class RemoteDeadline(unittest.TestCase):
         # plain remaining time (negative there).
         m = mock.Mock(dead_at=10_000.0)
         now = 10_000.0 - 100
-        self.assertEqual(max(60, int(m.dead_at - cloud_common.FETCH_MARGIN_SECS - now)), 60)  # pre-fix: started a doomed job
-        self.assertEqual(cloud_common.remote_deadline(m, now), 100 - cloud_common.FETCH_MARGIN_SECS)  # repaired: refused
+        self.assertEqual(max(60, int(m.dead_at - cloud_staging.FETCH_MARGIN_SECS - now)), 60)  # pre-fix: started a doomed job
+        self.assertEqual(cloud_staging.remote_deadline(m, now), 100 - cloud_staging.FETCH_MARGIN_SECS)  # repaired: refused
 
     def test_expired_deadline_starts_no_remote_job(self):
         # HARNESS-08: at or past the cutoff nothing is started, so the instance
         # is released with the time left to fetch what earlier passes produced.
         with mock.patch.object(cloud_staging, 'log'):
-            for when, dead_at in (('at the cutoff', 1000.0 + cloud_common.FETCH_MARGIN_SECS),
+            for when, dead_at in (('at the cutoff', 1000.0 + cloud_staging.FETCH_MARGIN_SECS),
                                   ('past the cutoff', 1100.0)):
                 with self.subTest(when=when):
                     m = mock.Mock(dead_at=dead_at)
-                    with mock.patch.object(cloud_common.time, 'time', return_value=1000.0):
-                        with self.assertRaises(cloud_common.InfraError) as raised:
-                            cloud_common.run_remote_verify(m, ["python3", "verify.py", "--release"])
+                    with mock.patch.object(time, 'time', return_value=1000.0):
+                        with self.assertRaises(cloud_config.InfraError) as raised:
+                            cloud_staging.run_remote_verify(m, ["python3", "verify.py", "--release"])
                     self.assertIn('no time left to start a remote job', str(raised.exception))
                     m.ssh.assert_not_called()
 
@@ -1931,12 +1922,12 @@ class RemoteDeadline(unittest.TestCase):
         m = mock.Mock(dead_at=5000.0, env={})
         m.ssh_cmd.return_value = ['ssh', 'host']
         m.ssh.return_value = mock.Mock(returncode=0, stdout='0\n')
-        with mock.patch.object(cloud_common.time, 'time', return_value=1000.0), \
+        with mock.patch.object(time, 'time', return_value=1000.0), \
              mock.patch.object(cloud_staging, 'subprocess') as subprocess_mod, \
              mock.patch.object(cloud_staging, 'log'):
             subprocess_mod.PIPE = object()
             subprocess_mod.Popen.return_value.stdout = iter([])
-            code, logdir = cloud_common.run_remote_verify(m, ["python3", "verify.py", "--release"])
+            code, logdir = cloud_staging.run_remote_verify(m, ["python3", "verify.py", "--release"])
         self.assertEqual((code, logdir), (0, None))
         start = next(c.args[0] for c in m.ssh.call_args_list if 'nohup sh -c' in c.args[0])
         self.assertIn('deadline_at = 4700.0', start)  # converted remotely at the actual start
@@ -1955,7 +1946,7 @@ SECOND_OFFER = Offer(0.6, "ap-shanghai", "ap-shanghai-3", "SA5.MEDIUM4", 2)
 THIRD_OFFER = Offer(0.7, "ap-shanghai", "ap-shanghai-4", "SA5.MEDIUM4", 2)
 
 
-class BootMachine(cloud_common.Machine):
+class BootMachine(cloud_transport.Machine):
     """A Machine whose ssh wait answers without a connection and records the
     allowlist state as it is at that moment."""
 
@@ -1994,7 +1985,7 @@ class BootProvider:
     def wait_ready(self, m):
         self.order.append("wait_ready")
         if self.fail == "wait_ready":
-            raise cloud_common.InfraError("boot failed")
+            raise cloud_config.InfraError("boot failed")
 
     def check_deadman(self, m):
         self.order.append("check_deadman")
@@ -2024,7 +2015,7 @@ def dead_first_provider(order, dead=("ins-1",)):
     def wait_ready(m):
         order.append("wait_ready")
         if m.id in dead:
-            raise cloud_common.InfraError("ssh did not come up (ports 22, 443, 2222)")
+            raise cloud_config.InfraError("ssh did not come up (ports 22, 443, 2222)")
 
     provider.launch, provider.wait_ready = launch, wait_ready
     return provider
@@ -2111,7 +2102,7 @@ class BootPhase(SessionCase):
         ledger = mock.Mock()
         session = self.session(ledger=ledger)
         rc = session.run()
-        self.assertEqual(rc, cloud_common.INFRA_FAIL)
+        self.assertEqual(rc, cloud_config.INFRA_FAIL)
         self.assertEqual(self.provider.terminated, ["ins-1"])
         self.assertFalse(session.launched_ids)         # nothing of this launch is left
         ledger.release_dead_boot.assert_called_once_with("worker", 1000.0, "ins-1")
@@ -2136,7 +2127,7 @@ class BootPhase(SessionCase):
     def test_a_second_dead_boot_stops_instead_of_paying_for_a_third_offer(self):
         provider = dead_first_provider(self.order, dead=("ins-1", "ins-2"))
         session = self.session(provider=provider, offers=[BOOT_OFFER, SECOND_OFFER, THIRD_OFFER])
-        with self.assertRaises(cloud_common.InfraError) as raised:
+        with self.assertRaises(cloud_config.InfraError) as raised:
             self.boot(session)
         self.assertIn("no offer left to retry", str(raised.exception))
         self.assertEqual(provider.terminated, ["ins-1", "ins-2"])
@@ -2145,11 +2136,11 @@ class BootPhase(SessionCase):
 
     def test_an_interrupt_stops_the_session_without_a_traceback(self):
         provider = BootProvider(self.order, fail="wait_ready")
-        provider.wait_ready = lambda m: (_ for _ in ()).throw(cloud_common.Interrupted("signal 15"))
+        provider.wait_ready = lambda m: (_ for _ in ()).throw(cloud_config.Interrupted("signal 15"))
         session = self.session(provider=provider)
         with mock.patch.object(cloud_session, "terminate_until_gone", return_value=True) as release:
             rc = session.run()
-        self.assertEqual(rc, cloud_common.INFRA_FAIL)
+        self.assertEqual(rc, cloud_config.INFRA_FAIL)
         self.assertEqual(release.call_args.args[1].id, "ins-1")
 
     def test_a_boot_release_that_fails_is_reported_not_raised(self):
@@ -2162,7 +2153,7 @@ class BootPhase(SessionCase):
              mock.patch.object(cloud_session, "terminate_until_gone", return_value=False), \
              mock.patch("builtins.print") as printed:
             rc = session.run()
-        self.assertEqual(rc, cloud_common.INFRA_FAIL)   # never 0 over a live instance
+        self.assertEqual(rc, cloud_config.INFRA_FAIL)   # never 0 over a live instance
         self.assertIn("COULD NOT RELEASE ins-1",
                       "\n".join(c.args[0] for c in printed.call_args_list if c.args))
 
@@ -2173,7 +2164,7 @@ class BootPhase(SessionCase):
              mock.patch.object(cloud_session, "terminate_until_gone", side_effect=RuntimeError("api down")), \
              mock.patch.object(cloud_session, "warning") as warned:
             rc = session.run()
-        self.assertEqual(rc, cloud_common.INFRA_FAIL)
+        self.assertEqual(rc, cloud_config.INFRA_FAIL)
         self.assertIn("terminate ins-1 failed", warned.call_args.args[0])
 
 
@@ -2181,7 +2172,7 @@ class SessionReceipt(SessionCase):
     """Every invocation that produced a result directory leaves its receipt."""
 
     def receipt(self):
-        return cloud_common.read_receipt(self.dir)
+        return cloud_receipt.read_receipt(self.dir)
 
     def boot_failed_session(self):
         """A session whose launch never produced an instance (the provider's
@@ -2196,9 +2187,9 @@ class SessionReceipt(SessionCase):
         # launch whose instance never appeared left no evidence and the consumer
         # fell back to the newest directory by mtime.
         rc = self.boot_failed_session().run()
-        self.assertEqual(rc, cloud_common.INFRA_FAIL)
+        self.assertEqual(rc, cloud_config.INFRA_FAIL)
         receipt = self.receipt()
-        self.assertEqual(receipt["verify_exit"], cloud_common.INFRA_FAIL)
+        self.assertEqual(receipt["verify_exit"], cloud_config.INFRA_FAIL)
         self.assertEqual(receipt["rev"], "a" * 40)
         self.assertNotIn("instance", receipt)          # no machine ever came up
         self.assertNotIn("setup", receipt["phases_s"])   # the boot never finished
@@ -2208,11 +2199,11 @@ class SessionReceipt(SessionCase):
         # so a reader of a partial copy knows up to when it is complete.
         session = self.session()
         session.fetched_at = 1.0
-        with mock.patch.object(cloud_remote, "setup_remote", side_effect=cloud_common.InfraError("no toolchain")), \
+        with mock.patch.object(cloud_remote, "setup_remote", side_effect=cloud_config.InfraError("no toolchain")), \
              mock.patch.object(cloud_remote, "Machine", functools.partial(BootMachine, order=self.order)), \
              mock.patch.object(cloud_session, "terminate_until_gone", return_value=True):
             rc = session.run()
-        self.assertEqual(rc, cloud_common.INFRA_FAIL)
+        self.assertEqual(rc, cloud_config.INFRA_FAIL)
         receipt = self.receipt()
         self.assertEqual(receipt["fetched_at"], "1970-01-01T00:00:01Z")
         self.assertEqual(receipt["instance"], "ins-1")
@@ -2369,7 +2360,7 @@ class EntrypointAdapters(testkit.GuardedTestCase):
     """`run_checked` hands the session the two adapters the phase modules must
     not import (HARNESS-03: a library never imports the CLI). The lookup happens
     when the run starts and not at import, which is why a test that patches the
-    entrypoint's own name still patches what the boot phase calls."""
+    live adapter still patches what the boot phase calls."""
 
     def plan_of(self, ssh_proxy="none"):
         """The (plan, hooks, patched names) `run_checked` builds for one launch.
@@ -2390,7 +2381,7 @@ class EntrypointAdapters(testkit.GuardedTestCase):
              mock.patch.object(cloud_verify, "make_provider", return_value=provider), \
              mock.patch.object(cloud_verify, "LaunchLedger", return_value=mock.MagicMock()), \
              mock.patch.object(cloud_verify, "ensure_local_key", return_value=False) as key, \
-             mock.patch.object(cloud_verify, "launch_with_quota_wait") as launch, \
+             mock.patch.object(cloud_admission, "launch_with_quota_wait") as launch, \
              mock.patch.object(cloud_verify, "Session") as session_cls:
             cloud_verify.run_checked(a, cloud_verify.Cancel())
         return session_cls.call_args.args[1], session_cls.call_args.args[3], session_cls, launch, key
@@ -2410,7 +2401,7 @@ class EntrypointAdapters(testkit.GuardedTestCase):
 
     def test_run_checked_hands_the_session_its_own_adapters(self):
         plan, hooks, session_cls, launch, key = self.plan_of()
-        self.assertIs(hooks.launch, launch)           # the boot phase launches through this module's name
+        self.assertIs(hooks.launch, launch)           # the boot phase launches through the live adapter
         self.assertIs(hooks.key, key)
         self.assertEqual((plan.sha, plan.owner), ("a" * 40, "worker"))
         self.assertEqual([o.price for o in plan.offers], [0.5])
@@ -2480,7 +2471,7 @@ class DryRun(unittest.TestCase):
     def test_it_plans_renders_both_decisions_and_launches_nothing(self):
         offers = [Offer(0.5, "ap-shanghai", "ap-shanghai-2", "SA5.MEDIUM4", 2, deprioritized=True),
                   Offer(0.4, "ap-shanghai", "ap-shanghai-3", "SA5.SMALL2", 2)]
-        self.assertEqual(cloud_setup.offer_lines(cloud_common.rank_offers(offers), "CNY"),
+        self.assertEqual(cloud_setup.offer_lines(cloud_config.rank_offers(offers), "CNY"),
                          ["  spot SA5.SMALL2 (2 vCPUs) ap-shanghai-3: 0.4000 CNY/h",
                           "  spot SA5.MEDIUM4 (2 vCPUs) ap-shanghai-2: 0.5000 CNY/h (tried last)"])
         provider = mock.Mock(min_lifetime_minutes=7, currency="CNY")
@@ -2565,12 +2556,12 @@ class OperatorAllowlist(testkit.GuardedTestCase):
         self.addCleanup(warn.stop)
         # The real Machine.run, with only the child process faked: the ssh,
         # rsync and git-over-ssh argv shapes are the production ones.
-        run = mock.patch.object(cloud_common.subprocess, "run")
+        run = mock.patch.object(subprocess, "run")
         self.child = run.start()
         self.addCleanup(run.stop)
 
     def machine(self, provider, ips=(OLD_IP,), attach=True):
-        m = cloud_common.Machine(provider, Offer(0.16, "ap-shanghai", "ap-shanghai-5", "SA5.4XLARGE32", 16))
+        m = cloud_transport.Machine(provider, Offer(0.16, "ap-shanghai", "ap-shanghai-5", "SA5.4XLARGE32", 16))
         m.id, m.ip, m.proxy = "ins-1", "1.2.3.4", None
         if attach:
             m.access = cloud_allowlist.SshAccess(provider, m, list(ips), sleep=lambda secs: None)
@@ -2734,7 +2725,34 @@ class OperatorAllowlist(testkit.GuardedTestCase):
         self.assertFalse(cloud_allowlist.over_ssh(["python3", "verify.py"]))
 
 
-class AllowlistProviders(testkit.GuardedTestCase):
+class ProviderFixtures:
+    """The three provider doubles shared by the provider-side cases."""
+
+    def _with_tccli(self, fake):
+        patcher = mock.patch.object(cloud_tencent, "tccli", fake)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return fake
+
+    def _with_aliyun(self, responses):
+        cli = mock.Mock()
+        cli.calls = []
+        cli.side_effect = lambda product, api, region=None, *a, **kw: (
+            cli.calls.append((product, api, list(a))), responses.get(api, {}))[1]
+        patcher = mock.patch.object(cloud_aliyun, "aliyun", cli)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return cli
+
+    def _aws(self, ec2):
+        aws = cloud_aws.AwsProvider()
+        patcher = mock.patch.object(aws, "ec2", return_value=ec2)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return aws
+
+
+class AllowlistProviders(ProviderFixtures, testkit.GuardedTestCase):
     """The provider side of the recovery: the security-group change must only
     ever ADD this machine's current address to this project's own group. No
     rule is revoked, no group is created, nothing is opened to 0.0.0.0/0 and
@@ -2787,7 +2805,7 @@ class AllowlistProviders(testkit.GuardedTestCase):
 
     def test_tencent_missing_group_is_an_infra_error_not_a_new_group(self):
         f = self._with_tccli(FakeTccli({"DescribeSecurityGroups": {"SecurityGroupSet": []}}))
-        with self.assertRaises(cloud_common.InfraError):
+        with self.assertRaises(cloud_config.InfraError):
             cloud_tencent.TencentProvider().allow_ssh(mock.Mock(region="ap-shanghai", id="ins-1"), [NEW_IP])
         self.assertEqual(f.apis(), ["DescribeSecurityGroups"])   # nothing was created
 
@@ -2877,32 +2895,6 @@ class AllowlistProviders(testkit.GuardedTestCase):
             with mock.patch.object(aws, "ec2", return_value=ec2):
                 self.assertEqual(aws.instance_state(m), "gone")
 
-    # --- the three fakes the provider cases above need ---
-
-    def _with_tccli(self, fake):
-        patcher = mock.patch.object(cloud_tencent, "tccli", fake)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return fake
-
-    def _with_aliyun(self, responses):
-        cli = mock.Mock()
-        cli.calls = []
-        cli.side_effect = lambda product, api, region=None, *a, **kw: (
-            cli.calls.append((product, api, list(a))), responses.get(api, {}))[1]
-        patcher = mock.patch.object(cloud_aliyun, "aliyun", cli)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return cli
-
-    def _aws(self, ec2):
-        aws = cloud_aws.AwsProvider()
-        patcher = mock.patch.object(aws, "ec2", return_value=ec2)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return aws
-
-
 class AliyunCapacity(testkit.GuardedTestCase):
     """The 200-rule Aliyun limit counts ingress and egress together; only
     ingress rules enter the planner, and capacity refusal happens before any
@@ -2940,7 +2932,7 @@ class AliyunCapacity(testkit.GuardedTestCase):
              mock.patch.object(cloud_aliyun, "log"), mock.patch.object(cloud_aliyun, "warning"), \
              contextlib.redirect_stdout(io.StringIO()):
             if ingress == 197:
-                with self.assertRaises(cloud_common.InfraError) as raised:
+                with self.assertRaises(cloud_config.InfraError) as raised:
                     action(p)
                 self.assertIn("limit 200", str(raised.exception))
             else:
@@ -2960,7 +2952,7 @@ class AliyunCapacity(testkit.GuardedTestCase):
                     self.run_case(ingress, egress, action)
 
 
-class SharedSecurityGroup(testkit.GuardedTestCase):
+class SharedSecurityGroup(ProviderFixtures, testkit.GuardedTestCase):
     """The reconcile a *launch* runs on the shared ssh group.
 
     `tlx-verify-ssh` is one group per region, used by every owner on this
@@ -3143,32 +3135,6 @@ class SharedSecurityGroup(testkit.GuardedTestCase):
         ec2.authorize_security_group_ingress.assert_called_once_with(GroupId="sg-1", IpPermissions=[
             {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22,
              "IpRanges": [{"CidrIp": f"{NEW_IP}/32", "Description": self.A}]}])
-
-    # --- the fakes the cases above need ---
-
-    def _with_tccli(self, fake):
-        patcher = mock.patch.object(cloud_tencent, "tccli", fake)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return fake
-
-    def _with_aliyun(self, responses):
-        cli = mock.Mock()
-        cli.calls = []
-        cli.side_effect = lambda product, api, region=None, *a, **kw: (
-            cli.calls.append((product, api, list(a))), responses.get(api, {}))[1]
-        patcher = mock.patch.object(cloud_aliyun, "aliyun", cli)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return cli
-
-    def _aws(self, ec2):
-        aws = cloud_aws.AwsProvider()
-        patcher = mock.patch.object(aws, "ec2", return_value=ec2)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return aws
-
 
 if __name__ == "__main__":
     unittest.main()

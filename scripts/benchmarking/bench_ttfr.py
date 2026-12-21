@@ -44,13 +44,10 @@ from benchmarking.report import best
 from benchmarking.tlcbase import load_tlc_baseline
 import tempdirs
 
-import json, math, os, shutil, sys, tempfile, threading, time
+import json, math, os, shutil, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
 from tlxlib import ROOT
-
-# Seconds to wait after a TLC run before measuring tlx.
-TLC_SETTLE_S = 1.0
 
 # Explicit exit statuses of `bench.py ttfr` (see the module docstring).
 EXIT_OK = 0
@@ -263,7 +260,7 @@ def run(a):
         tw = t.get("wall_s") if t.get("result") != "timeout" else None
         cap = max(a.cap_factor * (tw or a.tlc_timeout), a.cap_min)
         args = ["-workers", "1"] + bench_models.bench_flags(m)
-        from benchmarking.bench_records import content_digest
+        from benchmarking.baselines import content_digest
         digest = content_digest(m)
         rec = {"tlc": t, "tlc_oracle": short(m.get("tlc") or {}), "cap_s": round(cap, 1), "bins": {}}
         for name, path in bins.items():
@@ -330,7 +327,8 @@ def run(a):
     status, counts = outcome(ms, out)
     out["outcome"] = {"status": status, **counts}
     json.dump(out, open(a.out, "w"), indent=1, sort_keys=True)
-    from benchmarking.bench_records import ingest, generate
+    from benchmarking.bench_records import generate
+    from benchmarking.legacy import ingest
     ingest(a.out)
     generate(refresh=True)
     report(out, a.near, False)
@@ -435,7 +433,8 @@ def merged(files):
 
 
 def run_report(a):
-    from benchmarking.bench_records import ingest, generate
+    from benchmarking.bench_records import generate
+    from benchmarking.legacy import ingest
     for filename in a.file:
         ingest(filename if os.path.exists(filename) else os.path.join(ROOT, filename))
     generate(refresh=True)

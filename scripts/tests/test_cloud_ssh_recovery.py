@@ -14,14 +14,13 @@ import time
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from cloud import cloud_common
 from cloud import cloud_tencent
 from cloud import cloud_aliyun
 from cloud import cloud_aws
 import cloud_verify
 import testkit
-from cloud import allowlist, sgpolicy, remote
-from cloud import allowlist, sgpolicy, remote, staging as cloud_staging, transport as cloud_transport
+from cloud import allowlist, remote
+from cloud import admission as cloud_admission, config as cloud_config, staging as cloud_staging, transport as cloud_transport
 
 OLD, NEW = '203.0.113.10', '203.0.113.20'
 
@@ -50,7 +49,7 @@ class Provider:
 class Recovery(unittest.TestCase):
     def machine(self, provider=None, **kw):
         provider = provider or Provider()
-        m = cloud_common.Machine(provider, cloud_common.Offer(1, 'region', 'zone', 'type', 16))
+        m = cloud_transport.Machine(provider, cloud_config.Offer(1, 'region', 'zone', 'type', 16))
         m.id, m.ip = 'instance-test', '192.0.2.1'
         m.access = allowlist.SshAccess(provider, m, [OLD], sleep=lambda _: None, **kw)
         return m
@@ -87,9 +86,9 @@ class Recovery(unittest.TestCase):
 
     def test_stop_names_provider_state_and_step_attempts(self):
         m = self.machine()
-        with mock.patch.object(cloud_common.subprocess, 'run', return_value=subprocess.CompletedProcess(
+        with mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
                 [], 255, '', 'Operation timed out')), mock.patch.object(allowlist, 'warning'), mock.patch.object(allowlist, 'log'):
-            with self.assertRaises(cloud_common.InfraError) as raised:
+            with self.assertRaises(cloud_config.InfraError) as raised:
                 m.ssh('install packages', capture=True)
         message = str(raised.exception)
         self.assertIn('provider state: running', message)
@@ -160,7 +159,7 @@ class Recovery(unittest.TestCase):
         m.access._sleep = lambda seconds: clock.advance(300)
         down = subprocess.CompletedProcess([], 255, '', 'Operation timed out')
         attempt = mock.Mock(return_value=down)
-        with mock.patch.object(cloud_common.time, 'time', return_value=0), \
+        with mock.patch.object(time, 'time', return_value=0), \
              mock.patch.object(allowlist, 'warning'), mock.patch.object(allowlist, 'log'):
             result = m.access.run(attempt, ['ssh', 'host', 'install packages'])
         self.assertEqual(attempt.call_count, 1)
@@ -183,7 +182,7 @@ class Recovery(unittest.TestCase):
             clock.advance(120)
             return 'running'
         m.provider.instance_state = mock.Mock(side_effect=slow_state)
-        with mock.patch.object(cloud_common.time, 'time', return_value=0), \
+        with mock.patch.object(time, 'time', return_value=0), \
              mock.patch.object(allowlist, 'warning'), mock.patch.object(allowlist, 'log'):
             result = m.access.run(mock.Mock(return_value=subprocess.CompletedProcess([], 255, '', 'Operation timed out')),
                                   ['ssh', 'host', 'install packages'])
@@ -196,7 +195,7 @@ class Recovery(unittest.TestCase):
         m.dead_at = 120
         down = subprocess.CompletedProcess([], 255, '', 'Operation timed out')
         attempt = mock.Mock(return_value=down)
-        with mock.patch.object(cloud_common.time, 'time', return_value=0):
+        with mock.patch.object(time, 'time', return_value=0):
             result = m.access.run(attempt, ['ssh', 'host', 'install packages'])
         self.assertEqual(attempt.call_count, 1)
         self.assertEqual(m.provider.reads, 0)
@@ -241,7 +240,7 @@ class SharedRules:
         if api == 'DeleteSecurityGroupPolicies':
             version = kw['SecurityGroupPolicySet'].get('Version')
             if version is not None and version != str(self.serial):
-                raise cloud_common.InfraError('policy version changed')
+                raise cloud_config.InfraError('policy version changed')
             for i in sorted((r['PolicyIndex'] for r in kw['SecurityGroupPolicySet']['Ingress']), reverse=True):
                 del self.rows[i]
             return {}
@@ -338,9 +337,9 @@ class Prune(unittest.TestCase):
         provider.leftovers.return_value = [('region', 'instance-test', 'RUNNING')]
         ledger = mock.Mock()
         ledger.locked = lambda: contextlib.nullcontext([])
-        with mock.patch.object(cloud_verify, 'check_coordinator'):
-            with self.assertRaises(cloud_common.CloudStop):
-                cloud_verify.prune_security_groups(provider, ledger, ['region'])
+        with mock.patch.object(cloud_admission, 'check_coordinator'):
+            with self.assertRaises(cloud_config.CloudStop):
+                cloud_admission.prune_security_groups(provider, ledger, ['region'])
         provider.prune_ssh_rules.assert_not_called()
         provider.leftovers.assert_called_once_with(['region'])
 
@@ -356,8 +355,8 @@ class Prune(unittest.TestCase):
             events.append('unlocked')
         ledger.locked = locked
         provider.prune_ssh_rules.side_effect = lambda regions: events.append('pruned')
-        with mock.patch.object(cloud_verify, 'check_coordinator'):
-            cloud_verify.prune_security_groups(provider, ledger, ['region'])
+        with mock.patch.object(cloud_admission, 'check_coordinator'):
+            cloud_admission.prune_security_groups(provider, ledger, ['region'])
         self.assertEqual(events, ['locked', 'pruned', 'unlocked'])
 
     def test_shared_prune_preserves_untagged_and_manual_rules_on_every_provider(self):
@@ -393,9 +392,9 @@ class Prune(unittest.TestCase):
         provider.name = 'tencent'
         ledger = mock.Mock()
         ledger.locked = lambda: contextlib.nullcontext([dict(provider='tencent', status='launched', time=time.time())])
-        with mock.patch.object(cloud_verify, 'check_coordinator'):
-            with self.assertRaises(cloud_common.CloudStop):
-                cloud_verify.prune_security_groups(provider, ledger, ['region'])
+        with mock.patch.object(cloud_admission, 'check_coordinator'):
+            with self.assertRaises(cloud_config.CloudStop):
+                cloud_admission.prune_security_groups(provider, ledger, ['region'])
         provider.prune_ssh_rules.assert_not_called()
 
     def test_tencent_version_check_preserves_concurrent_manual_rule(self):
@@ -404,7 +403,7 @@ class Prune(unittest.TestCase):
             group.launch('owner-a', OLD)
         group.after_read = lambda: group.add('22', '192.0.2.5/32', 'manual rule')
         with group.provider('owner-a') as p:
-            with self.assertRaisesRegex(cloud_common.InfraError, 'version changed'):
+            with self.assertRaisesRegex(cloud_config.InfraError, 'version changed'):
                 p.prune_ssh_rules(['region'])
         self.assertEqual(len(group.rows), 4)
 
@@ -425,7 +424,7 @@ class Prune(unittest.TestCase):
                     group.add(port, f"198.51.{i // 256}.{i % 256}/32", "manual rule")
                 before = copy.deepcopy(group.rows)
                 with group.provider('owner-a') as p:
-                    with self.assertRaises(cloud_common.InfraError) as raised:
+                    with self.assertRaises(cloud_config.InfraError) as raised:
                         if kind == 'tencent':
                             p.ensure_security_group('region', [NEW])
                         elif kind == 'aliyun':
@@ -445,7 +444,7 @@ class DetachedJob(unittest.TestCase):
             (home / 'tlx-env.sh').write_text('true\n')
             counter = home / 'count'
             job = f"echo ran >> {counter}"
-            script = cloud_common.remote_start_script(job, 'test-token')
+            script = cloud_staging.remote_start_script(job, 'test-token')
             env = dict(os.environ, HOME=directory)
             for _ in range(2):
                 subprocess.run(['sh', '-c', script], env=env, capture_output=True, timeout=10, check=True)
@@ -461,7 +460,7 @@ class DetachedJob(unittest.TestCase):
             (home / 'tlx').mkdir()
             (home / 'tlx-env.sh').write_text('true\n')
             counter = home / 'count'
-            script = cloud_common.remote_start_script(f'echo ran >> {counter}', 'expired-test', deadline_at=time.time() - 1)
+            script = cloud_staging.remote_start_script(f'echo ran >> {counter}', 'expired-test', deadline_at=time.time() - 1)
             subprocess.run(['sh', '-c', script], env=dict(os.environ, HOME=directory),
                            capture_output=True, timeout=10, check=True)
             deadline = time.monotonic() + 5
@@ -511,7 +510,7 @@ class DetachedJob(unittest.TestCase):
 
         with mock.patch.object(cloud_staging.subprocess, 'Popen', side_effect=stream_once), \
              mock.patch.object(cloud_staging, 'log'), mock.patch.object(cloud_staging, 'warning'):
-            code, _ = cloud_common.run_remote_verify(m, ['true'], now=clock, sleep=clock.sleep)
+            code, _ = cloud_staging.run_remote_verify(m, ['true'], now=clock, sleep=clock.sleep)
         self.assertEqual(code, 0)
         self.assertEqual(len(clock.sleeps), 25)
 
@@ -525,8 +524,8 @@ class DetachedJob(unittest.TestCase):
         with mock.patch.object(cloud_staging.subprocess, 'Popen') as child, \
              mock.patch.object(cloud_staging, 'log'), mock.patch.object(cloud_staging, 'warning'):
             child.return_value.stdout = iter([])
-            with self.assertRaisesRegex(cloud_common.InfraError, 'final result fetch'):
-                cloud_common.run_remote_verify(m, ['true'], now=clock, sleep=clock.sleep)
+            with self.assertRaisesRegex(cloud_config.InfraError, 'final result fetch'):
+                cloud_staging.run_remote_verify(m, ['true'], now=clock, sleep=clock.sleep)
         self.assertEqual(clock(), 200)
         self.assertEqual(len(clock.sleeps), 40)
 
@@ -539,7 +538,7 @@ class DetachedJob(unittest.TestCase):
         with mock.patch.object(cloud_staging.subprocess, 'Popen') as child, \
              mock.patch.object(cloud_staging, 'log'), mock.patch.object(cloud_staging, 'warning'):
             child.return_value.stdout = iter([])
-            code, _ = cloud_common.run_remote_verify(m, ['true'], now=clock, sleep=clock.sleep)
+            code, _ = cloud_staging.run_remote_verify(m, ['true'], now=clock, sleep=clock.sleep)
         self.assertEqual(code, 0)
         self.assertEqual(len(clock.sleeps), 25)
 
@@ -551,8 +550,8 @@ class DetachedJob(unittest.TestCase):
         with mock.patch.object(cloud_staging.subprocess, 'Popen') as child, \
              mock.patch.object(cloud_staging, 'log'), mock.patch.object(cloud_staging, 'warning'):
             child.return_value.stdout = iter([])
-            with self.assertRaises(cloud_common.InfraError) as raised:
-                cloud_common.run_remote_verify(m, ['true'], now=clock, sleep=clock.sleep)
+            with self.assertRaises(cloud_config.InfraError) as raised:
+                cloud_staging.run_remote_verify(m, ['true'], now=clock, sleep=clock.sleep)
         self.assertEqual(clock(), 100)
         self.assertIn('provider state: running', str(raised.exception))
         self.assertIn('before the dead-man', str(raised.exception))
@@ -565,7 +564,7 @@ class DetachedJob(unittest.TestCase):
             return subprocess.CompletedProcess([], 0 if clock() > 700 else 255, b'', b'Operation timed out')
         m.run.side_effect = attempt
         with mock.patch.object(cloud_transport, 'warning'):
-            cloud_common.required_rsync(m, ['rsync', '-e', 'ssh', 'remote', 'local'], 'results',
+            cloud_transport.required_rsync(m, ['rsync', '-e', 'ssh', 'remote', 'local'], 'results',
                                         sleep=clock.sleep, monotonic=clock)
         self.assertEqual(m.run.call_count, 4)
 
@@ -573,15 +572,15 @@ class DetachedJob(unittest.TestCase):
     def test_expired_transfer_deadline_starts_no_io(self):
         m = mock.Mock()
         m.run.return_value = subprocess.CompletedProcess([], 0, b'', b'')
-        with self.assertRaises(cloud_common.InfraError):
-            cloud_common.required_rsync(m, ['rsync', '-e', 'ssh', 'src', 'dst'], 'results',
+        with self.assertRaises(cloud_config.InfraError):
+            cloud_transport.required_rsync(m, ['rsync', '-e', 'ssh', 'src', 'dst'], 'results',
                                         deadline=0, monotonic=lambda: 1)
         m.run.assert_not_called()
 
     def test_final_transfer_passes_deadline_to_each_transport_attempt(self):
         m = mock.Mock()
         m.run.return_value = subprocess.CompletedProcess([], 0, b'', b'')
-        cloud_common.required_rsync(m, ['rsync', '-e', 'ssh', 'src', 'dst'], 'results',
+        cloud_transport.required_rsync(m, ['rsync', '-e', 'ssh', 'src', 'dst'], 'results',
                                     deadline=50, monotonic=lambda: 1)
         self.assertEqual(m.run.call_args.kwargs['ssh_deadline'], 50)
 
@@ -590,8 +589,8 @@ class DetachedJob(unittest.TestCase):
         for factory, fn in [(remote._bench_fetcher, 'fetch_bench_results'),
                             (remote._oracle_fetcher, 'fetch_oracle_results'),
                             (lambda m, d: remote._results_fetcher(m, d)[0], 'fetch_results')]:
-            with self.subTest(fetcher=fn), mock.patch.object(cloud_common.time, 'time', return_value=1000), \
-                 mock.patch.object(cloud_common.time, 'monotonic', return_value=0), mock.patch.object(remote, fn) as fetch:
+            with self.subTest(fetcher=fn), mock.patch.object(time, 'time', return_value=1000), \
+                 mock.patch.object(time, 'monotonic', return_value=0), mock.patch.object(remote, fn) as fetch:
                 factory(m, 'local')(False)
                 self.assertEqual(fetch.call_args.kwargs['deadline'], 3600)
 

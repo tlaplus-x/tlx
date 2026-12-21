@@ -15,7 +15,7 @@ import time
 
 from tlxlib import ROOT, git
 from harness.storage import atomic_json_replace, file_lock
-from cloud.config import AdmissionRefused, CloudStop, Interrupted, Cancelled, owner_tag, warning
+from cloud.config import AdmissionRefused, CloudStop, Interrupted, owner_tag, warning
 
 def _resolve_git_path(path):
     return os.path.realpath(path if os.path.isabs(path) else os.path.join(ROOT, path))

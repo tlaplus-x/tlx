@@ -7,7 +7,6 @@ bound, while provider calls share a locked, recharging rate budget across the
 parallel setup and periodic result-copy threads. The final failed result carries
 its own diagnosis so another thread cannot overwrite the STOP's explanation.
 """
-import os
 import re
 import time
 import threading

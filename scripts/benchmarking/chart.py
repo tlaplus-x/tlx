@@ -167,16 +167,6 @@ def _select_cohorts_with_keys(groups, instance):
             for (category, mode, workers), entries in candidates[:5]]
 
 
-def _select_cohorts(groups, instance):
-    """Select paired 1w/16w default-mode cohorts for `instance`.
-
-    When both 1w and 16w exist for a suite, restrict both rows to the exact
-    intersection of matched models so 1w and 16w always compare identical sets.
-    Falls back to the largest non-deprecated groups on synthetic fixtures.
-    """
-    return [(label, entries) for label, _key, entries in _select_cohorts_with_keys(groups, instance)]
-
-
 def _select_distribution(cohorts):
     """Select the primary suite for Panel (b)'s speedup distribution."""
     primary_label = f'{PAIRED_COHORTS[0][2]} 1w'

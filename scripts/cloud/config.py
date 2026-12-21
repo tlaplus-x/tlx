@@ -14,7 +14,7 @@ import os
 import re
 import time
 
-from tlxlib import ROOT, git, fmt_secs
+from tlxlib import git
 
 KEY_FILE = os.path.expanduser("~/.ssh/tlx-verify")
 INFRA_FAIL = 3

@@ -395,12 +395,6 @@ def remote_deadline(m, now):
     return int(dead_at - FETCH_MARGIN_SECS - now)
 
 
-def deadline_cmd(args, secs):
-    """`args` run under timeout(1) for `secs` seconds (TERM, then KILL 30 s
-    later); unchanged without a deadline."""
-    return args if secs is None else ["timeout", "--signal=TERM", "--kill-after=30", f"{secs}s", *args]
-
-
 def remote_start_script(cmd, token, deadline_at=None):
     """A replayable detached start, identified once per pass.
 

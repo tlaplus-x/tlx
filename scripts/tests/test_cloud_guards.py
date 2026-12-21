@@ -1,6 +1,6 @@
 """Cloud and local load policies: fake providers, no network."""
 import unittest.mock
-import contextlib, concurrent.futures, io, json, os, subprocess, sys, tempfile, threading, unittest
+import contextlib, concurrent.futures, io, json, os, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -8,9 +8,8 @@ import bench
 from benchmarking import machine as bench_machine
 from benchmarking import tlcbase
 from benchmarking.commands import tlcbase as tlcbase_pass
-from cloud import cloud_common as common
-from cloud import cloud_common as common
 from cloud import config as cloud_config
+from cloud import ledger as cloud_ledger, staging as cloud_staging
 import cloud_verify as cloud
 import tlc
 import tlxlib
@@ -18,20 +17,20 @@ import tlxlib
 
 class CloudGuards(unittest.TestCase):
     def test_owner_tag_is_collision_resistant(self):
-        self.assertEqual(cloud.owner_tag("feature/a"), "feature/a")
-        self.assertNotEqual(cloud.owner_tag("a?b"), cloud.owner_tag("a*b"))
-        self.assertLessEqual(len(cloud.owner_tag("x" * 200)), 64)
+        self.assertEqual(cloud_config.owner_tag("feature/a"), "feature/a")
+        self.assertNotEqual(cloud_config.owner_tag("a?b"), cloud_config.owner_tag("a*b"))
+        self.assertLessEqual(len(cloud_config.owner_tag("x" * 200)), 64)
 
     def test_more_than_two_launches_succeed_within_spend_cap_and_override_is_logged(self):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = cloud.LaunchLedger(os.path.join(tmp, "ledger.json"))
-            offer = common.Offer(1, "r", "z", "t", 16)
+            offer = cloud_config.Offer(1, "r", "z", "t", 16)
             a = cloud.parse_args([])
             for iid in ("i1", "i2", "i3", "i4", "i5"):
                 with ledger.launch("owner", a, offer) as entry:
                     entry["instance"] = iid
             self.assertEqual(ledger.recent_launches("owner"), 5)
-            with self.assertRaises(common.CloudStop) as raised:
+            with self.assertRaises(cloud_config.CloudStop) as raised:
                 with ledger.launch("owner", a, offer):
                     self.fail("launch beyond 5 CNY cap allowed")
             self.assertEqual(raised.exception.code, 25)
@@ -45,7 +44,7 @@ class CloudGuards(unittest.TestCase):
     def test_grant_allows_long_lane_without_short_launches_consuming_it(self):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = cloud.LaunchLedger(os.path.join(tmp, "ledger.json"))
-            offer = common.Offer(0.2, "r", "z", "t", 16)
+            offer = cloud_config.Offer(0.2, "r", "z", "t", 16)
             short_a = cloud.parse_args([])
             long_a = cloud.parse_args(["--max-minutes", "180"])
             with ledger.launch("owner", short_a, offer) as entry:
@@ -59,7 +58,7 @@ class CloudGuards(unittest.TestCase):
             # Short <=60m launches did not consume the 180m grant.
             with ledger.launch("owner", long_a, offer) as entry:
                 entry["instance"] = "i4"
-            with self.assertRaises(common.CloudStop):
+            with self.assertRaises(cloud_config.CloudStop):
                 with ledger.launch("owner", long_a, offer):
                     self.fail("second long launch beyond the grant allowed")
 
@@ -68,15 +67,15 @@ class CloudGuards(unittest.TestCase):
         makes it named, so a long grant without one is refused, and on-demand billing stays out."""
         with tempfile.TemporaryDirectory() as tmp:
             ledger = cloud.LaunchLedger(os.path.join(tmp, "ledger.json"))
-            offer = common.Offer(1, "r", "z", "t", 16)
+            offer = cloud_config.Offer(1, "r", "z", "t", 16)
             for iid in ("i1", "i2"):
                 with ledger.launch("owner", cloud.parse_args([]), offer) as entry:
                     entry["instance"] = iid
             self.assertEqual(ledger.recent_launches("owner"), 2)
-            with self.assertRaises(common.CloudStop) as raised:
+            with self.assertRaises(cloud_config.CloudStop) as raised:
                 ledger.grant("owner", "coordinator grant", minutes=240)
             self.assertIn("--reason", str(raised.exception))
-            with self.assertRaises(common.CloudStop):
+            with self.assertRaises(cloud_config.CloudStop):
                 ledger.grant("owner", "a named heavy job", minutes=cloud.MAX_LONG_GRANT_MINUTES + 1)
             # a ten-hour lane also costs more than the base cap, so the grant carries its budget
             row = ledger.grant("owner", "named heavy TLC oracle lane", minutes=600, budget_cny=20)
@@ -84,7 +83,7 @@ class CloudGuards(unittest.TestCase):
             a = cloud.parse_args(["--max-minutes", "600"])
             with ledger.launch("owner", a, offer) as entry:      # the long grant admits the launch
                 entry["instance"] = "i3"
-            with self.assertRaises(common.CloudStop):
+            with self.assertRaises(cloud_config.CloudStop):
                 with ledger.launch("owner", a, offer):
                     self.fail("a second launch beyond the grant was allowed")
 
@@ -101,25 +100,25 @@ class CloudGuards(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = cloud.LaunchLedger(os.path.join(tmp, "ledger.json"))
             a = cloud.parse_args([])
-            with self.assertRaises(common.CloudStop):
-                with ledger.launch("owner", a, common.Offer(1, "ap-shanghai", "z", "t", 16)):
-                    raise common.CloudStop("LimitExceeded.UserSpotQuota", 20)
-            with self.assertRaises(common.CloudStop) as raised:
-                with ledger.launch("owner", a, common.Offer(1, "ap-guangzhou", "z", "t", 16)):
+            with self.assertRaises(cloud_config.CloudStop):
+                with ledger.launch("owner", a, cloud_config.Offer(1, "ap-shanghai", "z", "t", 16)):
+                    raise cloud_config.CloudStop("LimitExceeded.UserSpotQuota", 20)
+            with self.assertRaises(cloud_config.CloudStop) as raised:
+                with ledger.launch("owner", a, cloud_config.Offer(1, "ap-guangzhou", "z", "t", 16)):
                     self.fail("launched in another region after a quota refusal")
             self.assertEqual(raised.exception.code, 20)
-            with ledger.launch("owner", a, common.Offer(1, "ap-shanghai", "z", "t", 16)) as entry:
+            with ledger.launch("owner", a, cloud_config.Offer(1, "ap-shanghai", "z", "t", 16)) as entry:
                 entry["instance"] = "i1"  # the same region may be retried once the quota frees
-            with ledger.launch("other", a, common.Offer(1, "ap-guangzhou", "z", "t", 16)) as entry:
+            with ledger.launch("other", a, cloud_config.Offer(1, "ap-guangzhou", "z", "t", 16)) as entry:
                 entry["instance"] = "i2"  # other owners are unaffected
             a.budget_override = "coordinator moved this run"
-            with ledger.launch("owner", a, common.Offer(1, "ap-guangzhou", "z", "t", 16)) as entry:
+            with ledger.launch("owner", a, cloud_config.Offer(1, "ap-guangzhou", "z", "t", 16)) as entry:
                 entry["instance"] = "i3"
 
     def test_launch_budget_is_atomic_across_processes(self):
         with tempfile.TemporaryDirectory() as tmp:
             script = ("import sys; sys.path.insert(0, sys.argv[1]); import cloud_verify as c; "
-                      "from cloud.cloud_common import CloudStop, Offer\n"
+                      "from cloud.config import CloudStop, Offer\n"
                       "try:\n"
                       " with c.LaunchLedger(sys.argv[2]).launch('owner', c.parse_args([]), Offer(2,'r','z','t',16)) as row:\n"
                       "  row['instance'] = 'fake'\n"
@@ -134,10 +133,10 @@ class CloudGuards(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = cloud.LaunchLedger(os.path.join(tmp, "ledger"))
             a = cloud.parse_args(["--provider", "tencent"])
-            offer = common.Offer(1, "r", "z", "t", 16)
-            with self.assertRaises(common.CloudStop):
+            offer = cloud_config.Offer(1, "r", "z", "t", 16)
+            with self.assertRaises(cloud_config.CloudStop):
                 with ledger.launch("owner", a, offer):
-                    raise common.InfraError("LimitExceeded.UserSpotQuota")
+                    raise cloud_config.InfraError("LimitExceeded.UserSpotQuota")
             self.assertEqual(ledger.recent_launches("owner"), 0)
             with ledger.launch("owner", a, offer):
                 pass   # Unknown outcome after a lost connection stays reserved.
@@ -147,29 +146,29 @@ class CloudGuards(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = cloud.LaunchLedger(os.path.join(tmp, "ledger"))
             a = cloud.parse_args(["--provider", "tencent"])
-            offer = common.Offer(3, "r", "z", "t", 16)
+            offer = cloud_config.Offer(3, "r", "z", "t", 16)
             with ledger.launch("owner", a, offer) as entry:
                 entry["instance"] = "first"
-            with self.assertRaisesRegex(common.CloudStop, "5 CNY"):
+            with self.assertRaisesRegex(cloud_config.CloudStop, "5 CNY"):
                 with ledger.launch("owner", a, offer):
                     self.fail("cost budget exceeded")
 
     def test_budget_expiry_sizes_and_minutes(self):
         with tempfile.TemporaryDirectory() as tmp:
             ledger = cloud.LaunchLedger(os.path.join(tmp, "ledger"))
-            offer = common.Offer(1, "r", "z", "big", 64)
+            offer = cloud_config.Offer(1, "r", "z", "big", 64)
             a = cloud.parse_args([])
             for modify in ({}, {"max_minutes": 61}, {"max_minutes": 0}):
                 for key, value in modify.items():
                     setattr(a, key, value)
-                with self.assertRaises(common.CloudStop):
+                with self.assertRaises(cloud_config.CloudStop):
                     ledger.check([], "owner", a, offer)
             a = cloud.parse_args(["--full", "--allow-big"])
             ledger.check([], "owner", a, offer)
             a = cloud.parse_args(["--allow-big"])
-            with self.assertRaises(common.CloudStop):
+            with self.assertRaises(cloud_config.CloudStop):
                 ledger.check([], "owner", a, offer)
-            with patch.object(cloud.time, "time", return_value=50000):
+            with patch.object(time, "time", return_value=50000):
                 self.assertEqual(ledger.recent_launches("owner", [{"owner": "owner", "time": 1, "status": "launched"}]), 0)
 
     def test_mine_list_and_cleanup_ignore_others(self):
@@ -186,17 +185,17 @@ class CloudGuards(unittest.TestCase):
         provider.leftovers.return_value = [("r", "mine", "RUNNING")]
         self.assertEqual(cloud.manage_instances(provider, a, "owner"), 0)
         self.assertEqual(provider.terminate.call_args.args[0].id, "mine")
-        with self.assertRaises(common.CloudStop):
+        with self.assertRaises(cloud_config.CloudStop):
             cloud.manage_instances(provider, cloud.parse_args(["--cleanup"]), "owner")
 
     def test_messages_and_stop_codes(self):
         stream = io.StringIO()
         with contextlib.redirect_stdout(stream):
-            common.warning("no CAM role")
+            cloud_config.warning("no CAM role")
         self.assertTrue(stream.getvalue().startswith("WARNING (not a stop condition):"))
         for msg, code in (("LimitExceeded.UserSpotQuota", 20), ("risk control", 21),
                           ("Forbidden", 22), ("launch refused", 23), ("account mismatch", 24)):
-            error = common.CloudStop(msg)
+            error = cloud_config.CloudStop(msg)
             self.assertEqual(error.code, code)
             self.assertTrue(str(error).startswith("STOP:"))
 
@@ -204,7 +203,7 @@ class CloudGuards(unittest.TestCase):
         for code in (20, 21, 22, 23, 24, 25):
             output = io.StringIO()
             with patch.object(cloud, "parse_args", return_value=object()), \
-                 patch.object(cloud, "run", side_effect=common.CloudStop("test refusal", code)), \
+                 patch.object(cloud, "run", side_effect=cloud_config.CloudStop("test refusal", code)), \
                  contextlib.redirect_stdout(output):
                 self.assertEqual(cloud.main(), code)
                 self.assertTrue(output.getvalue().startswith("STOP:"))
@@ -216,7 +215,7 @@ class CloudGuards(unittest.TestCase):
              patch.object(cloud_tencent, "identity", return_value={}), patch.object(cloud_config, "git", return_value="feature/a"):
             tencent = cloud_tencent.TencentProvider()
             aliyun = cloud_aliyun.AliyunProvider()
-            offer = common.Offer(1, "r", "z", "t", 16)
+            offer = cloud_config.Offer(1, "r", "z", "t", 16)
             tags = tencent.base_params(offer, "img", "sg", "subnet", "vpc", "key", "token")["TagSpecification"][0]["Tags"]
             self.assertIn({"Key": "tlx-owner", "Value": "feature/a"}, tags)
             machine = Mock(offer=offer, token="token")
@@ -236,8 +235,8 @@ class CloudGuards(unittest.TestCase):
 
     def test_worker_cannot_override(self):
         with patch.object(cloud, "git", side_effect=["/git/worktrees/a", "/git"]):
-            with self.assertRaises(common.CloudStop):
-                cloud.check_override("test")
+            with self.assertRaises(cloud_config.CloudStop):
+                cloud_ledger.check_override("test", git_fn=cloud.git)
 
 
 class LocalGuards(unittest.TestCase):
@@ -266,8 +265,8 @@ class LocalGuards(unittest.TestCase):
         # The baseline key commits to the caller's heap request (none = the JVM
         # default) and never to the marker, so the stored default-heap
         # baselines stay reusable and a pinned-heap run cannot satisfy them.
-        # `cached_tlc` is authoritative in `benchmarking.baselines`
-        # (`bench_records` only re-exports it), so patch the library module.
+        # `cached_tlc` is authoritative in `benchmarking.baselines`, so patch
+        # the library module.
         import benchmarking.baselines
         model = {"id": "M", "tla": "M.tla", "cfg": "M.cfg"}
         keys = []
@@ -286,12 +285,12 @@ class LocalGuards(unittest.TestCase):
             model = {"id": "M", "tla": "M.tla", "cfg": "M.cfg", "source": "fixture"}
             raw = {"result": "success", "distinct": 1, "wall_s": 7, "cpu_s": 8, "maxrss_mib": 10}
             a = argparse.Namespace(workers="1", missing=False, collect=True, out=out, force=False, timeout=1, slice="")
-            from benchmarking import bench_records
+            from benchmarking import legacy
             with patch.object(tlcbase_pass, "tlcbase_models", return_value={"M": model}), \
                  patch.object(bench_machine, "jvm_info", return_value={}), \
                  patch.object(bench_machine, "git_commit", return_value="fixture"), \
                  patch.object(tlcbase_pass, "tlc_measured", return_value=raw), \
-                 patch.object(bench_records, "ingest"):
+                 patch.object(legacy, "ingest"):
                 bench.cmd_tlcbase(a)
             with open(out) as stream:
                 header = json.load(stream)
@@ -384,8 +383,7 @@ class LocalGuards(unittest.TestCase):
 class HarnessUpload(unittest.TestCase):
     def test_the_whole_harness_is_uploaded(self):
         # A partial overlay (bench.py without bench_profile.py) crashed a cloud run.
-        from cloud import cloud_common
-        names = [os.path.basename(p) for p in cloud_common.harness_files()]
+        names = [os.path.basename(p) for p in cloud_staging.harness_files()]
         for required in ("bench.py", "bench_profile.py", "bench_suite.py", "verify.py", "tlxlib.py", "corpus.py", "tlc.py"):
             self.assertIn(required, names)
         self.assertTrue(all(n.endswith(".py") for n in names))
@@ -394,7 +392,6 @@ class HarnessUpload(unittest.TestCase):
         # A module under scripts/<package>/ must keep its path in the upload
         # manifest, or the remote import breaks (HARNESS-13). __pycache__ never
         # travels.
-        from cloud import cloud_common
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             package = root / "scripts" / "cloud"
@@ -404,7 +401,7 @@ class HarnessUpload(unittest.TestCase):
             (package / "__pycache__").mkdir()
             (package / "__pycache__" / "store.cpython-314.pyc").write_bytes(b"\0")
             (root / "scripts" / "bench.py").write_text("")
-            files = cloud_common.harness_files(root)
+            files = cloud_staging.harness_files(root)
             self.assertIn(os.path.join("scripts", "cloud", "store.py"), files)
             self.assertIn(os.path.join("scripts", "cloud", "__init__.py"), files)
             self.assertIn(os.path.join("scripts", "bench.py"), files)
@@ -415,10 +412,9 @@ class HarnessUpload(unittest.TestCase):
     def test_checked_forwards_extra_run_keywords(self):
         # The upload passes cwd= so rsync's -R resolves source-relative paths
         # from the repository root.
-        from cloud import cloud_common
         m = Mock()
         m.run.return_value = Mock(returncode=0, stdout="done\n", stderr="")
-        self.assertEqual(cloud_common.checked(m, ["rsync"], "upload", cwd="/repo"), "done")
+        self.assertEqual(cloud_staging.checked(m, ["rsync"], "upload", cwd="/repo"), "done")
         kwargs = m.run.call_args.kwargs
         self.assertEqual(kwargs["cwd"], "/repo")
         self.assertTrue(kwargs["capture_output"])

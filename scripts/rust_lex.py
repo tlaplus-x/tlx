@@ -10,7 +10,7 @@ is the single owner of the token boundaries: a trivial iterator over
 It is deliberately a leaf: no imports from the other ``scripts/`` modules.
 """
 import re
-from typing import Iterator, NamedTuple
+from typing import NamedTuple
 
 #: Token kinds used by the scans. Comments and literals are the spans a source
 #: check must not read as code; ``ident`` is a Rust identifier (including raw
@@ -107,8 +107,3 @@ def tokens(source):
                                 end += 1
         yield Token(kind, pos, end)
         pos = end
-
-
-def line_of(source, offset):
-    """The 1-based line containing ``offset``."""
-    return source.count('\n', 0, offset) + 1

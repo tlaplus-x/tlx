@@ -21,9 +21,8 @@ import time
 
 import tempdirs
 from modelcheck import manifest
-from tlxlib import (ROOT, ACTION_REPORT, NATIVE_REPORT, PRED_REPORT, mode_args, model_cwd,
+from tlxlib import (DEFAULT_JOBS, ROOT, ACTION_REPORT, NATIVE_REPORT, PRED_REPORT, mode_args, model_cwd,
                     add_profile_args, build_tlx, profile_of, tlx_env, run_proc)
-from tlc import DEFAULT_JOBS
 
 KINDS = ('actions', 'invariants', 'action_properties')
 GRACE = 1.0

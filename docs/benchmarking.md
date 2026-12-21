@@ -362,7 +362,7 @@ cache policy (both rows record that policy in `provenance.cache`, which the repo
 When the selection already includes a `compile` run with `"-tlc"` in `args` matching the same model,
 workers, remaining arguments, environment and memory limit, `with_companions` skips the redundant
 separate `tlc` run: `tlx check -compile -tlc` executes the exact same unreduced compiled search, and
-`bench_records.py` pairs that eligible `-compile` (`compatibility: true`, `"-tlc"` in `args`) record
+`cohorts.py` pairs that eligible `-compile` (`compatibility: true`, `"-tlc"` in `args`) record
 as the `default` row's unreduced twin when no dedicated `mode: "-tlc"` record is newer.
 That is the like-for-like twin the speedup audit requires: the two rows can be divided without mixing
 machines or cache regimes. The companion's counts are checked against the manifest's pin when
@@ -377,7 +377,7 @@ baseline row. Section 1 describes how the report pairs the two.
 
 - `--missing` filters out runs already satisfied by an eligible canonical record in `bench/records/`
   for the target `(revision, instance_type, content_digest)` (and, under `--with-tlc-companion`, checks
-  whether the matching unreduced twin is already paired via `bench_records.unreduced_twin` or matches
+  whether the matching unreduced twin is already paired via `cohorts.unreduced_twin` or matches
   the exact `twin_key` attributes this run will produce). To keep incremental `--missing` passes from
   clobbering previously ingested records on `ingest`, an explicit `--out` that already exists or owns
   stored records is refused, and omitted `--out` automatically chooses a fresh `-missing-<N>.json`

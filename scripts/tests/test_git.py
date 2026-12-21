@@ -1,7 +1,6 @@
 """Git result payloads and adapter-owned whitespace and failure policy."""
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch

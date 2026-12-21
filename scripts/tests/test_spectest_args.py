@@ -5,7 +5,7 @@ argument handling is exercised).
 
 usage: python3 scripts/tests/test_spectest_args.py [-v]
 """
-import contextlib, io, json, os, sys, tempfile, threading, time, unittest
+import contextlib, io, json, os, sys, tempfile, threading, unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 

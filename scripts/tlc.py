@@ -16,9 +16,9 @@ Conventions shared by the scripts (see docs/configuration.md):
 import argparse
 import tempdirs
 
-import contextlib, json, os, re, shutil, sys, tempfile, threading
+import contextlib, json, os, re, shutil, sys, threading
 
-from tlxlib import ROOT, TP, CLASSPATH_DIRS, DEFAULT_JOBS, run_proc, check_tlc_model, model_cwd
+from tlxlib import ROOT, TP, CLASSPATH_DIRS, run_proc, check_tlc_model, model_cwd
 
 JAVA = os.environ.get("TLX_JAVA", "/opt/homebrew/opt/openjdk@21/bin/java")
 CLASSPATH = os.pathsep.join([os.path.join(TP, "tla2tools.jar"),

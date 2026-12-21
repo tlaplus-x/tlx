@@ -53,7 +53,6 @@ import signal
 import shlex
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 
@@ -441,7 +440,7 @@ def run_tlx(m, binary, args, timeout, env, cg_mib=None):
 
 
 def run_tlc(m, workers, timeout, heap_mib, direct_mib, cg_mib=None):
-    from benchmarking.bench_records import cached_tlc
+    from benchmarking.baselines import cached_tlc
     keyed = {**m, "measurement_constraints": {"heap_mib": heap_mib, "direct_mib": direct_mib, "cgroup_mib": cg_mib}}
     return cached_tlc(keyed, workers, lambda: _collect_tlc(m, workers, timeout, heap_mib, direct_mib, cg_mib))
 
@@ -634,7 +633,7 @@ def run_bins(a, bins):
                 do(f"TLC {fr:g}", lambda: run_tlc(m, w, tlc_timeout, max(256, mib // 2), max(256, mib // 2)))
             elif kind == "tlccg":
                 do(f"TLC cg {fr:g}", lambda: run_tlc(m, w, tlc_timeout, max(256, mib // 2), max(128, mib // 4), cg_mib=mib))
-    from benchmarking.bench_records import ingest
+    from benchmarking.legacy import ingest
     ingest(out)
     print(f"recorded in {os.path.relpath(out, ROOT)}\n")
     print("\n".join(report(h)))

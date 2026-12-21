@@ -8,8 +8,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from cloud import cloud_common as common
-from cloud import cloud_common as common
+from cloud import config as cloud_config
 from cloud import ledger as cloud_ledger, staging as cloud_staging
 import cloud_verify as cloud
 import testkit
@@ -36,7 +35,7 @@ class GrantOwner(testkit.GuardedTestCase):
         self.addCleanup(self.ledger_git.stop)
 
     def test_worker_short_name_is_refused_with_the_correct_branch(self):
-        with self.assertRaises(common.CloudStop) as raised:
+        with self.assertRaises(cloud_config.CloudStop) as raised:
             self.ledger.grant('baseline', 'long oracle lane')
         self.assertEqual(raised.exception.code, 25)
         self.assertIn('--grant feature/baseline', str(raised.exception))
@@ -54,22 +53,22 @@ class GrantOwner(testkit.GuardedTestCase):
                 subprocess.run(['git', '-C', str(self.root), 'branch', branch], check=True)
                 self.ledger.grant(branch, 'oracle lane')
                 rows = json.loads(Path(self.ledger.path).read_text())
-                self.assertEqual(rows[-1]['owner'], common.owner_tag(branch))
-                self.assertIsNotNone(self.ledger.available_grant(rows, common.owner_tag(branch), 60))
+                self.assertEqual(rows[-1]['owner'], cloud_config.owner_tag(branch))
+                self.assertIsNotNone(self.ledger.available_grant(rows, cloud_config.owner_tag(branch), 60))
 
     def test_commitish_is_not_an_owner_branch(self):
         for name in ('HEAD', '--help', 'feature/baseline~0', ''):
-            with self.subTest(owner=name), self.assertRaises(common.CloudStop):
+            with self.subTest(owner=name), self.assertRaises(cloud_config.CloudStop):
                 self.ledger.grant(name, 'oracle lane')
 
     def test_cli_run_refuses_before_creating_a_grant(self):
         with mock.patch.object(cloud, 'LaunchLedger', return_value=self.ledger), \
-             self.assertRaisesRegex(common.CloudStop, '--grant feature/baseline'):
+             self.assertRaisesRegex(cloud_config.CloudStop, '--grant feature/baseline'):
             cloud.run(cloud.parse_args(['--grant', 'baseline']))
 
     def test_grant_does_not_require_a_current_branch(self):
         detached = mock.patch.object(
-            cloud, 'current_owner', side_effect=common.CloudStop('cloud ownership needs a current git branch', 25))
+            cloud, 'current_owner', side_effect=cloud_config.CloudStop('cloud ownership needs a current git branch', 25))
         with detached, mock.patch.object(cloud, 'LaunchLedger', return_value=self.ledger), \
              contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(cloud.run(cloud.parse_args(['--grant', 'feature/baseline'])), 0)
@@ -93,7 +92,7 @@ class Reconnect(unittest.TestCase):
         with mock.patch.object(cloud_staging.subprocess, 'Popen', side_effect=stream), \
              mock.patch.object(cloud_staging, 'warning'), mock.patch.object(cloud_staging, 'log'), \
              contextlib.redirect_stdout(io.StringIO()):
-            result = common.run_remote_verify(machine, ['true'], now=clock, sleep=clock.sleep)
+            result = cloud_staging.run_remote_verify(machine, ['true'], now=clock, sleep=clock.sleep)
         return result, clock
 
     def test_short_stream_drops_cannot_destroy_a_run_that_emitted_results(self):

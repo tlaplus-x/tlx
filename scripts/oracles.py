@@ -8,7 +8,6 @@ from pathlib import Path
 import subprocess
 
 from harness.storage import atomic_json_replace, file_lock
-from oracle import REFRESH_ORACLES_HINT
 _MISSING = object()
 
 

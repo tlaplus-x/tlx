@@ -77,17 +77,14 @@ time locally (scripts/tlxlib.py), each with -Xmx1g.
 """
 import argparse
 import os
-import random  # Compatibility for existing generator/shrinker consumers.
 import sys
-import time  # Compatibility for existing shrinker consumers.
 import tracecheck
-from modelcheck.results import must
-from tlxlib import (ROOT, DEFAULT_JOBS, add_profile_args, add_result_args, build_tlx,
-                    finish_cases, git, profile_of)
-
-# Compatibility exports for script consumers; implementations live in the
-# state-fuzz library. This entrypoint owns only argument parsing and provisioning.
-from modelcheck.fuzz_spec import *  # noqa: F401,F403
+from modelcheck.fuzz_spec.campaign import run
+from modelcheck.fuzz_spec.constants import MODES
+from modelcheck.fuzz_spec.generation import SpecGen
+from modelcheck.fuzz_spec.render import render
+from modelcheck.fuzz_spec.replay import record
+from tlxlib import ROOT, DEFAULT_JOBS, add_profile_args, add_result_args, build_tlx, git, profile_of
 
 
 def rev_seed():

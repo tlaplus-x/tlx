@@ -14,9 +14,9 @@ import unittest
 from unittest import mock
 
 import check_imports
-from benchmarking import bench_records, records, release, speedup_audit, suite
+from benchmarking import cohorts, records, release, speedup_audit, suite
 from benchmarking.records import evidence, load_records, normalize, record_path, write_records
-from cloud import cloud_common
+from cloud import receipt as cloud_receipt
 
 
 class RevisionMatching(unittest.TestCase):
@@ -39,15 +39,15 @@ class RevisionMatching(unittest.TestCase):
 
     def test_every_reader_uses_the_one_rule(self):
         # (The imports are the assertion: a module that re-defines the rule
-        # fails here, and `cloud_common.same_rev` is a thin base-commit call.)
+        # fails here, and `cloud_receipt.same_rev` is a thin base-commit call.)
         self.assertIs(suite.same_revision, records.same_revision)
         self.assertIs(release.same_revision, records.same_revision)
         # A cloud receipt is an identity check, not a base-commit comparison:
         # a dirty receipt never authorizes a clean launch or a clean binary pin.
-        self.assertFalse(cloud_common.same_rev("abc1234-dirty", "abc1234"))
-        self.assertTrue(cloud_common.same_rev("abc1234-dirty", "abc1234-dirty"))
-        self.assertFalse(cloud_common.same_rev("abc", "abc1234"))
-        self.assertFalse(cloud_common.same_rev("abc1234-dirty", "def5678"))
+        self.assertFalse(cloud_receipt.same_rev("abc1234-dirty", "abc1234"))
+        self.assertTrue(cloud_receipt.same_rev("abc1234-dirty", "abc1234-dirty"))
+        self.assertFalse(cloud_receipt.same_rev("abc", "abc1234"))
+        self.assertFalse(cloud_receipt.same_rev("abc1234-dirty", "def5678"))
 
 
 class EvidenceOrder(unittest.TestCase):
@@ -113,12 +113,12 @@ class ReceiptStrictness(unittest.TestCase):
 
     def test_a_dirty_receipt_does_not_authorize_a_clean_launch(self):
         receipt = self.receipt(rev="a" * 7 + "-dirty")
-        self.assertIsNotNone(cloud_common.receipt_problem(receipt, self.REV, (), 0, self.BENCH))
-        self.assertIsNone(cloud_common.receipt_problem(receipt, "a" * 7 + "-dirty", (), 0, self.BENCH))
+        self.assertIsNotNone(cloud_receipt.receipt_problem(receipt, self.REV, (), 0, self.BENCH))
+        self.assertIsNone(cloud_receipt.receipt_problem(receipt, "a" * 7 + "-dirty", (), 0, self.BENCH))
 
     def test_a_dirty_binary_revision_does_not_match_a_clean_pin(self):
         receipt = self.receipt(bench_bins=[{"name": "rel", "rev": "b" * 7 + "-dirty", "features": ""}])
-        problem = cloud_common.receipt_problem(receipt, self.REV, [("rel", "b" * 7, "")], 0, self.BENCH)
+        problem = cloud_receipt.receipt_problem(receipt, self.REV, [("rel", "b" * 7, "")], 0, self.BENCH)
         self.assertIn("rel@", problem)
 
 
@@ -126,12 +126,12 @@ class PublishedRows(unittest.TestCase):
     """The report's eligible latest-row selection and flagship cohort are shared."""
 
     def test_the_speedup_audit_selects_through_the_report_rule(self):
-        with mock.patch.object(bench_records, "latest_rows", return_value=["rows"]) as latest:
+        with mock.patch.object(cohorts, "latest_rows", return_value=["rows"]) as latest:
             self.assertEqual(speedup_audit.selection(["a", "b"]), ["rows"])
         latest.assert_called_once_with(["a", "b"])
 
     def test_the_release_report_uses_the_reports_flagship_cohort(self):
-        self.assertIs(release.flagship, bench_records.flagship)
+        self.assertIs(release.flagship, cohorts.flagship)
 
 
 class ReceiptExclusion(unittest.TestCase):
@@ -154,7 +154,7 @@ class ReceiptExclusion(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             stale = self.result_dir(root, "run-old")
             current = self.result_dir(root, "run-new")
-            path, _, problem = cloud_common.select_bench_receipt(
+            path, _, problem = cloud_receipt.select_bench_receipt(
                 root, self.REV, bench=["suite --sizes small"], exclude={os.path.basename(stale)})
             self.assertIsNone(problem)
             self.assertEqual(path, current)
@@ -162,7 +162,7 @@ class ReceiptExclusion(unittest.TestCase):
     def test_excluding_everything_authorizes_nothing(self):
         with tempfile.TemporaryDirectory() as root:
             self.result_dir(root, "run-old")
-            _, _, problem = cloud_common.select_bench_receipt(
+            _, _, problem = cloud_receipt.select_bench_receipt(
                 root, self.REV, bench=["suite --sizes small"], exclude={"run-old"})
             self.assertIsNotNone(problem)
 

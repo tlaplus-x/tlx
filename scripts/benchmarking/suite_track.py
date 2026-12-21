@@ -2,7 +2,7 @@
 
 `bench.py track` runs one suite shard on a cloud instance and records what the
 launch's own receipt authorizes; `bench.py suite-merge` joins the shards of one
-run. The receipt validation is `cloud/cloud_common.py`'s `select_bench_receipt`
+run. The receipt validation is `cloud/receipt.py`'s `select_bench_receipt`
 (the release campaign uses the same one), and the copy-into-`bench/history`
 transaction is `benchmarking.legacy.install_history`.
 
@@ -22,13 +22,13 @@ from benchmarking.legacy import install_history
 from benchmarking.records import COMPLETE, evidence_of, same_revision
 from benchmarking.report import compare_runs
 from benchmarking.suite_run import INCONCLUSIVE, exit_status, judge, print_verdict
-from cloud import cloud_common
+from cloud import receipt as cloud_receipt
 from tlxlib import ROOT, git
 
 #: The committed history a suite row is recorded under (`bench/history`).
 HISTORY = runner.HISTORY
 #: Where `cloud_verify.py --bench` leaves each launch's result directory.
-BENCH_RESULTS = os.path.join(ROOT, *cloud_common.BENCH_RESULTS)
+BENCH_RESULTS = os.path.join(ROOT, *cloud_receipt.BENCH_RESULTS)
 
 
 def load_history(directory=None):
@@ -152,17 +152,17 @@ def cmd_track(a):
     bins = [("base", base, "")] if base else []
     # What is already there belongs to an earlier invocation; only the receipt
     # this launch writes may authorize it (HARNESS-06).
-    before = cloud_common.receipt_names(BENCH_RESULTS)
+    before = cloud_receipt.receipt_names(BENCH_RESULTS)
     rc = subprocess.run(cmd, cwd=ROOT).returncode
     # A non-zero cloud_verify exit that is not a suite status produced no verdict
     # to record: a stale PASS file of an earlier run (or a partial copy this run
     # left behind) must not turn an infrastructure refusal, failure or the
     # deadline into a recorded pass (HARNESS-06).
-    if not cloud_common.is_verdict_exit(rc):
+    if not cloud_receipt.is_verdict_exit(rc):
         print(f"cloud_verify exited {rc}: not a suite status (0, 1 or 2), nothing recorded; "
               f"results and receipt, if any, stay in {BENCH_RESULTS}", file=sys.stderr)
         return 3
-    d, _, problem = cloud_common.select_bench_receipt(BENCH_RESULTS, rev, bins, rc,
+    d, _, problem = cloud_receipt.select_bench_receipt(BENCH_RESULTS, rev, bins, rc,
                                                       bench=[args], exclude=before)
     if problem:
         print(f"cloud_verify exited {rc} but no receipt authorizes recording it: {problem}", file=sys.stderr)

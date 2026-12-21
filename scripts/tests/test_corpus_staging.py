@@ -104,7 +104,7 @@ class InvalidUpstreamModels(testkit.GuardedTestCase):
     def test_selection_excludes_only_invalid_configurations_with_reasons(self):
         self.assertEqual([m["id"] for m in corpus.models(60)], list(self.valid_ids))
         for model_id in self.invalid_ids:
-            reason = corpus.INVALID_UPSTREAM_MODELS[model_id]
+            reason = manifest.INVALID_UPSTREAM_MODELS[model_id]
             self.assertIn("MCInit leaves passes unassigned", reason)
             self.assertIn("rejected by TLC and tlx", reason)
             self.assertIn(f"excluded {model_id}: {reason}", self.stderr.getvalue())
@@ -129,7 +129,7 @@ class InvalidUpstreamModels(testkit.GuardedTestCase):
             selected = oracle.select_models(ids=self.invalid_ids)
         for model_id in self.invalid_ids:
             self.assertEqual(selected[model_id]["tlc"], {})
-            self.assertEqual(selected[model_id]["selection_error"], corpus.INVALID_UPSTREAM_MODELS[model_id])
+            self.assertEqual(selected[model_id]["selection_error"], manifest.INVALID_UPSTREAM_MODELS[model_id])
 
 
 class DriverRunDirectory(testkit.GuardedTestCase):

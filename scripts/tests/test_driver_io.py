@@ -6,7 +6,7 @@ from unittest.mock import patch, Mock, call
 from concurrent.futures import ThreadPoolExecutor
 from harness import process as owned_process
 
-import autosym_mutants, contract, corpus, matrix, sanydiff, spectest, tlc, tlxlib, verify_compare
+import autosym_mutants, corpus, matrix, sanydiff, spectest, tlc, tlxlib, verify_compare
 
 
 def fake_proc(stdout="", returncode=0, stderr=""):

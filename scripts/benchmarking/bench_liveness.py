@@ -19,7 +19,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 
 from benchmarking import measurement
 from tlxlib import ROOT, interp_args, run_proc, tlx_env
@@ -172,7 +171,7 @@ ClockSettles == \\E k \\in 1..{n}: <>[](hr = k)
                         else:
                             row['complete'] = False
                         checkpoint(row)
-    from benchmarking.bench_records import ingest
+    from benchmarking.legacy import ingest
     ingest(output)
     if any(not r['complete'] for r in result['runs'] if r['binary'] == 'after'):
         note = f' ({len(budget.skipped)} pass(es) skipped at the deadline)' if budget.skipped else ''

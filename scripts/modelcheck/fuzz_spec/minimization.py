@@ -7,7 +7,7 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 
-from modelcheck.fuzz_expr import shrink_candidates, shrink_ty
+from modelcheck.fuzz_expr.shrink import shrink_candidates, shrink_ty
 from modelcheck.results import must
 from tlxlib import ROOT
 from .artifacts import save_regression

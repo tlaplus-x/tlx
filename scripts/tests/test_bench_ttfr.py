@@ -142,7 +142,7 @@ class EndToEnd(unittest.TestCase):
              patch.object(runner, 'tlx', side_effect=fake_tlx), \
              patch.object(runner, 'wait_builds'), \
              patch.object(bench_machine, 'tla2tools_info', return_value={'revision': 'test'}), \
-             patch('benchmarking.bench_records.ingest'), patch('benchmarking.bench_records.generate'), \
+             patch('benchmarking.legacy.ingest'), patch('benchmarking.bench_records.generate'), \
              contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             status = bench_ttfr.run(args)
         history = json.loads(Path(self.out).read_text()) if os.path.exists(self.out) else None

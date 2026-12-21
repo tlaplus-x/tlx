@@ -110,82 +110,8 @@ def compare_runs(ra, rb, *, metric="wall", threshold=0.05, max_noise=0.05, min_d
 
 
 
-def parse_table(text):
-    """The model rows of an existing results file: [(model, line)] in order."""
-    rows, header = [], False
-    for line in text.splitlines():
-        if not line.startswith("|"):
-            continue
-        cells = [c.strip() for c in line.strip().strip("|").split("|")]
-        if cells and cells[0] == "model":
-            header = True
-        elif header and cells and cells[0] and not set(cells[0]) <= set("-: "):
-            rows.append((cells[0], line))
-    return rows
-
-
-
-def merge_rows(existing, new, order):
-    """`existing` with the rows of `new` ({model: line}) replaced in place and
-    the models new to the file (`order`) appended; other rows keep their line
-    and position."""
-    out, seen = [], set()
-    for k, line in existing:
-        out.append(new[k] if k in new else line)
-        seen.add(k)
-    out += [new[k] for k in order if k not in seen]
-    return out
-
-
-
-def table_columns(col1, w):
-    """The column names of the tlx vs TLC table (`col1`: the TLC 1w column)."""
-    return ["model", "distinct", col1, f"TLC {w}w", "tlx interp 1w", "tlx compile 1w", f"tlx compile {w}w",
-            "tlx jit 1w", "tlx c 1w", "tlx compile 1w cold", "speedup (1w)", f"speedup ({w}w)", "counts"]
-
-
-
-def render_row(row):
-    """A table line: row = (model, distinct, TLC 1w, TLC Nw, interp 1w, compile 1w,
-    compile Nw, jit 1w, c 1w, cold 1w, counts ok); times may be None."""
-    k, dd, t1, tn, i1, c1, cn, jit, c, cold, ok = row
-
-    def f(x):
-        return "-" if x is None else f"{x:.2f}"
-    s1 = f"{t1 / c1:.1f}×" if t1 and c1 else "-"
-    sn = f"{tn / cn:.1f}×" if tn and cn else "-"
-    return f"| {k} | {dd} | {f(t1)} | {f(tn)} | {f(i1)} | {f(c1)} | {f(cn)} | {f(jit)} | {f(c)} | {f(cold)} | {s1} | {sn} | {'✓' if ok else '✗'} |"
-
-
-
 def table_cells(line):
     return [c.strip() for c in line.strip().strip("|").split("|")]
-
-
-
-def table_header(text):
-    """The column names of the first table of a results file (None if none)."""
-    for line in text.splitlines():
-        if line.startswith("| model"):
-            return table_cells(line)
-    return None
-
-
-
-def upgrade_rows(rows, header, cols):
-    """Rows ([(model, line)]) of a table with columns `header` rewritten for
-    the columns `cols` (by name; columns the old table lacks are "-"), e.g.
-    rows kept from a table without the tier columns."""
-    # (The TLC 1w column's label names its source: the same column.)
-    norm = lambda c: "TLC 1w" if c.startswith("TLC 1w") else c
-    if not header or list(map(norm, header)) == list(map(norm, cols)):
-        return rows
-    out = []
-    for k, line in rows:
-        cells = dict(zip(map(norm, header), table_cells(line)))
-        out.append((k, "| " + " | ".join(cells.get(norm(c), "-") for c in cols) + " |"))
-    return out
-
 
 
 def best(rs):

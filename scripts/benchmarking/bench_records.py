@@ -26,24 +26,17 @@ import hashlib
 import json
 from pathlib import Path
 
-from benchmarking import chart as bench_chart, machine as bench_machine, models as bench_models
+from benchmarking import machine as bench_machine, models as bench_models
 
 # The store, its adapters, the keyed baseline cache and the pure report
-# renderers are the library modules under `benchmarking/`. `cached_tlc`,
-# `content_digest` and `ingest` are also re-exported through this module: the
-# disk/liveness/profile/ttfr lanes and `test_storage` still import them from
-# the entrypoint. The library is authoritative for each of them.
-from benchmarking.baselines import cached_tlc, content_digest, historical_match
-from benchmarking.cohorts import (FLAGSHIP, REDUCED_MODES, TWIN_MODE, cold_twin, cold_twin_key, cold_twins,
-                                  eligible, eligible_cold, flagship, is_unreduced_twin, latest_rows, paired_rows,
-                                  scaling_identity, summary_key, twin_key, unreduced_twin, unreduced_twins)
-from benchmarking.legacy import (LEGACY_MARKDOWN, ingest, json_sources, measurement_rows, migrate, missing_input,
+# renderers are the library modules under `benchmarking/`; this entrypoint
+# imports only what its own commands call.
+from benchmarking.baselines import content_digest
+from benchmarking.legacy import (LEGACY_MARKDOWN, json_sources, measurement_rows, migrate, missing_input,
                                  source_bytes, source_measurements)
-from benchmarking.performance_doc import (CHART_PATH, SECTIONS, number, optimizations, reduction_note, ref, render,
-                                          render_chart, rss_ratio, store_file)
-from benchmarking.records import (COMPLETE, KEY_IDENTITY, METRICS, ROOT, VERSION, ArchiveError, apply_receipt,
-                                  digest, dump, evidence, exit_ok, load_records, measurement_key, normalize, peak_rss,
-                                  receipt_revisions, record_path, store_stem, validate)
+from benchmarking.performance_doc import CHART_PATH, render, render_chart
+from benchmarking.records import (KEY_IDENTITY, ROOT, VERSION, ArchiveError, apply_receipt, dump,
+                                  evidence, load_records, measurement_key, normalize, receipt_revisions, store_stem)
 from harness.git import run as run_git
 
 

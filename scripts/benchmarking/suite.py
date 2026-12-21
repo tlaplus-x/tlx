@@ -287,8 +287,8 @@ def _expected_cache(isolate_cache, env=None):
 
 
 def _planned_twin_key(entry, *, revision, instance_type, instance_arch, digest_val, tlc_version, cache):
-    """The `bench_records.twin_key` this suite invocation will produce for `entry`."""
-    from benchmarking import bench_records
+    """The `cohorts.twin_key` this suite invocation will produce for `entry`."""
+    from benchmarking import cohorts
     probe = {
         "model": entry["model"],
         "revision": revision,
@@ -305,13 +305,13 @@ def _planned_twin_key(entry, *, revision, instance_type, instance_arch, digest_v
         },
         "provenance": {"cache": cache},
     }
-    return bench_records.twin_key(probe)
+    return cohorts.twin_key(probe)
 
 
 def _record_satisfies_entry(r, entry, *, revision, instance_type, digest_val, isolate_cache=False,
                             cold_cache=False, instance_arch=None, tlc_version=None):
     """Whether canonical store record `r` satisfies suite `entry`."""
-    from benchmarking import bench_records
+    from benchmarking import cohorts
     if not revision or not instance_type or not digest_val:
         return False
     if (r.get("tool") != "tlx" or r.get("model") != entry["model"]
@@ -332,10 +332,10 @@ def _record_satisfies_entry(r, entry, *, revision, instance_type, digest_val, is
         return False
     check_row = r if not want_env else {**r, "configuration": {**c, "env": None}}
     if cold_cache:
-        if not bench_records.eligible_cold(check_row):
+        if not cohorts.eligible_cold(check_row):
             return False
     else:
-        if not bench_records.eligible(check_row):
+        if not cohorts.eligible(check_row):
             return False
         cache = (r.get("provenance") or {}).get("cache") or {}
         if isolate_cache and cache.get("mode") != "fresh-per-model":
@@ -346,11 +346,11 @@ def _record_satisfies_entry(r, entry, *, revision, instance_type, digest_val, is
     if want_mode == "-tlc":
         if r.get("mode") == "-tlc" and got_args == want_args:
             return True
-        return (bench_records.is_unreduced_twin(r)
+        return (cohorts.is_unreduced_twin(r)
                 and [a for a in got_args if a != "-tlc"] == [a for a in want_args if a != "-tlc"])
     if want_mode == "-compile" and "-tlc" in want_args:
         return (r.get("mode") == "-compile" and got_args == want_args
-                and bench_records.is_unreduced_twin(r))
+                and cohorts.is_unreduced_twin(r))
     return r.get("mode") == want_mode and got_args == want_args
 
 
@@ -362,13 +362,13 @@ def filter_missing_entries(es, records, *, revision, instance_type, digests,
 
     When `with_tlc_companion` is active, a `default` entry and its matching
     unreduced twin must either already be paired in `records` via
-    `bench_records.unreduced_twin` (matching `fresh-per-model` when
+    `cohorts.unreduced_twin` (matching `fresh-per-model` when
     `isolate_cache` is set), or else any already-present half must match the
-    exact `bench_records.twin_key` that this invocation will produce so the
+    exact `cohorts.twin_key` that this invocation will produce so the
     newly collected half pairs with it.
     """
-    from benchmarking import bench_records
-    twins = bench_records.unreduced_twins(records) if with_tlc_companion else {}
+    from benchmarking import cohorts
+    twins = cohorts.unreduced_twins(records) if with_tlc_companion else {}
     default_identities = set()
     paired_identities = set()
     if with_tlc_companion:
@@ -381,7 +381,7 @@ def filter_missing_entries(es, records, *, revision, instance_type, digests,
                 r, e, revision=revision, instance_type=instance_type,
                 digest_val=digests.get(e["model"]), isolate_cache=isolate_cache,
                 cold_cache=cold_cache, instance_arch=instance_arch, tlc_version=tlc_version)]
-            if any(bench_records.unreduced_twin(r, twins) is not None for r in matches):
+            if any(cohorts.unreduced_twin(r, twins) is not None for r in matches):
                 paired_identities.add(ident)
     missing, satisfied = [], 0
     for e in es:
@@ -402,8 +402,8 @@ def filter_missing_entries(es, records, *, revision, instance_type, digests,
                     e, revision=revision, instance_type=instance_type, instance_arch=instance_arch,
                     digest_val=digests.get(e["model"]), tlc_version=tlc_version, cache=cache)
                 if planned_key is None or not any(
-                        bench_records.twin_key(r) == planned_key
-                        and (not is_twin or bench_records.is_unreduced_twin(r))
+                        cohorts.twin_key(r) == planned_key
+                        and (not is_twin or cohorts.is_unreduced_twin(r))
                         for r in matches):
                     missing.append(e)
                     continue

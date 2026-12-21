@@ -1,6 +1,7 @@
 """Expression generation in state scope, with state-level restrictions."""
-from modelcheck import fuzz_expr as fx
-from modelcheck.fuzz_expr import Gen, Node, P, INT, MV
+from modelcheck.fuzz_expr.exprtypes import INT, MV, SCALAR
+from modelcheck.fuzz_expr.generation import Gen
+from modelcheck.fuzz_expr.node import Node, P
 
 
 def uses_tostring(n):
@@ -48,7 +49,7 @@ class StateGen(Gen):
     # type of a variable (so that comparisons, memberships, quantifiers
     # read the state), and a variable is often used where it fits.
     def scope_types(self, scalar=False):
-        return [ty for n, ty in self.env if n != "@" and ty[0] != "none" and (not scalar or fx.SCALAR(ty))]
+        return [ty for n, ty in self.env if n != "@" and ty[0] != "none" and (not scalar or SCALAR(ty))]
 
     def rand_type(self, d):
         vs = self.scope_types()

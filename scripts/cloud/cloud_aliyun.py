@@ -31,7 +31,7 @@ Safety rules:
     of its owner tag. No launch or transport repair revokes a rule; only an
     explicit coordinator prune on an idle account may remove attributed rules.
 """
-import base64, datetime, json, os, re, time, uuid
+import base64, datetime, json, re, time, uuid
 
 from cloud.config import AccountError, CloudStop, current_owner, stop_code, warning, InfraError, KEY_FILE, Offer, SkipOffer, auto_release_time, deadman_user_data, cloud_identity, latest_prices, log
 from cloud.transport import capture_json, cli_env as transport_env, direct_public_ip

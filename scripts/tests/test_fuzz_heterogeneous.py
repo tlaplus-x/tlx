@@ -4,8 +4,10 @@ import random
 import re
 import unittest
 
-import fuzz_expr as fe
-import fuzz_spec as fs
+from modelcheck.fuzz_expr import (generation as fx_generation, hetero as fx_hetero,
+                                  node as fx_node, shrink as fx_shrink)
+from modelcheck.fuzz_spec import (constants as fs_constants, generation as fs_generation,
+                                  judgment as fs_judgment, render as fs_render, shapes as fs_shapes)
 
 
 OPERATORS = {'cup', 'cap', 'difference', 'subseteq', 'in', 'SUBSET', 'UNION',
@@ -16,19 +18,19 @@ KINDS = {'rec', 'tup', 'set', 'fcn', 'str', 'int', 'mv'}
 class HeterogeneousCoverage(unittest.TestCase):
     def test_expression_quota_and_operator_and_kind_coverage(self):
         for seed in (1, 17, 2026):
-            g = fe.Gen(random.Random(seed))
+            g = fx_generation.Gen(random.Random(seed))
             cases = [g.top() for _ in range(240)]
             mixed = [n for n in cases if n.tag.startswith('heterogeneous:')]
             self.assertEqual(len(mixed), 60)
             self.assertEqual({n.tag.split(':')[1] for n in mixed}, OPERATORS)
-            kinds = {k.ty[0] for n in mixed for k in fe.descendants(n) if k.tag == 'heterogeneous-element'}
+            kinds = {k.ty[0] for n in mixed for k in fx_shrink.descendants(n) if k.tag == 'heterogeneous-element'}
             self.assertEqual(kinds, KINDS)
             for n in mixed:
-                self.assertEqual(fe.node_from_json(n.to_json()).render(), n.render())
-                fe.shrink_candidates(n, random.Random(seed))
+                self.assertEqual(fx_node.node_from_json(n.to_json()).render(), n.render())
+                fx_shrink.shrink_candidates(n, random.Random(seed))
 
     def test_every_operator_reaches_every_kind_pair(self):
-        g = fe.Gen(random.Random(4))
+        g = fx_generation.Gen(random.Random(4))
         seen = {op: set() for op in OPERATORS}
         tokens = {'cup': r'\cup', 'cap': r'\cap', 'difference': ' \\ ',
                   'subseteq': r'\subseteq', 'in': r'\in', 'SUBSET': 'SUBSET',
@@ -36,24 +38,24 @@ class HeterogeneousCoverage(unittest.TestCase):
                   'application': ')[', 'DOMAIN': 'DOMAIN', 'builder': '{h \\in',
                   'map': '[h] : h \\in', 'EXCEPT': 'EXCEPT'}
         for i in range(14 * 21):
-            n, inputs = fe.heterogeneous(g, i)
+            n, inputs = fx_hetero.heterogeneous(g, i)
             op = n.tag.split(':')[1]
             self.assertIn(tokens[op], n.render())
             # Inspect the actual expression, not just unused helper inputs.
-            kinds = frozenset(k.ty[0] for k in fe.descendants(n) if k.tag == 'heterogeneous-element')
+            kinds = frozenset(k.ty[0] for k in fx_shrink.descendants(n) if k.tag == 'heterogeneous-element')
             self.assertEqual(len(kinds), 2, n.render())
             seen[op].add(kinds)
             self.assertEqual(len({k.ty[0] for k in inputs['vF'].kids}), 2)
         self.assertTrue(all(len(pairs) == 21 for pairs in seen.values()), seen)
 
     def test_spec_quota_state_storage_and_operator_coverage(self):
-        specs = [fs.SpecGen(17, i).spec() for i in range(240)]
+        specs = [fs_generation.SpecGen(17, i).spec() for i in range(240)]
         mixed = [s for s in specs if s.features.get('heterogeneous')]
         self.assertEqual(len(mixed), 60)
         self.assertEqual({s.features['heterogeneous'] for s in mixed}, OPERATORS)
         for s in mixed:
             self.assertEqual(len(s.features['heterogeneous_kinds']), 2, s.name)
-            tla, cfg = fs.render(s)
+            tla, cfg = fs_render.render(s)
             if 'vS' in dict(s.vars):
                 self.assertIn('vS = {', tla)
                 self.assertIn('vF = (', tla)
@@ -64,8 +66,8 @@ class HeterogeneousCoverage(unittest.TestCase):
             self.assertIn("r' = ", tla)
             self.assertIn('pc = 0', tla)
             self.assertFalse(s.ok_guards)
-            self.assertLessEqual(math.prod(fs.size(t) for _, t in s.vars), fs.UNIVERSE_CAP)
-            self.assertEqual(fs.render(fs.SpecGen(17, int(s.name.split('_')[1])).spec()), (tla, cfg))
+            self.assertLessEqual(math.prod(fs_shapes.size(t) for _, t in s.vars), fs_constants.UNIVERSE_CAP)
+            self.assertEqual(fs_render.render(fs_generation.SpecGen(17, int(s.name.split('_')[1])).spec()), (tla, cfg))
 
 
 
@@ -84,12 +86,12 @@ class DedicatedProbes(unittest.TestCase):
     }
 
     def sweep(self, seed, n=240):
-        g = fe.Gen(random.Random(seed))
+        g = fx_generation.Gen(random.Random(seed))
         return [g.top() for _ in range(n)]
 
     def test_expression_quotas_and_slots_are_exact(self):
         for seed in (1, 17, 2026):
-            g = fe.Gen(random.Random(seed))
+            g = fx_generation.Gen(random.Random(seed))
             cases = [g.top() for _ in range(240)]
             infinite = [n for n in cases if n.tag.startswith('infinite_fn_isfiniteset:')]
             folds = [n for n in cases if n.tag.startswith('nested_poisoned_fold:')]
@@ -111,15 +113,15 @@ class DedicatedProbes(unittest.TestCase):
                 # The infinite-domain literal stays inline and never enters a type
                 # the shrinker would read from a variable.
                 self.assertFalse(n.lit)
-                self.assertEqual(fe.node_from_json(n.to_json()).render(), text)
-                fe.shrink_candidates(n, random.Random(seed))
+                self.assertEqual(fx_node.node_from_json(n.to_json()).render(), text)
+                fx_shrink.shrink_candidates(n, random.Random(seed))
 
     def test_infinite_specs_render_the_literal_in_next(self):
-        specs = [fs.SpecGen(17, i).spec() for i in range(48)]
+        specs = [fs_generation.SpecGen(17, i).spec() for i in range(48)]
         probes = [s for s in specs if s.features.get('infinite_fn_isfiniteset')]
         self.assertEqual(len(probes), 4)
         for s in probes:
-            tla, cfg = fs.render(s)
+            tla, cfg = fs_render.render(s)
             self.assertIn("r' = ", tla, s.name)
             self.assertIn('pc = 0', tla, s.name)
             self.assertIn('SPECIFICATION Spec', cfg)
@@ -128,7 +130,7 @@ class DedicatedProbes(unittest.TestCase):
     def test_poisoned_fold_chains_cover_forms_depths_and_keep_failing(self):
         for seed in (1, 17):
             folds = [n for n in self.sweep(seed) if n.tag.startswith('nested_poisoned_fold:')]
-            self.assertEqual({n.tag.split(':')[1] for n in folds}, set(fe.POISON_FORMS), seed)
+            self.assertEqual({n.tag.split(':')[1] for n in folds}, set(fx_hetero.POISON_FORMS), seed)
             for n in folds:
                 text = n.render()
                 self.assertIn('(1 \\div 0)', text)
@@ -139,17 +141,17 @@ class DedicatedProbes(unittest.TestCase):
                 bound = [name for pair in re.findall(r'LAMBDA (\w+), (\w+)', text) for name in pair]
                 bound += re.findall(r'LET RECURSIVE (\w+)\(_, _\) \1\((\w+), (\w+)\)', text)[0][1:] if 'LET RECURSIVE' in text else []
                 self.assertEqual(len(bound), len(set(bound)), text)
-                self.assertEqual(fe.node_from_json(n.to_json()).render(), text)
-                fe.shrink_candidates(n, random.Random(seed))
+                self.assertEqual(fx_node.node_from_json(n.to_json()).render(), text)
+                fx_shrink.shrink_candidates(n, random.Random(seed))
 
     def test_poisoned_fold_specs_cover_every_action_context(self):
-        specs = [fs.SpecGen(17, i).spec() for i in range(48)]
+        specs = [fs_generation.SpecGen(17, i).spec() for i in range(48)]
         folds = [s for s in specs if s.features.get('nested_poisoned_fold')]
         self.assertEqual(len(folds), 4)
         self.assertEqual({s.features['nested_poisoned_fold'].split(':')[0] for s in folds},
-                         set(fs.POISON_SURFACES))
+                         set(fs_generation.POISON_SURFACES))
         for s in folds:
-            tla, _ = fs.render(s)
+            tla, _ = fs_render.render(s)
             self.assertIn('ApaFoldSet', tla, s.name)
             self.assertEqual(tla.count('('), tla.count(')'), s.name)
             self.assertEqual(tla.count('['), tla.count(']'), s.name)
@@ -167,9 +169,9 @@ class KnownUnionSizeDefect(unittest.TestCase):
                 'tlc': ('err', self.ERROR), 'tlx': ('ok', 'TRUE'), **kw}
 
     def test_the_union_probe_error_value_pair_is_known(self):
-        for tag in fe.UNION_PROBES:
-            self.assertEqual(fe.known_expression(self.finding(node={**self.NODE, 'g': tag})), 'tlc-union-size-defect')
-            self.assertIn('D-38', fe.HETERO_OPEN['tlc-union-size-defect'])
+        for tag in fx_hetero.UNION_PROBES:
+            self.assertEqual(fx_hetero.known_expression(self.finding(node={**self.NODE, 'g': tag})), 'tlc-union-size-defect')
+            self.assertIn('D-38', fx_hetero.HETERO_OPEN['tlc-union-size-defect'])
 
     def test_any_other_verdict_or_probe_still_surfaces(self):
         for changed in ({'tlx': ('ok', 'FALSE')}, {'tlx': ('err', self.ERROR)},
@@ -178,19 +180,19 @@ class KnownUnionSizeDefect(unittest.TestCase):
                         {'node': {**self.NODE, 'g': 'infinite_fn_isfiniteset:is_finite_set_int_fn'}},
                         {'node': {**self.NODE, 'g': 'heterogeneous:cup'}},
                         {'node': {'t': ['bool'], 'p': [], 'k': []}}):
-            self.assertIsNone(fe.known_expression(self.finding(**changed)), changed)
+            self.assertIsNone(fx_hetero.known_expression(self.finding(**changed)), changed)
 
     def test_the_tag_survives_the_finding_json(self):
-        node = fe.node_from_json(self.finding()['node'])
+        node = fx_node.node_from_json(self.finding()['node'])
         self.assertEqual(node.tag, 'infinite_fn_isfiniteset:is_finite_set_union_rhs')
-        self.assertEqual(fe.node_from_json(node.to_json()).tag, node.tag)
+        self.assertEqual(fx_node.node_from_json(node.to_json()).tag, node.tag)
 
 
 class KnownHeterogeneousFailures(unittest.TestCase):
     def test_only_documented_function_defects_are_expected(self):
         want = {'result': 'error', 'distinct': 1, 'generated': 1, 'depth': 1}
         got = {'result': 'success', 'distinct': 2, 'generated': 2, 'depth': 2}
-        classify = lambda **kw: fs.heterogeneous_issue(
+        classify = lambda **kw: fs_judgment.heterogeneous_issue(
             want, kw.get('got', got), 'interp', 'difference', kw.get('diffs', ['result']),
             kw.get('message', 'Attempted to compare record:'), '', kw.get('kinds', ['rec', 'tup']))
         self.assertEqual(classify(), 'heterogeneous-function-comparison-defect')
@@ -202,36 +204,36 @@ class KnownHeterogeneousFailures(unittest.TestCase):
         f = {'layer': 'compile-vs-interp', 'kind': 'state',
              'problem': 'paranoid: the interpreter fails (Attempted to compare the set x) but compiled code gives true',
              'node': {'t': ['set', ['mixed'], 2], 'k': []}}
-        self.assertIsNone(fe.known_expression(f))
+        self.assertIsNone(fx_hetero.known_expression(f))
 
     def test_expression_defect_requires_function_operands(self):
         node = {'t': ['set', ['mixed'], 2], 'p': ['{', 0, ', ', 1, '}'],
                 'k': [{'t': ['rec', []]}, {'t': ['tup', []]}]}
         f = {'layer': 'interp-vs-tlc', 'kind': 'error-vs-value', 'node': node,
              'tlc': ['err', 'Attempted to compare record: r with non-record f'], 'tlx': ['ok', '{}']}
-        self.assertEqual(fe.known_expression(f), 'heterogeneous-function-comparison-defect')
+        self.assertEqual(fx_hetero.known_expression(f), 'heterogeneous-function-comparison-defect')
         for changed in ({'tlx': ['err', 'division by zero']}, {'layer': 'compile-vs-interp'},
                         {'node': {**node, 'k': [{'t': ['rec', []]}, {'t': ['set', ['int'], 1]}]}}):
-            self.assertIsNone(fe.known_expression({**f, **changed}))
+            self.assertIsNone(fx_hetero.known_expression({**f, **changed}))
 
     def test_live_and_json_probe_kinds_match(self):
         import json
-        n, _ = fe.heterogeneous(fe.Gen(random.Random(1)), 0)
-        self.assertEqual(fe.heterogeneous_function_kinds(n.to_json()),
-                         fe.heterogeneous_function_kinds(json.loads(json.dumps(n.to_json()))))
+        n, _ = fx_hetero.heterogeneous(fx_generation.Gen(random.Random(1)), 0)
+        self.assertEqual(fx_hetero.heterogeneous_function_kinds(n.to_json()),
+                         fx_hetero.heterogeneous_function_kinds(json.loads(json.dumps(n.to_json()))))
 
     def test_function_domains_and_set_map_ranges_retain_the_operand_kinds(self):
         # These nodes have no mixed set literal: the former classifier lost
         # D-31 when functions were keys, or a set-map read a mixed range.
-        g = fe.Gen(random.Random(212270154))
+        g = fx_generation.Gen(random.Random(212270154))
         covered = set()
         for i in range(14 * 21):
-            n, inputs = fe.heterogeneous(g, i)
+            n, inputs = fx_hetero.heterogeneous(g, i)
             expected = {k.ty[0] for k in inputs['vF'].kids}
             if 'rec' in expected and expected <= {'rec', 'tup', 'fcn'}:
-                kinds = fe.heterogeneous_function_kinds(n.to_json())
+                kinds = fx_hetero.heterogeneous_function_kinds(n.to_json())
                 self.assertTrue(expected <= set(kinds), n.render())
-                self.assertTrue(fe.function_comparison_defect(kinds, 'Attempted to compare record:'), n.render())
+                self.assertTrue(fx_hetero.function_comparison_defect(kinds, 'Attempted to compare record:'), n.render())
                 covered.add(n.tag.split(':')[1])
         self.assertEqual(covered, OPERATORS)
 
@@ -239,17 +241,17 @@ class KnownHeterogeneousFailures(unittest.TestCase):
         kids = [{'t': ['int', 2]}, {'t': ['rec', []]}, {'t': ['str']}, {'t': ['tup', []]}]
         node = {'t': ['fcn', ['mixed'], ['mixed'], 2], 'k': kids,
                 'p': ['(', 0, ' :> ', 1, ' @@ ', 2, ' :> ', 3, ')']}
-        kinds = fe.heterogeneous_function_kinds(node)
+        kinds = fx_hetero.heterogeneous_function_kinds(node)
         self.assertEqual(kinds, ['int', 'str'])
-        self.assertFalse(fe.function_comparison_defect(kinds, 'Attempted to compare integer with non-integer'))
+        self.assertFalse(fx_hetero.function_comparison_defect(kinds, 'Attempted to compare integer with non-integer'))
 
     def test_same_domain_function_value_errors_are_not_defects(self):
         node = {'t': ['set', ['mixed'], 2], 'p': ['{', 0, ', ', 1, '}'],
                 'k': [{'t': ['rec', [['a', ['int', 1]]]]},
                       {'t': ['fcn', ['str'], ['bool'], 1]}]}
-        kinds = fe.heterogeneous_function_kinds(node)
-        self.assertFalse(fe.function_comparison_defect(kinds, 'Attempted to compare integer with non-integer TRUE'))
-        self.assertFalse(fe.function_comparison_defect(['tup', 'fcn'], 'Attempted to compare integer with non-integer TRUE'))
+        kinds = fx_hetero.heterogeneous_function_kinds(node)
+        self.assertFalse(fx_hetero.function_comparison_defect(kinds, 'Attempted to compare integer with non-integer TRUE'))
+        self.assertFalse(fx_hetero.function_comparison_defect(['tup', 'fcn'], 'Attempted to compare integer with non-integer TRUE'))
 
 
 if __name__ == '__main__':

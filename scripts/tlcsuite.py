@@ -272,16 +272,6 @@ def scan_java_string_array(text, i):
     return [], True, n
 
 
-def parse_java_args(raw):
-    """Extract literal CLI arguments from the body of a `new String[] { ... }` initializer."""
-    if not raw:
-        return [], False
-    args, nonlit, pos = scan_java_string_array(raw + "}", 0)
-    if pos != len(raw) + 1:
-        return [], True
-    return args, nonlit
-
-
 def _starts_string_expr(text, i):
     if i < len(text) and text[i] == '"':
         return True

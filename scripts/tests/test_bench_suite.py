@@ -6,7 +6,7 @@ from unittest.mock import Mock, patch
 import subprocess
 import argparse, contextlib, io, json, os, shutil, stat, sys, tempfile, unittest
 
-from benchmarking import bench_records as br
+from benchmarking import cohorts, legacy
 from benchmarking.report import compare_runs
 from benchmarking import machine as bench_machine
 from benchmarking import records as store
@@ -15,7 +15,7 @@ from benchmarking import bench_budget
 from benchmarking import bench_suite as S
 from benchmarking import runner, suite as suite_mod, suite_run, suite_track as track
 from benchmarking.commands import run as run_pass
-from cloud import cloud_common
+from cloud import config as cloud_config, staging as cloud_staging
 import testkit
 import tlxlib
 
@@ -340,10 +340,10 @@ class SampleContract(unittest.TestCase):
                 write(os.path.join(root, "bench", "h.json"), json.dumps(
                     {"suite": True, "repeat": requested, "commit": "abc1234",
                      "runs": {"small:A/one:compile:1w": {**rec, "content_digest": "verified-input"}}}))
-                migrated, = br.migrate(root)
+                migrated, = legacy.migrate(root)
             with self.subTest(case=key):
                 self.assertEqual(migrated["provenance"]["repetitions"], {"requested": requested, "completed": len(rec["walls"])})
-                self.assertEqual(br.eligible(migrated), expect_eligible)
+                self.assertEqual(cohorts.eligible(migrated), expect_eligible)
 
 
 class Comparator(unittest.TestCase):
@@ -1027,7 +1027,7 @@ class TrackReceipt(testkit.GuardedTestCase):
         # exited with an infrastructure code: the exit status decides, so the
         # stale PASS is not adopted (the pre-fix code read only the file).
         self.result_dir("run-old", self.receipt(bins=[("base", self.BASE, "")]), self.suite_history())
-        for rc in (cloud_common.INFRA_FAIL, 20, 23, cloud_common.DEADLINE_RC):
+        for rc in (cloud_config.INFRA_FAIL, 20, 23, cloud_staging.DEADLINE_RC):
             with self.subTest(exit=rc):
                 self.result_dir(f"run-{rc}", self.receipt(exit_code=rc, bins=[("base", self.BASE, "")]),
                                 self.suite_history())
@@ -1782,7 +1782,7 @@ class ShardingSchedulingAndMissing(testkit.GuardedTestCase):
         self.assertEqual(satisfied_short, 0)
         self.assertEqual([(e["model"], e["mode"]) for e in missing_short],
                          [("ext/Medium", "default"), ("ext/Medium", "tlc")])
-        # Mixed 40-char / 12-char halves do not pair in bench_records.unreduced_twin and must NOT report 0 missing.
+        # Mixed 40-char / 12-char halves do not pair in cohorts.unreduced_twin and must NOT report 0 missing.
         fast_es = [e for e in es if e["model"] == "ext/Fast"]
         mixed_rev = [
             self._stored_row("ext/Fast", mode="default", rev=full_rev, cache_mode="fresh-per-model"),

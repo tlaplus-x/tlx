@@ -1,15 +1,14 @@
 """End-to-end provider request deadlines used by SSH recovery."""
 import concurrent.futures
-import io
-import contextlib
 import subprocess
 import sys
+import time
 from pathlib import Path
 import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from cloud import cloud_common
+from cloud import config as cloud_config
 from cloud import transport, allowlist
 import testkit
 
@@ -66,10 +65,10 @@ class RequestDeadline(unittest.TestCase):
             clock.advance(160)
             return 'running'
         provider.instance_state.side_effect = state
-        m = cloud_common.Machine(provider, cloud_common.Offer(1, 'r', 'z', 't', 16))
+        m = transport.Machine(provider, cloud_config.Offer(1, 'r', 'z', 't', 16))
         m.id, m.dead_at = 'instance-test', 400
         access = allowlist.SshAccess(provider, m, ['203.0.113.1'], now=clock, sleep=clock.sleep)
-        with mock.patch.object(cloud_common.time, 'time', return_value=0), \
+        with mock.patch.object(time, 'time', return_value=0), \
              mock.patch.object(allowlist, 'warning'), mock.patch.object(allowlist, 'log'):
             result = access.run(mock.Mock(return_value=subprocess.CompletedProcess([], 255, '', 'Operation timed out')),
                                 ['ssh', 'host', 'install packages'])

@@ -14,6 +14,7 @@ step-back review of the harness's test infrastructure):
   mixin on top of ``unittest.TestCase``; harness tests should use it.
 """
 import inspect
+import re
 import unittest
 from unittest import mock
 
@@ -21,6 +22,20 @@ from unittest import mock
 # ``_active_patches`` is a module-level list every patcher appends to on
 # ``start()`` and removes from on ``stop()``; its length is the leak signal.
 _ACTIVE_PATCHES = mock._patch._active_patches
+
+
+def split_workflow_jobs(text: str) -> dict[str, str]:
+    """Slice a GitHub Actions workflow into per-job text blocks under ``jobs:``."""
+    match = re.search(r"^jobs:\n", text, re.M)
+    if not match:
+        raise AssertionError("workflow has no jobs: section")
+    body = text[match.end():]
+    headers = list(re.finditer(r"^  ([A-Za-z0-9_-]+):\n", body, re.M))
+    jobs = {}
+    for index, header in enumerate(headers):
+        end = headers[index + 1].start() if index + 1 < len(headers) else len(body)
+        jobs[header.group(1)] = body[header.start():end]
+    return jobs
 
 
 class FakeClock:

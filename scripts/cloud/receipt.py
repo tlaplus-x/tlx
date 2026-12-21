@@ -12,7 +12,7 @@ import shlex
 import time
 
 from benchmarking.records import same_revision
-from cloud.config import ROOT
+from tlxlib import ROOT
 from harness import storage
 
 # Where a launch writes its result directory, relative to the checkout root.

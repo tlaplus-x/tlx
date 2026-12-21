@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """No personal cloud identities in tracked files: account IDs, RAM/CAM ARNs,
 instance / security group / VPC IDs, email addresses. The real identities
-belong in the git-ignored local cloud config (cloud.cloud_common.cloud_identity,
+belong in the git-ignored local cloud config (cloud.config.cloud_identity,
 docs/cloud-verification.md).
 
 usage: python3 scripts/tests/test_no_cloud_ids.py [-v]

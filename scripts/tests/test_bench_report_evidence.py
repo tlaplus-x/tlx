@@ -26,7 +26,7 @@ import sys
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from benchmarking import bench_records as br
+from benchmarking import performance_doc
 import unshipped
 from benchmarking.records import normalize
 
@@ -76,7 +76,7 @@ class ReportEvidence(unittest.TestCase):
         tx = record()
         tc = record(tool='tlc', mode='-tlc', revision=None, tlc_version='1813307', workers=1, id='tlc1')
         tx['baseline'] = tc['id']
-        text = br.render([tx, tc], {'models': []})
+        text = performance_doc.render([tx, tc], {'models': []})
         # The record is named - revision, instance, date and the store file ...
         self.assertIn('../bench/records/', text)
         self.assertIn('../bench/tlc-baselines/', text)

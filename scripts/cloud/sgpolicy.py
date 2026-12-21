@@ -41,20 +41,6 @@ def names_owner(description):
             and len(description) > len(PREFIX) + 1)
 
 
-def is_ours(description, owner):
-    """Whether `description` is the one *this* owner writes. An owner-less run
-    (a detached checkout) owns nothing: it must not revoke a rule it cannot
-    claim."""
-    return bool(owner) and description == describe(owner)
-
-
-def revocable(rule, owner):
-    """This owner's own rule, and one the provider can name back when it
-    revokes it. A rule without a handle (an address family or rule kind whose
-    id the provider did not return) stays: it is not worth guessing at."""
-    return rule.ref is not None and is_ours(rule.description, owner)
-
-
 def owner_now(owner):
     """The owner a run tags its rules with: the owner it was launched under,
     or the current branch's tag. A lookup that fails gives no owner at all -
