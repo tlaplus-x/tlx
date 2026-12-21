@@ -20,15 +20,20 @@
 //!   INSTANCE substitution;
 //! - `bindings`: the scoped binding-form handlers of `names` and `level`
 //!   (labels, quantifiers, CHOOSE, set forms, LET);
-//! - `subexpr`: subexpression selectors `D!sel`.
+//! - `subexpr`: subexpression selectors `D!sel`;
+//! - `cfg_check`: semantic validation of TLC `.cfg` constants, substitutions
+//!   and names;
+//! - `overlay`: synthetic CLI `-inv` / `-postCondition` expression injection.
 
 mod apply;
 mod arena;
 mod bindings;
+mod cfg_check;
 mod expr;
 mod level;
 mod modules;
 mod names;
+mod overlay;
 mod proof_levels;
 mod scope;
 mod subexpr;
@@ -41,6 +46,7 @@ use tlx_front::ast::{self, FileId, Span};
 
 use crate::hir::*;
 pub use crate::source::ModuleOrigin;
+pub use cfg_check::{CfgNameError, CfgSubstError};
 pub use level::CfgLevelError;
 use subexpr::SelKey;
 
@@ -119,42 +125,6 @@ impl SourceFile {
     pub fn lines(&self) -> &crate::source::LineIndex {
         self.lines.get_or_init(|| crate::source::LineIndex::new(&self.src))
     }
-}
-
-/// What is wrong with a configuration `<-` substitution (TLC's
-/// `SpecProcessor.processSpec` checks; the codes are in the CLI's `out::code`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CfgSubstError {
-    /// TLC_CONFIG_RHS_ID_APPEARED_AFTER_LHS_ID: the right-hand side is also
-    /// substituted for.
-    RhsAppearedAfterLhs(String),
-    /// TLC_CONFIG_WRONG_SUBSTITUTION: the right-hand side is not defined.
-    WrongSubstitution { lhs: String, rhs: String },
-    /// TLC_CONFIG_WRONG_SUBSTITUTION_NUMBER_OF_ARGS.
-    WrongNumberOfArgs { lhs: String, rhs: String },
-    /// TLC_CONFIG_ID_DOES_NOT_APPEAR_IN_SPEC: the left-hand side is not a
-    /// root constant, a root operator definition, or (module-scoped) an
-    /// operator definition of the module.
-    IdDoesNotAppear(String),
-    /// TLC_NO_MODULES: a module the configuration substitutes in is not part
-    /// of the specification.
-    NoModules(String),
-}
-
-/// What is wrong with a name a configuration section refers to (TLC's
-/// `SpecProcessor.processConfig` checks).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CfgNameError {
-    /// TLC_CONFIG_SPECIFIED_NOT_DEFINED: the spec does not define the name.
-    NotDefined { what: &'static str, name: String },
-    /// TLC_CONFIG_ID_REQUIRES_NO_ARG: the name takes arguments.
-    RequiresNoArg { what: &'static str, name: String },
-    /// TLC_CONFIG_ID_HAS_VALUE (an invariant or a specification name), or
-    /// TLC_CONFIG_ID_MUST_NOT_BE_CONSTANT (an initial predicate or a
-    /// next-state action): the name is a constant with a value.
-    IsConstant { what: &'static str, name: String },
-    /// TLC_CONFIG_NOT_BOTH_SPEC_AND_INIT: a SPECIFICATION and an INIT/NEXT.
-    NotBothSpecAndInit,
 }
 
 type ModIdx = usize;
@@ -481,102 +451,6 @@ impl Program {
         }
     }
 
-    /// Whether `file` was added by a synthetic CLI `-inv` / `-invlevel`
-    /// overlay (or loaded solely for one).
-    pub fn is_cli_overlay_file(&self, file: FileId) -> bool {
-        self.cli_overlay_files.contains(&file)
-    }
-
-    /// Return `prefix` if unused in the root module's scope and loaded module
-    /// table, otherwise `prefix1`, `prefix2`, ...
-    pub fn fresh_root_name(&self, prefix: &str) -> String {
-        let root_sc = self.scope_of.get(&(ROOT_CTX, self.root_mod));
-        let used = |cand: &str| self.mod_by_name.contains_key(cand) || root_sc.is_some_and(|&sc| self.scopes[sc].names.contains_key(cand));
-        if !used(prefix) {
-            return prefix.to_string();
-        }
-        for i in 1usize.. {
-            let cand = format!("{prefix}{i}");
-            if !used(&cand) {
-                return cand;
-            }
-        }
-        unreachable!()
-    }
-
-    /// Parse, name-check, resolve, and level-check a CLI `-inv` / `-invlevel`
-    /// expression inside a synthetic module that `EXTENDS` the root module,
-    /// registering its 0-ary definition in the root scope without perturbing
-    /// the intern order of the user's modules.
-    pub fn add_cli_invariant_expr(&mut self, expr: &str, idx: usize) -> Result<String, Vec<SemaError>> {
-        let mod_name = self.fresh_root_name(&format!("__DebuggerModule__{idx}"));
-        let op_name = self.fresh_root_name(&format!("__DebuggerExpr__{idx}"));
-        let root_name = self.mods[self.root_mod].name.clone();
-        let src: Arc<str> = format!("---- MODULE {mod_name} ----\nEXTENDS {root_name}\n{op_name} ==\n{expr}\n====\n").into();
-
-        let start_file = self.files.len();
-        let start_mod = self.mods.len();
-        let start_ctx = self.ctxs.len();
-        let start_def = self.defs.len();
-
-        let path = PathBuf::from(format!("<cli>/{mod_name}.tla"));
-        let (file, parsed) = self.parse_source_file(path, src, ModuleOrigin::User);
-        self.cli_overlay_files.push(file);
-
-        let ms = match parsed {
-            Ok(ms) => ms,
-            Err(es) => return Err(self.annotate_files(es)),
-        };
-        let valid_single_expr = ms.len() == 1
-            && ms[0].proofs.is_empty()
-            && ms[0].units.len() == 1
-            && matches!(
-                &ms[0].units[0],
-                ast::Unit::OpDef(od) if &*od.name.name == op_name.as_str() && od.params.is_empty()
-            );
-        if !valid_single_expr {
-            let span = ms.first().map_or_else(Span::default, |m| m.span);
-            return Err(self.annotate_files(vec![err(span, "expected a single TLA+ expression for -inv")]));
-        }
-        let syn_mod = self.register_module(ms.into_iter().next().unwrap(), false, None);
-
-        self.check_names_from(start_mod);
-        if self.errors.is_empty() {
-            let syn_sc = self.scope(ROOT_CTX, syn_mod);
-            self.resolve_everything();
-            if self.errors.is_empty() {
-                self.check_levels_from(start_ctx, start_def);
-            }
-            for fid in (start_file + 1)..self.files.len() {
-                self.cli_overlay_files.push(FileId(fid as u32));
-            }
-            if !self.errors.is_empty() {
-                return Err(self.take_load_errors());
-            }
-            self.index_defs_from(start_def);
-            let sym = *self.scopes[syn_sc].names.get(op_name.as_str()).expect("synthetic CLI invariant definition");
-            let root_sc = self.scope(ROOT_CTX, self.root_mod);
-            self.scopes[root_sc].names.insert(Arc::from(op_name.as_str()), sym);
-            Ok(op_name)
-        } else {
-            for fid in (start_file + 1)..self.files.len() {
-                self.cli_overlay_files.push(FileId(fid as u32));
-            }
-            Err(self.take_load_errors())
-        }
-    }
-
-    /// Look up an already-resolved definition named `name` in the root-context
-    /// scope of module `module` (used for CLI `-postCondition mod!oper`).
-    pub fn lookup_module_def(&self, module: &str, name: &str) -> Option<DefId> {
-        let &m = self.mod_by_name.get(module)?;
-        let &sc = self.scope_of.get(&(ROOT_CTX, m))?;
-        match self.scopes[sc].names.get(name)? {
-            Sym::Def(d) => (!matches!(self.defs[d.idx()].kind, DefKind::Pending)).then_some(*d),
-            _ => None,
-        }
-    }
-
     /// The accumulated errors, without duplicates.
     fn take_load_errors(&mut self) -> Vec<SemaError> {
         let taken = std::mem::take(&mut self.errors);
@@ -715,216 +589,6 @@ impl Program {
             Sym::Const(c) => Some(RootSymbol::Const(c)),
             Sym::Def(d) => (!matches!(self.defs[d.idx()].kind, DefKind::Pending)).then_some(RootSymbol::Def(d)),
             Sym::Decl { .. } | Sym::Instance(_) => None,
-        }
-    }
-
-    /// TLC's check that the configuration assigns a value (or a `<-`
-    /// substitution) to every constant the specification declares: the ones of
-    /// the root module and of the modules it extends (SANY's
-    /// `ModuleNode.getConstantDecls`); the constants of an INSTANCEd module are
-    /// substituted at the INSTANCE, so they are not the configuration's
-    /// business. Returns the name of the first constant the configuration does
-    /// not bind, in declaration order — TLC
-    /// (`SpecProcessor.processConfig`) reports one and stops
-    /// (EC.TLC_CONFIG_VALUE_NOT_ASSIGNED_TO_CONSTANT_PARAM). A module-scoped
-    /// form (`N = [M] v`, `N <- [M] G`) never binds a root constant.
-    pub fn check_cfg_constants(&mut self, cfg: &tlx_front::cfg::Config) -> Option<String> {
-        let mut bound = vec![false; self.consts.len()];
-        for b in &cfg.constants {
-            let (name, module) = match b {
-                tlx_front::cfg::ConstBinding::Value { name, module, .. } | tlx_front::cfg::ConstBinding::Subst { name, module, .. } => {
-                    (name, module)
-                }
-                tlx_front::cfg::ConstBinding::OpValue { name, .. } => (name, &None),
-            };
-            if module.is_some() {
-                continue;
-            }
-            if let Some(RootSymbol::Const(c)) = self.lookup_root(name) {
-                bound[c.idx()] = true;
-            }
-        }
-        self.consts.iter().zip(&bound).find(|(_, b)| !**b).map(|(c, _)| c.name.to_string())
-    }
-
-    /// TLC's checks of the configuration's `<-` substitutions
-    /// (`SpecProcessor.processSpec`): the left-hand side must name a root
-    /// constant or operator definition (or, module-scoped, an operator
-    /// definition of a module the specification uses), the right-hand side
-    /// must be defined by the spec, the two must take the same number of
-    /// arguments, and the right-hand side must not itself be substituted for.
-    /// Returns the first error, in TLC's order (a `NoModules` only after the
-    /// other module-scoped errors).
-    pub fn check_cfg_substitutions(&mut self, cfg: &tlx_front::cfg::Config) -> Option<CfgSubstError> {
-        use tlx_front::cfg::ConstBinding;
-        // The names a plain `<-` binds: TLC's `overrides` keys.
-        let plain: Vec<(String, String)> = cfg
-            .constants
-            .iter()
-            .filter_map(|b| match b {
-                ConstBinding::Subst { name, op, module: None } => Some((name.clone(), op.clone())),
-                _ => None,
-            })
-            .collect();
-        let mods: Vec<(String, String, String)> = cfg
-            .constants
-            .iter()
-            .filter_map(|b| match b {
-                ConstBinding::Subst { name, op, module: Some(m) } => Some((m.clone(), name.clone(), op.clone())),
-                _ => None,
-            })
-            .collect();
-        // The root constants the configuration assigns a value (they are in
-        // TLC's `defns` and can be a right-hand side).
-        let mut valued: Vec<String> = Vec::new();
-        for b in &cfg.constants {
-            if let ConstBinding::Value { name, module: None, .. } = b {
-                if matches!(self.lookup_root(name), Some(RootSymbol::Const(_))) {
-                    valued.push(name.clone());
-                }
-            }
-        }
-        // Plain substitutions: TLC walks the root constants, then the root
-        // operator definitions, so a left-hand side that is neither is only
-        // reported once the walk is over.
-        let mut unmatched: Option<String> = None;
-        for (lhs, rhs) in &plain {
-            let Some(lhs_arity) = self.lhs_arity(lhs) else {
-                unmatched.get_or_insert_with(|| lhs.clone());
-                continue;
-            };
-            if plain.iter().any(|(l, _)| l == rhs) {
-                return Some(CfgSubstError::RhsAppearedAfterLhs(rhs.clone()));
-            }
-            match self.defns_arity(rhs, &valued) {
-                None => return Some(CfgSubstError::WrongSubstitution { lhs: lhs.clone(), rhs: rhs.clone() }),
-                Some(rhs_arity) => {
-                    if lhs_arity != rhs_arity {
-                        return Some(CfgSubstError::WrongNumberOfArgs { lhs: lhs.clone(), rhs: rhs.clone() });
-                    }
-                }
-            }
-        }
-        if let Some(lhs) = unmatched {
-            return Some(CfgSubstError::IdDoesNotAppear(lhs));
-        }
-        // Module-scoped substitutions: only the operator definitions of a
-        // module the specification loaded can be substituted for.
-        let mut unknown: Option<String> = None;
-        for (m, lhs, rhs) in &mods {
-            if !self.has_module(m) {
-                unknown.get_or_insert_with(|| m.clone());
-                continue;
-            }
-            let ds = self.lookup_in_module(m, lhs);
-            if ds.is_empty() {
-                return Some(CfgSubstError::IdDoesNotAppear(lhs.clone()));
-            }
-            if mods.iter().any(|(mm, l, _)| mm == m && l == rhs) {
-                return Some(CfgSubstError::RhsAppearedAfterLhs(rhs.clone()));
-            }
-            match self.defns_arity(rhs, &valued) {
-                None => return Some(CfgSubstError::WrongSubstitution { lhs: lhs.clone(), rhs: rhs.clone() }),
-                Some(rhs_arity) => {
-                    if ds.iter().any(|&d| self.def_arity(d) != rhs_arity) {
-                        return Some(CfgSubstError::WrongNumberOfArgs { lhs: lhs.clone(), rhs: rhs.clone() });
-                    }
-                }
-            }
-        }
-        unknown.map(CfgSubstError::NoModules)
-    }
-
-    /// The arity of `name` as the left-hand side of a plain `<-`: a root
-    /// constant or a root operator definition. `None`: `name` is neither.
-    fn lhs_arity(&mut self, name: &str) -> Option<usize> {
-        match self.lookup_root(name) {
-            Some(RootSymbol::Const(c)) => Some(self.consts[c.idx()].arity),
-            Some(RootSymbol::Def(d)) => Some(self.def_arity(d)),
-            _ => None,
-        }
-    }
-
-    /// What the right-hand side of a `<-` denotes in TLC's `defns`: an
-    /// operator definition (its arity), or a 0-ary constant with a value.
-    /// `None`: not defined.
-    fn defns_arity(&mut self, name: &str, valued: &[String]) -> Option<usize> {
-        if valued.iter().any(|v| v == name) {
-            return Some(0);
-        }
-        match self.lookup_root(name) {
-            Some(RootSymbol::Def(d)) => Some(self.def_arity(d)),
-            _ => None,
-        }
-    }
-
-    /// TLC's checks (`SpecProcessor.processConfig`) of the names the
-    /// configuration refers to: each must be a 0-ary operator definition
-    /// (a constant with a value, or a name the spec does not define, is an
-    /// error). The invariants come first, then the behavior spec, then the
-    /// properties, then the constraints — TLC's order.
-    pub fn check_cfg_defs(&mut self, cfg: &tlx_front::cfg::Config) -> Option<CfgNameError> {
-        for name in &cfg.invariants {
-            if let Some(e) = self.cfg_def("invariant", name, cfg, true) {
-                return Some(e);
-            }
-        }
-        if cfg.specification.is_some() && (cfg.init.is_some() || cfg.next.is_some()) {
-            return Some(CfgNameError::NotBothSpecAndInit);
-        }
-        if let Some(name) = &cfg.specification {
-            if let Some(e) = self.cfg_def("name", name, cfg, false) {
-                return Some(e);
-            }
-        } else {
-            if let Some(name) = &cfg.init {
-                if let Some(e) = self.cfg_def("initial predicate", name, cfg, false) {
-                    return Some(e);
-                }
-            }
-            if let Some(name) = &cfg.next {
-                if let Some(e) = self.cfg_def("next state action", name, cfg, false) {
-                    return Some(e);
-                }
-            }
-        }
-        for name in &cfg.properties {
-            if let Some(e) = self.cfg_def("property", name, cfg, true) {
-                return Some(e);
-            }
-        }
-        for name in &cfg.constraints {
-            if let Some(e) = self.cfg_def("constraint", name, cfg, true) {
-                return Some(e);
-            }
-        }
-        for name in &cfg.action_constraints {
-            if let Some(e) = self.cfg_def("action constraint", name, cfg, true) {
-                return Some(e);
-            }
-        }
-        None
-    }
-
-    /// `name` as an INIT/NEXT/SPECIFICATION/INVARIANT/... reference.
-    ///
-    /// TLC looks the name up in `defns`, which maps a cfg-assigned constant
-    /// to its *value* and a `<-`-substituted name to the right-hand side's
-    /// binding (operator definition or valued constant). A value of `TRUE`
-    /// stands in for the name in an invariant/property/constraint (when
-    /// `allow_true_const` is true).
-    fn cfg_def(&mut self, what: &'static str, name: &str, cfg: &tlx_front::cfg::Config, allow_true_const: bool) -> Option<CfgNameError> {
-        let target = cfg.last_constant_subst(name).unwrap_or(name);
-        match self.lookup_root(target) {
-            Some(RootSymbol::Def(d)) if self.defs[d.idx()].params.is_empty() => None,
-            Some(RootSymbol::Def(_)) => Some(CfgNameError::RequiresNoArg { what, name: name.to_string() }),
-            Some(RootSymbol::Const(_))
-                if allow_true_const && matches!(cfg.last_constant_value(target), Some(tlx_front::cfg::CfgValue::Bool(true))) =>
-            {
-                None
-            }
-            Some(RootSymbol::Const(_)) => Some(CfgNameError::IsConstant { what, name: name.to_string() }),
-            _ => Some(CfgNameError::NotDefined { what, name: name.to_string() }),
         }
     }
 
