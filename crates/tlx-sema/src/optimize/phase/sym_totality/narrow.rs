@@ -502,9 +502,15 @@ impl<'a> TotalityChecker<'a> {
     pub(super) fn bind_local_from_set(&self, id: LocalId, set: &Expr, elem: Shape, in_prime: bool, env: &mut CheckEnv) {
         env.bind_local(id, elem, None);
         let dom_origins = self.extract_dom_origins(set, in_prime, &self.var_shapes, env);
+        if self.inference_work.exceeded() {
+            return;
+        }
         env.add_dom_origins(id, dom_origins);
         for bound in self.extract_seq_bounds(set, in_prime, &self.var_shapes, env) {
             env.add_seq_bound(id, bound);
+        }
+        if self.inference_work.exceeded() {
+            return;
         }
         if set_elems_provably_nonempty(self, set) {
             env.nonempty_sets.push((Expr::new(ExprKind::Local(id), set.span), in_prime));
@@ -519,6 +525,9 @@ impl<'a> TotalityChecker<'a> {
                 ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => cur = &args[0],
                 ExprKind::SetFilter { bound, pred } => {
                     self.apply_set_filter_facts_to_local(id, &bound.set, in_prime, env);
+                    if self.inference_work.exceeded() {
+                        return;
+                    }
                     if let BoundVars::Many(ids) = &bound.vars {
                         if let [fid] = ids.as_slice() {
                             let mut tmp_env = env.clone();
@@ -536,6 +545,9 @@ impl<'a> TotalityChecker<'a> {
                                 }
                             }
                             self.apply_fact_with_vars(pred, true, in_prime, &self.var_shapes, &mut tmp_env);
+                            if self.inference_work.exceeded() {
+                                return;
+                            }
                             if let Some(refined) = tmp_env.locals.get(fid).cloned() {
                                 env.refine_local_shape(id, refined, None);
                             }
@@ -598,6 +610,33 @@ impl<'a> TotalityChecker<'a> {
         self.apply_fact_with_vars(cond, positive, in_prime, &self.var_shapes, env);
     }
 
+    pub(super) fn apply_fact_checked(&self, cond: &Expr, positive: bool, in_prime: bool, env: &mut CheckEnv, steps: &mut usize) -> bool {
+        self.apply_fact_with_vars_checked(cond, positive, in_prime, &self.var_shapes, env, steps)
+    }
+
+    pub(super) fn apply_fact_with_vars_checked(
+        &self,
+        cond: &Expr,
+        positive: bool,
+        in_prime: bool,
+        vars: &[Shape],
+        env: &mut CheckEnv,
+        steps: &mut usize,
+    ) -> bool {
+        self.apply_fact_with_vars(cond, positive, in_prime, vars, env);
+        if self.inference_work.exceeded() {
+            *steps = 0;
+            return false;
+        }
+        true
+    }
+
+    fn infer_narrow_expr(&self, e: &Expr, in_prime: bool, vars: &[Shape], env: &CheckEnv, limit: usize) -> Option<Shape> {
+        let mut steps = limit;
+        let sh = self.infer_expr(e, in_prime, vars, env, &mut steps);
+        (!self.inference_work.exceeded()).then_some(sh)
+    }
+
     /// Refine the element shape of `{x \in S : pred}` by assuming `pred` on the
     /// bound element. Every element of the filtered set satisfies `pred`, so the
     /// existing place narrowing (tagged record unions, integer ranges,
@@ -637,6 +676,9 @@ impl<'a> TotalityChecker<'a> {
     /// Narrow variable/local shapes from `FnApp` subexpressions that MUST be
     /// evaluated without error whenever `e` yields a boolean result.
     fn apply_eval_domain_facts(&self, e: &Expr, in_prime: bool, vars: &[Shape], env: &mut CheckEnv) {
+        if self.inference_work.exceeded() {
+            return;
+        }
         match &*e.kind {
             ExprKind::Builtin { op: B::TLCEval | B::Not, args } if args.len() == 1 => {
                 self.apply_eval_domain_facts(&args[0], in_prime, vars, env);
@@ -649,8 +691,7 @@ impl<'a> TotalityChecker<'a> {
                 self.apply_eval_domain_facts(&es[0], in_prime, vars, env);
             }
             ExprKind::FnApp { func, args } if args.len() == 1 => {
-                let mut steps = 1000;
-                let fs = self.infer_expr(func, in_prime, vars, env, &mut steps);
+                let Some(fs) = self.infer_narrow_expr(func, in_prime, vars, env, 1000) else { return };
                 let dom_shape = match fs {
                     Shape::Func { dom, .. } => Some(*dom),
                     Shape::Seq { max_len: Some(hi), .. } if hi <= i32::MAX as u32 => {
@@ -662,7 +703,7 @@ impl<'a> TotalityChecker<'a> {
                     _ => None,
                 };
                 if let Some(dom) = dom_shape {
-                    let cur = self.infer_expr(&args[0], in_prime, vars, env, &mut steps);
+                    let Some(cur) = self.infer_narrow_expr(&args[0], in_prime, vars, env, 1000) else { return };
                     let narrowed = narrow_shape(&cur, &dom);
                     if matches!(narrowed, Shape::Bottom) {
                         env.unreachable = true;
@@ -682,9 +723,8 @@ impl<'a> TotalityChecker<'a> {
             if args.len() != 2 {
                 continue;
             }
-            let mut steps = 1000;
-            let s0 = self.infer_expr(&args[0], false, vars, env, &mut steps);
-            let s1 = self.infer_expr(&args[1], false, vars, env, &mut steps);
+            let Some(s0) = self.infer_narrow_expr(&args[0], false, vars, env, 1000) else { return };
+            let Some(s1) = self.infer_narrow_expr(&args[1], false, vars, env, 1000) else { return };
             let eq_truth = if disjoint_shapes(&s0, &s1) {
                 Some(false)
             } else {
@@ -713,11 +753,17 @@ impl<'a> TotalityChecker<'a> {
             }
             ExprKind::And(es) if positive => {
                 for item in es {
+                    if self.inference_work.exceeded() {
+                        return;
+                    }
                     self.apply_fact_with_vars(item, true, in_prime, vars, env);
                 }
             }
             ExprKind::Or(es) if !positive => {
                 for item in es {
+                    if self.inference_work.exceeded() {
+                        return;
+                    }
                     self.apply_fact_with_vars(item, false, in_prime, vars, env);
                 }
             }
@@ -752,7 +798,9 @@ impl<'a> TotalityChecker<'a> {
                     }
                 }
                 self.narrow_eq(&args[0], &args[1], positive, in_prime, vars, env);
-                self.narrow_eq(&args[1], &args[0], positive, in_prime, vars, env);
+                if !self.inference_work.exceeded() {
+                    self.narrow_eq(&args[1], &args[0], positive, in_prime, vars, env);
+                }
             }
             ExprKind::Builtin { op: B::Neq, args } if args.len() == 2 => {
                 if positive {
@@ -763,7 +811,9 @@ impl<'a> TotalityChecker<'a> {
                     }
                 }
                 self.narrow_eq(&args[0], &args[1], !positive, in_prime, vars, env);
-                self.narrow_eq(&args[1], &args[0], !positive, in_prime, vars, env);
+                if !self.inference_work.exceeded() {
+                    self.narrow_eq(&args[1], &args[0], !positive, in_prime, vars, env);
+                }
             }
             ExprKind::Builtin { op: B::In, args } if positive && args.len() == 2 => {
                 self.narrow_membership_fact(&args[0], &args[1], in_prime, vars, env);
@@ -784,8 +834,7 @@ impl<'a> TotalityChecker<'a> {
                 self.narrow_membership_fact(&args[0], &args[1], in_prime, vars, env);
             }
             ExprKind::Builtin { op: B::BagIn, args } if positive && args.len() == 2 => {
-                let mut steps = 2000;
-                let sb = self.infer_expr(&args[1], in_prime, vars, env, &mut steps);
+                let Some(sb) = self.infer_narrow_expr(&args[1], in_prime, vars, env, 2000) else { return };
                 env.proven_in_dom.push((args[0].clone(), args[1].clone(), in_prime));
                 let origin = Some((args[1].clone(), in_prime));
                 if let Some((dom, _, _)) = super::bags::bag_fn_info(&sb) {
@@ -805,8 +854,8 @@ impl<'a> TotalityChecker<'a> {
                 } else if let Some(k) = self.const_exact_i32(&args[0]) {
                     self.narrow_int_cmp(&args[1], flip_cmp(eff), k, in_prime, vars, env);
                 } else {
-                    let mut steps = 1000;
-                    if let Shape::Int(Some((lo1, hi1))) = self.infer_expr(&args[1], in_prime, vars, env, &mut steps) {
+                    let Some(s1) = self.infer_narrow_expr(&args[1], in_prime, vars, env, 1000) else { return };
+                    if let Shape::Int(Some((lo1, hi1))) = s1 {
                         let bound = match eff {
                             B::Lt | B::Le => hi1,
                             B::Gt | B::Ge => lo1,
@@ -814,8 +863,8 @@ impl<'a> TotalityChecker<'a> {
                         };
                         self.narrow_int_cmp(&args[0], eff, bound, in_prime, vars, env);
                     }
-                    let mut steps = 1000;
-                    if let Shape::Int(Some((lo0, hi0))) = self.infer_expr(&args[0], in_prime, vars, env, &mut steps) {
+                    let Some(s0) = self.infer_narrow_expr(&args[0], in_prime, vars, env, 1000) else { return };
+                    if let Shape::Int(Some((lo0, hi0))) = s0 {
                         let flipped = flip_cmp(eff);
                         let bound = match flipped {
                             B::Lt | B::Le => hi0,
@@ -825,7 +874,9 @@ impl<'a> TotalityChecker<'a> {
                         self.narrow_int_cmp(&args[1], flipped, bound, in_prime, vars, env);
                     }
                 }
-                self.narrow_affine_seq_cmp(&args[0], eff, &args[1], in_prime, vars, env);
+                if !self.inference_work.exceeded() {
+                    self.narrow_affine_seq_cmp(&args[0], eff, &args[1], in_prime, vars, env);
+                }
             }
             _ => {}
         }
@@ -844,6 +895,9 @@ impl<'a> TotalityChecker<'a> {
         }
         if let ExprKind::SetEnum(es) = &*s.kind {
             for e in es {
+                if self.inference_work.exceeded() {
+                    return;
+                }
                 self.narrow_eq(elem_expr, e, false, in_prime, vars, env);
             }
         }
@@ -854,6 +908,9 @@ impl<'a> TotalityChecker<'a> {
         env.proven_members.push((elem_expr.clone(), set_expr.clone(), in_prime));
         let mut steps = 2000;
         let elem = self.infer_set_elem(set_expr, in_prime, vars, env, &mut steps);
+        if self.inference_work.exceeded() {
+            return;
+        }
         // `r.f \in S` rules out tagged-record-union variants whose `f`
         // cannot be in `S`, exactly like `r.f = lit` does.
         if let ExprKind::Field { record, field } = &*elem_expr.kind {
@@ -890,8 +947,7 @@ impl<'a> TotalityChecker<'a> {
             }
             self.write_place(elem_expr, in_prime, vars, narrowed, origin, env);
         } else if !matches!(elem, Shape::Top | Shape::Bottom) {
-            let mut steps = 2000;
-            let cur = self.infer_expr(elem_expr, in_prime, vars, env, &mut steps);
+            let Some(cur) = self.infer_narrow_expr(elem_expr, in_prime, vars, env, 2000) else { return };
             let narrowed = narrow_shape(&cur, &elem);
             if !matches!(cur, Shape::Bottom) && matches!(narrowed, Shape::Bottom) {
                 env.unreachable = true;
@@ -927,8 +983,7 @@ impl<'a> TotalityChecker<'a> {
                 self.narrow_bool_tag_field(record, field, if eq { *b } else { !*b }, in_prime, vars, env);
             }
             if let Some(cur) = self.read_place(record, in_prime, vars, env) {
-                let mut steps = 2000;
-                let other_s = self.infer_expr(other, in_prime, vars, env, &mut steps);
+                let Some(other_s) = self.infer_narrow_expr(other, in_prime, vars, env, 2000) else { return };
                 if let Some(narrowed) = narrow_record_field_eq(&cur, field, &other_s, eq) {
                     if !matches!(cur, Shape::Bottom) && matches!(narrowed, Shape::Bottom) {
                         env.unreachable = true;
@@ -968,8 +1023,7 @@ impl<'a> TotalityChecker<'a> {
             self.narrow_non_place_eq(place, other, eq, in_prime, vars, env);
             return;
         };
-        let mut steps = 2000;
-        let other_s = self.infer_expr(other, in_prime, vars, env, &mut steps);
+        let Some(other_s) = self.infer_narrow_expr(other, in_prime, vars, env, 2000) else { return };
         if eq {
             if let ExprKind::Local(l) = &*place.kind {
                 if let Some(ok) = place_key_of(other, in_prime) {
@@ -1077,9 +1131,8 @@ impl<'a> TotalityChecker<'a> {
 
     fn narrow_non_place_eq(&self, place: &Expr, other: &Expr, eq: bool, in_prime: bool, vars: &[Shape], env: &mut CheckEnv) {
         if matches!(&*place.kind, ExprKind::FnApp { .. } | ExprKind::If { .. } | ExprKind::Case { .. }) && !expr_mentions_free_at(place) {
-            let mut steps = 2000;
-            let cur = self.infer_expr(place, in_prime, vars, env, &mut steps);
-            let other_s = self.infer_expr(other, in_prime, vars, env, &mut steps);
+            let Some(cur) = self.infer_narrow_expr(place, in_prime, vars, env, 2000) else { return };
+            let Some(other_s) = self.infer_narrow_expr(other, in_prime, vars, env, 2000) else { return };
             if eq {
                 if !matches!(cur, Shape::Top | Shape::Bottom) && !matches!(other_s, Shape::Top | Shape::Bottom) {
                     let narrowed = narrow_shape(&cur, &other_s);
@@ -1097,9 +1150,8 @@ impl<'a> TotalityChecker<'a> {
                 env.expr_overrides.push((place.clone(), in_prime, excluded));
             }
         } else {
-            let mut steps = 2000;
-            let sa = self.infer_expr(place, in_prime, vars, env, &mut steps);
-            let sb = self.infer_expr(other, in_prime, vars, env, &mut steps);
+            let Some(sa) = self.infer_narrow_expr(place, in_prime, vars, env, 2000) else { return };
+            let Some(sb) = self.infer_narrow_expr(other, in_prime, vars, env, 2000) else { return };
             if (!eq && is_singleton_equal(&sa, &sb))
                 || (eq
                     && !matches!(sa, Shape::Top | Shape::Bottom)
@@ -1137,8 +1189,7 @@ impl<'a> TotalityChecker<'a> {
             return;
         }
         let Some(Shape::Int(bounds)) = self.read_place(place, in_prime, vars, env) else {
-            let mut steps = 2000;
-            if let Shape::Int(Some(b)) = self.infer_expr(place, in_prime, vars, env, &mut steps) {
+            if let Some(Shape::Int(Some(b))) = self.infer_narrow_expr(place, in_prime, vars, env, 2000) {
                 if restrict_int_interval(b, op, k).is_none() {
                     env.unreachable = true;
                 }

@@ -149,16 +149,23 @@ fn step_phase_branch(
         let Some(pre_row) = table.get(pre).and_then(Option::as_ref) else { continue };
         let mut base_env = CheckEnv::default();
         let mut steps = MAX_PHASE_STEPS;
+        let _scope = checker.inference_work.enter(steps);
         for (id, elem_set, sh) in &branch.locals {
             let inferred = elem_set
                 .as_ref()
                 .map(|s| checker.infer_set_elem(s, false, pre_row, &base_env, &mut steps))
                 .filter(|s| !matches!(s, Shape::Top | Shape::Bottom))
                 .unwrap_or_else(|| sh.clone());
+            if checker.inference_work.exceeded() {
+                return None;
+            }
             base_env.bind_local(*id, inferred, None);
         }
         for g in &branch.guards {
             checker.apply_fact_with_vars(g, true, false, pre_row, &mut base_env);
+            if checker.inference_work.exceeded() {
+                return None;
+            }
         }
         if base_env.unreachable {
             continue;
@@ -169,6 +176,9 @@ fn step_phase_branch(
             let mut case_guards = branch.guards.clone();
             if let Some((cond, pos)) = extra_guard {
                 checker.apply_fact_with_vars(&cond, pos, false, pre_row, &mut case_env);
+                if checker.inference_work.exceeded() {
+                    return None;
+                }
                 if case_env.unreachable {
                     continue;
                 }
@@ -183,7 +193,7 @@ fn step_phase_branch(
                     Some(VarUpdate::Expr(rhs)) => {
                         let resolved = resolve_guarded_if(checker, &case_guards, rhs);
                         let s = checker.infer_expr(resolved, false, pre_row, &case_env, &mut steps);
-                        if steps == 0 {
+                        if steps == 0 || checker.inference_work.exceeded() {
                             return None;
                         }
                         s

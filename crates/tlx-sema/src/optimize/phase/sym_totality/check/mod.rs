@@ -44,7 +44,9 @@ impl<'a> TotalityChecker<'a> {
         mut init_plan: Option<&mut InitEvalPlan>,
         steps: &mut usize,
     ) -> bool {
-        if *steps == 0 {
+        let _scope = self.inference_work.enter(*steps);
+        if *steps == 0 || !self.inference_work.step() {
+            *steps = 0;
             return false;
         }
         *steps -= 1;
@@ -89,7 +91,9 @@ impl<'a> TotalityChecker<'a> {
                     if let Some(ps) = &mut sub_plans {
                         ps.push(child_plan);
                     }
-                    self.apply_positive_fact(item, false, &mut local_env);
+                    if !self.apply_fact_checked(item, true, false, &mut local_env, steps) {
+                        return false;
+                    }
                 }
                 if let (Some(slot), Some(ps)) = (init_plan, sub_plans) {
                     *slot = InitEvalPlan::And(ps);
@@ -143,7 +147,15 @@ impl<'a> TotalityChecker<'a> {
                         return false;
                     }
                     let (elem, _) = self.bound_elem_info(&b.set, false, &local_env);
+                    if self.inference_work.exceeded() {
+                        *steps = 0;
+                        return false;
+                    }
                     if self.bind_bound_vars_checked(&b.vars, &b.set, elem, false, &mut local_env).is_none() {
+                        return false;
+                    }
+                    if self.inference_work.exceeded() {
+                        *steps = 0;
                         return false;
                     }
                 }
@@ -164,7 +176,9 @@ impl<'a> TotalityChecker<'a> {
                     return false;
                 }
                 let mut t_env = env.clone();
-                self.apply_positive_fact(cond, false, &mut t_env);
+                if !self.apply_fact_checked(cond, true, false, &mut t_env, steps) {
+                    return false;
+                }
                 let mut t_bound = bound_targets.clone();
                 let mut then_plan = InitEvalPlan::ActionLeaf;
                 let t_slot = init_plan.is_some().then_some(&mut then_plan);
@@ -172,7 +186,9 @@ impl<'a> TotalityChecker<'a> {
                     return false;
                 }
                 let mut e_env = env.clone();
-                self.apply_negative_fact(cond, false, &mut e_env);
+                if !self.apply_fact_checked(cond, false, false, &mut e_env, steps) {
+                    return false;
+                }
                 let mut e_bound = bound_targets.clone();
                 let mut els_plan = InitEvalPlan::ActionLeaf;
                 let e_slot = init_plan.is_some().then_some(&mut els_plan);
@@ -332,6 +348,10 @@ impl<'a> TotalityChecker<'a> {
                         env.unreachable = true;
                     }
                 }
+                if self.inference_work.exceeded() {
+                    *steps = 0;
+                    return false;
+                }
                 true
             }
             (B::In, [lhs, rhs]) => {
@@ -367,7 +387,9 @@ impl<'a> TotalityChecker<'a> {
     // ---- Strict Boolean formula & value expression totality ----
 
     pub(super) fn check_form(&self, e: &Expr, allow_prime: bool, in_prime: bool, env: &CheckEnv, steps: &mut usize) -> bool {
-        if *steps == 0 {
+        let _scope = self.inference_work.enter(*steps);
+        if *steps == 0 || !self.inference_work.step() {
+            *steps = 0;
             return false;
         }
         *steps -= 1;
@@ -375,21 +397,25 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::Bool(_) => true,
             ExprKind::And(es) => {
                 let mut local_env = env.clone();
-                for item in es {
+                for (idx, item) in es.iter().enumerate() {
                     if !self.check_form(item, allow_prime, in_prime, &local_env, steps) {
                         return false;
                     }
-                    self.apply_positive_fact(item, in_prime, &mut local_env);
+                    if idx + 1 < es.len() && !self.apply_fact_checked(item, true, in_prime, &mut local_env, steps) {
+                        return false;
+                    }
                 }
                 true
             }
             ExprKind::Or(es) => {
                 let mut local_env = env.clone();
-                for item in es {
+                for (idx, item) in es.iter().enumerate() {
                     if !self.check_form(item, allow_prime, in_prime, &local_env, steps) {
                         return false;
                     }
-                    self.apply_negative_fact(item, in_prime, &mut local_env);
+                    if idx + 1 < es.len() && !self.apply_fact_checked(item, false, in_prime, &mut local_env, steps) {
+                        return false;
+                    }
                 }
                 true
             }
@@ -398,13 +424,14 @@ impl<'a> TotalityChecker<'a> {
                     return false;
                 }
                 let mut t_env = env.clone();
-                self.apply_positive_fact(cond, in_prime, &mut t_env);
-                if !self.check_form(then, allow_prime, in_prime, &t_env, steps) {
+                if !self.apply_fact_checked(cond, true, in_prime, &mut t_env, steps)
+                    || !self.check_form(then, allow_prime, in_prime, &t_env, steps)
+                {
                     return false;
                 }
                 let mut e_env = env.clone();
-                self.apply_negative_fact(cond, in_prime, &mut e_env);
-                self.check_form(els, allow_prime, in_prime, &e_env, steps)
+                self.apply_fact_checked(cond, false, in_prime, &mut e_env, steps)
+                    && self.check_form(els, allow_prime, in_prime, &e_env, steps)
             }
             ExprKind::Case { arms, other } => {
                 let mut rem_env = env.clone();
@@ -413,11 +440,15 @@ impl<'a> TotalityChecker<'a> {
                         return false;
                     }
                     let mut arm_env = rem_env.clone();
-                    self.apply_positive_fact(c, in_prime, &mut arm_env);
+                    if !self.apply_fact_checked(c, true, in_prime, &mut arm_env, steps) {
+                        return false;
+                    }
                     if !arm_env.unreachable && !self.check_form(b, allow_prime, in_prime, &arm_env, steps) {
                         return false;
                     }
-                    self.apply_negative_fact(c, in_prime, &mut rem_env);
+                    if !self.apply_fact_checked(c, false, in_prime, &mut rem_env, steps) {
+                        return false;
+                    }
                 }
                 match other {
                     Some(o) => rem_env.unreachable || self.check_form(o, allow_prime, in_prime, &rem_env, steps),
@@ -431,10 +462,18 @@ impl<'a> TotalityChecker<'a> {
                         return false;
                     }
                     let (elem, _) = self.bound_elem_info(&b.set, in_prime, &local_env);
+                    if self.inference_work.exceeded() {
+                        *steps = 0;
+                        return false;
+                    }
                     if !shape_is_key_free(&elem) {
                         local_env.partial_key_free = false;
                     }
                     if self.bind_bound_vars_checked(&b.vars, &b.set, elem, in_prime, &mut local_env).is_none() {
+                        return false;
+                    }
+                    if self.inference_work.exceeded() {
+                        *steps = 0;
                         return false;
                     }
                 }
@@ -471,8 +510,8 @@ impl<'a> TotalityChecker<'a> {
                     return false;
                 }
                 let mut local_env = env.clone();
-                self.apply_positive_fact(a, in_prime, &mut local_env);
-                self.check_form(b, allow_prime, in_prime, &local_env, steps)
+                self.apply_fact_checked(a, true, in_prime, &mut local_env, steps)
+                    && self.check_form(b, allow_prime, in_prime, &local_env, steps)
             }
             (B::Equiv, [a, b]) => {
                 self.check_form(a, allow_prime, in_prime, env, steps) && self.check_form(b, allow_prime, in_prime, env, steps)
@@ -533,9 +572,14 @@ impl<'a> TotalityChecker<'a> {
     /// verified shape contains an unbounded `Shape::Str { unmoved: None, .. }` so
     /// unmoved strings remain provably disjoint from moved `Str` keys.
     pub(super) fn check_expr(&self, e: &Expr, allow_prime: bool, in_prime: bool, env: &CheckEnv, steps: &mut usize) -> Option<Shape> {
+        let _scope = self.inference_work.enter(*steps);
         let mut shape = self
             .check_expr_inner(e, allow_prime, in_prime, env, steps)
-            .or_else(|| (*steps > 0).then(|| self.try_closed_const_shape(e)).flatten())?;
+            .or_else(|| (*steps > 0 && !self.inference_work.exceeded()).then(|| self.try_closed_const_shape(e)).flatten())?;
+        if self.inference_work.exceeded() {
+            *steps = 0;
+            return None;
+        }
         for (oe, op, os) in &env.expr_overrides {
             if expr_alpha_eq(e, in_prime, oe, *op) {
                 shape = narrow_shape(&shape, os);
@@ -548,7 +592,8 @@ impl<'a> TotalityChecker<'a> {
     }
 
     fn check_expr_inner(&self, e: &Expr, allow_prime: bool, in_prime: bool, env: &CheckEnv, steps: &mut usize) -> Option<Shape> {
-        if *steps == 0 {
+        if *steps == 0 || !self.inference_work.step() {
+            *steps = 0;
             return None;
         }
         *steps -= 1;
@@ -669,10 +714,14 @@ impl<'a> TotalityChecker<'a> {
                     return None;
                 }
                 let mut t_env = env.clone();
-                self.apply_positive_fact(cond, in_prime, &mut t_env);
+                if !self.apply_fact_checked(cond, true, in_prime, &mut t_env, steps) {
+                    return None;
+                }
                 let a = if t_env.unreachable { Shape::Bottom } else { self.check_expr(then, allow_prime, in_prime, &t_env, steps)? };
                 let mut e_env = env.clone();
-                self.apply_negative_fact(cond, in_prime, &mut e_env);
+                if !self.apply_fact_checked(cond, false, in_prime, &mut e_env, steps) {
+                    return None;
+                }
                 let b = if e_env.unreachable { Shape::Bottom } else { self.check_expr(els, allow_prime, in_prime, &e_env, steps)? };
                 let joined = join_shape(&a, &b);
                 if self.has_int_groups() && shape_contains_top(&joined) {
@@ -688,12 +737,16 @@ impl<'a> TotalityChecker<'a> {
                         return None;
                     }
                     let mut arm_env = rem_env.clone();
-                    self.apply_positive_fact(c, in_prime, &mut arm_env);
+                    if !self.apply_fact_checked(c, true, in_prime, &mut arm_env, steps) {
+                        return None;
+                    }
                     if !arm_env.unreachable {
                         let s = self.check_expr(b, allow_prime, in_prime, &arm_env, steps)?;
                         acc = join_shape(&acc, &s);
                     }
-                    self.apply_negative_fact(c, in_prime, &mut rem_env);
+                    if !self.apply_fact_checked(c, false, in_prime, &mut rem_env, steps) {
+                        return None;
+                    }
                 }
                 match other {
                     Some(o) => {
@@ -821,11 +874,23 @@ impl<'a> TotalityChecker<'a> {
         if !shape_is_key_free(&elem) || !self.is_plain_eager_set(&bound.set, in_prime, env) {
             local_env.partial_key_free = false;
         }
+        if self.inference_work.exceeded() {
+            *steps = 0;
+            return None;
+        }
         self.bind_bound_vars_checked(&bound.vars, &bound.set, elem.clone(), in_prime, &mut local_env)?;
+        if self.inference_work.exceeded() {
+            *steps = 0;
+            return None;
+        }
         if !self.check_form(pred, allow_prime, in_prime, &local_env, steps) {
             return None;
         }
         let elem = self.narrow_filter_elem(bound, pred, &elem, in_prime, &self.var_shapes, env);
+        if self.inference_work.exceeded() {
+            *steps = 0;
+            return None;
+        }
         Some(Shape::Set { elem: Box::new(elem), finite: true, max_card: Some(max_card) })
     }
 
@@ -846,6 +911,10 @@ impl<'a> TotalityChecker<'a> {
                 local_env.partial_key_free = false;
             }
             self.bind_bound_vars_checked(&b.vars, &b.set, elem, in_prime, &mut local_env)?;
+            if self.inference_work.exceeded() {
+                *steps = 0;
+                return None;
+            }
             let count = match &b.vars {
                 BoundVars::Many(ids) => ids.len(),
                 BoundVars::Tuple(_) => 1,
@@ -881,7 +950,15 @@ impl<'a> TotalityChecker<'a> {
             let (elem, c) = self.check_enumerable_set(&b.set, allow_prime, in_prime, env, steps)?;
             all_key_free &= shape_is_key_free(&elem);
             all_plain &= self.is_plain_eager_set(&b.set, in_prime, env);
+            if self.inference_work.exceeded() {
+                *steps = 0;
+                return None;
+            }
             self.bind_bound_vars_checked(&b.vars, &b.set, elem.clone(), in_prime, &mut local_env)?;
+            if self.inference_work.exceeded() {
+                *steps = 0;
+                return None;
+            }
             match &b.vars {
                 BoundVars::Many(ids) => {
                     for _ in ids {
@@ -903,6 +980,10 @@ impl<'a> TotalityChecker<'a> {
             local_env.partial_key_free = false;
         }
         let exact_dom = bounds.iter().all(|b| self.is_exact_static_set(&b.set));
+        if self.inference_work.exceeded() {
+            *steps = 0;
+            return None;
+        }
         let range = self.check_expr(body, allow_prime, in_prime, &local_env, steps)?;
         let dom = if doms.len() == 1 { doms.pop().unwrap() } else { Shape::tuple(doms) };
         let max_dom = max_dom.or_else(|| shape_universe_size(&dom, self.groups)).filter(|&v| v <= MAX_I32_U32)?;

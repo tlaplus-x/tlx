@@ -299,6 +299,10 @@ fn filter_base_entry(
     env: &CheckEnv,
     state: &mut DagState,
 ) -> bool {
+    let _scope = checker.inference_work.enter(super::MAX_STEPS);
+    if !checker.inference_work.step() {
+        return false;
+    }
     let entry = peel_tlc_eval(entry);
     if let AllocMode::Sentinel(sent) = mode {
         if expr_has_exact_shape(checker, entry, sent, env) {
@@ -366,6 +370,10 @@ fn check_base_map_expr(
     env: &CheckEnv,
     state: &mut DagState,
 ) -> bool {
+    let _scope = checker.inference_work.enter(super::MAX_STEPS);
+    if !checker.inference_work.step() {
+        return false;
+    }
     let e = peel_tlc_eval(e);
     match &*e.kind {
         ExprKind::FnConstruct { bounds, body } if bounds.len() == 1 => {
@@ -426,6 +434,10 @@ fn check_init_for_var(
     env: &CheckEnv,
     state: &mut DagState,
 ) -> Option<bool> {
+    let _scope = checker.inference_work.enter(super::MAX_STEPS);
+    if !checker.inference_work.step() {
+        return None;
+    }
     let (var, depth) = target;
     let init = peel_tlc_eval(init);
     match &*init.kind {
@@ -530,8 +542,12 @@ fn build_branch_env_and_guards(checker: &TotalityChecker<'_>, branch: &ActionBra
             _ => {}
         }
     }
+    let _scope = checker.inference_work.enter(super::MAX_STEPS);
     for g in &guards {
         checker.apply_positive_fact(g, false, &mut env);
+        if checker.inference_work.exceeded() {
+            break;
+        }
     }
     (env, guards)
 }
@@ -779,6 +795,10 @@ struct MemoTableInfo {
 }
 
 fn check_all_sentinel_map_expr(checker: &TotalityChecker<'_>, e: &Expr, depth: u8, sent: &Shape, env: &CheckEnv) -> bool {
+    let _scope = checker.inference_work.enter(super::MAX_STEPS);
+    if !checker.inference_work.step() {
+        return false;
+    }
     let e = peel_tlc_eval(e);
     match &*e.kind {
         ExprKind::FnConstruct { bounds, body } if bounds.len() == 1 => {
@@ -830,6 +850,10 @@ fn check_all_sentinel_init_for_var(
     sent: &Shape,
     env: &CheckEnv,
 ) -> Option<bool> {
+    let _scope = checker.inference_work.enter(super::MAX_STEPS);
+    if !checker.inference_work.step() {
+        return None;
+    }
     let (var, depth) = target;
     let init = peel_tlc_eval(init);
     match &*init.kind {
@@ -977,10 +1001,17 @@ fn collect_memo_tables(checker: &TotalityChecker<'_>, init_norm: &Expr, next_bra
                 if expr_alpha_eq(rhs, false, &var_expr, false) {
                     return true;
                 }
+                let _scope = checker.inference_work.enter(super::MAX_STEPS);
                 let (env, _) = build_branch_env_and_guards(checker, b);
+                if checker.inference_work.exceeded() {
+                    return false;
+                }
                 let Some((k, v)) = match_single_slot_write(rhs, &var_expr, &mode, false) else { return false };
                 let Some(alloc_v) = match_memo_alloc(checker, k, &memo, &env) else { return false };
-                expr_alpha_eq(alloc_v, false, v, false) && expr_disjoint_from(checker, v, &memo.sentinel, &env)
+                !checker.inference_work.exceeded()
+                    && expr_alpha_eq(alloc_v, false, v, false)
+                    && expr_disjoint_from(checker, v, &memo.sentinel, &env)
+                    && !checker.inference_work.exceeded()
             }
             _ => false,
         });
@@ -1050,10 +1081,10 @@ fn check_single_write_with_freshness(
         },
         None => slot_is_fresh(checker, slice, key, mode, env, guards),
     };
-    if !allowed {
+    if !allowed || checker.inference_work.exceeded() {
         return false;
     }
-    check_written_value(checker, slice, val, dom, mode, branch_ctx, state)
+    check_written_value(checker, slice, val, dom, mode, branch_ctx, state) && !checker.inference_work.exceeded()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1077,15 +1108,22 @@ fn check_next_branch_for_var(
             if expr_alpha_eq(rhs, false, &var_expr, false) {
                 return true;
             }
+            let _scope = checker.inference_work.enter(super::MAX_STEPS);
             let (env, guards) = build_branch_env_and_guards(checker, branch);
+            if checker.inference_work.exceeded() {
+                return false;
+            }
             if memo_coupling.is_some() {
                 if let AllocMode::Sentinel(sent) = mode {
-                    if check_all_sentinel_map_expr(checker, rhs, depth, sent, &env) {
+                    if check_all_sentinel_map_expr(checker, rhs, depth, sent, &env) && !checker.inference_work.exceeded() {
                         return true;
                     }
                 }
-            } else if check_base_map_expr(checker, rhs, depth, dom, mode, &env, state) {
+            } else if check_base_map_expr(checker, rhs, depth, dom, mode, &env, state) && !checker.inference_work.exceeded() {
                 return true;
+            }
+            if checker.inference_work.exceeded() {
+                return false;
             }
             if depth == 0 {
                 let Some((key, val)) = match_single_slot_write(rhs, &var_expr, mode, false) else { return false };

@@ -1141,6 +1141,7 @@ impl<'a> TotalityChecker<'a> {
             }
         }
         let mut steps = MAX_STEPS;
+        let _scope = self.inference_work.enter(steps);
         let num_vars = self.program.vars.len();
         let mut init_env = CheckEnv::with_var_tracking_partial(false, partial_key_free);
         let mut init_bound = BTreeSet::new();
@@ -1175,6 +1176,7 @@ impl<'a> TotalityChecker<'a> {
             _ => (e, None),
         };
         let mut steps = MAX_STEPS;
+        let _scope = self.inference_work.enter(steps);
         let mut act_env = CheckEnv::with_var_tracking(true);
         let mut bound = BTreeSet::new();
         if !self.check_action_formula(inner, true, &mut act_env, &mut bound, None, &mut steps) {
@@ -1199,6 +1201,7 @@ impl<'a> TotalityChecker<'a> {
         let mut strict_env = env.clone();
         strict_env.partial_key_free = false;
         let mut steps = MAX_STEPS;
+        let _scope = self.inference_work.enter(steps);
         bounds.iter().all(|b| self.check_quant_domain(&b.set, allow_prime, in_prime, &strict_env, &mut steps).is_some())
     }
 
@@ -1212,6 +1215,7 @@ impl<'a> TotalityChecker<'a> {
     /// can query `is_definitely_seq(@)` and related predicates inside update RHSs.
     pub(crate) fn except_at_shapes(&self, base: &Expr, updates: &[(Vec<ExceptKey>, Expr)], in_prime: bool, env: &CheckEnv) -> Vec<Shape> {
         let mut steps = MAX_STEPS;
+        let _scope = self.inference_work.enter(steps);
         let mut cur = self.infer_expr(base, in_prime, &self.var_shapes, env, &mut steps);
         let mut out = Vec::with_capacity(updates.len());
         for (ui, (path, rhs)) in updates.iter().enumerate() {
@@ -1238,6 +1242,7 @@ impl<'a> TotalityChecker<'a> {
         env: &CheckEnv,
     ) -> (Shape, Shape) {
         let mut steps = MAX_STEPS;
+        let _scope = self.inference_work.enter(steps);
         let seq_shape = self.infer_expr(seq, in_prime, &self.var_shapes, env, &mut steps);
         let item_shape = if on_domain {
             match seq_elem_bounds(&seq_shape) {
@@ -1266,8 +1271,9 @@ impl<'a> TotalityChecker<'a> {
     }
 
     pub(crate) fn bound_elem_info(&self, set: &Expr, in_prime: bool, env: &CheckEnv) -> (Shape, Option<(Expr, bool)>) {
-        let origin = self.dom_origin_of_set(set, in_prime, env);
         let mut steps = MAX_STEPS;
+        let _scope = self.inference_work.enter(steps);
+        let origin = self.dom_origin_of_set(set, in_prime, env);
         let elem = self.set_elem_shape(set, in_prime, env, &mut steps);
         (elem, origin)
     }
@@ -1346,22 +1352,36 @@ impl<'a> TotalityChecker<'a> {
     }
 
     pub(crate) fn bind_branch_bounds(&self, bounds: &[Bound], env: &mut CheckEnv) -> Option<()> {
+        let _scope = self.inference_work.enter(MAX_STEPS);
         for b in bounds {
             let (elem, _) = self.bound_elem_info(&b.set, false, env);
+            if self.inference_work.exceeded() {
+                return None;
+            }
             self.bind_bound_vars_checked(&b.vars, &b.set, elem, false, env)?;
+            if self.inference_work.exceeded() {
+                return None;
+            }
         }
         Some(())
     }
 
     pub(crate) fn bind_step_bounds(&self, bounds: &[Bound], hints: &HashMap<LocalId, IntBoundHint>) -> Option<CheckEnv> {
+        let _scope = self.inference_work.enter(MAX_STEPS);
         let mut env = CheckEnv::default();
         for b in bounds {
             let (elem, _) = self.bound_elem_info(&b.set, false, &env);
+            if self.inference_work.exceeded() {
+                return None;
+            }
             match &b.vars {
                 BoundVars::Many(ids) => {
                     for &id in ids {
                         let s = hints.get(&id).map_or_else(|| elem.clone(), |h| tighten_shape_with_hint(&elem, h));
                         self.bind_local_from_set(id, &b.set, s, false, &mut env);
+                        if self.inference_work.exceeded() {
+                            return None;
+                        }
                     }
                 }
                 BoundVars::Tuple(ids) => {
