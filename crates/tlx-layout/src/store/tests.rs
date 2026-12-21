@@ -1234,3 +1234,186 @@ fn failed_overflow_dir_reservation_does_not_leak_index_or_charge() {
     assert_eq!(gc.live_bytes, before.node_bytes, "retaining all live nodes must not increase backing charge");
     assert!(gc.live_bytes as usize <= budget);
 }
+
+/// Fixed external 64-bit golden vectors (`CODE-21`) pinning `digest_of_value`
+/// and `Store::digest` across all value kinds and canonical aliases so
+/// refactoring onto `FoldHasher` and `FcnKind` cannot silently drift.
+#[test]
+fn golden_digests_match_fixed_64bit_vectors() {
+    let s = Store::new(usize::MAX);
+    let tuple_val = Value::tuple(vec![Value::Int(10), Value::str("x")]);
+    let tuple_enum_fcn = Value::fcn_rcd_from_pairs(vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::str("x"))]).unwrap();
+    let tuple_iv_fcn =
+        Value::fcn_over(&Value::Interval(1, 2), vec![(Value::Int(1), Value::Int(10)), (Value::Int(2), Value::str("x"))]).unwrap();
+    let rec_val = Value::record(vec![(Sym::new("a"), Value::Int(1)), (Sym::new("b"), Value::Bool(true))]);
+    let rec_fcn = Value::fcn_rcd_from_pairs(vec![(Value::str("a"), Value::Int(1)), (Value::str("b"), Value::Bool(true))]).unwrap();
+    let non_alias_int_fcn =
+        Value::fcn_rcd_from_pairs(vec![(Value::Int(0), Value::Bool(true)), (Value::Int(2), Value::Bool(false))]).unwrap();
+    let mv_fcn = Value::fcn_rcd_from_pairs(vec![(Value::model_value("m1"), Value::Int(7))]).unwrap();
+
+    let cases: &[(Value, u64)] = &[
+        (Value::Int(0), 0x7e32_00a5_e4e5_7a90),
+        (Value::Int(42), 0xed88_8df0_42a3_d95e),
+        (Value::Int(-7), 0x7c17_74b7_b08b_8d05),
+        (Value::Int(i64::MAX), 0x9eaf_7b2c_942a_baa3),
+        (Value::Bool(false), 0x9484_a5f1_267a_5a6c),
+        (Value::Bool(true), 0xeec0_ca15_f7fb_2e22),
+        (Value::str("alpha"), 0x8381_39c4_a809_ce6c),
+        (Value::model_value("m1"), 0x1414_4bcf_dcd5_4178),
+        (Value::Interval(1, 3), 0x2fe7_e74c_ade3_8b53),
+        (Value::set_from(vec![Value::Int(1), Value::Int(2), Value::Int(3)]).unwrap(), 0x2fe7_e74c_ade3_8b53),
+        (Value::Interval(2, 1), 0xdb0e_8446_eb88_37b8),
+        (Value::empty_set(), 0xdb0e_8446_eb88_37b8),
+        (tuple_val, 0x9806_c59f_39c3_00b3),
+        (tuple_enum_fcn, 0x9806_c59f_39c3_00b3),
+        (tuple_iv_fcn, 0x9806_c59f_39c3_00b3),
+        (Value::tuple(vec![]), 0x8b7d_9077_9196_23da),
+        (Value::empty_fcn(), 0x8b7d_9077_9196_23da),
+        (rec_val, 0x51fc_91dc_86c9_b9e4),
+        (rec_fcn, 0x51fc_91dc_86c9_b9e4),
+        (non_alias_int_fcn, 0x44ee_81cd_5d66_132e),
+        (mv_fcn, 0xccc3_3cf0_4e5e_3ffb),
+    ];
+
+    for (val, expected) in cases {
+        assert_eq!(digest_of_value(val).unwrap(), *expected, "digest_of_value mismatch for {val}");
+        let h = s.freeze(val).unwrap();
+        assert_eq!(s.digest(h), *expected, "Store::digest mismatch for {val}");
+    }
+}
+
+/// Thawed `Value` trees cached in `THAWED` and `ROOTS` must drop promptly as
+/// soon as `Store` advances `gc_gen` (same-thread or cross-thread GC), a new
+/// `Store` is accessed on the same thread, or `clear_thaw_caches()` is called.
+#[test]
+fn tls_thaw_and_root_caches_evict_promptly_on_gc_and_store_change() {
+    clear_thaw_caches();
+    let payload = |n: i64| Value::tuple(vec![Value::Int(n), Value::str("tls_evict"), Value::Int(n + 1)]);
+    let tuple_arc = |v: &Value| match v {
+        Value::Tuple(arc) => Arc::clone(arc),
+        other => panic!("expected Tuple, got {other}"),
+    };
+
+    // 1. Same-thread GC immediately drops both `THAWED` and `ROOTS` entries.
+    let s1 = Store::new(usize::MAX);
+    let h1 = s1.freeze(&payload(1)).unwrap();
+    let h_other = s1.freeze(&payload(2)).unwrap();
+    let thawed1 = s1.thaw_slot(h1);
+    let arc1 = tuple_arc(&thawed1);
+    drop(thawed1);
+    // 1 local `arc1` + 1 in `THAWED` + 1 in `ROOTS`.
+    assert_eq!(Arc::strong_count(&arc1), 3, "expected THAWED + ROOTS to retain thawed Arc");
+
+    s1.collect_with(|mark| {
+        mark(h1);
+        mark(h_other);
+    });
+    assert_eq!(Arc::strong_count(&arc1), 1, "same-thread GC must drop stale THAWED/ROOTS entries immediately");
+
+    // 2. Cross-thread GC advances `gc_gen`; the next access on this thread
+    //    (even for a different handle in a different cache slot) evicts both
+    //    `THAWED` and `ROOTS` entries from the old epoch.
+    let thawed2 = s1.thaw_slot(h1);
+    let arc2 = tuple_arc(&thawed2);
+    drop(thawed2);
+    assert_eq!(Arc::strong_count(&arc2), 3);
+
+    let s1_bg = Arc::clone(&s1);
+    std::thread::spawn(move || {
+        s1_bg.collect_with(|mark| {
+            mark(h1);
+            mark(h_other);
+        });
+    })
+    .join()
+    .unwrap();
+    let _ = s1.thaw(h_other);
+    assert_eq!(Arc::strong_count(&arc2), 1, "access after cross-thread GC must sweep both THAWED and ROOTS");
+
+    // 3. Switching to a new `Store` on the same thread evicts both caches.
+    let thawed3 = s1.thaw_slot(h1);
+    let arc3 = tuple_arc(&thawed3);
+    drop(thawed3);
+    assert_eq!(Arc::strong_count(&arc3), 3);
+
+    let s2 = Store::new(usize::MAX);
+    let h2 = s2.freeze(&payload(99)).unwrap();
+    let _ = s2.thaw(h2);
+    assert_eq!(Arc::strong_count(&arc3), 1, "accessing a new Store via thaw must evict prior Store's THAWED/ROOTS");
+
+    let thawed4 = s2.thaw_slot(h2);
+    let arc4 = tuple_arc(&thawed4);
+    drop(thawed4);
+    assert_eq!(Arc::strong_count(&arc4), 3);
+
+    let s3 = Store::new(usize::MAX);
+    let h3 = s3.freeze(&payload(100)).unwrap();
+    let _ = s3.thaw_slot(h3);
+    assert_eq!(Arc::strong_count(&arc4), 1, "accessing a new Store via thaw_slot must evict prior Store's THAWED/ROOTS");
+
+    // 4. Explicit `clear_thaw_caches()` drops cached entries immediately.
+    let thawed5 = s3.thaw_slot(h3);
+    let arc5 = tuple_arc(&thawed5);
+    drop(thawed5);
+    assert_eq!(Arc::strong_count(&arc5), 3);
+    clear_thaw_caches();
+    assert_eq!(Arc::strong_count(&arc5), 1, "clear_thaw_caches must drop all cached entries");
+}
+
+/// `FullHitScope` isolates and restores `STORE_FULL_HIT` across nested scopes
+/// and panic unwinding (`CODE-12`).
+#[test]
+fn full_hit_scope_restores_across_nesting_and_panic_unwind() {
+    let tiny = Store::new(0);
+    let trigger_full = || {
+        assert_eq!(tiny.freeze(&Value::tuple(vec![Value::Int(1)])), Err(StoreError::Full));
+    };
+
+    clear_full_hit();
+    assert!(!peek_full_hit());
+
+    // Normal scope: sees full hit internally, clears back to `false` on drop.
+    {
+        let outer = FullHitScope::new();
+        assert!(!outer.hit());
+        trigger_full();
+        assert!(outer.hit());
+        assert!(peek_full_hit());
+
+        // Nested scope starts clean (`false`), does not leak into outer, and
+        // restores outer's `true` on drop.
+        {
+            let inner = FullHitScope::new();
+            assert!(!inner.hit());
+            assert!(!peek_full_hit());
+            trigger_full();
+            assert!(inner.take());
+            assert!(!inner.hit());
+        }
+        assert!(outer.hit(), "inner drop must restore outer's recorded hit");
+
+        // Nested scope that panics after setting `STORE_FULL_HIT` still restores
+        // outer's previous flag (`false` after `outer.take()`).
+        assert!(outer.take());
+        assert!(!outer.hit());
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _inner = FullHitScope::new();
+            trigger_full();
+            assert!(peek_full_hit());
+            panic!("simulated failure mid-scope");
+        }));
+        assert!(panicked.is_err());
+        assert!(!outer.hit(), "unwinding inner scope must clear leaked hit back to outer's false");
+
+        // Trigger again inside outer, verify unwinding nested scope restores `true`.
+        trigger_full();
+        let panicked2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _inner = FullHitScope::new();
+            assert!(!peek_full_hit());
+            panic!("simulated failure with clean inner scope");
+        }));
+        assert!(panicked2.is_err());
+        assert!(outer.finish(), "outer.finish() must report restored true");
+    }
+    assert!(!peek_full_hit(), "dropping outer scope must restore enclosing false");
+}
