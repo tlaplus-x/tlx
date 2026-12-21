@@ -1,6 +1,14 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use tlx_front::cfg::parse_cfg;
 use tlx_sema::hir::{Expr, ExprKind, OpRef, RootSymbol};
-use tlx_sema::{optimize::phase_projection, Program};
+use tlx_sema::{
+    optimize::{
+        phase_projection, phase_projection_with_spec_avoiding, symmetry_projection_certificate_with_typed_groups, CheckSpec, SymGroup,
+    },
+    Program,
+};
 
 const BODY: &str = r#"
 VARIABLE r
@@ -398,5 +406,193 @@ Next == \E k \in {{1, 2}}: Start(k) \/ Finish(k)
 Inv == pc \in [{{1, 2}} -> {{"idle", "busy"}}]"#
         );
         assert!(projection(&empty_map).is_empty(), "{label} map singleton must be refused");
+    }
+}
+
+#[test]
+fn syntactic_perturbation_invariance_multi_binder_and_swapped_guards() {
+    let base = r#"
+VARIABLES pc, buf
+Init == pc = [k \in {1, 2} |-> "idle"] /\ buf = [k \in {1, 2} |-> 0]
+Start(k) == \E n \in {0, 1, 2}:
+              /\ pc[k] = "idle"
+              /\ pc' = [pc EXCEPT ![k] = "busy"]
+              /\ buf' = [buf EXCEPT ![k] = n]
+Finish(k) == /\ pc[k] = "busy"
+             /\ buf[k] >= 0
+             /\ pc' = [pc EXCEPT ![k] = "idle"]
+             /\ UNCHANGED buf
+Next == \E k \in {1, 2}: Start(k) \/ Finish(k)
+Inv == /\ pc \in [{1, 2} -> {"idle", "busy"}]
+       /\ buf \in [{1, 2} -> {0, 1, 2}]
+       /\ GUARD_OBS
+"#;
+
+    // Swapped guard operands, negated guards, membership guards, OR-short-circuit, and CASE.
+    let guard_variants = [
+        r#"\A k \in {1, 2}: pc[k] = "busy" => buf[k] >= 0"#,
+        r#"\A k \in {1, 2}: "busy" = pc[k] => buf[k] >= 0"#,
+        r#"\A k \in {1, 2}: pc[k] # "idle" => buf[k] >= 0"#,
+        r#"\A k \in {1, 2}: "idle" # pc[k] => buf[k] >= 0"#,
+        r#"\A k \in {1, 2}: ~(pc[k] = "idle") => buf[k] >= 0"#,
+        r#"\A k \in {1, 2}: ~("idle" = pc[k]) => buf[k] >= 0"#,
+        r#"\A k \in {1, 2}: pc[k] \in {"busy"} => buf[k] >= 0"#,
+        r#"\A k \in {1, 2}: pc[k] \notin {"idle"} => buf[k] >= 0"#,
+        r#"\A k \in {1, 2}: pc[k] = "idle" \/ buf[k] >= 0"#,
+        r#"\A k \in {1, 2}: "idle" = pc[k] \/ buf[k] >= 0"#,
+        r#"\A k \in {1, 2}: CASE "busy" = pc[k] -> buf[k] >= 0 [] OTHER -> TRUE"#,
+    ];
+    for obs in guard_variants {
+        let spec = base.replace("GUARD_OBS", obs);
+        assert_eq!(projection(&spec), ["buf[*]"], "guard variant must project: {obs}");
+    }
+
+    // Swapped Next guards (`"idle" = pc[k]`, `"busy" = pc[k]`) preserve the same projection.
+    let swapped_next = base
+        .replace(r#"pc[k] = "idle""#, r#""idle" = pc[k]"#)
+        .replace(r#"pc[k] = "busy""#, r#""busy" = pc[k]"#)
+        .replace("GUARD_OBS", r#"\A k \in {1, 2}: "busy" = pc[k] => buf[k] >= 0"#);
+    assert_eq!(projection(&swapped_next), ["buf[*]"]);
+
+    // 2-binder vs 3-binder Quant, FnConstruct, SetMap, plus SetFilter and Choose.
+    let multi_binder_guarded = [
+        r#"\A k \in {1, 2}, x \in {0, 1}: pc[k] = "busy" => buf[k] >= x - 1"#,
+        r#"\A k \in {1, 2}, x \in {0, 1}, y \in {0, 1}: "busy" = pc[k] => buf[k] + y >= x - 1"#,
+        r#"[k \in {1, 2}, x \in {0, 1} |-> IF pc[k] = "busy" THEN buf[k] + x ELSE 0] = [k \in {1, 2}, x \in {0, 1} |-> IF "busy" = pc[k] THEN buf[k] + x ELSE 0]"#,
+        r#"[k \in {1, 2}, x \in {0, 1}, y \in {0, 1} |-> IF pc[k] = "busy" THEN buf[k] + x + y ELSE 0] # {}"#,
+        r#"{IF pc[k] = "busy" THEN buf[k] + x ELSE 0 : k \in {1, 2}, x \in {0, 1}} # {}"#,
+        r#"{IF "busy" = pc[k] THEN buf[k] + x + y ELSE 0 : k \in {1, 2}, x \in {0, 1}, y \in {0, 1}} # {}"#,
+        r#"\A k \in {1, 2}: pc[k] = "busy" => {x \in {0, 1, 2} : x <= buf[k]} # {}"#,
+        r#"\A k \in {1, 2}: pc[k] = "busy" => (CHOOSE x \in {0, 1, 2} : x = buf[k]) >= 0"#,
+    ];
+    for obs in multi_binder_guarded {
+        let spec = base.replace("GUARD_OBS", obs);
+        assert_eq!(projection(&spec), ["buf[*]"], "multi-binder guarded obs must project: {obs}");
+    }
+
+    // Unguarded reads inside 2-binder / 3-binder forms or SetFilter / Choose MUST refuse projection.
+    let multi_binder_unguarded = [
+        r#"\A k \in {1, 2}, x \in {0, 1}: buf[k] >= x - 1"#,
+        r#"\A k \in {1, 2}, x \in {0, 1}, y \in {0, 1}: buf[k] + y >= x - 1"#,
+        r#"[k \in {1, 2}, x \in {0, 1}, y \in {0, 1} |-> buf[k] + x + y] # {}"#,
+        r#"{buf[k] + x + y : k \in {1, 2}, x \in {0, 1}, y \in {0, 1}} # {}"#,
+        r#"\A k \in {1, 2}: {x \in {0, 1, 2} : x <= buf[k]} # {}"#,
+        r#"\A k \in {1, 2}: (CHOOSE x \in {0, 1, 2} : x = buf[k]) >= 0"#,
+    ];
+    for obs in multi_binder_unguarded {
+        let spec = base.replace("GUARD_OBS", obs);
+        assert!(projection(&spec).is_empty(), "unguarded obs must refuse projection: {obs}");
+    }
+}
+
+#[test]
+fn higher_order_lambda_scoping_in_phase_projection_and_field_sym() {
+    // 1. Plain `phase_projection` fails closed (never unsafely masks) when `Inv` or `Next`
+    //    contains a higher-order `LAMBDA` / `OpArg`.
+    let ho_inv = format!(
+        "Apply1(F(_), v) == F(v)\n{}",
+        map_body().replace("Inv ==", r#"Inv == (\A s \in {1, 2}: Apply1(LAMBDA k: r[k].data >= 0, s)) /\"#)
+    );
+    assert!(projection(&ho_inv).is_empty());
+
+    let ho_next = format!("Apply1(F(_), v) == F(v)\n{}", map_body().replace("r[s].data >= 0", "Apply1(LAMBDA k: r[k].data >= 0, s)"));
+    assert!(projection(&ho_next).is_empty());
+
+    // 2. Composed `FieldSymCertificate` runs `SymNormalizer` (which lowers `SelectSeq`
+    //    and higher-order `OpArg` calls into `ExprKind::Lambda`) and traverses observations
+    //    through `Analysis::walk_obs`.
+    let build_spec = |inv_extra: &str| {
+        format!(
+            r#"---- MODULE FieldSymLambda ----
+EXTENDS Naturals, Sequences
+CONSTANT Actors
+VARIABLE r
+UseLam(F(_), seq) == SelectSeq(seq, F)
+Init == r = [a \in Actors |-> [mode |-> "idle", data |-> 0]]
+Start == \E a \in Actors, n \in {{0, 1}} :
+           /\ r[a].mode = "idle"
+           /\ r' = [r EXCEPT ![a].mode = "busy", ![a].data = n]
+Finish == \E a \in Actors :
+            /\ r[a].mode = "busy"
+            /\ r[a].data >= 0
+            /\ r' = [r EXCEPT ![a].mode = "idle"]
+Next == Start \/ Finish
+Inv == /\ \A a \in Actors : r[a].mode \in {{"idle", "busy"}}
+       /\ {inv_extra}
+====
+"#
+        )
+    };
+    let cfg = parse_cfg("CONSTANT Actors = {a1, a2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let groups = [SymGroup::model(vec!["a1".into(), "a2".into()])];
+    let avoid: BTreeSet<Arc<str>> = ["a1", "a2"].into_iter().map(Arc::from).collect();
+
+    // Derive the exact projected VIEW from the base spec (masking `r[*].data` in `"idle"`).
+    let base_dir = tlx_testkit::TempDir::new("field-sym-lambda-base");
+    let base_path = base_dir.write("FieldSymLambda.tla", &build_spec("TRUE"));
+    let mut base_prog = Program::load(&base_path, &[]).unwrap();
+    base_prog.resolve_all_root();
+    let base_roots = ["Init", "Next", "Inv"].map(|name| {
+        let Some(RootSymbol::Def(id)) = base_prog.lookup_root(name) else { panic!("missing {name}") };
+        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, base_prog.defs[id.idx()].span)
+    });
+    let base_proj = phase_projection_with_spec_avoiding(
+        &base_prog,
+        &cfg,
+        &base_roots[0],
+        &base_roots[1],
+        CheckSpec::invariants_only(&base_roots[2..]),
+        &avoid,
+    )
+    .expect("base FieldSymLambda projection must succeed");
+    assert_eq!(base_proj.fields, ["r[*].data"]);
+
+    let certify_with_inv = |label: &str, inv_extra: &str| -> Option<String> {
+        let dir = tlx_testkit::TempDir::new(label);
+        let path = dir.write("FieldSymLambda.tla", &build_spec(inv_extra));
+        let mut p = Program::load(&path, &[]).unwrap();
+        p.resolve_all_root();
+        let roots = ["Init", "Next", "Inv"].map(|name| {
+            let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
+            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
+        });
+        symmetry_projection_certificate_with_typed_groups(
+            &p,
+            &cfg,
+            &roots[0],
+            &roots[1],
+            CheckSpec::invariants_only(&roots[2..]),
+            &groups,
+            &base_proj.view,
+        )
+    };
+
+    // Non-shadowing `LAMBDA x` (both direct and via higher-order `OpArg` `UseLam`) inside
+    // `r[a].mode = "busy" => ...`: reads `r[a].data` under `a -> {"busy"}`, so `r[*].data`
+    // remains dead in `"idle"` and FieldSym certifies!
+    for (label, inv_extra) in [
+        ("field-sym-lambda-capture", r#"\A a \in Actors : r[a].mode = "busy" => SelectSeq(<<0, 1>>, LAMBDA x : x <= r[a].data) # <<>>"#),
+        (
+            "field-sym-lambda-capture-swapped",
+            r#"\A a \in Actors : "busy" = r[a].mode => SelectSeq(<<0, 1>>, LAMBDA x : x <= r[a].data) # <<>>"#,
+        ),
+        ("field-sym-oparg-lambda-capture", r#"\A a \in Actors : r[a].mode = "busy" => UseLam(LAMBDA x : x <= r[a].data, <<0, 1>>) # <<>>"#),
+    ] {
+        let cert = certify_with_inv(label, inv_extra).unwrap_or_else(|| panic!("{label}: expected FieldSym certification"));
+        assert!(cert.contains("namespace TlxOptimization.GeneratedFieldSymmetry"));
+        assert!(cert.contains("theorem field_certificate"));
+    }
+
+    // `LAMBDA` parameter reading `r[x].data` (direct or via higher-order `OpArg` `UseLam`)
+    // MUST NOT inherit the outer `a -> {"busy"}` phase guard, so `r[*].data` becomes live in all
+    // phases and `FieldSymCertificate` MUST refuse!
+    for (label, inv_extra) in [
+        ("field-sym-lambda-param-read", r#"\A a \in Actors : r[a].mode = "busy" => SelectSeq(<<a>>, LAMBDA x : r[x].data >= 0) # <<>>"#),
+        ("field-sym-oparg-lambda-param-read", r#"\A a \in Actors : r[a].mode = "busy" => UseLam(LAMBDA x : r[x].data >= 0, <<a>>) # <<>>"#),
+    ] {
+        assert!(
+            certify_with_inv(label, inv_extra).is_none(),
+            "{label}: reading managed field via unguarded LAMBDA param must refuse projection"
+        );
     }
 }
