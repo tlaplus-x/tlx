@@ -304,26 +304,25 @@ fn fold_conj_lean(forms: &[String]) -> String {
 fn lower_init_branch(program: &Program, rb: &RawBranch, ctx: &mut LowerCtx<'_>) -> Option<LoweredInitBranch> {
     let nvars = program.vars.len();
     let (inits_raw, guards_raw) = partition_init_conjuncts(&rb.conjuncts, nvars)?;
-    let mut bound_leans = Vec::with_capacity(rb.bounds.len());
-    let mut bounds_raw = Vec::with_capacity(rb.bounds.len());
-    for (id, dom) in &rb.bounds {
-        let dom_lean = ctx.lower_set_pred(dom, false)?;
-        bound_leans.push(dom_lean);
-        bounds_raw.push(dom.clone());
-        ctx.push_bound_local(*id, Some(dom));
-    }
-    let mut guard_leans = Vec::with_capacity(guards_raw.len());
-    for g in &guards_raw {
-        guard_leans.push(ctx.lower_form(g, false)?);
-    }
-    let mut inits = Vec::with_capacity(nvars);
-    for e in &inits_raw {
-        inits.push(ctx.lower_expr(e, false)?);
-    }
-    for (id, _) in rb.bounds.iter().rev() {
-        ctx.pop_bound_local(*id);
-    }
-    Some(LoweredInitBranch { bounds: bound_leans, bounds_raw, guard: fold_conj_lean(&guard_leans), guards_raw, inits, inits_raw })
+    ctx.with_scope(|scope| {
+        let mut bound_leans = Vec::with_capacity(rb.bounds.len());
+        let mut bounds_raw = Vec::with_capacity(rb.bounds.len());
+        for (id, dom) in &rb.bounds {
+            let dom_lean = scope.lower_set_pred(dom, false)?;
+            bound_leans.push(dom_lean);
+            bounds_raw.push(dom.clone());
+            scope.bind_local(*id, Some(dom));
+        }
+        let mut guard_leans = Vec::with_capacity(guards_raw.len());
+        for g in &guards_raw {
+            guard_leans.push(scope.lower_form(g, false)?);
+        }
+        let mut inits = Vec::with_capacity(nvars);
+        for e in &inits_raw {
+            inits.push(scope.lower_expr(e, false)?);
+        }
+        Some(LoweredInitBranch { bounds: bound_leans, bounds_raw, guard: fold_conj_lean(&guard_leans), guards_raw, inits, inits_raw })
+    })
 }
 
 fn match_primed_var_eq(c: &Expr) -> Option<(VarId, &Expr)> {
@@ -482,10 +481,7 @@ fn lower_tbl_update(
     if !expr_alpha_eq(val, v_expr) {
         return None;
     }
-    ctx.push_at_local();
-    let val_lean = ctx.lower_expr(val, false);
-    ctx.pop_at_local();
-    let val_lean = val_lean?;
+    let val_lean = ctx.with_at_local(|ctx| ctx.lower_expr(val, false))?;
     Some(format!("(Expr.except (Expr.var (Sum.inl (Fin.mk {tbl_idx} (by decide)))) (Expr.localVar 0) {val_lean})"))
 }
 
@@ -534,10 +530,7 @@ fn lower_map_default_update(
             if ixs.len() != 1 || !matches!(&*ixs[0].kind, ExprKind::Local(id) if *id == h_id) {
                 return None;
             }
-            ctx.push_at_local();
-            let val_lean = ctx.lower_expr(val, false);
-            ctx.pop_at_local();
-            let val_lean = val_lean?;
+            let val_lean = ctx.with_at_local(|ctx| ctx.lower_expr(val, false))?;
             Some((
                 format!("(Expr.except (Expr.var (Sum.inl (Fin.mk {mv_idx} (by decide)))) (Expr.localVar 0) {val_lean})"),
                 MapUpdMeta::Single0 { val_expr: val.clone() },
@@ -563,13 +556,11 @@ fn lower_map_default_update(
                             if let [ExceptKey::Index(ixs)] = path.as_slice() {
                                 if ixs.len() == 1 && matches!(&*ixs[0].kind, ExprKind::Local(id) if *id == h_id) {
                                     let mask = ctx.mask_lean_str(1u16 << g_outer);
-                                    ctx.mark_group_used(1u16 << g_outer);
-                                    ctx.push_sym_key_local(o_id, g_outer);
-                                    ctx.push_at_local();
-                                    let val_lean = ctx.lower_expr(val, false);
-                                    ctx.pop_at_local();
-                                    ctx.pop_bound_local(o_id);
-                                    let val_lean = val_lean?;
+                                    let val_lean = ctx.with_scope(|scope| {
+                                        scope.bind_sym_key(o_id, g_outer);
+                                        scope.push_at();
+                                        scope.lower_expr(val, false)
+                                    })?;
                                     return Some((
                                         format!(
                                             "(Expr.fnConstruct (Expr.groupSet ({mask})) (Expr.except (Expr.fnApp (Expr.var (Sum.inl (Fin.mk {mv_idx} (by decide)))) (Expr.localVar 0)) (Expr.localVar 1) {val_lean}))"
@@ -614,12 +605,11 @@ fn lower_map_default_update(
             if idx_db == 0 {
                 return None;
             }
-            ctx.push_at_local();
-            ctx.push_at_local();
-            let val_lean = ctx.lower_expr(val, false);
-            ctx.pop_at_local();
-            ctx.pop_at_local();
-            let val_lean = val_lean?;
+            let val_lean = ctx.with_scope(|scope| {
+                scope.push_at();
+                scope.push_at();
+                scope.lower_expr(val, false)
+            })?;
             Some((
                 format!(
                     "(Expr.except (Expr.var (Sum.inl (Fin.mk {mv_idx} (by decide)))) (Expr.localVar {idx_db}) (Expr.except (Expr.localVar 0) (Expr.localVar 1) {val_lean}))"
@@ -713,11 +703,7 @@ fn lower_elem_fixed_update(
                     };
                     if let Some(elem) = match_cup_singleton(body, is_ev_o) {
                         let mask = ctx.mask_lean_str(1u16 << g_outer);
-                        ctx.mark_group_used(1u16 << g_outer);
-                        ctx.push_sym_key_local(o_id, g_outer);
-                        let elem_lean = ctx.lower_expr(elem, false);
-                        ctx.pop_bound_local(o_id);
-                        let elem_lean = elem_lean?;
+                        let elem_lean = ctx.with_sym_key_local(o_id, g_outer, |ctx| ctx.lower_expr(elem, false))?;
                         return Some((
                             format!(
                                 "(Expr.fnConstruct (Expr.groupSet ({mask})) (Expr.cup (Expr.fnApp (Expr.var (Sum.inl (Fin.mk {ev_idx} (by decide)))) (Expr.localVar 0)) (Expr.setEnum [{elem_lean}])))"
@@ -749,10 +735,7 @@ fn lower_elem_fixed_update(
                         && matches!(&*args[0].kind, ExprKind::Local(id) if *id == *o_id))
             };
             if let Some(elem) = match_cup_singleton(urhs, is_at_or_evo) {
-                ctx.push_at_local();
-                let elem_lean = ctx.lower_expr(elem, false);
-                ctx.pop_at_local();
-                let elem_lean = elem_lean?;
+                let elem_lean = ctx.with_at_local(|ctx| ctx.lower_expr(elem, false))?;
                 return Some((
                     format!(
                         "(Expr.except (Expr.var (Sum.inl (Fin.mk {ev_idx} (by decide)))) (Expr.localVar {idx_db}) (Expr.cup (Expr.localVar 0) (Expr.setEnum [{elem_lean}])))"
@@ -761,10 +744,7 @@ fn lower_elem_fixed_update(
                 ));
             }
             if let Some(elem) = match_diff_singleton(urhs, is_at_or_evo) {
-                ctx.push_at_local();
-                let elem_lean = ctx.lower_expr(elem, false);
-                ctx.pop_at_local();
-                let elem_lean = elem_lean?;
+                let elem_lean = ctx.with_at_local(|ctx| ctx.lower_expr(elem, false))?;
                 return Some((
                     format!(
                         "(Expr.except (Expr.var (Sum.inl (Fin.mk {ev_idx} (by decide)))) (Expr.localVar {idx_db}) (Expr.setMinus (Expr.localVar 0) (Expr.setEnum [{elem_lean}])))"
@@ -777,7 +757,9 @@ fn lower_elem_fixed_update(
     }
 }
 
-/// Lower existential step bounds left-to-right, pushing each bound into `ctx`.
+/// Lower existential step bounds left-to-right, pushing each bound into `ctx`
+/// on success and rolling back all pushed locals, `check_env`, and `used_groups`
+/// on `None` or unwinding.
 fn lower_step_bounds(
     bounds: &[(LocalId, Expr)],
     schema: &FreshAllocSchema,
@@ -785,44 +767,45 @@ fn lower_step_bounds(
     consts: &BTreeMap<ConstId, &CfgValue>,
     ctx: &mut LowerCtx<'_>,
 ) -> Option<(Vec<LoweredStepBound>, Vec<LocalId>)> {
-    let mut lowered_bounds = Vec::with_capacity(bounds.len());
-    let mut bound_locals = Vec::with_capacity(bounds.len());
-    for (id, dom) in bounds {
-        let lb = if expr_as_single_group(dom, groups, consts) == Some(schema.g_alloc) {
-            ctx.mark_group_used(1u16 << schema.g_alloc);
-            ctx.push_sym_key_local(*id, schema.g_alloc);
-            LoweredStepBound::AllocSortKey
-        } else if let ExprKind::Var(v) = &*dom.kind {
-            if schema.elem_fixed_vars.iter().any(|ef| ef.var == *v && ef.outer_sort.is_none()) {
-                ctx.push_bound_local(*id, Some(dom));
-                LoweredStepBound::MemSetVar(*v)
+    ctx.with_rollback_on_none(|scope| {
+        let mut lowered_bounds = Vec::with_capacity(bounds.len());
+        let mut bound_locals = Vec::with_capacity(bounds.len());
+        for (id, dom) in bounds {
+            let lb = if expr_as_single_group(dom, groups, consts) == Some(schema.g_alloc) {
+                scope.bind_sym_key(*id, schema.g_alloc);
+                LoweredStepBound::AllocSortKey
+            } else if let ExprKind::Var(v) = &*dom.kind {
+                if schema.elem_fixed_vars.iter().any(|ef| ef.var == *v && ef.outer_sort.is_none()) {
+                    scope.bind_local(*id, Some(dom));
+                    LoweredStepBound::MemSetVar(*v)
+                } else {
+                    let dom_lean = scope.lower_set_pred(dom, false)?;
+                    scope.bind_local(*id, Some(dom));
+                    LoweredStepBound::FreeDom { lean: dom_lean, raw_dom: dom.clone() }
+                }
+            } else if let ExprKind::FnApp { func, args } = &*dom.kind {
+                if args.len() == 1
+                    && matches!(&*func.kind, ExprKind::Var(v) if schema.elem_fixed_vars.iter().any(|ef| ef.var == *v && ef.outer_sort.is_some()))
+                {
+                    let ExprKind::Var(v) = &*func.kind else { unreachable!() };
+                    let idx_lean = scope.lower_expr(&args[0], false)?;
+                    scope.bind_local(*id, Some(dom));
+                    LoweredStepBound::MemMapSetVar { var: *v, idx_lean, raw_idx: args[0].clone() }
+                } else {
+                    let dom_lean = scope.lower_set_pred(dom, false)?;
+                    scope.bind_local(*id, Some(dom));
+                    LoweredStepBound::FreeDom { lean: dom_lean, raw_dom: dom.clone() }
+                }
             } else {
-                let dom_lean = ctx.lower_set_pred(dom, false)?;
-                ctx.push_bound_local(*id, Some(dom));
+                let dom_lean = scope.lower_set_pred(dom, false)?;
+                scope.bind_local(*id, Some(dom));
                 LoweredStepBound::FreeDom { lean: dom_lean, raw_dom: dom.clone() }
-            }
-        } else if let ExprKind::FnApp { func, args } = &*dom.kind {
-            if args.len() == 1
-                && matches!(&*func.kind, ExprKind::Var(v) if schema.elem_fixed_vars.iter().any(|ef| ef.var == *v && ef.outer_sort.is_some()))
-            {
-                let ExprKind::Var(v) = &*func.kind else { unreachable!() };
-                let idx_lean = ctx.lower_expr(&args[0], false)?;
-                ctx.push_bound_local(*id, Some(dom));
-                LoweredStepBound::MemMapSetVar { var: *v, idx_lean, raw_idx: args[0].clone() }
-            } else {
-                let dom_lean = ctx.lower_set_pred(dom, false)?;
-                ctx.push_bound_local(*id, Some(dom));
-                LoweredStepBound::FreeDom { lean: dom_lean, raw_dom: dom.clone() }
-            }
-        } else {
-            let dom_lean = ctx.lower_set_pred(dom, false)?;
-            ctx.push_bound_local(*id, Some(dom));
-            LoweredStepBound::FreeDom { lean: dom_lean, raw_dom: dom.clone() }
-        };
-        lowered_bounds.push(lb);
-        bound_locals.push(*id);
-    }
-    Some((lowered_bounds, bound_locals))
+            };
+            lowered_bounds.push(lb);
+            bound_locals.push(*id);
+        }
+        Some((lowered_bounds, bound_locals))
+    })
 }
 
 /// Lower one `Next` step branch.
@@ -859,87 +842,68 @@ fn lower_step_branch(
     let (pre_guards, post_guards): (Vec<Expr>, Vec<Expr>) =
         if let Some(h_id) = alloc_local { guards.into_iter().partition(|g| !mentions_local(g, h_id)) } else { (guards, Vec::new()) };
 
-    let (lowered_bounds, bound_locals) = lower_step_bounds(&rb.bounds, schema, groups, consts, ctx)?;
+    ctx.with_scope(|scope| {
+        let (lowered_bounds, bound_locals) = lower_step_bounds(&rb.bounds, schema, groups, consts, scope)?;
 
-    let saved_env = ctx.check_env_snapshot();
-    let mut pre_leans = Vec::with_capacity(pre_guards.len());
-    for g in &pre_guards {
-        let Some(gl) = ctx.lower_form(g, false) else {
-            ctx.restore_check_env(saved_env);
-            return None;
+        let mut pre_leans = Vec::with_capacity(pre_guards.len());
+        for g in &pre_guards {
+            let gl = scope.lower_form(g, false)?;
+            scope.apply_positive_fact(g);
+            pre_leans.push(gl);
+        }
+        let pre_guard_lean = fold_conj_lean(&pre_leans);
+        let alloc_val_lean = match &alloc_v {
+            None => None,
+            Some(v) => Some(scope.lower_expr(v, false)?),
         };
-        ctx.apply_positive_fact(g);
-        pre_leans.push(gl);
-    }
-    let pre_guard_lean = fold_conj_lean(&pre_leans);
-    let alloc_val_lean = match &alloc_v {
-        None => None,
-        Some(v) => match ctx.lower_expr(v, false) {
-            Some(l) => Some(l),
-            None => {
-                ctx.restore_check_env(saved_env);
-                return None;
-            }
-        },
-    };
 
-    if let Some(h_id) = alloc_local {
-        ctx.mark_group_used(1u16 << schema.g_alloc);
-        ctx.push_sym_key_local(h_id, schema.g_alloc);
-    }
+        if let Some(h_id) = alloc_local {
+            scope.bind_sym_key(h_id, schema.g_alloc);
+        }
 
-    let mut post_leans = Vec::with_capacity(post_guards.len());
-    for g in &post_guards {
-        let Some(gl) = ctx.lower_form(g, false) else {
-            ctx.restore_check_env(saved_env);
-            return None;
-        };
-        ctx.apply_positive_fact(g);
-        post_leans.push(gl);
-    }
-    let post_guard_lean = fold_conj_lean(&post_leans);
+        let mut post_leans = Vec::with_capacity(post_guards.len());
+        for g in &post_guards {
+            let gl = scope.lower_form(g, false)?;
+            scope.apply_positive_fact(g);
+            post_leans.push(gl);
+        }
+        let post_guard_lean = fold_conj_lean(&post_leans);
 
-    let mut updates_lean = vec![String::new(); nvars];
-    let mut map_upds = Vec::with_capacity(schema.map_defaults.len());
-    let mut set_upds = Vec::with_capacity(schema.elem_fixed_vars.len());
+        let mut updates_lean = vec![String::new(); nvars];
+        let mut map_upds = Vec::with_capacity(schema.map_defaults.len());
+        let mut set_upds = Vec::with_capacity(schema.elem_fixed_vars.len());
 
-    updates_lean[schema.tbl_var.idx()] = lower_tbl_update(&upds[schema.tbl_var.idx()], schema, alloc_local, alloc_v.as_ref(), ctx)?;
-    if let Some((lv, _)) = &schema.last_var {
-        updates_lean[lv.idx()] = lower_last_update(&upds[lv.idx()], *lv, alloc_local)?;
-    }
-    for md in &schema.map_defaults {
-        let (lean, meta) = lower_map_default_update(&upds[md.var.idx()], md.var, md.outer_sort, alloc_local, groups, consts, ctx)?;
-        updates_lean[md.var.idx()] = lean;
-        map_upds.push(meta);
-    }
-    for ef in &schema.elem_fixed_vars {
-        let (lean, meta) = lower_elem_fixed_update(&upds[ef.var.idx()], ef.var, ef.outer_sort, alloc_local.is_some(), groups, consts, ctx)?;
-        updates_lean[ef.var.idx()] = lean;
-        set_upds.push(meta);
-    }
+        updates_lean[schema.tbl_var.idx()] = lower_tbl_update(&upds[schema.tbl_var.idx()], schema, alloc_local, alloc_v.as_ref(), scope)?;
+        if let Some((lv, _)) = &schema.last_var {
+            updates_lean[lv.idx()] = lower_last_update(&upds[lv.idx()], *lv, alloc_local)?;
+        }
+        for md in &schema.map_defaults {
+            let (lean, meta) = lower_map_default_update(&upds[md.var.idx()], md.var, md.outer_sort, alloc_local, groups, consts, scope)?;
+            updates_lean[md.var.idx()] = lean;
+            map_upds.push(meta);
+        }
+        for ef in &schema.elem_fixed_vars {
+            let (lean, meta) =
+                lower_elem_fixed_update(&upds[ef.var.idx()], ef.var, ef.outer_sort, alloc_local.is_some(), groups, consts, scope)?;
+            updates_lean[ef.var.idx()] = lean;
+            set_upds.push(meta);
+        }
 
-    ctx.restore_check_env(saved_env);
-    if let Some(h_id) = alloc_local {
-        ctx.pop_bound_local(h_id);
-    }
-    for id in bound_locals.iter().rev() {
-        ctx.pop_bound_local(*id);
-    }
-
-    Some(LoweredStepBranch {
-        bounds: lowered_bounds,
-        bound_locals,
-        pre_guard_lean,
-        pre_guards_raw: pre_guards,
-        alloc_val_lean,
-        alloc_val_raw: alloc_v,
-        alloc_local,
-        post_guard_lean,
-        post_guards_raw: post_guards,
-        updates_lean,
-        updates_raw: upds,
-        map_upds,
-        set_upds,
+        Some(LoweredStepBranch {
+            bounds: lowered_bounds,
+            bound_locals,
+            pre_guard_lean,
+            pre_guards_raw: pre_guards,
+            alloc_val_lean,
+            alloc_val_raw: alloc_v,
+            alloc_local,
+            post_guard_lean,
+            post_guards_raw: post_guards,
+            updates_lean,
+            updates_raw: upds,
+            map_upds,
+            set_upds,
+        })
     })
 }
 
@@ -1160,4 +1124,354 @@ pub(super) fn lower_model(
         action_obs_lean,
         constrained: spec.is_constrained(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use tlx_front::ast::Span;
+    use tlx_front::cfg::parse_cfg;
+
+    use super::*;
+    use crate::optimize::phase::equiv_sym::{collect_const_bindings, validate_subgroup};
+    use crate::optimize::phase::fresh_alloc_sym::schema::{ElemFixedInfo, MapDefaultInfo};
+    use crate::optimize::phase::sym_norm::SymNormalizer;
+    use crate::optimize::phase::sym_totality::{collect_const_info, Shape, TotalityChecker};
+    use crate::optimize::phase::{SymGroup, SymSubgroup};
+
+    const FRESH_TEST_TLA: &str = r#"
+---- MODULE FreshLowerScopeTest ----
+EXTENDS Naturals, FiniteSets, TLC
+CONSTANTS Hash, Node, Empty
+VARIABLES tbl, mp, seen
+
+HashOf(v) ==
+  IF \E h \in Hash : tbl[h] = v
+  THEN CHOOSE h \in Hash : tbl[h] = v
+  ELSE CHOOSE h \in Hash : tbl[h] = Empty
+
+Init ==
+  /\ tbl = [h \in Hash |-> Empty]
+  /\ mp = [n \in Node |-> [h \in Hash |-> Empty]]
+  /\ seen = {}
+
+Next ==
+  \E n \in Node :
+    LET h == HashOf(n)
+    IN /\ tbl' = [tbl EXCEPT ![h] = n]
+       /\ mp' = [mp EXCEPT ![n][h] = n]
+       /\ seen' = seen \cup {h}
+====
+"#;
+
+    const FRESH_TEST_CFG: &str = r#"
+CONSTANTS
+  Hash = {h1, h2}
+  Node = {n1, n2}
+  Empty = Empty
+INIT Init
+NEXT Next
+"#;
+
+    fn span() -> Span {
+        Span::default()
+    }
+
+    fn assert_false_expr() -> Expr {
+        Expr::new(
+            ExprKind::Builtin {
+                op: B::Assert,
+                args: vec![Expr::new(ExprKind::Bool(false), span()), Expr::new(ExprKind::Str("boom".into()), span())],
+            },
+            span(),
+        )
+    }
+
+    fn build_fixture() -> (Program, tlx_front::cfg::Config, Vec<GroupInfo>, MovedKeys, Vec<Vec<Vec<usize>>>, FreshAllocSchema) {
+        let dir = tlx_testkit::TempDir::with_spec("FreshLowerScopeTest", FRESH_TEST_TLA, FRESH_TEST_CFG);
+        let mut prog = Program::load(&dir.join("FreshLowerScopeTest.tla"), &[]).expect("load");
+        prog.resolve_all_root();
+        let cfg = parse_cfg(FRESH_TEST_CFG).expect("cfg");
+        let sg = SymSubgroup {
+            groups: vec![SymGroup::model(vec!["h1".into(), "h2".into()]), SymGroup::model(vec!["n1".into(), "n2".into()])],
+            generators: vec![vec![vec![1, 0], vec![0, 1]], vec![vec![0, 1], vec![1, 0]]],
+        };
+        let (groups, all_keys, gens) = validate_subgroup(&sg).expect("valid subgroup");
+        let schema = FreshAllocSchema {
+            g_alloc: 0,
+            tbl_var: VarId(0),
+            empty_atom: AtomKey::Model(Arc::from("Empty")),
+            last_var: None,
+            map_defaults: vec![MapDefaultInfo { var: VarId(1), outer_sort: Some(1), default_atom: AtomKey::Model(Arc::from("Empty")) }],
+            elem_fixed_vars: vec![ElemFixedInfo { var: VarId(2), outer_sort: None }],
+            retained: vec![true, true, true],
+        };
+        (prog, cfg, groups, all_keys, gens, schema)
+    }
+
+    fn def_expr(prog: &mut Program, name: &str) -> Expr {
+        let Some(RootSymbol::Def(id)) = prog.lookup_root(name) else {
+            panic!("missing {name}");
+        };
+        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, prog.defs[id.idx()].span)
+    }
+
+    fn const_expr(prog: &Program, name: &str) -> Expr {
+        let cid = prog
+            .consts
+            .iter()
+            .position(|c| c.name.as_ref() == name)
+            .map(|i| ConstId(i as u32))
+            .unwrap_or_else(|| panic!("missing const {name}"));
+        Expr::new(ExprKind::Const(cid), span())
+    }
+
+    #[test]
+    fn lower_init_branch_restores_ctx_on_midway_none() {
+        let (mut prog, cfg, groups, all_keys, gens, _schema) = build_fixture();
+        let init_root = def_expr(&mut prog, "Init");
+        let next_root = def_expr(&mut prog, "Next");
+        let consts = collect_const_bindings(&prog, &cfg).expect("consts");
+        let const_info = collect_const_info(&prog, &cfg);
+        let mut norm = SymNormalizer::for_equiv_with_config(&prog, &cfg);
+        let init = norm.normalize(&init_root).expect("init");
+        let next = norm.normalize_with_current_state(&next_root).expect("next");
+        let empty_folds = HashMap::new();
+        let totality = TotalityChecker::with_const_info_and_rec_ops_and_subgroup(
+            &prog,
+            &groups,
+            &all_keys,
+            const_info,
+            &init,
+            &next,
+            Some(&empty_folds),
+            norm.rec_ops.clone(),
+            Some(&gens),
+            None,
+        );
+        let mut ctx = LowerCtx::for_subgroup(&prog, &groups, &all_keys, &consts, &totality, &gens, None);
+
+        let hash_const = const_expr(&prog, "Hash");
+        let l0 = LocalId(50);
+        let l1 = LocalId(51);
+        let l0_expr = Expr::new(ExprKind::Local(l0), span());
+        let eq =
+            |v: VarId, rhs: Expr| Expr::new(ExprKind::Builtin { op: B::Eq, args: vec![Expr::new(ExprKind::Var(v), span()), rhs] }, span());
+
+        // Failure on 2nd bound after binding `l0 \in Hash`.
+        let rb_bad_bound = RawBranch {
+            bounds: vec![(l0, hash_const.clone()), (l1, assert_false_expr())],
+            conjuncts: vec![eq(VarId(0), l0_expr.clone()), eq(VarId(1), l0_expr.clone()), eq(VarId(2), l0_expr.clone())],
+        };
+        assert!(lower_init_branch(&prog, &rb_bad_bound, &mut ctx).is_none());
+        assert_eq!(ctx.local_depth(), 0);
+        assert_eq!(ctx.used_groups, 0);
+        assert!(ctx.lookup_local_index(l0).is_none());
+        assert!(matches!(ctx.infer_expr_shape(&l0_expr), Shape::Top));
+
+        // Failure on guard after binding `l0 \in Hash`.
+        let rb_bad_guard = RawBranch {
+            bounds: vec![(l0, hash_const.clone())],
+            conjuncts: vec![
+                assert_false_expr(),
+                eq(VarId(0), l0_expr.clone()),
+                eq(VarId(1), l0_expr.clone()),
+                eq(VarId(2), l0_expr.clone()),
+            ],
+        };
+        assert!(lower_init_branch(&prog, &rb_bad_guard, &mut ctx).is_none());
+        assert_eq!(ctx.local_depth(), 0);
+        assert_eq!(ctx.used_groups, 0);
+        assert!(ctx.lookup_local_index(l0).is_none());
+
+        // Failure on init expression after binding `l0 \in Hash`.
+        let rb_bad_init = RawBranch {
+            bounds: vec![(l0, hash_const.clone())],
+            conjuncts: vec![eq(VarId(0), l0_expr.clone()), eq(VarId(1), assert_false_expr()), eq(VarId(2), l0_expr.clone())],
+        };
+        assert!(lower_init_branch(&prog, &rb_bad_init, &mut ctx).is_none());
+        assert_eq!(ctx.local_depth(), 0);
+        assert_eq!(ctx.used_groups, 0);
+        assert!(ctx.lookup_local_index(l0).is_none());
+
+        // Subsequent valid init branch succeeds with exact De Bruijn index 0.
+        let rb_ok = RawBranch {
+            bounds: vec![(l0, hash_const)],
+            conjuncts: vec![eq(VarId(0), l0_expr.clone()), eq(VarId(1), l0_expr.clone()), eq(VarId(2), l0_expr)],
+        };
+        let lowered = lower_init_branch(&prog, &rb_ok, &mut ctx).expect("valid init branch lowers");
+        assert_eq!(lowered.inits[0], "(Expr.localVar 0)");
+        assert_eq!(ctx.local_depth(), 0);
+        assert_eq!(ctx.used_groups, 1 << 0);
+    }
+
+    #[test]
+    fn lower_step_bounds_and_branch_restore_ctx_on_midway_none() {
+        let (mut prog, cfg, groups, all_keys, gens, schema) = build_fixture();
+        let init_root = def_expr(&mut prog, "Init");
+        let next_root = def_expr(&mut prog, "Next");
+        let consts = collect_const_bindings(&prog, &cfg).expect("consts");
+        let const_info = collect_const_info(&prog, &cfg);
+        let mut norm = SymNormalizer::for_equiv_with_config(&prog, &cfg);
+        let init = norm.normalize(&init_root).expect("init");
+        let next = norm.normalize_with_current_state(&next_root).expect("next");
+        let empty_folds = HashMap::new();
+        let totality = TotalityChecker::with_const_info_and_rec_ops_and_subgroup(
+            &prog,
+            &groups,
+            &all_keys,
+            const_info,
+            &init,
+            &next,
+            Some(&empty_folds),
+            norm.rec_ops.clone(),
+            Some(&gens),
+            None,
+        );
+        let mut ctx = LowerCtx::for_subgroup(&prog, &groups, &all_keys, &consts, &totality, &gens, None);
+
+        let hash_const = const_expr(&prog, "Hash");
+        let node_const = const_expr(&prog, "Node");
+        let l0 = LocalId(60);
+        let l1 = LocalId(61);
+        let l0_expr = Expr::new(ExprKind::Local(l0), span());
+
+        // 1. `lower_step_bounds` fails on 2nd bound after pushing `l0 \in Hash` (AllocSortKey).
+        let bad_bounds = vec![(l0, hash_const.clone()), (l1, assert_false_expr())];
+        assert!(lower_step_bounds(&bad_bounds, &schema, &groups, &consts, &mut ctx).is_none());
+        assert_eq!(ctx.local_depth(), 0);
+        assert_eq!(ctx.used_groups, 0);
+        assert!(ctx.lookup_local_index(l0).is_none());
+        assert!(matches!(ctx.infer_expr_shape(&l0_expr), Shape::Top));
+
+        // 2. `lower_step_branch` fails in pre_guards after binding bounds + applying a positive fact.
+        let valid_step_branches = split_action_branches(&next).expect("split next");
+        let mut bad_pre = valid_step_branches[0].clone();
+        bad_pre.conjuncts.insert(0, Expr::new(ExprKind::Builtin { op: B::In, args: vec![l0_expr.clone(), hash_const.clone()] }, span()));
+        bad_pre.bounds.insert(0, (l0, hash_const.clone()));
+        bad_pre.conjuncts.push(assert_false_expr());
+        let mut next_local = 100;
+        assert!(lower_step_branch(&prog, &schema, &groups, &all_keys, &consts, &bad_pre, &mut ctx, &mut next_local).is_none());
+        assert_eq!(ctx.local_depth(), 0);
+        assert_eq!(ctx.used_groups, 0);
+        assert!(ctx.lookup_local_index(l0).is_none());
+        assert!(matches!(ctx.infer_expr_shape(&l0_expr), Shape::Top));
+
+        // 3. `lower_step_branch` fails in update lowering (bare `?`) after binding step bounds + alloc_local.
+        let mut bad_upd = valid_step_branches[0].clone();
+        for c in &mut bad_upd.conjuncts {
+            if let Some((v, _)) = match_primed_var_eq(c) {
+                if v == VarId(2) {
+                    *c = Expr::new(
+                        ExprKind::Builtin {
+                            op: B::Eq,
+                            args: vec![
+                                Expr::new(
+                                    ExprKind::Builtin { op: B::Prime, args: vec![Expr::new(ExprKind::Var(VarId(2)), span())] },
+                                    span(),
+                                ),
+                                assert_false_expr(),
+                            ],
+                        },
+                        span(),
+                    );
+                }
+            }
+        }
+        assert!(lower_step_branch(&prog, &schema, &groups, &all_keys, &consts, &bad_upd, &mut ctx, &mut next_local).is_none());
+        assert_eq!(ctx.local_depth(), 0);
+        assert_eq!(ctx.used_groups, 0);
+
+        // 4. Subsequent valid `lower_step_branch` on the same `ctx` succeeds with exact De Bruijn indices.
+        let ok = lower_step_branch(&prog, &schema, &groups, &all_keys, &consts, &valid_step_branches[0], &mut ctx, &mut next_local)
+            .expect("valid step branch lowers after prior failures");
+        assert_eq!(ctx.local_depth(), 0);
+        assert_eq!(ctx.used_groups, (1 << 0) | (1 << 1));
+        assert!(
+            ok.updates_lean[0].contains("(Expr.localVar 0)"),
+            "tbl update should bind alloc_local at De Bruijn 0: {}",
+            ok.updates_lean[0]
+        );
+        assert!(
+            ok.updates_lean[1].contains("(Expr.localVar 1)"),
+            "mp update should address outer node local at De Bruijn 1: {}",
+            ok.updates_lean[1]
+        );
+        // Also verify direct `lower_step_bounds` succeeds cleanly inside `with_scope`.
+        let bound_ok = ctx.with_scope(|scope| {
+            let (lbs, ids) = lower_step_bounds(&[(l0, node_const)], &schema, &groups, &consts, scope)?;
+            assert_eq!(lbs.len(), 1);
+            assert_eq!(ids, vec![l0]);
+            assert_eq!(scope.lookup_local_index(l0), Some(0));
+            Some(())
+        });
+        assert!(bound_ok.is_some());
+        assert_eq!(ctx.local_depth(), 0);
+    }
+
+    #[test]
+    fn fresh_alloc_syntactic_perturbations_produce_identical_updates() {
+        let tla_perturbed = FRESH_TEST_TLA
+            .replace("tbl[h] = v", "v = tbl[h]")
+            .replace(
+                "IF \\E h \\in Hash : v = tbl[h]\n  THEN CHOOSE h \\in Hash : v = tbl[h]\n  ELSE CHOOSE h \\in Hash : tbl[h] = Empty",
+                "IF ~(\\E h \\in Hash : v = tbl[h])\n  THEN CHOOSE h \\in Hash : Empty = tbl[h]\n  ELSE CHOOSE h \\in Hash : v = tbl[h]",
+            )
+            .replace("mp' = [mp EXCEPT ![n][h] = n]", "[mp EXCEPT ![n] = [@ EXCEPT ![h] = n]] = mp'");
+
+        let run = |src: &str| {
+            let dir = tlx_testkit::TempDir::with_spec("FreshLowerScopeTest", src, FRESH_TEST_CFG);
+            let mut prog = Program::load(&dir.join("FreshLowerScopeTest.tla"), &[]).expect("load");
+            prog.resolve_all_root();
+            let cfg = parse_cfg(FRESH_TEST_CFG).expect("cfg");
+            let sg = SymSubgroup {
+                groups: vec![SymGroup::model(vec!["h1".into(), "h2".into()]), SymGroup::model(vec!["n1".into(), "n2".into()])],
+                generators: vec![vec![vec![1, 0], vec![0, 1]], vec![vec![0, 1], vec![1, 0]]],
+            };
+            let (groups, all_keys, gens) = validate_subgroup(&sg).expect("valid subgroup");
+            let init_root = def_expr(&mut prog, "Init");
+            let next_root = def_expr(&mut prog, "Next");
+            let consts = collect_const_bindings(&prog, &cfg).expect("consts");
+            let const_info = collect_const_info(&prog, &cfg);
+            let mut norm = SymNormalizer::for_equiv_with_config(&prog, &cfg);
+            let init = norm.normalize(&init_root).expect("init");
+            let next = norm.normalize_with_current_state(&next_root).expect("next");
+            let empty_folds = HashMap::new();
+            let totality = TotalityChecker::with_const_info_and_rec_ops_and_subgroup(
+                &prog,
+                &groups,
+                &all_keys,
+                const_info,
+                &init,
+                &next,
+                Some(&empty_folds),
+                norm.rec_ops.clone(),
+                Some(&gens),
+                None,
+            );
+            let schema = FreshAllocSchema {
+                g_alloc: 0,
+                tbl_var: VarId(0),
+                empty_atom: AtomKey::Model(Arc::from("Empty")),
+                last_var: None,
+                map_defaults: vec![MapDefaultInfo { var: VarId(1), outer_sort: Some(1), default_atom: AtomKey::Model(Arc::from("Empty")) }],
+                elem_fixed_vars: vec![ElemFixedInfo { var: VarId(2), outer_sort: None }],
+                retained: vec![true, true, true],
+            };
+            let mut ctx = LowerCtx::for_subgroup(&prog, &groups, &all_keys, &consts, &totality, &gens, None);
+            let step_branches = split_action_branches(&next).expect("split next");
+            let mut next_local = norm.local + 10;
+            lower_step_branch(&prog, &schema, &groups, &all_keys, &consts, &step_branches[0], &mut ctx, &mut next_local)
+                .expect("step branch lowers")
+        };
+
+        let base = run(FRESH_TEST_TLA);
+        let pert = run(&tla_perturbed);
+        assert_eq!(base.updates_lean, pert.updates_lean);
+        assert_eq!(base.pre_guard_lean, pert.pre_guard_lean);
+        assert_eq!(base.post_guard_lean, pert.post_guard_lean);
+        assert_eq!(base.alloc_val_lean, pert.alloc_val_lean);
+    }
 }

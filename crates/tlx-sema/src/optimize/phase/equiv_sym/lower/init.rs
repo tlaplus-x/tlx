@@ -14,8 +14,10 @@ impl<'a> LowerCtx<'a> {
         let Some(plan) = self.init_eval_plan.take() else {
             return self.lower_form(e, false);
         };
-        let out = self.lower_init_form_rec(e, &plan)?;
-        self.commit_bytes(out)
+        self.with_used_groups_rollback(|ctx| {
+            let out = ctx.lower_init_form_rec(e, &plan)?;
+            ctx.commit_bytes(out)
+        })
     }
 
     pub(super) fn lower_init_form_rec(&mut self, e: &Expr, plan: &InitEvalPlan) -> Option<String> {
@@ -30,88 +32,68 @@ impl<'a> LowerCtx<'a> {
                 if es.is_empty() {
                     return Some("(Form.truth true)".to_string());
                 }
-                let saved = self.check_env.clone();
-                let mut acc = self.lower_init_form_rec(&es[0], &sub_plans[0]);
-                if acc.is_some() {
-                    self.totality.apply_positive_fact(&es[0], false, &mut self.check_env);
+                self.with_scope(|scope| {
+                    let mut acc = scope.lower_init_form_rec(&es[0], &sub_plans[0])?;
+                    scope.apply_positive_fact_at(&es[0], false);
                     for (item, item_plan) in es[1..].iter().zip(&sub_plans[1..]) {
-                        match self.lower_init_form_rec(item, item_plan) {
-                            Some(rhs) => {
-                                acc = self.charge(format!("(Form.conj {} {rhs})", acc.unwrap()));
-                                if acc.is_none() {
-                                    break;
-                                }
-                                self.totality.apply_positive_fact(item, false, &mut self.check_env);
-                            }
-                            None => {
-                                acc = None;
-                                break;
-                            }
-                        }
+                        let rhs = scope.lower_init_form_rec(item, item_plan)?;
+                        acc = scope.charge(format!("(Form.conj {acc} {rhs})"))?;
+                        scope.apply_positive_fact_at(item, false);
                     }
-                }
-                self.check_env = saved;
-                acc
+                    Some(acc)
+                })
             }
             (InitEvalPlan::Or(sub_plans), ExprKind::Or(es)) if sub_plans.len() == es.len() => {
                 if es.is_empty() {
                     return Some("(Form.truth false)".to_string());
                 }
-                let saved = self.check_env.clone();
-                let mut acc: Option<String> = None;
-                for (item, item_plan) in es.iter().zip(sub_plans) {
-                    self.check_env = saved.clone();
-                    let Some(rhs) = self.lower_init_form_rec(item, item_plan) else {
-                        self.check_env = saved;
-                        return None;
-                    };
-                    acc = Some(match acc {
-                        None => rhs,
-                        Some(prev) => self.charge(format!("(Form.disj {prev} {rhs})"))?,
-                    });
-                }
-                self.check_env = saved;
-                acc
+                self.with_scope(|scope| {
+                    let mut acc: Option<String> = None;
+                    for (item, item_plan) in es.iter().zip(sub_plans) {
+                        scope.reset_check_env_to_entry();
+                        let rhs = scope.lower_init_form_rec(item, item_plan)?;
+                        acc = Some(match acc {
+                            None => rhs,
+                            Some(prev) => scope.charge(format!("(Form.disj {prev} {rhs})"))?,
+                        });
+                    }
+                    acc
+                })
             }
             (InitEvalPlan::Exists(body_plan), ExprKind::Quant { kind: QuantKind::Exists, bounds, body }) => {
                 self.lower_quant_with_eager_bounds(QuantKind::Exists, bounds, body, false, false, true, Some(body_plan))
             }
             (InitEvalPlan::If { then: tp, els: ep }, ExprKind::If { cond, then, els }) => {
                 let c = self.lower_form_rec(cond, false, false, false)?;
-                let saved = self.check_env.clone();
-                self.totality.apply_positive_fact(cond, false, &mut self.check_env);
-                let t = self.lower_init_form_rec(then, tp);
-                self.check_env = saved.clone();
-                self.totality.apply_negative_fact(cond, false, &mut self.check_env);
-                let f = self.lower_init_form_rec(els, ep);
-                self.check_env = saved;
-                self.charge(format!("(Form.ite {c} {} {})", t?, f?))
+                self.with_scope(|scope| {
+                    scope.apply_positive_fact_at(cond, false);
+                    let t = scope.lower_init_form_rec(then, tp)?;
+                    scope.reset_check_env_to_entry();
+                    scope.apply_negative_fact_at(cond, false);
+                    let f = scope.lower_init_form_rec(els, ep)?;
+                    scope.charge(format!("(Form.ite {c} {t} {f})"))
+                })
             }
             (InitEvalPlan::Case { arms: arm_plans, other: op }, ExprKind::Case { arms, other: Some(other) })
                 if arm_plans.len() == arms.len() =>
             {
-                let saved = self.check_env.clone();
-                let mut lowered = Vec::with_capacity(arms.len());
-                for ((g, b), arm_plan) in arms.iter().zip(arm_plans) {
-                    let lg = self.lower_form_rec(g, false, false, false)?;
-                    let arm_saved = self.check_env.clone();
-                    self.totality.apply_positive_fact(g, false, &mut self.check_env);
-                    let lb = self.lower_init_form_rec(b, arm_plan);
-                    self.check_env = arm_saved;
-                    let Some(lb) = lb else {
-                        self.check_env = saved;
-                        return None;
-                    };
-                    lowered.push((lg, lb));
-                    self.totality.apply_negative_fact(g, false, &mut self.check_env);
-                }
-                let lo = self.lower_init_form_rec(other, op);
-                self.check_env = saved;
-                let mut acc = lo?;
-                for (lg, lb) in lowered.into_iter().rev() {
-                    acc = self.charge(format!("(Form.ite {lg} {lb} {acc})"))?;
-                }
-                Some(acc)
+                self.with_scope(|scope| {
+                    let mut lowered = Vec::with_capacity(arms.len());
+                    for ((g, b), arm_plan) in arms.iter().zip(arm_plans) {
+                        let lg = scope.lower_form_rec(g, false, false, false)?;
+                        let arm_saved = scope.snapshot_check_env();
+                        scope.apply_positive_fact_at(g, false);
+                        let lb = scope.lower_init_form_rec(b, arm_plan)?;
+                        scope.replace_check_env(arm_saved);
+                        lowered.push((lg, lb));
+                        scope.apply_negative_fact_at(g, false);
+                    }
+                    let mut acc = scope.lower_init_form_rec(other, op)?;
+                    for (lg, lb) in lowered.into_iter().rev() {
+                        acc = scope.charge(format!("(Form.ite {lg} {lb} {acc})"))?;
+                    }
+                    Some(acc)
+                })
             }
             _ => None,
         }
