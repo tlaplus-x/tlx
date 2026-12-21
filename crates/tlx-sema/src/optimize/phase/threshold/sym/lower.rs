@@ -16,9 +16,7 @@ use super::super::super::{
     binding,
     domain::{Atom, Domains},
     equiv_sym::{classify_key_set, fold_form_conj, lower::LowerCtx, AtomKey, GroupInfo, MovedKeys},
-    mentions_local,
-    sym_groups::subst_local,
-    Branch, CheckSpec,
+    mentions_local, try_subst_local, Branch, CheckSpec,
 };
 use super::super::{
     lean::{
@@ -138,7 +136,7 @@ impl SymBackend<'_, '_> {
                 if mentions_local(body, local) {
                     let key = fixed_key?;
                     let key_expr = env.domains.atom_expr(key, body.span)?;
-                    let subst = subst_local(body, local, &key_expr);
+                    let subst = try_subst_local(body, local, &key_expr)?;
                     return lower_scalar_seed(env, self, &subst);
                 }
                 lower_scalar_seed(env, self, body)
@@ -249,7 +247,7 @@ impl SymBackend<'_, '_> {
                 if mentions_local(cond, l) {
                     let key = fixed_key?;
                     let key_expr = env.domains.atom_expr(key, cond.span)?;
-                    let subst_cond = subst_local(cond, l, &key_expr);
+                    let subst_cond = try_subst_local(cond, l, &key_expr)?;
                     let c = lower_test(env, self, &subst_cond, true)?;
                     let t = self.lower_map_slot_transfer(env, var, idx, then, ctor_local, fixed_key)?;
                     let f = self.lower_map_slot_transfer(env, var, idx, els, ctor_local, fixed_key)?;

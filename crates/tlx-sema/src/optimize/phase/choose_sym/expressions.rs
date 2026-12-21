@@ -2,12 +2,12 @@
 //! with `UniqueKind`, `ProjKind`, `bindFold`, and leaf candidate totality verification.
 
 use super::super::sym_totality::{CheckEnv, Shape};
-use super::super::variable;
+use super::super::{expr_alpha_eq_with_bindings, flatten_conjuncts, try_subst_local, variable};
 use super::bounds::{eval_elem_bound, eval_val_bound, fold_partial_sums_fit_i32, mask_key_count, LocalBounds, ValBound, I32_MIN};
 use super::domain_infer::{domain_is_integer, expr_has_choose, group_mask_exact, mask_atoms_domain, GroupInfo, VarShape};
 use super::mentions_local;
 use super::pure_expr::{bounded, AuxScope, MsgBoundVar};
-use super::{subst_local, Atom, Domain, Domains, Emitter, GroupMask, KeyRef, Locals};
+use super::{Atom, Domain, Domains, Emitter, GroupMask, KeyRef, Locals};
 use crate::{builtins::Builtin as B, hir::*, visit};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -621,7 +621,7 @@ impl Emitter<'_> {
                 let BoundVars::Many(ids) = &bound.vars else { return None };
                 let [fid] = ids.as_slice() else { return None };
                 let mv = variable(&bound.set, false)?;
-                let sub = subst_local(fpred, *fid, &Expr::new(ExprKind::Local(v), cset.span));
+                let sub = try_subst_local(fpred, *fid, &Expr::new(ExprKind::Local(v), cset.span))?;
                 (mv, Expr::new(ExprKind::And(vec![sub, cpred.clone()]), cpred.span))
             }
             _ => (variable(cset, false)?, cpred.clone()),
@@ -633,7 +633,7 @@ impl Emitter<'_> {
             return None;
         }
         let mut conjuncts = Vec::new();
-        flatten_and(&combined_pred, &mut conjuncts);
+        flatten_conjuncts(&combined_pred, &mut conjuncts);
         let mut pinned: Option<(usize, Expr)> = None;
         for (idx, c) in conjuncts.iter().enumerate() {
             if let ExprKind::Builtin { op: B::Eq, args } = &*c.kind {
@@ -709,7 +709,7 @@ impl Emitter<'_> {
             (m, Some(df))
         };
         let val_pure = self.pure_expr(val_expr, keys, aux)?;
-        let sub_pred = simplify_record_fields(&subst_local(cpred, v, rec_expr));
+        let sub_pred = simplify_record_fields(&try_subst_local(cpred, v, rec_expr)?);
         let mut pred_locals = base_locals;
         let mut pred_lbounds = base_lbounds;
         pred_locals.insert(p_id, self.mask_domain(mask));
@@ -743,7 +743,7 @@ impl Emitter<'_> {
             ExprKind::SetFilter { bound, pred: fpred } => {
                 let BoundVars::Many(ids) = &bound.vars else { return None };
                 let [fid] = ids.as_slice() else { return None };
-                let sub = subst_local(fpred, *fid, &Expr::new(ExprKind::Local(v), cset.span));
+                let sub = try_subst_local(fpred, *fid, &Expr::new(ExprKind::Local(v), cset.span))?;
                 (&bound.set, Expr::new(ExprKind::And(vec![sub, cpred.clone()]), cpred.span))
             }
             _ => (cset, cpred.clone()),
@@ -777,10 +777,12 @@ impl Emitter<'_> {
         }
 
         let mut conjuncts = Vec::new();
-        flatten_and(&combined_pred, &mut conjuncts);
+        flatten_conjuncts(&combined_pred, &mut conjuncts);
 
         if flag_from_set.is_none() && conjuncts.len() == 2 {
-            if let Some(q_expr) = match_only_pattern(v, base_set, conjuncts[0], conjuncts[1], self.domains, self.groups, mask) {
+            if let Some(q_expr) =
+                match_only_pattern(v, base_set, conjuncts[0], conjuncts[1], self.domains, self.groups, mask, self.fold_vars)
+            {
                 let mut scope = keys.to_vec();
                 scope.insert(0, (v, mask));
                 let q_pure = self.pure_test(q_expr, &scope, aux)?;
@@ -903,13 +905,6 @@ impl Emitter<'_> {
     }
 }
 
-fn flatten_and<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
-    match &*e.kind {
-        ExprKind::And(es) => es.iter().for_each(|x| flatten_and(x, out)),
-        _ => out.push(e),
-    }
-}
-
 fn is_local_field(e: &Expr, v: LocalId, field: &Arc<str>) -> bool {
     matches!(&*e.kind, ExprKind::Field { record, field: f } if f == field && matches!(&*record.kind, ExprKind::Local(l) if *l == v))
 }
@@ -927,6 +922,7 @@ fn simplify_record_fields(e: &Expr) -> Expr {
     out
 }
 
+#[allow(clippy::too_many_arguments)] // matches ChooseOne `Q(x) /\ \A y \in S : Q(y) => y = x` with domain/group/fold context
 fn match_only_pattern<'a>(
     x: LocalId,
     set: &Expr,
@@ -935,6 +931,7 @@ fn match_only_pattern<'a>(
     domains: &Domains,
     groups: &[GroupInfo],
     expected_mask: GroupMask,
+    fold_vars: &HashMap<LocalId, Option<Expr>>,
 ) -> Option<&'a Expr> {
     let ExprKind::Quant { kind: QuantKind::Forall, bounds, body: imp } = &*all.kind else { return None };
     let [Bound { vars: BoundVars::Many(ys), set: s2 }] = bounds.as_slice() else { return None };
@@ -954,40 +951,10 @@ fn match_only_pattern<'a>(
     let [e0, e1] = eargs.as_slice() else { return None };
     let is_loc = |e: &Expr, id: LocalId| matches!(&*e.kind, ExprKind::Local(l) if *l == id);
     let names_both = *y != x && ((is_loc(e0, *y) && is_loc(e1, x)) || (is_loc(e0, x) && is_loc(e1, *y)));
-    if !names_both || !same_expr_renamed(qy, q, *y, x) {
+    if !names_both || !expr_alpha_eq_with_bindings(qy, q, &[(*y, x)], Some(fold_vars)) {
         return None;
     }
     Some(q)
-}
-
-/// Exact capture-avoiding alpha-equivalence check verifying `a == b[old_var := new_var]`
-/// with `new_var` not appearing free in `b` and `old_var` replaced at every occurrence.
-fn same_expr_renamed(a: &Expr, b: &Expr, new_var: LocalId, old_var: LocalId) -> bool {
-    let all = |xs: &[Expr], ys: &[Expr]| xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_expr_renamed(x, y, new_var, old_var));
-    match (&*a.kind, &*b.kind) {
-        (ExprKind::Local(la), ExprKind::Local(lb)) => {
-            if *lb == old_var {
-                *la == new_var
-            } else {
-                *lb != new_var && la == lb
-            }
-        }
-        (ExprKind::Var(x), ExprKind::Var(y)) => x == y,
-        (ExprKind::Const(x), ExprKind::Const(y)) => x == y,
-        (ExprKind::Num(x), ExprKind::Num(y)) => x == y,
-        (ExprKind::Str(x), ExprKind::Str(y)) => x == y,
-        (ExprKind::Bool(x), ExprKind::Bool(y)) => x == y,
-        (ExprKind::Builtin { op: o, args: xs }, ExprKind::Builtin { op: p, args: ys }) => o == p && all(xs, ys),
-        (ExprKind::And(xs), ExprKind::And(ys)) | (ExprKind::Or(xs), ExprKind::Or(ys)) => all(xs, ys),
-        (ExprKind::SetEnum(xs), ExprKind::SetEnum(ys)) | (ExprKind::Tuple(xs), ExprKind::Tuple(ys)) => all(xs, ys),
-        (ExprKind::FnApp { func: f, args: xs }, ExprKind::FnApp { func: g, args: ys }) => {
-            same_expr_renamed(f, g, new_var, old_var) && all(xs, ys)
-        }
-        (ExprKind::Field { record: x, field: f }, ExprKind::Field { record: y, field: g }) => {
-            f == g && same_expr_renamed(x, y, new_var, old_var)
-        }
-        _ => false,
-    }
 }
 
 fn is_state_modal_barrier(e: &Expr) -> bool {
@@ -1056,49 +1023,11 @@ pub(super) fn replace_cached_choices(e: &Expr, cache: &[(Expr, Expr)], fold_vars
         return e.clone();
     }
     for (orig, repl) in cache {
-        if ast_equiv(e, orig, fold_vars) {
+        if expr_alpha_eq_with_bindings(e, orig, &[], Some(fold_vars)) {
             return repl.clone();
         }
     }
     let mut out = e.clone();
     visit::children_mut(&mut out, &mut |c| *c = replace_cached_choices(c, cache, fold_vars));
     out
-}
-
-pub(super) fn ast_equiv(a: &Expr, b: &Expr, fold_vars: &HashMap<LocalId, Option<Expr>>) -> bool {
-    let all = |xs: &[Expr], ys: &[Expr]| xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| ast_equiv(x, y, fold_vars));
-    match (&*a.kind, &*b.kind) {
-        (ExprKind::Local(x), ExprKind::Local(y)) => x == y,
-        (ExprKind::Var(x), ExprKind::Var(y)) => x == y,
-        (ExprKind::Const(x), ExprKind::Const(y)) => x == y,
-        (ExprKind::Num(x), ExprKind::Num(y)) => x == y,
-        (ExprKind::Str(x), ExprKind::Str(y)) => x == y,
-        (ExprKind::Bool(x), ExprKind::Bool(y)) => x == y,
-        (ExprKind::Builtin { op: o, args: xs }, ExprKind::Builtin { op: p, args: ys }) => o == p && all(xs, ys),
-        (ExprKind::And(xs), ExprKind::And(ys)) | (ExprKind::Or(xs), ExprKind::Or(ys)) => all(xs, ys),
-        (ExprKind::SetEnum(xs), ExprKind::SetEnum(ys)) | (ExprKind::Tuple(xs), ExprKind::Tuple(ys)) => all(xs, ys),
-        (ExprKind::Record(xs), ExprKind::Record(ys)) => {
-            xs.len() == ys.len() && xs.iter().zip(ys).all(|((kx, vx), (ky, vy))| kx == ky && ast_equiv(vx, vy, fold_vars))
-        }
-        (ExprKind::FnApp { func: f, args: xs }, ExprKind::FnApp { func: g, args: ys }) => ast_equiv(f, g, fold_vars) && all(xs, ys),
-        (ExprKind::Field { record: x, field: f }, ExprKind::Field { record: y, field: g }) => f == g && ast_equiv(x, y, fold_vars),
-        (
-            ExprKind::Choose { vars: BoundVars::Many(vx), set: Some(sx), body: bx },
-            ExprKind::Choose { vars: BoundVars::Many(vy), set: Some(sy), body: by },
-        ) if vx.len() == 1 && vy.len() == 1 => {
-            let fold_ok = match (fold_vars.get(&vx[0]), fold_vars.get(&vy[0])) {
-                (None, None) | (Some(None), Some(None)) => true,
-                (Some(Some(sup_x)), Some(Some(sup_y))) => ast_equiv(sup_x, sup_y, fold_vars),
-                _ => false,
-            };
-            fold_ok
-                && ast_equiv(sx, sy, fold_vars)
-                && ast_equiv(
-                    &subst_local(bx, vx[0], &Expr::new(ExprKind::Local(LocalId(u32::MAX - 1)), bx.span)),
-                    &subst_local(by, vy[0], &Expr::new(ExprKind::Local(LocalId(u32::MAX - 1)), by.span)),
-                    fold_vars,
-                )
-        }
-        _ => false,
-    }
 }

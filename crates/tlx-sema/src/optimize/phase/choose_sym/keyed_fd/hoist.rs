@@ -10,17 +10,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use tlx_front::cfg::CfgValue;
 
 use super::lower::{
-    alloc_local, extract_key_free_atom_id, extract_simple_expr, flatten_conjuncts, fold_conj, match_local_field_eq,
-    match_local_field_neq_atom, PinnedField, RawChooseSite, SimpleExpr, StepItemLowered,
+    alloc_local, extract_key_free_atom_id, extract_simple_expr, fold_conj, match_local_field_eq, match_local_field_neq_atom, PinnedField,
+    RawChooseSite, SimpleExpr, StepItemLowered,
 };
 use super::schema::{MapStepRaw, ModelSchema, MsgStepRaw};
 use crate::optimize::phase::choose_sym::domain_infer::expr_has_choose;
 use crate::optimize::phase::equiv_sym::lower::LowerCtx;
 use crate::optimize::phase::equiv_sym::{AtomKey, GroupInfo, MovedKeys};
 use crate::optimize::phase::hir_util::expr_alpha_eq_primed;
-use crate::optimize::phase::sym_groups::subst_local;
 use crate::optimize::phase::sym_totality::join_shape_pub;
-use crate::optimize::phase::{mentions_local, variable};
+use crate::optimize::phase::{flatten_conjuncts, mentions_local, try_subst_local, variable};
 use crate::{builtins::Builtin as B, hir::*, visit};
 
 #[allow(clippy::too_many_arguments)]
@@ -335,7 +334,9 @@ fn try_hoist_single_site(
     let Some((msid, mut raw_conjuncts)) = unwrap_msg_set_filters(choose_set, m_local, schema) else {
         return Some(None);
     };
-    flatten_conjuncts(choose_body, &mut raw_conjuncts);
+    let mut body_conjuncts = Vec::new();
+    flatten_conjuncts(choose_body, &mut body_conjuncts);
+    raw_conjuncts.extend(body_conjuncts.into_iter().cloned());
 
     let mut active_replacement: Option<(Expr, LocalId)> = None;
     let mut fallback_shape = None;
@@ -452,9 +453,11 @@ fn unwrap_msg_set_filters(set_expr: &Expr, target_local: LocalId, schema: &Model
     let renamed = if inner_local == target_local {
         pred.clone()
     } else {
-        subst_local(pred, inner_local, &Expr::new(ExprKind::Local(target_local), pred.span))
+        try_subst_local(pred, inner_local, &Expr::new(ExprKind::Local(target_local), pred.span))?
     };
-    flatten_conjuncts(&renamed, &mut conjuncts);
+    let mut flat = Vec::new();
+    flatten_conjuncts(&renamed, &mut flat);
+    conjuncts.extend(flat.into_iter().cloned());
     Some((msid, conjuncts))
 }
 

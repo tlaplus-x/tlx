@@ -118,6 +118,24 @@ pub(in crate::optimize::phase) struct Branch {
     pub(in crate::optimize::phase) terms: Vec<Expr>,
 }
 
+impl Branch {
+    /// Highest `LocalId` declared in `self.bounds` or used/bound inside
+    /// `self.bounds` / `self.terms`.
+    pub(in crate::optimize::phase) fn max_local(&self) -> u32 {
+        let mut m = 0;
+        for bnd in &self.bounds {
+            for id in bnd.vars.locals() {
+                m = m.max(id.0);
+            }
+            m = m.max(super::max_local(&bnd.set));
+        }
+        for t in &self.terms {
+            m = m.max(super::max_local(t));
+        }
+        m
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::optimize::phase) enum ExistsHandling {
     Hoist,

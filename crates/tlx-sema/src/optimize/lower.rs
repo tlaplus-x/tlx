@@ -10,6 +10,7 @@ use crate::hir::*;
 use crate::Program;
 
 use super::ir::*;
+use super::phase::flatten_conjuncts;
 use super::Diagnostic;
 
 pub(super) fn lower(program: &mut Program, cfg: &Config) -> Result<Model, Diagnostic> {
@@ -72,7 +73,7 @@ pub(super) fn lower(program: &mut Program, cfg: &Config) -> Result<Model, Diagno
     let n = program.vars.len();
     let mut initial = vec![None; n];
     let mut conjuncts = Vec::new();
-    flatten_and(&init, &mut conjuncts);
+    flatten_conjuncts(&init, &mut conjuncts);
     for e in conjuncts {
         if let Some((B::Eq, [left, right])) = binary(e) {
             let (var, value) = match (&*left.kind, &*right.kind) {
@@ -211,13 +212,6 @@ fn natural(e: &Expr) -> Result<u32, Diagnostic> {
     }
 }
 
-fn flatten_and<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
-    match &*e.kind {
-        ExprKind::And(es) => es.iter().for_each(|e| flatten_and(e, out)),
-        _ => out.push(e),
-    }
-}
-
 fn flatten_or<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
     match &*e.kind {
         ExprKind::Or(es) => es.iter().for_each(|e| flatten_or(e, out)),
@@ -239,7 +233,7 @@ fn action(e: &Expr, n: usize) -> Result<Action, Diagnostic> {
     let mut updates = vec![None; n];
     let mut guards = Vec::new();
     let mut conjuncts = Vec::new();
-    flatten_and(e, &mut conjuncts);
+    flatten_conjuncts(e, &mut conjuncts);
     for term in conjuncts {
         let mut assign = |var: usize, update| {
             if updates[var].replace(update).is_some() {

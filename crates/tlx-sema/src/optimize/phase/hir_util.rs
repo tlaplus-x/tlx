@@ -8,12 +8,17 @@
 //! them (for example the `independent` rules of the age, threshold and nested
 //! ordered emitters).
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::domain::{Atom, Domains};
 use crate::builtins::Builtin as B;
 use crate::hir::*;
 use crate::{visit, Program};
+
+/// Maximum expression nesting depth permitted by bounded HIR substitution helpers.
+pub(in crate::optimize::phase) const MAX_SUBST_DEPTH: usize = 256;
+
+const DEFAULT_ALPHA_EQ_BUDGET: usize = 4096;
 
 /// Walk every variable inside an `UNCHANGED` frame expression (`Var` or nested
 /// `Tuple`), returning `true` iff every leaf is a bare `Var`.
@@ -196,17 +201,61 @@ pub(in crate::optimize::phase) fn mentions_primed_var(e: &Expr, in_prime: bool, 
     }
 }
 
+/// Direct local or operator-parameter reference carried by node `e`, if any.
+fn expr_local_ref(e: &Expr) -> Option<LocalId> {
+    match &*e.kind {
+        ExprKind::Local(id) | ExprKind::OpArg(OpRef::Param(id)) | ExprKind::Apply { op: OpRef::Param(id), .. } => Some(*id),
+        _ => None,
+    }
+}
+
 /// Whether `e` references bound variable or operator parameter `local`.
 pub(in crate::optimize::phase) fn mentions_local(e: &Expr, local: LocalId) -> bool {
-    if matches!(&*e.kind, ExprKind::Local(id) if *id == local) {
+    if expr_local_ref(e) == Some(local) {
         return true;
     }
     let mut found = false;
-    visit::children(e, &mut |child| found |= mentions_local(child, local));
+    visit::children(e, &mut |child| {
+        if !found {
+            found = mentions_local(child, local);
+        }
+    });
     found
 }
 
-/// The highest `LocalId` used by `e` or declared by one of its binders.
+/// Whether `e` references any bound variable or operator parameter (`Local`,
+/// `OpArg(OpRef::Param)`, or `Apply { op: OpRef::Param, .. }`).
+pub(in crate::optimize::phase) fn mentions_any_local(e: &Expr) -> bool {
+    if expr_local_ref(e).is_some() {
+        return true;
+    }
+    let mut found = false;
+    visit::children(e, &mut |child| {
+        if !found {
+            found = mentions_any_local(child);
+        }
+    });
+    found
+}
+
+fn mentions_free_local_rec(e: &Expr, shadowed: &mut Vec<LocalId>, pred: &mut impl FnMut(LocalId) -> bool) -> bool {
+    if let Some(id) = expr_local_ref(e) {
+        if !shadowed.contains(&id) && pred(id) {
+            return true;
+        }
+    }
+    !visit::for_each_scoped_child(e, shadowed, &mut |child, sh| !mentions_free_local_rec(child, sh, pred))
+}
+
+/// Whether `e` contains a free occurrence of bound variable or operator
+/// parameter `target` (`None` matches any free local or operator parameter),
+/// respecting all HIR binder scopes via [`visit::for_each_scoped_child`].
+pub(in crate::optimize::phase) fn mentions_free_local(e: &Expr, target: Option<LocalId>) -> bool {
+    mentions_free_local_rec(e, &mut Vec::new(), &mut |id| target.is_none_or(|t| id == t))
+}
+
+/// The highest `LocalId` used by `e` (including operator parameters) or
+/// declared by one of its binders.
 ///
 /// Bound declarations are included even when the body never references them:
 /// a fresh hole allocated above this id cannot be captured by an unused bound
@@ -219,7 +268,7 @@ pub(in crate::optimize::phase) fn max_local(e: &Expr) -> u32 {
         }
     };
     match &*e.kind {
-        ExprKind::Local(id) => ids(&[*id]),
+        ExprKind::Local(id) | ExprKind::OpArg(OpRef::Param(id)) | ExprKind::Apply { op: OpRef::Param(id), .. } => ids(&[*id]),
         ExprKind::Quant { bounds, .. } | ExprKind::FnConstruct { bounds, .. } | ExprKind::SetMap { bounds, .. } => {
             for b in bounds {
                 ids(b.vars.locals());
@@ -233,6 +282,100 @@ pub(in crate::optimize::phase) fn max_local(e: &Expr) -> u32 {
     }
     crate::visit::children(e, &mut |e| max = max.max(max_local(e)));
     max
+}
+
+/// Flatten nested conjunctions (`ExprKind::And`) into `out` in left-to-right
+/// order without call-stack recursion.
+pub(in crate::optimize) fn flatten_conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
+    let mut stack = vec![e];
+    while let Some(cur) = stack.pop() {
+        match &*cur.kind {
+            ExprKind::And(es) => stack.extend(es.iter().rev()),
+            _ => out.push(cur),
+        }
+    }
+}
+
+/// Replace free occurrences of `target` in `e` with `repl` via
+/// [`visit::subst_locals_bounded`], failing closed (`None`) if expression
+/// nesting reaches [`MAX_SUBST_DEPTH`].
+pub(in crate::optimize::phase) fn try_subst_local(e: &Expr, target: LocalId, repl: &Expr) -> Option<Expr> {
+    try_subst_local_bounded(e, target, repl, MAX_SUBST_DEPTH)
+}
+
+/// Like [`try_subst_local`] with an explicit nesting-depth limit.
+pub(in crate::optimize::phase) fn try_subst_local_bounded(e: &Expr, target: LocalId, repl: &Expr, max_depth: usize) -> Option<Expr> {
+    let mut out = e.clone();
+    let map = HashMap::from([(target, repl.clone())]);
+    visit::subst_locals_bounded(&mut out, &map, max_depth).then_some(out)
+}
+
+/// Replace free occurrences of locals in `map` via
+/// [`visit::subst_locals_bounded`], failing closed (`None`) if expression
+/// nesting reaches [`MAX_SUBST_DEPTH`].
+pub(in crate::optimize::phase) fn try_subst_locals(e: &Expr, map: &HashMap<LocalId, Expr>) -> Option<Expr> {
+    if map.is_empty() {
+        return Some(e.clone());
+    }
+    let mut out = e.clone();
+    visit::subst_locals_bounded(&mut out, map, MAX_SUBST_DEPTH).then_some(out)
+}
+
+fn subst_at_in_place(e: &mut Expr, replacement: &Expr, depth: usize, max_depth: usize) -> bool {
+    if depth >= max_depth {
+        return false;
+    }
+    match &*e.kind {
+        ExprKind::At => {
+            let mut next = replacement.clone();
+            if e.labeled {
+                next.labeled = true;
+                next.span = e.span;
+            }
+            *e = next;
+            true
+        }
+        ExprKind::Except { .. } => {
+            // Inside a nested `EXCEPT`, `@` in update RHSes refers to the inner
+            // `EXCEPT`'s base, while `base` and `ExceptKey::Index` expressions
+            // remain in the outer `@` scope.
+            if let ExprKind::Except { base, updates } = std::sync::Arc::make_mut(&mut e.kind) {
+                if !subst_at_in_place(base, replacement, depth + 1, max_depth) {
+                    return false;
+                }
+                for (path, _rhs) in updates.iter_mut() {
+                    for seg in path.iter_mut() {
+                        if let ExceptKey::Index(args) = seg {
+                            for arg in args.iter_mut() {
+                                if !subst_at_in_place(arg, replacement, depth + 1, max_depth) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            true
+        }
+        _ => {
+            let mut ok = true;
+            visit::children_mut(e, &mut |child| {
+                if ok && !subst_at_in_place(child, replacement, depth + 1, max_depth) {
+                    ok = false;
+                }
+            });
+            ok
+        }
+    }
+}
+
+/// Replace every free `ExprKind::At` (`@`) in `e` with `replacement`, stopping
+/// before nested `ExprKind::Except` update values (which rebind `@`) while
+/// rewriting `Except.base` and `ExceptKey::Index` expressions. Fails closed
+/// (`None`) if expression nesting reaches `max_depth`.
+pub(in crate::optimize::phase) fn try_subst_at_bounded(e: &Expr, replacement: &Expr, max_depth: usize) -> Option<Expr> {
+    let mut out = e.clone();
+    subst_at_in_place(&mut out, replacement, 0, max_depth).then_some(out)
 }
 
 /// First fresh `LocalId` strictly above both `program.locals` and every local
@@ -353,21 +496,74 @@ pub(in crate::optimize::phase) fn expr_alpha_eq_with_locals(a: &Expr, b: &Expr, 
     expr_alpha_eq_primed(a, false, b, false, locals)
 }
 
+/// Budgeted, bijective alpha-equivalent structural equality seeded with an
+/// initial local-binder mapping and an optional `CHOOSE` fold-marker table
+/// (`fold_vars`: when `Some`, two `Choose` binders match only when both have
+/// compatible fold annotations, including alpha-equivalent optional domain
+/// supersets under the shared step budget).
+pub(in crate::optimize::phase) fn expr_alpha_eq_with_bindings(
+    a: &Expr,
+    b: &Expr,
+    locals: &[(LocalId, LocalId)],
+    fold_vars: Option<&HashMap<LocalId, Option<Expr>>>,
+) -> bool {
+    expr_alpha_eq_with_bindings_budget(a, b, locals, fold_vars, DEFAULT_ALPHA_EQ_BUDGET)
+}
+
+/// Like [`expr_alpha_eq_with_bindings`] with an explicit step budget.
+pub(in crate::optimize::phase) fn expr_alpha_eq_with_bindings_budget(
+    a: &Expr,
+    b: &Expr,
+    locals: &[(LocalId, LocalId)],
+    fold_vars: Option<&HashMap<LocalId, Option<Expr>>>,
+    budget: usize,
+) -> bool {
+    let ctx = AlphaEqCtx { distribute_prime: true, fold_vars };
+    let mut state = AlphaEqState { map: locals.to_vec(), budget };
+    expr_alpha_eq_rec(a, false, b, false, &ctx, &mut state)
+}
+
 /// Alpha-equivalent structural equality on raw or normalized HIR expressions
 /// that treats `Prime` as a strict syntactic boundary (never distributing `'`
 /// across operator calls or operator parameters).
 fn expr_alpha_eq_strict_prime(a: &Expr, b: &Expr) -> bool {
-    let mut map = Vec::new();
-    let mut budget = 4096usize;
-    expr_alpha_eq_rec(a, false, b, false, false, &mut map, &mut budget)
+    let ctx = AlphaEqCtx { distribute_prime: false, fold_vars: None };
+    let mut state = AlphaEqState { map: Vec::new(), budget: DEFAULT_ALPHA_EQ_BUDGET };
+    expr_alpha_eq_rec(a, false, b, false, &ctx, &mut state)
 }
 
 /// Budgeted, bijective, prime-context-aware alpha-equivalent structural equality on HIR
 /// expressions (ignoring spans and transparent `TLCEval` wrappers).
 pub(in crate::optimize::phase) fn expr_alpha_eq_primed(a: &Expr, ap: bool, b: &Expr, bp: bool, locals: &[(LocalId, LocalId)]) -> bool {
-    let mut map = locals.to_vec();
-    let mut budget = 4096usize;
-    expr_alpha_eq_rec(a, ap, b, bp, true, &mut map, &mut budget)
+    let ctx = AlphaEqCtx { distribute_prime: true, fold_vars: None };
+    let mut state = AlphaEqState { map: locals.to_vec(), budget: DEFAULT_ALPHA_EQ_BUDGET };
+    expr_alpha_eq_rec(a, ap, b, bp, &ctx, &mut state)
+}
+
+struct AlphaEqCtx<'a> {
+    distribute_prime: bool,
+    fold_vars: Option<&'a HashMap<LocalId, Option<Expr>>>,
+}
+
+struct AlphaEqState {
+    map: Vec<(LocalId, LocalId)>,
+    budget: usize,
+}
+
+fn locals_alpha_eq(l1: LocalId, l2: LocalId, map: &[(LocalId, LocalId)]) -> bool {
+    for &(x, y) in map.iter().rev() {
+        if x == l1 || y == l2 {
+            return x == l1 && y == l2;
+        }
+    }
+    l1 == l2
+}
+
+fn op_refs_alpha_eq(op1: OpRef, op2: OpRef, map: &[(LocalId, LocalId)]) -> bool {
+    match (op1, op2) {
+        (OpRef::Param(l1), OpRef::Param(l2)) => locals_alpha_eq(l1, l2, map),
+        _ => op1 == op2,
+    }
 }
 
 fn push_bound_vars_alpha(v1: &BoundVars, v2: &BoundVars, map: &mut Vec<(LocalId, LocalId)>) -> Option<usize> {
@@ -382,41 +578,66 @@ fn push_bound_vars_alpha(v1: &BoundVars, v2: &BoundVars, map: &mut Vec<(LocalId,
     }
 }
 
-fn expr_alpha_eq_rec(
-    a: &Expr,
-    ap: bool,
-    b: &Expr,
-    bp: bool,
-    distribute_prime: bool,
-    map: &mut Vec<(LocalId, LocalId)>,
-    budget: &mut usize,
+fn alpha_eq_simple_binder(
+    lhs: (&[LocalId], &Expr, bool),
+    rhs: (&[LocalId], &Expr, bool),
+    ctx: &AlphaEqCtx<'_>,
+    state: &mut AlphaEqState,
 ) -> bool {
-    if *budget == 0 {
+    let ((v1, b1, ap), (v2, b2, bp)) = (lhs, rhs);
+    if v1.len() != v2.len() {
         return false;
     }
-    *budget -= 1;
+    let saved = state.map.len();
+    for (&x, &y) in v1.iter().zip(v2.iter()) {
+        state.map.push((x, y));
+    }
+    let eq = expr_alpha_eq_rec(b1, ap, b2, bp, ctx, state);
+    state.map.truncate(saved);
+    eq
+}
+
+fn alpha_eq_bounded_body(
+    lhs: (&[Bound], &Expr, bool),
+    rhs: (&[Bound], &Expr, bool),
+    ctx: &AlphaEqCtx<'_>,
+    state: &mut AlphaEqState,
+) -> bool {
+    let ((bs1, e1, ap), (bs2, e2, bp)) = (lhs, rhs);
+    if bs1.len() != bs2.len() {
+        return false;
+    }
+    let saved = state.map.len();
+    for (b1, b2) in bs1.iter().zip(bs2.iter()) {
+        if !expr_alpha_eq_rec(&b1.set, ap, &b2.set, bp, ctx, state) || push_bound_vars_alpha(&b1.vars, &b2.vars, &mut state.map).is_none() {
+            state.map.truncate(saved);
+            return false;
+        }
+    }
+    let eq = expr_alpha_eq_rec(e1, ap, e2, bp, ctx, state);
+    state.map.truncate(saved);
+    eq
+}
+
+fn expr_alpha_eq_rec(a: &Expr, ap: bool, b: &Expr, bp: bool, ctx: &AlphaEqCtx<'_>, state: &mut AlphaEqState) -> bool {
+    if state.budget == 0 {
+        return false;
+    }
+    state.budget -= 1;
+    let all = |xs: &[Expr], ys: &[Expr], state: &mut AlphaEqState| {
+        xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| expr_alpha_eq_rec(x, ap, y, bp, ctx, state))
+    };
     match (&*a.kind, &*b.kind) {
-        (ExprKind::Builtin { op: B::TLCEval, args }, _) if args.len() == 1 => {
-            expr_alpha_eq_rec(&args[0], ap, b, bp, distribute_prime, map, budget)
+        (ExprKind::Builtin { op: B::TLCEval, args }, _) if args.len() == 1 => expr_alpha_eq_rec(&args[0], ap, b, bp, ctx, state),
+        (_, ExprKind::Builtin { op: B::TLCEval, args }) if args.len() == 1 => expr_alpha_eq_rec(a, ap, &args[0], bp, ctx, state),
+        (ExprKind::Builtin { op: B::Prime, args: aa }, _) if ctx.distribute_prime && !ap && aa.len() == 1 => {
+            expr_alpha_eq_rec(&aa[0], true, b, bp, ctx, state)
         }
-        (_, ExprKind::Builtin { op: B::TLCEval, args }) if args.len() == 1 => {
-            expr_alpha_eq_rec(a, ap, &args[0], bp, distribute_prime, map, budget)
-        }
-        (ExprKind::Builtin { op: B::Prime, args: aa }, _) if distribute_prime && !ap && aa.len() == 1 => {
-            expr_alpha_eq_rec(&aa[0], true, b, bp, distribute_prime, map, budget)
-        }
-        (_, ExprKind::Builtin { op: B::Prime, args: ba }) if distribute_prime && !bp && ba.len() == 1 => {
-            expr_alpha_eq_rec(a, ap, &ba[0], true, distribute_prime, map, budget)
+        (_, ExprKind::Builtin { op: B::Prime, args: ba }) if ctx.distribute_prime && !bp && ba.len() == 1 => {
+            expr_alpha_eq_rec(a, ap, &ba[0], true, ctx, state)
         }
         (ExprKind::Var(v1), ExprKind::Var(v2)) => v1 == v2 && ap == bp,
-        (ExprKind::Local(l1), ExprKind::Local(l2)) => {
-            for &(x, y) in map.iter().rev() {
-                if x == *l1 || y == *l2 {
-                    return x == *l1 && y == *l2;
-                }
-            }
-            l1 == l2
-        }
+        (ExprKind::Local(l1), ExprKind::Local(l2)) => locals_alpha_eq(*l1, *l2, &state.map),
         (ExprKind::Const(c1), ExprKind::Const(c2)) => c1 == c2,
         (ExprKind::Num(n1), ExprKind::Num(n2)) => n1 == n2,
         (ExprKind::Decimal(d1), ExprKind::Decimal(d2)) => d1 == d2,
@@ -424,152 +645,116 @@ fn expr_alpha_eq_rec(
         (ExprKind::Bool(b1), ExprKind::Bool(b2)) => b1 == b2,
         (ExprKind::CfgLiteral(v1), ExprKind::CfgLiteral(v2)) => v1 == v2,
         (ExprKind::At, ExprKind::At) => ap == bp,
+        (ExprKind::OpArg(op1), ExprKind::OpArg(op2)) => ap == bp && op_refs_alpha_eq(*op1, *op2, &state.map),
         (ExprKind::Field { record: r1, field: f1 }, ExprKind::Field { record: r2, field: f2 }) => {
-            f1 == f2 && expr_alpha_eq_rec(r1, ap, r2, bp, distribute_prime, map, budget)
+            f1 == f2 && expr_alpha_eq_rec(r1, ap, r2, bp, ctx, state)
         }
         (ExprKind::FnApp { func: f1, args: a1 }, ExprKind::FnApp { func: f2, args: a2 }) => {
-            a1.len() == a2.len()
-                && expr_alpha_eq_rec(f1, ap, f2, bp, distribute_prime, map, budget)
-                && a1.iter().zip(a2).all(|(x, y)| expr_alpha_eq_rec(x, ap, y, bp, distribute_prime, map, budget))
+            expr_alpha_eq_rec(f1, ap, f2, bp, ctx, state) && all(a1, a2, state)
         }
         (ExprKind::Tuple(a1), ExprKind::Tuple(a2))
         | (ExprKind::SetEnum(a1), ExprKind::SetEnum(a2))
         | (ExprKind::And(a1), ExprKind::And(a2))
-        | (ExprKind::Or(a1), ExprKind::Or(a2)) => {
-            a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| expr_alpha_eq_rec(x, ap, y, bp, distribute_prime, map, budget))
-        }
+        | (ExprKind::Or(a1), ExprKind::Or(a2)) => all(a1, a2, state),
         (ExprKind::Record(f1), ExprKind::Record(f2)) | (ExprKind::RecordSet(f1), ExprKind::RecordSet(f2)) => {
-            f1.len() == f2.len()
-                && f1
-                    .iter()
-                    .zip(f2)
-                    .all(|((k1, v1), (k2, v2))| k1 == k2 && expr_alpha_eq_rec(v1, ap, v2, bp, distribute_prime, map, budget))
+            f1.len() == f2.len() && f1.iter().zip(f2).all(|((k1, v1), (k2, v2))| k1 == k2 && expr_alpha_eq_rec(v1, ap, v2, bp, ctx, state))
         }
         (ExprKind::FnSet { domain: d1, range: r1 }, ExprKind::FnSet { domain: d2, range: r2 }) => {
-            expr_alpha_eq_rec(d1, ap, d2, bp, distribute_prime, map, budget)
-                && expr_alpha_eq_rec(r1, ap, r2, bp, distribute_prime, map, budget)
+            expr_alpha_eq_rec(d1, ap, d2, bp, ctx, state) && expr_alpha_eq_rec(r1, ap, r2, bp, ctx, state)
         }
         (ExprKind::BoxAction { action: a1, sub: s1 }, ExprKind::BoxAction { action: a2, sub: s2 })
         | (ExprKind::AngleAction { action: a1, sub: s1 }, ExprKind::AngleAction { action: a2, sub: s2 }) => {
-            ap == bp
-                && expr_alpha_eq_rec(a1, ap, a2, bp, distribute_prime, map, budget)
-                && expr_alpha_eq_rec(s1, ap, s2, bp, distribute_prime, map, budget)
+            ap == bp && expr_alpha_eq_rec(a1, ap, a2, bp, ctx, state) && expr_alpha_eq_rec(s1, ap, s2, bp, ctx, state)
         }
         (ExprKind::If { cond: c1, then: t1, els: e1 }, ExprKind::If { cond: c2, then: t2, els: e2 }) => {
-            expr_alpha_eq_rec(c1, ap, c2, bp, distribute_prime, map, budget)
-                && expr_alpha_eq_rec(t1, ap, t2, bp, distribute_prime, map, budget)
-                && expr_alpha_eq_rec(e1, ap, e2, bp, distribute_prime, map, budget)
+            expr_alpha_eq_rec(c1, ap, c2, bp, ctx, state)
+                && expr_alpha_eq_rec(t1, ap, t2, bp, ctx, state)
+                && expr_alpha_eq_rec(e1, ap, e2, bp, ctx, state)
         }
         (ExprKind::Case { arms: a1, other: o1 }, ExprKind::Case { arms: a2, other: o2 }) => {
             a1.len() == a2.len()
                 && a1.iter().zip(a2).all(|((c1, v1), (c2, v2))| {
-                    expr_alpha_eq_rec(c1, ap, c2, bp, distribute_prime, map, budget)
-                        && expr_alpha_eq_rec(v1, ap, v2, bp, distribute_prime, map, budget)
+                    expr_alpha_eq_rec(c1, ap, c2, bp, ctx, state) && expr_alpha_eq_rec(v1, ap, v2, bp, ctx, state)
                 })
                 && match (o1, o2) {
-                    (Some(x), Some(y)) => expr_alpha_eq_rec(x, ap, y, bp, distribute_prime, map, budget),
+                    (Some(x), Some(y)) => expr_alpha_eq_rec(x, ap, y, bp, ctx, state),
                     (None, None) => true,
                     _ => false,
                 }
         }
         (ExprKind::Builtin { op: op1, args: a1 }, ExprKind::Builtin { op: op2, args: a2 }) => {
-            op1 == op2
-                && (!matches!(op1, B::Prime | B::Unchanged | B::Enabled) || ap == bp)
-                && a1.len() == a2.len()
-                && a1.iter().zip(a2).all(|(x, y)| expr_alpha_eq_rec(x, ap, y, bp, distribute_prime, map, budget))
+            op1 == op2 && (!matches!(op1, B::Prime | B::Unchanged | B::Enabled) || ap == bp) && all(a1, a2, state)
         }
         (ExprKind::Apply { op: op1, args: a1 }, ExprKind::Apply { op: op2, args: a2 }) => {
-            ap == bp
-                && op1 == op2
-                && a1.len() == a2.len()
-                && a1.iter().zip(a2).all(|(x, y)| expr_alpha_eq_rec(x, ap, y, bp, distribute_prime, map, budget))
+            ap == bp && op_refs_alpha_eq(*op1, *op2, &state.map) && all(a1, a2, state)
         }
-        (ExprKind::Lambda { params: p1, body: b1 }, ExprKind::Lambda { params: p2, body: b2 }) if p1.len() == p2.len() => {
-            let saved = map.len();
-            for (&x, &y) in p1.iter().zip(p2.iter()) {
-                map.push((x, y));
-            }
-            let eq = expr_alpha_eq_rec(b1, ap, b2, bp, distribute_prime, map, budget);
-            map.truncate(saved);
-            eq
+        (ExprKind::Lambda { params: p1, body: b1 }, ExprKind::Lambda { params: p2, body: b2 }) => {
+            alpha_eq_simple_binder((p1, b1, ap), (p2, b2, bp), ctx, state)
+        }
+        (ExprKind::QuantUnbounded { kind: k1, vars: v1, body: b1 }, ExprKind::QuantUnbounded { kind: k2, vars: v2, body: b2 })
+            if k1 == k2 =>
+        {
+            alpha_eq_simple_binder((v1, b1, ap), (v2, b2, bp), ctx, state)
+        }
+        (ExprKind::TemporalQuant { kind: k1, vars: v1, body: b1 }, ExprKind::TemporalQuant { kind: k2, vars: v2, body: b2 })
+            if ap == bp && k1 == k2 =>
+        {
+            alpha_eq_simple_binder((v1, b1, ap), (v2, b2, bp), ctx, state)
         }
         (ExprKind::SetFilter { bound: b1, pred: p1 }, ExprKind::SetFilter { bound: b2, pred: p2 }) => {
-            if !expr_alpha_eq_rec(&b1.set, ap, &b2.set, bp, distribute_prime, map, budget) {
-                return false;
-            }
-            let saved = map.len();
-            if push_bound_vars_alpha(&b1.vars, &b2.vars, map).is_none() {
-                return false;
-            }
-            let eq = expr_alpha_eq_rec(p1, ap, p2, bp, distribute_prime, map, budget);
-            map.truncate(saved);
-            eq
+            alpha_eq_bounded_body((std::slice::from_ref(b1), p1, ap), (std::slice::from_ref(b2), p2, bp), ctx, state)
         }
         (ExprKind::SetMap { expr: e1, bounds: bs1 }, ExprKind::SetMap { expr: e2, bounds: bs2 })
         | (ExprKind::FnConstruct { bounds: bs1, body: e1 }, ExprKind::FnConstruct { bounds: bs2, body: e2 }) => {
-            if bs1.len() != bs2.len() {
-                return false;
-            }
-            let saved = map.len();
-            for (b1, b2) in bs1.iter().zip(bs2.iter()) {
-                if !expr_alpha_eq_rec(&b1.set, ap, &b2.set, bp, distribute_prime, map, budget)
-                    || push_bound_vars_alpha(&b1.vars, &b2.vars, map).is_none()
-                {
-                    map.truncate(saved);
-                    return false;
-                }
-            }
-            let eq = expr_alpha_eq_rec(e1, ap, e2, bp, distribute_prime, map, budget);
-            map.truncate(saved);
-            eq
+            alpha_eq_bounded_body((bs1, e1, ap), (bs2, e2, bp), ctx, state)
         }
-        (ExprKind::Quant { kind: k1, bounds: bs1, body: e1 }, ExprKind::Quant { kind: k2, bounds: bs2, body: e2 })
-            if k1 == k2 && bs1.len() == bs2.len() =>
-        {
-            let saved = map.len();
-            for (b1, b2) in bs1.iter().zip(bs2.iter()) {
-                if !expr_alpha_eq_rec(&b1.set, ap, &b2.set, bp, distribute_prime, map, budget)
-                    || push_bound_vars_alpha(&b1.vars, &b2.vars, map).is_none()
-                {
-                    map.truncate(saved);
-                    return false;
-                }
-            }
-            let eq = expr_alpha_eq_rec(e1, ap, e2, bp, distribute_prime, map, budget);
-            map.truncate(saved);
-            eq
+        (ExprKind::Quant { kind: k1, bounds: bs1, body: e1 }, ExprKind::Quant { kind: k2, bounds: bs2, body: e2 }) if k1 == k2 => {
+            alpha_eq_bounded_body((bs1, e1, ap), (bs2, e2, bp), ctx, state)
         }
         (ExprKind::Choose { vars: v1, set: s1, body: e1 }, ExprKind::Choose { vars: v2, set: s2, body: e2 }) => {
+            if let Some(fvs) = ctx.fold_vars {
+                let (l1s, l2s) = (v1.locals(), v2.locals());
+                if l1s.len() != l2s.len() {
+                    return false;
+                }
+                for (&x, &y) in l1s.iter().zip(l2s.iter()) {
+                    let fold_ok = match (fvs.get(&x), fvs.get(&y)) {
+                        (None, None) | (Some(None), Some(None)) => true,
+                        (Some(Some(sup_x)), Some(Some(sup_y))) => expr_alpha_eq_rec(sup_x, ap, sup_y, bp, ctx, state),
+                        _ => false,
+                    };
+                    if !fold_ok {
+                        return false;
+                    }
+                }
+            }
             let sets_eq = match (s1, s2) {
-                (Some(x), Some(y)) => expr_alpha_eq_rec(x, ap, y, bp, distribute_prime, map, budget),
+                (Some(x), Some(y)) => expr_alpha_eq_rec(x, ap, y, bp, ctx, state),
                 (None, None) => true,
                 _ => false,
             };
             if !sets_eq {
                 return false;
             }
-            let saved = map.len();
-            if push_bound_vars_alpha(v1, v2, map).is_none() {
+            let saved = state.map.len();
+            if push_bound_vars_alpha(v1, v2, &mut state.map).is_none() {
                 return false;
             }
-            let eq = expr_alpha_eq_rec(e1, ap, e2, bp, distribute_prime, map, budget);
-            map.truncate(saved);
+            let eq = expr_alpha_eq_rec(e1, ap, e2, bp, ctx, state);
+            state.map.truncate(saved);
             eq
         }
         (ExprKind::Except { base: b1, updates: u1 }, ExprKind::Except { base: b2, updates: u2 }) => {
             u1.len() == u2.len()
-                && expr_alpha_eq_rec(b1, ap, b2, bp, distribute_prime, map, budget)
+                && expr_alpha_eq_rec(b1, ap, b2, bp, ctx, state)
                 && u1.iter().zip(u2).all(|((p1, r1), (p2, r2))| {
                     p1.len() == p2.len()
                         && p1.iter().zip(p2).all(|(k1, k2)| match (k1, k2) {
                             (ExceptKey::Field(f1), ExceptKey::Field(f2)) => f1 == f2,
-                            (ExceptKey::Index(x1), ExceptKey::Index(x2)) => {
-                                x1.len() == x2.len()
-                                    && x1.iter().zip(x2).all(|(i1, i2)| expr_alpha_eq_rec(i1, ap, i2, bp, distribute_prime, map, budget))
-                            }
+                            (ExceptKey::Index(x1), ExceptKey::Index(x2)) => all(x1, x2, state),
                             _ => false,
                         })
-                        && expr_alpha_eq_rec(r1, ap, r2, bp, distribute_prime, map, budget)
+                        && expr_alpha_eq_rec(r1, ap, r2, bp, ctx, state)
                 })
         }
         _ => false,
@@ -822,5 +1007,200 @@ Next == x' = x
         assert!(def_is_recursive(&p, def_id("MutB")));
         assert!(def_is_recursive(&p, def_id("ViaLet")));
         assert!(def_is_recursive(&p, def_id("RecFn")));
+    }
+
+    #[test]
+    fn local_walkers_cover_op_ref_params_and_all_binder_scopes() {
+        let op_arg = e(ExprKind::OpArg(OpRef::Param(LocalId(11))));
+        let op_apply = e(ExprKind::Apply { op: OpRef::Param(LocalId(12)), args: vec![local(13)] });
+
+        assert!(mentions_local(&op_arg, LocalId(11)));
+        assert!(!mentions_local(&op_arg, LocalId(12)));
+        assert!(mentions_any_local(&op_arg));
+        assert_eq!(max_local(&op_arg), 11);
+        assert!(mentions_free_local(&op_arg, Some(LocalId(11))));
+        assert!(mentions_free_local(&op_arg, None));
+
+        assert!(mentions_local(&op_apply, LocalId(12)));
+        assert!(mentions_local(&op_apply, LocalId(13)));
+        assert!(!mentions_local(&op_apply, LocalId(11)));
+        assert!(mentions_any_local(&op_apply));
+        assert_eq!(max_local(&op_apply), 13);
+        assert!(mentions_free_local(&op_apply, Some(LocalId(12))));
+        assert!(mentions_free_local(&op_apply, Some(LocalId(13))));
+
+        // Lambda shadows its operator parameter in both OpArg and Apply positions.
+        let lam_op_arg = e(ExprKind::Lambda { params: vec![LocalId(11)], body: op_arg.clone() });
+        assert!(mentions_local(&lam_op_arg, LocalId(11)));
+        assert!(!mentions_free_local(&lam_op_arg, Some(LocalId(11))));
+        assert!(!mentions_free_local(&lam_op_arg, None));
+        assert_eq!(max_local(&lam_op_arg), 11);
+
+        let lam_apply = e(ExprKind::Lambda { params: vec![LocalId(12)], body: op_apply.clone() });
+        assert!(!mentions_free_local(&lam_apply, Some(LocalId(12))));
+        assert!(mentions_free_local(&lam_apply, Some(LocalId(13))));
+        assert!(mentions_free_local(&lam_apply, None));
+
+        // QuantUnbounded and TemporalQuant shadow their bound locals and contribute to max_local.
+        let qu_bound = e(ExprKind::QuantUnbounded { kind: QuantKind::Forall, vars: vec![LocalId(21)], body: local(21) });
+        assert!(!mentions_free_local(&qu_bound, Some(LocalId(21))));
+        assert!(!mentions_free_local(&qu_bound, None));
+        assert_eq!(max_local(&qu_bound), 21);
+
+        let qu_free = e(ExprKind::QuantUnbounded { kind: QuantKind::Exists, vars: vec![LocalId(22)], body: local(21) });
+        assert!(mentions_free_local(&qu_free, Some(LocalId(21))));
+        assert!(!mentions_free_local(&qu_free, Some(LocalId(22))));
+        assert_eq!(max_local(&qu_free), 22);
+
+        let tq_bound = e(ExprKind::TemporalQuant { kind: QuantKind::Exists, vars: vec![LocalId(31)], body: op_arg.clone() });
+        assert!(mentions_free_local(&tq_bound, Some(LocalId(11))));
+        assert!(!mentions_free_local(&tq_bound, Some(LocalId(31))));
+        assert_eq!(max_local(&tq_bound), 31);
+
+        let tq_shadowed = e(ExprKind::TemporalQuant { kind: QuantKind::Forall, vars: vec![LocalId(11)], body: op_arg.clone() });
+        assert!(!mentions_free_local(&tq_shadowed, Some(LocalId(11))));
+        assert!(!mentions_free_local(&tq_shadowed, None));
+
+        // Sequential bounds in Quant / SetMap / FnConstruct: first bound's set is outside its own scope,
+        // while the second bound's set sees the first bound's local.
+        let seq_quant = e(ExprKind::Quant {
+            kind: QuantKind::Forall,
+            bounds: vec![
+                Bound { vars: BoundVars::Many(vec![LocalId(40)]), set: local(40) },
+                Bound { vars: BoundVars::Many(vec![LocalId(41)]), set: local(40) },
+            ],
+            body: e(ExprKind::Tuple(vec![local(40), local(41)])),
+        });
+        assert!(mentions_free_local(&seq_quant, Some(LocalId(40))));
+        assert!(!mentions_free_local(&seq_quant, Some(LocalId(41))));
+        assert_eq!(max_local(&seq_quant), 41);
+
+        let seq_closed = e(ExprKind::Quant {
+            kind: QuantKind::Forall,
+            bounds: vec![
+                Bound { vars: BoundVars::Many(vec![LocalId(40)]), set: num(1) },
+                Bound { vars: BoundVars::Many(vec![LocalId(41)]), set: local(40) },
+            ],
+            body: e(ExprKind::Tuple(vec![local(40), local(41)])),
+        });
+        assert!(!mentions_free_local(&seq_closed, Some(LocalId(40))));
+        assert!(!mentions_free_local(&seq_closed, None));
+
+        // Branch::max_local scans bound declarations, bound sets, and terms uniformly.
+        let branch =
+            super::super::Branch { bounds: vec![Bound { vars: BoundVars::Many(vec![LocalId(50)]), set: op_arg }], terms: vec![op_apply] };
+        assert_eq!(branch.max_local(), 50);
+
+        // flatten_conjuncts flattens arbitrarily nested And trees left-to-right.
+        let nested_and = e(ExprKind::And(vec![
+            e(ExprKind::And(vec![num(1), num(2)])),
+            num(3),
+            e(ExprKind::And(vec![num(4), e(ExprKind::And(vec![num(5)]))])),
+        ]));
+        let mut flat = Vec::new();
+        flatten_conjuncts(&nested_and, &mut flat);
+        let vals: Vec<i128> = flat
+            .iter()
+            .map(|x| match &*x.kind {
+                ExprKind::Num(n) => *n,
+                other => panic!("expected Num, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(vals, vec![1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn expr_alpha_eq_with_bindings_handles_nested_choose_sentinel_locals_and_budget() {
+        let sentinel = LocalId(u32::MAX - 1);
+        let mk_choose = |v: LocalId, set: Expr, body: Expr| e(ExprKind::Choose { vars: BoundVars::Many(vec![v]), set: Some(set), body });
+
+        // Nested Choose with distinct binder IDs (including `u32::MAX - 1`) must compare
+        // alpha-equivalent without sentinel collision.
+        let a = mk_choose(
+            LocalId(1),
+            var(0),
+            mk_choose(LocalId(2), local(1), e(ExprKind::Tuple(vec![local(1), local(2), e(ExprKind::Local(sentinel))]))),
+        );
+        let b = mk_choose(
+            LocalId(10),
+            var(0),
+            mk_choose(LocalId(20), local(10), e(ExprKind::Tuple(vec![local(10), local(20), e(ExprKind::Local(sentinel))]))),
+        );
+        assert!(expr_alpha_eq_with_bindings(&a, &b, &[], None));
+
+        // Confusing a free `LocalId(u32::MAX - 1)` with a Choose-bound variable MUST fail.
+        let collision_a = mk_choose(LocalId(1), var(0), e(ExprKind::Local(sentinel)));
+        let collision_b = mk_choose(LocalId(2), var(0), local(2));
+        assert!(!expr_alpha_eq_with_bindings(&collision_a, &collision_b, &[], None));
+
+        // Binding `LocalId(u32::MAX - 1)` itself in an outer Choose with an inner Choose also works.
+        let bound_sentinel_a = mk_choose(sentinel, var(0), mk_choose(LocalId(2), e(ExprKind::Local(sentinel)), local(2)));
+        let bound_sentinel_b = mk_choose(LocalId(7), var(0), mk_choose(LocalId(8), local(7), local(8)));
+        assert!(expr_alpha_eq_with_bindings(&bound_sentinel_a, &bound_sentinel_b, &[], None));
+
+        // Fold annotations distinguish fold-marked Choose nodes from plain Choose nodes and
+        // check superset alpha-equivalence.
+        let plain = mk_choose(LocalId(1), var(0), local(1));
+        let folded = mk_choose(LocalId(2), var(0), local(2));
+        let mut fold_vars: HashMap<LocalId, Option<Expr>> = HashMap::new();
+        fold_vars.insert(LocalId(2), Some(var(1)));
+        assert!(!expr_alpha_eq_with_bindings(&plain, &folded, &[], Some(&fold_vars)));
+        fold_vars.insert(LocalId(1), Some(var(1)));
+        assert!(expr_alpha_eq_with_bindings(&plain, &folded, &[], Some(&fold_vars)));
+        fold_vars.insert(LocalId(1), Some(var(2)));
+        assert!(!expr_alpha_eq_with_bindings(&plain, &folded, &[], Some(&fold_vars)));
+
+        // Exhausted step budget fails closed (`false`).
+        assert!(!expr_alpha_eq_with_bindings_budget(&a, &b, &[], None, 2));
+        assert!(expr_alpha_eq_with_bindings_budget(&a, &b, &[], None, 64));
+    }
+
+    #[test]
+    fn bounded_subst_helpers_enforce_depth_limit_and_nested_except_at_scoping() {
+        // Deep tree (> 256 levels) fails closed in both `try_subst_local` and `try_subst_at_bounded`.
+        let mut deep_local = local(1);
+        let mut deep_at = e(ExprKind::At);
+        for _ in 0..(MAX_SUBST_DEPTH + 4) {
+            deep_local = e(ExprKind::Tuple(vec![deep_local]));
+            deep_at = e(ExprKind::Tuple(vec![deep_at]));
+        }
+        assert!(try_subst_local(&deep_local, LocalId(1), &num(9)).is_none());
+        assert!(try_subst_at_bounded(&deep_at, &num(9), MAX_SUBST_DEPTH).is_none());
+
+        // Shallow substitution preserves binder shadowing and `e.labeled`.
+        let mut labeled_loc = local(1);
+        labeled_loc.labeled = true;
+        let shadowed_tree = e(ExprKind::Tuple(vec![labeled_loc, e(ExprKind::Lambda { params: vec![LocalId(1)], body: local(1) })]));
+        let rewritten = try_subst_local(&shadowed_tree, LocalId(1), &num(42)).expect("within depth bound");
+        let ExprKind::Tuple(items) = &*rewritten.kind else { panic!("expected Tuple") };
+        assert!(matches!(&*items[0].kind, ExprKind::Num(42)));
+        assert!(items[0].labeled, "outer labeled flag must be preserved");
+        let ExprKind::Lambda { body, .. } = &*items[1].kind else { panic!("expected Lambda") };
+        assert!(matches!(&*body.kind, ExprKind::Local(LocalId(1))), "shadowed local must stay untouched");
+
+        // Nested `EXCEPT`: outer `@` in `base` and `ExceptKey::Index` is rewritten,
+        // while inner update RHS `@` stays bound to the inner `EXCEPT`.
+        let nested_except = e(ExprKind::Tuple(vec![
+            e(ExprKind::At),
+            e(ExprKind::Except {
+                base: e(ExprKind::At),
+                updates: vec![(
+                    vec![ExceptKey::Field("f".into()), ExceptKey::Index(vec![e(ExprKind::At)])],
+                    e(ExprKind::Builtin { op: B::Plus, args: vec![e(ExprKind::At), num(1)] }),
+                )],
+            }),
+        ]));
+        let repl = var(7);
+        let subst_at = try_subst_at_bounded(&nested_except, &repl, MAX_SUBST_DEPTH).expect("within depth bound");
+        let ExprKind::Tuple(parts) = &*subst_at.kind else { panic!("expected Tuple") };
+        assert!(matches!(&*parts[0].kind, ExprKind::Var(VarId(7))));
+        let ExprKind::Except { base, updates } = &*parts[1].kind else { panic!("expected Except") };
+        assert!(matches!(&*base.kind, ExprKind::Var(VarId(7))), "nested Except.base must rewrite outer @");
+        let (path, rhs) = &updates[0];
+        assert!(matches!(&path[0], ExceptKey::Field(f) if f.as_ref() == "f"));
+        let ExceptKey::Index(idx_args) = &path[1] else { panic!("expected ExceptKey::Index") };
+        assert!(matches!(&*idx_args[0].kind, ExprKind::Var(VarId(7))), "nested ExceptKey::Index must rewrite outer @");
+        let ExprKind::Builtin { op: B::Plus, args } = &*rhs.kind else { panic!("expected Plus") };
+        assert!(matches!(&*args[0].kind, ExprKind::At), "nested Except RHS must preserve inner @");
     }
 }

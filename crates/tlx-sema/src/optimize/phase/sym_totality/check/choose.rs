@@ -9,6 +9,7 @@ use super::super::infer::collect_rec_call_args;
 use super::super::map_dag::{extract_map_pointer_step, AcyclicMapFact, AllocMode, FieldPath};
 use super::super::shape::*;
 use super::super::{CheckEnv, ConstInfo, Shape, TotalityChecker};
+use crate::optimize::phase::flatten_conjuncts;
 use crate::{builtins::Builtin as B, hir::*};
 
 const MAX_FIX_SET_BOUND: u32 = 64;
@@ -994,20 +995,9 @@ fn extract_eq_local(e: &Expr, target: LocalId) -> Option<&Expr> {
     }
 }
 
-fn flatten_conjuncts<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
-    let e = peel_singleton_connectives(e);
-    if let ExprKind::And(es) = &*e.kind {
-        for item in es {
-            flatten_conjuncts(item, out);
-        }
-    } else {
-        out.push(e);
-    }
-}
-
 fn split_filter_eq_local(pred: &Expr, v: LocalId) -> Option<(Option<Expr>, Expr)> {
     let mut conjs = Vec::new();
-    flatten_conjuncts(pred, &mut conjs);
+    flatten_conjuncts(peel_singleton_connectives(pred), &mut conjs);
     let mut f_expr: Option<&Expr> = None;
     let mut rest: Vec<Expr> = Vec::new();
     for c in conjs {
@@ -1034,9 +1024,13 @@ fn split_filter_eq_local(pred: &Expr, v: LocalId) -> Option<(Option<Expr>, Expr)
 
 fn conj_alpha_eq(a: &Expr, ap: bool, b: &Expr, bp: bool, map: &[(LocalId, LocalId)]) -> bool {
     let (mut ca, mut cb) = (Vec::new(), Vec::new());
-    flatten_conjuncts(a, &mut ca);
-    flatten_conjuncts(b, &mut cb);
-    ca.len() == cb.len() && ca.iter().zip(&cb).all(|(x, y)| expr_alpha_eq_with_map(x, ap, y, bp, map))
+    flatten_conjuncts(peel_singleton_connectives(a), &mut ca);
+    flatten_conjuncts(peel_singleton_connectives(b), &mut cb);
+    ca.len() == cb.len()
+        && ca
+            .iter()
+            .zip(&cb)
+            .all(|(x, y)| expr_alpha_eq_with_map(peel_singleton_connectives(x), ap, peel_singleton_connectives(y), bp, map))
 }
 
 fn matches_filtered_set(fact_set: &Expr, fp: bool, base_set: &Expr, m: LocalId, opt_p: Option<&Expr>, in_prime: bool) -> bool {

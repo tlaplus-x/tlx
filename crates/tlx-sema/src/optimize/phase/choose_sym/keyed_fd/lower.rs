@@ -15,7 +15,7 @@ use super::schema::{
 use crate::optimize::phase::equiv_sym::lower::LowerCtx;
 use crate::optimize::phase::equiv_sym::{AtomKey, GroupInfo, MovedKeys};
 use crate::optimize::phase::hir_util::{collect_unchanged_excluding, is_ordinary_unchanged_of, mentions_prime_or_unchanged};
-use crate::optimize::phase::{mentions_local, variable, Branch};
+use crate::optimize::phase::{flatten_conjuncts, mentions_local, variable, Branch};
 use crate::{builtins::Builtin as B, hir::*, visit, Program};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1095,17 +1095,6 @@ pub(super) fn match_local_field_neq_atom(
         Some((field.clone(), aid))
     };
     check(lhs, rhs, ctx).or_else(|| check(rhs, lhs, ctx))
-}
-
-pub(super) fn flatten_conjuncts(e: &Expr, out: &mut Vec<Expr>) {
-    match &*e.kind {
-        ExprKind::And(es) => {
-            for x in es {
-                flatten_conjuncts(x, out);
-            }
-        }
-        _ => out.push(e.clone()),
-    }
 }
 
 pub(super) fn alloc_local(next_local: &mut u32) -> LocalId {

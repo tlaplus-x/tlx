@@ -6,7 +6,7 @@ pub(super) use super::super::sym_groups::{comparable, group_mask_exact, independ
 use super::super::{
     branches_with_hooks,
     domain::{self, Atom, Domain},
-    max_local, variable, Branch, BranchSplitHooks, ExistsHandling,
+    variable, Branch, BranchSplitHooks, ExistsHandling,
 };
 use super::GroupMask;
 use crate::{builtins::Builtin as B, hir::*, visit, Program};
@@ -257,20 +257,4 @@ impl BranchSplitHooks for ChooseSplitHooks {
 
 pub(super) fn split_branches(e: &Expr) -> Option<Vec<Branch>> {
     branches_with_hooks(e, &ChooseSplitHooks)
-}
-
-pub(super) fn max_local_in_branches(bs: &[Branch]) -> u32 {
-    let mut m = 0;
-    for b in bs {
-        for bnd in &b.bounds {
-            for id in bnd.vars.locals() {
-                m = m.max(id.0);
-            }
-            m = m.max(max_local(&bnd.set));
-        }
-        for t in &b.terms {
-            m = m.max(max_local(t));
-        }
-    }
-    m
 }

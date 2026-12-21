@@ -2,13 +2,13 @@
 //! `Write` / `ChoiceSlotExpr` / `FlagStep` / `MsgStep` emission) for `choose_sym`.
 
 use super::super::sym_totality::IntBoundHint;
-use super::super::{collect_unchanged_vars, mentions_any_var, variable, Branch};
+use super::super::{collect_unchanged_vars, flatten_conjuncts, mentions_any_local, mentions_any_var, variable, Branch};
 use super::bounds::{eval_elem_bound, LocalBounds, ValBound};
 use super::domain_infer::{collect_primed_vars, exact_k_subset_family, group_mask_exact, independent, mentions_primed_var, VarShape};
 use super::expressions::{find_first_choice_node, replace_cached_choices, ExtractedChoice};
 use super::invariant::{record_empty_guards, FlagStepKind, MsgStepKind};
 use super::pure_expr::{bounded, AuxScope};
-use super::{mentions_any_local, mentions_local, Emitter, GroupMask, KeyRef, Locals};
+use super::{mentions_local, Emitter, GroupMask, KeyRef, Locals};
 use crate::{builtins::Builtin as B, hir::*};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -318,7 +318,7 @@ impl Emitter<'_> {
 
         for gexpr in &pure_guard_exprs {
             let mut flat = Vec::new();
-            flatten_top_and(gexpr, &mut flat);
+            flatten_conjuncts(gexpr, &mut flat);
             for sub in flat {
                 self.inspect_uniform_guard(sub, &keys, &base_aux, &mut uniform_guards);
                 let pt = self.pure_test(sub, &keys, &base_aux)?;
@@ -766,13 +766,6 @@ impl Emitter<'_> {
             }
             _ => None,
         }
-    }
-}
-
-fn flatten_top_and<'a>(e: &'a Expr, out: &mut Vec<&'a Expr>) {
-    match &*e.kind {
-        ExprKind::And(es) => es.iter().for_each(|x| flatten_top_and(x, out)),
-        _ => out.push(e),
     }
 }
 

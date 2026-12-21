@@ -2,7 +2,7 @@
 //! core fixed-part guards) for `keyed`.
 
 use super::{
-    expressions, group_mask_exact, independent, subst_local, unchanged, variable, Atom, Branch, Case, Emitter, FieldShape, GroupMask,
+    expressions, group_mask_exact, independent, try_subst_local, unchanged, variable, Atom, Branch, Case, Emitter, FieldShape, GroupMask,
     KeyRef, Locals, RecordMsgShape, VarShape,
 };
 use crate::{builtins::Builtin as B, hir::*};
@@ -44,7 +44,7 @@ impl Emitter<'_> {
                             next_v.push((kept_k, terms.clone()));
                             for atom in &fixed {
                                 let aexpr = self.domains.atom_expr(atom, bnd.set.span)?;
-                                let terms_f: Vec<_> = terms.iter().map(|t| subst_local(t, id, &aexpr)).collect();
+                                let terms_f: Vec<_> = terms.iter().map(|t| try_subst_local(t, id, &aexpr)).collect::<Option<Vec<_>>>()?;
                                 next_v.push((kept.clone(), terms_f));
                             }
                         }

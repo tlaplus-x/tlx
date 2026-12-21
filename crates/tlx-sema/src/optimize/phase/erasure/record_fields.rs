@@ -10,7 +10,10 @@ use crate::{
     visit, Program,
 };
 
-use super::super::{expr_structurally_eq, mentions_phase_var, mentions_var, ordinary_unchanged, unchanged, variable, Branch};
+use super::super::{
+    expr_structurally_eq, mentions_phase_var, mentions_var, ordinary_unchanged, try_subst_at_bounded, unchanged, variable, Branch,
+    MAX_SUBST_DEPTH,
+};
 
 const MAX_SIMPLIFY_DEPTH: usize = 96;
 const MAX_DECOMPOSE_DEPTH: usize = 64;
@@ -247,36 +250,6 @@ pub(in crate::optimize::phase) fn extract_var_field_read(e: &Expr) -> Option<(Va
     }
 }
 
-/// Replace any free `ExprKind::At` in `e` with `replacement` (without descending
-/// into nested `EXCEPT` update RHSes, which bind their own `@`).
-fn substitute_at(e: &Expr, replacement: &Expr) -> Expr {
-    match &*e.kind {
-        ExprKind::At => replacement.clone(),
-        ExprKind::Except { base, updates } => {
-            let new_base = substitute_at(base, replacement);
-            let new_updates = updates
-                .iter()
-                .map(|(path, rhs)| {
-                    let new_path = path
-                        .iter()
-                        .map(|k| match k {
-                            ExceptKey::Field(f) => ExceptKey::Field(f.clone()),
-                            ExceptKey::Index(args) => ExceptKey::Index(args.iter().map(|a| substitute_at(a, replacement)).collect()),
-                        })
-                        .collect();
-                    (new_path, rhs.clone())
-                })
-                .collect();
-            Expr::new(ExprKind::Except { base: new_base, updates: new_updates }, e.span)
-        }
-        _ => {
-            let mut out = Expr::new((*e.kind).clone(), e.span);
-            visit::children_mut(&mut out, &mut |c| *c = substitute_at(c, replacement));
-            out
-        }
-    }
-}
-
 /// Statically decompose `e` into a fixed-key record map across `Record`,
 /// single-level field `Except`, `If`, total `Case`, `B::AtAt` (`@@`),
 /// `B::ColonGt` (`:>`), and base record variable `Var(v)` (when `base_var` is
@@ -354,7 +327,7 @@ fn decompose_rec(e: &Expr, base_var: Option<(VarId, &BTreeSet<Arc<str>>)>, depth
                     _ => return None,
                 };
                 let old = rec.fields.get(&field)?.clone();
-                let resolved = substitute_at(rhs, &old);
+                let resolved = try_subst_at_bounded(rhs, &old, MAX_SUBST_DEPTH)?;
                 if !is_var_field_read(&old, base_id, &field) {
                     rec.shadowed.push(old);
                 }

@@ -11,10 +11,12 @@ use std::sync::Arc;
 use tlx_front::cfg::CfgValue;
 
 use crate::optimize::phase::equiv_sym::{GroupInfo, GroupMask, MovedKeys};
-use crate::optimize::phase::hir_util::{expr_alpha_eq_primed, is_ordinary_unchanged_of, mentions_primed_var, mentions_var};
+use crate::optimize::phase::hir_util::{
+    expr_alpha_eq_primed, is_ordinary_unchanged_of, mentions_primed_var, mentions_var, try_subst_at_bounded, MAX_SUBST_DEPTH,
+};
 use crate::optimize::phase::sym_totality::Shape;
 use crate::optimize::phase::{variable, Branch, SymGroupKind};
-use crate::{builtins::Builtin as B, hir::*, visit, Program};
+use crate::{builtins::Builtin as B, hir::*, Program};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum VarRole {
@@ -500,7 +502,7 @@ fn flatten_except_updates(
             }
         }
         let at_expr = build_path_read(var, &full, val.span)?;
-        let resolved = subst_at(val, &at_expr);
+        let resolved = try_subst_at_bounded(val, &at_expr, MAX_SUBST_DEPTH)?;
         out.push((full, resolved));
     }
     Some(())
@@ -516,35 +518,6 @@ fn build_path_read(var: VarId, path: &[ExceptKey], span: Span) -> Option<Expr> {
         };
     }
     Some(acc)
-}
-
-fn subst_at(e: &Expr, replacement: &Expr) -> Expr {
-    match &*e.kind {
-        ExprKind::At => replacement.clone(),
-        ExprKind::Except { base, updates } => {
-            // Inside an inner EXCEPT, `@` refers to the inner base, not the outer path.
-            let new_base = subst_at(base, replacement);
-            let new_updates = updates
-                .iter()
-                .map(|(p, v)| {
-                    let np = p
-                        .iter()
-                        .map(|k| match k {
-                            ExceptKey::Field(f) => ExceptKey::Field(f.clone()),
-                            ExceptKey::Index(es) => ExceptKey::Index(es.iter().map(|x| subst_at(x, replacement)).collect()),
-                        })
-                        .collect();
-                    (np, v.clone())
-                })
-                .collect();
-            Expr::new(ExprKind::Except { base: new_base, updates: new_updates }, e.span)
-        }
-        _ => {
-            let mut cloned = e.clone();
-            visit::children_mut(&mut cloned, &mut |c| *c = subst_at(c, replacement));
-            cloned
-        }
-    }
 }
 
 pub(super) fn match_var_eq(term: &Expr, var: VarId, primed: bool) -> Option<&Expr> {
