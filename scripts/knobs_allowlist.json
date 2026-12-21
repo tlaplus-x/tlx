@@ -15,9 +15,6 @@
   "crates/tlx-base/src/knobs.rs": {
     "TLX_NO_SUCH_KNOB": "Test checks rejection of an undeclared knob"
   },
-  "crates/tlx-cli/tests/config.rs": {
-    "TLX_NAME": "Comment illustrating a knob literal"
-  },
   "scripts/doccheck.py": {
     "TLX_LIVE_REEXPLORE": "Documentation checker rejects removed historical knobs",
     "TLX_IR_CLOSURES": "Documentation checker rejects removed historical knobs",

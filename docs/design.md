@@ -6,13 +6,17 @@ Where each topic is documented (every topic has one home):
 
 | Topic | Document |
 |---|---|
+| Documentation index (user guide, reference, internals, research) | [README.md](README.md) |
+| Architecture, crate map, pipeline phases, executors and this topic-ownership table | [design.md](design.md) |
 | Command-line options and `TLX_*` environment variables | [configuration.md](configuration.md) |
 | Usage, output format, exit codes | [usage.md](usage.md) |
 | The TLC compatibility contract, differences, known limitations | [compat.md](compat.md) |
 | Supported TLC options, cfg features, module operators | [features.md](features.md) |
 | Tests, oracles and the gates that run them | [testing.md](testing.md) |
 | Performance measurement, the benchmark suite and the TLC timing baselines | [benchmarking.md](benchmarking.md) |
+| Generated performance report and summary chart from the benchmark records | [performance.md](performance.md) |
 | Cloud instances: what runs there, launch admission and budgets | [cloud-verification.md](cloud-verification.md) |
+| Active engineering follow-ups, resource limits and pending validation | [issues.md](issues.md) |
 | Development review criteria and audit checklist | [development-standards.md](development-standards.md) |
 | `unsafe` code | [unsafe-audit.md](unsafe-audit.md) |
 | Compiled tier, mixed mode (host regions) | [mixed-mode.md](mixed-mode.md) |

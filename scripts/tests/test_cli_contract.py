@@ -339,5 +339,51 @@ class WholeCheck(unittest.TestCase):
         self.assertEqual(problems, [".agents/agents/worker.md:1: difftest.py does not accept --name"])
 
 
+class TlcPassthrough(unittest.TestCase):
+    """tlc.py has a readable execution parser while forwarding TLC arguments."""
+
+    def test_real_parser_is_readable_and_marked_passthrough(self):
+        meta = contract.metadata(str(ROOT / "scripts" / "tlc.py"))
+        self.assertTrue(meta["introspectable"], meta)
+        self.assertIn("--allow-local-heavy", meta["top"]["options"])
+        self.assertTrue(meta["top"]["remainder"])
+
+    def test_documented_tlc_flags_are_accepted_by_the_passthrough_parser(self):
+        meta = contract.metadata(str(ROOT / "scripts" / "tlc.py"))
+        problems, examples = contract._documented(
+            "doc.md", "`scripts/tlc.py SPEC.tla -config X.cfg -workers 1`\n",
+            lambda _: meta, str(ROOT))
+        self.assertEqual((problems, examples), ([], 1))
+
+    def test_tlc_is_not_listed_under_unreadable_parsers(self):
+        problems, counts = contract.check(str(ROOT), ["docs/testing.md"])
+        self.assertNotIn("tlc.py", counts["unreadable"])
+        self.assertFalse([p for p in problems if "tlc.py" in p], problems)
+
+    def test_main_forwards_tlc_arguments_intact(self):
+        import contextlib
+        import io
+        from unittest import mock
+        import tlc
+        seen = []
+
+        def fake(spec, args, **kwargs):
+            seen.append((spec, args, kwargs))
+            return {"result": "success"}
+
+        stream = io.StringIO()
+        with mock.patch.object(tlc, "run_tlc", side_effect=fake), \
+                contextlib.redirect_stdout(stream):
+            rc = tlc.main(["Spec.tla", "-config", "X.cfg", "-workers", "4",
+                           "-deadlock", "-fp", "abc", "--allow-local-heavy"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(stream.getvalue()), {"result": "success"})
+        spec, args, kwargs = seen[0]
+        self.assertEqual(spec, "Spec.tla")
+        self.assertEqual(args, ["-config", "X.cfg", "-workers", "4",
+                                "-deadlock", "-fp", "abc", "--allow-local-heavy"])
+        self.assertFalse(kwargs["allow_local_heavy"])
+
+
 if __name__ == "__main__":
     unittest.main()

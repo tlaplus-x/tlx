@@ -18,11 +18,11 @@ never runs an example:
 
 Option names, whether an option takes a value and the declared defaults all come
 from the parser itself: a child process imports the tool with
-`ArgumentParser.parse_args` replaced, so the first parse aborts before any
-handler runs, and with every way of creating a process sealed, so a tool that
-forwards its argv to another program (`rustc_slots.py RUSTC ...` `execvp`s it)
-cannot run anything either. No example action is executed, and the child's
-standard input is closed so a hook cannot hang it (HARNESS-02).
+`ArgumentParser.parse_args` and `parse_known_args` replaced, so the first parse
+aborts before any handler runs, and with every way of creating a process sealed,
+so a tool that forwards its argv to another program (`rustc_slots.py RUSTC ...`
+`execvp`s it) cannot run anything either. No example action is executed, and the
+child's standard input is closed so a hook cannot hang it (HARNESS-02).
 
 Coverage is limited on purpose and reported rather than assumed (HARNESS-21,
 DOC-11):
@@ -130,6 +130,7 @@ def _node(parser):
     """One parser's metadata: option spellings, value kinds, declared defaults,
     and the choices of its positional arguments."""
     options, kinds, defaults, positionals = {}, {}, {}, []
+    remainder = False
     for action in parser._actions:
         if isinstance(action, argparse._SubParsersAction):
             continue
@@ -138,10 +139,13 @@ def _node(parser):
             kinds[spelling] = "flag" if action.nargs == 0 else "value"
             if action.default is not None and action.default is not False:
                 defaults[spelling] = action.default
-        if not action.option_strings and action.choices:
-            positionals.append(sorted(str(choice) for choice in action.choices))
+        if not action.option_strings:
+            if action.nargs == argparse.REMAINDER:
+                remainder = True
+            if action.choices:
+                positionals.append(sorted(str(choice) for choice in action.choices))
     return {"options": options, "kinds": kinds, "defaults": defaults,
-            "positionals": positionals}
+            "positionals": positionals, "remainder": remainder}
 
 
 def _nodes(meta):
@@ -152,10 +156,10 @@ def _nodes(meta):
 def _capture(tool):
     """`tool`'s own parser, built without running any handler.
 
-    `ArgumentParser.parse_args` is replaced for the duration, so the tool's first
-    parse raises `SystemExit` -- after its parser is built and before the handler
-    that would do the work. An import failure and a module that never parses argv
-    both come back as unreadable, never as agreement.
+    `ArgumentParser.parse_args`/`parse_known_args` is replaced for the duration,
+    so the tool's first parse raises `SystemExit` -- after its parser is built and
+    before the handler that would do the work. An import failure and a module that
+    never parses argv both come back as unreadable, never as agreement.
     """
     import importlib.util
     sys.path.insert(0, os.path.dirname(os.path.abspath(tool)))
@@ -166,7 +170,9 @@ def _capture(tool):
         raise SystemExit(0)
 
     original = argparse.ArgumentParser.parse_args
+    original_known = argparse.ArgumentParser.parse_known_args
     argparse.ArgumentParser.parse_args = replace
+    argparse.ArgumentParser.parse_known_args = replace
     try:
         name = os.path.basename(tool)[:-len(".py")]
         spec = importlib.util.spec_from_file_location(name, tool)
@@ -184,6 +190,7 @@ def _capture(tool):
         return {"tool": tool, "introspectable": False, "why": f"{type(error).__name__}: {error}"}
     finally:
         argparse.ArgumentParser.parse_args = original
+        argparse.ArgumentParser.parse_known_args = original_known
     parser = captured.get("parser")
     if parser is None:
         return {"tool": tool, "introspectable": False,
@@ -281,6 +288,8 @@ def _example_problems(where, tool, args, meta):
     accepted = _accepted(meta) if node is None else set(node.get("options", {}))
     kinds = {} if node is None else node.get("kinds", {})
     choices = [] if node is None else node.get("positionals", [])
+    passthrough = (any(n.get("remainder") for _, n in _nodes(meta))
+                   if node is None else bool(node.get("remainder")))
     problems, positionals, index = [], [], 0
     while index < len(rest):
         word = rest[index]
@@ -289,7 +298,8 @@ def _example_problems(where, tool, args, meta):
         name = word.split("=")[0]
         if OPTION.match(name):
             if name not in accepted:
-                problems.append(f"{where}: {label} does not accept {name}")
+                if not passthrough:
+                    problems.append(f"{where}: {label} does not accept {name}")
             elif "=" not in word and kinds.get(name) == "value":
                 index += 1  # that word is this option's value, not a positional
         elif word != VALUE:
@@ -328,6 +338,8 @@ def _exists(where, tool, spelling, meta_of):
         return []
     meta = meta_of(tool)
     if not meta.get("introspectable"):
+        return []
+    if any(node.get("remainder") for _, node in _nodes(meta)):
         return []
     if spelling not in _accepted(meta):
         return [f"{where}: {tool} does not accept {spelling}"]
