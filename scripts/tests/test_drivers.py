@@ -1,13 +1,14 @@
 """Consumer regressions for the shared script infrastructure; no cloud calls."""
 
 from benchmarking import models as bench_models, machine as bench_machine
-import contextlib, importlib.util, io, json, os, re, subprocess, sys, tarfile, tempfile, unittest
+import contextlib, io, json, os, re, subprocess, sys, tarfile, tempfile, unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import bench, corpus, coverage, difftest, fuzz_expr, spectest, tlcsuite, tlxlib, verify, verify_compare
 from benchmarking import report as bench_report
 from benchmarking import runner
+from modelcheck import external_fetch
 
 
 class Drivers(unittest.TestCase):
@@ -826,20 +827,12 @@ class Drivers(unittest.TestCase):
         self.assertEqual(gm["TLC efficiency (models with a TLC 1w run)"], ["100%", "50%"])
 
 
-def load_script(filename):
-    """A script whose file name is not an identifier (fetch-external.py)."""
-    spec = importlib.util.spec_from_file_location(filename.replace("-", "_").removesuffix(".py"), os.path.join(tlxlib.ROOT, "scripts", filename))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 class ExternalCorpora(unittest.TestCase):
     """corpus/external.json, scripts/fetch-external.py, the external models of scripts/corpus.py."""
 
     @classmethod
     def setUpClass(cls):
-        cls.fx = load_script("fetch-external.py")
+        cls.fx = external_fetch
         with open(os.path.join(tlxlib.ROOT, "corpus", "external.json")) as source:
             cls.manifest = json.load(source)
 
@@ -877,6 +870,13 @@ class ExternalCorpora(unittest.TestCase):
         overlay = os.path.join(tlxlib.ROOT, "corpus", "external")
         for name in os.listdir(overlay):
             self.assertIn(name, self.manifest["repos"])
+
+    def test_cli_wrapper_lists_the_manifest(self):
+        result = subprocess.run(
+            [sys.executable, os.path.join(tlxlib.ROOT, "scripts", "fetch-external.py"), "--list"],
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("alpha-zk", result.stdout)
 
     def test_unpack_tarball(self):
         data = self.tarball({"repo-abc/": None, "repo-abc/root/a.tla": b"A", "repo-abc/root/sub/b.cfg": b"B", "repo-abc/other/c.tla": b"C",

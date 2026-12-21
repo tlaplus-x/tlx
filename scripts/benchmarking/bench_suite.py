@@ -143,8 +143,8 @@ def run_check(a):
     man = load_manifest(a.manifest)
     ids = [m["id"] for m in man["models"]]
     available = resolve_models(ids, stage=False)
-    import corpus
-    examples_present = os.path.isdir(os.path.join(corpus.EX, "specifications"))
+    from modelcheck import manifest
+    examples_present = os.path.isdir(os.path.join(manifest.EX, "specifications"))
     problems = resolution_problems(man, available, examples_present=examples_present)
     if problems:
         print("\n".join(problems))

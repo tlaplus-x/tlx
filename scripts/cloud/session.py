@@ -20,27 +20,13 @@ import dataclasses
 import os
 import signal
 import time
-from typing import Any, Callable
+from typing import Any
 
 from cloud import remote
+from cloud.protocol import Hooks
 from cloud.cloud_common import CloudStop, INFRA_FAIL, Interrupted, active_launch_leftovers, cloud_receipt, fmt_secs, log, retry_network, terminate_until_gone, warning, write_receipt
 
 HANDLED_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-
-
-@dataclasses.dataclass(frozen=True)
-class Hooks:
-    """The entrypoint functions the phases call back into.
-
-    `launch` reserves and launches one offer (the ledger admission checkpoint
-    lives with it) and `key` ensures this machine's ssh key exists. Both are
-    read when the session is built rather than bound at import, so a unit test
-    that patches the entrypoint's own name -- `cloud_verify.launch_with_quota_wait`
-    or `cloud_verify.ensure_local_key` -- keeps patching what the boot phase
-    calls.
-    """
-    launch: Callable
-    key: Callable
 
 
 @dataclasses.dataclass

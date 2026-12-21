@@ -49,9 +49,9 @@ def community_pin_env(blob, **overrides):
 
 
 def load_fetch_external():
-    """A fresh fetch-external module so each test patches its own DEST/OVERLAY."""
-    path = os.path.join(tlxlib.ROOT, "scripts", "fetch-external.py")
-    spec = importlib.util.spec_from_file_location("fetch_external_under_test", path)
+    """A fresh external_fetch module so each test patches its own DEST/OVERLAY."""
+    path = os.path.join(tlxlib.ROOT, "scripts", "modelcheck", "external_fetch.py")
+    spec = importlib.util.spec_from_file_location("external_fetch_under_test", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -695,6 +695,8 @@ class FetchDepsScript(Layout):
         for name in ("fetch-deps.sh", "dependencies.py", "tlxlib.py", "tempdirs.py", "rust_lex.py"):
             shutil.copy(os.path.join(HERE, name), os.path.join(root, "scripts", name))
         shutil.copytree(os.path.join(HERE, "harness"), os.path.join(root, "scripts", "harness"))
+        shutil.copytree(os.path.join(HERE, "modelcheck"), os.path.join(root, "scripts", "modelcheck"),
+                        ignore=shutil.ignore_patterns("__pycache__"))
         return os.path.join(root, "scripts", "fetch-deps.sh")
 
     def fake_path(self):

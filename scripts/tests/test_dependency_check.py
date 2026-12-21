@@ -216,8 +216,61 @@ class FeatureClosures(unittest.TestCase):
         with patched(failed):
             problems = dependency_check.closure_problems([closure()], REPO_ROOT)
         self.assertEqual(len(problems), 1, problems)
+        self.assertEqual(len(failed.calls), 1, "a non-offline failure must not retry online")
         self.assertIn("failed (exit 101)", problems[0])
         self.assertIn("error: no such package", problems[0])
+
+    def test_two_closures_each_retry_once_for_offline_resolution_and_download(self):
+        # The scripts-only CI job has no Rust cache. The first closure fails
+        # resolving the index; after its online retry populates the index, the
+        # next closure still fails `--offline` on an uncached crate download.
+        # Both failures must take the one online retry, in closure order.
+        first = closure(name="first", package="first-pkg", no_default=True)
+        second = closure(name="second", package="second-pkg", no_default=False,
+                         features=("values",), required=("tlx-base",))
+        resolution_failure = Result(
+            returncode=101,
+            stderr="error: no matching package named `tlx` found\n"
+                   "As a reminder, you're using offline mode (--offline) which can sometimes cause surprising resolution failures\n")
+        download_failure = Result(
+            returncode=101,
+            stderr="error: failed to download `allocator-api2 v0.2.21`\n"
+                   "Caused by:\n"
+                   "  attempting to make an HTTP request, but --offline was specified\n")
+        double = CommandDouble(
+            (lambda argv: "first-pkg" in argv and "--offline" in argv, resolution_failure),
+            (lambda argv: "first-pkg" in argv and "--offline" not in argv,
+             tree("tlx-testkit", "tlx-base")),
+            (lambda argv: "second-pkg" in argv and "--offline" in argv, download_failure),
+            (lambda argv: "second-pkg" in argv and "--offline" not in argv,
+             tree("tlx-testkit", "tlx-base")))
+        with patched(double):
+            self.assertEqual(dependency_check.closure_problems([first, second], REPO_ROOT), [])
+        first_offline, first_online, second_offline, second_online = [
+            call[0] for call in double.calls]
+        self.assertEqual(first_online, [arg for arg in first_offline if arg != "--offline"])
+        self.assertEqual(second_online, [arg for arg in second_offline if arg != "--offline"])
+        self.assertEqual(double.calls, [
+            (first_offline, str(REPO_ROOT)),
+            (first_online, str(REPO_ROOT)),
+            (second_offline, str(REPO_ROOT)),
+            (second_online, str(REPO_ROOT)),
+        ])
+
+    def test_a_failed_online_retry_is_still_refused(self):
+        offline_failure = Result(
+            returncode=101,
+            stderr="attempting to make an HTTP request, but --offline was specified\n")
+        online_failure = Result(returncode=101, stderr="error: network unreachable\n")
+        double = CommandDouble(
+            (lambda argv: "--offline" in argv, offline_failure),
+            (lambda argv: "--offline" not in argv, online_failure))
+        with patched(double):
+            problems = dependency_check.closure_problems([closure()], REPO_ROOT)
+        self.assertEqual(len(problems), 1, problems)
+        self.assertEqual(len(double.calls), 2)
+        self.assertIn("failed (exit 101)", problems[0])
+        self.assertIn("network unreachable", problems[0])
 
 
 class CfgProbe(unittest.TestCase):

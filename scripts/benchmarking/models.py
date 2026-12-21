@@ -4,6 +4,7 @@ import re
 import sys
 import shutil
 
+from modelcheck import manifest
 from tlxlib import ROOT, TP, EXTERNAL_PREFIX, load_oracle, local_path
 
 DEFAULT = [
@@ -61,18 +62,17 @@ def stress_models(ids, *, stage=True):
     out = {}
     selected_repr = [k for k in ids if k.startswith("bench/Repr")]
     if selected_repr:
-        import corpus
         import tomllib
-        manifest = os.path.join(ROOT, "bench", "repr-models.toml")
-        if not os.path.isfile(manifest):
+        manifest_path = os.path.join(ROOT, "bench", "repr-models.toml")
+        if not os.path.isfile(manifest_path):
             # These are tracked inputs; absence means an incomplete checkout.
-            raise SystemExit(f"{manifest} is not in this checkout: the reduced representation "
+            raise SystemExit(f"{manifest_path} is not in this checkout: the reduced representation "
                              "configurations are missing; restore the tracked bench/repr-models.toml and bench/repr-configs/")
-        with open(manifest, "rb") as stream:
+        with open(manifest_path, "rb") as stream:
             configurations = tomllib.load(stream)
-        known = {m["id"]: m for m in corpus.models(float("inf"))}
-        known.update({m["id"]: m for m in corpus.external_models(corpus.EXTERNAL_TIERS)})
-        examples_present = os.path.isdir(os.path.join(corpus.EX, "specifications"))
+        known = {m["id"]: m for m in manifest.models(float("inf"))}
+        known.update({m["id"]: m for m in manifest.external_models(manifest.EXTERNAL_TIERS)})
+        examples_present = os.path.isdir(os.path.join(manifest.EX, "specifications"))
         for k in selected_repr:
             if k not in configurations:
                 sys.exit(f"unknown representation configuration {k}")
@@ -89,7 +89,7 @@ def stress_models(ids, *, stage=True):
             if source_id in known:
                 tla = known[source_id]["tla"]
             elif not source_id.startswith(EXTERNAL_PREFIX) and not examples_present:
-                tla = os.path.join(corpus.EX, "specifications", source_id + ".tla")
+                tla = os.path.join(manifest.EX, "specifications", source_id + ".tla")
             else:
                 sys.exit(f"unknown representation source {source_id} for {k}")
             if wrapper_path:
@@ -159,28 +159,27 @@ def declared_run_fields(model_id):
 
     `{cwd, root, inputs, tlc_args}`: where the model runs, the input files it
     resolves there and the extra TLC arguments its oracle is collected with -
-    read from `corpus` (the manifest reader) rather than from whichever oracle
-    row is cached. A model's identity (`benchmarking.baselines.content_digest`)
+    read from `modelcheck.manifest` rather than from whichever oracle row is
+    cached. A model's identity (`benchmarking.baselines.content_digest`)
     and staging therefore follow the tracked manifest, so a stale oracle row
     cannot silently drop the working directory, the trace data a run reads, or
     the fingerprint polynomial that makes its counts deterministic.
     """
-    import corpus
     fields = {}
-    if model_id in corpus.ROOT_RELATIVE_MODELS or model_id in corpus.MODEL_INPUTS:
-        if model_id in corpus.ROOT_RELATIVE_MODELS:
-            fields["cwd"] = corpus.CORPUS_ROOT_CWD
-            # `corpus.EX` is the Examples root; an external model carries its
+    if model_id in manifest.ROOT_RELATIVE_MODELS or model_id in manifest.MODEL_INPUTS:
+        if model_id in manifest.ROOT_RELATIVE_MODELS:
+            fields["cwd"] = manifest.CORPUS_ROOT_CWD
+            # `manifest.EX` is the Examples root; an external model carries its
             # own root from the manifest instead. Today the set names Examples
             # models. `local_path` keeps the root in the checkout the model's
             # tla/cfg were localized to (`load_oracle`), so the run directory
             # and the spec resolve to the same tree in a worktree too.
             if not model_id.startswith(EXTERNAL_PREFIX):
-                fields["root"] = local_path(corpus.EX)
-        if model_id in corpus.MODEL_INPUTS:
-            fields["inputs"] = list(corpus.MODEL_INPUTS[model_id])
-    if model_id in corpus.TLC_ORACLE_ARGS:
-        fields["tlc_args"] = list(corpus.TLC_ORACLE_ARGS[model_id])
+                fields["root"] = local_path(manifest.EX)
+        if model_id in manifest.MODEL_INPUTS:
+            fields["inputs"] = list(manifest.MODEL_INPUTS[model_id])
+    if model_id in manifest.TLC_ORACLE_ARGS:
+        fields["tlc_args"] = list(manifest.TLC_ORACLE_ARGS[model_id])
     return fields
 
 
@@ -210,9 +209,8 @@ def oracle(ids=(), *, stage=True):
     for k, m in stress_models(ids, stage=stage).items():
         d.setdefault(k, m)
     if ext:
-        from corpus import EXTERNAL_TIERS, external_models
         from oracle import issue
-        manifest_ext = {m["id"]: m for m in external_models(EXTERNAL_TIERS) if m["id"] in ext}
+        manifest_ext = {m["id"]: m for m in manifest.external_models(manifest.EXTERNAL_TIERS) if m["id"] in ext}
         cached_ext = load_oracle(ids=list(manifest_ext)) if manifest_ext else {}
         single = load_oracle(ids=list(manifest_ext), oracles=["tlc-ext-1w"]) if manifest_ext else {}
         for mid, m in manifest_ext.items():
@@ -234,13 +232,12 @@ def external_selection(tiers, models=""):
     """`run --external`: the external models of the manifest tiers `tiers`
     (comma-separated; only those of `models` if given), one bench tier
     `ext-<tier>` each: {tier: [id, ...]}."""
-    from corpus import EXTERNAL_TIERS, external_models
     ts = [t for t in tiers.split(",") if t]
-    bad = [t for t in ts if t not in EXTERNAL_TIERS]
+    bad = [t for t in ts if t not in manifest.EXTERNAL_TIERS]
     if bad:
-        sys.exit(f"unknown external tier(s) {bad}; known: {', '.join(EXTERNAL_TIERS)}")
+        sys.exit(f"unknown external tier(s) {bad}; known: {', '.join(manifest.EXTERNAL_TIERS)}")
     only = {k for k in models.split(",") if k}
-    sel = {f"ext-{t}": [m["id"] for m in external_models((t,)) if not only or m["id"] in only] for t in ts}
+    sel = {f"ext-{t}": [m["id"] for m in manifest.external_models((t,)) if not only or m["id"] in only] for t in ts}
     return {t: ks for t, ks in sel.items() if ks}
 
 
@@ -309,15 +306,14 @@ def scale_models(ids):
     """{id: model} of `scale`: bench/<name> (SCALE_CFGS), an exhaustive model
     of the Examples manifests, or an exhaustive external model
     (`ext/<repo>/<name>`, corpus/external.json)."""
-    import corpus
-    known = ({m["id"]: m for m in corpus.models(float("inf"))}
+    known = ({m["id"]: m for m in manifest.models(float("inf"))}
              if any(mid not in SCALE_CFGS for mid in ids) else {})
     ext = (oracle([k for k in ids if k.startswith(EXTERNAL_PREFIX)], stage=False)
            if any(k.startswith(EXTERNAL_PREFIX) for k in ids) else {})
     out = {}
     for k in ids:
         if k in SCALE_CFGS:
-            out[k] = {"id": k, "tla": os.path.join(corpus.EX, "specifications", SCALE_CFGS[k]),
+            out[k] = {"id": k, "tla": os.path.join(manifest.EX, "specifications", SCALE_CFGS[k]),
                       "cfg": os.path.join(ROOT, "bench", "scaling", k.split("/", 1)[1] + ".cfg"), "features": [], "flags": []}
         elif k in known and not known[k]["flags"]:
             out[k] = known[k]
@@ -333,7 +329,6 @@ def scale_models(ids):
 
 def short_path(p):
     """Examples/... for the corpus, else relative to the checkout."""
-    import corpus
-    rp, tp = os.path.realpath(p), os.path.dirname(corpus.EX)
+    rp, tp = os.path.realpath(p), os.path.dirname(manifest.EX)
     return os.path.relpath(rp, tp) if rp.startswith(tp + os.sep) else os.path.relpath(rp, os.path.realpath(ROOT))
 

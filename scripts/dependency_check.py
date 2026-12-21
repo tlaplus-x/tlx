@@ -328,13 +328,28 @@ def matches(name, prefix):
     return name == prefix or name.startswith(prefix + "-")
 
 
+def offline_blocked(result):
+    """Whether ``cargo tree --offline`` failed only because it needed the network."""
+    text = result.stderr or ""
+    return result.returncode != 0 and (
+        "using offline mode" in text
+        or "attempting to make an HTTP request, but --offline was specified" in text)
+
+
 def closure_problems(configs, root):
     """Absence and presence of the intended feature closure, per package."""
     problems = []
     for config in configs:
-        result = run_command(closure_command(config), cwd=root)
+        command = closure_command(config)
+        result = run_command(command, cwd=root)
+        if "--offline" in command and offline_blocked(result):
+            # A fresh checkout (for example the scripts-only CI job, which has
+            # no Rust cache) has no registry index or crates yet: resolve once
+            # online instead of reporting every closure as a policy violation.
+            command = [arg for arg in command if arg != "--offline"]
+            result = run_command(command, cwd=root)
         if result.returncode != 0:
-            problems.append(f"closure {config['name']}: `{' '.join(closure_command(config))}` failed "
+            problems.append(f"closure {config['name']}: `{' '.join(command)}` failed "
                             f"(exit {result.returncode}): {last_line(result.stderr)}")
             continue
         names = tree_packages(result.stdout)

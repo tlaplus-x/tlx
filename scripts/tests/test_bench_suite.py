@@ -1333,14 +1333,14 @@ class NativeCoverage(unittest.TestCase):
 
 class SuiteCheck(unittest.TestCase):
     def test_batch_resolution_preserves_precedence_and_staging_mode(self):
-        import corpus
+        from modelcheck import manifest as mc_manifest
         ids = ["cached", "scaled", "example", "missing"]
         for stage in (False, True):
             with self.subTest(stage=stage), \
                  patch.object(bench_models, "oracle", return_value={"cached": {"from": "oracle"}}) as oracle, \
                  patch.object(bench_models, "SCALE_CFGS", {"cached": "a", "scaled": "b"}), \
                  patch.object(bench_models, "scale_models", return_value={"scaled": {"from": "scale"}}) as scale, \
-                 patch.object(corpus, "models", return_value=[{"id": mid} for mid in ids[:-1]]) as examples, \
+                 patch.object(mc_manifest, "models", return_value=[{"id": mid} for mid in ids[:-1]]) as examples, \
                  patch.object(bench_models, "declared_run_fields", return_value={"tlc_args": ["-seed", "1"]}):
                 resolved = suite_mod.resolve_models(ids, stage=stage)
                 self.assertEqual(resolved, {
@@ -1353,7 +1353,7 @@ class SuiteCheck(unittest.TestCase):
                 examples.assert_called_once_with(float("inf"), include_invalid=True)
 
     def test_suite_check_succeeds_without_third_party_external_or_examples(self):
-        import corpus
+        from modelcheck import manifest as mc_manifest
         with tempfile.TemporaryDirectory() as tmp:
             absent_tp = os.path.join(tmp, "third_party")
             absent_ext = os.path.join(absent_tp, "external")
@@ -1361,8 +1361,8 @@ class SuiteCheck(unittest.TestCase):
             buf = io.StringIO()
             with patch.object(bench_models, "TP", absent_tp), \
                  patch.object(bench_models, "load_oracle", side_effect=lambda *a, **kw: {}), \
-                 patch.object(corpus, "EXTERNAL", absent_ext), \
-                 patch.object(corpus, "EX", absent_ex), \
+                 patch.object(mc_manifest, "EXTERNAL", absent_ext), \
+                 patch.object(mc_manifest, "EX", absent_ex), \
                  contextlib.redirect_stdout(buf):
                 rc = S.run_check(argparse.Namespace(manifest=suite_mod.SUITE, oracle=False))
             self.assertEqual(rc, 0, buf.getvalue())
@@ -1370,7 +1370,7 @@ class SuiteCheck(unittest.TestCase):
             self.assertIn("runs", buf.getvalue())
 
     def test_suite_check_oracle_path_is_wired_into_the_cli(self):
-        import corpus
+        from modelcheck import manifest as mc_manifest
         with tempfile.TemporaryDirectory() as tmp:
             absent_tp = os.path.join(tmp, "third_party")
             manifest = os.path.join(tmp, "suite.json")
@@ -1380,8 +1380,8 @@ class SuiteCheck(unittest.TestCase):
             buf = io.StringIO()
             with patch.object(bench_models, "TP", absent_tp), \
                  patch.object(bench_models, "load_oracle", side_effect=lambda *a, **kw: {}), \
-                 patch.object(corpus, "EXTERNAL", os.path.join(absent_tp, "external")), \
-                 patch.object(corpus, "EX", os.path.join(absent_tp, "Examples")), \
+                 patch.object(mc_manifest, "EXTERNAL", os.path.join(absent_tp, "external")), \
+                 patch.object(mc_manifest, "EX", os.path.join(absent_tp, "Examples")), \
                  patch.object(S, "load_oracles", return_value=oracle), \
                  contextlib.redirect_stdout(buf):
                 rc = S.run_check(argparse.Namespace(manifest=manifest, oracle=True))
@@ -1390,8 +1390,8 @@ class SuiteCheck(unittest.TestCase):
             buf = io.StringIO()
             with patch.object(bench_models, "TP", absent_tp), \
                  patch.object(bench_models, "load_oracle", side_effect=lambda *a, **kw: {}), \
-                 patch.object(corpus, "EXTERNAL", os.path.join(absent_tp, "external")), \
-                 patch.object(corpus, "EX", os.path.join(absent_tp, "Examples")), \
+                 patch.object(mc_manifest, "EXTERNAL", os.path.join(absent_tp, "external")), \
+                 patch.object(mc_manifest, "EX", os.path.join(absent_tp, "Examples")), \
                  patch.object(S, "load_oracles", return_value=oracle), \
                  contextlib.redirect_stdout(buf):
                 rc = S.run_check(argparse.Namespace(manifest=manifest, oracle=True))
@@ -1399,7 +1399,7 @@ class SuiteCheck(unittest.TestCase):
             self.assertIn("distinct 6", buf.getvalue())
 
     def test_suite_check_still_rejects_unknown_external_model_without_third_party(self):
-        import corpus
+        from modelcheck import manifest as mc_manifest
         with tempfile.TemporaryDirectory() as tmp:
             absent_tp = os.path.join(tmp, "third_party")
             manifest = os.path.join(tmp, "suite.json")
@@ -1416,20 +1416,20 @@ class SuiteCheck(unittest.TestCase):
             buf = io.StringIO()
             with patch.object(bench_models, "TP", absent_tp), \
                  patch.object(bench_models, "load_oracle", return_value={}), \
-                 patch.object(corpus, "EXTERNAL", os.path.join(absent_tp, "external")), \
-                 patch.object(corpus, "EX", os.path.join(absent_tp, "Examples")), \
+                 patch.object(mc_manifest, "EXTERNAL", os.path.join(absent_tp, "external")), \
+                 patch.object(mc_manifest, "EX", os.path.join(absent_tp, "Examples")), \
                  contextlib.redirect_stdout(buf):
                 rc = S.run_check(argparse.Namespace(manifest=manifest, oracle=False))
             self.assertEqual(rc, 1)
             self.assertIn("ext/nonexistent/Model", buf.getvalue())
 
     def test_stress_models_handles_absent_external_sources_without_staging(self):
-        import corpus
+        from modelcheck import manifest as mc_manifest
         with tempfile.TemporaryDirectory() as tmp:
             absent_tp = os.path.join(tmp, "third_party")
             with patch.object(bench_models, "TP", absent_tp), \
-                 patch.object(corpus, "EXTERNAL", os.path.join(absent_tp, "external")), \
-                 patch.object(corpus, "EX", os.path.join(absent_tp, "Examples")):
+                 patch.object(mc_manifest, "EXTERNAL", os.path.join(absent_tp, "external")), \
+                 patch.object(mc_manifest, "EX", os.path.join(absent_tp, "Examples")):
                 resolved = bench_models.stress_models(["bench/ReprZab", "bench/FlexibleRaftReduced5", "bench/ReprPaxosCommit"], stage=False)
             self.assertEqual(set(resolved), {"bench/ReprZab", "bench/FlexibleRaftReduced5", "bench/ReprPaxosCommit"})
             self.assertTrue(resolved["bench/ReprZab"]["tla"].endswith("/target/bench-models/ReprZab/ReprZab.tla"))
@@ -1437,7 +1437,7 @@ class SuiteCheck(unittest.TestCase):
             self.assertTrue(resolved["bench/FlexibleRaftReduced5"]["tla"].endswith("/target/bench-models/FlexibleRaftReduced5/FlexibleRaftReduced5.tla"))
 
     def test_stress_models_stage_true_refuses_missing_upstream_even_with_stale_stage(self):
-        import corpus
+        from modelcheck import manifest as mc_manifest
         with tempfile.TemporaryDirectory() as tmp:
             tmp_root = os.path.join(tmp, "root")
             os.makedirs(tmp_root)
@@ -1450,8 +1450,8 @@ class SuiteCheck(unittest.TestCase):
             ]
             with patch.object(bench_models, "ROOT", tmp_root), \
                  patch.object(bench_models, "TP", tmp_tp), \
-                 patch.object(corpus, "EXTERNAL", tmp_ext), \
-                 patch.object(corpus, "EX", os.path.join(tmp_tp, "Examples")):
+                 patch.object(mc_manifest, "EXTERNAL", tmp_ext), \
+                 patch.object(mc_manifest, "EX", os.path.join(tmp_tp, "Examples")):
                 for mid, upstream in cases:
                     with self.subTest(model=mid):
                         os.makedirs(os.path.dirname(upstream), exist_ok=True)
@@ -1609,8 +1609,8 @@ class SuiteCheck(unittest.TestCase):
             self.assertEqual(result.returncode, 0, output)
             self.assertIn("1 models, 1 runs", output)
             # Scaling resolver still enforces its exhaustive-only restriction.
-            import corpus
-            with patch.object(corpus, "EX", os.path.join(root, "third_party", "Examples")), \
+            from modelcheck import manifest as mc_manifest
+            with patch.object(mc_manifest, "EX", os.path.join(root, "third_party", "Examples")), \
                  self.assertRaisesRegex(SystemExit, "unknown scaling model"):
                 bench_models.scale_models(["KnuthYao/SimKnuthYao"])
 

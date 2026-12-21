@@ -9,8 +9,12 @@ still there, an add-only widening of this project's own ssh group for this
 machine's current public address, and the exact provider call that would do it.
 Optional hooks (reap, check_deadman, slot_holders, checkpoint) are capability
 checked by the caller and deliberately excluded from this required surface.
+`SessionState` is the session surface the remote phases read; `Hooks` is the
+entrypoint callback record passed into a session. Both live here so
+`cloud/session.py` and `cloud/remote.py` share them without importing each other.
 """
-from typing import Any, Protocol, TYPE_CHECKING, runtime_checkable
+import dataclasses
+from typing import Any, Callable, Protocol, TYPE_CHECKING, runtime_checkable
 
 if TYPE_CHECKING:
     from cloud.cloud_common import Offer
@@ -46,3 +50,33 @@ class Provider(Protocol):
     def packages_script(self) -> str: ...
     def java_script(self) -> str: ...
     def public_ips(self, proxy: str) -> list[str]: ...
+
+
+@dataclasses.dataclass(frozen=True)
+class Hooks:
+    """The entrypoint functions the phases call back into.
+
+    `launch` reserves and launches one offer (the ledger admission checkpoint
+    lives with it) and `key` ensures this machine's ssh key exists. Both are
+    read when the session is built rather than bound at import, so a unit test
+    that patches the entrypoint's own name -- `cloud_verify.launch_with_quota_wait`
+    or `cloud_verify.ensure_local_key` -- keeps patching what the boot phase
+    calls.
+    """
+    launch: Callable
+    key: Callable
+
+
+class SessionState(Protocol):
+    """The mutable run state `cloud/remote.py`'s phases read and update."""
+    a: Any
+    plan: Any
+    cancel: Any
+    hooks: Hooks
+    phases: dict
+    then_results: list
+    machine: Any
+    used_regions: set
+    launched_ids: set
+    rc: int
+    fetched_at: float | None

@@ -14,14 +14,11 @@ the entrypoint only through `Hooks` (HARNESS-03), never by importing it.
 import os
 import threading
 import time
-from typing import TYPE_CHECKING
 
 from cloud import setup
 from cloud.allowlist import SshAccess
 from cloud.cloud_common import InfraError, Machine, SkipOffer, RESULT_TRANSFER_RETRY_SECS, bench_script, fetch_bench_results, fetch_oracle_results, fetch_results, fmt_secs, log, network_deadline, oracle_script, retry_network, run_remote_verify, setup_remote, terminate_until_gone, warning
-
-if TYPE_CHECKING:
-    from cloud.session import Session
+from cloud.protocol import SessionState
 
 # How often a running pass copies what it has produced so far back to this
 # machine; a reclaimed spot instance or the dead-man's switch keeps the rest.
@@ -42,7 +39,7 @@ def periodic_fetch(stop, fetch):
             warning(f"periodic fetch failed (best effort): {type(e).__name__}: {e}")
 
 
-def release_dead_boot(session: "Session", provider, m):
+def release_dead_boot(session: SessionState, provider, m):
     """Release an instance that launched but never answered ssh, so the next
     offer can be tried without two instances billing.
 
@@ -70,7 +67,7 @@ def release_dead_boot(session: "Session", provider, m):
     return True
 
 
-def boot(session: "Session"):
+def boot(session: SessionState):
     """Launch one offer, wait for ssh, and attach the operator-IP allowlist.
 
     The offers are tried cheapest first. A refusal that is about a whole region
@@ -152,7 +149,7 @@ def boot(session: "Session"):
     raise InfraError(f"could not {last_failure} {', '.join(plan.types)} anywhere (last: {last_err})")
 
 
-def prepare(session: "Session"):
+def prepare(session: SessionState):
     """Upload this tree and write the driver script the passes run.
 
     (Called `prepare` because `setup_remote` is the uploader and `cloud/setup.py`
@@ -193,7 +190,7 @@ def prepare(session: "Session"):
     log(f"setup done ({fmt_secs(session.phases['setup'])})")
 
 
-def run_pass(session: "Session", argv, key, fetch, on_logdir=None):
+def run_pass(session: SessionState, argv, key, fetch, on_logdir=None):
     """Run one remote pass and copy its results back; return its exit status.
 
     `fetch(quiet)` performs one copy and returns when it finished; the periodic
@@ -253,7 +250,7 @@ def _results_fetcher(m, local_dir):
     return fetch, lambda d: holder.update(logdir=d)
 
 
-def then_passes(session: "Session", local_dir, rc):
+def then_passes(session: SessionState, local_dir, rc):
     """The `--then` verify.py passes of a run, whatever its main pass was.
 
     A bench run's `--then` passes collect the verify.py results the same
@@ -271,7 +268,7 @@ def then_passes(session: "Session", local_dir, rc):
     return rc
 
 
-def passes(session: "Session"):
+def passes(session: SessionState):
     """Run the plan's passes in order and keep the worst exit status.
 
     Every pass's results are copied back while it runs and once at the end; the

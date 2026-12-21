@@ -23,6 +23,7 @@ from unittest.mock import patch
 import corpus
 import oracle
 import testkit
+from modelcheck import manifest
 import tlc
 import tlxlib
 
@@ -63,7 +64,7 @@ class ModelCwd(testkit.GuardedTestCase):
                 json.dump({'modules': modules}, stream)
             with open(os.path.join(directory, 'EWD998ChanTrace.ndjson'), 'w') as stream:
                 stream.write('{}\n')
-            with patch.object(corpus, 'EX', root):
+            with patch.object(manifest, 'EX', root):
                 ms = {m['id']: m for m in corpus.models(float('inf'))}
             m = ms['ewd998/EWD998ChanTrace']
             self.assertEqual(m['cwd'], 'root')
@@ -97,7 +98,7 @@ class InvalidUpstreamModels(testkit.GuardedTestCase):
              "runtime": "00:00:01"} for name in self.invalid_ids + self.valid_ids]}]
         with open(os.path.join(directory, "manifest.json"), "w") as stream:
             json.dump({"modules": modules}, stream)
-        self.enterContext(patch.object(corpus, "EX", tmp.name))
+        self.enterContext(patch.object(manifest, "EX", tmp.name))
         self.stderr = self.enterContext(patch("sys.stderr", new_callable=io.StringIO))
 
     def test_selection_excludes_only_invalid_configurations_with_reasons(self):
