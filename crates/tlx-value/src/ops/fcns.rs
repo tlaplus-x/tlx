@@ -367,6 +367,16 @@ impl LazyFcn for ExceptFcn {
     fn materialize_in_fingerprint(&self) -> bool {
         self.base.materialize_in_fingerprint()
     }
+    fn except_parts(&self) -> Option<(&Arc<dyn LazyFcn>, &Value, &Value)> {
+        Some((&self.base, &self.key, &self.val))
+    }
+}
+
+/// Rebuild a lazy point-update wrapper (`[base EXCEPT ![key] = val]`) whose
+/// key was already verified to be in `base`'s domain, without forcing
+/// `base.domain()`.
+pub fn wrap_except(base: Arc<dyn LazyFcn>, key: Value, val: Value) -> Arc<dyn LazyFcn> {
+    Arc::new(ExceptFcn { base, key, val })
 }
 
 /// `[f EXCEPT ![k] = v]` for a single key (the key must be in the domain).

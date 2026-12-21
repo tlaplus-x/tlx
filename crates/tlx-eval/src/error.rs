@@ -32,14 +32,16 @@ pub enum ConfigErrorKind {
 #[derive(Clone, Debug)]
 pub struct EvalError(Box<EvalErrorData>);
 
-/// Internal speculative-probe abort classification. Never cached in
-/// `ThunkMemo`, `const_cache`, or lazy-function memos, never consumed by
-/// `AssertError`, and never surfaced as a user-visible TLA+ error.
+/// Internal evaluator abort classification (speculative probe aborts and
+/// recursion-depth overflow). Never cached in `ThunkMemo`, `const_cache`, or
+/// lazy-function memos; speculative aborts are also never consumed by
+/// `AssertError` or surfaced as user-visible TLA+ errors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SpeculativeAbort {
+enum InternalAbort {
     None,
     FuelExhausted,
     SplitSideEffect,
+    DepthOverflow,
 }
 
 #[derive(Clone, Debug)]
@@ -55,7 +57,7 @@ pub struct EvalErrorData {
     /// function for state fingerprinting (TLC's `FcnLambdaValue.toFcnRcd()`
     /// wrapping the body error in `FingerprintException`).
     pub in_fingerprint: bool,
-    abort: SpeculativeAbort,
+    abort: InternalAbort,
 }
 
 impl std::ops::Deref for EvalError {
@@ -75,7 +77,7 @@ impl std::ops::DerefMut for EvalError {
 impl EvalError {
     #[cold]
     fn make(message: String, span: Option<Span>, kind: ErrorKind) -> EvalError {
-        EvalError(Box::new(EvalErrorData { message, span, kind, config: None, in_fingerprint: false, abort: SpeculativeAbort::None }))
+        EvalError(Box::new(EvalErrorData { message, span, kind, config: None, in_fingerprint: false, abort: InternalAbort::None }))
     }
 
     pub fn new(message: impl Into<String>) -> EvalError {
@@ -98,7 +100,7 @@ impl EvalError {
             kind: ErrorKind::General,
             config: Some(config),
             in_fingerprint: false,
-            abort: SpeculativeAbort::None,
+            abort: InternalAbort::None,
         }))
     }
 
@@ -113,7 +115,7 @@ impl EvalError {
             kind: ErrorKind::General,
             config: None,
             in_fingerprint: false,
-            abort: SpeculativeAbort::FuelExhausted,
+            abort: InternalAbort::FuelExhausted,
         }))
     }
 
@@ -127,21 +129,41 @@ impl EvalError {
             kind: ErrorKind::General,
             config: None,
             in_fingerprint: false,
-            abort: SpeculativeAbort::SplitSideEffect,
+            abort: InternalAbort::SplitSideEffect,
+        }))
+    }
+
+    /// Structurally tagged recursion-depth / stack-guard overflow error
+    /// (`CODE-04`, `CODE-13`).
+    #[cold]
+    pub(crate) fn depth_overflow(message: impl Into<String>, span: Option<Span>) -> EvalError {
+        EvalError(Box::new(EvalErrorData {
+            message: message.into(),
+            span,
+            kind: ErrorKind::General,
+            config: None,
+            in_fingerprint: false,
+            abort: InternalAbort::DepthOverflow,
         }))
     }
 
     /// Whether this error is a speculative-probe step-budget abort.
     #[inline]
     pub fn is_fuel_exhausted(&self) -> bool {
-        self.0.abort == SpeculativeAbort::FuelExhausted
+        self.0.abort == InternalAbort::FuelExhausted
     }
 
     /// Whether this error is an internal speculative-probe abort (step fuel
     /// exhaustion or refused external I/O during action splitting).
     #[inline]
     pub(crate) fn is_speculative_abort(&self) -> bool {
-        self.0.abort != SpeculativeAbort::None
+        matches!(self.0.abort, InternalAbort::FuelExhausted | InternalAbort::SplitSideEffect)
+    }
+
+    /// Whether this error is structurally tagged as a recursion-depth overflow.
+    #[inline]
+    pub(crate) fn is_depth_error(&self) -> bool {
+        self.0.abort == InternalAbort::DepthOverflow
     }
 
     /// Whether this error is an internal evaluator abort (recursion-depth guard
@@ -212,8 +234,10 @@ impl From<ValueError> for EvalError {
             ValueErrorKind::NullPowerNull => ErrorKind::NullPowerNull,
             ValueErrorKind::ApplyEmptySeq => ErrorKind::ApplyEmptySeq,
         };
+        let depth_origin = e.origin::<crate::depth::DepthOrigin>().map(|o| o.0);
         let in_fingerprint = e.in_fingerprint;
-        let err = EvalError::of_kind(kind, e.into_message());
+        let message = e.into_message();
+        let err = if let Some(span) = depth_origin { EvalError::depth_overflow(message, span) } else { EvalError::of_kind(kind, message) };
         if in_fingerprint {
             err.in_fingerprint()
         } else {
@@ -235,8 +259,12 @@ impl From<EvalError> for ValueError {
             ErrorKind::ApplyEmptySeq => ValueErrorKind::ApplyEmptySeq,
             _ => ValueErrorKind::General,
         };
+        let is_depth = e.is_depth_error();
+        let span = e.span;
         let in_fingerprint = e.in_fingerprint;
-        let v = ValueError::of_kind(kind, e.into_message());
+        let message = e.into_message();
+        let v = ValueError::of_kind(kind, message);
+        let v = if is_depth { v.with_origin(std::sync::Arc::new(crate::depth::DepthOrigin(span))) } else { v };
         if in_fingerprint {
             v.in_fingerprint()
         } else {

@@ -1006,31 +1006,27 @@ impl Interp {
     /// when the expression's value would differ, e.g. because of TLCSet).
     /// Other expressions are just evaluated.
     fn tlc_cache(self: &Arc<Self>, expr: &Expr, closure: &Expr, env: &Env, cx: &Ctx) -> EResult<Value> {
-        let constant =
-            self.tlc_cache.lock().unwrap().entry(expr.span).or_insert_with(|| (self.prog.expr_level(expr) == 0).then(Vec::new)).is_some();
-        if !constant {
+        if !self.tlc_cache.is_constant(expr, || self.prog.expr_level(expr) == 0) {
             return self.eval(expr, env, cx);
         }
         let key = self.eval(closure, env, cx)?;
-        let cached = |ip: &Self| -> EResult<Option<Value>> {
-            for (k, v) in ip.tlc_cache.lock().unwrap()[&expr.span].iter().flatten() {
-                if tlx_value::order::eq_tlc(k, &key)? {
-                    return Ok(Some(v.clone()));
-                }
-            }
-            Ok(None)
-        };
-        if let Some(v) = cached(self)? {
-            return Ok(v);
+        if let Some(v) = self.tlc_cache.lookup(expr, &key)? {
+            return Ok(self.lazy_handles.reattach_value(self, v));
         }
         let v = self.eval(expr, env, cx)?;
         // (Evaluated without the lock: another thread may have stored a
         // value meanwhile, which wins.)
-        if let Some(old) = cached(self)? {
-            return Ok(old);
+        if let Some(old) = self.tlc_cache.lookup(expr, &key)? {
+            return Ok(self.lazy_handles.reattach_value(self, old));
         }
-        if let Some(Some(vs)) = self.tlc_cache.lock().unwrap().get_mut(&expr.span) {
-            vs.push((key, v.clone()));
+        let recomputable = !key.has_lazy_callable() && !v.has_lazy_callable() && self.tlc_cache_recomputable(expr, closure, env);
+        // Selectively detach only the stored key/value copies to `Weak<Interp>`
+        // so `TlcCache` never forms an `Arc<Interp>` cycle while unrelated
+        // external values retain strong `Arc<Interp>` ownership.
+        if recomputable || !crate::interp::is_dry_eval() {
+            let stored_key = self.lazy_handles.detach_value(key);
+            let stored_val = self.lazy_handles.detach_value(v.clone());
+            self.tlc_cache.insert(expr, stored_key, stored_val, recomputable);
         }
         Ok(v)
     }
@@ -1075,7 +1071,7 @@ impl Interp {
     /// `TLCGetOrDefault(k, d)` (TLCExt.java `tlcGetOrDefault`): the value of
     /// register `k` (an integer or a named register), else `d` (also for
     /// any other key).
-    fn tlc_get_or_default(&self, k: &Value, d: &Value, span: Span) -> EResult<Value> {
+    fn tlc_get_or_default(self: &Arc<Self>, k: &Value, d: &Value, span: Span) -> EResult<Value> {
         let r = match k {
             // (TLC: an array index out of bounds.)
             Value::Int(i) if *i < 0 => return Err(EvalError::at(format!("TLCGetOrDefault: invalid register {i}"), span)),

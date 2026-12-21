@@ -1,6 +1,7 @@
 //! Lazily represented sets and functions.
 
 use std::fmt::Debug;
+use std::sync::Arc;
 
 use crate::intern::Sym;
 use crate::value::Value;
@@ -137,5 +138,10 @@ pub trait LazyFcn: Send + Sync + Debug {
     /// for a non-plain domain (e.g. `SUBSET S`).
     fn materialize_in_fingerprint(&self) -> bool {
         false
+    }
+    /// If this lazy function is a point-update wrapper (`[base EXCEPT ![k] = v]`),
+    /// return `(base, key, val)` without forcing its domain.
+    fn except_parts(&self) -> Option<(&Arc<dyn LazyFcn>, &Value, &Value)> {
+        None
     }
 }

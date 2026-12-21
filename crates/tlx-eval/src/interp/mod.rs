@@ -49,6 +49,10 @@ pub struct Interp {
     pub prog: Program,
     /// Unique id (key of the per-thread constant copies, `local`).
     pub(crate) uid: u64,
+    /// Liveness sentinel held weakly by thread-local `REGISTERS` entries so
+    /// worker threads can detect and evict entries of dropped interpreters
+    /// without retaining `Interp` (`CODE-12`, `CODE-15`).
+    pub(super) live_token: Arc<()>,
     /// Symbols of the strings in the program.
     pub(crate) syms: local::SymTable,
     pub cfg: Config,
@@ -153,6 +157,17 @@ pub struct Interp {
     pub(crate) lazy_memos: Arc<crate::lazy::LazyMemoRegistry>,
     /// RAII unregistration handle for `lazy_memos`'s `Shrinker`.
     _lazy_memo_shrinker: tlx_runtime::cache_mem::ShrinkerGuard,
+    /// Per-interpreter weak registry of live lazy values (`LambdaFcn`,
+    /// `RecursiveFcn`, `FilterSet`) so storing lazy values into `Interp`-owned
+    /// caches (`tlc_cache`, `LazyMemo`, `memo::TABLE`) or registers
+    /// (`REGISTERS`, `main_registers`, `worker_regs`) selectively detaches only
+    /// stored copies to `Weak<Interp>` while external values keep strong
+    /// `Arc<Interp>` ownership (`CODE-12`, `CODE-15`). Registered with
+    /// `tlx_runtime::cache_mem` so Stage 1 memory pressure prunes dead `Weak`
+    /// handles and releases dead `Arc<[Value]>` backing allocations.
+    pub(crate) lazy_handles: Arc<crate::lazy::LazyHandleRegistry>,
+    /// RAII unregistration handle for `lazy_handles`'s `Shrinker`.
+    _lazy_handle_shrinker: tlx_runtime::cache_mem::ShrinkerGuard,
     /// No definition or constant of the program can write a file or run a
     /// command (`Builtin::mutates_inputs`), so `Builtin::is_read_only_input`
     /// applications are constant-level and are read once per path.
@@ -185,10 +200,14 @@ pub struct Interp {
     run: run::RunState,
     /// The generators behind RandomElement and the Randomization module.
     pub(crate) random: Mutex<crate::random::Randomness>,
-    /// `TLCCache(expression, closure)`: by the location of the expression,
-    /// None if it is not constant-level, else the values it was evaluated
-    /// to, by closure value (see `Interp::tlc_cache`).
-    pub(crate) tlc_cache: Mutex<HashMap<Span, Option<Vec<(Value, Value)>>>>,
+    /// `TLCCache(expression, closure)` cache keyed by
+    /// `(Arc::as_ptr(&expr.kind) as usize, expr.span)` (safe because `self.prog`
+    /// owns `expr.kind` for `Interp`'s entire lifetime; `Weak<ExprKind>` guards
+    /// transient expressions against address reuse), registered with
+    /// `tlx_runtime::cache_mem` so Stage 1 memory pressure shrinks pure entries.
+    pub(crate) tlc_cache: Arc<run::TlcCache>,
+    /// RAII unregistration handle for `tlc_cache`'s `Shrinker`.
+    _tlc_cache_shrinker: tlx_runtime::cache_mem::ShrinkerGuard,
     /// The code of the program's expressions (`ExprId` index), compiled on
     /// first evaluation (`Interp::code_of`).
     pub(crate) codes: Box<[OnceLock<crate::code::Code>]>,
@@ -324,8 +343,10 @@ const SPLIT_PROBE_ABORTED: u8 = 2;
 thread_local! {
     /// Per-thread registers, keyed by interpreter uid (not address: a later
     /// interpreter at the address of a dropped one must not see its
-    /// registers), and which worker of the search this thread is (if one).
-    static REGISTERS: RefCell<tlx_base::hash::FxMap<u64, (Registers, Option<usize>)>> = RefCell::new(Default::default());
+    /// registers), paired with a weak liveness token (`Interp::live_token`) so
+    /// entries of dropped interpreters are pruned automatically, and which
+    /// worker of the search this thread is (if one).
+    static REGISTERS: RefCell<tlx_base::hash::FxMap<u64, (Weak<()>, Registers, Option<usize>)>> = RefCell::new(Default::default());
     /// Evaluations on this thread have no lasting side effects (see
     /// `Interp::without_effects`).
     static DRY: Cell<bool> = const { Cell::new(false) };
@@ -344,6 +365,22 @@ thread_local! {
 pub(crate) use run::{
     charge_eval_fuel, eval_fuel_active, eval_fuel_exhausted, eval_fuel_remaining, is_dry_eval, split_probe_aborted, tick_eval_fuel,
 };
+
+impl Drop for Interp {
+    fn drop(&mut self) {
+        let uid = self.uid;
+        let _ = REGISTERS.try_with(|r| {
+            if let Ok(mut map) = r.try_borrow_mut() {
+                map.remove(&uid);
+                map.retain(|_, (live, _, _)| live.strong_count() > 0);
+                if map.is_empty() && map.capacity() > 0 {
+                    *map = Default::default();
+                }
+            }
+        });
+        local::evict(uid);
+    }
+}
 
 impl Interp {
     pub fn new(mut prog: Program, cfg: Config) -> EResult<Arc<Interp>> {
@@ -365,13 +402,21 @@ impl Interp {
         let lazy_memos = Arc::new(crate::lazy::LazyMemoRegistry::default());
         let lazy_memo_shrinker =
             tlx_runtime::cache_mem::register_shrinker(Arc::downgrade(&lazy_memos) as Weak<dyn tlx_runtime::cache_mem::Shrinker>);
+        let lazy_handles = Arc::new(crate::lazy::LazyHandleRegistry::default());
+        let lazy_handle_shrinker =
+            tlx_runtime::cache_mem::register_shrinker(Arc::downgrade(&lazy_handles) as Weak<dyn tlx_runtime::cache_mem::Shrinker>);
+        let tlc_cache = Arc::new(run::TlcCache::default());
+        let tlc_cache_shrinker =
+            tlx_runtime::cache_mem::register_shrinker(Arc::downgrade(&tlc_cache) as Weak<dyn tlx_runtime::cache_mem::Shrinker>);
         let mut ip = Interp {
             uid: local::fresh_uid(),
+            live_token: Arc::new(()),
             syms: local::SymTable::new(&prog),
             builtin_override,
             run: run::RunState::new(),
             random: Mutex::new(crate::random::Randomness::new(0)),
-            tlc_cache: Default::default(),
+            tlc_cache,
+            _tlc_cache_shrinker: tlc_cache_shrinker,
             consts,
             def_value,
             def_redirect,
@@ -402,6 +447,8 @@ impl Interp {
             _input_shrinker: input_shrinker,
             lazy_memos,
             _lazy_memo_shrinker: lazy_memo_shrinker,
+            lazy_handles,
+            _lazy_handle_shrinker: lazy_handle_shrinker,
             inputs_immutable: false,
             closed_bounds: Default::default(),
             constant_defns,
@@ -871,7 +918,7 @@ mod scope_tests {
     fn dry_scope_restores_worker_thread_registers() {
         let ip = interp();
         std::thread::spawn(move || {
-            REGISTERS.with(|r| r.borrow_mut().insert(ip.uid, (Registers::default(), Some(0))));
+            REGISTERS.with(|r| r.borrow_mut().insert(ip.uid, (Arc::downgrade(&ip.live_token), Registers::default(), Some(0))));
             ip.run.worker_regs.lock().unwrap().push(Some((std::thread::current().id(), Registers::default())));
             check_dry_scope(&ip);
         })

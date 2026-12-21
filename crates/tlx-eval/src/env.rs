@@ -84,6 +84,18 @@ impl LetSlot {
     pub(crate) fn has_lazy_callable(&self) -> bool {
         self.strict.get().is_some_and(Value::has_lazy_callable) || self.lazy.get().is_some_and(Value::has_lazy_callable)
     }
+
+    fn map_values(&self, f: &impl Fn(&Value) -> Value) -> Self {
+        let strict = match self.strict.get() {
+            Some(v) => std::sync::OnceLock::from(f(v)),
+            None => std::sync::OnceLock::new(),
+        };
+        let lazy = match self.lazy.get() {
+            Some(v) => std::sync::OnceLock::from(f(v)),
+            None => std::sync::OnceLock::new(),
+        };
+        Self { strict, lazy }
+    }
 }
 
 /// The value cache of a 0-ary LET definition (`Binding::LetCache`): a cell
@@ -741,6 +753,28 @@ impl ThunkMemo {
     pub(crate) fn thunk_flags(&self) -> u8 {
         self.poisoned_mask() | if self.is_proven_effect_free() { PROVEN_EFFECT_FREE_BIT } else { 0 }
     }
+
+    fn map_values(&self, f: &impl Fn(&Value) -> Value) -> Self {
+        let map_res = |r: &crate::error::EResult<Value>| match r {
+            Ok(v) => Ok(f(v)),
+            Err(e) => Err(e.clone()),
+        };
+        let storage = match &self.storage {
+            MemoStorage::Fixed { cells, owner_frame_id } => {
+                let mapped: [std::sync::OnceLock<crate::error::EResult<Value>>; 2] = std::array::from_fn(|i| match cells[i].get() {
+                    Some(r) => std::sync::OnceLock::from(map_res(r)),
+                    None => std::sync::OnceLock::new(),
+                });
+                MemoStorage::Fixed { cells: mapped, owner_frame_id: *owner_frame_id }
+            }
+            MemoStorage::Active(lock) => {
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let cells = std::array::from_fn(|i| guard.cells[i].as_ref().map(map_res));
+                MemoStorage::Active(std::sync::Mutex::new(ActiveFrameSlot { frame_id: guard.frame_id, cells }))
+            }
+        };
+        Self { storage, flags: self.flags }
+    }
 }
 
 pub struct Thunk {
@@ -1057,6 +1091,89 @@ impl Env {
             // `LetCell::Frame` holds only a `Weak` owned by the enclosing `LetFrame`.
             Binding::LetCache(LetCell::Frame(..)) => false,
         })
+    }
+
+    /// Return a copy of `self` with every reachable `Value` transformed by `f`.
+    ///
+    /// Uses the bounded [`Self::has_lazy_callable`] probe strictly as a fast
+    /// path (skipping environments proven free of lazy callables in O(1)) and
+    /// transforms all potentially live captures iteratively with
+    /// frame-identity memoization (`ptr_id`) so arbitrarily deep
+    /// `Thunk`/`Name`/`Lambda` bindings are always detached and shared frames
+    /// stay shared (`CODE-15`).
+    pub(crate) fn map_values(&self, f: &impl Fn(&Value) -> Value) -> Env {
+        if self.is_empty() || !self.has_lazy_callable() {
+            return self.clone();
+        }
+        let mut memo: tlx_base::hash::FxMap<usize, Env> = tlx_base::hash::FxMap::default();
+        let mut stack: Vec<(Env, bool)> = vec![(self.clone(), false)];
+        while let Some((env, ready)) = stack.pop() {
+            let id = env.ptr_id();
+            if id == 0 || memo.contains_key(&id) {
+                continue;
+            }
+            let Some(fr) = env.0.as_ref() else {
+                continue;
+            };
+            if !ready {
+                if !env.has_lazy_callable() {
+                    memo.insert(id, env);
+                    continue;
+                }
+                stack.push((env.clone(), true));
+                if !fr.next.is_empty() && !memo.contains_key(&fr.next.ptr_id()) {
+                    stack.push((fr.next.clone(), false));
+                }
+                for s in &fr.slots {
+                    let child = match &s.binding {
+                        Binding::Thunk(t) => Some(&t.env),
+                        Binding::Name(_, e) => Some(e),
+                        Binding::Op(OpVal::Lambda(lam)) => Some(&lam.env),
+                        _ => None,
+                    };
+                    if let Some(c) = child {
+                        if !c.is_empty() && !memo.contains_key(&c.ptr_id()) {
+                            stack.push((c.clone(), false));
+                        }
+                    }
+                }
+                continue;
+            }
+            let resolve = |e: &Env, memo: &tlx_base::hash::FxMap<usize, Env>| -> Env {
+                if e.is_empty() {
+                    Env::default()
+                } else {
+                    memo.get(&e.ptr_id()).cloned().unwrap_or_else(|| e.clone())
+                }
+            };
+            let next = resolve(&fr.next, &memo);
+            let entries = fr.slots.iter().map(|s| {
+                let b = match &s.binding {
+                    Binding::Val(v) => Binding::Val(f(v)),
+                    Binding::Thunk(t) => Binding::Thunk(Arc::new(Thunk {
+                        expr: t.expr.clone(),
+                        env: resolve(&t.env, &memo),
+                        memo: t.memo.as_ref().map(|m| m.map_values(f)),
+                    })),
+                    Binding::Name(expr_id, e) => Binding::Name(*expr_id, resolve(e, &memo)),
+                    Binding::Op(OpVal::Lambda(lam)) => Binding::Op(OpVal::Lambda(Arc::new(Lambda {
+                        params: lam.params.clone(),
+                        body: lam.body.clone(),
+                        env: resolve(&lam.env, &memo),
+                        effect_cache: std::sync::atomic::AtomicU8::new(lam.effect_cache.load(std::sync::atomic::Ordering::Relaxed)),
+                    }))),
+                    Binding::Op(OpVal::Ref(r)) => Binding::Op(OpVal::Ref(*r)),
+                    Binding::LetCache(LetCell::Owned(cells)) => {
+                        Binding::LetCache(LetCell::Owned(cells.iter().map(|c| c.map_values(f)).collect()))
+                    }
+                    Binding::LetCache(LetCell::Frame(w, i)) => Binding::LetCache(LetCell::Frame(w.clone(), *i)),
+                };
+                (s.id, b)
+            });
+            let built = next.bind_all(entries);
+            memo.insert(id, built);
+        }
+        memo.get(&self.ptr_id()).cloned().unwrap_or_else(|| self.clone())
     }
 
     /// Whether `self` and `other` certainly bind the same locals the same
