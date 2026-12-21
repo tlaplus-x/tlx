@@ -98,7 +98,11 @@ fn union_intersection_difference() {
 #[test]
 fn combinations() {
     let mut all = Vec::new();
-    for_each_combination(4, |idx| all.push(idx.to_vec()));
+    try_for_each_combination::<()>(4, 0, u32::MAX, |idx| {
+        all.push(idx.to_vec());
+        Ok(true)
+    })
+    .unwrap();
     assert_eq!(all.len(), 16);
     assert_eq!(all[..7], [vec![], vec![0], vec![1], vec![2], vec![3], vec![0, 1], vec![0, 2]]);
     assert_eq!(all[15], [0, 1, 2, 3]);
@@ -106,10 +110,12 @@ fn combinations() {
         assert!((w[0].len(), &w[0]) < (w[1].len(), &w[1]), "{w:?}");
     }
     let mut seen = 0;
-    for_each_combination(0, |idx| {
+    try_for_each_combination::<()>(0, 0, u32::MAX, |idx| {
         assert!(idx.is_empty());
         seen += 1;
-    });
+        Ok(true)
+    })
+    .unwrap();
     assert_eq!(seen, 1);
     let mut last = [1, 2, 3];
     assert!(!next_combination(&mut last, 4) && last == [1, 2, 3]);

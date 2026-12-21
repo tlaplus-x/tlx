@@ -1,18 +1,19 @@
 //! C generation for expressions (GCC/clang statement expressions).
 
-mod encoded;
 mod maps;
 mod refs;
 mod sequences;
 mod sets;
 
-use tlx_layout::layout::{self, bitset_universe, MapDims};
+use tlx_layout::layout::{bitset_universe, MapDims};
 use tlx_layout::scalar::{TAG_BITS, TAG_BOOL, TAG_INT, TAG_MASK};
 use tlx_layout::Shape;
 
 use super::{no, temp, CGen, Unsupported, R};
 use crate::enc::mixed::RegionCtx;
+use crate::ir::visit::EncodedFamily;
 use crate::ir::*;
+use crate::native_plan::encode_const_words;
 use crate::types::scalar_arm;
 
 impl CGen<'_> {
@@ -104,12 +105,7 @@ impl CGen<'_> {
                 (Ty::Bool, tlx_value::Value::Bool(b)) => (if *b { "1" } else { "0" }).to_string(),
                 (Ty::Int, tlx_value::Value::Int(i)) => format!("({i}LL)"),
                 (Ty::Enc(sid), v) => {
-                    let nw = self.words(sid);
-                    if nw.checked_mul(8).is_none_or(|b| b > crate::MAX_NATIVE_STACK_BYTES) {
-                        return no("native constant exceeds stack budget");
-                    }
-                    let mut w = vec![0u64; nw];
-                    layout::encode(self.ty.shape(sid), v, &mut w).map_err(|_| Unsupported("constant outside its shape".into()))?;
+                    let w = encode_const_words(self.ty, sid, v).map_err(|m| Unsupported(m.into()))?;
                     self.static_words(&w)
                 }
                 _ => return no("boxed constant"),
@@ -151,23 +147,14 @@ impl CGen<'_> {
                 };
                 format!("({{ return TLX_ERR; {zero}; }})")
             }
-            ExprKind::Var(i) => {
+            ExprKind::Var(i) | ExprKind::NextVar(i) => {
                 let Ty::Enc(_) = e.ty else { return no("boxed variable read") };
+                let s = if matches!(&*e.kind, ExprKind::Var(_)) { "s0" } else { "s1" };
                 match self.ty.var_loc(*i as usize) {
-                    FieldLoc::Words(off) => format!("(s0 + {off})"),
+                    FieldLoc::Words(off) => format!("({s} + {off})"),
                     FieldLoc::Bits(pos) => {
                         let b = self.buf(1)?;
-                        format!("({{ {b}[0] = tlx_bget(s0, {}, {}, {}); (const uint64_t *){b}; }})", pos.word, pos.shift, pos.bits)
-                    }
-                }
-            }
-            ExprKind::NextVar(i) => {
-                let Ty::Enc(_) = e.ty else { return no("boxed variable read") };
-                match self.ty.var_loc(*i as usize) {
-                    FieldLoc::Words(off) => format!("(s1 + {off})"),
-                    FieldLoc::Bits(pos) => {
-                        let b = self.buf(1)?;
-                        format!("({{ {b}[0] = tlx_bget(s1, {}, {}, {}); (const uint64_t *){b}; }})", pos.word, pos.shift, pos.bits)
+                        format!("({{ {b}[0] = tlx_bget({s}, {}, {}, {}); (const uint64_t *){b}; }})", pos.word, pos.shift, pos.bits)
                     }
                 }
             }
@@ -176,20 +163,17 @@ impl CGen<'_> {
                 temp(*t)
             }
             ExprKind::Not(x) => format!("(!{})", self.bool_expr(x)?),
-            ExprKind::And(xs) => {
+            ExprKind::And(xs) | ExprKind::Or(xs) => {
+                let and = matches!(&*e.kind, ExprKind::And(_));
                 let parts = xs.iter().map(|x| self.bool_expr(x)).collect::<R<Vec<_>>>()?;
                 if parts.is_empty() {
-                    "1".into()
+                    if and {
+                        "1".into()
+                    } else {
+                        "0".into()
+                    }
                 } else {
-                    format!("({})", parts.join(" && "))
-                }
-            }
-            ExprKind::Or(xs) => {
-                let parts = xs.iter().map(|x| self.bool_expr(x)).collect::<R<Vec<_>>>()?;
-                if parts.is_empty() {
-                    "0".into()
-                } else {
-                    format!("({})", parts.join(" || "))
+                    format!("({})", parts.join(if and { " && " } else { " || " }))
                 }
             }
             ExprKind::BoolLut { mask, inputs } => {
@@ -313,24 +297,21 @@ impl CGen<'_> {
                 let lp = self.foreach(*bind, set, &inner, 3, h0, None, Some(body).filter(|_| want))?;
                 format!("({{ int64_t {r} = {}; {{\n{lp} }} {r}_done: ; {r}; }})", !want as i32)
             }
-            ExprKind::Choose { bind, set, body } if matches!(e.ty, Ty::Int | Ty::Bool) => {
-                // An unboxed element (e.g. CHOOSE i \in lo..hi : P).
-                let h0 = self.loop_start(set)?;
-                let r = format!("q{}", self.fresh());
-                let b = self.bool_expr(body)?;
-                let inner = format!("      if ({b}) {{ {r}_v = {}; {r} = 1; goto {r}_done; }}\n", temp(*bind));
-                let lp = self.foreach(*bind, set, &inner, 3, h0, None, Some(body))?;
-                format!("({{ int {r} = 0; int64_t {r}_v = 0; {{\n{lp} }} {r}_done: ; if (!{r}) return TLX_ERR; {r}_v; }})")
-            }
             ExprKind::Choose { bind, set, body } => {
-                let (en, out) = self.result_buf(e.ty, "boxed CHOOSE")?;
+                let scalar = matches!(e.ty, Ty::Int | Ty::Bool);
+                let out = (!scalar).then(|| self.result_buf(e.ty, "boxed CHOOSE")).transpose()?;
                 let h0 = self.loop_start(set)?;
                 let r = format!("q{}", self.fresh());
                 let b = self.bool_expr(body)?;
-                // Copy the element out of the loop-scoped storage.
-                let inner = format!("      if ({b}) {{ memcpy({out}, {}, {en} * 8); {r} = 1; goto {r}_done; }}\n", temp(*bind));
+                let (decl, save, res) = match &out {
+                    None => (format!("int64_t {r}_v = 0; "), format!("{r}_v = {}; ", temp(*bind)), format!("{r}_v")),
+                    Some((en, buf)) => {
+                        (String::new(), format!("memcpy({buf}, {}, {en} * 8); ", temp(*bind)), format!("(const uint64_t *){buf}"))
+                    }
+                };
+                let inner = format!("      if ({b}) {{ {save}{r} = 1; goto {r}_done; }}\n");
                 let lp = self.foreach(*bind, set, &inner, 3, h0, None, Some(body))?;
-                format!("({{ int {r} = 0; {{\n{lp} }} {r}_done: ; if (!{r}) return TLX_ERR; (const uint64_t *){out}; }})")
+                format!("({{ int {r} = 0; {decl}{{\n{lp} }} {r}_done: ; if (!{r}) return TLX_ERR; {res}; }})")
             }
             ExprKind::Let { temp: t, value, body } => {
                 let ct = self.c_ty(value.ty)?;
@@ -338,57 +319,17 @@ impl CGen<'_> {
                 let b = self.expr(body)?;
                 format!("({{ {ct} {} = {v}; {b}; }})", temp(*t))
             }
-            // ---- encoded values (`encoded.rs`)
-            ExprKind::Slice { .. }
-            | ExprKind::Index { .. }
-            | ExprKind::ExceptAt { .. }
-            | ExprKind::ExceptIndex { .. }
-            | ExprKind::BitMember { .. }
-            | ExprKind::BitSetOp { .. }
-            | ExprKind::BitCard { .. }
-            | ExprKind::Rank { .. }
-            | ExprKind::Concat { .. }
-            | ExprKind::Pack { .. }
-            | ExprKind::BitSet { .. }
-            | ExprKind::SeqLen { .. }
-            | ExprKind::UnionField { .. }
-            | ExprKind::UnionFieldInt { .. }
-            | ExprKind::Filter { .. }
-            | ExprKind::MapGet { .. }
-            | ExprKind::MapPut { .. }
-            | ExprKind::MapBuild { .. }
-            | ExprKind::MapMerge { .. }
-            | ExprKind::MapDel { .. }
-            | ExprKind::SortedMapGet { .. }
-            | ExprKind::SortedMapMember { .. }
-            | ExprKind::SortedMapPut { .. }
-            | ExprKind::SortedMapDel { .. }
-            | ExprKind::SortedMapBuild { .. }
-            | ExprKind::SortedMapMerge { .. }
-            | ExprKind::SortedMapDom(_)
-            | ExprKind::SortedMember { .. }
-            | ExprKind::Recode { .. }
-            | ExprKind::RankUnion { .. }
-            | ExprKind::Lookup { .. }
-            | ExprKind::RankFlat { .. }
-            | ExprKind::MapSet { .. }
-            | ExprKind::Fold { .. }
-            | ExprKind::IterFold { .. }
-            | ExprKind::UnionFold { .. }
-            | ExprKind::Collect { .. }
-            | ExprKind::SortedInsert { .. }
-            | ExprKind::SeqIndex { .. }
-            | ExprKind::SeqTail { .. }
-            | ExprKind::SeqSub { .. }
-            | ExprKind::SortedOp { .. }
-            | ExprKind::SeqFilter { .. }
-            | ExprKind::SeqConcat { .. }
-            | ExprKind::SeqAppend { .. } => return self.expr_encoded(e),
             ExprKind::Apply(..) | ExprKind::ValField(..) | ExprKind::Tuple(_) | ExprKind::ValOp { .. } | ExprKind::Interp { .. } => {
                 return no("boxed operation")
             }
             ExprKind::RefOp { op, args } => return self.ref_op(e, op, args),
             ExprKind::RefElems(_) => return no("iteration source used as a value"),
+            other => match other.encoded_family() {
+                Some(EncodedFamily::Seq) => return self.seq_expr(e),
+                Some(EncodedFamily::Map) => return self.map_expr(e),
+                Some(EncodedFamily::Set) => return self.set_expr(e),
+                None => unreachable!("non-encoded ExprKind not handled: {}", other.kind_name()),
+            },
         })
     }
 

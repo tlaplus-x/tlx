@@ -566,3 +566,57 @@ Inv ==
         }
     }
 }
+
+#[test]
+fn union_of_record_set_map_assigns_without_host_regions() {
+    let src = module(
+        "UnionConstruction",
+        r#"EXTENDS Naturals
+VARIABLES s, n
+Init == s = {} /\ n = 1
+Next == /\ s' = s \cup {[term |-> n, lsn |-> i] : i \in 1..n}
+        /\ n' = 3 - n
+"#,
+    );
+    let h = Harness::new(&src, "INIT Init\nNEXT Next\n");
+    let report = h.run_reachable(20);
+    report.assert_ok("union construction");
+    let (_, native) = report.totals();
+    assert_eq!(native.unsupported, 0, "{}", report.render());
+    assert_eq!(native.bailout, 0, "{}", report.render());
+    assert!(native.agree > 0);
+}
+
+#[test]
+fn union_assignment_preserves_comparison_errors() {
+    let source = include_str!("../../../tests/specs/UnionAssignmentComparisonError.tla");
+    let h = Harness::new(source, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+    let report = h.run_reachable(5);
+    report.assert_ok(source);
+    let (exec, native) = report.tallies.get("action Next").expect("action evaluated");
+    assert!(exec.both_fail > 0 && native.both_fail + native.unsupported > 0, "{}", report.render());
+}
+
+#[test]
+fn set_comparisons_preserve_errors_and_effects() {
+    use tlx_layout::store::StoreRef;
+    for (source, vars, error) in [
+        (include_str!("../../../tests/specs/UnionComparisonError.tla"), 2, true),
+        (include_str!("../../../tests/specs/UnionSubsetComparison.tla"), 2, false),
+        (include_str!("../../../tests/specs/UnionTailComparison.tla"), 1, true),
+        (include_str!("../../../tests/specs/SetDifferenceComparisonEffects.tla"), 1, false),
+    ] {
+        for shape in [Shape::Dyn, Shape::Ref(StoreRef::new(1024 * 1024))] {
+            let h = Harness::with_shapes(source, "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n", vec![shape; vars]);
+            let report = h.run_reachable(5);
+            report.assert_ok(source);
+            let (exec, native) = report.tallies.get("invariant Inv").expect("invariant evaluated");
+            assert_eq!(exec.wrong + native.wrong + exec.unsupported, 0, "{}", report.render());
+            if error {
+                assert!(exec.both_fail > 0 && native.both_fail + native.unsupported > 0, "{}", report.render());
+            } else {
+                assert!(exec.agree > 0 && native.agree + native.unsupported > 0, "{}", report.render());
+            }
+        }
+    }
+}

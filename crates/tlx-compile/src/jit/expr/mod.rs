@@ -1,6 +1,5 @@
 //! Expressions (port of `cgen::expr`).
 
-mod encoded;
 mod maps;
 mod refs;
 mod sequences;
@@ -20,8 +19,9 @@ use super::{no, Unsupported, I64, R};
 /// operand that a short-circuit would skip must stay cheap.
 const MAX_EAGER: usize = 8;
 const EAGER_NODES: usize = 12;
+use crate::ir::visit::EncodedFamily;
 use crate::ir::*;
-use crate::native_plan::site;
+use crate::native_plan::{encode_const_words, site};
 use crate::types::scalar_arm;
 
 impl Gen<'_, '_, '_> {
@@ -156,13 +156,7 @@ impl Gen<'_, '_, '_> {
                 (Ty::Bool, tlx_value::Value::Bool(b)) => self.iconst(*b as i64),
                 (Ty::Int, tlx_value::Value::Int(i)) => self.iconst(*i),
                 (Ty::Enc(sid), v) => {
-                    let nw = self.words_of(sid);
-                    if nw.checked_mul(8).is_none_or(|b| b > crate::MAX_NATIVE_STACK_BYTES) {
-                        return no("native constant exceeds stack budget");
-                    }
-                    let mut w = vec![0u64; nw];
-                    tlx_layout::layout::encode(self.cx.ty.shape(sid), v, &mut w)
-                        .map_err(|_| Unsupported("constant outside its shape".into()))?;
+                    let w = encode_const_words(self.cx.ty, sid, v).map_err(|m| Unsupported(m.into()))?;
                     self.const_words(&w)
                 }
                 _ => return no("boxed constant"),
@@ -223,27 +217,14 @@ impl Gen<'_, '_, '_> {
                 self.fail();
                 self.iconst(0)
             }
-            ExprKind::Var(i) => {
+            ExprKind::Var(i) | ExprKind::NextVar(i) => {
                 let Ty::Enc(_) = e.ty else { return no("boxed variable read") };
-                let s0 = self.s0;
+                let s = if matches!(&*e.kind, ExprKind::Var(_)) { self.s0 } else { self.s1 };
                 let idx = *i as usize;
                 match self.cx.ty.var_loc(idx) {
-                    FieldLoc::Words(_) => self.var_ptr(s0, idx),
+                    FieldLoc::Words(_) => self.var_ptr(s, idx),
                     FieldLoc::Bits(pos) => {
-                        let wp = self.var_ptr(s0, idx);
-                        let raw = self.extract_bitpos(wp, BitPos::new(0, pos.shift, pos.bits));
-                        self.materialize(&[Known::Val(raw)])
-                    }
-                }
-            }
-            ExprKind::NextVar(i) => {
-                let Ty::Enc(_) = e.ty else { return no("boxed variable read") };
-                let s1 = self.s1;
-                let idx = *i as usize;
-                match self.cx.ty.var_loc(idx) {
-                    FieldLoc::Words(_) => self.var_ptr(s1, idx),
-                    FieldLoc::Bits(pos) => {
-                        let wp = self.var_ptr(s1, idx);
+                        let wp = self.var_ptr(s, idx);
                         let raw = self.extract_bitpos(wp, BitPos::new(0, pos.shift, pos.bits));
                         self.materialize(&[Known::Val(raw)])
                     }
@@ -513,57 +494,17 @@ impl Gen<'_, '_, '_> {
                 let v = self.expr(value)?;
                 self.with_temp(*temp, v, |g| g.expr(body))?
             }
-            // ---- encoded values (`encoded.rs`)
-            ExprKind::Slice { .. }
-            | ExprKind::Index { .. }
-            | ExprKind::ExceptAt { .. }
-            | ExprKind::ExceptIndex { .. }
-            | ExprKind::BitMember { .. }
-            | ExprKind::BitSetOp { .. }
-            | ExprKind::BitCard { .. }
-            | ExprKind::Rank { .. }
-            | ExprKind::SeqLen { .. }
-            | ExprKind::Concat { .. }
-            | ExprKind::Pack { .. }
-            | ExprKind::BitSet { .. }
-            | ExprKind::UnionField { .. }
-            | ExprKind::UnionFieldInt { .. }
-            | ExprKind::Filter { .. }
-            | ExprKind::SeqFilter { .. }
-            | ExprKind::MapGet { .. }
-            | ExprKind::MapPut { .. }
-            | ExprKind::MapBuild { .. }
-            | ExprKind::MapMerge { .. }
-            | ExprKind::MapDel { .. }
-            | ExprKind::SortedMapGet { .. }
-            | ExprKind::SortedMapMember { .. }
-            | ExprKind::SortedMapPut { .. }
-            | ExprKind::SortedMapDel { .. }
-            | ExprKind::SortedMapBuild { .. }
-            | ExprKind::SortedMapMerge { .. }
-            | ExprKind::SortedMapDom(_)
-            | ExprKind::SortedMember { .. }
-            | ExprKind::Recode { .. }
-            | ExprKind::RankUnion { .. }
-            | ExprKind::Lookup { .. }
-            | ExprKind::RankFlat { .. }
-            | ExprKind::MapSet { .. }
-            | ExprKind::Fold { .. }
-            | ExprKind::IterFold { .. }
-            | ExprKind::UnionFold { .. }
-            | ExprKind::Collect { .. }
-            | ExprKind::SortedInsert { .. }
-            | ExprKind::SeqIndex { .. }
-            | ExprKind::SeqTail { .. }
-            | ExprKind::SeqSub { .. }
-            | ExprKind::SortedOp { .. }
-            | ExprKind::SeqConcat { .. }
-            | ExprKind::SeqAppend { .. } => return self.expr_encoded(e),
             ExprKind::Apply(..) | ExprKind::ValField(..) | ExprKind::Tuple(_) | ExprKind::ValOp { .. } | ExprKind::Interp { .. } => {
                 return no("boxed operation")
             }
             ExprKind::RefOp { op, args } => return self.ref_op(e, op, args),
             ExprKind::RefElems(_) => return no("iteration source used as a value"),
+            other => match other.encoded_family() {
+                Some(EncodedFamily::Seq) => return self.seq_expr(e),
+                Some(EncodedFamily::Map) => return self.map_expr(e),
+                Some(EncodedFamily::Set) => return self.set_expr(e),
+                None => unreachable!("non-encoded ExprKind not handled: {}", other.kind_name()),
+            },
         })
     }
 

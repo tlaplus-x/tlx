@@ -92,8 +92,7 @@ fn regions_are_called_once_at_their_sites() {
         aprop_modes: Vec::new(),
         program: None,
     };
-    let oracle = Volatile(false);
-    let mut cur = RegionCursor::new(plan.region_plan(&oracle));
+    let mut cur = plan.cursor().unwrap();
     assert!(cur.has_at(&a) && cur.has(site(&b, false)) && !cur.has(site(&c, true)) && !cur.has_at(&c));
     let mark = cur.checkpoint();
     assert_eq!(cur.take(site(&a, false)), 0);
@@ -110,7 +109,7 @@ fn regions_are_called_once_at_their_sites() {
     // Out-of-order consumption (region 2 before region 1) is accepted by site-scoped
     // `finish` (used by JIT, which emits loop headers before bodies) but rejected by
     // `finish_exact_order` (used by CGen).
-    let mut out_of_order = RegionCursor::new(plan.region_plan(&oracle));
+    let mut out_of_order = plan.cursor().unwrap();
     assert_eq!(out_of_order.take(site(&a, false)), 0);
     assert_eq!(out_of_order.take(site(&a, false)), 2);
     assert_eq!(out_of_order.take(site(&b, false)), 1);

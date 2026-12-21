@@ -950,66 +950,28 @@ impl Lowerer<'_> {
     pub(super) fn typed_big_union(&mut self, arg: &hir::Expr, env: &LEnv, st: &St, mode: expr::SetMode) -> Option<Expr> {
         let inner_mode = if mode == expr::SetMode::SetExt { expr::SetMode::SetExt } else { expr::SetMode::Exact };
         self.big_union_listed(arg, env, st, inner_mode)
-            .or_else(|| self.big_union_mapped(arg, env, st, inner_mode))
+            .or_else(|| self.big_union_set_map(arg, None, env, st, inner_mode))
             .or_else(|| self.big_union_of_bitsets(arg, env, st, inner_mode))
     }
 
-    /// `UNION {f(x) : x \in S}` for a non-constant `S` whose members are
-    /// bitsets of one shape: their union, accumulated over the elements of
-    /// `S` in iteration order. Every element is evaluated — TLC builds the
-    /// set of sets before taking its union — so an error in any member is
-    /// reported, and the result is a subset of the members' element
-    /// universe whatever their own capacity was.
-    fn big_union_mapped(&mut self, arg: &hir::Expr, env: &LEnv, st: &St, mode: expr::SetMode) -> Option<Expr> {
-        let (p, penv) = self.peel(arg, env)?;
-        let H::SetMap { expr: f, bounds } = &*p.kind else { return None };
-        let [b] = &bounds[..] else { return None };
-        if !binders::single_binder(b) {
-            return None;
-        }
-        let s = self.extensional_set_expr(&b.set, &penv, st);
-        let (src, ety) = self.typed_iter_in(s, true);
-        if !src.is_typed_source() {
-            return None;
-        }
-        // TLC constructs the family `{f(x) : x \in S}` eagerly, appending once
-        // per iteration before deduplication, so the bound applies to the
-        // domain's size even when the flattened union is small.
-        if self.iter_bound(&src).is_none_or(|n| n as i64 > tlx_value::limits::growth_limit()) {
-            return None;
-        }
-        let t = self.temp(ety);
-        let (env2, check) = self.bind_elem(&b.vars, &temp_ref(ety, t), &penv)?;
-        let x = binders::checked(check, self.expr_with_mode(f, &env2, st, mode));
-        let x = if mode == expr::SetMode::SetExt {
-            self.strip_set_witness(x)
-        } else if matches!(self.shape_of(x.ty), Some(Shape::Set { witness: tlx_layout::SetWitness::Enumerated, .. })) {
-            x
-        } else {
-            return None;
-        };
-        // The union of subsets of one universe: the members' own bitset
-        // shape holds it whatever capacity it was inferred with (a bitset
-        // represents every subset of its universe; only the shapes of the
-        // state and of materialized definitions bound a value, see
-        // `card_checked`). `UnionFold` ors the members' words, which is only
-        // the set union for a bitset encoding: over a larger (or unbounded)
-        // element universe a set is a sorted array whose words are not a set.
-        let Ty::Enc(sid) = x.ty else { return None };
-        if !self.is_bitset(x.ty) {
-            return None;
-        }
-        // The union's distinct elements are what TLC appends to the result.
-        Some(self.within_set_bound(Expr::new(Ty::Enc(sid), ExprKind::UnionFold { bind: t, set: src, body: x })))
+    /// `UNION {f(x) : x \in S}` built directly into bitset destination `sid`
+    /// (keeps recursive operator bodies encoded to their unrolling limit).
+    pub(super) fn big_union_into(&mut self, arg: &hir::Expr, sid: ShapeId, env: &LEnv, st: &St, mode: expr::SetMode) -> Option<Expr> {
+        self.big_union_set_map(arg, Some(sid), env, st, mode)
     }
 
-    /// `UNION {f(x) : x \in S}` built directly in the destination bitset:
-    /// like `big_union_mapped`, but the member is lowered as the
-    /// destination's encoding, so a recursive operator's result takes it and
-    /// the recursion stays encoded to its unrolling limit.
-    pub(super) fn big_union_into(&mut self, arg: &hir::Expr, sid: ShapeId, env: &LEnv, st: &St, mode: expr::SetMode) -> Option<Expr> {
-        if !matches!(self.shape_of(Ty::Enc(sid)), Some(Shape::Set { witness: tlx_layout::SetWitness::Enumerated, .. })) {
-            return None;
+    /// `UNION {f(x) : x \in S}` for a non-constant `S` whose members are
+    /// bitsets of one shape (`into: None` infers the member shape; `into: Some(sid)`
+    /// lowers directly into the destination bitset `sid`). Every element is
+    /// evaluated so errors in any member are reported, and `UnionFold` ors the
+    /// bitset words.
+    fn big_union_set_map(&mut self, arg: &hir::Expr, into: Option<ShapeId>, env: &LEnv, st: &St, mode: expr::SetMode) -> Option<Expr> {
+        if let Some(sid) = into {
+            if !matches!(self.shape_of(Ty::Enc(sid)), Some(Shape::Set { witness: tlx_layout::SetWitness::Enumerated, .. }))
+                || !self.is_bitset(Ty::Enc(sid))
+            {
+                return None;
+            }
         }
         let (p, penv) = self.peel(arg, env)?;
         let H::SetMap { expr: f, bounds } = &*p.kind else { return None };
@@ -1022,30 +984,49 @@ impl Lowerer<'_> {
         if !src.is_typed_source() {
             return None;
         }
+        // TLC constructs `{f(x) : x \in S}` eagerly before deduplication, so
+        // the growth bound applies to the domain size even if the union is small.
         if self.iter_bound(&src).is_none_or(|n| n as i64 > tlx_value::limits::growth_limit()) {
             return None;
         }
         let t = self.temp(ety);
         let (env2, check) = self.bind_elem(&b.vars, &temp_ref(ety, t), &penv)?;
-        let x = binders::checked(check, self.expr_into(f, &env2, st, sid));
-        let x = if mode == expr::SetMode::SetExt {
-            self.strip_set_witness(x)
-        } else if matches!(self.shape_of(x.ty), Some(Shape::Set { witness, .. }) if *witness != tlx_layout::SetWitness::Enumerated) {
-            return None;
-        } else {
-            x
+        let raw = match into {
+            Some(sid) => self.expr_into(f, &env2, st, sid),
+            None => self.expr_with_mode(f, &env2, st, mode),
         };
-        // An inlined recursive body keeps the shape its own branches gave it
-        // (a singleton `{x}` bounds it): re-encode it as the destination's
-        // bitset, which is free when the element shape already matches. Only a
-        // bitset destination may take `UnionFold` (see `big_union_mapped`).
-        if !self.is_bitset(Ty::Enc(sid)) {
-            return None;
-        }
-        let x = self.coerce_enc(x, sid);
-        if x.ty != Ty::Enc(sid) {
-            return None;
-        }
+        let x = binders::checked(check, raw);
+        let (sid, x) = match into {
+            Some(sid) => {
+                let x = if mode == expr::SetMode::SetExt {
+                    self.strip_set_witness(x)
+                } else if matches!(self.shape_of(x.ty), Some(Shape::Set { witness, .. }) if *witness != tlx_layout::SetWitness::Enumerated)
+                {
+                    return None;
+                } else {
+                    x
+                };
+                let x = self.coerce_enc(x, sid);
+                if x.ty != Ty::Enc(sid) {
+                    return None;
+                }
+                (sid, x)
+            }
+            None => {
+                let x = if mode == expr::SetMode::SetExt {
+                    self.strip_set_witness(x)
+                } else if matches!(self.shape_of(x.ty), Some(Shape::Set { witness: tlx_layout::SetWitness::Enumerated, .. })) {
+                    x
+                } else {
+                    return None;
+                };
+                let Ty::Enc(sid) = x.ty else { return None };
+                if !self.is_bitset(x.ty) {
+                    return None;
+                }
+                (sid, x)
+            }
+        };
         Some(self.within_set_bound(Expr::new(Ty::Enc(sid), ExprKind::UnionFold { bind: t, set: src, body: x })))
     }
 
