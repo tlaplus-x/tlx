@@ -21,6 +21,7 @@ from cloud import cloud_aws
 import cloud_verify
 import testkit
 from cloud import allowlist, sgpolicy, remote
+from cloud import allowlist, sgpolicy, remote, staging as cloud_staging, transport as cloud_transport
 
 OLD, NEW = '203.0.113.10', '203.0.113.20'
 
@@ -249,6 +250,8 @@ class SharedRules:
     def aliyun(self, product, api, region=None, *args):
         args = dict(zip(args[::2], args[1::2]))
         if api == 'DescribeSecurityGroupAttribute':
+            if args.get('--Direction') == 'egress':
+                return {'Permissions': {'Permission': []}}
             return {'Permissions': {'Permission': [dict(IpProtocol='tcp', PortRange=r['port'], SourceCidrIp=r['cidr'],
                     Policy='ACCEPT', Description=r['owner'], SecurityGroupRuleId=r['id']) for r in self.read()]}}
         if api == 'AuthorizeSecurityGroup':
@@ -413,6 +416,25 @@ class Prune(unittest.TestCase):
             self.assertIn('0 existing ingress rule(s)', out.getvalue())
             self.assertIn(f'limit {limit}', out.getvalue())
 
+    def test_a_full_group_refuses_the_shared_reconcile_before_any_write(self):
+        for kind, limit, existing in [('tencent', 100, 99), ('aliyun', 200, 199), ('aws', 60, 60)]:
+            with self.subTest(provider=kind), contextlib.redirect_stdout(io.StringIO()):
+                group = SharedRules(kind)
+                port = '22/22' if kind == 'aliyun' else '22'
+                for i in range(existing):
+                    group.add(port, f"198.51.{i // 256}.{i % 256}/32", "manual rule")
+                before = copy.deepcopy(group.rows)
+                with group.provider('owner-a') as p:
+                    with self.assertRaises(cloud_common.InfraError) as raised:
+                        if kind == 'tencent':
+                            p.ensure_security_group('region', [NEW])
+                        elif kind == 'aliyun':
+                            p.ensure_security_group('region', 'vpc-test', [NEW])
+                        else:
+                            p.ensure_security_group(group, 'vpc-test', [NEW])
+                self.assertIn(f"limit {limit}", str(raised.exception))
+                self.assertEqual(group.rows, before)
+
 
 
 class DetachedJob(unittest.TestCase):
@@ -487,8 +509,8 @@ class DetachedJob(unittest.TestCase):
             opened.stdout = self.stream_of(clock, 600)
             return opened
 
-        with mock.patch.object(cloud_common.subprocess, 'Popen', side_effect=stream_once), \
-             mock.patch.object(cloud_common, 'log'), mock.patch.object(cloud_common, 'warning'):
+        with mock.patch.object(cloud_staging.subprocess, 'Popen', side_effect=stream_once), \
+             mock.patch.object(cloud_staging, 'log'), mock.patch.object(cloud_staging, 'warning'):
             code, _ = cloud_common.run_remote_verify(m, ['true'], now=clock, sleep=clock.sleep)
         self.assertEqual(code, 0)
         self.assertEqual(len(clock.sleeps), 25)
@@ -500,8 +522,8 @@ class DetachedJob(unittest.TestCase):
         m = mock.Mock(dead_at=500.0, env={}, access=None, id='fixture-instance')
         m.ssh_cmd.return_value = ['ssh', 'host']
         m.ssh.return_value = mock.Mock(returncode=0, stdout='')
-        with mock.patch.object(cloud_common.subprocess, 'Popen') as child, \
-             mock.patch.object(cloud_common, 'log'), mock.patch.object(cloud_common, 'warning'):
+        with mock.patch.object(cloud_staging.subprocess, 'Popen') as child, \
+             mock.patch.object(cloud_staging, 'log'), mock.patch.object(cloud_staging, 'warning'):
             child.return_value.stdout = iter([])
             with self.assertRaisesRegex(cloud_common.InfraError, 'final result fetch'):
                 cloud_common.run_remote_verify(m, ['true'], now=clock, sleep=clock.sleep)
@@ -514,8 +536,8 @@ class DetachedJob(unittest.TestCase):
         m.ssh_cmd.return_value = ['ssh', 'host']
         down = mock.Mock(returncode=255, stdout='')
         m.ssh.side_effect = [mock.Mock()] + [down] * 25 + [mock.Mock(returncode=0, stdout='0\n')]
-        with mock.patch.object(cloud_common.subprocess, 'Popen') as child, \
-             mock.patch.object(cloud_common, 'log'), mock.patch.object(cloud_common, 'warning'):
+        with mock.patch.object(cloud_staging.subprocess, 'Popen') as child, \
+             mock.patch.object(cloud_staging, 'log'), mock.patch.object(cloud_staging, 'warning'):
             child.return_value.stdout = iter([])
             code, _ = cloud_common.run_remote_verify(m, ['true'], now=clock, sleep=clock.sleep)
         self.assertEqual(code, 0)
@@ -526,8 +548,8 @@ class DetachedJob(unittest.TestCase):
         m = mock.Mock(dead_at=400.0, env={}, access=None)
         m.ssh_cmd.return_value = ['ssh', 'host']
         m.ssh.return_value = mock.Mock(returncode=255, stdout='', ssh_diagnosis='provider state: running; repairs: 3')
-        with mock.patch.object(cloud_common.subprocess, 'Popen') as child, \
-             mock.patch.object(cloud_common, 'log'), mock.patch.object(cloud_common, 'warning'):
+        with mock.patch.object(cloud_staging.subprocess, 'Popen') as child, \
+             mock.patch.object(cloud_staging, 'log'), mock.patch.object(cloud_staging, 'warning'):
             child.return_value.stdout = iter([])
             with self.assertRaises(cloud_common.InfraError) as raised:
                 cloud_common.run_remote_verify(m, ['true'], now=clock, sleep=clock.sleep)
@@ -542,7 +564,7 @@ class DetachedJob(unittest.TestCase):
             clock.advance(200)
             return subprocess.CompletedProcess([], 0 if clock() > 700 else 255, b'', b'Operation timed out')
         m.run.side_effect = attempt
-        with mock.patch.object(cloud_common, 'warning'):
+        with mock.patch.object(cloud_transport, 'warning'):
             cloud_common.required_rsync(m, ['rsync', '-e', 'ssh', 'remote', 'local'], 'results',
                                         sleep=clock.sleep, monotonic=clock)
         self.assertEqual(m.run.call_count, 4)

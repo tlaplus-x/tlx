@@ -9,6 +9,8 @@ from benchmarking import machine as bench_machine
 from benchmarking import tlcbase
 from benchmarking.commands import tlcbase as tlcbase_pass
 from cloud import cloud_common as common
+from cloud import cloud_common as common
+from cloud import config as cloud_config
 import cloud_verify as cloud
 import tlc
 import tlxlib
@@ -210,8 +212,8 @@ class CloudGuards(unittest.TestCase):
     def test_provider_owner_tags_filters_and_reaper(self):
         from cloud import cloud_aliyun
         from cloud import cloud_tencent
-        with patch.object(common, "cloud_identity", return_value={}), patch.object(cloud_aliyun, "identity", return_value={}), \
-             patch.object(cloud_tencent, "identity", return_value={}), patch.object(common, "git", return_value="feature/a"):
+        with patch.object(cloud_config, "cloud_identity", return_value={}), patch.object(cloud_aliyun, "identity", return_value={}), \
+             patch.object(cloud_tencent, "identity", return_value={}), patch.object(cloud_config, "git", return_value="feature/a"):
             tencent = cloud_tencent.TencentProvider()
             aliyun = cloud_aliyun.AliyunProvider()
             offer = common.Offer(1, "r", "z", "t", 16)

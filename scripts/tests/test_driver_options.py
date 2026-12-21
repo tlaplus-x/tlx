@@ -50,7 +50,8 @@ PARSER_OWNERS = {"bench": os.path.join("benchmarking", "cli.py")}
 # reported as a silent no-op (HARNESS-13, the cloud_verify phases move).
 CONSUMER_OWNERS = {
     "cloud_verify": [os.path.join("cloud", "setup.py"), os.path.join("cloud", "remote.py"),
-                     os.path.join("cloud", "session.py")],
+                     os.path.join("cloud", "session.py"), os.path.join("cloud", "ledger.py"),
+                     os.path.join("cloud", "admission.py"), os.path.join("cloud", "receipt.py")],
     # `scripts/bench.py` is now only a parser and dispatcher: each subcommand's
     # option reads live in its pass module under `benchmarking/`.
     "bench": [os.path.join("benchmarking", "commands", name + ".py")

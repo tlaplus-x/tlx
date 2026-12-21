@@ -10,7 +10,7 @@ ap-chengdu; ap-hongkong, ap-singapore with --region). Pay-as-you-go
 
 Safety rules:
   - Only the tccli profile and CAM sub-user of the local cloud config
-    (cloud.cloud_common.cloud_identity, docs/cloud-verification.md; the identity is
+    (cloud.config.cloud_identity, docs/cloud-verification.md; the identity is
     checked before anything else). Never the `default` profile;
     TENCENTCLOUD_* credential variables are removed from tccli's environment
     so that they cannot take precedence.
@@ -61,12 +61,13 @@ Safety rules:
     credentials abort the run, each with its own message; nothing retries
     around them.
 """
-import base64, datetime, hashlib, json, os, re, time, urllib.parse, uuid
+import base64, datetime, hashlib, json, os, re, time, uuid
 
-from cloud.cloud_common import AccountError, CloudStop, current_owner, stop_code, warning, InfraError, KEY_FILE, Offer, ProviderQuotaFull, SkipOffer, SlotHolder, auto_release_time, deadman_user_data, cloud_identity, direct_public_ip, log
-
-from cloud.transport import capture_json, cli_env as transport_env
+from cloud.config import AccountError, CloudStop, current_owner, stop_code, warning, InfraError, KEY_FILE, Offer, ProviderQuotaFull, SkipOffer, SlotHolder, auto_release_time, cloud_identity, log
+from cloud.transport import capture_json, cli_env as transport_env, direct_public_ip
+from cloud.staging import ubuntu_packages_script, ubuntu_java_script
 from cloud import sgpolicy
+from cloud import cloud_tencent_selfterm as selfterm
 
 MAINLAND = ["ap-guangzhou", "ap-shanghai", "ap-beijing", "ap-nanjing", "ap-chengdu"]
 REGIONS = MAINLAND + ["ap-hongkong", "ap-singapore"]
@@ -147,12 +148,13 @@ FATAL_HINTS = {
 }
 # RunInstances' answer when the role does not exist or the sub-user may not pass it.
 ROLE_REFUSED = "AuthFailure.CamRoleNameAuthenticateFailed"
-SELFTERM_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cloud_tencent_selfterm.py")
-SELFTERM_PATH = "/usr/local/sbin/tlx-selfterm"
-SELFTERM_UNIT = "tlx-selfterm"
-SHUTDOWN_GRACE = 5    # minutes from the self-termination to the fallback shutdown
-DEADLINE_TAG = "tlx-deadline"
-DEADLINE_SLACK = 5    # minutes after the fallback shutdown before a run reaps the instance
+# Re-exported compatibility names owned by cloud_tencent_selfterm.
+SELFTERM_FILE = selfterm.SELFTERM_FILE
+SELFTERM_PATH = selfterm.SELFTERM_PATH
+SELFTERM_UNIT = selfterm.SELFTERM_UNIT
+SHUTDOWN_GRACE = selfterm.SHUTDOWN_GRACE
+DEADLINE_TAG = selfterm.DEADLINE_TAG
+DEADLINE_SLACK = selfterm.DEADLINE_SLACK
 # InstanceState values that mean the instance cannot be ssh'ed into any more
 # (instance_state, cloud/allowlist.py): gone for good, or not running.
 GONE_STATES = ("TERMINATED", "TERMINATING", "LAUNCH_FAILED")
@@ -256,42 +258,12 @@ def pick_image(images, arch):
 
 
 def user_data(max_minutes, role):
-    """The user data: with `role`, the self-termination timer after
-    `max_minutes` and a shutdown SHUTDOWN_GRACE minutes later; without, the
-    shutdown after `max_minutes` alone. Plus the extra sshd."""
-    shutdown = max_minutes + SHUTDOWN_GRACE if role else max_minutes
-    s = deadman_user_data(shutdown, extra_ssh_ports=[q for q in SSH_PORTS if q != 22])
-    if role:
-        with open(SELFTERM_FILE) as f:
-            script = f.read()
-        s += ("# self-termination with the instance role's credentials (scripts/cloud/cloud_tencent_selfterm.py)\n"
-              f"cat > {SELFTERM_PATH} <<'TLX_SELFTERM_EOF'\n{script}TLX_SELFTERM_EOF\n"
-              f"chmod 700 {SELFTERM_PATH}\n"
-              f"systemd-run --unit={SELFTERM_UNIT} --on-active={max_minutes}min /usr/bin/python3 {SELFTERM_PATH} terminate {role}\n")
-    return s
+    """The user data of a Tencent instance (delegates to cloud_tencent_selfterm)."""
+    return selfterm.user_data(max_minutes, role, SSH_PORTS)
 
 
-def deadline(now, max_minutes, role):
-    """The tlx-deadline tag value: the time after which the instance is
-    surely past its dead-man's switch (yyyymmddTHHMMZ, UTC)."""
-    minutes = max_minutes + (SHUTDOWN_GRACE if role else 0) + DEADLINE_SLACK + 1
-    return (now.astimezone(datetime.timezone.utc) + datetime.timedelta(minutes=minutes)).strftime("%Y%m%dT%H%MZ")
-
-
-def expired(inst, now):
-    """Whether a tagged instance (DescribeInstances' InstanceSet entry) is a
-    leftover to terminate: stopped, or past its tlx-deadline."""
-    state = inst.get("InstanceState")
-    if state in ("TERMINATING", "SHUTDOWN", "LAUNCH_FAILED"):
-        return False
-    if state in ("STOPPED", "STOPPING"):
-        return True
-    tags = {t.get("Key"): t.get("Value") for t in inst.get("Tags") or []}
-    try:
-        d = datetime.datetime.strptime(tags.get(DEADLINE_TAG, ""), "%Y%m%dT%H%MZ").replace(tzinfo=datetime.timezone.utc)
-    except ValueError:
-        return False   # (no deadline: an instance of an older version; --cleanup handles it)
-    return now > d
+deadline = selfterm.deadline
+expired = selfterm.expired
 
 
 class TencentProvider:
@@ -330,24 +302,18 @@ class TencentProvider:
         may assume it, else "" (the dead-man's switch is then the shutdown alone)."""
         if self._role is None:
             role = identity()["selfterm_role"]
-            try:
-                info = tccli("cam", "GetRole", RoleName=role).get("RoleInfo") or {}
-                if "cvm.qcloud.com" in urllib.parse.unquote(info.get("PolicyDocument") or ""):
-                    self._role, self.role_note = role, f"CAM role {role}: self-termination from the instance"
-                else:
-                    self._role, self.role_note = "", f"CAM role {role} exists but cvm.qcloud.com may not assume it"
-            except TencentError as e:
-                if e.kind == "risk":
-                    raise InfraError(f"cam GetRole: {e} -- {e.hint}", stop_code(str(e))) from e
-                self._role = ""
-                self.role_note = (f"no CAM role {role}" if "RoleNotExist" in e.code else f"cannot read CAM role {role} ({e.code})")
+
+            def get_role(name):
+                return tccli("cam", "GetRole", RoleName=name).get("RoleInfo") or {}
+
+            def on_risk(e):
+                return InfraError(f"cam GetRole: {e} -- {e.hint}", stop_code(str(e)))
+
+            self._role, self.role_note = selfterm.resolve_role(role, get_role, on_risk, TencentError)
         return self._role
 
     def deadman_warning(self):
-        return (f"{self.role_note}; the dead-man's switch is only a shutdown from the user data, and a stopped spot "
-                "instance is billed until it is terminated (the next run or --cleanup terminates it; "
-                "see docs/cloud-verification.md for the role); this is a warning, not a stop condition: the run continues and "
-                "terminates its instance at the end")
+        return selfterm.deadman_warning(self.role_note)
 
     def check_account(self):
         want = identity()
@@ -547,6 +513,25 @@ class TencentProvider:
                                 cidr=p.get("CidrBlock", ""), description=p.get("PolicyDescription", ""),
                                 action=p.get("Action", ""), ref=p.get("PolicyIndex"))
 
+    def ssh_group_ingress(self, region, sg, ips, *, recovery=False):
+        """Apply the shared add-only ssh ingress policy to an existing group.
+
+        Owns the provider's rule count, limit (100) and authorize callback;
+        returns `(change, policy_set)` so the launch path can inspect egress."""
+        pol = tccli("vpc", "DescribeSecurityGroupPolicies", region, SecurityGroupId=sg).get("SecurityGroupPolicySet") or {}
+
+        def add(missing, rule_owner):
+            tccli("vpc", "CreateSecurityGroupPolicies", region, SecurityGroupId=sg, SecurityGroupPolicySet={"Ingress": [
+                {"Protocol": "TCP", "Port": port, "CidrBlock": cidr, "Action": "ACCEPT",
+                 "PolicyDescription": sgpolicy.describe(rule_owner)} for port, cidr in missing]})
+
+        ingress = pol.get("Ingress") or []
+        apply = sgpolicy.allow_ssh_ingress if recovery else sgpolicy.reconcile_ssh_ingress
+        change = apply([self.ingress(p) for p in ingress], sgpolicy.ssh_rules(SSH_PORTS, ips),
+                       sgpolicy.owner_now(self.owner), limit=100, count=len(ingress), add=add,
+                       log=log, warning=warning)
+        return change, pol
+
     def ensure_security_group(self, region, ips):
         """The security group allowing tcp 22/443/2222 from `ips` only (and
         all outbound traffic); returns its id.
@@ -567,20 +552,9 @@ class TencentProvider:
                                      "cvm:CreateSecurityGroupPolicy and cvm:DeleteSecurityGroupPolicy") from e
                 raise
             log(f"created security group {SG_NAME} ({sg})")
-        pol = tccli("vpc", "DescribeSecurityGroupPolicies", region, SecurityGroupId=sg).get("SecurityGroupPolicySet") or {}
-        owner = sgpolicy.owner_now(self.owner)
-        change = sgpolicy.plan([self.ingress(p) for p in pol.get("Ingress") or []],
-                               sgpolicy.ssh_rules(SSH_PORTS, ips), owner)
-        log(sgpolicy.capacity_note(len(pol.get("Ingress") or []), 100, adding=len(change.missing)))
+        change, pol = self.ssh_group_ingress(region, sg, ips)
         if change.missing:
-            tccli("vpc", "CreateSecurityGroupPolicies", region, SecurityGroupId=sg, SecurityGroupPolicySet={"Ingress": [
-                {"Protocol": "TCP", "Port": port, "CidrBlock": cidr, "Action": "ACCEPT",
-                 "PolicyDescription": sgpolicy.describe(owner)} for port, cidr in change.missing]})
             log(f"allowed tcp {', '.join(map(str, SSH_PORTS))} from {', '.join(ips)}")
-        if note := sgpolicy.kept_note(change):
-            log(note)
-        if note := sgpolicy.world_note(change):
-            warning(note)
         if not any(p.get("Action") == "ACCEPT" and p.get("CidrBlock") == "0.0.0.0/0" for p in pol.get("Egress") or []):
             tccli("vpc", "CreateSecurityGroupPolicies", region, SecurityGroupId=sg, SecurityGroupPolicySet={"Egress": [
                 {"Protocol": "ALL", "CidrBlock": "0.0.0.0/0", "Action": "ACCEPT", "PolicyDescription": "cloud_verify"}]})
@@ -612,14 +586,8 @@ class TencentProvider:
         sg = self.find_security_group(m.region)
         if not sg:
             raise InfraError(f"security group {SG_NAME} does not exist in {m.region}; create it before ssh can work")
-        pol = tccli("vpc", "DescribeSecurityGroupPolicies", m.region, SecurityGroupId=sg).get("SecurityGroupPolicySet") or {}
-        have = {(p.get("Port"), p.get("CidrBlock")) for p in pol.get("Ingress") or []
-                if p.get("Protocol", "").upper() == "TCP" and p.get("Action") == "ACCEPT"}
-        want = sgpolicy.ssh_rules(SSH_PORTS, ips)
-        if missing := sorted(want - have):
-            tccli("vpc", "CreateSecurityGroupPolicies", m.region, SecurityGroupId=sg, SecurityGroupPolicySet={"Ingress": [
-                {"Protocol": "TCP", "Port": port, "CidrBlock": cidr, "Action": "ACCEPT",
-                 "PolicyDescription": sgpolicy.describe(sgpolicy.owner_now(self.owner))} for port, cidr in missing]})
+        change, _ = self.ssh_group_ingress(m.region, sg, ips, recovery=True)
+        missing = change.missing
         return (f"security group {sg}: ssh allowed from {', '.join(ips)} "
                 + (f"({len(missing)} new rule(s))" if missing else "(rules already present)"))
 
@@ -852,44 +820,13 @@ class TencentProvider:
                 raise InfraError(f"launch refused in {offer.zone} (dry run): {e} -- {e.hint}", stop_code(str(e))) from e
 
     def deadman_script(self, role):
-        """Remote shell (run over ssh once the instance is up) that exits
-        non-zero unless the dead-man's switch is armed: the user data ran,
-        a shutdown is scheduled, and with `role` the self-termination timer
-        is active and the role's credentials authenticate a signed request."""
-        s = ("cloud-init status --wait >/dev/null 2>&1 || true\n"
-             "sudo test -e /run/systemd/shutdown/scheduled || { echo 'no shutdown scheduled'; exit 1; }\n")
-        if role:
-            s += (f"systemctl is-active --quiet {SELFTERM_UNIT}.timer || {{ echo 'timer {SELFTERM_UNIT} not active'; exit 1; }}\n"
-                  f"sudo /usr/bin/python3 {SELFTERM_PATH} check {role}\n")
-        return s
+        return selfterm.deadman_script(role)
 
     def check_deadman(self, m):
-        """Verify the dead-man's switch on the running instance (after ssh is
-        up); an InfraError makes the caller terminate it at once."""
-        role = getattr(m, "selfterm_role", "")
-        p = m.ssh(self.deadman_script(role), check=False, capture=True)
-        out = (p.stdout + p.stderr).strip()
-        if p.returncode != 0:
-            raise InfraError(f"the dead-man's switch of {m.id} is not armed: {out[-500:] or 'exit ' + str(p.returncode)}")
-        log("dead-man's switch armed: shutdown scheduled" + (f"; {out.splitlines()[-1]}" if role and out else ""))
+        selfterm.check_deadman(m)
 
     def reap(self, regions=None, now=None):
-        """Terminate the tagged instances that are stopped or past their
-        tlx-deadline (leftovers of runs whose local process died; a stopped
-        spot instance is still billed). Runs before every launch."""
-        now = now or datetime.datetime.now(datetime.timezone.utc)
-        failed = []
-        for region in regions or REGIONS:
-            for inst in self.tagged(region, owner=self.owner):
-                if not expired(inst, now):
-                    continue
-                m = type("Leftover", (), {})()
-                m.region, m.id = region, inst["InstanceId"]
-                log(f"leftover {m.id} in {region} ({inst.get('InstanceState')}, past its dead-man's switch): terminating")
-                if not self.terminate(m):
-                    failed.append(m.id)
-        if failed:
-            raise InfraError(f"cannot terminate leftover instance(s) {', '.join(failed)}")
+        selfterm.reap(self, regions, now)
 
     def find_launched(self, m):
         if m.id or not m.token:
@@ -1002,13 +939,8 @@ class TencentProvider:
 
     def packages_script(self):
         # Ubuntu images use Tencent's internal apt mirror (mirrors.tencentyun.com).
-        # cloud-init may still be running apt at first login: wait for it.
-        return ("set -e\nexport DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1\n"
-                "cloud-init status --wait >/dev/null 2>&1 || true\n"
-                "sudo -E apt-get -o DPkg::Lock::Timeout=600 update -qq >/dev/null\n"
-                "sudo -E apt-get -o DPkg::Lock::Timeout=600 install -y -qq git gcc clang make rsync python3 curl xz-utils >/dev/null\n")
+        return ubuntu_packages_script(sudo=True)
 
     def java_script(self):
         # TLC for the bench mode: the headless JRE 21 from the same mirror.
-        return ("sudo -E apt-get -o DPkg::Lock::Timeout=600 install -y -qq --no-install-recommends openjdk-21-jre-headless >/dev/null\n"
-                "java -version 2>&1 | head -1\n")
+        return ubuntu_java_script(sudo=True)

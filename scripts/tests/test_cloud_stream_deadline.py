@@ -5,6 +5,8 @@ import unittest
 from unittest import mock
 
 from cloud import cloud_common as common
+from cloud import cloud_common as common
+from cloud import staging as cloud_staging
 import testkit
 
 
@@ -21,8 +23,8 @@ class StreamDeadline(unittest.TestCase):
         machine = mock.Mock(dead_at=500.0, env={}, access=None, id='fixture-instance')
         machine.ssh_cmd.return_value = ['ssh', 'fixture']
         machine.ssh.side_effect = [mock.Mock(), mock.Mock(returncode=0, stdout='0')]
-        with mock.patch.object(common.subprocess, 'Popen') as child, \
-             mock.patch.object(common, 'log'), mock.patch.object(common.time, 'monotonic', return_value=1000):
+        with mock.patch.object(cloud_staging.subprocess, 'Popen') as child, \
+             mock.patch.object(cloud_staging, 'log'), mock.patch.object(common.time, 'monotonic', return_value=1000):
             child.return_value.stdout = iter([])
             common.run_remote_verify(machine, ['true'], now=clock, sleep=clock.sleep)
         self.assertEqual(machine.ssh.call_args.kwargs.get('deadline'), 1200)
@@ -33,8 +35,8 @@ class StreamDeadline(unittest.TestCase):
         machine = mock.Mock(dead_at=500.0, env={}, access=None, id='fixture-instance')
         machine.ssh_cmd.return_value = ['ssh', 'fixture']
         machine.ssh.side_effect = [mock.Mock(), mock.Mock(returncode=0, stdout='0')]
-        with mock.patch.object(common.subprocess, 'Popen') as child, \
-             mock.patch.object(common.threading, 'Timer') as timer, mock.patch.object(common, 'log'):
+        with mock.patch.object(cloud_staging.subprocess, 'Popen') as child, \
+             mock.patch.object(common.threading, 'Timer') as timer, mock.patch.object(cloud_staging, 'log'):
             child.return_value.stdout = iter([])
             common.run_remote_verify(machine, ['true'], now=clock, sleep=clock.sleep)
         timer.assert_called_once()
