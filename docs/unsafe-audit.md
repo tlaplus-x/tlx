@@ -419,7 +419,7 @@ contain `unsafe`; [`.github/workflows/sanitizers.yml`](../.github/workflows/sani
 every command below nightly, on pushes to `main`, on manual dispatch, and on pull requests that
 can change Rust `unsafe` code, and fails a filtered invocation that executes no tests (so a
 renamed test cannot pass silently as `running 0 tests`). The five invocations run as separate
-parallel jobs (a 25-minute timeout each), so the workflow's wall time is the slowest invocation
+parallel jobs (a 45-minute timeout each), so the workflow's wall time is the slowest invocation
 instead of their sum. Commands (default isolation, no `MIRIFLAGS`):
 
 ```sh
@@ -489,8 +489,9 @@ Heavy loops are reduced under `cfg!(miri)` (same code paths, smaller scale) in `
 `explore::safepoint` task iterations), `explore::edges`, `fpset::bloom` and the `fpset` table tests.
 The workflow also passes `--test-threads=1`: Miri emulates one CPU, so serializing the tests costs
 no wall time and bounds the peak memory of the guest threads (the deep-tableau regression held
-several GiB with the default thread count). Each Miri job has a 25-minute timeout, with the five
-parallel jobs expected to finish in roughly six to ten minutes. `tlx-layout`'s store also keeps a tiny
+several GiB with the default thread count). Each Miri job has a 45-minute timeout, with the five
+parallel jobs expected to finish in roughly six to twenty-five minutes (the slowest, `tlx-live`,
+is load-sensitive). `tlx-layout`'s store also keeps a tiny
 radix grid under Miri (`DIR_BITS`/`ROOT_BITS` = 4, so `MAX_NODES` = 65,536 and `Store::new`
 initializes 16 inline `OnceLock`s instead of 4,096): handle packing uses `INDEX_SHIFT`, so the same
 paths run without the interpreter spending minutes initializing the production-sized table. Where reducing the scale would defeat the test, it is

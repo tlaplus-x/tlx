@@ -1008,7 +1008,7 @@ runs them nightly, on pushes to `main`, on manual dispatch, and on pull requests
   `-p tlx-runtime --lib` with skips for tests that use files, `mmap`, FFI or stack switching, and
   `--test-threads=1` for every command. Pure-safe stress tests are scaled under `cfg!(miri)` (native
   coverage unchanged), and the five invocations run as separate parallel jobs, each with a
-25-minute timeout, so the workflow's wall time is the slowest invocation rather than their sum.
+45-minute timeout, so the workflow's wall time is the slowest invocation rather than their sum.
   See [unsafe-audit.md](unsafe-audit.md) for the recorded results, the raw-handle and ordering
   targets, and the skip list; the workflow requires every filtered invocation to execute at least
   one test so a renamed symbol cannot pass as `running 0 tests`.
