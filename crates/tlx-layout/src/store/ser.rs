@@ -44,9 +44,10 @@ use tlx_value::ser::{Reader, Writer};
 use tlx_value::{FcnDom, Sym};
 
 use super::order::cmp_tlc_pin;
+use super::pages::{DIR_BITS, MAX_NODES, PAGE, PAGE_BITS};
 use super::{
-    as_bool, as_int, bool_handle, compute_soft_limit, immediate_value, int_handle, tag, Body, Node, Store, StoreError, StorePin, DIR_BITS,
-    INDEX_SHIFT, MAX_NODES, PAGE_BITS, STORE_BITS, TAG_BITS, TAG_BOOL, TAG_INT, TAG_MASK, TAG_MODEL_VALUE, TAG_NODE, TAG_STR,
+    as_bool, as_int, bool_handle, compute_soft_limit, immediate_value, int_handle, tag, Body, Node, Store, StoreError, StorePin,
+    INDEX_SHIFT, STORE_BITS, TAG_BITS, TAG_BOOL, TAG_INT, TAG_MASK, TAG_MODEL_VALUE, TAG_NODE, TAG_STR,
 };
 
 /// Binary format version of `model-store` (sparse ascending live nodes).
@@ -203,58 +204,37 @@ impl Store {
     /// checking each node's size against the remaining budget before
     /// allocating its body, and publishing through `StorePin::intern_at`.
     pub fn read_snapshot(r: &mut Reader<'_>, budget: usize) -> Result<Arc<Store>, String> {
-        let corrupt = |msg: &str| format!("corrupt value store: {msg}");
-        let de = |e: tlx_value::ser::DecodeError| format!("corrupt value store: {e}");
-        let budget_err = |b: usize| format!("the checkpoint's value store exceeds its budget of {} MiB (-maxmem): raise -maxmem", b >> 20);
-        let check_budget = |store: &Store, payload_bytes: Option<usize>| -> Result<(), String> {
-            let used = store.bytes.load(AtomicOrdering::Relaxed);
-            let node_size = payload_bytes.and_then(|p| std::mem::size_of::<OnceLock<Node>>().checked_add(p));
-            let total = node_size.and_then(|sz| used.checked_add(sz));
-            if total.is_none_or(|t| t > store.budget) {
-                return Err(budget_err(store.budget));
-            }
-            Ok(())
-        };
-
-        let version = r.uvar().map_err(de)?;
+        let version = r.uvar().map_err(snapshot_decode_err)?;
         if version != STORE_VERSION {
             return Err(format!("the checkpoint's value store is of version {version}, this tlx reads version {STORE_VERSION}"));
         }
-        let next = r.uvar().map_err(de)?;
+        let next = r.uvar().map_err(snapshot_decode_err)?;
         if next > MAX_NODES {
-            return Err(corrupt("node index watermark exceeds store capacity"));
+            return Err(snapshot_corrupt("node index watermark exceeds store capacity"));
         }
-        let live_count = r.count(2).map_err(de)?;
+        let live_count = r.count(2).map_err(snapshot_decode_err)?;
         if (live_count as u64) > next {
-            return Err(corrupt("live node count exceeds index watermark"));
+            return Err(snapshot_corrupt("live node count exceeds index watermark"));
         }
         let store = Store::new(budget);
         let tail_page = next >> PAGE_BITS;
-        let next_in_page = (next as usize) & (super::PAGE - 1);
+        let next_in_page = (next as usize) & (PAGE - 1);
         let tail_dir = (tail_page >> DIR_BITS) as usize;
-        let compact_page = |store: &Store, finished_page: u64| -> Result<(), String> {
-            let delta = store.table.write().compact_restored_page(finished_page, tail_page, next_in_page);
-            let cur = store.bytes.load(AtomicOrdering::Relaxed);
-            let updated = if delta >= 0 { cur.checked_add(delta as usize) } else { Some(cur.saturating_sub(delta.unsigned_abs())) };
-            let Some(updated) = updated.filter(|&b| b <= store.budget) else {
-                return Err(budget_err(store.budget));
-            };
-            store.bytes.store(updated, AtomicOrdering::Relaxed);
-            Ok(())
-        };
         {
             let mut pin = Some(store.pin());
             let mut prev_idx: Option<u64> = None;
             let mut cur_page: Option<u64> = None;
 
             for _ in 0..live_count {
-                let delta = r.uvar().map_err(de)?;
+                let delta = r.uvar().map_err(snapshot_decode_err)?;
                 let idx = match prev_idx {
                     None => delta,
-                    Some(prev) => prev.checked_add(1).and_then(|p| p.checked_add(delta)).ok_or_else(|| corrupt("node index overflow"))?,
+                    Some(prev) => {
+                        prev.checked_add(1).and_then(|p| p.checked_add(delta)).ok_or_else(|| snapshot_corrupt("node index overflow"))?
+                    }
                 };
                 if idx >= next {
-                    return Err(corrupt(&format!("node index {idx} exceeds stored watermark {next}")));
+                    return Err(snapshot_corrupt(&format!("node index {idx} exceeds stored watermark {next}")));
                 }
                 prev_idx = Some(idx);
 
@@ -262,139 +242,176 @@ impl Store {
                 if let Some(prev_page) = cur_page {
                     if prev_page != page_idx {
                         drop(pin.take());
-                        compact_page(&store, prev_page)?;
+                        compact_restored_page_budget(&store, prev_page, tail_page, next_in_page)?;
                         pin = Some(store.pin());
                     }
                 }
                 cur_page = Some(page_idx);
                 let pin_ref = pin.as_ref().expect("store pin");
 
-                let kind = r.u8().map_err(de)?;
-                let body = match kind {
-                    B_INT => {
-                        check_budget(&store, Some(0))?;
-                        let v = r.ivar().map_err(de)?;
-                        if int_handle(v).is_some() {
-                            return Err(corrupt(&format!("node {idx}: immediate integer {v} stored as Body::Int")));
-                        }
-                        Body::Int(v)
-                    }
-                    B_SET => {
-                        let len = r.count(1).map_err(de)?;
-                        check_budget(&store, len.checked_mul(8))?;
-                        let mut es = Vec::with_capacity(len);
-                        for _ in 0..len {
-                            es.push(read_child(r, pin_ref, idx)?);
-                        }
-                        for w in es.windows(2) {
-                            if cmp_tlc_pin(pin_ref, w[0], w[1]) != Ok(Ordering::Less) {
-                                return Err(corrupt(&format!("node {idx}: set elements not in strict canonical order")));
-                            }
-                        }
-                        Body::Set(es.into())
-                    }
-                    B_INTERVAL => {
-                        check_budget(&store, Some(0))?;
-                        let lo = r.ivar().map_err(de)?;
-                        let hi = r.ivar().map_err(de)?;
-                        if lo <= hi {
-                            let len = hi as i128 - lo as i128 + 1;
-                            if len > i32::MAX as i128 {
-                                return Err(corrupt(&format!("node {idx}: interval length exceeds 32-bit limit")));
-                            }
-                        }
-                        Body::Interval(lo, hi)
-                    }
-                    B_TUPLE => {
-                        let len = r.count(1).map_err(de)?;
-                        check_budget(&store, len.checked_mul(8))?;
-                        let mut es = Vec::with_capacity(len);
-                        for _ in 0..len {
-                            es.push(read_child(r, pin_ref, idx)?);
-                        }
-                        Body::Tuple(es.into())
-                    }
-                    B_RECORD => {
-                        let len = r.count(2).map_err(de)?;
-                        if len == 0 {
-                            return Err(corrupt(&format!("node {idx}: empty record")));
-                        }
-                        check_budget(&store, len.checked_mul(std::mem::size_of::<(Sym, u64)>()))?;
-                        let mut fs: Vec<(Sym, u64)> = Vec::with_capacity(len);
-                        for _ in 0..len {
-                            let raw_id = r.uvar().map_err(de)?;
-                            let id = u32::try_from(raw_id).map_err(|_| corrupt(&format!("node {idx}: symbol id {raw_id} out of range")))?;
-                            let k = Sym::try_from_id(id).ok_or_else(|| corrupt(&format!("node {idx}: unpublished symbol id {id}")))?;
-                            if fs.last().is_some_and(|(prev, _)| *prev >= k) {
-                                return Err(corrupt(&format!("node {idx}: record fields not in strict symbol order")));
-                            }
-                            let v = read_child(r, pin_ref, idx)?;
-                            fs.push((k, v));
-                        }
-                        Body::Record(fs.into())
-                    }
-                    B_FCN_ENUM | B_FCN_INTERVAL => {
-                        let dom = if kind == B_FCN_INTERVAL { FcnDom::Interval } else { FcnDom::Enumerated };
-                        let len = r.count(2).map_err(de)?;
-                        check_budget(&store, len.checked_mul(16))?;
-                        let mut kv = Vec::with_capacity(len * 2);
-                        for _ in 0..len * 2 {
-                            kv.push(read_child(r, pin_ref, idx)?);
-                        }
-                        let keys = &kv[..len];
-                        if dom == FcnDom::Interval {
-                            if let Some(&first) = keys.first() {
-                                let lo = int_of(pin_ref, first)
-                                    .ok_or_else(|| corrupt(&format!("node {idx}: interval function key is not an integer")))?;
-                                for (k, &kh) in keys.iter().enumerate() {
-                                    let want = lo.checked_add(k as i64);
-                                    if want.is_none() || int_of(pin_ref, kh) != want {
-                                        return Err(corrupt(&format!("node {idx}: interval function keys are not contiguous integers")));
-                                    }
-                                }
-                            }
-                        } else {
-                            for w in keys.windows(2) {
-                                if cmp_tlc_pin(pin_ref, w[0], w[1]) != Ok(Ordering::Less) {
-                                    return Err(corrupt(&format!("node {idx}: function keys not in strict canonical order")));
-                                }
-                            }
-                            if keys.first().is_some_and(|k| tag(*k) == TAG_STR) && !keys.iter().all(|k| tag(*k) == TAG_STR) {
-                                return Err(corrupt(&format!("node {idx}: mixed string and non-string function keys")));
-                            }
-                        }
-                        Body::Fcn(kv.into(), dom)
-                    }
-                    _ => return Err(corrupt(&format!("node {idx}: unknown body tag {kind}"))),
-                };
+                let kind = r.u8().map_err(snapshot_decode_err)?;
+                let body = read_snapshot_body(r, &store, pin_ref, idx, kind)?;
 
                 let handle = match pin_ref.intern_at(idx, body) {
                     Ok(h) => h,
-                    Err(StoreError::Full) => return Err(budget_err(store.budget)),
-                    Err(StoreError::InvalidHandle(h)) => return Err(corrupt(&format!("node {idx}: invalid child handle {h:#x}"))),
-                    Err(StoreError::NotFinite(e)) => return Err(corrupt(&format!("node {idx}: {e}"))),
+                    Err(StoreError::Full) => return Err(snapshot_budget_err(store.budget)),
+                    Err(StoreError::InvalidHandle(h)) => return Err(snapshot_corrupt(&format!("node {idx}: invalid child handle {h:#x}"))),
+                    Err(StoreError::NotFinite(e)) => return Err(snapshot_corrupt(&format!("node {idx}: {e}"))),
                 };
                 if handle != store.handle_of(idx) {
-                    return Err(corrupt(&format!("node {idx}: duplicate node body")));
+                    return Err(snapshot_corrupt(&format!("node {idx}: duplicate node body")));
                 }
             }
             drop(pin);
             if let Some(last_page) = cur_page {
-                compact_page(&store, last_page)?;
+                compact_restored_page_budget(&store, last_page, tail_page, next_in_page)?;
             }
         }
 
         let dir_bytes = store.table.write().finalize_restored_dirs(tail_dir);
         let cur = store.bytes.load(AtomicOrdering::Relaxed);
         let Some(live_bytes) = cur.checked_add(dir_bytes).filter(|&b| b <= store.budget) else {
-            return Err(budget_err(store.budget));
+            return Err(snapshot_budget_err(store.budget));
         };
         store.bytes.store(live_bytes, AtomicOrdering::Relaxed);
         store.next.store(next, AtomicOrdering::Release);
         store.soft_limit.store(compute_soft_limit(live_bytes, store.budget), AtomicOrdering::Relaxed);
 
-        r.finish().map_err(de)?;
+        r.finish().map_err(snapshot_decode_err)?;
         Ok(store)
+    }
+}
+
+fn snapshot_corrupt(msg: &str) -> String {
+    format!("corrupt value store: {msg}")
+}
+
+fn snapshot_decode_err(e: tlx_value::ser::DecodeError) -> String {
+    format!("corrupt value store: {e}")
+}
+
+fn snapshot_budget_err(budget: usize) -> String {
+    format!("the checkpoint's value store exceeds its budget of {} MiB (-maxmem): raise -maxmem", budget >> 20)
+}
+
+fn check_snapshot_budget(store: &Store, payload_bytes: Option<usize>) -> Result<(), String> {
+    let used = store.bytes.load(AtomicOrdering::Relaxed);
+    let node_size = payload_bytes.and_then(|p| std::mem::size_of::<OnceLock<Node>>().checked_add(p));
+    let total = node_size.and_then(|sz| used.checked_add(sz));
+    if total.is_none_or(|t| t > store.budget) {
+        return Err(snapshot_budget_err(store.budget));
+    }
+    Ok(())
+}
+
+fn compact_restored_page_budget(store: &Store, finished_page: u64, tail_page: u64, next_in_page: usize) -> Result<(), String> {
+    let delta = store.table.write().compact_restored_page(finished_page, tail_page, next_in_page);
+    let cur = store.bytes.load(AtomicOrdering::Relaxed);
+    let updated = if delta >= 0 { cur.checked_add(delta as usize) } else { Some(cur.saturating_sub(delta.unsigned_abs())) };
+    let Some(updated) = updated.filter(|&b| b <= store.budget) else {
+        return Err(snapshot_budget_err(store.budget));
+    };
+    store.bytes.store(updated, AtomicOrdering::Relaxed);
+    Ok(())
+}
+
+fn read_snapshot_body(r: &mut Reader<'_>, store: &Store, pin: &StorePin<'_>, idx: u64, kind: u8) -> Result<Body, String> {
+    match kind {
+        B_INT => {
+            check_snapshot_budget(store, Some(0))?;
+            let v = r.ivar().map_err(snapshot_decode_err)?;
+            if int_handle(v).is_some() {
+                return Err(snapshot_corrupt(&format!("node {idx}: immediate integer {v} stored as Body::Int")));
+            }
+            Ok(Body::Int(v))
+        }
+        B_SET => {
+            let len = r.count(1).map_err(snapshot_decode_err)?;
+            check_snapshot_budget(store, len.checked_mul(8))?;
+            let mut es = Vec::with_capacity(len);
+            for _ in 0..len {
+                es.push(read_child(r, pin, idx)?);
+            }
+            for w in es.windows(2) {
+                if cmp_tlc_pin(pin, w[0], w[1]) != Ok(Ordering::Less) {
+                    return Err(snapshot_corrupt(&format!("node {idx}: set elements not in strict canonical order")));
+                }
+            }
+            Ok(Body::Set(es.into()))
+        }
+        B_INTERVAL => {
+            check_snapshot_budget(store, Some(0))?;
+            let lo = r.ivar().map_err(snapshot_decode_err)?;
+            let hi = r.ivar().map_err(snapshot_decode_err)?;
+            if lo <= hi {
+                let len = hi as i128 - lo as i128 + 1;
+                if len > i32::MAX as i128 {
+                    return Err(snapshot_corrupt(&format!("node {idx}: interval length exceeds 32-bit limit")));
+                }
+            }
+            Ok(Body::Interval(lo, hi))
+        }
+        B_TUPLE => {
+            let len = r.count(1).map_err(snapshot_decode_err)?;
+            check_snapshot_budget(store, len.checked_mul(8))?;
+            let mut es = Vec::with_capacity(len);
+            for _ in 0..len {
+                es.push(read_child(r, pin, idx)?);
+            }
+            Ok(Body::Tuple(es.into()))
+        }
+        B_RECORD => {
+            let len = r.count(2).map_err(snapshot_decode_err)?;
+            if len == 0 {
+                return Err(snapshot_corrupt(&format!("node {idx}: empty record")));
+            }
+            check_snapshot_budget(store, len.checked_mul(std::mem::size_of::<(Sym, u64)>()))?;
+            let mut fs: Vec<(Sym, u64)> = Vec::with_capacity(len);
+            for _ in 0..len {
+                let raw_id = r.uvar().map_err(snapshot_decode_err)?;
+                let id = u32::try_from(raw_id).map_err(|_| snapshot_corrupt(&format!("node {idx}: symbol id {raw_id} out of range")))?;
+                let k = Sym::try_from_id(id).ok_or_else(|| snapshot_corrupt(&format!("node {idx}: unpublished symbol id {id}")))?;
+                if fs.last().is_some_and(|(prev, _)| *prev >= k) {
+                    return Err(snapshot_corrupt(&format!("node {idx}: record fields not in strict symbol order")));
+                }
+                let v = read_child(r, pin, idx)?;
+                fs.push((k, v));
+            }
+            Ok(Body::Record(fs.into()))
+        }
+        B_FCN_ENUM | B_FCN_INTERVAL => {
+            let dom = if kind == B_FCN_INTERVAL { FcnDom::Interval } else { FcnDom::Enumerated };
+            let len = r.count(2).map_err(snapshot_decode_err)?;
+            check_snapshot_budget(store, len.checked_mul(16))?;
+            let mut kv = Vec::with_capacity(len * 2);
+            for _ in 0..len * 2 {
+                kv.push(read_child(r, pin, idx)?);
+            }
+            let keys = &kv[..len];
+            if dom == FcnDom::Interval {
+                if let Some(&first) = keys.first() {
+                    let lo = int_of(pin, first)
+                        .ok_or_else(|| snapshot_corrupt(&format!("node {idx}: interval function key is not an integer")))?;
+                    for (k, &kh) in keys.iter().enumerate() {
+                        let want = lo.checked_add(k as i64);
+                        if want.is_none() || int_of(pin, kh) != want {
+                            return Err(snapshot_corrupt(&format!("node {idx}: interval function keys are not contiguous integers")));
+                        }
+                    }
+                }
+            } else {
+                for w in keys.windows(2) {
+                    if cmp_tlc_pin(pin, w[0], w[1]) != Ok(Ordering::Less) {
+                        return Err(snapshot_corrupt(&format!("node {idx}: function keys not in strict canonical order")));
+                    }
+                }
+                if keys.first().is_some_and(|k| tag(*k) == TAG_STR) && !keys.iter().all(|k| tag(*k) == TAG_STR) {
+                    return Err(snapshot_corrupt(&format!("node {idx}: mixed string and non-string function keys")));
+                }
+            }
+            Ok(Body::Fcn(kv.into(), dom))
+        }
+        _ => Err(snapshot_corrupt(&format!("node {idx}: unknown body tag {kind}"))),
     }
 }
 
