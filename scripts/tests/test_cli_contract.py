@@ -9,7 +9,6 @@ that is never read (or a tool whose handler runs) fails here.
 """
 
 import json
-import os
 import subprocess
 import sys
 import tempfile

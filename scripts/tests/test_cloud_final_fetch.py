@@ -7,8 +7,7 @@ from unittest import mock
 from cloud import remote
 from cloud.session import Session
 from cloud import session as session_module
-from cloud.cloud_common import Offer
-from cloud.cloud_common import InfraError, Interrupted
+from cloud.config import InfraError, Interrupted, Offer
 
 
 class FinalFetch(unittest.TestCase):

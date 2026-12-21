@@ -13,7 +13,8 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import cloud_verify as cv
 import testkit
-from cloud.cloud_common import CloudStop, Offer
+from cloud import admission as cloud_admission
+from cloud.config import CloudStop, Offer
 
 
 class QuotaWait(unittest.TestCase):
@@ -27,7 +28,7 @@ class QuotaWait(unittest.TestCase):
             ledger = cv.LaunchLedger(directory + '/ledger.json')
             args = cv.parse_args(['--provider', 'tencent', '--wait-quota', '10'])
             with patch.object(cv, 'log'):
-                cv.wait_for_quota(provider, offer, 'x86_64', args.wait_quota, ledger, 'worker',
+                cloud_admission.wait_for_quota(provider, offer, 'x86_64', args.wait_quota, ledger, 'worker',
                                   monotonic=clock, sleep=clock.sleep)
             self.assertEqual(ledger.recent_launches('worker'), 0)
             with ledger.locked() as rows:
@@ -50,7 +51,7 @@ class QuotaWait(unittest.TestCase):
             clock = testkit.FakeClock()
             with tempfile.TemporaryDirectory() as directory, \
                  patch.object(cv, 'log'), self.assertRaises(CloudStop) as raised:
-                cv.wait_for_quota(provider, offer, 'x86_64', minutes,
+                cloud_admission.wait_for_quota(provider, offer, 'x86_64', minutes,
                                   cv.LaunchLedger(directory + '/ledger.json'), 'worker',
                                   monotonic=clock, sleep=clock.sleep)
             self.assertEqual(raised.exception.code, error.code)
@@ -65,8 +66,8 @@ class QuotaWait(unittest.TestCase):
         args = cv.parse_args(['--provider', 'tencent', '--wait-quota', '10'])
         with tempfile.TemporaryDirectory() as directory:
             ledger = cv.LaunchLedger(directory + '/ledger.json')
-            with patch.object(cv, 'wait_for_quota') as waiting:
-                cv.launch_with_quota_wait(provider, machine, [], False, args, ledger, 'worker', set())
+            with patch.object(cloud_admission, 'wait_for_quota') as waiting:
+                cloud_admission.launch_with_quota_wait(provider, machine, [], False, args, ledger, 'worker', set())
             waiting.assert_called_once()
             self.assertEqual(provider.launch.call_count, 2)
             self.assertEqual(ledger.recent_launches('worker'), 1)

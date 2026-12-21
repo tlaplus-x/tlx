@@ -1,7 +1,7 @@
 """State spec and action contracts, independent of generation and execution."""
 import copy
 from dataclasses import dataclass, field
-from modelcheck.fuzz_expr import Node
+from modelcheck.fuzz_expr.node import Node
 
 
 @dataclass

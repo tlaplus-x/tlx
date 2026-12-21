@@ -21,7 +21,7 @@ machine, so the reconcile a launch runs is add-only as well
 (cloud/sgpolicy.py). Only an idle-account coordinator prune may remove
 attributed rules.
 """
-import datetime, re, sys, time, urllib.request, uuid
+import datetime, re, time, urllib.request, uuid
 
 from cloud.config import AccountError, CloudStop, current_owner, stop_code, warning, InfraError, KEY_FILE, Offer, SkipOffer, cloud_identity, deadman_user_data, log
 from cloud import sgpolicy, deadline
@@ -41,20 +41,6 @@ DISK_GB = 40
 # (instance_state, cloud/allowlist.py). Pending and running are up or coming up.
 GONE_STATES = ("terminated", "shutting-down")
 STOPPED_STATES = ("stopped", "stopping")
-
-
-def revoke_permissions(rules):
-    """The `IpPermissions` that revoke `rules`: AWS names an ingress rule by
-    its protocol, its port range and its address, so the stale rules of one
-    port range become one permission. The description is not part of a rule's
-    identity and is left out."""
-    grouped = {}
-    for r in rules:
-        protocol, from_port, to_port, cidr = r.ref
-        grouped.setdefault((protocol, from_port, to_port), []).append(cidr)
-    return [{"IpProtocol": protocol, **({} if from_port is None else {"FromPort": from_port, "ToPort": to_port}),
-             "IpRanges": [{"CidrIp": c} for c in sorted(cidrs)]}
-            for (protocol, from_port, to_port), cidrs in grouped.items()]
 
 
 class AwsProvider:

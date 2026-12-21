@@ -5,8 +5,8 @@ The group (`tlx-verify-ssh`) is shared by every owner on this machine, so the
 decision of what a launch may change is made in one place and used by all three
 providers (scripts/cloud_{tencent,aliyun,aws}.py). The provider-level cases -
 the incident itself, on each provider's own API calls - are in
-test_cloud_verify.py (SharedSecurityGroup); this module locks the policy, the
-rule description that carries ownership, and the repair path's control.
+test_cloud_verify.py (SharedSecurityGroup); this module locks the policy and
+the rule description that carries ownership.
 
 usage: python3 scripts/tests/test_cloud_sgpolicy.py [-v]
 """
@@ -16,9 +16,8 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from cloud import cloud_common
+from cloud.config import InfraError
 import testkit
-from cloud import allowlist as cloud_allowlist
 from cloud import sgpolicy
 
 OLD, NEW, THIRD = "1.202.18.10", "61.149.241.75", "150.158.149.193"
@@ -37,21 +36,12 @@ class Description(testkit.GuardedTestCase):
     def test_a_rule_names_the_owner_that_wrote_it(self):
         self.assertEqual(sgpolicy.describe("owner-a"), "cloud_verify:owner-a")
         self.assertTrue(sgpolicy.names_owner(sgpolicy.describe("owner-a")))
-        self.assertTrue(sgpolicy.is_ours(sgpolicy.describe("owner-a"), "owner-a"))
-        self.assertFalse(sgpolicy.is_ours(sgpolicy.describe("owner-a"), "owner-b"))
 
     def test_the_marker_alone_names_nobody(self):
         # What every rule written before owner tags existed carries: it is not
         # ours (any owner that ran that code could have written it).
         self.assertEqual(sgpolicy.describe(""), "cloud_verify")
         self.assertFalse(sgpolicy.names_owner("cloud_verify"))
-        self.assertFalse(sgpolicy.is_ours("cloud_verify", "owner-a"))
-        self.assertFalse(sgpolicy.is_ours("", "owner-a"))
-        self.assertFalse(sgpolicy.is_ours("something else entirely", "owner-a"))
-
-    def test_a_run_without_an_owner_owns_nothing(self):
-        self.assertFalse(sgpolicy.is_ours("cloud_verify", None))
-        self.assertFalse(sgpolicy.is_ours("cloud_verify:", None))
 
     def test_a_long_owner_stays_within_the_providers_limit(self):
         owner = "kylezh/" + "very-long-branch-name-" * 5
@@ -133,10 +123,10 @@ class ThePlan(testkit.GuardedTestCase):
         # Every rule this tool writes is a single address, so the guard is the
         # last line of defence: a want that would open the group is refused
         # rather than written.
-        with self.assertRaises(cloud_common.InfraError) as ctx:
+        with self.assertRaises(InfraError) as ctx:
             sgpolicy.plan([], {("22", "0.0.0.0/0")}, "owner-a")
         self.assertIn("0.0.0.0/0", str(ctx.exception))
-        with self.assertRaises(cloud_common.InfraError):
+        with self.assertRaises(InfraError):
             sgpolicy.plan([], {("22", "::/0")}, "owner-a")
 
     def test_a_world_open_rule_that_is_already_there_is_kept_and_reported(self):
@@ -157,60 +147,6 @@ class ThePlan(testkit.GuardedTestCase):
         self.assertEqual(sgpolicy.ssh_rules([22, 443], [NEW]),
                          {("22", f"{NEW}/32"), ("443", f"{NEW}/32")})
         self.assertEqual(sgpolicy.ssh_rules([22], [NEW], fmt=lambda p: f"{p}/{p}"), {("22/22", f"{NEW}/32")})
-
-
-class TheRepairPath(testkit.GuardedTestCase):
-    """The other half of the ssh story (cloud/allowlist.py): a rule that the
-    launch reconcile left behind is added back by the transports, add only -
-    and a dead instance is still reported as dead, not repaired."""
-
-    class Provider:
-        name, ssh_user, ssh_ports = "tencent", "ubuntu", [22, 443, 2222]
-
-        def __init__(self, state):
-            self.state, self.writes = state, []
-
-        def instance_state(self, m):
-            return self.state
-
-        def public_ips(self, proxy):
-            return [NEW]
-
-        def allow_ssh(self, m, ips):
-            self.writes.append(list(ips))
-            return f"security group sg-1: ssh allowed from {', '.join(ips)} (3 new rule(s))"
-
-        def allow_hint(self, m, ips):
-            return "tccli vpc CreateSecurityGroupPolicies --SecurityGroupId sg-1"
-
-    def setUp(self):
-        quiet = mock.patch.object(cloud_allowlist, "log")
-        quiet.start()
-        self.addCleanup(quiet.stop)
-        quiet = mock.patch.object(cloud_allowlist, "warning")
-        quiet.start()
-        self.addCleanup(quiet.stop)
-
-    def access(self, state):
-        provider = self.Provider(state)
-        m = mock.Mock(id="ins-1", proxy=None, region="ap-shanghai")
-        return provider, cloud_allowlist.SshAccess(provider, m, [OLD], sleep=lambda secs: None)
-
-    def test_a_running_instance_gets_the_current_address_added(self):
-        provider, access = self.access("running")
-        self.assertTrue(access.repair("ssh: connect to host x port 22: Operation timed out"))
-        self.assertEqual(provider.writes, [[NEW]])
-
-    def test_a_dead_instance_is_reported_as_dead_and_not_repaired(self):
-        for state in ("gone", "stopped"):
-            with self.subTest(state=state):
-                provider, access = self.access(state)
-                self.assertFalse(access.repair("ssh: connect to host x port 22: Operation timed out"))
-                self.assertEqual(provider.writes, [])
-
-
-if __name__ == "__main__":
-    unittest.main()
 
 
 class SharedReconcileHelpers(testkit.GuardedTestCase):
@@ -235,7 +171,7 @@ class SharedReconcileHelpers(testkit.GuardedTestCase):
     def test_reconcile_refuses_when_additions_cross_the_provider_limit(self):
         added = []
         holes = [rule(cidr=f"10.0.0.{i}/32", description="cloud_verify:other") for i in range(3)]
-        with self.assertRaises(cloud_common.InfraError) as raised:
+        with self.assertRaises(InfraError) as raised:
             sgpolicy.reconcile_ssh_ingress(
                 holes, self.want(), "owner-a", limit=5,
                 add=lambda missing, owner: added.append(missing),
@@ -260,7 +196,7 @@ class SharedReconcileHelpers(testkit.GuardedTestCase):
         self.assertTrue(any("0.0.0.0/0" in w for w in warns))
         added.clear()
         warns.clear()
-        with self.assertRaises(cloud_common.InfraError):
+        with self.assertRaises(InfraError):
             sgpolicy.reconcile_ssh_ingress([], {("22", "0.0.0.0/0")}, "owner-a", limit=100,
                                            add=lambda missing, owner: added.append(missing),
                                            log=lambda m: None, warning=warns.append)
@@ -285,12 +221,12 @@ class SharedReconcileHelpers(testkit.GuardedTestCase):
         self.assertTrue(any("0.0.0.0/0" in w for w in warns))
         # Capacity refusal happens before the provider write.
         added.clear()
-        with self.assertRaises(cloud_common.InfraError):
+        with self.assertRaises(InfraError):
             sgpolicy.allow_ssh_ingress(
                 existing, self.want(), "owner-a", limit=1, add=lambda m, o: added.append(m),
                 log=lambda m: None, warning=lambda m: None)
         self.assertEqual(added, [])
-        with self.assertRaises(cloud_common.InfraError):
+        with self.assertRaises(InfraError):
             sgpolicy.allow_ssh_ingress([], {("22", "0.0.0.0/0")}, "owner-a",
                                        add=lambda m, o: added.append(m),
                                        log=lambda m: None, warning=lambda m: None)
@@ -298,3 +234,7 @@ class SharedReconcileHelpers(testkit.GuardedTestCase):
 
     def want(self, ips=(NEW,)):
         return sgpolicy.ssh_rules([22, 443, 2222], ips)
+
+
+if __name__ == "__main__":
+    unittest.main()

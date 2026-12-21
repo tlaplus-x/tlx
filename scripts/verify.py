@@ -99,38 +99,14 @@ default; docs/testing.md §3); -v streams the suites' output.
 """
 import tempdirs
 
-import argparse, ast, json, os, re, shutil, subprocess, sys, tempfile, time
+import argparse, json, os, re, shutil, subprocess, sys, time
 from pathlib import Path
 
+from check_imports import module_imports
 from oracle import REFRESH_ORACLES_HINT
 from tlc import compile_fallback
-from tlxlib import ROOT, DEFAULT_JOBS, git, fmt_secs, tlx_env, run_proc, expected_match, TEST_LINE, read_case_report, profile_dir
-
-
-def module_imports(path, package=""):
-    """Names a harness module imports that could be a sibling scripts/ module.
-
-    A level-0 `import X` / `from X import ...` names a top-level module; a
-    relative import inside a package names its own siblings. Nested imports
-    count too (oracle imports tlxlib.load_oracle inside a function), because
-    the overlay must bring a dependency the older checkout may not have at
-    all."""
-    names = set()
-    for node in ast.walk(ast.parse(path.read_text(errors="replace"))):
-        if isinstance(node, ast.Import):
-            names.update(alias.name for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-            names.add(node.module)
-            names.update(f"{node.module}.{alias.name}" for alias in node.names)
-        elif isinstance(node, ast.ImportFrom) and node.level:
-            parts = package.split(".") if package else []
-            base = parts[:len(parts) - (node.level - 1)]
-            if node.module:
-                base = base + [node.module]
-            if base:
-                names.add(".".join(base))
-            names.update(".".join(base + [alias.name]) if base else alias.name for alias in node.names)
-    return names
+from tlxlib import (ROOT, DEFAULT_JOBS, build_worktree_binary, git, fmt_secs, tlx_env, run_proc,
+                    expected_match, TEST_LINE, read_case_report)
 
 
 def module_package(scripts_dir, path):
@@ -489,38 +465,10 @@ def classify(r, expected):
 def baseline_binary(rev, profile, jobs, *, root=ROOT):
     """Build REV in a temporary detached worktree; cache its binary by commit/profile."""
     root = os.path.abspath(root)
-    def base_git(*args):
-        return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
-    sha = base_git("rev-parse", "--verify", rev + "^{commit}")
-    # Profiles are Cargo names, not arbitrary paths into the cache.
-    if not re.fullmatch(r"[A-Za-z0-9_-]+", profile):
-        raise ValueError(f"invalid Cargo profile: {profile!r}")
-    cache = os.path.join(root, "target", "verify-baseline", sha, profile)
-    binary = os.path.join(cache, "tlx")
-    if os.path.isfile(binary):
-        return binary
-    os.makedirs(cache, exist_ok=True)
-    with tempdirs.TemporaryDirectory(prefix="tlx-baseline-") as directory:
-        worktree = os.path.join(directory, "tlx")
-        base_git("worktree", "add", "--detach", worktree, sha)
-        try:
-            # A fresh build directory cannot reuse stale extracted-source mtimes.
-            env = tlx_env(strip_tlx=True)
-            env = {k: v for k, v in env.items() if not k.startswith("GIT_")}
-            env["CARGO_TARGET_DIR"] = os.path.join(directory, "target")
-            subprocess.run(["cargo", "build", "--profile", profile, "-j", str(jobs)], cwd=worktree, env=env, check=True)
-            source = os.path.join(env["CARGO_TARGET_DIR"], profile_dir(profile), "tlx")
-            # Atomic publication: interruption never leaves a partial cache entry.
-            with tempfile.NamedTemporaryFile(dir=cache, delete=False) as output:
-                pending = output.name
-            try:
-                shutil.copy2(source, pending)
-                os.replace(pending, binary)
-            finally:
-                if os.path.exists(pending):
-                    os.unlink(pending)
-        finally:
-            base_git("worktree", "remove", "--force", worktree)
+    _, binary = build_worktree_binary(
+        rev, profile, jobs,
+        lambda sha: os.path.join(root, "target", "verify-baseline", sha, profile),
+        root=root)
     return binary
 
 

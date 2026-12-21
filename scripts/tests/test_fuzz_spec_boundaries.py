@@ -3,10 +3,10 @@ import hashlib
 import contextlib
 import io
 import json
-import os
 from pathlib import Path
 import sys
 import subprocess
+import random
 import tempfile
 import time
 import unittest
@@ -14,9 +14,14 @@ import ast
 from unittest.mock import patch
 
 import fuzz_spec as fs
-from modelcheck.fuzz_spec import runner as state_runner
-from modelcheck.fuzz_spec import artifacts, minimization
+from modelcheck.fuzz_spec import (artifacts, constants as fs_constants,
+                                  generation as fs_generation, judgment as fs_judgment,
+                                  minimization as fs_minimization, render as fs_render,
+                                  replay as fs_replay, runner as fs_runner,
+                                  runner as state_runner)
+from modelcheck.results import must
 from modelcheck import results
+from tlxlib import finish_cases
 import spectest
 
 
@@ -66,8 +71,8 @@ class SeededReceipts(unittest.TestCase):
         }
         for seed, want in expected.items():
             with self.subTest(seed=seed):
-                specs = [fs.SpecGen(seed, i).spec() for i in range(48)]
-                self.assertEqual(digest([(fs.render(s), fs.render_lib(s), fs.features(s)) for s in specs]), want)
+                specs = [fs_generation.SpecGen(seed, i).spec() for i in range(48)]
+                self.assertEqual(digest([(fs_render.render(s), fs_render.render_lib(s), fs_render.features(s)) for s in specs]), want)
 
     def test_minimization_candidate_bytes_and_order(self):
         expected = (
@@ -77,22 +82,22 @@ class SeededReceipts(unittest.TestCase):
         )
         for seed, index, count, want in expected:
             with self.subTest(seed=seed, index=index):
-                s = fs.SpecGen(seed, index).spec()
-                candidates = fs.structural_candidates(s) + fs.expression_candidates(s, fs.random.Random(0), per_slot=2)
+                s = fs_generation.SpecGen(seed, index).spec()
+                candidates = fs_minimization.structural_candidates(s) + fs_minimization.expression_candidates(s, random.Random(0), per_slot=2)
                 self.assertEqual(len(candidates), count)
-                self.assertEqual(digest([fs.render(c) for c in candidates]), want)
+                self.assertEqual(digest([fs_render.render(c) for c in candidates]), want)
 
     def test_minimum_bytes(self):
-        class Accept(fs.Shrinker):
+        class Accept(fs_minimization.Shrinker):
             def reproduces(self, candidate):
                 self.tries += 1
                 return True
 
-        shrinker = Accept(None, {"mode": "interp", "diffs": ["distinct"]}, fs.SpecGen(21, 10).spec(),
-                          "/nonexistent", fs.time.time() + 60)
+        shrinker = Accept(None, {"mode": "interp", "diffs": ["distinct"]}, fs_generation.SpecGen(21, 10).spec(),
+                          "/nonexistent", time.time() + 60)
         small = shrinker.run()
-        self.assertEqual((shrinker.tries, fs.spec_size(small)), (8, 709))
-        self.assertEqual(digest(fs.render(small)), "f23adc60fd33d762a70d8661e870f8daa9cca721d3aa379cafbfcfa5e5c2170d")
+        self.assertEqual((shrinker.tries, fs_minimization.spec_size(small)), (8, 709))
+        self.assertEqual(digest(fs_render.render(small)), "f23adc60fd33d762a70d8661e870f8daa9cca721d3aa379cafbfcfa5e5c2170d")
 
 
 class ExecutionFixtures(unittest.TestCase):
@@ -112,11 +117,11 @@ class ExecutionFixtures(unittest.TestCase):
         return [json.loads(line) for line in (self.work / "calls.jsonl").read_text().splitlines()]
 
     def test_all_modes_full_command_and_environment(self):
-        for mode in fs.MODES:
+        for mode in fs_constants.MODES:
             with self.subTest(mode=mode):
                 got = state_runner.run_tlx(self.binary, str(self.work), "S", mode, 60, distinct=9)  # success path: catches a hang, not a slow machine
                 self.assertEqual(got["result"], "success")
-                flags, env, workers = fs.mode_variant("S", mode)
+                flags, env, workers = fs_runner.mode_variant("S", mode)
                 if mode != "default":
                     flags = ["-tlc", *([] if "-compile" in flags else ["-interp"]), *flags]
                 want = [self.binary, "check", "S.tla", "-config", "S.cfg", "-tool", "-workers", str(workers), *flags]
@@ -140,21 +145,21 @@ class ExecutionFixtures(unittest.TestCase):
                     self.assertEqual(row["env"][key], value)
 
     def test_silent_partial_crashed_and_paranoid_children_fail(self):
-        want = fs.must(SUCCESS, 0)
+        want = must(SUCCESS, 0)
         for output, code, kind in (("", 0, "crash"), ("partial", 0, "crash"),
                                    ("tlx: internal panic", 101, "crash"),
                                    ("Error: TLX_PARANOID mismatch", 101, "paranoid")):
             with self.subTest(kind=kind, output=output):
                 self.settings(out=output, exit=code)
                 got = state_runner.run_tlx(self.binary, str(self.work), "S", "compile", 60)  # success path: catches a hang
-                self.assertEqual(fs.judge(str(self.work), "S", want, got, 1, {})[0], [kind])
+                self.assertEqual(fs_judgment.judge(str(self.work), "S", want, got, 1, {})[0], [kind])
                 self.assertEqual(self.calls()[-1]["exit"], code)
 
     def test_real_subprocess_deadline_is_visible(self):
         self.settings(out=SUCCESS, sleep=10)
         got = state_runner.run_tlx(self.binary, str(self.work), "S", "interp", 0.1)
         self.assertEqual(got["result"], "timeout")
-        self.assertEqual(fs.judge("", "S", fs.must(SUCCESS, 0), got, 1, {})[0], ["timeout"])
+        self.assertEqual(fs_judgment.judge("", "S", must(SUCCESS, 0), got, 1, {})[0], ["timeout"])
         # The 0.1 s deadline above is the assertion; this bound only catches a
         # child that hung instead of timing out, so it tolerates a loaded box.
         self.assertLess(got["wall"], 30)
@@ -172,7 +177,7 @@ class ExecutionFixtures(unittest.TestCase):
             got = state_runner.run_tlx(self.binary, str(self.work), "S", "recover", 60, distinct=9)  # success path: catches a hang
         self.assertEqual((got["result"], got["recovered"]), ("success", True))
         first, resumed = self.calls()[-2:]
-        self.assertEqual(first["exit"], fs.ABORT_EXIT)
+        self.assertEqual(first["exit"], fs_constants.ABORT_EXIT)
         self.assertEqual(first["argv"][-2], "-metadir")
         self.assertEqual(resumed["argv"], [*first["argv"][:-2], "-recover", first["argv"][-1]])
         self.assertEqual(resumed["env"]["TLX_CHECKPOINT_ABORT"], None)
@@ -214,27 +219,27 @@ class ExecutionFixtures(unittest.TestCase):
     def test_saved_replay_preserves_artifact_bytes(self):
         saved = self.work / "saved"
         (saved / "tlc").mkdir(parents=True)
-        spec = fs.SpecGen(17, 3).spec()
-        fs.write_spec(str(saved), spec)
+        spec = fs_generation.SpecGen(17, 3).spec()
+        fs_render.write_spec(str(saved), spec)
         (saved / "tlc" / f"{spec.name}.out").write_text(SUCCESS)
         (saved / f"{spec.name}.json").write_text(json.dumps({"variant": "fixed-mode-key"}))
-        runner = fs.Runner(None, self.binary, str(self.work))
+        runner = fs_runner.Runner(None, self.binary, str(self.work))
         validated = str(saved / "tlc" / "validated.json")
         with patch.object(artifacts, "SPECS", str(saved)), patch.object(artifacts, "VALIDATED", validated), contextlib.redirect_stdout(io.StringIO()):
-            cases = fs.replay(runner, [spec.name], ["interp"], str(self.work))
-            empty = fs.replay(runner, [spec.name], [], str(self.work))
+            cases = fs_replay.replay(runner, [spec.name], ["interp"], str(self.work))
+            empty = fs_replay.replay(runner, [spec.name], [], str(self.work))
         self.assertEqual([(c.id, c.status) for c in cases], [(f"replay/{spec.name}/interp", "pass")])
         self.assertEqual(empty, [])
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertNotEqual(fs.finish_cases(empty, [], None)["exit_code"], 0)
-        for name in fs.spec_files(str(saved), spec.name):
+            self.assertNotEqual(finish_cases(empty, [], None)["exit_code"], 0)
+        for name in fs_render.spec_files(str(saved), spec.name):
             self.assertEqual((saved / name).read_bytes(), (self.work / "replay" / spec.name / name).read_bytes())
 
     def test_cli_replay_complete_silent_partial_and_empty(self):
         saved = self.work / "saved"
         (saved / "tlc").mkdir(parents=True)
-        spec = fs.SpecGen(17, 3).spec()
-        fs.write_spec(str(saved), spec)
+        spec = fs_generation.SpecGen(17, 3).spec()
+        fs_render.write_spec(str(saved), spec)
         (saved / "tlc" / f"{spec.name}.out").write_text(SUCCESS)
         # Replace only build provisioning and the saved manifest root: the CLI,
         # replay, result writer and real engine subprocess all execute normally.
@@ -286,14 +291,14 @@ class AdmissionAndJudgments(unittest.TestCase):
 
     def test_filter_timeouts_preserve_skip_evidence(self):
         with tempfile.TemporaryDirectory() as d:
-            runner = fs.Runner(None, "unused", d)
-            spec = fs.SpecGen(17, 3).spec()
+            runner = fs_runner.Runner(None, "unused", d)
+            spec = fs_generation.SpecGen(17, 3).spec()
             spec.symmetry = None
             with patch.object(state_runner, "run_tlx", return_value={"result": "timeout"}) as interp, \
                  patch.object(state_runner, "run_tlc") as oracle:
                 got = runner.check(spec, d, ["compile"])
             self.assertEqual((got["status"], got["why"]), ("skip", "too big (interpreter)"))
-            interp.assert_called_once_with("unused", d, spec.name, "interp", fs.FILTER_TIMEOUT)
+            interp.assert_called_once_with("unused", d, spec.name, "interp", fs_constants.FILTER_TIMEOUT)
             oracle.assert_not_called()
             with patch.object(state_runner, "run_tlx", return_value={"result": "success", "wall": 1}), \
                  patch.object(state_runner, "run_tlc", return_value=(None, -1, 60)):
@@ -302,10 +307,10 @@ class AdmissionAndJudgments(unittest.TestCase):
 
     def test_known_and_unknown_judgments_keep_raw_differences(self):
         with tempfile.TemporaryDirectory() as d:
-            spec = fs.SpecGen(17, 3).spec()
+            spec = fs_generation.SpecGen(17, 3).spec()
             spec.symmetry = None
             spec.view = None
-            runner = fs.Runner(None, "unused", d)
+            runner = fs_runner.Runner(None, "unused", d)
             known = {"result": "error", "wall": 1, "out": "Error: The view function View cannot be a constant."}
             unknown = {**known, "out": "Error: division by zero"}
             for got, status in ((known, "xfail"), (unknown, "fail")):
@@ -316,9 +321,9 @@ class AdmissionAndJudgments(unittest.TestCase):
                 self.assertEqual(result["modes"]["interp"].get("known", [None])[0], "D-29" if status == "xfail" else None)
 
     def test_expired_minimization_never_launches_a_child(self):
-        shrinker = fs.Shrinker(None, {"mode": "interp", "diffs": ["distinct"]}, fs.SpecGen(1, 3).spec(),
+        shrinker = fs_minimization.Shrinker(None, {"mode": "interp", "diffs": ["distinct"]}, fs_generation.SpecGen(1, 3).spec(),
                                "/nonexistent", time.time() - 1)
-        with patch.object(minimization, "run_tlx") as child:
+        with patch.object(fs_minimization, "run_tlx") as child:
             self.assertFalse(shrinker.reproduces(shrinker.spec))
             self.assertIs(shrinker.run(), shrinker.spec)
             child.assert_not_called()

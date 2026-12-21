@@ -1,20 +1,21 @@
 """Seeded generation of finite whole-state specifications."""
 import math
 import random
-from modelcheck import fuzz_expr as fx
-from modelcheck.fuzz_expr import Node, P, INT, BOOL, STR, MV, base, fits
+from modelcheck.fuzz_expr.constants import MVS
+from modelcheck.fuzz_expr.exprtypes import BOOL, INT, MV, SCALAR, STR
+from modelcheck.fuzz_expr.hetero import (HETERO_EVERY, INFINITE_EVERY, INFINITE_OFFSET, MIXED,
+                                         POISON_DEPTHS, POISON_EVERY, POISON_OFFSET,
+                                         heterogeneous, infinite_enum)
+from modelcheck.fuzz_expr.node import Node, P
+from modelcheck.fuzz_expr.shrink import descendants
 from .constants import UNIVERSE_CAP
 from .expressions import StateGen, leaf, text_node
-from .model import Action, Spec, fair_set_constant
+from .model import Action, Spec
 from .shapes import state_type, size
 
 # Dedicated probe families take their own slots of the spec index stream, next
-# to the heterogeneous quota (`fx.HETERO_EVERY`). They are model-checked like
+# to the heterogeneous quota (`HETERO_EVERY`). They are model-checked like
 # any other spec and never change the ordinary random stream.
-INFINITE_EVERY = fx.INFINITE_EVERY
-INFINITE_OFFSET = fx.INFINITE_OFFSET
-POISON_EVERY = fx.POISON_EVERY
-POISON_OFFSET = fx.POISON_OFFSET
 WIDE_EVERY = 12
 WIDE_OFFSET = 9
 # Every third inline action function is applied outside its domain (or with a
@@ -36,7 +37,6 @@ ApaFoldSeqLeft(Op(_, _), v, s) ==
     IF s = <<>> THEN v
     ELSE ApaFoldSeqLeft(Op, Op(v, Head(s)), Tail(s))"""
 POISON_SURFACES = ("primed", "init_enabled", "compose", "action_prime")
-POISON_DEPTHS = fx.POISON_DEPTHS
 
 
 class SpecGen:
@@ -50,7 +50,7 @@ class SpecGen:
         symmetric = r.random() < .3
         self.g = g = StateGen(r, symmetric)
         name = f"F{self.seed}_{self.index}"
-        if self.index % fx.HETERO_EVERY == 0:
+        if self.index % HETERO_EVERY == 0:
             return self.heterogeneous_spec(name)
         if self.index % INFINITE_EVERY == INFINITE_OFFSET:
             return self.infinite_spec(name)
@@ -102,7 +102,7 @@ class SpecGen:
         if r.random() < .15:
             s.view = self.view(s)
         if symmetric and r.random() < .8:
-            s.symmetry = list(fx.MVS) if r.random() < .75 else fx.MVS[:2]
+            s.symmetry = list(MVS) if r.random() < .75 else MVS[:2]
         if r.random() < .25:
             s.live = self.liveness()
             s.fairness = self.fairness(s)
@@ -112,13 +112,13 @@ class SpecGen:
         return s
 
     def heterogeneous_spec(self, name):
-        probe, inputs = fx.heterogeneous(self.g, self.index // fx.HETERO_EVERY, state=True)
+        probe, inputs = heterogeneous(self.g, self.index // HETERO_EVERY, state=True)
         # Each input is stored as a state variable; the probe is evaluated in
         # Next, after the initial fingerprint. pc bounds the graph to two states.
         return self.probe_spec(name, probe, inputs, {
             "heterogeneous": probe.tag.split(":")[1],
             "heterogeneous_kinds": sorted({n.ty[0] for e in inputs.values()
-                                           for n in [e, *fx.descendants(e)] if n.tag == "heterogeneous-element"})})
+                                           for n in [e, *descendants(e)] if n.tag == "heterogeneous-element"})})
 
     def probe_spec(self, name, probe, inputs, features, invariant=None):
         """A two-state spec that evaluates `probe` in Next.
@@ -129,7 +129,7 @@ class SpecGen:
         case). `pc` bounds the graph without a shape predicate that could
         itself compare incomparable values.
         """
-        vs = [(v, fx.MIXED) for v in inputs] + [("pc", INT(1)), ("r", fx.MIXED)]
+        vs = [(v, MIXED) for v in inputs] + [("pc", INT(1)), ("r", MIXED)]
         init = {v: ("eq", n) for v, n in inputs.items()}
         init.update(pc=("eq", text_node("0", INT(1))), r=("eq", text_node("0", INT(1))))
         # A structured guard, so that the shrinker sees the reference and can
@@ -141,11 +141,11 @@ class SpecGen:
                     deadlock=False, ok_guards=False, pool=sorted(self.g.pool), variant=name, features=features)
 
     def infinite_spec(self, name):
-        probe, inputs = fx.infinite_enum(self.g, self.index // INFINITE_EVERY)
+        probe, inputs = infinite_enum(self.g, self.index // INFINITE_EVERY)
         # Every non-erroring infinite probe answers TRUE; a FALSE verdict (for
         # example a union that normalizes) must surface as a violated invariant
         # rather than pass unnoticed.
-        invariant = Node(P("(", 0, " = 0) \\/ ", 1, " = TRUE"), [leaf("pc", INT(1)), leaf("r", fx.MIXED)], BOOL)
+        invariant = Node(P("(", 0, " = 0) \\/ ", 1, " = TRUE"), [leaf("pc", INT(1)), leaf("r", MIXED)], BOOL)
         return self.probe_spec(name, probe, inputs, {"infinite_fn_isfiniteset": probe.tag.split(":")[1]},
                                invariant=invariant)
 
@@ -353,7 +353,7 @@ class SpecGen:
             hi = min(dt[1], lo + n - 1)
             return text_node(f"{lo}..{hi}" if lo >= 0 else f"({lo})..{hi}", ("set", INT(max(abs(lo), hi)), hi - lo + 1))
         if dt[0] == "mv" and c == 1 and n >= 3:
-            return text_node("{" + ", ".join(fx.MVS) + "}", ("set", MV, 3))
+            return text_node("{" + ", ".join(MVS) + "}", ("set", MV, 3))
         return g.expr(("set", dt, n), 1)
 
     def fcn_over_domain(self, t, var, d):
@@ -367,7 +367,7 @@ class SpecGen:
     def param(self, s, prefix):
         r, g = self.rng, self.g
         name = f"{prefix}{g.fresh('')}"
-        sets = [v for v, t in s.vars if t[0] == "set" and fx.SCALAR(t[1])]
+        sets = [v for v, t in s.vars if t[0] == "set" and SCALAR(t[1])]
         fcns = [v for v, t in s.vars if t[0] == "fcn"]
         c = r.randrange(6)
         if c == 0 and sets:
@@ -379,7 +379,7 @@ class SpecGen:
             t = s.var_type(v)
             return name, t[1], Node(P("DOMAIN ", 0), [leaf(v, t)], ("set", t[1], t[3]))
         if c in (2, 3) or g.symmetric:
-            return name, MV, text_node("{" + ", ".join(fx.MVS) + "}", ("set", MV, 3))
+            return name, MV, text_node("{" + ", ".join(MVS) + "}", ("set", MV, 3))
         if c == 4:
             return name, INT(1), text_node(r.choice(["0..1", "(-1)..1", "{0, 1}"]), ("set", INT(1), 3))
         return name, STR, text_node('{"a", "b"}', ("set", STR, 2))

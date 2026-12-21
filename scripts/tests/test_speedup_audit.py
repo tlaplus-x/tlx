@@ -10,7 +10,6 @@ from the raw result rather than confused with the timed samples.
 """
 
 import os
-from pathlib import Path
 import sys
 import unittest
 
@@ -59,7 +58,7 @@ class SpeedupAuditTest(unittest.TestCase):
 
     def test_excluded_rows_are_not_claims(self):
         # An expectation mismatch, a diagnostic run and an incomplete repetition
-        # all fail `bench_records.eligible`, so the report never publishes them.
+        # all fail `cohorts.eligible`, so the report never publishes them.
         for reason, a_tlx in (
                 ('expectation mismatch', row(count_problems=['1 != 2'])),
                 ('diagnostic', row(raw_stats={'phases': {'search': 1}})),

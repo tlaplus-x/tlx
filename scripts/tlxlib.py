@@ -5,7 +5,7 @@ from harness.git import run as run_git
 from harness.process import ProcResult, capture as _run_proc
 from harness.storage import atomic_json_update
 
-import contextlib, fcntl, fnmatch, json, math, os, re, shutil, subprocess, time
+import contextlib, fcntl, fnmatch, json, math, os, re, shutil, subprocess, tempfile, time
 from dataclasses import dataclass
 
 from modelcheck import manifest
@@ -25,7 +25,6 @@ NATIVE_REPORT = re.compile(r"native code: (\d+)/(\d+) actions, (\d+)/(\d+) invar
 IR_REPORT = re.compile(r"IR nodes (\d+) \((\d+) boxed, (\d+) interpreter")
 ACTION_REPORT = re.compile(r"(\d+)/(\d+) actions lowered, (\d+) fully typed; " + IR_REPORT.pattern)
 PRED_REPORT = re.compile(r"IR (invariants|action properties): (\d+) lowered; " + IR_REPORT.pattern)
-RESULT_LINE = re.compile(r"(PASS|FAIL) (\S+)\s")
 OUTCOME_LINE = re.compile(r"(PASS|FAIL) (\S+)\s+.*?tlx=(\{.*?\}|\S+)")
 TEST_LINE = re.compile(r"test (\S+) \.\.\. (ok|FAILED|ignored)")
 
@@ -205,6 +204,56 @@ def build_tlx(copy=True, *, profile=None, prefix="tlx-run-", build=True):
         yield target
 
 
+def build_worktree_binary(rev, profile, jobs, cache_dir_for, *, root=ROOT, log=None):
+    """Build the tlx binary of `rev` in a temporary detached git worktree.
+
+    The commit's build runs in its own fresh target directory (so stale mtimes
+    cannot reuse extracted sources) and the resulting binary is copied
+    atomically into the caller's cache directory `cache_dir_for(sha)`.
+    Returns `(sha, binary)`. Raises on an invalid profile, an unresolvable
+    revision, a failed worktree/build or publication. `log` (if given) receives
+    one progress line before building; a cache hit builds nothing and logs
+    nothing.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", profile):
+        raise ValueError(f"invalid Cargo profile: {profile!r}")
+    root = os.path.abspath(root)
+
+    def root_git(*args):
+        return git(*args, cwd=root)
+
+    sha = root_git("rev-parse", "--verify", rev + "^{commit}")
+    cache = cache_dir_for(sha)
+    binary = os.path.join(cache, "tlx")
+    if os.path.isfile(binary):
+        return sha, binary
+    os.makedirs(cache, exist_ok=True)
+    if log:
+        log(f"building {rev} ({sha[:12]}, {profile})")
+    with tempdirs.TemporaryDirectory(prefix="tlx-worktree-build-") as directory:
+        worktree = os.path.join(directory, "tlx")
+        root_git("worktree", "add", "--detach", worktree, sha)
+        try:
+            env = tlx_env(strip_tlx=True)
+            env = {k: v for k, v in env.items() if not k.startswith("GIT_")}
+            env["CARGO_TARGET_DIR"] = os.path.join(directory, "target")
+            subprocess.run(["cargo", "build", "--profile", profile, "-j", str(jobs)],
+                           cwd=worktree, env=env, check=True)
+            source = os.path.join(env["CARGO_TARGET_DIR"], profile_dir(profile), "tlx")
+            # Atomic publication: interruption never leaves a partial cache entry.
+            with tempfile.NamedTemporaryFile(dir=cache, delete=False) as output:
+                pending = output.name
+            try:
+                shutil.copy2(source, pending)
+                os.replace(pending, binary)
+            finally:
+                if os.path.exists(pending):
+                    os.unlink(pending)
+        finally:
+            root_git("worktree", "remove", "--force", worktree)
+    return sha, binary
+
+
 def cloud_host():
     return os.environ.get("TLX_CLOUD_HOST") == "1"
 
@@ -365,10 +414,7 @@ def git(*args, cwd=ROOT, check=True, strip=True):
 
 
 def main_checkout():
-    if os.environ.get("TLX_MAIN"):
-        return os.environ["TLX_MAIN"]
-    common = git("rev-parse", "--git-common-dir", check=False)
-    return os.path.dirname(os.path.realpath(os.path.join(ROOT, common))) if common else ROOT
+    return os.environ.get("TLX_MAIN") or ((c := git("rev-parse", "--git-common-dir", check=False)) and os.path.dirname(os.path.realpath(os.path.join(ROOT, c))) or ROOT)
 
 
 def fmt_secs(seconds):

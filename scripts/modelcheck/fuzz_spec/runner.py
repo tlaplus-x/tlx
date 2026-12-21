@@ -6,7 +6,7 @@ import tempfile
 import threading
 import time
 import tempdirs
-from modelcheck import fuzz_expr as fx
+from modelcheck.fuzz_expr.hetero import HETERO_OPEN
 from modelcheck.results import must
 from tlc import tlc_cmd
 from tlxlib import IR_REPORT, NATIVE_REPORT, parity_args, parity_env, run_proc, tlx_env
@@ -216,11 +216,11 @@ class Runner:
             if (diffs and not res["modes"][mode].get("known") and (op := s.features.get("heterogeneous"))
                     and (issue := heterogeneous_issue(want, got, mode, op, diffs, out, got.get("out", ""),
                                                      s.features.get("heterogeneous_kinds", ())))):
-                res["modes"][mode]["known"] = (issue, fx.HETERO_OPEN[issue])
+                res["modes"][mode]["known"] = (issue, HETERO_OPEN[issue])
                 self.bump(f"known {issue}")
             if (diffs and not res["modes"][mode].get("known") and (variant := s.features.get("infinite_fn_isfiniteset"))
                     and (issue := infinite_issue(want, got, mode, variant, diffs, out))):
-                res["modes"][mode]["known"] = (issue, fx.HETERO_OPEN[issue])
+                res["modes"][mode]["known"] = (issue, HETERO_OPEN[issue])
                 self.bump(f"known {issue}")
             if diffs:
                 fails[mode] = diffs

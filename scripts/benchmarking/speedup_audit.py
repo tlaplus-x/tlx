@@ -1,6 +1,6 @@
 """Inventory the paired tlx/TLC speedups the report would publish.
 
-The public report (`benchmarking.bench_records.render`) computes a ratio only
+The public report (`benchmarking.performance_doc.render`) computes a ratio only
 for a stored tlx row whose recorded TLC baseline matches it under
 `baselines.historical_match`, and it selects one row per measurement key with
 `eligible`. A reader auditing a large speedup needs the same selection: an
@@ -26,22 +26,22 @@ from pathlib import Path
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from benchmarking import bench_records
+from benchmarking import cohorts
 from benchmarking.records import load_records, record_path
 
 
 def selection(records):
     """The rows the report is allowed to publish, one per measurement key.
 
-    The published report's own selection (`bench_records.latest_rows`), so an
+    The published report's own selection (`cohorts.latest_rows`), so an
     auditor reads exactly the rows the report read.
     """
-    return bench_records.latest_rows(records)
+    return cohorts.latest_rows(records)
 
 
 def paired(rows, by_id):
     """(row, baseline) for every selected row the report pairs with a TLC row."""
-    return bench_records.paired_rows(rows, by_id)
+    return cohorts.paired_rows(rows, by_id)
 
 
 def _samples(r):
@@ -85,7 +85,7 @@ def case(r, tc, twins=None):
     """One candidate row with the pairing facts an auditor has to check."""
     tlx_wall = r['metrics']['wall_s']
     tlc_wall = tc['metrics']['wall_s']
-    twin = bench_records.unreduced_twin(r, twins or {})
+    twin = cohorts.unreduced_twin(r, twins or {})
     return {
         'model': r['model'],
         'mode': r['mode'],
@@ -162,7 +162,7 @@ def inventory(records, threshold=100.0):
     # (The whole store, not the report's latest-per-key rows: `latest` does not
     # key by revision, so a twin of an older revision must not be evicted from
     # the lookup by a newer run of the same mode.)
-    twins = bench_records.unreduced_twins(records)
+    twins = cohorts.unreduced_twins(records)
     cases = [case(r, tc, twins) for r, tc in paired(rows, by_id)]
     cases = [c for c in cases if c['ratio'] > threshold]
     cases.sort(key=lambda c: -c['ratio'])

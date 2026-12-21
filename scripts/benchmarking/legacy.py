@@ -28,10 +28,10 @@ import re
 import shutil
 
 from benchmarking import machine as bench_machine, models as bench_models
-from benchmarking.baselines import attach_baselines, content_digest, reusable, same_tlc_key, seed_baselines, store_entry
-from benchmarking.records import (CONTAINER, ROOT, STORE, VERSION, apply_receipt, archive_inventory, archived_bytes,
+from benchmarking.baselines import attach_baselines, content_digest, reusable, same_tlc_key, store_entry
+from benchmarking.records import (CONTAINER, ROOT, VERSION, apply_receipt, archive_inventory, archived_bytes,
                                   digest, dump, evidence, load_records, load_store, measurement_key, normalize,
-                                  realign_store, receipt_revisions, record_path, store_lock, store_stem, validate,
+                                  realign_store, receipt_revisions, record_path, store_lock, validate,
                                   write_records)
 
 

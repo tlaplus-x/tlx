@@ -235,7 +235,7 @@ results or validate a concrete trace for the original specification.
 | `TLX_SER_RECOVER_FILE` | path | none | As above: the file the child process works on | Test | that test |
 | `TLX_BUILD_PROFILE` | cargo profile name | `test-release` | The profile of the tlx binary that the test scripts (spectest, difftest, matrix, coverage, fuzz_expr, sanydiff) build and run (`target/<profile>/tlx`); `release` adds `--release` on every run. tlx itself does not read it; `verify.py` strips it (use `verify.py --profile`) | Developer | `scripts/tlxlib.py` |
 | `TLX_SPEC_TIMEOUT` | seconds | 120 | The default `spectest.py --timeout` budget for each tlx case and for collecting its TLC oracle; the option overrides it. tlx itself does not read it; pass `verify.py --env TLX_SPEC_TIMEOUT=S` to override it in a gate run | Developer | `scripts/spectest.py` |
-| `TLX_CLOUD_CONFIG` | path | `~/.config/tlx/cloud.json` | Local configuration of the cloud identities (account/ARN, CLI profile) that the cloud scripts (`cloud_verify.py` and its providers) may use; the scripts refuse to run when the file or the provider's entry is missing (format in [cloud-verification.md](cloud-verification.md) section 2). tlx itself does not read it | Developer | `scripts/cloud/cloud_common.py` |
+| `TLX_CLOUD_CONFIG` | path | `~/.config/tlx/cloud.json` | Local configuration of the cloud identities (account/ARN, CLI profile) that the cloud scripts (`cloud_verify.py` and its providers) may use; the scripts refuse to run when the file or the provider's entry is missing (format in [cloud-verification.md](cloud-verification.md) section 2). tlx itself does not read it | Developer | `scripts/cloud/config.py` |
 
 Notes:
 

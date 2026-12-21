@@ -46,7 +46,7 @@ usage: scripts/tracecheck.py   (runs nothing; see scripts/tests/test_tracecheck.
 """
 import tempdirs
 
-import hashlib, itertools, math, os, re, shutil, subprocess, tempfile
+import hashlib, itertools, math, os, re, shutil, subprocess
 
 from modelcheck import structure
 from tlc import JAVA, jvm_env, parse, tlc_cmd

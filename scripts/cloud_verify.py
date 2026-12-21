@@ -155,7 +155,6 @@ import signal
 import subprocess
 import sys
 import threading
-import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from cloud import setup
@@ -163,60 +162,25 @@ from cloud import ledger as cloud_ledger
 from cloud import admission as cloud_admission
 from cloud.session import Hooks, Session
 from cloud.setup import env_proxy, sources, then_args, verify_args, verify_runs_tlc
+from tlxlib import ROOT
 from cloud.config import (
-    AccountError, AdmissionRefused, Cancelled, CloudStop, InfraError, Interrupted,
-    Offer, ProviderQuotaFull, ROOT, SkipOffer, SlotHolder, TERMINAL_STATES,
-    cloud_limits, current_owner, git, log, mask_identity, owner_tag, rank_offers, warning, INFRA_FAIL,
+    CloudStop, Interrupted, cloud_limits, current_owner, git, log,
+    mask_identity, rank_offers, warning, INFRA_FAIL,
 )
 from cloud.preflight import (
     clippy_preflight, local_toolchain, release_preflight, remote_clippy_needed,
 )
 from cloud.receipt import head_binary_needed, parse_bench_bin
-from cloud.transport import (
-    Machine, RetryClock, active_launch_leftovers, ensure_local_key, retry_network,
-    terminate_until_gone,
-)
+from cloud.transport import ensure_local_key
 from cloud.ledger import (
-    BASE_BUDGET_CNY, GRANT_WINDOW_SECS, LAUNCH_STATUSES, LONG_GRANT_HINT,
-    MAX_GRANT_BUDGET_CNY, MAX_GRANT_MINUTES, MAX_LONG_GRANT_MINUTES, MAX_SLOTS,
-    LaunchLedger,
+    BASE_BUDGET_CNY, LONG_GRANT_HINT, MAX_GRANT_BUDGET_CNY, MAX_GRANT_MINUTES,
+    MAX_LONG_GRANT_MINUTES, MAX_SLOTS, LaunchLedger,
 )
 from cloud.admission import (
-    ADMISSION_POLL_SECS, AUTO_WAIT_CAP_MIN, AUTO_WAIT_MARGIN_SECS, AUTO_WAIT_UNKNOWN_MIN,
-    CANCEL_FILE, IN_FLIGHT_SECS, LISTING_LAG_SECS, Admission, Admitter, Cancel,
-    admit, arm_checkpoint, holding, instance_machine, manage_instances, slot_view,
-    spot_quota_refusal,
+    AUTO_WAIT_CAP_MIN, Admitter, Cancel, admit, manage_instances, slot_view,
 )
 
 PROVIDERS = {"aliyun": "cloud.cloud_aliyun.AliyunProvider", "aws": "cloud.cloud_aws.AwsProvider", "tencent": "cloud.cloud_tencent.TencentProvider"}
-
-
-def check_coordinator(coordinator_hub=False):
-    """Coordinator authorization, using this entrypoint's patchable `git`."""
-    cloud_ledger.check_coordinator(coordinator_hub, git_fn=git)
-
-
-def check_override(reason, *, coordinator_hub=False):
-    cloud_ledger.check_override(reason, coordinator_hub=coordinator_hub, git_fn=git, warn=warning)
-
-
-def wait_for_quota(provider, offer, arch, minutes, ledger, owner, *, monotonic=None, sleep=None):
-    """Compatibility wrapper so tests patching `cloud_verify.wait_for_quota` work."""
-    return cloud_admission.wait_for_quota(provider, offer, arch, minutes, ledger, owner,
-                                          monotonic=monotonic, sleep=sleep)
-
-
-def launch_with_quota_wait(provider, machine, ips, fresh, a, ledger, owner, launched_ids, admitter=None, cancel=None):
-    """Compatibility wrapper so tests patching `cloud_verify.wait_for_quota` work."""
-    return cloud_admission.launch_with_quota_wait(
-        provider, machine, ips, fresh, a, ledger, owner, launched_ids, admitter, cancel,
-        wait_fn=wait_for_quota)
-
-
-def prune_security_groups(provider, ledger, regions, *, coordinator_hub=False):
-    """Compatibility wrapper using this entrypoint's patchable coordinator check."""
-    return cloud_admission.prune_security_groups(
-        provider, ledger, regions, coordinator_hub=coordinator_hub, authorize=check_coordinator)
 
 
 def make_provider(name):
@@ -462,11 +426,11 @@ def run_checked(a, cancel):
     single cleanup.
     """
     owner = current_owner() if a.mine or not (a.list or a.cleanup or a.grant) else None
-    check_override(a.budget_override, coordinator_hub=a.coordinator_hub)
+    cloud_ledger.check_override(a.budget_override, coordinator_hub=a.coordinator_hub, git_fn=git, warn=warning)
     if a.prune_sg:
-        check_coordinator(a.coordinator_hub)
+        cloud_ledger.check_coordinator(a.coordinator_hub, git_fn=git)
     if a.grant:
-        check_coordinator(a.coordinator_hub)
+        cloud_ledger.check_coordinator(a.coordinator_hub, git_fn=git)
         ledger = LaunchLedger()
         row = ledger.grant(a.grant, a.reason or a.budget_override or "coordinator grant",
                            minutes=a.minutes or 60, slots=a.slots, budget_cny=a.budget_cny)
@@ -486,7 +450,7 @@ def run_checked(a, cancel):
         regions = [a.region] if a.region else provider.all_regions
         if any(r not in provider.all_regions for r in regions):
             raise CloudStop("unknown prune region", 25)
-        return prune_security_groups(provider, ledger, regions, coordinator_hub=a.coordinator_hub)
+        return cloud_admission.prune_security_groups(provider, ledger, regions, coordinator_hub=a.coordinator_hub)
     if not (a.list or a.cleanup):
         with ledger.locked() as rows:
             ledger.check(rows, owner, a)
@@ -590,7 +554,7 @@ def run_checked(a, cancel):
     if a.dry_run:
         setup.dry_run(a, best, provider, plan.admitter, ledger)
         return 0
-    return Session(a, plan, cancel, Hooks(launch=launch_with_quota_wait, key=ensure_local_key)).run()
+    return Session(a, plan, cancel, Hooks(launch=cloud_admission.launch_with_quota_wait, key=ensure_local_key)).run()
 
 
 if __name__ == "__main__":

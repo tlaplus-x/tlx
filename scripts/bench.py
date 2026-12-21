@@ -393,7 +393,7 @@ def main():
     # subcommand is reached, not only through the direct handler.
     bench_cli.refuse_retired_table_options(a)
     if a.cmd in ("report", "migrate"):
-        from benchmarking import bench_records
+        from benchmarking import bench_records, legacy
         if a.cmd == "migrate":
             # The command's entry, not the library transaction: migration writes
             # the store, so a checkout that has none is refused before that
@@ -409,7 +409,7 @@ def main():
             return int(bool(errors))
         else:
             for path in a.ingest_standalone:
-                bench_records.ingest(path, standalone=True)
+                legacy.ingest(path, standalone=True)
             bench_records.generate(refresh=a.refresh_ages)
         return 0
     if a.smoke:

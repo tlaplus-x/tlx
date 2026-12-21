@@ -28,12 +28,12 @@ from benchmarking.suite import (UNFINISHED, cost_indices, model_digests, target_
                                 entries, estimate_entry_cost, filter_missing_entries, load_manifest,
                                 mode_expect, order_entries_shortest_first, resolve_model,
                                 sample_deviations, sample_record, slice_entries)
-from cloud.cloud_common import VERDICT_EXITS
+from cloud.receipt import VERDICT_EXITS
 from tlxlib import ROOT, git, json_update
 import tempdirs
 
 # Exit statuses of `suite` and `track`: the verdict statuses a completed run
-# produces, the one table `cloud_common` also reads before recording (HARNESS-12).
+# produces, the one table `cloud.receipt` also reads before recording (HARNESS-12).
 PASS, REGRESSION, INCONCLUSIVE = VERDICT_EXITS
 
 

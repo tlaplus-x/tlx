@@ -5,10 +5,11 @@ import contextlib, io, json, os, re, subprocess, sys, tarfile, tempfile, unittes
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import bench, corpus, coverage, difftest, fuzz_expr, spectest, tlcsuite, tlxlib, verify, verify_compare
+import bench, corpus, coverage, difftest, spectest, tlcsuite, tlxlib, verify, verify_compare
 from benchmarking import report as bench_report
 from benchmarking import runner
-from modelcheck import external_fetch
+from modelcheck import external_fetch, manifest
+from modelcheck.fuzz_expr import runner as fuzz_runner
 
 
 class Drivers(unittest.TestCase):
@@ -456,7 +457,7 @@ class Drivers(unittest.TestCase):
                         self.assertEqual(details["skipped"]["trace validity"], note)
 
     def test_fuzzer_reports(self):
-        runner = fuzz_expr.Runner(None, "/unused")
+        runner = fuzz_runner.Runner(None, "/unused")
         runner.note_coverage("compile", "IR: 2/3 actions lowered, 1 fully typed; IR nodes 20 (4 boxed, 5 interpreter)\nnative code: 1/3 actions, 2/4 invariants")
         self.assertEqual(runner.stats["compile"], {"native_actions": 1, "actions": 6, "native_invs": 2, "invs": 4,
                                                   "ir_nodes": 20, "ir_boxed": 4, "ir_interp": 5, "lowered": 2})
@@ -694,24 +695,6 @@ class Drivers(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][0], os.path.abspath("private-tlx"))
         self.assertTrue(run.call_args.kwargs["rusage"])
 
-    def test_bench_table_tier_columns(self):
-        cols = bench_report.table_columns("TLC 1w (baseline)", 16)
-        self.assertEqual(cols[7:10], ["tlx jit 1w", "tlx c 1w", "tlx compile 1w cold"])
-        line = bench_report.render_row(("M/A", 100, 10.0, 2.0, 5.0, 1.0, 0.5, 1.25, 0.8, None, True))
-        self.assertEqual(bench_report.table_cells(line), ["M/A", "100", "10.00", "2.00", "5.00", "1.00", "0.50", "1.25", "0.80", "-", "10.0×", "4.0×", "✓"])
-        text = "\n".join(["# t", "", "| " + " | ".join(cols) + " |", "|---|", line, "", "not a row"])
-        self.assertEqual(bench_report.table_header(text), cols)
-        self.assertEqual(bench_report.parse_table(text), [("M/A", line)])
-        # Rows kept from a table without the tier columns (and another TLC 1w source) get "-" there.
-        old_cols = ["model", "distinct", "TLC 1w (oracle, -j 4)", "TLC 16w", "tlx interp 1w", "tlx compile 1w", "tlx compile 16w",
-                    "speedup (1w)", "speedup (16w)", "counts"]
-        old = [("M/B", "| M/B | 7 | 3.00 | 1.00 | 2.00 | 0.30 | 0.10 | 10.0× | 10.0× | ✓ |")]
-        (k, up), = bench_report.upgrade_rows(old, old_cols, cols)
-        self.assertEqual(k, "M/B")
-        self.assertEqual(bench_report.table_cells(up), ["M/B", "7", "3.00", "1.00", "2.00", "0.30", "0.10", "-", "-", "-", "10.0×", "10.0×", "✓"])
-        self.assertIs(bench_report.upgrade_rows(old, cols, cols), old)
-        self.assertEqual(bench_report.merge_rows(bench_report.upgrade_rows(old, old_cols, cols), {"M/A": line}, ["M/A"]), [up, line])
-
     def test_bench_external_models(self):
         sel = bench_models.external_selection("small,medium")
         self.assertEqual(sorted(sel), ["ext-medium", "ext-small"])
@@ -726,9 +709,9 @@ class Drivers(unittest.TestCase):
         with patch.object(bench_models, "load_oracle", return_value={}):
             self.assertEqual(bench_models.oracle(), {})
         # The cloud runs upload the external trees.
-        from cloud import cloud_common
-        self.assertIn("--include=/external/***", cloud_common.THIRD_PARTY_FILTER)
-        self.assertLess(cloud_common.THIRD_PARTY_FILTER.index("--include=/external/***"), cloud_common.THIRD_PARTY_FILTER.index("--exclude=*"))
+        from cloud import config as cloud_config
+        self.assertIn("--include=/external/***", cloud_config.THIRD_PARTY_FILTER)
+        self.assertLess(cloud_config.THIRD_PARTY_FILTER.index("--include=/external/***"), cloud_config.THIRD_PARTY_FILTER.index("--exclude=*"))
 
     def test_bench_report_markdown(self):
         run = lambda tier, model, mode, w, t, result="success", d=10: {
@@ -768,20 +751,6 @@ class Drivers(unittest.TestCase):
         rows = {bench_report.table_cells(l)[0]: bench_report.table_cells(l) for l in out if l.startswith("| ") and not l.startswith("| model")}
         self.assertEqual(rows["E"][-1], "✓")
         self.assertIn("E (success 11 vs success 10)", out[-1])
-
-    def test_bench_cold_run(self):
-        seen = {}
-
-        def fake(m, args, timeout, exe=None, env=None):
-            seen.update(env)
-            os.makedirs(os.path.join(env["TLX_CACHE"], "slot"))
-            open(os.path.join(env["TLX_CACHE"], "slot", "build.lock"), "w").close()
-            return {"result": "success", "wall_s": 1.0}
-        with patch.object(runner, "tlx", side_effect=fake):
-            self.assertEqual(runner.tlx_cold({}, ["-compile"], 10, env={"TLX_JIT": "tier"})["wall_s"], 1.0)
-        self.assertEqual(seen["TLX_JIT"], "tier")
-        # A fresh cache per run, removed afterwards (after waiting for the unlocked build).
-        self.assertFalse(os.path.exists(seen["TLX_CACHE"]))
 
     def test_bench_scale_helpers(self):
         self.assertEqual(bench_machine.scale_workers("16,1,max, 64", 192), [1, 16, 64, 192])
@@ -860,7 +829,7 @@ class ExternalCorpora(unittest.TestCase):
         ids = set()
         for m in self.manifest["models"]:
             self.assertIn(m["repo"], self.manifest["repos"], m["name"])
-            self.assertIn(m["tier"], corpus.EXTERNAL_TIERS, m["name"])
+            self.assertIn(m["tier"], manifest.EXTERNAL_TIERS, m["name"])
             self.assertTrue(m["tla"].endswith(".tla") and m["cfg"].endswith(".cfg"), m["name"])
             self.assertNotIn((m["repo"], m["name"]), ids)
             ids.add((m["repo"], m["name"]))
@@ -908,7 +877,7 @@ class ExternalCorpora(unittest.TestCase):
         ms = corpus.external_models(("small", "medium", "large", "huge"))
         self.assertEqual(len(ms), len(self.manifest["models"]))
         self.assertTrue(all(m["id"].startswith("ext/") and m["id"].count("/") == 2 for m in ms))
-        self.assertTrue(all(m["tla"].startswith(corpus.EXTERNAL) and m["cfg"].startswith(corpus.EXTERNAL) for m in ms))
+        self.assertTrue(all(m["tla"].startswith(manifest.EXTERNAL) and m["cfg"].startswith(manifest.EXTERNAL) for m in ms))
         # The default selection never has the large and huge models.
         default = {m["id"] for m in corpus.external_models()}
         self.assertTrue(all(m["tier"] in ("small", "medium") for m in ms if m["id"] in default))
@@ -929,8 +898,8 @@ class ExternalCorpora(unittest.TestCase):
             self.assertEqual(corpus.select(args(tier="huge")), ([], "tlc-huge"))
             self.assertEqual(models.call_args.args, (corpus.HUGE_MAX_RUNTIME, corpus.HUGE_MIN_RUNTIME))
         # Unknown runtimes (10**9 s) are not in the huge tier.
-        self.assertLess(corpus.HUGE_MAX_RUNTIME, corpus.secs("unknown"))
-        self.assertGreater(corpus.secs("00:11:41"), 700)
+        self.assertLess(corpus.HUGE_MAX_RUNTIME, manifest.secs("unknown"))
+        self.assertGreater(manifest.secs("00:11:41"), 700)
 
     def test_load_oracle_external_only_by_name(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1090,7 +1059,6 @@ public class %s extends ModelCheckerTestCase {
     def test_verify_reads_the_output_lines(self):
         line = ("FAIL Github12Test                                 tlc=success/2/3/2 tlx=error/None/None/None (0.3s vs 0.02s) differs: result "
                 "[expected: TLC success, tlx error]")
-        self.assertEqual(tlxlib.RESULT_LINE.match(line).groups(), ("FAIL", "Github12Test"))
         self.assertEqual(re.search(r" tlx=(.*?)/\S+/\S+/\S+ \(", line).group(1), "error")
         self.assertEqual(re.search(r" tlx=(.*?)/\S+/\S+/\S+ \(", line.replace("error", "liveness failure")).group(1), "liveness failure")
         self.assertIn("tlcsuite", [s[0] for s in verify.SUITES])

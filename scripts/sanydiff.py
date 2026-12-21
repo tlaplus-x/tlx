@@ -23,8 +23,8 @@ import argparse, json, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
 import contract
-from tlxlib import ROOT, TP, add_profile_args, include_args, profile_dir, profile_of, run_proc
-from tlc import CLASSPATH, DEFAULT_JOBS, JAVA
+from tlxlib import DEFAULT_JOBS, ROOT, TP, add_profile_args, include_args, profile_dir, profile_of, run_proc
+from tlc import CLASSPATH, JAVA
 
 CACHE = os.path.join(ROOT, "corpus", "out", "sany.json")
 

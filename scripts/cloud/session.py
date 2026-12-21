@@ -24,7 +24,8 @@ from typing import Any
 
 from cloud import remote
 from cloud.protocol import Hooks
-from cloud.config import CloudStop, INFRA_FAIL, Interrupted, fmt_secs, log, warning
+from tlxlib import fmt_secs
+from cloud.config import CloudStop, INFRA_FAIL, Interrupted, log, warning
 from cloud.receipt import cloud_receipt, write_receipt
 from cloud.transport import active_launch_leftovers, retry_network, terminate_until_gone
 

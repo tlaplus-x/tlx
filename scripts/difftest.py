@@ -46,14 +46,14 @@ Multi-worker early-stop depth is scheduling-dependent (D-3).
 """
 import tempdirs
 
-import argparse, json, os, shutil, subprocess, sys, tempfile, time
+import argparse, json, os, shutil, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 
-from tlxlib import CaseResult, add_result_args, finish_cases, case_summary, judge_case, load_expected_cases, ROOT, add_profile_args, build_tlx, profile_of, run_proc, parity_args, parity_env, tlx_env
+from tlxlib import DEFAULT_JOBS, CaseResult, add_result_args, finish_cases, case_summary, judge_case, load_expected_cases, ROOT, add_profile_args, build_tlx, profile_of, run_proc, parity_args, parity_env, tlx_env
 from harness.storage import locked_json_update
 from contract import compare as compare_contract
 from oracle import select_models, issue as oracle_issue
-from tlc import DEFAULT_JOBS, parse, model_scratch_dir
+from tlc import parse, model_scratch_dir
 
 # The exit status of a run ended right after a checkpoint by
 # TLX_CHECKPOINT_ABORT (tlx_runtime::explore::checkpoint::ABORT_EXIT).

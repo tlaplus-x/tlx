@@ -202,12 +202,6 @@ def poisoned_fold(g, index):
     return e, {}
 
 
-def mixed_collection(n):
-    t = n.get("t", [])
-    return (len(t) > 1 and t[0] == "set" and tuple(t[1]) == ("mixed",)
-            or any(mixed_collection(k) for k in n.get("k", [])))
-
-
 def heterogeneous_function_kinds(n):
     """Kinds at a mixed set/domain boundary, not nested function values."""
     kinds = []

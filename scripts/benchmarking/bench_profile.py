@@ -365,7 +365,7 @@ def run(a):
     finally:
         if ctx:
             ctx.__exit__(None, None, None)
-    from benchmarking.bench_records import ingest
+    from benchmarking.legacy import ingest
     ingest(out)
     print(f"recorded in {os.path.relpath(out, ROOT)}")
     print("\n".join(report(h)))

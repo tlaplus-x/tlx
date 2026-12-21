@@ -1,7 +1,7 @@
 """Bounded state-variable shapes and their membership predicates."""
 import math
-from modelcheck import fuzz_expr as fx
-from modelcheck.fuzz_expr import BOOL, INT, MV, STR
+from modelcheck.fuzz_expr.constants import FIELDS, MVS, STRS
+from modelcheck.fuzz_expr.exprtypes import BOOL, INT, MV, STR
 
 
 def small_scalar(rng):
@@ -26,7 +26,7 @@ def state_type(rng):
     if x < .72:
         return ("fcn", rng.choice([INT(1), MV, STR, INT(1)]), rng.choice([INT(2), BOOL, MV, ("set", INT(1), 2), STR]), 3)
     if x < .86:
-        fs = sorted(rng.sample(fx.FIELDS, rng.randint(1, 3)))
+        fs = sorted(rng.sample(FIELDS, rng.randint(1, 3)))
         kinds = [INT(2), ("set", MV, 2), ("set", INT(1), 2), STR, BOOL, MV]
         rec = [(f, rng.choice(kinds)) for f in fs]
         if not any(t[0] == "set" for _, t in rec) and rng.random() < .7:
@@ -48,9 +48,9 @@ def size(t):
     if k == "int":
         return 2 * t[1] + 1
     if k == "str":
-        return len(fx.STRS)
+        return len(STRS)
     if k == "mv":
-        return len(fx.MVS)
+        return len(MVS)
     if k == "set":
         u = size(t[1])
         return sum(math.comb(u, j) for j in range(min(u, t[2]) + 1))
@@ -85,7 +85,7 @@ def ok_pred(t, x, depth=0):
     if k == "str":
         return f"{x} \\in STRING"
     if k == "mv":
-        return f"{x} \\in {{{', '.join(fx.MVS)}}}"
+        return f"{x} \\in {{{', '.join(MVS)}}}"
     if k == "set":
         return f"(Cardinality({x}) <= {t[2]} /\\ \\A {y} \\in {x} : {ok_pred(t[1], y, depth + 1)})"
     if k == "seq":

@@ -1,6 +1,5 @@
 """Validate unique, increasing compatibility entry IDs and their references."""
 import re
-from pathlib import Path
 
 ENTRY = re.compile(r'^\s*\|\s*D-(\d+)\s*\|', re.M)
 REFERENCE = re.compile(r'\bD-(\d+)\b')
@@ -25,10 +24,3 @@ def check(text, references=()):
                 if int(match.group(1)) not in seen:
                     problems.append(f'{path}:{line}: reference to nonexistent D-{match.group(1)}')
     return problems
-
-
-def check_files(paths):
-    compat = Path('docs/compat.md')
-    if not compat.exists():
-        return []
-    return check(compat.read_text(), [(p, Path(p).read_text(errors='replace')) for p in paths if p != str(compat)])

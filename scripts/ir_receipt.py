@@ -35,12 +35,12 @@ IR or leaves an empty model.c, or a cache without exactly one generated
 model.c). A spec that fails to compile or dumps nothing is a failure, never
 "identical", and an unusable run exits 2 even when another spec differs.
 """
-import argparse, glob, hashlib, json, os, re, shutil, subprocess, sys, tempfile
+import argparse, glob, hashlib, os, re, shutil, subprocess, sys
 from dataclasses import dataclass
 
 import contract, tempdirs
-from tlxlib import (DEFAULT_JOBS, ROOT, git, include_args, json_update, mode_args, profile_dir,
-                    run_proc, tlx_env)
+from tlxlib import (DEFAULT_JOBS, ROOT, build_worktree_binary, include_args, json_update,
+                    mode_args, run_proc, tlx_env)
 
 SPECS_DIR = os.path.join(ROOT, "tests", "specs")
 PROFILE = "release"
@@ -225,37 +225,12 @@ def compare_spec(name, base, candidate):
 
 def prepare_binary(rev, *, jobs=DEFAULT_JOBS, profile=PROFILE):
     """The release binary of REV: reuse target/ir-receipt/bin/<sha>/<profile>/tlx
-    or build it in a temporary detached worktree (verify.py --baseline's
-    pattern). Returns (sha, path); raises on a revision that does not resolve
-    or build."""
-    sha = git("rev-parse", "--verify", rev + "^{commit}")
-    cache = os.path.join(ROOT, "target", "ir-receipt", "bin", sha, profile)
-    binary = os.path.join(cache, "tlx")
-    if os.path.isfile(binary):
-        return sha, binary
-    os.makedirs(cache, exist_ok=True)
-    print(f"ir_receipt: building {rev} ({sha[:12]}, {profile})", file=sys.stderr)
-    with tempdirs.TemporaryDirectory(prefix="tlx-ir-receipt-build-") as directory:
-        worktree = os.path.join(directory, "tlx")
-        git("worktree", "add", "--detach", worktree, sha)
-        try:
-            env = tlx_env(strip_tlx=True)
-            env = {k: v for k, v in env.items() if not k.startswith("GIT_")}
-            env["CARGO_TARGET_DIR"] = os.path.join(directory, "target")
-            subprocess.run(["cargo", "build", "--profile", profile, "-j", str(jobs)],
-                           cwd=worktree, env=env, check=True)
-            source = os.path.join(env["CARGO_TARGET_DIR"], profile_dir(profile), "tlx")
-            with tempfile.NamedTemporaryFile(dir=cache, delete=False) as output:
-                pending = output.name
-            try:
-                shutil.copy2(source, pending)
-                os.replace(pending, binary)
-            finally:
-                if os.path.exists(pending):
-                    os.unlink(pending)
-        finally:
-            git("worktree", "remove", "--force", worktree)
-    return sha, binary
+    or build it in a temporary detached git worktree. Returns (sha, path);
+    raises on a revision that does not resolve or build."""
+    return build_worktree_binary(
+        rev, profile, jobs,
+        lambda sha: os.path.join(ROOT, "target", "ir-receipt", "bin", sha, profile),
+        log=lambda message: print(f"ir_receipt: {message}", file=sys.stderr))
 
 
 def scratch_specs(specs, directory):

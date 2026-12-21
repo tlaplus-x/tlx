@@ -59,8 +59,8 @@ class Hooks:
     `launch` reserves and launches one offer (the ledger admission checkpoint
     lives with it) and `key` ensures this machine's ssh key exists. Both are
     read when the session is built rather than bound at import, so a unit test
-    that patches the entrypoint's own name -- `cloud_verify.launch_with_quota_wait`
-    or `cloud_verify.ensure_local_key` -- keeps patching what the boot phase
+    that patches the live target -- `cloud.admission.launch_with_quota_wait`
+    or `cloud.transport.ensure_local_key` -- keeps patching what the boot phase
     calls.
     """
     launch: Callable

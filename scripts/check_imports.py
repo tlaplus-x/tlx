@@ -74,19 +74,42 @@ def module_name(name):
     return ".".join(parts) if parts else None
 
 
-def imported_names(tree):
-    """Every module a source imports as `(written name, line)`, function bodies included."""
+def imported_names(tree, package=""):
+    """Every module a source imports as `(resolved name, line)`, function bodies included.
+
+    A relative import (`node.level > 0`) resolves against the importing module's
+    `package`: `from . import b` and `from .b import x` in package `pkg` name
+    `pkg.b` (and `pkg.b.x`), the same names an absolute import would write. The
+    resolver is shared with `verify.py`'s old-revision overlay closure.
+    """
     found = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             found += [(alias.name, node.lineno) for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
-            if node.level or not node.module:
-                continue  # a relative import stays inside the importer's package
+            module = node.module or ""
+            if node.level:
+                parts = package.split(".") if package else []
+                depth = node.level - 1
+                base = parts[:len(parts) - depth] if depth <= len(parts) else []
+                if module:
+                    module = ".".join(base + [module])
+                    found.append((module, node.lineno))
+                else:
+                    module = ".".join(base)
+            elif module:
+                found.append((module, node.lineno))
+            if not module:
+                continue
             for alias in node.names:
-                found.append((node.module + "." + alias.name, node.lineno))  # `from pkg import mod`
-            found.append((node.module, node.lineno))
+                found.append((module + "." + alias.name, node.lineno))  # `from pkg import mod`
     return found
+
+
+def module_imports(path, package=""):
+    """Every module name the Python source at `path` imports, for an overlay closure."""
+    tree = ast.parse(Path(path).read_text(errors="replace"))
+    return {name for name, _ in imported_names(tree, package)}
 
 
 def resolve(name, known):
@@ -130,7 +153,8 @@ def graph(sources):
         if program(tree):
             programs.add(name)
         out = edges.setdefault(name, {})
-        for written, lineno in imported_names(tree):
+        package = name if Path(sources[name][0]).name == "__init__.py" else name.rpartition(".")[0]
+        for written, lineno in imported_names(tree, package):
             target = resolve(written, sources)
             if target is not None and target != name:
                 out.setdefault(target, lineno)

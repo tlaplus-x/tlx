@@ -7,22 +7,6 @@ import shutil
 from modelcheck import manifest
 from tlxlib import ROOT, TP, EXTERNAL_PREFIX, load_oracle, local_path
 
-DEFAULT = [
-    "TeachingConcurrency/SimpleRegular",
-    "cf1s-folklore/cf1s_folklore",
-    "Bakery-Boulangerie/MCBakery",
-    "btree/MCbtree",
-    "lamport_mutex/MCLamportMutex",
-    "transaction_commit/PaxosCommit",
-    "PaxosHowToWinATuringAward/MCPaxosSmall",
-    "ewd998/EWD998PCal",
-    "MultiPaxos-SMR/MultiPaxos_MC_small",
-    "LeastCircularSubstring/MCLeastCircularSubstringMedium",
-    "GameOfLife/GameOfLife",
-    "KeyValueStore/MCKVSSafetySmall",
-]
-
-
 # name: (description, default modes, worker counts)
 TIERS = {
     "startup": ("TLC < 1s", ["compile", "interp"], [1]),

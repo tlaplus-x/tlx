@@ -1,7 +1,8 @@
 """Deterministic TLA+, cfg and helper-module rendering for state specs."""
 import json
 import os
-from modelcheck import fuzz_expr as fx
+from modelcheck.fuzz_expr.constants import EXTENDS, MVS
+from modelcheck.fuzz_expr.render import FIELDS_LINE
 from .constants import CONSTANTS_LINE
 from .model import fair_set_constant
 from .shapes import ok_pred
@@ -94,9 +95,9 @@ def action_call(a):
 def render(s):
     """(module text, cfg text) of spec `s`."""
     vs = [v for v, _ in s.vars]
-    lines = [f"---- MODULE {s.name} ----", f"EXTENDS {fx.EXTENDS}", "CONSTANTS " + ", ".join(fx.MVS + [c for c, _, _ in s.consts]),
+    lines = [f"---- MODULE {s.name} ----", f"EXTENDS {EXTENDS}", "CONSTANTS " + ", ".join(MVS + [c for c, _, _ in s.consts]),
              f"VARIABLES {', '.join(vs)}", f"vars == <<{', '.join(vs)}>>",
-             "Pool == <<" + ", ".join(json.dumps(x) for x in s.pool) + ">>", fx.FIELDS_LINE.rstrip("\n"), RECURSIVE_DEFS, *s.defs]
+             "Pool == <<" + ", ".join(json.dumps(x) for x in s.pool) + ">>", FIELDS_LINE.rstrip("\n"), RECURSIVE_DEFS, *s.defs]
     for o, _, a, b in s.overrides:
         lines += [f"{o} == {a}", f"{o}Alt == {b}"]
     if s.instance:

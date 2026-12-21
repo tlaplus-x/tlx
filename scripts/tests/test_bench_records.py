@@ -6,7 +6,7 @@ from benchmarking import tlcbase as tlcbase_lib
 from benchmarking.baselines import (cached_tlc, content_digest, find_baseline, historical_match,
                                     raw_baseline, seed_baselines)
 from benchmarking.legacy import adopt_legacy, ingest, legacy_rows, measurement_rows, migrate
-from benchmarking.records import (dump, load_records, load_store, normalize, receipt_revisions,
+from benchmarking.records import (load_records, load_store, normalize, receipt_revisions,
                                   store_lock, validate, write_records)
 import copy
 import contextlib
@@ -22,7 +22,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from benchmarking import bench_records as br
+from benchmarking import bench_records as br, cohorts, performance_doc
 
 
 class RecordsTest(unittest.TestCase):
@@ -48,7 +48,7 @@ class RecordsTest(unittest.TestCase):
         sample = {'model': 'M', 'args': ['-compile'], 'result': 'success',
                   'wall_s': 1, 'cpu_s': 1, 'distinct': 1}
         ordinary = normalize(header, sample, 'bench/profile.json', '/models/M')
-        self.assertTrue(br.eligible(ordinary))
+        self.assertTrue(cohorts.eligible(ordinary))
         cases = [({**header, 'diagnostic': True}, sample),
                  ({**header, 'kind': 'profile'}, sample),
                  (header, {**sample, 'raw_stats': {'phases': {'search': 1}}}),
@@ -59,7 +59,7 @@ class RecordsTest(unittest.TestCase):
                 validate(record)
                 self.assertEqual(record['metrics']['cpu_s'], 1)
                 self.assertIn('diagnostic', record['category'])
-                self.assertFalse(br.eligible(record))
+                self.assertFalse(cohorts.eligible(record))
 
     def test_load_store_unreadable_files_are_scoped_per_call(self):
         corrupt_root = self.root / 'corrupt-root'
@@ -212,7 +212,7 @@ class RecordsTest(unittest.TestCase):
                     self.assertEqual(baselines.reusable(entry), rejected is tx)
                     baselines.attach_baselines([tx, tc])
                     self.assertIsNone(tx['baseline'])
-                    report = br.render([tx, tc], {'models': []}, baseline_inputs={
+                    report = performance_doc.render([tx, tc], {'models': []}, baseline_inputs={
                         'M': {'content_digest': 'input', 'tlc_version': 'tlc-version'}})
                     self.assertIn('No eligible records with a matching TLC baseline.', report)
                     if rejected is tc:
@@ -251,13 +251,13 @@ class RecordsTest(unittest.TestCase):
             return r
         sample = dict(result='success', distinct=10, wall=1, cpu=1, rss=1)
         complete = {'complete': True, 'completed_samples': 3}
-        self.assertTrue(br.eligible(row([{**sample, 'exit': 0}] * 3, complete)))
-        self.assertFalse(br.eligible(row([{**sample, 'exit': 101}] * 3, complete)))
-        self.assertFalse(br.eligible(row([sample] * 3, complete)))
-        self.assertFalse(br.eligible(row([{**sample, 'exit': 0}] * 2 + [sample],
+        self.assertTrue(cohorts.eligible(row([{**sample, 'exit': 0}] * 3, complete)))
+        self.assertFalse(cohorts.eligible(row([{**sample, 'exit': 101}] * 3, complete)))
+        self.assertFalse(cohorts.eligible(row([sample] * 3, complete)))
+        self.assertFalse(cohorts.eligible(row([{**sample, 'exit': 0}] * 2 + [sample],
                                         {'complete': False, 'completed_samples': 2})))
         legacy = row([sample] * 3)  # no exit recorded, no completeness verdict
-        self.assertTrue(br.eligible(legacy))
+        self.assertTrue(cohorts.eligible(legacy))
         self.assertNotIn('sample_results', legacy['provenance'])
 
     def test_ab_revision_is_stated_never_inferred_from_the_label(self):
@@ -370,7 +370,7 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(row_v012['provenance']['revision_source'], 'cloud receipt 2026-11-28-host')
         self.assertEqual(row_v012['raw_result']['samples'], run_row['samples'])
         self.assertEqual(row_v012['raw_result']['warmups'], run_row['warmups'])
-        self.assertEqual(br.reduction_note(row_v012), 'symmetry')
+        self.assertEqual(performance_doc.reduction_note(row_v012), 'symmetry')
         # 2. Both --bin= and --base-bin= are attributed independently.
         ab = self.root / 'bench/history/ab.json'
         ab.write_text(json.dumps({'suite': True, 'repeat': 1, 'commit': 'checkout-sha',
@@ -503,8 +503,8 @@ class RecordsTest(unittest.TestCase):
         # The -stats layout dump is JIT tuning text, not measurement evidence.
         self.assertEqual(row['raw_result']['stats'], {'s': 1})
         # Disk telemetry vectors are not sample dicts: the report reads them without raising.
-        self.assertEqual(br.optimizations(row), ())
-        self.assertEqual(br.reduction_note(row), 'unknown')
+        self.assertEqual(performance_doc.optimizations(row), ())
+        self.assertEqual(performance_doc.reduction_note(row), 'unknown')
         capped = {'wall_s': 1.0, 'result': 'success', 'cmd': '-compile -workers 4 -maxmem 100M'}
         self.assertIn('beyond-memory', normalize(h, capped, 'bench/history/disk-x.json',
                                                 '/models/M/runs/new max 0.25', model='M', mode='-compile')['category'])
@@ -554,17 +554,17 @@ class RecordsTest(unittest.TestCase):
         r, = migrate(self.root)
         self.assertEqual(r['samples']['wall_s'], [2, 3])
         self.assertEqual(r['counts']['result'], 'success')
-        self.assertFalse(br.eligible(r))
+        self.assertFalse(cohorts.eligible(r))
         self.assertEqual(r['provenance']['repetitions'], {'requested': 3, 'completed': 2})
         # Refresh completeness even when preserving an existing verified identity.
         del r['provenance']['repetitions']
         write_records([r], self.root)
         r, = migrate(self.root)
-        self.assertFalse(br.eligible(r))
+        self.assertFalse(cohorts.eligible(r))
         h['runs']['M']['walls'].append(4)
         path.write_text(json.dumps(h))
         r, = migrate(self.root)
-        self.assertTrue(br.eligible(r))
+        self.assertTrue(cohorts.eligible(r))
 
     def test_suite_expectation_failures_survive_ingest_migration_and_render(self):
         from benchmarking import suite_run
@@ -588,11 +588,11 @@ class RecordsTest(unittest.TestCase):
                 self.assertEqual(stored['provenance']['count_problems'], raw['count_problems'])
                 self.assertEqual(stored['counts']['result'], samples[-1]['result'])
                 self.assertEqual(stored['samples']['wall_s'], raw['walls'])
-                self.assertFalse(br.eligible(stored))
+                self.assertFalse(cohorts.eligible(stored))
                 self.assertEqual(store.evidence(stored)[0], 0)
-                report = br.render([stored], {'models': [{'id': entry['model']}]})
+                report = performance_doc.render([stored], {'models': [{'id': entry['model']}]})
                 self.assertIn('excluded expectation mismatches: 1', report)
-                self.assertIn(br.store_file(stored), report)
+                self.assertIn(performance_doc.store_file(stored), report)
                 self.assertNotIn('| ' + entry['model'], report.split('## Coverage and gaps')[0])
                 # Replay repairs a canonical row written by the old normalizer,
                 # even when migration preserves its verified input identity.
@@ -601,18 +601,18 @@ class RecordsTest(unittest.TestCase):
                 (self.root / 'bench/suite.json').write_text(json.dumps({'models': []}))
                 (self.root / 'bench/report-policy.json').write_text(
                     json.dumps({'stale_after_revisions': 20, 'ages': {}}))
-                (self.root / 'docs/performance.md').write_text(br.render([r], {'models': []}, ages={}))
+                (self.root / 'docs/performance.md').write_text(performance_doc.render([r], {'models': []}, ages={}))
                 self.assertTrue(any('expectation diagnostics differ' in p for p in br.check(self.root)))
                 repaired, = migrate(self.root)
                 self.assertEqual(repaired['provenance']['count_problems'], raw['count_problems'])
-                self.assertFalse(br.eligible(repaired))
+                self.assertFalse(cohorts.eligible(repaired))
                 # An explicit successful recheck can clear that diagnosis.
                 h['runs']['M']['count_problems'] = []
                 source.write_text(json.dumps(h))
                 write_records([repaired], self.root)
                 repaired, = migrate(self.root)
                 self.assertEqual(repaired['provenance']['count_problems'], [])
-                self.assertTrue(br.eligible(repaired))
+                self.assertTrue(cohorts.eligible(repaired))
 
     def test_expected_complete_verdicts_and_legacy_rows_remain_eligible(self):
         from benchmarking import suite_run
@@ -622,12 +622,12 @@ class RecordsTest(unittest.TestCase):
             raw = suite_run.record_of(entry, [{'result': verdict, 'wall_s': 1}], {})
             self.assertEqual(raw['count_problems'], [])
             r = normalize({'commit': 'abc'}, raw, 'bench/checked.json', '/runs/M')
-            self.assertTrue(br.eligible(r))
+            self.assertTrue(cohorts.eligible(r))
             self.assertEqual(store.evidence(r)[0], 2)
             del raw['count_problems']
             r = normalize({'commit': 'abc'}, raw, 'bench/old.json', '/runs/M')
             self.assertNotIn('count_problems', r['provenance'])
-            self.assertTrue(br.eligible(r))
+            self.assertTrue(cohorts.eligible(r))
 
     def test_expectation_diagnostics_are_validated_and_cannot_replace_good_evidence(self):
         good = self.record()
@@ -679,7 +679,6 @@ class RecordsTest(unittest.TestCase):
         stored = json.loads(path.read_text())
         self.assertEqual(stored['measurement']['provenance']['adoption'], {'method': 'exact oracle match'})
         self.assertEqual(stored['key'], store.measurement_key(r))
-        self.assertEqual(baselines.seeded_store([r], self.root)[path], stored)
         seed_baselines([r], self.root)
         self.assertEqual(json.loads(path.read_text()), stored)
 
@@ -1583,17 +1582,17 @@ class RecordsTest(unittest.TestCase):
         # The reduced default-mode row carries the unreduced twin's own timing:
         # the factor is quotable because both were measured on one instance.
         reduced, companion = self.twin_pair()
-        text = br.render([reduced, companion], {'models': []})
-        detail = text.split('## ' + br.SECTIONS[1])[1].split('\n## ')[0]
+        text = performance_doc.render([reduced, companion], {'models': []})
+        detail = text.split('## ' + performance_doc.SECTIONS[1])[1].split('\n## ')[0]
         self.assertIn('| -tlc twin s | -tlc / default |', detail)
         self.assertIn('| 9.00 | 9.00× |', detail)
         self.assertIn('-tlc / default` divides it', text)
         # Every published number is named by its record: the twin time/factor
         # cite the `-tlc` row in the same row's Evidence column.
         self.assertIn('-tlc twin (', detail)
-        self.assertIn(br.store_file(companion), detail)
+        self.assertIn(performance_doc.store_file(companion), detail)
         # A store without a twin renders exactly the old header and no new prose.
-        alone = br.render([reduced], {'models': []})
+        alone = performance_doc.render([reduced], {'models': []})
         self.assertNotIn('-tlc twin', alone)
         self.assertNotIn('-tlc / default', alone)
 
@@ -1618,12 +1617,12 @@ class RecordsTest(unittest.TestCase):
         }
         for label, change in changes.items():
             with self.subTest(change=label):
-                self.assertNotIn('-tlc twin', br.render([reduced, {**companion, **change}], {'models': []}))
+                self.assertNotIn('-tlc twin', performance_doc.render([reduced, {**companion, **change}], {'models': []}))
         # Equal recorded cache conditions are part of what makes a twin match.
         cache = {'mode': 'fresh-per-model', 'initial_state': 'empty', 'warmup': True}
         same_cache = ([{**reduced, 'provenance': {**reduced['provenance'], 'cache': cache}},
                        {**companion, 'provenance': {**companion['provenance'], 'cache': cache}}])
-        self.assertIn('-tlc twin', br.render(same_cache, {'models': []}))
+        self.assertIn('-tlc twin', performance_doc.render(same_cache, {'models': []}))
 
     def test_an_unknown_pairing_dimension_on_both_sides_is_not_paired(self):
         # `None == None` is not evidence: two rows that both omit the machine
@@ -1640,17 +1639,17 @@ class RecordsTest(unittest.TestCase):
         }
         for label, change in cases.items():
             with self.subTest(change=label):
-                text = br.render([change(reduced), change(companion)], {'models': []})
+                text = performance_doc.render([change(reduced), change(companion)], {'models': []})
                 self.assertNotIn('-tlc twin', text)
                 self.assertNotIn('-tlc / default', text)
         # Rejected evidence cannot label a published ratio either.
         rejected = {**companion, 'provenance': {**companion['provenance'], 'count_problems': ['1 != 2']}}
-        self.assertNotIn('-tlc twin', br.render([reduced, rejected], {'models': []}))
+        self.assertNotIn('-tlc twin', performance_doc.render([reduced, rejected], {'models': []}))
         unfinished = {**companion, 'counts': {**companion['counts'], 'result': 'timeout'}}
-        self.assertNotIn('-tlc twin', br.render([reduced, unfinished], {'models': []}))
+        self.assertNotIn('-tlc twin', performance_doc.render([reduced, unfinished], {'models': []}))
         # A reduced compiled row has no `default`-mode twin by this protocol.
         compiled, _ = self.twin_pair(default={'mode': '-compile'})
-        self.assertNotIn('-tlc twin', br.render([compiled, companion], {'models': []}))
+        self.assertNotIn('-tlc twin', performance_doc.render([compiled, companion], {'models': []}))
 
     def test_a_newer_twin_on_another_revision_does_not_hide_the_matching_one(self):
         # The report's latest-per-key selection does not key by revision, so a
@@ -1658,10 +1657,10 @@ class RecordsTest(unittest.TestCase):
         # revision's twin from the pairing lookup.
         reduced, companion = self.twin_pair()
         newer = {**companion, 'id': 'newer', 'date': '2026-11-01', 'revision': 'newrev'}
-        detail = br.render([reduced, companion, newer], {'models': []}).split('## ' + br.SECTIONS[1])[1].split('\n## ')[0]
+        detail = performance_doc.render([reduced, companion, newer], {'models': []}).split('## ' + performance_doc.SECTIONS[1])[1].split('\n## ')[0]
         self.assertIn('| 9.00 | 9.00× |', detail)
-        self.assertIn(br.store_file(companion), detail)
-        self.assertNotIn(br.store_file(newer), detail)
+        self.assertIn(performance_doc.store_file(companion), detail)
+        self.assertNotIn(performance_doc.store_file(newer), detail)
 
     def test_compile_with_tlc_serves_as_unreduced_twin_and_yields_to_newer_or_tied_tlc(self):
         # A `-compile` record with `args: ["-tlc"]` and `compatibility: True`
@@ -1671,9 +1670,9 @@ class RecordsTest(unittest.TestCase):
             default={'args': ['-maxmem', '512']},
             twin={'mode': '-compile', 'args': ['-tlc', '-maxmem', '512'], 'compatibility': True},
         )
-        detail = br.render([reduced, compile_twin], {'models': []}).split('## ' + br.SECTIONS[1])[1].split('\n## ')[0]
+        detail = performance_doc.render([reduced, compile_twin], {'models': []}).split('## ' + performance_doc.SECTIONS[1])[1].split('\n## ')[0]
         self.assertIn('| 9.00 | 9.00× |', detail)
-        self.assertIn(br.store_file(compile_twin), detail)
+        self.assertIn(performance_doc.store_file(compile_twin), detail)
         # Missing `-tlc`, compatibility != True, or differing extra args must not pair.
         for label, over in (
                 ('no -tlc arg', {'args': ['-maxmem', '512'], 'compatibility': True}),
@@ -1686,23 +1685,23 @@ class RecordsTest(unittest.TestCase):
                                         twin={'mode': '-compile', **over})
                 if label == 'compatibility absent':
                     bad['configuration'].pop('compatibility', None)
-                self.assertNotIn('-tlc twin', br.render([reduced, bad], {'models': []}))
+                self.assertNotIn('-tlc twin', performance_doc.render([reduced, bad], {'models': []}))
         # A default row that already passes `-tlc` is not paired with a twin.
         default_tlc, _ = self.twin_pair(default={'args': ['-tlc', '-maxmem', '512']})
-        self.assertNotIn('-tlc twin', br.render([default_tlc, compile_twin], {'models': []}))
+        self.assertNotIn('-tlc twin', performance_doc.render([default_tlc, compile_twin], {'models': []}))
         # Precedence between `-compile -tlc` and dedicated `-tlc`: newer date wins;
         # on an exact date tie, dedicated `-tlc` wins.
         _, dedicated = self.twin_pair(default={'args': ['-maxmem', '512']},
                                       twin={'mode': '-tlc', 'args': ['-maxmem', '512'], 'walls': [12.0, 12.0, 12.0]})
         dedicated['id'] = 'dedicated-tlc'
         # Equal date -> dedicated `-tlc` wins.
-        self.assertEqual(br.unreduced_twin(reduced, br.unreduced_twins([compile_twin, dedicated]))['id'], 'dedicated-tlc')
+        self.assertEqual(cohorts.unreduced_twin(reduced, cohorts.unreduced_twins([compile_twin, dedicated]))['id'], 'dedicated-tlc')
         # Newer `-compile -tlc` beats older `-tlc`.
         newer_compile = {**compile_twin, 'id': 'newer-compile', 'date': '2026-10-08'}
-        self.assertEqual(br.unreduced_twin(reduced, br.unreduced_twins([newer_compile, dedicated]))['id'], 'newer-compile')
+        self.assertEqual(cohorts.unreduced_twin(reduced, cohorts.unreduced_twins([newer_compile, dedicated]))['id'], 'newer-compile')
         # Newer `-tlc` beats older `-compile -tlc`.
         newer_dedicated = {**dedicated, 'id': 'newer-tlc', 'date': '2026-10-09'}
-        self.assertEqual(br.unreduced_twin(reduced, br.unreduced_twins([newer_compile, newer_dedicated]))['id'], 'newer-tlc')
+        self.assertEqual(cohorts.unreduced_twin(reduced, cohorts.unreduced_twins([newer_compile, newer_dedicated]))['id'], 'newer-tlc')
 
     def test_report_sections_ratios_and_gaps(self):
         tx = self.record(category=['corpus', 'compiled'], content_digest='digest')
@@ -1710,15 +1709,15 @@ class RecordsTest(unittest.TestCase):
         tc['metrics']['wall_s'] = 9
         tc['id'] += '-tlc'
         tx['baseline'] = tc['id']
-        text = br.render([tx, tc], {'models': [{'id': 'M'}, {'id': 'missing'}]}, stale_after=20)
-        positions = [text.index('## ' + s) for s in br.SECTIONS]
+        text = performance_doc.render([tx, tc], {'models': [{'id': 'M'}, {'id': 'missing'}]}, stale_after=20)
+        positions = [text.index('## ' + s) for s in performance_doc.SECTIONS]
         self.assertEqual(positions, sorted(positions))
         self.assertIn('3.00×', text)
         self.assertIn('missing', text)
         self.assertIn('No eligible records', text)  # no invented default result
         self.assertIn('../bench/records/', text)
         tc['workers'] = 8
-        self.assertNotIn('3.00×', br.render([tx, tc], {'models': []}))
+        self.assertNotIn('3.00×', performance_doc.render([tx, tc], {'models': []}))
 
     def test_deprecated_compile_cohorts_are_omitted_from_summary(self):
         # Historical standalone `-compile` runs are preserved in the deprecated
@@ -1728,7 +1727,7 @@ class RecordsTest(unittest.TestCase):
         tc['metrics']['wall_s'] = 9
         tc['id'] += '-tlc'
         tx['baseline'] = tc['id']
-        text = br.render([tx, tc], {'models': []})
+        text = performance_doc.render([tx, tc], {'models': []})
         summary = text.split('## Summary')[1].split('\n## ')[0]
         self.assertNotIn('-compile', summary)
         self.assertIn('No eligible records with a matching TLC baseline.', summary)
@@ -1746,11 +1745,11 @@ class RecordsTest(unittest.TestCase):
         tc['metrics']['rss_mib'] = 400.0
         tc['id'] += '-tlc'
         tx['baseline'] = tc['id']
-        text = br.render([tx, tc], {'models': []})
+        text = performance_doc.render([tx, tc], {'models': []})
         summary = text.split('## Summary')[1].split('## ')[0]
         self.assertIn('Median TLC / tlx RSS', summary)
         self.assertIn('| 3.00× | 3.00–3.00× | 4.00× | 4.00–4.00× |', summary)
-        detail = text.split('## ' + br.SECTIONS[1])[1].split('## ')[0]
+        detail = text.split('## ' + performance_doc.SECTIONS[1])[1].split('## ')[0]
         self.assertIn('TLC RSS MiB', detail)
         # TLC wall/CPU, TLC RSS, wall ratio, RSS ratio: a 400 MiB baseline
         # against a 100 MiB tlx row is a 4× footprint reduction.
@@ -1768,10 +1767,10 @@ class RecordsTest(unittest.TestCase):
             with self.subTest(tlx_rss=tlx_rss, tlc_rss=tlc_rss):
                 tx['metrics']['rss_mib'] = tlx_rss
                 tc['metrics']['rss_mib'] = tlc_rss
-                text = br.render([tx, tc], {'models': []})
+                text = performance_doc.render([tx, tc], {'models': []})
                 summary = text.split('## Summary')[1].split('## ')[0]
                 self.assertIn('| 3.00× | 3.00–3.00× | — | — |', summary)
-                detail = text.split('## ' + br.SECTIONS[1])[1].split('## ')[0]
+                detail = text.split('## ' + performance_doc.SECTIONS[1])[1].split('## ')[0]
                 # The tlx footprint cell follows the same unknown rule as the
                 # ratio and the TLC cell: a stored zero is not 0.00 MiB.
                 if tlx_rss in (None, 0):
@@ -1813,7 +1812,7 @@ class RecordsTest(unittest.TestCase):
         # A row whose record names the optimization is labelled with it, and the
         # group it belongs to counts it.
         tx = self.reduced_row([{'optimizations': line}], category=['corpus'], baseline='baseline')
-        text = br.render([tx, baseline], {'models': []})
+        text = performance_doc.render([tx, baseline], {'models': []})
         self.assertIn('tlx optimizations', text)
         self.assertIn('| Models with recorded optimizations |', text)
         self.assertIn('| ' + line[0] + ' |', text)
@@ -1824,13 +1823,13 @@ class RecordsTest(unittest.TestCase):
         # counts happen to equal the baseline keeps its label.
         counts_unlike = self.reduced_row([{'optimizations': []}], category=['corpus'], baseline='baseline')
         counts_unlike['counts']['distinct'] = 11
-        text = br.render([counts_unlike, baseline], {'models': []})
+        text = performance_doc.render([counts_unlike, baseline], {'models': []})
         self.assertIn('| none |', text)
         self.assertNotIn(line[0], text)
 
         counts_like = self.reduced_row([{'optimizations': line}], category=['corpus'], baseline='baseline')
         self.assertEqual(counts_like['counts']['distinct'], baseline['counts']['distinct'])
-        self.assertIn(line[0], br.render([counts_like, baseline], {'models': []}))
+        self.assertIn(line[0], performance_doc.render([counts_like, baseline], {'models': []}))
 
     def test_a_sample_without_the_optimizations_key_is_unknown_not_none(self):
         # Older compatible samples simply do not carry the key. That is "the
@@ -1847,24 +1846,24 @@ class RecordsTest(unittest.TestCase):
                 tx = self.reduced_row(samples, category=['corpus'], baseline='baseline')
                 if not samples:
                     tx['raw_result'] = {}
-                text = br.render([tx, baseline], {'models': []})
+                text = performance_doc.render([tx, baseline], {'models': []})
                 self.assertIn('| unknown |', text)
                 self.assertNotIn('| none |', text)
 
         # Explicitly recorded, and explicitly empty, is `none`.
         tx = self.reduced_row([{'optimizations': []}], category=['corpus'], baseline='baseline')
-        self.assertIn('| none |', br.render([tx, baseline], {'models': []}))
+        self.assertIn('| none |', performance_doc.render([tx, baseline], {'models': []}))
 
         # A record with no per-sample detail at all is unknown too.
         tx['raw_result'] = {}
-        self.assertIn('| unknown |', br.render([tx, baseline], {'models': []}))
+        self.assertIn('| unknown |', performance_doc.render([tx, baseline], {'models': []}))
 
     def test_report_states_the_timing_and_cache_conditions(self):
         # The timed value follows a discarded warm-up in the same process
         # sequence, and the native cache is not isolated per configuration, so
         # the report may not call the discarded run cold (benchmarking.md
         # section 1 owns the protocol).
-        text = br.render([self.record(category=['corpus'])], {'models': []})
+        text = performance_doc.render([self.record(category=['corpus'])], {'models': []})
         self.assertIn('each timed sample is a separate process run that follows a discarded warm-up', text)
         self.assertIn('not a cold-cache measurement', text)
         self.assertIn('instead of being isolated per configuration', text)
@@ -1876,7 +1875,7 @@ class RecordsTest(unittest.TestCase):
     def test_incomplete_current_key_is_a_coverage_gap(self):
         tc = self.record(tool='tlc', mode='-tlc', content_digest='d', tlc_version='v')
         tc['counts']['result'] = 'timeout'
-        text = br.render([tc], {'models': [{'id': 'M'}]}, baseline_inputs={'M': {'content_digest': 'd', 'tlc_version': 'v'}})
+        text = performance_doc.render([tc], {'models': [{'id': 'M'}]}, baseline_inputs={'M': {'content_digest': 'd', 'tlc_version': 'v'}})
         self.assertIn('missing/stale baseline key', text)
         self.assertNotIn('current input key recorded', text)
 
@@ -1889,9 +1888,9 @@ class RecordsTest(unittest.TestCase):
                 r['configuration']['cgroup_mib'] = cgroup
                 r['metrics']['wall_s'] = 8 if workers == 1 else 2
                 records.append(r)
-        text = br.render(records, {'models': []})
+        text = performance_doc.render(records, {'models': []})
         self.assertIn('50.00%', text)
-        self.assertNotEqual(br.scaling_identity(records[0]), br.scaling_identity(records[2]))
+        self.assertNotEqual(cohorts.scaling_identity(records[0]), cohorts.scaling_identity(records[2]))
 
     def test_historical_markdown_is_frozen_even_after_remigration(self):
         path = self.root / 'bench/results.md'
@@ -2128,11 +2127,12 @@ class LibraryBoundary(unittest.TestCase):
                     imported.add(node.module.split('.')[0])
             self.assertEqual(imported & set(self.ENTRYPOINTS), set(), module.__name__)
 
-    def test_entrypoint_reexports_the_library_names_callers_still_import(self):
-        for name in ('ROOT', 'COMPLETE', 'load_records', 'validate', 'normalize', 'digest', 'dump',
-                     'content_digest', 'cached_tlc', 'ingest', 'migrate',
-                     'generate', 'check', 'render', 'eligible'):
-            self.assertTrue(hasattr(br, name), name)
+    def test_entrypoint_keeps_only_its_own_commands(self):
+        for name in ('generate', 'check', 'policy', 'migrate_command', 'store_text', 'require_store',
+                     'loose_key'):
+            self.assertTrue(callable(getattr(br, name, None)), name)
+        for name in ('COMPLETE', 'cached_tlc', 'ingest', 'eligible', 'flagship', 'paired_rows'):
+            self.assertFalse(hasattr(br, name), name)
 
 
 
@@ -2332,7 +2332,7 @@ class ColdCacheReportAndStandaloneIngestTest(unittest.TestCase):
 
     def test_zero_cold_records_render_byte_identical_to_warm_only(self):
         tc, warm, _ = self._pair()
-        text = br.render([tc, warm], {'models': []})
+        text = performance_doc.render([tc, warm], {'models': []})
         self.assertNotIn('Cold wall s', text)
         self.assertNotIn('TLC / cold', text)
         self.assertNotIn('`default` (cold)', text)
@@ -2340,7 +2340,7 @@ class ColdCacheReportAndStandaloneIngestTest(unittest.TestCase):
 
     def test_cold_summary_and_twin_columns_render_and_fail_closed_on_mismatch(self):
         tc, warm, cold = self._pair(warm_wall=1.0, cold_wall=2.0, tlc_wall=10.0)
-        text = br.render([tc, warm, cold], {'models': []}, stale_after=20, ages={'abc1234': 0})
+        text = performance_doc.render([tc, warm, cold], {'models': []}, stale_after=20, ages={'abc1234': 0})
         self.assertIn('corpus / SA5.4XLARGE32 / `default` (cold) / 1', text)
         self.assertIn('| TLC / tlx | Cold wall s | TLC / cold | TLC / tlx RSS |', text)
         self.assertIn('| 10.00× | 2.00 | 5.00× |', text)
@@ -2353,7 +2353,7 @@ class ColdCacheReportAndStandaloneIngestTest(unittest.TestCase):
         ):
             with self.subTest(case=label):
                 tc2, warm2, cold2 = self._pair(**kw)
-                text2 = br.render([tc2, warm2, cold2], {'models': []})
+                text2 = performance_doc.render([tc2, warm2, cold2], {'models': []})
                 self.assertIn('| 10.00× | — | — |', text2)
                 self.assertNotIn(f'/ [cold](../{store.record_path(cold2)})', text2)
 

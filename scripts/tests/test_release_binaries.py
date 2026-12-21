@@ -9,6 +9,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import render_homebrew_formula
 import tempdirs
+import testkit
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / '.github/workflows/release.yml'
@@ -44,20 +45,6 @@ def workspace_field(root_manifest: dict, cli_manifest: dict, field: str) -> str:
     if isinstance(value, dict) and value.get('workspace'):
         return root_manifest['workspace']['package'][field]
     return value
-
-
-def split_workflow_jobs(text: str) -> dict[str, str]:
-    """Slice ``.github/workflows/release.yml`` into per-job text blocks."""
-    jobs_start = text.index('\njobs:\n') + len('\njobs:\n')
-    jobs_text = text[jobs_start:]
-    matches = list(re.finditer(r'^  ([A-Za-z0-9_-]+):\n', jobs_text, re.MULTILINE))
-    sections: dict[str, str] = {}
-    for idx, match in enumerate(matches):
-        name = match.group(1)
-        start = match.start()
-        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(jobs_text)
-        sections[name] = jobs_text[start:end]
-    return sections
 
 
 def parse_job_permissions(job_text: str) -> dict[str, str]:
@@ -141,7 +128,7 @@ class ReleaseBinariesContract(unittest.TestCase):
         # Least-privilege permissions: read at top level, exact per-job scopes only.
         self.assertIn('\npermissions:\n  contents: read\n', text)
         self.assertNotIn('pull-requests:', text)
-        jobs = split_workflow_jobs(text)
+        jobs = testkit.split_workflow_jobs(text)
         self.assertEqual(
             set(jobs.keys()),
             {'resolve', 'build', 'publish', 'publish-crates', 'publish-homebrew-tap'},
@@ -170,7 +157,7 @@ class ReleaseBinariesContract(unittest.TestCase):
 
     def test_publish_stages_checksummed_installer_and_homebrew_formula(self):
         text = WORKFLOW.read_text(encoding='utf-8')
-        publish = split_workflow_jobs(text)['publish']
+        publish = testkit.split_workflow_jobs(text)['publish']
 
         # The installer and its generator come from the resolved release commit,
         # checked out into a subdirectory so `dist/` survives.
@@ -236,7 +223,7 @@ class ReleaseBinariesContract(unittest.TestCase):
 
     def test_publish_crates_and_homebrew_tap_job_contracts(self):
         text = WORKFLOW.read_text(encoding='utf-8')
-        jobs = split_workflow_jobs(text)
+        jobs = testkit.split_workflow_jobs(text)
 
         publish = jobs['publish']
         self.assertIn('name: release-homebrew', publish)
@@ -286,7 +273,7 @@ class ReleaseBinariesContract(unittest.TestCase):
         import textwrap
 
         text = WORKFLOW.read_text(encoding='utf-8')
-        tap_job = split_workflow_jobs(text)['publish-homebrew-tap']
+        tap_job = testkit.split_workflow_jobs(text)['publish-homebrew-tap']
         match = re.search(
             r'python3 - "\$VERSION" "\$work/tap/Formula/tlx\.rb" "src/scripts" <<\'PY\'\n(.*?)\n[ \t]+PY',
             tap_job,
@@ -325,6 +312,12 @@ class ReleaseBinariesContract(unittest.TestCase):
             )
             self.assertEqual(upgrade.returncode, 0, upgrade.stdout + upgrade.stderr)
             self.assertEqual(upgrade.stdout.strip(), 'update:0.2.1')
+
+            formula_path.write_text(formula_path.read_text(encoding='utf-8').replace('version "0.2.1"', 'version "0.2.0"'), encoding='utf-8')
+            mismatch = subprocess.run([sys.executable, '-c', script, '0.2.2', str(formula_path), scripts_dir],
+                                      cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(mismatch.returncode, 0, mismatch.stdout + mismatch.stderr)
+            self.assertNotIn('update:', mismatch.stdout)
 
 
 if __name__ == '__main__':

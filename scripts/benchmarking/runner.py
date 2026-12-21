@@ -14,14 +14,12 @@ measure stays with the pass that decides it.
 import json
 import os
 import re
-import shutil
 import sys
 
 from benchmarking import bench_budget
 from benchmarking import machine as bench_machine
 from benchmarking import measurement as bench_measure
 from benchmarking import models as bench_models
-import tempdirs
 from tlxlib import ROOT, build_tlx, interp_args, run_proc
 
 #: Where a runner's raw output lives (`bench.py run`, `tlcbase`, `suite`,
@@ -170,18 +168,6 @@ def wait_builds(cache):
             with open(os.path.join(d, "build.lock"), "a") as f:
                 fcntl.flock(f, fcntl.LOCK_EX)
                 fcntl.flock(f, fcntl.LOCK_UN)
-
-
-def tlx_cold(m, args, timeout, exe=None, env=None):
-    """One run of tlx with an empty TLX_CACHE (as a user's first run), then
-    waiting for its background C build outside the measured time."""
-    cache = tempdirs.mkdtemp(prefix="tlx-bench-cold-")
-    try:
-        r = tlx(m, args, timeout, exe=exe, env={**(env or {}), "TLX_CACHE": cache})
-        wait_builds(cache)
-    finally:
-        shutil.rmtree(cache, ignore_errors=True)
-    return r
 
 
 def finish_bench(result):

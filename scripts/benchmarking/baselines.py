@@ -22,9 +22,9 @@ import statistics
 import time
 
 from benchmarking import machine as bench_machine
-from benchmarking.records import (BASELINES, COMPLETE, ROOT, STORE, VERSION, digest, dump, evidence, instance_info,
+from benchmarking.records import (BASELINES, COMPLETE, ROOT, VERSION, digest, dump, evidence, instance_info,
                                   exit_ok, key_complete, key_id, measurement_key, normalize, peak_rss, scalar,
-                                  record_of_record, record_path, store_files, store_stem, validate)
+                                  record_path, store_files, validate)
 from harness.storage import file_lock
 from tlxlib import CORPUS_ROOT_CWD, model_cwd
 
@@ -285,19 +285,6 @@ def store_baseline(record, root=ROOT):
         dump(path, entry)
         return True
     return False
-
-
-def seeded_store(records, root=ROOT):
-    """The store `seed_baselines` would leave behind for these records, unread and unwritten."""
-    store = {}
-    for r in records:
-        if r.get('tool') != 'tlc':
-            continue
-        path, _ = baseline_file(r, root)
-        entry = store_entry(r)
-        if path not in store or stronger(entry, store[path]):
-            store[path] = entry
-    return store
 
 
 def seed_baselines(records, root=ROOT):

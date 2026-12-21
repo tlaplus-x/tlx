@@ -12,14 +12,13 @@ import contextlib, io, json, os, signal, sys, tempfile, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from cloud import cloud_common
-from cloud import cloud_common
-from cloud import ledger as cloud_ledger, admission as cloud_admission, config as cloud_config
+from cloud import ledger as cloud_ledger, admission as cloud_admission, config as cloud_config, transport as cloud_transport
 from cloud import cloud_tencent
 from cloud import remote as cloud_remote
 import cloud_verify as cv
 import testkit
-from cloud.cloud_common import CloudStop, Offer, SkipOffer, SlotHolder
+from cloud.config import (AccountError, CloudStop, CONFIG_ENV, INFRA_FAIL, InfraError, Offer,
+                          ProviderQuotaFull, SkipOffer, SlotHolder, cloud_limits, mask_identity)
 
 FAKE_CONFIG = {"tencent": {"arn": "qcs::cam:100000000001:uin/100000000002", "profile": "tlx-test",
                            "selfterm_role": "tlx-verify-selfterm", "spot_instance_quota": 3}}
@@ -95,7 +94,7 @@ class DeadBootProvider(FakeProvider):
 
     def wait_ready(self, m):
         if m.id in self.dead:
-            raise cloud_common.InfraError("ssh did not come up (ports 22, 443, 2222)")
+            raise InfraError("ssh did not come up (ports 22, 443, 2222)")
         m.ip = "192.0.2.1"
 
     def terminate(self, m):
@@ -152,12 +151,12 @@ class LedgerCase(testkit.GuardedTestCase):
     def admitter(self, provider, share=1, quota=3, wait="0", clock=None, cancel=None):
         a = self.args("--wait-quota", wait)
         clock = clock or testkit.FakeClock()
-        return cv.Admitter(provider, "tencent", "worker", "spot", {"spot_instance_quota": quota}, share,
+        return cloud_admission.Admitter(provider, "tencent", "worker", "spot", {"spot_instance_quota": quota}, share,
                            a.wait_quota, a.wait_auto, cancel, monotonic=clock, sleep=clock.sleep,
-                           view=lambda: (cv.slot_view(provider)[0], time.time())), a, clock
+                           view=lambda: (cloud_admission.slot_view(provider)[0], time.time())), a, clock
 
     def launch(self, provider, admitter, a, cancel=None):
-        return cv.launch_with_quota_wait(provider, Machine(), [], False, a, self.ledger, "worker", set(), admitter, cancel)
+        return cloud_admission.launch_with_quota_wait(provider, Machine(), [], False, a, self.ledger, "worker", set(), admitter, cancel)
 
 
 class Counting(LedgerCase):
@@ -167,7 +166,7 @@ class Counting(LedgerCase):
             + holders("d", market="on-demand")
         rows = [
             {"owner": "e", "time": now - 30, "instance": None, "provider": "tencent", "status": "reserved", "max_minutes": 60},
-            {"owner": "f", "time": now - 2 * cv.IN_FLIGHT_SECS, "instance": None, "provider": "tencent", "status": "reserved"},
+            {"owner": "f", "time": now - 2 * cloud_admission.IN_FLIGHT_SECS, "instance": None, "provider": "tencent", "status": "reserved"},
             {"owner": "g", "time": now - 5, "instance": "ins-g", "provider": "tencent", "status": "launched"},
             {"owner": "h", "time": now - 3600, "instance": "ins-gone", "provider": "tencent", "status": "launched"},
             {"owner": "i", "time": now - 5, "instance": "ins-i", "provider": "tencent", "status": "launched", "released": now},
@@ -175,7 +174,7 @@ class Counting(LedgerCase):
             {"owner": "k", "time": now - 5, "instance": None, "provider": "aliyun", "status": "reserved"},
             {"owner": "a", "time": now - 600, "instance": "ins-a-0", "provider": "tencent", "status": "launched", "max_minutes": 60},
         ]
-        d = cv.admit((listed, now), rows, "a", "tencent", "spot", 10, 2, now=now)
+        d = cloud_admission.admit((listed, now), rows, "a", "tencent", "spot", 10, 2, now=now)
         # a, b, untagged, c (terminating still holds quota), e (in flight), g (launched after the listing);
         # not: on-demand d, f (stale reservation), h (gone from the listing), i (released), j, k.
         self.assertEqual(d.in_use, 6)
@@ -186,7 +185,7 @@ class Counting(LedgerCase):
         self.assertIn("(untagged) 1", d.by_owner())
 
     def test_terminating_instances_hold_quota_but_not_the_owners_share(self):
-        d = cv.admit((holders("w", state="TERMINATING"), time.time()), [], "w", "tencent", "spot", 10, 1)
+        d = cloud_admission.admit((holders("w", state="TERMINATING"), time.time()), [], "w", "tencent", "spot", 10, 1)
         self.assertEqual((d.in_use, d.yours, d.ok), (1, 0, True))
 
     def test_tencent_lists_every_instance_of_the_account(self):
@@ -203,7 +202,7 @@ class Counting(LedgerCase):
         def tccli(product, api, region=None, **params):
             calls.append((api, region, params))
             return {"InstanceSet": insts, "TotalCount": 3}
-        with mock.patch.dict(os.environ, {cloud_common.CONFIG_ENV: self.config()}), \
+        with mock.patch.dict(os.environ, {CONFIG_ENV: self.config()}), \
              mock.patch.object(cloud_tencent, "tccli", tccli):
             out = cloud_tencent.TencentProvider().slot_holders(["ap-shanghai"])
         self.assertNotIn("Filters", calls[0][2])   # untagged instances hold quota too
@@ -222,22 +221,22 @@ class Counting(LedgerCase):
         return path
 
     def test_limits_come_from_the_cloud_config(self):
-        with mock.patch.dict(os.environ, {cloud_common.CONFIG_ENV: self.config()}):
-            self.assertEqual(cloud_common.cloud_limits("tencent"), {"spot_instance_quota": 3, "default_share": 1})
-            self.assertEqual(cloud_common.cloud_limits("aliyun"), {"spot_instance_quota": None, "default_share": 1})
-        with mock.patch.dict(os.environ, {cloud_common.CONFIG_ENV: self.config(default_share=2)}):
-            self.assertEqual(cloud_common.cloud_limits("tencent")["default_share"], 2)
+        with mock.patch.dict(os.environ, {CONFIG_ENV: self.config()}):
+            self.assertEqual(cloud_limits("tencent"), {"spot_instance_quota": 3, "default_share": 1})
+            self.assertEqual(cloud_limits("aliyun"), {"spot_instance_quota": None, "default_share": 1})
+        with mock.patch.dict(os.environ, {CONFIG_ENV: self.config(default_share=2)}):
+            self.assertEqual(cloud_limits("tencent")["default_share"], 2)
         for bad in (0, -1, "10", True, 1.5):
-            with mock.patch.dict(os.environ, {cloud_common.CONFIG_ENV: self.config(spot_instance_quota=bad)}), \
-                 self.assertRaises(cloud_common.AccountError):
-                cloud_common.cloud_limits("tencent")
+            with mock.patch.dict(os.environ, {CONFIG_ENV: self.config(spot_instance_quota=bad)}), \
+                 self.assertRaises(AccountError):
+                cloud_limits("tencent")
 
 
 class QuotaAdmission(LedgerCase):
     def test_known_bad_full_account_is_refused_locally_without_a_provider_call(self):
         provider = FakeProvider([holders("a", "b", "c")])
         admitter, a, _ = self.admitter(provider)
-        with self.assertRaises(cv.AdmissionRefused) as raised:
+        with self.assertRaises(cloud_config.AdmissionRefused) as raised:
             self.launch(provider, admitter, a)
         self.assertEqual(raised.exception.code, 20)
         self.assertIn("3 of 3 account spot slots in use (yours 0, share 1)", str(raised.exception))
@@ -269,10 +268,10 @@ class QuotaAdmission(LedgerCase):
         # carry. Here the config allows 10 and the launcher allows 3.
         provider = FakeProvider([holders("a", "b", "c")])
         a = self.args("--max-account-slots", "3")
-        admitter = cv.Admitter(provider, "tencent", "worker", "spot", {"spot_instance_quota": 10}, 1,
+        admitter = cloud_admission.Admitter(provider, "tencent", "worker", "spot", {"spot_instance_quota": 10}, 1,
                                a.wait_quota, a.wait_auto, None, account_cap=a.max_account_slots,
-                               view=lambda: (cv.slot_view(provider)[0], time.time()))
-        with self.assertRaises(cv.AdmissionRefused) as raised:
+                               view=lambda: (cloud_admission.slot_view(provider)[0], time.time()))
+        with self.assertRaises(cloud_config.AdmissionRefused) as raised:
             self.launch(provider, admitter, a)
         self.assertEqual(raised.exception.code, 20)
         self.assertIn("3 of 3 account spot slots in use", str(raised.exception))
@@ -283,17 +282,17 @@ class QuotaAdmission(LedgerCase):
     def test_control_one_below_the_cap_launches(self):
         provider = FakeProvider([holders("a", "b")])
         a = self.args("--max-account-slots", "3")
-        admitter = cv.Admitter(provider, "tencent", "worker", "spot", {"spot_instance_quota": 10}, 1,
+        admitter = cloud_admission.Admitter(provider, "tencent", "worker", "spot", {"spot_instance_quota": 10}, 1,
                                a.wait_quota, a.wait_auto, None, account_cap=a.max_account_slots,
-                               view=lambda: (cv.slot_view(provider)[0], time.time()))
+                               view=lambda: (cloud_admission.slot_view(provider)[0], time.time()))
         self.assertEqual(self.launch(provider, admitter, a)["status"], "launched")
 
     def test_the_account_cap_is_the_smaller_of_the_config_and_the_flag(self):
         listed = holders("a", "b", "c")
-        both = cv.admit((listed, time.time()), [], "w", "tencent", "spot", 2, 1, account_cap=5)
+        both = cloud_admission.admit((listed, time.time()), [], "w", "tencent", "spot", 2, 1, account_cap=5)
         self.assertEqual(both.quota, 2)                    # the cloud config is the tighter cap here
         self.assertFalse(both.ok)                          # ...and 3 running instances are over it
-        flag = cv.admit((listed, time.time()), [], "w", "tencent", "spot", 10, 1, account_cap=3)
+        flag = cloud_admission.admit((listed, time.time()), [], "w", "tencent", "spot", 10, 1, account_cap=3)
         self.assertEqual(flag.quota, 3)                    # --max-account-slots is the tighter cap here
 
     def test_control_a_free_slot_launches_once(self):
@@ -314,7 +313,7 @@ class QuotaAdmission(LedgerCase):
     def test_a_local_refusal_does_not_forbid_the_cheaper_region_of_a_later_run(self):
         provider = FakeProvider([holders("a", "b", "c")])
         admitter, a, _ = self.admitter(provider)
-        with self.assertRaises(cv.AdmissionRefused):
+        with self.assertRaises(cloud_config.AdmissionRefused):
             self.launch(provider, admitter, a)
         with self.ledger.locked() as rows:
             self.ledger.check(rows, "worker", a, Offer(0.16, "ap-guangzhou", "z", "t", 16))   # no code-20 stop
@@ -346,12 +345,12 @@ class QuotaAdmission(LedgerCase):
         admitter, a, _ = self.admitter(provider, wait="auto")
         self.assertTrue(a.wait_auto)
         due = time.time() + 30 * 60
-        d = cv.Admission(False, 3, 3, 0, 1, [], 20, "full", next_free=due)
+        d = cloud_admission.Admission(False, 3, 3, 0, 1, [], 20, "full", next_free=due)
         self.assertAlmostEqual(admitter.budget_minutes(d), 32, delta=0.1)
         d.next_free = time.time() + 10 * 3600
         self.assertEqual(admitter.budget_minutes(d), cv.AUTO_WAIT_CAP_MIN)
         d.next_free = None
-        self.assertEqual(admitter.budget_minutes(d), cv.AUTO_WAIT_UNKNOWN_MIN)
+        self.assertEqual(admitter.budget_minutes(d), cloud_admission.AUTO_WAIT_UNKNOWN_MIN)
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             cv.parse_args(["--wait-quota", "soon"])
 
@@ -369,7 +368,7 @@ class Share(LedgerCase):
     def test_known_bad_second_instance_beyond_the_share_is_refused_locally(self):
         provider = FakeProvider([holders("worker")])
         admitter, a, _ = self.admitter(provider, share=1, quota=10)
-        with self.assertRaises(cv.AdmissionRefused) as raised:
+        with self.assertRaises(cloud_config.AdmissionRefused) as raised:
             self.launch(provider, admitter, a)
         self.assertEqual(raised.exception.code, 25)
         self.assertIn("its share is 1", str(raised.exception))
@@ -381,7 +380,7 @@ class Share(LedgerCase):
         with self.ledger.locked() as rows:
             self.assertEqual(self.ledger.share(rows, "worker", 1), 4)
             self.assertEqual(self.ledger.share(rows, "third", 1), 1)
-        with mock.patch.object(cv.time, "time", return_value=time.time() + cv.GRANT_WINDOW_SECS + 1):
+        with mock.patch.object(time, "time", return_value=time.time() + cloud_ledger.GRANT_WINDOW_SECS + 1):
             with self.ledger.locked() as rows:
                 self.assertEqual(self.ledger.share(rows, "worker", 1), 1)   # the window has passed
         provider = FakeProvider([holders("worker", "worker", "worker")])
@@ -426,13 +425,13 @@ class Share(LedgerCase):
 
         provider.launch = launch_unique
         a = self.args("--slots", "4")
-        admitter = cv.Admitter(provider, "tencent", "worker", "spot", {"spot_instance_quota": 3},
+        admitter = cloud_admission.Admitter(provider, "tencent", "worker", "spot", {"spot_instance_quota": 3},
                                self.ledger.share(self.rows(), "worker", 1, a.slots),
                                a.wait_quota, a.wait_auto, None, account_cap=a.max_account_slots,
                                view=lambda: ([], time.time()))
         for _ in range(3):
             self.launch(provider, admitter, a)
-        with self.assertRaises(cv.AdmissionRefused) as raised:
+        with self.assertRaises(cloud_config.AdmissionRefused) as raised:
             self.launch(provider, admitter, a)
         self.assertEqual(raised.exception.code, 20)
         self.assertIn("3 of 3 account spot slots in use", str(raised.exception))
@@ -441,11 +440,11 @@ class Share(LedgerCase):
         # --max-account-slots tighter than both --slots and spot_instance_quota still caps admission.
         provider2 = FakeProvider([[]])
         a2 = self.args("--slots", "5", "--max-account-slots", "2")
-        admitter2 = cv.Admitter(provider2, "tencent", "other", "spot", {"spot_instance_quota": 10}, 5,
+        admitter2 = cloud_admission.Admitter(provider2, "tencent", "other", "spot", {"spot_instance_quota": 10}, 5,
                                 a2.wait_quota, a2.wait_auto, None, account_cap=a2.max_account_slots,
                                 view=lambda: (holders("other", "other"), time.time()))
-        with self.assertRaises(cv.AdmissionRefused) as raised2:
-            cv.launch_with_quota_wait(provider2, Machine(), [], False, a2, self.ledger, "other", set(), admitter2)
+        with self.assertRaises(cloud_config.AdmissionRefused) as raised2:
+            cloud_admission.launch_with_quota_wait(provider2, Machine(), [], False, a2, self.ledger, "other", set(), admitter2)
         self.assertEqual(raised2.exception.code, 20)
         self.assertIn("the cap is 2 from --max-account-slots", str(raised2.exception))
         self.assertEqual(provider2.run_instances, [])
@@ -457,7 +456,7 @@ class Share(LedgerCase):
         provider.offers = lambda types, arch, regions: [OFFER]
         provider.mainland = lambda region: True
         lines = []
-        with mock.patch.dict(os.environ, {cloud_common.CONFIG_ENV: Counting.config(self, spot_instance_quota=10)}), \
+        with mock.patch.dict(os.environ, {CONFIG_ENV: Counting.config(self, spot_instance_quota=10)}), \
              mock.patch.object(cv, "current_owner", return_value="worker"), \
              mock.patch.object(cv, "LaunchLedger", return_value=self.ledger), \
              mock.patch.object(cv, "clippy_preflight", return_value=(True, "ok", True)), \
@@ -521,7 +520,7 @@ class RefusalsCostNothing(LedgerCase):
         self.assertEqual(self.ledger.recent_launches("worker"), 1)
 
     def test_an_unknown_outcome_after_the_call_stays_a_launch(self):
-        provider = FakeProvider([[]], refuse=CloudStop("tccli cvm RunInstances timed out", cloud_common.INFRA_FAIL))
+        provider = FakeProvider([[]], refuse=CloudStop("tccli cvm RunInstances timed out", INFRA_FAIL))
         admitter, a = self.grant_and_launch(provider)
         with self.assertRaises(CloudStop):
             self.launch(provider, admitter, a)
@@ -531,7 +530,7 @@ class RefusalsCostNothing(LedgerCase):
 
     def test_a_local_error_before_the_call_is_no_launch(self):
         def setup_fails():
-            raise cloud_common.InfraError("ensure_vpc: DescribeVpcs timed out", cloud_common.INFRA_FAIL)
+            raise InfraError("ensure_vpc: DescribeVpcs timed out", INFRA_FAIL)
         provider = FakeProvider([[]], before_run=setup_fails)
         admitter, a = self.grant_and_launch(provider)
         with self.assertRaises(CloudStop):
@@ -550,7 +549,7 @@ class CancelCheckpoints(LedgerCase):
         provider = FakeProvider([[]])
         admitter, a, _ = self.admitter(provider, cancel=cancel)
         cv.Cancel.request(cancel.path)    # e.g. `cloud_verify.py --cancel` while Clippy ran
-        with self.assertRaises(cv.Cancelled):
+        with self.assertRaises(cloud_config.Cancelled):
             self.launch(provider, admitter, a, cancel)
         self.assertEqual(provider.run_instances, [])
         self.assertEqual(self.rows(), [])     # not even a reservation
@@ -561,7 +560,7 @@ class CancelCheckpoints(LedgerCase):
         self.ledger.grant("worker", "r", minutes=180)
         admitter, a, _ = self.admitter(provider, cancel=cancel)
         a.max_minutes = 180
-        with self.assertRaises(cv.Cancelled):
+        with self.assertRaises(cloud_config.Cancelled):
             self.launch(provider, admitter, a, cancel)
         self.assertEqual(provider.run_instances, [])
         row = self.rows()[-1]
@@ -589,7 +588,7 @@ class CancelCheckpoints(LedgerCase):
         def tccli(product, api, region=None, **params):
             calls.append(api + (" (dry run)" if params.get("DryRun") else ""))
             return {"RoleInfo": {"PolicyDocument": "cvm.qcloud.com"}} if api == "GetRole" else {"InstanceIdSet": ["ins-1"]}
-        with mock.patch.dict(os.environ, {cloud_common.CONFIG_ENV: Counting.config(self)}), \
+        with mock.patch.dict(os.environ, {CONFIG_ENV: Counting.config(self)}), \
              mock.patch.object(cloud_tencent, "tccli", tccli), mock.patch.object(cloud_tencent, "log"):
             p = cloud_tencent.TencentProvider()
             p.owner = "worker"
@@ -600,10 +599,10 @@ class CancelCheckpoints(LedgerCase):
             p.image = lambda region, arch, itype: ("img-1", "Ubuntu")
             cancel = self.cancel()
             entry = {}
-            cv.arm_checkpoint(p, entry, cancel)
+            cloud_admission.arm_checkpoint(p, entry, cancel)
             cancel.set("signal 2")
             m = Machine()
-            with self.assertRaises(cv.Cancelled):
+            with self.assertRaises(cloud_config.Cancelled):
                 p.launch(m, ["1.2.3.4"], False, 30, "x86_64")
             self.assertNotIn("RunInstances", calls)
             cancel.reason = None
@@ -622,16 +621,16 @@ class CancelCheckpoints(LedgerCase):
              mock.patch.object(cv, "LaunchLedger", return_value=self.ledger), \
              mock.patch.object(cv, "clippy_preflight", side_effect=clippy), \
              mock.patch.object(cv, "make_provider", return_value=provider):
-            with self.assertRaises(cv.Cancelled):
+            with self.assertRaises(cloud_config.Cancelled):
                 cv.run_checked(a, cancel)
         provider.offers.assert_not_called()
         provider.launch.assert_not_called()
 
     def test_main_reports_a_cancel_before_the_launch_phase(self):
         with mock.patch.object(cv, "parse_args", return_value=object()), \
-             mock.patch.object(cv, "run", side_effect=cv.Cancelled("cancelled before admission")), \
+             mock.patch.object(cv, "run", side_effect=cloud_config.Cancelled("cancelled before admission")), \
              mock.patch.object(cv, "log") as log:
-            self.assertEqual(cv.main(), cloud_common.INFRA_FAIL)
+            self.assertEqual(cv.main(), INFRA_FAIL)
         self.assertIn("nothing launched", log.call_args.args[0])
 
     def test_run_installs_the_signal_handlers_before_the_preflight_and_restores_them(self):
@@ -663,7 +662,7 @@ class ProviderDryRunAdmission(LedgerCase):
             if params.get("DryRun"):
                 raise dry_run_error
             return {"InstanceIdSet": ["ins-1"]}
-        for patcher in (mock.patch.dict(os.environ, {cloud_common.CONFIG_ENV: Counting.config(self)}),
+        for patcher in (mock.patch.dict(os.environ, {CONFIG_ENV: Counting.config(self)}),
                         mock.patch.object(cloud_tencent, "tccli", tccli), mock.patch.object(cloud_tencent, "log")):
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -686,7 +685,7 @@ class ProviderDryRunAdmission(LedgerCase):
             self.ledger.grant("worker", "r", minutes=180)
             admitter, a, _ = self.admitter(p, quota=10)
             a.max_minutes = 180
-            with self.assertRaises(cloud_common.ProviderQuotaFull) as raised:
+            with self.assertRaises(ProviderQuotaFull) as raised:
                 self.launch(p, admitter, a)
             self.assertEqual(raised.exception.code, 20)
             self.assertIn("nothing launched", str(raised.exception))
@@ -703,7 +702,7 @@ class ProviderDryRunAdmission(LedgerCase):
         def freed(*args, **kw):
             # (The probe itself is wait_for_quota's, tested in test_quota_wait.)
             p.admit_dry_run = lambda offer, params: None
-        with mock.patch.object(cv, "wait_for_quota", side_effect=freed) as waited:
+        with mock.patch.object(cloud_admission, "wait_for_quota", side_effect=freed) as waited:
             entry = self.launch(p, admitter, a)
         waited.assert_called_once()
         self.assertEqual(waited.call_args.args[1], OFFER)    # the same region, zone and type
@@ -795,7 +794,7 @@ class ZoneQuotaRetry(LedgerCase):
                 raise error
             return {"InstanceIdSet": ["ins-" + zone]}
 
-        for patcher in (mock.patch.dict(os.environ, {cloud_common.CONFIG_ENV: Counting.config(self)}),
+        for patcher in (mock.patch.dict(os.environ, {CONFIG_ENV: Counting.config(self)}),
                         mock.patch.object(cloud_tencent, "tccli", tccli),
                         mock.patch.object(cloud_tencent, "log", lambda *a: self.logs.append(" ".join(map(str, a)))),
                         mock.patch.object(cloud_tencent, "warning", lambda *a: None),
@@ -818,7 +817,7 @@ class ZoneQuotaRetry(LedgerCase):
         if grant:
             self.ledger.grant("worker", "long run", minutes=grant)
             a.max_minutes = grant
-        return cv.launch_with_quota_wait(provider, Machine(offer), [], False, a, self.ledger, "worker", set(), admitter)
+        return cloud_admission.launch_with_quota_wait(provider, Machine(offer), [], False, a, self.ledger, "worker", set(), admitter)
 
     def of_kind(self, kind):
         return [zone for k, _, zone in self.calls if k == kind]
@@ -853,7 +852,7 @@ class ZoneQuotaRetry(LedgerCase):
     def test_known_bad_every_zone_refusing_is_one_region_quota_stop_that_keeps_the_grant(self):
         E = cloud_tencent.TencentError
         p = self.provider(dry_run=lambda z: E("LimitExceeded.UserSpotQuota", "spot quota exceeded", []))
-        with self.assertRaises(cloud_common.ProviderQuotaFull) as raised:
+        with self.assertRaises(ProviderQuotaFull) as raised:
             self.launch_offer(p, self.offer(), grant=180)
         self.assertEqual(raised.exception.code, 20)
         self.assertIn("spot quota refused in every zone (ap-shanghai-5, ap-shanghai-8)", str(raised.exception))
@@ -880,7 +879,7 @@ class ZoneQuotaRetry(LedgerCase):
         p = self.provider(rows=rows, dry_run=lambda z: E("LimitExceeded.UserSpotQuota", "x", []))
         self.assertEqual([o.zone for o in p.zone_offers(self.offer())], self.ZONES)   # SELL + same type only
         self.calls = []
-        with self.assertRaises(cloud_common.ProviderQuotaFull) as raised:
+        with self.assertRaises(ProviderQuotaFull) as raised:
             self.launch_offer(p, self.offer())
         self.assertNotIsInstance(raised.exception, SkipOffer)   # a SkipOffer is what would let the caller try another offer
         self.assertEqual(self.of_kind("dry"), self.ZONES)
@@ -906,7 +905,7 @@ class ZoneQuotaRetry(LedgerCase):
         E = cloud_tencent.TencentError
         p = self.provider(dry_run=lambda z: E("LimitExceeded.InstanceQuotaExceeded", "quota", [])
                           if z == "ap-shanghai-5" else None)
-        with self.assertRaises(cloud_common.ProviderQuotaFull) as raised:
+        with self.assertRaises(ProviderQuotaFull) as raised:
             self.launch_offer(p, self.offer())
         self.assertEqual(raised.exception.code, 20)
         self.assertEqual(self.of_kind("dry"), ["ap-shanghai-5"])            # the next zone is never probed
@@ -985,14 +984,14 @@ class DeadBootRetry(LedgerCase):
     def run_boot(self, provider, *argv):
         """`run_checked` up to and including boot; the passes are stubbed so the
         retry itself is what the test observes."""
-        with mock.patch.dict(os.environ, {cloud_common.CONFIG_ENV: Counting.config(self)}), \
+        with mock.patch.dict(os.environ, {CONFIG_ENV: Counting.config(self)}), \
              mock.patch.object(cv, "current_owner", return_value="worker"), \
              mock.patch.object(cv, "LaunchLedger", return_value=self.ledger), \
              mock.patch.object(cv, "clippy_preflight", return_value=(True, "ok", True)), \
              mock.patch.object(cv, "make_provider", return_value=provider), \
              mock.patch.object(cv, "ensure_local_key", return_value=False), \
              mock.patch.object(cv, "local_toolchain", return_value="1.0.0"), \
-             mock.patch.object(cloud_common.Machine, "wait_ssh", lambda self, timeout=300, **kw: None), \
+             mock.patch.object(cloud_transport.Machine, "wait_ssh", lambda self, timeout=300, **kw: None), \
              mock.patch.object(cloud_remote, "prepare"), \
              mock.patch.object(cloud_remote, "passes", lambda session: setattr(session, "rc", 0)), \
              mock.patch("builtins.print"):
@@ -1039,10 +1038,10 @@ class EndToEnd(LedgerCase):
         provider.leftovers = lambda regions, owner=None: []
 
         def wait_ready(m):
-            raise cloud_common.InfraError("boot failed")
+            raise InfraError("boot failed")
         provider.wait_ready = wait_ready
         provider.terminate = lambda m: provider.terminated.append(m.id) or True
-        with mock.patch.dict(os.environ, {cloud_common.CONFIG_ENV: Counting.config(self)}), \
+        with mock.patch.dict(os.environ, {CONFIG_ENV: Counting.config(self)}), \
              mock.patch.object(cv, "current_owner", return_value="worker"), \
              mock.patch.object(cv, "LaunchLedger", return_value=self.ledger), \
              mock.patch.object(cv, "clippy_preflight", return_value=(True, "ok", True)), \
@@ -1051,7 +1050,7 @@ class EndToEnd(LedgerCase):
              mock.patch.object(cv, "local_toolchain", return_value="1.0.0"), \
              mock.patch("builtins.print"):
             rc = cv.run_checked(self.args("--quick"), cv.Cancel(os.path.join(self.dir, "c")))
-        self.assertEqual(rc, cloud_common.INFRA_FAIL)
+        self.assertEqual(rc, INFRA_FAIL)
         self.assertEqual((provider.run_instances, provider.terminated), ([OFFER], ["ins-new"]))
         [row] = self.rows()
         self.assertEqual((row["status"], row["instance"], row["admission"]["in_use"]), ("launched", "ins-new", 1))
@@ -1061,12 +1060,12 @@ class EndToEnd(LedgerCase):
 
 class ListingAndIdentity(LedgerCase):
     def test_mask_identity_keeps_the_type_and_a_short_suffix(self):
-        self.assertEqual(cloud_common.mask_identity("qcs::cam:100000000001:uin/100000000002 (CAMUser)"),
+        self.assertEqual(mask_identity("qcs::cam:100000000001:uin/100000000002 (CAMUser)"),
                          "qcs::cam:***001:uin/***002 (CAMUser)")
-        self.assertEqual(cloud_common.mask_identity("account 123456789012 (arn:aws:iam::123456789012:user/tlx)"),
+        self.assertEqual(mask_identity("account 123456789012 (arn:aws:iam::123456789012:user/tlx)"),
                          "account ***012 (arn:aws:iam::***012:user/tlx)")
-        self.assertEqual(cloud_common.mask_identity("ins-1 at 12:05, 10 slots"), "ins-1 at 12:05, 10 slots")
-        e = cloud_common.AccountError("profile 'tlx' is qcs::cam:100000000001:uin/100000000001, expected qcs::cam:100000000001:uin/100000000002")
+        self.assertEqual(mask_identity("ins-1 at 12:05, 10 slots"), "ins-1 at 12:05, 10 slots")
+        e = AccountError("profile 'tlx' is qcs::cam:100000000001:uin/100000000001, expected qcs::cam:100000000001:uin/100000000002")
         self.assertNotRegex(str(e), r"\d{6}")
 
     def test_list_masks_the_identity_skips_clippy_and_shows_every_owner(self):
@@ -1074,7 +1073,7 @@ class ListingAndIdentity(LedgerCase):
         provider.leftovers = lambda regions, owner=None: [("ap-shanghai", "ins-1", "RUNNING")]
         provider.check_account = lambda: "qcs::cam:100000000001:uin/100000000002 (CAMUser)"
         lines = []
-        with mock.patch.dict(os.environ, {cloud_common.CONFIG_ENV: Counting.config(self)}), \
+        with mock.patch.dict(os.environ, {CONFIG_ENV: Counting.config(self)}), \
              mock.patch.object(cv, "current_owner", return_value="kylezh/a"), \
              mock.patch.object(cv, "LaunchLedger", return_value=self.ledger), \
              mock.patch.object(cv, "clippy_preflight") as clippy, \
@@ -1093,7 +1092,7 @@ class ListingAndIdentity(LedgerCase):
         provider = mock.Mock(all_regions=["r"])
         provider.leftovers.return_value = [("r", "ins-1", "RUNNING")]
         released = lambda iids: self.ledger.release_instances(lambda row: row.get("instance") in iids)
-        self.assertEqual(cv.manage_instances(provider, cv.parse_args(["--cleanup", "--mine"]), "w", released=released), 0)
+        self.assertEqual(cloud_admission.manage_instances(provider, cv.parse_args(["--cleanup", "--mine"]), "w", released=released), 0)
         self.assertIn("released", self.rows()[0])
 
 
@@ -1151,7 +1150,7 @@ class GrantBudget(LedgerCase):
             self.admit(0.6)                   # 10.1 > 10
 
     def test_grants_older_than_the_window_do_not_count(self):
-        old = time.time() - cv.GRANT_WINDOW_SECS - 1
+        old = time.time() - cloud_ledger.GRANT_WINDOW_SECS - 1
         with self.ledger.locked() as rows:
             rows.append({"owner": "worker", "time": old, "grant": 1, "minutes": 60, "budget_cny": 5,
                          "reason": "old", "status": "grant"})
@@ -1229,6 +1228,7 @@ class BareHubCoordinator(testkit.GuardedTestCase):
         stack.enter_context(mock.patch.object(cv, "ROOT", workdir))
         stack.enter_context(mock.patch.object(cv, "git", side_effect=fake_git))
         stack.enter_context(mock.patch.object(cloud_ledger, "git", side_effect=fake_git))
+        stack.enter_context(mock.patch.object(cloud_admission, "git", side_effect=fake_git))
         stack.enter_context(mock.patch.object(cloud_config, "git", side_effect=fake_git))
         stack.enter_context(mock.patch.object(cv, "log"))
         stack.enter_context(mock.patch.object(cv, "warning"))
@@ -1264,7 +1264,7 @@ class BareHubCoordinator(testkit.GuardedTestCase):
                 rows = json.load(f)
             self.assertEqual((rows[-1]["owner"], rows[-1]["minutes"]), ("feature/shard", 180))
             # 2. --budget-override passes coordinator check.
-            cv.check_override("approved bare-hub override", coordinator_hub=True)
+            cloud_ledger.check_override("approved bare-hub override", coordinator_hub=True, git_fn=cv.git)
             # 3. --cleanup --prune-sg succeeds under the shared lock when idle.
             provider = mock.Mock(all_regions=["ap-shanghai"])
             provider.name = "tencent"
@@ -1294,7 +1294,7 @@ class BareHubCoordinator(testkit.GuardedTestCase):
         with mock.patch.object(cv, "git", side_effect=["/fake/hub.git/worktrees/w", "/fake/hub.git",
                                                         self.subprocess.CalledProcessError(128, ["git"])]):
             with self.assertRaises(CloudStop) as raised:
-                cv.check_coordinator(coordinator_hub=True)
+                cloud_ledger.check_coordinator(coordinator_hub=True, git_fn=cv.git)
             self.assertEqual(raised.exception.code, 25)
 
 

@@ -4,7 +4,6 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
-import fuzz_spec
 from modelcheck.fuzz_spec import runner as state_runner
 import tlxlib
 import check_modes
@@ -26,7 +25,7 @@ class CheckModes(unittest.TestCase):
     def test_fuzzer_interpreter_is_explicit_with_current_default(self):
         with patch.object(tlxlib, 'tlx_options', return_value={'-interp', '-tlc'}), \
              patch.object(state_runner, 'tlx_once', return_value={}) as run:
-            fuzz_spec.run_tlx('fake', '.', 'A', 'interp', 10)
+            state_runner.run_tlx('fake', '.', 'A', 'interp', 10)
         command = run.call_args.args[0]
         self.assertIn('-interp', command)
         self.assertIn('-tlc', command)

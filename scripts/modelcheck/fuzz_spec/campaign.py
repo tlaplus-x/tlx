@@ -8,7 +8,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from modelcheck import fuzz_expr as fx
+from modelcheck.fuzz_expr.hetero import known_expression
 from tlxlib import (ROOT, CaseResult, case_summary, finish_cases, judge_case,
                     load_expected_cases, profile_of, run_proc, tlx_env)
 from .artifacts import regression_names, write_report
@@ -176,4 +176,4 @@ def expr_case(a, seed, out_dir, binary):
 
 
 def known_expr(f):
-    return next((k for k, pred in KNOWN_EXPR if pred(f)), None) or fx.known_expression(f)
+    return next((k for k, pred in KNOWN_EXPR if pred(f)), None) or known_expression(f)

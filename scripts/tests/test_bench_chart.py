@@ -10,7 +10,7 @@ import unittest
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from benchmarking import bench_records as br
+from benchmarking import bench_records as br, performance_doc
 from benchmarking import chart
 from benchmarking import records as store
 
@@ -50,7 +50,7 @@ class BenchmarkChartTest(unittest.TestCase):
         self.assertIsNone(chart.render_svg({}))
         tx, _ = _make_pair('M1')
         tx['baseline'] = None
-        self.assertIsNone(br.render_chart([tx]))
+        self.assertIsNone(performance_doc.render_chart([tx]))
 
     def test_render_svg_is_valid_xml_deterministic_and_pairs_1w_16w_identically(self):
         rows = []
@@ -77,8 +77,8 @@ class BenchmarkChartTest(unittest.TestCase):
                                tlx_wall=0.5, tlc_wall=6.0, tlx_rss=30.0, tlc_rss=240.0,
                                optimizations=[]))
 
-        first = br.render_chart(rows)
-        second = br.render_chart(list(reversed(rows)))
+        first = performance_doc.render_chart(rows)
+        second = performance_doc.render_chart(list(reversed(rows)))
         self.assertIsNotNone(first)
         self.assertEqual(first, second, 'chart rendering must be deterministic')
         root_elem = ET.fromstring(first)
@@ -103,7 +103,7 @@ class BenchmarkChartTest(unittest.TestCase):
             tx, tc = _make_pair('M1')
             store.realign_store([tx, tc], root)
             report = br.generate(root)
-            chart_path = root / br.CHART_PATH
+            chart_path = root / performance_doc.CHART_PATH
             self.assertTrue(chart_path.is_file())
             self.assertIn('![tlx vs. TLC benchmark summary](assets/performance.svg)', report)
             self.assertEqual(br.check(root, sources=False), [])
@@ -117,7 +117,7 @@ class BenchmarkChartTest(unittest.TestCase):
             # Removing the baseline leaves no matched pairs; check() flags stale chart and generate() cleans it.
             tx['baseline'] = None
             store.realign_store([tx], root)
-            (root / 'docs/performance.md').write_text(br.render([tx], {'models': []}, ages={}))
+            (root / 'docs/performance.md').write_text(performance_doc.render([tx], {'models': []}, ages={}))
             problems = br.check(root, sources=False)
             self.assertTrue(any('stale performance chart' in p for p in problems), problems)
             br.generate(root)
@@ -125,8 +125,8 @@ class BenchmarkChartTest(unittest.TestCase):
             self.assertEqual(br.check(root, sources=False), [])
 
     def test_committed_chart_is_valid_xml_with_expected_headline_medians(self):
-        chart_path = ROOT / br.CHART_PATH
-        self.assertTrue(chart_path.is_file(), f'missing {br.CHART_PATH}')
+        chart_path = ROOT / performance_doc.CHART_PATH
+        self.assertTrue(chart_path.is_file(), f'missing {performance_doc.CHART_PATH}')
         committed = chart_path.read_text(encoding='utf-8')
         root_elem = ET.fromstring(committed)
         self.assertTrue(root_elem.tag.endswith('svg'))
@@ -139,10 +139,10 @@ class BenchmarkChartTest(unittest.TestCase):
             self.assertIn(token, committed)
         # Verify the four paired cohorts publish all 8 headline ratios and stay synced with README.md.
         ratios = re.findall(r'class="val-(?:wall|rss)">([^<]+)</text>', committed)
-        self.assertEqual(len(ratios), 8, f'expected 8 wall/RSS medians in {br.CHART_PATH}, got {ratios}')
+        self.assertEqual(len(ratios), 8, f'expected 8 wall/RSS medians in {performance_doc.CHART_PATH}, got {ratios}')
         readme = (ROOT / 'README.md').read_text(encoding='utf-8')
         for ratio in ratios:
-            self.assertIn(ratio, readme, f'README.md missing headline ratio {ratio} from {br.CHART_PATH}')
+            self.assertIn(ratio, readme, f'README.md missing headline ratio {ratio} from {performance_doc.CHART_PATH}')
         self.assertNotIn('Compiled', committed)
         self.assertNotIn('Recorded optimization', committed)
         self.assertNotIn('opt.)', committed)

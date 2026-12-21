@@ -39,8 +39,6 @@ tests/fuzz/findings.jsonl, which --replay re-checks).
 Default DIR: target/fuzz/seed-N. At most 2 TLC JVMs run at a time.
 """
 
-from modelcheck.fuzz_expr import *          # noqa: F401,F403  re-export the library surface
-from tlxlib import IR_REPORT, NATIVE_REPORT  # noqa: F401  coverage reports
 from modelcheck.fuzz_expr.campaign import main
 
 if __name__ == "__main__":

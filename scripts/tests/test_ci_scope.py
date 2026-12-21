@@ -13,21 +13,8 @@ sys.path.insert(0, str(SCRIPTS))
 
 import ci_scope
 import tempdirs
+import testkit
 import verify
-
-
-def split_workflow_jobs(text: str) -> dict[str, str]:
-    """Slice a GitHub Actions workflow into per-job text blocks under `jobs:`."""
-    match = re.search(r"^jobs:\n", text, re.M)
-    if not match:
-        raise AssertionError("workflow has no jobs: section")
-    body = text[match.end():]
-    headers = list(re.finditer(r"^  ([a-z0-9_-]+):\n", body, re.M))
-    jobs = {}
-    for index, header in enumerate(headers):
-        end = headers[index + 1].start() if index + 1 < len(headers) else len(body)
-        jobs[header.group(1)] = body[header.start():end]
-    return jobs
 
 
 def workflow_steps(block: str) -> list[str]:
@@ -117,7 +104,6 @@ class ClassifyPathsTest(unittest.TestCase):
             "corpus/external.json",
             "scripts/bench.py",
             "scripts/benchmarking/records.py",
-            "scripts/cloud/cloud_common.py",
             "scripts/install.sh",
             "scripts/tests/test_bench_cli.py",
         ):
@@ -339,7 +325,7 @@ class DecideScopeAndGitTest(unittest.TestCase):
 class WorkflowWiringTest(unittest.TestCase):
     def test_ci_workflow_wires_changes_gates_and_aggregator(self):
         text = WORKFLOW.read_text(encoding="utf-8")
-        jobs = split_workflow_jobs(text)
+        jobs = testkit.split_workflow_jobs(text)
         self.assertEqual(
             set(jobs),
             {"changes", "quality", "lean", "rust-test", "spectest", "macos", "ci"},

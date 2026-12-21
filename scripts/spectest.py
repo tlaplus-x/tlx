@@ -83,7 +83,7 @@ selects the java of TLC (see scripts/tlc.py).
 """
 import tempdirs
 
-import argparse, concurrent.futures, difflib, itertools, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import argparse, concurrent.futures, difflib, itertools, json, os, re, shutil, subprocess, sys, threading, time
 
 from modelcheck.results import must, layout_free  # re-export for existing driver consumers
 from modelcheck.structure import has_view_or_symmetry

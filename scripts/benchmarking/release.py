@@ -29,12 +29,13 @@ import sys
 
 from benchmarking.baselines import historical_match
 from benchmarking.bench_budget import parse_slice
-from benchmarking.bench_records import (eligible, flagship, generate, latest_rows, number, optimizations,
-                                        require_store, rss_ratio, unreduced_twin, unreduced_twins)
+from benchmarking.bench_records import generate, require_store
+from benchmarking.cohorts import eligible, flagship, latest_rows, unreduced_twin, unreduced_twins
+from benchmarking.performance_doc import number, optimizations, rss_ratio
 from benchmarking.legacy import install_history
 from benchmarking.records import ROOT, load_records, peak_rss, same_revision
-from cloud.cloud_common import (bench_results_dir, is_verdict_exit, receipt_names as receipt_dirs,
-                                select_bench_receipt)
+from cloud.receipt import (bench_results_dir, is_verdict_exit, receipt_names as receipt_dirs,
+                           select_bench_receipt)
 from harness.git import run as run_git
 from tlxlib import geomean
 
@@ -48,7 +49,7 @@ DEFAULT_MIN_DELTA = 0.05
 # Rows per gains/regressions table.
 DEFAULT_TOP = 8
 # Where cloud_verify.py leaves each launch's result directory and its receipt
-# has one owner: `cloud.cloud_common.BENCH_RESULTS` / `bench_results_dir`.
+# has one owner: `cloud.receipt.BENCH_RESULTS` / `bench_results_dir`.
 # `bench/history/` is where a runner's raw output lives and is committed beside
 # the rows it produced, so `bench.py report --check` can re-derive them.
 HISTORY = os.path.join('bench', 'history')
@@ -531,7 +532,7 @@ def campaign_commands(a, tags, head, suite, root=ROOT):
 def receipt_names(root=ROOT):
     """The result directories that already exist under `target/bench/`.
 
-    One owner (`cloud_common.receipt_names`): a launch gets a fresh
+    One owner (`cloud.receipt.receipt_names`): a launch gets a fresh
     time-stamped directory of its own, so the names present before it starts are
     exactly the earlier invocations' receipts, and one of those must never
     authorize this run (`HARNESS-06`).

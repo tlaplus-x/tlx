@@ -34,12 +34,10 @@ Environment: TLX_JAVA (see scripts/tlc.py).
 import argparse, json, os, re, sys, threading
 from concurrent.futures import ThreadPoolExecutor
 
-from tlxlib import CORPUS_ROOT_CWD, ROOT, json_update, model_cwd
+from tlxlib import DEFAULT_JOBS, json_update, model_cwd
 from oracle import provenance, issue
-from modelcheck.manifest import (EX, OUT, EXTERNAL_MANIFEST, EXTERNAL, EXTERNAL_TIERS,
-                                 HUGE_MIN_RUNTIME, HUGE_MAX_RUNTIME, GENERATE_TRACES,
-                                 ROOT_RELATIVE_MODELS, MODEL_INPUTS, TLC_ORACLE_ARGS,
-                                 INVALID_UPSTREAM_MODELS, secs, external_models, models, by_id)
+from modelcheck.manifest import (OUT, EXTERNAL_TIERS, HUGE_MIN_RUNTIME, HUGE_MAX_RUNTIME,
+                                 external_models, models, by_id)
 
 
 def select(a):
@@ -63,7 +61,7 @@ def select(a):
 
 def main():
     import tlc
-    from tlc import DEFAULT_JOBS, run_tlc
+    from tlc import run_tlc
 
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("cmd", choices=["list", "tlc"])

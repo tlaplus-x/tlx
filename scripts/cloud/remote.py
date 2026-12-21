@@ -17,7 +17,8 @@ import time
 
 from cloud import setup
 from cloud.allowlist import SshAccess
-from cloud.config import InfraError, SkipOffer, fmt_secs, log, warning
+from tlxlib import fmt_secs
+from cloud.config import InfraError, SkipOffer, log, warning
 from cloud.transport import Machine, RESULT_TRANSFER_RETRY_SECS, network_deadline, retry_network, terminate_until_gone
 from cloud.staging import (bench_script, fetch_bench_results, fetch_oracle_results, fetch_results,
                            oracle_script, run_remote_verify, setup_remote)

@@ -217,6 +217,43 @@ class PartialTree(unittest.TestCase):
         self.assertIn("stale cycle declaration for bench", found[0])
 
 
+class RelativeImports(unittest.TestCase):
+    """Relative imports inside a package resolve to its siblings and are checked
+    like absolute imports (HARNESS-11: refused in a cycle, passing repaired)."""
+
+    def test_from_dot_import_cycle_is_refused_and_repaired(self):
+        files = {
+            "scripts/pkg/__init__.py": "",
+            "scripts/pkg/a.py": "from . import b\n",
+            "scripts/pkg/b.py": "from . import a\n",
+        }
+        found = problems(files)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("pkg.a -> pkg.b -> pkg.a", found[0])
+        self.assertIn("closing the undeclared import cycle", found[0])
+        repaired = dict(files, **{"scripts/pkg/b.py": "VALUE = 1\n"})
+        self.assertEqual(problems(repaired), [])
+
+    def test_from_dot_module_import_cycle_is_refused_and_repaired(self):
+        files = {
+            "scripts/pkg/__init__.py": "",
+            "scripts/pkg/a.py": "from .b import x\n",
+            "scripts/pkg/b.py": "from .a import x\n",
+        }
+        found = problems(files)
+        self.assertEqual(len(found), 1, found)
+        self.assertIn("pkg.a -> pkg.b -> pkg.a", found[0])
+        repaired = dict(files, **{"scripts/pkg/b.py": "x = 1\n"})
+        self.assertEqual(problems(repaired), [])
+
+    def test_downward_relative_import_passes(self):
+        self.assertEqual(problems({
+            "scripts/pkg/__init__.py": "",
+            "scripts/pkg/a.py": "from .b import x\n",
+            "scripts/pkg/b.py": "x = 1\n",
+        }), [])
+
+
 class TestImport(unittest.TestCase):
     """Production must not depend on a test module (HARNESS-03)."""
 

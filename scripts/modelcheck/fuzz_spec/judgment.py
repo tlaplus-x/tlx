@@ -1,7 +1,7 @@
 """State-level TLC contract judgments and narrow known-defect classifiers."""
 import os
 from contract import compare as compare_contract
-from modelcheck import fuzz_expr as fx
+from modelcheck.fuzz_expr.hetero import ORACLE_SIZE_ERROR, UNION_PROBES, function_comparison_defect
 from modelcheck.results import must
 from modelcheck.structure import cfg_names, cfg_sections, has_view_or_symmetry
 import tracecheck
@@ -192,13 +192,13 @@ def heterogeneous_issue(want, got, mode, op, diffs, tlc_out, tlx_out, kinds=()):
     """Recognize D-31 without hiding errors or compiled/interpreter mismatches."""
     if (want.get("result") == "error" and got.get("result") == "success"
             and set(diffs) <= {"result", "distinct", "generated", "depth"}
-            and fx.function_comparison_defect(kinds, tlc_out)):
+            and function_comparison_defect(kinds, tlc_out)):
         return "heterogeneous-function-comparison-defect"
     return None
 
 
 # The documented union orders of the infinite-domain `IsFiniteSet` probes (D-38).
-UNION_VARIANTS = tuple(tag.split(":")[1] for tag in fx.UNION_PROBES)
+UNION_VARIANTS = tuple(tag.split(":")[1] for tag in UNION_PROBES)
 
 
 def expected_outcome(diffs, got, variant):
@@ -222,7 +222,7 @@ def infinite_issue(want, got, mode, variant, diffs, tlc_out):
     """
     if variant not in UNION_VARIANTS:
         return None
-    if want.get("result") != "error" or fx.ORACLE_SIZE_ERROR not in (tlc_out or ""):
+    if want.get("result") != "error" or ORACLE_SIZE_ERROR not in (tlc_out or ""):
         return None
     if got.get("result") != "success":
         return None

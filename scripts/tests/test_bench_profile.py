@@ -10,7 +10,6 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import bench
 from benchmarking import bench_profile
 
 
@@ -39,7 +38,7 @@ class ProfileFlags(unittest.TestCase):
                  patch.object(bench_profile, 'ensure_perf', return_value=None), \
                  patch.object(bench_profile, 'run_one', return_value=skipped) as run, \
                  patch.object(bench_machine, 'git_commit', return_value='test'), \
-                 patch('benchmarking.bench_records.ingest'), contextlib.redirect_stdout(io.StringIO()):
+                 patch('benchmarking.legacy.ingest'), contextlib.redirect_stdout(io.StringIO()):
                 bench_profile.run(args)
             self.assertEqual(run.call_count, 2)
             h = json.loads((Path(directory) / 'profile-test.json').read_text())
@@ -61,7 +60,7 @@ class ProfileFlags(unittest.TestCase):
                  patch.object(bench_profile, 'ensure_perf', return_value=None), \
                  patch.object(bench_profile, 'run_one', side_effect=measure) as run, \
                  patch.object(bench_machine, 'git_commit', return_value='test'), \
-                 patch('benchmarking.bench_records.ingest'), contextlib.redirect_stdout(io.StringIO()):
+                 patch('benchmarking.legacy.ingest'), contextlib.redirect_stdout(io.StringIO()):
                 bench_profile.run(args)
                 args.env = ['TLX_VALUE_STORE=0']
                 with self.assertRaisesRegex(ValueError, 'choose a fresh --dir'):
@@ -92,7 +91,7 @@ class ProfileFlags(unittest.TestCase):
                  patch.object(bench_profile, 'ensure_perf', return_value=None), \
                  patch.object(bench_profile, 'run_one', return_value=result) as run, \
                  patch.object(bench_machine, 'git_commit', return_value='runner'), \
-                 patch('benchmarking.bench_records.ingest'), contextlib.redirect_stdout(io.StringIO()):
+                 patch('benchmarking.legacy.ingest'), contextlib.redirect_stdout(io.StringIO()):
                 bench_profile.run(args)
                 args.bin_rev = 'another-binary'
                 with self.assertRaisesRegex(ValueError, 'choose a fresh --dir'):

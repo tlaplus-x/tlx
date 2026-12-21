@@ -49,7 +49,7 @@ spills to disk, so a huge model's own state queue can outgrow the disk; Aliyun/A
 The scripts refuse to run unless the cloud CLI's caller identity equals the one configured in
 `~/.config/tlx/cloud.json` (or the file named by `TLX_CLOUD_CONFIG`). The file is never committed.
 It has one entry per provider; if it or an entry is missing, the script (also with `--dry-run`
-and `--list`) stops and prints the fields to create (`CONFIG_FIELDS` in `scripts/cloud/cloud_common.py`).
+and `--list`) stops and prints the fields to create (`CONFIG_FIELDS` in `scripts/cloud/config.py`).
 Use a dedicated, least-privilege CLI profile for it. Two optional fields of an entry feed the launch
 admission (below): `spot_instance_quota`, the account's spot instance quota as the provider set it
 (e.g. `"spot_instance_quota": 10` for Tencent), and `default_share`, how many instances an owner

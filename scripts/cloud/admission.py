@@ -296,14 +296,12 @@ def arm_checkpoint(provider, entry, cancel):
         checkpoint()
 
 
-def launch_with_quota_wait(provider, machine, ips, fresh, a, ledger, owner, launched_ids, admitter=None, cancel=None,
-                           *, wait_fn=None):
+def launch_with_quota_wait(provider, machine, ips, fresh, a, ledger, owner, launched_ids, admitter=None, cancel=None):
     """Admit, reserve and launch `machine.offer` once. A local admission
     refusal waits for a slot within the --wait-quota budget (read-only
     listings); a provider spot-quota refusal waits with same-offer dry-runs
-    (`wait_for_quota`) and retries once. Returns the ledger entry. `wait_fn`
-    lets the CLI wrapper keep its own patchable `wait_for_quota` binding."""
-    wait = wait_for_quota if wait_fn is None else wait_fn
+    (`wait_for_quota`) and retries once. Returns the ledger entry."""
+    wait = wait_for_quota
     retried = False
     while True:
         if cancel is not None:
@@ -383,14 +381,13 @@ def manage_instances(provider, a, owner, summary=None, released=None):
     return 1 if (active if a.mine else left) else 0
 
 
-def prune_security_groups(provider, ledger, regions, *, coordinator_hub=False, authorize=None):
+def prune_security_groups(provider, ledger, regions, *, coordinator_hub=False):
     """The only destructive SG operation: coordinator, idle account, launch lock.
 
     LaunchLedger.launch holds this same lock through the provider launch call,
     so zero-instance admission and deletion cannot race a supported launch.
-    The check is account-wide even when pruning just one requested region.
-    `authorize` lets the CLI wrapper pass its patchable `check_coordinator`."""
-    (check_coordinator if authorize is None else authorize)(coordinator_hub)
+    The check is account-wide even when pruning just one requested region."""
+    check_coordinator(coordinator_hub, git_fn=git)
     with ledger.locked() as rows:
         recent = [r for r in rows if r.get("provider") == provider.name
                   and r.get("status") in LAUNCH_STATUSES
