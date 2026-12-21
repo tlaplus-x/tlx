@@ -2,7 +2,6 @@
 //! histogram of the boxed / interpreted node kinds (`TLX_COVERAGE`).
 
 use std::collections::HashMap;
-use std::fmt::Debug;
 
 use tlx_layout::Shape;
 use tlx_sema::hir;
@@ -83,7 +82,7 @@ pub(crate) fn operation(e: &Expr, typing: &Typing) -> (String, Vec<String>) {
             format!("Call {}", typing.funcs.get(*func as usize).map(|f| f.name.as_ref()).unwrap_or("<unknown function>"))
         }
         ExprKind::Interp { expr, .. } => format!("Interp {}", hir_kind(expr)),
-        _ => variant_name(&e.kind),
+        other => other.kind_name().to_string(),
     };
     let mut args = Vec::new();
     e.for_each_child(&mut |c| {
@@ -164,7 +163,7 @@ impl Histogram<'_> {
 
     /// Representation and kind of an operand.
     fn arg_desc(&self, a: &Expr) -> String {
-        let k = variant_name(&a.kind);
+        let k = a.kind.kind_name();
         match a.ty {
             Ty::Enc(sid) => format!("{}:{k}", self.shape_desc(sid)),
             t => format!("{t:?}:{k}"),
@@ -182,9 +181,9 @@ impl Histogram<'_> {
                 } else {
                     "composite"
                 };
-                format!("Fcn[{dk}]->{}", variant_name(range))
+                format!("Fcn[{dk}]->{}", shape_kind_name(range))
             }
-            other => variant_name(other),
+            other => shape_kind_name(other).to_string(),
         }
     }
 }
@@ -239,13 +238,69 @@ fn hir_kind(e: &hir::Expr) -> String {
     match &*e.kind {
         H::Builtin { op, .. } => format!("builtin {}", op.name()),
         H::Apply { .. } => format!("apply-def @{}:{}", e.span.line, e.span.col),
-        other => variant_name(other),
+        other => hir_expr_kind_name(other).to_string(),
     }
 }
 
-/// The enum variant name of `x` (the first token of its `Debug` output).
-fn variant_name(x: &impl Debug) -> String {
-    format!("{x:?}").split([' ', '(', '{']).next().unwrap_or("?").to_string()
+fn shape_kind_name(shape: &Shape) -> &'static str {
+    match shape {
+        Shape::Never => "Never",
+        Shape::Bool => "Bool",
+        Shape::Int { .. } => "Int",
+        Shape::Atom(_) => "Atom",
+        Shape::Set { .. } => "Set",
+        Shape::Fcn { .. } => "Fcn",
+        Shape::Map { .. } => "Map",
+        Shape::Record(_) => "Record",
+        Shape::Tuple(_) => "Tuple",
+        Shape::Seq { .. } => "Seq",
+        Shape::Union(_) => "Union",
+        Shape::Dyn => "Dyn",
+        Shape::Ref(_) => "Ref",
+    }
+}
+
+fn hir_expr_kind_name(kind: &hir::ExprKind) -> &'static str {
+    use tlx_sema::hir::ExprKind as H;
+    match kind {
+        H::Num(_) => "Num",
+        H::Decimal(_) => "Decimal",
+        H::Str(_) => "Str",
+        H::Bool(_) => "Bool",
+        H::CfgLiteral(_) => "CfgLiteral",
+        H::Var(_) => "Var",
+        H::InstVar { .. } => "InstVar",
+        H::Const(_) => "Const",
+        H::Local(_) => "Local",
+        H::Apply { .. } => "Apply",
+        H::Builtin { .. } => "Builtin",
+        H::OpArg(_) => "OpArg",
+        H::Lambda { .. } => "Lambda",
+        H::And(_) => "And",
+        H::Or(_) => "Or",
+        H::Quant { .. } => "Quant",
+        H::QuantUnbounded { .. } => "QuantUnbounded",
+        H::TemporalQuant { .. } => "TemporalQuant",
+        H::Choose { .. } => "Choose",
+        H::If { .. } => "If",
+        H::Case { .. } => "Case",
+        H::Let { .. } => "Let",
+        H::SetEnum(_) => "SetEnum",
+        H::SetFilter { .. } => "SetFilter",
+        H::SetMap { .. } => "SetMap",
+        H::Tuple(_) => "Tuple",
+        H::FnConstruct { .. } => "FnConstruct",
+        H::FnApp { .. } => "FnApp",
+        H::FnSet { .. } => "FnSet",
+        H::Record(_) => "Record",
+        H::RecordSet(_) => "RecordSet",
+        H::Field { .. } => "Field",
+        H::Except { .. } => "Except",
+        H::At => "At",
+        H::BoxAction { .. } => "BoxAction",
+        H::AngleAction { .. } => "AngleAction",
+        H::Fairness { .. } => "Fairness",
+    }
 }
 
 #[cfg(test)]

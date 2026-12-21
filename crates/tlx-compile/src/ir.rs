@@ -25,6 +25,7 @@ pub use crate::coverage::{boxed_histogram_typed, Coverage};
 pub(crate) mod encoding;
 pub(crate) mod eq;
 pub(crate) mod lut;
+pub(crate) mod visit;
 
 #[cfg(test)]
 mod metadata_tests;
@@ -805,238 +806,6 @@ impl Expr {
                     | ExprKind::RefElems(_)
             )
     }
-
-    /// Call `f` on every direct sub-expression (in evaluation order).
-    pub fn for_each_child(&self, f: &mut dyn FnMut(&Expr)) {
-        use ExprKind::*;
-        match &*self.kind {
-            Const(_) | ConstWords(_) | ConstElems { .. } | Fail(_) | Var(_) | NextVar(_) | Temp(_) => {}
-            Not(x)
-            | Neg(x)
-            | Convert(x)
-            | Subsets { set: x, .. }
-            | BitCard(x)
-            | Rank(x)
-            | SeqLen(x)
-            | ValField(x, _)
-            | RefElems(x)
-            | SortedMapDom(x) => f(x),
-            Slice { base, .. }
-            | SeqTail { base, .. }
-            | UnionField { base, .. }
-            | UnionFieldInt { base, .. }
-            | RankFlat { x: base, .. }
-            | Lookup { x: base, .. }
-            | Recode { x: base, .. }
-            | RankUnion { x: base, .. }
-            | OrderedSet { set: base, .. }
-            | SortedMapKeys { map: base, .. } => f(base),
-            And(xs)
-            | Or(xs)
-            | Tuple(xs)
-            | Concat(xs)
-            | Pack { parts: xs, .. }
-            | BitSet(xs)
-            | ValOp { args: xs, .. }
-            | RefOp { args: xs, .. }
-            | Call { args: xs, .. } => xs.iter().for_each(f),
-            BoolLut { inputs, .. } => inputs.iter().for_each(f),
-            If(a, b, c) => {
-                f(a);
-                f(b);
-                f(c);
-            }
-            IntBin(_, a, b) | IntCmp(_, a, b) | Eq(a, b) | Apply(a, b) | BitSetOp(_, a, b) | IntRange(a, b) => {
-                f(a);
-                f(b);
-            }
-            Index { base: a, arg: b, .. }
-            | SeqIndex { base: a, arg: b, .. }
-            | ExceptAt { base: a, value: b, .. }
-            | SeqAppend { base: a, value: b, .. }
-            | SeqConcat { a, b, .. }
-            | BitMember { set: a, rank: b }
-            | SortedMember { set: a, elem: b, .. }
-            | SortedInsert { set: a, elem: b, .. }
-            | Exists { set: a, body: b, .. }
-            | Forall { set: a, body: b, .. }
-            | Choose { set: a, body: b, .. }
-            | Filter { set: a, pred: b, .. }
-            | Let { value: a, body: b, .. }
-            | MapGet { base: a, rank: b }
-            | MapMerge(a, b)
-            | SortedMapGet { base: a, key: b }
-            | SortedMapMember { base: a, key: b }
-            | SortedMapMerge(a, b) => {
-                f(a);
-                f(b);
-            }
-            MapPut { base, rank, value, .. } => {
-                f(base);
-                f(rank);
-                f(value);
-            }
-            SortedMapPut { base, key, value, .. } => {
-                f(base);
-                f(key);
-                f(value);
-            }
-            MapBuild { set, rank, value, .. } => {
-                f(set);
-                f(rank);
-                f(value);
-            }
-            SortedMapBuild { set, key, value, .. } => {
-                f(set);
-                f(key);
-                f(value);
-            }
-            SeqSub { base, lo, hi, .. } => {
-                f(base);
-                f(lo);
-                f(hi);
-            }
-            SortedOp { a, b, .. } => {
-                f(a);
-                f(b);
-            }
-            SeqFilter { seq, pred, .. } => {
-                f(seq);
-                f(pred);
-            }
-            Fold { set, body, .. } | UnionFold { set, body, .. } => {
-                f(set);
-                f(body);
-            }
-            IterFold { init, set, body, .. } => {
-                f(init);
-                f(set);
-                f(body);
-            }
-            MapDel { base, rank, .. } => {
-                f(base);
-                f(rank);
-            }
-            SortedMapDel { base, key, .. } => {
-                f(base);
-                f(key);
-            }
-            Collect { set, elem, .. } => {
-                f(set);
-                f(elem);
-            }
-            MapSet { set, elem, cond, .. } => {
-                f(set);
-                if let Some(c) = cond {
-                    f(c);
-                }
-                f(elem);
-            }
-            ExceptIndex { base, arg, value, .. } => {
-                f(base);
-                f(arg);
-                f(value);
-            }
-            Interp { binds, .. } => binds.iter().for_each(|(_, x)| f(x)),
-            Enabled(s) => s.for_each_expr_deep(f),
-        }
-    }
-
-    /// `for_each_child` with mutable access (same children, same order;
-    /// for `Enabled`, the expressions of its statement tree).
-    pub fn for_each_child_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
-        use ExprKind::*;
-        match &mut *self.kind {
-            Const(_) | ConstWords(_) | ConstElems { .. } | Fail(_) | Var(_) | NextVar(_) | Temp(_) => {}
-            Not(x)
-            | Neg(x)
-            | Convert(x)
-            | Subsets { set: x, .. }
-            | BitCard(x)
-            | Rank(x)
-            | SeqLen(x)
-            | ValField(x, _)
-            | RefElems(x)
-            | SortedMapDom(x) => f(x),
-            Slice { base, .. }
-            | SeqTail { base, .. }
-            | UnionField { base, .. }
-            | UnionFieldInt { base, .. }
-            | RankFlat { x: base, .. }
-            | Lookup { x: base, .. }
-            | Recode { x: base, .. }
-            | RankUnion { x: base, .. }
-            | OrderedSet { set: base, .. }
-            | SortedMapKeys { map: base, .. } => f(base),
-            And(xs)
-            | Or(xs)
-            | Tuple(xs)
-            | Concat(xs)
-            | Pack { parts: xs, .. }
-            | BitSet(xs)
-            | ValOp { args: xs, .. }
-            | RefOp { args: xs, .. }
-            | Call { args: xs, .. } => xs.iter_mut().for_each(f),
-            BoolLut { inputs, .. } => inputs.iter_mut().for_each(f),
-            If(a, b, c) => {
-                f(a);
-                f(b);
-                f(c);
-            }
-            IntBin(_, a, b) | IntCmp(_, a, b) | Eq(a, b) | Apply(a, b) | BitSetOp(_, a, b) | IntRange(a, b) => {
-                f(a);
-                f(b);
-            }
-            Index { base: a, arg: b, .. }
-            | SeqIndex { base: a, arg: b, .. }
-            | ExceptAt { base: a, value: b, .. }
-            | SeqAppend { base: a, value: b, .. }
-            | SeqConcat { a, b, .. }
-            | BitMember { set: a, rank: b }
-            | SortedMember { set: a, elem: b, .. }
-            | SortedInsert { set: a, elem: b, .. }
-            | Exists { set: a, body: b, .. }
-            | Forall { set: a, body: b, .. }
-            | Choose { set: a, body: b, .. }
-            | Filter { set: a, pred: b, .. }
-            | Let { value: a, body: b, .. }
-            | MapGet { base: a, rank: b }
-            | MapDel { base: a, rank: b, .. }
-            | MapMerge(a, b)
-            | SortedMapGet { base: a, key: b }
-            | SortedMapMember { base: a, key: b }
-            | SortedMapDel { base: a, key: b, .. }
-            | SortedMapMerge(a, b)
-            | SortedOp { a, b, .. }
-            | SeqFilter { seq: a, pred: b, .. }
-            | Fold { set: a, body: b, .. }
-            | UnionFold { set: a, body: b, .. }
-            | Collect { set: a, elem: b, .. } => {
-                f(a);
-                f(b);
-            }
-            MapPut { base: a, rank: b, value: c, .. }
-            | SortedMapPut { base: a, key: b, value: c, .. }
-            | MapBuild { set: a, rank: b, value: c, .. }
-            | SortedMapBuild { set: a, key: b, value: c, .. }
-            | IterFold { init: a, set: b, body: c, .. }
-            | SeqSub { base: a, lo: b, hi: c, .. }
-            | ExceptIndex { base: a, arg: b, value: c, .. } => {
-                f(a);
-                f(b);
-                f(c);
-            }
-            MapSet { set, elem, cond, .. } => {
-                f(set);
-                if let Some(c) = cond {
-                    f(c);
-                }
-                f(elem);
-            }
-            Interp { binds, .. } => binds.iter_mut().for_each(|(_, x)| f(x)),
-            Enabled(s) => s.for_each_expr_deep_mut(f),
-        }
-    }
 }
 
 impl Stmt {
@@ -1069,14 +838,6 @@ impl Stmt {
         }
     }
 
-    /// Call `f` on the expression of every statement of the tree.
-    pub fn for_each_expr_deep(&self, f: &mut dyn FnMut(&Expr)) {
-        if let Some(e) = self.expr() {
-            f(e);
-        }
-        self.for_each_sub_stmt(&mut |b| b.for_each_expr_deep(f));
-    }
-
     /// `expr` with mutable access.
     pub(crate) fn expr_mut(&mut self) -> Option<&mut Expr> {
         match self {
@@ -1090,14 +851,6 @@ impl Stmt {
             | Stmt::Assign { value: e, .. }
             | Stmt::Repeat { set: e, .. } => Some(e),
         }
-    }
-
-    /// `for_each_expr_deep` with mutable access.
-    pub fn for_each_expr_deep_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
-        if let Some(e) = self.expr_mut() {
-            f(e);
-        }
-        self.for_each_sub_stmt_mut(&mut |b| b.for_each_expr_deep_mut(f));
     }
 
     /// `for_each_sub_stmt` with mutable access.

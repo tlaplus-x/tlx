@@ -71,83 +71,22 @@ pub fn is_boxed(e: &Expr) -> bool {
     }
 }
 
-/// The parts of a binding construct of an expression: the bound temp, an
-/// optional accumulator temp (`IterFold`), the iteration source, and the
-/// expressions evaluated per element (in order).
-fn loop_parts(e: &Expr) -> Option<(Temp, Option<Temp>, &Expr, Vec<&Expr>)> {
-    use ExprKind as K;
-    Some(match &*e.kind {
-        K::Exists { bind, set, body }
-        | K::Forall { bind, set, body }
-        | K::Choose { bind, set, body }
-        | K::Fold { bind, set, body, .. }
-        | K::UnionFold { bind, set, body } => (*bind, None, set, vec![body]),
-        K::IterFold { acc, bind, set, body, .. } => (*bind, Some(*acc), set, vec![body]),
-        K::Filter { bind, set, pred } => (*bind, None, set, vec![pred]),
-        K::SeqFilter { bind, seq, pred, .. } => (*bind, None, seq, vec![pred]),
-        K::Collect { bind, set, elem } => (*bind, None, set, vec![elem]),
-        K::MapSet { bind, set, elem, cond } => (*bind, None, set, cond.iter().chain([elem]).collect()),
-        K::MapBuild { bind, set, rank, value, .. } => (*bind, None, set, vec![rank, value]),
-        K::SortedMapBuild { bind, set, key, value, .. } => (*bind, None, set, vec![key, value]),
-        _ => return None,
-    })
-}
-
-/// `loop_parts` with mutable access; the bodies are the ones evaluated on
-/// every element (for a `MapSet` with a condition, only the condition).
-fn loop_parts_mut(e: &mut Expr) -> Option<(Temp, Option<Temp>, &mut Expr, Vec<&mut Expr>)> {
-    use ExprKind as K;
-    Some(match &mut *e.kind {
-        K::Exists { bind, set, body }
-        | K::Forall { bind, set, body }
-        | K::Choose { bind, set, body }
-        | K::Fold { bind, set, body, .. }
-        | K::UnionFold { bind, set, body } => (*bind, None, set, vec![body]),
-        K::IterFold { acc, bind, set, body, .. } => (*bind, Some(*acc), set, vec![body]),
-        K::Filter { bind, set, pred } => (*bind, None, set, vec![pred]),
-        K::SeqFilter { bind, seq, pred, .. } => (*bind, None, seq, vec![pred]),
-        K::Collect { bind, set, elem } => (*bind, None, set, vec![elem]),
-        K::MapSet { bind, set, elem, cond } => match cond {
-            Some(c) => (*bind, None, set, vec![c]),
-            None => (*bind, None, set, vec![elem]),
-        },
-        K::MapBuild { bind, set, rank, value, .. } => (*bind, None, set, vec![rank, value]),
-        K::SortedMapBuild { bind, set, key, value, .. } => (*bind, None, set, vec![key, value]),
-        _ => return None,
-    })
-}
-
-/// Temps bound in `e` (by binders, `Let`s and the statements of `ENABLED`).
+/// Temps bound anywhere in `e` (by loop binders, `Let`s and the statements of
+/// `ENABLED`).
 fn bound_temps(e: &Expr, out: &mut HashSet<Temp>) {
-    use ExprKind as K;
-    match &*e.kind {
-        K::Let { temp, .. } => {
-            out.insert(*temp);
-        }
-        K::Enabled(s) => stmt_bound_temps(s, out),
-        _ => {
-            if let Some((b, acc, _, _)) = loop_parts(e) {
-                out.insert(b);
-                if let Some(a) = acc {
-                    out.insert(a);
-                }
-            }
-        }
+    if let ExprKind::Enabled(s) = &*e.kind {
+        stmt_bound_temps(s, out);
+        return;
     }
-    if !matches!(&*e.kind, K::Enabled(_)) {
-        e.for_each_child(&mut |c| bound_temps(c, out));
-    }
+    e.for_each_scoped_child(&mut |c, extra| {
+        out.extend(extra.iter().copied());
+        bound_temps(c, out);
+    });
 }
 
 pub(crate) fn stmt_bound_temps(s: &Stmt, out: &mut HashSet<Temp>) {
-    match s {
-        Stmt::Let { temp, .. } => {
-            out.insert(*temp);
-        }
-        Stmt::ForEach { bind, .. } | Stmt::Repeat { bind, .. } => {
-            out.insert(*bind);
-        }
-        _ => {}
+    if let Some(t) = s.bound_temp() {
+        out.insert(t);
     }
     if let Some(e) = s.expr() {
         bound_temps(e, out);
@@ -155,24 +94,26 @@ pub(crate) fn stmt_bound_temps(s: &Stmt, out: &mut HashSet<Temp>) {
     s.for_each_sub_stmt(&mut |b| stmt_bound_temps(b, out));
 }
 
-/// Temps `e` reads that are not bound inside it, in order of first
-/// occurrence (evaluation order): the inputs of `e` as a region.
+/// Temps `e` reads outside any enclosing lexical binder inside `e`, in order
+/// of first occurrence (evaluation order): the inputs of `e` as a region.
 pub fn free_temps(e: &Expr) -> Vec<Temp> {
-    let mut used = Vec::new();
-    used_temps(e, &mut used);
-    let mut bound = HashSet::new();
-    bound_temps(e, &mut bound);
-    used.retain(|t| !bound.contains(t));
-    used
-}
-
-fn used_temps(e: &Expr, out: &mut Vec<Temp>) {
-    if let ExprKind::Temp(t) = &*e.kind {
-        if !out.contains(t) {
-            out.push(*t);
+    fn walk(e: &Expr, bound: &mut Vec<Temp>, out: &mut Vec<Temp>) {
+        if let ExprKind::Temp(t) = &*e.kind {
+            if !bound.contains(t) && !out.contains(t) {
+                out.push(*t);
+            }
+            return;
         }
+        e.for_each_scoped_child(&mut |c, extra| {
+            let mark = bound.len();
+            bound.extend_from_slice(extra);
+            walk(c, bound, out);
+            bound.truncate(mark);
+        });
     }
-    e.for_each_child(&mut |c| used_temps(c, out));
+    let mut out = Vec::new();
+    walk(e, &mut Vec::new(), &mut out);
+    out
 }
 
 /// Number of boxed nodes in `e` (see `is_boxed`).
@@ -200,7 +141,7 @@ fn typed_invariant(e: &Expr) -> bool {
         if (!iter_source && e.ty == Ty::Val) || is_boxed(e) || matches!(&*e.kind, K::Enabled(_)) {
             return false;
         }
-        *costly |= loop_parts(e).is_some() || matches!(&*e.kind, K::Call { .. });
+        *costly |= e.loop_parts().is_some() || matches!(&*e.kind, K::Call { .. });
         let mut ok = true;
         e.for_each_child(&mut |c| ok = ok && clean(c, costly));
         ok
@@ -239,7 +180,7 @@ fn any_region(e: &Expr, f: &mut dyn FnMut(&Expr) -> bool, shield: bool) -> bool 
 /// unions over the unrolled recursion, all replaced by one fallback, which
 /// then runs the whole recursive graph search in the interpreter).
 fn iteration(e: &Expr) -> bool {
-    if loop_parts(e).is_some() {
+    if e.loop_parts().is_some() {
         return true;
     }
     let inner = match &*e.kind {
@@ -300,7 +241,7 @@ fn foldable(x: &Expr) -> bool {
         ExprKind::Convert(y) if y.ty == Ty::Val => y,
         _ => x,
     };
-    if !is_boxed(root) || matches!(&*root.kind, ExprKind::Interp { .. }) || loop_parts(root).is_some() {
+    if !is_boxed(root) || matches!(&*root.kind, ExprKind::Interp { .. }) || root.loop_parts().is_some() {
         return false;
     }
     let mut interps = 0;
@@ -346,12 +287,12 @@ fn has_dependent_loop_region(x: &Expr, shield: bool) -> bool {
     if matches!(&*x.kind, ExprKind::Interp { .. }) {
         return false;
     }
-    if let Some((bind, acc, _, bodies)) = loop_parts(x) {
-        let mut bound = HashSet::from([bind]);
-        if let Some(a) = acc {
+    if let Some(lp) = x.loop_parts() {
+        let mut bound = HashSet::from([lp.bind()]);
+        if let Some(a) = lp.acc() {
             bound.insert(a);
         }
-        for b in &bodies {
+        for b in lp.all_bodies() {
             bound_temps(b, &mut bound);
         }
         let mut dependent = |r: &Expr| count_interp(r) > 0 && free_temps(r).iter().any(|t| bound.contains(t));
@@ -359,10 +300,10 @@ fn has_dependent_loop_region(x: &Expr, shield: bool) -> bool {
         // the host call it makes *is* the element's work, so this construct
         // folds it too (the shield only covers an iteration nested in a body
         // that does something else around it).
-        if shield && bodies.iter().any(|b| iteration(b)) {
+        if shield && lp.all_bodies().any(iteration) {
             return true;
         }
-        if bodies.iter().any(|b| any_region(b, &mut dependent, shield)) {
+        if lp.all_bodies().any(|b| any_region(b, &mut dependent, shield)) {
             return true;
         }
     }
@@ -399,7 +340,7 @@ fn widen_candidate(x: &Expr) -> (bool, bool) {
             _ => break,
         }
     }
-    if !(loop_parts(root).is_some() || is_boxed(root)) {
+    if !(root.loop_parts().is_some() || is_boxed(root)) {
         return (false, false);
     }
     let candidate = has_dependent_loop_region(root, false);
@@ -413,7 +354,7 @@ fn has_interp_and_loop(x: &Expr) -> (bool, bool) {
     if matches!(&*x.kind, ExprKind::Interp { .. }) {
         return (true, false);
     }
-    let mut acc = (false, loop_parts(x).is_some());
+    let mut acc = (false, x.loop_parts().is_some());
     x.for_each_child(&mut |c| {
         if !(acc.0 && acc.1) {
             let (i, l) = has_interp_and_loop(c);
@@ -510,15 +451,12 @@ impl Lowerer<'_> {
             *found |= self.memoizable_interp(value);
             return;
         }
-        let split = match loop_parts(e) {
-            Some((_, _, src, _)) => self.memoizable_interp(src),
-            None => false,
-        };
+        let split = e.loop_parts().is_some_and(|lp| self.memoizable_interp(lp.source));
         if split {
             *found = true;
-            let (_, _, src, _) = loop_parts_mut(e).expect("binding construct");
-            let t = self.temp(src.ty);
-            let r = std::mem::replace(src, temp_ref(src.ty, t));
+            let lp = e.loop_parts_mut().expect("binding construct");
+            let t = self.temp(lp.source.ty);
+            let r = std::mem::replace(lp.source, temp_ref(lp.source.ty, t));
             let body = std::mem::replace(e, bool_lit(false));
             *e = let_in([(t, r)], body);
         }
@@ -557,24 +495,22 @@ impl Lowerer<'_> {
     /// when the source has an element.
     pub(super) fn hoist_typed(&mut self, e: &mut Expr) {
         e.for_each_child_mut(&mut |c| self.hoist_typed(c));
-        let Some((bind, acc, src, bodies)) = loop_parts(e) else { return };
-        if matches!(&*src.kind, ExprKind::ConstElems { count: 0, .. }) {
+        let Some(lp) = e.loop_parts() else { return };
+        if matches!(&*lp.source.kind, ExprKind::ConstElems { count: 0, .. }) {
             return;
         }
-        let mut bound = HashSet::from([bind]);
-        if let Some(a) = acc {
+        let mut bound = HashSet::from([lp.bind()]);
+        if let Some(a) = lp.acc() {
             bound.insert(a);
         }
-        for b in bodies {
+        for b in lp.all_bodies() {
             bound_temps(b, &mut bound);
         }
         let all_conjuncts = matches!(&*e.kind, ExprKind::Choose { .. });
         let mut hoisted: Vec<(Temp, Expr)> = Vec::new();
         {
-            let (_, _, _, bodies) = loop_parts_mut(e).expect("binding construct");
-            for b in bodies {
-                self.extract_typed(b, &bound, &mut hoisted, all_conjuncts);
-            }
+            let mut lp = e.loop_parts_mut().expect("binding construct");
+            lp.for_each_strict_body_mut(|b| self.extract_typed(b, &bound, &mut hoisted, all_conjuncts));
         }
         if !hoisted.is_empty() {
             self.wrap_hoisted(e, hoisted);
@@ -593,13 +529,11 @@ impl Lowerer<'_> {
             out.push((t, r));
             return;
         }
-        if loop_parts(e).is_some() {
-            if let K::IterFold { init, set, .. } = &mut *e.kind {
+        if let Some(lp) = e.loop_parts_mut() {
+            if let Some(init) = lp.init {
                 self.extract_typed(init, bound, out, false);
-                self.extract_typed(set, bound, out, false);
-            } else if let Some((_, _, src, _)) = loop_parts_mut(e) {
-                self.extract_typed(src, bound, out, false);
             }
+            self.extract_typed(lp.source, bound, out, false);
             return;
         }
         match &mut *e.kind {
@@ -630,25 +564,21 @@ impl Lowerer<'_> {
         }
         // Inner constructs first: what they hoist may then leave the outer one.
         e.for_each_child_mut(&mut |c| self.hoist_expr(c));
-        let Some((bind, acc, src, _)) = loop_parts(e) else { return };
-        if matches!(&*src.kind, ExprKind::ConstElems { count: 0, .. }) {
+        let Some(lp) = e.loop_parts() else { return };
+        if matches!(&*lp.source.kind, ExprKind::ConstElems { count: 0, .. }) {
             return;
         }
-        let mut bound = HashSet::from([bind]);
-        if let Some(a) = acc {
+        let mut bound = HashSet::from([lp.bind()]);
+        if let Some(a) = lp.acc() {
             bound.insert(a);
         }
-        if let Some((_, _, _, bodies)) = loop_parts(e) {
-            for b in bodies {
-                bound_temps(b, &mut bound);
-            }
+        for b in lp.all_bodies() {
+            bound_temps(b, &mut bound);
         }
         let mut hoisted: Vec<(Temp, Expr)> = Vec::new();
         {
-            let (_, _, _, bodies) = loop_parts_mut(e).expect("binding construct");
-            for b in bodies {
-                self.extract_invariant(b, &bound, &mut hoisted);
-            }
+            let mut lp = e.loop_parts_mut().expect("binding construct");
+            lp.for_each_strict_body_mut(|b| self.extract_invariant(b, &bound, &mut hoisted));
         }
         if hoisted.is_empty() {
             return;
@@ -659,13 +589,13 @@ impl Lowerer<'_> {
     /// Bind the expressions `hoisted` (taken out of the binding construct
     /// `e`) before `e`.
     fn wrap_hoisted(&mut self, e: &mut Expr, hoisted: Vec<(Temp, Expr)>) {
-        let elem_ty = loop_parts(e).map(|(bind, _, _, _)| self.temps[bind as usize]).expect("binding construct");
+        let elem_ty = e.loop_parts().map(|lp| self.temps[lp.bind() as usize]).expect("binding construct");
         // Evaluate the source once; compute the hoisted expressions only if
         // it has an element (they would not be evaluated otherwise: an
         // error in them must not turn into a failure of the whole
         // construct).
         let is_seq = matches!(&*e.kind, ExprKind::SeqFilter { .. });
-        let (_, _, src, _) = loop_parts_mut(e).expect("binding construct");
+        let src = e.loop_parts_mut().expect("binding construct").source;
         let mut outer: Vec<(Temp, Expr)> = Vec::new();
         let guard = match &mut *src.kind {
             ExprKind::ConstElems { .. } => None,
@@ -703,8 +633,7 @@ impl Lowerer<'_> {
                     let r = temp_ref(value.ty, t);
                     outer.push((t, std::mem::replace(value, r)));
                 }
-                let (_, _, src, _) = loop_parts(e).expect("binding construct");
-                let s = src.clone();
+                let s = e.loop_parts().expect("binding construct").source.clone();
                 Some(if is_seq {
                     Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Gt, Expr::new(Ty::Int, ExprKind::SeqLen(s)), int_lit(0)))
                 } else {
@@ -769,13 +698,11 @@ impl Lowerer<'_> {
             out.push((t, r));
             return;
         }
-        if loop_parts(e).is_some() {
-            if let K::IterFold { init, set, .. } = &mut *e.kind {
+        if let Some(lp) = e.loop_parts_mut() {
+            if let Some(init) = lp.init {
                 self.extract_invariant(init, bound, out);
-                self.extract_invariant(set, bound, out);
-            } else if let Some((_, _, src, _)) = loop_parts_mut(e) {
-                self.extract_invariant(src, bound, out);
             }
+            self.extract_invariant(lp.source, bound, out);
             return;
         }
         match &mut *e.kind {
@@ -931,6 +858,88 @@ mod tests {
         let e =
             Expr::new(Ty::Bool, ExprKind::Exists { bind: 1, set: temp(Ty::Val, 0), body: Expr::new(Ty::Bool, ExprKind::Convert(body)) });
         assert_eq!(free_temps(&e), vec![0, 2]);
+    }
+
+    #[test]
+    fn free_temps_respects_lexical_scoping_across_shadowing_and_siblings() {
+        // Reading Temp(0) in Let::value while Let binds Temp(0) for body.
+        let let_shadow = Expr::new(
+            Ty::Int,
+            ExprKind::Let {
+                temp: 0,
+                value: Expr::new(Ty::Int, ExprKind::IntBin(IntOp::Add, temp(Ty::Int, 0), int_lit(1))),
+                body: temp(Ty::Int, 0),
+            },
+        );
+        assert_eq!(free_temps(&let_shadow), vec![0]);
+
+        // Reading Temp(0) before or after a sibling Let / loop that binds Temp(0).
+        let inner_let = Expr::new(Ty::Bool, ExprKind::Let { temp: 0, value: bool_lit(true), body: temp(Ty::Bool, 0) });
+        let before_let = Expr::new(Ty::Bool, ExprKind::And(vec![temp(Ty::Bool, 0), inner_let.clone()]));
+        let after_let = Expr::new(Ty::Bool, ExprKind::And(vec![inner_let, temp(Ty::Bool, 0)]));
+        assert_eq!(free_temps(&before_let), vec![0]);
+        assert_eq!(free_temps(&after_let), vec![0]);
+
+        let inner_loop = Expr::new(Ty::Bool, ExprKind::Exists { bind: 0, set: temp(Ty::Val, 1), body: temp(Ty::Bool, 0) });
+        let before_loop = Expr::new(Ty::Bool, ExprKind::And(vec![temp(Ty::Bool, 0), inner_loop.clone()]));
+        let after_loop = Expr::new(Ty::Bool, ExprKind::And(vec![inner_loop, temp(Ty::Bool, 0)]));
+        assert_eq!(free_temps(&before_loop), vec![0, 1]);
+        assert_eq!(free_temps(&after_loop), vec![1, 0]);
+
+        // First-occurrence order preserved across outer reads + shadowed inner binder.
+        let ordered = Expr::new(
+            Ty::Bool,
+            ExprKind::And(vec![
+                temp(Ty::Bool, 2),
+                Expr::new(Ty::Bool, ExprKind::Let { temp: 0, value: temp(Ty::Bool, 1), body: temp(Ty::Bool, 0) }),
+                temp(Ty::Bool, 0),
+            ]),
+        );
+        assert_eq!(free_temps(&ordered), vec![2, 1, 0]);
+
+        // Reading bound temp in source/init of every loop variant stays free.
+        let t0 = || temp(Ty::Int, 0);
+        let t1 = || temp(Ty::Int, 1);
+        let loops = [
+            Expr::new(Ty::Bool, ExprKind::Exists { bind: 0, set: t0(), body: t0() }),
+            Expr::new(Ty::Bool, ExprKind::Forall { bind: 0, set: t0(), body: t0() }),
+            Expr::new(Ty::Int, ExprKind::Choose { bind: 0, set: t0(), body: t0() }),
+            Expr::new(Ty::Val, ExprKind::Filter { bind: 0, set: t0(), pred: t0() }),
+            Expr::new(Ty::Val, ExprKind::SeqFilter { bind: 0, seq: t0(), pred: t0(), slot: SlotLayout::Words(1) }),
+            Expr::new(Ty::Val, ExprKind::Collect { bind: 0, set: t0(), elem: t0() }),
+            Expr::new(Ty::Int, ExprKind::Fold { product: false, bind: 0, set: t0(), body: t0() }),
+            Expr::new(Ty::Val, ExprKind::UnionFold { bind: 0, set: t0(), body: t0() }),
+            Expr::new(Ty::Val, ExprKind::MapSet { bind: 0, set: t0(), elem: t0(), cond: Some(t0()) }),
+            Expr::new(Ty::Val, ExprKind::MapBuild { bind: 0, set: t0(), rank: t0(), value: t0(), witness: None }),
+            Expr::new(Ty::Val, ExprKind::SortedMapBuild { bind: 0, set: t0(), key: t0(), value: t0(), witness: None }),
+        ];
+        for e in &loops {
+            assert_eq!(free_temps(e), vec![0], "source read must stay free for {}", e.kind.kind_name());
+        }
+        let iter_fold = Expr::new(
+            Ty::Int,
+            ExprKind::IterFold {
+                acc: 0,
+                init: t0(),
+                bind: 1,
+                set: t1(),
+                body: Expr::new(Ty::Int, ExprKind::IntBin(IntOp::Add, t0(), t1())),
+            },
+        );
+        assert_eq!(free_temps(&iter_fold), vec![0, 1]);
+
+        // `Enabled(Stmt::Repeat)`: `bind` scopes over `body` only, NOT `set` or `rest`.
+        let enabled_repeat = Expr::new(
+            Ty::Bool,
+            ExprKind::Enabled(Box::new(Stmt::Repeat {
+                id: 0,
+                bind: 0,
+                set: temp(Ty::Val, 2),
+                body: Box::new(Stmt::Guard { cond: temp(Ty::Bool, 0), then: Box::new(Stmt::Count(0)) }),
+                rest: Box::new(Stmt::Guard { cond: temp(Ty::Bool, 0), then: Box::new(Stmt::Emit) }),
+            })),
+        );
+        assert_eq!(free_temps(&enabled_repeat), vec![2, 0]);
     }
 
     #[test]
