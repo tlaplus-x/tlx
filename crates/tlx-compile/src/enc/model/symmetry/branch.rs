@@ -1,25 +1,51 @@
-//! Branch-and-bound minimization (Case A packed slots and Case B active
-//! atoms) and the factorized refinement loop for `SYMMETRY` on encoded states.
+//! Branch-and-bound minimization coordinator (Case A keyed slots delegating to
+//! `branch_bits` / `branch_words`, and Case B active atoms) and the factorized
+//! refinement loop for `SYMMETRY` on encoded states.
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use tlx_base::partition::{fill_identity_img, pack_identity_img_u64, unpack_img_u64, ImgBuf, Partition, INLINE_KEYS};
 use tlx_layout::pack::SlotLayout;
-use tlx_layout::permute::{AtomTable, DomMap, FactorGroupSpec, FactorPlan};
+use tlx_layout::permute::{DomMap, FactorGroupSpec, FactorPlan};
 use tlx_layout::store::{cmp_tlc_permuted_pin, handle_orbit_facts_pin, FactorAtomMap, StoreRef};
 use tlx_layout::{Layout, LayoutNode};
 use tlx_value::{SymAtom, Value};
 
+use super::branch_bits::branch_keyed_bits;
+use super::branch_words::branch_keyed_words;
 use super::candidates::{filter_complete_imgs_in_place, minimize_across_candidates};
-use super::order::{
-    apply_item, cmp_invariant_prefix, cmp_words_mode, collect_unpinned_words, has_unpinned_in_ring_words, map_scalar_part,
-    min_invariant_prefix_keys, WordOrder, WorkItem,
-};
+use super::order::{apply_item, cmp_words_mode, collect_unpinned_words, WordOrder, WorkItem};
 use super::refine::refine_item;
 use super::scratch::{CandStorage, FactorScratch, PendingItem, RefineResult};
 use super::FactorSymmetry;
 use crate::enc::model::SemFp;
+
+/// Locate the position and containing block `(pos, lo, hi)` of `target_t` in
+/// factor `g` of `part`.
+#[inline]
+pub(super) fn target_slot_block(fg: &FactorGroupSpec, g: usize, part: &Partition, target_t: u16) -> (usize, usize, usize) {
+    let off = fg.factors[g].offset;
+    let n = fg.factors[g].keys.len();
+    let pos = (0..n).find(|&p| part.tgt()[off + p] == target_t).expect("target slot exists");
+    let lo = part.block_lo()[off + pos] as usize;
+    let hi = part.block_hi()[off + pos] as usize;
+    (pos, lo, hi)
+}
+
+/// Claim `k`'s swap-equivalence class bit in `tried`, returning `false` if
+/// another representative of the same class was already explored at this slot.
+#[inline]
+pub(super) fn try_claim_swap_class(class_ids: Option<&[u8]>, k: u16, tried: &mut u16) -> bool {
+    if let Some(cids) = class_ids {
+        let bit = 1u16 << cids[k as usize];
+        if *tried & bit != 0 {
+            return false;
+        }
+        *tried |= bit;
+    }
+    true
+}
 
 /// Branch-and-bound minimization of a single irreducible `WorkItem`:
 /// dispatches direct-factor `Fcn`/`Map` to slot-by-slot Case A, and general
@@ -35,27 +61,16 @@ pub(super) fn branch_single_word(
         FactorPlan::Fcn { dom: DomMap::DirectFactor { factor, len }, slot, range, .. } => {
             let g = *factor as usize;
             let n = *len;
-            if n <= INLINE_KEYS {
-                let mut dom_slots = [0u16; INLINE_KEYS];
-                for (i, d) in dom_slots[..n].iter_mut().enumerate() {
+            let mut dom_inline = [0u16; INLINE_KEYS];
+            let dom_heap: Vec<u16> = if n <= INLINE_KEYS {
+                for (i, d) in dom_inline[..n].iter_mut().enumerate() {
                     *d = i as u16;
                 }
-                return branch_keyed(
-                    fg,
-                    part,
-                    g,
-                    *slot,
-                    range,
-                    item.node.range_node().unwrap(),
-                    item.raw,
-                    item.canon,
-                    &dom_slots[..n],
-                    item,
-                    mode,
-                    scratch,
-                );
-            }
-            let dom_slots: Vec<u16> = (0..n as u16).collect();
+                Vec::new()
+            } else {
+                (0..n as u16).collect()
+            };
+            let dom_slots: &[u16] = if n <= INLINE_KEYS { &dom_inline[..n] } else { &dom_heap };
             return branch_keyed(
                 fg,
                 part,
@@ -65,76 +80,59 @@ pub(super) fn branch_single_word(
                 item.node.range_node().unwrap(),
                 item.raw,
                 item.canon,
-                &dom_slots,
+                dom_slots,
                 item,
                 mode,
                 scratch,
             );
         }
         FactorPlan::Map { key, dims, range, .. } => {
-            if let Some(table) = key.atom_table() {
-                if let Some(factor) = table.direct_factor {
-                    let g = factor as usize;
-                    let bw = dims.bitset_words;
-                    let off = fg.factors[g].offset;
-                    let n = fg.factors[g].keys.len();
+            if let Some(factor) = key.atom_table().and_then(|t| t.direct_factor) {
+                let g = factor as usize;
+                let bw = dims.bitset_words;
+                let off = fg.factors[g].offset;
+                let n = fg.factors[g].keys.len();
+                let mut dom_inline = [0u16; INLINE_KEYS];
+                let mut dom_heap = Vec::new();
+                let mut m = 0usize;
+                {
+                    let dom = part.dom();
+                    let tgt = part.tgt();
                     if n <= INLINE_KEYS {
-                        let mut dom_slots = [0u16; INLINE_KEYS];
-                        let mut m = 0usize;
-                        {
-                            let dom = part.dom();
-                            let tgt = part.tgt();
-                            for pos in 0..n {
-                                let k = dom[off + pos] as usize;
-                                if (item.raw[k / 64] >> (k % 64)) & 1 != 0 {
-                                    dom_slots[m] = tgt[off + pos];
-                                    m += 1;
-                                }
-                            }
-                        }
-                        dom_slots[..m].sort_unstable();
-                        return branch_keyed(
-                            fg,
-                            part,
-                            g,
-                            dims.slot,
-                            range,
-                            item.node.range_node().unwrap(),
-                            &item.raw[bw..],
-                            &item.canon[bw..],
-                            &dom_slots[..m],
-                            item,
-                            mode,
-                            scratch,
-                        );
-                    }
-                    let mut dom_slots: Vec<u16> = Vec::with_capacity(n);
-                    {
-                        let dom = part.dom();
-                        let tgt = part.tgt();
                         for pos in 0..n {
                             let k = dom[off + pos] as usize;
                             if (item.raw[k / 64] >> (k % 64)) & 1 != 0 {
-                                dom_slots.push(tgt[off + pos]);
+                                dom_inline[m] = tgt[off + pos];
+                                m += 1;
                             }
                         }
+                        dom_inline[..m].sort_unstable();
+                    } else {
+                        dom_heap.reserve(n);
+                        for pos in 0..n {
+                            let k = dom[off + pos] as usize;
+                            if (item.raw[k / 64] >> (k % 64)) & 1 != 0 {
+                                dom_heap.push(tgt[off + pos]);
+                            }
+                        }
+                        dom_heap.sort_unstable();
                     }
-                    dom_slots.sort_unstable();
-                    return branch_keyed(
-                        fg,
-                        part,
-                        g,
-                        dims.slot,
-                        range,
-                        item.node.range_node().unwrap(),
-                        &item.raw[bw..],
-                        &item.canon[bw..],
-                        &dom_slots,
-                        item,
-                        mode,
-                        scratch,
-                    );
                 }
+                let dom_slots: &[u16] = if n <= INLINE_KEYS { &dom_inline[..m] } else { &dom_heap };
+                return branch_keyed(
+                    fg,
+                    part,
+                    g,
+                    dims.slot,
+                    range,
+                    item.node.range_node().unwrap(),
+                    &item.raw[bw..],
+                    &item.canon[bw..],
+                    dom_slots,
+                    item,
+                    mode,
+                    scratch,
+                );
             }
         }
         _ => {}
@@ -250,7 +248,6 @@ fn branch_keyed(
     mode: WordOrder,
     scratch: &mut FactorScratch,
 ) -> RefineResult {
-    let group_id = full_item.group_id;
     let n = fg.factors[g].keys.len();
     let class_ids = compute_swap_classes(fg, g, &part, full_item, mode, scratch);
     let class_slice = class_ids.as_ref().map(|c| &c[..n]);
@@ -260,599 +257,46 @@ fn branch_keyed(
         && (mode == WordOrder::Orbit || range_node.is_raw_word_order());
     let mut unpacked_inline = [0u64; INLINE_KEYS];
     let mut unpacked_heap = Vec::new();
-    let (eff_rw, eff_raw, eff_canon): (usize, &[u64], &[u64]) = match slot {
-        SlotLayout::Words(rw) => (rw, payload_raw, payload_canon),
-        SlotLayout::Bits { .. } if !is_fast_atom_bits => {
-            if n <= INLINE_KEYS {
-                for (k, dst) in unpacked_inline[..n].iter_mut().enumerate() {
-                    *dst = slot.extract_at(payload_raw, k);
-                }
-                (1, &unpacked_inline[..n], &unpacked_inline[..n])
-            } else {
-                unpacked_heap = scratch.take_words(n);
-                for (k, dst) in unpacked_heap.iter_mut().enumerate() {
-                    *dst = slot.extract_at(payload_raw, k);
-                }
-                (1, &unpacked_heap, &unpacked_heap)
-            }
-        }
-        SlotLayout::Bits { .. } => (0, payload_raw, payload_canon),
-    };
     let mut res = if is_fast_atom_bits {
         let FactorPlan::Atom(table) = range else { unreachable!() };
-        struct BitsCtx<'a> {
-            fg: &'a FactorGroupSpec,
-            g: usize,
-            slot: SlotLayout,
-            table: &'a AtomTable,
-            payload_raw: &'a [u64],
-            dom_slots: &'a [u16],
-            class_ids: Option<&'a [u8]>,
-            allow_compact: bool,
-        }
-        struct BitsBest {
-            /// `0` until the first leaf is recorded; incremented on each strict improvement.
-            epoch: u64,
-            scalars_inline: [u64; INLINE_KEYS],
-            scalars_heap: Vec<u64>,
-            cands: CandStorage,
-        }
-        impl BitsBest {
-            #[inline]
-            fn scalars(&self, len: usize) -> &[u64] {
-                if len <= INLINE_KEYS {
-                    &self.scalars_inline[..len]
-                } else {
-                    &self.scalars_heap
-                }
-            }
-            fn set_best(&mut self, fg: &FactorGroupSpec, cur: &[u64], part: Partition, allow_compact: bool, scratch: &mut FactorScratch) {
-                self.epoch += 1;
-                if cur.len() <= INLINE_KEYS {
-                    self.scalars_inline[..cur.len()].copy_from_slice(cur);
-                } else {
-                    self.scalars_heap.clear();
-                    self.scalars_heap.extend_from_slice(cur);
-                }
-                self.cands.reset_with(fg, part, allow_compact, scratch);
-            }
-        }
-        #[allow(clippy::too_many_arguments)]
-        fn step_bits_run(
-            ctx: &BitsCtx<'_>,
-            mut next: Partition,
-            slot_idx: usize,
-            run_len: usize,
-            raw: u64,
-            beat_epoch: Option<u64>,
-            cur: &mut [u64],
-            best: &mut BitsBest,
-            scratch: &mut FactorScratch,
-        ) {
-            if let Some((cg, ck)) = ctx.table.code_to_key[raw as usize] {
-                next.pin_smallest(ctx.fg, cg as usize, ck as usize);
-            }
-            let val = map_scalar_part(ctx.fg, ctx.table, &next, raw);
-            let mut next_beat = beat_epoch;
-            if best.epoch != 0 && beat_epoch != Some(best.epoch) {
-                let b_scalars = best.scalars(ctx.dom_slots.len());
-                for r in 0..run_len {
-                    match val.cmp(&b_scalars[slot_idx + r]) {
-                        Ordering::Greater => return,
-                        Ordering::Less => {
-                            next_beat = Some(best.epoch);
-                            break;
-                        }
-                        Ordering::Equal => {}
-                    }
-                }
-            }
-            for r in 0..run_len {
-                cur[slot_idx + r] = val;
-            }
-            dfs_bits(ctx, next, slot_idx + run_len, next_beat, cur, best, scratch);
-        }
-        fn dfs_bits(
-            ctx: &BitsCtx<'_>,
-            part: Partition,
-            slot_idx: usize,
-            beat_epoch: Option<u64>,
-            cur: &mut [u64],
-            best: &mut BitsBest,
-            scratch: &mut FactorScratch,
-        ) {
-            if slot_idx == ctx.dom_slots.len() {
-                if best.epoch == 0 || beat_epoch == Some(best.epoch) {
-                    best.set_best(ctx.fg, cur, part, ctx.allow_compact, scratch);
-                } else {
-                    best.cands.push(ctx.fg, part, ctx.allow_compact, scratch);
-                }
-                return;
-            }
-            let off = ctx.fg.factors[ctx.g].offset;
-            let n = ctx.fg.factors[ctx.g].keys.len();
-            let target_t = ctx.dom_slots[slot_idx];
-            let pos = (0..n).find(|&p| part.tgt()[off + p] == target_t).expect("target slot exists");
-            let lo = part.block_lo()[off + pos] as usize;
-            let hi = part.block_hi()[off + pos] as usize;
-            let block_len = hi - lo;
-
-            if block_len == 1 {
-                let k = part.dom()[off + lo] as usize;
-                let raw = ctx.slot.extract_at(ctx.payload_raw, k);
-                step_bits_run(ctx, part, slot_idx, 1, raw, beat_epoch, cur, best, scratch);
-                return;
-            }
-
-            // When the whole unpinned block maps to contiguous target slots
-            // and no payload depends on an unpinned atom of factor `g`,
-            // keys with identical raw codes are interchangeable and belong
-            // together in one contiguous run.
-            let contiguous = pos == lo
-                && slot_idx + block_len <= ctx.dom_slots.len()
-                && ctx.dom_slots[slot_idx..slot_idx + block_len] == part.tgt()[off + lo..off + hi];
-            let can_bulk = contiguous
-                && (lo..hi).all(|p| {
-                    let k = part.dom()[off + p] as usize;
-                    let raw = ctx.slot.extract_at(ctx.payload_raw, k) as usize;
-                    !matches!(
-                        ctx.table.code_to_key[raw],
-                        Some((cg, ck))
-                            if !part.is_pinned(ctx.fg, cg as usize, ck as usize)
-                                && part.key_block_in_ring(ctx.fg, off + lo, cg as usize, ck as usize)
-                    )
-                });
-            if can_bulk {
-                if block_len <= INLINE_KEYS {
-                    let mut class_raw = [0u64; INLINE_KEYS];
-                    let mut class_of = [0u8; INLINE_KEYS];
-                    let mut num_classes = 0usize;
-                    let mut dom_keys = [0u16; INLINE_KEYS];
-                    dom_keys[..block_len].copy_from_slice(&part.dom()[off + lo..off + hi]);
-                    for idx in 0..block_len {
-                        let raw = ctx.slot.extract_at(ctx.payload_raw, dom_keys[idx] as usize);
-                        if let Some(c) = (0..num_classes).find(|&c| class_raw[c] == raw) {
-                            class_of[idx] = c as u8;
-                        } else {
-                            class_of[idx] = num_classes as u8;
-                            class_raw[num_classes] = raw;
-                            num_classes += 1;
-                        }
-                    }
-                    let mut chosen = [0u16; INLINE_KEYS];
-                    for (c, &raw_val) in class_raw.iter().enumerate().take(num_classes) {
-                        let mut m = 0usize;
-                        for idx in 0..block_len {
-                            if class_of[idx] as usize == c {
-                                chosen[m] = dom_keys[idx];
-                                m += 1;
-                            }
-                        }
-                        let mut next = part.clone();
-                        next.bulk_place_first(ctx.fg, ctx.g, lo, &chosen[..m]);
-                        step_bits_run(ctx, next, slot_idx, m, raw_val, beat_epoch, cur, best, scratch);
-                    }
-                } else {
-                    let mut classes: Vec<(Vec<u16>, u64)> = Vec::new();
-                    for p in lo..hi {
-                        let k = part.dom()[off + p];
-                        let raw = ctx.slot.extract_at(ctx.payload_raw, k as usize);
-                        if let Some((keys, _)) = classes.iter_mut().find(|(_, r)| *r == raw) {
-                            keys.push(k);
-                        } else {
-                            classes.push((vec![k], raw));
-                        }
-                    }
-                    for (keys, raw) in classes {
-                        let mut next = part.clone();
-                        next.bulk_place_first(ctx.fg, ctx.g, lo, &keys);
-                        step_bits_run(ctx, next, slot_idx, keys.len(), raw, beat_epoch, cur, best, scratch);
-                    }
-                }
-                return;
-            }
-
-            let mut keys_inline = [0u16; INLINE_KEYS];
-            let heap_keys: Vec<u16> = if block_len <= INLINE_KEYS {
-                keys_inline[..block_len].copy_from_slice(&part.dom()[off + lo..off + hi]);
-                Vec::new()
-            } else {
-                part.dom()[off + lo..off + hi].to_vec()
-            };
-            let cand_keys: &[u16] = if block_len <= INLINE_KEYS { &keys_inline[..block_len] } else { &heap_keys };
-            let mut tried_classes = 0u16;
-            for &k in cand_keys {
-                if let Some(cids) = ctx.class_ids {
-                    let bit = 1u16 << cids[k as usize];
-                    if tried_classes & bit != 0 {
-                        continue;
-                    }
-                    tried_classes |= bit;
-                }
-                let mut next = part.clone();
-                next.pin_to_slot(ctx.fg, ctx.g, k as usize, pos);
-                let raw = ctx.slot.extract_at(ctx.payload_raw, k as usize);
-                step_bits_run(ctx, next, slot_idx, 1, raw, beat_epoch, cur, best, scratch);
-            }
-        }
-        let ctx = BitsCtx { fg, g, slot, table, payload_raw, dom_slots, class_ids: class_slice, allow_compact };
-        let mut cur_inline = [0u64; INLINE_KEYS];
-        let mut cur_heap = if dom_slots.len() > INLINE_KEYS { scratch.take_words(dom_slots.len()) } else { Vec::new() };
-        let cur: &mut [u64] = if dom_slots.len() <= INLINE_KEYS { &mut cur_inline[..dom_slots.len()] } else { &mut cur_heap };
-        let mut best = BitsBest {
-            epoch: 0,
-            scalars_inline: [0u64; INLINE_KEYS],
-            scalars_heap: if dom_slots.len() > INLINE_KEYS { scratch.take_words(0) } else { Vec::new() },
-            cands: CandStorage::Empty,
-        };
-        dfs_bits(&ctx, part, 0, None, cur, &mut best, scratch);
-        scratch.recycle_words(cur_heap);
-        scratch.recycle_words(best.scalars_heap);
-        best.cands.finish(fg, scratch)
+        branch_keyed_bits(fg, part, g, slot, table, payload_raw, dom_slots, class_slice, allow_compact, scratch)
     } else {
-        let rw = eff_rw;
-        let payload_raw = eff_raw;
-        let payload_canon = eff_canon;
-        const INLINE_RUN_WORDS: usize = 64;
-        struct WordsCtx<'a> {
-            fg: &'a FactorGroupSpec,
-            g: usize,
-            rw: usize,
-            range: &'a FactorPlan,
-            range_node: &'a LayoutNode,
-            range_wide: bool,
-            payload_raw: &'a [u64],
-            payload_canon: &'a [u64],
-            dom_slots: &'a [u16],
-            class_ids: Option<&'a [u8]>,
-            allow_compact: bool,
-            mode: WordOrder,
-            group_id: u64,
-            coset: Option<&'a HashMap<SymAtom, Value>>,
-        }
-        struct WordsBest {
-            /// `0` until the first leaf is recorded; incremented on each strict improvement.
-            epoch: u64,
-            /// Concatenated canonicalized permuted slot words (`dom_slots.len() * rw`).
-            slot_words_inline: [u64; INLINE_RUN_WORDS],
-            slot_words_heap: Vec<u64>,
-            cands: CandStorage,
-        }
-        impl WordsBest {
-            #[inline]
-            fn slot_words(&self, total: usize) -> &[u64] {
-                if total <= INLINE_RUN_WORDS {
-                    &self.slot_words_inline[..total]
+        let (rw, eff_raw, eff_canon): (usize, &[u64], &[u64]) = match slot {
+            SlotLayout::Words(rw) => (rw, payload_raw, payload_canon),
+            SlotLayout::Bits { .. } => {
+                if n <= INLINE_KEYS {
+                    for (k, dst) in unpacked_inline[..n].iter_mut().enumerate() {
+                        *dst = slot.extract_at(payload_raw, k);
+                    }
+                    (1, &unpacked_inline[..n], &unpacked_inline[..n])
                 } else {
-                    &self.slot_words_heap
+                    unpacked_heap = scratch.take_words(n);
+                    for (k, dst) in unpacked_heap.iter_mut().enumerate() {
+                        *dst = slot.extract_at(payload_raw, k);
+                    }
+                    (1, &unpacked_heap, &unpacked_heap)
                 }
             }
-            fn set_best(&mut self, fg: &FactorGroupSpec, cur: &[u64], part: Partition, allow_compact: bool, scratch: &mut FactorScratch) {
-                self.epoch += 1;
-                if cur.len() <= INLINE_RUN_WORDS {
-                    self.slot_words_inline[..cur.len()].copy_from_slice(cur);
-                } else {
-                    self.slot_words_heap.clear();
-                    self.slot_words_heap.extend_from_slice(cur);
-                }
-                self.cands.reset_with(fg, part, allow_compact, scratch);
-            }
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        fn step_run(
-            ctx: &WordsCtx<'_>,
-            part: Partition,
-            slot_idx: usize,
-            run_len: usize,
-            k: usize,
-            beat_epoch: Option<u64>,
-            cur_words: &mut [u64],
-            best: &mut WordsBest,
-            scratch: &mut FactorScratch,
-        ) {
-            let o = k * ctx.rw;
-            let raw_slot = &ctx.payload_raw[o..o + ctx.rw];
-            if let FactorPlan::Union { arms, .. } = ctx.range {
-                let tag = raw_slot[0];
-                if let FactorPlan::Copy(0) = arms[tag as usize] {
-                    let mut min_inline = [0u64; 16];
-                    let mut min_heap = if ctx.rw > 16 { scratch.take_words(ctx.rw) } else { Vec::new() };
-                    let min_w: &mut [u64] = if ctx.rw <= 16 { &mut min_inline[..ctx.rw] } else { &mut min_heap };
-                    min_w[0] = tag;
-                    min_w[1..].fill(0);
-                    let total_w = ctx.dom_slots.len() * ctx.rw;
-                    let mut next_beat = beat_epoch;
-                    let mut pruned = false;
-                    if best.epoch != 0 && beat_epoch != Some(best.epoch) {
-                        let bw = best.slot_words(total_w);
-                        for r in 0..run_len {
-                            let bo = (slot_idx + r) * ctx.rw;
-                            match cmp_words_mode(ctx.mode, ctx.range, ctx.range_node, ctx.range_wide, min_w, &bw[bo..bo + ctx.rw]) {
-                                Ordering::Greater => {
-                                    pruned = true;
-                                    break;
-                                }
-                                Ordering::Less => {
-                                    next_beat = Some(best.epoch);
-                                    break;
-                                }
-                                Ordering::Equal => {}
-                            }
-                        }
-                    }
-                    if !pruned {
-                        for r in 0..run_len {
-                            let dst_o = (slot_idx + r) * ctx.rw;
-                            cur_words[dst_o..dst_o + ctx.rw].copy_from_slice(min_w);
-                        }
-                        scratch.recycle_words(min_heap);
-                        dfs_words(ctx, part, slot_idx + run_len, next_beat, cur_words, best, scratch);
-                    } else {
-                        scratch.recycle_words(min_heap);
-                    }
-                    return;
-                }
-            }
-            let item = WorkItem {
-                plan: ctx.range,
-                node: ctx.range_node,
-                raw: raw_slot,
-                canon: &ctx.payload_canon[o..o + ctx.rw],
-                wide_bitset: ctx.range_wide,
-                group_id: ctx.group_id,
-                coset: ctx.coset,
-            };
-            let res = refine_item(ctx.fg, part, item, ctx.mode, scratch);
-            let mut img = ImgBuf::default();
-            if !res.fill_first_img(ctx.fg, &mut img) {
-                res.recycle(scratch);
-                return;
-            }
-
-            let mut min_inline = [0u64; 16];
-            let mut min_heap = if ctx.rw > 16 { scratch.take_words(ctx.rw) } else { Vec::new() };
-            let min_w: &mut [u64] = if ctx.rw <= 16 { &mut min_inline[..ctx.rw] } else { &mut min_heap };
-            let total_w = ctx.dom_slots.len() * ctx.rw;
-            apply_item(ctx.mode, ctx.fg, img.as_slice(), item, min_w);
-
-            let mut next_beat = beat_epoch;
-            let mut pruned = false;
-            if best.epoch != 0 && beat_epoch != Some(best.epoch) {
-                let bw = best.slot_words(total_w);
-                for r in 0..run_len {
-                    let bo = (slot_idx + r) * ctx.rw;
-                    match cmp_words_mode(ctx.mode, ctx.range, ctx.range_node, ctx.range_wide, min_w, &bw[bo..bo + ctx.rw]) {
-                        Ordering::Greater => {
-                            pruned = true;
-                            break;
-                        }
-                        Ordering::Less => {
-                            next_beat = Some(best.epoch);
-                            break;
-                        }
-                        Ordering::Equal => {}
-                    }
-                }
-            }
-            if !pruned {
-                for r in 0..run_len {
-                    let dst_o = (slot_idx + r) * ctx.rw;
-                    cur_words[dst_o..dst_o + ctx.rw].copy_from_slice(min_w);
-                }
-            }
-            scratch.recycle_words(min_heap);
-
-            match res {
-                RefineResult::One(p) => {
-                    if !pruned {
-                        dfs_words(ctx, p, slot_idx + run_len, next_beat, cur_words, best, scratch);
-                    }
-                }
-                RefineResult::Many(mut sub_parts) => {
-                    if !pruned {
-                        for sp in sub_parts.drain(..) {
-                            dfs_words(ctx, sp, slot_idx + run_len, next_beat, cur_words, best, scratch);
-                        }
-                    }
-                    scratch.recycle_cands(sub_parts);
-                }
-                RefineResult::Complete(sub_imgs) => {
-                    if !pruned {
-                        for &packed in &sub_imgs {
-                            let sp = Partition::from_packed_img_u64(ctx.fg, packed);
-                            dfs_words(ctx, sp, slot_idx + run_len, next_beat, cur_words, best, scratch);
-                        }
-                    }
-                    scratch.recycle_imgs(sub_imgs);
-                }
-            }
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        fn dfs_words(
-            ctx: &WordsCtx<'_>,
-            part: Partition,
-            slot_idx: usize,
-            beat_epoch: Option<u64>,
-            cur_words: &mut [u64],
-            best: &mut WordsBest,
-            scratch: &mut FactorScratch,
-        ) {
-            if slot_idx == ctx.dom_slots.len() {
-                if best.epoch == 0 || beat_epoch == Some(best.epoch) {
-                    best.set_best(ctx.fg, cur_words, part, ctx.allow_compact, scratch);
-                } else {
-                    best.cands.push(ctx.fg, part, ctx.allow_compact, scratch);
-                }
-                return;
-            }
-            let off = ctx.fg.factors[ctx.g].offset;
-            let n = ctx.fg.factors[ctx.g].keys.len();
-            let target_t = ctx.dom_slots[slot_idx];
-            let pos = (0..n).find(|&p| part.tgt()[off + p] == target_t).expect("target slot exists");
-            let lo = part.block_lo()[off + pos] as usize;
-            let hi = part.block_hi()[off + pos] as usize;
-            let block_len = hi - lo;
-
-            if block_len == 1 {
-                let k = part.dom()[off + lo] as usize;
-                step_run(ctx, part, slot_idx, 1, k, beat_epoch, cur_words, best, scratch);
-                return;
-            }
-
-            // In `WordOrder::Orbit` on plain non-wide payloads, only keys in the
-            // `cmp_invariant_prefix`-minimal equivalence class of this block can
-            // win at `slot_idx` (and if even that class exceeds `best`, prune
-            // immediately before cloning `part` or refining payloads).
-            let mut cand_buf = ImgBuf::default();
-            let use_prefix = ctx.mode == WordOrder::Orbit && !ctx.range_wide && !ctx.range_node.has_dyn_or_ref();
-            let cand_keys: &[u16] = if use_prefix {
-                let survivors =
-                    min_invariant_prefix_keys(ctx.range, ctx.rw, ctx.payload_canon, &part.dom()[off + lo..off + hi], &mut cand_buf);
-                let min_k = survivors[0];
-                if best.epoch != 0 && beat_epoch != Some(best.epoch) {
-                    let total_w = ctx.dom_slots.len() * ctx.rw;
-                    let bw = &best.slot_words(total_w)[slot_idx * ctx.rw..(slot_idx + 1) * ctx.rw];
-                    let mo = min_k as usize * ctx.rw;
-                    if cmp_invariant_prefix(ctx.range, &ctx.payload_canon[mo..mo + ctx.rw], bw) == Some(Ordering::Greater) {
-                        return;
-                    }
-                }
-                if survivors.len() == 1 {
-                    let mut next = part;
-                    next.pin_to_slot(ctx.fg, ctx.g, min_k as usize, pos);
-                    step_run(ctx, next, slot_idx, 1, min_k as usize, beat_epoch, cur_words, best, scratch);
-                    return;
-                }
-                survivors
-            } else {
-                cand_buf.resize(block_len);
-                cand_buf.as_mut_slice().copy_from_slice(&part.dom()[off + lo..off + hi]);
-                cand_buf.as_slice()
-            };
-            let min_len = cand_keys.len();
-
-            let contiguous = pos == lo
-                && slot_idx + min_len <= ctx.dom_slots.len()
-                && ctx.dom_slots[slot_idx..slot_idx + min_len] == part.tgt()[off + lo..off + lo + min_len];
-            // Group payloads by exact semantic equality so equal values with
-            // distinct encodings (e.g. dynamic function witnesses or distinct
-            // `intern_exact` `Dyn` handles) stay in one unpinned class, while
-            // avoiding any reliance on 64-bit digest equality for `Dyn`/`Ref`.
-            let can_bulk = contiguous
-                && cand_keys.iter().all(|&k| {
-                    let k = k as usize;
-                    !has_unpinned_in_ring_words(ctx.fg, ctx.range, &ctx.payload_raw[k * ctx.rw..(k + 1) * ctx.rw], &part, ctx.g, off + lo)
-                });
-            if can_bulk {
-                let has_dyn_or_ref = ctx.range_node.has_dyn_or_ref();
-                let payload_equiv = |k1: usize, k2: usize| -> bool {
-                    if has_dyn_or_ref {
-                        let r1 = &ctx.payload_raw[k1 * ctx.rw..(k1 + 1) * ctx.rw];
-                        let r2 = &ctx.payload_raw[k2 * ctx.rw..(k2 + 1) * ctx.rw];
-                        if r1 == r2 {
-                            return true;
-                        }
-                        // Exact semantic check without digest collision risk.
-                        // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                        unsafe { ctx.range_node.decode_unchecked(r1) == ctx.range_node.decode_unchecked(r2) }
-                    } else {
-                        let c1 = &ctx.payload_canon[k1 * ctx.rw..(k1 + 1) * ctx.rw];
-                        let c2 = &ctx.payload_canon[k2 * ctx.rw..(k2 + 1) * ctx.rw];
-                        cmp_words_mode(ctx.mode, ctx.range, ctx.range_node, ctx.range_wide, c1, c2) == Ordering::Equal
-                    }
-                };
-                if min_len <= INLINE_KEYS {
-                    let mut class_rep = [0usize; INLINE_KEYS];
-                    let mut class_of = [0u8; INLINE_KEYS];
-                    let mut num_classes = 0usize;
-                    for (idx, &k) in cand_keys.iter().enumerate() {
-                        let k = k as usize;
-                        if let Some(c) = (0..num_classes).find(|&c| payload_equiv(k, class_rep[c])) {
-                            class_of[idx] = c as u8;
-                        } else {
-                            class_of[idx] = num_classes as u8;
-                            class_rep[num_classes] = k;
-                            num_classes += 1;
-                        }
-                    }
-                    let mut chosen = [0u16; INLINE_KEYS];
-                    for (c, &rep_k) in class_rep.iter().enumerate().take(num_classes) {
-                        let mut m = 0usize;
-                        for (idx, &k) in cand_keys.iter().enumerate() {
-                            if class_of[idx] as usize == c {
-                                chosen[m] = k;
-                                m += 1;
-                            }
-                        }
-                        let mut next = part.clone();
-                        next.bulk_place_first(ctx.fg, ctx.g, lo, &chosen[..m]);
-                        step_run(ctx, next, slot_idx, m, rep_k, beat_epoch, cur_words, best, scratch);
-                    }
-                } else {
-                    let mut classes: Vec<(Vec<u16>, usize)> = Vec::new();
-                    for &k in cand_keys {
-                        if let Some((keys, _)) = classes.iter_mut().find(|(_, rep_k)| payload_equiv(k as usize, *rep_k)) {
-                            keys.push(k);
-                        } else {
-                            classes.push((vec![k], k as usize));
-                        }
-                    }
-                    for (keys, rep_k) in classes {
-                        let mut next = part.clone();
-                        next.bulk_place_first(ctx.fg, ctx.g, lo, &keys);
-                        step_run(ctx, next, slot_idx, keys.len(), rep_k, beat_epoch, cur_words, best, scratch);
-                    }
-                }
-                return;
-            }
-
-            let mut tried_classes = 0u16;
-            for &k in cand_keys {
-                if let Some(cids) = ctx.class_ids {
-                    let bit = 1u16 << cids[k as usize];
-                    if tried_classes & bit != 0 {
-                        continue;
-                    }
-                    tried_classes |= bit;
-                }
-                let mut next = part.clone();
-                next.pin_to_slot(ctx.fg, ctx.g, k as usize, pos);
-                step_run(ctx, next, slot_idx, 1, k as usize, beat_epoch, cur_words, best, scratch);
-            }
-        }
-
-        let ctx = WordsCtx {
+        };
+        let range_wide = full_item.wide_bitset && range.has_wide_bitset();
+        branch_keyed_words(
             fg,
+            part,
             g,
             rw,
             range,
             range_node,
-            range_wide: full_item.wide_bitset && range.has_wide_bitset(),
-            payload_raw,
-            payload_canon,
+            range_wide,
+            eff_raw,
+            eff_canon,
             dom_slots,
-            class_ids: class_slice,
+            class_slice,
             allow_compact,
             mode,
-            group_id,
-            coset: full_item.coset,
-        };
-        let total_w = dom_slots.len() * rw;
-        let mut cur_inline = [0u64; INLINE_RUN_WORDS];
-        let mut cur_heap = if total_w > INLINE_RUN_WORDS { scratch.take_words(total_w) } else { Vec::new() };
-        let cur_words: &mut [u64] = if total_w <= INLINE_RUN_WORDS { &mut cur_inline[..total_w] } else { &mut cur_heap };
-        let mut best = WordsBest {
-            epoch: 0,
-            slot_words_inline: [0u64; INLINE_RUN_WORDS],
-            slot_words_heap: if total_w > INLINE_RUN_WORDS { scratch.take_words(0) } else { Vec::new() },
-            cands: CandStorage::Empty,
-        };
-        dfs_words(&ctx, part, 0, None, cur_words, &mut best, scratch);
-        scratch.recycle_words(cur_heap);
-        scratch.recycle_words(best.slot_words_heap);
-        best.cands.finish(fg, scratch)
+            full_item.group_id,
+            full_item.coset,
+            scratch,
+        )
     };
     scratch.recycle_words(unpacked_heap);
     if let Some(cids) = class_slice {
@@ -905,7 +349,7 @@ fn branch_ref_tlc(
     scratch: &mut FactorScratch,
 ) -> RefineResult {
     let pin = store.pin();
-    let is_moved = |a: tlx_value::SymAtom| fg.lookup(a).is_some();
+    let is_moved = |a: SymAtom| fg.lookup(a).is_some();
     if !handle_orbit_facts_pin(&pin, group_id, h, &is_moved).has_moved {
         return RefineResult::One(part);
     }

@@ -10,8 +10,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
+use tlx_base::disjoint_sets::DisjointSets;
 use tlx_base::partition::{FactorLayout, Partition, RefineOutcome};
-use tlx_value::{order, LazySet, ScalarsetLayout, Sym, SymAtom, Value};
+use tlx_value::{order, FactorGroupSpec, LazySet, ScalarsetLayout, Sym, SymAtom, Value};
 
 use super::analyze::Atom;
 use super::Candidate;
@@ -104,67 +105,6 @@ impl SubgroupResult {
     }
 }
 
-/// Factor layout over one connected sort-atom component.
-struct AutLayout {
-    sorts: Vec<Vec<SymAtom>>,
-    ranges: Vec<(usize, usize)>,
-    total: usize,
-    lookup: HashMap<SymAtom, (usize, usize)>,
-}
-
-impl AutLayout {
-    fn new(sorts: Vec<Vec<SymAtom>>) -> Self {
-        let mut ranges = Vec::with_capacity(sorts.len());
-        let mut lookup = HashMap::new();
-        let mut off = 0usize;
-        for (g, sort) in sorts.iter().enumerate() {
-            ranges.push((off, sort.len()));
-            for (k, &atom) in sort.iter().enumerate() {
-                lookup.insert(atom, (g, k));
-            }
-            off += sort.len();
-        }
-        Self { sorts, ranges, total: off, lookup }
-    }
-
-    fn atom_at(&self, g: usize, k: usize) -> SymAtom {
-        self.sorts[g][k]
-    }
-
-    fn flat_of(&self, atom: SymAtom) -> Option<usize> {
-        let &(g, k) = self.lookup.get(&atom)?;
-        Some(self.ranges[g].0 + k)
-    }
-
-    fn img_to_perm(&self, img: &[u16]) -> HashMap<SymAtom, Value> {
-        let mut perm = HashMap::new();
-        for (g, sort) in self.sorts.iter().enumerate() {
-            let (off, _) = self.ranges[g];
-            for (k, &atom) in sort.iter().enumerate() {
-                let t = img[off + k] as usize;
-                if t != k {
-                    perm.insert(atom, sort[t].to_value());
-                }
-            }
-        }
-        perm
-    }
-}
-
-impl FactorLayout for AutLayout {
-    fn total_keys(&self) -> usize {
-        self.total
-    }
-
-    fn num_factors(&self) -> usize {
-        self.ranges.len()
-    }
-
-    fn factor_range(&self, g: usize) -> (usize, usize) {
-        self.ranges[g]
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum AtomSortKind {
     Str,
@@ -244,14 +184,7 @@ pub(super) fn deduce_subgroups(
     // Connect cells that co-occur in the same read constant atom; also mark any
     // cell touched by an opaque (lazy/custom) atom as untractable.
     let num_cells = cells.len();
-    let mut parent: Vec<usize> = (0..num_cells).collect();
-    fn find(p: &mut [usize], mut x: usize) -> usize {
-        while p[x] != x {
-            p[x] = p[p[x]];
-            x = p[x];
-        }
-        x
-    }
+    let mut cell_uf = DisjointSets::new(num_cells);
     let mut blocked_cell = vec![false; num_cells];
     let mut cell_atoms: Vec<Vec<usize>> = vec![Vec::new(); num_cells];
     for (ai, at) in atoms.iter().enumerate() {
@@ -272,8 +205,7 @@ pub(super) fn deduce_subgroups(
         if let Some(&first) = touched_vec.first() {
             for &ci in &touched_vec {
                 cell_atoms[ci].push(ai);
-                let (ra, rb) = (find(&mut parent, first), find(&mut parent, ci));
-                parent[ra] = rb;
+                cell_uf.union(first, ci);
             }
         }
     }
@@ -281,7 +213,7 @@ pub(super) fn deduce_subgroups(
     // Group cells into connected sort-atom components.
     let mut comp_cells: HashMap<usize, Vec<usize>> = HashMap::new();
     for ci in 0..num_cells {
-        comp_cells.entry(find(&mut parent, ci)).or_default().push(ci);
+        comp_cells.entry(cell_uf.find(ci)).or_default().push(ci);
     }
     let mut components: Vec<Vec<usize>> = comp_cells.into_values().collect();
     components.sort_by_key(|cs| cs[0]);
@@ -303,7 +235,7 @@ pub(super) fn deduce_subgroups(
         }
         let comp_atoms: Vec<(&Value, &ScalarsetLayout)> = comp_atom_ids.iter().map(|&ai| (&atoms[ai].value, &atoms[ai].layout)).collect();
         let sorts: Vec<Vec<SymAtom>> = comp.iter().map(|&ci| cells[ci].1.clone()).collect();
-        let layout = AutLayout::new(sorts);
+        let layout = FactorGroupSpec::from_factors(&sorts);
         let Some((gens, total_order)) = solve_component(&layout, &comp_atoms) else {
             continue;
         };
@@ -318,10 +250,10 @@ pub(super) fn deduce_subgroups(
                 continue;
             }
             // Collect moved atoms grouped by original sort.
-            let mut moved_by_sort: Vec<Vec<SymAtom>> = vec![Vec::new(); layout.sorts.len()];
+            let mut moved_by_sort: Vec<Vec<SymAtom>> = vec![Vec::new(); layout.num_factors()];
             for p in &factor_gens {
                 for &atom in p.keys() {
-                    if let Some(&(g, _)) = layout.lookup.get(&atom) {
+                    if let Some((g, _)) = layout.lookup(atom) {
                         moved_by_sort[g].push(atom);
                     }
                 }
@@ -490,7 +422,7 @@ enum Sig {
     Lazy(u8, Vec<Sig>),
 }
 
-fn color_signature(v: &Value, v_layout: &ScalarsetLayout, focus: SymAtom, layout: &AutLayout, colors: &[u32], depth: usize) -> Sig {
+fn color_signature(v: &Value, v_layout: &ScalarsetLayout, focus: SymAtom, layout: &FactorGroupSpec, colors: &[u32], depth: usize) -> Sig {
     if depth == 0 {
         return Sig::Opaque;
     }
@@ -657,7 +589,7 @@ fn color_signature(v: &Value, v_layout: &ScalarsetLayout, focus: SymAtom, layout
     }
 }
 
-fn fill_colors(layout: &AutLayout, part: &Partition, dom_col: &mut [u32], tgt_col: &mut [u32]) {
+fn fill_colors(layout: &FactorGroupSpec, part: &Partition, dom_col: &mut [u32], tgt_col: &mut [u32]) {
     let dom = part.dom();
     let tgt = part.tgt();
     let blo = part.block_lo();
@@ -672,7 +604,7 @@ fn fill_colors(layout: &AutLayout, part: &Partition, dom_col: &mut [u32], tgt_co
     }
 }
 
-fn refine_to_fixpoint(layout: &AutLayout, atoms: &[(&Value, &ScalarsetLayout)], part: &mut Partition) -> bool {
+fn refine_to_fixpoint(layout: &FactorGroupSpec, atoms: &[(&Value, &ScalarsetLayout)], part: &mut Partition) -> bool {
     let total = layout.total_keys();
     let mut dom_col = vec![0u32; total];
     let mut tgt_col = vec![0u32; total];
@@ -707,18 +639,13 @@ fn refine_to_fixpoint(layout: &AutLayout, atoms: &[(&Value, &ScalarsetLayout)], 
     }
 }
 
-fn verify_aut(layout: &AutLayout, atoms: &[(&Value, &ScalarsetLayout)], img: &[u16]) -> bool {
-    let image = |atom: SymAtom| {
-        let &(g, k) = layout.lookup.get(&atom)?;
-        let (off, _) = layout.factor_range(g);
-        let t = img[off + k] as usize;
-        (t != k).then(|| layout.atom_at(g, t).to_value())
-    };
+fn verify_aut(layout: &FactorGroupSpec, atoms: &[(&Value, &ScalarsetLayout)], img: &[u16]) -> bool {
+    let image = |atom: SymAtom| layout.map_atom(atom, img).cloned();
     atoms.iter().all(|(v, vl)| super::shape::fixed_by_perm_with_layout(v, vl, &image) == Some(true))
 }
 
 /// Pick the smallest non-singleton block `(g, lo, hi)` in `part`.
-fn pick_branch_block(layout: &AutLayout, part: &Partition) -> Option<(usize, usize, usize)> {
+fn pick_branch_block(layout: &FactorGroupSpec, part: &Partition) -> Option<(usize, usize, usize)> {
     let bhi = part.block_hi();
     let mut best: Option<(usize, usize, usize)> = None;
     for g in 0..layout.num_factors() {
@@ -742,7 +669,7 @@ fn pick_branch_block(layout: &AutLayout, part: &Partition) -> Option<(usize, usi
 /// Search for one complete automorphism consistent with `part`.
 /// Returns `Ok(Some(img))` if found, `Ok(None)` if none exists, `Err(())` on budget exhaustion.
 fn find_one_aut(
-    layout: &AutLayout,
+    layout: &FactorGroupSpec,
     atoms: &[(&Value, &ScalarsetLayout)],
     mut part: Partition,
     budget: &mut usize,
@@ -773,7 +700,7 @@ fn find_one_aut(
 }
 
 /// Compute the orbit of `(g, start)` under `gens` (each a flat image table).
-fn compute_orbit(layout: &AutLayout, g: usize, start: u16, gens: &[Vec<u16>]) -> Vec<u16> {
+fn compute_orbit(layout: &FactorGroupSpec, g: usize, start: u16, gens: &[Vec<u16>]) -> Vec<u16> {
     let (off, len) = layout.factor_range(g);
     let mut seen = vec![false; len];
     let mut orbit = vec![start];
@@ -796,7 +723,7 @@ fn compute_orbit(layout: &AutLayout, g: usize, start: u16, gens: &[Vec<u16>]) ->
 /// Orbit-stabilizer backtracking search on the identity chain: computes exact
 /// generators and exact group order `|G|` for one connected component.
 fn stabilize(
-    layout: &AutLayout,
+    layout: &FactorGroupSpec,
     atoms: &[(&Value, &ScalarsetLayout)],
     mut part: Partition,
     budget: &mut usize,
@@ -842,7 +769,7 @@ fn stabilize(
     Some((gens, stab_order.saturating_mul(orbit.len() as u128)))
 }
 
-fn solve_component(layout: &AutLayout, atoms: &[(&Value, &ScalarsetLayout)]) -> Option<(Vec<Vec<u16>>, u128)> {
+fn solve_component(layout: &FactorGroupSpec, atoms: &[(&Value, &ScalarsetLayout)]) -> Option<(Vec<Vec<u16>>, u128)> {
     let mut part = Partition::default();
     part.reset(layout);
     let mut budget = MAX_AUT_NODES;
@@ -851,7 +778,11 @@ fn solve_component(layout: &AutLayout, atoms: &[(&Value, &ScalarsetLayout)]) -> 
 
 /// Split `gens` into independent direct factors whose moved-atom supports are
 /// pairwise disjoint.
-fn decompose_generator_factors(layout: &AutLayout, gens: &[Vec<u16>], total_order: u128) -> Vec<(Vec<HashMap<SymAtom, Value>>, u128)> {
+fn decompose_generator_factors(
+    layout: &FactorGroupSpec,
+    gens: &[Vec<u16>],
+    total_order: u128,
+) -> Vec<(Vec<HashMap<SymAtom, Value>>, u128)> {
     let m = gens.len();
     if m == 0 {
         return Vec::new();
@@ -916,7 +847,7 @@ fn decompose_generator_factors(layout: &AutLayout, gens: &[Vec<u16>], total_orde
 
 /// Exact order of the subgroup generated by `gens` when `|G| <= cap`, or `None`
 /// if the subgroup exceeds `cap`.
-fn bounded_group_order(layout: &AutLayout, gens: &[&Vec<u16>], cap: usize) -> Option<u128> {
+fn bounded_group_order(layout: &FactorGroupSpec, gens: &[&Vec<u16>], cap: usize) -> Option<u128> {
     let total = layout.total_keys();
     let flat_gens: Vec<Vec<usize>> = gens
         .iter()

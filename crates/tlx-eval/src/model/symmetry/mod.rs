@@ -6,9 +6,11 @@
 //! and lex-leader backtracking (`factor`, `refine`) instead of closing and
 //! scanning all `|G|` explicit permutations. Arbitrary non-full subgroups
 //! (cyclic, alternating, diagonal, non-bijective, or mixed model-value types)
-//! retain the explicit `Vec<FastPerm>` fallback.
+//! retain the explicit `Vec<FastPerm>` fallback (`explicit`).
 
 mod bag_cache;
+mod cmp;
+mod explicit;
 mod factor;
 mod refine;
 mod semi;
@@ -20,14 +22,20 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use tlx_base::partition::{Partition, INLINE_KEYS};
-use tlx_value::order::{cmp_tlc, try_total_cmp};
+use tlx_value::order::try_total_cmp;
+pub(super) use tlx_value::symmetry_group::{close_under_composition_bounded, closure, compose, ExplicitGroupSpec, Perm};
 #[cfg(test)]
 use tlx_value::Sym;
-use tlx_value::{ops, ScalarsetLayout, SymAtom, Value};
+use tlx_value::{ScalarsetLayout, SymAtom, Value};
 
-use crate::error::{EResult, EvalError};
+use crate::error::EResult;
 
-use bag_cache::{narrow_explicit_candidates, BagCache};
+use bag_cache::BagCache;
+#[cfg(test)]
+use cmp::CMP_CALLS;
+use cmp::{cmp_images_mode, cmp_images_with_mode, is_record_key_bag, CmpMode, ImageOrder, PermMap};
+pub(super) use explicit::FastPerm;
+use explicit::{choose_explicit, choose_explicit_total_state, perm_of};
 pub(in crate::model) use factor::symmetry_group;
 use factor::{decompose_semi_factorized, recognize_disjoint_factors, FactorizedGroup, FallbackOrder};
 #[cfg(test)]
@@ -38,87 +46,15 @@ use refine::{
 };
 use semi::{choose_semi_factorized_lazy_ordered, SemiFactorizedGroup};
 
-/// A permutation of model values: maps each moved model value to its image
-/// (fixed points are left out).
-pub(super) type Perm = HashMap<SymAtom, Value>;
-
 /// Largest group order for which `InterpModel::symmetry_maps()` materializes
 /// explicit `Perm` maps on demand (for `tlx-compile`). Larger disjoint products
 /// stay purely factorized without enumerating `|G|`.
 const MAX_MATERIALIZED_ORDER: u128 = 720;
 
-/// Functions and sets with at most this many elements are compared with
-/// their images without building them (`cmp_images`).
-const MAX_KEYS: usize = 64;
-
-/// Comparison order used when selecting the least orbit representative.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CmpMode {
-    /// TLC's `compareTo` (`cmp_tlc`), reporting errors on incomparable values.
-    Tlc,
-    /// Total structural order (`try_total_cmp`), used for projected orbits with
-    /// internal sentinels that may have different types from retained values.
-    Total,
-}
-
-impl CmpMode {
-    #[inline]
-    fn cmp(self, a: &Value, b: &Value) -> tlx_value::Result<Ordering> {
-        match self {
-            CmpMode::Tlc => cmp_tlc(a, b),
-            CmpMode::Total => try_total_cmp(a, b),
-        }
-    }
-}
-
-/// A permutation in a form fast to apply: the moved model values (by
-/// symbol id) and their images.
-#[derive(Clone)]
-pub(super) struct FastPerm(pub(super) Vec<(u64, Value)>);
-
-impl FastPerm {
-    pub(super) fn new(p: &Perm) -> FastPerm {
-        FastPerm(p.iter().map(|(k, v)| (k.compact_key(), v.clone())).collect())
-    }
-
-    #[inline]
-    fn get(&self, m: SymAtom) -> Option<&Value> {
-        let id = m.compact_key();
-        self.0.iter().find(|(k, _)| *k == id).map(|(_, v)| v)
-    }
-
-    /// The images of the model values `support` (symbol ids) into `out`,
-    /// for telling apart the permutations that act differently on them;
-    /// false if one is not a model value.
-    fn images(&self, support: &[u64], out: &mut Vec<u64>) -> bool {
-        out.clear();
-        for &id in support {
-            out.push(match self.0.iter().find(|(k, _)| *k == id) {
-                Some((_, image)) => match SymAtom::from_any_value(image) {
-                    Some(atom) => atom.compact_key(),
-                    None => return false,
-                },
-                None => id,
-            });
-        }
-        true
-    }
-
-    /// The image of `v` under the permutation, or `None` when `v` contains
-    /// no moved model value (so unchanged subvalues are shared, not rebuilt).
-    pub(super) fn apply(&self, v: &Value) -> tlx_value::Result<Option<Value>> {
-        ops::permute_shared(v, &|m| self.get(m).cloned())
-    }
-
-    /// Position-directed image of `v` under `self`, permuting `Value::Int`
-    /// only at `ScalarsetLayout::IntKey` positions.
-    pub(super) fn apply_with_layout(&self, v: &Value, layout: &ScalarsetLayout) -> tlx_value::Result<Option<Value>> {
-        if !layout.has_int_key() {
-            return self.apply(v);
-        }
-        ops::permute_shared_with_layout(v, layout, &|m| self.get(m).cloned())
-    }
-}
+/// Cap on distinct support images retained in the fallible ordered walk so
+/// pathological large groups with incomparable payloads never retain factorial
+/// memory.
+const MAX_FALLBACK_SEEN: usize = 4096;
 
 /// A winning permutation returned by `Group`: either borrowed from an explicit
 /// subgroup table or stored as a compact target-index table (inline on stack
@@ -178,323 +114,6 @@ impl<'a> ChosenPerm<'a> {
     }
 }
 
-/// A permutation view used during zero-allocation `cmp_images_mode`.
-#[derive(Clone, Copy)]
-enum PermMap<'a> {
-    Id,
-    Fast(&'a FastPerm),
-    /// Direct factorized key-index -> target-index lookup table.
-    Table(&'a FactorizedGroup, &'a [u16]),
-    /// Support-disjoint semi-factorized `(coset, factor_img)` product.
-    Semi(&'a FastPerm, &'a FactorizedGroup, &'a [u16]),
-}
-
-impl<'a> PermMap<'a> {
-    #[inline]
-    fn from_semi(coset: Option<&'a FastPerm>, fg: &'a FactorizedGroup, img: Option<&'a [u16]>) -> Self {
-        match (coset, img) {
-            (None, None) => PermMap::Id,
-            (Some(h), None) => PermMap::Fast(h),
-            (None, Some(f)) => PermMap::Table(fg, f),
-            (Some(h), Some(f)) => PermMap::Semi(h, fg, f),
-        }
-    }
-
-    #[inline]
-    fn is_id(self) -> bool {
-        matches!(self, PermMap::Id)
-    }
-
-    #[inline]
-    fn get(self, m: SymAtom) -> Option<&'a Value> {
-        match self {
-            PermMap::Id => None,
-            PermMap::Fast(p) => p.get(m),
-            PermMap::Table(fg, img) => fg.map_atom(m, img),
-            PermMap::Semi(h, fg, img) => h.get(m).or_else(|| fg.map_atom(m, img)),
-        }
-    }
-
-    fn apply(self, v: &Value) -> tlx_value::Result<Option<Value>> {
-        match self {
-            PermMap::Id => Ok(None),
-            PermMap::Fast(p) => p.apply(v),
-            PermMap::Table(..) | PermMap::Semi(..) => ops::permute_shared(v, &|m| self.get(m).cloned()),
-        }
-    }
-
-    fn apply_with_layout(self, v: &Value, layout: &ScalarsetLayout) -> tlx_value::Result<Option<Value>> {
-        if !layout.has_int_key() {
-            return self.apply(v);
-        }
-        match self {
-            PermMap::Id => Ok(None),
-            PermMap::Fast(p) => p.apply_with_layout(v, layout),
-            PermMap::Table(..) | PermMap::Semi(..) => ops::permute_shared_with_layout(v, layout, &|m| self.get(m).cloned()),
-        }
-    }
-}
-
-/// Whether `v` is eligible for `BagCache` (non-empty record-key bag with at
-/// most `MAX_KEYS` entries).
-fn is_record_key_bag(v: &Value) -> bool {
-    matches!(v, Value::Fcn(ps, _) if !ps.is_empty() && ps.len() <= MAX_KEYS && ps.iter().all(|(k, _)| matches!(k, Value::Record(_))))
-}
-
-/// `cmp_tlc(p(a), q(b))` (or `try_total_cmp` when `mode == CmpMode::Total`),
-/// comparing component by component without building the images where their
-/// structure follows from `a` and `b`.
-fn cmp_images_mode(mode: CmpMode, p: PermMap, a: &Value, q: PermMap, b: &Value, layout: &ScalarsetLayout) -> tlx_value::Result<Ordering> {
-    #[cfg(test)]
-    CMP_CALLS.with(|n| n.set(n.get() + 1));
-    if a.is_empty_fcn() || b.is_empty_fcn() {
-        return cmp_built(mode, p, a, q, b, layout);
-    }
-    let scalar = |v: &Value| matches!(v, Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Interval(..));
-    match (a, b) {
-        (Value::ModelValue(m), Value::ModelValue(n)) => {
-            mode.cmp(atom_image(p, SymAtom::Model(*m), a), atom_image(q, SymAtom::Model(*n), b))
-        }
-        (Value::Str(m), Value::Str(n)) => mode.cmp(atom_image(p, SymAtom::Str(*m), a), atom_image(q, SymAtom::Str(*n), b)),
-        (Value::Int(m), Value::Int(n)) if layout.is_int_key() => {
-            let am = i32::try_from(*m).ok().map_or(a, |i| atom_image(p, SymAtom::Int(i), a));
-            let bn = i32::try_from(*n).ok().map_or(b, |i| atom_image(q, SymAtom::Int(i), b));
-            mode.cmp(am, bn)
-        }
-        _ if scalar(a) && scalar(b) => {
-            if matches!(a, Value::Str(_))
-                || matches!(b, Value::Str(_))
-                || (layout.is_int_key() && (matches!(a, Value::Int(_)) || matches!(b, Value::Int(_))))
-            {
-                cmp_built(mode, p, a, q, b, layout)
-            } else {
-                mode.cmp(a, b)
-            }
-        }
-        (Value::Tuple(t), Value::Tuple(u)) => {
-            if t.len() != u.len() {
-                return Ok(t.len().cmp(&u.len()));
-            }
-            if layout.select_for_value(a).tuple_int_key_range().is_some() || layout.select_for_value(b).tuple_int_key_range().is_some() {
-                return cmp_built(mode, p, a, q, b, layout);
-            }
-            for (idx, (x, y)) in t.iter().zip(u.iter()).enumerate() {
-                let c = cmp_images_mode(mode, p, x, q, y, layout.tuple_elem(idx, t.len()))?;
-                if c != Ordering::Equal {
-                    return Ok(c);
-                }
-            }
-            Ok(Ordering::Equal)
-        }
-        (Value::Record(r), Value::Record(s)) => {
-            if r.len() != s.len() {
-                return Ok(r.len().cmp(&s.len()));
-            }
-            for (x, y) in r.iter().zip(s.iter()) {
-                let c = x.0.cmp(&y.0);
-                if c != Ordering::Equal {
-                    return Ok(c);
-                }
-            }
-            for (x, y) in r.iter().zip(s.iter()) {
-                let c = cmp_images_mode(mode, p, &x.1, q, &y.1, layout.record_field(x.0, r))?;
-                if c != Ordering::Equal {
-                    return Ok(c);
-                }
-            }
-            Ok(Ordering::Equal)
-        }
-        (Value::Fcn(ps, _), Value::Fcn(qs, _)) => {
-            if ps.len() != qs.len() {
-                return Ok(ps.len().cmp(&qs.len()));
-            }
-            let (dom_l, rng_l) = layout.fcn_parts();
-            let c = cmp_sorted(
-                mode,
-                p,
-                &|i| &ps[i].0,
-                Some(&|i| &ps[i].1),
-                q,
-                &|i| &qs[i].0,
-                Some(&|i| &qs[i].1),
-                dom_l,
-                rng_l,
-                ps.len(),
-                None,
-            )?;
-            c.map_or_else(|| cmp_built(mode, p, a, q, b, layout), Ok)
-        }
-        (Value::Set(xs), Value::Set(ys)) => {
-            if xs.len() != ys.len() {
-                return Ok(xs.len().cmp(&ys.len()));
-            }
-            let elem_l = layout.set_elem();
-            let c = cmp_sorted(mode, p, &|i| &xs[i], None, q, &|i| &ys[i], None, elem_l, &ScalarsetLayout::Plain, xs.len(), None)?;
-            c.map_or_else(|| cmp_built(mode, p, a, q, b, layout), Ok)
-        }
-        _ => cmp_built(mode, p, a, q, b, layout),
-    }
-}
-
-/// `cmp_images_mode(mode, p, a, q, b, layout)` where the order of the images
-/// under `q` of the elements (keys) of `b` is kept in `qo`.
-fn cmp_images_with_mode(
-    mode: CmpMode,
-    p: PermMap,
-    a: &Value,
-    q: PermMap,
-    b: &Value,
-    layout: &ScalarsetLayout,
-    qo: &mut Option<ImageOrder>,
-) -> tlx_value::Result<Ordering> {
-    let c = match (a, b) {
-        (Value::Fcn(ps, _), Value::Fcn(qs, _)) if ps.len() == qs.len() && !ps.is_empty() && ps.len() <= MAX_KEYS => {
-            let (dom_l, rng_l) = layout.fcn_parts();
-            let kb: Keys = &|i| &qs[i].0;
-            let ob = qo.get_or_insert_with(|| ImageOrder::new(q, qs.len(), kb, dom_l).expect("at most MAX_KEYS"));
-            cmp_sorted(mode, p, &|i| &ps[i].0, Some(&|i| &ps[i].1), q, kb, Some(&|i| &qs[i].1), dom_l, rng_l, ps.len(), Some(ob))?
-        }
-        (Value::Set(xs), Value::Set(ys)) if xs.len() == ys.len() && ys.len() <= MAX_KEYS => {
-            let elem_l = layout.set_elem();
-            let kb: Keys = &|i| &ys[i];
-            let ob = qo.get_or_insert_with(|| ImageOrder::new(q, ys.len(), kb, elem_l).expect("at most MAX_KEYS"));
-            cmp_sorted(mode, p, &|i| &xs[i], None, q, kb, None, elem_l, &ScalarsetLayout::Plain, xs.len(), Some(ob))?
-        }
-        _ => None,
-    };
-    match c {
-        Some(c) => Ok(c),
-        None => cmp_images_mode(mode, p, a, q, b, layout),
-    }
-}
-
-fn atom_image<'v>(p: PermMap<'v>, m: SymAtom, v: &'v Value) -> &'v Value {
-    p.get(m).unwrap_or(v)
-}
-
-fn cmp_built(mode: CmpMode, p: PermMap, a: &Value, q: PermMap, b: &Value, layout: &ScalarsetLayout) -> tlx_value::Result<Ordering> {
-    let (x, y) = (p.apply_with_layout(a, layout)?, q.apply_with_layout(b, layout)?);
-    mode.cmp(x.as_ref().unwrap_or(a), y.as_ref().unwrap_or(b))
-}
-
-type Keys<'k, 'v> = &'k dyn Fn(usize) -> &'v Value;
-
-#[allow(clippy::too_many_arguments)] // mode, two (permutation, keys, values) triples, layouts, size and cached order
-fn cmp_sorted<'v>(
-    mode: CmpMode,
-    p: PermMap,
-    ka: Keys<'_, 'v>,
-    va: Option<Keys<'_, 'v>>,
-    q: PermMap,
-    kb: Keys<'_, 'v>,
-    vb: Option<Keys<'_, 'v>>,
-    key_layout: &ScalarsetLayout,
-    val_layout: &ScalarsetLayout,
-    n: usize,
-    ob: Option<&mut ImageOrder>,
-) -> tlx_value::Result<Option<Ordering>> {
-    let Some(mut oa) = ImageOrder::new(p, n, ka, key_layout) else {
-        return Ok(None);
-    };
-    let mut own;
-    let ob = match ob {
-        Some(o) => o,
-        None => {
-            let Some(o) = ImageOrder::new(q, n, kb, key_layout) else {
-                return Ok(None);
-            };
-            own = o;
-            &mut own
-        }
-    };
-    for j in 0..n {
-        let (i, k) = (oa.at(mode, p, n, ka, key_layout, j)?, ob.at(mode, q, n, kb, key_layout, j)?);
-        let c = cmp_images_mode(mode, p, ka(i), q, kb(k), key_layout)?;
-        if c != Ordering::Equal {
-            return Ok(Some(c));
-        }
-    }
-    if let (Some(va), Some(vb)) = (va, vb) {
-        for j in 0..n {
-            let c = cmp_images_mode(mode, p, va(oa.src[j] as usize), q, vb(ob.src[j] as usize), val_layout)?;
-            if c != Ordering::Equal {
-                return Ok(Some(c));
-            }
-        }
-    }
-    Ok(Some(Ordering::Equal))
-}
-
-/// The order of the images under a permutation of `n` sorted, distinct
-/// values: `src[j]` is the index of the value whose image is the `j`th
-/// least, known for `j < known`.
-struct ImageOrder {
-    src: [u8; MAX_KEYS],
-    known: usize,
-    used: u64,
-}
-
-impl ImageOrder {
-    fn new(p: PermMap, n: usize, key: Keys, key_layout: &ScalarsetLayout) -> Option<ImageOrder> {
-        if n > MAX_KEYS {
-            return None;
-        }
-        let mut o = ImageOrder { src: [0; MAX_KEYS], known: 0, used: 0 };
-        for (i, s) in o.src[..n].iter_mut().enumerate() {
-            *s = i as u8;
-        }
-        if p.is_id() {
-            o.known = n;
-            return Some(o);
-        }
-        for i in 0..n {
-            let j = match key(i) {
-                v @ (Value::ModelValue(_) | Value::Str(_)) => match p.get(SymAtom::from_value(v).unwrap()) {
-                    None => i,
-                    Some(img) => match (0..n).find(|&j| key(j) == img) {
-                        Some(j) => j,
-                        None => return Some(ImageOrder { src: [0; MAX_KEYS], known: 0, used: 0 }),
-                    },
-                },
-                Value::Int(val) if key_layout.is_int_key() => match i32::try_from(*val).ok().and_then(|iv| p.get(SymAtom::Int(iv))) {
-                    None => i,
-                    Some(img) => match (0..n).find(|&j| key(j) == img) {
-                        Some(j) => j,
-                        None => return Some(ImageOrder { src: [0; MAX_KEYS], known: 0, used: 0 }),
-                    },
-                },
-                Value::Bool(_) | Value::Int(_) => i,
-                _ => return Some(ImageOrder { src: [0; MAX_KEYS], known: 0, used: 0 }),
-            };
-            o.src[j] = i as u8;
-        }
-        o.known = n;
-        Some(o)
-    }
-
-    fn at(&mut self, mode: CmpMode, p: PermMap, n: usize, key: Keys, key_layout: &ScalarsetLayout, j: usize) -> tlx_value::Result<usize> {
-        if j < self.known {
-            return Ok(self.src[j] as usize);
-        }
-        debug_assert_eq!(j, self.known);
-        let mut least: Option<usize> = None;
-        for i in (0..n).filter(|&i| self.used & (1u64 << i) == 0) {
-            let less = match least {
-                None => true,
-                Some(m) => cmp_images_mode(mode, p, key(i), p, key(m), key_layout)? == Ordering::Less,
-            };
-            if less {
-                least = Some(i);
-            }
-        }
-        let i = least.expect("an unused value");
-        self.src[j] = i as u8;
-        self.used |= 1u64 << i;
-        self.known += 1;
-        Ok(i)
-    }
-}
-
 /// The variables of the state `vals` by increasing size (number of nodes;
 /// ties by position), which permutations of model values preserve.
 pub(super) fn size_order(vals: &[Value]) -> Vec<usize> {
@@ -518,10 +137,8 @@ enum GroupKind {
     Factorized(FactorizedGroup),
     SemiFactorized(Box<SemiFactorizedGroup>),
     Explicit {
+        spec: ExplicitGroupSpec,
         perms: Vec<FastPerm>,
-        moved: Vec<u64>,
-        kind_preserving: bool,
-        raw: Vec<Perm>,
     },
 }
 
@@ -549,6 +166,11 @@ impl Group {
     fn next_id() -> u64 {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn id(&self) -> u64 {
+        self.id
     }
 
     #[cfg(test)]
@@ -641,20 +263,20 @@ impl Group {
             return Group::default();
         }
         let perms: Vec<FastPerm> = raw.iter().map(FastPerm::new).collect();
-        let mut moved: Vec<u64> = perms.iter().flat_map(|p| p.0.iter().map(|(k, _)| *k)).collect();
-        moved.sort_unstable();
-        moved.dedup();
-        let kind_preserving = raw.iter().all(|p| p.iter().all(|(&k, v)| SymAtom::from_any_value(v).is_some_and(|img| k.same_kind(img))));
-        Group {
-            kind: GroupKind::Explicit { perms, moved, kind_preserving, raw },
-            maps: Arc::new(OnceLock::new()),
-            var_layouts: None,
-            id: Self::next_id(),
-        }
+        let spec = ExplicitGroupSpec::from_perms(raw);
+        Group { kind: GroupKind::Explicit { spec, perms }, maps: Arc::new(OnceLock::new()), var_layouts: None, id: Self::next_id() }
     }
 
     pub(super) fn is_empty(&self) -> bool {
         matches!(self.kind, GroupKind::Empty)
+    }
+
+    /// Validated explicit-group metadata when this group is stored explicitly.
+    pub(super) fn explicit_spec(&self) -> Option<&ExplicitGroupSpec> {
+        match &self.kind {
+            GroupKind::Explicit { spec, .. } => Some(spec),
+            _ => None,
+        }
     }
 
     /// The model values moved by at least one element of this group.
@@ -668,7 +290,7 @@ impl Group {
                 .flat_map(|p| p.keys().copied())
                 .chain(semi.fg.factors.iter().flat_map(|f| f.keys.iter().copied()))
                 .collect(),
-            GroupKind::Explicit { raw, .. } => raw.iter().flat_map(|p| p.keys().copied()).collect(),
+            GroupKind::Explicit { spec, .. } => spec.perms.iter().flat_map(|p| p.keys().copied()).collect(),
         }
     }
 
@@ -680,9 +302,7 @@ impl Group {
             GroupKind::Empty => tlx_value::order::self_comparison_is_inert(v),
             GroupKind::Factorized(fg) => is_orbit_cmp_safe(v, layout, fg),
             GroupKind::SemiFactorized(semi) => is_orbit_cmp_safe_by(v, layout, &|a| semi.is_moved(a)),
-            GroupKind::Explicit { moved, kind_preserving, .. } => {
-                *kind_preserving && is_orbit_cmp_safe_by(v, layout, &|a| moved.binary_search(&a.compact_key()).is_ok())
-            }
+            GroupKind::Explicit { spec, .. } => spec.kind_preserving && is_orbit_cmp_safe_by(v, layout, &|a| spec.is_moved(a)),
         }
     }
 
@@ -710,7 +330,7 @@ impl Group {
     pub(super) fn symmetry_maps(&self) -> &[Perm] {
         match &self.kind {
             GroupKind::Empty => &[],
-            GroupKind::Explicit { raw, .. } => raw,
+            GroupKind::Explicit { spec, .. } => &spec.perms,
             GroupKind::Factorized(fg) => {
                 if fg.order > MAX_MATERIALIZED_ORDER {
                     return &[];
@@ -727,13 +347,7 @@ impl Group {
     }
 
     /// Indices into `symmetry_maps()` in the order the fallible ordered walk
-    /// visits the non-identity permutations (`for_each_perm_tlc_order`). The
-    /// interpreter uses this order whenever a TLC comparison may fail, so a
-    /// compiled path that decides on encodings must visit permutations the
-    /// same way: the first incomparable pair it reaches (and the resulting
-    /// evaluation error) depends on it.
-    ///
-    /// `None` when the group is too large to materialize (no explicit maps).
+    /// visits the non-identity permutations (`for_each_perm_tlc_order`).
     pub(super) fn symmetry_maps_tlc_order(&self) -> Option<Vec<usize>> {
         match &self.kind {
             GroupKind::Empty => Some(Vec::new()),
@@ -811,34 +425,8 @@ impl Group {
             GroupKind::Factorized(_) | GroupKind::SemiFactorized(_) => {
                 self.choose_perm(&mut StateVals::Given(vals), order, CmpMode::Total, false)
             }
-            GroupKind::Explicit { perms, moved, .. } => {
-                // Explicit groups are small (`<= 720`): compare under `try_total_cmp`.
-                let mut best: Option<usize> = None;
-                let mut support = Vec::new();
-                let mut sv = StateVals::Given(vals);
-                let dedup = !collect_support(moved, &mut sv, order, self.var_layouts(), &mut support);
-                let mut key = Vec::new();
-                let mut seen: Vec<Vec<u64>> = Vec::new();
-                'perm: for (pi, p) in perms.iter().enumerate() {
-                    if dedup && p.images(&support, &mut key) {
-                        if key == support || seen.contains(&key) {
-                            continue;
-                        }
-                        seen.push(key.clone());
-                    }
-                    let q = best.map_or(PermMap::Id, |q| PermMap::Fast(&perms[q]));
-                    for &i in order {
-                        match cmp_images_mode(CmpMode::Total, PermMap::Fast(p), &vals[i], q, &vals[i], self.var_layout(i))? {
-                            Ordering::Greater => continue 'perm,
-                            Ordering::Equal => {}
-                            Ordering::Less => {
-                                best = Some(pi);
-                                continue 'perm;
-                            }
-                        }
-                    }
-                }
-                Ok(best.map(|i| ChosenPerm::borrowed(&perms[i])))
+            GroupKind::Explicit { spec, perms } => {
+                Ok(choose_explicit_total_state(self, spec, perms, vals, order)?.map(|i| ChosenPerm::borrowed(&perms[i])))
             }
         }
     }
@@ -880,9 +468,7 @@ impl Group {
     pub(super) fn least_perm_index(&self, vals: &mut StateVals, order: &[usize], cache_bags: bool) -> EResult<Option<usize>> {
         match &self.kind {
             GroupKind::Empty => Ok(None),
-            GroupKind::Explicit { perms, moved, kind_preserving, .. } => {
-                self.choose_explicit(perms, moved, *kind_preserving, vals, order, cache_bags)
-            }
+            GroupKind::Explicit { spec, perms } => choose_explicit(self, spec, perms, vals, order, cache_bags),
             GroupKind::Factorized(fg) => match self.choose_factorized(fg, vals, order, CmpMode::Tlc, cache_bags, |win| fg.rank_of(win))? {
                 FactorChoice::Done(rank) => Ok(rank.flatten()),
                 FactorChoice::FallbackOrdered => {
@@ -902,9 +488,9 @@ impl Group {
     fn choose_perm(&self, vals: &mut StateVals, order: &[usize], mode: CmpMode, cache_bags: bool) -> EResult<Option<ChosenPerm<'_>>> {
         match &self.kind {
             GroupKind::Empty => Ok(None),
-            GroupKind::Explicit { perms, moved, kind_preserving, .. } => {
+            GroupKind::Explicit { spec, perms } => {
                 debug_assert!(mode == CmpMode::Tlc);
-                Ok(self.choose_explicit(perms, moved, *kind_preserving, vals, order, cache_bags)?.map(|i| ChosenPerm::borrowed(&perms[i])))
+                Ok(choose_explicit(self, spec, perms, vals, order, cache_bags)?.map(|i| ChosenPerm::borrowed(&perms[i])))
             }
             GroupKind::Factorized(fg) => match self.choose_factorized(fg, vals, order, mode, cache_bags, |win| fg.to_chosen_perm(win))? {
                 FactorChoice::Done(p) => Ok(p),
@@ -1073,98 +659,16 @@ impl Group {
             Ok(FactorChoice::Done(out))
         })
     }
-
-    fn choose_explicit(
-        &self,
-        perms: &[FastPerm],
-        moved: &[u64],
-        kind_preserving: bool,
-        vals: &mut StateVals,
-        order: &[usize],
-        cache_bags: bool,
-    ) -> EResult<Option<usize>> {
-        LEAST_BUF.with(|b| {
-            let mut b = b.borrow_mut();
-            let LeastBuf { support, key, seen, orders, bags, .. } = &mut *b;
-            support.clear();
-            let dedup = !collect_support(moved, vals, order, self.var_layouts(), support);
-            if cache_bags && !dedup && kind_preserving && perms.len() >= 5 {
-                let is_moved = |a: SymAtom| moved.binary_search(&a.compact_key()).is_ok();
-                let bag_pos = order.iter().enumerate().find_map(|(pos, &var)| {
-                    let layout = self.var_layout(var);
-                    if layout.has_int_key() {
-                        return None;
-                    }
-                    let v = vals.get(var);
-                    (is_record_key_bag(v) && has_moved_atom_by(v, layout, &is_moved)).then_some((pos, var))
-                });
-                if let Some((pos, bag_var)) = bag_pos {
-                    // Candidate reordering across variables is only sound when every
-                    // variable in `order` is orbit-comparison-safe; otherwise an early
-                    // tying permutation could trigger a suffix comparison error in the
-                    // ordered walk that a later strictly-smaller bag winner would hide.
-                    if order.iter().all(|&var| is_orbit_cmp_safe_by(vals.get(var), self.var_layout(var), &is_moved)) {
-                        let prefix = &order[..pos];
-                        let suffix = &order[pos + 1..];
-                        let mut cands: Option<Vec<Option<usize>>> = None;
-                        for &var in prefix {
-                            let layout = self.var_layout(var);
-                            let v = vals.get(var);
-                            if !has_moved_atom_by(v, layout, &is_moved) {
-                                continue;
-                            }
-                            let next = match &cands {
-                                Some(cur) => narrow_explicit_candidates(perms, cur, v, layout)?,
-                                None => {
-                                    let all: Vec<Option<usize>> = std::iter::once(None).chain((0..perms.len()).map(Some)).collect();
-                                    narrow_explicit_candidates(perms, &all, v, layout)?
-                                }
-                            };
-                            if next.len() == 1 {
-                                return Ok(next[0]);
-                            }
-                            cands = Some(next);
-                        }
-                        let v = vals.get(bag_var);
-                        let candidates = bags.explicit_candidates(self.id, bag_var, cands.as_deref(), perms, v)?;
-                        return break_explicit_ties(self, perms, &candidates, vals, suffix, orders);
-                    }
-                }
-            }
-            seen.clear();
-            orders.clear();
-            orders.resize_with(vals.len(), || None);
-            let mut best: Option<usize> = None;
-            'perm: for (pi, p) in perms.iter().enumerate() {
-                if dedup && p.images(support, key) {
-                    if *key == *support || seen.contains(key) {
-                        continue;
-                    }
-                    seen.push(key.clone());
-                }
-                let q = best.map_or(PermMap::Id, |q| PermMap::Fast(&perms[q]));
-                for &i in order {
-                    let v = vals.get(i);
-                    match cmp_images_with_mode(CmpMode::Tlc, PermMap::Fast(p), v, q, v, self.var_layout(i), &mut orders[i])? {
-                        Ordering::Greater => continue 'perm,
-                        Ordering::Equal => {}
-                        Ordering::Less => {
-                            best = Some(pi);
-                            orders.iter_mut().for_each(|o| *o = None);
-                            continue 'perm;
-                        }
-                    }
-                }
-            }
-            Ok(best)
-        })
-    }
 }
 
-/// Cap on distinct support images retained in the fallible ordered walk so
-/// pathological large groups with incomparable payloads never retain factorial
-/// memory.
-const MAX_FALLBACK_SEEN: usize = 4096;
+impl super::InterpModel {
+    /// Validated explicit permutation-group descriptor when this model's
+    /// symmetry group is stored explicitly (neither factorized nor
+    /// semi-factorized).
+    pub fn explicit_symmetry_spec(&self) -> Option<&ExplicitGroupSpec> {
+        self.group.explicit_spec()
+    }
+}
 
 fn collect_factor_support(
     fg: &FactorizedGroup,
@@ -1272,28 +776,6 @@ fn choose_factorized_lazy_ordered(
     Ok(best_img)
 }
 
-fn collect_support(moved: &[u64], vals: &mut StateVals, order: &[usize], layouts: Option<&[ScalarsetLayout]>, out: &mut Vec<u64>) -> bool {
-    use std::ops::ControlFlow;
-    order.iter().any(|&i| {
-        let l = layouts.and_then(|ls| ls.get(i)).unwrap_or(&ScalarsetLayout::Plain);
-        l.visit_sym_atoms(vals.get(i), &mut |atom| match atom {
-            Some(a) => {
-                let id = a.compact_key();
-                if moved.binary_search(&id).is_ok() && !out.contains(&id) {
-                    out.push(id);
-                }
-                if out.len() == moved.len() {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            }
-            None => ControlFlow::Break(()),
-        })
-        .is_break()
-    })
-}
-
 /// The values of a state, given or decoded as they are needed.
 pub enum StateVals<'a> {
     Given(&'a [Value]),
@@ -1324,44 +806,6 @@ impl<'a> StateVals<'a> {
     }
 }
 
-/// Whether `v` contains any symmetry atom moved by `is_moved` (or is lazy).
-fn has_moved_atom_by(v: &Value, layout: &ScalarsetLayout, is_moved: &impl Fn(SymAtom) -> bool) -> bool {
-    tlx_value::orbit_cmp::has_any_moved_atom_with_layout(v, layout, is_moved)
-}
-
-fn break_explicit_ties(
-    group: &Group,
-    perms: &[FastPerm],
-    candidates: &[Option<usize>],
-    vals: &mut StateVals,
-    suffix: &[usize],
-    orders: &mut Vec<Option<ImageOrder>>,
-) -> EResult<Option<usize>> {
-    let mut best = candidates[0];
-    if candidates.len() <= 1 || suffix.is_empty() {
-        return Ok(best);
-    }
-    orders.clear();
-    orders.resize_with(vals.len(), || None);
-    'candidate: for &pi in &candidates[1..] {
-        let p = pi.map_or(PermMap::Id, |i| PermMap::Fast(&perms[i]));
-        let q = best.map_or(PermMap::Id, |i| PermMap::Fast(&perms[i]));
-        for &i in suffix {
-            let v = vals.get(i);
-            match cmp_images_with_mode(CmpMode::Tlc, p, v, q, v, group.var_layout(i), &mut orders[i])? {
-                Ordering::Greater => continue 'candidate,
-                Ordering::Equal => {}
-                Ordering::Less => {
-                    best = pi;
-                    orders.iter_mut().for_each(|o| *o = None);
-                    continue 'candidate;
-                }
-            }
-        }
-    }
-    Ok(best)
-}
-
 #[derive(Default)]
 struct LeastBuf {
     support: Vec<u64>,
@@ -1383,77 +827,4 @@ pub(super) fn combine_fps(fps: &[u64]) -> EResult<u64> {
         fp.add(&Value::Int(h as i64))?;
     }
     Ok(fp.finish())
-}
-
-/// The permutation a function over model values denotes.
-fn perm_of(f: &Value) -> EResult<Perm> {
-    let mut m = HashMap::new();
-    for k in ops::enumerate_normalized(&ops::domain(f)?)? {
-        let Value::ModelValue(sym) = k else {
-            return Err(EvalError::new(format!("SYMMETRY permutations must map model values, found {k}")));
-        };
-        let img = ops::apply(f, &k)?;
-        if img != k {
-            m.insert(SymAtom::Model(sym), img);
-        }
-    }
-    Ok(m)
-}
-
-fn compose(p: &Perm, q: &Perm) -> Perm {
-    let mut r = HashMap::new();
-    let keys: HashSet<SymAtom> = p.keys().chain(q.keys()).copied().collect();
-    for k in keys {
-        let mid = q.get(&k).cloned().unwrap_or(k.to_value());
-        let img = SymAtom::from_any_value(&mid).and_then(|atom| p.get(&atom)).cloned().unwrap_or(mid);
-        if img != k.to_value() {
-            r.insert(k, img);
-        }
-    }
-    r
-}
-
-fn closure(gens: Vec<Perm>) -> Vec<Perm> {
-    close_under_composition(gens, None).expect("unbounded closure completes")
-}
-
-fn close_under_composition_bounded(gens: &[Perm], max_non_id: usize) -> Option<Vec<Perm>> {
-    close_under_composition(gens.iter().cloned(), Some(max_non_id))
-}
-
-fn close_under_composition(gens: impl IntoIterator<Item = Perm>, max_non_id: Option<usize>) -> Option<Vec<Perm>> {
-    let mut perms: Vec<Perm> = Vec::new();
-    for g in gens {
-        if !g.is_empty() && !perms.contains(&g) {
-            if max_non_id.is_some_and(|limit| perms.len() >= limit) {
-                return None;
-            }
-            perms.push(g);
-        }
-    }
-    let generators = perms.len();
-    let mut start = 0;
-    loop {
-        let end = perms.len();
-        for i in 0..generators {
-            for j in start..end {
-                let c = compose(&perms[i], &perms[j]);
-                if !c.is_empty() && !perms.contains(&c) {
-                    if max_non_id.is_some_and(|limit| perms.len() >= limit) {
-                        return None;
-                    }
-                    perms.push(c);
-                }
-            }
-        }
-        if perms.len() == end {
-            return Some(perms);
-        }
-        start = end;
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static CMP_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

@@ -31,6 +31,7 @@ pub mod plan;
 mod repr;
 pub mod scalarset;
 pub mod ser;
+pub mod symmetry_group;
 pub mod value;
 
 pub use error::{ValueError, ValueErrorKind};
@@ -38,6 +39,7 @@ pub use factor_group::{FactorDesc, FactorGroupSpec};
 pub use intern::Sym;
 pub use lazy::{CustomSet, LazyFcn, LazySet};
 pub use scalarset::ScalarsetLayout;
+pub use symmetry_group::ExplicitGroupSpec;
 pub use value::{fold_budget_slice, FcnDom, FcnKind, SymAtom, Value};
 
 pub type Result<T> = std::result::Result<T, ValueError>;
