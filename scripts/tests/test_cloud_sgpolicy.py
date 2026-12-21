@@ -72,6 +72,18 @@ class Description(testkit.GuardedTestCase):
 class ThePlan(testkit.GuardedTestCase):
     """Who the launch reconcile adds, revokes and leaves alone."""
 
+    def test_no_capacity_refusal_when_existing_access_already_covers_the_want(self):
+        existing = [rule(port=port, cidr=f"{NEW}/32", description="cloud_verify:owner-a")
+                    for port in ("22", "443", "2222")]
+        for helper in (sgpolicy.reconcile_ssh_ingress, sgpolicy.allow_ssh_ingress):
+            with self.subTest(helper=helper.__name__):
+                added = []
+                change = helper(existing, self.want(), "owner-a", limit=1, count=500,
+                                add=lambda missing, owner: added.append(missing),
+                                log=lambda m: None, warning=lambda m: None)
+                self.assertEqual(change.missing, [])
+                self.assertEqual(added, [])
+
     def want(self, ips=(NEW,)):
         return sgpolicy.ssh_rules([22, 443, 2222], ips)
 
@@ -199,3 +211,90 @@ class TheRepairPath(testkit.GuardedTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SharedReconcileHelpers(testkit.GuardedTestCase):
+    """The reconcile and recovery helpers shared by all three providers."""
+
+    def test_reconcile_adds_only_missing_rules_and_reports_notes(self):
+        logs, warns, added = [], [], []
+        existing = [rule(cidr=f"{OLD}/32", description="cloud_verify:owner-b"),
+                    rule(cidr=f"{THIRD}/32", description="")]
+        change = sgpolicy.reconcile_ssh_ingress(
+            existing, self.want(), "owner-a", limit=100,
+            add=lambda missing, owner: added.append((list(missing), owner)),
+            log=logs.append, warning=warns.append)
+        self.assertEqual(change.stale, [])
+        self.assertEqual(change.missing, sorted(self.want()))
+        self.assertEqual(added, [(sorted(self.want()), "owner-a")])
+        self.assertTrue(any("3 planned addition(s)" in line for line in logs))
+        self.assertTrue(any("kept 2 existing ingress rule(s)" in line for line in logs))
+        self.assertTrue(any("1 of them with no owner tag" in line for line in logs))
+        self.assertEqual(warns, [])
+
+    def test_reconcile_refuses_when_additions_cross_the_provider_limit(self):
+        added = []
+        holes = [rule(cidr=f"10.0.0.{i}/32", description="cloud_verify:other") for i in range(3)]
+        with self.assertRaises(cloud_common.InfraError) as raised:
+            sgpolicy.reconcile_ssh_ingress(
+                holes, self.want(), "owner-a", limit=5,
+                add=lambda missing, owner: added.append(missing),
+                log=lambda m: None, warning=lambda m: None)
+        self.assertIn("limit 5", str(raised.exception))
+        self.assertEqual(added, [])
+        # The passing control at the exact capacity allows the three additions.
+        change = sgpolicy.reconcile_ssh_ingress(
+            holes, self.want(), "owner-a", limit=6,
+            add=lambda missing, owner: added.append(missing),
+            log=lambda m: None, warning=lambda m: None)
+        self.assertEqual(len(change.missing), 3)
+        self.assertEqual(len(added), 1)
+
+    def test_reconcile_warns_for_a_kept_world_open_rule_and_refuses_writing_one(self):
+        warns, added = [], []
+        change = sgpolicy.reconcile_ssh_ingress(
+            [rule(cidr="0.0.0.0/0", description="")], self.want(), "owner-a", limit=100,
+            add=lambda missing, owner: added.append(missing),
+            log=lambda m: None, warning=warns.append)
+        self.assertEqual(change.missing, sorted(self.want()))
+        self.assertTrue(any("0.0.0.0/0" in w for w in warns))
+        added.clear()
+        warns.clear()
+        with self.assertRaises(cloud_common.InfraError):
+            sgpolicy.reconcile_ssh_ingress([], {("22", "0.0.0.0/0")}, "owner-a", limit=100,
+                                           add=lambda missing, owner: added.append(missing),
+                                           log=lambda m: None, warning=warns.append)
+        self.assertEqual((added, warns), ([], []))
+
+    def test_allow_helper_is_add_only_and_refuses_limit_or_world_open(self):
+        logs, warns, added = [], [], []
+        existing = [rule(cidr=f"{OLD}/32", description="cloud_verify:other")]
+        change = sgpolicy.allow_ssh_ingress(
+            existing, self.want(), "owner-a", limit=100,
+            add=lambda missing, owner: added.append((sorted(missing), owner)),
+            log=logs.append, warning=warns.append)
+        self.assertEqual(change.stale, [])
+        self.assertEqual(added, [(sorted(self.want()), "owner-a")])
+        self.assertEqual(warns, [])
+        # World-open existing rule is kept and warned about, never revoked.
+        warns.clear()
+        change = sgpolicy.allow_ssh_ingress(
+            [rule(cidr="0.0.0.0/0", description="")], self.want(), "owner-a",
+            add=None, log=logs.append, warning=warns.append)
+        self.assertEqual(change.stale, [])
+        self.assertTrue(any("0.0.0.0/0" in w for w in warns))
+        # Capacity refusal happens before the provider write.
+        added.clear()
+        with self.assertRaises(cloud_common.InfraError):
+            sgpolicy.allow_ssh_ingress(
+                existing, self.want(), "owner-a", limit=1, add=lambda m, o: added.append(m),
+                log=lambda m: None, warning=lambda m: None)
+        self.assertEqual(added, [])
+        with self.assertRaises(cloud_common.InfraError):
+            sgpolicy.allow_ssh_ingress([], {("22", "0.0.0.0/0")}, "owner-a",
+                                       add=lambda m, o: added.append(m),
+                                       log=lambda m: None, warning=lambda m: None)
+        self.assertEqual(added, [])
+
+    def want(self, ips=(NEW,)):
+        return sgpolicy.ssh_rules([22, 443, 2222], ips)

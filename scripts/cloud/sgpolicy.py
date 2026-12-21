@@ -10,7 +10,7 @@ precondition, never an unguarded whole-set replacement.
 import dataclasses
 import hashlib
 
-from cloud.cloud_common import InfraError, current_owner
+from cloud.config import InfraError, current_owner, log, warning
 
 # The marker every rule this project writes carries.
 PREFIX = "cloud_verify"
@@ -155,3 +155,42 @@ def capacity_note(count, limit, *, adding=0, combined=False):
     if count + adding >= limit * 0.8:
         log += "; nearing the limit: coordinator may --cleanup --prune-sg only after all tagged instances are gone"
     return log
+
+
+def _apply_ssh_ingress(rules, want, owner, *, limit=None, count=None, combined=False, add=None,
+                       launch=False, log=log, warning=warning):
+    """One implementation of the shared add-only ssh ingress policy.
+
+    Both a launch reconcile (`launch=True`, with capacity/kept notes) and a
+    recovery widening (`launch=False`) plan the missing rules, enforce the
+    provider capacity limit before writing, call `add(missing, owner)`, and
+    report kept world-open rules without ever revoking anything.
+    """
+    change = plan(rules, want, owner)
+    existing = len(rules) if count is None else count
+    if change.missing and limit is not None and existing + len(change.missing) > limit:
+        raise InfraError(
+            f"ssh security group: {existing} existing ingress rule(s) plus {len(change.missing)} planned "
+            f"addition(s) exceed the provider ingress limit {limit}; prune attributed rules or clean up first")
+    if launch and limit is not None:
+        log(capacity_note(existing, limit, adding=len(change.missing), combined=combined))
+    if change.missing and add is not None:
+        add(change.missing, owner)
+    if launch and (note := kept_note(change)):
+        log(note)
+    if note := world_note(change):
+        warning(note)
+    return change
+
+
+def reconcile_ssh_ingress(rules, want, owner, *, limit, count=None, combined=False, add=None,
+                          log=log, warning=warning):
+    """Apply the shared add-only ssh ingress policy for a launch."""
+    return _apply_ssh_ingress(rules, want, owner, limit=limit, count=count, combined=combined,
+                              add=add, launch=True, log=log, warning=warning)
+
+
+def allow_ssh_ingress(rules, want, owner, *, add=None, limit=None, count=None, log=log, warning=warning):
+    """The recovery widening of the shared ssh group for this machine's address."""
+    return _apply_ssh_ingress(rules, want, owner, limit=limit, count=count, add=add,
+                              launch=False, log=log, warning=warning)

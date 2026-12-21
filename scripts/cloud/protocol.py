@@ -17,7 +17,7 @@ import dataclasses
 from typing import Any, Callable, Protocol, TYPE_CHECKING, runtime_checkable
 
 if TYPE_CHECKING:
-    from cloud.cloud_common import Offer
+    from cloud.config import Offer
 
 
 @runtime_checkable

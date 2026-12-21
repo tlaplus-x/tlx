@@ -12,7 +12,8 @@ import re
 import time
 import threading
 
-from cloud.cloud_common import log, warning, network_deadline, over_ssh, TERMINATE_RESERVE_SECS
+from cloud.config import log, warning
+from cloud.transport import TERMINATE_RESERVE_SECS, network_deadline, over_ssh
 from cloud import deadline as request_deadline
 
 # Provider calls are rate-limited across all steps/threads of one instance.

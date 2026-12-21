@@ -7,7 +7,7 @@ Kept working for when the account is usable again.
 Spot instance (Amazon Linux 2023; default c7g.16xlarge for arm64,
 c7a.16xlarge for x86_64) in the cheapest AZ of ap-northeast-1 /
 ap-southeast-1. Safety: only the profile and account of the local cloud
-config (cloud.cloud_common.cloud_identity, docs/cloud-verification.md); every
+config (cloud.config.cloud_identity, docs/cloud-verification.md); every
 resource tagged Project=tlx (the IAM policy only lets this user terminate
 instances with that tag); shutdown behavior `terminate` plus
 `shutdown -h +<max-minutes>` from the user data. SSH is open to this
@@ -23,7 +23,7 @@ attributed rules.
 """
 import datetime, re, sys, time, urllib.request, uuid
 
-from cloud.cloud_common import AccountError, CloudStop, current_owner, stop_code, warning, InfraError, KEY_FILE, Offer, SkipOffer, cloud_identity, deadman_user_data, log
+from cloud.config import AccountError, CloudStop, current_owner, stop_code, warning, InfraError, KEY_FILE, Offer, SkipOffer, cloud_identity, deadman_user_data, log
 from cloud import sgpolicy, deadline
 
 REGIONS = ["ap-northeast-1", "ap-southeast-1"]
@@ -214,6 +214,30 @@ class AwsProvider:
                                 cidr=cidr, description=description,
                                 ref=(perm.get("IpProtocol"), from_port, to_port, cidr))
 
+    def ssh_group_ingress(self, ec2, sg, ips, *, recovery=False):
+        """Apply the shared add-only ssh ingress policy to an existing group.
+
+        Owns the four-category rule count, the 60-rule limit and the authorize
+        callback."""
+        rules = [self.ingress(perm, r["CidrIp"], r.get("Description", ""))
+                 for perm in sg["IpPermissions"] for r in perm.get("IpRanges", [])]
+        count = sum(len(p.get(k, [])) for p in sg["IpPermissions"]
+                    for k in ("IpRanges", "Ipv6Ranges", "UserIdGroupPairs", "PrefixListIds"))
+
+        def add(missing, rule_owner):
+            ec2.authorize_security_group_ingress(GroupId=sg["GroupId"], IpPermissions=[
+                {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22,
+                 "IpRanges": [{"CidrIp": cidr, "Description": sgpolicy.describe(rule_owner)}
+                              for _, cidr in missing]}])
+
+        want = sgpolicy.ssh_rules(self.ssh_ports, ips)
+        owner = sgpolicy.owner_now(self.owner)
+        if recovery:
+            return sgpolicy.allow_ssh_ingress(rules, want, owner, limit=60, count=count, add=add,
+                                              log=log, warning=warning)
+        return sgpolicy.reconcile_ssh_ingress(rules, want, owner, limit=60, count=count, add=add,
+                                              log=log, warning=warning)
+
     def ensure_security_group(self, ec2, vpc, ips):
         """The security group allowing tcp/22 from `ips` only; returns its id.
 
@@ -232,22 +256,9 @@ class AwsProvider:
                                             VpcId=vpc, TagSpecifications=[{"ResourceType": "security-group", "Tags": [TAG]}])["GroupId"]
             log(f"created security group {SG_NAME} ({gid})")
             sg = {"GroupId": gid, "IpPermissions": []}
-        owner = sgpolicy.owner_now(self.owner)
-        rules = [self.ingress(perm, r["CidrIp"], r.get("Description", ""))
-                 for perm in sg["IpPermissions"] for r in perm.get("IpRanges", [])]
-        change = sgpolicy.plan(rules, sgpolicy.ssh_rules(self.ssh_ports, ips), owner)
-        count = sum(len(p.get(k, [])) for p in sg["IpPermissions"]
-                    for k in ("IpRanges", "Ipv6Ranges", "UserIdGroupPairs", "PrefixListIds"))
-        log(sgpolicy.capacity_note(count, 60, adding=len(change.missing)))
+        change = self.ssh_group_ingress(ec2, sg, ips)
         if change.missing:
-            ec2.authorize_security_group_ingress(GroupId=sg["GroupId"], IpPermissions=[
-                {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22,
-                 "IpRanges": [{"CidrIp": cidr, "Description": sgpolicy.describe(owner)} for _, cidr in change.missing]}])
             log(f"allowed ssh from {', '.join(cidr for _, cidr in change.missing)}")
-        if note := sgpolicy.kept_note(change):
-            log(note)
-        if note := sgpolicy.world_note(change):
-            warning(note)
         return sg["GroupId"]
 
     def prune_ssh_rules(self, regions):
@@ -282,14 +293,9 @@ class AwsProvider:
                                                        {"Name": "vpc-id", "Values": [self.default_vpc(ec2)]}])["SecurityGroups"]
         if not groups:
             raise InfraError(f"security group {SG_NAME} does not exist in {m.region}; create it before ssh can work")
-        sg, mine = groups[0], {f"{ip}/32" for ip in ips}
-        have = {r["CidrIp"] for perm in sg["IpPermissions"]
-                if perm.get("IpProtocol") == "tcp" and perm.get("FromPort") == 22 and perm.get("ToPort") == 22
-                for r in perm.get("IpRanges", [])}
-        if new := sorted(mine - have):
-            ec2.authorize_security_group_ingress(GroupId=sg["GroupId"], IpPermissions=[
-                {"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22,
-                 "IpRanges": [{"CidrIp": c, "Description": sgpolicy.describe(sgpolicy.owner_now(self.owner))} for c in new]}])
+        sg = groups[0]
+        change = self.ssh_group_ingress(ec2, sg, ips, recovery=True)
+        new = change.missing
         return (f"security group {sg['GroupId']}: ssh allowed from {', '.join(ips)} "
                 + (f"({len(new)} new rule(s))" if new else "(rules already present)"))
 

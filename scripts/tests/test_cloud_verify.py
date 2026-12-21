@@ -15,6 +15,8 @@ from cloud import cloud_tencent_selfterm
 import cloud_verify
 import testkit
 from cloud import allowlist as cloud_allowlist, remote as cloud_remote, session as cloud_session, setup as cloud_setup
+from cloud import (preflight as cloud_preflight, staging as cloud_staging, transport as cloud_transport,
+                   admission as cloud_admission, ledger as cloud_ledger, config as cloud_config)
 from cloud.cloud_common import Offer, auto_release_time, cargo_config, deadman_user_data, latest_prices, rank_offers, rust_script
 
 UTC = datetime.timezone.utc
@@ -715,6 +717,24 @@ class Tencent(unittest.TestCase):
         self.assertEqual((m.id, m.selfterm_role, len(runs)), ("ins-3", "", 2))
         self.assertNotEqual(runs[0]["ClientToken"], runs[1]["ClientToken"])
 
+    def test_role_lookup_failures_propagate_before_launch(self):
+        # Only TencentError has the documented shutdown fallback: a transport
+        # timeout (InfraError) or malformed success JSON must stop before the
+        # launch call, and a risk-control refusal must keep its fatal stop.
+        E = cloud_tencent.TencentError
+        for failure in (cloud_common.InfraError("tccli cam GetRole timed out", cloud_common.INFRA_FAIL),
+                        json.JSONDecodeError("Expecting value", "", 0)):
+            with self.subTest(failure=type(failure).__name__):
+                f = self.fake({"GetRole": failure, "RunInstances": {"InstanceIdSet": ["ins-1"]}})
+                with self.assertRaises(type(failure)):
+                    self.provider().launch(self.machine(), ["1.2.3.4"], False, 30, "x86_64")
+                self.assertEqual(f.apis(), ["GetRole"])
+        f = self.fake({"GetRole": E("OperationDenied.RiskControl", "blocked", []),
+                       "RunInstances": {"InstanceIdSet": ["ins-1"]}})
+        with self.assertRaisesRegex(cloud_common.InfraError, "risk control"):
+            self.provider().launch(self.machine(), ["1.2.3.4"], False, 30, "x86_64")
+        self.assertEqual(f.apis(), ["GetRole"])
+
     def test_launch_errors(self):
         E = cloud_tencent.TencentError
         p = self.provider()
@@ -1301,10 +1321,10 @@ class FullGateMarker(unittest.TestCase):
 
     def read_marker(self, **over):
         self.write_marker(**over)
-        with mock.patch.object(cloud_common, "git", side_effect=self.fake_git(**{
+        with mock.patch.object(cloud_preflight, "git", side_effect=self.fake_git(**{
                 "rev-parse --git-path tlx-merge-gate": "tlx-merge-gate",
                 "write-tree": "t" * 12, "rev-parse HEAD": "h" * 12})), \
-             mock.patch.object(cloud_common, "clean_worktree", return_value=True):
+             mock.patch.object(cloud_preflight, "clean_worktree", return_value=True):
             return cloud_common.full_gate_marker(self.dir.name)
 
     def test_a_full_scope_marker_of_this_tree_is_accepted(self):
@@ -1320,14 +1340,14 @@ class FullGateMarker(unittest.TestCase):
         self.assertIsNone(self.read_marker(head="x" * 12))
         self.assertIsNone(self.read_marker(version=2))
         self.write_marker()
-        with mock.patch.object(cloud_common, "clean_worktree", return_value=False):
-            with mock.patch.object(cloud_common, "git", side_effect=self.fake_git(**{
+        with mock.patch.object(cloud_preflight, "clean_worktree", return_value=False):
+            with mock.patch.object(cloud_preflight, "git", side_effect=self.fake_git(**{
                     "rev-parse --git-path tlx-merge-gate": "tlx-merge-gate",
                     "write-tree": "t" * 12, "rev-parse HEAD": "h" * 12})):
                 self.assertIsNone(cloud_common.full_gate_marker(self.dir.name))
 
     def test_no_marker_at_all_is_not_a_crash(self):
-        with mock.patch.object(cloud_common, "clean_worktree", return_value=True):
+        with mock.patch.object(cloud_preflight, "clean_worktree", return_value=True):
             self.assertIsNone(cloud_common.full_gate_marker(self.dir.name))
 
 
@@ -1405,7 +1425,7 @@ class ClippyPreflight(unittest.TestCase):
 
     def test_a_launch_of_another_revision_is_skipped(self):
         self.manifest()
-        with mock.patch.object(cloud_common, "git", return_value="h" * 12):
+        with mock.patch.object(cloud_preflight, "git", return_value="h" * 12):
             ok, note, ran = cloud_common.clippy_preflight(self.root, rev="a" * 12, runner=self.fail_if_run)
         self.assertTrue(ok)
         self.assertFalse(ran)
@@ -1681,7 +1701,7 @@ class MigratedRetryLoops(testkit.GuardedTestCase):
         # First round probes both ports and fails, second round answers on :22.
         m.run = mock.Mock(side_effect=[down, down, up])
         clock = testkit.FakeClock()
-        with mock.patch.object(cloud_common, "log"):
+        with mock.patch.object(cloud_transport, "log"):
             m.wait_ssh(timeout=100, monotonic=clock, sleep=clock.sleep)
         self.assertEqual(m.port, 22)
         self.assertEqual(m.run.call_count, 3)
@@ -1694,8 +1714,8 @@ class MigratedRetryLoops(testkit.GuardedTestCase):
         # early), 3) the real rc (0) - exactly one reconnect.
         m.ssh.side_effect = [mock.Mock(), mock.Mock(returncode=0, stdout=""), mock.Mock(returncode=0, stdout="0\n")]
         clock = testkit.FakeClock()
-        with mock.patch.object(cloud_common, "subprocess") as subprocess_mod, \
-             mock.patch.object(cloud_common, "log"), mock.patch.object(cloud_common, "warning"):
+        with mock.patch.object(cloud_staging, "subprocess") as subprocess_mod, \
+             mock.patch.object(cloud_staging, "log"), mock.patch.object(cloud_staging, "warning"):
             subprocess_mod.PIPE = object()
             subprocess_mod.Popen.return_value.stdout = iter([])
             code, logdir = cloud_common.run_remote_verify(m, ["python3", "verify.py", "--release"],
@@ -1719,8 +1739,8 @@ class MigratedRetryLoops(testkit.GuardedTestCase):
         def stream():
             clock.advance(300)  # the stream lived five minutes before it dropped
             yield "  | still working\n"
-        with mock.patch.object(cloud_common, "subprocess") as subprocess_mod, \
-             mock.patch.object(cloud_common, "log"), mock.patch.object(cloud_common, "warning"):
+        with mock.patch.object(cloud_staging, "subprocess") as subprocess_mod, \
+             mock.patch.object(cloud_staging, "log"), mock.patch.object(cloud_staging, "warning"):
             subprocess_mod.PIPE = object()
             subprocess_mod.Popen.side_effect = lambda *a, **k: mock.Mock(stdout=stream())
             code, logdir = cloud_common.run_remote_verify(m, ["python3", "verify.py", "--release"],
@@ -1735,8 +1755,8 @@ class MigratedRetryLoops(testkit.GuardedTestCase):
         m.ssh_cmd.return_value = ["ssh", "host"]
         m.ssh.return_value = mock.Mock(returncode=0, stdout="")
         clock = testkit.FakeClock()
-        with mock.patch.object(cloud_common, "subprocess") as subprocess_mod, \
-             mock.patch.object(cloud_common, "log"), mock.patch.object(cloud_common, "warning"):
+        with mock.patch.object(cloud_staging, "subprocess") as subprocess_mod, \
+             mock.patch.object(cloud_staging, "log"), mock.patch.object(cloud_staging, "warning"):
             subprocess_mod.PIPE = object()
             subprocess_mod.Popen.return_value.stdout = iter([])
             with self.assertRaises(cloud_common.InfraError) as raised:
@@ -1894,7 +1914,7 @@ class RemoteDeadline(unittest.TestCase):
     def test_expired_deadline_starts_no_remote_job(self):
         # HARNESS-08: at or past the cutoff nothing is started, so the instance
         # is released with the time left to fetch what earlier passes produced.
-        with mock.patch.object(cloud_common, 'log'):
+        with mock.patch.object(cloud_staging, 'log'):
             for when, dead_at in (('at the cutoff', 1000.0 + cloud_common.FETCH_MARGIN_SECS),
                                   ('past the cutoff', 1100.0)):
                 with self.subTest(when=when):
@@ -1912,8 +1932,8 @@ class RemoteDeadline(unittest.TestCase):
         m.ssh_cmd.return_value = ['ssh', 'host']
         m.ssh.return_value = mock.Mock(returncode=0, stdout='0\n')
         with mock.patch.object(cloud_common.time, 'time', return_value=1000.0), \
-             mock.patch.object(cloud_common, 'subprocess') as subprocess_mod, \
-             mock.patch.object(cloud_common, 'log'):
+             mock.patch.object(cloud_staging, 'subprocess') as subprocess_mod, \
+             mock.patch.object(cloud_staging, 'log'):
             subprocess_mod.PIPE = object()
             subprocess_mod.Popen.return_value.stdout = iter([])
             code, logdir = cloud_common.run_remote_verify(m, ["python3", "verify.py", "--release"])
@@ -2407,7 +2427,8 @@ def undefined_names(path):
     (done_check's ownership listing did). A file with a star import is skipped:
     what it binds cannot be known statically.
     """
-    tree = ast.parse(open(path, encoding="utf-8").read())
+    with open(path, encoding="utf-8") as source:
+        tree = ast.parse(source.read())
     if any(isinstance(n, ast.ImportFrom) and any(a.name == "*" for a in n.names) for n in ast.walk(tree)):
         return []
     bound = set(dir(builtins)) | {"__file__", "__name__", "__doc__", "__package__"}
@@ -2432,7 +2453,10 @@ class MovedPhaseModules(testkit.GuardedTestCase):
 
     def test_the_driver_and_its_phase_modules_have_no_undefined_name(self):
         for name in ("cloud_verify.py", os.path.join("cloud", "setup.py"), os.path.join("cloud", "remote.py"),
-                     os.path.join("cloud", "session.py")):
+                     os.path.join("cloud", "session.py"), os.path.join("cloud", "config.py"),
+                     os.path.join("cloud", "preflight.py"), os.path.join("cloud", "receipt.py"),
+                     os.path.join("cloud", "transport.py"), os.path.join("cloud", "staging.py"),
+                     os.path.join("cloud", "ledger.py"), os.path.join("cloud", "admission.py")):
             with self.subTest(module=name):
                 self.assertEqual(undefined_names(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), name)), [])
 
@@ -2787,8 +2811,11 @@ class AllowlistProviders(testkit.GuardedTestCase):
         note = cloud_aliyun.AliyunProvider().allow_ssh(m, [NEW_IP])
         self.assertIn("sg-1", note)
         self.assertEqual([c[1] for c in cli.calls], ["DescribeVpcs", "DescribeSecurityGroups", "DescribeSecurityGroupAttribute",
+                                                     "DescribeSecurityGroupAttribute",
                                                      "AuthorizeSecurityGroup", "AuthorizeSecurityGroup", "AuthorizeSecurityGroup"])
-        for call in cli.calls[3:]:
+        self.assertEqual([c[2][c[2].index("--Direction") + 1] for c in cli.calls if c[1] == "DescribeSecurityGroupAttribute"],
+                         ["ingress", "egress"])
+        for call in cli.calls[4:]:
             self.assertEqual(call[2][call[2].index("--SourceCidrIp") + 1], f"{NEW_IP}/32")
             self.assertNotIn("Revoke", call[1])
 
@@ -2874,6 +2901,63 @@ class AllowlistProviders(testkit.GuardedTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
         return aws
+
+
+class AliyunCapacity(testkit.GuardedTestCase):
+    """The 200-rule Aliyun limit counts ingress and egress together; only
+    ingress rules enter the planner, and capacity refusal happens before any
+    authorization write."""
+
+    class CLI:
+        def __init__(self, ingress, egress):
+            self.ingress, self.egress, self.calls = ingress, egress, []
+
+        def __call__(self, product, api, region=None, *args):
+            self.calls.append((api, list(args)))
+            if api == "DescribeSecurityGroupAttribute":
+                direction = args[list(args).index("--Direction") + 1]
+                count = self.ingress if direction == "ingress" else self.egress
+                return {"Permissions": {"Permission": [
+                    {"IpProtocol": "tcp", "PortRange": "22/22",
+                     "SourceCidrIp": f"10.0.{i // 256}.{i % 256}/32",
+                     "Description": "cloud_verify:other", "SecurityGroupRuleId": f"sgr-{i}"}
+                    for i in range(count)]}}
+            if api == "AuthorizeSecurityGroup":
+                return {}
+            raise AssertionError(f"unexpected Aliyun API {api}")
+
+    def provider(self):
+        p = cloud_aliyun.AliyunProvider()
+        p.owner = "owner-a"
+        p.find_vpc = lambda region: "vpc-1"
+        p.find_security_group = lambda region, vpc: "sg-1"
+        return p
+
+    def run_case(self, ingress, egress, action):
+        cli = self.CLI(ingress, egress)
+        p = self.provider()
+        with mock.patch.object(cloud_aliyun, "aliyun", cli), \
+             mock.patch.object(cloud_aliyun, "log"), mock.patch.object(cloud_aliyun, "warning"), \
+             contextlib.redirect_stdout(io.StringIO()):
+            if ingress == 197:
+                with self.assertRaises(cloud_common.InfraError) as raised:
+                    action(p)
+                self.assertIn("limit 200", str(raised.exception))
+            else:
+                action(p)
+        writes = [c for c in cli.calls if c[0] == "AuthorizeSecurityGroup"]
+        self.assertEqual(len(writes), 0 if ingress == 197 else 3)
+        directions = [c[1][c[1].index("--Direction") + 1] for c in cli.calls
+                      if c[0] == "DescribeSecurityGroupAttribute"]
+        self.assertEqual(directions, ["ingress", "egress"])
+
+    def test_launch_and_recovery_count_outbound_rules_and_refuse_before_writing(self):
+        actions = (("launch", lambda p: p.ensure_security_group("cn-hangzhou", "vpc-1", [NEW_IP])),
+                   ("recovery", lambda p: p.allow_ssh(mock.Mock(region="cn-hangzhou", id="i-1"), [NEW_IP])))
+        for name, action in actions:
+            for ingress, egress in ((197, 1), (196, 1)):
+                with self.subTest(path=name, ingress=ingress, egress=egress):
+                    self.run_case(ingress, egress, action)
 
 
 class SharedSecurityGroup(testkit.GuardedTestCase):

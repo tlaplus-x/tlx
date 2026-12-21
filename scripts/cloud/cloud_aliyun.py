@@ -9,7 +9,7 @@ cn-shanghai, cn-beijing; cn-hongkong, ap-northeast-1, ap-southeast-1 with
 
 Safety rules:
   - Only the aliyun CLI profile and RAM user of the local cloud config
-    (cloud.cloud_common.cloud_identity, docs/cloud-verification.md; the identity is
+    (cloud.config.cloud_identity, docs/cloud-verification.md; the identity is
     checked before anything else). Never the `default` profile.
   - The aliyun CLI and ssh run without proxy variables (a stable source
     address; mainland regions are reached directly).
@@ -25,16 +25,17 @@ Safety rules:
     address" is the one at launch time, and it can move under a running run:
     `allow_ssh` then adds the current one to that same group - add only, never
     opened to 0.0.0.0/0, no other owner's group touched (cloud/allowlist.py).
-    The group is shared by every owner on this machine, so the reconcile a
-    launch runs is per owner as well (cloud/sgpolicy.py): it revokes only the
-    rules this owner's own launches wrote, never another owner's and never a
-    rule that names no owner.
+    The group is shared by every owner on this machine, so the launch reconcile
+    is add-only too (cloud/sgpolicy.py): ownership tags record provenance, not
+    exclusive use, and any running lane may borrow an existing rule regardless
+    of its owner tag. No launch or transport repair revokes a rule; only an
+    explicit coordinator prune on an idle account may remove attributed rules.
 """
 import base64, datetime, json, os, re, time, uuid
 
-from cloud.cloud_common import AccountError, CloudStop, current_owner, stop_code, warning, InfraError, KEY_FILE, Offer, SkipOffer, auto_release_time, deadman_user_data, cloud_identity, direct_public_ip, latest_prices, log
-
-from cloud.transport import capture_json, cli_env as transport_env
+from cloud.config import AccountError, CloudStop, current_owner, stop_code, warning, InfraError, KEY_FILE, Offer, SkipOffer, auto_release_time, deadman_user_data, cloud_identity, latest_prices, log
+from cloud.transport import capture_json, cli_env as transport_env, direct_public_ip
+from cloud.staging import ubuntu_packages_script, ubuntu_java_script
 from cloud import sgpolicy
 
 MAINLAND = ["cn-hangzhou", "cn-shanghai", "cn-beijing"]
@@ -249,6 +250,40 @@ class AliyunProvider:
                                 cidr=p.get("SourceCidrIp", ""), description=p.get("Description", ""),
                                 action=p.get("Policy", "ACCEPT"), ref=p.get("SecurityGroupRuleId"))
 
+    def permissions(self, region, sg, direction):
+        """The permissions of one security group in `direction` (ingress/egress)."""
+        return items(aliyun("ecs", "DescribeSecurityGroupAttribute", region, "--SecurityGroupId", sg,
+                            "--Direction", direction), "Permissions", "Permission")
+
+    def ingress_and_total(self, region, sg):
+        """(ingress permissions, total ingress+egress rule count).
+
+        The provider's 200-rule limit is combined across both directions."""
+        ingress = self.permissions(region, sg, "ingress")
+        egress = self.permissions(region, sg, "egress")
+        return ingress, len(ingress) + len(egress)
+
+    def ssh_group_ingress(self, region, sg, ips, *, recovery=False):
+        """Apply the shared add-only ssh ingress policy to an existing group.
+
+        Owns the combined ingress+egress count, the 200-rule limit and the
+        authorize callback; only ingress rules enter the planner."""
+        perms, total = self.ingress_and_total(region, sg)
+
+        def add(missing, rule_owner):
+            for port, cidr in missing:
+                aliyun("ecs", "AuthorizeSecurityGroup", region, "--SecurityGroupId", sg, "--IpProtocol", "tcp",
+                       "--PortRange", port, "--SourceCidrIp", cidr, "--Description", sgpolicy.describe(rule_owner))
+
+        want = sgpolicy.ssh_rules(SSH_PORTS, ips, fmt=lambda p: f"{p}/{p}")
+        rules = [self.ingress(p) for p in perms]
+        owner = sgpolicy.owner_now(self.owner)
+        if recovery:
+            return sgpolicy.allow_ssh_ingress(rules, want, owner, limit=200, count=total, add=add,
+                                              log=log, warning=warning)
+        return sgpolicy.reconcile_ssh_ingress(rules, want, owner, limit=200, count=total, combined=True,
+                                              add=add, log=log, warning=warning)
+
     def ensure_security_group(self, region, vpc, ips):
         """The security group allowing tcp 22/443/2222 from `ips` only; returns its id.
 
@@ -261,21 +296,9 @@ class AliyunProvider:
             sg = aliyun("ecs", "CreateSecurityGroup", region, "--VpcId", vpc, "--SecurityGroupName", SG_NAME,
                         "--Description", "tlx cloud_verify: ssh from the operator", *TAG_ARGS)["SecurityGroupId"]
             log(f"created security group {SG_NAME} ({sg})")
-        perms = items(aliyun("ecs", "DescribeSecurityGroupAttribute", region, "--SecurityGroupId", sg, "--Direction", "ingress"),
-                      "Permissions", "Permission")
-        owner = sgpolicy.owner_now(self.owner)
-        change = sgpolicy.plan([self.ingress(p) for p in perms],
-                               sgpolicy.ssh_rules(SSH_PORTS, ips, fmt=lambda p: f"{p}/{p}"), owner)
-        log(sgpolicy.capacity_note(len(perms), 200, adding=len(change.missing), combined=True))
-        for port, cidr in change.missing:
-            aliyun("ecs", "AuthorizeSecurityGroup", region, "--SecurityGroupId", sg, "--IpProtocol", "tcp",
-                   "--PortRange", port, "--SourceCidrIp", cidr, "--Description", sgpolicy.describe(owner))
+        change = self.ssh_group_ingress(region, sg, ips)
         if change.missing:
             log(f"allowed tcp {', '.join(map(str, SSH_PORTS))} from {', '.join(ips)}")
-        if note := sgpolicy.kept_note(change):
-            log(note)
-        if note := sgpolicy.world_note(change):
-            warning(note)
         return sg
 
     def prune_ssh_rules(self, regions):
@@ -304,15 +327,8 @@ class AliyunProvider:
         sg = self.find_security_group(m.region, vpc) if vpc else None
         if not sg:
             raise InfraError(f"security group {SG_NAME} does not exist in {m.region}; create it before ssh can work")
-        perms = items(aliyun("ecs", "DescribeSecurityGroupAttribute", m.region, "--SecurityGroupId", sg,
-                             "--Direction", "ingress"), "Permissions", "Permission")
-        have = {(p.get("PortRange"), p.get("SourceCidrIp")) for p in perms if p.get("IpProtocol", "").upper() == "TCP"}
-        want = sgpolicy.ssh_rules(SSH_PORTS, ips, fmt=lambda p: f"{p}/{p}")
-        missing = sorted(want - have)
-        for port, cidr in missing:
-            aliyun("ecs", "AuthorizeSecurityGroup", m.region, "--SecurityGroupId", sg, "--IpProtocol", "tcp",
-                   "--PortRange", port, "--SourceCidrIp", cidr, "--Description",
-                   sgpolicy.describe(sgpolicy.owner_now(self.owner)))
+        change = self.ssh_group_ingress(m.region, sg, ips, recovery=True)
+        missing = change.missing
         return (f"security group {sg}: ssh allowed from {', '.join(ips)} "
                 + (f"({len(missing)} new rule(s))" if missing else "(rules already present)"))
 
@@ -495,14 +511,9 @@ class AliyunProvider:
         return out
 
     def packages_script(self):
-        # Ubuntu images use Aliyun's apt mirrors. cloud-init may still be
-        # running apt at first login: wait for it.
-        return ("set -e\nexport DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1\n"
-                "cloud-init status --wait >/dev/null 2>&1 || true\n"
-                "apt-get -o DPkg::Lock::Timeout=600 update -qq >/dev/null\n"
-                "apt-get -o DPkg::Lock::Timeout=600 install -y -qq git gcc clang make rsync python3 curl xz-utils >/dev/null\n")
+        # Ubuntu images use Aliyun's apt mirrors.
+        return ubuntu_packages_script(sudo=False)
 
     def java_script(self):
         # TLC for the bench mode: the headless JRE 21 from the same mirror.
-        return ("apt-get -o DPkg::Lock::Timeout=600 install -y -qq --no-install-recommends openjdk-21-jre-headless >/dev/null\n"
-                "java -version 2>&1 | head -1\n")
+        return ubuntu_java_script(sudo=False)

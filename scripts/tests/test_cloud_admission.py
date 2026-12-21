@@ -13,6 +13,8 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from cloud import cloud_common
+from cloud import cloud_common
+from cloud import ledger as cloud_ledger, admission as cloud_admission, config as cloud_config
 from cloud import cloud_tencent
 from cloud import remote as cloud_remote
 import cloud_verify as cv
@@ -128,6 +130,9 @@ class LedgerCase(testkit.GuardedTestCase):
         owner_git = mock.patch.object(cv, "git", side_effect=fixture_git)
         owner_git.start()
         self.addCleanup(owner_git.stop)
+        ledger_git = mock.patch.object(cloud_ledger, "git", side_effect=fixture_git)
+        ledger_git.start()
+        self.addCleanup(ledger_git.stop)
         quiet = mock.patch.object(cv, "log")
         quiet.start()
         self.addCleanup(quiet.stop)
@@ -459,6 +464,7 @@ class Share(LedgerCase):
              mock.patch.object(cv, "make_provider", return_value=provider), \
              mock.patch.object(cv, "local_toolchain", return_value="1.0.0"), \
              mock.patch.object(cv, "log", side_effect=lines.append), \
+             mock.patch.object(cloud_admission, "log", side_effect=lines.append), \
              mock.patch("cloud.setup.log", side_effect=lines.append):
             rc = cv.run_checked(self.args("--quick", "--slots", "4", "--dry-run"), cv.Cancel(os.path.join(self.dir, "c")))
         self.assertEqual(rc, 0)
@@ -1222,7 +1228,8 @@ class BareHubCoordinator(testkit.GuardedTestCase):
         stack = contextlib.ExitStack()
         stack.enter_context(mock.patch.object(cv, "ROOT", workdir))
         stack.enter_context(mock.patch.object(cv, "git", side_effect=fake_git))
-        stack.enter_context(mock.patch.object(cloud_common, "git", side_effect=fake_git))
+        stack.enter_context(mock.patch.object(cloud_ledger, "git", side_effect=fake_git))
+        stack.enter_context(mock.patch.object(cloud_config, "git", side_effect=fake_git))
         stack.enter_context(mock.patch.object(cv, "log"))
         stack.enter_context(mock.patch.object(cv, "warning"))
         return stack

@@ -9,6 +9,8 @@ from pathlib import Path
 from unittest import mock
 
 from cloud import cloud_common as common
+from cloud import cloud_common as common
+from cloud import ledger as cloud_ledger, staging as cloud_staging
 import cloud_verify as cloud
 import testkit
 
@@ -25,9 +27,13 @@ class GrantOwner(testkit.GuardedTestCase):
         subprocess.run(['git', '-C', str(self.root), 'branch', 'feature/baseline'], check=True)
         self.ledger = cloud.LaunchLedger(str(self.root / 'ledger.json'))
         # Keep all git lookups in the isolated repository, including CLI run().
-        self.patch = mock.patch.object(cloud, 'git', side_effect=lambda *args: subprocess.run(['git', *args], cwd=self.root, check=True, capture_output=True, text=True).stdout.strip())
+        fixture_git = lambda *args: subprocess.run(['git', *args], cwd=self.root, check=True, capture_output=True, text=True).stdout.strip()
+        self.patch = mock.patch.object(cloud, 'git', side_effect=fixture_git)
         self.patch.start()
         self.addCleanup(self.patch.stop)
+        self.ledger_git = mock.patch.object(cloud_ledger, 'git', side_effect=fixture_git)
+        self.ledger_git.start()
+        self.addCleanup(self.ledger_git.stop)
 
     def test_worker_short_name_is_refused_with_the_correct_branch(self):
         with self.assertRaises(common.CloudStop) as raised:
@@ -84,8 +90,8 @@ class Reconnect(unittest.TestCase):
                 yield 'logs: target/verify/fixture\n'
             return mock.Mock(stdout=lines())
 
-        with mock.patch.object(common.subprocess, 'Popen', side_effect=stream), \
-             mock.patch.object(common, 'warning'), mock.patch.object(common, 'log'), \
+        with mock.patch.object(cloud_staging.subprocess, 'Popen', side_effect=stream), \
+             mock.patch.object(cloud_staging, 'warning'), mock.patch.object(cloud_staging, 'log'), \
              contextlib.redirect_stdout(io.StringIO()):
             result = common.run_remote_verify(machine, ['true'], now=clock, sleep=clock.sleep)
         return result, clock

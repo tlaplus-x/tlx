@@ -21,7 +21,7 @@ import shlex
 import time
 from typing import Any, Callable
 
-from cloud.cloud_common import ROOT, log, warning
+from cloud.config import ROOT, log, warning
 
 
 def env_proxy():
