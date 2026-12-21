@@ -6,7 +6,7 @@ from benchmarking import tlcbase as tlcbase_lib
 from benchmarking.baselines import (cached_tlc, content_digest, find_baseline, historical_match,
                                     raw_baseline, seed_baselines)
 from benchmarking.legacy import adopt_legacy, ingest, legacy_rows, measurement_rows, migrate
-from benchmarking.records import (dump, load_records, normalize, receipt_revisions,
+from benchmarking.records import (dump, load_records, load_store, normalize, receipt_revisions,
                                   store_lock, validate, write_records)
 import copy
 import contextlib
@@ -60,6 +60,29 @@ class RecordsTest(unittest.TestCase):
                 self.assertEqual(record['metrics']['cpu_s'], 1)
                 self.assertIn('diagnostic', record['category'])
                 self.assertFalse(br.eligible(record))
+
+    def test_load_store_unreadable_files_are_scoped_per_call(self):
+        corrupt_root = self.root / 'corrupt-root'
+        clean_root = self.root / 'clean-root'
+        for root in (corrupt_root, clean_root):
+            (root / 'bench' / 'records').mkdir(parents=True)
+            (root / 'bench' / 'tlc-baselines').mkdir(parents=True)
+        # A legacy store file whose measurement lacks current schema fields is
+        # counted as unreadable by the tolerant migration reader.
+        (corrupt_root / 'bench' / 'records' / 'legacy-old.json').write_text(
+            json.dumps({'key': {}, 'measurement': {'model': 'Old'}}))
+        self.assertEqual(load_store(corrupt_root), [])
+        self.assertEqual(store.UNREADABLE, ['legacy-old.json'])
+
+        good = self.record()
+        write_records([good], clean_root)
+        self.assertEqual(load_store(clean_root), [good])
+        self.assertEqual(store.UNREADABLE, [])
+        self.assertEqual(load_records(clean_root), [good])
+        # The clean root's report check sees no stale errors from the prior root.
+        (clean_root / 'bench' / 'suite.json').write_text(json.dumps({'version': 1, 'models': []}))
+        br.generate(clean_root)
+        self.assertEqual(br.check(clean_root, sources=False), [])
 
     def test_schema_version_and_required_metrics(self):
         r = self.record()

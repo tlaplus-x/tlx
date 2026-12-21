@@ -214,15 +214,8 @@ def _log_bounds(cohort_stats):
     return axis_lo, axis_hi, ticks
 
 
-def render_svg(groups, *, cold_groups=None):
-    """Render a deterministic scholarly-paper-style SVG chart from summary groups.
-
-    `groups` maps `(category, instance, mode, workers)` to a sequence of dicts:
-    `{'model': str, 'wall_ratio': float, 'rss_ratio': float | None, 'reduced': bool}`.
-    Optional `cold_groups` uses the same key/value shape for cold-cache `default`
-    runs; when `None` or empty, output is byte-for-byte identical to warm-only.
-    Returns `None` when no matched instance data exists.
-    """
+def _chart_layout(groups, cold_groups):
+    """Resolve cohorts, geometry and scales from the summary groups."""
     instance = _select_instance(groups)
     if instance is None:
         return None
@@ -274,13 +267,6 @@ def render_svg(groups, *, cold_groups=None):
     plot_l_y0, plot_l_y1 = 126.0, 368.0
     val_col_x = 488.0 if has_cold else 474.0
 
-    def x_log(val):
-        clamped = min(max(val, axis_lo), axis_hi)
-        frac = (math.log10(clamped) - log_lo) / (log_hi - log_lo)
-        return plot_l_x0 + frac * (plot_l_x1 - plot_l_x0)
-
-    x_parity = x_log(1.0)
-
     # Subfigure (b) geometry: open left/bottom spines, stacked histogram.
     plot_r_x0, plot_r_x1 = 550.0, 932.0
     plot_r_y0, plot_r_y1 = 142.0, 368.0
@@ -300,10 +286,68 @@ def render_svg(groups, *, cold_groups=None):
         buckets.append((label, len(in_bucket) - red, red, len(in_bucket)))
     max_bucket = max((total for _, _, _, total in buckets), default=1)
     y_max, y_step = _nice_count_scale(max_bucket)
+    row_step = (plot_l_y1 - plot_l_y0) / len(cohort_stats)
+    slot_w = (plot_r_x1 - plot_r_x0) / len(buckets)
 
-    def y_count(count):
-        return plot_r_y1 - (count / y_max) * (plot_r_y1 - plot_r_y0)
+    layout = {
+        'instance': instance,
+        'dist_title': dist_title,
+        'dist_entries': dist_entries,
+        'cohort_stats': cohort_stats,
+        'has_cold': has_cold,
+        'axis_lo': axis_lo,
+        'axis_hi': axis_hi,
+        'x_ticks': x_ticks,
+        'minor_ticks': minor_ticks,
+        'log_lo': log_lo,
+        'log_hi': log_hi,
+        'has_reduction_skew': has_reduction_skew,
+        'width': width,
+        'height': height,
+        'plot_l_x0': plot_l_x0,
+        'plot_l_x1': plot_l_x1,
+        'plot_l_y0': plot_l_y0,
+        'plot_l_y1': plot_l_y1,
+        'val_col_x': val_col_x,
+        'plot_r_x0': plot_r_x0,
+        'plot_r_x1': plot_r_x1,
+        'plot_r_y0': plot_r_y0,
+        'plot_r_y1': plot_r_y1,
+        'dist_walls': dist_walls,
+        'dist_med_wall': dist_med_wall,
+        'dist_med_rss': dist_med_rss,
+        'faster_count': faster_count,
+        'reduced_total': reduced_total,
+        'unreduced_total': unreduced_total,
+        'buckets': buckets,
+        'y_max': y_max,
+        'y_step': y_step,
+        'row_step': row_step,
+        'bar_h': min(12.5, max(8.5, row_step * 0.26)),
+        'bar_gap': 4.0,
+        'slot_w': slot_w,
+        'hist_bar_w': min(34.0, slot_w * 0.62),
+        'div_x': plot_r_x0 + slot_w,
+        'x_parity': None,
+    }
+    layout['x_parity'] = _x_log(1.0, layout)
+    return layout
 
+
+def _x_log(val, layout):
+    clamped = min(max(val, layout['axis_lo']), layout['axis_hi'])
+    frac = (math.log10(clamped) - layout['log_lo']) / (layout['log_hi'] - layout['log_lo'])
+    return layout['plot_l_x0'] + frac * (layout['plot_l_x1'] - layout['plot_l_x0'])
+
+
+def _y_count(count, layout):
+    return layout['plot_r_y1'] - (count / layout['y_max']) * (layout['plot_r_y1'] - layout['plot_r_y0'])
+
+
+def _render_defs_and_header(layout):
+    """The SVG root, shared defs/styles, figure header and subfigure legends."""
+    width, height = layout['width'], layout['height']
+    instance = layout['instance']
     lines = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" role="img" '
@@ -358,16 +402,22 @@ def render_svg(groups, *, cold_groups=None):
         f'  <circle cx="263" cy="92.5" r="2.3" fill="{COLOR_BG}" stroke="{COLOR_INK}" stroke-width="1.2"/>',
         '  <text x="280" y="96" class="legend">Median &amp; IQR (<tspan class="italic">p</tspan>25–<tspan class="italic">p</tspan>75)</text>',
     ]
-    if has_cold:
+    if layout['has_cold']:
         lines.extend([
             f'  <polygon points="29.5,103.8 33.7,108.0 29.5,112.2 25.3,108.0" fill="{COLOR_BG}" '
             f'stroke="{COLOR_WALL}" stroke-width="1.4"/>',
             '  <text x="40" y="111.5" class="legend">Cold-cache median</text>',
         ])
+    return lines
 
-    # Subfigure (a) vertical gridlines, major ticks, minor ticks, and open spines.
-    for tick in x_ticks:
-        tx = x_log(tick)
+
+def _render_cohort_axis(layout):
+    """Subfigure (a) gridlines, ticks and open left/bottom spines."""
+    lines = []
+    plot_l_x0, plot_l_x1 = layout['plot_l_x0'], layout['plot_l_x1']
+    plot_l_y0, plot_l_y1 = layout['plot_l_y0'], layout['plot_l_y1']
+    for tick in layout['x_ticks']:
+        tx = _x_log(tick, layout)
         is_left_spine = abs(tx - plot_l_x0) < 0.5
         is_parity = abs(tick - 1.0) < 1e-9
         if not is_left_spine:
@@ -385,8 +435,8 @@ def render_svg(groups, *, cold_groups=None):
         lines.append(
             f'  <text x="{tx:.1f}" y="{plot_l_y1 + 16.5:.1f}" text-anchor="middle" class="tick">{_fmt_tick(tick)}</text>'
         )
-    for mt in minor_ticks:
-        mx = x_log(mt)
+    for mt in layout['minor_ticks']:
+        mx = _x_log(mt, layout)
         lines.append(
             f'  <line x1="{mx:.1f}" y1="{plot_l_y1:.1f}" x2="{mx:.1f}" y2="{plot_l_y1 + 2.5:.1f}" '
             f'stroke="{COLOR_INK}" stroke-width="0.65"/>'
@@ -399,18 +449,22 @@ def render_svg(groups, *, cold_groups=None):
         f'stroke="{COLOR_INK}" stroke-width="1"/>',
         f'  <text x="{(plot_l_x0 + plot_l_x1) / 2:.1f}" y="{plot_l_y1 + 34:.1f}" '
         'text-anchor="middle" class="axis-title">TLC / tlx ratio (log scale; 1× = parity)</text>',
-        f'  <text x="{val_col_x:.1f}" y="{plot_l_y0 - 6:.1f}" text-anchor="end" class="cohort-meta">Median</text>',
+        f'  <text x="{layout["val_col_x"]:.1f}" y="{plot_l_y0 - 6:.1f}" text-anchor="end" class="cohort-meta">Median</text>',
     ])
+    return lines
 
-    # Subfigure (a) cohort rows.
-    n_cohorts = len(cohort_stats)
-    row_step = (plot_l_y1 - plot_l_y0) / n_cohorts
-    bar_h = min(12.5, max(8.5, row_step * 0.26))
-    bar_gap = 4.0
 
-    for idx, stat in enumerate(cohort_stats):
-        row_top = plot_l_y0 + idx * row_step
-        row_mid = row_top + row_step / 2.0
+def _render_cohort_panel(layout):
+    """Subfigure (a) cohort labels, median bars, IQR whiskers and values."""
+    lines = []
+    plot_l_x0, plot_l_x1 = layout['plot_l_x0'], layout['plot_l_x1']
+    plot_l_y0, plot_l_y1 = layout['plot_l_y0'], layout['plot_l_y1']
+    val_col_x = layout['val_col_x']
+    bar_h, bar_gap = layout['bar_h'], layout['bar_gap']
+    x_parity = layout['x_parity']
+    for idx, stat in enumerate(layout['cohort_stats']):
+        row_top = plot_l_y0 + idx * layout['row_step']
+        row_mid = row_top + layout['row_step'] / 2.0
         if idx > 0:
             lines.append(
                 f'  <line x1="{plot_l_x0:.1f}" y1="{row_top:.1f}" x2="{plot_l_x1:.1f}" y2="{row_top:.1f}" '
@@ -444,7 +498,7 @@ def render_svg(groups, *, cold_groups=None):
                 )
                 continue
             q1, med, q3 = triple
-            x_med = x_log(med)
+            x_med = _x_log(med, layout)
             bx = min(x_parity, x_med)
             bw = max(2.0, abs(x_med - x_parity))
             lines.append(
@@ -452,8 +506,8 @@ def render_svg(groups, *, cold_groups=None):
                 f'fill="{fill}" stroke="{COLOR_INK}" stroke-width="0.65"/>'
             )
             if q3 > q1:
-                x_q1 = x_log(q1)
-                x_q3 = x_log(q3)
+                x_q1 = _x_log(q1, layout)
+                x_q3 = _x_log(q3, layout)
                 lines.append(
                     f'  <line x1="{x_q1:.1f}" y1="{cy:.1f}" x2="{x_q3:.1f}" y2="{cy:.1f}" '
                     f'stroke="{COLOR_INK}" stroke-width="1.2"/>'
@@ -472,7 +526,7 @@ def render_svg(groups, *, cold_groups=None):
             )
             cold_med = stat['cold_wall'] if val_cls == 'val-wall' else None
             if cold_med is not None:
-                x_cold = x_log(cold_med)
+                x_cold = _x_log(cold_med, layout)
                 d = 4.2
                 pts = (f'{x_cold:.1f},{cy - d:.1f} {x_cold + d:.1f},{cy:.1f} '
                        f'{x_cold:.1f},{cy + d:.1f} {x_cold - d:.1f},{cy:.1f}')
@@ -487,27 +541,35 @@ def render_svg(groups, *, cold_groups=None):
                 lines.append(
                     f'  <text x="{val_col_x:.1f}" y="{cy + 3.5:.1f}" text-anchor="end" class="{val_cls}">{_fmt_ratio(med)}</text>'
                 )
+    return lines
 
-    # Subfigure (b) header, legend, and summary statistics.
+
+def _render_distribution_header_and_axis(layout):
+    """Subfigure (b) header, legend, summary line, gridlines and parity divider."""
+    lines = []
+    dist_walls = layout['dist_walls']
+    faster_count = layout['faster_count']
     faster_pct = (100.0 * faster_count / len(dist_walls)) if dist_walls else 0.0
-    rss_summary = f' · {_fmt_ratio(dist_med_rss)} RSS' if dist_med_rss is not None else ''
+    rss_summary = f' · {_fmt_ratio(layout["dist_med_rss"])} RSS' if layout['dist_med_rss'] is not None else ''
     summary_text = (
-        f'Median {_fmt_ratio(dist_med_wall)} wall{rss_summary} · '
+        f'Median {_fmt_ratio(layout["dist_med_wall"])} wall{rss_summary} · '
         f'{faster_count}/{len(dist_walls)} ({faster_pct:.1f}%) faster than TLC'
     )
     lines.extend([
-        f'  <text x="504" y="76" class="subfig">(b) {_esc(dist_title)} Speedup Distribution '
-        f'(<tspan class="italic">n</tspan> = {len(dist_entries)})</text>',
+        f'  <text x="504" y="76" class="subfig">(b) {_esc(layout["dist_title"])} Speedup Distribution '
+        f'(<tspan class="italic">n</tspan> = {len(layout["dist_entries"])})</text>',
         f'  <rect x="504" y="88" width="11" height="9" fill="{COLOR_WALL}" stroke="{COLOR_INK}" stroke-width="0.65"/>',
-        f'  <text x="520" y="96" class="legend">Full state space ({unreduced_total})</text>',
+        f'  <text x="520" y="96" class="legend">Full state space ({layout["unreduced_total"]})</text>',
         f'  <rect x="660" y="88" width="11" height="9" fill="url(#pat-opt)" stroke="{COLOR_INK}" stroke-width="0.65"/>',
-        f'  <text x="676" y="96" class="legend">State-space reduction ({reduced_total})</text>',
+        f'  <text x="676" y="96" class="legend">State-space reduction ({layout["reduced_total"]})</text>',
         f'  <text x="504" y="116" class="summary-line">{_esc(summary_text)}</text>',
     ])
 
     # Subfigure (b) horizontal gridlines & outward Y ticks.
-    for tick in range(0, y_max + 1, y_step):
-        ty = y_count(tick)
+    plot_r_x0, plot_r_x1 = layout['plot_r_x0'], layout['plot_r_x1']
+    plot_r_y0, plot_r_y1 = layout['plot_r_y0'], layout['plot_r_y1']
+    for tick in range(0, layout['y_max'] + 1, layout['y_step']):
+        ty = _y_count(tick, layout)
         if tick > 0:
             lines.append(
                 f'  <line x1="{plot_r_x0:.1f}" y1="{ty:.1f}" x2="{plot_r_x1:.1f}" y2="{ty:.1f}" '
@@ -521,40 +583,43 @@ def render_svg(groups, *, cold_groups=None):
             f'  <text x="{plot_r_x0 - 8.0:.1f}" y="{ty + 3.5:.1f}" text-anchor="end" class="tick">{tick}</text>'
         )
 
-    # Subfigure (b) stacked bars.
-    slot_w = (plot_r_x1 - plot_r_x0) / len(buckets)
-    hist_bar_w = min(34.0, slot_w * 0.62)
-
     # Parity divider between <1x (bucket 0) and 1-2x (bucket 1).
-    div_x = plot_r_x0 + slot_w
+    div_x = layout['div_x']
     lines.extend([
         f'  <line x1="{div_x:.1f}" y1="{plot_r_y0:.1f}" x2="{div_x:.1f}" y2="{plot_r_y1:.1f}" '
         f'stroke="{COLOR_PARITY}" stroke-width="0.95" stroke-dasharray="3 2.5"/>',
         f'  <text x="{div_x - 5:.1f}" y="{plot_r_y0 + 11:.1f}" text-anchor="end" class="tick italic">slower</text>',
         f'  <text x="{div_x + 5:.1f}" y="{plot_r_y0 + 11:.1f}" text-anchor="start" class="tick italic">faster →</text>',
     ])
+    return lines
 
-    for idx, (label, unred, red, total) in enumerate(buckets):
-        cx = plot_r_x0 + (idx + 0.5) * slot_w
-        bx = cx - hist_bar_w / 2.0
+
+def _render_distribution_bars(layout):
+    """Subfigure (b) stacked histogram bars, counts and bucket labels."""
+    lines = []
+    plot_r_x0 = layout['plot_r_x0']
+    plot_r_y1 = layout['plot_r_y1']
+    for idx, (label, unred, red, total) in enumerate(layout['buckets']):
+        cx = plot_r_x0 + (idx + 0.5) * layout['slot_w']
+        bx = cx - layout['hist_bar_w'] / 2.0
         if unred > 0:
-            y_unred = y_count(unred)
+            y_unred = _y_count(unred, layout)
             h_unred = plot_r_y1 - y_unred
             lines.append(
-                f'  <rect x="{bx:.1f}" y="{y_unred:.1f}" width="{hist_bar_w:.1f}" height="{h_unred:.1f}" '
+                f'  <rect x="{bx:.1f}" y="{y_unred:.1f}" width="{layout["hist_bar_w"]:.1f}" height="{h_unred:.1f}" '
                 f'fill="{COLOR_WALL}" stroke="{COLOR_INK}" stroke-width="0.65"/>'
             )
         if red > 0:
-            y_top = y_count(total)
-            y_mid = y_count(unred)
+            y_top = _y_count(total, layout)
+            y_mid = _y_count(unred, layout)
             h_red = y_mid - y_top
             lines.append(
-                f'  <rect x="{bx:.1f}" y="{y_top:.1f}" width="{hist_bar_w:.1f}" height="{h_red:.1f}" '
+                f'  <rect x="{bx:.1f}" y="{y_top:.1f}" width="{layout["hist_bar_w"]:.1f}" height="{h_red:.1f}" '
                 f'fill="url(#pat-opt)" stroke="{COLOR_INK}" stroke-width="0.65"/>'
             )
         if total > 0:
             lines.append(
-                f'  <text x="{cx:.1f}" y="{y_count(total) - 5:.1f}" text-anchor="middle" class="bar-count">{total}</text>'
+                f'  <text x="{cx:.1f}" y="{_y_count(total, layout) - 5:.1f}" text-anchor="middle" class="bar-count">{total}</text>'
             )
         lines.append(
             f'  <line x1="{cx:.1f}" y1="{plot_r_y1:.1f}" x2="{cx:.1f}" y2="{plot_r_y1 + 4.0:.1f}" '
@@ -563,10 +628,16 @@ def render_svg(groups, *, cold_groups=None):
         lines.append(
             f'  <text x="{cx:.1f}" y="{plot_r_y1 + 16.5:.1f}" text-anchor="middle" class="tick">{_esc(label)}</text>'
         )
+    return lines
 
-    # Open left & bottom spines and axis titles for Subfigure (b).
+
+def _render_footer(layout):
+    """Subfigure (b) spines and axis titles, caption and generation footer."""
+    plot_r_x0, plot_r_x1 = layout['plot_r_x0'], layout['plot_r_x1']
+    plot_r_y0, plot_r_y1 = layout['plot_r_y0'], layout['plot_r_y1']
     y_mid_r = (plot_r_y0 + plot_r_y1) / 2.0
-    lines.extend([
+    width = layout['width']
+    lines = [
         f'  <line x1="{plot_r_x0:.1f}" y1="{plot_r_y0:.1f}" x2="{plot_r_x0:.1f}" y2="{plot_r_y1:.1f}" '
         f'stroke="{COLOR_INK}" stroke-width="1"/>',
         f'  <line x1="{plot_r_x0:.1f}" y1="{plot_r_y1:.1f}" x2="{plot_r_x1:.1f}" y2="{plot_r_y1:.1f}" '
@@ -580,7 +651,8 @@ def render_svg(groups, *, cold_groups=None):
         '  <text x="24" y="438" class="caption"><tspan class="caption-lead">Note.</tspan> '
         'Each suite pairs 1w and 16w over identical matched models; “state-reduced” marks runs with '
         'automatic state-space reduction (e.g., symmetry).</text>',
-    ])
+    ]
+    has_reduction_skew = layout['has_reduction_skew']
     if has_reduction_skew:
         lines.append(
             '  <text x="24" y="454" class="caption">Differences in 1w vs. 16w state-reduced counts '
@@ -595,4 +667,26 @@ def render_svg(groups, *, cold_groups=None):
         '</svg>',
         '',
     ])
+    return lines
+
+
+def render_svg(groups, *, cold_groups=None):
+    """Render a deterministic scholarly-paper-style SVG chart from summary groups.
+
+    `groups` maps `(category, instance, mode, workers)` to a sequence of dicts:
+    `{'model': str, 'wall_ratio': float, 'rss_ratio': float | None, 'reduced': bool}`.
+    Optional `cold_groups` uses the same key/value shape for cold-cache `default`
+    runs; when `None` or empty, output is byte-for-byte identical to warm-only.
+    Returns `None` when no matched instance data exists.
+    """
+    layout = _chart_layout(groups, cold_groups)
+    if layout is None:
+        return None
+    lines = []
+    lines += _render_defs_and_header(layout)
+    lines += _render_cohort_axis(layout)
+    lines += _render_cohort_panel(layout)
+    lines += _render_distribution_header_and_axis(layout)
+    lines += _render_distribution_bars(layout)
+    lines += _render_footer(layout)
     return '\n'.join(lines)

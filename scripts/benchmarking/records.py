@@ -375,6 +375,42 @@ def supplied_revision(header, variant):
     return None, None
 
 
+def _bench_option(tokens, name):
+    """The last value of a repeated `--name VALUE` / `--name=VALUE` option."""
+    value = None
+    for i, token in enumerate(tokens):
+        if token == name and i + 1 < len(tokens):
+            value = tokens[i + 1]
+        elif token.startswith(name + '='):
+            value = token.partition('=')[2]
+    return value
+
+
+def _bench_bin_bindings(tokens):
+    """Yield `(label, path, is_bare)` for each `--bin`/`--base-bin` binding.
+
+    The label/path split matches `cloud.receipt.bench_binary_paths`; the parser
+    lives below the cloud receipt because `cloud.receipt` imports this store
+    module for `same_revision` (HARNESS-03 keeps the import direction downward).
+    """
+    for i, token in enumerate(tokens):
+        if token == '--bin' and i + 1 < len(tokens):
+            arg, bare_label = tokens[i + 1], 'new'
+        elif token.startswith('--bin='):
+            arg, bare_label = token.partition('=')[2], 'new'
+        elif token == '--base-bin' and i + 1 < len(tokens):
+            arg, bare_label = tokens[i + 1], 'base'
+        elif token.startswith('--base-bin='):
+            arg, bare_label = token.partition('=')[2], 'base'
+        else:
+            continue
+        if bare_label == 'new' and '=' in arg:
+            label, _, path = arg.partition('=')
+            yield label, path, False
+        else:
+            yield bare_label, arg, True
+
+
 def receipt_revisions(root=ROOT):
     """The external-binary revisions a cloud receipt proves for the bench
     artifacts the launch ran, as `{source: (receipt name, {variant: revision})}`.
@@ -398,32 +434,12 @@ def receipt_revisions(root=ROOT):
             if not isinstance(command, str):
                 continue
             tokens = shlex.split(command)
-            target = None
-            for i, token in enumerate(tokens):
-                if token == '--out' and i + 1 < len(tokens):
-                    target = tokens[i + 1]
-                elif token.startswith('--out='):
-                    target = token.partition('=')[2]
+            target = _bench_option(tokens, '--out')
             if not target:
                 continue
             target = Path(target).as_posix()
             revs = {}
-            for i, token in enumerate(tokens):
-                if token == '--bin' and i + 1 < len(tokens):
-                    arg, bare_label = tokens[i + 1], 'new'
-                elif token.startswith('--bin='):
-                    arg, bare_label = token.partition('=')[2], 'new'
-                elif token == '--base-bin' and i + 1 < len(tokens):
-                    arg, bare_label = tokens[i + 1], 'base'
-                elif token.startswith('--base-bin='):
-                    arg, bare_label = token.partition('=')[2], 'base'
-                else:
-                    continue
-                if bare_label == 'new' and '=' in arg:
-                    label, _, path = arg.partition('=')
-                    is_bare = False
-                else:
-                    label, path, is_bare = bare_label, arg, True
+            for label, path, is_bare in _bench_bin_bindings(tokens):
                 name = re.search(r'(?:^|/)bench-bins/([^/]+)/', path)
                 if label and name and name.group(1) in pinned:
                     revs[label] = pinned[name.group(1)]
@@ -506,8 +522,8 @@ def archived_bytes(root, source, run=subprocess.run):
     return p.stdout
 
 
-def normalize(header, raw, source, pointer, *, model=None, mode=None, workers=None, revision=None, variant=None):
-    """Normalize one sample or aggregate; all aggregates use medians, not minima."""
+def _normalize_args(raw, header):
+    """The row's CLI arguments, including limits recorded in a disk command."""
     args = args_of(raw.get('args', header.get('args')))
     # Disk histories record limits in the actual command rather than `args`.
     command = raw.get('cmd', '')
@@ -516,6 +532,11 @@ def normalize(header, raw, source, pointer, *, model=None, mode=None, workers=No
             tokens = shlex.split(limit)
             if tokens[0] not in args:
                 args = [*args, *tokens]
+    return args
+
+
+def _normalize_identity(raw, header, args, *, model, mode, workers):
+    """Resolve model id, mode and worker count from explicit overrides, the row, or args."""
     model = model or raw.get('model') or raw.get('id')
     mode = mode or raw.get('mode') or (mode_of(args) if args else 'legacy-unknown')
     mode = {'compile': '-compile', 'interp': '-interp', 'tlc': '-tlc'}.get(mode, mode)
@@ -525,6 +546,11 @@ def normalize(header, raw, source, pointer, *, model=None, mode=None, workers=No
             workers = int(args[args.index('-workers') + 1]) if '-workers' in args else header.get('workers', 1)
         if not isinstance(workers, int):
             workers = 1
+    return model, mode, workers
+
+
+def _base_measurement(header, raw, source, pointer, *, model, mode, workers, args, variant, revision):
+    """Build the schema row before provenance, coverage and raw-result enrichment."""
     cpu = raw.get('cpu_s', raw.get('cpu'))
     wall = raw.get('walls', raw.get('wall_s', raw.get('wall', raw.get('median', raw.get('min')))))
     if 'tlc_samples' in raw:
@@ -532,23 +558,33 @@ def normalize(header, raw, source, pointer, *, model=None, mode=None, workers=No
         cpu = [s.get('cpu_s') for s in raw['tlc_samples']]
     diagnostic = (header.get('diagnostic') or header.get('kind') == 'profile'
                   or raw.get('diagnostic') or raw.get('raw_stats') or '-stats' in args)
-    r = {'schema_version': VERSION, 'tool': raw.get('tool', 'tlc' if mode == '-tlc' else 'tlx'), 'model': model, 'mode': mode, 'workers': workers,
-         'category': list(dict.fromkeys([*(raw.get('category') or []), *(['diagnostic'] if diagnostic else []),
-                                        *category_of(model or '', source, mode, workers, args, raw.get('cgroup_mib'))])),
-         'revision': revision if revision is not None else header.get('commit'),
-         'instance': instance_info(header.get('machine'), header.get('instance_type')),
-         'date': raw.get('date') or header.get('date'),
-         'content_digest': raw.get('content_digest'), 'tlc_version': raw.get('tlc_version') or
-             (header.get('tla2tools') or {}).get('revision') or (header.get('tla2tools') or {}).get('short'),
-         'counts': {k: raw.get(k) for k in COUNTS},
-         'metrics': {'wall_s': scalar(wall), 'cpu_s': scalar(cpu), 'rss_mib': peak_rss(raw),
-                     'instructions': scalar(raw.get('instructions', (raw.get('perf') or {}).get('instructions')))},
-         'aggregation': raw.get('aggregation', 'median' if isinstance(wall, list) else 'single-or-legacy-scalar'),
-         'samples': {'wall_s': wall if isinstance(wall, list) else [wall], 'cpu_s': cpu if isinstance(cpu, list) else [cpu]},
-         'configuration': {'args': args, 'variant': variant if variant is not None else raw.get('variant'),
-                           'cgroup_mib': raw.get('cgroup_mib'),
-                           'env': raw.get('env', header.get('env')), 'hogs': header.get('hogs', 0)},
-         'baseline': None, 'provenance': {'source': source, 'pointer': pointer, 'legacy': not bool(raw.get('content_digest'))}}
+    return {
+        'schema_version': VERSION, 'tool': raw.get('tool', 'tlc' if mode == '-tlc' else 'tlx'),
+        'model': model, 'mode': mode, 'workers': workers,
+        'category': list(dict.fromkeys([*(raw.get('category') or []), *(['diagnostic'] if diagnostic else []),
+                                       *category_of(model or '', source, mode, workers, args, raw.get('cgroup_mib'))])),
+        'revision': revision if revision is not None else header.get('commit'),
+        'instance': instance_info(header.get('machine'), header.get('instance_type')),
+        'date': raw.get('date') or header.get('date'),
+        'content_digest': raw.get('content_digest'),
+        'tlc_version': raw.get('tlc_version') or (header.get('tla2tools') or {}).get('revision')
+                       or (header.get('tla2tools') or {}).get('short'),
+        'counts': {k: raw.get(k) for k in COUNTS},
+        'metrics': {'wall_s': scalar(wall), 'cpu_s': scalar(cpu), 'rss_mib': peak_rss(raw),
+                    'instructions': scalar(raw.get('instructions', (raw.get('perf') or {}).get('instructions')))},
+        'aggregation': raw.get('aggregation', 'median' if isinstance(wall, list) else 'single-or-legacy-scalar'),
+        'samples': {'wall_s': wall if isinstance(wall, list) else [wall],
+                    'cpu_s': cpu if isinstance(cpu, list) else [cpu]},
+        'configuration': {'args': args, 'variant': variant if variant is not None else raw.get('variant'),
+                          'cgroup_mib': raw.get('cgroup_mib'),
+                          'env': raw.get('env', header.get('env')), 'hogs': header.get('hogs', 0)},
+        'baseline': None,
+        'provenance': {'source': source, 'pointer': pointer, 'legacy': not bool(raw.get('content_digest'))},
+    }
+
+
+def _apply_provenance(r, raw, header):
+    """Apply mode-contract, repetition, expectation and metric-source metadata."""
     # Preserve the producer's mode-contract check, including earlier samples
     # and warm-ups. COMPLETE only describes termination, not correctness.
     # Absence means unchecked legacy evidence; [] means checked and matched.
@@ -597,8 +633,16 @@ def normalize(header, raw, source, pointer, *, model=None, mode=None, workers=No
         r['provenance']['reused_from'] = raw['baseline_id']
     if raw.get('metric_sources'):
         r['provenance']['metric_sources'] = raw['metric_sources']
-    sample_lists = {k: raw[k] for k in ('samples', 'warmups')
-                    if isinstance(raw.get(k), list) and all(isinstance(x, dict) for x in raw[k])}
+
+
+def _sample_lists(raw):
+    """The timed `samples` and `warmups` dictionaries retained on a row."""
+    return {k: raw[k] for k in ('samples', 'warmups')
+            if isinstance(raw.get(k), list) and all(isinstance(x, dict) for x in raw[k])}
+
+
+def _apply_raw_result(r, raw, header, sample_lists):
+    """Attach the retained raw evidence in its canonical compact form."""
     if isinstance(raw.get('raw_result'), dict):
         r['raw_result'] = {**sample_lists, **raw['raw_result']}
     elif 'tlc_samples' in raw:
@@ -621,6 +665,10 @@ def normalize(header, raw, source, pointer, *, model=None, mode=None, workers=No
         r['raw_result'] = dict(sample_lists)
     if 'raw_result' in r and 'violated' not in r['raw_result'] and isinstance(raw.get('violated'), str):
         r['raw_result']['violated'] = raw['violated']
+
+
+def _apply_coverage(r, raw):
+    """Keep coverage attributes on the row only when the run measured them."""
     # Coverage attributes belong in the same row as the timing they describe:
     # they are only comparable for the run that produced them. A run without a
     # census leaves them absent, so that "unmeasured" never reads as a share of
@@ -639,6 +687,10 @@ def normalize(header, raw, source, pointer, *, model=None, mode=None, workers=No
     ops = (raw.get('coverage') or {}).get('ops') if isinstance(raw.get('coverage'), dict) else None
     if isinstance(ops, list) and ops:
         r['coverage'] = {'ops': ops}
+
+
+def _apply_revision(r, raw, header, source, *, variant, revision):
+    """Adopt a stated artifact/receipt revision; never infer one from a label."""
     # HARNESS-19: a variant label never identifies the measured binary. A
     # revision is adopted only when the artifact states it (`bin_revs`, or a
     # legacy top-level key); otherwise it stays unknown, however the row is
@@ -656,6 +708,18 @@ def normalize(header, raw, source, pointer, *, model=None, mode=None, workers=No
         r['revision'] = supplied if supplied is not None else base_commit
     if supplied is not None and r['revision'] == supplied:
         r['provenance']['revision_source'] = source_of
+
+
+def normalize(header, raw, source, pointer, *, model=None, mode=None, workers=None, revision=None, variant=None):
+    """Normalize one sample or aggregate; all aggregates use medians, not minima."""
+    args = _normalize_args(raw, header)
+    model, mode, workers = _normalize_identity(raw, header, args, model=model, mode=mode, workers=workers)
+    r = _base_measurement(header, raw, source, pointer, model=model, mode=mode, workers=workers,
+                          args=args, variant=variant, revision=revision)
+    _apply_provenance(r, raw, header)
+    _apply_raw_result(r, raw, header, _sample_lists(raw))
+    _apply_coverage(r, raw)
+    _apply_revision(r, raw, header, source, variant=variant, revision=revision)
     r['id'] = digest([source, pointer])[:24]
     validate(r)
     return r
@@ -830,6 +894,12 @@ def store_lock(root=ROOT):
     return file_lock(Path(root) / 'target/bench-records-locks/store.lock')
 
 
+# Store files the tolerant reader could not read in its current call (migration
+# reports them). Each `load_store` starts a new scope so one root's leftovers do
+# not bleed into the next caller's reading (CODE-12).
+UNREADABLE = []
+
+
 def load_store(root=ROOT):
     """Every stored row, in whichever of the store's file shapes it is in.
 
@@ -838,7 +908,11 @@ def load_store(root=ROOT):
     retired baseline directory's `{key, measurement}`): refusing the store it is
     migrating is a deadlock. Every other reader uses `load_records`, which is
     strict about the one current shape.
+
+    `UNREADABLE` is scoped to this call: it is cleared before reading so a
+    prior root's corrupt rows never contaminate the next store check.
     """
+    del UNREADABLE[:]
     out = []
     for p in store_files(root):
         h = json.loads(p.read_text())
@@ -861,10 +935,6 @@ def load_store(root=ROOT):
                 # not read as a row.
                 UNREADABLE.append(p.name)
     return out
-
-
-# Store files the tolerant reader could not read (migration reports them).
-UNREADABLE = []
 
 
 def load_records(root=ROOT):
