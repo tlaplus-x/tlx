@@ -204,12 +204,31 @@ struct SpecInfo {
 // Return codes of generated functions (tlx_abi.h).
 pub const OK: c_int = 0;
 pub const STOP: c_int = 1;
+/// Returned by generated per-action functions (`act_i`) when the action
+/// emitted at least one successor (`TLX_OK_EMITTED` in `tlx_abi.h`),
+/// normalized to [`OK`] by `tlx_next` and consumed by `tlx_next_all` for
+/// tau-action prioritization.
+pub const OK_EMITTED: c_int = 2;
 pub const ERR: c_int = -1;
 pub const MISS: c_int = -2;
 /// Returned by generated code for actions/predicates it does not implement
 /// (`TLX_UNSUPPORTED`, defined by the code generator), and by
 /// `action_property_raw` when the library has no action properties.
 pub const UNSUPPORTED: c_int = -3;
+
+// Compile-time check that all ABI return codes are pairwise distinct (ARCH-07).
+const _: () = {
+    const CODES: [c_int; 6] = [OK, STOP, OK_EMITTED, ERR, MISS, UNSUPPORTED];
+    let mut i = 0;
+    while i < CODES.len() {
+        let mut j = i + 1;
+        while j < CODES.len() {
+            assert!(CODES[i] != CODES[j], "ABI return codes must be pairwise distinct");
+            j += 1;
+        }
+        i += 1;
+    }
+};
 
 pub type InitFn = unsafe extern "C" fn(*const Host, *mut c_void) -> c_int;
 pub type NextFn = unsafe extern "C" fn(*const Host, *mut c_void, *const u64, u32) -> c_int;

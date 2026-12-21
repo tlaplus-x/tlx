@@ -306,7 +306,7 @@ print(f'TLA+ parse-only: selected={executed + skipped} executed={executed} '
       f'passed={executed - failed} failed={failed} skipped={skipped}; model execution is not checked')
 
 knobs = set(re.findall(r'"(TLX_[A-Z0-9_]+|CC)"', Path('crates/tlx-base/src/knobs.rs').read_text()))
-abi = {'TLX_OK', 'TLX_ERR', 'TLX_STOP', 'TLX_MISS', 'TLX_UNSUPPORTED', 'TLX_ABI_VERSION'}
+abi = {'TLX_OK', 'TLX_OK_EMITTED', 'TLX_ERR', 'TLX_STOP', 'TLX_MISS', 'TLX_UNSUPPORTED', 'TLX_ABI_VERSION'}
 for p in docs:
     if p.startswith(('.agents/', 'bench/')):
         continue

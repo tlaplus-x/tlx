@@ -14,11 +14,11 @@
 
 use std::sync::Arc;
 
-use tlx_compile::cgen::{CGen, Library};
+use tlx_compile::cgen::CGen;
 use tlx_compile::enc::mixed::{FastRegions, HostRegions};
 use tlx_compile::enc::EncModel;
 use tlx_compile::lower::Lowerer;
-use tlx_compile::native_plan::Mixed;
+use tlx_compile::native_plan::{build_plan, Mixed, NativePlan};
 use tlx_compile::settings::Settings;
 use tlx_compile::types::Typing;
 use tlx_native::build::{build, BuildOptions};
@@ -71,6 +71,11 @@ fn generate(src: &str, cfg: &str, mixed: bool, force: u32) -> (Harness, Typing, 
     generate_with(src, cfg, mixed, force, true)
 }
 
+struct Library {
+    src: String,
+    plan: NativePlan,
+}
+
 fn generate_with(src: &str, cfg: &str, mixed: bool, force: u32, loops: bool) -> (Harness, Typing, Library) {
     let h = Harness::new(src, cfg);
     let ip = h.base.ip.clone();
@@ -82,12 +87,10 @@ fn generate_with(src: &str, cfg: &str, mixed: bool, force: u32, loops: bool) -> 
         h.base.action_property_exprs().iter().zip(h.base.action_property_names()).map(|(e, n)| lw.lower_trans_pred(n, e)).collect();
     let typing = &lw.typing;
     let verified = tlx_compile::verify::Program::new(typing, init.as_ref(), &actions, &invariants, &aprops).expect("valid IR");
-    let mut gen = CGen::new(&verified);
-    if mixed {
-        gen = gen.with_mixed(Mixed { oracle: &lw, force, loops });
-    }
-    let lib = gen.library(h.base.action_names(), h.base.invariant_names());
-    (h, lw.into_typing(), lib)
+    let mixed_cfg = mixed.then_some(Mixed { oracle: &lw, force, loops });
+    let plan = build_plan(&verified, None, mixed_cfg.as_ref());
+    let src = CGen::new(&verified).library(&plan, h.base.action_names(), h.base.invariant_names()).expect("CGen must match NativePlan");
+    (h, lw.into_typing(), Library { src, plan })
 }
 
 fn all(v: &[bool]) -> bool {

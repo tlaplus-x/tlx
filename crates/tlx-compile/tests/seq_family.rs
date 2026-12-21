@@ -86,8 +86,8 @@ fn seq_family_c_keeps_the_guards() {
     let verified =
         tlx_compile::verify::Program::new(&h.typing, h.init.as_ref(), &h.actions, &h.invariants, &h.aprops).expect("valid lowered IR");
     let refops = tlx_compile::exec::refops::RefOpTable::of(&verified);
-    let mut gen = CGen::new(&verified).with_refops(refops);
-    let c = gen.library(h.base.action_names(), h.base.invariant_names()).src;
+    let plan = tlx_compile::native_plan::build_plan(&verified, refops.as_deref(), None);
+    let c = CGen::new(&verified).with_refops(refops).library(&plan, h.base.action_names(), h.base.invariant_names()).expect("C library");
 
     // `SeqTail` of the empty sequence is an error, and the shift is a
     // whole-block `memmove`, not a per-element loop.
@@ -186,8 +186,8 @@ fn sort_seq_c_recurses_without_host() {
     let verified =
         tlx_compile::verify::Program::new(&h.typing, h.init.as_ref(), &h.actions, &h.invariants, &h.aprops).expect("valid lowered IR");
     let refops = tlx_compile::exec::refops::RefOpTable::of(&verified);
-    let mut gen = CGen::new(&verified).with_refops(refops);
-    let c = gen.library(h.base.action_names(), h.base.invariant_names()).src;
+    let plan = tlx_compile::native_plan::build_plan(&verified, refops.as_deref(), None);
+    let c = CGen::new(&verified).with_refops(refops).library(&plan, h.base.action_names(), h.base.invariant_names()).expect("C library");
 
     let insert = h.typing.funcs.iter().position(|f| &*f.name == "SortSeq.insert").expect("SortSeq.insert");
     let sort = h.typing.funcs.iter().position(|f| &*f.name == "SortSeq.sort").expect("SortSeq.sort");
@@ -319,11 +319,11 @@ fn native_stack_frame_budgets_guard_cgen_and_jit() {
     let invs = vec![inv];
     let verified = tlx_compile::verify::Program::new(&typing, Some(&init), &acts, &invs, &[]).expect("valid synthetic IR");
 
-    let mut cgen = CGen::new(&verified);
-    let clib = cgen.library(&["Next".into()], &["Inv".into()]);
-    assert!(!clib.plan.native.init, "CGen must reject Init exceeding MAX_NATIVE_STACK_BYTES");
-    assert!(!clib.plan.native.actions[0], "CGen must reject action exceeding MAX_NATIVE_STACK_BYTES");
-    assert!(clib.plan.native.invariants[0], "CGen invariant without stack buffers stays native");
+    let plan = tlx_compile::native_plan::build_plan(&verified, None, None);
+    let _csrc = CGen::new(&verified).library(&plan, &["Next".into()], &["Inv".into()]).expect("C library");
+    assert!(!plan.native.init, "CGen must reject Init exceeding MAX_NATIVE_STACK_BYTES");
+    assert!(!plan.native.actions[0], "CGen must reject action exceeding MAX_NATIVE_STACK_BYTES");
+    assert!(plan.native.invariants[0], "CGen invariant without stack buffers stays native");
 
     #[cfg(feature = "jit")]
     {
@@ -354,10 +354,10 @@ fn native_stack_frame_budgets_guard_cgen_and_jit() {
     let wrap_acts = vec![Some(wrap_act)];
     let wrap_verified =
         tlx_compile::verify::Program::new(&wrap_typing, Some(&wrap_init), &wrap_acts, &[], &[]).expect("valid wraparound IR");
-    let mut wrap_cgen = CGen::new(&wrap_verified);
-    let wrap_clib = wrap_cgen.library(&["Next".into()], &[]);
-    assert!(!wrap_clib.plan.native.init, "CGen must reject u32-wraparound Init");
-    assert!(!wrap_clib.plan.native.actions[0], "CGen must reject u32-wraparound action");
+    let wrap_plan = tlx_compile::native_plan::build_plan(&wrap_verified, None, None);
+    let _wrap_src = CGen::new(&wrap_verified).library(&wrap_plan, &["Next".into()], &[]).expect("C library");
+    assert!(!wrap_plan.native.init, "CGen must reject u32-wraparound Init");
+    assert!(!wrap_plan.native.actions[0], "CGen must reject u32-wraparound action");
     #[cfg(feature = "jit")]
     {
         let wrap_jlib =
@@ -390,9 +390,9 @@ fn native_stack_frame_budgets_guard_cgen_and_jit() {
     let acts2 = vec![Some(act2)];
     let verified2 = tlx_compile::verify::Program::new(&typing2, None, &acts2, &[], &[]).expect("valid temp-buffer IR");
 
-    let mut cgen2 = CGen::new(&verified2);
-    let clib2 = cgen2.library(&["BigTemp".into()], &[]);
-    assert!(!clib2.plan.native.actions[0], "CGen must reject intermediate buffer exceeding MAX_NATIVE_STACK_BYTES");
+    let plan2 = tlx_compile::native_plan::build_plan(&verified2, None, None);
+    let _csrc2 = CGen::new(&verified2).library(&plan2, &["BigTemp".into()], &[]).expect("C library");
+    assert!(!plan2.native.actions[0], "CGen must reject intermediate buffer exceeding MAX_NATIVE_STACK_BYTES");
 
     #[cfg(feature = "jit")]
     {
@@ -419,17 +419,17 @@ fn native_stack_frame_budgets_guard_cgen_and_jit() {
         mod_names.push(name);
     }
     let verified3 = tlx_compile::verify::Program::new(&mod_typing, None, &mod_acts, &[], &[]).expect("valid 20-action IR");
-    let mut cgen3 = CGen::new(&verified3);
-    let clib3 = cgen3.library(&mod_names, &[]);
-    assert!(clib3.plan.native.actions.iter().all(|&ok| ok), "all 20 moderate actions remain native");
-    let inlined_count = (0..20).filter(|i| clib3.src.contains(&format!("static inline int act_{i}("))).count();
-    let noinline_count = (0..20).filter(|i| clib3.src.contains(&format!("static __attribute__((noinline)) int act_{i}("))).count();
+    let plan3 = tlx_compile::native_plan::build_plan(&verified3, None, None);
+    let csrc3 = CGen::new(&verified3).library(&plan3, &mod_names, &[]).expect("C library");
+    assert!(plan3.native.actions.iter().all(|&ok| ok), "all 20 moderate actions remain native");
+    let inlined_count = (0..20).filter(|i| csrc3.contains(&format!("static inline int act_{i}("))).count();
+    let noinline_count = (0..20).filter(|i| csrc3.contains(&format!("static __attribute__((noinline)) int act_{i}("))).count();
     assert!(
         inlined_count * 4008 <= tlx_compile::MAX_INLINE_STACK_BYTES,
         "inlined {inlined_count} actions (~{} B) exceeded MAX_INLINE_STACK_BYTES ({})",
         inlined_count * 4008,
         tlx_compile::MAX_INLINE_STACK_BYTES
     );
-    assert_eq!(inlined_count + noinline_count, 20, "every non-inlined large-stack action must be noinline:\n{}", clib3.src);
+    assert_eq!(inlined_count + noinline_count, 20, "every non-inlined large-stack action must be noinline:\n{csrc3}");
     assert!(noinline_count >= 16, "expected >= 16 actions prevented from inline-summing, got {noinline_count}");
 }

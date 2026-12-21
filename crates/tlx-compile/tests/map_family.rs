@@ -75,8 +75,8 @@ fn map_family_c_is_inline_and_wordwise() {
     let verified =
         tlx_compile::verify::Program::new(&h.typing, h.init.as_ref(), &h.actions, &h.invariants, &h.aprops).expect("valid lowered IR");
     let refops = tlx_compile::exec::refops::RefOpTable::of(&verified);
-    let mut gen = CGen::new(&verified).with_refops(refops);
-    let c = gen.library(h.base.action_names(), h.base.invariant_names()).src;
+    let plan = tlx_compile::native_plan::build_plan(&verified, refops.as_deref(), None);
+    let c = CGen::new(&verified).with_refops(refops).library(&plan, h.base.action_names(), h.base.invariant_names()).expect("C library");
 
     // MapGet: the bit test and the slot address are inline expressions.
     assert!(c.contains("tlx_bit("), "no inlined map bit test");
@@ -174,8 +174,8 @@ fn seq_domain_set_map_c_is_inline() {
     let verified =
         tlx_compile::verify::Program::new(&h.typing, h.init.as_ref(), &h.actions, &h.invariants, &h.aprops).expect("valid lowered IR");
     let refops = tlx_compile::exec::refops::RefOpTable::of(&verified);
-    let mut gen = CGen::new(&verified).with_refops(refops);
-    let c = gen.library(h.base.action_names(), h.base.invariant_names()).src;
+    let plan = tlx_compile::native_plan::build_plan(&verified, refops.as_deref(), None);
+    let c = CGen::new(&verified).with_refops(refops).library(&plan, h.base.action_names(), h.base.invariant_names()).expect("C library");
 
     // The `Field` action (a computed sequence source) is a real C definition
     // — a non-native one is emitted as a `return TLX_UNSUPPORTED;` stub — and

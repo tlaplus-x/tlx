@@ -506,14 +506,18 @@ impl Harness {
         edit(&mut typing, &mut actions);
         let verified = tlx_compile::verify::Program::new(&typing, init.as_ref(), &actions, &invariants, &aprops).expect("valid lowered IR");
         let refops = tlx_compile::exec::refops::RefOpTable::of(&verified);
-        let gen = CGen::new(&verified).with_refops(refops.clone()).library(base.action_names(), base.invariant_names());
+        let plan = tlx_compile::native_plan::build_plan(&verified, refops.as_deref(), None);
+        let c_src = CGen::new(&verified)
+            .with_refops(refops.clone())
+            .library(&plan, base.action_names(), base.invariant_names())
+            .unwrap_or_else(|e| panic!("CGen disagreed with NativePlan: {e}"));
         // `TLX_JIT` with the `jit` feature: the native tier is the Cranelift
         // prototype (same native functions as the C library).
         #[cfg(feature = "jit")]
-        if tlx_compile::settings::Settings::global().jit == tlx_compile::settings::Jit::Only && gen.plan.native.any() {
-            let j = tlx_compile::jit::library(&verified, None, refops.clone(), base.action_names(), base.invariant_names())
+        if tlx_compile::settings::Settings::global().jit == tlx_compile::settings::Jit::Only && plan.native.any() {
+            let j = tlx_compile::jit::library_with_plan(&verified, &plan, refops.clone(), base.action_names(), base.invariant_names())
                 .unwrap_or_else(|e| panic!("JIT failed: {e}"));
-            let (a, b) = (&j.native, &gen.plan.native);
+            let (a, b) = (&j.native, &plan.native);
             assert_eq!(
                 (a.init, &a.actions, &a.invariants, &a.action_properties),
                 (b.init, &b.actions, &b.invariants, &b.action_properties),
@@ -528,11 +532,11 @@ impl Harness {
                 actions,
                 invariants,
                 aprops,
-                native: gen.plan.native,
+                native: plan.native,
                 lib: Some(j.lib),
                 notes,
                 fast,
-                c_src: gen.src,
+                c_src,
                 backend: Backend::Jit,
             };
         }
@@ -544,10 +548,10 @@ impl Harness {
                 "TLX_JIT selects the JIT tier but tlx-testkit was built without its `jit` feature: add --features tlx-testkit/jit (docs/testing.md)"
             );
         }
-        let lib = gen.plan.native.any().then(|| {
+        let lib = plan.native.any().then(|| {
             let path =
-                tlx_native::build::build(&gen.src, &BuildOptions::default()).unwrap_or_else(|e| panic!("generated C does not build: {e}"));
-            // SAFETY: gen is CGen output from verified IR with these refops
+                tlx_native::build::build(&c_src, &BuildOptions::default()).unwrap_or_else(|e| panic!("generated C does not build: {e}"));
+            // SAFETY: c_src is CGen output from verified IR with these refops
             // and no regions; the test compiler/cache are trusted.
             unsafe { NativeLib::load_with(&path, None, refops.map(|ops| ops as Arc<dyn tlx_native::mixed::RefOps>)) }
                 .unwrap_or_else(|e| panic!("cannot load the generated library: {e}"))
@@ -561,11 +565,11 @@ impl Harness {
             actions,
             invariants,
             aprops,
-            native: gen.plan.native,
+            native: plan.native,
             lib,
             notes,
             fast,
-            c_src: gen.src,
+            c_src,
             backend: Backend::C,
         }
     }

@@ -190,7 +190,6 @@ impl RegionTable {
         format!("{:016x}{:016x}", self.hash, self.second)
     }
 
-    #[cfg(feature = "jit")]
     pub(crate) fn verify_typing(&self, typing: &Typing) -> Result<(), String> {
         if self.shapes.len() != typing.num_shapes()
             || self.shapes.iter().enumerate().any(|(i, s)| *s != format!("{:?}", typing.shape(i as ShapeId)))

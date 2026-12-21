@@ -346,8 +346,8 @@ fn c_of(h: &Harness) -> String {
     let verified =
         tlx_compile::verify::Program::new(&h.typing, h.init.as_ref(), &h.actions, &h.invariants, &h.aprops).expect("valid lowered IR");
     let refops = tlx_compile::exec::refops::RefOpTable::of(&verified);
-    let mut gen = CGen::new(&verified).with_refops(refops);
-    gen.library(h.base.action_names(), h.base.invariant_names()).src
+    let plan = tlx_compile::native_plan::build_plan(&verified, refops.as_deref(), None);
+    CGen::new(&verified).with_refops(refops).library(&plan, h.base.action_names(), h.base.invariant_names()).expect("C library")
 }
 
 /// A constant table indexed by a computed index (`Tbl[i]`), the shape that

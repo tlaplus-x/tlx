@@ -45,7 +45,7 @@ use tlx_base::diag::{self, Topic};
 use tlx_native::native::{EntryPoints, NativeLib, UNSUPPORTED};
 
 use crate::ir::*;
-use crate::native_plan::{NativeSet, RegionCursor, RegionPlan};
+use crate::native_plan::{NativePlan, NativeSet, PredMode, RegionCursor, RegionPlan};
 use crate::types::Typing;
 
 use gen::{Gen, Kind};
@@ -228,11 +228,16 @@ fn isa_flags() -> (settings::Flags, String) {
     (settings::Flags::new(b), format!("opt={opt_used};verify={verify}"))
 }
 
-/// Compile a library: same functions and entry points as
-/// `CGen::library`, calling the regions of the plan (mixed mode) where the
-/// C code does.
+enum PlanInput<'t> {
+    None,
+    Plan(&'t NativePlan),
+    Regions(RegionPlan<'t>),
+}
+
+/// Compile a library: same functions and entry points as `CGen::library`,
+/// calling the regions of `regions` (mixed mode) at their planned call sites.
 /// Err if the host ISA is not supported or the library does not call the
-/// regions as the C code does.
+/// planned regions.
 #[allow(clippy::too_many_arguments)]
 pub fn library(
     verified: &crate::verify::Program<'_>,
@@ -241,33 +246,42 @@ pub fn library(
     action_names: &[String],
     inv_names: &[String],
 ) -> Result<JitLibrary, String> {
-    library_with_cache(verified, regions, refops, action_names, inv_names, None)
+    let input = match regions {
+        Some(r) => PlanInput::Regions(r),
+        None => PlanInput::None,
+    };
+    library_inner(verified, input, refops, action_names, inv_names, None)
+}
+
+/// Compile a library consuming an immutable pre-emission [`NativePlan`].
+#[allow(clippy::too_many_arguments)]
+pub fn library_with_plan(
+    verified: &crate::verify::Program<'_>,
+    plan: &NativePlan,
+    refops: Option<std::sync::Arc<crate::exec::refops::RefOpTable>>,
+    action_names: &[String],
+    inv_names: &[String],
+) -> Result<JitLibrary, String> {
+    library_with_cache(verified, Some(plan), refops, action_names, inv_names, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn library_with_cache(
     verified: &crate::verify::Program<'_>,
-    regions: Option<RegionPlan>,
+    plan: Option<&NativePlan>,
     refops: Option<std::sync::Arc<crate::exec::refops::RefOpTable>>,
     action_names: &[String],
     inv_names: &[String],
     cache: Option<&mut JitCache>,
 ) -> Result<JitLibrary, String> {
-    let ty = verified.typing();
-    let init = verified.init();
-    let actions = verified.actions();
-    let invariants = verified.predicates();
-    let aprops = verified.transitions();
-    let t0 = Instant::now();
-    if let Some(plan) = &regions {
-        crate::verify::enforce(plan.table.verify_typing(ty))?;
-        if plan.sites.len() != plan.table.len() {
-            return Err("region plan site count mismatch".into());
-        }
-    }
-    let (flags, isa_key) = isa_flags();
-    let isa = cranelift_native::builder().map_err(|e| e.to_string())?.finish(flags).map_err(|e| e.to_string())?;
-    let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
+    let input = match plan {
+        Some(p) => PlanInput::Plan(p),
+        None => PlanInput::None,
+    };
+    library_inner(verified, input, refops, action_names, inv_names, cache)
+}
+
+fn define_var_offsets(module: &mut JITModule, ty: &Typing) -> Result<DataId, String> {
     // Declare the read-only variable `(byte_offset, byte_len)` table first so
     // it always has DataId(0) across restarts.
     let var_offsets = module.declare_data("var_offsets", Linkage::Local, false, false).map_err(|e| e.to_string())?;
@@ -286,9 +300,44 @@ pub(crate) fn library_with_cache(
     dd.define(off_bytes.into_boxed_slice());
     dd.set_align(8);
     module.define_data(var_offsets, &dd).map_err(|e| e.to_string())?;
+    Ok(var_offsets)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn library_inner(
+    verified: &crate::verify::Program<'_>,
+    plan_input: PlanInput<'_>,
+    refops: Option<std::sync::Arc<crate::exec::refops::RefOpTable>>,
+    action_names: &[String],
+    inv_names: &[String],
+    cache: Option<&mut JitCache>,
+) -> Result<JitLibrary, String> {
+    let ty = verified.typing();
+    let init = verified.init();
+    let actions = verified.actions();
+    let invariants = verified.predicates();
+    let aprops = verified.transitions();
+    let t0 = Instant::now();
+    let (full_plan, regions) = match plan_input {
+        PlanInput::None => (None, None),
+        PlanInput::Plan(p) => {
+            p.verify_for(verified)?;
+            (Some(p), p.cursor())
+        }
+        PlanInput::Regions(rp) => {
+            crate::verify::enforce(rp.table.verify_typing(ty))?;
+            if rp.sites.len() != rp.table.len() {
+                return Err("region plan site count mismatch".into());
+            }
+            (None, (!rp.table.is_empty()).then(|| RegionCursor::new(rp)))
+        }
+    };
+    let (flags, isa_key) = isa_flags();
+    let isa = cranelift_native::builder().map_err(|e| e.to_string())?.finish(flags).map_err(|e| e.to_string())?;
+    let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
+    let var_offsets = define_var_offsets(&mut module, ty)?;
     let emit_state_id = gen::declare_emit_state(&mut module)?;
     let statics = cache.as_ref().map_or_else(SharedStatics::default, |c| c.statics.clone());
-    let regions = regions.filter(|r| !r.table.is_empty()).map(RegionCursor::new);
     let (n_regions, regions_hash) = regions.as_ref().map_or((0, 0), |r| (r.table.len() as u32, r.table.hash()));
     let mut cx = Cx {
         ty,
@@ -311,7 +360,7 @@ pub(crate) fn library_with_cache(
 
     let mut native = NativeSet::default();
     let init_r = init.ok_or(Unsupported("not lowered".into()));
-    let mixing = cx.mixing_stmt(init, true);
+    let mixing = full_plan.map_or_else(|| cx.mixing_stmt(init, true), |p| p.init_mixing);
     let (init_id, ok, mixed) = cx.define(
         &mut ctx,
         &mut fbc,
@@ -327,7 +376,7 @@ pub(crate) fn library_with_cache(
     for (i, a) in actions.iter().enumerate() {
         let what = || format!("action {}", action_names.get(i).map_or("?", |s| s.as_str()));
         let r = a.as_ref().ok_or(Unsupported("not lowered".into()));
-        let mixing = cx.mixing_stmt(a.as_ref(), false);
+        let mixing = full_plan.map_or_else(|| cx.mixing_stmt(a.as_ref(), false), |p| p.action_mixing[i]);
         let (id, ok, mixed) = cx.define(
             &mut ctx,
             &mut fbc,
@@ -344,19 +393,23 @@ pub(crate) fn library_with_cache(
     let mut inv_ids = Vec::new();
     for (i, p) in invariants.iter().enumerate() {
         let what = || format!("invariant {}", inv_names.get(i).map_or("?", |s| s.as_str()));
-        let (id, ok, mixed) = cx.define_pred(&mut ctx, &mut fbc, &format!("inv_{i}"), Kind::Invariant, p, what, &mut code_bytes)?;
+        let planned_mode = full_plan.map(|pl| pl.inv_modes[i]);
+        let (id, ok, mixed) =
+            cx.define_pred(&mut ctx, &mut fbc, &format!("inv_{i}"), Kind::Invariant, p, planned_mode, what, &mut code_bytes)?;
         native.invariants.push(ok);
         native.mixed_invariants.push(mixed);
         inv_ids.push(id);
     }
     let mut ap_ids = Vec::new();
     for (i, p) in aprops.iter().enumerate() {
+        let planned_mode = full_plan.map(|pl| pl.aprop_modes[i]);
         let (id, ok, mixed) = cx.define_pred(
             &mut ctx,
             &mut fbc,
             &format!("aprop_{i}"),
             Kind::ActionProperty,
             p,
+            planned_mode,
             || format!("action property {}", p.name),
             &mut code_bytes,
         )?;
@@ -372,95 +425,65 @@ pub(crate) fn library_with_cache(
         .filter(|m| **m)
         .count();
     if let Some(r) = &cx.regions {
-        r.finish()?;
+        r.finish("JIT")?;
     }
 
-    // ABI entry points.
-    let ptr = I64;
-    let sig = |cx: &Cx, params: &[types::Type], ret: types::Type| {
-        let mut s = cx.module.make_signature();
-        s.params.extend(params.iter().map(|t| AbiParam::new(*t)));
-        s.returns.push(AbiParam::new(ret));
-        s
-    };
     let words = ty.layout.words;
-    let n_user_invs = inv_names.len().min(inv_ids.len());
-    let tlx_init = cx.trampoline(&mut ctx, &mut fbc, "tlx_init", sig(&cx, &[ptr, ptr], I32), init_id, &mut code_bytes)?;
-    let tlx_next = cx.dispatch_actions(
+    let entry_ids = cx.define_abi_entries(
         &mut ctx,
         &mut fbc,
-        "tlx_next",
-        sig(&cx, &[ptr, ptr, ptr, I32], I32),
+        init_id,
         &act_ids,
-        &native.actions,
-        words,
-        &mut code_bytes,
-    )?;
-    let tlx_next_all = cx.dispatch_next_all(
-        &mut ctx,
-        &mut fbc,
-        "tlx_next_all",
-        sig(&cx, &[ptr, ptr, ptr, I32, ptr], I32),
-        &act_ids,
-        &native.actions,
-        words,
-        &mut code_bytes,
-    )?;
-    let tlx_inv = cx.dispatch(
-        &mut ctx,
-        &mut fbc,
-        "tlx_invariant",
-        sig(&cx, &[ptr, ptr, ptr, I32], I32),
         &inv_ids,
-        &native.invariants,
-        &[0, 1, 2],
-        &mut code_bytes,
-    )?;
-    let tlx_inv_all = cx.dispatch_inv_all(
-        &mut ctx,
-        &mut fbc,
-        "tlx_inv_all",
-        sig(&cx, &[ptr, ptr, ptr, I32, I32, ptr], I32),
-        tlx_inv,
-        &inv_ids[..n_user_invs],
-        &native.invariants[..n_user_invs],
-        &mut code_bytes,
-    )?;
-    let tlx_ap = cx.dispatch(
-        &mut ctx,
-        &mut fbc,
-        "tlx_action_property",
-        sig(&cx, &[ptr, ptr, ptr, ptr, I32], I32),
         &ap_ids,
-        &native.action_properties,
-        &[0, 1, 2, 3],
+        &native,
+        inv_names.len().min(inv_ids.len()),
+        words,
         &mut code_bytes,
     )?;
-
     cx.flush(&mut code_bytes, &isa_key, cache)?;
     cx.module.finalize_definitions().map_err(|e| e.to_string())?;
-    let f = |id: FuncId| cx.module.get_finalized_function(id);
-    // SAFETY: the functions were defined with the signatures of the ABI
-    // entry points.
-    let entry = unsafe {
-        EntryPoints {
-            init: std::mem::transmute::<*const u8, tlx_native::native::InitFn>(f(tlx_init)),
-            next: std::mem::transmute::<*const u8, tlx_native::native::NextFn>(f(tlx_next)),
-            inv: std::mem::transmute::<*const u8, tlx_native::native::InvFn>(f(tlx_inv)),
-            aprop: Some(std::mem::transmute::<*const u8, tlx_native::native::APropFn>(f(tlx_ap))),
-            next_all: Some(std::mem::transmute::<*const u8, tlx_native::native::NextAllFn>(f(tlx_next_all))),
-            inv_all: Some(std::mem::transmute::<*const u8, tlx_native::native::InvAllFn>(f(tlx_inv_all))),
-            n_regions,
-            regions_hash,
-            refops: refops.map(|t| t as std::sync::Arc<dyn tlx_native::mixed::RefOps>),
-        }
-    };
+    let entry = finalize_entry_points(&cx.module, entry_ids, n_regions, regions_hash, refops);
     let Cx { module, statics, .. } = cx;
     let keep = Keep { module: Some(module), _statics: statics };
     // SAFETY: the entry points implement the ABI for these sizes and live
     // as long as `keep`.
     let lib = unsafe { NativeLib::from_entry_points(Box::new(keep), words, action_names.to_vec(), inv_names.to_vec(), entry) };
     Ok(JitLibrary { lib, native, compile_time: t0.elapsed(), code_bytes })
+}
+
+struct AbiEntryIds {
+    init: FuncId,
+    next: FuncId,
+    next_all: FuncId,
+    inv: FuncId,
+    inv_all: FuncId,
+    aprop: FuncId,
+}
+
+fn finalize_entry_points(
+    module: &JITModule,
+    ids: AbiEntryIds,
+    n_regions: u32,
+    regions_hash: u64,
+    refops: Option<std::sync::Arc<crate::exec::refops::RefOpTable>>,
+) -> EntryPoints {
+    let f = |id: FuncId| module.get_finalized_function(id);
+    // SAFETY: the functions were defined with the signatures of the ABI
+    // entry points.
+    unsafe {
+        EntryPoints {
+            init: std::mem::transmute::<*const u8, tlx_native::native::InitFn>(f(ids.init)),
+            next: std::mem::transmute::<*const u8, tlx_native::native::NextFn>(f(ids.next)),
+            inv: std::mem::transmute::<*const u8, tlx_native::native::InvFn>(f(ids.inv)),
+            aprop: Some(std::mem::transmute::<*const u8, tlx_native::native::APropFn>(f(ids.aprop))),
+            next_all: Some(std::mem::transmute::<*const u8, tlx_native::native::NextAllFn>(f(ids.next_all))),
+            inv_all: Some(std::mem::transmute::<*const u8, tlx_native::native::InvAllFn>(f(ids.inv_all))),
+            n_regions,
+            regions_hash,
+            refops: refops.map(|t| t as std::sync::Arc<dyn tlx_native::mixed::RefOps>),
+        }
+    }
 }
 
 /// Only the fingerprint function of `words`-word states (for tests); the
@@ -480,6 +503,83 @@ pub fn fingerprint_fn(words: usize) -> Result<(Box<dyn std::any::Any>, unsafe ex
 }
 
 impl<'t> Cx<'t> {
+    /// Emit the ABI entry points (`tlx_init`, `tlx_next`, `tlx_next_all`,
+    /// `tlx_invariant`, `tlx_inv_all`, `tlx_action_property`).
+    #[allow(clippy::too_many_arguments)]
+    fn define_abi_entries(
+        &mut self,
+        ctx: &mut Context,
+        fbc: &mut FunctionBuilderContext,
+        init_id: FuncId,
+        act_ids: &[FuncId],
+        inv_ids: &[FuncId],
+        ap_ids: &[FuncId],
+        native: &NativeSet,
+        n_user_invs: usize,
+        words: usize,
+        code_bytes: &mut usize,
+    ) -> Result<AbiEntryIds, String> {
+        let ptr = I64;
+        let sig = |cx: &Cx, params: &[types::Type], ret: types::Type| {
+            let mut s = cx.module.make_signature();
+            s.params.extend(params.iter().map(|t| AbiParam::new(*t)));
+            s.returns.push(AbiParam::new(ret));
+            s
+        };
+        let init = self.trampoline(ctx, fbc, "tlx_init", sig(self, &[ptr, ptr], I32), init_id, code_bytes)?;
+        let next = self.dispatch_actions(
+            ctx,
+            fbc,
+            "tlx_next",
+            sig(self, &[ptr, ptr, ptr, I32], I32),
+            act_ids,
+            &native.actions,
+            words,
+            code_bytes,
+        )?;
+        let next_all = self.dispatch_next_all(
+            ctx,
+            fbc,
+            "tlx_next_all",
+            sig(self, &[ptr, ptr, ptr, I32, ptr], I32),
+            act_ids,
+            &native.actions,
+            words,
+            code_bytes,
+        )?;
+        let inv = self.dispatch(
+            ctx,
+            fbc,
+            "tlx_invariant",
+            sig(self, &[ptr, ptr, ptr, I32], I32),
+            inv_ids,
+            &native.invariants,
+            &[0, 1, 2],
+            code_bytes,
+        )?;
+        let inv_all = self.dispatch_inv_all(
+            ctx,
+            fbc,
+            "tlx_inv_all",
+            sig(self, &[ptr, ptr, ptr, I32, I32, ptr], I32),
+            inv,
+            &inv_ids[..n_user_invs],
+            &native.invariants[..n_user_invs],
+            code_bytes,
+        )?;
+        let aprop = self.dispatch(
+            ctx,
+            fbc,
+            "tlx_action_property",
+            sig(self, &[ptr, ptr, ptr, ptr, I32], I32),
+            ap_ids,
+            &native.action_properties,
+            &[0, 1, 2, 3],
+            code_bytes,
+        )?;
+        Ok(AbiEntryIds { init, next, next_all, inv, inv_all, aprop })
+    }
+
     /// Compile the function translated into `ctx` as `id`: later, with the
     /// others, in parallel (`flush`); at once when its machine code is
     /// printed (`TLX_JIT_DISASM`).
@@ -643,8 +743,10 @@ impl<'t> Cx<'t> {
         Ok((id, done.is_some(), done == Some(true)))
     }
 
-    /// A predicate: in mixed mode if possible (as `CGen::pred`), else whole
-    /// if possible, else its native prefix.
+    /// A predicate: when `planned_mode` is `Some(mode)` (from `NativePlan`),
+    /// emits that exact planned selection directly without speculative probing
+    /// and reports an error if JIT cannot honor it; otherwise (`jit::library`
+    /// without a full plan) probes mixed / whole / prefix locally.
     #[allow(clippy::too_many_arguments)]
     fn define_pred(
         &mut self,
@@ -653,11 +755,26 @@ impl<'t> Cx<'t> {
         name: &str,
         kind: Kind,
         p: &PredFn,
+        planned_mode: Option<PredMode>,
         what: impl Fn() -> String,
         code_bytes: &mut usize,
     ) -> Result<(FuncId, bool, bool), String> {
+        if let Some(mode) = planned_mode {
+            let bodies: Vec<(bool, Box<dyn FnOnce(&mut Gen) -> R<()>>)> = match mode {
+                PredMode::Mixed => vec![(true, Box::new(|g: &mut Gen| g.pred_whole(p)))],
+                PredMode::Whole => vec![(false, Box::new(|g: &mut Gen| g.pred_whole(p)))],
+                PredMode::Prefix(prefix) => vec![(false, Box::new(move |g: &mut Gen| g.pred_prefix_planned(p, prefix)))],
+                PredMode::Unsupported => Vec::new(),
+            };
+            let (id, ok, mixed) = self.define(ctx, fbc, name, kind, bodies, &what, code_bytes)?;
+            if mode != PredMode::Unsupported && !ok {
+                return Err(format!("JIT could not honor planned {}: {mode:?}", what()));
+            }
+            return Ok((id, ok, mixed));
+        }
         let mut bodies: Vec<(bool, Box<dyn FnOnce(&mut Gen) -> R<()>>)> = Vec::new();
-        if self.regions.as_ref().is_some_and(|r| r.oracle.mixes_pred(p)) {
+        let mix = self.regions.as_ref().and_then(|r| r.oracle).is_some_and(|o| o.mixes_pred(p));
+        if mix {
             bodies.push((true, Box::new(|g: &mut Gen| g.pred_whole(p))));
         }
         let probe = self.probe(kind, &p.temps, |g| g.bool_expr(&p.body).map(|_| ()));
@@ -673,11 +790,11 @@ impl<'t> Cx<'t> {
     }
 
     /// Whether an action / Init with body `f` is generated in mixed mode
-    /// (as in `CGen::action`).
+    /// (used only when called through `RegionPlan` without a full `NativePlan`).
     fn mixing_stmt(&self, f: Option<&ActionFn>, init: bool) -> bool {
-        match (&self.regions, f) {
-            (Some(r), Some(f)) if init => r.oracle.mixes_action(f),
-            (Some(r), Some(f)) => r.oracle.mixes_next(f),
+        match (self.regions.as_ref().and_then(|r| r.oracle), f) {
+            (Some(o), Some(f)) if init => o.mixes_action(f),
+            (Some(o), Some(f)) => o.mixes_next(f),
             _ => false,
         }
     }

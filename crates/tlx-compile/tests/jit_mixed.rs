@@ -19,7 +19,7 @@ use tlx_compile::cgen::CGen;
 use tlx_compile::enc::mixed::{FastRegions, HostRegions};
 use tlx_compile::enc::EncModel;
 use tlx_compile::lower::Lowerer;
-use tlx_compile::native_plan::{Mixed, NativeSet};
+use tlx_compile::native_plan::{build_plan, Mixed, NativeSet};
 use tlx_compile::settings::Settings;
 use tlx_compile::types::Typing;
 use tlx_native::build::{build, BuildOptions};
@@ -96,25 +96,26 @@ fn check(name: &str, body: &str, force: u32) {
     let typing = &lw.typing;
     let (names, inv_names) = (h.base.action_names(), h.base.invariant_names());
     let verified = tlx_compile::verify::Program::new(typing, init.as_ref(), &actions, &invariants, &aprops).expect("valid IR");
-    let lib = CGen::new(&verified).with_mixed(Mixed { oracle: &lw, force, loops: true }).library(names, inv_names);
-    assert!(lib.plan.native.mixed > 0 && !lib.plan.regions.is_empty(), "{name}: no regions");
-    let regions = lib.plan.region_plan(&lw);
-    let j = tlx_compile::jit::library(&verified, Some(regions), None, names, inv_names).expect("JIT library");
-    assert_eq!(key(&j.native), key(&lib.plan.native), "{name} force {force}: native functions");
+    let mixed_cfg = Mixed { oracle: &lw, force, loops: true };
+    let plan = build_plan(&verified, None, Some(&mixed_cfg));
+    assert!(plan.native.mixed > 0 && !plan.regions.is_empty(), "{name}: no regions");
+    let c_src = CGen::new(&verified).library(&plan, names, inv_names).expect("C library matches plan");
+    let j = tlx_compile::jit::library_with_plan(&verified, &plan, None, names, inv_names).expect("JIT library");
+    assert_eq!(key(&j.native), key(&plan.native), "{name} force {force}: native functions");
     assert_eq!(
         (j.lib.n_regions() as usize, j.lib.regions_hash()),
-        (lib.plan.regions.len(), lib.plan.regions.hash()),
+        (plan.regions.len(), plan.regions.hash()),
         "{name}: region table of the JIT library"
     );
 
     let scratch = tlx_testkit::TempDir::new("tlx-jit-mixed");
     let dir = scratch.child_path("cache");
     let prog = tlx_compile::exec::fast::Program::new(typing);
-    let slots = FastRegions::slots(&lib.plan.regions);
+    let slots = FastRegions::slots(&plan.regions);
     let host =
-        HostRegions { ip: &h.base.ip, typing, table: &lib.plan.regions, memo: 0, fast: Some(FastRegions { prog: &prog, progs: &slots }) };
-    let path = build(&lib.src, &BuildOptions { cache_dir: dir.clone(), ..Default::default() }).expect("generated C builds");
-    // SAFETY: CGen emitted this library from verified IR with lib.plan.regions;
+        HostRegions { ip: &h.base.ip, typing, table: &plan.regions, memo: 0, fast: Some(FastRegions { prog: &prog, progs: &slots }) };
+    let path = build(&c_src, &BuildOptions { cache_dir: dir.clone(), ..Default::default() }).expect("generated C builds");
+    // SAFETY: CGen emitted this library from verified IR with plan.regions;
     // host uses those signatures. The test compiler/cache are trusted.
     let c = unsafe { NativeLib::load_with(&path, Some(&host), None) }.expect("load against the region table");
     let (states, steps) = h.reachable(2000);
@@ -204,5 +205,66 @@ fn jit_search_matches_the_interpreter() {
 fn tiered_search_matches_the_interpreter() {
     for (name, body) in [("JitMixedSets", SETS), ("JitMixedLoops", LOOPS)] {
         search(name, body, &[("TLX_CC_DELAY_MS", "0"), ("TLX_MIXED_ADAPT", "0")]);
+    }
+}
+
+/// Fused `tlx_next_all` tau-prioritization (`TLX_OK_EMITTED` / `OK_EMITTED`)
+/// agrees between C and JIT built from the exact same `NativePlan`.
+#[test]
+fn fused_next_all_ok_emitted_parity_between_c_and_jit() {
+    const PRIO: &str = r#"EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Tau == x < 1 /\ x' = x + 1 /\ y' = y
+Step == y < 2 /\ x' = x /\ y' = y + 1
+Next == Tau \/ Step
+Inv == x <= 1 /\ y <= 2
+"#;
+    const PRIO_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let src = module("OkEmittedParity", PRIO);
+    let h = Harness::new(&src, PRIO_CFG);
+    let verified =
+        tlx_compile::verify::Program::new(&h.typing, h.init.as_ref(), &h.actions, &h.invariants, &h.aprops).expect("valid lowered IR");
+    let names = h.base.action_names();
+    let inv_names = h.base.invariant_names();
+    let plan = build_plan(&verified, None, None);
+    assert_eq!(plan.native.actions, vec![true, true]);
+
+    let c_src = CGen::new(&verified).library(&plan, names, inv_names).expect("C library");
+    assert!(c_src.contains("TLX_OK_EMITTED"), "generated C must reference shared TLX_OK_EMITTED ABI constant");
+    assert!(!c_src.contains("ACT_OK_EMITTED"), "generated C must not define local ACT_OK_EMITTED");
+
+    let j = tlx_compile::jit::library_with_plan(&verified, &plan, None, names, inv_names).expect("JIT library");
+    assert_eq!(key(&j.native), key(&plan.native));
+
+    let scratch = tlx_testkit::TempDir::new("tlx-ok-emitted");
+    let dir = scratch.child_path("cache");
+    let path = build(&c_src, &BuildOptions { cache_dir: dir, ..Default::default() }).expect("generated C builds");
+    // SAFETY: CGen emitted this library from verified IR without regions/refops;
+    // the test compiler and cache directory are trusted.
+    let c = unsafe { NativeLib::load(&path) }.expect("load C library");
+
+    // State (0, 0): action 0 (`Tau`) emits -> with prio_count=1, both C and JIT
+    // short-circuit via `OK_EMITTED` and skip action 1 (`Step`).
+    let s0 = h.encode(&[tlx_value::Value::Int(0), tlx_value::Value::Int(0)]).unwrap();
+    // State (1, 0): action 0 (`Tau`) emits nothing -> both fall through to action 1 (`Step`).
+    let s1 = h.encode(&[tlx_value::Value::Int(1), tlx_value::Value::Int(0)]).unwrap();
+
+    for (label, state) in [("tau_emits", &s0), ("tau_disabled", &s1)] {
+        for prio in [0u32, 1u32] {
+            let (mut cs, mut cr) = (Vec::new(), Vec::new());
+            let (mut js, mut jr) = (Vec::new(), Vec::new());
+            let c_res = c.next_all_flat(state, prio, &mut cs, &mut cr);
+            let j_res = j.lib.next_all_flat(state, prio, &mut js, &mut jr);
+            assert_eq!(c_res, j_res, "{label} prio={prio}: NextAllResult");
+            assert_eq!(cs, js, "{label} prio={prio}: emitted states");
+            assert_eq!(cr, jr, "{label} prio={prio}: action runs");
+            if label == "tau_emits" && prio == 1 {
+                assert_eq!(cr, vec![(0, 1)], "tau action 0 must short-circuit via OK_EMITTED");
+            }
+            if label == "tau_disabled" && prio == 1 {
+                assert_eq!(cr, vec![(1, 1)], "disabled tau action 0 must fall through to action 1");
+            }
+        }
     }
 }

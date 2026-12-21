@@ -102,9 +102,10 @@ fn cps_then_helper_outlining_and_static_dedup() {
 
     // 3. Generated C source must deduplicate identical `static const` array initializers.
     let verified = Program::new(&h.typing, h.init.as_ref(), &h.actions, &h.invariants, &h.aprops).expect("verified program");
-    let lib = CGen::new(&verified).library(h.base.action_names(), h.base.invariant_names());
+    let plan = tlx_compile::native_plan::build_plan(&verified, None, None);
+    let src = CGen::new(&verified).library(&plan, h.base.action_names(), h.base.invariant_names()).expect("C library");
     let mut seen_inits: HashSet<(String, String)> = HashSet::new();
-    for line in lib.src.lines() {
+    for line in src.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("static const ") && trimmed.contains("[] = {") {
             let (lhs, rhs) = trimmed.split_once("[] = ").unwrap();

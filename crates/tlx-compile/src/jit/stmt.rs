@@ -851,65 +851,67 @@ impl Gen<'_, '_, '_> {
     /// its words as values (`Gen::materialize`), or written into a buffer.
     /// (`q` is less than the cardinality of `elem`.)
     pub(super) fn unrank(&mut self, elem: &Shape, q: Value) -> R<Value> {
-        if elem.is_scalar() {
-            let c = elem.cardinality().unwrap_or(1);
-            let ds: Vec<Known> = self.digits(&[c], q, c).into_iter().map(Known::Val).collect();
-            let (ws, _) = self.pack_digits(elem, &ds, 0);
-            return Ok(self.materialize(&ws));
-        }
-        if let Some(r) = crate::lower::flat_radices(elem) {
-            let ds: Vec<Known> = self.digits(&r, q, r.iter().product()).into_iter().map(Known::Val).collect();
-            let (ws, bits) = self.pack_digits(elem, &ds, 0);
-            let p = self.materialize(&ws);
-            self.know_bits(p, bits);
-            return Ok(p);
-        }
-        if let Some(arms) = crate::lower::union_radices(elem) {
-            // Tag, then the arm's digits, zero-padded (all zero if out of range).
-            let Shape::Union(arm_shapes) = elem else { unreachable!() };
-            let w = self.cx.ty.words(self.find_sid(elem)?) as usize;
-            let done = self.b.create_block();
-            let params: Vec<Value> = (0..w).map(|_| self.b.append_block_param(done, I64)).collect();
-            let mut q = q;
-            for (i, r) in arms.iter().enumerate() {
-                let card: u64 = r.iter().product();
-                let (yes, no_) = (self.b.create_block(), self.b.create_block());
-                let c = self.cmp_imm(IntCC::UnsignedLessThan, q, card as i64);
-                self.brif(c, yes, &[], no_, &[]);
-                self.switch(yes);
-                let ds: Vec<Known> = self.digits(r, q, card).into_iter().map(Known::Val).collect();
-                let (arm_ws, _) = self.pack_digits(&arm_shapes[i], &ds, 1);
-                let mut args = vec![self.iconst(i as i64)];
-                for kw in arm_ws {
-                    args.push(match kw {
-                        Known::Const(c) => self.iconst(c as i64),
-                        Known::Val(v) => v,
-                    });
-                }
-                while args.len() < w {
-                    args.push(self.iconst(0));
-                }
-                let args: Vec<_> = args.into_iter().map(|v| v.into()).collect();
-                self.b.ins().jump(done, &args);
-                self.switch(no_);
-                q = self.b.ins().iadd_imm(q, -(card as i64));
+        use crate::native_plan::UnrankKind;
+        let plan = crate::native_plan::plan_unrank(self.cx.ty, elem).map_err(super::Unsupported)?;
+        match plan.kind {
+            UnrankKind::Scalar { card } => {
+                let ds: Vec<Known> = self.digits(&[card], q, card).into_iter().map(Known::Val).collect();
+                let (ws, _) = self.pack_digits(elem, &ds, 0);
+                Ok(self.materialize(&ws))
             }
-            let zero = self.iconst(0);
-            let args: Vec<_> = (0..w).map(|_| zero.into()).collect();
-            self.b.ins().jump(done, &args);
-            self.switch(done);
-            let ws: Vec<Known> = params.into_iter().map(Known::Val).collect();
-            return Ok(self.materialize(&ws));
+            UnrankKind::Flat { radices } => {
+                let ds: Vec<Known> = self.digits(&radices, q, radices.iter().product()).into_iter().map(Known::Val).collect();
+                let (ws, bits) = self.pack_digits(elem, &ds, 0);
+                let p = self.materialize(&ws);
+                self.know_bits(p, bits);
+                Ok(p)
+            }
+            UnrankKind::UnionFlat { arms } => {
+                // Tag, then the arm's digits, zero-padded (all zero if out of range).
+                let Shape::Union(arm_shapes) = elem else { unreachable!() };
+                let w = plan.words;
+                let done = self.b.create_block();
+                let params: Vec<Value> = (0..w).map(|_| self.b.append_block_param(done, I64)).collect();
+                let mut q = q;
+                for (i, r) in arms.iter().enumerate() {
+                    let card: u64 = r.iter().product();
+                    let (yes, no_) = (self.b.create_block(), self.b.create_block());
+                    let c = self.cmp_imm(IntCC::UnsignedLessThan, q, card as i64);
+                    self.brif(c, yes, &[], no_, &[]);
+                    self.switch(yes);
+                    let ds: Vec<Known> = self.digits(r, q, card).into_iter().map(Known::Val).collect();
+                    let (arm_ws, _) = self.pack_digits(&arm_shapes[i], &ds, 1);
+                    let mut args = vec![self.iconst(i as i64)];
+                    for kw in arm_ws {
+                        args.push(match kw {
+                            Known::Const(c) => self.iconst(c as i64),
+                            Known::Val(v) => v,
+                        });
+                    }
+                    while args.len() < w {
+                        args.push(self.iconst(0));
+                    }
+                    let args: Vec<_> = args.into_iter().map(|v| v.into()).collect();
+                    self.b.ins().jump(done, &args);
+                    self.switch(no_);
+                    q = self.b.ins().iadd_imm(q, -(card as i64));
+                }
+                let zero = self.iconst(0);
+                let args: Vec<_> = (0..w).map(|_| zero.into()).collect();
+                self.b.ins().jump(done, &args);
+                self.switch(done);
+                let ws: Vec<Known> = params.into_iter().map(Known::Val).collect();
+                Ok(self.materialize(&ws))
+            }
+            UnrankKind::Nested(node) => {
+                let w = plan.words;
+                let buf = self.buf(w);
+                let out = self.addr(buf);
+                self.zero(out, w);
+                self.emit_unrank_node(&node, q, out, 0);
+                Ok(out)
+            }
         }
-        if crate::lower::rankable(elem) {
-            let w = self.cx.ty.words(self.find_sid(elem)?) as usize;
-            let buf = self.buf(w);
-            let out = self.addr(buf);
-            self.zero(out, w);
-            self.unrank_nested(elem, q, out, 0)?;
-            return Ok(out);
-        }
-        no("bitset of composite elements")
     }
 
     /// The digits of `q` in mixed radix `radices` (most significant first).
@@ -926,85 +928,66 @@ impl Gen<'_, '_, '_> {
         ds
     }
 
-    fn unrank_nested(&mut self, s: &Shape, q: Value, out: Value, off: usize) -> R<()> {
-        match s {
-            Shape::Int { .. } | Shape::Atom(_) | Shape::Bool => {
-                if tlx_layout::layout::words(s) > 0 {
+    fn emit_unrank_node(&mut self, node: &crate::native_plan::UnrankNode, q: Value, out: Value, off: usize) {
+        use crate::native_plan::{UnrankFieldTarget, UnrankNode};
+        match node {
+            UnrankNode::Word { has_word } => {
+                if *has_word {
                     self.store(q, out, off);
                 }
             }
-            // A set whose rank is its bitset (none: a set over an empty
-            // universe has no words).
-            Shape::Set { .. } if crate::lower::word_ranked_set(s) => {
-                if self.cx.ty.words(self.find_sid(s)?) > 0 {
-                    self.store(q, out, off);
-                }
-            }
-            Shape::Set { .. } if crate::lower::interval_ranked_set(s) => {
-                let tbl_words = crate::lower::interval_unrank_table(s).expect("interval_ranked_set");
-                let arr = self.cx.statics.words(&tbl_words);
+            UnrankNode::IntervalSet { table } => {
+                let arr = self.cx.statics.words(table);
                 let base = self.iconst(arr);
                 let p = self.index(base, q, 1);
                 let val = self.load(p, 0);
                 self.store(val, out, off);
             }
-            Shape::Set { elem, witness: tlx_layout::SetWitness::Interval, .. } if **elem == Shape::Never => {}
-            Shape::Tuple(_) | Shape::Record(_) => {
-                let parts: Vec<Shape> = match s {
-                    Shape::Tuple(es) => es.to_vec(),
-                    Shape::Record(fs) => fs.iter().map(|(_, f)| f.clone()).collect(),
-                    _ => unreachable!(),
-                };
-                let fl = FieldLayout::of_shape(s).expect("Tuple or Record");
+            UnrankNode::EmptyIntervalSet => {}
+            UnrankNode::Product(fields) => {
                 let mut q = q;
-                for (p, loc) in parts.iter().zip(fl.locs.iter().copied()).rev() {
-                    let Some(c) = p.cardinality() else { return no("unranked part without cardinality") };
-                    let v = self.b.ins().urem_imm(q, c as i64);
-                    q = self.b.ins().udiv_imm(q, c as i64);
-                    match loc {
-                        FieldLoc::Bits(pos) => {
-                            if p.is_scalar() || crate::lower::word_ranked_set(p) {
-                                self.store_bitpos(out, pos.offset_words(off), v);
-                            } else {
-                                let tmp = self.buf(1);
-                                let tp = self.addr(tmp);
-                                let z = self.iconst(0);
-                                self.store(z, tp, 0);
-                                self.unrank_nested(p, v, tp, 0)?;
-                                let packed = self.load(tp, 0);
-                                self.store_bitpos(out, pos.offset_words(off), packed);
-                            }
+                for field in fields {
+                    let v = self.b.ins().urem_imm(q, field.card as i64);
+                    q = self.b.ins().udiv_imm(q, field.card as i64);
+                    match &field.target {
+                        UnrankFieldTarget::BitsDirect(pos) => {
+                            self.store_bitpos(out, pos.offset_words(off), v);
                         }
-                        FieldLoc::Words(w) => {
-                            if tlx_layout::layout::words(p) > 0 {
-                                self.unrank_nested(p, v, out, off + w)?;
-                            }
+                        UnrankFieldTarget::BitsScratch { pos, inner } => {
+                            let tmp = self.buf(1);
+                            let tp = self.addr(tmp);
+                            let z = self.iconst(0);
+                            self.store(z, tp, 0);
+                            self.emit_unrank_node(inner, v, tp, 0);
+                            let packed = self.load(tp, 0);
+                            self.store_bitpos(out, pos.offset_words(off), packed);
                         }
+                        UnrankFieldTarget::Words { word_off, inner } => {
+                            self.emit_unrank_node(inner, v, out, off + word_off);
+                        }
+                        UnrankFieldTarget::Skip => {}
                     }
                 }
             }
-            Shape::Union(arms) => {
+            UnrankNode::Union(arms) => {
                 let done = self.b.create_block();
                 let mut q = q;
-                for (i, a) in arms.iter().enumerate() {
-                    let Some(c) = a.cardinality() else { return no("unranked arm without cardinality") };
+                for (i, (card, inner)) in arms.iter().enumerate() {
                     let (yes, no_) = (self.b.create_block(), self.b.create_block());
-                    let cnd = self.cmp_imm(IntCC::UnsignedLessThan, q, c as i64);
+                    let cnd = self.cmp_imm(IntCC::UnsignedLessThan, q, *card as i64);
                     self.brif(cnd, yes, &[], no_, &[]);
                     self.switch(yes);
                     let iv = self.iconst(i as i64);
                     self.store(iv, out, off);
-                    self.unrank_nested(a, q, out, off + 1)?;
+                    self.emit_unrank_node(inner, q, out, off + 1);
                     self.b.ins().jump(done, &[]);
                     self.switch(no_);
-                    q = self.b.ins().iadd_imm(q, -(c as i64));
+                    q = self.b.ins().iadd_imm(q, -(*card as i64));
                 }
                 self.b.ins().jump(done, &[]);
                 self.switch(done);
             }
-            _ => return no("bitset of composite elements"),
         }
-        Ok(())
     }
 
     pub(super) fn find_sid(&self, s: &Shape) -> R<ShapeId> {
