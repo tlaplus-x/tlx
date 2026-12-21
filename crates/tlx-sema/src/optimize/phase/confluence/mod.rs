@@ -54,6 +54,8 @@ pub struct ConfluencePlan {
     pub names: Vec<String>,
     /// Standalone Lean 4 certificate (`ConfluenceCertificate.lean` + `GeneratedConfluence`).
     pub certificate: String,
+    /// Exhaustive typed family of [`Self::certificate`].
+    pub cert_kind: super::ProofCertKind,
 }
 
 /// Derive a certified tau-confluence prioritization plan for a model whose
@@ -127,7 +129,7 @@ pub fn confluence_reduction_avoiding(
     let open_cert = output::emit(program, &analysis)?;
     let certificate = expand.attach_const_subst(open_cert)?;
     let names = summarize_action_names(analysis.tau_original_indices.iter().map(|&idx| actions[idx].name.as_str()));
-    Some(ConfluencePlan { tau_actions: analysis.tau_original_indices, names, certificate })
+    Some(ConfluencePlan { tau_actions: analysis.tau_original_indices, names, certificate, cert_kind: super::ProofCertKind::Confluence })
 }
 
 /// Shared confluence HIR gate, forward domain inference, and slot analysis

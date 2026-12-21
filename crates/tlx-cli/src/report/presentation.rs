@@ -33,7 +33,7 @@ pub(super) fn print_continued<T: Tier>(r: &Report<T::State>, saved_continued: Op
                 out::error(code::TLC_DEADLOCK_REACHED, "Deadlock reached.");
                 print_trace::<T>(&cv.trace, saved, cv.trace_note.as_deref(), None, view);
             }
-            Outcome::TemporalViolated { properties, counterexample } => {
+            Outcome::TemporalViolated { properties, counterexample, .. } => {
                 out::error(code::TLC_TEMPORAL_PROPERTY_VIOLATED, &live::violation_message(properties));
                 print!("{counterexample}");
             }
@@ -110,7 +110,7 @@ fn outcome<T: Tier>(
     let code = match &r.outcome {
         Outcome::Ok => {
             match &live {
-                Some((live::Liveness::Violated(name, trace), d)) => {
+                Some((live::Liveness::Violated(name, trace, _), d)) => {
                     temporal_violation(name, trace);
                     liveness_done(*d);
                     EXIT_LIVENESS
@@ -170,7 +170,7 @@ fn outcome<T: Tier>(
             out::error(code::TLC_INVARIANT_VIOLATED_BEHAVIOR, &format!("Invariant {name} is violated."));
             EXIT_INVARIANT
         }
-        Outcome::TemporalViolated { properties, counterexample } => {
+        Outcome::TemporalViolated { properties, counterexample, .. } => {
             temporal_violation(properties, counterexample);
             // A violation found during the search (a finite prefix that
             // reaches an accepting sink of the tableau): TLC reports it with

@@ -20,8 +20,10 @@ pub enum Liveness {
     Holds,
     /// A property is violated: the names of the properties the
     /// counterexample violates (as TLC: see `violated_names`; with VIEW or
-    /// SYMMETRY possibly none) and the rendered counterexample.
-    Violated(Vec<String>, String),
+    /// SYMMETRY possibly none), the rendered counterexample, and optionally
+    /// the concrete lasso witness (captured when `-dumpTrace` or
+    /// `TLX_PARANOID=1` is active).
+    Violated(Vec<String>, String, Option<crate::dump_trace::Lasso>),
     /// Checking failed (an error of the model, or of the checker: a
     /// `ModelError` of kind `General`).
     Error(tlx_runtime::ModelError),
@@ -225,14 +227,13 @@ pub(crate) fn rendered<S>(base: &InterpModel, r: LiveResult<S>, view: &TraceView
 }
 
 /// The violation of the properties `names`, found checking formula `f`,
-/// with the rendered counterexample `out` and the lasso it shows
-/// (`stuttering`: whether its cycle is, and is warned about). The lasso is
-/// kept for `-dumpTrace`.
+/// with the rendered counterexample `out` and optional structured lasso
+/// (`stuttering`: whether its cycle is, and is warned about).
 fn violated(
     base: &InterpModel,
     names: Vec<String>,
     f: &tlx_live::Ltl,
-    (mut out, lasso): (String, crate::dump_trace::Lasso),
+    (mut out, lasso): (String, Option<crate::dump_trace::Lasso>),
     stuttering: bool,
 ) -> Liveness {
     let live = &base.live;
@@ -248,14 +249,13 @@ fn violated(
             );
         }
     }
-    crate::dump_trace::keep_lasso(&out, lasso);
-    Liveness::Violated(names, out)
+    Liveness::Violated(names, out, lasso)
 }
 
 /// TLC's rendering of the liveness counterexample `l`: the prefix and the
 /// cycle, each state labeled by the step into it, closed by "Back to state
 /// k: <A>" (or "Stuttering").
-fn render<S>(l: &tlx_runtime::liveness::Lasso<S>, view: &TraceView<S>) -> (String, crate::dump_trace::Lasso) {
+fn render<S>(l: &tlx_runtime::liveness::Lasso<S>, view: &TraceView<S>) -> (String, Option<crate::dump_trace::Lasso>) {
     use crate::out;
     let mut text =
         out::format(out::code::TLC_COUNTER_EXAMPLE, out::Class::Error, "The following behavior constitutes a counter-example:\n");
@@ -285,7 +285,8 @@ fn render<S>(l: &tlx_runtime::liveness::Lasso<S>, view: &TraceView<S>) -> (Strin
         text += &out::back_to_state(l.cycle + 1, &label(l.close));
         action(Some(l.close))
     };
-    (text, crate::dump_trace::Lasso { states, back_to: l.cycle + 1, back })
+    let lasso = capture.then_some(crate::dump_trace::Lasso { states, back_to: l.cycle + 1, back });
+    (text, lasso)
 }
 
 /// Whether TLC may report a violation of a temporal property of `base`
@@ -312,12 +313,10 @@ pub fn find_error<T: Tier>(
     let level = |s: &T::State| m.level(s);
     let atoms = InterpSearchAtoms { base, values: &values, level: &level };
     // (The search printed already.)
-    let printing = !base.ip.print_suppressed();
-    base.ip.set_suppress_print(true);
     // (The first search's TLCSet("exit", TRUE) would stop this one at
     // once: each requests it where TLC does.)
-    let found = tlx_runtime::liveness::find_error(m, &input, m, &atoms, opts, early, &|| base.ip.undo_exit());
-    base.ip.set_suppress_print(!printing);
+    let found =
+        base.ip.with_suppressed_print(|| tlx_runtime::liveness::find_error(m, &input, m, &atoms, opts, early, &|| base.ip.undo_exit()));
     let mut found = found?;
     let Some(fired) = found.fired else { return Some((found.report, None)) };
     // Decode any retained `-continue` traces into owned `Value`s before
@@ -326,7 +325,9 @@ pub fn find_error<T: Tier>(
     // (TLC names the violated properties where its search stopped.)
     crate::report::record_search_stats(base, &found.report);
     let outcome = match rendered(base, fired.result(&input), view, false) {
-        Liveness::Violated(properties, counterexample) => tlx_runtime::Outcome::TemporalViolated { properties, counterexample },
+        Liveness::Violated(properties, counterexample, lasso) => {
+            tlx_runtime::Outcome::TemporalViolated { properties, counterexample, lasso: lasso.map(Box::new) }
+        }
         Liveness::Error(e) => tlx_runtime::Outcome::Error(e),
         Liveness::OutOfMemory(message) => tlx_runtime::Outcome::Error(tlx_runtime::ModelError::new(message)),
         Liveness::Holds => unreachable!("a violation"),

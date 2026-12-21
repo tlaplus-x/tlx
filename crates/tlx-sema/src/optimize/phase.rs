@@ -63,8 +63,8 @@ pub use history::{history_projection, history_projection_with_spec};
 pub use ordered::{ordered_projection, ordered_projection_with_spec, OrderedHistory, OrderedPlan, OrderedShape};
 pub use sequence::{sequence_length_projection, sequence_length_projection_with_spec};
 pub use spec::{
-    CertifiedSymmetry, CheckSpec, FieldProjection, ScalarsetLayout, SymGroup, SymGroupKind, SymSubgroup, TemporalFairness, TemporalSpec,
-    AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
+    CertifiedSymmetry, CheckSpec, FieldProjection, ProofCertKind, ProofCertificate, ScalarsetLayout, SymGroup, SymGroupKind, SymSubgroup,
+    TemporalFairness, TemporalSpec, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
 };
 pub use sym_groups::bounded_perm_group_order;
 pub use sym_norm::{
@@ -180,6 +180,7 @@ pub fn phase_projection_with_spec_avoiding(
     }
     if let Some(c) = cert {
         p.certificate = Some(expand.attach_const_subst(c)?);
+        p.cert_kind = Some(ProofCertKind::PhaseField);
     }
     Some(p)
 }
@@ -205,7 +206,7 @@ pub fn symmetry_view_certificate_with_spec(
     span: Span,
 ) -> Option<String> {
     let typed = model_groups(groups);
-    symmetry_view_certificate_with_typed_groups(program, cfg, init, next, spec, &typed, retained, span)
+    symmetry_view_certificate_with_typed_groups(program, cfg, init, next, spec, &typed, retained, span).map(|c| c.lean)
 }
 
 /// Typed-group counterpart of [`symmetry_view_certificate_with_spec`]. Both
@@ -221,14 +222,15 @@ pub fn symmetry_view_certificate_with_typed_groups(
     groups: &[SymGroup],
     retained: &[VarId],
     span: Span,
-) -> Option<String> {
+) -> Option<ProofCertificate> {
     let unique =
         !retained.is_empty() && retained.iter().enumerate().all(|(i, v)| v.idx() < program.vars.len() && !retained[..i].contains(v));
     if !unique {
         return None;
     }
     if retained.len() == program.vars.len() {
-        return symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, groups);
+        return symmetry_certificate_with_typed_groups_and_layout(program, cfg, init, next, spec, groups)
+            .map(|c| ProofCertificate::new(c.kind, c.certificate));
     }
     let flat = Expr::new(ExprKind::Tuple(retained.iter().map(|&v| Expr::new(ExprKind::Var(v), span)).collect()), span);
     symmetry_projection_certificate_with_typed_groups(program, cfg, init, next, spec, groups, &flat)

@@ -209,6 +209,41 @@ pub fn config_section(src: &str, name: &str) -> String {
     body.join("\n").trim().to_string()
 }
 
+/// Locate the configuration file for `spec`: an explicit `-config` path or
+/// `Spec.cfg`. A relative path that does not exist in the current directory is
+/// resolved relative to `spec`'s directory. A `-config` name without a `.cfg`
+/// or `.tla` extension that does not exist as given gets `.cfg` appended
+/// (matching TLC's `ModelConfig` lookup).
+pub fn resolve_cfg_path(spec: &std::path::Path, config: Option<&std::path::Path>) -> std::path::PathBuf {
+    let p = config.map_or_else(|| spec.with_extension("cfg"), std::path::Path::to_path_buf);
+    let in_spec_dir = |p: &std::path::Path| {
+        if p.is_relative() && !p.exists() {
+            spec.parent().unwrap_or(std::path::Path::new(".")).join(p)
+        } else {
+            p.to_path_buf()
+        }
+    };
+    let found = in_spec_dir(&p);
+    let known = matches!(p.extension().and_then(|e| e.to_str()), Some("cfg" | "tla"));
+    if !found.exists() && !known {
+        let mut with_ext = p.into_os_string();
+        with_ext.push(".cfg");
+        return in_spec_dir(std::path::Path::new(&with_ext));
+    }
+    found
+}
+
+/// Read the configuration text at `path`: the file verbatim, or the
+/// `---- CONFIG Name ----` section of a `.tla` file (TLC's
+/// `MonolithSpecExtractor`, where `Name` is the file name without `.tla`).
+pub fn read_cfg_text(path: &std::path::Path) -> std::io::Result<String> {
+    let text = std::fs::read_to_string(path)?;
+    match (path.extension().and_then(|e| e.to_str()), path.file_stem().and_then(|n| n.to_str())) {
+        (Some("tla"), Some(name)) => Ok(config_section(&text, name)),
+        _ => Ok(text),
+    }
+}
+
 pub fn parse_cfg(src: &str) -> Result<Config, Vec<Diagnostic>> {
     let (tokens, mut diags) = lex(src);
     let mut parser = Parser { tokens, pos: 0, diags: Vec::new(), cfg: Config::default(), seen: Vec::new() };

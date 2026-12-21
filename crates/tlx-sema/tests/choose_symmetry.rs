@@ -736,6 +736,7 @@ fn typed_choose_cert(name: &str, spec: &str, cfg: &str, inv_names: &[&str], grou
     let next = root_expr("Next");
     let obs: Vec<Expr> = inv_names.iter().map(|n| root_expr(n)).collect();
     choose_symmetry_certificate_with_typed_groups(&p, &parse_cfg(cfg).unwrap(), &init, &next, CheckSpec::invariants_only(&obs), groups)
+        .map(|c| c.lean)
 }
 
 #[test]

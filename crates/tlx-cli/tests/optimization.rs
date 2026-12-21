@@ -26,6 +26,52 @@ fn certified_export_emits_proof_and_never_overwrites_artifacts() {
 }
 
 #[test]
+fn optimize_loads_monolith_tla_and_spec_relative_config() {
+    let dir = tlx_testkit::TempDir::new("optimization-cfg-loading");
+    let sub = dir.join("specs");
+    std::fs::create_dir(&sub).unwrap();
+    let monolith = format!("{SPEC}\n---- CONFIG Monolith ----\n{CFG}====\n").replace("MODULE Counter", "MODULE Monolith");
+    std::fs::write(sub.join("Monolith.tla"), monolith).unwrap();
+
+    // Monolith `.tla` with spec-relative `-config Monolith.tla` run from parent directory.
+    let run =
+        tlx_testkit::tlx!().args(["optimize", "specs/Monolith.tla", "-config", "Monolith.tla", "-output", "out_monolith"]).dir(&dir).run();
+    assert_eq!(run.code, 0, "{}", run.text());
+    for file in ["Optimized.tla", "Optimized.cfg", "Optimization.lean", "optimization.txt"] {
+        assert!(dir.join("out_monolith").join(file).exists(), "missing {file}");
+    }
+
+    // Spec-relative extension-less `-config Alt` resolves `specs/Alt.cfg`.
+    std::fs::write(sub.join("Counter.tla"), SPEC).unwrap();
+    std::fs::write(sub.join("Alt.cfg"), CFG).unwrap();
+    let run = tlx_testkit::tlx!().args(["optimize", "specs/Counter.tla", "-config", "Alt", "-output", "out_rel"]).dir(&dir).run();
+    assert_eq!(run.code, 0, "{}", run.text());
+    for file in ["Optimized.tla", "Optimized.cfg", "Optimization.lean", "optimization.txt"] {
+        assert!(dir.join("out_rel").join(file).exists(), "missing {file}");
+    }
+}
+
+#[test]
+fn optimize_rejects_big_integer_and_decimal_literals() {
+    let big_spec = "---- MODULE BigInt ----\nEXTENDS Naturals\nVARIABLE c\nInit == c = 0\nNext == c' = c + 1 \\/ c' = 0\nInv == c < 2147483648\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("optimization-big-int", big_spec, CFG);
+    let run = tlx_testkit::tlx!().args(["optimize", "BigInt.tla", "-output", "out"]).dir(&dir).run();
+    assert_eq!(run.code, 2, "{}", run.text());
+    assert!(run.stderr.contains("TLC can't handle a number this big."), "{}", run.text());
+    assert!(run.stderr.contains("2147483648"), "{}", run.text());
+    assert!(!dir.join("out").exists(), "rejected run must not create output directory");
+
+    let real_spec =
+        "---- MODULE RealLit ----\nEXTENDS Naturals\nVARIABLE c\nInit == c = 0\nNext == c' = c + 1 \\/ c' = 0\nInv == c < 1.5\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("optimization-real-lit", real_spec, CFG);
+    let run = tlx_testkit::tlx!().args(["optimize", "RealLit.tla", "-output", "out"]).dir(&dir).run();
+    assert_eq!(run.code, 2, "{}", run.text());
+    assert!(run.stderr.contains("TLC can't handle real numbers."), "{}", run.text());
+    assert!(run.stderr.contains("1.5"), "{}", run.text());
+    assert!(!dir.join("out").exists(), "rejected run must not create output directory");
+}
+
+#[test]
 fn compatibility_flags_cannot_silently_enable_optimization() {
     for args in [vec!["optimize", "-tlc"], vec!["check", "-abstract"]] {
         let run = tlx_testkit::tlx!().args(args).run();

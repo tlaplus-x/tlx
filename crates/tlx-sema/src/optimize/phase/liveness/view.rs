@@ -272,6 +272,7 @@ impl Analysis<'_> {
             view: Expr::new(ExprKind::Tuple(values), span),
             fields,
             certificate: None,
+            cert_kind: None,
             mathematical_counter_arithmetic: false,
         })
     }
@@ -333,6 +334,7 @@ impl Analysis<'_> {
             view: Expr::new(ExprKind::Tuple(values), ctrl_span),
             fields,
             certificate: None,
+            cert_kind: None,
             mathematical_counter_arithmetic: false,
         })
     }

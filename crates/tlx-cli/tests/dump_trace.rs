@@ -141,3 +141,24 @@ fn stuttering_at_the_initial_state_as_tlc() {
     let tla = r#"[action |-> {<<<<1, [x |-> 0]>>, [name |-> "UnnamedAction", location |-> [beginLine |-> 0, beginColumn |-> 0, endLine |-> 0, endColumn |-> 0, module |-> "--TLA+ BUILTINS--"]], <<1, [x |-> 0]>>>>}, state |-> {<<1, [x |-> 0]>>}]"#;
     check_lasso("L3", spec, json, tla);
 }
+
+#[test]
+fn lasso_dump_trace_with_paranoid_across_search_and_simulation() {
+    // Exercise direct structured `TemporalLasso` plumbing across both
+    // exhaustive search (`live::Liveness::Violated`) and simulation
+    // (`Outcome::TemporalViolated`) under `TLX_PARANOID=1` + `-dumpTrace`.
+    for (label, args, env) in [
+        ("interp", &["-interp"][..], &[("TLX_PARANOID", "1")][..]),
+        ("compile", &["-compile"][..], &[("TLX_PARANOID", "1"), ("TLX_PRERUN_REUSE", "0")][..]),
+        ("sim-interp", &["-interp", "-simulate", "num=5", "-depth", "20", "-seed", "1"][..], &[("TLX_PARANOID", "1")][..]),
+        ("sim-compile", &["-compile", "-simulate", "num=5", "-depth", "20", "-seed", "1"][..], &[("TLX_PARANOID", "1")][..]),
+    ] {
+        let (code, out, j, t) = run_live("L1", L1, args, env);
+        assert_eq!(code, 13, "{label}: {out}");
+        let json = j.unwrap_or_else(|| panic!("{label}: missing t.json\n{out}"));
+        let tla = t.unwrap_or_else(|| panic!("{label}: missing tt.tla\n{out}"));
+        assert!(json.contains("\"counterexample\""), "{label}: {json}");
+        assert!(tla.contains("CounterExample =="), "{label}: {tla}");
+        assert!(out.contains("\"CounterExample written: t.json\"") && out.contains("\"CounterExample written: tt.tla\""), "{label}: {out}");
+    }
+}

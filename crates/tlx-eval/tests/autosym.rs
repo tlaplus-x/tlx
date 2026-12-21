@@ -640,7 +640,7 @@ fn verify_model_lean(label: &str, model: &InterpModel, group: &str) {
         Some("keyed-symmetry"),
         &[group.to_string()],
         model.view_expr(),
-        model.projection_certificate(),
+        model.projection_certificate_with_kind(),
         model.ordered_projection(),
         model.mathematical_counter_arithmetic(),
     );

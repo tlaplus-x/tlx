@@ -64,11 +64,13 @@ pub fn history_projection_with_spec(
             .enumerate()
             .map(|(j, v)| if i == j { summary.clone() } else { Expr::new(ExprKind::Var(VarId(j as u32)), v.span) })
             .collect();
+        let cert_kind = certificate.as_ref().map(|_| super::ProofCertKind::History);
         return Some(FieldProjection {
             ordered: None,
             view: Expr::new(ExprKind::Tuple(values), span),
             fields: vec![format!("{}.history", program.vars[i].name)],
             certificate,
+            cert_kind,
             mathematical_counter_arithmetic: false,
         });
     }

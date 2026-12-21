@@ -144,7 +144,9 @@ fn run_simulation<T: Tier>(a: &Args, m: &T, opts: &tlx_runtime::SimOptions, init
         let lv = live::check_trace(m, &steps, succs, &view);
         match lv {
             live::Liveness::Holds => None,
-            live::Liveness::Violated(properties, counterexample) => Some(Outcome::TemporalViolated { properties, counterexample }),
+            live::Liveness::Violated(properties, counterexample, lasso) => {
+                Some(Outcome::TemporalViolated { properties, counterexample, lasso: lasso.map(Box::new) })
+            }
             // (By the message only, as TLC reports errors of the liveness
             // checks of a simulation.)
             live::Liveness::Error(ModelError { message, .. }) | live::Liveness::OutOfMemory(message) => {

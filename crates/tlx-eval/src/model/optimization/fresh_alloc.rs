@@ -4,7 +4,7 @@
 use tlx_sema::hir::VarId;
 
 use super::const_oracle::InterpConstOracle;
-use super::{InterpModel, SymmetryCertKind, SymmetryCertificate};
+use super::{InterpModel, ProofCertKind, SymmetryCertificate};
 
 impl InterpModel {
     /// Certify a disjoint product of full key permutation groups via
@@ -30,7 +30,7 @@ impl InterpModel {
             retained_vars.as_deref(),
             Some(&oracle),
         )?;
-        Some(SymmetryCertificate::new(SymmetryCertKind::OrbitSafety, lean))
+        Some(SymmetryCertificate::new(ProofCertKind::FreshAllocSymmetry, lean))
     }
 
     /// Certify a constant-stabilizing subgroup `G <= prod_i Sym(S_i)` containing
@@ -57,6 +57,6 @@ impl InterpModel {
             retained_vars.as_deref(),
             Some(&oracle),
         )?;
-        Some(SymmetryCertificate::new(SymmetryCertKind::OrbitSafety, lean))
+        Some(SymmetryCertificate::new(ProofCertKind::FreshAllocSymmetry, lean))
     }
 }

@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tlx_eval::model::{InterpModel, SymmetryCertKind};
+use tlx_eval::model::{InterpModel, ProofCertKind};
 
 use crate::out::{self, code};
 
@@ -18,7 +18,7 @@ pub(crate) fn emit(model: &InterpModel, proofdir: Option<&Path>, applied: Option
         rule,
         fields,
         model.view_expr(),
-        model.projection_certificate(),
+        model.projection_certificate_with_kind(),
         model.ordered_projection(),
         model.mathematical_counter_arithmetic(),
     );
@@ -26,69 +26,70 @@ pub(crate) fn emit(model: &InterpModel, proofdir: Option<&Path>, applied: Option
         out::error(code::GENERAL, &format!("Cannot write mandatory optimization Lean output: {e}"));
         std::process::ExitCode::from(2)
     })?;
-    let coverage = if model.has_projected_symmetry() && model.projection_certificate().is_some() {
-        if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedFieldSymmetry")) {
-            "parametric phase-field/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
-        } else if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedThresholdSymmetry")) {
-            "parametric threshold-counter/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
-        } else if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedFreshAllocSymmetry")) {
-            "parametric fresh-slot allocator orbit-symmetry and reconstructible-VIEW rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
-        } else if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry")) {
-            "parametric erasure/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
-        } else if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedErasure")) {
-            "parametric unobserved-state rule-IR certificate composed with declared cfg SYMMETRY; declared SYMMETRY, lowering and runtime remain trusted"
-        } else {
-            "parametric erasure/keyed-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
-        }
-    } else if model.projection_certificate().is_some() && model.ordered_projection().is_some() {
-        "parametric ordered-allocation rule-IR certificate; lowering and runtime remain trusted"
-    } else if rule == Some("threshold-counter-projection") && model.projection_certificate().is_some() {
-        "parametric threshold-counter rule-IR certificate; lowering and runtime remain trusted"
-    } else if rule == Some("unobserved-state-projection") && model.projection_certificate().is_some() {
-        "parametric unobserved-state rule-IR certificate; lowering and runtime remain trusted"
-    } else if rule == Some("relative-age-projection") && model.projection_certificate().is_some() {
-        "parametric relative-age rule-IR certificate; lowering and runtime remain trusted"
-    } else if rule == Some("phase-field-projection") && model.projection_certificate().is_some() {
-        "parametric phase-field rule-IR certificate; lowering and runtime remain trusted"
-    } else if rule == Some("sequence-length-projection") && model.projection_certificate().is_some() {
-        "parametric sequence-length rule-IR certificate; lowering and runtime remain trusted"
-    } else if rule == Some("tau-confluence-prioritization") && model.projection_certificate().is_some() {
-        if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedConfluenceSymmetry")) {
-            "parametric tau-confluence/symmetry composition rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
-        } else {
-            "parametric well-founded tau-confluence rule-IR certificate; lowering and runtime remain trusted"
-        }
-    } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some_and(|c| c.contains("GeneratedFreshAllocSymmetry")) {
-        "parametric fresh-slot allocator orbit-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
-    } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some_and(|c| c.contains("GeneratedKeyedChooseSymmetry")) {
-        "parametric keyed-FD choice-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
-    } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some_and(|c| c.contains("GeneratedChooseSymmetry")) {
-        "parametric choice-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
-    } else if rule == Some("keyed-symmetry") && model.projection_certificate().is_some() {
-        match model.symmetry_cert_kind() {
-            Some(SymmetryCertKind::TemporalSubgroup) => {
-                "parametric constant-stabilizing temporal subgroup-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
-            }
-            Some(SymmetryCertKind::Temporal) => {
-                "parametric temporal equivariant-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
-            }
-            _ => {
-                if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry")) {
-                    "parametric constant-stabilizing subgroup-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
-                } else if model.projection_certificate().is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedEquivSymmetry")) {
-                    "parametric equivariant-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
-                } else {
-                    "parametric keyed-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
-                }
-            }
-        }
-    } else if model.projection_certificate().is_some() {
-        "parametric history rule-IR certificate; lowering and runtime remain trusted"
-    } else {
-        "no reduction applied; rule algebra only"
-    };
+    let coverage = coverage_description(model.projection_cert_kind(), model.has_projected_symmetry());
     out::info(code::GENERAL, &format!("Lean output: {} (not verified; {coverage}).", path.display()));
     Ok(())
+}
+
+/// Human-readable coverage line for `Lean output: ...`, driven exhaustively by
+/// [`ProofCertKind`] without scraping rendered Lean text.
+pub(crate) fn coverage_description(kind: Option<ProofCertKind>, has_projected_symmetry: bool) -> &'static str {
+    match kind {
+        None => "no reduction applied; rule algebra only",
+        Some(ProofCertKind::Erasure) if has_projected_symmetry => {
+            "parametric unobserved-state rule-IR certificate composed with declared cfg SYMMETRY; declared SYMMETRY, lowering and runtime remain trusted"
+        }
+        Some(ProofCertKind::Erasure) => "parametric unobserved-state rule-IR certificate; lowering and runtime remain trusted",
+        Some(ProofCertKind::PhaseField) => "parametric phase-field rule-IR certificate; lowering and runtime remain trusted",
+        Some(ProofCertKind::SequenceLength) => "parametric sequence-length rule-IR certificate; lowering and runtime remain trusted",
+        Some(ProofCertKind::History) => "parametric history rule-IR certificate; lowering and runtime remain trusted",
+        Some(ProofCertKind::RelativeAge) => "parametric relative-age rule-IR certificate; lowering and runtime remain trusted",
+        Some(ProofCertKind::OrderedAllocation) => "parametric ordered-allocation rule-IR certificate; lowering and runtime remain trusted",
+        Some(ProofCertKind::ThresholdCounter) => "parametric threshold-counter rule-IR certificate; lowering and runtime remain trusted",
+        Some(ProofCertKind::Confluence) => "parametric well-founded tau-confluence rule-IR certificate; lowering and runtime remain trusted",
+        Some(ProofCertKind::ConfluenceSymmetry) => {
+            "parametric tau-confluence/symmetry composition rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::KeyedSymmetry) => {
+            "parametric keyed-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::EquivSymmetry) => {
+            "parametric equivariant-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::SubgroupSymmetry) => {
+            "parametric constant-stabilizing subgroup-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::ChooseSymmetry) => {
+            "parametric choice-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::KeyedChooseSymmetry) => {
+            "parametric keyed-FD choice-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::FreshAllocSymmetry) if has_projected_symmetry => {
+            "parametric fresh-slot allocator orbit-symmetry and reconstructible-VIEW rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::FreshAllocSymmetry) => {
+            "parametric fresh-slot allocator orbit-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::TemporalSymmetry) => {
+            "parametric temporal equivariant-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::TemporalSubgroupSymmetry) => {
+            "parametric constant-stabilizing temporal subgroup-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::ErasedKeyedSymmetry) => {
+            "parametric erasure/keyed-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::ErasedEquivSymmetry) => {
+            "parametric erasure/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::FieldSymmetry) => {
+            "parametric phase-field/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::ThresholdSymmetry) => {
+            "parametric threshold-counter/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+    }
 }
 
 /// Persist `contents` under `proofdir` (when explicitly given) or under the
@@ -333,6 +334,33 @@ fn content_key(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_description_covers_every_proof_cert_kind_exhaustively() {
+        assert_eq!(coverage_description(None, false), "no reduction applied; rule algebra only");
+        assert_eq!(coverage_description(None, true), "no reduction applied; rule algebra only");
+
+        let mut seen = std::collections::HashSet::new();
+        for kind in ProofCertKind::ALL {
+            let plain = coverage_description(Some(kind), false);
+            let projected = coverage_description(Some(kind), true);
+            assert!(plain.starts_with("parametric "), "{kind:?}: {plain}");
+            assert!(projected.starts_with("parametric "), "{kind:?}: {projected}");
+            if matches!(kind, ProofCertKind::Erasure | ProofCertKind::FreshAllocSymmetry) {
+                assert_ne!(plain, projected, "{kind:?} must distinguish projected-symmetry composition");
+            } else {
+                assert_eq!(plain, projected, "{kind:?} description should not depend on has_projected_symmetry");
+            }
+            seen.insert(kind);
+        }
+        assert_eq!(seen.len(), ProofCertKind::ALL.len());
+        assert!(coverage_description(Some(ProofCertKind::Erasure), true).contains("declared cfg SYMMETRY"));
+        assert!(coverage_description(Some(ProofCertKind::FreshAllocSymmetry), true).contains("reconstructible-VIEW"));
+        assert!(coverage_description(Some(ProofCertKind::ChooseSymmetry), false).contains("choice-symmetry"));
+        assert!(coverage_description(Some(ProofCertKind::KeyedChooseSymmetry), false).contains("keyed-FD choice-symmetry"));
+        assert!(coverage_description(Some(ProofCertKind::TemporalSymmetry), false).contains("temporal equivariant-symmetry"));
+        assert!(coverage_description(Some(ProofCertKind::TemporalSubgroupSymmetry), false).contains("temporal subgroup-symmetry"));
+    }
 
     #[cfg(unix)]
     #[test]

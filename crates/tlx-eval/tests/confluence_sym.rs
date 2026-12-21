@@ -9,7 +9,7 @@ use tlx_eval::{Interp, InterpModel};
 use tlx_front::cfg::parse_cfg;
 use tlx_runtime::{explore, Model, Options, Outcome};
 use tlx_sema::hir::{Expr, ExprKind, OpRef};
-use tlx_sema::optimize::{confluence_symmetry_certificate, projection_lean, CheckSpec, SymGroup};
+use tlx_sema::optimize::{confluence_symmetry_certificate, projection_lean, CheckSpec, ProofCertKind, SymGroup};
 use tlx_sema::Program;
 
 const COMPOSED_THEOREMS: &[&str] = &[
@@ -46,7 +46,8 @@ fn explore_counts(model: &InterpModel) -> (Outcome, u64, u64) {
 }
 
 fn verify_composed_lean(label: &str, model: &InterpModel) {
-    let cert = model.projection_certificate().expect("expected composed Lean certificate");
+    let (kind, cert) = model.projection_certificate_with_kind().expect("expected composed Lean certificate");
+    assert_eq!(kind, ProofCertKind::ConfluenceSymmetry);
     assert!(cert.contains("namespace TlxOptimization.GeneratedConfluenceSymmetry"));
     assert!(!cert.contains("sorry"));
     let standalone = projection_lean(
@@ -55,7 +56,7 @@ fn verify_composed_lean(label: &str, model: &InterpModel) {
         Some("tau-confluence-prioritization"),
         &[],
         model.view_expr(),
-        Some(cert),
+        Some((kind, cert)),
         model.ordered_projection(),
         model.mathematical_counter_arithmetic(),
     );
@@ -107,7 +108,7 @@ fn staged_pipeline_composes_confluence_with_full_product_symmetry() {
         Some("tau-confluence-prioritization"),
         &[],
         None,
-        Some(&bad_guard),
+        Some((ProofCertKind::ConfluenceSymmetry, &bad_guard)),
         None,
         false,
     );
@@ -459,7 +460,7 @@ Safety == shared < 3 /\ mode \in {"a", "b", "c"}
         Some("tau-confluence-prioritization"),
         &[],
         composed.view_expr(),
-        Some(cert),
+        Some((ProofCertKind::ConfluenceSymmetry, cert)),
         composed.ordered_projection(),
         composed.mathematical_counter_arithmetic(),
     );

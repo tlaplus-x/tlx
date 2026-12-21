@@ -399,7 +399,16 @@ fn certifies_model_str_int_and_subgroup_temporal_specs() {
     assert!(model_cert.contains("FairEnabledForm.graphStep"));
     assert!(model_cert.contains("FairEnabledForm.rawAction"));
     assert!(model_cert.contains("StateAtomForm.enabled"));
-    let lean_doc = projection_lean(&p, &cfg, Some("keyed-symmetry"), &[], None, Some(&model_cert), None, false);
+    let lean_doc = projection_lean(
+        &p,
+        &cfg,
+        Some("keyed-symmetry"),
+        &[],
+        None,
+        Some((tlx_sema::optimize::ProofCertKind::TemporalSymmetry, &model_cert)),
+        None,
+        false,
+    );
     assert!(lean_doc.contains("TemporalSymCertificate"));
 
     let str_cert = fixture_str_temporal();

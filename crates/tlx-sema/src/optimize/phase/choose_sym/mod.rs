@@ -97,7 +97,7 @@ pub fn choose_symmetry_certificate_with_spec(
     raw_groups: &[Vec<String>],
 ) -> Option<String> {
     let typed = super::model_groups(raw_groups);
-    choose_symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, &typed)
+    choose_symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, &typed).map(|c| c.lean)
 }
 
 /// Typed-group counterpart of [`choose_symmetry_certificate_with_spec`] supporting
@@ -109,9 +109,13 @@ pub fn choose_symmetry_certificate_with_typed_groups(
     next: &Expr,
     spec: super::CheckSpec<'_>,
     typed_groups: &[super::SymGroup],
-) -> Option<String> {
+) -> Option<super::ProofCertificate> {
     certify_classic(program, cfg, init, next, spec, typed_groups)
-        .or_else(|| keyed_fd::certify(program, cfg, init, next, spec, typed_groups))
+        .map(|lean| super::ProofCertificate::new(super::ProofCertKind::ChooseSymmetry, lean))
+        .or_else(|| {
+            keyed_fd::certify(program, cfg, init, next, spec, typed_groups)
+                .map(|lean| super::ProofCertificate::new(super::ProofCertKind::KeyedChooseSymmetry, lean))
+        })
 }
 
 fn certify_classic(

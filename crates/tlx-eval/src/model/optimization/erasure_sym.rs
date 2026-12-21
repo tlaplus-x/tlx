@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tlx_sema::optimize::SymGroupKind;
 use tlx_value::SymAtom;
 
-use super::{behavior, Behavior, InterpModel, SymmetryCertKind, SymmetryCertificate};
+use super::{behavior, Behavior, InterpModel, SymmetryCertificate};
 
 impl InterpModel {
     /// Collect every string atom moved by `self.group` plus `extra_keys`, so
@@ -42,7 +42,8 @@ impl InterpModel {
     /// user-declared `.cfg` `SYMMETRY` (`!self.group.is_empty()` or
     /// `cfg.symmetry.is_some()`).
     ///
-    /// Keeps `self.symmetry_cert_kind == None` so `needs_representative_order()`
+    /// Keeps the certificate kind as `ProofCertKind::Erasure` (where
+    /// `covers_symmetry()` is `false`) so `needs_representative_order()`
     /// stays `true` unless a subsequent symmetry certifier upgrades the
     /// certificate to a full composed symmetry certificate (`GeneratedErasedSymmetry`
     /// or `GeneratedErasedEquivSymmetry`). Installs `view_projection = true` so
@@ -71,7 +72,8 @@ impl InterpModel {
         let projection =
             tlx_sema::optimize::unobserved_projection_with_spec_avoiding(&self.ip.prog, cfg, &self.init, &next, spec, &avoid_str_keys)?;
         let certificate = projection.certificate?;
-        self.projection_certificate = Some(certificate.into());
+        let cert_kind = projection.cert_kind?;
+        self.projection_certificate = Some((cert_kind, certificate.into()));
         self.mathematical_counter_arithmetic = false;
         self.ordered_projection = None;
         self.view = Some(projection.view);
@@ -108,6 +110,6 @@ impl InterpModel {
             combined,
             self.view.as_ref()?,
         )?;
-        Some(SymmetryCertificate::new(SymmetryCertKind::Safety, cert))
+        Some(cert)
     }
 }

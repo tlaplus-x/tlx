@@ -201,7 +201,8 @@ fn certify_temporal_core(
     let forms = owned_forms.as_forms();
     let open = render_temporal(program, groups, generators, &mut ctx, init, &forms, &lowered_temporal, var_layouts.as_deref())?;
     let cert = norm.attach_const_subst(open)?;
-    Some(CertifiedSymmetry { certificate: cert, var_layouts })
+    let kind = if generators.is_some() { super::ProofCertKind::TemporalSubgroupSymmetry } else { super::ProofCertKind::TemporalSymmetry };
+    Some(CertifiedSymmetry { kind, certificate: cert, var_layouts })
 }
 
 fn unwrap_enabled(e: &Expr) -> Option<&Expr> {

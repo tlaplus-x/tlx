@@ -58,14 +58,17 @@ fn generate() -> Result<(), String> {
         spec.set_extension("tla");
     }
     let output = output.ok_or_else(|| "missing -output DIR".to_string())?;
-    let config = config.unwrap_or_else(|| spec.with_extension("cfg"));
-    let text = std::fs::read_to_string(&config).map_err(|e| format!("{}: {e}", config.display()))?;
+    let config = tlx_front::cfg::resolve_cfg_path(&spec, config.as_deref());
+    let text = tlx_front::cfg::read_cfg_text(&config).map_err(|e| format!("{}: {e}", config.display()))?;
     let cfg = tlx_front::cfg::parse_cfg(&text)
         .map_err(|errors| errors.iter().map(|e| format!("{}: {e}", config.display())).collect::<Vec<_>>().join("\n"))?;
     let env = crate::settings::Env::from_env()?;
     includes.extend(env.path);
     let mut program = Program::load_with_late(&spec, &includes, &env.classpath)
         .map_err(|errors| errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))?;
+    if let Err(bad) = tlx_eval::model::check_supported_literals(&program) {
+        return Err(bad.message());
+    }
     let mut artifact = optimize::optimize_model(&mut program, &cfg).map_err(|error| match error.span {
         Some(span) => format!("{}:{}:{}: {}", program.file(span.file).path.display(), span.line, span.col, error.message),
         None => error.message,

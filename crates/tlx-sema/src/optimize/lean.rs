@@ -6,6 +6,8 @@ use std::fmt::Write;
 use crate::{hir::Expr, Program};
 use tlx_front::cfg::Config;
 
+use super::ProofCertKind;
+
 /// Emit without running Lean. The library is embedded so the output needs no
 /// tlx checkout, network access, Lake project, or generated import search path.
 #[allow(clippy::too_many_arguments)] // mirrors the serialized projection record
@@ -15,7 +17,7 @@ pub fn projection_lean(
     rule: Option<&str>,
     fields: &[String],
     view: Option<&Expr>,
-    certificate: Option<&str>,
+    certificate: Option<(ProofCertKind, &str)>,
     ordered: Option<&super::OrderedPlan>,
     mathematical_counter_arithmetic: bool,
 ) -> String {
@@ -36,6 +38,7 @@ pub fn projection_lean(
     out.push_str(include_str!("Age.lean"));
     out.push_str(include_str!("Ordered.lean"));
     out.push_str("\nnamespace TlxOptimization.Generated\n");
+    let cert_kind = certificate.map(|(kind, _)| kind);
     for (name, value) in [
         ("rule", rule.unwrap_or("none").to_string()),
         ("fields", fields.join(", ")),
@@ -59,41 +62,7 @@ pub fn projection_lean(
         ("beforeHIR", format!("{:?}", program.defs)),
         ("afterViewHIR", format!("{view:?}")),
         ("structuralOrderPlan", format!("{ordered:?}")),
-        (
-            "projectionMechanism",
-            if rule == Some("keyed-symmetry") {
-                if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedTemporalSubgroupSymmetry")) {
-                    "The certified constant-stabilizing temporal permutation subgroup is closed and canonicalized at the fingerprint boundary via TemporalSymCertificate."
-                } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedTemporalSymmetry")) {
-                    "The certified full temporal key-permutation group is closed and canonicalized at the fingerprint boundary via TemporalSymCertificate."
-                } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry")) {
-                    "The certified constant-stabilizing permutation subgroup is closed and canonicalized at the fingerprint boundary via SubgroupSymCertificate."
-                } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedFreshAllocSymmetry")) {
-                    "The certified fresh-slot allocator permutation group/subgroup (with optional reconstructible tuple VIEW) is canonicalized at the fingerprint boundary via FreshAllocSymCertificate."
-                } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedKeyedChooseSymmetry")) {
-                    "The certified full key-permutation group is closed and canonicalized at the fingerprint boundary via keyed functional-dependency CHOOSE symmetry over EquivRule."
-                } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedEquivSymmetry")) {
-                    "The certified full key-permutation group is closed and canonicalized at the fingerprint boundary via generic equivariant value symmetry."
-                } else {
-                    "The certified full key-permutation group is closed and canonicalized at the fingerprint boundary."
-                }
-            } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedFieldSymmetry")) {
-                "The afterViewHIR expression masks phase-dead fields with equivariant sentinels before full-group orbit canonicalization at the fingerprint boundary."
-            } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedThresholdSymmetry")) {
-                "The afterViewHIR expression saturates threshold counters at uniform per-group caps before full-group orbit canonicalization at the fingerprint boundary."
-            } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry")) {
-                "The afterViewHIR expression projects to retained variables before equivariant full-group orbit canonicalization at the fingerprint boundary."
-            } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedConfluenceSymmetry")) {
-                "Certified well-founded tau actions are evaluated first on canonical symmetry orbit representatives; when any prioritized tau action yields its unique successor, remaining Next disjuncts are skipped before orbit canonicalization."
-            } else if certificate.is_some_and(|c| c.contains("namespace TlxOptimization.GeneratedConfluence")) {
-                "Certified well-founded tau actions are evaluated first; when any prioritized tau action yields its unique successor, remaining Next disjuncts are skipped on that state."
-            } else if ordered.is_some() {
-                "The structuralOrderPlan replaces the identity afterViewHIR at the fingerprint boundary."
-            } else {
-                "The afterViewHIR expression is evaluated at the fingerprint boundary."
-            }
-            .to_string(),
-        ),
+        ("projectionMechanism", projection_mechanism(cert_kind, ordered.is_some()).to_string()),
     ] {
         writeln!(out, "def {name} : String := {}\n", literal(&value)).unwrap();
     }
@@ -102,10 +71,72 @@ pub fn projection_lean(
         writeln!(out, "def file{i}Source : String := {}\n", literal(&file.src)).unwrap();
     }
     out.push_str("end TlxOptimization.Generated\n");
-    if let Some(certificate) = certificate {
+    if let Some((_, certificate)) = certificate {
         out.push_str(certificate);
     }
     out
+}
+
+/// Describe how the certified reduction acts at the runtime boundary, driven
+/// exhaustively by [`ProofCertKind`] without scraping rendered Lean text.
+pub(crate) fn projection_mechanism(cert_kind: Option<ProofCertKind>, ordered: bool) -> &'static str {
+    match cert_kind {
+        Some(ProofCertKind::TemporalSubgroupSymmetry) => {
+            "The certified constant-stabilizing temporal permutation subgroup is closed and canonicalized at the fingerprint boundary via TemporalSymCertificate."
+        }
+        Some(ProofCertKind::TemporalSymmetry) => {
+            "The certified full temporal key-permutation group is closed and canonicalized at the fingerprint boundary via TemporalSymCertificate."
+        }
+        Some(ProofCertKind::SubgroupSymmetry) => {
+            "The certified constant-stabilizing permutation subgroup is closed and canonicalized at the fingerprint boundary via SubgroupSymCertificate."
+        }
+        Some(ProofCertKind::FreshAllocSymmetry) => {
+            "The certified fresh-slot allocator permutation group/subgroup (with optional reconstructible tuple VIEW) is canonicalized at the fingerprint boundary via FreshAllocSymCertificate."
+        }
+        Some(ProofCertKind::KeyedChooseSymmetry) => {
+            "The certified full key-permutation group is closed and canonicalized at the fingerprint boundary via keyed functional-dependency CHOOSE symmetry over EquivRule."
+        }
+        Some(ProofCertKind::ChooseSymmetry) => {
+            "The certified full key-permutation group is closed and canonicalized at the fingerprint boundary via choice-irrelevant CHOOSE symmetry."
+        }
+        Some(ProofCertKind::EquivSymmetry) => {
+            "The certified full key-permutation group is closed and canonicalized at the fingerprint boundary via generic equivariant value symmetry."
+        }
+        Some(ProofCertKind::KeyedSymmetry) => {
+            "The certified full key-permutation group is closed and canonicalized at the fingerprint boundary."
+        }
+        Some(ProofCertKind::FieldSymmetry) => {
+            "The afterViewHIR expression masks phase-dead fields with equivariant sentinels before full-group orbit canonicalization at the fingerprint boundary."
+        }
+        Some(ProofCertKind::ThresholdSymmetry) => {
+            "The afterViewHIR expression saturates threshold counters at uniform per-group caps before full-group orbit canonicalization at the fingerprint boundary."
+        }
+        Some(ProofCertKind::ErasedEquivSymmetry) => {
+            "The afterViewHIR expression projects to retained variables before equivariant full-group orbit canonicalization at the fingerprint boundary."
+        }
+        Some(ProofCertKind::ErasedKeyedSymmetry) => {
+            "The afterViewHIR expression projects to retained variables before keyed full-group orbit canonicalization at the fingerprint boundary."
+        }
+        Some(ProofCertKind::ConfluenceSymmetry) => {
+            "Certified well-founded tau actions are evaluated first on canonical symmetry orbit representatives; when any prioritized tau action yields its unique successor, remaining Next disjuncts are skipped before orbit canonicalization."
+        }
+        Some(ProofCertKind::Confluence) => {
+            "Certified well-founded tau actions are evaluated first; when any prioritized tau action yields its unique successor, remaining Next disjuncts are skipped on that state."
+        }
+        Some(ProofCertKind::OrderedAllocation) => {
+            "The structuralOrderPlan replaces the identity afterViewHIR at the fingerprint boundary."
+        }
+        Some(
+            ProofCertKind::Erasure
+            | ProofCertKind::PhaseField
+            | ProofCertKind::SequenceLength
+            | ProofCertKind::History
+            | ProofCertKind::RelativeAge
+            | ProofCertKind::ThresholdCounter,
+        ) => "The afterViewHIR expression is evaluated at the fingerprint boundary.",
+        None if ordered => "The structuralOrderPlan replaces the identity afterViewHIR at the fingerprint boundary.",
+        None => "The afterViewHIR expression is evaluated at the fingerprint boundary.",
+    }
 }
 
 // Lean uses fixed-width hexadecimal escapes, unlike Rust's \u{...}. Escape
@@ -134,5 +165,44 @@ mod tests {
     #[test]
     fn source_is_escaped_as_lean_data() {
         assert_eq!(literal("\"\nend Injected\\\t\r\0λ"), "\"\\\"\\nend Injected\\\\\\t\\r\\u0000λ\"");
+    }
+
+    #[test]
+    fn projection_mechanism_covers_every_cert_kind_without_text_scraping() {
+        assert_eq!(projection_mechanism(None, false), "The afterViewHIR expression is evaluated at the fingerprint boundary.");
+        assert_eq!(
+            projection_mechanism(None, true),
+            "The structuralOrderPlan replaces the identity afterViewHIR at the fingerprint boundary."
+        );
+        for kind in ProofCertKind::ALL {
+            let mech = projection_mechanism(Some(kind), false);
+            assert!(!mech.is_empty(), "{kind:?} produced empty mechanism");
+        }
+        assert!(projection_mechanism(Some(ProofCertKind::ChooseSymmetry), false).contains("choice-irrelevant CHOOSE"));
+        assert!(projection_mechanism(Some(ProofCertKind::KeyedChooseSymmetry), false).contains("keyed functional-dependency CHOOSE"));
+        assert!(projection_mechanism(Some(ProofCertKind::TemporalSubgroupSymmetry), false).contains("TemporalSymCertificate"));
+        assert!(projection_mechanism(Some(ProofCertKind::SubgroupSymmetry), false).contains("SubgroupSymCertificate"));
+        assert!(projection_mechanism(Some(ProofCertKind::FreshAllocSymmetry), false).contains("FreshAllocSymCertificate"));
+        assert!(projection_mechanism(Some(ProofCertKind::FieldSymmetry), false).contains("masks phase-dead fields"));
+        assert!(projection_mechanism(Some(ProofCertKind::ThresholdSymmetry), false).contains("saturates threshold counters"));
+        assert!(projection_mechanism(Some(ProofCertKind::ErasedEquivSymmetry), false).contains("equivariant full-group"));
+        assert!(projection_mechanism(Some(ProofCertKind::ErasedKeyedSymmetry), false).contains("keyed full-group"));
+        assert!(projection_mechanism(Some(ProofCertKind::ConfluenceSymmetry), false).contains("canonical symmetry orbit"));
+        assert!(projection_mechanism(Some(ProofCertKind::Confluence), false).contains("prioritized tau action"));
+        assert!(projection_mechanism(Some(ProofCertKind::OrderedAllocation), false).contains("structuralOrderPlan"));
+
+        // Verify `projection_lean` routes solely by `ProofCertKind`, ignoring
+        // decoy namespace text inside the Lean certificate payload.
+        let dir = tlx_testkit::TempDir::new("lean-mechanism-typed");
+        let path = dir.write("M.tla", "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n");
+        let prog = Program::load(&path, &[]).unwrap();
+        let cfg = tlx_front::cfg::parse_cfg("INIT Init\nNEXT Next\n").unwrap();
+        let decoy = "\nnamespace TlxOptimization.GeneratedFieldSymmetry\nend TlxOptimization.GeneratedFieldSymmetry\n";
+        let rendered =
+            projection_lean(&prog, &cfg, Some("keyed-symmetry"), &[], None, Some((ProofCertKind::ChooseSymmetry, decoy)), None, false);
+        assert!(
+            rendered.contains("def projectionMechanism : String := \"The certified full key-permutation group is closed and canonicalized at the fingerprint boundary via choice-irrelevant CHOOSE symmetry.\""),
+            "expected ChooseSymmetry mechanism despite decoy namespace:\n{rendered}"
+        );
     }
 }

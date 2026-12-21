@@ -550,3 +550,26 @@ fn effective_constant_last_wins_and_subst_precedence() {
     // An OpValue table overwrites an earlier Value.
     assert_eq!(cfg.effective_constant("Tbl"), None);
 }
+
+#[test]
+fn resolve_cfg_path_and_read_cfg_text() {
+    use tlx_front::cfg::{read_cfg_text, resolve_cfg_path};
+
+    let dir = tlx_testkit::TempDir::new("front-cfg-resolve");
+    let spec = dir.write("Mono.tla", "---- MODULE Mono ----\nVARIABLE x\n====\n---- CONFIG Mono ----\nINIT Init\nNEXT Next\n====\n");
+    let default_cfg = dir.write("Mono.cfg", "INIT DefaultInit\n");
+    let alt_cfg = dir.write("Alt.cfg", "INIT AltInit\n");
+
+    // Default uses `Spec.cfg`.
+    assert_eq!(resolve_cfg_path(&spec, None), default_cfg);
+    assert_eq!(read_cfg_text(&default_cfg).unwrap(), "INIT DefaultInit\n");
+
+    // Spec-relative explicit and extension-less `-config` resolve beside `spec`.
+    assert_eq!(resolve_cfg_path(&spec, Some(Path::new("Alt.cfg"))), alt_cfg);
+    assert_eq!(resolve_cfg_path(&spec, Some(Path::new("Alt"))), alt_cfg);
+
+    // Monolith `.tla` extracts `---- CONFIG Name ----`.
+    let mono_cfg = resolve_cfg_path(&spec, Some(Path::new("Mono.tla")));
+    assert_eq!(mono_cfg, spec);
+    assert_eq!(read_cfg_text(&mono_cfg).unwrap(), "INIT Init\nNEXT Next");
+}

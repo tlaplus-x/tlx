@@ -5,7 +5,7 @@
 
 use tlx_eval::{Interp, InterpModel};
 use tlx_front::cfg::parse_cfg;
-use tlx_sema::optimize::{projection_lean, SymGroup, SymSubgroup};
+use tlx_sema::optimize::{projection_lean, ProofCertKind, SymGroup, SymSubgroup};
 use tlx_sema::Program;
 
 fn load_model(name: &str, tla: &str, cfg_src: &str) -> InterpModel {
@@ -20,12 +20,30 @@ fn load_model(name: &str, tla: &str, cfg_src: &str) -> InterpModel {
 /// Verify a generated Lean certificate with real `lean` + `#print axioms`
 /// (allowing only standard axioms `propext`, `Classical.choice`, `Quot.sound`).
 fn verify_lean_if_available(label: &str, model: &InterpModel, cert: &str, expected_theorems: &[&str]) {
-    let standalone = projection_lean(&model.ip.prog, &model.ip.cfg, Some("automatic-symmetry"), &[], None, Some(cert), None, false);
+    let standalone = projection_lean(
+        &model.ip.prog,
+        &model.ip.cfg,
+        Some("automatic-symmetry"),
+        &[],
+        None,
+        Some((ProofCertKind::SubgroupSymmetry, cert)),
+        None,
+        false,
+    );
     tlx_testkit::lean::verify_standalone_if_available(label, &standalone, expected_theorems);
 }
 
 fn verify_lean_mutation_rejected_if_available(label: &str, model: &InterpModel, mutated_cert: &str) {
-    let standalone = projection_lean(&model.ip.prog, &model.ip.cfg, Some("automatic-symmetry"), &[], None, Some(mutated_cert), None, false);
+    let standalone = projection_lean(
+        &model.ip.prog,
+        &model.ip.cfg,
+        Some("automatic-symmetry"),
+        &[],
+        None,
+        Some((ProofCertKind::SubgroupSymmetry, mutated_cert)),
+        None,
+        false,
+    );
     tlx_testkit::lean::verify_mutation_rejected_if_available(label, &standalone);
 }
 
