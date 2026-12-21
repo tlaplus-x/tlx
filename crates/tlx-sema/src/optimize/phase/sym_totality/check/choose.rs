@@ -37,6 +37,10 @@ impl<'a> TotalityChecker<'a> {
             return None;
         }
         self.bind_bound_vars_checked(vars, s, elem.clone(), in_prime, &mut local_env)?;
+        if self.inference_work.exceeded() {
+            *steps = 0;
+            return None;
+        }
         if is_fold {
             let Shape::Int(Some((lo, hi))) = self.check_expr(body, allow_prime, in_prime, &local_env, steps)? else {
                 return None;
@@ -60,6 +64,7 @@ impl<'a> TotalityChecker<'a> {
         env: &CheckEnv,
     ) -> Option<Shape> {
         let mut steps = super::super::MAX_STEPS;
+        let _scope = self.inference_work.enter(steps);
         self.check_choose_key_free(vars, set, body, allow_prime, in_prime, env, &mut steps)
     }
 
@@ -84,16 +89,22 @@ impl<'a> TotalityChecker<'a> {
         }
         let mut local_env = env.clone();
         self.bind_bound_vars_checked(vars, s, elem.clone(), in_prime, &mut local_env)?;
+        if self.inference_work.exceeded() {
+            *steps = 0;
+            return None;
+        }
         if !self.check_form(body, allow_prime, in_prime, &local_env, steps) {
             return None;
         }
-        if !env.partial_key_free {
-            if !self.is_set_provably_nonempty(s, in_prime, env, steps) {
-                return None;
-            }
-            if !self.choose_witness_exists(vars, s, body, allow_prime, in_prime, env, &local_env, steps) {
-                return None;
-            }
+        if !env.partial_key_free
+            && (!self.is_set_provably_nonempty(s, in_prime, env, steps)
+                || !self.choose_witness_exists(vars, s, body, allow_prime, in_prime, env, &local_env, steps))
+        {
+            return None;
+        }
+        if self.inference_work.exceeded() {
+            *steps = 0;
+            return None;
         }
         Some(elem)
     }
@@ -114,7 +125,7 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => self.is_set_provably_nonempty(&args[0], in_prime, env, steps),
             ExprKind::Builtin { op: B::Cup, args } if args.len() == 2 => {
                 self.is_set_provably_nonempty(&args[0], in_prime, env, steps)
-                    || self.is_set_provably_nonempty(&args[1], in_prime, env, steps)
+                    || (!self.inference_work.exceeded() && self.is_set_provably_nonempty(&args[1], in_prime, env, steps))
             }
             ExprKind::Builtin { op: B::Times, args } if !args.is_empty() => {
                 args.iter().all(|a| self.is_set_provably_nonempty(a, in_prime, env, steps))
@@ -350,6 +361,7 @@ impl<'a> TotalityChecker<'a> {
         env: &CheckEnv,
         steps: &mut usize,
     ) -> Option<(u32, Shape)> {
+        let _scope = self.inference_work.enter(*steps);
         let (init_elem, init_card) = self.check_enumerable_set(init, allow_prime, in_prime, env, steps)?;
         let syn_upper: Option<u32> = outer_s_free_universe(step, s_var)
             .and_then(|u| self.check_enumerable_set(u, allow_prime, in_prime, env, steps))
@@ -402,6 +414,7 @@ impl<'a> TotalityChecker<'a> {
         env: &CheckEnv,
         steps: &mut usize,
     ) -> Option<(u32, Shape, CheckEnv)> {
+        let _scope = self.inference_work.enter(*steps);
         let init_shape = self.check_expr(init, allow_prime, in_prime, env, steps)?;
         if let Some((fuel, ret, x_union)) =
             self.compute_iter_rec_simulated(&init_shape, x_var, cond, step, base, allow_prime, in_prime, env, steps)
@@ -410,9 +423,17 @@ impl<'a> TotalityChecker<'a> {
             body_env.bind_local(x_var, x_union, None);
             return Some((fuel, ret, body_env));
         }
+        if self.inference_work.exceeded() {
+            *steps = 0;
+            return None;
+        }
         if let Some(res) = self.compute_iter_rec_acyclic_map(init, &init_shape, x_var, cond, step, base, allow_prime, in_prime, env, steps)
         {
             return Some(res);
+        }
+        if self.inference_work.exceeded() {
+            *steps = 0;
+            return None;
         }
         if env.partial_key_free {
             return self.compute_iter_rec_partial(&init_shape, x_var, cond, step, base, allow_prime, in_prime, env, steps);
@@ -444,11 +465,15 @@ impl<'a> TotalityChecker<'a> {
                 return None;
             }
             let mut t_env = iter_env.clone();
-            self.apply_positive_fact(cond, in_prime, &mut t_env);
+            if !self.apply_fact_checked(cond, true, in_prime, &mut t_env, steps) {
+                return None;
+            }
             let step_sh = if t_env.unreachable { Shape::Bottom } else { self.check_expr(step, allow_prime, in_prime, &t_env, steps)? };
             if shape_leq(&step_sh, &x_union) {
                 let mut f_env = iter_env.clone();
-                self.apply_negative_fact(cond, in_prime, &mut f_env);
+                if !self.apply_fact_checked(cond, false, in_prime, &mut f_env, steps) {
+                    return None;
+                }
                 let base_sh = if f_env.unreachable { Shape::Bottom } else { self.check_expr(base, allow_prime, in_prime, &f_env, steps)? };
                 if shape_contains_top(&x_union) || shape_contains_top(&base_sh) {
                     return None;
@@ -556,18 +581,26 @@ impl<'a> TotalityChecker<'a> {
         let mut x_union = init_shape.clone();
         for _ in 0..4 {
             let (iter_env, assumes_allocated) = self.prepare_acyclic_rec_env(&fact, &map, &map_range, init, x_var, &x_union, in_prime, env);
+            if self.inference_work.exceeded() {
+                *steps = 0;
+                return None;
+            }
             if !self.check_form(cond, allow_prime, in_prime, &iter_env, steps) {
                 return None;
             }
             let mut t_env = iter_env.clone();
-            self.apply_positive_fact(cond, in_prime, &mut t_env);
+            if !self.apply_fact_checked(cond, true, in_prime, &mut t_env, steps) {
+                return None;
+            }
             let step_sh = if t_env.unreachable { Shape::Bottom } else { self.check_expr(step, allow_prime, in_prime, &t_env, steps)? };
             if assumes_allocated && !matches!(step_sh, Shape::Bottom) && !shape_leq(&step_sh, &fact.dom_shape) {
                 return None;
             }
             if shape_leq(&step_sh, &x_union) {
                 let mut f_env = iter_env.clone();
-                self.apply_negative_fact(cond, in_prime, &mut f_env);
+                if !self.apply_fact_checked(cond, false, in_prime, &mut f_env, steps) {
+                    return None;
+                }
                 if f_env.unreachable {
                     return None;
                 }
@@ -596,6 +629,7 @@ impl<'a> TotalityChecker<'a> {
         env: &CheckEnv,
         steps: &mut usize,
     ) -> Option<(u32, Shape, CheckEnv)> {
+        let _scope = self.inference_work.enter(*steps);
         let init_shape = self.check_expr(init, allow_prime, in_prime, env, steps)?;
         let mut rec_args = Vec::new();
         collect_rec_call_args(id, body, &mut rec_args);
@@ -608,10 +642,18 @@ impl<'a> TotalityChecker<'a> {
             body_env.bind_local(x_var, x_union, None);
             return Some((fuel, ret, body_env));
         }
+        if self.inference_work.exceeded() {
+            *steps = 0;
+            return None;
+        }
         if let Some(res) =
             self.compute_let_rec_acyclic_map(id, init, &init_shape, x_var, body, &rec_args, allow_prime, in_prime, env, steps)
         {
             return Some(res);
+        }
+        if self.inference_work.exceeded() {
+            *steps = 0;
+            return None;
         }
         if env.partial_key_free {
             return self.compute_let_rec_partial(id, &init_shape, x_var, body, &rec_args, allow_prime, in_prime, env, steps);
@@ -644,6 +686,10 @@ impl<'a> TotalityChecker<'a> {
             let mut next_x = x_union.clone();
             for ra in rec_args {
                 let s = self.infer_expr(ra, in_prime, &self.var_shapes, &body_env, steps);
+                if self.inference_work.exceeded() {
+                    *steps = 0;
+                    return None;
+                }
                 next_x = cap_shape(join_shape(&next_x, &s));
             }
             if round >= 4 && next_x != x_union {
@@ -728,6 +774,9 @@ impl<'a> TotalityChecker<'a> {
                         round_ret = join_shape(&round_ret, &out);
                         continue;
                     }
+                } else if self.inference_work.exceeded() {
+                    *steps = 0;
+                    return None;
                 }
                 next_pending.push(seed);
             }
@@ -799,6 +848,10 @@ impl<'a> TotalityChecker<'a> {
             }
             let (base_env, assumes_allocated) =
                 self.prepare_acyclic_rec_env(&fact, &map_expr, &map_range, init, x_var, &x_union, in_prime, env);
+            if self.inference_work.exceeded() {
+                *steps = 0;
+                return None;
+            }
             // If we assume `x` is allocated, every recursive call argument checked
             // against `x_union` must stay within `fact.dom_shape` so the inductive
             // allocation invariant holds at every recursive call.
@@ -814,6 +867,10 @@ impl<'a> TotalityChecker<'a> {
                 let mut local_env = base_env.clone();
                 local_env.active_rec = Some((id, RecArgGuard::Shape(x_union.clone()), ret.clone()));
                 let Some(out) = self.check_expr(body, allow_prime, in_prime, &local_env, steps) else {
+                    if self.inference_work.exceeded() {
+                        *steps = 0;
+                        return None;
+                    }
                     ok = false;
                     break;
                 };
@@ -857,13 +914,17 @@ impl<'a> TotalityChecker<'a> {
                 return None;
             }
             let mut f_env = iter_env.clone();
-            self.apply_negative_fact(cond, in_prime, &mut f_env);
+            if !self.apply_fact_checked(cond, false, in_prime, &mut f_env, steps) {
+                return None;
+            }
             let b_shape = self.check_expr(base, allow_prime, in_prime, &f_env, steps)?;
             if !f_env.unreachable {
                 out = join_shape(&out, &b_shape);
             }
             let mut t_env = iter_env.clone();
-            self.apply_positive_fact(cond, in_prime, &mut t_env);
+            if !self.apply_fact_checked(cond, true, in_prime, &mut t_env, steps) {
+                return None;
+            }
             if t_env.unreachable {
                 return Some((iter + 1, out, seen_x));
             }

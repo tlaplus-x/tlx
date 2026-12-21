@@ -135,9 +135,18 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::If { cond, then, els } => {
                 let mut t_env = env.clone();
                 self.apply_fact_with_vars(cond, true, in_prime, vars, &mut t_env);
+                if self.inference_work.exceeded() {
+                    return Shape::Top;
+                }
                 let a = self.infer_expr(then, in_prime, vars, &t_env, steps);
+                if self.inference_work.exceeded() {
+                    return Shape::Top;
+                }
                 let mut e_env = env.clone();
                 self.apply_fact_with_vars(cond, false, in_prime, vars, &mut e_env);
+                if self.inference_work.exceeded() {
+                    return Shape::Top;
+                }
                 let b = self.infer_expr(els, in_prime, vars, &e_env, steps);
                 join_shape(&a, &b)
             }
@@ -147,11 +156,20 @@ impl<'a> TotalityChecker<'a> {
                 for (cond, body) in arms {
                     let mut arm_env = rem_env.clone();
                     self.apply_fact_with_vars(cond, true, in_prime, vars, &mut arm_env);
+                    if self.inference_work.exceeded() {
+                        return Shape::Top;
+                    }
                     if !arm_env.unreachable {
                         let s = self.infer_expr(body, in_prime, vars, &arm_env, steps);
+                        if self.inference_work.exceeded() {
+                            return Shape::Top;
+                        }
                         acc = join_shape(&acc, &s);
                     }
                     self.apply_fact_with_vars(cond, false, in_prime, vars, &mut rem_env);
+                    if self.inference_work.exceeded() {
+                        return Shape::Top;
+                    }
                 }
                 match other {
                     Some(o) => {
@@ -443,19 +461,25 @@ impl<'a> TotalityChecker<'a> {
                 let mut cur = init_sh.clone();
                 let mut acc = Shape::Bottom;
                 for _ in 0..16 {
-                    if *steps == 0 {
+                    if *steps == 0 || self.inference_work.exceeded() {
                         return Shape::Top;
                     }
                     let mut local_env = env.clone();
                     local_env.bind_local(*x_var, cur.clone(), None);
                     let mut e_env = local_env.clone();
                     self.apply_fact_with_vars(cond, false, in_prime, vars, &mut e_env);
+                    if self.inference_work.exceeded() {
+                        return Shape::Top;
+                    }
                     if !e_env.unreachable {
                         let b = self.infer_expr(base, in_prime, vars, &e_env, steps);
                         acc = cap_shape(join_shape(&acc, &b));
                     }
                     let mut t_env = local_env.clone();
                     self.apply_fact_with_vars(cond, true, in_prime, vars, &mut t_env);
+                    if self.inference_work.exceeded() {
+                        return Shape::Top;
+                    }
                     if t_env.unreachable {
                         return acc;
                     }
@@ -469,18 +493,24 @@ impl<'a> TotalityChecker<'a> {
                 // strictly enforced by `TotalityChecker::compute_iter_rec_info`).
                 let mut widened = init_sh;
                 for _ in 0..4 {
-                    if *steps == 0 {
+                    if *steps == 0 || self.inference_work.exceeded() {
                         return Shape::Top;
                     }
                     let mut local_env = env.clone();
                     local_env.bind_local(*x_var, widened.clone(), None);
                     let mut t_env = local_env.clone();
                     self.apply_fact_with_vars(cond, true, in_prime, vars, &mut t_env);
+                    if self.inference_work.exceeded() {
+                        return Shape::Top;
+                    }
                     let next = if t_env.unreachable { Shape::Bottom } else { self.infer_expr(step, in_prime, vars, &t_env, steps) };
                     let joined = cap_shape(join_shape(&widened, &next));
                     if joined == widened {
                         let mut e_env = local_env;
                         self.apply_fact_with_vars(cond, false, in_prime, vars, &mut e_env);
+                        if self.inference_work.exceeded() {
+                            return Shape::Top;
+                        }
                         if e_env.unreachable {
                             return acc;
                         }

@@ -169,9 +169,10 @@ impl<'a> TotalityChecker<'a> {
         let mut verify_init = vec![Shape::Bottom; n];
         let mut verify_next = vec![Shape::Bottom; n];
         let mut steps = MAX_STEPS;
+        let _scope = self.inference_work.enter(steps);
         self.collect_assignments(init, false, cur, &CheckEnv::default(), &mut verify_init, &mut steps);
         self.collect_assignments(next, true, cur, &CheckEnv::default(), &mut verify_next, &mut steps);
-        if steps == 0 {
+        if steps == 0 || self.inference_work.exceeded() {
             return false;
         }
         for i in 0..n {
@@ -184,39 +185,73 @@ impl<'a> TotalityChecker<'a> {
         true
     }
 
-    fn collect_assignments(&self, e: &Expr, primed: bool, vars: &[Shape], env: &CheckEnv, out: &mut [Shape], steps: &mut usize) {
+    pub(super) fn collect_assignments(&self, e: &Expr, primed: bool, vars: &[Shape], env: &CheckEnv, out: &mut [Shape], steps: &mut usize) {
+        let _scope = self.inference_work.enter(*steps);
+        if self.inference_work.exceeded() {
+            *steps = 0;
+            return;
+        }
         if *steps == 0 || env.unreachable {
+            return;
+        }
+        if !self.inference_work.step() {
+            *steps = 0;
             return;
         }
         *steps -= 1;
         match &*e.kind {
             ExprKind::And(es) => {
                 let mut local_env = env.clone();
-                for item in es {
+                for (idx, item) in es.iter().enumerate() {
                     self.collect_assignments(item, primed, vars, &local_env, out, steps);
-                    self.apply_fact_with_vars(item, true, false, vars, &mut local_env);
+                    if *steps == 0
+                        || self.inference_work.exceeded()
+                        || (idx + 1 < es.len() && !self.apply_fact_with_vars_checked(item, true, false, vars, &mut local_env, steps))
+                    {
+                        if self.inference_work.exceeded() {
+                            *steps = 0;
+                        }
+                        return;
+                    }
                 }
             }
             ExprKind::Or(es) => {
                 for item in es {
                     self.collect_assignments(item, primed, vars, env, out, steps);
+                    if *steps == 0 || self.inference_work.exceeded() {
+                        break;
+                    }
                 }
             }
             ExprKind::If { cond, then, els } => {
                 let mut t_env = env.clone();
-                self.apply_fact_with_vars(cond, true, false, vars, &mut t_env);
+                if !self.apply_fact_with_vars_checked(cond, true, false, vars, &mut t_env, steps) {
+                    return;
+                }
                 self.collect_assignments(then, primed, vars, &t_env, out, steps);
+                if *steps == 0 || self.inference_work.exceeded() {
+                    if self.inference_work.exceeded() {
+                        *steps = 0;
+                    }
+                    return;
+                }
                 let mut e_env = env.clone();
-                self.apply_fact_with_vars(cond, false, false, vars, &mut e_env);
+                if !self.apply_fact_with_vars_checked(cond, false, false, vars, &mut e_env, steps) {
+                    return;
+                }
                 self.collect_assignments(els, primed, vars, &e_env, out, steps);
             }
             ExprKind::Case { arms, other } => {
                 let mut rem_env = env.clone();
                 for (cond, body) in arms {
                     let mut arm_env = rem_env.clone();
-                    self.apply_fact_with_vars(cond, true, false, vars, &mut arm_env);
+                    if !self.apply_fact_with_vars_checked(cond, true, false, vars, &mut arm_env, steps) {
+                        return;
+                    }
                     self.collect_assignments(body, primed, vars, &arm_env, out, steps);
-                    self.apply_fact_with_vars(cond, false, false, vars, &mut rem_env);
+                    if *steps == 0 || !self.apply_fact_with_vars_checked(cond, false, false, vars, &mut rem_env, steps) {
+                        return;
+                    }
                 }
                 if let Some(o) = other {
                     self.collect_assignments(o, primed, vars, &rem_env, out, steps);
@@ -232,7 +267,9 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::Builtin { op: B::Implies, args } if args.len() == 2 => {
                 // `Enumerator::implies` tests `args[0]` and executes `args[1]` as an action.
                 let mut local_env = env.clone();
-                self.apply_fact_with_vars(&args[0], true, false, vars, &mut local_env);
+                if !self.apply_fact_with_vars_checked(&args[0], true, false, vars, &mut local_env, steps) {
+                    return;
+                }
                 self.collect_assignments(&args[1], primed, vars, &local_env, out, steps);
             }
             ExprKind::BoxAction { action, sub } if primed => {
@@ -287,6 +324,9 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::Local(l) if !env.locals.contains_key(l) => out.fill(Shape::Top),
             _ => {}
         }
+        if self.inference_work.exceeded() {
+            *steps = 0;
+        }
     }
 
     fn collect_unchanged(&self, arg: &Expr, vars: &[Shape], out: &mut [Shape]) {
@@ -304,6 +344,10 @@ impl<'a> TotalityChecker<'a> {
     fn bind_quant_bounds(&self, bounds: &[Bound], in_prime: bool, vars: &[Shape], env: &mut CheckEnv, steps: &mut usize) -> bool {
         for b in bounds {
             let elem = self.infer_set_elem(&b.set, in_prime, vars, env, steps);
+            if self.inference_work.exceeded() {
+                *steps = 0;
+                return false;
+            }
             if matches!(elem, Shape::Bottom) {
                 return false;
             }

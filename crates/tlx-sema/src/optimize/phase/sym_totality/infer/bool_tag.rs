@@ -113,6 +113,10 @@ fn seed_from_init(
     out: &mut (Shape, Shape),
     saw: &mut bool,
 ) -> bool {
+    let _scope = checker.inference_work.enter(super::super::MAX_STEPS);
+    if !checker.inference_work.step() {
+        return false;
+    }
     match &*e.kind {
         ExprKind::And(es) => es.iter().all(|x| seed_from_init(checker, x, var, is_func, tag, cur_shapes, env, out, saw)),
         ExprKind::Or(es) => {
@@ -213,6 +217,9 @@ fn seed_init_record_expr(
     let ExprKind::Record(fs) = &*e.kind else { return false };
     let mut steps = 2000;
     let rec = checker.infer_expr(e, false, cur_shapes, env, &mut steps);
+    if checker.inference_work.exceeded() {
+        return false;
+    }
     let pol = fs.iter().find(|(n, _)| n.as_ref() == tag).map(|(_, v)| bool_expr_pol(v));
     merge_pol_shape(out, &rec, pol.unwrap_or((true, true)));
     true
@@ -236,6 +243,9 @@ fn seed_init_in_set(
     let ExprKind::RecordSet(fs) = &*rec_set.kind else { return false };
     let mut steps = 2000;
     let rec = checker.infer_set_elem(rec_set, false, cur_shapes, env, &mut steps);
+    if checker.inference_work.exceeded() {
+        return false;
+    }
     let pol = fs.iter().find(|(n, _)| n.as_ref() == tag).map(|(_, v)| bool_set_pol(v));
     merge_pol_shape(out, &rec, pol.unwrap_or((true, true)));
     true
@@ -287,6 +297,7 @@ fn step_tag_branch(
     cur_pair: &(Shape, Shape),
     next_pair: &mut (Shape, Shape),
 ) -> Option<()> {
+    let _scope = checker.inference_work.enter(super::super::MAX_STEPS);
     let upd = branch.updates[var].as_ref()?;
     let VarUpdate::Expr(raw) = upd else {
         return matches!(upd, VarUpdate::Unchanged).then_some(());
@@ -323,6 +334,9 @@ fn step_func_update(
     cur_pair: &(Shape, Shape),
     next_pair: &mut (Shape, Shape),
 ) -> Option<()> {
+    if !checker.inference_work.step() {
+        return None;
+    }
     let rhs = unwrap_branch_if(checker, guards, rhs);
     let span = rhs.span;
     if expr_alpha_eq(rhs, false, var_expr, false) {
@@ -357,7 +371,7 @@ fn step_func_update(
                             if pol.0 { base_pair.0.clone() } else { Shape::Bottom },
                             if pol.1 { base_pair.1.clone() } else { Shape::Bottom },
                         );
-                        apply_record_field_update(checker, base_state, f, urhs, tag, cur_shapes, env)
+                        apply_record_field_update(checker, base_state, f, urhs, tag, cur_shapes, env)?
                     }
                 };
                 next_pair.0 = join_shape(&next_pair.0, &prod.0);
@@ -397,6 +411,9 @@ fn eval_rec_expr(
     base_pol: (bool, bool),
     cur_pair: &(Shape, Shape),
 ) -> Option<(Shape, Shape)> {
+    if !checker.inference_work.step() {
+        return None;
+    }
     let active_base = || -> (Shape, Shape) {
         (if base_pol.0 { cur_pair.0.clone() } else { Shape::Bottom }, if base_pol.1 { cur_pair.1.clone() } else { Shape::Bottom })
     };
@@ -417,6 +434,9 @@ fn eval_rec_expr(
         ExprKind::Record(fs) => {
             let mut steps = 2000;
             let rec = checker.infer_expr(e, false, cur_shapes, env, &mut steps);
+            if checker.inference_work.exceeded() {
+                return None;
+            }
             let pol = fs.iter().find(|(n, _)| n.as_ref() == tag).map(|(_, v)| bool_expr_pol(v)).unwrap_or((true, true));
             let mut out = (Shape::Bottom, Shape::Bottom);
             merge_pol_shape(&mut out, &rec, pol);
@@ -426,7 +446,7 @@ fn eval_rec_expr(
             let mut state = eval_rec_expr(checker, base, slot, allow_at, tag, cur_shapes, env, base_pol, cur_pair)?;
             for (path, urhs) in updates {
                 let [ExceptKey::Field(f)] = path.as_slice() else { return None };
-                state = apply_record_field_update(checker, state, f, urhs, tag, cur_shapes, env);
+                state = apply_record_field_update(checker, state, f, urhs, tag, cur_shapes, env)?;
             }
             Some(state)
         }
@@ -442,19 +462,22 @@ fn apply_record_field_update(
     tag: &str,
     cur_shapes: &[Shape],
     env: &CheckEnv,
-) -> (Shape, Shape) {
+) -> Option<(Shape, Shape)> {
     let joined_base = join_shape(&state.0, &state.1);
     if matches!(joined_base, Shape::Bottom) {
-        return state;
+        return Some(state);
     }
     let mut rhs_env = env.clone();
     rhs_env.enter_except_rhs(field_of_shape(&joined_base, field));
     let mut steps = 2000;
     let val_sh = checker.infer_expr(urhs, false, cur_shapes, &rhs_env, &mut steps);
+    if checker.inference_work.exceeded() {
+        return None;
+    }
     if field.as_ref() == tag {
         let (can_f, can_t) = bool_expr_pol(urhs);
         let updated = update_record_field(&joined_base, field, &val_sh);
-        (if can_f { updated.clone() } else { Shape::Bottom }, if can_t { updated } else { Shape::Bottom })
+        Some((if can_f { updated.clone() } else { Shape::Bottom }, if can_t { updated } else { Shape::Bottom }))
     } else {
         if !matches!(state.0, Shape::Bottom) {
             state.0 = update_record_field(&state.0, field, &val_sh);
@@ -462,7 +485,7 @@ fn apply_record_field_update(
         if !matches!(state.1, Shape::Bottom) {
             state.1 = update_record_field(&state.1, field, &val_sh);
         }
-        state
+        Some(state)
     }
 }
 

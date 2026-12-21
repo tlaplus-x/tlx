@@ -145,13 +145,14 @@ impl<'a> TotalityChecker<'a> {
                     return false;
                 }
                 let mut t_env = env.clone();
-                self.apply_positive_fact(cond, in_prime, &mut t_env);
-                if !self.check_membership(val, then, allow_prime, in_prime, &t_env, steps) {
+                if !self.apply_fact_checked(cond, true, in_prime, &mut t_env, steps)
+                    || !self.check_membership(val, then, allow_prime, in_prime, &t_env, steps)
+                {
                     return false;
                 }
                 let mut e_env = env.clone();
-                self.apply_negative_fact(cond, in_prime, &mut e_env);
-                self.check_membership(val, els, allow_prime, in_prime, &e_env, steps)
+                self.apply_fact_checked(cond, false, in_prime, &mut e_env, steps)
+                    && self.check_membership(val, els, allow_prime, in_prime, &e_env, steps)
             }
             ExprKind::Case { arms, other } => {
                 let Some(o) = other else { return false };
