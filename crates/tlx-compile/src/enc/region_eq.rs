@@ -138,6 +138,14 @@ impl Renaming<'_> {
         ok
     }
 
+    /// Scoped multi-binder mapping for `ir::eq::same_structural`.
+    fn with_binds(&mut self, binds: &[(Temp, Temp)], body: impl FnOnce(&mut Self) -> bool) -> bool {
+        match binds {
+            [] => body(self),
+            [(x, y), rest @ ..] => self.with_bind(*x, *y, |m| m.with_binds(rest, body)),
+        }
+    }
+
     /// A temp read: mapped by the active bijection, or identical free temp
     /// when comparing within one scope.
     fn temp(&self, x: Temp, y: Temp) -> bool {
@@ -150,49 +158,12 @@ impl Renaming<'_> {
 
     fn expr(&mut self, a: &Expr, b: &Expr) -> bool {
         use ExprKind::*;
-        if let Some(eq) = crate::ir::eq::same_binder_free(a, b, |x, y| self.expr(x, y)) {
+        if let Some(eq) = crate::ir::eq::same_structural(a, b, |x, y, binds| self.with_binds(binds, |m| m.expr(x, y))) {
             return eq;
         }
         match (&*a.kind, &*b.kind) {
             (Const(x), Const(y)) => same_constant(x, y),
             (Temp(x), Temp(y)) => self.temp(*x, *y),
-            (Exists { bind: t, set: x1, body: x2 }, Exists { bind: u, set: y1, body: y2 })
-            | (Forall { bind: t, set: x1, body: x2 }, Forall { bind: u, set: y1, body: y2 })
-            | (Choose { bind: t, set: x1, body: x2 }, Choose { bind: u, set: y1, body: y2 })
-            | (Let { temp: t, value: x1, body: x2 }, Let { temp: u, value: y1, body: y2 })
-            | (Filter { bind: t, set: x1, pred: x2 }, Filter { bind: u, set: y1, pred: y2 })
-            | (Collect { bind: t, set: x1, elem: x2 }, Collect { bind: u, set: y1, elem: y2 })
-            | (UnionFold { bind: t, set: x1, body: x2 }, UnionFold { bind: u, set: y1, body: y2 }) => {
-                self.expr(x1, y1) && self.with_bind(*t, *u, |m| m.expr(x2, y2))
-            }
-            (Fold { product: p, bind: t, set: x1, body: x2 }, Fold { product: q, bind: u, set: y1, body: y2 }) => {
-                p == q && self.expr(x1, y1) && self.with_bind(*t, *u, |m| m.expr(x2, y2))
-            }
-            (IterFold { acc: a1, init: i1, bind: t, set: x1, body: x2 }, IterFold { acc: a2, init: i2, bind: u, set: y1, body: y2 }) => {
-                self.expr(i1, i2) && self.expr(x1, y1) && self.with_bind(*a1, *a2, |m| m.with_bind(*t, *u, |m| m.expr(x2, y2)))
-            }
-            (MapSet { bind: t, set: x1, elem: x2, cond: x3 }, MapSet { bind: u, set: y1, elem: y2, cond: y3 }) => {
-                self.expr(x1, y1)
-                    && self.with_bind(*t, *u, |m| {
-                        m.expr(x2, y2)
-                            && match (x3, y3) {
-                                (None, None) => true,
-                                (Some(x), Some(y)) => m.expr(x, y),
-                                _ => false,
-                            }
-                    })
-            }
-            (SeqFilter { bind: t, seq: x1, pred: x2, slot: w }, SeqFilter { bind: u, seq: y1, pred: y2, slot: v }) => {
-                w == v && self.expr(x1, y1) && self.with_bind(*t, *u, |m| m.expr(x2, y2))
-            }
-            (
-                MapBuild { bind: t, set: x1, rank: x2, value: x3, witness: w1 },
-                MapBuild { bind: u, set: y1, rank: y2, value: y3, witness: w2 },
-            )
-            | (
-                SortedMapBuild { bind: t, set: x1, key: x2, value: x3, witness: w1 },
-                SortedMapBuild { bind: u, set: y1, key: y2, value: y3, witness: w2 },
-            ) => w1 == w2 && self.expr(x1, y1) && self.with_bind(*t, *u, |m| m.expr(x2, y2) && m.expr(x3, y3)),
             (Interp { expr: x, binds: xb, deferred: xd, env: xe }, Interp { expr: y, binds: yb, deferred: yd, env: ye }) => {
                 Arc::ptr_eq(&x.kind, &y.kind)
                     && x.span == y.span
@@ -204,7 +175,7 @@ impl Renaming<'_> {
             }
             // `Enabled` (its statement tree is not compared: a region with one has no twin).
             (Enabled(_), Enabled(_)) => false,
-            _ => unreachable!("same_binder_free already handled all other variants and mismatches"),
+            _ => unreachable!("same_structural already handled all other variants and mismatches"),
         }
     }
 }

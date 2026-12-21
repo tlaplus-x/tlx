@@ -1183,21 +1183,7 @@ fn panic_msg(p: Box<dyn std::any::Any + Send>) -> String {
 
 /// The names of the statement kinds of `s` and of all its expressions.
 pub fn stmt_kinds(s: &Stmt, out: &mut BTreeSet<&'static str>) {
-    out.insert(match s {
-        Stmt::Stop => "Stop",
-        Stmt::Emit => "Emit",
-        Stmt::Branches(_) => "Branches",
-        Stmt::Guard { .. } => "Guard",
-        Stmt::If { .. } => "IfStmt",
-        Stmt::Then { .. } => "Then",
-        Stmt::Let { .. } => "LetStmt",
-        Stmt::ForEach { .. } => "ForEach",
-        Stmt::Assign { .. } => "Assign",
-        Stmt::Error(_) => "Error",
-        Stmt::Repeat { .. } => "Repeat",
-        Stmt::Count(_) => "Count",
-        Stmt::Compose { .. } => "Compose",
-    });
+    out.insert(s.kind_name());
     if let Some(e) = s.expr() {
         expr_kinds(e, out);
     }
@@ -1207,93 +1193,12 @@ pub fn stmt_kinds(s: &Stmt, out: &mut BTreeSet<&'static str>) {
 /// The names of the expression kinds of `e` and its sub-expressions
 /// (including the statements of `ENABLED`).
 pub fn expr_kinds(e: &Expr, out: &mut BTreeSet<&'static str>) {
-    use ExprKind::*;
-    let name = match &*e.kind {
-        Const(_) => "Const",
-        ConstWords(_) => "ConstWords",
-        Var(_) => "Var",
-        NextVar(_) => "NextVar",
-        Temp(_) => "Temp",
-        Not(_) => "Not",
-        And(_) => "And",
-        Or(_) => "Or",
-        BoolLut { .. } => "BoolLut",
-        If(..) => "If",
-        IntBin(..) => "IntBin",
-        IntCmp(..) => "IntCmp",
-        Neg(_) => "Neg",
-        Eq(..) => "Eq",
-        Convert(_) => "Convert",
-        Exists { .. } => "Exists",
-        Forall { .. } => "Forall",
-        Choose { .. } => "Choose",
-        Let { .. } => "Let",
-        Apply(..) => "Apply",
-        ValField(..) => "ValField",
-        Slice { .. } => "Slice",
-        Index { .. } => "Index",
-        ExceptAt { .. } => "ExceptAt",
-        ExceptIndex { .. } => "ExceptIndex",
-        BitMember { .. } => "BitMember",
-        BitSetOp(..) => "BitSetOp",
-        BitCard(_) => "BitCard",
-        Rank(_) => "Rank",
-        Concat(_) => "Concat",
-        Pack { .. } => "Pack",
-        BitSet(_) => "BitSet",
-        SeqLen(_) => "SeqLen",
-        SeqIndex { .. } => "SeqIndex",
-        SeqTail { .. } => "SeqTail",
-        SeqAppend { .. } => "SeqAppend",
-        SeqSub { .. } => "SeqSub",
-        SortedOp { .. } => "SortedOp",
-        SeqFilter { .. } => "SeqFilter",
-        SeqConcat { .. } => "SeqConcat",
-        UnionField { .. } => "UnionField",
-        UnionFieldInt { .. } => "UnionFieldInt",
-        OrderedSet { .. } => "OrderedSet",
-        ConstElems { .. } => "ConstElems",
-        IntRange(..) => "IntRange",
-        Subsets { .. } => "Subsets",
-        Fail(_) => "Fail",
-        Filter { .. } => "Filter",
-        MapSet { .. } => "MapSet",
-        Collect { .. } => "Collect",
-        Fold { .. } => "Fold",
-        IterFold { .. } => "IterFold",
-        UnionFold { .. } => "UnionFold",
-        Call { .. } => "Call",
-        RankFlat { .. } => "RankFlat",
-        Recode { .. } => "Recode",
-        RankUnion { .. } => "RankUnion",
-        Lookup { .. } => "Lookup",
-        SortedMember { .. } => "SortedMember",
-        SortedInsert { .. } => "SortedInsert",
-        MapGet { .. } => "MapGet",
-        MapPut { .. } => "MapPut",
-        MapDel { .. } => "MapDel",
-        MapBuild { .. } => "MapBuild",
-        MapMerge(..) => "MapMerge",
-        SortedMapGet { .. } => "SortedMapGet",
-        SortedMapMember { .. } => "SortedMapMember",
-        SortedMapPut { .. } => "SortedMapPut",
-        SortedMapDel { .. } => "SortedMapDel",
-        SortedMapBuild { .. } => "SortedMapBuild",
-        SortedMapMerge(..) => "SortedMapMerge",
-        SortedMapDom(_) => "SortedMapDom",
-        SortedMapKeys { .. } => "SortedMapKeys",
-        Enabled(s) => {
-            stmt_kinds(s, out);
-            "Enabled"
-        }
-        Tuple(_) => "Tuple",
-        ValOp { .. } => "ValOp",
-        RefOp { .. } => "RefOp",
-        RefElems(_) => "RefElems",
-        Interp { .. } => "Interp",
-    };
-    out.insert(name);
-    e.for_each_child(&mut |c| expr_kinds(c, out));
+    out.insert(e.kind.kind_name());
+    if let ExprKind::Enabled(s) = &*e.kind {
+        stmt_kinds(s, out);
+    } else {
+        e.for_each_child(&mut |c| expr_kinds(c, out));
+    }
 }
 
 #[cfg(test)]

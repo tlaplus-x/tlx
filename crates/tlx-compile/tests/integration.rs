@@ -26,6 +26,7 @@ mod exec_vs_native;
 mod exec_vs_native_random;
 mod field_comparability;
 mod fused_and_lut;
+mod higher_order_let_hoisting;
 mod industrial_lowering;
 mod interp_capture;
 mod interval_set_witness;
@@ -89,6 +90,7 @@ fn all_test_files_registered() {
         "field_comparability",
         "fold_max_set_size",
         "fused_and_lut",
+        "higher_order_let_hoisting",
         "industrial_lowering",
         "integration",
         "interp_capture",

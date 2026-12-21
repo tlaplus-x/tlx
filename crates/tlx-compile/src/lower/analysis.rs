@@ -55,6 +55,15 @@ enum AnalysisFrame {
     FnBody(usize, (usize, usize)),
 }
 
+/// Coinductive statement-position query evaluated by [`Lowerer::stmt_analysis_in`].
+#[derive(Clone, Copy)]
+enum StmtQuery {
+    /// Whether evaluating the expression in statement position may assign a variable.
+    MayAssign { init: bool },
+    /// Whether evaluating the expression in statement position may produce multiple branches.
+    MayBranch,
+}
+
 /// Expansion depth cap for non-cyclic chains in `may_assign` and `may_branch`.
 const MAX_STMT_ANALYSIS_DEPTH: usize = 16;
 
@@ -195,34 +204,65 @@ impl Lowerer<'_> {
     /// lazy function applications, and expanded definitions/operator arguments
     /// coinductively across recursive self-calls.
     pub(super) fn may_assign(&self, e: &hir::Expr, env: &LEnv, st: &St) -> bool {
-        self.may_assign_in(e, env, st.init, &mut Vec::new(), 0)
+        self.stmt_analysis_in(StmtQuery::MayAssign { init: st.init }, e, env, &mut Vec::new(), 0)
     }
 
-    fn may_assign_in(&self, e: &hir::Expr, env: &LEnv, init: bool, active: &mut Vec<AnalysisFrame>, depth: usize) -> bool {
+    /// Whether enumerating `e` as an action conjunct might produce several
+    /// branches (so it is not equivalent to a single guard). Only statement
+    /// positions matter (TLC evaluates everything else as a value). Binds
+    /// operator and value arguments across definitions and tracks active
+    /// `Def`/`FnBody` frames (`AnalysisFrame`) coinductively across recursive
+    /// self-calls.
+    pub(super) fn may_branch(&self, e: &hir::Expr, env: &LEnv, depth: usize) -> bool {
+        self.stmt_analysis_in(StmtQuery::MayBranch, e, env, &mut Vec::new(), depth)
+    }
+
+    /// Shared coinductive HIR statement-position walker for `may_assign` and
+    /// `may_branch`.
+    fn stmt_analysis_in(&self, query: StmtQuery, e: &hir::Expr, env: &LEnv, active: &mut Vec<AnalysisFrame>, depth: usize) -> bool {
         if depth > MAX_STMT_ANALYSIS_DEPTH {
             return true;
         }
         match &*e.kind {
-            H::Builtin { op: B::Eq | B::In | B::SubsetEq, args } => lhs_may_target(self.ip, &args[0], env, init),
-            H::Builtin { op: B::Unchanged, .. } | H::BoxAction { .. } | H::AngleAction { .. } => true,
-            H::Builtin { op: B::Compose, .. } => !init,
-            H::Builtin { op: B::Implies, args } => args.get(1).is_some_and(|c| self.may_assign_in(c, env, init, active, depth)),
-            H::And(es) | H::Or(es) => es.iter().any(|x| self.may_assign_in(x, env, init, active, depth)),
-            H::Quant { body, .. } | H::Let { body, .. } => self.may_assign_in(body, env, init, active, depth),
+            H::Builtin { op: B::Eq | B::In | B::SubsetEq, args } => match query {
+                StmtQuery::MayAssign { init } => lhs_may_target(self.ip, &args[0], env, init),
+                StmtQuery::MayBranch => false,
+            },
+            H::Builtin { op: B::Unchanged, .. } => matches!(query, StmtQuery::MayAssign { .. }),
+            H::BoxAction { .. } => true,
+            H::AngleAction { action, .. } => match query {
+                StmtQuery::MayAssign { .. } => true,
+                StmtQuery::MayBranch => self.stmt_analysis_in(query, action, env, active, depth),
+            },
+            H::Builtin { op: B::Compose, .. } => match query {
+                StmtQuery::MayAssign { init } => !init,
+                StmtQuery::MayBranch => true,
+            },
+            H::Builtin { op: B::Implies, args } => args.get(1).is_some_and(|c| self.stmt_analysis_in(query, c, env, active, depth)),
+            H::And(es) => es.iter().any(|x| self.stmt_analysis_in(query, x, env, active, depth)),
+            H::Or(es) => match query {
+                StmtQuery::MayAssign { .. } => es.iter().any(|x| self.stmt_analysis_in(query, x, env, active, depth)),
+                StmtQuery::MayBranch => true,
+            },
+            H::Quant { kind, body, .. } => match query {
+                StmtQuery::MayBranch if matches!(kind, QuantKind::Exists) => true,
+                _ => self.stmt_analysis_in(query, body, env, active, depth),
+            },
+            H::Let { body, .. } => self.stmt_analysis_in(query, body, env, active, depth),
             H::If { then, els, .. } => {
-                self.may_assign_in(then, env, init, active, depth) || self.may_assign_in(els, env, init, active, depth)
+                self.stmt_analysis_in(query, then, env, active, depth) || self.stmt_analysis_in(query, els, env, active, depth)
             }
             H::Case { arms, other } => {
-                arms.iter().any(|(_, v)| self.may_assign_in(v, env, init, active, depth))
-                    || other.as_ref().is_some_and(|o| self.may_assign_in(o, env, init, active, depth))
+                arms.iter().any(|(_, v)| self.stmt_analysis_in(query, v, env, active, depth))
+                    || other.as_ref().is_some_and(|o| self.stmt_analysis_in(query, o, env, active, depth))
             }
-            H::Apply { op, args } => self.may_assign_apply(*op, args, env, init, active, depth),
+            H::Apply { op, args } => self.stmt_analysis_apply(query, *op, args, env, active, depth),
             H::FnApp { func, .. } => match self.lambda_of(func, env) {
-                Some((_, body, fenv)) => self.may_assign_fn_body(&body, &fenv, init, active, depth),
+                Some((_, body, fenv)) => self.stmt_analysis_fn_body(query, &body, &fenv, active, depth),
                 None => false,
             },
             H::Local(x) => match env.lookup(*x, &self.ip.prog) {
-                Some(LBind::Thunk(t, tenv)) => self.may_assign_in(&t, &tenv, init, active, depth + 1),
+                Some(LBind::Thunk(t, tenv)) => self.stmt_analysis_in(query, &t, &tenv, active, depth + 1),
                 Some(LBind::Op(_)) => true,
                 Some(LBind::Ir(_)) | None => false,
             },
@@ -230,23 +270,30 @@ impl Lowerer<'_> {
         }
     }
 
-    fn may_assign_fn_body(&self, body: &hir::Expr, fenv: &LEnv, init: bool, active: &mut Vec<AnalysisFrame>, depth: usize) -> bool {
+    fn stmt_analysis_fn_body(
+        &self,
+        query: StmtQuery,
+        body: &hir::Expr,
+        fenv: &LEnv,
+        active: &mut Vec<AnalysisFrame>,
+        depth: usize,
+    ) -> bool {
         let key = AnalysisFrame::FnBody(std::sync::Arc::as_ptr(&body.kind) as usize, env_key(fenv));
         if active.contains(&key) {
             return false;
         }
         active.push(key);
-        let res = self.may_assign_in(body, fenv, init, active, depth + 1);
+        let res = self.stmt_analysis_in(query, body, fenv, active, depth + 1);
         active.pop();
         res
     }
 
-    fn may_assign_apply(
+    fn stmt_analysis_apply(
         &self,
+        query: StmtQuery,
         op: OpRef,
         args: &[hir::Expr],
         env: &LEnv,
-        init: bool,
         active: &mut Vec<AnalysisFrame>,
         depth: usize,
     ) -> bool {
@@ -255,8 +302,10 @@ impl Lowerer<'_> {
                 let Some((d, def, body)) = self.action_op_body(d) else {
                     return false;
                 };
-                if !init && args.is_empty() && !self.ip.prog.def_is_let(d) && !self.ip.is_action_level(d) {
-                    return false;
+                if let StmtQuery::MayAssign { init: false } = query {
+                    if args.is_empty() && !self.ip.prog.def_is_let(d) && !self.ip.is_action_level(d) {
+                        return false;
+                    }
                 }
                 let base = self.def_env(d, env);
                 let Some((env2, op_keys)) = self.bind_analysis_params(&def.params, args, env, base) else {
@@ -264,36 +313,50 @@ impl Lowerer<'_> {
                 };
                 let key = AnalysisFrame::Def(d, op_keys);
                 if active.contains(&key) {
+                    // Coinductive cycle: `d`'s body is already checked under
+                    // the same operator bindings; only a recursive value
+                    // argument that satisfies `query` (directly, as an
+                    // assignment target, or via lazy function application) can
+                    // introduce a hit later.
                     return def.params.iter().zip(args).any(|(p, a)| {
                         self.ip.prog.locals[p.idx()].arity == 0
-                            && (self.may_assign_in(a, env, init, active, depth + 1)
-                                || self.expr_may_be_assign_target(a, env, init, depth + 1)
-                                || self.lambda_of(a, env).is_some_and(|(_, fb, fe)| self.may_assign_fn_body(&fb, &fe, init, active, depth)))
+                            && (self.stmt_analysis_in(query, a, env, active, depth + 1)
+                                || matches!(query, StmtQuery::MayAssign { init } if self.expr_may_be_assign_target(a, env, init, depth + 1))
+                                || self
+                                    .lambda_of(a, env)
+                                    .is_some_and(|(_, fb, fe)| self.stmt_analysis_fn_body(query, &fb, &fe, active, depth)))
                     });
                 }
                 active.push(key);
-                let res = self.may_assign_in(body, &env2, init, active, depth + 1);
+                let res = self.stmt_analysis_in(query, body, &env2, active, depth + 1);
                 active.pop();
                 res
             }
             OpRef::Const(c) => match self.ip.const_op_ref(c) {
-                Some(r @ (OpRef::Def(_) | OpRef::Builtin(_))) => self.may_assign_apply(r, args, env, init, active, depth),
+                Some(r @ (OpRef::Def(_) | OpRef::Builtin(_))) => self.stmt_analysis_apply(query, r, args, env, active, depth),
                 _ => false,
             },
             OpRef::Param(l) => match env.lookup(l, &self.ip.prog) {
-                Some(LBind::Op(LOp::Ref(r))) => self.may_assign_apply(r, args, env, init, active, depth),
+                Some(LBind::Op(LOp::Ref(r))) => self.stmt_analysis_apply(query, r, args, env, active, depth),
                 Some(LBind::Op(LOp::Lambda(params, body, lenv))) => {
                     let Some((env2, _)) = self.bind_analysis_params(&params, args, env, lenv) else {
                         return true;
                     };
-                    self.may_assign_in(&body, &env2, init, active, depth + 1)
+                    self.stmt_analysis_in(query, &body, &env2, active, depth + 1)
                 }
                 _ => true,
             },
             OpRef::Builtin(b) => match b {
-                B::Eq | B::In | B::SubsetEq => args.first().is_none_or(|lhs| lhs_may_target(self.ip, lhs, env, init)),
-                B::Unchanged | B::Compose => !init,
-                B::Implies => args.get(1).is_some_and(|c| self.may_assign_in(c, env, init, active, depth)),
+                B::Eq | B::In | B::SubsetEq => match query {
+                    StmtQuery::MayAssign { init } => args.first().is_none_or(|lhs| lhs_may_target(self.ip, lhs, env, init)),
+                    StmtQuery::MayBranch => false,
+                },
+                B::Unchanged => matches!(query, StmtQuery::MayAssign { init: false }),
+                B::Compose => match query {
+                    StmtQuery::MayAssign { init } => !init,
+                    StmtQuery::MayBranch => true,
+                },
+                B::Implies => args.get(1).is_some_and(|c| self.stmt_analysis_in(query, c, env, active, depth)),
                 _ => false,
             },
         }
@@ -320,106 +383,6 @@ impl Lowerer<'_> {
             },
             H::Let { body, .. } => self.expr_may_be_assign_target(body, env, init, depth + 1),
             _ => false,
-        }
-    }
-
-    /// Whether enumerating `e` as an action conjunct might produce several
-    /// branches (so it is not equivalent to a single guard). Only statement
-    /// positions matter (TLC evaluates everything else as a value). Binds
-    /// operator and value arguments across definitions and tracks active
-    /// `Def`/`FnBody` frames (`AnalysisFrame`) coinductively across recursive
-    /// self-calls.
-    pub(super) fn may_branch(&self, e: &hir::Expr, env: &LEnv, depth: usize) -> bool {
-        self.may_branch_in(e, env, &mut Vec::new(), depth)
-    }
-
-    fn may_branch_in(&self, e: &hir::Expr, env: &LEnv, active: &mut Vec<AnalysisFrame>, depth: usize) -> bool {
-        if depth > MAX_STMT_ANALYSIS_DEPTH {
-            return true;
-        }
-        match &*e.kind {
-            H::Or(_) | H::Quant { kind: QuantKind::Exists, .. } | H::BoxAction { .. } | H::Builtin { op: B::Compose, .. } => true,
-            H::And(es) => es.iter().any(|x| self.may_branch_in(x, env, active, depth)),
-            H::Quant { kind: QuantKind::Forall, body, .. } | H::Let { body, .. } | H::AngleAction { action: body, .. } => {
-                self.may_branch_in(body, env, active, depth)
-            }
-            H::If { then, els, .. } => self.may_branch_in(then, env, active, depth) || self.may_branch_in(els, env, active, depth),
-            H::Case { arms, other } => {
-                arms.iter().any(|(_, v)| self.may_branch_in(v, env, active, depth))
-                    || other.as_ref().is_some_and(|o| self.may_branch_in(o, env, active, depth))
-            }
-            H::Builtin { op: B::Implies, args } => args.get(1).is_some_and(|c| self.may_branch_in(c, env, active, depth)),
-            H::Apply { op, args } => self.may_branch_apply(*op, args, env, active, depth),
-            H::FnApp { func, .. } => match self.lambda_of(func, env) {
-                Some((_, body, fenv)) => self.may_branch_fn_body(&body, &fenv, active, depth),
-                None => false,
-            },
-            H::Local(l) => match env.lookup(*l, &self.ip.prog) {
-                Some(LBind::Thunk(x, xenv)) => self.may_branch_in(&x, &xenv, active, depth + 1),
-                Some(LBind::Op(_)) => true,
-                Some(LBind::Ir(_)) | None => false,
-            },
-            _ => false,
-        }
-    }
-
-    fn may_branch_fn_body(&self, body: &hir::Expr, fenv: &LEnv, active: &mut Vec<AnalysisFrame>, depth: usize) -> bool {
-        let key = AnalysisFrame::FnBody(std::sync::Arc::as_ptr(&body.kind) as usize, env_key(fenv));
-        if active.contains(&key) {
-            return false;
-        }
-        active.push(key);
-        let res = self.may_branch_in(body, fenv, active, depth + 1);
-        active.pop();
-        res
-    }
-
-    fn may_branch_apply(&self, op: OpRef, args: &[hir::Expr], env: &LEnv, active: &mut Vec<AnalysisFrame>, depth: usize) -> bool {
-        match op {
-            OpRef::Def(d) => {
-                let Some((d, def, body)) = self.action_op_body(d) else {
-                    return false;
-                };
-                let base = self.def_env(d, env);
-                let Some((env2, op_keys)) = self.bind_analysis_params(&def.params, args, env, base) else {
-                    return true;
-                };
-                let key = AnalysisFrame::Def(d, op_keys);
-                if active.contains(&key) {
-                    // Coinductive cycle: `d`'s body is already checked under
-                    // the same operator bindings; only a recursive value
-                    // argument that may itself branch (directly or via lazy
-                    // function application) can introduce branching later.
-                    return def.params.iter().zip(args).any(|(p, a)| {
-                        self.ip.prog.locals[p.idx()].arity == 0
-                            && (self.may_branch_in(a, env, active, depth + 1)
-                                || self.lambda_of(a, env).is_some_and(|(_, fb, fe)| self.may_branch_fn_body(&fb, &fe, active, depth)))
-                    });
-                }
-                active.push(key);
-                let res = self.may_branch_in(body, &env2, active, depth + 1);
-                active.pop();
-                res
-            }
-            OpRef::Const(c) => match self.ip.const_op_ref(c) {
-                Some(r @ (OpRef::Def(_) | OpRef::Builtin(_))) => self.may_branch_apply(r, args, env, active, depth),
-                _ => false,
-            },
-            OpRef::Param(l) => match env.lookup(l, &self.ip.prog) {
-                Some(LBind::Op(LOp::Ref(r))) => self.may_branch_apply(r, args, env, active, depth),
-                Some(LBind::Op(LOp::Lambda(params, body, lenv))) => {
-                    let Some((env2, _)) = self.bind_analysis_params(&params, args, env, lenv) else {
-                        return true;
-                    };
-                    self.may_branch_in(&body, &env2, active, depth + 1)
-                }
-                _ => true,
-            },
-            OpRef::Builtin(b) => match b {
-                B::Implies => args.get(1).is_some_and(|c| self.may_branch_in(c, env, active, depth)),
-                B::Compose => true,
-                _ => false,
-            },
         }
     }
 

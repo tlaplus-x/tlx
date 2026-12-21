@@ -142,47 +142,19 @@ fn collect(e: &Expr, path: &mut Vec<usize>, binders: &mut Vec<(usize, Temp)>, ou
     if matches!(&*e.kind, ExprKind::Enabled(_) | ExprKind::Interp { .. }) {
         return;
     }
-    let (b1, b2) = binders_of(e);
-    if let Some(t) = b1 {
-        binders.push((path.len(), t));
-    }
-    if let Some(t) = b2 {
-        binders.push((path.len(), t));
-    }
+    let depth = path.len();
     let mut i = 0;
-    e.for_each_child(&mut |c| {
+    e.for_each_scoped_child(&mut |c, bound| {
+        let mark = binders.len();
+        for &t in bound {
+            binders.push((depth, t));
+        }
         path.push(i);
         collect(c, path, binders, out);
         path.pop();
+        binders.truncate(mark);
         i += 1;
     });
-    if b2.is_some() {
-        binders.pop();
-    }
-    if b1.is_some() {
-        binders.pop();
-    }
-}
-
-/// The temp(s) `e` binds for (some of) its children.
-fn binders_of(e: &Expr) -> (Option<Temp>, Option<Temp>) {
-    use ExprKind as K;
-    match &*e.kind {
-        K::Let { temp, .. } => (Some(*temp), None),
-        K::IterFold { acc, bind, .. } => (Some(*acc), Some(*bind)),
-        K::Exists { bind, .. }
-        | K::Forall { bind, .. }
-        | K::Choose { bind, .. }
-        | K::Filter { bind, .. }
-        | K::SeqFilter { bind, .. }
-        | K::MapSet { bind, .. }
-        | K::MapBuild { bind, .. }
-        | K::SortedMapBuild { bind, .. }
-        | K::Collect { bind, .. }
-        | K::Fold { bind, .. }
-        | K::UnionFold { bind, .. } => (Some(*bind), None),
-        _ => (None, None),
-    }
 }
 
 /// Call `f` on the node of `e` at `path`.

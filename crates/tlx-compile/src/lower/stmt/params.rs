@@ -113,81 +113,7 @@ impl Lowerer<'_> {
     /// parameter) or any tainted `LET` definition (including enclosing `LET`
     /// definitions not listed in `taint`) closing over `l`.
     fn expr_mentions_tainted(&self, e: &hir::Expr, l: LocalId, taint: &[hir::DefId]) -> bool {
-        let mut clean = tlx_base::hash::FxSet::default();
-        self.expr_mentions_tainted_in(e, l, taint, &mut Vec::new(), &mut clean)
-    }
-
-    fn expr_mentions_tainted_in(
-        &self,
-        e: &hir::Expr,
-        l: LocalId,
-        taint: &[hir::DefId],
-        seen: &mut Vec<hir::DefId>,
-        clean: &mut tlx_base::hash::FxSet<hir::DefId>,
-    ) -> bool {
-        let def_mentions = |d: hir::DefId, seen: &mut Vec<hir::DefId>, clean: &mut tlx_base::hash::FxSet<hir::DefId>| -> bool {
-            let rd = self.ip.redirect_def(d);
-            if taint.contains(&rd) {
-                return true;
-            }
-            if !self.ip.prog.def_is_let(rd) || clean.contains(&rd) {
-                return false;
-            }
-            if seen.contains(&rd) {
-                return true;
-            }
-            seen.push(rd);
-            let hit = match &self.ip.prog.defs[rd.idx()].kind {
-                DefKind::Op(b) => self.expr_mentions_tainted_in(b, l, taint, seen, clean),
-                DefKind::Fn { bounds, body: b } => {
-                    bounds.iter().any(|bnd| self.expr_mentions_tainted_in(&bnd.set, l, taint, seen, clean))
-                        || self.expr_mentions_tainted_in(b, l, taint, seen, clean)
-                }
-                DefKind::Pending => true,
-            };
-            seen.pop();
-            if !hit {
-                clean.insert(rd);
-            }
-            hit
-        };
-        match &*e.kind {
-            H::Local(x) | H::OpArg(OpRef::Param(x)) => return *x == l,
-            H::OpArg(OpRef::Def(d)) => return def_mentions(*d, seen, clean),
-            H::Apply { op, args } => {
-                let op_hit = match op {
-                    OpRef::Param(x) => *x == l,
-                    OpRef::Def(d) => def_mentions(*d, seen, clean),
-                    OpRef::Const(_) | OpRef::Builtin(_) => false,
-                };
-                return op_hit || args.iter().any(|a| self.expr_mentions_tainted_in(a, l, taint, seen, clean));
-            }
-            H::Let { defs, body } => {
-                for &d in defs {
-                    let rd = self.ip.redirect_def(d);
-                    if clean.contains(&rd) {
-                        continue;
-                    }
-                    let hit = match &self.ip.prog.defs[rd.idx()].kind {
-                        DefKind::Op(b) => self.expr_mentions_tainted_in(b, l, taint, seen, clean),
-                        DefKind::Fn { bounds, body: b } => {
-                            bounds.iter().any(|bnd| self.expr_mentions_tainted_in(&bnd.set, l, taint, seen, clean))
-                                || self.expr_mentions_tainted_in(b, l, taint, seen, clean)
-                        }
-                        DefKind::Pending => true,
-                    };
-                    if hit {
-                        return true;
-                    }
-                    clean.insert(rd);
-                }
-                return self.expr_mentions_tainted_in(body, l, taint, seen, clean);
-            }
-            _ => {}
-        }
-        let mut found = false;
-        tlx_sema::visit::children(e, &mut |c| found = found || self.expr_mentions_tainted_in(c, l, taint, seen, clean));
-        found
+        !crate::binding::check_let_scoped(self.ip, e, None, &mut |_| true, &mut |rd| !taint.contains(&rd), &mut |x| x != l)
     }
 
     /// Check whether an enclosing `LET` definition `rd` references `l` in a
@@ -806,7 +732,7 @@ impl TotalOracle<'_, '_> {
     /// Whether `e` only references locals in `bound_locals`, is pure, and
     /// lowers to a statically total expression (`as_bool` for conditions).
     fn is_total(&mut self, e: &hir::Expr, as_bool: bool) -> bool {
-        if !expr_locals_subset(self.lowerer.ip, e, self.bound_locals, 0) {
+        if !expr_locals_subset(self.lowerer.ip, e, self.bound_locals) {
             return false;
         }
         if self.lowerer.volatile_expr(e, self.probe_env) || self.lowerer.expr_makes_strings(e, self.probe_env) {
@@ -826,35 +752,18 @@ impl TotalOracle<'_, '_> {
     }
 }
 
-/// Whether every `H::Local` referenced by `e` (including inside 0-ary `LET`
-/// definitions called by `e`) is in `allowed`.
-fn expr_locals_subset(ip: &tlx_eval::Interp, e: &hir::Expr, allowed: &[LocalId], depth: usize) -> bool {
-    if depth > 8 {
-        return false;
-    }
-    match &*e.kind {
-        H::Local(l) => return allowed.contains(l),
-        H::OpArg(OpRef::Param(l)) => return allowed.contains(l),
-        H::Apply { op: OpRef::Param(l), args } => {
-            return allowed.contains(l) && args.iter().all(|a| expr_locals_subset(ip, a, allowed, depth));
-        }
-        H::Apply { op: OpRef::Def(d), args } => {
-            let rd = ip.redirect_def(*d);
-            if ip.prog.def_is_let(rd) {
-                return args.is_empty()
-                    && matches!(&ip.prog.defs[rd.idx()].kind, DefKind::Op(b) if expr_locals_subset(ip, b, allowed, depth + 1));
-            }
-            return args.iter().all(|a| expr_locals_subset(ip, a, allowed, depth));
-        }
-        H::Let { body, .. } => return expr_locals_subset(ip, body, allowed, depth + 1),
-        H::Quant { .. } | H::Choose { .. } | H::SetFilter { .. } | H::SetMap { .. } | H::FnConstruct { .. } | H::Lambda { .. } => {
-            return false;
-        }
-        _ => {}
-    }
-    let mut ok = true;
-    tlx_sema::visit::children(e, &mut |c| ok = ok && expr_locals_subset(ip, c, allowed, depth));
-    ok
+/// Whether every free local or operator parameter referenced by `e` — including
+/// inside nested `H::Let` definitions and `LET` operators reached through
+/// `H::Apply { op: OpRef::Def, .. }` or `H::OpArg(OpRef::Def)` — is in `allowed`.
+fn expr_locals_subset(ip: &tlx_eval::Interp, e: &hir::Expr, allowed: &[LocalId]) -> bool {
+    crate::binding::check_let_scoped(
+        ip,
+        e,
+        Some(8),
+        &mut |node| !matches!(&*node.kind, H::QuantUnbounded { .. } | H::TemporalQuant { .. } | H::Choose { set: None, .. }),
+        &mut |_| true,
+        &mut |l| allowed.contains(&l),
+    )
 }
 
 /// Whether `e` has an `H::If` or `H::Case` reachable along its strict spine
@@ -924,7 +833,7 @@ fn refine_callee_strict(
                 continue;
             }
             let a = &args[i];
-            if !expr_locals_subset(ip, a, caller.bound_locals, 0)
+            if !expr_locals_subset(ip, a, caller.bound_locals)
                 || caller.lowerer.volatile_expr(a, caller.probe_env)
                 || caller.lowerer.expr_makes_strings(a, caller.probe_env)
             {
@@ -1242,4 +1151,129 @@ fn walk_strict_expr(
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tlx_testkit::{module, spec};
+
+    fn def_body_and_params(ip: &tlx_eval::Interp, name: &str) -> (Vec<LocalId>, hir::Expr) {
+        let def = ip.prog.defs.iter().find(|d| &*d.name == name).expect("definition exists");
+        let DefKind::Op(body) = &def.kind else { panic!("expected Op def for {name}") };
+        (def.params.clone(), body.clone())
+    }
+
+    #[test]
+    fn expr_locals_subset_tracks_higher_order_let_captures_and_params() {
+        let src = module(
+            "LetSubsetCheck",
+            r#"EXTENDS Naturals
+ApplyHO(Op(_), v) == Op(v)
+HOOpArg(a, x) ==
+    LET F(y) == y + x
+        H == ApplyHO(F, a)
+    IN H
+ParamLet(a, x) ==
+    LET F(y) == y + x
+    IN F(a)
+ParamLetClosed(a, x) ==
+    LET F(y) == y + a
+    IN F(1)
+NestedLet(a, x) ==
+    LET F(y) == y + x
+    IN LET G(z) == F(z) + 1
+           H == ApplyHO(G, a)
+       IN H
+LambdaHO(a, x) == ApplyHO(LAMBDA y : y + x, a)
+LetFnCapture(a, x) ==
+    LET f[k \in {x}] == k + a
+    IN f[a]
+RecLet(a) ==
+    LET RECURSIVE R(_)
+        R(n) == IF n = 0 THEN a ELSE R(n - 1)
+    IN R(a)
+UnboundedChoose(a) == CHOOSE y : y = a
+Init == TRUE
+Next == TRUE
+"#,
+        );
+        let m = spec::load(&src, "INIT Init\nNEXT Next\n");
+        let ip = &m.ip;
+
+        let (p, body) = def_body_and_params(ip, "HOOpArg");
+        assert!(!expr_locals_subset(ip, &body, &[p[0]]), "must detect x captured via OpArg(Def(F))");
+        assert!(expr_locals_subset(ip, &body, &[p[0], p[1]]));
+
+        let (p, body) = def_body_and_params(ip, "ParamLet");
+        assert!(!expr_locals_subset(ip, &body, &[p[0]]), "must detect x captured via parameterized LET call");
+        assert!(expr_locals_subset(ip, &body, &[p[0], p[1]]));
+
+        let (p, body) = def_body_and_params(ip, "ParamLetClosed");
+        assert!(expr_locals_subset(ip, &body, &[p[0]]), "formal param y of F is locally bound");
+
+        let (p, body) = def_body_and_params(ip, "NestedLet");
+        assert!(!expr_locals_subset(ip, &body, &[p[0]]), "must detect x across nested LETs and OpArg");
+        assert!(expr_locals_subset(ip, &body, &[p[0], p[1]]));
+
+        let (p, body) = def_body_and_params(ip, "LambdaHO");
+        assert!(!expr_locals_subset(ip, &body, &[p[0]]), "must detect x captured by LAMBDA");
+        assert!(expr_locals_subset(ip, &body, &[p[0], p[1]]));
+
+        let (p, body) = def_body_and_params(ip, "LetFnCapture");
+        assert!(!expr_locals_subset(ip, &body, &[p[0]]), "must detect x in LET Fn bound domain");
+        assert!(expr_locals_subset(ip, &body, &[p[0], p[1]]));
+
+        let (p, body) = def_body_and_params(ip, "RecLet");
+        assert!(!expr_locals_subset(ip, &body, &[p[0]]), "cyclic RECURSIVE LET must fail closed");
+
+        let (p, body) = def_body_and_params(ip, "UnboundedChoose");
+        assert!(!expr_locals_subset(ip, &body, &[p[0]]), "unbounded CHOOSE must fail closed");
+    }
+
+    #[test]
+    fn check_let_scoped_memoizes_under_binder_and_evicts_on_scope_exit() {
+        // 24-level 3-use LET chain inside `\A k`: would require > 3^24 visits
+        // without scoped memoization; must finish in < 500 node visits while
+        // still detecting a forbidden outer local `x` at the leaf.
+        let make_spec = |leaf: &str| {
+            let mut chain = format!("LET a0 == {leaf} IN\n");
+            for i in 1..=24 {
+                chain.push_str(&format!("        LET a{i} == IF a{} > 5 THEN a{} ELSE a{} + 1 IN\n", i - 1, i - 1, i - 1));
+            }
+            chain.push_str("        a24 <= 6");
+            module(
+                "QuantLetMemo",
+                &format!(
+                    r#"EXTENDS Integers
+Check(p, x) == \A k \in 1..2 :
+    {chain}
+Init == TRUE
+Next == TRUE
+"#
+                ),
+            )
+        };
+        let m_clean = spec::load(&make_spec("k"), "INIT Init\nNEXT Next\n");
+        let (p, body) = def_body_and_params(&m_clean.ip, "Check");
+        let mut visits = 0usize;
+        let ok = crate::binding::check_let_scoped(
+            &m_clean.ip,
+            &body,
+            None,
+            &mut |_| {
+                visits += 1;
+                true
+            },
+            &mut |_| true,
+            &mut |l| l != p[0],
+        );
+        assert!(ok, "p is not mentioned in chain");
+        assert!(visits < 1_000, "expected linear memoized visits on N=24 chain, got {visits}");
+
+        let m_tainted = spec::load(&make_spec("k + x"), "INIT Init\nNEXT Next\n");
+        let (p, body) = def_body_and_params(&m_tainted.ip, "Check");
+        let ok = crate::binding::check_let_scoped(&m_tainted.ip, &body, None, &mut |_| true, &mut |_| true, &mut |l| l != p[1]);
+        assert!(!ok, "outer x captured at leaf of quantified LET chain must be detected");
+    }
 }
