@@ -26,8 +26,9 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
+
+import tempdirs
 
 ROOT = Path(__file__).resolve().parents[1]
 TIMEOUT = 300
@@ -380,7 +381,7 @@ def probe_problems(root):
     rustc = os.environ.get("RUSTC") or "rustc"
     cfg = ["--cfg", 'feature="jit"']
     problems = []
-    with tempfile.TemporaryDirectory(prefix="tlx-cfg-probe.") as directory:
+    with tempdirs.TemporaryDirectory(prefix="tlx-cfg-probe.", owner_root=root) as directory:
         source = Path(directory) / "probe.rs"
         source.write_text(PROBE_SOURCE)
         base = [rustc, "--crate-type=lib", "--edition=2021", "--emit=metadata", "--out-dir", directory]

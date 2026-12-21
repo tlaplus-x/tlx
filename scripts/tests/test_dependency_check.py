@@ -311,6 +311,23 @@ class CfgProbe(unittest.TestCase):
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("unrelated reason", problems[0])
 
+    def test_cfg_probe_tempdir_records_the_checkout_owner(self):
+        seen = []
+        original = dependency_check.tempdirs.TemporaryDirectory
+
+        class Recording(original):
+            def __init__(self, *args, **kwargs):
+                seen.append(kwargs.get("owner_root"))
+                super().__init__(*args, **kwargs)
+
+        with mock.patch.object(dependency_check.tempdirs, "TemporaryDirectory", Recording):
+            problems, _ = self.run_probe(
+                self.PROBE_OK,
+                Result(returncode=1, stderr=f"error: {dependency_check.PROBE_MARKER}\n"))
+        self.assertEqual(problems, [])
+        self.assertEqual(len(seen), 1, seen)
+        self.assertEqual(Path(seen[0]).resolve(), REPO_ROOT.resolve())
+
 
 class RealWorkspace(unittest.TestCase):
     def test_the_workspace_satisfies_its_own_policy(self):

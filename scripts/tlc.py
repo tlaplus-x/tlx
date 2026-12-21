@@ -13,6 +13,7 @@ Conventions shared by the scripts (see docs/configuration.md):
   --timeout S per-run timeout in seconds
   --extra=A   extra tlx arguments (write `--extra=-compile`: the value starts with '-')
 """
+import argparse
 import tempdirs
 
 import contextlib, json, os, re, shutil, sys, tempfile, threading
@@ -218,8 +219,28 @@ def parse(out, wall, rc):
     return r
 
 
+def build_parser():
+    """The execution parser: positional SPEC.tla, then verbatim TLC arguments."""
+    parser = argparse.ArgumentParser(
+        prog="tlc.py",
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("spec", metavar="SPEC.tla", help="TLA+ specification to run TLC on")
+    parser.add_argument("--allow-local-heavy", action="store_true",
+                        help="permit a heavy TLC run on a local machine (cloud hosts set TLX_CLOUD_HOST)")
+    parser.add_argument("tlc_args", nargs=argparse.REMAINDER, metavar="TLC_ARG",
+                        help="TLC arguments forwarded verbatim")
+    return parser
+
+
+def main(argv=None):
+    parser = build_parser()
+    args, extra = parser.parse_known_args(argv)
+    if extra:
+        parser.error("unrecognized arguments: " + " ".join(extra))
+    print(json.dumps(run_tlc(args.spec, args.tlc_args, allow_local_heavy=args.allow_local_heavy)))
+    return 0
+
+
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print(__doc__, file=sys.stderr)
-        sys.exit(2)
-    print(json.dumps(run_tlc(sys.argv[1], sys.argv[2:])))
+    sys.exit(main())

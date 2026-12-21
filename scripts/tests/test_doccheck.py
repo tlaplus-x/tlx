@@ -1,12 +1,19 @@
 """doccheck exit status and fixture handling, run against throwaway repository roots."""
 from pathlib import Path
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import doccheck
+
 SCRIPT = Path(__file__).resolve().parent.parent / "doccheck.py"
+KNOWN = "TLX_" + "KNOWN"
+MISSING = "TLX_" + "NO_SUCH_KNOB"
+NEW_TOPIC = "docs/" + "new-topic.md"
 
 
 def standards():
@@ -20,12 +27,29 @@ def standards():
     return f"# Standards\n## Rule index\n{index}\n## Rules\n{rules}\n"
 
 
+def design_doc(names):
+    rows = "\n".join(f"| {Path(name).stem} | [{Path(name).name}]({Path(name).name}) |"
+                      for name in names)
+    return ("# design\n\nWhere each topic is documented (every topic has one home):\n\n"
+            "| Topic | Document |\n|---|---|\n" + rows + "\n")
+
+
+def fixture_files(files):
+    base = {"crates/tlx-base/src/knobs.rs": f'flag("{KNOWN}")\n',
+            "README.md": "# tlx\n", "AGENTS.md": "# agents\n",
+            "docs/development-standards.md": standards(), **files}  # doccheck: ignore
+    if "docs/design.md" not in files:
+        docs = sorted(name for name in base
+                      if name.startswith("docs/") and name.count("/") == 1
+                      and name.endswith(".md") and name != "docs/design.md")
+        base["docs/design.md"] = design_doc(docs)
+    return base
+
+
 def run_doccheck(files, *args, tracked=None, drop=()):
     with tempfile.TemporaryDirectory(prefix="tlx-doccheck-test-") as tmp:
         root = Path(tmp)
-        files = {"crates/tlx-base/src/knobs.rs": 'flag("' + 'TLX_' + 'KNOWN")\n',
-                 "README.md": "# tlx\n", "AGENTS.md": "# agents\n",
-                 "docs/development-standards.md": standards(), **files}  # doccheck: ignore
+        files = fixture_files(files)
         files = {name: text for name, text in files.items() if name not in drop}
         for name, text in files.items():
             path = root / name
@@ -188,6 +212,53 @@ class DoccheckTest(unittest.TestCase):
         self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
         self.assertIn("invalid TLA+ module", bad.stdout)
         self.assertIn("selected=1 executed=1 passed=0 failed=1 skipped=0", bad.stdout)
+
+    def test_topic_map_fails_until_new_doc_is_registered(self):
+        files = {NEW_TOPIC: "# New topic\n",
+                 "docs/design.md": design_doc(["docs/development-standards.md"])}
+        bad = run_doccheck(files)
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+        self.assertIn(f"docs/design.md: topic-ownership table does not list {NEW_TOPIC}",
+                      bad.stdout)
+        files["docs/design.md"] = design_doc(["docs/development-standards.md", NEW_TOPIC])
+        good = run_doccheck(files)
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+
+    def test_dynamic_doc_stems_check_section_references(self):
+        files = {"docs/reductions.md": "# Reductions\n\n## 1 First\n",
+                 "README.md": "see reductions \u00a71\n"}
+        good = run_doccheck(files)
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+        files["README.md"] = "see reductions \u00a799\n"
+        bad = run_doccheck(files)
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+        self.assertIn("reductions.md has no \u00a799", bad.stdout)
+
+    def test_unknown_knob_literal_in_registry_is_not_accepted(self):
+        files = {"crates/tlx-base/src/knobs.rs":
+                 f'flag("{KNOWN}")\nconst NEG: &str = "{MISSING}";\n',
+                 "README.md": f"use {KNOWN}\n"}
+        good = run_doccheck(files)
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+        files["README.md"] = f"use {MISSING}\n"
+        bad = run_doccheck(files)
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+        self.assertIn(f"README.md:1: unknown variable {MISSING}", bad.stdout)
+
+    def test_check_library_does_not_change_cwd(self):
+        original = os.getcwd()
+        with tempfile.TemporaryDirectory(prefix="tlx-doccheck-lib-") as tmp:
+            root = Path(tmp)
+            for name, text in fixture_files({}).items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text)
+            self.assertEqual(doccheck.check(root), [])
+            self.assertEqual(os.getcwd(), original)
+            bad = root / "README.md"
+            bad.write_text(f"use {MISSING}\n")
+            self.assertTrue(any(MISSING in p for p in doccheck.check(root)))
+            self.assertEqual(os.getcwd(), original)
 
 
 if __name__ == "__main__":
