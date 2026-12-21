@@ -20,6 +20,7 @@ import shutil
 import time
 
 import tempdirs
+from modelcheck import manifest
 from tlxlib import (ROOT, ACTION_REPORT, NATIVE_REPORT, PRED_REPORT, mode_args, model_cwd,
                     add_profile_args, build_tlx, profile_of, tlx_env, run_proc)
 from tlc import DEFAULT_JOBS
@@ -136,13 +137,12 @@ def rank_operations(models):
 
 
 def select_models(a):
-    import corpus
     selected = {}
     if a.source in ('corpus', 'all'):
-        selected.update((m['id'], m) for m in corpus.models(a.max_runtime))
+        selected.update((m['id'], m) for m in manifest.models(a.max_runtime))
     if a.source in ('external', 'all'):
-        sizes = corpus.EXTERNAL_TIERS if a.sizes == 'all' else a.sizes.split(',')
-        selected.update((m['id'], m) for m in corpus.external_models(sizes))
+        sizes = manifest.EXTERNAL_TIERS if a.sizes == 'all' else a.sizes.split(',')
+        selected.update((m['id'], m) for m in manifest.external_models(sizes))
     if a.source in ('suite', 'all'):
         from benchmarking import suite
         for m in suite.load_manifest()['models']:

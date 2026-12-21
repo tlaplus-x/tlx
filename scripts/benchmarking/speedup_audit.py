@@ -175,10 +175,10 @@ def resolved_models(ids):
     Best effort: an id that cannot be resolved (a missing corpus module or
     checkout) is simply absent, and its digest stays unverified.
     """
-    import corpus
+    from modelcheck import manifest
     from benchmarking import models as bench_models
-    known = {m['id']: m for m in corpus.models(float('inf'))}
-    known.update({m['id']: m for m in corpus.external_models(corpus.EXTERNAL_TIERS)})
+    known = {m['id']: m for m in manifest.models(float('inf'))}
+    known.update({m['id']: m for m in manifest.external_models(manifest.EXTERNAL_TIERS)})
     known.update(bench_models.oracle())
     for mid in ids:
         if mid not in known:

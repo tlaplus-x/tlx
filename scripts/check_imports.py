@@ -21,15 +21,20 @@ Rule 2 answers a literal "a library must not import its CLI" without having to
 decide which of the ~190 modules are libraries: the harm HARNESS-03 names
 happens only when the import is returned, and a returned import is a cycle. An
 import of an entrypoint that nothing returns is a plain downward edge and stays
-allowed, which is what lets `corpus` and `tlc` be read as libraries by the
-passes that need their metadata.
+allowed, which is what lets `tlc` be read as a library by the passes that need
+its parser.
 
 `ACCEPTED_CYCLES` declares each cycle that exists today as one whole cluster:
 the module that owns the temporary wrapper, the members, why the cycle is
 tolerated and what ends it. Accepting a cluster as a whole is deliberate -- a
 module that joins one (a new back-edge into `bench.py`) changes its member set
 and fails, so the declaration cannot silently shelter the next wrapper -- and a
-cluster that no longer cycles is a stale entry that also fails.
+cluster that no longer cycles is a stale entry that also fails. The table is
+empty today: every import cycle has been removed, including the phase
+protocol, the pure modelcheck manifest and the external-fetch library. The
+declaration and validation machinery stays so a reintroduced cycle is refused
+immediately and the synthetic refusal fixtures keep exercising stale entries
+and the `max_lines` ratchet.
 
 Each cluster also declares `max_lines`, the sum of its members' physical line
 counts (a trailing line without a newline included, so every line a reader sees
@@ -49,37 +54,9 @@ from harness.git import run as run_git
 ROOT = Path(__file__).resolve().parents[1]
 PACKAGE = "scripts"
 
-#: The cyclic import clusters under `scripts/` that exist today. Each is one
-#: temporary wrapper, named by the module that owns it, with what ends the
-#: exemption so the entry cannot outlive the migration it was written for, and
-#: the `max_lines` ceiling its members must stay under while it exists.
-ACCEPTED_CYCLES = (
-    {
-        "owner": "cloud.session",
-        "reason":
-            "`cloud/session.py` runs the phases of `cloud/remote.py` through the `Hooks` object"
-            " the entrypoint passes in, and `remote.py` imports the session's `Session` type for"
-            " its annotations",
-        "ends":
-            "when the phase protocol lives in a module of its own that neither side imports back"
-            " (only the type annotation keeps the return edge alive)",
-        # 297 + 157 physical lines on the commit that introduced the ratchet.
-        "max_lines": 460,
-        "members": frozenset({"cloud.remote", "cloud.session"}),
-    },
-    {
-        "owner": "corpus",
-        "reason":
-            "the corpus manifest: `scripts/corpus.py` owns the model list and `scripts/oracle.py`"
-            " reads it, while `corpus.py` asks `oracle.py` for the oracle a model needs",
-        "ends":
-            "when the manifest moves into a library (the same owner `benchmarking/` reads it"
-            " through) and `corpus.py` keeps only the command line",
-        # 284 + 76 physical lines on the commit that introduced the ratchet.
-        "max_lines": 370,
-        "members": frozenset({"corpus", "oracle"}),
-    },
-)
+#: The cyclic import clusters under `scripts/` that exist today: none. See the
+#: module docstring; the table and its `max_lines` ratchet stay testable.
+ACCEPTED_CYCLES = ()
 
 
 def module_name(name):
@@ -226,8 +203,11 @@ def positive_int(value):
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
-def problems_in(sources):
-    """The two rules' problems in one module set, one line each."""
+def problems_in(sources, accepted=None):
+    """The two rules' problems in one module set, one line each.
+
+    `accepted` defaults to the current `ACCEPTED_CYCLES` table; tests pass a
+    synthetic table directly or patch the module attribute."""
     sys.setrecursionlimit(max(sys.getrecursionlimit(), 4 * len(sources) + 100))  # certificates() recurses
     edges, programs = graph(sources)
     path_of = {name: path for name, (path, _) in sources.items()}
@@ -240,7 +220,8 @@ def problems_in(sources):
                     f"{path_of[importer]}:{lineno}: {importer} imports the test module {target};"
                     " production must not depend on a test module (HARNESS-03) -- the policy or"
                     " helper it needs belongs to a library, not to a test")
-    declared = [set(cycle["members"]) for cycle in ACCEPTED_CYCLES]
+    accepted_cycles = ACCEPTED_CYCLES if accepted is None else accepted
+    declared = [set(cycle["members"]) for cycle in accepted_cycles]
     used = set()
     for component in sorted(certificates(edges), key=sorted):
         for index, members in enumerate(declared):
@@ -262,7 +243,7 @@ def problems_in(sources):
                 " returned import is a second module identity) -- break one of the imports, or"
                 " declare the cluster with its owner and what ends it in scripts/check_imports.py"
                 " ACCEPTED_CYCLES")
-    for index, cycle in enumerate(ACCEPTED_CYCLES):
+    for index, cycle in enumerate(accepted_cycles):
         if index in used or not set(cycle["members"]) & set(sources):
             # A tree that does not hold the cluster at all -- a fixture
             # checkout, a sparse export -- says nothing about it: those modules
@@ -272,7 +253,7 @@ def problems_in(sources):
             f"scripts/check_imports.py: stale cycle declaration for {cycle['owner']}:"
             f" {', '.join(sorted(cycle['members']))} is no longer one import cycle, so delete"
             " the declaration (it excuses a wrapper that is gone)")
-    for cycle in ACCEPTED_CYCLES:
+    for cycle in accepted_cycles:
         owner, members = cycle["owner"], cycle["members"]
         if "max_lines" not in cycle:
             problems.append(

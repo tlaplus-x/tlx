@@ -8,8 +8,7 @@ from pathlib import Path
 import subprocess
 
 from harness.storage import atomic_json_replace, file_lock
-
-HINT = 'refresh shared oracles with: sh harness/agent_setup.sh --refresh-oracles'
+from oracle import REFRESH_ORACLES_HINT
 _MISSING = object()
 
 

@@ -7,6 +7,7 @@ module imports no entry point and no pass (HARNESS-03).
 """
 import os, re, shutil, sys
 
+from modelcheck import manifest
 from benchmarking import bench_budget
 from benchmarking import machine as bench_machine, models as bench_models
 from benchmarking import measurement as bench_measure
@@ -77,7 +78,6 @@ def tlcbase_models(a):
     (corpus/out/tlc.json) plus, unless --no-large, the large tier (manifest
     runtime --large-min..--large-max seconds, no oracle results), narrowed by
     --models / --filter and --slice."""
-    import corpus
     requested = a.models.split(",") if a.models else []
     if getattr(a, "missing", False) and not requested:
         from benchmarking.suite import load_manifest
@@ -93,7 +93,7 @@ def tlcbase_models(a):
         d = {k: v for k, v in d.items() if k in requested}
     ms = {k: {**m, "source": "corpus"} for k, m in d.items()}
     if not a.no_large:
-        for m in corpus.models(a.large_max, a.large_min):
+        for m in manifest.models(a.large_max, a.large_min):
             ms.setdefault(m["id"], {**m, "source": "large", "tlc": {}})
     if a.models:
         keys = [k.strip() for k in a.models.split(",") if k.strip()]
@@ -121,9 +121,8 @@ def tlcbase_estimate(m, timeout, workers):
     the oracle's 1-worker wall time times 1.5 (the cloud core is slower) or,
     without one, 3× the manifest runtime; a quarter of that (at least 1.5s
     of JVM start-up) for each multi-worker run; each capped at the timeout."""
-    import corpus
     w = (m.get("tlc") or {}).get("wall_s")
-    one = min(timeout, 1.5 * w if w else 3 * corpus.secs(m.get("runtime")))
+    one = min(timeout, 1.5 * w if w else 3 * manifest.secs(m.get("runtime")))
     return sum(one if n == 1 else min(timeout, max(1.5, one / 4)) for n in workers)
 
 

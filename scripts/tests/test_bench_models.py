@@ -45,7 +45,7 @@ class ModelContracts(unittest.TestCase):
         self.assertTrue(all(not m['flags'] and not m['tlc'] for m in result.values()))
 
     def test_unknown_scaling_model_is_rejected(self):
-        with patch('corpus.models', return_value=[]), self.assertRaisesRegex(SystemExit, 'unknown scaling model'):
+        with patch('modelcheck.manifest.models', return_value=[]), self.assertRaisesRegex(SystemExit, 'unknown scaling model'):
             models.scale_models(['unknown'])
 
     def test_scale_models_resolves_exhaustive_external_models(self):
@@ -53,7 +53,7 @@ class ModelContracts(unittest.TestCase):
             'id': 'ext/alpha-zk/MC_tlx_Zab_new', 'tla': 'ext/MC_tlx_Zab_new.tla',
             'cfg': 'ext/MC_tlx_Zab_new.cfg', 'cwd': 'ext/alpha-zk', 'features': [],
             'tlc_args': ['-fp', '0'], 'tlc': {}}}
-        with patch('corpus.models', return_value=[]), \
+        with patch('modelcheck.manifest.models', return_value=[]), \
                 patch.object(models, 'oracle', return_value=dict(fixture)) as oracle:
             self.assertEqual(models.scale_models(['ext/alpha-zk/MC_tlx_Zab_new']), fixture)
         oracle.assert_called_once_with(['ext/alpha-zk/MC_tlx_Zab_new'], stage=False)
@@ -61,14 +61,14 @@ class ModelContracts(unittest.TestCase):
     def test_scale_models_rejects_external_simulation_and_unknown_models(self):
         simulation = {'ext/r/Sim': {'id': 'ext/r/Sim', 'flags': ['-simulate'], 'tlc': {}}}
         for resolved in (simulation, {}):
-            with self.subTest(resolved=resolved), patch('corpus.models', return_value=[]), \
+            with self.subTest(resolved=resolved), patch('modelcheck.manifest.models', return_value=[]), \
                     patch.object(models, 'oracle', return_value=dict(resolved)), \
                     self.assertRaisesRegex(SystemExit, 'unknown scaling model'):
                 models.scale_models(['ext/r/Sim'])
 
     def test_external_selection_preserves_manifest_order(self):
         fixture = [{'id': 'ext/r/z'}, {'id': 'ext/r/a'}]
-        with patch('corpus.external_models', return_value=fixture):
+        with patch('modelcheck.manifest.external_models', return_value=fixture):
             self.assertEqual(models.external_selection('small', 'ext/r/a,ext/r/z'), {'ext-small': ['ext/r/z', 'ext/r/a']})
         with self.assertRaisesRegex(SystemExit, 'unknown external tier'):
             models.external_selection('unknown')

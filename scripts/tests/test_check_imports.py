@@ -121,6 +121,17 @@ class CycleCluster(unittest.TestCase):
         self.assertIn("bench_smoke", found[0])
         self.assertIn("stale cycle declaration for bench", found[1])
 
+    def test_explicit_accepted_table_is_used_when_passed(self):
+        files = {
+            "scripts/bench.py": PROGRAM + "from benchmarking import bench_suite\n",
+            "scripts/benchmarking/bench_suite.py": "import bench\n",
+        }
+        self.assertEqual(check_imports.problems_in(
+            tree(files), accepted=cluster("bench", "benchmarking.bench_suite")), [])
+        refused = check_imports.problems_in(tree(files), accepted=())
+        self.assertEqual(len(refused), 1, refused)
+        self.assertIn("closing the undeclared import cycle", refused[0])
+
     def test_a_cluster_that_no_longer_cycles_is_stale(self):
         found = problems({
             "scripts/bench.py": PROGRAM + "from benchmarking import bench_suite\n",
@@ -321,6 +332,9 @@ class PreCommitHook(unittest.TestCase):
 class RepositoryTree(unittest.TestCase):
     """The repository satisfies its own rules, and the entry point refuses a
     known-bad tree before it is repaired (HARNESS-11)."""
+
+    def test_no_cycle_exemptions_remain(self):
+        self.assertEqual(check_imports.ACCEPTED_CYCLES, ())
 
     def test_the_scripts_tree_has_no_undeclared_cycle(self):
         self.assertEqual(check_imports.check(check_imports.ROOT), [])

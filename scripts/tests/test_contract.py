@@ -14,6 +14,7 @@ import contract
 from benchmarking.report import counts_check
 import tlcsuite
 import corpus
+from modelcheck import manifest as mc_manifest
 import difftest
 import oracle
 import tlxlib
@@ -215,7 +216,7 @@ class OracleTests(unittest.TestCase):
                 records = {'A': {'id': 'A', 'tlc': good}}
                 if bad:
                     records['B'] = {'id': 'B', 'tlc': bad}
-                with patch.object(corpus, 'models', return_value=cases), \
+                with patch.object(mc_manifest, 'models', return_value=cases), \
                      patch.object(tlxlib, 'load_oracle', return_value=records), \
                      patch.object(difftest, 'ROOT', root), \
                      patch.object(difftest, 'load_expected_cases', return_value=[]), \
@@ -228,7 +229,7 @@ class OracleTests(unittest.TestCase):
                 self.assertEqual(run.call_count, 1)
 
     def test_unknown_explicit_id_does_not_disappear(self):
-        with patch.object(corpus, 'models', return_value=[]), patch.object(tlxlib, 'load_oracle', return_value={}):
+        with patch.object(mc_manifest, 'models', return_value=[]), patch.object(tlxlib, 'load_oracle', return_value={}):
             self.assertIn('selection_error', oracle.select_models(ids='missing')['missing'])
 
     def test_single_worker_cache_preferred_by_both_drivers(self):
@@ -247,8 +248,8 @@ class OracleTests(unittest.TestCase):
                 with open(os.path.join(out, name + '.json'), 'w') as stream:
                     json.dump(data, stream)
             manifest = {k: v for k, v in m.items() if k not in ('tlc', 'provenance')}
-            with patch.object(tlxlib, 'ROOT', root), patch.object(corpus, 'models', return_value=[]), \
-                 patch.object(corpus, 'external_models', return_value=[manifest]):
+            with patch.object(tlxlib, 'ROOT', root), patch.object(mc_manifest, 'models', return_value=[]), \
+                 patch.object(mc_manifest, 'external_models', return_value=[manifest]):
                 for chosen in (oracle.select_models('ext/', tiers='small'), bench_models.oracle([m['id']])):
                     self.assertEqual(chosen[m['id']]['tlc']['distinct'], 2)
                     self.assertIsNone(oracle.issue(chosen[m['id']]))

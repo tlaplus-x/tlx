@@ -45,10 +45,11 @@ entry with a reason derived from the difference (edit it afterwards).
   --list                  print the cases and exit
   --extra=ARGS            extra tlx arguments, e.g. --extra=-compile
 """
-import argparse, fnmatch, hashlib, importlib.util, json, os, re, shutil, subprocess, sys, threading, time
+import argparse, fnmatch, hashlib, json, os, re, shutil, subprocess, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
 from contract import compare as compare_contract
+from modelcheck import external_fetch
 from tlxlib import CaseResult, add_result_args, finish_cases, case_summary, judge_case, expected_match, ROOT, TP, add_profile_args, build_tlx, json_update, profile_of, run_proc, parity_args, parity_env, tlx_env
 from tlc import JAVA, CLASSPATH, JVM_OPTS, parse, run_tlc_raw
 
@@ -70,22 +71,14 @@ JUNIT_EXIT = {"SUCCESS": 0, "VIOLATION_ASSUMPTION": 10, "VIOLATION_DEADLOCK": 11
               "ERROR_SPEC_PARSE": 150, "ERROR_CONFIG_PARSE": 151, "ERROR": 255}
 
 
-def fetch_external():
-    spec = importlib.util.spec_from_file_location("fetch_external", os.path.join(os.path.dirname(os.path.abspath(__file__)), "fetch-external.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def suite_dir(fetch=True):
     """The unpacked suite (tlatools/org.lamport.tlatools of the pinned commit)."""
-    fx = fetch_external()
     with open(MANIFEST) as source:
         spec = json.load(source)["suites"][SUITE]
     if fetch:
-        os.makedirs(fx.DEST, exist_ok=True)
-        fx.fetch_repo(SUITE, spec)
-    return os.path.join(fx.DEST, SUITE), spec["commit"]
+        os.makedirs(external_fetch.DEST, exist_ok=True)
+        external_fetch.fetch_repo(SUITE, spec)
+    return os.path.join(external_fetch.DEST, SUITE), spec["commit"]
 
 
 # ---- extracting the cases from the JUnit sources -------------------------------------------------

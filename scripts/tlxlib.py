@@ -5,10 +5,12 @@ from harness.git import run as run_git
 from harness.process import ProcResult, capture as _run_proc
 from harness.storage import atomic_json_update
 
-import contextlib, fcntl, fnmatch, glob, json, math, os, re, shutil, subprocess, time
+import contextlib, fcntl, fnmatch, json, math, os, re, shutil, subprocess, time
 from dataclasses import dataclass
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+from modelcheck import manifest
+from modelcheck.manifest import CORPUS_ROOT_CWD, ROOT
+
 TP = os.path.join(ROOT, "third_party")
 DEFAULT_JOBS = 3
 CLASSPATH_DIRS = [os.path.join(TP, path) for path in ("community", "tlapm/library", "apalache")]
@@ -272,14 +274,10 @@ def check_tlc_model(cmd, cwd=None, *, allow_local_heavy=False):
                 (any(part.startswith("tlx-scratch-") for part in spec.split(os.sep)) and
                  os.path.basename(spec) == os.path.basename(tla) and os.path.basename(cfg) == os.path.basename(model_cfg)))
     heavy = None
-    path = os.path.join(ROOT, "corpus", "external.json")
-    if os.path.exists(path):
-        with open(path) as source:
-            manifest = json.load(source)
-        for model in manifest["models"]:
-            base = os.path.join(ROOT, "third_party", "external", model["repo"])
-            if model["tier"] in ("medium", "large", "huge") and matches(os.path.join(base, model["tla"]), os.path.join(base, model["cfg"])):
-                heavy = f"ext/{model['repo']}/{model['name']} ({model['tier']})"
+    if os.path.exists(os.path.join(ROOT, "corpus", "external.json")):
+        for model in manifest.external_models(("medium", "large", "huge"), root=ROOT):
+            if matches(model["tla"], model["cfg"]):
+                heavy = f'{model["id"]} ({model["tier"]})'
                 break
     if heavy is None:
         oracle = os.path.join(ROOT, "corpus", "out", "tlc.json")
@@ -289,22 +287,16 @@ def check_tlc_model(cmd, cwd=None, *, allow_local_heavy=False):
                     if model.get("tlc", {}).get("wall_s", 0) >= 15 and matches(local_path(model["tla"]), local_path(model["cfg"])):
                         heavy = model["id"]
                         break
-        for path in glob.glob(os.path.join(ROOT, "third_party", "Examples", "specifications", "*", "manifest.json")):
+        for base, module, model in manifest.example_entries(root=ROOT):
             if heavy:
                 break
-            with open(path) as source:
-                manifest = json.load(source)
-            for module in manifest["modules"]:
-                for model in module.get("models", []):
-                    runtime = model.get("runtime", "unknown")
-                    if not runtime or runtime == "unknown":
-                        continue
-                    h, m, sec = (int(part) for part in runtime.split(":"))
-                    if h * 3600 + m * 60 + sec >= 15:
-                        base = os.path.join(ROOT, "third_party", "Examples")
-                        if matches(os.path.join(base, module["path"]), os.path.join(base, model["path"])):
-                            heavy = model["path"]
-                            break
+            runtime = model.get("runtime", "unknown")
+            if not runtime or runtime == "unknown":
+                continue
+            if manifest.secs(runtime) >= 15 and matches(os.path.join(base, module["path"]),
+                                                        os.path.join(base, model["path"])):
+                heavy = model["path"]
+                break
     if any(part in cfg.split(os.sep) for part in ("scaling", "stress")):
         heavy = cfg
     if heavy:
@@ -322,7 +314,6 @@ def check_tlc_model(cmd, cwd=None, *, allow_local_heavy=False):
 # runs TLC from the Examples root with those relative paths
 # (`.github/scripts/check_small_models.py`, `--examples_root .`), so a spec that
 # names `specifications/<dir>/<file>` resolves it there and nowhere else.
-CORPUS_ROOT_CWD = "root"
 
 
 def model_cwd(m):

@@ -102,6 +102,7 @@ import tempdirs
 import argparse, ast, json, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
+from oracle import REFRESH_ORACLES_HINT
 from tlc import compile_fallback
 from tlxlib import ROOT, DEFAULT_JOBS, git, fmt_secs, tlx_env, run_proc, expected_match, TEST_LINE, read_case_report, profile_dir
 
@@ -111,8 +112,9 @@ def module_imports(path, package=""):
 
     A level-0 `import X` / `from X import ...` names a top-level module; a
     relative import inside a package names its own siblings. Nested imports
-    count too (oracle imports corpus inside a function), because the overlay
-    must bring a dependency the older checkout may not have at all."""
+    count too (oracle imports tlxlib.load_oracle inside a function), because
+    the overlay must bring a dependency the older checkout may not have at
+    all."""
     names = set()
     for node in ast.walk(ast.parse(path.read_text(errors="replace"))):
         if isinstance(node, ast.Import):
@@ -145,7 +147,7 @@ def local_module(scripts_dir, name):
     return None
 
 
-def overlay_files(scripts_dir, seeds):
+def import_closure(scripts_dir, seeds):
     """Repo-relative paths of `seeds` plus every sibling module they import.
 
     The old-revision overlay (see its note in main) copies this tree's drivers
@@ -165,6 +167,13 @@ def overlay_files(scripts_dir, seeds):
             continue
         paths.add(path)
         pending.extend(sorted(module_imports(path, module_package(scripts_dir, path))))
+    return sorted(os.path.relpath(path, scripts_dir.parent) for path in paths)
+
+
+def overlay_files(scripts_dir, seeds):
+    """`import_closure` plus the package markers its modules need to import."""
+    scripts_dir = Path(scripts_dir)
+    paths = {scripts_dir.parent / rel for rel in import_closure(scripts_dir, seeds)}
     # A module inside a package needs the package marker to be importable.
     for path in list(paths):
         for parent in path.parents:
@@ -448,7 +457,7 @@ def consume_case_report(r, path, rc):
     for case in cases:
         message = case.details.get("message", case.status)
         if "oracle" in str(message).lower() and any(word in str(message).lower() for word in ("missing", "stale", "incomplete")):
-            message = str(message) + "; refresh shared oracles with: sh harness/agent_setup.sh --refresh-oracles"
+            message = f"{message}; {REFRESH_ORACLES_HINT}"
         if case.status == "pass":
             r.passed.append(case.id)
         elif case.status == "xfail":

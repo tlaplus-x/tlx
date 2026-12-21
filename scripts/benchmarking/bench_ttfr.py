@@ -37,6 +37,7 @@ When several apply, error > incomplete > mismatch; status 0 requires a
 nonempty selection and no error, incomplete or mismatched model.
 """
 
+from modelcheck import manifest
 from benchmarking import models as bench_models, machine as bench_machine
 from benchmarking import runner
 from benchmarking.report import best
@@ -113,11 +114,10 @@ def add_report_args(p):
 
 
 def models_of(a):
-    from corpus import EXTERNAL_TIERS, external_models
     ext = []
     if a.external:
         tiers = [t for t in a.external.split(",") if t]
-        ext = [m["id"] for m in external_models(tuple(t for t in tiers if t in EXTERNAL_TIERS))]
+        ext = [m["id"] for m in manifest.external_models(tuple(t for t in tiers if t in manifest.EXTERNAL_TIERS))]
     d = bench_models.oracle(ext)
     keep = {k: m for k, m in d.items() if (m.get("tlc") or {}).get("result") or k in ext}
     custom = {}

@@ -215,8 +215,8 @@ def report_markdown(h, slow=3.0, slow_min=2.0):
     1w time bucket, and the models where -compile 1w is less than `slow`
     times faster than TLC 1w while TLC takes at least `slow_min` seconds.
     Lines, without a heading."""
-    from corpus import external_models, EXTERNAL_TIERS
-    asymmetric = {m["id"] for m in external_models(EXTERNAL_TIERS) if m.get("asymmetric_symmetry")}
+    from modelcheck import manifest
+    asymmetric = {m["id"] for m in manifest.external_models(manifest.EXTERNAL_TIERS) if m.get("asymmetric_symmetry")}
     runs = h["runs"].values()
     by = {}
     for r in runs:

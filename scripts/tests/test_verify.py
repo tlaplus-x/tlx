@@ -15,11 +15,21 @@ class OverlayClosure(unittest.TestCase):
         files = verify.overlay_files(os.path.join(verify.ROOT, "scripts"), ("difftest", "tlxlib", "tlc"))
         # The seeds plus every sibling they import (transitively), as repository
         # relative paths: difftest -> contract, oracle, tlc, tlxlib, tempdirs;
-        # oracle -> corpus.
+        # oracle and tlxlib -> modelcheck.manifest.
         self.assertEqual(files, [os.path.join("scripts", name) for name in
-                                 ("contract.py", "corpus.py", "difftest.py", "harness/__init__.py",
-                                  "harness/git.py", "harness/process.py", "harness/storage.py", "oracle.py",
+                                 ("contract.py", "difftest.py", "harness/__init__.py",
+                                  "harness/git.py", "harness/process.py", "harness/storage.py",
+                                  "modelcheck/__init__.py", "modelcheck/manifest.py", "oracle.py",
                                   "rust_lex.py", "tempdirs.py", "tlc.py", "tlxlib.py")])
+
+    def test_tlcsuite_closure_statically_discovers_external_fetch(self):
+        scripts = os.path.join(verify.ROOT, "scripts")
+        path = Path(scripts) / "tlcsuite.py"
+        self.assertIn("modelcheck.external_fetch", verify.module_imports(path, "scripts"))
+        self.assertIn(os.path.join("scripts", "modelcheck", "external_fetch.py"),
+                      verify.import_closure(scripts, ("tlcsuite",)))
+        self.assertIn(os.path.join("scripts", "modelcheck", "external_fetch.py"),
+                      verify.overlay_files(scripts, ("tlcsuite",)))
 
     def test_seed_without_local_imports_is_alone(self):
         self.assertEqual(verify.overlay_files(os.path.join(verify.ROOT, "scripts"), ("tempdirs",)),
