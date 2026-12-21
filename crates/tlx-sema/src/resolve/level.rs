@@ -460,6 +460,96 @@ impl Checker<'_> {
         levels
     }
 
+    /// Operands of a fixed-summary construct whose result is only the merged
+    /// operand info.
+    fn operands_level(&mut self, name: &str, es: &[&Expr], max: u8, span: Span) -> Info {
+        let mut out = Info::default();
+        self.operands(name, es, max, span, &mut out);
+        out
+    }
+
+    /// Evaluate `f` with `@` (`ExprKind::At`) bound to `info`, restoring the
+    /// previous binding afterwards.
+    fn with_at(&mut self, info: Info, f: impl FnOnce(&mut Self) -> Info) -> Info {
+        self.at.push(info);
+        let out = f(self);
+        self.at.pop();
+        out
+    }
+
+    /// Level of an `EXCEPT` expression: base and keys at most action level,
+    /// update values at most action level with `@` bound to the base's level.
+    fn except_level(&mut self, base: &Expr, updates: &[(Vec<ExceptKey>, Expr)], span: Span) -> Info {
+        let bi = self.expr(base);
+        let mut out = Info::default();
+        if bi.level > ACTION {
+            if !bi.bad {
+                self.arg_error(span, "$Except", 1);
+            }
+            out.bad = true;
+        }
+        for &p in &bi.params {
+            constrain(&mut out.cons, p, ACTION);
+        }
+        out.absorb(&bi);
+        for (k, (keys, v)) in updates.iter().enumerate() {
+            let mut ui = Info::default();
+            for key in keys {
+                if let ExceptKey::Index(ix) = key {
+                    for x in ix {
+                        let xi = self.expr(x);
+                        ui.absorb(&xi);
+                    }
+                }
+            }
+            let vi = self.with_at(bi.clone(), |c| c.expr(v));
+            ui.absorb(&vi);
+            if ui.level > ACTION {
+                if !ui.bad {
+                    self.arg_error(span, "$Except", k + 2);
+                }
+                out.bad = true;
+            }
+            for &p in &ui.params {
+                constrain(&mut out.cons, p, ACTION);
+            }
+            out.absorb(&ui);
+        }
+        out
+    }
+
+    /// Level of `[A]_v` / `<<A>>_v`.
+    fn modal_action_level(&mut self, name: &str, action: &Expr, sub: &Expr, span: Span) -> Info {
+        let s = Summary {
+            level: ACTION,
+            weights: vec![false, false],
+            max: vec![ACTION, 1],
+            min_max: vec![Vec::new(); 2],
+            arg_params: Vec::new(),
+            free_arg_params: Vec::new(),
+            bound_arg_free: Vec::new(),
+            nonleibniz: vec![true; 2],
+            free: Info::default(),
+        };
+        self.apply(name, &s, &[action.clone(), sub.clone()], span, 0).0
+    }
+
+    /// Level of `$WF_v(A)` / `$SF_v(A)`.
+    fn fairness_level(&mut self, name: &str, sub: &Expr, action: &Expr, span: Span) -> Info {
+        let s = Summary {
+            level: TEMPORAL,
+            weights: vec![false, false],
+            max: vec![1, ACTION],
+            min_max: vec![Vec::new(); 2],
+            arg_params: Vec::new(),
+            free_arg_params: Vec::new(),
+            bound_arg_free: Vec::new(),
+            nonleibniz: vec![true; 2],
+            free: Info::default(),
+        };
+        self.apply(name, &s, &[sub.clone(), action.clone()], span, 0).0
+    }
+
     /// Bounded binders (`\E x \in S : body`, `[x \in S |-> body]`, ...):
     /// ranges at most action level, the body at most `max`.
     pub(super) fn binder(&mut self, name: &str, bounds: &[Bound], body: &Expr, max: u8, check_body: bool, span: Span) -> Info {
@@ -598,133 +688,47 @@ impl Checker<'_> {
             ExprKind::QuantUnbounded { body, .. } => self.expr(body),
             ExprKind::TemporalQuant { body, .. } => self.temporal_quant_level(body),
             ExprKind::Choose { vars, set, body } => self.choose_level(vars, set, body, span),
-            ExprKind::If { cond, then, els } => {
-                let mut out = Info::default();
-                self.operands("$IfThenElse", &[cond, then, els], TEMPORAL, span, &mut out);
-                out
-            }
+            ExprKind::If { cond, then, els } => self.operands_level("$IfThenElse", &[cond, then, els], TEMPORAL, span),
             ExprKind::Case { arms, other } => {
-                let mut out = Info::default();
                 let mut es: Vec<&Expr> = arms.iter().flat_map(|(g, v)| [g, v]).collect();
                 es.extend(other.iter());
-                self.operands("$Case", &es, TEMPORAL, span, &mut out);
-                out
+                self.operands_level("$Case", &es, TEMPORAL, span)
             }
             ExprKind::Let { defs, body } => self.let_level(defs, body),
             ExprKind::SetEnum(es) => {
-                let mut out = Info::default();
                 let refs: Vec<&Expr> = es.iter().collect();
-                self.operands("$SetEnumerate", &refs, ACTION, span, &mut out);
-                out
+                self.operands_level("$SetEnumerate", &refs, ACTION, span)
             }
             ExprKind::Tuple(es) => {
-                let mut out = Info::default();
                 let refs: Vec<&Expr> = es.iter().collect();
-                self.operands("$Tuple", &refs, ACTION, span, &mut out);
-                out
+                self.operands_level("$Tuple", &refs, ACTION, span)
             }
             ExprKind::SetFilter { bound, pred } => self.set_filter_level(bound, pred, span),
             ExprKind::SetMap { expr, bounds } => self.set_map_level(expr, bounds, span),
             ExprKind::FnConstruct { bounds, body } => self.fn_construct_level(bounds, body, span),
             ExprKind::FnApp { func, args } => {
-                let mut out = Info::default();
                 let mut es: Vec<&Expr> = vec![func];
                 es.extend(args.iter());
-                self.operands("$FcnApply", &es, ACTION, span, &mut out);
-                out
+                self.operands_level("$FcnApply", &es, ACTION, span)
             }
-            ExprKind::FnSet { domain, range } => {
-                let mut out = Info::default();
-                self.operands("$SetOfFcns", &[domain, range], ACTION, span, &mut out);
-                out
-            }
+            ExprKind::FnSet { domain, range } => self.operands_level("$SetOfFcns", &[domain, range], ACTION, span),
             ExprKind::Record(fs) => {
-                let mut out = Info::default();
                 let es: Vec<&Expr> = fs.iter().map(|(_, v)| v).collect();
-                self.operands("$RcdConstructor", &es, TEMPORAL, span, &mut out);
-                out
+                self.operands_level("$RcdConstructor", &es, TEMPORAL, span)
             }
             ExprKind::RecordSet(fs) => {
-                let mut out = Info::default();
                 let es: Vec<&Expr> = fs.iter().map(|(_, v)| v).collect();
-                self.operands("$SetOfRcds", &es, ACTION, span, &mut out);
-                out
+                self.operands_level("$SetOfRcds", &es, ACTION, span)
             }
-            ExprKind::Field { record, .. } => {
-                let mut out = Info::default();
-                self.operands("$RcdSelect", &[record], ACTION, span, &mut out);
-                out
-            }
-            ExprKind::Except { base, updates } => {
-                let bi = self.expr(base);
-                let mut out = Info::default();
-                if bi.level > ACTION {
-                    if !bi.bad {
-                        self.arg_error(span, "$Except", 1);
-                    }
-                    out.bad = true;
-                }
-                for &p in &bi.params {
-                    constrain(&mut out.cons, p, ACTION);
-                }
-                out.absorb(&bi);
-                for (k, (keys, v)) in updates.iter().enumerate() {
-                    let mut ui = Info::default();
-                    for key in keys {
-                        if let ExceptKey::Index(ix) = key {
-                            for x in ix {
-                                let xi = self.expr(x);
-                                ui.absorb(&xi);
-                            }
-                        }
-                    }
-                    self.at.push(bi.clone());
-                    let vi = self.expr(v);
-                    self.at.pop();
-                    ui.absorb(&vi);
-                    if ui.level > ACTION {
-                        if !ui.bad {
-                            self.arg_error(span, "$Except", k + 2);
-                        }
-                        out.bad = true;
-                    }
-                    for &p in &ui.params {
-                        constrain(&mut out.cons, p, ACTION);
-                    }
-                    out.absorb(&ui);
-                }
-                out
-            }
+            ExprKind::Field { record, .. } => self.operands_level("$RcdSelect", &[record], ACTION, span),
+            ExprKind::Except { base, updates } => self.except_level(base, updates, span),
             ExprKind::BoxAction { action, sub } | ExprKind::AngleAction { action, sub } => {
                 let name = if matches!(&*e.kind, ExprKind::BoxAction { .. }) { "$SquareAct" } else { "$AngleAct" };
-                let s = Summary {
-                    level: ACTION,
-                    weights: vec![false, false],
-                    max: vec![ACTION, 1],
-                    min_max: vec![Vec::new(); 2],
-                    arg_params: Vec::new(),
-                    free_arg_params: Vec::new(),
-                    bound_arg_free: Vec::new(),
-                    nonleibniz: vec![true; 2],
-                    free: Info::default(),
-                };
-                self.apply(name, &s, &[action.clone(), sub.clone()], span, 0).0
+                self.modal_action_level(name, action, sub, span)
             }
             // (`enabled` is `sub` and `action` again, resolved for ENABLED.)
             ExprKind::Fairness { kind, sub, action, .. } => {
-                let name = if *kind == FairnessKind::Weak { "$WF" } else { "$SF" };
-                let s = Summary {
-                    level: TEMPORAL,
-                    weights: vec![false, false],
-                    max: vec![1, ACTION],
-                    min_max: vec![Vec::new(); 2],
-                    arg_params: Vec::new(),
-                    free_arg_params: Vec::new(),
-                    bound_arg_free: Vec::new(),
-                    nonleibniz: vec![true; 2],
-                    free: Info::default(),
-                };
-                self.apply(name, &s, &[sub.clone(), action.clone()], span, 0).0
+                self.fairness_level(if *kind == FairnessKind::Weak { "$WF" } else { "$SF" }, sub, action, span)
             }
         }
     }
@@ -1057,4 +1061,79 @@ fn nonconstant_ops(e: &tlx_front::ast::Expr) -> bool {
         };
     });
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn checker<'p>(p: &'p Program) -> Checker<'p> {
+        let n = p.defs.len();
+        Checker {
+            p,
+            memo: vec![None; n],
+            in_progress: vec![false; n],
+            errors: Vec::new(),
+            at: Vec::new(),
+            stack: Vec::new(),
+            muted: vec![false; p.ctxs.len()],
+        }
+    }
+
+    fn program(tag: &str) -> (tlx_testkit::TempDir, Program) {
+        let dir = tlx_testkit::TempDir::new(tag);
+        let root = dir.write("LevelUnit.tla", "---- MODULE LevelUnit ----\nVARIABLE x\nInit == x = 0\n====\n");
+        let prog = Program::load(&root, &[]).unwrap();
+        (dir, prog)
+    }
+
+    #[test]
+    fn with_at_scopes_at_and_restores_outer_binding() {
+        let (_dir, prog) = program("sema-level-with-at");
+        let mut c = checker(&prog);
+        c.at.push(Info::at(1));
+        let at = Expr::new(ExprKind::At, Span::default());
+        let inner = c.with_at(Info::at(2), |c| c.expr(&at));
+        assert_eq!(inner.level, 2);
+        assert_eq!(c.at.len(), 1);
+        assert_eq!(c.at[0].level, 1);
+    }
+
+    #[test]
+    fn except_level_scopes_at_to_inner_base_and_restores_outer_binding() {
+        let (_dir, prog) = program("sema-level-except-at");
+        let mut c = checker(&prog);
+        c.at.push(Info::at(1));
+        // Inner base is a constant; a correct `with_at` binds `@` to level 0
+        // instead of inheriting the outer action-level base.
+        let base = Expr::new(ExprKind::Num(1), Span::default());
+        let at = Expr::new(ExprKind::At, Span::default());
+        let updates = vec![(vec![ExceptKey::Field("f".into())], at)];
+        let info = c.except_level(&base, &updates, Span::default());
+        assert_eq!(info.level, 0);
+        assert!(c.errors.is_empty());
+        assert_eq!(c.at.len(), 1);
+        assert_eq!(c.at[0].level, 1);
+    }
+
+    #[test]
+    fn nested_except_restores_outer_at_level_after_inner_update() {
+        let (_dir, prog) = program("sema-level-except-nested");
+        let mut c = checker(&prog);
+        let span = Span::default();
+        let var = Expr::new(ExprKind::Var(VarId(0)), span);
+        let prime = Expr::new(ExprKind::Builtin { op: Builtin::Prime, args: vec![var.clone()] }, span);
+        let key = vec![ExceptKey::Field("f".into())];
+        let inner = Expr::new(ExprKind::Except { base: prime, updates: vec![(key.clone(), Expr::new(ExprKind::At, span))] }, span);
+        let sub = Expr::new(ExprKind::At, span);
+        let outer_sub = Expr::new(ExprKind::BoxAction { action: var, sub }, span);
+        let outer = Expr::new(
+            ExprKind::Except { base: Expr::new(ExprKind::Num(0), span), updates: vec![(key.clone(), inner), (key, outer_sub)] },
+            span,
+        );
+        let info = c.expr(&outer);
+        assert_eq!(info.level, ACTION);
+        assert!(c.errors.is_empty(), "errors: {:?}", c.errors);
+        assert!(c.at.is_empty());
+    }
 }
