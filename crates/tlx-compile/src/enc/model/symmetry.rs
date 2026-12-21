@@ -2,25 +2,32 @@
 //! disjoint symmetric-group products `S_{n_1} x ... x S_{n_k}`, with explicit
 //! `Vec<PermPlan>` fallback for arbitrary non-full subgroups.
 //!
-//! `order` compares and applies encoded words, `refine` performs deterministic
-//! partition refinement, and `branch` runs the Case A/B branch-and-bound
-//! completion of a single irreducible item.
+//! `order` compares and applies encoded words, `refine`/`refine_keyed` perform
+//! deterministic partition refinement, and `branch`/`branch_bits`/`branch_words`
+//! run the Case A/B branch-and-bound completion of a single irreducible item.
 
 mod branch;
+mod branch_bits;
+mod branch_words;
 mod candidates;
 #[cfg(test)]
-mod factor_tests;
+mod factor_keyed_tests;
+#[cfg(test)]
+mod factor_orbit_tests;
 mod order;
 mod refine;
+mod refine_keyed;
 mod scratch;
 mod semi;
 mod small_orbit;
+#[cfg(test)]
+mod test_support;
 #[cfg(test)]
 mod tests;
 
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
@@ -288,7 +295,8 @@ pub(super) fn compile_symmetry_with_layouts<'a>(
         return SemiFactorSymmetry::compile(raw_cosets, &factors, layout, var_layouts, var_name, notes)
             .map(|semi| SymmetryEngine::SemiFactorized(Box::new(semi)));
     }
-    let maps = base.symmetry_maps();
+    let spec = base.explicit_symmetry_spec()?;
+    let maps = &spec.perms;
     if maps.is_empty() {
         return None;
     }
@@ -320,23 +328,15 @@ pub(super) fn compile_symmetry_with_layouts<'a>(
     let id = NEXT_SYM_GROUP_ID.fetch_add(1, AtomicOrdering::Relaxed);
     let atom_maps: Box<[Option<ExplicitAtomMap>]> =
         maps.iter().enumerate().map(|(pi, m)| ExplicitAtomMap::try_from_perm(m, (pi + 1) as u64)).collect();
-    let mut moved_keys: Vec<u64> = maps.iter().flat_map(|m| m.keys().map(|a| a.compact_key())).collect();
-    moved_keys.sort_unstable();
-    moved_keys.dedup();
-    let kind_preserving = maps.iter().all(|m| m.iter().all(|(&k, v)| SymAtom::from_any_value(v).is_some_and(|img| k.same_kind(img))));
-    let bijective = maps.iter().all(|m| {
-        let mut seen = HashSet::with_capacity(m.len());
-        m.values().all(|v| SymAtom::from_any_value(v).is_some_and(|a| m.contains_key(&a) && seen.insert(a)))
-    });
-    let small_table = bijective.then(|| SmallOrbitTable::from_explicit_plans(layout, &group)).flatten().map(Box::new);
+    let small_table = spec.bijective.then(|| SmallOrbitTable::from_explicit_plans(layout, &group)).flatten().map(Box::new);
     Some(SymmetryEngine::Explicit(SymmetryPlans {
         id,
         group,
         visit,
         atom_maps,
-        moved_keys: moved_keys.into(),
-        kind_preserving,
-        bijective,
+        moved_keys: spec.moved_keys.clone(),
+        kind_preserving: spec.kind_preserving,
+        bijective: spec.bijective,
         small_table,
     }))
 }

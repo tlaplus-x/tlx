@@ -119,7 +119,7 @@ ordering tests cover these paths under targeted Miri.
 Trusted host decoding is additionally audited in `tlx-compile/src/exec/fast/`,
 `enc/{model,mixed}.rs`,
 `enc/model/{checks,exec,fingerprint,tier,view,symmetry}.rs`,
-`enc/model/symmetry/{order,branch,semi,tests}.rs`, and `tlx-testkit/src/diff.rs`:
+`enc/model/symmetry/{order,branch,branch_words,semi,tests}.rs`, and `tlx-testkit/src/diff.rs`:
 unsafe calls use the matching layout/program and encoder-produced state,
 constant or region words, synchronized when crossing threads. Generated projection orbits
 use a tuple layout with exactly the VIEW encoding's component shapes and offsets; the
@@ -163,7 +163,7 @@ remain part of the [raw handle boundary](#raw-encoded-handle-boundary) review.
 | `tlx-compile/src/lower/analysis.rs`: `const_cache` | cache keyed by `Arc<ExprKind>` address | the value holds a clone of the `Arc`, so the address is not reused while it is a key |
 | `tlx-eval/src/model/mod.rs`: `MEMOS` thread-local | state-definition memo keyed by (interpreter uid, state `Arc<[Value]>`) | the state `Arc` is kept in the entry, so its address cannot be reused while cached |
 | `tlx-eval/src/model/liveness.rs`: `STEPS` thread-local | enumerated `<<A>>_v` action-atom steps from one source state | keyed by `(Arc<()>, Arc<()>)` generation tokens cloned from `LiveSpec` (mutations and clones allocate fresh tokens), a `Weak<Interp>` whose live `Arc` allocation prevents `Interp` address reuse without keeping a finished model alive, `level` and full `src` values |
-| `tlx-eval/src/model/symmetry.rs`: `BagCache` (in `LEAST_BUF` thread-local) | candidate symmetry permutations for record-keyed function bags | keyed by monotonic `Group::id` and `Arc::ptr_eq` on `Arc<[(Value, Value)]>`; `BagEntry` retains a clone of the bag `Arc`, so the slice address is not reused while cached |
+| `tlx-eval/src/model/symmetry/mod.rs`: `BagCache` (in `LEAST_BUF` thread-local) | candidate symmetry permutations for record-keyed function bags | keyed by monotonic `Group::id` and `Arc::ptr_eq` on `Arc<[(Value, Value)]>`; `BagEntry` retains a clone of the bag `Arc`, so the slice address is not reused while cached |
 | `tlx-compile/src/exec/mod.rs`: `DEF_MEMOS` thread-local | state-definition memos for encoded current and next states | keyed by `Interp::uid`, `Arc::ptr_eq` on `Arc<Layout>` (cloned into `DefMemo` so the layout address cannot be reused) and the state's exact words |
 | `tlx-compile/src/exec/memo.rs`: `MEMO` thread-local | pure `Interp` fallback and mixed-mode host-region memo keyed by IR node address and exact encoded inputs | scoped to `MemoScope::id` (monotonic `SCOPE_IDS`, owned by the model that owns the IR); `Memo::enter` clears `nodes` and `slots` whenever the scope id changes |
 | `tlx-compile/src/native_plan.rs`: `site`, `NativePlan::sites`, `RegionCursor` | host-region call-site keys packing `convert` into bit 0 of `&ir::Expr` address | compile-time `const` assertion pins `align_of::<Expr>() >= 2` (so bit 0 is always 0 on every `&Expr`); `sites` is consumed only while the lowered `verify::Program` stays owned and pinned across `build_plan` → `cgen`/`jit`, and `NativePlan::verify_for` rejects any mismatched `ProgramIdentity` before a backend reads `sites` |
@@ -226,6 +226,7 @@ still requires local contract and audit-row review; file equality cannot detect 
 | `crates/tlx-compile/src/enc/model/sym_view.rs` | reviewed | Trusted decoding, Dyn lookup and permutation of encoded states for SymView and orbit-comparability checks (rows 17-22). |
 | `crates/tlx-compile/src/enc/model/symmetry.rs` | reviewed | Trusted encoded state, native/JIT entry points and reviewed fixtures (rows 17-22). |
 | `crates/tlx-compile/src/enc/model/symmetry/branch.rs` | reviewed | Trusted encoded state, native/JIT entry points and reviewed fixtures (rows 17-22). |
+| `crates/tlx-compile/src/enc/model/symmetry/branch_words.rs` | reviewed | Trusted encoded state, native/JIT entry points and reviewed fixtures (rows 17-22). |
 | `crates/tlx-compile/src/enc/model/symmetry/order.rs` | reviewed | Trusted encoded state, native/JIT entry points and reviewed fixtures (rows 17-22). |
 | `crates/tlx-compile/src/enc/model/symmetry/semi.rs` | reviewed | Trusted encoded state, native/JIT entry points and reviewed fixtures (rows 17-22). |
 | `crates/tlx-compile/src/enc/model/symmetry/tests.rs` | reviewed | Trusted encoded state, native/JIT entry points and reviewed fixtures (rows 17-22). |

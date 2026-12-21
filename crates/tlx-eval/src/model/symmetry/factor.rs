@@ -5,9 +5,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::{ControlFlow, Deref};
 use std::sync::Arc;
 
+use tlx_base::disjoint_sets::DisjointSets;
 use tlx_base::partition::{for_each_non_identity_factor_img, next_lex_perm, FactorLayout, Partition, INLINE_KEYS};
 use tlx_sema::builtins::Builtin;
 use tlx_sema::hir::{DefKind, Expr, ExprKind, OpRef};
+use tlx_value::symmetry_group::{close_under_composition_bounded, factor_img_rank, factor_partition_rank};
 use tlx_value::{ops, FactorGroupSpec, SymAtom, Value};
 
 use crate::env::Env;
@@ -17,7 +19,7 @@ use crate::interp::Interp;
 
 #[cfg(test)]
 use super::FastPerm;
-use super::{close_under_composition_bounded, perm_of, ChosenPerm, Group, Perm, MAX_MATERIALIZED_ORDER};
+use super::{perm_of, ChosenPerm, Group, Perm, MAX_MATERIALIZED_ORDER};
 
 /// Maximum residual subgroup order `|H|` (including identity) for
 /// `GroupKind::SemiFactorized`.
@@ -149,7 +151,7 @@ fn merge_uniform_factors(raw: &[Vec<SymAtom>]) -> Option<Vec<Vec<SymAtom>>> {
     if all.is_empty() {
         return Some(Vec::new());
     }
-    let mut uf = UnionFind::new(all.len());
+    let mut uf = DisjointSets::new(all.len());
     for set in raw {
         let Some(&first) = set.first() else { continue };
         let i0 = all.binary_search(&first).unwrap();
@@ -210,7 +212,7 @@ pub(super) fn recognize_disjoint_factors(gens: &[Perm]) -> Option<Vec<Vec<SymAto
     moved.dedup();
     let idx_of = |s: SymAtom| moved.binary_search(&s).unwrap();
 
-    let mut orbit_uf = UnionFind::new(moved.len());
+    let mut orbit_uf = DisjointSets::new(moved.len());
     for p in &parsed {
         for &(k, img) in p {
             orbit_uf.union(idx_of(k), idx_of(img));
@@ -221,7 +223,7 @@ pub(super) fn recognize_disjoint_factors(gens: &[Perm]) -> Option<Vec<Vec<SymAto
         orbits.entry(orbit_uf.find(i)).or_default().push(i);
     }
 
-    let mut transp_uf = UnionFind::new(moved.len());
+    let mut transp_uf = DisjointSets::new(moved.len());
     let mut orbit_transps: HashMap<usize, Vec<(usize, usize)>> = HashMap::new();
     for p in &parsed {
         if p.len() == 2 && p[1].0 == p[0].1 && p[1].1 == p[0].0 {
@@ -303,7 +305,7 @@ pub(super) fn decompose_semi_factorized(gens: &[Perm]) -> Option<(Vec<Perm>, Vec
     // Atoms co-moved by the same generator belong to one connected support
     // component; distinct components have strictly disjoint supports and
     // therefore commute pointwise.
-    let mut comp_uf = UnionFind::new(moved.len());
+    let mut comp_uf = DisjointSets::new(moved.len());
     for (_, pairs) in &parsed {
         let first = idx_of(pairs[0].0);
         for &(k, _) in &pairs[1..] {
@@ -351,7 +353,7 @@ pub(super) fn decompose_semi_factorized(gens: &[Perm]) -> Option<(Vec<Perm>, Vec
 
 fn has_full_cycle_with_adj_transp(
     parsed: &[Vec<(SymAtom, SymAtom)>],
-    orbit_uf: &mut UnionFind,
+    orbit_uf: &mut DisjointSets,
     idx_of: &impl Fn(SymAtom) -> usize,
     root: usize,
     members: &[usize],
@@ -382,31 +384,6 @@ fn has_full_cycle_with_adj_transp(
         }
         cur == start && steps == n && transps.iter().any(|&(a, b)| map.get(&a) == Some(&b) || map.get(&b) == Some(&a))
     })
-}
-
-struct UnionFind {
-    parent: Vec<usize>,
-}
-
-impl UnionFind {
-    fn new(n: usize) -> Self {
-        Self { parent: (0..n).collect() }
-    }
-
-    fn find(&mut self, mut x: usize) -> usize {
-        while self.parent[x] != x {
-            self.parent[x] = self.parent[self.parent[x]];
-            x = self.parent[x];
-        }
-        x
-    }
-
-    fn union(&mut self, a: usize, b: usize) {
-        let (ra, rb) = (self.find(a), self.find(b));
-        if ra != rb {
-            self.parent[rb] = ra;
-        }
-    }
 }
 
 /// A disjoint product of full symmetric groups `prod_g Sym(K_g)`.
@@ -445,16 +422,7 @@ impl FactorizedGroup {
 
     /// Encode a single `Perm` into this group's flat image table.
     pub(super) fn perm_to_img(&self, p: &Perm) -> Vec<u16> {
-        let mut img = self.identity_img();
-        for (&k, v) in p {
-            if let (Some((g, ki)), Some(m)) = (self.lookup(k), SymAtom::from_any_value(v)) {
-                if let Some((mg, mi)) = self.lookup(m) {
-                    debug_assert_eq!(g, mg);
-                    img[self.factors[g].offset + ki] = mi as u16;
-                }
-            }
-        }
-        img
+        self.spec.perm_to_img(p)
     }
 
     pub(super) fn set_fallback(&mut self, fallback: FallbackOrder) {
@@ -467,16 +435,7 @@ impl FactorizedGroup {
         debug_assert!(self.order <= MAX_MATERIALIZED_ORDER);
         let mut out = Vec::with_capacity(self.order.saturating_sub(1) as usize);
         for_each_non_identity_factor_img(self, |img| {
-            let mut m = HashMap::new();
-            for f in &self.factors {
-                let slice = &img[f.offset..f.offset + f.keys.len()];
-                for (k, &t) in slice.iter().enumerate() {
-                    if t as usize != k {
-                        m.insert(f.keys[k], f.values[t as usize].clone());
-                    }
-                }
-            }
-            out.push(m);
+            out.push(self.spec.img_to_perm(img));
         });
         out
     }
@@ -485,43 +444,14 @@ impl FactorizedGroup {
     /// identity), matching `materialize_perms()` index.
     pub(super) fn rank_of_img(&self, img: &[u16]) -> Option<usize> {
         debug_assert!(self.order <= MAX_MATERIALIZED_ORDER);
-        let mut rank: usize = 0;
-        for f in self.factors.iter().rev() {
-            let n = f.keys.len();
-            let mut fact = 1usize;
-            for x in 2..=n {
-                fact *= x;
-            }
-            rank = rank * fact + lehmer_rank(&img[f.offset..f.offset + n]);
-        }
-        rank.checked_sub(1)
+        factor_img_rank(&self.spec, img)
     }
 
     /// Mixed-radix Lehmer rank of `part`'s canonical representative permutation
     /// minus 1 (`None` for the identity), matching `materialize_perms()` index.
-    /// Computes one factor at a time so products with `total_keys > INLINE_KEYS`
-    /// (e.g. nine disjoint pairs: order 512, 18 keys) never overflow fixed scratch.
     pub(super) fn rank_of(&self, part: &Partition) -> Option<usize> {
         debug_assert!(self.order <= MAX_MATERIALIZED_ORDER);
-        let mut rank: usize = 0;
-        let dom = part.dom();
-        let tgt = part.tgt();
-        // Order <= 720 implies every factor has length <= 6 (7! = 5040 > 720).
-        let mut img = [0u16; 6];
-        for f in self.factors.iter().rev() {
-            let n = f.keys.len();
-            debug_assert!(n <= img.len());
-            for pos in 0..n {
-                let k = dom[f.offset + pos] as usize;
-                img[k] = tgt[f.offset + pos];
-            }
-            let mut fact = 1usize;
-            for x in 2..=n {
-                fact *= x;
-            }
-            rank = rank * fact + lehmer_rank(&img[..n]);
-        }
-        rank.checked_sub(1)
+        factor_partition_rank(&self.spec, part)
     }
 
     /// Build a zero-allocation `ChosenPerm` for `self.total_keys <= INLINE_KEYS`,
@@ -764,23 +694,6 @@ pub(super) fn lex_permutations(n: usize) -> Vec<Vec<u16>> {
         }
     }
     out
-}
-
-fn lehmer_rank(img: &[u16]) -> usize {
-    let n = img.len();
-    let mut rank = 0usize;
-    let mut fact = 1usize;
-    for i in (0..n).rev() {
-        let mut smaller = 0usize;
-        for j in (i + 1)..n {
-            if img[j] < img[i] {
-                smaller += 1;
-            }
-        }
-        rank += smaller * fact;
-        fact *= n - i;
-    }
-    rank
 }
 
 impl FactorLayout for FactorizedGroup {

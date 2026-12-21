@@ -5,6 +5,7 @@
 pub mod bytes;
 pub mod counter;
 pub mod diag;
+pub mod disjoint_sets;
 pub mod format;
 pub mod frame;
 pub mod hash;

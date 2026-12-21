@@ -1,5 +1,7 @@
 use tlx_base::partition::Partition;
 
+use tlx_value::order::cmp_tlc;
+
 use super::factor::lex_permutations;
 use super::*;
 
@@ -121,9 +123,9 @@ fn record_bag_candidates_keep_later_variable_ties() {
         assert_eq!(g.least_perm_index(&mut StateVals::Given(&vals), &[0, 1], true).unwrap(), brute_index(&g, &vals, &[0, 1]));
     }
     let (mut other, _) = explicit_group();
-    if let GroupKind::Explicit { perms, raw, .. } = &mut other.kind {
+    if let GroupKind::Explicit { perms, spec } = &mut other.kind {
         perms.reverse();
-        raw.reverse();
+        spec.perms.reverse();
     }
     let vals = [net, Value::ModelValue(atoms[1])];
     assert_eq!(other.least_perm_index(&mut StateVals::Given(&vals), &[0, 1], true).unwrap(), brute_index(&other, &vals, &[0, 1]));

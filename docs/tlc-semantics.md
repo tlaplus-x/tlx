@@ -783,7 +783,7 @@ initial states first and reports 2115 / exit 75 if there are any.
 | Integers (§4) | `tlx_value::arith`, `div_floor` flag in `Interp` |
 | Action splitting, Init/Next enumeration (§5.1-5.3) | `Interp::split_actions`, `tlx-eval/src/enumerate.rs` |
 | Counting, constraints, deadlock (§5.4) | `tlx-runtime/src/explore/worker.rs`, `tlx_runtime::admits` |
-| SYMMETRY / VIEW representatives (§5.5, §6) | `tlx-eval/src/model/symmetry.rs`, `least_in_orbit` in `tlx-eval/src/model/mod.rs` |
+| SYMMETRY / VIEW representatives (§5.5, §6) | `tlx-eval/src/model/symmetry/mod.rs`, `least_in_orbit` in `tlx-eval/src/model/mod.rs` |
 | Fingerprints (§6) | `tlx-value/src/fingerprint.rs` |
 | Standard modules (§7) | `tlx-sema/src/builtins.rs`, `tlx-eval/src/builtins.rs`, `natives.rs`, `bags.rs`, `natives/json.rs` |
 | Random streams (§7) | `tlx-eval/src/random.rs` (`JavaRandom`) |

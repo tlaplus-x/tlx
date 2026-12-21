@@ -5,6 +5,8 @@
 //! (`tlx-eval`) and the compiled tier's word/handle symmetry engines
 //! (`tlx-layout`, `tlx-compile`).
 
+use std::collections::HashMap;
+
 use tlx_base::partition::FactorLayout;
 
 use crate::{SymAtom, Value};
@@ -112,6 +114,49 @@ impl FactorGroupSpec {
         img
     }
 
+    /// Atom at `(factor_idx, key_idx)`.
+    #[inline]
+    pub fn atom_at(&self, g: usize, k: usize) -> SymAtom {
+        self.factors[g].keys[k]
+    }
+
+    /// Flat index `offset + key_idx` of `atom`, or `None` if fixed by the group.
+    #[inline]
+    pub fn flat_of(&self, atom: SymAtom) -> Option<usize> {
+        let (g, k) = self.lookup(atom)?;
+        Some(self.factors[g].offset + k)
+    }
+
+    /// Convert a flat target-index table `img` into a sparse moved-atom map
+    /// (omitting fixed points).
+    pub fn img_to_perm(&self, img: &[u16]) -> HashMap<SymAtom, Value> {
+        let mut perm = HashMap::new();
+        for f in self.factors.iter() {
+            let slice = &img[f.offset..f.offset + f.keys.len()];
+            for (k, &t) in slice.iter().enumerate() {
+                if t as usize != k {
+                    perm.insert(f.keys[k], f.values[t as usize].clone());
+                }
+            }
+        }
+        perm
+    }
+
+    /// Encode a sparse moved-atom map `p` into this group's flat target-index
+    /// table (identity on fixed points).
+    pub fn perm_to_img(&self, p: &HashMap<SymAtom, Value>) -> Vec<u16> {
+        let mut img = self.identity_img();
+        for (&k, v) in p {
+            if let (Some((g, ki)), Some(m)) = (self.lookup(k), SymAtom::from_any_value(v)) {
+                if let Some((mg, mi)) = self.lookup(m) {
+                    debug_assert_eq!(g, mg);
+                    img[self.factors[g].offset + ki] = mi as u16;
+                }
+            }
+        }
+        img
+    }
+
     /// Image of `m` as a `Value` under flat image table `img`, or `None` when
     /// fixed (for `ops::permute_shared`).
     #[inline]
@@ -182,6 +227,16 @@ mod tests {
         assert_eq!(small.map_atom(f0[1], &img), None);
         assert_eq!(small.map_sym(f1[0], &img), Some(f1[1]));
         assert_eq!(small.map_atom(f1[0], &img), Some(&Value::Int(2)));
+        assert_eq!(small.atom_at(0, 2), f0[2]);
+        assert_eq!(small.flat_of(f1[0]), Some(3));
+        assert_eq!(small.flat_of(SymAtom::Int(99)), None);
+
+        let perm = small.img_to_perm(&img);
+        assert_eq!(perm.len(), 4);
+        assert_eq!(perm.get(&f0[0]), Some(&f0[2].to_value()));
+        assert_eq!(perm.get(&f0[2]), Some(&f0[0].to_value()));
+        assert!(!perm.contains_key(&f0[1]));
+        assert_eq!(small.perm_to_img(&perm), img);
 
         // Large (> 8 keys): exercises binary search in `lookup`.
         let mut strs: Vec<Sym> = (0..10).map(|i| Sym::new(&format!("fg_s{i:02}"))).collect();
