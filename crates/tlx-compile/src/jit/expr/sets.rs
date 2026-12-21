@@ -7,11 +7,10 @@ use cranelift_codegen::ir::{InstBuilder, Value};
 use tlx_layout::Shape;
 
 use super::super::gen::{Gen, Known, MAX_SSA_WORDS};
-use super::super::{no, R};
-use crate::ir::encoding::{
-    union_loc_desc, RecodeTable, UnionArms, UNION_DESC_BIT_SHIFT, UNION_DESC_FIELD_MASK, UNION_DESC_MISSING, UNION_DESC_WORD_SHIFT,
-};
+use super::super::{no, Unsupported, R};
+use crate::ir::encoding::{RecodeTable, UnionArms, UNION_DESC_BIT_SHIFT, UNION_DESC_FIELD_MASK, UNION_DESC_MISSING, UNION_DESC_WORD_SHIFT};
 use crate::ir::*;
+use crate::native_plan::{union_field_descs, union_field_int_descs, UnionFieldDescs};
 
 impl Gen<'_, '_, '_> {
     /// The set family.
@@ -169,29 +168,19 @@ impl Gen<'_, '_, '_> {
                         }
                     });
                 }
-                if locs.iter().all(|o| !matches!(o, Some(FieldLoc::Bits(_)))) {
-                    let items: Vec<i32> = locs
-                        .iter()
-                        .map(|o| match o {
-                            Some(FieldLoc::Words(x)) => {
-                                i32::try_from(*x).map_err(|_| super::super::Unsupported("union field offset exceeds i32".into()))
-                            }
-                            _ => Ok(-1),
-                        })
-                        .collect::<R<_>>()?;
-                    let tbl = self.cx.statics.i32s(&items);
-                    let o = self.table_i32(u, tbl, &items);
-                    let ok = self.cmp_imm(IntCC::SignedGreaterThanOrEqual, o, 0);
-                    self.check(ok);
-                    let p = self.offset(u, 1);
-                    self.index(p, o, 1)
-                } else {
-                    let descs: Vec<i64> = locs
-                        .iter()
-                        .map(|o| union_loc_desc(*o).ok_or_else(|| super::super::Unsupported("union field descriptor overflow".into())))
-                        .collect::<R<_>>()?;
-                    let v = self.union_scalar_field(u, tag, &descs);
-                    self.materialize(&[Known::Val(v)])
+                match union_field_descs(locs).map_err(|m| Unsupported(m.into()))? {
+                    UnionFieldDescs::Words(items) => {
+                        let tbl = self.cx.statics.i32s(&items);
+                        let o = self.table_i32(u, tbl, &items);
+                        let ok = self.cmp_imm(IntCC::SignedGreaterThanOrEqual, o, 0);
+                        self.check(ok);
+                        let p = self.offset(u, 1);
+                        self.index(p, o, 1)
+                    }
+                    UnionFieldDescs::Packed(descs) => {
+                        let v = self.union_scalar_field(u, tag, &descs);
+                        self.materialize(&[Known::Val(v)])
+                    }
                 }
             }
             ExprKind::UnionFieldInt { base, entries } => {
@@ -213,13 +202,7 @@ impl Gen<'_, '_, '_> {
                         }
                     });
                 }
-                let descs: Vec<i64> = entries
-                    .iter()
-                    .map(|o| {
-                        union_loc_desc(o.map(|x| x.0)).ok_or_else(|| super::super::Unsupported("union field descriptor overflow".into()))
-                    })
-                    .collect::<R<_>>()?;
-                let los: Vec<i64> = entries.iter().map(|o| o.map_or(0, |x| x.1)).collect();
+                let (descs, los) = union_field_int_descs(entries).map_err(|m| Unsupported(m.into()))?;
                 let tl = self.cx.statics.i64s(&los);
                 let w = self.union_scalar_field(u, tag, &descs);
                 let tlv = self.iconst(tl);

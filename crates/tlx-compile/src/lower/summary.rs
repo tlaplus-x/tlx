@@ -113,81 +113,9 @@ fn scan(e: &Expr, external: bool, out: &mut Summary, edges: &mut Vec<Edge>, leaf
             s.for_each_expr_deep(&mut |e| scan(e, false, out, edges, leaf));
             return;
         }
-        ExprKind::Interp { .. }
-        | ExprKind::Const(_)
-        | ExprKind::ConstWords(_)
-        | ExprKind::Temp(_)
-        | ExprKind::Not(_)
-        | ExprKind::And(_)
-        | ExprKind::Or(_)
-        | ExprKind::BoolLut { .. }
-        | ExprKind::If(..)
-        | ExprKind::IntBin(..)
-        | ExprKind::IntCmp(..)
-        | ExprKind::Neg(_)
-        | ExprKind::Eq(..)
-        | ExprKind::Convert(_)
-        | ExprKind::Exists { .. }
-        | ExprKind::Forall { .. }
-        | ExprKind::Choose { .. }
-        | ExprKind::Let { .. }
-        | ExprKind::Apply { .. }
-        | ExprKind::ValField { .. }
-        | ExprKind::Slice { .. }
-        | ExprKind::Index { .. }
-        | ExprKind::ExceptAt { .. }
-        | ExprKind::ExceptIndex { .. }
-        | ExprKind::BitMember { .. }
-        | ExprKind::BitSetOp { .. }
-        | ExprKind::BitCard(..)
-        | ExprKind::Rank { .. }
-        | ExprKind::Concat(_)
-        | ExprKind::Pack { .. }
-        | ExprKind::BitSet(_)
-        | ExprKind::SeqLen(_)
-        | ExprKind::SeqIndex { .. }
-        | ExprKind::SeqTail { .. }
-        | ExprKind::SeqAppend { .. }
-        | ExprKind::SeqSub { .. }
-        | ExprKind::SortedOp { .. }
-        | ExprKind::SeqFilter { .. }
-        | ExprKind::SeqConcat { .. }
-        | ExprKind::UnionField { .. }
-        | ExprKind::UnionFieldInt { .. }
-        | ExprKind::ConstElems { .. }
-        | ExprKind::IntRange { .. }
-        | ExprKind::Subsets { .. }
-        | ExprKind::Fail(_)
-        | ExprKind::Filter { .. }
-        | ExprKind::MapSet { .. }
-        | ExprKind::Collect { .. }
-        | ExprKind::Fold { .. }
-        | ExprKind::IterFold { .. }
-        | ExprKind::UnionFold { .. }
-        | ExprKind::RankFlat { .. }
-        | ExprKind::Recode { .. }
-        | ExprKind::RankUnion { .. }
-        | ExprKind::Lookup { .. }
-        | ExprKind::SortedMember { .. }
-        | ExprKind::SortedInsert { .. }
-        | ExprKind::MapGet { .. }
-        | ExprKind::MapPut { .. }
-        | ExprKind::MapDel { .. }
-        | ExprKind::MapBuild { .. }
-        | ExprKind::MapMerge { .. }
-        | ExprKind::SortedMapGet { .. }
-        | ExprKind::SortedMapMember { .. }
-        | ExprKind::SortedMapPut { .. }
-        | ExprKind::SortedMapDel { .. }
-        | ExprKind::SortedMapBuild { .. }
-        | ExprKind::SortedMapMerge { .. }
-        | ExprKind::SortedMapDom(_)
-        | ExprKind::SortedMapKeys { .. }
-        | ExprKind::Tuple(_)
-        | ExprKind::ValOp { .. }
-        | ExprKind::RefOp { .. }
-        | ExprKind::RefElems(_)
-        | ExprKind::OrderedSet { .. } => {}
+        // All other variants only contribute through `leaf(e)` and their
+        // children, walked exhaustively by `Expr::for_each_child` (`ir/visit.rs`).
+        _ => {}
     }
     e.for_each_child(&mut |e| scan(e, external, out, edges, leaf));
 }

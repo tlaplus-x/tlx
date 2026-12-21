@@ -31,6 +31,7 @@ use crate::types::Typing;
 
 pub use build::build_plan;
 pub(crate) use build::StackBudget;
+pub(crate) use expr::{encode_const_words, union_field_descs, union_field_int_descs, UnionFieldDescs};
 pub(crate) use unrank::{plan_unrank, UnrankFieldTarget, UnrankKind, UnrankNode};
 
 /// Which functions of a generated library are native (the others return
@@ -143,11 +144,6 @@ pub struct NativePlan {
 }
 
 impl NativePlan {
-    /// The regions of the plan, for a backend to call (`RegionCursor`).
-    pub fn region_plan<'t>(&'t self, oracle: &'t dyn RegionOracle) -> RegionPlan<'t> {
-        RegionPlan { oracle, table: &self.regions, sites: &self.sites }
-    }
-
     /// Verify that `verified` is the same program this plan was built for
     /// (and that its region table and site list agree).
     pub(crate) fn verify_for(&self, verified: &crate::verify::Program<'_>) -> Result<(), String> {
@@ -165,7 +161,7 @@ impl NativePlan {
 
     /// Create a [`RegionCursor`] consuming this plan's regions immutably.
     pub(crate) fn cursor(&self) -> Option<RegionCursor<'_>> {
-        (!self.regions.is_empty()).then(|| RegionCursor::from_table_and_sites(&self.regions, &self.sites, None))
+        (!self.regions.is_empty()).then(|| RegionCursor::from_table_and_sites(&self.regions, &self.sites))
     }
 }
 
@@ -274,22 +270,10 @@ impl RegionBuilder {
     }
 }
 
-/// The regions of a plan, as a backend calls them when no full [`NativePlan`]
-/// was passed directly.
-pub struct RegionPlan<'t> {
-    /// Decides which functions may call regions.
-    pub oracle: &'t dyn RegionOracle,
-    pub table: &'t RegionTable,
-    /// Per region: its call site (`NativePlan::sites`).
-    pub sites: &'t [usize],
-}
-
 /// The regions of a plan not called yet, by call site: both C and JIT backends
 /// take each region where they reach its call site, and must take all of them
 /// in exact plan order.
 pub(crate) struct RegionCursor<'t> {
-    #[cfg(feature = "jit")]
-    pub(crate) oracle: Option<&'t dyn RegionOracle>,
     pub(crate) table: &'t RegionTable,
     /// The regions not called yet, by call site (in region id order).
     at: HashMap<usize, VecDeque<u32>>,
@@ -298,25 +282,12 @@ pub(crate) struct RegionCursor<'t> {
 }
 
 impl<'t> RegionCursor<'t> {
-    #[cfg(any(feature = "jit", test))]
-    pub(crate) fn new(p: RegionPlan<'t>) -> RegionCursor<'t> {
-        Self::from_table_and_sites(p.table, p.sites, Some(p.oracle))
-    }
-
-    fn from_table_and_sites(table: &'t RegionTable, sites: &[usize], oracle: Option<&'t dyn RegionOracle>) -> RegionCursor<'t> {
+    fn from_table_and_sites(table: &'t RegionTable, sites: &[usize]) -> RegionCursor<'t> {
         let mut at: HashMap<usize, VecDeque<u32>> = HashMap::new();
         for (rid, site) in sites.iter().enumerate() {
             at.entry(*site).or_default().push_back(rid as u32);
         }
-        #[cfg(not(feature = "jit"))]
-        let _ = oracle;
-        RegionCursor {
-            #[cfg(feature = "jit")]
-            oracle,
-            table,
-            at,
-            taken: Vec::with_capacity(sites.len()),
-        }
+        RegionCursor { table, at, taken: Vec::with_capacity(sites.len()) }
     }
 
     /// Region calls made so far.

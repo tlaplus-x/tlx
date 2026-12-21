@@ -140,32 +140,38 @@ impl BinderPartsMut<'_> {
 /// Single exhaustive binder descriptor match shared by `Expr::binder_parts`
 /// and `Expr::binder_parts_mut` (no wildcard arm).
 macro_rules! match_binder_parts {
-    ($kind:expr, $ctor:ident) => {
-        match $kind {
-            ExprKind::Let { temp, value, body } => Some($ctor {
-                is_loop: false,
-                binders: [*temp, 0],
+    ($kind:expr, $ctor:ident) => {{
+        let one = |is_loop, bind, source, strict_first| {
+            Some($ctor {
+                is_loop,
+                binders: [bind, 0],
                 binder_len: 1,
                 init: None,
-                source: value,
-                strict_first: body,
+                source,
+                strict_first,
                 strict_second: None,
                 cond_body: None,
-            }),
+            })
+        };
+        let two = |bind, source, strict_first, strict_second| {
+            Some($ctor {
+                is_loop: true,
+                binders: [bind, 0],
+                binder_len: 1,
+                init: None,
+                source,
+                strict_first,
+                strict_second: Some(strict_second),
+                cond_body: None,
+            })
+        };
+        match $kind {
+            ExprKind::Let { temp, value, body } => one(false, *temp, value, body),
             ExprKind::Exists { bind, set, body }
             | ExprKind::Forall { bind, set, body }
             | ExprKind::Choose { bind, set, body }
             | ExprKind::Fold { bind, set, body, .. }
-            | ExprKind::UnionFold { bind, set, body } => Some($ctor {
-                is_loop: true,
-                binders: [*bind, 0],
-                binder_len: 1,
-                init: None,
-                source: set,
-                strict_first: body,
-                strict_second: None,
-                cond_body: None,
-            }),
+            | ExprKind::UnionFold { bind, set, body } => one(true, *bind, set, body),
             ExprKind::IterFold { acc, init, bind, set, body } => Some($ctor {
                 is_loop: true,
                 binders: [*acc, *bind],
@@ -176,38 +182,11 @@ macro_rules! match_binder_parts {
                 strict_second: None,
                 cond_body: None,
             }),
-            ExprKind::Filter { bind, set, pred } => Some($ctor {
-                is_loop: true,
-                binders: [*bind, 0],
-                binder_len: 1,
-                init: None,
-                source: set,
-                strict_first: pred,
-                strict_second: None,
-                cond_body: None,
-            }),
-            ExprKind::SeqFilter { bind, seq, pred, .. } => Some($ctor {
-                is_loop: true,
-                binders: [*bind, 0],
-                binder_len: 1,
-                init: None,
-                source: seq,
-                strict_first: pred,
-                strict_second: None,
-                cond_body: None,
-            }),
-            ExprKind::Collect { bind, set, elem } => Some($ctor {
-                is_loop: true,
-                binders: [*bind, 0],
-                binder_len: 1,
-                init: None,
-                source: set,
-                strict_first: elem,
-                strict_second: None,
-                cond_body: None,
-            }),
-            ExprKind::MapSet { bind, set, elem, cond } => Some(match cond {
-                Some(c) => $ctor {
+            ExprKind::Filter { bind, set, pred } => one(true, *bind, set, pred),
+            ExprKind::SeqFilter { bind, seq, pred, .. } => one(true, *bind, seq, pred),
+            ExprKind::Collect { bind, set, elem } => one(true, *bind, set, elem),
+            ExprKind::MapSet { bind, set, elem, cond } => match cond {
+                Some(c) => Some($ctor {
                     is_loop: true,
                     binders: [*bind, 0],
                     binder_len: 1,
@@ -216,38 +195,11 @@ macro_rules! match_binder_parts {
                     strict_first: c,
                     strict_second: None,
                     cond_body: Some(elem),
-                },
-                None => $ctor {
-                    is_loop: true,
-                    binders: [*bind, 0],
-                    binder_len: 1,
-                    init: None,
-                    source: set,
-                    strict_first: elem,
-                    strict_second: None,
-                    cond_body: None,
-                },
-            }),
-            ExprKind::MapBuild { bind, set, rank, value, .. } => Some($ctor {
-                is_loop: true,
-                binders: [*bind, 0],
-                binder_len: 1,
-                init: None,
-                source: set,
-                strict_first: rank,
-                strict_second: Some(value),
-                cond_body: None,
-            }),
-            ExprKind::SortedMapBuild { bind, set, key, value, .. } => Some($ctor {
-                is_loop: true,
-                binders: [*bind, 0],
-                binder_len: 1,
-                init: None,
-                source: set,
-                strict_first: key,
-                strict_second: Some(value),
-                cond_body: None,
-            }),
+                }),
+                None => one(true, *bind, set, elem),
+            },
+            ExprKind::MapBuild { bind, set, rank, value, .. } => two(*bind, set, rank, value),
+            ExprKind::SortedMapBuild { bind, set, key, value, .. } => two(*bind, set, key, value),
             ExprKind::Const(_)
             | ExprKind::ConstWords(_)
             | ExprKind::Var(_)
@@ -315,7 +267,7 @@ macro_rules! match_binder_parts {
             | ExprKind::ValOp { .. }
             | ExprKind::Interp { .. } => None,
         }
-    };
+    }};
 }
 
 /// Shared exhaustive scoped child traversal for `Expr::for_each_scoped_child`
@@ -475,7 +427,106 @@ macro_rules! for_each_scoped_stmt_expr {
     };
 }
 
+/// Encoded-value expression family for backend dispatch (`sequences`, `maps`,
+/// `sets`), owned once here so `cgen`, `jit`, `exec/fast`, and `native_plan`
+/// share one exhaustive classification (`ARCH-03`, `CODE-08`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EncodedFamily {
+    Seq,
+    Map,
+    Set,
+}
+
 impl ExprKind {
+    /// Classify an encoded-value expression into its backend dispatch family
+    /// (`None` for core scalar, control-flow, boxed, ref, and iteration-source
+    /// variants). Exhaustive match (no wildcard) so new variants require
+    /// explicit placement.
+    pub(crate) fn encoded_family(&self) -> Option<EncodedFamily> {
+        use ExprKind::*;
+        match self {
+            Slice { .. }
+            | Index { .. }
+            | ExceptAt { .. }
+            | ExceptIndex { .. }
+            | Filter { .. }
+            | MapSet { .. }
+            | Fold { .. }
+            | IterFold { .. }
+            | UnionFold { .. }
+            | Collect { .. }
+            | SeqLen(_)
+            | SeqIndex { .. }
+            | SeqTail { .. }
+            | SeqSub { .. }
+            | SeqFilter { .. }
+            | SeqConcat { .. }
+            | SeqAppend { .. } => Some(EncodedFamily::Seq),
+            MapGet { .. }
+            | MapPut { .. }
+            | MapBuild { .. }
+            | MapMerge(..)
+            | MapDel { .. }
+            | SortedMapGet { .. }
+            | SortedMapMember { .. }
+            | SortedMapPut { .. }
+            | SortedMapDel { .. }
+            | SortedMapBuild { .. }
+            | SortedMapMerge(..)
+            | SortedMapDom(_) => Some(EncodedFamily::Map),
+            BitMember { .. }
+            | BitSetOp(..)
+            | BitCard(_)
+            | Rank(_)
+            | Concat(_)
+            | Pack { .. }
+            | BitSet(_)
+            | UnionField { .. }
+            | UnionFieldInt { .. }
+            | SortedMember { .. }
+            | Recode { .. }
+            | RankUnion { .. }
+            | Lookup { .. }
+            | RankFlat { .. }
+            | SortedInsert { .. }
+            | SortedOp { .. } => Some(EncodedFamily::Set),
+            Const(_)
+            | ConstWords(_)
+            | Var(_)
+            | NextVar(_)
+            | Temp(_)
+            | Not(_)
+            | And(_)
+            | Or(_)
+            | BoolLut { .. }
+            | If(..)
+            | IntBin(..)
+            | IntCmp(..)
+            | Neg(_)
+            | Eq(..)
+            | Convert(_)
+            | Exists { .. }
+            | Forall { .. }
+            | Choose { .. }
+            | Let { .. }
+            | Apply(..)
+            | ValField(..)
+            | OrderedSet { .. }
+            | ConstElems { .. }
+            | IntRange(..)
+            | Subsets { .. }
+            | Fail(_)
+            | SortedMapKeys { .. }
+            | Enabled(_)
+            | Tuple(_)
+            | Call { .. }
+            | RefOp { .. }
+            | RefElems(_)
+            | ValOp { .. }
+            | Interp { .. } => None,
+        }
+    }
+
     /// Exhaustive variant identifier name for diagnostics and coverage tables
     /// (zero `Debug` formatting allocation).
     pub fn kind_name(&self) -> &'static str {

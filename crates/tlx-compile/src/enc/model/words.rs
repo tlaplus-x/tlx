@@ -71,17 +71,15 @@ impl StateWords {
     /// allocation when `src.len() <= INLINE_WORDS`.
     #[inline]
     pub fn assign_slice(&mut self, src: &[u64]) {
-        if src.len() <= INLINE_WORDS {
-            *self = Self::from_slice(src);
-        } else if let StateWordsInner::Heap(buf) = &mut self.0 {
-            if buf.len() == src.len() {
-                buf.copy_from_slice(src);
-                return;
+        if src.len() > INLINE_WORDS {
+            if let StateWordsInner::Heap(buf) = &mut self.0 {
+                if buf.len() == src.len() {
+                    buf.copy_from_slice(src);
+                    return;
+                }
             }
-            *self = Self::from_slice(src);
-        } else {
-            *self = Self::from_slice(src);
         }
+        *self = Self::from_slice(src);
     }
 
     #[inline]
@@ -529,8 +527,7 @@ impl BatchLease {
     /// `EmitGuard`) without returning an empty buffer to the pool.
     #[inline]
     pub(super) fn into_batch(mut self) -> StateBatch {
-        let stride = self.batch.stride;
-        std::mem::replace(&mut self.batch, StateBatch::new(stride, Vec::new(), Vec::new(), Vec::new(), Vec::new()))
+        self.take_batch()
     }
 
     /// Temporarily move out the [`StateBatch`] (leaving an empty same-stride
@@ -720,43 +717,41 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pending_emit_roots_survive_mid_action_value_store_gc() {
+    fn pending_emit_fixture(
+        store_bytes: usize,
+        with_view: bool,
+    ) -> (super::super::EncModel, tlx_layout::store::StoreRef, super::super::EState) {
         use std::sync::Arc;
-
         use tlx_eval::model::State as VState;
         use tlx_layout::store::StoreRef;
         use tlx_layout::{Layout, Shape};
-        use tlx_runtime::{GcEvent, Model, StoreGc};
         use tlx_value::Value;
 
-        use super::super::EncModel;
-        use crate::settings::Settings;
-
-        // Branching action emitting 4 successors carrying `Shape::Ref` values.
-        // Force a full value-store GC sweep after each emitted state (including
-        // while states 1..4 are still un-emitted inside `PENDING_EMIT`) and
-        // verify every un-emitted successor remains rooted and decodes cleanly.
-        let src = r#"---- MODULE PendingEmitGc ----
-EXTENDS Naturals, Sequences, TLC
-VARIABLES bag, tag
-K(i) == [id |-> i, log |-> <<i, 0..0>>]
-Init == bag = (K(0) :> 0) /\ tag = 0
-Next == tag = 0 /\ \E k \in 1..4 : bag' = bag @@ (K(k) :> k) /\ tag' = k
-====
-"#;
-        let base = Arc::new(tlx_testkit::spec::load(src, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n"));
-        let store = StoreRef::new(4 * 1024 * 1024);
+        let (name, view_def, cfg_view) =
+            if with_view { ("PendingEmitStoreFull", "V == bag @@ (K(100 + tag) :> tag)\n", "VIEW V\n") } else { ("PendingEmitGc", "", "") };
+        let src = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, Sequences, TLC\nVARIABLES bag, tag\n\
+             K(i) == [id |-> i, log |-> <<i, 0..0>>]\n\
+             Init == bag = (K(0) :> 0) /\\ tag = 0\n\
+             Next == tag = 0 /\\ \\E k \\in 1..4 : bag' = bag @@ (K(k) :> k) /\\ tag' = k\n\
+             {view_def}====\n"
+        );
+        let cfg = format!("INIT Init\nNEXT Next\n{cfg_view}CHECK_DEADLOCK FALSE\n");
+        let base = Arc::new(tlx_testkit::spec::load(&src, &cfg));
+        let store = StoreRef::new(store_bytes);
+        let views = if with_view {
+            vec![(super::super::super::speculate::view_def(&base).expect("VIEW def"), Shape::Ref(store.clone()))]
+        } else {
+            vec![]
+        };
         let layout = Arc::new(Layout::new(vec![Shape::Ref(store.clone()), Shape::Int { lo: 0, hi: 4 }]));
-        let settings = Settings::from_lookup(|k| match k {
-            "TLX_VALUE_STORE" => Some("1".into()),
-            "TLX_NATIVE_SYNC" => Some("1".into()),
+        let settings = crate::settings::Settings::from_lookup(|k| match k {
+            "TLX_VALUE_STORE" | "TLX_NATIVE_SYNC" => Some("1".into()),
             "TLX_JIT" => Some("0".into()),
             _ => None,
         })
         .unwrap();
-        let model = EncModel::new(base, layout, vec![], &settings);
-        let _gc_scope = model.enter_scope();
+        let model = super::super::EncModel::new(base, layout, views, &settings);
         let init_state = model
             .encode(&VState::new(
                 vec![
@@ -775,7 +770,38 @@ Next == tag = 0 /\ \E k \in 1..4 : bag' = bag @@ (K(k) :> k) /\ tag' = k
                 0,
             ))
             .unwrap();
+        (model, store, init_state)
+    }
 
+    fn collect_pending_roots(model: &super::super::EncModel, init_state: &super::super::EState, emitted: &[super::super::EState]) -> usize {
+        use tlx_runtime::StoreGc;
+        let mut thread_roots = Vec::new();
+        model.take_thread_roots(&mut thread_roots);
+        let n = thread_roots.len();
+        model
+            .collect(&mut |mark| {
+                model.mark_state(init_state, mark);
+                for s in emitted {
+                    model.mark_state(s, mark);
+                }
+                for &h in &thread_roots {
+                    mark(h);
+                }
+                Ok(())
+            })
+            .expect("GC must succeed");
+        n
+    }
+
+    #[test]
+    fn pending_emit_roots_survive_mid_action_value_store_gc() {
+        use tlx_runtime::{GcEvent, Model, StoreGc};
+        use tlx_value::Value;
+
+        // Force a full value-store GC sweep after each emitted state while
+        // remaining successors are still un-emitted inside `PENDING_EMIT`.
+        let (model, _store, init_state) = pending_emit_fixture(4 * 1024 * 1024, false);
+        let _gc_scope = model.enter_scope();
         let mut emitted = Vec::new();
         let mut gcs = 0usize;
         let mut saw_pending_roots = false;
@@ -783,52 +809,19 @@ Next == tag = 0 /\ \E k \in 1..4 : bag' = bag @@ (K(k) :> k) /\ tag' = k
             .action_successors_gc(&init_state, 0, &mut |ev| match ev {
                 GcEvent::Emit(st, _) => {
                     emitted.push(st);
-                    // Trigger an immediate GC sweep mid-action while remaining
-                    // successors are still held in `PENDING_EMIT`.
-                    let mut thread_roots = Vec::new();
-                    model.take_thread_roots(&mut thread_roots);
-                    if !thread_roots.is_empty() {
-                        saw_pending_roots = true;
-                    }
-                    model
-                        .collect(&mut |mark| {
-                            model.mark_state(&init_state, mark);
-                            for s in &emitted {
-                                model.mark_state(s, mark);
-                            }
-                            for &h in &thread_roots {
-                                mark(h);
-                            }
-                            Ok(())
-                        })
-                        .expect("mid-action GC must succeed");
+                    saw_pending_roots |= collect_pending_roots(&model, &init_state, &emitted) > 0;
                     gcs += 1;
                     true
                 }
                 GcEvent::Collect { .. } => {
-                    let mut thread_roots = Vec::new();
-                    model.take_thread_roots(&mut thread_roots);
-                    model
-                        .collect(&mut |mark| {
-                            model.mark_state(&init_state, mark);
-                            for s in &emitted {
-                                model.mark_state(s, mark);
-                            }
-                            for &h in &thread_roots {
-                                mark(h);
-                            }
-                            Ok(())
-                        })
-                        .expect("StoreFull GC must succeed");
+                    collect_pending_roots(&model, &init_state, &emitted);
                     true
                 }
             })
             .expect("action_successors_gc must succeed");
         assert!(ok);
-        assert_eq!(emitted.len(), 4);
-        assert_eq!(gcs, 4);
+        assert_eq!((emitted.len(), gcs), (4, 4));
         assert!(saw_pending_roots, "un-emitted states must be rooted in PENDING_EMIT");
-        // Verify every emitted state decodes cleanly with zero stale-handle panics.
         let mut tags: Vec<Value> = emitted.iter().map(|s| model.values(s)[1].clone()).collect();
         tags.sort();
         assert_eq!(tags, vec![Value::Int(1), Value::Int(2), Value::Int(3), Value::Int(4)]);
@@ -836,64 +829,14 @@ Next == tag = 0 /\ \E k \in 1..4 : bag' = bag @@ (K(k) :> k) /\ tag' = k
 
     #[test]
     fn pending_emit_store_full_retry_keeps_failed_and_remaining_states_rooted() {
-        use std::sync::Arc;
-
-        use tlx_eval::model::State as VState;
-        use tlx_layout::store::StoreRef;
-        use tlx_layout::{Layout, Shape};
         use tlx_runtime::{GcEvent, Model, StoreGc};
         use tlx_value::Value;
 
-        use super::super::EncModel;
-        use crate::settings::Settings;
-
-        // Branching action emitting 4 Ref-bearing states with a compiled VIEW
-        // that also allocates into the value store during `finish_words`.
-        // After state 0 is emitted, we fill the store with unreachable garbage
-        // until the budget is exhausted so state 1's `finish_words` genuinely
-        // hits `StoreFull`, triggers `GcEvent::Collect`, sweeps the garbage
-        // while keeping states 1..4 rooted in `PENDING_EMIT`, and retries cleanly.
-        let src = r#"---- MODULE PendingEmitStoreFull ----
-EXTENDS Naturals, Sequences, TLC
-VARIABLES bag, tag
-K(i) == [id |-> i, log |-> <<i, 0..0>>]
-Init == bag = (K(0) :> 0) /\ tag = 0
-Next == tag = 0 /\ \E k \in 1..4 : bag' = bag @@ (K(k) :> k) /\ tag' = k
-V == bag @@ (K(100 + tag) :> tag)
-====
-"#;
-        let base = Arc::new(tlx_testkit::spec::load(src, "INIT Init\nNEXT Next\nVIEW V\nCHECK_DEADLOCK FALSE\n"));
-        let store = StoreRef::new(64 * 1024);
-        let view_def = super::super::super::speculate::view_def(&base).expect("VIEW def");
-        let layout = Arc::new(Layout::new(vec![Shape::Ref(store.clone()), Shape::Int { lo: 0, hi: 4 }]));
-        let settings = Settings::from_lookup(|k| match k {
-            "TLX_VALUE_STORE" => Some("1".into()),
-            "TLX_NATIVE_SYNC" => Some("1".into()),
-            "TLX_JIT" => Some("0".into()),
-            _ => None,
-        })
-        .unwrap();
-        let model = EncModel::new(base, layout, vec![(view_def, Shape::Ref(store.clone()))], &settings);
+        // Fill the store with unrooted garbage after state 0 so state 1's
+        // `finish_words` VIEW hits `StoreFull`, triggers `GcEvent::Collect`,
+        // sweeps garbage while keeping states 1..4 rooted, and retries cleanly.
+        let (model, store, init_state) = pending_emit_fixture(64 * 1024, true);
         let _gc_scope = model.enter_scope();
-        let init_state = model
-            .encode(&VState::new(
-                vec![
-                    Value::fcn_from_pairs(vec![(
-                        Value::record(vec![
-                            (tlx_value::Sym::new("id"), Value::Int(0)),
-                            (tlx_value::Sym::new("log"), Value::tuple(vec![Value::Int(0), Value::Interval(0, 0)])),
-                        ]),
-                        Value::Int(0),
-                    )])
-                    .unwrap(),
-                    Value::Int(0),
-                ]
-                .into(),
-                1,
-                0,
-            ))
-            .unwrap();
-
         let mut emitted = Vec::new();
         let mut collect_calls = 0usize;
         let mut filled_garbage = false;
@@ -903,8 +846,6 @@ V == bag @@ (K(100 + tag) :> tag)
                     emitted.push(st);
                     if !filled_garbage {
                         filled_garbage = true;
-                        // Fill the store to its budget with unrooted garbage so
-                        // the very next state's `finish_words` VIEW hits StoreFull.
                         let mut n = 10_000i64;
                         while store
                             .freeze(&Value::fcn_from_pairs(vec![(Value::Int(n), Value::tuple(vec![Value::Int(n); 16]))]).unwrap())
@@ -917,25 +858,8 @@ V == bag @@ (K(100 + tag) :> tag)
                 }
                 GcEvent::Collect { .. } => {
                     collect_calls += 1;
-                    let mut thread_roots = Vec::new();
-                    model.take_thread_roots(&mut thread_roots);
-                    assert_eq!(
-                        thread_roots.len(),
-                        4 - emitted.len(),
-                        "PENDING_EMIT must root the failed state plus all remaining un-emitted states"
-                    );
-                    model
-                        .collect(&mut |mark| {
-                            model.mark_state(&init_state, mark);
-                            for s in &emitted {
-                                model.mark_state(s, mark);
-                            }
-                            for &h in &thread_roots {
-                                mark(h);
-                            }
-                            Ok(())
-                        })
-                        .expect("StoreFull GC must succeed");
+                    let roots = collect_pending_roots(&model, &init_state, &emitted);
+                    assert_eq!(roots, 4 - emitted.len(), "PENDING_EMIT must root the failed state plus all remaining un-emitted states");
                     true
                 }
             })

@@ -1,6 +1,5 @@
 //! Compilation of IR expressions into closures.
 
-mod encoded;
 mod family;
 mod interp;
 mod maps;
@@ -22,6 +21,7 @@ use tlx_value::{arith, ops, Value};
 use self::interp::{InterpBind, InterpNode};
 use super::{BoolF, Code, EncF, FnProg, FrameSize, Fx, IntF, Loc, NotCovered, ValF, R};
 use crate::ir::encoding::{rank_with, RecodeTable, UnionArms};
+use crate::ir::visit::EncodedFamily;
 use crate::ir::*;
 use crate::types::Typing;
 
@@ -840,52 +840,12 @@ impl<'c> Compiler<'c> {
             }
             ExprKind::Call { func, args } => self.call(ty, *func, args)?,
 
-            // ---- encoded values (`encoded.rs`)
-            ExprKind::Slice { .. }
-            | ExprKind::Index { .. }
-            | ExprKind::ExceptAt { .. }
-            | ExprKind::ExceptIndex { .. }
-            | ExprKind::Concat { .. }
-            | ExprKind::Pack { .. }
-            | ExprKind::Rank { .. }
-            | ExprKind::Recode { .. }
-            | ExprKind::RankUnion { .. }
-            | ExprKind::Lookup { .. }
-            | ExprKind::RankFlat { .. }
-            | ExprKind::UnionField { .. }
-            | ExprKind::UnionFieldInt { .. }
-            | ExprKind::MapGet { .. }
-            | ExprKind::MapPut { .. }
-            | ExprKind::MapBuild { .. }
-            | ExprKind::MapMerge { .. }
-            | ExprKind::MapDel { .. }
-            | ExprKind::SortedMapGet { .. }
-            | ExprKind::SortedMapMember { .. }
-            | ExprKind::SortedMapPut { .. }
-            | ExprKind::SortedMapDel { .. }
-            | ExprKind::SortedMapBuild { .. }
-            | ExprKind::SortedMapMerge { .. }
-            | ExprKind::SortedMapDom(_)
-            | ExprKind::BitMember { .. }
-            | ExprKind::BitSetOp { .. }
-            | ExprKind::BitCard { .. }
-            | ExprKind::BitSet { .. }
-            | ExprKind::SortedMember { .. }
-            | ExprKind::SortedInsert { .. }
-            | ExprKind::Filter { .. }
-            | ExprKind::MapSet { .. }
-            | ExprKind::Fold { .. }
-            | ExprKind::IterFold { .. }
-            | ExprKind::UnionFold { .. }
-            | ExprKind::Collect { .. }
-            | ExprKind::SeqLen { .. }
-            | ExprKind::SeqIndex { .. }
-            | ExprKind::SeqTail { .. }
-            | ExprKind::SeqAppend { .. }
-            | ExprKind::SeqSub { .. }
-            | ExprKind::SortedOp { .. }
-            | ExprKind::SeqFilter { .. }
-            | ExprKind::SeqConcat { .. } => return self.encoded(e),
+            other => match other.encoded_family() {
+                Some(EncodedFamily::Seq) => return self.seq_expr(e),
+                Some(EncodedFamily::Map) => return self.map_expr(e),
+                Some(EncodedFamily::Set) => return self.set_expr(e),
+                None => unreachable!("non-encoded ExprKind not handled: {}", other.kind_name()),
+            },
         })
     }
 

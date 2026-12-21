@@ -9,12 +9,12 @@
 //! returning `UNSUPPORTED`, exactly like a C stub.
 //!
 //! Mixed mode (docs/mixed-mode.md §4): the JIT does not decide region
-//! boundaries itself. It follows the model's native plan (`native_plan`):
-//! it calls the plan's regions where the C code calls them (`RegionPlan`:
-//! the IR node of each region), with the same host callbacks (`eval`,
-//! `elems`, `mark`/`release`), so that the JIT and C libraries of a model
-//! share one region table and are interchangeable. A region the JIT does
-//! not reach makes the whole library fail (the caller then uses C).
+//! boundaries itself. It follows the model's immutable [`NativePlan`]:
+//! it calls the plan's regions at their planned call sites (`NativePlan::sites`),
+//! with the same host callbacks (`eval`, `elems`, `mark`/`release`), so that
+//! the JIT and C libraries of a model share one region table and are
+//! interchangeable. A region the JIT does not reach makes the whole library
+//! fail (the caller then uses C).
 //!
 //! Representation (as in C): Bool/Int are `i64`; encodings are pointers
 //! (`i64`) into the states, static constants (owned by the library) or
@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::function::FunctionStencil;
-use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlags, Signature, StackSlotData, StackSlotKind, UserFuncName};
+use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlags, Signature, StackSlotData, StackSlotKind, UserFuncName, Value};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, FinalizedMachReloc};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
@@ -45,7 +45,7 @@ use tlx_base::diag::{self, Topic};
 use tlx_native::native::{EntryPoints, NativeLib, UNSUPPORTED};
 
 use crate::ir::*;
-use crate::native_plan::{NativePlan, NativeSet, PredMode, RegionCursor, RegionPlan};
+use crate::native_plan::{NativePlan, NativeSet, PredMode, RegionCursor};
 use crate::types::Typing;
 
 use gen::{Gen, Kind};
@@ -112,42 +112,33 @@ struct Statics {
 #[derive(Clone, Default)]
 pub(crate) struct SharedStatics(Arc<Mutex<Statics>>);
 
+fn intern_slice<T: Copy + Eq + Hash>(store: &mut Vec<Box<[T]>>, map: &mut HashMap<Vec<T>, i64>, w: &[T], empty: &[T]) -> i64 {
+    let key = if w.is_empty() { empty } else { w };
+    if let Some(&p) = map.get(key) {
+        return p;
+    }
+    let b: Box<[T]> = key.into();
+    let p = b.as_ptr() as i64;
+    store.push(b);
+    map.insert(key.to_vec(), p);
+    p
+}
+
 impl SharedStatics {
     pub(crate) fn words(&self, w: &[u64]) -> i64 {
         let mut s = self.0.lock().unwrap();
-        let key: &[u64] = if w.is_empty() { &[0] } else { w };
-        if let Some(&p) = s.words_map.get(key) {
-            return p;
-        }
-        let b: Box<[u64]> = key.into();
-        let p = b.as_ptr() as i64;
-        s.words.push(b);
-        s.words_map.insert(key.to_vec(), p);
-        p
+        let Statics { words, words_map, .. } = &mut *s;
+        intern_slice(words, words_map, w, &[0])
     }
     pub(crate) fn i32s(&self, w: &[i32]) -> i64 {
         let mut s = self.0.lock().unwrap();
-        let key: &[i32] = if w.is_empty() { &[-1] } else { w };
-        if let Some(&p) = s.i32s_map.get(key) {
-            return p;
-        }
-        let b: Box<[i32]> = key.into();
-        let p = b.as_ptr() as i64;
-        s.i32s.push(b);
-        s.i32s_map.insert(key.to_vec(), p);
-        p
+        let Statics { i32s, i32s_map, .. } = &mut *s;
+        intern_slice(i32s, i32s_map, w, &[-1])
     }
     pub(crate) fn i64s(&self, w: &[i64]) -> i64 {
         let mut s = self.0.lock().unwrap();
-        let key: &[i64] = if w.is_empty() { &[0] } else { w };
-        if let Some(&p) = s.i64s_map.get(key) {
-            return p;
-        }
-        let b: Box<[i64]> = key.into();
-        let p = b.as_ptr() as i64;
-        s.i64s.push(b);
-        s.i64s_map.insert(key.to_vec(), p);
-        p
+        let Statics { i64s, i64s_map, .. } = &mut *s;
+        intern_slice(i64s, i64s_map, w, &[0])
     }
 }
 
@@ -228,29 +219,19 @@ fn isa_flags() -> (settings::Flags, String) {
     (settings::Flags::new(b), format!("opt={opt_used};verify={verify}"))
 }
 
-enum PlanInput<'t> {
-    None,
-    Plan(&'t NativePlan),
-    Regions(RegionPlan<'t>),
-}
-
 /// Compile a library: same functions and entry points as `CGen::library`,
-/// calling the regions of `regions` (mixed mode) at their planned call sites.
+/// consuming `plan` (or building a non-mixed plan on demand when `None`).
 /// Err if the host ISA is not supported or the library does not call the
 /// planned regions.
 #[allow(clippy::too_many_arguments)]
 pub fn library(
     verified: &crate::verify::Program<'_>,
-    regions: Option<RegionPlan>,
+    plan: Option<&NativePlan>,
     refops: Option<std::sync::Arc<crate::exec::refops::RefOpTable>>,
     action_names: &[String],
     inv_names: &[String],
 ) -> Result<JitLibrary, String> {
-    let input = match regions {
-        Some(r) => PlanInput::Regions(r),
-        None => PlanInput::None,
-    };
-    library_inner(verified, input, refops, action_names, inv_names, None)
+    library_with_cache(verified, plan, refops, action_names, inv_names, None)
 }
 
 /// Compile a library consuming an immutable pre-emission [`NativePlan`].
@@ -274,11 +255,15 @@ pub(crate) fn library_with_cache(
     inv_names: &[String],
     cache: Option<&mut JitCache>,
 ) -> Result<JitLibrary, String> {
-    let input = match plan {
-        Some(p) => PlanInput::Plan(p),
-        None => PlanInput::None,
+    let owned;
+    let plan = match plan {
+        Some(p) => p,
+        None => {
+            owned = crate::native_plan::build_plan(verified, refops.as_deref(), None);
+            &owned
+        }
     };
-    library_inner(verified, input, refops, action_names, inv_names, cache)
+    library_inner(verified, plan, refops, action_names, inv_names, cache)
 }
 
 fn define_var_offsets(module: &mut JITModule, ty: &Typing) -> Result<DataId, String> {
@@ -306,7 +291,7 @@ fn define_var_offsets(module: &mut JITModule, ty: &Typing) -> Result<DataId, Str
 #[allow(clippy::too_many_arguments)]
 fn library_inner(
     verified: &crate::verify::Program<'_>,
-    plan_input: PlanInput<'_>,
+    plan: &NativePlan,
     refops: Option<std::sync::Arc<crate::exec::refops::RefOpTable>>,
     action_names: &[String],
     inv_names: &[String],
@@ -318,20 +303,8 @@ fn library_inner(
     let invariants = verified.predicates();
     let aprops = verified.transitions();
     let t0 = Instant::now();
-    let (full_plan, regions) = match plan_input {
-        PlanInput::None => (None, None),
-        PlanInput::Plan(p) => {
-            p.verify_for(verified)?;
-            (Some(p), p.cursor())
-        }
-        PlanInput::Regions(rp) => {
-            crate::verify::enforce(rp.table.verify_typing(ty))?;
-            if rp.sites.len() != rp.table.len() {
-                return Err("region plan site count mismatch".into());
-            }
-            (None, (!rp.table.is_empty()).then(|| RegionCursor::new(rp)))
-        }
-    };
+    plan.verify_for(verified)?;
+    let regions = plan.cursor();
     let (flags, isa_key) = isa_flags();
     let isa = cranelift_native::builder().map_err(|e| e.to_string())?.finish(flags).map_err(|e| e.to_string())?;
     let mut module = JITModule::new(JITBuilder::with_isa(isa, default_libcall_names()));
@@ -360,13 +333,12 @@ fn library_inner(
 
     let mut native = NativeSet::default();
     let init_r = init.ok_or(Unsupported("not lowered".into()));
-    let mixing = full_plan.map_or_else(|| cx.mixing_stmt(init, true), |p| p.init_mixing);
     let (init_id, ok, mixed) = cx.define(
         &mut ctx,
         &mut fbc,
         "init_fn",
         Kind::Init,
-        vec![(mixing, Box::new(|g: &mut Gen| g.action(init_r?)))],
+        Some((plan.init_mixing, Box::new(|g: &mut Gen| g.action(init_r?)))),
         || "Init".into(),
         &mut code_bytes,
     )?;
@@ -376,13 +348,12 @@ fn library_inner(
     for (i, a) in actions.iter().enumerate() {
         let what = || format!("action {}", action_names.get(i).map_or("?", |s| s.as_str()));
         let r = a.as_ref().ok_or(Unsupported("not lowered".into()));
-        let mixing = full_plan.map_or_else(|| cx.mixing_stmt(a.as_ref(), false), |p| p.action_mixing[i]);
         let (id, ok, mixed) = cx.define(
             &mut ctx,
             &mut fbc,
             &format!("act_{i}"),
             Kind::Action,
-            vec![(mixing, Box::new(|g: &mut Gen| g.action(r?)))],
+            Some((plan.action_mixing[i], Box::new(|g: &mut Gen| g.action(r?)))),
             what,
             &mut code_bytes,
         )?;
@@ -393,23 +364,21 @@ fn library_inner(
     let mut inv_ids = Vec::new();
     for (i, p) in invariants.iter().enumerate() {
         let what = || format!("invariant {}", inv_names.get(i).map_or("?", |s| s.as_str()));
-        let planned_mode = full_plan.map(|pl| pl.inv_modes[i]);
         let (id, ok, mixed) =
-            cx.define_pred(&mut ctx, &mut fbc, &format!("inv_{i}"), Kind::Invariant, p, planned_mode, what, &mut code_bytes)?;
+            cx.define_pred(&mut ctx, &mut fbc, &format!("inv_{i}"), Kind::Invariant, p, plan.inv_modes[i], what, &mut code_bytes)?;
         native.invariants.push(ok);
         native.mixed_invariants.push(mixed);
         inv_ids.push(id);
     }
     let mut ap_ids = Vec::new();
     for (i, p) in aprops.iter().enumerate() {
-        let planned_mode = full_plan.map(|pl| pl.aprop_modes[i]);
         let (id, ok, mixed) = cx.define_pred(
             &mut ctx,
             &mut fbc,
             &format!("aprop_{i}"),
             Kind::ActionProperty,
             p,
-            planned_mode,
+            plan.aprop_modes[i],
             || format!("action property {}", p.name),
             &mut code_bytes,
         )?;
@@ -684,10 +653,9 @@ impl<'t> Cx<'t> {
         Ok(())
     }
 
-    /// Declare and define `name` of `kind` with the body made by the first
-    /// of `bodies` that translates (each with whether it is generated in
-    /// mixed mode), or as a stub returning UNSUPPORTED. Returns its id,
-    /// whether it is native and whether it calls regions.
+    /// Declare and define `name` of `kind` with `body` (if planned native),
+    /// or as a stub returning UNSUPPORTED. Returns its id, whether it is
+    /// native, and whether it calls regions.
     #[allow(clippy::type_complexity, clippy::too_many_arguments)]
     fn define<'b>(
         &mut self,
@@ -695,15 +663,14 @@ impl<'t> Cx<'t> {
         fbc: &mut FunctionBuilderContext,
         name: &str,
         kind: Kind,
-        bodies: Vec<(bool, Box<dyn FnOnce(&mut Gen) -> R<()> + 'b>)>,
+        body: Option<(bool, Box<dyn FnOnce(&mut Gen) -> R<()> + 'b>)>,
         what: impl Fn() -> String,
         code_bytes: &mut usize,
     ) -> Result<(FuncId, bool, bool), String> {
         let sig = kind.signature(self);
         let id = self.module.declare_function(name, Linkage::Local, &sig).map_err(|e| e.to_string())?;
         let mut done = None;
-        let n = bodies.len();
-        for (k, (mixing, body)) in bodies.into_iter().enumerate() {
+        if let Some((mixing, body)) = body {
             ctx.func.signature = sig.clone();
             ctx.func.name = UserFuncName::user(0, id.as_u32());
             let calls = self.region_calls();
@@ -719,14 +686,10 @@ impl<'t> Cx<'t> {
                 }
             };
             match r {
-                Ok(()) => {
-                    done = Some(self.region_calls() > calls);
-                    break;
-                }
+                Ok(()) => done = Some(self.region_calls() > calls),
                 Err(Unsupported(why)) => {
                     if diag::enabled(Topic::Cgen) {
-                        let how = if k + 1 < n { "not mixed" } else { "not native" };
-                        diag::emit(Topic::Cgen, format_args!("jit: {} {how}: {why}", what()));
+                        diag::emit(Topic::Cgen, format_args!("jit: {} not native: {why}", what()));
                     }
                     // The abandoned builder left its context mid-function.
                     *fbc = FunctionBuilderContext::new();
@@ -743,10 +706,8 @@ impl<'t> Cx<'t> {
         Ok((id, done.is_some(), done == Some(true)))
     }
 
-    /// A predicate: when `planned_mode` is `Some(mode)` (from `NativePlan`),
-    /// emits that exact planned selection directly without speculative probing
-    /// and reports an error if JIT cannot honor it; otherwise (`jit::library`
-    /// without a full plan) probes mixed / whole / prefix locally.
+    /// Emit a predicate following its immutable `NativePlan` [`PredMode`]
+    /// without speculative probing; returns `Err` if JIT cannot honor it.
     #[allow(clippy::too_many_arguments)]
     fn define_pred(
         &mut self,
@@ -755,48 +716,21 @@ impl<'t> Cx<'t> {
         name: &str,
         kind: Kind,
         p: &PredFn,
-        planned_mode: Option<PredMode>,
+        mode: PredMode,
         what: impl Fn() -> String,
         code_bytes: &mut usize,
     ) -> Result<(FuncId, bool, bool), String> {
-        if let Some(mode) = planned_mode {
-            let bodies: Vec<(bool, Box<dyn FnOnce(&mut Gen) -> R<()>>)> = match mode {
-                PredMode::Mixed => vec![(true, Box::new(|g: &mut Gen| g.pred_whole(p)))],
-                PredMode::Whole => vec![(false, Box::new(|g: &mut Gen| g.pred_whole(p)))],
-                PredMode::Prefix(prefix) => vec![(false, Box::new(move |g: &mut Gen| g.pred_prefix_planned(p, prefix)))],
-                PredMode::Unsupported => Vec::new(),
-            };
-            let (id, ok, mixed) = self.define(ctx, fbc, name, kind, bodies, &what, code_bytes)?;
-            if mode != PredMode::Unsupported && !ok {
-                return Err(format!("JIT could not honor planned {}: {mode:?}", what()));
-            }
-            return Ok((id, ok, mixed));
+        let body: Option<(bool, Box<dyn FnOnce(&mut Gen) -> R<()>>)> = match mode {
+            PredMode::Mixed => Some((true, Box::new(|g: &mut Gen| g.pred_whole(p)))),
+            PredMode::Whole => Some((false, Box::new(|g: &mut Gen| g.pred_whole(p)))),
+            PredMode::Prefix(prefix) => Some((false, Box::new(move |g: &mut Gen| g.pred_prefix_planned(p, prefix)))),
+            PredMode::Unsupported => None,
+        };
+        let (id, ok, mixed) = self.define(ctx, fbc, name, kind, body, &what, code_bytes)?;
+        if mode != PredMode::Unsupported && !ok {
+            return Err(format!("JIT could not honor planned {}: {mode:?}", what()));
         }
-        let mut bodies: Vec<(bool, Box<dyn FnOnce(&mut Gen) -> R<()>>)> = Vec::new();
-        let mix = self.regions.as_ref().and_then(|r| r.oracle).is_some_and(|o| o.mixes_pred(p));
-        if mix {
-            bodies.push((true, Box::new(|g: &mut Gen| g.pred_whole(p))));
-        }
-        let probe = self.probe(kind, &p.temps, |g| g.bool_expr(&p.body).map(|_| ()));
-        if let Err(Unsupported(why)) = &probe {
-            diag::emit(Topic::Cgen, format_args!("jit: predicate {} only partly native: {why}", p.name));
-        }
-        if probe.is_ok() {
-            bodies.push((false, Box::new(|g: &mut Gen| g.pred_whole(p))));
-        } else {
-            bodies.push((false, Box::new(|g: &mut Gen| g.pred_prefix_fn(p))));
-        }
-        self.define(ctx, fbc, name, kind, bodies, what, code_bytes)
-    }
-
-    /// Whether an action / Init with body `f` is generated in mixed mode
-    /// (used only when called through `RegionPlan` without a full `NativePlan`).
-    fn mixing_stmt(&self, f: Option<&ActionFn>, init: bool) -> bool {
-        match (self.regions.as_ref().and_then(|r| r.oracle), f) {
-            (Some(o), Some(f)) if init => o.mixes_action(f),
-            (Some(o), Some(f)) => o.mixes_next(f),
-            _ => false,
-        }
+        Ok((id, ok, mixed))
     }
 
     fn region_calls(&self) -> usize {
@@ -819,7 +753,7 @@ impl<'t> Cx<'t> {
     }
 
     /// Whether `f` translates (into a scratch function of `kind`).
-    pub(crate) fn probe(&mut self, kind: Kind, temps: &[Ty], f: impl FnOnce(&mut Gen) -> R<()>) -> R<()> {
+    fn probe(&mut self, kind: Kind, temps: &[Ty], f: impl FnOnce(&mut Gen) -> R<()>) -> R<()> {
         let mut func = cranelift_codegen::ir::Function::with_name_signature(UserFuncName::user(1, 0), kind.signature(self));
         let mut fbc = FunctionBuilderContext::new();
         let mut g = Gen::new(self, &mut func, &mut fbc, kind);
@@ -886,6 +820,44 @@ impl<'t> Cx<'t> {
         Ok(())
     }
 
+    /// Declare and emit a small wrapper/dispatcher function with shared entry/finalization boilerplate.
+    fn define_raw(
+        &mut self,
+        ctx: &mut Context,
+        fbc: &mut FunctionBuilderContext,
+        name: &str,
+        sig: Signature,
+        code_bytes: &mut usize,
+        body: impl FnOnce(&mut JITModule, &mut FunctionBuilder, &[Value]),
+    ) -> Result<FuncId, String> {
+        let id = self.module.declare_function(name, Linkage::Local, &sig).map_err(|e| e.to_string())?;
+        ctx.func.signature = sig;
+        ctx.func.name = UserFuncName::user(0, id.as_u32());
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, fbc);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            let params = b.block_params(entry).to_vec();
+            body(&mut self.module, &mut b, &params);
+            b.seal_all_blocks();
+            b.finalize();
+        }
+        self.compile(ctx, id, code_bytes)?;
+        Ok(id)
+    }
+
+    /// Shared stack-frame sizing and packed bit-word offsets for `tlx_next` / `tlx_next_all`.
+    fn action_stack_layout(&self, words: usize, native: &[bool]) -> Option<(u32, Vec<i32>)> {
+        if !native.iter().any(|&ok| ok) {
+            return None;
+        }
+        let bytes = words.max(1).checked_mul(8).filter(|&b| b <= crate::MAX_NATIVE_STACK_BYTES).and_then(|b| u32::try_from(b).ok())?;
+        let bw_offs: Option<Vec<i32>> =
+            self.ty.layout.bit_words().iter().map(|&(w, _)| w.checked_mul(8).and_then(|b| i32::try_from(b).ok())).collect();
+        Some((bytes, bw_offs?))
+    }
+
     /// `name(args) { return target(args); }`
     fn trampoline(
         &mut self,
@@ -896,24 +868,12 @@ impl<'t> Cx<'t> {
         target: FuncId,
         code_bytes: &mut usize,
     ) -> Result<FuncId, String> {
-        let id = self.module.declare_function(name, Linkage::Local, &sig).map_err(|e| e.to_string())?;
-        ctx.func.signature = sig;
-        ctx.func.name = UserFuncName::user(0, id.as_u32());
-        {
-            let mut b = FunctionBuilder::new(&mut ctx.func, fbc);
-            let entry = b.create_block();
-            b.append_block_params_for_function_params(entry);
-            b.switch_to_block(entry);
-            let args = b.block_params(entry).to_vec();
-            let callee = self.module.declare_func_in_func(target, b.func);
-            let call = b.ins().call(callee, &args);
+        self.define_raw(ctx, fbc, name, sig, code_bytes, |module, b, params| {
+            let callee = module.declare_func_in_func(target, b.func);
+            let call = b.ins().call(callee, params);
             let r = b.inst_results(call)[0];
             b.ins().return_(&[r]);
-            b.seal_all_blocks();
-            b.finalize();
-        }
-        self.compile(ctx, id, code_bytes)?;
-        Ok(id)
+        })
     }
 
     /// `tlx_next(h, cx, s0, sel)`: allocates the next-state buffer `s1` once
@@ -932,66 +892,28 @@ impl<'t> Cx<'t> {
         words: usize,
         code_bytes: &mut usize,
     ) -> Result<FuncId, String> {
-        let state_bytes = words.max(1).checked_mul(8).filter(|&b| b <= crate::MAX_NATIVE_STACK_BYTES).and_then(|b| u32::try_from(b).ok());
-        let bit_word_offs: Option<Vec<i32>> =
-            self.ty.layout.bit_words().iter().map(|&(w, _)| w.checked_mul(8).and_then(|b| i32::try_from(b).ok())).collect();
-        let id = self.module.declare_function(name, Linkage::Local, &sig).map_err(|e| e.to_string())?;
-        ctx.func.signature = sig;
-        ctx.func.name = UserFuncName::user(0, id.as_u32());
-        {
-            let mut b = FunctionBuilder::new(&mut ctx.func, fbc);
-            let entry = b.create_block();
-            b.append_block_params_for_function_params(entry);
-            b.switch_to_block(entry);
-            let any_native = native.iter().any(|&ok| ok);
-            match (any_native, state_bytes, bit_word_offs) {
-                (true, Some(bytes), Some(bw_offs)) => {
-                    let params = b.block_params(entry).to_vec();
-                    let sel = params[3];
-                    let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
-                    let s1 = b.ins().stack_addr(I64, ss, 0);
-                    if !bw_offs.is_empty() {
-                        let z = b.ins().iconst(I64, 0);
-                        for off in bw_offs {
-                            b.ins().store(cranelift_codegen::ir::MemFlags::trusted(), z, s1, off);
-                        }
-                    }
-                    let args = [params[0], params[1], params[2], s1, sel];
-                    let default = b.create_block();
-                    let mut sw = Switch::new();
-                    let mut cases = Vec::new();
-                    for (i, t) in targets.iter().enumerate() {
-                        if native[i] {
-                            let blk = b.create_block();
-                            sw.set_entry(i as u128, blk);
-                            cases.push((blk, *t));
-                        }
-                    }
-                    sw.emit(&mut b, sel, default);
-                    for (blk, t) in cases {
-                        b.switch_to_block(blk);
-                        let callee = self.module.declare_func_in_func(t, b.func);
-                        let call = b.ins().call(callee, &args);
-                        let r = b.inst_results(call)[0];
-                        let is_emitted = b.ins().icmp_imm(IntCC::Equal, r, gen::OK_EMITTED);
-                        let zero = b.ins().iconst(I32, gen::OK);
-                        let out = b.ins().select(is_emitted, zero, r);
-                        b.ins().return_(&[out]);
-                    }
-                    b.switch_to_block(default);
-                    let u = b.ins().iconst(I32, UNSUPPORTED as i64);
-                    b.ins().return_(&[u]);
-                }
-                _ => {
-                    let u = b.ins().iconst(I32, UNSUPPORTED as i64);
-                    b.ins().return_(&[u]);
-                }
+        let layout = self.action_stack_layout(words, native);
+        self.define_raw(ctx, fbc, name, sig, code_bytes, |module, b, params| match layout {
+            Some((bytes, bw_offs)) => {
+                let sel = params[3];
+                let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
+                let s1 = b.ins().stack_addr(I64, ss, 0);
+                zero_bit_words(b, s1, &bw_offs);
+                let args = [params[0], params[1], params[2], s1, sel];
+                emit_native_switch(module, b, sel, targets, native, |module, b, t| {
+                    let callee = module.declare_func_in_func(t, b.func);
+                    let call = b.ins().call(callee, &args);
+                    let r = b.inst_results(call)[0];
+                    let is_emitted = b.ins().icmp_imm(IntCC::Equal, r, gen::OK_EMITTED);
+                    let zero = b.ins().iconst(I32, gen::OK);
+                    b.ins().select(is_emitted, zero, r)
+                });
             }
-            b.seal_all_blocks();
-            b.finalize();
-        }
-        self.compile(ctx, id, code_bytes)?;
-        Ok(id)
+            None => {
+                let u = b.ins().iconst(I32, UNSUPPORTED as i64);
+                b.ins().return_(&[u]);
+            }
+        })
     }
 
     /// `tlx_next_all(h, cx, s0, prio_count, failed_action_out)`: runs all
@@ -1010,107 +932,73 @@ impl<'t> Cx<'t> {
         words: usize,
         code_bytes: &mut usize,
     ) -> Result<FuncId, String> {
-        let state_bytes = words.max(1).checked_mul(8).filter(|&b| b <= crate::MAX_NATIVE_STACK_BYTES).and_then(|b| u32::try_from(b).ok());
-        let bit_word_offs: Option<Vec<i32>> =
-            self.ty.layout.bit_words().iter().map(|&(w, _)| w.checked_mul(8).and_then(|b| i32::try_from(b).ok())).collect();
-        let id = self.module.declare_function(name, Linkage::Local, &sig).map_err(|e| e.to_string())?;
-        ctx.func.signature = sig;
-        ctx.func.name = UserFuncName::user(0, id.as_u32());
-        {
-            let mut b = FunctionBuilder::new(&mut ctx.func, fbc);
-            let entry = b.create_block();
-            b.append_block_params_for_function_params(entry);
-            b.switch_to_block(entry);
+        let layout = self.action_stack_layout(words, native);
+        self.define_raw(ctx, fbc, name, sig, code_bytes, |module, b, params| {
             if targets.is_empty() {
                 let ok = b.ins().iconst(I32, gen::OK);
                 b.ins().return_(&[ok]);
-            } else if let (true, Some(bytes), Some(bw_offs)) = (native.iter().any(|&ok| ok), state_bytes, bit_word_offs) {
-                let params = b.block_params(entry).to_vec();
-                let (h, hcx, s0, prio, failed_out) = (params[0], params[1], params[2], params[3], params[4]);
-                let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
-                let s1 = b.ins().stack_addr(I64, ss, 0);
-                let ok_blk = b.create_block();
-                let stop_blk = b.create_block();
-                let failed_blk = b.create_block();
-                b.append_block_param(failed_blk, I32);
-                b.append_block_param(failed_blk, I32);
-
-                let mut terminated = false;
-                for (i, &t) in targets.iter().enumerate() {
-                    let idx_v = b.ins().iconst(I32, i as i64);
-                    if !native[i] {
-                        let unsup = b.ins().iconst(I32, UNSUPPORTED as i64);
-                        b.ins().jump(failed_blk, &[idx_v.into(), unsup.into()]);
-                        terminated = true;
-                        break;
-                    }
-                    if !bw_offs.is_empty() {
-                        let z = b.ins().iconst(I64, 0);
-                        for &off in &bw_offs {
-                            b.ins().store(MemFlags::trusted(), z, s1, off);
-                        }
-                    }
-                    let callee = self.module.declare_func_in_func(t, b.func);
-                    let call = b.ins().call(callee, &[h, hcx, s0, s1, idx_v]);
-                    let r = b.inst_results(call)[0];
-                    let is_neg = b.ins().icmp_imm(IntCC::SignedLessThan, r, 0);
-                    let chk_stop = b.create_block();
-                    b.ins().brif(is_neg, failed_blk, &[idx_v.into(), r.into()], chk_stop, &[]);
-                    b.switch_to_block(chk_stop);
-                    let is_stop = b.ins().icmp_imm(IntCC::Equal, r, gen::STOP);
-                    let chk_prio = b.create_block();
-                    b.ins().brif(is_stop, stop_blk, &[], chk_prio, &[]);
-                    b.switch_to_block(chk_prio);
-                    let in_prio = b.ins().icmp(IntCC::UnsignedLessThan, idx_v, prio);
-                    let emitted = b.ins().icmp_imm(IntCC::Equal, r, gen::OK_EMITTED);
-                    let done_prio = b.ins().band(in_prio, emitted);
-                    let next_blk = b.create_block();
-                    b.ins().brif(done_prio, ok_blk, &[], next_blk, &[]);
-                    b.switch_to_block(next_blk);
-                }
-                if !terminated {
-                    b.ins().jump(ok_blk, &[]);
-                }
-
-                b.switch_to_block(ok_blk);
-                let ok = b.ins().iconst(I32, gen::OK);
-                b.ins().return_(&[ok]);
-
-                b.switch_to_block(stop_blk);
-                let stop = b.ins().iconst(I32, gen::STOP);
-                b.ins().return_(&[stop]);
-
-                b.switch_to_block(failed_blk);
-                let idx_p = b.block_params(failed_blk)[0];
-                let rc_p = b.block_params(failed_blk)[1];
-                let has_out = b.ins().icmp_imm(IntCC::NotEqual, failed_out, 0);
-                let store_blk = b.create_block();
-                let ret_blk = b.create_block();
-                b.ins().brif(has_out, store_blk, &[], ret_blk, &[]);
-                b.switch_to_block(store_blk);
-                b.ins().store(MemFlags::trusted(), idx_p, failed_out, 0);
-                b.ins().jump(ret_blk, &[]);
-                b.switch_to_block(ret_blk);
-                b.ins().return_(&[rc_p]);
-            } else {
-                let failed_out = b.block_params(entry)[4];
-                let has_out = b.ins().icmp_imm(IntCC::NotEqual, failed_out, 0);
-                let store_blk = b.create_block();
-                let ret_blk = b.create_block();
-                b.ins().brif(has_out, store_blk, &[], ret_blk, &[]);
-                b.switch_to_block(store_blk);
-                let zero = b.ins().iconst(I32, 0);
-                b.ins().store(MemFlags::trusted(), zero, failed_out, 0);
-                b.ins().jump(ret_blk, &[]);
-                b.switch_to_block(ret_blk);
-                let unsup = b.ins().iconst(I32, UNSUPPORTED as i64);
-                b.ins().return_(&[unsup]);
+                return;
             }
-            b.seal_all_blocks();
-            b.finalize();
-        }
-        self.compile(ctx, id, code_bytes)?;
-        Ok(id)
+            let Some((bytes, bw_offs)) = layout else {
+                let zero = b.ins().iconst(I32, 0);
+                let unsup = b.ins().iconst(I32, UNSUPPORTED as i64);
+                emit_store_if_nonnull_and_ret(b, params[4], zero, unsup);
+                return;
+            };
+            let (h, hcx, s0, prio, failed_out) = (params[0], params[1], params[2], params[3], params[4]);
+            let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
+            let s1 = b.ins().stack_addr(I64, ss, 0);
+            let ok_blk = b.create_block();
+            let stop_blk = b.create_block();
+            let failed_blk = b.create_block();
+            b.append_block_param(failed_blk, I32);
+            b.append_block_param(failed_blk, I32);
+
+            let mut terminated = false;
+            for (i, &t) in targets.iter().enumerate() {
+                let idx_v = b.ins().iconst(I32, i as i64);
+                if !native[i] {
+                    let unsup = b.ins().iconst(I32, UNSUPPORTED as i64);
+                    b.ins().jump(failed_blk, &[idx_v.into(), unsup.into()]);
+                    terminated = true;
+                    break;
+                }
+                zero_bit_words(b, s1, &bw_offs);
+                let callee = module.declare_func_in_func(t, b.func);
+                let call = b.ins().call(callee, &[h, hcx, s0, s1, idx_v]);
+                let r = b.inst_results(call)[0];
+                let is_neg = b.ins().icmp_imm(IntCC::SignedLessThan, r, 0);
+                let chk_stop = b.create_block();
+                b.ins().brif(is_neg, failed_blk, &[idx_v.into(), r.into()], chk_stop, &[]);
+                b.switch_to_block(chk_stop);
+                let is_stop = b.ins().icmp_imm(IntCC::Equal, r, gen::STOP);
+                let chk_prio = b.create_block();
+                b.ins().brif(is_stop, stop_blk, &[], chk_prio, &[]);
+                b.switch_to_block(chk_prio);
+                let in_prio = b.ins().icmp(IntCC::UnsignedLessThan, idx_v, prio);
+                let emitted = b.ins().icmp_imm(IntCC::Equal, r, gen::OK_EMITTED);
+                let done_prio = b.ins().band(in_prio, emitted);
+                let next_blk = b.create_block();
+                b.ins().brif(done_prio, ok_blk, &[], next_blk, &[]);
+                b.switch_to_block(next_blk);
+            }
+            if !terminated {
+                b.ins().jump(ok_blk, &[]);
+            }
+
+            b.switch_to_block(ok_blk);
+            let ok = b.ins().iconst(I32, gen::OK);
+            b.ins().return_(&[ok]);
+
+            b.switch_to_block(stop_blk);
+            let stop = b.ins().iconst(I32, gen::STOP);
+            b.ins().return_(&[stop]);
+
+            b.switch_to_block(failed_blk);
+            let idx_p = b.block_params(failed_blk)[0];
+            let rc_p = b.block_params(failed_blk)[1];
+            emit_store_if_nonnull_and_ret(b, failed_out, idx_p, rc_p);
+        })
     }
 
     /// `tlx_inv_all(h, cx, s0, start, count, status_out)`: checks invariants
@@ -1128,15 +1016,7 @@ impl<'t> Cx<'t> {
         user_native: &[bool],
         code_bytes: &mut usize,
     ) -> Result<FuncId, String> {
-        let id = self.module.declare_function(name, Linkage::Local, &sig).map_err(|e| e.to_string())?;
-        ctx.func.signature = sig;
-        ctx.func.name = UserFuncName::user(0, id.as_u32());
-        {
-            let mut b = FunctionBuilder::new(&mut ctx.func, fbc);
-            let entry = b.create_block();
-            b.append_block_params_for_function_params(entry);
-            b.switch_to_block(entry);
-            let params = b.block_params(entry).to_vec();
+        self.define_raw(ctx, fbc, name, sig, code_bytes, |module, b, params| {
             let (h, hcx, s0, start, count, status_out) = (params[0], params[1], params[2], params[3], params[4], params[5]);
 
             let all_hold_blk = b.create_block();
@@ -1166,7 +1046,7 @@ impl<'t> Cx<'t> {
                         terminated = true;
                         break;
                     }
-                    let callee = self.module.declare_func_in_func(t, b.func);
+                    let callee = module.declare_func_in_func(t, b.func);
                     let call = b.ins().call(callee, &[h, hcx, s0]);
                     let r = b.inst_results(call)[0];
                     let not_hold = b.ins().icmp_imm(IntCC::NotEqual, r, 1);
@@ -1204,7 +1084,7 @@ impl<'t> Cx<'t> {
 
             b.switch_to_block(call_blk);
             let idx_v = b.ins().iadd(start, k);
-            let inv_fn = self.module.declare_func_in_func(tlx_inv, b.func);
+            let inv_fn = module.declare_func_in_func(tlx_inv, b.func);
             let call = b.ins().call(inv_fn, &[h, hcx, s0, idx_v]);
             let r = b.inst_results(call)[0];
             let not_hold = b.ins().icmp_imm(IntCC::NotEqual, r, 1);
@@ -1222,21 +1102,8 @@ impl<'t> Cx<'t> {
             b.switch_to_block(stopped_blk);
             let idx_p = b.block_params(stopped_blk)[0];
             let st_p = b.block_params(stopped_blk)[1];
-            let has_out = b.ins().icmp_imm(IntCC::NotEqual, status_out, 0);
-            let store_blk = b.create_block();
-            let ret_blk = b.create_block();
-            b.ins().brif(has_out, store_blk, &[], ret_blk, &[]);
-            b.switch_to_block(store_blk);
-            b.ins().store(MemFlags::trusted(), st_p, status_out, 0);
-            b.ins().jump(ret_blk, &[]);
-            b.switch_to_block(ret_blk);
-            b.ins().return_(&[idx_p]);
-
-            b.seal_all_blocks();
-            b.finalize();
-        }
-        self.compile(ctx, id, code_bytes)?;
-        Ok(id)
+            emit_store_if_nonnull_and_ret(b, status_out, st_p, idx_p);
+        })
     }
 
     /// `switch (sel) { case i: return f_i(args...); default: return UNSUPPORTED; }`
@@ -1254,44 +1121,66 @@ impl<'t> Cx<'t> {
         pass: &[usize],
         code_bytes: &mut usize,
     ) -> Result<FuncId, String> {
-        let id = self.module.declare_function(name, Linkage::Local, &sig).map_err(|e| e.to_string())?;
-        ctx.func.signature = sig;
-        ctx.func.name = UserFuncName::user(0, id.as_u32());
-        {
-            let mut b = FunctionBuilder::new(&mut ctx.func, fbc);
-            let entry = b.create_block();
-            b.append_block_params_for_function_params(entry);
-            b.switch_to_block(entry);
-            let params = b.block_params(entry).to_vec();
+        self.define_raw(ctx, fbc, name, sig, code_bytes, |module, b, params| {
             let sel = *params.last().unwrap();
             let args: Vec<_> = pass.iter().map(|i| params[*i]).collect();
-            let default = b.create_block();
-            let mut sw = Switch::new();
-            let mut cases = Vec::new();
-            for (i, t) in targets.iter().enumerate() {
-                if native[i] {
-                    let blk = b.create_block();
-                    sw.set_entry(i as u128, blk);
-                    cases.push((blk, *t));
-                }
-            }
-            sw.emit(&mut b, sel, default);
-            for (blk, t) in cases {
-                b.switch_to_block(blk);
-                let callee = self.module.declare_func_in_func(t, b.func);
+            emit_native_switch(module, b, sel, targets, native, |module, b, t| {
+                let callee = module.declare_func_in_func(t, b.func);
                 let call = b.ins().call(callee, &args);
-                let r = b.inst_results(call)[0];
-                b.ins().return_(&[r]);
-            }
-            b.switch_to_block(default);
-            let u = b.ins().iconst(I32, UNSUPPORTED as i64);
-            b.ins().return_(&[u]);
-            b.seal_all_blocks();
-            b.finalize();
-        }
-        self.compile(ctx, id, code_bytes)?;
-        Ok(id)
+                b.inst_results(call)[0]
+            });
+        })
     }
+}
+
+fn emit_native_switch(
+    module: &mut JITModule,
+    b: &mut FunctionBuilder,
+    sel: Value,
+    targets: &[FuncId],
+    native: &[bool],
+    mut call_target: impl FnMut(&mut JITModule, &mut FunctionBuilder, FuncId) -> Value,
+) {
+    let default = b.create_block();
+    let mut sw = Switch::new();
+    let mut cases = Vec::new();
+    for (i, &t) in targets.iter().enumerate() {
+        if native[i] {
+            let blk = b.create_block();
+            sw.set_entry(i as u128, blk);
+            cases.push((blk, t));
+        }
+    }
+    sw.emit(b, sel, default);
+    for (blk, t) in cases {
+        b.switch_to_block(blk);
+        let out = call_target(module, b, t);
+        b.ins().return_(&[out]);
+    }
+    b.switch_to_block(default);
+    let u = b.ins().iconst(I32, UNSUPPORTED as i64);
+    b.ins().return_(&[u]);
+}
+
+fn zero_bit_words(b: &mut FunctionBuilder, s1: Value, bw_offs: &[i32]) {
+    if !bw_offs.is_empty() {
+        let z = b.ins().iconst(I64, 0);
+        for &off in bw_offs {
+            b.ins().store(MemFlags::trusted(), z, s1, off);
+        }
+    }
+}
+
+fn emit_store_if_nonnull_and_ret(b: &mut FunctionBuilder, out_ptr: Value, val: Value, ret: Value) {
+    let has_out = b.ins().icmp_imm(IntCC::NotEqual, out_ptr, 0);
+    let store_blk = b.create_block();
+    let ret_blk = b.create_block();
+    b.ins().brif(has_out, store_blk, &[], ret_blk, &[]);
+    b.switch_to_block(store_blk);
+    b.ins().store(MemFlags::trusted(), val, out_ptr, 0);
+    b.ins().jump(ret_blk, &[]);
+    b.switch_to_block(ret_blk);
+    b.ins().return_(&[ret]);
 }
 
 /// Define a fingerprint function: `tlx_fp_words(s, n)` (tlx_abi.h) unrolled.

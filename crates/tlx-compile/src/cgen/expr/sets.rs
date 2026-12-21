@@ -4,11 +4,10 @@
 
 use tlx_layout::Shape;
 
-use super::super::{no, CGen, R};
-use crate::ir::encoding::{
-    union_loc_desc, RecodeTable, UnionArms, UNION_DESC_BIT_SHIFT, UNION_DESC_FIELD_MASK, UNION_DESC_MISSING, UNION_DESC_WORD_SHIFT,
-};
+use super::super::{no, CGen, Unsupported, R};
+use crate::ir::encoding::{RecodeTable, UnionArms, UNION_DESC_BIT_SHIFT, UNION_DESC_FIELD_MASK, UNION_DESC_MISSING, UNION_DESC_WORD_SHIFT};
 use crate::ir::*;
+use crate::native_plan::{union_field_descs, union_field_int_descs, UnionFieldDescs};
 
 fn c_union_scalar_extract(u: &str, d: &str) -> String {
     format!(
@@ -191,59 +190,41 @@ impl CGen<'_> {
     }
 
     fn cgen_union_field(&mut self, base: &Expr, locs: &[Option<FieldLoc>]) -> R<String> {
-        if locs.iter().all(|o| !matches!(o, Some(FieldLoc::Bits(_)))) {
-            let items: Vec<String> = locs
-                .iter()
-                .map(|o| match o {
-                    Some(FieldLoc::Words(x)) => i32::try_from(*x)
-                        .map(|n| n.to_string())
-                        .map_err(|_| super::super::Unsupported("union field offset exceeds i32".into())),
-                    _ => Ok("-1".to_string()),
-                })
-                .collect::<R<_>>()?;
-            let tbl = self.static_array("uo", "int32_t", &items, "");
-            let b = self.expr(base)?;
-            Ok(format!(
-                "({{ const uint64_t *u_ = {b}; int32_t o_ = u_[0] < {} ? {tbl}[u_[0]] : -1; if (o_ < 0) return TLX_ERR; u_ + 1 + o_; }})",
-                items.len()
-            ))
-        } else {
-            let items: Vec<String> = locs
-                .iter()
-                .map(|o| {
-                    union_loc_desc(*o)
-                        .map(|d| format!("{d}LL"))
-                        .ok_or_else(|| super::super::Unsupported("union field descriptor overflow".into()))
-                })
-                .collect::<R<_>>()?;
-            let tbl = self.static_array("uo", "int64_t", &items, "-1");
-            let b = self.expr(base)?;
-            let buf = self.buf(1)?;
-            let extract = c_union_scalar_extract("u_", "d_");
-            Ok(format!(
-                "({{ const uint64_t *u_ = {b}; int64_t d_ = u_[0] < {} ? {tbl}[u_[0]] : {UNION_DESC_MISSING}; if (d_ < 0) return TLX_ERR; {buf}[0] = {extract}; (const uint64_t *){buf}; }})",
-                items.len()
-            ))
+        match union_field_descs(locs).map_err(|m| Unsupported(m.into()))? {
+            UnionFieldDescs::Words(offsets) => {
+                let items: Vec<String> = offsets.iter().map(i32::to_string).collect();
+                let tbl = self.static_array("uo", "int32_t", &items, "");
+                let b = self.expr(base)?;
+                Ok(format!(
+                    "({{ const uint64_t *u_ = {b}; int32_t o_ = u_[0] < {} ? {tbl}[u_[0]] : -1; if (o_ < 0) return TLX_ERR; u_ + 1 + o_; }})",
+                    items.len()
+                ))
+            }
+            UnionFieldDescs::Packed(descs) => {
+                let items: Vec<String> = descs.iter().map(|d| format!("{d}LL")).collect();
+                let tbl = self.static_array("uo", "int64_t", &items, "-1");
+                let b = self.expr(base)?;
+                let buf = self.buf(1)?;
+                let extract = c_union_scalar_extract("u_", "d_");
+                Ok(format!(
+                    "({{ const uint64_t *u_ = {b}; int64_t d_ = u_[0] < {} ? {tbl}[u_[0]] : {UNION_DESC_MISSING}; if (d_ < 0) return TLX_ERR; {buf}[0] = {extract}; (const uint64_t *){buf}; }})",
+                    items.len()
+                ))
+            }
         }
     }
 
     fn cgen_union_field_int(&mut self, base: &Expr, entries: &[Option<(FieldLoc, i64)>]) -> R<String> {
-        let descs: Vec<String> = entries
-            .iter()
-            .map(|o| {
-                union_loc_desc(o.map(|x| x.0))
-                    .map(|d| format!("{d}LL"))
-                    .ok_or_else(|| super::super::Unsupported("union field descriptor overflow".into()))
-            })
-            .collect::<R<_>>()?;
-        let los: Vec<String> = entries.iter().map(|o| o.map_or("0".to_string(), |x| format!("{}LL", x.1))).collect();
-        let to = self.static_array("ufo", "int64_t", &descs, "-1");
-        let tl = self.static_array("ufl", "int64_t", &los, "0");
+        let (descs, los) = union_field_int_descs(entries).map_err(|m| Unsupported(m.into()))?;
+        let desc_items: Vec<String> = descs.iter().map(|d| format!("{d}LL")).collect();
+        let lo_items: Vec<String> = los.iter().map(|l| format!("{l}LL")).collect();
+        let to = self.static_array("ufo", "int64_t", &desc_items, "-1");
+        let tl = self.static_array("ufl", "int64_t", &lo_items, "0");
         let b = self.expr(base)?;
         let extract = c_union_scalar_extract("u_", "d_");
         Ok(format!(
             "({{ const uint64_t *u_ = {b}; int64_t d_ = u_[0] < {} ? {to}[u_[0]] : {UNION_DESC_MISSING}; if (d_ < 0) return TLX_ERR; uint64_t v_ = {extract}; (int64_t)v_ + {tl}[u_[0]]; }})",
-            descs.len()
+            desc_items.len()
         ))
     }
 }

@@ -20,6 +20,12 @@ use crate::paranoid::mismatch;
 
 const DYN_ORBIT_CACHE_SLOTS: usize = 1024;
 
+enum PermVarPost {
+    Done,
+    Identity,
+    Applied,
+}
+
 thread_local! {
     /// Scratch buffers of `sym_view_fp`: the best permuted encoding so far,
     /// the candidate permutation's encoding, and the winning factorized image.
@@ -213,10 +219,13 @@ impl EncModel {
     }
 
     /// Canonical fingerprint of a projected variable-tuple `VIEW` after
-    /// applying factorized image `img`, writing `Ref` semantic digests directly
-    /// (`apply_orbit_unchecked`) without freezing permuted images into `Store`.
-    /// Returns `None` if a rare `Ref`+`Dyn` fallback hit store pressure.
-    fn projected_view_permuted_factor_fp(&self, fsym: &FactorSymmetry, p: &ProjectedView, img: &[u16], words: &[u64]) -> Option<u64> {
+    /// applying a per-variable permutation into `out`.
+    fn projected_view_permuted_fp(
+        &self,
+        p: &ProjectedView,
+        words: &[u64],
+        mut permute_var: impl FnMut(usize, &tlx_layout::layout_tree::LayoutNode, &[u64], &mut [u64]) -> Result<PermVarPost, ModelError>,
+    ) -> Result<Option<u64>, ModelError> {
         with_view_out_buf(|out| {
             out.resize(p.words, 0);
             let mut off = 0usize;
@@ -231,45 +240,61 @@ impl EncModel {
                         &bit_tmp[..]
                     }
                 };
-                let plan = &fsym.plans[var];
-                if plan.is_identity() {
-                    out[off..off + w].copy_from_slice(src);
-                    self.digest_var_refs(var, &mut out[off..off + w]);
-                    if node.has_dynamic_witness() {
-                        node.canonicalize_words(&mut out[off..off + w]);
-                    }
-                } else if node.has_ref() && !node.has_dyn() {
-                    // `apply_orbit_unchecked` writes `Ref` digests directly (zero Store::freeze)
-                    // and zeroes trailing dynamic witness / key_variants words; without `Dyn`
-                    // slots this matches `projected_view_fp` bit-for-bit.
-                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                    unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, src, &mut out[off..off + w]) };
-                    if node.has_dynamic_witness() {
-                        node.canonicalize_orbit_words(&mut out[off..off + w]);
-                    }
-                } else {
-                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                    unsafe { plan.apply_unchecked(&fsym.fg, img, src, &mut out[off..off + w]) };
-                    if node.has_ref() {
-                        if tlx_layout::store::take_full_hit() {
-                            return None;
+                let dst = &mut out[off..off + w];
+                match permute_var(var, node, src, dst)? {
+                    PermVarPost::Done => {}
+                    PermVarPost::Identity => {
+                        dst.copy_from_slice(src);
+                        self.digest_var_refs(var, dst);
+                        if node.has_dynamic_witness() {
+                            node.canonicalize_words(dst);
                         }
-                        self.digest_var_refs(var, &mut out[off..off + w]);
                     }
-                    if node.has_dynamic_witness() {
-                        node.canonicalize_words(&mut out[off..off + w]);
+                    PermVarPost::Applied => {
+                        if node.has_ref() {
+                            if tlx_layout::store::take_full_hit() {
+                                return Ok(None);
+                            }
+                            self.digest_var_refs(var, dst);
+                        }
+                        if node.has_dynamic_witness() {
+                            node.canonicalize_words(dst);
+                        }
                     }
                 }
                 off += w;
             }
-            Some(fp_words(out))
+            Ok(Some(fp_words(out)))
         })
     }
 
     /// Canonical fingerprint of a projected variable-tuple `VIEW` after
+    /// applying factorized image `img`, writing `Ref` semantic digests directly
+    /// (`apply_orbit_unchecked`) without freezing permuted images into `Store`.
+    fn projected_view_permuted_factor_fp(&self, fsym: &FactorSymmetry, p: &ProjectedView, img: &[u16], words: &[u64]) -> Option<u64> {
+        self.projected_view_permuted_fp(p, words, |var, node, src, dst| {
+            let plan = &fsym.plans[var];
+            if plan.is_identity() {
+                return Ok(PermVarPost::Identity);
+            }
+            if node.has_ref() && !node.has_dyn() {
+                // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                unsafe { plan.apply_orbit_unchecked(&fsym.fg, img, src, dst) };
+                if node.has_dynamic_witness() {
+                    node.canonicalize_orbit_words(dst);
+                }
+                return Ok(PermVarPost::Done);
+            }
+            // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+            unsafe { plan.apply_unchecked(&fsym.fg, img, src, dst) };
+            Ok(PermVarPost::Applied)
+        })
+        .expect("factorized projected view permutation is infallible")
+    }
+
+    /// Canonical fingerprint of a projected variable-tuple `VIEW` after
     /// applying explicit symmetry element `bp`, digesting permuted `Ref` slots
-    /// without freezing them into the value store. Returns `Ok(None)` if a
-    /// nested `Ref` permutation hit store pressure.
+    /// without freezing them into the value store.
     fn projected_view_permuted_explicit_fp(
         &self,
         plans: &SymmetryPlans,
@@ -279,59 +304,51 @@ impl EncModel {
     ) -> Result<Option<u64>, ModelError> {
         let perm_map = &self.base.symmetry_maps()[bp];
         let perm_plans = &plans.group[bp];
-        with_view_out_buf(|out| {
-            out.resize(p.words, 0);
-            let mut off = 0usize;
-            for &var in &p.vars {
-                let node = self.layout.node(var);
-                let w = node.words();
-                let bit_tmp;
-                let src = match self.layout.var_loc(var) {
-                    tlx_layout::pack::FieldLoc::Words(o) => &words[o..o + w],
-                    tlx_layout::pack::FieldLoc::Bits(pos) => {
-                        bit_tmp = [pos.extract(words)];
-                        &bit_tmp[..]
-                    }
-                };
-                let plan = &perm_plans[var];
-                if matches!(self.layout.vars[var], Shape::Ref(_)) && !plan.is_identity() {
-                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                    let val = unsafe { node.decode_unchecked(src) };
-                    let permuted = self
-                        .permute_var_value(var, &val, &|s| perm_map.get(&s).cloned())
-                        .map_err(|e| ModelError::new(format!("permute Ref variable: {e:?}")))?;
-                    let vref = permuted.as_ref().unwrap_or(&val);
-                    out[off] =
-                        tlx_layout::store::digest_of_value(vref).map_err(|e| ModelError::new(format!("value store digest: {e:?}")))?;
-                } else if plan.is_identity() {
-                    out[off..off + w].copy_from_slice(src);
-                    self.digest_var_refs(var, &mut out[off..off + w]);
-                    if node.has_dynamic_witness() {
-                        node.canonicalize_words(&mut out[off..off + w]);
-                    }
-                } else if node.has_ref() && !node.has_dyn() {
-                    // Digest nested `Shape::Ref` leaves directly without interning
-                    // permuted images into the value store.
-                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                    unsafe { plan.apply_ref_digested_unchecked(src, &mut out[off..off + w]) };
-                    if node.has_dynamic_witness() {
-                        node.canonicalize_words(&mut out[off..off + w]);
-                    }
-                } else {
-                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                    unsafe { plan.apply_unchecked(src, &mut out[off..off + w]) };
-                    if node.has_ref() && tlx_layout::store::take_full_hit() {
-                        return Ok(None);
-                    }
-                    self.digest_var_refs(var, &mut out[off..off + w]);
-                    if node.has_dynamic_witness() {
-                        node.canonicalize_words(&mut out[off..off + w]);
-                    }
-                }
-                off += w;
+        self.projected_view_permuted_fp(p, words, |var, node, src, dst| {
+            let plan = &perm_plans[var];
+            if plan.is_identity() {
+                return Ok(PermVarPost::Identity);
             }
-            Ok(Some(fp_words(out)))
+            if matches!(self.layout.vars[var], Shape::Ref(_)) {
+                // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                let val = unsafe { node.decode_unchecked(src) };
+                let permuted = self
+                    .permute_var_value(var, &val, &|s| perm_map.get(&s).cloned())
+                    .map_err(|e| ModelError::new(format!("permute Ref variable: {e:?}")))?;
+                dst[0] = tlx_layout::store::digest_of_value(permuted.as_ref().unwrap_or(&val))
+                    .map_err(|e| ModelError::new(format!("value store digest: {e:?}")))?;
+                return Ok(PermVarPost::Done);
+            }
+            if node.has_ref() && !node.has_dyn() {
+                // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                unsafe { plan.apply_ref_digested_unchecked(src, dst) };
+                if node.has_dynamic_witness() {
+                    node.canonicalize_words(dst);
+                }
+                return Ok(PermVarPost::Done);
+            }
+            // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+            unsafe { plan.apply_unchecked(src, dst) };
+            Ok(PermVarPost::Applied)
         })
+    }
+
+    /// Shared store-pressure and paranoid-generator preamble for `sym_view_fp_*`.
+    /// Returns `true` when the caller should delegate directly to `sym_view_fp_values`.
+    fn sym_view_needs_value_fallback(&self, has_store: bool, paranoid_check: impl FnOnce()) -> bool {
+        if has_store && self.store_pressure() {
+            return true;
+        }
+        if has_store {
+            tlx_layout::store::clear_full_hit();
+        }
+        if self.paranoid {
+            paranoid_check();
+            if has_store && tlx_layout::store::take_full_hit() {
+                return true;
+            }
+        }
+        false
     }
 
     fn sym_view_fp_factorized(
@@ -343,17 +360,8 @@ impl EncModel {
         level: u32,
     ) -> Result<u64, ModelError> {
         let has_store = self.value_store().is_some();
-        if has_store && self.store_pressure() {
+        if self.sym_view_needs_value_fallback(has_store, || self.check_factor_generators(fsym, words, None)) {
             return self.sym_view_fp_values(v, words, level);
-        }
-        if has_store {
-            tlx_layout::store::clear_full_hit();
-        }
-        if self.paranoid {
-            self.check_factor_generators(fsym, words, None);
-            if has_store && tlx_layout::store::take_full_hit() {
-                return self.sym_view_fp_values(v, words, level);
-            }
         }
         let mut store_full = false;
         let word_res = PERM_BUF.with(|b| {
@@ -444,17 +452,8 @@ impl EncModel {
         level: u32,
     ) -> Result<u64, ModelError> {
         let has_store = self.value_store().is_some();
-        if has_store && self.store_pressure() {
+        if self.sym_view_needs_value_fallback(has_store, || self.check_semi_factor_generators(semi, words, None)) {
             return self.sym_view_fp_values(v, words, level);
-        }
-        if has_store {
-            tlx_layout::store::clear_full_hit();
-        }
-        if self.paranoid {
-            self.check_semi_factor_generators(semi, words, None);
-            if has_store && tlx_layout::store::take_full_hit() {
-                return self.sym_view_fp_values(v, words, level);
-            }
         }
         let word_res = PERM_BUF.with(|b| {
             b.borrow_mut().with_mut(|(best_buf, _, _)| {
@@ -506,23 +505,8 @@ impl EncModel {
     fn sym_view_fp_explicit(&self, plans: &SymmetryPlans, order: &[usize], v: &View, words: &[u64], level: u32) -> Result<u64, ModelError> {
         let group = &plans.group;
         let has_store = self.value_store().is_some();
-        if has_store && self.store_pressure() {
-            // Completing the winning permutation interns a permuted copy of
-            // every `Ref` variable. When the live store is already close to
-            // the budget, that allocation cannot fit after reclamation and
-            // every retry rematerializes it; choose and evaluate the
-            // representative on decoded values and fingerprint only the VIEW
-            // result instead.
+        if self.sym_view_needs_value_fallback(has_store, || self.check_permutations(group, words, None)) {
             return self.sym_view_fp_values(v, words, level);
-        }
-        if has_store {
-            tlx_layout::store::clear_full_hit();
-        }
-        if self.paranoid {
-            self.check_permutations(group, words, None);
-            if has_store && tlx_layout::store::take_full_hit() {
-                return self.sym_view_fp_values(v, words, level);
-            }
         }
         let direct_projected = !self.paranoid && matches!(v, View::Projected(_));
         let mut store_full = false;
@@ -882,6 +866,24 @@ mod tests {
         Shape::Record(fields.into())
     }
 
+    fn enum_set(elem: Shape, max_card: usize) -> Shape {
+        Shape::Set { elem: Box::new(elem), max_card, witness: tlx_layout::SetWitness::Enumerated }
+    }
+
+    fn enum_fcn(dom: Vec<Value>, range: Shape) -> Shape {
+        Shape::Fcn { dom: dom.into(), range: Box::new(range), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) }
+    }
+
+    fn assert_matches_interp<S>(model: &EncModel, interp: &tlx_runtime::Report<S>, opts: &Options, ctx: &str) {
+        let got = tlx_runtime::explore(model, opts);
+        assert_eq!(got.outcome, Outcome::Ok, "{ctx}");
+        assert_eq!(
+            (got.stats.generated, got.stats.distinct, got.stats.depth),
+            (interp.stats.generated, interp.stats.distinct, interp.stats.depth),
+            "{ctx}"
+        );
+    }
+
     /// Positive: bijective tuple VIEW + SYMMETRY with empty-set fields (`learners |-> {}`)
     /// and `Union([Int, Atom(untyped_mv)])` gets `check_tlc_errors == false` statically.
     #[test]
@@ -904,20 +906,9 @@ Next ==
         let mut mvs = vec![Value::model_value("s1"), Value::model_value("s2"), Value::model_value("s3")];
         mvs.sort();
         let mv_atom = Shape::Atom(mvs.clone().into());
-        let empty_set = Shape::Set { elem: Box::new(Shape::Never), max_card: 0, witness: tlx_layout::SetWitness::Enumerated };
-        let cfg_rec = record_shape(vec![
-            (Sym::new("learners"), empty_set),
-            (Sym::new("voters"), Shape::Set { elem: Box::new(mv_atom.clone()), max_card: 3, witness: tlx_layout::SetWitness::Enumerated }),
-        ]);
-        let cfg_fcn =
-            Shape::Fcn { dom: mvs.clone().into(), range: Box::new(cfg_rec), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
-        let vf_fcn = Shape::Fcn {
-            dom: mvs.into(),
-            range: Box::new(Shape::Int { lo: 0, hi: 0 }.join(&mv_atom)),
-            witness: FcnWitness::Enumerated,
-            key_variants: Arc::from([]),
-        };
-        let layout = Arc::new(Layout::new(vec![cfg_fcn, vf_fcn]));
+        let cfg_rec =
+            record_shape(vec![(Sym::new("learners"), enum_set(Shape::Never, 0)), (Sym::new("voters"), enum_set(mv_atom.clone(), 3))]);
+        let layout = Arc::new(Layout::new(vec![enum_fcn(mvs.clone(), cfg_rec), enum_fcn(mvs, Shape::Int { lo: 0, hi: 0 }.join(&mv_atom))]));
         let opts = Options { workers: 1, check_deadlock: false, ..Default::default() };
         let interp = tlx_runtime::explore(&*base, &opts);
         for no_native in [true, false] {
@@ -926,12 +917,7 @@ Next ==
                 matches!(model.fp, Fingerprint::Symmetry { check_tlc_errors: false, .. }),
                 "expected check_tlc_errors == false for empty-set + untyped-MV union layout"
             );
-            let got = tlx_runtime::explore(&model, &opts);
-            assert_eq!(got.outcome, Outcome::Ok);
-            assert_eq!(
-                (got.stats.generated, got.stats.distinct, got.stats.depth),
-                (interp.stats.generated, interp.stats.distinct, interp.stats.depth)
-            );
+            assert_matches_interp(&model, &interp, &opts, "bijective_view_empty_set");
         }
     }
 
@@ -959,13 +945,9 @@ Next ==
         mvs.sort();
         // Force a non-statically-safe Union by including a Str in the Atom universe.
         let mixed_atom = atom_shape(vec![Value::str("none"), Value::model_value("s1"), Value::model_value("s2"), Value::model_value("s3")]);
-        let mixed_union = Shape::Int { lo: 0, hi: 0 }.join(&mixed_atom);
         let rec_shape = record_shape(vec![
-            (Sym::new("learners"), Shape::Set { elem: Box::new(Shape::Never), max_card: 0, witness: tlx_layout::SetWitness::Enumerated }),
-            (
-                Sym::new("votedFor"),
-                Shape::Fcn { dom: mvs.into(), range: Box::new(mixed_union), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) },
-            ),
+            (Sym::new("learners"), enum_set(Shape::Never, 0)),
+            (Sym::new("votedFor"), enum_fcn(mvs, Shape::Int { lo: 0, hi: 0 }.join(&mixed_atom))),
         ]);
         let tup_shape = Shape::Tuple(Arc::from([Shape::Dyn, Shape::Int { lo: 0, hi: 1 }]));
         let layout = Arc::new(Layout::new(vec![rec_shape, tup_shape]));
@@ -1007,12 +989,7 @@ Next ==
                 model.state_is_orbit_cmp_safe(engine, &raw),
                 "expected nested mixed-Union + Dyn state to be orbit-cmp-safe on encoded words"
             );
-            let got = tlx_runtime::explore(&model, &opts);
-            assert_eq!(got.outcome, Outcome::Ok);
-            assert_eq!(
-                (got.stats.generated, got.stats.distinct, got.stats.depth),
-                (interp.stats.generated, interp.stats.distinct, interp.stats.depth)
-            );
+            assert_matches_interp(&model, &interp, &opts, "nested_mixed_union_and_dyn");
         }
     }
 
@@ -1024,9 +1001,7 @@ Next ==
         let opts = Options { workers: 1, check_deadlock: false, ..Default::default() };
         let mut dom = vec![Value::model_value("s1"), Value::model_value("s2")];
         dom.sort();
-        let range_union = Shape::Int { lo: 1, hi: 1 }.join(&atom_shape(vec![Value::str("bad")]));
-        let fcn_shape =
-            Shape::Fcn { dom: dom.into(), range: Box::new(range_union), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) };
+        let fcn_shape = enum_fcn(dom, Shape::Int { lo: 1, hi: 1 }.join(&atom_shape(vec![Value::str("bad")])));
 
         let cases = [
             (
@@ -1105,39 +1080,18 @@ Next == UNCHANGED <<w, flag>>
 
             for use_record in [true, false] {
                 for view_expr in ["<<a, b, c>>", "<<c, a, b>>"] {
+                    let vf_shape = enum_fcn(mvs.clone(), mixed_union.clone());
                     let (a_init, a_next, a_shape) = if use_record {
                         (
                             "a = [empty |-> {}, vf |-> [s \\in S |-> 0]]",
                             "\\E s \\in S, t \\in S : a' = [a EXCEPT !.vf[s] = t]",
-                            record_shape(vec![
-                                (
-                                    Sym::new("empty"),
-                                    Shape::Set { elem: Box::new(Shape::Never), max_card: 0, witness: tlx_layout::SetWitness::Enumerated },
-                                ),
-                                (
-                                    Sym::new("vf"),
-                                    Shape::Fcn {
-                                        dom: mvs.clone().into(),
-                                        range: Box::new(mixed_union.clone()),
-                                        witness: FcnWitness::Enumerated,
-                                        key_variants: Arc::from([]),
-                                    },
-                                ),
-                            ]),
+                            record_shape(vec![(Sym::new("empty"), enum_set(Shape::Never, 0)), (Sym::new("vf"), vf_shape)]),
                         )
                     } else {
                         (
                             "a = <<{}, [s \\in S |-> 0]>>",
                             "\\E s \\in S, t \\in S : a' = <<{}, [a[2] EXCEPT ![s] = t]>>",
-                            Shape::Tuple(Arc::from([
-                                Shape::Set { elem: Box::new(Shape::Never), max_card: 0, witness: tlx_layout::SetWitness::Enumerated },
-                                Shape::Fcn {
-                                    dom: mvs.clone().into(),
-                                    range: Box::new(mixed_union.clone()),
-                                    witness: FcnWitness::Enumerated,
-                                    key_variants: Arc::from([]),
-                                },
-                            ])),
+                            Shape::Tuple(Arc::from([enum_set(Shape::Never, 0), vf_shape])),
                         )
                     };
                     let src = format!(
@@ -1156,13 +1110,7 @@ Next == {a_next} /\ b' = b /\ c' = (c + 1) % 2
                     let interp = tlx_runtime::explore(&*base, &opts);
                     let layout = Arc::new(Layout::new(vec![a_shape, mv_atom.clone(), Shape::Int { lo: 0, hi: 1 }]));
                     let model = EncModel::new(base.clone(), layout, vec![], &settings(true, true));
-                    let got = tlx_runtime::explore(&model, &opts);
-                    assert_eq!(got.outcome, Outcome::Ok);
-                    assert_eq!(
-                        (got.stats.generated, got.stats.distinct, got.stats.depth),
-                        (interp.stats.generated, interp.stats.distinct, interp.stats.depth),
-                        "mismatch for n={n_servers}, record={use_record}, view={view_expr}"
-                    );
+                    assert_matches_interp(&model, &interp, &opts, &format!("n={n_servers}, record={use_record}, view={view_expr}"));
                 }
             }
         }
