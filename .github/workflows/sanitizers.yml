@@ -167,7 +167,9 @@ jobs:
   miri:
     name: Miri (${{ matrix.name }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    # tlx-live's Miri run takes roughly 20-25 minutes on a hosted runner;
+    # leave headroom above the slowest invocation instead of killing it at 25.
+    timeout-minutes: 45
     # The five invocations are independent; each runs in its own job so the
     # suite's wall time is the slowest invocation, not their sum.
     strategy:
