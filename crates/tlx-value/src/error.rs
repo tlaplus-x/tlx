@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
@@ -14,6 +15,10 @@ pub struct ValueError {
     /// wrapping the body error in `FingerprintException`).
     pub in_fingerprint: bool,
     msg: Msg,
+    /// Optional opaque caller-owned origin payload preserved across `Clone`
+    /// without coupling `tlx-value` to evaluator or front-end types and
+    /// without side effects during message formatting (`CODE-13`, `ARCH-02`).
+    origin: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 /// The text of a `ValueError`. Most errors carry an already-formatted string;
@@ -53,17 +58,30 @@ pub enum ValueErrorKind {
 
 impl ValueError {
     pub fn new(message: impl Into<String>) -> ValueError {
-        ValueError { kind: ValueErrorKind::General, in_fingerprint: false, msg: Msg::Text(message.into()) }
+        ValueError { kind: ValueErrorKind::General, in_fingerprint: false, msg: Msg::Text(message.into()), origin: None }
     }
 
     pub fn of_kind(kind: ValueErrorKind, message: impl Into<String>) -> ValueError {
-        ValueError { kind, in_fingerprint: false, msg: Msg::Text(message.into()) }
+        ValueError { kind, in_fingerprint: false, msg: Msg::Text(message.into()), origin: None }
     }
 
     /// The message is built by `f` each time it is read (see `Msg::Lazy`);
     /// nothing is cached.
     pub fn lazy(kind: ValueErrorKind, f: impl Fn() -> String + Send + Sync + 'static) -> ValueError {
-        ValueError { kind, in_fingerprint: false, msg: Msg::Lazy(Arc::new(f)) }
+        ValueError { kind, in_fingerprint: false, msg: Msg::Lazy(Arc::new(f)), origin: None }
+    }
+
+    /// Attach an opaque caller-owned origin payload preserved across `Clone`
+    /// with side-effect-free formatting.
+    #[cold]
+    pub fn with_origin(mut self, origin: Arc<dyn Any + Send + Sync>) -> ValueError {
+        self.origin = Some(origin);
+        self
+    }
+
+    /// Borrow the opaque origin payload attached via [`Self::with_origin`].
+    pub fn origin<T: Any + Send + Sync + 'static>(&self) -> Option<&T> {
+        self.origin.as_deref()?.downcast_ref::<T>()
     }
 
     /// Mark that this error arose while materializing a function for state

@@ -238,6 +238,29 @@ impl Snap {
     pub(crate) fn has_lazy_callable(&self) -> bool {
         self.ctx().any_state_value(Value::has_lazy_callable)
     }
+
+    /// Return a copy of `self` with every stored `Value` transformed by `f`
+    /// (fast-pathing unchanged snapshots without lazy callables in O(1)).
+    pub(crate) fn map_values(&self, f: &impl Fn(&Value) -> Value) -> Snap {
+        if !self.has_lazy_callable() {
+            return self.clone();
+        }
+        let s0 = self.s0.as_ref().map(|st| match st {
+            OwnedState::Full(vs) => OwnedState::Full(vs.iter().map(f).collect()),
+            OwnedState::Partial(vs) => OwnedState::Partial(vs.iter().map(|v| v.as_ref().map(f)).collect()),
+        });
+        let s1 = self.s1.as_ref().map(|vs| vs.iter().map(|v| v.as_ref().map(f)).collect());
+        Snap {
+            s0,
+            s1,
+            primed: self.primed,
+            init: self.init,
+            shifted: self.shifted,
+            level: self.level,
+            keep_lazy: self.keep_lazy,
+            state_frame_id: self.state_frame_id,
+        }
+    }
 }
 
 /// Values of 0-ary, deterministic, state-level definitions in one

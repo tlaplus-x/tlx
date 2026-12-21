@@ -761,7 +761,7 @@ impl Interp {
         };
         let res = if keyable_refs(refs) { lookup(self.uid, d, cx.keep_lazy(), refs) } else { Lookup::Disabled };
         if let Lookup::Hit(v) = res {
-            return Ok(v);
+            return Ok(self.lazy_handles.reattach_value(self, v));
         }
         let owned: Vec<Value> = if n <= MEMO_INLINE {
             inline[..n].iter_mut().map(|x| x.take().unwrap().into_owned()).collect()
@@ -772,7 +772,8 @@ impl Interp {
             let env2 = Env::default().bind_all(params.iter().copied().zip(owned.iter().cloned().map(Binding::Val)));
             let pure_cx = Ctx::NONE.lazy(cx.keep_lazy());
             let v = self.def_body(d, &env2, &pure_cx, span)?;
-            insert(self.uid, d, cx.keep_lazy(), owned, &v);
+            let stored = self.lazy_handles.detach_value(v.clone());
+            insert(self.uid, d, cx.keep_lazy(), owned, &stored);
             return Ok(v);
         }
         let env2 = Env::default().bind_all(params.iter().copied().zip(owned.into_iter().map(Binding::Val)));
@@ -841,13 +842,14 @@ impl Interp {
         let refs: &[&Value] = if n <= MEMO_INLINE { &inline_refs[..n] } else { &heap_refs };
         let res = if keyable_refs(refs) { lookup(self.uid, d, cx.keep_lazy(), refs) } else { Lookup::Disabled };
         if let Lookup::Hit(v) = res {
-            return Ok(v);
+            return Ok(self.lazy_handles.reattach_value(self, v));
         }
         count_def_eval(cx);
         let v = self.def_body(d, &Env::default(), cx, span)?;
         if matches!(res, Lookup::Miss) {
             let owned: Vec<Value> = refs.iter().map(|r| (*r).clone()).collect();
-            insert(self.uid, d, cx.keep_lazy(), owned, &v);
+            let stored = self.lazy_handles.detach_value(v.clone());
+            insert(self.uid, d, cx.keep_lazy(), owned, &stored);
         }
         Ok(v)
     }

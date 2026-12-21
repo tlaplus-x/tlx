@@ -51,17 +51,25 @@ thread_local! {
     static DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
+/// Opaque origin payload attached to a `ValueError` built from a
+/// recursion-depth `EvalError`, allowing `From<ValueError> for EvalError` to
+/// recover the structural abort tag and `Option<Span>` directly from that
+/// error without TLS side effects or message-string matching (`CODE-04`,
+/// `CODE-13`, `ARCH-02`).
+pub(crate) struct DepthOrigin(pub(crate) Option<Span>);
+
 /// Whether `e` is the recursion-depth error. It must not be deferred like
 /// other errors of an argument (`bind_params`): evaluating the argument
 /// again where it is used would hit the limit again, once per nesting level
 /// on the way back up, which takes exponential time.
+#[inline]
 pub(crate) fn is_depth_error(e: &EvalError) -> bool {
-    e.message == MESSAGE
+    e.is_depth_error()
 }
 
 /// The recursion error at `span` (for recursions the guard does not count).
 pub(crate) fn error(span: Span) -> EvalError {
-    EvalError::at(MESSAGE, span)
+    EvalError::depth_overflow(MESSAGE, Some(span))
 }
 
 /// RAII guard for one operator/function application. Dropping it leaves the
@@ -77,7 +85,7 @@ impl Guard {
         DEPTH.with(|d| {
             let n = d.get();
             if n >= max || tlx_base::stack::low() {
-                Err(EvalError::at(MESSAGE, span))
+                Err(error(span))
             } else {
                 d.set(n + 1);
                 Ok(Guard(()))

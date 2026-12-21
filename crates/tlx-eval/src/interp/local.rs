@@ -110,6 +110,16 @@ pub(crate) fn put(uid: u64, slot: Slot, v: Value) {
     });
 }
 
+/// Remove this thread's cached constant tables for a dropped interpreter
+/// (`Drop for Interp`). Safe during TLS teardown (`try_with`).
+pub(crate) fn evict(uid: u64) {
+    let _ = LOCAL.try_with(|l| {
+        if let Ok(mut l) = l.try_borrow_mut() {
+            l.retain(|(u, _)| *u != uid);
+        }
+    });
+}
+
 /// A map keyed by addresses.
 pub(crate) type AddrMap<T> = std::collections::HashMap<usize, T, tlx_base::hash::IntegerBuildHasher>;
 

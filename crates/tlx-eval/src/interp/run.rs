@@ -7,10 +7,13 @@
 //! fields of `Interp`; the thread-local register and output captures those
 //! methods use are declared in the parent module.)
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::thread::ThreadId;
 
+use tlx_base::hash::FxMap;
+use tlx_sema::hir::{Expr, ExprKind, Span};
 use tlx_value::Value;
 
 use crate::env::Env;
@@ -109,6 +112,293 @@ impl Drop for SplitProbeGuard {
     #[inline]
     fn drop(&mut self) {
         SPLIT_PROBE.set(self.0);
+    }
+}
+
+/// RAII guard restoring `RunState::suppress_print` to its prior value on exit
+/// or panic unwinding (`CODE-12`).
+struct PrintSuppressGuard<'a> {
+    interp: &'a Interp,
+    prev: bool,
+}
+
+impl<'a> PrintSuppressGuard<'a> {
+    #[inline]
+    fn enter(interp: &'a Interp, suppressed: bool) -> Self {
+        let prev = interp.run.suppress_print.swap(suppressed, Ordering::Relaxed);
+        Self { interp, prev }
+    }
+}
+
+impl Drop for PrintSuppressGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.interp.run.suppress_print.store(self.prev, Ordering::Relaxed);
+    }
+}
+
+/// Maximum cached `(closure_key, value)` entries per `TLCCache` site under
+/// normal operation, halved per Stage 1 memory-pressure shrink step down to
+/// [`MIN_TLC_CACHE_ENTRIES`].
+const MAX_TLC_CACHE_ENTRIES: usize = 1 << 16;
+const MIN_TLC_CACHE_ENTRIES: usize = 1 << 10;
+/// Maximum fallback entries for non-hash-key-ready closure values per site.
+const MAX_TLC_CACHE_FALLBACK: usize = 64;
+/// Maximum `Value::Interval` span accepted directly as an infallible hash key.
+const MAX_TLC_CACHE_KEY_INTERVAL: u64 = 65_536;
+
+#[inline]
+fn max_tlc_cache_entries() -> usize {
+    let shift = tlx_runtime::cache_mem::shrink_shift().min(usize::BITS - 1);
+    (MAX_TLC_CACHE_ENTRIES >> shift).max(MIN_TLC_CACHE_ENTRIES)
+}
+
+#[derive(Default)]
+struct TlcSiteBucket {
+    map: FxMap<Value, Value>,
+    order: VecDeque<Value>,
+    fallback: VecDeque<(Value, Value)>,
+}
+
+impl TlcSiteBucket {
+    fn is_empty(&self) -> bool {
+        self.map.is_empty() && self.fallback.is_empty()
+    }
+
+    fn insert(&mut self, key: Value, hash_ready: bool, value: Value, cap: Option<usize>) {
+        if hash_ready {
+            if let Some(cap) = cap {
+                if !self.map.contains_key(&key) {
+                    if cap == 0 {
+                        return;
+                    }
+                    while self.map.len() >= cap {
+                        let Some(old) = self.order.pop_front() else {
+                            break;
+                        };
+                        self.map.remove(&old);
+                    }
+                    self.order.push_back(key.clone());
+                }
+            }
+            self.map.insert(key, value);
+        } else {
+            if let Some(cap) = cap {
+                let fb_cap = cap.min(MAX_TLC_CACHE_FALLBACK);
+                if fb_cap == 0 {
+                    return;
+                }
+                while self.fallback.len() >= fb_cap {
+                    self.fallback.pop_front();
+                }
+            }
+            self.fallback.push_back((key, value));
+        }
+    }
+
+    fn clear(&mut self) -> bool {
+        let had = !self.map.is_empty() || !self.fallback.is_empty();
+        if had || self.map.capacity() > 0 {
+            self.map = FxMap::default();
+        }
+        if had || self.order.capacity() > 0 {
+            self.order = VecDeque::new();
+        }
+        if had || self.fallback.capacity() > 0 {
+            self.fallback = VecDeque::new();
+        }
+        had
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.map.len() + self.fallback.len()
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.map.capacity() + self.order.capacity() + self.fallback.capacity()
+    }
+}
+
+struct TlcCacheSite {
+    kind: Weak<ExprKind>,
+    constant: bool,
+    /// Recomputable entries (effect-free and proven determined by `closure`):
+    /// FIFO-bounded and cleared synchronously on `cache_mem::shrink()` or
+    /// `cache_mem::epoch()` advances.
+    pure: TlcSiteBucket,
+    /// Non-recomputable entries (effectful or not proven determined by
+    /// `closure`, e.g. `Pure(k) == TLCCache(k, 0)`): never evicted or shrunk
+    /// so equal closures always reuse the first result (`TLCExt.tla`).
+    pinned: TlcSiteBucket,
+}
+
+impl TlcCacheSite {
+    fn new(kind: &Arc<ExprKind>, constant: bool) -> Self {
+        Self { kind: Arc::downgrade(kind), constant, pure: TlcSiteBucket::default(), pinned: TlcSiteBucket::default() }
+    }
+
+    fn matches(&self, kind: &Arc<ExprKind>) -> bool {
+        self.kind.upgrade().is_some_and(|live| Arc::ptr_eq(&live, kind))
+    }
+}
+
+struct TlcCacheState {
+    sites: FxMap<(usize, Span), TlcCacheSite>,
+    epoch: u64,
+}
+
+impl Default for TlcCacheState {
+    fn default() -> Self {
+        Self { sites: FxMap::default(), epoch: tlx_runtime::cache_mem::epoch() }
+    }
+}
+
+/// Shared `TLCCache(expr, closure)` cache owned by [`Interp`].
+///
+/// Keyed by `(Arc::as_ptr(&expr.kind) as usize, expr.span)`: `Interp::prog`
+/// owns every program `ExprKind` for `Interp`'s entire lifetime, so distinct
+/// parameterized `INSTANCE` expansions of the same source `Span` receive
+/// distinct addresses and never collide. Each site also stores a
+/// `Weak<ExprKind>` to reject address reuse for transient expressions outside
+/// `Interp::prog` (`CODE-11`).
+///
+/// Hash-key-ready closure values use O(1) `FxMap` lookup without ever forcing
+/// lazy closure bodies; non-hash-key-ready closures compare via `eq_tlc`
+/// outside the cache lock on a cloned snapshot (doing zero comparisons on an
+/// empty site). Registered with `tlx_runtime::cache_mem` so Stage 1 memory
+/// pressure clears recomputable entries synchronously and on
+/// `cache_mem::epoch()` advances while preserving non-recomputable entries
+/// without eviction (`CODE-09`, `CODE-15`).
+#[derive(Default)]
+pub(crate) struct TlcCache(Mutex<TlcCacheState>);
+
+impl TlcCache {
+    #[inline]
+    fn is_hash_key_ready(key: &Value) -> bool {
+        key.is_hash_key_ready(Some(MAX_TLC_CACHE_KEY_INTERVAL))
+    }
+
+    fn clear_recomputable(state: &mut TlcCacheState) -> bool {
+        let mut shrank = false;
+        state.sites.retain(|_, site| {
+            shrank |= site.pure.clear();
+            site.kind.strong_count() > 0
+        });
+        if state.sites.is_empty() && state.sites.capacity() > 0 {
+            state.sites = FxMap::default();
+        }
+        shrank
+    }
+
+    fn poll_epoch(state: &mut TlcCacheState) {
+        let cur = tlx_runtime::cache_mem::epoch();
+        if state.epoch != cur {
+            Self::clear_recomputable(state);
+            state.epoch = cur;
+        }
+    }
+
+    pub(crate) fn is_constant(&self, expr: &Expr, compute_constant: impl FnOnce() -> bool) -> bool {
+        let site_key = (Arc::as_ptr(&expr.kind) as usize, expr.span);
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self::poll_epoch(&mut state);
+        if let Some(site) = state.sites.get(&site_key) {
+            if site.matches(&expr.kind) {
+                return site.constant;
+            }
+        }
+        let constant = compute_constant();
+        state.sites.insert(site_key, TlcCacheSite::new(&expr.kind, constant));
+        constant
+    }
+
+    pub(crate) fn lookup(&self, expr: &Expr, key: &Value) -> EResult<Option<Value>> {
+        let site_key = (Arc::as_ptr(&expr.kind) as usize, expr.span);
+        let hash_ready = Self::is_hash_key_ready(key);
+        let candidates: Vec<(Value, Value)> = {
+            let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            Self::poll_epoch(&mut state);
+            let Some(site) = state.sites.get(&site_key).filter(|s| s.matches(&expr.kind)) else {
+                return Ok(None);
+            };
+            if hash_ready {
+                if let Some(v) = site.pure.map.get(key) {
+                    return Ok(Some(v.clone()));
+                }
+                if let Some(v) = site.pinned.map.get(key) {
+                    return Ok(Some(v.clone()));
+                }
+                if site.pure.fallback.is_empty() && site.pinned.fallback.is_empty() {
+                    return Ok(None);
+                }
+                site.pure.fallback.iter().chain(site.pinned.fallback.iter()).cloned().collect()
+            } else {
+                if site.pure.is_empty() && site.pinned.is_empty() {
+                    return Ok(None);
+                }
+                site.pure
+                    .fallback
+                    .iter()
+                    .chain(site.pinned.fallback.iter())
+                    .cloned()
+                    .chain(site.pure.map.iter().map(|(k, v)| (k.clone(), v.clone())))
+                    .chain(site.pinned.map.iter().map(|(k, v)| (k.clone(), v.clone())))
+                    .collect()
+            }
+        };
+        // Compare outside the lock so lazy closures that re-enter `TLCCache`
+        // cannot deadlock and empty sites never force lazy closure values.
+        for (k, v) in candidates {
+            if tlx_value::order::eq_tlc(&k, key)? {
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn insert(&self, expr: &Expr, key: Value, value: Value, recomputable: bool) {
+        let site_key = (Arc::as_ptr(&expr.kind) as usize, expr.span);
+        let hash_ready = Self::is_hash_key_ready(&key);
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Self::poll_epoch(&mut state);
+        let site = state.sites.entry(site_key).or_insert_with(|| TlcCacheSite::new(&expr.kind, true));
+        if !site.matches(&expr.kind) {
+            *site = TlcCacheSite::new(&expr.kind, true);
+        }
+        if recomputable {
+            site.pure.insert(key, hash_ready, value, Some(max_tlc_cache_entries()));
+        } else {
+            site.pinned.insert(key, hash_ready, value, None);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pure_entry_count(&self) -> usize {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.sites.values().map(|s| s.pure.len()).sum()
+    }
+
+    #[cfg(test)]
+    pub(super) fn pure_capacity(&self) -> usize {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.sites.values().map(|s| s.pure.capacity()).sum()
+    }
+
+    #[cfg(test)]
+    pub(super) fn pinned_entry_count(&self) -> usize {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        state.sites.values().map(|s| s.pinned.len()).sum()
+    }
+}
+
+impl tlx_runtime::cache_mem::Shrinker for TlcCache {
+    fn shrink(&self) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let shrank = Self::clear_recomputable(&mut state);
+        state.epoch = tlx_runtime::cache_mem::epoch();
+        shrank
     }
 }
 
@@ -376,6 +666,13 @@ impl Interp {
         self.run.suppress_print.store(on, Ordering::Relaxed);
     }
 
+    /// Run `f` with `Print`/`PrintT` output suppressed, restoring the previous
+    /// suppression state on normal return or panic unwinding (`CODE-12`).
+    pub fn with_suppressed_print<R>(&self, f: impl FnOnce() -> R) -> R {
+        let _guard = PrintSuppressGuard::enter(self, true);
+        f()
+    }
+
     pub(crate) fn request_exit(&self) {
         if DRY.get() {
             return;
@@ -400,24 +697,29 @@ impl Interp {
         let key = self.uid;
         REGISTERS.with(|r| {
             let mut r = r.borrow_mut();
-            let (regs, worker) = r.entry(key).or_insert_with(|| {
-                let worker = tlx_runtime::live::current_worker();
-                // (A worker of a resumed search continues with its
-                // registers of the interrupted one.)
-                let resumed = worker.and_then(|w| self.run.effects.take_resume_registers(w));
-                let regs = resumed.unwrap_or_else(|| self.run.main_registers.lock().unwrap().clone());
-                // A worker of a new search (or simulation) replaces the one
-                // of an earlier search, e.g. a compiled tier's pre-run.
-                if let Some(w) = worker {
-                    let mut all = self.run.worker_regs.lock().unwrap();
-                    if all.len() <= w {
-                        all.resize_with(w + 1, || None);
-                    }
-                    all[w] = Some((std::thread::current().id(), regs.clone()));
+            if let Some((_, regs, worker)) = r.get_mut(&key) {
+                return f(regs, *worker);
+            }
+            // Evict any entries whose owning `Interp` has already been dropped
+            // (including those dropped on another thread) before inserting so
+            // long-lived worker threads never leak stale `TLCSet` values.
+            r.retain(|_, (live, _, _)| live.strong_count() > 0);
+            let worker = tlx_runtime::live::current_worker();
+            // (A worker of a resumed search continues with its
+            // registers of the interrupted one.)
+            let resumed = worker.and_then(|w| self.run.effects.take_resume_registers(w));
+            let regs = resumed.unwrap_or_else(|| self.run.main_registers.lock().unwrap().clone());
+            // A worker of a new search (or simulation) replaces the one
+            // of an earlier search, e.g. a compiled tier's pre-run.
+            if let Some(w) = worker {
+                let mut all = self.run.worker_regs.lock().unwrap();
+                if all.len() <= w {
+                    all.resize_with(w + 1, || None);
                 }
-                (regs, worker)
-            });
-            f(regs, *worker)
+                all[w] = Some((std::thread::current().id(), regs.clone()));
+            }
+            let entry = r.entry(key).or_insert((Arc::downgrade(&self.live_token), regs, worker));
+            f(&mut entry.1, entry.2)
         })
     }
 
@@ -433,14 +735,16 @@ impl Interp {
     /// (`named` false: the integer registers) and `TLCGet("all:named")`:
     /// per key of worker 0's registers (as TLC), the value of each worker
     /// (a worker that did not use the registers has the main thread's).
-    pub(crate) fn all_registers(&self, named: bool) -> Vec<(i64, Vec<Option<Value>>)> {
+    pub(crate) fn all_registers(self: &Arc<Self>, named: bool) -> Vec<(i64, Vec<Option<Value>>)> {
         let workers = self.run.workers.load(Ordering::Relaxed).max(1);
         let all = self.run.worker_regs.lock().unwrap();
         let main = self.run.main_registers.lock().unwrap();
         let regs = |w: usize| all.get(w).and_then(Option::as_ref).map_or(&*main, |(_, r)| r);
         let mut keys: Vec<i64> = regs(0).keys().copied().filter(|&k| (k < 0) == named).collect();
         keys.sort_unstable();
-        keys.into_iter().map(|k| (k, (0..workers).map(|w| regs(w).get(&k).cloned()).collect())).collect()
+        keys.into_iter()
+            .map(|k| (k, (0..workers).map(|w| regs(w).get(&k).cloned().map(|v| self.lazy_handles.reattach_value(self, v))).collect()))
+            .collect()
     }
 
     /// Print `line` (Print/PrintT output), unless it is owed by a restarted
@@ -722,16 +1026,25 @@ impl Interp {
         all.iter().enumerate().filter_map(|(w, e)| e.as_ref().filter(|(t, _)| main || *t == me).map(|(_, r)| (w, r.clone()))).collect()
     }
 
-    pub(crate) fn get_register(&self, i: i64) -> Option<Value> {
-        if std::thread::current().id() == self.run.main_thread {
+    pub(crate) fn get_register(self: &Arc<Self>, i: i64) -> Option<Value> {
+        let v = if std::thread::current().id() == self.run.main_thread {
             if let Some(Some((_, regs))) = self.run.worker_regs.lock().unwrap().first() {
-                return regs.get(&i).cloned();
+                regs.get(&i).cloned()
+            } else {
+                self.with_registers(|regs, _| regs.get(&i).cloned())
             }
-        }
-        self.with_registers(|regs, _| regs.get(&i).cloned())
+        } else {
+            self.with_registers(|regs, _| regs.get(&i).cloned())
+        };
+        v.map(|val| self.lazy_handles.reattach_value(self, val))
     }
 
     pub(crate) fn set_register(&self, i: i64, v: Value) {
+        // Selectively detach only the copy stored in registers to `Weak<Interp>`
+        // so `REGISTERS`, `main_registers`, and `worker_regs` never retain
+        // `Interp` while unrelated external lazy values keep strong ownership
+        // (`CODE-12`, `CODE-15`).
+        let v = self.lazy_handles.detach_value(v);
         let main = std::thread::current().id() == self.run.main_thread;
         if main {
             // (The main thread sets the registers of all workers.)
@@ -760,658 +1073,5 @@ pub(crate) fn reference_eval() -> bool {
 }
 
 #[cfg(test)]
-mod run_state_tests {
-    use super::*;
-    use tlx_front::cfg::Config;
-    use tlx_sema::Program;
-
-    fn interp() -> Arc<Interp> {
-        let dir = tlx_testkit::TempDir::new("interp-run-state");
-        let path = dir.write("RunState.tla", &tlx_testkit::module("RunState", "EXTENDS Integers, TLC\n"));
-        Interp::new(Program::load(&path, &[]).unwrap(), Config::default()).unwrap()
-    }
-
-    /// A record as `Value::record` builds it (the fields it reports).
-    fn rec(fields: Vec<(&str, Value)>) -> Value {
-        Value::record(fields.into_iter().map(|(k, v)| (tlx_value::Sym::new(k), v)).collect())
-    }
-
-    /// `TLCGet("stats")` of a finished search: the field names, order and
-    /// values are TLC's statistics contract, so the moved `stats_record`
-    /// and `sim_stats_record` must keep them exactly.
-    #[test]
-    fn stats_records_are_unchanged() {
-        let search = RunStats { distinct: 1, generated: 2, queue: 3, diameter: 4, duration_secs: 5, initial: 6, ..Default::default() };
-        let mut expected = vec![
-            ("distinct", Value::Int(1)),
-            ("generated", Value::Int(2)),
-            ("queue", Value::Int(3)),
-            ("diameter", Value::Int(4)),
-            ("duration", Value::Int(5)),
-            ("worker", Value::Int(0)),
-            ("initial", Value::Int(6)),
-        ];
-        assert_eq!(Interp::stats_record(&search), rec(expected.clone()));
-        expected.push(("traces", Value::Int(9)));
-        assert_eq!(Interp::stats_record(&RunStats { traces: Some(9), ..search }), rec(expected));
-
-        let empty = Value::record(Vec::new());
-        let sim = RunStats {
-            distinct: 1,
-            generated: 2,
-            queue: 3,
-            diameter: 4,
-            duration_secs: 5,
-            initial: 6,
-            traces: Some(9),
-            level_mean: 8,
-            level_variance: -7,
-        };
-        assert_eq!(
-            Interp::sim_stats_record(&sim),
-            rec(vec![
-                ("traces", Value::Int(9)),
-                ("duration", Value::Int(5)),
-                ("generated", Value::Int(2)),
-                ("behavior", rec(vec![("id", Value::Int(9)), ("actions", empty.clone())])),
-                ("worker", Value::Int(0)),
-                ("distinct", Value::Int(-1)),
-                ("distinctvalues", Value::Int(-1)),
-                ("retries", Value::Int(-1)),
-                ("actions", empty),
-                ("levelmean", Value::Int(8)),
-                ("levelvariance", Value::Int(-7)),
-            ])
-        );
-    }
-
-    /// `set_final_stats` is what `TLCGet("stats")` reads after the search; a
-    /// simulation records both the search and the simulation record.
-    #[test]
-    fn final_stats_round_trip() {
-        let ip = interp();
-        assert_eq!(ip.final_stats(), None);
-        assert_eq!(ip.final_sim_stats(), None);
-        let search = RunStats { distinct: 11, ..Default::default() };
-        ip.set_final_stats(search);
-        assert_eq!(ip.final_stats(), Some(Interp::stats_record(&search)));
-        assert_eq!(ip.final_sim_stats(), None);
-        let sim = RunStats { traces: Some(3), level_mean: 2, level_variance: 1, ..Default::default() };
-        ip.set_final_stats(sim);
-        assert_eq!(ip.final_stats(), Some(Interp::stats_record(&sim)));
-        assert_eq!(ip.final_sim_stats(), Some(Interp::sim_stats_record(&sim)));
-    }
-
-    /// Register checkpoint snapshots: the byte form and its replay into a new
-    /// run's start registers are the checkpoint contract, and the main
-    /// thread's snapshot is also what this thread sees as its registers.
-    #[test]
-    fn checkpoint_register_snapshots_round_trip() {
-        let ip = interp();
-        ip.set_register(0, Value::Int(7));
-        ip.set_register(1, Value::TRUE);
-        let expected = Registers::from_iter([(0, Value::Int(7)), (1, Value::TRUE)]);
-        let bytes = write_registers(&expected).unwrap();
-        assert_eq!(ip.main_registers_snapshot().unwrap(), bytes);
-        assert_eq!(ip.registers_snapshot().unwrap(), bytes);
-        let recovered = interp();
-        recovered.resume_registers(&ip.main_registers_snapshot().unwrap(), &[ip.registers_snapshot().unwrap()]).unwrap();
-        assert_eq!(recovered.run.effects.take_resume_registers(0), Some(expected));
-    }
-
-    /// `save_registers`/`restore_registers` around a compiled tier's pre-run.
-    #[test]
-    fn saved_main_registers_restore() {
-        let ip = interp();
-        ip.set_register(0, Value::Int(7));
-        let saved = ip.save_registers();
-        ip.set_register(0, Value::Int(9));
-        assert_eq!(ip.get_register(0), Some(Value::Int(9)));
-        ip.restore_registers(&saved);
-        assert_eq!(ip.get_register(0), Some(Value::Int(7)));
-    }
-
-    const POW_DEF: &str = "\
-RECURSIVE Pow(_)
-Pow(S) == IF S = {} THEN {{}}
-          ELSE LET e == CHOOSE y \\in S : TRUE
-                   P == Pow(S \\ {e})
-               IN P \\cup {T \\cup {e} : T \\in P}
-";
-
-    fn interp_with(name: &str, body: &str) -> Arc<Interp> {
-        let dir = tlx_testkit::TempDir::new(name);
-        let path = dir.write(&format!("{name}.tla"), &tlx_testkit::module(name, body));
-        Interp::new(Program::load(&path, &[]).unwrap(), Config::default()).unwrap()
-    }
-
-    fn call_expr(ip: &Interp, name: &str) -> tlx_sema::hir::Expr {
-        let d = ip.root_def(name).expect(name);
-        tlx_sema::hir::Expr::new(
-            tlx_sema::hir::ExprKind::Apply { op: tlx_sema::hir::OpRef::Def(d), args: Vec::new() },
-            ip.prog.defs[d.idx()].span,
-        )
-    }
-
-    /// `EvalFuelGuard` restores thread-local fuel on normal exit, exhaustion,
-    /// nested scoping (charging spent steps to the outer scope), and panic
-    /// unwinding (`CODE-12`).
-    #[test]
-    fn eval_fuel_guard_nesting_and_unwind_restore() {
-        let ip = interp();
-        assert!(!eval_fuel_active());
-        assert_eq!(eval_fuel_remaining(), None);
-
-        // Nested scope charges spent steps back to outer without exhausting it
-        // when the inner cap is strictly smaller than outer remaining fuel.
-        ip.with_eval_fuel(100, || {
-            assert_eq!(eval_fuel_remaining(), Some(100));
-            let inner_err = ip.with_eval_fuel(3, || {
-                assert_eq!(eval_fuel_remaining(), Some(3));
-                assert!(tick_eval_fuel().is_ok());
-                assert!(tick_eval_fuel().is_ok());
-                assert!(tick_eval_fuel().is_ok());
-                tick_eval_fuel().unwrap_err()
-            });
-            assert!(inner_err.is_fuel_exhausted());
-            assert!(!eval_fuel_exhausted());
-            assert_eq!(eval_fuel_remaining(), Some(97));
-
-            // Inner scope with cap >= outer remaining exhausts outer too.
-            let outer_err = ip.with_eval_fuel(200, || {
-                for _ in 0..97 {
-                    assert!(tick_eval_fuel().is_ok());
-                }
-                tick_eval_fuel().unwrap_err()
-            });
-            assert!(outer_err.is_fuel_exhausted());
-            assert!(eval_fuel_exhausted());
-            assert_eq!(eval_fuel_remaining(), Some(0));
-            // Already-exhausted outer scope cannot be re-armed by an inner scope.
-            let still_err = ip.with_eval_fuel(50, tick_eval_fuel).unwrap_err();
-            assert!(still_err.is_fuel_exhausted());
-        });
-        assert!(!eval_fuel_active());
-        assert_eq!(eval_fuel_remaining(), None);
-
-        // Panic unwinding restores fuel cleanly.
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ip.with_eval_fuel(50, || {
-                tick_eval_fuel().unwrap();
-                panic!("simulated unwind");
-            });
-        }));
-        assert!(panicked.is_err());
-        assert!(!eval_fuel_active());
-        assert_eq!(eval_fuel_remaining(), None);
-    }
-
-    /// Fuel exhaustion must never poison `const_cache`, `const_lazy_cache`,
-    /// `ThunkMemo`, or `LambdaFcn` memos: a subsequent unbudgeted evaluation
-    /// succeeds cleanly and caches the true value.
-    #[test]
-    fn fuel_exhaustion_never_poisons_caches_or_thunks() {
-        let body = format!(
-            "\
-EXTENDS Integers, FiniteSets
-{POW_DEF}
-Big == Pow(1..8)
-UseSecond(a, b) == IF b = 0 THEN a ELSE b
-LazyFn == [k \\in {{1, 2}} |-> Cardinality(Pow(1..8)) + k]
-RunThunk == UseSecond(Pow(1..8), 0)
-RunLazyFn == LazyFn[1]
-"
-        );
-        let ip = interp_with("FuelCacheHygiene", &body);
-        let big_def = ip.root_def("Big").unwrap();
-        let big_call = call_expr(&ip, "Big");
-        let thunk_call = call_expr(&ip, "RunThunk");
-        let lazy_call = call_expr(&ip, "RunLazyFn");
-
-        // 1. 0-ary const_cache is not poisoned by a fuel-exhausted probe.
-        let err = ip.eval_pure_bounded(&big_call, &Env::default(), 50).unwrap_err();
-        assert!(err.is_fuel_exhausted(), "expected fuel exhaustion, got: {err}");
-        assert!(!ip.const_def_evaluated(big_def), "const_cache must not be populated on fuel exhaustion");
-
-        // 2. Non-strict operator argument (bind_eager_arg / ThunkMemo) propagates
-        //    fuel exhaustion immediately instead of deferring or poisoning.
-        let err = ip.eval_pure_bounded(&thunk_call, &Env::default(), 50).unwrap_err();
-        assert!(err.is_fuel_exhausted(), "expected fuel exhaustion through non-strict call, got: {err}");
-
-        // 3. LazyFcn::apply preserves fuel exhaustion across ValueError and
-        //    does not memoize the abort.
-        let err = ip.eval_pure_bounded(&lazy_call, &Env::default(), 50).unwrap_err();
-        assert!(err.is_fuel_exhausted(), "expected fuel exhaustion through LazyFcn, got: {err}");
-
-        // 4. Subsequent unbudgeted runtime evaluations succeed cleanly.
-        let big_val = ip.eval(&big_call, &Env::default(), &Ctx::NONE).unwrap();
-        assert_eq!(tlx_value::ops::cardinality(&big_val).unwrap(), 256);
-        assert!(ip.const_def_evaluated(big_def));
-        assert_eq!(ip.eval(&thunk_call, &Env::default(), &Ctx::NONE).unwrap(), big_val);
-        assert_eq!(ip.eval(&lazy_call, &Env::default(), &Ctx::NONE).unwrap(), Value::Int(257));
-    }
-
-    /// `split_actions` still splits small constant bounds (`Pow(1..4)` -> 16
-    /// actions), falls back to an unsplit action on `Pow(1..22)` without
-    /// starving sibling small disjuncts, and rolls back side effects when an
-    /// impure split probe exhausts fuel.
-    #[test]
-    fn split_actions_fuel_preserves_small_splits_and_rolls_back_effects() {
-        let body = format!(
-            "\
-EXTENDS Integers, FiniteSets, TLC
-VARIABLE x
-{POW_DEF}
-SmallNext == \\E p \\in Pow(1..4) : x' = Cardinality(p)
-BigNext == \\E p \\in Pow(1..22) : x' = Cardinality(p)
-MixedNext == BigNext \\/ SmallNext
-ImpureBigNext == \\E p \\in (IF PrintT(\"aborted-split\") /\\ TLCSet(1, 99) THEN Pow(1..22) ELSE {{}}) : x' = 1
-ImpureSmallNext == \\E p \\in (IF PrintT(\"kept-split\") /\\ TLCSet(2, 42) THEN {{1, 2}} ELSE {{}}) : x' = p
-"
-        );
-        let ip = interp_with("SplitActionsFuel", &body);
-
-        let small = ip.split_actions(&call_expr(&ip, "SmallNext"), None);
-        assert_eq!(small.len(), 16, "Pow(1..4) must still split into 16 actions");
-
-        let big = ip.split_actions(&call_expr(&ip, "BigNext"), None);
-        assert_eq!(big.len(), 1, "Pow(1..22) must fall back to a single unsplit action");
-
-        let mixed = ip.split_actions(&call_expr(&ip, "MixedNext"), None);
-        assert_eq!(mixed.len(), 17, "BigNext fallback (1) must not starve SmallNext (16)");
-
-        // Aborted impure split must leak neither PrintT output nor TLCSet registers.
-        let (impure_big, lines_big) = Interp::hold_output(|| ip.split_actions(&call_expr(&ip, "ImpureBigNext"), None));
-        assert_eq!(impure_big.len(), 1);
-        assert!(lines_big.is_empty(), "aborted split leaked output: {lines_big:?}");
-        assert_eq!(ip.get_register(1), None, "aborted split leaked TLCSet register 1");
-
-        // Successful impure split commits both output and register updates.
-        let (impure_small, lines_small) = Interp::hold_output(|| ip.split_actions(&call_expr(&ip, "ImpureSmallNext"), None));
-        assert_eq!(impure_small.len(), 2);
-        assert_eq!(lines_small, vec!["\"kept-split\""]);
-        assert_eq!(ip.get_register(2), Some(Value::Int(42)));
-    }
-
-    /// Regression for lazy `FilterSet` + `fn_construct_in` size precheck and
-    /// `AssertError`: fuel exhaustion must mark TLS before converting through
-    /// `ValueError`, propagate out of `AssertError`, and never poison
-    /// `const_cache`.
-    #[test]
-    fn lazy_filter_and_assert_error_propagate_fuel_without_poison() {
-        let body = "\
-EXTENDS Integers, Sequences, TLCExt
-Good == {} \\in {s \\in SUBSET {1} : Len([i \\in 1..100 |-> i]) = 100}
-CheckErr == AssertError(
-    \"Attempted to compute the value of an expression of form\\nCHOOSE x \\\\in S: P, but no element of S satisfied P.\",
-    CHOOSE i \\in 1..500 : FALSE
-)
-";
-        let ip = interp_with("FuelFilterAssertErr", body);
-        let good_def = ip.root_def("Good").unwrap();
-        let good_call = call_expr(&ip, "Good");
-        let err = ip.eval_pure_bounded(&good_call, &Env::default(), 50).unwrap_err();
-        assert!(err.is_fuel_exhausted(), "expected fuel exhaustion through FilterSet, got: {err}");
-        assert!(!ip.const_def_evaluated(good_def), "FilterSet fuel abort must not poison const_cache");
-        assert_eq!(ip.eval(&good_call, &Env::default(), &Ctx::NONE).unwrap(), Value::TRUE);
-
-        let check_def = ip.root_def("CheckErr").unwrap();
-        let check_call = call_expr(&ip, "CheckErr");
-        let err = ip.eval_pure_bounded(&check_call, &Env::default(), 50).unwrap_err();
-        assert!(err.is_fuel_exhausted(), "AssertError must propagate fuel exhaustion, got: {err}");
-        assert!(!ip.const_def_evaluated(check_def), "AssertError fuel abort must not poison const_cache");
-        assert_eq!(ip.eval(&check_call, &Env::default(), &Ctx::NONE).unwrap(), Value::TRUE);
-    }
-
-    /// Aborted action splits must restore `TLCSet("exit", TRUE)` and refuse
-    /// managed file writes (`CSVWrite`) before touching disk.
-    #[test]
-    fn aborted_splits_do_not_commit_exit_or_file_writes() {
-        let dir = tlx_testkit::TempDir::new("split-effects-rollback");
-        let csv_path = dir.join("aborted.csv");
-        let csv_lit = csv_path.to_string_lossy().replace('\\', "\\\\");
-        let body = format!(
-            "\
-EXTENDS Integers, FiniteSets, TLC, CSV
-VARIABLE x
-{POW_DEF}
-ExitAbortedNext == \\E p \\in (IF TLCSet(\"exit\", TRUE) THEN Pow(1..22) ELSE {{}}) : x' = 1
-FileWriteNext == \\E p \\in (IF CSVWrite(\"%1$s\", <<1>>, \"{csv_lit}\") THEN {{1, 2}} ELSE {{}}) : x' = p
-OnlyExit == TLCSet(\"exit\", TRUE)
-"
-        );
-        let path = dir.write("SplitEffects.tla", &tlx_testkit::module("SplitEffects", &body));
-        let ip = Interp::new(Program::load(&path, &[]).unwrap(), Config::default()).unwrap();
-
-        let actions = ip.split_actions(&call_expr(&ip, "ExitAbortedNext"), None);
-        assert_eq!(actions.len(), 1);
-        assert!(!ip.exit_requested(), "aborted split leaked TLCSet(\"exit\", TRUE)");
-
-        let actions = ip.split_actions(&call_expr(&ip, "FileWriteNext"), None);
-        assert_eq!(actions.len(), 1);
-        assert!(!csv_path.exists(), "speculative split must not write to disk");
-
-        // `without_effects` also restores `run.exit`.
-        let v = ip.eval_pure_bounded(&call_expr(&ip, "OnlyExit"), &Env::default(), 1000).unwrap();
-        assert_eq!(v, Value::TRUE);
-        assert!(!ip.exit_requested(), "without_effects leaked TLCSet(\"exit\", TRUE)");
-    }
-
-    /// Factorial and exponential materializers (`Permutations`, `SetToSeqs`,
-    /// `SetToSeq`, `AllSubSeqs`) charge fuel before allocation and fall back
-    /// cleanly during action splitting.
-    #[test]
-    fn factorial_and_exponential_builtins_respect_fuel() {
-        let body = "\
-EXTENDS Integers, FiniteSets, SequencesExt, TLC
-VARIABLE x
-PermSmall == Permutations(1..3)
-PermMed == Permutations(1..6)
-SeqsMed == SetToSeqs(1..6)
-SetSeqMed == SetToSeq(SUBSET (1..12))
-SetSeqOverflow == SetToSeq(SUBSET (1..70))
-SubSeqsMed == AllSubSeqs(<<1, 2, 3, 4, 5, 6, 7, 8>>)
-PermSplitNext == \\E p \\in Permutations(1..11) : x' = p[1]
-SetSeqSplitNext == \\E p \\in SetToSeq(SUBSET (1..22)) : x' = 1
-";
-        let ip = interp_with("FuelCombinatorics", body);
-
-        for name in ["PermMed", "SeqsMed", "SetSeqMed", "SubSeqsMed"] {
-            let def = ip.root_def(name).unwrap();
-            let err = ip.eval_pure_bounded(&call_expr(&ip, name), &Env::default(), 100).unwrap_err();
-            assert!(err.is_fuel_exhausted(), "{name}: expected fuel exhaustion, got: {err}");
-            assert!(!ip.const_def_evaluated(def), "{name}: fuel abort must not poison const_cache");
-        }
-
-        // `SUBSET (1..70)` overflows TLC's 32-bit set size in O(1); preserve
-        // TLC's real Overflow error without allocating or misreporting fuel.
-        let err = ip.eval_pure_bounded(&call_expr(&ip, "SetSeqOverflow"), &Env::default(), 100).unwrap_err();
-        assert!(!err.is_fuel_exhausted(), "SetSeqOverflow must preserve TLC Overflow, got: {err}");
-        assert!(err.to_string().contains("Overflow"), "SetSeqOverflow: expected Overflow, got: {err}");
-
-        // Control: small permutations still evaluate cleanly under fuel.
-        let small = ip.eval_pure_bounded(&call_expr(&ip, "PermSmall"), &Env::default(), 1000).unwrap();
-        assert_eq!(tlx_value::ops::cardinality(&small).unwrap(), 6);
-
-        // Production split budget rejects factorial/exponential bounds in O(1).
-        assert_eq!(ip.split_actions(&call_expr(&ip, "PermSplitNext"), None).len(), 1);
-        assert_eq!(ip.split_actions(&call_expr(&ip, "SetSeqSplitNext"), None).len(), 1);
-    }
-
-    /// `Cardinality` (`java_override`) must preserve fuel exhaustion instead of
-    /// wrapping it as a real evaluation error, and unknown-size lazy powersets
-    /// (`SUBSET {s \in ...}`) must respect fuel before allocating subsets.
-    #[test]
-    fn cardinality_and_unknown_lazy_subsets_respect_fuel_without_poison() {
-        let body = "\
-EXTENDS Integers, FiniteSets, Sequences, SequencesExt
-CardFilter == Cardinality({s \\in SUBSET (1..8) : 1 \\in s \\/ 2 \\in s})
-UnknownSub == Len(SetToSeq(SUBSET {s \\in SUBSET (1..3) : TRUE}))
-HugeFilteredSub == SetToSeq(SUBSET {s \\in SUBSET (1..5) : Cardinality(s) <= 3})
-";
-        let ip = interp_with("FuelCardUnknownLazy", body);
-
-        let card_def = ip.root_def("CardFilter").unwrap();
-        let card_call = call_expr(&ip, "CardFilter");
-        let err = ip.eval_pure_bounded(&card_call, &Env::default(), 50).unwrap_err();
-        assert!(err.is_fuel_exhausted(), "Cardinality must preserve fuel exhaustion, got: {err}");
-        assert!(!ip.const_def_evaluated(card_def), "Cardinality fuel abort must not poison const_cache");
-        assert_eq!(ip.eval(&card_call, &Env::default(), &Ctx::NONE).unwrap(), Value::Int(192));
-
-        let unk_def = ip.root_def("UnknownSub").unwrap();
-        let unk_call = call_expr(&ip, "UnknownSub");
-        let err = ip.eval_pure_bounded(&unk_call, &Env::default(), 50).unwrap_err();
-        assert!(err.is_fuel_exhausted(), "unknown-size SUBSET must respect 50-step fuel, got: {err}");
-        assert!(!ip.const_def_evaluated(unk_def), "unknown-size SUBSET fuel abort must not poison const_cache");
-        assert_eq!(ip.eval(&unk_call, &Env::default(), &Ctx::NONE).unwrap(), Value::Int(256));
-
-        let huge_def = ip.root_def("HugeFilteredSub").unwrap();
-        let huge_call = call_expr(&ip, "HugeFilteredSub");
-        let err = ip.eval_pure_bounded(&huge_call, &Env::default(), Interp::CONST_FOLD_EVAL_FUEL).unwrap_err();
-        assert!(err.is_fuel_exhausted(), "2^26 filtered SUBSET must exhaust production fuel, got: {err}");
-        assert!(!ip.const_def_evaluated(huge_def));
-    }
-
-    /// Startup liveness `leaves` runs under `without_effects` (`DRY`) and must
-    /// still enter `SplitProbeGuard` so `IOExec` in a `Next` existential bound
-    /// never executes during model construction (even with a temporal PROPERTY).
-    #[test]
-    fn liveness_leaves_and_pure_probes_do_not_execute_io_exec() {
-        let dir = tlx_testkit::TempDir::new("liveness-ioexec-guard");
-        let marker = dir.join("ran.txt");
-        let marker_lit = marker.to_string_lossy().replace('\\', "\\\\");
-        let tla = format!(
-            "\
----- MODULE LiveIOExec ----
-EXTENDS Integers, IOUtils
-VARIABLE x
-Init == x \\in {{}}
-Next == \\E p \\in (IF IOExec(<<\"sh\", \"-c\", \"echo ran > {marker_lit}\">>).exitValue = 0 THEN {{1, 2}} ELSE {{}}) : x' = p
-Prop == <>(x = 1)
-====
-"
-        );
-        let cfg = "INIT Init\nNEXT Next\nPROPERTY Prop\n";
-        let path = dir.write("LiveIOExec.tla", &tla);
-        let prog = Program::load(&path, &[]).unwrap();
-        let cfg = tlx_front::cfg::parse_cfg(cfg).unwrap();
-        let ip = Interp::new(prog, cfg).unwrap();
-        let _model = crate::InterpModel::new(ip.clone()).unwrap();
-        assert!(!marker.exists(), "startup split / liveness::leaves must not run IOExec");
-    }
-
-    /// Concurrent `without_effects` (e.g. a `TLX_PARANOID=1` worker) must
-    /// suppress its own dry `TLCSet("exit", TRUE)` without ever erasing another
-    /// worker's real `TLCSet("exit", TRUE)`.
-    #[test]
-    fn dry_eval_does_not_erase_concurrent_worker_exit_request() {
-        let body = "\
-EXTENDS TLC
-TriggerExit == TLCSet(\"exit\", TRUE)
-";
-        let ip = interp_with("DryExitRace", body);
-        let trigger = call_expr(&ip, "TriggerExit");
-        let b1 = Arc::new(std::sync::Barrier::new(2));
-        let b2 = Arc::new(std::sync::Barrier::new(2));
-
-        let ip_dry = Arc::clone(&ip);
-        let trig_dry = trigger.clone();
-        let b1_dry = Arc::clone(&b1);
-        let b2_dry = Arc::clone(&b2);
-        let dry_thread = std::thread::spawn(move || {
-            ip_dry.without_effects(|| {
-                b1_dry.wait();
-                b2_dry.wait();
-                assert_eq!(ip_dry.eval(&trig_dry, &Env::default(), &Ctx::NONE).unwrap(), Value::TRUE);
-            });
-        });
-
-        b1.wait();
-        assert_eq!(ip.eval(&trigger, &Env::default(), &Ctx::NONE).unwrap(), Value::TRUE);
-        assert!(ip.exit_requested());
-        b2.wait();
-
-        dry_thread.join().unwrap();
-        assert!(ip.exit_requested(), "dry thread drop must not erase concurrent worker's exit request");
-    }
-
-    /// Function sets with huge domains and singleton ranges (`[D -> {FALSE}]`)
-    /// have cardinality 1, so fuel must account for domain preparation and
-    /// function width before materializing `D` or building wide functions.
-    #[test]
-    fn fcn_set_large_domain_singleton_range_aborts_before_materialization() {
-        let body = "\
-EXTENDS Integers, FiniteSetsExt
-VARIABLE x
-Small == \\E f \\in [SUBSET (1..5) -> {FALSE}] : f[{}] = FALSE
-Wide == \\E f \\in [1..100 -> {FALSE}] : f[1] = FALSE
-Huge == \\E f \\in [SUBSET (1..22) -> {FALSE}] : f[{}] = FALSE
-Nested == \\E g \\in [[SUBSET (1..22) -> {FALSE}] -> {TRUE}] : g \\in {}
-KSubHuge == \\E s \\in kSubset(4194304, SUBSET (1..22)) : s = {}
-CapHuge == \\E s \\in (SUBSET (1..22) \\cap {}) : TRUE
-Init == x \\in {}
-Next == \\E f \\in [SUBSET (1..22) -> {FALSE}] : x' = f[{}]
-";
-        let ip = interp_with("FcnSetDomFuel", body);
-
-        // Small domains with reduced fuel abort cleanly without poisoning const_cache,
-        // and subsequent unlimited evaluation succeeds.
-        for name in ["Small", "Wide"] {
-            let def = ip.root_def(name).unwrap();
-            let call = call_expr(&ip, name);
-            let err = ip.eval_pure_bounded(&call, &Env::default(), 50).unwrap_err();
-            assert!(err.is_fuel_exhausted(), "{name} must exhaust reduced fuel, got: {err}");
-            assert!(!ip.const_def_evaluated(def), "{name} must not poison const_cache");
-            assert_eq!(ip.eval(&call, &Env::default(), &Ctx::NONE).unwrap(), Value::TRUE);
-        }
-
-        // Production fuel refuses exponential domains before materialization.
-        for name in ["Huge", "Nested", "KSubHuge", "CapHuge"] {
-            let call = call_expr(&ip, name);
-            let err = ip.eval_pure_bounded(&call, &Env::default(), Interp::CONST_FOLD_EVAL_FUEL).unwrap_err();
-            assert!(err.is_fuel_exhausted(), "{name} must exhaust production fuel, got: {err}");
-        }
-
-        // Action splitting falls back cleanly without materializing SUBSET (1..22).
-        let actions = ip.split_actions(&call_expr(&ip, "Next"), None);
-        assert_eq!(actions.len(), 1);
-
-        // Streaming function-set width check: domain preparation (40) fits in 60,
-        // then building the first 40-key function exceeds remaining fuel (20).
-        let wide_fcn_set = tlx_value::ops::fcn_set(&tlx_value::ops::interval(1, 40), &tlx_value::ops::interval(0, 1)).unwrap();
-        let err = ip.with_eval_fuel(60, || tlx_value::ops::for_each_enumerated(&wide_fcn_set, &mut |_| Ok(true))).unwrap_err();
-        assert!(err.to_string().contains("step budget exhausted"), "width charge must abort, got: {err}");
-    }
-
-    /// Hashing a lazy memo key (`(1..260) \X (1..260)`) inside `LazyMemo`
-    /// during startup action splitting or bounded `keep_lazy`/`strict` calls
-    /// must never panic in `Value::hash` or `Value::eq`, and unlimited
-    /// evaluation must still compute `F[Grid] = 1`.
-    #[test]
-    fn lazy_memo_key_does_not_panic_during_bounded_probes() {
-        let body = "\
-EXTENDS Integers, FiniteSets
-VARIABLE x
-Grid == (1..260) \\X (1..260)
-F[t \\in SUBSET Grid] == IF Cardinality(t) = 0 THEN 0 ELSE 1 + F[{}]
-App == F[Grid]
-Init == x \\in {}
-Next == \\E i \\in 1..(F[Grid] + 1) : x' = i
-";
-        let ip = interp_with("LazyMemoKeyFuel", body);
-
-        // Production-fuel action splitting must not panic on F[Grid] insertion.
-        let actions = ip.split_actions(&call_expr(&ip, "Next"), None);
-        assert!(!actions.is_empty());
-
-        // Bounded lookups/insertions in BOTH strict (`keep_lazy = false`) and
-        // `keep_lazy = true` modes must not panic on lazy keys, even with tight
-        // remaining fuel.
-        let f_val = ip.eval(&call_expr(&ip, "F"), &Env::default(), &Ctx::NONE.lazy(true)).unwrap();
-        let grid_val = ip.eval(&call_expr(&ip, "Grid"), &Env::default(), &Ctx::NONE).unwrap();
-        for keep_lazy in [false, true] {
-            let res = ip.with_eval_fuel(Interp::SPLIT_EVAL_FUEL, || tlx_value::ops::apply_with_lazy(&f_val, &grid_val, keep_lazy));
-            assert_eq!(res.unwrap(), Value::Int(1));
-        }
-
-        // Unlimited evaluation still computes `F[Grid] = 1` cleanly.
-        assert_eq!(ip.eval(&call_expr(&ip, "App"), &Env::default(), &Ctx::NONE).unwrap(), Value::Int(1));
-
-        // Subsequent bounded probes after unlimited caching of normalized Grid
-        // must also succeed without panicking across both memo modes.
-        for keep_lazy in [false, true] {
-            let res = ip.with_eval_fuel(Interp::SPLIT_EVAL_FUEL, || tlx_value::ops::apply_with_lazy(&f_val, &grid_val, keep_lazy));
-            assert_eq!(res.unwrap(), Value::Int(1));
-        }
-    }
-
-    /// `AreConnectedIn` must prepare query keys through the same fallible path
-    /// as stored graph nodes so lazy query arguments never panic in `Value::hash`
-    /// under bounded probes, and unlimited evaluation still yields `TRUE`.
-    #[test]
-    fn graph_are_connected_in_lazy_query_does_not_panic_under_fuel() {
-        let body = "\
-EXTENDS Graphs
-VARIABLE x
-Grid == (1..100) \\X (1..100)
-G == [node |-> {Grid}, edge |-> {}]
-A == AreConnectedIn(Grid, Grid, G)
-Init == x \\in {}
-Next == \\E i \\in (IF A THEN {1, 2} ELSE {}) : x' = i
-";
-        let ip = interp_with("GraphConnectedFuel", body);
-
-        // Production-fuel action splitting must not panic on query lookup.
-        let actions = ip.split_actions(&call_expr(&ip, "Next"), None);
-        assert!(!actions.is_empty());
-
-        // Tight reduced fuel where Graph::new finishes storing Grid and the
-        // query lookup runs out of fuel must return FuelExhausted cleanly and
-        // leave const_cache unpoisoned.
-        let ip_tight = interp_with("GraphConnectedFuelTight", body);
-        let a_def = ip_tight.root_def("A").unwrap();
-        let a_call = call_expr(&ip_tight, "A");
-        let err = ip_tight.eval_pure_bounded(&a_call, &Env::default(), 55_000).unwrap_err();
-        assert!(err.is_fuel_exhausted(), "expected fuel exhaustion on query key prep, got: {err}");
-        assert!(!ip_tight.const_def_evaluated(a_def), "aborted AreConnectedIn must not poison const_cache");
-        assert_eq!(ip_tight.eval(&a_call, &Env::default(), &Ctx::NONE).unwrap(), Value::TRUE);
-    }
-
-    /// `SimplePath` must charge fuel before allocating each emitted path so
-    /// factorial path generation on complete graphs aborts cleanly during
-    /// startup probes while unlimited evaluation still returns all paths.
-    #[test]
-    fn graph_simple_path_aborts_before_factorial_allocation() {
-        let body = "\
-EXTENDS Integers, FiniteSets, Graphs
-VARIABLE x
-Small == Cardinality(SimplePath([node |-> 1..6, edge |-> (1..6) \\X (1..6)]))
-Init == x \\in {}
-Next == \\E p \\in SimplePath([node |-> 1..12, edge |-> (1..12) \\X (1..12)]) : x' = Len(p)
-";
-        let ip = interp_with("GraphSimplePathFuel", body);
-
-        // Small complete graph with reduced fuel aborts without poisoning cache.
-        let small_def = ip.root_def("Small").unwrap();
-        let small_call = call_expr(&ip, "Small");
-        let err = ip.eval_pure_bounded(&small_call, &Env::default(), 200).unwrap_err();
-        assert!(err.is_fuel_exhausted(), "Small SimplePath must exhaust reduced fuel, got: {err}");
-        assert!(!ip.const_def_evaluated(small_def), "aborted SimplePath must not poison const_cache");
-        // sum_{k=1..6} P(6, k) = 6 + 30 + 120 + 360 + 720 + 720 = 1956
-        assert_eq!(ip.eval(&small_call, &Env::default(), &Ctx::NONE).unwrap(), Value::Int(1956));
-
-        // Complete graph on 1..12 has > 12! simple paths; action splitting must
-        // abort cleanly on fuel and fall back to the unsplit Next action.
-        let actions = ip.split_actions(&call_expr(&ip, "Next"), None);
-        assert_eq!(actions.len(), 1);
-    }
-
-    /// Structurally hashable built-in sets (`Nat`, `Int`, `STRING`, `Seq`) —
-    /// both top-level and nested inside graph nodes — must keep working in
-    /// unlimited graph queries while `Seq` of a lazy set remains fuel-bounded.
-    #[test]
-    fn graph_builtin_infinite_set_nodes_preserved_in_unlimited_eval() {
-        let body = "\
-EXTENDS Graphs
-G == [node |-> {Nat}, edge |-> {}]
-A == IsStronglyConnected(G)
-B == AreConnectedIn(Nat, Nat, G)
-Nested == [node |-> {<<Nat, Seq(Int)>>, [a |-> STRING]}, edge |-> {<<<<Nat, Seq(Int)>>, [a |-> STRING]>>}]
-C == AreConnectedIn(<<Nat, Seq(Int)>>, [a |-> STRING], Nested)
-Grid == (1..100) \\X (1..100)
-SeqGrid == AreConnectedIn(Seq(Grid), Seq(Grid), [node |-> {Seq(Grid)}, edge |-> {}])
-";
-        let ip = interp_with("GraphBuiltinNodes", body);
-        assert_eq!(ip.eval(&call_expr(&ip, "A"), &Env::default(), &Ctx::NONE).unwrap(), Value::TRUE);
-        assert_eq!(ip.eval(&call_expr(&ip, "B"), &Env::default(), &Ctx::NONE).unwrap(), Value::TRUE);
-        assert_eq!(ip.eval(&call_expr(&ip, "C"), &Env::default(), &Ctx::NONE).unwrap(), Value::TRUE);
-
-        // `Seq` over a lazy set prepares its inner base fallibly under fuel.
-        let sg_def = ip.root_def("SeqGrid").unwrap();
-        let sg_call = call_expr(&ip, "SeqGrid");
-        let err = ip.eval_pure_bounded(&sg_call, &Env::default(), 55_000).unwrap_err();
-        assert!(err.is_fuel_exhausted(), "expected fuel exhaustion on Seq(Grid), got: {err}");
-        assert!(!ip.const_def_evaluated(sg_def), "aborted Seq(Grid) must not poison const_cache");
-        assert_eq!(ip.eval(&sg_call, &Env::default(), &Ctx::NONE).unwrap(), Value::TRUE);
-    }
-}
+#[path = "run_tests.rs"]
+mod run_state_tests;

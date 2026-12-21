@@ -41,7 +41,7 @@ pub use enumerate::{
 };
 pub use fcns::{
     apply, apply_ref, apply_tuple_ref, apply_with_lazy, domain, except, fcn_domain_index, fcn_merge, field, field_ref, select,
-    select_with_lazy, single_fcn,
+    select_with_lazy, single_fcn, wrap_except,
 };
 pub use ksubset::ksubset;
 pub use member::member;

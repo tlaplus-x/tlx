@@ -778,7 +778,7 @@ initial states first and reports 2115 / exit 75 if there are any.
 |---|---|
 | Total order, equality, typed model values (§1.2, §2) | `tlx_value::order::{cmp_tlc, eq_tlc}` |
 | Intern order (§1.3) | `tlx-value/src/intern.rs`; `intern_cfg`, `intern_sources` in `tlx-eval/src/interp/cfg.rs`; `Program::sany_file_orders`; startup constants: `Program::tlc_constant_defn_order`, `Interp::eval_constant_defns` |
-| Lazy sets and enumeration order (§1.5) | `tlx-value/src/ops/` (`enumerate.rs`, `sets.rs`), `tlx-value/src/lazy.rs`, `tlx-eval/src/lazy.rs` |
+| Lazy sets and enumeration order (§1.5) | `tlx-value/src/ops/` (`enumerate.rs`, `sets.rs`), `tlx-value/src/lazy.rs`, `tlx-eval/src/lazy/` |
 | CHOOSE (§3) | `tlx-eval/src/eval.rs` |
 | Integers (§4) | `tlx_value::arith`, `div_floor` flag in `Interp` |
 | Action splitting, Init/Next enumeration (§5.1-5.3) | `Interp::split_actions`, `tlx-eval/src/enumerate.rs` |
@@ -787,5 +787,5 @@ initial states first and reports 2115 / exit 75 if there are any.
 | Fingerprints (§6) | `tlx-value/src/fingerprint.rs` |
 | Standard modules (§7) | `tlx-sema/src/builtins.rs`, `tlx-eval/src/builtins.rs`, `natives.rs`, `bags.rs`, `natives/json.rs` |
 | Random streams (§7) | `tlx-eval/src/random.rs` (`JavaRandom`) |
-| Lazy evaluation (§8, item 11) | `Ctx::keep_lazy` in `tlx-eval/src/eval/context.rs`, `force_kept` in `tlx-eval/src/apply.rs`; `tlx-eval/src/lazy.rs` |
+| Lazy evaluation (§8, item 11) | `Ctx::keep_lazy` in `tlx-eval/src/eval/context.rs`, `force_kept` in `tlx-eval/src/apply.rs`; `tlx-eval/src/lazy/` |
 | cfg binding (§9) | `tlx-front/src/cfg/mod.rs`, `tlx-sema/src/resolve/mod.rs`, `tlx-eval/src/interp/cfg.rs`, `load_model` in `tlx-cli/src/load.rs`, `no_next` in `tlx-cli/src/check.rs` |
