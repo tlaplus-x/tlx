@@ -8,9 +8,9 @@ use std::sync::Mutex;
 use tlx_base::hash::IdMap;
 
 use super::concrete::{at_point, violation, Concrete, GcHook, NO_STATE};
-use super::{LiveInput, LiveResult};
+use super::{retry_store_gc, LiveInput, LiveResult};
 use crate::live::LiveStats;
-use crate::{AtomBits, ErrorContext, ExpandedBatch, Model, ModelError, Options, Outcome, Report, SearchObserver};
+use crate::{AtomBits, ErrorContext, ExpandedBatch, Model, ModelError, Options, Outcome, Report, SearchObserver, StoreGc};
 
 /// The liveness predicates of a spec evaluated on the states of a search as
 /// TLC evaluates them during its search (Worker.doNextCheckLiveness,
@@ -43,6 +43,7 @@ pub trait SearchAtoms<S>: Sync {
 struct LiveErrors<'a, M: Model> {
     atoms: &'a dyn SearchAtoms<M::State>,
     early: Option<Mutex<Early<'a, M>>>,
+    gc: Option<&'a dyn StoreGc<M::State>>,
 }
 
 /// TLC's products during the search (see `LiveErrors`).
@@ -181,7 +182,9 @@ impl<M: Model> SearchObserver<M::State> for LiveErrors<'_, M> {
     }
 
     fn on_init_gc(&self, s: &M::State, k: u64, park: &mut dyn FnMut(&[&M::State], bool) -> bool) -> Result<(), ModelError> {
-        self.atoms.init(s).map_err(|e| e.within(ErrorContext::Liveness))?;
+        let roots = [s];
+        retry_store_gc(self.gc, || self.atoms.init(s), |force_drop| park(&roots, force_drop))
+            .map_err(|e| e.within(ErrorContext::Liveness))?;
         if let Some(e) = &self.early {
             e.lock().unwrap().init_gc(s, k as u32, park);
         }
@@ -195,8 +198,12 @@ impl<M: Model> SearchObserver<M::State> for LiveErrors<'_, M> {
         park: &mut dyn FnMut(&[&M::State], bool) -> bool,
     ) -> Result<(), ModelError> {
         let succ: Vec<M::State> = batch.admitted.iter().map(|(t, ..)| t.clone()).collect();
+        let mut roots: Vec<&M::State> = Vec::with_capacity(1 + succ.len());
+        roots.push(s);
+        roots.extend(succ.iter());
         let mut check = || {
-            let live = self.atoms.expanded(s, &succ).map_err(|e| e.within(ErrorContext::Liveness));
+            let live = retry_store_gc(self.gc, || self.atoms.expanded(s, &succ), |force_drop| park(&roots, force_drop))
+                .map_err(|e| e.within(ErrorContext::Liveness));
             if live.is_ok() {
                 self.check_early_gc(s, batch, park)
             } else {
@@ -269,7 +276,7 @@ pub fn find_error<'a, M: Model>(
         Mutex::new(Early { cx: Concrete::new(m, bits), checker, pending: IdMap::default(), off: false, fired: None })
     });
     let workers = if early.is_some() { 1 } else { opts.workers };
-    let lm = LiveErrors { atoms, early };
+    let lm = LiveErrors { atoms, early, gc: m.caps().gc };
     let is_live_error = |r: &Report<M::State>| matches!(&r.outcome, Outcome::Error(e) if matches!(e.context, ErrorContext::Liveness));
     before_search();
     // (TLC's products depend on the order of its search: one worker.)
@@ -289,4 +296,130 @@ pub fn find_error<'a, M: Model>(
         fired.map(|(prop, lasso)| Fired { cx, prop, lasso })
     });
     Some(Found { report: r, fired })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{ErrorKind, GcResult};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct TestModel;
+
+    impl Model for TestModel {
+        type State = u32;
+        crate::model_without_checks!();
+        fn init_states(&self, _out: &mut dyn FnMut(u32)) -> Result<(), ModelError> {
+            Ok(())
+        }
+        fn successors(&self, _s: &u32, _out: &mut dyn FnMut(u32, u32) -> bool) -> Result<(), ModelError> {
+            Ok(())
+        }
+        fn fingerprint(&self, s: &u32) -> u64 {
+            *s as u64
+        }
+        fn check_invariants(&self, _s: &u32) -> Result<Option<usize>, ModelError> {
+            Ok(None)
+        }
+        fn invariant_names(&self) -> &[String] {
+            &[]
+        }
+        fn action_names(&self) -> &[String] {
+            &[]
+        }
+        fn render(&self, s: &u32) -> String {
+            s.to_string()
+        }
+    }
+
+    struct MockGc {
+        marked_full: AtomicBool,
+    }
+
+    impl StoreGc<u32> for MockGc {
+        fn enter_scope(&self) -> Box<dyn std::any::Any + Send + Sync> {
+            Box::new(())
+        }
+        fn needs_gc(&self) -> bool {
+            false
+        }
+        fn mark_full(&self) {
+            self.marked_full.store(true, Ordering::SeqCst);
+        }
+        fn mark_state(&self, _s: &u32, _mark: &mut dyn FnMut(u64)) {}
+        fn mark_words(&self, _words: &[u64], _mark: &mut dyn FnMut(u64)) {}
+        fn collect(&self, visit_roots: &mut dyn FnMut(&mut dyn FnMut(u64)) -> Result<(), String>) -> Result<GcResult, String> {
+            visit_roots(&mut |_| {})?;
+            Ok(GcResult::default())
+        }
+    }
+
+    struct FirstStoreFullAtoms {
+        init_calls: AtomicUsize,
+        expanded_calls: AtomicUsize,
+    }
+
+    impl FirstStoreFullAtoms {
+        fn new() -> Self {
+            Self { init_calls: AtomicUsize::new(0), expanded_calls: AtomicUsize::new(0) }
+        }
+    }
+
+    impl SearchAtoms<u32> for FirstStoreFullAtoms {
+        fn init(&self, _s: &u32) -> Result<(), ModelError> {
+            if self.init_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(ModelError::of_kind(ErrorKind::StoreFull, "atoms init store full"));
+            }
+            Ok(())
+        }
+        fn expanded(&self, _s: &u32, _succ: &[u32]) -> Result<(), ModelError> {
+            if self.expanded_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(ModelError::of_kind(ErrorKind::StoreFull, "atoms expanded store full"));
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn live_errors_retries_atoms_through_park_with_all_roots() {
+        let atoms = FirstStoreFullAtoms::new();
+        let gc = MockGc { marked_full: AtomicBool::new(false) };
+        let lm = LiveErrors::<TestModel> { atoms: &atoms, early: None, gc: Some(&gc) };
+
+        let parks = std::cell::RefCell::new(Vec::<Vec<u32>>::new());
+        let mut park = |roots: &[&u32], _force_drop: bool| {
+            parks.borrow_mut().push(roots.iter().map(|r| **r).collect());
+            true
+        };
+        lm.on_init_gc(&5, 0, &mut park).expect("init retried after park");
+        assert_eq!(atoms.init_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(parks.borrow().as_slice(), [vec![5]], "init retry roots only the initial state");
+
+        let admitted = [(5u32, 0u32, 5u64), (6, 0, 6), (7, 0, 7)];
+        let batch = ExpandedBatch { admitted: &admitted, deferred_queued: 0, rejected_staged: &[], rejected_states: &[] };
+        lm.on_expanded_gc(&5, &batch, &mut park).expect("expanded retried after park");
+        assert_eq!(atoms.expanded_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(parks.borrow()[1], vec![5, 5, 6, 7], "expanded retry roots s and every successor");
+        assert!(!gc.marked_full.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn live_errors_reports_liveness_store_full_when_park_refuses() {
+        let atoms = FirstStoreFullAtoms::new();
+        let gc = MockGc { marked_full: AtomicBool::new(false) };
+        let lm = LiveErrors::<TestModel> { atoms: &atoms, early: None, gc: Some(&gc) };
+        let mut park = |_roots: &[&u32], _force_drop: bool| false;
+
+        let err = lm.on_init_gc(&5, 0, &mut park).expect_err("park refusal propagates StoreFull");
+        assert!(err.is_store_full(), "expected StoreFull, got: {err}");
+        assert_eq!(err.context, ErrorContext::Liveness);
+        assert_eq!(atoms.init_calls.load(Ordering::SeqCst), 1);
+
+        let admitted = [(6u32, 0u32, 6u64), (7, 0, 7)];
+        let batch = ExpandedBatch { admitted: &admitted, deferred_queued: 0, rejected_staged: &[], rejected_states: &[] };
+        let err = lm.on_expanded_gc(&5, &batch, &mut park).expect_err("park refusal propagates StoreFull");
+        assert!(err.is_store_full(), "expected StoreFull, got: {err}");
+        assert_eq!(err.context, ErrorContext::Liveness);
+        assert_eq!(atoms.expanded_calls.load(Ordering::SeqCst), 1);
+    }
 }

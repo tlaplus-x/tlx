@@ -105,22 +105,7 @@ fn find_initial<M: Model>(m: &M, store_gc: Option<&dyn StoreGc<M::State>>, first
         if m.fingerprint(&s) != first {
             return Ok(None);
         }
-        let admitted = match store_gc {
-            Some(_) => m.constraint_gc(&s, &mut |_| collect(&[&s])),
-            None => m.constraint(&s),
-        };
-        match admitted {
-            Ok(true) => Ok(Some(s)),
-            Ok(false) => Ok(None),
-            Err(e) if e.is_store_full() => {
-                if let Some(gc) = store_gc {
-                    gc.mark_full();
-                }
-                Err(e)
-            }
-            Err(e) if e.is_layout_miss() => Err(e),
-            Err(_) => Ok(None),
-        }
+        Ok(crate::replay::init_constraint_admitted(m, store_gc, &s, collect)?.then_some(s))
     };
     let init = crate::replay::find_init_state(m, store_gc, &mut retained, &mut accept)?;
     if let Some(e) = init.error {
@@ -172,21 +157,8 @@ fn lift_step<M: Model>(
         if m.fingerprint(&t) != step.target_fp {
             return Ok(None);
         }
-        let admitted = match store_gc {
-            Some(_) => crate::model::admits_gc(m, cur, &t, &mut |_| collect(&[&t])),
-            None => crate::admits(m, cur, &t),
-        };
-        match admitted {
-            Ok(true) => {}
-            Ok(false) => return Ok(None),
-            Err(e) if e.is_store_full() => {
-                if let Some(gc) = store_gc {
-                    gc.mark_full();
-                }
-                return Err(e);
-            }
-            Err(e) if e.is_layout_miss() => return Err(e),
-            Err(_) => return Ok(None),
+        if !crate::replay::step_admitted(m, store_gc, cur, &t, collect)? {
+            return Ok(None);
         }
         if let Some(a) = check_atoms {
             match eval_action_bits(a, store_gc, cur, &t, collect) {
