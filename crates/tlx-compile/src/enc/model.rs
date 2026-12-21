@@ -755,11 +755,163 @@ impl EncModel {
     }
 }
 
+/// Maximum retained backing capacity per worker-thread symmetry/view scratch
+/// cell (`256 KiB`, matching `FactorScratch::MAX_SCRATCH_POOL_BYTES`).
+pub(super) const MAX_TLS_SCRATCH_BYTES: usize = 256 * 1024;
+
+pub(super) trait ScratchBuf {
+    /// Heap backing bytes currently retained across this scratch cell's buffers.
+    fn retained_bytes(&self) -> usize;
+    /// Release all retained heap backing capacity.
+    fn release_memory(&mut self);
+    /// Drop oversized outlier backing capacity above [`MAX_TLS_SCRATCH_BYTES`].
+    #[inline]
+    fn trim_to_cap(&mut self) {
+        if self.retained_bytes() > MAX_TLS_SCRATCH_BYTES {
+            self.release_memory();
+        }
+    }
+}
+
+#[inline]
+fn vec_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+impl ScratchBuf for (Vec<u64>, Vec<u64>) {
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        vec_bytes(&self.0).saturating_add(vec_bytes(&self.1))
+    }
+
+    #[inline]
+    fn release_memory(&mut self) {
+        self.0 = Vec::new();
+        self.1 = Vec::new();
+    }
+}
+
+impl ScratchBuf for (Vec<u64>, Vec<u64>, Vec<u64>) {
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        vec_bytes(&self.0).saturating_add(vec_bytes(&self.1)).saturating_add(vec_bytes(&self.2))
+    }
+
+    #[inline]
+    fn release_memory(&mut self) {
+        self.0 = Vec::new();
+        self.1 = Vec::new();
+        self.2 = Vec::new();
+    }
+}
+
+impl ScratchBuf for (Vec<u64>, Vec<u64>, Vec<u16>) {
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        vec_bytes(&self.0).saturating_add(vec_bytes(&self.1)).saturating_add(vec_bytes(&self.2))
+    }
+
+    #[inline]
+    fn release_memory(&mut self) {
+        self.0 = Vec::new();
+        self.1 = Vec::new();
+        self.2 = Vec::new();
+    }
+}
+
+/// Bounded per-worker scratch container that participates in
+/// `tlx_runtime::cache_mem` Stage 1 pressure relief and drops outlier backing
+/// allocations (`> MAX_TLS_SCRATCH_BYTES`) on every exit path (including
+/// errors and unwinding).
+pub(super) struct TlsScratch<T> {
+    epoch: u64,
+    marked: bool,
+    buf: T,
+}
+
+impl<T: ScratchBuf> TlsScratch<T> {
+    pub(super) const fn new(buf: T) -> Self {
+        Self { epoch: 0, marked: false, buf }
+    }
+
+    #[inline]
+    pub(super) fn with_mut<R>(&mut self, f: impl FnOnce(&mut T) -> R) -> R {
+        let cur = tlx_runtime::cache_mem::epoch();
+        if self.epoch != cur {
+            self.buf.release_memory();
+            self.marked = false;
+            self.epoch = cur;
+        }
+        struct Guard<'a, T: ScratchBuf>(&'a mut TlsScratch<T>);
+        impl<T: ScratchBuf> Drop for Guard<'_, T> {
+            #[inline]
+            fn drop(&mut self) {
+                self.0.buf.trim_to_cap();
+                if !self.0.marked && self.0.buf.retained_bytes() > 0 {
+                    self.0.marked = true;
+                    tlx_runtime::cache_mem::mark_populated();
+                }
+            }
+        }
+        let guard = Guard(self);
+        f(&mut guard.0.buf)
+    }
+
+    #[cfg(test)]
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.buf.retained_bytes()
+    }
+}
+
+/// Per-worker mixed-mode native call state, tracked alongside the owning
+/// `EncModel` id, value-store GC generation, and `cache_mem` pressure epoch.
+pub(super) struct MixedTls {
+    model_id: u64,
+    gc_gen: u64,
+    epoch: u64,
+    marked: bool,
+    pub(super) cx: MixedCx,
+}
+
+impl MixedTls {
+    fn new() -> Self {
+        Self { model_id: 0, gc_gen: 0, epoch: 0, marked: false, cx: MixedCx::new() }
+    }
+
+    #[inline]
+    pub(super) fn prepare(&mut self, model_id: u64, gc_gen: u64) {
+        let cur = tlx_runtime::cache_mem::epoch();
+        if self.epoch != cur {
+            // Stage 1 pressure relief: drop cached decoded states and any
+            // retained MixedCx arena/scratch backing capacity.
+            self.cx = MixedCx::new();
+            self.model_id = model_id;
+            self.gc_gen = gc_gen;
+            self.epoch = cur;
+            self.marked = false;
+            return;
+        }
+        if self.model_id != model_id || self.gc_gen != gc_gen {
+            self.model_id = model_id;
+            self.gc_gen = gc_gen;
+            self.cx.cache.clear();
+        }
+    }
+
+    #[inline]
+    pub(super) fn note_used(&mut self) {
+        if !self.marked {
+            self.marked = true;
+            tlx_runtime::cache_mem::mark_populated();
+        }
+    }
+}
+
 thread_local! {
     /// The mixed-mode state of this worker's native calls, the id of the
-    /// `EncModel` whose layout its decoded-state cache is for, and the value
-    /// store GC generation it was populated under.
-    static MIXED: RefCell<(u64, u64, MixedCx)> = RefCell::new((0, 0, MixedCx::new()));
+    /// `EncModel` whose layout its decoded-state cache is for, the value-store
+    /// GC generation, and the `cache_mem` pressure epoch it was populated under.
+    static MIXED: RefCell<MixedTls> = RefCell::new(MixedTls::new());
     /// Un-emitted compiled/encoded states currently being streamed to `out` on
     /// this worker thread, kept here so mid-action GC safepoints mark their
     /// `Shape::Ref` handles.
@@ -1126,5 +1278,105 @@ mod census_tests {
             let row = json.split(&marker).nth(1).expect("named predicate tally").split("\"name\"").next().unwrap();
             assert!(row.contains("\"ir\":1"), "{name}: {row}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tls_tests {
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn cache_mem_shrink_evicts_mixed_tls_cache() {
+        let _guard = crate::exec::PressureGuard::lock();
+        let v1 = MIXED.with(|m| {
+            let mut m = m.borrow_mut();
+            m.prepare(7, 0);
+            m.note_used();
+            m.cx.cache.get(&[1, 2], |_| vec![Value::Int(42)])
+        });
+        assert_eq!(Arc::strong_count(&v1), 2, "MIXED StateCache must hold one reference before shrink");
+        assert!(tlx_runtime::cache_mem::has_populated(), "using MIXED must signal cache_mem");
+
+        assert!(tlx_runtime::cache_mem::shrink(), "cache_mem::shrink must advance epoch when MIXED is populated");
+
+        let v2 = MIXED.with(|m| {
+            let mut m = m.borrow_mut();
+            m.prepare(7, 0);
+            assert_eq!(Arc::strong_count(&v1), 1, "prepare after cache_mem::shrink must evict prior MixedCx cache");
+            m.cx.cache.get(&[1, 2], |_| vec![Value::Int(42)])
+        });
+        assert!(!Arc::ptr_eq(&v1, &v2), "post-shrink lookup must re-decode");
+    }
+
+    #[test]
+    fn tls_scratch_caps_outliers_and_shrinks_on_cache_mem() {
+        let _guard = crate::exec::PressureGuard::lock();
+        let outlier_u64s = (MAX_TLS_SCRATCH_BYTES / std::mem::size_of::<u64>()) + 256;
+
+        // 1. ORBIT_BUF: retains in-budget capacity, drops > 256 KiB outliers
+        //    (normal and unwind), and shrinks on cache_mem::shrink().
+        let (_, retained) = symmetry::with_orbit_buf_for_test(|(a, b)| {
+            a.resize(32, 1);
+            b.resize(32, 2);
+        });
+        assert!(retained > 0 && retained <= MAX_TLS_SCRATCH_BYTES);
+        assert!(tlx_runtime::cache_mem::has_populated());
+        assert!(tlx_runtime::cache_mem::shrink());
+        let (cap_after_shrink, _) = symmetry::with_orbit_buf_for_test(|(a, b)| (a.capacity(), b.capacity()));
+        assert_eq!(cap_after_shrink, (0, 0), "ORBIT_BUF must release backing after cache_mem::shrink");
+        let (_, after_outlier) = symmetry::with_orbit_buf_for_test(|(a, _)| a.resize(outlier_u64s, 9));
+        assert_eq!(after_outlier, 0, "ORBIT_BUF must not retain > 256 KiB outlier");
+        assert!(catch_unwind(AssertUnwindSafe(|| {
+            symmetry::with_orbit_buf_for_test(|(a, _)| {
+                a.resize(outlier_u64s, 9);
+                panic!("unwind outlier");
+            });
+        }))
+        .is_err());
+        assert_eq!(symmetry::orbit_buf_retained_bytes(), 0, "ORBIT_BUF must release outlier on unwind");
+
+        // 2. SEMI_BUF
+        let (_, retained) = symmetry::with_semi_buf_for_test(|(a, b, c)| {
+            a.resize(16, 1);
+            b.resize(16, 2);
+            c.resize(16, 3);
+        });
+        assert!(retained > 0 && retained <= MAX_TLS_SCRATCH_BYTES);
+        assert!(tlx_runtime::cache_mem::shrink());
+        let (cap_after_shrink, _) = symmetry::with_semi_buf_for_test(|(a, b, c)| (a.capacity(), b.capacity(), c.capacity()));
+        assert_eq!(cap_after_shrink, (0, 0, 0), "SEMI_BUF must release backing after cache_mem::shrink");
+        let (_, after_outlier) = symmetry::with_semi_buf_for_test(|(_, _, c)| c.resize(outlier_u64s, 7));
+        assert_eq!(after_outlier, 0, "SEMI_BUF must not retain > 256 KiB outlier");
+        assert_eq!(symmetry::semi_buf_retained_bytes(), 0);
+
+        // 3. PERM_BUF
+        let (_, retained) = sym_view::with_perm_buf_for_test(|(a, b, img)| {
+            a.resize(16, 1);
+            b.resize(16, 2);
+            img.resize(16, 3);
+        });
+        assert!(retained > 0 && retained <= MAX_TLS_SCRATCH_BYTES);
+        assert!(tlx_runtime::cache_mem::shrink());
+        let (cap_after_shrink, _) = sym_view::with_perm_buf_for_test(|(a, b, img)| (a.capacity(), b.capacity(), img.capacity()));
+        assert_eq!(cap_after_shrink, (0, 0, 0), "PERM_BUF must release backing after cache_mem::shrink");
+        let (_, after_outlier) = sym_view::with_perm_buf_for_test(|(a, _, _)| a.resize(outlier_u64s, 5));
+        assert_eq!(after_outlier, 0, "PERM_BUF must not retain > 256 KiB outlier");
+        assert_eq!(sym_view::perm_buf_retained_bytes(), 0);
+
+        // 4. VIEW_BUF
+        let (_, retained) = view::with_view_buf_for_test(|(ext, out)| {
+            ext.resize(16, 1);
+            out.resize(16, 2);
+        });
+        assert!(retained > 0 && retained <= MAX_TLS_SCRATCH_BYTES);
+        assert!(tlx_runtime::cache_mem::shrink());
+        let (cap_after_shrink, _) = view::with_view_buf_for_test(|(ext, out)| (ext.capacity(), out.capacity()));
+        assert_eq!(cap_after_shrink, (0, 0), "VIEW_BUF must release backing after cache_mem::shrink");
+        let (_, after_outlier) = view::with_view_buf_for_test(|(_, out)| out.resize(outlier_u64s, 4));
+        assert_eq!(after_outlier, 0, "VIEW_BUF must not retain > 256 KiB outlier");
+        assert_eq!(view::view_buf_retained_bytes(), 0);
     }
 }

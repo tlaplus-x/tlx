@@ -829,7 +829,7 @@ impl<'c> Compiler<'c> {
                     fx.s1_reads = s1_reads;
                     let a = std::mem::replace(&mut fx.assigned, assigned);
                     let d = std::mem::replace(&mut fx.s1_dec, s1_dec);
-                    fx.spare_s1.push((w, a, d));
+                    fx.recycle_spare_s1((w, a, d));
                     fx.has_s1 = has_s1;
                     fx.batch_emit = batch_emit;
                     fx.cache = cache;

@@ -280,12 +280,12 @@ impl<'c> Compiler<'c> {
             fr.fit(f.frame);
             for (code, slot) in params.iter().zip(&f.params) {
                 if let Err(e) = store_into(fx, code, &mut fr, *slot) {
-                    fx.pool.push(fr);
+                    fx.recycle_frame(fr);
                     return Err(e);
                 }
             }
             if tlx_base::stack::too_deep(fx.depth, super::super::super::eval::MAX_CALL_DEPTH) {
-                fx.pool.push(fr);
+                fx.recycle_frame(fr);
                 return err("compiled recursion too deep");
             }
             if fx.depth == 0 {
@@ -294,7 +294,7 @@ impl<'c> Compiler<'c> {
             if f.budgeted {
                 fx.calls += 1;
                 if fx.calls > super::super::super::eval::MAX_BUDGETED_CALLS {
-                    fx.pool.push(fr);
+                    fx.recycle_frame(fr);
                     return err("compiled recursive function: too many calls");
                 }
             }
@@ -315,7 +315,7 @@ impl<'c> Compiler<'c> {
             fx.depth -= 1;
             fx.consts = consts;
             std::mem::swap(&mut fx.fr, &mut fr);
-            fx.pool.push(fr);
+            fx.recycle_frame(fr);
             r
         };
         Ok(match ty {

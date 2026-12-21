@@ -29,16 +29,28 @@ use crate::types::Typing;
 thread_local! {
     /// Scratch buffers of `EncModel::view_fp`: the extended state and the
     /// VIEW's encoding.
-    static VIEW_BUF: RefCell<(Vec<u64>, Vec<u64>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+    static VIEW_BUF: RefCell<super::TlsScratch<(Vec<u64>, Vec<u64>)>> =
+        const { RefCell::new(super::TlsScratch::new((Vec::new(), Vec::new()))) };
+}
+
+#[cfg(test)]
+pub(super) fn with_view_buf_for_test<R>(f: impl FnOnce(&mut (Vec<u64>, Vec<u64>)) -> R) -> (R, usize) {
+    VIEW_BUF.with(|b| {
+        let mut s = b.borrow_mut();
+        let r = s.with_mut(f);
+        (r, s.retained_bytes())
+    })
+}
+
+#[cfg(test)]
+pub(super) fn view_buf_retained_bytes() -> usize {
+    VIEW_BUF.with(|b| b.borrow().retained_bytes())
 }
 
 /// Borrow the thread-local VIEW output scratch buffer (shared with `sym_view`
 /// for direct projected-VIEW canonicalization without nested borrows).
 pub(super) fn with_view_out_buf<R>(f: impl FnOnce(&mut Vec<u64>) -> R) -> R {
-    VIEW_BUF.with(|b| {
-        let mut b = b.borrow_mut();
-        f(&mut b.1)
-    })
+    VIEW_BUF.with(|b| b.borrow_mut().with_mut(|(_, out)| f(out)))
 }
 
 /// Whether the declared `VIEW` is a bijective full-retention variable tuple
@@ -145,28 +157,28 @@ impl ProjectedOrbit {
             return f(&words[span.clone()]);
         }
         VIEW_BUF.with(|b| {
-            let mut b = b.borrow_mut();
-            let out = &mut b.1;
-            out.clear();
-            out.resize(self.layout.words, 0);
-            for step in &self.copy_steps {
-                match step {
-                    OrbitCopyStep::Words { src, dst_off } => {
-                        out[*dst_off..*dst_off + src.len()].copy_from_slice(&words[src.clone()]);
-                    }
-                    OrbitCopyStep::Field { src, dst } => {
-                        let val = match *src {
-                            FieldLoc::Words(off) => words[off],
-                            FieldLoc::Bits(pos) => pos.extract(words),
-                        };
-                        match *dst {
-                            FieldLoc::Words(off) => out[off] = val,
-                            FieldLoc::Bits(pos) => pos.set_zeroed(out, val),
+            b.borrow_mut().with_mut(|(_, out)| {
+                out.clear();
+                out.resize(self.layout.words, 0);
+                for step in &self.copy_steps {
+                    match step {
+                        OrbitCopyStep::Words { src, dst_off } => {
+                            out[*dst_off..*dst_off + src.len()].copy_from_slice(&words[src.clone()]);
+                        }
+                        OrbitCopyStep::Field { src, dst } => {
+                            let val = match *src {
+                                FieldLoc::Words(off) => words[off],
+                                FieldLoc::Bits(pos) => pos.extract(words),
+                            };
+                            match *dst {
+                                FieldLoc::Words(off) => out[off] = val,
+                                FieldLoc::Bits(pos) => pos.set_zeroed(out, val),
+                            }
                         }
                     }
                 }
-            }
-            f(out)
+                f(out)
+            })
         })
     }
 
@@ -305,13 +317,13 @@ impl ProjectedView {
             }
         }
         VIEW_BUF.with(|b| {
-            let mut b = b.borrow_mut();
-            let out = &mut b.1;
-            self.extract_words(words, out);
-            for &(var, off) in &self.witness_vars {
-                layout.node(var).canonicalize_words(&mut out[off..]);
-            }
-            fp_words(out)
+            b.borrow_mut().with_mut(|(_, out)| {
+                self.extract_words(words, out);
+                for &(var, off) in &self.witness_vars {
+                    layout.node(var).canonicalize_words(&mut out[off..]);
+                }
+                fp_words(out)
+            })
         })
     }
 }
@@ -553,24 +565,24 @@ impl EncModel {
             }
         }
         VIEW_BUF.with(|b| {
-            let mut b = b.borrow_mut();
-            let out = &mut b.1;
-            p.extract_words(words, out);
-            if !p.ref_offsets.is_empty() {
-                if let Some(store) = self.sem.as_ref().and_then(|s| s.store.as_ref()) {
-                    let pin = store.pin();
-                    for &off in &p.ref_offsets {
-                        out[off] = pin.digest(out[off]);
+            b.borrow_mut().with_mut(|(_, out)| {
+                p.extract_words(words, out);
+                if !p.ref_offsets.is_empty() {
+                    if let Some(store) = self.sem.as_ref().and_then(|s| s.store.as_ref()) {
+                        let pin = store.pin();
+                        for &off in &p.ref_offsets {
+                            out[off] = pin.digest(out[off]);
+                        }
                     }
                 }
-            }
-            for &(var, off) in &p.witness_vars {
-                self.layout.node(var).canonicalize_words(&mut out[off..]);
-            }
-            if self.paranoid {
-                self.check_projected_view(p, words, level, out)?;
-            }
-            Ok(fp_words(out))
+                for &(var, off) in &p.witness_vars {
+                    self.layout.node(var).canonicalize_words(&mut out[off..]);
+                }
+                if self.paranoid {
+                    self.check_projected_view(p, words, level, out)?;
+                }
+                Ok(fp_words(out))
+            })
         })
     }
 
@@ -588,29 +600,29 @@ impl EncModel {
         let has_store = self.value_store().is_some();
         let skip_compiled = has_store && Self::transient_fallback();
         VIEW_BUF.with(|b| {
-            let mut b = b.borrow_mut();
-            let (ext, out) = &mut *b;
-            ext.clear();
-            ext.extend_from_slice(words);
-            ext.resize(v.typing.layout.words, 0);
-            out.clear();
-            if has_store {
-                tlx_layout::store::clear_full_hit();
-            }
-            if !skip_compiled && v.compiled(&self.base, ext, level, out) {
-                if self.paranoid {
-                    self.check_compiled_view(v, words, level, out)?;
+            b.borrow_mut().with_mut(|(ext, out)| {
+                ext.clear();
+                ext.extend_from_slice(words);
+                ext.resize(v.typing.layout.words, 0);
+                out.clear();
+                if has_store {
+                    tlx_layout::store::clear_full_hit();
                 }
-            } else {
-                if !skip_compiled && has_store && tlx_layout::store::take_full_hit() {
-                    return Err(self.store_full_error());
+                if !skip_compiled && v.compiled(&self.base, ext, level, out) {
+                    if self.paranoid {
+                        self.check_compiled_view(v, words, level, out)?;
+                    }
+                } else {
+                    if !skip_compiled && has_store && tlx_layout::store::take_full_hit() {
+                        return Err(self.store_full_error());
+                    }
+                    match self.view_interpreted(v, words, level)? {
+                        ViewEncoded::Words(w) => *out = w,
+                        ViewEncoded::Digest(d) => return Ok(fp_words(&[u64::MAX, d])),
+                    }
                 }
-                match self.view_interpreted(v, words, level)? {
-                    ViewEncoded::Words(w) => *out = w,
-                    ViewEncoded::Digest(d) => return Ok(fp_words(&[u64::MAX, d])),
-                }
-            }
-            Ok(self.hash_view_words(v, out))
+                Ok(self.hash_view_words(v, out))
+            })
         })
     }
 

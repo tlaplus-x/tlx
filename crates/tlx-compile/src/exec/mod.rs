@@ -30,7 +30,32 @@ thread_local! {
     /// layout (held, so that its address is not reused) and the state's
     /// words: [0] of current states, [1] of complete next states (kept
     /// apart so that the successors of a state do not evict its memo).
-    static DEF_MEMOS: RefCell<[Vec<DefMemo>; 2]> = const { RefCell::new([Vec::new(), Vec::new()]) };
+    static DEF_MEMOS: RefCell<DefMemoCache> = const { RefCell::new(DefMemoCache::new()) };
+}
+
+struct DefMemoCache {
+    epoch: u64,
+    marked: bool,
+    tables: [Vec<DefMemo>; 2],
+}
+
+impl DefMemoCache {
+    const fn new() -> Self {
+        Self { epoch: 0, marked: false, tables: [Vec::new(), Vec::new()] }
+    }
+
+    #[inline]
+    fn sync_epoch(&mut self) {
+        let cur = tlx_runtime::cache_mem::epoch();
+        if self.epoch != cur {
+            self.tables[0].clear();
+            self.tables[0].shrink_to_fit();
+            self.tables[1].clear();
+            self.tables[1].shrink_to_fit();
+            self.marked = false;
+            self.epoch = cur;
+        }
+    }
 }
 
 struct DefMemo {
@@ -51,7 +76,9 @@ const DEF_MEMO_STATES: usize = 4;
 pub(crate) fn def_memo(ip: &Interp, layout: &Arc<tlx_layout::Layout>, words: &[u64], next: bool) -> Rc<StateMemo> {
     let gc_gen = memo::store_gc_gen();
     DEF_MEMOS.with(|m| {
-        let m = &mut m.borrow_mut()[next as usize];
+        let mut cache = m.borrow_mut();
+        cache.sync_epoch();
+        let m = &mut cache.tables[next as usize];
         let uid = ip.uid();
         if let Some(i) = m.iter().rposition(|e| e.gc_gen == gc_gen && *e.words == *words && e.ip == uid && Arc::ptr_eq(&e.layout, layout)) {
             let memo = m[i].memo.clone();
@@ -80,8 +107,36 @@ pub(crate) fn def_memo(ip: &Interp, layout: &Arc<tlx_layout::Layout>, words: &[u
         } else {
             m.push(DefMemo { ip: uid, gc_gen, layout: layout.clone(), words: words.into(), memo: memo.clone() });
         }
+        if !cache.marked {
+            cache.marked = true;
+            tlx_runtime::cache_mem::mark_populated();
+        }
         memo
     })
+}
+
+#[cfg(test)]
+pub(crate) struct PressureGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+#[cfg(test)]
+impl PressureGuard {
+    /// Serialize tests that drive process-wide `tlx_runtime::cache_mem`
+    /// pressure globals and restore defaults on drop (`CODE-12`).
+    pub(crate) fn lock() -> Self {
+        static PRESSURE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let g = PRESSURE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        tlx_runtime::cache_mem::reset_pressure();
+        let _ = tlx_runtime::cache_mem::shrink();
+        tlx_runtime::cache_mem::reset_pressure();
+        Self(g)
+    }
+}
+
+#[cfg(test)]
+impl Drop for PressureGuard {
+    fn drop(&mut self) {
+        tlx_runtime::cache_mem::reset_pressure();
+    }
 }
 
 /// The encoded states of a run, as the source of its definition cache's

@@ -650,10 +650,10 @@ impl Compiler<'_> {
                 let paths = paths.iter().map(|p| Ok((p.assigned.clone(), self.stmt(&p.rest)?))).collect::<C<Vec<_>>>()?;
                 let count = *count;
                 Box::new(move |fx, emit| {
-                    let (mids, frame) = {
+                    let (mids, frame, res) = {
                         let mut inner = fx.composition_frame(fx.s0, true);
                         let mut mids = Vec::new();
-                        first(&mut inner, &mut |inner| {
+                        let res = first(&mut inner, &mut |inner| {
                             let mut mid = inner.s1.clone();
                             for (i, a) in inner.assigned.iter().enumerate() {
                                 if !a {
@@ -662,24 +662,26 @@ impl Compiler<'_> {
                             }
                             mids.push(mid);
                             Ok(true)
-                        })?;
-                        (mids, inner.finish_composition())
+                        });
+                        (mids, inner.finish_composition(), res)
                     };
                     fx.fr = frame;
+                    res?;
                     if count {
                         fx.composed += mids.len() as u64;
                     }
                     for mid in mids {
-                        let (fins, frame) = {
+                        let (fins, frame, res) = {
                             let mut inner = fx.composition_frame(&mid, false);
                             let mut fins = Vec::new();
-                            second(&mut inner, &mut |inner| {
+                            let res = second(&mut inner, &mut |inner| {
                                 fins.push((inner.s1.clone(), inner.assigned.clone()));
                                 Ok(true)
-                            })?;
-                            (fins, inner.finish_composition())
+                            });
+                            (fins, inner.finish_composition(), res)
                         };
                         fx.fr = frame;
+                        res?;
                         for (fin, assigned) in fins {
                             let (_, rest) = paths.iter().find(|(mask, _)| mask == &assigned).expect("verified composition mask");
                             let mut compatible = true;

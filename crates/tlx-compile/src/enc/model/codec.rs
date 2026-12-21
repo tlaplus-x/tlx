@@ -52,9 +52,10 @@ impl EncModel {
     /// steps read it); otherwise it replaces the last other state decoded.
     pub(super) fn cached_values(&self, words: &[u64], current: bool) -> Arc<[Value]> {
         let gc_gen = self.store_gc_gen();
+        let cur_epoch = tlx_runtime::cache_mem::epoch();
         let hit = DECODED.with(|c| {
             let c = c.borrow();
-            if c.model != self.id || c.gc_gen != gc_gen {
+            if c.epoch != cur_epoch || c.model != self.id || c.gc_gen != gc_gen {
                 return None;
             }
             c.slots.iter().find(|(w, v)| v.is_some() && **w == *words).and_then(|(_, v)| v.clone())
@@ -73,6 +74,7 @@ impl EncModel {
         span.end(T::Decode);
         DECODED.with(|c| {
             let mut c = c.borrow_mut();
+            c.sync_epoch();
             if c.model != self.id || c.gc_gen != gc_gen {
                 c.model = self.id;
                 c.gc_gen = gc_gen;
@@ -82,6 +84,10 @@ impl EncModel {
             w.clear();
             w.extend_from_slice(words);
             *v = Some(vals.clone());
+            if !c.marked {
+                c.marked = true;
+                tlx_runtime::cache_mem::mark_populated();
+            }
         });
         vals
     }
@@ -224,8 +230,7 @@ impl EncModel {
 
 thread_local! {
     /// Decoded states of `EncModel::cached_values` (per worker thread).
-    static DECODED: RefCell<DecodeCache> =
-        const { RefCell::new(DecodeCache { model: 0, gc_gen: 0, slots: [(Vec::new(), None), (Vec::new(), None)] }) };
+    static DECODED: RefCell<DecodeCache> = const { RefCell::new(DecodeCache::new()) };
 }
 
 /// The last decoded states of one worker: the state being expanded (slot
@@ -236,7 +241,31 @@ struct DecodeCache {
     model: u64,
     /// Value-store GC generation when these entries were cached.
     gc_gen: u64,
+    /// Last observed `tlx_runtime::cache_mem::epoch()`.
+    epoch: u64,
+    /// Whether this cache has signaled `cache_mem::mark_populated()` in `epoch`.
+    marked: bool,
     slots: [(Vec<u64>, Option<Arc<[Value]>>); 2],
+}
+
+impl DecodeCache {
+    const fn new() -> Self {
+        Self { model: 0, gc_gen: 0, epoch: 0, marked: false, slots: [(Vec::new(), None), (Vec::new(), None)] }
+    }
+
+    #[inline]
+    fn sync_epoch(&mut self) {
+        let cur = tlx_runtime::cache_mem::epoch();
+        if self.epoch != cur {
+            for (w, v) in &mut self.slots {
+                w.clear();
+                w.shrink_to_fit();
+                *v = None;
+            }
+            self.marked = false;
+            self.epoch = cur;
+        }
+    }
 }
 
 impl tlx_runtime::StoreGc<EState> for EncModel {
@@ -502,5 +531,30 @@ mod tests {
         let s4 = unsafe { esc.decode_into_trusted(&q_inline, 4, 4, s3) };
         assert!(s4.words.is_inline());
         assert_eq!(s4.words().len(), 3);
+    }
+
+    #[test]
+    fn cache_mem_shrink_evicts_decoded_state_cache() {
+        let _guard = crate::exec::PressureGuard::lock();
+        let m = test_model(vec![Shape::Int { lo: 0, hi: 10 }, Shape::Int { lo: 0, hi: 10 }], false);
+        let mut s0 = vec![0u64; m.layout.words];
+        let mut s1 = vec![0u64; m.layout.words];
+        m.layout.encode_state(&[Value::Int(1), Value::Int(2)], &mut s0).unwrap();
+        m.layout.encode_state(&[Value::Int(3), Value::Int(4)], &mut s1).unwrap();
+
+        let v0 = m.cached_values(&s0, true);
+        let v1 = m.cached_values(&s1, false);
+        assert!(Arc::ptr_eq(&v0, &m.cached_values(&s0, true)), "slot 0 must hit before shrink");
+        assert!(Arc::ptr_eq(&v1, &m.cached_values(&s1, false)), "slot 1 must hit before shrink");
+        assert_eq!(Arc::strong_count(&v0), 2, "DECODED slot 0 must hold one reference");
+        assert_eq!(Arc::strong_count(&v1), 2, "DECODED slot 1 must hold one reference");
+        assert!(tlx_runtime::cache_mem::has_populated(), "populating DECODED must signal cache_mem");
+
+        assert!(tlx_runtime::cache_mem::shrink(), "cache_mem::shrink must advance epoch when DECODED is populated");
+
+        let v0_after = m.cached_values(&s0, true);
+        assert!(!Arc::ptr_eq(&v0, &v0_after), "cached_values must miss and re-decode after cache_mem::shrink");
+        assert_eq!(Arc::strong_count(&v0), 1, "previous slot 0 Arc must be evicted after shrink");
+        assert_eq!(Arc::strong_count(&v1), 1, "previous slot 1 Arc must also be evicted when epoch syncs");
     }
 }
