@@ -706,11 +706,13 @@ Inv == u # v
         vec![str_union.clone(), str_union],
     );
 
-    // Untyped model value + tuple union: stays fully native and agrees everywhere.
+    // Untyped model value + tuple union: same-union and tuple comparisons stay
+    // native; against equal-length 1-field record, `u = u1` agrees while
+    // `u = <<1>>` raises TLC's integer-vs-string domain comparison error.
     let untyped_union = Shape::Union(Arc::from(vec![untyped_mv, tuple_shape.clone()]));
-    let h_untyped_u = Harness::with_shapes(&u_src, u_cfg, vec![untyped_union.clone(), untyped_union, tuple_shape, record_shape]);
-    assert!(h_untyped_u.not_native().is_empty(), "{:?}", h_untyped_u.not_native());
-    assert_not_boxed(&h_untyped_u, &["SameEq", "SameNeq", "WithTuple", "TupleWith", "WithRec", "RecWith"]);
+    let h_untyped_u =
+        Harness::with_shapes(&u_src, u_cfg, vec![untyped_union.clone(), untyped_union.clone(), tuple_shape.clone(), record_shape]);
+    assert_not_boxed(&h_untyped_u, &["SameEq", "SameNeq", "WithTuple", "TupleWith"]);
     let mut rep = DiffReport::default();
     h_untyped_u.check_state(
         &[
@@ -721,10 +723,50 @@ Inv == u # v
         ],
         &mut rep,
     );
-    rep.assert_ok("untyped mv union");
-    for name in ["SameEq", "SameNeq", "WithTuple", "TupleWith", "WithRec", "RecWith"] {
+    rep.assert_ok("untyped mv union (mv active)");
+    for name in ["SameEq", "SameNeq", "WithTuple", "TupleWith"] {
         let (ir, native) = rep.tallies[&format!("invariant {name}")];
         assert_eq!((ir.agree, native.agree), (1, 1), "untyped union {name}\n{}", rep.render());
+    }
+    for name in ["WithRec", "RecWith"] {
+        let (ir, native) = rep.tallies[&format!("invariant {name}")];
+        assert_eq!((ir.agree, ir.wrong, native.wrong), (1, 0, 0), "untyped union mv vs rec {name}\n{}", rep.render());
+    }
+    let mut rep_tup = DiffReport::default();
+    h_untyped_u.check_state(
+        &[
+            Value::tuple(vec![Value::Int(1)]),
+            Value::tuple(vec![Value::Int(1)]),
+            Value::tuple(vec![Value::Int(1)]),
+            record_value(&[("a", 1)]),
+        ],
+        &mut rep_tup,
+    );
+    rep_tup.assert_ok("untyped mv union (tuple active vs 1-field record)");
+    for name in ["WithRec", "RecWith"] {
+        let (ir, native) = rep_tup.tallies[&format!("invariant {name}")];
+        assert_eq!((ir.both_fail, ir.wrong, native.wrong), (1, 0, 0), "untyped union tuple vs rec {name}\n{}", rep_tup.render());
+    }
+
+    // Against an unequal-length 2-field record, the union stays fully native.
+    let rec2_shape = Shape::Record(Arc::from(vec![(Sym::new("a"), int_shape.clone()), (Sym::new("b"), int_shape)]));
+    let h_untyped_rec2 = Harness::with_shapes(&u_src, u_cfg, vec![untyped_union.clone(), untyped_union, tuple_shape, rec2_shape]);
+    assert!(h_untyped_rec2.not_native().is_empty(), "{:?}", h_untyped_rec2.not_native());
+    assert_not_boxed(&h_untyped_rec2, &["SameEq", "SameNeq", "WithTuple", "TupleWith", "WithRec", "RecWith"]);
+    let mut rep2 = DiffReport::default();
+    h_untyped_rec2.check_state(
+        &[
+            Value::tuple(vec![Value::Int(1)]),
+            Value::tuple(vec![Value::Int(1)]),
+            Value::tuple(vec![Value::Int(1)]),
+            record_value(&[("a", 1), ("b", 2)]),
+        ],
+        &mut rep2,
+    );
+    rep2.assert_ok("untyped mv union vs 2-field record");
+    for name in ["WithRec", "RecWith"] {
+        let (ir, native) = rep2.tallies[&format!("invariant {name}")];
+        assert_eq!((ir.agree, native.agree), (1, 1), "untyped union vs 2-field rec {name}\n{}", rep2.render());
     }
 }
 
@@ -973,4 +1015,176 @@ Inv == (b (-) SetToBag({"a", y})) = b
         witness: FcnWitness::Enumerated,
     };
     assert_backends_match_interp("bag_diff_set_norm", &norm_src, norm_cfg, vec![mv_bag, tuple_shape]);
+}
+
+/// Equal-size finite function domains with incomparable keys (e.g. `<<1>>` vs
+/// `[A |-> 1]`, `<<1, 2>>` vs `[A |-> 1, B |-> 2]`, `0..0` vs `{"A"}`, typed
+/// model values, dynamic union/seq arms, and helper operators) must raise TLC
+/// comparison errors across interpreter, closure IR, C, Cranelift JIT, and
+/// `TLX_VALUE_STORE`, while unequal-size domains and untyped model-value keys
+/// remain error-free.
+#[test]
+fn equal_size_function_domain_comparison_errors_and_controls() {
+    let int_shape = Shape::Int { lo: 1, hi: 3 };
+    let tup1 = Shape::Tuple(Arc::from(vec![int_shape.clone()]));
+    let rec1 = Shape::Record(Arc::from(vec![(Sym::new("A"), int_shape.clone())]));
+    let tup2 = Shape::Tuple(Arc::from(vec![int_shape.clone(), int_shape.clone()]));
+    let rec2 = Shape::Record(Arc::from(vec![(Sym::new("A"), int_shape.clone()), (Sym::new("B"), int_shape.clone())]));
+    let seq2 = Shape::Seq { elem: Box::new(int_shape.clone()), max_len: 2 };
+    let union_eq = Shape::Union(Arc::from(vec![rec1.clone(), tup1.clone()]));
+
+    // 1. State-dependent encoded tuple/record, 2-element vs 2-field, dynamic
+    //    union arm, seq-vs-record length overlap, and operator-wrapped helper.
+    let dyn_src = module(
+        "EqualSizeFcnDomainDyn",
+        r#"EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANTS m1, t_1
+VARIABLES x, t, r, t2, r2, s, u, v
+Cmp(a, b) == a # b
+Init ==
+    /\ x = 1
+    /\ t = <<x + 1>>
+    /\ r = [A |-> x + 1]
+    /\ t2 = <<1, 2>>
+    /\ r2 = [A |-> 1, B |-> 2]
+    /\ s = <<1>>
+    /\ u = <<1>>
+    /\ v = [A |-> 1]
+Next == UNCHANGED <<x, t, r, t2, r2, s, u, v>>
+ErrTR == t # r
+ErrRT == r # t
+ErrEqTR == t = r
+ErrEqRT == r = t
+ErrHelper == Cmp(t, r)
+Err2 == t2 # r2
+Err2Rev == r2 # t2
+ErrSeqRec == s # r
+ErrRecSeq == r # s
+ErrUnion == u # v
+ErrUnionRev == v # u
+ErrZeroBase == [i \in 0..0 |-> 1] # r
+ErrZeroBase2 == [i \in 0..1 |-> i] # r2
+ErrTypedMv == [k \in {t_1} |-> 1] # t
+ErrSetLit == {t, r} # {}
+ErrSetLitRev == {r, t} # {}
+ErrSetFcn == {t, [e \in {"A"} |-> 1]} # {}
+ErrSetMixed == {t, t2, r} # {}
+OkNeq1 == t2 # r
+OkNeq2 == r # t2
+OkNeq3 == <<>> # r
+OkNeqSet1 == {t2, r} # {}
+OkNeqSet2 == {r2, t} # {}
+OkUntypedKey == [k \in {m1} |-> 1] # t
+OkUntypedSet == {[k \in {m1} |-> 1], t} # {}
+OkEarlyKey == (m1 :> 1 @@ 2 :> 2) # ("A" :> 1 @@ "B" :> 2)
+OkDeferredFinite == IsFiniteSet({t, r})
+OkSameArm == u = u
+"#,
+    );
+    let dyn_cfg = concat!(
+        "CONSTANTS m1 = m1 t_1 = t_1\nINIT Init\nNEXT Next\nINVARIANTS ",
+        "ErrTR ErrRT ErrEqTR ErrEqRT ErrHelper Err2 Err2Rev ErrSeqRec ErrRecSeq ",
+        "ErrUnion ErrUnionRev ErrZeroBase ErrZeroBase2 ErrTypedMv ",
+        "ErrSetLit ErrSetLitRev ErrSetFcn ErrSetMixed ",
+        "OkNeq1 OkNeq2 OkNeq3 OkNeqSet1 OkNeqSet2 OkUntypedKey OkUntypedSet ",
+        "OkEarlyKey OkDeferredFinite OkSameArm\n"
+    );
+    let h = Harness::with_shapes(
+        &dyn_src,
+        dyn_cfg,
+        vec![int_shape.clone(), tup1.clone(), rec1.clone(), tup2, rec2, seq2, union_eq.clone(), union_eq],
+    );
+    let base_state = vec![
+        Value::Int(1),
+        Value::tuple(vec![Value::Int(2)]),
+        record_value(&[("A", 2)]),
+        Value::tuple(vec![Value::Int(1), Value::Int(2)]),
+        record_value(&[("A", 1), ("B", 2)]),
+        Value::tuple(vec![Value::Int(1)]),
+        Value::tuple(vec![Value::Int(1)]),
+        record_value(&[("A", 1)]),
+    ];
+    let mut rep = DiffReport::default();
+    h.check_state(&base_state, &mut rep);
+    rep.assert_ok("equal-size function domain matrix");
+    let err_invs = [
+        "ErrTR",
+        "ErrRT",
+        "ErrEqTR",
+        "ErrEqRT",
+        "ErrHelper",
+        "Err2",
+        "Err2Rev",
+        "ErrSeqRec",
+        "ErrRecSeq",
+        "ErrUnion",
+        "ErrUnionRev",
+        "ErrZeroBase",
+        "ErrZeroBase2",
+        "ErrTypedMv",
+        "ErrSetLit",
+        "ErrSetLitRev",
+        "ErrSetFcn",
+        "ErrSetMixed",
+    ];
+    for name in err_invs {
+        let (ir, native) = rep.tallies[&format!("invariant {name}")];
+        assert_eq!((ir.both_fail, ir.wrong, native.wrong), (1, 0, 0), "{name}\n{}", rep.render());
+    }
+    let ok_invs = [
+        "OkNeq1",
+        "OkNeq2",
+        "OkNeq3",
+        "OkNeqSet1",
+        "OkNeqSet2",
+        "OkUntypedKey",
+        "OkUntypedSet",
+        "OkEarlyKey",
+        "OkDeferredFinite",
+        "OkSameArm",
+    ];
+    for name in ok_invs {
+        let (ir, native) = rep.tallies[&format!("invariant {name}")];
+        assert_eq!((ir.agree, ir.wrong, native.wrong), (1, 0, 0), "{name}\n{}", rep.render());
+    }
+    // Unequal-size record vs tuple comparisons stay native without boxing.
+    assert_not_boxed(&h, &["OkNeq1", "OkNeq2"]);
+
+    // Seq length 0 and 2 vs 1-field record succeed without error.
+    for seq_val in [Value::tuple(vec![]), Value::tuple(vec![Value::Int(1), Value::Int(2)])] {
+        let mut st = base_state.clone();
+        st[5] = seq_val;
+        let mut rep_s = DiffReport::default();
+        h.check_state(&st, &mut rep_s);
+        rep_s.assert_ok("seq length != 1 vs 1-field record");
+        for name in ["ErrSeqRec", "ErrRecSeq"] {
+            let (ir, native) = rep_s.tallies[&format!("invariant {name}")];
+            assert_eq!((ir.agree, ir.wrong, native.wrong), (1, 0, 0), "{name}\n{}", rep_s.render());
+        }
+    }
+}
+
+/// End-to-end `EncModel` BFS across closure, C, and Cranelift JIT (under
+/// `TLX_PARANOID=1`) for equal-size tuple/record, union-typed, and value-store
+/// (`Shape::Ref`) function comparisons.
+#[test]
+fn equal_size_function_domain_backend_probes_match_interp() {
+    let int_shape = Shape::Int { lo: 1, hi: 2 };
+    let tup1 = Shape::Tuple(Arc::from(vec![int_shape.clone()]));
+    let rec1 = Shape::Record(Arc::from(vec![(Sym::new("A"), int_shape)]));
+    let union_eq = Shape::Union(Arc::from(vec![rec1.clone(), tup1.clone()]));
+
+    let probe_src = module(
+        "EqualSizeFcnProbe",
+        r#"VARIABLES t, r
+Init == t = <<1>> /\ r = [A |-> 1]
+Next == UNCHANGED <<t, r>>
+Inv == t # r
+"#,
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    assert_backends_match_interp("eq_size_tr", &probe_src, cfg, vec![tup1, rec1]);
+    assert_backends_match_interp("eq_size_union", &probe_src, cfg, vec![union_eq.clone(), union_eq]);
+    let probe_ref = Shape::Ref(tlx_layout::store::StoreRef::new(1024 * 1024));
+    assert_backends_match_interp("eq_size_tr_ref", &probe_src, cfg, vec![probe_ref.clone(), probe_ref]);
 }

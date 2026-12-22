@@ -449,12 +449,12 @@ Next == SwitchToB \/ SwitchToA
 
 #[test]
 fn encoded_order_ranked_union_record_and_tuple_matches_tlc_order() {
-    // Non-identity TLC arm order (`Record([a: Int])` vs `Tuple([Int])`) in
-    // `Set sorted` uses `UNION_RANKED` and picks the exact `-tlc` first witness.
+    // Non-identity TLC arm order (distinct-length `Record([a, b])` vs `Tuple([Int])`)
+    // in `Set sorted` uses `UNION_RANKED` and picks the exact `-tlc` first witness.
     let src = r#"EXTENDS Integers
 VARIABLES items, chosen
 Init ==
-  /\ items = {[a |-> 1], <<2>>, [a |-> 2], <<1>>}
+  /\ items = {[a |-> 1, b |-> 1], <<2>>, [a |-> 2, b |-> 1], <<1>>}
   /\ chosen = 0
 Pick ==
   LET x == CHOOSE y \in items : TRUE
@@ -467,7 +467,7 @@ Step ==
 Next == Pick \/ Step
 "#;
     let cfg = "INIT Init\nNEXT Next\n";
-    let rec = rec_shape(vec![("a", Shape::Int { lo: 1, hi: 10000 })]);
+    let rec = rec_shape(vec![("a", Shape::Int { lo: 1, hi: 10000 }), ("b", Shape::Int { lo: 1, hi: 1 })]);
     let tup = Shape::Tuple(Arc::from(vec![Shape::Int { lo: 1, hi: 10000 }]));
     let u = union_shape(vec![rec, tup]);
     let h = Harness::with_shapes(

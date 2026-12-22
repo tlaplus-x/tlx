@@ -88,12 +88,24 @@ pub(super) fn pair_comparable(a: &Shape, b: &Shape, unequal: bool) -> bool {
     }
 }
 
-/// Distinct function-like kinds (`Record` against `Tuple` or `Seq`) that
-/// `tlx_value::order::eq_tlc` always answers `Ok(false)` on without raising
-/// an incomparable-value error (D-18/D-31: domains compare via
-/// `try_total_cmp`, and at least one side is non-empty so they cannot both
-/// be `<<>>`).
+/// Distinct function-like kinds (`Record` against `Tuple` or `Seq`) whose
+/// domain sizes are statically guaranteed to differ, so
+/// `tlx_value::order::eq_tlc` always answers `Ok(false)` without inspecting
+/// domain keys or raising an incomparable-value error (D-18/D-31).
 fn comparable_unequal_kinds(a: &Shape, b: &Shape) -> bool {
+    use Shape as S;
+    match (a, b) {
+        (S::Record(fs), S::Tuple(es)) | (S::Tuple(es), S::Record(fs)) => fs.len() != es.len(),
+        (S::Record(fs), S::Seq { max_len, .. }) | (S::Seq { max_len, .. }, S::Record(fs)) => fs.len() > *max_len,
+        _ => false,
+    }
+}
+
+/// Distinct function-like kinds (`Record` against `Tuple` or `Seq`) that share
+/// no common TLA+ value because at least one side is non-empty (so they cannot
+/// both represent `<<>>`), even when their equal non-zero lengths raise a TLC
+/// comparison error.
+fn disjoint_record_seq(a: &Shape, b: &Shape) -> bool {
     use Shape as S;
     match (a, b) {
         (S::Record(fs), S::Tuple(es)) | (S::Tuple(es), S::Record(fs)) => !fs.is_empty() || !es.is_empty(),
@@ -142,7 +154,7 @@ pub(super) fn no_common_value(a: &Shape, b: &Shape) -> bool {
         (_, S::Union(arms)) => arms.iter().all(|y| no_common_value(a, y)),
         (S::Record(fs), S::Record(gs)) => fs.len() != gs.len() || fs.iter().zip(gs.iter()).any(|(f, g)| f.0 != g.0),
         (S::Tuple(xs), S::Tuple(ys)) => xs.len() != ys.len(),
-        _ if comparable_unequal_kinds(a, b) => true,
+        _ if disjoint_record_seq(a, b) => true,
         _ => matches!((value_family(a), value_family(b)), (Some(x), Some(y)) if x != y),
     }
 }

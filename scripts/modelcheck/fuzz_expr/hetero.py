@@ -89,7 +89,7 @@ def heterogeneous(g, index, state=False):
 
 # Documented TLC defects remain visible to the semantic comparator.
 HETERO_OPEN = {
-    "heterogeneous-function-comparison-defect": "D-31 (extends D-18): TLC rejects comparisons between function representations or unequal function domains",
+    "heterogeneous-function-comparison-defect": "D-31 (extends D-18): TLC's record receiver rejects non-record functions even when domain sizes differ",
     "tlc-union-size-defect": "D-38: TLC sizes (normalizes) an infinite-domain function while taking IsFiniteSet of a union; tlx answers without normalizing",
 }
 
@@ -240,9 +240,9 @@ def heterogeneous_function_kinds(n):
 
 
 def function_comparison_defect(kinds, diagnostic):
-    """Require function-only operands and TLC's comparison diagnostic."""
+    """Require function-only operands and TLC's record-receiver comparison diagnostic."""
     return ("rec" in kinds and len(set(kinds)) >= 2 and set(kinds) <= {"rec", "tup", "seq", "fcn"}
-            and bool(re.search(r"Attempted to (?:compare|check equality of)", diagnostic)))
+            and bool(re.search(r"Attempted to (?:compare|check equality of) record:", diagnostic)))
 
 
 def known_expression(f):

@@ -82,15 +82,21 @@ fn cmp_static_arm_desc(a: StaticArm<'_>, b: StaticArm<'_>) -> Option<Ordering> {
             (c != Ordering::Equal).then_some(c)
         }
         (StaticArm::Tuple(la), StaticArm::Tuple(lb)) => (la != lb).then(|| la.cmp(&lb)),
-        (StaticArm::Record(fa), StaticArm::Tuple(lb)) => Some(cmp_record_vs_len(fa.len(), lb)),
-        (StaticArm::Tuple(la), StaticArm::Record(fb)) => Some(cmp_record_vs_len(fb.len(), la).reverse()),
+        (StaticArm::Record(fa), StaticArm::Tuple(lb)) => cmp_record_vs_len(fa.len(), lb),
+        (StaticArm::Tuple(la), StaticArm::Record(fb)) => cmp_record_vs_len(fb.len(), la).map(Ordering::reverse),
         _ => None,
     }
 }
 
 #[inline]
-pub(super) fn cmp_record_vs_len(record_len: usize, tuple_len: usize) -> Ordering {
-    record_len.cmp(&tuple_len).then_with(|| if record_len == 0 { Ordering::Equal } else { Ordering::Greater })
+pub(super) fn cmp_record_vs_len(record_len: usize, tuple_len: usize) -> Option<Ordering> {
+    if record_len != tuple_len {
+        Some(record_len.cmp(&tuple_len))
+    } else if record_len == 0 {
+        Some(Ordering::Equal)
+    } else {
+        None
+    }
 }
 
 #[inline]

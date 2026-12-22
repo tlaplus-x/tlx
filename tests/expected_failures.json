@@ -114,13 +114,6 @@
    "reason": "D-3: the invariant and the action property are violated in the same BFS level, so which worker's violation stops the multi-worker search decides the result kind and name (tlx reports the action property, TLC with 1 or 4 workers the invariant); both are valid tier-3 choices"
   },
   {
-   "suite": "spectest*-w8",
-   "id": "SN21",
-   "result": "deadlock",
-   "flaky": true,
-   "reason": "D-31: with several workers the comparator accepts TLC's representation-dependent comparison error against tlx's deadlock as an error/violation race (D-3), so the documented difference is not compared and the case passes"
-  },
-  {
    "suite": "corpus-ext*-w8",
    "id": "ext/pragmatic/specjuniorv1",
    "flaky": true,
@@ -228,37 +221,25 @@
    "suite": "fuzz*",
    "id": "replay/FzHeterogeneousDifference/[!s]*",
    "result": "success",
-   "reason": "D-31 (extends D-18): record, tuple and function values compare by domain and values; TLC rejects them depending on representation and normalization order"
+   "reason": "D-31 (extends D-18): unequal-size record, tuple and function domains compare symmetrically by cardinality; TLC's record receiver rejects non-record functions regardless of size"
   },
   {
    "suite": "fuzz*",
    "id": "replay/FzHeterogeneousFilterEquality/*",
    "result": "success",
-   "reason": "D-31 (extends D-18): record, tuple and function values compare by domain and values; TLC rejects them depending on representation and normalization order"
+   "reason": "D-31 (extends D-18): unequal-size record, tuple and function domains compare symmetrically by cardinality; TLC's record receiver rejects non-record functions regardless of size"
   },
   {
    "suite": "fuzz*",
    "id": "replay/FzHeterogeneousInitialFingerprint/[!s]*",
    "result": "success",
-   "reason": "D-31 (extends D-18): record, tuple and function values compare by domain and values; TLC rejects them depending on representation and normalization order"
-  },
-  {
-   "suite": "fuzz*",
-   "id": "replay/FzHeterogeneousSetConstruction/[!s]*",
-   "result": "success",
-   "reason": "D-31 (extends D-18): record, tuple and function values compare by domain and values; TLC rejects them depending on representation and normalization order"
+   "reason": "D-31 (extends D-18): unequal-size record, tuple and function domains compare symmetrically by cardinality; TLC's record receiver rejects non-record functions regardless of size"
   },
   {
    "suite": "fuzz*",
    "id": "replay/FzHeterogeneousUnion/[!s]*",
    "result": "success",
-   "reason": "D-31 (extends D-18): record, tuple and function values compare by domain and values; TLC rejects them depending on representation and normalization order"
-  },
-  {
-   "suite": "spec*",
-   "id": "SN21",
-   "result": "deadlock",
-   "reason": "D-31: functions on distinct integer/string domains are unequal; TLC reports a representation-dependent comparison error"
+   "reason": "D-31 (extends D-18): unequal-size record, tuple and function domains compare symmetrically by cardinality; TLC's record receiver rejects non-record functions regardless of size"
   }
  ]
 }

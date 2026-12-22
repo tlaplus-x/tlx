@@ -4,7 +4,8 @@
 use std::cmp::Ordering;
 use std::convert::Infallible;
 
-use super::{try_stable_sort_u16, FactorLayout, ImgBuf, Partition, INLINE_KEYS};
+use super::{FactorLayout, ImgBuf, Partition, INLINE_KEYS};
+use crate::sort::{try_stable_sort_by, MergeOrder};
 
 #[inline]
 pub(super) fn factor_of_flat(fg: &impl FactorLayout, flat: usize) -> (usize, usize) {
@@ -466,7 +467,12 @@ impl Partition {
         let mut num_splits = 0usize;
         {
             let dom = self.dom();
-            try_stable_sort_u16(perm, &mut |a, b| cmp(dom[off + lo + a as usize], dom[off + lo + b as usize]), scratch)?;
+            try_stable_sort_by(
+                perm,
+                &mut |a, b| cmp(dom[off + lo + a as usize], dom[off + lo + b as usize]),
+                MergeOrder::RightFirst,
+                scratch,
+            )?;
             let mut s_lo = 0usize;
             while s_lo < len {
                 let mut s_hi = s_lo + 1;

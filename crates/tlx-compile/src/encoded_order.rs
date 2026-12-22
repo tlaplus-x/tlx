@@ -1012,10 +1012,14 @@ mod tests {
         assert_eq!(mp[OPCODE], UNION);
         assert_plan_matches_tlc(&multi);
 
-        // Non-identity TLC arm order: [Record([a: Bool]), Tuple([Bool])] uses UNION_RANKED.
-        let rec_t = rec_shape(vec![(Sym::new("a"), Shape::Bool)]);
-        let tup_t = Shape::Tuple(Arc::from(vec![Shape::Bool]));
-        let ranked_u = Shape::Union(Arc::from(vec![rec_t, tup_t]));
+        // Equal-length Record vs Tuple is incomparable in TLC -> no plan.
+        let rec_1 = rec_shape(vec![(Sym::new("a"), Shape::Bool)]);
+        let tup_1 = Shape::Tuple(Arc::from(vec![Shape::Bool]));
+        assert!(plan(&Shape::Union(Arc::from(vec![rec_1, tup_1.clone()]))).is_none());
+
+        // Non-identity TLC arm order: distinct-length [Record([a, b]), Tuple([Bool])] uses UNION_RANKED.
+        let rec_2 = rec_shape(vec![(Sym::new("a"), Shape::Bool), (Sym::new("b"), Shape::Bool)]);
+        let ranked_u = Shape::Union(Arc::from(vec![rec_2, tup_1]));
         assert!(!order_safe(&ranked_u));
         let rup = plan(&ranked_u).expect("UNION_RANKED plan");
         assert_eq!(rup[OPCODE], UNION_RANKED);

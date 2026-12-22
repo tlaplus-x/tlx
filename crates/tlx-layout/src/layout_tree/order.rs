@@ -549,15 +549,17 @@ fn cmp_union(arms: &[LayoutNode], a: &[u64], b: &[u64]) -> Option<Ordering> {
     if is_untyped_mv_in_atom(&arm_b.kind, &b[1..]) && !is_atom_or_open(&arm_a.kind) {
         return Some(Ordering::Greater);
     }
-    // Runtime sequence length vs fixed record field count (Int keys < Str keys).
+    // Runtime sequence length vs fixed record field count: unequal lengths
+    // order by cardinality, empty vs empty is equal, and equal non-zero lengths
+    // compare integer vs string domain keys (incomparable in TLC -> None).
     match (&arm_a.kind, &arm_b.kind) {
         (Kind::Record { fields: fa, .. }, Kind::Seq { max_len, .. }) => {
             let lb = usize::try_from(b[1]).ok()?;
-            (lb <= *max_len).then(|| cmp_record_vs_len(fa.len(), lb))
+            (lb <= *max_len).then(|| cmp_record_vs_len(fa.len(), lb)).flatten()
         }
         (Kind::Seq { max_len, .. }, Kind::Record { fields: fb, .. }) => {
             let la = usize::try_from(a[1]).ok()?;
-            (la <= *max_len).then(|| cmp_record_vs_len(fb.len(), la).reverse())
+            (la <= *max_len).then(|| cmp_record_vs_len(fb.len(), la).map(Ordering::reverse)).flatten()
         }
         _ => None,
     }
@@ -587,7 +589,12 @@ fn union_arms_strictly_tlc_ordered(arms: &[LayoutNode]) -> bool {
 #[inline]
 fn union_arm_pair_comparable(a: &Kind, b: &Kind) -> bool {
     cmp_static_union_arms(a, b).is_some()
-        || matches!((a, b), (Kind::Record { .. }, Kind::Seq { .. }) | (Kind::Seq { .. }, Kind::Record { .. }))
+        || matches!(
+            (a, b),
+            (Kind::Record { fields, .. }, Kind::Seq { max_len, .. })
+                | (Kind::Seq { max_len, .. }, Kind::Record { fields, .. })
+                if fields.is_empty() || fields.len() > *max_len
+        )
 }
 
 /// Whether every pair of distinct arms `(i, j)` is statically TLC-comparable
@@ -1349,5 +1356,49 @@ mod tests {
         let tup = Shape::Tuple(Arc::from([rec.clone(), Shape::Seq { elem: Box::new(empty_set), max_len: 2 }]));
         assert!(LayoutNode::new(&rec).is_orbit_cmp_safe());
         assert!(LayoutNode::new(&tup).is_orbit_cmp_safe());
+
+        // Union of Record vs Tuple/Seq: equal non-zero lengths are NOT orbit-safe
+        // and cmp_tlc_words returns None, while strictly unequal lengths stay safe.
+        let rec1 = Shape::Record(Arc::from([(Sym::new("a"), Shape::Bool)]));
+        let rec2 = Shape::Record(Arc::from([(Sym::new("a"), Shape::Bool), (Sym::new("b"), Shape::Bool)]));
+        let tup1 = Shape::Tuple(Arc::from([Shape::Bool]));
+        let seq1 = Shape::Seq { elem: Box::new(Shape::Bool), max_len: 1 };
+        let seq2 = Shape::Seq { elem: Box::new(Shape::Bool), max_len: 2 };
+
+        let u_eq_rt = LayoutNode::new(&Shape::Union(Arc::from([rec1.clone(), tup1.clone()])));
+        assert!(!u_eq_rt.is_orbit_cmp_safe());
+        let mut wa = vec![0; u_eq_rt.words()];
+        let mut wb = vec![0; u_eq_rt.words()];
+        u_eq_rt.encode(&Value::record(vec![(Sym::new("a"), Value::FALSE)]), &mut wa).unwrap();
+        u_eq_rt.encode(&Value::tuple(vec![Value::FALSE]), &mut wb).unwrap();
+        assert_eq!(u_eq_rt.cmp_tlc_words(&wa, &wb), None);
+        assert_eq!(u_eq_rt.cmp_tlc_words(&wb, &wa), None);
+
+        let u_neq_rt = LayoutNode::new(&Shape::Union(Arc::from([rec2.clone(), tup1])));
+        assert!(u_neq_rt.is_orbit_cmp_safe());
+        let mut wa = vec![0; u_neq_rt.words()];
+        let mut wb = vec![0; u_neq_rt.words()];
+        u_neq_rt.encode(&Value::record(vec![(Sym::new("a"), Value::FALSE), (Sym::new("b"), Value::FALSE)]), &mut wa).unwrap();
+        u_neq_rt.encode(&Value::tuple(vec![Value::FALSE]), &mut wb).unwrap();
+        assert_eq!(u_neq_rt.cmp_tlc_words(&wa, &wb), Some(Ordering::Greater));
+        assert_eq!(u_neq_rt.cmp_tlc_words(&wb, &wa), Some(Ordering::Less));
+
+        let u_eq_rs = LayoutNode::new(&Shape::Union(Arc::from([rec1, seq2])));
+        assert!(!u_eq_rs.is_orbit_cmp_safe());
+        let mut wr = vec![0; u_eq_rs.words()];
+        let mut ws0 = vec![0; u_eq_rs.words()];
+        let mut ws1 = vec![0; u_eq_rs.words()];
+        let mut ws2 = vec![0; u_eq_rs.words()];
+        u_eq_rs.encode(&Value::record(vec![(Sym::new("a"), Value::FALSE)]), &mut wr).unwrap();
+        u_eq_rs.encode(&Value::tuple(vec![]), &mut ws0).unwrap();
+        u_eq_rs.encode(&Value::tuple(vec![Value::FALSE]), &mut ws1).unwrap();
+        u_eq_rs.encode(&Value::tuple(vec![Value::FALSE, Value::TRUE]), &mut ws2).unwrap();
+        assert_eq!(u_eq_rs.cmp_tlc_words(&wr, &ws0), Some(Ordering::Greater));
+        assert_eq!(u_eq_rs.cmp_tlc_words(&wr, &ws1), None);
+        assert_eq!(u_eq_rs.cmp_tlc_words(&ws1, &wr), None);
+        assert_eq!(u_eq_rs.cmp_tlc_words(&wr, &ws2), Some(Ordering::Less));
+
+        let u_neq_rs = LayoutNode::new(&Shape::Union(Arc::from([rec2, seq1])));
+        assert!(u_neq_rs.is_orbit_cmp_safe());
     }
 }

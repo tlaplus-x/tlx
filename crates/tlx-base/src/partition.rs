@@ -526,7 +526,7 @@ impl Partition {
             if len > 1 && in_dom(self.dom()[off + lo] as usize) {
                 if !self.block_is_coupled(off + lo) {
                     let (dom, _, pos_of, block_lo, block_hi) = self.buf.split_mut();
-                    try_stable_sort_u16(&mut dom[off + lo..off + hi], &mut cmp, scratch)?;
+                    crate::sort::try_stable_sort_by(&mut dom[off + lo..off + hi], &mut cmp, crate::sort::MergeOrder::RightFirst, scratch)?;
                     for pos in lo..hi {
                         let k = dom[off + pos] as usize;
                         pos_of[off + k] = pos as u16;
@@ -1155,62 +1155,6 @@ pub fn for_each_non_identity_factor_img(fg: &(impl FactorLayout + ?Sized), mut v
         }
         visit(&cur);
     }
-}
-
-/// Fallible stable sort: insertion sort for small slices (`<= 16`), bottom-up
-/// merge sort using `scratch` for larger blocks.
-fn try_stable_sort_u16<E>(
-    slice: &mut [u16],
-    cmp: &mut impl FnMut(u16, u16) -> Result<Ordering, E>,
-    scratch: &mut Vec<u16>,
-) -> Result<(), E> {
-    let n = slice.len();
-    if n <= 16 {
-        for i in 1..n {
-            let key = slice[i];
-            let mut j = i;
-            while j > 0 && cmp(key, slice[j - 1])? == Ordering::Less {
-                slice[j] = slice[j - 1];
-                j -= 1;
-            }
-            slice[j] = key;
-        }
-        return Ok(());
-    }
-    scratch.resize(n, 0);
-    let mut width = 1usize;
-    while width < n {
-        let mut lo = 0usize;
-        while lo < n {
-            let mid = (lo + width).min(n);
-            let hi = (lo + 2 * width).min(n);
-            let (mut i, mut j, mut out) = (lo, mid, lo);
-            while i < mid && j < hi {
-                if cmp(slice[j], slice[i])? == Ordering::Less {
-                    scratch[out] = slice[j];
-                    j += 1;
-                } else {
-                    scratch[out] = slice[i];
-                    i += 1;
-                }
-                out += 1;
-            }
-            while i < mid {
-                scratch[out] = slice[i];
-                i += 1;
-                out += 1;
-            }
-            while j < hi {
-                scratch[out] = slice[j];
-                j += 1;
-                out += 1;
-            }
-            slice[lo..hi].copy_from_slice(&scratch[lo..hi]);
-            lo = hi;
-        }
-        width *= 2;
-    }
-    Ok(())
 }
 
 /// Pack the identity image (`fg.total_keys() <= INLINE_KEYS`) into a `u64`
