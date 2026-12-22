@@ -1,8 +1,9 @@
 //! TLC's total order (`compareTo`) and equality, with TLC's errors for
 //! incomparable values (tlc-semantics.md §1.2, §2).
 //!
-//! Function representations compare by domain and values in either direction
-//! (D-18/D-31); TLC's record receiver asymmetry is an implementation defect.
+//! Function representations compare domain cardinality first in either
+//! direction (D-18/D-31); equal-size domains compare sorted keys and then
+//! mapped values with fallible TLC comparison.
 
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -676,7 +677,7 @@ fn fcn_cmp(x: FcnRef, y: FcnRef) -> Result<Ordering> {
     }
     charge_cmp::<true>(x.len())?;
     for i in plan.domains {
-        let c = try_total_cmp(&x.key(i), &y.key(i))?;
+        let c = cmp_tlc(&x.key(i), &y.key(i))?;
         if c != Ordering::Equal {
             return Ok(c);
         }
@@ -698,7 +699,7 @@ fn fcn_eq(x: FcnRef, y: FcnRef) -> Result<bool> {
     }
     charge_cmp::<true>(x.len())?;
     for i in plan.domains {
-        if try_total_cmp(&x.key(i), &y.key(i))? != Ordering::Equal {
+        if !eq_tlc(&x.key(i), &y.key(i))? {
             return Ok(false);
         }
     }

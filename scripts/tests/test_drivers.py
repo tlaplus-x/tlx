@@ -216,8 +216,7 @@ class Drivers(unittest.TestCase):
         with open(os.path.join(tlxlib.ROOT, "tests", "expected_failures.json")) as source:
             entries = json.load(source)["expected_failures"]
         suite = "spectest-compile-w8"
-        for name, kind, passing in (("FzWorkersAPropFirst", "property failure", "pass"),
-                                    ("SN21", "deadlock", "pass")):
+        for name, kind, passing in (("FzWorkersAPropFirst", "property failure", "pass"),):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as root:
                 path = os.path.join(root, "report.json")
                 accepted = tlxlib.judge_case(tlxlib.CaseResult(name, "fail", {"kind": kind}), entries, suite)

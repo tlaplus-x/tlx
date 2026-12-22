@@ -253,6 +253,21 @@ class KnownHeterogeneousFailures(unittest.TestCase):
         self.assertFalse(fx_hetero.function_comparison_defect(kinds, 'Attempted to compare integer with non-integer TRUE'))
         self.assertFalse(fx_hetero.function_comparison_defect(['tup', 'fcn'], 'Attempted to compare integer with non-integer TRUE'))
 
+    def test_equal_size_domain_key_type_errors_are_not_defects(self):
+        for msg in ('Attempted to compare integer 0 with non-integer: "a"',
+                    'Attempted to check equality of integer 1 with non-integer:\n"A"',
+                    'Attempted to check equality of string "A" with non-string:\n1'):
+            self.assertFalse(fx_hetero.function_comparison_defect(['rec', 'tup'], msg), msg)
+            node = {'t': ['set', ['mixed'], 2], 'p': ['{', 0, ', ', 1, '}'],
+                    'k': [{'t': ['rec', []]}, {'t': ['tup', []]}]}
+            finding = {'layer': 'interp-vs-tlc', 'kind': 'error-vs-value', 'node': node,
+                       'tlc': ['err', msg], 'tlx': ['ok', '{}']}
+            self.assertIsNone(fx_hetero.known_expression(finding), msg)
+            want = {'result': 'error', 'distinct': 1, 'generated': 1, 'depth': 1}
+            got = {'result': 'success', 'distinct': 2, 'generated': 2, 'depth': 2}
+            self.assertIsNone(fs_judgment.heterogeneous_issue(
+                want, got, 'interp', 'difference', ['result'], msg, '', ['rec', 'tup']), msg)
+
 
 if __name__ == '__main__':
     unittest.main()

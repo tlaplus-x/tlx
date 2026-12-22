@@ -55,13 +55,17 @@ Errors are lazy: they happen only when two incomparable elements are actually co
 
 - `{1} = {"a","b"}` is FALSE (sizes differ); `{1} = {"a"}` is an error (`V/SetEnumValue.java:117-140`).
 - `{[a|->1,b|->2], <<1>>}` normalizes (different domain sizes); reversing the
-  source order fails in the record receiver, and equal-size domains can fail
-  too (`V/FcnRcdValue.java:236-241`; D-31).
+  source order fails in TLC's record receiver (D-18/D-31). Equal-size domains
+  compare sorted domain keys with TLC comparison (`V/FcnRcdValue.java:236-241`),
+  so `{<<1>>, [a|->1]}` fails with an integer-vs-string comparison error in
+  both directions.
 - Membership in a normalized `SetEnumValue` is a binary search with `compareTo`
   (`V/ValueVec.java:144-169`): `"a" \in {1,2}` is an error, `"a" \in {}` is FALSE.
 
 tlx: `tlx_value::order::cmp_tlc` (order) and `eq_tlc` (equality). Function
-representations compare symmetrically by domain and values (D-18/D-31).
+representations compare domain cardinality first symmetrically in both
+directions (D-18/D-31), then compare equal-size sorted domain keys and mapped
+values with fallible TLC comparison.
 
 ### Comparisons in heterogeneous sets
 
@@ -100,13 +104,15 @@ the cached `FzHeterogeneous*` oracles:
   This rule applies when the comparison actually occurs, so a successful
   linear membership test can avoid a later incompatible element.
 
-TLC's function-representation asymmetry is a defect, not a rule to reproduce:
-`record.compareTo(tuple)` can fail while the reverse succeeds; same-size
-integer/string domains can also fail despite being unequal. D-31 extends
-D-18 to normalization, membership and fingerprints. tlx compares functions
-by domain and then pointwise values, retaining errors for incomparable values
-at the same argument. Genuine non-function incompatibilities still fail at
-the consuming operation, not when the set literal is built.
+TLC's record-receiver asymmetry is a defect, not a rule to reproduce:
+`record.compareTo(tuple)` fails on unequal domain sizes while `tuple.compareTo(record)`
+succeeds. D-31 extends D-18 to normalization, membership and fingerprints for
+unequal-size domains. tlx compares domain cardinality first symmetrically in
+both directions, then compares equal-size sorted domain keys and pointwise
+mapped values with fallible TLC comparison (so equal-size integer/string
+domains such as `<<1>>` vs `[A |-> 1]` raise TLC's comparison error in both
+directions). Genuine non-function incompatibilities still fail at the consuming
+operation, not when the set literal is built.
 
 Implementation: potentially incomparable explicit sets use `LazySet::Enum`;
 homogeneous sets keep `Value::Set`. The interpreter's syntax and closure

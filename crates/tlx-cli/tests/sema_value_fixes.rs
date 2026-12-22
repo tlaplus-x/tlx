@@ -87,7 +87,7 @@ fn empty_fcn_union_canonical_compiled() {
 EXTENDS Naturals, Sequences
 VARIABLE x
 EmptyMap == [k \in {} |-> 1]
-Init == x \in {[k \in {"a"} |-> 1], <<1>>, <<>>}
+Init == x = [k \in {"a"} |-> 1] \/ x = <<1>> \/ x = <<>>
 Next ==
   \/ x' = EmptyMap
   \/ x' = <<>>

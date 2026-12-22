@@ -13,9 +13,9 @@
 //!   orders an application or lookup (stored key first) and a membership or
 //!   `@@` domain probe (probe first) as TLC's `compareTo`/`equals` receivers
 //!   do.
-//! - `ComparisonKind` and `FunctionComparison` are the ordered decisions the
+//! - `FunctionComparison` is the ordered decision schedule shared by the
 //!   boxed (`value::order`) and stored (`ir::store::order`) finite-function
-//!   comparison share.
+//!   comparisons.
 //!
 //! The unified per-operation plan (one plan object for every backend) is not
 //! implemented: the operations of docs/value-store.md §4.2 run without a shared
@@ -131,11 +131,10 @@ impl Witness {
     }
 }
 
-/// Structural kind order for function domains. This is deliberately distinct
-/// from fallible TLC comparison of mapped values: unequal domain kinds make
-/// functions unequal rather than invalid (D-31).
+/// Structural kind rank used by `order::try_total_cmp` (`Ord for Value`) to
+/// provide a total internal order across kinds that TLC refuses to compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ComparisonKind {
+pub(crate) enum ComparisonKind {
     ModelValue,
     Bool,
     Int,
@@ -145,7 +144,7 @@ pub enum ComparisonKind {
 }
 
 impl ComparisonKind {
-    pub fn of(v: &Value) -> Self {
+    pub(crate) fn of(v: &Value) -> Self {
         match v {
             Value::ModelValue(_) => Self::ModelValue,
             Value::Bool(_) => Self::Bool,
@@ -158,10 +157,11 @@ impl ComparisonKind {
 }
 
 /// The ordered decisions common to boxed and stored finite-function
-/// comparison. Consumers keep their representation-specific loops and choose
-/// structural comparison for domains, fallible TLC comparison for values.
-/// Compare `length_order` first, then every domain key, then mapped values;
-/// this order determines which comparison errors can be observed.
+/// comparison. Consumers keep their representation-specific loops and compare
+/// `length_order` first, then equal-size domain keys, then mapped values
+/// (using fallible TLC comparison in `cmp_tlc`/`eq_tlc` and structural order
+/// in `try_total_cmp`); this order determines which comparison errors can be
+/// observed.
 #[derive(Clone, Debug)]
 pub struct FunctionComparison {
     pub length_order: Ordering,

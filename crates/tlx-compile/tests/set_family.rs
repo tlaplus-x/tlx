@@ -154,22 +154,23 @@ Inv2 == [type |-> "v", v |-> 7] \notin m
 "#;
 const BOUND_SETS_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv1 Inv2\n";
 
-/// A record, a function and a tuple in one set (D-31): union, difference in
-/// both orders and membership compare by domain first, and comparing a
-/// non-function atom with a function stays an error.
+/// Unequal-size records and a tuple in one set (D-31): union, difference in
+/// both orders and membership compare domain cardinalities first, while an
+/// equal-size record/tuple pair and a non-function atom vs function stay errors.
 const HETERO: &str = r#"EXTENDS Integers, Sequences, FiniteSets
 VARIABLES x, n
 Rec == [a |-> 1, b |-> 1]
-One == [a |-> 1]
-Het == {Rec, One, <<-1>>}
+Three == [a |-> 1, b |-> 1, c |-> 1]
+Het == {Rec, Three, <<-1>>}
 Init == x = Het /\ n = 0
 Uni == x' = Het \cup {Rec} /\ n' = n + 1
 Dif == x' = Het \ {Rec} /\ n' = n + 1
 DifRev == x' = {Rec} \ Het /\ n' = n + 1
-Mem == x' = x /\ n' = IF Rec \in x /\ One \notin x THEN n + 1 ELSE n
-Err == x' = {"", Rec} \ {Rec} /\ n' = n + 1
-Next == Uni \/ Dif \/ DifRev \/ Mem \/ Err
-Inv == x = Het \/ x = {One, <<-1>>} \/ x = {} \/ x = {"", Rec}
+Mem == x' = x /\ n' = IF Rec \in x /\ Three \notin x THEN n + 1 ELSE n
+ErrAtom == x' = {"", Rec} \ {Rec} /\ n' = n + 1
+ErrEqLen == x' = {[a |-> 1], <<-1>>} \ {[a |-> 1]} /\ n' = n + 1
+Next == Uni \/ Dif \/ DifRev \/ Mem \/ ErrAtom \/ ErrEqLen
+Inv == x = Het \/ x = {Three, <<-1>>} \/ x = {} \/ x = {"", Rec}
 "#;
 const HETERO_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
 

@@ -132,17 +132,27 @@ fn equality_matrix() {
     let r = rec(&[("a", int(1))]);
     let g = fcn(vec![(s("a"), int(1))]);
     assert!(eq_tlc(&r, &g).unwrap() && eq_tlc(&g, &r).unwrap());
-    // D-31: function equality is independent of its representation.
+    // D-18/D-31: unequal domain sizes compare symmetrically without inspecting
+    // keys; equal-size domains compare sorted keys with fallible TLC comparison.
     let t1 = tup(vec![int(1)]);
     let r2 = rec(&[("a", int(1)), ("b", int(2))]);
-    assert!(!eq_tlc(&t1, &r).unwrap());
+    assert!(eq_tlc(&t1, &r).is_err());
+    assert!(eq_tlc(&r, &t1).is_err());
+    assert!(cmp_tlc(&t1, &r).is_err());
+    assert!(cmp_tlc(&r, &t1).is_err());
     assert!(!eq_tlc(&t1, &r2).unwrap());
     assert!(!eq_tlc(&r2, &t1).unwrap());
-    assert!(!eq_tlc(&r, &t1).unwrap());
     assert!(!eq_tlc(&r, &tup(vec![])).unwrap());
-    assert_eq!(cmp_tlc(&t1, &r).unwrap(), Ordering::Less);
+    assert!(!eq_tlc(&tup(vec![]), &r).unwrap());
     assert_eq!(cmp_tlc(&t1, &r2).unwrap(), Ordering::Less);
     assert_eq!(cmp_tlc(&r2, &t1).unwrap(), Ordering::Greater);
+    // An earlier comparable unequal key stops before touching later incomparable keys.
+    let f_mv_int = fcn(vec![(mv("m1"), int(1)), (int(2), int(2))]);
+    let f_str = rec(&[("a", int(1)), ("b", int(2))]);
+    assert!(!eq_tlc(&f_mv_int, &f_str).unwrap());
+    assert!(!eq_tlc(&f_str, &f_mv_int).unwrap());
+    assert_eq!(cmp_tlc(&f_mv_int, &f_str).unwrap(), Ordering::Less);
+    assert_eq!(cmp_tlc(&f_str, &f_mv_int).unwrap(), Ordering::Greater);
     // intervals
     assert!(eq_tlc(&ops::interval(1, 0), &Value::empty_set()).unwrap());
     assert!(eq_tlc(&Value::empty_set(), &ops::interval(1, 0)).unwrap());
@@ -170,9 +180,11 @@ fn set_normalization_errors_like_tlc() {
     let t1 = tup(vec![int(1)]);
     let r2 = rec(&[("a", int(1)), ("b", int(2))]);
     assert!(Value::set_from(vec![r2.clone(), t1.clone()]).is_ok());
-    // D-31: insertion order does not change the meaning of a function set.
+    // D-31: insertion order does not change the meaning of an unequal-size function set,
+    // while equal-size integer/string domains fail TLC key comparison in both orders.
     assert_eq!(Value::set_from(vec![t1.clone(), r2.clone()]).unwrap(), Value::set_from(vec![r2, t1.clone()]).unwrap());
-    assert!(Value::set_from(vec![t1, rec(&[("a", int(1))])]).is_ok());
+    assert!(Value::set_from(vec![t1.clone(), rec(&[("a", int(1))])]).is_err());
+    assert!(Value::set_from(vec![rec(&[("a", int(1))]), t1]).is_err());
     assert!(Value::set_from(vec![int(1), s("a")]).is_err());
     // large sets go through the total-order path, still erroring
     let mut v: Vec<Value> = (0..100).map(int).collect();
@@ -315,20 +327,25 @@ fn certainly_equal_never_panics_on_non_enumerable_sets() {
 
 #[test]
 fn function_witnesses_compare_in_both_directions_and_with_self() {
-    let functions = [
+    let int_1 = [
         tup(vec![int(7)]),
         Value::fcn_rcd_from_pairs(vec![(int(1), int(7))]).unwrap(),
         Value::fcn_over(&ops::interval(1, 1), vec![(int(1), int(7))]).unwrap(),
-        rec(&[("matrix_field", int(7))]),
-        Value::fcn_rcd_from_pairs(vec![(s("matrix_field"), int(7))]).unwrap(),
-        Value::empty_fcn(),
-        tup(vec![]),
     ];
-    for a in &functions {
-        for b in &functions {
+    let str_1 = [rec(&[("matrix_field", int(7))]), Value::fcn_rcd_from_pairs(vec![(s("matrix_field"), int(7))]).unwrap()];
+    let others = [rec(&[("a", int(7)), ("b", int(7))]), Value::empty_fcn(), tup(vec![])];
+    let all: Vec<(u8, &Value)> =
+        int_1.iter().map(|v| (1, v)).chain(str_1.iter().map(|v| (2, v))).chain(others.iter().map(|v| (0, v))).collect();
+    for &(ga, a) in &all {
+        for &(gb, b) in &all {
             let expected = a.cmp(b);
-            assert_eq!(cmp_tlc(a, b).unwrap(), expected, "{a} vs {b}");
-            assert_eq!(eq_tlc(a, b).unwrap(), expected == Ordering::Equal, "{a} = {b}");
+            if (ga == 1 && gb == 2) || (ga == 2 && gb == 1) {
+                assert!(cmp_tlc(a, b).is_err(), "{a} vs {b} should error");
+                assert!(eq_tlc(a, b).is_err(), "{a} = {b} should error");
+            } else {
+                assert_eq!(cmp_tlc(a, b).unwrap(), expected, "{a} vs {b}");
+                assert_eq!(eq_tlc(a, b).unwrap(), expected == Ordering::Equal, "{a} = {b}");
+            }
         }
     }
 }
@@ -351,7 +368,7 @@ fn function_domains_finish_before_fallible_mapped_values() {
 }
 
 #[test]
-fn function_domain_kind_matrix_uses_structural_order() {
+fn function_domain_kind_matrix_uses_tlc_comparison() {
     let keys = [
         mv("matrix_untyped"),
         mv("x_matrix"),
@@ -362,12 +379,25 @@ fn function_domain_kind_matrix_uses_structural_order() {
         tup(vec![int(2)]),
         rec(&[("matrix_key", int(2))]),
     ];
+    let (mut ok_pairs, mut err_pairs) = (0usize, 0usize);
     for a in &keys {
         for b in &keys {
             let fa = ops::single_fcn(a.clone(), int(0)).unwrap();
             let fb = ops::single_fcn(b.clone(), int(0)).unwrap();
-            assert_eq!(cmp_tlc(&fa, &fb).unwrap(), a.cmp(b), "{fa} vs {fb}");
-            assert_eq!(eq_tlc(&fa, &fb).unwrap(), a == b, "{fa} = {fb}");
+            // Total internal Ord stays structural and infallible.
+            assert_eq!(fa.cmp(&fb), a.cmp(b), "Ord {fa} vs {fb}");
+            let want_cmp = cmp_tlc(a, b).ok();
+            let got_cmp = cmp_tlc(&fa, &fb).ok();
+            assert_eq!(got_cmp, want_cmp, "{fa} vs {fb}");
+            let want_eq = eq_tlc(a, b).ok();
+            let got_eq = eq_tlc(&fa, &fb).ok();
+            assert_eq!(got_eq, want_eq, "{fa} = {fb}");
+            if want_cmp.is_some() {
+                ok_pairs += 1;
+            } else {
+                err_pairs += 1;
+            }
         }
     }
+    assert!(ok_pairs > 0 && err_pairs > 0);
 }

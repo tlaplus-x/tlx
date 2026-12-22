@@ -198,14 +198,19 @@ fn common_rank_key_vectors() {
 
 #[test]
 fn heterogeneous_function_shapes_policy_and_ranked_union() {
-    // Record vs Tuple arms are statically ordered by length then key kind
-    // (Int < Str), in non-identity tag order -> UNION_RANKED matches cmp_tlc.
-    let record = Shape::Record(vec![(Sym::new("a"), Shape::Bool)].into());
-    let tuple = Shape::Tuple(vec![Shape::Bool].into());
-    let mixed = Shape::Union(vec![record.clone(), tuple].into());
-    let p = encoded_order::plan(&mixed).expect("Record+Tuple union has UNION_RANKED plan");
+    // Equal-length non-empty Record vs Tuple compares integer vs string domain
+    // keys in TLC (an error) -> no encoded ordering plan.
+    let record1 = Shape::Record(vec![(Sym::new("a"), Shape::Bool)].into());
+    let tuple1 = Shape::Tuple(vec![Shape::Bool].into());
+    assert!(encoded_order::plan(&Shape::Union(vec![record1.clone(), tuple1.clone()].into())).is_none());
+
+    // Distinct-length Record vs Tuple arms are statically ordered by cardinality
+    // (len 1 < len 2), in non-identity tag order -> UNION_RANKED matches cmp_tlc.
+    let record2 = Shape::Record(vec![(Sym::new("a"), Shape::Bool), (Sym::new("b"), Shape::Bool)].into());
+    let mixed = Shape::Union(vec![record2, tuple1].into());
+    let p = encoded_order::plan(&mixed).expect("distinct-length Record+Tuple union has UNION_RANKED plan");
     assert_eq!(p[encoded_order::schema::OPCODE], encoded_order::schema::UNION_RANKED);
-    let a = Value::record(vec![(Sym::new("a"), Value::Bool(false))]);
+    let a = Value::record(vec![(Sym::new("a"), Value::Bool(false)), (Sym::new("b"), Value::Bool(true))]);
     let b = Value::tuple(vec![Value::Bool(false)]);
     let mut wa = vec![0; layout::words(&mixed)];
     let mut wb = vec![0; layout::words(&mixed)];
@@ -222,9 +227,9 @@ fn heterogeneous_function_shapes_policy_and_ranked_union() {
         witness: tlx_layout::FcnWitness::Enumerated,
         key_variants: std::sync::Arc::from([]),
     };
-    assert!(encoded_order::plan(&Shape::Union(vec![record.clone(), fcn].into())).is_none());
+    assert!(encoded_order::plan(&Shape::Union(vec![record1.clone(), fcn].into())).is_none());
     let seq = Shape::Seq { elem: Box::new(Shape::Bool), max_len: 2 };
-    assert!(encoded_order::plan(&Shape::Union(vec![record, seq].into())).is_none());
+    assert!(encoded_order::plan(&Shape::Union(vec![record1, seq].into())).is_none());
     let set = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 2 }), max_card: 2, witness: tlx_layout::SetWitness::Enumerated };
     let map = Shape::Map {
         key: Box::new(Shape::Int { lo: 1, hi: 2 }),
@@ -275,16 +280,12 @@ fn extended_opcodes_match_between_rust_and_c() {
         Value::set_from(vec![mk_rec(0, &[1, 2]), mk_rec(0, &[3])]).unwrap(),
     ];
 
-    let mut ab_fields = vec![(Sym::new("a"), Shape::Bool), (Sym::new("b"), Shape::Bool)];
+    let mut ab_fields = vec![(Sym::new("a"), Shape::Bool), (Sym::new("b"), inner_set.clone())];
     ab_fields.sort_by_key(|f| f.0);
-    let ranked_union = Shape::Union(
-        vec![
-            Shape::Record(ab_fields.into()),
-            Shape::Tuple(vec![inner_set.clone()].into()),
-            Shape::Record(vec![(Sym::new("a"), inner_set)].into()),
-        ]
-        .into(),
-    );
+    let mut abc_fields = vec![(Sym::new("a"), Shape::Bool), (Sym::new("b"), Shape::Bool), (Sym::new("c"), Shape::Bool)];
+    abc_fields.sort_by_key(|f| f.0);
+    let ranked_union =
+        Shape::Union(vec![Shape::Record(abc_fields.into()), Shape::Tuple(vec![inner_set].into()), Shape::Record(ab_fields.into())].into());
     let ranked_union_vals: Vec<Value> =
         (0..ranked_union.cardinality().unwrap().min(16)).map(|r| layout::unrank(&ranked_union, r)).collect();
 
@@ -339,7 +340,9 @@ fn extended_opcodes_match_between_rust_and_c() {
 
     // Validator rejection controls (`CODE-06`): corrupted rank table, duplicate
     // bitset rank permutation, and mismatched SORTED_SET width must fail.
-    let rec = Shape::Record(vec![(Sym::new("a"), Shape::Bool)].into());
+    let mut rec_fields = vec![(Sym::new("a"), Shape::Bool), (Sym::new("b"), Shape::Bool)];
+    rec_fields.sort_by_key(|f| f.0);
+    let rec = Shape::Record(rec_fields.into());
     let tup = Shape::Tuple(vec![Shape::Bool].into());
     let ru = Shape::Union(vec![rec, tup].into());
     let mut bad_ru = encoded_order::plan(&ru).unwrap().to_vec();

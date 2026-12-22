@@ -8,7 +8,8 @@
 
 use std::cmp::Ordering;
 
-use tlx_value::plan::{ComparisonKind, FunctionComparison};
+use tlx_base::sort::{try_stable_sort_by, MergeOrder};
+use tlx_value::plan::FunctionComparison;
 use tlx_value::{Sym, SymAtom, Value};
 
 use super::ops::RefOpError;
@@ -221,7 +222,7 @@ fn fcn_eq(s: &StorePin<'_>, x: Fn<'_>, y: Fn<'_>) -> R<bool> {
         return Ok(false);
     }
     for i in plan.domains {
-        if domain_cmp(s, x.key(i), y.key(i)) != Ordering::Equal {
+        if !eq_tlc_pin(s, x.key(i), y.key(i))? {
             return Ok(false);
         }
     }
@@ -376,54 +377,9 @@ fn cmp_with_int_mapped<M: AtomMap>(s: &StorePin<'_>, h: u64, p: &M, v: i64, h_le
     Err(RefOpError::Eval)
 }
 
-/// Fallible bottom-up merge sort (insertion sort for `n <= 16`) ordering `buf`
-/// by `cmp_tlc_mapped_pin(s, u, p, v, p, true)`.
+/// Fallible sort ordering `buf` by `cmp_tlc_mapped_pin(s, u, p, v, p, true)`.
 fn sort_handles_tlc<M: AtomMap>(s: &StorePin<'_>, buf: &mut [u64], p: &M) -> R<()> {
-    let n = buf.len();
-    if n <= 1 {
-        return Ok(());
-    }
-    if n <= 16 {
-        for i in 1..n {
-            let cur = buf[i];
-            let mut j = i;
-            while j > 0 && cmp_tlc_mapped_pin(s, cur, p, buf[j - 1], p, true)? == Ordering::Less {
-                buf[j] = buf[j - 1];
-                j -= 1;
-            }
-            buf[j] = cur;
-        }
-        return Ok(());
-    }
-    let mut aux = vec![0u64; n];
-    let mut width = 1usize;
-    while width < n {
-        let mut lo = 0usize;
-        while lo < n {
-            let mid = (lo + width).min(n);
-            let hi = (lo + 2 * width).min(n);
-            let (mut i, mut j, mut k) = (lo, mid, lo);
-            while i < mid && j < hi {
-                if cmp_tlc_mapped_pin(s, buf[i], p, buf[j], p, true)? != Ordering::Greater {
-                    aux[k] = buf[i];
-                    i += 1;
-                } else {
-                    aux[k] = buf[j];
-                    j += 1;
-                }
-                k += 1;
-            }
-            if i < mid {
-                aux[k..hi].copy_from_slice(&buf[i..mid]);
-            } else if j < hi {
-                aux[k..hi].copy_from_slice(&buf[j..hi]);
-            }
-            buf[lo..hi].copy_from_slice(&aux[lo..hi]);
-            lo = hi;
-        }
-        width *= 2;
-    }
-    Ok(())
+    try_stable_sort_by(buf, &mut |u, v| cmp_tlc_mapped_pin(s, u, p, v, p, true), MergeOrder::LeftFirst, &mut Vec::new())
 }
 
 fn cmp_sets_mapped<A: AtomMap, B: AtomMap>(s: &StorePin<'_>, x: &[u64], pa: &A, y: &[u64], pb: &B, same_map: bool) -> R<Ordering> {
@@ -572,7 +528,12 @@ fn fcn_cmp_mapped<A: AtomMap, B: AtomMap>(s: &StorePin<'_>, x: Fn<'_>, pa: &A, y
     let ord_x = match x {
         Fn::Fcn(kx, _) if !(A::ALWAYS_IDENTITY || pa.is_identity()) => {
             let mut ord: Vec<usize> = (0..kx.len()).collect();
-            ord.sort_unstable_by(|&i, &j| domain_cmp_mapped(s, kx[i], pa, kx[j], pa, true));
+            try_stable_sort_by(
+                &mut ord,
+                &mut |i, j| cmp_tlc_mapped_pin(s, kx[i], pa, kx[j], pa, true),
+                MergeOrder::LeftFirst,
+                &mut Vec::new(),
+            )?;
             Some(ord)
         }
         _ => None,
@@ -580,7 +541,12 @@ fn fcn_cmp_mapped<A: AtomMap, B: AtomMap>(s: &StorePin<'_>, x: Fn<'_>, pa: &A, y
     let ord_y = match y {
         Fn::Fcn(ky, _) if !(B::ALWAYS_IDENTITY || pb.is_identity()) => {
             let mut ord: Vec<usize> = (0..ky.len()).collect();
-            ord.sort_unstable_by(|&i, &j| domain_cmp_mapped(s, ky[i], pb, ky[j], pb, true));
+            try_stable_sort_by(
+                &mut ord,
+                &mut |i, j| cmp_tlc_mapped_pin(s, ky[i], pb, ky[j], pb, true),
+                MergeOrder::LeftFirst,
+                &mut Vec::new(),
+            )?;
             Some(ord)
         }
         _ => None,
@@ -591,7 +557,7 @@ fn fcn_cmp_mapped<A: AtomMap, B: AtomMap>(s: &StorePin<'_>, x: Fn<'_>, pa: &A, y
     match (matches!(x, Fn::Fcn(..)), matches!(y, Fn::Fcn(..))) {
         (true, true) => {
             for i in plan.domains {
-                let c = domain_cmp_mapped(s, x.key(ix(i)), pa, y.key(iy(i)), pb, same_map);
+                let c = cmp_tlc_mapped_pin(s, x.key(ix(i)), pa, y.key(iy(i)), pb, same_map)?;
                 if c != Ordering::Equal {
                     return Ok(c);
                 }
@@ -600,7 +566,7 @@ fn fcn_cmp_mapped<A: AtomMap, B: AtomMap>(s: &StorePin<'_>, x: Fn<'_>, pa: &A, y
         (true, false) => {
             let id_same = pa.is_identity();
             for i in plan.domains {
-                let c = domain_cmp_mapped(s, x.key(ix(i)), pa, y.key(iy(i)), &IdentityAtomMap, id_same);
+                let c = cmp_tlc_mapped_pin(s, x.key(ix(i)), pa, y.key(iy(i)), &IdentityAtomMap, id_same)?;
                 if c != Ordering::Equal {
                     return Ok(c);
                 }
@@ -609,7 +575,7 @@ fn fcn_cmp_mapped<A: AtomMap, B: AtomMap>(s: &StorePin<'_>, x: Fn<'_>, pa: &A, y
         (false, true) => {
             let id_same = pb.is_identity();
             for i in plan.domains {
-                let c = domain_cmp_mapped(s, x.key(ix(i)), &IdentityAtomMap, y.key(iy(i)), pb, id_same);
+                let c = cmp_tlc_mapped_pin(s, x.key(ix(i)), &IdentityAtomMap, y.key(iy(i)), pb, id_same)?;
                 if c != Ordering::Equal {
                     return Ok(c);
                 }
@@ -617,7 +583,7 @@ fn fcn_cmp_mapped<A: AtomMap, B: AtomMap>(s: &StorePin<'_>, x: Fn<'_>, pa: &A, y
         }
         (false, false) => {
             for i in plan.domains {
-                let c = domain_cmp_mapped(s, x.key(ix(i)), &IdentityAtomMap, y.key(iy(i)), &IdentityAtomMap, true);
+                let c = cmp_tlc_mapped_pin(s, x.key(ix(i)), &IdentityAtomMap, y.key(iy(i)), &IdentityAtomMap, true)?;
                 if c != Ordering::Equal {
                     return Ok(c);
                 }
@@ -631,50 +597,6 @@ fn fcn_cmp_mapped<A: AtomMap, B: AtomMap>(s: &StorePin<'_>, x: Fn<'_>, pa: &A, y
         }
     }
     Ok(Ordering::Equal)
-}
-
-fn permute_thawed<M: AtomMap>(s: &StorePin<'_>, h: u64, p: &M) -> Value {
-    let v = s.thaw(h);
-    if M::ALWAYS_IDENTITY || p.is_identity() {
-        return v;
-    }
-    tlx_value::ops::permute_shared(&v, &|atom| p.map_sym(atom).map(SymAtom::to_value)).ok().flatten().unwrap_or(v)
-}
-
-/// D-31: unlike mapped values, unequal domain-key kinds have a total order.
-/// Keep the allocation-free comparison for ordinary domains. Frozen values
-/// contain no lazy values, so structural comparison cannot fail here.
-fn domain_cmp(s: &StorePin<'_>, a: u64, b: u64) -> Ordering {
-    domain_cmp_mapped(s, a, &IdentityAtomMap, b, &IdentityAtomMap, true)
-}
-
-fn domain_cmp_mapped<A: AtomMap, B: AtomMap>(s: &StorePin<'_>, a: u64, pa: &A, b: u64, pb: &B, same_map: bool) -> Ordering {
-    if let (Ok(ma), Ok(mb)) = (map_immediate(a, pa), map_immediate(b, pb)) {
-        let (ka, kb) = (comparison_kind(s, ma), comparison_kind(s, mb));
-        if ka != kb {
-            return ka.cmp(&kb);
-        }
-        if let Ok(c) = cmp_tlc_mapped_pin(s, a, pa, b, pb, same_map) {
-            return c;
-        }
-    }
-    permute_thawed(s, a, pa).cmp(&permute_thawed(s, b, pb))
-}
-
-/// Decode the representation; the kind order itself belongs to tlx-value.
-pub(super) fn comparison_kind(s: &StorePin<'_>, h: u64) -> ComparisonKind {
-    match view(s, h) {
-        View::Imm(h) => match tag(h) {
-            TAG_MODEL_VALUE => ComparisonKind::ModelValue,
-            TAG_BOOL => ComparisonKind::Bool,
-            TAG_INT => ComparisonKind::Int,
-            TAG_STR => ComparisonKind::Str,
-            _ => unreachable!("validated immediate"),
-        },
-        View::BigInt(_) => ComparisonKind::Int,
-        View::Set(_) | View::Interval(..) => ComparisonKind::Set,
-        View::Fn(_) => ComparisonKind::Function,
-    }
 }
 
 #[cfg(test)]
@@ -698,6 +620,9 @@ mod tests {
         let mut functions: Vec<_> = keys.iter().map(|k| ops::single_fcn(k.clone(), Value::Int(0)).unwrap()).collect();
         functions.extend([
             Value::tuple(vec![Value::Int(0)]),
+            Value::tuple(vec![Value::Int(0), Value::Int(1)]),
+            Value::record(vec![(Sym::new("matrix_key"), Value::Int(0))]),
+            Value::record(vec![(Sym::new("a"), Value::Int(0)), (Sym::new("b"), Value::Int(1))]),
             ops::single_fcn(Value::Int(1), Value::Int(0)).unwrap(),
             Value::fcn_over(&Value::Interval(1, 1), vec![(Value::Int(1), Value::Int(0))]).unwrap(),
             Value::empty_fcn(),
@@ -710,11 +635,27 @@ mod tests {
             }
         }
         let handles: Vec<_> = functions.iter().map(|v| store.freeze(v).unwrap()).collect();
+        let (mut cmp_ok, mut cmp_err, mut eq_ok, mut eq_err) = (0usize, 0usize, 0usize, 0usize);
         for (i, a) in functions.iter().enumerate() {
             for (j, b) in functions.iter().enumerate() {
-                assert_eq!(cmp_tlc(&store, handles[i], handles[j]).ok(), order::cmp_tlc(a, b).ok(), "{a} vs {b}");
-                assert_eq!(eq_tlc(&store, handles[i], handles[j]).ok(), order::eq_tlc(a, b).ok(), "{a} = {b}");
+                let sc = cmp_tlc(&store, handles[i], handles[j]).ok();
+                let bc = order::cmp_tlc(a, b).ok();
+                assert_eq!(sc, bc, "cmp mismatch: {a} vs {b}");
+                if bc.is_some() {
+                    cmp_ok += 1;
+                } else {
+                    cmp_err += 1;
+                }
+                let se = eq_tlc(&store, handles[i], handles[j]).ok();
+                let be = order::eq_tlc(a, b).ok();
+                assert_eq!(se, be, "eq mismatch: {a} = {b}");
+                if be.is_some() {
+                    eq_ok += 1;
+                } else {
+                    eq_err += 1;
+                }
             }
         }
+        assert!(cmp_ok > 0 && cmp_err > 0 && eq_ok > 0 && eq_err > 0);
     }
 }

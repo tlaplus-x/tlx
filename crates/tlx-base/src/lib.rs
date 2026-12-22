@@ -16,6 +16,7 @@ pub mod padded;
 pub mod par;
 pub mod partition;
 pub mod rng;
+pub mod sort;
 pub mod stack;
 pub mod sync {
     pub use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};

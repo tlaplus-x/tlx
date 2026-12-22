@@ -610,3 +610,106 @@ Next == step < 2 /\ F[<<1, 2>>] = 10 /\ step' = step + 1
         "3 states generated, 3 distinct states found",
     );
 }
+
+#[test]
+fn equal_size_function_domain_comparison_cli_exit_codes() {
+    const VALUE_STORE_BACKEND: crate::common::Backend =
+        ("value-store", &["-compile"], &[("TLX_PRERUN_REUSE", "0"), ("TLX_VALUE_STORE", "all"), ("TLX_PARANOID", "1")]);
+    let mut backends = BACKENDS_WITH_PARANOID.to_vec();
+    backends.push(VALUE_STORE_BACKEND);
+
+    let inv_cfg = "CONSTANTS m1 = m1 t_1 = t_1\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    // All 6 equal-size tuple/record/set variants + reversed operand orders must
+    // exit 75 (never 0 and never 150 constant-FALSE setup rejection) in both
+    // default and `-tlc` modes.
+    let error_cases = [
+        ("TupleRecNeq", r#"<<1>> # [A |-> 1]"#, "integer 1"),
+        ("RecTupleNeq", r#"[A |-> 1] # <<1>>"#, "string \"A\""),
+        ("TupleRecEq", r#"<<1>> = [A |-> 1]"#, "integer 1"),
+        ("RecTupleEq", r#"[A |-> 1] = <<1>>"#, "string \"A\""),
+        ("TupleRecSet", r#"{<<1>>, [A |-> 1]} # {}"#, "Attempted to compare"),
+        ("RecTupleSet", r#"{[A |-> 1], <<1>>} # {}"#, "Attempted to compare"),
+        ("TupleStrFcnSet", r#"{<<1>>, [e \in {"A"} |-> 1]} # {}"#, "Attempted to compare"),
+        ("TupleMixedSet", r#"{<<1>>, <<1, 2>>, [A |-> 1]} # {}"#, "Attempted to compare"),
+        ("IntStrSet", r#"{1, "a"} # {}"#, "Attempted to compare"),
+        ("TypedMvKeyEq", r#"[k \in {t_1} |-> 1] # <<1>>"#, "typed model value"),
+    ];
+    for (name, expr, expected_msg) in error_cases {
+        let spec = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, FiniteSets\nCONSTANTS m1, t_1\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {expr}\n====\n"
+        );
+        for extra in [&[][..], &["-tlc"][..]] {
+            check_backends(&backends, name, &spec, inv_cfg, extra, 75, expected_msg);
+        }
+    }
+
+    // Successor-state invariant evaluation error exits 76 (matching TLC / SN21).
+    let succ_spec = r#"---- MODULE EqualSizeSuccInv ----
+EXTENDS Integers
+VARIABLES n, f
+Init == n = 0 /\ f = <<>>
+Next == n = 0 /\ n' = 1 /\ f' = <<1>>
+Inv == n = 0 \/ f # [A |-> 1]
+====
+"#;
+    check_backends(
+        &backends,
+        "EqualSizeSuccInv",
+        succ_spec,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &["-tlc"],
+        76,
+        "integer 1",
+    );
+
+    // Deferred explicit-set literal in Next counts the generated successor before
+    // failing during fingerprinting (2 states generated, 1 distinct, depth 1, exit 75).
+    let fp_spec = r#"---- MODULE EqualSizeDeferredFp ----
+VARIABLE y
+Init == y = 0
+Next == y = 0 /\ y' = {<<1>>, [A |-> 1]}
+====
+"#;
+    let dir = TempDir::with_spec("EqualSizeDeferredFp", fp_spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+    for &(backend, args, envs) in &backends {
+        let mut cmd = tlx_testkit::tlx!();
+        cmd.check("EqualSizeDeferredFp.tla")
+            .cfg("EqualSizeDeferredFp.cfg")
+            .args(["-workers", "1", "-tlc"])
+            .args(args)
+            .dir(&dir)
+            .envs(envs.iter().copied());
+        let out = cmd.run();
+        let text = out.text();
+        assert_eq!(out.code, 75, "EqualSizeDeferredFp ({backend}):\n{text}");
+        assert_eq!(
+            normalized_counts(&text),
+            ["2 states generated, 1 distinct states found, 0 states left on queue.", "The depth of the complete state graph search is 1."],
+            "EqualSizeDeferredFp ({backend}):\n{text}"
+        );
+    }
+
+    // Positive controls: unequal-size domains in both directions, untyped
+    // model-value domain keys, and deferred IsFiniteSet must exit 0.
+    let ok_spec = r#"---- MODULE EqualSizePosControls ----
+EXTENDS Integers, Sequences, FiniteSets
+CONSTANTS m1, t_1
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv ==
+    /\ <<1, 2>> # [A |-> 1]
+    /\ [A |-> 1] # <<1, 2>>
+    /\ <<>> # [A |-> 1]
+    /\ {<<1, 2>>, [A |-> 1]} # {}
+    /\ {[A |-> 1, B |-> 2], <<1>>} # {}
+    /\ [k \in {m1} |-> 1] # <<1>>
+    /\ {[k \in {m1} |-> 1], <<1>>} # {}
+    /\ IsFiniteSet({<<1>>, [A |-> 1]})
+====
+"#;
+    for extra in [&[][..], &["-tlc"][..]] {
+        check_backends(&backends, "EqualSizePosControls", ok_spec, inv_cfg, extra, 0, "No error has been found.");
+    }
+}
