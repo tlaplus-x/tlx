@@ -126,51 +126,5 @@ theorem reduced_automorphism_of_concrete {G : Type} (actC : G → C → C) (actH
   · intro c
     exact hSafe (c, h0)
 
-def orbitSetoid (_m : Model C H W) {G : Type} (actC : G → C → C) (e : G) (mul : G → G → G) (inv : G → G)
-    (hId : ∀ c, actC e c = c)
-    (hMul : ∀ g₁ g₂ c, actC (mul g₁ g₂) c = actC g₂ (actC g₁ c))
-    (hInv : ∀ g c, actC (inv g) (actC g c) = c) : Setoid C where
-  r a b := ∃ g, actC g a = b
-  iseqv := {
-    refl := fun c => ⟨e, hId c⟩
-    symm := by rintro a b ⟨g, rfl⟩; exact ⟨inv g, hInv g a⟩
-    trans := by rintro a b c ⟨g₁, rfl⟩ ⟨g₂, rfl⟩; exact ⟨mul g₁ g₂, hMul g₁ g₂ a⟩
-  }
-
-theorem compose_orbit_quotient {G : Type} (actC : G → C → C) (actH : G → H → H)
-    (e : G) (mul : G → G → G) (inv : G → G) (h0 : H)
-    (hId : ∀ c, actC e c = c)
-    (hMul : ∀ g₁ g₂ c, actC (mul g₁ g₂) c = actC g₂ (actC g₁ c))
-    (hInv : ∀ g c, actC (inv g) (actC g c) = c)
-    (hInit : ∀ g s, m.concrete.initial s → m.concrete.initial (actC g s.1, actH g s.2))
-    (hNext : ∀ g s t, m.concrete.next s t → m.concrete.next (actC g s.1, actH g s.2) (actC g t.1, actH g t.2))
-    (hSafe : ∀ g s, m.concrete.safe (actC g s.1, actH g s.2) ↔ m.concrete.safe s) :
-    let st := m.orbitSetoid actC e mul inv hId hMul hInv
-    let qProj : C → Quotient st := Quotient.mk st
-    let qSys : System (Quotient st) := {
-      initial := fun q => ∃ c, m.reduced.initial c ∧ qProj c = q
-      next := fun q r => ∃ c d, qProj c = q ∧ m.reduced.next c d ∧ qProj d = r
-      safe := fun q => Quotient.liftOn q m.reduced.safe (by
-        intro a b hab
-        obtain ⟨g, rfl⟩ : ∃ g, actC g a = b := hab
-        exact propext ((m.reduced_automorphism_of_concrete actC actH h0 g (hInit g) (hNext g) (hSafe g)).2.2 a).symm)
-    }
-    Certificate m.concrete qSys (fun s => qProj (m.project s)) := by
-  intro st qProj qSys
-  have hOrb : Certificate m.reduced qSys qProj := by
-    constructor
-    · intro q; rfl
-    · intro c q
-      constructor
-      · rintro ⟨x, d, hx, hxd, hd⟩
-        obtain ⟨g, hgx⟩ : ∃ g, actC g x = c := Quotient.exact hx
-        have hAuto := (m.reduced_automorphism_of_concrete actC actH h0 g (hInit g) (hNext g) (hSafe g)).2.1 x d hxd
-        rw [hgx] at hAuto
-        have hqd : qProj (actC g d) = qProj d := (Quotient.sound (show st.r d (actC g d) from ⟨g, rfl⟩)).symm
-        exact ⟨actC g d, hAuto, hqd.trans hd⟩
-      · rintro ⟨d, hcd, hd⟩
-        exact ⟨c, d, rfl, hcd, hd⟩
-    · intro c; rfl
-  exact compose m.certificate hOrb
 end Model
 end TlxOptimization.ErasureRule

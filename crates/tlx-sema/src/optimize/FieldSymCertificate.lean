@@ -32,17 +32,6 @@ theorem renameKeyElem_identity {d : Nat} {sizes : Fin d → Nat} {fixedCount : N
       cases k with
       | mk g i => rfl
 
-theorem renameKeyElem_then {d : Nat} {sizes : Fin d → Nat} {fixedCount : Nat} {mask : GroupMask d}
-    (p q : GroupPerm sizes) (k : KeyElem sizes fixedCount mask) :
-    renameKeyElem (p.then q) k = renameKeyElem q (renameKeyElem p k) := by
-  cases k with
-  | inl _ => rfl
-  | inr kv =>
-    cases kv with
-    | mk k hk =>
-      cases k with
-      | mk g i => rfl
-
 theorem renameKeyElem_left {d : Nat} {sizes : Fin d → Nat} {fixedCount : Nat} {mask : GroupMask d}
     (p : GroupPerm sizes) (k : KeyElem sizes fixedCount mask) :
     renameKeyElem p.inverse (renameKeyElem p k) = k := by
@@ -66,15 +55,6 @@ theorem renameKeyElem_right {d : Nat} {sizes : Fin d → Nat} {fixedCount : Nat}
       cases k with
       | mk g i =>
         simp only [renameKeyElem, GroupPerm.toFun, GroupPerm.inverse, Permutation.inverse, (p g).right]
-
-theorem renameKeyElem_injective {d : Nat} {sizes : Fin d → Nat} {fixedCount : Nat} {mask : GroupMask d}
-    (p : GroupPerm sizes) {x y : KeyElem sizes fixedCount mask} :
-    renameKeyElem p x = renameKeyElem p y ↔ x = y := by
-  constructor
-  · intro h
-    have := congrArg (renameKeyElem p.inverse) h
-    simpa only [renameKeyElem_left] using this
-  · intro h; exact congrArg (renameKeyElem p) h
 
 def keyElemToVal {d : Nat} {sizes : Fin d → Nat} {fixedCount : Nat} {mask : GroupMask d}
     {A : Type} [HasNatAtom A] (fixedAtom : Fin fixedCount → A) :

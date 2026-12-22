@@ -110,10 +110,6 @@ def length : History E → Nat
   | .empty => 0
   | .append h _ => length h + 1
 
-theorem length_append_congruent {h k : History E} (same : length h = length k)
-    (x y : E) : length (.append h x) = length (.append k y) := by
-  exact congrArg (fun n => n + 1) same
-
 def seen : History E → E → Prop
   | .empty => fun _ => False
   | .append h e => fun x => seen h x ∨ x = e
@@ -130,34 +126,7 @@ def summary {I : Type} (q : I → E → (E → Prop) → Prop) (h : History E) :
 def advance {I : Type} (q : I → E → (E → Prop) → Prop)
     (s : (E → Prop) × (I → Prop)) (e : E) :=
   (fun x => s.1 x ∨ x = e, fun i => s.2 i ∧ q i e (fun x => s.1 x ∨ x = e))
-
-theorem summary_append {I : Type} (q : I → E → (E → Prop) → Prop)
-    (h : History E) (e : E) :
-    summary q (.append h e) = advance q (summary q h) e := rfl
-
-theorem summary_append_congruent {I : Type} (q : I → E → (E → Prop) → Prop)
-    {h k : History E} (same : summary q h = summary q k) (e : E) :
-    summary q (.append h e) = summary q (.append k e) := by
-  exact congrArg (fun s => advance q s e) same
 end History
-
--- Whole-variable projection: any observation factoring through the retained
--- coordinates is constant on each projection class.
-def retain {V : Type} (indices : List Nat) (s : Nat → V) : List V := indices.map s
-
-theorem retained_observation {V O : Type} (indices : List Nat) (f : List V → O)
-    {s t : Nat → V} (same : retain indices s = retain indices t) :
-    f (retain indices s) = f (retain indices t) := congrArg f same
-
--- Phase-dependent field erasure. Transition and observation factorization
--- remain model-specific obligations; idempotence alone does not prove them.
-def mask {K V : Type} (live : K → Bool) (s : K → Option V) : K → Option V :=
-  fun k => if live k then s k else none
-
-theorem mask_idempotent {K V : Type} (live : K → Bool) (s : K → Option V) :
-    mask live (mask live s) = mask live s := by
-  funext k
-  cases h : live k <;> simp [mask, h]
 
 /- Constrained checking algebra matching `tlx-runtime`:
    - Every `initial` state has `safe` and `initSafe` checked (even if `¬ constraint s`).
