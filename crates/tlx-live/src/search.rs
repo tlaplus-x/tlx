@@ -24,7 +24,7 @@ use self::accepting::Search;
 use self::automaton::{AutInfo, GraphBfs};
 use self::product::{Budget, Check, Product};
 use crate::tableau::Automaton;
-use crate::{Bits, CheckStats, Fairness, GraphView, Lasso, Ltl};
+use crate::{Bits, CheckStats, CsrView, Fairness, Lasso, Ltl};
 
 pub(crate) use self::product::{lits_hold, Within};
 
@@ -117,8 +117,8 @@ pub(crate) fn find_fair_cycle<P: Prod>(p: &P, fair: &[Fairness], parent: &dyn Fn
 /// single-state non-waiting parts over `g` itself (see `direct`) instead of
 /// materializing their product; the reference path for differential tests
 /// passes `false`.
-pub(crate) fn find_fair_accepting<G: GraphView + Sync>(
-    g: &G,
+pub(crate) fn find_fair_accepting(
+    g: &CsrView<'_>,
     prop: &Ltl,
     fair: &[Fairness],
     threads: usize,
@@ -183,8 +183,8 @@ pub(crate) fn find_fair_accepting<G: GraphView + Sync>(
 /// What building and searching the parts of the products needs (see
 /// `find_fair_accepting`): the parts are `units` (a check and one of the
 /// parts of its automaton).
-struct PartCx<'a, G: GraphView> {
-    g: &'a G,
+struct PartCx<'a> {
+    g: &'a CsrView<'a>,
     checks: &'a [Check<'a>],
     units: &'a [(usize, usize)],
     bfs: Option<&'a GraphBfs>,
@@ -193,7 +193,7 @@ struct PartCx<'a, G: GraphView> {
     direct: bool,
 }
 
-impl<G: GraphView + Sync> PartCx<'_, G> {
+impl PartCx<'_> {
     /// Build and search part `i`: its counterexample, if any; None if
     /// `budget` stopped it.
     fn part<B: Budget + ?Sized>(&self, i: usize, budget: &mut B, stats: &mut CheckStats) -> Option<Option<Lasso>> {

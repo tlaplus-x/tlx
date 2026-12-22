@@ -6,7 +6,7 @@
 use std::collections::hash_map::Entry;
 
 use crate::tableau::Automaton;
-use crate::{Bits, GraphView};
+use crate::{Bits, CsrView};
 use tlx_base::hash::FxMap;
 
 use super::NONE;
@@ -367,7 +367,7 @@ pub(super) struct GraphBfs {
 }
 
 impl GraphBfs {
-    pub(super) fn new<G: GraphView>(g: &G) -> GraphBfs {
+    pub(super) fn new(g: &CsrView<'_>) -> GraphBfs {
         let n = g.num_states();
         // Pre-sized: `Bits::set` would grow the set word by word.
         let mut visited = vec![0u64; n.div_ceil(64)];
@@ -444,7 +444,7 @@ impl GraphBfs {
 
 /// The set of the graph's initial states, pre-sized for its largest one
 /// (inline when they fit one word).
-fn init_bits<G: GraphView>(g: &G) -> Bits {
+fn init_bits(g: &CsrView<'_>) -> Bits {
     let words = g.init().iter().map(|&s| s as usize / 64 + 1).max().unwrap_or(0);
     let mut ws = vec![0u64; words];
     for &s in g.init() {
@@ -456,7 +456,7 @@ fn init_bits<G: GraphView>(g: &G) -> Bits {
 #[cfg(test)]
 mod tests {
     use super::{sparse_key, GraphBfs, NodeMap, DENSE_LIMIT, EAGER_DENSE_LIMIT, NONE};
-    use crate::{Bits, Graph, GraphView};
+    use crate::{Bits, Csr, Graph};
     use std::collections::{HashSet, VecDeque};
     use std::hash::BuildHasher;
     use tlx_base::hash::FxBuildHasher;
@@ -481,18 +481,20 @@ mod tests {
         for s in 0..n {
             g.edges.push(vec![((s + 1) % n, Bits::new()), ((s + 1000) % n, Bits::new())]);
         }
-        let bfs = GraphBfs::new(&g);
+        let csr = Csr::from_graph(&g);
+        let view = csr.as_view();
+        let bfs = GraphBfs::new(&view);
 
         // The reference distance of each state, by a plain BFS.
         let mut dist = vec![NONE; n as usize];
         let mut queue = VecDeque::new();
-        for &s in g.init() {
+        for &s in view.init() {
             dist[s as usize] = 0;
             queue.push_back(s);
         }
         while let Some(s) = queue.pop_front() {
-            for li in 0..g.degree(s) {
-                let t = g.edge(s, li).0;
+            for li in 0..view.degree(s) {
+                let t = view.edge(s, li).0;
                 if dist[t as usize] == NONE {
                     dist[t as usize] = dist[s as usize] + 1;
                     queue.push_back(t);
@@ -535,7 +537,8 @@ mod tests {
             state_bits: (0..n).map(|_| Bits::new()).collect(),
             edges: (0..n).map(|s| vec![((s + 1) % n, Bits::new())]).collect(),
         };
-        let bfs = GraphBfs::new(&g);
+        let csr = Csr::from_graph(&g);
+        let bfs = GraphBfs::new(&csr.as_view());
         // The directed ring enters every state: `1, 2, ..., n - 1`, then `0`
         // from `n - 1`, at one entry per level.
         assert_eq!(bfs.order.len(), n as usize);

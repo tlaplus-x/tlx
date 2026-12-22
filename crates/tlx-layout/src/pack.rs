@@ -676,15 +676,6 @@ impl SlotLayout {
         slot_layout_of_fixed_metrics(shape_metrics(elem), len)
     }
 
-    /// Element bit width for sub-word layouts (`Bits`), else `None`.
-    #[inline]
-    pub const fn elem_bits(self) -> Option<u8> {
-        match self {
-            SlotLayout::Words(_) => None,
-            SlotLayout::Bits { bits, .. } => Some(bits),
-        }
-    }
-
     #[inline]
     pub const fn per_word(bits: u8) -> usize {
         64 / (bits as usize)
@@ -772,13 +763,6 @@ impl SlotLayout {
         let SlotLayout::Bits { bits, top } = self else { unreachable!("set_zeroed_at on word-aligned SlotLayout") };
         let (w, shift) = Self::bit_pos_top(bits, top, i);
         words[w] |= (val & bit_mask(bits)) << shift;
-    }
-
-    /// Bitmask of bits occupied in word `w` (`0..array_words(active_len)`) when
-    /// `0..active_len` elements are active (`top = 64`).
-    #[inline]
-    pub fn word_active_mask(bits: u8, active_len: usize, w: usize) -> u64 {
-        Self::bits_msb(bits).active_mask(active_len, w)
     }
 
     /// Bitmask of bits occupied in word `w` when `0..active_len` elements are active.

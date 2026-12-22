@@ -628,7 +628,7 @@ fn word_perm_matches_perm_plan_and_value_permute_across_all_shapes() {
         lay.encode_state(std::slice::from_ref(val), &mut w).unwrap();
         let mut via_plan = [0u64];
         plan.apply(&w, &mut via_plan);
-        let via_wp = wp.eval(&pool, w[0]);
+        let via_wp = pool.eval(wp, w[0]);
         assert_eq!(via_wp, via_plan[0], "WordPerm must equal PermPlan::apply for {shape:?}");
         let want_val = tlx_value::ops::permute(val, &|a| Some(rot(&a.to_value()))).unwrap();
         assert_eq!(lay.decode_state(&[via_wp]), vec![want_val]);
@@ -645,7 +645,7 @@ fn word_perm_matches_perm_plan_and_value_permute_across_all_shapes() {
     ];
     let mut pw = [0u64];
     packed_layout.encode_state(&packed_state, &mut pw).unwrap();
-    let got_word = packed_wp.eval(&pool, pw[0]);
+    let got_word = pool.eval(&packed_wp, pw[0]);
     let want_state: Vec<Value> = packed_state.iter().map(|v| tlx_value::ops::permute(v, &|a| Some(rot(&a.to_value()))).unwrap()).collect();
     assert_eq!(packed_layout.decode_state(&[got_word]), want_state);
 }

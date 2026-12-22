@@ -3,16 +3,13 @@
 mod common;
 
 use common::*;
-use tlx_live::{check, check_lasso, Fairness, Graph, Lasso, Ltl};
+use tlx_live::{check_lasso, Fairness, Graph, Lasso, Ltl};
 
 fn violated(g: &Graph, prop: &Ltl, fair: &[Fairness]) -> Lasso {
     let l = check_lasso(g, prop, fair).expect_err("expected a violation");
     if let Some(err) = lasso_error(g, prop, fair, &l) {
         panic!("invalid counterexample {l:?}: {err}");
     }
-    let c = check(g, prop, fair).expect_err("check agrees");
-    assert_eq!(c.prefix, l.prefix.iter().map(|x| x.0).collect::<Vec<_>>());
-    assert_eq!(c.cycle, l.cycle.iter().map(|x| x.0).collect::<Vec<_>>());
     l
 }
 

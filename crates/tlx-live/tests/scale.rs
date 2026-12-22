@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use std::time::Instant;
-use tlx_live::{check, check_lasso, Bits, Graph, Ltl};
+use tlx_live::{check_lasso, Bits, Graph, Ltl};
 
 /// A ring of `n` states, each with a stuttering step, a step forward (A) and
 /// two pseudo-random jumps (J). State atom 0 = p (every 1000th state),
@@ -43,9 +43,9 @@ fn large_ring() {
     let t1 = t.elapsed();
     // Passing checks explore the whole product.
     let t = Instant::now();
-    assert!(check(&g, &leads_to(st(1), st(1)), &[wf(1, 0)]).is_ok());
+    assert!(check_lasso(&g, &leads_to(st(1), st(1)), &[wf(1, 0)]).is_ok());
     // Under WF(A) every behavior takes A infinitely often.
-    assert!(check(&g, &always(eventually(act(0))), &[wf(1, 0)]).is_ok());
+    assert!(check_lasso(&g, &always(eventually(act(0))), &[wf(1, 0)]).is_ok());
     let t2 = t.elapsed();
     eprintln!("{n} states: violation {t1:?}, two passing checks {t2:?}");
 }

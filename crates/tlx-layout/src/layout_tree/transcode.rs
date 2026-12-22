@@ -402,56 +402,11 @@ impl NodeTranscoder {
                     apply_witness(*witness, src, dst);
                     true
                 }
-                NodeOp::SetBitsetShift { n0, n1, shift, max_card, witness } => {
-                    let w0 = n0.div_ceil(64) as usize;
-                    let mut count = 0usize;
-                    for (wi, &word) in src[..w0].iter().enumerate() {
-                        let mut bits = word;
-                        while bits != 0 {
-                            let r = wi * 64 + bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            if (r as u64) >= *n0 {
-                                continue;
-                            }
-                            count += 1;
-                            if count > *max_card {
-                                return false;
-                            }
-                            let Some(q) =
-                                (r as i64).checked_add(*shift).and_then(|v| usize::try_from(v).ok()).filter(|&q| (q as u64) < *n1)
-                            else {
-                                return false;
-                            };
-                            dst[q / 64] |= 1u64 << (q % 64);
-                        }
-                    }
-                    apply_witness(*witness, src, dst);
-                    true
-                }
+                NodeOp::SetBitsetShift { n0, n1, shift, max_card, witness } => remap_bitset(src, dst, *n0, *max_card, *witness, |r| {
+                    (r as i64).checked_add(*shift).and_then(|v| usize::try_from(v).ok()).filter(|&q| (q as u64) < *n1)
+                }),
                 NodeOp::SetBitsetAtomMap { n0, map, max_card, witness } => {
-                    let w0 = n0.div_ceil(64) as usize;
-                    let mut count = 0usize;
-                    for (wi, &word) in src[..w0].iter().enumerate() {
-                        let mut bits = word;
-                        while bits != 0 {
-                            let r = wi * 64 + bits.trailing_zeros() as usize;
-                            bits &= bits - 1;
-                            if (r as u64) >= *n0 {
-                                continue;
-                            }
-                            count += 1;
-                            if count > *max_card {
-                                return false;
-                            }
-                            let Some(q) = map.get(r).copied().flatten() else {
-                                return false;
-                            };
-                            let q = q as usize;
-                            dst[q / 64] |= 1u64 << (q % 64);
-                        }
-                    }
-                    apply_witness(*witness, src, dst);
-                    true
+                    remap_bitset(src, dst, *n0, *max_card, *witness, |r| map.get(r).copied().flatten().map(|q| q as usize))
                 }
                 NodeOp::SortedSetCopy { elem_words, max_card, witness } => {
                     let n = src[0] as usize;
@@ -510,6 +465,39 @@ impl NodeTranscoder {
             }
         }
     }
+}
+
+#[inline]
+fn remap_bitset(
+    src: &[u64],
+    dst: &mut [u64],
+    n0: u64,
+    max_card: usize,
+    witness: WitnessOut,
+    map_rank: impl Fn(usize) -> Option<usize>,
+) -> bool {
+    let w0 = n0.div_ceil(64) as usize;
+    let mut count = 0usize;
+    for (wi, &word) in src[..w0].iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            let r = wi * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if (r as u64) >= n0 {
+                continue;
+            }
+            count += 1;
+            if count > max_card {
+                return false;
+            }
+            let Some(q) = map_rank(r) else {
+                return false;
+            };
+            dst[q / 64] |= 1u64 << (q % 64);
+        }
+    }
+    apply_witness(witness, src, dst);
+    true
 }
 
 #[inline]

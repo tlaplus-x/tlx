@@ -8,63 +8,15 @@
 //! they decide whether a native error widens the layout.
 
 use std::ffi::{c_int, c_void};
-use std::mem::{align_of, offset_of, size_of};
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use tlx_layout::permute::{ByteLutOp, ShiftOp, WideAtomOp, WordPerm};
 use tlx_layout::Layout;
 use tlx_native::mixed::MixedCx;
-use tlx_native::native::{
-    DedupNextAllResult, InvAllResult, Mixed, NativeLib, NextAllResult, OrbitByteLutOp, OrbitCtx, OrbitShiftOp, OrbitWideAtomOp,
-    OrbitWordPerm, RawProbe, ORBIT_MAX_WORDS,
-};
-use tlx_runtime::fpset::raw_probe as rt_probe;
+use tlx_native::native::{DedupNextAllResult, InvAllResult, Mixed, NativeLib, NextAllResult, OrbitCtx, RawProbe, ORBIT_MAX_WORDS};
 use tlx_runtime::fpset::FpProbeView;
 use tlx_runtime::stats::{self, Path};
 use tlx_runtime::{Model, ModelError};
-
-// Pin tlx-runtime FpSet probe and tlx-layout WordPerm ABI constants/layouts
-// against tlx-native / tlx_abi.h (ARCH-01, ARCH-07).
-const _: () = {
-    use tlx_native::native as nat;
-    assert!(rt_probe::PROBE_NONE == nat::PROBE_NONE);
-    assert!(rt_probe::PROBE_RAW64 == nat::PROBE_RAW64);
-    assert!(rt_probe::PROBE_COMPACT48 == nat::PROBE_COMPACT48);
-    assert!(rt_probe::PROBE_CAP == nat::PROBE_CAP);
-    assert!(rt_probe::COMPACT_SLOTS_PER_LINE == nat::COMPACT_SLOTS_PER_LINE);
-    assert!(rt_probe::COMPACT_PUBLISHED_BASE == nat::COMPACT_PUBLISHED_BASE);
-    assert!(rt_probe::COMPACT_LINE_SIZE == nat::COMPACT_LINE_SIZE);
-    assert!(rt_probe::COMPACT_LINE_LO_OFFSET == nat::COMPACT_LINE_LO_OFFSET);
-
-    assert!(ORBIT_MAX_WORDS == 8);
-
-    assert!(size_of::<ShiftOp>() == size_of::<OrbitShiftOp>() && align_of::<ShiftOp>() == align_of::<OrbitShiftOp>());
-    assert!(offset_of!(ShiftOp, src_mask) == offset_of!(OrbitShiftOp, src_mask));
-    assert!(offset_of!(ShiftOp, shift) == offset_of!(OrbitShiftOp, shift));
-
-    assert!(size_of::<ByteLutOp>() == size_of::<OrbitByteLutOp>() && align_of::<ByteLutOp>() == align_of::<OrbitByteLutOp>());
-    assert!(offset_of!(ByteLutOp, lut_idx) == offset_of!(OrbitByteLutOp, lut_idx));
-    assert!(offset_of!(ByteLutOp, src_shift) == offset_of!(OrbitByteLutOp, src_shift));
-    assert!(offset_of!(ByteLutOp, mask) == offset_of!(OrbitByteLutOp, mask));
-    assert!(offset_of!(ByteLutOp, dst_shift) == offset_of!(OrbitByteLutOp, dst_shift));
-
-    assert!(size_of::<WideAtomOp>() == size_of::<OrbitWideAtomOp>() && align_of::<WideAtomOp>() == align_of::<OrbitWideAtomOp>());
-    assert!(offset_of!(WideAtomOp, mask) == offset_of!(OrbitWideAtomOp, mask));
-    assert!(offset_of!(WideAtomOp, data_offset) == offset_of!(OrbitWideAtomOp, data_offset));
-    assert!(offset_of!(WideAtomOp, data_len) == offset_of!(OrbitWideAtomOp, data_len));
-    assert!(offset_of!(WideAtomOp, src_shift) == offset_of!(OrbitWideAtomOp, src_shift));
-    assert!(offset_of!(WideAtomOp, dst_shift) == offset_of!(OrbitWideAtomOp, dst_shift));
-
-    assert!(size_of::<WordPerm>() == size_of::<OrbitWordPerm>() && align_of::<WordPerm>() == align_of::<OrbitWordPerm>());
-    assert!(offset_of!(WordPerm, fixed_mask) == offset_of!(OrbitWordPerm, fixed_mask));
-    assert!(offset_of!(WordPerm, shifts_off) == offset_of!(OrbitWordPerm, shifts_off));
-    assert!(offset_of!(WordPerm, lut8s_off) == offset_of!(OrbitWordPerm, lut8s_off));
-    assert!(offset_of!(WordPerm, wide_off) == offset_of!(OrbitWordPerm, wide_off));
-    assert!(offset_of!(WordPerm, shifts_len) == offset_of!(OrbitWordPerm, shifts_len));
-    assert!(offset_of!(WordPerm, lut8s_len) == offset_of!(OrbitWordPerm, lut8s_len));
-    assert!(offset_of!(WordPerm, wide_len) == offset_of!(OrbitWordPerm, wide_len));
-};
 
 /// Borrowed context for `factor_sym_fp_cb` on the caller's stack for the
 /// duration of a synchronous native dedup call.
@@ -136,8 +88,8 @@ pub(super) fn raw_probe_of<'a>(view: &'a FpProbeView<'_>) -> RawProbe<'a> {
     // SAFETY: `view` borrows the active unspilled `Table` of `&FpSet` for
     // lifetime `'a` while this active worker is not parked at any safepoint
     // (`SP_GROW`/`rotate` cannot run until `view` is dropped before callbacks
-    // return to the explorer), and the `const` block above pins all `Raw64` /
-    // `Compact48` schema constants to `tlx-native` / `tlx_abi.h`.
+    // return to the explorer), and both `tlx-runtime` and `tlx-native` share
+    // the authoritative `tlx_base::abi` `Raw64` / `Compact48` schema constants.
     unsafe { RawProbe::from_raw_parts(p.table_ptr, p.n, p.len, p.low_mask, p.q_hi_bits, p.q_hi_mask, p.mode) }
 }
 
@@ -153,18 +105,18 @@ pub(super) fn raw_probe_small_orbit<'a>(view: &'a FpProbeView<'_>, tbl: &'a Smal
     if let Some(o) = tbl.raw_word_orbit(ORBIT_MAX_WORDS) {
         let orbit = OrbitCtx {
             word_offsets: o.word_offsets.as_ptr(),
-            word_perms: o.word_perms.as_ptr().cast(),
-            shifts: o.pool.shifts().as_ptr().cast(),
-            lut8s: o.pool.lut8s().as_ptr().cast(),
+            word_perms: o.word_perms.as_ptr(),
+            shifts: o.pool.shifts().as_ptr(),
+            lut8s: o.pool.lut8s().as_ptr(),
             lut8_data: o.pool.lut8_data().as_ptr(),
-            wide_ops: o.pool.wide_ops().as_ptr().cast(),
+            wide_ops: o.pool.wide_ops().as_ptr(),
             wide_data: o.pool.wide_data().as_ptr(),
             num_perms: o.num_perms,
             num_word_groups: o.word_offsets.len() as u32,
         };
-        // SAFETY: all slices in `o` borrow `tbl` for `'a`, `const` assertions
-        // above pin `tlx-layout` `WordPerm`/*Op layouts bit-for-bit to
-        // `tlx-native` `Orbit*` ABI types, and `SmallOrbitTable::build` /
+        // SAFETY: all slices in `o` borrow `tbl` for `'a`, `OrbitCtx` and
+        // `WordPermPool` use the identical `tlx_base::abi` `WordPerm`/*Op
+        // types pinned to `tlx_abi.h`, and `SmallOrbitTable::build` /
         // `WordPermBuilder` guarantee all offsets, lengths, and shift ranges.
         unsafe { raw.with_orbit(orbit) }
     } else {

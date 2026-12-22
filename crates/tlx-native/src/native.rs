@@ -31,9 +31,9 @@ use crate::callbacks::{
 use crate::mixed::{Arg, MixedCx, RefOps, Regions};
 use crate::probe::{initial_slab_states, truncate_dedup_action_tail, INITIAL_SLAB_STATES};
 pub use crate::probe::{
-    DedupBuffers, DedupFlatResult, DedupNextAllResult, FpFn, OrbitByteLutOp, OrbitCtx, OrbitShiftOp, OrbitWideAtomOp, OrbitWordPerm,
-    ProbeCtx, RawProbe, COMPACT_LINE_LO_OFFSET, COMPACT_LINE_SIZE, COMPACT_PUBLISHED_BASE, COMPACT_SLOTS_PER_LINE, ORBIT_CTX_ALIGN,
-    ORBIT_CTX_SIZE, ORBIT_MAX_WORDS, PROBE_CAP, PROBE_COMPACT48, PROBE_CTX_ALIGN, PROBE_CTX_SIZE, PROBE_NONE, PROBE_RAW64,
+    ByteLutOp, DedupBuffers, DedupFlatResult, DedupNextAllResult, FpFn, OrbitCtx, ProbeCtx, RawProbe, ShiftOp, WideAtomOp, WordPerm,
+    COMPACT_LINE_LO_OFFSET, COMPACT_LINE_SIZE, COMPACT_PUBLISHED_BASE, COMPACT_SLOTS_PER_LINE, ORBIT_CTX_ALIGN, ORBIT_CTX_SIZE,
+    ORBIT_MAX_WORDS, PROBE_CAP, PROBE_COMPACT48, PROBE_CTX_ALIGN, PROBE_CTX_SIZE, PROBE_NONE, PROBE_RAW64,
 };
 
 /// Host callbacks (`tlx_host` in tlx_abi.h).
@@ -385,11 +385,6 @@ impl NativeLib {
     /// Read-only metadata of the loaded generated model.
     pub fn invariant_names(&self) -> &[String] {
         &self.invariant_names
-    }
-
-    /// Read-only metadata of the loaded generated model.
-    pub fn error_msgs(&self) -> &[String] {
-        &self.error_msgs
     }
 
     /// Read-only metadata of the loaded generated model.

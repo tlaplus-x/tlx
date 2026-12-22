@@ -14,17 +14,11 @@ use std::ffi::{c_int, c_void};
 use std::marker::PhantomData;
 use std::mem::{align_of, offset_of, size_of};
 
-/// Probe mode constants mirrored in `tlx_abi.h` (`TLXC_PROBE_*`).
-pub const PROBE_NONE: u8 = 0;
-pub const PROBE_RAW64: u8 = 1;
-pub const PROBE_COMPACT48: u8 = 2;
-/// Maximum read-only linear probe steps in C/JIT (`TLXC_PROBE_CAP`).
-pub const PROBE_CAP: usize = 8;
-/// `Compact48` schema constants mirrored in `tlx_abi.h` (`TLXC_COMPACT_*`).
-pub const COMPACT_SLOTS_PER_LINE: usize = 10;
-pub const COMPACT_PUBLISHED_BASE: u16 = 4096;
-pub const COMPACT_LINE_SIZE: usize = 64;
-pub const COMPACT_LINE_LO_OFFSET: usize = 24;
+pub use tlx_base::abi::{
+    ByteLutOp, ShiftOp, WideAtomOp, WordPerm, COMPACT_LINE_LO_OFFSET, COMPACT_LINE_SIZE, COMPACT_PUBLISHED_BASE, COMPACT_SLOTS_PER_LINE,
+    PROBE_CAP, PROBE_COMPACT48, PROBE_NONE, PROBE_RAW64,
+};
+
 /// Maximum state width (`u64` words) supported by inline C `tlxc_small_orbit_fp`
 /// (`TLXC_ORBIT_MAX_WORDS` in `tlx_abi.h`).
 pub const ORBIT_MAX_WORDS: usize = 8;
@@ -32,63 +26,17 @@ pub const ORBIT_MAX_WORDS: usize = 8;
 /// Direct non-unwinding fingerprint callback (`tlx_fp_fn` in `tlx_abi.h`).
 pub type FpFn = unsafe extern "C" fn(fp_ctx: *const c_void, state: *const u64, words: u32) -> u64;
 
-/// C-ABI mirror of `tlx_layout::permute::ShiftOp` (`tlx_shift_op` in `tlx_abi.h`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OrbitShiftOp {
-    pub src_mask: u64,
-    pub shift: i8,
-    pub _pad: [u8; 7],
-}
-
-/// C-ABI mirror of `tlx_layout::permute::ByteLutOp` (`tlx_byte_lut_op` in `tlx_abi.h`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OrbitByteLutOp {
-    pub lut_idx: u32,
-    pub src_shift: u8,
-    pub mask: u8,
-    pub dst_shift: u8,
-    pub _pad: u8,
-}
-
-/// C-ABI mirror of `tlx_layout::permute::WideAtomOp` (`tlx_wide_atom_op` in `tlx_abi.h`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OrbitWideAtomOp {
-    pub mask: u64,
-    pub data_offset: u32,
-    pub data_len: u32,
-    pub src_shift: u8,
-    pub dst_shift: u8,
-    pub _pad: [u8; 6],
-}
-
-/// C-ABI mirror of `tlx_layout::permute::WordPerm` (`tlx_word_perm` in `tlx_abi.h`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct OrbitWordPerm {
-    pub fixed_mask: u64,
-    pub shifts_off: u32,
-    pub lut8s_off: u32,
-    pub wide_off: u32,
-    pub shifts_len: u8,
-    pub lut8s_len: u8,
-    pub wide_len: u8,
-    pub _pad: u8,
-}
-
 /// C-ABI descriptor for inline C `SmallOrbitTable` canonicalization
 /// (`tlx_orbit_ctx` in `tlx_abi.h`).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct OrbitCtx {
     pub word_offsets: *const u32,
-    pub word_perms: *const OrbitWordPerm,
-    pub shifts: *const OrbitShiftOp,
-    pub lut8s: *const OrbitByteLutOp,
+    pub word_perms: *const WordPerm,
+    pub shifts: *const ShiftOp,
+    pub lut8s: *const ByteLutOp,
     pub lut8_data: *const [u8; 256],
-    pub wide_ops: *const OrbitWideAtomOp,
+    pub wide_ops: *const WideAtomOp,
     pub wide_data: *const u64,
     pub num_perms: u32,
     pub num_word_groups: u32,
@@ -298,7 +246,7 @@ impl<'a> RawProbe<'a> {
     /// - `orbit.word_offsets` must point to `num_word_groups` readable `u32`s
     ///   all `< words`, valid for `'a`.
     /// - `orbit.word_perms` must point to `num_word_groups * num_perms` readable
-    ///   [`OrbitWordPerm`] entries in group-major order valid for `'a`, whose
+    ///   [`WordPerm`] entries in group-major order valid for `'a`, whose
     ///   `shifts_*`, `lut8s_*`, and `wide_*` ranges are all in-bounds of
     ///   `orbit.shifts`, `orbit.lut8s`/`orbit.lut8_data`, and
     ///   `orbit.wide_ops`/`orbit.wide_data` for `'a`, with every shift in
@@ -361,32 +309,6 @@ pub const ORBIT_CTX_SIZE: usize = size_of::<OrbitCtx>();
 pub const ORBIT_CTX_ALIGN: usize = align_of::<OrbitCtx>();
 
 const _: () = {
-    assert!(size_of::<OrbitShiftOp>() == 16 && align_of::<OrbitShiftOp>() == 8);
-    assert!(offset_of!(OrbitShiftOp, src_mask) == 0);
-    assert!(offset_of!(OrbitShiftOp, shift) == 8);
-
-    assert!(size_of::<OrbitByteLutOp>() == 8 && align_of::<OrbitByteLutOp>() == 4);
-    assert!(offset_of!(OrbitByteLutOp, lut_idx) == 0);
-    assert!(offset_of!(OrbitByteLutOp, src_shift) == 4);
-    assert!(offset_of!(OrbitByteLutOp, mask) == 5);
-    assert!(offset_of!(OrbitByteLutOp, dst_shift) == 6);
-
-    assert!(size_of::<OrbitWideAtomOp>() == 24 && align_of::<OrbitWideAtomOp>() == 8);
-    assert!(offset_of!(OrbitWideAtomOp, mask) == 0);
-    assert!(offset_of!(OrbitWideAtomOp, data_offset) == 8);
-    assert!(offset_of!(OrbitWideAtomOp, data_len) == 12);
-    assert!(offset_of!(OrbitWideAtomOp, src_shift) == 16);
-    assert!(offset_of!(OrbitWideAtomOp, dst_shift) == 17);
-
-    assert!(size_of::<OrbitWordPerm>() == 24 && align_of::<OrbitWordPerm>() == 8);
-    assert!(offset_of!(OrbitWordPerm, fixed_mask) == 0);
-    assert!(offset_of!(OrbitWordPerm, shifts_off) == 8);
-    assert!(offset_of!(OrbitWordPerm, lut8s_off) == 12);
-    assert!(offset_of!(OrbitWordPerm, wide_off) == 16);
-    assert!(offset_of!(OrbitWordPerm, shifts_len) == 20);
-    assert!(offset_of!(OrbitWordPerm, lut8s_len) == 21);
-    assert!(offset_of!(OrbitWordPerm, wide_len) == 22);
-
     assert!(ORBIT_CTX_SIZE == 64 && ORBIT_CTX_ALIGN == 8);
     assert!(offset_of!(OrbitCtx, word_offsets) == 0);
     assert!(offset_of!(OrbitCtx, word_perms) == 8);

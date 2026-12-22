@@ -249,16 +249,7 @@ impl Csr {
     /// Resolve slice backings once into a borrowed view with direct slice
     /// indexing (avoiding per-edge dynamic dispatch for `SliceBuf::Mapped`).
     pub(crate) fn as_view(&self) -> CsrView<'_> {
-        CsrView {
-            init: &self.init,
-            off: &self.off,
-            tgt: self.tgt.as_slice(),
-            edge_pat: self.edge_pat.as_slice_ref(),
-            state_pat: self.state_pat.as_slice_ref(),
-            state_pats: &self.state_pats,
-            action_pats: &self.action_pats,
-            stutter: self.stutter,
-        }
+        CsrView { csr: self, tgt: self.tgt.as_slice(), edge_pat: self.edge_pat.as_slice_ref(), state_pat: self.state_pat.as_slice_ref() }
     }
 
     /// Action-pattern id of node `s`'s implicit trailing stuttering self-loop,
@@ -299,19 +290,6 @@ impl Csr {
             let pat = self.implicit_stutter(s).expect("edge index out of bounds");
             (s, pat)
         }
-    }
-
-    /// Edge `i` of state `s`: its target and action-atom bits.
-    #[inline]
-    pub fn edge(&self, s: u32, i: usize) -> (u32, &Bits) {
-        let (t, pat) = self.edge_info(s, i);
-        (t, &self.action_pats[pat as usize])
-    }
-
-    /// The state-atom bits of state `s`.
-    #[inline]
-    pub fn state_bits(&self, s: u32) -> &Bits {
-        &self.state_pats[self.state_pat.get(s as usize) as usize]
     }
 
     /// The CSR form of `g` (each state's and edge's bits a pattern of their
@@ -579,81 +557,47 @@ impl FromIterator<usize> for Offsets {
     }
 }
 
-/// Read access to a behavior graph ([`Graph`] or [`Csr`]).
-pub(crate) trait GraphView {
-    fn init(&self) -> &[u32];
-    fn num_states(&self) -> usize;
-    fn state_bits(&self, s: u32) -> &Bits;
-    fn degree(&self, s: u32) -> usize;
-    fn edge(&self, s: u32, i: usize) -> (u32, &Bits);
-}
-
-impl GraphView for Graph {
-    fn init(&self) -> &[u32] {
-        &self.init
-    }
-    fn num_states(&self) -> usize {
-        self.state_bits.len()
-    }
-    #[inline]
-    fn state_bits(&self, s: u32) -> &Bits {
-        &self.state_bits[s as usize]
-    }
-    #[inline]
-    fn degree(&self, s: u32) -> usize {
-        self.edges[s as usize].len()
-    }
-    #[inline]
-    fn edge(&self, s: u32, i: usize) -> (u32, &Bits) {
-        let (t, b) = &self.edges[s as usize][i];
-        (*t, b)
-    }
-}
-
+/// Borrowed view over a [`Csr`] with pre-resolved edge/pattern slices so hot
+/// search loops avoid per-edge dynamic dispatch for `SliceBuf::Mapped`.
 pub(crate) struct CsrView<'a> {
-    init: &'a [u32],
-    off: &'a Offsets,
+    csr: &'a Csr,
     tgt: &'a [u32],
     edge_pat: IdsRef<'a>,
     state_pat: IdsRef<'a>,
-    state_pats: &'a [Bits],
-    action_pats: &'a [Bits],
-    stutter: Stutter,
 }
 
-impl GraphView for CsrView<'_> {
-    fn init(&self) -> &[u32] {
-        self.init
+impl CsrView<'_> {
+    #[inline]
+    pub(crate) fn init(&self) -> &[u32] {
+        &self.csr.init
     }
-    fn num_states(&self) -> usize {
+
+    #[inline]
+    pub(crate) fn num_states(&self) -> usize {
         self.state_pat.len()
     }
+
     #[inline]
-    fn state_bits(&self, s: u32) -> &Bits {
-        &self.state_pats[self.state_pat.get(s as usize) as usize]
+    pub(crate) fn state_bits(&self, s: u32) -> &Bits {
+        &self.csr.state_pats[self.state_pat.get(s as usize) as usize]
     }
+
     #[inline]
-    fn degree(&self, s: u32) -> usize {
-        let extra = match self.stutter {
-            Stutter::Implicit { nodes, .. } if s < nodes => 1,
-            _ => 0,
-        };
-        self.off.range(s as usize).len() + extra
+    pub(crate) fn degree(&self, s: u32) -> usize {
+        self.csr.degree(s)
     }
+
     #[inline]
-    fn edge(&self, s: u32, i: usize) -> (u32, &Bits) {
-        let r = self.off.range(s as usize);
+    pub(crate) fn edge(&self, s: u32, i: usize) -> (u32, &Bits) {
+        let r = self.csr.off.range(s as usize);
         let explicit = r.end - r.start;
         if i < explicit {
             let e = r.start + i;
-            (self.tgt[e], &self.action_pats[self.edge_pat.get(e) as usize])
+            (self.tgt[e], &self.csr.action_pats[self.edge_pat.get(e) as usize])
         } else {
             debug_assert_eq!(i, explicit);
-            let Stutter::Implicit { nodes, pat } = self.stutter else {
-                panic!("edge index out of bounds");
-            };
-            assert!(s < nodes, "edge index out of bounds");
-            (s, &self.action_pats[pat as usize])
+            let pat = self.csr.implicit_stutter(s).expect("edge index out of bounds");
+            (s, &self.csr.action_pats[pat as usize])
         }
     }
 }
