@@ -50,26 +50,13 @@ pub fn temporal_symmetry_certificate_with_spec(
     groups: &[Vec<String>],
 ) -> Option<String> {
     let typed = model_groups(groups);
-    temporal_symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, temporal, &typed)
+    temporal_symmetry_certificate_with_typed_groups_and_layout(program, cfg, init, next, spec, temporal, &typed).map(|c| c.certificate)
 }
 
 /// Typed-group counterpart of [`temporal_symmetry_certificate_with_spec`]
-/// supporting `Model`, opaque `Str`, and sort-separated `Int` scalarset groups.
-pub fn temporal_symmetry_certificate_with_typed_groups(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-    temporal: TemporalSpec<'_>,
-    groups: &[SymGroup],
-) -> Option<String> {
-    temporal_symmetry_certificate_with_typed_groups_and_layout(program, cfg, init, next, spec, temporal, groups).map(|c| c.certificate)
-}
-
-/// Like [`temporal_symmetry_certificate_with_typed_groups`], also returning the
-/// certified per-variable [`ScalarsetLayout`] whenever any `SymGroupKind::Int`
-/// group is present.
+/// supporting `Model`, opaque `Str`, and sort-separated `Int` scalarset groups,
+/// also returning the certified per-variable [`ScalarsetLayout`] whenever any
+/// `SymGroupKind::Int` group is present.
 pub fn temporal_symmetry_certificate_with_typed_groups_and_layout(
     program: &Program,
     cfg: &Config,
@@ -100,21 +87,9 @@ pub fn temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle(
 }
 
 /// Generate a connected `GeneratedTemporalSubgroupSymmetry` Lean certificate for
-/// a constant-stabilizing permutation subgroup up to [`super::SUBGROUP_MAX_ORDER`].
-pub fn temporal_subgroup_symmetry_certificate_with_spec(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-    temporal: TemporalSpec<'_>,
-    subgroup: &SymSubgroup,
-) -> Option<String> {
-    temporal_subgroup_symmetry_certificate_with_spec_and_layout(program, cfg, init, next, spec, temporal, subgroup).map(|c| c.certificate)
-}
-
-/// Like [`temporal_subgroup_symmetry_certificate_with_spec`], also returning
-/// per-variable [`ScalarsetLayout`]s whenever any `SymGroupKind::Int` group is present.
+/// a constant-stabilizing permutation subgroup up to [`super::SUBGROUP_MAX_ORDER`],
+/// returning per-variable [`ScalarsetLayout`]s whenever any `SymGroupKind::Int`
+/// group is present.
 pub fn temporal_subgroup_symmetry_certificate_with_spec_and_layout(
     program: &Program,
     cfg: &Config,

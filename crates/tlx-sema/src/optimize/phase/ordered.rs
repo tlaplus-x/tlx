@@ -61,6 +61,13 @@ struct Analysis<'a> {
     program: &'a Program,
 }
 
+struct Candidate {
+    view: Expr,
+    fields: Vec<String>,
+    plan: OrderedPlan,
+    certificate: Option<super::ProofCertificate>,
+}
+
 pub fn ordered_projection(program: &Program, cfg: &Config, init: &Expr, next: &Expr, observations: &[Expr]) -> Option<FieldProjection> {
     ordered_projection_with_spec(program, cfg, init, next, super::CheckSpec::invariants_only(observations))
 }
@@ -72,12 +79,17 @@ pub fn ordered_projection_with_spec(
     next: &Expr,
     spec: super::CheckSpec<'_>,
 ) -> Option<FieldProjection> {
-    let candidate = candidate(program, cfg, init, next, spec)?;
-    candidate.certificate.as_ref()?;
-    Some(candidate)
+    let c = candidate(program, cfg, init, next, spec)?;
+    Some(FieldProjection {
+        view: c.view,
+        fields: c.fields,
+        certificate: c.certificate?,
+        ordered: Some(c.plan),
+        mathematical_counter_arithmetic: false,
+    })
 }
 
-fn candidate(program: &Program, cfg: &Config, init: &Expr, next: &Expr, spec: super::CheckSpec<'_>) -> Option<FieldProjection> {
+fn candidate(program: &Program, cfg: &Config, init: &Expr, next: &Expr, spec: super::CheckSpec<'_>) -> Option<Candidate> {
     if !super::cfg_constants_supported(program, cfg) {
         return None;
     }
@@ -193,18 +205,10 @@ fn candidate(program: &Program, cfg: &Config, init: &Expr, next: &Expr, spec: su
     let certificate = match lean::emit(&analysis.families, &plan, &initial, &steps, norm_spec)
         .or_else(|| nested::emit(program, cfg, &analysis.families, &plan, &initial, &steps, norm_spec))
     {
-        Some(c) => Some(expand.attach_const_subst(c)?),
+        Some(c) => Some(super::ProofCertificate::new(super::ProofCertKind::OrderedAllocation, expand.attach_const_subst(c)?)),
         None => None,
     };
-    let cert_kind = certificate.as_ref().map(|_| super::ProofCertKind::OrderedAllocation);
-    Some(FieldProjection {
-        view: Expr::new(ExprKind::Tuple(values), init.span),
-        fields,
-        certificate,
-        cert_kind,
-        ordered: Some(plan),
-        mathematical_counter_arithmetic: false,
-    })
+    Some(Candidate { view: Expr::new(ExprKind::Tuple(values), init.span), fields, plan, certificate })
 }
 
 impl Analysis<'_> {

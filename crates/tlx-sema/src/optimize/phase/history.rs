@@ -22,12 +22,6 @@ use super::{
     ordinary_unchanged, unchanged, variable, Branch, FieldProjection,
 };
 
-/// Prove a finite summary for one history, retaining concrete execution and
-/// the shared safety-only checking boundary. All observations are required.
-pub fn history_projection(program: &Program, cfg: &Config, init: &Expr, next: &Expr, observations: &[Expr]) -> Option<FieldProjection> {
-    history_projection_with_spec(program, cfg, init, next, super::CheckSpec::invariants_only(observations))
-}
-
 /// Prove a finite summary for one history covering invariants, state constraints,
 /// and init properties.
 pub fn history_projection_with_spec(
@@ -52,10 +46,8 @@ pub fn history_projection_with_spec(
         if spec.is_constrained() && !super::sym_totality::check_projection_observations_total(program, cfg, init, next, spec) {
             return None;
         }
-        let certificate = match lean::emit(candidate.var, &initial, &steps, norm_spec, &candidate.monitors) {
-            Some(c) => Some(expand.attach_const_subst(c)?),
-            None => None,
-        };
+        let Some(open_cert) = lean::emit(candidate.var, &initial, &steps, norm_spec, &candidate.monitors) else { continue };
+        let certificate = super::ProofCertificate::new(super::ProofCertKind::History, expand.attach_const_subst(open_cert)?);
         let summary = candidate.summary;
         let span = program.vars[i].span;
         let values = program
@@ -64,13 +56,11 @@ pub fn history_projection_with_spec(
             .enumerate()
             .map(|(j, v)| if i == j { summary.clone() } else { Expr::new(ExprKind::Var(VarId(j as u32)), v.span) })
             .collect();
-        let cert_kind = certificate.as_ref().map(|_| super::ProofCertKind::History);
         return Some(FieldProjection {
             ordered: None,
             view: Expr::new(ExprKind::Tuple(values), span),
             fields: vec![format!("{}.history", program.vars[i].name)],
             certificate,
-            cert_kind,
             mathematical_counter_arithmetic: false,
         });
     }

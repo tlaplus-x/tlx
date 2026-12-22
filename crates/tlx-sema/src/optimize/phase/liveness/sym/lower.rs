@@ -290,23 +290,20 @@ fn clean_bounds(
 fn lower_seed(ctx: &mut LowerCtx<'_>, a: &Analysis<'_>, fields: &[Slot], phases: &[Atom], b: &Branch) -> Option<SeedData> {
     let mut reads = Reads::new(fields.len());
     let cleaned_bounds = clean_bounds(a, fields, &b.bounds, false, None, &mut reads)?;
-    let (bounds, pushed) = ctx.lower_witness_bounds(&cleaned_bounds, false, None)?;
-    let res = (|| {
+    ctx.with_scope(|scope| {
+        let bounds = scope.lower_witness_bounds(&cleaned_bounds, false, None)?;
         let extracted = extract_seed(a, fields, phases, b)?;
         let mut values = Vec::with_capacity(extracted.values.len());
         for fv in &extracted.values {
-            if let Some((kid, kset)) = &fv.key_bound {
-                ctx.push_bound_local(*kid, Some(kset));
-            } else {
-                ctx.push_temp_local();
-            }
-            let lowered = ctx.lower_expr(&fv.expr, false);
-            if let Some((kid, _)) = &fv.key_bound {
-                ctx.pop_bound_local(*kid);
-            } else {
-                ctx.pop_temp_local();
-            }
-            values.push(lowered?);
+            let lowered = scope.with_scope(|inner| {
+                if let Some((kid, kset)) = &fv.key_bound {
+                    inner.bind_local(*kid, Some(kset));
+                } else {
+                    inner.push_temp();
+                }
+                inner.lower_expr(&fv.expr, false)
+            })?;
+            values.push(lowered);
         }
 
         let mut forms = Vec::new();
@@ -315,14 +312,10 @@ fn lower_seed(ctx: &mut LowerCtx<'_>, a: &Analysis<'_>, fields: &[Slot], phases:
                 continue;
             }
             let cleaned = clean_expr(a, fields, term, false, None, &mut reads)?;
-            forms.push(ctx.lower_form(&cleaned, false)?);
+            forms.push(scope.lower_form(&cleaned, false)?);
         }
         Some(SeedData { bounds, guard: fold_form_conj(forms), phase: extracted.phase, values })
-    })();
-    for id in pushed.into_iter().rev() {
-        ctx.pop_bound_local(id);
-    }
-    res
+    })
 }
 
 fn lower_step_cases(
@@ -358,18 +351,11 @@ fn lower_step_cases(
     for (source, target) in plan.pairs {
         let mut reads = Reads::new(fields.len());
         let cleaned_bounds = clean_bounds(a, fields, &b.bounds, true, plan.transfer.actor, &mut reads)?;
-        if let Some(actor_id) = plan.transfer.actor {
-            ctx.push_bound_local(actor_id, actor_set);
-        }
-        let bounds_res = ctx.lower_witness_bounds(&cleaned_bounds, true, plan.transfer.actor);
-        let Some((bounds, pushed)) = bounds_res else {
+        let case = ctx.with_scope(|scope| {
             if let Some(actor_id) = plan.transfer.actor {
-                ctx.pop_bound_local(actor_id);
+                scope.bind_local(actor_id, actor_set);
             }
-            return None;
-        };
-
-        let case_res = (|| {
+            let bounds = scope.lower_witness_bounds(&cleaned_bounds, true, plan.transfer.actor)?;
             let mut guard_forms = Vec::new();
             for term in &b.terms {
                 if a.guard(term, plan.transfer.actor).is_some() {
@@ -386,19 +372,19 @@ fn lower_step_cases(
                     collect_unchanged_excluding(&args[0], &mut |v| a.is_control_or_projected_var(v), &mut retained)?;
                     for v_expr in retained {
                         let frame = Expr::new(ExprKind::Builtin { op: B::Unchanged, args: vec![v_expr] }, term.span);
-                        guard_forms.push(ctx.lower_form(&frame, true)?);
+                        guard_forms.push(scope.lower_form(&frame, true)?);
                     }
                     continue;
                 }
                 let cleaned = clean_expr(a, fields, term, true, plan.transfer.actor, &mut reads)?;
-                guard_forms.push(ctx.lower_form(&cleaned, true)?);
+                guard_forms.push(scope.lower_form(&cleaned, true)?);
             }
             let mut writes = vec![false; fields.len()];
             let mut values = Vec::with_capacity(fields.len());
             for (f, slot) in fields.iter().enumerate() {
                 if let Some(rhs) = plan.transfer.writes.get(slot) {
                     let cleaned = clean_expr(a, fields, rhs, true, plan.transfer.actor, &mut reads)?;
-                    values.push(ctx.lower_expr(&cleaned, true)?);
+                    values.push(scope.lower_expr(&cleaned, true)?);
                     writes[f] = true;
                 } else {
                     values.push(fallback_expr.to_string());
@@ -414,15 +400,8 @@ fn lower_step_cases(
                 guard: fold_form_conj(guard_forms),
                 values,
             })
-        })();
-
-        for id in pushed.into_iter().rev() {
-            ctx.pop_bound_local(id);
-        }
-        if let Some(actor_id) = plan.transfer.actor {
-            ctx.pop_bound_local(actor_id);
-        }
-        out.push(case_res?);
+        })?;
+        out.push(case);
     }
     Some(out)
 }

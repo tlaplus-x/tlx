@@ -46,6 +46,7 @@ pub fn sequence_length_projection_with_spec(
     let norm_spec = norm.as_spec();
     let domains = Domains::infer(program, cfg, &initial, &steps)?;
     let mut projected = Vec::new();
+    let mut single_cert = None;
     for (i, domain) in domains.vars.iter().enumerate() {
         if !matches!(domain, Domain::Seq(_)) {
             continue;
@@ -56,7 +57,10 @@ pub fn sequence_length_projection_with_spec(
             && steps.iter().all(|b| proof.branch(b, true))
             && norm_spec.all_state_preds().all(|e| proof.read(e))
         {
-            projected.push(v);
+            if let Some(cert) = lean::emit(&[v], &domains, &initial, &steps, norm_spec) {
+                single_cert = projected.is_empty().then_some(cert);
+                projected.push(v);
+            }
         }
     }
     if projected.is_empty() {
@@ -65,6 +69,11 @@ pub fn sequence_length_projection_with_spec(
     if spec.is_constrained() && !super::sym_totality::check_projection_observations_total(program, cfg, init, next, spec) {
         return None;
     }
+    let open_cert = match single_cert {
+        Some(cert) => cert,
+        None => lean::emit(&projected, &domains, &initial, &steps, norm_spec)?,
+    };
+    let certificate = super::ProofCertificate::new(super::ProofCertKind::SequenceLength, expand.attach_const_subst(open_cert)?);
     let values = program
         .vars
         .iter()
@@ -79,16 +88,10 @@ pub fn sequence_length_projection_with_spec(
             }
         })
         .collect();
-    let certificate = match lean::emit(&projected, &domains, &initial, &steps, norm_spec) {
-        Some(c) => Some(expand.attach_const_subst(c)?),
-        None => None,
-    };
-    let cert_kind = certificate.as_ref().map(|_| super::ProofCertKind::SequenceLength);
     Some(FieldProjection {
         ordered: None,
         view: Expr::new(ExprKind::Tuple(values), init.span),
         certificate,
-        cert_kind,
         fields: projected.iter().map(|v| format!("{}.contents", program.vars[v.idx()].name)).collect(),
         mathematical_counter_arithmetic: false,
     })

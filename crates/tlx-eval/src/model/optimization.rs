@@ -407,9 +407,6 @@ impl InterpModel {
                 }));
                 for (rule, candidate) in candidates {
                     let Some(projection) = candidate else { continue };
-                    if projection.certificate.is_none() {
-                        continue;
-                    }
                     // The projections this rule change newly enables with action checks
                     // additionally require that the quotient actually merges admitted
                     // states: one that merges nothing cannot reduce the search. Rules
@@ -428,8 +425,7 @@ impl InterpModel {
                     if needs_merge_witness && !self.projection_merges(&projection) {
                         continue;
                     }
-                    let (Some(certificate), Some(cert_kind)) = (projection.certificate, projection.cert_kind) else { continue };
-                    self.projection_certificate = Some((cert_kind, certificate.into()));
+                    self.projection_certificate = Some((projection.certificate.kind, projection.certificate.lean.into()));
                     self.mathematical_counter_arithmetic = projection.mathematical_counter_arithmetic;
                     self.ordered_projection = projection.ordered.map(Into::into);
                     self.view = Some(projection.view);

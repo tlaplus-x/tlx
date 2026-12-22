@@ -65,7 +65,7 @@ Inv == "kept_val" \in DOMAIN box /\ box.kept_val \in 0..2 /\ alpha \in 0..2
     {
         let proj = run_erasure("Perturb", src, DEFAULT_CFG, &BTreeSet::new()).unwrap_or_else(|| panic!("{label}: expected erasure"));
         assert_eq!(proj.fields, expect_removed, "{label}");
-        let cert = proj.certificate.as_deref().unwrap_or_else(|| panic!("{label}: missing certificate"));
+        let cert = &proj.certificate;
         assert!(cert.contains("namespace TlxOptimization.GeneratedErasure"), "{label}");
         assert!(cert.contains("theorem project_equivariant"), "{label}");
         assert!(cert.contains("theorem reduced_automorphism_of_concrete"), "{label}");
@@ -321,7 +321,7 @@ Inv == x \in {0, 1}
         let proj = run_erasure("DomainAllDead", spec, DEFAULT_CFG, &BTreeSet::new())
             .unwrap_or_else(|| panic!("{label}: expected all-dead record + ghost erasure"));
         assert_eq!(proj.fields, vec!["rec", "ghost"], "{label}");
-        let cert = proj.certificate.as_deref().unwrap();
+        let cert = &proj.certificate;
         assert!(cert.contains("namespace TlxOptimization.GeneratedErasure"), "{label}");
         assert!(cert.contains("theorem project_equivariant"), "{label}");
     }

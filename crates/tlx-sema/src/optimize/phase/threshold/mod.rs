@@ -47,17 +47,6 @@ pub(super) struct CounterSpec {
     pub eval_upper_bound: Option<i128>,
 }
 
-/// Prove an in-place threshold-counter saturation projection for invariants only.
-pub fn threshold_counter_projection(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    observations: &[Expr],
-) -> Option<FieldProjection> {
-    threshold_counter_projection_with_spec(program, cfg, init, next, CheckSpec::invariants_only(observations))
-}
-
 pub(super) fn analyze_counters(
     program: &Program,
     cfg: &Config,
@@ -223,8 +212,7 @@ pub fn threshold_counter_projection_with_spec(
         ordered: None,
         view,
         fields,
-        certificate: Some(certificate),
-        cert_kind: Some(super::ProofCertKind::ThresholdCounter),
+        certificate: super::ProofCertificate::new(super::ProofCertKind::ThresholdCounter, certificate),
         mathematical_counter_arithmetic,
     })
 }

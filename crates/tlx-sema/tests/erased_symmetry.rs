@@ -332,7 +332,7 @@ Inv == seen \subseteq DOMAIN c
     let check = CheckSpec::invariants_only(&invs);
     let proj = threshold_counter_projection_with_spec(&p, &cfg, &init, &next, check)
         .expect("plain ThresholdCounterCertificate must accept DOMAIN map_counter in core assignment/inv");
-    assert!(proj.certificate.as_deref().unwrap().contains("namespace TlxOptimization.GeneratedThresholdCounter"));
+    assert!(proj.certificate.contains("namespace TlxOptimization.GeneratedThresholdCounter"));
     let groups = [SymGroup::model(vec!["a1".into(), "a2".into()])];
     assert!(
         symmetry_projection_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &groups, &proj.view).is_none(),

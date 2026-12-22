@@ -12,7 +12,7 @@ use super::schema::{
     exact_sym_mask_of_shape, extract_init_rhs, extract_map_init, extract_map_step, extract_msg_step, MapInitRaw, MapStepRaw, ModelSchema,
     MsgStepRaw, VarRole,
 };
-use crate::optimize::phase::equiv_sym::lower::LowerCtx;
+use crate::optimize::phase::equiv_sym::lower::{LowerCtx, LowerScope};
 use crate::optimize::phase::equiv_sym::{AtomKey, GroupInfo, MovedKeys};
 use crate::optimize::phase::hir_util::{collect_unchanged_excluding, is_ordinary_unchanged_of, mentions_prime_or_unchanged};
 use crate::optimize::phase::{flatten_conjuncts, mentions_local, variable, Branch};
@@ -286,14 +286,10 @@ fn lower_init_branch(
     branch: &Branch,
     ctx: &mut LowerCtx<'_>,
 ) -> Option<InitBranchLowered> {
-    let saved_env = ctx.check_env_snapshot();
-    let (bounds, pushed) = ctx.lower_witness_bounds(&branch.bounds, false, None)?;
-    let res = lower_init_branch_body(schema, groups, all_keys, consts, branch, ctx, bounds);
-    for id in pushed.into_iter().rev() {
-        ctx.pop_bound_local(id);
-    }
-    ctx.restore_check_env(saved_env);
-    res
+    ctx.with_scope(|scope| {
+        let bounds = scope.lower_witness_bounds(&branch.bounds, false, None)?;
+        lower_init_branch_body(schema, groups, all_keys, consts, branch, scope, bounds)
+    })
 }
 
 fn lower_init_branch_body(
@@ -330,37 +326,32 @@ fn lower_init_branch_body(
 }
 
 fn lower_map_init(ms: &super::schema::MapSchema, raw: MapInitRaw, ctx: &mut LowerCtx<'_>) -> Option<MapInitLowered> {
-    let key_locals = match &raw {
-        MapInitRaw::Expr { key_locals, .. } | MapInitRaw::ConstRec { key_locals, .. } => key_locals,
-    };
-    let mut pushed = Vec::new();
-    for (&lid, &mask) in key_locals.iter().zip(&ms.key_groups) {
-        let gi = single_group_idx(mask);
-        if let Some(g) = gi {
-            ctx.push_sym_key_local(lid, g);
-        } else {
-            ctx.mark_group_used(mask);
-            ctx.push_bound_local(lid, None);
-        }
-        pushed.push(lid);
-    }
-    let out = match raw {
-        MapInitRaw::Expr { body, .. } => ctx.lower_expr(&body, false).map(MapInitLowered::Expr),
-        MapInitRaw::ConstRec { fields, .. } => {
-            let mut lowered = Vec::with_capacity(fields.len());
-            for (fname, fexpr) in fields {
-                let fid = ctx.str_atom_id_checked(&fname)?;
-                let e_lean = ctx.lower_expr(&fexpr, false)?;
-                let e_simple = extract_simple_expr(&fexpr, ctx);
-                lowered.push((fid, e_lean, e_simple));
+    ctx.with_scope(|scope| {
+        let key_locals = match &raw {
+            MapInitRaw::Expr { key_locals, .. } | MapInitRaw::ConstRec { key_locals, .. } => key_locals,
+        };
+        for (&lid, &mask) in key_locals.iter().zip(&ms.key_groups) {
+            if let Some(g) = single_group_idx(mask) {
+                scope.bind_sym_key(lid, g);
+            } else {
+                scope.mark_group_used(mask);
+                scope.bind_local(lid, None);
             }
-            Some(MapInitLowered::ConstRec(lowered))
         }
-    };
-    for lid in pushed.into_iter().rev() {
-        ctx.pop_bound_local(lid);
-    }
-    out
+        match raw {
+            MapInitRaw::Expr { body, .. } => scope.lower_expr(&body, false).map(MapInitLowered::Expr),
+            MapInitRaw::ConstRec { fields, .. } => {
+                let mut lowered = Vec::with_capacity(fields.len());
+                for (fname, fexpr) in fields {
+                    let fid = scope.str_atom_id_checked(&fname)?;
+                    let e_lean = scope.lower_expr(&fexpr, false)?;
+                    let e_simple = extract_simple_expr(&fexpr, scope);
+                    lowered.push((fid, e_lean, e_simple));
+                }
+                Some(MapInitLowered::ConstRec(lowered))
+            }
+        }
+    })
 }
 
 fn single_group_idx(mask: u16) -> Option<usize> {
@@ -378,14 +369,7 @@ fn lower_step_branch(
     ctx: &mut LowerCtx<'_>,
     next_local: &mut u32,
 ) -> Option<StepBranchLowered> {
-    let saved_env = ctx.check_env_snapshot();
-    let mut pushed_locals: Vec<LocalId> = Vec::new();
-    let res = lower_step_branch_inner(program, schema, groups, all_keys, consts, branch, ctx, next_local, &mut pushed_locals);
-    for id in pushed_locals.into_iter().rev() {
-        ctx.pop_bound_local(id);
-    }
-    ctx.restore_check_env(saved_env);
-    res
+    ctx.with_scope(|scope| lower_step_branch_inner(program, schema, groups, all_keys, consts, branch, scope, next_local))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -396,9 +380,8 @@ fn lower_step_branch_inner(
     all_keys: &MovedKeys,
     consts: &BTreeMap<ConstId, &CfgValue>,
     branch: &Branch,
-    ctx: &mut LowerCtx<'_>,
+    scope: &mut LowerScope<'_, '_>,
     next_local: &mut u32,
-    pushed_locals: &mut Vec<LocalId>,
 ) -> Option<StepBranchLowered> {
     let mut items = Vec::new();
     let mut msg_locals = Vec::new();
@@ -409,18 +392,7 @@ fn lower_step_branch_inner(
     let mut msg_local_ids: HashMap<LocalId, usize> = HashMap::new();
 
     // 1. Lower branch existential bounds into `bindMsg` / `bindSet` (+ `guardNeqAtom` from `S \ {c}`).
-    lower_branch_bounds(
-        &branch.bounds,
-        schema,
-        all_keys,
-        consts,
-        ctx,
-        pushed_locals,
-        &mut items,
-        &mut msg_locals,
-        &mut msg_local_ids,
-        &mut neq_atoms,
-    )?;
+    lower_branch_bounds(&branch.bounds, schema, all_keys, consts, scope, &mut items, &mut msg_locals, &mut msg_local_ids, &mut neq_atoms)?;
 
     // 2. Partition terms into: Map updates, MsgSet updates, unprimed guards, and primed Core formulas.
     let mut map_raws: Vec<(MapStepRaw, usize)> = Vec::with_capacity(schema.maps.len());
@@ -456,67 +428,55 @@ fn lower_step_branch_inner(
             core_terms.push(term.clone());
             continue;
         }
-        let rewritten =
-            hoist_choose_sites_in_expr(term, schema, groups, all_keys, consts, ctx, next_local, pushed_locals, &mut items, false)?;
+        let rewritten = hoist_choose_sites_in_expr(term, schema, groups, all_keys, consts, scope, next_local, &mut items, false)?;
         lower_unprimed_guard(
             &rewritten,
             schema,
             all_keys,
             consts,
-            ctx,
+            scope,
             &msg_local_ids,
             &mut items,
             &mut msg_tags,
             &mut key_absents,
             &mut neq_atoms,
         )?;
-        ctx.apply_positive_fact(&rewritten);
+        scope.apply_positive_fact(&rewritten);
     }
 
     // 4. Hoist projected `CHOOSE` sites from `map_raws`, `msg_raws`, and `core_terms`, then lower them.
     let mut hoisted_maps = Vec::with_capacity(map_raws.len());
     for (raw, _) in map_raws {
-        hoisted_maps.push(hoist_choose_in_map_step(raw, schema, groups, all_keys, consts, ctx, next_local, pushed_locals, &mut items)?);
+        hoisted_maps.push(hoist_choose_in_map_step(raw, schema, groups, all_keys, consts, scope, next_local, &mut items)?);
     }
     let mut hoisted_msgs = Vec::with_capacity(msg_raws.len());
     for (raw, _) in msg_raws {
-        hoisted_msgs.push(hoist_choose_in_msg_step(raw, schema, groups, all_keys, consts, ctx, next_local, pushed_locals, &mut items)?);
+        hoisted_msgs.push(hoist_choose_in_msg_step(raw, schema, groups, all_keys, consts, scope, next_local, &mut items)?);
     }
     let mut hoisted_core = Vec::with_capacity(core_terms.len());
     for ct in core_terms {
-        hoisted_core.push(hoist_choose_sites_in_expr(
-            &ct,
-            schema,
-            groups,
-            all_keys,
-            consts,
-            ctx,
-            next_local,
-            pushed_locals,
-            &mut items,
-            false,
-        )?);
+        hoisted_core.push(hoist_choose_sites_in_expr(&ct, schema, groups, all_keys, consts, scope, next_local, &mut items, false)?);
     }
 
     // 5. Collect provably valid `guardInMapDom` facts from map reads inside `msg_raws` and map updates.
-    emit_in_map_dom_guards(schema, &hoisted_maps, &hoisted_msgs, ctx, &mut items, &mut in_map_doms);
+    emit_in_map_dom_guards(schema, &hoisted_maps, &hoisted_msgs, scope, &mut items, &mut in_map_doms);
 
     // 6. Lower `coreForm`, `mapSteps`, and `msgAdds` at `final_depth`.
-    let final_depth = ctx.local_depth();
+    let final_depth = scope.local_depth();
     let mut core_forms = Vec::with_capacity(hoisted_core.len());
     for ct in &hoisted_core {
-        core_forms.push(ctx.lower_form(ct, true)?);
+        core_forms.push(scope.lower_form(ct, true)?);
     }
     let core_form = fold_conj(core_forms);
 
     let mut map_steps = Vec::with_capacity(hoisted_maps.len());
     for (mid, ms) in hoisted_maps.into_iter().enumerate() {
-        map_steps.push(lower_map_step(mid, ms, schema, ctx)?);
+        map_steps.push(lower_map_step(mid, ms, schema, scope)?);
     }
 
     let mut msg_adds = Vec::with_capacity(hoisted_msgs.len());
     for ms in hoisted_msgs {
-        msg_adds.push(lower_msg_step(ms, ctx)?);
+        msg_adds.push(lower_msg_step(ms, scope)?);
     }
 
     let _ = program;
@@ -540,8 +500,7 @@ fn lower_branch_bounds(
     schema: &ModelSchema,
     all_keys: &MovedKeys,
     consts: &BTreeMap<ConstId, &CfgValue>,
-    ctx: &mut LowerCtx<'_>,
-    pushed_locals: &mut Vec<LocalId>,
+    scope: &mut LowerScope<'_, '_>,
     items: &mut Vec<StepItemLowered>,
     msg_locals: &mut Vec<(usize, usize)>,
     msg_local_ids: &mut HashMap<LocalId, usize>,
@@ -552,24 +511,22 @@ fn lower_branch_bounds(
         for &id in ids {
             if let Some(v) = variable(&b.set, false) {
                 if let Some(msid) = schema.msg_set_id(v) {
-                    let bind_depth = ctx.local_depth();
+                    let bind_depth = scope.local_depth();
                     items.push(StepItemLowered::BindMsg(msid));
-                    ctx.push_bound_local(id, Some(&b.set));
-                    pushed_locals.push(id);
+                    scope.bind_local(id, Some(&b.set));
                     msg_locals.push((bind_depth, msid));
                     msg_local_ids.insert(id, bind_depth);
                     continue;
                 }
             }
-            let sp = ctx.lower_set_pred(&b.set, false)?;
+            let sp = scope.lower_set_pred(&b.set, false)?;
             items.push(StepItemLowered::BindSet(sp));
-            ctx.push_bound_local(id, Some(&b.set));
-            pushed_locals.push(id);
-            for excluded_atom in extract_setminus_atoms(&b.set, all_keys, consts, ctx) {
-                let lidx = ctx.lookup_local_index(id)?;
+            scope.bind_local(id, Some(&b.set));
+            for excluded_atom in extract_setminus_atoms(&b.set, all_keys, consts, scope) {
+                let lidx = scope.lookup_local_index(id)?;
                 let se = SimpleExpr::LocalVar(lidx);
                 items.push(StepItemLowered::GuardNeqAtom { expr_lean: se.to_lean(), atom_id: excluded_atom });
-                neq_atoms.push((ctx.local_depth(), se, excluded_atom));
+                neq_atoms.push((scope.local_depth(), se, excluded_atom));
             }
         }
     }
@@ -978,14 +935,12 @@ fn lower_obs_spec(
     ctx: &mut LowerCtx<'_>,
     next_local: &mut u32,
 ) -> Option<ObsSpecLowered> {
-    let saved_env = ctx.check_env_snapshot();
-    let mut pushed = Vec::new();
-    let mut items = Vec::new();
-    let res: Option<ObsSpecLowered> = (|| {
+    ctx.with_scope(|scope| {
+        let mut items = Vec::new();
         let mut forms = Vec::with_capacity(exprs.len());
         for e in exprs {
-            let rw = hoist_choose_sites_in_expr(e, schema, groups, all_keys, consts, ctx, next_local, &mut pushed, &mut items, true)?;
-            forms.push(ctx.lower_form(&rw, false)?);
+            let rw = hoist_choose_sites_in_expr(e, schema, groups, all_keys, consts, scope, next_local, &mut items, true)?;
+            forms.push(scope.lower_form(&rw, false)?);
         }
         let mut choices = Vec::new();
         for it in items {
@@ -995,12 +950,7 @@ fn lower_obs_spec(
             }
         }
         Some(ObsSpecLowered { choices, form: fold_conj(forms) })
-    })();
-    for id in pushed.into_iter().rev() {
-        ctx.pop_bound_local(id);
-    }
-    ctx.restore_check_env(saved_env);
-    res
+    })
 }
 
 pub(super) fn extract_simple_expr(e: &Expr, ctx: &mut LowerCtx<'_>) -> Option<SimpleExpr> {

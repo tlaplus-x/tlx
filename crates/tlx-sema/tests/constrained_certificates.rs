@@ -299,7 +299,7 @@ StateLimit == \A i \in 1..Len(h) : h[i] = 0 \/ h[i] = 1
     )
     .expect("history projection with monitor in CONSTRAINT")
     .certificate
-    .unwrap()
+    .lean
 }
 
 fn fixture_age_constrained() -> FieldProjection {
@@ -350,7 +350,7 @@ StateLimit == bit \in BOOLEAN
     )
     .expect("ordered projection with CONSTANT <- and CONSTRAINT")
     .certificate
-    .unwrap()
+    .lean
 }
 
 fn fixture_age_history_constrained() -> String {
@@ -368,7 +368,7 @@ fn fixture_age_history_constrained() -> String {
     )
     .expect("age-history projection with state CONSTRAINT")
     .certificate
-    .unwrap()
+    .lean
 }
 
 fn fixture_nested_constrained() -> String {
@@ -390,7 +390,7 @@ fn fixture_nested_constrained() -> String {
     )
     .expect("nested projection with CONSTANT <- and CONSTRAINT")
     .certificate
-    .unwrap()
+    .lean
 }
 
 fn fixture_live_constrained() -> String {
@@ -409,7 +409,7 @@ fn fixture_live_constrained() -> String {
     )
     .expect("live versions projection with CONSTRAINT")
     .certificate
-    .unwrap()
+    .lean
 }
 
 fn fixture_field_action_certificate() -> String {
@@ -420,7 +420,7 @@ fn fixture_field_action_certificate() -> String {
     phase_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
         .expect("field projection with action checks")
         .certificate
-        .unwrap()
+        .lean
 }
 
 fn fixture_field_action_constrained() -> (Program, Config) {
@@ -464,7 +464,7 @@ ActProp == [][ bit' \in BOOLEAN ]_bit
     ordered_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
         .expect("ordered projection should certify core-only action checks")
         .certificate
-        .unwrap()
+        .lean
 }
 
 fn fixture_nested_action_constrained() -> String {
@@ -485,7 +485,7 @@ fn fixture_nested_action_constrained() -> String {
     ordered_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
         .expect("nested projection should certify retained-only action checks")
         .certificate
-        .unwrap()
+        .lean
 }
 
 fn fixture_live_action_constrained() -> String {
@@ -506,7 +506,7 @@ fn fixture_live_action_constrained() -> String {
     ordered_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
         .expect("live-version projection should certify retained-only action checks")
         .certificate
-        .unwrap()
+        .lean
 }
 
 const ACTOR_KEY_TLA: &str = r#"---- MODULE ActKey ----
@@ -557,9 +557,12 @@ fn fixture_field_actor_key(constraint: &str) -> Option<String> {
     let (inv, lim, ac, ap) =
         ([def_expr(&p, "Inv")], [def_expr(&p, "StateLimit")], [def_expr(&p, constraint)], [action_prop_expr(&p, "ActProp")]);
     let spec = CheckSpec { invariants: &inv, constraints: &lim, action_constraints: &ac, action_props: &ap, ..CheckSpec::default() };
-    phase_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
-        .expect("keyed field action checks should keep the projection applicable")
-        .certificate
+    Some(
+        phase_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
+            .expect("keyed field action checks should keep the projection applicable")
+            .certificate
+            .lean,
+    )
 }
 
 #[test]
@@ -631,9 +634,12 @@ fn fixture_prime_scope(constraint: &str) -> Option<String> {
     let (p, cfg) = load("PrimeScope", PRIME_SCOPE_TLA, "INIT Init\nNEXT Next\nCONSTANT Actors = {1, 2}\nINVARIANT Inv\n");
     let (inv, lim, ac) = ([def_expr(&p, "Inv")], [def_expr(&p, "StateLimit")], [def_expr(&p, constraint)]);
     let spec = CheckSpec { invariants: &inv, constraints: &lim, action_constraints: &ac, ..CheckSpec::default() };
-    phase_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
-        .expect("prime-scoped keyed action checks should keep the projection applicable")
-        .certificate
+    Some(
+        phase_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
+            .expect("prime-scoped keyed action checks should keep the projection applicable")
+            .certificate
+            .lean,
+    )
 }
 
 #[test]
@@ -667,8 +673,8 @@ fn field_projection_certifies_action_checks_and_refuses_whole_record_reads() {
     let proj = phase_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
         .expect("field projection should certify endpoint action checks");
     assert_eq!(proj.fields, vec!["r.buf".to_string()]);
-    let cert = proj.certificate.expect("constrained field certificate");
-    assert_constrained_lean(&cert, "GeneratedField");
+    let cert = &proj.certificate;
+    assert_constrained_lean(cert, "GeneratedField");
     assert!(cert.contains("def actionConstraint"));
     assert!(cert.contains("def actionObserve"));
     assert!(cert.contains("actionConstraint := actionConstraint sem"));
@@ -725,7 +731,7 @@ BadQuantLimit == \A i \in C : i >= 0
     )
     .expect("C <- Nat with `1 \\in C` should certify faithfully as Builtin(Nat)")
     .certificate
-    .unwrap();
+    .lean;
     (p, cfg, cert)
 }
 
@@ -758,7 +764,7 @@ fn fixture_large_const_subst_512() -> String {
     )
     .expect("512 constant substitutions should certify with scalable proof")
     .certificate
-    .unwrap()
+    .lean
 }
 
 fn fixture_marker_strings_in_model_data() -> (String, String) {
@@ -776,7 +782,7 @@ fn fixture_marker_strings_in_model_data() -> (String, String) {
     )
     .expect("unconstrained erasure with marker text in model data")
     .certificate
-    .unwrap();
+    .lean;
 
     let cons_tla = format!(
         "---- MODULE LabelsConstrained ----\nEXTENDS Naturals\nCONSTANT Cap\nVARIABLE x, tag\nTwo == 2\nInit == x = 0 /\\ tag = {marker_payload:?}\nNext == x' = 1 /\\ tag' = \"step\"\nInv == x <= Cap\nLim == x < Cap\n====\n"
@@ -792,7 +798,7 @@ fn fixture_marker_strings_in_model_data() -> (String, String) {
     )
     .expect("constrained erasure with substitution and marker text in model data")
     .certificate
-    .unwrap();
+    .lean;
     (plain_cert, cons_cert)
 }
 
@@ -816,7 +822,7 @@ fn equiv_and_choose_symmetry_certify_constraints_and_action_props() {
 fn erasure_and_erased_keyed_certify_constrained_and_refuse_observed_subscript() {
     let (p, cfg, proj, composed) = fixture_erased_constrained();
     assert_eq!(proj.fields, vec!["tag"]);
-    assert_constrained_lean(proj.certificate.as_deref().unwrap(), "GeneratedErasure");
+    assert_constrained_lean(&proj.certificate, "GeneratedErasure");
     assert_constrained_lean(&composed, "GeneratedErasedSymmetry");
     assert!(composed.contains("theorem erasure_constrained_certificate :"));
 
@@ -842,7 +848,7 @@ fn erasure_and_erased_keyed_certify_constrained_and_refuse_observed_subscript() 
 
     let (ep, ecfg, eproj, ecomposed) = fixture_erased_equiv_constrained();
     assert_eq!(eproj.fields, vec!["audit"]);
-    assert_constrained_lean(eproj.certificate.as_deref().unwrap(), "GeneratedErasure");
+    assert_constrained_lean(&eproj.certificate, "GeneratedErasure");
     assert_constrained_lean(&ecomposed, "GeneratedErasedEquivSymmetry");
     assert!(ecomposed.contains("theorem erasure_constrained_certificate :"));
 
@@ -870,7 +876,7 @@ fn erasure_and_erased_keyed_certify_constrained_and_refuse_observed_subscript() 
 #[test]
 fn state_constraints_certify_and_sequence_projection_still_refuses_action_checks() {
     let (fp, fcfg, field_proj) = fixture_field_constrained();
-    assert_constrained_lean(field_proj.certificate.as_deref().unwrap(), "GeneratedField");
+    assert_constrained_lean(&field_proj.certificate, "GeneratedField");
     let (finv, reads_buf, fact) = ([def_expr(&fp, "Inv")], [def_expr(&fp, "ConstraintReadsBuf")], [def_expr(&fp, "ActLimit")]);
     assert!(phase_projection_with_spec(
         &fp,
@@ -889,12 +895,12 @@ fn state_constraints_certify_and_sequence_projection_still_refuses_action_checks
         CheckSpec { invariants: &finv, action_constraints: &fact, ..CheckSpec::default() },
     )
     .expect("field projection with a control-field action constraint");
-    let action_cert = action_proj.certificate.as_deref().unwrap();
+    let action_cert = &action_proj.certificate;
     assert_constrained_lean(action_cert, "GeneratedField");
     assert!(action_cert.contains("def actionConstraint"));
 
     let (sp, scfg, seq_proj) = fixture_sequence_constrained();
-    assert_constrained_lean(seq_proj.certificate.as_deref().unwrap(), "GeneratedLength");
+    assert_constrained_lean(&seq_proj.certificate, "GeneratedLength");
     let (sinv, sact) = ([def_expr(&sp, "Inv")], [def_expr(&sp, "ActLimit")]);
     assert!(sequence_length_projection_with_spec(
         &sp,
@@ -909,7 +915,7 @@ fn state_constraints_certify_and_sequence_projection_still_refuses_action_checks
 
     let age_proj = fixture_age_constrained();
     assert!(age_proj.fields.iter().any(|f| f.contains("age<=3")), "CONSTRAINT deadline must raise cap: {:?}", age_proj.fields);
-    assert_constrained_lean(age_proj.certificate.as_deref().unwrap(), "GeneratedAge");
+    assert_constrained_lean(&age_proj.certificate, "GeneratedAge");
 
     let ord_cert = fixture_ordered_constrained();
     assert_constrained_lean(&ord_cert, "GeneratedOrdered");
@@ -1196,7 +1202,7 @@ Lim == C
     )
     .unwrap()
     .certificate
-    .unwrap();
+    .lean;
     let cert_tuple = unobserved_projection_with_spec(
         &pt,
         &ct,
@@ -1206,7 +1212,7 @@ Lim == C
     )
     .unwrap()
     .certificate
-    .unwrap();
+    .lean;
     assert!(cert_many.contains("Many(") && !cert_many.contains("Tuple(L"));
     assert!(cert_tuple.contains("Tuple(L"));
     assert_ne!(cert_many, cert_tuple);
@@ -1256,7 +1262,7 @@ fn fixture_shipped_action_checks() -> String {
     phase_projection_with_spec(&program, &cfg, &def_expr(&program, "Init"), &def_expr(&program, "Next"), spec)
         .expect("the shipped ActionChecks projection")
         .certificate
-        .expect("the shipped ActionChecks certificate")
+        .lean
 }
 
 /// A certificate whose only data field is dead in every phase, so clearing the
@@ -1287,7 +1293,7 @@ fn fixture_init_merge_certificate() -> String {
     phase_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
         .expect("initial-state merge keeps the projection applicable")
         .certificate
-        .expect("initial-state merge certificate")
+        .lean
 }
 
 fn fixture_threshold_constrained() -> String {
@@ -1323,7 +1329,7 @@ ActProp == [][phase' \in {"idle", "ready"}]_phase
     threshold_counter_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
         .expect("threshold counter projection with CONSTRAINT, ACTION_CONSTRAINT, PROPERTY, and CONSTANT <-")
         .certificate
-        .expect("threshold counter constrained certificate")
+        .lean
 }
 
 #[test]
@@ -1354,7 +1360,7 @@ Inv == flag \in BOOLEAN /\ m \in [{1, 2} -> Nat] /\ (m[1] < 2 \/ m[1] >= 2)
     threshold_counter_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), CheckSpec::invariants_only(&inv))
         .expect("tuple bounds and per-key map init should certify")
         .certificate
-        .expect("certificate")
+        .lean
 }
 
 #[test]
@@ -1563,13 +1569,13 @@ fn verify_all_constrained_certificate_families_with_lean_negative() {
         ("Keyed", fixture_keyed_constrained()),
         ("EquivSym", fixture_equiv_constrained()),
         ("ChooseSym", fixture_choose_constrained()),
-        ("Erasure", erased_proj.certificate.unwrap()),
+        ("Erasure", erased_proj.certificate.lean),
         ("ErasedKeyed", erased_keyed_cert),
         ("ErasedEquiv", erased_equiv_cert),
-        ("Field", field_proj.certificate.unwrap()),
-        ("Length", seq_proj.certificate.unwrap()),
+        ("Field", field_proj.certificate.lean),
+        ("Length", seq_proj.certificate.lean),
         ("History", fixture_history_constrained()),
-        ("Age", fixture_age_constrained().certificate.unwrap()),
+        ("Age", fixture_age_constrained().certificate.lean),
         ("Ordered", fixture_ordered_constrained()),
         ("FieldAction", fixture_field_action_certificate()),
         ("ActionChecks", fixture_shipped_action_checks()),
@@ -1640,7 +1646,7 @@ StateBound == \A n \in Nodes : state[n] <= 2
     )
     .expect("constrained override projection must certify")
     .certificate
-    .expect("certificate");
+    .lean;
     assert!(cert.contains("def_subst_bindings_match"), "declared/applied binding missing");
     assert!(cert.contains("def_subst_sound"), "override soundness lifting missing");
     assert!(cert.contains("def_subst_constrained_sound"), "constrained override soundness lifting missing");

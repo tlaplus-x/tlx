@@ -77,10 +77,6 @@ pub(in crate::optimize::phase) fn branch_hidden_binding(branch: &Branch, v: VarI
     Some(binding)
 }
 
-pub fn unobserved_projection(program: &Program, init: &Expr, next: &Expr, observations: &[Expr]) -> Option<FieldProjection> {
-    unobserved_projection_with_spec(program, &Config::default(), init, next, CheckSpec::invariants_only(observations))
-}
-
 pub fn unobserved_projection_with_spec(
     program: &Program,
     cfg: &Config,
@@ -184,8 +180,7 @@ pub fn unobserved_projection_with_spec_avoiding(
     Some(FieldProjection {
         view,
         fields,
-        certificate: Some(certificate),
-        cert_kind: Some(super::ProofCertKind::Erasure),
+        certificate: super::ProofCertificate::new(super::ProofCertKind::Erasure, certificate),
         ordered: None,
         mathematical_counter_arithmetic: false,
     })
@@ -449,14 +444,15 @@ Inv == x \in {0, 1}
             let DefKind::Op(e) = &def.kind else { panic!() };
             e.clone()
         };
-        unobserved_projection(&program, &expr("Init"), &expr("Next"), &[expr("Inv")])
+        let invs = [expr("Inv")];
+        unobserved_projection_with_spec(&program, &Config::default(), &expr("Init"), &expr("Next"), CheckSpec::invariants_only(&invs))
     }
 
     #[test]
     fn certificate_contains_actual_literals_and_simultaneous_copy_cycle() {
         let projection = candidate(SPEC).unwrap();
         assert_eq!(projection.fields, ["a", "b"]);
-        let proof = projection.certificate.unwrap();
+        let proof = &projection.certificate;
         assert!(proof.contains("sem.number (1)"));
         assert!(proof.contains("sem.number (2)"));
         assert!(proof.contains("| 0 => h ⟨1, by decide⟩"));
@@ -480,7 +476,7 @@ Inv == x \in {0, 1}
 ===="#;
         let proj = candidate(structured).expect("total structured ghost updates must certify");
         assert_eq!(proj.fields, ["log", "stats", "audit"]);
-        let proof = proj.certificate.unwrap();
+        let proof = &proj.certificate;
         assert!(proof.contains("sem.initExpr"));
         assert!(proof.contains("sem.updateExpr"));
 
@@ -560,7 +556,7 @@ Inv == x \in {0, 1} /\ meta.cnt \in 0..2
 ===="#;
         let proj = candidate(spec).expect("dead fields tag and aux should erase");
         assert_eq!(proj.fields, ["meta.aux", "meta.tag"]);
-        let proof = proj.certificate.unwrap();
+        let proof = &proj.certificate;
         assert!(proof.contains("meta.tag"));
         assert!(proof.contains("meta.aux"));
         assert!(proof.contains("theorem reduced_automorphism_of_concrete"));

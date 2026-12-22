@@ -35,7 +35,7 @@ fn projection(body: &str) -> Vec<String> {
     });
     age_projection(&p, &parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap(), &roots[0], &roots[1], &roots[2..])
         .map(|p| {
-            assert!(p.certificate.as_ref().unwrap().contains("GeneratedAge"));
+            assert!(p.certificate.contains("GeneratedAge"));
             p.fields
         })
         .unwrap_or_default()

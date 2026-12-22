@@ -38,7 +38,7 @@ fn configured_projection(body: &str, constants: &str) -> Vec<String> {
     let cfg = parse_cfg(&format!("INIT Init\nNEXT Next\nINVARIANT Inv\n{constants}")).unwrap();
     phase_projection(&p, &cfg, &roots[0], &roots[1], &roots[2..])
         .map(|a| {
-            assert!(a.certificate.as_ref().is_some_and(|s| s.contains("namespace TlxOptimization.GeneratedField")), "missing certificate");
+            assert!(a.certificate.contains("namespace TlxOptimization.GeneratedField"), "missing certificate");
             a.fields
         })
         .unwrap_or_default()
@@ -381,7 +381,7 @@ ActDom == DOMAIN buf = {1, 2}
     let proj_d = tlx_sema::optimize::phase_projection_with_spec(&p_dom, &cfg_dom, &init_d, &next_d, spec_d)
         .expect("DOMAIN buf in ACTION_CONSTRAINT must not drop parallel companion");
     assert_eq!(proj_d.fields, vec!["buf[*]"]);
-    assert!(proj_d.certificate.is_some());
+    assert!(proj_d.certificate.contains("namespace TlxOptimization.GeneratedField"));
 
     // Provable empty-set (`Set(Bottom)`) and empty-sequence (`Seq(Bottom)`)
     // singleton companions are refused in both scalar and map forms.

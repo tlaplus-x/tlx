@@ -91,16 +91,16 @@ pub fn age_projection_with_spec(
         {
             continue;
         }
-        let mut projection = proof.view(program);
+        let (mut view, mut fields) = proof.view(program);
         let mut combined = None;
         for (j, domain) in domains.vars.iter().enumerate() {
             let Some(history) = super::history::candidate(program, &domains, j, domain, &initial, &steps, norm_spec) else {
                 continue;
             };
             if let Some(certificate) = lean::emit(&proof, &initial, &steps, norm_spec, Some(&history)) {
-                let ExprKind::Tuple(values) = std::sync::Arc::make_mut(&mut projection.view.kind) else { unreachable!() };
+                let ExprKind::Tuple(values) = std::sync::Arc::make_mut(&mut view.kind) else { unreachable!() };
                 values[j] = history.summary;
-                projection.fields.push(format!("{}.history", program.vars[j].name));
+                fields.push(format!("{}.history", program.vars[j].name));
                 combined = Some(certificate);
                 break;
             }
@@ -109,9 +109,13 @@ pub fn age_projection_with_spec(
         let Some(certificate) = expand.attach_const_subst(certificate) else {
             continue;
         };
-        projection.certificate = Some(certificate);
-        projection.cert_kind = Some(super::ProofCertKind::RelativeAge);
-        return Some(projection);
+        return Some(FieldProjection {
+            ordered: None,
+            view,
+            fields,
+            certificate: super::ProofCertificate::new(super::ProofCertKind::RelativeAge, certificate),
+            mathematical_counter_arithmetic: false,
+        });
     }
     None
 }
@@ -290,7 +294,7 @@ impl Proof<'_> {
         valid
     }
 
-    fn view(&self, program: &Program) -> FieldProjection {
+    fn view(&self, program: &Program) -> (Expr, Vec<String>) {
         let span = program.vars[self.clock.idx()].span;
         let make = |kind| Expr::new(kind, span);
         let builtin = |op, args| make(ExprKind::Builtin { op, args });
@@ -317,18 +321,12 @@ impl Proof<'_> {
                 body,
             });
         }
-        FieldProjection {
-            ordered: None,
-            view: make(ExprKind::Tuple(values)),
-            fields: self
-                .stamps
-                .iter()
-                .map(|s| format!("{}.{}.age<={}", program.vars[s.var.idx()].name, s.field, s.cap))
-                .chain(std::iter::once(format!("{}.logical-clock", program.vars[self.clock.idx()].name)))
-                .collect(),
-            certificate: None,
-            cert_kind: None,
-            mathematical_counter_arithmetic: false,
-        }
+        let fields = self
+            .stamps
+            .iter()
+            .map(|s| format!("{}.{}.age<={}", program.vars[s.var.idx()].name, s.field, s.cap))
+            .chain(std::iter::once(format!("{}.logical-clock", program.vars[self.clock.idx()].name)))
+            .collect();
+        (make(ExprKind::Tuple(values)), fields)
     }
 }

@@ -26,7 +26,7 @@ use std::sync::Arc;
 use crate::{hir::*, Program};
 
 use super::domain::{Atom, Domain, Domains};
-use super::{Branch, CheckSpec, FieldProjection, OpenCert};
+use super::{Branch, CheckSpec, OpenCert};
 
 use dataflow::{ActionRead, ObsContext, ObsSink};
 pub(super) use transfer::control_candidates;
@@ -112,13 +112,13 @@ pub(super) fn derive(
     branches: (&[Branch], &[(Branch, Vec<usize>)]),
     spec: CheckSpec<'_>,
     avoid_keys: Option<&BTreeSet<Arc<str>>>,
-) -> Option<(FieldProjection, Option<OpenCert>)> {
+) -> Option<(Expr, Vec<String>, OpenCert)> {
     let (initial, step_pos) = branches;
     let a = derive_analysis(domains, control, phases, keys, branches, spec)?;
     let steps: Vec<Branch> = step_pos.iter().map(|(b, _)| b.clone()).collect();
-    let projection = a.view(program, initial, avoid_keys)?;
-    let cert = lean::emit(&a, initial, &steps, spec);
-    Some((projection, cert))
+    let (view, fields) = a.view(program, initial, avoid_keys)?;
+    let cert = lean::emit(&a, initial, &steps, spec)?;
+    Some((view, fields, cert))
 }
 
 fn is_empty_domain(d: &Domain) -> bool {
