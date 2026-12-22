@@ -2,7 +2,7 @@
 
 This page documents the automatic-symmetry candidate analysis and the general search
 contract. Automatic application requires a compiler-generated Lean certificate
-connected to the reduction (`KeyedCertificate`, `EquivSymCertificate`,
+connected to the reduction (`EquivSymCertificate`,
 `ChooseSymCertificate`, or the constant-hypergraph `SubgroupSymCertificate`); unproved reduction
 algorithms are not kept in the codebase.
 [optimization.md](optimization.md#proof-coverage) owns the current certificate inventory
@@ -63,10 +63,10 @@ position-typed `Int` scalarset keys names interchangeable identities in many spe
 either forget to declare `SYMMETRY` or cannot declare it in a
 `.cfg` file (TLC's `.cfg` `SYMMETRY` permits model values only; see [compat.md](compat.md)). tlx
 looks for those sets, screens candidates statically, and applies disjoint products of full groups
-only when a connected Lean certificate (`KeyedCertificate`, `EquivSymCertificate`, or
+only when a connected Lean certificate (`EquivSymCertificate` or
 `ChooseSymCertificate`) proves the reduction. Opaque `String` scalarsets are certified across the
-full symmetry certificate suite (`KeyedCertificate`, `EquivSymCertificate`, `ChooseSymCertificate`,
-and composed projection+symmetry certificates `ErasedKeyedCertificate`, `ErasedEquivCertificate`,
+full symmetry certificate suite (`EquivSymCertificate`, `ChooseSymCertificate`,
+and composed projection+symmetry certificates `ErasedEquivCertificate`,
 `FieldSymCertificate`, and `ThresholdSymCertificate`) in default mode, enforcing strict
 disjointness from unmoved string literals and record field names. Sort-separated position-typed
 `Int` scalarsets (`Key == {1, 2, 3}`) are certified by `EquivSymCertificate` and
@@ -223,8 +223,8 @@ certificates alike. Recursive replacement targets stay refused. A `.cfg` set of 
 the exact union of the group's `k`-subsets, and the lowering emits
 `{Q \cup F : Q \in SUBSET G, |Q| \in K}` unions, so fixed atoms no longer force a plain
 enumeration. Certified unobserved-variable
-erasure can compose with certified automatic keyed symmetry (including disjoint products of full
-keyed groups) through `ErasedKeyedCertificate`, both for the `-optimize`
+erasure can compose with certified automatic equivariant symmetry (including disjoint products of
+full groups) through `ErasedEquivCertificate`, both for the `-optimize`
 `unobserved-state-projection` and for a declared tuple `VIEW` that omits certified-erasable
 variables ([optimization.md](optimization.md#composing-projection-with-symmetry)); other
 projections stay standalone. Mandatory Lean is written before exploration; it is not verified
@@ -241,9 +241,9 @@ claiming either. `-checksymmetry -suggest` runs the same bounded check on every 
 
 ### 2.5 Guarantees
 
-The connected symmetry certificates (`KeyedCertificate`, `EquivSymCertificate`,
+The connected symmetry certificates (`EquivSymCertificate`,
 `ChooseSymCertificate`, `SubgroupSymCertificate`, `TemporalSymCertificate`, and erasure-composed
-`ErasedKeyedCertificate`) preserve **V-safe** and **CEX** across state invariants, implied-init
+`ErasedEquivCertificate`) preserve **V-safe** and **CEX** across state invariants, implied-init
 properties, `[][A]_sub` action properties, state and action constraints, and admitted-state
 deadlocks; `TemporalSymCertificate` additionally preserves **V-live** and concrete lasso **CEX**
 across recorded quotient behavior graphs by lifting and unrolling quotient counterexample cycles

@@ -3,23 +3,13 @@
 The automatic symmetry pipeline supports disjoint products of full permutation
 groups (2–7 model values, opaque strings, or sort-separated position-typed `Int`
 scalarset keys per group, total group order at most 5,040) and constant-stabilizing
-subgroups of the colored constant hypergraph through six connected Lean certificate
+subgroups of the colored constant hypergraph through five connected Lean certificate
 emitters:
 
-1. **`KeyedCertificate.lean` (`phase/keyed/`):**
-   - Fixed-domain maps (`[K -> V]`) and mixed fixed-domain maps (`[K \cup Fixed -> V]`)
-     with key-free, mutually comparable payloads.
-   - Scalar and optional key variables (`K` or `K \cup Fixed`), including slot-indexed
-     map lookups and writes.
-   - Sets of keys (`SUBSET K` or `SUBSET (K \cup Fixed)`), set equalities/subsets,
-     and finite key cardinalities.
-   - Sets of single-key and key-free tagged records (each record shape has at most
-     one pure-key field).
-   - Fixed-shape records whose fields are core values, fixed-domain maps, or
-     scalar/optional key slots.
-2. **`EquivSymCertificate.lean` (`phase/equiv_sym/`):** closed recursive finite
-   values and formulas when `KeyedCertificate` declines (key-valued and nested
-   maps, multi-key records, bounded sequences/tuples, set comprehensions,
+1. **`EquivSymCertificate.lean` (`phase/equiv_sym/`):** unified equivariant value
+   and keyed-state symmetry over closed recursive finite values and formulas
+   (fixed/mixed maps, scalar/optional key slots, sets of keys, key-valued and nested
+   maps, single- and multi-key records, bounded sequences/tuples, set comprehensions,
    `KSubset`, `IsInjective`, standard `Bags` multisets
    `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll`
    plus pure `BagsExt` helpers, commutative-associative finite folds
@@ -35,11 +25,11 @@ emitters:
    error-equivariant quotient soundness (`error_preserved`,
    `error_reachable_preserved`) while keeping moved-key value-position
    quantifiers/comprehensions and non-exhaustive `CASE` strictly total.
-3. **`ChooseSymCertificate.lean` (`phase/choose_sym/`):** choice-irrelevant
+2. **`ChooseSymCertificate.lean` (`phase/choose_sym/`):** choice-irrelevant
    `CHOOSE` specifications (unique-witness key `CHOOSE` including `ChooseOne` and
    inductively proved at-most-one active key, projected uniform/constant-value
    `CHOOSE`, and commutative-associative recursive `CHOOSE` integer set-sum folds).
-4. **`KeyedChooseEquivCertificate.lean` (`phase/choose_sym/keyed_fd/`):** keyed
+3. **`KeyedChooseEquivCertificate.lean` (`phase/choose_sym/keyed_fd/`):** keyed
    functional-dependency projected `CHOOSE` symmetry layered directly over
    `ChooseSymPrelude.lean` and `EquivSymCertificate.lean` (`EquivRule`). Covers
    order-dependent `CHOOSE` over multi-key message sets (`(keyFields) -> valField`)
@@ -47,7 +37,7 @@ emitters:
    message tags, `KSubset` quorums, and `Maximum`/`Minimum` `Expr.foldSetAC` folds
    while preserving empty-witness errors and quantifying over an arbitrary
    un-permuted value ranking `valRank`.
-5. **`SubgroupSymCertificate.lean` (`phase/equiv_sym/`):** constant-stabilizing
+4. **`SubgroupSymCertificate.lean` (`phase/equiv_sym/`):** constant-stabilizing
    permutation subgroups (order at most 720, universe at most 24 moved `ModelValue`,
    opaque `String`, and position-typed `Int` atoms) deduced from the colored constant
    hypergraph `Aut(C)`, covering coupled multi-sort mappings (such as `(c1 c2)(k1 k2)`
@@ -56,7 +46,7 @@ emitters:
    Every read constant structure is lifted into Lean `ConstVal` and every
    runtime generator is decidably verified (`generatorsValid consts generators = true`)
    so Lean rejects non-automorphic permutations violating coupled or ring constants.
-6. **`FreshAllocSymCertificate.lean` (`phase/fresh_alloc_sym/`):** injective-memo
+5. **`FreshAllocSymCertificate.lean` (`phase/fresh_alloc_sym/`):** injective-memo
    fresh-slot allocator `CHOOSE` orbit symmetry and reconstructible `VIEW`s layered
    over `ChooseSymPrelude.lean`, `EquivSymCertificate.lean`, `OrbitQuotient.lean`,
    and `SubgroupSymCertificate.lean`. Covers order-dependent fresh-key allocation
@@ -149,18 +139,17 @@ emitters:
 - [TupleView.tla](TupleView.tla) ([TupleView.cfg](TupleView.cfg)): a nested,
   reordered **declared** tuple `VIEW` built from zero-arity variable-group
   definitions (`View == <<logVars, serverVars>>`) that retains every variable, so
-  the plain keyed certificate covers it and the runtime keeps TLC's
+  `EquivSymCertificate` covers it and the runtime keeps TLC's
   VIEW-of-least-state fingerprint. 54 concrete states become 20 classes.
 - [TupleViewErased.tla](TupleViewErased.tla)
   ([TupleViewErased.cfg](TupleViewErased.cfg)): a declared tuple `VIEW` built
   from zero-arity variable-group definitions in non-declaration order that omits
-  a certified-erasable `ghost` variable, composing `ErasedKeyedCertificate` with
+  a certified-erasable `ghost` variable, composing `ErasedEquivCertificate` with
   the orbit quotient and keying the fingerprint by the orbit of the projected
   value.
 - [TupleViewEquiv.tla](TupleViewEquiv.tla) ([TupleViewEquiv.cfg](TupleViewEquiv.cfg)):
   the same composition built from variable-group definitions over a set of
-  two-key records, outside the keyed rule IR, certified by
-  `ErasedEquivCertificate`.
+  two-key records, also certified by `ErasedEquivCertificate`.
 - [CoupledIntKey.tla](CoupledIntKey.tla) ([CoupledIntKey.cfg](CoupledIntKey.cfg)):
   coupled `Client`/`Key` mapping `ClientPrimary == c1 :> 1 @@ c2 :> 2` whose
   constant-stabilizing automorphism subgroup `Aut(Client, Key; order 2)` permutes the
@@ -227,14 +216,13 @@ correctness axiom is permitted.
 
 ## Trusted computing base and refusals
 
-For `KeyedCertificate`, the theorem quantifies over key-independent core (`C`),
-fixed-atom (`A`), branch-local (`W`), and payload (`V`) interpretations; for
-`EquivSymCertificate`, `ChooseSymCertificate`, and `SubgroupSymCertificate`, normalized
-`Init`, `Next`, and `INVARIANT` formulas are lowered into closed finite value and formula
-IRs. Across all four, source parsing and HIR lowering, forward domain and totality
-checking (`sym_totality`), shape bijections, runtime group closure and
-minimum-key representative selection remain trusted. Formal orbit equality is
-not a proof of the Rust minimum-key implementation.
+Across `EquivSymCertificate`, `ChooseSymCertificate`, `KeyedChooseEquivCertificate`,
+`SubgroupSymCertificate`, and `FreshAllocSymCertificate`, normalized `Init`, `Next`,
+and `INVARIANT` formulas are lowered into closed finite value and formula IRs.
+Source parsing and HIR lowering, forward domain and totality checking (`sym_totality`),
+shape bijections, runtime group closure and minimum-key representative selection
+remain trusted. Formal orbit equality is not a proof of the Rust minimum-key
+implementation.
 
 Unsupported shapes refuse cleanly: overlapping or unused groups, partial/pinned
 subsets, unproved order-dependent `CHOOSE` or `SetToSeq` uses, partial/overflowing
@@ -275,18 +263,20 @@ With [Erased.cfg](Erased.cfg), TLC and compatibility-mode tlx find 2,796 generat
 TLX_PARANOID=1 TLX_SYMMETRY_PARANOID=1 ./target/release/tlx check proofs/symmetry/Erased.tla -optimize -compile
 ```
 
-The combined generated certificate includes the full source initialization, the
-actual hidden transfers, keyed guards, map writes and slot writes with one common
+The combined generated certificate (`ErasedEquivCertificate.lean`,
+`GeneratedErasedEquivSymmetry`) includes the full source initialization, the
+actual hidden transfers, and the retained equivariant model with one common
 branch choice. Its intermediate erasure and final orbit certificates describe the
 same model. Seven audits cover both certificates, safety, stuttering, concrete
-counterexamples, deadlocks and formal orbit-key equivalence. Nine mutations reject
-broken key/map/slot/cardinality renaming, missing quotient initialization/successors,
-removed concrete hidden successors and changed reduced observations. Runtime tests
-retain concrete snapshot values in failing and deadlocking traces across execution tiers.
+counterexamples, deadlocks and formal orbit-key equivalence. Negative mutations reject
+broken key/value renaming, non-extensional cardinality, missing quotient
+initialization/successors, removed concrete hidden initialization/successors and
+changed reduced observations. Runtime tests retain concrete snapshot values in
+failing and deadlocking traces across execution tiers.
 
 [ErasedMultiKey.tla](ErasedMultiKey.tla) ([ErasedMultiKey.cfg](ErasedMultiKey.cfg))
-exercises the fallback composition with `EquivSymCertificate` via
-`ErasedEquivCertificate.lean` (`GeneratedErasedEquivSymmetry`). Its retained state
+further exercises `ErasedEquivCertificate.lean` (`GeneratedErasedEquivSymmetry`) on
+multi-key structures. Its retained state
 holds a set of two-key message records (`msgs`) and a bounded sequence of two-key
 records (`log`), while three unobserved structured variables (`audit`, `lastAction`,
 and `stats`) are updated with total set-union, record-literal, and function `EXCEPT`

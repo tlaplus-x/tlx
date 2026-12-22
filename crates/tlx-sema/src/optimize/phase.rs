@@ -21,7 +21,6 @@ mod erasure;
 mod fresh_alloc_sym;
 mod hir_util;
 mod history;
-mod keyed;
 mod liveness;
 mod nonneg;
 mod normalize;
@@ -95,7 +94,7 @@ pub(in crate::optimize::phase) use hir_util::{
 pub(in crate::optimize::phase) use nonneg::{
     detect_nat_counter_vars, guards_imply_ge, guards_imply_upper_bound, is_inductively_nonneg, is_scalar_add_sub,
 };
-pub(in crate::optimize::phase) use spec::{model_groups, parse_retained_view, ObsBundle, OwnedCheckSpec};
+pub(in crate::optimize::phase) use spec::{model_groups, ObsBundle, OwnedCheckSpec};
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -177,7 +176,7 @@ pub fn phase_projection_with_spec_avoiding(
 /// full permutation groups. A `VIEW` that retains every state variable uses
 /// the plain symmetry certificate (the view is a bijection on states); one
 /// that omits variables composes unobserved-variable erasure
-/// (`ErasedKeyedCertificate` / `ErasedEquivCertificate`) with the orbit
+/// (`ErasedEquivCertificate`) with the orbit
 /// quotient over the exact retained tuple. Fails closed on an empty list, a
 /// repeated variable, an out-of-range variable, or an omitted variable that is
 /// not certified erasable by the shared erasure walkers.

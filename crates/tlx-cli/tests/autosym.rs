@@ -323,7 +323,7 @@ fn generated_symmetry_proofs_are_mandatory_and_never_overwritten() {
     for _ in 0..2 {
         let r = run();
         assert_eq!(r.code, 0, "{}", r.text());
-        assert!(r.stdout.contains("not verified; parametric keyed-symmetry"), "{}", r.text());
+        assert!(r.stdout.contains("not verified; parametric equivariant-symmetry"), "{}", r.text());
         let line = r.stdout.lines().find(|l| l.starts_with("Lean output: ")).unwrap().to_string();
         printed_paths.push(line);
     }
@@ -332,7 +332,7 @@ fn generated_symmetry_proofs_are_mandatory_and_never_overwritten() {
     let proofs: Vec<_> = std::fs::read_dir(&proof_dir).unwrap().collect();
     assert_eq!(proofs.len(), 1);
     let text = std::fs::read_to_string(proofs[0].as_ref().unwrap().path().join("Optimization.lean")).unwrap();
-    assert!(text.contains("namespace TlxOptimization.GeneratedSymmetry"));
+    assert!(text.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
     assert!(text.contains("theorem counterexample_lifts"));
 
     let blocked = spec(SYMMETRIC, "INVARIANT Inv");
@@ -377,7 +377,7 @@ fn read_only_cwd_succeeds_without_polluting_working_directory() {
     let entries: Vec<_> = std::fs::read_dir(cache.join("proofs")).unwrap().collect();
     assert_eq!(entries.len(), 1);
     let lean = std::fs::read_to_string(entries[0].as_ref().unwrap().path().join("Optimization.lean")).unwrap();
-    assert!(lean.contains("namespace TlxOptimization.GeneratedSymmetry"));
+    assert!(lean.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
 
     // Without -proofdir, TLX_PROOF_DIR, or TLX_CACHE, an unwritable HOME cache
     // falls back to a private 0700 per-user directory `$TMPDIR/tlx-proofs-<uid>`.
@@ -1102,8 +1102,7 @@ fn pinned_choose_and_asymmetric_init_do_not_crash_or_suggest_invalid_symmetry() 
     }
 
     // Asymmetric `Init` via `CHOOSE` (with no pinning `CONSTANT`): `promote_certified_choices`
-    // must require `ChooseSymCertificate` (which rejects asymmetric `Init`), never falling
-    // back to `KeyedCertificate` (which omits `Init` equivariance).
+    // must require `ChooseSymCertificate` (which rejects asymmetric `Init`).
     let asym_init = "VARIABLE owner\n\
         Ignore(x) == TRUE\n\
         Init == owner = (CHOOSE p \\in Proc : TRUE)\n\
@@ -1525,8 +1524,8 @@ fn opaque_string_scalarsets_certify_keyed_choose_and_composed_families_end_to_en
         std::fs::read_to_string(files.pop().unwrap()).unwrap()
     };
 
-    // 1. KeyedCertificate (`GeneratedSymmetry`), 2. ChooseSymCertificate (`GeneratedChooseSymmetry`),
-    // 3. ErasedKeyedCertificate (`GeneratedErasedSymmetry`), 4. ErasedEquivCertificate (`GeneratedErasedEquivSymmetry`),
+    // 1. EquivSymCertificate (`GeneratedEquivSymmetry`), 2. ChooseSymCertificate (`GeneratedChooseSymmetry`),
+    // 3–4. ErasedEquivCertificate (`GeneratedErasedEquivSymmetry`),
     // 5. FieldSymCertificate (`GeneratedFieldSymmetry`), 6. ThresholdSymCertificate (`GeneratedThresholdSymmetry`).
     let cases: &[(&str, &str, &str, &[&str], &str)] = &[
         (
@@ -1534,7 +1533,7 @@ fn opaque_string_scalarsets_certify_keyed_choose_and_composed_families_end_to_en
             include_str!("../../../proofs/symmetry/Keyed.tla"),
             "CONSTANTS Proc = {\"p1\", \"p2\", \"p3\"}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
             &[],
-            "namespace TlxOptimization.GeneratedSymmetry",
+            "namespace TlxOptimization.GeneratedEquivSymmetry",
         ),
         (
             "ChooseSym",
@@ -1548,7 +1547,7 @@ fn opaque_string_scalarsets_certify_keyed_choose_and_composed_families_end_to_en
             include_str!("../../../proofs/symmetry/Erased.tla"),
             "CONSTANTS Proc = {\"p1\", \"p2\", \"p3\"}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
             &["-optimize"],
-            "namespace TlxOptimization.GeneratedErasedSymmetry",
+            "namespace TlxOptimization.GeneratedErasedEquivSymmetry",
         ),
         (
             "ErasedMultiKey",

@@ -26,7 +26,7 @@ fn erasure_precedes_symmetry_and_preserves_concrete_traces() {
                 .run();
             assert_eq!(run.code, code, "{label}/{tier}: {}", run.text());
             assert!(run.stdout.contains("composed with symmetry"), "{}", run.text());
-            assert!(run.stdout.contains("erasure/keyed-symmetry composition certificate"), "{}", run.text());
+            assert!(run.stdout.contains("erasure/equivariant-symmetry composition certificate"), "{}", run.text());
             if code == 0 {
                 assert!(run.stdout.contains(&format!("{states} distinct state")), "{}", run.text());
             } else {
@@ -37,7 +37,7 @@ fn erasure_precedes_symmetry_and_preserves_concrete_traces() {
         assert!(!dir.join(".tlx-proofs").exists());
         for entry in std::fs::read_dir(dir.join("proofs")).unwrap() {
             let lean = std::fs::read_to_string(entry.unwrap().path().join("Optimization.lean")).unwrap();
-            assert!(lean.contains("namespace TlxOptimization.GeneratedErasedSymmetry"));
+            assert!(lean.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry"));
             assert!(lean.contains("theorem erasure_certificate"));
         }
     }
@@ -78,7 +78,7 @@ fn ordered_projection_keeps_its_proof_when_composition_is_unsupported() {
     let proof = std::fs::read_dir(dir.join("proofs")).unwrap().next().unwrap().unwrap().path().join("Optimization.lean");
     let lean = std::fs::read_to_string(proof).unwrap();
     assert!(lean.contains("namespace TlxOptimization.GeneratedNested"));
-    assert!(!lean.contains("namespace TlxOptimization.GeneratedSymmetry"));
+    assert!(!lean.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
 }
 
 const MULTI_SPEC: &str = include_str!("../../../proofs/symmetry/ErasedMultiKey.tla");

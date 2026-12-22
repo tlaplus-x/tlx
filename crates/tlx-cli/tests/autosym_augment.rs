@@ -58,7 +58,7 @@ fn default_mode_certifies_the_declared_product_superset() {
                     .find(|p| p.exists())
                     .expect("a generated certificate");
                 let lean = std::fs::read_to_string(proof).unwrap();
-                assert!(lean.contains("namespace TlxOptimization.GeneratedSymmetry"), "{lean}");
+                assert!(lean.contains("namespace TlxOptimization.GeneratedEquivSymmetry"), "{lean}");
                 assert!(lean.contains("theorem counterexample_lifts"), "{lean}");
                 assert!(!lean.contains("sorry"), "{lean}");
             }

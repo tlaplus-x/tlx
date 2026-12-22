@@ -45,8 +45,8 @@ impl InterpModel {
     /// Keeps the certificate kind as `ProofCertKind::Erasure` (where
     /// `covers_symmetry()` is `false`) so `needs_representative_order()`
     /// stays `true` unless a subsequent symmetry certifier upgrades the
-    /// certificate to a full composed symmetry certificate (`GeneratedErasedSymmetry`
-    /// or `GeneratedErasedEquivSymmetry`). Installs `view_projection = true` so
+    /// certificate to a full composed symmetry certificate (`GeneratedErasedEquivSymmetry`).
+    /// Installs `view_projection = true` so
     /// fingerprinting canonicalizes `orbit_G(VIEW(s))`.
     pub(super) fn project_unobserved_with_declared_symmetry(
         &mut self,
@@ -82,8 +82,7 @@ impl InterpModel {
 
     /// Certify `combined` (declared `.cfg` `SYMMETRY` factors plus optional
     /// disjoint automatic factors) composed with an already-installed
-    /// `unobserved-state-projection` `VIEW` via `ErasedKeyedCertificate` /
-    /// `ErasedEquivCertificate`.
+    /// `unobserved-state-projection` `VIEW` via `ErasedEquivCertificate`.
     pub(super) fn augmented_erasure_symmetry_certificate(&self, combined: &[tlx_sema::optimize::SymGroup]) -> Option<SymmetryCertificate> {
         if !self.state_projection || !self.live.is_empty() || self.ip.cfg.symmetry.is_none() {
             return None;

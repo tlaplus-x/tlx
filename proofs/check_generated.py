@@ -24,7 +24,6 @@ SUPPORTED_NAMESPACES = (
     "GeneratedLength",
     "GeneratedField",
     "GeneratedPipeline",
-    "GeneratedSymmetry",
     "GeneratedEquivSymmetry",
     "GeneratedSubgroupSymmetry",
     "GeneratedChooseSymmetry",
@@ -32,7 +31,6 @@ SUPPORTED_NAMESPACES = (
     "GeneratedFreshAllocSymmetry",
     "GeneratedNested",
     "GeneratedLive",
-    "GeneratedErasedSymmetry",
     "GeneratedErasedEquivSymmetry",
     "GeneratedThresholdCounter",
     "GeneratedFieldSymmetry",
@@ -61,11 +59,11 @@ DEFAULT_CASES = (
     ("GeneratedLength", "check", "proofs/length/Length.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedField", "check", "proofs/field/Phase.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedPipeline", "optimize", "proofs/counter/Counter.tla", None, (), (0,)),
-    ("GeneratedSymmetry", "check", "proofs/symmetry/Keyed.tla", None, ("-interp",), (0,)),
-    ("GeneratedSymmetry", "check", "proofs/symmetry/KeyedSeven.tla", None, ("-interp",), (0,)),
-    ("GeneratedSymmetry", "check", "proofs/symmetry/ProductLarge.tla", None, ("-interp",), (0,)),
-    ("GeneratedSymmetry", "check", "proofs/symmetry/DeclaredProduct.tla", None, ("-interp",), (0,)),
-    ("GeneratedSymmetry", "check", "proofs/symmetry/TupleView.tla", None, ("-interp",), (0,)),
+    ("GeneratedEquivSymmetry", "check", "proofs/symmetry/Keyed.tla", None, ("-interp",), (0,)),
+    ("GeneratedEquivSymmetry", "check", "proofs/symmetry/KeyedSeven.tla", None, ("-interp",), (0,)),
+    ("GeneratedEquivSymmetry", "check", "proofs/symmetry/ProductLarge.tla", None, ("-interp",), (0,)),
+    ("GeneratedEquivSymmetry", "check", "proofs/symmetry/DeclaredProduct.tla", None, ("-interp",), (0,)),
+    ("GeneratedEquivSymmetry", "check", "proofs/symmetry/TupleView.tla", None, ("-interp",), (0,)),
     ("GeneratedEquivSymmetry", "check", "proofs/symmetry/KeyValMaps.tla", None, ("-interp",), (0,)),
     ("GeneratedEquivSymmetry", "check", "proofs/symmetry/CfgValueOverride.tla", None, ("-interp",), (0,)),
     ("GeneratedEquivSymmetry", "check", "proofs/symmetry/FixedAtomSubsets.tla", None, ("-interp",), (0,)),
@@ -96,13 +94,13 @@ DEFAULT_CASES = (
     ("GeneratedSubgroupSymmetry", "check", "proofs/symmetry/RingAut.tla", None, ("-interp",), (0,)),
     ("GeneratedTemporalSymmetry", "check", "proofs/symmetry/TemporalKeyed.tla", None, ("-interp",), (0,)),
     ("GeneratedTemporalSubgroupSymmetry", "check", "proofs/symmetry/TemporalSubgroup.tla", None, ("-interp",), (0,)),
-    ("GeneratedErasedSymmetry", "check", "proofs/symmetry/TupleViewErased.tla", None, ("-interp",), (0,)),
+    ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/TupleViewErased.tla", None, ("-interp",), (0,)),
     ("GeneratedChooseSymmetry", "check", "proofs/symmetry/ChooseSym.tla", None, ("-interp",), (0,)),
     ("GeneratedKeyedChooseSymmetry", "check", "proofs/symmetry/KeyedFdChoose.tla", None, ("-compile",), (0,)),
     ("GeneratedFreshAllocSymmetry", "check", "proofs/symmetry/FreshAllocChoose.tla", None, ("-interp", "-optimize"), (0,)),
     ("GeneratedNested", "check", "proofs/ordered/Nested.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedLive", "check", "proofs/ordered/LiveVersions.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
-    ("GeneratedErasedSymmetry", "check", "proofs/symmetry/Erased.tla", None, ("-interp", "-optimize"), (0,)),
+    ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/Erased.tla", None, ("-interp", "-optimize"), (0,)),
     ("GeneratedErasure", "check", "proofs/symmetry/Override.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     (
         "GeneratedErasure",
@@ -146,7 +144,7 @@ DEFAULT_CASES = (
         (0,),
     ),
     (
-        "GeneratedSymmetry",
+        "GeneratedEquivSymmetry",
         "check",
         "proofs/symmetry/Keyed.tla",
         "CONSTANTS Proc = {\"p1\", \"p2\", \"p3\"}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
@@ -162,7 +160,7 @@ DEFAULT_CASES = (
         (0,),
     ),
     (
-        "GeneratedErasedSymmetry",
+        "GeneratedErasedEquivSymmetry",
         "check",
         "proofs/symmetry/Erased.tla",
         "CONSTANTS Proc = {\"p1\", \"p2\", \"p3\"}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
@@ -541,7 +539,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
     if namespace == "GeneratedErasure":
         theorems |= {"project_equivariant", "reduced_automorphism_of_concrete"}
     if namespace in {
-        "GeneratedSymmetry", "GeneratedErasedSymmetry", "GeneratedEquivSymmetry",
+        "GeneratedEquivSymmetry",
         "GeneratedErasedEquivSymmetry", "GeneratedFieldSymmetry", "GeneratedThresholdSymmetry",
         "GeneratedTemporalSymmetry",
     }:
@@ -574,7 +572,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         }
     if has_int_sorts:
         theorems |= {"sorts_valid"}
-    if namespace in {"GeneratedErasedSymmetry", "GeneratedErasedEquivSymmetry"}:
+    if namespace == "GeneratedErasedEquivSymmetry":
         theorems |= {"erasure_certificate"}
     if namespace == "GeneratedFieldSymmetry":
         theorems |= {"field_certificate", "symmetry_certificate"}
@@ -688,14 +686,6 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 ("s = m.project (m.seed c b w)", "s = m.seed c b w", "omitted initial projection"),
                 ("t = m.project (m.advance s t.1 b w)", "t = m.project s", "dropped reduced transfers"),
             ] if namespace == "GeneratedField" else [
-                ("fun i => p.toFun (keys i)", "fun i => keys i", "failed to rename bound keys"),
-                ("fun m k => r m (p.invFun k)", "fun m k => r m k", "failed to permute map keys"),
-                ("fun s => renameKeyVal p (u s)", "fun s => u s", "failed to permute scalar key slots"),
-                ("| .inl k => .inl (p.toFun k)", "| .inl k => .inl k", "failed to rename key values"),
-                ("if mask g then countFin (sizes g) (fun i => pred ⟨g, i⟩) else 0", "if mask g then (List.finRange (sizes g)).findIdx (fun i => pred ⟨g, i⟩) else 0", "replaced key cardinality with order-dependent index"),
-                ("next a b := ∃ s t, project s = a ∧ m.concrete.next s t ∧ project t = b", "next a b := False ∧ ∃ s t, project s = a ∧ m.concrete.next s t ∧ project t = b", "discarded quotient successors"),
-                ("initial a := ∃ s, m.concrete.initial s ∧ project s = a", "initial a := False ∧ ∃ s, m.concrete.initial s ∧ project s = a", "discarded quotient initialization"),
-            ] if namespace in {"GeneratedSymmetry", "GeneratedErasedSymmetry"} else [
                 ("| .key k => .key (p.toFun k)", "| .key k => .key k", "failed to rename keys"),
                 ("| .seq xs => .seq (renameRawList p xs)", "| .seq xs => .seq xs", "failed to rename sequence elements"),
                 ("| .set xs => .set (renameRawList p xs)", "| .set xs => .set xs", "failed to rename set elements"),
@@ -817,8 +807,6 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 ("(phase m.seed s.1.val, s.2)", "(false, s.2)", "forgot the initial anchor"),
                 ("t.1 = (s.1 && decide (m.delta w = 0))", "t.1 = s.1", "failed to advance the reduced phase"),
             ])
-            if namespace == "GeneratedErasedSymmetry":
-                preamble_changes.append(("t.2 = m.hiddenUpdate b s.1 w keys s.2", "False ∧ t.2 = m.hiddenUpdate b s.1 w keys s.2", "removed concrete hidden successors"))
             if namespace == "GeneratedErasedEquivSymmetry":
                 preamble_changes.extend([
                     ("s.2 = m.hiddenSeed b s.1 ws", "False ∧ s.2 = m.hiddenSeed b s.1 ws", "removed concrete hidden initialization"),

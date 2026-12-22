@@ -36,10 +36,10 @@ fn certificate(source: &str, kept: &[u32]) -> Option<String> {
 fn erasure_and_symmetry_share_actual_map_and_hidden_transfers() {
     let proof = certificate(include_str!("../../../proofs/symmetry/Erased.tla"), &[2]).unwrap();
     for text in [
-        "GeneratedErasedSymmetry",
-        "ErasedKeyedRule.Model",
+        "GeneratedErasedEquivSymmetry",
+        "ErasedEquivRule.Model",
         "def hiddenUpdate",
-        "sem.hiddenValue",
+        "sem.hiddenUpdate",
         "h ⟨0,",
         "h ⟨1,",
         "theorem erasure_certificate",
@@ -143,7 +143,7 @@ fn erased_equiv_symmetry_refuses_observed_partial_overflow_primed_and_wrong_view
 
 #[test]
 fn opaque_string_scalarsets_certify_all_composed_projection_families_and_refuse_collisions() {
-    // 1. ErasedKeyedCertificate on Str scalarset.
+    // 1. ErasedEquivCertificate on Str scalarset (Erased.tla).
     {
         let dir = tlx_testkit::TempDir::new("erased-keyed-str");
         let path = dir.write("Erased.tla", include_str!("../../../proofs/symmetry/Erased.tla"));
@@ -166,7 +166,7 @@ fn opaque_string_scalarsets_certify_all_composed_projection_families_and_refuse_
             &view,
         )
         .expect("Erased.tla with Str scalarset should certify");
-        assert!(proof.contains("namespace TlxOptimization.GeneratedErasedSymmetry"));
+        assert!(proof.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry"));
         assert!(proof.contains("theorem erasure_certificate"));
     }
 

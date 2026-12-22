@@ -729,7 +729,7 @@ Automatic symmetry applies a disjoint product of full groups (two to seven model
 strings, or sort-separated position-typed `Int` scalarset keys each, total order at most 5,040) —
 or a constant-stabilizing subgroup of the colored constant hypergraph (coupled multi-sort mappings
 and cyclic/dihedral ring automorphisms, order at most 720 over at most 24 moved atoms) — when
-backed by a connected Lean certificate (`KeyedCertificate`, `EquivSymCertificate`,
+backed by a connected Lean certificate (`EquivSymCertificate`,
 `ChooseSymCertificate`, or `SubgroupSymCertificate`). Each
 application emits standalone Lean before search, without invoking Lean. The
 [certificate coverage](optimization.md#certified-keyed-symmetry) describes
@@ -804,8 +804,8 @@ tlx check Spec.tla -optimize -proofdir proofs/
   finite histories, sequence lengths, and scalar or fixed-nested ordered allocation with supported
   immutable-version collection. Concrete state values are retained for execution and counterexample
   traces; certified unobserved-variable erasure, phase-field masking, and threshold-counter
-  saturation can compose with automatic keyed or equivariant symmetry (`ErasedKeyedCertificate`,
-  `ErasedEquivCertificate`, `FieldSymCertificate`, `ThresholdSymCertificate`) over one shared source
+  saturation can compose with automatic equivariant symmetry (`ErasedEquivCertificate`,
+  `FieldSymCertificate`, `ThresholdSymCertificate`) over one shared source
   model.
 - **Lean certificate output**: every applied certified projection (default mode or `-optimize`) and
   every `-optimize` run (including a no-pass record when no rule applies) writes standalone

@@ -50,9 +50,6 @@ pub(crate) fn coverage_description(kind: Option<ProofCertKind>, has_projected_sy
         Some(ProofCertKind::ConfluenceSymmetry) => {
             "parametric tau-confluence/symmetry composition rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
         }
-        Some(ProofCertKind::KeyedSymmetry) => {
-            "parametric keyed-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
-        }
         Some(ProofCertKind::EquivSymmetry) => {
             "parametric equivariant-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
         }
@@ -76,9 +73,6 @@ pub(crate) fn coverage_description(kind: Option<ProofCertKind>, has_projected_sy
         }
         Some(ProofCertKind::TemporalSubgroupSymmetry) => {
             "parametric constant-stabilizing temporal subgroup-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
-        }
-        Some(ProofCertKind::ErasedKeyedSymmetry) => {
-            "parametric erasure/keyed-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
         }
         Some(ProofCertKind::ErasedEquivSymmetry) => {
             "parametric erasure/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"

@@ -72,7 +72,7 @@ Inv == \A p \in Proc : pc[p] \in {0, 1, 2}
     assert_eq!(domains[0].1, "Function({@p1, @p2, @p3} -> Atoms({0, 1, 2}))");
 
     let cert = symmetry_certificate(&p, &cfg, &init_raw, &next_raw, &[inv_raw], &[vec!["p1".into(), "p2".into(), "p3".into()]]);
-    assert!(cert.is_some(), "CASE...OTHER + LET + INSTANCE should certify via KeyedCertificate");
+    assert!(cert.is_some(), "CASE...OTHER + LET + INSTANCE should certify via EquivSymCertificate");
 }
 
 #[test]
@@ -197,7 +197,7 @@ Inv == \A <<p, q>> \in Proc \X Proc : pc[p] \in {0, 1} /\ pc[q] \in {0, 1}
         ExprKind::Quant { bounds, .. } if bounds.iter().any(|b| matches!(b.vars, BoundVars::Tuple(_)))
     )));
 
-    // And StepTimes + Inv certifies via KeyedCertificate!
+    // And StepTimes + Inv certifies via EquivSymCertificate!
     let cert = symmetry_certificate(&p, &cfg, &init_raw, &next_raw, &[inv_raw], &[vec!["p1".into(), "p2".into(), "p3".into()]]);
     assert!(cert.is_some(), "tuple destructuring over Proc \\X {{0, 1}} should certify");
 }
@@ -432,7 +432,7 @@ Inv == \A p \in DOMAIN pc : pc[p] \in 0..2
     let cfg = parse_cfg("CONSTANT Proc = {p1, p2, p3}\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
     let (init, next, inv) = (root_call(&mut p, "Init"), root_call(&mut p, "Next"), root_call(&mut p, "Inv"));
     let cert = symmetry_certificate(&p, &cfg, &init, &next, &[inv], &[vec!["p1".into(), "p2".into(), "p3".into()]]);
-    assert!(cert.is_some(), "DOMAIN pc over fixed map should certify via KeyedCertificate");
+    assert!(cert.is_some(), "DOMAIN pc over fixed map should certify via EquivSymCertificate");
 }
 
 #[test]
