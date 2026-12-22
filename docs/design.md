@@ -54,7 +54,7 @@ archived outside current documentation.
   [rule-based optimizer](optimization.md) emits per-instance Lean 4 certificates connected to its
   state projections (`-optimize`: erasure, ages/history, phase-field masking, ordered allocation,
   sequence lengths and threshold-counter saturation, optionally composed with symmetry),
-  default-mode automatic symmetry (`KeyedCertificate`, `EquivSymCertificate`,
+  default-mode automatic symmetry (`EquivSymCertificate`,
   `ChooseSymCertificate`, `SubgroupSymCertificate`), and finite counter export
   (`PipelineCertificate`), without embedding a proof kernel at run time or transferring
   model-checking verdicts from exported abstractions.
@@ -168,9 +168,9 @@ each representation:
    than individual lowered actions. It produces state-reducing projections (`-optimize`: unobserved
    variables, relative ages and combined age/history, finite history summaries, phase-dependent
    fields, sequence lengths, scalar/nested/live-version ordered allocation, and threshold-counter
-   saturation), automatic symmetry quotients (`KeyedCertificate`, `EquivSymCertificate`,
+   saturation), automatic symmetry quotients (`EquivSymCertificate`,
    `ChooseSymCertificate`, and constant-hypergraph `SubgroupSymCertificate`), composed
-   projection × symmetry certificates (`ErasedKeyedCertificate`, `ErasedEquivCertificate`,
+   projection × symmetry certificates (`ErasedEquivCertificate`,
    `FieldSymCertificate`, `ThresholdSymCertificate`), and finite counter exports
    (`PipelineCertificate`). Both the
    interpreter (`InterpModel`) and the compiled tier (`EncModel`) consume the resulting projections
@@ -279,7 +279,7 @@ fully typed, and the census with its histograms is [native-coverage.md](native-c
 
 - **Backend.** The default is the encoded-state compiled tier (`-compile`; `tlx_compile::enc::check`, at most 16 recompilations); with no possible native code, no JIT and no C compiler it falls back to the interpreter (logged). `-interp` selects the interpreter (`InterpModel`), the reference implementation of TLC semantics. Executor tiering is §6.6; the degraded enumeration semantics are cross-checked state by state by `TLX_PARANOID` (§6.5.5). The CLI completes reports, liveness and simulation for both models through the `Tier` trait.
 - **Compatibility.** Independent of the backend, `-tlc` asks for TLC-identical results (tiers 1 and 2, [compat.md](compat.md) section 0); the default mode is sound and may use optimizations TLC lacks (counts, depth and counterexample may then differ).
-- **Automatic symmetry (default mode).** `tlx_cli::autosym::run` screens candidate groups and applies a disjoint product of full groups only when a connected Lean certificate (`KeyedCertificate`, `EquivSymCertificate`, `ChooseSymCertificate`, or the constant-hypergraph `SubgroupSymCertificate`) is generated, optionally composed with certified variable erasure. Suggestions and the bounded `-checksymmetry` diagnostic remain available; explicit `SYMMETRY` is unchanged. See [usage.md](usage.md) sections 6.2–6.3 and [reductions.md](reductions.md).
+- **Automatic symmetry (default mode).** `tlx_cli::autosym::run` screens candidate groups and applies a disjoint product of full groups only when a connected Lean certificate (`EquivSymCertificate`, `ChooseSymCertificate`, or the constant-hypergraph `SubgroupSymCertificate`) is generated, optionally composed with certified variable erasure. Suggestions and the bounded `-checksymmetry` diagnostic remain available; explicit `SYMMETRY` is unchanged. See [usage.md](usage.md) sections 6.2–6.3 and [reductions.md](reductions.md).
 - **`-simulate` / `-generate`**: random simulation (§7.5), combinable with `-compile`.
 - **`-dump`**: write all reachable states. Under `-compile` the search may restart, so a dedicated second search writes the file.
 

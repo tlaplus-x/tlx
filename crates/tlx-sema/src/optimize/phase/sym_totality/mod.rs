@@ -307,26 +307,6 @@ fn check_observations_total_inner(
     true
 }
 
-/// Top-level shared totality gate called before `keyed`, `erased`, and `equiv_sym`.
-pub(crate) fn check_model_totality_with_typed_groups(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: super::CheckSpec<'_>,
-    typed_groups: &[super::SymGroup],
-    omitted: &[VarId],
-) -> bool {
-    let Some((groups, all_keys)) = super::equiv_sym::validate_typed_groups(typed_groups) else {
-        return false;
-    };
-    let Some((init_norm, next_norm, spec_norm, consts, rec_ops)) = normalize_for_totality(program, cfg, init, next, spec) else {
-        return false;
-    };
-    let checker = TotalityChecker::with_const_info_and_rec_ops(program, &groups, &all_keys, consts, &init_norm, &next_norm, None, rec_ops);
-    checker.check_all_with_spec(&init_norm, &next_norm, spec_norm.as_spec(), omitted)
-}
-
 /// Build and run the shared `TotalityChecker` for `choose_sym` on its already-normalized
 /// trees, returning the checker so `choose_sym` can reuse it on hoisted/rewritten `CHOOSE`
 /// predicates without maintaining a second totality engine.

@@ -249,10 +249,9 @@ that application:
 1. **[Automatic symmetry](proofs/symmetry/README.md) (default mode).** Applies disjoint
    products of full permutation groups (two to seven model values, opaque strings, or
    sort-separated position-typed `Int` scalarset keys each, total order at most 5,040) when backed by
-   a connected Lean certificate across keyed state
-   (`KeyedCertificate`: fixed/mixed maps, scalar or optional key slots, sets of keys, single-key
-   tagged record sets, and fixed records), recursive equivariant finite values
-   (`EquivSymCertificate`: model-value, opaque string, and position-typed `Int` scalarsets,
+   a connected Lean certificate across keyed and recursive equivariant finite values
+   (`EquivSymCertificate`: fixed/mixed maps, scalar or optional key slots, sets of keys,
+   model-value, opaque string, and position-typed `Int` scalarsets,
    key-valued and nested maps, multi-key records, bounded sequences/tuples, set comprehensions,
    `KSubset`, `IsInjective`), or choice-irrelevant `CHOOSE` (`ChooseSymCertificate`: unique-witness
    `CHOOSE`, projected uniform/constant-value `CHOOSE`, and commutative-associative recursive
@@ -275,8 +274,8 @@ that application:
    initialization, successor correspondence, observations, counterexample lifting and deadlock
    preservation:
    - *Unobserved variables:* erases dead variables with literal/copy/frame updates (and can
-     [compose with keyed symmetry](proofs/symmetry/README.md) through one shared source model as
-     `ErasedKeyedCertificate` or `ErasedEquivCertificate`).
+     [compose with equivariant symmetry](proofs/symmetry/README.md) through one shared source model as
+     `ErasedEquivCertificate`).
    - *Phase-dependent fields:* [erases record, map-of-records, or parallel companion slots](proofs/field/README.md)
      in phases where they are overwritten before their next use, with Lean-checked finite liveness
      and phase-indexed observation tables (and composes with automatic equivariant symmetry over

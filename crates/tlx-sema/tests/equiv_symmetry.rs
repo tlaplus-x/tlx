@@ -2754,7 +2754,7 @@ Inv == x \in S
         "widened Shape::Str {{ unmoved: None }} must fail closed when Str group is active"
     );
 
-    // 9. Public typed entry points certify Str groups across Keyed and composed projection emitters.
+    // 9. Public typed entry points certify Str groups across EquivSym and composed projection emitters.
     let dir = tlx_testkit::TempDir::new("public-str-cert");
     let path = dir.write(
         "StrCertPub.tla",
@@ -2782,11 +2782,11 @@ Inv == x \in KeyEntries
     // No CHOOSE in this model, so choose_sym still declines.
     assert!(choose_symmetry_certificate_with_typed_groups(&p, &cfg_parsed, &init_e, &next_e, spec, &str_group).is_none());
     let dispatched = symmetry_certificate_with_typed_groups(&p, &cfg_parsed, &init_e, &next_e, spec, &str_group)
-        .expect("symmetry_certificate_with_typed_groups should certify Str groups via Keyed");
-    assert!(dispatched.contains("namespace TlxOptimization.GeneratedSymmetry"));
+        .expect("symmetry_certificate_with_typed_groups should certify Str groups via EquivSym");
+    assert!(dispatched.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
     let dispatched_proj = symmetry_projection_certificate_with_typed_groups(&p, &cfg_parsed, &init_e, &next_e, spec, &str_group, &view_e)
-        .expect("symmetry_projection_certificate_with_typed_groups should certify Str groups via ErasedKeyed");
-    assert!(dispatched_proj.contains("namespace TlxOptimization.GeneratedErasedSymmetry"));
+        .expect("symmetry_projection_certificate_with_typed_groups should certify Str groups via ErasedEquiv");
+    assert!(dispatched_proj.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry"));
 }
 
 #[test]
@@ -3373,4 +3373,251 @@ Inv == \A p \in Person : x[p].a \in 1..2
         certify_equiv_direct("NonExactRecDom", non_exact_rec_dom, p_cfg, group).is_none(),
         "non-exact record SetEnum domain must fail closed"
     );
+}
+
+#[test]
+fn keyed_shapes_and_product_groups_certify_via_equiv_sym() {
+    let keyed_cfg = include_str!("../../../proofs/symmetry/Keyed.cfg");
+    let proc_group = [vec!["p1".into(), "p2".into(), "p3".into()]];
+
+    let keyed_proof = certify("Keyed", include_str!("../../../proofs/symmetry/Keyed.tla"), keyed_cfg, &proc_group).unwrap();
+    for needle in [
+        "namespace TlxOptimization.GeneratedEquivSymmetry",
+        "EquivRule.Model",
+        "theorem orbit_key_equivalent",
+        "theorem counterexample_lifts",
+        "theorem deadlock_preserved",
+    ] {
+        assert!(keyed_proof.contains(needle), "Keyed.tla missing {needle}");
+    }
+    assert!(!keyed_proof.contains("sorry"));
+
+    let slot_proof = certify(
+        "ScalarSlot",
+        include_str!("../../../proofs/symmetry/ScalarSlot.tla"),
+        include_str!("../../../proofs/symmetry/ScalarSlot.cfg"),
+        &proc_group,
+    )
+    .unwrap();
+    for needle in ["namespace TlxOptimization.GeneratedEquivSymmetry", "abbrev GroupCount : Nat := 1", "theorem orbit_key_equivalent"] {
+        assert!(slot_proof.contains(needle), "ScalarSlot.tla missing {needle}");
+    }
+
+    let prod_proof = certify(
+        "ProductSets",
+        include_str!("../../../proofs/symmetry/ProductSets.tla"),
+        include_str!("../../../proofs/symmetry/ProductSets.cfg"),
+        &[vec!["c1".into(), "c2".into()], vec!["s1".into(), "s2".into()]],
+    )
+    .unwrap();
+    for needle in [
+        "namespace TlxOptimization.GeneratedEquivSymmetry",
+        "abbrev GroupCount : Nat := 2",
+        "theorem orbit_key_equivalent",
+        "theorem deadlock_preserved",
+    ] {
+        assert!(prod_proof.contains(needle), "ProductSets.tla missing {needle}");
+    }
+
+    let multi_write = r#"---- MODULE MultiWrite ----
+EXTENDS Naturals
+CONSTANT Proc
+VARIABLE pc
+Init == pc = [p \in Proc |-> 0]
+Swap(p, q) == pc' = [pc EXCEPT ![p] = pc[q], ![q] = pc[p]]
+Reset == pc = [p \in Proc |-> 1] /\ pc' = [p \in Proc |-> 0]
+Next == (\E p, q \in Proc : Swap(p, q)) \/ Reset
+Inv == \A p \in Proc : pc[p] \in {0, 1}
+====
+"#;
+    let mw_cfg = "CONSTANT Proc = {p1, p2, p3}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let mw_proof = certify("MultiWrite", multi_write, mw_cfg, &proc_group).unwrap();
+    assert!(mw_proof.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
+    assert!(mw_proof.contains("theorem orbit_key_equivalent"));
+
+    let mixed_card = r#"---- MODULE MixedCard ----
+EXTENDS Naturals, FiniteSets
+CONSTANT Proc
+VARIABLE S
+Init == S = Proc \cup {0}
+Next == UNCHANGED S
+Inv == Cardinality(S) = 3
+====
+"#;
+    let mc_cfg = "CONSTANT Proc = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let mc_proof = certify("MixedCard", mixed_card, mc_cfg, &[vec!["p1".into(), "p2".into()]]).unwrap();
+    assert!(mc_proof.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
+}
+
+#[test]
+fn keyed_soundness_refusals_and_ambiguous_updates_fail_closed() {
+    let spec = include_str!("../../../proofs/symmetry/Keyed.tla");
+    let keyed_cfg = include_str!("../../../proofs/symmetry/Keyed.cfg");
+    let proc_group = [vec!["p1".into(), "p2".into(), "p3".into()]];
+
+    // Unsound CHOOSE, type-unsafe integer comparisons on keys, and primed-variable invariants must refuse.
+    for changed in [
+        spec.replace("![p].n = @ + 1", "![p].n = @ + 1, ![CHOOSE q \\in Proc : TRUE].done = TRUE"),
+        spec.replace("pc[p].n <= Limit", "pc[p].n <= Limit /\\ (CHOOSE q \\in Proc : TRUE) = p"),
+        spec.replace("audit[p] = audit[q]", "pc' = pc"),
+        spec.replace("![p].n = @ + 1", "![p].n = p"),
+        spec.replace("![p].n = @ + 1", "![p].n = @ + 1, ![p].done = pc'[p].done"),
+    ] {
+        assert!(certify("Keyed", &changed, keyed_cfg, &proc_group).is_none(), "accepted {changed}");
+    }
+
+    // Storing keys in `audit` (only compared with `=` and `\in Nat`, never `<=`) and multi-actor partial
+    // field patches certify cleanly via GeneratedEquivSymmetry.
+    for changed in [
+        spec.replace("audit' = [audit EXCEPT ![p] = 1]", "audit' = [audit EXCEPT ![p] = p]"),
+        spec.replace("![p] = [n |-> 0, done |-> FALSE]", "![p].n = 0, ![q].done = FALSE"),
+    ] {
+        let proof = certify("Keyed", &changed, keyed_cfg, &proc_group).expect("equiv should certify");
+        assert!(proof.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
+    }
+
+    // Overlapping product groups must refuse.
+    assert!(certify(
+        "ProductSets",
+        include_str!("../../../proofs/symmetry/ProductSets.tla"),
+        include_str!("../../../proofs/symmetry/ProductSets.cfg"),
+        &[vec!["c1".into(), "c2".into()], vec!["c2".into(), "s2".into()]],
+    )
+    .is_none());
+
+    // Two-key record set certifies via GeneratedEquivSymmetry.
+    let two_key_rec = r#"---- MODULE TwoKeyRec ----
+CONSTANT P
+VARIABLE msgs
+Init == msgs = {}
+Next == \E p, q \in P : msgs' = msgs \cup {[from |-> p, to |-> q]}
+Inv == TRUE
+====
+"#;
+    let two_key_cfg = "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let two_key_proof = certify("TwoKeyRec", two_key_rec, two_key_cfg, &proc_group).expect("should certify two-key record set");
+    assert!(two_key_proof.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
+
+    // Unused group in product must refuse.
+    assert!(certify("Keyed", spec, keyed_cfg, &[vec!["p1".into(), "p2".into(), "p3".into()], vec!["x1".into(), "x2".into()]]).is_none());
+
+    // Membership update with extra primed equalities referencing unsound CHOOSE must refuse.
+    let ambig_cfg = "CONSTANT Proc = {p1, p2, p3}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let ambig = r#"---- MODULE AmbiguousMembership ----
+CONSTANT Proc
+VARIABLES x, flag
+Pick == CHOOSE q \in Proc : flag \/ q /= (CHOOSE r \in Proc : TRUE)
+Init == x \in Proc /\ flag = FALSE
+Next == (x' \in Proc /\ x' = x /\ x' = Pick /\ flag' = TRUE) \/ UNCHANGED <<x, flag>>
+Inv == ~flag
+====
+"#;
+    assert!(
+        certify("AmbiguousMembership", ambig, ambig_cfg, &proc_group).is_none(),
+        "x' \\in Proc /\\ x' = x /\\ x' = Pick must never drop the extra primed equalities"
+    );
+    let with_unchanged = ambig.replace("x' = x /\\ x' = Pick", "UNCHANGED x /\\ x' = Pick");
+    assert!(
+        certify("AmbiguousMembership", &with_unchanged, ambig_cfg, &proc_group).is_none(),
+        "x' \\in Proc /\\ UNCHANGED x /\\ x' = Pick must refuse"
+    );
+
+    // Mixed map fixed-entry nested EXCEPT must check inner path.
+    let bad_nested = r#"---- MODULE MixedNestedBad ----
+CONSTANT Proc
+VARIABLE m
+Pick == CHOOSE q \in Proc : TRUE
+Init == m = [x \in Proc \cup {"fixed"} |-> <<0, 0>>]
+Next == \E p \in Proc :
+          \/ m[p][1] = 0 /\ m' = [m EXCEPT ![p] = <<1, 0>>]
+          \/ m[p][1] = 1 /\ m' = [m EXCEPT !["fixed"][IF p = Pick THEN 1 ELSE 2] = 1]
+Inv == m["fixed"][2] = 0
+====
+"#;
+    assert!(
+        certify("MixedNestedBad", bad_nested, ambig_cfg, &proc_group).is_none(),
+        "mixed map fixed-entry EXCEPT with key/CHOOSE-dependent inner index must refuse"
+    );
+    let good_nested = bad_nested.replace("[IF p = Pick THEN 1 ELSE 2]", "[1]");
+    let nested_proof =
+        certify("MixedNestedBad", &good_nested, ambig_cfg, &proc_group).expect("key-free nested fixed-entry EXCEPT should certify");
+    assert!(nested_proof.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
+}
+
+#[test]
+fn opaque_string_scalarsets_certify_keyed_fixtures_and_refuse_collisions() {
+    let str_group = [SymGroup::str(vec!["p1".into(), "p2".into(), "p3".into()])];
+    let keyed_cfg = "CONSTANTS Proc = {\"p1\", \"p2\", \"p3\"}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let proof =
+        certify_typed_roots("Keyed", include_str!("../../../proofs/symmetry/Keyed.tla"), keyed_cfg, "Init", "Next", &["Inv"], &str_group)
+            .expect("Keyed.tla with Str scalarset should certify via EquivSymCertificate");
+    assert!(proof.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
+    assert!(proof.contains("theorem orbit_key_equivalent"));
+
+    // Mixed ModelValue x Str product certifies via EquivSymCertificate.
+    let prod_groups = [SymGroup::model(vec!["c1".into(), "c2".into()]), SymGroup::str(vec!["s1".into(), "s2".into()])];
+    let prod_cfg = "CONSTANTS Client = {c1, c2}\n  Server = {\"s1\", \"s2\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let prod_proof = certify_typed_roots(
+        "ProductSets",
+        include_str!("../../../proofs/symmetry/ProductSets.tla"),
+        prod_cfg,
+        "Init",
+        "Next",
+        &["Inv"],
+        &prod_groups,
+    )
+    .expect("mixed Model x Str product should certify via EquivSymCertificate");
+    assert!(prod_proof.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
+    assert!(prod_proof.contains("abbrev GroupCount : Nat := 2"));
+
+    // Negative fail-closed checks: moved string literal in guard/leaf, colliding record field in
+    // FixedRecord, RecordSet, and core record, plus unbounded STRING must all refuse.
+    let base_cfg = "CONSTANT Key = {\"k1\", \"k2\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let k_group = [SymGroup::str(vec!["k1".into(), "k2".into()])];
+    for (name, spec) in [
+        (
+            "KeyedStrLitGuard",
+            "---- MODULE KeyedStrLitGuard ----\nEXTENDS Naturals\nCONSTANT Key\nVARIABLE m\n\
+             Init == m = [k \\in Key |-> 0]\n\
+             Next == \\E k \\in Key : m[k] = 0 /\\ m' = [m EXCEPT ![k] = IF k = \"k1\" THEN 1 ELSE 2]\n\
+             Inv == \\A k \\in Key : m[k] <= 2\n====\n",
+        ),
+        (
+            "KeyedStrLitLeaf",
+            "---- MODULE KeyedStrLitLeaf ----\nEXTENDS Naturals\nCONSTANT Key\nVARIABLES m, tag\n\
+             Init == m = [k \\in Key |-> 0] /\\ tag = \"ok\"\n\
+             Next == \\E k \\in Key : m' = [m EXCEPT ![k] = 1] /\\ tag' = \"k1\"\n\
+             Inv == \\A k \\in Key : m[k] <= 1\n====\n",
+        ),
+        (
+            "KeyedFixedRecCollide",
+            "---- MODULE KeyedFixedRecCollide ----\nEXTENDS Naturals\nCONSTANT Key\nVARIABLE r\n\
+             Init == r = [k1 |-> [k \\in Key |-> 0], ok |-> 0]\n\
+             Next == \\E k \\in Key : r' = [r EXCEPT !.k1[k] = 1]\n\
+             Inv == \\A k \\in Key : r.k1[k] <= 1\n====\n",
+        ),
+        (
+            "KeyedRecSetCollide",
+            "---- MODULE KeyedRecSetCollide ----\nEXTENDS Naturals\nCONSTANT Key\nVARIABLE msgs\n\
+             Init == msgs = {}\n\
+             Next == \\E k \\in Key : msgs' = msgs \\cup {[k1 |-> k, tag |-> 0]}\n\
+             Inv == TRUE\n====\n",
+        ),
+        (
+            "KeyedCoreRecCollide",
+            "---- MODULE KeyedCoreRecCollide ----\nEXTENDS Naturals\nCONSTANT Key\nVARIABLES m, c\n\
+             Init == m = [k \\in Key |-> 0] /\\ c = [k1 |-> 0]\n\
+             Next == \\E k \\in Key : m' = [m EXCEPT ![k] = 1] /\\ c' = [c EXCEPT !.k1 = 1]\n\
+             Inv == c.k1 <= 1\n====\n",
+        ),
+        (
+            "KeyedUnboundedString",
+            "---- MODULE KeyedUnboundedString ----\nEXTENDS Naturals\nCONSTANT Key\nVARIABLES m, s\n\
+             Init == m = [k \\in Key |-> 0] /\\ s \\in {\"s1\", \"s2\", \"s3\", \"s4\", \"s5\", \"s6\", \"s7\", \"s8\", \"s9\", \"s10\", \"s11\", \"s12\", \"s13\", \"s14\", \"s15\", \"s16\", \"s17\", \"s18\", \"s19\", \"s20\", \"s21\", \"s22\", \"s23\", \"s24\", \"s25\", \"s26\", \"s27\", \"s28\", \"s29\", \"s30\", \"s31\", \"s32\", \"s33\"}\n\
+             Next == \\E k \\in Key : m' = [m EXCEPT ![k] = 1] /\\ s' = s\n\
+             Inv == s \\in STRING\n====\n",
+        ),
+    ] {
+        assert!(certify_typed_roots(name, spec, base_cfg, "Init", "Next", &["Inv"], &k_group).is_none(), "{name} must fail closed");
+    }
 }

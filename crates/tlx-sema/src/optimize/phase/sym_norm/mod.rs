@@ -4,7 +4,7 @@
 //! - [`SymNormalizer::new`] / [`SymNormalizer::with_config`] (`NormMode::Standard`):
 //!   substitutes `@` eagerly in `EXCEPT`, packs multi-arg function/index tuples,
 //!   desugars `CASE ... OTHER` to right-nested `IF`, and splits provably-arity-safe
-//!   tuple binders (used by `keyed`, `domain`, and public domain queries).
+//!   tuple binders (used by `domain` and public domain queries).
 //! - [`SymNormalizer::for_equiv_with_config`] (`NormMode::Equiv`):
 //!   preserves `EXCEPT` and `@` intact with lexical scope IDs for sequential
 //!   `letBind` lowering, normalizes `SelectSeq` predicate arguments to unary
@@ -62,8 +62,8 @@ pub(super) enum OpBinding {
 
 pub(super) type EnvMap = HashMap<LocalId, (Expr, Option<usize>)>;
 
-/// Bounded, semantics-preserving HIR normalizer shared across `keyed`,
-/// `equiv_sym`, `choose_sym`, `domain`, and `sym_totality`.
+/// Bounded, semantics-preserving HIR normalizer shared across `equiv_sym`,
+/// `choose_sym`, `domain`, and `sym_totality`.
 pub struct SymNormalizer<'a> {
     pub(super) program: &'a Program,
     mode: NormMode,

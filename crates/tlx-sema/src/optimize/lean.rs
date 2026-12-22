@@ -102,9 +102,6 @@ pub(crate) fn projection_mechanism(cert_kind: Option<ProofCertKind>, ordered: bo
         Some(ProofCertKind::EquivSymmetry) => {
             "The certified full key-permutation group is closed and canonicalized at the fingerprint boundary via generic equivariant value symmetry."
         }
-        Some(ProofCertKind::KeyedSymmetry) => {
-            "The certified full key-permutation group is closed and canonicalized at the fingerprint boundary."
-        }
         Some(ProofCertKind::FieldSymmetry) => {
             "The afterViewHIR expression masks phase-dead fields with equivariant sentinels before full-group orbit canonicalization at the fingerprint boundary."
         }
@@ -113,9 +110,6 @@ pub(crate) fn projection_mechanism(cert_kind: Option<ProofCertKind>, ordered: bo
         }
         Some(ProofCertKind::ErasedEquivSymmetry) => {
             "The afterViewHIR expression projects to retained variables before equivariant full-group orbit canonicalization at the fingerprint boundary."
-        }
-        Some(ProofCertKind::ErasedKeyedSymmetry) => {
-            "The afterViewHIR expression projects to retained variables before keyed full-group orbit canonicalization at the fingerprint boundary."
         }
         Some(ProofCertKind::ConfluenceSymmetry) => {
             "Certified well-founded tau actions are evaluated first on canonical symmetry orbit representatives; when any prioritized tau action yields its unique successor, remaining Next disjuncts are skipped before orbit canonicalization."
@@ -186,7 +180,6 @@ mod tests {
         assert!(projection_mechanism(Some(ProofCertKind::FieldSymmetry), false).contains("masks phase-dead fields"));
         assert!(projection_mechanism(Some(ProofCertKind::ThresholdSymmetry), false).contains("saturates threshold counters"));
         assert!(projection_mechanism(Some(ProofCertKind::ErasedEquivSymmetry), false).contains("equivariant full-group"));
-        assert!(projection_mechanism(Some(ProofCertKind::ErasedKeyedSymmetry), false).contains("keyed full-group"));
         assert!(projection_mechanism(Some(ProofCertKind::ConfluenceSymmetry), false).contains("canonical symmetry orbit"));
         assert!(projection_mechanism(Some(ProofCertKind::Confluence), false).contains("prioritized tau action"));
         assert!(projection_mechanism(Some(ProofCertKind::OrderedAllocation), false).contains("structuralOrderPlan"));

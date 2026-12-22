@@ -1232,7 +1232,7 @@ View == <<logVars, serverVars>>
         let comp_dir = tlx_testkit::TempDir::with_spec("rep-order-comp", &comp_spec, view_omit_cfg);
         let comp_prog = Program::load(&comp_dir.join("NestedView.tla"), &[]).unwrap();
         let mut comp_view = InterpModel::new(Interp::new(comp_prog, tlx_front::cfg::parse_cfg(view_omit_cfg).unwrap()).unwrap()).unwrap();
-        comp_view.record_symmetry_certificate(SymmetryCertificate::new(ProofCertKind::KeyedSymmetry, "-- synthetic".into()));
+        comp_view.record_symmetry_certificate(SymmetryCertificate::new(ProofCertKind::EquivSymmetry, "-- synthetic".into()));
         assert!(comp_view.representative_order());
     }
 

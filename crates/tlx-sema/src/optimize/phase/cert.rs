@@ -7,7 +7,7 @@ use crate::hir::Expr;
 use crate::Program;
 
 use super::spec::{model_groups, CertifiedSymmetry, CheckSpec, ProofCertKind, ProofCertificate, SymGroup, SymGroupKind};
-use super::{choose_sym, equiv_sym, keyed, liveness, threshold};
+use super::{choose_sym, equiv_sym, liveness, threshold};
 
 /// Structural shape of an open Lean certificate before finalization.
 #[derive(Clone, Copy, Debug)]
@@ -218,9 +218,10 @@ fn push_constrained_theorems(out: &mut String, include_erasure_cert: bool, is_ch
 }
 
 /// Generate a connected Lean symmetry certificate for a disjoint product of full
-/// permutation groups. Prefers the specialized keyed-state IR, then falls back
-/// to the generic recursive equivariant value & expression IR, and finally to
-/// certified choice-irrelevant symmetry when `CHOOSE` expressions are present.
+/// permutation groups. Uses the generic recursive equivariant value & expression
+/// IR (`EquivSymCertificate`), falling back to certified choice-irrelevant
+/// symmetry (`ChooseSymCertificate` / `KeyedChooseEquivCertificate`) when
+/// `CHOOSE` expressions are present.
 pub fn symmetry_certificate(
     program: &Program,
     cfg: &Config,
@@ -283,26 +284,20 @@ pub fn symmetry_certificate_with_typed_groups_and_layout_with_oracle(
     groups: &[SymGroup],
     oracle: Option<&dyn equiv_sym::ConstOracle>,
 ) -> Option<CertifiedSymmetry> {
-    if groups.iter().any(|g| g.kind == SymGroupKind::Int) {
-        return equiv_sym::symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, groups, oracle);
-    }
-    keyed::symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, groups)
-        .map(|certificate| CertifiedSymmetry { kind: ProofCertKind::KeyedSymmetry, certificate, var_layouts: None })
-        .or_else(|| {
-            equiv_sym::symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, groups, oracle)
+    equiv_sym::symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, groups, oracle).or_else(|| {
+        if groups.iter().any(|g| g.kind == SymGroupKind::Int) {
+            return None;
+        }
+        choose_sym::choose_symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, groups).map(|c| CertifiedSymmetry {
+            kind: c.kind,
+            certificate: c.lean,
+            var_layouts: None,
         })
-        .or_else(|| {
-            choose_sym::choose_symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, groups).map(|c| CertifiedSymmetry {
-                kind: c.kind,
-                certificate: c.lean,
-                var_layouts: None,
-            })
-        })
+    })
 }
 
 /// Certify unobserved-variable erasure followed by symmetry for the exact
-/// installed retained-variable tuple, preferring `ErasedKeyedCertificate` and
-/// falling back to `ErasedEquivCertificate`.
+/// installed retained-variable tuple via `ErasedEquivCertificate`.
 pub fn symmetry_projection_certificate(
     program: &Program,
     cfg: &Config,
@@ -317,7 +312,7 @@ pub fn symmetry_projection_certificate(
 
 /// Certify a structural projection followed by symmetry covering invariants,
 /// init properties, constraints, action constraints, and action properties:
-/// unobserved-variable erasure (`ErasedKeyedCertificate` / `ErasedEquivCertificate`),
+/// unobserved-variable erasure (`ErasedEquivCertificate`),
 /// phase-dependent field masking (`FieldSymCertificate`), or in-place
 /// threshold-counter saturation (`ThresholdSymCertificate`).
 pub fn symmetry_projection_certificate_with_spec(
@@ -344,12 +339,8 @@ pub fn symmetry_projection_certificate_with_typed_groups(
     groups: &[SymGroup],
     view: &Expr,
 ) -> Option<ProofCertificate> {
-    keyed::symmetry_projection_certificate_with_typed_groups(program, cfg, init, next, spec, groups, view)
-        .map(|lean| ProofCertificate::new(ProofCertKind::ErasedKeyedSymmetry, lean))
-        .or_else(|| {
-            equiv_sym::symmetry_projection_certificate_with_typed_groups(program, cfg, init, next, spec, groups, view)
-                .map(|lean| ProofCertificate::new(ProofCertKind::ErasedEquivSymmetry, lean))
-        })
+    equiv_sym::symmetry_projection_certificate_with_typed_groups(program, cfg, init, next, spec, groups, view)
+        .map(|lean| ProofCertificate::new(ProofCertKind::ErasedEquivSymmetry, lean))
         .or_else(|| {
             liveness::sym::symmetry_projection_certificate_with_typed_groups(program, cfg, init, next, spec, groups, view)
                 .map(|lean| ProofCertificate::new(ProofCertKind::FieldSymmetry, lean))
@@ -392,14 +383,6 @@ Inv == x \in K
         let check = CheckSpec::invariants_only(&inv);
         let str_groups = [SymGroup::str(vec!["k1".into(), "k2".into()])];
 
-        let keyed_cert = keyed::symmetry_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups)
-            .expect("Keyed should certify Str groups");
-        assert!(keyed_cert.contains("namespace TlxOptimization.GeneratedSymmetry"));
-
-        let erased_keyed_cert = keyed::symmetry_projection_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups, &view)
-            .expect("ErasedKeyed should certify Str groups");
-        assert!(erased_keyed_cert.contains("namespace TlxOptimization.GeneratedErasedSymmetry"));
-
         let equiv_cert = equiv_sym::symmetry_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups)
             .expect("EquivSym should certify Str groups");
         assert!(equiv_cert.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
@@ -409,13 +392,12 @@ Inv == x \in K
                 .expect("ErasedEquiv should certify Str groups");
         assert!(erased_equiv_cert.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry"));
 
-        // Top-level dispatch prefers Keyed over EquivSym for simple keyed Str models.
         let dispatched = symmetry_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups)
             .expect("top-level typed dispatch should certify Str groups");
-        assert!(dispatched.contains("namespace TlxOptimization.GeneratedSymmetry"));
+        assert!(dispatched.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
 
         let dispatched_proj = symmetry_projection_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups, &view)
             .expect("top-level typed projection dispatch should certify Str groups");
-        assert!(dispatched_proj.contains("namespace TlxOptimization.GeneratedErasedSymmetry"));
+        assert!(dispatched_proj.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry"));
     }
 }

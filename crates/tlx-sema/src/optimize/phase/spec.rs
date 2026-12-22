@@ -1,16 +1,14 @@
-//! Check specifications, automatic-symmetry bounds, and retained-view parsing
-//! shared by every structural projection.
+//! Check specifications and automatic-symmetry bounds shared by every
+//! structural projection.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use crate::hir::{Expr, ExprKind, VarId};
-use crate::Program;
+use crate::hir::Expr;
 
-use super::branch::variable;
 use super::ordered::OrderedPlan;
 
-/// The largest automatic-symmetry product order (`7!`) the keyed, equivariant
+/// The largest automatic-symmetry product order (`7!`) the equivariant
 /// and choice certificate emitters accept, and the largest factor (number of
 /// model values) they accept. `tlx-cli` applies no larger group, and the
 /// runtime canonicalizes these disjoint products without enumerating `|G|`
@@ -146,8 +144,6 @@ pub enum ProofCertKind {
     Confluence,
     /// Composed tau-confluence prioritization × symmetry (`GeneratedConfluenceSymmetry`).
     ConfluenceSymmetry,
-    /// Specialized keyed-state full permutation symmetry (`GeneratedSymmetry`).
-    KeyedSymmetry,
     /// Generic recursive equivariant value symmetry (`GeneratedEquivSymmetry`).
     EquivSymmetry,
     /// Constant-stabilizing permutation subgroup symmetry (`GeneratedSubgroupSymmetry`).
@@ -163,8 +159,6 @@ pub enum ProofCertKind {
     TemporalSymmetry,
     /// Constant-stabilizing temporal subgroup symmetry (`GeneratedTemporalSubgroupSymmetry`).
     TemporalSubgroupSymmetry,
-    /// Composed erasure × keyed symmetry (`GeneratedErasedSymmetry`).
-    ErasedKeyedSymmetry,
     /// Composed erasure × equivariant symmetry (`GeneratedErasedEquivSymmetry`).
     ErasedEquivSymmetry,
     /// Composed phase-field projection × equivariant symmetry (`GeneratedFieldSymmetry`).
@@ -175,7 +169,7 @@ pub enum ProofCertKind {
 
 impl ProofCertKind {
     /// Every variant of [`ProofCertKind`], for exhaustive coverage tests.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 19] = [
         Self::Erasure,
         Self::PhaseField,
         Self::SequenceLength,
@@ -185,7 +179,6 @@ impl ProofCertKind {
         Self::ThresholdCounter,
         Self::Confluence,
         Self::ConfluenceSymmetry,
-        Self::KeyedSymmetry,
         Self::EquivSymmetry,
         Self::SubgroupSymmetry,
         Self::ChooseSymmetry,
@@ -193,7 +186,6 @@ impl ProofCertKind {
         Self::FreshAllocSymmetry,
         Self::TemporalSymmetry,
         Self::TemporalSubgroupSymmetry,
-        Self::ErasedKeyedSymmetry,
         Self::ErasedEquivSymmetry,
         Self::FieldSymmetry,
         Self::ThresholdSymmetry,
@@ -225,7 +217,6 @@ impl ProofCertKind {
             | Self::ThresholdCounter
             | Self::Confluence => false,
             Self::ConfluenceSymmetry
-            | Self::KeyedSymmetry
             | Self::EquivSymmetry
             | Self::SubgroupSymmetry
             | Self::ChooseSymmetry
@@ -233,7 +224,6 @@ impl ProofCertKind {
             | Self::FreshAllocSymmetry
             | Self::TemporalSymmetry
             | Self::TemporalSubgroupSymmetry
-            | Self::ErasedKeyedSymmetry
             | Self::ErasedEquivSymmetry
             | Self::FieldSymmetry
             | Self::ThresholdSymmetry => true,
@@ -435,21 +425,6 @@ impl<'a> TemporalSpec<'a> {
         }
         Some(OwnedTemporalSpec { state_atoms, action_atoms, fairness })
     }
-}
-
-/// Validate that `view` is a tuple of distinct retained state variables and
-/// return `(retained, omitted)` with `!omitted.is_empty()`. The tuple may use
-/// any variable order: the projection emits the retained slots in that same
-/// order, so it stays connected to the installed `VIEW`.
-pub(in crate::optimize::phase) fn parse_retained_view(program: &Program, view: &Expr) -> Option<(Vec<VarId>, Vec<VarId>)> {
-    let ExprKind::Tuple(values) = &*view.kind else { return None };
-    let retained = values.iter().map(|e| variable(e, false)).collect::<Option<Vec<_>>>()?;
-    let unique = retained.iter().enumerate().all(|(i, v)| v.idx() < program.vars.len() && !retained[..i].contains(v));
-    if !unique {
-        return None;
-    }
-    let omitted: Vec<_> = (0..program.vars.len()).map(|i| VarId(i as u32)).filter(|v| !retained.contains(v)).collect();
-    (!omitted.is_empty()).then_some((retained, omitted))
 }
 
 /// A checked state-key projection and labels for the information it forgets.

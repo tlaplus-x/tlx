@@ -53,14 +53,13 @@ negative mutation checks are explicit.
 | Phase-dependent fields | `FieldCertificate.lean`: finite control phases over records, fixed-domain maps of records, scalar phase variables with scalar companions, or fixed-domain phase maps with parallel companion maps; whole-record/`EXCEPT`/singleton-`FnConstruct` transfers; phase-indexed observations (`observed : P → F → Bool`), per-slot monomorphic sentinels, kernel-checked (`decide`) liveness tables, and constrained action checks over both endpoints | Enabled (`-optimize`) |
 | Threshold counters | `ThresholdCounterCertificate.lean`: one or more monotone/resettable scalar natural counters or fixed-domain per-actor counter maps `[Actor -> Nat]` saturated in `VIEW` at `min(n_i, cap_i)` alongside arbitrary retained TLA+ state, with constrained state checks and counter-independent action checks | Enabled (`-optimize`) |
 | Well-founded tau-confluence prioritization | `ConfluenceCertificate.lean`: deterministic top-level `Next` disjuncts (`tau`) that preserve checked invariants, commute with every sibling disjunct (leading mutually exclusive phase guards or disjoint phase/data/nat slot footprints), and strictly decrease a well-founded finite phase-rank or direct/bounded natural-counter measure; evaluated first with remaining disjuncts skipped once a `tau` fires | Enabled (`-optimize`) for unconstrained safety |
-| Automatic keyed symmetry | `KeyedCertificate.lean`: disjoint products of full groups (2–7 model values or opaque strings each, product order `<= 5040`) over fixed/mixed maps, scalar/optional key slots, key sets, single-key tagged record sets, fixed records, cardinalities, and point/whole-map writes | Enabled in default mode; delegates unsupported shapes to the fallback symmetry certificates below |
-| Automatic equivariant symmetry | `EquivSymCertificate.lean` (plus `PartialEval.lean` + `PartialEquivSymCertificate.lean` for error-equivariant `PartialModel`): disjoint products of full groups (model values, opaque strings, or sort-separated position-typed `Int` scalarsets) over closed recursive finite values (key-valued/nested maps, multi-key records, bounded sequences/tuples, sets, comprehensions, `KSubset`, fixed-atom stratified `k`-subset constants, `IsInjective`, standard `Bags` multisets `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll` plus pure `BagsExt` helpers, commutative-associative finite folds `FoldSet`/`FoldFunction`/`FoldFunctionOnSet`/`MapThenFoldSet`/`FoldBag`/recursive `CHOOSE` `+`/`*`/`\cup`/`\cap` folds, index-ordered sequence folds `FoldSeq`/`FoldLeft`/`FoldRight`/`FoldLeftDomain`/`FoldRightDomain`, and error-equivariant key-free `CHOOSE`/pointer-chasing `IterRec` via `PartialModel` with `error_preserved` and `error_reachable_preserved`) | Enabled in default mode when `KeyedCertificate` declines and no non-fold `CHOOSE` over keys is used |
+| Automatic equivariant symmetry | `EquivSymCertificate.lean` (plus `PartialEval.lean` + `PartialEquivSymCertificate.lean` for error-equivariant `PartialModel`): disjoint products of full groups (2–7 model values, opaque strings, or sort-separated position-typed `Int` scalarsets each, product order `<= 5040`) over closed recursive finite values and keyed state (fixed/mixed maps, scalar/optional key slots, key sets, key-valued/nested maps, single- and multi-key records, bounded sequences/tuples, sets, comprehensions, `KSubset`, fixed-atom stratified `k`-subset constants, `IsInjective`, standard `Bags` multisets `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll` plus pure `BagsExt` helpers, commutative-associative finite folds `FoldSet`/`FoldFunction`/`FoldFunctionOnSet`/`MapThenFoldSet`/`FoldBag`/recursive `CHOOSE` `+`/`*`/`\cup`/`\cap` folds, index-ordered sequence folds `FoldSeq`/`FoldLeft`/`FoldRight`/`FoldLeftDomain`/`FoldRightDomain`, and error-equivariant key-free `CHOOSE`/pointer-chasing `IterRec` via `PartialModel` with `error_preserved` and `error_reachable_preserved`) | Enabled in default mode when no non-fold `CHOOSE` over keys is used; delegates `CHOOSE`-bearing models to the choice certificates below |
 | Automatic choice-irrelevant symmetry | `ChooseSymCertificate.lean`: disjoint products of full groups (model values or opaque strings) with unique-witness key `CHOOSE`, uniform/constant projected-value `CHOOSE`, and recursive `CHOOSE` integer set-sum folds (`chooseFoldAdd`) | Enabled in default mode when `CHOOSE` is used within this certified subset |
 | Automatic constant-hypergraph symmetry | `SubgroupSymCertificate.lean`: constant-stabilizing subgroups (order `<= 720`, universe `<= 24` moved model values, opaque strings, or position-typed `Int` atoms) of the colored constant hypergraph `Aut(C)`, covering coupled multi-sort mappings and cyclic/dihedral ring automorphisms, with `generatorsValid` checked in Lean | Enabled in default mode when `autosym` deduces candidate subgroups and no certified projection or non-retaining tuple `VIEW` is installed (omitting reconstructible tuple `VIEW`s with fresh-slot allocators fall back to `FreshAllocSymCertificate.lean`) |
 | Fresh-slot allocator orbit symmetry | `FreshAllocSymCertificate.lean`: orbit-simulation symmetry for injective-memo fresh-slot `CHOOSE` allocators (`S_n` on the allocator pool, optionally coupled with auxiliary `Aut(C)` subgroup generators) and inductively reconstructible omitting tuple `VIEW`s (omitting the memo table and/or transient last-key variable), with arbitrary universally quantified `CHOOSE` tie-breaking (`valRank`) and `.cfg` value/operator/module-scoped overrides (`certificate_with_overrides`) | Enabled in default mode for safety runs when the certified group canonicalizes efficiently (factorized, semi-factorized `H x prod Sym(K_g)` with `|H| <= 16`, or small explicit `|G| <= 16`); larger unfactorized explicit groups stay gated on `-optimize` and record the refusal under `-stats` |
 | Automatic temporal symmetry | `TemporalSymCertificate.lean` (over `OrbitQuotient.lean`): Emerson–Sistla equivariant temporal symmetry for disjoint full products (`GeneratedTemporalSymmetry`, order `<= 5040`) and constant-stabilizing subgroups (`GeneratedTemporalSubgroupSymmetry`, order `<= 720`), proving state/action atom equivariance, `WF`/`SF` enabledness invariance, stuttering-closed fair trace projection/lifting, LTL verdict equivalence, and finite-orbit concrete lasso lifting (`quotient_lasso_lifts`) | Enabled in default mode over plain states or full-retention tuple `VIEW`s; `tlx-runtime` records the quotient behavior graph and unrolls counterexample lassos to concrete closure |
-| Projection composed with symmetry | `ErasedKeyedCertificate.lean`, `ErasedEquivCertificate.lean`, `FieldSymCertificate.lean`, and `ThresholdSymCertificate.lean` (with `OrbitQuotient.lean`): unobserved-variable erasure, phase-dependent field masking, or in-place threshold-counter saturation composed with certified keyed or equivariant symmetry (including disjoint products of full model-value or opaque string groups) over one shared concrete source model via `Rules.lean`'s `compose` / `composeConstrained` | Enabled when `-optimize` selects erasure, phase-dependent fields, or threshold counters and the corresponding symmetry certificate matches the exact installed `VIEW` |
-| Declared tuple `VIEW` | `KeyedCertificate.lean`, `EquivSymCertificate.lean`, or `ChooseSymCertificate.lean` for a full-retention tuple (a bijection on states); `ErasedKeyedCertificate.lean` / `ErasedEquivCertificate.lean` for a tuple that omits certified-erasable variables; `FreshAllocSymCertificate.lean` for a tuple that omits an inductively reconstructible allocator table and/or transient last-key variable | Enabled in default mode (with the fast-canonicalization guard for `FreshAllocSymCertificate.lean`, unconditional under `-optimize`); computed, duplicated, guard-live, or otherwise uncertifiable views keep the declared `VIEW` search and report the refusal under `-stats` |
+| Projection composed with symmetry | `ErasedEquivCertificate.lean`, `FieldSymCertificate.lean`, and `ThresholdSymCertificate.lean` (with `OrbitQuotient.lean`): unobserved-variable erasure, phase-dependent field masking, or in-place threshold-counter saturation composed with certified equivariant symmetry (including disjoint products of full model-value or opaque string groups) over one shared concrete source model via `Rules.lean`'s `compose` / `composeConstrained` | Enabled when `-optimize` selects erasure, phase-dependent fields, or threshold counters and the corresponding symmetry certificate matches the exact installed `VIEW` |
+| Declared tuple `VIEW` | `EquivSymCertificate.lean` or `ChooseSymCertificate.lean` for a full-retention tuple (a bijection on states); `ErasedEquivCertificate.lean` for a tuple that omits certified-erasable variables; `FreshAllocSymCertificate.lean` for a tuple that omits an inductively reconstructible allocator table and/or transient last-key variable | Enabled in default mode (with the fast-canonicalization guard for `FreshAllocSymCertificate.lean`, unconditional under `-optimize`); computed, duplicated, guard-live, or otherwise uncertifiable views keep the declared `VIEW` search and report the refusal under `-stats` |
 | Counter export and cleanup pipeline | `PipelineCertificate.lean`: closed natural-number transition IR, inductive singleton/interval domains, and multi-pass composition | Enabled in `tlx optimize` |
 
 State `CONSTRAINT` predicates, implied-init `PROPERTY` conjuncts, and `.cfg` substitutions are
@@ -86,8 +85,8 @@ leaf instead of running the shadowed body, and records one obligation per applie
 projection emitters, and module-scoped, doubly-bound, impure, recursive or arity-changing
 overrides, remain outside the certified subset. `ACTION_CONSTRAINT`
 predicates and `[][A]_sub` action `PROPERTY` conjuncts are additionally covered by
-`ErasureCertificate`, `KeyedCertificate`, `EquivSymCertificate`, `ChooseSymCertificate`, `FreshAllocSymCertificate`,
-`ErasedKeyedCertificate`, `ErasedEquivCertificate`, `FieldCertificate`, `FieldSymCertificate`,
+`ErasureCertificate`, `EquivSymCertificate`, `ChooseSymCertificate`, `FreshAllocSymCertificate`,
+`ErasedEquivCertificate`, `FieldCertificate`, `FieldSymCertificate`,
 `OrderedCertificate`, `NestedCertificate`, `LiveCertificate`, `ThresholdCounterCertificate`, and
 `ThresholdSymCertificate`
 when every action check factors through the retained representative. `Field` and `FieldSym`
@@ -268,7 +267,7 @@ respect definedness, cardinality, key lookups, and evaluation errors:
 | Value | Candidate partition | Obligations |
 |---|---|---|
 | Sequence or tuple | Partition elements or project to length | Preserve observed indices, order, and length; reads, writes, and `Len` must commute with the projection (`LengthCertificate.lean` certifies content-oblivious length projection). |
-| Map or record | Mask dead fields or permute symmetric keys | Preserve observed keys, domains, and definedness; backward phase liveness must propagate across phase transitions (`FieldCertificate.lean` certifies phase-masked fields from the configured source without user `VIEW` edits; `KeyedCertificate.lean` certifies key-permuted maps and records). |
+| Map or record | Mask dead fields or permute symmetric keys | Preserve observed keys, domains, and definedness; backward phase liveness must propagate across phase transitions (`FieldCertificate.lean` certifies phase-masked fields from the configured source without user `VIEW` edits; `EquivSymCertificate.lean` certifies key-permuted maps and records). |
 | Set | Map elements to classes | Membership, equality, removal, and `Cardinality` must respect classes; collapsing `{11, 20}` to `{Above10}` is unsound whenever cardinality or exact element removal is observed. |
 
 General numeric interval synthesis and arbitrary element-partition refinement inside live
@@ -294,38 +293,23 @@ keys only at positions a certified scalarset layout marks), and the product orde
 (`AUTOSYM_MAX_ORDER`). When the scalarset analysis deduces constant-stabilizing subgroups from the
 colored constant hypergraph, `autosym` first tries the bounded `SubgroupSymCertificate`
 (`SUBGROUP_MAX_ORDER = 720`, `SUBGROUP_MAX_UNIVERSE = 24`); otherwise it screens candidate sets and
-`phase::symmetry_certificate_with_typed_groups` attempts three connected certificate generators in
-order (`KeyedCertificate.lean`, then fallback `EquivSymCertificate.lean`, or `ChooseSymCertificate.lean`
-when `CHOOSE` is used). See [proofs/symmetry/README.md](../proofs/symmetry/README.md) for
+`phase::symmetry_certificate_with_typed_groups` attempts the unified equivariant emitter
+(`EquivSymCertificate.lean`), falling back to `ChooseSymCertificate.lean` /
+`KeyedChooseEquivCertificate.lean` when `CHOOSE` is used. See [proofs/symmetry/README.md](../proofs/symmetry/README.md) for
 reproduction commands.
 
 ### Scope
 
-- **`KeyedCertificate.lean` (`phase/keyed/`):** handles state variables in any combination of:
-  - Fixed-domain maps `[K -> V]` and mixed fixed-domain maps `[K \cup Fixed -> V]` with key-free,
-    mutually comparable payloads `V` (fixed entries remain in core state `C`).
-  - Scalar or optional key variables (`K` or `K \cup Fixed`), represented as sum slots (`KeyVal`).
-  - Sets of keys (`SUBSET K` or `SUBSET (K \cup Fixed)`), represented by indicator maps over moved
-    keys plus a key-free fixed-element subset in `C`.
-  - Sets of tagged records where each record shape has at most one pure-key field and mutually
-    comparable key-free payload fields (key-free shapes stay in `C`; each keyed shape maps keys to
-    sets of key-free payload records).
-  - Fixed-shape records whose fields are independently core values, fixed maps, or scalar/optional
-    key slots.
-  Exposes key/slot/fixed equality, group-mask membership, Boolean connectives, quantifiers over
-  group unions or key-set variables, finite key cardinalities (`bindCount`), ordered map and
-  slot-indexed reads, conditional payload/slot decision trees, point and whole-map writes
-  (`Write.point` / `Write.all`, including multi-writer `EXCEPT` and tagged-record insertions), and
-  slot writes (`SlotExpr`), without `CHOOSE` over keys.
-- **`EquivSymCertificate.lean` (`phase/equiv_sym/`):** fallback when `KeyedCertificate` declines
-  (for example on key-valued maps `[K1 -> K2]`, nested maps, multi-key message records, bounded
-  sequences or tuples of keys, general finite sets, set comprehensions, `KSubset`, `IsInjective`,
+- **`EquivSymCertificate.lean` (`phase/equiv_sym/`):** unified equivariant value and keyed-state
+  symmetry emitter handling fixed/mixed maps, scalar/optional key slots, sets of keys, key-valued
+  maps `[K1 -> K2]`, nested maps, single- and multi-key message records, bounded sequences or tuples
+  of keys, general finite sets, set comprehensions, `KSubset`, `IsInjective`,
   sort-separated position-typed `Int` scalarsets, standard `Bags` multisets `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll`
   (and pure `BagsExt` definitions `BagAdd`/`BagRemove`/`BagRemoveAll`/`SumBag`/`ProductBag`),
   commutative-associative finite folds `FoldSet`/`FoldFunction`/`FoldFunctionOnSet`/`MapThenFoldSet`/`FoldBag`
   and recursive `CHOOSE` `+`/`*`/`\cup`/`\cap` folds over `+`, `*`, `\cup`, `\cap`, `/\`, `\/`, or
-  index-ordered sequence folds `FoldSeq`/`FoldLeft`/`FoldRight`/`FoldLeftDomain`/`FoldRightDomain`)
-  and no non-fold `CHOOSE` over keys is present. Non-bag/overflowing multiset operations and
+  index-ordered sequence folds `FoldSeq`/`FoldLeft`/`FoldRight`/`FoldLeftDomain`/`FoldRightDomain`
+  when no non-fold `CHOOSE` over keys is present. Non-bag/overflowing multiset operations and
   non-CA/overflowing/out-of-domain folds fail closed.
 - **`ChooseSymCertificate.lean` (`phase/choose_sym/`):** certifies `CHOOSE`-bearing models whose
   selections are (1) unique-witness key choices (`x = target`, `ChooseOne`, or inductively proved
@@ -344,15 +328,11 @@ reproduction commands.
 
 ### Lowered Rule & Lean Certificate
 
-- **`KeyedCertificate.lean`** lowers `Next` into up to 512 explicit branch cases over `State C MapId
-  SlotId (Key groupSizes) V A`, proves equivariance of guards, reads, cardinalities
-  (`countFin_rename`), slot transfers, and map writes under `GroupPerm`, and constructs the
-  permutation-quotient certificate using actual `Init` witnesses (requiring no symmetric-`Init`
-  assumption). Six theorem audits verify the certificate, safety with and without stuttering,
-  counterexample lifting, deadlock preservation, and formal orbit-key equality.
 - **`EquivSymCertificate.lean`** lowers normalized `Init`, `Next`, and `INVARIANT` formulas into a
   closed recursive finite value and formula IR (`Val`, `Expr`, `SetPred`, `Form`), proves
-  equivariance under `GroupPerm`, and discharges the same six quotient theorems.
+  equivariance under `GroupPerm`, and constructs the permutation-quotient certificate (verifying
+  `Init` equivariance directly in Lean). Six theorem audits verify the certificate, safety with and
+  without stuttering, counterexample lifting, deadlock preservation, and formal orbit-key equality.
 - **`ChooseSymCertificate.lean`** pairs an inductive reachability invariant (`InvPlan` for
   at-most-one active flags and uniform message payloads) with outcome-preserving `CHOOSE`
   equivariance lemmas over the reachable sub-transition system before lifting to the unrestricted
@@ -371,8 +351,7 @@ reproduction commands.
 - **Refusals:** overlapping or unused groups in a requested product, partial/pinned subgroups,
   product order above 5,040 (`AUTOSYM_MAX_ORDER`) or a constant-hypergraph subgroup above 720
   elements or 24 moved atoms (`SUBGROUP_MAX_ORDER` / `SUBGROUP_MAX_UNIVERSE`), unproved `CHOOSE`
-  dependencies, multi-actor partial record patches that may alias in `KeyedCertificate`, primed
-  non-core reads where unsupported, incomparable slot payloads, non-equivariant or uncertified
+  dependencies, primed non-core reads where unsupported, incomparable slot payloads, non-equivariant or uncertified
   temporal properties/fairness (such as per-atom `WF`/`SF` or omitting `VIEW`s under liveness), a declared
   verbatim `SYMMETRY`, a user `VIEW` that is not a duplicate-free tuple of state variables
   (computed or repeated expressions), uncertified constraint or action/init-property shapes (the
@@ -385,8 +364,8 @@ reproduction commands.
 - **TCB:** parsing and HIR normalization (`SymNormalizer`), forward structural domain inference and
   shape bijection (`phase/domain.rs`), the shared `phase/sym_totality/` gate (which proves totality,
   TLC comparability including typed vs. untyped model values, 32-bit checked-arithmetic bounds, and
-  finite enumerability strictly from `Init` and `Next` without assuming invariants), semantic leaf
-  interpretation in `KeyedCertificate`, runtime permutation closure from adjacent transpositions,
+  finite enumerability strictly from `Init` and `Next` without assuming invariants), runtime
+  permutation closure from adjacent transpositions,
   and runtime minimum-key orbit canonicalization (the Lean orbit theorem characterizes the formal
   quotient, not the Rust minimum-selection procedure).
 
@@ -438,9 +417,8 @@ and observations are parameterized solely over `C` and branch-local witnesses.
 `ErasureCertificate.lean` proves hidden updates are total and unconstrained, constructs
 initialization and successor correspondence from every hidden representative, and discharges
 safety, stuttering safety, counterexample lifting, and deadlock preservation. When automatic
-symmetry is also active, `phase/keyed/erasure.rs` (`ErasedKeyedCertificate.lean`) or fallback
-`phase/equiv_sym/` (`ErasedEquivCertificate.lean`) composes the same erasure projection with
-symmetry over the retained variable tuple.
+symmetry is also active, `phase/equiv_sym/` (`ErasedEquivCertificate.lean`) composes the same
+erasure projection with symmetry over the retained variable tuple.
 
 ### Refusals & Trusted Computing Base (TCB)
 
@@ -779,11 +757,11 @@ against the endpoint it denotes.
 Two checking projection families are certified to compose with automatic symmetry over one shared
 concrete source model via `Rules.lean`'s `compose` and `composeConstrained`:
 
-1. **Unobserved-variable erasure × symmetry (`phase/keyed/erasure.rs` +
-   `ErasedKeyedCertificate.lean`, `phase/equiv_sym/` + `ErasedEquivCertificate.lean`):** supports
+1. **Unobserved-variable erasure × symmetry (`phase/equiv_sym/` +
+   `ErasedEquivCertificate.lean`):** supports
    both single groups and disjoint products of full permutation groups (order `<= 5040`) over the
    exact retained-variable tuple. On the [symmetry composition example](../proofs/symmetry/README.md),
-   811 concrete states drop to 27 with erasure alone and 10 with erasure composed with keyed
+   811 concrete states drop to 27 with erasure alone and 10 with erasure composed with equivariant
    symmetry across all execution tiers, preserving concrete safety violations and deadlocks.
 2. **Phase-dependent field masking × equivariant symmetry (`phase/liveness/sym.rs`,
    `phase/liveness/sym/{lower,output}.rs` + `OrbitQuotient.lean` + `FieldSymCertificate.lean`):**
@@ -806,7 +784,7 @@ concrete source model via `Rules.lean`'s `compose` and `composeConstrained`:
 
 - **Erasure × symmetry:** `-optimize` selects `unobserved-state-projection`, installing a
   retained-variable tuple `VIEW` in source variable order, and the retained variables plus `Init`,
-  `Next`, and checks satisfy `KeyedCertificate` or `EquivSymCertificate` for a disjoint product of
+  `Next`, and checks satisfy `EquivSymCertificate` for a disjoint product of
   full model-value or opaque string groups while omitted variables use certified pure/total updates.
 - **Field masking × symmetry (`GeneratedFieldSymmetry`):** `-optimize` selects
   `phase-field-projection` while passing eligible proven symmetry keys
@@ -831,7 +809,7 @@ concrete source model via `Rules.lean`'s `compose` and `composeConstrained`:
   variable-group definitions expand recursively (`serverVars == <<pc, log>>`,
   `View == <<serverVars, logVars>>`), with `.cfg` definition redirects followed and a group
   assigned a `.cfg` value refused. A
-  full-retention tuple is a bijection on states, so the plain `KeyedCertificate` /
+  full-retention tuple is a bijection on states, so the plain
   `EquivSymCertificate` / `ChooseSymCertificate` orbit quotient covers it and the runtime keeps
   TLC's `VIEW`-of-the-least-orbit-state fingerprint. A tuple that omits variables passes the exact
   retained tuple to `symmetry_projection_certificate_with_spec`, whose shared erasure walkers reject
@@ -846,7 +824,7 @@ concrete source model via `Rules.lean`'s `compose` and `composeConstrained`:
 any sentinel or structure mismatch) and constructs one unified concrete source model whose
 intermediate system is the exact projected image of the source model:
 
-- **`ErasedKeyedCertificate.lean` / `ErasedEquivCertificate.lean`:** proves the erasure certificate
+- **`ErasedEquivCertificate.lean`:** proves the erasure certificate
   from every hidden representative and composes it with the orbit quotient on that exact
   intermediate model.
 - **`FieldSymCertificate.lean` + `OrbitQuotient.lean`:** embeds `FieldRule.Model` inside

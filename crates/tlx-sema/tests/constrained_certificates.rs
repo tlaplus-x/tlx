@@ -805,7 +805,7 @@ fn fixture_marker_strings_in_model_data() -> (String, String) {
 #[test]
 fn keyed_symmetry_certifies_constraints_actions_init_props_and_const_subst() {
     let cert = fixture_keyed_constrained();
-    assert_constrained_lean(&cert, "GeneratedSymmetry");
+    assert_constrained_lean(&cert, "GeneratedEquivSymmetry");
     assert!(cert.contains("def constSubstDeclared"));
     assert!(cert.contains("def constSubstExpanded"));
     assert!(cert.contains("\"Num(3)\""));
@@ -823,7 +823,7 @@ fn erasure_and_erased_keyed_certify_constrained_and_refuse_observed_subscript() 
     let (p, cfg, proj, composed) = fixture_erased_constrained();
     assert_eq!(proj.fields, vec!["tag"]);
     assert_constrained_lean(&proj.certificate, "GeneratedErasure");
-    assert_constrained_lean(&composed, "GeneratedErasedSymmetry");
+    assert_constrained_lean(&composed, "GeneratedErasedEquivSymmetry");
     assert!(composed.contains("theorem erasure_constrained_certificate :"));
 
     let (inv, ip, c, ac, ap_bad) = (
