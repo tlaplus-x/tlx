@@ -13,14 +13,8 @@ fn certificate(source: &str) -> Option<String> {
         let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
         Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
     });
-    ordered_projection(
-        &p,
-        &parse_cfg(include_str!("../../../proofs/ordered/LiveVersions.cfg")).unwrap(),
-        &roots[0],
-        &roots[1],
-        &roots[2..],
-    )?
-    .certificate
+    ordered_projection(&p, &parse_cfg(include_str!("../../../proofs/ordered/LiveVersions.cfg")).unwrap(), &roots[0], &roots[1], &roots[2..])
+        .map(|p| p.certificate.lean)
 }
 #[test]
 fn live_versions_have_connected_payload_reads_and_collection() {

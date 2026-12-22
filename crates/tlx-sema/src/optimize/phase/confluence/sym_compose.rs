@@ -362,22 +362,22 @@ fn lower_composed_model(
 
     for (a_idx, &orig_idx) in analysis.action_order.iter().enumerate() {
         let part = &partitions[orig_idx];
-        for &(lid, (gi, _)) in part.moved.iter().rev() {
-            ctx.push_sym_key_local(lid, gi);
-        }
-        let res = (|| -> Option<()> {
+        ctx.with_scope(|scope| {
+            for &(lid, (gi, _)) in part.moved.iter().rev() {
+                scope.bind_sym_key(lid, gi);
+            }
             let act_e = try_subst_locals(&norm_actions[orig_idx].expr, &part.fixed)?;
-            let f = ctx.lower_form(&act_e, true)?;
+            let f = scope.lower_form(&act_e, true)?;
             act_form_id[a_idx] = intern_str(&mut act_forms, &mut act_form_ids, f);
 
             if a_idx < tau_count {
                 let g_e = try_subst_locals(&analysis.tau_guard_exprs[a_idx], &part.fixed)?;
-                let gf = ctx.lower_form(&g_e, false)?;
+                let gf = scope.lower_form(&g_e, false)?;
                 tau_guard_id[a_idx] = intern_str(&mut tau_guard_forms, &mut tau_guard_ids, gf);
 
                 for (&cid, ce) in &analysis.tau_cond_exprs[a_idx] {
                     let c_e = try_subst_locals(ce, &part.fixed)?;
-                    let cf = ctx.lower_form(&c_e, false)?;
+                    let cf = scope.lower_form(&c_e, false)?;
                     let cf_id = intern_str(&mut tau_cond_forms, &mut tau_cond_ids, cf);
                     tau_cond_id[a_idx].insert(cid, cf_id);
                 }
@@ -385,7 +385,7 @@ fn lower_composed_model(
                     if analysis.actions[a_idx].writes_data[j] {
                         let rhs = analysis.tau_data_exprs[a_idx][j].as_ref()?;
                         let d_e = try_subst_locals(rhs, &part.fixed)?;
-                        let de = ctx.lower_expr(&d_e, false)?;
+                        let de = scope.lower_expr(&d_e, false)?;
                         *slot = intern_str(&mut tau_data_exprs, &mut tau_data_ids, de);
                     }
                 }
@@ -393,17 +393,13 @@ fn lower_composed_model(
                     if analysis.actions[a_idx].writes_nat[k] && analysis.tau_nat_ops[a_idx][k] == TauNatOp::Other {
                         let rhs = analysis.tau_nat_exprs[a_idx][k].as_ref()?;
                         let n_e = try_subst_locals(rhs, &part.fixed)?;
-                        let ne = ctx.lower_expr(&n_e, false)?;
+                        let ne = scope.lower_expr(&n_e, false)?;
                         *slot = intern_str(&mut tau_nat_exprs, &mut tau_nat_ids, ne);
                     }
                 }
             }
             Some(())
-        })();
-        for &(lid, _) in &part.moved {
-            ctx.pop_bound_local(lid);
-        }
-        res?;
+        })?;
 
         if !part.moved.is_empty() {
             let ks: Vec<SymKey> = part.moved.iter().map(|&(_, sk)| sk).collect();

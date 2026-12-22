@@ -97,36 +97,51 @@ struct SymBackend<'a, 'c> {
     ctx: &'c mut LowerCtx<'a>,
 }
 
-impl SymBackend<'_, '_> {
+impl<'a> SymBackend<'a, '_> {
+    fn with_scope<S, T>(
+        &mut self,
+        setup: impl FnOnce(&mut crate::optimize::phase::equiv_sym::lower::LowerScope<'_, 'a>) -> Option<S>,
+        body: impl FnOnce(&mut SymBackend<'a, '_>, S) -> Option<T>,
+    ) -> Option<T> {
+        let groups = self.groups;
+        let all_keys = self.all_keys;
+        let scalar_slot = self.scalar_slot;
+        let map_entries = self.map_entries;
+        let templates = self.templates;
+        self.ctx.with_scope(|scope| {
+            let state = setup(scope)?;
+            let mut scoped = SymBackend { groups, all_keys, scalar_slot, map_entries, templates, ctx: scope };
+            body(&mut scoped, state)
+        })
+    }
+
     fn lower_init_branch(&mut self, env: &mut LowerEnv<'_>, b: &Branch) -> Option<InitBranchData> {
-        let (bounds, pushed) = self.ctx.lower_witness_bounds(&b.bounds, false, None)?;
-        let res = (|| {
-            let mut guards = Vec::new();
-            lower_init_terms(env, self, b, &mut guards)?;
-            let mut seeds = Vec::with_capacity(self.templates.len());
-            for tmpl in self.templates {
-                let seed = match tmpl {
-                    TemplateSpec::Scalar { var } => {
-                        let rhs = binding(b, *var, false)?;
-                        lower_scalar_seed(env, self, &rhs)?
-                    }
-                    TemplateSpec::MapFixed { var, key } => {
-                        let rhs = binding(b, *var, false)?;
-                        self.lower_map_seed(env, Some(key), &rhs)?
-                    }
-                    TemplateSpec::MapSym { var } => {
-                        let rhs = binding(b, *var, false)?;
-                        self.lower_map_seed(env, None, &rhs)?
-                    }
-                };
-                seeds.push(seed);
-            }
-            Some(InitBranchData { bounds, guard: fold_form_conj(guards), seeds })
-        })();
-        for id in pushed.into_iter().rev() {
-            self.ctx.pop_bound_local(id);
-        }
-        res
+        self.with_scope(
+            |scope| scope.lower_witness_bounds(&b.bounds, false, None),
+            |this, bounds| {
+                let mut guards = Vec::new();
+                lower_init_terms(env, this, b, &mut guards)?;
+                let mut seeds = Vec::with_capacity(this.templates.len());
+                for tmpl in this.templates {
+                    let seed = match tmpl {
+                        TemplateSpec::Scalar { var } => {
+                            let rhs = binding(b, *var, false)?;
+                            lower_scalar_seed(env, this, &rhs)?
+                        }
+                        TemplateSpec::MapFixed { var, key } => {
+                            let rhs = binding(b, *var, false)?;
+                            this.lower_map_seed(env, Some(key), &rhs)?
+                        }
+                        TemplateSpec::MapSym { var } => {
+                            let rhs = binding(b, *var, false)?;
+                            this.lower_map_seed(env, None, &rhs)?
+                        }
+                    };
+                    seeds.push(seed);
+                }
+                Some(InitBranchData { bounds, guard: fold_form_conj(guards), seeds })
+            },
+        )
     }
 
     fn lower_map_seed(&mut self, env: &mut LowerEnv<'_>, fixed_key: Option<&Atom>, rhs: &Expr) -> Option<String> {
@@ -151,34 +166,32 @@ impl SymBackend<'_, '_> {
     }
 
     fn lower_step_branch(&mut self, env: &mut LowerEnv<'_>, b: &Branch) -> Option<StepBranchData> {
-        let (bounds, pushed) = self.ctx.lower_witness_bounds(&b.bounds, true, None)?;
-        let res = (|| {
-            let mut guards = Vec::new();
-            lower_step_terms(env, self, b, &mut guards, true)?;
-            let mut transfers = Vec::with_capacity(self.templates.len());
-            for tmpl in self.templates {
-                let tr = match tmpl {
-                    TemplateSpec::Scalar { var } => {
-                        let rhs = binding(b, *var, true)?;
-                        lower_scalar_transfer(env, self, *var, &rhs, true)?
-                    }
-                    TemplateSpec::MapFixed { var, key } => {
-                        let rhs = binding(b, *var, true)?;
-                        self.lower_map_transfer(env, *var, Some(key), &rhs)?
-                    }
-                    TemplateSpec::MapSym { var } => {
-                        let rhs = binding(b, *var, true)?;
-                        self.lower_map_transfer(env, *var, None, &rhs)?
-                    }
-                };
-                transfers.push(tr);
-            }
-            Some(StepBranchData { bounds, guard: fold_test::<Self>(guards, "conj", true), transfers })
-        })();
-        for id in pushed.into_iter().rev() {
-            self.ctx.pop_bound_local(id);
-        }
-        res
+        self.with_scope(
+            |scope| scope.lower_witness_bounds(&b.bounds, true, None),
+            |this, bounds| {
+                let mut guards = Vec::new();
+                lower_step_terms(env, this, b, &mut guards, true)?;
+                let mut transfers = Vec::with_capacity(this.templates.len());
+                for tmpl in this.templates {
+                    let tr = match tmpl {
+                        TemplateSpec::Scalar { var } => {
+                            let rhs = binding(b, *var, true)?;
+                            lower_scalar_transfer(env, this, *var, &rhs, true)?
+                        }
+                        TemplateSpec::MapFixed { var, key } => {
+                            let rhs = binding(b, *var, true)?;
+                            this.lower_map_transfer(env, *var, Some(key), &rhs)?
+                        }
+                        TemplateSpec::MapSym { var } => {
+                            let rhs = binding(b, *var, true)?;
+                            this.lower_map_transfer(env, *var, None, &rhs)?
+                        }
+                    };
+                    transfers.push(tr);
+                }
+                Some(StepBranchData { bounds, guard: fold_test::<Self>(guards, "conj", true), transfers })
+            },
+        )
     }
 
     fn lower_map_transfer(&mut self, env: &mut LowerEnv<'_>, var: VarId, fixed_key: Option<&Atom>, rhs: &Expr) -> Option<String> {
@@ -294,18 +307,24 @@ impl SymBackend<'_, '_> {
         let is_all = matches!(kind, QuantKind::Forall);
         let mut parts = Vec::new();
         for &gi in sym_groups {
-            self.ctx.push_bound_local(*id, Some(set_expr));
-            let inner = self.expand_quant_sym(env, kind, tail, body, allow_prime);
-            self.ctx.pop_bound_local(*id);
-            let inner = inner?;
+            let inner = self.with_scope(
+                |scope| {
+                    scope.bind_local(*id, Some(set_expr));
+                    Some(())
+                },
+                |this, ()| this.expand_quant_sym(env, kind, tail, body, allow_prime),
+            )?;
             let ctor = if is_all { "allGroup" } else { "someGroup" };
             parts.push(format!("(SymTest.{ctor} ⟨{gi}, by decide⟩ {inner})"));
         }
         if !fixed_ids.is_empty() {
-            self.ctx.push_bound_local(*id, Some(set_expr));
-            let inner = self.expand_quant_sym(env, kind, tail, body, allow_prime);
-            self.ctx.pop_bound_local(*id);
-            let inner = inner?;
+            let inner = self.with_scope(
+                |scope| {
+                    scope.bind_local(*id, Some(set_expr));
+                    Some(())
+                },
+                |this, ()| this.expand_quant_sym(env, kind, tail, body, allow_prime),
+            )?;
             let ids_str = fixed_ids.iter().map(usize::to_string).collect::<Vec<_>>().join(", ");
             let ctor = if is_all { "allFixed" } else { "someFixed" };
             parts.push(format!("(SymTest.{ctor} [{ids_str}] {inner})"));
@@ -411,10 +430,13 @@ impl ThresholdBackend for SymBackend<'_, '_> {
                     parts.push(self.lower_nat_set(env, var, CmpTarget::Scalar(slot), range)?);
                 }
                 SlotEntrySpec::SymGroup { group, .. } => {
-                    self.ctx.push_temp_local();
-                    let inner = self.lower_nat_set(env, var, CmpTarget::Map("(Expr.localVar 0)"), range);
-                    self.ctx.pop_temp_local();
-                    let inner = inner?;
+                    let inner = self.with_scope(
+                        |scope| {
+                            scope.push_temp();
+                            Some(())
+                        },
+                        |this, ()| this.lower_nat_set(env, var, CmpTarget::Map("(Expr.localVar 0)"), range),
+                    )?;
                     parts.push(format!("(SymTest.allGroup ⟨{group}, by decide⟩ {inner})"));
                 }
             }

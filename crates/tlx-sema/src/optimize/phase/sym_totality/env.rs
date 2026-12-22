@@ -223,25 +223,6 @@ impl CheckEnv {
         out
     }
 
-    pub(crate) fn unbind_local(&mut self, id: LocalId) {
-        self.locals.remove(&id);
-        self.local_dom.remove(&id);
-        self.seq_bounds.remove(&id);
-        for origins in self.local_dom.values_mut() {
-            origins.retain(|o| !o.mentions_local(id));
-        }
-        for bounds in self.seq_bounds.values_mut() {
-            bounds.retain(|b| !mentions_local(&b.seq, id));
-        }
-        self.proven_in_dom.retain(|(k, f, _)| !mentions_local(k, id) && !mentions_local(f, id));
-        self.fn_app_overrides.retain(|(_, _, ks), _| !ks.contains(&PlaceKey::Local(id)));
-        self.expr_overrides.retain(|(e, _, _)| !mentions_local(e, id));
-        self.nonempty_sets.retain(|(e, _)| !mentions_local(e, id));
-        self.proven_members.retain(|(e, s, _)| !mentions_local(e, id) && !mentions_local(s, id));
-        self.positive_facts.retain(|(e, _)| !mentions_local(e, id));
-        self.cond_prime_shapes.retain(|(c, _, _, _)| !mentions_local(c, id));
-    }
-
     pub(super) fn bind_var_override(&mut self, v: VarId, primed: bool, shape: Shape) {
         self.var_overrides.insert((v, primed), shape);
     }

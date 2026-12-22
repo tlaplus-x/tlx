@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::{builtins::Builtin as B, hir::*, visit, Program};
 
 use super::super::domain::{Atom, Domain, Domains};
-use super::super::{binding, mentions_local, Branch, FieldProjection};
+use super::super::{binding, mentions_local, Branch};
 use super::{is_singleton_domain, unwrap_init_map_body, Analysis, Control, Slot};
 
 fn is_closed_const_expr(domains: &Domains, e: &Expr, depth: usize) -> bool {
@@ -210,7 +210,7 @@ impl Analysis<'_> {
         program: &Program,
         initial: &[Branch],
         avoid_keys: Option<&BTreeSet<Arc<str>>>,
-    ) -> Option<FieldProjection> {
+    ) -> Option<(Expr, Vec<String>)> {
         match &self.control {
             Control::RecordField { var, field: ctrl_field } => self.view_record_field(program, *var, ctrl_field, initial, avoid_keys),
             Control::Var { var: ctrl } => self.view_companion_vars(program, *ctrl, initial, avoid_keys),
@@ -224,7 +224,7 @@ impl Analysis<'_> {
         ctrl_field: &Arc<str>,
         initial: &[Branch],
         avoid_keys: Option<&BTreeSet<Arc<str>>>,
-    ) -> Option<FieldProjection> {
+    ) -> Option<(Expr, Vec<String>)> {
         let span = program.vars[var.idx()].span;
         let var_expr = Expr::new(ExprKind::Var(var), span);
         let local = LocalId(program.locals.len() as u32);
@@ -267,14 +267,7 @@ impl Analysis<'_> {
             .enumerate()
             .map(|(i, v)| if i == var.idx() { projected.clone() } else { Expr::new(ExprKind::Var(VarId(i as u32)), v.span) })
             .collect();
-        Some(FieldProjection {
-            ordered: None,
-            view: Expr::new(ExprKind::Tuple(values), span),
-            fields,
-            certificate: None,
-            cert_kind: None,
-            mathematical_counter_arithmetic: false,
-        })
+        Some((Expr::new(ExprKind::Tuple(values), span), fields))
     }
 
     fn view_companion_vars(
@@ -283,7 +276,7 @@ impl Analysis<'_> {
         ctrl: VarId,
         initial: &[Branch],
         avoid_keys: Option<&BTreeSet<Arc<str>>>,
-    ) -> Option<FieldProjection> {
+    ) -> Option<(Expr, Vec<String>)> {
         let mut next_local = program.locals.len() as u32;
         let ctrl_span = program.vars[ctrl.idx()].span;
         let ctrl_var_expr = Expr::new(ExprKind::Var(ctrl), ctrl_span);
@@ -329,13 +322,6 @@ impl Analysis<'_> {
                 projected_vars.get(&vid).cloned().unwrap_or_else(|| Expr::new(ExprKind::Var(vid), v.span))
             })
             .collect();
-        Some(FieldProjection {
-            ordered: None,
-            view: Expr::new(ExprKind::Tuple(values), ctrl_span),
-            fields,
-            certificate: None,
-            cert_kind: None,
-            mathematical_counter_arithmetic: false,
-        })
+        Some((Expr::new(ExprKind::Tuple(values), ctrl_span), fields))
     }
 }

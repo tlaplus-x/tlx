@@ -164,25 +164,14 @@ pub fn symmetry_certificate_with_typed_groups(
     spec: CheckSpec<'_>,
     groups: &[SymGroup],
 ) -> Option<String> {
-    symmetry_certificate_with_typed_groups_and_layout(program, cfg, init, next, spec, groups).map(|c| c.certificate)
+    symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, groups, None).map(|c| c.certificate)
 }
 
 /// Like [`symmetry_certificate_with_typed_groups`], also returning the certified
-/// per-variable [`ScalarsetLayout`] whenever any `SymGroupKind::Int` group is present.
-pub fn symmetry_certificate_with_typed_groups_and_layout(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-    groups: &[SymGroup],
-) -> Option<CertifiedSymmetry> {
-    symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, groups, None)
-}
-
-/// Like [`symmetry_certificate_with_typed_groups_and_layout`], using `oracle`
-/// when provided to evaluate closed constant subexpressions via `tlx-eval`.
-pub fn symmetry_certificate_with_typed_groups_and_layout_with_oracle(
+/// per-variable [`ScalarsetLayout`] whenever any `SymGroupKind::Int` group is
+/// present and using `oracle` when provided to evaluate closed constant
+/// subexpressions via `tlx-eval`.
+pub(in crate::optimize::phase) fn symmetry_certificate_with_typed_groups_and_layout_with_oracle(
     program: &Program,
     cfg: &Config,
     init: &Expr,
@@ -305,24 +294,13 @@ pub fn subgroup_symmetry_certificate_with_spec(
     spec: CheckSpec<'_>,
     subgroup: &SymSubgroup,
 ) -> Option<String> {
-    subgroup_symmetry_certificate_with_spec_and_layout(program, cfg, init, next, spec, subgroup).map(|c| c.certificate)
+    subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(program, cfg, init, next, spec, subgroup, None).map(|c| c.certificate)
 }
 
 /// Like [`subgroup_symmetry_certificate_with_spec`], also returning the certified
-/// per-variable [`ScalarsetLayout`] whenever any `SymGroupKind::Int` group is present.
-pub fn subgroup_symmetry_certificate_with_spec_and_layout(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-    subgroup: &SymSubgroup,
-) -> Option<CertifiedSymmetry> {
-    subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(program, cfg, init, next, spec, subgroup, None)
-}
-
-/// Like [`subgroup_symmetry_certificate_with_spec_and_layout`], using `oracle`
-/// when provided to evaluate closed constant subexpressions via `tlx-eval`.
+/// per-variable [`ScalarsetLayout`] whenever any `SymGroupKind::Int` group is
+/// present and using `oracle` when provided to evaluate closed constant
+/// subexpressions via `tlx-eval`.
 pub fn subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
     program: &Program,
     cfg: &Config,
@@ -958,13 +936,14 @@ Inv == cur \in Node
         let full_tla = include_str!("../../../../../../proofs/symmetry/IntScalarset.tla");
         let full_cfg = include_str!("../../../../../../proofs/symmetry/IntScalarset.cfg");
         let (p, cfg, init, next, invs) = load_and_resolve("IntScalarset", full_tla, full_cfg);
-        let certified = symmetry_certificate_with_typed_groups_and_layout(
+        let certified = symmetry_certificate_with_typed_groups_and_layout_with_oracle(
             &p,
             &cfg,
             &init,
             &next,
             CheckSpec::invariants_only(&invs),
             &[SymGroup::int(vec![1, 2, 3])],
+            None,
         )
         .expect("full Int scalarset should certify");
         assert!(certified.certificate.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
@@ -1028,7 +1007,15 @@ Inv == cur \in Node
         ];
         for (name, tla) in bad_specs {
             let (p, cfg, init, next, invs) = load_and_resolve(name, tla, base_cfg);
-            let res = symmetry_certificate_with_typed_groups_and_layout(&p, &cfg, &init, &next, CheckSpec::invariants_only(&invs), &groups);
+            let res = symmetry_certificate_with_typed_groups_and_layout_with_oracle(
+                &p,
+                &cfg,
+                &init,
+                &next,
+                CheckSpec::invariants_only(&invs),
+                &groups,
+                None,
+            );
             assert!(res.is_none(), "{name} must fail closed in sym_totality/equiv_sym");
         }
 
@@ -1048,8 +1035,15 @@ Inv == cur \in Node
             ),
         ] {
             let (p, cfg, init, next, invs) = load_and_resolve(name, tla, two_cfg);
-            let res =
-                symmetry_certificate_with_typed_groups_and_layout(&p, &cfg, &init, &next, CheckSpec::invariants_only(&invs), &two_groups);
+            let res = symmetry_certificate_with_typed_groups_and_layout_with_oracle(
+                &p,
+                &cfg,
+                &init,
+                &next,
+                CheckSpec::invariants_only(&invs),
+                &two_groups,
+                None,
+            );
             assert!(res.is_none(), "{name} must fail closed when mixing two Int sorts");
         }
     }

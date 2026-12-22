@@ -42,24 +42,20 @@ pub use cert::{
 };
 pub use choose_sym::{choose_symmetry_certificate, choose_symmetry_certificate_with_spec, choose_symmetry_certificate_with_typed_groups};
 pub use confluence::{
-    confluence_reduction, confluence_reduction_avoiding, confluence_subgroup_symmetry_certificate, confluence_symmetry_certificate,
-    ConfluenceActionInput, ConfluencePlan,
+    confluence_reduction_avoiding, confluence_subgroup_symmetry_certificate, confluence_symmetry_certificate, ConfluenceActionInput,
 };
 pub use equiv_sym::{
     is_closed_expr, partial_symmetry_certificate_with_spec as partial_equiv_symmetry_certificate_with_spec,
     partial_symmetry_certificate_with_typed_groups_and_layout_with_oracle as partial_equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
-    subgroup_symmetry_certificate_with_spec, subgroup_symmetry_certificate_with_spec_and_layout,
-    subgroup_symmetry_certificate_with_spec_and_layout_with_oracle, symmetry_certificate as equiv_symmetry_certificate,
-    symmetry_certificate_with_spec as equiv_symmetry_certificate_with_spec,
-    symmetry_certificate_with_typed_groups as equiv_symmetry_certificate_with_typed_groups,
-    symmetry_certificate_with_typed_groups_and_layout as equiv_symmetry_certificate_with_typed_groups_and_layout,
-    symmetry_certificate_with_typed_groups_and_layout_with_oracle as equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
-    ConstOracle, IntLeafCollector, PosStep, RawConst, MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_SET_CARD,
+    subgroup_symmetry_certificate_with_spec, subgroup_symmetry_certificate_with_spec_and_layout_with_oracle,
+    symmetry_certificate as equiv_symmetry_certificate, symmetry_certificate_with_spec as equiv_symmetry_certificate_with_spec,
+    symmetry_certificate_with_typed_groups as equiv_symmetry_certificate_with_typed_groups, ConstOracle, IntLeafCollector, PosStep,
+    RawConst, MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_SET_CARD,
 };
-pub use erasure::{unobserved_projection, unobserved_projection_with_spec, unobserved_projection_with_spec_avoiding};
+pub use erasure::{unobserved_projection_with_spec, unobserved_projection_with_spec_avoiding};
 pub use fresh_alloc_sym::{fresh_alloc_subgroup_symmetry_certificate_with_spec, fresh_alloc_symmetry_certificate_with_spec};
-pub use hir_util::{classify_extrema_ite, unwrap_tlc_eval, ExtremaKind};
-pub use history::{history_projection, history_projection_with_spec};
+pub use hir_util::unwrap_tlc_eval;
+pub use history::history_projection_with_spec;
 pub use ordered::{ordered_projection, ordered_projection_with_spec, OrderedHistory, OrderedPlan, OrderedShape};
 pub use sequence::{sequence_length_projection, sequence_length_projection_with_spec};
 pub use spec::{
@@ -67,18 +63,15 @@ pub use spec::{
     TemporalFairness, TemporalSpec, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
 };
 pub use sym_groups::bounded_perm_group_order;
-pub use sym_norm::{
-    classify_ac_op_body, infer_var_domains, match_rec_fold_let, proves_var_membership, AcOpKind, RecFoldStep, SymNormalizer,
-};
+pub use sym_norm::{classify_ac_op_body, infer_var_domains, match_rec_fold_let, proves_var_membership, SymNormalizer};
 pub use sym_totality::{cfg_constants_supported, cfg_constants_supported_with_value_defs};
 pub use temporal_sym::{
-    temporal_subgroup_symmetry_certificate_with_spec, temporal_subgroup_symmetry_certificate_with_spec_and_layout,
-    temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle, temporal_symmetry_certificate_with_spec,
-    temporal_symmetry_certificate_with_typed_groups, temporal_symmetry_certificate_with_typed_groups_and_layout,
+    temporal_subgroup_symmetry_certificate_with_spec_and_layout, temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle,
+    temporal_symmetry_certificate_with_spec, temporal_symmetry_certificate_with_typed_groups_and_layout,
     temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
 };
 
-pub use threshold::{threshold_counter_projection, threshold_counter_projection_with_spec};
+pub use threshold::threshold_counter_projection_with_spec;
 
 // Supporting items the `phase` submodules import from `super`.
 pub(in crate::optimize::phase) use branch::{
@@ -158,31 +151,25 @@ pub fn phase_projection_with_spec_avoiding(
     let norm_spec = norm.as_spec();
     let domains = Domains::infer(program, cfg, &initial, &steps)?;
     let avoid = (!avoid_keys.is_empty()).then_some(avoid_keys);
-    let mut best: Option<(FieldProjection, Option<OpenCert>)> = None;
+    let mut best: Option<(Expr, Vec<String>, OpenCert)> = None;
     for (control, phases, keys) in liveness::control_candidates(&domains, init.span) {
-        if let Some((projection, cert)) =
+        if let Some((view, fields, cert)) =
             liveness::derive(program, &domains, control, phases, keys, (&initial, &step_pos), norm_spec, avoid)
         {
             // A Boolean flag can be a valid but unhelpful control field.
-            // Prefer certified candidates, then more forgotten fields;
-            // the proof is independent of this selection heuristic.
-            if best
-                .as_ref()
-                .is_none_or(|(old, old_cert)| (cert.is_some(), projection.fields.len()) > (old_cert.is_some(), old.fields.len()))
-            {
-                best = Some((projection, cert));
+            // Prefer more forgotten fields; the proof is independent of this
+            // selection heuristic.
+            if best.as_ref().is_none_or(|(_, old_fields, _)| fields.len() > old_fields.len()) {
+                best = Some((view, fields, cert));
             }
         }
     }
-    let (mut p, cert) = best?;
+    let (view, fields, cert) = best?;
     if spec.is_constrained() && !sym_totality::check_projection_observations_total(program, cfg, init, next, spec) {
         return None;
     }
-    if let Some(c) = cert {
-        p.certificate = Some(expand.attach_const_subst(c)?);
-        p.cert_kind = Some(ProofCertKind::PhaseField);
-    }
-    Some(p)
+    let certificate = ProofCertificate::new(ProofCertKind::PhaseField, expand.attach_const_subst(cert)?);
+    Some(FieldProjection { ordered: None, view, fields, certificate, mathematical_counter_arithmetic: false })
 }
 
 /// Certify a declared tuple `VIEW`, described by the exact retained variable

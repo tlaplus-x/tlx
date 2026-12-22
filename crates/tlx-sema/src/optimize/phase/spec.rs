@@ -456,10 +456,8 @@ pub(in crate::optimize::phase) fn parse_retained_view(program: &Program, view: &
 pub struct FieldProjection {
     pub view: Expr,
     pub fields: Vec<String>,
-    /// Generated certificate for the supported rule IR, never implicitly verified.
-    pub certificate: Option<String>,
-    /// Exhaustive typed family of [`Self::certificate`], present whenever `certificate` is `Some`.
-    pub cert_kind: Option<ProofCertKind>,
+    /// Connected Lean certificate for the supported rule IR, never implicitly verified.
+    pub certificate: ProofCertificate,
     /// When present, replaces the identity VIEW with a structural runtime key.
     pub ordered: Option<OrderedPlan>,
     /// True when a threshold-counter projection relies on mathematical

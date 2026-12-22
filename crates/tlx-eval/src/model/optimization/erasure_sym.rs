@@ -71,9 +71,7 @@ impl InterpModel {
         let avoid_str_keys = self.moved_str_keys(sym_keys);
         let projection =
             tlx_sema::optimize::unobserved_projection_with_spec_avoiding(&self.ip.prog, cfg, &self.init, &next, spec, &avoid_str_keys)?;
-        let certificate = projection.certificate?;
-        let cert_kind = projection.cert_kind?;
-        self.projection_certificate = Some((cert_kind, certificate.into()));
+        self.projection_certificate = Some((projection.certificate.kind, projection.certificate.lean.into()));
         self.mathematical_counter_arithmetic = false;
         self.ordered_projection = None;
         self.view = Some(projection.view);

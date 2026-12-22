@@ -144,11 +144,11 @@ fn find_matching_analysis<'a>(
     let try_candidate =
         |control: Control, phases: &'a BTreeSet<Atom>, keys: Option<&'a BTreeSet<Atom>>| -> Option<(Analysis<'a>, BTreeMap<Slot, Expr>)> {
             let a = derive_analysis(domains, control, phases, keys, branches, spec)?;
-            let proj = a.view(program, initial, Some(all_keys))?;
-            if expr_alpha_eq(&proj.view, installed_view) {
+            let (view, _) = a.view(program, initial, Some(all_keys))?;
+            if expr_alpha_eq(&view, installed_view) {
                 return Some((a, BTreeMap::new()));
             }
-            let sentinels = match_view_with_custom_sentinels(program, &a, &proj.view, installed_view)?;
+            let sentinels = match_view_with_custom_sentinels(program, &a, &view, installed_view)?;
             Some((a, sentinels))
         };
     for (control, phases, keys) in control_candidates(domains, span) {

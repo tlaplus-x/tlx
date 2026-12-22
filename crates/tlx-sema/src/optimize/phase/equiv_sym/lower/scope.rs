@@ -76,6 +76,15 @@ impl<'a> LowerScope<'_, 'a> {
         self.ctx.push_sym_key_local_inner(id, group_idx);
     }
 
+    pub(in crate::optimize::phase) fn bind_local_with_shape(&mut self, id: LocalId, shape: Shape) {
+        let ak = match &shape {
+            Shape::Bool | Shape::Int(_) => AtomKind::Atom,
+            Shape::Str { groups: 0, .. } | Shape::Model { groups: 0, .. } => AtomKind::Atom,
+            _ => AtomKind::Unknown,
+        };
+        self.bind_local_raw(id, ak, shape, None);
+    }
+
     pub(super) fn bind_local_raw(&mut self, id: LocalId, ak: AtomKind, shape: Shape, dom_origin: Option<(Expr, bool)>) {
         self.ctx.locals.push(Slot::Local(id, ak));
         self.ctx.check_env.bind_local(id, shape, dom_origin);
@@ -96,7 +105,7 @@ impl<'a> LowerScope<'_, 'a> {
         self.ctx.check_env.replace_at_shape(at_shape);
     }
 
-    pub(super) fn push_temp(&mut self) -> usize {
+    pub(in crate::optimize::phase) fn push_temp(&mut self) -> usize {
         self.ctx.locals.push(Slot::Temp);
         self.ctx.locals.len() - 1
     }
@@ -292,10 +301,9 @@ impl<'a> LowerCtx<'a> {
         bounds: &[Bound],
         allow_prime: bool,
         skip_local: Option<LocalId>,
-    ) -> Option<(Vec<String>, Vec<LocalId>)> {
+    ) -> Option<Vec<String>> {
         self.with_rollback_on_none(|scope| {
             let mut doms = Vec::new();
-            let mut pushed = Vec::new();
             for b in bounds {
                 let BoundVars::Many(ids) = &b.vars else {
                     return None;
@@ -307,10 +315,9 @@ impl<'a> LowerCtx<'a> {
                     let dom = scope.lower_set_pred_rec(&b.set, allow_prime, false)?;
                     doms.push(dom);
                     scope.bind_local(id, Some(&b.set));
-                    pushed.push(id);
                 }
             }
-            Some((doms, pushed))
+            Some(doms)
         })
     }
 
@@ -343,49 +350,5 @@ impl<'a> LowerCtx<'a> {
         self.used_groups |= mask;
         self.locals.push(Slot::Local(id, AtomKind::Unknown));
         self.check_env.bind_local(id, shape, None);
-    }
-
-    // Legacy imperative frame helpers retained exclusively for untouched sibling
-    // phase modules (`choose_sym::keyed_fd`, `confluence::sym_compose`,
-    // `liveness::sym`, `threshold::sym`). Prefer `with_scope` / `LowerScope`
-    // in all new or refactored callers.
-
-    pub(in crate::optimize::phase) fn check_env_snapshot(&self) -> CheckEnv {
-        self.check_env.clone()
-    }
-
-    pub(in crate::optimize::phase) fn restore_check_env(&mut self, env: CheckEnv) {
-        self.check_env = env;
-    }
-
-    pub(in crate::optimize::phase) fn push_local_with_shape(&mut self, id: LocalId, shape: Shape) {
-        let ak = match &shape {
-            Shape::Bool | Shape::Int(_) => AtomKind::Atom,
-            Shape::Str { groups: 0, .. } | Shape::Model { groups: 0, .. } => AtomKind::Atom,
-            _ => AtomKind::Unknown,
-        };
-        self.locals.push(Slot::Local(id, ak));
-        self.check_env.bind_local(id, shape, None);
-    }
-
-    pub(in crate::optimize::phase) fn push_bound_local(&mut self, id: LocalId, set_expr: Option<&Expr>) {
-        self.push_bound_local_inner(id, set_expr);
-    }
-
-    pub(in crate::optimize::phase) fn push_sym_key_local(&mut self, id: LocalId, group_idx: usize) {
-        self.push_sym_key_local_inner(id, group_idx);
-    }
-
-    pub(in crate::optimize::phase) fn push_temp_local(&mut self) {
-        self.locals.push(Slot::Temp);
-    }
-
-    pub(in crate::optimize::phase) fn pop_temp_local(&mut self) {
-        self.locals.pop();
-    }
-
-    pub(in crate::optimize::phase) fn pop_bound_local(&mut self, id: LocalId) {
-        self.locals.pop();
-        self.check_env.unbind_local(id);
     }
 }

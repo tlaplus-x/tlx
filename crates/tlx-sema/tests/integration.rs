@@ -18,7 +18,6 @@ mod nested_allocation;
 mod optimization;
 mod partial_equiv_symmetry;
 mod phase_projection;
-mod projection;
 mod rec_symmetry;
 mod resolve;
 mod sany;
@@ -48,7 +47,6 @@ fn all_test_files_registered() {
         "optimization",
         "partial_equiv_symmetry",
         "phase_projection",
-        "projection",
         "rec_symmetry",
         "resolve",
         "sany",

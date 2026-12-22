@@ -12,7 +12,7 @@ Inv == /\ stored.slots[1].tag <= frontier /\ versions[frontier] \in BOOLEAN
 ====
 "#;
 
-fn plan(source: &str) -> Option<FieldProjection> {
+fn plan(source: &str) -> Option<Candidate> {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     let dir = tlx_testkit::TempDir::with_spec("ordered-analysis", source, cfg);
     let program = Program::load(&dir.join("Allocation.tla"), &[]).unwrap();
@@ -41,7 +41,7 @@ fn follows_structures_without_schema_names() {
             .replace("slots", "items")
             .replace("tag", "generation"),
     ] {
-        let p = plan(&source).unwrap().ordered.unwrap();
+        let p = plan(&source).unwrap().plan;
         assert_eq!(p.history.unwrap().variable, 2);
         assert_eq!(p.variables[0].family, Some(0));
         assert!(p.variables[1].fields.values().next().unwrap().value.as_ref().unwrap().fields.values().next().unwrap().family.is_some());
@@ -74,14 +74,14 @@ fn refuses_non_equivariant_reads_and_transfers() {
 #[test]
 fn rank_without_history_still_generalizes() {
     let source = SPEC.replace("versions @@ [t \\in {frontier + 1} |-> TRUE]", "[t \\in {frontier + 1} |-> TRUE]");
-    let p = plan(&source).unwrap().ordered.unwrap();
+    let p = plan(&source).unwrap().plan;
     assert!(p.history.is_none());
 }
 
 #[test]
 fn mutable_maps_are_ranked_but_not_garbage_collected() {
     let source = SPEC.replace("versions @@ [t \\in {frontier + 1} |-> TRUE]", "[versions EXCEPT ![frontier] = TRUE]");
-    assert!(plan(&source).unwrap().ordered.unwrap().history.is_none());
+    assert!(plan(&source).unwrap().plan.history.is_none());
 }
 
 #[test]
@@ -96,7 +96,7 @@ Next == /\ serial' = serial + Cardinality({"a", "b"})
 Inv == (\A t \in tickets : t <= serial) /\ other > 0
 ====
 "#;
-    let p = plan(source).unwrap().ordered.unwrap();
+    let p = plan(source).unwrap().plan;
     assert_eq!(p.anchors.len(), 2);
     assert!(plan(&source.replace("other > 0", "other > serial")).is_none());
     assert!(plan(&source.replace("other > 0", "other - 100 = serial")).is_none());
@@ -151,7 +151,7 @@ fn intermediate_consumers_keep_anchors_and_generate_a_certificate() {
     for expression in ["Cardinality({frontier, 1})", "Cardinality({frontier} \\cup {1})"] {
         let source = SCALAR.replace("Cardinality({frontier, 1})", expression);
         let p = plan(&source).unwrap();
-        assert_eq!(p.ordered.unwrap().anchors, [vec![1]]);
+        assert_eq!(p.plan.anchors, [vec![1]]);
         if expression == "Cardinality({frontier, 1})" {
             let proof = p.certificate.unwrap();
             assert!(proof.contains("Test.pairCardinalityEq 2"));
@@ -184,7 +184,7 @@ fn uncertified_candidates_are_not_accepted_as_reductions() {
         let result = ordered_projection(&program, &tlx_front::cfg::parse_cfg(cfg).unwrap(), &expr("Init"), &expr("Next"), &[expr("Inv")]);
         assert_eq!(result.is_some(), namespace.is_some());
         if let Some(namespace) = namespace {
-            assert!(result.unwrap().certificate.unwrap().contains(namespace));
+            assert!(result.unwrap().certificate.contains(namespace));
         }
     }
 }
@@ -199,7 +199,7 @@ fn certificates_follow_renamed_seeds_branches_and_observations() {
         .replace("Next ==", "Step ==")
         .replace("Inv ==", "Next == Step \\/ UNCHANGED <<ticket, bit>>\nInv ==");
     let p = plan(&source).unwrap();
-    assert_eq!(p.ordered.unwrap().anchors, [vec![7]]);
+    assert_eq!(p.plan.anchors, [vec![7]]);
     let proof = p.certificate.unwrap();
     assert!(proof.contains("seed := 7"));
     assert!(proof.contains("| 0 => 3"));

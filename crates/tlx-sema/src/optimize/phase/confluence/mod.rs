@@ -61,23 +61,11 @@ pub struct ConfluencePlan {
 /// Derive a certified tau-confluence prioritization plan for a model whose
 /// top-level `Next` disjuncts are explicitly provided (matching the exact
 /// ground actions executed by `InterpModel` / `EncModel`), optionally
-/// delegating closed constant evaluation to `oracle` (e.g., `InterpConstOracle`).
-pub fn confluence_reduction(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    actions: &[ConfluenceActionInput],
-    spec: CheckSpec<'_>,
-    oracle: Option<&dyn ConstOracle>,
-) -> Option<ConfluencePlan> {
-    confluence_reduction_avoiding(program, cfg, init, next, actions, spec, oracle, &BTreeSet::new())
-}
-
-/// Like [`confluence_reduction`], avoiding `avoid_phase_keys` in phase-slot
-/// value domains so variables ranging over symmetric key sets (such as `Colors`)
-/// become `Data` slots compatible with composed `GeneratedConfluenceSymmetry`.
-#[allow(clippy::too_many_arguments)] // mirrors confluence_reduction plus symmetry-key filter
+/// delegating closed constant evaluation to `oracle` (e.g., `InterpConstOracle`),
+/// and avoiding `avoid_phase_keys` in phase-slot value domains so variables
+/// ranging over symmetric key sets (such as `Colors`) become `Data` slots
+/// compatible with composed `GeneratedConfluenceSymmetry`.
+#[allow(clippy::too_many_arguments)] // passes explicit action list, oracle, and symmetry-key filter
 pub fn confluence_reduction_avoiding(
     program: &Program,
     cfg: &Config,

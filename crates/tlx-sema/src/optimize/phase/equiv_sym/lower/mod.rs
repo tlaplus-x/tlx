@@ -13,6 +13,8 @@ mod sets;
 #[cfg(test)]
 mod tests;
 
+pub(in crate::optimize::phase) use scope::LowerScope;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

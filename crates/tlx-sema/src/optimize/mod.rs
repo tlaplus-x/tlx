@@ -7,37 +7,31 @@
 mod analysis;
 mod lean;
 mod phase;
-mod projection;
 
 pub use lean::projection_lean;
 pub use phase::{
     age_projection, age_projection_with_spec, bounded_perm_group_order, cfg_constants_supported, cfg_constants_supported_with_value_defs,
     choose_symmetry_certificate, choose_symmetry_certificate_with_spec, choose_symmetry_certificate_with_typed_groups, classify_ac_op_body,
-    classify_extrema_ite, confluence_reduction, confluence_reduction_avoiding, confluence_subgroup_symmetry_certificate,
-    confluence_symmetry_certificate, equiv_symmetry_certificate, equiv_symmetry_certificate_with_spec,
-    equiv_symmetry_certificate_with_typed_groups, equiv_symmetry_certificate_with_typed_groups_and_layout,
-    equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle, fresh_alloc_subgroup_symmetry_certificate_with_spec,
-    fresh_alloc_symmetry_certificate_with_spec, history_projection, history_projection_with_spec, infer_var_domains, is_closed_expr,
-    match_rec_fold_let, ordered_projection, ordered_projection_with_spec, partial_equiv_symmetry_certificate_with_spec,
-    partial_equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle, phase_projection, phase_projection_with_spec,
-    phase_projection_with_spec_avoiding, proves_var_membership, sequence_length_projection, sequence_length_projection_with_spec,
-    subgroup_symmetry_certificate_with_spec, subgroup_symmetry_certificate_with_spec_and_layout,
+    confluence_reduction_avoiding, confluence_subgroup_symmetry_certificate, confluence_symmetry_certificate, equiv_symmetry_certificate,
+    equiv_symmetry_certificate_with_spec, equiv_symmetry_certificate_with_typed_groups,
+    fresh_alloc_subgroup_symmetry_certificate_with_spec, fresh_alloc_symmetry_certificate_with_spec, history_projection_with_spec,
+    infer_var_domains, is_closed_expr, match_rec_fold_let, ordered_projection, ordered_projection_with_spec,
+    partial_equiv_symmetry_certificate_with_spec, partial_equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
+    phase_projection, phase_projection_with_spec, phase_projection_with_spec_avoiding, proves_var_membership, sequence_length_projection,
+    sequence_length_projection_with_spec, subgroup_symmetry_certificate_with_spec,
     subgroup_symmetry_certificate_with_spec_and_layout_with_oracle, symmetry_certificate, symmetry_certificate_with_spec,
     symmetry_certificate_with_typed_groups, symmetry_certificate_with_typed_groups_and_layout,
     symmetry_certificate_with_typed_groups_and_layout_with_oracle, symmetry_projection_certificate,
     symmetry_projection_certificate_with_spec, symmetry_projection_certificate_with_typed_groups, symmetry_view_certificate_with_spec,
-    symmetry_view_certificate_with_typed_groups, temporal_subgroup_symmetry_certificate_with_spec,
-    temporal_subgroup_symmetry_certificate_with_spec_and_layout, temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle,
-    temporal_symmetry_certificate_with_spec, temporal_symmetry_certificate_with_typed_groups,
+    symmetry_view_certificate_with_typed_groups, temporal_subgroup_symmetry_certificate_with_spec_and_layout,
+    temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle, temporal_symmetry_certificate_with_spec,
     temporal_symmetry_certificate_with_typed_groups_and_layout, temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
-    threshold_counter_projection, threshold_counter_projection_with_spec, unobserved_projection, unobserved_projection_with_spec,
-    unobserved_projection_with_spec_avoiding, unwrap_tlc_eval, AcOpKind, CertifiedSymmetry, CheckSpec, ConfluenceActionInput,
-    ConfluencePlan, ConstOracle, ExtremaKind, FieldProjection, IntLeafCollector, OrderedHistory, OrderedPlan, OrderedShape, PosStep,
-    ProofCertKind, ProofCertificate, RawConst, RecFoldStep, ScalarsetLayout, SymGroup, SymGroupKind, SymNormalizer, SymSubgroup,
+    threshold_counter_projection_with_spec, unobserved_projection_with_spec, unobserved_projection_with_spec_avoiding, unwrap_tlc_eval,
+    CertifiedSymmetry, CheckSpec, ConfluenceActionInput, ConstOracle, FieldProjection, IntLeafCollector, OrderedHistory, OrderedPlan,
+    OrderedShape, PosStep, ProofCertKind, ProofCertificate, RawConst, ScalarsetLayout, SymGroup, SymGroupKind, SymNormalizer, SymSubgroup,
     TemporalFairness, TemporalSpec, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, MAX_CONST_DEPTH, MAX_CONST_NODES,
     MAX_SET_CARD, SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
 };
-pub use projection::unobserved_variables;
 mod certify;
 mod constant;
 mod counter;
