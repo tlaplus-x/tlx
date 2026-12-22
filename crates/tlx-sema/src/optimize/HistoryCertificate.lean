@@ -17,28 +17,6 @@ theorem at_bound {h : History E} {i : Nat} {e : E} (a : At h i e) : i < h.length
   | last => simp [History.length]
   | earlier _ _ ih => simp only [History.length]; omega
 
-theorem at_exists (h : History E) (i : Nat) (hi : i < h.length) : ∃ e, At h i e := by
-  induction h with
-  | empty => simp [History.length] at hi
-  | append h x ih =>
-    by_cases old : i < h.length
-    · obtain ⟨e, he⟩ := ih old
-      exact ⟨e, .earlier x he⟩
-    · have eq : i = h.length := by simp only [History.length] at hi; omega
-      subst i
-      exact ⟨x, .last h x⟩
-
-theorem at_unique {h : History E} {i : Nat} {e f : E} (a : At h i e) (b : At h i f) : e = f := by
-  induction a with
-  | last h x =>
-    cases b with
-    | last => rfl
-    | earlier _ b => have hb := at_bound b; omega
-  | earlier x a ih =>
-    cases b with
-    | last => have ha := at_bound a; omega
-    | earlier _ b => exact ih b
-
 theorem seen_iff_at (h : History E) (e : E) :
     h.seen e ↔ ∃ i, At h i e := by
   induction h with
@@ -86,21 +64,6 @@ theorem prefix_last (h : History E) (x : E) :
 def indexed (q : E → (E → Prop) → Prop) (h : History E) : Prop :=
   ∀ i e, At h i e → q e (seenPrefix h i)
 
--- The existential monitor is the complement of a universal monitor over ¬q.
--- Its witness belongs to its original prefix, not the final element set.
-theorem exists_iff_not_indexed_not (q : E → (E → Prop) → Prop) (h : History E) :
-    (∃ i e, At h i e ∧ q e (seenPrefix h i)) ↔
-      ¬ indexed (fun e seen => ¬ q e seen) h := by
-  constructor
-  · rintro ⟨i, e, ha, hq⟩ hn
-    exact hn i e ha hq
-  · intro hn
-    apply Classical.byContradiction
-    intro noWitness
-    apply hn
-    intro i e ha hq
-    exact noWitness ⟨i, e, ha, hq⟩
-
 theorem indexed_append (q : E → (E → Prop) → Prop) (h : History E) (x : E) :
     indexed q (.append h x) ↔ indexed q h ∧ q x (History.seen (.append h x)) := by
   constructor
@@ -140,14 +103,6 @@ theorem indexedSummary_eq {I : Type} (q : I → E → (E → Prop) → Prop)
   apply Prod.ext
   · rfl
   · funext i; exact propext (indexed_iff_valid (q i) h)
-
-theorem empty_iff_no_seen (h : History E) : h = .empty ↔ ¬ ∃ e, h.seen e := by
-  cases h with
-  | empty => simp [History.seen]
-  | append h e =>
-    constructor
-    · intro impossible; cases impossible
-    · intro noSeen; exact False.elim (noSeen ⟨e, Or.inr rfl⟩)
 
 -- All finite resets and append chains, including branches selected by a
 -- summary-dependent condition, have the same transfer on summary-equivalent logs.

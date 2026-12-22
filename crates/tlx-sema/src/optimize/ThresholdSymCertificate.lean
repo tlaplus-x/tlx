@@ -427,21 +427,6 @@ theorem permSlot_then (p q : GroupPerm sizes) (i : Fin slotCount) :
     have hpq := m.permSlot_some (p.then q) i h
     exact Fin.ext (hpq.1.trans hq.1.symm)
 
-theorem permSlot_left (p : GroupPerm sizes) (i : Fin slotCount) :
-    m.permSlot p.inverse (m.permSlot p i) = i := by
-  rw [← m.permSlot_then p p.inverse i, GroupPerm.then_inverse]
-  exact m.permSlot_identity i
-
-theorem permSlot_right (p : GroupPerm sizes) (i : Fin slotCount) :
-    m.permSlot p (m.permSlot p.inverse i) = i := by
-  have hinv : p.inverse.then p = GroupPerm.identity := by
-    funext g
-    have hr : (fun k => (p g).toFun ((p g).invFun k)) = id := funext (p g).right
-    unfold GroupPerm.then GroupPerm.inverse GroupPerm.identity Permutation.then Permutation.inverse Permutation.identity
-    simp only [hr]
-  rw [← m.permSlot_then p.inverse p i, hinv]
-  exact m.permSlot_identity i
-
 theorem cap_permSlot (p : GroupPerm sizes) (i : Fin slotCount) :
     m.cap (m.permSlot p i) = m.cap i := by
   cases h : m.slotInfo i with
@@ -518,11 +503,6 @@ theorem renameTState_inverse (p : GroupPerm sizes) (s : m.TState) :
     m.renameTState p.inverse (m.renameTState p s) = s := by
   rw [← m.renameTState_then p p.inverse s, GroupPerm.then_inverse]
   exact m.renameTState_identity s
-
-theorem saturate_rename (p : GroupPerm sizes) (n : Fin slotCount → Nat) :
-    saturate m.cap (m.renameCounters p n) = m.renameCounters p (saturate m.cap n) := by
-  funext i
-  simp only [saturate, renameCounters, m.cap_permSlot p.inverse i]
 
 def evalEntryTest (kv : Val sizes A)
     (op : Cmp) (thresh : Nat) (e : SlotEntry d slotCount)
@@ -796,13 +776,6 @@ def constrainedIntermediate : ConstrainedSystem m.TState := m.thresholdModel.con
 theorem threshold_constrained_certificate :
     ConstrainedCertificate m.constrainedConcrete m.constrainedIntermediate m.thresholdProject :=
   m.thresholdModel.constrained_certificate
-
--- Equivariance of thresholdProject and m.intermediate.
-theorem thresholdProject_rename (p : GroupPerm sizes) (s : m.TState) :
-    m.thresholdProject (m.renameTState p s) = m.renameTState p (m.thresholdProject s) := by
-  apply Prod.ext
-  · rfl
-  · exact m.saturate_rename p s.2
 
 theorem template_transfer_eq (c c' : m.Core) (env : Env sizes A) (sk : Val sizes A)
     (b : Fin branchCount) {t1 t2 : Fin templateCount} (ht : t1 = t2) :

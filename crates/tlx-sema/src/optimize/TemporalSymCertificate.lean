@@ -226,14 +226,6 @@ def quotientFairEnabled (k : Fin ts.numFair) (q : QState ts.oq) : Prop :=
     rintro a b ⟨p, hp, rfl⟩
     exact propext (ts.fairEnabled_rename hp k a).symm)
 
-theorem quotientStateAtom_mk (i : Fin ts.numStateAtoms) (s : S) :
-    ts.quotientStateAtom i (ts.oq.symProject s) ↔ ts.stateAtom i s :=
-  Iff.rfl
-
-theorem quotientFairEnabled_mk (k : Fin ts.numFair) (s : S) :
-    ts.quotientFairEnabled k (ts.oq.symProject s) ↔ ts.fairEnabled k s :=
-  Iff.rfl
-
 def stepMatchesLabel (s t : S) (l : StepLabel ts.numActionAtoms ts.numFair) : Prop :=
   (∀ j, ts.actionAtom j s t ↔ l.act j) ∧ (∀ k, ts.fairTaken k s t ↔ l.fair k)
 
@@ -273,19 +265,6 @@ theorem quotientStep_lift {s : S} {l : StepLabel ts.numActionAtoms ts.numFair} {
     have h := ts.fairTaken_rename p hp k a b
     rw [hpa] at h
     exact h.trans (hfair k)
-
-theorem graphFairEnabled_iff_quotientStep (k : Fin ts.numFair)
-    (hmode : ts.fairEnabledSpec k = .graphStep) (s : S) :
-    ts.fairEnabled k s ↔ ∃ l r, ts.quotientStep (ts.oq.symProject s) l r ∧ l.fair k := by
-  unfold fairEnabled
-  rw [hmode]
-  constructor
-  · rintro ⟨t, hstep, htk⟩
-    exact ⟨ts.concreteLabel s t, ts.oq.symProject t,
-      ⟨s, t, rfl, hstep, rfl, ts.stepMatchesLabel_concrete s t⟩, htk⟩
-  · rintro ⟨l, r, hq, hlf⟩
-    obtain ⟨t, hstep, _, _, hfair⟩ := ts.quotientStep_lift hq
-    exact ⟨t, hstep, (hfair k).mpr hlf⟩
 
 def ConcreteAdmittedTrace (σ : Nat → S) : Prop :=
   ts.admittedInit (σ 0) ∧ ∀ n, ts.admittedOrStutter (σ n) (σ (n + 1))
@@ -552,26 +531,6 @@ def Valid (lasso : QuotientLasso ts) : Prop :=
   (∀ (r : Nat) (hr : r < lasso.cyc.length),
     ts.quotientStep (lasso.cyc[r]'hr).1 (lasso.cyc[r]'hr).2
       (lasso.cyc[(r + 1) % lasso.cyc.length]'(Nat.mod_lt _ lasso.cycLen_pos)).1)
-
-theorem Valid.toAdmittedTrace {lasso : QuotientLasso ts} (hv : lasso.Valid) :
-    ts.QuotientAdmittedTrace lasso.trace lasso.labels := by
-  rcases hv with ⟨hinit, hpref, hcyc⟩
-  refine ⟨hinit, fun n => ?_⟩
-  by_cases hn : n < lasso.pref.length
-  · simpa only [trace, labels, entryAt, hn, ↓reduceDIte] using hpref n hn
-  · have hge : lasso.pref.length ≤ n := Nat.le_of_not_lt hn
-    have hn1 : ¬ (n + 1 < lasso.pref.length) := by omega
-    have hpos := lasso.cycLen_pos
-    let r := (n - lasso.pref.length) % lasso.cyc.length
-    have hr : r < lasso.cyc.length := Nat.mod_lt _ hpos
-    have hmod : (n + 1 - lasso.pref.length) % lasso.cyc.length = (r + 1) % lasso.cyc.length := by
-      have hsub : n + 1 - lasso.pref.length = (n - lasso.pref.length) + 1 := by omega
-      rw [hsub, Nat.add_mod]
-      simp only [r, Nat.add_mod, Nat.mod_mod]
-    have hnext : lasso.trace (n + 1) = (lasso.cyc[(r + 1) % lasso.cyc.length]'(Nat.mod_lt _ hpos)).1 := by
-      simp only [trace, entryAt, hn1, ↓reduceDIte, hmod]
-    rw [hnext]
-    simpa only [trace, labels, entryAt, hn, ↓reduceDIte, r] using hcyc r hr
 
 theorem trace_cycle_mul (lasso : QuotientLasso ts) (m : Nat) :
     lasso.trace (lasso.pref.length + m * lasso.cyc.length) = lasso.cycleEntry := by

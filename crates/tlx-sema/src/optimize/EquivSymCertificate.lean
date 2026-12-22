@@ -2292,18 +2292,6 @@ theorem Val.powerset_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNat
       exact (Val.rename_set p sub).symm
     | _ => rfl
 
-def cartTuples {α : Type} : List (List α) → List (List α)
-  | [] => [[]]
-  | s :: rest => s.flatMap (fun x => (cartTuples rest).map (x :: ·))
-
-theorem cartTuples_map {α β : Type} (f : α → β) (ss : List (List α)) :
-    cartTuples (ss.map (List.map f)) = (cartTuples ss).map (List.map f) := by
-  induction ss with
-  | nil => rfl
-  | cons s rest ih =>
-    simp only [List.map_cons, cartTuples, ih, List.flatMap_map, List.map_flatMap, List.map_map]
-    rfl
-
 def cartCons {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] (s r : Val sizes A) : Val sizes A :=
   Quotient.liftOn₂ s r (fun sr rr => match sr, rr with
     | .set xs, .set rxs =>
@@ -3493,12 +3481,6 @@ theorem liftKeyFree_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatA
     renameVal p (liftKeyFree r) = liftKeyFree r :=
   Val.rename_of_hasNoKey p (liftKeyFreeRaw_hasNoKey r)
 
-theorem Val.exists_lift_of_hasNoKey {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    {v : Val sizes A} (h : Val.hasNoKey v = true) :
-    ∃ r : RawVal Empty A, liftKeyFree r = v := by
-  induction v using Quotient.ind with
-  | _ x => exact ⟨rawEraseKey x, congrArg mkVal (liftKeyFreeRaw_erase x h)⟩
-
 def evalFixSet {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (step : Val sizes A → Val sizes A) : Nat → Val sizes A → Val sizes A
   | 0, acc => acc
@@ -3826,30 +3808,6 @@ private theorem foldSetACList_rename {d : Nat} {sizes : Fin d → Nat} {A : Type
   | boolOr => exact foldScalarAC_rename p (valBool ops) ops.boolAtom (· || ·) (valBool_rename p ops) base vals
   | setCup => exact foldl_map_equiv p Val.cup Val.cup (Val.cup_rename p) vals base
   | setCap => exact foldl_map_equiv p Val.cap Val.cap (Val.cap_rename p) vals base
-
-theorem foldl_intMax_bounds (bl bh el eh base : Int) (xs : List Int)
-    (hbl : bl ≤ base) (hbh : base ≤ bh) (hxs : ∀ x ∈ xs, el ≤ x ∧ x ≤ eh) :
-    bl ≤ xs.foldl max base ∧ xs.foldl max base ≤ max bh eh := by
-  induction xs generalizing base bl bh with
-  | nil => simp only [List.foldl_nil]; omega
-  | cons x t ih =>
-    simp only [List.foldl_cons]
-    have hx := hxs x List.mem_cons_self
-    have ht : ∀ y ∈ t, el ≤ y ∧ y ≤ eh := fun y hy => hxs y (List.mem_cons_of_mem x hy)
-    have hstep := ih bl (max bh eh) (max base x) (by omega) (by omega) ht
-    omega
-
-theorem foldl_intMin_bounds (bl bh el eh base : Int) (xs : List Int)
-    (hbl : bl ≤ base) (hbh : base ≤ bh) (hxs : ∀ x ∈ xs, el ≤ x ∧ x ≤ eh) :
-    min bl el ≤ xs.foldl min base ∧ xs.foldl min base ≤ bh := by
-  induction xs generalizing base bl bh with
-  | nil => simp only [List.foldl_nil]; omega
-  | cons x t ih =>
-    simp only [List.foldl_cons]
-    have hx := hxs x List.mem_cons_self
-    have ht : ∀ y ∈ t, el ≤ y ∧ y ≤ eh := fun y hy => hxs y (List.mem_cons_of_mem x hy)
-    have hstep := ih (min bl el) bh (min base x) (by omega) (by omega) ht
-    omega
 
 def Val.foldSetAC {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (ops : AtomOps A) (op : ACOp) (s base : Val sizes A) (f : Val sizes A → Val sizes A) : Val sizes A := by
@@ -6311,10 +6269,6 @@ def checkRecSetFieldsSortRec {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) 
       | some t, some rest => some ((k, t) :: rest)
       | _, _ => none
 end
-
-def checkExprSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
-    (env : List (SortTy d)) (e : Expr d V) : Option (SortTy d) :=
-  checkExprSortRec groupIsInt atomPos varSort none env e
 
 def checkFormSort {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
     (env : List (SortTy d)) (f : Form d V) : Bool :=

@@ -71,17 +71,6 @@ theorem swapPerm_toFun_eq {d : Nat} {sizes : Fin d → Nat} (g0 : Fin d)
     (swapPerm g0 a b).toFun ⟨g0, i⟩ = ⟨g0, if i = a then b else if i = b then a else i⟩ := by
   simp [swapPerm, GroupPerm.toFun, swapFin]
 
-theorem swapPerm_toFun_left {d : Nat} {sizes : Fin d → Nat} (g0 : Fin d)
-    (a b : Fin (sizes g0)) :
-    (swapPerm g0 a b).toFun ⟨g0, a⟩ = ⟨g0, b⟩ := by
-  simp [swapPerm_toFun_eq]
-
-theorem swapPerm_toFun_right {d : Nat} {sizes : Fin d → Nat} (g0 : Fin d)
-    (a b : Fin (sizes g0)) :
-    (swapPerm g0 a b).toFun ⟨g0, b⟩ = ⟨g0, a⟩ := by
-  rw [swapPerm_toFun_eq]
-  by_cases h : b = a <;> simp [h]
-
 theorem swapPerm_toFun_other {d : Nat} {sizes : Fin d → Nat} (g0 : Fin d)
     (a b i : Fin (sizes g0)) (ha : i ≠ a) (hb : i ≠ b) :
     (swapPerm g0 a b).toFun ⟨g0, i⟩ = ⟨g0, i⟩ := by
@@ -1125,20 +1114,6 @@ structure Semantics (d : Nat) (sizes : Fin d → Nat) (A : Type) [HasNatAtom A] 
   atomVal_inj : ∀ i j, ops.atomVal i = ops.atomVal j → i = j
   valRank : RawVal (Key sizes) A → Nat
 
-def pushList {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (env : Env sizes A) : List (Val sizes A) → Env sizes A
-  | [] => env
-  | w :: ws => pushList (push env w) ws
-
-theorem renameEnv_pushList {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (p : GroupPerm sizes) :
-    ∀ (env : Env sizes A) (ws : List (Val sizes A)),
-      renameEnv p (pushList env ws) = pushList (renameEnv p env) (ws.map (renameVal p))
-  | _, [] => rfl
-  | env, w :: ws => by
-    simp only [pushList, List.map_cons, ← renameEnv_push]
-    exact renameEnv_pushList p (push env w) ws
-
 theorem pushList_add {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] :
     ∀ (env : Env sizes A) (ws : List (Val sizes A)) (n : Nat),
       pushList env ws (ws.length + n) = env n
@@ -1897,31 +1872,6 @@ theorem shiftRecSetFieldsAux_eval {d : Nat} {sizes : Fin d → Nat} {V A : Type}
       (forall_congr' fun w => imp_congr Iff.rfl (shiftSetPredAux_eval ops s t recFn delta c e1 e2 h sp w))
       (shiftRecSetFieldsAux_eval ops s t recFn delta c e1 e2 h fs v))
 end
-
-theorem shiftExpr_eval_push {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (w : Val sizes A) (e : Expr d V) :
-    evalExpr ops s t (push env w) (shiftExpr 1 e) = evalExpr ops s t env e :=
-  shiftExprAux_eval ops s t _ 1 0 env (push env w) (fun i => by simp [push]) e
-
-theorem shiftExpr_eval_push2 {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (w1 w2 : Val sizes A) (e : Expr d V) :
-    evalExpr ops s t (push (push env w1) w2) (shiftExpr 2 e) = evalExpr ops s t env e :=
-  shiftExprAux_eval ops s t _ 2 0 env (push (push env w1) w2) (fun i => by simp [push]) e
-
-theorem shiftExpr_eval_push3 {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (w1 w2 w3 : Val sizes A) (e : Expr d V) :
-    evalExpr ops s t (push (push (push env w1) w2) w3) (shiftExpr 3 e) = evalExpr ops s t env e :=
-  shiftExprAux_eval ops s t _ 3 0 env (push (push (push env w1) w2) w3) (fun i => by simp [push]) e
-
-theorem shiftForm_eval_push {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (w : Val sizes A) (f : Form d V) :
-    evalForm ops s t (push env w) (shiftForm 1 f) ↔ evalForm ops s t env f :=
-  shiftFormAux_eval ops s t _ 1 0 env (push env w) (fun i => by simp [push]) f
-
-theorem shiftForm_eval_push2 {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (w1 w2 : Val sizes A) (f : Form d V) :
-    evalForm ops s t (push (push env w1) w2) (shiftForm 2 f) ↔ evalForm ops s t env f :=
-  shiftFormAux_eval ops s t _ 2 0 env (push (push env w1) w2) (fun i => by simp [push]) f
 
 set_option maxHeartbeats 400000 in
 mutual
@@ -3532,31 +3482,6 @@ theorem mem_allocKeyList {d : Nat} {A : Type} [HasNatAtom A] {sizes : Fin d → 
   simp only [hif, ↓reduceIte, List.mem_map]
   exact ⟨k, List.mem_finRange k, rfl⟩
 
-theorem val_fnConstruct_groupSet_singleValued {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (g0 : Fin d) (a : A) :
-    Val.isSingleValuedFn (Val.fnConstruct (Val.groupSet (sizes := sizes) (A := A) (singleMask g0))
-      (fun _ => Val.atom a)) := by
-  change Val.isSingleValuedFn (Val.fnConstruct (Val.set (allocKeyList sizes g0)) (fun _ => Val.atom a))
-  exact val_fnConstruct_set_singleValued _ _
-
-theorem val_domain_fnConstruct_groupSet {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (g0 : Fin d) (a : A) :
-    Val.domain (Val.fnConstruct (Val.groupSet (sizes := sizes) (A := A) (singleMask g0))
-      (fun _ => Val.atom a)) = Val.groupSet (sizes := sizes) (A := A) (singleMask g0) := by
-  change Val.domain (Val.fnConstruct (Val.set (allocKeyList sizes g0)) (fun _ => Val.atom a)) =
-    Val.set (allocKeyList sizes g0)
-  rw [val_fnConstruct_set_eq]
-  exact val_domain_fn_map _ _
-
-theorem val_fnConstruct_groupSet_apply {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (g0 : Fin d) (a : A) (k : Fin (sizes g0)) :
-    Val.apply (Val.fnConstruct (Val.groupSet (sizes := sizes) (A := A) (singleMask g0))
-      (fun _ => Val.atom a)) (Val.key ⟨g0, k⟩) = Val.atom a := by
-  change Val.apply (Val.fnConstruct (Val.set (allocKeyList sizes g0)) (fun _ => Val.atom a))
-    (Val.key ⟨g0, k⟩) = Val.atom a
-  exact val_fnConstruct_set_apply _ _ (mem_allocKeyList k)
-
-
 /-! ### Section 8: Concrete model semantics and inductive allocator invariants -/
 
 structure Model (d : Nat) (sizes : Fin d → Nat) (V A : Type) [HasNatAtom A] [DecidableEq V]
@@ -3905,18 +3830,6 @@ theorem rename_fnConstruct_groupSet_const {d : Nat} {sizes : Fin d → Nat} {A :
   rw [Val.groupSet_rename] at h
   exact h
 
-theorem rename_fnConstruct_groupSet_emptySet {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (p : GroupPerm sizes) (g0 : Fin d) :
-    renameVal p (Val.fnConstruct (Val.groupSet (singleMask g0)) (fun _ => (Val.set [] : Val sizes A))) =
-      Val.fnConstruct (Val.groupSet (singleMask g0)) (fun _ => (Val.set [] : Val sizes A)) := by
-  apply Eq.symm
-  have h := Val.fnConstruct_rename p (Val.groupSet (singleMask g0))
-    (fun _ => (Val.set [] : Val sizes A)) (fun _ => (Val.set [] : Val sizes A))
-    (fun v => by simp [Val.rename_set])
-  rw [Val.groupSet_rename] at h
-  exact h
-
-
 theorem evalExpr_fnConstruct_groupSet_nested_atom {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
     (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A)
     (gO gAlloc : Fin d) (atomId : Nat) :
@@ -4097,18 +4010,6 @@ theorem keyV_inj {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] {g 
   have hk := Val.key_inj h
   cases hk
   rfl
-
-theorem update_same_value {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    {f k v : Val sizes A} (hsv : Val.isSingleValuedFn f) (hm : Val.mapsTo f k v) :
-    Val.update f k v = f := by
-  apply Val.fn_ext_total (Val.isSingleValuedFn_update hsv k v) hsv
-  · exact Val.domain_update hsv.1 k v
-  · intro k' _
-    by_cases hk : k' = k
-    · subst hk
-      have hdom : Val.mem k' (Val.domain f) := (Val.mem_domain_iff hsv.1 k').mpr ⟨v, hm⟩
-      rw [Val.apply_update_eq hsv hdom v, Val.apply_of_mapsTo hsv hm]
-    · rw [Val.apply_update_ne hsv hk v]
 
 theorem eval_except_val {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
     (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A)
@@ -5672,407 +5573,610 @@ theorem classifyMapUpd_single1 {d cLen : Nat} {V : Type} [DecidableEq V]
         · simp at h
 
 
-/-! ### Section 8 proofs: map-default preservation (unchanged / single0) -/
+/-! ### Section 8 proofs: shared evaluation, bound, and table helpers -/
 
-theorem md_unchanged_preserved {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
-    (md : MapDefaultSpec d V)
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (hupd : exprEqb (br.updates md.var) (.var (.inl md.var)) = true)
-    (hfreeOld : ∀ l : Fin (sizes m.sp.gAlloc),
-      m.tblEntry t l = m.emptyV → m.tblEntry s l = m.emptyV)
-    (hmdTotal : m.mdTotal s md)
-    (hmdAt : ∀ l : Fin (sizes m.sp.gAlloc),
-      m.tblEntry s l = m.emptyV → m.mdAtKey s md l) :
-    m.mdTotal t md ∧
-    ∀ l : Fin (sizes m.sp.gAlloc), m.tblEntry t l = m.emptyV → m.mdAtKey t md l := by
-  have hupdExpr : br.updates md.var = .var (.inl md.var) :=
-    exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hupd
-  have htval : t md.var = s md.var := by
-    rw [hupdFn md.var, hupdExpr]
-    rfl
-  constructor
-  · unfold Model.mdTotal at hmdTotal ⊢
-    rw [htval]
-    exact hmdTotal
-  · intro l hl
-    unfold Model.mdAtKey at hmdAt ⊢
-    rw [htval]
-    exact hmdAt l (hfreeOld l hl)
+theorem evalExpr_cup' {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
+    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (a b : Expr d V) :
+    evalExpr ops s t env (.cup a b) = Val.cup (evalExpr ops s t env a) (evalExpr ops s t env b) := rfl
 
-theorem md_single0_preserved {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+theorem evalExpr_setEnum_single' {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
+    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (e : Expr d V) :
+    evalExpr ops s t env (.setEnum [e]) = Val.set [evalExpr ops s t env e] := rfl
+
+theorem evalExpr_setMinus' {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
+    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (a b : Expr d V) :
+    evalExpr ops s t env (.setMinus a b) =
+      Val.setMinus (evalExpr ops s t env a) (evalExpr ops s t env b) := rfl
+
+theorem mem_setMinus_single {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
+    (a : Val sizes A) (e v : Val sizes A) :
+    Val.mem v (Val.setMinus a (Val.set [e])) ↔ Val.mem v a ∧ v ≠ e := by
+  classical
+  induction a using Quotient.ind with
+  | _ sr =>
+    unfold Val.setMinus
+    have hb : Val.isSet (Val.set [e]) := trivial
+    simp only [hb, ↓reduceIte]
+    cases sr with
+    | set xs =>
+      rw [show Val.setFilter (Quotient.mk (valSetoid (Key sizes) A) (RawVal.set xs))
+          (fun x => ¬ Val.mem x (Val.set [e])) =
+        Val.set ((xs.map mkVal).filter (fun x => @decide (¬ Val.mem x (Val.set [e]))
+          (Classical.propDecidable _))) from rfl]
+      change Val.mem v (Val.set ((xs.map mkVal).filter (fun x => @decide (¬ Val.mem x (Val.set [e]))
+          (Classical.propDecidable _)))) ↔
+        (∃ y ∈ xs, mkVal y = v) ∧ v ≠ e
+      simp only [Val.mem_set_iff, List.mem_filter, List.mem_map, decide_eq_true_eq,
+        Val.mem_set_iff]
+      constructor
+      · rintro ⟨⟨y, hy, rfl⟩, hne⟩
+        refine ⟨⟨y, hy, rfl⟩, ?_⟩
+        intro hve; apply hne; rw [hve]; simp
+      · rintro ⟨⟨y, hy, rfl⟩, hne⟩
+        refine ⟨⟨y, hy, rfl⟩, ?_⟩
+        intro hm; apply hne; simpa using hm
+    | _ =>
+      change (False ↔ False ∧ v ≠ e)
+      simp
+
+theorem isSet_setFilter' {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
+    (a : Val sizes A) (pred : Val sizes A → Prop) (ha : Val.isSet a) :
+    Val.isSet (Val.setFilter a pred) := by
+  classical
+  induction a using Quotient.ind with
+  | _ sr =>
+    cases sr with
+    | set xs => exact trivial
+    | _ => exact False.elim ha
+
+theorem isSet_setMinus_single {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
+    (a : Val sizes A) (e : Val sizes A) (ha : Val.isSet a) :
+    Val.isSet (Val.setMinus a (Val.set [e])) := by
+  unfold Val.setMinus
+  have hb : Val.isSet (Val.set [e]) := trivial
+  simp only [hb, ↓reduceIte]
+  exact isSet_setFilter' a _ ha
+
+theorem mem_groupSet_single {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
+    (g : Fin d) (i : Fin (sizes g)) :
+    Val.mem (Val.key (A := A) ⟨g, i⟩) (Val.groupSet (singleMask g)) :=
+  (Val.mem_groupSet_iff (singleMask g) (Val.key ⟨g, i⟩)).mpr ⟨⟨g, i⟩, by simp [singleMask], rfl⟩
+
+theorem val_key_ne_of_ne {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
+    {g : Fin d} {i j : Fin (sizes g)} (hne : i ≠ j) :
+    (Val.key (A := A) ⟨g, i⟩ : Val sizes A) ≠ Val.key ⟨g, j⟩ := by
+  intro heq
+  have hk := Val.key_inj heq
+  cases hk
+  exact hne rfl
+
+theorem isBoundOfSort_lt {d cLen : Nat} {V : Type}
+    {bounds : List (StepBound d cLen V)} {g : Fin d} {idx : Nat}
+    (h : isBoundOfSort bounds g idx = true) : idx < bounds.length := by
+  by_cases hlt : idx < bounds.length
+  · exact hlt
+  · exfalso
+    have hf : isBoundOfSort bounds g idx = false := by unfold isBoundOfSort; simp [hlt]
+    rw [hf] at h
+    exact Bool.noConfusion h
+
+theorem eval_localVar_bound_push {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (md : MapDefaultSpec d V) (valExpr : Expr d (ExtVar V consts.length))
-    (hne : br.allocVal = some (br.allocVal.getD .err))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
+    (m : Model d sizes V A consts) (s : State V sizes A)
+    {br : StepBranch d consts.length V} {envPre envUpd : Env sizes A}
+    {k : Fin (sizes m.sp.gAlloc)} {gO : Fin d} {idxDb : Nat}
+    (hEval : m.EvalBounds s br.bounds emptyEnv envPre)
     (henvUpd : envUpd = push envPre (m.keyV k))
-    (hupd : br.updates md.var =
-      .except (.var (.inl md.var)) (.localVar 0) valExpr)
+    (hidxpos : 1 ≤ idxDb)
+    (hbound : isBoundOfSort br.bounds gO (idxDb - 1) = true) :
+    ∃ o : Fin (sizes gO),
+      evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
+        envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩ := by
+  obtain ⟨o, ho⟩ := isBoundOfSort_value m s hEval (isBoundOfSort_lt hbound) hbound
+  refine ⟨o, ?_⟩
+  simp only [evalExprRec]
+  rw [henvUpd, show idxDb = (idxDb - 1) + 1 by omega]
+  exact ho
+
+theorem exprExtractsTo_sound_ext {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [DecidableEq V] [HasNatAtom A] {c : Nat}
+    (sem : Semantics d sizes A) (s t : State (ExtVar V c) sizes A) (env : Env sizes A)
+    (path : List Nat) (e target : Expr d (ExtVar V c))
+    (h : @exprExtractsTo d (ExtVar V c)
+      (@Sum.instBEq V (Fin c) inferInstance inferInstance) e path target = true) :
+    applyPathVal sem.ops (evalExpr sem.ops s t env e) path = evalExpr sem.ops s t env target := by
+  rw [← instBEq_ext_eq2] at h
+  exact @exprExtractsTo_sound d sizes (ExtVar V c) A inferInstance inferInstance sem s t env
+    path e target h
+
+theorem formProvesEq_sound_ext {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [DecidableEq V] [HasNatAtom A] {c : Nat}
+    (ops : AtomOps A) (s t : State (ExtVar V c) sizes A) (env : Env sizes A)
+    (lhs rhs : Expr d (ExtVar V c)) {f : Form d (ExtVar V c)}
+    (hp : @formProvesEq d (ExtVar V c)
+      (@Sum.instBEq V (Fin c) inferInstance inferInstance) lhs rhs f = true)
+    (hf : evalForm ops s t env f) :
+    evalExpr ops s t env lhs = evalExpr ops s t env rhs := by
+  rw [← instBEq_ext_eq2] at hp
+  exact @formProvesEq_sound d sizes (ExtVar V c) A inferInstance inferInstance ops s t env
+    lhs rhs f hp hf
+
+theorem eval_shiftForm_push1 {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
+    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (a : Val sizes A) (f : Form d V) :
+    evalForm ops s t (push env a) (shiftForm 1 f) ↔ evalForm ops s t env f :=
+  shiftFormAux_eval ops s t _ 1 0 env (push env a) (fun i => by simp [push]) f
+
+theorem eval_shiftForm_push2 {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
+    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (a b : Val sizes A) (f : Form d V) :
+    evalForm ops s t (push (push env a) b) (shiftForm 2 f) ↔ evalForm ops s t env f :=
+  shiftFormAux_eval ops s t _ 2 0 env (push (push env a) b)
+    (fun i => by simp only [Nat.not_lt_zero, ↓reduceIte]; rw [show i + 2 = (i + 1) + 1 by omega]; simp [push]) f
+
+theorem eval_shiftForm_push3 {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
+    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (a b c : Val sizes A) (f : Form d V) :
+    evalForm ops s t (push (push (push env a) b) c) (shiftForm 3 f) ↔ evalForm ops s t env f :=
+  shiftFormAux_eval ops s t _ 3 0 env (push (push (push env a) b) c)
+    (fun i => by simp only [Nat.not_lt_zero, ↓reduceIte]; rw [show i + 3 = ((i + 1) + 1) + 1 by omega]; simp [push]) f
+
+theorem eval_shiftExpr_push1 {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
+    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (a : Val sizes A) (e : Expr d V) :
+    evalExpr ops s t (push env a) (shiftExpr 1 e) = evalExpr ops s t env e :=
+  shiftExprAux_eval ops s t _ 1 0 env (push env a) (fun i => by simp [push]) e
+
+theorem eval_shiftExpr_push3 {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
+    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (a b c : Val sizes A) (e : Expr d V) :
+    evalExpr ops s t (push (push (push env a) b) c) (shiftExpr 3 e) = evalExpr ops s t env e :=
+  shiftExprAux_eval ops s t _ 3 0 env (push (push (push env a) b) c)
+    (fun i => by simp only [Nat.not_lt_zero, ↓reduceIte]; rw [show i + 3 = ((i + 1) + 1) + 1 by omega]; simp [push]) e
+
+theorem formProvesEq_applyPath_key {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
+    (m : Model d sizes V A consts) (s t : State V sizes A) (env : Env sizes A)
+    (elemExpr : Expr d (ExtVar V consts.length)) (keyPath : List Nat)
+    (idx : Nat) {guard : Form d (ExtVar V consts.length)}
+    (hpost : evalForm m.sem.ops (m.liftS s) (m.liftS t) env guard)
+    (hcheck : @formProvesEq d (ExtVar V consts.length)
+      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
+      (applyPathExpr elemExpr keyPath) (.localVar idx) guard = true) :
+    applyPathVal m.sem.ops
+      (evalExprRec m.sem.ops (m.liftS s) (m.liftS t) (fun _ => Val.err) env elemExpr)
+      keyPath =
+      evalExprRec m.sem.ops (m.liftS s) (m.liftS t) (fun _ => Val.err) env (.localVar idx) := by
+  have heq := formProvesEq_sound_ext m.sem.ops (m.liftS s) (m.liftS t) env
+    (applyPathExpr elemExpr keyPath) (.localVar idx) hcheck hpost
+  have heval := applyPathExpr_eval m.sem.ops (m.liftS s) (m.liftS t) env keyPath elemExpr
+  change evalExpr m.sem.ops (m.liftS s) (m.liftS t) env (applyPathExpr elemExpr keyPath) =
+    evalExpr m.sem.ops (m.liftS s) (m.liftS t) env (.localVar idx) at heq
+  rw [heval] at heq
+  simpa [evalExpr] using heq
+
+theorem tblEntry_update_spec {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
+    (m : Model d sizes V A consts) (s t : State V sizes A)
+    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
+    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
+    (htotalTbl : m.tblTotal s) :
+    m.tblEntry t k = vVal ∧
+      ∀ k' : Fin (sizes m.sp.gAlloc), k' ≠ k → m.tblEntry t k' = m.tblEntry s k' := by
+  have hmem : Val.mem (m.keyV k) (Val.domain (s m.sp.tblVar)) := by
+    rw [htotalTbl.2]; exact mem_groupSet_single m.sp.gAlloc k
+  refine ⟨?_, ?_⟩
+  · unfold Model.tblEntry; rw [htbl]
+    simpa [Model.keyV] using Val.apply_update_eq htotalTbl.1 hmem vVal
+  · intro k' hkk
+    unfold Model.tblEntry; rw [htbl]
+    exact Val.apply_update_ne htotalTbl.1 (val_key_ne_of_ne hkk) vVal
+
+theorem table_cases_of_allocKey {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
+    (m : Model d sizes V A consts) (s : State V sizes A)
+    {k : Fin (sizes m.sp.gAlloc)} {vVal : Val sizes A}
+    (hk : allocKey m.sp.gAlloc m.sem.valRank (s m.sp.tblVar) m.emptyV vVal = some k) :
+    m.tblEntry s k = vVal ∨
+      (m.tblEntry s k = m.emptyV ∧
+        ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal) := by
+  rcases allocKey_spec m.sp.gAlloc m.sem.valRank (s m.sp.tblVar) m.emptyV vVal hk with
+    hhit | ⟨hmiss, hfree⟩
+  · left; simpa [Model.tblEntry, Model.keyV] using hhit
+  · right; exact ⟨by simpa [Model.tblEntry, Model.keyV] using hfree,
+      fun k' => by simpa [Model.tblEntry, Model.keyV] using hmiss k'⟩
+
+theorem tbl_preserve_of_update {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
+    (m : Model d sizes V A consts) (s t : State V sizes A)
+    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
     (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
     (hvne : vVal ≠ m.emptyV)
-    (htotal : m.tblTotal s)
-    (houter : md.outerSort = none)
-    (hmdTotal : m.mdTotal s md)
-    (hmdAt : ∀ l : Fin (sizes m.sp.gAlloc),
-      m.tblEntry s l = m.emptyV → m.mdAtKey s md l) :
-    m.mdTotal t md ∧
-    ∀ l : Fin (sizes m.sp.gAlloc), m.tblEntry t l = m.emptyV → m.mdAtKey t md l := by
-  have htot := hmdTotal
-  unfold Model.mdTotal at htot
-  rw [houter] at htot
-  have hsvOld : Val.isSingleValuedFn (s md.var) := htot.1
-  have hdomOld : Val.domain (s md.var) = Val.groupSet (singleMask m.sp.gAlloc) := htot.2
-  have hmemKey : ∀ k' : Fin (sizes m.sp.gAlloc),
-      Val.mem (m.keyV k') (Val.domain (s md.var)) := by
-    intro k'
-    rw [hdomOld]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k')).mpr
-      ⟨⟨m.sp.gAlloc, k'⟩, by simp [singleMask], rfl⟩
-  have hmapsK : Val.mapsTo (s md.var) (m.keyV k) (Val.apply (s md.var) (m.keyV k)) :=
-    Val.mapsTo_of_mem_domain hsvOld (hmemKey k)
-  have hlk : Val.fnLookup (s md.var) (m.keyV k) =
-      some (Val.apply (s md.var) (m.keyV k)) :=
-    Val.fnLookup_unique hmapsK (fun w hw => hsvOld.2 _ _ _ hw hmapsK)
-  have heval := eval_except_val m.sem.ops (m.liftS s) (m.liftS s) envUpd
-    (.var (.inl md.var)) (.localVar 0) valExpr
-    (bv := s md.var) (kv := m.keyV k)
-    (old := Val.apply (s md.var) (m.keyV k))
-    (val := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      (push envUpd (Val.apply (s md.var) (m.keyV k))) valExpr)
-    (by rfl) (by rw [henvUpd]; rfl) hsvOld.1 hlk rfl
-  have htval : t md.var = Val.update (s md.var) (m.keyV k)
-      (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s md.var) (m.keyV k))) valExpr) := by
-    rw [hupdFn md.var, hupd, heval]
-    simp only [hsvOld.1, hlk, ↓reduceIte]
-  constructor
-  · unfold Model.mdTotal
-    rw [houter]
-    rw [htval]
-    exact ⟨Val.isSingleValuedFn_update hsvOld (m.keyV k) _,
-      (Val.domain_update hsvOld.1 (m.keyV k) _).trans hdomOld⟩
-  · intro l hl
-    obtain ⟨hlk, hlOld⟩ := table_update_old_entry_empty m s t k vVal htotal htbl hvne hl
-    have hneKey : m.keyV l ≠ m.keyV k := by
-      intro heq
-      exact hlk (keyV_inj heq)
-    unfold Model.mdAtKey at hmdAt ⊢
-    rw [houter] at hmdAt ⊢
-    dsimp only at hmdAt ⊢
-    rw [htval]
-    simp only [Model.keyV] at hneKey ⊢
-    rw [Val.apply_update_ne hsvOld hneKey]
-    exact hmdAt l hlOld
+    (hcasesT : m.tblEntry s k = vVal ∨
+      (m.tblEntry s k = m.emptyV ∧
+        ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal))
+    (htotalTbl : m.tblTotal s)
+    {k' : Fin (sizes m.sp.gAlloc)} {e : Val sizes A} (valPath : List Nat)
+    (hnzS : m.tblEntry s k' ≠ m.emptyV)
+    (heqS : m.tblEntry s k' = applyPathVal m.sem.ops e valPath) :
+    m.tblEntry t k' ≠ m.emptyV ∧
+      m.tblEntry t k' = applyPathVal m.sem.ops e valPath := by
+  have ⟨hnewTblK, hnewTblOther⟩ := tblEntry_update_spec m s t k vVal htbl htotalTbl
+  have htab : m.tblEntry t k' ≠ m.emptyV ∧ m.tblEntry t k' = m.tblEntry s k' := by
+    by_cases hkk : k' = k
+    · subst k'
+      rcases hcasesT with hhit | ⟨hfree, _⟩
+      · exact ⟨by rw [hnewTblK]; exact hvne, by rw [hnewTblK, ← hhit]⟩
+      · exact False.elim (hnzS hfree)
+    · rw [hnewTblOther k' hkk]; exact ⟨hnzS, rfl⟩
+  exact ⟨htab.1, htab.2.trans heqS⟩
+
+theorem tbl_entry_eq_of_nonfree {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
+    (m : Model d sizes V A consts) (s t : State V sizes A)
+    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
+    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
+    (hcasesT : m.tblEntry s k = vVal ∨
+      (m.tblEntry s k = m.emptyV ∧
+        ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal))
+    (htotalTbl : m.tblTotal s)
+    {k' : Fin (sizes m.sp.gAlloc)} (hnzS : m.tblEntry s k' ≠ m.emptyV) :
+    m.tblEntry t k' = m.tblEntry s k' := by
+  have ⟨hnewTblK, hnewTblOther⟩ := tblEntry_update_spec m s t k vVal htbl htotalTbl
+  by_cases hkk : k' = k
+  · subst k'
+    rcases hcasesT with hhit | ⟨hfree, _⟩
+    · rw [hnewTblK, hhit]
+    · exact False.elim (hnzS hfree)
+  · exact hnewTblOther k' hkk
+
+theorem step_env_fixed {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
+    (m : Model d sizes V A consts) (s t : State V sizes A)
+    (br : StepBranch d consts.length V)
+    (a b : Fin (sizes m.sp.gAlloc))
+    (hrel : m.StepBranchRel s t br)
+    (hfreeAt : m.tblEntry t a = m.emptyV) (hfreeBt : m.tblEntry t b = m.emptyV)
+    (hupdTbl : (match br.allocVal with
+      | none => exprEqb (br.updates m.sp.tblVar) (.var (.inl m.sp.tblVar))
+      | some vExpr => exprNeqAtom m.sp.emptyAtom br.preGuard vExpr &&
+          exprEqb (br.updates m.sp.tblVar)
+            (.except (.var (.inl m.sp.tblVar)) (.localVar 0) (shiftExpr 2 vExpr))) = true)
+    (hfreeS : m.freeSwap s) (htotal : m.tblTotal s) (hinj : m.tblInj s)
+    (hmap : m.mapDefaultsHold s) (helem : m.elemFixedHold s)
+    (hcb : checkStepBounds m.sp.gAlloc m.sp.tblVar m.sp.emptyAtom m.sp.mapDefaults
+      m.sp.elemFixedVars br = true) :
+    ∃ (envPre envUpd : Env sizes A),
+      m.EvalBounds s br.bounds emptyEnv envPre ∧
+      evalForm m.sem.ops (m.liftS s) (m.liftS s) envPre br.preGuard ∧
+      (∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v)) ∧
+      renameState (swapPerm m.sp.gAlloc a b) s = s ∧
+      (∀ i, renameVal (swapPerm m.sp.gAlloc a b) (envUpd i) = envUpd i) ∧
+      (match br.allocVal with
+       | none => envUpd = envPre
+       | some _ => ∃ k : Fin (sizes m.sp.gAlloc), envUpd = push envPre (m.keyV k)) := by
+  let p := swapPerm m.sp.gAlloc a b
+  cases halloc : br.allocVal with
+  | none =>
+    simp only [halloc] at hupdTbl
+    obtain ⟨envPre, envUpd, hbounds, hpre, henv, _hpost, hupdFn, htblEq⟩ :=
+      step_none_tbl_update m s t br hrel halloc hupdTbl
+    have ha_s : m.tblEntry s a = m.emptyV := by unfold Model.tblEntry at hfreeAt ⊢; rwa [htblEq] at hfreeAt
+    have hb_s : m.tblEntry s b = m.emptyV := by unfold Model.tblEntry at hfreeBt ⊢; rwa [htblEq] at hfreeBt
+    have henvFixed := branch_env_fixed m s a b ha_s hb_s br envPre hbounds hpre hcb
+      hfreeS htotal hinj hmap helem
+    exact ⟨envPre, envUpd, hbounds, hpre, hupdFn, funext (hfreeS a b ha_s hb_s),
+      by rw [henv]; exact henvFixed, by simp only [halloc]; exact henv⟩
+  | some vExpr =>
+    simp only [halloc, Bool.and_eq_true] at hupdTbl
+    rcases hupdTbl with ⟨hne, hupdEq⟩
+    obtain ⟨envPre, envUpd, k, vVal, hbounds, hpre, _hvdef, hvne, _hkalloc,
+      henvUpd, _hpost, hupdFn, htbl⟩ :=
+      step_some_tbl_update m s t br vExpr hrel halloc hne hupdEq htotal
+    obtain ⟨ha_ne_k, ha_s⟩ := table_update_old_entry_empty m s t k vVal htotal htbl hvne hfreeAt
+    obtain ⟨hb_ne_k, hb_s⟩ := table_update_old_entry_empty m s t k vVal htotal htbl hvne hfreeBt
+    have hpreFixed := branch_env_fixed m s a b ha_s hb_s br envPre hbounds hpre hcb
+      hfreeS htotal hinj hmap helem
+    have hkeyFixed : renameVal p (m.keyV k) = m.keyV k := by
+      rw [Model.keyV, Val.rename_key]
+      exact congrArg Val.key (swapPerm_toFun_key_ne m.sp.gAlloc a b ⟨m.sp.gAlloc, k⟩
+        (fun h => ha_ne_k (by cases h; rfl)) (fun h => hb_ne_k (by cases h; rfl)))
+    have henvUpdFixed : ∀ i, renameVal p (envUpd i) = envUpd i := by
+      rw [henvUpd]; intro i
+      cases i with
+      | zero => simpa [push] using hkeyFixed
+      | succ j => simpa [push] using hpreFixed j
+    exact ⟨envPre, envUpd, hbounds, hpre, hupdFn, funext (hfreeS a b ha_s hb_s), henvUpdFixed,
+      by simp only [halloc]; exact ⟨k, henvUpd⟩⟩
+
+theorem step_freeOld {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
+    (m : Model d sizes V A consts) (s t : State V sizes A)
+    (br : StepBranch d consts.length V)
+    (hrel : m.StepBranchRel s t br)
+    (hupdTbl : (match br.allocVal with
+      | none => exprEqb (br.updates m.sp.tblVar) (.var (.inl m.sp.tblVar))
+      | some vExpr => exprNeqAtom m.sp.emptyAtom br.preGuard vExpr &&
+          exprEqb (br.updates m.sp.tblVar)
+            (.except (.var (.inl m.sp.tblVar)) (.localVar 0) (shiftExpr 2 vExpr))) = true)
+    (htotal : m.tblTotal s) :
+    ∀ l : Fin (sizes m.sp.gAlloc),
+      m.tblEntry t l = m.emptyV → m.tblEntry s l = m.emptyV := by
+  cases halloc : br.allocVal with
+  | none =>
+    simp only [halloc] at hupdTbl
+    obtain ⟨_, _, _, _, _, _, _, htblEq⟩ := step_none_tbl_update m s t br hrel halloc hupdTbl
+    intro l hl; unfold Model.tblEntry at hl ⊢; rwa [htblEq] at hl
+  | some vExpr =>
+    simp only [halloc, Bool.and_eq_true] at hupdTbl
+    obtain ⟨_, _, k, vVal, _, _, _, hvne, _, _, _, _, htbl⟩ :=
+      step_some_tbl_update m s t br vExpr hrel halloc hupdTbl.1 hupdTbl.2 htotal
+    intro l hl
+    exact (table_update_old_entry_empty m s t k vVal htotal htbl hvne hl).2
 
 
+/-! ### Section 8 proofs: shared `MapUpdKind` post-state entry characterizations -/
 
-/-! ### Section 8 proofs: map-default preservation (broadcast1) -/
-
-theorem evalExpr_fnConstruct_step {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A)
-    (dom body : Expr d V) :
-    evalExpr ops s t env (.fnConstruct dom body) =
-      Val.fnConstruct (evalExpr ops s t env dom)
-        (fun v => evalExprRec ops s t (fun _ => Val.err) (push env v) body) := rfl
-
-theorem md_broadcast1_preserved {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+theorem mapUpd_single0_spec {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
     (m : Model d sizes V A consts) (s t : State V sizes A)
     (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (md : MapDefaultSpec d V) (gOuter : Fin d) (msk : GroupMask d)
+    (k : Fin (sizes m.sp.gAlloc)) (mv : V) (valExpr : Expr d (ExtVar V consts.length))
+    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
+    (henvUpd : envUpd = push envPre (m.keyV k))
+    (hupd : br.updates mv = .except (.var (.inl mv)) (.localVar 0) valExpr)
+    (hsvOld : Val.isSingleValuedFn (s mv))
+    (hdomOld : Val.domain (s mv) = Val.groupSet (singleMask m.sp.gAlloc)) :
+    let val := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
+      (push envUpd (m.mapEntryFlat s mv k)) valExpr
+    (Val.isSingleValuedFn (t mv) ∧ Val.domain (t mv) = Val.groupSet (singleMask m.sp.gAlloc)) ∧
+    m.mapEntryFlat t mv k = val ∧
+    (∀ k' : Fin (sizes m.sp.gAlloc), k' ≠ k → m.mapEntryFlat t mv k' = m.mapEntryFlat s mv k') := by
+  intro val
+  have hmemK : Val.mem (m.keyV k) (Val.domain (s mv)) := by
+    rw [hdomOld]; exact mem_groupSet_single m.sp.gAlloc k
+  have hmapsK := Val.mapsTo_of_mem_domain hsvOld hmemK
+  have hlkK := Val.fnLookup_unique hmapsK (fun w hw => hsvOld.2 _ _ _ hw hmapsK)
+  have heval := eval_except_val m.sem.ops (m.liftS s) (m.liftS s) envUpd
+    (.var (.inl mv)) (.localVar 0) valExpr
+    (bv := s mv) (kv := m.keyV k) (old := m.mapEntryFlat s mv k) (val := val)
+    rfl (by rw [henvUpd]; rfl) hsvOld.1 hlkK rfl
+  have htval : t mv = Val.update (s mv) (m.keyV k) val := by
+    rw [hupdFn mv, hupd, heval]; simp only [hsvOld.1, hlkK, ↓reduceIte]
+  refine ⟨⟨by rw [htval]; exact Val.isSingleValuedFn_update hsvOld _ _,
+      by rw [htval]; exact (Val.domain_update hsvOld.1 _ _).trans hdomOld⟩, ?_, ?_⟩
+  · unfold Model.mapEntryFlat; rw [htval]
+    simpa [Model.keyV] using Val.apply_update_eq hsvOld hmemK val
+  · intro k' hkk
+    unfold Model.mapEntryFlat; rw [htval]
+    exact Val.apply_update_ne hsvOld (val_key_ne_of_ne hkk) val
+
+theorem mapUpd_broadcast1_spec {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
+    (m : Model d sizes V A consts) (s t : State V sizes A)
+    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
+    (k : Fin (sizes m.sp.gAlloc)) (mv : V) (gO : Fin d) (msk : GroupMask d)
     (valExpr : Expr d (ExtVar V consts.length))
     (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
     (henvUpd : envUpd = push envPre (m.keyV k))
-    (hupd : br.updates md.var =
-      .fnConstruct (.groupSet msk)
-        (.except (.fnApp (.var (.inl md.var)) (.localVar 0)) (.localVar 1) valExpr))
-    (hmask : maskEqb msk (singleMask gOuter) = true)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (hvne : vVal ≠ m.emptyV)
-    (htotal : m.tblTotal s)
-    (houter : md.outerSort = some gOuter)
-    (hmdTotal : m.mdTotal s md)
-    (hmdAt : ∀ l : Fin (sizes m.sp.gAlloc),
-      m.tblEntry s l = m.emptyV → m.mdAtKey s md l) :
-    m.mdTotal t md ∧
-    ∀ l : Fin (sizes m.sp.gAlloc), m.tblEntry t l = m.emptyV → m.mdAtKey t md l := by
-  have hmaskEq : msk = singleMask gOuter := maskEqb_sound hmask
-  have htot := hmdTotal
-  unfold Model.mdTotal at htot
-  rw [houter] at htot
-  have hsvOuter : Val.isSingleValuedFn (s md.var) := htot.1
-  have hdomOuter : Val.domain (s md.var) = Val.groupSet (singleMask gOuter) := htot.2.1
-  have hinner : ∀ o : Fin (sizes gOuter),
-      Val.isSingleValuedFn (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) ∧
-      Val.domain (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) =
-        Val.groupSet (singleMask m.sp.gAlloc) := htot.2.2
-  have hmemOuter : ∀ o : Fin (sizes gOuter),
-      Val.mem (Val.key ⟨gOuter, o⟩) (Val.domain (s md.var)) := by
-    intro o
-    rw [hdomOuter]
-    exact (Val.mem_groupSet_iff (singleMask gOuter) (Val.key ⟨gOuter, o⟩)).mpr
-      ⟨⟨gOuter, o⟩, by simp [singleMask], rfl⟩
-  -- body evaluation at each outer key
-  have hbodyO : ∀ o : Fin (sizes gOuter),
+    (hupd : br.updates mv = .fnConstruct (.groupSet msk)
+      (.except (.fnApp (.var (.inl mv)) (.localVar 0)) (.localVar 1) valExpr))
+    (hmask : maskEqb msk (singleMask gO) = true)
+    (hinner : ∀ o : Fin (sizes gO),
+      Val.isSingleValuedFn (Val.apply (s mv) (Val.key ⟨gO, o⟩)) ∧
+      Val.domain (Val.apply (s mv) (Val.key ⟨gO, o⟩)) = Val.groupSet (singleMask m.sp.gAlloc)) :
+    let valOf (o : Fin (sizes gO)) :=
       evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.key ⟨gOuter, o⟩))
-        (.except (.fnApp (.var (.inl md.var)) (.localVar 0)) (.localVar 1) valExpr) =
-        Val.update (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) (m.keyV k)
-          (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push (push envUpd (Val.key ⟨gOuter, o⟩))
-              (Val.apply (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) (m.keyV k))) valExpr) := by
+        (push (push envUpd (Val.key ⟨gO, o⟩)) (m.mapEntryOuter s mv (gO := gO) o k)) valExpr
+    (Val.isSingleValuedFn (t mv) ∧ Val.domain (t mv) = Val.groupSet (singleMask gO) ∧
+      ∀ o : Fin (sizes gO),
+        Val.isSingleValuedFn (Val.apply (t mv) (Val.key ⟨gO, o⟩)) ∧
+        Val.domain (Val.apply (t mv) (Val.key ⟨gO, o⟩)) = Val.groupSet (singleMask m.sp.gAlloc)) ∧
+    (∀ o : Fin (sizes gO), m.mapEntryOuter t mv (gO := gO) o k = valOf o) ∧
+    (∀ (o : Fin (sizes gO)) (k' : Fin (sizes m.sp.gAlloc)), k' ≠ k →
+      m.mapEntryOuter t mv (gO := gO) o k' = m.mapEntryOuter s mv (gO := gO) o k') := by
+  intro valOf
+  have hmaskEq := maskEqb_sound hmask
+  have hbodyO : ∀ o : Fin (sizes gO),
+      evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
+        (push envUpd (Val.key ⟨gO, o⟩))
+        (.except (.fnApp (.var (.inl mv)) (.localVar 0)) (.localVar 1) valExpr) =
+        Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k) (valOf o) := by
     intro o
-    have hbase : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.key ⟨gOuter, o⟩))
-        (.fnApp (.var (.inl md.var)) (.localVar 0)) =
-        Val.apply (s md.var) (Val.key ⟨gOuter, o⟩) := by
-      rfl
-    have hkey : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.key ⟨gOuter, o⟩)) (.localVar 1) = m.keyV k := by
-      simp only [evalExprRec, push]
-      rw [henvUpd]
-      rfl
     have hfn := (hinner o).1
-    have hdomInner := (hinner o).2
-    have hmemKey : Val.mem (m.keyV k)
-        (Val.domain (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩))) := by
-      rw [hdomInner]
-      exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-        ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩
-    have hmaps := Val.mapsTo_of_mem_domain hfn hmemKey
+    have hmemK : Val.mem (m.keyV k) (Val.domain (Val.apply (s mv) (Val.key ⟨gO, o⟩))) := by
+      rw [(hinner o).2]; exact mem_groupSet_single m.sp.gAlloc k
+    have hmaps := Val.mapsTo_of_mem_domain hfn hmemK
     have hlk := Val.fnLookup_unique hmaps (fun w hw => hfn.2 _ _ _ hw hmaps)
     have hex := eval_except_val m.sem.ops (m.liftS s) (m.liftS s)
-      (push envUpd (Val.key ⟨gOuter, o⟩))
-      (.fnApp (.var (.inl md.var)) (.localVar 0)) (.localVar 1) valExpr
-      hbase hkey hfn.1 hlk rfl
+      (push envUpd (Val.key ⟨gO, o⟩))
+      (.fnApp (.var (.inl mv)) (.localVar 0)) (.localVar 1) valExpr
+      (bv := Val.apply (s mv) (Val.key ⟨gO, o⟩)) (kv := m.keyV k)
+      (old := m.mapEntryOuter s mv (gO := gO) o k) (val := valOf o)
+      rfl (by simp only [evalExprRec, push]; rw [henvUpd]; rfl) hfn.1 hlk rfl
     simp only [hfn.1, hlk, ↓reduceIte] at hex
     simpa [evalExpr] using hex
-  have happlyO : ∀ o : Fin (sizes gOuter),
-      Val.apply (t md.var) (Val.key ⟨gOuter, o⟩) =
-        Val.update (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) (m.keyV k)
-          (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push (push envUpd (Val.key ⟨gOuter, o⟩))
-              (Val.apply (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) (m.keyV k))) valExpr) := by
-    intro o
-    rw [hupdFn md.var, hupd, hmaskEq, evalExpr_fnConstruct_step, evalExpr_groupSet']
-    rw [val_fnConstruct_groupSet_apply_gen gOuter _ o]
-    exact hbodyO o
-  have htval : t md.var = Val.fnConstruct (Val.groupSet (singleMask gOuter))
+  have htval : t mv = Val.fnConstruct (Val.groupSet (singleMask gO))
       (fun w => evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
         (push envUpd w)
-        (.except (.fnApp (.var (.inl md.var)) (.localVar 0)) (.localVar 1) valExpr)) := by
-    rw [hupdFn md.var, hupd, hmaskEq]
-    rfl
-  constructor
-  · unfold Model.mdTotal
-    rw [houter, htval]
-    refine ⟨val_fnConstruct_groupSet_singleValued_gen gOuter _, ?_, ?_⟩
-    · exact val_domain_fnConstruct_groupSet_gen gOuter _
-    · intro o
-      rw [val_fnConstruct_groupSet_apply_gen gOuter _ o, hbodyO o]
-      have hfn := (hinner o).1
-      have hdomInner := (hinner o).2
-      exact ⟨Val.isSingleValuedFn_update hfn (m.keyV k) _,
-        (Val.domain_update hfn.1 (m.keyV k) _).trans hdomInner⟩
-  · intro l hl
-    obtain ⟨hlk, hlOld⟩ := table_update_old_entry_empty m s t k vVal htotal htbl hvne hl
-    have hneKey : m.keyV l ≠ m.keyV k := fun heq => hlk (keyV_inj heq)
-    unfold Model.mdAtKey at hmdAt ⊢
-    rw [houter] at hmdAt ⊢
-    dsimp only at hmdAt ⊢
+        (.except (.fnApp (.var (.inl mv)) (.localVar 0)) (.localVar 1) valExpr)) := by
+    rw [hupdFn mv, hupd, hmaskEq]; rfl
+  have happlyO : ∀ o : Fin (sizes gO),
+      Val.apply (t mv) (Val.key ⟨gO, o⟩) =
+        Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k) (valOf o) := by
     intro o
-    rw [happlyO o]
-    have hfn := (hinner o).1
-    have hdomInner := (hinner o).2
-    have hneKey' : Val.key ⟨m.sp.gAlloc, l⟩ ≠ m.keyV k := by
-      simpa [Model.keyV] using hneKey
-    rw [Val.apply_update_ne hfn hneKey']
-    exact hmdAt l hlOld o
+    rw [htval, val_fnConstruct_groupSet_apply_gen gO _ o]
+    exact hbodyO o
+  refine ⟨⟨by rw [htval]; exact val_fnConstruct_groupSet_singleValued_gen gO _,
+      by rw [htval]; exact val_domain_fnConstruct_groupSet_gen gO _, fun o => ?_⟩,
+      fun o => ?_, fun o k' hkk => ?_⟩
+  · rw [happlyO o]
+    exact ⟨Val.isSingleValuedFn_update (hinner o).1 _ _,
+      (Val.domain_update (hinner o).1.1 _ _).trans (hinner o).2⟩
+  · unfold Model.mapEntryOuter; rw [happlyO o]
+    have hmemK : Val.mem (m.keyV k) (Val.domain (Val.apply (s mv) (Val.key ⟨gO, o⟩))) := by
+      rw [(hinner o).2]; exact mem_groupSet_single m.sp.gAlloc k
+    simpa [Model.keyV] using Val.apply_update_eq (hinner o).1 hmemK (valOf o)
+  · unfold Model.mapEntryOuter; rw [happlyO o]
+    exact Val.apply_update_ne (hinner o).1 (val_key_ne_of_ne hkk) (valOf o)
 
-
-
-/-! ### Section 8 proofs: map-default preservation (single1) -/
-
-theorem md_single1_preserved {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+theorem mapUpd_single1_spec {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
     (m : Model d sizes V A consts) (s t : State V sizes A)
     (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (md : MapDefaultSpec d V) (gOuter : Fin d) (idxDb : Nat)
+    (k : Fin (sizes m.sp.gAlloc)) (mv : V) (gO : Fin d) (idxDb : Nat) (o : Fin (sizes gO))
     (valExpr : Expr d (ExtVar V consts.length))
     (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
     (henvUpd : envUpd = push envPre (m.keyV k))
-    (hupd : br.updates md.var =
-      .except (.var (.inl md.var)) (.localVar idxDb)
-        (.except (.localVar 0) (.localVar 1) valExpr))
-    (hidxpos : idxDb > 0)
-    (hEval : m.EvalBounds s br.bounds emptyEnv envPre)
-    (hbound : isBoundOfSort br.bounds gOuter (idxDb - 1) = true)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (hvne : vVal ≠ m.emptyV)
-    (htotal : m.tblTotal s)
-    (houter : md.outerSort = some gOuter)
-    (hmdTotal : m.mdTotal s md)
-    (hmdAt : ∀ l : Fin (sizes m.sp.gAlloc),
-      m.tblEntry s l = m.emptyV → m.mdAtKey s md l) :
-    m.mdTotal t md ∧
-    ∀ l : Fin (sizes m.sp.gAlloc), m.tblEntry t l = m.emptyV → m.mdAtKey t md l := by
-  have hidxlt : idxDb - 1 < br.bounds.length := by
-    by_cases hlt : idxDb - 1 < br.bounds.length
-    · exact hlt
-    · exfalso
-      have hfalse : isBoundOfSort br.bounds gOuter (idxDb - 1) = false := by
-        unfold isBoundOfSort
-        simp [hlt]
-      rw [hfalse] at hbound
-      exact Bool.noConfusion hbound
-  obtain ⟨o, ho⟩ := isBoundOfSort_value m s hEval hidxlt hbound
-  obtain ⟨j, hj⟩ : ∃ j, idxDb = j + 1 := ⟨idxDb - 1, by omega⟩
-  have hjidx : j = idxDb - 1 := by omega
-  have hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err) envUpd
-      (.localVar idxDb) = Val.key ⟨gOuter, o⟩ := by
-    simp only [evalExprRec]
-    rw [henvUpd]
-    have hpush : push envPre (m.keyV k) (j + 1) = envPre j := rfl
-    rw [hj, hpush, hjidx]
-    exact ho
-  have htot := hmdTotal
-  unfold Model.mdTotal at htot ⊢
-  rw [houter] at htot
-  rw [houter]
-  have hsvOuter : Val.isSingleValuedFn (s md.var) := htot.1
-  have hdomOuter : Val.domain (s md.var) = Val.groupSet (singleMask gOuter) := htot.2.1
-  have hinner : ∀ o : Fin (sizes gOuter),
-      Val.isSingleValuedFn (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) ∧
-      Val.domain (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) =
-        Val.groupSet (singleMask m.sp.gAlloc) := htot.2.2
-  have hmemOuter : ∀ o : Fin (sizes gOuter),
-      Val.mem (Val.key ⟨gOuter, o⟩) (Val.domain (s md.var)) := by
-    intro o'
-    rw [hdomOuter]
-    exact (Val.mem_groupSet_iff (singleMask gOuter) (Val.key ⟨gOuter, o'⟩)).mpr
-      ⟨⟨gOuter, o'⟩, by simp [singleMask], rfl⟩
-  have hmapsO : Val.mapsTo (s md.var) (Val.key ⟨gOuter, o⟩)
-      (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) :=
-    Val.mapsTo_of_mem_domain hsvOuter (hmemOuter o)
+    (hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
+      envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩)
+    (hupd : br.updates mv = .except (.var (.inl mv)) (.localVar idxDb)
+      (.except (.localVar 0) (.localVar 1) valExpr))
+    (hsvOuter : Val.isSingleValuedFn (s mv))
+    (hdomOuter : Val.domain (s mv) = Val.groupSet (singleMask gO))
+    (hinner : ∀ o' : Fin (sizes gO),
+      Val.isSingleValuedFn (Val.apply (s mv) (Val.key ⟨gO, o'⟩)) ∧
+      Val.domain (Val.apply (s mv) (Val.key ⟨gO, o'⟩)) = Val.groupSet (singleMask m.sp.gAlloc)) :
+    let val := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
+      (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
+        (m.mapEntryOuter s mv (gO := gO) o k)) valExpr
+    (Val.isSingleValuedFn (t mv) ∧ Val.domain (t mv) = Val.groupSet (singleMask gO) ∧
+      ∀ o' : Fin (sizes gO),
+        Val.isSingleValuedFn (Val.apply (t mv) (Val.key ⟨gO, o'⟩)) ∧
+        Val.domain (Val.apply (t mv) (Val.key ⟨gO, o'⟩)) = Val.groupSet (singleMask m.sp.gAlloc)) ∧
+    m.mapEntryOuter t mv (gO := gO) o k = val ∧
+    (∀ (o' : Fin (sizes gO)) (k' : Fin (sizes m.sp.gAlloc)),
+      (o' ≠ o ∨ k' ≠ k) → m.mapEntryOuter t mv (gO := gO) o' k' = m.mapEntryOuter s mv (gO := gO) o' k') := by
+  intro val
+  have hmemOuterO : Val.mem (Val.key ⟨gO, o⟩) (Val.domain (s mv)) := by
+    rw [hdomOuter]; exact mem_groupSet_single gO o
+  have hmapsO := Val.mapsTo_of_mem_domain hsvOuter hmemOuterO
   have hlkO := Val.fnLookup_unique hmapsO (fun w hw => hsvOuter.2 _ _ _ hw hmapsO)
-  -- evaluate inner `.except`
+  have hfnO := (hinner o).1
+  have hmemK : Val.mem (m.keyV k) (Val.domain (Val.apply (s mv) (Val.key ⟨gO, o⟩))) := by
+    rw [(hinner o).2]; exact mem_groupSet_single m.sp.gAlloc k
+  have hmapsK := Val.mapsTo_of_mem_domain hfnO hmemK
+  have hlkK := Val.fnLookup_unique hmapsK (fun w hw => hfnO.2 _ _ _ hw hmapsK)
+  let innerNew := Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k) val
   have hinnerEval : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      (push envUpd (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)))
-      (.except (.localVar 0) (.localVar 1) valExpr) =
-      Val.update (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) (m.keyV k)
-        (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          (push (push envUpd (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)))
-            (Val.apply (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) (m.keyV k))) valExpr) := by
-    have hbase : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩))) (.localVar 0) =
-        Val.apply (s md.var) (Val.key ⟨gOuter, o⟩) := by rfl
-    have hkey : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩))) (.localVar 1) = m.keyV k := by
-      simp only [evalExprRec, push]
-      rw [henvUpd]
-      rfl
-    have hfn := (hinner o).1
-    have hdomInner := (hinner o).2
-    have hmemKey : Val.mem (m.keyV k)
-        (Val.domain (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩))) := by
-      rw [hdomInner]
-      exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-        ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩
-    have hmaps := Val.mapsTo_of_mem_domain hfn hmemKey
-    have hlk := Val.fnLookup_unique hmaps (fun w hw => hfn.2 _ _ _ hw hmaps)
+      (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
+      (.except (.localVar 0) (.localVar 1) valExpr) = innerNew := by
     have hex := eval_except_val m.sem.ops (m.liftS s) (m.liftS s)
-      (push envUpd (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)))
-      (.localVar 0) (.localVar 1) valExpr hbase hkey hfn.1 hlk rfl
-    simp only [hfn.1, hlk, ↓reduceIte] at hex
-    simpa [evalExpr] using hex
-  -- evaluate outer `.except`
+      (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
+      (.localVar 0) (.localVar 1) valExpr
+      (bv := Val.apply (s mv) (Val.key ⟨gO, o⟩)) (kv := m.keyV k)
+      (old := m.mapEntryOuter s mv (gO := gO) o k) (val := val)
+      rfl (by simp only [evalExprRec, push]; rw [henvUpd]; rfl) hfnO.1 hlkK rfl
+    simp only [hfnO.1, hlkK, ↓reduceIte] at hex
+    simpa [evalExpr, innerNew] using hex
   have houterEval := eval_except_val m.sem.ops (m.liftS s) (m.liftS s) envUpd
-    (.var (.inl md.var)) (.localVar idxDb)
-    (.except (.localVar 0) (.localVar 1) valExpr)
-    (bv := s md.var) (kv := Val.key ⟨gOuter, o⟩)
-    (old := Val.apply (s md.var) (Val.key ⟨gOuter, o⟩))
-    (val := Val.update (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) (m.keyV k)
-      (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push (push envUpd (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)))
-          (Val.apply (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) (m.keyV k))) valExpr))
-    (by rfl) hkeyO hsvOuter.1 hlkO (by
-      change evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)))
-        (.except (.localVar 0) (.localVar 1) valExpr) = _
-      exact hinnerEval)
-  have htval : t md.var = Val.update (s md.var) (Val.key ⟨gOuter, o⟩)
-      (Val.update (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) (m.keyV k)
-        (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          (push (push envUpd (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)))
-            (Val.apply (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) (m.keyV k))) valExpr)) := by
-    rw [hupdFn md.var, hupd, houterEval]
-    simp only [hsvOuter.1, hlkO, ↓reduceIte]
-  have happlyO : ∀ o' : Fin (sizes gOuter),
-      Val.apply (t md.var) (Val.key ⟨gOuter, o'⟩) =
-        if o' = o then
-          Val.update (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) (m.keyV k)
-            (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-              (push (push envUpd (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)))
-                (Val.apply (Val.apply (s md.var) (Val.key ⟨gOuter, o⟩)) (m.keyV k))) valExpr)
-        else Val.apply (s md.var) (Val.key ⟨gOuter, o'⟩) := by
-    intro o'
-    rw [htval]
+    (.var (.inl mv)) (.localVar idxDb) (.except (.localVar 0) (.localVar 1) valExpr)
+    (bv := s mv) (kv := Val.key ⟨gO, o⟩)
+    (old := Val.apply (s mv) (Val.key ⟨gO, o⟩)) (val := innerNew)
+    rfl hkeyO hsvOuter.1 hlkO hinnerEval
+  have htval : t mv = Val.update (s mv) (Val.key ⟨gO, o⟩) innerNew := by
+    rw [hupdFn mv, hupd, houterEval]; simp only [hsvOuter.1, hlkO, ↓reduceIte]
+  have happlyO : ∀ o' : Fin (sizes gO),
+      Val.apply (t mv) (Val.key ⟨gO, o'⟩) =
+        if o' = o then innerNew else Val.apply (s mv) (Val.key ⟨gO, o'⟩) := by
+    intro o'; rw [htval]
     by_cases hoo : o' = o
-    · subst o'
-      rw [Val.apply_update_eq hsvOuter (hmemOuter o)]
-      simp
-    · have hkeyne : (Val.key (A := A) ⟨gOuter, o'⟩ : Val sizes A) ≠ Val.key ⟨gOuter, o⟩ := by
-        intro heq
-        have hk := Val.key_inj heq
-        cases hk
-        exact hoo rfl
-      rw [Val.apply_update_ne hsvOuter hkeyne]
-      simp [hoo]
-  constructor
-  · dsimp only
-    refine ⟨?_, ?_, ?_⟩
-    · rw [htval]
-      exact Val.isSingleValuedFn_update hsvOuter _ _
-    · rw [htval]
-      exact (Val.domain_update hsvOuter.1 _ _).trans hdomOuter
-    · intro o'
-      rw [happlyO o']
-      by_cases hoo : o' = o
-      · subst o'
-        simp only [↓reduceIte]
-        exact ⟨Val.isSingleValuedFn_update (hinner o).1 _ _,
-          (Val.domain_update (hinner o).1.1 _ _).trans (hinner o).2⟩
-      · simp only [hoo, ↓reduceIte]
-        exact hinner o'
-  · intro l hl
-    obtain ⟨hlk, hlOld⟩ := table_update_old_entry_empty m s t k vVal htotal htbl hvne hl
-    have hneKey : m.keyV l ≠ m.keyV k := fun heq => hlk (keyV_inj heq)
-    unfold Model.mdAtKey at hmdAt ⊢
-    rw [houter] at hmdAt ⊢
-    dsimp only at hmdAt ⊢
-    intro o'
-    rw [happlyO o']
+    · subst o'; rw [Val.apply_update_eq hsvOuter hmemOuterO]; simp
+    · rw [Val.apply_update_ne hsvOuter (val_key_ne_of_ne hoo)]; simp [hoo]
+  refine ⟨⟨by rw [htval]; exact Val.isSingleValuedFn_update hsvOuter _ _,
+      by rw [htval]; exact (Val.domain_update hsvOuter.1 _ _).trans hdomOuter, fun o' => ?_⟩,
+      ?_, fun o' k' hne => ?_⟩
+  · rw [happlyO o']
     by_cases hoo : o' = o
-    · subst o'
-      simp only [↓reduceIte]
-      have hfn := (hinner o).1
-      have hneKey' : Val.key ⟨m.sp.gAlloc, l⟩ ≠ m.keyV k := by
-        simpa [Model.keyV] using hneKey
-      rw [Val.apply_update_ne hfn hneKey']
-      exact hmdAt l hlOld o
+    · subst o'; simp only [↓reduceIte]
+      exact ⟨Val.isSingleValuedFn_update hfnO _ _, (Val.domain_update hfnO.1 _ _).trans (hinner o).2⟩
+    · simp only [hoo, ↓reduceIte]; exact hinner o'
+  · unfold Model.mapEntryOuter; rw [happlyO o]; simp only [↓reduceIte, innerNew]
+    simpa [Model.keyV] using Val.apply_update_eq hfnO hmemK val
+  · unfold Model.mapEntryOuter; rw [happlyO o']
+    by_cases hoo : o' = o
+    · subst o'; simp only [↓reduceIte, innerNew]
+      have hkk : k' ≠ k := hne.resolve_left (fun h => h rfl)
+      exact Val.apply_update_ne hfnO (val_key_ne_of_ne hkk) val
     · simp only [hoo, ↓reduceIte]
-      exact hmdAt l hlOld o'
+
+/-! ### Section 8 proofs: shared `MapUpdKind` value-check extractors -/
+
+theorem mapVal_check_push2 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
+    (m : Model d sizes V A consts) (s : State V sizes A)
+    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
+    (vExpr valExpr : Expr d (ExtVar V consts.length))
+    (k : Fin (sizes m.sp.gAlloc)) (vVal oldVal : Val sizes A)
+    (valPath : List Nat) (sent : Nat)
+    (henvUpd : envUpd = push envPre (m.keyV k))
+    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
+    (hpre : evalForm m.sem.ops (m.liftS s) (m.liftS s) envPre br.preGuard)
+    (hpost : evalForm m.sem.ops (m.liftS s) (m.liftS s) envUpd br.postGuard)
+    (hExtract : @exprExtractsTo d (ExtVar V consts.length)
+      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
+      valExpr valPath (shiftExpr 2 vExpr) = true)
+    (hGuardNeq : @exprNeqAtom d (ExtVar V consts.length)
+      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
+      sent (.conj (shiftForm 2 br.preGuard) (shiftForm 1 br.postGuard)) valExpr = true) :
+    let val := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
+      (push envUpd oldVal) valExpr
+    val ≠ Val.atom (m.sem.ops.atomVal sent) ∧ applyPathVal m.sem.ops val valPath = vVal := by
+  intro val
+  let envRHS := push envUpd oldVal
+  constructor
+  · have hform : evalForm m.sem.ops (m.liftS s) (m.liftS s) envRHS
+        (.conj (shiftForm 2 br.preGuard) (shiftForm 1 br.postGuard)) := by
+      change evalForm m.sem.ops (m.liftS s) (m.liftS s) envRHS (shiftForm 2 br.preGuard) ∧
+        evalForm m.sem.ops (m.liftS s) (m.liftS s) envRHS (shiftForm 1 br.postGuard)
+      exact ⟨by simpa [envRHS, henvUpd, eval_shiftForm_push2] using hpre,
+        by simpa [envRHS, eval_shiftForm_push1] using hpost⟩
+    simpa [val, envRHS, evalExpr] using exprNeqAtom_sound_ext m.sem (m.liftS s) (m.liftS s) envRHS
+      sent (.conj (shiftForm 2 br.preGuard) (shiftForm 1 br.postGuard)) hform hGuardNeq
+  · have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envRHS
+      valPath valExpr (shiftExpr 2 vExpr) hExtract
+    have hsh : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envRHS (shiftExpr 2 vExpr) = vVal := by
+      rw [hvdef]; simpa [envRHS, henvUpd] using
+        eval_shiftExpr_push2 m.sem.ops (m.liftS s) (m.liftS s) envPre (m.keyV k) oldVal vExpr
+    rw [hsh] at he
+    simpa [val, envRHS, evalExpr] using he
+
+theorem mapVal_check_push3 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
+    (m : Model d sizes V A consts) (s : State V sizes A)
+    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
+    (vExpr valExpr : Expr d (ExtVar V consts.length))
+    (k : Fin (sizes m.sp.gAlloc)) (vVal w1 w2 : Val sizes A)
+    (valPath : List Nat) (sent : Nat)
+    (henvUpd : envUpd = push envPre (m.keyV k))
+    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
+    (hpre : evalForm m.sem.ops (m.liftS s) (m.liftS s) envPre br.preGuard)
+    (hpost : evalForm m.sem.ops (m.liftS s) (m.liftS s) envUpd br.postGuard)
+    (hExtract : @exprExtractsTo d (ExtVar V consts.length)
+      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
+      valExpr valPath (shiftExpr 3 vExpr) = true)
+    (hGuardNeq : @exprNeqAtom d (ExtVar V consts.length)
+      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
+      sent (.conj (shiftForm 3 br.preGuard) (shiftForm 2 br.postGuard)) valExpr = true) :
+    let val := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
+      (push (push envUpd w1) w2) valExpr
+    val ≠ Val.atom (m.sem.ops.atomVal sent) ∧ applyPathVal m.sem.ops val valPath = vVal := by
+  intro val
+  let envRHS := push (push envUpd w1) w2
+  constructor
+  · have hform : evalForm m.sem.ops (m.liftS s) (m.liftS s) envRHS
+        (.conj (shiftForm 3 br.preGuard) (shiftForm 2 br.postGuard)) := by
+      change evalForm m.sem.ops (m.liftS s) (m.liftS s) envRHS (shiftForm 3 br.preGuard) ∧
+        evalForm m.sem.ops (m.liftS s) (m.liftS s) envRHS (shiftForm 2 br.postGuard)
+      exact ⟨by simpa [envRHS, henvUpd, eval_shiftForm_push3] using hpre,
+        by simpa [envRHS, eval_shiftForm_push2] using hpost⟩
+    simpa [val, envRHS, evalExpr] using exprNeqAtom_sound_ext m.sem (m.liftS s) (m.liftS s) envRHS
+      sent (.conj (shiftForm 3 br.preGuard) (shiftForm 2 br.postGuard)) hform hGuardNeq
+  · have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envRHS
+      valPath valExpr (shiftExpr 3 vExpr) hExtract
+    have hsh : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envRHS (shiftExpr 3 vExpr) = vVal := by
+      rw [hvdef]; simpa [envRHS, henvUpd] using
+        eval_shiftExpr_push3 m.sem.ops (m.liftS s) (m.liftS s) envPre (m.keyV k) w1 w2 vExpr
+    rw [hsh] at he
+    simpa [val, envRHS, evalExpr] using he
 
 
-
-/-! ### Section 8 proofs: mapDefaultsHold preservation -/
+/-! ### Section 8 proofs: `mapDefaultsHold` and `step_core_valid` -/
 
 theorem step_mapDefaultsHold {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
@@ -6097,218 +6201,68 @@ theorem step_mapDefaultsHold {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     cases h : classifyMapUpd md.var md.outerSort br.allocVal.isSome br.bounds (br.updates md.var) with
     | none => simp [h] at hmdc
     | some k => exact ⟨k, rfl⟩
+  have hfreeOld := step_freeOld m s t br hrel hupdTbl htotal
   cases halloc : br.allocVal with
   | none =>
     simp only [halloc] at hupdTbl
-    have hupdExpr : br.updates m.sp.tblVar = .var (.inl m.sp.tblVar) :=
-      exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hupdTbl
-    unfold Model.StepBranchRel at hrel
-    rcases hrel with ⟨envPre, envUpd, hbounds, hpre, ha, hpost, hupdFn⟩
-    rw [halloc] at ha
-    simp only at ha
-    have hrel' := hupdExpr
-    have htblEq : t m.sp.tblVar = s m.sp.tblVar := by
-      rw [hupdFn m.sp.tblVar, hupdExpr]
-      rfl
-    have hfreeOld : ∀ l : Fin (sizes m.sp.gAlloc),
-        m.tblEntry t l = m.emptyV → m.tblEntry s l = m.emptyV := by
-      intro l hl
-      unfold Model.tblEntry at hl ⊢
-      rw [htblEq] at hl
-      exact hl
+    obtain ⟨_, envUpd, _, _, _, _, hupdFn, _⟩ := step_none_tbl_update m s t br hrel halloc hupdTbl
     simp only [halloc, Option.isSome_none] at hkind
-    -- only unchanged can classify with hasAlloc=false
     cases kind with
     | unchanged =>
-      have hchg := classifyMapUpd_unchanged hkind
-      have hpres := md_unchanged_preserved m s t br envUpd md hupdFn hchg hfreeOld hmdTotal hmdAt
-      exact ⟨hpres.1, hpres.2⟩
-    | single0 valExpr =>
-      obtain ⟨_, hhas, _⟩ := classifyMapUpd_single0 hkind
-      simp at hhas
-    | broadcast1 gOuter valExpr =>
-      obtain ⟨_, hhas, _⟩ := classifyMapUpd_broadcast1 hkind
-      simp at hhas
-    | single1 idx valExpr =>
-      obtain ⟨hhas, _⟩ := classifyMapUpd_single1 hkind
-      simp at hhas
+      have hupdEq : br.updates md.var = .var (.inl md.var) :=
+        exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) (classifyMapUpd_unchanged hkind)
+      have htval : t md.var = s md.var := by rw [hupdFn md.var, hupdEq]; rfl
+      exact ⟨by unfold Model.mdTotal at hmdTotal ⊢; rwa [htval],
+        fun l hl => by unfold Model.mdAtKey at hmdAt ⊢; rw [htval]; exact hmdAt l (hfreeOld l hl)⟩
+    | single0 _ => obtain ⟨_, hh, _⟩ := classifyMapUpd_single0 hkind; simp at hh
+    | broadcast1 _ _ => obtain ⟨_, hh, _⟩ := classifyMapUpd_broadcast1 hkind; simp at hh
+    | single1 _ _ => obtain ⟨hh, _⟩ := classifyMapUpd_single1 hkind; simp at hh
   | some vExpr =>
     simp only [halloc, Bool.and_eq_true] at hupdTbl
-    rcases hupdTbl with ⟨hne, hupdEq⟩
-    obtain ⟨envPre, envUpd, k, vVal, hbounds, hpre, hvdef, hvne, hkalloc,
-      henvUpd, hpost, hupdFn, htbl⟩ :=
-      step_some_tbl_update m s t br vExpr hrel halloc hne hupdEq htotal
+    obtain ⟨envPre, envUpd, k, vVal, hbounds, _, _, hvne, _, henvUpd, _, hupdFn, htbl⟩ :=
+      step_some_tbl_update m s t br vExpr hrel halloc hupdTbl.1 hupdTbl.2 htotal
     simp only [halloc, Option.isSome_some] at hkind
     cases kind with
     | unchanged =>
-      have hchg := classifyMapUpd_unchanged hkind
-      have hfreeOld : ∀ l : Fin (sizes m.sp.gAlloc),
-          m.tblEntry t l = m.emptyV → m.tblEntry s l = m.emptyV := by
-        intro l hl
-        exact (table_update_old_entry_empty m s t k vVal htotal htbl hvne hl).2
-      have hpres := md_unchanged_preserved m s t br envUpd md hupdFn hchg hfreeOld hmdTotal hmdAt
-      exact ⟨hpres.1, hpres.2⟩
+      have hupdEq : br.updates md.var = .var (.inl md.var) :=
+        exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) (classifyMapUpd_unchanged hkind)
+      have htval : t md.var = s md.var := by rw [hupdFn md.var, hupdEq]; rfl
+      exact ⟨by unfold Model.mdTotal at hmdTotal ⊢; rwa [htval],
+        fun l hl => by unfold Model.mdAtKey at hmdAt ⊢; rw [htval]; exact hmdAt l (hfreeOld l hl)⟩
     | single0 valExpr =>
       obtain ⟨houter, _, v, hupdShape, hv⟩ := classifyMapUpd_single0 hkind
       subst v
-      have hpres := md_single0_preserved m s t br envPre envUpd k vVal md valExpr
-        (by simp [halloc]) hupdFn henvUpd hupdShape htbl hvne htotal houter hmdTotal hmdAt
-      exact ⟨hpres.1, hpres.2⟩
-    | broadcast1 gOuter valExpr =>
-      obtain ⟨houter, _, msk, v, hupdShape, hmask, hv⟩ :=
-        classifyMapUpd_broadcast1 hkind
+      unfold Model.mdTotal at hmdTotal ⊢; rw [houter] at hmdTotal ⊢
+      obtain ⟨htotT, _, hother⟩ := mapUpd_single0_spec m s t br envPre envUpd k md.var valExpr
+        hupdFn henvUpd hupdShape hmdTotal.1 hmdTotal.2
+      refine ⟨htotT, fun l hl => ?_⟩
+      obtain ⟨hlk, hlOld⟩ := table_update_old_entry_empty m s t k vVal htotal htbl hvne hl
+      unfold Model.mdAtKey at hmdAt ⊢; rw [houter] at hmdAt ⊢
+      simpa [Model.mapEntryFlat] using (hother l hlk).trans (hmdAt l hlOld)
+    | broadcast1 gO valExpr =>
+      obtain ⟨houter, _, msk, v, hupdShape, hmask, hv⟩ := classifyMapUpd_broadcast1 hkind
       subst v
-      have hpres := md_broadcast1_preserved m s t br envPre envUpd k vVal md gOuter msk
-        valExpr hupdFn henvUpd hupdShape hmask htbl hvne htotal houter hmdTotal hmdAt
-      exact ⟨hpres.1, hpres.2⟩
+      unfold Model.mdTotal at hmdTotal ⊢; rw [houter] at hmdTotal ⊢
+      obtain ⟨htotT, _, hother⟩ := mapUpd_broadcast1_spec m s t br envPre envUpd k md.var gO msk
+        valExpr hupdFn henvUpd hupdShape hmask hmdTotal.2.2
+      refine ⟨htotT, fun l hl => ?_⟩
+      obtain ⟨hlk, hlOld⟩ := table_update_old_entry_empty m s t k vVal htotal htbl hvne hl
+      unfold Model.mdAtKey at hmdAt ⊢; rw [houter] at hmdAt ⊢
+      intro o
+      simpa [Model.mapEntryOuter] using (hother o l hlk).trans (hmdAt l hlOld o)
     | single1 idx valExpr =>
-      obtain ⟨_, gOuter, v1, idxDb, houter, hupdShape, hv1, hidxpos, hbound, hidx⟩ :=
+      obtain ⟨_, gO, v1, idxDb, houter, hupdShape, hv1, hidxpos, hbound, _⟩ :=
         classifyMapUpd_single1 hkind
       subst v1
-      have hpres := md_single1_preserved m s t br envPre envUpd k vVal md gOuter idxDb
-        valExpr hupdFn henvUpd hupdShape hidxpos hbounds hbound htbl hvne htotal
-        houter hmdTotal hmdAt
-      exact ⟨hpres.1, hpres.2⟩
-
-
-/-! ### Section 8 proofs: set-update classification shapes -/
-
-theorem classifySetUpd_unchanged {d cLen : Nat} {V : Type} [DecidableEq V]
-    {ev : V} {outerSort : Option (Fin d)} {hasAlloc : Bool}
-    {bounds : List (StepBound d cLen V)} {upd : Expr d (ExtVar V cLen)}
-    (h : classifySetUpd ev outerSort hasAlloc bounds upd = some .unchanged) :
-    exprEqb upd (.var (.inl ev)) = true := by
-  unfold classifySetUpd at h
-  by_cases hfirst : exprEqb upd (.var (.inl ev)) = true
-  · exact hfirst
-  · have hfalse : exprEqb upd (.var (.inl ev)) = false := by
-      cases hb : exprEqb upd (.var (.inl ev)) <;> simp_all
-    simp only [hfalse, Bool.false_eq_true, ↓reduceIte] at h
-    cases houter : outerSort <;> simp only [houter] at h
-    all_goals (repeat (first | split at h | simp_all))
-
-theorem classifySetUpd_add0 {d cLen : Nat} {V : Type} [DecidableEq V]
-    {ev : V} {outerSort : Option (Fin d)} {hasAlloc : Bool}
-    {bounds : List (StepBound d cLen V)} {upd : Expr d (ExtVar V cLen)}
-    {elem : Expr d (ExtVar V cLen)}
-    (h : classifySetUpd ev outerSort hasAlloc bounds upd = some (.add0 elem)) :
-    outerSort = none ∧
-    ∃ v : V, upd = .cup (.var (.inl v)) (.setEnum [elem]) ∧ v = ev := by
-  unfold classifySetUpd at h
-  by_cases hfirst : exprEqb upd (.var (.inl ev)) = true
-  · simp only [hfirst, ↓reduceIte] at h
-    simp at h
-  · have hfalse : exprEqb upd (.var (.inl ev)) = false := by
-      cases hb : exprEqb upd (.var (.inl ev)) <;> simp_all
-    simp only [hfalse, Bool.false_eq_true, ↓reduceIte] at h
-    cases outerSort with
-    | none =>
-      simp only at h
-      cases upd with
-      | cup a b =>
-        cases a with
-        | var av =>
-          cases av with
-          | inl v =>
-            cases b with
-            | setEnum xs =>
-              cases xs with
-              | nil => simp at h
-              | cons e rest =>
-                cases rest with
-                | nil =>
-                  simp only at h
-                  split at h
-                  · rename_i hbeq
-                    injection h with hkind
-                    cases hkind
-                    exact ⟨rfl, v, rfl, beq_iff_eq.mp hbeq⟩
-                  · simp at h
-                | cons _ _ => simp at h
-            | _ => repeat (first | split at h | simp_all)
-          | inr _ => simp at h
-        | _ => repeat (first | split at h | simp_all)
-      | _ => repeat (first | split at h | simp_all)
-    | some g => repeat (first | split at h | simp_all)
-
-theorem classifySetUpd_rem0 {d cLen : Nat} {V : Type} [DecidableEq V]
-    {ev : V} {outerSort : Option (Fin d)} {hasAlloc : Bool}
-    {bounds : List (StepBound d cLen V)} {upd : Expr d (ExtVar V cLen)}
-    {elem : Expr d (ExtVar V cLen)}
-    (h : classifySetUpd ev outerSort hasAlloc bounds upd = some (.rem0 elem)) :
-    outerSort = none ∧
-    ∃ v : V, upd = .setMinus (.var (.inl v)) (.setEnum [elem]) ∧ v = ev := by
-  unfold classifySetUpd at h
-  by_cases hfirst : exprEqb upd (.var (.inl ev)) = true
-  · simp only [hfirst, ↓reduceIte] at h
-    simp at h
-  · have hfalse : exprEqb upd (.var (.inl ev)) = false := by
-      cases hb : exprEqb upd (.var (.inl ev)) <;> simp_all
-    simp only [hfalse, Bool.false_eq_true, ↓reduceIte] at h
-    cases outerSort with
-    | none =>
-      simp only at h
-      cases upd with
-      | setMinus a b =>
-        cases a with
-        | var av =>
-          cases av with
-          | inl v =>
-            cases b with
-            | setEnum xs =>
-              cases xs with
-              | nil => simp at h
-              | cons e rest =>
-                cases rest with
-                | nil =>
-                  simp only at h
-                  split at h
-                  · rename_i hbeq
-                    injection h with hkind
-                    cases hkind
-                    exact ⟨rfl, v, rfl, beq_iff_eq.mp hbeq⟩
-                  · simp at h
-                | cons _ _ => simp at h
-            | _ => repeat (first | split at h | simp_all)
-          | inr _ => simp at h
-        | _ => repeat (first | split at h | simp_all)
-      | _ => repeat (first | split at h | simp_all)
-    | some g => repeat (first | split at h | simp_all)
-
-
-
-theorem classifySetUpd_broadcastAdd1 {d cLen : Nat} {V : Type} [DecidableEq V]
-    {ev : V} {outerSort : Option (Fin d)} {hasAlloc : Bool}
-    {bounds : List (StepBound d cLen V)} {upd : Expr d (ExtVar V cLen)}
-    {gOuter : Fin d} {elem : Expr d (ExtVar V cLen)}
-    (h : classifySetUpd ev outerSort hasAlloc bounds upd = some (.broadcastAdd1 gOuter elem)) :
-    outerSort = some gOuter ∧
-    ∃ (m : GroupMask d) (v : V),
-      upd = .fnConstruct (.groupSet m)
-          (.cup (.fnApp (.var (.inl v)) (.localVar 0)) (.setEnum [elem])) ∧
-      maskEqb m (singleMask gOuter) = true ∧ v = ev := by
-  unfold classifySetUpd at h
-  by_cases hfirst : exprEqb upd (.var (.inl ev)) = true
-  · simp only [hfirst, ↓reduceIte] at h
-    simp at h
-  · have hfalse : exprEqb upd (.var (.inl ev)) = false := by
-      cases hb : exprEqb upd (.var (.inl ev)) <;> simp_all
-    simp only [hfalse, Bool.false_eq_true, ↓reduceIte] at h
-    cases outerSort with
-    | none => simp only at h; repeat (first | split at h | simp_all)
-    | some g =>
-      simp only at h
-      split at h
-      · split at h
-        · simp_all
-        · cases h
-      · split at h <;> simp_all
-      · split at h <;> simp_all
-      · simp at h
-
-
-
-/-! ### Section 8 proofs: combined core step invariant -/
+      obtain ⟨o, hkeyO⟩ := eval_localVar_bound_push m s hbounds henvUpd (by omega) hbound
+      unfold Model.mdTotal at hmdTotal ⊢; rw [houter] at hmdTotal ⊢
+      obtain ⟨htotT, _, hother⟩ := mapUpd_single1_spec m s t br envPre envUpd k md.var gO idxDb o
+        valExpr hupdFn henvUpd hkeyO hupdShape hmdTotal.1 hmdTotal.2.1 hmdTotal.2.2
+      refine ⟨htotT, fun l hl => ?_⟩
+      obtain ⟨hlk, hlOld⟩ := table_update_old_entry_empty m s t k vVal htotal htbl hvne hl
+      unfold Model.mdAtKey at hmdAt ⊢; rw [houter] at hmdAt ⊢
+      intro o'
+      simpa [Model.mapEntryOuter] using (hother o' l (Or.inr hlk)).trans (hmdAt l hlOld o')
 
 theorem step_core_valid {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
@@ -6339,34 +6293,145 @@ theorem step_core_valid {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     cases halloc : br.allocVal with
     | none =>
       simp only [halloc] at hupdTbl
-      obtain ⟨envPre, envUpd, hbounds, hpre, henv, hpost, hupdFn, htblEq⟩ :=
-        step_none_tbl_update m s t br hrel halloc hupdTbl
-      constructor
-      · unfold Model.tblTotal
-        rw [htblEq]
-        exact htotal
-      · intro k1 k2 hne heq
-        apply hinj k1 k2
-        · unfold Model.tblEntry at hne ⊢
-          rw [htblEq] at hne
-          exact hne
-        · unfold Model.tblEntry at heq ⊢
-          rw [htblEq] at heq
-          exact heq
+      obtain ⟨_, _, _, _, _, _, _, htblEq⟩ := step_none_tbl_update m s t br hrel halloc hupdTbl
+      exact ⟨by unfold Model.tblTotal; rwa [htblEq], fun k1 k2 hne heq =>
+        hinj k1 k2 (by unfold Model.tblEntry at hne ⊢; rwa [htblEq] at hne)
+          (by unfold Model.tblEntry at heq ⊢; rwa [htblEq] at heq)⟩
     | some vExpr =>
       simp only [halloc, Bool.and_eq_true] at hupdTbl
-      rcases hupdTbl with ⟨hne, hupdEq⟩
-      exact step_some_tbl_inv m s t br vExpr hrel halloc hne hupdEq htotal hinj
-  have hfreeT : m.freeSwap t := by
-    intro a b ha hb
-    exact step_freeSwap m s t br a b hrel ha hb hfree htotal hinj hmap helem
-      hconsts hcb hupdTbl
-  have hmapT : m.mapDefaultsHold t :=
-    step_mapDefaultsHold m s t br hrel hupdTbl htotal hmap hmapClass
-  have hlastT : m.lastValid t :=
-    step_lastValid m s t br hrel hlast hlastV
-  exact ⟨htblInv.1, htblInv.2, hfreeT, hmapT, hlastT⟩
+      exact step_some_tbl_inv m s t br vExpr hrel halloc hupdTbl.1 hupdTbl.2 htotal hinj
+  exact ⟨htblInv.1, htblInv.2,
+    fun a b ha hb => step_freeSwap m s t br a b hrel ha hb hfree htotal hinj hmap helem
+      hconsts hcb hupdTbl,
+    step_mapDefaultsHold m s t br hrel hupdTbl htotal hmap hmapClass,
+    step_lastValid m s t br hrel hlast hlastV⟩
 
+
+/-! ### Section 8 proofs: set-update classification & shared `SetUpdKind` characterizations -/
+
+theorem classifySetUpd_unchanged {d cLen : Nat} {V : Type} [DecidableEq V]
+    {ev : V} {outerSort : Option (Fin d)} {hasAlloc : Bool}
+    {bounds : List (StepBound d cLen V)} {upd : Expr d (ExtVar V cLen)}
+    (h : classifySetUpd ev outerSort hasAlloc bounds upd = some .unchanged) :
+    exprEqb upd (.var (.inl ev)) = true := by
+  unfold classifySetUpd at h
+  by_cases hfirst : exprEqb upd (.var (.inl ev)) = true
+  · exact hfirst
+  · have hfalse : exprEqb upd (.var (.inl ev)) = false := by
+      cases hb : exprEqb upd (.var (.inl ev)) <;> simp_all
+    simp only [hfalse, Bool.false_eq_true, ↓reduceIte] at h
+    cases houter : outerSort <;> simp only [houter] at h
+    all_goals (repeat (first | split at h | simp_all))
+
+theorem classifySetUpd_add0 {d cLen : Nat} {V : Type} [DecidableEq V]
+    {ev : V} {outerSort : Option (Fin d)} {hasAlloc : Bool}
+    {bounds : List (StepBound d cLen V)} {upd : Expr d (ExtVar V cLen)}
+    {elem : Expr d (ExtVar V cLen)}
+    (h : classifySetUpd ev outerSort hasAlloc bounds upd = some (.add0 elem)) :
+    outerSort = none ∧
+    ∃ v : V, upd = .cup (.var (.inl v)) (.setEnum [elem]) ∧ v = ev := by
+  unfold classifySetUpd at h
+  by_cases hfirst : exprEqb upd (.var (.inl ev)) = true
+  · simp [hfirst] at h
+  · have hfalse : exprEqb upd (.var (.inl ev)) = false := by
+      cases hb : exprEqb upd (.var (.inl ev)) <;> simp_all
+    simp only [hfalse, Bool.false_eq_true, ↓reduceIte] at h
+    cases outerSort with
+    | none =>
+      simp only at h
+      cases upd with
+      | cup a b =>
+        cases a with
+        | var av =>
+          cases av with
+          | inl v =>
+            cases b with
+            | setEnum xs =>
+              cases xs with
+              | nil => simp at h
+              | cons e rest =>
+                cases rest with
+                | nil =>
+                  simp only at h
+                  split at h
+                  · rename_i hbeq; injection h with hkind; cases hkind
+                    exact ⟨rfl, v, rfl, beq_iff_eq.mp hbeq⟩
+                  · simp at h
+                | cons _ _ => simp at h
+            | _ => repeat (first | split at h | simp_all)
+          | inr _ => simp at h
+        | _ => repeat (first | split at h | simp_all)
+      | _ => repeat (first | split at h | simp_all)
+    | some _ => repeat (first | split at h | simp_all)
+
+theorem classifySetUpd_rem0 {d cLen : Nat} {V : Type} [DecidableEq V]
+    {ev : V} {outerSort : Option (Fin d)} {hasAlloc : Bool}
+    {bounds : List (StepBound d cLen V)} {upd : Expr d (ExtVar V cLen)}
+    {elem : Expr d (ExtVar V cLen)}
+    (h : classifySetUpd ev outerSort hasAlloc bounds upd = some (.rem0 elem)) :
+    outerSort = none ∧
+    ∃ v : V, upd = .setMinus (.var (.inl v)) (.setEnum [elem]) ∧ v = ev := by
+  unfold classifySetUpd at h
+  by_cases hfirst : exprEqb upd (.var (.inl ev)) = true
+  · simp [hfirst] at h
+  · have hfalse : exprEqb upd (.var (.inl ev)) = false := by
+      cases hb : exprEqb upd (.var (.inl ev)) <;> simp_all
+    simp only [hfalse, Bool.false_eq_true, ↓reduceIte] at h
+    cases outerSort with
+    | none =>
+      simp only at h
+      cases upd with
+      | setMinus a b =>
+        cases a with
+        | var av =>
+          cases av with
+          | inl v =>
+            cases b with
+            | setEnum xs =>
+              cases xs with
+              | nil => simp at h
+              | cons e rest =>
+                cases rest with
+                | nil =>
+                  simp only at h
+                  split at h
+                  · rename_i hbeq; injection h with hkind; cases hkind
+                    exact ⟨rfl, v, rfl, beq_iff_eq.mp hbeq⟩
+                  · simp at h
+                | cons _ _ => simp at h
+            | _ => repeat (first | split at h | simp_all)
+          | inr _ => simp at h
+        | _ => repeat (first | split at h | simp_all)
+      | _ => repeat (first | split at h | simp_all)
+    | some _ => repeat (first | split at h | simp_all)
+
+theorem classifySetUpd_broadcastAdd1 {d cLen : Nat} {V : Type} [DecidableEq V]
+    {ev : V} {outerSort : Option (Fin d)} {hasAlloc : Bool}
+    {bounds : List (StepBound d cLen V)} {upd : Expr d (ExtVar V cLen)}
+    {gOuter : Fin d} {elem : Expr d (ExtVar V cLen)}
+    (h : classifySetUpd ev outerSort hasAlloc bounds upd = some (.broadcastAdd1 gOuter elem)) :
+    outerSort = some gOuter ∧
+    ∃ (m : GroupMask d) (v : V),
+      upd = .fnConstruct (.groupSet m)
+          (.cup (.fnApp (.var (.inl v)) (.localVar 0)) (.setEnum [elem])) ∧
+      maskEqb m (singleMask gOuter) = true ∧ v = ev := by
+  unfold classifySetUpd at h
+  by_cases hfirst : exprEqb upd (.var (.inl ev)) = true
+  · simp [hfirst] at h
+  · have hfalse : exprEqb upd (.var (.inl ev)) = false := by
+      cases hb : exprEqb upd (.var (.inl ev)) <;> simp_all
+    simp only [hfalse, Bool.false_eq_true, ↓reduceIte] at h
+    cases outerSort with
+    | none => simp only at h; repeat (first | split at h | simp_all)
+    | some g =>
+      simp only at h
+      split at h
+      · split at h
+        · simp_all
+        · cases h
+      · split at h <;> simp_all
+      · split at h <;> simp_all
+      · simp at h
 
 theorem classifySetUpd_singleAdd1 {d cLen : Nat} {V : Type} [DecidableEq V]
     {ev : V} {outerSort : Option (Fin d)} {hasAlloc : Bool}
@@ -6383,8 +6448,7 @@ theorem classifySetUpd_singleAdd1 {d cLen : Nat} {V : Type} [DecidableEq V]
       idx = idxDb - (if hasAlloc = true then 1 else 0) := by
   unfold classifySetUpd at h
   by_cases hfirst : exprEqb upd (.var (.inl ev)) = true
-  · simp only [hfirst, ↓reduceIte] at h
-    simp at h
+  · simp [hfirst] at h
   · have hfalse : exprEqb upd (.var (.inl ev)) = false := by
       cases hb : exprEqb upd (.var (.inl ev)) <;> simp_all
     simp only [hfalse, Bool.false_eq_true, ↓reduceIte] at h
@@ -6398,17 +6462,15 @@ theorem classifySetUpd_singleAdd1 {d cLen : Nat} {V : Type} [DecidableEq V]
         by_cases hb : ((v1 == ev) && decide ((if hasAlloc = true then 1 else 0) ≤ idxDb) &&
             isBoundOfSort bounds g (idxDb - (if hasAlloc = true then 1 else 0))) = true
         · simp only [hb, ↓reduceIte] at h
-          injection h with hk
-          cases hk
+          injection h with hk; cases hk
           simp only [Bool.and_eq_true, decide_eq_true_eq] at hb
           rcases hb with ⟨⟨hvbeq, hidx⟩, hsort⟩
           exact ⟨g, v1, idxDb, rfl, rfl, beq_iff_eq.mp hvbeq, hidx, hsort, rfl⟩
         · have hbf : ((v1 == ev) && decide ((if hasAlloc = true then 1 else 0) ≤ idxDb) &&
-            isBoundOfSort bounds g (idxDb - (if hasAlloc = true then 1 else 0))) = false := by
+              isBoundOfSort bounds g (idxDb - (if hasAlloc = true then 1 else 0))) = false := by
             cases hx : ((v1 == ev) && decide ((if hasAlloc = true then 1 else 0) ≤ idxDb) &&
               isBoundOfSort bounds g (idxDb - (if hasAlloc = true then 1 else 0))) <;> simp_all
-          simp only [hbf, Bool.false_eq_true, ↓reduceIte] at h
-          cases h
+          simp only [hbf, Bool.false_eq_true, ↓reduceIte] at h; cases h
       · simp_all
       · simp_all
 
@@ -6427,8 +6489,7 @@ theorem classifySetUpd_singleRem1 {d cLen : Nat} {V : Type} [DecidableEq V]
       idx = idxDb - (if hasAlloc = true then 1 else 0) := by
   unfold classifySetUpd at h
   by_cases hfirst : exprEqb upd (.var (.inl ev)) = true
-  · simp only [hfirst, ↓reduceIte] at h
-    simp at h
+  · simp [hfirst] at h
   · have hfalse : exprEqb upd (.var (.inl ev)) = false := by
       cases hb : exprEqb upd (.var (.inl ev)) <;> simp_all
     simp only [hfalse, Bool.false_eq_true, ↓reduceIte] at h
@@ -6443,1091 +6504,226 @@ theorem classifySetUpd_singleRem1 {d cLen : Nat} {V : Type} [DecidableEq V]
         by_cases hb : ((v1 == ev) && decide ((if hasAlloc = true then 1 else 0) ≤ idxDb) &&
             isBoundOfSort bounds g (idxDb - (if hasAlloc = true then 1 else 0))) = true
         · simp only [hb, ↓reduceIte] at h
-          injection h with hk
-          cases hk
+          injection h with hk; cases hk
           simp only [Bool.and_eq_true, decide_eq_true_eq] at hb
           rcases hb with ⟨⟨hvbeq, hidx⟩, hsort⟩
           exact ⟨g, v1, idxDb, rfl, rfl, beq_iff_eq.mp hvbeq, hidx, hsort, rfl⟩
         · have hbf : ((v1 == ev) && decide ((if hasAlloc = true then 1 else 0) ≤ idxDb) &&
-            isBoundOfSort bounds g (idxDb - (if hasAlloc = true then 1 else 0))) = false := by
+              isBoundOfSort bounds g (idxDb - (if hasAlloc = true then 1 else 0))) = false := by
             cases hx : ((v1 == ev) && decide ((if hasAlloc = true then 1 else 0) ≤ idxDb) &&
               isBoundOfSort bounds g (idxDb - (if hasAlloc = true then 1 else 0))) <;> simp_all
-          simp only [hbf, Bool.false_eq_true, ↓reduceIte] at h
-          cases h
+          simp only [hbf, Bool.false_eq_true, ↓reduceIte] at h; cases h
       · simp_all
 
-
-/-! ### Section 8 proofs: elemFixedHold preservation (unchanged) -/
-
-theorem ef_unchanged_preserved {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+theorem ef_outer_except_spec {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
     (m : Model d sizes V A consts) (s t : State V sizes A)
     (br : StepBranch d consts.length V) (envUpd : Env sizes A)
-    (ef : ElemFixedSpec d V)
+    (sv : V) (gO : Fin d) (idxDb : Nat) (o : Fin (sizes gO))
+    (rhsExpr : Expr d (ExtVar V consts.length))
     (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (hupd : exprEqb (br.updates ef.var) (.var (.inl ef.var)) = true)
-    (hfreeOld : ∀ l : Fin (sizes m.sp.gAlloc),
-      m.tblEntry t l = m.emptyV → m.tblEntry s l = m.emptyV)
-    (htot : m.efTotal s ef)
-    (hfix : ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry s a = m.emptyV) (hb : m.tblEntry s b = m.emptyV),
-      m.efFixedAt s ef a b ha hb) :
-    m.efTotal t ef ∧
-    ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry t a = m.emptyV) (hb : m.tblEntry t b = m.emptyV),
-      m.efFixedAt t ef a b ha hb := by
-  have hupdExpr : br.updates ef.var = .var (.inl ef.var) :=
-    exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hupd
-  have htval : t ef.var = s ef.var := by
-    rw [hupdFn ef.var, hupdExpr]
-    rfl
-  constructor
-  · unfold Model.efTotal at htot ⊢
-    rw [htval]
-    exact htot
-  · intro a b ha hb
-    unfold Model.efFixedAt at hfix ⊢
-    rw [htval]
-    exact hfix a b (hfreeOld a ha) (hfreeOld b hb)
-
-
-/-! ### Section 8 proofs: elemFixedHold preservation (add0) -/
-
-theorem evalExpr_cup' {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A)
-    (a b : Expr d V) :
-    evalExpr ops s t env (.cup a b) = Val.cup (evalExpr ops s t env a) (evalExpr ops s t env b) := rfl
-
-theorem evalExpr_setEnum_single' {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A)
-    (e : Expr d V) :
-    evalExpr ops s t env (.setEnum [e]) = Val.set [evalExpr ops s t env e] := rfl
-
-theorem ef_add0_preserved {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
-    (ef : ElemFixedSpec d V) (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (hupd : br.updates ef.var =
-      .cup (.var (.inl ef.var)) (.setEnum [elemExpr]))
-    (houter : ef.outerSort = none)
-    (hfreeOld : ∀ l : Fin (sizes m.sp.gAlloc),
-      m.tblEntry t l = m.emptyV → m.tblEntry s l = m.emptyV)
-    (helemFix : ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (_ha : m.tblEntry t a = m.emptyV) (_hb : m.tblEntry t b = m.emptyV),
-      renameVal (swapPerm m.sp.gAlloc a b)
-        (evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr) =
-      evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr)
-    (htot : m.efTotal s ef)
-    (hfix : ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry s a = m.emptyV) (hb : m.tblEntry s b = m.emptyV),
-      m.efFixedAt s ef a b ha hb) :
-    m.efTotal t ef ∧
-    ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry t a = m.emptyV) (hb : m.tblEntry t b = m.emptyV),
-      m.efFixedAt t ef a b ha hb := by
-  have htval : t ef.var = Val.cup (s ef.var)
-      (Val.set [evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr]) := by
-    rw [hupdFn ef.var, hupd, evalExpr_cup', evalExpr_setEnum_single']
-    simp only [evalExpr]
-    rfl
-  have holdSet : Val.isSet (s ef.var) := by
-    unfold Model.efTotal at htot
-    rw [houter] at htot
-    exact htot
-  constructor
-  · unfold Model.efTotal
-    rw [houter, htval]
-    exact Val.isSet_cup holdSet (Val.isSet_set _)
-  · intro a b ha hb
-    unfold Model.efFixedAt
-    rw [houter, htval]
-    refine ⟨Val.isSet_cup holdSet (Val.isSet_set _), ?_⟩
-    intro w hw
-    have hw' := (Val.mem_cup_iff holdSet (Val.isSet_set _) w).mp hw
-    rcases hw' with hwOld | hwNew
-    · have holdFix := hfix a b (hfreeOld a ha) (hfreeOld b hb)
-      unfold Model.efFixedAt at holdFix
-      rw [houter] at holdFix
-      exact holdFix.2 w hwOld
-    · have hwEq : w = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr := by
-        rw [Val.mem_set_iff] at hwNew
-        simpa using hwNew
-      rw [hwEq]
-      exact helemFix a b ha hb
-
-
-/-! ### Section 8 proofs: step environment fixedness and set-add step -/
-
-theorem step_env_fixed {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V)
-    (a b : Fin (sizes m.sp.gAlloc))
-    (hrel : m.StepBranchRel s t br)
-    (hfreeAt : m.tblEntry t a = m.emptyV) (hfreeBt : m.tblEntry t b = m.emptyV)
-    (hupdTbl : (match br.allocVal with
-      | none => exprEqb (br.updates m.sp.tblVar) (.var (.inl m.sp.tblVar))
-      | some vExpr => exprNeqAtom m.sp.emptyAtom br.preGuard vExpr &&
-          exprEqb (br.updates m.sp.tblVar)
-            (.except (.var (.inl m.sp.tblVar)) (.localVar 0) (shiftExpr 2 vExpr))) = true)
-    (hfreeS : m.freeSwap s) (htotal : m.tblTotal s) (hinj : m.tblInj s)
-    (hmap : m.mapDefaultsHold s) (helem : m.elemFixedHold s)
-    (hcb : checkStepBounds m.sp.gAlloc m.sp.tblVar m.sp.emptyAtom m.sp.mapDefaults
-      m.sp.elemFixedVars br = true) :
-    ∃ (envPre envUpd : Env sizes A),
-      m.EvalBounds s br.bounds emptyEnv envPre ∧
-      evalForm m.sem.ops (m.liftS s) (m.liftS s) envPre br.preGuard ∧
-      (∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v)) ∧
-      renameState (swapPerm m.sp.gAlloc a b) s = s ∧
-      (∀ i, renameVal (swapPerm m.sp.gAlloc a b) (envUpd i) = envUpd i) ∧
-      (match br.allocVal with
-       | none => envUpd = envPre
-       | some _ => ∃ k : Fin (sizes m.sp.gAlloc), envUpd = push envPre (m.keyV k)) := by
-  let p := swapPerm m.sp.gAlloc a b
-  cases halloc : br.allocVal with
-  | none =>
-    unfold Model.StepBranchRel at hrel
-    rcases hrel with ⟨envPre, envUpd, hbounds, hpre, ha, hpost, hupdFn⟩
-    rw [halloc] at ha
-    simp only at ha
-    simp only [halloc] at hupdTbl
-    have hupdExpr : br.updates m.sp.tblVar = .var (.inl m.sp.tblVar) :=
-      exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hupdTbl
-    have htblEq : t m.sp.tblVar = s m.sp.tblVar := by
-      rw [hupdFn m.sp.tblVar, hupdExpr]
-      rfl
-    have ha_s : m.tblEntry s a = m.emptyV := by
-      unfold Model.tblEntry at hfreeAt ⊢
-      rw [htblEq] at hfreeAt
-      exact hfreeAt
-    have hb_s : m.tblEntry s b = m.emptyV := by
-      unfold Model.tblEntry at hfreeBt ⊢
-      rw [htblEq] at hfreeBt
-      exact hfreeBt
-    have hstate_s : renameState p s = s := funext (hfreeS a b ha_s hb_s)
-    have henvFixed := branch_env_fixed m s a b ha_s hb_s br envPre hbounds hpre hcb
-      hfreeS htotal hinj hmap helem
-    exact ⟨envPre, envUpd, hbounds, hpre, hupdFn, hstate_s,
-      by rw [ha]; exact henvFixed, by simp only [halloc]; exact ha⟩
-  | some vExpr =>
-    simp only [halloc, Bool.and_eq_true] at hupdTbl
-    rcases hupdTbl with ⟨hne, hupdEq⟩
-    obtain ⟨envPre, envUpd, k, vVal, hbounds, hpre, hvdef, hvne, hkalloc,
-      henvUpd, hpost, hupdFn, htbl⟩ :=
-      step_some_tbl_update m s t br vExpr hrel halloc hne hupdEq htotal
-    obtain ⟨ha_ne_k, ha_s⟩ := table_update_old_entry_empty m s t k vVal htotal htbl
-      hvne hfreeAt
-    obtain ⟨hb_ne_k, hb_s⟩ := table_update_old_entry_empty m s t k vVal htotal htbl
-      hvne hfreeBt
-    have hk_ne_a : k ≠ a := fun h => ha_ne_k h.symm
-    have hk_ne_b : k ≠ b := fun h => hb_ne_k h.symm
-    have hpreFixed := branch_env_fixed m s a b ha_s hb_s br envPre hbounds hpre hcb
-      hfreeS htotal hinj hmap helem
-    have hkeyFixed : renameVal p (m.keyV k) = m.keyV k := by
-      rw [Model.keyV, Val.rename_key]
-      have hka : (⟨m.sp.gAlloc, k⟩ : Key sizes) ≠ ⟨m.sp.gAlloc, a⟩ := by
-        intro heq; apply hk_ne_a; cases heq; rfl
-      have hkb : (⟨m.sp.gAlloc, k⟩ : Key sizes) ≠ ⟨m.sp.gAlloc, b⟩ := by
-        intro heq; apply hk_ne_b; cases heq; rfl
-      exact congrArg Val.key (swapPerm_toFun_key_ne m.sp.gAlloc a b
-        ⟨m.sp.gAlloc, k⟩ hka hkb)
-    have henvUpdFixed : ∀ i, renameVal p (envUpd i) = envUpd i := by
-      rw [henvUpd]
-      intro i
-      cases i with
-      | zero => simpa [push] using hkeyFixed
-      | succ j => simpa [push] using hpreFixed j
-    have hstate_s : renameState p s = s := funext (hfreeS a b ha_s hb_s)
-    exact ⟨envPre, envUpd, hbounds, hpre, hupdFn, hstate_s, henvUpdFixed,
-      by simp only [halloc]; exact ⟨k, henvUpd⟩⟩
-
-theorem step_freeOld {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V)
-    (hrel : m.StepBranchRel s t br)
-    (hupdTbl : (match br.allocVal with
-      | none => exprEqb (br.updates m.sp.tblVar) (.var (.inl m.sp.tblVar))
-      | some vExpr => exprNeqAtom m.sp.emptyAtom br.preGuard vExpr &&
-          exprEqb (br.updates m.sp.tblVar)
-            (.except (.var (.inl m.sp.tblVar)) (.localVar 0) (shiftExpr 2 vExpr))) = true)
-    (htotal : m.tblTotal s) :
-    ∀ l : Fin (sizes m.sp.gAlloc),
-      m.tblEntry t l = m.emptyV → m.tblEntry s l = m.emptyV := by
-  cases halloc : br.allocVal with
-  | none =>
-    simp only [halloc] at hupdTbl
-    obtain ⟨envPre, envUpd, hbounds, hpre, henv, hpost, hupdFn, htblEq⟩ :=
-      step_none_tbl_update m s t br hrel halloc hupdTbl
-    intro l hl
-    unfold Model.tblEntry at hl ⊢
-    rw [htblEq] at hl
-    exact hl
-  | some vExpr =>
-    simp only [halloc, Bool.and_eq_true] at hupdTbl
-    rcases hupdTbl with ⟨hne, hupdEq⟩
-    obtain ⟨envPre, envUpd, k, vVal, hbounds, hpre, hvdef, hvne, hkalloc,
-      henvUpd, hpost, hupdFn, htbl⟩ :=
-      step_some_tbl_update m s t br vExpr hrel halloc hne hupdEq htotal
-    intro l hl
-    exact (table_update_old_entry_empty m s t k vVal htotal htbl hvne hl).2
-
-theorem ef_add0_fixedAt_exp {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
-    (ef : ElemFixedSpec d V) (elemExpr : Expr d (ExtVar V consts.length))
-    (a b : Fin (sizes m.sp.gAlloc))
-    (ha : m.tblEntry t a = m.emptyV) (hb : m.tblEntry t b = m.emptyV)
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (hupd : br.updates ef.var =
-      .cup (.var (.inl ef.var)) (.setEnum [elemExpr]))
-    (houter : ef.outerSort = none)
-    (hfreeOld : ∀ l : Fin (sizes m.sp.gAlloc),
-      m.tblEntry t l = m.emptyV → m.tblEntry s l = m.emptyV)
-    (helemFix : renameVal (swapPerm m.sp.gAlloc a b)
-      (evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr) =
-      evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr)
-    (htot : m.efTotal s ef)
-    (hfix : ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry s a = m.emptyV) (hb : m.tblEntry s b = m.emptyV),
-      m.efFixedAt s ef a b ha hb) :
-    m.efFixedAt t ef a b ha hb := by
-  have htval : t ef.var = Val.cup (s ef.var)
-      (Val.set [evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr]) := by
-    rw [hupdFn ef.var, hupd, evalExpr_cup', evalExpr_setEnum_single']
-    simp only [evalExpr]
-    rfl
-  have holdSet : Val.isSet (s ef.var) := by
-    unfold Model.efTotal at htot
-    rw [houter] at htot
-    exact htot
-  unfold Model.efFixedAt
-  rw [houter, htval]
-  refine ⟨Val.isSet_cup holdSet (Val.isSet_set _), ?_⟩
-  intro w hw
-  have hw' := (Val.mem_cup_iff holdSet (Val.isSet_set _) w).mp hw
-  rcases hw' with hwOld | hwNew
-  · have holdFix := hfix a b (hfreeOld a ha) (hfreeOld b hb)
-    unfold Model.efFixedAt at holdFix
-    rw [houter] at holdFix
-    exact holdFix.2 w hwOld
-  · have hwEq : w = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr := by
-      rw [Val.mem_set_iff] at hwNew
-      simpa using hwNew
-    rw [hwEq]
-    exact helemFix
-
-theorem ef_add0_step {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V)
-    (hrel : m.StepBranchRel s t br)
-    (hupdTbl : (match br.allocVal with
-      | none => exprEqb (br.updates m.sp.tblVar) (.var (.inl m.sp.tblVar))
-      | some vExpr => exprNeqAtom m.sp.emptyAtom br.preGuard vExpr &&
-          exprEqb (br.updates m.sp.tblVar)
-            (.except (.var (.inl m.sp.tblVar)) (.localVar 0) (shiftExpr 2 vExpr))) = true)
-    (hfreeS : m.freeSwap s) (htotal : m.tblTotal s) (hinj : m.tblInj s)
-    (hmap : m.mapDefaultsHold s) (helem : m.elemFixedHold s)
-    (hconsts : constsFreeOfSort m.sp.gAlloc consts = true)
-    (hcb : checkStepBounds m.sp.gAlloc m.sp.tblVar m.sp.emptyAtom m.sp.mapDefaults
-      m.sp.elemFixedVars br = true)
-    (ef : ElemFixedSpec d V) (hefmem : ef ∈ m.sp.elemFixedVars)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdShape : br.updates ef.var =
-      .cup (.var (.inl ef.var)) (.setEnum [elemExpr]))
-    (houter : ef.outerSort = none) :
-    m.efTotal t ef ∧
-    ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry t a = m.emptyV) (hb : m.tblEntry t b = m.emptyV),
-      m.efFixedAt t ef a b ha hb := by
-  have htot : m.efTotal s ef := (helem ef hefmem).1
-  have hfix : ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry s a = m.emptyV) (hb : m.tblEntry s b = m.emptyV),
-      m.efFixedAt s ef a b ha hb := (helem ef hefmem).2
-  have hfreeOld := step_freeOld m s t br hrel hupdTbl htotal
-  have hsetOld : Val.isSet (s ef.var) := by
-    unfold Model.efTotal at htot
-    rw [houter] at htot
-    exact htot
-  constructor
-  · have hrel0 := hrel
-    unfold Model.StepBranchRel at hrel0
-    rcases hrel0 with ⟨envPre, envUpd, hbounds, hpre, ha0, hpost, hupdFn⟩
-    have htval : t ef.var = Val.cup (s ef.var)
-        (Val.set [evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr]) := by
-      rw [hupdFn ef.var, hupdShape, evalExpr_cup', evalExpr_setEnum_single']
-      simp only [evalExpr]
-      rfl
-    unfold Model.efTotal
-    rw [houter, htval]
-    exact Val.isSet_cup hsetOld (Val.isSet_set _)
-  · intro a b ha hb
-    obtain ⟨ePr, eUp, hEval, hPre, hUpdFn, hstate_s, henvFixed, _hshape⟩ :=
-      step_env_fixed m s t br a b hrel ha hb hupdTbl hfreeS htotal hinj hmap helem hcb
-    have hstate : renameState (swapPerm m.sp.gAlloc a b) (m.liftS s) = m.liftS s := by
-      simp only [Model.liftS]
-      rw [← liftState_rename m.sem.ops (fixesConsts_swapPerm hconsts a b) s, hstate_s]
-    have helemFix : renameVal (swapPerm m.sp.gAlloc a b)
-        (evalExpr m.sem.ops (m.liftS s) (m.liftS s) eUp elemExpr) =
-        evalExpr m.sem.ops (m.liftS s) (m.liftS s) eUp elemExpr :=
-      evalExpr_renameEnv_fixed m.sem.ops (swapPerm m.sp.gAlloc a b) (m.liftS s) eUp
-        hstate (funext henvFixed) elemExpr
-    exact ef_add0_fixedAt_exp m s t br eUp ef elemExpr a b ha hb hUpdFn hupdShape
-      houter hfreeOld helemFix htot hfix
-
-
-/-! ### Section 8 proofs: elemFixedHold preservation (rem0 core) -/
-
-theorem evalExpr_setMinus' {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A)
-    (a b : Expr d V) :
-    evalExpr ops s t env (.setMinus a b) =
-      Val.setMinus (evalExpr ops s t env a) (evalExpr ops s t env b) := rfl
-
-theorem ef_rem0_step {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (helem : m.elemFixedHold s)
-    (ef : ElemFixedSpec d V) (hefmem : ef ∈ m.sp.elemFixedVars)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdShape : br.updates ef.var =
-      .setMinus (.var (.inl ef.var)) (.setEnum [elemExpr]))
-    (houter : ef.outerSort = none)
-    (hfreeOld : ∀ l : Fin (sizes m.sp.gAlloc),
-      m.tblEntry t l = m.emptyV → m.tblEntry s l = m.emptyV)
-    (hsetNew : Val.isSet (Val.setMinus (s ef.var)
-      (Val.set [evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr])))
-    (hsubset : ∀ w : Val sizes A,
-      Val.mem w (Val.setMinus (s ef.var)
-        (Val.set [evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr])) →
-      Val.mem w (s ef.var)) :
-    m.efTotal t ef ∧
-    ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry t a = m.emptyV) (hb : m.tblEntry t b = m.emptyV),
-      m.efFixedAt t ef a b ha hb := by
-  have htot : m.efTotal s ef := (helem ef hefmem).1
-  have hfix : ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry s a = m.emptyV) (hb : m.tblEntry s b = m.emptyV),
-      m.efFixedAt s ef a b ha hb := (helem ef hefmem).2
-  have htval : t ef.var = Val.setMinus (s ef.var)
-      (Val.set [evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr]) := by
-    rw [hupdFn ef.var, hupdShape, evalExpr_setMinus', evalExpr_setEnum_single']
-    simp only [evalExpr]
-    rfl
-  constructor
-  · unfold Model.efTotal
-    rw [houter, htval]
-    exact hsetNew
-  · intro a b ha hb
-    have holdFix := hfix a b (hfreeOld a ha) (hfreeOld b hb)
-    unfold Model.efFixedAt at holdFix ⊢
-    rw [houter] at holdFix
-    dsimp only at holdFix
-    rw [houter, htval]
-    refine ⟨hsetNew, fun w hw => ?_⟩
-    exact holdFix.2 w (hsubset w hw)
-
-
-/-! ### Section 8 proofs: setMinus membership and full rem0 preservation -/
-
-theorem mem_setMinus_single {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (a : Val sizes A) (e v : Val sizes A) :
-    Val.mem v (Val.setMinus a (Val.set [e])) ↔ Val.mem v a ∧ v ≠ e := by
-  classical
-  induction a using Quotient.ind with
-  | _ sr =>
-    unfold Val.setMinus
-    have hb : Val.isSet (Val.set [e]) := trivial
-    simp only [hb, ↓reduceIte]
-    cases sr with
-    | set xs =>
-      rw [show Val.setFilter (Quotient.mk (valSetoid (Key sizes) A) (RawVal.set xs))
-          (fun x => ¬ Val.mem x (Val.set [e])) =
-        Val.set ((xs.map mkVal).filter (fun x => @decide (¬ Val.mem x (Val.set [e]))
-          (Classical.propDecidable _))) from rfl]
-      change Val.mem v (Val.set ((xs.map mkVal).filter (fun x => @decide (¬ Val.mem x (Val.set [e]))
-          (Classical.propDecidable _)))) ↔
-        (∃ y ∈ xs, mkVal y = v) ∧ v ≠ e
-      simp only [Val.mem_set_iff, List.mem_filter, List.mem_map, decide_eq_true_eq,
-        Val.mem_set_iff]
-      constructor
-      · rintro ⟨⟨y, hy, rfl⟩, hne⟩
-        refine ⟨⟨y, hy, rfl⟩, ?_⟩
-        intro hve
-        apply hne
-        rw [hve]
-        simp
-      · rintro ⟨⟨y, hy, rfl⟩, hne⟩
-        refine ⟨⟨y, hy, rfl⟩, ?_⟩
-        intro hm
-        apply hne
-        simpa using hm
-    | _ =>
-      change (False ↔ False ∧ v ≠ e)
-      simp
-theorem isSet_setFilter' {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (a : Val sizes A) (pred : Val sizes A → Prop) (ha : Val.isSet a) :
-    Val.isSet (Val.setFilter a pred) := by
-  classical
-  induction a using Quotient.ind with
-  | _ sr =>
-    cases sr with
-    | set xs => exact trivial
-    | _ => exact False.elim ha
-
-theorem isSet_setMinus_single {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (a : Val sizes A) (e : Val sizes A) (ha : Val.isSet a) :
-    Val.isSet (Val.setMinus a (Val.set [e])) := by
-  unfold Val.setMinus
-  have hb : Val.isSet (Val.set [e]) := trivial
-  simp only [hb, ↓reduceIte]
-  exact isSet_setFilter' a _ ha
-
-theorem ef_rem0_step_full {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (helem : m.elemFixedHold s)
-    (ef : ElemFixedSpec d V) (hefmem : ef ∈ m.sp.elemFixedVars)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdShape : br.updates ef.var =
-      .setMinus (.var (.inl ef.var)) (.setEnum [elemExpr]))
-    (houter : ef.outerSort = none)
-    (hfreeOld : ∀ l : Fin (sizes m.sp.gAlloc),
-      m.tblEntry t l = m.emptyV → m.tblEntry s l = m.emptyV) :
-    m.efTotal t ef ∧
-    ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry t a = m.emptyV) (hb : m.tblEntry t b = m.emptyV),
-      m.efFixedAt t ef a b ha hb := by
-  have htot : m.efTotal s ef := (helem ef hefmem).1
-  have hsetOld : Val.isSet (s ef.var) := by
-    unfold Model.efTotal at htot
-    rw [houter] at htot
-    exact htot
-  have hsetNew : Val.isSet (Val.setMinus (s ef.var)
-      (Val.set [evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr])) :=
-    isSet_setMinus_single (s ef.var) _ hsetOld
-  exact ef_rem0_step m s t br envUpd hupdFn helem ef hefmem elemExpr hupdShape
-    houter hfreeOld hsetNew (fun w hw => ((mem_setMinus_single (s ef.var) _ w).mp hw).1)
-
-
-/-! ### Section 8 proofs: elemFixedHold preservation (broadcastAdd1) -/
-
-theorem ef_broadcastAdd1_step {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V)
-    (hrel : m.StepBranchRel s t br)
-    (hupdTbl : (match br.allocVal with
-      | none => exprEqb (br.updates m.sp.tblVar) (.var (.inl m.sp.tblVar))
-      | some vExpr => exprNeqAtom m.sp.emptyAtom br.preGuard vExpr &&
-          exprEqb (br.updates m.sp.tblVar)
-            (.except (.var (.inl m.sp.tblVar)) (.localVar 0) (shiftExpr 2 vExpr))) = true)
-    (hfreeS : m.freeSwap s) (htotal : m.tblTotal s) (hinj : m.tblInj s)
-    (hmap : m.mapDefaultsHold s) (helem : m.elemFixedHold s)
-    (hconsts : constsFreeOfSort m.sp.gAlloc consts = true)
-    (hcb : checkStepBounds m.sp.gAlloc m.sp.tblVar m.sp.emptyAtom m.sp.mapDefaults
-      m.sp.elemFixedVars br = true)
-    (ef : ElemFixedSpec d V) (hefmem : ef ∈ m.sp.elemFixedVars)
-    (gOuter : Fin d) (msk : GroupMask d) (hgOuter : gOuter ≠ m.sp.gAlloc)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdShape : br.updates ef.var =
-      .fnConstruct (.groupSet msk)
-        (.cup (.fnApp (.var (.inl ef.var)) (.localVar 0)) (.setEnum [elemExpr])))
-    (hmask : maskEqb msk (singleMask gOuter) = true)
-    (houter : ef.outerSort = some gOuter) :
-    m.efTotal t ef ∧
-    ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry t a = m.emptyV) (hb : m.tblEntry t b = m.emptyV),
-      m.efFixedAt t ef a b ha hb := by
-  have hrel0 := hrel
-  unfold Model.StepBranchRel at hrel
-  rcases hrel with ⟨envPre, envUpd, hbounds, hpre, ha0, hpost, hupdFn⟩
-  have hmaskEq : msk = singleMask gOuter := maskEqb_sound hmask
-  have hfreeOld := step_freeOld m s t br hrel0 hupdTbl htotal
-  have htot : m.efTotal s ef := (helem ef hefmem).1
-  have hfixAll : ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry s a = m.emptyV) (hb : m.tblEntry s b = m.emptyV),
-      m.efFixedAt s ef a b ha hb := (helem ef hefmem).2
-  have htotOuter := htot
-  unfold Model.efTotal at htotOuter
-  rw [houter] at htotOuter
-  have hsvOuter : Val.isSingleValuedFn (s ef.var) := htotOuter.1
-  have hdomOuter : Val.domain (s ef.var) = Val.groupSet (singleMask gOuter) := htotOuter.2.1
-  have hinnerSetOld : ∀ o : Fin (sizes gOuter),
-      Val.isSet (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩)) := htotOuter.2.2
-  have hbodyExact : ∀ o : Fin (sizes gOuter),
-      evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.key ⟨gOuter, o⟩))
-        (.cup (.fnApp (.var (.inl ef.var)) (.localVar 0)) (.setEnum [elemExpr])) =
-        Val.cup (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩))
-          (Val.set [evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push envUpd (Val.key ⟨gOuter, o⟩)) elemExpr]) := by
-    intro o
-    rfl
-  have htval : t ef.var = Val.fnConstruct (Val.groupSet (singleMask gOuter))
-      (fun v => evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd v)
-        (.cup (.fnApp (.var (.inl ef.var)) (.localVar 0)) (.setEnum [elemExpr]))) := by
-    rw [hupdFn ef.var, hupdShape, hmaskEq, evalExpr_fnConstruct_step, evalExpr_groupSet']
-  have happlyO : ∀ o : Fin (sizes gOuter),
-      Val.apply (t ef.var) (Val.key ⟨gOuter, o⟩) =
-        Val.cup (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩))
-          (Val.set [evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push envUpd (Val.key ⟨gOuter, o⟩)) elemExpr]) := by
-    intro o
-    rw [htval, val_fnConstruct_groupSet_apply_gen gOuter _ o]
-    exact hbodyExact o
-  have hmonoRange : 0 < sizes gOuter → True := fun _ => trivial
-  constructor
-  · unfold Model.efTotal
-    rw [houter, htval]
-    refine ⟨val_fnConstruct_groupSet_singleValued_gen gOuter _, ?_, ?_⟩
-    · exact val_domain_fnConstruct_groupSet_gen gOuter _
-    · intro o
-      rw [val_fnConstruct_groupSet_apply_gen gOuter _ o, hbodyExact o]
-      exact Val.isSet_cup (hinnerSetOld o) (Val.isSet_set _)
-  · intro a b ha hb
-    have ha_s : m.tblEntry s a = m.emptyV := hfreeOld a ha
-    have hb_s : m.tblEntry s b = m.emptyV := hfreeOld b hb
-    obtain ⟨ePr, eUp, hEval, hPre, hUpdFn2, hstate_s, henvFixed, _hshape⟩ :=
-      step_env_fixed m s t br a b hrel0 ha hb hupdTbl hfreeS htotal hinj hmap helem hcb
-    have hstate : renameState (swapPerm m.sp.gAlloc a b) (m.liftS s) = m.liftS s := by
-      simp only [Model.liftS]
-      rw [← liftState_rename m.sem.ops (fixesConsts_swapPerm hconsts a b) s, hstate_s]
-    have hkeyOther : ∀ o : Fin (sizes gOuter),
-        renameVal (swapPerm m.sp.gAlloc a b) (Val.key (A := A) ⟨gOuter, o⟩) =
-          Val.key ⟨gOuter, o⟩ := by
-      intro o
-      rw [Val.rename_key]
-      exact congrArg Val.key (swapPerm_toFun_other_sort m.sp.gAlloc a b hgOuter o)
-    have helemFix : ∀ o : Fin (sizes gOuter),
-        renameVal (swapPerm m.sp.gAlloc a b)
-          (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push eUp (Val.key ⟨gOuter, o⟩)) elemExpr) =
-          evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push eUp (Val.key ⟨gOuter, o⟩)) elemExpr := by
-      intro o
-      have henvBody : renameEnv (swapPerm m.sp.gAlloc a b)
-          (push eUp (Val.key ⟨gOuter, o⟩)) = push eUp (Val.key ⟨gOuter, o⟩) := by
-        rw [renameEnv_push]
-        have hu : renameEnv (swapPerm m.sp.gAlloc a b) eUp = eUp := funext henvFixed
-        rw [hu, hkeyOther o]
-      have he := evalExpr_renameEnv_fixed m.sem.ops (swapPerm m.sp.gAlloc a b)
-        (m.liftS s) (push eUp (Val.key ⟨gOuter, o⟩)) hstate henvBody elemExpr
-      simpa [evalExpr] using he
-    have htval2 : t ef.var = Val.fnConstruct (Val.groupSet (singleMask gOuter))
-        (fun v => evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          (push eUp v)
-          (.cup (.fnApp (.var (.inl ef.var)) (.localVar 0)) (.setEnum [elemExpr]))) := by
-      rw [hUpdFn2 ef.var, hupdShape, hmaskEq, evalExpr_fnConstruct_step, evalExpr_groupSet']
-    have hbody2 : ∀ o : Fin (sizes gOuter),
-        evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          (push eUp (Val.key ⟨gOuter, o⟩))
-          (.cup (.fnApp (.var (.inl ef.var)) (.localVar 0)) (.setEnum [elemExpr])) =
-          Val.cup (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩))
-            (Val.set [evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-              (push eUp (Val.key ⟨gOuter, o⟩)) elemExpr]) := by
-      intro o
-      rfl
-    have happly2 : ∀ o : Fin (sizes gOuter),
-        Val.apply (t ef.var) (Val.key ⟨gOuter, o⟩) =
-          Val.cup (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩))
-            (Val.set [evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-              (push eUp (Val.key ⟨gOuter, o⟩)) elemExpr]) := by
-      intro o
-      rw [htval2, val_fnConstruct_groupSet_apply_gen gOuter _ o]
-      exact hbody2 o
-    have holdFix := hfixAll a b ha_s hb_s
-    unfold Model.efFixedAt at holdFix ⊢
-    rw [houter] at holdFix
-    rw [houter, htval2]
-    dsimp only at holdFix ⊢
-    refine ⟨val_fnConstruct_groupSet_singleValued_gen gOuter _, ?_, ?_⟩
-    · exact val_domain_fnConstruct_groupSet_gen gOuter _
-    · intro o
-      have hOldO := holdFix.2.2 o
-      rw [val_fnConstruct_groupSet_apply_gen gOuter _ o, hbody2 o]
-      refine ⟨Val.isSet_cup (hinnerSetOld o) (Val.isSet_set _), fun w hw => ?_⟩
-      have hw' := (Val.mem_cup_iff (hinnerSetOld o) (Val.isSet_set _) w).mp hw
-      rcases hw' with hwOld | hwNew
-      · exact hOldO.2 w hwOld
-      · have hwEq : w = evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push eUp (Val.key ⟨gOuter, o⟩)) elemExpr := by
-          rw [Val.mem_set_iff] at hwNew
-          simpa using hwNew
-        rw [hwEq]
-        exact helemFix o
-
-
-/-! ### Section 8 proofs: elemFixedHold preservation (singleAdd1 core) -/
-
-theorem ef_singleAdd1_step {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (helem : m.elemFixedHold s)
-    (ef : ElemFixedSpec d V) (hefmem : ef ∈ m.sp.elemFixedVars)
-    (gOuter : Fin d) (idxDb : Nat) (hgOuter : gOuter ≠ m.sp.gAlloc)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdShape : br.updates ef.var =
-      .except (.var (.inl ef.var)) (.localVar idxDb)
-        (.cup (.localVar 0) (.setEnum [elemExpr])))
-    (houter : ef.outerSort = some gOuter)
-    (o : Fin (sizes gOuter))
     (hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.localVar idxDb) = Val.key ⟨gOuter, o⟩)
-    (hfreeOld : ∀ l : Fin (sizes m.sp.gAlloc),
-      m.tblEntry t l = m.emptyV → m.tblEntry s l = m.emptyV)
-    (hstateFix : ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (_ha : m.tblEntry t a = m.emptyV) (_hb : m.tblEntry t b = m.emptyV),
-      renameState (swapPerm m.sp.gAlloc a b) s = s)
-    (henvFix : ∀ (a b : Fin (sizes m.sp.gAlloc))
-      ( _ha : m.tblEntry t a = m.emptyV) (_hb : m.tblEntry t b = m.emptyV)
-      (i : Nat), renameVal (swapPerm m.sp.gAlloc a b) (envUpd i) = envUpd i)
-    (hconsts : constsFreeOfSort m.sp.gAlloc consts = true) :
-    m.efTotal t ef ∧
-    ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry t a = m.emptyV) (hb : m.tblEntry t b = m.emptyV),
-      m.efFixedAt t ef a b ha hb := by
-  have htotOld := (helem ef hefmem).1
-  unfold Model.efTotal at htotOld
-  rw [houter] at htotOld
-  have hsvOld : Val.isSingleValuedFn (s ef.var) := htotOld.1
-  have hdomOld : Val.domain (s ef.var) = Val.groupSet (singleMask gOuter) := htotOld.2.1
-  have hinnerOld : ∀ o' : Fin (sizes gOuter),
-      Val.isSet (Val.apply (s ef.var) (Val.key ⟨gOuter, o'⟩)) := htotOld.2.2
-  have hmemO : Val.mem (Val.key (A := A) ⟨gOuter, o⟩) (Val.domain (s ef.var)) := by
-    rw [hdomOld]
-    exact (Val.mem_groupSet_iff (singleMask gOuter) (Val.key (A := A) ⟨gOuter, o⟩)).mpr
-      ⟨⟨gOuter, o⟩, by simp [singleMask], rfl⟩
-  have hmapsO : Val.mapsTo (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩) (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩)) :=
-    Val.mapsTo_of_mem_domain hsvOld hmemO
-  have hlkO : Val.fnLookup (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩) = some (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩)) :=
-    Val.fnLookup_unique hmapsO (fun w hw => hsvOld.2 _ _ _ hw hmapsO)
-  have hrhs : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err) (push envUpd (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩)))
-      (.cup (.localVar 0) (.setEnum [elemExpr])) = Val.cup (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩)) (Val.set [(evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err) (push envUpd (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩))) elemExpr)]) := by
-    rfl
+      envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩)
+    (hupdShape : br.updates sv = .except (.var (.inl sv)) (.localVar idxDb) rhsExpr)
+    (hsvOuter : Val.isSingleValuedFn (s sv))
+    (hdomOuter : Val.domain (s sv) = Val.groupSet (singleMask gO)) :
+    let rhsVal := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
+      (push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩))) rhsExpr
+    Val.isSingleValuedFn (t sv) ∧
+    Val.domain (t sv) = Val.groupSet (singleMask gO) ∧
+    (∀ o' : Fin (sizes gO),
+      Val.apply (t sv) (Val.key ⟨gO, o'⟩) =
+        if o' = o then rhsVal else Val.apply (s sv) (Val.key ⟨gO, o'⟩)) := by
+  intro rhsVal
+  have hmemOuterO : Val.mem (Val.key ⟨gO, o⟩) (Val.domain (s sv)) := by
+    rw [hdomOuter]; exact mem_groupSet_single gO o
+  have hmapsO := Val.mapsTo_of_mem_domain hsvOuter hmemOuterO
+  have hlkO := Val.fnLookup_unique hmapsO (fun w hw => hsvOuter.2 _ _ _ hw hmapsO)
   have houterEval := eval_except_val m.sem.ops (m.liftS s) (m.liftS s) envUpd
-    (.var (.inl ef.var)) (.localVar idxDb) (.cup (.localVar 0) (.setEnum [elemExpr]))
-    (bv := s ef.var) (kv := (Val.key (A := A) ⟨gOuter, o⟩)) (old := (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩)))
-    (val := Val.cup (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩)) (Val.set [(evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err) (push envUpd (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩))) elemExpr)]))
-    (by rfl) hkeyO hsvOld.1 hlkO hrhs
-  have htval : t ef.var = Val.update (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩) (Val.cup (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩)) (Val.set [(evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err) (push envUpd (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩))) elemExpr)])) := by
-    rw [hupdFn ef.var, hupdShape, houterEval]
-    simp only [hsvOld.1, hlkO, ↓reduceIte]
-  have hkeyNe : ∀ o' : Fin (sizes gOuter), o' ≠ o →
-      Val.key (A := A) ⟨gOuter, o'⟩ ≠ (Val.key (A := A) ⟨gOuter, o⟩) := by
-    intro o' hoo heq
-    have hk := Val.key_inj heq
-    cases hk
-    exact hoo rfl
-  have happlyNew : ∀ o' : Fin (sizes gOuter),
-      (Val.apply (t ef.var) (Val.key ⟨gOuter, o'⟩)) =
-        if o' = o then Val.cup (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩)) (Val.set [(evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err) (push envUpd (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩))) elemExpr)])
-        else Val.apply (s ef.var) (Val.key ⟨gOuter, o'⟩) := by
-    intro o'
-    rw [htval]
-    by_cases hoo : o' = o
-    · subst o'
-      rw [Val.apply_update_eq hsvOld hmemO]
-      simp
-    · have hne := hkeyNe o' hoo
-      rw [Val.apply_update_ne hsvOld hne]
-      simp [hoo]
-  have helemFixed : ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry t a = m.emptyV) (hb : m.tblEntry t b = m.emptyV),
-      renameVal (swapPerm m.sp.gAlloc a b) (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err) (push envUpd (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩))) elemExpr) = (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err) (push envUpd (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩))) elemExpr) := by
-    intro a b ha hb
-    have hstate_s := hstateFix a b ha hb
-    have hstate : renameState (swapPerm m.sp.gAlloc a b) (m.liftS s) = m.liftS s := by
-      simp only [Model.liftS]
-      rw [← liftState_rename m.sem.ops (fixesConsts_swapPerm hconsts a b) s, hstate_s]
-    have hkeyFix : renameVal (swapPerm m.sp.gAlloc a b) (Val.key (A := A) ⟨gOuter, o⟩) = (Val.key (A := A) ⟨gOuter, o⟩) := by
-      rw [Val.rename_key]
-      exact congrArg Val.key (swapPerm_toFun_other_sort m.sp.gAlloc a b hgOuter o)
-    have holdInnerFix : renameVal (swapPerm m.sp.gAlloc a b) (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩)) = (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩)) := by
-      have hmapFix : renameVal (swapPerm m.sp.gAlloc a b) (s ef.var) = s ef.var := by
-        have := congrFun hstate_s ef.var
-        simpa [renameState] using this
-      have h := Val.apply_rename (swapPerm m.sp.gAlloc a b) (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩)
-      rw [hmapFix, hkeyFix] at h
-      exact h.symm
-    have henvPushFix : renameEnv (swapPerm m.sp.gAlloc a b) (push envUpd (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩))) = (push envUpd (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩))) := by
-      simp only [renameEnv_push]
-      have hu : renameEnv (swapPerm m.sp.gAlloc a b) envUpd = envUpd := funext (henvFix a b ha hb)
-      rw [hu, holdInnerFix]
-    have he := evalExpr_renameEnv_fixed m.sem.ops (swapPerm m.sp.gAlloc a b)
-      (m.liftS s) (push envUpd (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩))) hstate henvPushFix elemExpr
-    simpa [evalExpr] using he
-  constructor
-  · unfold Model.efTotal
-    rw [houter]
-    refine ⟨?_, ?_, ?_⟩
-    · rw [htval]
-      exact Val.isSingleValuedFn_update hsvOld (Val.key (A := A) ⟨gOuter, o⟩) _
-    · rw [htval]
-      exact (Val.domain_update hsvOld.1 (Val.key (A := A) ⟨gOuter, o⟩) _).trans hdomOld
-    · intro o'
-      rw [happlyNew o']
-      by_cases hoo : o' = o
-      · simp only [hoo, ↓reduceIte]
-        exact Val.isSet_cup (hinnerOld o) (Val.isSet_set _)
-      · simp only [hoo, ↓reduceIte]
-        exact hinnerOld o'
-  · intro a b ha hb
-    have holdFix := (helem ef hefmem).2 a b (hfreeOld a ha) (hfreeOld b hb)
-    unfold Model.efFixedAt at holdFix ⊢
-    rw [houter] at holdFix
-    rw [houter]
-    dsimp only at holdFix ⊢
-    refine ⟨?_, ?_, ?_⟩
-    · rw [htval]
-      exact Val.isSingleValuedFn_update hsvOld (Val.key (A := A) ⟨gOuter, o⟩) _
-    · rw [htval]
-      exact (Val.domain_update hsvOld.1 (Val.key (A := A) ⟨gOuter, o⟩) _).trans hdomOld
-    · intro o'
-      rw [happlyNew o']
-      by_cases hoo : o' = o
-      · simp only [hoo, ↓reduceIte]
-        refine ⟨Val.isSet_cup (hinnerOld o) (Val.isSet_set _), fun w hw => ?_⟩
-        have hw' := (Val.mem_cup_iff (hinnerOld o) (Val.isSet_set _) w).mp hw
-        rcases hw' with hwOld | hwNew
-        · exact (holdFix.2.2 o).2 w hwOld
-        · have hwEq : w = (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err) (push envUpd (Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩))) elemExpr) := by
-            rw [Val.mem_set_iff] at hwNew
-            simpa using hwNew
-          rw [hwEq]
-          exact helemFixed a b ha hb
-      · simp only [hoo, ↓reduceIte]
-        exact holdFix.2.2 o'
+    (.var (.inl sv)) (.localVar idxDb) rhsExpr
+    (bv := s sv) (kv := Val.key ⟨gO, o⟩)
+    (old := Val.apply (s sv) (Val.key ⟨gO, o⟩)) (val := rhsVal)
+    rfl hkeyO hsvOuter.1 hlkO rfl
+  have htval : t sv = Val.update (s sv) (Val.key ⟨gO, o⟩) rhsVal := by
+    rw [hupdFn sv, hupdShape, houterEval]; simp only [hsvOuter.1, hlkO, ↓reduceIte]
+  refine ⟨by rw [htval]; exact Val.isSingleValuedFn_update hsvOuter _ _,
+      by rw [htval]; exact (Val.domain_update hsvOuter.1 _ _).trans hdomOuter, fun o' => ?_⟩
+  rw [htval]
+  by_cases hoo : o' = o
+  · subst o'; rw [Val.apply_update_eq hsvOuter hmemOuterO]; simp [rhsVal]
+  · rw [Val.apply_update_ne hsvOuter (val_key_ne_of_ne hoo)]; simp [hoo]
 
-
-/-! ### Section 8 proofs: elemFixedHold preservation (singleRem1 core) -/
-
-theorem ef_singleRem1_step {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+theorem setUpd_add0_spec {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
     (m : Model d sizes V A consts) (s t : State V sizes A)
     (br : StepBranch d consts.length V) (envUpd : Env sizes A)
+    (sv : V) (elemExpr : Expr d (ExtVar V consts.length))
     (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (helem : m.elemFixedHold s)
-    (ef : ElemFixedSpec d V) (hefmem : ef ∈ m.sp.elemFixedVars)
-    (gOuter : Fin d) (idxDb : Nat)
+    (hupd : br.updates sv = .cup (.var (.inl sv)) (.setEnum [elemExpr]))
+    (hsetOld : Val.isSet (s sv)) :
+    let elemVal := evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr
+    Val.isSet (t sv) ∧ (∀ w : Val sizes A, Val.mem w (t sv) ↔ Val.mem w (s sv) ∨ w = elemVal) := by
+  intro elemVal
+  have htval : t sv = Val.cup (s sv) (Val.set [elemVal]) := by
+    rw [hupdFn sv, hupd, evalExpr_cup', evalExpr_setEnum_single']; rfl
+  refine ⟨by rw [htval]; exact Val.isSet_cup hsetOld (Val.isSet_set _), fun w => ?_⟩
+  rw [htval, Val.mem_cup_iff hsetOld (Val.isSet_set _), Val.mem_set_iff]
+  simp
+
+theorem setUpd_rem0_spec {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
+    (m : Model d sizes V A consts) (s t : State V sizes A)
+    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
+    (sv : V) (elemExpr : Expr d (ExtVar V consts.length))
+    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
+    (hupd : br.updates sv = .setMinus (.var (.inl sv)) (.setEnum [elemExpr]))
+    (hsetOld : Val.isSet (s sv)) :
+    let elemVal := evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr
+    Val.isSet (t sv) ∧ (∀ w : Val sizes A, Val.mem w (t sv) ↔ Val.mem w (s sv) ∧ w ≠ elemVal) := by
+  intro elemVal
+  have htval : t sv = Val.setMinus (s sv) (Val.set [elemVal]) := by
+    rw [hupdFn sv, hupd, evalExpr_setMinus', evalExpr_setEnum_single']; rfl
+  refine ⟨by rw [htval]; exact isSet_setMinus_single _ _ hsetOld, fun w => ?_⟩
+  rw [htval, mem_setMinus_single]
+
+theorem setUpd_broadcastAdd1_spec {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
+    (m : Model d sizes V A consts) (s t : State V sizes A)
+    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
+    (sv : V) (gO : Fin d) (msk : GroupMask d) (elemExpr : Expr d (ExtVar V consts.length))
+    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
+    (hupd : br.updates sv = .fnConstruct (.groupSet msk)
+      (.cup (.fnApp (.var (.inl sv)) (.localVar 0)) (.setEnum [elemExpr])))
+    (hmask : maskEqb msk (singleMask gO) = true)
+    (hinner : ∀ o : Fin (sizes gO), Val.isSet (Val.apply (s sv) (Val.key ⟨gO, o⟩))) :
+    let elemOf (o : Fin (sizes gO)) :=
+      evalExpr m.sem.ops (m.liftS s) (m.liftS s) (push envUpd (Val.key ⟨gO, o⟩)) elemExpr
+    (Val.isSingleValuedFn (t sv) ∧ Val.domain (t sv) = Val.groupSet (singleMask gO) ∧
+      ∀ o : Fin (sizes gO), Val.isSet (Val.apply (t sv) (Val.key ⟨gO, o⟩))) ∧
+    (∀ (o : Fin (sizes gO)) (w : Val sizes A),
+      Val.mem w (Val.apply (t sv) (Val.key ⟨gO, o⟩)) ↔
+        Val.mem w (Val.apply (s sv) (Val.key ⟨gO, o⟩)) ∨ w = elemOf o) := by
+  intro elemOf
+  have hmaskEq := maskEqb_sound hmask
+  have htval : t sv = Val.fnConstruct (Val.groupSet (singleMask gO))
+      (fun v => Val.cup (Val.apply (s sv) v)
+        (Val.set [evalExpr m.sem.ops (m.liftS s) (m.liftS s) (push envUpd v) elemExpr])) := by
+    rw [hupdFn sv, hupd, hmaskEq]; rfl
+  have happlyO : ∀ o : Fin (sizes gO),
+      Val.apply (t sv) (Val.key ⟨gO, o⟩) =
+        Val.cup (Val.apply (s sv) (Val.key ⟨gO, o⟩)) (Val.set [elemOf o]) := by
+    intro o; rw [htval, val_fnConstruct_groupSet_apply_gen gO _ o]
+  refine ⟨⟨by rw [htval]; exact val_fnConstruct_groupSet_singleValued_gen gO _,
+      by rw [htval]; exact val_domain_fnConstruct_groupSet_gen gO _,
+      fun o => by rw [happlyO o]; exact Val.isSet_cup (hinner o) (Val.isSet_set _)⟩,
+      fun o w => ?_⟩
+  rw [happlyO o, Val.mem_cup_iff (hinner o) (Val.isSet_set _), Val.mem_set_iff]
+  simp
+
+theorem setUpd_singleAdd1_spec {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
+    (m : Model d sizes V A consts) (s t : State V sizes A)
+    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
+    (sv : V) (gO : Fin d) (idxDb : Nat) (o : Fin (sizes gO))
     (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdShape : br.updates ef.var =
-      .except (.var (.inl ef.var)) (.localVar idxDb)
-        (.setMinus (.localVar 0) (.setEnum [elemExpr])))
-    (houter : ef.outerSort = some gOuter)
-    (o : Fin (sizes gOuter))
+    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
     (hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.localVar idxDb) = Val.key ⟨gOuter, o⟩)
-    (hfreeOld : ∀ l : Fin (sizes m.sp.gAlloc),
-      m.tblEntry t l = m.emptyV → m.tblEntry s l = m.emptyV) :
-    m.efTotal t ef ∧
-    ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry t a = m.emptyV) (hb : m.tblEntry t b = m.emptyV),
-      m.efFixedAt t ef a b ha hb := by
-  have htotOld := (helem ef hefmem).1
-  unfold Model.efTotal at htotOld
-  rw [houter] at htotOld
-  have hsvOld : Val.isSingleValuedFn (s ef.var) := htotOld.1
-  have hdomOld : Val.domain (s ef.var) = Val.groupSet (singleMask gOuter) := htotOld.2.1
-  have hinnerOld : ∀ o' : Fin (sizes gOuter),
-      Val.isSet (Val.apply (s ef.var) (Val.key ⟨gOuter, o'⟩)) := htotOld.2.2
-  have hmemO : Val.mem (Val.key (A := A) ⟨gOuter, o⟩) (Val.domain (s ef.var)) := by
-    rw [hdomOld]
-    exact (Val.mem_groupSet_iff (singleMask gOuter) (Val.key ⟨gOuter, o⟩)).mpr
-      ⟨⟨gOuter, o⟩, by simp [singleMask], rfl⟩
-  have hmapsO : Val.mapsTo (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩)
-      (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩)) :=
-    Val.mapsTo_of_mem_domain hsvOld hmemO
-  have hlkO : Val.fnLookup (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩) =
-      some (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩)) :=
-    Val.fnLookup_unique hmapsO (fun w hw => hsvOld.2 _ _ _ hw hmapsO)
+      envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩)
+    (hupd : br.updates sv = .except (.var (.inl sv)) (.localVar idxDb)
+      (.cup (.localVar 0) (.setEnum [elemExpr])))
+    (hsvOuter : Val.isSingleValuedFn (s sv))
+    (hdomOuter : Val.domain (s sv) = Val.groupSet (singleMask gO))
+    (hinner : ∀ o' : Fin (sizes gO), Val.isSet (Val.apply (s sv) (Val.key ⟨gO, o'⟩))) :
+    let elemVal := evalExpr m.sem.ops (m.liftS s) (m.liftS s)
+      (push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩))) elemExpr
+    (Val.isSingleValuedFn (t sv) ∧ Val.domain (t sv) = Val.groupSet (singleMask gO) ∧
+      ∀ o' : Fin (sizes gO), Val.isSet (Val.apply (t sv) (Val.key ⟨gO, o'⟩))) ∧
+    (∀ (o' : Fin (sizes gO)) (w : Val sizes A),
+      Val.mem w (Val.apply (t sv) (Val.key ⟨gO, o'⟩)) ↔
+        Val.mem w (Val.apply (s sv) (Val.key ⟨gO, o'⟩)) ∨ (o' = o ∧ w = elemVal)) := by
+  intro elemVal
+  obtain ⟨hsvT, hdomT, happly⟩ := ef_outer_except_spec m s t br envUpd sv gO idxDb o
+    (.cup (.localVar 0) (.setEnum [elemExpr])) hupdFn hkeyO hupd hsvOuter hdomOuter
   have hrhs : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      (push envUpd (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩)))
-      (.setMinus (.localVar 0) (.setEnum [elemExpr])) =
-      Val.setMinus (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩))
-        (Val.set [evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          (push envUpd (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩))) elemExpr]) := by
-    rfl
-  have houterEval := eval_except_val m.sem.ops (m.liftS s) (m.liftS s) envUpd
-    (.var (.inl ef.var)) (.localVar idxDb) (.setMinus (.localVar 0) (.setEnum [elemExpr]))
-    (bv := s ef.var) (kv := Val.key (A := A) ⟨gOuter, o⟩)
-    (old := Val.apply (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩))
-    (val := Val.setMinus (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩))
-      (Val.set [evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩))) elemExpr]))
-    (by rfl) hkeyO hsvOld.1 hlkO hrhs
-  have htval : t ef.var = Val.update (s ef.var) (Val.key (A := A) ⟨gOuter, o⟩)
-      (Val.setMinus (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩))
-        (Val.set [evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          (push envUpd (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩))) elemExpr])) := by
-    rw [hupdFn ef.var, hupdShape, houterEval]
-    simp only [hsvOld.1, hlkO, ↓reduceIte]
-  have hkeyNe : ∀ o' : Fin (sizes gOuter), o' ≠ o →
-      Val.key (A := A) ⟨gOuter, o'⟩ ≠ Val.key (A := A) ⟨gOuter, o⟩ := by
-    intro o' hoo heq
-    have hk := Val.key_inj heq
-    cases hk
-    exact hoo rfl
-  have happlyNew : ∀ o' : Fin (sizes gOuter),
-      Val.apply (t ef.var) (Val.key ⟨gOuter, o'⟩) =
-        if o' = o then
-          Val.setMinus (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩))
-            (Val.set [evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-              (push envUpd (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩))) elemExpr])
-        else Val.apply (s ef.var) (Val.key ⟨gOuter, o'⟩) := by
-    intro o'
-    rw [htval]
+      (push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩)))
+      (.cup (.localVar 0) (.setEnum [elemExpr])) =
+      Val.cup (Val.apply (s sv) (Val.key ⟨gO, o⟩)) (Val.set [elemVal]) := rfl
+  refine ⟨⟨hsvT, hdomT, fun o' => ?_⟩, fun o' w => ?_⟩
+  · rw [happly o']
     by_cases hoo : o' = o
-    · subst o'
-      rw [Val.apply_update_eq hsvOld hmemO]
-      simp
-    · rw [Val.apply_update_ne hsvOld (hkeyNe o' hoo)]
-      simp [hoo]
-  constructor
-  · unfold Model.efTotal
-    rw [houter]
-    refine ⟨?_, ?_, ?_⟩
-    · rw [htval]
-      exact Val.isSingleValuedFn_update hsvOld (Val.key (A := A) ⟨gOuter, o⟩) _
-    · rw [htval]
-      exact (Val.domain_update hsvOld.1 (Val.key (A := A) ⟨gOuter, o⟩) _).trans hdomOld
-    · intro o'
-      rw [happlyNew o']
-      by_cases hoo : o' = o
-      · simp only [hoo, ↓reduceIte]
-        exact isSet_setMinus_single _ _ (hinnerOld o)
-      · simp only [hoo, ↓reduceIte]
-        exact hinnerOld o'
-  · intro a b ha hb
-    have holdFix := (helem ef hefmem).2 a b (hfreeOld a ha) (hfreeOld b hb)
-    unfold Model.efFixedAt at holdFix ⊢
-    rw [houter] at holdFix
-    rw [houter]
-    dsimp only at holdFix ⊢
-    refine ⟨?_, ?_, ?_⟩
-    · rw [htval]
-      exact Val.isSingleValuedFn_update hsvOld (Val.key (A := A) ⟨gOuter, o⟩) _
-    · rw [htval]
-      exact (Val.domain_update hsvOld.1 (Val.key (A := A) ⟨gOuter, o⟩) _).trans hdomOld
-    · intro o'
-      rw [happlyNew o']
-      by_cases hoo : o' = o
-      · simp only [hoo, ↓reduceIte]
-        refine ⟨isSet_setMinus_single _ _ (hinnerOld o), fun w hw => ?_⟩
-        have hwOld := ((mem_setMinus_single
-          (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩))
-          (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push envUpd (Val.apply (s ef.var) (Val.key ⟨gOuter, o⟩))) elemExpr) w).mp hw).1
-        exact (holdFix.2.2 o).2 w hwOld
-      · simp only [hoo, ↓reduceIte]
-        exact holdFix.2.2 o'
+    · subst o'; simp only [↓reduceIte, hrhs]; exact Val.isSet_cup (hinner o) (Val.isSet_set _)
+    · simp only [hoo, ↓reduceIte]; exact hinner o'
+  · rw [happly o']
+    by_cases hoo : o' = o
+    · subst o'; simp only [↓reduceIte, hrhs, Val.mem_cup_iff (hinner o) (Val.isSet_set _),
+        Val.mem_set_iff, List.mem_singleton, true_and]
+    · simp only [hoo, ↓reduceIte, false_and, or_false]
 
-
-/-! ### Section 8 proofs: singleAdd1/singleRem1 wrappers and step_elemFixedHold -/
-
-theorem isBoundOfSort_lt {d cLen : Nat} {V : Type}
-    {bounds : List (StepBound d cLen V)} {g : Fin d} {idx : Nat}
-    (h : isBoundOfSort bounds g idx = true) : idx < bounds.length := by
-  by_cases hlt : idx < bounds.length
-  · exact hlt
-  · exfalso
-    have hf : isBoundOfSort bounds g idx = false := by
-      unfold isBoundOfSort
-      simp [hlt]
-    rw [hf] at h
-    exact Bool.noConfusion h
-
-theorem ef_singleAdd1_full {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+theorem setUpd_singleRem1_spec {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
     (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V)
-    (hrel : m.StepBranchRel s t br)
-    (hupdTbl : (match br.allocVal with
-      | none => exprEqb (br.updates m.sp.tblVar) (.var (.inl m.sp.tblVar))
-      | some vExpr => exprNeqAtom m.sp.emptyAtom br.preGuard vExpr &&
-          exprEqb (br.updates m.sp.tblVar)
-            (.except (.var (.inl m.sp.tblVar)) (.localVar 0) (shiftExpr 2 vExpr))) = true)
-    (hfreeS : m.freeSwap s) (htotal : m.tblTotal s) (hinj : m.tblInj s)
-    (hmap : m.mapDefaultsHold s) (helem : m.elemFixedHold s)
-    (hconsts : constsFreeOfSort m.sp.gAlloc consts = true)
-    (hcb : checkStepBounds m.sp.gAlloc m.sp.tblVar m.sp.emptyAtom m.sp.mapDefaults
-      m.sp.elemFixedVars br = true)
-    (ef : ElemFixedSpec d V) (hefmem : ef ∈ m.sp.elemFixedVars)
-    (gOuter : Fin d) (idxDb : Nat) (hgOuter : gOuter ≠ m.sp.gAlloc)
+    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
+    (sv : V) (gO : Fin d) (idxDb : Nat) (o : Fin (sizes gO))
     (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdShape : br.updates ef.var =
-      .except (.var (.inl ef.var)) (.localVar idxDb)
-        (.cup (.localVar 0) (.setEnum [elemExpr])))
-    (houter : ef.outerSort = some gOuter)
-    (hidxcond : (if br.allocVal.isSome = true then 1 else 0) ≤ idxDb)
-    (hbound : isBoundOfSort br.bounds gOuter
-      (idxDb - (if br.allocVal.isSome = true then 1 else 0)) = true) :
-    m.efTotal t ef ∧
-    ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry t a = m.emptyV) (hb : m.tblEntry t b = m.emptyV),
-      m.efFixedAt t ef a b ha hb := by
-  have hfreeOld := step_freeOld m s t br hrel hupdTbl htotal
-  have hstateFix : ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry t a = m.emptyV) (hb : m.tblEntry t b = m.emptyV),
-      renameState (swapPerm m.sp.gAlloc a b) s = s := by
-    intro a b ha hb
-    exact funext (hfreeS a b (hfreeOld a ha) (hfreeOld b hb))
-  cases halloc : br.allocVal with
-  | none =>
-    simp only [halloc] at hupdTbl
-    obtain ⟨envPre, envUpd, hbounds, hpre, henvUpd, hpost, hupdFn, htblEq⟩ :=
-      step_none_tbl_update m s t br hrel halloc hupdTbl
-    have hidxJoin : (if br.allocVal.isSome = true then 1 else 0) = 0 := by
-      simp [halloc]
-    rw [hidxJoin] at hidxcond hbound
-    simp only [Nat.sub_zero] at hbound
-    have hidxlt : idxDb < br.bounds.length := isBoundOfSort_lt hbound
-    obtain ⟨o, ho⟩ := isBoundOfSort_value m s hbounds hidxlt hbound
-    have hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        envUpd (.localVar idxDb) = Val.key ⟨gOuter, o⟩ := by
-      simp only [evalExprRec]
-      rw [henvUpd]
-      exact ho
-    have henvFix : ∀ (a b : Fin (sizes m.sp.gAlloc))
-        (ha : m.tblEntry t a = m.emptyV) (hb : m.tblEntry t b = m.emptyV)
-        (i : Nat), renameVal (swapPerm m.sp.gAlloc a b) (envUpd i) = envUpd i := by
-      intro a b ha hb i
-      have ha_s := hfreeOld a ha
-      have hb_s := hfreeOld b hb
-      have hpreFixed := branch_env_fixed m s a b ha_s hb_s br envPre hbounds hpre hcb
-        hfreeS htotal hinj hmap helem
-      rw [henvUpd]
-      exact hpreFixed i
-    exact ef_singleAdd1_step m s t br envUpd hupdFn helem ef hefmem gOuter idxDb hgOuter
-      elemExpr hupdShape houter o hkeyO hfreeOld hstateFix henvFix hconsts
-  | some vExpr =>
-    have hupdTbl' := hupdTbl
-    simp only [halloc, Bool.and_eq_true] at hupdTbl'
-    rcases hupdTbl' with ⟨hne, hupdEq⟩
-    obtain ⟨envPre, envUpd, k, vVal, hbounds, hpre, hvdef, hvne, hkalloc,
-      henvUpd, hpost, hupdFn, htbl⟩ :=
-      step_some_tbl_update m s t br vExpr hrel halloc hne hupdEq htotal
-    have hidxJoin : (if br.allocVal.isSome = true then 1 else 0) = 1 := by
-      simp [halloc]
-    rw [hidxJoin] at hidxcond hbound
-    have hidxSub : idxDb - 1 + 1 = idxDb := Nat.sub_add_cancel hidxcond
-    have hidxlt : idxDb - 1 < br.bounds.length := isBoundOfSort_lt hbound
-    obtain ⟨o, ho⟩ := isBoundOfSort_value m s hbounds hidxlt hbound
-    have hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        envUpd (.localVar idxDb) = Val.key ⟨gOuter, o⟩ := by
-      simp only [evalExprRec]
-      rw [henvUpd]
-      have hpush : push envPre (m.keyV k) idxDb = envPre (idxDb - 1) := by
-        have := congrArg (fun n => push envPre (m.keyV k) n) hidxSub
-        simpa [push] using this.symm
-      rw [hpush]
-      exact ho
-    have henvFix : ∀ (a b : Fin (sizes m.sp.gAlloc))
-        (ha : m.tblEntry t a = m.emptyV) (hb : m.tblEntry t b = m.emptyV)
-        (i : Nat), renameVal (swapPerm m.sp.gAlloc a b) (envUpd i) = envUpd i := by
-      intro a b ha hb i
-      have ha_s := hfreeOld a ha
-      have hb_s := hfreeOld b hb
-      have hpreFixed := branch_env_fixed m s a b ha_s hb_s br envPre hbounds hpre hcb
-        hfreeS htotal hinj hmap helem
-      obtain ⟨ha_ne_k, _⟩ := table_update_old_entry_empty m s t k vVal htotal htbl hvne ha
-      obtain ⟨hb_ne_k, _⟩ := table_update_old_entry_empty m s t k vVal htotal htbl hvne hb
-      have hk_ne_a : k ≠ a := fun h => ha_ne_k h.symm
-      have hk_ne_b : k ≠ b := fun h => hb_ne_k h.symm
-      have hkeyFixed : renameVal (swapPerm m.sp.gAlloc a b) (m.keyV k) = m.keyV k := by
-        rw [Model.keyV, Val.rename_key]
-        have hka : (⟨m.sp.gAlloc, k⟩ : Key sizes) ≠ ⟨m.sp.gAlloc, a⟩ := by
-          intro heq; apply hk_ne_a; cases heq; rfl
-        have hkb : (⟨m.sp.gAlloc, k⟩ : Key sizes) ≠ ⟨m.sp.gAlloc, b⟩ := by
-          intro heq; apply hk_ne_b; cases heq; rfl
-        exact congrArg Val.key (swapPerm_toFun_key_ne m.sp.gAlloc a b
-          ⟨m.sp.gAlloc, k⟩ hka hkb)
-      rw [henvUpd]
-      cases i with
-      | zero => simpa [push] using hkeyFixed
-      | succ j => simpa [push] using hpreFixed j
-    exact ef_singleAdd1_step m s t br envUpd hupdFn helem ef hefmem gOuter idxDb hgOuter
-      elemExpr hupdShape houter o hkeyO hfreeOld hstateFix henvFix hconsts
+    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
+    (hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
+      envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩)
+    (hupd : br.updates sv = .except (.var (.inl sv)) (.localVar idxDb)
+      (.setMinus (.localVar 0) (.setEnum [elemExpr])))
+    (hsvOuter : Val.isSingleValuedFn (s sv))
+    (hdomOuter : Val.domain (s sv) = Val.groupSet (singleMask gO))
+    (hinner : ∀ o' : Fin (sizes gO), Val.isSet (Val.apply (s sv) (Val.key ⟨gO, o'⟩))) :
+    let elemVal := evalExpr m.sem.ops (m.liftS s) (m.liftS s)
+      (push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩))) elemExpr
+    (Val.isSingleValuedFn (t sv) ∧ Val.domain (t sv) = Val.groupSet (singleMask gO) ∧
+      ∀ o' : Fin (sizes gO), Val.isSet (Val.apply (t sv) (Val.key ⟨gO, o'⟩))) ∧
+    (∀ (o' : Fin (sizes gO)) (w : Val sizes A),
+      Val.mem w (Val.apply (t sv) (Val.key ⟨gO, o'⟩)) ↔
+        Val.mem w (Val.apply (s sv) (Val.key ⟨gO, o'⟩)) ∧ ¬ (o' = o ∧ w = elemVal)) := by
+  intro elemVal
+  obtain ⟨hsvT, hdomT, happly⟩ := ef_outer_except_spec m s t br envUpd sv gO idxDb o
+    (.setMinus (.localVar 0) (.setEnum [elemExpr])) hupdFn hkeyO hupd hsvOuter hdomOuter
+  have hrhs : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
+      (push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩)))
+      (.setMinus (.localVar 0) (.setEnum [elemExpr])) =
+      Val.setMinus (Val.apply (s sv) (Val.key ⟨gO, o⟩)) (Val.set [elemVal]) := rfl
+  refine ⟨⟨hsvT, hdomT, fun o' => ?_⟩, fun o' w => ?_⟩
+  · rw [happly o']
+    by_cases hoo : o' = o
+    · subst o'; simp only [↓reduceIte, hrhs]; exact isSet_setMinus_single _ _ (hinner o)
+    · simp only [hoo, ↓reduceIte]; exact hinner o'
+  · rw [happly o']
+    by_cases hoo : o' = o
+    · subst o'; simp only [↓reduceIte, hrhs, mem_setMinus_single, true_and]
+    · simp only [hoo, ↓reduceIte, false_and, not_false_eq_true, and_true]
 
-theorem ef_singleRem1_full {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+
+/-! ### Section 8 proofs: `step_elemFixedHold` -/
+
+theorem eval_localVar_bound_any {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V)
-    (hrel : m.StepBranchRel s t br)
-    (hupdTbl : (match br.allocVal with
-      | none => exprEqb (br.updates m.sp.tblVar) (.var (.inl m.sp.tblVar))
-      | some vExpr => exprNeqAtom m.sp.emptyAtom br.preGuard vExpr &&
-          exprEqb (br.updates m.sp.tblVar)
-            (.except (.var (.inl m.sp.tblVar)) (.localVar 0) (shiftExpr 2 vExpr))) = true)
-    (htotal : m.tblTotal s) (helem : m.elemFixedHold s)
-    (ef : ElemFixedSpec d V) (hefmem : ef ∈ m.sp.elemFixedVars)
-    (gOuter : Fin d) (idxDb : Nat)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdShape : br.updates ef.var =
-      .except (.var (.inl ef.var)) (.localVar idxDb)
-        (.setMinus (.localVar 0) (.setEnum [elemExpr])))
-    (houter : ef.outerSort = some gOuter)
+    (m : Model d sizes V A consts) (s : State V sizes A)
+    {br : StepBranch d consts.length V} {envPre envUpd : Env sizes A}
+    {gO : Fin d} {idxDb : Nat}
+    (hEval : m.EvalBounds s br.bounds emptyEnv envPre)
+    (henvShape : match br.allocVal with
+      | none => envUpd = envPre
+      | some _ => ∃ k : Fin (sizes m.sp.gAlloc), envUpd = push envPre (m.keyV k))
     (hidxcond : (if br.allocVal.isSome = true then 1 else 0) ≤ idxDb)
-    (hbound : isBoundOfSort br.bounds gOuter
+    (hbound : isBoundOfSort br.bounds gO
       (idxDb - (if br.allocVal.isSome = true then 1 else 0)) = true) :
-    m.efTotal t ef ∧
-    ∀ (a b : Fin (sizes m.sp.gAlloc))
-      (ha : m.tblEntry t a = m.emptyV) (hb : m.tblEntry t b = m.emptyV),
-      m.efFixedAt t ef a b ha hb := by
-  have hfreeOld := step_freeOld m s t br hrel hupdTbl htotal
+    ∃ o : Fin (sizes gO),
+      evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
+        envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩ := by
   cases halloc : br.allocVal with
   | none =>
-    simp only [halloc] at hupdTbl
-    obtain ⟨envPre, envUpd, hbounds, hpre, henvUpd, hpost, hupdFn, htblEq⟩ :=
-      step_none_tbl_update m s t br hrel halloc hupdTbl
-    have hidxJoin : (if br.allocVal.isSome = true then 1 else 0) = 0 := by
-      simp [halloc]
-    rw [hidxJoin] at hidxcond hbound
-    simp only [Nat.sub_zero] at hbound
-    have hidxlt : idxDb < br.bounds.length := isBoundOfSort_lt hbound
-    obtain ⟨o, ho⟩ := isBoundOfSort_value m s hbounds hidxlt hbound
-    have hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        envUpd (.localVar idxDb) = Val.key ⟨gOuter, o⟩ := by
-      simp only [evalExprRec]
-      rw [henvUpd]
-      exact ho
-    exact ef_singleRem1_step m s t br envUpd hupdFn helem ef hefmem gOuter idxDb
-      elemExpr hupdShape houter o hkeyO hfreeOld
-  | some vExpr =>
-    have hupdTbl' := hupdTbl
-    simp only [halloc, Bool.and_eq_true] at hupdTbl'
-    rcases hupdTbl' with ⟨hne, hupdEq⟩
-    obtain ⟨envPre, envUpd, k, vVal, hbounds, hpre, hvdef, hvne, hkalloc,
-      henvUpd, hpost, hupdFn, htbl⟩ :=
-      step_some_tbl_update m s t br vExpr hrel halloc hne hupdEq htotal
-    have hidxJoin : (if br.allocVal.isSome = true then 1 else 0) = 1 := by
-      simp [halloc]
-    rw [hidxJoin] at hidxcond hbound
-    have hidxSub : idxDb - 1 + 1 = idxDb := Nat.sub_add_cancel hidxcond
-    have hidxlt : idxDb - 1 < br.bounds.length := isBoundOfSort_lt hbound
-    obtain ⟨o, ho⟩ := isBoundOfSort_value m s hbounds hidxlt hbound
-    have hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        envUpd (.localVar idxDb) = Val.key ⟨gOuter, o⟩ := by
-      simp only [evalExprRec]
-      rw [henvUpd]
-      have hpush : push envPre (m.keyV k) idxDb = envPre (idxDb - 1) := by
-        have := congrArg (fun n => push envPre (m.keyV k) n) hidxSub
-        simpa [push] using this.symm
-      rw [hpush]
-      exact ho
-    exact ef_singleRem1_step m s t br envUpd hupdFn helem ef hefmem gOuter idxDb
-      elemExpr hupdShape houter o hkeyO hfreeOld
+    simp only [halloc, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, Nat.sub_zero] at hbound henvShape
+    obtain ⟨o, ho⟩ := isBoundOfSort_value m s hEval (isBoundOfSort_lt hbound) hbound
+    exact ⟨o, by simp only [evalExprRec]; rw [henvShape]; exact ho⟩
+  | some _ =>
+    simp only [halloc, Option.isSome_some, ↓reduceIte] at hidxcond hbound henvShape
+    rcases henvShape with ⟨k, henvUpd⟩
+    exact eval_localVar_bound_push m s hEval henvUpd hidxcond hbound
 
 theorem step_elemFixedHold {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
@@ -7557,2460 +6753,154 @@ theorem step_elemFixedHold {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     | none => simp [h] at hcl
     | some k => exact ⟨k, rfl⟩
   have hfreeOld := step_freeOld m s t br hrel hupdTbl htotal
-  have hrelCopy := hrel
-  unfold Model.StepBranchRel at hrelCopy
-  rcases hrelCopy with ⟨envPre, envUpd, hbounds, hpre, ha0, hpost, hupdFn⟩
+  have htotS : m.efTotal s ef := (helem ef hefmem).1
+  have hfixS := (helem ef hefmem).2
+  have hrelW := hrel
+  unfold Model.StepBranchRel at hrelW
+  rcases hrelW with ⟨envPre0, envUpd0, hbounds0, _hpre0, ha0, _hpost0, hupdFn0⟩
+  have henvShape0 : match br.allocVal with
+      | none => envUpd0 = envPre0
+      | some _ => ∃ k : Fin (sizes m.sp.gAlloc), envUpd0 = push envPre0 (m.keyV k) := by
+    cases halloc : br.allocVal with
+    | none => rw [halloc] at ha0; exact ha0
+    | some vExpr =>
+      rw [halloc] at ha0
+      rcases ha0 with ⟨_, k, _, henv⟩
+      exact ⟨k, henv⟩
   cases kind with
   | unchanged =>
-    have hupdEq := classifySetUpd_unchanged hkind
-    have hpres := ef_unchanged_preserved m s t br envUpd ef hupdFn hupdEq hfreeOld
-      (helem ef hefmem).1 (helem ef hefmem).2
-    exact hpres
+    have hupdEq : br.updates ef.var = .var (.inl ef.var) :=
+      exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) (classifySetUpd_unchanged hkind)
+    have htval : t ef.var = s ef.var := by rw [hupdFn0 ef.var, hupdEq]; rfl
+    exact ⟨by unfold Model.efTotal at htotS ⊢; rwa [htval],
+      fun a b ha hb => by unfold Model.efFixedAt at hfixS ⊢; rw [htval]; exact hfixS a b (hfreeOld a ha) (hfreeOld b hb)⟩
   | add0 elemExpr =>
-    obtain ⟨houter, v, hupdShape, hv⟩ := classifySetUpd_add0 hkind
-    subst v
-    exact ef_add0_step m s t br hrel hupdTbl hfreeS htotal hinj hmap helem hconsts hcb
-      ef hefmem elemExpr hupdShape houter
+    obtain ⟨houter, v, hupdShape, hv⟩ := classifySetUpd_add0 hkind; subst v
+    have hsetOld : Val.isSet (s ef.var) := by unfold Model.efTotal at htotS; rwa [houter] at htotS
+    have hspec0 := setUpd_add0_spec m s t br envUpd0 ef.var elemExpr hupdFn0 hupdShape hsetOld
+    refine ⟨by unfold Model.efTotal; rw [houter]; exact hspec0.1, fun a b ha hb => ?_⟩
+    obtain ⟨_, eUp, _, _, hUpdFn, hstate_s, henvFixed, _⟩ :=
+      step_env_fixed m s t br a b hrel ha hb hupdTbl hfreeS htotal hinj hmap helem hcb
+    have hspec := setUpd_add0_spec m s t br eUp ef.var elemExpr hUpdFn hupdShape hsetOld
+    have hstate : renameState (swapPerm m.sp.gAlloc a b) (m.liftS s) = m.liftS s := by
+      simp only [Model.liftS]; rw [← liftState_rename m.sem.ops (fixesConsts_swapPerm hconsts a b) s, hstate_s]
+    unfold Model.efFixedAt; rw [houter]
+    refine ⟨hspec.1, fun w hw => ?_⟩
+    rcases (hspec.2 w).mp hw with hwOld | rfl
+    · have hf := hfixS a b (hfreeOld a ha) (hfreeOld b hb)
+      unfold Model.efFixedAt at hf; rw [houter] at hf; exact hf.2 w hwOld
+    · exact evalExpr_renameEnv_fixed m.sem.ops (swapPerm m.sp.gAlloc a b) (m.liftS s) eUp
+        hstate (funext henvFixed) elemExpr
   | rem0 elemExpr =>
-    obtain ⟨houter, v, hupdShape, hv⟩ := classifySetUpd_rem0 hkind
-    subst v
-    exact ef_rem0_step_full m s t br envUpd hupdFn helem ef hefmem elemExpr
-      hupdShape houter hfreeOld
-  | broadcastAdd1 gOuter elemExpr =>
-    obtain ⟨houter, msk, v, hupdShape, hmask, hv⟩ :=
-      classifySetUpd_broadcastAdd1 hkind
-    subst v
-    have hgOuter := hnoAllocOuter ef hefmem gOuter houter
-    exact ef_broadcastAdd1_step m s t br hrel hupdTbl hfreeS htotal hinj hmap helem
-      hconsts hcb ef hefmem gOuter msk hgOuter elemExpr hupdShape hmask houter
+    obtain ⟨houter, v, hupdShape, hv⟩ := classifySetUpd_rem0 hkind; subst v
+    have hsetOld : Val.isSet (s ef.var) := by unfold Model.efTotal at htotS; rwa [houter] at htotS
+    have hspec := setUpd_rem0_spec m s t br envUpd0 ef.var elemExpr hupdFn0 hupdShape hsetOld
+    refine ⟨by unfold Model.efTotal; rw [houter]; exact hspec.1, fun a b ha hb => ?_⟩
+    have hf := hfixS a b (hfreeOld a ha) (hfreeOld b hb)
+    unfold Model.efFixedAt at hf ⊢; rw [houter] at hf ⊢
+    exact ⟨hspec.1, fun w hw => hf.2 w ((hspec.2 w).mp hw).1⟩
+  | broadcastAdd1 gO elemExpr =>
+    obtain ⟨houter, msk, v, hupdShape, hmask, hv⟩ := classifySetUpd_broadcastAdd1 hkind; subst v
+    have hgO := hnoAllocOuter ef hefmem gO houter
+    unfold Model.efTotal at htotS; rw [houter] at htotS
+    have hspec0 := setUpd_broadcastAdd1_spec m s t br envUpd0 ef.var gO msk elemExpr hupdFn0 hupdShape hmask htotS.2.2
+    refine ⟨by unfold Model.efTotal; rw [houter]; exact hspec0.1, fun a b ha hb => ?_⟩
+    obtain ⟨_, eUp, _, _, hUpdFn, hstate_s, henvFixed, _⟩ :=
+      step_env_fixed m s t br a b hrel ha hb hupdTbl hfreeS htotal hinj hmap helem hcb
+    have hspec := setUpd_broadcastAdd1_spec m s t br eUp ef.var gO msk elemExpr hUpdFn hupdShape hmask htotS.2.2
+    have hstate : renameState (swapPerm m.sp.gAlloc a b) (m.liftS s) = m.liftS s := by
+      simp only [Model.liftS]; rw [← liftState_rename m.sem.ops (fixesConsts_swapPerm hconsts a b) s, hstate_s]
+    unfold Model.efFixedAt; rw [houter]
+    refine ⟨hspec.1.1, hspec.1.2.1, fun o => ⟨hspec.1.2.2 o, fun w hw => ?_⟩⟩
+    rcases (hspec.2 o w).mp hw with hwOld | rfl
+    · have hf := hfixS a b (hfreeOld a ha) (hfreeOld b hb)
+      unfold Model.efFixedAt at hf; rw [houter] at hf; exact (hf.2.2 o).2 w hwOld
+    · have henvO : renameEnv (swapPerm m.sp.gAlloc a b) (push eUp (Val.key ⟨gO, o⟩)) =
+          push eUp (Val.key ⟨gO, o⟩) := by
+        funext i
+        cases i with
+        | zero =>
+          simp only [renameEnv, push, Val.rename_key]
+          exact congrArg Val.key (swapPerm_toFun_other_sort m.sp.gAlloc a b hgO o)
+        | succ j => exact henvFixed j
+      exact evalExpr_renameEnv_fixed m.sem.ops (swapPerm m.sp.gAlloc a b) (m.liftS s)
+        (push eUp (Val.key ⟨gO, o⟩)) hstate henvO elemExpr
   | singleAdd1 idx elemExpr =>
-    obtain ⟨gOuter, v1, idxDb, houter, hupdShape, hv1, hidxcond, hbound, hidxeq⟩ :=
-      classifySetUpd_singleAdd1 hkind
-    subst v1
-    have hgOuter := hnoAllocOuter ef hefmem gOuter houter
-    exact ef_singleAdd1_full m s t br hrel hupdTbl hfreeS htotal hinj hmap helem
-      hconsts hcb ef hefmem gOuter idxDb hgOuter elemExpr hupdShape houter hidxcond hbound
+    obtain ⟨gO, v1, idxDb, houter, hupdShape, hv1, hidxcond, hbound, _⟩ := classifySetUpd_singleAdd1 hkind; subst v1
+    have hgO := hnoAllocOuter ef hefmem gO houter
+    unfold Model.efTotal at htotS; rw [houter] at htotS
+    obtain ⟨o0, hkeyO0⟩ := eval_localVar_bound_any m s hbounds0 henvShape0 hidxcond hbound
+    have hspec0 := setUpd_singleAdd1_spec m s t br envUpd0 ef.var gO idxDb o0 elemExpr
+      hupdFn0 hkeyO0 hupdShape htotS.1 htotS.2.1 htotS.2.2
+    refine ⟨by unfold Model.efTotal; rw [houter]; exact hspec0.1, fun a b ha hb => ?_⟩
+    obtain ⟨ePr, eUp, hEval, _, hUpdFn, hstate_s, henvFixed, henvShape⟩ :=
+      step_env_fixed m s t br a b hrel ha hb hupdTbl hfreeS htotal hinj hmap helem hcb
+    obtain ⟨o, hkeyO⟩ := eval_localVar_bound_any m s hEval henvShape hidxcond hbound
+    have hspec := setUpd_singleAdd1_spec m s t br eUp ef.var gO idxDb o elemExpr
+      hUpdFn hkeyO hupdShape htotS.1 htotS.2.1 htotS.2.2
+    have hstate : renameState (swapPerm m.sp.gAlloc a b) (m.liftS s) = m.liftS s := by
+      simp only [Model.liftS]; rw [← liftState_rename m.sem.ops (fixesConsts_swapPerm hconsts a b) s, hstate_s]
+    unfold Model.efFixedAt; rw [houter]
+    refine ⟨hspec.1.1, hspec.1.2.1, fun o' => ⟨hspec.1.2.2 o', fun w hw => ?_⟩⟩
+    rcases (hspec.2 o' w).mp hw with hwOld | ⟨_, rfl⟩
+    · have hf := hfixS a b (hfreeOld a ha) (hfreeOld b hb)
+      unfold Model.efFixedAt at hf; rw [houter] at hf; exact (hf.2.2 o').2 w hwOld
+    · have holdSetFixed : renameVal (swapPerm m.sp.gAlloc a b) (Val.apply (s ef.var) (Val.key ⟨gO, o⟩)) =
+          Val.apply (s ef.var) (Val.key ⟨gO, o⟩) := by
+        rw [← Val.apply_rename, hfreeS a b (hfreeOld a ha) (hfreeOld b hb) ef.var,
+          Val.rename_key, swapPerm_toFun_other_sort m.sp.gAlloc a b hgO o]
+      have henvPush : renameEnv (swapPerm m.sp.gAlloc a b)
+          (push eUp (Val.apply (s ef.var) (Val.key ⟨gO, o⟩))) =
+          push eUp (Val.apply (s ef.var) (Val.key ⟨gO, o⟩)) := by
+        funext i
+        cases i with
+        | zero => exact holdSetFixed
+        | succ j => exact henvFixed j
+      exact evalExpr_renameEnv_fixed m.sem.ops (swapPerm m.sp.gAlloc a b) (m.liftS s)
+        (push eUp (Val.apply (s ef.var) (Val.key ⟨gO, o⟩))) hstate henvPush elemExpr
   | singleRem1 idx elemExpr =>
-    obtain ⟨gOuter, v1, idxDb, houter, hupdShape, hv1, hidxcond, hbound, hidxeq⟩ :=
-      classifySetUpd_singleRem1 hkind
-    subst v1
-    exact ef_singleRem1_full m s t br hrel hupdTbl htotal helem ef hefmem gOuter idxDb
-      elemExpr hupdShape houter hidxcond hbound
+    obtain ⟨gO, v1, idxDb, houter, hupdShape, hv1, hidxcond, hbound, _⟩ := classifySetUpd_singleRem1 hkind; subst v1
+    unfold Model.efTotal at htotS; rw [houter] at htotS
+    obtain ⟨o, hkeyO⟩ := eval_localVar_bound_any m s hbounds0 henvShape0 hidxcond hbound
+    have hspec := setUpd_singleRem1_spec m s t br envUpd0 ef.var gO idxDb o elemExpr
+      hupdFn0 hkeyO hupdShape htotS.1 htotS.2.1 htotS.2.2
+    refine ⟨by unfold Model.efTotal; rw [houter]; exact hspec.1, fun a b ha hb => ?_⟩
+    have hf := hfixS a b (hfreeOld a ha) (hfreeOld b hb)
+    unfold Model.efFixedAt at hf ⊢; rw [houter] at hf ⊢
+    exact ⟨hspec.1.1, hspec.1.2.1, fun o' => ⟨hspec.1.2.2 o', fun w hw => (hf.2.2 o').2 w ((hspec.2 o' w).mp hw).1⟩⟩
 
 
-/-! ### Section 8 proofs: witness extraction wrappers and shifted-env evaluation -/
+/-! ### Section 8 proofs: witness map & set soundness (`step_witnessSound`) -/
 
-theorem exprExtractsTo_sound_ext {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [DecidableEq V] [HasNatAtom A] {c : Nat}
-    (sem : Semantics d sizes A) (s t : State (ExtVar V c) sizes A) (env : Env sizes A)
-    (path : List Nat) (e target : Expr d (ExtVar V c))
-    (h : @exprExtractsTo d (ExtVar V c)
-      (@Sum.instBEq V (Fin c) inferInstance inferInstance) e path target = true) :
-    applyPathVal sem.ops (evalExpr sem.ops s t env e) path = evalExpr sem.ops s t env target := by
-  rw [← instBEq_ext_eq2] at h
-  exact @exprExtractsTo_sound d sizes (ExtVar V c) A inferInstance inferInstance sem s t env
-    path e target h
-
-theorem formProvesEq_sound_ext {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [DecidableEq V] [HasNatAtom A] {c : Nat}
-    (ops : AtomOps A) (s t : State (ExtVar V c) sizes A) (env : Env sizes A)
-    (lhs rhs : Expr d (ExtVar V c)) {f : Form d (ExtVar V c)}
-    (hp : @formProvesEq d (ExtVar V c)
-      (@Sum.instBEq V (Fin c) inferInstance inferInstance) lhs rhs f = true)
-    (hf : evalForm ops s t env f) :
-    evalExpr ops s t env lhs = evalExpr ops s t env rhs := by
-  rw [← instBEq_ext_eq2] at hp
-  exact @formProvesEq_sound d sizes (ExtVar V c) A inferInstance inferInstance ops s t env
-    lhs rhs f hp hf
-
-theorem eval_shiftForm_push1 {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A) (a : Val sizes A)
-    (f : Form d V) :
-    evalForm ops s t (push env a) (shiftForm 1 f) ↔ evalForm ops s t env f := by
-  unfold shiftForm evalForm
-  apply shiftFormAux_eval ops s t (fun _ => Val.err) 1 0 env (push env a)
-  intro i
-  simp only [Nat.not_lt_zero, ↓reduceIte]
-  simp [push]
-
-theorem eval_shiftForm_push2 {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A)
-    (a b : Val sizes A) (f : Form d V) :
-    evalForm ops s t (push (push env a) b) (shiftForm 2 f) ↔ evalForm ops s t env f := by
-  unfold shiftForm evalForm
-  apply shiftFormAux_eval ops s t (fun _ => Val.err) 2 0 env (push (push env a) b)
-  intro i
-  simp only [Nat.not_lt_zero, ↓reduceIte]
-  have hi : i + 2 = (i + 1) + 1 := by omega
-  rw [hi]
-  simp [push]
-
-theorem eval_shiftForm_push3 {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A)
-    (a b c : Val sizes A) (f : Form d V) :
-    evalForm ops s t (push (push (push env a) b) c) (shiftForm 3 f) ↔
-      evalForm ops s t env f := by
-  unfold shiftForm evalForm
-  apply shiftFormAux_eval ops s t (fun _ => Val.err) 3 0 env (push (push (push env a) b) c)
-  intro i
-  simp only [Nat.not_lt_zero, ↓reduceIte]
-  have hi : i + 3 = ((i + 1) + 1) + 1 := by omega
-  rw [hi]
-  simp [push]
-
-theorem eval_shiftExpr_push3 {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A)
-    (a b c : Val sizes A) (e : Expr d V) :
-    evalExpr ops s t (push (push (push env a) b) c) (shiftExpr 3 e) =
-      evalExpr ops s t env e := by
-  unfold shiftExpr evalExpr
-  apply shiftExprAux_eval ops s t (fun _ => Val.err) 3 0 env (push (push (push env a) b) c)
-  intro i
-  simp only [Nat.not_lt_zero, ↓reduceIte]
-  have hi : i + 3 = ((i + 1) + 1) + 1 := by omega
-  rw [hi]
-  simp [push]
-
-
-/-! ### Section 8 proofs: fresh map-entry sentinel values -/
-
-theorem mapEntryFlat_fresh_sentinel {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s : State V sizes A)
-    (md : MapDefaultSpec d V) (v : V) (sent : Nat)
-    (hmdmem : md ∈ m.sp.mapDefaults) (hvar : md.var = v)
-    (houter : md.outerSort = none) (hdef : md.defaultAtom = sent)
-    (hmap : m.mapDefaultsHold s) {k : Fin (sizes m.sp.gAlloc)}
-    (hfree : m.tblEntry s k = m.emptyV) :
-    m.mapEntryFlat s v k = Val.atom (m.sem.ops.atomVal sent) := by
-  have hat := (hmap md hmdmem).2 k hfree
-  unfold Model.mdAtKey at hat
-  rw [houter] at hat
-  unfold Model.mapEntryFlat
-  rw [← hvar]
-  rw [hat]
-  unfold Model.mapDefaultAtom
-  rw [hdef]
-
-theorem mapEntryOuter_fresh_sentinel {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s : State V sizes A)
-    (md : MapDefaultSpec d V) (v : V) (sent : Nat) (gO : Fin d)
-    (hmdmem : md ∈ m.sp.mapDefaults) (hvar : md.var = v)
-    (houter : md.outerSort = some gO) (hdef : md.defaultAtom = sent)
-    (hmap : m.mapDefaultsHold s) {k : Fin (sizes m.sp.gAlloc)}
-    (hfree : m.tblEntry s k = m.emptyV) (o : Fin (sizes gO)) :
-    m.mapEntryOuter s v (gO := gO) o k = Val.atom (m.sem.ops.atomVal sent) := by
-  have hat := (hmap md hmdmem).2 k hfree
-  unfold Model.mdAtKey at hat
-  rw [houter] at hat
-  unfold Model.mapEntryOuter
-  rw [← hvar]
-  rw [hat o]
-  unfold Model.mapDefaultAtom
-  rw [hdef]
-
-
-/-! ### Section 8 proofs: witness map soundness (unchanged maps) -/
-
-theorem mapWitnessSound_unchanged {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (mv : V) (outer : Option (Fin d)) (valPath : List Nat) (sent : Nat)
-    (hupd : exprEqb (br.updates mv) (.var (.inl mv)) = true)
-    (htblT : t m.sp.tblVar = s m.sp.tblVar ∨
-      ∃ (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A),
-        t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal ∧ vVal ≠ m.emptyV ∧
-        (m.tblEntry s k = vVal ∨
-          (m.tblEntry s k = m.emptyV ∧
-            ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal)))
-    (htotal : m.tblTotal s) (hmapHold : m.mapDefaultsHold s)
-    (md : MapDefaultSpec d V) (hmdmem : md ∈ m.sp.mapDefaults) (hvar : md.var = mv)
-    (houter : md.outerSort = outer) (hdef : md.defaultAtom = sent)
-    (hsound : m.witnessMapSound s mv outer valPath sent) :
-    m.witnessMapSound t mv outer valPath sent := by
-  have hupdEq : br.updates mv = .var (.inl mv) :=
-    exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hupd
-  have htval : t mv = s mv := by
-    rw [hupdFn mv, hupdEq]
-    rfl
-  have hmem : ∀ k : Fin (sizes m.sp.gAlloc),
-      Val.mem (m.keyV k) (Val.domain (s m.sp.tblVar)) := by
-    intro k
-    rw [htotal.2]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-      ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩
-  have hmapEntry_t : ∀ k, m.mapEntryFlat t mv k = m.mapEntryFlat s mv k := by
-    intro k
-    unfold Model.mapEntryFlat
-    rw [htval]
-  have hmapEntryOuter_t : ∀ {g : Fin d} (o : Fin (sizes g)) (k : Fin (sizes m.sp.gAlloc)),
-      m.mapEntryOuter t mv (gO := g) o k = m.mapEntryOuter s mv (gO := g) o k := by
-    intro g o k
-    unfold Model.mapEntryOuter
-    rw [htval]
-  cases outer with
-  | none =>
-    intro k
-    dsimp only
-    intro hne
-    have hne_s : m.mapEntryFlat s mv k ≠ Val.atom (m.sem.ops.atomVal sent) := by
-      rwa [hmapEntry_t k] at hne
-    rcases htblT with heq | ⟨k0, vVal, hup, hvne, hcases⟩
-    · have htEq : m.tblEntry t k = m.tblEntry s k := by
-        unfold Model.tblEntry
-        rw [heq]
-      rw [htEq, hmapEntry_t k]
-      exact hsound k hne_s
-    · by_cases hkk : k = k0
-      · subst hkk
-        rcases hcases with hhit | ⟨hfree, _⟩
-        · have hnew : m.tblEntry t k = vVal := by
-            unfold Model.tblEntry
-            rw [hup]
-            simpa [Model.keyV] using Val.apply_update_eq htotal.1 (hmem k) vVal
-          have hold := hsound k hne_s
-          rw [hnew, hmapEntry_t k]
-          rw [← hold, hhit]
-        · exfalso
-          have hsent := mapEntryFlat_fresh_sentinel m s md mv sent hmdmem hvar
-            houter hdef hmapHold hfree
-          exact hne_s hsent
-      · have htEq : m.tblEntry t k = m.tblEntry s k := by
-          unfold Model.tblEntry
-          rw [hup]
-          simp only [Model.keyV]
-          exact Val.apply_update_ne htotal.1 (by
-            intro heq
-            apply hkk
-            exact keyV_inj (by simpa [Model.keyV] using heq)) vVal
-        rw [htEq, hmapEntry_t k]
-        exact hsound k hne_s
-  | some gO =>
-    intro o k
-    dsimp only
-    intro hne
-    have hne_s : m.mapEntryOuter s mv (gO := gO) o k ≠ Val.atom (m.sem.ops.atomVal sent) := by
-      rwa [hmapEntryOuter_t (g := gO) o k] at hne
-    rcases htblT with heq | ⟨k0, vVal, hup, hvne, hcases⟩
-    · have htEq : m.tblEntry t k = m.tblEntry s k := by
-        unfold Model.tblEntry
-        rw [heq]
-      rw [htEq, hmapEntryOuter_t (g := gO) o k]
-      exact hsound o k hne_s
-    · by_cases hkk : k = k0
-      · subst hkk
-        rcases hcases with hhit | ⟨hfree, _⟩
-        · have hnew : m.tblEntry t k = vVal := by
-            unfold Model.tblEntry
-            rw [hup]
-            simpa [Model.keyV] using Val.apply_update_eq htotal.1 (hmem k) vVal
-          have hold := hsound o k hne_s
-          rw [hnew, hmapEntryOuter_t (g := gO) o k]
-          rw [← hold, hhit]
-        · exfalso
-          have hsent := mapEntryOuter_fresh_sentinel m s md mv sent gO hmdmem hvar
-            houter hdef hmapHold hfree o
-          exact hne_s hsent
-      · have htEq : m.tblEntry t k = m.tblEntry s k := by
-          unfold Model.tblEntry
-          rw [hup]
-          simp only [Model.keyV]
-          exact Val.apply_update_ne htotal.1 (by
-            intro heq
-            apply hkk
-            exact keyV_inj (by simpa [Model.keyV] using heq)) vVal
-        rw [htEq, hmapEntryOuter_t (g := gO) o k]
-        exact hsound o k hne_s
-
-
-/-! ### Section 8 proofs: witness map has-preservation (unchanged maps) -/
-
-theorem witnessMapHas_unchanged {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (mv : V) (outer : Option (Fin d)) (valPath : List Nat) (sent : Nat)
-    (hupd : exprEqb (br.updates mv) (.var (.inl mv)) = true)
-    (htblT : t m.sp.tblVar = s m.sp.tblVar ∨
-      ∃ (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A),
-        t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal ∧ vVal ≠ m.emptyV ∧
-        (m.tblEntry s k = vVal ∨
-          (m.tblEntry s k = m.emptyV ∧
-            ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal)))
-    (htotal : m.tblTotal s) (hmapHold : m.mapDefaultsHold s)
-    (md : MapDefaultSpec d V) (hmdmem : md ∈ m.sp.mapDefaults) (hvar : md.var = mv)
-    (houter : md.outerSort = outer) (hdef : md.defaultAtom = sent)
-    {k : Fin (sizes m.sp.gAlloc)}
-    (hhas : m.witnessMapHas s mv outer valPath sent k) :
-    m.witnessMapHas t mv outer valPath sent k := by
-  have hupdEq : br.updates mv = .var (.inl mv) :=
-    exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hupd
-  have htval : t mv = s mv := by
-    rw [hupdFn mv, hupdEq]
-    rfl
-  have hmapE : ∀ k' : Fin (sizes m.sp.gAlloc),
-      m.mapEntryFlat t mv k' = m.mapEntryFlat s mv k' := by
-    intro k'
-    unfold Model.mapEntryFlat
-    rw [htval]
-  have hmapO : ∀ {g : Fin d} (o : Fin (sizes g)) (k' : Fin (sizes m.sp.gAlloc)),
-      m.mapEntryOuter t mv (gO := g) o k' = m.mapEntryOuter s mv (gO := g) o k' := by
-    intro g o k'
-    unfold Model.mapEntryOuter
-    rw [htval]
-  have hmem : ∀ k' : Fin (sizes m.sp.gAlloc),
-      Val.mem (m.keyV k') (Val.domain (s m.sp.tblVar)) := by
-    intro k'
-    rw [htotal.2]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k')).mpr
-      ⟨⟨m.sp.gAlloc, k'⟩, by simp [singleMask], rfl⟩
-  cases outer with
-  | none =>
-    unfold Model.witnessMapHas
-    dsimp only
-    rcases htblT with heq | ⟨k0, vVal, hup, hvne, hcases⟩
-    · rcases hhas with ⟨hne, hval⟩
-      refine ⟨?_, ?_⟩
-      · simpa [Model.mapEntryFlat, htval] using hne
-      · rw [hmapE k, hval]
-        unfold Model.tblEntry
-        rw [heq]
-    · by_cases hkk : k = k0
-      · subst hkk
-        rcases hcases with hhit | ⟨hfree, _⟩
-        · rcases hhas with ⟨hne, hval⟩
-          have hnew : m.tblEntry t k = vVal := by
-            unfold Model.tblEntry
-            rw [hup]
-            simpa [Model.keyV] using Val.apply_update_eq htotal.1 (hmem k) vVal
-          refine ⟨?_, ?_⟩
-          · simpa [Model.mapEntryFlat, htval] using hne
-          · rw [hmapE k, hval, hhit, hnew]
-        · exfalso
-          rcases hhas with ⟨hne, _⟩
-          have hne_s : m.mapEntryFlat s mv k ≠ Val.atom (m.sem.ops.atomVal sent) := by
-            simpa [Model.mapEntryFlat, htval] using hne
-          have hsent := mapEntryFlat_fresh_sentinel m s md mv sent hmdmem hvar
-            houter hdef hmapHold hfree
-          exact hne_s hsent
-      · rcases hhas with ⟨hne, hval⟩
-        have htEq : m.tblEntry t k = m.tblEntry s k := by
-          unfold Model.tblEntry
-          rw [hup]
-          simp only [Model.keyV]
-          exact Val.apply_update_ne htotal.1 (by
-            intro heq; apply hkk; exact keyV_inj (by simpa [Model.keyV] using heq)) vVal
-        refine ⟨?_, ?_⟩
-        · simpa [Model.mapEntryFlat, htval] using hne
-        · rw [hmapE k, hval, htEq]
-  | some gO =>
-    unfold Model.witnessMapHas
-    dsimp only
-    rcases hhas with ⟨o, hne, hval⟩
-    refine ⟨o, ?_, ?_⟩
-    · simpa [Model.mapEntryOuter, htval] using hne
-    · rcases htblT with heq | ⟨k0, vVal, hup, hvne, hcases⟩
-      · rw [hmapO (g := gO) o k, hval]
-        unfold Model.tblEntry
-        rw [heq]
-      · by_cases hkk : k = k0
-        · subst hkk
-          rcases hcases with hhit | ⟨hfree, _⟩
-          · have hnew : m.tblEntry t k = vVal := by
-              unfold Model.tblEntry
-              rw [hup]
-              simpa [Model.keyV] using Val.apply_update_eq htotal.1 (hmem k) vVal
-            rw [hmapO (g := gO) o k, hval, hhit, hnew]
-          · exfalso
-            have hne_s : m.mapEntryOuter s mv (gO := gO) o k ≠
-                Val.atom (m.sem.ops.atomVal sent) := by
-              simpa [Model.mapEntryOuter, htval] using hne
-            have hsent := mapEntryOuter_fresh_sentinel m s md mv sent gO hmdmem hvar
-              houter hdef hmapHold hfree o
-            exact hne_s hsent
-        · have htEq : m.tblEntry t k = m.tblEntry s k := by
-            unfold Model.tblEntry
-            rw [hup]
-            simp only [Model.keyV]
-            exact Val.apply_update_ne htotal.1 (by
-              intro heq; apply hkk; exact keyV_inj (by simpa [Model.keyV] using heq)) vVal
-          rw [hmapO (g := gO) o k, hval, htEq]
-
-
-/-! ### Section 8 proofs: witness map soundness (single0) -/
-
-theorem mapWitnessSound_single0 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (mv : V) (valPath : List Nat) (sent : Nat)
-    (valExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hpre : evalForm m.sem.ops (m.liftS s) (m.liftS s) envPre br.preGuard)
-    (hpost : evalForm m.sem.ops (m.liftS s) (m.liftS s) envUpd br.postGuard)
-    (hupdShape : br.updates mv =
-      .except (.var (.inl mv)) (.localVar 0) valExpr)
-    (hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = none ∧
-      m.mdTotal s md)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s)
-    (hExtract : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      valExpr valPath (shiftExpr 2 vExpr) = true)
-    (hGuardNeq : @exprNeqAtom d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      sent (.conj (shiftForm 2 br.preGuard) (shiftForm 1 br.postGuard)) valExpr = true)
-    (hsound : m.witnessMapSound s mv none valPath sent) :
-    m.witnessMapSound t mv none valPath sent := by
-  obtain ⟨md, hmdmem, hvar, houterMd, hmdTotal⟩ := hTotal
-  have hupdExpr : br.updates mv =
-      .except (.var (.inl mv)) (.localVar 0) valExpr := hupdShape
-  have htotOld := hmdTotal
-  unfold Model.mdTotal at htotOld
-  rw [houterMd] at htotOld
-  have hsvMap : Val.isSingleValuedFn (s md.var) := htotOld.1
-  have hdomMap : Val.domain (s md.var) = Val.groupSet (singleMask m.sp.gAlloc) := htotOld.2
-  have hsvMapV : Val.isSingleValuedFn (s mv) := by simpa [hvar] using hsvMap
-  have hdomMapV : Val.domain (s mv) = Val.groupSet (singleMask m.sp.gAlloc) := by
-    simpa [hvar] using hdomMap
-  have hmemK : Val.mem (m.keyV k) (Val.domain (s mv)) := by
-    rw [hdomMapV]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-      ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩
-  have hmapsK : Val.mapsTo (s mv) (m.keyV k) (Val.apply (s mv) (m.keyV k)) :=
-    Val.mapsTo_of_mem_domain hsvMapV hmemK
-  have hlkK := Val.fnLookup_unique hmapsK (fun w hw => hsvMapV.2 _ _ _ hw hmapsK)
-  let oldVal := Val.apply (s mv) (m.keyV k)
-  let envRHS := push envUpd oldVal
-  let val := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err) envRHS valExpr
-  have hbase : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.var (.inl mv)) = s mv := by rfl
-  have hkey : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.localVar 0) = m.keyV k := by
-    rw [henvUpd]
-    rfl
-  have houterEval := eval_except_val m.sem.ops (m.liftS s) (m.liftS s) envUpd
-    (.var (.inl mv)) (.localVar 0) valExpr hbase hkey hsvMapV.1 hlkK rfl
-  have htval : t mv = Val.update (s mv) (m.keyV k) val := by
-    rw [hupdFn mv, hupdExpr, houterEval]
-    simp only [hsvMapV.1, hlkK, ↓reduceIte]
-    rfl
-  have hvalNe : val ≠ Val.atom (m.sem.ops.atomVal sent) := by
-    have hform : evalForm m.sem.ops (m.liftS s) (m.liftS s) envRHS
-        (.conj (shiftForm 2 br.preGuard) (shiftForm 1 br.postGuard)) := by
-      change evalForm m.sem.ops (m.liftS s) (m.liftS s) envRHS (shiftForm 2 br.preGuard) ∧
-        evalForm m.sem.ops (m.liftS s) (m.liftS s) envRHS (shiftForm 1 br.postGuard)
-      refine ⟨?_, ?_⟩
-      · have heq : envRHS = push (push envPre (m.keyV k)) oldVal := by
-          simp only [envRHS, henvUpd]
-        rw [heq, eval_shiftForm_push2]
-        exact hpre
-      · rw [eval_shiftForm_push1]
-        exact hpost
-    have := exprNeqAtom_sound_ext m.sem (m.liftS s) (m.liftS s) envRHS sent
-      (.conj (shiftForm 2 br.preGuard) (shiftForm 1 br.postGuard)) hform hGuardNeq
-    simpa [val, evalExpr] using this
-  have hExtractVal : applyPathVal m.sem.ops val valPath = vVal := by
-    have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envRHS
-      valPath valExpr (shiftExpr 2 vExpr) hExtract
-    have hshift : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envRHS
-        (shiftExpr 2 vExpr) = vVal := by
-      rw [hvdef]
-      have h := eval_shiftExpr_push2 m.sem.ops (m.liftS s) (m.liftS s) envPre
-        (m.keyV k) oldVal vExpr
-      have heR : envRHS = push (push envPre (m.keyV k)) oldVal := by
-        simp only [envRHS, henvUpd]
-      rw [heR]
-      exact h
-    rw [hshift] at he
-    simpa [val, evalExpr] using he
-  have hmemKtbl : ∀ k' : Fin (sizes m.sp.gAlloc),
-      Val.mem (m.keyV k') (Val.domain (s m.sp.tblVar)) := by
-    intro k'
-    rw [htotalTbl.2]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k')).mpr
-      ⟨⟨m.sp.gAlloc, k'⟩, by simp [singleMask], rfl⟩
-  intro k'
-  dsimp only
-  intro hne
-  by_cases hkk : k' = k
-  · subst hkk
-    have happlyMap : m.mapEntryFlat t mv k' = val := by
-      unfold Model.mapEntryFlat
-      rw [htval]
-      simpa [Model.keyV] using Val.apply_update_eq hsvMapV (hmemK) val
-    have hnewTbl : m.tblEntry t k' = vVal := by
-      unfold Model.tblEntry
-      rw [htbl]
-      simpa [Model.keyV] using Val.apply_update_eq htotalTbl.1 (hmemKtbl k') vVal
-    rw [happlyMap, hnewTbl]
-    exact hExtractVal.symm
-  · have hkeyNe : m.keyV k' ≠ m.keyV k := fun heq => hkk (keyV_inj heq)
-    have hmapOld : m.mapEntryFlat t mv k' = m.mapEntryFlat s mv k' := by
-      unfold Model.mapEntryFlat
-      rw [htval]
-      rw [Val.apply_update_ne hsvMapV (by simpa [Model.keyV] using hkeyNe) val]
-    have hne_s : m.mapEntryFlat s mv k' ≠ Val.atom (m.sem.ops.atomVal sent) := by
-      rwa [hmapOld] at hne
-    have hnewTbl : m.tblEntry t k' = m.tblEntry s k' := by
-      unfold Model.tblEntry
-      rw [htbl]
-      simp only [Model.keyV]
-      exact Val.apply_update_ne htotalTbl.1 hkeyNe vVal
-    rw [hmapOld, hnewTbl]
-    exact hsound k' hne_s
-
-
-/-! ### Section 8 proofs: witness map soundness (broadcast1) -/
-
-theorem mapWitnessSound_broadcast1 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (mv : V) (gO : Fin d) (msk : GroupMask d) (valPath : List Nat) (sent : Nat)
-    (valExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hupdShape : br.updates mv =
-      .fnConstruct (.groupSet msk)
-        (.except (.fnApp (.var (.inl mv)) (.localVar 0)) (.localVar 1) valExpr))
-    (hmask : maskEqb msk (singleMask gO) = true)
-    (hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = some gO ∧
-      m.mdTotal s md)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s)
-    (hExtract : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      valExpr valPath (shiftExpr 3 vExpr) = true)
-    (hsound : m.witnessMapSound s mv (some gO) valPath sent) :
-    m.witnessMapSound t mv (some gO) valPath sent := by
-  obtain ⟨md, hmdmem, hvar, houterMd, hmdTotal⟩ := hTotal
-  have hmaskEq : msk = singleMask gO := maskEqb_sound hmask
-  have htotOld := hmdTotal
-  unfold Model.mdTotal at htotOld
-  rw [houterMd] at htotOld
-  have hsvOuter : Val.isSingleValuedFn (s md.var) := htotOld.1
-  have hdomOuter : Val.domain (s md.var) = Val.groupSet (singleMask gO) := htotOld.2.1
-  have hinner : ∀ o : Fin (sizes gO),
-      Val.isSingleValuedFn (Val.apply (s md.var) (Val.key ⟨gO, o⟩)) ∧
-      Val.domain (Val.apply (s md.var) (Val.key ⟨gO, o⟩)) =
-        Val.groupSet (singleMask m.sp.gAlloc) := htotOld.2.2
-  have hmemOuter : ∀ o : Fin (sizes gO),
-      Val.mem (Val.key ⟨gO, o⟩) (Val.domain (s md.var)) := by
-    intro o
-    rw [hdomOuter]
-    exact (Val.mem_groupSet_iff (singleMask gO) (Val.key ⟨gO, o⟩)).mpr
-      ⟨⟨gO, o⟩, by simp [singleMask], rfl⟩
-  have hmemK : ∀ o : Fin (sizes gO),
-      Val.mem (m.keyV k) (Val.domain (Val.apply (s md.var) (Val.key ⟨gO, o⟩))) := by
-    intro o
-    rw [(hinner o).2]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-      ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩
-  have hmemOuterV : ∀ o : Fin (sizes gO),
-      Val.mem (Val.key ⟨gO, o⟩) (Val.domain (s mv)) := by
-    intro o
-    have := hmemOuter o
-    simpa [hvar] using this
-  have hbody : ∀ o : Fin (sizes gO),
-      evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.key ⟨gO, o⟩))
-        (.except (.fnApp (.var (.inl mv)) (.localVar 0)) (.localVar 1) valExpr) =
-        Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-          (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push (push envUpd (Val.key ⟨gO, o⟩))
-              (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr) := by
-    intro o
-    have hbase : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.key ⟨gO, o⟩))
-        (.fnApp (.var (.inl mv)) (.localVar 0)) =
-        Val.apply (s mv) (Val.key ⟨gO, o⟩) := by
-      rfl
-    have hkey : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.key ⟨gO, o⟩)) (.localVar 1) = m.keyV k := by
-      simp only [evalExprRec, push]
-      rw [henvUpd]
-      rfl
-    have hsvInner : Val.isSingleValuedFn (Val.apply (s md.var) (Val.key ⟨gO, o⟩)) :=
-      (hinner o).1
-    have hsvInnerV : Val.isSingleValuedFn (Val.apply (s mv) (Val.key ⟨gO, o⟩)) := by
-      simpa [hvar] using hsvInner
-    have hdomInnerV : Val.domain (Val.apply (s mv) (Val.key ⟨gO, o⟩)) =
-        Val.groupSet (singleMask m.sp.gAlloc) := by
-      simpa [hvar] using (hinner o).2
-    have hmemKV : Val.mem (m.keyV k)
-        (Val.domain (Val.apply (s mv) (Val.key ⟨gO, o⟩))) := by
-      simpa [hvar, hdomInnerV] using hmemK o
-    have hmapsK : Val.mapsTo (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-        (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) :=
-      Val.mapsTo_of_mem_domain hsvInnerV hmemKV
-    have hlkK := Val.fnLookup_unique hmapsK (fun w hw => hsvInnerV.2 _ _ _ hw hmapsK)
-    have hex := eval_except_val m.sem.ops (m.liftS s) (m.liftS s)
-      (push envUpd (Val.key ⟨gO, o⟩))
-      (.fnApp (.var (.inl mv)) (.localVar 0)) (.localVar 1) valExpr
-      hbase hkey hsvInnerV.1 hlkK rfl
-    simp only [hsvInnerV.1, hlkK, ↓reduceIte] at hex
-    simpa [evalExpr] using hex
-  have htval : t mv = Val.fnConstruct (Val.groupSet (singleMask gO))
-      (fun w => evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd w)
-        (.except (.fnApp (.var (.inl mv)) (.localVar 0)) (.localVar 1) valExpr)) := by
-    rw [hupdFn mv, hupdShape, hmaskEq, evalExpr_fnConstruct_step, evalExpr_groupSet']
-  have happlyOuter : ∀ o : Fin (sizes gO),
-      Val.apply (t mv) (Val.key ⟨gO, o⟩) =
-        Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-          (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push (push envUpd (Val.key ⟨gO, o⟩))
-              (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr) := by
-    intro o
-    rw [htval, val_fnConstruct_groupSet_apply_gen gO _ o]
-    exact hbody o
-  have hmemKtbl : ∀ k' : Fin (sizes m.sp.gAlloc),
-      Val.mem (m.keyV k') (Val.domain (s m.sp.tblVar)) := by
-    intro k'
-    rw [htotalTbl.2]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k')).mpr
-      ⟨⟨m.sp.gAlloc, k'⟩, by simp [singleMask], rfl⟩
-  intro o k'
-  dsimp only
-  intro hne
-  unfold Model.mapEntryOuter at hne ⊢
-  rw [happlyOuter o] at hne ⊢
-  have hsvInner : Val.isSingleValuedFn (Val.apply (s mv) (Val.key ⟨gO, o⟩)) := by
-    simpa [hvar] using (hinner o).1
-  have hdomInnerV : Val.domain (Val.apply (s mv) (Val.key ⟨gO, o⟩)) =
-      Val.groupSet (singleMask m.sp.gAlloc) := by
-    simpa [hvar] using (hinner o).2
-  have hmapsK : Val.mapsTo (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-      (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) :=
-    Val.mapsTo_of_mem_domain hsvInner (by simpa [hvar, hdomInnerV] using hmemK o)
-  have hlkK := Val.fnLookup_unique hmapsK (fun w hw => hsvInner.2 _ _ _ hw hmapsK)
-  by_cases hkk : k' = k
-  · subst k'
-    have hvalApply : Val.apply
-        (Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-          (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push (push envUpd (Val.key ⟨gO, o⟩))
-              (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr))
-        (Val.key ⟨m.sp.gAlloc, k⟩) =
-        evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          (push (push envUpd (Val.key ⟨gO, o⟩))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr := by
-      exact Val.apply_update_eq hsvInner (by simpa [hvar, hdomInnerV] using hmemK o) _
-    have hnewTbl : m.tblEntry t k = vVal := by
-      unfold Model.tblEntry
-      rw [htbl]
-      simpa [Model.keyV] using Val.apply_update_eq htotalTbl.1 (hmemKtbl k) vVal
-    have hextract := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s)
-      (push (push envUpd (Val.key ⟨gO, o⟩))
-        (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)))
-      valPath valExpr (shiftExpr 3 vExpr) hExtract
-    have hshift : evalExpr m.sem.ops (m.liftS s) (m.liftS s)
-        (push (push envUpd (Val.key ⟨gO, o⟩))
-          (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)))
-        (shiftExpr 3 vExpr) = vVal := by
-      rw [hvdef]
-      have h := eval_shiftExpr_push3 m.sem.ops (m.liftS s) (m.liftS s) envPre
-        (m.keyV k) (Val.key ⟨gO, o⟩)
-        (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) vExpr
-      have heq : push (push envUpd (Val.key ⟨gO, o⟩))
-          (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) =
-          push (push (push envPre (m.keyV k)) (Val.key ⟨gO, o⟩))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) := by
-        simp only [henvUpd]
-      rw [heq]
-      exact h
-    rw [hshift] at hextract
-    rw [hvalApply, hnewTbl]
-    simpa [evalExpr] using hextract.symm
-  · have hkeyNe : m.keyV k' ≠ m.keyV k := fun heq => hkk (keyV_inj heq)
-    have hkeyNe' : (Val.key (A := A) ⟨m.sp.gAlloc, k'⟩) ≠
-        (Val.key (A := A) ⟨m.sp.gAlloc, k⟩) := by
-      simpa [Model.keyV] using hkeyNe
-    have hnewEntry : Val.apply
-        (Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-          (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push (push envUpd (Val.key ⟨gO, o⟩))
-              (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr))
-        (Val.key ⟨m.sp.gAlloc, k'⟩) =
-        Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (Val.key ⟨m.sp.gAlloc, k'⟩) := by
-      exact Val.apply_update_ne hsvInner hkeyNe' _
-    have hne_s : Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩))
-        (Val.key ⟨m.sp.gAlloc, k'⟩) ≠ Val.atom (m.sem.ops.atomVal sent) := by
-      simpa [hnewEntry] using hne
-    have hnewTbl : m.tblEntry t k' = m.tblEntry s k' := by
-      unfold Model.tblEntry
-      rw [htbl]
-      simp only [Model.keyV]
-      exact Val.apply_update_ne htotalTbl.1 hkeyNe vVal
-    rw [hnewEntry, hnewTbl]
-    have hsoundO := hsound o k' hne_s
-    unfold Model.mapEntryOuter at hsoundO
-    exact hsoundO
-
-
-/-! ### Section 8 proofs: witness map soundness (single1) -/
-
-theorem mapWitnessSound_single1 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (mv : V) (gO : Fin d) (idxDb : Nat) (o : Fin (sizes gO))
-    (valPath : List Nat) (sent : Nat)
-    (valExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩)
-    (hupdShape : br.updates mv =
-      .except (.var (.inl mv)) (.localVar idxDb)
-        (.except (.localVar 0) (.localVar 1) valExpr))
-    (hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = some gO ∧
-      md.defaultAtom = sent ∧ m.mdTotal s md)
-    (hmapHold : m.mapDefaultsHold s)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htblT : t m.sp.tblVar = s m.sp.tblVar ∨
-      ∃ (k0 : Fin (sizes m.sp.gAlloc)) (v0 : Val sizes A),
-        t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k0) v0 ∧ v0 ≠ m.emptyV ∧
-        (m.tblEntry s k0 = v0 ∨
-          (m.tblEntry s k0 = m.emptyV ∧
-            ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ v0)))
-    (htotalTbl : m.tblTotal s)
-    (hExtract : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      valExpr valPath (shiftExpr 3 vExpr) = true)
-    (hsound : m.witnessMapSound s mv (some gO) valPath sent) :
-    m.witnessMapSound t mv (some gO) valPath sent := by
-  obtain ⟨md, hmdmem, hvar, houterMd, hdef, hmdTotal⟩ := hTotal
-  have htotOld := hmdTotal
-  unfold Model.mdTotal at htotOld
-  rw [houterMd] at htotOld
-  have hsvOuter : Val.isSingleValuedFn (s md.var) := htotOld.1
-  have hdomOuter : Val.domain (s md.var) = Val.groupSet (singleMask gO) := htotOld.2.1
-  have hinner : ∀ o' : Fin (sizes gO),
-      Val.isSingleValuedFn (Val.apply (s md.var) (Val.key ⟨gO, o'⟩)) ∧
-      Val.domain (Val.apply (s md.var) (Val.key ⟨gO, o'⟩)) =
-        Val.groupSet (singleMask m.sp.gAlloc) := htotOld.2.2
-  have hmemOuterO : Val.mem (Val.key ⟨gO, o⟩) (Val.domain (s mv)) := by
-    have hmem : Val.mem (Val.key ⟨gO, o⟩) (Val.domain (s md.var)) := by
-      rw [hdomOuter]
-      exact (Val.mem_groupSet_iff (singleMask gO) (Val.key ⟨gO, o⟩)).mpr
-        ⟨⟨gO, o⟩, by simp [singleMask], rfl⟩
-    simpa [hvar] using hmem
-  have hsvOuterV : Val.isSingleValuedFn (s mv) := by simpa [hvar] using hsvOuter
-  have hmapsO : Val.mapsTo (s mv) (Val.key ⟨gO, o⟩)
-      (Val.apply (s mv) (Val.key ⟨gO, o⟩)) :=
-    Val.mapsTo_of_mem_domain hsvOuterV hmemOuterO
-  have hlkO := Val.fnLookup_unique hmapsO (fun w hw => hsvOuterV.2 _ _ _ hw hmapsO)
-  have hinnerO : Val.isSingleValuedFn (Val.apply (s mv) (Val.key ⟨gO, o⟩)) := by
-    simpa [hvar] using (hinner o).1
-  have hdomInnerO : Val.domain (Val.apply (s mv) (Val.key ⟨gO, o⟩)) =
-      Val.groupSet (singleMask m.sp.gAlloc) := by
-    simpa [hvar] using (hinner o).2
-  have hmemK0 : Val.mem (m.keyV k) (Val.domain (Val.apply (s mv) (Val.key ⟨gO, o⟩))) := by
-    rw [hdomInnerO]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-      ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩
-  have hinnerEval : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-      (.except (.localVar 0) (.localVar 1) valExpr) =
-      Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-        (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr) := by
-    have hbase : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩))) (.localVar 0) =
-        Val.apply (s mv) (Val.key ⟨gO, o⟩) := rfl
-    have hkey : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩))) (.localVar 1) = m.keyV k := by
-      simp only [evalExprRec, push]
-      rw [henvUpd]
-      rfl
-    have hmapsK : Val.mapsTo (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-        (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) :=
-      Val.mapsTo_of_mem_domain hinnerO hmemK0
-    have hlkK := Val.fnLookup_unique hmapsK (fun w hw => hinnerO.2 _ _ _ hw hmapsK)
-    have hex := eval_except_val m.sem.ops (m.liftS s) (m.liftS s)
-      (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-      (.localVar 0) (.localVar 1) valExpr hbase hkey hinnerO.1 hlkK rfl
-    simp only [hinnerO.1, hlkK, ↓reduceIte] at hex
-    simpa [evalExpr] using hex
-  have houterEval := eval_except_val m.sem.ops (m.liftS s) (m.liftS s) envUpd
-    (.var (.inl mv)) (.localVar idxDb)
-    (.except (.localVar 0) (.localVar 1) valExpr)
-    (bv := s mv) (kv := Val.key (A := A) ⟨gO, o⟩)
-    (old := Val.apply (s mv) (Val.key ⟨gO, o⟩))
-    (val := Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-      (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-          (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr))
-    (by rfl) hkeyO hsvOuterV.1 hlkO (by
-      change evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-        (.except (.localVar 0) (.localVar 1) valExpr) = _
-      exact hinnerEval)
-  let innerNew := Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-    (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-        (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr)
-  have htval : t mv = Val.update (s mv) (Val.key ⟨gO, o⟩) innerNew := by
-    rw [hupdFn mv, hupdShape, houterEval]
-    simp only [hsvOuterV.1, hlkO, ↓reduceIte]
-    rfl
-  have hmemKtbl : ∀ k' : Fin (sizes m.sp.gAlloc),
-      Val.mem (m.keyV k') (Val.domain (s m.sp.tblVar)) := by
-    intro k'
-    rw [htotalTbl.2]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k')).mpr
-      ⟨⟨m.sp.gAlloc, k'⟩, by simp [singleMask], rfl⟩
-  have hkeyNeO : ∀ o' : Fin (sizes gO), o' ≠ o →
-      Val.key (A := A) ⟨gO, o'⟩ ≠ Val.key (A := A) ⟨gO, o⟩ := by
-    intro o' hoo heq
-    have hk := Val.key_inj heq
-    cases hk
-    exact hoo rfl
-  intro o' k'
-  dsimp only
-  intro hne
-  unfold Model.mapEntryOuter at hne ⊢
-  by_cases hoo : o' = o
-  · subst o'
-    rw [htval]
-    rw [htval] at hne
-    have hout : Val.apply (Val.update (s mv) (Val.key ⟨gO, o⟩) innerNew)
-        (Val.key ⟨gO, o⟩) = innerNew :=
-      Val.apply_update_eq hsvOuterV hmemOuterO innerNew
-    rw [hout] at hne ⊢
-    by_cases hkk : k' = k
-    · subst k'
-      have hnewEntry : Val.apply innerNew (Val.key ⟨m.sp.gAlloc, k⟩) =
-          evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-              (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr := by
-        unfold innerNew
-        simpa [Model.keyV] using Val.apply_update_eq hinnerO hmemK0
-          (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-              (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr)
-      have hnewTbl : m.tblEntry t k = vVal := by
-        unfold Model.tblEntry
-        rw [htbl]
-        simpa [Model.keyV] using Val.apply_update_eq htotalTbl.1 (hmemKtbl k) vVal
-      have hextract := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s)
-        (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-          (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)))
-        valPath valExpr (shiftExpr 3 vExpr) hExtract
-      have hshift : evalExpr m.sem.ops (m.liftS s) (m.liftS s)
-          (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)))
-          (shiftExpr 3 vExpr) = vVal := by
-        rw [hvdef]
-        have h := eval_shiftExpr_push3 m.sem.ops (m.liftS s) (m.liftS s) envPre
-          (m.keyV k) (Val.apply (s mv) (Val.key ⟨gO, o⟩))
-          (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) vExpr
-        have heq : push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) =
-            push (push (push envPre (m.keyV k)) (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-              (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) := by
-          simp only [henvUpd]
-        rw [heq]
-        exact h
-      rw [hshift] at hextract
-      rw [hnewEntry, hnewTbl]
-      simpa [evalExpr] using hextract.symm
-    · have hkeyNe : m.keyV k' ≠ m.keyV k := fun heq => hkk (keyV_inj heq)
-      have hkeyNe' : Val.key (A := A) ⟨m.sp.gAlloc, k'⟩ ≠
-          Val.key (A := A) ⟨m.sp.gAlloc, k⟩ := by
-        simpa [Model.keyV] using hkeyNe
-      have hnewEntry : Val.apply innerNew (Val.key ⟨m.sp.gAlloc, k'⟩) =
-          Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (Val.key ⟨m.sp.gAlloc, k'⟩) := by
-        unfold innerNew
-        exact Val.apply_update_ne hinnerO hkeyNe' _
-      have hnewTbl : m.tblEntry t k' = m.tblEntry s k' := by
-        unfold Model.tblEntry
-        rw [htbl]
-        simp only [Model.keyV]
-        exact Val.apply_update_ne htotalTbl.1 hkeyNe vVal
-      have hne_s : Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩))
-          (Val.key ⟨m.sp.gAlloc, k'⟩) ≠ Val.atom (m.sem.ops.atomVal sent) := by
-        simpa [hnewEntry] using hne
-      rw [hnewEntry, hnewTbl]
-      have hsoundO := hsound o k' hne_s
-      unfold Model.mapEntryOuter at hsoundO
-      exact hsoundO
-  · rw [htval]
-    have houtEq : Val.apply (Val.update (s mv) (Val.key ⟨gO, o⟩) innerNew)
-        (Val.key ⟨gO, o'⟩) = Val.apply (s mv) (Val.key ⟨gO, o'⟩) :=
-      Val.apply_update_ne hsvOuterV (hkeyNeO o' hoo) innerNew
-    rw [houtEq]
-    have hne_old : Val.apply (Val.apply (s mv) (Val.key ⟨gO, o'⟩))
-        (Val.key ⟨m.sp.gAlloc, k'⟩) ≠ Val.atom (m.sem.ops.atomVal sent) := by
-      have hh : Val.apply (t mv) (Val.key ⟨gO, o'⟩) =
-          Val.apply (s mv) (Val.key ⟨gO, o'⟩) := by
-        rw [htval]
-        exact houtEq
-      simpa [hh] using hne
-    rcases htblT with heq | ⟨k0, v0, hup0, hvne0, hcases0⟩
-    · have htEq : m.tblEntry t k' = m.tblEntry s k' := by
-        unfold Model.tblEntry
-        rw [heq]
-      rw [htEq]
-      have hold := hsound o' k' hne_old
-      unfold Model.mapEntryOuter at hold
-      exact hold
-    · by_cases hk0k : k0 = k'
-      · subst k0
-        rcases hcases0 with hhit | ⟨hfree, hmiss⟩
-        · have hnewTbl : m.tblEntry t k' = v0 := by
-            unfold Model.tblEntry
-            rw [hup0]
-            simpa [Model.keyV] using Val.apply_update_eq htotalTbl.1 (hmemKtbl k') v0
-          rw [hnewTbl]
-          have hold := hsound o' k' hne_old
-          unfold Model.mapEntryOuter at hold
-          rw [← hhit]
-          exact hold
-        · exfalso
-          have hsent := mapEntryOuter_fresh_sentinel m s md mv sent gO hmdmem hvar
-            houterMd hdef hmapHold hfree o'
-          exact hne_old hsent
-      · have htEq : m.tblEntry t k' = m.tblEntry s k' := by
-          unfold Model.tblEntry
-          rw [hup0]
-          simp only [Model.keyV]
-          exact Val.apply_update_ne htotalTbl.1 (by
-            intro heq
-            apply hk0k
-            exact (keyV_inj (by simpa [Model.keyV] using heq)).symm) v0
-        rw [htEq]
-        have hold := hsound o' k' hne_old
-        unfold Model.mapEntryOuter at hold
-        exact hold
-
-
-/-! ### Section 8 proofs: witness map has-preservation (single0) -/
-
-theorem witnessMapHas_single0 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (mv : V) (valPath : List Nat) (sent : Nat)
-    (valExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hpre : evalForm m.sem.ops (m.liftS s) (m.liftS s) envPre br.preGuard)
-    (hpost : evalForm m.sem.ops (m.liftS s) (m.liftS s) envUpd br.postGuard)
-    (hupdShape : br.updates mv =
-      .except (.var (.inl mv)) (.localVar 0) valExpr)
-    (hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = none ∧
-      md.defaultAtom = sent ∧ m.mdTotal s md)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s)
-    (hExtract : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      valExpr valPath (shiftExpr 2 vExpr) = true)
-    (hGuardNeq : @exprNeqAtom d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      sent (.conj (shiftForm 2 br.preGuard) (shiftForm 1 br.postGuard)) valExpr = true)
-    (hsound : m.witnessMapSound s mv none valPath sent)
-    {k0 : Fin (sizes m.sp.gAlloc)}
-    (hhas : m.witnessMapHas s mv none valPath sent k0) :
-    m.witnessMapHas t mv none valPath sent k0 := by
-  obtain ⟨md, hmdmem, hvar, houterMd, hdef, hmdTotal⟩ := hTotal
-  have htotOld := hmdTotal
-  unfold Model.mdTotal at htotOld
-  rw [houterMd] at htotOld
-  have hsvMap : Val.isSingleValuedFn (s md.var) := htotOld.1
-  have hdomMap : Val.domain (s md.var) = Val.groupSet (singleMask m.sp.gAlloc) := htotOld.2
-  have hsvMapV : Val.isSingleValuedFn (s mv) := by simpa [hvar] using hsvMap
-  have hdomMapV : Val.domain (s mv) = Val.groupSet (singleMask m.sp.gAlloc) := by
-    simpa [hvar] using hdomMap
-  have hmemK : Val.mem (m.keyV k) (Val.domain (s mv)) := by
-    rw [hdomMapV]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-      ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩
-  have hmapsK : Val.mapsTo (s mv) (m.keyV k) (Val.apply (s mv) (m.keyV k)) :=
-    Val.mapsTo_of_mem_domain hsvMapV hmemK
-  have hlkK := Val.fnLookup_unique hmapsK (fun w hw => hsvMapV.2 _ _ _ hw hmapsK)
-  let oldVal := Val.apply (s mv) (m.keyV k)
-  let envRHS := push envUpd oldVal
-  let val := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err) envRHS valExpr
-  have hbase : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.var (.inl mv)) = s mv := by rfl
-  have hkey : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.localVar 0) = m.keyV k := by
-    rw [henvUpd]
-    rfl
-  have houterEval := eval_except_val m.sem.ops (m.liftS s) (m.liftS s) envUpd
-    (.var (.inl mv)) (.localVar 0) valExpr hbase hkey hsvMapV.1 hlkK rfl
-  have htval : t mv = Val.update (s mv) (m.keyV k) val := by
-    rw [hupdFn mv, hupdShape, houterEval]
-    simp only [hsvMapV.1, hlkK, ↓reduceIte]
-    rfl
-  have hvalNe : val ≠ Val.atom (m.sem.ops.atomVal sent) := by
-    have hform : evalForm m.sem.ops (m.liftS s) (m.liftS s) envRHS
-        (.conj (shiftForm 2 br.preGuard) (shiftForm 1 br.postGuard)) := by
-      change evalForm m.sem.ops (m.liftS s) (m.liftS s) envRHS (shiftForm 2 br.preGuard) ∧
-        evalForm m.sem.ops (m.liftS s) (m.liftS s) envRHS (shiftForm 1 br.postGuard)
-      refine ⟨?_, ?_⟩
-      · have heq : envRHS = push (push envPre (m.keyV k)) oldVal := by
-          simp only [envRHS, henvUpd]
-        rw [heq, eval_shiftForm_push2]
-        exact hpre
-      · rw [eval_shiftForm_push1]
-        exact hpost
-    have := exprNeqAtom_sound_ext m.sem (m.liftS s) (m.liftS s) envRHS sent
-      (.conj (shiftForm 2 br.preGuard) (shiftForm 1 br.postGuard)) hform hGuardNeq
-    simpa [val, evalExpr] using this
-  have hTotal0 : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = none ∧
-      m.mdTotal s md := ⟨md, hmdmem, hvar, houterMd, hmdTotal⟩
-  have hsoundT : m.witnessMapSound t mv none valPath sent :=
-    mapWitnessSound_single0 m s t br envPre envUpd vExpr k vVal mv valPath sent valExpr
-      hupdFn henvUpd hvdef hpre hpost hupdShape hTotal0 htbl htotalTbl hExtract hGuardNeq hsound
-  have hmapE : ∀ k' : Fin (sizes m.sp.gAlloc),
-      m.mapEntryFlat t mv k' = if k' = k then val else m.mapEntryFlat s mv k' := by
-    intro k'
-    unfold Model.mapEntryFlat
-    rw [htval]
-    by_cases hkk : k' = k
-    · subst k'
-      have hup := Val.apply_update_eq hsvMapV hmemK val
-      simpa [Model.keyV] using hup
-    · rw [Val.apply_update_ne hsvMapV (by
-        intro heq; apply hkk; exact keyV_inj (by simpa [Model.keyV] using heq)) val]
-      simp [hkk]
-  unfold Model.witnessMapHas
-  dsimp only
-  have hentryNe : m.mapEntryFlat t mv k0 ≠ Val.atom (m.sem.ops.atomVal sent) := by
-    rw [hmapE k0]
-    by_cases hkk : k0 = k
-    · simp only [hkk, ↓reduceIte]
-      exact hvalNe
-    · simp only [hkk, ↓reduceIte]
-      exact hhas.1
-  refine ⟨hentryNe, ?_⟩
-  have hEq := hsoundT k0 hentryNe
-  exact hEq.symm
-
-
-/-! ### Section 8 proofs: witness map has-preservation (broadcast1) -/
-
-theorem witnessMapHas_broadcast1 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (mv : V) (gO : Fin d) (msk : GroupMask d) (valPath : List Nat) (sent : Nat)
-    (valExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hpre : evalForm m.sem.ops (m.liftS s) (m.liftS s) envPre br.preGuard)
-    (hpost : evalForm m.sem.ops (m.liftS s) (m.liftS s) envUpd br.postGuard)
-    (hupdShape : br.updates mv =
-      .fnConstruct (.groupSet msk)
-        (.except (.fnApp (.var (.inl mv)) (.localVar 0)) (.localVar 1) valExpr))
-    (hmask : maskEqb msk (singleMask gO) = true)
-    (hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = some gO ∧
-      md.defaultAtom = sent ∧ m.mdTotal s md)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s)
-    (hExtract : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      valExpr valPath (shiftExpr 3 vExpr) = true)
-    (hGuardNeq : @exprNeqAtom d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      sent (.conj (shiftForm 3 br.preGuard) (shiftForm 2 br.postGuard)) valExpr = true)
-    (o0 : Fin (sizes gO))
-    {k0 : Fin (sizes m.sp.gAlloc)}
-    (hhas : m.witnessMapHas s mv (some gO) valPath sent k0) :
-    m.witnessMapHas t mv (some gO) valPath sent k0 := by
-  obtain ⟨md, hmdmem, hvar, houterMd, hdef, hmdTotal⟩ := hTotal
-  have hmaskEq : msk = singleMask gO := maskEqb_sound hmask
-  have htotOld := hmdTotal
-  unfold Model.mdTotal at htotOld
-  rw [houterMd] at htotOld
-  have hsvOuter : Val.isSingleValuedFn (s md.var) := htotOld.1
-  have hdomOuter : Val.domain (s md.var) = Val.groupSet (singleMask gO) := htotOld.2.1
-  have hinner : ∀ o : Fin (sizes gO),
-      Val.isSingleValuedFn (Val.apply (s md.var) (Val.key ⟨gO, o⟩)) ∧
-      Val.domain (Val.apply (s md.var) (Val.key ⟨gO, o⟩)) =
-        Val.groupSet (singleMask m.sp.gAlloc) := htotOld.2.2
-  have hinnerV : ∀ o : Fin (sizes gO),
-      Val.isSingleValuedFn (Val.apply (s mv) (Val.key ⟨gO, o⟩)) ∧
-      Val.domain (Val.apply (s mv) (Val.key ⟨gO, o⟩)) =
-        Val.groupSet (singleMask m.sp.gAlloc) := by
-    intro o
-    simpa [hvar] using hinner o
-  have hmemK : ∀ o : Fin (sizes gO),
-      Val.mem (m.keyV k) (Val.domain (Val.apply (s mv) (Val.key ⟨gO, o⟩))) := by
-    intro o
-    rw [(hinnerV o).2]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-      ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩
-  have hbody : ∀ o : Fin (sizes gO),
-      evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.key ⟨gO, o⟩))
-        (.except (.fnApp (.var (.inl mv)) (.localVar 0)) (.localVar 1) valExpr) =
-        Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-          (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push (push envUpd (Val.key ⟨gO, o⟩))
-              (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr) := by
-    intro o
-    have hbase : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.key ⟨gO, o⟩))
-        (.fnApp (.var (.inl mv)) (.localVar 0)) =
-        Val.apply (s mv) (Val.key ⟨gO, o⟩) := rfl
-    have hkey : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.key ⟨gO, o⟩)) (.localVar 1) = m.keyV k := by
-      simp only [evalExprRec, push]
-      rw [henvUpd]
-      rfl
-    have hsvInner := (hinnerV o).1
-    have hmapsK : Val.mapsTo (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-        (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) :=
-      Val.mapsTo_of_mem_domain hsvInner (hmemK o)
-    have hlkK := Val.fnLookup_unique hmapsK (fun w hw => hsvInner.2 _ _ _ hw hmapsK)
-    have hex := eval_except_val m.sem.ops (m.liftS s) (m.liftS s)
-      (push envUpd (Val.key ⟨gO, o⟩))
-      (.fnApp (.var (.inl mv)) (.localVar 0)) (.localVar 1) valExpr
-      hbase hkey hsvInner.1 hlkK rfl
-    simp only [hsvInner.1, hlkK, ↓reduceIte] at hex
-    simpa [evalExpr] using hex
-  have htval : t mv = Val.fnConstruct (Val.groupSet (singleMask gO))
-      (fun w => evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd w)
-        (.except (.fnApp (.var (.inl mv)) (.localVar 0)) (.localVar 1) valExpr)) := by
-    rw [hupdFn mv, hupdShape, hmaskEq, evalExpr_fnConstruct_step, evalExpr_groupSet']
-  have happlyOuter : ∀ o : Fin (sizes gO),
-      Val.apply (t mv) (Val.key ⟨gO, o⟩) =
-        Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-          (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push (push envUpd (Val.key ⟨gO, o⟩))
-              (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr) := by
-    intro o
-    rw [htval, val_fnConstruct_groupSet_apply_gen gO _ o]
-    exact hbody o
-  have hmemKtbl : ∀ k' : Fin (sizes m.sp.gAlloc),
-      Val.mem (m.keyV k') (Val.domain (s m.sp.tblVar)) := by
-    intro k'
-    rw [htotalTbl.2]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k')).mpr
-      ⟨⟨m.sp.gAlloc, k'⟩, by simp [singleMask], rfl⟩
-  by_cases hkk : k0 = k
-  · subst k0
-    refine ⟨o0, ?_, ?_⟩
-    · unfold Model.mapEntryOuter
-      rw [happlyOuter o0]
-      have hsvInner := (hinnerV o0).1
-      have hnewEntry : Val.apply
-          (Val.update (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k)
-            (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-              (push (push envUpd (Val.key ⟨gO, o0⟩))
-                (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k))) valExpr))
-          (Val.key ⟨m.sp.gAlloc, k⟩) =
-          evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push (push envUpd (Val.key ⟨gO, o0⟩))
-              (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k))) valExpr := by
-        simpa [Model.keyV] using Val.apply_update_eq hsvInner (hmemK o0) _
-      rw [hnewEntry]
-      have henvDeep : push (push envUpd (Val.key ⟨gO, o0⟩))
-          (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k)) =
-          push (push envUpd (Val.key ⟨gO, o0⟩))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k)) := rfl
-      have hform : evalForm m.sem.ops (m.liftS s) (m.liftS s)
-          (push (push envUpd (Val.key ⟨gO, o0⟩))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k)))
-          (.conj (shiftForm 3 br.preGuard) (shiftForm 2 br.postGuard)) := by
-        change evalForm m.sem.ops (m.liftS s) (m.liftS s) _ (shiftForm 3 br.preGuard) ∧
-          evalForm m.sem.ops (m.liftS s) (m.liftS s) _ (shiftForm 2 br.postGuard)
-        refine ⟨?_, ?_⟩
-        · rw [henvUpd, eval_shiftForm_push3]
-          exact hpre
-        · rw [eval_shiftForm_push2]
-          exact hpost
-      have hne := exprNeqAtom_sound_ext m.sem (m.liftS s) (m.liftS s)
-        (push (push envUpd (Val.key ⟨gO, o0⟩))
-          (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k)))
-        sent (.conj (shiftForm 3 br.preGuard) (shiftForm 2 br.postGuard)) hform hGuardNeq
-      simpa [evalExpr] using hne
-    · unfold Model.mapEntryOuter
-      rw [happlyOuter o0]
-      have hsvInner := (hinnerV o0).1
-      have hnewEntry : Val.apply
-          (Val.update (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k)
-            (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-              (push (push envUpd (Val.key ⟨gO, o0⟩))
-                (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k))) valExpr))
-          (Val.key ⟨m.sp.gAlloc, k⟩) =
-          evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push (push envUpd (Val.key ⟨gO, o0⟩))
-              (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k))) valExpr := by
-        simpa [Model.keyV] using Val.apply_update_eq hsvInner (hmemK o0) _
-      rw [hnewEntry]
-      have hnewTbl : m.tblEntry t k = vVal := by
-        unfold Model.tblEntry
-        rw [htbl]
-        simpa [Model.keyV] using Val.apply_update_eq htotalTbl.1 (hmemKtbl k) vVal
-      rw [hnewTbl]
-      have hextract := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s)
-        (push (push envUpd (Val.key ⟨gO, o0⟩))
-          (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k)))
-        valPath valExpr (shiftExpr 3 vExpr) hExtract
-      have hshift : evalExpr m.sem.ops (m.liftS s) (m.liftS s)
-          (push (push envUpd (Val.key ⟨gO, o0⟩))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k)))
-          (shiftExpr 3 vExpr) = vVal := by
-        rw [hvdef]
-        have h := eval_shiftExpr_push3 m.sem.ops (m.liftS s) (m.liftS s) envPre
-          (m.keyV k) (Val.key ⟨gO, o0⟩)
-          (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k)) vExpr
-        have heq : push (push envUpd (Val.key ⟨gO, o0⟩))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k)) =
-            push (push (push envPre (m.keyV k)) (Val.key ⟨gO, o0⟩))
-              (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k)) := by
-          simp only [henvUpd]
-        rw [heq]
-        exact h
-      rw [hshift] at hextract
-      simpa [evalExpr] using hextract
-  · rcases hhas with ⟨o, hne, hval⟩
-    refine ⟨o, ?_, ?_⟩
-    · unfold Model.mapEntryOuter at hne ⊢
-      rw [happlyOuter o]
-      have hsvInner := (hinnerV o).1
-      have hkeyNe : m.keyV k0 ≠ m.keyV k := fun heq => hkk (keyV_inj heq)
-      have hnewEntry : Val.apply
-          (Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-            (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-              (push (push envUpd (Val.key ⟨gO, o⟩))
-                (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr))
-          (Val.key ⟨m.sp.gAlloc, k0⟩) =
-          Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (Val.key ⟨m.sp.gAlloc, k0⟩) := by
-        exact Val.apply_update_ne hsvInner (by simpa [Model.keyV] using hkeyNe) _
-      rw [hnewEntry]
-      exact hne
-    · unfold Model.mapEntryOuter at hval ⊢
-      rw [happlyOuter o]
-      have hsvInner := (hinnerV o).1
-      have hkeyNe : m.keyV k0 ≠ m.keyV k := fun heq => hkk (keyV_inj heq)
-      have hnewEntry : Val.apply
-          (Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-            (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-              (push (push envUpd (Val.key ⟨gO, o⟩))
-                (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr))
-          (Val.key ⟨m.sp.gAlloc, k0⟩) =
-          Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (Val.key ⟨m.sp.gAlloc, k0⟩) := by
-        exact Val.apply_update_ne hsvInner (by simpa [Model.keyV] using hkeyNe) _
-      have hnewTbl : m.tblEntry t k0 = m.tblEntry s k0 := by
-        unfold Model.tblEntry
-        rw [htbl]
-        simp only [Model.keyV]
-        exact Val.apply_update_ne htotalTbl.1 hkeyNe vVal
-      rw [hnewEntry, hnewTbl]
-      exact hval
-
-
-/-! ### Section 8 proofs: witness map has-preservation (single1) -/
-
-theorem witnessMapHas_single1 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (mv : V) (gO : Fin d) (idxDb : Nat) (o : Fin (sizes gO))
-    (valPath : List Nat) (sent : Nat)
-    (valExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩)
-    (hpre : evalForm m.sem.ops (m.liftS s) (m.liftS s) envPre br.preGuard)
-    (hpost : evalForm m.sem.ops (m.liftS s) (m.liftS s) envUpd br.postGuard)
-    (hupdShape : br.updates mv =
-      .except (.var (.inl mv)) (.localVar idxDb)
-        (.except (.localVar 0) (.localVar 1) valExpr))
-    (hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = some gO ∧
-      md.defaultAtom = sent ∧ m.mdTotal s md)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s)
-    (hExtract : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      valExpr valPath (shiftExpr 3 vExpr) = true)
-    (hGuardNeq : @exprNeqAtom d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      sent (.conj (shiftForm 3 br.preGuard) (shiftForm 2 br.postGuard)) valExpr = true)
-    {k0 : Fin (sizes m.sp.gAlloc)}
-    (hhas : m.witnessMapHas s mv (some gO) valPath sent k0) :
-    m.witnessMapHas t mv (some gO) valPath sent k0 := by
-  obtain ⟨md, hmdmem, hvar, houterMd, hdef, hmdTotal⟩ := hTotal
-  have htotOld := hmdTotal
-  unfold Model.mdTotal at htotOld
-  rw [houterMd] at htotOld
-  have hsvOuter : Val.isSingleValuedFn (s md.var) := htotOld.1
-  have hdomOuter : Val.domain (s md.var) = Val.groupSet (singleMask gO) := htotOld.2.1
-  have hinner : ∀ o' : Fin (sizes gO),
-      Val.isSingleValuedFn (Val.apply (s md.var) (Val.key ⟨gO, o'⟩)) ∧
-      Val.domain (Val.apply (s md.var) (Val.key ⟨gO, o'⟩)) =
-        Val.groupSet (singleMask m.sp.gAlloc) := htotOld.2.2
-  have hinnerV : ∀ o' : Fin (sizes gO),
-      Val.isSingleValuedFn (Val.apply (s mv) (Val.key ⟨gO, o'⟩)) ∧
-      Val.domain (Val.apply (s mv) (Val.key ⟨gO, o'⟩)) =
-        Val.groupSet (singleMask m.sp.gAlloc) := by
-    intro o'
-    simpa [hvar] using hinner o'
-  have hsvOuterV : Val.isSingleValuedFn (s mv) := by simpa [hvar] using hsvOuter
-  have hmemOuterO : Val.mem (Val.key ⟨gO, o⟩) (Val.domain (s mv)) := by
-    have hmem : Val.mem (Val.key ⟨gO, o⟩) (Val.domain (s md.var)) := by
-      rw [hdomOuter]
-      exact (Val.mem_groupSet_iff (singleMask gO) (Val.key ⟨gO, o⟩)).mpr
-        ⟨⟨gO, o⟩, by simp [singleMask], rfl⟩
-    simpa [hvar] using hmem
-  have hmapsO : Val.mapsTo (s mv) (Val.key ⟨gO, o⟩)
-      (Val.apply (s mv) (Val.key ⟨gO, o⟩)) :=
-    Val.mapsTo_of_mem_domain hsvOuterV hmemOuterO
-  have hlkO := Val.fnLookup_unique hmapsO (fun w hw => hsvOuterV.2 _ _ _ hw hmapsO)
-  have hmapsK0 : Val.mapsTo (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-      (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) :=
-    Val.mapsTo_of_mem_domain (hinnerV o).1 (by
-      rw [(hinnerV o).2]
-      exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-        ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩)
-  have hlkK := Val.fnLookup_unique hmapsK0 (fun w hw => (hinnerV o).1.2 _ _ _ hw hmapsK0)
-  have hinnerEval : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-      (.except (.localVar 0) (.localVar 1) valExpr) =
-      Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-        (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr) := by
-    have hbase : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩))) (.localVar 0) =
-        Val.apply (s mv) (Val.key ⟨gO, o⟩) := rfl
-    have hkey : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩))) (.localVar 1) = m.keyV k := by
-      simp only [evalExprRec, push]
-      rw [henvUpd]
-      rfl
-    have hex := eval_except_val m.sem.ops (m.liftS s) (m.liftS s)
-      (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-      (.localVar 0) (.localVar 1) valExpr hbase hkey (hinnerV o).1.1 hlkK rfl
-    simp only [(hinnerV o).1.1, hlkK, ↓reduceIte] at hex
-    simpa [evalExpr] using hex
-  let innerNew := Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-    (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-        (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr)
-  have houterEval := eval_except_val m.sem.ops (m.liftS s) (m.liftS s) envUpd
-    (.var (.inl mv)) (.localVar idxDb)
-    (.except (.localVar 0) (.localVar 1) valExpr)
-    (bv := s mv) (kv := Val.key (A := A) ⟨gO, o⟩)
-    (old := Val.apply (s mv) (Val.key ⟨gO, o⟩))
-    (val := innerNew)
-    (by rfl) hkeyO hsvOuterV.1 hlkO (by
-      change evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-        (.except (.localVar 0) (.localVar 1) valExpr) = innerNew
-      exact hinnerEval)
-  have htval : t mv = Val.update (s mv) (Val.key ⟨gO, o⟩) innerNew := by
-    rw [hupdFn mv, hupdShape, houterEval]
-    simp only [hsvOuterV.1, hlkO, ↓reduceIte]
-  have hmemKtbl : ∀ k' : Fin (sizes m.sp.gAlloc),
-      Val.mem (m.keyV k') (Val.domain (s m.sp.tblVar)) := by
-    intro k'
-    rw [htotalTbl.2]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k')).mpr
-      ⟨⟨m.sp.gAlloc, k'⟩, by simp [singleMask], rfl⟩
-  have hkeyNeO : ∀ o' : Fin (sizes gO), o' ≠ o →
-      Val.key (A := A) ⟨gO, o'⟩ ≠ Val.key (A := A) ⟨gO, o⟩ := by
-    intro o' hoo heq
-    have hk := Val.key_inj heq
-    cases hk
-    exact hoo rfl
-  by_cases hkk : k0 = k
-  · subst k0
-    have hout : Val.apply (Val.update (s mv) (Val.key ⟨gO, o⟩) innerNew)
-        (Val.key ⟨gO, o⟩) = innerNew :=
-      Val.apply_update_eq hsvOuterV hmemOuterO innerNew
-    have hnewEntry : Val.apply innerNew (Val.key ⟨m.sp.gAlloc, k⟩) =
-        evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr := by
-      unfold innerNew
-      simpa [Model.keyV] using Val.apply_update_eq (hinnerV o).1 (by
-        rw [(hinnerV o).2]
-        exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-          ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩)
-        (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr)
-    refine ⟨o, ?_, ?_⟩
-    · unfold Model.mapEntryOuter
-      rw [htval, hout, hnewEntry]
-      have hform : evalForm m.sem.ops (m.liftS s) (m.liftS s)
-          (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)))
-          (.conj (shiftForm 3 br.preGuard) (shiftForm 2 br.postGuard)) := by
-        change evalForm m.sem.ops (m.liftS s) (m.liftS s) _ (shiftForm 3 br.preGuard) ∧
-          evalForm m.sem.ops (m.liftS s) (m.liftS s) _ (shiftForm 2 br.postGuard)
-        refine ⟨?_, ?_⟩
-        · rw [henvUpd, eval_shiftForm_push3]
-          exact hpre
-        · rw [eval_shiftForm_push2]
-          exact hpost
-      have hne := exprNeqAtom_sound_ext m.sem (m.liftS s) (m.liftS s)
-        (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-          (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)))
-        sent (.conj (shiftForm 3 br.preGuard) (shiftForm 2 br.postGuard)) hform hGuardNeq
-      simpa [evalExpr] using hne
-    · unfold Model.mapEntryOuter
-      rw [htval, hout, hnewEntry]
-      have hnewTbl : m.tblEntry t k = vVal := by
-        unfold Model.tblEntry
-        rw [htbl]
-        simpa [Model.keyV] using Val.apply_update_eq htotalTbl.1 (hmemKtbl k) vVal
-      rw [hnewTbl]
-      have hextract := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s)
-        (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-          (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)))
-        valPath valExpr (shiftExpr 3 vExpr) hExtract
-      have hshift : evalExpr m.sem.ops (m.liftS s) (m.liftS s)
-          (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)))
-          (shiftExpr 3 vExpr) = vVal := by
-        rw [hvdef]
-        have h := eval_shiftExpr_push3 m.sem.ops (m.liftS s) (m.liftS s) envPre
-          (m.keyV k) (Val.apply (s mv) (Val.key ⟨gO, o⟩))
-          (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) vExpr
-        have heq : push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) =
-            push (push (push envPre (m.keyV k)) (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-              (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) := by
-          simp only [henvUpd]
-        rw [heq]
-        exact h
-      rw [hshift] at hextract
-      simpa [evalExpr] using hextract
-  · rcases hhas with ⟨o', hne, hval⟩
-    have hkeyNe : m.keyV k0 ≠ m.keyV k := fun heq => hkk (keyV_inj heq)
-    have houterNew : Val.apply (t mv) (Val.key ⟨gO, o'⟩) =
-        if o' = o then innerNew else Val.apply (s mv) (Val.key ⟨gO, o'⟩) := by
-      rw [htval]
-      by_cases hoo : o' = o
-      · subst o'
-        rw [Val.apply_update_eq hsvOuterV hmemOuterO]
-        simp
-      · rw [Val.apply_update_ne hsvOuterV (hkeyNeO o' hoo)]
-        simp [hoo]
-    have hinnerNew : Val.apply innerNew (Val.key ⟨m.sp.gAlloc, k0⟩) =
-        Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (Val.key ⟨m.sp.gAlloc, k0⟩) := by
-      unfold innerNew
-      exact Val.apply_update_ne (hinnerV o).1 (by simpa [Model.keyV] using hkeyNe) _
-    have hnewEntry : Val.apply (Val.apply (t mv) (Val.key ⟨gO, o'⟩))
-        (Val.key ⟨m.sp.gAlloc, k0⟩) =
-        Val.apply (Val.apply (s mv) (Val.key ⟨gO, o'⟩)) (Val.key ⟨m.sp.gAlloc, k0⟩) := by
-      rw [houterNew]
-      by_cases hoo : o' = o
-      · simp only [hoo, ↓reduceIte]
-        rw [hinnerNew]
-      · simp only [hoo, ↓reduceIte]
-    have hnewTbl : m.tblEntry t k0 = m.tblEntry s k0 := by
-      unfold Model.tblEntry
-      rw [htbl]
-      simp only [Model.keyV]
-      exact Val.apply_update_ne htotalTbl.1 hkeyNe vVal
-    refine ⟨o', ?_, ?_⟩
-    · unfold Model.mapEntryOuter at hne ⊢
-      rw [hnewEntry]
-      exact hne
-    · unfold Model.mapEntryOuter at hval ⊢
-      rw [hnewEntry, hnewTbl]
-      exact hval
-
-
-/-! ### Section 8 proofs: set witness soundness (add0) -/
-
-theorem eval_shiftExpr_push1 {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (s t : State V sizes A) (env : Env sizes A)
-    (a : Val sizes A) (e : Expr d V) :
-    evalExpr ops s t (push env a) (shiftExpr 1 e) = evalExpr ops s t env e := by
-  unfold shiftExpr evalExpr
-  apply shiftExprAux_eval ops s t (fun _ => Val.err) 1 0 env (push env a)
-  intro i
-  simp only [Nat.not_lt_zero, ↓reduceIte]
-  simp [push]
-
-theorem tblEntry_update_spec {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+theorem mapEntry_unchanged_tblEq {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
     (m : Model d sizes V A consts) (s t : State V sizes A)
     (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s) :
-    m.tblEntry t k = vVal ∧
-      ∀ k' : Fin (sizes m.sp.gAlloc), k' ≠ k → m.tblEntry t k' = m.tblEntry s k' := by
-  have hmemKtbl : ∀ k' : Fin (sizes m.sp.gAlloc),
-      Val.mem (m.keyV k') (Val.domain (s m.sp.tblVar)) := by
-    intro k'
-    rw [htotalTbl.2]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k')).mpr
-      ⟨⟨m.sp.gAlloc, k'⟩, by simp [singleMask], rfl⟩
-  refine ⟨?_, ?_⟩
-  · unfold Model.tblEntry
-    rw [htbl]
-    simpa [Model.keyV] using Val.apply_update_eq htotalTbl.1 (hmemKtbl k) vVal
-  · intro k' hkk
-    unfold Model.tblEntry
-    rw [htbl]
-    simp only [Model.keyV]
-    exact Val.apply_update_ne htotalTbl.1 (by
-      intro heq; apply hkk; exact keyV_inj (by simpa [Model.keyV] using heq)) vVal
-
-theorem ef_outer_except_lookup {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
-    (sv : V) (gO : Fin d) (idxDb : Nat) (o : Fin (sizes gO))
-    (rhsExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩)
-    (hupdShape : br.updates sv = .except (.var (.inl sv)) (.localVar idxDb) rhsExpr)
-    (md : ElemFixedSpec d V) (hvar : md.var = sv) (houterMd : md.outerSort = some gO)
-    (hmdTotal : m.efTotal s md) :
-    (∀ o' : Fin (sizes gO), Val.isSet (Val.apply (s sv) (Val.key ⟨gO, o'⟩))) ∧
-    (∀ o' : Fin (sizes gO),
-      Val.apply (t sv) (Val.key ⟨gO, o'⟩) =
-        if o' = o then
-          evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩))) rhsExpr
-        else Val.apply (s sv) (Val.key ⟨gO, o'⟩)) := by
-  have htot := hmdTotal
-  unfold Model.efTotal at htot
-  rw [houterMd] at htot
-  have hsvOuter : Val.isSingleValuedFn (s sv) := by simpa [hvar] using htot.1
-  have hdomOuter : Val.domain (s sv) = Val.groupSet (singleMask gO) := by
-    simpa [hvar] using htot.2.1
-  have hinnerSet : ∀ o' : Fin (sizes gO),
-      Val.isSet (Val.apply (s sv) (Val.key ⟨gO, o'⟩)) := by
-    intro o'
-    simpa [hvar] using htot.2.2 o'
-  have hmemOuterO : Val.mem (Val.key ⟨gO, o⟩) (Val.domain (s sv)) := by
-    rw [hdomOuter]
-    exact (Val.mem_groupSet_iff (singleMask gO) (Val.key ⟨gO, o⟩)).mpr
-      ⟨⟨gO, o⟩, by simp [singleMask], rfl⟩
-  have hmapsO : Val.mapsTo (s sv) (Val.key ⟨gO, o⟩)
-      (Val.apply (s sv) (Val.key ⟨gO, o⟩)) :=
-    Val.mapsTo_of_mem_domain hsvOuter hmemOuterO
-  have hlkO := Val.fnLookup_unique hmapsO (fun w hw => hsvOuter.2 _ _ _ hw hmapsO)
-  let rhsVal := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-    (push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩))) rhsExpr
-  have houterEval := eval_except_val m.sem.ops (m.liftS s) (m.liftS s) envUpd
-    (.var (.inl sv)) (.localVar idxDb) rhsExpr
-    (bv := s sv) (kv := Val.key (A := A) ⟨gO, o⟩)
-    (old := Val.apply (s sv) (Val.key ⟨gO, o⟩))
-    (val := rhsVal)
-    (by rfl) hkeyO hsvOuter.1 hlkO (by
-      change evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩))) rhsExpr = rhsVal
-      rfl)
-  have htval : t sv = Val.update (s sv) (Val.key ⟨gO, o⟩) rhsVal := by
-    rw [hupdFn sv, hupdShape, houterEval]
-    simp only [hsvOuter.1, hlkO, ↓reduceIte]
-  have hkeyNeO : ∀ o' : Fin (sizes gO), o' ≠ o →
-      Val.key (A := A) ⟨gO, o'⟩ ≠ Val.key (A := A) ⟨gO, o⟩ := by
-    intro o' hoo heq
-    have hk := Val.key_inj heq
-    cases hk
-    exact hoo rfl
-  refine ⟨hinnerSet, ?_⟩
-  intro o'
-  rw [htval]
-  by_cases hoo : o' = o
-  · subst o'
-    rw [Val.apply_update_eq hsvOuter hmemOuterO]
-    simp [rhsVal]
-  · rw [Val.apply_update_ne hsvOuter (hkeyNeO o' hoo)]
-    simp [hoo]
-
-theorem witnessSetSound_add0 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) (keyPath valPath : List Nat)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hvne : vVal ≠ m.emptyV)
-    (hupdShape : br.updates sv =
-      .cup (.var (.inl sv)) (.setEnum [elemExpr]))
+    (md : MapDefaultSpec d V) (hmdmem : md ∈ m.sp.mapDefaults)
+    (hmap : m.mapDefaultsHold s)
     (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
     (hcasesT : m.tblEntry s k = vVal ∨
-          (m.tblEntry s k = m.emptyV ∧
-            ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal))
-    (htotalTbl : m.tblTotal s) (hsetOld : Val.isSet (s sv))
-    (hExtractKey : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr keyPath (.localVar 0) = true)
-    (hExtractVal : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr valPath (shiftExpr 1 vExpr) = true)
-    (hsound : m.witnessSetSoundFlat s sv keyPath valPath) :
-    m.witnessSetSoundFlat t sv keyPath valPath := by
-  let elemVal := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-    envUpd elemExpr
-  have htval : t sv = Val.cup (s sv) (Val.set [elemVal]) := by
-    rw [hupdFn sv, hupdShape, evalExpr_cup', evalExpr_setEnum_single']
-    rfl
-  have hkeyExtract : applyPathVal m.sem.ops elemVal keyPath = m.keyV k := by
-    have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envUpd
-      keyPath elemExpr (.localVar 0) hExtractKey
-    have hk : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (.localVar 0) = m.keyV k := by
-      simp only [evalExpr]
-      rw [henvUpd]
-      rfl
-    rw [hk] at he
-    simpa [elemVal, evalExpr] using he
-  have hvalExtract : applyPathVal m.sem.ops elemVal valPath = vVal := by
-    have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envUpd
-      valPath elemExpr (shiftExpr 1 vExpr) hExtractVal
-    have hs : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd
-        (shiftExpr 1 vExpr) = vVal := by
-      rw [hvdef, henvUpd]
-      exact eval_shiftExpr_push1 m.sem.ops (m.liftS s) (m.liftS s) envPre (m.keyV k) vExpr
-    rw [hs] at he
-    simpa [elemVal, evalExpr] using he
-  have ⟨hnewTblK, hnewTblOther⟩ := tblEntry_update_spec m s t k vVal htbl htotalTbl
-  intro w hw k' hk
-  rw [htval] at hw
-  have hw' := (Val.mem_cup_iff hsetOld (Val.isSet_set _) w).mp hw
-  rcases hw' with hold | hnew
-  · have holdS := hsound w hold k' hk
-    rcases holdS with ⟨hnzS, heqS⟩
-    rcases hcasesT with hhit | ⟨hfree, hmiss⟩
-    · by_cases hkk : k' = k
-      · subst k'
-        refine ⟨?_, ?_⟩
-        · rw [hnewTblK]
-          exact hvne
-        · rw [hnewTblK, ← hhit]
-          exact heqS
-      · refine ⟨?_, ?_⟩
-        · rw [hnewTblOther k' hkk]
-          exact hnzS
-        · rw [hnewTblOther k' hkk]
-          exact heqS
-    · by_cases hkk : k' = k
-      · subst k'
-        exact False.elim (hnzS hfree)
-      · refine ⟨?_, ?_⟩
-        · rw [hnewTblOther k' hkk]
-          exact hnzS
-        · rw [hnewTblOther k' hkk]
-          exact heqS
-  · rw [Val.mem_set_iff] at hnew
-    simp only [List.mem_singleton] at hnew
-    subst hnew
-    have hkEq : m.keyV k' = m.keyV k := by
-      rw [← hk, ← hkeyExtract]
-    have hk'k : k' = k := keyV_inj hkEq
-    subst hk'k
-    refine ⟨?_, ?_⟩
-    · rw [hnewTblK]
-      exact hvne
-    · rw [hnewTblK]
-      exact hvalExtract.symm
-
-
-/-! ### Section 8 proofs: set witness soundness (rem0) -/
-
-theorem witnessSetSound_rem0 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) (keyPath valPath : List Nat)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (hvne : vVal ≠ m.emptyV)
-    (hupdShape : br.updates sv =
-      .setMinus (.var (.inl sv)) (.setEnum [elemExpr]))
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (hcasesT : m.tblEntry s k = vVal ∨
-          (m.tblEntry s k = m.emptyV ∧
-            ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal))
-    (htotalTbl : m.tblTotal s)
-    (hsound : m.witnessSetSoundFlat s sv keyPath valPath) :
-    m.witnessSetSoundFlat t sv keyPath valPath := by
-  let elemVal := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-    envUpd elemExpr
-  have htval : t sv = Val.setMinus (s sv) (Val.set [elemVal]) := by
-    rw [hupdFn sv, hupdShape, evalExpr_setMinus', evalExpr_setEnum_single']
-    rfl
-  have ⟨hnewTblK, hnewTblOther⟩ := tblEntry_update_spec m s t k vVal htbl htotalTbl
-  intro w hw k' hk
-  rw [htval] at hw
-  have ⟨hold, _⟩ := (mem_setMinus_single (s sv) elemVal w).mp hw
-  have holdS := hsound w hold k' hk
-  rcases holdS with ⟨hnzS, heqS⟩
-  rcases hcasesT with hhit | ⟨hfree, hmiss⟩
-  · by_cases hkk : k' = k
-    · subst k'
-      refine ⟨?_, ?_⟩
-      · rw [hnewTblK]
-        exact hvne
-      · rw [hnewTblK, ← hhit]
-        exact heqS
-    · refine ⟨?_, ?_⟩
-      · rw [hnewTblOther k' hkk]
-        exact hnzS
-      · rw [hnewTblOther k' hkk]
-        exact heqS
-  · by_cases hkk : k' = k
-    · subst k'
-      exact False.elim (hnzS hfree)
-    · refine ⟨?_, ?_⟩
-      · rw [hnewTblOther k' hkk]
-        exact hnzS
-      · rw [hnewTblOther k' hkk]
-        exact heqS
-
-
-/-! ### Section 8 proofs: set witness soundness (broadcastAdd1) -/
-
-theorem witnessSetSoundOuter_broadcastAdd1 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) (gO : Fin d) (msk : GroupMask d)
-    (keyPath valPath : List Nat)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hvne : vVal ≠ m.emptyV)
-    (hupdShape : br.updates sv =
-      .fnConstruct (.groupSet msk)
-        (.cup (.fnApp (.var (.inl sv)) (.localVar 0)) (.setEnum [elemExpr])))
-    (hmaskEq : msk = singleMask gO)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (hcasesT : m.tblEntry s k = vVal ∨
-          (m.tblEntry s k = m.emptyV ∧
-            ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal))
-    (htotalTbl : m.tblTotal s)
-    (hinnerSet : ∀ o : Fin (sizes gO),
-      Val.isSet (Val.apply (s sv) (Val.key ⟨gO, o⟩)))
-    (hExtractKey : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr keyPath (.localVar 1) = true)
-    (hExtractVal : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr valPath (shiftExpr 2 vExpr) = true)
-    (hsound : m.witnessSetSoundOuter s sv (gO := gO) keyPath valPath) :
-    m.witnessSetSoundOuter t sv (gO := gO) keyPath valPath := by
-  have ⟨hnewTblK, hnewTblOther⟩ := tblEntry_update_spec m s t k vVal htbl htotalTbl
-  have htval : t sv = Val.fnConstruct (Val.groupSet (singleMask gO))
-      (fun w => Val.cup (Val.apply (s sv) w)
-        (Val.set [evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          (push envUpd w) elemExpr])) := by
-    rw [hupdFn sv, hupdShape, hmaskEq]
-    apply congrArg (Val.fnConstruct (Val.groupSet (singleMask gO)))
-    funext w
-    simp only [evalExprRec, evalExprListRec]
-    rfl
-  have hinnerEq : ∀ o : Fin (sizes gO),
-      Val.apply (t sv) (Val.key ⟨gO, o⟩) =
-        Val.cup (Val.apply (s sv) (Val.key ⟨gO, o⟩))
-          (Val.set [evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push envUpd (Val.key ⟨gO, o⟩)) elemExpr]) := by
-    intro o
-    rw [htval, val_fnConstruct_groupSet_apply_gen gO _ o]
-  intro o w hw k' hk
-  rw [hinnerEq o] at hw
-  have hw' := (Val.mem_cup_iff (hinnerSet o) (Val.isSet_set _) w).mp hw
-  rcases hw' with hold | hnew
-  · have holdS := hsound o w hold k' hk
-    rcases holdS with ⟨hnzS, heqS⟩
-    rcases hcasesT with hhit | ⟨hfree, hmiss⟩
-    · by_cases hkk : k' = k
-      · subst k'
-        refine ⟨?_, ?_⟩
-        · rw [hnewTblK]
-          exact hvne
-        · rw [hnewTblK, ← hhit]
-          exact heqS
-      · refine ⟨?_, ?_⟩
-        · rw [hnewTblOther k' hkk]
-          exact hnzS
-        · rw [hnewTblOther k' hkk]
-          exact heqS
-    · by_cases hkk : k' = k
-      · subst k'
-        exact False.elim (hnzS hfree)
-      · refine ⟨?_, ?_⟩
-        · rw [hnewTblOther k' hkk]
-          exact hnzS
-        · rw [hnewTblOther k' hkk]
-          exact heqS
-  · rw [Val.mem_set_iff] at hnew
-    simp only [List.mem_singleton] at hnew
-    subst hnew
-    let envO := push envUpd (Val.key ⟨gO, o⟩)
-    let elemVal := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envO elemExpr
-    have hkeyExtract : applyPathVal m.sem.ops elemVal keyPath = m.keyV k := by
-      have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envO
-        keyPath elemExpr (.localVar 1) hExtractKey
-      have hk : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envO (.localVar 1) = m.keyV k := by
-        simp only [envO, evalExpr, evalExprRec, push]
-        rw [henvUpd]
-        rfl
-      rw [hk] at he
-      simpa [elemVal, evalExpr] using he
-    have hvalExtract : applyPathVal m.sem.ops elemVal valPath = vVal := by
-      have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envO
-        valPath elemExpr (shiftExpr 2 vExpr) hExtractVal
-      have hs : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envO
-          (shiftExpr 2 vExpr) = vVal := by
-        rw [hvdef]
-        have h := eval_shiftExpr_push2 m.sem.ops (m.liftS s) (m.liftS s) envPre
-          (m.keyV k) (Val.key ⟨gO, o⟩) vExpr
-        have heq : envO = push (push envPre (m.keyV k)) (Val.key ⟨gO, o⟩) := by
-          simp only [envO, henvUpd]
-        rw [heq]
-        exact h
-      rw [hs] at he
-      simpa [elemVal, evalExpr] using he
-    have hkEq : m.keyV k' = m.keyV k := by
-      rw [← hk, ← hkeyExtract]
-    have hk'k : k' = k := keyV_inj hkEq
-    subst hk'k
-    refine ⟨?_, ?_⟩
-    · rw [hnewTblK]
-      exact hvne
-    · rw [hnewTblK]
-      exact hvalExtract.symm
-
-
-/-! ### Section 8 proofs: set witness soundness (singleAdd1) -/
-
-theorem witnessSetSoundOuter_singleAdd1 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) (gO : Fin d) (idxDb : Nat) (o : Fin (sizes gO))
-    (keyPath valPath : List Nat)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hvne : vVal ≠ m.emptyV)
-    (hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩)
-    (hupdShape : br.updates sv =
-      .except (.var (.inl sv)) (.localVar idxDb)
-        (.cup (.localVar 0) (.setEnum [elemExpr])))
-    (hTotal : ∃ md ∈ m.sp.elemFixedVars, md.var = sv ∧ md.outerSort = some gO ∧
-      m.efTotal s md ∧
-      ∀ (a b : Fin (sizes m.sp.gAlloc))
-        (ha : m.tblEntry s a = m.emptyV) (hb : m.tblEntry s b = m.emptyV),
-        m.efFixedAt s md a b ha hb)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (hcasesT : m.tblEntry s k = vVal ∨
-          (m.tblEntry s k = m.emptyV ∧
-            ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal))
-    (htotalTbl : m.tblTotal s)
-    (hExtractKey : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr keyPath (.localVar 1) = true)
-    (hExtractVal : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr valPath (shiftExpr 2 vExpr) = true)
-    (hsound : m.witnessSetSoundOuter s sv (gO := gO) keyPath valPath) :
-    m.witnessSetSoundOuter t sv (gO := gO) keyPath valPath := by
-  obtain ⟨md, _hmdmem, hvar, houterMd, hmdTotal, _hfix⟩ := hTotal
-  let envPush := push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩))
-  let elemVal := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-    envPush elemExpr
-  have ⟨hinnerSet, houtEq⟩ := ef_outer_except_lookup m s t br envUpd sv gO idxDb o
-    (.cup (.localVar 0) (.setEnum [elemExpr])) hupdFn hkeyO hupdShape md hvar houterMd hmdTotal
-  change ∀ o' : Fin (sizes gO),
-      Val.apply (t sv) (Val.key ⟨gO, o'⟩) =
-        if o' = o then
-          Val.cup (Val.apply (s sv) (Val.key ⟨gO, o⟩)) (Val.set [elemVal])
-        else Val.apply (s sv) (Val.key ⟨gO, o'⟩) at houtEq
-  have ⟨hnewTblK, hnewTblOther⟩ := tblEntry_update_spec m s t k vVal htbl htotalTbl
-  -- helper: old table soundness preservation
-  have hpreserve : ∀ (k' : Fin (sizes m.sp.gAlloc)) (e : Val sizes A),
-      m.tblEntry s k' ≠ m.emptyV →
-      m.tblEntry s k' = applyPathVal m.sem.ops e valPath →
-      m.tblEntry t k' ≠ m.emptyV ∧ m.tblEntry t k' = applyPathVal m.sem.ops e valPath := by
-    intro k' e hnz heq
-    have htab : m.tblEntry t k' ≠ m.emptyV ∧
-        m.tblEntry t k' = m.tblEntry s k' := by
-      rcases hcasesT with hhit | ⟨hfree, _⟩
-      · by_cases hkk : k' = k
-        · subst k'
-          refine ⟨?_, ?_⟩
-          · rw [hnewTblK]
-            exact hvne
-          · rw [hnewTblK, ← hhit]
-        · refine ⟨?_, ?_⟩
-          · rw [hnewTblOther k' hkk]
-            exact hnz
-          · rw [hnewTblOther k' hkk]
-      · by_cases hkk : k' = k
-        · subst k'
-          exact False.elim (hnz hfree)
-        · refine ⟨?_, ?_⟩
-          · rw [hnewTblOther k' hkk]
-            exact hnz
-          · rw [hnewTblOther k' hkk]
-    exact ⟨htab.1, htab.2.trans heq⟩
-  intro o' w hw k' hk
-  rw [houtEq o'] at hw
-  by_cases hoo : o' = o
-  · subst o
-    simp only [↓reduceIte] at hw
-    have hw' := (Val.mem_cup_iff (hinnerSet o') (Val.isSet_set _) w).mp hw
-    rcases hw' with hold | hnew
-    · have holdS := hsound o' w hold k' hk
-      rcases holdS with ⟨hnzS, heqS⟩
-      exact hpreserve k' w hnzS heqS
-    · rw [Val.mem_set_iff] at hnew
-      simp only [List.mem_singleton] at hnew
-      subst hnew
-      have hkeyExtract : applyPathVal m.sem.ops elemVal keyPath = m.keyV k := by
-        have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envPush
-          keyPath elemExpr (.localVar 1) hExtractKey
-        have hk1 : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPush (.localVar 1) = m.keyV k := by
-          simp only [envPush, push, evalExpr, evalExprRec]
-          rw [henvUpd]
-          rfl
-        rw [hk1] at he
-        simpa [elemVal, evalExpr] using he
-      have hvalExtract : applyPathVal m.sem.ops elemVal valPath = vVal := by
-        have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envPush
-          valPath elemExpr (shiftExpr 2 vExpr) hExtractVal
-        have hs : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPush
-            (shiftExpr 2 vExpr) = vVal := by
-          rw [hvdef]
-          have h := eval_shiftExpr_push2 m.sem.ops (m.liftS s) (m.liftS s) envPre
-            (m.keyV k) (Val.apply (s sv) (Val.key ⟨gO, o'⟩)) vExpr
-          have heq : envPush = push (push envPre (m.keyV k))
-              (Val.apply (s sv) (Val.key ⟨gO, o'⟩)) := by
-            simp only [envPush, henvUpd]
-          rw [heq]
-          exact h
-        rw [hs] at he
-        simpa [elemVal, evalExpr] using he
-      have hkEq : m.keyV k' = m.keyV k := by
-        rw [← hk, ← hkeyExtract]
-      have hk'k : k' = k := keyV_inj hkEq
-      subst hk'k
-      refine ⟨?_, ?_⟩
-      · rw [hnewTblK]
-        exact hvne
-      · rw [hnewTblK]
-        exact hvalExtract.symm
-  · simp only [hoo, ↓reduceIte] at hw
-    have holdS := hsound o' w hw k' hk
-    rcases holdS with ⟨hnzS, heqS⟩
-    exact hpreserve k' w hnzS heqS
-
-
-/-! ### Section 8 proofs: set witness soundness (singleRem1) -/
-
-theorem witnessSetSoundOuter_singleRem1 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) (gO : Fin d) (idxDb : Nat) (o : Fin (sizes gO))
-    (keyPath valPath : List Nat)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (hvne : vVal ≠ m.emptyV)
-    (hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩)
-    (hupdShape : br.updates sv =
-      .except (.var (.inl sv)) (.localVar idxDb)
-        (.setMinus (.localVar 0) (.setEnum [elemExpr])))
-    (hTotal : ∃ md ∈ m.sp.elemFixedVars, md.var = sv ∧ md.outerSort = some gO ∧
-      m.efTotal s md ∧
-      ∀ (a b : Fin (sizes m.sp.gAlloc))
-        (ha : m.tblEntry s a = m.emptyV) (hb : m.tblEntry s b = m.emptyV),
-        m.efFixedAt s md a b ha hb)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (hcasesT : m.tblEntry s k = vVal ∨
-          (m.tblEntry s k = m.emptyV ∧
-            ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal))
-    (htotalTbl : m.tblTotal s)
-    (hsound : m.witnessSetSoundOuter s sv (gO := gO) keyPath valPath) :
-    m.witnessSetSoundOuter t sv (gO := gO) keyPath valPath := by
-  obtain ⟨md, _hmdmem, hvar, houterMd, hmdTotal, _hfix⟩ := hTotal
-  let envPush := push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩))
-  let elemVal := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-    envPush elemExpr
-  have ⟨_hinnerSet, houtEq⟩ := ef_outer_except_lookup m s t br envUpd sv gO idxDb o
-    (.setMinus (.localVar 0) (.setEnum [elemExpr])) hupdFn hkeyO hupdShape md hvar houterMd hmdTotal
-  change ∀ o' : Fin (sizes gO),
-      Val.apply (t sv) (Val.key ⟨gO, o'⟩) =
-        if o' = o then
-          Val.setMinus (Val.apply (s sv) (Val.key ⟨gO, o⟩)) (Val.set [elemVal])
-        else Val.apply (s sv) (Val.key ⟨gO, o'⟩) at houtEq
-  have ⟨hnewTblK, hnewTblOther⟩ := tblEntry_update_spec m s t k vVal htbl htotalTbl
-  have hpreserve : ∀ (k' : Fin (sizes m.sp.gAlloc)) (e : Val sizes A),
-      m.tblEntry s k' ≠ m.emptyV →
-      m.tblEntry s k' = applyPathVal m.sem.ops e valPath →
-      m.tblEntry t k' ≠ m.emptyV ∧ m.tblEntry t k' = applyPathVal m.sem.ops e valPath := by
-    intro k' e hnz heq
-    have htab : m.tblEntry t k' ≠ m.emptyV ∧
-        m.tblEntry t k' = m.tblEntry s k' := by
-      rcases hcasesT with hhit | ⟨hfree, _⟩
-      · by_cases hkk : k' = k
-        · subst k'
-          refine ⟨?_, ?_⟩
-          · rw [hnewTblK]
-            exact hvne
-          · rw [hnewTblK, ← hhit]
-        · refine ⟨?_, ?_⟩
-          · rw [hnewTblOther k' hkk]
-            exact hnz
-          · rw [hnewTblOther k' hkk]
-      · by_cases hkk : k' = k
-        · subst k'
-          exact False.elim (hnz hfree)
-        · refine ⟨?_, ?_⟩
-          · rw [hnewTblOther k' hkk]
-            exact hnz
-          · rw [hnewTblOther k' hkk]
-    exact ⟨htab.1, htab.2.trans heq⟩
-  intro o' w hw k' hk
-  rw [houtEq o'] at hw
-  by_cases hoo : o' = o
-  · subst o
-    simp only [↓reduceIte] at hw
-    have ⟨hold, _⟩ := (mem_setMinus_single (Val.apply (s sv) (Val.key ⟨gO, o'⟩)) elemVal w).mp hw
-    have holdS := hsound o' w hold k' hk
-    rcases holdS with ⟨hnzS, heqS⟩
-    exact hpreserve k' w hnzS heqS
-  · simp only [hoo, ↓reduceIte] at hw
-    have holdS := hsound o' w hw k' hk
-    rcases holdS with ⟨hnzS, heqS⟩
-    exact hpreserve k' w hnzS heqS
-
-
-/-! ### Section 8 proofs: set witness has-preservation (add0/rem0) -/
-
-theorem witnessSetHas_add0 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) (keyPath valPath : List Nat)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hupdShape : br.updates sv =
-      .cup (.var (.inl sv)) (.setEnum [elemExpr]))
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s) (hsetOld : Val.isSet (s sv))
-    (hExtractKey : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr keyPath (.localVar 0) = true)
-    (hExtractVal : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr valPath (shiftExpr 1 vExpr) = true)
-    {k0 : Fin (sizes m.sp.gAlloc)}
-    (hhas : m.witnessSetHas s sv none keyPath valPath k0) :
-    m.witnessSetHas t sv none keyPath valPath k0 := by
-  let elemVal := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-    envUpd elemExpr
-  have htval : t sv = Val.cup (s sv) (Val.set [elemVal]) := by
-    rw [hupdFn sv, hupdShape, evalExpr_cup', evalExpr_setEnum_single']
-    rfl
-  have hkeyExtract : applyPathVal m.sem.ops elemVal keyPath = m.keyV k := by
-    have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envUpd
-      keyPath elemExpr (.localVar 0) hExtractKey
-    have hk : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (.localVar 0) = m.keyV k := by
-      simp only [evalExpr]
-      rw [henvUpd]
-      rfl
-    rw [hk] at he
-    simpa [elemVal, evalExpr] using he
-  have hvalExtract : applyPathVal m.sem.ops elemVal valPath = vVal := by
-    have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envUpd
-      valPath elemExpr (shiftExpr 1 vExpr) hExtractVal
-    have hs : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd
-        (shiftExpr 1 vExpr) = vVal := by
-      rw [hvdef, henvUpd]
-      exact eval_shiftExpr_push1 m.sem.ops (m.liftS s) (m.liftS s) envPre (m.keyV k) vExpr
-    rw [hs] at he
-    simpa [elemVal, evalExpr] using he
-  have ⟨hnewTblK, hnewTblOther⟩ := tblEntry_update_spec m s t k vVal htbl htotalTbl
-  unfold Model.witnessSetHas
-  dsimp only
-  by_cases hkk : k0 = k
-  · subst k0
-    refine ⟨elemVal, ?_, ?_, ?_⟩
-    · rw [htval]
-      exact (Val.mem_cup_iff hsetOld (Val.isSet_set _) elemVal).mpr (Or.inr
-        ((Val.mem_set_iff elemVal [elemVal]).mpr (List.mem_singleton.mpr rfl)))
-    · exact hkeyExtract
-    · rw [hvalExtract, hnewTblK]
-  · rcases hhas with ⟨w, hw, hkey, hval⟩
-    refine ⟨w, ?_, hkey, ?_⟩
-    · rw [htval]
-      exact (Val.mem_cup_iff hsetOld (Val.isSet_set _) w).mpr (Or.inl hw)
-    · rw [hnewTblOther k0 hkk, hval]
-
-theorem witnessSetHas_rem0_keep {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) (keyPath valPath : List Nat)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (hupdShape : br.updates sv =
-      .setMinus (.var (.inl sv)) (.setEnum [elemExpr]))
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s)
-    {k0 : Fin (sizes m.sp.gAlloc)}
-    (hkeyNe : m.keyV k0 ≠ m.keyV k)
-    (hElemKey : applyPathVal m.sem.ops
-      (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        envUpd elemExpr) keyPath = m.keyV k)
-    (hhas : m.witnessSetHas s sv none keyPath valPath k0) :
-    m.witnessSetHas t sv none keyPath valPath k0 := by
-  let elemVal := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-    envUpd elemExpr
-  have htval : t sv = Val.setMinus (s sv) (Val.set [elemVal]) := by
-    rw [hupdFn sv, hupdShape, evalExpr_setMinus', evalExpr_setEnum_single']
-    rfl
-  have hkk : k0 ≠ k := fun h => hkeyNe (by rw [h])
-  have hnewTblOther : m.tblEntry t k0 = m.tblEntry s k0 :=
-    (tblEntry_update_spec m s t k vVal htbl htotalTbl).2 k0 hkk
-  unfold Model.witnessSetHas
-  dsimp only
-  rcases hhas with ⟨w, hw, hkey, hval⟩
-  have hwNe : w ≠ elemVal := by
-    intro hwe
-    subst hwe
-    have hkEq : m.keyV k0 = m.keyV k := by
-      rw [← hkey, ← hElemKey]
-    exact hkeyNe hkEq
-  refine ⟨w, ?_, hkey, ?_⟩
-  · rw [htval]
-    exact (mem_setMinus_single (s sv) elemVal w).mpr ⟨hw, hwNe⟩
-  · rw [hnewTblOther, hval]
-
-
-/-! ### Section 8 proofs: outer set witness has-preservation (broadcastAdd1/singleAdd1/singleRem1) -/
-
-theorem witnessSetHasOuter_broadcastAdd1 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) (gO : Fin d) (msk : GroupMask d) (o0 : Fin (sizes gO))
-    (keyPath valPath : List Nat)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hupdShape : br.updates sv =
-      .fnConstruct (.groupSet msk)
-        (.cup (.fnApp (.var (.inl sv)) (.localVar 0)) (.setEnum [elemExpr])))
-    (hmaskEq : msk = singleMask gO)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s)
-    (hinnerSet : ∀ o : Fin (sizes gO),
-      Val.isSet (Val.apply (s sv) (Val.key ⟨gO, o⟩)))
-    (hExtractKey : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr keyPath (.localVar 1) = true)
-    (hExtractVal : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr valPath (shiftExpr 2 vExpr) = true)
-    {k0 : Fin (sizes m.sp.gAlloc)}
-    (hhas : m.witnessSetHas s sv (some gO) keyPath valPath k0) :
-    m.witnessSetHas t sv (some gO) keyPath valPath k0 := by
-  have ⟨hnewTblK, hnewTblOther⟩ := tblEntry_update_spec m s t k vVal htbl htotalTbl
-  have htval : t sv = Val.fnConstruct (Val.groupSet (singleMask gO))
-      (fun w => Val.cup (Val.apply (s sv) w)
-        (Val.set [evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          (push envUpd w) elemExpr])) := by
-    rw [hupdFn sv, hupdShape, hmaskEq]
-    apply congrArg (Val.fnConstruct (Val.groupSet (singleMask gO)))
-    funext w
-    simp only [evalExprRec, evalExprListRec]
-    rfl
-  have hinnerEq : ∀ o : Fin (sizes gO),
-      Val.apply (t sv) (Val.key ⟨gO, o⟩) =
-        Val.cup (Val.apply (s sv) (Val.key ⟨gO, o⟩))
-          (Val.set [evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push envUpd (Val.key ⟨gO, o⟩)) elemExpr]) := by
-    intro o
-    rw [htval, val_fnConstruct_groupSet_apply_gen gO _ o]
-  unfold Model.witnessSetHas
-  dsimp only
-  by_cases hkk : k0 = k
-  · subst k0
-    let envO := push envUpd (Val.key ⟨gO, o0⟩)
-    let elemVal := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envO elemExpr
-    refine ⟨o0, elemVal, ?_, ?_, ?_⟩
-    · rw [hinnerEq o0]
-      exact (Val.mem_cup_iff (hinnerSet o0) (Val.isSet_set _) elemVal).mpr (Or.inr
-        ((Val.mem_set_iff elemVal [elemVal]).mpr (List.mem_singleton.mpr rfl)))
-    · have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envO
-        keyPath elemExpr (.localVar 1) hExtractKey
-      have hk1 : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envO (.localVar 1) = m.keyV k := by
-        simp only [envO, evalExpr, evalExprRec, push]
-        rw [henvUpd]
-        rfl
-      rw [hk1] at he
-      simpa [elemVal, evalExpr] using he
-    · have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envO
-        valPath elemExpr (shiftExpr 2 vExpr) hExtractVal
-      have hs : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envO
-          (shiftExpr 2 vExpr) = vVal := by
-        rw [hvdef]
-        have h := eval_shiftExpr_push2 m.sem.ops (m.liftS s) (m.liftS s) envPre
-          (m.keyV k) (Val.key ⟨gO, o0⟩) vExpr
-        have heq : envO = push (push envPre (m.keyV k)) (Val.key ⟨gO, o0⟩) := by
-          simp only [envO, henvUpd]
-        rw [heq]
-        exact h
-      rw [hs] at he
-      rw [hnewTblK]
-      simpa [elemVal, evalExpr] using he
-  · rcases hhas with ⟨o, w, hw, hkey, hval⟩
-    refine ⟨o, w, ?_, hkey, ?_⟩
-    · rw [hinnerEq o]
-      exact (Val.mem_cup_iff (hinnerSet o) (Val.isSet_set _) w).mpr (Or.inl hw)
-    · rw [hnewTblOther k0 hkk, hval]
-
-theorem witnessSetHasOuter_singleAdd1 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) (gO : Fin d) (idxDb : Nat) (o : Fin (sizes gO))
-    (keyPath valPath : List Nat)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩)
-    (hupdShape : br.updates sv =
-      .except (.var (.inl sv)) (.localVar idxDb)
-        (.cup (.localVar 0) (.setEnum [elemExpr])))
-    (hTotal : ∃ md ∈ m.sp.elemFixedVars, md.var = sv ∧ md.outerSort = some gO ∧
-      m.efTotal s md)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s)
-    (hExtractKey : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr keyPath (.localVar 1) = true)
-    (hExtractVal : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr valPath (shiftExpr 2 vExpr) = true)
-    {k0 : Fin (sizes m.sp.gAlloc)}
-    (hhas : m.witnessSetHas s sv (some gO) keyPath valPath k0) :
-    m.witnessSetHas t sv (some gO) keyPath valPath k0 := by
-  obtain ⟨md, _hmdmem, hvar, houterMd, hmdTotal⟩ := hTotal
-  let envPush := push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩))
-  let elemVal := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-    envPush elemExpr
-  have ⟨hinnerSet, houtEq⟩ := ef_outer_except_lookup m s t br envUpd sv gO idxDb o
-    (.cup (.localVar 0) (.setEnum [elemExpr])) hupdFn hkeyO hupdShape md hvar houterMd hmdTotal
-  change ∀ o' : Fin (sizes gO),
-      Val.apply (t sv) (Val.key ⟨gO, o'⟩) =
-        if o' = o then
-          Val.cup (Val.apply (s sv) (Val.key ⟨gO, o⟩)) (Val.set [elemVal])
-        else Val.apply (s sv) (Val.key ⟨gO, o'⟩) at houtEq
-  have ⟨hnewTblK, hnewTblOther⟩ := tblEntry_update_spec m s t k vVal htbl htotalTbl
-  unfold Model.witnessSetHas
-  dsimp only
-  by_cases hkk : k0 = k
-  · subst k0
-    refine ⟨o, elemVal, ?_, ?_, ?_⟩
-    · rw [houtEq o]
-      simp only [↓reduceIte]
-      exact (Val.mem_cup_iff (hinnerSet o) (Val.isSet_set _) elemVal).mpr (Or.inr
-        ((Val.mem_set_iff elemVal [elemVal]).mpr (List.mem_singleton.mpr rfl)))
-    · have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envPush
-        keyPath elemExpr (.localVar 1) hExtractKey
-      have hk1 : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPush (.localVar 1) = m.keyV k := by
-        simp only [envPush, push, evalExpr, evalExprRec]
-        rw [henvUpd]
-        rfl
-      rw [hk1] at he
-      simpa [elemVal, evalExpr] using he
-    · have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envPush
-        valPath elemExpr (shiftExpr 2 vExpr) hExtractVal
-      have hs : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPush
-          (shiftExpr 2 vExpr) = vVal := by
-        rw [hvdef]
-        have h := eval_shiftExpr_push2 m.sem.ops (m.liftS s) (m.liftS s) envPre
-          (m.keyV k) (Val.apply (s sv) (Val.key ⟨gO, o⟩)) vExpr
-        have heq : envPush = push (push envPre (m.keyV k))
-            (Val.apply (s sv) (Val.key ⟨gO, o⟩)) := by
-          simp only [envPush, henvUpd]
-        rw [heq]
-        exact h
-      rw [hs] at he
-      rw [hnewTblK]
-      simpa [elemVal, evalExpr] using he
-  · rcases hhas with ⟨o', w, hw, hkey, hval⟩
-    refine ⟨o', w, ?_, hkey, ?_⟩
-    · rw [houtEq o']
-      by_cases hoo : o' = o
-      · simp only [hoo, ↓reduceIte]
-        have hw' : Val.mem w (Val.apply (s sv) (Val.key ⟨gO, o⟩)) := by
-          simpa [hoo] using hw
-        exact (Val.mem_cup_iff (hinnerSet o) (Val.isSet_set _) w).mpr (Or.inl hw')
-      · simp only [hoo, ↓reduceIte]
-        exact hw
-    · rw [hnewTblOther k0 hkk, hval]
-
-theorem witnessSetHasOuter_singleRem1_keep {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envUpd : Env sizes A)
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) (gO : Fin d) (idxDb : Nat) (o : Fin (sizes gO))
-    (keyPath valPath : List Nat)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩)
-    (hupdShape : br.updates sv =
-      .except (.var (.inl sv)) (.localVar idxDb)
-        (.setMinus (.localVar 0) (.setEnum [elemExpr])))
-    (hTotal : ∃ md ∈ m.sp.elemFixedVars, md.var = sv ∧ md.outerSort = some gO ∧
-      m.efTotal s md)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s)
-    {k0 : Fin (sizes m.sp.gAlloc)}
-    (hkeyNe : m.keyV k0 ≠ m.keyV k)
-    (hElemKey : applyPathVal m.sem.ops
-      (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩))) elemExpr)
-      keyPath = m.keyV k)
-    (hhas : m.witnessSetHas s sv (some gO) keyPath valPath k0) :
-    m.witnessSetHas t sv (some gO) keyPath valPath k0 := by
-  obtain ⟨md, _hmdmem, hvar, houterMd, hmdTotal⟩ := hTotal
-  let envPush := push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩))
-  let elemVal := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-    envPush elemExpr
-  have ⟨_hinnerSet, houtEq⟩ := ef_outer_except_lookup m s t br envUpd sv gO idxDb o
-    (.setMinus (.localVar 0) (.setEnum [elemExpr])) hupdFn hkeyO hupdShape md hvar houterMd hmdTotal
-  change ∀ o' : Fin (sizes gO),
-      Val.apply (t sv) (Val.key ⟨gO, o'⟩) =
-        if o' = o then
-          Val.setMinus (Val.apply (s sv) (Val.key ⟨gO, o⟩)) (Val.set [elemVal])
-        else Val.apply (s sv) (Val.key ⟨gO, o'⟩) at houtEq
-  have hkk : k0 ≠ k := fun h => hkeyNe (by rw [h])
-  have hnewTblOther : m.tblEntry t k0 = m.tblEntry s k0 :=
-    (tblEntry_update_spec m s t k vVal htbl htotalTbl).2 k0 hkk
-  unfold Model.witnessSetHas
-  dsimp only
-  rcases hhas with ⟨o', w, hw, hkey, hval⟩
-  refine ⟨o', w, ?_, hkey, ?_⟩
-  · rw [houtEq o']
-    by_cases hoo : o' = o
-    · simp only [hoo, ↓reduceIte]
-      have hw' : Val.mem w (Val.apply (s sv) (Val.key ⟨gO, o⟩)) := by
-        simpa [hoo] using hw
-      have hwNe : w ≠ elemVal := by
-        intro hwe
-        subst hwe
-        have hkEq : m.keyV k0 = m.keyV k := by
-          rw [← hkey, ← hElemKey]
-        exact hkeyNe hkEq
-      exact (mem_setMinus_single (Val.apply (s sv) (Val.key ⟨gO, o⟩)) elemVal w).mpr
-        ⟨hw', hwNe⟩
-    · simp only [hoo, ↓reduceIte]
-      exact hw
-  · rw [hnewTblOther, hval]
-
-
-/-! ### Section 8 proofs: table-case and witness-key extraction helpers -/
-
-theorem table_cases_of_allocKey {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s : State V sizes A)
-    {k : Fin (sizes m.sp.gAlloc)} {vVal : Val sizes A}
-    (hk : allocKey m.sp.gAlloc m.sem.valRank (s m.sp.tblVar) m.emptyV vVal = some k) :
-    m.tblEntry s k = vVal ∨
       (m.tblEntry s k = m.emptyV ∧
-        ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal) := by
-  rcases allocKey_spec m.sp.gAlloc m.sem.valRank (s m.sp.tblVar) m.emptyV vVal hk with
-    hhit | ⟨hmiss, hfree⟩
-  · left
-    simpa [Model.tblEntry, Model.keyV] using hhit
-  · right
-    exact ⟨by simpa [Model.tblEntry, Model.keyV] using hfree,
-      fun k' => by simpa [Model.tblEntry, Model.keyV] using hmiss k'⟩
-
-theorem formProvesEq_applyPath_key {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A) (env : Env sizes A)
-    (elemExpr : Expr d (ExtVar V consts.length)) (keyPath : List Nat)
-    (idx : Nat) {guard : Form d (ExtVar V consts.length)}
-    (hpost : evalForm m.sem.ops (m.liftS s) (m.liftS t) env guard)
-    (hcheck : @formProvesEq d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      (applyPathExpr elemExpr keyPath) (.localVar idx) guard = true) :
-    applyPathVal m.sem.ops
-      (evalExprRec m.sem.ops (m.liftS s) (m.liftS t) (fun _ => Val.err) env elemExpr)
-      keyPath =
-      evalExprRec m.sem.ops (m.liftS s) (m.liftS t) (fun _ => Val.err) env (.localVar idx) := by
-  have heq := formProvesEq_sound_ext m.sem.ops (m.liftS s) (m.liftS t) env
-    (applyPathExpr elemExpr keyPath) (.localVar idx) hcheck hpost
-  have heval := applyPathExpr_eval m.sem.ops (m.liftS s) (m.liftS t) env keyPath elemExpr
-  change evalExpr m.sem.ops (m.liftS s) (m.liftS t) env (applyPathExpr elemExpr keyPath) =
-    evalExpr m.sem.ops (m.liftS s) (m.liftS t) env (.localVar idx) at heq
-  rw [heval] at heq
-  simpa [evalExpr] using heq
-
-
-/-! ### Section 8 proofs: witness map source soundness across steps -/
+        ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal))
+    (htotal : m.tblTotal s)
+    {k' : Fin (sizes m.sp.gAlloc)}
+    (hneSent : match md.outerSort with
+      | none => m.mapEntryFlat s md.var k' ≠ Val.atom (m.sem.ops.atomVal md.defaultAtom)
+      | some gO => ∃ o : Fin (sizes gO),
+          m.mapEntryOuter s md.var (gO := gO) o k' ≠ Val.atom (m.sem.ops.atomVal md.defaultAtom)) :
+    m.tblEntry t k' = m.tblEntry s k' := by
+  apply tbl_entry_eq_of_nonfree m s t k vVal htbl hcasesT htotal
+  intro hfree
+  have hat := (hmap md hmdmem).2 k' hfree
+  unfold Model.mdAtKey at hat
+  cases houter : md.outerSort with
+  | none =>
+    rw [houter] at hat hneSent
+    exact hneSent hat
+  | some gO =>
+    rw [houter] at hat hneSent
+    rcases hneSent with ⟨o, ho⟩
+    exact ho (hat o)
 
 theorem mapSource_stepSound {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
@@ -10030,220 +6920,171 @@ theorem mapSource_stepSound {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     (hsound : m.witnessMapSound s mv outer valPath sent) :
     m.witnessMapSound t mv outer valPath sent := by
   obtain ⟨md, hmdmem, hvar, houterMd, hdef⟩ := hmd
-  have hmapMdTotal : m.mdTotal s md := (hmap md hmdmem).1
+  have hmdTotal : m.mdTotal s md := (hmap md hmdmem).1
   cases halloc : br.allocVal with
   | none =>
-    have hupdTbl' := hupdTbl
-    simp only [halloc] at hupdTbl'
+    simp only [halloc] at hupdTbl
     simp only [halloc, checkMapWitnessStep] at hcheck
-    obtain ⟨envPre, envUpd, hbounds, hpre, henvUpd, hpost, hupdFn, htblEq⟩ :=
-      step_none_tbl_update m s t br hrel halloc hupdTbl' 
-    have htblT : t m.sp.tblVar = s m.sp.tblVar ∨
-        ∃ (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A),
-          t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal ∧
-          vVal ≠ m.emptyV ∧
-          (m.tblEntry s k = vVal ∨
-            (m.tblEntry s k = m.emptyV ∧
-              ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal)) := Or.inl htblEq
-    exact mapWitnessSound_unchanged m s t br envUpd hupdFn mv outer valPath sent
-      hcheck htblT htotal hmap md hmdmem hvar houterMd hdef hsound
+    obtain ⟨_, envUpd, _, _, _, _, hupdFn, htblEq⟩ := step_none_tbl_update m s t br hrel halloc hupdTbl
+    have hupdEq : br.updates mv = .var (.inl mv) :=
+      exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hcheck
+    have htval : t mv = s mv := by rw [hupdFn mv, hupdEq]; rfl
+    cases outer with
+    | none =>
+      intro k'; dsimp only; intro hne
+      have htblK : m.tblEntry t k' = m.tblEntry s k' := by unfold Model.tblEntry; rw [htblEq]
+      have hmE : m.mapEntryFlat t mv k' = m.mapEntryFlat s mv k' := by unfold Model.mapEntryFlat; rw [htval]
+      rw [htblK, hmE]; exact hsound k' (by rwa [hmE] at hne)
+    | some gO =>
+      intro o k'; dsimp only; intro hne
+      have htblK : m.tblEntry t k' = m.tblEntry s k' := by unfold Model.tblEntry; rw [htblEq]
+      have hmE : m.mapEntryOuter t mv (gO := gO) o k' = m.mapEntryOuter s mv (gO := gO) o k' := by
+        unfold Model.mapEntryOuter; rw [htval]
+      rw [htblK, hmE]; exact hsound o k' (by rwa [hmE] at hne)
   | some vExpr =>
-    have hupdTbl' := hupdTbl
-    simp only [halloc, Bool.and_eq_true] at hupdTbl'
-    rcases hupdTbl' with ⟨hne, hupdEq⟩
+    simp only [halloc, Bool.and_eq_true] at hupdTbl
     obtain ⟨envPre, envUpd, k, vVal, hbounds, hpre, hvdef, hvne, hkalloc,
       henvUpd, hpost, hupdFn, htbl⟩ :=
-      step_some_tbl_update m s t br vExpr hrel halloc hne hupdEq htotal
+      step_some_tbl_update m s t br vExpr hrel halloc hupdTbl.1 hupdTbl.2 htotal
     have hcasesT := table_cases_of_allocKey m s hkalloc
-    have htblT : t m.sp.tblVar = s m.sp.tblVar ∨
-        ∃ (k' : Fin (sizes m.sp.gAlloc)) (vVal' : Val sizes A),
-          t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k') vVal' ∧
-          vVal' ≠ m.emptyV ∧
-          (m.tblEntry s k' = vVal' ∨
-            (m.tblEntry s k' = m.emptyV ∧
-              ∀ k'' : Fin (sizes m.sp.gAlloc), m.tblEntry s k'' ≠ vVal')) :=
-      Or.inr ⟨k, vVal, htbl, hvne, hcasesT⟩
-    unfold checkMapWitnessStep at hcheck
-    simp only [halloc] at hcheck
+    have ⟨hnewTblK, hnewTblOther⟩ := tblEntry_update_spec m s t k vVal htbl htotal
+    unfold checkMapWitnessStep at hcheck; simp only [halloc] at hcheck
     cases hclass : classifyMapUpd mv outer true br.bounds (br.updates mv) with
     | none => simp [hclass] at hcheck
     | some kind =>
       cases kind with
       | unchanged =>
-        have hupdEq' := classifyMapUpd_unchanged hclass
-        exact mapWitnessSound_unchanged m s t br envUpd hupdFn mv outer valPath sent
-          hupdEq' htblT htotal hmap md hmdmem hvar houterMd hdef hsound
+        have hupdEq : br.updates mv = .var (.inl mv) :=
+          exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) (classifyMapUpd_unchanged hclass)
+        have htval : t mv = s mv := by rw [hupdFn mv, hupdEq]; rfl
+        cases outer with
+        | none =>
+          intro k'; dsimp only; intro hne
+          have hmE : m.mapEntryFlat t mv k' = m.mapEntryFlat s mv k' := by unfold Model.mapEntryFlat; rw [htval]
+          have hneS : m.mapEntryFlat s mv k' ≠ Val.atom (m.sem.ops.atomVal sent) := by rwa [hmE] at hne
+          have htblK := mapEntry_unchanged_tblEq m s t k vVal md hmdmem hmap htbl hcasesT htotal
+            (by rw [houterMd, hvar, hdef]; exact hneS)
+          rw [htblK, hmE]; exact hsound k' hneS
+        | some gO =>
+          intro o k'; dsimp only; intro hne
+          have hmE : m.mapEntryOuter t mv (gO := gO) o k' = m.mapEntryOuter s mv (gO := gO) o k' := by
+            unfold Model.mapEntryOuter; rw [htval]
+          have hneS : m.mapEntryOuter s mv (gO := gO) o k' ≠ Val.atom (m.sem.ops.atomVal sent) := by
+            rwa [hmE] at hne
+          have htblK := mapEntry_unchanged_tblEq m s t k vVal md hmdmem hmap htbl hcasesT htotal
+            (by rw [houterMd, hvar, hdef]; exact ⟨o, hneS⟩)
+          rw [htblK, hmE]; exact hsound o k' hneS
       | single0 valExpr =>
-        obtain ⟨houterEq, _hallocBool, v, hshape, hv⟩ := classifyMapUpd_single0 hclass
-        subst v
-        simp only [hclass] at hcheck
-        simp only [Bool.and_eq_true] at hcheck
-        rcases hcheck with ⟨hExtract, hGuardNeq⟩
-        have hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = none ∧
-            m.mdTotal s md :=
-          ⟨md, hmdmem, hvar, houterMd.trans houterEq, hmapMdTotal⟩
-        have hsoundS : m.witnessMapSound s mv none valPath sent := by
-          simpa [houterEq] using hsound
-        have hres := mapWitnessSound_single0 m s t br envPre envUpd vExpr k vVal mv
-          valPath sent valExpr hupdFn henvUpd hvdef hpre hpost hshape hTotal htbl
-          htotal hExtract hGuardNeq hsoundS
-        simpa [houterEq] using hres
+        obtain ⟨houterEq, _, v, hshape, hv⟩ := classifyMapUpd_single0 hclass; subst v; cases houterEq
+        simp only [hclass, Bool.and_eq_true] at hcheck
+        unfold Model.mdTotal at hmdTotal; rw [houterMd, hvar] at hmdTotal
+        obtain ⟨_, hupdK, hother⟩ := mapUpd_single0_spec m s t br envPre envUpd k mv valExpr
+          hupdFn henvUpd hshape hmdTotal.1 hmdTotal.2
+        intro k'; dsimp only; intro hne
+        by_cases hkk : k' = k
+        · subst k'
+          have hprops := mapVal_check_push2 m s br envPre envUpd vExpr valExpr k vVal
+            (m.mapEntryFlat s mv k) valPath sent henvUpd hvdef hpre hpost hcheck.1 hcheck.2
+          rw [hupdK, hnewTblK, hprops.2]
+        · rw [hother k' hkk, hnewTblOther k' hkk]
+          exact hsound k' (by rwa [hother k' hkk] at hne)
       | broadcast1 gO valExpr =>
-        obtain ⟨houterEq, _hallocBool, msk, v, hshape, _hmask, hv⟩ :=
-          classifyMapUpd_broadcast1 hclass
-        subst v
-        simp only [hclass] at hcheck
-        simp only [Bool.and_eq_true] at hcheck
-        rcases hcheck with ⟨hExtract, hGuardNeq⟩
-        have houterMd' : md.outerSort = some gO := houterMd.trans houterEq
-        have hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = some gO ∧
-            m.mdTotal s md :=
-          ⟨md, hmdmem, hvar, houterMd', hmapMdTotal⟩
-        have hsoundS : m.witnessMapSound s mv (some gO) valPath sent := by
-          simpa [houterEq] using hsound
-        have hres := mapWitnessSound_broadcast1 m s t br envPre envUpd vExpr k vVal mv gO
-          msk valPath sent valExpr hupdFn henvUpd hvdef hshape _hmask hTotal htbl
-          htotal hExtract hsoundS
-        simpa [houterEq] using hres
+        obtain ⟨houterEq, _, msk, v, hshape, hmask, hv⟩ := classifyMapUpd_broadcast1 hclass
+        subst v; cases houterEq
+        simp only [hclass, Bool.and_eq_true] at hcheck
+        unfold Model.mdTotal at hmdTotal; rw [houterMd, hvar] at hmdTotal
+        obtain ⟨_, hupdK, hother⟩ := mapUpd_broadcast1_spec m s t br envPre envUpd k mv gO msk valExpr
+          hupdFn henvUpd hshape hmask hmdTotal.2.2
+        intro o k'; dsimp only; intro hne
+        by_cases hkk : k' = k
+        · subst k'
+          have hprops := mapVal_check_push3 m s br envPre envUpd vExpr valExpr k vVal
+            (Val.key ⟨gO, o⟩) (m.mapEntryOuter s mv (gO := gO) o k) valPath sent
+            henvUpd hvdef hpre hpost hcheck.1 hcheck.2
+          rw [hupdK o, hnewTblK, hprops.2]
+        · rw [hother o k' hkk, hnewTblOther k' hkk]
+          exact hsound o k' (by rwa [hother o k' hkk] at hne)
       | single1 idx valExpr =>
-        obtain ⟨_hallocBool, gOuter, v1, idxDb, houtEq, hshape, hv1,
-          hidxpos, hbound, hidxeq⟩ := classifyMapUpd_single1 hclass
-        subst v1
-        simp only [hclass] at hcheck
-        simp only [Bool.and_eq_true] at hcheck
-        rcases hcheck with ⟨hExtract, hGuardNeq⟩
-        have hidxlt : idxDb - 1 < br.bounds.length := isBoundOfSort_lt hbound
-        obtain ⟨o, ho⟩ := isBoundOfSort_value m s hbounds hidxlt hbound
-        have hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            envUpd (.localVar idxDb) = Val.key ⟨gOuter, o⟩ := by
-          simp only [evalExprRec]
-          rw [henvUpd]
-          have hid : idxDb = (idxDb - 1) + 1 := by omega
-          rw [hid]
-          simp only [push]
-          exact ho
-        have houterMd' : md.outerSort = some gOuter := houterMd.trans houtEq
-        have hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = some gOuter ∧
-            md.defaultAtom = sent ∧ m.mdTotal s md :=
-          ⟨md, hmdmem, hvar, houterMd', hdef, hmapMdTotal⟩
-        have hsoundS : m.witnessMapSound s mv (some gOuter) valPath sent := by
-          simpa [houtEq] using hsound
-        have hres := mapWitnessSound_single1 m s t br envPre envUpd vExpr k vVal mv
-          gOuter idxDb o valPath sent valExpr hupdFn henvUpd hvdef hkeyO hshape
-          hTotal hmap htbl htblT htotal hExtract hsoundS
-        simpa [houtEq] using hres
+        obtain ⟨_, gO, v1, idxDb, houtEq, hshape, hv1, hidxpos, hbound, _⟩ :=
+          classifyMapUpd_single1 hclass
+        subst v1; cases houtEq
+        simp only [hclass, Bool.and_eq_true] at hcheck
+        obtain ⟨o, hkeyO⟩ := eval_localVar_bound_push m s hbounds henvUpd (by omega) hbound
+        unfold Model.mdTotal at hmdTotal; rw [houterMd, hvar] at hmdTotal
+        obtain ⟨_, hupdK, hother⟩ := mapUpd_single1_spec m s t br envPre envUpd k mv gO idxDb o valExpr
+          hupdFn henvUpd hkeyO hshape hmdTotal.1 hmdTotal.2.1 hmdTotal.2.2
+        intro o' k'; dsimp only; intro hne
+        by_cases hhit : o' = o ∧ k' = k
+        · rcases hhit with ⟨ho, hk⟩
+          subst o'; subst k'
+          have hprops := mapVal_check_push3 m s br envPre envUpd vExpr valExpr k vVal
+            (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.mapEntryOuter s mv (gO := gO) o k) valPath sent
+            henvUpd hvdef hpre hpost hcheck.1 hcheck.2
+          rw [hupdK, hnewTblK, hprops.2]
+        · have hnePair : o' ≠ o ∨ k' ≠ k := by
+            by_cases ho : o' = o
+            · exact Or.inr (fun hk => hhit ⟨ho, hk⟩)
+            · exact Or.inl ho
+          have hmE := hother o' k' hnePair
+          have hneS : m.mapEntryOuter s mv (gO := gO) o' k' ≠ Val.atom (m.sem.ops.atomVal sent) := by
+            rwa [hmE] at hne
+          have htblK := mapEntry_unchanged_tblEq m s t k vVal md hmdmem hmap htbl hcasesT htotal
+            (by rw [houterMd, hvar, hdef]; exact ⟨o', hneS⟩)
+          rw [htblK, hmE]; exact hsound o' k' hneS
 
-
-/-! ### Section 8 proofs: witness set source soundness across steps -/
-
-theorem tbl_preserve_of_update {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+theorem setElem_extract_push1 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (hvne : vVal ≠ m.emptyV)
-    (hcasesT : m.tblEntry s k = vVal ∨
-      (m.tblEntry s k = m.emptyV ∧
-        ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal))
-    (htotalTbl : m.tblTotal s)
-    {k' : Fin (sizes m.sp.gAlloc)} {e : Val sizes A} (valPath : List Nat)
-    (hnzS : m.tblEntry s k' ≠ m.emptyV)
-    (heqS : m.tblEntry s k' = applyPathVal m.sem.ops e valPath) :
-    m.tblEntry t k' ≠ m.emptyV ∧
-      m.tblEntry t k' = applyPathVal m.sem.ops e valPath := by
-  have ⟨hnewTblK, hnewTblOther⟩ := tblEntry_update_spec m s t k vVal htbl htotalTbl
-  have htab : m.tblEntry t k' ≠ m.emptyV ∧ m.tblEntry t k' = m.tblEntry s k' := by
-    rcases hcasesT with hhit | ⟨hfree, _⟩
-    · by_cases hkk : k' = k
-      · subst k'
-        refine ⟨?_, ?_⟩
-        · rw [hnewTblK]
-          exact hvne
-        · rw [hnewTblK, ← hhit]
-      · refine ⟨?_, ?_⟩
-        · rw [hnewTblOther k' hkk]
-          exact hnzS
-        · rw [hnewTblOther k' hkk]
-    · by_cases hkk : k' = k
-      · subst k'
-        exact False.elim (hnzS hfree)
-      · refine ⟨?_, ?_⟩
-        · rw [hnewTblOther k' hkk]
-          exact hnzS
-        · rw [hnewTblOther k' hkk]
-  exact ⟨htab.1, htab.2.trans heqS⟩
+    (m : Model d sizes V A consts) (s : State V sizes A)
+    (envPre envUpd : Env sizes A) (vExpr elemExpr : Expr d (ExtVar V consts.length))
+    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A) (keyPath valPath : List Nat)
+    (henvUpd : envUpd = push envPre (m.keyV k))
+    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
+    (hExtractKey : @exprExtractsTo d (ExtVar V consts.length)
+      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
+      elemExpr keyPath (.localVar 0) = true)
+    (hExtractVal : @exprExtractsTo d (ExtVar V consts.length)
+      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
+      elemExpr valPath (shiftExpr 1 vExpr) = true) :
+    let elemVal := evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr
+    applyPathVal m.sem.ops elemVal keyPath = m.keyV k ∧
+    applyPathVal m.sem.ops elemVal valPath = vVal := by
+  intro elemVal
+  constructor
+  · have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envUpd
+      keyPath elemExpr (.localVar 0) hExtractKey
+    simpa [elemVal, evalExpr, evalExprRec, henvUpd, push] using he
+  · have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envUpd
+      valPath elemExpr (shiftExpr 1 vExpr) hExtractVal
+    have hsh : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (shiftExpr 1 vExpr) = vVal := by
+      rw [hvdef, henvUpd]; exact eval_shiftExpr_push1 m.sem.ops (m.liftS s) (m.liftS s) envPre (m.keyV k) vExpr
+    rw [hsh] at he; exact he
 
-theorem witnessSetSoundFlat_keep {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+theorem setElem_extract_push2 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) (keyPath valPath : List Nat)
-    (htval : t sv = s sv)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (hvne : vVal ≠ m.emptyV)
-    (hcasesT : m.tblEntry s k = vVal ∨
-      (m.tblEntry s k = m.emptyV ∧
-        ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal))
-    (htotalTbl : m.tblTotal s)
-    (hsound : m.witnessSetSoundFlat s sv keyPath valPath) :
-    m.witnessSetSoundFlat t sv keyPath valPath := by
-  intro w hw k' hk
-  have hwS : Val.mem w (s sv) := by rwa [htval] at hw
-  rcases hsound w hwS k' hk with ⟨hnzS, heqS⟩
-  exact tbl_preserve_of_update m s t k vVal htbl hvne hcasesT htotalTbl valPath hnzS heqS
-
-theorem witnessSetSoundOuter_keep {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) {gO : Fin d} (keyPath valPath : List Nat)
-    (htval : t sv = s sv)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (hvne : vVal ≠ m.emptyV)
-    (hcasesT : m.tblEntry s k = vVal ∨
-      (m.tblEntry s k = m.emptyV ∧
-        ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal))
-    (htotalTbl : m.tblTotal s)
-    (hsound : m.witnessSetSoundOuter s sv (gO := gO) keyPath valPath) :
-    m.witnessSetSoundOuter t sv (gO := gO) keyPath valPath := by
-  intro o w hw k' hk
-  have hwS : Val.mem w (Val.apply (s sv) (Val.key ⟨gO, o⟩)) := by
-    rw [htval] at hw
-    exact hw
-  rcases hsound o w hwS k' hk with ⟨hnzS, heqS⟩
-  exact tbl_preserve_of_update m s t k vVal htbl hvne hcasesT htotalTbl valPath hnzS heqS
-
-theorem witnessSetSoundFlat_tableUnchanged {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (sv : V) (keyPath valPath : List Nat)
-    (htval : t sv = s sv) (htbl : t m.sp.tblVar = s m.sp.tblVar)
-    (hsound : m.witnessSetSoundFlat s sv keyPath valPath) :
-    m.witnessSetSoundFlat t sv keyPath valPath := by
-  intro w hw k' hk
-  have hwS : Val.mem w (s sv) := by rwa [htval] at hw
-  have hres := hsound w hwS k' hk
-  have hentry : m.tblEntry t k' = m.tblEntry s k' := by
-    unfold Model.tblEntry
-    rw [htbl]
-  exact ⟨by rw [hentry]; exact hres.1, by rw [hentry]; exact hres.2⟩
-
-theorem witnessSetSoundOuter_tableUnchanged {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (sv : V) {gO : Fin d} (keyPath valPath : List Nat)
-    (htval : t sv = s sv) (htbl : t m.sp.tblVar = s m.sp.tblVar)
-    (hsound : m.witnessSetSoundOuter s sv (gO := gO) keyPath valPath) :
-    m.witnessSetSoundOuter t sv (gO := gO) keyPath valPath := by
-  intro o w hw k' hk
-  have hwS : Val.mem w (Val.apply (s sv) (Val.key ⟨gO, o⟩)) := by
-    rw [htval] at hw
-    exact hw
-  have hres := hsound o w hwS k' hk
-  have hentry : m.tblEntry t k' = m.tblEntry s k' := by
-    unfold Model.tblEntry
-    rw [htbl]
-  exact ⟨by rw [hentry]; exact hres.1, by rw [hentry]; exact hres.2⟩
+    (m : Model d sizes V A consts) (s : State V sizes A)
+    (envPre envUpd : Env sizes A) (vExpr elemExpr : Expr d (ExtVar V consts.length))
+    (k : Fin (sizes m.sp.gAlloc)) (vVal w1 : Val sizes A) (keyPath valPath : List Nat)
+    (henvUpd : envUpd = push envPre (m.keyV k))
+    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
+    (hExtractKey : @exprExtractsTo d (ExtVar V consts.length)
+      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
+      elemExpr keyPath (.localVar 1) = true)
+    (hExtractVal : @exprExtractsTo d (ExtVar V consts.length)
+      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
+      elemExpr valPath (shiftExpr 2 vExpr) = true) :
+    let elemVal := evalExpr m.sem.ops (m.liftS s) (m.liftS s) (push envUpd w1) elemExpr
+    applyPathVal m.sem.ops elemVal keyPath = m.keyV k ∧
+    applyPathVal m.sem.ops elemVal valPath = vVal := by
+  intro elemVal
+  constructor
+  · have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) (push envUpd w1)
+      keyPath elemExpr (.localVar 1) hExtractKey
+    simpa [elemVal, evalExpr, evalExprRec, henvUpd, push] using he
+  · have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) (push envUpd w1)
+      valPath elemExpr (shiftExpr 2 vExpr) hExtractVal
+    have hsh : evalExpr m.sem.ops (m.liftS s) (m.liftS s) (push envUpd w1) (shiftExpr 2 vExpr) = vVal := by
+      rw [hvdef, henvUpd]; exact eval_shiftExpr_push2 m.sem.ops (m.liftS s) (m.liftS s) envPre (m.keyV k) w1 vExpr
+    rw [hsh] at he; exact he
 
 namespace Model
 def witnessSetSoundAt {d : Nat} {sizes : Fin d → Nat} {V A : Type}
@@ -10255,7 +7096,7 @@ def witnessSetSoundAt {d : Nat} {sizes : Fin d → Nat} {V A : Type}
   | some gO => m.witnessSetSoundOuter s v (gO := gO) keyPath valPath
 end Model
 
-theorem witnessSetSource_stepSound {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+theorem setSource_stepSound {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
     (m : Model d sizes V A consts) (s t : State V sizes A)
     (br : StepBranch d consts.length V)
@@ -10273,1392 +7114,111 @@ theorem witnessSetSource_stepSound {d : Nat} {sizes : Fin d → Nat} {V A : Type
     (hsound : m.witnessSetSoundAt s sv outer keyPath valPath) :
     m.witnessSetSoundAt t sv outer keyPath valPath := by
   obtain ⟨ef, hefmem, hvar, houterEf⟩ := hef
-  have hhold := helem ef hefmem
-  cases hout : outer with
-  | none =>
-    simp only [Model.witnessSetSoundAt, hout] at hsound ⊢
-    simp only [hout] at houterEf
-    have houtEf : ef.outerSort = none := houterEf
-    have hsetOld : Val.isSet (s sv) := by
-      have ht := hhold.1
-      unfold Model.efTotal at ht
-      rw [houtEf] at ht
-      simpa [hvar] using ht
-    cases halloc : br.allocVal with
-    | none =>
-      have hupdTbl' := hupdTbl
-      simp only [halloc] at hupdTbl'
-      simp only [halloc, checkSetWitnessStep] at hcheck
-      obtain ⟨envPre, envUpd, hbounds, hpre, henvUpd, hpost, hupdFn, htblEq⟩ :=
-        step_none_tbl_update m s t br hrel halloc hupdTbl'
-      have hupdEq' : br.updates sv = .var (.inl sv) :=
-        exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hcheck
-      have htval : t sv = s sv := by
-        rw [hupdFn sv, hupdEq']; rfl
-      exact witnessSetSoundFlat_tableUnchanged m s t sv keyPath valPath htval htblEq hsound
-    | some vExpr =>
-      have hupdTbl' := hupdTbl
-      simp only [halloc, Bool.and_eq_true] at hupdTbl'
-      rcases hupdTbl' with ⟨hne, hupdEq⟩
-      obtain ⟨envPre, envUpd, k, vVal, hbounds, hpre, hvdef, hvne, hkalloc,
-        henvUpd, hpost, hupdFn, htbl⟩ :=
-        step_some_tbl_update m s t br vExpr hrel halloc hne hupdEq htotal
-      have hcasesT := table_cases_of_allocKey m s hkalloc
-      unfold checkSetWitnessStep at hcheck
-      simp only [halloc] at hcheck
-      cases hclass : classifySetUpd sv outer true br.bounds (br.updates sv) with
-      | none => simp [hclass] at hcheck
-      | some kind =>
-        cases kind with
-        | unchanged =>
-          have hupdExpr := classifySetUpd_unchanged hclass
-          have hupdEq' : br.updates sv = .var (.inl sv) :=
-            exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hupdExpr
-          have htval : t sv = s sv := by
-            rw [hupdFn sv, hupdEq']; rfl
-          exact witnessSetSoundFlat_keep m s t k vVal sv keyPath valPath htval
-            htbl hvne hcasesT htotal hsound
-        | add0 elemExpr =>
-          obtain ⟨houter0, v, hshape, hv⟩ := classifySetUpd_add0 hclass
-          subst v
-          simp only [hclass] at hcheck
-          simp only [Bool.and_eq_true] at hcheck
-          rcases hcheck with ⟨hExtractKey, hExtractVal⟩
-          exact witnessSetSound_add0 m s t br envPre envUpd vExpr k vVal sv
-            keyPath valPath elemExpr hupdFn henvUpd hvdef hvne hshape htbl hcasesT
-            htotal hsetOld hExtractKey hExtractVal hsound
-        | rem0 elemExpr =>
-          obtain ⟨houter0, v, hshape, hv⟩ := classifySetUpd_rem0 hclass
-          subst v
-          exact witnessSetSound_rem0 m s t br envUpd k vVal sv keyPath valPath
-            elemExpr hupdFn hvne hshape htbl hcasesT htotal hsound
-        | broadcastAdd1 gOuter elemExpr =>
-          obtain ⟨houterS, msk, v, hshape, hmask, hv⟩ :=
-            classifySetUpd_broadcastAdd1 hclass
-          subst v
-          rw [hout] at houterS
-          simp at houterS
-        | singleAdd1 idx elemExpr =>
-          obtain ⟨gOuter, v1, idxDb, houterS, hshape, hv1, hidxcond, hbound, hidxeq⟩ :=
-            classifySetUpd_singleAdd1 hclass
-          subst v1
-          rw [hout] at houterS
-          simp at houterS
-        | singleRem1 idx elemExpr =>
-          obtain ⟨gOuter, v1, idxDb, houterS, hshape, hv1, hidxcond, hbound, hidxeq⟩ :=
-            classifySetUpd_singleRem1 hclass
-          subst v1
-          rw [hout] at houterS
-          simp at houterS
-  | some gO =>
-    simp only [Model.witnessSetSoundAt, hout] at hsound ⊢
-    simp only [hout] at houterEf
-    have houtEf : ef.outerSort = some gO := houterEf
-    have htotEf := hhold.1
-    unfold Model.efTotal at htotEf
-    rw [houtEf] at htotEf
-    have hinnerSet : ∀ o : Fin (sizes gO),
-        Val.isSet (Val.apply (s sv) (Val.key ⟨gO, o⟩)) := by
-      intro o
-      simpa [hvar] using htotEf.2.2 o
-    cases halloc : br.allocVal with
-    | none =>
-      have hupdTbl' := hupdTbl
-      simp only [halloc] at hupdTbl'
-      simp only [halloc, checkSetWitnessStep] at hcheck
-      obtain ⟨envPre, envUpd, hbounds, hpre, henvUpd, hpost, hupdFn, htblEq⟩ :=
-        step_none_tbl_update m s t br hrel halloc hupdTbl'
-      have hupdEq' : br.updates sv = .var (.inl sv) :=
-        exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hcheck
-      have htval : t sv = s sv := by
-        rw [hupdFn sv, hupdEq']; rfl
-      exact witnessSetSoundOuter_tableUnchanged m s t sv (gO := gO) keyPath valPath
-        htval htblEq hsound
-    | some vExpr =>
-      have hupdTbl' := hupdTbl
-      simp only [halloc, Bool.and_eq_true] at hupdTbl'
-      rcases hupdTbl' with ⟨hne, hupdEq⟩
-      obtain ⟨envPre, envUpd, k, vVal, hbounds, hpre, hvdef, hvne, hkalloc,
-        henvUpd, hpost, hupdFn, htbl⟩ :=
-        step_some_tbl_update m s t br vExpr hrel halloc hne hupdEq htotal
-      have hcasesT := table_cases_of_allocKey m s hkalloc
-      unfold checkSetWitnessStep at hcheck
-      simp only [halloc] at hcheck
-      cases hclass : classifySetUpd sv outer true br.bounds (br.updates sv) with
-      | none => simp [hclass] at hcheck
-      | some kind =>
-        cases kind with
-        | unchanged =>
-          have hupdExpr := classifySetUpd_unchanged hclass
-          have hupdEq' : br.updates sv = .var (.inl sv) :=
-            exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hupdExpr
-          have htval : t sv = s sv := by
-            rw [hupdFn sv, hupdEq']; rfl
-          exact witnessSetSoundOuter_keep m s t k vVal sv (gO := gO) keyPath valPath
-            htval htbl hvne hcasesT htotal hsound
-        | add0 elemExpr =>
-          obtain ⟨houter0, v, hshape, hv⟩ := classifySetUpd_add0 hclass
-          subst v
-          rw [hout] at houter0
-          simp at houter0
-        | rem0 elemExpr =>
-          obtain ⟨houter0, v, hshape, hv⟩ := classifySetUpd_rem0 hclass
-          subst v
-          rw [hout] at houter0
-          simp at houter0
-        | broadcastAdd1 gOuter elemExpr =>
-          obtain ⟨houterS, msk, v, hshape, hmask, hv⟩ :=
-            classifySetUpd_broadcastAdd1 hclass
-          subst v
-          rw [hout] at houterS
-          injection houterS with hgEq
-          subst hgEq
-          simp only [hclass] at hcheck
-          simp only [Bool.and_eq_true] at hcheck
-          rcases hcheck with ⟨hExtractKey, hExtractVal⟩
-          have hmaskEq := maskEqb_sound hmask
-          exact witnessSetSoundOuter_broadcastAdd1 m s t br envPre envUpd vExpr k vVal
-            sv gO msk keyPath valPath elemExpr hupdFn henvUpd hvdef hvne hshape hmaskEq
-            htbl hcasesT htotal hinnerSet hExtractKey hExtractVal hsound
-        | singleAdd1 idx elemExpr =>
-          obtain ⟨gOuter, v1, idxDb, houterS, hshape, hv1, hidxcond, hbound, hidxeq⟩ :=
-            classifySetUpd_singleAdd1 hclass
-          subst v1
-          rw [hout] at houterS
-          injection houterS with hgEq
-          subst hgEq
-          simp only [hclass] at hcheck
-          simp only [Bool.and_eq_true] at hcheck
-          rcases hcheck with ⟨hExtractKey, hExtractVal⟩
-          have hidxcond0 : 1 ≤ idxDb := by simpa using hidxcond
-          have hbound0 : isBoundOfSort br.bounds gO (idxDb - 1) = true := by
-            simpa using hbound
-          have hidxlt : idxDb - 1 < br.bounds.length := isBoundOfSort_lt hbound0
-          obtain ⟨o, ho⟩ := isBoundOfSort_value m s hbounds hidxlt hbound0
-          have hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-              envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩ := by
-            simp only [evalExprRec]
-            rw [henvUpd]
-            have hid : idxDb = (idxDb - 1) + 1 := by omega
-            rw [hid]
-            simp only [push]
-            exact ho
-          have hTotal : ∃ md ∈ m.sp.elemFixedVars, md.var = sv ∧ md.outerSort = some gO ∧
-              m.efTotal s md ∧
-              ∀ (a b : Fin (sizes m.sp.gAlloc))
-                (ha : m.tblEntry s a = m.emptyV) (hb : m.tblEntry s b = m.emptyV),
-                m.efFixedAt s md a b ha hb :=
-            ⟨ef, hefmem, hvar, houtEf, hhold.1, hhold.2⟩
-          exact witnessSetSoundOuter_singleAdd1 m s t br envPre envUpd vExpr k vVal
-            sv gO idxDb o keyPath valPath elemExpr hupdFn henvUpd hvdef hvne hkeyO
-            hshape hTotal htbl hcasesT htotal hExtractKey hExtractVal hsound
-        | singleRem1 idx elemExpr =>
-          obtain ⟨gOuter, v1, idxDb, houterS, hshape, hv1, hidxcond, hbound, hidxeq⟩ :=
-            classifySetUpd_singleRem1 hclass
-          subst v1
-          rw [hout] at houterS
-          injection houterS with hgEq
-          subst hgEq
-          have hidxcond0 : 1 ≤ idxDb := by simpa using hidxcond
-          have hbound0 : isBoundOfSort br.bounds gO (idxDb - 1) = true := by
-            simpa using hbound
-          have hidxlt : idxDb - 1 < br.bounds.length := isBoundOfSort_lt hbound0
-          obtain ⟨o, ho⟩ := isBoundOfSort_value m s hbounds hidxlt hbound0
-          have hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-              envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩ := by
-            simp only [evalExprRec]
-            rw [henvUpd]
-            have hid : idxDb = (idxDb - 1) + 1 := by omega
-            rw [hid]
-            simp only [push]
-            exact ho
-          have hTotal : ∃ md ∈ m.sp.elemFixedVars, md.var = sv ∧ md.outerSort = some gO ∧
-              m.efTotal s md ∧
-              ∀ (a b : Fin (sizes m.sp.gAlloc))
-                (ha : m.tblEntry s a = m.emptyV) (hb : m.tblEntry s b = m.emptyV),
-                m.efFixedAt s md a b ha hb :=
-            ⟨ef, hefmem, hvar, houtEf, hhold.1, hhold.2⟩
-          exact witnessSetSoundOuter_singleRem1 m s t br envUpd k vVal sv gO idxDb o
-            keyPath valPath elemExpr hupdFn hvne hkeyO hshape hTotal htbl hcasesT
-            htotal hsound
-
-
-/-! ### Section 8 proofs: witness map source has-preservation across steps -/
-
-theorem mapSource_stepHas {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V)
-    (mv : V) (outer : Option (Fin d)) (valPath : List Nat) (sent : Nat)
-    (hrel : m.StepBranchRel s t br)
-    (hupdTbl : (match br.allocVal with
-      | none => exprEqb (br.updates m.sp.tblVar) (.var (.inl m.sp.tblVar))
-      | some vExpr => exprNeqAtom m.sp.emptyAtom br.preGuard vExpr &&
-          exprEqb (br.updates m.sp.tblVar)
-            (.except (.var (.inl m.sp.tblVar)) (.localVar 0) (shiftExpr 2 vExpr))) = true)
-    (htotal : m.tblTotal s) (hmap : m.mapDefaultsHold s)
-    (hcheck : (checkMapWitnessStep sizes br mv outer valPath sent).1 = true)
-    (hmd : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = outer ∧
-      md.defaultAtom = sent)
-    (hnonempty : ∀ g : Fin d, outer = some g → 0 < sizes g)
-    (hsound : m.witnessMapSound s mv outer valPath sent)
-    {k0 : Fin (sizes m.sp.gAlloc)}
-    (hhas : m.witnessMapHas s mv outer valPath sent k0) :
-    m.witnessMapHas t mv outer valPath sent k0 := by
-  obtain ⟨md, hmdmem, hvar, houterMd, hdef⟩ := hmd
-  have hmapMdTotal : m.mdTotal s md := (hmap md hmdmem).1
+  have htotEf := (helem ef hefmem).1
   cases halloc : br.allocVal with
   | none =>
-    have hupdTbl' := hupdTbl
-    simp only [halloc] at hupdTbl'
-    obtain ⟨envPre, envUpd, hbounds, hpre, henvUpd, hpost, hupdFn, htblEq⟩ :=
-      step_none_tbl_update m s t br hrel halloc hupdTbl'
-    simp only [halloc, checkMapWitnessStep] at hcheck
-    have htblT : t m.sp.tblVar = s m.sp.tblVar ∨
-        ∃ (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A),
-          t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal ∧
-          vVal ≠ m.emptyV ∧
-          (m.tblEntry s k = vVal ∨
-            (m.tblEntry s k = m.emptyV ∧
-              ∀ k' : Fin (sizes m.sp.gAlloc), m.tblEntry s k' ≠ vVal)) := Or.inl htblEq
-    exact witnessMapHas_unchanged m s t br envUpd hupdFn mv outer valPath sent
-      hcheck htblT htotal hmap md hmdmem hvar houterMd hdef hhas
+    simp only [halloc] at hupdTbl
+    simp only [halloc, checkSetWitnessStep] at hcheck
+    obtain ⟨_, envUpd, _, _, _, _, hupdFn, htblEq⟩ := step_none_tbl_update m s t br hrel halloc hupdTbl
+    have hupdEq : br.updates sv = .var (.inl sv) :=
+      exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hcheck
+    have htval : t sv = s sv := by rw [hupdFn sv, hupdEq]; rfl
+    have htblK : ∀ k', m.tblEntry t k' = m.tblEntry s k' := fun k' => by unfold Model.tblEntry; rw [htblEq]
+    cases outer with
+    | none =>
+      intro w hw k' hk
+      rw [htblK k']; exact hsound w (by rwa [htval] at hw) k' hk
+    | some gO =>
+      intro o w hw k' hk
+      rw [htblK k']; exact hsound o w (by rwa [htval] at hw) k' hk
   | some vExpr =>
-    have hupdTbl' := hupdTbl
-    simp only [halloc, Bool.and_eq_true] at hupdTbl'
-    rcases hupdTbl' with ⟨hne, hupdEq⟩
-    obtain ⟨envPre, envUpd, k, vVal, hbounds, hpre, hvdef, hvne, hkalloc,
-      henvUpd, hpost, hupdFn, htbl⟩ :=
-      step_some_tbl_update m s t br vExpr hrel halloc hne hupdEq htotal
+    simp only [halloc, Bool.and_eq_true] at hupdTbl
+    obtain ⟨envPre, envUpd, k, vVal, hbounds, _, hvdef, hvne, hkalloc,
+      henvUpd, _, hupdFn, htbl⟩ :=
+      step_some_tbl_update m s t br vExpr hrel halloc hupdTbl.1 hupdTbl.2 htotal
     have hcasesT := table_cases_of_allocKey m s hkalloc
-    have htblT : t m.sp.tblVar = s m.sp.tblVar ∨
-        ∃ (k' : Fin (sizes m.sp.gAlloc)) (vVal' : Val sizes A),
-          t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k') vVal' ∧
-          vVal' ≠ m.emptyV ∧
-          (m.tblEntry s k' = vVal' ∨
-            (m.tblEntry s k' = m.emptyV ∧
-              ∀ k'' : Fin (sizes m.sp.gAlloc), m.tblEntry s k'' ≠ vVal')) :=
-      Or.inr ⟨k, vVal, htbl, hvne, hcasesT⟩
-    unfold checkMapWitnessStep at hcheck
-    simp only [halloc] at hcheck
-    cases hclass : classifyMapUpd mv outer true br.bounds (br.updates mv) with
-    | none => simp [hclass] at hcheck
-    | some kind =>
-      cases kind with
-      | unchanged =>
-        have hupdExpr := classifyMapUpd_unchanged hclass
-        have hupdEq' : br.updates mv = .var (.inl mv) :=
-          exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hupdExpr
-        exact witnessMapHas_unchanged m s t br envUpd hupdFn mv outer valPath sent
-          hupdExpr htblT htotal hmap md hmdmem hvar houterMd hdef hhas
-      | single0 valExpr =>
-        obtain ⟨houterEq, _hallocBool, v, hshape, hv⟩ := classifyMapUpd_single0 hclass
-        subst v
-        simp only [hclass] at hcheck
-        simp only [Bool.and_eq_true] at hcheck
-        rcases hcheck with ⟨hExtract, hGuardNeq⟩
-        have hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = none ∧
-            md.defaultAtom = sent ∧ m.mdTotal s md :=
-          ⟨md, hmdmem, hvar, houterMd.trans houterEq, hdef, hmapMdTotal⟩
-        have hhasS : m.witnessMapHas s mv none valPath sent k0 := by
-          simpa [houterEq] using hhas
-        have hsoundS : m.witnessMapSound s mv none valPath sent := by
-          simpa [houterEq] using hsound
-        have hres := witnessMapHas_single0 m s t br envPre envUpd vExpr k vVal mv
-          valPath sent valExpr hupdFn henvUpd hvdef hpre hpost hshape hTotal htbl
-          htotal hExtract hGuardNeq hsoundS hhasS
-        simpa [houterEq] using hres
-      | broadcast1 gO valExpr =>
-        obtain ⟨houterEq, _hallocBool, msk, v, hshape, hmask, hv⟩ :=
-          classifyMapUpd_broadcast1 hclass
-        subst v
-        simp only [hclass] at hcheck
-        simp only [Bool.and_eq_true] at hcheck
-        rcases hcheck with ⟨hExtract, hGuardNeq⟩
-        have houterMd' : md.outerSort = some gO := houterMd.trans houterEq
-        have hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = some gO ∧
-            md.defaultAtom = sent ∧ m.mdTotal s md :=
-          ⟨md, hmdmem, hvar, houterMd', hdef, hmapMdTotal⟩
-        have hsize := hnonempty gO houterEq
-        let o0 : Fin (sizes gO) := ⟨0, hsize⟩
-        have hhasS : m.witnessMapHas s mv (some gO) valPath sent k0 := by
-          simpa [houterEq] using hhas
-        have hres := witnessMapHas_broadcast1 m s t br envPre envUpd vExpr k vVal mv
-          gO msk valPath sent valExpr hupdFn henvUpd hvdef hpre hpost hshape hmask hTotal
-          htbl htotal hExtract hGuardNeq o0 hhasS
-        simpa [houterEq] using hres
-      | single1 idx valExpr =>
-        obtain ⟨_hallocBool, gOuter, v1, idxDb, houtEq, hshape, hv1,
-          hidxpos, hbound, hidxeq⟩ := classifyMapUpd_single1 hclass
-        subst v1
-        simp only [hclass] at hcheck
-        simp only [Bool.and_eq_true] at hcheck
-        rcases hcheck with ⟨hExtract, hGuardNeq⟩
-        have hidxlt : idxDb - 1 < br.bounds.length := isBoundOfSort_lt hbound
-        obtain ⟨o, ho⟩ := isBoundOfSort_value m s hbounds hidxlt hbound
-        have hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            envUpd (.localVar idxDb) = Val.key ⟨gOuter, o⟩ := by
-          simp only [evalExprRec]
-          rw [henvUpd]
-          have hid : idxDb = (idxDb - 1) + 1 := by omega
-          rw [hid]
-          simp only [push]
-          exact ho
-        have houterMd' : md.outerSort = some gOuter := houterMd.trans houtEq
-        have hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = some gOuter ∧
-            md.defaultAtom = sent ∧ m.mdTotal s md :=
-          ⟨md, hmdmem, hvar, houterMd', hdef, hmapMdTotal⟩
-        have hhasS : m.witnessMapHas s mv (some gOuter) valPath sent k0 := by
-          simpa [houtEq] using hhas
-        have hres := witnessMapHas_single1 m s t br envPre envUpd vExpr k vVal mv
-          gOuter idxDb o valPath sent valExpr hupdFn henvUpd hvdef hkeyO hpre hpost
-          hshape hTotal htbl htotal hExtract hGuardNeq hhasS
-        simpa [houtEq] using hres
-
-
-/-! ### Section 8 proofs: set witness has-preservation (unchanged sets) -/
-
-theorem witnessSetHasFlat_unchanged_keep {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) (keyPath valPath : List Nat)
-    (htval : t sv = s sv)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s)
-    {k0 : Fin (sizes m.sp.gAlloc)} (hkeyNe : m.keyV k0 ≠ m.keyV k)
-    (hhas : m.witnessSetHas s sv none keyPath valPath k0) :
-    m.witnessSetHas t sv none keyPath valPath k0 := by
-  have hnewTblOther : m.tblEntry t k0 = m.tblEntry s k0 := by
-    unfold Model.tblEntry
-    rw [htbl]
-    simp only [Model.keyV]
-    exact Val.apply_update_ne htotalTbl.1 (by simpa [Model.keyV] using hkeyNe) vVal
-  unfold Model.witnessSetHas at hhas ⊢
-  dsimp only at hhas ⊢
-  rcases hhas with ⟨w, hw, hkey, hval⟩
-  refine ⟨w, ?_, hkey, ?_⟩
-  · rw [htval]
-    exact hw
-  · rw [hnewTblOther, hval]
-
-theorem witnessSetHasOuter_unchanged_keep {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) {gO : Fin d} (keyPath valPath : List Nat)
-    (htval : t sv = s sv)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s)
-    {k0 : Fin (sizes m.sp.gAlloc)} (hkeyNe : m.keyV k0 ≠ m.keyV k)
-    (hhas : m.witnessSetHas s sv (some gO) keyPath valPath k0) :
-    m.witnessSetHas t sv (some gO) keyPath valPath k0 := by
-  have hnewTblOther : m.tblEntry t k0 = m.tblEntry s k0 := by
-    unfold Model.tblEntry
-    rw [htbl]
-    simp only [Model.keyV]
-    exact Val.apply_update_ne htotalTbl.1 (by simpa [Model.keyV] using hkeyNe) vVal
-  unfold Model.witnessSetHas at hhas ⊢
-  dsimp only at hhas ⊢
-  rcases hhas with ⟨o, w, hw, hkey, hval⟩
-  refine ⟨o, w, ?_, hkey, ?_⟩
-  · rw [htval]
-    exact hw
-  · rw [hnewTblOther, hval]
-
-
-
-/-! ### Section 8 proofs: set witness source has-preservation across steps -/
-
-theorem witnessSetHasFlat_tableUnchanged {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (sv : V) (keyPath valPath : List Nat)
-    (htval : t sv = s sv) (htbl : t m.sp.tblVar = s m.sp.tblVar)
-    {k0 : Fin (sizes m.sp.gAlloc)}
-    (hhas : m.witnessSetHas s sv none keyPath valPath k0) :
-    m.witnessSetHas t sv none keyPath valPath k0 := by
-  unfold Model.witnessSetHas at hhas ⊢
-  dsimp only at hhas ⊢
-  rcases hhas with ⟨w, hw, hkey, hval⟩
-  refine ⟨w, ?_, hkey, ?_⟩
-  · rw [htval]; exact hw
-  · have htE : m.tblEntry t k0 = m.tblEntry s k0 := by
-      unfold Model.tblEntry; rw [htbl]
-    rw [htE, hval]
-
-theorem witnessSetHasOuter_tableUnchanged {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (sv : V) {gO : Fin d} (keyPath valPath : List Nat)
-    (htval : t sv = s sv) (htbl : t m.sp.tblVar = s m.sp.tblVar)
-    {k0 : Fin (sizes m.sp.gAlloc)}
-    (hhas : m.witnessSetHas s sv (some gO) keyPath valPath k0) :
-    m.witnessSetHas t sv (some gO) keyPath valPath k0 := by
-  unfold Model.witnessSetHas at hhas ⊢
-  dsimp only at hhas ⊢
-  rcases hhas with ⟨o, w, hw, hkey, hval⟩
-  refine ⟨o, w, ?_, hkey, ?_⟩
-  · rw [htval]; exact hw
-  · have htE : m.tblEntry t k0 = m.tblEntry s k0 := by
-      unfold Model.tblEntry; rw [htbl]
-    rw [htE, hval]
-
-theorem witnessSetSource_stepHas_none {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V)
-    (sv : V) (outer : Option (Fin d)) (keyPath valPath : List Nat)
-    (hasMapWitnessForH : Bool)
-    (hrel : m.StepBranchRel s t br)
-    (halloc : br.allocVal = none)
-    (hupdTbl : exprEqb (br.updates m.sp.tblVar) (.var (.inl m.sp.tblVar)) = true)
-    (hcheck : (checkSetWitnessStep sizes br sv outer keyPath valPath hasMapWitnessForH).1 = true)
-    {k0 : Fin (sizes m.sp.gAlloc)}
-    (hhas : m.witnessSetHas s sv outer keyPath valPath k0) :
-    m.witnessSetHas t sv outer keyPath valPath k0 := by
-  obtain ⟨envPre, envUpd, hbounds, hpre, henvUpd, hpost, hupdFn, htblEq⟩ :=
-    step_none_tbl_update m s t br hrel halloc hupdTbl
-  simp only [halloc, checkSetWitnessStep] at hcheck
-  have hupdEq' : br.updates sv = .var (.inl sv) :=
-    exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hcheck
-  have htval : t sv = s sv := by
-    rw [hupdFn sv, hupdEq']; rfl
-  cases outer with
-  | none =>
-    exact witnessSetHasFlat_tableUnchanged m s t sv keyPath valPath htval htblEq hhas
-  | some gO =>
-    exact witnessSetHasOuter_tableUnchanged m s t sv (gO := gO) keyPath valPath
-      htval htblEq hhas
-
-theorem witnessSetSource_stepHas_some {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V)
-    (sv : V) (outer : Option (Fin d)) (keyPath valPath : List Nat)
-    (hasMapWitnessForH : Bool)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (halloc : br.allocVal = some vExpr)
-    (envPre envUpd : Env sizes A)
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (hbounds : m.EvalBounds s br.bounds emptyEnv envPre)
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hpost : evalForm m.sem.ops (m.liftS s) (m.liftS s) envUpd br.postGuard)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s) (helem : m.elemFixedHold s)
-    (hcheck : (checkSetWitnessStep sizes br sv outer keyPath valPath hasMapWitnessForH).1 = true)
-    (hef : ∃ ef ∈ m.sp.elemFixedVars, ef.var = sv ∧ ef.outerSort = outer)
-    (hnonempty : ∀ g : Fin d, outer = some g → 0 < sizes g)
-    {k0 : Fin (sizes m.sp.gAlloc)}
-    (hkeyNe : m.keyV k0 ≠ m.keyV k)
-    (hhas : m.witnessSetHas s sv outer keyPath valPath k0) :
-    m.witnessSetHas t sv outer keyPath valPath k0 := by
-  obtain ⟨ef, hefmem, hvar, houterEf⟩ := hef
-  have hhold := helem ef hefmem
-  cases hout : outer with
-  | none =>
-    simp only [hout] at houterEf
-    have houtEf : ef.outerSort = none := houterEf
-    have hsetOld : Val.isSet (s sv) := by
-      have ht := hhold.1
-      unfold Model.efTotal at ht
-      rw [houtEf] at ht
-      simpa [hvar] using ht
-    have hhasN : m.witnessSetHas s sv none keyPath valPath k0 := by
-      simpa [hout] using hhas
-    unfold checkSetWitnessStep at hcheck
-    simp only [halloc] at hcheck
+    have ⟨hnewTblK, _⟩ := tblEntry_update_spec m s t k vVal htbl htotal
+    unfold checkSetWitnessStep at hcheck; simp only [halloc] at hcheck
     cases hclass : classifySetUpd sv outer true br.bounds (br.updates sv) with
     | none => simp [hclass] at hcheck
     | some kind =>
       cases kind with
       | unchanged =>
-        have hupdExpr := classifySetUpd_unchanged hclass
-        have hupdEq' : br.updates sv = .var (.inl sv) :=
-          exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hupdExpr
-        have htval : t sv = s sv := by
-          rw [hupdFn sv, hupdEq']; rfl
-        exact witnessSetHasFlat_unchanged_keep m s t k vVal sv keyPath valPath htval
-          htbl htotalTbl hkeyNe hhasN
+        have hupdEq : br.updates sv = .var (.inl sv) :=
+          exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) (classifySetUpd_unchanged hclass)
+        have htval : t sv = s sv := by rw [hupdFn sv, hupdEq]; rfl
+        cases outer with
+        | none =>
+          intro w hw k' hk
+          rcases hsound w (by rwa [htval] at hw) k' hk with ⟨hnzS, heqS⟩
+          exact tbl_preserve_of_update m s t k vVal htbl hvne hcasesT htotal valPath hnzS heqS
+        | some gO =>
+          intro o w hw k' hk
+          rcases hsound o w (by rwa [htval] at hw) k' hk with ⟨hnzS, heqS⟩
+          exact tbl_preserve_of_update m s t k vVal htbl hvne hcasesT htotal valPath hnzS heqS
       | add0 elemExpr =>
-        obtain ⟨houter0, v, hshape, hv⟩ := classifySetUpd_add0 hclass
-        subst v
-        simp only [hclass] at hcheck
-        simp only [Bool.and_eq_true] at hcheck
-        rcases hcheck with ⟨hExtractKey, hExtractVal⟩
-        exact witnessSetHas_add0 m s t br envPre envUpd vExpr k vVal sv
-          keyPath valPath elemExpr hupdFn henvUpd hvdef hshape htbl htotalTbl
-          hsetOld hExtractKey hExtractVal hhasN
+        obtain ⟨houterEq, v, hshape, hv⟩ := classifySetUpd_add0 hclass; subst v; cases houterEq
+        simp only [hclass, Bool.and_eq_true] at hcheck
+        unfold Model.efTotal at htotEf; rw [houterEf, hvar] at htotEf
+        have hspec := setUpd_add0_spec m s t br envUpd sv elemExpr hupdFn hshape htotEf
+        intro w hw k' hk
+        rcases (hspec.2 w).mp hw with hwOld | rfl
+        · rcases hsound w hwOld k' hk with ⟨hnzS, heqS⟩
+          exact tbl_preserve_of_update m s t k vVal htbl hvne hcasesT htotal valPath hnzS heqS
+        · have hex := setElem_extract_push1 m s envPre envUpd vExpr elemExpr k vVal keyPath valPath
+            henvUpd hvdef hcheck.1 hcheck.2
+          have hkk : k' = k := keyV_inj (hk.symm.trans hex.1)
+          subst k'; rw [hnewTblK, hex.2]; exact ⟨hvne, rfl⟩
       | rem0 elemExpr =>
-        obtain ⟨houter0, v, hshape, hv⟩ := classifySetUpd_rem0 hclass
-        subst v
-        simp only [hclass] at hcheck
-        simp only [Bool.and_eq_true] at hcheck
-        rcases hcheck with ⟨_hMapW, hFP⟩
-        have heq := formProvesEq_applyPath_key m s s envUpd elemExpr keyPath 0 hpost hFP
-        have hlocal : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            envUpd (.localVar 0) = m.keyV k := by
-          simp only [evalExprRec]
-          rw [henvUpd]
-          rfl
-        rw [hlocal] at heq
-        have hElemKey : applyPathVal m.sem.ops
-            (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-              envUpd elemExpr) keyPath = m.keyV k := by
-          simpa [evalExpr] using heq
-        exact witnessSetHas_rem0_keep m s t br envUpd k vVal sv keyPath valPath
-          elemExpr hupdFn hshape htbl htotalTbl hkeyNe hElemKey hhasN
-      | broadcastAdd1 gOuter elemExpr =>
-        obtain ⟨houterS, msk, v, hshape, hmask, hv⟩ :=
-          classifySetUpd_broadcastAdd1 hclass
-        subst v
-        rw [hout] at houterS
-        simp at houterS
+        obtain ⟨houterEq, v, hshape, hv⟩ := classifySetUpd_rem0 hclass; subst v; cases houterEq
+        unfold Model.efTotal at htotEf; rw [houterEf, hvar] at htotEf
+        have hspec := setUpd_rem0_spec m s t br envUpd sv elemExpr hupdFn hshape htotEf
+        intro w hw k' hk
+        rcases hsound w ((hspec.2 w).mp hw).1 k' hk with ⟨hnzS, heqS⟩
+        exact tbl_preserve_of_update m s t k vVal htbl hvne hcasesT htotal valPath hnzS heqS
+      | broadcastAdd1 gO elemExpr =>
+        obtain ⟨houterEq, msk, v, hshape, hmask, hv⟩ := classifySetUpd_broadcastAdd1 hclass
+        subst v; cases houterEq
+        simp only [hclass, Bool.and_eq_true] at hcheck
+        unfold Model.efTotal at htotEf; rw [houterEf, hvar] at htotEf
+        have hspec := setUpd_broadcastAdd1_spec m s t br envUpd sv gO msk elemExpr hupdFn hshape hmask htotEf.2.2
+        intro o w hw k' hk
+        rcases (hspec.2 o w).mp hw with hwOld | rfl
+        · rcases hsound o w hwOld k' hk with ⟨hnzS, heqS⟩
+          exact tbl_preserve_of_update m s t k vVal htbl hvne hcasesT htotal valPath hnzS heqS
+        · have hex := setElem_extract_push2 m s envPre envUpd vExpr elemExpr k vVal (Val.key ⟨gO, o⟩)
+            keyPath valPath henvUpd hvdef hcheck.1 hcheck.2
+          have hkk : k' = k := keyV_inj (hk.symm.trans hex.1)
+          subst k'; rw [hnewTblK, hex.2]; exact ⟨hvne, rfl⟩
       | singleAdd1 idx elemExpr =>
-        obtain ⟨gOuter, v1, idxDb, houterS, hshape, hv1, hidxcond, hbound, hidxeq⟩ :=
-          classifySetUpd_singleAdd1 hclass
-        subst v1
-        rw [hout] at houterS
-        simp at houterS
+        obtain ⟨gO, v1, idxDb, houtEq, hshape, hv1, hidxcond, hbound, _⟩ := classifySetUpd_singleAdd1 hclass
+        subst v1; cases houtEq
+        simp only [hclass, Bool.and_eq_true] at hcheck
+        simp only [↓reduceIte] at hidxcond hbound
+        obtain ⟨o, hkeyO⟩ := eval_localVar_bound_push m s hbounds henvUpd hidxcond hbound
+        unfold Model.efTotal at htotEf; rw [houterEf, hvar] at htotEf
+        have hspec := setUpd_singleAdd1_spec m s t br envUpd sv gO idxDb o elemExpr
+          hupdFn hkeyO hshape htotEf.1 htotEf.2.1 htotEf.2.2
+        intro o' w hw k' hk
+        rcases (hspec.2 o' w).mp hw with hwOld | ⟨ho, rfl⟩
+        · rcases hsound o' w hwOld k' hk with ⟨hnzS, heqS⟩
+          exact tbl_preserve_of_update m s t k vVal htbl hvne hcasesT htotal valPath hnzS heqS
+        · subst o'
+          have hex := setElem_extract_push2 m s envPre envUpd vExpr elemExpr k vVal
+            (Val.apply (s sv) (Val.key ⟨gO, o⟩)) keyPath valPath henvUpd hvdef hcheck.1 hcheck.2
+          have hkk : k' = k := keyV_inj (hk.symm.trans hex.1)
+          subst k'; rw [hnewTblK, hex.2]; exact ⟨hvne, rfl⟩
       | singleRem1 idx elemExpr =>
-        obtain ⟨gOuter, v1, idxDb, houterS, hshape, hv1, hidxcond, hbound, hidxeq⟩ :=
-          classifySetUpd_singleRem1 hclass
-        subst v1
-        rw [hout] at houterS
-        simp at houterS
-  | some gO =>
-    simp only [hout] at houterEf
-    have houtEf : ef.outerSort = some gO := houterEf
-    have htotEf := hhold.1
-    unfold Model.efTotal at htotEf
-    rw [houtEf] at htotEf
-    have hinnerSet : ∀ o : Fin (sizes gO),
-        Val.isSet (Val.apply (s sv) (Val.key ⟨gO, o⟩)) := by
-      intro o
-      simpa [hvar] using htotEf.2.2 o
-    have hhasO : m.witnessSetHas s sv (some gO) keyPath valPath k0 := by
-      simpa [hout] using hhas
-    unfold checkSetWitnessStep at hcheck
-    simp only [halloc] at hcheck
-    cases hclass : classifySetUpd sv outer true br.bounds (br.updates sv) with
-    | none => simp [hclass] at hcheck
-    | some kind =>
-      cases kind with
-      | unchanged =>
-        have hupdExpr := classifySetUpd_unchanged hclass
-        have hupdEq' : br.updates sv = .var (.inl sv) :=
-          exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hupdExpr
-        have htval : t sv = s sv := by
-          rw [hupdFn sv, hupdEq']; rfl
-        exact witnessSetHasOuter_unchanged_keep m s t k vVal sv (gO := gO)
-          keyPath valPath htval htbl htotalTbl hkeyNe hhasO
-      | add0 elemExpr =>
-        obtain ⟨houter0, v, hshape, hv⟩ := classifySetUpd_add0 hclass
-        subst v
-        rw [hout] at houter0
-        simp at houter0
-      | rem0 elemExpr =>
-        obtain ⟨houter0, v, hshape, hv⟩ := classifySetUpd_rem0 hclass
-        subst v
-        rw [hout] at houter0
-        simp at houter0
-      | broadcastAdd1 gOuter elemExpr =>
-        obtain ⟨houterS, msk, v, hshape, hmask, hv⟩ :=
-          classifySetUpd_broadcastAdd1 hclass
-        subst v
-        rw [hout] at houterS
-        injection houterS with hgEq
-        subst hgEq
-        simp only [hclass] at hcheck
-        simp only [Bool.and_eq_true] at hcheck
-        rcases hcheck with ⟨hExtractKey, hExtractVal⟩
-        have hmaskEq := maskEqb_sound hmask
-        have hsize := hnonempty gO hout
-        let o0 : Fin (sizes gO) := ⟨0, hsize⟩
-        exact witnessSetHasOuter_broadcastAdd1 m s t br envPre envUpd vExpr k
-          vVal sv gO msk o0 keyPath valPath elemExpr hupdFn henvUpd hvdef hshape
-          hmaskEq htbl htotalTbl hinnerSet hExtractKey hExtractVal hhasO
-      | singleAdd1 idx elemExpr =>
-        obtain ⟨gOuter, v1, idxDb, houterS, hshape, hv1, hidxcond, hbound, hidxeq⟩ :=
-          classifySetUpd_singleAdd1 hclass
-        subst v1
-        rw [hout] at houterS
-        injection houterS with hgEq
-        subst hgEq
-        simp only [hclass] at hcheck
-        simp only [Bool.and_eq_true] at hcheck
-        rcases hcheck with ⟨hExtractKey, hExtractVal⟩
-        have hidxcond0 : 1 ≤ idxDb := by simpa using hidxcond
-        have hbound0 : isBoundOfSort br.bounds gO (idxDb - 1) = true := by
-          simpa using hbound
-        have hidxlt : idxDb - 1 < br.bounds.length := isBoundOfSort_lt hbound0
-        obtain ⟨o, ho⟩ := isBoundOfSort_value m s hbounds hidxlt hbound0
-        have hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩ := by
-          simp only [evalExprRec]
-          rw [henvUpd]
-          have hid : idxDb = (idxDb - 1) + 1 := by omega
-          rw [hid]
-          simp only [push]
-          exact ho
-        have hTotal : ∃ md ∈ m.sp.elemFixedVars, md.var = sv ∧ md.outerSort = some gO ∧
-            m.efTotal s md := ⟨ef, hefmem, hvar, houtEf, hhold.1⟩
-        exact witnessSetHasOuter_singleAdd1 m s t br envPre envUpd vExpr k vVal
-          sv gO idxDb o keyPath valPath elemExpr hupdFn henvUpd hvdef hkeyO
-          hshape hTotal htbl htotalTbl hExtractKey hExtractVal hhasO
-      | singleRem1 idx elemExpr =>
-        obtain ⟨gOuter, v1, idxDb, houterS, hshape, hv1, hidxcond, hbound, hidxeq⟩ :=
-          classifySetUpd_singleRem1 hclass
-        subst v1
-        rw [hout] at houterS
-        injection houterS with hgEq
-        subst hgEq
-        simp only [hclass] at hcheck
-        simp only [Bool.and_eq_true] at hcheck
-        rcases hcheck with ⟨_hMapW, hFP⟩
-        have hidxcond0 : 1 ≤ idxDb := by simpa using hidxcond
-        have hbound0 : isBoundOfSort br.bounds gO (idxDb - 1) = true := by
-          simpa using hbound
-        have hidxlt : idxDb - 1 < br.bounds.length := isBoundOfSort_lt hbound0
-        obtain ⟨o, ho⟩ := isBoundOfSort_value m s hbounds hidxlt hbound0
-        have hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩ := by
-          simp only [evalExprRec]
-          rw [henvUpd]
-          have hid : idxDb = (idxDb - 1) + 1 := by omega
-          rw [hid]
-          simp only [push]
-          exact ho
-        let envPush := push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩))
-        have hformPush : evalForm m.sem.ops (m.liftS s) (m.liftS s)
-            envPush (shiftForm 1 br.postGuard) := by
-          rw [eval_shiftForm_push1]
-          exact hpost
-        have heq := formProvesEq_applyPath_key m s s envPush elemExpr keyPath 1 hformPush hFP
-        have hlocal : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            envPush (.localVar 1) = m.keyV k := by
-          simp only [envPush, push, evalExprRec]
-          rw [henvUpd]
-          rfl
-        rw [hlocal] at heq
-        have hElemKey : applyPathVal m.sem.ops
-            (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-              (push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩))) elemExpr)
-            keyPath = m.keyV k := by
-          simpa [envPush, evalExpr] using heq
-        have hTotal : ∃ md ∈ m.sp.elemFixedVars, md.var = sv ∧ md.outerSort = some gO ∧
-            m.efTotal s md := ⟨ef, hefmem, hvar, houtEf, hhold.1⟩
-        exact witnessSetHasOuter_singleRem1_keep m s t br envUpd k vVal sv gO
-          idxDb o keyPath valPath elemExpr hupdFn hkeyO hshape hTotal htbl
-          htotalTbl hkeyNe hElemKey hhasO
-
-
-/-! ### Section 8 proofs: fresh-key map witness construction (single0) -/
-
-theorem witnessMapHas_flat_of_entry {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s : State V sizes A)
-    (mv : V) (valPath : List Nat) (sent : Nat)
-    (k : Fin (sizes m.sp.gAlloc)) (val : Val sizes A)
-    (hmapEntry : m.mapEntryFlat s mv k = val)
-    (hne : val ≠ Val.atom (m.sem.ops.atomVal sent))
-    (happly : applyPathVal m.sem.ops val valPath = m.tblEntry s k) :
-    m.witnessMapHas s mv none valPath sent k := by
-  unfold Model.witnessMapHas
-  dsimp only
-  rw [hmapEntry]
-  exact ⟨hne, happly⟩
-
-theorem witnessMapHas_outer_of_entry {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s : State V sizes A)
-    (mv : V) (gO : Fin d) (o : Fin (sizes gO)) (valPath : List Nat) (sent : Nat)
-    (k : Fin (sizes m.sp.gAlloc)) (val : Val sizes A)
-    (hmapEntry : m.mapEntryOuter s mv (gO := gO) o k = val)
-    (hne : val ≠ Val.atom (m.sem.ops.atomVal sent))
-    (happly : applyPathVal m.sem.ops val valPath = m.tblEntry s k) :
-    m.witnessMapHas s mv (some gO) valPath sent k := by
-  unfold Model.witnessMapHas
-  dsimp only
-  refine ⟨o, ?_, ?_⟩
-  · rw [hmapEntry]; exact hne
-  · rw [hmapEntry]; exact happly
-
-theorem mapFresh_single0 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (mv : V) (valPath : List Nat) (sent : Nat)
-    (valExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hpre : evalForm m.sem.ops (m.liftS s) (m.liftS s) envPre br.preGuard)
-    (hpost : evalForm m.sem.ops (m.liftS s) (m.liftS s) envUpd br.postGuard)
-    (hupdShape : br.updates mv =
-      .except (.var (.inl mv)) (.localVar 0) valExpr)
-    (hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = none ∧
-      md.defaultAtom = sent ∧ m.mdTotal s md)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s)
-    (hExtract : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      valExpr valPath (shiftExpr 2 vExpr) = true)
-    (hGuardNeq : @exprNeqAtom d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      sent (.conj (shiftForm 2 br.preGuard) (shiftForm 1 br.postGuard)) valExpr = true) :
-    m.witnessMapHas t mv none valPath sent k := by
-  obtain ⟨md, hmdmem, hvar, houterMd, hdef, hmdTotal⟩ := hTotal
-  have htotOld := hmdTotal
-  unfold Model.mdTotal at htotOld
-  rw [houterMd] at htotOld
-  have hsvMapV : Val.isSingleValuedFn (s mv) := by
-    simpa [hvar] using htotOld.1
-  have hdomMapV : Val.domain (s mv) = Val.groupSet (singleMask m.sp.gAlloc) := by
-    simpa [hvar] using htotOld.2
-  have hmemK : Val.mem (m.keyV k) (Val.domain (s mv)) := by
-    rw [hdomMapV]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-      ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩
-  have hmapsK : Val.mapsTo (s mv) (m.keyV k) (Val.apply (s mv) (m.keyV k)) :=
-    Val.mapsTo_of_mem_domain hsvMapV hmemK
-  have hlkK := Val.fnLookup_unique hmapsK (fun w hw => hsvMapV.2 _ _ _ hw hmapsK)
-  let oldVal := Val.apply (s mv) (m.keyV k)
-  let envRHS := push envUpd oldVal
-  let val := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err) envRHS valExpr
-  have hbase : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.var (.inl mv)) = s mv := by rfl
-  have hkey : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.localVar 0) = m.keyV k := by
-    rw [henvUpd]; rfl
-  have houterEval := eval_except_val m.sem.ops (m.liftS s) (m.liftS s) envUpd
-    (.var (.inl mv)) (.localVar 0) valExpr hbase hkey hsvMapV.1 hlkK rfl
-  have htval : t mv = Val.update (s mv) (m.keyV k) val := by
-    rw [hupdFn mv, hupdShape, houterEval]
-    simp only [hsvMapV.1, hlkK, ↓reduceIte]
-    rfl
-  have hmapEntry : m.mapEntryFlat t mv k = val := by
-    unfold Model.mapEntryFlat
-    rw [htval]
-    have hup := Val.apply_update_eq hsvMapV hmemK val
-    simpa [Model.keyV] using hup
-  have hvalNe : val ≠ Val.atom (m.sem.ops.atomVal sent) := by
-    have hform : evalForm m.sem.ops (m.liftS s) (m.liftS s) envRHS
-        (.conj (shiftForm 2 br.preGuard) (shiftForm 1 br.postGuard)) := by
-      change evalForm m.sem.ops (m.liftS s) (m.liftS s) envRHS (shiftForm 2 br.preGuard) ∧
-        evalForm m.sem.ops (m.liftS s) (m.liftS s) envRHS (shiftForm 1 br.postGuard)
-      refine ⟨?_, ?_⟩
-      · have heq : envRHS = push (push envPre (m.keyV k)) oldVal := by
-          simp only [envRHS, henvUpd]
-        rw [heq, eval_shiftForm_push2]
-        exact hpre
-      · rw [eval_shiftForm_push1]
-        exact hpost
-    have := exprNeqAtom_sound_ext m.sem (m.liftS s) (m.liftS s) envRHS sent
-      (.conj (shiftForm 2 br.preGuard) (shiftForm 1 br.postGuard)) hform hGuardNeq
-    simpa [val, evalExpr] using this
-  have happly : applyPathVal m.sem.ops val valPath = m.tblEntry t k := by
-    have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envRHS
-      valPath valExpr (shiftExpr 2 vExpr) hExtract
-    have hshift : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envRHS
-        (shiftExpr 2 vExpr) = vVal := by
-      rw [hvdef]
-      have h := eval_shiftExpr_push2 m.sem.ops (m.liftS s) (m.liftS s) envPre
-        (m.keyV k) oldVal vExpr
-      have heR : envRHS = push (push envPre (m.keyV k)) oldVal := by
-        simp only [envRHS, henvUpd]
-      rw [heR]; exact h
-    rw [hshift] at he
-    have hnewTbl : m.tblEntry t k = vVal := by
-      unfold Model.tblEntry
-      rw [htbl]
-      have hmemKtbl : Val.mem (m.keyV k) (Val.domain (s m.sp.tblVar)) := by
-        rw [htotalTbl.2]
-        exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-          ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩
-      have hup := Val.apply_update_eq htotalTbl.1 hmemKtbl vVal
-      simpa [Model.keyV] using hup
-    rw [hnewTbl]
-    simpa [val, evalExpr] using he
-  exact witnessMapHas_flat_of_entry m t mv valPath sent k val hmapEntry hvalNe happly
-
-
-
-/-! ### Section 8 proofs: fresh-key map witness construction (broadcast1) -/
-
-theorem mapFresh_broadcast1 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (mv : V) (gO : Fin d) (msk : GroupMask d) (o0 : Fin (sizes gO))
-    (valPath : List Nat) (sent : Nat)
-    (valExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hpre : evalForm m.sem.ops (m.liftS s) (m.liftS s) envPre br.preGuard)
-    (hpost : evalForm m.sem.ops (m.liftS s) (m.liftS s) envUpd br.postGuard)
-    (hupdShape : br.updates mv =
-      .fnConstruct (.groupSet msk)
-        (.except (.fnApp (.var (.inl mv)) (.localVar 0)) (.localVar 1) valExpr))
-    (hmask : maskEqb msk (singleMask gO) = true)
-    (hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = some gO ∧
-      md.defaultAtom = sent ∧ m.mdTotal s md)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s)
-    (hExtract : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      valExpr valPath (shiftExpr 3 vExpr) = true)
-    (hGuardNeq : @exprNeqAtom d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      sent (.conj (shiftForm 3 br.preGuard) (shiftForm 2 br.postGuard)) valExpr = true) :
-    m.witnessMapHas t mv (some gO) valPath sent k := by
-  obtain ⟨md, hmdmem, hvar, houterMd, hdef, hmdTotal⟩ := hTotal
-  have hmaskEq := maskEqb_sound hmask
-  have htotOld := hmdTotal
-  unfold Model.mdTotal at htotOld
-  rw [houterMd] at htotOld
-  have hinnerV : ∀ o : Fin (sizes gO),
-      Val.isSingleValuedFn (Val.apply (s mv) (Val.key ⟨gO, o⟩)) ∧
-      Val.domain (Val.apply (s mv) (Val.key ⟨gO, o⟩)) =
-        Val.groupSet (singleMask m.sp.gAlloc) := by
-    intro o
-    simpa [hvar] using htotOld.2.2 o
-  have hmemK : ∀ o : Fin (sizes gO),
-      Val.mem (m.keyV k) (Val.domain (Val.apply (s mv) (Val.key ⟨gO, o⟩))) := by
-    intro o
-    rw [(hinnerV o).2]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-      ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩
-  have hbody : ∀ o : Fin (sizes gO),
-      evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.key ⟨gO, o⟩))
-        (.except (.fnApp (.var (.inl mv)) (.localVar 0)) (.localVar 1) valExpr) =
-        Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-          (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push (push envUpd (Val.key ⟨gO, o⟩))
-              (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr) := by
-    intro o
-    have hbase : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.key ⟨gO, o⟩))
-        (.fnApp (.var (.inl mv)) (.localVar 0)) =
-        Val.apply (s mv) (Val.key ⟨gO, o⟩) := rfl
-    have hkey : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.key ⟨gO, o⟩)) (.localVar 1) = m.keyV k := by
-      simp only [evalExprRec, push]
-      rw [henvUpd]; rfl
-    have hsvInner := (hinnerV o).1
-    have hmapsK : Val.mapsTo (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-        (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) :=
-      Val.mapsTo_of_mem_domain hsvInner (hmemK o)
-    have hlkK := Val.fnLookup_unique hmapsK (fun w hw => hsvInner.2 _ _ _ hw hmapsK)
-    have hex := eval_except_val m.sem.ops (m.liftS s) (m.liftS s)
-      (push envUpd (Val.key ⟨gO, o⟩))
-      (.fnApp (.var (.inl mv)) (.localVar 0)) (.localVar 1) valExpr
-      hbase hkey hsvInner.1 hlkK rfl
-    simp only [hsvInner.1, hlkK, ↓reduceIte] at hex
-    simpa [evalExpr] using hex
-  have htval : t mv = Val.fnConstruct (Val.groupSet (singleMask gO))
-      (fun w => evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd w)
-        (.except (.fnApp (.var (.inl mv)) (.localVar 0)) (.localVar 1) valExpr)) := by
-    rw [hupdFn mv, hupdShape, hmaskEq, evalExpr_fnConstruct_step, evalExpr_groupSet']
-  have happlyOuter : ∀ o : Fin (sizes gO),
-      Val.apply (t mv) (Val.key ⟨gO, o⟩) =
-        Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-          (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push (push envUpd (Val.key ⟨gO, o⟩))
-              (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr) := by
-    intro o
-    rw [htval, val_fnConstruct_groupSet_apply_gen gO _ o]
-    exact hbody o
-  have hmemKtbl : ∀ k' : Fin (sizes m.sp.gAlloc),
-      Val.mem (m.keyV k') (Val.domain (s m.sp.tblVar)) := by
-    intro k'
-    rw [htotalTbl.2]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k')).mpr
-      ⟨⟨m.sp.gAlloc, k'⟩, by simp [singleMask], rfl⟩
-  have hnewTbl : m.tblEntry t k = vVal := by
-    unfold Model.tblEntry
-    rw [htbl]
-    simpa [Model.keyV] using Val.apply_update_eq htotalTbl.1 (hmemKtbl k) vVal
-  let envDeep := push (push envUpd (Val.key ⟨gO, o0⟩))
-    (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k))
-  let val := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-    envDeep valExpr
-  have hmapEntry : m.mapEntryOuter t mv (gO := gO) o0 k = val := by
-    unfold Model.mapEntryOuter
-    rw [happlyOuter o0]
-    have hsv := (hinnerV o0).1
-    have hup := Val.apply_update_eq hsv (hmemK o0)
-      (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push (push envUpd (Val.key ⟨gO, o0⟩))
-          (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k))) valExpr)
-    simpa [Model.keyV, envDeep, val] using hup
-  have hne : val ≠ Val.atom (m.sem.ops.atomVal sent) := by
-    have hform : evalForm m.sem.ops (m.liftS s) (m.liftS s) envDeep
-        (.conj (shiftForm 3 br.preGuard) (shiftForm 2 br.postGuard)) := by
-      change evalForm m.sem.ops (m.liftS s) (m.liftS s) envDeep (shiftForm 3 br.preGuard) ∧
-        evalForm m.sem.ops (m.liftS s) (m.liftS s) envDeep (shiftForm 2 br.postGuard)
-      refine ⟨?_, ?_⟩
-      · simp only [envDeep, henvUpd]
-        rw [eval_shiftForm_push3]
-        exact hpre
-      · rw [eval_shiftForm_push2]
-        exact hpost
-    have := exprNeqAtom_sound_ext m.sem (m.liftS s) (m.liftS s) envDeep
-      sent (.conj (shiftForm 3 br.preGuard) (shiftForm 2 br.postGuard)) hform hGuardNeq
-    simpa [val, evalExpr] using this
-  have happly : applyPathVal m.sem.ops val valPath = m.tblEntry t k := by
-    have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envDeep
-      valPath valExpr (shiftExpr 3 vExpr) hExtract
-    have hshift : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envDeep
-        (shiftExpr 3 vExpr) = vVal := by
-      rw [hvdef]
-      have h := eval_shiftExpr_push3 m.sem.ops (m.liftS s) (m.liftS s) envPre
-        (m.keyV k) (Val.key ⟨gO, o0⟩)
-        (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k)) vExpr
-      have heq : envDeep = push (push (push envPre (m.keyV k)) (Val.key ⟨gO, o0⟩))
-          (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o0⟩)) (m.keyV k)) := by
-        simp only [envDeep, henvUpd]
-      rw [heq]; exact h
-    rw [hshift] at he
-    rw [hnewTbl]
-    simpa [val, evalExpr] using he
-  exact witnessMapHas_outer_of_entry m t mv gO o0 valPath sent k val hmapEntry hne happly
-
-
-
-/-! ### Section 8 proofs: fresh-key map witness construction (single1) -/
-
-theorem mapFresh_single1 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (mv : V) (gO : Fin d) (idxDb : Nat) (o : Fin (sizes gO))
-    (valPath : List Nat) (sent : Nat)
-    (valExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩)
-    (hpre : evalForm m.sem.ops (m.liftS s) (m.liftS s) envPre br.preGuard)
-    (hpost : evalForm m.sem.ops (m.liftS s) (m.liftS s) envUpd br.postGuard)
-    (hupdShape : br.updates mv =
-      .except (.var (.inl mv)) (.localVar idxDb)
-        (.except (.localVar 0) (.localVar 1) valExpr))
-    (hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = some gO ∧
-      md.defaultAtom = sent ∧ m.mdTotal s md)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s)
-    (hExtract : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      valExpr valPath (shiftExpr 3 vExpr) = true)
-    (hGuardNeq : @exprNeqAtom d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      sent (.conj (shiftForm 3 br.preGuard) (shiftForm 2 br.postGuard)) valExpr = true) :
-    m.witnessMapHas t mv (some gO) valPath sent k := by
-  obtain ⟨md, hmdmem, hvar, houterMd, hdef, hmdTotal⟩ := hTotal
-  have htotOld := hmdTotal
-  unfold Model.mdTotal at htotOld
-  rw [houterMd] at htotOld
-  have hsvOuterV : Val.isSingleValuedFn (s mv) := by
-    simpa [hvar] using htotOld.1
-  have hdomOuter : Val.domain (s mv) = Val.groupSet (singleMask gO) := by
-    simpa [hvar] using htotOld.2.1
-  have hinnerO : Val.isSingleValuedFn (Val.apply (s mv) (Val.key ⟨gO, o⟩)) := by
-    simpa [hvar] using htotOld.2.2 o |>.1
-  have hdomInnerO : Val.domain (Val.apply (s mv) (Val.key ⟨gO, o⟩)) =
-      Val.groupSet (singleMask m.sp.gAlloc) := by
-    simpa [hvar] using htotOld.2.2 o |>.2
-  have hmemOuterO : Val.mem (Val.key ⟨gO, o⟩) (Val.domain (s mv)) := by
-    rw [hdomOuter]
-    exact (Val.mem_groupSet_iff (singleMask gO) (Val.key ⟨gO, o⟩)).mpr
-      ⟨⟨gO, o⟩, by simp [singleMask], rfl⟩
-  have hmapsO : Val.mapsTo (s mv) (Val.key ⟨gO, o⟩)
-      (Val.apply (s mv) (Val.key ⟨gO, o⟩)) :=
-    Val.mapsTo_of_mem_domain hsvOuterV hmemOuterO
-  have hlkO := Val.fnLookup_unique hmapsO (fun w hw => hsvOuterV.2 _ _ _ hw hmapsO)
-  have hmemK0 : Val.mem (m.keyV k) (Val.domain (Val.apply (s mv) (Val.key ⟨gO, o⟩))) := by
-    rw [hdomInnerO]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-      ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩
-  have hmapsK0 : Val.mapsTo (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-      (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) :=
-    Val.mapsTo_of_mem_domain hinnerO hmemK0
-  have hlkK := Val.fnLookup_unique hmapsK0 (fun w hw => hinnerO.2 _ _ _ hw hmapsK0)
-  have hinnerEval : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-      (.except (.localVar 0) (.localVar 1) valExpr) =
-      Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-        (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr) := by
-    have hbase : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩))) (.localVar 0) =
-        Val.apply (s mv) (Val.key ⟨gO, o⟩) := rfl
-    have hkey : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩))) (.localVar 1) = m.keyV k := by
-      simp only [evalExprRec, push]
-      rw [henvUpd]; rfl
-    have hex := eval_except_val m.sem.ops (m.liftS s) (m.liftS s)
-      (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-      (.localVar 0) (.localVar 1) valExpr hbase hkey hinnerO.1 hlkK rfl
-    simp only [hinnerO.1, hlkK, ↓reduceIte] at hex
-    simpa [evalExpr] using hex
-  let innerNew := Val.update (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)
-    (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-        (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr)
-  have houterEval := eval_except_val m.sem.ops (m.liftS s) (m.liftS s) envUpd
-    (.var (.inl mv)) (.localVar idxDb)
-    (.except (.localVar 0) (.localVar 1) valExpr)
-    (bv := s mv) (kv := Val.key (A := A) ⟨gO, o⟩)
-    (old := Val.apply (s mv) (Val.key ⟨gO, o⟩)) (val := innerNew)
-    (by rfl) hkeyO hsvOuterV.1 hlkO (by
-      change evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-        (.except (.localVar 0) (.localVar 1) valExpr) = innerNew
-      exact hinnerEval)
-  have htval : t mv = Val.update (s mv) (Val.key ⟨gO, o⟩) innerNew := by
-    rw [hupdFn mv, hupdShape, houterEval]
-    simp only [hsvOuterV.1, hlkO, ↓reduceIte]
-  have hmemKtbl : ∀ k' : Fin (sizes m.sp.gAlloc),
-      Val.mem (m.keyV k') (Val.domain (s m.sp.tblVar)) := by
-    intro k'
-    rw [htotalTbl.2]
-    exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k')).mpr
-      ⟨⟨m.sp.gAlloc, k'⟩, by simp [singleMask], rfl⟩
-  have hnewTbl : m.tblEntry t k = vVal := by
-    unfold Model.tblEntry
-    rw [htbl]
-    simpa [Model.keyV] using Val.apply_update_eq htotalTbl.1 (hmemKtbl k) vVal
-  let envDeep := push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-    (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))
-  let val := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-    envDeep valExpr
-  have hmapEntry : m.mapEntryOuter t mv (gO := gO) o k = val := by
-    unfold Model.mapEntryOuter
-    rw [htval]
-    have hout := Val.apply_update_eq hsvOuterV hmemOuterO innerNew
-    have hout' : Val.apply (Val.update (s mv) (Val.key ⟨gO, o⟩) innerNew)
-        (Val.key ⟨gO, o⟩) = innerNew := hout
-    rw [hout']
-    have hup := Val.apply_update_eq hinnerO hmemK0
-      (evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-          (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr)
-    have hup' : Val.apply innerNew (Val.key ⟨m.sp.gAlloc, k⟩) =
-        evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          (push (push envUpd (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-            (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k))) valExpr := by
-      unfold innerNew
-      simpa [Model.keyV] using hup
-    rw [hup']
-  have hne : val ≠ Val.atom (m.sem.ops.atomVal sent) := by
-    have hform : evalForm m.sem.ops (m.liftS s) (m.liftS s) envDeep
-        (.conj (shiftForm 3 br.preGuard) (shiftForm 2 br.postGuard)) := by
-      change evalForm m.sem.ops (m.liftS s) (m.liftS s) envDeep (shiftForm 3 br.preGuard) ∧
-        evalForm m.sem.ops (m.liftS s) (m.liftS s) envDeep (shiftForm 2 br.postGuard)
-      refine ⟨?_, ?_⟩
-      · simp only [envDeep, henvUpd]
-        rw [eval_shiftForm_push3]
-        exact hpre
-      · rw [eval_shiftForm_push2]
-        exact hpost
-    have := exprNeqAtom_sound_ext m.sem (m.liftS s) (m.liftS s) envDeep
-      sent (.conj (shiftForm 3 br.preGuard) (shiftForm 2 br.postGuard)) hform hGuardNeq
-    simpa [val, evalExpr] using this
-  have happly : applyPathVal m.sem.ops val valPath = m.tblEntry t k := by
-    have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envDeep
-      valPath valExpr (shiftExpr 3 vExpr) hExtract
-    have hshift : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envDeep
-        (shiftExpr 3 vExpr) = vVal := by
-      rw [hvdef]
-      have h := eval_shiftExpr_push3 m.sem.ops (m.liftS s) (m.liftS s) envPre
-        (m.keyV k) (Val.apply (s mv) (Val.key ⟨gO, o⟩))
-        (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) vExpr
-      have heq : envDeep = push (push (push envPre (m.keyV k))
-          (Val.apply (s mv) (Val.key ⟨gO, o⟩)))
-          (Val.apply (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.keyV k)) := by
-        simp only [envDeep, henvUpd]
-      rw [heq]; exact h
-    rw [hshift] at he
-    rw [hnewTbl]
-    simpa [val, evalExpr] using he
-  exact witnessMapHas_outer_of_entry m t mv gO o valPath sent k val hmapEntry hne happly
-
-
-/-! ### Section 8 proofs: fresh-key set witness construction (add0/broadcastAdd1) -/
-
-theorem setFresh_add0 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) (keyPath valPath : List Nat)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hupdShape : br.updates sv =
-      .cup (.var (.inl sv)) (.setEnum [elemExpr]))
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s) (hsetOld : Val.isSet (s sv))
-    (hExtractKey : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr keyPath (.localVar 0) = true)
-    (hExtractVal : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr valPath (shiftExpr 1 vExpr) = true) :
-    m.witnessSetHas t sv none keyPath valPath k := by
-  let elemVal := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-    envUpd elemExpr
-  have htval : t sv = Val.cup (s sv) (Val.set [elemVal]) := by
-    rw [hupdFn sv, hupdShape, evalExpr_cup', evalExpr_setEnum_single']
-    rfl
-  have hkeyExtract : applyPathVal m.sem.ops elemVal keyPath = m.keyV k := by
-    have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envUpd
-      keyPath elemExpr (.localVar 0) hExtractKey
-    have hk : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (.localVar 0) = m.keyV k := by
-      simp only [evalExpr]
-      rw [henvUpd]; rfl
-    rw [hk] at he
-    simpa [elemVal, evalExpr] using he
-  have hvalExtract : applyPathVal m.sem.ops elemVal valPath = vVal := by
-    have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envUpd
-      valPath elemExpr (shiftExpr 1 vExpr) hExtractVal
-    have hs : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd
-        (shiftExpr 1 vExpr) = vVal := by
-      rw [hvdef, henvUpd]
-      exact eval_shiftExpr_push1 m.sem.ops (m.liftS s) (m.liftS s) envPre (m.keyV k) vExpr
-    rw [hs] at he
-    simpa [elemVal, evalExpr] using he
-  have hnewTblK : m.tblEntry t k = vVal := by
-    unfold Model.tblEntry
-    rw [htbl]
-    have hmemKtbl : Val.mem (m.keyV k) (Val.domain (s m.sp.tblVar)) := by
-      rw [htotalTbl.2]
-      exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-        ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩
-    have hup := Val.apply_update_eq htotalTbl.1 hmemKtbl vVal
-    simpa [Model.keyV] using hup
-  unfold Model.witnessSetHas
-  dsimp only
-  refine ⟨elemVal, ?_, hkeyExtract, ?_⟩
-  · rw [htval]
-    exact (Val.mem_cup_iff hsetOld (Val.isSet_set _) elemVal).mpr (Or.inr
-      ((Val.mem_set_iff elemVal [elemVal]).mpr (List.mem_singleton.mpr rfl)))
-  · rw [hvalExtract, hnewTblK]
-
-theorem setFresh_broadcastAdd1 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) (gO : Fin d) (msk : GroupMask d) (o0 : Fin (sizes gO))
-    (keyPath valPath : List Nat)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hupdShape : br.updates sv =
-      .fnConstruct (.groupSet msk)
-        (.cup (.fnApp (.var (.inl sv)) (.localVar 0)) (.setEnum [elemExpr])))
-    (hmaskEq : msk = singleMask gO)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s)
-    (hinnerSet : ∀ o : Fin (sizes gO),
-      Val.isSet (Val.apply (s sv) (Val.key ⟨gO, o⟩)))
-    (hExtractKey : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr keyPath (.localVar 1) = true)
-    (hExtractVal : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr valPath (shiftExpr 2 vExpr) = true) :
-    m.witnessSetHas t sv (some gO) keyPath valPath k := by
-  have htval : t sv = Val.fnConstruct (Val.groupSet (singleMask gO))
-      (fun w => Val.cup (Val.apply (s sv) w)
-        (Val.set [evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          (push envUpd w) elemExpr])) := by
-    rw [hupdFn sv, hupdShape, hmaskEq]
-    apply congrArg (Val.fnConstruct (Val.groupSet (singleMask gO)))
-    funext w
-    simp only [evalExprRec, evalExprListRec]
-    rfl
-  have hinnerEq : ∀ o : Fin (sizes gO),
-      Val.apply (t sv) (Val.key ⟨gO, o⟩) =
-        Val.cup (Val.apply (s sv) (Val.key ⟨gO, o⟩))
-          (Val.set [evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            (push envUpd (Val.key ⟨gO, o⟩)) elemExpr]) := by
-    intro o
-    rw [htval, val_fnConstruct_groupSet_apply_gen gO _ o]
-  have hnewTblK : m.tblEntry t k = vVal := by
-    unfold Model.tblEntry
-    rw [htbl]
-    have hmemKtbl : Val.mem (m.keyV k) (Val.domain (s m.sp.tblVar)) := by
-      rw [htotalTbl.2]
-      exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-        ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩
-    have hup := Val.apply_update_eq htotalTbl.1 hmemKtbl vVal
-    simpa [Model.keyV] using hup
-  let envO := push envUpd (Val.key ⟨gO, o0⟩)
-  let elemVal := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-    envO elemExpr
-  unfold Model.witnessSetHas
-  dsimp only
-  refine ⟨o0, elemVal, ?_, ?_, ?_⟩
-  · rw [hinnerEq o0]
-    exact (Val.mem_cup_iff (hinnerSet o0) (Val.isSet_set _) elemVal).mpr (Or.inr
-      ((Val.mem_set_iff elemVal [elemVal]).mpr (List.mem_singleton.mpr rfl)))
-  · have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envO
-      keyPath elemExpr (.localVar 1) hExtractKey
-    have hk1 : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envO (.localVar 1) = m.keyV k := by
-      simp only [envO, evalExpr, evalExprRec, push]
-      rw [henvUpd]; rfl
-    rw [hk1] at he
-    simpa [elemVal, evalExpr] using he
-  · have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envO
-      valPath elemExpr (shiftExpr 2 vExpr) hExtractVal
-    have hs : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envO
-        (shiftExpr 2 vExpr) = vVal := by
-      rw [hvdef]
-      have h := eval_shiftExpr_push2 m.sem.ops (m.liftS s) (m.liftS s) envPre
-        (m.keyV k) (Val.key ⟨gO, o0⟩) vExpr
-      have heq : envO = push (push envPre (m.keyV k)) (Val.key ⟨gO, o0⟩) := by
-        simp only [envO, henvUpd]
-      rw [heq]; exact h
-    rw [hs] at he
-    rw [hnewTblK]
-    simpa [elemVal, evalExpr] using he
-
-
-/-! ### Section 8 proofs: fresh-key set witness construction (singleAdd1) -/
-
-theorem setFresh_singleAdd1 {d : Nat} {sizes : Fin d → Nat} {V A : Type}
-    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
-    (m : Model d sizes V A consts) (s t : State V sizes A)
-    (br : StepBranch d consts.length V) (envPre envUpd : Env sizes A)
-    (vExpr : Expr d (ExtVar V consts.length))
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
-    (sv : V) (gO : Fin d) (idxDb : Nat) (o : Fin (sizes gO))
-    (keyPath valPath : List Nat)
-    (elemExpr : Expr d (ExtVar V consts.length))
-    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
-    (henvUpd : envUpd = push envPre (m.keyV k))
-    (hvdef : vVal = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPre vExpr)
-    (hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩)
-    (hupdShape : br.updates sv =
-      .except (.var (.inl sv)) (.localVar idxDb)
-        (.cup (.localVar 0) (.setEnum [elemExpr])))
-    (hTotal : ∃ md ∈ m.sp.elemFixedVars, md.var = sv ∧ md.outerSort = some gO ∧
-      m.efTotal s md)
-    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
-    (htotalTbl : m.tblTotal s)
-    (hExtractKey : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr keyPath (.localVar 1) = true)
-    (hExtractVal : @exprExtractsTo d (ExtVar V consts.length)
-      (@Sum.instBEq V (Fin consts.length) inferInstance inferInstance)
-      elemExpr valPath (shiftExpr 2 vExpr) = true) :
-    m.witnessSetHas t sv (some gO) keyPath valPath k := by
-  obtain ⟨md, hmdmem, hvar, houterMd, hmdTotal⟩ := hTotal
-  have htot := hmdTotal
-  unfold Model.efTotal at htot
-  rw [houterMd] at htot
-  have hsvOuter : Val.isSingleValuedFn (s sv) := by simpa [hvar] using htot.1
-  have hdomOuter : Val.domain (s sv) = Val.groupSet (singleMask gO) := by
-    simpa [hvar] using htot.2.1
-  have hinnerSet : ∀ o' : Fin (sizes gO),
-      Val.isSet (Val.apply (s sv) (Val.key ⟨gO, o'⟩)) := by
-    intro o'
-    simpa [hvar] using htot.2.2 o'
-  have hmemOuterO : Val.mem (Val.key ⟨gO, o⟩) (Val.domain (s sv)) := by
-    rw [hdomOuter]
-    exact (Val.mem_groupSet_iff (singleMask gO) (Val.key ⟨gO, o⟩)).mpr
-      ⟨⟨gO, o⟩, by simp [singleMask], rfl⟩
-  have hmapsO : Val.mapsTo (s sv) (Val.key ⟨gO, o⟩)
-      (Val.apply (s sv) (Val.key ⟨gO, o⟩)) :=
-    Val.mapsTo_of_mem_domain hsvOuter hmemOuterO
-  have hlkO := Val.fnLookup_unique hmapsO (fun w hw => hsvOuter.2 _ _ _ hw hmapsO)
-  let envPush := push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩))
-  let elemVal := evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-    envPush elemExpr
-  have hinnerEval : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-      (push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩)))
-      (.cup (.localVar 0) (.setEnum [elemExpr])) =
-      Val.cup (Val.apply (s sv) (Val.key ⟨gO, o⟩)) (Val.set [elemVal]) := by
-    rfl
-  have houterEval := eval_except_val m.sem.ops (m.liftS s) (m.liftS s) envUpd
-    (.var (.inl sv)) (.localVar idxDb)
-    (.cup (.localVar 0) (.setEnum [elemExpr]))
-    (bv := s sv) (kv := Val.key (A := A) ⟨gO, o⟩)
-    (old := Val.apply (s sv) (Val.key ⟨gO, o⟩))
-    (val := Val.cup (Val.apply (s sv) (Val.key ⟨gO, o⟩)) (Val.set [elemVal]))
-    (by rfl) hkeyO hsvOuter.1 hlkO (by
-      change evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-        (push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩)))
-        (.cup (.localVar 0) (.setEnum [elemExpr])) = _
-      exact hinnerEval)
-  have htval : t sv = Val.update (s sv) (Val.key ⟨gO, o⟩)
-      (Val.cup (Val.apply (s sv) (Val.key ⟨gO, o⟩)) (Val.set [elemVal])) := by
-    rw [hupdFn sv, hupdShape, houterEval]
-    simp only [hsvOuter.1, hlkO, ↓reduceIte]
-  have houtNew : Val.apply (t sv) (Val.key ⟨gO, o⟩) =
-      Val.cup (Val.apply (s sv) (Val.key ⟨gO, o⟩)) (Val.set [elemVal]) := by
-    rw [htval]
-    exact Val.apply_update_eq hsvOuter hmemOuterO _
-  have hnewTblK : m.tblEntry t k = vVal := by
-    unfold Model.tblEntry
-    rw [htbl]
-    have hmemKtbl : Val.mem (m.keyV k) (Val.domain (s m.sp.tblVar)) := by
-      rw [htotalTbl.2]
-      exact (Val.mem_groupSet_iff (singleMask m.sp.gAlloc) (m.keyV k)).mpr
-        ⟨⟨m.sp.gAlloc, k⟩, by simp [singleMask], rfl⟩
-    have hup := Val.apply_update_eq htotalTbl.1 hmemKtbl vVal
-    simpa [Model.keyV] using hup
-  unfold Model.witnessSetHas
-  dsimp only
-  refine ⟨o, elemVal, ?_, ?_, ?_⟩
-  · rw [houtNew]
-    exact (Val.mem_cup_iff (hinnerSet o) (Val.isSet_set _) elemVal).mpr (Or.inr
-      ((Val.mem_set_iff elemVal [elemVal]).mpr (List.mem_singleton.mpr rfl)))
-  · have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envPush
-      keyPath elemExpr (.localVar 1) hExtractKey
-    have hk1 : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPush (.localVar 1) = m.keyV k := by
-      simp only [envPush, push, evalExpr, evalExprRec]
-      rw [henvUpd]; rfl
-    rw [hk1] at he
-    simpa [elemVal, evalExpr] using he
-  · have he := exprExtractsTo_sound_ext m.sem (m.liftS s) (m.liftS s) envPush
-      valPath elemExpr (shiftExpr 2 vExpr) hExtractVal
-    have hs : evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPush
-        (shiftExpr 2 vExpr) = vVal := by
-      rw [hvdef]
-      have h := eval_shiftExpr_push2 m.sem.ops (m.liftS s) (m.liftS s) envPre
-        (m.keyV k) (Val.apply (s sv) (Val.key ⟨gO, o⟩)) vExpr
-      have heq : envPush = push (push envPre (m.keyV k))
-          (Val.apply (s sv) (Val.key ⟨gO, o⟩)) := by
-        simp only [envPush, henvUpd]
-      rw [heq]; exact h
-    rw [hs] at he
-    rw [hnewTblK]
-    simpa [elemVal, evalExpr] using he
-
-
-/-! ### Section 8 proofs: step_witnessSound assembly -/
+        obtain ⟨gO, v1, idxDb, houtEq, hshape, hv1, hidxcond, hbound, _⟩ := classifySetUpd_singleRem1 hclass
+        subst v1; cases houtEq
+        simp only [↓reduceIte] at hidxcond hbound
+        obtain ⟨o, hkeyO⟩ := eval_localVar_bound_push m s hbounds henvUpd hidxcond hbound
+        unfold Model.efTotal at htotEf; rw [houterEf, hvar] at htotEf
+        have hspec := setUpd_singleRem1_spec m s t br envUpd sv gO idxDb o elemExpr
+          hupdFn hkeyO hshape htotEf.1 htotEf.2.1 htotEf.2.2
+        intro o' w hw k' hk
+        rcases hsound o' w ((hspec.2 o' w).mp hw).1 k' hk with ⟨hnzS, heqS⟩
+        exact tbl_preserve_of_update m s t k vVal htbl hvne hcasesT htotal valPath hnzS heqS
 
 theorem step_witnessSound {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
@@ -11690,22 +7250,82 @@ theorem step_witnessSound {d : Nat} {sizes : Fin d → Nat} {V A : Type}
   intro ws hws
   cases ws with
   | mapSource v outer vp sent =>
-    rcases hmapValid v outer vp sent hws with ⟨md, hmdmem, hvar, houterMd, hdef⟩
     exact mapSource_stepSound m s t br v outer vp sent hrel hupdTbl htotal hmap
-      (hmapAll v outer vp sent hws) ⟨md, hmdmem, hvar, houterMd, hdef⟩
-      (hsoundOld (WitnessSource.mapSource v outer vp sent) hws)
+      (hmapAll v outer vp sent hws) (hmapValid v outer vp sent hws) (hsoundOld _ hws)
   | setSource v outer kp vp =>
-    rcases hsetValid v outer kp vp hws with ⟨ef, hefmem, hvar, houterEf⟩
-    have hsoundAt : m.witnessSetSoundAt s v outer kp vp := by
-      simpa [Model.witnessSetSoundAt, Model.witnessSound] using
-        hsoundOld (WitnessSource.setSource v outer kp vp) hws
-    have hres := witnessSetSource_stepSound m s t br v outer kp vp hasMapWitnessForH
-      hrel hupdTbl htotal helem (hsetAll v outer kp vp hws)
-      ⟨ef, hefmem, hvar, houterEf⟩ hsoundAt
-    simpa [Model.witnessSetSoundAt, Model.witnessSound] using hres
+    exact setSource_stepSound m s t br v outer kp vp hasMapWitnessForH hrel hupdTbl htotal helem
+      (hsetAll v outer kp vp hws) (hsetValid v outer kp vp hws) (hsoundOld _ hws)
 
 
-/-! ### Section 8 proofs: fresh-key source witness dispatchers -/
+/-! ### Section 8 proofs: witness completeness (`step_witnessComplete`) -/
+
+theorem mapSource_stepHas_other {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
+    (m : Model d sizes V A consts) (s t : State V sizes A)
+    (br : StepBranch d consts.length V)
+    (mv : V) (outer : Option (Fin d)) (valPath : List Nat) (sent : Nat)
+    (vExpr : Expr d (ExtVar V consts.length))
+    (halloc : br.allocVal = some vExpr)
+    (envPre envUpd : Env sizes A) (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
+    (hbounds : m.EvalBounds s br.bounds emptyEnv envPre)
+    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
+    (henvUpd : envUpd = push envPre (m.keyV k))
+    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
+    (htotal : m.tblTotal s) (hmap : m.mapDefaultsHold s)
+    (hcheck : (checkMapWitnessStep sizes br mv outer valPath sent).1 = true)
+    (hmd : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = outer ∧ md.defaultAtom = sent)
+    {k0 : Fin (sizes m.sp.gAlloc)} (hkk : k0 ≠ k)
+    (hhas : m.witnessMapHas s mv outer valPath sent k0) :
+    m.witnessMapHas t mv outer valPath sent k0 := by
+  obtain ⟨md, hmdmem, hvar, houterMd, _⟩ := hmd
+  have hmdTotal := (hmap md hmdmem).1
+  have htblK0 := (tblEntry_update_spec m s t k vVal htbl htotal).2 k0 hkk
+  unfold checkMapWitnessStep at hcheck; simp only [halloc] at hcheck
+  cases hclass : classifyMapUpd mv outer true br.bounds (br.updates mv) with
+  | none => simp [hclass] at hcheck
+  | some kind =>
+    cases kind with
+    | unchanged =>
+      have hupdEq : br.updates mv = .var (.inl mv) :=
+        exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) (classifyMapUpd_unchanged hclass)
+      have htval : t mv = s mv := by rw [hupdFn mv, hupdEq]; rfl
+      cases outer with
+      | none =>
+        unfold Model.witnessMapHas at hhas ⊢
+        simpa [Model.mapEntryFlat, htval, htblK0] using hhas
+      | some gO =>
+        unfold Model.witnessMapHas at hhas ⊢
+        rcases hhas with ⟨o, hne, hval⟩
+        exact ⟨o, by simpa [Model.mapEntryOuter, htval] using hne,
+          by simpa [Model.mapEntryOuter, htval, htblK0] using hval⟩
+    | single0 valExpr =>
+      obtain ⟨houterEq, _, v, hshape, hv⟩ := classifyMapUpd_single0 hclass; subst v; cases houterEq
+      unfold Model.mdTotal at hmdTotal; rw [houterMd, hvar] at hmdTotal
+      have hother := (mapUpd_single0_spec m s t br envPre envUpd k mv valExpr
+        hupdFn henvUpd hshape hmdTotal.1 hmdTotal.2).2.2 k0 hkk
+      unfold Model.witnessMapHas at hhas ⊢
+      simpa [hother, htblK0] using hhas
+    | broadcast1 gO valExpr =>
+      obtain ⟨houterEq, _, msk, v, hshape, hmask, hv⟩ := classifyMapUpd_broadcast1 hclass
+      subst v; cases houterEq
+      unfold Model.mdTotal at hmdTotal; rw [houterMd, hvar] at hmdTotal
+      have hother := (mapUpd_broadcast1_spec m s t br envPre envUpd k mv gO msk valExpr
+        hupdFn henvUpd hshape hmask hmdTotal.2.2).2.2
+      unfold Model.witnessMapHas at hhas ⊢
+      rcases hhas with ⟨o, hne, hval⟩
+      exact ⟨o, by simpa [hother o k0 hkk] using hne, by simpa [hother o k0 hkk, htblK0] using hval⟩
+    | single1 idx valExpr =>
+      obtain ⟨_, gO, v1, idxDb, houtEq, hshape, hv1, hidxpos, hbound, _⟩ := classifyMapUpd_single1 hclass
+      subst v1; cases houtEq
+      obtain ⟨o, hkeyO⟩ := eval_localVar_bound_push m s hbounds henvUpd (by omega) hbound
+      unfold Model.mdTotal at hmdTotal; rw [houterMd, hvar] at hmdTotal
+      have hother := (mapUpd_single1_spec m s t br envPre envUpd k mv gO idxDb o valExpr
+        hupdFn henvUpd hkeyO hshape hmdTotal.1 hmdTotal.2.1 hmdTotal.2.2).2.2
+      unfold Model.witnessMapHas at hhas ⊢
+      rcases hhas with ⟨o', hne, hval⟩
+      exact ⟨o', by simpa [hother o' k0 (Or.inr hkk)] using hne,
+        by simpa [hother o' k0 (Or.inr hkk), htblK0] using hval⟩
+
 theorem mapSource_stepHasFresh {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
     (m : Model d sizes V A consts) (s t : State V sizes A)
@@ -11713,8 +7333,7 @@ theorem mapSource_stepHasFresh {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     (mv : V) (outer : Option (Fin d)) (valPath : List Nat) (sent : Nat)
     (vExpr : Expr d (ExtVar V consts.length))
     (halloc : br.allocVal = some vExpr)
-    (envPre envUpd : Env sizes A)
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
+    (envPre envUpd : Env sizes A) (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
     (hbounds : m.EvalBounds s br.bounds emptyEnv envPre)
     (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
     (henvUpd : envUpd = push envPre (m.keyV k))
@@ -11724,75 +7343,155 @@ theorem mapSource_stepHasFresh {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
     (htotalTbl : m.tblTotal s) (hmap : m.mapDefaultsHold s)
     (hcheckH : (checkMapWitnessStep sizes br mv outer valPath sent).2 = true)
-    (hmd : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = outer ∧
-      md.defaultAtom = sent)
+    (hmd : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = outer ∧ md.defaultAtom = sent)
     (hnonempty : ∀ g : Fin d, outer = some g → 0 < sizes g) :
     m.witnessMapHas t mv outer valPath sent k := by
-  obtain ⟨md, hmdmem, hvar, houterMd, hdef⟩ := hmd
-  have hmapMdTotal : m.mdTotal s md := (hmap md hmdmem).1
-  unfold checkMapWitnessStep at hcheckH
-  simp only [halloc] at hcheckH
+  obtain ⟨md, hmdmem, hvar, houterMd, _⟩ := hmd
+  have hmdTotal := (hmap md hmdmem).1
+  have hnewTblK := (tblEntry_update_spec m s t k vVal htbl htotalTbl).1
+  unfold checkMapWitnessStep at hcheckH; simp only [halloc] at hcheckH
   cases hclass : classifyMapUpd mv outer true br.bounds (br.updates mv) with
   | none => simp [hclass] at hcheckH
   | some kind =>
     cases kind with
-    | unchanged =>
-      simp [hclass] at hcheckH
+    | unchanged => simp [hclass] at hcheckH
     | single0 valExpr =>
-      obtain ⟨houterEq, _hallocBool, v, hshape, hv⟩ := classifyMapUpd_single0 hclass
-      subst v
-      simp only [hclass] at hcheckH
-      simp only [Bool.and_eq_true] at hcheckH
-      rcases hcheckH with ⟨hExtract, hGuardNeq⟩
-      have hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = none ∧
-          md.defaultAtom = sent ∧ m.mdTotal s md :=
-        ⟨md, hmdmem, hvar, houterMd.trans houterEq, hdef, hmapMdTotal⟩
-      have hres := mapFresh_single0 m s t br envPre envUpd vExpr k vVal mv
-        valPath sent valExpr hupdFn henvUpd hvdef hpre hpost hshape hTotal htbl
-        htotalTbl hExtract hGuardNeq
-      simpa [houterEq] using hres
+      obtain ⟨houterEq, _, v, hshape, hv⟩ := classifyMapUpd_single0 hclass; subst v; cases houterEq
+      simp only [hclass, Bool.and_eq_true] at hcheckH
+      unfold Model.mdTotal at hmdTotal; rw [houterMd, hvar] at hmdTotal
+      have hupdK := (mapUpd_single0_spec m s t br envPre envUpd k mv valExpr
+        hupdFn henvUpd hshape hmdTotal.1 hmdTotal.2).2.1
+      have hprops := mapVal_check_push2 m s br envPre envUpd vExpr valExpr k vVal
+        (m.mapEntryFlat s mv k) valPath sent henvUpd hvdef hpre hpost hcheckH.1 hcheckH.2
+      unfold Model.witnessMapHas; rw [hupdK, hnewTblK]; exact hprops
     | broadcast1 gO valExpr =>
-      obtain ⟨houterEq, _hallocBool, msk, v, hshape, hmask, hv⟩ :=
-        classifyMapUpd_broadcast1 hclass
-      subst v
-      simp only [hclass] at hcheckH
-      simp only [Bool.and_eq_true] at hcheckH
-      rcases hcheckH with ⟨⟨hExtract, hGuardNeq⟩, _hsize⟩
-      have houterMd' : md.outerSort = some gO := houterMd.trans houterEq
-      have hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = some gO ∧
-          md.defaultAtom = sent ∧ m.mdTotal s md :=
-        ⟨md, hmdmem, hvar, houterMd', hdef, hmapMdTotal⟩
-      have hsize := hnonempty gO houterEq
-      let o0 : Fin (sizes gO) := ⟨0, hsize⟩
-      have hres := mapFresh_broadcast1 m s t br envPre envUpd vExpr k vVal mv
-        gO msk o0 valPath sent valExpr hupdFn henvUpd hvdef hpre hpost hshape hmask
-        hTotal htbl htotalTbl hExtract hGuardNeq
-      simpa [houterEq] using hres
+      obtain ⟨houterEq, _, msk, v, hshape, hmask, hv⟩ := classifyMapUpd_broadcast1 hclass
+      subst v; cases houterEq
+      simp only [hclass, Bool.and_eq_true] at hcheckH
+      unfold Model.mdTotal at hmdTotal; rw [houterMd, hvar] at hmdTotal
+      let o0 : Fin (sizes gO) := ⟨0, hnonempty gO rfl⟩
+      have hupdK := (mapUpd_broadcast1_spec m s t br envPre envUpd k mv gO msk valExpr
+        hupdFn henvUpd hshape hmask hmdTotal.2.2).2.1 o0
+      have hprops := mapVal_check_push3 m s br envPre envUpd vExpr valExpr k vVal
+        (Val.key ⟨gO, o0⟩) (m.mapEntryOuter s mv (gO := gO) o0 k) valPath sent
+        henvUpd hvdef hpre hpost hcheckH.1.1 hcheckH.1.2
+      unfold Model.witnessMapHas; exact ⟨o0, by rw [hupdK, hnewTblK]; exact hprops⟩
     | single1 idx valExpr =>
-      obtain ⟨_hallocBool, gOuter, v1, idxDb, houtEq, hshape, hv1,
-        hidxpos, hbound, hidxeq⟩ := classifyMapUpd_single1 hclass
-      subst v1
-      simp only [hclass] at hcheckH
-      simp only [Bool.and_eq_true] at hcheckH
-      rcases hcheckH with ⟨hExtract, hGuardNeq⟩
-      have hidxlt : idxDb - 1 < br.bounds.length := isBoundOfSort_lt hbound
-      obtain ⟨o, ho⟩ := isBoundOfSort_value m s hbounds hidxlt hbound
-      have hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-          envUpd (.localVar idxDb) = Val.key ⟨gOuter, o⟩ := by
-        simp only [evalExprRec]
-        rw [henvUpd]
-        have hid : idxDb = (idxDb - 1) + 1 := by omega
-        rw [hid]
-        simp only [push]
-        exact ho
-      have houterMd' : md.outerSort = some gOuter := houterMd.trans houtEq
-      have hTotal : ∃ md ∈ m.sp.mapDefaults, md.var = mv ∧ md.outerSort = some gOuter ∧
-          md.defaultAtom = sent ∧ m.mdTotal s md :=
-        ⟨md, hmdmem, hvar, houterMd', hdef, hmapMdTotal⟩
-      have hres := mapFresh_single1 m s t br envPre envUpd vExpr k vVal mv
-        gOuter idxDb o valPath sent valExpr hupdFn henvUpd hvdef hkeyO hpre hpost
-        hshape hTotal htbl htotalTbl hExtract hGuardNeq
-      simpa [houtEq] using hres
+      obtain ⟨_, gO, v1, idxDb, houtEq, hshape, hv1, hidxpos, hbound, _⟩ := classifyMapUpd_single1 hclass
+      subst v1; cases houtEq
+      simp only [hclass, Bool.and_eq_true] at hcheckH
+      obtain ⟨o, hkeyO⟩ := eval_localVar_bound_push m s hbounds henvUpd (by omega) hbound
+      unfold Model.mdTotal at hmdTotal; rw [houterMd, hvar] at hmdTotal
+      have hupdK := (mapUpd_single1_spec m s t br envPre envUpd k mv gO idxDb o valExpr
+        hupdFn henvUpd hkeyO hshape hmdTotal.1 hmdTotal.2.1 hmdTotal.2.2).2.1
+      have hprops := mapVal_check_push3 m s br envPre envUpd vExpr valExpr k vVal
+        (Val.apply (s mv) (Val.key ⟨gO, o⟩)) (m.mapEntryOuter s mv (gO := gO) o k) valPath sent
+        henvUpd hvdef hpre hpost hcheckH.1 hcheckH.2
+      unfold Model.witnessMapHas; exact ⟨o, by rw [hupdK, hnewTblK]; exact hprops⟩
+
+theorem setSource_stepHas_other {d : Nat} {sizes : Fin d → Nat} {V A : Type}
+    [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
+    (m : Model d sizes V A consts) (s t : State V sizes A)
+    (br : StepBranch d consts.length V)
+    (sv : V) (outer : Option (Fin d)) (keyPath valPath : List Nat)
+    (hasMapWitnessForH : Bool)
+    (vExpr : Expr d (ExtVar V consts.length))
+    (halloc : br.allocVal = some vExpr)
+    (envPre envUpd : Env sizes A) (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
+    (hbounds : m.EvalBounds s br.bounds emptyEnv envPre)
+    (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
+    (henvUpd : envUpd = push envPre (m.keyV k))
+    (hpost : evalForm m.sem.ops (m.liftS s) (m.liftS s) envUpd br.postGuard)
+    (htbl : t m.sp.tblVar = Val.update (s m.sp.tblVar) (m.keyV k) vVal)
+    (htotalTbl : m.tblTotal s) (helem : m.elemFixedHold s)
+    (hcheck : (checkSetWitnessStep sizes br sv outer keyPath valPath hasMapWitnessForH).1 = true)
+    (hef : ∃ ef ∈ m.sp.elemFixedVars, ef.var = sv ∧ ef.outerSort = outer)
+    {k0 : Fin (sizes m.sp.gAlloc)} (hkk : k0 ≠ k)
+    (hhas : m.witnessSetHas s sv outer keyPath valPath k0) :
+    m.witnessSetHas t sv outer keyPath valPath k0 := by
+  obtain ⟨ef, hefmem, hvar, houterEf⟩ := hef
+  have htotEf := (helem ef hefmem).1
+  have htblK0 := (tblEntry_update_spec m s t k vVal htbl htotalTbl).2 k0 hkk
+  have hkeyNe : m.keyV k0 ≠ m.keyV k := fun h => hkk (keyV_inj h)
+  unfold checkSetWitnessStep at hcheck; simp only [halloc] at hcheck
+  cases hclass : classifySetUpd sv outer true br.bounds (br.updates sv) with
+  | none => simp [hclass] at hcheck
+  | some kind =>
+    cases kind with
+    | unchanged =>
+      have hupdEq : br.updates sv = .var (.inl sv) :=
+        exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) (classifySetUpd_unchanged hclass)
+      have htval : t sv = s sv := by rw [hupdFn sv, hupdEq]; rfl
+      cases outer with
+      | none =>
+        unfold Model.witnessSetHas at hhas ⊢
+        rcases hhas with ⟨w, hw, hk, hv⟩
+        exact ⟨w, by rwa [htval], hk, by rw [htblK0]; exact hv⟩
+      | some gO =>
+        unfold Model.witnessSetHas at hhas ⊢
+        rcases hhas with ⟨o, w, hw, hk, hv⟩
+        exact ⟨o, w, by rwa [htval], hk, by rw [htblK0]; exact hv⟩
+    | add0 elemExpr =>
+      obtain ⟨houterEq, v, hshape, hv⟩ := classifySetUpd_add0 hclass; subst v; cases houterEq
+      unfold Model.efTotal at htotEf; rw [houterEf, hvar] at htotEf
+      have hmem := (setUpd_add0_spec m s t br envUpd sv elemExpr hupdFn hshape htotEf).2
+      unfold Model.witnessSetHas at hhas ⊢
+      rcases hhas with ⟨w, hw, hk, hvl⟩
+      exact ⟨w, (hmem w).mpr (Or.inl hw), hk, by rw [htblK0]; exact hvl⟩
+    | rem0 elemExpr =>
+      obtain ⟨houterEq, v, hshape, hv⟩ := classifySetUpd_rem0 hclass; subst v; cases houterEq
+      simp only [hclass, Bool.and_eq_true] at hcheck
+      unfold Model.efTotal at htotEf; rw [houterEf, hvar] at htotEf
+      have hmem := (setUpd_rem0_spec m s t br envUpd sv elemExpr hupdFn hshape htotEf).2
+      have hElemKey : applyPathVal m.sem.ops
+          (evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr) keyPath = m.keyV k := by
+        have heq := formProvesEq_applyPath_key m s s envUpd elemExpr keyPath 0 hpost hcheck.2
+        simpa [evalExpr, evalExprRec, henvUpd, push] using heq
+      unfold Model.witnessSetHas at hhas ⊢
+      rcases hhas with ⟨w, hw, hk, hvl⟩
+      have hwNe : w ≠ evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd elemExpr := by
+        intro heq; apply hkeyNe; rw [← hk, heq, hElemKey]
+      exact ⟨w, (hmem w).mpr ⟨hw, hwNe⟩, hk, by rw [htblK0]; exact hvl⟩
+    | broadcastAdd1 gO elemExpr =>
+      obtain ⟨houterEq, msk, v, hshape, hmask, hv⟩ := classifySetUpd_broadcastAdd1 hclass
+      subst v; cases houterEq
+      unfold Model.efTotal at htotEf; rw [houterEf, hvar] at htotEf
+      have hmem := (setUpd_broadcastAdd1_spec m s t br envUpd sv gO msk elemExpr
+        hupdFn hshape hmask htotEf.2.2).2
+      unfold Model.witnessSetHas at hhas ⊢
+      rcases hhas with ⟨o, w, hw, hk, hvl⟩
+      exact ⟨o, w, (hmem o w).mpr (Or.inl hw), hk, by rw [htblK0]; exact hvl⟩
+    | singleAdd1 idx elemExpr =>
+      obtain ⟨gO, v1, idxDb, houtEq, hshape, hv1, hidxcond, hbound, _⟩ := classifySetUpd_singleAdd1 hclass
+      subst v1; cases houtEq
+      simp only [↓reduceIte] at hidxcond hbound
+      obtain ⟨o, hkeyO⟩ := eval_localVar_bound_push m s hbounds henvUpd hidxcond hbound
+      unfold Model.efTotal at htotEf; rw [houterEf, hvar] at htotEf
+      have hmem := (setUpd_singleAdd1_spec m s t br envUpd sv gO idxDb o elemExpr
+        hupdFn hkeyO hshape htotEf.1 htotEf.2.1 htotEf.2.2).2
+      unfold Model.witnessSetHas at hhas ⊢
+      rcases hhas with ⟨o', w, hw, hk, hvl⟩
+      exact ⟨o', w, (hmem o' w).mpr (Or.inl hw), hk, by rw [htblK0]; exact hvl⟩
+    | singleRem1 idx elemExpr =>
+      obtain ⟨gO, v1, idxDb, houtEq, hshape, hv1, hidxcond, hbound, _⟩ := classifySetUpd_singleRem1 hclass
+      subst v1; cases houtEq
+      simp only [hclass, Bool.and_eq_true] at hcheck
+      simp only [↓reduceIte] at hidxcond hbound
+      obtain ⟨o, hkeyO⟩ := eval_localVar_bound_push m s hbounds henvUpd hidxcond hbound
+      unfold Model.efTotal at htotEf; rw [houterEf, hvar] at htotEf
+      have hmem := (setUpd_singleRem1_spec m s t br envUpd sv gO idxDb o elemExpr
+        hupdFn hkeyO hshape htotEf.1 htotEf.2.1 htotEf.2.2).2
+      let envPush := push envUpd (Val.apply (s sv) (Val.key ⟨gO, o⟩))
+      have hElemKey : applyPathVal m.sem.ops
+          (evalExpr m.sem.ops (m.liftS s) (m.liftS s) envPush elemExpr) keyPath = m.keyV k := by
+        have hfp : evalForm m.sem.ops (m.liftS s) (m.liftS s) envPush (shiftForm 1 br.postGuard) :=
+          (eval_shiftForm_push1 _ _ _ _ _ _).mpr hpost
+        have heq := formProvesEq_applyPath_key m s s envPush elemExpr keyPath 1 hfp hcheck.2
+        simpa [envPush, evalExpr, evalExprRec, henvUpd, push] using heq
+      unfold Model.witnessSetHas at hhas ⊢
+      rcases hhas with ⟨o', w, hw, hk, hvl⟩
+      refine ⟨o', w, (hmem o' w).mpr ⟨hw, ?_⟩, hk, by rw [htblK0]; exact hvl⟩
+      rintro ⟨_, rfl⟩; exact hkeyNe (hk.symm.trans hElemKey)
 
 theorem setSource_stepHasFresh {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
@@ -11802,8 +7501,7 @@ theorem setSource_stepHasFresh {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     (hasMapWitnessForH : Bool)
     (vExpr : Expr d (ExtVar V consts.length))
     (halloc : br.allocVal = some vExpr)
-    (envPre envUpd : Env sizes A)
-    (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
+    (envPre envUpd : Env sizes A) (k : Fin (sizes m.sp.gAlloc)) (vVal : Val sizes A)
     (hbounds : m.EvalBounds s br.bounds emptyEnv envPre)
     (hupdFn : ∀ v : V, t v = evalExpr m.sem.ops (m.liftS s) (m.liftS s) envUpd (br.updates v))
     (henvUpd : envUpd = push envPre (m.keyV k))
@@ -11815,136 +7513,50 @@ theorem setSource_stepHasFresh {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     (hnonempty : ∀ g : Fin d, outer = some g → 0 < sizes g) :
     m.witnessSetHas t sv outer keyPath valPath k := by
   obtain ⟨ef, hefmem, hvar, houterEf⟩ := hef
-  have hhold := helem ef hefmem
-  cases hout : outer with
-  | none =>
-    simp only [hout] at houterEf
-    have houtEf : ef.outerSort = none := houterEf
-    have hsetOld : Val.isSet (s sv) := by
-      have ht := hhold.1
-      unfold Model.efTotal at ht
-      rw [houtEf] at ht
-      simpa [hvar] using ht
-    unfold checkSetWitnessStep at hcheckH
-    simp only [halloc] at hcheckH
-    cases hclass : classifySetUpd sv outer true br.bounds (br.updates sv) with
-    | none => simp [hclass] at hcheckH
-    | some kind =>
-      cases kind with
-      | unchanged => simp [hclass] at hcheckH
-      | add0 elemExpr =>
-        obtain ⟨houter0, v, hshape, hv⟩ := classifySetUpd_add0 hclass
-        subst v
-        simp only [hclass] at hcheckH
-        simp only [Bool.and_eq_true] at hcheckH
-        rcases hcheckH with ⟨hExtractKey, hExtractVal⟩
-        exact setFresh_add0 m s t br envPre envUpd vExpr k vVal sv keyPath
-          valPath elemExpr hupdFn henvUpd hvdef hshape htbl htotalTbl hsetOld
-          hExtractKey hExtractVal
-      | rem0 elemExpr =>
-        obtain ⟨houter0, v, hshape, hv⟩ := classifySetUpd_rem0 hclass
-        subst v
-        simp [hclass] at hcheckH
-      | broadcastAdd1 gOuter elemExpr =>
-        obtain ⟨houterS, msk, v, hshape, hmask, hv⟩ :=
-          classifySetUpd_broadcastAdd1 hclass
-        subst v
-        rw [hout] at houterS
-        simp at houterS
-      | singleAdd1 idx elemExpr =>
-        obtain ⟨gOuter, v1, idxDb, houterS, hshape, hv1, hidxcond, hbound, hidxeq⟩ :=
-          classifySetUpd_singleAdd1 hclass
-        subst v1
-        rw [hout] at houterS
-        simp at houterS
-      | singleRem1 idx elemExpr =>
-        obtain ⟨gOuter, v1, idxDb, houterS, hshape, hv1, hidxcond, hbound, hidxeq⟩ :=
-          classifySetUpd_singleRem1 hclass
-        subst v1
-        rw [hout] at houterS
-        simp at houterS
-  | some gO =>
-    simp only [hout] at houterEf
-    have houtEf : ef.outerSort = some gO := houterEf
-    have htotEf := hhold.1
-    unfold Model.efTotal at htotEf
-    rw [houtEf] at htotEf
-    have hinnerSet : ∀ o : Fin (sizes gO),
-        Val.isSet (Val.apply (s sv) (Val.key ⟨gO, o⟩)) := by
-      intro o
-      simpa [hvar] using htotEf.2.2 o
-    unfold checkSetWitnessStep at hcheckH
-    simp only [halloc] at hcheckH
-    cases hclass : classifySetUpd sv outer true br.bounds (br.updates sv) with
-    | none => simp [hclass] at hcheckH
-    | some kind =>
-      cases kind with
-      | unchanged => simp [hclass] at hcheckH
-      | add0 elemExpr =>
-        obtain ⟨houter0, v, hshape, hv⟩ := classifySetUpd_add0 hclass
-        subst v
-        rw [hout] at houter0
-        simp at houter0
-      | rem0 elemExpr =>
-        obtain ⟨houter0, v, hshape, hv⟩ := classifySetUpd_rem0 hclass
-        subst v
-        rw [hout] at houter0
-        simp at houter0
-      | broadcastAdd1 gOuter elemExpr =>
-        obtain ⟨houterS, msk, v, hshape, hmask, hv⟩ :=
-          classifySetUpd_broadcastAdd1 hclass
-        subst v
-        rw [hout] at houterS
-        injection houterS with hgEq
-        subst hgEq
-        simp only [hclass] at hcheckH
-        simp only [Bool.and_eq_true] at hcheckH
-        rcases hcheckH with ⟨⟨hExtractKey, hExtractVal⟩, _hsize⟩
-        have hmaskEq := maskEqb_sound hmask
-        have hsize := hnonempty gO hout
-        let o0 : Fin (sizes gO) := ⟨0, hsize⟩
-        exact setFresh_broadcastAdd1 m s t br envPre envUpd vExpr k vVal sv gO
-          msk o0 keyPath valPath elemExpr hupdFn henvUpd hvdef hshape hmaskEq
-          htbl htotalTbl hinnerSet hExtractKey hExtractVal
-      | singleAdd1 idx elemExpr =>
-        obtain ⟨gOuter, v1, idxDb, houterS, hshape, hv1, hidxcond, hbound, hidxeq⟩ :=
-          classifySetUpd_singleAdd1 hclass
-        subst v1
-        rw [hout] at houterS
-        injection houterS with hgEq
-        subst hgEq
-        simp only [hclass] at hcheckH
-        simp only [Bool.and_eq_true] at hcheckH
-        rcases hcheckH with ⟨hExtractKey, hExtractVal⟩
-        have hidxcond0 : 1 ≤ idxDb := by simpa using hidxcond
-        have hbound0 : isBoundOfSort br.bounds gO (idxDb - 1) = true := by
-          simpa using hbound
-        have hidxlt : idxDb - 1 < br.bounds.length := isBoundOfSort_lt hbound0
-        obtain ⟨o, ho⟩ := isBoundOfSort_value m s hbounds hidxlt hbound0
-        have hkeyO : evalExprRec m.sem.ops (m.liftS s) (m.liftS s) (fun _ => Val.err)
-            envUpd (.localVar idxDb) = Val.key ⟨gO, o⟩ := by
-          simp only [evalExprRec]
-          rw [henvUpd]
-          have hid : idxDb = (idxDb - 1) + 1 := by omega
-          rw [hid]
-          simp only [push]
-          exact ho
-        have hTotal : ∃ md ∈ m.sp.elemFixedVars, md.var = sv ∧ md.outerSort = some gO ∧
-            m.efTotal s md := ⟨ef, hefmem, hvar, houtEf, hhold.1⟩
-        exact setFresh_singleAdd1 m s t br envPre envUpd vExpr k vVal sv gO idxDb
-          o keyPath valPath elemExpr hupdFn henvUpd hvdef hkeyO hshape hTotal htbl
-          htotalTbl hExtractKey hExtractVal
-      | singleRem1 idx elemExpr =>
-        obtain ⟨gOuter, v1, idxDb, houterS, hshape, hv1, hidxcond, hbound, hidxeq⟩ :=
-          classifySetUpd_singleRem1 hclass
-        subst v1
-        rw [hout] at houterS
-        injection houterS with hgEq
-        subst hgEq
-        simp [hclass] at hcheckH
-
-
-/-! ### Section 8 proofs: step_witnessComplete assembly -/
+  have htotEf := (helem ef hefmem).1
+  have hnewTblK := (tblEntry_update_spec m s t k vVal htbl htotalTbl).1
+  unfold checkSetWitnessStep at hcheckH; simp only [halloc] at hcheckH
+  cases hclass : classifySetUpd sv outer true br.bounds (br.updates sv) with
+  | none => simp [hclass] at hcheckH
+  | some kind =>
+    cases kind with
+    | unchanged => simp [hclass] at hcheckH
+    | rem0 _ => simp [hclass] at hcheckH
+    | singleRem1 _ _ => simp [hclass] at hcheckH
+    | add0 elemExpr =>
+      obtain ⟨houterEq, v, hshape, hv⟩ := classifySetUpd_add0 hclass; subst v; cases houterEq
+      simp only [hclass, Bool.and_eq_true] at hcheckH
+      unfold Model.efTotal at htotEf; rw [houterEf, hvar] at htotEf
+      have hmem := (setUpd_add0_spec m s t br envUpd sv elemExpr hupdFn hshape htotEf).2
+      have hex := setElem_extract_push1 m s envPre envUpd vExpr elemExpr k vVal keyPath valPath
+        henvUpd hvdef hcheckH.1 hcheckH.2
+      unfold Model.witnessSetHas
+      exact ⟨_, (hmem _).mpr (Or.inr rfl), hex.1, by rw [hnewTblK]; exact hex.2⟩
+    | broadcastAdd1 gO elemExpr =>
+      obtain ⟨houterEq, msk, v, hshape, hmask, hv⟩ := classifySetUpd_broadcastAdd1 hclass
+      subst v; cases houterEq
+      simp only [hclass, Bool.and_eq_true] at hcheckH
+      unfold Model.efTotal at htotEf; rw [houterEf, hvar] at htotEf
+      let o0 : Fin (sizes gO) := ⟨0, hnonempty gO rfl⟩
+      have hmem := (setUpd_broadcastAdd1_spec m s t br envUpd sv gO msk elemExpr
+        hupdFn hshape hmask htotEf.2.2).2 o0
+      have hex := setElem_extract_push2 m s envPre envUpd vExpr elemExpr k vVal (Val.key ⟨gO, o0⟩)
+        keyPath valPath henvUpd hvdef hcheckH.1.1 hcheckH.1.2
+      unfold Model.witnessSetHas
+      exact ⟨o0, _, (hmem _).mpr (Or.inr rfl), hex.1, by rw [hnewTblK]; exact hex.2⟩
+    | singleAdd1 idx elemExpr =>
+      obtain ⟨gO, v1, idxDb, houtEq, hshape, hv1, hidxcond, hbound, _⟩ := classifySetUpd_singleAdd1 hclass
+      subst v1; cases houtEq
+      simp only [hclass, Bool.and_eq_true] at hcheckH
+      simp only [↓reduceIte] at hidxcond hbound
+      obtain ⟨o, hkeyO⟩ := eval_localVar_bound_push m s hbounds henvUpd hidxcond hbound
+      unfold Model.efTotal at htotEf; rw [houterEf, hvar] at htotEf
+      have hmem := (setUpd_singleAdd1_spec m s t br envUpd sv gO idxDb o elemExpr
+        hupdFn hkeyO hshape htotEf.1 htotEf.2.1 htotEf.2.2).2 o
+      have hex := setElem_extract_push2 m s envPre envUpd vExpr elemExpr k vVal
+        (Val.apply (s sv) (Val.key ⟨gO, o⟩)) keyPath valPath henvUpd hvdef hcheckH.1 hcheckH.2
+      unfold Model.witnessSetHas
+      exact ⟨o, _, (hmem _).mpr (Or.inr ⟨rfl, rfl⟩), hex.1, by rw [hnewTblK]; exact hex.2⟩
 
 theorem step_witnessComplete {d : Nat} {sizes : Fin d → Nat} {V A : Type}
     [HasNatAtom A] [DecidableEq V] {consts : List (ConstVal sizes)}
@@ -11986,34 +7598,43 @@ theorem step_witnessComplete {d : Nat} {sizes : Fin d → Nat} {V A : Type}
   intro k' hne'
   cases halloc : br.allocVal with
   | none =>
-    have hupdTbl' := hupdTbl
-    simp only [halloc] at hupdTbl'
-    obtain ⟨envPre, envUpd, hbounds, hpre, henvUpd, hpost, hupdFn, htblEq⟩ :=
-      step_none_tbl_update m s t br hrel halloc hupdTbl'
-    have hnewEq : m.tblEntry t k' = m.tblEntry s k' := by
-      unfold Model.tblEntry
-      rw [htblEq]
-    have hneOld : m.tblEntry s k' ≠ m.emptyV := by
-      rwa [hnewEq] at hne'
-    obtain ⟨ws, hws, hhas⟩ := hcompleteOld k' hneOld
+    simp only [halloc] at hupdTbl
+    obtain ⟨_, envUpd, _, _, _, _, hupdFn, htblEq⟩ := step_none_tbl_update m s t br hrel halloc hupdTbl
+    have htblK : m.tblEntry t k' = m.tblEntry s k' := by unfold Model.tblEntry; rw [htblEq]
+    obtain ⟨ws, hws, hhas⟩ := hcompleteOld k' (by rwa [htblK] at hne')
     refine ⟨ws, hws, ?_⟩
     cases ws with
     | mapSource v outer vp sent =>
-      rcases hmapValid v outer vp sent hws with ⟨hmd, hnon⟩
-      exact mapSource_stepHas m s t br v outer vp sent hrel hupdTbl htotal hmap
-        (hmapAll v outer vp sent hws) hmd
-        (by cases outer <;> simp_all) (hsoundOld _ hws) hhas
+      have hchk := hmapAll v outer vp sent hws
+      simp only [halloc, checkMapWitnessStep] at hchk
+      have htval : t v = s v := by
+        rw [hupdFn v, exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hchk]; rfl
+      cases outer with
+      | none => unfold Model.witnessMapHas at hhas ⊢; simpa [Model.mapEntryFlat, htval, htblK] using hhas
+      | some gO =>
+        unfold Model.witnessMapHas at hhas ⊢
+        rcases hhas with ⟨o, hne, hvl⟩
+        exact ⟨o, by simpa [Model.mapEntryOuter, htval] using hne,
+          by simpa [Model.mapEntryOuter, htval, htblK] using hvl⟩
     | setSource v outer kp vp =>
-      rcases hsetValid v outer kp vp hws with ⟨hef, hnon⟩
-      exact witnessSetSource_stepHas_none m s t br v outer kp vp
-        hasMapWitnessForH hrel halloc hupdTbl' (hsetAll v outer kp vp hws) hhas
+      have hchk := hsetAll v outer kp vp hws
+      simp only [halloc, checkSetWitnessStep] at hchk
+      have htval : t v = s v := by
+        rw [hupdFn v, exprEqb_ext_sound (fun {a b} h => beq_iff_eq.mp h) hchk]; rfl
+      cases outer with
+      | none =>
+        unfold Model.witnessSetHas at hhas ⊢
+        rcases hhas with ⟨w, hw, hk, hvl⟩
+        exact ⟨w, by rwa [htval], hk, by rw [htblK]; exact hvl⟩
+      | some gO =>
+        unfold Model.witnessSetHas at hhas ⊢
+        rcases hhas with ⟨o, w, hw, hk, hvl⟩
+        exact ⟨o, w, by rwa [htval], hk, by rw [htblK]; exact hvl⟩
   | some vExpr =>
-    have hupdTbl' := hupdTbl
-    simp only [halloc, Bool.and_eq_true] at hupdTbl'
-    rcases hupdTbl' with ⟨hne, hupdEq⟩
-    obtain ⟨envPre, envUpd, k, vVal, hbounds, hpre, hvdef, hvne, hkalloc,
+    simp only [halloc, Bool.and_eq_true] at hupdTbl
+    obtain ⟨envPre, envUpd, k, vVal, hbounds, hpre, hvdef, hvne, _,
       henvUpd, hpost, hupdFn, htbl⟩ :=
-      step_some_tbl_update m s t br vExpr hrel halloc hne hupdEq htotal
+      step_some_tbl_update m s t br vExpr hrel halloc hupdTbl.1 hupdTbl.2 htotal
     by_cases hkk : k' = k
     · subst k'
       obtain ⟨ws, hws, hflag⟩ := hfresh (by simp [halloc])
@@ -12029,28 +7650,20 @@ theorem step_witnessComplete {d : Nat} {sizes : Fin d → Nat} {V A : Type}
         exact setSource_stepHasFresh m s t br v outer kp vp hasMapWitnessForH
           vExpr halloc envPre envUpd k vVal hbounds hupdFn henvUpd hvdef
           htbl htotal helem hflag hef (by cases outer <;> simp_all)
-    · have hkeyNe : m.keyV k' ≠ m.keyV k := fun heq => hkk (keyV_inj heq)
-      have hnewTblOther : m.tblEntry t k' = m.tblEntry s k' := by
-        unfold Model.tblEntry
-        rw [htbl]
-        simp only [Model.keyV]
-        exact Val.apply_update_ne htotal.1 (by simpa [Model.keyV] using hkeyNe) vVal
-      have hneOld : m.tblEntry s k' ≠ m.emptyV := by
-        rwa [hnewTblOther] at hne'
-      obtain ⟨ws, hws, hhas⟩ := hcompleteOld k' hneOld
+    · have htblK' := (tblEntry_update_spec m s t k vVal htbl htotal).2 k' hkk
+      obtain ⟨ws, hws, hhas⟩ := hcompleteOld k' (by rwa [htblK'] at hne')
       refine ⟨ws, hws, ?_⟩
       cases ws with
       | mapSource v outer vp sent =>
-        rcases hmapValid v outer vp sent hws with ⟨hmd, hnon⟩
-        exact mapSource_stepHas m s t br v outer vp sent hrel hupdTbl htotal hmap
-          (hmapAll v outer vp sent hws) hmd
-          (by cases outer <;> simp_all) (hsoundOld _ hws) hhas
+        rcases hmapValid v outer vp sent hws with ⟨hmd, _⟩
+        exact mapSource_stepHas_other m s t br v outer vp sent vExpr halloc
+          envPre envUpd k vVal hbounds hupdFn henvUpd htbl htotal hmap
+          (hmapAll v outer vp sent hws) hmd hkk hhas
       | setSource v outer kp vp =>
-        rcases hsetValid v outer kp vp hws with ⟨hef, hnon⟩
-        exact witnessSetSource_stepHas_some m s t br v outer kp vp
-          hasMapWitnessForH vExpr halloc envPre envUpd k vVal hbounds hupdFn
-          henvUpd hvdef hpost htbl htotal helem (hsetAll v outer kp vp hws) hef
-          (by cases outer <;> simp_all) hkeyNe hhas
+        rcases hsetValid v outer kp vp hws with ⟨hef, _⟩
+        exact setSource_stepHas_other m s t br v outer kp vp hasMapWitnessForH
+          vExpr halloc envPre envUpd k vVal hbounds hupdFn henvUpd hpost
+          htbl htotal helem (hsetAll v outer kp vp hws) hef hkk hhas
 
 
 /-! ### Section 8 proofs: witness source validation extraction -/
@@ -12535,23 +8148,6 @@ theorem tblEntry_rename_inv (s : RawState (V := V) (sizes := sizes) (A := A))
   rw [(p m.sp.gAlloc).right k] at h
   exact h
 
-theorem tblInj_rename (s : RawState (V := V) (sizes := sizes) (A := A))
-    (hs : m.tblInj s) (p : GroupPerm sizes) :
-    m.tblInj (renameState p s) := by
-  intro k1 k2 hne heq
-  have hne' : m.tblEntry s ((p m.sp.gAlloc).invFun k1) ≠ m.emptyV := by
-    intro he
-    apply hne
-    rw [m.tblEntry_rename_inv s p k1, he, m.emptyV_rename p]
-  have hEqOld : m.tblEntry s ((p m.sp.gAlloc).invFun k1) =
-      m.tblEntry s ((p m.sp.gAlloc).invFun k2) := by
-    apply (renameVal_injective p).mp
-    rw [← m.tblEntry_rename_inv s p k1, ← m.tblEntry_rename_inv s p k2, heq]
-  have hk := hs _ _ hne' hEqOld
-  have hk1 := congrArg (p m.sp.gAlloc).toFun hk
-  rw [(p m.sp.gAlloc).right k1, (p m.sp.gAlloc).right k2] at hk1
-  exact hk1
-
 end Model
 
 theorem allocKey_miss_eq {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
@@ -12575,51 +8171,6 @@ theorem allocKey_miss_eq {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAto
     simp [hmiss' k]
   simp only [hnil, hnil'] at h ⊢
   exact h
-
-
-/-! ### Section 8 proofs: orbit simulation for non-allocating branches -/
-namespace Model
-variable {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] [DecidableEq V]
-  {consts : List (ConstVal sizes)} (m : Model d sizes V A consts)
-
-theorem StepBranchRel_sim_none (s t : RawState (V := V) (sizes := sizes) (A := A))
-    (br : StepBranch d consts.length V)
-    (halloc : br.allocVal = none)
-    (hrel : m.StepBranchRel s t br)
-    {p : GroupPerm sizes} (hfix : fixesConsts consts p = true) :
-    ∃ t' : RawState (V := V) (sizes := sizes) (A := A),
-      m.StepBranchRel (renameState p s) t' br ∧
-      SubgroupSymRule.project consts t' = SubgroupSymRule.project consts t := by
-  unfold Model.StepBranchRel at hrel ⊢
-  rcases hrel with ⟨envPre, envUpd, hbounds, hpre, ha, hpost, hupdFn⟩
-  simp only [halloc] at ha
-  subst envUpd
-  let envP := renameEnv p envPre
-  have hboundsP : m.EvalBounds (renameState p s) br.bounds emptyEnv envP := by
-    have hb := m.EvalBounds_rename hfix br.bounds hbounds
-    have hemptyR : renameEnv p (emptyEnv (sizes := sizes) (A := A)) = emptyEnv :=
-      renameEnv_empty p
-    simpa [envP, hemptyR] using hb
-  have hpreP : evalForm m.sem.ops (m.liftS (renameState p s)) (m.liftS (renameState p s))
-      envP br.preGuard := by
-    have h := (m.evalForm_liftS_rename hfix s s envPre br.preGuard).mpr hpre
-    simpa [envP] using h
-  have hpostP : evalForm m.sem.ops (m.liftS (renameState p s)) (m.liftS (renameState p s))
-      envP br.postGuard := by
-    have h := (m.evalForm_liftS_rename hfix s s envPre br.postGuard).mpr hpost
-    simpa [envP] using h
-  refine ⟨renameState p t, ?_, ?_⟩
-  · refine ⟨envP, envP, hboundsP, hpreP, ?_, hpostP, ?_⟩
-    · simp only [halloc]
-    · intro v
-      have h := m.evalExpr_liftS_rename hfix s s envPre (br.updates v)
-      have hup := hupdFn v
-      change renameVal p (t v) = _
-      rw [hup]
-      exact h.symm
-  · exact SubgroupSymRule.project_rename hfix t
-
-end Model
 
 /-! ### Section 9: Full `StepBranchRel` orbit simulation -/
 
@@ -13257,41 +8808,6 @@ theorem tblVar_eq_of_viewEq {s1 s2 : RawState (V := V) (sizes := sizes) (A := A)
     have hg : g = m.sp.gAlloc := beq_iff_eq.mp hmask
     subst hg
     exact hEntries i
-
-theorem tblVar_ne_lastVar {s : RawState (V := V) (sizes := sizes) (A := A)}
-    (ht : m.tblTotal s) (hl : m.lastValid s)
-    {lv : V} {emptyKey : Nat} (hlv : m.sp.lastVar = some (lv, emptyKey)) :
-    m.sp.tblVar ≠ lv := by
-  intro heq
-  unfold Model.lastValid at hl
-  rw [hlv, ← heq] at hl
-  rcases hl with hAtom | ⟨k, hKey⟩
-  · have hd := ht.2
-    rw [hAtom] at hd
-    have herr : Val.domain (Val.atom (m.sem.ops.atomVal emptyKey) : Val sizes A) = Val.err := rfl
-    rw [herr] at hd
-    have hchk := m.hcheck
-    unfold checkModel at hchk
-    simp only [Bool.and_eq_true] at hchk
-    have hpos : sizes m.sp.gAlloc > 0 := of_decide_eq_true hchk.1.1.1.1.1.1.1.2
-    have hmem : Val.mem (Val.key (A := A) ⟨m.sp.gAlloc, ⟨0, hpos⟩⟩) (Val.groupSet (singleMask m.sp.gAlloc)) :=
-      (Val.mem_groupSet_iff (A := A) (singleMask m.sp.gAlloc) (Val.key ⟨m.sp.gAlloc, ⟨0, hpos⟩⟩)).mpr
-        ⟨⟨m.sp.gAlloc, ⟨0, hpos⟩⟩, beq_self_eq_true _, rfl⟩
-    rw [← hd] at hmem
-    exact hmem
-  · have hd := ht.2
-    rw [hKey] at hd
-    have herr : Val.domain (m.keyV k) = Val.err := rfl
-    rw [herr] at hd
-    have hchk := m.hcheck
-    unfold checkModel at hchk
-    simp only [Bool.and_eq_true] at hchk
-    have hpos : sizes m.sp.gAlloc > 0 := of_decide_eq_true hchk.1.1.1.1.1.1.1.2
-    have hmem : Val.mem (Val.key (A := A) ⟨m.sp.gAlloc, ⟨0, hpos⟩⟩) (Val.groupSet (singleMask m.sp.gAlloc)) :=
-      (Val.mem_groupSet_iff (A := A) (singleMask m.sp.gAlloc) (Val.key ⟨m.sp.gAlloc, ⟨0, hpos⟩⟩)).mpr
-        ⟨⟨m.sp.gAlloc, ⟨0, hpos⟩⟩, beq_self_eq_true _, rfl⟩
-    rw [← hd] at hmem
-    exact hmem
 
 theorem agree_except_last_of_viewEq {s1 s2 : RawState (V := V) (sizes := sizes) (A := A)}
     (ht1 : m.tblTotal s1) (ht2 : m.tblTotal s2)

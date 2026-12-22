@@ -108,20 +108,6 @@ theorem rank_congr {I : Type} (f g : I → Nat) (is : List I)
   intro i _
   exact Bool.eq_iff_iff.mpr (by simpa using lt i k)
 
-theorem ranks_equivalent {I : Type} (f g : I → Nat) (is : List I)
-    (complete : ∀ i, i ∈ is) :
-    (∀ i, rank (is.map f) (f i) = rank (is.map g) (g i)) ↔
-    (∀ i j, f i ≤ f j ↔ g i ≤ g j) := by
-  constructor
-  · intro h i j
-    have fi : f i ∈ is.map f := List.mem_map.mpr ⟨i, complete i, rfl⟩
-    have fj : f j ∈ is.map f := List.mem_map.mpr ⟨j, complete j, rfl⟩
-    have gi : g i ∈ is.map g := List.mem_map.mpr ⟨i, complete i, rfl⟩
-    have gj : g j ∈ is.map g := List.mem_map.mpr ⟨j, complete j, rfl⟩
-    rw [← rank_le_iff _ _ _ fi fj, ← rank_le_iff _ _ _ gi gj, h i, h j]
-  · intro h i
-    exact rank_congr f g is h i
-
 end TlxOptimization.NestedRule
 set_option autoImplicit false
 namespace TlxOptimization.NestedRule
