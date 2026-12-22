@@ -199,7 +199,7 @@ impl AtomTable {
 mod rank;
 
 use rank::value_has_moved_with_layout;
-pub use rank::{DomMap, RankPlan};
+pub use rank::{for_each_moved_in_value_with_layout, DomMap, RankPlan};
 
 /// Deterministic, allocation-free 64-bit value digest for `Shape::Dyn` orbit
 /// comparison and fingerprinting without interning candidates into `dynval`.

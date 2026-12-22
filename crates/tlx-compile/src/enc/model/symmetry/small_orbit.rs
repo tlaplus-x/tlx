@@ -278,7 +278,7 @@ impl SmallOrbitTable {
         'perm: for p in 0..num_perms {
             let mut less = false;
             if num_groups > 0 {
-                let Some(c0) = self.word_perms[p].eval_le(&self.pool, src0, best0) else { continue 'perm };
+                let Some(c0) = self.pool.eval_le(&self.word_perms[p], src0, best0) else { continue 'perm };
                 less = c0 < best0;
                 cand[off0] = c0;
                 for g in 1..num_groups {
@@ -286,11 +286,11 @@ impl SmallOrbitTable {
                     let wp = &self.word_perms[g * num_perms + p];
                     let c = if !less {
                         let b = best[off];
-                        let Some(c) = wp.eval_le(&self.pool, words[off], b) else { continue 'perm };
+                        let Some(c) = self.pool.eval_le(wp, words[off], b) else { continue 'perm };
                         less = c < b;
                         c
                     } else {
-                        wp.eval(&self.pool, words[off])
+                        self.pool.eval(wp, words[off])
                     };
                     cand[off] = c;
                 }

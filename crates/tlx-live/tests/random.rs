@@ -1,4 +1,4 @@
-//! Randomized cross-check of `check` against brute-force lasso enumeration.
+//! Randomized cross-check of `check_lasso` against brute-force lasso enumeration.
 
 mod common;
 

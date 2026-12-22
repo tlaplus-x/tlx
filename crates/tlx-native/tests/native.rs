@@ -130,61 +130,59 @@ fn loaded_library_keeps_code_and_metadata_alive() {
 }
 
 /// Append C `_Static_assert` checks for `tlx_orbit_ctx` and its `WordPerm`/*Op
-/// structs against Rust `tlx_native::native::Orbit*` (`ARCH-07`).
+/// structs against the shared `tlx_base::abi` types re-exported by `tlx_native::native` (`ARCH-07`).
 fn append_orbit_abi_asserts(probe: &mut String) {
     use std::mem::{align_of, offset_of, size_of};
-    use tlx_native::native::{
-        OrbitByteLutOp, OrbitCtx, OrbitShiftOp, OrbitWideAtomOp, OrbitWordPerm, ORBIT_CTX_ALIGN, ORBIT_CTX_SIZE, ORBIT_MAX_WORDS,
-    };
+    use tlx_native::native::{ByteLutOp, OrbitCtx, ShiftOp, WideAtomOp, WordPerm, ORBIT_CTX_ALIGN, ORBIT_CTX_SIZE, ORBIT_MAX_WORDS};
     probe.push_str(&format!("_Static_assert(TLXC_ORBIT_MAX_WORDS == {ORBIT_MAX_WORDS}u, \"TLXC_ORBIT_MAX_WORDS\");\n"));
     probe.push_str(&format!(
         "_Static_assert(sizeof(tlx_shift_op) == {} && _Alignof(tlx_shift_op) == {}, \"tlx_shift_op\");\n",
-        size_of::<OrbitShiftOp>(),
-        align_of::<OrbitShiftOp>()
+        size_of::<ShiftOp>(),
+        align_of::<ShiftOp>()
     ));
-    for (field, off) in [("src_mask", offset_of!(OrbitShiftOp, src_mask)), ("shift", offset_of!(OrbitShiftOp, shift))] {
+    for (field, off) in [("src_mask", offset_of!(ShiftOp, src_mask)), ("shift", offset_of!(ShiftOp, shift))] {
         probe.push_str(&format!("_Static_assert(offsetof(tlx_shift_op, {field}) == {off}, \"offset of tlx_shift_op.{field}\");\n"));
     }
     probe.push_str(&format!(
         "_Static_assert(sizeof(tlx_byte_lut_op) == {} && _Alignof(tlx_byte_lut_op) == {}, \"tlx_byte_lut_op\");\n",
-        size_of::<OrbitByteLutOp>(),
-        align_of::<OrbitByteLutOp>()
+        size_of::<ByteLutOp>(),
+        align_of::<ByteLutOp>()
     ));
     for (field, off) in [
-        ("lut_idx", offset_of!(OrbitByteLutOp, lut_idx)),
-        ("src_shift", offset_of!(OrbitByteLutOp, src_shift)),
-        ("mask", offset_of!(OrbitByteLutOp, mask)),
-        ("dst_shift", offset_of!(OrbitByteLutOp, dst_shift)),
+        ("lut_idx", offset_of!(ByteLutOp, lut_idx)),
+        ("src_shift", offset_of!(ByteLutOp, src_shift)),
+        ("mask", offset_of!(ByteLutOp, mask)),
+        ("dst_shift", offset_of!(ByteLutOp, dst_shift)),
     ] {
         probe.push_str(&format!("_Static_assert(offsetof(tlx_byte_lut_op, {field}) == {off}, \"offset of tlx_byte_lut_op.{field}\");\n"));
     }
     probe.push_str(&format!(
         "_Static_assert(sizeof(tlx_wide_atom_op) == {} && _Alignof(tlx_wide_atom_op) == {}, \"tlx_wide_atom_op\");\n",
-        size_of::<OrbitWideAtomOp>(),
-        align_of::<OrbitWideAtomOp>()
+        size_of::<WideAtomOp>(),
+        align_of::<WideAtomOp>()
     ));
     for (field, off) in [
-        ("mask", offset_of!(OrbitWideAtomOp, mask)),
-        ("data_offset", offset_of!(OrbitWideAtomOp, data_offset)),
-        ("data_len", offset_of!(OrbitWideAtomOp, data_len)),
-        ("src_shift", offset_of!(OrbitWideAtomOp, src_shift)),
-        ("dst_shift", offset_of!(OrbitWideAtomOp, dst_shift)),
+        ("mask", offset_of!(WideAtomOp, mask)),
+        ("data_offset", offset_of!(WideAtomOp, data_offset)),
+        ("data_len", offset_of!(WideAtomOp, data_len)),
+        ("src_shift", offset_of!(WideAtomOp, src_shift)),
+        ("dst_shift", offset_of!(WideAtomOp, dst_shift)),
     ] {
         probe.push_str(&format!("_Static_assert(offsetof(tlx_wide_atom_op, {field}) == {off}, \"offset of tlx_wide_atom_op.{field}\");\n"));
     }
     probe.push_str(&format!(
         "_Static_assert(sizeof(tlx_word_perm) == {} && _Alignof(tlx_word_perm) == {}, \"tlx_word_perm\");\n",
-        size_of::<OrbitWordPerm>(),
-        align_of::<OrbitWordPerm>()
+        size_of::<WordPerm>(),
+        align_of::<WordPerm>()
     ));
     for (field, off) in [
-        ("fixed_mask", offset_of!(OrbitWordPerm, fixed_mask)),
-        ("shifts_off", offset_of!(OrbitWordPerm, shifts_off)),
-        ("lut8s_off", offset_of!(OrbitWordPerm, lut8s_off)),
-        ("wide_off", offset_of!(OrbitWordPerm, wide_off)),
-        ("shifts_len", offset_of!(OrbitWordPerm, shifts_len)),
-        ("lut8s_len", offset_of!(OrbitWordPerm, lut8s_len)),
-        ("wide_len", offset_of!(OrbitWordPerm, wide_len)),
+        ("fixed_mask", offset_of!(WordPerm, fixed_mask)),
+        ("shifts_off", offset_of!(WordPerm, shifts_off)),
+        ("lut8s_off", offset_of!(WordPerm, lut8s_off)),
+        ("wide_off", offset_of!(WordPerm, wide_off)),
+        ("shifts_len", offset_of!(WordPerm, shifts_len)),
+        ("lut8s_len", offset_of!(WordPerm, lut8s_len)),
+        ("wide_len", offset_of!(WordPerm, wide_len)),
     ] {
         probe.push_str(&format!("_Static_assert(offsetof(tlx_word_perm, {field}) == {off}, \"offset of tlx_word_perm.{field}\");\n"));
     }

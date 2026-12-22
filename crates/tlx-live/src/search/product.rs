@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use crate::recurrence::Condition;
 use crate::tableau::Automaton;
-use crate::{Bits, GraphView, Ids, Offsets};
+use crate::{Bits, CsrView, Ids, Offsets};
 
 use super::automaton::{AutInfo, GraphBfs, NodeMap, Part};
 use super::{Prod, NONE};
@@ -56,8 +56,8 @@ pub(super) struct Check<'a> {
 /// The reachable product in CSR form, without the nodes of waiting states
 /// and with only the edges inside accepting automaton SCCs (see `AutInfo`)
 /// that satisfy the persistence conditions; node ids are in BFS order.
-pub(super) struct Product<'a, G: GraphView> {
-    g: &'a G,
+pub(super) struct Product<'a> {
+    g: &'a CsrView<'a>,
     aut: &'a Automaton,
     info: &'a AutInfo,
     recurrence: &'a [Condition],
@@ -90,7 +90,7 @@ fn span_index(levels: &[(u32, u32)], i: usize, cursor: &mut usize) {
     }
 }
 
-impl<'a, G: GraphView> Product<'a, G> {
+impl<'a> Product<'a> {
     /// Node `(s, q)` with BFS tree parent `parent` at distance `dist`,
     /// added unless it exists: its id, or `None` if `budget` stopped growth.
     #[inline]
@@ -143,12 +143,12 @@ impl<'a, G: GraphView> Product<'a, G> {
     /// `GUARD_EVERY` inserted/expanded nodes or edges) with `0`: None if it
     /// stops construction.
     pub(super) fn build<B: Budget + ?Sized>(
-        g: &'a G,
+        g: &'a CsrView<'a>,
         ck: &'a Check<'a>,
         part: &'a Part,
         bfs: Option<&'a GraphBfs>,
         budget: &mut B,
-    ) -> Option<Product<'a, G>> {
+    ) -> Option<Product<'a>> {
         let (aut, info, recurrence) = (&ck.aut, &ck.info, ck.recur);
         let slots = part.states.len();
         let map_bytes = NodeMap::initial_bytes(g.num_states(), slots);
@@ -308,7 +308,7 @@ pub(super) const GUARD_EVERY: usize = 1 << 16;
 /// The search's arrays per product node (`Search`: region, index, low).
 pub(super) const SEARCH_NODE_BYTES: usize = 12;
 
-impl<G: GraphView> Prod for Product<'_, G> {
+impl Prod for Product<'_> {
     fn len(&self) -> usize {
         self.st.len()
     }

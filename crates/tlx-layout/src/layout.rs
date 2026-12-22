@@ -424,15 +424,6 @@ pub fn bitset_universe(elem: &Shape) -> Option<u64> {
     elem.cardinality().filter(|&n| n <= MAX_BITSET_UNIVERSE)
 }
 
-/// Payload word count of `Shape::Set { elem, max_card, .. }`, excluding any
-/// trailing `SetWitness::Dynamic` word.
-pub fn set_payload_words(elem: &Shape, max_card: usize) -> usize {
-    match bitset_universe(elem) {
-        Some(n) => n.div_ceil(64) as usize,
-        None => 1usize.saturating_add(max_card.saturating_mul(words(elem))),
-    }
-}
-
 /// Dense bitset-indexed encoding of a `Shape::Map` using a precomputed range
 /// [`SlotLayout`], avoiding redundant range shape traversals.
 pub(crate) fn dense_map_dims_with_slot(key: &Shape, range_slot: SlotLayout, witness: FcnWitness) -> Option<MapDims> {

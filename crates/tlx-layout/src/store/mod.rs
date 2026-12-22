@@ -60,7 +60,6 @@ pub use self::symmetry::{
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
-use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -204,66 +203,7 @@ fn mark_full_hit() {
     STORE_FULL_HIT.with(|f| f.set(true));
 }
 
-/// Scoped RAII guard over this thread's `STORE_FULL_HIT` flag (`CODE-12`).
-///
-/// On creation, saves the enclosing `STORE_FULL_HIT` value and clears the flag
-/// to `false` for the guarded operation. On drop — including panic unwinding —
-/// restores the saved value so nested probes and aborted operations cannot leak
-/// a stale store-full signal to subsequent work on the same thread.
-#[must_use = "dropping a FullHitScope immediately restores STORE_FULL_HIT"]
-pub struct FullHitScope {
-    prev: bool,
-    _not_send_sync: PhantomData<*const ()>,
-}
-
-impl FullHitScope {
-    /// Enter a scoped store-full probe, saving the current flag and resetting
-    /// it to `false`.
-    #[inline]
-    pub fn new() -> Self {
-        let prev = STORE_FULL_HIT.with(|f| f.replace(false));
-        Self { prev, _not_send_sync: PhantomData }
-    }
-
-    /// Inspect whether `StoreError::Full` was recorded within this scope.
-    #[inline]
-    pub fn hit(&self) -> bool {
-        peek_full_hit()
-    }
-
-    /// Consume and return whether `StoreError::Full` was recorded within this
-    /// scope, leaving the scope's active flag `false`.
-    #[inline]
-    pub fn take(&self) -> bool {
-        take_full_hit()
-    }
-
-    /// Finish the scope, returning whether `StoreError::Full` was recorded
-    /// within it and restoring the enclosing thread-local flag.
-    #[inline]
-    pub fn finish(self) -> bool {
-        let hit = self.hit();
-        drop(self);
-        hit
-    }
-}
-
-impl Default for FullHitScope {
-    #[inline]
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for FullHitScope {
-    #[inline]
-    fn drop(&mut self) {
-        STORE_FULL_HIT.with(|f| f.set(self.prev));
-    }
-}
-
 /// Clear this thread's recorded store-full flag before an operation.
-/// Prefer `FullHitScope` for new scoped probes (`CODE-12`).
 #[inline]
 pub fn clear_full_hit() {
     STORE_FULL_HIT.with(|f| f.set(false));
@@ -284,7 +224,8 @@ pub fn peek_full_hit() -> bool {
 
 /// Drop all cached thawed `Value` entries in this thread's `THAWED` and `ROOTS`
 /// caches immediately (`CODE-15`).
-pub fn clear_thaw_caches() {
+#[cfg(test)]
+pub(crate) fn clear_thaw_caches() {
     THAWED.with(|c| c.borrow_mut().clear());
     ROOTS.with(|c| c.borrow_mut().clear());
 }

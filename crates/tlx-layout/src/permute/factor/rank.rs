@@ -604,7 +604,7 @@ pub(super) fn value_has_moved_with_layout(v: &Value, layout: &ScalarsetLayout, f
         .is_break()
 }
 
-fn for_each_moved_in_value_with_layout(v: &Value, layout: &ScalarsetLayout, fg: &FactorGroupSpec, f: &mut impl FnMut(usize, usize)) {
+pub fn for_each_moved_in_value_with_layout(v: &Value, layout: &ScalarsetLayout, fg: &FactorGroupSpec, f: &mut impl FnMut(usize, usize)) {
     use std::ops::ControlFlow;
     let _ = layout.visit_sym_atoms(v, &mut |atom| match atom {
         Some(a) => {

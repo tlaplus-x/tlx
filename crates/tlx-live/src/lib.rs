@@ -3,9 +3,9 @@
 //!
 //! The caller supplies the reachable state graph with all atomic predicates
 //! already evaluated (state atoms per state, action atoms per edge) plus a
-//! temporal property and fairness constraints. [`check`] decides whether
-//! every fair behavior satisfies the property and otherwise returns a lasso
-//! counterexample.
+//! temporal property and fairness constraints. [`check_lasso_csr`] decides
+//! whether every fair behavior satisfies the property and otherwise returns a
+//! lasso counterexample.
 //!
 //! - `tableau`: ¬property in negation normal form → generalized Büchi
 //!   automaton (GPVW-style tableau);
@@ -21,7 +21,7 @@ mod search;
 mod tableau;
 mod tlc;
 
-pub(crate) use graph::GraphView;
+pub(crate) use graph::CsrView;
 pub use graph::{Bits, Csr, Ids, Offsets, SliceBuf, Stutter};
 pub use normal::{branches, is_tautology, needs_cycle_conditions};
 pub use tlc::{
@@ -88,28 +88,13 @@ pub struct Graph {
     pub edges: Vec<Vec<(u32, Bits)>>,
 }
 
-/// A behavior violating the property: `prefix` from an initial state, then
-/// `cycle` repeated forever (the last state of `cycle` steps back to
-/// `cycle[0]`; the last prefix state steps to `cycle[0]`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Counterexample {
-    pub prefix: Vec<u32>,
-    pub cycle: Vec<u32>,
-}
-
-/// A counterexample that also names the edge taken at each position:
+/// A counterexample that names the state and edge taken at each position:
 /// each entry is `(state, i)` where `edges[state][i]` is the step leaving that
 /// position (so parallel edges with different action bits are disambiguated).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lasso {
     pub prefix: Vec<(u32, u32)>,
     pub cycle: Vec<(u32, u32)>,
-}
-
-impl From<Lasso> for Counterexample {
-    fn from(l: Lasso) -> Self {
-        Counterexample { prefix: l.prefix.into_iter().map(|(s, _)| s).collect(), cycle: l.cycle.into_iter().map(|(s, _)| s).collect() }
-    }
 }
 
 /// Like [`check_lasso`], on a graph in CSR form.
@@ -219,12 +204,8 @@ fn check_lasso_csr_stats_mode(
 }
 
 /// `Ok(())` if every behavior of the graph (infinite path from an initial
-/// state) that satisfies all fairness constraints satisfies `prop`.
-pub fn check(g: &Graph, prop: &Ltl, fairness: &[Fairness]) -> Result<(), Counterexample> {
-    check_lasso(g, prop, fairness).map_err(Counterexample::from)
-}
-
-/// Like [`check`], but the counterexample records the edge taken at every step.
+/// state) that satisfies all fairness constraints satisfies `prop`; otherwise
+/// a [`Lasso`] counterexample naming the edge taken at every step.
 pub fn check_lasso(g: &Graph, prop: &Ltl, fairness: &[Fairness]) -> Result<(), Lasso> {
     check_lasso_within(g, prop, fairness, &mut |_, _, _| true).unwrap_or(Ok(()))
 }
@@ -237,11 +218,7 @@ pub fn check_lasso_within(
     within: &mut (dyn FnMut(usize, usize, usize) -> bool + Send),
 ) -> Result<Result<(), Lasso>, Exhausted> {
     assert_eq!(g.state_bits.len(), g.edges.len(), "one bitset and one edge list per state");
-    match search::find_fair_accepting(g, prop, fairness, 1, within, &mut CheckStats::default(), true) {
-        Ok(Some(l)) => Ok(Err(l)),
-        Ok(None) => Ok(Ok(())),
-        Err(()) => Err(Exhausted),
-    }
+    check_lasso_csr_within(&Csr::from_graph(g), prop, fairness, within)
 }
 
 /// Whether `prop` holds on the lasso whose position `i` has the state-atom

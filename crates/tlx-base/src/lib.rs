@@ -2,6 +2,7 @@
 //! used by several crates. A leaf crate:
 //! it depends on no tlx crate.
 
+pub mod abi;
 pub mod bytes;
 pub mod counter;
 pub mod diag;

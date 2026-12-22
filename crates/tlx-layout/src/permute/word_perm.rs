@@ -8,143 +8,14 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::hash::Hash;
-use std::mem::{align_of, offset_of, size_of};
+use std::mem::size_of;
 use std::sync::Arc;
+
+pub use tlx_base::abi::{ByteLutOp, ShiftOp, WideAtomOp, WordPerm};
 
 use crate::pack::{bit_mask, bits_for_max, BitPos};
 
 use super::{FlatOp, PermPlan};
-
-/// Signed bit-shift operation in a [`WordPerm`] (`tlx_shift_op` in `tlx_abi.h`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ShiftOp {
-    pub src_mask: u64,
-    pub shift: i8,
-    pub _pad: [u8; 7],
-}
-
-/// 8-bit byte-gather LUT operation in a [`WordPerm`] (`tlx_byte_lut_op` in `tlx_abi.h`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ByteLutOp {
-    pub lut_idx: u32,
-    pub src_shift: u8,
-    pub mask: u8,
-    pub dst_shift: u8,
-    pub _pad: u8,
-}
-
-/// Wide (`> 8`-bit) atom lookup operation in a [`WordPerm`] (`tlx_wide_atom_op` in `tlx_abi.h`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WideAtomOp {
-    pub mask: u64,
-    pub data_offset: u32,
-    pub data_len: u32,
-    pub src_shift: u8,
-    pub dst_shift: u8,
-    pub _pad: [u8; 6],
-}
-
-/// Straight-line permutation kernel for one 64-bit word (`tlx_word_perm` in `tlx_abi.h`).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WordPerm {
-    pub fixed_mask: u64,
-    pub shifts_off: u32,
-    pub lut8s_off: u32,
-    pub wide_off: u32,
-    pub shifts_len: u8,
-    pub lut8s_len: u8,
-    pub wide_len: u8,
-    pub _pad: u8,
-}
-
-const _: () = {
-    assert!(size_of::<ShiftOp>() == 16 && align_of::<ShiftOp>() == 8);
-    assert!(offset_of!(ShiftOp, src_mask) == 0);
-    assert!(offset_of!(ShiftOp, shift) == 8);
-
-    assert!(size_of::<ByteLutOp>() == 8 && align_of::<ByteLutOp>() == 4);
-    assert!(offset_of!(ByteLutOp, lut_idx) == 0);
-    assert!(offset_of!(ByteLutOp, src_shift) == 4);
-    assert!(offset_of!(ByteLutOp, mask) == 5);
-    assert!(offset_of!(ByteLutOp, dst_shift) == 6);
-
-    assert!(size_of::<WideAtomOp>() == 24 && align_of::<WideAtomOp>() == 8);
-    assert!(offset_of!(WideAtomOp, mask) == 0);
-    assert!(offset_of!(WideAtomOp, data_offset) == 8);
-    assert!(offset_of!(WideAtomOp, data_len) == 12);
-    assert!(offset_of!(WideAtomOp, src_shift) == 16);
-    assert!(offset_of!(WideAtomOp, dst_shift) == 17);
-
-    assert!(size_of::<WordPerm>() == 24 && align_of::<WordPerm>() == 8);
-    assert!(offset_of!(WordPerm, fixed_mask) == 0);
-    assert!(offset_of!(WordPerm, shifts_off) == 8);
-    assert!(offset_of!(WordPerm, lut8s_off) == 12);
-    assert!(offset_of!(WordPerm, wide_off) == 16);
-    assert!(offset_of!(WordPerm, shifts_len) == 20);
-    assert!(offset_of!(WordPerm, lut8s_len) == 21);
-    assert!(offset_of!(WordPerm, wide_len) == 22);
-};
-
-impl WordPerm {
-    pub const IDENTITY: Self =
-        Self { fixed_mask: u64::MAX, shifts_off: 0, lut8s_off: 0, wide_off: 0, shifts_len: 0, lut8s_len: 0, wide_len: 0, _pad: 0 };
-
-    #[inline(always)]
-    pub fn eval(&self, pool: &WordPermPool, src: u64) -> u64 {
-        self.eval_impl::<false>(pool, src, u64::MAX).unwrap_or(0)
-    }
-
-    /// Evaluate on `src`, aborting as soon as monotone `acc > best`.
-    #[inline(always)]
-    pub fn eval_le(&self, pool: &WordPermPool, src: u64, best: u64) -> Option<u64> {
-        self.eval_impl::<true>(pool, src, best)
-    }
-
-    #[inline(always)]
-    fn eval_impl<const PRUNE: bool>(&self, pool: &WordPermPool, src: u64, best: u64) -> Option<u64> {
-        let mut acc = src & self.fixed_mask;
-        if PRUNE && acc > best {
-            return None;
-        }
-        if self.shifts_len != 0 {
-            let (s0, n) = (self.shifts_off as usize, self.shifts_len as usize);
-            for op in &pool.shifts[s0..s0 + n] {
-                let b = src & op.src_mask;
-                acc |= if op.shift > 0 { b << (op.shift as u32) } else { b >> ((-op.shift) as u32) };
-            }
-            if PRUNE && acc > best {
-                return None;
-            }
-        }
-        if self.lut8s_len != 0 {
-            let (l0, n) = (self.lut8s_off as usize, self.lut8s_len as usize);
-            let data = pool.lut8_data.as_slice();
-            for op in &pool.lut8s[l0..l0 + n] {
-                acc |= (data[op.lut_idx as usize][((src >> op.src_shift) as u8 & op.mask) as usize] as u64) << op.dst_shift;
-                if PRUNE && acc > best {
-                    return None;
-                }
-            }
-        }
-        if self.wide_len != 0 {
-            let (w0, n) = (self.wide_off as usize, self.wide_len as usize);
-            for op in &pool.wide_ops[w0..w0 + n] {
-                let base = op.data_offset as usize;
-                let len = op.data_len as usize;
-                let idx = ((src >> op.src_shift) & op.mask) as usize;
-                acc |= pool.wide_data[base..base + len][idx] << op.dst_shift;
-                if PRUNE && acc > best {
-                    return None;
-                }
-            }
-        }
-        Some(acc)
-    }
-}
 
 /// Shared flat backing storage for compiled [`WordPerm`]s.
 #[derive(Default)]
@@ -157,6 +28,57 @@ pub struct WordPermPool {
 }
 
 impl WordPermPool {
+    #[inline(always)]
+    pub fn eval(&self, wp: &WordPerm, src: u64) -> u64 {
+        self.eval_impl::<false>(wp, src, u64::MAX).unwrap_or(0)
+    }
+
+    /// Evaluate `wp` on `src`, aborting as soon as monotone `acc > best`.
+    #[inline(always)]
+    pub fn eval_le(&self, wp: &WordPerm, src: u64, best: u64) -> Option<u64> {
+        self.eval_impl::<true>(wp, src, best)
+    }
+
+    #[inline(always)]
+    fn eval_impl<const PRUNE: bool>(&self, wp: &WordPerm, src: u64, best: u64) -> Option<u64> {
+        let mut acc = src & wp.fixed_mask;
+        if PRUNE && acc > best {
+            return None;
+        }
+        if wp.shifts_len != 0 {
+            let (s0, n) = (wp.shifts_off as usize, wp.shifts_len as usize);
+            for op in &self.shifts[s0..s0 + n] {
+                let b = src & op.src_mask;
+                acc |= if op.shift > 0 { b << (op.shift as u32) } else { b >> ((-op.shift) as u32) };
+            }
+            if PRUNE && acc > best {
+                return None;
+            }
+        }
+        if wp.lut8s_len != 0 {
+            let (l0, n) = (wp.lut8s_off as usize, wp.lut8s_len as usize);
+            let data = self.lut8_data.as_slice();
+            for op in &self.lut8s[l0..l0 + n] {
+                acc |= (data[op.lut_idx as usize][((src >> op.src_shift) as u8 & op.mask) as usize] as u64) << op.dst_shift;
+                if PRUNE && acc > best {
+                    return None;
+                }
+            }
+        }
+        if wp.wide_len != 0 {
+            let (w0, n) = (wp.wide_off as usize, wp.wide_len as usize);
+            for op in &self.wide_ops[w0..w0 + n] {
+                let base = op.data_offset as usize;
+                let len = op.data_len as usize;
+                let idx = ((src >> op.src_shift) & op.mask) as usize;
+                acc |= self.wide_data[base..base + len][idx] << op.dst_shift;
+                if PRUNE && acc > best {
+                    return None;
+                }
+            }
+        }
+        Some(acc)
+    }
     #[inline(always)]
     pub fn shifts(&self) -> &[ShiftOp] {
         &self.shifts

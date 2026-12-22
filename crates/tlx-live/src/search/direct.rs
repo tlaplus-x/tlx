@@ -14,7 +14,7 @@ use std::ops::Range;
 
 use crate::recurrence::Condition;
 use crate::tableau::Automaton;
-use crate::{Bits, CheckStats, Fairness, GraphView, Lasso};
+use crate::{Bits, CheckStats, CsrView, Fairness, Lasso};
 
 use super::accepting::Search;
 use super::product::{lits_hold, Budget, Check, GUARD_EVERY, SEARCH_NODE_BYTES};
@@ -27,8 +27,8 @@ use super::{Prod, NONE};
 /// whose action atoms satisfy `q`'s literals and whose target satisfies its
 /// state atoms; only the graph states reached that way from `g.init()` are
 /// live.
-pub(super) struct DirectProd<'a, G: GraphView> {
-    g: &'a G,
+pub(super) struct DirectProd<'a> {
+    g: &'a CsrView<'a>,
     aut: &'a Automaton,
     q: u32,
     recurrence: &'a [Condition],
@@ -47,7 +47,7 @@ fn set(words: &mut [u64], v: u32) {
     words[v as usize / 64] |= 1 << (v % 64);
 }
 
-impl<G: GraphView> DirectProd<'_, G> {
+impl DirectProd<'_> {
     /// The automaton state of every product node.
     #[inline]
     fn a(&self) -> &crate::tableau::AState {
@@ -64,7 +64,7 @@ impl<G: GraphView> DirectProd<'_, G> {
     }
 }
 
-impl<G: GraphView> Prod for DirectProd<'_, G> {
+impl Prod for DirectProd<'_> {
     fn len(&self) -> usize {
         self.g.num_states()
     }
@@ -136,8 +136,8 @@ pub(super) enum Run {
 
 /// Builds and searches part `k` (its one automaton state `q`) directly over
 /// `g`. See `Product::build` for the product it replaces.
-pub(super) fn run_part<'a, G: GraphView, B: Budget + ?Sized>(
-    g: &'a G,
+pub(super) fn run_part<'a, B: Budget + ?Sized>(
+    g: &'a CsrView<'a>,
     ck: &'a Check<'_>,
     q: u32,
     fair: &[Fairness],
@@ -231,8 +231,8 @@ pub(super) fn run_part<'a, G: GraphView, B: Budget + ?Sized>(
 /// Marks the graph states reachable through `a`'s literals from the initial
 /// states, in `reached`; returns their number and the number of steps that
 /// also satisfy the persistence conditions (the product's edges).
-fn reach<G: GraphView, B: Budget + ?Sized>(
-    g: &G,
+fn reach<B: Budget + ?Sized>(
+    g: &CsrView<'_>,
     a: &crate::tableau::AState,
     persist: &[Condition],
     reached: &mut [u64],
@@ -279,9 +279,9 @@ fn reach<G: GraphView, B: Budget + ?Sized>(
 /// the same steps as [`reach`] from the initial states, to the nearest node
 /// of region `r`, recording the step into each state (the SCC is reached, so
 /// this succeeds).
-fn prefix<G: GraphView>(
-    p: &DirectProd<'_, G>,
-    s: &Search<'_, DirectProd<'_, G>>,
+fn prefix(
+    p: &DirectProd<'_>,
+    s: &Search<'_, DirectProd<'_>>,
     r: u32,
     mut parent: Vec<(u32, u32)>,
     mut seen: Vec<u64>,

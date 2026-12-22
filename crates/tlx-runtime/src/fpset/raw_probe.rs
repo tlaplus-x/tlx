@@ -19,39 +19,20 @@
 use std::marker::PhantomData;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub use tlx_base::abi::{
+    COMPACT_LINE_LO_OFFSET, COMPACT_LINE_SIZE, COMPACT_PUBLISHED_BASE, COMPACT_SLOTS_PER_LINE, PROBE_CAP, PROBE_COMPACT48, PROBE_NONE,
+    PROBE_RAW64,
+};
+
 use super::table::{Line, Storage, Table, PUBLISHED_BASE, SLOTS_48};
 use super::FpSet;
 
-/// Probe mode tag: pre-filtering disabled.
-pub const PROBE_NONE: u8 = 0;
-/// Probe mode tag: `Raw64` (`AtomicU64` slot array).
-pub const PROBE_RAW64: u8 = 1;
-/// Probe mode tag: `Compact48` (64-byte cache-line quotiented `Line` array).
-pub const PROBE_COMPACT48: u8 = 2;
-
-/// Maximum linear probe steps performed by the read-only pre-filter before
-/// conservatively falling through to `FpSet::insert_by`. Strictly below the
-/// minimum `Compact::d_inline_max` (`29`), so inline header tags never reach
-/// the displacement-overflow tag `d_max_tag`.
-pub const PROBE_CAP: usize = 8;
-
-/// `Compact48` slots per 64-byte cache line (authoritative schema constant).
-pub const COMPACT_SLOTS_PER_LINE: usize = SLOTS_48;
-/// `Compact48` minimum published header value (authoritative schema constant).
-pub const COMPACT_PUBLISHED_BASE: u16 = PUBLISHED_BASE;
-/// `Compact48` cache-line block size in bytes.
-pub const COMPACT_LINE_SIZE: usize = std::mem::size_of::<Line>();
-/// Byte offset of `Line::lo` within `Line`.
-pub const COMPACT_LINE_LO_OFFSET: usize = std::mem::offset_of!(Line, lo);
-
 const _: () = {
-    assert!(PROBE_NONE == 0 && PROBE_RAW64 == 1 && PROBE_COMPACT48 == 2);
-    assert!(PROBE_CAP > 0 && PROBE_CAP <= 28, "PROBE_CAP must stay strictly below Compact::d_inline_max (min 29)");
-    assert!(COMPACT_SLOTS_PER_LINE == 10);
-    assert!(COMPACT_PUBLISHED_BASE == 4096);
-    assert!(COMPACT_LINE_SIZE == 64);
+    assert!(SLOTS_48 == COMPACT_SLOTS_PER_LINE);
+    assert!(PUBLISHED_BASE == COMPACT_PUBLISHED_BASE);
+    assert!(std::mem::size_of::<Line>() == COMPACT_LINE_SIZE);
     assert!(std::mem::offset_of!(Line, hi) == 0);
-    assert!(COMPACT_LINE_LO_OFFSET == 24);
+    assert!(std::mem::offset_of!(Line, lo) == COMPACT_LINE_LO_OFFSET);
     assert!(encode_fp(0) == 1);
     assert!(encode_fp(1) == 1);
     assert!(encode_fp(u64::MAX) == u64::MAX);

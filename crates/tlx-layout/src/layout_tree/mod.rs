@@ -535,7 +535,8 @@ impl LayoutNode {
     }
 
     /// The key node of a map shape.
-    pub fn map_key_node(&self) -> Option<&LayoutNode> {
+    #[cfg(test)]
+    pub(crate) fn map_key_node(&self) -> Option<&LayoutNode> {
         match &self.kind {
             Kind::Map { key, .. } => Some(key),
             _ => None,

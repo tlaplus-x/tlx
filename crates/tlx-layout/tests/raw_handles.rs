@@ -1,9 +1,15 @@
+use std::sync::RwLock;
+
+use tlx_layout::dynval;
+use tlx_value::{intern, Sym, Value};
+
+/// Serializes `checked_raw_handle_rejects_unwritten_slot_in_allocated_segment`
+/// (which probes `intern::len()`) against sibling tests that intern symbols.
+static SYM_LOCK: RwLock<()> = RwLock::new(());
+
 fn catch<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f))
 }
-
-use tlx_layout::dynval;
-use tlx_value::{Sym, Value};
 
 #[test]
 fn checked_store_handles_reject_noncanonical_booleans() {
@@ -14,6 +20,7 @@ fn checked_store_handles_reject_noncanonical_booleans() {
 
 #[test]
 fn checked_store_raw_boundary() {
+    let _sym = SYM_LOCK.read().unwrap_or_else(|e| e.into_inner());
     use tlx_layout::store::{cmp_tlc, eq_tlc, RefOpError, Store};
     let s = Store::new(usize::MAX);
     let other = Store::new(usize::MAX);
@@ -46,6 +53,7 @@ fn checked_store_raw_boundary() {
 
 #[test]
 fn checked_store_round_trip_and_publication() {
+    let _sym = SYM_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let s = tlx_layout::store::Store::new(usize::MAX);
     for v in [
         Value::str("store-raw-string"),
@@ -86,6 +94,7 @@ fn checked_store_round_trip_and_publication() {
 
 #[test]
 fn checked_raw_handles_reject_invalid_symbols_and_tags() {
+    let _sym = SYM_LOCK.read().unwrap_or_else(|e| e.into_inner());
     Sym::new("raw-handle-live");
     let invalid_id = u32::MAX as u64;
     for h in [0, (invalid_id << 3) | 1, (invalid_id << 3) | 2, u64::MAX, 5, 6, 7, 19] {
@@ -95,6 +104,7 @@ fn checked_raw_handles_reject_invalid_symbols_and_tags() {
 
 #[test]
 fn checked_raw_handles_round_trip() {
+    let _sym = SYM_LOCK.read().unwrap_or_else(|e| e.into_inner());
     for v in [
         Value::str("raw-handle-string"),
         Value::ModelValue(Sym::new("raw_handle_model")),
@@ -111,6 +121,7 @@ fn checked_raw_handles_round_trip() {
 
 #[test]
 fn checked_layouts_reject_nested_invalid_handles() {
+    let _sym = SYM_LOCK.read().unwrap_or_else(|e| e.into_inner());
     use tlx_layout::{FcnWitness, Layout, LayoutNode, Shape};
     let bad = (u32::MAX as u64) << 3 | 1;
     let cases = [
@@ -193,6 +204,7 @@ fn checked_transcode_and_permutation_reject_invalid_handles() {
 
 #[test]
 fn checked_handles_publish_across_threads_and_restore() {
+    let _sym = SYM_LOCK.read().unwrap_or_else(|e| e.into_inner());
     let count = if cfg!(miri) { 4 } else { 32 };
     let first = tlx_value::intern::len() as u32;
     std::thread::scope(|scope| {
@@ -225,6 +237,7 @@ fn checked_handles_publish_across_threads_and_restore() {
 
 #[test]
 fn scalar_schema_bits_range_and_encoding_are_pinned() {
+    let _sym = SYM_LOCK.read().unwrap_or_else(|e| e.into_inner());
     use tlx_layout::scalar;
     // The C and JIT backends emit these numbers as literals derived from
     // these constants (ARCH-07): pin the values, so any change to the
@@ -271,6 +284,7 @@ fn scalar_schema_bits_range_and_encoding_are_pinned() {
 
 #[test]
 fn scalar_handles_agree_across_the_two_tables() {
+    let _sym = SYM_LOCK.read().unwrap_or_else(|e| e.into_inner());
     use tlx_layout::scalar;
     let s = tlx_layout::store::Store::new(usize::MAX);
     for v in [
@@ -299,5 +313,26 @@ fn scalar_handles_agree_across_the_two_tables() {
     for v in [Value::Int(scalar::IMM_INT), Value::Int(-scalar::IMM_INT - 1), Value::Int(i64::MAX), Value::tuple(vec![Value::Int(1)])] {
         assert!(!scalar::is_immediate(dynval::intern(&v)));
         assert!(!scalar::is_immediate(s.freeze(&v).unwrap()));
+    }
+}
+
+/// An allocated symbol segment must not make its unwritten slots valid.
+#[test]
+fn checked_raw_handle_rejects_unwritten_slot_in_allocated_segment() {
+    let _sym = SYM_LOCK.write().unwrap_or_else(|e| e.into_inner());
+    use tlx_layout::{LayoutNode, Shape};
+    Sym::new("allocated-segment-0");
+    let mut next = intern::len();
+    // A segment starts at 2^k - 1. Leave next inside the last allocated
+    // segment, rather than at the beginning of an unallocated one.
+    while (next + 1).is_power_of_two() {
+        Sym::new(&format!("allocated-segment-{next}"));
+        next = intern::len();
+    }
+    assert!(Sym::try_from_id(next as u32).is_none());
+    for tag in [1, 2] {
+        let raw = (next as u64) << 3 | tag;
+        assert!(dynval::try_lookup(raw).is_none());
+        assert!(LayoutNode::new(&Shape::Dyn).validate_words(&[raw]).is_err());
     }
 }
