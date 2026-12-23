@@ -364,6 +364,134 @@ fn has_interp_and_loop(x: &Expr) -> (bool, bool) {
     acc
 }
 
+/// Visit the strictly evaluated direct sub-expressions of `e` in exact runtime
+/// evaluation order, skipping conditionally evaluated subtrees (`If` branches,
+/// short-circuited `And`/`Or` tails, `ExceptIndex`/`MapPut`/`SortedMapPut`
+/// update values, `Enabled`, `Interp`, and loop bodies).
+///
+/// `f` returns `true` to continue to subsequent siblings or `false` to stop
+/// early. Exhaustive over [`ExprKind`] (`CODE-18`) so any new variant must
+/// declare its runtime evaluation order explicitly.
+fn visit_strict_children_mut(e: &mut Expr, mut f: impl FnMut(&mut Expr) -> bool) {
+    use ExprKind as K;
+    match &mut *e.kind {
+        K::Const(_)
+        | K::ConstWords(_)
+        | K::ConstElems { .. }
+        | K::Fail(_)
+        | K::Var(_)
+        | K::NextVar(_)
+        | K::Temp(_)
+        | K::Enabled(_)
+        | K::Interp { .. } => {}
+
+        K::Not(x)
+        | K::Neg(x)
+        | K::Convert(x)
+        | K::Subsets { set: x, .. }
+        | K::BitCard(x)
+        | K::Rank(x)
+        | K::SeqLen(x)
+        | K::ValField(x, _)
+        | K::RefElems(x)
+        | K::SortedMapDom(x)
+        | K::Slice { base: x, .. }
+        | K::SeqTail { base: x, .. }
+        | K::UnionField { base: x, .. }
+        | K::UnionFieldInt { base: x, .. }
+        | K::RankFlat { x, .. }
+        | K::Lookup { x, .. }
+        | K::Recode { x, .. }
+        | K::RankUnion { x, .. }
+        | K::OrderedSet { set: x, .. }
+        | K::SortedMapKeys { map: x, .. }
+        | K::If(x, _, _)
+        | K::Exists { set: x, .. }
+        | K::Forall { set: x, .. }
+        | K::Choose { set: x, .. }
+        | K::Filter { set: x, .. }
+        | K::SeqFilter { seq: x, .. }
+        | K::Collect { set: x, .. }
+        | K::Fold { set: x, .. }
+        | K::UnionFold { set: x, .. }
+        | K::MapSet { set: x, .. }
+        | K::MapBuild { set: x, .. }
+        | K::SortedMapBuild { set: x, .. } => {
+            let _ = f(x);
+        }
+
+        K::And(xs) | K::Or(xs) => {
+            if let Some(x) = xs.first_mut() {
+                let _ = f(x);
+            }
+        }
+
+        // Strict binary evaluation order: `a` runs before `b` in runtime
+        // execution. `MapPut` evaluates `rank` before `base` across closure,
+        // JIT, and C backends; `ExceptIndex`, `MapPut`, and `SortedMapPut`
+        // evaluate `value` conditionally and therefore omit it here.
+        K::Let { value: a, body: b, .. }
+        | K::IterFold { init: a, set: b, .. }
+        | K::IntBin(_, a, b)
+        | K::IntCmp(_, a, b)
+        | K::Eq(a, b)
+        | K::Apply(a, b)
+        | K::BitSetOp(_, a, b)
+        | K::IntRange(a, b)
+        | K::Index { base: a, arg: b, .. }
+        | K::SeqIndex { base: a, arg: b, .. }
+        | K::ExceptAt { base: a, value: b, .. }
+        | K::ExceptIndex { base: a, arg: b, .. }
+        | K::SeqAppend { base: a, value: b, .. }
+        | K::SeqConcat { a, b, .. }
+        | K::BitMember { set: a, rank: b }
+        | K::SortedMember { set: a, elem: b, .. }
+        | K::SortedInsert { set: a, elem: b, .. }
+        | K::SortedOp { a, b, .. }
+        | K::MapGet { base: a, rank: b }
+        | K::MapDel { base: a, rank: b, .. }
+        | K::MapMerge(a, b)
+        | K::MapPut { rank: a, base: b, .. }
+        | K::SortedMapGet { base: a, key: b }
+        | K::SortedMapMember { base: a, key: b }
+        | K::SortedMapDel { base: a, key: b, .. }
+        | K::SortedMapPut { base: a, key: b, .. }
+        | K::SortedMapMerge(a, b) => {
+            if f(a) {
+                let _ = f(b);
+            }
+        }
+
+        K::SeqSub { base: a, lo: b, hi: c, .. } => {
+            if f(a) && f(b) {
+                let _ = f(c);
+            }
+        }
+
+        K::Tuple(xs)
+        | K::Concat(xs)
+        | K::Pack { parts: xs, .. }
+        | K::BitSet(xs)
+        | K::ValOp { args: xs, .. }
+        | K::RefOp { args: xs, .. }
+        | K::Call { args: xs, .. } => {
+            for x in xs {
+                if !f(x) {
+                    break;
+                }
+            }
+        }
+
+        K::BoolLut { inputs, .. } => {
+            for x in inputs.iter_mut() {
+                if !f(x) {
+                    break;
+                }
+            }
+        }
+    }
+}
+
 /// `w` (a boxed value) in representation `ty`.
 fn in_repr(w: Expr, ty: Ty) -> Expr {
     if ty == Ty::Val {
@@ -487,12 +615,25 @@ impl Lowerer<'_> {
         self.share_ranks(e);
     }
 
+    /// Whether `e` is guaranteed not to raise a runtime error, extending
+    /// [`Self::total_filter_predicate`] with infallible `-> Ty::Val` boxing
+    /// conversions and `Tuple` wrappers whose elements are all infallible.
+    fn expr_infallible_for_order(&mut self, e: &Expr) -> bool {
+        if self.total_filter_predicate(e) {
+            return true;
+        }
+        match &*e.kind {
+            ExprKind::Convert(inner) if e.ty == Ty::Val => self.expr_infallible_for_order(inner),
+            ExprKind::Tuple(xs) => xs.iter().all(|x| self.expr_infallible_for_order(x)),
+            _ => false,
+        }
+    }
+
     /// Typed loop-invariant expressions that loop themselves or call a
     /// compiled function (`Max(S)` in the body of a `CHOOSE`) are
     /// computed once before the binding construct, as R9 hoists regions:
-    /// only from strict positions of the body (every conjunct of a
-    /// `CHOOSE` body: an element is chosen only if they all hold), and only
-    /// when the source has an element.
+    /// only from strict positions of the body (plus provably total conjuncts
+    /// of a `CHOOSE` body), and only when the source has an element.
     pub(super) fn hoist_typed(&mut self, e: &mut Expr) {
         e.for_each_child_mut(&mut |c| self.hoist_typed(c));
         let Some(lp) = e.loop_parts() else { return };
@@ -508,9 +649,15 @@ impl Lowerer<'_> {
         }
         let all_conjuncts = matches!(&*e.kind, ExprKind::Choose { .. });
         let mut hoisted: Vec<(Temp, Expr)> = Vec::new();
+        let mut require_total = false;
         {
             let mut lp = e.loop_parts_mut().expect("binding construct");
-            lp.for_each_strict_body_mut(|b| self.extract_typed(b, &bound, &mut hoisted, all_conjuncts));
+            lp.for_each_strict_body_mut(|b| {
+                self.extract_typed(b, &bound, &mut hoisted, all_conjuncts, require_total);
+                if !require_total && !self.expr_infallible_for_order(b) {
+                    require_total = true;
+                }
+            });
         }
         if !hoisted.is_empty() {
             self.wrap_hoisted(e, hoisted);
@@ -520,41 +667,43 @@ impl Lowerer<'_> {
     /// Move the typed loop-invariant expressions worth computing once in
     /// strict position of `e` (the body of a binding construct binding
     /// `bound`; with `all_conjuncts`, a `CHOOSE` body) to `out`, leaving
-    /// temps.
-    fn extract_typed(&mut self, e: &mut Expr, bound: &HashSet<Temp>, out: &mut Vec<(Temp, Expr)>, all_conjuncts: bool) {
-        use ExprKind as K;
-        if typed_invariant(e) && !free_temps(e).iter().any(|t| bound.contains(t)) && !self.ir_volatile(e) {
+    /// temps. When `require_total` is true, only provably total expressions
+    /// (`total_filter_predicate`) may be hoisted so earlier failures or
+    /// short-circuiting guards are never bypassed.
+    fn extract_typed(
+        &mut self,
+        e: &mut Expr,
+        bound: &HashSet<Temp>,
+        out: &mut Vec<(Temp, Expr)>,
+        all_conjuncts: bool,
+        require_total: bool,
+    ) {
+        if typed_invariant(e)
+            && !free_temps(e).iter().any(|t| bound.contains(t))
+            && !self.ir_volatile(e)
+            && (!require_total || self.total_filter_predicate(e))
+        {
             let t = self.temp(e.ty);
             let r = std::mem::replace(e, temp_ref(e.ty, t));
             out.push((t, r));
             return;
         }
-        if let Some(lp) = e.loop_parts_mut() {
-            if let Some(init) = lp.init {
-                self.extract_typed(init, bound, out, false);
-            }
-            self.extract_typed(lp.source, bound, out, false);
-            return;
-        }
-        match &mut *e.kind {
-            K::And(xs) if all_conjuncts => xs.iter_mut().for_each(|x| self.extract_typed(x, bound, out, true)),
-            K::And(xs) | K::Or(xs) => {
-                if let Some(x) = xs.first_mut() {
-                    self.extract_typed(x, bound, out, false);
+        if all_conjuncts {
+            if let ExprKind::And(xs) = &mut *e.kind {
+                for (i, x) in xs.iter_mut().enumerate() {
+                    self.extract_typed(x, bound, out, true, require_total || i > 0);
                 }
+                return;
             }
-            K::If(c, _, _) => self.extract_typed(c, bound, out, false),
-            K::MapPut { base, rank, .. } => {
-                self.extract_typed(base, bound, out, false);
-                self.extract_typed(rank, bound, out, false);
-            }
-            K::SortedMapPut { base, key, .. } => {
-                self.extract_typed(base, bound, out, false);
-                self.extract_typed(key, bound, out, false);
-            }
-            K::Enabled(_) | K::Interp { .. } => {}
-            _ => e.for_each_child_mut(&mut |c| self.extract_typed(c, bound, out, false)),
         }
+        let mut child_require_total = require_total;
+        visit_strict_children_mut(e, |c| {
+            self.extract_typed(c, bound, out, false, child_require_total);
+            if !child_require_total && !self.expr_infallible_for_order(c) {
+                child_require_total = true;
+            }
+            true
+        });
     }
 
     fn hoist_expr(&mut self, e: &mut Expr) {
@@ -576,9 +725,15 @@ impl Lowerer<'_> {
             bound_temps(b, &mut bound);
         }
         let mut hoisted: Vec<(Temp, Expr)> = Vec::new();
+        let mut allow_next = true;
         {
             let mut lp = e.loop_parts_mut().expect("binding construct");
-            lp.for_each_strict_body_mut(|b| self.extract_invariant(b, &bound, &mut hoisted));
+            lp.for_each_strict_body_mut(|b| {
+                if allow_next {
+                    self.extract_invariant(b, &bound, &mut hoisted);
+                    allow_next = self.expr_infallible_for_order(b);
+                }
+            });
         }
         if hoisted.is_empty() {
             return;
@@ -595,8 +750,17 @@ impl Lowerer<'_> {
         // error in them must not turn into a failure of the whole
         // construct).
         let is_seq = matches!(&*e.kind, ExprKind::SeqFilter { .. });
-        let src = e.loop_parts_mut().expect("binding construct").source;
         let mut outer: Vec<(Temp, Expr)> = Vec::new();
+        // `IterFold` evaluates `init` before `set`; bind a non-trivial `init`
+        // first so hoisting `set`/body expressions never overtakes an `init`
+        // failure.
+        if let Some(init) = e.loop_parts_mut().expect("binding construct").init {
+            if !is_trivial(init) {
+                let t = self.temp(init.ty);
+                outer.push((t, std::mem::replace(init, temp_ref(init.ty, t))));
+            }
+        }
+        let src = e.loop_parts_mut().expect("binding construct").source;
         let guard = match &mut *src.kind {
             ExprKind::ConstElems { .. } => None,
             // A stored set: its handle once (the source is not a value).
@@ -675,6 +839,8 @@ impl Lowerer<'_> {
 
     /// Move the loop-invariant pure regions in strict position of `e` (the
     /// body of a binding construct binding `bound`) to `out`, leaving temps.
+    /// Stops descending into subsequent siblings once any earlier evaluated
+    /// sibling leaves an unhoisted fallible expression in the loop.
     fn extract_invariant(&mut self, e: &mut Expr, bound: &HashSet<Temp>, out: &mut Vec<(Temp, Expr)>) {
         use ExprKind as K;
         if is_boxed(e) {
@@ -698,31 +864,10 @@ impl Lowerer<'_> {
             out.push((t, r));
             return;
         }
-        if let Some(lp) = e.loop_parts_mut() {
-            if let Some(init) = lp.init {
-                self.extract_invariant(init, bound, out);
-            }
-            self.extract_invariant(lp.source, bound, out);
-            return;
-        }
-        match &mut *e.kind {
-            K::And(xs) | K::Or(xs) => {
-                if let Some(x) = xs.first_mut() {
-                    self.extract_invariant(x, bound, out);
-                }
-            }
-            K::If(c, _, _) => self.extract_invariant(c, bound, out),
-            K::MapPut { base, rank, .. } => {
-                self.extract_invariant(base, bound, out);
-                self.extract_invariant(rank, bound, out);
-            }
-            K::SortedMapPut { base, key, .. } => {
-                self.extract_invariant(base, bound, out);
-                self.extract_invariant(key, bound, out);
-            }
-            K::Enabled(_) => {}
-            _ => e.for_each_child_mut(&mut |c| self.extract_invariant(c, bound, out)),
-        }
+        visit_strict_children_mut(e, |c| {
+            self.extract_invariant(c, bound, out);
+            self.expr_infallible_for_order(c)
+        });
     }
 
     // ------------------------------------------------------------------
@@ -1019,5 +1164,103 @@ mod tests {
         let range = Expr::new(Ty::Val, ExprKind::IntRange(int_lit(1), int_lit(3)));
         assert!(iteration(&Expr::new(Ty::Bool, ExprKind::Forall { bind: 5, set: range, body: bool_lit(true) })));
         assert!(!iteration(&Expr::new(Ty::Bool, ExprKind::Convert(interp(hir::Expr::new(H::At, span))))));
+    }
+
+    #[test]
+    fn visit_strict_children_respects_runtime_order_and_short_circuiting() {
+        let sentinel = |id: Temp| temp(Ty::Int, id);
+        let collect = |mut e: Expr, stop_after: Option<usize>| -> Vec<Temp> {
+            let mut seen = Vec::new();
+            visit_strict_children_mut(&mut e, |c| {
+                let ExprKind::Temp(t) = &*c.kind else { panic!("expected sentinel Temp, got {c:?}") };
+                seen.push(*t);
+                stop_after.is_none_or(|n| seen.len() < n)
+            });
+            seen
+        };
+
+        // Binary / ternary strict nodes preserve exact runtime evaluation order.
+        assert_eq!(collect(Expr::new(Ty::Int, ExprKind::Let { temp: 9, value: sentinel(1), body: sentinel(2) }), None), vec![1, 2]);
+        assert_eq!(collect(Expr::new(Ty::Int, ExprKind::Let { temp: 9, value: sentinel(1), body: sentinel(2) }), Some(1)), vec![1]);
+        assert_eq!(collect(Expr::new(Ty::Bool, ExprKind::BitMember { set: sentinel(1), rank: sentinel(2) }), None), vec![1, 2]);
+        assert_eq!(
+            collect(
+                Expr::new(Ty::Val, ExprKind::SeqSub { base: sentinel(1), lo: sentinel(2), hi: sentinel(3), slot: SlotLayout::Words(1) }),
+                None
+            ),
+            vec![1, 2, 3]
+        );
+        assert_eq!(
+            collect(
+                Expr::new(Ty::Val, ExprKind::SeqSub { base: sentinel(1), lo: sentinel(2), hi: sentinel(3), slot: SlotLayout::Words(1) }),
+                Some(2)
+            ),
+            vec![1, 2]
+        );
+
+        // Conditional update values are omitted; `MapPut` runs `rank` before `base`
+        // across closure/JIT/C backends, while `SortedMapPut` and `ExceptIndex` run `base` first.
+        let map_plan = MapPutPlan {
+            absent: tlx_value::plan::Absent::Unchanged,
+            insert_witness: None,
+            reject_when_empty: Arc::from([]),
+            reject_when_canonical: Arc::from([]),
+        };
+        assert_eq!(
+            collect(
+                Expr::new(Ty::Val, ExprKind::MapPut { base: sentinel(1), rank: sentinel(2), value: sentinel(3), plan: map_plan }),
+                None
+            ),
+            vec![2, 1]
+        );
+        let smap_plan = SortedMapPutPlan {
+            absent: tlx_value::plan::Absent::Unchanged,
+            overwrite: false,
+            insert_witness: None,
+            reject_when_empty: false,
+            reject_when_canonical: false,
+        };
+        assert_eq!(
+            collect(
+                Expr::new(Ty::Val, ExprKind::SortedMapPut { base: sentinel(1), key: sentinel(2), value: sentinel(3), plan: smap_plan }),
+                None
+            ),
+            vec![1, 2]
+        );
+        assert_eq!(
+            collect(
+                Expr::new(
+                    Ty::Val,
+                    ExprKind::ExceptIndex {
+                        base: sentinel(1),
+                        arg: sentinel(2),
+                        map: IndexMap::IntRange { lo: 1, n: 2 },
+                        slot: SlotLayout::Words(1),
+                        value: sentinel(3),
+                    },
+                ),
+                None,
+            ),
+            vec![1, 2]
+        );
+
+        // `IterFold` evaluates `init` then `set` (omitting `body`); other loops visit `set` only.
+        assert_eq!(
+            collect(
+                Expr::new(Ty::Int, ExprKind::IterFold { acc: 8, init: sentinel(1), bind: 9, set: sentinel(2), body: sentinel(3) }),
+                None,
+            ),
+            vec![1, 2]
+        );
+        assert_eq!(collect(Expr::new(Ty::Bool, ExprKind::Exists { bind: 9, set: sentinel(1), body: sentinel(2) }), None), vec![1]);
+
+        // Short-circuiting / conditional nodes visit only the strict head child.
+        assert_eq!(collect(Expr::new(Ty::Bool, ExprKind::And(vec![sentinel(1), sentinel(2), sentinel(3)])), None), vec![1]);
+        assert_eq!(collect(Expr::new(Ty::Bool, ExprKind::Or(vec![sentinel(1), sentinel(2)])), None), vec![1]);
+        assert_eq!(collect(Expr::new(Ty::Int, ExprKind::If(sentinel(1), sentinel(2), sentinel(3))), None), vec![1]);
+        assert_eq!(
+            collect(Expr::new(Ty::Val, ExprKind::Call { func: 0, args: vec![sentinel(1), sentinel(2), sentinel(3)] }), Some(2)),
+            vec![1, 2]
+        );
     }
 }
