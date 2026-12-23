@@ -306,7 +306,7 @@ impl Lowerer<'_> {
         for (k, v) in &keys {
             // An empty value: nothing is bound, and the body is not
             // evaluated at all (TLC enumerates no element).
-            if v.is_set() && consts::with_const_fuel(|| tlx_value::ops::cardinality(v)).ok() == Some(0) {
+            if Self::const_enumerable_bound_card(v) == Some(0) {
                 branches.push((eq(ii.clone(), int_lit(*k)), bool_lit(kind == QuantKind::Forall)));
                 continue;
             }
@@ -785,7 +785,7 @@ impl Lowerer<'_> {
             return None;
         }
         let set = self.const_value(&first.set, env)?;
-        if !set.is_set() || consts::with_const_fuel(|| tlx_value::ops::cardinality(&set)).ok()? > MAX_UNROLL as i64 {
+        if Self::const_enumerable_bound_card(&set)? > MAX_UNROLL as i64 {
             return None;
         }
         let elems = consts::with_const_fuel(|| tlx_value::ops::enumerate(&set)).ok()?;
