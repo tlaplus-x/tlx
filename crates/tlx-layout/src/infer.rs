@@ -16,7 +16,7 @@
 use crate::decisions::{in_slot, Slot};
 use std::sync::Arc;
 
-pub use crate::cap::{cap_layout_words, cap_layout_words_with, cap_shape_words, MAX_COLLECTION_WORDS, MAX_SLOT_WORDS, MAX_STATE_WORDS};
+pub use crate::cap::{cap_layout_words, cap_layout_words_with, cap_shape_words, MAX_SLOT_WORDS, MAX_STATE_WORDS};
 
 use tlx_value::{Sym, Value};
 
@@ -194,7 +194,7 @@ pub fn widen(s: &Shape, v: &Value) -> Shape {
 }
 
 /// `widen` using static hints for the parts that grow.
-pub fn widen_with(s: &Shape, v: &Value, hints: &Hints) -> Shape {
+fn widen_with(s: &Shape, v: &Value, hints: &Hints) -> Shape {
     let o = Shape::of(v).homogenize();
     let j = s.join(&o).homogenize();
     grow(s, &j, Some(&o), hints)

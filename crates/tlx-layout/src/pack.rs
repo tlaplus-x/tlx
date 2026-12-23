@@ -22,8 +22,8 @@ use crate::shape::FcnWitness;
 use crate::Shape;
 
 /// Minimum and maximum bit widths for sub-word packed shapes (`ARCH-07`).
-pub const MIN_PACK_BITS: u8 = 1;
-pub const MAX_PACK_BITS: u8 = 63;
+const MIN_PACK_BITS: u8 = 1;
+const MAX_PACK_BITS: u8 = 63;
 
 const _: () = {
     assert!(MIN_PACK_BITS == 1);
@@ -59,7 +59,7 @@ pub const fn extract_bits(word: u64, shift: u8, bits: u8) -> u64 {
 
 /// Replace the `bits`-wide field at `shift` in `word` with `val` (masked).
 #[inline]
-pub const fn insert_bits(word: u64, shift: u8, bits: u8, val: u64) -> u64 {
+pub(crate) const fn insert_bits(word: u64, shift: u8, bits: u8, val: u64) -> u64 {
     let m = bit_mask(bits);
     (word & !(m << shift)) | ((val & m) << shift)
 }
@@ -68,7 +68,7 @@ pub const fn insert_bits(word: u64, shift: u8, bits: u8, val: u64) -> u64 {
 /// where `max_val < (1 << 63)`. Singleton ranges (`max_val == 0`) use `1` bit so
 /// every inhabited packed scalar has a non-zero width in `1..=63`.
 #[inline]
-pub const fn bits_for_max(max_val: u64) -> u8 {
+pub(crate) const fn bits_for_max(max_val: u64) -> u8 {
     debug_assert!(max_val < (1u64 << 63));
     if max_val <= 1 {
         1
@@ -81,7 +81,7 @@ pub const fn bits_for_max(max_val: u64) -> u8 {
 /// composite shape, or `None` when `s` requires word-aligned storage (`1` full
 /// 64-bit word for full-span `Int`, `Dyn`, `Ref`, or `words(s)` words for
 /// composites).
-pub fn scalar_bits(s: &Shape) -> Option<u8> {
+fn scalar_bits(s: &Shape) -> Option<u8> {
     match s {
         Shape::Never => Some(0),
         Shape::Bool => Some(1),
@@ -357,7 +357,7 @@ pub enum FieldGroup {
 
 /// Packing strategy for [`FieldLayout::pack_entries`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PackMode {
+pub(crate) enum PackMode {
     /// Preserve declaration order: consecutive sub-word fields share a word,
     /// flushing on word-aligned fields. Required for composites (`Record`,
     /// `Tuple`, `Fcn`) whose word slices must preserve TLC lexicographic order.
@@ -367,9 +367,6 @@ pub enum PackMode {
     /// avoid shift/mask overhead), followed by word-aligned entries in
     /// declaration order. Used by top-level state [`Layout`](crate::Layout).
     Grouped,
-    /// Place every entry word-aligned in declaration order without sub-word
-    /// packing.
-    Unpacked,
 }
 
 /// Precomputed field layout of a heterogeneous product (`Record`, `Tuple`),
@@ -507,7 +504,7 @@ impl InOrderPlacer {
 impl FieldLayout {
     /// Pack `(subword_bits, word_count)` entries into `FieldLoc`s using one
     /// canonical MSB-first packer.
-    pub fn pack_entries(entries: &[(Option<u8>, usize)], mode: PackMode) -> Self {
+    pub(crate) fn pack_entries(entries: &[(Option<u8>, usize)], mode: PackMode) -> Self {
         let mut locs = vec![FieldLoc::Words(0); entries.len()];
         let mut bit_words: Vec<(usize, u64)> = Vec::new();
         let mut groups: Vec<FieldGroup> = Vec::new();
@@ -551,17 +548,6 @@ impl FieldLayout {
                 for (index, &(bits, w)) in entries.iter().enumerate() {
                     if bits.is_none() && w > 0 {
                         locs[index] = FieldLoc::Words(cur_word);
-                        groups.push(FieldGroup::Word { index, offset: cur_word, words: w });
-                        cur_word = cur_word.saturating_add(w);
-                    }
-                }
-                cur_word
-            }
-            PackMode::Unpacked => {
-                let mut cur_word = 0usize;
-                for (index, &(_, w)) in entries.iter().enumerate() {
-                    locs[index] = FieldLoc::Words(cur_word);
-                    if w > 0 {
                         groups.push(FieldGroup::Word { index, offset: cur_word, words: w });
                         cur_word = cur_word.saturating_add(w);
                     }
@@ -759,7 +745,7 @@ impl SlotLayout {
 
     /// Write 0-based element `i` into zeroed `words` for `SlotLayout::Bits { bits, top }`.
     #[inline]
-    pub fn set_zeroed_at(self, words: &mut [u64], i: usize, val: u64) {
+    pub(crate) fn set_zeroed_at(self, words: &mut [u64], i: usize, val: u64) {
         let SlotLayout::Bits { bits, top } = self else { unreachable!("set_zeroed_at on word-aligned SlotLayout") };
         let (w, shift) = Self::bit_pos_top(bits, top, i);
         words[w] |= (val & bit_mask(bits)) << shift;
@@ -767,7 +753,7 @@ impl SlotLayout {
 
     /// Bitmask of bits occupied in word `w` when `0..active_len` elements are active.
     #[inline]
-    pub fn active_mask(self, active_len: usize, w: usize) -> u64 {
+    pub(crate) fn active_mask(self, active_len: usize, w: usize) -> u64 {
         let SlotLayout::Bits { bits, top } = self else { return u64::MAX };
         if top < 64 && w > 0 {
             return 0;

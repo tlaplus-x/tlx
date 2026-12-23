@@ -10,7 +10,7 @@ use std::cell::Cell;
 use crate::{Result, ValueError};
 
 /// Sentinel meaning no speculative step budget is active on this thread.
-pub const FUEL_UNLIMITED: u64 = u64::MAX;
+const FUEL_UNLIMITED: u64 = u64::MAX;
 
 /// Sentinel meaning the active speculative step budget has been exhausted.
 const FUEL_EXHAUSTED: u64 = 0;
@@ -141,7 +141,7 @@ fn precheck_slow(cur: u64, steps: u64) -> Result<()> {
 /// RAII scope for deterministic evaluation-step fuel on the current thread.
 /// Nested scopes cap the inner budget to the outer remaining budget and charge
 /// spent steps back to the outer scope on drop (including error or unwind).
-pub struct FuelGuard {
+struct FuelGuard {
     prev: u64,
     budget: u64,
 }

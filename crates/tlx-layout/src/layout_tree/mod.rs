@@ -107,9 +107,7 @@ enum Kind {
         elem: Box<LayoutNode>,
         max_len: usize,
         slot: SlotLayout,
-        /// `shorter[l]` = number of sequences shorter than `l` (for
-        /// `l <= max_len`; only if the shape has a finite cardinality).
-        shorter: Option<Box<[u64]>>,
+        rank: SeqRank,
     },
     Union {
         arms: Box<[LayoutNode]>,
@@ -141,8 +139,8 @@ impl PartialEq for Kind {
             ) => m1 == m2 && l1 == l2 && w1 == w2 && k1 == k2 && r1 == r2,
             (Kind::Record { fields: a, .. }, Kind::Record { fields: b, .. }) => a == b,
             (Kind::Tuple { elems: a, .. }, Kind::Tuple { elems: b, .. }) => a == b,
-            (Kind::Seq { elem: e1, max_len: m1, shorter: s1, .. }, Kind::Seq { elem: e2, max_len: m2, shorter: s2, .. }) => {
-                m1 == m2 && s1 == s2 && e1 == e2
+            (Kind::Seq { elem: e1, max_len: m1, rank: r1, .. }, Kind::Seq { elem: e2, max_len: m2, rank: r2, .. }) => {
+                m1 == m2 && r1 == r2 && e1 == e2
             }
             (Kind::Union { arms: a1, base: b1 }, Kind::Union { arms: a2, base: b2 }) => b1 == b2 && a1 == a2,
             (Kind::Ref(a), Kind::Ref(b)) => a == b,
@@ -152,6 +150,21 @@ impl PartialEq for Kind {
 }
 
 impl Eq for Kind {}
+
+/// How sequences are ranked (see `layout::rank`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SeqRank {
+    /// The shape has no finite cardinality.
+    None,
+    /// Element universe is empty (`elem.card == 0`): only `<<>>` has rank 0.
+    Empty,
+    /// Singleton element universe (`elem.card == 1`): the unique sequence of
+    /// length `l <= max_len` has rank `l` (no `max_len`-sized table allocated).
+    Singleton,
+    /// Element cardinality `c >= 2` (so `max_len <= 63` whenever total
+    /// cardinality fits in `u64`): `shorter[l]` = sequences shorter than `l`.
+    Table(Box<[u64]>),
+}
 
 /// How sets are ranked (see `layout::rank`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -211,12 +224,9 @@ impl LayoutNode {
                 let words = payload_words.saturating_add(witness.extra_words());
                 let rank = match (witness, card, elem.card) {
                     (SetWitness::Dynamic, _, _) => SetRank::None,
-                    (SetWitness::Interval, Some(_), _) => match &elem.kind {
-                        Kind::Never => SetRank::Interval { lo: 1, n: 0, max_len: 0 },
-                        Kind::Int { lo, .. } => {
-                            let n = elem.card.unwrap();
-                            SetRank::Interval { lo: *lo, n, max_len: (*max_card as u64).min(n) }
-                        }
+                    (SetWitness::Interval, Some(_), _) if matches!(elem.kind, Kind::Never) => SetRank::Interval { lo: 1, n: 0, max_len: 0 },
+                    (SetWitness::Interval, Some(_), Some(n)) => match &elem.kind {
+                        Kind::Int { lo, .. } => SetRank::Interval { lo: *lo, n, max_len: (*max_card as u64).min(n) },
                         _ => SetRank::None,
                     },
                     (SetWitness::Enumerated, Some(_), Some(n)) if *max_card as u64 >= n => SetRank::Mask,
@@ -276,31 +286,38 @@ impl LayoutNode {
             Shape::Seq { elem: elem_shape, max_len } => {
                 let slot = SlotLayout::of(elem_shape);
                 let elem = Box::new(LayoutNode::new_impl::<WITH_ORDER>(elem_shape));
-                let shorter = card.map(|_| {
-                    let c = elem.card.unwrap();
-                    let mut acc = 0u64;
-                    (0..=*max_len)
-                        .map(|l| {
-                            let r = acc;
-                            if l < *max_len {
-                                acc = acc.wrapping_add(c.wrapping_pow(l as u32));
-                            }
-                            r
-                        })
-                        .collect()
-                });
-                (1usize.saturating_add(slot.array_words(*max_len)), Kind::Seq { elem, max_len: *max_len, slot, shorter })
+                let rank = match (card, elem.card) {
+                    (Some(_), Some(0)) => SeqRank::Empty,
+                    (Some(_), Some(1)) => SeqRank::Singleton,
+                    (Some(_), Some(c)) => {
+                        let mut acc = 0u64;
+                        SeqRank::Table(
+                            (0..=*max_len)
+                                .map(|l| {
+                                    let r = acc;
+                                    if l < *max_len {
+                                        acc = acc.wrapping_add(c.wrapping_pow(l as u32));
+                                    }
+                                    r
+                                })
+                                .collect(),
+                        )
+                    }
+                    _ => SeqRank::None,
+                };
+                (1usize.saturating_add(slot.array_words(*max_len)), Kind::Seq { elem, max_len: *max_len, slot, rank })
             }
             Shape::Union(arms) => {
                 let arms: Box<[LayoutNode]> = arms.iter().map(LayoutNode::new_impl::<WITH_ORDER>).collect();
                 let words = 1usize.saturating_add(arms.iter().map(|a| a.words).max().unwrap_or(0));
-                let base = card.map(|_| {
+                let base = card.and_then(|_| {
                     let mut acc = 0u64;
                     arms.iter()
                         .map(|a| {
+                            let c = a.card?;
                             let r = acc;
-                            acc += a.card.unwrap();
-                            r
+                            acc = acc.wrapping_add(c);
+                            Some(r)
                         })
                         .collect()
                 });
@@ -1111,7 +1128,7 @@ impl LayoutNode {
                 }
                 r
             }
-            (Kind::Seq { elem, max_len, shorter, .. }, Value::Tuple(vs)) => {
+            (Kind::Seq { elem, max_len, rank, .. }, Value::Tuple(vs)) => {
                 if vs.len() > *max_len {
                     return Err(Miss::new(v));
                 }
@@ -1120,7 +1137,12 @@ impl LayoutNode {
                 for (i, x) in vs.iter().enumerate() {
                     m = m * c + elem.rank_finite_impl::<SEMANTIC>(x).map_err(|e| e.under(format_args!("[{}]", i + 1)))?;
                 }
-                shorter.as_ref().expect("rank: finite sequence shape")[vs.len()] + m
+                match rank {
+                    SeqRank::Empty => 0,
+                    SeqRank::Singleton => vs.len() as u64,
+                    SeqRank::Table(shorter) => shorter[vs.len()] + m,
+                    SeqRank::None => unreachable!("rank: finite sequence shape"),
+                }
             }
             (Kind::Union { arms, base }, _) => {
                 let i = (if SEMANTIC { arm_for_semantic(arms, v) } else { arm_for(arms, v) }).ok_or_else(|| Miss::new(v))?;
@@ -1212,13 +1234,18 @@ impl LayoutNode {
                 Value::Record(fs.iter().map(|f| f.0).zip(vals).collect())
             }
             Kind::Tuple { elems: ss, .. } => Value::Tuple(mixed_radix(r, ss.iter().map(|s| (&s.0, s.0.card.unwrap()))).into()),
-            Kind::Seq { elem, shorter, .. } => {
+            Kind::Seq { elem, rank, .. } => {
                 let c = elem.card.unwrap();
-                let shorter = shorter.as_ref().expect("unrank: finite sequence shape");
-                // The length: the last l with shorter[l] <= r.
-                let len = shorter.partition_point(|&b| b <= r) - 1;
-                r -= shorter[len];
-                Value::Tuple(mixed_radix(r, (0..len).map(|_| (elem.as_ref(), c))).into())
+                let (len, rem) = match rank {
+                    SeqRank::Empty => (0, 0),
+                    SeqRank::Singleton => (usize::try_from(r).expect("unrank: sequence length fits usize"), 0),
+                    SeqRank::Table(shorter) => {
+                        let len = shorter.partition_point(|&b| b <= r) - 1;
+                        (len, r - shorter[len])
+                    }
+                    SeqRank::None => unreachable!("unrank: finite sequence shape"),
+                };
+                Value::Tuple(mixed_radix(rem, (0..len).map(|_| (elem.as_ref(), c))).into())
             }
             Kind::Union { arms, base } => {
                 let base = base.as_ref().expect("unrank: finite union shape");

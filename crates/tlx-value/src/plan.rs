@@ -232,7 +232,7 @@ pub enum Absent {
 /// `equals` on one value with the other as argument, and the receiver
 /// decides which mixtures are errors (`order::cmp_tlc`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Direction {
+pub(crate) enum Direction {
     /// The stored key of a function lookup (`FcnRcdValue.select` compares
     /// its domain element with the argument).
     Stored,

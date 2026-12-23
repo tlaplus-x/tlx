@@ -467,6 +467,7 @@ pub trait SeqsVisitor {
 /// `UNION {[1..n -> S] : n \in 1..k}`) is offered to `v.seqs` as a whole
 /// (e.g. to filter it without visiting every element). Same order, same
 /// errors.
+#[doc(hidden)]
 pub fn for_each_enumerated_seqs(s: &Value, v: &mut dyn SeqsVisitor) -> Result<bool> {
     let Value::LazySet(_) = s else { return for_each_element(s, &mut |x| v.elem(x)) };
     prepare_enumerated(s)?.for_each_seqs(v)

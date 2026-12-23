@@ -1,65 +1,16 @@
 //! Tests for recursive `<= 63`-bit sub-word composite packing, validation,
 //! TLC word-order parity, and `PermPlan`/`FactorPlan` permutation parity.
 
+mod common;
+
 use std::sync::Arc;
 
+use common::{fcn_rcd as fcn, mv, rec, satom, set, sfcn, sint, smap, srec, sseq, sset, stup};
 use tlx_layout::layout::{decode, encode, words};
 use tlx_layout::pack::{pack_bits, FieldLoc, SlotLayout};
 use tlx_layout::permute::{AtomPerm, FactorGroupSpec, FactorPlan, PermPlan};
-use tlx_layout::{FcnWitness, Layout, LayoutNode, SetWitness, Shape};
+use tlx_layout::{FcnWitness, Layout, LayoutNode, Shape};
 use tlx_value::{Sym, SymAtom, Value};
-
-fn mv(s: &str) -> Value {
-    Value::ModelValue(Sym::new(s))
-}
-
-fn sint(lo: i64, hi: i64) -> Shape {
-    Shape::Int { lo, hi }
-}
-
-fn satom(mut vs: Vec<Value>) -> Shape {
-    vs.sort();
-    Shape::Atom(vs.into())
-}
-
-fn sset(elem: Shape, max_card: usize) -> Shape {
-    Shape::Set { elem: Box::new(elem), max_card, witness: SetWitness::Enumerated }
-}
-
-fn srec(fields: &[(&str, Shape)]) -> Shape {
-    let mut fs: Vec<(Sym, Shape)> = fields.iter().map(|(k, s)| (Sym::new(k), s.clone())).collect();
-    fs.sort_by_key(|(k, _)| *k);
-    Shape::Record(fs.into())
-}
-
-fn stup(elems: Vec<Shape>) -> Shape {
-    Shape::Tuple(elems.into())
-}
-
-fn sfcn(mut dom: Vec<Value>, range: Shape) -> Shape {
-    dom.sort();
-    Shape::Fcn { dom: dom.into(), range: Box::new(range), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) }
-}
-
-fn sseq(elem: Shape, max_len: usize) -> Shape {
-    Shape::Seq { elem: Box::new(elem), max_len }
-}
-
-fn smap(key: Shape, range: Shape, max_card: usize) -> Shape {
-    Shape::Map { key: Box::new(key), range: Box::new(range), max_card, witness: FcnWitness::Enumerated }
-}
-
-fn rec(fields: &[(&str, Value)]) -> Value {
-    Value::record(fields.iter().map(|(k, v)| (Sym::new(k), v.clone())).collect())
-}
-
-fn fcn(pairs: Vec<(Value, Value)>) -> Value {
-    Value::fcn_rcd_from_pairs(pairs).unwrap()
-}
-
-fn set(vs: Vec<Value>) -> Value {
-    Value::set_from(vs).unwrap()
-}
 
 #[test]
 fn subword_pack_bits_boundaries_and_nested_widths() {

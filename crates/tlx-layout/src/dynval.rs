@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasher, BuildHasherDefault};
 use std::sync::{OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tlx_base::hash::{fmix64, FxBuildHasher, IdHasher};
+use tlx_base::padded::Padded;
 
 use crate::scalar::{self, TAG_BITS};
 use tlx_value::Value;
@@ -80,21 +81,18 @@ impl Shard {
 }
 
 /// A shard on its own cache lines.
-#[repr(align(128))]
-#[derive(Default)]
-struct Padded(RwLock<Shard>);
+type PaddedShard = Padded<RwLock<Shard>>;
 
-impl Padded {
-    fn read(&self) -> RwLockReadGuard<'_, Shard> {
-        self.0.read().unwrap_or_else(|e| e.into_inner())
-    }
-    fn write(&self) -> RwLockWriteGuard<'_, Shard> {
-        self.0.write().unwrap_or_else(|e| e.into_inner())
-    }
+fn read_shard(s: &PaddedShard) -> RwLockReadGuard<'_, Shard> {
+    s.0.read().unwrap_or_else(|e| e.into_inner())
 }
 
-fn shards() -> &'static [Padded; SHARDS] {
-    static S: OnceLock<[Padded; SHARDS]> = OnceLock::new();
+fn write_shard(s: &PaddedShard) -> RwLockWriteGuard<'_, Shard> {
+    s.0.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn shards() -> &'static [PaddedShard; SHARDS] {
+    static S: OnceLock<[PaddedShard; SHARDS]> = OnceLock::new();
     S.get_or_init(|| std::array::from_fn(|_| Padded::default()))
 }
 
@@ -124,10 +122,10 @@ fn intern_by(v: &Value, eq: fn(&Value, &Value) -> bool) -> u64 {
     let hash = hash(v);
     let si = shard_of(hash);
     let shard = &shards()[si];
-    if let Some(i) = shard.read().find_by(hash, v, eq) {
+    if let Some(i) = read_shard(shard).find_by(hash, v, eq) {
         return handle(si, i);
     }
-    let mut t = shard.write();
+    let mut t = write_shard(shard);
     let i = match t.find_by(hash, v, eq) {
         Some(i) => i,
         None => t.insert(hash, v),
@@ -156,7 +154,7 @@ pub fn canonical(h: u64) -> u64 {
     }
     let t = scalar::payload(h);
     let si = (t & (SHARDS as u64 - 1)) as usize;
-    let shard = shards()[si].read();
+    let shard = read_shard(&shards()[si]);
     match (t >> SHARD_BITS).checked_sub(1).and_then(|i| shard.canon.get(i as usize).copied()) {
         Some(c) => handle(si, c),
         None => panic!("dynval::canonical: invalid handle {h}"),
@@ -165,7 +163,7 @@ pub fn canonical(h: u64) -> u64 {
 
 /// Total number of interned values across all shards, for statistics.
 pub fn len() -> usize {
-    shards().iter().map(|s| s.read().vals.len()).sum()
+    shards().iter().map(|s| read_shard(s).vals.len()).sum()
 }
 
 /// Look up an arbitrary raw handle. Invalid tags, payloads and unpublished
@@ -186,7 +184,7 @@ pub fn try_lookup(h: u64) -> Option<Value> {
             let t = scalar::payload(h);
             let si = (t & (SHARDS as u64 - 1)) as usize;
             let i = usize::try_from((t >> SHARD_BITS).checked_sub(1)?).ok()?;
-            shards()[si].read().vals.get(i).cloned()
+            read_shard(&shards()[si]).vals.get(i).cloned()
         }
         _ => None,
     }
@@ -228,7 +226,7 @@ pub unsafe fn lookup_unchecked(h: u64) -> Value {
     }
     let t = scalar::payload(h);
     let si = (t & (SHARDS as u64 - 1)) as usize;
-    let shard = shards()[si].read();
+    let shard = read_shard(&shards()[si]);
     match (t >> SHARD_BITS).checked_sub(1).and_then(|i| shard.vals.get(i as usize)) {
         Some(v) => v.clone(),
         None => panic!("dynval::lookup: invalid handle {h}"),
@@ -242,7 +240,7 @@ pub const SHARD_COUNT: usize = SHARDS;
 /// valid across `snapshot` + `restore`. Call it while nothing interns (at a
 /// safepoint); values interned concurrently may or may not be included.
 pub fn snapshot() -> Vec<Vec<Value>> {
-    shards().iter().map(|s| s.read().vals.clone()).collect()
+    shards().iter().map(|s| read_shard(s).vals.clone()).collect()
 }
 
 /// Re-insert a snapshot so that every value gets its old handle. Each
@@ -255,7 +253,7 @@ pub fn restore(snap: &[Vec<Value>]) -> Result<(), String> {
         return Err(format!("Dyn interner snapshot has {} shards, expected {SHARDS}", snap.len()));
     }
     for (si, vals) in snap.iter().enumerate() {
-        let mut t = shards()[si].write();
+        let mut t = write_shard(&shards()[si]);
         for (i, v) in vals.iter().enumerate() {
             let hash = hash(v);
             if shard_of(hash) != si {

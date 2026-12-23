@@ -70,3 +70,16 @@ impl LazyFcn for Scale {
 pub fn scale(dom: Value, mult: i64) -> Value {
     Value::LazyFcn(Arc::new(Scale { dom, mult }))
 }
+
+pub fn encode_value(v: &Value) -> tlx_value::Result<Vec<u8>> {
+    let mut w = tlx_value::ser::Writer::new();
+    w.value(v)?;
+    Ok(w.into_bytes())
+}
+
+pub fn decode_value(b: &[u8]) -> tlx_value::ser::DecodeResult<Value> {
+    let mut r = tlx_value::ser::Reader::new(b);
+    let v = r.value()?;
+    r.finish()?;
+    Ok(v)
+}

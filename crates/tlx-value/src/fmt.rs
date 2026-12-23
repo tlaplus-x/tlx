@@ -238,7 +238,7 @@ fn write_lazy_set(f: &mut fmt::Formatter<'_>, v: &Value, l: &LazySet) -> fmt::Re
 /// error instead of the symbolic form. (A lazy function, `[x \in Nat |-> e]`,
 /// is printed leniently even there.) Error messages and traces
 /// print with `Display` (TLC's `toString`, which swallows these errors).
-pub fn check_printable(v: &Value) -> crate::Result<()> {
+fn check_printable(v: &Value) -> crate::Result<()> {
     printable(v).map(drop)
 }
 

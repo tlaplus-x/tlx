@@ -118,7 +118,7 @@ impl Store {
 
     /// Serialize every live node of this store deterministically in ascending
     /// index order. Must be called at a safepoint (no concurrent interning).
-    pub fn write_snapshot(&self, w: &mut Writer) -> Result<(), String> {
+    pub(crate) fn write_snapshot(&self, w: &mut Writer) -> Result<(), String> {
         if self.is_full() {
             return Err("the value store exceeded its budget".into());
         }
@@ -203,7 +203,7 @@ impl Store {
     /// validating every node invariant and symbol id (`Sym::try_from_id`),
     /// checking each node's size against the remaining budget before
     /// allocating its body, and publishing through `StorePin::intern_at`.
-    pub fn read_snapshot(r: &mut Reader<'_>, budget: usize) -> Result<Arc<Store>, String> {
+    pub(crate) fn read_snapshot(r: &mut Reader<'_>, budget: usize) -> Result<Arc<Store>, String> {
         let version = r.uvar().map_err(snapshot_decode_err)?;
         if version != STORE_VERSION {
             return Err(format!("the checkpoint's value store is of version {version}, this tlx reads version {STORE_VERSION}"));

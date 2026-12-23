@@ -26,7 +26,7 @@ use crate::shape::{map_shape, set_shape_with_witness, Shape};
 /// Maximum inline words for a single collection node (`Seq`, non-bitset `Set`,
 /// `Fcn`, `Map`). Sized generously (8 KiB) so standard protocol benchmark maps
 /// and sets stay flat while pathological wide shapes degrade to `Dyn`/`Ref`.
-pub const MAX_COLLECTION_WORDS: usize = 1024;
+const MAX_COLLECTION_WORDS: usize = 1024;
 
 /// Maximum inline words for a single state variable or materialized definition.
 pub const MAX_SLOT_WORDS: usize = 1024;

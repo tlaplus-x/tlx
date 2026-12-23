@@ -1359,3 +1359,64 @@ fn tls_thaw_and_root_caches_evict_promptly_on_gc_and_store_change() {
     clear_thaw_caches();
     assert_eq!(Arc::strong_count(&arc5), 1, "clear_thaw_caches must drop all cached entries");
 }
+
+#[test]
+fn set_elems_bounds_large_intervals_and_accounts_bytes_across_gc() {
+    let s = Store::new(usize::MAX);
+    // 1. Huge interval exceeds materialization cap: returns None immediately with 0 byte charge.
+    let huge = s.freeze(&Value::Interval(0, 1_000_000_000)).unwrap();
+    let bytes_after_huge = s.stats().node_bytes;
+    {
+        let pin = s.pin();
+        assert_eq!(pin.set_elems(huge), None);
+        assert!(pin.get(huge).elems.get().is_none());
+    }
+    assert_eq!(s.stats().node_bytes, bytes_after_huge);
+    assert!(!s.is_full());
+
+    // 2. Small materialized interval charges `len * 8` bytes once and GC reclaims it accurately
+    //    for both surviving and swept nodes (dense and sparse pages).
+    let keep_iv = s.freeze(&Value::Interval(1, 64)).unwrap();
+    let drop_iv = s.freeze(&Value::Interval(100, 199)).unwrap();
+    // Push past a sealed page so `keep_iv` compacts into `Page::Sparse` on the first GC.
+    for i in 0..1100i64 {
+        let _ = s.freeze(&Value::tuple(vec![Value::Int(i), Value::Int(i + 1)])).unwrap();
+    }
+    let before_mat = s.stats().node_bytes;
+    {
+        let pin = s.pin();
+        assert_eq!(pin.set_elems(keep_iv).unwrap().len(), 64);
+        assert_eq!(pin.set_elems(keep_iv).unwrap().len(), 64); // idempotent charge
+        assert_eq!(pin.set_elems(drop_iv).unwrap().len(), 100);
+    }
+    let expected_aux = (64 + 100) * std::mem::size_of::<u64>() as u64;
+    assert_eq!(s.stats().node_bytes, before_mat + expected_aux);
+
+    let before_gc1 = s.stats().node_bytes;
+    let gc1 = s.collect_with(|mark| mark(keep_iv));
+    assert_eq!(gc1.live_bytes + gc1.reclaimed_bytes, before_gc1, "dense-page GC must conserve node + elems bytes");
+    assert_eq!(s.stats().node_bytes, gc1.live_bytes);
+    assert!(s.pin().get(keep_iv).elems.get().is_none());
+
+    // Re-materializing on the now-sparse page charges `64 * 8` bytes and a second GC reclaims them.
+    let sparse_before = s.stats().node_bytes;
+    assert_eq!(s.pin().set_elems(keep_iv).unwrap().len(), 64);
+    assert_eq!(s.stats().node_bytes, sparse_before + 64 * std::mem::size_of::<u64>() as u64);
+    let gc2 = s.collect_with(|mark| mark(keep_iv));
+    assert_eq!(gc2.live_bytes, sparse_before);
+    assert_eq!(gc2.reclaimed_bytes, 64 * std::mem::size_of::<u64>() as u64);
+    assert_eq!(s.stats().node_bytes, sparse_before);
+
+    // 3. Tight store budget refuses interval materialization without allocating or latching full.
+    let node_size = std::mem::size_of::<OnceLock<Node>>();
+    let tight = Store::new(node_size + 32);
+    let iv = tight.freeze(&Value::Interval(1, 20)).unwrap(); // needs 160 bytes to materialize
+    let tight_before = tight.stats().node_bytes;
+    {
+        let pin = tight.pin();
+        assert_eq!(pin.set_elems(iv), None);
+        assert!(pin.get(iv).elems.get().is_none());
+    }
+    assert_eq!(tight.stats().node_bytes, tight_before);
+    assert!(!tight.is_full());
+}

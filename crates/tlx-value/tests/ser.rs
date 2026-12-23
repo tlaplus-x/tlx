@@ -1,12 +1,15 @@
 //! Binary serialization (`tlx_value::ser`): property-style round trips on
 //! random values, malformed input and intern table restore.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Instant;
 
+use common::{decode_value, encode_value};
 use tlx_base::frame;
 use tlx_value::fingerprint::fingerprint;
-use tlx_value::ser::{decode_value, encode_value, Reader, Writer};
+use tlx_value::ser::{Reader, Writer};
 use tlx_value::{LazySet, Sym, Value};
 
 use tlx_testkit::XorShift64Star as Rng;

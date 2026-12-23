@@ -1,8 +1,11 @@
 //! Unit tests for shapes, rank/unrank and the fixed-width encoding.
 
+mod common;
+
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use common::{fcn, int, mv, rec, satom, set, sfcn, sint, srec, sseq, sset, st, stup, tup};
 use tlx_layout::infer::{widen, widen_int, widen_repeated, Hints, Observer};
 use tlx_layout::layout::{decode, encode, rank, unrank, words};
 use tlx_layout::shape::{KindKey, MAX_UNION_ARMS};
@@ -11,59 +14,6 @@ use tlx_value::{Sym, Value};
 
 // ---------------------------------------------------------------------------
 // Helpers
-
-fn int(n: i64) -> Value {
-    Value::Int(n)
-}
-fn st(s: &str) -> Value {
-    Value::str(s)
-}
-fn mv(s: &str) -> Value {
-    Value::model_value(s)
-}
-fn set(mut es: Vec<Value>) -> Value {
-    es.sort();
-    es.dedup();
-    Value::Set(Arc::from(es))
-}
-fn tup(es: Vec<Value>) -> Value {
-    Value::tuple(es)
-}
-fn rec(fs: &[(&str, Value)]) -> Value {
-    Value::record(fs.iter().map(|(k, v)| (Sym::new(k), v.clone())).collect())
-}
-fn fcn(ps: Vec<(Value, Value)>) -> Value {
-    Value::fcn_from_pairs(ps).unwrap()
-}
-
-fn sint(lo: i64, hi: i64) -> Shape {
-    Shape::Int { lo, hi }
-}
-fn satom(vs: Vec<Value>) -> Shape {
-    let mut vs = vs;
-    vs.sort();
-    vs.dedup();
-    Shape::Atom(Arc::from(vs))
-}
-fn sset(elem: Shape, max_card: usize) -> Shape {
-    Shape::Set { elem: Box::new(elem), max_card, witness: SetWitness::Enumerated }
-}
-fn sseq(elem: Shape, max_len: usize) -> Shape {
-    Shape::Seq { elem: Box::new(elem), max_len }
-}
-fn stup(es: Vec<Shape>) -> Shape {
-    Shape::Tuple(Arc::from(es))
-}
-fn srec(fs: &[(&str, Shape)]) -> Shape {
-    let mut fs: Vec<(Sym, Shape)> = fs.iter().map(|(k, s)| (Sym::new(k), s.clone())).collect();
-    fs.sort_by_key(|f| f.0);
-    Shape::Record(Arc::from(fs))
-}
-fn sfcn(dom: Vec<Value>, range: Shape) -> Shape {
-    let mut dom = dom;
-    dom.sort();
-    Shape::Fcn { dom: Arc::from(dom), range: Box::new(range), witness: FcnWitness::Enumerated, key_variants: Arc::from([]) }
-}
 
 fn enc(s: &Shape, v: &Value) -> Result<Vec<u64>, tlx_layout::Miss> {
     // Dirty buffer: encode must zero what it uses.

@@ -63,7 +63,8 @@ impl Store {
     /// Must only be called when no thread is actively using the store (or
     /// holds a `StorePin`), such as at an explorer safepoint or between
     /// search phases.
-    pub fn collect_with<F>(&self, visit_roots: F) -> GcStats
+    #[cfg(test)]
+    pub(crate) fn collect_with<F>(&self, visit_roots: F) -> GcStats
     where
         F: FnOnce(&mut dyn FnMut(u64)),
     {
@@ -234,14 +235,15 @@ impl SweepAcc {
                 for (s, slot) in slots.iter_mut().enumerate() {
                     let Some(node) = slot.get_mut() else { continue };
                     let pbytes = node.body.bytes();
+                    let aux_bytes = node.elems.take().map_or(0, |es| es.len() * std::mem::size_of::<u64>());
                     if is_marked_slot(s) {
                         live_in_page += 1;
                         payload_bytes += pbytes;
                         node.domain.take();
-                        node.elems.take();
+                        dead_payload_bytes += aux_bytes as u64;
                     } else {
                         self.reclaimed_nodes += 1;
-                        dead_payload_bytes += pbytes as u64;
+                        dead_payload_bytes += (pbytes + aux_bytes) as u64;
                         slot.take();
                     }
                 }
@@ -276,14 +278,15 @@ impl SweepAcc {
                 let old = std::mem::take(entries);
                 for (s, mut node) in old.into_vec() {
                     let pbytes = node.body.bytes();
+                    let aux_bytes = node.elems.take().map_or(0, |es| es.len() * std::mem::size_of::<u64>());
                     if is_marked_slot(s as usize) {
                         payload_bytes += pbytes;
                         node.domain.take();
-                        node.elems.take();
+                        dead_payload_bytes += aux_bytes as u64;
                         kept.push((s, node));
                     } else {
                         self.reclaimed_nodes += 1;
-                        dead_payload_bytes += pbytes as u64;
+                        dead_payload_bytes += (pbytes + aux_bytes) as u64;
                     }
                 }
                 if kept.is_empty() {
