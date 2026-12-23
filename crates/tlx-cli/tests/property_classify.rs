@@ -5,7 +5,7 @@
 //! executor.
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tlx_testkit::cli::Run;
 
@@ -42,6 +42,17 @@ fn assert_trivial_false(label: &str, extra: &str, prop: &str, expected_name: &st
     let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &tla, cfg);
     let msg = format!("Error: The spec is trivially false because {expected_name} is false.");
     assert_modes(label, &dir, 151, &msg);
+}
+
+fn assert_modes_within(label: &str, dir: &Path, expected_code: i32, expected_text: &str, limit: Duration) {
+    for &(mode, args, envs) in MODES {
+        let started = Instant::now();
+        let out = check(dir, args, envs);
+        let elapsed = started.elapsed();
+        assert_eq!(out.code, expected_code, "{label} ({mode}): unexpected exit code\n{}", out.text());
+        assert!(out.text().contains(expected_text), "{label} ({mode}): missing {expected_text:?}\n{}", out.text());
+        assert!(elapsed < limit, "{label} ({mode}) took {elapsed:?} (limit {limit:?})\n{}", out.text());
+    }
 }
 
 #[test]
@@ -471,4 +482,155 @@ fn literal_audit_visits_nested_expression_forms_and_repairs_cleanly() {
         "Unused1 == LET y == 2147483647 IN y\nUnused2 == CASE x = 0 -> 2147483647 [] OTHER -> 0\nUnused3 == [a |-> 2147483647]\nUnused4 == \\A i \\in {2147483647} : TRUE\nUnused5 == <<0, {2147483647}>>",
     );
     assert_literal_case("repaired_nested", &repaired, "INIT Init\nNEXT Next\n", 0, "Model checking completed. No error has been found.");
+}
+
+#[test]
+fn large_and_nested_constant_quantifiers_check_cleanly() {
+    let cases: &[(&str, &str, &str)] = &[
+        ("scale-40000", "", r"\A i \in 1..40000 : [](x # i)"),
+        ("scale-4m-product", "", r"\A i \in 1..300 : \A j \in 1..300 : \A k \in 1..50 : [](x # i + j + k)"),
+        ("scale-helper", "Helper(a, b) == [](x # a) /\\ []<>(x >= 0)", r"\A i \in 1..300, j \in 1..300 : Helper(i, j)"),
+        ("scale-deep-dependent", "", r"\A i \in 1..300 : \A j \in 1..i : \A k \in 1..j : [](x >= 0)"),
+    ];
+    for &(label, extra, prop) in cases {
+        let (tla, cfg) = spec(extra, "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &tla, cfg);
+        assert_modes_within(label, &dir, 0, "Model checking completed. No error has been found.", Duration::from_secs(10));
+    }
+
+    // The deep dependent chain stays an invariant (not a giant liveness
+    // tableau): a violated state predicate still reports the invariant error.
+    let (tla, cfg) = spec("", "x = -1", r"\A i \in 1..300 : \A j \in 1..i : \A k \in 1..j : [](x >= 0)");
+    let dir = tlx_testkit::TempDir::with_spec("pc-deep-dependent-inv", &tla, cfg);
+    assert_modes_within("deep_dependent_invariant", &dir, 12, "Error: Invariant", Duration::from_secs(10));
+}
+
+#[test]
+fn spine_observing_constant_quantifiers_preserve_rejections_and_controls() {
+    // A bound variable read directly on the classification spine still probes
+    // its concrete values and rejects a false element.
+    for (label, extra, prop, expected_name) in [
+        ("spine-direct", "", r"[](x >= 0) /\ (\A b \in {TRUE, FALSE} : b)", "b"),
+        ("spine-let", "", r"[](x >= 0) /\ (\A a \in {1}, b \in {TRUE, FALSE} : (LET K(v) == v IN K(b)))", "b"),
+        ("spine-helper-arg", "Wrap(v) == v", r"[](x >= 0) /\ (\A b \in {TRUE, FALSE} : Wrap(b))", "b"),
+    ] {
+        let (tla, cfg) = spec(extra, "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &tla, cfg);
+        let msg = format!("Error: The spec is trivially false because {expected_name} is false.");
+        assert_modes(label, &dir, 151, &msg);
+    }
+
+    // Constant empty dependent domains remain startup tautologies through
+    // both direct nesting and a parameterized helper operator.
+    for (extra, prop) in
+        [("", r"\A S \in {{1}, {}} : \A y \in S : [](x = y)"), ("Check(S) == \\A y \\in S : [](x = y)", r"\A S \in {{1}, {}} : Check(S)")]
+    {
+        let (tla, cfg) = spec(extra, "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec("pc-empty-dependent", &tla, cfg);
+        assert_modes("empty_dependent", &dir, 77, "Error: Temporal formula is a tautology (its negation is unsatisfiable).");
+    }
+
+    // A compound constant quantifier body is checked on initial states, while
+    // a true element probe drops the quantifier entirely.
+    let (tla, cfg) = spec("", "x = 0", r"[](x >= 0) /\ (\A i \in 1..3 : (i < 3))");
+    let dir = tlx_testkit::TempDir::with_spec("pc-compound-quant", &tla, cfg);
+    assert_modes("compound_quant", &dir, 13, "is violated by the initial state:");
+
+    let (tla, cfg) = spec("", "x = 0", r"[](x >= 0) /\ (\A b \in {TRUE} : b)");
+    let dir = tlx_testkit::TempDir::with_spec("pc-true-quant", &tla, cfg);
+    assert_modes("true_quant_dropped", &dir, 0, "Model checking completed. No error has been found.");
+
+    // Labelled bodies stay opaque to binder probing and classification.
+    let (tla, cfg) = spec("", "x = 0", r"[](x >= 0) /\ (\A i \in 1..3 : (L(i) :: FALSE))");
+    let dir = tlx_testkit::TempDir::with_spec("pc-labelled-forall-false", &tla, cfg);
+    assert_modes("labelled_forall_false", &dir, 13, "is violated by the initial state:");
+
+    let (tla, cfg) = spec("", "x = 0", r"\A i \in 1..3 : (L(i) :: [](x = i))");
+    let dir = tlx_testkit::TempDir::with_spec("pc-labelled-forall-always", &tla, cfg);
+    assert_modes("labelled_forall_always", &dir, 12, "Error: Temporal property Prop was violated.");
+}
+
+#[test]
+fn captured_let_binders_and_deferred_domains_are_preserved() {
+    // A quantifier binder captured through a stripped LET definition keeps its
+    // wrapper; evaluation must not report an unbound local and must check both
+    // passing and failing initial states.
+    for (label, init, code, text) in [
+        ("let-capture-pass", "x = 0", 0, "Model checking completed. No error has been found."),
+        ("let-capture-fail", "x = 1", 12, "is violated by the initial state:"),
+    ] {
+        let (tla, cfg) = spec("", init, r"\A i \in 1..3 : LET K == i IN [](x # K)");
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &tla, cfg);
+        assert_modes(label, &dir, code, text);
+    }
+
+    // A dependent empty domain reached through a LAMBDA captured by an
+    // operator parameter is still a startup tautology.
+    let (tla, cfg) = spec("Check(F(_)) == \\A j \\in F(0) : [](x = j)", "x = 0", r"\A S \in {{1}, {}} : Check(LAMBDA a : S)");
+    let dir = tlx_testkit::TempDir::with_spec("pc-param-captured-domain", &tla, cfg);
+    assert_modes("param_captured_domain", &dir, 77, "Error: Temporal formula is a tautology (its negation is unsatisfiable).");
+
+    // A domain that becomes empty beyond the probe budget is still rejected at
+    // startup by the deferred validation pass within the default growth limit.
+    let (tla, cfg) = spec("", "x = 0", r"\A i \in 1..200000 : \A j \in 1..(IF i = 200000 THEN 0 ELSE 1) : [](x >= 0)");
+    let dir = tlx_testkit::TempDir::with_spec("pc-deferred-empty-domain", &tla, cfg);
+    assert_modes_within(
+        "deferred_empty_domain",
+        &dir,
+        77,
+        "Error: Temporal formula is a tautology (its negation is unsatisfiable).",
+        Duration::from_secs(10),
+    );
+
+    // A LAMBDA captured by an operator parameter through a lazy argument still
+    // reaches its dependent bound domain.
+    let (tla, cfg) =
+        spec("Over(D) == \\A j \\in D : [](x = j)\nCheck(F(_)) == Over(F(0))", "x = 0", r"\A S \in {{1}, {}} : Check(LAMBDA a : S)");
+    let dir = tlx_testkit::TempDir::with_spec("pc-lazy-param-captured-domain", &tla, cfg);
+    assert_modes("lazy_param_captured_domain", &dir, 77, "Error: Temporal formula is a tautology (its negation is unsatisfiable).");
+}
+
+#[test]
+fn deferred_checks_survive_an_exhausted_prefix_conjunct() {
+    let prefix = r"\A i \in 1..10000 : \A j \in {i} : [](x >= 0)";
+
+    // A false Boolean binder in an independent conjunct after the budget was
+    // exhausted still raises SpecTrivial.
+    let prop = format!("({prefix}) /\\ (\\A b \\in {{FALSE}} : b)");
+    let (tla, cfg) = spec("", "x = 0", &prop);
+    let dir = tlx_testkit::TempDir::with_spec("pc-exhausted-false-binder", &tla, cfg);
+    assert_modes("exhausted_false_binder", &dir, 151, "Error: The spec is trivially false because b is false.");
+
+    // A dependent invariant in an independent conjunct after the budget was
+    // exhausted still classifies as an invariant and is checked before a
+    // deadlocking Next.
+    let prop = format!("({prefix}) /\\ (\\A S \\in {{{{0}}, {{1}}}} : \\A y \\in S : [](x = y))");
+    let tla = format!("---- MODULE P ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x = 1 /\\ x' = 0\nProp == {prop}\n====\n");
+    let dir = tlx_testkit::TempDir::with_spec("pc-exhausted-dependent-inv", &tla, "INIT Init\nNEXT Next\nPROPERTY Prop\n");
+    assert_modes("exhausted_dependent_invariant", &dir, 12, "Error: Invariant");
+}
+
+#[test]
+fn domain_fuel_incomplete_controls_preserve_verdicts() {
+    for n in [20usize, 200_000] {
+        // An empty set-comprehension domain must reject at startup rather than
+        // being mistaken for a state-dependent bound after fuel exhaustion.
+        let (tla, cfg) = spec("", "x = 0", &format!(r"[](x >= 0) /\ (\A j \in {{k \in 1..{n} : k + 1 < 1}} : FALSE)"));
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-fuel-empty-{n}"), &tla, cfg);
+        assert_modes_within(
+            &format!("fuel_empty_{n}"),
+            &dir,
+            77,
+            "Error: Temporal formula is a tautology (its negation is unsatisfiable).",
+            Duration::from_secs(10),
+        );
+
+        // A nonempty set-comprehension domain stays an invariant, checked on
+        // the initial state before the deadlocking Next.
+        let tla = format!(
+            "---- MODULE P ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x = 1 /\\ x' = 0\nProp == \\A j \\in {{k \\in 1..{n} : k + 1 = 2}} : [](x = j)\n====\n"
+        );
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-fuel-inv-{n}"), &tla, "INIT Init\nNEXT Next\nPROPERTY Prop\n");
+        assert_modes_within(&format!("fuel_invariant_{n}"), &dir, 12, "Error: Invariant", Duration::from_secs(10));
+    }
 }

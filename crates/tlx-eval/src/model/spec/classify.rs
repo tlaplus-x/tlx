@@ -12,10 +12,16 @@ use tlx_value::Value;
 
 use super::super::{span_location, startup};
 use super::{is_state_level, is_temporal, PropPart, TAUTOLOGY};
-use crate::env::{expr_depends_on_local, Binding, Env, LocalDependencyOptions, OpVal, Thunk};
+use crate::env::{Binding, Env, OpVal, Thunk};
 use crate::error::{ConfigErrorKind, EResult, EvalError};
 use crate::eval::Ctx;
 use crate::interp::Interp;
+
+mod probe;
+use probe::{
+    expr_observes_target, references_scoped_def, spine_observes_locals, validate_expression_domains, with_probe_fuel,
+    MAX_CLASSIFY_PROBE_STEPS,
+};
 
 /// Split the temporal property `e` of the PROPERTY `name` (its definition
 /// applied) into the parts TLC checks during BFS, as TLC's
@@ -38,8 +44,15 @@ use crate::interp::Interp;
 /// action property, or liveness obligation).
 pub(crate) fn classify_property(ip: &Arc<Interp>, e: &Expr, name: &str, out: &mut Vec<PropPart>) -> EResult<()> {
     let env = CEnv::default();
-    let mut walk =
-        Walk { quants: Vec::new(), active: Vec::new(), probe: false, summary: ProbeSummary::default(), probe_status: HashMap::new() };
+    let mut walk = Walk {
+        quants: Vec::new(),
+        active: Vec::new(),
+        probe: false,
+        summary: ProbeSummary::default(),
+        probe_status: HashMap::new(),
+        probe_remaining: MAX_CLASSIFY_PROBE_STEPS,
+        probe_aborted: false,
+    };
     let r = match &*e.kind {
         ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => match ip.plain_op_body(*d) {
             Some((t, body)) if !tlc_has_value(ip, t) => {
@@ -55,8 +68,17 @@ pub(crate) fn classify_property(ip: &Arc<Interp>, e: &Expr, name: &str, out: &mu
     })
 }
 
+/// A quantifier (constant `\A` bounds) a part of a property is under, and
+/// whether its constant-level domains were probed nonempty in the empty state
+/// (so an unused quantifier layer is redundant and can be omitted).
+struct QuantLayer {
+    bounds: Vec<Bound>,
+    span: Span,
+    constant_nonempty: bool,
+}
+
 /// The quantifiers (constant `\A` bounds) a part of a property is under.
-type Quants = Vec<(Vec<Bound>, Span)>;
+type Quants = Vec<QuantLayer>;
 
 /// A failure while classifying a property part. `Unlowered` asks an enclosing
 /// operator expansion to keep its unexpanded application when an inner part
@@ -168,6 +190,7 @@ struct ProbeSummary {
 struct ProbeResult {
     summary: ProbeSummary,
     probe_status: HashMap<Span, bool>,
+    aborted: bool,
 }
 
 struct Walk {
@@ -176,11 +199,25 @@ struct Walk {
     probe: bool,
     summary: ProbeSummary,
     probe_status: HashMap<Span, bool>,
+    probe_remaining: usize,
+    probe_aborted: bool,
 }
 
-fn wrap_quants(walk: &Walk, mut x: Expr) -> Expr {
-    for (bounds, span) in walk.quants.iter().rev() {
-        x = Expr::new(ExprKind::Quant { kind: QuantKind::Forall, bounds: bounds.clone(), body: x }, *span);
+/// Wrap `x` in the quantifier layers a part was classified under. A layer
+/// whose constant-level domains were probed nonempty and whose binders do not
+/// occur in `x` is redundant (forall over a nonempty domain of an unused
+/// binder is the body itself) and is omitted, so a large quantifier around one
+/// independent part does not duplicate that part in liveness translation.
+fn wrap_quants(ip: &Interp, walk: &Walk, mut x: Expr) -> Expr {
+    for layer in walk.quants.iter().rev() {
+        if layer.constant_nonempty {
+            let used =
+                layer.bounds.iter().flat_map(|b| b.vars.locals().iter().copied()).any(|l| tlx_sema::visit::local_uses(&ip.prog, &x, l) > 0);
+            if !used && !references_scoped_def(ip, &x, 0) {
+                continue;
+            }
+        }
+        x = Expr::new(ExprKind::Quant { kind: QuantKind::Forall, bounds: layer.bounds.clone(), body: x }, layer.span);
     }
     x
 }
@@ -192,6 +229,9 @@ fn wrap_quants(walk: &Walk, mut x: Expr) -> Expr {
 /// from an INSTANCE with substitutions, where TLC no longer inlines
 /// operators applied to arguments.
 fn classify(ip: &Arc<Interp>, e: &Expr, name: String, subs: bool, env: &CEnv, walk: &mut Walk, out: &mut Vec<PropPart>) -> CResult {
+    if walk.probe {
+        walk.probe_remaining = walk.probe_remaining.saturating_sub(1);
+    }
     let loc = |x: &Expr| span_location(ip, x.span);
     if e.labeled {
         return classify_leaf(ip, e, name, env, walk, out);
@@ -235,56 +275,116 @@ fn classify(ip: &Arc<Interp>, e: &Expr, name: String, subs: bool, env: &CEnv, wa
             }
             _ => classify_leaf(ip, e, name, env, walk, out),
         },
-        ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
-            if walk.active.contains(&ip.redirect_def(*d)) || ip.is_recursive(*d) {
-                return classify_leaf(ip, e, name, env, walk, out);
+        ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => match resolve_application(ip, e, subs, env, &walk.active) {
+            Some(resolved) => {
+                let def_name = ip.prog.defs[d.idx()].name.to_string();
+                walk.descend_resolved(&resolved, |walk, resolved| {
+                    classify(ip, &resolved.body, def_name, resolved.subs, &resolved.env, walk, out)
+                })
             }
-            let def_name = ip.prog.defs[d.idx()].name.to_string();
-            match ip.plain_op_body(*d) {
-                Some((rd, body)) => {
-                    let base = if ip.prog.def_is_let(rd) { env.clone() } else { CEnv::default() };
-                    let body_subs = subs || ip.prog.def_instance(rd).is_some();
-                    walk.active.push(rd);
-                    let r = classify(ip, body, def_name, body_subs, &base, walk, out);
-                    walk.active.pop();
-                    r
-                }
-                None => emit_liveness(ip, e, env, walk, out),
-            }
-        }
+            None if walk.active.contains(&ip.redirect_def(*d)) || ip.is_recursive(*d) => classify_leaf(ip, e, name, env, walk, out),
+            None => emit_liveness(ip, e, env, walk, out),
+        },
         ExprKind::Apply { op: OpRef::Def(d), args } if !args.is_empty() => {
-            if !subs {
-                if let Some((rd, body)) = ip.plain_op_body(*d) {
-                    let param_count = ip.prog.defs[rd.idx()].params.len();
-                    if param_count == args.len() && !ip.is_recursive(rd) && !walk.active.contains(&rd) {
-                        let op_name = ip.prog.defs[d.idx()].name.to_string();
-                        let body_subs = subs || ip.prog.def_instance(rd).is_some();
-                        if let Some(entries) = bind_params(ip, rd, args, env, &walk.active) {
-                            expand_body(ip, e, rd, body, &op_name, body_subs, entries, env, walk, out)?;
-                            return Ok(());
-                        }
-                    }
-                }
+            if let Some(resolved) = resolve_application(ip, e, subs, env, &walk.active) {
+                let op_name = ip.prog.defs[d.idx()].name.to_string();
+                return expand_shape(ip, e, &resolved, op_name, env, walk, out);
             }
             classify_leaf(ip, e, name, env, walk, out)
         }
-        ExprKind::Apply { op: OpRef::Param(l), args } => {
-            if !subs {
-                if let Some(ClassifyBinding::Op(op)) = env.lookup(*l) {
-                    let op_name = ip.prog.locals[l.idx()].name.to_string();
-                    if let Some(entries) = bind_op_params(ip, op, args, env, &walk.active) {
-                        if let Some((body, base, subdef)) = op_body(ip, op, env, walk) {
-                            expand_shape(ip, e, &body, subdef, op_name, subs, base, entries, env, walk, out)?;
-                            return Ok(());
-                        }
-                    }
-                }
+        ExprKind::Apply { op: OpRef::Param(l), .. } => {
+            if let Some(resolved) = resolve_application(ip, e, subs, env, &walk.active) {
+                let op_name = ip.prog.locals[l.idx()].name.to_string();
+                return expand_shape(ip, e, &resolved, op_name, env, walk, out);
             }
             classify_leaf(ip, e, name, env, walk, out)
         }
         ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => handle_forall(ip, e, bounds, body, name, subs, env, walk, out),
         ExprKind::Builtin { op: B::Always, args } => handle_always(ip, e, &args[0], name, env, walk, out),
         _ => classify_leaf(ip, e, name, env, walk, out),
+    }
+}
+
+/// The expanded body of an applied definition or operator parameter, with its
+/// bound environment, effective substitution flag and optional definition
+/// whose scope covers the body descent.
+struct ResolvedBody {
+    body: Expr,
+    env: CEnv,
+    subs: bool,
+    active: Option<DefId>,
+}
+
+impl ResolvedBody {
+    fn descend<R>(&self, active: &mut Vec<DefId>, f: impl FnOnce(&Self, &mut Vec<DefId>) -> R) -> R {
+        let pushed = self.active;
+        if let Some(d) = pushed {
+            active.push(d);
+        }
+        let r = f(self, active);
+        if pushed.is_some() {
+            active.pop();
+        }
+        r
+    }
+}
+
+impl Walk {
+    fn descend_resolved<R>(&mut self, resolved: &ResolvedBody, f: impl FnOnce(&mut Walk, &ResolvedBody) -> R) -> R {
+        let pushed = resolved.active;
+        if let Some(d) = pushed {
+            self.active.push(d);
+        }
+        let r = f(self, resolved);
+        if pushed.is_some() {
+            self.active.pop();
+        }
+        r
+    }
+}
+
+/// Resolve an application to its expanded body when the classification spine
+/// may expand it: a 0-ary definition, a parameterized definition applied in a
+/// non-substituted body, or an operator-valued parameter application. Checks
+/// recursion/arity, selects the LET or default body environment, and carries
+/// the effective `subs` flag and optional active definition.
+fn resolve_application(ip: &Interp, e: &Expr, subs: bool, env: &CEnv, active: &[DefId]) -> Option<ResolvedBody> {
+    match &*e.kind {
+        ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
+            if active.contains(&ip.redirect_def(*d)) || ip.is_recursive(*d) {
+                return None;
+            }
+            let (rd, body) = ip.plain_op_body(*d)?;
+            let base = if ip.prog.def_is_let(rd) { env.clone() } else { CEnv::default() };
+            let body_subs = subs || ip.prog.def_instance(rd).is_some();
+            Some(ResolvedBody { body: body.clone(), env: base, subs: body_subs, active: Some(rd) })
+        }
+        ExprKind::Apply { op: OpRef::Def(d), args } if !args.is_empty() => {
+            if subs {
+                return None;
+            }
+            let (rd, body) = ip.plain_op_body(*d)?;
+            let param_count = ip.prog.defs[rd.idx()].params.len();
+            if param_count != args.len() || ip.is_recursive(rd) || active.contains(&rd) {
+                return None;
+            }
+            let entries = bind_params(ip, rd, args, env, active)?;
+            let body_subs = subs || ip.prog.def_instance(rd).is_some();
+            let base = if ip.prog.def_is_let(rd) { env.clone() } else { CEnv::default() };
+            let body_env = base.bind_entries(ip, entries);
+            Some(ResolvedBody { body: body.clone(), env: body_env, subs: body_subs, active: Some(rd) })
+        }
+        ExprKind::Apply { op: OpRef::Param(l), args } => {
+            if subs {
+                return None;
+            }
+            let Some(ClassifyBinding::Op(op)) = env.lookup(*l) else { return None };
+            let entries = bind_op_params(ip, op, args, env, active)?;
+            let (body, base, subdef) = op_body(ip, op, env, active)?;
+            let body_env = base.bind_entries(ip, entries);
+            Some(ResolvedBody { body, env: body_env, subs, active: subdef })
+        }
+        _ => None,
     }
 }
 
@@ -328,12 +428,12 @@ fn bind_op_params(ip: &Interp, op: &ClassifyOp, args: &[Expr], env: &CEnv, activ
 
 /// The body, base environment and optional recursion-guard definition of a
 /// higher-order operator value applied to arguments.
-fn op_body(ip: &Interp, op: &ClassifyOp, env: &CEnv, walk: &Walk) -> Option<(Expr, CEnv, Option<DefId>)> {
+fn op_body(ip: &Interp, op: &ClassifyOp, env: &CEnv, active: &[DefId]) -> Option<(Expr, CEnv, Option<DefId>)> {
     match op {
         ClassifyOp::Lambda { body, env: lam_env, .. } => Some((body.clone(), lam_env.clone(), None)),
         ClassifyOp::Ref(OpRef::Def(d)) => {
             let (rd, body) = ip.plain_op_body(*d)?;
-            if ip.is_recursive(rd) || walk.active.contains(&rd) {
+            if ip.is_recursive(rd) || active.contains(&rd) {
                 return None;
             }
             let base = if ip.prog.def_is_let(rd) { env.clone() } else { CEnv::default() };
@@ -343,74 +443,42 @@ fn op_body(ip: &Interp, op: &ClassifyOp, env: &CEnv, walk: &Walk) -> Option<(Exp
     }
 }
 
-/// Expand a definition application whose parameters are already bound in
-/// `entries`.
-#[allow(clippy::too_many_arguments)]
-fn expand_body(
-    ip: &Arc<Interp>,
-    e: &Expr,
-    rd: DefId,
-    body: &Expr,
-    name: &str,
-    body_subs: bool,
-    entries: Vec<(LocalId, ClassifyBinding)>,
-    outer_env: &CEnv,
-    walk: &mut Walk,
-    out: &mut Vec<PropPart>,
-) -> CResult {
-    let base = if ip.prog.def_is_let(rd) { outer_env.clone() } else { CEnv::default() };
-    expand_shape(ip, e, body, Some(rd), name.to_string(), body_subs, base, entries, outer_env, walk, out)
-}
-
 /// Classify an expanded operator/lexical body transactionally so an
 /// unlowerable LET capture can fall back to the original application.
-#[allow(clippy::too_many_arguments)]
 fn expand_shape(
     ip: &Arc<Interp>,
     e: &Expr,
-    body: &Expr,
-    active_def: Option<DefId>,
+    resolved: &ResolvedBody,
     name: String,
-    body_subs: bool,
-    base_env: CEnv,
-    entries: Vec<(LocalId, ClassifyBinding)>,
     outer_env: &CEnv,
     walk: &mut Walk,
     out: &mut Vec<PropPart>,
 ) -> CResult {
-    let body_env = base_env.bind_entries(ip, entries);
     if walk.probe {
-        if let Some(d) = active_def {
-            walk.active.push(d);
-        }
-        let r = classify(ip, body, name, body_subs, &body_env, walk, out);
-        if active_def.is_some() {
-            walk.active.pop();
-        }
-        return r;
+        return walk.descend_resolved(resolved, |walk, resolved| {
+            classify(ip, &resolved.body, name.clone(), resolved.subs, &resolved.env, walk, out)
+        });
     }
     let mut temp = Vec::new();
-    if let Some(d) = active_def {
-        walk.active.push(d);
-    }
-    let r = classify(ip, body, name.clone(), body_subs, &body_env, walk, &mut temp);
-    if active_def.is_some() {
-        walk.active.pop();
-    }
+    let r = walk.descend_resolved(resolved, |walk, resolved| {
+        classify(ip, &resolved.body, name.clone(), resolved.subs, &resolved.env, walk, &mut temp)
+    });
     match r {
         Ok(()) => {
             // As TLC's temporal leaf, keep an operator applied to arguments
             // as one formula when expanding it yielded only liveness parts.
             if !temp.is_empty() && temp.iter().all(|p| matches!(p, PropPart::Liveness(_))) {
                 let original = lower_expr(ip, e, outer_env).ok_or(ClassifyError::Unlowered)?;
-                out.push(PropPart::Liveness(wrap_quants(walk, original)));
+                out.push(PropPart::Liveness(wrap_quants(ip, walk, original)));
             } else {
                 out.extend(temp);
             }
             Ok(())
         }
         Err(ClassifyError::Eval(e)) => Err(ClassifyError::Eval(e)),
-        Err(ClassifyError::Unlowered) => fallback_expansion(ip, e, body, &name, body_subs, &body_env, outer_env, walk, out),
+        Err(ClassifyError::Unlowered) => {
+            fallback_expansion(ip, e, &resolved.body, &name, resolved.subs, &resolved.env, outer_env, walk, out)
+        }
     }
 }
 
@@ -430,12 +498,16 @@ fn fallback_expansion(
     walk: &mut Walk,
     out: &mut Vec<PropPart>,
 ) -> CResult {
-    let summary = probe_classify(ip, body, name, body_subs, body_env, &walk.active)?.summary;
+    let result = probe_classify(ip, body, name, body_subs, body_env, &walk.active, &mut walk.probe_remaining)?;
+    if result.aborted {
+        validate_aborted_forall(ip, body, body_subs, body_env, walk)?;
+    }
+    let summary = result.summary;
     if !summary.runtime {
         return Ok(());
     }
     let original = lower_expr(ip, e, outer_env).ok_or(ClassifyError::Unlowered)?;
-    let wrapped = wrap_quants(walk, original);
+    let wrapped = wrap_quants(ip, walk, original);
     if summary.non_init {
         out.push(PropPart::Liveness(wrapped));
     } else {
@@ -446,12 +518,29 @@ fn fallback_expansion(
 
 /// Classify `e` in probe mode: no parts are emitted, only errors and the
 /// shape of a fallback summary are computed.
-fn probe_classify(ip: &Arc<Interp>, e: &Expr, name: &str, subs: bool, env: &CEnv, active: &[DefId]) -> EResult<ProbeResult> {
-    let mut walk =
-        Walk { quants: Vec::new(), active: active.to_vec(), probe: true, summary: ProbeSummary::default(), probe_status: HashMap::new() };
+fn probe_classify(
+    ip: &Arc<Interp>,
+    e: &Expr,
+    name: &str,
+    subs: bool,
+    env: &CEnv,
+    active: &[DefId],
+    probe_remaining: &mut usize,
+) -> EResult<ProbeResult> {
+    let mut walk = Walk {
+        quants: Vec::new(),
+        active: active.to_vec(),
+        probe: true,
+        summary: ProbeSummary::default(),
+        probe_status: HashMap::new(),
+        probe_remaining: *probe_remaining,
+        probe_aborted: false,
+    };
     let mut discard = Vec::new();
-    match classify(ip, e, name.to_string(), subs, env, &mut walk, &mut discard) {
-        Ok(()) => Ok(ProbeResult { summary: walk.summary, probe_status: walk.probe_status }),
+    let r = classify(ip, e, name.to_string(), subs, env, &mut walk, &mut discard);
+    *probe_remaining = walk.probe_remaining;
+    match r {
+        Ok(()) => Ok(ProbeResult { summary: walk.summary, probe_status: walk.probe_status, aborted: walk.probe_aborted }),
         Err(ClassifyError::Eval(e)) => Err(e),
         Err(ClassifyError::Unlowered) => Err(EvalError::new("internal error: probe classification tried to lower")),
     }
@@ -507,7 +596,7 @@ fn emit_liveness(ip: &Arc<Interp>, e: &Expr, env: &CEnv, walk: &mut Walk, out: &
         return Ok(());
     }
     let resolved = lower_expr(ip, e, env).ok_or(ClassifyError::Unlowered)?;
-    out.push(PropPart::Liveness(wrap_quants(walk, resolved)));
+    out.push(PropPart::Liveness(wrap_quants(ip, walk, resolved)));
     Ok(())
 }
 
@@ -524,10 +613,10 @@ fn classify_leaf(ip: &Arc<Interp>, e: &Expr, name: String, env: &CEnv, walk: &mu
     }
     let resolved = lower_expr(ip, e, env).ok_or(ClassifyError::Unlowered)?;
     if is_state_level(ip, &resolved, &mut Vec::new()) && !is_temporal(ip, &resolved) {
-        out.push(PropPart::Init(name, wrap_quants(walk, resolved)));
+        out.push(PropPart::Init(name, wrap_quants(ip, walk, resolved)));
         Ok(())
     } else {
-        out.push(PropPart::Liveness(wrap_quants(walk, resolved)));
+        out.push(PropPart::Liveness(wrap_quants(ip, walk, resolved)));
         Ok(())
     }
 }
@@ -541,7 +630,7 @@ fn handle_always(ip: &Arc<Interp>, e: &Expr, arg0: &Expr, name: String, env: &CE
     }
     if matches!(&*arg0.kind, ExprKind::BoxAction { .. }) {
         let resolved = lower_expr(ip, arg0, env).ok_or(ClassifyError::Unlowered)?;
-        out.push(PropPart::Action(name, wrap_quants(walk, resolved)));
+        out.push(PropPart::Action(name, wrap_quants(ip, walk, resolved)));
         return Ok(());
     }
     let resolved_arg = lower_expr(ip, arg0, env).ok_or(ClassifyError::Unlowered)?;
@@ -557,10 +646,10 @@ fn handle_always(ip: &Arc<Interp>, e: &Expr, arg0: &Expr, name: String, env: &CE
                 _ => name,
             }
         };
-        out.push(PropPart::Invariant(name, wrap_quants(walk, resolved_arg)));
+        out.push(PropPart::Invariant(name, wrap_quants(ip, walk, resolved_arg)));
     } else {
         let resolved = lower_expr(ip, e, env).ok_or(ClassifyError::Unlowered)?;
-        out.push(PropPart::Liveness(wrap_quants(walk, resolved)));
+        out.push(PropPart::Liveness(wrap_quants(ip, walk, resolved)));
     }
     Ok(())
 }
@@ -569,6 +658,8 @@ fn handle_always(ip: &Arc<Interp>, e: &Expr, arg0: &Expr, name: String, env: &CE
 enum ForallProbe {
     /// Bounds could not be evaluated in the empty state (fall back to a leaf).
     NotForall,
+    /// Evaluation stopped on the active deterministic fuel budget.
+    Incomplete,
     /// At least one domain is empty (TLC's tautology error).
     Empty,
     /// All domains are nonempty; the product cardinality if bounded.
@@ -583,12 +674,16 @@ fn probe_forall(ip: &Arc<Interp>, bounds: &[Bound], env: &CEnv) -> ForallProbe {
         return ForallProbe::NotForall;
     }
     let base = env.interp();
-    let shape = ip.without_effects(|| -> Option<(bool, Option<usize>)> {
+    let shape = ip.without_effects(|| -> Result<Option<(bool, Option<usize>)>, EvalError> {
         let mut any_empty = false;
         let mut total: Option<usize> = Some(1);
         let mut domains: Vec<(&BoundVars, crate::eval::BoundElems)> = Vec::with_capacity(bounds.len());
         for b in bounds {
-            let elems = ip.bound_elems(&b.set, &base, &Ctx::NONE).ok()?;
+            let elems = match ip.bound_elems(&b.set, &base, &Ctx::NONE) {
+                Ok(e) => e,
+                Err(e) if e.is_fuel_exhausted() => return Err(e),
+                Err(_) => return Ok(None),
+            };
             let slots = match &b.vars {
                 BoundVars::Many(ls) => ls.len(),
                 BoundVars::Tuple(_) => 1,
@@ -607,20 +702,34 @@ fn probe_forall(ip: &Arc<Interp>, bounds: &[Bound], env: &CEnv) -> ForallProbe {
                     });
                 }
                 crate::eval::BoundElems::Stream(v) => {
-                    let empty = tlx_value::ops::for_each_enumerated(v, &mut |_| Ok(false)).ok()?;
+                    let empty = match tlx_value::ops::for_each_enumerated(v, &mut |_| Ok(false)) {
+                        Ok(empty) => empty,
+                        Err(_) if tlx_value::fuel::is_exhausted() => return Err(EvalError::fuel_exhausted()),
+                        Err(_) => return Ok(None),
+                    };
                     if empty {
                         any_empty = true;
                     } else if matches!(b.vars, BoundVars::Tuple(_)) {
-                        return None;
+                        return Ok(None);
                     }
-                    let card = tlx_value::ops::cardinality(v).ok().and_then(|c| usize::try_from(c).ok());
+                    let card = match tlx_value::ops::cardinality(v) {
+                        Ok(c) => usize::try_from(c).ok(),
+                        Err(_) if tlx_value::fuel::is_exhausted() => return Err(EvalError::fuel_exhausted()),
+                        Err(_) => None,
+                    };
                     total = match (total, card) {
-                        (Some(t), Some(c)) => {
-                            let mut t = t;
+                        (Some(mut t), Some(c)) => {
+                            let mut overflow = false;
                             for _ in 0..slots {
-                                t = t.checked_mul(c)?;
+                                match t.checked_mul(c) {
+                                    Some(n) => t = n,
+                                    None => {
+                                        overflow = true;
+                                        break;
+                                    }
+                                }
                             }
-                            Some(t)
+                            (!overflow).then_some(t)
                         }
                         _ => None,
                     };
@@ -629,23 +738,28 @@ fn probe_forall(ip: &Arc<Interp>, bounds: &[Bound], env: &CEnv) -> ForallProbe {
             domains.push((&b.vars, elems));
         }
         if any_empty {
-            return Some((true, None));
+            return Ok(Some((true, None)));
         }
         for (vars, elems) in &domains {
             if matches!(vars, BoundVars::Tuple(_)) {
                 if let crate::eval::BoundElems::Elems(e) = elems {
                     for i in 0..e.len() {
-                        ip.bind_bound_vars(vars, e.get(i), &base).ok()?;
+                        match ip.bind_bound_vars(vars, e.get(i), &base) {
+                            Ok(_) => {}
+                            Err(e) if e.is_fuel_exhausted() => return Err(e),
+                            Err(_) => return Ok(None),
+                        }
                     }
                 }
             }
         }
-        Some((false, total))
+        Ok(Some((false, total)))
     });
     match shape {
-        None => ForallProbe::NotForall,
-        Some((true, _)) => ForallProbe::Empty,
-        Some((false, total)) => ForallProbe::NonEmpty { total },
+        Err(e) if e.is_fuel_exhausted() => ForallProbe::Incomplete,
+        Err(_) | Ok(None) => ForallProbe::NotForall,
+        Ok(Some((true, _))) => ForallProbe::Empty,
+        Ok(Some((false, total))) => ForallProbe::NonEmpty { total },
     }
 }
 
@@ -653,20 +767,12 @@ fn probe_forall(ip: &Arc<Interp>, bounds: &[Bound], env: &CEnv) -> ForallProbe {
 /// an enclosing quantifier part, looking through the caller's lazy parameter
 /// bindings (`Check(S)` where `Check(group)` quantifies over `group`).
 fn bounds_reference_outer_quant(ip: &Interp, bounds: &[Bound], env: &CEnv, outer: &Quants) -> bool {
-    let outer_locals: Vec<LocalId> = outer.iter().flat_map(|(bs, _)| bs.iter()).flat_map(|b| b.vars.locals().iter().copied()).collect();
+    let outer_locals: Vec<LocalId> = outer.iter().flat_map(|q| q.bounds.iter()).flat_map(|b| b.vars.locals().iter().copied()).collect();
     if outer_locals.is_empty() {
         return false;
     }
-    let base = env.interp();
-    bounds.iter().any(|b| {
-        expr_depends_on_local(
-            &ip.prog,
-            &b.set,
-            &base,
-            &mut |l| outer_locals.contains(&l),
-            LocalDependencyOptions { pending_matches: false, global_def_guard: false, guard_local_cycles: true },
-        )
-    })
+    let mut active = Vec::new();
+    bounds.iter().any(|b| expr_observes_target(ip, &b.set, env, &outer_locals, &mut active, 0))
 }
 
 /// Classify a bounded universal quantifier in a PROPERTY: probe its domains
@@ -685,9 +791,26 @@ fn handle_forall(
     walk: &mut Walk,
     out: &mut Vec<PropPart>,
 ) -> CResult {
-    let total = match probe_forall(ip, bounds, env) {
+    let mut probe = with_probe_fuel(ip, || probe_forall(ip, bounds, env));
+    if !walk.probe && matches!(probe, ForallProbe::Incomplete) {
+        // Fuel exhaustion is not a state-dependent domain: resolve it without
+        // the speculative fuel budget before settling on NotForall/Empty.
+        probe = probe_forall(ip, bounds, env);
+    }
+    let (total, constant_nonempty) = match probe {
         ForallProbe::Empty => {
             return Err(ClassifyError::Eval(EvalError::config(ConfigErrorKind::Tautology, TAUTOLOGY)));
+        }
+        ForallProbe::Incomplete => {
+            if walk.probe {
+                walk.probe_aborted = true;
+                return classify_leaf(ip, e, name, env, walk, out);
+            }
+            // An enclosing exhausted fuel scope prevented the unfueled retry;
+            // resolve through deferred validation, which reports an explicit
+            // error if evaluation still cannot finish.
+            validate_aborted_forall(ip, e, subs, env, walk)?;
+            return classify_leaf(ip, e, name, env, walk, out);
         }
         ForallProbe::NotForall => {
             if walk.probe {
@@ -703,59 +826,115 @@ fn handle_forall(
             if !probed_ok || !bounds_reference_outer_quant(ip, bounds, env, &walk.quants) {
                 return classify_leaf(ip, e, name, env, walk, out);
             }
-            None
+            (None, false)
         }
         ForallProbe::NonEmpty { total } => {
             if walk.probe {
                 walk.probe_status.entry(e.span).and_modify(|v| *v &= true).or_insert(true);
             }
-            total
+            (total, true)
         }
     };
     let body_loc = span_location(ip, body.span);
     let bound_locals: Vec<LocalId> = bounds.iter().flat_map(|b| b.vars.locals().iter().copied()).collect();
-    let references = bound_locals.iter().any(|&l| tlx_sema::visit::local_uses(&ip.prog, body, l) > 0);
+    let mut spine_active = walk.active.clone();
+    let references = spine_observes_locals(ip, body, subs, env, &bound_locals, &mut spine_active, 0);
     let limit = usize::try_from(tlx_value::limits::growth_limit()).unwrap_or(usize::MAX);
     if references && total.is_some_and(|n| n <= limit) {
-        let base = env.interp();
-        let active = walk.active.clone();
-        let probe_name = body_loc.clone();
-        let mut any_runtime = false;
-        let mut probe_status: HashMap<Span, bool> = HashMap::new();
-        let r = ip.without_effects(|| -> EResult<()> {
-            ip.for_each_binding(bounds, &base, &Ctx::NONE, &mut |env2| {
-                let mut entries = Vec::with_capacity(bound_locals.len());
-                for l in &bound_locals {
-                    match env2.lookup(*l) {
-                        Some(Binding::Val(v)) => entries.push((*l, ClassifyBinding::Value(v.clone()))),
-                        _ => return Err(EvalError::new("internal error: quantifier binder is not a value")),
-                    }
+        if walk.probe_remaining == 0 {
+            if walk.probe {
+                walk.probe_aborted = true;
+                return classify_leaf(ip, e, name, env, walk, out);
+            }
+            validate_aborted_forall(ip, e, subs, env, walk)?;
+        } else {
+            let base = env.interp();
+            let active = walk.active.clone();
+            let probe_name = body_loc.clone();
+            let mut any_runtime = false;
+            let mut any_non_init = false;
+            let mut probe_status: HashMap<Span, bool> = HashMap::new();
+            let mut probe_aborted = false;
+            let mut child_aborted = false;
+            let mut remaining = walk.probe_remaining;
+            let r = with_probe_fuel(ip, || {
+                ip.without_effects(|| -> EResult<()> {
+                    ip.for_each_binding(bounds, &base, &Ctx::NONE, &mut |env2| {
+                        if remaining == 0 {
+                            probe_aborted = true;
+                            return Ok(false);
+                        }
+                        remaining -= 1;
+                        let mut entries = Vec::with_capacity(bound_locals.len());
+                        for l in &bound_locals {
+                            match env2.lookup(*l) {
+                                Some(Binding::Val(v)) => entries.push((*l, ClassifyBinding::Value(v.clone()))),
+                                _ => return Err(EvalError::new("internal error: quantifier binder is not a value")),
+                            }
+                        }
+                        let elenv = env.bind_entries(ip, entries);
+                        let result = probe_classify(ip, body, &probe_name, subs, &elenv, &active, &mut remaining)?;
+                        child_aborted |= result.aborted;
+                        any_runtime |= result.summary.runtime;
+                        any_non_init |= result.summary.non_init;
+                        for (span, ok) in result.probe_status {
+                            probe_status.entry(span).and_modify(|v| *v &= ok).or_insert(ok);
+                        }
+                        Ok(true)
+                    })?;
+                    Ok(())
+                })
+            });
+            walk.probe_remaining = remaining;
+            match r {
+                Ok(()) => {}
+                Err(err) if err.is_fuel_exhausted() => {
+                    probe_aborted = true;
+                    walk.probe_remaining = 0;
                 }
-                let elenv = env.bind_entries(ip, entries);
-                let result = probe_classify(ip, body, &probe_name, subs, &elenv, &active)?;
-                any_runtime |= result.summary.runtime;
-                for (span, ok) in result.probe_status {
-                    probe_status.entry(span).and_modify(|v| *v &= ok).or_insert(ok);
-                }
-                Ok(true)
-            })?;
-            Ok(())
-        });
-        if let Err(err) = r {
-            return Err(ClassifyError::Eval(err));
-        }
-        for (span, ok) in probe_status {
-            walk.probe_status.entry(span).and_modify(|v| *v &= ok).or_insert(ok);
-        }
-        if !any_runtime {
-            // Every element binding classified to TRUE (dropped), as TLC does
-            // after unrolling the quantifier over its finite domains.
-            return Ok(());
+                Err(err) => return Err(ClassifyError::Eval(err)),
+            }
+            for (span, ok) in probe_status {
+                walk.probe_status.entry(span).and_modify(|v| *v &= ok).or_insert(ok);
+            }
+            let aborted = probe_aborted || child_aborted;
+            if aborted && walk.probe {
+                // The enclosing element probe cannot finish; classify this
+                // quantifier as an opaque leaf so the parent does not drop it
+                // and reports unknown runtime shape. Keep `probe_status` from
+                // the successful domain probes: a dependent bound that was
+                // shown nonempty for concrete outer binders may still be
+                // decomposed when classification resumes in normal mode.
+                walk.probe_aborted = true;
+                walk.summary.runtime |= any_runtime;
+                walk.summary.non_init |= any_non_init;
+                return classify_leaf(ip, e, name, env, walk, out);
+            }
+            if aborted {
+                validate_aborted_forall(ip, e, subs, env, walk)?;
+            }
+            if !aborted && !any_runtime {
+                // Every element binding classified to TRUE (dropped), as TLC does
+                // after unrolling the quantifier over its finite domains.
+                return Ok(());
+            }
+            if walk.probe && !aborted {
+                // The element probes already summarised every binding (the
+                // unbound-body pass below would only misreport dependent inner
+                // bounds as unprobed).
+                walk.summary.runtime |= any_runtime;
+                walk.summary.non_init |= any_non_init;
+                return Ok(());
+            }
         }
     }
     if walk.probe {
         return classify(ip, body, body_loc, subs, env, walk, out);
     }
+    // Budget exhaustion only stops speculative element probing; normal mode
+    // still decomposes the quantifier so its runtime parts keep the quantifier
+    // wrapper and sound classification (an aborted probe must not turn a
+    // temporal-body quantifier into an enormous liveness tableau).
     let lowered_bounds: Vec<Bound> = bounds
         .iter()
         .map(|b| {
@@ -763,10 +942,17 @@ fn handle_forall(
             Ok(Bound { vars: b.vars.clone(), set })
         })
         .collect::<CResult<Vec<_>>>()?;
-    walk.quants.push((lowered_bounds, e.span));
+    walk.quants.push(QuantLayer { bounds: lowered_bounds, span: e.span, constant_nonempty });
     let r = classify(ip, body, body_loc, subs, env, walk, out);
     walk.quants.pop();
     r
+}
+
+/// Run deferred quantifier checks after speculative probing aborts and record
+/// their complete domain-probe evidence into the classification walk.
+fn validate_aborted_forall(ip: &Arc<Interp>, e: &Expr, subs: bool, env: &CEnv, walk: &mut Walk) -> CResult {
+    let active = walk.active.clone();
+    validate_expression_domains(ip, e, subs, env, &active, &mut walk.probe_status).map_err(ClassifyError::Eval)
 }
 
 /// Lower `e` under the classification environment to closed HIR: replace
@@ -997,6 +1183,8 @@ pub(crate) fn tlc_has_value(ip: &Interp, d: DefId) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
     use crate::model::InterpModel;
 
@@ -1136,5 +1324,155 @@ mod tests {
         assert_eq!(m.invariants.len(), 1);
         assert!(m.init_props.is_empty());
         assert!(m.live.props.is_empty());
+    }
+    #[test]
+    fn opaque_constant_quantifier_probes_scale_in_constant_time() {
+        let t = Instant::now();
+        let m = model(&init_next(r"Prop == \A i \in 1..40000 : [](x # i)")).expect("large opaque forall classifies");
+        assert!(t.elapsed() < Duration::from_secs(2), "40,000-binder classification took {:?}", t.elapsed());
+        assert_eq!(m.invariants.len(), 1);
+        assert!(m.init_props.is_empty());
+        assert!(m.live.props.is_empty());
+
+        // A 4.5M-element independent product still yields one quantified part.
+        let t = Instant::now();
+        let m = model(&init_next(r"Prop == \A i \in 1..300 : \A j \in 1..300 : \A k \in 1..50 : [](x # i + j + k)"))
+            .expect("large nested forall classifies");
+        assert!(t.elapsed() < Duration::from_secs(2), "4.5M-binder classification took {:?}", t.elapsed());
+        assert_eq!(m.invariants.len(), 1);
+        assert!(m.live.props.is_empty());
+
+        // A helper's bound arguments and an independent liveness conjunct:
+        // the liveness quantifier layers are unused and omitted.
+        let t = Instant::now();
+        let m = model(&init_next("Helper(a, b) == [](x # a) /\\ []<>(x >= 0)\nProp == \\A i \\in 1..300, j \\in 1..300 : Helper(i, j)"))
+            .expect("helper property classifies");
+        assert!(t.elapsed() < Duration::from_secs(2), "helper classification took {:?}", t.elapsed());
+        assert_eq!(m.invariants.len(), 1);
+        assert_eq!(m.live.props.len(), 1);
+        assert_eq!(m.live.state_atoms.len(), 1, "unused quantifier layers must not duplicate liveness atoms");
+    }
+
+    #[test]
+    fn probe_budget_bounds_deep_dependent_quantifier_startup() {
+        let t = Instant::now();
+        let m = model(&init_next(r"Prop == \A i \in 1..300 : \A j \in 1..i : \A k \in 1..j : [](x >= 0)"))
+            .expect("deep dependent forall classifies");
+        assert!(t.elapsed() < Duration::from_secs(2), "deep dependent quantifier classification took {:?}", t.elapsed());
+        assert_eq!(m.invariants.len(), 1);
+        assert!(m.init_props.is_empty());
+        assert!(m.live.props.is_empty());
+    }
+
+    #[test]
+    fn spine_observes_bound_values_through_lazy_and_operator_parameters() {
+        let m = model(&init_next(
+            "Wrap(v) == v\nPick(a, b) == b\nProp == [](x >= 0) /\\ (\\A b \\in {TRUE, FALSE} : Wrap(b)) /\\ (\\A c \\in {1} : Pick(c, TRUE))",
+        ));
+        let err = m.err().expect("nested constant false must be rejected");
+        assert_eq!(err.config, Some(ConfigErrorKind::SpecTrivial));
+        assert_eq!(err.message, "The spec is trivially false because b is false.");
+    }
+    #[test]
+    fn captured_let_binders_and_deferred_domains_are_preserved() {
+        let body = init_next(r"Prop == \A i \in 1..3 : LET K == i IN [](x # K)");
+        let m = model(&body).expect("LET captured binder classifies");
+        assert_eq!(m.invariants.len(), 1);
+        assert!(m.init_props.is_empty());
+        assert!(m.live.props.is_empty());
+
+        let body = init_next("Check(F(_)) == \\A j \\in F(0) : [](x = j)\nProp == \\A S \\in {{1}, {}} : Check(LAMBDA a : S)");
+        let err = model(&body).err().expect("captured operator domain must be a tautology");
+        assert_eq!(err.config, Some(ConfigErrorKind::Tautology));
+
+        let body = init_next(r"Prop == \A i \in 1..200000 : \A j \in 1..(IF i = 200000 THEN 0 ELSE 1) : [](x >= 0)");
+        let t = Instant::now();
+        let err = model(&body).err().expect("unprobed empty tail must be a tautology");
+        assert_eq!(err.config, Some(ConfigErrorKind::Tautology));
+        assert!(t.elapsed() < Duration::from_secs(10), "deferred domain validation took {:?}", t.elapsed());
+
+        // A captured LAMBDA closure reached through a lazy argument still
+        // exposes its dependent empty domain.
+        let body =
+            init_next("Over(D) == \\A j \\in D : [](x = j)\nCheck(F(_)) == Over(F(0))\nProp == \\A S \\in {{1}, {}} : Check(LAMBDA a : S)");
+        let err = model(&body).err().expect("lazy operator capture must be a tautology");
+        assert_eq!(err.config, Some(ConfigErrorKind::Tautology));
+
+        // Deferred validation also checks concrete false Boolean binders in an
+        // exhausted tail and in a later independent conjunct.
+        let body = init_next(r"Prop == \A i \in 1..10000 : [](x >= 0) /\ (\A b \in (IF i = 10000 THEN {FALSE} ELSE {TRUE}) : b)");
+        let err = model(&body).err().expect("false tail binder must be SpecTrivial");
+        assert_eq!(err.message, "The spec is trivially false because b is false.");
+
+        let prefix = r"\A i \in 1..10000 : \A j \in {i} : [](x >= 0)";
+        let body = init_next(&format!("Prop == ({prefix}) /\\ (\\A b \\in {{FALSE}} : b)"));
+        let err = model(&body).err().expect("false sibling binder must be SpecTrivial");
+        assert_eq!(err.message, "The spec is trivially false because b is false.");
+
+        let body = init_next(&format!("Prop == ({prefix}) /\\ (\\A S \\in {{{{0}}, {{1}}}} : \\A y \\in S : [](x = y))"));
+        let m = model(&body).expect("dependent sibling invariant classifies");
+        assert_eq!(m.invariants.len(), 2);
+        assert!(m.live.props.is_empty());
+    }
+    #[test]
+    fn domain_fuel_incomplete_is_resolved_before_splitting() {
+        for n in [20usize, 200_000] {
+            let body = init_next(&format!(r"Prop == [](x >= 0) /\ (\A j \in {{k \in 1..{n} : k + 1 < 1}} : FALSE)"));
+            let err = model(&body).err().expect("empty set-comprehension domain must be a tautology");
+            assert_eq!(err.config, Some(ConfigErrorKind::Tautology), "n={n}");
+
+            let body = init_next(&format!(r"Prop == \A j \in {{k \in 1..{n} : k + 1 = 2}} : [](x = j)"));
+            let m = model(&body).unwrap_or_else(|e| panic!("n={n}: {e}"));
+            assert_eq!(m.invariants.len(), 1, "n={n}");
+            assert!(m.live.props.is_empty(), "n={n}");
+        }
+    }
+
+    #[test]
+    fn deferred_validation_memoizes_dependent_five_level_chain() {
+        let variants = [
+            ("opaque", "", r"\A i \in 1..300 : \A j \in 1..i : \A k \in 1..j : \A m \in 1..k : \A n \in 1..m : [](x > 0)", 1),
+            (
+                "binder-predicate",
+                "",
+                r"\A i \in 1..300 : \A j \in 1..i : \A k \in 1..j : \A m \in 1..k : \A n \in 1..m : [](x > i + j + k + m + n)",
+                1,
+            ),
+            (
+                "opaque-helper",
+                "Safe(v) == [](x > v)\n",
+                r"\A i \in 1..300 : \A j \in 1..i : \A k \in 1..j : \A m \in 1..k : \A n \in 1..m : Safe(n)",
+                1,
+            ),
+            (
+                "after-prefix",
+                "",
+                r"(\A a \in 1..10000 : \A b \in {a} : [](x >= 0)) /\ (\A i \in 1..300 : \A j \in 1..i : \A k \in 1..j : \A m \in 1..k : \A n \in 1..m : [](x > i + j + k + m + n))",
+                2,
+            ),
+        ];
+        for (label, extra, prop, invariants) in variants {
+            let t = Instant::now();
+            let body = init_next(&format!("{extra}Prop == {prop}"));
+            let m = model(&body).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(t.elapsed() < Duration::from_secs(2), "{label} classifier took {:?}", t.elapsed());
+            assert_eq!(m.invariants.len(), invariants, "{label}");
+            assert!(m.live.props.is_empty(), "{label}");
+        }
+    }
+    #[test]
+    fn dynamic_operator_arguments_do_not_share_cached_validation() {
+        for n in [20usize, 2000] {
+            for order in 0..2 {
+                let first = r"All(LAMBDA v : \A j \in {i} : [](x # j + v))";
+                let second = r"All(LAMBDA v : \A j \in (IF i = {n} THEN {} ELSE {i}) : [](x # j + v))".replace("{n}", &n.to_string());
+                let body_parts = if order == 0 { (first, second.as_str()) } else { (second.as_str(), first) };
+                let prop =
+                    format!("All(F(_)) == \\A t \\in 1..2 : F(t)\nProp == \\A i \\in 1..{n} : {} /\\ {}", body_parts.0, body_parts.1);
+                let body = init_next(&prop);
+                let err = model(&body).err().unwrap_or_else(|| panic!("n={n} order={order}: expected empty domain"));
+                assert_eq!(err.config, Some(ConfigErrorKind::Tautology), "n={n} order={order}");
+            }
+        }
     }
 }
