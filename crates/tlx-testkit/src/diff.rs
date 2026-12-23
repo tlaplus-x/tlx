@@ -191,13 +191,13 @@ pub const HOST_OPERATION_CALLBACKS: [&str; 4] = ["eval", "elems", "ref_op", "ref
 /// `h-><name>` in the generated C is one of these or a
 /// [`HOST_OPERATION_CALLBACKS`] entry, so a new delegation cannot be added
 /// to the C tier and go unnoticed by the matrix.
-pub const HOST_MACHINERY_CALLBACKS: [&str; 5] = ["emit", "error", "miss", "mark", "release"];
+const HOST_MACHINERY_CALLBACKS: [&str; 5] = ["emit", "error", "miss", "mark", "release"];
 
 /// Lowered-IR kinds the interpreter's pre-resolved code tier
 /// (`tlx-eval/src/code.rs`, `Interp::code_of`) turns into nodes of their
 /// own; a lowered program with none of them is walked entirely by the tree
 /// tier (`Node::Tree`) and its code cell is a gap.
-pub const CODE_TIER_KINDS: [&str; 5] = ["Const", "ConstWords", "Let", "Temp", "Convert"];
+const CODE_TIER_KINDS: [&str; 5] = ["Const", "ConstWords", "Let", "Temp", "Convert"];
 
 /// The classification rule [`Harness::consumers`] applies to the host
 /// callbacks the generated C names: every callback must be classified (a
@@ -303,7 +303,7 @@ impl Cell {
         self.ran > 0
     }
     /// The consumer handed the family to another consumer: not execution.
-    pub fn is_delegated(&self) -> bool {
+    fn is_delegated(&self) -> bool {
         self.ran == 0 && self.delegated > 0
     }
     /// The consumer neither ran nor delegated the family; `gap` says why.
@@ -472,26 +472,10 @@ impl Harness {
         Self::build(spec::load(src, cfg), shapes, edit)
     }
 
-    /// Configure an experimental lowering without changing process-global
-    /// environment variables shared by other tests.
-    pub fn with_lowerer(src: &str, cfg: &str, shapes: Vec<Shape>, configure: &mut dyn FnMut(&mut Lowerer<'_>)) -> Harness {
-        Self::build_configured(spec::load(src, cfg), shapes, configure, &mut |_, _| {})
-    }
-
     fn build(base: InterpModel, shapes: Vec<Shape>, edit: &mut dyn FnMut(&mut Typing, &mut [Option<ActionFn>])) -> Harness {
-        Self::build_configured(base, shapes, &mut |_| {}, edit)
-    }
-
-    fn build_configured(
-        base: InterpModel,
-        shapes: Vec<Shape>,
-        configure: &mut dyn FnMut(&mut Lowerer<'_>),
-        edit: &mut dyn FnMut(&mut Typing, &mut [Option<ActionFn>]),
-    ) -> Harness {
         let layout = Arc::new(Layout::new(shapes));
         let ip = base.ip.clone();
         let mut lw = Lowerer::with_typing(&ip, Typing::new(layout.clone()));
-        configure(&mut lw);
         let mut notes = Vec::new();
         let init = lw.lower_init(base.init_expr()).map_err(|e| notes.push(format!("Init not lowered: {}", e.0))).ok();
         let mut actions: Vec<Option<ActionFn>> = base
@@ -1019,7 +1003,7 @@ impl Harness {
     }
 
     /// Compare every action property on the step `s -> t`.
-    pub fn check_step(&self, s: &[Value], t: &[Value], rep: &mut DiffReport) {
+    fn check_step(&self, s: &[Value], t: &[Value], rep: &mut DiffReport) {
         if self.aprops.is_empty() {
             return;
         }

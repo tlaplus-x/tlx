@@ -67,9 +67,7 @@ class TemporaryDirectory(tempfile.TemporaryDirectory):
 def candidates(root, tmp_root=None):
     """Every temporary directory this checkout could be blamed for, right now.
 
-    The same scan ``problems`` reports from, in the same order; ``snapshot`` is
-    this as a set, and it exists so a caller can hold one and ask later which of
-    these it can be blamed for.
+    The same scan ``problems`` reports from, in the same order.
     """
     root = Path(root).resolve()
     found = []
@@ -92,27 +90,11 @@ def candidates(root, tmp_root=None):
     return found
 
 
-def snapshot(root, tmp_root=None):
-    """The directories ``problems`` would consider, as of now.
-
-    Take it before the work that starts tools of its own and pass it back as
-    ``problems(..., seen=...)``: what appeared afterwards belongs to a run that
-    is still going, not to whatever the caller is checking (H-03 item 5).
-    """
-    return set(candidates(root, tmp_root))
-
-
-def problems(root, tmp_root=None, *, seen=None):
+def problems(root, tmp_root=None):
     """Leftover directories of ``root``, each with its cleanup command.
 
-    ``seen`` is an earlier ``snapshot``: with it, only a directory that already
-    existed when the snapshot was taken is reported. A directory created after
-    that point belongs to a tool that is still running - a spectest's private
-    binary under ``target/``, a gate's private spec copy - and reporting it made
-    two runs of the same completion check disagree: the first blamed the worker
-    for the tool in front of it, the second (after the tool had cleaned up)
-    passed (H-03 item 5). Without ``seen`` every owned directory is reported,
-    which is the module's own contract and what its tests drive.
+    Every owned directory is reported, which is the module's own contract and
+    what its tests drive.
 
     A directory whose owner marker names a pid is reported with that pid, so the
     reader can tell which process wrote it; ownership is never inferred from a
@@ -121,8 +103,6 @@ def problems(root, tmp_root=None, *, seen=None):
     root = Path(root).resolve()
     report = []
     for directory in candidates(root, tmp_root):
-        if seen is not None and directory not in seen:
-            continue
         metadata = owner(directory)
         pid = metadata.get('pid') if metadata else None
         where = f' (owner pid {pid})' if isinstance(pid, int) else ''
@@ -138,14 +118,6 @@ def problems(root, tmp_root=None, *, seen=None):
 RUST_TEMP_DIR_ALLOWLIST = frozenset({
     'crates/tlx-testkit/src/lib.rs',
     'crates/tlx-runtime/src/io/tests.rs',
-    'crates/tlx-native/src/build.rs',
-    'crates/tlx-native/tests/bench_native.rs',
-    'crates/tlx-native/tests/cache_prune.rs',
-    'crates/tlx-native/tests/concurrent_build.rs',
-    'crates/tlx-native/tests/failed_build.rs',
-    'crates/tlx-native/tests/mixed.rs',
-    'crates/tlx-native/tests/native.rs',
-    'crates/tlx-native/tests/sanitizer_selftest.rs',
 })
 
 _TEMP_DIR = re.compile(r'\benv\s*::\s*temp_dir\b')

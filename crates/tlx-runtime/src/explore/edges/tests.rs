@@ -1,5 +1,17 @@
 use super::*;
 
+thread_local! {
+    static LAST_POOL_THREADS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn note_pool_threads(threads: usize) {
+    LAST_POOL_THREADS.with(|c| c.set(threads));
+}
+
+fn last_pool_threads() -> usize {
+    LAST_POOL_THREADS.with(|c| c.get())
+}
+
 /// Word 0 of a pattern (the empty pattern sorts to no words).
 fn word0(b: &Bits) -> u64 {
     b.words().first().copied().unwrap_or(0)
@@ -23,7 +35,7 @@ impl AtomBits<u64> for Parity {
 }
 
 fn build_mem(recs: Vec<EdgeRec<'_, u64>>) -> Option<LiveGraph> {
-    build(recs, &Spill::default(), false, false).unwrap()
+    build(recs, &Spill::default(), false, false, 1).unwrap()
 }
 
 fn fp(s: u64) -> u64 {
@@ -213,7 +225,7 @@ fn partial_records_lead_to_a_sink() {
     // The search stopped at TLCSet("exit"): 1 and 2 were not expanded.
     let mut w = EdgeRec::new(&Parity, 1 << 20);
     expand(&mut w, 0, &[(1, true), (2, true)], Some(0));
-    let g = build(vec![w], &Spill::default(), true, false).unwrap().expect("partial");
+    let g = build(vec![w], &Spill::default(), true, false, 1).unwrap().expect("partial");
     assert_eq!(g.fps.len(), 2);
     assert!(matches!(g.stutter, Stutter::Implicit { nodes: 1, .. }));
     assert_eq!(g.off, Offsets::from(vec![0, 2, 2]));
@@ -222,7 +234,7 @@ fn partial_records_lead_to_a_sink() {
     assert_eq!((0..3).map(|i| g.edge_info(0, i).0).collect::<Vec<_>>(), vec![1, 1, 0]);
     assert_eq!(g.state_pat.len(), 2);
     // No states recorded: no sink.
-    let g = build(vec![EdgeRec::new(&Parity, 1 << 20)], &Spill::default(), true, false).unwrap().expect("partial");
+    let g = build(vec![EdgeRec::new(&Parity, 1 << 20)], &Spill::default(), true, false, 1).unwrap().expect("partial");
     assert!(g.is_empty() && g.off == Offsets::from(vec![0]));
 }
 
@@ -251,7 +263,7 @@ fn spilled_records_give_the_same_graph() {
         ws
     };
     let a = build_mem(record(1 << 20, None)).expect("complete");
-    let b = build(record(4096, Some(&spill)), &spill, false, false).unwrap().expect("complete");
+    let b = build(record(4096, Some(&spill)), &spill, false, false, 1).unwrap().expect("complete");
     assert_eq!(
         (&a.init, a.fps.as_slice(), &a.off, &a.tgt, &a.edge_pat, &a.state_pat, a.stutter),
         (&b.init, b.fps.as_slice(), &b.off, &b.tgt, &b.edge_pat, &b.state_pat, b.stutter)
@@ -330,8 +342,8 @@ fn streamed_fps_matches_in_memory_graph() {
         }
         vec![w]
     };
-    let mem = build(mk(), &Spill::default(), false, false).unwrap().expect("mem");
-    let disk = build(mk(), &spill, false, true).unwrap().expect("disk");
+    let mem = build(mk(), &Spill::default(), false, false, 1).unwrap().expect("mem");
+    let disk = build(mk(), &spill, false, true, 1).unwrap().expect("disk");
     assert!(disk.fps.is_disk());
     assert!(disk.tgt.is_mapped());
     assert!(disk.edge_pat.is_mapped());
@@ -406,8 +418,8 @@ fn streamed_csr_matches_in_memory_across_stutter_id_widths_and_empty_edges() {
             }
             ws
         };
-        let mem = build(mk(), &Spill::default(), false, false).unwrap().expect("mem");
-        let disk = build(mk(), &spill, false, true).unwrap().expect("disk");
+        let mem = build(mk(), &Spill::default(), false, false, 1).unwrap().expect("mem");
+        let disk = build(mk(), &spill, false, true, 1).unwrap().expect("disk");
         assert_eq!(disk.stutter, Stutter::Explicit);
         assert!(matches!(disk.edge_pat, Ids::U8(_)) && disk.edge_pat.is_mapped());
         assert!(disk.tgt.is_mapped());
@@ -431,8 +443,8 @@ fn streamed_csr_matches_in_memory_across_stutter_id_widths_and_empty_edges() {
             }
             ws
         };
-        let mem = build(mk(), &Spill::default(), false, false).unwrap().expect("mem");
-        let disk = build(mk(), &spill, false, true).unwrap().expect("disk");
+        let mem = build(mk(), &Spill::default(), false, false, 1).unwrap().expect("mem");
+        let disk = build(mk(), &spill, false, true, 1).unwrap().expect("disk");
         assert!(matches!(disk.stutter, Stutter::Implicit { nodes: 300, .. }));
         assert!(matches!(disk.edge_pat, Ids::U16(_)) && disk.edge_pat.is_mapped());
         assert_eq!(disk.edge_pat.anon_bytes(), 0);
@@ -457,8 +469,8 @@ fn streamed_csr_matches_in_memory_across_stutter_id_widths_and_empty_edges() {
             }
             ws
         };
-        let mem = build(mk(), &Spill::default(), false, false).unwrap().expect("mem");
-        let disk = build(mk(), &spill, false, true).unwrap().expect("disk");
+        let mem = build(mk(), &Spill::default(), false, false, 1).unwrap().expect("mem");
+        let disk = build(mk(), &spill, false, true, 1).unwrap().expect("disk");
         assert!(matches!(disk.edge_pat, Ids::U32(_)) && disk.edge_pat.is_mapped());
         assert_eq!(disk.edge_pat.anon_bytes(), 0);
         assert_eq!(disk.edge_pat.mapped_bytes(), n as usize * 4);
@@ -475,7 +487,7 @@ fn streamed_csr_matches_in_memory_across_stutter_id_widths_and_empty_edges() {
         let spill = Spill::new(crate::io::SpillConfig { dir: Some(dir.clone()), ..Default::default() });
         let mut w = EdgeRec::new(&Parity, 1 << 20);
         expand(&mut w, 4, &[(5, false)], Some(0));
-        let disk = build(vec![w], &spill, false, true).unwrap().expect("empty edges");
+        let disk = build(vec![w], &spill, false, true, 1).unwrap().expect("empty edges");
         assert!(disk.tgt.is_empty() && disk.edge_pat.is_empty());
         assert_eq!(disk.degree(0), 1);
         assert_eq!(word0(&disk.state_pats[disk.state_pat.get(0) as usize]), 0b11);
@@ -486,8 +498,8 @@ fn streamed_csr_matches_in_memory_across_stutter_id_widths_and_empty_edges() {
             expand(&mut w, 0, &[(1, true), (2, true)], Some(0));
             vec![w]
         };
-        let mem_p = build(mk_partial(), &Spill::default(), true, false).unwrap().expect("mem partial");
-        let disk_p = build(mk_partial(), &spill, true, true).unwrap().expect("disk partial");
+        let mem_p = build(mk_partial(), &Spill::default(), true, false, 1).unwrap().expect("mem partial");
+        let disk_p = build(mk_partial(), &spill, true, true, 1).unwrap().expect("disk partial");
         assert!(disk_p.tgt.is_mapped());
         assert_same_graph("partial-sink", &mem_p, &disk_p);
         drop(disk_p);
@@ -503,7 +515,7 @@ fn streamed_csr_matches_in_memory_across_stutter_id_widths_and_empty_edges() {
         let spill = Spill::new(crate::io::SpillConfig { dir: Some(dir.clone()), ..Default::default() });
         let mut w = EdgeRec::new(&Parity, 1 << 20);
         expand(&mut w, 0, &[(1, true)], Some(0));
-        assert!(build(vec![w], &spill, false, true).unwrap().is_none());
+        assert!(build(vec![w], &spill, false, true, 1).unwrap().is_none());
         spill.wait_for_writes();
         spill.wait_for_reads();
         assert_eq!(spill.counters().used, 0);
@@ -513,7 +525,7 @@ fn streamed_csr_matches_in_memory_across_stutter_id_widths_and_empty_edges() {
         let spill_fail = Spill::new(crate::io::SpillConfig { dir: Some(dir_fail.clone()), fail_after: Some(0), ..Default::default() });
         let mut w = EdgeRec::new(&Parity, 1 << 20);
         expand(&mut w, 0, &[(0, true)], Some(0));
-        assert!(build(vec![w], &spill_fail, false, true).is_err());
+        assert!(build(vec![w], &spill_fail, false, true, 1).is_err());
         spill_fail.wait_for_writes();
         spill_fail.wait_for_reads();
         assert_eq!(spill_fail.counters().used, 0);
@@ -546,4 +558,26 @@ fn build_bytes_reduces_248m_peak_by_over_5gib() {
     let limit_7_5_gib = (15usize << 30) / 2;
     assert!(compact_streamed < limit_7_5_gib, "streamed peak at n={n}, e_stored={e_stored} was {compact_streamed} bytes (>= 7.5 GiB)");
     assert!(compact_streamed_explicit < limit_7_5_gib, "explicit-stutter streamed peak was {compact_streamed_explicit} bytes (>= 7.5 GiB)");
+}
+
+/// The per-record translation pool never exceeds the requested `-workers`
+/// bound (and always runs at least one worker for `0`).
+#[test]
+fn build_graph_caps_pool_threads_to_workers_max_one() {
+    let make = || {
+        let mut recs = Vec::new();
+        for s in 0..3u64 {
+            let mut r = EdgeRec::new(&Parity, 1 << 20);
+            expand(&mut r, s, &[((s + 1) % 3, true)], Some(s));
+            recs.push(r);
+        }
+        recs
+    };
+    let g = build(make(), &Spill::default(), false, false, 1).unwrap().expect("workers=1");
+    assert_eq!(last_pool_threads(), 1, "one worker must cap the translation pool");
+    let g0 = build(make(), &Spill::default(), false, false, 0).unwrap().expect("workers=0");
+    assert_eq!(last_pool_threads(), 1, "zero workers must clamp to one");
+    let g2 = build(make(), &Spill::default(), false, false, 2).unwrap().expect("workers=2");
+    assert_eq!(last_pool_threads(), 2, "two workers cap three record parts to two");
+    assert_eq!((g.fps.len(), g0.fps.len(), g2.fps.len()), (3, 3, 3));
 }

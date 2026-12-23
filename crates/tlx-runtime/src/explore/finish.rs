@@ -444,7 +444,7 @@ fn live_graph_of<'m, M: Model>(
     } else {
         false
     };
-    let g = edges::build(edges, &opts.spill, exited, stream_csr).map_err(LiveStop::Io)?;
+    let g = edges::build(edges, &opts.spill, exited, stream_csr, opts.workers).map_err(LiveStop::Io)?;
     stats::add_secs("liveness: edge graph (CSR)", t0.elapsed());
     Ok(g.map(Ok))
 }

@@ -29,6 +29,9 @@ use std::alloc::{alloc_zeroed, dealloc, handle_alloc_error, Layout};
 use std::ptr::NonNull;
 use std::sync::atomic::{fence, AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
+use tlx_base::abi::{
+    COMPACT_LINE_LO_OFFSET, COMPACT_LINE_SIZE, COMPACT_PUBLISHED_BASE as PUBLISHED_BASE, COMPACT_SLOTS_PER_LINE as SLOTS_48,
+};
 use tlx_base::padded::Padded;
 
 use super::count::SLACK;
@@ -47,9 +50,6 @@ const MAP_BYTES: usize = 1 << 20;
 /// least `29` inline probe displacements (`d = 0..=28`) and an overflow tag.
 pub(super) const COMPACT48_MIN_SLOTS: usize = 1 << 21;
 
-/// Slots per 64-byte cache line in the compact tier.
-pub(super) const SLOTS_48: usize = 10;
-
 /// Slots per `AtomicU64` probe group in the `< 2^21` tier.
 const RAW_GROUP: usize = 4;
 
@@ -67,7 +67,6 @@ pub(super) const REHASH_CHUNK_BYTES: usize = 2 << 20;
 /// - `>= PUBLISHED_BASE` (`4096`): published slot (`(tag << q_hi_bits) | q_hi`).
 const EMPTY_HI: u16 = 0;
 const MAX_CLAIMS: usize = 4095;
-pub(super) const PUBLISHED_BASE: u16 = 4096;
 /// Claim sentinel used only by exclusive `place` during `grow_to` (no readers).
 const PLACE_CLAIM_HI: u16 = 1;
 
@@ -418,7 +417,13 @@ pub(super) struct Line {
     pub(super) lo: [AtomicU32; SLOTS_48],
 }
 
-const _: () = assert!(std::mem::size_of::<Line>() == 64);
+const _: () = assert!(std::mem::size_of::<Line>() == COMPACT_LINE_SIZE && std::mem::offset_of!(Line, lo) == COMPACT_LINE_LO_OFFSET);
+
+/// One compact slot decoded from its `hi`/`lo` pair (exclusive access).
+enum DecodedSlot {
+    Overflow(u64),
+    Inline { home: usize, low: u64 },
+}
 
 /// Quotiented compact slot array of `len = n + OVERFLOW` slots packed in
 /// 64-byte cache-line `Line` blocks (`6.4 B/slot`).
@@ -485,6 +490,21 @@ impl Compact {
         // SAFETY: `buf` holds `self.lines` zero-initialized 64-byte `Line`
         // values aligned to 64 bytes, and callers keep `g < self.lines`.
         unsafe { &*self.buf.ptr.as_ptr().cast::<Line>().add(g) }
+    }
+
+    #[inline(always)]
+    fn advance_line(k: &mut usize, g: &mut usize, base: &mut usize) {
+        *k += 1;
+        if *k == SLOTS_48 {
+            Self::next_line(k, g, base);
+        }
+    }
+
+    #[inline(always)]
+    fn next_line(k: &mut usize, g: &mut usize, base: &mut usize) {
+        *k = 0;
+        *g += 1;
+        *base += SLOTS_48;
     }
 
     #[inline(always)]
@@ -637,8 +657,7 @@ impl Compact {
         let q_lo = low as u32;
         let q_hi = ((low >> 32) as u16) & self.q_hi_mask;
         let step = 1u16 << self.q_hi_bits;
-        let mut g = home / SLOTS_48;
-        let mut k = home % SLOTS_48;
+        let (mut g, mut k) = (home / SLOTS_48, home % SLOTS_48);
         let mut base = g * SLOTS_48;
         let mut ovf_idx = None;
 
@@ -652,13 +671,8 @@ impl Compact {
                 return Ok(done);
             }
         }
-        k += 1;
         *probes += 1;
-        if k == SLOTS_48 {
-            g += 1;
-            base += SLOTS_48;
-            k = 0;
-        }
+        Self::advance_line(&mut k, &mut g, &mut base);
         if base + k >= self.len {
             return Err(super::Full);
         }
@@ -689,9 +703,7 @@ impl Compact {
                     m &= m - 1;
                 }
                 *probes += (SLOTS_48 - k) as u64;
-                g += 1;
-                base += SLOTS_48;
-                k = 0;
+                Self::next_line(&mut k, &mut g, &mut base);
                 if base >= self.len {
                     return Err(super::Full);
                 }
@@ -713,13 +725,8 @@ impl Compact {
             if let Some(res) = done {
                 return Ok(res);
             }
-            k += 1;
             *probes += 1;
-            if k == SLOTS_48 {
-                g += 1;
-                base += SLOTS_48;
-                k = 0;
-            }
+            Self::advance_line(&mut k, &mut g, &mut base);
             if base + k >= self.len {
                 return Err(super::Full);
             }
@@ -731,8 +738,7 @@ impl Compact {
         let (home, low) = self.quot.split(fp);
         let q_lo = low as u32;
         let q_hi = ((low >> 32) as u16) & self.q_hi_mask;
-        let g = home / SLOTS_48;
-        let k = home % SLOTS_48;
+        let (g, k) = (home / SLOTS_48, home % SLOTS_48);
         let ln0 = self.line(g);
         let cur0 = ln0.hi[k].load(Ordering::Acquire);
         if cur0 == (PUBLISHED_BASE | q_hi) && ln0.lo[k].load(Ordering::Relaxed) == q_lo {
@@ -762,12 +768,7 @@ impl Compact {
                 }
             }
         }
-        k += 1;
-        if k == SLOTS_48 {
-            g += 1;
-            base += SLOTS_48;
-            k = 0;
-        }
+        Self::advance_line(&mut k, &mut g, &mut base);
         let step = 1u16 << self.q_hi_bits;
 
         while base + k < self.len {
@@ -796,9 +797,7 @@ impl Compact {
                     }
                     m &= m - 1;
                 }
-                g += 1;
-                base += SLOTS_48;
-                k = 0;
+                Self::next_line(&mut k, &mut g, &mut base);
                 continue;
             }
             let i = base + k;
@@ -821,12 +820,7 @@ impl Compact {
                     return true;
                 }
             }
-            k += 1;
-            if k == SLOTS_48 {
-                g += 1;
-                base += SLOTS_48;
-                k = 0;
-            }
+            Self::advance_line(&mut k, &mut g, &mut base);
         }
         false
     }
@@ -852,12 +846,7 @@ impl Compact {
             ln0.hi[k].store(PUBLISHED_BASE | q_hi, Ordering::Relaxed);
             return;
         }
-        k += 1;
-        if k == SLOTS_48 {
-            g += 1;
-            base += SLOTS_48;
-            k = 0;
-        }
+        Self::advance_line(&mut k, &mut g, &mut base);
 
         while base + k < self.len {
             let ln = self.line(g);
@@ -885,30 +874,34 @@ impl Compact {
                 }
                 m &= m - 1;
             }
-            g += 1;
-            base += SLOTS_48;
-            k = 0;
+            Self::next_line(&mut k, &mut g, &mut base);
         }
         panic!("fingerprint set: the overflow area is full while growing");
     }
 
     #[inline]
+    fn decode_tag(&self, h: u16, lo: u32, slot: usize) -> DecodedSlot {
+        debug_assert!(h >= PUBLISHED_BASE);
+        let tag = h >> self.q_hi_bits;
+        if tag == self.d_max_tag {
+            DecodedSlot::Overflow(self.overflow.get(lo))
+        } else {
+            let d = (tag - self.tag_base) as usize;
+            let low = (((h & self.q_hi_mask) as u64) << 32) | (lo as u64);
+            DecodedSlot::Inline { home: slot - d, low }
+        }
+    }
+
+    #[inline]
     fn decode_exclusive(&self, i: usize) -> Option<u64> {
-        let ln = self.line(i / SLOTS_48);
-        let pos = i % SLOTS_48;
+        let (ln, pos) = (self.line(i / SLOTS_48), i % SLOTS_48);
         let h = ln.hi[pos].load(Ordering::Relaxed);
         if h == EMPTY_HI {
             return None;
         }
-        debug_assert!(h >= PUBLISHED_BASE);
-        let lo = ln.lo[pos].load(Ordering::Relaxed);
-        let tag = h >> self.q_hi_bits;
-        if tag == self.d_max_tag {
-            Some(self.overflow.get(lo))
-        } else {
-            let d = (tag - self.tag_base) as usize;
-            let low = (((h & self.q_hi_mask) as u64) << 32) | (lo as u64);
-            Some(self.quot.reconstruct(i - d, low))
+        match self.decode_tag(h, ln.lo[pos].load(Ordering::Relaxed), i) {
+            DecodedSlot::Overflow(fp) => Some(fp),
+            DecodedSlot::Inline { home, low } => Some(self.quot.reconstruct(home, low)),
         }
     }
 
@@ -934,15 +927,10 @@ impl Compact {
                 if h == EMPTY_HI {
                     continue;
                 }
-                debug_assert!(h >= PUBLISHED_BASE);
                 let lo_val = ln.lo[pos].load(Ordering::Relaxed);
-                let tag = h >> self.q_hi_bits;
-                let fp = if tag == self.d_max_tag {
-                    self.overflow.get(lo_val)
-                } else {
-                    let d = (tag - self.tag_base) as usize;
-                    let low = (((h & self.q_hi_mask) as u64) << 32) | (lo_val as u64);
-                    cursor.reconstruct(base + pos - d, low)
+                let fp = match self.decode_tag(h, lo_val, base + pos) {
+                    DecodedSlot::Overflow(fp) => fp,
+                    DecodedSlot::Inline { home, low } => cursor.reconstruct(home, low),
                 };
                 dst.place(fp);
             }
@@ -950,26 +938,6 @@ impl Compact {
             base += SLOTS_48;
             start_pos = 0;
         }
-    }
-
-    fn count_cluster_excess(&self, d_max: usize) -> usize {
-        let mut excess = 0usize;
-        let mut run = 0usize;
-        let mut base = 0usize;
-        for g in 0..self.lines {
-            let ln = self.line(g);
-            let limit = SLOTS_48.min(self.len - base);
-            for pos in 0..limit {
-                if ln.hi[pos].load(Ordering::Relaxed) != EMPTY_HI {
-                    run += 1;
-                } else {
-                    excess += run.saturating_sub(d_max);
-                    run = 0;
-                }
-            }
-            base += SLOTS_48;
-        }
-        excess + run.saturating_sub(d_max)
     }
 
     /// # Safety
@@ -1097,20 +1065,6 @@ impl Raw64 {
                 dst.place(fp);
             }
         }
-    }
-
-    fn count_cluster_excess(&self, d_max: usize) -> usize {
-        let mut excess = 0usize;
-        let mut run = 0usize;
-        for i in 0..self.len {
-            if self.slot(i).load(Ordering::Relaxed) != 0 {
-                run += 1;
-            } else {
-                excess += run.saturating_sub(d_max);
-                run = 0;
-            }
-        }
-        excess + run.saturating_sub(d_max)
     }
 
     /// # Safety
@@ -1308,6 +1262,21 @@ impl Table {
         }
     }
 
+    /// Count occupied slots exceeding `d_max` in contiguous runs (across
+    /// both raw and compact tiers, in exclusive set access).
+    fn count_cluster_excess(&self, d_max: usize) -> usize {
+        let (mut excess, mut run) = (0, 0usize);
+        for i in 0..self.len {
+            if self.is_occupied_exclusive(i) {
+                run += 1;
+            } else {
+                excess += run.saturating_sub(d_max);
+                run = 0;
+            }
+        }
+        excess + run.saturating_sub(d_max)
+    }
+
     /// Sound upper bound on destination `Overflow` bytes when rehashing this
     /// table (`entries` occupied entries) into `dst_slots > self.n` home slots.
     ///
@@ -1324,11 +1293,7 @@ impl Table {
         if entries <= d_max {
             return 0;
         }
-        let excess = match &self.storage {
-            Storage::Raw64(t) => t.count_cluster_excess(d_max),
-            Storage::Compact48(t) => t.count_cluster_excess(d_max),
-        };
-        Overflow::bytes_for_entries(excess)
+        Overflow::bytes_for_entries(self.count_cluster_excess(d_max))
     }
 
     #[inline(always)]

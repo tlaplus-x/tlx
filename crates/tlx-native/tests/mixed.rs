@@ -182,18 +182,18 @@ fn source(abi: &str, nregions: u32) -> String {
     LIB.replace("ABI", abi).replace("NREGIONS", &nregions.to_string()).replace("HASH", &format!("{HASH:#x}"))
 }
 
-fn lib_path(abi: &str, nregions: u32) -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("tlx-native-mixed-{}", std::process::id()));
-    build(&source(abi, nregions), &BuildOptions { cache_dir: dir, ..Default::default() }).expect("build")
+fn lib_path(dir: &tlx_testkit::TempDir, abi: &str, nregions: u32) -> std::path::PathBuf {
+    build(&source(abi, nregions), &BuildOptions { cache_dir: dir.path().join("cache"), ..Default::default() }).expect("build")
 }
 
 fn load() -> (NativeLib, Table) {
     let t = table(HASH);
+    let dir = tlx_testkit::TempDir::new("native-mixed");
     // SAFETY: LIB has static metadata and two-word buffers; callback slots
     // match table(). Version/count/hash variants are rejected before calls.
     // Only handle_of_an_ended_call_is_refused touches saved, on one thread;
     // other entry points are reentrant. Compiler/cache are trusted.
-    let lib = unsafe { NativeLib::load_with(&lib_path("TLX_ABI_VERSION", 6), Some(&t), None) }.expect("load");
+    let lib = unsafe { NativeLib::load_with(&lib_path(&dir, "TLX_ABI_VERSION", 6), Some(&t), None) }.expect("load");
     (lib, t)
 }
 
@@ -291,17 +291,19 @@ fn handle_of_an_ended_call_is_refused() {
 #[test]
 fn abi_version_mismatch_is_refused() {
     let t = table(HASH);
+    let dir = tlx_testkit::TempDir::new("native-mixed-v2");
     // SAFETY: LIB has static metadata and two-word buffers; callback slots
     // match table(). Version/count/hash variants are rejected before calls.
     // Only handle_of_an_ended_call_is_refused touches saved, on one thread;
     // other entry points are reentrant. Compiler/cache are trusted.
-    let err = unsafe { NativeLib::load_with(&lib_path("2u", 6), Some(&t), None) }.err().expect("an ABI v2 library must be refused");
+    let err = unsafe { NativeLib::load_with(&lib_path(&dir, "2u", 6), Some(&t), None) }.err().expect("an ABI v2 library must be refused");
     assert!(err.contains("ABI version mismatch: library 2 vs host 5"), "{err}");
 }
 
 #[test]
 fn region_table_mismatch_is_refused() {
-    let path = lib_path("TLX_ABI_VERSION", 6);
+    let dir = tlx_testkit::TempDir::new("native-mixed-mismatch");
+    let path = lib_path(&dir, "TLX_ABI_VERSION", 6);
     // SAFETY: LIB has static metadata and two-word buffers; callback slots
     // match table(). Version/count/hash variants are rejected before calls.
     // Only handle_of_an_ended_call_is_refused touches saved, on one thread;
@@ -314,7 +316,7 @@ fn region_table_mismatch_is_refused() {
     // other entry points are reentrant. Compiler/cache are trusted.
     let err = unsafe { NativeLib::load(&path) }.err().expect("a library with regions needs a region table");
     assert!(err.contains("no region table"), "{err}");
-    let other = lib_path("TLX_ABI_VERSION", 5);
+    let other = lib_path(&dir, "TLX_ABI_VERSION", 5);
     // SAFETY: LIB has static metadata and two-word buffers; callback slots
     // match table(). Version/count/hash variants are rejected before calls.
     // Only handle_of_an_ended_call_is_refused touches saved, on one thread;

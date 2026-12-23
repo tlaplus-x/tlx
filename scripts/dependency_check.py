@@ -91,6 +91,7 @@ OPTIONAL_EDGES = frozenset({
 DEV_EDGES = frozenset({
     ("tlx", "tlx-testkit"),
     ("tlx-native", "tlx-runtime"),
+    ("tlx-native", "tlx-testkit"),
     ("tlx-compile", "tlx-testkit"),
     ("tlx-eval", "tlx-testkit"),
     ("tlx-front", "tlx-testkit"),

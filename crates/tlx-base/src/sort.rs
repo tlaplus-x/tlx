@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 
 /// Slice length at or below which [`try_stable_sort_by`] uses insertion sort
 /// without touching `scratch`.
-pub const INSERTION_CUTOFF: usize = 16;
+const INSERTION_CUTOFF: usize = 16;
 
 /// Operand order passed to the comparator during the merge step of
 /// [`try_stable_sort_by`].

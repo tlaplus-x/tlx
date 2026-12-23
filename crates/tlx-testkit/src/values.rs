@@ -13,7 +13,7 @@ pub fn random_value(s: &Shape, rng: &mut Rng) -> Value {
 }
 
 /// A random state: one value per shape.
-pub fn random_state(shapes: &[Shape], rng: &mut Rng) -> Vec<Value> {
+pub(crate) fn random_state(shapes: &[Shape], rng: &mut Rng) -> Vec<Value> {
     shapes.iter().map(|s| random_value(s, rng)).collect()
 }
 

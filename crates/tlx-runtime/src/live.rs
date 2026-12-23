@@ -108,9 +108,17 @@ pub fn current_worker() -> Option<usize> {
     WORKER.with(|w| w.get())
 }
 
-/// This thread is worker `me` of a search or simulation.
-pub(crate) fn set_current_worker(me: Option<usize>) {
-    WORKER.with(|w| w.set(me));
+/// Run `f` on this thread as worker `me` of a search or simulation; the
+/// previous worker slot is restored on return or panic.
+pub(crate) fn with_worker<R>(me: Option<usize>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            WORKER.with(|w| w.set(self.0));
+        }
+    }
+    let _restore = Restore(WORKER.with(|w| w.replace(me)));
+    f()
 }
 
 /// Generation mode (TLC's `-generate`, i.e. `Tool.probabilistic`): true
@@ -145,11 +153,29 @@ pub fn has_states() -> bool {
     HAS_STATES.with(|h| h.get())
 }
 
-/// Start (with the generator state) or stop (`None`) generation mode on
-/// this thread; returns the previous generator state.
-pub(crate) fn set_generating(state: Option<u64>) -> Option<u64> {
-    HAS_STATES.with(|h| h.set(false));
-    GENERATE.with(|g| g.replace(state))
+/// The generator seed while generation mode is active on this thread.
+pub(crate) fn generating_seed() -> Option<u64> {
+    GENERATE.with(|g| g.get())
+}
+
+/// Run `f` in generation mode with generator seed `state` (or outside
+/// generation mode when `None`); the previous generator seed and has-states
+/// slots are restored on return or panic.
+pub(crate) fn with_generating<R>(state: Option<u64>, f: impl FnOnce() -> R) -> R {
+    struct Restore {
+        generator: Option<u64>,
+        has_states: bool,
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GENERATE.with(|g| g.set(self.generator));
+            HAS_STATES.with(|h| h.set(self.has_states));
+        }
+    }
+    let generator = GENERATE.with(|g| g.replace(state));
+    let has_states = HAS_STATES.with(|h| h.replace(false));
+    let _restore = Restore { generator, has_states };
+    f()
 }
 
 pub(crate) fn set_has_states(on: bool) {
@@ -198,19 +224,22 @@ pub fn with_predecessor_path<R>(f: impl FnOnce() -> R) -> R {
     with_path(previous, f)
 }
 
-/// Set `current_path()` on this thread (for a thread that runs nothing
-/// else, such as a simulation worker); returns the previous one.
-pub(crate) fn set_path(path: Option<CurrentPath>) -> Option<CurrentPath> {
-    PATH.with(|p| p.replace(path))
-}
-
 /// The action that produced the current state, in simulation.
 pub fn current_action() -> Option<CurrentAction> {
     ACTION.with(|a| a.get())
 }
 
-pub(crate) fn set_current_action(a: Option<CurrentAction>) {
-    ACTION.with(|c| c.set(a));
+/// Run `f` with `action` as `current_action()` on this thread; the previous
+/// action is restored on return or panic.
+pub(crate) fn with_action<R>(action: Option<CurrentAction>, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<CurrentAction>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            ACTION.with(|c| c.set(self.0));
+        }
+    }
+    let _restore = Restore(ACTION.with(|c| c.replace(action)));
+    f()
 }
 
 /// Run `f` with `src` as the source of `current()` on this thread (the
@@ -265,5 +294,55 @@ mod tests {
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| with_source(&a, || panic!("boom"))));
         assert!(r.is_err());
         assert_eq!(current(), None);
+    }
+
+    #[test]
+    fn scoped_slots_restore_on_return_and_panic() {
+        fn path() -> CurrentPath {
+            CurrentPath::Known(Arc::new(PathNode { values: Arc::from(Vec::<Value>::new()), action: Some(4), parent: None }))
+        }
+        assert_eq!(current_worker(), None);
+        assert_eq!(current_action(), None);
+        assert!(!generating());
+        assert!(!has_states());
+        assert!(current_path().is_none());
+
+        with_worker(Some(1), || {
+            with_action(Some(CurrentAction::Init), || {
+                with_generating(Some(7), || {
+                    with_path(Some(path()), || {
+                        assert_eq!(current_worker(), Some(1));
+                        assert_eq!(current_action(), Some(CurrentAction::Init));
+                        assert_eq!(generating_seed(), Some(7));
+                        assert!(generating());
+                        assert!(matches!(current_path(), Some(CurrentPath::Known(_))));
+
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            with_worker(Some(2), || {
+                                with_action(Some(CurrentAction::Action(3)), || {
+                                    with_generating(Some(99), || {
+                                        set_has_states(true);
+                                        with_path(None, || panic!("boom"));
+                                    })
+                                })
+                            });
+                        }));
+                        assert!(r.is_err());
+                        // Every outer scoped slot is restored after the unwind.
+                        assert_eq!(current_worker(), Some(1));
+                        assert_eq!(current_action(), Some(CurrentAction::Init));
+                        assert_eq!(generating_seed(), Some(7));
+                        assert!(generating());
+                        assert!(!has_states());
+                        assert!(matches!(current_path(), Some(CurrentPath::Known(_))));
+                    });
+                    assert!(current_path().is_none());
+                });
+                assert!(!generating());
+                assert_eq!(generating_seed(), None);
+            });
+            assert_eq!(current_action(), None);
+        });
+        assert_eq!(current_worker(), None);
     }
 }

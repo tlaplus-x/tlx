@@ -40,8 +40,11 @@ impl Default for BuildOptions {
     fn default() -> BuildOptions {
         let env = tlx_base::knobs::Env::process();
         let cache_dir = env.path("TLX_CACHE").unwrap_or_else(|| {
-            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
-            home.join(".cache").join("tlx")
+            // `Default` cannot report the fallback validation error: an
+            // invalid private directory yields a path that always fails to
+            // create, so the first build fails closed instead of writing a
+            // library into an unvalidated shared directory.
+            tlx_base::paths::user_cache_dir("tlx", "tlx-cache").unwrap_or_else(|_| PathBuf::from("\0"))
         });
         BuildOptions { cc: env.string_or_default("CC"), opt: "-O2".into(), debug: env.flag("TLX_CC_SANITIZE"), cache_dir }
     }
@@ -548,11 +551,8 @@ mod tests {
     }
 
     /// A scratch directory of this test, empty at the start.
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("tlx-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch(name: &str) -> tlx_testkit::TempDir {
+        tlx_testkit::TempDir::new(name)
     }
 
     /// A "compiler" that never finishes: it starts a helper process, records
@@ -632,7 +632,6 @@ mod tests {
         assert!(leftovers.iter().all(|n| n == "build.lock" || n == "tlx_abi.h"), "leftovers: {leftovers:?}");
         assert!(cached(source, &opts).is_none());
         let _ = std::fs::remove_file(dir.join("helper.pid"));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A holder of the build lock: this process takes the lock and hands its
@@ -686,7 +685,6 @@ mod tests {
         assert!(cached(source, &opts).is_none());
         let _ = holder.kill();
         let _ = holder.wait();
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// When the holder of the lock goes away without a library, the waiter
@@ -733,13 +731,12 @@ mod tests {
         let _ = holder.kill();
         let _ = holder.wait();
         let _ = std::fs::remove_file(&helper);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn child_and_log(name: &str, exit: i32) -> (Child, PathBuf) {
-        let log = std::env::temp_dir().join(format!("tlx-reaper-{name}-{}.log", std::process::id()));
+    fn child_and_log(dir: &tlx_testkit::TempDir, name: &str, exit: i32) -> (Child, PathBuf) {
+        let log = dir.join(format!("tlx-reaper-{name}.log"));
         std::fs::write(&log, "compiler diagnostics").unwrap();
-        let child = Command::new("sh").args(["-c", &format!("exit {exit}")]).current_dir(std::env::temp_dir()).env_clear().spawn().unwrap();
+        let child = Command::new("sh").args(["-c", &format!("exit {exit}")]).current_dir(dir).env_clear().spawn().unwrap();
         (child, log)
     }
 
@@ -755,7 +752,8 @@ mod tests {
     #[test]
     fn rejected_reaper_spawn_reaps_child_and_removes_log() {
         for exit in [0, 7] {
-            let (child, log) = child_and_log(&format!("rejected-{exit}"), exit);
+            let dir = tlx_testkit::TempDir::new("reaper-rejected");
+            let (child, log) = child_and_log(&dir, &format!("rejected-{exit}"), exit);
             let pid = child.id();
             let result = reap_child(child, log.clone(), |_reap| Err(std::io::Error::other("injected spawn failure")));
             assert!(result.is_err());
@@ -768,7 +766,8 @@ mod tests {
 
     #[test]
     fn background_reaper_reaps_child_and_removes_log() {
-        let (child, log) = child_and_log("background", 7);
+        let dir = tlx_testkit::TempDir::new("reaper-background");
+        let (child, log) = child_and_log(&dir, "background", 7);
         let pid = child.id();
         reap_child(child, log.clone(), |reap| std::thread::Builder::new().spawn(reap)).unwrap().join().unwrap();
         assert_reaped(pid);
@@ -777,7 +776,8 @@ mod tests {
 
     #[test]
     fn failed_reap_preserves_diagnostics() {
-        let (child, log) = child_and_log("wait-failed", 7);
+        let dir = tlx_testkit::TempDir::new("reaper-wait-failed");
+        let (child, log) = child_and_log(&dir, "wait-failed", 7);
         let mut status = 0;
         // SAFETY: this is our child; consuming its status injects ECHILD into
         // the reaper's wait without replacing the process implementation.

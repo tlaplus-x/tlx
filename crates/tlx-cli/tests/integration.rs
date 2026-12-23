@@ -1,18 +1,20 @@
 //! Consolidated integration test binary for `tlx-cli`.
 //!
-//! `Cargo.toml` sets `autotests = false` so the 50 CLI test modules compile and
-//! link into one binary instead of 50 separate executables. `optimization.rs`
+//! `Cargo.toml` sets `autotests = false` so the CLI test modules compile and
+//! link into one binary instead of one executable per file. `optimization.rs`
 //! remains its own `[[test]]` target so `cargo test -p tlx-cli --test
 //! optimization` keeps working.
 
 mod common;
 
+mod action_split_fuel;
 mod age_projection;
+mod angle_action_order;
+mod archive_elision;
 mod atom_type_widening;
 mod autosym;
 mod autosym_augment;
 mod bitset_card;
-mod bundled_modules;
 mod call_semantics;
 mod cardinality_stream;
 mod cc_at_exit;
@@ -21,7 +23,6 @@ mod cfg_value_reductions;
 #[cfg(unix)]
 mod checkpoint;
 mod choose_soundness;
-mod classpath;
 mod cli_formulas;
 mod compile_point_bugs;
 mod concat_constant;
@@ -41,19 +42,24 @@ mod erasure_record_fields;
 mod escape;
 mod exists_elision;
 mod fairness_property_order;
+mod fold_lowering_budget;
 mod fpset_full;
 mod fresh_alloc_sym;
 mod fuzztla_regressions;
 mod history_projection;
 mod java_only;
 mod keyed_fd_choose_sym;
+mod labelled_property;
+mod lazy_fcn_application;
 mod let_chain;
-mod live_coverage;
 mod live_edges;
 mod live_mem;
 mod live_miss;
+mod liveness_const_operand;
 mod max_set_size;
 mod maxmem;
+mod module_resolution;
+mod next_fn_fingerprint_exit;
 mod optimization_composition;
 mod optimization_confluence;
 mod optimization_lean;
@@ -62,20 +68,21 @@ mod optimization_nested;
 mod optimization_ordered;
 mod output;
 mod paranoid;
-mod parse_only;
 mod partial_equiv_sym;
 mod phase_projection;
 mod prerun;
+mod property_classify;
 mod repr_litmus;
 mod representative_order;
 mod resume_effects;
 mod sema_value_fixes;
 mod sequence_projection;
-mod set_comparison;
 #[cfg(unix)]
 mod signals;
 mod sim_liveness;
+mod subset_bound_stream;
 mod symcheck;
+mod tableau_short_circuit;
 mod temporal_probes;
 mod temporal_symmetry;
 mod threshold_counter_projection;
@@ -83,6 +90,7 @@ mod tiers;
 mod tlc_equality;
 mod union_enumerability;
 mod value_store;
+mod view_difftrace;
 mod view_symmetry;
 mod view_trace;
 mod widening;
@@ -98,7 +106,6 @@ fn all_test_files_registered() {
         "autosym",
         "autosym_augment",
         "bitset_card",
-        "bundled_modules",
         "call_semantics",
         "cardinality_stream",
         "cc_at_exit",
@@ -106,7 +113,6 @@ fn all_test_files_registered() {
         "cfg_value_reductions",
         "checkpoint",
         "choose_soundness",
-        "classpath",
         "cli_formulas",
         "compile_point_bugs",
         "concat_constant",
@@ -137,13 +143,13 @@ fn all_test_files_registered() {
         "labelled_property",
         "lazy_fcn_application",
         "let_chain",
-        "live_coverage",
         "live_edges",
         "live_mem",
         "live_miss",
         "liveness_const_operand",
         "max_set_size",
         "maxmem",
+        "module_resolution",
         "next_fn_fingerprint_exit",
         "optimization",
         "optimization_composition",
@@ -154,7 +160,6 @@ fn all_test_files_registered() {
         "optimization_ordered",
         "output",
         "paranoid",
-        "parse_only",
         "partial_equiv_sym",
         "phase_projection",
         "prerun",
@@ -164,7 +169,6 @@ fn all_test_files_registered() {
         "resume_effects",
         "sema_value_fixes",
         "sequence_projection",
-        "set_comparison",
         "signals",
         "sim_liveness",
         "subset_bound_stream",

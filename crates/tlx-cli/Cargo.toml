@@ -23,54 +23,6 @@ path = "tests/integration.rs"
 name = "optimization"
 path = "tests/optimization.rs"
 
-[[test]]
-name = "archive_elision"
-path = "tests/archive_elision.rs"
-
-[[test]]
-name = "view_difftrace"
-path = "tests/view_difftrace.rs"
-
-[[test]]
-name = "fold_lowering_budget"
-path = "tests/fold_lowering_budget.rs"
-
-[[test]]
-name = "property_classify"
-path = "tests/property_classify.rs"
-
-[[test]]
-name = "liveness_const_operand"
-path = "tests/liveness_const_operand.rs"
-
-[[test]]
-name = "lazy_fcn_application"
-path = "tests/lazy_fcn_application.rs"
-
-[[test]]
-name = "action_split_fuel"
-path = "tests/action_split_fuel.rs"
-
-[[test]]
-name = "subset_bound_stream"
-path = "tests/subset_bound_stream.rs"
-
-[[test]]
-name = "labelled_property"
-path = "tests/labelled_property.rs"
-
-[[test]]
-name = "tableau_short_circuit"
-path = "tests/tableau_short_circuit.rs"
-
-[[test]]
-name = "angle_action_order"
-path = "tests/angle_action_order.rs"
-
-[[test]]
-name = "next_fn_fingerprint_exit"
-path = "tests/next_fn_fingerprint_exit.rs"
-
 [dependencies]
 tlx-base.workspace = true
 tlx-front.workspace = true

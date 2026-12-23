@@ -102,7 +102,7 @@ jobs:
         # settings do anything at all: it builds its probe through the
         # production C builder and loads it into a preloaded child. `CI` is
         # set, so a missing sanitizer runtime fails instead of skipping.
-        run: cargo test --profile test-release --locked -p tlx-native --test sanitizer_selftest -- --ignored --nocapture
+        run: cargo test --profile test-release --locked -p tlx-native --test integration sanitizer_selftest:: -- --ignored --nocapture
       - name: Sanitizer build and runtime are required (A1 control)
         # Positive and negative control for the strict check the suites run
         # with, on a fresh cache so no earlier library can stand in. A1's

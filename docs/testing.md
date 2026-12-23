@@ -231,7 +231,7 @@ Two slow tests are `#[ignore]` by default:
 # corpus encoding round trip: decode(encode(v)) = v, equal encodings iff equal values (needs corpus/out/tlc.json)
 cargo test --profile test-release -p tlx-testkit --features interpreted,values --test layout_corpus -- --ignored --nocapture
 # exploration throughput of native models (a performance number: use --release)
-cargo test --release -p tlx-native --test bench_native -- --ignored --nocapture
+cargo test --release -p tlx-native --test integration bench_native:: -- --ignored --nocapture
 ```
 
 The JIT tier is tested as the native tier of the differential harness with
@@ -1001,7 +1001,7 @@ runs them nightly, on pushes to `main`, on manual dispatch, and on pull requests
   allocates the four integers and passes them to the probe, so only the probe library's own address
   instrumentation can report the overrun (a preloaded runtime alone sees nothing). It is
   `#[ignore]`d in the ordinary `cargo test` matrix (which need not install compiler-rt) and run by
-  the workflow as `cargo test -p tlx-native --test sanitizer_selftest -- --ignored`; a missing
+  the workflow as `cargo test -p tlx-native --test integration sanitizer_selftest:: -- --ignored`; a missing
   runtime fails under `CI` instead of skipping.
 - **Miri** over the pure-Rust crates with `unsafe`: `cargo +nightly miri test -p tlx-value`,
   `-p tlx-live`, `-p tlx-layout --test raw_handles`, `-p tlx-compile --lib encoded_order::`, and

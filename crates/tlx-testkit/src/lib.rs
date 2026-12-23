@@ -45,8 +45,6 @@ use tlx_base::rng::SplitMix64;
 
 pub mod cli;
 pub mod lean;
-mod rng;
-pub use rng::XorShift64Star;
 #[cfg(feature = "runtime")]
 pub mod report;
 #[cfg(feature = "runtime")]
@@ -67,7 +65,7 @@ pub mod diff;
 // Locations
 
 /// The workspace root (the directory of the top-level Cargo.toml).
-pub fn workspace_root() -> PathBuf {
+pub(crate) fn workspace_root() -> PathBuf {
     // crates/tlx-testkit -> workspace
     let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     p.canonicalize().unwrap_or(p)
@@ -80,14 +78,15 @@ pub fn third_party() -> Option<PathBuf> {
 }
 
 /// `corpus/out/` (or `$TLX_CORPUS_OUT`), if it exists.
-pub fn corpus_out() -> Option<PathBuf> {
+#[cfg_attr(not(feature = "interpreted"), allow(dead_code))]
+fn corpus_out() -> Option<PathBuf> {
     let p = std::env::var_os("TLX_CORPUS_OUT").map(PathBuf::from).unwrap_or_else(|| workspace_root().join("corpus/out"));
     p.is_dir().then_some(p)
 }
 
 /// Whether missing external test data must fail the test
 /// (`TLX_REQUIRE_THIRD_PARTY` set to anything but `0`, or `CI` set).
-pub fn data_required() -> bool {
+fn data_required() -> bool {
     std::env::var("TLX_REQUIRE_THIRD_PARTY").is_ok_and(|v| v != "0") || std::env::var_os("CI").is_some()
 }
 
@@ -119,7 +118,8 @@ pub fn require_third_party(test: &str, rel: &str) -> Option<PathBuf> {
 }
 
 /// `corpus/out/<rel>` for test `test`; None (after `skip`) if missing.
-pub fn require_corpus(test: &str, rel: &str) -> Option<PathBuf> {
+#[cfg_attr(not(feature = "interpreted"), allow(dead_code))]
+pub(crate) fn require_corpus(test: &str, rel: &str) -> Option<PathBuf> {
     let p = corpus_out().map(|t| t.join(rel)).filter(|p| p.exists());
     if p.is_none() {
         skip(test, &format!("corpus/out/{rel}"));
@@ -137,7 +137,8 @@ pub fn library_paths() -> Vec<PathBuf> {
 /// Re-root a path recorded by the corpus scripts (absolute, in the checkout
 /// that produced it) at this checkout's `third_party/`: the part after the
 /// last `third_party/` component is kept. Other paths are returned as is.
-pub fn rebase_third_party(recorded: &str) -> PathBuf {
+#[cfg_attr(not(feature = "interpreted"), allow(dead_code))]
+pub(crate) fn rebase_third_party(recorded: &str) -> PathBuf {
     match (recorded.rfind("/third_party/"), third_party()) {
         (Some(i), Some(tp)) => tp.join(&recorded[i + "/third_party/".len()..]),
         _ => PathBuf::from(recorded),
@@ -154,32 +155,15 @@ pub fn rebase_third_party(recorded: &str) -> PathBuf {
 /// keys in sync with `scripts/tempdirs.py`.
 const OWNER_MARKER: &str = ".tlx-temp-owner.json";
 
-/// A JSON string literal for `s` (the marker is parsed by
-/// `scripts/tempdirs.py`; the always-available part of this crate has no
-/// JSON dependency).
-fn json_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
 /// Record `dir` as owned by this checkout (best effort: an unwritable marker
 /// only weakens leftover attribution, it never fails the test).
 fn write_owner_marker(dir: &Path) {
     let root = workspace_root();
-    let body = format!("{{\"root\":{}, \"pid\":{}}}", json_string(&root.to_string_lossy()), std::process::id());
+    let body = format!(
+        "{{\"root\":{}, \"pid\":{}}}",
+        tlx_base::format::json_string(&root.to_string_lossy(), tlx_base::format::JsonNewline::Short),
+        std::process::id()
+    );
     let _ = std::fs::write(dir.join(OWNER_MARKER), body);
 }
 
@@ -321,6 +305,39 @@ pub fn seed(default: u64) -> u64 {
     std::env::var("TLX_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(default)
 }
 
+pub struct XorShift64Star(u64);
+
+impl XorShift64Star {
+    pub fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+    pub fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+    pub fn below(&mut self, limit: u64) -> u64 {
+        self.next_u64() % limit
+    }
+    pub fn below_or_zero(&mut self, limit: u64) -> u64 {
+        if limit == 0 {
+            0
+        } else {
+            self.below(limit)
+        }
+    }
+    pub fn range(&mut self, lo: i64, hi: i64) -> i64 {
+        lo + self.below_or_zero((hi - lo + 1) as u64) as i64
+    }
+    pub fn chance(&mut self, numerator: u64, denominator: u64) -> bool {
+        self.below(denominator) < numerator
+    }
+    pub fn chance_inclusive(&mut self, probability: f64) -> bool {
+        (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64 <= probability
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,7 +357,13 @@ mod tests {
     fn temporary_directory_records_its_owner() {
         let dir = TempDir::new("owner");
         let text = std::fs::read_to_string(dir.path().join(OWNER_MARKER)).expect("owner marker");
-        assert!(text.contains(&format!("\"root\":{}", json_string(&workspace_root().to_string_lossy()))), "{text}");
+        assert!(
+            text.contains(&format!(
+                "\"root\":{}",
+                tlx_base::format::json_string(&workspace_root().to_string_lossy(), tlx_base::format::JsonNewline::Short)
+            )),
+            "{text}"
+        );
         assert!(text.contains(&format!("\"pid\":{}", std::process::id())), "{text}");
     }
 
@@ -463,5 +486,18 @@ mod tests {
             assert_eq!(rebase_third_party("/elsewhere/tlx/third_party/Examples/x.tla"), tp.join("Examples/x.tla"));
         }
         assert_eq!(rebase_third_party("/a/b.tla"), PathBuf::from("/a/b.tla"));
+    }
+
+    #[test]
+    fn original_sequence_and_sampling() {
+        let mut rng = XorShift64Star::new(1);
+        assert_eq!((0..3).map(|_| rng.next_u64()).collect::<Vec<_>>(), [5180492295206395165, 12380297144915551517, 13389498078930870103]);
+        let mut rng = XorShift64Star::new(1);
+        assert_eq!(rng.below_or_zero(0), 0);
+        assert_eq!(rng.below(10), 5);
+        assert_eq!(rng.range(-10, 10), -10 + (12380297144915551517u64 % 21) as i64);
+        assert_eq!(rng.chance(7, 10), 13389498078930870103u64 % 10 < 7);
+        assert!(XorShift64Star::new(0).chance_inclusive(0.0));
+        assert!(!XorShift64Star::new(0).chance(0, 100));
     }
 }

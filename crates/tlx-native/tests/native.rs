@@ -1,15 +1,13 @@
 //! End-to-end: hand-written C model -> build (cached) -> dlopen -> explore.
 
-mod common;
-
-use common::{NativeModel, COUNTERS};
+use crate::common::{NativeModel, COUNTERS};
 use tlx_native::build::{build, BuildOptions};
 use tlx_native::native::NativeLib;
 use tlx_runtime::{explore, Options, Outcome};
 
 fn model(bad: bool) -> NativeModel {
-    let dir = std::env::temp_dir().join(format!("tlx-native-test-{}", std::process::id()));
-    let opts = BuildOptions { cache_dir: dir, ..Default::default() };
+    let dir = tlx_testkit::TempDir::new("native-model");
+    let opts = BuildOptions { cache_dir: dir.path().join("cache"), ..Default::default() };
     let src = COUNTERS.replace("BAD", if bad { "1" } else { "0" });
     let lib = build(&src, &opts).expect("build");
     // SAFETY: COUNTERS has static metadata, two-word buffers and ABI entry points;
@@ -102,14 +100,14 @@ fn refop_table_mismatch_is_refused() {
 
 #[test]
 fn loaded_library_keeps_code_and_metadata_alive() {
-    let dir = std::env::temp_dir().join(format!("tlx-native-keepalive-{}", std::process::id()));
-    let opts = BuildOptions { cache_dir: dir.clone(), ..Default::default() };
+    let dir = tlx_testkit::TempDir::new("native-keepalive");
+    let opts = BuildOptions { cache_dir: dir.path().join("cache"), ..Default::default() };
     let src = COUNTERS.replace("BAD", "0");
     let path = build(&src, &opts).expect("build");
     // SAFETY: reviewed COUNTERS implements the ABI with static metadata and
     // two-word state buffers, without regions/refops; compiler/cache trusted.
     let lib = unsafe { NativeLib::load(&path) }.expect("load");
-    std::fs::remove_dir_all(&dir).expect("remove backing files while loaded");
+    std::fs::remove_dir_all(dir.path()).expect("remove backing files while loaded");
     drop((path, src, opts));
     // Move the sole owner to another thread after all build inputs are gone.
     std::thread::spawn(move || {
@@ -255,8 +253,7 @@ fn abi_header_matches_the_rust_descriptor() {
 
     let opts = BuildOptions::default();
     assert!(tlx_native::build::compiler_available(&opts.cc), "the ABI cross-check needs the C compiler {}", opts.cc);
-    let dir = std::env::temp_dir().join(format!("tlx-native-abi-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create the probe directory");
+    let dir = tlx_testkit::TempDir::new("native-abi");
     std::fs::write(dir.join("tlx_abi.h"), tlx_native::ABI_HEADER).expect("write the header");
 
     let mut probe = String::from(
@@ -350,12 +347,11 @@ fn abi_header_matches_the_rust_descriptor() {
     std::fs::write(&probe_path, probe).expect("write the probe");
     let out = std::process::Command::new(&opts.cc)
         .args(["-std=c11", "-fsyntax-only", "-I"])
-        .arg(&dir)
+        .arg(dir.path())
         .arg(&probe_path)
         .output()
         .expect("run the C compiler");
     assert!(out.status.success(), "tlx_abi.h and native::HostFn disagree:\n{}", String::from_utf8_lossy(&out.stderr));
-    std::fs::remove_dir_all(&dir).expect("remove the probe directory");
 }
 
 #[test]

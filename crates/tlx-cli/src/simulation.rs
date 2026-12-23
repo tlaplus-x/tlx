@@ -11,7 +11,7 @@ use tlx_runtime::{Model, ModelError, Outcome, Report, SimPhase, SimProgress};
 use crate::args::Args;
 use crate::out::code;
 use crate::report::{finish, Run, Sim, EXIT_GENERAL_ERROR};
-use crate::tier::Tier;
+use crate::Tier;
 use crate::{live, out, PROGRESS_EVERY, PROGRESS_EVERY_SHORT};
 
 /// The simulation progress line: TLC's own format with `-tool`.

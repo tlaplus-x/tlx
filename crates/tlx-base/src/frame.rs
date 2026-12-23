@@ -33,7 +33,7 @@ use std::sync::OnceLock;
 
 use crate::hash::{fmix64, hash_bytes};
 
-pub const MAGIC: [u8; 8] = *b"\x89TLXSER\n";
+const MAGIC: [u8; 8] = *b"\x89TLXSER\n";
 /// Version of the framing and of the payload encodings (`ser`, `tlx_layout::ser`).
 pub const FORMAT_VERSION: u32 = 1;
 const END: u64 = u64::MAX;

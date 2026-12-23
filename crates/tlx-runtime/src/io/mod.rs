@@ -754,8 +754,8 @@ impl Dir {
                 }
             }
         }
-        let tmp = std::env::temp_dir().join("tlx-states");
-        let _ = std::fs::create_dir_all(&tmp);
+        let tmp = tlx_base::paths::private_tmp_dir("tlx-states")
+            .map_err(|e| IoError(format!("cannot create a private spill directory (give one with -metadir): {e}")))?;
         match fresh_dir(&tmp, &format!("{stamp}-{}", std::process::id())) {
             Some(path) => Dir::lock(reg, path, true, None),
             None => Err(IoError(format!("cannot create a spill directory in {} (give one with -metadir)", tmp.display()))),

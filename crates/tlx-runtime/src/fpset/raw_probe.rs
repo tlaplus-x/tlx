@@ -7,12 +7,12 @@
 //!   `encode_fp(fp)`. A relaxed load observing `val == encode_fp(fp)` proves
 //!   `fp` is definitely present in `FpSet`.
 //! - In `Compact48`, writers publish `lo` (Relaxed) before `hi` (Release) with
-//!   `hi >= PUBLISHED_BASE`. An `Acquire` load of `hi` observing `want`
-//!   (where `want >= PUBLISHED_BASE` and displacement `d < PROBE_CAP <= 29 <=
+//!   `hi >= COMPACT_PUBLISHED_BASE`. An `Acquire` load of `hi` observing `want`
+//!   (where `want >= COMPACT_PUBLISHED_BASE` and displacement `d < PROBE_CAP <= 29 <=
 //!   d_inline_max`) synchronizes with that publication so a subsequent relaxed
 //!   load of `lo` matching `q_lo` proves `fp` is definitely present in `FpSet`.
 //!
-//! False negatives (empty slot, in-flight claim `< PUBLISHED_BASE`, or probe
+//! False negatives (empty slot, in-flight claim `< COMPACT_PUBLISHED_BASE`, or probe
 //! cluster longer than `PROBE_CAP`) return `false` and fall through to the
 //! authoritative `FpSet::insert_by` path. False positives are impossible.
 
@@ -24,15 +24,10 @@ pub use tlx_base::abi::{
     PROBE_RAW64,
 };
 
-use super::table::{Line, Storage, Table, PUBLISHED_BASE, SLOTS_48};
+use super::table::{Line, Storage, Table};
 use super::FpSet;
 
 const _: () = {
-    assert!(SLOTS_48 == COMPACT_SLOTS_PER_LINE);
-    assert!(PUBLISHED_BASE == COMPACT_PUBLISHED_BASE);
-    assert!(std::mem::size_of::<Line>() == COMPACT_LINE_SIZE);
-    assert!(std::mem::offset_of!(Line, hi) == 0);
-    assert!(std::mem::offset_of!(Line, lo) == COMPACT_LINE_LO_OFFSET);
     assert!(encode_fp(0) == 1);
     assert!(encode_fp(1) == 1);
     assert!(encode_fp(u64::MAX) == u64::MAX);
@@ -167,14 +162,14 @@ impl<'a> FpProbeView<'a> {
                 let q_lo = low as u32;
                 let q_hi = ((low >> 32) as u16) & q_hi_mask;
                 let step = 1u16 << q_hi_bits;
-                let mut want = PUBLISHED_BASE | q_hi;
-                let mut g = home / SLOTS_48;
-                let mut k = home % SLOTS_48;
+                let mut want = COMPACT_PUBLISHED_BASE | q_hi;
+                let mut g = home / COMPACT_SLOTS_PER_LINE;
+                let mut k = home % COMPACT_SLOTS_PER_LINE;
                 for _ in home..limit {
-                    // SAFETY: `self.ptr` points to `self.len.div_ceil(SLOTS_48)`
+                    // SAFETY: `self.ptr` points to `self.len.div_ceil(COMPACT_SLOTS_PER_LINE)`
                     // 64-byte-aligned `Line` blocks alive for `'a`, and every
                     // visited `home + d < limit <= self.len` keeps
-                    // `g < self.len.div_ceil(SLOTS_48)` and `k < SLOTS_48`.
+                    // `g < self.len.div_ceil(COMPACT_SLOTS_PER_LINE)` and `k < COMPACT_SLOTS_PER_LINE`.
                     // `Acquire` on `hi` synchronizes with the writer's `Release`
                     // store/CAS after writing `lo`.
                     let ln = unsafe { &*lines.add(g) };
@@ -183,12 +178,12 @@ impl<'a> FpProbeView<'a> {
                         if ln.lo[k].load(Ordering::Relaxed) == q_lo {
                             return true;
                         }
-                    } else if cur < PUBLISHED_BASE {
+                    } else if cur < COMPACT_PUBLISHED_BASE {
                         return false;
                     }
                     want = want.wrapping_add(step);
                     k += 1;
-                    if k == SLOTS_48 {
+                    if k == COMPACT_SLOTS_PER_LINE {
                         k = 0;
                         g += 1;
                     }

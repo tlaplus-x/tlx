@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 use parking_lot::Mutex;
 
 use crate::explore::{ContinuedViolation, Outcome, Report, Stats, TraceStep};
-use crate::live::{set_current_action, set_generating, set_has_states, CurrentAction};
+use crate::live::{set_has_states, with_action, with_generating, CurrentAction};
 use crate::model::Model;
 use crate::stats::T;
 
@@ -219,56 +219,52 @@ pub fn simulate<'a, M: Model>(
         coverage: None,
     };
     // All initial states (TLC does not drop duplicates here).
-    let mut all = Vec::new();
-    set_current_action(Some(CurrentAction::Init));
-    let extra_at_start = model.extra_generated();
-    if let Err(e) = model.init_states(&mut |s| all.push(s)) {
-        set_current_action(None);
-        if let crate::model::ErrorContext::IncompleteState { .. } = e.context {
-            // TLC checks the initial states once they are all computed
-            // (the model counts those it did not produce as extra).
-            let init_generated = all.len() as u64 + (model.extra_generated() - extra_at_start);
-            on_progress(SimProgress { phase: SimPhase::InitComputed, init_generated, elapsed: start.elapsed(), ..Default::default() });
-        }
-        return fail_init(stats, Outcome::Error(e), Vec::new());
-    }
-    stats.init_generated = all.len() as u64;
-    stats.generated = all.len() as u64;
-    on_progress(SimProgress {
-        phase: SimPhase::InitComputed,
-        init_generated: stats.init_generated,
-        elapsed: start.elapsed(),
-        ..Default::default()
-    });
-    // Each is checked against the invariants (TLC does not check the
-    // state-predicate parts of properties in simulation), then the
-    // CONSTRAINT selects the ones behaviors start from.
-    let mut init = Vec::new();
-    for s in all {
-        match model.check_invariants(&s) {
-            Ok(Some(i)) => {
-                set_current_action(None);
-                let outcome = Outcome::InvariantViolated(model.invariant_names()[i].clone());
-                return fail_init(stats, outcome, vec![TraceStep { state: s, action: None }]);
+    let (mut stats, init) = match with_action(Some(CurrentAction::Init), || -> Result<(Stats, Vec<M::State>), Report<M::State>> {
+        let mut all = Vec::new();
+        let extra_at_start = model.extra_generated();
+        if let Err(e) = model.init_states(&mut |s| all.push(s)) {
+            if let crate::model::ErrorContext::IncompleteState { .. } = e.context {
+                // TLC checks the initial states once they are all computed
+                // (the model counts those it did not produce as extra).
+                let init_generated = all.len() as u64 + (model.extra_generated() - extra_at_start);
+                on_progress(SimProgress { phase: SimPhase::InitComputed, init_generated, elapsed: start.elapsed(), ..Default::default() });
             }
-            Ok(None) => {}
-            Err(e) => {
-                set_current_action(None);
-                return fail_init(stats, Outcome::Error(e.on_initial_state(model, &s)), Vec::new());
-            }
+            return Err(fail_init(stats, Outcome::Error(e), Vec::new()));
         }
-        match model.constraint(&s) {
-            Ok(true) => init.push(s),
-            Ok(false) => {}
-            Err(e) => {
-                set_current_action(None);
-                return fail_init(stats, Outcome::Error(e.on_initial_state(model, &s)), Vec::new());
+        stats.init_generated = all.len() as u64;
+        stats.generated = all.len() as u64;
+        on_progress(SimProgress {
+            phase: SimPhase::InitComputed,
+            init_generated: stats.init_generated,
+            elapsed: start.elapsed(),
+            ..Default::default()
+        });
+        // Each is checked against the invariants (TLC does not check the
+        // state-predicate parts of properties in simulation), then the
+        // CONSTRAINT selects the ones behaviors start from.
+        let mut init = Vec::new();
+        for s in all {
+            match model.check_invariants(&s) {
+                Ok(Some(i)) => {
+                    let outcome = Outcome::InvariantViolated(model.invariant_names()[i].clone());
+                    return Err(fail_init(stats, outcome, vec![TraceStep { state: s, action: None }]));
+                }
+                Ok(None) => {}
+                Err(e) => return Err(fail_init(stats, Outcome::Error(e.on_initial_state(model, &s)), Vec::new())),
+            }
+            match model.constraint(&s) {
+                Ok(true) => init.push(s),
+                Ok(false) => {}
+                Err(e) => return Err(fail_init(stats, Outcome::Error(e.on_initial_state(model, &s)), Vec::new())),
             }
         }
-    }
+        Ok((stats, init))
+    }) {
+        Ok(v) => v,
+        Err(report) => return report,
+    };
     stats.init_distinct = init.len() as u64;
     if init.is_empty() {
-        set_current_action(None);
         return fail_init(stats, Outcome::NoInitInConstraint, Vec::new());
     }
     let sh = Shared {
@@ -300,10 +296,11 @@ pub fn simulate<'a, M: Model>(
                     crate::explore::abort_on_panic(
                         || sh.stop.store(true, Ordering::SeqCst),
                         || {
-                            crate::live::set_current_worker(Some(w));
-                            let born = Instant::now();
-                            worker(sh, rng);
-                            crate::stats::worker_done(born.elapsed());
+                            crate::live::with_worker(Some(w), || {
+                                let born = Instant::now();
+                                worker(sh, rng);
+                                crate::stats::worker_done(born.elapsed());
+                            });
                         },
                     )
                 })
@@ -318,7 +315,6 @@ pub fn simulate<'a, M: Model>(
     stats.depth = sh.diameter.load(Ordering::Relaxed) as u32;
     let (outcome, trace) = sh.failure.into_inner().unwrap_or((Outcome::Ok, Vec::new()));
     let continued = sh.continued.into_inner();
-    set_current_action(None);
     Report {
         stats,
         outcome,
@@ -353,63 +349,68 @@ fn try_action<M: Model>(sh: &Shared<M>, s: &M::State, s_action: CurrentAction, a
     let mut next = Vec::new();
     let mut failure = None;
     let mut generated = 0;
-    set_current_action(Some(s_action));
-    if sh.opts.generate {
-        set_generating(Some(*gen));
-    }
-    let r = m.action_successors(s, a, &mut |t, a| {
-        generated += 1;
-        crate::stats::successor(a);
-        let span = crate::stats::span();
-        set_current_action(Some(CurrentAction::Action(a)));
-        let checked = (|| -> Result<Option<Outcome>, crate::model::ModelError> {
-            let span = crate::stats::span();
-            let inv = m.check_invariants(&t);
-            span.end(T::Invariants);
-            if let Some(i) = inv? {
-                return Ok(Some(Outcome::InvariantViolated(m.invariant_names()[i].clone())));
+    let r = with_action(Some(s_action), || {
+        with_generating(sh.opts.generate.then_some(*gen), || {
+            let r = m.action_successors(s, a, &mut |t, a| {
+                generated += 1;
+                crate::stats::successor(a);
+                // The incoming action stays visible to successor invariants,
+                // action properties, and both constraint checks; restoring
+                // `s_action` happens when this scope returns or unwinds,
+                // before generation resumes.
+                with_action(Some(CurrentAction::Action(a)), || {
+                    let span = crate::stats::span();
+                    let checked = (|| -> Result<Option<Outcome>, crate::model::ModelError> {
+                        let span = crate::stats::span();
+                        let inv = m.check_invariants(&t);
+                        span.end(T::Invariants);
+                        if let Some(i) = inv? {
+                            return Ok(Some(Outcome::InvariantViolated(m.invariant_names()[i].clone())));
+                        }
+                        let span = crate::stats::span();
+                        let tr = m.check_transition(s, &t);
+                        span.end(T::Transition);
+                        if let Some(i) = tr? {
+                            return Ok(Some(Outcome::ActionPropertyViolated(m.action_property_names()[i].clone())));
+                        }
+                        Ok(None)
+                    })();
+                    span.end(T::Successor);
+                    match checked {
+                        Ok(None) => {}
+                        Ok(Some(outcome)) => {
+                            failure = Some((outcome, Some((t, a))));
+                            return false;
+                        }
+                        Err(e) => {
+                            failure = Some((Outcome::Error(e), Some((t, a))));
+                            return false;
+                        }
+                    }
+                    // (The ACTION_CONSTRAINT only if the CONSTRAINT holds.)
+                    let span = crate::stats::span();
+                    let in_model = crate::model::admits(m, s, &t);
+                    span.end(T::Constraint);
+                    match in_model {
+                        Ok(true) => {
+                            next.push((t, a));
+                            set_has_states(true);
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            failure = Some((Outcome::Error(e), None));
+                            return false;
+                        }
+                    }
+                    true
+                })
+            });
+            if sh.opts.generate {
+                *gen = crate::live::generating_seed().unwrap_or(*gen);
             }
-            let span = crate::stats::span();
-            let tr = m.check_transition(s, &t);
-            span.end(T::Transition);
-            if let Some(i) = tr? {
-                return Ok(Some(Outcome::ActionPropertyViolated(m.action_property_names()[i].clone())));
-            }
-            Ok(None)
-        })();
-        span.end(T::Successor);
-        match checked {
-            Ok(None) => {}
-            Ok(Some(outcome)) => {
-                failure = Some((outcome, Some((t, a))));
-                return false;
-            }
-            Err(e) => {
-                failure = Some((Outcome::Error(e), Some((t, a))));
-                return false;
-            }
-        }
-        // (The ACTION_CONSTRAINT only if the CONSTRAINT holds.)
-        let span = crate::stats::span();
-        let in_model = crate::model::admits(m, s, &t);
-        span.end(T::Constraint);
-        set_current_action(Some(s_action));
-        match in_model {
-            Ok(true) => {
-                next.push((t, a));
-                set_has_states(true);
-            }
-            Ok(false) => {}
-            Err(e) => {
-                failure = Some((Outcome::Error(e), None));
-                return false;
-            }
-        }
-        true
+            r
+        })
     });
-    if sh.opts.generate {
-        *gen = set_generating(None).unwrap_or(*gen);
-    }
     sh.generated.fetch_add(generated, Ordering::Relaxed);
     if let Some((outcome, t)) = failure {
         return Found::Failure(outcome, t);
@@ -429,6 +430,14 @@ impl Drop for UnitEnd {
             crate::stats::end_unit(u);
         }
     }
+}
+
+/// What one step of a simulated behavior decided for the surrounding loops.
+enum StepFlow<S> {
+    Continue,
+    NextTrace,
+    Done,
+    Fail(Outcome, Vec<TraceStep<S>>),
 }
 
 fn worker<M: Model>(sh: &Shared<M>, mut rng: Rng) {
@@ -454,97 +463,127 @@ fn worker<M: Model>(sh: &Shared<M>, mut rng: Rng) {
         let mut trace = vec![TraceStep { state: s0, action: None }];
         // All successors of each state, kept for liveness checking.
         let mut succs: Vec<Vec<(M::State, u32)>> = Vec::new();
+        // The path the step loop left visible to the post-behavior check
+        // (the state before the last chosen successor, as before).
+        let mut last_set_path = None;
         for _ in 0..sh.opts.depth {
             if sh.stopped() {
                 return;
             }
-            if let Some(p) = &path {
-                crate::live::set_path(Some(crate::live::CurrentPath::Known(p.clone())));
+            let step_path = path.as_ref().map(|p| crate::live::CurrentPath::Known(p.clone()));
+            if step_path.is_some() {
+                last_set_path = step_path.clone();
             }
-            let last = trace.last().unwrap();
-            let s = &last.state;
-            // `TLCGet("action")`: the action that produced the current
-            // state (for a step, its first state).
-            let s_action = last.action.map_or(CurrentAction::Init, CurrentAction::Action);
-            let mut next = Vec::new();
-            let unit = crate::stats::begin_unit(trace.len() as u32);
-            let unit_ends = UnitEnd(Some(unit));
-            if nactions > 0 {
-                // A random action first, then the others.
-                let mut index = rng.below(nactions);
-                let p = PRIMES[rng.below(PRIMES.len())];
-                for _ in 0..nactions {
-                    match try_action(sh, s, s_action, index as u32, &mut gen) {
-                        Found::Next(v) => next = v,
-                        Found::Failure(outcome, t) => {
-                            if let Some((t, a)) = t {
-                                trace.push(TraceStep { state: t, action: Some(a) });
+            let flow = crate::live::with_path(step_path, || {
+                let last = trace.last().unwrap();
+                let s = &last.state;
+                // `TLCGet("action")`: the action that produced the current
+                // state (for a step, its first state).
+                let s_action = last.action.map_or(CurrentAction::Init, CurrentAction::Action);
+                let mut next = Vec::new();
+                let unit = crate::stats::begin_unit(trace.len() as u32);
+                let unit_ends = UnitEnd(Some(unit));
+                if nactions > 0 {
+                    // A random action first, then the others.
+                    let mut index = rng.below(nactions);
+                    let p = PRIMES[rng.below(PRIMES.len())];
+                    for _ in 0..nactions {
+                        match try_action(sh, s, s_action, index as u32, &mut gen) {
+                            Found::Next(v) => next = v,
+                            Found::Failure(outcome, t) => {
+                                if let Some((t, a)) = t {
+                                    trace.push(TraceStep { state: t, action: Some(a) });
+                                }
+                                if sh.opts.continue_on_violation && !matches!(outcome, Outcome::Error(_)) {
+                                    sh.record_continued(outcome, std::mem::take(&mut trace));
+                                    return StepFlow::NextTrace;
+                                }
+                                return StepFlow::Fail(outcome, std::mem::take(&mut trace));
                             }
-                            if sh.opts.continue_on_violation && !matches!(outcome, Outcome::Error(_)) {
-                                sh.record_continued(outcome, trace);
-                                continue 'traces;
-                            }
-                            return sh.fail(outcome, trace);
                         }
+                        if !next.is_empty() {
+                            break;
+                        }
+                        index = (index + p) % nactions;
                     }
-                    if !next.is_empty() {
-                        break;
+                }
+                if sh.check_trace.is_some() {
+                    // All successors (not only those of the actions tried), for
+                    // ENABLED.
+                    let all = with_action(Some(s_action), || -> Result<Vec<(M::State, u32)>, crate::model::ModelError> {
+                        let mut all = Vec::new();
+                        m.successors(s, &mut |t, a| {
+                            all.push((t, a));
+                            true
+                        })?;
+                        Ok(all)
+                    });
+                    match all {
+                        Ok(all) => succs.push(all),
+                        Err(e) => return StepFlow::Fail(Outcome::Error(e.in_next_state()), std::mem::take(&mut trace)),
                     }
-                    index = (index + p) % nactions;
                 }
-            }
-            if sh.check_trace.is_some() {
-                // All successors (not only those of the actions tried), for
-                // ENABLED.
-                set_current_action(Some(s_action));
-                let mut all = Vec::new();
-                if let Err(e) = m.successors(s, &mut |t, a| {
-                    all.push((t, a));
-                    true
-                }) {
-                    return sh.fail(Outcome::Error(e.in_next_state()), trace);
-                }
-                succs.push(all);
-            }
-            drop(unit_ends);
-            if next.is_empty() {
-                if sh.opts.check_deadlock {
-                    if sh.opts.continue_on_violation {
-                        sh.record_continued(Outcome::Deadlock, trace);
-                        continue 'traces;
+                drop(unit_ends);
+                if next.is_empty() {
+                    if sh.opts.check_deadlock {
+                        if sh.opts.continue_on_violation {
+                            sh.record_continued(Outcome::Deadlock, std::mem::take(&mut trace));
+                            return StepFlow::NextTrace;
+                        }
+                        return StepFlow::Fail(Outcome::Deadlock, std::mem::take(&mut trace));
                     }
-                    return sh.fail(Outcome::Deadlock, trace);
+                    return StepFlow::Done;
                 }
-                break;
+                let (t, a) = next.swap_remove(rng.below(next.len()));
+                path = path.take().map(|p| node(&t, Some(a), Some(p)));
+                trace.push(TraceStep { state: t, action: Some(a) });
+                StepFlow::Continue
+            });
+            match flow {
+                StepFlow::Continue => {}
+                StepFlow::NextTrace => continue 'traces,
+                StepFlow::Done => break,
+                StepFlow::Fail(outcome, trace) => return sh.fail(outcome, trace),
             }
-            let (t, a) = next.swap_remove(rng.below(next.len()));
-            path = path.take().map(|p| node(&t, Some(a), Some(p)));
-            trace.push(TraceStep { state: t, action: Some(a) });
         }
         if let Some(check) = sh.check_trace {
             if sh.stopped() {
                 return;
             }
-            if succs.len() < trace.len() {
-                // The last state (the behavior was cut at the depth).
-                let mut succ = Vec::new();
-                if let Err(e) = m.successors(&trace.last().unwrap().state, &mut |t, a| {
-                    succ.push((t, a));
-                    true
-                }) {
-                    return sh.fail(Outcome::Error(e.in_next_state()), trace);
+            let flow = crate::live::with_path(last_set_path, || {
+                if succs.len() < trace.len() {
+                    // The last state (the behavior was cut at the depth).
+                    let state_action = trace.last().unwrap().action.map_or(CurrentAction::Init, CurrentAction::Action);
+                    let succ = with_action(Some(state_action), || -> Result<Vec<(M::State, u32)>, crate::model::ModelError> {
+                        let mut succ = Vec::new();
+                        m.successors(&trace.last().unwrap().state, &mut |t, a| {
+                            succ.push((t, a));
+                            true
+                        })?;
+                        Ok(succ)
+                    });
+                    match succ {
+                        Ok(succ) => succs.push(succ),
+                        Err(e) => return StepFlow::Fail(Outcome::Error(e.in_next_state()), std::mem::take(&mut trace)),
+                    }
                 }
-                succs.push(succ);
-            }
-            if let Some(outcome) = check(&trace, &succs) {
-                // (The counterexample of a violation is rendered already;
-                // after an error, TLC shows the behavior.)
-                let trace = if matches!(outcome, Outcome::Error(_)) { trace } else { Vec::new() };
-                if sh.opts.continue_on_violation && !matches!(outcome, Outcome::Error(_)) {
-                    sh.record_continued(outcome, trace);
-                    continue 'traces;
+                if let Some(outcome) = check(&trace, &succs) {
+                    // (The counterexample of a violation is rendered already;
+                    // after an error, TLC shows the behavior.)
+                    let trace = if matches!(outcome, Outcome::Error(_)) { std::mem::take(&mut trace) } else { Vec::new() };
+                    if sh.opts.continue_on_violation && !matches!(outcome, Outcome::Error(_)) {
+                        sh.record_continued(outcome, trace);
+                        return StepFlow::NextTrace;
+                    }
+                    return StepFlow::Fail(outcome, trace);
                 }
-                return sh.fail(outcome, trace);
+                StepFlow::Continue
+            });
+            match flow {
+                StepFlow::Continue => {}
+                StepFlow::NextTrace => continue 'traces,
+                StepFlow::Done => {}
+                StepFlow::Fail(outcome, trace) => return sh.fail(outcome, trace),
             }
         }
         let len = trace.len() as u64;
