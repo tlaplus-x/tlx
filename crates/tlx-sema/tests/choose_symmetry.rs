@@ -896,3 +896,71 @@ AtMostOne == /\ Cardinality({r \in Ingredients : smokers[r].smoking}) <= 1
         "primed (ENABLED ...)' must refuse in ChooseSym"
     );
 }
+
+#[test]
+fn flagged_map_fold_totality_positive_negative_and_perturbations() {
+    let cfg = "CONSTANT Proc = {p1, p2, p3}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let g = &[vec!["p1".into(), "p2".into(), "p3".into()]];
+    let keyset_base = r#"---- MODULE FlagKeySet ----
+EXTENDS Integers, FiniteSets
+CONSTANT Proc
+VARIABLES votes, leaders
+RECURSIVE Sum(_)
+Sum(S) == IF S = {} THEN 0 ELSE LET p == CHOOSE x \in S : TRUE IN votes[p] + Sum(S \ {p})
+Init == votes = [p \in Proc |-> 0] /\ leaders = {}
+Elect == \E p \in Proc : (\A q \in Proc : q \notin leaders) /\ votes[p] < 2 /\ leaders' = leaders \cup {p} /\ UNCHANGED votes
+Step == leaders /= {} /\ LET l == CHOOSE x \in leaders : TRUE IN leaders' = leaders \ {l} /\ votes' = [votes EXCEPT ![l] = @ + 1]
+Next == Elect \/ Step
+Inv == Sum(Proc) <= 6
+====
+"#;
+    let boolmap_base = r#"---- MODULE FlagBoolMap ----
+EXTENDS Integers, FiniteSets
+CONSTANT Proc
+VARIABLES votes, flag
+RECURSIVE Sum(_)
+Sum(S) == IF S = {} THEN 0 ELSE LET p == CHOOSE x \in S : TRUE IN votes[p] + Sum(S \ {p})
+Init == votes = [p \in Proc |-> 0] /\ flag = [p \in Proc |-> FALSE]
+Elect == \E p \in Proc : (\A q \in Proc : ~flag[q]) /\ votes[p] < 2 /\ flag' = [flag EXCEPT ![p] = TRUE] /\ UNCHANGED votes
+Step == (\E p \in Proc : flag[p]) /\ LET l == CHOOSE x \in Proc : flag[x] IN flag' = [flag EXCEPT ![l] = FALSE] /\ votes' = [votes EXCEPT ![l] = @ + 1]
+Next == Elect \/ Step
+Inv == Sum(Proc) <= 6
+====
+"#;
+    // Positive: KeySet, BoolMap, syntactic perturbations (operand/commutativity/membership/delta>1), and flagged-subset folds.
+    for (name, spec) in [
+        ("FlagKeySet", keyset_base.to_string()),
+        ("FlagKeySetPerturb", keyset_base.replace("votes[p] < 2", "2 > votes[p]").replace("leaders \\cup {p}", "{p} \\cup leaders").replace("@ + 1", "1 + votes[l]")),
+        ("FlagKeySetInRange", keyset_base.replace("votes[p] < 2", "votes[p] \\in 0..1")),
+        ("FlagKeySetDelta5", keyset_base.replace("votes[p] < 2", "votes[p] < 100").replace("@ + 1", "@ + 5").replace("<= 6", "<= 400")),
+        ("FlagKeySetDouble", keyset_base.replace("|-> 0]", "|-> 1]").replace("@ + 1", "votes[l] * 2")),
+        ("FlagKeySetSelfAdd", keyset_base.replace("|-> 0]", "|-> 1]").replace("@ + 1", "votes[l] + votes[l]")),
+        ("FlagKeySetNestedAdd", keyset_base.replace("@ + 1", "(votes[l] + 1) + 1").replace("<= 6", "<= 12")),
+        ("FlagKeySetSubsetOnly", keyset_base.replace("Next == Elect \\/ Step", "Bump == \\E p \\in Proc : p \\notin leaders /\\ votes' = [votes EXCEPT ![p] = 2147483647] /\\ UNCHANGED leaders\nNext == Elect \\/ Step \\/ Bump").replace("Sum(Proc)", "Sum(leaders)")),
+        ("FlagBoolMap", boolmap_base.to_string()),
+        ("FlagBoolMapPerturb", boolmap_base.replace("flag[x]", "TRUE = flag[x]").replace("votes[p] < 2", "2 > votes[p]").replace("@ + 1", "1 + votes[l]")),
+        ("FlagBoolMapDelta5", boolmap_base.replace("votes[p] < 2", "votes[p] < 100").replace("@ + 1", "@ + 5").replace("<= 6", "<= 400")),
+        ("FlagBoolMapDouble", boolmap_base.replace("|-> 0]", "|-> 1]").replace("@ + 1", "@ * 2")),
+        ("FlagBoolMapSubsetOnly", boolmap_base.replace("Next == Elect \\/ Step", "Bump == \\E p \\in Proc : ~flag[p] /\\ votes' = [votes EXCEPT ![p] = 2147483647] /\\ UNCHANGED flag\nNext == Elect \\/ Step \\/ Bump").replace("Sum(Proc)", "Sum({p \\in Proc : flag[p]})")),
+    ] {
+        let renamed = spec.replacen("FlagKeySet", name, 1).replacen("FlagBoolMap", name, 1);
+        assert!(choose_cert_with_invs(name, &renamed, cfg, &["Inv"], g).is_some(), "{name} should certify");
+    }
+    // Negative: unflagged overflow, missing clear, missing guard, mismatched key clear, and i32 partial-sum overflow must refuse.
+    for (name, spec) in [
+        ("NegKeySetNoClear", keyset_base.replace("leaders' = leaders \\ {l}", "UNCHANGED leaders")),
+        ("NegKeySetNoGuard", keyset_base.replace("votes[p] < 2 /\\ ", "")),
+        ("NegKeySetWrongKey", keyset_base.replace("votes' = [votes EXCEPT ![l] = @ + 1]", "\\E q \\in Proc : votes' = [votes EXCEPT ![q] = @ + 1]")),
+        ("NegKeySetOverflow", keyset_base.replace("votes[p] < 2", "votes[p] < 2147483646").replace("<= 6", ">= 0")),
+        ("NegKeySetDoubleOverflow", keyset_base.replace("|-> 0]", "|-> 1]").replace("votes[p] < 2", "votes[p] < 1073741825").replace("@ + 1", "votes[l] * 2").replace("<= 6", ">= 0")),
+        ("NegKeySetUnflaggedFold", keyset_base.replace("Next == Elect \\/ Step", "Bump == \\E p \\in Proc : p \\notin leaders /\\ votes' = [votes EXCEPT ![p] = 2147483647] /\\ UNCHANGED leaders\nNext == Elect \\/ Step \\/ Bump")),
+        ("NegBoolMapNoClear", boolmap_base.replace("flag' = [flag EXCEPT ![l] = FALSE]", "UNCHANGED flag")),
+        ("NegBoolMapNoGuard", boolmap_base.replace("votes[p] < 2 /\\ ", "")),
+        ("NegBoolMapOverflow", boolmap_base.replace("votes[p] < 2", "votes[p] < 2147483646").replace("<= 6", ">= 0")),
+        ("NegBoolMapUnflaggedFold", boolmap_base.replace("Next == Elect \\/ Step", "Bump == \\E p \\in Proc : ~flag[p] /\\ votes' = [votes EXCEPT ![p] = 2147483647] /\\ UNCHANGED flag\nNext == Elect \\/ Step \\/ Bump")),
+        ("NegBoolMapNegConj", boolmap_base.replace("Next == Elect \\/ Step", "Bump == \\E p \\in Proc : ~(flag[p] /\\ votes[p] = 0) /\\ votes' = [votes EXCEPT ![p] = 2147483647] /\\ UNCHANGED flag\nNext == Elect \\/ Step \\/ Bump").replace("Sum(Proc)", "Sum({p \\in Proc : flag[p]})")),
+    ] {
+        let renamed = spec.replacen("FlagKeySet", name, 1).replacen("FlagBoolMap", name, 1);
+        assert!(choose_cert_with_invs(name, &renamed, cfg, &["Inv"], g).is_none(), "{name} must refuse");
+    }
+}

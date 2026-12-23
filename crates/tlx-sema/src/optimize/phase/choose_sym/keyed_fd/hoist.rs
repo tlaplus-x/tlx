@@ -10,13 +10,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use tlx_front::cfg::CfgValue;
 
 use super::lower::{
-    alloc_local, extract_key_free_atom_id, extract_simple_expr, fold_conj, match_local_field_eq, match_local_field_neq_atom, PinnedField,
+    alloc_local, extract_key_free_atom_id, extract_simple_expr, match_local_field_eq, match_local_field_neq_atom, PinnedField,
     RawChooseSite, SimpleExpr, StepItemLowered,
 };
 use super::schema::{MapStepRaw, ModelSchema, MsgStepRaw};
 use crate::optimize::phase::choose_sym::domain_infer::expr_has_choose;
 use crate::optimize::phase::equiv_sym::lower::{LowerCtx, LowerScope};
-use crate::optimize::phase::equiv_sym::{AtomKey, GroupInfo, MovedKeys};
+use crate::optimize::phase::equiv_sym::{fold_form_conj, AtomKey, GroupInfo, MovedKeys};
 use crate::optimize::phase::hir_util::expr_alpha_eq_primed;
 use crate::optimize::phase::sym_totality::join_shape_pub;
 use crate::optimize::phase::{flatten_conjuncts, mentions_local, try_subst_local, variable};
@@ -387,7 +387,7 @@ fn try_hoist_single_site(
                 ExprKind::Field { record: Expr::new(ExprKind::Local(m_local), choose_proj_expr.span), field: proj_field_name.clone() },
                 choose_proj_expr.span,
             ));
-            Some((fold_conj(forms), pinned_fields, proj_shape))
+            Some((fold_form_conj(forms), pinned_fields, proj_shape))
         })?;
         let site_shape = match fallback_shape {
             Some(fb_sh) => join_shape_pub(&proj_shape, &fb_sh),

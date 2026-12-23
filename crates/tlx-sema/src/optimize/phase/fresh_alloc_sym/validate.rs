@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 use tlx_front::cfg::CfgValue;
 
 use super::lower::{LoweredFreshAllocModel, LoweredStepBound, LoweredStepBranch, MapUpdMeta, SetUpdMeta};
-use super::schema::{expr_as_key_free_atom, expr_as_single_group, FreshAllocSchema, WitnessSourceInfo};
+use super::schema::{FreshAllocSchema, WitnessSourceInfo};
 use crate::builtins::Builtin as B;
 use crate::hir::*;
 use crate::optimize::phase::equiv_sym::const_eval::ConstVal;
-use crate::optimize::phase::equiv_sym::{AtomKey, GroupInfo, MovedKeys};
+use crate::optimize::phase::equiv_sym::{expr_as_key_free_atom, expr_as_single_group, AtomKey, GroupInfo, MovedKeys};
 use crate::optimize::phase::{expr_alpha_eq, mentions_any_var, mentions_var, CheckSpec};
 
 /// Check that a lowered subgroup `ConstVal` contains no keys of sort `g_alloc`.

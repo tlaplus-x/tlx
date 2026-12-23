@@ -79,7 +79,7 @@ pub(in crate::optimize::phase::choose_sym) fn certify(
     totality.disable_choose_folds();
 
     let consts = cfg_const_values(program, cfg)?;
-    let schema = schema::ModelSchema::infer(program, &groups, &all_keys, &consts, totality.var_shapes(), &init_branches, &step_branches)?;
+    let schema = schema::ModelSchema::infer(program, &groups, &consts, totality.var_shapes(), &init_branches, &step_branches)?;
 
     let mut next_local = norm
         .local

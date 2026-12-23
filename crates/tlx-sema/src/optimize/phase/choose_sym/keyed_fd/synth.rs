@@ -5,10 +5,11 @@
 use std::collections::BTreeSet;
 
 use super::lower::{
-    fold_conj, ChooseJust, DerivedAddJust, LoweredModel, MapInitLowered, MapStepLowered, ProvUpdateJust, RawChooseSite, RecAddLowered,
-    SimpleExpr, SourceAddJust, StepBranchLowered, StepItemLowered,
+    ChooseJust, DerivedAddJust, LoweredModel, MapInitLowered, MapStepLowered, ProvUpdateJust, RawChooseSite, RecAddLowered, SimpleExpr,
+    SourceAddJust, StepBranchLowered, StepItemLowered,
 };
 use super::schema::ModelSchema;
+use crate::optimize::phase::equiv_sym::fold_form_conj;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SourceSpec {
@@ -1126,7 +1127,7 @@ fn partition_site_pins(site: &mut RawChooseSite, key_fields: &[usize], chosen_ac
     site.final_key_fields = key_fields.to_vec();
     site.final_key_exprs = final_key_exprs;
     site.final_active_neq = chosen_active_neq;
-    site.final_extra_pred = fold_conj(extra_forms);
+    site.final_extra_pred = fold_form_conj(extra_forms);
 }
 
 fn lookup_rec_simple(rec: &RecAddLowered, fid: usize) -> Option<&SimpleExpr> {

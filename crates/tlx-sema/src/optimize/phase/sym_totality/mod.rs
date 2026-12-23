@@ -183,16 +183,6 @@ pub(super) enum PlaceKey {
     Var(VarId, bool),
 }
 
-/// Externally proved sound `i32` interval hint (from `Init` and `Next` alone, never invariants)
-/// used to tighten inferred `Shape::Int(None)` positions without widening any other shape.
-#[derive(Clone, Debug)]
-pub(crate) enum IntBoundHint {
-    Int(i32, i32),
-    Map(Box<IntBoundHint>),
-    Set(Box<IntBoundHint>),
-    Record(BTreeMap<Arc<str>, IntBoundHint>),
-}
-
 pub(crate) struct TotalityChecker<'a> {
     program: &'a Program,
     groups: &'a [GroupInfo],
@@ -218,6 +208,8 @@ pub(crate) struct TotalityChecker<'a> {
     phase_var_shapes: infer::PhaseShapeMap,
     /// Inductive `(phase_var, lit) -> [(counter_var, lo, hi)]` correlations from `Init`+`Next`.
     phase_int_bounds: progress::PhaseIntMap,
+    /// Inductive `(map_var, flag_var) -> (lo, hi)` correlations from `Init`+`Next`.
+    flagged_map_bounds: progress::FlaggedMapIntMap,
     /// Inductive write-once DAG acyclicity facts for finite-domain map variables.
     acyclic_maps: Vec<map_dag::AcyclicMapFact>,
     /// Shared work limit for mutually recursive shape inference and guard refinement.
@@ -320,18 +312,12 @@ pub(crate) fn build_choose_totality_checker<'a>(
     next_norm: &Expr,
     spec_norm: super::CheckSpec<'_>,
     fold_vars: &'a HashMap<LocalId, Option<Expr>>,
-    bound_hints: &[Option<IntBoundHint>],
 ) -> Option<TotalityChecker<'a>> {
     if cfg_overrides_or_tables(program, cfg) {
         return None;
     }
     let consts = collect_const_info(program, cfg);
-    let mut checker = TotalityChecker::with_const_info(program, groups, all_keys, consts, init_norm, next_norm, Some(fold_vars));
-    for (shape, hint) in checker.var_shapes.iter_mut().zip(bound_hints) {
-        if let Some(h) = hint {
-            *shape = tighten_shape_with_hint(shape, h);
-        }
-    }
+    let checker = TotalityChecker::with_const_info(program, groups, all_keys, consts, init_norm, next_norm, Some(fold_vars));
     checker.check_all_with_spec(init_norm, next_norm, spec_norm, &[]).then_some(checker)
 }
 
@@ -402,6 +388,7 @@ impl<'a> TotalityChecker<'a> {
             bool_tags: BTreeMap::new(),
             phase_var_shapes: BTreeMap::new(),
             phase_int_bounds: BTreeMap::new(),
+            flagged_map_bounds: BTreeMap::new(),
             acyclic_maps: Vec::new(),
             inference_work: infer::InferenceWork::default(),
         };
@@ -735,7 +722,7 @@ impl<'a> TotalityChecker<'a> {
         let mut cur = self.infer_expr(base, in_prime, &self.var_shapes, env, &mut steps);
         let mut out = Vec::with_capacity(updates.len());
         for (ui, (path, rhs)) in updates.iter().enumerate() {
-            let old_at = except_old_at_shape(base, &cur, path, in_prime, env, ui == 0);
+            let old_at = self.except_old_at_shape_with_flags(base, &cur, path, in_prime, env, ui == 0);
             let mut rhs_env = env.clone();
             rhs_env.enter_except_rhs(old_at.clone());
             let val = self.infer_expr(rhs, in_prime, &self.var_shapes, &rhs_env, &mut steps);
@@ -867,6 +854,65 @@ impl<'a> TotalityChecker<'a> {
         }
     }
 
+    pub(super) fn flagged_map_entry_shape(&self, func: &Expr, key: &Expr, in_prime: bool, env: &CheckEnv) -> Option<Shape> {
+        let ExprKind::Var(mv) = &*func.kind else { return None };
+        if in_prime || self.flagged_map_bounds.is_empty() {
+            return None;
+        }
+        let mut out: Option<(i32, i32)> = None;
+        for (&(m, fv), &(lo, hi)) in &self.flagged_map_bounds {
+            if m != *mv {
+                continue;
+            }
+            let flagged = progress::choose_expr_proves_flag(key, fv)
+                || env
+                    .proven_members
+                    .iter()
+                    .any(|(e, s, p)| !*p && expr_alpha_eq(e, false, key, false) && progress::set_expr_proves_flag(s, fv))
+                || env.positive_facts.iter().any(|(f, p)| !*p && progress::expr_proves_bool_map(f, fv, key, true));
+            if flagged {
+                out = Some(out.map_or((lo, hi), |(alo, ahi)| (alo.max(lo), ahi.min(hi))));
+            }
+        }
+        out.map(|(lo, hi)| if lo <= hi { Shape::Int(Some((lo, hi))) } else { Shape::Bottom })
+    }
+
+    pub(super) fn refine_flagged_fn_app(&self, func: &Expr, args: &[Expr], in_prime: bool, env: &CheckEnv, shape: Shape) -> Shape {
+        if let [key] = args {
+            if let Some(fsh) = self.flagged_map_entry_shape(func, key, in_prime, env) {
+                return narrow_shape(&shape, &fsh);
+            }
+        }
+        shape
+    }
+
+    pub(super) fn except_old_at_shape_with_flags(
+        &self,
+        base: &Expr,
+        cur: &Shape,
+        path: &[ExceptKey],
+        in_prime: bool,
+        env: &CheckEnv,
+        unmodified: bool,
+    ) -> Shape {
+        let out = except_old_at_shape(base, cur, path, in_prime, env, unmodified);
+        if unmodified {
+            if let Some((ExceptKey::Index(ixs), rest)) = path.split_first() {
+                if let [key] = ixs.as_slice() {
+                    if let Some(fsh) = self.flagged_map_entry_shape(base, key, in_prime, env) {
+                        return narrow_shape(&out, &lookup_except_path(&fsh, rest));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn bind_local_from_set_env(&self, id: LocalId, set: &Expr, elem: Shape, env: &mut CheckEnv) {
+        let _scope = self.inference_work.enter(MAX_STEPS);
+        self.bind_local_from_set(id, set, elem, false, env);
+    }
+
     pub(crate) fn bind_branch_bounds(&self, bounds: &[Bound], env: &mut CheckEnv) -> Option<()> {
         let _scope = self.inference_work.enter(MAX_STEPS);
         for b in bounds {
@@ -880,34 +926,5 @@ impl<'a> TotalityChecker<'a> {
             }
         }
         Some(())
-    }
-
-    pub(crate) fn bind_step_bounds(&self, bounds: &[Bound], hints: &HashMap<LocalId, IntBoundHint>) -> Option<CheckEnv> {
-        let _scope = self.inference_work.enter(MAX_STEPS);
-        let mut env = CheckEnv::default();
-        for b in bounds {
-            let (elem, _) = self.bound_elem_info(&b.set, false, &env);
-            if self.inference_work.exceeded() {
-                return None;
-            }
-            match &b.vars {
-                BoundVars::Many(ids) => {
-                    for &id in ids {
-                        let s = hints.get(&id).map_or_else(|| elem.clone(), |h| tighten_shape_with_hint(&elem, h));
-                        self.bind_local_from_set(id, &b.set, s, false, &mut env);
-                        if self.inference_work.exceeded() {
-                            return None;
-                        }
-                    }
-                }
-                BoundVars::Tuple(ids) => {
-                    let parts = extract_exact_tuple_arity(&elem, ids.len())?;
-                    for (&id, p) in ids.iter().zip(parts) {
-                        env.bind_local(id, p, None);
-                    }
-                }
-            }
-        }
-        Some(env)
     }
 }

@@ -3,7 +3,6 @@
 
 use super::super::sym_totality::{CheckEnv, Shape};
 use super::super::{expr_alpha_eq_with_bindings, flatten_conjuncts, try_subst_local, variable};
-use super::bounds::{eval_elem_bound, eval_val_bound, fold_partial_sums_fit_i32, mask_key_count, LocalBounds, ValBound, I32_MIN};
 use super::domain_infer::{domain_is_integer, expr_has_choose, group_mask_exact, mask_atoms_domain, GroupInfo, VarShape};
 use super::mentions_local;
 use super::pure_expr::{bounded, AuxScope, MsgBoundVar};
@@ -11,6 +10,16 @@ use super::{Atom, Domain, Domains, Emitter, GroupMask, KeyRef, Locals};
 use crate::{builtins::Builtin as B, hir::*, visit};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+fn fold_partial_sums_fit_i32(lo: i32, hi: i32, key_count: i128) -> bool {
+    let min_neg = key_count.checked_mul(i128::from(lo.min(0)));
+    let max_pos = key_count.checked_mul(i128::from(hi.max(0)));
+    matches!((min_neg, max_pos), (Some(mn), Some(mx)) if mn >= i128::from(i32::MIN) && mx <= i128::from(i32::MAX))
+}
+
+fn mask_key_count(groups: &[GroupInfo], mask: GroupMask) -> i128 {
+    groups.iter().enumerate().filter(|(gi, _)| (mask & (1 << gi)) != 0).map(|(_, g)| g.size as i128).sum()
+}
 
 pub(super) enum ExtractedChoice {
     Fold { mask: GroupMask, filter: String, term: String, hole: LocalId, replaced: Expr },
@@ -28,30 +37,23 @@ impl Emitter<'_> {
         found
     }
 
-    pub(super) fn choose_scope_env(&self, keys: &[(LocalId, GroupMask)], aux: &AuxScope) -> (Locals, LocalBounds) {
+    pub(super) fn choose_scope_locals(&self, keys: &[(LocalId, GroupMask)], aux: &AuxScope) -> Locals {
         let mut locals = self.step_locals.clone();
-        let mut lbounds = self.step_local_bounds.clone();
         for &(lid, kmask) in keys {
             locals.insert(lid, self.mask_domain(kmask));
-            lbounds.insert(lid, ValBound::Top);
         }
         for mv in &aux.msg_vars {
             if let Some(d) = self.msg_var_record_domain(mv) {
                 locals.insert(mv.local, d);
             }
-            if let Some(b) = self.msg_var_record_bound(mv) {
-                lbounds.insert(mv.local, b);
-            }
         }
         for &lid in &aux.fold_ints {
-            locals.insert(lid, Domain::Integer(I32_MIN));
-            lbounds.insert(lid, ValBound::Top);
+            locals.insert(lid, Domain::Integer(i128::from(i32::MIN)));
         }
         for &lid in &aux.count_nats {
             locals.insert(lid, Domain::Integer(0));
-            lbounds.insert(lid, ValBound::Top);
         }
-        (locals, lbounds)
+        locals
     }
 
     fn msg_var_record_domain(&self, mv: &MsgBoundVar) -> Option<Domain> {
@@ -61,17 +63,6 @@ impl Emitter<'_> {
                     if let Domain::Set(elem) = &self.domains.vars[vi] {
                         return Some((**elem).clone());
                     }
-                }
-            }
-        }
-        None
-    }
-
-    fn msg_var_record_bound(&self, mv: &MsgBoundVar) -> Option<ValBound> {
-        for (vi, sh) in self.shapes.iter().enumerate() {
-            if let VarShape::MsgSet { fields, key_field, val_field, .. } = sh {
-                if *fields == mv.fields && *key_field == mv.key_field && *val_field == mv.val_field {
-                    return Some(self.model_bounds.vars[vi].set_elem());
                 }
             }
         }
@@ -88,10 +79,7 @@ impl Emitter<'_> {
                 env.bind_local(mv.local, sh, None);
             }
         }
-        for &lid in &aux.fold_ints {
-            env.bind_local(lid, Shape::Int(None), None);
-        }
-        for &lid in &aux.count_nats {
+        for &lid in aux.fold_ints.iter().chain(&aux.count_nats) {
             env.bind_local(lid, Shape::Int(None), None);
         }
         env
@@ -108,87 +96,71 @@ impl Emitter<'_> {
         None
     }
 
-    fn eval_bound(&self, e: &Expr, lbounds: &LocalBounds) -> ValBound {
-        eval_val_bound(e, &self.model_bounds, lbounds, None, self.domains, self.fold_vars, self.groups, &self.shapes, 0)
-    }
-
-    fn eval_elem_bound_here(&self, s: &Expr, lbounds: &LocalBounds) -> ValBound {
-        eval_elem_bound(s, &self.model_bounds, lbounds, None, self.domains, self.fold_vars, self.groups, &self.shapes, 0)
-    }
-
     /// Reject any un-extracted non-fold `CHOOSE` inside a leaf choice predicate/value, and
     /// check `[S \in SUBSET D]` domain inclusion (`fold_arg_in_superset`) on nested sum folds.
-    fn check_leaf_fold_invariants(&self, e: &Expr, locals: &Locals, lbounds: &LocalBounds) -> bool {
+    fn check_leaf_fold_invariants(&self, e: &Expr, locals: &Locals) -> bool {
         match &*e.kind {
             ExprKind::Quant { bounds, body, .. } | ExprKind::SetMap { expr: body, bounds } => {
                 let mut scope = locals.clone();
-                let mut bscope = lbounds.clone();
                 for bnd in bounds {
                     let BoundVars::Many(ids) = &bnd.vars else { return false };
-                    if !self.check_leaf_fold_invariants(&bnd.set, &scope, &bscope) {
+                    if !self.check_leaf_fold_invariants(&bnd.set, &scope) {
                         return false;
                     }
                     let ed = self.eval_expr_element_domain(&bnd.set, &scope);
-                    let eb = self.eval_elem_bound_here(&bnd.set, &bscope);
                     for &id in ids {
                         scope.insert(id, ed.clone());
-                        bscope.insert(id, eb.clone());
                     }
                 }
-                self.check_leaf_fold_invariants(body, &scope, &bscope)
+                self.check_leaf_fold_invariants(body, &scope)
             }
             ExprKind::SetFilter { bound, pred } => {
                 let BoundVars::Many(ids) = &bound.vars else { return false };
-                if !self.check_leaf_fold_invariants(&bound.set, locals, lbounds) {
+                if !self.check_leaf_fold_invariants(&bound.set, locals) {
                     return false;
                 }
                 let mut scope = locals.clone();
-                let mut bscope = lbounds.clone();
                 let ed = self.eval_expr_element_domain(&bound.set, locals);
-                let eb = self.eval_elem_bound_here(&bound.set, lbounds);
                 for &id in ids {
                     scope.insert(id, ed.clone());
-                    bscope.insert(id, eb.clone());
                 }
-                self.check_leaf_fold_invariants(pred, &scope, &bscope)
+                self.check_leaf_fold_invariants(pred, &scope)
             }
             ExprKind::Choose { vars: BoundVars::Many(ids), set: Some(s), body } if ids.len() == 1 => {
                 let id = ids[0];
                 let Some(superset_opt) = self.fold_vars.get(&id) else {
                     return false;
                 };
-                if !self.check_leaf_fold_invariants(s, locals, lbounds) {
+                if !self.check_leaf_fold_invariants(s, locals) {
                     return false;
                 }
                 if let Some(superset) = superset_opt {
-                    if !self.check_leaf_fold_invariants(superset, locals, lbounds) || !self.fold_arg_in_superset(s, superset, locals) {
+                    if !self.check_leaf_fold_invariants(superset, locals) || !self.fold_arg_in_superset(s, superset, locals) {
                         return false;
                     }
                 }
                 let mut scope = locals.clone();
-                let mut bscope = lbounds.clone();
                 scope.insert(id, self.eval_expr_element_domain(s, locals));
-                bscope.insert(id, self.eval_elem_bound_here(s, lbounds));
-                self.check_leaf_fold_invariants(body, &scope, &bscope)
+                self.check_leaf_fold_invariants(body, &scope)
             }
             ExprKind::Choose { .. } => false,
             _ => {
                 let mut ok = true;
-                visit::children(e, &mut |c| ok &= self.check_leaf_fold_invariants(c, locals, lbounds));
+                visit::children(e, &mut |c| ok &= self.check_leaf_fold_invariants(c, locals));
                 ok
             }
         }
     }
 
-    fn check_choose_expr(&self, e: &Expr, env: &CheckEnv, locals: &Locals, lbounds: &LocalBounds) -> Option<Shape> {
-        if !self.check_leaf_fold_invariants(e, locals, lbounds) {
+    fn check_choose_expr(&self, e: &Expr, env: &CheckEnv, locals: &Locals) -> Option<Shape> {
+        if !self.check_leaf_fold_invariants(e, locals) {
             return None;
         }
         self.totality.check_expr_total_shape(e, env)
     }
 
-    fn check_choose_bool(&self, e: &Expr, env: &CheckEnv, locals: &Locals, lbounds: &LocalBounds) -> bool {
-        self.check_leaf_fold_invariants(e, locals, lbounds) && self.totality.check_form_total(e, false, false, env)
+    fn check_choose_bool(&self, e: &Expr, env: &CheckEnv, locals: &Locals) -> bool {
+        self.check_leaf_fold_invariants(e, locals) && self.totality.check_form_total(e, false, false, env)
     }
 
     pub(super) fn choice_tests(&mut self, es: &[Expr], keys: &[(LocalId, GroupMask)], aux: &AuxScope) -> Option<String> {
@@ -533,11 +505,11 @@ impl Emitter<'_> {
         keys: &[(LocalId, GroupMask)],
         aux: &AuxScope,
     ) -> Option<(GroupMask, String, String)> {
-        let (base_locals, base_lbounds) = self.choose_scope_env(keys, aux);
+        let base_locals = self.choose_scope_locals(keys, aux);
         let base_env = self.choose_check_env(keys, aux);
-        self.check_choose_expr(target_set, &base_env, &base_locals, &base_lbounds)?;
+        self.check_choose_expr(target_set, &base_env, &base_locals)?;
         if let Some(superset) = superset_opt {
-            self.check_choose_expr(superset, &base_env, &base_locals, &base_lbounds)?;
+            self.check_choose_expr(superset, &base_env, &base_locals)?;
             let tmask = self.keyset_expr_mask(target_set, keys, aux)?;
             if let Some(exact_super) = self.domains.exact_set(superset) {
                 let (smask, fixed) = group_mask_exact(self.groups, &exact_super)?;
@@ -568,19 +540,20 @@ impl Emitter<'_> {
         let mut scope = keys.to_vec();
         scope.insert(0, (elem_var, mask));
         let mut locals = base_locals;
-        let mut lbounds = base_lbounds;
         locals.insert(elem_var, self.mask_domain(mask));
-        lbounds.insert(elem_var, ValBound::Top);
-        let term_env = base_env.with_local(elem_var, self.totality.group_key_shape(mask));
-        self.check_choose_expr(term_expr, &term_env, &locals, &lbounds)?;
+        let mut term_env = base_env;
+        self.totality.bind_local_from_set_env(elem_var, target_set, self.totality.group_key_shape(mask), &mut term_env);
+        let term_shape = self.check_choose_expr(term_expr, &term_env, &locals)?;
         if !domain_is_integer(&self.eval_expr_domain(term_expr, &locals)) {
             return None;
         }
         // Prove every intermediate partial sum across all `n` keys in `mask` fits in checked
         // 32-bit signed integers (`i32::MIN..=i32::MAX`) regardless of CHOOSE evaluation order.
-        let term_bound = self.eval_bound(term_expr, &lbounds).as_int();
+        let Shape::Int(Some((lo, hi))) = term_shape else {
+            return None;
+        };
         let key_count = mask_key_count(self.groups, mask);
-        if !fold_partial_sums_fit_i32(term_bound, key_count) {
+        if !fold_partial_sums_fit_i32(lo, hi, key_count) {
             return None;
         }
         let term = self.pure_expr(term_expr, &scope, aux)?;
@@ -597,16 +570,14 @@ impl Emitter<'_> {
         keys: &[(LocalId, GroupMask)],
         aux: &AuxScope,
     ) -> Option<String> {
-        let (base_locals, base_lbounds) = self.choose_scope_env(keys, aux);
+        let base_locals = self.choose_scope_locals(keys, aux);
         let base_env = self.choose_check_env(keys, aux);
-        let cset_shape = self.check_choose_expr(cset, &base_env, &base_locals, &base_lbounds)?;
+        let cset_shape = self.check_choose_expr(cset, &base_env, &base_locals)?;
         let cset_elem_shape = self.totality.set_elem_of(&cset_shape)?;
         let mut pred_locals = base_locals.clone();
-        let mut pred_lbounds = base_lbounds.clone();
         pred_locals.insert(v, self.eval_expr_element_domain(cset, &base_locals));
-        pred_lbounds.insert(v, self.eval_elem_bound_here(cset, &base_lbounds));
         let pred_env = base_env.with_local(v, cset_elem_shape);
-        if !self.check_choose_bool(cpred, &pred_env, &pred_locals, &pred_lbounds) {
+        if !self.check_choose_bool(cpred, &pred_env, &pred_locals) {
             return None;
         }
         if let ExprKind::SetMap { expr: rec_expr, bounds } = &*cset.kind {
@@ -655,7 +626,7 @@ impl Emitter<'_> {
         aux2.msg_vars
             .insert(0, MsgBoundVar { local: v, fields: fields.clone(), key_field: key_field.clone(), val_field: val_field.clone() });
         if let Some((pidx, pexpr)) = pinned {
-            if self.check_choose_expr(&pexpr, &base_env, &base_locals, &base_lbounds).is_some() {
+            if self.check_choose_expr(&pexpr, &base_env, &base_locals).is_some() {
                 if let Some(pinned_pure) = self.pure_expr(&pexpr, keys, aux) {
                     let rest: Vec<Expr> = conjuncts.iter().enumerate().filter(|(i, _)| *i != pidx).map(|(_, &e)| e.clone()).collect();
                     let filter_pure = self.pure_tests(&rest, &scope, &aux2)?;
@@ -682,14 +653,14 @@ impl Emitter<'_> {
         keys: &[(LocalId, GroupMask)],
         aux: &AuxScope,
     ) -> Option<String> {
-        let (base_locals, base_lbounds) = self.choose_scope_env(keys, aux);
+        let base_locals = self.choose_scope_locals(keys, aux);
         let base_env = self.choose_check_env(keys, aux);
         let ExprKind::Record(fs) = &*rec_expr.kind else { return None };
         if fs.iter().any(|(name, _)| self.all_keys.contains(&Atom::Str(name.clone()))) {
             return None;
         }
         let (_, val_expr) = fs.iter().find(|(k, _)| k == field)?;
-        if mentions_local(val_expr, p_id) || self.check_choose_expr(val_expr, &base_env, &base_locals, &base_lbounds).is_none() {
+        if mentions_local(val_expr, p_id) || self.check_choose_expr(val_expr, &base_env, &base_locals).is_none() {
             return None;
         }
         let (mask, dom_filter_opt) = if let Some(exact) = self.domains.exact_set(dom_set) {
@@ -711,11 +682,9 @@ impl Emitter<'_> {
         let val_pure = self.pure_expr(val_expr, keys, aux)?;
         let sub_pred = simplify_record_fields(&try_subst_local(cpred, v, rec_expr)?);
         let mut pred_locals = base_locals;
-        let mut pred_lbounds = base_lbounds;
         pred_locals.insert(p_id, self.mask_domain(mask));
-        pred_lbounds.insert(p_id, ValBound::Top);
         let pred_env = base_env.with_local(p_id, self.totality.group_key_shape(mask));
-        if !self.check_choose_bool(&sub_pred, &pred_env, &pred_locals, &pred_lbounds) {
+        if !self.check_choose_bool(&sub_pred, &pred_env, &pred_locals) {
             return None;
         }
         let mut scope = keys.to_vec();
@@ -736,9 +705,9 @@ impl Emitter<'_> {
         keys: &[(LocalId, GroupMask)],
         aux: &AuxScope,
     ) -> Option<(String, GroupMask)> {
-        let (base_locals, base_lbounds) = self.choose_scope_env(keys, aux);
+        let base_locals = self.choose_scope_locals(keys, aux);
         let base_env = self.choose_check_env(keys, aux);
-        self.check_choose_expr(cset, &base_env, &base_locals, &base_lbounds)?;
+        self.check_choose_expr(cset, &base_env, &base_locals)?;
         let (base_set, combined_pred) = match &*cset.kind {
             ExprKind::SetFilter { bound, pred: fpred } => {
                 let BoundVars::Many(ids) = &bound.vars else { return None };
@@ -768,11 +737,9 @@ impl Emitter<'_> {
         };
 
         let mut pred_locals = base_locals;
-        let mut pred_lbounds = base_lbounds;
         pred_locals.insert(v, self.mask_domain(mask));
-        pred_lbounds.insert(v, ValBound::Top);
         let pred_env = base_env.with_local(v, self.totality.group_key_shape(mask));
-        if !self.check_choose_bool(&combined_pred, &pred_env, &pred_locals, &pred_lbounds) {
+        if !self.check_choose_bool(&combined_pred, &pred_env, &pred_locals) {
             return None;
         }
 

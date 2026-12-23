@@ -16,7 +16,10 @@ pub(super) mod dag;
 mod phase_counter;
 mod sets;
 
-pub(in crate::optimize::phase::sym_totality) use phase_counter::{extract_init_lits, infer_scalar_phase_bounds, PhaseIntMap};
+pub(in crate::optimize::phase::sym_totality) use phase_counter::{
+    choose_expr_proves_flag, expr_proves_bool_map, extract_init_lits, infer_phase_correlations, set_expr_proves_flag, FlaggedMapIntMap,
+    PhaseIntMap,
+};
 
 use super::shape::*;
 use super::{Shape, TotalityChecker, MAX_I32_U32};
@@ -132,6 +135,7 @@ enum Candidate {
 /// from `Init` shapes and `Next` alone.
 pub(super) fn infer_progress_bounds(
     checker: &TotalityChecker<'_>,
+    init: &Expr,
     next: &Expr,
     init_shapes: &[Shape],
     cur_shapes: &[Shape],
@@ -150,7 +154,7 @@ pub(super) fn infer_progress_bounds(
     }
 
     let mut out = vec![None; n];
-    phase_counter::infer_phase_counter_bounds(checker, init_shapes, cur_shapes, &branches, &mut out);
+    phase_counter::infer_phase_counter_bounds(checker, init, init_shapes, cur_shapes, &branches, &mut out);
 
     let candidates = collect_candidates(checker, init_shapes, cur_shapes, &branches);
     if candidates.is_empty() {

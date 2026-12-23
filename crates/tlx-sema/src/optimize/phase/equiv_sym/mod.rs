@@ -85,6 +85,138 @@ impl AtomKey {
     }
 }
 
+/// Extract a key-free constant `AtomKey` from a `.cfg` value, rejecting moved
+/// `Model` / `Str` scalarset keys and compound sets/tuples.
+pub(in crate::optimize::phase) fn cfg_value_as_key_free_atom(v: &CfgValue, all_keys: &MovedKeys) -> Option<AtomKey> {
+    match v {
+        CfgValue::Int(n) => Some(AtomKey::Int(i128::from(*n))),
+        CfgValue::Bool(b) => Some(AtomKey::Bool(*b)),
+        CfgValue::Str(s) => (!all_keys.contains_str(s.as_str())).then(|| AtomKey::Str(Arc::from(s.as_str()))),
+        CfgValue::ModelValue(m) => (!all_keys.contains_model(m.as_str())).then(|| AtomKey::Model(Arc::from(m.as_str()))),
+        CfgValue::Set(_) | CfgValue::Tuple(_) => None,
+    }
+}
+
+/// Extract a key-free constant `AtomKey` from an HIR literal, `.cfg` literal, or `.cfg` constant.
+pub(in crate::optimize::phase) fn expr_as_key_free_atom(
+    e: &Expr,
+    consts: &BTreeMap<ConstId, &CfgValue>,
+    all_keys: &MovedKeys,
+) -> Option<AtomKey> {
+    match &*e.kind {
+        ExprKind::Num(n) => Some(AtomKey::Int(*n)),
+        ExprKind::Bool(b) => Some(AtomKey::Bool(*b)),
+        ExprKind::Str(s) => (!all_keys.contains_str(s)).then(|| AtomKey::Str(s.clone())),
+        ExprKind::CfgLiteral(v) => cfg_value_as_key_free_atom(v, all_keys),
+        ExprKind::Const(cid) => cfg_value_as_key_free_atom(consts.get(cid)?, all_keys),
+        _ => None,
+    }
+}
+
+/// Evaluate a bounded constant literal/`.cfg`-only HIR expression into a `CfgValue`.
+pub(in crate::optimize::phase) fn try_const_cfg_value(e: &Expr, consts: &BTreeMap<ConstId, &CfgValue>) -> Option<CfgValue> {
+    fn rec(e: &Expr, consts: &BTreeMap<ConstId, &CfgValue>, depth: usize) -> Option<CfgValue> {
+        if depth == 0 {
+            return None;
+        }
+        match &*e.kind {
+            ExprKind::Bool(b) => Some(CfgValue::Bool(*b)),
+            ExprKind::Num(n) => i64::try_from(*n).ok().map(CfgValue::Int),
+            ExprKind::Str(s) => Some(CfgValue::Str(s.to_string())),
+            ExprKind::Const(cid) => Some((*consts.get(cid)?).clone()),
+            ExprKind::CfgLiteral(v) => Some((**v).clone()),
+            ExprKind::Tuple(es) => es.iter().map(|x| rec(x, consts, depth - 1)).collect::<Option<_>>().map(CfgValue::Tuple),
+            ExprKind::SetEnum(es) => es.iter().map(|x| rec(x, consts, depth - 1)).collect::<Option<_>>().map(CfgValue::Set),
+            ExprKind::Builtin { op: crate::builtins::Builtin::TLCEval, args } if args.len() == 1 => rec(&args[0], consts, depth - 1),
+            _ => None,
+        }
+    }
+    rec(e, consts, 32)
+}
+
+/// Partition a `.cfg` set value into exact moved symmetry groups (`GroupMask`) and
+/// remaining fixed elements. Returns `None` if any moved group is only partially present.
+pub(in crate::optimize::phase) fn match_cfg_group_set<'b>(
+    val: &'b CfgValue,
+    groups: &[GroupInfo],
+    allow_int_groups: bool,
+) -> Option<(GroupMask, Vec<&'b CfgValue>)> {
+    let CfgValue::Set(elems) = val else { return None };
+    if allow_int_groups && !elems.is_empty() {
+        if let Some(ints) = elems
+            .iter()
+            .map(|e| match e {
+                CfgValue::Int(n) => i32::try_from(*n).ok(),
+                _ => None,
+            })
+            .collect::<Option<BTreeSet<i32>>>()
+        {
+            if let Some(gi) = groups.iter().position(|g| g.kind == SymGroupKind::Int && g.int_key_set == ints) {
+                return Some((1 << gi, Vec::new()));
+            }
+        }
+    }
+    let mut hits: Vec<BTreeSet<&str>> = vec![BTreeSet::new(); groups.len()];
+    let mut fixed = Vec::new();
+    for elem in elems {
+        let hit = match elem {
+            CfgValue::ModelValue(m) => {
+                groups.iter().position(|g| g.kind == SymGroupKind::Model && g.key_set.contains(m.as_str())).map(|gi| (gi, m.as_str()))
+            }
+            CfgValue::Str(s) => {
+                groups.iter().position(|g| g.kind == SymGroupKind::Str && g.key_set.contains(s.as_str())).map(|gi| (gi, s.as_str()))
+            }
+            _ => None,
+        };
+        if let Some((gi, name)) = hit {
+            hits[gi].insert(name);
+        } else {
+            fixed.push(elem);
+        }
+    }
+    let mut mask: GroupMask = 0;
+    for (gi, (g, seen)) in groups.iter().zip(&hits).enumerate() {
+        if g.kind != SymGroupKind::Int && !seen.is_empty() && seen.len() == g.key_set.len() {
+            mask |= 1 << gi;
+        } else if !seen.is_empty() {
+            return None;
+        }
+    }
+    Some((mask, fixed))
+}
+
+/// Match an HIR set expression representing a non-empty exact union of `Model`/`Str`
+/// symmetry groups (no fixed residual elements), optionally allowing `\cup`.
+pub(in crate::optimize::phase) fn exact_sym_mask_of_set_expr(
+    e: &Expr,
+    groups: &[GroupInfo],
+    consts: &BTreeMap<ConstId, &CfgValue>,
+    allow_cup: bool,
+) -> Option<GroupMask> {
+    if allow_cup {
+        if let ExprKind::Builtin { op: crate::builtins::Builtin::Cup, args } = &*e.kind {
+            if args.len() == 2 {
+                let m1 = exact_sym_mask_of_set_expr(&args[0], groups, consts, true)?;
+                let m2 = exact_sym_mask_of_set_expr(&args[1], groups, consts, true)?;
+                return Some(m1 | m2);
+            }
+        }
+    }
+    let val = try_const_cfg_value(e, consts)?;
+    let (mask, fixed) = match_cfg_group_set(&val, groups, false)?;
+    (mask != 0 && fixed.is_empty()).then_some(mask)
+}
+
+/// Match an HIR set expression representing the exact key set of a single `Model`/`Str` group.
+pub(in crate::optimize::phase) fn expr_as_single_group(
+    e: &Expr,
+    groups: &[GroupInfo],
+    consts: &BTreeMap<ConstId, &CfgValue>,
+) -> Option<usize> {
+    let mask = exact_sym_mask_of_set_expr(e, groups, consts, false)?;
+    (mask.count_ones() == 1).then_some(mask.trailing_zeros() as usize)
+}
+
 /// Fold lowered `EquivRule.Form` conjuncts into one formula, defaulting to
 /// `(Form.truth true)` when empty.
 pub(in crate::optimize::phase) fn fold_form_conj(forms: impl IntoIterator<Item = String>) -> String {
@@ -98,12 +230,9 @@ pub(in crate::optimize::phase) fn fold_form_conj(forms: impl IntoIterator<Item =
 /// Lower a slice of normalized state (`action = false`) or action (`action = true`)
 /// predicates into one conjoined `EquivRule.Form`, defaulting to `(Form.truth true)`.
 pub(in crate::optimize::phase) fn lower_form_conj(ctx: &mut lower::LowerCtx<'_>, es: &[Expr], action: bool) -> Option<String> {
-    let mut acc = String::from("(Form.truth true)");
-    for e in es {
-        let f = if action { ctx.lower_action_pred(e)? } else { ctx.lower_form(e, false)? };
-        acc = if acc == "(Form.truth true)" { f } else { format!("(Form.conj {acc} {f})") };
-    }
-    Some(acc)
+    let forms: Vec<String> =
+        es.iter().map(|e| if action { ctx.lower_action_pred(e) } else { ctx.lower_form(e, false) }).collect::<Option<_>>()?;
+    Some(fold_form_conj(forms))
 }
 
 /// Lower `Init`, `Next`, and all five `CheckSpec` safety/admission predicate lists

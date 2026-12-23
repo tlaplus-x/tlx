@@ -525,7 +525,7 @@ impl Emitter<'_> {
         if let Some(leaf) = self.pure_leaf(e, keys, aux, "PureExpr") {
             return Some(leaf);
         }
-        let (scope_locals, _) = self.choose_scope_env(keys, aux);
+        let scope_locals = self.choose_scope_locals(keys, aux);
         if let ExprKind::Record(fs) = &*e.kind {
             for (idx, (fname, fval)) in fs.iter().enumerate() {
                 if !matches!(&*fval.kind, ExprKind::Bool(_))

@@ -13,7 +13,7 @@ use super::schema::{
     MsgStepRaw, VarRole,
 };
 use crate::optimize::phase::equiv_sym::lower::{LowerCtx, LowerScope};
-use crate::optimize::phase::equiv_sym::{AtomKey, GroupInfo, MovedKeys};
+use crate::optimize::phase::equiv_sym::{expr_as_key_free_atom, fold_form_conj, lower_form_conj, AtomKey, GroupInfo, MovedKeys};
 use crate::optimize::phase::hir_util::{collect_unchanged_excluding, is_ordinary_unchanged_of, mentions_prime_or_unchanged};
 use crate::optimize::phase::{flatten_conjuncts, mentions_local, variable, Branch};
 use crate::{builtins::Builtin as B, hir::*, visit, Program};
@@ -237,7 +237,7 @@ pub(super) fn lower_model(
 ) -> Option<LoweredModel> {
     let mut lowered_inits = Vec::with_capacity(init_branches.len());
     for ib in init_branches {
-        lowered_inits.push(lower_init_branch(schema, groups, all_keys, consts, ib, ctx)?);
+        lowered_inits.push(lower_init_branch(schema, groups, consts, ib, ctx)?);
     }
 
     let mut lowered_steps = Vec::with_capacity(step_branches.len());
@@ -253,8 +253,8 @@ pub(super) fn lower_model(
     let constraint_test = lower_obs_spec(schema, groups, all_keys, consts, spec.constraints, ctx, next_local)?;
     total_choose_sites += observation.choices.len() + init_observation.choices.len() + constraint_test.choices.len();
 
-    let action_constraint_form = lower_action_conj(ctx, spec.action_constraints)?;
-    let action_obs_form = lower_action_conj(ctx, spec.action_props)?;
+    let action_constraint_form = lower_form_conj(ctx, spec.action_constraints, true)?;
+    let action_obs_form = lower_form_conj(ctx, spec.action_props, true)?;
 
     Some(LoweredModel {
         init_branches: lowered_inits,
@@ -269,33 +269,22 @@ pub(super) fn lower_model(
     })
 }
 
-fn lower_action_conj(ctx: &mut LowerCtx<'_>, es: &[Expr]) -> Option<String> {
-    let mut acc = String::from("(Form.truth true)");
-    for e in es {
-        let f = ctx.lower_action_pred(e)?;
-        acc = if acc == "(Form.truth true)" { f } else { format!("(Form.conj {acc} {f})") };
-    }
-    Some(acc)
-}
-
 fn lower_init_branch(
     schema: &ModelSchema,
     groups: &[GroupInfo],
-    all_keys: &MovedKeys,
     consts: &BTreeMap<ConstId, &CfgValue>,
     branch: &Branch,
     ctx: &mut LowerCtx<'_>,
 ) -> Option<InitBranchLowered> {
     ctx.with_scope(|scope| {
         let bounds = scope.lower_witness_bounds(&branch.bounds, false, None)?;
-        lower_init_branch_body(schema, groups, all_keys, consts, branch, scope, bounds)
+        lower_init_branch_body(schema, groups, consts, branch, scope, bounds)
     })
 }
 
 fn lower_init_branch_body(
     schema: &ModelSchema,
     groups: &[GroupInfo],
-    all_keys: &MovedKeys,
     consts: &BTreeMap<ConstId, &CfgValue>,
     branch: &Branch,
     ctx: &mut LowerCtx<'_>,
@@ -303,7 +292,7 @@ fn lower_init_branch_body(
 ) -> Option<InitBranchLowered> {
     let mut map_inits = Vec::with_capacity(schema.maps.len());
     for ms in &schema.maps {
-        let raw = extract_map_init(branch, ms.var, &ms.key_groups, groups, all_keys, consts)?;
+        let raw = extract_map_init(branch, ms.var, &ms.key_groups, groups, consts)?;
         map_inits.push(lower_map_init(ms, raw, ctx)?);
     }
     for mset in &schema.msg_sets {
@@ -321,7 +310,7 @@ fn lower_init_branch_body(
         }
         guard_forms.push(ctx.lower_form(term, false)?);
     }
-    let guard = fold_conj(guard_forms);
+    let guard = fold_form_conj(guard_forms);
     Some(InitBranchLowered { bounds, guard, map_inits })
 }
 
@@ -467,7 +456,7 @@ fn lower_step_branch_inner(
     for ct in &hoisted_core {
         core_forms.push(scope.lower_form(ct, true)?);
     }
-    let core_form = fold_conj(core_forms);
+    let core_form = fold_form_conj(core_forms);
 
     let mut map_steps = Vec::with_capacity(hoisted_maps.len());
     for (mid, ms) in hoisted_maps.into_iter().enumerate() {
@@ -949,7 +938,7 @@ fn lower_obs_spec(
                 _ => return None,
             }
         }
-        Some(ObsSpecLowered { choices, form: fold_conj(forms) })
+        Some(ObsSpecLowered { choices, form: fold_form_conj(forms) })
     })
 }
 
@@ -980,30 +969,7 @@ pub(super) fn extract_key_free_atom_id(
     consts: &BTreeMap<ConstId, &CfgValue>,
     ctx: &mut LowerCtx<'_>,
 ) -> Option<usize> {
-    match &*e.kind {
-        ExprKind::Num(n) => Some(ctx.atom_id_of(AtomKey::Int(*n))),
-        ExprKind::Bool(b) => Some(ctx.atom_id_of(AtomKey::Bool(*b))),
-        ExprKind::Str(s) => ctx.str_atom_id_checked(s),
-        ExprKind::CfgLiteral(v) => cfg_atom_id(v, all_keys, ctx),
-        ExprKind::Const(cid) => cfg_atom_id(consts.get(cid)?, all_keys, ctx),
-        _ => None,
-    }
-}
-
-fn cfg_atom_id(v: &CfgValue, all_keys: &MovedKeys, ctx: &mut LowerCtx<'_>) -> Option<usize> {
-    match v {
-        CfgValue::Int(n) => Some(ctx.atom_id_of(AtomKey::Int((*n).into()))),
-        CfgValue::Bool(b) => Some(ctx.atom_id_of(AtomKey::Bool(*b))),
-        CfgValue::Str(s) => {
-            let a: Arc<str> = Arc::from(s.as_str());
-            ctx.str_atom_id_checked(&a)
-        }
-        CfgValue::ModelValue(m) => {
-            let a: Arc<str> = Arc::from(m.as_str());
-            (!all_keys.contains_model(&a)).then(|| ctx.atom_id_of(AtomKey::Model(a)))
-        }
-        _ => None,
-    }
+    expr_as_key_free_atom(e, consts, all_keys).map(|k| ctx.atom_id_of(k))
 }
 
 pub(super) fn match_local_field_eq<'a>(e: &'a Expr, target: LocalId) -> Option<(Arc<str>, &'a Expr)> {
@@ -1051,12 +1017,4 @@ pub(super) fn alloc_local(next_local: &mut u32) -> LocalId {
     let id = LocalId(*next_local);
     *next_local += 1;
     id
-}
-
-pub(super) fn fold_conj(forms: Vec<String>) -> String {
-    let mut it = forms.into_iter();
-    let Some(first) = it.next() else {
-        return "(Form.truth true)".to_string();
-    };
-    it.fold(first, |acc, f| format!("(Form.conj {acc} {f})"))
 }

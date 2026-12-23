@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use super::super::super::sym_norm::{classify_ac_op, is_chooses_first_lambda, AcOpKind, RecOpKind};
+use super::super::narrow::expr_mentions_free_at;
 use super::super::shape::*;
 use super::super::{CheckEnv, ConstInfo, Shape, TotalityChecker, MAX_I32_U32};
 use crate::{builtins::Builtin as B, hir::*, visit};
@@ -206,7 +207,7 @@ impl<'a> TotalityChecker<'a> {
                 }
                 Shape::Set { elem: Box::new(Shape::record(map)), finite, max_card: card }
             }
-            ExprKind::Choose { vars: cvars, set, .. } => self.infer_choose(cvars, set.as_ref(), in_prime, vars, env, steps),
+            ExprKind::Choose { vars: cvars, set, body } => self.infer_choose(cvars, set.as_ref(), body, in_prime, vars, env, steps),
             ExprKind::Apply { op: OpRef::Def(id), args } => self.infer_rec_apply(*id, args, in_prime, vars, env, steps),
             ExprKind::Builtin { op, args } => self.infer_builtin(*op, args, in_prime, vars, env, steps),
             _ => Shape::Top,
@@ -359,7 +360,7 @@ impl<'a> TotalityChecker<'a> {
                 base = narrow_shape(&base, &tsh);
             }
         }
-        base
+        self.refine_flagged_fn_app(func, args, in_prime, env, base)
     }
 
     fn infer_except(
@@ -383,7 +384,7 @@ impl<'a> TotalityChecker<'a> {
                     continue;
                 }
             }
-            let old_at = except_old_at_shape(base, &cur, path, in_prime, env, ui == 0);
+            let old_at = self.except_old_at_shape_with_flags(base, &cur, path, in_prime, env, ui == 0);
             let mut rhs_env = env.clone();
             rhs_env.enter_except_rhs(old_at);
             let val = self.infer_expr(rhs, in_prime, vars, &rhs_env, steps);
@@ -392,10 +393,12 @@ impl<'a> TotalityChecker<'a> {
         cur
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn infer_choose(
         &self,
         cvars: &BoundVars,
         set: Option<&Expr>,
+        body: &Expr,
         in_prime: bool,
         vars: &[Shape],
         env: &CheckEnv,
@@ -404,6 +407,26 @@ impl<'a> TotalityChecker<'a> {
         if let Some(fv) = self.allow_choose_folds {
             if let BoundVars::Many(ids) = cvars {
                 if ids.len() == 1 && fv.contains_key(&ids[0]) {
+                    if let Some(s) = set {
+                        let (elem, finite, max_card) = self.infer_set_info(s, in_prime, vars, env, steps);
+                        if finite {
+                            if let Some(n) = max_card {
+                                let mut local_env = env.clone();
+                                local_env.bind_local(ids[0], elem, None);
+                                if !expr_mentions_free_at(s) {
+                                    local_env.proven_members.push((Expr::new(ExprKind::Local(ids[0]), s.span), s.clone(), in_prime));
+                                }
+                                if let Shape::Int(Some((lo, hi))) = self.infer_expr(body, in_prime, vars, &local_env, steps) {
+                                    if let (Ok(min_neg), Ok(max_pos)) = (
+                                        i32::try_from(i128::from(n) * i128::from(lo.min(0))),
+                                        i32::try_from(i128::from(n) * i128::from(hi.max(0))),
+                                    ) {
+                                        return Shape::Int(Some((min_neg, max_pos)));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     return Shape::Int(None);
                 }
             }

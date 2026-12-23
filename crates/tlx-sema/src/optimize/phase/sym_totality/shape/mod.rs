@@ -5,9 +5,7 @@ mod queries;
 
 use std::sync::Arc;
 
-use super::{
-    CheckEnv, IntBoundHint, MvType, PlaceKey, Shape, MAX_SHAPE_DEPTH, MAX_SHAPE_NODES, MAX_STR_SET, MAX_UNION_MEMBERS, MAX_UNMOVED_SET,
-};
+use super::{CheckEnv, MvType, PlaceKey, Shape, MAX_SHAPE_DEPTH, MAX_SHAPE_NODES, MAX_STR_SET, MAX_UNION_MEMBERS, MAX_UNMOVED_SET};
 use crate::{builtins::Builtin as B, hir::*};
 
 pub(super) use super::super::hir_util::mentions_local;
@@ -176,26 +174,6 @@ pub(super) fn except_old_at_shape(base: &Expr, cur: &Shape, path: &[ExceptKey], 
         }
     }
     lookup_except_path(cur, path)
-}
-
-pub(super) fn tighten_shape_with_hint(shape: &Shape, hint: &IntBoundHint) -> Shape {
-    match (shape, hint) {
-        (Shape::Int(cur), IntBoundHint::Int(hlo, hhi)) => match cur {
-            Some((lo, hi)) => Shape::Int(Some(((*lo).max(*hlo), (*hi).min(*hhi)))),
-            None => Shape::Int(Some((*hlo, *hhi))),
-        },
-        (Shape::Func { dom, exact_dom, range, max_dom }, IntBoundHint::Map(rh)) => {
-            Shape::Func { dom: dom.clone(), exact_dom: *exact_dom, range: Box::new(tighten_shape_with_hint(range, rh)), max_dom: *max_dom }
-        }
-        (Shape::Set { elem, finite, max_card }, IntBoundHint::Set(eh)) => {
-            Shape::Set { elem: Box::new(tighten_shape_with_hint(elem, eh)), finite: *finite, max_card: *max_card }
-        }
-        (Shape::Record(fs), IntBoundHint::Record(hfs)) => Shape::record(
-            fs.iter().map(|(k, v)| (k.clone(), hfs.get(k).map_or_else(|| v.clone(), |h| tighten_shape_with_hint(v, h)))).collect(),
-        ),
-        (Shape::Union(us), _) => Shape::union(us.iter().map(|u| tighten_shape_with_hint(u, hint)).collect()),
-        _ => shape.clone(),
-    }
 }
 
 pub(super) fn target_var(e: &Expr, primed: bool) -> Option<VarId> {

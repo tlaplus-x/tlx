@@ -54,7 +54,19 @@ impl<'a> TotalityChecker<'a> {
                 self.phase_var_shapes.clear();
             }
         }
-        self.phase_int_bounds = super::progress::infer_scalar_phase_bounds(self, init, next, &cur);
+        let (phase_ints, flagged) = super::progress::infer_phase_correlations(self, init, next, &cur);
+        self.phase_int_bounds = phase_ints;
+        if !flagged.is_empty() {
+            let old_tops = cur.iter().filter(|s| shape_contains_top(s)).count();
+            self.flagged_map_bounds = flagged;
+            let tightened = self.infer_var_shapes(init, next);
+            let new_tops = tightened.iter().filter(|s| shape_contains_top(s)).count();
+            if new_tops <= old_tops {
+                cur = tightened;
+            } else {
+                self.flagged_map_bounds.clear();
+            }
+        }
         self.var_shapes = cur;
     }
 
@@ -84,7 +96,7 @@ impl<'a> TotalityChecker<'a> {
                 }
                 break;
             }
-            let discovered = infer_progress_bounds(self, next, &init_shapes, &cur);
+            let discovered = infer_progress_bounds(self, init, next, &init_shapes, &cur);
             let merged = merge_progress_bounds(&prog_bounds, &discovered);
             if merged == prog_bounds {
                 break;
