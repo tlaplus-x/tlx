@@ -205,7 +205,7 @@ impl<'a, M: Model> Concrete<'a, M> {
             let generated = su.all.len() as u64;
             let mut admitted = Vec::new();
             let mut rejected_states = Vec::new();
-            let want_rej = self.bits.has_action_atoms();
+            let want_rej = self.bits.has_rejected_action_atoms();
             for (t, a, fp, ok) in su.all {
                 if ok {
                     admitted.push((t, a, fp));
@@ -236,7 +236,7 @@ impl<'a, M: Model> Concrete<'a, M> {
         if gc.needs_gc() {
             collect_roots(hook, false, None, &[], &[]);
         }
-        let want_rej = self.bits.has_action_atoms();
+        let want_rej = self.bits.has_rejected_action_atoms();
         let mut generated = 0u64;
         let mut admitted: Vec<(M::State, u32, u64)> = Vec::new();
         let mut rejected_staged: Vec<Box<dyn Any + Send + Sync>> = Vec::new();
@@ -316,7 +316,7 @@ impl<'a, M: Model> Concrete<'a, M> {
             roots.extend(rejected_states.iter());
             self.collect_with(hook, force_drop, &roots)
         };
-        let mut memo = tlx_live::AtomMemo::default();
+        let mut memo = crate::SourceMemo::default();
         let stutter = self.retry_with(|| self.bits.action_in(&mut memo, s, s, None), &mut collect_initial, hook)?;
         let s_tab = self.retry_with(|| self.bits.tableau_bits(s), &mut collect_initial, hook)?;
 
@@ -346,7 +346,8 @@ impl<'a, M: Model> Concrete<'a, M> {
         }
 
         for tok in rejected_staged {
-            cut.push(self.bits.action_staged_in(&mut memo, s, tok.as_ref())?);
+            let b = self.bits.action_staged_in(&mut memo, s, tok.as_ref(), None)?;
+            cut.push(b);
         }
         let mut rem_rej = rejected_states.into_iter();
         while let Some(t) = rem_rej.next() {
@@ -361,7 +362,8 @@ impl<'a, M: Model> Concrete<'a, M> {
                 r.extend(rem_rej.as_slice().iter());
                 self.collect_with(hook, force_drop, &r)
             };
-            cut.push(self.retry_with(|| self.bits.action_in(&mut memo, s, &t, None), collect_rej, hook)?);
+            let b = self.retry_with(|| self.bits.rejected_action_in(&mut memo, s, &t, None), collect_rej, hook)?;
+            cut.push(b);
         }
 
         let outs: Vec<&[u64]> = steps.iter().map(|c| c.step.as_slice()).chain(cut.iter().map(|b| b.as_slice())).collect();

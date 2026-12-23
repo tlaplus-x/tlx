@@ -312,7 +312,7 @@ impl tlx_runtime::AtomBits<State> for InterpModel {
     fn state(&self, s: &State, out: &[&[u64]]) -> Result<Vec<u64>, tlx_runtime::ModelError> {
         self.live.state_bits(&self.ip, &s.vals, s.level, out).map_err(|e| self.error(e))
     }
-    fn state_in(&self, memo: &mut tlx_live::AtomMemo, s: &State, out: &[&[u64]]) -> Result<Vec<u64>, tlx_runtime::ModelError> {
+    fn state_in(&self, memo: &mut tlx_runtime::SourceMemo, s: &State, out: &[&[u64]]) -> Result<Vec<u64>, tlx_runtime::ModelError> {
         self.live.state_bits_in(&self.ip, memo, &s.vals, s.level, out).map_err(|e| self.error(e))
     }
     fn action(&self, s: &State, t: &State) -> Result<Vec<u64>, tlx_runtime::ModelError> {
@@ -320,18 +320,30 @@ impl tlx_runtime::AtomBits<State> for InterpModel {
     }
     fn action_in(
         &self,
-        memo: &mut tlx_live::AtomMemo,
+        memo: &mut tlx_runtime::SourceMemo,
         s: &State,
         t: &State,
         mask: Option<&[u64]>,
     ) -> Result<Vec<u64>, tlx_runtime::ModelError> {
-        self.live.action_bits_in(&self.ip, memo, &s.vals, &t.vals, s.level, mask).map_err(|e| self.error(e))
+        self.live.action_bits_in(&self.ip, &mut memo.state, &s.vals, &t.vals, s.level, mask).map_err(|e| self.error(e))
+    }
+    fn rejected_action_in(
+        &self,
+        memo: &mut tlx_runtime::SourceMemo,
+        s: &State,
+        t: &State,
+        mask: Option<&[u64]>,
+    ) -> Result<Vec<u64>, tlx_runtime::ModelError> {
+        self.live.rejected_action_bits(&self.ip, memo, &s.vals, &t.vals, s.level, mask).map_err(|e| self.error(e))
     }
     fn action_masks(&self) -> Option<&tlx_runtime::ActionMasks> {
         self.live.action_masks.as_ref()
     }
     fn action_only(&self, s: &State, t: &State, mask: &[u64]) -> Result<Vec<u64>, tlx_runtime::ModelError> {
         self.live.action_bits_only(&self.ip, &s.vals, &t.vals, s.level, Some(mask)).map_err(|e| self.error(e))
+    }
+    fn init_tableau(&self, t: &State) -> Result<(), tlx_runtime::ModelError> {
+        self.live.eval_initial_tableau(&self.ip, &t.vals, t.level).map_err(|e| self.error(e))
     }
     fn tableau(&self, t: &State) -> Result<(), tlx_runtime::ModelError> {
         self.live.eval_tableau(&self.ip, &t.vals, t.level).map_err(|e| self.error(e))
@@ -341,6 +353,9 @@ impl tlx_runtime::AtomBits<State> for InterpModel {
     }
     fn has_action_atoms(&self) -> bool {
         !self.live.action_atoms.is_empty()
+    }
+    fn has_rejected_action_atoms(&self) -> bool {
+        self.live.has_enabled_via()
     }
     fn has_effects(&self) -> bool {
         self.live_atoms_have_effects()

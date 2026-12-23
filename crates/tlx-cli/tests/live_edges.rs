@@ -105,6 +105,10 @@ fn atom_errors_come_from_the_search() {
             let text = out.text();
             assert_eq!(out.code, 255, "{name} {args:?}: {text}");
             assert!(text.contains("liveness: search again"), "{name} {args:?}: {text}");
+            assert!(
+                !text.contains("Checking temporal properties for the "),
+                "{name} {args:?} printed spurious post-search temporal banner: {text}"
+            );
         }
     }
 }
@@ -439,7 +443,7 @@ Prop == <>(x = 2)
              Next == IF x = 0 THEN ({disjuncts}) ELSE UNCHANGED x\n\
              Inv == x # 2 \\/ TLCGet(1) = 1\n\
              Spec == Init /\\ [][Next]_x\n\
-             Prop == <>(TLCSet(1, 1) /\\ x = 1)\n\
+             Prop == <>(x = 1 /\\ TLCSet(1, 1))\n\
              ====\n"
         );
         run_precedence_matrix(&format!("multi-tab-{tag}"), "MultiSuccTab", &tab_multi_tla, cfg, &["-deadlock"], |label, code, text| {
@@ -536,5 +540,609 @@ fn constrained_fanout_releases_rejected_store_handles_with_liveness() {
         let text = out.text();
         assert_eq!(out.code, 0, "{tag}: {text}");
         assert!(text.contains("1751 states generated, 252 distinct states found, 0 states left on queue."), "{tag}: {text}");
+    }
+}
+
+/// Unbounded variants of LE1 (state tableau), LE2 (action PEM), and LE3
+/// (fairness ENABLED) have no state-space cap and must halt immediately when
+/// the liveness atom fails, matching TLC's exact 1-worker counts and exit 255
+/// without emitting the post-search `TLC_CHECKING_TEMPORAL_PROPS` banner.
+#[test]
+fn unbounded_live_atom_errors_halt_early_across_modes() {
+    let cases: &[(&str, &str, &str, &str)] = &[
+        (
+            "unbounded-le1-tableau",
+            "---- MODULE UnboundedLE1 ----\n\
+             EXTENDS Naturals\n\
+             VARIABLES n\n\
+             Init == n = 0\n\
+             Next == n' = n + 1\n\
+             Spec == Init /\\ [][Next]_n /\\ WF_n(Next)\n\
+             Prop == <>(10 \\div (n - 2) = 99)\n\
+             ====\n",
+            "3 states generated, 3 distinct states found, 1 states left on queue.",
+            "The depth of the complete state graph search is 3.",
+        ),
+        (
+            "unbounded-le2-action",
+            "---- MODULE UnboundedLE2 ----\n\
+             EXTENDS Naturals\n\
+             VARIABLES n\n\
+             Init == n = 0\n\
+             Next == n' = n + 1\n\
+             Spec == Init /\\ [][Next]_n /\\ WF_n(Next)\n\
+             Prop == []<><<n' = 10 \\div (n - 2)>>_n\n\
+             ====\n",
+            "4 states generated, 4 distinct states found, 1 states left on queue.",
+            "The depth of the complete state graph search is 4.",
+        ),
+        (
+            "unbounded-le3-fairness",
+            "---- MODULE UnboundedLE3 ----\n\
+             EXTENDS Naturals\n\
+             VARIABLES x\n\
+             Init == x = 0\n\
+             Next == x' = x + 1\n\
+             Bad == x' = 10 \\div (x - 2)\n\
+             Spec == Init /\\ [][Next]_x /\\ WF_x(Bad)\n\
+             Prop == <>(x = 4)\n\
+             ====\n",
+            "4 states generated, 4 distinct states found, 1 states left on queue.",
+            "The depth of the complete state graph search is 4.",
+        ),
+    ];
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let modes: &[(&str, bool, &[&str])] = &[
+        ("interp-tlc-1w", false, &["-interp", "-workers", "1"]),
+        ("interp-tlc-4w", false, &["-interp", "-workers", "4"]),
+        ("compile-tlc-1w", false, &["-compile", "-workers", "1"]),
+        ("compile-tlc-4w", false, &["-compile", "-workers", "4"]),
+        ("default-1w", true, &["-workers", "1"]),
+        ("default-4w", true, &["-workers", "4"]),
+    ];
+    for &(tag, tla, want_counts, want_depth) in cases {
+        let module = tla.lines().next().unwrap().split_whitespace().nth(2).unwrap();
+        let file = format!("{module}.tla");
+        let dir = tlx_testkit::TempDir::with_spec(tag, tla, cfg);
+        for &(label, use_default, mode_args) in modes {
+            let mut cmd = if use_default { tlx_testkit::tlx_default!() } else { tlx_testkit::tlx!() };
+            let out = cmd
+                .dir(&dir)
+                .args(["check", &file])
+                .args(mode_args)
+                .env("TLX_PARANOID", "1")
+                .timeout(std::time::Duration::from_secs(30))
+                .run();
+            let text = out.text();
+            assert_eq!(out.code, 255, "{tag} {label}: {text}");
+            assert!(text.contains("The second argument of \\div is 0."), "{tag} {label}: {text}");
+            assert!(text.contains(want_counts), "{tag} {label}: expected {want_counts:?} in:\n{text}");
+            assert!(text.contains(want_depth), "{tag} {label}: expected {want_depth:?} in:\n{text}");
+            assert!(
+                !text.contains("Checking temporal properties for the "),
+                "{tag} {label} printed spurious post-search temporal banner:\n{text}"
+            );
+        }
+    }
+}
+
+/// A tableau error on the first initial state of a large `Init` must stop
+/// immediately (matching TLC's `DoInitFunctor.addElement` -> `addInitState`),
+/// without enumerating the remaining 99,999 initial states or reporting an
+/// invariant violation on `x = 2`.
+#[test]
+fn large_init_tableau_error_halts_before_remaining_inits_and_invariants() {
+    let tla = r#"---- MODULE LargeInitLiveErr ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \in 1..100000
+Next == UNCHANGED x
+Inv == x = 1
+Spec == Init /\ [][Next]_x
+Prop == <>(10 \div (x - 1) = 0)
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
+    let dir = tlx_testkit::TempDir::with_spec("large-init-live-err", tla, cfg);
+    let modes: &[(&str, bool, &[&str], &[(&str, &str)])] = &[
+        ("interp-tlc-1w", false, &["-interp", "-workers", "1"], &[]),
+        ("interp-tlc-4w", false, &["-interp", "-workers", "4"], &[]),
+        ("compile-tlc-1w", false, &["-compile", "-workers", "1"], &[]),
+        ("compile-tlc-4w", false, &["-compile", "-workers", "4"], &[]),
+        ("default-1w", true, &["-workers", "1"], &[]),
+        ("default-4w", true, &["-workers", "4"], &[]),
+        ("compile-store-gc-1w", false, &["-compile", "-workers", "1"], &[("TLX_VALUE_STORE", "1")]),
+    ];
+    for &(label, use_default, mode_args, extra_env) in modes {
+        let mut cmd = if use_default { tlx_testkit::tlx_default!() } else { tlx_testkit::tlx!() };
+        cmd.dir(&dir)
+            .args(["check", "LargeInitLiveErr.tla", "-deadlock"])
+            .args(mode_args)
+            .env("TLX_PARANOID", "1")
+            .timeout(std::time::Duration::from_secs(30));
+        for &(k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd.run();
+        let text = out.text();
+        assert_eq!(out.code, 255, "{label}: {text}");
+        assert!(text.contains("The second argument of \\div is 0."), "{label}: {text}");
+        assert!(text.contains("1 states generated, 1 distinct states found"), "{label}: {text}");
+        assert!(!text.contains("Invariant Inv is violated."), "{label} checked later initial states:\n{text}");
+        assert!(!text.contains("Finished computing initial states:"), "{label} printed init_done after init live error:\n{text}");
+        assert!(!text.contains("Checking temporal properties for the "), "{label} printed spurious post-search temporal banner:\n{text}");
+    }
+}
+
+/// Halting primary BFS on a liveness atom error prevents executing unreachable
+/// deeper-level `PrintT` side effects, while still preserving safety-before-
+/// liveness precedence on the same state and across parallel workers on the
+/// same BFS level.
+#[test]
+fn live_error_suppresses_deeper_prints_and_preserves_safety_precedence() {
+    // 1. Deeper-level `PrintT` is never executed after a depth-1 liveness error
+    //    (both `-workers 1` and `-workers 4`).
+    let print_tla = r#"---- MODULE NoDeeperPrint ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == IF x >= 2 THEN PrintT("UNREACHABLE_DEPTH_3") /\ x' = x + 1 ELSE x' = x + 1
+Spec == Init /\ [][Next]_x
+Prop == <>(10 \div (x - 1) = 0)
+====
+"#;
+    let print_cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let dir = tlx_testkit::TempDir::with_spec("no-deeper-print", print_tla, print_cfg);
+    for (label, use_default, mode_args) in [
+        ("interp-1w", false, &["-interp", "-workers", "1"][..]),
+        ("interp-4w", false, &["-interp", "-workers", "4"][..]),
+        ("compile-1w", false, &["-compile", "-workers", "1"][..]),
+        ("compile-4w", false, &["-compile", "-workers", "4"][..]),
+        ("default-1w", true, &["-workers", "1"][..]),
+        ("default-4w", true, &["-workers", "4"][..]),
+    ] {
+        let mut cmd = if use_default { tlx_testkit::tlx_default!() } else { tlx_testkit::tlx!() };
+        let out = cmd
+            .dir(&dir)
+            .args(["check", "NoDeeperPrint.tla"])
+            .args(mode_args)
+            .env("TLX_PARANOID", "1")
+            .timeout(std::time::Duration::from_secs(30))
+            .run();
+        let text = out.text();
+        assert_eq!(out.code, 255, "{label}: {text}");
+        assert!(text.contains("The second argument of \\div is 0."), "{label}: {text}");
+        assert!(!text.contains("UNREACHABLE_DEPTH_3"), "{label} executed unreachable deeper-level PrintT:\n{text}");
+        assert!(text.contains("2 states generated, 2 distinct states found, 1 states left on queue."), "{label}: {text}");
+    }
+
+    // 2. Same-state safety violation (`x = 2`) still precedes a failing liveness
+    //    atom on another successor (`x = 1`) in both disjunct orders.
+    for (tag, disjuncts) in [("live-then-inv", "x' = 1 \\/ x' = 2"), ("inv-then-live", "x' = 2 \\/ x' = 1")] {
+        let tla = format!(
+            "---- MODULE SameStateLiveVsInv ----\n\
+             EXTENDS Naturals\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == IF x = 0 THEN ({disjuncts}) ELSE UNCHANGED x\n\
+             Inv == x # 2\n\
+             Spec == Init /\\ [][Next]_x\n\
+             Prop == <>(10 \\div (x - 1) = 0)\n\
+             ====\n"
+        );
+        let cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
+        run_precedence_matrix(
+            &format!("same-state-live-inv-{tag}"),
+            "SameStateLiveVsInv",
+            &tla,
+            cfg,
+            &["-deadlock"],
+            |label, code, text| {
+                assert_eq!(code, 12, "{tag} {label}: {text}");
+                assert!(text.contains("Invariant Inv is violated."), "{tag} {label}: {text}");
+                assert!(!text.contains("\\div is 0"), "{tag} {label}: {text}");
+            },
+        );
+    }
+
+    // 3. Multi-worker same-level safety precedence: at depth 2, state `x = 1`
+    //    (earlier in 1-worker BFS order) generates an invariant violation `x = 10`,
+    //    while sibling state `x = 2` hits a liveness action error. Multi-worker
+    //    BFS must finish the level so `x = 1`'s safety violation is not lost.
+    let sibling_tla = r#"---- MODULE SameLevelSafety ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == CASE x = 0 -> (x' = 1 \/ x' = 2)
+          [] x = 1 -> x' = 10
+          [] x = 2 -> x' = 20
+          [] OTHER -> UNCHANGED x
+Inv == x # 10
+Spec == Init /\ [][Next]_x
+Prop == []<><<x' = 10 \div (x - 2)>>_x
+====
+"#;
+    let sibling_cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
+    let dir = tlx_testkit::TempDir::with_spec("same-level-safety", sibling_tla, sibling_cfg);
+    for (label, use_default, mode_args) in [
+        ("interp-1w", false, &["-interp", "-workers", "1"][..]),
+        ("interp-4w", false, &["-interp", "-workers", "4"][..]),
+        ("compile-1w", false, &["-compile", "-workers", "1"][..]),
+        ("compile-4w", false, &["-compile", "-workers", "4"][..]),
+        ("default-4w", true, &["-workers", "4"][..]),
+    ] {
+        let mut cmd = if use_default { tlx_testkit::tlx_default!() } else { tlx_testkit::tlx!() };
+        let out = cmd
+            .dir(&dir)
+            .args(["check", "SameLevelSafety.tla", "-deadlock"])
+            .args(mode_args)
+            .env("TLX_PARANOID", "1")
+            .timeout(std::time::Duration::from_secs(30))
+            .run();
+        let text = out.text();
+        assert_eq!(out.code, 12, "{label}: {text}");
+        assert!(text.contains("Invariant Inv is violated."), "{label}: {text}");
+        assert!(!text.contains("\\div is 0"), "{label}: {text}");
+    }
+}
+
+/// Initial-state liveness probing must evaluate only initial tableau nodes
+/// (`tableau_initial_checks`), matching `LiveCheck.addInitState`, so a
+/// non-initial tableau node cannot mask a failing initial-state invariant.
+#[test]
+fn init_probe_uses_initial_tableau_nodes_only() {
+    let tla = r#"---- MODULE InitTableauNodesOnly ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 1
+Next == x' = 1
+Inv == x = 0
+IdView == x
+Prop == [](x = 0 => [](x = 1 => Head(<<>>) = x))
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n";
+    run_precedence_matrix("init-tab-noninit", "InitTableauNodesOnly", tla, cfg, &[], |label, code, text| {
+        assert_eq!(code, 12, "{label}: {text}");
+        assert!(text.contains("Invariant Inv is violated by the initial state:"), "{label}: {text}");
+        assert!(!text.contains("Head"), "{label} evaluated non-initial tableau node:\n{text}");
+    });
+    // Identity VIEW control must agree on `Inv` violated (exit 12).
+    let view_cfg = format!("{cfg}VIEW IdView\n");
+    let dir = tlx_testkit::TempDir::with_spec("init-tab-noninit-view", tla, &view_cfg);
+    for tier in ["-interp", "-compile"] {
+        let out = tlx_testkit::tlx!()
+            .dir(&dir)
+            .args(["check", "InitTableauNodesOnly.tla", tier, "-workers", "1"])
+            .env("TLX_PARANOID", "1")
+            .timeout(std::time::Duration::from_secs(30))
+            .run();
+        let text = out.text();
+        assert_eq!(out.code, 12, "view {tier}: {text}");
+        assert!(text.contains("Invariant Inv is violated by the initial state:"), "view {tier}: {text}");
+    }
+
+    // Companion control: when an initial tableau node DOES reach `Head(<<>>)` on
+    // `x = 0`, the initial probe halts before checking `Inv`.
+    let init_fail_tla = r#"---- MODULE InitTableauFailsOnInit ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = 0
+Inv == x = 1
+Prop == [](x = 0 => [](x = 0 => <>(Head(<<>>) = x)))
+====
+"#;
+    run_precedence_matrix("init-tab-fails-init", "InitTableauFailsOnInit", init_fail_tla, cfg, &[], |label, code, text| {
+        assert_eq!(code, 255, "{label}: {text}");
+        assert!(text.contains("Head"), "{label}: {text}");
+        assert!(!text.contains("Invariant Inv is violated."), "{label}: {text}");
+    });
+}
+
+/// Constraint-rejected transitions must evaluate only `ENABLED`-required
+/// (`StateAtom::EnabledVia`) action atoms — never non-`ENABLED` temporal action
+/// predicates — while still witnessing `ENABLED` for covered fairness actions.
+#[test]
+fn rejected_transitions_only_evaluate_enabled_required_action_atoms() {
+    // 1. No fairness: non-ENABLED action predicate fails only on rejected 0 -> 99.
+    //    Must NOT halt BFS and must reach `Inv` violation at 0 -> 1 -> 2.
+    let plain_tla = r#"---- MODULE RejectedPlain ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == IF x = 0 THEN (x' = 1 \/ x' = 99) ELSE x' = 2
+Limit == x < 99
+Inv == x # 2
+IdView == x
+Prop == []<><<10 \div (x' - 99) = x>>_x
+====
+"#;
+    let plain_cfg = "INIT Init\nNEXT Next\nCONSTRAINT Limit\nINVARIANT Inv\nPROPERTY Prop\n";
+    run_precedence_matrix("rejected-plain", "RejectedPlain", plain_tla, plain_cfg, &[], |label, code, text| {
+        assert_eq!(code, 12, "{label}: {text}");
+        assert!(text.contains("Invariant Inv is violated."), "{label}: {text}");
+        assert!(!text.contains("\\div is 0"), "{label} evaluated non-ENABLED atom on rejected edge:\n{text}");
+    });
+
+    // 2. Covered `WF_x(Next)` (`has_enabled_via() == true`) + effectful `Prop`
+    //    (exercising both direct `rejected_action_in` and staged `action_staged_in`
+    //    under `TLX_VALUE_STORE=1` + `defer_edges`): rejected 0 -> 99 evaluates
+    //    only `WF_x(Next)`'s `EnabledVia` atom, NOT `Prop`'s failing action atom.
+    let fair_tla = r#"---- MODULE RejectedWithFair ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == IF x = 0 THEN (x' = 1 \/ x' = 99) ELSE x' = 2
+Limit == x < 99
+Inv == x # 2
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Prop == []<><<PrintT("admitted-step") /\ 10 \div (x' - 99) = x>>_x
+====
+"#;
+    let fair_cfg = "SPECIFICATION Spec\nCONSTRAINT Limit\nINVARIANT Inv\nPROPERTY Prop\n";
+    run_precedence_matrix("rejected-with-fair", "RejectedWithFair", fair_tla, fair_cfg, &[], |label, code, text| {
+        assert_eq!(code, 12, "{label}: {text}");
+        assert!(text.contains("Invariant Inv is violated."), "{label}: {text}");
+        assert!(!text.contains("\\div is 0"), "{label} evaluated non-ENABLED atom on rejected edge:\n{text}");
+    });
+
+    // 3. Positive ENABLED control: `0 -> 1` is rejected by `CONSTRAINT Limit`,
+    //    but MUST still witness `ENABLED <<Next>>_x` for `WF_x(Next)` so the
+    //    stuttering path `0 -> 0 -> ...` is unfair and `Prop == <>(x = 1)` holds.
+    let enabled_tla = r#"---- MODULE RejectedWitnessesEnabled ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+Limit == x = 0
+IdView == x
+Spec == Init /\ [][Next]_x /\ WF_x(Next)
+Prop == <>(x = 1)
+====
+"#;
+    let enabled_cfg = "SPECIFICATION Spec\nCONSTRAINT Limit\nPROPERTY Prop\n";
+    run_precedence_matrix(
+        "rejected-enabled-ctrl",
+        "RejectedWitnessesEnabled",
+        enabled_tla,
+        enabled_cfg,
+        &["-deadlock"],
+        |label, code, text| {
+            assert_eq!(code, 0, "{label}: {text}");
+            assert!(text.contains("No error has been found."), "{label}: {text}");
+        },
+    );
+    let view_cfg = format!("{enabled_cfg}VIEW IdView\n");
+    let dir = tlx_testkit::TempDir::with_spec("rejected-enabled-view", enabled_tla, &view_cfg);
+    for tier in ["-interp", "-compile"] {
+        let out = tlx_testkit::tlx!()
+            .dir(&dir)
+            .args(["check", "RejectedWitnessesEnabled.tla", tier, "-workers", "1", "-deadlock"])
+            .env("TLX_PARANOID", "1")
+            .timeout(std::time::Duration::from_secs(30))
+            .run();
+        let text = out.text();
+        assert_eq!(out.code, 0, "view {tier}: {text}");
+        assert!(text.contains("No error has been found."), "view {tier}: {text}");
+    }
+}
+
+/// `ENABLED` existential short-circuiting on rejected fairness steps: once an
+/// earlier step witnesses `ENABLED <<A>>_Sub`, later rejected steps must not
+/// evaluate `Sub` (direct or staged); when a rejected step fails before any
+/// witness is seen, `state_in` consults `ENABLED` in true source order.
+#[test]
+fn rejected_fairness_short_circuits_and_falls_back_in_source_order() {
+    // 1. Admitted `1 -> 2` witnesses `ENABLED <<Next>>_Sub` before rejected
+    //    `1 -> 3`; `Sub == <<10, 20>>[x]` must NOT fail on `x' = 3`.
+    let short_tla = r#"---- MODULE RejectedEnabledShortCircuit ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1
+Next == IF x = 1 THEN (x' = 2 \/ x' = 3) ELSE x' = 0
+Limit == x <= 2
+Sub == <<10, 20>>[x]
+Spec == Init /\ [][Next]_x /\ WF_Sub(Next)
+Prop == <>(x = 2)
+Inv == x # 0
+IdView == x
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nCONSTRAINT Limit\nPROPERTY Prop\nINVARIANT Inv\n";
+    run_precedence_matrix("rejected-enabled-short", "RejectedEnabledShortCircuit", short_tla, cfg, &[], |label, code, text| {
+        assert_eq!(code, 12, "{label}: {text}");
+        assert!(text.contains("Invariant Inv is violated."), "{label}: {text}");
+        assert!(!text.contains("index 3"), "{label} evaluated Sub on rejected step after witness:\n{text}");
+    });
+    let view_cfg = format!("{cfg}VIEW IdView\n");
+    let dir = tlx_testkit::TempDir::with_spec("rejected-enabled-short-view", short_tla, &view_cfg);
+    for tier in ["-interp", "-compile"] {
+        let out = tlx_testkit::tlx!()
+            .dir(&dir)
+            .args(["check", "RejectedEnabledShortCircuit.tla", tier, "-workers", "1"])
+            .env("TLX_PARANOID", "1")
+            .timeout(std::time::Duration::from_secs(30))
+            .run();
+        let text = out.text();
+        assert_eq!(out.code, 12, "view {tier}: {text}");
+        assert!(text.contains("Invariant Inv is violated."), "view {tier}: {text}");
+    }
+
+    // 2. Same scenario with effectful `Prop` so `defer_edges` stages rejected
+    //    `1 -> 3` under `TLX_VALUE_STORE=1` (`action_staged_in`).
+    let staged_tla = r#"---- MODULE RejectedEnabledStaged ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 1
+Next == IF x = 1 THEN (x' = 2 \/ x' = 3) ELSE x' = 0
+Limit == x <= 2
+Sub == <<10, 20>>[x]
+Spec == Init /\ [][Next]_x /\ WF_Sub(Next)
+Prop == <>(PrintT("ok") /\ x = 2)
+Inv == x # 0
+====
+"#;
+    run_precedence_matrix("rejected-enabled-staged", "RejectedEnabledStaged", staged_tla, cfg, &[], |label, code, text| {
+        assert_eq!(code, 12, "{label}: {text}");
+        assert!(text.contains("Invariant Inv is violated."), "{label}: {text}");
+        assert!(!text.contains("index 3"), "{label} evaluated Sub on staged rejected step after witness:\n{text}");
+    });
+
+    // 3. Reverse disjunct order (`x' = 3 \/ x' = 2`): in true TLC source order,
+    //    `ENABLED <<Next>>_Sub` evaluates `x' = 3` first and fails on `Sub(3)`.
+    let rev_tla = r#"---- MODULE RejectedEnabledReverse ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1
+Next == IF x = 1 THEN (x' = 3 \/ x' = 2) ELSE x' = 0
+Limit == x <= 2
+Sub == <<10, 20>>[x]
+Spec == Init /\ [][Next]_x /\ WF_Sub(Next)
+Prop == <>(x = 2)
+Inv == x # 0
+====
+"#;
+    run_precedence_matrix("rejected-enabled-rev", "RejectedEnabledReverse", rev_tla, cfg, &[], |label, code, text| {
+        assert_eq!(code, 255, "{label}: {text}");
+        assert!(text.contains("index 3"), "{label} expected source-order Sub(3) error:\n{text}");
+        assert!(!text.contains("Invariant Inv is violated."), "{label}: {text}");
+    });
+
+    // 4. Multi-action `Next == B \/ A` under `VIEW IdView` (no `ActionMasks`):
+    //    `B` generates rejected `1 -> 3` BEFORE `A` generates `1 -> 2`, while
+    //    `WF_Sub(A)` only quantifies over `A` (which never visits `x' = 3`).
+    //    Speculative error on `1 -> 3` must defer to `ENABLED <<A>>_Sub` and
+    //    reach `Inv` violated (exit 12).
+    let multi_act_tla = r#"---- MODULE RejectedEnabledMultiAct ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1
+A == x = 1 /\ x' = 2
+B == x = 1 /\ x' = 3
+C == x # 1 /\ x' = 0
+Next == B \/ A \/ C
+Limit == x <= 2
+Sub == <<10, 20>>[x]
+Spec == Init /\ [][Next]_x /\ WF_Sub(A)
+Prop == <>(x = 2)
+Inv == x # 0
+IdView == x
+====
+"#;
+    let dir = tlx_testkit::TempDir::with_spec("rejected-enabled-multiact", multi_act_tla, &view_cfg);
+    for tier in ["-interp", "-compile"] {
+        let out = tlx_testkit::tlx!()
+            .dir(&dir)
+            .args(["check", "RejectedEnabledMultiAct.tla", tier, "-workers", "1"])
+            .env("TLX_PARANOID", "1")
+            .timeout(std::time::Duration::from_secs(30))
+            .run();
+        let text = out.text();
+        assert_eq!(out.code, 12, "multi-act {tier}: {text}");
+        assert!(text.contains("Invariant Inv is violated."), "multi-act {tier}: {text}");
+        assert!(!text.contains("index 3"), "multi-act {tier} failed on unrelated rejected action:\n{text}");
+    }
+}
+
+/// When `init_phase` stops on an initial-state liveness error under `-dump`,
+/// `DumpObserver::stop` must not clear the stop flag: only the first initial
+/// state is dumped and `Next` is never expanded.
+#[test]
+fn dump_observer_preserves_init_live_error_stop() {
+    let tla = r#"---- MODULE DumpInitLiveErr ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x \in 1..100
+Next == x < 200 /\ PrintT("EXPANDED") /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Prop == <>(10 \div (x - 1) = 0)
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let dir = tlx_testkit::TempDir::with_spec("dump-init-live-err", tla, cfg);
+    for (label, use_default, mode_args) in [
+        ("interp-1w", false, &["-interp", "-workers", "1"][..]),
+        ("compile-1w", false, &["-compile", "-workers", "1"][..]),
+        ("compile-4w", false, &["-compile", "-workers", "4"][..]),
+        ("default-1w", true, &["-workers", "1"][..]),
+    ] {
+        let dump_path = dir.child_path(&format!("{label}.dump"));
+        let mut cmd = if use_default { tlx_testkit::tlx_default!() } else { tlx_testkit::tlx!() };
+        let out = cmd
+            .dir(&dir)
+            .args(["check", "DumpInitLiveErr.tla", "-dump", dump_path.to_str().unwrap()])
+            .args(mode_args)
+            .env("TLX_PARANOID", "1")
+            .timeout(std::time::Duration::from_secs(30))
+            .run();
+        let text = out.text();
+        assert_eq!(out.code, 255, "{label}: {text}");
+        assert!(text.contains("The second argument of \\div is 0."), "{label}: {text}");
+        assert!(text.contains("1 states generated, 1 distinct states found"), "{label}: {text}");
+        assert!(!text.contains("EXPANDED"), "{label} expanded Next after init live error:\n{text}");
+        let dumped = std::fs::read_to_string(&dump_path).unwrap_or_else(|e| panic!("{label}: read dump: {e}"));
+        assert!(dumped.contains("x = 1"), "{label} dump missing initial state 1:\n{dumped}");
+        assert!(!dumped.contains("State 2:") && !dumped.contains("x = 2"), "{label} dump enumerated beyond state 1:\n{dumped}");
+    }
+}
+
+/// Strong-fairness `StateAtom::EnabledVia` must preserve `ENABLED <<Fair>>_Sub`
+/// source order regardless of `Next` disjunct order or admitted/rejected
+/// partitioning (e.g., `concrete.rs` under `VIEW` + `TLX_VALUE_STORE=1`).
+#[test]
+fn strong_fairness_preserves_source_order_across_next_and_partitioning() {
+    let make_tla = |name: &str, next_order: &str, fair_order: &str| {
+        format!(
+            r#"---- MODULE {name} ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1
+A == x = 1 /\ x' = 2
+B == x = 1 /\ x' = 3
+Next == {next_order} \/ (x = 2 /\ x' = 1)
+Limit == x <= 2
+Sub == <<10, 20>>[x]
+Fair == {fair_order}
+Spec == Init /\ [][Next]_x /\ SF_Sub(Fair)
+Prop == <>(x = 2)
+IdView == x
+====
+"#
+        )
+    };
+    let base_cfg = "SPECIFICATION Spec\nCONSTRAINT Limit\nPROPERTY Prop\n";
+    let view_cfg = format!("{base_cfg}VIEW IdView\n");
+
+    for (slug, name, next_order, fair_order, expect_err) in [
+        ("sf-ab-ba", "SfNextABFairBA", "A \\/ B", "B \\/ A", true),
+        ("sf-ba-ba", "SfNextBAFairBA", "B \\/ A", "B \\/ A", true),
+        ("sf-ab-ab", "SfNextABFairAB", "A \\/ B", "A \\/ B", false),
+        ("sf-ba-ab", "SfNextBAFairAB", "B \\/ A", "A \\/ B", false),
+    ] {
+        let tla = make_tla(name, next_order, fair_order);
+        let check = |label: &str, code: i32, text: &str| {
+            if expect_err {
+                assert_eq!(code, 255, "{slug}/{label}: {text}");
+                assert!(text.contains("index 3"), "{slug}/{label} expected index 3 error:\n{text}");
+            } else {
+                assert_eq!(code, 0, "{slug}/{label}: {text}");
+                assert!(text.contains("No error has been found."), "{slug}/{label}: {text}");
+            }
+        };
+        run_precedence_matrix(slug, name, &tla, base_cfg, &[], check);
+        // Also exercise concrete liveness (`VIEW`) with `TLX_VALUE_STORE=1`,
+        // which partitions admitted and rejected steps in `expand_concrete_gc`.
+        let vdir = tlx_testkit::TempDir::with_spec(&format!("{slug}-view"), &tla, &view_cfg);
+        for tier in ["-interp", "-compile"] {
+            let out = tlx_testkit::tlx!()
+                .dir(&vdir)
+                .args(["check", &format!("{name}.tla"), tier, "-workers", "1"])
+                .env("TLX_PARANOID", "1")
+                .env("TLX_VALUE_STORE", "1")
+                .timeout(std::time::Duration::from_secs(30))
+                .run();
+            check(&format!("view-store{tier}"), out.code, &out.text());
+        }
     }
 }

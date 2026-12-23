@@ -81,23 +81,30 @@ pub(super) fn finalize<'m, M: Model>(
     // (A quiet search's results only if its observer wants them.)
     let results = !quiet || observer.is_some_and(|o| o.complete_results());
     let live_witness = shared.periodic.as_ref().and_then(|p| p.witness.lock().take());
+    let live_atom_failed = shared.live_atom_failed();
+    let init_live_error = shared.take_init_live_error();
+    let any_live_error = live_atom_failed || init_live_error.is_some() || edges.iter().any(|e| e.failed());
     let graph_wanted = live_atoms.is_some()
         && live_witness.is_none()
         && failure.is_none()
         && !in_init
         && (stats.left == 0 || exited)
         && results
-        && !shared.halted.load(Ordering::Relaxed);
-    let build_graph = graph_wanted && all_edges && !edges.iter().any(|e| e.failed());
+        && !shared.halted.load(Ordering::Relaxed)
+        && !live_atom_failed;
+    let build_graph = graph_wanted && all_edges && !any_live_error;
     // (The first worker's error: with several workers, TLC's would be
-    // whichever fails first, too.)
-    let mut live_error = if graph_wanted { edges.iter_mut().find_map(|e| e.take_error()) } else { None };
+    // whichever fails first, too. Also propagate a non-interrupting liveness
+    // atom error that halted primary BFS early with `stats.left > 0`.)
+    let live_error_wanted =
+        graph_wanted || (live_atoms.is_some() && live_witness.is_none() && failure.is_none() && !in_init && results && live_atom_failed);
+    let mut live_error = if live_error_wanted { take_live_error(&mut edges, init_live_error) } else { None };
     let pre = std::mem::take(&mut *shared.live_pre.lock());
     let pre_edges = std::mem::replace(&mut *shared.live_pre_edges.lock(), PreEdges::Pending);
     // (Not after a resume, or a recovery that still owes pre-resume edges:
     // the levels before the resume point were expanded by an earlier search
     // without recording their liveness atoms.)
-    let live_atoms_ok = live_atoms.is_some() && !resumed && pre.is_empty() && !in_init && all_edges && edges.iter().all(|e| !e.failed());
+    let live_atoms_ok = live_atoms.is_some() && !resumed && pre.is_empty() && !in_init && all_edges && !any_live_error;
     let resumable = matches!(failure, Some((Outcome::Error(ref e), _)) if model.caps().resumes(e))
         && !in_init
         && shared.retention.on
@@ -192,6 +199,21 @@ pub(super) fn finalize<'m, M: Model>(
         },
         resume,
     )
+}
+
+/// Extract the first liveness atom error across worker `EdgeRec`s and
+/// `init_phase`, preferring a genuine evaluation error over a non-restartable
+/// compiled layout miss so an early-halted BFS never downgrades to layout-miss
+/// fallback on a truncated state space.
+fn take_live_error<S>(edges: &mut [edges::EdgeRec<'_, S>], init_err: Option<ModelError>) -> Option<ModelError> {
+    let mut miss = None;
+    for e in edges.iter_mut().filter_map(|e| e.take_error()).chain(init_err) {
+        if !e.is_layout_miss() {
+            return Some(e);
+        }
+        miss.get_or_insert(e);
+    }
+    miss
 }
 
 /// Reconstruct traces for all continued violations (`-continue`) recorded
@@ -513,5 +535,21 @@ mod tests {
             Err(LiveStop::Io(_)) => panic!("expected the retained atom error, got an IO error"),
             Ok(_) => panic!("expected the retained PreEdges error"),
         }
+    }
+
+    #[test]
+    fn take_live_error_prefers_eval_error_over_layout_miss() {
+        let mut rec0 = edges::EdgeRec::new(&NoAtoms, 4096);
+        let _ = rec0.fail(ModelError::of_kind(crate::model::ErrorKind::LayoutMiss, "miss"));
+        let mut rec1 = edges::EdgeRec::new(&NoAtoms, 4096);
+        let _ = rec1.fail(ModelError::of_kind(crate::model::ErrorKind::DivisionByZero, "div0"));
+        let mut recs = [rec0, rec1];
+        let got = take_live_error(&mut recs, None);
+        assert_eq!(got.as_ref().map(|e| e.message.as_str()), Some("div0"));
+
+        let mut only_miss = [edges::EdgeRec::new(&NoAtoms, 4096)];
+        let _ = only_miss[0].fail(ModelError::of_kind(crate::model::ErrorKind::LayoutMiss, "miss"));
+        let got_miss = take_live_error(&mut only_miss, None);
+        assert!(got_miss.as_ref().is_some_and(ModelError::is_layout_miss));
     }
 }

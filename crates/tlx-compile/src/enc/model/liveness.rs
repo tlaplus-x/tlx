@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tlx_eval::model::liveness::{AtomBits, AtomMemo, CheckExpr, LiveSpec, StateAtom};
 use tlx_runtime::stats;
-use tlx_runtime::{ErrorKind, Model, ModelError};
+use tlx_runtime::{ErrorKind, Model, ModelError, SourceMemo};
 use tlx_value::Value;
 
 use super::{live_bits, EState, EncModel, PredAt, MISS_MSG};
@@ -15,23 +15,25 @@ impl EncModel {
     /// The state-atom bits of `s` for liveness checking (natively where
     /// compiled); `out` are the action-atom bits of its outgoing steps.
     pub(super) fn live_state_bits(&self, s: &EState, out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
-        let mut memo = AtomMemo::new(self.base.live.state_atoms.len());
+        let mut memo = SourceMemo::new(self.base.live.state_atoms.len());
         self.live_state_bits_in(&mut memo, s, out)
     }
 
     /// Like [`Self::live_state_bits`], reusing and completing per-source-state
     /// atom verdicts cached across outgoing step checks in `memo`.
-    fn live_state_bits_in(&self, memo: &mut AtomMemo, s: &EState, out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
+    fn live_state_bits_in(&self, memo: &mut SourceMemo, s: &EState, out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
         if self.inject.is_some() && !self.restartable && self.inject_now(&[InjectKind::Miss]).is_some() {
             return Err(ModelError::of_kind(ErrorKind::LayoutMiss, MISS_MSG));
         }
         let live = &self.base.live;
         let decoded = OnceCell::new();
-        live.eval_state_checks_into(memo, &mut |k| match &live.state_atoms[k] {
+        let (state_memo, direct) = memo.split_state();
+        live.eval_state_checks_into(state_memo, &mut |k| match &live.state_atoms[k] {
+            StateAtom::EnabledVia(t, _) if SourceMemo::bit_set(direct, *t as usize) => self.live_tableau_atom(s, k, &decoded),
             StateAtom::EnabledVia(t, _) => Ok(out.iter().any(|b| b[*t as usize / 64] >> (t % 64) & 1 == 1)),
             StateAtom::Pred(_) => self.live_state_atom(s, k, &decoded),
         })?;
-        Ok(memo.to_bits(live.state_atoms.len()))
+        Ok(state_memo.to_bits(live.state_atoms.len()))
     }
 
     /// State atom `k` (a predicate, not `EnabledVia`) on `s`, natively where
@@ -70,6 +72,16 @@ impl EncModel {
     fn live_tableau_bits(&self, s: &EState) -> Result<Vec<u64>, ModelError> {
         let decoded = OnceCell::new();
         self.base.live.eval_tableau_bits_with(|k| self.live_tableau_atom(s, k, &decoded))
+    }
+
+    /// Evaluate the initial-node tableau check trie (`tableau_initial_checks`)
+    /// on `s` (`AtomBits::init_tableau`).
+    fn live_init_tableau(&self, s: &EState) -> Result<(), ModelError> {
+        let decoded = OnceCell::new();
+        self.base.live.eval_initial_tableau_with(
+            |k| self.live_tableau_atom(s, k, &decoded),
+            |e| self.base.error(tlx_eval::EvalError::new(e.to_string())),
+        )
     }
 
     /// Evaluate the tableaux' ordered state-predicate check trie on `s`
@@ -240,6 +252,34 @@ impl EncModel {
         }
         Ok(action_memo.to_bits(n_act))
     }
+    /// `ENABLED`-required (`StateAtom::EnabledVia`) action-atom bits on a
+    /// constraint-rejected step `s -> t`, skipping non-`ENABLED`, already-
+    /// cached/deferred, and mask-excluded atoms and deferring speculative
+    /// non-control errors to direct source-order `ENABLED` evaluation in `state_in`.
+    fn live_rejected_action_bits(
+        &self,
+        memo: &mut SourceMemo,
+        s: &EState,
+        t: &EState,
+        mask: Option<&[u64]>,
+    ) -> Result<Vec<u64>, ModelError> {
+        let live = &self.base.live;
+        if !live.has_enabled_via() {
+            return Ok(vec![0u64; live.action_atoms.len().div_ceil(64)]);
+        }
+        let decoded_st = OnceCell::new();
+        let escaped = self.escaped(s) || self.escaped(t);
+        live.eval_rejected_action_bits_with(
+            memo,
+            |k| {
+                if mask.is_some_and(|m| m[k / 64] >> (k % 64) & 1 == 0) {
+                    return Ok(false);
+                }
+                self.live_action_atom(s, t, k, None, escaped, &decoded_st)
+            },
+            |e| e.is_store_full() || e.is_layout_miss(),
+        )
+    }
 }
 
 impl AtomBits<EState> for EncModel {
@@ -251,7 +291,7 @@ impl AtomBits<EState> for EncModel {
         self.check_state_model(s);
         self.live_state_bits(s, out)
     }
-    fn state_in(&self, memo: &mut AtomMemo, s: &EState, out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
+    fn state_in(&self, memo: &mut SourceMemo, s: &EState, out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
         self.check_state_model(s);
         self.live_state_bits_in(memo, s, out)
     }
@@ -260,10 +300,15 @@ impl AtomBits<EState> for EncModel {
         self.check_state_model(t);
         self.live_action_bits(s, t, None)
     }
-    fn action_in(&self, memo: &mut AtomMemo, s: &EState, t: &EState, mask: Option<&[u64]>) -> Result<Vec<u64>, ModelError> {
+    fn action_in(&self, memo: &mut SourceMemo, s: &EState, t: &EState, mask: Option<&[u64]>) -> Result<Vec<u64>, ModelError> {
         self.check_state_model(s);
         self.check_state_model(t);
-        self.live_action_bits_in(memo, s, t, mask)
+        self.live_action_bits_in(&mut memo.state, s, t, mask)
+    }
+    fn rejected_action_in(&self, memo: &mut SourceMemo, s: &EState, t: &EState, mask: Option<&[u64]>) -> Result<Vec<u64>, ModelError> {
+        self.check_state_model(s);
+        self.check_state_model(t);
+        self.live_rejected_action_bits(memo, s, t, mask)
     }
     fn action_masks(&self) -> Option<&tlx_runtime::ActionMasks> {
         self.base.live.action_masks.as_ref()
@@ -272,6 +317,10 @@ impl AtomBits<EState> for EncModel {
         self.check_state_model(s);
         self.check_state_model(t);
         self.live_action_bits(s, t, Some(mask))
+    }
+    fn init_tableau(&self, t: &EState) -> Result<(), ModelError> {
+        self.check_state_model(t);
+        self.live_init_tableau(t)
     }
     fn tableau(&self, t: &EState) -> Result<(), ModelError> {
         self.check_state_model(t);
@@ -284,6 +333,9 @@ impl AtomBits<EState> for EncModel {
     fn has_action_atoms(&self) -> bool {
         !self.base.live.action_atoms.is_empty()
     }
+    fn has_rejected_action_atoms(&self) -> bool {
+        self.base.live.has_enabled_via()
+    }
     fn has_effects(&self) -> bool {
         self.base.has_effects()
     }
@@ -292,23 +344,29 @@ impl AtomBits<EState> for EncModel {
         self.value_store().is_some().then(|| Box::new(self.values(t)) as Box<dyn std::any::Any + Send + Sync>)
     }
     fn action_staged(&self, s: &EState, staged: &(dyn std::any::Any + Send + Sync)) -> Result<Vec<u64>, ModelError> {
-        let mut memo = AtomMemo::new(self.base.live.state_atoms.len());
-        self.action_staged_in(&mut memo, s, staged)
+        let mut memo = SourceMemo::new(self.base.live.state_atoms.len());
+        self.action_staged_in(&mut memo, s, staged, None)
     }
     fn action_staged_in(
         &self,
-        memo: &mut AtomMemo,
+        memo: &mut SourceMemo,
         s: &EState,
         staged: &(dyn std::any::Any + Send + Sync),
+        mask: Option<&[u64]>,
     ) -> Result<Vec<u64>, ModelError> {
         self.check_state_model(s);
-        let vt = staged.downcast_ref::<Arc<[Value]>>().expect("staged EncModel state");
         let live = &self.base.live;
+        if !live.has_enabled_via() {
+            return Ok(vec![0u64; live.action_atoms.len().div_ceil(64)]);
+        }
+        let vt = staged.downcast_ref::<Arc<[Value]>>().expect("staged EncModel state");
         let decoded_s = OnceCell::new();
-        live.eval_action_bits_with(
+        live.eval_rejected_action_bits_with(
             memo,
-            |k| self.live_tableau_atom(s, k, &decoded_s),
             |k| {
+                if mask.is_some_and(|m| m[k / 64] >> (k % 64) & 1 == 0) {
+                    return Ok(false);
+                }
                 let vs = decoded_s.get_or_init(|| self.cached_values(&s.words, true));
                 if live.next_steps.get(k).is_some_and(|&b| b) {
                     if let Some(holds) = live.step_atom(&self.base.ip, k, vs, vt, s.level) {
@@ -317,6 +375,7 @@ impl AtomBits<EState> for EncModel {
                 }
                 live.eval_action_atom(&self.base.ip, k, vs, vt, s.level).map_err(|e| self.base.error(e))
             },
+            |e| e.is_store_full() || e.is_layout_miss(),
         )
     }
 }

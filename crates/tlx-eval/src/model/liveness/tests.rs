@@ -448,10 +448,10 @@ fn live_spec_remaps_check_action_after_pruning_leading_dead_action_atom() {
             tlx_live::CheckExpr::Not(Box::new(tlx_live::CheckExpr::Action(0))),
         ])]
     );
-    let mut memo = tlx_live::AtomMemo::default();
-    let step = model.live.action_bits_in(&model.ip, &mut memo, &[Value::Int(0)], &[Value::Int(0)], 1, None).unwrap();
+    let mut memo = tlx_runtime::SourceMemo::default();
+    let step = model.live.action_bits_in(&model.ip, &mut memo.state, &[Value::Int(0)], &[Value::Int(0)], 1, None).unwrap();
     assert_eq!(step, [0]);
-    assert_eq!(memo.get(0), Some(false));
+    assert_eq!(memo.state.get(0), Some(false));
     let sbits = model.live.state_bits_in(&model.ip, &mut memo, &[Value::Int(0)], 1, &[&step]).unwrap();
     assert_eq!(sbits, [0]);
 }

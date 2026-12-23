@@ -75,6 +75,60 @@ pub use self::edges::{
 pub use self::observer::{ExpandedBatch, SearchObserver};
 pub use self::resume::{ResumePoint, TranscodeError};
 
+/// Per-source-state liveness memo shared across outgoing steps (`action_in`,
+/// `rejected_action_in`, `action_staged_in`) and `state_in` on one expanded
+/// state `s`.
+///
+/// Tracks cached state-atom verdicts (`state`) and action-atom indices whose
+/// speculative evaluation on a constraint-rejected step raised a non-control
+/// error (`direct_enabled`), so `state_in` consults the exact `ENABLED`
+/// predicate in source order if demanded (regardless of whether `Next` order or
+/// admitted/rejected partitioning differs from the fairness action's order).
+#[derive(Default)]
+pub struct SourceMemo {
+    pub state: edges::AtomMemo,
+    direct_enabled: Vec<u64>,
+}
+
+impl SourceMemo {
+    #[inline]
+    pub fn new(n_states: usize) -> Self {
+        Self { state: edges::AtomMemo::new(n_states), direct_enabled: Vec::new() }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.state.clear();
+        self.direct_enabled.fill(0);
+    }
+
+    #[inline]
+    pub fn mark_direct_enabled(&mut self, k: usize) {
+        let word = k / 64;
+        if self.direct_enabled.len() <= word {
+            self.direct_enabled.resize(word + 1, 0);
+        }
+        self.direct_enabled[word] |= 1u64 << (k % 64);
+    }
+
+    #[inline]
+    pub fn needs_direct_enabled(&self, k: usize) -> bool {
+        Self::bit_set(&self.direct_enabled, k)
+    }
+
+    /// Borrow `state` mutably alongside the read-only `direct_enabled` bitset
+    /// for disjoint field borrowing during `state_in`.
+    #[inline]
+    pub fn split_state(&mut self) -> (&mut edges::AtomMemo, &[u64]) {
+        (&mut self.state, &self.direct_enabled)
+    }
+
+    #[inline]
+    pub fn bit_set(bits: &[u64], k: usize) -> bool {
+        bits.get(k / 64).is_some_and(|w| (w >> (k % 64)) & 1 != 0)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub workers: usize,
@@ -330,10 +384,11 @@ pub struct Report<S> {
     /// does not fit in the memory budget (the message of the liveness
     /// failure, see `liveness_memory_error`).
     pub live_graph: Option<Result<LiveGraph, String>>,
-    /// An atom failed during the search that otherwise ended as `live_graph`
-    /// requires (no failure, the whole state space, or the states expanded
-    /// before `TLCSet("exit")`): the first error. TLC evaluates the atoms
-    /// during its search, so liveness reports it. Not with `live_graph`.
+    /// An atom failed during the search (either halting primary BFS early on a
+    /// non-interrupting evaluation error, or recording a non-restartable
+    /// compiled layout miss on a complete / `TLCSet("exit")` search): the
+    /// first error. TLC evaluates the atoms during its search, so liveness
+    /// reports it. Not with `live_graph`.
     pub live_error: Option<ModelError>,
     /// The search evaluated the liveness atoms (`Caps::live_atoms`) on every
     /// state it expanded (and their steps) and the atoms of the tableaux on
@@ -430,6 +485,13 @@ struct Shared<'m, M: Model> {
     /// The liveness atoms evaluated to record the behavior graph, if
     /// recording.
     live_atoms: Option<&'m (dyn AtomBits<M::State> + Sync)>,
+    /// Set when a non-interrupting liveness atom evaluation error (not a
+    /// compiled layout miss) occurred during primary search, so BFS halts
+    /// instead of expanding deeper levels.
+    live_atom_failed: AtomicBool,
+    /// First liveness atom error (or non-restartable layout miss) recorded
+    /// during `init_phase`'s `tableau` probe before worker `EdgeRec`s exist.
+    init_live_error: Mutex<Option<ModelError>>,
     /// A resumed search that records the behavior graph: the states of the
     /// levels before its resume point, whose edges are recorded lazily on the
     /// first periodic check or at finalization (docs/scale.md §8.3).
@@ -615,6 +677,44 @@ impl<M: Model> Shared<'_, M> {
         if f.is_none() {
             *f = Some((outcome, at));
         }
+        self.control().stop();
+    }
+
+    /// Record a non-interrupting liveness atom evaluation error so primary BFS
+    /// halts instead of expanding deeper levels.
+    pub(super) fn note_live_atom_error(&self, err: Option<ModelError>) {
+        if let Some(e) = err {
+            let mut slot = self.init_live_error.lock();
+            if slot.as_ref().is_none_or(ModelError::is_layout_miss) {
+                *slot = Some(e);
+            }
+        }
+        self.live_atom_failed.store(true, Ordering::Release);
+    }
+
+    /// Record a non-restartable compiled layout miss from `init_phase`'s
+    /// tableau probe without halting primary BFS (post-search liveness falls
+    /// back to the interpreter once exploration completes).
+    fn note_live_layout_miss(&self, err: ModelError) {
+        let mut slot = self.init_live_error.lock();
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+    }
+
+    /// Whether a non-interrupting liveness atom evaluation error occurred.
+    pub(super) fn live_atom_failed(&self) -> bool {
+        self.live_atom_failed.load(Ordering::Acquire)
+    }
+
+    /// Take any liveness atom error recorded during `init_phase`.
+    pub(super) fn take_init_live_error(&self) -> Option<ModelError> {
+        self.init_live_error.lock().take()
+    }
+
+    /// Halt primary BFS because a liveness atom failed.
+    pub(super) fn halt_on_live_error(&self) {
+        self.halted.store(true, Ordering::Relaxed);
         self.control().stop();
     }
 
@@ -878,8 +978,10 @@ fn search<'m, M: Model>(
     let in_init = init_err.is_some();
     if let Some((o, at)) = init_err {
         run.shared.fail(o, at);
-    } else if let (Some(p), 0) = (&opts.progress, run.shared.base_depth) {
-        (p.init_done)(run.stats.init_generated, run.stats.init_distinct);
+    } else if !run.shared.live_atom_failed() {
+        if let (Some(p), 0) = (&opts.progress, run.shared.base_depth) {
+            (p.init_done)(run.stats.init_generated, run.stats.init_distinct);
+        }
     }
     // (Before the first state is expanded: an observer may stop the search.)
     if !run.shared.control().stopped() {
@@ -949,11 +1051,11 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
                     return keep_enumerating(&err, &observed, stopped);
                 }
             };
-            if err.is_some() || observed.is_some() {
+            if stopped || err.is_some() || observed.is_some() {
                 // DoInitFunctor keeps enumerating after FingerprintException
                 // (catch(Throwable)), unlike EvalException / TLCRuntimeException.
                 // Later states count but are neither fingerprinted nor checked.
-                if matches!(&err, Some((Outcome::Error(e), _)) if e.kind == crate::ErrorKind::FunctionDomain) {
+                if !stopped && matches!(&err, Some((Outcome::Error(e), _)) if e.kind == crate::ErrorKind::FunctionDomain) {
                     stats.init_generated += 1;
                     shared.init_generated.store(stats.init_generated, Ordering::Relaxed);
                 }
@@ -1066,7 +1168,26 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
                             observed = o.on_init(&t, stats.init_generated - 1).err();
                         }
                     }
-                    if observed.is_none() {
+                    if observed.is_none() && err.is_none() {
+                        if let Some(atoms) = shared.live_atoms {
+                            let mut io_err = None;
+                            let r = init_tableau_gc(shared, seed, atoms, &t, &mut io_err);
+                            if let Some(io) = io_err {
+                                err = Some((Outcome::Io(io), NO_PARENT));
+                            } else if let Err(e) = r {
+                                if e.is_store_full() || model.caps().interrupts(&e) {
+                                    err = Some((Outcome::Error(e.on_initial_state(model, &t)), lr));
+                                } else if e.is_layout_miss() {
+                                    shared.note_live_layout_miss(e);
+                                } else {
+                                    shared.note_live_atom_error(Some(e));
+                                    stopped = true;
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    if observed.is_none() && !stopped && err.is_none() {
                         let mut io_err = None;
                         err = if let Some(gc) = shared.store_gc {
                             let f = check_init_state_gc(shared, &t, lr, None, &mut |force_drop| match shared.gc_store_exclusive(
@@ -1100,7 +1221,7 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
                     if stats.init_distinct.is_multiple_of(INIT_TICK) && shared.budget.limited() && err.is_none() {
                         err = init_relieve(shared, seed, &mut log);
                     }
-                    if let (Some(o), None) = (observer, &err) {
+                    if let (Some(o), None, false) = (observer, &err, stopped) {
                         stopped = observed.is_none() && o.stop(true, stats.init_distinct);
                     }
                 }
@@ -1127,7 +1248,7 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
     // TLC stops generating initial states at the first failure (an
     // invariant violated by an initial state): an error the model raises
     // in an initial state it would have generated later is not reached.
-    if err.is_none() {
+    if err.is_none() && !shared.live_atom_failed() {
         if let Err(e) = generated {
             if !shared.continued.lock().is_empty() {
                 err = Some((Outcome::Error(e), NO_PARENT));
@@ -1146,6 +1267,29 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
         o.start(Arc::new(Positions::of_seq(&seq)));
     }
     Ok((vec![log], err))
+}
+
+/// Evaluate `atoms.init_tableau(t)` on a newly admitted initial state during
+/// `init_phase`, delegating `StoreFull` retries to `liveness::retry_store_gc`
+/// while keeping `t` rooted across exclusive value-store collections.
+fn init_tableau_gc<M: Model>(
+    shared: &Shared<'_, M>,
+    seed: &mut Local<'_, '_, M::State>,
+    atoms: &(dyn AtomBits<M::State> + Sync),
+    t: &M::State,
+    io_err: &mut Option<String>,
+) -> Result<(), ModelError> {
+    crate::liveness::retry_store_gc(
+        shared.store_gc,
+        || atoms.init_tableau(t),
+        |force_drop| match shared.gc_store_exclusive(seed, &[t], force_drop) {
+            Ok(()) => true,
+            Err(io) => {
+                *io_err = Some(io);
+                false
+            }
+        },
+    )
 }
 
 /// Initial states between two applications of the memory budget while

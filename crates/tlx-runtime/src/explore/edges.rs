@@ -27,6 +27,7 @@ use tlx_base::hash::{FpMap, Interner};
 
 pub use tlx_live::{AtomMemo, Bits, Csr, Ids, Offsets, SliceBuf, Stutter};
 
+use super::SourceMemo;
 use crate::io::{IoError, MappedArrayBuilder, MappedSlice, MappedWriter, Plain, Spill, SpillMode, SpillVec};
 use crate::model::{ErrorKind, ModelError};
 
@@ -191,7 +192,7 @@ pub trait AtomBits<S> {
     fn state(&self, s: &S, out: &[&[u64]]) -> Result<Vec<u64>, ModelError>;
     /// State-atom bits of `s`, reusing and completing per-source-state memoized
     /// state-atom verdicts accumulated across `action_in` / `action_staged_in`.
-    fn state_in(&self, memo: &mut AtomMemo, s: &S, out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
+    fn state_in(&self, memo: &mut SourceMemo, s: &S, out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
         let _ = memo;
         self.state(s, out)
     }
@@ -199,12 +200,26 @@ pub trait AtomBits<S> {
     fn action(&self, s: &S, t: &S) -> Result<Vec<u64>, ModelError>;
     /// Action-atom bits of the step `s -> t` (with optional `ActionMasks` mask),
     /// caching source-state atom verdicts of `s` across outgoing steps in `memo`.
-    fn action_in(&self, memo: &mut AtomMemo, s: &S, t: &S, mask: Option<&[u64]>) -> Result<Vec<u64>, ModelError> {
+    fn action_in(&self, memo: &mut SourceMemo, s: &S, t: &S, mask: Option<&[u64]>) -> Result<Vec<u64>, ModelError> {
         let _ = memo;
         match mask {
             Some(m) => self.action_only(s, t, m),
             None => self.action(s, t),
         }
+    }
+    /// Action-atom bits required for `ENABLED` (`StateAtom::EnabledVia`) on a
+    /// constraint-rejected step `s -> t` (with optional `ActionMasks` mask).
+    /// Skips non-`ENABLED` atoms and already-witnessed `ENABLED` atoms; records
+    /// speculative non-control errors on `memo` for source-order `state_in`
+    /// fallback instead of failing eagerly.
+    fn rejected_action_in(&self, memo: &mut SourceMemo, s: &S, t: &S, mask: Option<&[u64]>) -> Result<Vec<u64>, ModelError> {
+        self.action_in(memo, s, t, mask)
+    }
+    /// Evaluate the initial-node tableau state atoms on an initial state `t`
+    /// (TLC's `LiveCheck.addInitState` checks only initial tableau nodes
+    /// `0..initNodeCnt`, not non-initial nodes reachable only after a step).
+    fn init_tableau(&self, t: &S) -> Result<(), ModelError> {
+        self.tableau(t)
     }
     /// Evaluate the state atoms of the tableaux on `t` (TLC evaluates them
     /// on the successors of each state it expands): only whether that fails.
@@ -228,9 +243,15 @@ pub trait AtomBits<S> {
         self.action(s, t)
     }
     /// Whether this model has any action atoms that must be evaluated on
-    /// outgoing (including constraint-rejected) steps.
+    /// outgoing admitted/stuttering steps.
     fn has_action_atoms(&self) -> bool {
         true
+    }
+    /// Whether any state atom derives `ENABLED` from outgoing action-atom bits
+    /// (`StateAtom::EnabledVia`), requiring constraint-rejected steps to
+    /// evaluate those `ENABLED`-only action atoms.
+    fn has_rejected_action_atoms(&self) -> bool {
+        self.has_action_atoms()
     }
     /// Whether any state or action atom may evaluate effectful builtins
     /// (`TLCGet`/`TLCSet`, `Print`/`PrintT`, IO, random, `TLCExt!Trace`).
@@ -241,17 +262,25 @@ pub trait AtomBits<S> {
     }
     /// Optional store-free staging of `t` so constraint-rejected candidates
     /// can release their value-store handles while preserving `action_staged`
-    /// evaluation under final `TLCGet("stats")` statistics.
+    /// evaluation for `ENABLED` under final `TLCGet("stats")` statistics.
     fn stage_state(&self, _t: &S) -> Option<Box<dyn std::any::Any + Send + Sync>> {
         None
     }
-    /// Action-atom bits of `s -> staged` where `staged` came from `stage_state`.
+    /// `ENABLED`-required action-atom bits of a constraint-rejected step
+    /// `s -> staged` where `staged` came from `stage_state`.
     fn action_staged(&self, _s: &S, _staged: &(dyn std::any::Any + Send + Sync)) -> Result<Vec<u64>, ModelError> {
         unreachable!("action_staged called without stage_state")
     }
-    /// Action-atom bits of `s -> staged`, reusing `memo` for source state `s`.
-    fn action_staged_in(&self, memo: &mut AtomMemo, s: &S, staged: &(dyn std::any::Any + Send + Sync)) -> Result<Vec<u64>, ModelError> {
-        let _ = memo;
+    /// `ENABLED`-required action-atom bits of a constraint-rejected step
+    /// `s -> staged` (with optional `ActionMasks` mask), reusing `memo` for `s`.
+    fn action_staged_in(
+        &self,
+        memo: &mut SourceMemo,
+        s: &S,
+        staged: &(dyn std::any::Any + Send + Sync),
+        mask: Option<&[u64]>,
+    ) -> Result<Vec<u64>, ModelError> {
+        let _ = (memo, mask);
         self.action_staged(s, staged)
     }
 }
@@ -380,9 +409,9 @@ pub(super) struct EdgeRec<'m, S> {
     cur_fps: Vec<u64>,
     cur_pats: Vec<u32>,
     cur_cut: Vec<u32>,
-    /// Per-source-state memo of evaluated state atoms reused across all
-    /// outgoing steps `(s, t)`, `(s, s)`, and `end(s)`.
-    cur_state_memo: AtomMemo,
+    /// Per-source-state memo of evaluated state atoms and witnessed action bits
+    /// reused across outgoing steps `(s, t)`, `(s, s)`, and `end(s)`.
+    cur_state_memo: SourceMemo,
     /// With `masks`: the actions of the steps in the model, the targets and
     /// actions of the steps leaving it, and scratch space.
     masks: Option<&'m ActionMasks>,
@@ -391,10 +420,12 @@ pub(super) struct EdgeRec<'m, S> {
     cut_acts: Vec<u32>,
     dups: Vec<(u64, u32)>,
     /// An atom could not be evaluated: nothing more is recorded. The first
-    /// error is kept (`take_error`): liveness reports it, as TLC does when
-    /// the evaluation fails during its search (unless the error stops the
-    /// search, see `Effects::interrupts`). None with `failed`: a record
-    /// restored from an older checkpoint, which did not keep the error.
+    /// error is kept (`take_error`): a non-layout-miss evaluation error halts
+    /// primary BFS (at the current state for 1 worker, or at the level barrier
+    /// for multiple workers) so liveness reports it where TLC does, while a
+    /// non-interrupting layout miss lets exploration finish and falls back to
+    /// interpreted liveness. None with `failed`: a record restored from an
+    /// older checkpoint, which did not keep the error.
     failed: bool,
     error: Option<ModelError>,
 }
@@ -415,7 +446,7 @@ impl<'m, S> EdgeRec<'m, S> {
             cur_fps: Vec::new(),
             cur_pats: Vec::new(),
             cur_cut: Vec::new(),
-            cur_state_memo: AtomMemo::default(),
+            cur_state_memo: SourceMemo::default(),
             masks: atoms.action_masks().filter(|m| m.any()),
             cur_acts: Vec::new(),
             cut_fps: Vec::new(),
@@ -485,11 +516,15 @@ impl<'m, S> EdgeRec<'m, S> {
     /// time one fails (nothing more is recorded then).
     #[inline]
     pub(super) fn successor(&mut self, s: &S, t: &S, fp: u64, action: u32, in_model: bool) -> Result<(), ModelError> {
-        if self.failed {
+        if self.failed || (!in_model && !self.atoms.has_rejected_action_atoms()) {
             return Ok(());
         }
         let mask = self.masks.and_then(|m| m.eval.get(action as usize)).map(Vec::as_slice);
-        let r = self.atoms.action_in(&mut self.cur_state_memo, s, t, mask);
+        let r = if in_model {
+            self.atoms.action_in(&mut self.cur_state_memo, s, t, mask)
+        } else {
+            self.atoms.rejected_action_in(&mut self.cur_state_memo, s, t, mask)
+        };
         let b = self.eval_atom(r)?;
         self.record_step(b, fp, action, in_model);
         Ok(())
@@ -504,10 +539,11 @@ impl<'m, S> EdgeRec<'m, S> {
         fp: u64,
         action: u32,
     ) -> Result<(), ModelError> {
-        if self.failed {
+        if self.failed || !self.atoms.has_rejected_action_atoms() {
             return Ok(());
         }
-        let r = self.atoms.action_staged_in(&mut self.cur_state_memo, s, staged);
+        let mask = self.masks.and_then(|m| m.eval.get(action as usize)).map(Vec::as_slice);
+        let r = self.atoms.action_staged_in(&mut self.cur_state_memo, s, staged, mask);
         let b = self.eval_atom(r)?;
         self.record_step(b, fp, action, false);
         Ok(())
@@ -638,6 +674,14 @@ impl<'m, S> EdgeRec<'m, S> {
     /// (its steps, the state), or an atom of the tableaux on a state found.
     pub(super) fn failed(&self) -> bool {
         self.failed
+    }
+
+    /// Whether an atom failed with a non-layout-miss evaluation error that
+    /// should halt primary BFS (excluding compiled layout misses that fall
+    /// back to interpreted liveness after the search and legacy checkpoint
+    /// records without a saved error).
+    pub(super) fn has_eval_error(&self) -> bool {
+        self.failed && self.error.as_ref().is_some_and(|e| !e.is_layout_miss())
     }
 
     /// The error of the atom that failed (the first one), if the record
