@@ -654,14 +654,13 @@ impl Interp {
         self.run.exit.load(Ordering::Relaxed)
     }
 
-    /// Whether Print/PrintT output is suppressed (see `set_suppress_print`).
-    pub fn print_suppressed(&self) -> bool {
+    /// Whether Print/PrintT output is suppressed (see `with_suppressed_print`).
+    pub(crate) fn print_suppressed(&self) -> bool {
         self.run.suppress_print.load(Ordering::Relaxed)
     }
 
-    /// Set whether Print/PrintT evaluate without printing their output:
-    /// the compiled tier's shape pre-run evaluates the spec, but TLC prints
-    /// those lines only in the search.
+    /// Set whether Print/PrintT evaluate without printing their output
+    /// (used by `tlx_runtime::Effects::replaying` under a scoped resume guard).
     pub fn set_suppress_print(&self, on: bool) {
         self.run.suppress_print.store(on, Ordering::Relaxed);
     }

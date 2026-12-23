@@ -203,20 +203,17 @@ fn mark_full_hit() {
     STORE_FULL_HIT.with(|f| f.set(true));
 }
 
-/// Clear this thread's recorded store-full flag before an operation.
-#[inline]
-pub fn clear_full_hit() {
-    STORE_FULL_HIT.with(|f| f.set(false));
+struct FullHitGuard(bool);
+
+impl Drop for FullHitGuard {
+    #[inline]
+    fn drop(&mut self) {
+        STORE_FULL_HIT.with(|f| f.set(self.0));
+    }
 }
 
-/// Consume and return whether this thread hit `StoreError::Full` since the
-/// last clear.
-#[inline]
-pub fn take_full_hit() -> bool {
-    STORE_FULL_HIT.with(|f| f.replace(false))
-}
-
-/// Inspect whether this thread hit `StoreError::Full` since the last clear.
+/// Inspect whether this thread hit `StoreError::Full` within the active
+/// `Store::with_full_hit` scope.
 #[inline]
 pub fn peek_full_hit() -> bool {
     STORE_FULL_HIT.with(|f| f.get())
@@ -439,6 +436,15 @@ impl std::fmt::Debug for Store {
 }
 
 impl Store {
+    /// Run `f` in a fresh `STORE_FULL_HIT` scope, returning `(result, hit)`.
+    /// Restores the enclosing scope's flag on return or panic unwind (`CODE-12`).
+    #[inline]
+    pub fn with_full_hit<R>(f: impl FnOnce() -> R) -> (R, bool) {
+        let _guard = FullHitGuard(STORE_FULL_HIT.with(|f| f.replace(false)));
+        let res = f();
+        (res, STORE_FULL_HIT.with(|f| f.get()))
+    }
+
     /// A new, empty store holding at most `budget` bytes of nodes.
     ///
     /// # Panics

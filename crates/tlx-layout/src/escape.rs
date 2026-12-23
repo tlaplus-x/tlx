@@ -13,8 +13,10 @@ pub struct EscapeLayout {
 }
 
 impl EscapeLayout {
+    pub const DEFAULT_BUDGET: usize = 4 << 30;
+
     pub fn new(layout: Arc<Layout>) -> Self {
-        Self::with_budget(layout, 4 << 30)
+        Self::with_budget(layout, Self::DEFAULT_BUDGET)
     }
 
     pub fn with_budget(layout: Arc<Layout>, budget: usize) -> Self {

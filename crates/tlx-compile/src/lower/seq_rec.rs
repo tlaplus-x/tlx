@@ -148,7 +148,7 @@ impl Lowerer<'_> {
             self.register_let_def(ld, &mut rctx)?;
         }
 
-        let (src, extra_env, arg_binds) = self.lower_seq_rec_args(d, params, body, base, args, env, st, seq_idx)?;
+        let (src, extra_env, arg_binds) = self.lower_seq_rec_args(d, params, base, args, env, st, seq_idx)?;
         if self.is_ref(src.ty) {
             return None;
         }
@@ -235,14 +235,13 @@ impl Lowerer<'_> {
         &mut self,
         d: DefId,
         params: &[LocalId],
-        body: &hir::Expr,
         base: &LEnv,
         args: &[hir::Expr],
         env: &LEnv,
         st: &St,
         seq_idx: usize,
     ) -> Option<(Expr, LEnv, Vec<(Temp, Expr)>)> {
-        let defer = self.defers_arg_errors(Some(d), body);
+        let defer = self.ip.defers_arg_errors(d);
         let mut env2 = base.clone();
         let mut binds = Vec::new();
         let mut src = None;

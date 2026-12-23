@@ -386,7 +386,7 @@ impl Lowerer<'_> {
         if self.expr_makes_strings(body, base) {
             return None;
         }
-        let defer = self.defers_arg_errors(Some(d), body);
+        let defer = self.ip.defers_arg_errors(d);
         for (p, a) in params.iter().zip(args) {
             if self.is_product_literal(a, env) || self.is_lazy_fn_ref(a, env) {
                 return None;

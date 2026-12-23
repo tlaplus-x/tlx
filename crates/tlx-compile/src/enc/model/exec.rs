@@ -466,20 +466,16 @@ impl EncModel {
             }
             b
         };
-        let has_store = self.value_store().is_some();
-        let skip_compiled = has_store && Self::transient_fallback();
+        let skip_compiled = self.value_store().is_some() && Self::transient_fallback();
         let mut path = Path::Interp;
         if !skip_compiled {
             let native = native && !self.escaped(p.s) && !p.t.is_some_and(|t| self.escaped(t));
             let has = |n: &Native| native && if p.t.is_some() { n.has.action_properties[p.idx] } else { n.has.invariants[p.idx] };
             if let Some(lib) = self.native_lib(has) {
-                if has_store {
-                    tlx_layout::store::clear_full_hit();
-                }
-                let mut rc = match p.t {
+                let (mut rc, full_hit) = self.with_store_full_hit(|| match p.t {
                     None => self.lib_inv(lib, p.s, p.idx, p.level),
                     Some(t) => self.lib_aprop(lib, p.s, t, p.idx, p.level),
-                };
+                });
                 if p.inject && self.inject.is_some() && (rc == 0 || rc == 1) && self.inject_now(&[InjectKind::Inv]).is_some() {
                     rc = 1 - rc;
                 }
@@ -490,7 +486,7 @@ impl EncModel {
                 match verdict {
                     Some(b) => return Ok((checked(b, ""), self.native_path(kind, p.idx))),
                     None => {
-                        if has_store && tlx_layout::store::take_full_hit() {
+                        if full_hit {
                             return Err(self.store_full_error());
                         }
                         path = Path::Fallback;
@@ -504,17 +500,14 @@ impl EncModel {
             return Ok((checked(b, " (as a change of its subscript)"), Path::Interp));
         }
         if !skip_compiled {
-            if has_store {
-                tlx_layout::store::clear_full_hit();
-            }
-            let ir = match p.t {
+            let (ir, full_hit) = self.with_store_full_hit(|| match p.t {
                 None => self.ir_predicate(p.s, p.idx, p.level),
                 Some(t) => self.ir_trans_predicate(p.s, t, p.idx, p.level),
-            };
+            });
             if let Some(b) = ir {
                 return Ok((checked(b, ""), Path::Ir));
             }
-            if has_store && tlx_layout::store::take_full_hit() {
+            if full_hit {
                 return Err(self.store_full_error());
             }
         }
@@ -584,17 +577,15 @@ impl EncModel {
             }
         }
         let mut buf = BatchLease::acquire(self.layout.words);
-        let has_store = self.value_store().is_some();
-        if has_store {
-            tlx_layout::store::clear_full_hit();
-        }
-        let (ok, pending_lines) = if self.action_prints(i) {
-            self.compiled_successors_printing_hold(s, i, native, &mut buf)
-        } else {
-            let view = probe.and_then(|p| p.view());
-            let r = self.compiled_successors_with_probe(s, i, native, &mut buf, view.as_ref());
-            (r, Vec::new())
-        };
+        let ((ok, pending_lines), full_hit) = self.with_store_full_hit(|| {
+            if self.action_prints(i) {
+                self.compiled_successors_printing_hold(s, i, native, &mut buf)
+            } else {
+                let view = probe.and_then(|p| p.view());
+                let r = self.compiled_successors_with_probe(s, i, native, &mut buf, view.as_ref());
+                (r, Vec::new())
+            }
+        });
         if let Some(path) = ok {
             if self.inject.is_some() {
                 // Test hook: a miss where nothing restarts.
@@ -616,7 +607,7 @@ impl EncModel {
         } else {
             drop(buf);
             let compiled = self.compiled_path(i, native).is_some();
-            if has_store && tlx_layout::store::take_full_hit() {
+            if full_hit {
                 let path = self.compiled_path(i, native).unwrap_or(Path::Ir);
                 return (Err(self.store_full_error()), path);
             }
@@ -663,23 +654,21 @@ impl EncModel {
                 return (self.interpreted_successors_gc(s, i, sink), Path::Fallback);
             }
         }
-        let has_store = self.value_store().is_some();
         let mut buf = BatchLease::acquire(self.layout.words);
         let mut tries = 0usize;
         let (ok, pending_lines) = loop {
             buf.clear();
-            if has_store {
-                tlx_layout::store::clear_full_hit();
-            }
-            let (ok, lines) = if self.action_prints(i) {
-                self.compiled_successors_printing_hold(s, i, native, &mut buf)
-            } else {
-                (self.compiled_successors(s, i, native, &mut buf), Vec::new())
-            };
+            let ((ok, lines), full_hit) = self.with_store_full_hit(|| {
+                if self.action_prints(i) {
+                    self.compiled_successors_printing_hold(s, i, native, &mut buf)
+                } else {
+                    (self.compiled_successors(s, i, native, &mut buf), Vec::new())
+                }
+            });
             if ok.is_some() {
                 break (ok, lines);
             }
-            if has_store && tlx_layout::store::take_full_hit() {
+            if full_hit {
                 if let Some(stage) = StoreGcRetry::COMPILED_STAGES.get(tries) {
                     tries += 1;
                     if !sink(GcEvent::Collect { force_drop_archive: stage.force_drop_archive }) {
@@ -933,25 +922,19 @@ impl EncModel {
             self.fused_next_ran.store(true, Ordering::Relaxed);
         }
         tlx_eval::Interp::begin_random_scope();
-        let has_store = self.value_store().is_some();
-        if has_store {
-            tlx_layout::store::clear_full_hit();
-        }
         let mut buf = BatchLease::acquire(self.layout.words);
         let dedup_mode = self.dedup_mode();
-        let (rc, states, raw_emitted, failed_action, paused_action) = if dedup_mode.is_active() {
-            if let Some(view) = probe.and_then(|p| p.view()) {
-                let r = self.call_next_all_dedup(lib, s, prio as u32, &mut buf, &view, dedup_mode);
-                // `view` drops here strictly before `emit_compiled_batch_events` calls `sink`.
-                (r.rc, r.states, r.raw_emitted, r.failed_action, r.paused_action)
-            } else {
-                let r = self.lib_next_all(lib, s, prio as u32, &mut buf);
-                (r.rc, r.states, r.raw_emitted, r.failed_action, r.paused_action)
+        let ((rc, states, raw_emitted, failed_action, paused_action), full_hit) = self.with_store_full_hit(|| {
+            if dedup_mode.is_active() {
+                if let Some(view) = probe.and_then(|p| p.view()) {
+                    // `view` drops here strictly before `emit_compiled_batch_events` calls `sink`.
+                    let r = self.call_next_all_dedup(lib, s, prio as u32, &mut buf, &view, dedup_mode);
+                    return (r.rc, r.states, r.raw_emitted, r.failed_action, r.paused_action);
+                }
             }
-        } else {
             let r = self.lib_next_all(lib, s, prio as u32, &mut buf);
             (r.rc, r.states, r.raw_emitted, r.failed_action, r.paused_action)
-        };
+        });
         if rc == OK || (rc == STOP && paused_action.is_none()) {
             if self.paranoid {
                 if let Err(e) = self.cross_check_fused(s, prio, self.action_count(), true, &buf) {
@@ -973,7 +956,7 @@ impl EncModel {
             }
             (k as usize, false)
         } else {
-            (failed_action.unwrap_or(0) as usize, has_store && tlx_layout::store::take_full_hit())
+            (failed_action.unwrap_or(0) as usize, full_hit)
         };
         if self.paranoid {
             if let Err(e) = self.cross_check_fused(s, prio, k, false, &buf) {

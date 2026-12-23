@@ -33,12 +33,12 @@ pub(super) struct Escape {
 }
 
 impl Escape {
-    pub fn new(layout: Arc<Layout>, base: Arc<InterpModel>, settings: &Settings, irreversible_actions: Vec<bool>) -> Self {
+    pub fn new(layout: Arc<Layout>, base: Arc<InterpModel>, settings: &Settings, irreversible_actions: Vec<bool>, budget: usize) -> Self {
         let mut settings = settings.clone();
         settings.escape = false;
         let shapes = layout.vars.clone();
         Self {
-            codec: EscapeLayout::new(layout),
+            codec: EscapeLayout::with_budget(layout, budget),
             irreversible_actions,
             settings,
             base,
@@ -124,7 +124,8 @@ mod tests {
         let src = "---- MODULE EscapeStorm ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n====";
         let base = Arc::new(tlx_testkit::spec::load(src, "INIT Init\nNEXT Next\n"));
         let settings = Settings::from_lookup(|key| (key == "TLX_NO_NATIVE").then(|| "1".into())).unwrap();
-        let escape = Escape::new(Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 1 }])), base, &settings, Vec::new());
+        let layout = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 1 }]));
+        let escape = Escape::new(layout, base, &settings, Vec::new(), EscapeLayout::DEFAULT_BUDGET);
         for value in [Value::Int(2), Value::Int(1000), Value::str("new shape")] {
             escape.observe(&[value]);
             // Synchronize publication directly: the storm bound must not

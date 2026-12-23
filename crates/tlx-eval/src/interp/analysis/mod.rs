@@ -226,15 +226,6 @@ impl Interp {
         }
     }
 
-    /// Whether an operator defined in `file` (named `name`, if a module-level
-    /// definition) takes its arguments lazily in TLC: everything but the
-    /// definitions of bundled standard and community modules with Java
-    /// overrides (`Program::is_strict_call_def`), which evaluate their
-    /// arguments eagerly.
-    pub(crate) fn lazy_args_in(&self, _file: tlx_front::ast::FileId, _name: Option<&str>) -> bool {
-        true
-    }
-
     /// `scan_action_in(body, ..., true)` of an operator value's body, cached
     /// per arena expression (a body outside the arena is scanned every time).
     pub(crate) fn lambda_is_action(&self, body: &Expr) -> bool {
@@ -252,15 +243,6 @@ impl Interp {
                 r
             }
             v => v == 2,
-        }
-    }
-
-    /// `lazy_args_in(file, None)` for a LAMBDA written in `file`, from the
-    /// table filled by `analyze_defs`.
-    pub(crate) fn lambda_lazy_args(&self, file: tlx_front::ast::FileId) -> bool {
-        match self.file_lazy_args.get(file.0 as usize) {
-            Some(&b) => b,
-            None => self.lazy_args_in(file, None),
         }
     }
 }

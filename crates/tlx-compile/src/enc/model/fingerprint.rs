@@ -85,39 +85,24 @@ impl EncModel {
                     SymmetryEngine::Factorized(fsym) => {
                         let fp = orbit_fp_factorized(fsym, &self.layout, words, self.sem.as_ref());
                         if self.paranoid {
-                            let has_store = self.value_store().is_some();
-                            if has_store {
-                                tlx_layout::store::clear_full_hit();
-                            }
-                            self.check_factor_generators(fsym, words, Some(fp));
-                            if has_store {
-                                let _ = tlx_layout::store::take_full_hit();
-                            }
+                            let _ = self.with_store_full_hit(|| self.check_factor_generators(fsym, words, Some(fp)));
                         }
                         Ok(fp)
                     }
                     SymmetryEngine::SemiFactorized(semi) => {
                         let fp = orbit_fp_semi_factorized(semi, &self.layout, words, self.sem.as_ref());
                         if self.paranoid {
-                            let has_store = self.value_store().is_some();
-                            if has_store {
-                                tlx_layout::store::clear_full_hit();
-                            }
-                            self.check_semi_factor_generators(semi, words, Some(fp));
-                            if has_store {
-                                let _ = tlx_layout::store::take_full_hit();
-                            }
+                            let _ = self.with_store_full_hit(|| self.check_semi_factor_generators(semi, words, Some(fp)));
                         }
                         Ok(fp)
                     }
                     SymmetryEngine::Explicit(plans) => {
-                        let has_store = self.value_store().is_some();
                         let (fp, used_digest_fallback) =
                             self.explicit_orbit_fp_in(plans, order, &self.layout, self.sem.as_ref(), self.base.scalarset_layouts(), words)?;
                         if !used_digest_fallback && self.paranoid {
                             let check_orbit = (plans.bijective && self.sem.is_none()).then_some((plans, order.as_slice(), fp));
-                            self.check_permutations(&plans.group, words, check_orbit);
-                            if has_store && tlx_layout::store::take_full_hit() {
+                            let ((), full_hit) = self.with_store_full_hit(|| self.check_permutations(&plans.group, words, check_orbit));
+                            if full_hit {
                                 return self.explicit_orbit_fp_values(
                                     &plans.group,
                                     order,
@@ -155,14 +140,13 @@ impl EncModel {
         words: &[u64],
     ) -> Result<(u64, bool), ModelError> {
         let has_store = sem.and_then(|s| s.store.as_ref()).is_some();
-        if has_store {
-            tlx_layout::store::clear_full_hit();
-        }
         if has_store && self.store_pressure() {
             return self.explicit_orbit_fp_values(&plans.group, order, layout, sem, var_layouts, words).map(|fp| (fp, true));
         }
-        let fp = orbit_fp_explicit_plans(plans, order, layout, words, sem, None)?;
-        if has_store && tlx_layout::store::take_full_hit() {
+        let run = || orbit_fp_explicit_plans(plans, order, layout, words, sem, None);
+        let (fp, full_hit) = if has_store { tlx_layout::store::Store::with_full_hit(run) } else { (run(), false) };
+        let fp = fp?;
+        if full_hit {
             // The failed insertion requested a collection: subsequent
             // fingerprints take the digest path until it runs. Finish
             // this one from decoded values instead of rematerializing

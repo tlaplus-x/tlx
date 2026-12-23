@@ -204,27 +204,24 @@ impl EncModel {
         start: usize,
         decoded: &OnceCell<tlx_eval::model::State>,
     ) -> Result<FusedInvStep, ModelError> {
-        let has_store = self.value_store().is_some();
         if start >= self.pure_native_inv_prefix
             || self.escaped(s)
             || stats::on()
             || self.inject.is_some()
-            || (has_store && Self::transient_fallback())
+            || (self.value_store().is_some() && Self::transient_fallback())
         {
             return Ok(FusedInvStep::ContinueAt(start));
         }
         let Some(lib) = self.native_lib(|_| true).filter(|l| l.has_inv_all()) else {
             return Ok(FusedInvStep::ContinueAt(start));
         };
-        if has_store {
-            tlx_layout::store::clear_full_hit();
-        }
         let check_inv = |i: usize, verdict: bool| {
             self.check_verdict(verdict, self.base.check_invariant(decoded.get_or_init(|| self.decode(s)), i).map(|v| v.is_none()), || {
                 format!("invariant {} on state\n{}", self.base.invariant_names()[i], self.render(s))
             });
         };
-        match self.lib_inv_all(lib, s, start, self.pure_native_inv_prefix - start) {
+        let (res, full_hit) = self.with_store_full_hit(|| self.lib_inv_all(lib, s, start, self.pure_native_inv_prefix - start));
+        match res {
             InvAllResult::AllHold => {
                 if self.paranoid {
                     for i in start..self.pure_native_inv_prefix {
@@ -246,7 +243,7 @@ impl EncModel {
                     }
                     return Ok(FusedInvStep::Violated(idx));
                 }
-                if has_store && tlx_layout::store::take_full_hit() {
+                if full_hit {
                     return Ok(FusedInvStep::StoreFullAt(idx));
                 }
                 let _ = self.native_verdict(status, &[s])?;
