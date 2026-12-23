@@ -364,6 +364,18 @@ impl EncModel {
         })
     }
 
+    /// Key used in `adapt`'s per-thread table: for `ACTION`, share one
+    /// adaptive `Tier` per compiled template (`0..K`) so large template
+    /// families do not allocate `N` per-thread `Tier` slots.
+    #[inline]
+    fn adapt_index(&self, kind: usize, i: usize) -> usize {
+        if kind == ACTION {
+            self.template_for(i).map_or(i, |(t, _)| t)
+        } else {
+            i
+        }
+    }
+
     /// How to run function `i` of `kind` now: natively (if it is), or, for
     /// a mixed function whose fallback is faster (`adapt`), by its
     /// fallback.
@@ -372,8 +384,9 @@ impl EncModel {
         if self.adapt && self.is_mixed(kind, i) {
             if let Some(lib) = self.lib_id() {
                 let warm = if self.memo.exec_id() != 0 { adapt::WARM } else { 0 };
-                let choice = adapt::choose(self.id, lib, kind, i, warm);
-                self.report_adaptive(kind, i);
+                let idx = self.adapt_index(kind, i);
+                let choice = adapt::choose(self.id, lib, kind, idx, warm);
+                self.report_adaptive(kind, i, idx);
                 return choice;
             }
         }
@@ -400,18 +413,23 @@ impl EncModel {
     /// `t0`, of which `excluded` nanoseconds were spent outside it.
     pub(super) fn record(&self, kind: usize, i: usize, c: Choice, t0: Instant, excluded: u64) {
         let ns = (t0.elapsed().as_nanos() as u64).saturating_sub(excluded);
-        adapt::record(self.id, self.lib_id().unwrap_or(0), kind, i, c.native, ns);
-        self.report_adaptive(kind, i);
+        let idx = self.adapt_index(kind, i);
+        adapt::record(self.id, self.lib_id().unwrap_or(0), kind, idx, c.native, ns);
+        self.report_adaptive(kind, i, idx);
     }
 
-    fn report_adaptive(&self, kind: usize, i: usize) {
+    fn report_adaptive(&self, kind: usize, i: usize, adapt_idx: usize) {
         if stats::on() {
             let name = match kind {
-                ACTION => self.base.action_names()[i].as_str(),
+                ACTION => self
+                    .actions
+                    .get(adapt_idx)
+                    .and_then(|a| a.as_ref())
+                    .map_or_else(|| self.base.action_names()[i].as_str(), |f| f.name.as_ref()),
                 STATE_PRED => self.invariants[i].name.as_ref(),
                 _ => self.aprops[i].name.as_ref(),
             };
-            adapt::report(self.id, kind, i, name);
+            adapt::report(self.id, kind, adapt_idx, name);
         }
     }
 

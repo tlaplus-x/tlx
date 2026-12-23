@@ -26,16 +26,14 @@ impl CGen<'_> {
                     };
                     writeln!(out, "{pad}{{ {flag} = {}; goto {label}; }}", idx + 1).unwrap();
                 }
-                None => match self.action_id {
-                    Some(id) => {
-                        let w = self.ty.layout.words;
-                        writeln!(out, "{pad}{{ emitted_ = 1; if (tlx_emit_state(h, cx, s1, {id}u, {w}u)) return TLX_STOP; }}").unwrap()
-                    }
-                    None => {
-                        let w = self.ty.layout.words;
+                None => {
+                    let w = self.ty.layout.words;
+                    if self.is_action {
+                        writeln!(out, "{pad}{{ emitted_ = 1; if (tlx_emit_state(h, cx, s1, act_id_, {w}u)) return TLX_STOP; }}").unwrap()
+                    } else {
                         writeln!(out, "{pad}if (tlx_emit_state(h, cx, s1, 0u, {w}u)) return TLX_STOP;").unwrap()
                     }
-                },
+                }
             },
             Stmt::Branches(bs) => {
                 for b in bs {

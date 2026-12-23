@@ -445,6 +445,7 @@ fn boxed_values_released_on_action_normal_error_and_unwind() {
 
     let make_action = |name: &str, func: u32, next_val: i64| ActionFn {
         name: name.into(),
+        params: Vec::new(),
         temps: vec![Ty::Val],
         body: Stmt::Let {
             temp: 0,
@@ -626,6 +627,7 @@ fn boxed_values_released_on_composition_and_spare_s1() {
     {
         let compose_err_first = ActionFn {
             name: "compose_err_first".into(),
+            params: Vec::new(),
             temps: vec![Ty::Val],
             body: Stmt::Let {
                 temp: 0,
@@ -642,6 +644,7 @@ fn boxed_values_released_on_composition_and_spare_s1() {
 
         let compose_err_second = ActionFn {
             name: "compose_err_second".into(),
+            params: Vec::new(),
             temps: vec![Ty::Val],
             body: Stmt::Let {
                 temp: 0,

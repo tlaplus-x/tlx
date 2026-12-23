@@ -32,8 +32,9 @@ pub(crate) struct FnProg {
     pub(super) budgeted: bool,
 }
 
-/// A compiled action.
+/// A compiled action or parameterized action template.
 pub struct ActionProg {
+    pub(super) params: Vec<(expr::Slot, Ty)>,
     pub(super) body: StmtF,
     pub(super) frame: FrameSize,
     pub(super) consts: Box<[u64]>,
@@ -244,8 +245,9 @@ impl Program {
     fn verified_action(&self, typing: &Typing, f: &ActionFn) -> Result<ActionProg, NotCovered> {
         let mut c = expr::Compiler::new(typing, &f.temps, &self.funcs);
         c.scoped_state = f.body.has_composition();
+        let params = f.params.iter().map(|t| (c.slots[*t as usize], f.temps[*t as usize])).collect();
         let body = c.stmt(&f.body).map_err(|e| self.explain(typing, e))?;
-        Ok(ActionProg { body, frame: c.frame_size(), consts: c.take_consts() })
+        Ok(ActionProg { params, body, frame: c.frame_size(), consts: c.take_consts() })
     }
 
     pub fn predicate(&self, typing: &Typing, p: &PredFn) -> Result<PredProg, NotCovered> {

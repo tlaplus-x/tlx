@@ -306,11 +306,13 @@ fn native_stack_frame_budgets_guard_cgen_and_jit() {
     let typing = Typing::new(layout);
     let init = ActionFn {
         name: Arc::from("Init"),
+        params: vec![],
         temps: vec![],
         body: Stmt::Assign { var: 0, value: Expr::new(Ty::Enc(0), ExprKind::Const(Value::tuple(vec![]))), body: Box::new(Stmt::Emit) },
     };
     let act = ActionFn {
         name: Arc::from("Next"),
+        params: vec![],
         temps: vec![],
         body: Stmt::Assign { var: 0, value: Expr::new(Ty::Enc(0), ExprKind::Var(0)), body: Box::new(Stmt::Emit) },
     };
@@ -343,11 +345,13 @@ fn native_stack_frame_budgets_guard_cgen_and_jit() {
     let wrap_typing = Typing::new(wrap_layout);
     let wrap_init = ActionFn {
         name: Arc::from("Init"),
+        params: vec![],
         temps: vec![],
         body: Stmt::Assign { var: 0, value: Expr::new(Ty::Enc(0), ExprKind::Const(Value::tuple(vec![]))), body: Box::new(Stmt::Emit) },
     };
     let wrap_act = ActionFn {
         name: Arc::from("Next"),
+        params: vec![],
         temps: vec![],
         body: Stmt::Assign { var: 0, value: Expr::new(Ty::Enc(0), ExprKind::Var(0)), body: Box::new(Stmt::Emit) },
     };
@@ -381,6 +385,7 @@ fn native_stack_frame_budgets_guard_cgen_and_jit() {
     let guard_ok = Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, big_len, Expr::new(Ty::Int, ExprKind::Const(Value::Int(0)))));
     let act2 = ActionFn {
         name: Arc::from("BigTemp"),
+        params: vec![],
         temps: vec![],
         body: Stmt::Guard {
             cond: guard_ok,
@@ -413,6 +418,7 @@ fn native_stack_frame_budgets_guard_cgen_and_jit() {
         let name = format!("Act{i}");
         mod_acts.push(Some(ActionFn {
             name: Arc::from(name.as_str()),
+            params: vec![],
             temps: vec![],
             body: Stmt::Assign { var: 0, value: Expr::new(Ty::Enc(0), ExprKind::Var(0)), body: Box::new(Stmt::Emit) },
         }));

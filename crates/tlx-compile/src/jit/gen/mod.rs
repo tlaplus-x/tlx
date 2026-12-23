@@ -43,7 +43,7 @@ const INLINE_WORDS: usize = 16;
 pub(crate) enum Kind {
     /// `(h, cx) -> i32`, emits from a zeroed local next state.
     Init,
-    /// `(h, cx, s0) -> i32`, emits from a local next state.
+    /// `(h, cx, s0, s1, act_id, params) -> i32`, emits into `s1`.
     Action,
     /// `(h, cx, s0) -> i32`: 1 / 0 / error.
     Invariant,
@@ -61,6 +61,7 @@ impl Kind {
             Kind::Action => {
                 s.params.extend((0..4).map(|_| AbiParam::new(I64)));
                 s.params.push(AbiParam::new(I32));
+                s.params.push(AbiParam::new(I64));
             }
             Kind::Invariant => s.params.extend((0..3).map(|_| AbiParam::new(I64))),
             Kind::ActionProperty => s.params.extend((0..4).map(|_| AbiParam::new(I64))),
@@ -199,6 +200,8 @@ pub(crate) struct Gen<'c, 't, 'f> {
     pub(super) s1: Value,
     /// Action index parameter (i32) passed to `host->emit` for `Kind::Action`.
     pub(super) act_id: Value,
+    /// Action template parameter-row pointer (i64) for `Kind::Action` (`0` if none).
+    pub(super) act_params: Value,
     /// Whether this `Kind::Action` call has emitted at least one state (i32 0/1).
     pub(super) emitted: Option<Variable>,
     /// Compiled functions: call depth, budget counter, parameters, result.
@@ -291,6 +294,7 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
         };
         let (mut h, mut hcx, mut s0, mut s1, mut depth, mut calls, mut out) = (zero, zero, zero, zero, zero, zero, zero);
         let mut act_id = b.ins().iconst(I32, 0);
+        let mut act_params = zero;
         let mut params = Vec::new();
         match kind {
             Kind::Init => {
@@ -298,7 +302,7 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
                 s1 = alloc_state_slot(&mut b);
             }
             Kind::Action => {
-                (h, hcx, s0, s1, act_id) = (p[0], p[1], p[2], p[3], p[4]);
+                (h, hcx, s0, s1, act_id, act_params) = (p[0], p[1], p[2], p[3], p[4], p[5]);
                 // Charge the `s1` frame allocated by `tlx_next` / `tlx_next_all`
                 // so the combined dispatcher + action frame obeys `stack_limit`.
                 match words
@@ -337,6 +341,7 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
             s0,
             s1,
             act_id,
+            act_params,
             emitted,
             depth,
             calls,
@@ -705,6 +710,38 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
     /// Body of an action / Init function (emits into `s1`).
     pub(super) fn action(&mut self, f: &ActionFn) -> R<()> {
         self.set_temps(&f.temps);
+        if !f.params.is_empty() {
+            let base = self.act_params;
+            let mut off = 0usize;
+            for &p in &f.params {
+                let ty = f.temps[p as usize];
+                let v = match ty {
+                    Ty::Bool => {
+                        let byte_off = self.checked_word_offset(off);
+                        let w = self.b.ins().load(I64, cranelift_codegen::ir::MemFlags::trusted().with_readonly(), base, byte_off);
+                        let nz = self.b.ins().icmp_imm(IntCC::NotEqual, w, 0);
+                        off += 1;
+                        self.b.ins().uextend(I64, nz)
+                    }
+                    Ty::Int => {
+                        let byte_off = self.checked_word_offset(off);
+                        off += 1;
+                        self.b.ins().load(I64, cranelift_codegen::ir::MemFlags::trusted().with_readonly(), base, byte_off)
+                    }
+                    Ty::Enc(sid) => {
+                        let byte_off = self.checked_word_offset(off);
+                        off += self.cx.ty.words(sid) as usize;
+                        if byte_off == 0 {
+                            base
+                        } else {
+                            self.b.ins().iadd_imm(base, i64::from(byte_off))
+                        }
+                    }
+                    Ty::Val => return no("boxed action parameter"),
+                };
+                self.vals[p as usize] = Some(v);
+            }
+        }
         self.stmt(&f.body)?;
         if let Some(v) = self.emitted {
             let e = self.b.use_var(v);

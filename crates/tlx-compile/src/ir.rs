@@ -744,12 +744,86 @@ pub struct FnDef {
     pub budgeted: bool,
 }
 
-/// A lowered action instance.
+/// A lowered action instance or parameterized action template.
 #[derive(Clone, Debug)]
 pub struct ActionFn {
     pub name: Arc<str>,
+    /// Parameter temporaries initialized from the caller's parameter row on
+    /// entry (empty for `Init`, VIEW, and unparameterized actions).
+    pub params: Vec<Temp>,
     pub temps: Vec<Ty>,
     pub body: Stmt,
+}
+
+/// Sentinel template index in native dispatch tables for an unlowered or
+/// non-native logical action (`ARCH-07`).
+pub const NO_TEMPLATE: u32 = u32::MAX;
+
+/// Shared logical-action-to-template dispatch plan (`ARCH-07`, `ARCH-08`).
+///
+/// Maps each logical `ActionId` (`0..entries.len()`) to an action template
+/// index in `Program::actions` (`Some((template_idx, param_offset_words))`) or
+/// `None` when the logical action was not lowered and runs in the interpreter.
+/// Parameter rows are packed tightly in `param_words` in `ActionFn::params`
+/// order using [`Self::param_word_width`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActionDispatch {
+    /// Per logical action (`0..N`): `Some((template_idx, param_offset_words))`.
+    pub entries: Vec<Option<(u32, u32)>>,
+    /// Flat row-major encoded parameter words referenced by `entries`.
+    pub param_words: Vec<u64>,
+}
+
+impl ActionDispatch {
+    /// 1:1 unparameterized dispatch for `actions` (each `Some` maps to itself
+    /// at offset 0; each `None` maps to `None`).
+    pub fn identity(actions: &[Option<ActionFn>]) -> Self {
+        let entries = actions.iter().enumerate().map(|(i, a)| a.as_ref().map(|_| (i as u32, 0))).collect();
+        Self { entries, param_words: Vec::new() }
+    }
+
+    /// Number of logical actions.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Whether `self` is the exact 1:1 unparameterized identity mapping for
+    /// `templates` (so backends can use the direct inline/table fast paths).
+    pub fn is_identity_for(&self, templates: &[Option<ActionFn>]) -> bool {
+        if self.entries.len() != templates.len() || !self.param_words.is_empty() {
+            return false;
+        }
+        self.entries.iter().zip(templates).enumerate().all(|(i, (entry, tpl))| match (entry, tpl) {
+            (Some((t, 0)), Some(f)) => *t as usize == i && f.params.is_empty(),
+            (None, None) => true,
+            _ => false,
+        })
+    }
+
+    /// Encoded parameter-row width (in `u64` words) for one parameter type
+    /// (`None` for boxed `Ty::Val`, which is not valid in parameter rows).
+    pub fn param_word_width(typing: &crate::types::Typing, ty: Ty) -> Option<usize> {
+        match ty {
+            Ty::Bool | Ty::Int => Some(1),
+            Ty::Enc(sid) => Some(typing.words(sid) as usize),
+            Ty::Val => None,
+        }
+    }
+
+    /// Total parameter-row width (in `u64` words) for action template `f`.
+    pub fn action_row_words(typing: &crate::types::Typing, f: &ActionFn) -> Option<usize> {
+        let mut total = 0usize;
+        for &p in &f.params {
+            let ty = *f.temps.get(p as usize)?;
+            let w = Self::param_word_width(typing, ty)?;
+            total = total.checked_add(w)?;
+        }
+        Some(total)
+    }
 }
 
 /// A lowered predicate (invariant over a state, action property over a

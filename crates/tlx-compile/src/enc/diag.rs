@@ -33,7 +33,11 @@ pub(super) fn dump_ir<'a>(
         } else {
             let mut out = String::new();
             crate::ir_fmt::stmt(&f.body, 0, &mut out);
-            emit(Topic::Ir, format_args!("action {} (temps {:?})\n{out}", f.name, f.temps));
+            if f.params.is_empty() {
+                emit(Topic::Ir, format_args!("action {} (temps {:?})\n{out}", f.name, f.temps));
+            } else {
+                emit(Topic::Ir, format_args!("action {} (params {:?}, temps {:?})\n{out}", f.name, f.params, f.temps));
+            }
         }
     }
     for p in preds.filter(|p| all || &*p.name == name) {
@@ -50,22 +54,45 @@ pub(super) fn dump_ir<'a>(
 /// Log the layout size, typed coverage of the actions, the model's notes
 /// and (`TLX_COVERAGE`) the histogram of boxed / interpreted IR nodes.
 pub(super) fn log_coverage(m: &EncModel) {
-    let covs: Vec<Coverage> = m.actions.iter().flatten().map(|f| Coverage::of_stmt(&f.body)).collect();
-    let typed = covs.iter().filter(|c| c.fully_typed()).count();
-    let (nodes, boxed, interp) = covs.iter().fold((0, 0, 0), |a, c| (a.0 + c.nodes, a.1 + c.boxed, a.2 + c.interp));
-    emit(
-        Topic::Compile,
-        format_args!(
-            "layout: {} words; {}/{} actions lowered, {} fully typed; IR nodes {} ({} boxed, {} interpreter)",
-            m.layout.words,
-            m.lowered_actions(),
-            m.action_names().len(),
-            typed,
-            nodes,
-            boxed,
-            interp
-        ),
-    );
+    let tpl_covs: Vec<Option<Coverage>> = m.actions.iter().map(|a| a.as_ref().map(|f| Coverage::of_stmt(&f.body))).collect();
+    let typed = m
+        .action_dispatch
+        .entries
+        .iter()
+        .filter(|e| e.is_some_and(|(t, _)| tpl_covs[t as usize].as_ref().is_some_and(Coverage::fully_typed)))
+        .count();
+    let (nodes, boxed, interp) = tpl_covs.iter().flatten().fold((0, 0, 0), |a, c| (a.0 + c.nodes, a.1 + c.boxed, a.2 + c.interp));
+    let n_logical = m.action_names().len();
+    if m.actions.len() < n_logical {
+        emit(
+            Topic::Compile,
+            format_args!(
+                "layout: {} words; {}/{} actions lowered ({} templates), {} fully typed; IR nodes {} ({} boxed, {} interpreter)",
+                m.layout.words,
+                m.lowered_actions(),
+                n_logical,
+                m.actions.len(),
+                typed,
+                nodes,
+                boxed,
+                interp
+            ),
+        );
+    } else {
+        emit(
+            Topic::Compile,
+            format_args!(
+                "layout: {} words; {}/{} actions lowered, {} fully typed; IR nodes {} ({} boxed, {} interpreter)",
+                m.layout.words,
+                m.lowered_actions(),
+                n_logical,
+                typed,
+                nodes,
+                boxed,
+                interp
+            ),
+        );
+    }
     for (what, preds) in [("invariants", &m.invariants), ("action properties", &m.aprops)] {
         let (n, b, i) = preds.iter().fold((0, 0, 0), |a, p| {
             let mut c = Coverage::default();

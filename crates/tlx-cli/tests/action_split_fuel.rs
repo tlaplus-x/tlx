@@ -337,3 +337,153 @@ InvOk == y <= 500
         assert!(out.text().contains("The coverage statistics at"), "split-500 ok ({mode}): missing coverage section\n{}", out.text());
     }
 }
+
+/// All 5 rows of upstream large constant-`\E` split scaling (`1..40000`,
+/// `1..200 \X 1..200`, dynamic `1..(40000 + x)`, `y' \in 1..40000`, `1..4000`)
+/// must complete quickly (`< 5 s`) and agree with `-tlc -interp` across
+/// closure (`TLX_NO_NATIVE=1`), Cranelift JIT (`TLX_JIT=only`), and C
+/// (`TLX_JIT=0 TLX_NATIVE_SYNC=1`).
+#[test]
+fn large_const_exists_action_templates_all_rows_and_backends() {
+    use std::time::Instant;
+
+    let rows: &[(&str, &str)] = &[
+        ("row1_1_40000", r"\E p \in 1..40000 : x < 2 /\ y' = p /\ x' = x + 1"),
+        ("row2_200x200", r"\E a \in 1..200, b \in 1..200 : x < 2 /\ y' = a * 200 + b /\ x' = x + 1"),
+        ("row3_dynamic_bound", r"\E p \in 1..(40000 + x) : x < 2 /\ y' = p /\ x' = x + 1"),
+        ("row4_prime_in", r"x < 2 /\ y' \in 1..40000 /\ x' = x + 1"),
+        ("row5_1_4000", r"\E p \in 1..4000 : x < 2 /\ y' = p /\ x' = x + 1"),
+    ];
+    let modes: &[(&str, &[&str], &[(&str, &str)])] = &[
+        ("tlc-interp", &["-tlc", "-interp"], &[]),
+        ("tlc-closure", &["-tlc", "-compile"], &[("TLX_NO_NATIVE", "1")]),
+        ("tlc-jit", &["-tlc", "-compile"], &[("TLX_JIT", "only")]),
+        ("tlc-c", &["-tlc", "-compile"], &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1")]),
+    ];
+
+    for &(label, next_body) in rows {
+        let tla = format!(
+            "\
+---- MODULE M ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+Next == {next_body}
+Inv == y = 0
+====
+"
+        );
+        let dir = tlx_testkit::TempDir::with_spec(&format!("tpl-{label}"), &tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+        for &(mode, args, envs) in modes {
+            let t0 = Instant::now();
+            let out = run_check(&dir, &["-deadlock"], args, envs);
+            let elapsed = t0.elapsed();
+            assert_eq!(out.code, 12, "{label} ({mode}): expected exit 12\n{}", out.text());
+            assert!(out.text().contains("Invariant Inv is violated."), "{label} ({mode}): missing violation\n{}", out.text());
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "{label} ({mode}) took {:.2}s (expected < 5s)\n{}",
+                elapsed.as_secs_f64(),
+                out.text()
+            );
+        }
+    }
+}
+
+/// Disjunctive `\E p \in 1..1000 : (A1(p) \/ A2(p))` `-coverage` and named
+/// counterexample trace-header parity, plus 3-binder (`0..19^3`), model-value /
+/// string constant sets, mixed-mode host-region template, and layout-widening
+/// template reuse across closure, JIT, C, and `TLX_PARANOID=1`.
+#[test]
+fn action_template_disjunctive_coverage_trace_and_perturbations() {
+    let modes: &[(&str, &[&str], &[(&str, &str)])] = &[
+        ("tlc-interp", &["-tlc", "-interp"], &[]),
+        ("tlc-closure", &["-tlc", "-compile"], &[("TLX_NO_NATIVE", "1")]),
+        ("tlc-jit", &["-tlc", "-compile"], &[("TLX_JIT", "only")]),
+        ("tlc-c", &["-tlc", "-compile"], &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1")]),
+    ];
+
+    // 1. Disjunctive `\E p \in 1..1000 : (A1(p) \/ A2(p))`: trace header + `-coverage`.
+    let tla_disj = "\
+---- MODULE M ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+A1(p) == x = 0 /\\ x' = 1 /\\ y' = p
+A2(p) == x = 0 /\\ x' = 2 /\\ y' = p + 1000
+Next == \\E p \\in 1..1000 : A1(p) \\/ A2(p)
+InvNoA2 == x # 2
+InvOk == y <= 2000
+====
+";
+    let dir_trace = tlx_testkit::TempDir::with_spec("tpl-disj-trace", tla_disj, "INIT Init\nNEXT Next\nINVARIANT InvNoA2\n");
+    for &(mode, args, envs) in modes {
+        let out = run_check(&dir_trace, &["-deadlock"], args, envs);
+        assert_eq!(out.code, 12, "disj trace ({mode})\n{}", out.text());
+        assert!(out.text().contains("<A2(1) line "), "disj trace ({mode}): missing <A2(1) line ...> header\n{}", out.text());
+    }
+
+    let dir_cov = tlx_testkit::TempDir::with_spec("tpl-disj-cov", tla_disj, "INIT Init\nNEXT Next\nINVARIANT InvOk\n");
+    let extract_cov =
+        |text: &str| -> Vec<String> { text.lines().filter(|l| l.contains("<A1") || l.contains("<A2")).map(str::to_string).collect() };
+    let mut expected_cov: Option<Vec<String>> = None;
+    for &(mode, args, envs) in modes {
+        let out = run_check(&dir_cov, &["-deadlock", "-coverage", "1"], args, envs);
+        assert_eq!(out.code, 0, "disj coverage ({mode})\n{}", out.text());
+        assert!(out.text().contains("2001 distinct states found"), "disj coverage ({mode}): distinct mismatch\n{}", out.text());
+        assert!(out.text().contains("The coverage statistics at"), "disj coverage ({mode}): missing coverage\n{}", out.text());
+        let cov_lines = extract_cov(&out.text());
+        assert!(!cov_lines.is_empty(), "disj coverage ({mode}): missing A1/A2 coverage lines\n{}", out.text());
+        if let Some(ref want) = expected_cov {
+            assert_eq!(&cov_lines, want, "disj coverage ({mode}): coverage lines diverged from interp");
+        } else {
+            expected_cov = Some(cov_lines);
+        }
+    }
+
+    // 2. 3-binder `0..19^3` (8,000 logical actions).
+    let tla_3d = "\
+---- MODULE M ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+Next == \\E a \\in 0..19, b \\in 0..19, c \\in 0..19 : x = 0 /\\ x' = 1 /\\ y' = a * 400 + b * 20 + c
+Inv == y = 0
+====
+";
+    let dir_3d = tlx_testkit::TempDir::with_spec("tpl-3binder", tla_3d, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    for &(mode, args, envs) in modes {
+        let out = run_check(&dir_3d, &["-deadlock"], args, envs);
+        assert_eq!(out.code, 12, "3-binder ({mode})\n{}", out.text());
+        assert!(out.text().contains("Invariant Inv is violated."), "3-binder ({mode})\n{}", out.text());
+    }
+
+    // 3. Model-value + string constant sets + mixed-mode host region + layout widening.
+    let tla_misc = "\
+---- MODULE M ----
+EXTENDS Integers, Sequences, FiniteSets, TLC
+CONSTANT Nodes
+VARIABLES step, bag, tag, y
+Init == step = 0 /\\ bag = {} /\\ tag = \"init\" /\\ y = 0
+Fill == \\E n \\in Nodes, s \\in {\"a\", \"b\"} :
+          step < 3 /\\ step' = step + 1 /\\ bag' = bag \\cup {n} /\\ tag' = s /\\ y' = Len(ToString(step)) + Cardinality(bag)
+Next == Fill
+Inv == Cardinality(bag) <= 6
+====
+";
+    let cfg_misc = "CONSTANT Nodes = {n1, n2, n3, n4, n5, n6}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let dir_misc = tlx_testkit::TempDir::with_spec("tpl-misc", tla_misc, cfg_misc);
+    let interp_misc = run_check(&dir_misc, &["-deadlock"], &["-tlc", "-interp"], &[]);
+    assert_eq!(interp_misc.code, 0, "misc interp\n{}", interp_misc.text());
+    let distinct_line =
+        interp_misc.text().lines().find(|l| l.contains("distinct states found")).expect("distinct line in interp output").to_string();
+    for &(mode, args, envs) in &[
+        ("closure", &["-tlc", "-compile"][..], &[("TLX_NO_NATIVE", "1"), ("TLX_PARANOID", "1")][..]),
+        ("jit", &["-tlc", "-compile"], &[("TLX_JIT", "only"), ("TLX_PARANOID", "1")]),
+        ("c", &["-tlc", "-compile"], &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1"), ("TLX_PARANOID", "1")]),
+    ] {
+        let out = run_check(&dir_misc, &["-deadlock"], args, envs);
+        assert_eq!(out.code, 0, "misc ({mode})\n{}", out.text());
+        assert!(out.text().contains(&distinct_line), "misc ({mode}) expected {distinct_line:?}\n{}", out.text());
+    }
+}

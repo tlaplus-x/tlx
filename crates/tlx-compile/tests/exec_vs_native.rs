@@ -1106,7 +1106,7 @@ fn except_index_error_in_index() {
             value,
         };
         let body = Stmt::Assign { var: 0, value: Expr::new(Ty::Enc(f), except), body: Box::new(Stmt::Emit) };
-        actions[0] = Some(ActionFn { name: "Bad".into(), temps: Vec::new(), body });
+        actions[0] = Some(ActionFn { name: "Bad".into(), params: Vec::new(), temps: Vec::new(), body });
     });
     assert!(h.not_native().is_empty(), "{:?}", h.not_native());
     let rep = h.run_reachable(10);
@@ -1472,4 +1472,9 @@ fn table_driven_dispatch_40_exec_vs_native() {
         assert_eq!(got.outcome, Outcome::Ok, "{label} sparse 40-action paranoid");
         assert_eq!(got.stats.distinct, interp.stats.distinct, "{label} distinct mismatch");
     }
+}
+
+#[test]
+fn action_template_40000_single_template_exact_action_ids() {
+    crate::action_templates::assert_40000_single_template_exact_action_ids();
 }

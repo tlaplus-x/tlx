@@ -50,7 +50,8 @@ use super::mixed::FastRegions;
 use super::native::{self, NativeHandle};
 use crate::exec::fast;
 use crate::exec::memo::MemoScope;
-use crate::ir::{ActionFn, PredFn, Stmt};
+use crate::ir::{ActionDispatch, ActionFn, PredFn, Stmt};
+use crate::lower::templates::LoweredActions;
 use crate::lower::Lowerer;
 use crate::settings::{Inject, Settings};
 use crate::types::Typing;
@@ -61,30 +62,17 @@ use view::View;
 pub use words::StateWords;
 use words::{recycle_batch, BatchLease, StateBatch};
 
-/// Lowered Init (None if it is interpreted) and actions (None for each
-/// interpreted one), with a note on each that could not be lowered.
-/// Actions whose shape dependencies did not change are imported from `reuse`.
+/// Lowered Init (None if it is interpreted) and action templates (`K <= N`
+/// templates + shared `ActionDispatch` over `0..N` logical actions).
 fn lower_init_and_actions(
     lw: &mut Lowerer,
     base: &InterpModel,
-    mut reuse: Option<&mut super::cache::ReuseSession<'_>>,
+    reuse: Option<&mut super::cache::ReuseSession<'_>>,
     notes: &mut Vec<String>,
-) -> (Option<ActionFn>, Vec<Option<ActionFn>>, u64) {
+) -> (Option<ActionFn>, LoweredActions) {
     let init = lw.lower_init(base.init_expr()).map_err(|e| notes.push(format!("Init interpreted: {}", e.0))).ok();
-    let mut reused = 0u64;
-    let actions = base
-        .actions()
-        .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            if let Some(f) = reuse.as_deref_mut().and_then(|r| r.reuse_action(i, lw)) {
-                reused += 1;
-                return Some(f);
-            }
-            lw.lower_action(a).map_err(|e| notes.push(format!("action {} interpreted: {}", a.name, e.0))).ok()
-        })
-        .collect();
-    (init, actions, reused)
+    let actions = lw.lower_actions_templated(base.actions(), reuse, notes);
+    (init, actions)
 }
 
 /// Error message of a run stopped by a layout miss.
@@ -157,7 +145,12 @@ pub struct EncModel {
     pub(super) escape: Option<super::escape::Escape>,
     pub layout: Arc<Layout>,
     pub(super) typing: Typing,
+    /// Lowered action templates (`len == K <= N`); logical action `i` maps
+    /// through `action_dispatch.entries[i]` to `(tpl_idx, param_offset)`.
     pub(super) actions: Vec<Option<ActionFn>>,
+    pub(super) action_dispatch: ActionDispatch,
+    /// Parameter-row width in `u64` words for each action template `0..K`.
+    pub(super) template_row_words: Vec<usize>,
     pub(super) invariants: Vec<PredFn>,
     pub(super) aprops: Vec<PredFn>,
     /// Liveness atoms compiled after the invariants and action properties:
@@ -298,7 +291,8 @@ impl EncModel {
         let mut reuse = cache
             .as_deref()
             .and_then(|c| c.begin(&mut lw, &layout.vars, &def_shapes, base.actions().len(), total_invariants, total_aprops));
-        let (init, actions, reused_actions) = lower_init_and_actions(&mut lw, &base, reuse.as_mut(), &mut notes);
+        let (init, lowered_actions) = lower_init_and_actions(&mut lw, &base, reuse.as_mut(), &mut notes);
+        let LoweredActions { templates: actions, dispatch: action_dispatch, meta: action_meta, reused: reused_actions } = lowered_actions;
         let mut reused_preds = 0u64;
         let mut invariants: Vec<PredFn> = Vec::with_capacity(total_invariants);
         for (e, n) in base.invariant_exprs().iter().zip(base.invariant_names()) {
@@ -400,7 +394,14 @@ impl EncModel {
         let mut pred_exec_ok: Vec<bool> = invariants.iter().map(&pred_ok).collect();
         let mut aprop_exec_ok: Vec<bool> = aprops.iter().map(pred_ok).collect();
         tlx_runtime::stats::add_secs("IR lowering", lowering_start.elapsed());
-        let verified = crate::verify::enforce(crate::verify::Program::new(&lw.typing, init.as_ref(), &actions, &invariants, &aprops));
+        let verified = crate::verify::enforce(crate::verify::Program::with_dispatch(
+            &lw.typing,
+            init.as_ref(),
+            &actions,
+            &action_dispatch,
+            &invariants,
+            &aprops,
+        ));
         let fast = match &verified {
             Ok(p) => fast::Compiled::from_verified(p, &mut notes),
             Err(e) => {
@@ -442,7 +443,9 @@ impl EncModel {
                     &lw,
                     super::cache::CompiledItems {
                         def_shapes: &def_shapes,
+                        n_logical_actions: action_dispatch.len(),
                         actions: &actions,
+                        action_meta: &action_meta,
                         invariants: &invariants,
                         aprops: &aprops,
                         live_action_sub_total: &live_action_sub_total,
@@ -450,12 +453,19 @@ impl EncModel {
                 );
             }
         }
-        let irreversible_actions =
-            settings.escape.then(|| actions.iter().map(|a| a.as_ref().is_some_and(|f| lw.stmt_volatile_beyond_output(&f.body))).collect());
-        let can_fuse_actions = !actions.is_empty()
+        let irreversible_actions = settings.escape.then(|| {
+            let tpl_irrev: Vec<bool> =
+                actions.iter().map(|a| a.as_ref().is_some_and(|f| lw.stmt_volatile_beyond_output(&f.body))).collect();
+            action_dispatch.entries.iter().map(|e| e.is_some_and(|(t, _)| tpl_irrev[t as usize])).collect()
+        });
+        let n_logical_actions = action_dispatch.len();
+        let can_fuse_actions = n_logical_actions > 0
             && native.as_deref().is_some_and(|n| {
-                n.has.actions.len() == actions.len()
-                    && (0..actions.len()).all(|i| n.has.actions[i] && !n.has.mixed_actions[i] && !prints[i])
+                n.has.actions.len() == n_logical_actions
+                    && (0..n_logical_actions).all(|i| {
+                        let tpl_prints = action_dispatch.entries[i].is_some_and(|(t, _)| prints[t as usize]);
+                        n.has.actions[i] && !n.has.mixed_actions[i] && !tpl_prints
+                    })
             });
         let n_user_invs = base.invariant_names().len().min(invariants.len());
         let pure_native_inv_prefix = native.as_deref().map_or(0, |n| {
@@ -574,6 +584,8 @@ impl EncModel {
                 }
                 _ => false,
             };
+        let template_row_words: Vec<usize> =
+            actions.iter().map(|a| a.as_ref().and_then(|f| ActionDispatch::action_row_words(&typing, f)).unwrap_or(0)).collect();
         EncModel {
             escape,
             fp,
@@ -582,6 +594,8 @@ impl EncModel {
             layout,
             typing,
             actions,
+            action_dispatch,
+            template_row_words,
             invariants,
             aprops,
             live_state,
@@ -625,8 +639,40 @@ impl EncModel {
         }
     }
 
+    /// Total logical actions exposed by `base.actions()`.
+    #[inline]
+    pub(super) fn action_count(&self) -> usize {
+        self.action_dispatch.len()
+    }
+
+    /// Number of compiled action templates (`K <= action_count()`).
+    pub fn action_template_count(&self) -> usize {
+        self.actions.len()
+    }
+
+    /// `(template_idx, param_offset_words)` for logical action `i`.
+    #[inline]
+    pub(super) fn template_for(&self, i: usize) -> Option<(usize, usize)> {
+        self.action_dispatch.entries.get(i).copied().flatten().map(|(t, o)| (t as usize, o as usize))
+    }
+
+    #[inline]
+    pub(super) fn action_is_lowered(&self, i: usize) -> bool {
+        self.template_for(i).is_some_and(|(t, _)| self.actions[t].is_some())
+    }
+
+    #[inline]
+    pub(super) fn action_exec_ok(&self, i: usize) -> bool {
+        self.template_for(i).is_some_and(|(t, _)| self.exec_ok[t])
+    }
+
+    #[inline]
+    pub(super) fn action_prints(&self, i: usize) -> bool {
+        self.template_for(i).is_some_and(|(t, _)| self.prints[t])
+    }
+
     pub(super) fn lowered_actions(&self) -> usize {
-        self.actions.iter().filter(|a| a.is_some()).count()
+        self.action_dispatch.entries.iter().filter(|e| e.is_some()).count()
     }
 
     /// This model follows a layout-miss restart of the run (the driver): its

@@ -409,7 +409,7 @@ fn calls_and_recursive_signatures() {
 #[test]
 fn state_scope_emit_and_repeat() {
     let t = typing();
-    let action = |body| ActionFn { name: "test".into(), temps: vec![], body };
+    let action = |body| ActionFn { name: "test".into(), params: vec![], temps: vec![], body };
     assert!(super::action(&t, &action(Stmt::Emit), Context::Action).unwrap_err().contains("unassigned"));
     assert!(super::action(&t, &action(Stmt::Count(0)), Context::Action).unwrap_err().contains("outside"));
     let p = PredFn {
@@ -450,7 +450,7 @@ fn region_inputs_outputs_and_state_contract() {
 #[test]
 fn verified_program_rejects_before_backend_construction() {
     let t = typing();
-    let a = [Some(ActionFn { name: "broken".into(), temps: vec![], body: Stmt::Emit })];
+    let a = [Some(ActionFn { name: "broken".into(), params: vec![], temps: vec![], body: Stmt::Emit })];
     assert!(Program::new(&t, None, &a, &[], &[]).is_err());
     assert!(std::panic::catch_unwind(|| enforce::<()>(Err("malformed IR".into()))).is_err());
 }
@@ -493,7 +493,12 @@ fn recursive_calls_propagate_state_requirements() {
     reject(&t, e, "callee reads unassigned");
     t.funcs[1].body = Expr::new(Ty::Enc(0), ExprKind::Var(0));
     t.funcs_changed();
-    let init = ActionFn { name: "init".into(), temps: vec![], body: Stmt::Assign { var: 0, value: call, body: Box::new(Stmt::Emit) } };
+    let init = ActionFn {
+        name: "init".into(),
+        params: vec![],
+        temps: vec![],
+        body: Stmt::Assign { var: 0, value: call, body: Box::new(Stmt::Emit) },
+    };
     assert!(action(&t, &init, Context::Init).unwrap_err().contains("callee reads unavailable"));
 }
 
@@ -520,6 +525,7 @@ fn composition_assignment_contracts() {
     let step = || Stmt::Assign { var: 0, value: int(), body: Box::new(Stmt::Emit) };
     let action = |assigned| ActionFn {
         name: "compose".into(),
+        params: vec![],
         temps: vec![],
         body: Stmt::Compose {
             first: Box::new(step()),
@@ -568,6 +574,7 @@ fn if_and_then_stmt_contracts() {
     let path = |assigned, rest| ComposePath { assigned, rest };
     let ok = ActionFn {
         name: "then_ok".into(),
+        params: vec![],
         temps: vec![],
         body: Stmt::Then {
             first: Box::new(Stmt::If { cond: boolean(), then: Box::new(assign0(Stmt::Emit)), els: Box::new(assign0(Stmt::Emit)) }),
@@ -579,6 +586,7 @@ fn if_and_then_stmt_contracts() {
     // Multi-mask `Then` with distinct masks is accepted.
     let multi_ok = ActionFn {
         name: "then_multi_ok".into(),
+        params: vec![],
         temps: vec![],
         body: Stmt::Then {
             first: Box::new(Stmt::If { cond: boolean(), then: Box::new(assign0(Stmt::Emit)), els: Box::new(Stmt::Emit) }),
@@ -590,19 +598,25 @@ fn if_and_then_stmt_contracts() {
     // Duplicate masks in `Then` are rejected.
     let dup_mask = ActionFn {
         name: "then_dup_mask".into(),
+        params: vec![],
         temps: vec![],
         body: Stmt::Then { first: Box::new(assign0(Stmt::Emit)), paths: vec![path(vec![true], Stmt::Emit), path(vec![true], Stmt::Emit)] },
     };
     assert!(super::action(&t, &dup_mask, Context::Action).unwrap_err().contains("duplicate"));
 
     // Empty paths in `Then` are rejected.
-    let empty_paths =
-        ActionFn { name: "then_empty".into(), temps: vec![], body: Stmt::Then { first: Box::new(Stmt::Stop), paths: vec![] } };
+    let empty_paths = ActionFn {
+        name: "then_empty".into(),
+        params: vec![],
+        temps: vec![],
+        body: Stmt::Then { first: Box::new(Stmt::Stop), paths: vec![] },
+    };
     assert!(super::action(&t, &empty_paths, Context::Action).unwrap_err().contains("without continuation"));
 
     // Non-deterministic `first` is rejected.
     let nondet = ActionFn {
         name: "then_nondet".into(),
+        params: vec![],
         temps: vec![],
         body: Stmt::Then {
             first: Box::new(Stmt::Branches(vec![assign0(Stmt::Emit), assign0(Stmt::Emit)])),
@@ -614,6 +628,7 @@ fn if_and_then_stmt_contracts() {
     // Wrong mask length is rejected.
     let bad_mask = ActionFn {
         name: "then_mask_len".into(),
+        params: vec![],
         temps: vec![],
         body: Stmt::Then { first: Box::new(assign0(Stmt::Emit)), paths: vec![path(vec![], Stmt::Emit)] },
     };
@@ -622,6 +637,7 @@ fn if_and_then_stmt_contracts() {
     // `first` emitting without assigning a promised variable is rejected.
     let missing_assign = ActionFn {
         name: "then_missing".into(),
+        params: vec![],
         temps: vec![],
         body: Stmt::Then {
             first: Box::new(Stmt::If { cond: boolean(), then: Box::new(assign0(Stmt::Emit)), els: Box::new(Stmt::Emit) }),
@@ -633,6 +649,7 @@ fn if_and_then_stmt_contracts() {
     // Temps bound inside `first` are not in scope in `rest`.
     let leaked_temp = ActionFn {
         name: "then_temp_leak".into(),
+        params: vec![],
         temps: vec![Ty::Bool],
         body: Stmt::Then {
             first: Box::new(Stmt::Let { temp: 0, value: boolean(), body: Box::new(assign0(Stmt::Emit)) }),
@@ -640,4 +657,59 @@ fn if_and_then_stmt_contracts() {
         },
     };
     assert!(super::action(&t, &leaked_temp, Context::Action).unwrap_err().contains("outside its definition scope"));
+}
+
+#[test]
+fn parameterized_action_and_dispatch_contracts() {
+    let t = typing();
+    let assign_param = |p| Stmt::Assign { var: 0, value: Expr::new(Ty::Int, ExprKind::Temp(p)), body: Box::new(Stmt::Emit) };
+
+    // Valid parameterized template with dispatch table.
+    let tpl = ActionFn { name: "tpl".into(), params: vec![0], temps: vec![Ty::Int], body: assign_param(0) };
+    super::action(&t, &tpl, Context::Action).unwrap();
+    let acts = [Some(tpl.clone())];
+    let good_dispatch = ActionDispatch { entries: vec![Some((0, 0)), Some((0, 1)), None], param_words: vec![1, 2] };
+    let prog = Program::with_dispatch(&t, None, &acts, &good_dispatch, &[], &[]).unwrap();
+    assert!(prog.uses_action_dispatch());
+    assert_eq!(prog.logical_action_count(), 3);
+    assert_eq!(prog.logical_action_template(0), Some((0, 0)));
+    assert_eq!(prog.logical_action_template(1), Some((0, 1)));
+    assert_eq!(prog.logical_action_template(2), None);
+
+    // Init may not declare action parameters.
+    assert!(super::action(&t, &tpl, Context::Init).unwrap_err().contains("cannot have parameters"));
+
+    // Duplicate parameter temp is rejected.
+    let dup = ActionFn { name: "dup".into(), params: vec![0, 0], temps: vec![Ty::Int], body: assign_param(0) };
+    assert!(super::action(&t, &dup, Context::Action).unwrap_err().contains("duplicate action parameter"));
+
+    // Boxed `Ty::Val` parameter is rejected.
+    let boxed = ActionFn {
+        name: "boxed".into(),
+        params: vec![0],
+        temps: vec![Ty::Val],
+        body: Stmt::Assign { var: 0, value: int(), body: Box::new(Stmt::Emit) },
+    };
+    assert!(super::action(&t, &boxed, Context::Action).unwrap_err().contains("boxed action parameter"));
+
+    // Out-of-bounds template index in dispatch is rejected.
+    let bad_tpl = ActionDispatch { entries: vec![Some((1, 0))], param_words: vec![1] };
+    assert!(Program::with_dispatch(&t, None, &acts, &bad_tpl, &[], &[]).err().unwrap().contains("template out of bounds"));
+
+    // Out-of-bounds parameter offset in dispatch is rejected.
+    let bad_off = ActionDispatch { entries: vec![Some((0, 2))], param_words: vec![1, 2] };
+    assert!(Program::with_dispatch(&t, None, &acts, &bad_off, &[], &[]).err().unwrap().contains("parameter slice out of bounds"));
+
+    // Non-zero offset for a 0-parameter template is rejected.
+    let zero_tpl = [Some(ActionFn {
+        name: "z".into(),
+        params: vec![],
+        temps: vec![],
+        body: Stmt::Assign { var: 0, value: int(), body: Box::new(Stmt::Emit) },
+    })];
+    let bad_zero_off = ActionDispatch { entries: vec![Some((0, 1))], param_words: vec![0] };
+    assert!(Program::with_dispatch(&t, None, &zero_tpl, &bad_zero_off, &[], &[]).err().unwrap().contains("non-zero parameter offset"));
+
+    // Program::new rejects parameterized templates when no dispatch is supplied.
+    assert!(Program::new(&t, None, &acts, &[], &[]).err().unwrap().contains("requires ActionDispatch"));
 }

@@ -1,6 +1,7 @@
 //! Static shape hints and the choice of definitions worth materializing.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 
 use tlx_eval::env::{Binding, Env};
 use tlx_eval::strings::StringMakers;
@@ -385,7 +386,12 @@ fn reachable_const_values(base: &InterpModel) -> Vec<Value> {
     use tlx_sema::hir::{DefKind, ExprKind as H, OpRef};
     let ip = &base.ip;
     let mut stack: Vec<hir::Expr> = vec![base.init_expr().clone()];
-    stack.extend(base.actions().iter().map(|a| a.expr.clone()));
+    let mut seen_action_exprs = HashSet::new();
+    for a in base.actions() {
+        if seen_action_exprs.insert(Arc::as_ptr(&a.expr.kind) as usize) {
+            stack.push(a.expr.clone());
+        }
+    }
     for es in [base.invariant_exprs(), base.constraint_exprs(), base.action_constraint_exprs(), base.action_property_exprs()] {
         stack.extend(es.iter().cloned());
     }

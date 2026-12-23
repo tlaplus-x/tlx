@@ -189,7 +189,7 @@ impl Model for EncModel {
         if let Some(r) = self.run_fused_successors(s, prio, probe, out) {
             return r;
         }
-        self.sweep_actions_dedup(s, 0..self.actions.len(), drain_actions, probe, out)
+        self.sweep_actions_dedup(s, 0..self.action_count(), drain_actions, probe, out)
     }
 
     fn prioritized_action_count(&self) -> usize {

@@ -328,22 +328,22 @@ impl Lowerer<'_> {
     /// directly with state values): ints, atoms, sets (bitsets over a reused
     /// universe), records and tuples of those.
     pub(super) fn fit_shape(&self, vals: &[Value]) -> Option<Shape> {
-        if vals.is_empty() || vals.iter().any(typed::has_non_reducible_lazy_set) {
+        let refs: Vec<&Value> = vals.iter().collect();
+        self.fit_shape_refs(&refs)
+    }
+
+    fn fit_shape_refs(&self, vals: &[&Value]) -> Option<Shape> {
+        if vals.is_empty() || vals.iter().any(|v| typed::has_non_reducible_lazy_set(v)) {
             return None;
         }
-        if let Some((lo, hi)) = int_bounds(vals) {
-            // Prefer an existing integer shape covering the values.
-            let t = &self.typing;
-            let covering = (0..t.num_shapes() as ShapeId)
-                .map(|sid| t.shape(sid))
-                .find(|s| matches!(s, Shape::Int { lo: a, hi: b } if *a <= lo && hi <= *b));
-            return Some(covering.cloned().unwrap_or(Shape::Int { lo, hi }));
+        if let Some((lo, hi)) = int_bounds(vals.iter().copied()) {
+            return Some(covering_int_shape(&self.typing, lo, hi));
         }
         if vals.iter().all(|v| matches!(v, Value::Bool(_))) {
             return Some(Shape::Bool);
         }
         if vals.iter().all(|v| matches!(v, Value::ModelValue(_) | Value::Str(_))) {
-            let s = Value::set_from(vals.to_vec()).ok()?;
+            let s = Value::set_from(vals.iter().map(|v| (*v).clone()).collect()).ok()?;
             return self.const_elem_shape(&s);
         }
         if vals.iter().all(|v| matches!(v, Value::Set(_) | Value::Interval(..))) {
@@ -385,10 +385,7 @@ impl Lowerer<'_> {
             return Some(Shape::Set { elem: Box::new(elem), max_card: if card <= MAX_CONST_ELEMS { card } else { max_card }, witness });
         }
         if let Some(Value::Record(first)) = vals.first() {
-            if vals
-                .iter()
-                .any(|v| !matches!(v, Value::Record(fs) if fs.len() == first.len() && fs.iter().zip(first.iter()).all(|(a, b)| a.0 == b.0)))
-            {
+            if !records_share_fields(vals, first) {
                 // Records with different fields: an interned union of
                 // records holding them all (e.g. a map's key shape).
                 let t = &self.typing;
@@ -400,64 +397,21 @@ impl Lowerer<'_> {
                     })
                     .cloned();
             }
-            let names: Vec<Sym> = first.iter().map(|(n, _)| *n).collect();
-            let mut fields = Vec::new();
-            for (i, n) in names.iter().enumerate() {
-                let col: Option<Vec<Value>> = vals
-                    .iter()
-                    .map(|v| match v {
-                        Value::Record(fs) if fs.len() == names.len() && fs[i].0 == *n => Some(fs[i].1.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                fields.push((*n, self.fit_shape(&col?)?));
-            }
-            return Some(Shape::Record(fields.into()));
+            return fit_record_columns(vals, first, |col| self.fit_shape_refs(col));
         }
-        if let Some(Value::Tuple(first)) = vals.first() {
-            let len = first.len();
+        if vals.first().is_some_and(|v| matches!(v, Value::Tuple(_))) {
             if !vals.iter().all(|v| matches!(v, Value::Tuple(es) if fits_parts(es.len(), es.iter()))) {
                 return None;
             }
-            let mut parts = Vec::new();
-            for i in 0..len {
-                let col: Option<Vec<Value>> = vals
-                    .iter()
-                    .map(|v| match v {
-                        Value::Tuple(es) if es.len() == len => Some(es[i].clone()),
-                        _ => None,
-                    })
-                    .collect();
-                parts.push(self.fit_shape(&col?)?);
-            }
+            let mut parts = fit_tuple_columns(vals, None, |col| self.fit_shape_refs(col))?;
             unify_empty_sets(&mut parts);
             return Some(Shape::Tuple(parts.into()));
         }
-        if let Some(Value::Fcn(first, dom_kind)) = vals.first() {
-            // Functions with one (fixed) domain; non-inert keys (such as a
-            // LazyFcn stored via `k :> v`) must not enter `Shape::Fcn::dom`
-            // or be compared with `exact_eq` during setup.
+        if let Some(Value::Fcn(first, _)) = vals.first() {
             if !fits_parts(first.len(), first.iter().map(|(_, x)| x)) {
                 return None;
             }
-            let dom: Vec<Value> = first.iter().map(|(k, _)| k.clone()).collect();
-            if !tlx_layout::shape::fcn_dom_inert(&dom) {
-                return None;
-            }
-            let mut witness = tlx_layout::FcnWitness::from_dom(*dom_kind);
-            let mut range = Vec::new();
-            for v in vals {
-                let Value::Fcn(ps, dk) = v else { return None };
-                if ps.len() != dom.len()
-                    || ps.iter().zip(&dom).any(|((k, _), d)| !tlx_value::order::self_comparison_is_inert(k) || !k.exact_eq(d))
-                {
-                    return None;
-                }
-                witness = witness.join(tlx_layout::FcnWitness::from_dom(*dk));
-                range.extend(ps.iter().map(|(_, x)| x.clone()));
-            }
-            let range = self.fit_shape(&range)?;
-            return Some(Shape::Fcn { dom: dom.into(), range: Box::new(range), witness, key_variants: Arc::from([]) });
+            return fit_fixed_fcn(vals, None, true, None, |range, _| self.fit_shape_refs(range));
         }
         None
     }
@@ -924,9 +878,123 @@ fn normalize_admitted_elem(v: &Value, budget: usize) -> Option<Value> {
 }
 
 /// Least and greatest of `vals` if they are all integers (and not empty).
-fn int_bounds(vals: &[Value]) -> Option<(i64, i64)> {
-    let ints: Vec<i64> = vals.iter().map(|v| if let Value::Int(i) = v { Some(*i) } else { None }).collect::<Option<_>>()?;
-    Some((*ints.iter().min()?, *ints.iter().max()?))
+pub(super) fn int_bounds<'a>(vals: impl IntoIterator<Item = &'a Value>) -> Option<(i64, i64)> {
+    let mut lo = i64::MAX;
+    let mut hi = i64::MIN;
+    let mut any = false;
+    for v in vals {
+        let Value::Int(n) = *v else { return None };
+        lo = lo.min(n);
+        hi = hi.max(n);
+        any = true;
+    }
+    any.then_some((lo, hi))
+}
+
+/// Prefer an already-interned `Shape::Int` covering `lo..=hi`, otherwise
+/// construct `Shape::Int { lo, hi }`.
+pub(super) fn covering_int_shape(typing: &Typing, lo: i64, hi: i64) -> Shape {
+    (0..typing.num_shapes() as ShapeId)
+        .map(|sid| typing.shape(sid))
+        .find(|s| matches!(s, Shape::Int { lo: a, hi: b } if *a <= lo && hi <= *b))
+        .cloned()
+        .unwrap_or(Shape::Int { lo, hi })
+}
+
+/// Whether every value in `vals` is a `Value::Record` with the exact same field
+/// names in the exact same order as `first`.
+pub(super) fn records_share_fields(vals: &[&Value], first: &[(Sym, Value)]) -> bool {
+    vals.iter().all(|v| matches!(v, Value::Record(fs) if fs.len() == first.len() && fs.iter().zip(first.iter()).all(|(a, b)| a.0 == b.0)))
+}
+
+/// Shared borrowed-column record shape fitter for `consts::fit_shape` and
+/// `templates::fit_shape_bounded` (`CODE-08`). Caller must verify
+/// `records_share_fields(vals, first)`.
+pub(super) fn fit_record_columns<'a, F>(vals: &[&'a Value], first: &[(Sym, Value)], mut fit_col: F) -> Option<Shape>
+where
+    F: FnMut(&[&'a Value]) -> Option<Shape>,
+{
+    let mut fields = Vec::with_capacity(first.len());
+    let mut col: Vec<&'a Value> = Vec::with_capacity(vals.len());
+    for (i, (name, _)) in first.iter().enumerate() {
+        col.clear();
+        for v in vals {
+            let Value::Record(fs) = *v else { return None };
+            col.push(&fs[i].1);
+        }
+        fields.push((*name, fit_col(&col)?));
+    }
+    Some(Shape::Record(fields.into()))
+}
+
+/// Shared borrowed-column tuple shape fitter for `consts::fit_shape` and
+/// `templates::fit_shape_bounded` (`CODE-08`).
+pub(super) fn fit_tuple_columns<'a, F>(vals: &[&'a Value], max_len: Option<usize>, mut fit_col: F) -> Option<Vec<Shape>>
+where
+    F: FnMut(&[&'a Value]) -> Option<Shape>,
+{
+    let Value::Tuple(first) = *vals.first()? else { return None };
+    let len = first.len();
+    if max_len.is_some_and(|cap| len > cap) || !vals.iter().all(|v| matches!(v, Value::Tuple(es) if es.len() == len)) {
+        return None;
+    }
+    let mut parts = Vec::with_capacity(len);
+    let mut col: Vec<&'a Value> = Vec::with_capacity(vals.len());
+    for i in 0..len {
+        col.clear();
+        for v in vals {
+            let Value::Tuple(es) = *v else { return None };
+            col.push(&es[i]);
+        }
+        parts.push(fit_col(&col)?);
+    }
+    Some(parts)
+}
+
+/// Shared borrowed-value fixed-domain function shape fitter for
+/// `consts::fit_shape` and `templates::fit_shape_bounded` (`CODE-08`).
+/// Non-inert keys (such as a `LazyFcn` stored via `k :> v`) are rejected
+/// before entering `Shape::Fcn::dom` or `exact_eq`.
+pub(super) fn fit_fixed_fcn<'a, F>(
+    vals: &[&'a Value],
+    max_dom: Option<usize>,
+    join_witness: bool,
+    mut work_budget: Option<&mut usize>,
+    mut fit_range: F,
+) -> Option<Shape>
+where
+    F: FnMut(&[&'a Value], Option<&mut usize>) -> Option<Shape>,
+{
+    let Value::Fcn(first, dom_kind) = *vals.first()? else { return None };
+    if max_dom.is_some_and(|cap| first.len() > cap) {
+        return None;
+    }
+    let dom: Vec<Value> = first.iter().map(|(k, _)| k.clone()).collect();
+    if !tlx_layout::shape::fcn_dom_inert(&dom) {
+        return None;
+    }
+    let mut witness = tlx_layout::FcnWitness::from_dom(*dom_kind);
+    let mut range: Vec<&'a Value> = Vec::new();
+    for v in vals {
+        let Value::Fcn(ps, dk) = *v else { return None };
+        let w = tlx_layout::FcnWitness::from_dom(*dk);
+        if (!join_witness && w != witness)
+            || ps.len() != dom.len()
+            || ps.iter().zip(&dom).any(|((k, _), d)| !tlx_value::order::self_comparison_is_inert(k) || !k.exact_eq(d))
+        {
+            return None;
+        }
+        if let Some(budget) = work_budget.as_deref_mut() {
+            if ps.len() > *budget {
+                return None;
+            }
+            *budget -= ps.len();
+        }
+        witness = witness.join(w);
+        range.extend(ps.iter().map(|(_, x)| x));
+    }
+    let range_shape = fit_range(&range, work_budget)?;
+    Some(Shape::Fcn { dom: dom.into(), range: Box::new(range_shape), witness, key_variants: Arc::from([]) })
 }
 
 /// `enumerate(v)` if it yields at most `MAX_LISTED_ELEMS` elements (an
