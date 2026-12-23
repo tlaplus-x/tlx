@@ -209,29 +209,29 @@ fn large_atom_indices() {
 fn referenced_atoms_tracks_negated_simplification() {
     // FALSE ~> State(0): negated <>(FALSE /\ []~State(0)) simplifies to <>FALSE.
     let dead_leads_to = leads_to(Ltl::False, st(0));
-    assert_eq!(tlx_live::referenced_atoms([&dead_leads_to], &[]), (vec![], vec![]));
+    assert_eq!(tlx_live::referenced_atoms([&dead_leads_to], &[]).unwrap(), (vec![], vec![]));
 
     // [](<>State(0) \/ TRUE): reversed disjunct order still eliminates State(0).
     let dead_disj = always(or(vec![eventually(st(0)), Ltl::True]));
-    assert_eq!(tlx_live::referenced_atoms([&dead_disj], &[]), (vec![], vec![]));
+    assert_eq!(tlx_live::referenced_atoms([&dead_disj], &[]).unwrap(), (vec![], vec![]));
 
     // <>(FALSE /\ []Action(0)): negated [](TRUE \/ <>~Action(0)) simplifies to []TRUE.
     let dead_action = eventually(and(vec![Ltl::False, always(act(0))]));
-    assert_eq!(tlx_live::referenced_atoms([&dead_action], &[]), (vec![], vec![]));
+    assert_eq!(tlx_live::referenced_atoms([&dead_action], &[]).unwrap(), (vec![], vec![]));
 
     // State(0) ~> TRUE: negated <>(State(0) /\ []FALSE) does NOT collapse []FALSE,
     // so TLC retains and evaluates State(0).
     let live_leads_to = leads_to(st(0), Ltl::True);
-    assert_eq!(tlx_live::referenced_atoms([&live_leads_to], &[]), (vec![0], vec![]));
+    assert_eq!(tlx_live::referenced_atoms([&live_leads_to], &[]).unwrap(), (vec![0], vec![]));
 
     // Fairness atoms stay live even when a property simplifies completely (e.g. TRUE \/ State(0)).
     let taut = or(vec![Ltl::True, st(0)]);
     let fair = [wf(3, 1), sf(2, 4)];
-    assert_eq!(tlx_live::referenced_atoms([&taut], &fair), (vec![2, 3], vec![1, 4]));
+    assert_eq!(tlx_live::referenced_atoms([&taut], &fair).unwrap(), (vec![2, 3], vec![1, 4]));
 
     // Multiple properties combine only their surviving atoms, deduplicated and sorted.
     let mixed = [dead_leads_to, leads_to(st(5), act(2)), live_leads_to];
-    assert_eq!(tlx_live::referenced_atoms(&mixed, &[wf(3, 1)]), (vec![0, 3, 5], vec![1, 2]));
+    assert_eq!(tlx_live::referenced_atoms(&mixed, &[wf(3, 1)]).unwrap(), (vec![0, 3, 5], vec![1, 2]));
 }
 
 #[test]
@@ -244,59 +244,236 @@ fn referenced_and_scheduled_checks_prune_unreachable_tableau_subformulas() {
     // In TBGraph, []TRUE is already in the particle so <>[](State(0)) never splits.
     let double_neg_box = implies(implies(always(case0.clone()), Ltl::False), Ltl::False);
     let nested_prop = eventually(leads_to(leads_to(eventually(Ltl::False), double_neg_box), Ltl::False));
-    assert_eq!(tlx_live::referenced_atoms([&nested_prop], &[]), (vec![], vec![]));
-    assert!(tlx_live::schedule_checks([&nested_prop], &[]).tableau_particles.is_empty());
+    assert_eq!(tlx_live::referenced_atoms([&nested_prop], &[]).unwrap(), (vec![], vec![]));
+    assert!(tlx_live::schedule_checks([&nested_prop], &[]).unwrap().tableau.is_empty());
 
     // Under fairness, only fairness atoms survive in check_state.
     let fair = [wf(2, 1), sf(3, 4)];
-    assert_eq!(tlx_live::referenced_atoms([&nested_prop], &fair), (vec![2, 3], vec![1, 4]));
-    let fair_checks = tlx_live::schedule_checks([&nested_prop], &fair);
+    assert_eq!(tlx_live::referenced_atoms([&nested_prop], &fair).unwrap(), (vec![2, 3], vec![1, 4]));
+    let fair_checks = tlx_live::schedule_checks([&nested_prop], &fair).unwrap();
     assert_eq!(fair_checks.check_state, vec![2, 3]);
-    assert!(fair_checks.tableau_particles.is_empty());
+    assert!(fair_checks.tableau.is_empty());
 
     // ~([]TRUE /\ []([]TRUE \/ <>State(0))): subsumed inside [].
     let conj_subsumed = not(and(vec![always(Ltl::True), always(or(vec![always(Ltl::True), eventually(case0.clone())]))]));
-    assert_eq!(tlx_live::referenced_atoms([&conj_subsumed], &[]), (vec![], vec![]));
-    assert!(tlx_live::schedule_checks([&conj_subsumed], &[]).tableau_particles.is_empty());
+    assert_eq!(tlx_live::referenced_atoms([&conj_subsumed], &[]).unwrap(), (vec![], vec![]));
+    assert!(tlx_live::schedule_checks([&conj_subsumed], &[]).unwrap().tableau.is_empty());
 
     // ~([]TRUE /\ ([]TRUE \/ State(0))): top-level DNF splits out []TRUE /\ State(0),
     // so State(0) IS reachable in the second branch.
     let top_dnf_split = not(and(vec![always(Ltl::True), or(vec![always(Ltl::True), case0.clone()])]));
-    assert_eq!(tlx_live::referenced_atoms([&top_dnf_split], &[]), (vec![0], vec![]));
-    assert_eq!(tlx_live::schedule_checks([&top_dnf_split], &[]).tableau_particles, vec![vec![(0, true)]]);
+    assert_eq!(tlx_live::referenced_atoms([&top_dnf_split], &[]).unwrap(), (vec![0], vec![]));
+    assert_eq!(tlx_live::schedule_checks([&top_dnf_split], &[]).unwrap().tableau, tlx_live::StateCheckTrie::from_particles([[(0, true)]]));
 
     // ~([]FALSE /\ []State(0)): FALSE precedes State(0) in every particle.
     let false_before = not(and(vec![always(Ltl::False), always(case0.clone())]));
-    assert_eq!(tlx_live::referenced_atoms([&false_before], &[]), (vec![], vec![]));
-    assert!(tlx_live::schedule_checks([&false_before], &[]).tableau_particles.is_empty());
+    assert_eq!(tlx_live::referenced_atoms([&false_before], &[]).unwrap(), (vec![], vec![]));
+    assert!(tlx_live::schedule_checks([&false_before], &[]).unwrap().tableau.is_empty());
 
     // ~([]State(0) /\ []FALSE): State(0) precedes FALSE in every particle.
     let atom_before_false = not(and(vec![always(case0.clone()), always(Ltl::False)]));
-    assert_eq!(tlx_live::referenced_atoms([&atom_before_false], &[]), (vec![0], vec![]));
-    assert_eq!(tlx_live::schedule_checks([&atom_before_false], &[]).tableau_particles, vec![vec![(0, true)]]);
+    assert_eq!(tlx_live::referenced_atoms([&atom_before_false], &[]).unwrap(), (vec![0], vec![]));
+    assert_eq!(
+        tlx_live::schedule_checks([&atom_before_false], &[]).unwrap().tableau,
+        tlx_live::StateCheckTrie::from_particles([[(0, true)]])
+    );
 
     // <>((<>FALSE ~> []State(0)) ~> TRUE): FALSE precedes State(0) in every particle containing it.
     let passing_nested = eventually(leads_to(leads_to(eventually(Ltl::False), always(case0.clone())), Ltl::True));
-    assert_eq!(tlx_live::referenced_atoms([&passing_nested], &[]), (vec![], vec![]));
-    assert!(tlx_live::schedule_checks([&passing_nested], &[]).tableau_particles.is_empty());
+    assert_eq!(tlx_live::referenced_atoms([&passing_nested], &[]).unwrap(), (vec![], vec![]));
+    assert!(tlx_live::schedule_checks([&passing_nested], &[]).unwrap().tableau.is_empty());
 
     // <>((<>TRUE ~> []State(0)) ~> FALSE): State(0) is required and stays live.
     let required_nested = eventually(leads_to(leads_to(eventually(Ltl::True), always(case0.clone())), Ltl::False));
-    assert_eq!(tlx_live::referenced_atoms([&required_nested], &[]), (vec![0], vec![]));
-    assert!(tlx_live::schedule_checks([&required_nested], &[]).tableau_particles.iter().any(|p| p.iter().any(|&(a, _)| a == 0)));
+    assert_eq!(tlx_live::referenced_atoms([&required_nested], &[]).unwrap(), (vec![0], vec![]));
+    let req_checks = tlx_live::schedule_checks([&required_nested], &[]).unwrap();
+    assert!(req_checks.referenced_states.contains(&0));
+    assert!(!req_checks.tableau.is_empty());
 
     // ~([]FALSE /\ []TRUE /\ State(0)): 3-conjunct balanced tree places FALSE before State(0),
     // yet the unpruned formula is NOT a tautology under TLC's simplify().
     let three_conj = not(and(vec![always(Ltl::False), always(Ltl::True), case0]));
     assert!(!tlx_live::is_tautology([&three_conj]));
-    assert_eq!(tlx_live::referenced_atoms([&three_conj], &[]), (vec![], vec![]));
-    assert!(tlx_live::schedule_checks([&three_conj], &[]).tableau_particles.is_empty());
+    assert_eq!(tlx_live::referenced_atoms([&three_conj], &[]).unwrap(), (vec![], vec![]));
+    assert!(tlx_live::schedule_checks([&three_conj], &[]).unwrap().tableau.is_empty());
 
     // ~(State(0) /\ []FALSE /\ []TRUE /\ []TRUE /\ State(1)): balanced makeBinary places
     // State(0) before FALSE and State(1) after FALSE. Pruning State(1) must preserve the
     // ordered initial check on State(0) and omit State(1) from both initial and tableau checks.
     let ordered_five = not(and(vec![st(0), always(Ltl::False), always(Ltl::True), always(Ltl::True), st(1)]));
-    assert_eq!(tlx_live::referenced_atoms([&ordered_five], &[]), (vec![0], vec![]));
-    assert_eq!(tlx_live::schedule_checks([&ordered_five], &[]).tableau_particles, vec![vec![(0, true)]]);
-    assert_eq!(tlx_live::tableau_initial_checks(&ordered_five, &[]), vec![vec![(0, true), (u32::MAX, true)]]);
+    assert_eq!(tlx_live::referenced_atoms([&ordered_five], &[]).unwrap(), (vec![0], vec![]));
+    assert_eq!(tlx_live::schedule_checks([&ordered_five], &[]).unwrap().tableau, tlx_live::StateCheckTrie::from_particles([[(0, true)]]));
+    assert_eq!(tlx_live::tableau_initial_checks([&ordered_five], &[]).unwrap(), tlx_live::StateCheckTrie::from_particles([[(0, true)]]));
+}
+
+#[test]
+fn state_check_trie_short_circuits_deep_nested_and_preserves_static_tbgraph() {
+    let implies = |a: Ltl, b: Ltl| or(vec![not(a), b]);
+
+    // `VerifyNode3`: `[](st(0) => [](st(1) => st(2)))`: static `TBGraph` has a
+    // non-initial node `[st(1), ~st(2)]`, so when `st(0) = false` and `st(1) = true`,
+    // `st(2)` MUST still be evaluated (whereas initial checks stop at `st(0)`).
+    let verify_node3 = always(implies(st(0), always(implies(st(1), st(2)))));
+    let vn_checks = tlx_live::schedule_checks([&verify_node3], &[]).unwrap();
+    let mut vn_reached = Vec::new();
+    vn_checks
+        .tableau
+        .eval(|atom, pos| -> Result<bool, ()> {
+            vn_reached.push(atom);
+            Ok((atom == 1) == pos)
+        })
+        .unwrap();
+    assert!(vn_reached.contains(&2), "static TBGraph non-initial node must evaluate st(2): {vn_reached:?}");
+
+    let vn_init = tlx_live::tableau_initial_checks([&verify_node3], &[]).unwrap();
+    let mut vn_init_reached = Vec::new();
+    vn_init
+        .eval(|atom, pos| -> Result<bool, ()> {
+            vn_init_reached.push(atom);
+            Ok((atom == 1) == pos)
+        })
+        .unwrap();
+    assert!(!vn_init_reached.contains(&2), "initial checks must not evaluate st(2) when st(0) is false: {vn_init_reached:?}");
+
+    // Deep nested leads-to over 3..=6 quantified values with fresh atom IDs
+    // per occurrence (matching `tlx-eval`'s `Builder::state_atom`), including
+    // 3-level `([]<>P ~> Q) ~> Q` over 3, 4, 5, and 6 values: when outer `Z`
+    // holds, every particle starts with `~Z` and MUST short-circuit before
+    // touching any inner atom.
+    for n in 3u32..=6 {
+        let outer_z = 3 * n;
+        let three_level = leads_to(
+            and((0..n).map(|i| leads_to(leads_to(always(eventually(st(3 * i))), st(3 * i + 1)), st(3 * i + 2))).collect()),
+            st(outer_z),
+        );
+        assert!(tlx_live::check_size(&three_level, &[]).is_ok());
+        assert!(!tlx_live::reports_early(&three_level, &[]), "3-level n={n} has sticky []~Z and no accepting sink");
+        let checks = tlx_live::schedule_checks([&three_level], &[]).unwrap();
+        assert!(checks.check_state.is_empty());
+        let mut evaluated = Vec::new();
+        checks
+            .tableau
+            .eval(|atom, pos| -> Result<bool, ()> {
+                evaluated.push(atom);
+                assert_eq!(atom, outer_z, "3-level n={n} must short-circuit at ~Z before touching {atom}");
+                Ok(pos)
+            })
+            .unwrap();
+        assert_eq!(evaluated, vec![outer_z], "3-level n={n} should only evaluate Z once");
+    }
+
+    // Wide conjunction of 32 independent `<>p_i` under negation has an
+    // accepting sink and must be decided without building 2^32 particles.
+    let wide_sink = not(and((0u32..32).map(|i| eventually(st(i))).collect()));
+    assert!(tlx_live::reports_early(&wide_sink, &[]));
+
+    // Additional nested shapes with shared `Q` (atom 0):
+    let q = st(0);
+    let nested_cases = [
+        // `(\A i \in 1..=3 : <>P_i ~> Q) ~> Q`
+        leads_to(and((1..=3).map(|i| leads_to(eventually(st(i)), q.clone())).collect()), q.clone()),
+        // `(\A i \in 1..=3 : []<>P_i ~> Q) ~> Q`
+        leads_to(and((1..=3).map(|i| leads_to(always(eventually(st(i))), q.clone())).collect()), q.clone()),
+        // `(\A i \in 1..=3 : ([]<>P_i ~> Q) ~> Q) ~> Q`
+        leads_to(and((1..=3).map(|i| leads_to(leads_to(always(eventually(st(i))), q.clone()), q.clone())).collect()), q.clone()),
+        // `(\A i \in 1..=6 : <>P_i ~> Q) ~> Q`
+        leads_to(and((1..=6).map(|i| leads_to(eventually(st(i)), q.clone())).collect()), q.clone()),
+        // `((<>[]<>[]<>P ~> Q) ~> FALSE) ~> Q`
+        leads_to(leads_to(leads_to(eventually(always(eventually(always(eventually(st(1)))))), q.clone()), Ltl::False), q.clone()),
+    ];
+    for (idx, prop) in nested_cases.iter().enumerate() {
+        let checks = tlx_live::schedule_checks([prop], &[]).unwrap();
+        assert!(checks.check_state.is_empty(), "case {idx} should have no unconditional check_state");
+        let mut evaluated = Vec::new();
+        checks
+            .tableau
+            .eval(|atom, pos| -> Result<bool, ()> {
+                evaluated.push(atom);
+                assert_eq!(atom, 0, "case {idx} must short-circuit at ~Q before touching P atom {atom}");
+                Ok(pos)
+            })
+            .unwrap();
+        assert_eq!(evaluated, vec![0], "case {idx} should only evaluate Q once");
+    }
+
+    // Mixed non-independent disjunction with entailed `[]<>` obligations:
+    // `~<>([](A \/ []B) /\ []<>P /\ []<>Q)` — when A (0) and B (1) are false,
+    // EVERY static `TBGraph` node stops at A or B, so neither P (2) nor Q (3)
+    // may be evaluated (and an erroring P must NOT be triggered!).
+    let mixed_or_even =
+        not(eventually(and(vec![always(or(vec![st(0), always(st(1))])), always(eventually(st(2))), always(eventually(st(3)))])));
+    let mixed_checks = tlx_live::schedule_checks([&mixed_or_even], &[]).unwrap();
+    assert_eq!(mixed_checks.referenced_states, vec![0, 1, 2, 3]);
+    let mut reached_ab_false = Vec::new();
+    mixed_checks
+        .tableau
+        .eval(|atom, pos| -> Result<bool, u32> {
+            reached_ab_false.push(atom);
+            if atom == 2 {
+                return Err(2);
+            }
+            let holds = atom == 3;
+            Ok(holds == pos)
+        })
+        .expect("P (atom 2) must stay guarded by A/B when A=false and B=false");
+    reached_ab_false.sort_unstable();
+    reached_ab_false.dedup();
+    assert_eq!(reached_ab_false, vec![0, 1], "must touch only {{0, 1}} when A and B are false");
+    // When A (atom 0) is true, P (atom 2) IS reached and errors.
+    let err_a_true = mixed_checks.tableau.eval(|atom, pos| -> Result<bool, u32> {
+        if atom == 2 {
+            return Err(2);
+        }
+        let holds = atom == 0 || atom == 3;
+        Ok(holds == pos)
+    });
+    assert_eq!(err_a_true, Err(2), "P must be reached when guard A holds");
+
+    // Complementary independent `Even`s and `[]FALSE` preceding independent `Even`s:
+    let comp_evens = not(and(vec![always(st(0)), eventually(not(st(0))), eventually(st(1))]));
+    let comp_checks = tlx_live::schedule_checks([&comp_evens], &[]).unwrap();
+    assert_eq!(comp_checks.referenced_states, vec![0, 1]);
+
+    // Guard-order regressions on factored conjunctions:
+    // 1. `~<>([]A /\ <>D /\ <>Q /\ <>R /\ P)` — in the 5-term balanced binary
+    //    tree, `A` (0) precedes `P` (4), so when A=false only `{0}` is touched
+    //    and throwing `P` must NOT fire.
+    let five_term = not(eventually(and(vec![always(st(0)), eventually(st(1)), eventually(st(2)), eventually(st(3)), st(4)])));
+    let five_checks = tlx_live::schedule_checks([&five_term], &[]).unwrap();
+    let mut five_reached = Vec::new();
+    five_checks
+        .tableau
+        .eval(|atom, pos| -> Result<bool, u32> {
+            five_reached.push(atom);
+            if atom == 4 {
+                return Err(4);
+            }
+            let holds = atom == 1;
+            Ok(holds == pos)
+        })
+        .expect("A=false must guard P in 5-term balanced tree");
+    assert_eq!(five_reached, vec![0]);
+
+    // 2. `~<>([](A /\ []D) /\ <>[]P /\ <>Q)` — step-1 successor has checks
+    //    `[D, P, A]`, so when D (1) holds and A (0) is false, throwing `P` (2)
+    //    MUST be reached and return `Err(2)`.
+    let nested_box = not(eventually(and(vec![always(and(vec![st(0), always(st(1))])), eventually(always(st(2))), eventually(st(3))])));
+    let nested_box_checks = tlx_live::schedule_checks([&nested_box], &[]).unwrap();
+    let mut nested_reached = Vec::new();
+    let nested_res = nested_box_checks.tableau.eval(|atom, pos| -> Result<bool, u32> {
+        nested_reached.push(atom);
+        if atom == 2 {
+            return Err(2);
+        }
+        let holds = atom == 1;
+        Ok(holds == pos)
+    });
+    assert_eq!(nested_res, Err(2), "D=true must reach P before A in [D, P, A]");
+    assert!(nested_reached.contains(&1) && nested_reached.contains(&2));
+
+    // Irreducible exponential `T::Or` formula (`<>( /\_{i=0..22} (p_i \/ q_i) )`)
+    // exceeds the hard startup safety limit and returns `Err(LiveLimitError)`
+    // cleanly rather than falling back to unguarded singleton checks.
+    let irreducible = always(or((0..22).map(|i| and(vec![not(st(2 * i)), not(st(2 * i + 1))])).collect()));
+    assert_eq!(tlx_live::schedule_checks([&irreducible], &[]), Err(tlx_live::LiveLimitError));
 }

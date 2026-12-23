@@ -55,7 +55,7 @@ impl EncModel {
         }
     }
 
-    /// The bits of the tableau state atoms reached on `s` via per-particle
+    /// The bits of the tableau state atoms reached on `s` via check-trie
     /// short-circuiting (`AtomBits::tableau_bits`; unreached and non-tableau
     /// atoms remain 0).
     fn live_tableau_bits(&self, s: &EState) -> Result<Vec<u64>, ModelError> {
@@ -63,7 +63,7 @@ impl EncModel {
         self.base.live.eval_tableau_bits_with(|k| self.live_tableau_atom(s, k, &decoded))
     }
 
-    /// Evaluate the tableaux' ordered per-particle checks on `s`
+    /// Evaluate the tableaux' ordered state-predicate check trie on `s`
     /// (`AtomBits::tableau`).
     fn live_tableau(&self, s: &EState) -> Result<(), ModelError> {
         let decoded = OnceCell::new();

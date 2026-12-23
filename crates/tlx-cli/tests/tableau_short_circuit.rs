@@ -155,3 +155,106 @@ PropQuant == \\A k \\in 1..2 : [](x < 0) ~> (<<1>>[x + k + 5] = 1)
         assert_modes(prop, &dir, "M", 0, ok);
     }
 }
+
+const BACKEND_MODES: &[(&str, &[&str], &[(&str, &str)])] = &[
+    ("tlc-interp", &["-tlc", "-interp", "-deadlock"], &[]),
+    ("tlc-closure", &["-tlc", "-compile", "-deadlock"], &[("TLX_NO_NATIVE", "1")]),
+    ("tlc-jit", &["-tlc", "-compile", "-deadlock"], &[("TLX_JIT", "1")]),
+    ("tlc-c", &["-tlc", "-compile", "-deadlock"], &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1")]),
+    ("default-compile", &["-compile", "-deadlock"], &[]),
+    ("paranoid-compile", &["-compile", "-deadlock"], &[("TLX_PARANOID", "1")]),
+];
+
+fn assert_backends(label: &str, dir: &Path, module: &str, expected_code: i32, expected_text: &[&str]) {
+    for &(mode, args, envs) in BACKEND_MODES {
+        let out = check(dir, module, args, envs);
+        let text = out.text();
+        assert_eq!(out.code, expected_code, "{label} ({mode}): unexpected exit code\n{text}");
+        for expected in expected_text {
+            assert!(text.contains(expected), "{label} ({mode}): missing {expected:?}\n{text}");
+        }
+    }
+}
+
+#[test]
+fn large_tableau_rows_nested_quantifiers_and_static_tbgraph_parity() {
+    let ok = &["Model checking completed. No error has been found."][..];
+    let head_err = &["Attempted to apply Head to the empty sequence"][..];
+
+    let rows: &[(&str, &str, i32, &[&str])] = &[
+        // All 7 upstream rows of the large-tableau short-circuiting regression:
+        ("row1_forall_3", r"(\A q \in {1, 2, 3} : <>P ~> Q) ~> Q", 0, ok),
+        ("row2_forall_2", r"(\A q \in {1, 2} : <>P ~> Q) ~> Q", 0, ok),
+        ("row3_nested_false", r"((\A q \in {1, 2} : <>P ~> Q) ~> FALSE) ~> Q", 0, ok),
+        ("row4_deep_alternating", r"((<>[]<>[]<>P ~> Q) ~> FALSE) ~> Q", 0, ok),
+        ("row5_ev_leads_to", r"<>P ~> Q", 0, ok),
+        ("row6_false_leads_to", r"(P ~> FALSE) ~> Q", 0, ok),
+        ("row7_unguarded_p", r"P ~> Q", 255, head_err),
+        // Box-diamond inside `\A` over 3 values (`0117735f` shape):
+        ("forall_3_box_ev", r"(\A q \in {1, 2, 3} : []<>P ~> Q) ~> Q", 0, ok),
+        // 3-level nested `~>` / `[]<>` over 3 and 6 quantified values (`0..5`):
+        ("three_level_nested_3", r"(\A q \in {1, 2, 3} : ([]<>P ~> Q) ~> Q) ~> Q", 0, ok),
+        ("three_level_nested_6", r"(\A q \in 0..5 : ([]<>P ~> Q) ~> Q) ~> Q", 0, ok),
+        // 6 quantified values (`0..5`) with `<>P`:
+        ("forall_6", r"(\A q \in 0..5 : <>P ~> Q) ~> Q", 0, ok),
+    ];
+
+    for &(label, prop, expected_code, expected_text) in rows {
+        let tla = format!(
+            "---- MODULE LargeTableau ----\n\
+             EXTENDS Integers, Sequences\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == x < 2 /\\ x' = x + 1\n\
+             Spec == Init /\\ [][Next]_x\n\
+             P == Head(<<>>) = x\n\
+             Q == x >= 0\n\
+             Prop == {prop}\n\
+             ====\n"
+        );
+        let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+        let dir = tlx_testkit::TempDir::new(&format!("tsc-lt-{label}"));
+        dir.write("LargeTableau.tla", &tla);
+        dir.write("LargeTableau.cfg", cfg);
+        assert_backends(label, &dir, "LargeTableau", expected_code, expected_text);
+    }
+
+    // `VerifyNode3`: TLC evaluates every static `TBGraph` node on successor
+    // states (`0 .. tableau.size() - 1`), including non-initial `[x = 1, ~P]`.
+    let vn3_tla = "\
+---- MODULE VerifyNode3 ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 1
+Next == x' = 1
+Prop == [](x = 0 => [](x = 1 => Head(<<>>) = x))
+====
+";
+    let vn3_cfg = "INIT Init\nNEXT Next\nPROPERTY Prop\n";
+    let dir_vn3 = tlx_testkit::TempDir::new("tsc-verify-node3");
+    dir_vn3.write("VerifyNode3.tla", vn3_tla);
+    dir_vn3.write("VerifyNode3.cfg", vn3_cfg);
+    assert_backends("verify_node3", &dir_vn3, "VerifyNode3", 255, head_err);
+
+    // Mixed non-independent disjunction with entailed `[]<>` obligations:
+    // `~<>([](A \/ []B) /\ []<>P /\ []<>Q)` with A and B false must keep P
+    // guarded by A/B across all static `TBGraph` nodes and exit 0.
+    let mixed_tla = "\
+---- MODULE MixedGuarded ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = x
+A == x = 1
+B == x = 2
+P == Head(<<>>) = x
+Q == x = 0
+Prop == ~<>([](A \\/ []B) /\\ []<>P /\\ []<>Q)
+====
+";
+    let mixed_cfg = "INIT Init\nNEXT Next\nPROPERTY Prop\n";
+    let dir_mixed = tlx_testkit::TempDir::new("tsc-mixed-guarded");
+    dir_mixed.write("MixedGuarded.tla", mixed_tla);
+    dir_mixed.write("MixedGuarded.cfg", mixed_cfg);
+    assert_backends("mixed_or_entailed_evens", &dir_mixed, "MixedGuarded", 0, ok);
+}

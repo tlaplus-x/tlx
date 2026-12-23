@@ -316,43 +316,72 @@ fn nested_tail_conditions_and_strong_fairness_startup_scale_linearly() {
     let many_sf: Vec<_> = (0..24).map(|i| sf(i, i)).collect();
     let t0 = Instant::now();
     assert!(check_size(&eventually(st(0)), &many_sf).is_ok());
-    let sf_checks = schedule_checks([&eventually(st(0))], &many_sf);
+    let sf_checks = schedule_checks([&eventually(st(0))], &many_sf).unwrap();
     assert_eq!(sf_checks.check_state.len(), 24);
-    assert_eq!(sf_checks.tableau_particles, vec![vec![(0, false)]]);
-    assert_eq!(tableau_initial_checks(&eventually(st(0)), &many_sf), vec![vec![(0, false)]]);
+    assert_eq!(sf_checks.tableau, tlx_live::StateCheckTrie::from_particles([[(0, false)]]));
+    assert_eq!(tableau_initial_checks([&eventually(st(0))], &many_sf).unwrap(), tlx_live::StateCheckTrie::from_particles([[(0, false)]]));
     assert!(!reports_early(&always(or(vec![not(st(0)), always(st(1))])), &many_sf));
 
     let pem_conj = or((0..20).map(|i| and(vec![always(eventually(st(2 * i))), eventually(always(st(2 * i + 1)))])).collect());
     assert!(check_size(&pem_conj, &[]).is_ok());
-    let pem_checks = schedule_checks([&pem_conj], &[]);
+    let pem_checks = schedule_checks([&pem_conj], &[]).unwrap();
     assert_eq!(pem_checks.check_state.len(), 40);
-    assert!(pem_checks.tableau_particles.is_empty());
-    assert!(tableau_initial_checks(&pem_conj, &[]).is_empty());
+    assert!(pem_checks.tableau.is_empty());
+    assert!(tableau_initial_checks([&pem_conj], &[]).unwrap().is_empty());
     assert!(!reports_early(&pem_conj, &[]));
     assert_eq!(branches([&pem_conj]), 1);
 
-    // 13 binary choices (8,192 distinct rows) must stay bounded via fallback without
-    // exhausting startup memory or time. Miri checks 7 choices (128 rows).
+    // 13 binary choices (8,192 distinct rows) collapse via prefix-sharing and
+    // independent-`Even` factoring into an exact 2*bin_k-node trie without any
+    // fallback. Miri checks 7 choices (128 rows).
     let bin_k = if cfg!(miri) { 7 } else { 13 };
     let bin = or((0..bin_k).map(|i| and(vec![always(st(2 * i)), always(st(2 * i + 1))])).collect());
-    let bin_checks = schedule_checks([&bin], &[]);
-    let bin_atoms: std::collections::HashSet<u32> = bin_checks.tableau_particles.iter().flat_map(|p| p.iter().map(|&(a, _)| a)).collect();
-    assert_eq!(bin_atoms.len(), 2 * bin_k as usize);
+    let bin_checks = schedule_checks([&bin], &[]).unwrap();
+    assert_eq!(bin_checks.referenced_states.len(), 2 * bin_k as usize);
+    assert_eq!(bin_checks.tableau.len(), 2 * bin_k as usize, "8,192 rows must factor to 2*k exact root edges");
     assert_eq!(branches([&bin]), 1 << bin_k);
 
     // Wide quantified ReliableChan pattern `[]( \E i \in 0..k : s_i => <>[]r_i )`
     // under WF has one wide row with k independent eventualities and distinct atoms:
-    // `schedule_checks` must bound width/cloning work before beta descent, fall back
-    // to flat singleton checks, and retain all 2*k state atoms plus fairness enabled.
+    // independent-`Even` factoring + prefix-sharing keeps the exact short-circuiting
+    // chain `[s_0, s_1, ..., s_{k-1}]` (NO flat singleton fallback!) in O(k) nodes.
     let wide_ks: &[u32] = if cfg!(miri) { &[16] } else { &[16, 64, 4096] };
     for &wk in wide_ks {
         let wide_prop = always(or((0..wk).map(|i| or(vec![not(st(i)), eventually(always(st(wk + i)))])).collect()));
         let t_wide = Instant::now();
-        let checks = schedule_checks([&wide_prop], &[wf(0, 0)]);
+        let checks = schedule_checks([&wide_prop], &[wf(0, 0)]).unwrap();
         assert_eq!(checks.check_state, vec![0]);
-        let retained: std::collections::HashSet<u32> = checks.tableau_particles.iter().flat_map(|p| p.iter().map(|&(a, _)| a)).collect();
-        assert_eq!(retained.len(), 2 * wk as usize, "retained atoms for wide k={wk}");
-        assert!(checks.tableau_particles.iter().all(|p| p.len() == 1), "expected flat fallback for wide k={wk}");
+        assert_eq!(checks.referenced_states.len(), 2 * wk as usize, "retained atoms for wide k={wk}");
+        assert!(checks.tableau.len() <= 3 * wk as usize, "trie must stay O(k) for wide k={wk}, got {}", checks.tableau.len());
+        // Exact short-circuiting check: when `s_0` is false, `s_1 .. s_{k-1}`
+        // MUST NOT be evaluated, whereas `~r_0 .. ~r_{k-1}` ARE evaluated from
+        // the unguarded successor tableau state.
+        let mut seen_short = std::collections::HashSet::new();
+        checks
+            .tableau
+            .eval(|atom, pos| -> Result<bool, ()> {
+                seen_short.insert(atom);
+                let holds = false;
+                Ok(holds == pos)
+            })
+            .unwrap();
+        assert!(seen_short.contains(&0));
+        for i in 1..wk {
+            assert!(!seen_short.contains(&i), "s_{i} must be short-circuited when s_0 is false (wide k={wk})");
+        }
+        for i in wk..(2 * wk) {
+            assert!(seen_short.contains(&i), "r_{i} must remain reachable in successor tableau state (wide k={wk})");
+        }
+        // When `s_0 .. s_{k-1}` all hold, all 2*k atoms are reached.
+        let mut seen_all = std::collections::HashSet::new();
+        checks
+            .tableau
+            .eval(|atom, pos| -> Result<bool, ()> {
+                seen_all.insert(atom);
+                Ok(if atom < wk { pos } else { false })
+            })
+            .unwrap();
+        assert_eq!(seen_all.len(), 2 * wk as usize, "all 2*k atoms reached when s_0..s_{{k-1}} hold (wide k={wk})");
         #[cfg(not(miri))]
         assert!(t_wide.elapsed().as_secs_f64() < 1.0, "schedule_checks(k={wk}) took {:?}", t_wide.elapsed());
     }
