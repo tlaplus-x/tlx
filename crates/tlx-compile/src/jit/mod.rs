@@ -35,7 +35,9 @@ use std::time::{Duration, Instant};
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::function::FunctionStencil;
-use cranelift_codegen::ir::{types, AbiParam, InstBuilder, MemFlags, Signature, StackSlotData, StackSlotKind, UserFuncName, Value};
+use cranelift_codegen::ir::{
+    types, AbiParam, Block, InstBuilder, MemFlags, SigRef, Signature, StackSlotData, StackSlotKind, UserFuncName, Value,
+};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, FinalizedMachReloc};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
@@ -496,14 +498,23 @@ impl<'t> Cx<'t> {
             s
         };
         let init = self.trampoline(ctx, fbc, "tlx_init", sig(self, &[ptr, ptr], I32), init_id, code_bytes)?;
+        let act_layout = self.action_stack_layout(words, &native.actions);
+        let act_table = if act_layout.is_some() && act_ids.len() > crate::cgen::INLINE_MAX_FNS {
+            Some(declare_fn_table(&mut self.module, "tlx_act_table", act_ids, &native.actions)?)
+        } else {
+            None
+        };
+        let act_sig = Kind::Action.signature(self);
         let next = self.dispatch_actions(
             ctx,
             fbc,
             "tlx_next",
             sig(self, &[ptr, ptr, ptr, I32], I32),
+            act_sig.clone(),
             act_ids,
             &native.actions,
-            words,
+            act_layout.as_ref(),
+            act_table,
             code_bytes,
         )?;
         let next_all = self.dispatch_next_all(
@@ -511,16 +522,20 @@ impl<'t> Cx<'t> {
             fbc,
             "tlx_next_all",
             sig(self, &[ptr, ptr, ptr, I32, ptr], I32),
+            act_sig,
             act_ids,
             &native.actions,
-            words,
+            act_layout.as_ref(),
+            act_table,
             code_bytes,
         )?;
         let inv = self.dispatch(
             ctx,
             fbc,
             "tlx_invariant",
+            "tlx_inv_table",
             sig(self, &[ptr, ptr, ptr, I32], I32),
+            Kind::Invariant.signature(self),
             inv_ids,
             &native.invariants,
             &[0, 1, 2],
@@ -540,7 +555,9 @@ impl<'t> Cx<'t> {
             ctx,
             fbc,
             "tlx_action_property",
+            "tlx_aprop_table",
             sig(self, &[ptr, ptr, ptr, ptr, I32], I32),
+            Kind::ActionProperty.signature(self),
             ap_ids,
             &native.action_properties,
             &[0, 1, 2, 3],
@@ -877,7 +894,7 @@ impl<'t> Cx<'t> {
     }
 
     /// `tlx_next(h, cx, s0, sel)`: allocates the next-state buffer `s1` once
-    /// here and passes `(h, cx, s0, s1)` to `act_sel`, keeping `act_i`
+    /// here and passes `(h, cx, s0, s1, sel)` to `act_sel`, keeping `act_i`
     /// independent of the total state width `words` so unchanged actions hit
     /// `JitCache` across layout-miss restarts.
     #[allow(clippy::too_many_arguments)]
@@ -887,27 +904,33 @@ impl<'t> Cx<'t> {
         fbc: &mut FunctionBuilderContext,
         name: &str,
         sig: Signature,
+        callee_sig: Signature,
         targets: &[FuncId],
         native: &[bool],
-        words: usize,
+        layout: Option<&(u32, Vec<i32>)>,
+        act_table: Option<(DataId, u32)>,
         code_bytes: &mut usize,
     ) -> Result<FuncId, String> {
-        let layout = self.action_stack_layout(words, native);
         self.define_raw(ctx, fbc, name, sig, code_bytes, |module, b, params| match layout {
             Some((bytes, bw_offs)) => {
                 let sel = params[3];
-                let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
+                let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, *bytes, 3));
                 let s1 = b.ins().stack_addr(I64, ss, 0);
-                zero_bit_words(b, s1, &bw_offs);
                 let args = [params[0], params[1], params[2], s1, sel];
-                emit_native_switch(module, b, sel, targets, native, |module, b, t| {
-                    let callee = module.declare_func_in_func(t, b.func);
-                    let call = b.ins().call(callee, &args);
-                    let r = b.inst_results(call)[0];
-                    let is_emitted = b.ins().icmp_imm(IntCC::Equal, r, gen::OK_EMITTED);
-                    let zero = b.ins().iconst(I32, gen::OK);
-                    b.ins().select(is_emitted, zero, r)
-                });
+                if let Some((table_id, n)) = act_table {
+                    emit_native_table_dispatch(module, b, sel, table_id, n, callee_sig, |b, sig_ref, fn_ptr| {
+                        zero_bit_words(b, s1, bw_offs);
+                        let call = b.ins().call_indirect(sig_ref, fn_ptr, &args);
+                        normalize_action_rc(b, b.inst_results(call)[0])
+                    });
+                } else {
+                    zero_bit_words(b, s1, bw_offs);
+                    emit_native_switch(module, b, sel, targets, native, |module, b, t| {
+                        let callee = module.declare_func_in_func(t, b.func);
+                        let call = b.ins().call(callee, &args);
+                        normalize_action_rc(b, b.inst_results(call)[0])
+                    });
+                }
             }
             None => {
                 let u = b.ins().iconst(I32, UNSUPPORTED as i64);
@@ -927,12 +950,13 @@ impl<'t> Cx<'t> {
         fbc: &mut FunctionBuilderContext,
         name: &str,
         sig: Signature,
+        callee_sig: Signature,
         targets: &[FuncId],
         native: &[bool],
-        words: usize,
+        layout: Option<&(u32, Vec<i32>)>,
+        act_table: Option<(DataId, u32)>,
         code_bytes: &mut usize,
     ) -> Result<FuncId, String> {
-        let layout = self.action_stack_layout(words, native);
         self.define_raw(ctx, fbc, name, sig, code_bytes, |module, b, params| {
             if targets.is_empty() {
                 let ok = b.ins().iconst(I32, gen::OK);
@@ -946,57 +970,30 @@ impl<'t> Cx<'t> {
                 return;
             };
             let (h, hcx, s0, prio, failed_out) = (params[0], params[1], params[2], params[3], params[4]);
-            let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, bytes, 3));
+            let ss = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, *bytes, 3));
             let s1 = b.ins().stack_addr(I64, ss, 0);
-            let ok_blk = b.create_block();
-            let stop_blk = b.create_block();
-            let failed_blk = b.create_block();
-            b.append_block_param(failed_blk, I32);
-            b.append_block_param(failed_blk, I32);
+            let blocks = NextAllBlocks { ok: b.create_block(), stop: b.create_block(), failed: b.create_block() };
+            b.append_block_param(blocks.failed, I32);
+            b.append_block_param(blocks.failed, I32);
 
-            let mut terminated = false;
-            for (i, &t) in targets.iter().enumerate() {
-                let idx_v = b.ins().iconst(I32, i as i64);
-                if !native[i] {
-                    let unsup = b.ins().iconst(I32, UNSUPPORTED as i64);
-                    b.ins().jump(failed_blk, &[idx_v.into(), unsup.into()]);
-                    terminated = true;
-                    break;
-                }
-                zero_bit_words(b, s1, &bw_offs);
-                let callee = module.declare_func_in_func(t, b.func);
-                let call = b.ins().call(callee, &[h, hcx, s0, s1, idx_v]);
-                let r = b.inst_results(call)[0];
-                let is_neg = b.ins().icmp_imm(IntCC::SignedLessThan, r, 0);
-                let chk_stop = b.create_block();
-                b.ins().brif(is_neg, failed_blk, &[idx_v.into(), r.into()], chk_stop, &[]);
-                b.switch_to_block(chk_stop);
-                let is_stop = b.ins().icmp_imm(IntCC::Equal, r, gen::STOP);
-                let chk_prio = b.create_block();
-                b.ins().brif(is_stop, stop_blk, &[], chk_prio, &[]);
-                b.switch_to_block(chk_prio);
-                let in_prio = b.ins().icmp(IntCC::UnsignedLessThan, idx_v, prio);
-                let emitted = b.ins().icmp_imm(IntCC::Equal, r, gen::OK_EMITTED);
-                let done_prio = b.ins().band(in_prio, emitted);
-                let next_blk = b.create_block();
-                b.ins().brif(done_prio, ok_blk, &[], next_blk, &[]);
-                b.switch_to_block(next_blk);
-            }
-            if !terminated {
-                b.ins().jump(ok_blk, &[]);
+            let env = NextAllEnv { state_args: [h, hcx, s0, s1], prio, bw_offs, blocks };
+            if let Some((table_id, n)) = act_table {
+                emit_next_all_table_loop(module, b, table_id, n, callee_sig, env);
+            } else {
+                emit_next_all_inline(module, b, targets, native, env);
             }
 
-            b.switch_to_block(ok_blk);
+            b.switch_to_block(blocks.ok);
             let ok = b.ins().iconst(I32, gen::OK);
             b.ins().return_(&[ok]);
 
-            b.switch_to_block(stop_blk);
+            b.switch_to_block(blocks.stop);
             let stop = b.ins().iconst(I32, gen::STOP);
             b.ins().return_(&[stop]);
 
-            b.switch_to_block(failed_blk);
-            let idx_p = b.block_params(failed_blk)[0];
-            let rc_p = b.block_params(failed_blk)[1];
+            b.switch_to_block(blocks.failed);
+            let idx_p = b.block_params(blocks.failed)[0];
+            let rc_p = b.block_params(blocks.failed)[1];
             emit_store_if_nonnull_and_ret(b, failed_out, idx_p, rc_p);
         })
     }
@@ -1030,7 +1027,7 @@ impl<'t> Cx<'t> {
             b.switch_to_block(body_blk);
 
             let loop_init = b.create_block();
-            if !user_targets.is_empty() && user_targets.len() <= 32 {
+            if !user_targets.is_empty() && user_targets.len() <= crate::cgen::INLINE_MAX_FNS {
                 let start_zero = b.ins().icmp_imm(IntCC::Equal, start, 0);
                 let count_eq = b.ins().icmp_imm(IntCC::Equal, count, user_targets.len() as i64);
                 let fast = b.ins().band(start_zero, count_eq);
@@ -1106,22 +1103,44 @@ impl<'t> Cx<'t> {
         })
     }
 
-    /// `switch (sel) { case i: return f_i(args...); default: return UNSUPPORTED; }`
-    /// where `sel` is the last parameter and `pass` the indices of the
-    /// parameters passed on. Stub cases return UNSUPPORTED directly.
+    /// Dispatch `sel` (the last parameter) to `targets[sel](args...)`, or
+    /// return `UNSUPPORTED` when out of bounds or non-native: direct `Switch`
+    /// up to `INLINE_MAX_FNS`, or read-only function-pointer table above it.
     #[allow(clippy::too_many_arguments)]
     fn dispatch(
         &mut self,
         ctx: &mut Context,
         fbc: &mut FunctionBuilderContext,
         name: &str,
+        table_name: &str,
         sig: Signature,
+        callee_sig: Signature,
         targets: &[FuncId],
         native: &[bool],
         pass: &[usize],
         code_bytes: &mut usize,
     ) -> Result<FuncId, String> {
+        let use_table = targets.len() > crate::cgen::INLINE_MAX_FNS;
+        let table = if use_table && native.iter().any(|&ok| ok) {
+            Some(declare_fn_table(&mut self.module, table_name, targets, native)?)
+        } else {
+            None
+        };
         self.define_raw(ctx, fbc, name, sig, code_bytes, |module, b, params| {
+            if use_table {
+                let Some((table_id, n)) = table else {
+                    let u = b.ins().iconst(I32, UNSUPPORTED as i64);
+                    b.ins().return_(&[u]);
+                    return;
+                };
+                let sel = *params.last().unwrap();
+                let args: Vec<_> = pass.iter().map(|i| params[*i]).collect();
+                emit_native_table_dispatch(module, b, sel, table_id, n, callee_sig, |b, sig_ref, fn_ptr| {
+                    let call = b.ins().call_indirect(sig_ref, fn_ptr, &args);
+                    b.inst_results(call)[0]
+                });
+                return;
+            }
             let sel = *params.last().unwrap();
             let args: Vec<_> = pass.iter().map(|i| params[*i]).collect();
             emit_native_switch(module, b, sel, targets, native, |module, b, t| {
@@ -1131,6 +1150,188 @@ impl<'t> Cx<'t> {
             });
         })
     }
+}
+
+/// Declare and define a read-only dense function-pointer table of `targets.len()`
+/// pointer-sized slots (`0` / `NULL` for non-native entries).
+fn declare_fn_table(module: &mut JITModule, name: &str, targets: &[FuncId], native: &[bool]) -> Result<(DataId, u32), String> {
+    assert_eq!(targets.len(), native.len(), "dispatch target/native mask length mismatch");
+    let ptr_bytes = usize::from(module.isa().pointer_bytes());
+    assert_eq!(ptr_bytes, 8, "JIT backend assumes 64-bit pointers");
+    let n = u32::try_from(targets.len()).map_err(|_| format!("dispatch table {name} length exceeds u32::MAX"))?;
+    let total_bytes = targets
+        .len()
+        .checked_mul(ptr_bytes)
+        .filter(|&b| u32::try_from(b).is_ok())
+        .ok_or_else(|| format!("dispatch table {name} byte size overflow"))?;
+    let id = module.declare_data(name, Linkage::Local, false, false).map_err(|e| e.to_string())?;
+    let mut dd = DataDescription::new();
+    dd.define_zeroinit(total_bytes);
+    dd.set_align(ptr_bytes as u64);
+    for (i, (&func_id, &ok)) in targets.iter().zip(native).enumerate() {
+        if !ok {
+            continue;
+        }
+        let off = (i * ptr_bytes) as u32;
+        let fref = module.declare_func_in_data(func_id, &mut dd);
+        dd.write_function_addr(off, fref);
+    }
+    module.define_data(id, &dd).map_err(|e| e.to_string())?;
+    Ok((id, n))
+}
+
+fn normalize_action_rc(b: &mut FunctionBuilder, r: Value) -> Value {
+    let is_emitted = b.ins().icmp_imm(IntCC::Equal, r, gen::OK_EMITTED);
+    let zero = b.ins().iconst(I32, gen::OK);
+    b.ins().select(is_emitted, zero, r)
+}
+
+#[derive(Clone, Copy)]
+struct NextAllBlocks {
+    ok: Block,
+    stop: Block,
+    failed: Block,
+}
+
+#[derive(Clone, Copy)]
+struct NextAllEnv<'a> {
+    state_args: [Value; 4],
+    prio: Value,
+    bw_offs: &'a [i32],
+    blocks: NextAllBlocks,
+}
+
+fn load_fn_ptr_slot(b: &mut FunctionBuilder, table_base: Value, idx: Value, ptr_bytes: i64) -> Value {
+    let idx_u64 = b.ins().uextend(I64, idx);
+    let byte_off = b.ins().imul_imm(idx_u64, ptr_bytes);
+    let slot_addr = b.ins().iadd(table_base, byte_off);
+    b.ins().load(I64, MemFlags::trusted().with_readonly(), slot_addr, 0)
+}
+
+/// Shared return-code dispatch for one action inside `tlx_next_all`:
+/// `r < 0` -> `failed(idx, r)`, `r == STOP` -> `stop`,
+/// `idx < prio && r == OK_EMITTED` -> `ok`, else continue at `cont_blk`.
+fn emit_next_all_check(b: &mut FunctionBuilder, idx: Value, r: Value, prio: Value, blocks: NextAllBlocks, cont_blk: Block) {
+    let is_neg = b.ins().icmp_imm(IntCC::SignedLessThan, r, 0);
+    let chk_stop = b.create_block();
+    b.ins().brif(is_neg, blocks.failed, &[idx.into(), r.into()], chk_stop, &[]);
+
+    b.switch_to_block(chk_stop);
+    let is_stop = b.ins().icmp_imm(IntCC::Equal, r, gen::STOP);
+    let chk_prio = b.create_block();
+    b.ins().brif(is_stop, blocks.stop, &[], chk_prio, &[]);
+
+    b.switch_to_block(chk_prio);
+    let in_prio = b.ins().icmp(IntCC::UnsignedLessThan, idx, prio);
+    let emitted = b.ins().icmp_imm(IntCC::Equal, r, gen::OK_EMITTED);
+    let done_prio = b.ins().band(in_prio, emitted);
+    b.ins().brif(done_prio, blocks.ok, &[], cont_blk, &[]);
+}
+
+/// O(1)-block table lookup + `call_indirect` over `table_id[0..n]`.
+fn emit_native_table_dispatch(
+    module: &mut JITModule,
+    b: &mut FunctionBuilder,
+    sel: Value,
+    table_id: DataId,
+    n: u32,
+    callee_sig: Signature,
+    call_indirect_target: impl FnOnce(&mut FunctionBuilder, SigRef, Value) -> Value,
+) {
+    let ptr_bytes = i64::from(module.isa().pointer_bytes());
+    let n_v = b.ins().iconst(I32, i64::from(n));
+    let oob = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, sel, n_v);
+    let unsup_blk = b.create_block();
+    let load_blk = b.create_block();
+    b.ins().brif(oob, unsup_blk, &[], load_blk, &[]);
+
+    b.switch_to_block(load_blk);
+    let gv = module.declare_data_in_func(table_id, b.func);
+    let table_base = b.ins().symbol_value(I64, gv);
+    let fn_ptr = load_fn_ptr_slot(b, table_base, sel, ptr_bytes);
+    let is_null = b.ins().icmp_imm(IntCC::Equal, fn_ptr, 0);
+    let call_blk = b.create_block();
+    b.ins().brif(is_null, unsup_blk, &[], call_blk, &[]);
+
+    b.switch_to_block(call_blk);
+    let sig_ref = b.import_signature(callee_sig);
+    let out = call_indirect_target(b, sig_ref, fn_ptr);
+    b.ins().return_(&[out]);
+
+    b.switch_to_block(unsup_blk);
+    let u = b.ins().iconst(I32, UNSUPPORTED as i64);
+    b.ins().return_(&[u]);
+}
+
+/// Unrolled `tlx_next_all` loop body for `targets.len() <= INLINE_MAX_FNS`.
+fn emit_next_all_inline(module: &mut JITModule, b: &mut FunctionBuilder, targets: &[FuncId], native: &[bool], env: NextAllEnv<'_>) {
+    let [h, hcx, s0, s1] = env.state_args;
+    let mut terminated = false;
+    for (i, &t) in targets.iter().enumerate() {
+        let idx_v = b.ins().iconst(I32, i as i64);
+        if !native[i] {
+            let unsup = b.ins().iconst(I32, UNSUPPORTED as i64);
+            b.ins().jump(env.blocks.failed, &[idx_v.into(), unsup.into()]);
+            terminated = true;
+            break;
+        }
+        zero_bit_words(b, s1, env.bw_offs);
+        let callee = module.declare_func_in_func(t, b.func);
+        let call = b.ins().call(callee, &[h, hcx, s0, s1, idx_v]);
+        let r = b.inst_results(call)[0];
+        let next_blk = b.create_block();
+        emit_next_all_check(b, idx_v, r, env.prio, env.blocks, next_blk);
+        b.switch_to_block(next_blk);
+    }
+    if !terminated {
+        b.ins().jump(env.blocks.ok, &[]);
+    }
+}
+
+/// O(1)-block table-driven `tlx_next_all` loop body for `targets.len() > INLINE_MAX_FNS`.
+fn emit_next_all_table_loop(
+    module: &mut JITModule,
+    b: &mut FunctionBuilder,
+    table_id: DataId,
+    n: u32,
+    callee_sig: Signature,
+    env: NextAllEnv<'_>,
+) {
+    let [h, hcx, s0, s1] = env.state_args;
+    let ptr_bytes = i64::from(module.isa().pointer_bytes());
+    let gv = module.declare_data_in_func(table_id, b.func);
+    let table_base = b.ins().symbol_value(I64, gv);
+    let sig_ref = b.import_signature(callee_sig);
+    let n_v = b.ins().iconst(I32, i64::from(n));
+
+    let loop_hdr = b.create_block();
+    b.append_block_param(loop_hdr, I32);
+    let zero_i = b.ins().iconst(I32, 0);
+    b.ins().jump(loop_hdr, &[zero_i.into()]);
+
+    b.switch_to_block(loop_hdr);
+    let idx = b.block_params(loop_hdr)[0];
+    let done = b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, idx, n_v);
+    let load_blk = b.create_block();
+    b.ins().brif(done, env.blocks.ok, &[], load_blk, &[]);
+
+    b.switch_to_block(load_blk);
+    let fn_ptr = load_fn_ptr_slot(b, table_base, idx, ptr_bytes);
+    let is_null = b.ins().icmp_imm(IntCC::Equal, fn_ptr, 0);
+    let unsup = b.ins().iconst(I32, UNSUPPORTED as i64);
+    let call_blk = b.create_block();
+    b.ins().brif(is_null, env.blocks.failed, &[idx.into(), unsup.into()], call_blk, &[]);
+
+    b.switch_to_block(call_blk);
+    zero_bit_words(b, s1, env.bw_offs);
+    let call = b.ins().call_indirect(sig_ref, fn_ptr, &[h, hcx, s0, s1, idx]);
+    let r = b.inst_results(call)[0];
+    let step_blk = b.create_block();
+    emit_next_all_check(b, idx, r, env.prio, env.blocks, step_blk);
+
+    b.switch_to_block(step_blk);
+    let next_idx = b.ins().iadd_imm(idx, 1);
+    b.ins().jump(loop_hdr, &[next_idx.into()]);
 }
 
 fn emit_native_switch(

@@ -294,3 +294,46 @@ Next == IF x = 0 THEN UNCHANGED x
         &["1 distinct states found"],
     );
 }
+
+/// Table-driven native dispatch above `INLINE_MAX_FNS = 32`: a 500-action
+/// constant existential split completes quickly and agrees across `-interp`,
+/// Cranelift JIT (`TLX_JIT=only`), generated C (`TLX_JIT=0 TLX_NATIVE_SYNC=1`),
+/// `-tlc`, `-coverage`, and `TLX_PARANOID=1`.
+#[test]
+fn table_driven_split_actions_500_all_backends_parity() {
+    let tla = "\
+---- MODULE M ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+Next == \\E p \\in 1..500 : x < 2 /\\ y' = p /\\ x' = x + 1
+InvBad == y = 0
+InvOk == y <= 500
+====
+";
+    let backend_modes: &[(&str, &[&str], &[(&str, &str)])] = &[
+        ("interp", &["-interp"], &[]),
+        ("tlc-interp", &["-tlc", "-interp"], &[]),
+        ("jit-compile", &["-compile"], &[("TLX_JIT", "only")]),
+        ("tlc-jit-compile", &["-tlc", "-compile"], &[("TLX_JIT", "only")]),
+        ("paranoid-jit-compile", &["-compile"], &[("TLX_JIT", "only"), ("TLX_PARANOID", "1")]),
+        ("c-compile", &["-compile"], &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1")]),
+        ("tlc-c-compile", &["-tlc", "-compile"], &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1")]),
+        ("paranoid-c-compile", &["-compile"], &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1"), ("TLX_PARANOID", "1")]),
+    ];
+
+    let dir_bad = tlx_testkit::TempDir::with_spec("table-split-500-bad", tla, "INIT Init\nNEXT Next\nINVARIANT InvBad\n");
+    for &(mode, args, envs) in backend_modes {
+        let out = run_check(&dir_bad, &["-deadlock"], args, envs);
+        assert_eq!(out.code, 12, "split-500 bad ({mode}): expected exit 12\n{}", out.text());
+        assert!(out.text().contains("Invariant InvBad is violated."), "split-500 bad ({mode}): missing violation\n{}", out.text());
+    }
+
+    let dir_ok = tlx_testkit::TempDir::with_spec("table-split-500-ok", tla, "INIT Init\nNEXT Next\nINVARIANT InvOk\n");
+    for &(mode, args, envs) in backend_modes {
+        let out = run_check(&dir_ok, &["-deadlock", "-coverage", "1"], args, envs);
+        assert_eq!(out.code, 0, "split-500 ok ({mode}): expected exit 0\n{}", out.text());
+        assert!(out.text().contains("1001 distinct states found"), "split-500 ok ({mode}): missing distinct count\n{}", out.text());
+        assert!(out.text().contains("The coverage statistics at"), "split-500 ok ({mode}): missing coverage section\n{}", out.text());
+    }
+}
