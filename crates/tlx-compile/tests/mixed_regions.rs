@@ -193,8 +193,12 @@ fn malformed_closures_are_rejected_before_execution() {
         ExprKind::Let { temp: 0, value: value.clone(), body: Expr::new(Ty::Bool, ExprKind::Const(tlx_value::Value::TRUE)) },
     );
     let predicate = PredFn { name: "uncovered".into(), temps: vec![Ty::Val], body: body.clone() };
-    let action =
-        ActionFn { name: "uncovered".into(), temps: vec![Ty::Val], body: Stmt::Let { temp: 0, value, body: Box::new(Stmt::Stop) } };
+    let action = ActionFn {
+        name: "uncovered".into(),
+        params: vec![],
+        temps: vec![Ty::Val],
+        body: Stmt::Let { temp: 0, value, body: Box::new(Stmt::Stop) },
+    };
     let mut notes = Vec::new();
     let compiled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         fast::Compiled::new(

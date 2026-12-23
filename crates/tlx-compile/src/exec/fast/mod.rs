@@ -442,9 +442,46 @@ impl<'a> Fx<'a> {
 /// all active Dyn handles must satisfy `tlx_layout::dynval::lookup_unchecked`'s
 /// valid-handle and publication contract. The typing and program must match.
 pub unsafe fn run_action_words(r: &Run<'_>, a: &ActionProg, s0: &[u64], emit: &mut dyn FnMut(&[u64]) -> R<bool>) -> R<bool> {
+    // SAFETY: forwarded directly to `run_action_words_with_params` with an empty parameter slice.
+    unsafe { run_action_words_with_params(r, a, s0, &[], emit) }
+}
+
+/// Run a compiled (possibly parameterized) action template on an encoded state
+/// with encoded parameter row `params` matching `a.params`.
+/// # Safety
+/// Input words (states, parameter words, and region arguments) must have the
+/// program's encodings; all active Dyn handles must satisfy
+/// `tlx_layout::dynval::lookup_unchecked`'s valid-handle and publication
+/// contract. `params` must match the verified parameter-row layout of `a`.
+pub unsafe fn run_action_words_with_params(
+    r: &Run<'_>,
+    a: &ActionProg,
+    s0: &[u64],
+    params: &[u64],
+    emit: &mut dyn FnMut(&[u64]) -> R<bool>,
+) -> R<bool> {
     let mut fx = Fx::new(r, a.frame, &a.consts, true);
     fx.s0 = s0;
     fx.batch_emit = true;
+    let mut off = 0usize;
+    for &(slot, ty) in &a.params {
+        match (slot, ty) {
+            (expr::Slot::I(k), Ty::Bool) => {
+                fx.fr.iv[k] = (params[off] != 0) as i64;
+                off += 1;
+            }
+            (expr::Slot::I(k), Ty::Int) => {
+                fx.fr.iv[k] = params[off] as i64;
+                off += 1;
+            }
+            (expr::Slot::W(dst, n), Ty::Enc(_)) => {
+                fx.fr.w[dst..dst + n].copy_from_slice(&params[off..off + n]);
+                off += n;
+            }
+            (slot, ty) => return Err(EvalError::new(format!("internal: unsupported action parameter {ty:?} ({slot:?})"))),
+        }
+    }
+    debug_assert_eq!(off, params.len(), "action parameter row width mismatch");
     let mut out = |fx: &mut Fx| emit(fx.s1w());
     let res = (a.body)(&mut fx, &mut out);
     if res.is_ok() {

@@ -118,8 +118,9 @@ pub struct CGen<'a> {
     handles: usize,
     /// The value store operations the code may call (`host->ref_op`).
     refops: Option<Arc<crate::exec::refops::RefOpTable>>,
-    /// Current action index when generating `act_i` (`None` in `init_fn`).
-    action_id: Option<u32>,
+    /// Generating an action template `act_i` (passes dynamic `act_id_` to
+    /// `tlx_emit_state` and tracks `emitted_`), as opposed to `init_fn`.
+    is_action: bool,
 }
 
 /// C name of an IR temporary.
@@ -154,7 +155,7 @@ impl<'a> CGen<'a> {
             assigned: Vec::new(),
             handles: 0,
             refops: None,
-            action_id: None,
+            is_action: false,
         }
     }
 
@@ -197,7 +198,7 @@ impl<'a> CGen<'a> {
         }
         let f = self.verified.init().ok_or_else(|| "CGen plan marked missing Init as native".to_string())?;
         let r0 = self.region_calls();
-        self.action_id = None;
+        self.is_action = false;
         let body = self
             .action(f, RegionCtx::Init, plan.init_mixing)
             .map_err(|Unsupported(why)| format!("CGen disagreed with NativePlan on Init: {why}"))?;
@@ -211,6 +212,8 @@ impl<'a> CGen<'a> {
 
     fn emit_actions(&mut self, plan: &NativePlan, funcs: &mut String) -> Result<(), String> {
         let actions = self.verified.actions();
+        let uses_dispatch = self.verified.uses_action_dispatch();
+        let n_logical = self.verified.logical_action_count();
         let words = self.ty.layout.words;
         let mut s1_act = format!("  uint64_t s1[{}];\n", words.max(1));
         for &(w, _) in self.ty.layout.bit_words() {
@@ -219,30 +222,27 @@ impl<'a> CGen<'a> {
         let mut act_bodies: Vec<(Option<String>, usize)> = Vec::with_capacity(actions.len());
         let mut act_total_bytes = 0usize;
         for (i, a) in actions.iter().enumerate() {
-            if !plan.native.actions[i] {
+            if !plan.template_native[i] {
                 act_bodies.push((None, 0));
                 continue;
             }
-            let f = a.as_ref().ok_or_else(|| format!("CGen plan marked missing action {i} as native"))?;
+            let f = a.as_ref().ok_or_else(|| format!("CGen plan marked missing action template {i} as native"))?;
             let r0 = self.region_calls();
-            self.action_id = Some(i as u32);
+            self.is_action = true;
             let body = self
                 .action(f, RegionCtx::Action, plan.action_mixing[i])
                 .map_err(|Unsupported(why)| format!("CGen disagreed with NativePlan on action {}: {why}", f.name))?;
             let mixed = self.region_calls() > r0;
-            if mixed != plan.native.mixed_actions[i] {
-                return Err(format!(
-                    "CGen action {} mixed-mode mismatch: emitted {mixed}, planned {}",
-                    f.name, plan.native.mixed_actions[i]
-                ));
+            if mixed != plan.template_mixed[i] {
+                return Err(format!("CGen action {} mixed-mode mismatch: emitted {mixed}, planned {}", f.name, plan.template_mixed[i]));
             }
             act_total_bytes += body.len();
             act_bodies.push((Some(body), self.stack.bytes()));
         }
-        self.action_id = None;
-        let inline_acts = actions.len() <= INLINE_MAX_FNS && act_total_bytes <= INLINE_MAX_TOTAL_BYTES;
+        self.is_action = false;
+        let inline_acts = !uses_dispatch && n_logical <= INLINE_MAX_FNS && act_total_bytes <= INLINE_MAX_TOTAL_BYTES;
         let mut inlined_act_stack = 0usize;
-        let act_prologue = format!("{s1_act}  int emitted_ = 0;\n");
+        let act_prologue = format!("{s1_act}  int emitted_ = 0;\n  (void)act_id_; (void)params_;\n");
         for (i, (body, stack_bytes)) in act_bodies.into_iter().enumerate() {
             let qual = match &body {
                 Some(b)
@@ -256,10 +256,12 @@ impl<'a> CGen<'a> {
                 Some(_) if stack_bytes > 256 => "static __attribute__((noinline))",
                 _ => "static",
             };
-            let sig = format!("{qual} int act_{i}(const tlx_host *h, tlx_ctx *cx, const uint64_t *s0)");
+            let sig = format!(
+                "{qual} int act_{i}(const tlx_host *h, tlx_ctx *cx, const uint64_t *s0, uint32_t act_id_, const uint64_t *params_)"
+            );
             match body {
                 Some(b) => writeln!(funcs, "{sig} {{\n{act_prologue}{b}  return emitted_ ? TLX_OK_EMITTED : TLX_OK;\n}}\n").unwrap(),
-                None if actions.len() <= INLINE_MAX_FNS => writeln!(funcs, "{sig} {{ return {UNSUPPORTED}; }}\n").unwrap(),
+                None if !uses_dispatch && n_logical <= INLINE_MAX_FNS => writeln!(funcs, "{sig} {{ return {UNSUPPORTED}; }}\n").unwrap(),
                 None => {}
             }
         }
@@ -351,10 +353,10 @@ impl<'a> CGen<'a> {
     }
 
     fn assemble_tu(&self, plan: &NativePlan, funcs: &str, action_names: &[String], inv_names: &[String]) -> Result<String, String> {
-        let actions = self.verified.actions();
+        let n_logical_actions = self.verified.logical_action_count();
         let invariants = self.verified.predicates();
         let aprops = self.verified.transitions();
-        let _ = u32::try_from(actions.len()).map_err(|_| "action count exceeds u32::MAX".to_string())?;
+        let _ = u32::try_from(n_logical_actions).map_err(|_| "action count exceeds u32::MAX".to_string())?;
         let _ = u32::try_from(invariants.len()).map_err(|_| "invariant count exceeds u32::MAX".to_string())?;
         let _ = u32::try_from(aprops.len()).map_err(|_| "action property count exceeds u32::MAX".to_string())?;
         let n_user_invs = inv_names.len().min(invariants.len());
@@ -401,7 +403,7 @@ impl<'a> CGen<'a> {
         .unwrap();
         src.push_str("const tlx_spec_info *tlx_info(void) { return &info; }\n");
         src.push_str("int tlx_init(const tlx_host *h, tlx_ctx *cx) { return init_fn(h, cx); }\n");
-        emit_action_dispatchers(&mut src, &plan.native.actions);
+        emit_action_dispatchers(&mut src, self.verified, &plan.template_native, &plan.native.actions);
         emit_pred_dispatcher(
             &mut src,
             &PredDispatchSpec {
@@ -544,11 +546,36 @@ impl<'a> CGen<'a> {
         self.reset(&f.temps);
         self.rctx = ctx;
         self.mixing = mixing;
+        let mut param_init = String::new();
+        if !f.params.is_empty() {
+            let mut off = 0usize;
+            for &p in &f.params {
+                let ty = f.temps[p as usize];
+                match ty {
+                    Ty::Bool => {
+                        writeln!(param_init, "  int64_t {} = (params_[{off}] != 0ULL) ? 1LL : 0LL;", temp(p)).unwrap();
+                        off += 1;
+                    }
+                    Ty::Int => {
+                        writeln!(param_init, "  int64_t {} = (int64_t)params_[{off}];", temp(p)).unwrap();
+                        off += 1;
+                    }
+                    Ty::Enc(sid) => {
+                        writeln!(param_init, "  const uint64_t *{} = params_ + {off};", temp(p)).unwrap();
+                        off += self.words(sid);
+                    }
+                    Ty::Val => {
+                        self.mixing = false;
+                        return no("boxed action parameter");
+                    }
+                }
+            }
+        }
         let mut body = String::new();
         let r = self.charge_stack_words(self.ty.layout.words.max(1)).and_then(|()| self.stmt(&f.body, 1, &mut body));
         self.mixing = false;
         r?;
-        Ok(format!("{}{}", self.bufs, body))
+        Ok(format!("{}{}{}", self.bufs, param_init, body))
     }
 
     /// Body of a predicate function (returns 1 or 0) over states `ctx`.
@@ -763,33 +790,111 @@ fn emit_pred_dispatcher(src: &mut String, spec: &PredDispatchSpec<'_>, native: &
     .unwrap();
 }
 
-/// Emit `tlx_next` and `tlx_next_all`: direct `switch` / unrolled calls up to
-/// [`INLINE_MAX_FNS`], or a shared read-only `tlx_act_table` + O(1) loop above it.
-fn emit_action_dispatchers(src: &mut String, native: &[bool]) {
+const ACT_FN_PARAMS_SIG: &str = "const tlx_host *, tlx_ctx *, const uint64_t *, uint32_t, const uint64_t *";
+
+/// Emit `tlx_next` and `tlx_next_all`:
+/// - For 1:1 unparameterized actions: direct `switch` / unrolled calls up to
+///   [`INLINE_MAX_FNS`], or a shared read-only `tlx_act_table` + O(1) loop above it.
+/// - For parameterized action templates: a compact `tlx_act_tpls[K]` function
+///   table, `tlx_act_params` word pool, and `tlx_act_map[N]` dispatch table.
+fn emit_action_dispatchers(src: &mut String, verified: &crate::verify::Program<'_>, template_native: &[bool], native: &[bool]) {
     let n = native.len();
+    if verified.uses_action_dispatch() {
+        let dispatch = verified.dispatch().expect("uses_action_dispatch implies dispatch");
+        emit_template_action_dispatchers(src, dispatch, template_native, native);
+        return;
+    }
     if n <= INLINE_MAX_FNS {
         emit_next_inline(src, n);
         emit_next_all_inline(src, n);
         return;
     }
     if !native.iter().any(|&ok| ok) {
-        src.push_str(
-            "int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t a) {\n  (void)h; (void)cx; (void)s; (void)a;\n  return TLX_UNSUPPORTED;\n}\n",
-        );
-        src.push_str(
-            "int tlx_next_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t prio_count, uint32_t *failed_action_out) {\n  (void)h; (void)cx; (void)s; (void)prio_count;\n  if (failed_action_out) *failed_action_out = 0u;\n  return TLX_UNSUPPORTED;\n}\n",
-        );
+        emit_unsupported_action_dispatchers(src);
         return;
     }
-    emit_fn_table(src, "tlx_act_fn", "const tlx_host *, tlx_ctx *, const uint64_t *", "tlx_act_table", "act", native);
+    emit_fn_table(src, "tlx_act_fn", ACT_FN_PARAMS_SIG, "tlx_act_table", "act", native);
     writeln!(
         src,
-        "int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t a) {{\n  if (a >= {n}u) return TLX_UNSUPPORTED;\n  tlx_act_fn fn_ = tlx_act_table[a];\n  if (!fn_) return TLX_UNSUPPORTED;\n  int r_ = fn_(h, cx, s);\n  return r_ == TLX_OK_EMITTED ? TLX_OK : r_;\n}}"
+        "int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t a) {{\n  if (a >= {n}u) return TLX_UNSUPPORTED;\n  tlx_act_fn fn_ = tlx_act_table[a];\n  if (!fn_) return TLX_UNSUPPORTED;\n  int r_ = fn_(h, cx, s, a, NULL);\n  return r_ == TLX_OK_EMITTED ? TLX_OK : r_;\n}}"
     )
     .unwrap();
     writeln!(
         src,
-        "int tlx_next_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t prio_count, uint32_t *failed_action_out) {{\n  for (uint32_t i_ = 0; i_ < {n}u; i_++) {{\n    tlx_act_fn fn_ = tlx_act_table[i_];\n    if (!fn_) {{ if (failed_action_out) *failed_action_out = i_; return TLX_UNSUPPORTED; }}\n    int r_ = fn_(h, cx, s);\n    if (r_ < 0) {{ if (failed_action_out) *failed_action_out = i_; return r_; }}\n    if (r_ == TLX_STOP) return TLX_STOP;\n    if (i_ < prio_count && r_ == TLX_OK_EMITTED) return TLX_OK;\n  }}\n  return TLX_OK;\n}}"
+        "int tlx_next_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t prio_count, uint32_t *failed_action_out) {{\n  for (uint32_t i_ = 0; i_ < {n}u; i_++) {{\n    tlx_act_fn fn_ = tlx_act_table[i_];\n    if (!fn_) {{ if (failed_action_out) *failed_action_out = i_; return TLX_UNSUPPORTED; }}\n    int r_ = fn_(h, cx, s, i_, NULL);\n    if (r_ < 0) {{ if (failed_action_out) *failed_action_out = i_; return r_; }}\n    if (r_ == TLX_STOP) return TLX_STOP;\n    if (i_ < prio_count && r_ == TLX_OK_EMITTED) return TLX_OK;\n  }}\n  return TLX_OK;\n}}"
+    )
+    .unwrap();
+}
+
+fn emit_unsupported_action_dispatchers(src: &mut String) {
+    src.push_str(
+        "int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t a) {\n  (void)h; (void)cx; (void)s; (void)a;\n  return TLX_UNSUPPORTED;\n}\n",
+    );
+    src.push_str(
+        "int tlx_next_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t prio_count, uint32_t *failed_action_out) {\n  (void)h; (void)cx; (void)s; (void)prio_count;\n  if (failed_action_out) *failed_action_out = 0u;\n  return TLX_UNSUPPORTED;\n}\n",
+    );
+}
+
+fn emit_template_action_dispatchers(src: &mut String, dispatch: &ActionDispatch, template_native: &[bool], native: &[bool]) {
+    let n = native.len();
+    let k = template_native.len();
+    if n == 0 {
+        emit_next_inline(src, 0);
+        emit_next_all_inline(src, 0);
+        return;
+    }
+    if !native.iter().any(|&ok| ok) {
+        emit_unsupported_action_dispatchers(src);
+        return;
+    }
+    emit_fn_table(src, "tlx_act_fn", ACT_FN_PARAMS_SIG, "tlx_act_tpls", "act", template_native);
+    let pw = &dispatch.param_words;
+    if pw.is_empty() {
+        src.push_str("static const uint64_t tlx_act_params[1] = {0ULL};\n");
+    } else {
+        writeln!(src, "static const uint64_t tlx_act_params[{}] = {{", pw.len()).unwrap();
+        for (ci, chunk) in pw.chunks(16).enumerate() {
+            src.push_str("  ");
+            for (off, &w) in chunk.iter().enumerate() {
+                if off > 0 {
+                    src.push_str(", ");
+                }
+                write!(src, "{w}ULL").unwrap();
+            }
+            if (ci + 1) * 16 < pw.len() {
+                src.push(',');
+            }
+            src.push('\n');
+        }
+        src.push_str("};\n");
+    }
+    src.push_str("typedef struct { uint32_t tpl; uint32_t off; } tlx_act_slot;\n");
+    writeln!(src, "static const tlx_act_slot tlx_act_map[{n}] = {{").unwrap();
+    for (ci, chunk) in dispatch.entries.chunks(8).enumerate() {
+        src.push_str("  ");
+        for (off, entry) in chunk.iter().enumerate() {
+            if off > 0 {
+                src.push_str(", ");
+            }
+            match *entry {
+                Some((t, po)) if template_native[t as usize] => write!(src, "{{{t}u,{po}u}}").unwrap(),
+                _ => write!(src, "{{{NO_TEMPLATE}u,0u}}").unwrap(),
+            }
+        }
+        if (ci + 1) * 8 < n {
+            src.push(',');
+        }
+        src.push('\n');
+    }
+    src.push_str("};\n");
+    writeln!(
+        src,
+        "int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t a) {{\n  if (a >= {n}u) return TLX_UNSUPPORTED;\n  tlx_act_slot sl_ = tlx_act_map[a];\n  if (sl_.tpl >= {k}u) return TLX_UNSUPPORTED;\n  tlx_act_fn fn_ = tlx_act_tpls[sl_.tpl];\n  if (!fn_) return TLX_UNSUPPORTED;\n  int r_ = fn_(h, cx, s, a, tlx_act_params + sl_.off);\n  return r_ == TLX_OK_EMITTED ? TLX_OK : r_;\n}}"
+    )
+    .unwrap();
+    writeln!(
+        src,
+        "int tlx_next_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t prio_count, uint32_t *failed_action_out) {{\n  for (uint32_t i_ = 0; i_ < {n}u; i_++) {{\n    tlx_act_slot sl_ = tlx_act_map[i_];\n    if (sl_.tpl >= {k}u) {{ if (failed_action_out) *failed_action_out = i_; return TLX_UNSUPPORTED; }}\n    tlx_act_fn fn_ = tlx_act_tpls[sl_.tpl];\n    if (!fn_) {{ if (failed_action_out) *failed_action_out = i_; return TLX_UNSUPPORTED; }}\n    int r_ = fn_(h, cx, s, i_, tlx_act_params + sl_.off);\n    if (r_ < 0) {{ if (failed_action_out) *failed_action_out = i_; return r_; }}\n    if (r_ == TLX_STOP) return TLX_STOP;\n    if (i_ < prio_count && r_ == TLX_OK_EMITTED) return TLX_OK;\n  }}\n  return TLX_OK;\n}}"
     )
     .unwrap();
 }
@@ -803,7 +908,7 @@ fn emit_next_inline(src: &mut String, n: usize) {
     }
     src.push_str("  int r_;\n  switch (a) {\n");
     for i in 0..n {
-        writeln!(src, "  case {i}: r_ = act_{i}(h, cx, s); break;").unwrap();
+        writeln!(src, "  case {i}: r_ = act_{i}(h, cx, s, {i}u, NULL); break;").unwrap();
     }
     src.push_str("  default: return TLX_UNSUPPORTED;\n  }\n  return r_ == TLX_OK_EMITTED ? TLX_OK : r_;\n}\n");
 }
@@ -819,7 +924,7 @@ fn emit_next_all_inline(src: &mut String, n: usize) {
         for i in 0..n {
             writeln!(
                 src,
-                "  r_ = act_{i}(h, cx, s);\n  if (r_ < 0) {{ if (failed_action_out) *failed_action_out = {i}u; return r_; }}\n  if (r_ == TLX_STOP) return TLX_STOP;\n  if ({i}u < prio_count && r_ == TLX_OK_EMITTED) return TLX_OK;"
+                "  r_ = act_{i}(h, cx, s, {i}u, NULL);\n  if (r_ < 0) {{ if (failed_action_out) *failed_action_out = {i}u; return r_; }}\n  if (r_ == TLX_STOP) return TLX_STOP;\n  if ({i}u < prio_count && r_ == TLX_OK_EMITTED) return TLX_OK;"
             )
             .unwrap();
         }

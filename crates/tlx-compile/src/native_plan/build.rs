@@ -163,6 +163,8 @@ impl<'a> Planner<'a> {
         native.mixed_init = init_mixed;
 
         let actions = self.verified.actions();
+        let mut template_native = Vec::with_capacity(actions.len());
+        let mut template_mixed = Vec::with_capacity(actions.len());
         let mut action_mixing = Vec::with_capacity(actions.len());
         for (i, a) in actions.iter().enumerate() {
             let (ok, mixed, mixing) = match a {
@@ -172,9 +174,20 @@ impl<'a> Planner<'a> {
                     (false, false, false)
                 }
             };
+            template_native.push(ok);
+            template_mixed.push(mixed);
+            action_mixing.push(mixing);
+        }
+        let n_logical = self.verified.logical_action_count();
+        native.actions = Vec::with_capacity(n_logical);
+        native.mixed_actions = Vec::with_capacity(n_logical);
+        for i in 0..n_logical {
+            let (ok, mixed) = match self.verified.logical_action_template(i) {
+                Some((t, _)) => (template_native[t], template_mixed[t]),
+                None => (false, false),
+            };
             native.actions.push(ok);
             native.mixed_actions.push(mixed);
-            action_mixing.push(mixing);
         }
 
         let invariants = self.verified.predicates();
@@ -203,6 +216,8 @@ impl<'a> Planner<'a> {
             sites,
             fn_native: std::mem::take(&mut self.fn_native),
             init_mixing,
+            template_native,
+            template_mixed,
             action_mixing,
             inv_modes,
             aprop_modes,
@@ -248,8 +263,20 @@ impl<'a> Planner<'a> {
         let init = matches!(ctx, RegionCtx::Init);
         let mixing = self.mixed.is_some_and(|m| if init { m.oracle.mixes_action(f) } else { m.oracle.mixes_next(f) });
         let start = self.begin_fn(&f.name, &f.temps, ctx, mixing);
-        let r =
-            self.charge_stack_words(self.ty.layout.words.max(1)).and_then(|()| self.stmt(&f.body)).and_then(|()| self.check_loop_regions());
+        let r = f
+            .params
+            .iter()
+            .try_for_each(|&p| {
+                let ty = f.temps[p as usize];
+                if ty == Ty::Val {
+                    no("boxed action parameter")
+                } else {
+                    self.c_ty(ty)
+                }
+            })
+            .and_then(|()| self.charge_stack_words(self.ty.layout.words.max(1)))
+            .and_then(|()| self.stmt(&f.body))
+            .and_then(|()| self.check_loop_regions());
         let ok = r.is_ok();
         let mixed = ok && self.regions.len() > start;
         self.end_fn(start, ok);

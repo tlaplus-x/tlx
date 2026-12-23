@@ -35,7 +35,12 @@ fn eval_in(ip: &Arc<Interp>, typing: &Typing, value: Expr, tag: u64) -> Result<(
     let off0 = typing.var_word_range(0).expect("union variable is word-aligned").start;
     words[off0] = tag;
     words[off0 + 1] = 1;
-    let f = ActionFn { name: "test".into(), temps: vec![value.ty], body: Stmt::Let { temp: 0, value, body: Box::new(Stmt::Stop) } };
+    let f = ActionFn {
+        name: "test".into(),
+        params: vec![],
+        temps: vec![value.ty],
+        body: Stmt::Let { temp: 0, value, body: Box::new(Stmt::Stop) },
+    };
     let program = fast::Program::new(typing);
     let action = program.action(typing, &f).expect("closure compilation");
 

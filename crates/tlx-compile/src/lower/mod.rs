@@ -75,6 +75,7 @@ mod stmt;
 pub(crate) mod summary;
 pub use summary::AnalyzedTyping;
 mod summary_hir;
+pub(crate) mod templates;
 mod totality;
 mod typed;
 
@@ -400,12 +401,18 @@ impl<'a> Lowerer<'a> {
     // entry points
 
     pub fn lower_action(&mut self, a: &Action) -> LResult<ActionFn> {
-        match self.lower_stmt_fn(a.name.clone(), &a.expr, LEnv::new(a.env.clone()), false) {
+        self.lower_action_template(a.name.clone(), &a.expr, &a.env, &[])
+    }
+
+    /// Lower an action (or parameterized action template) with `params` bound
+    /// as entry-initialized `ActionFn::params` temporaries in `base_env`.
+    pub fn lower_action_template(&mut self, name: Arc<str>, e: &hir::Expr, base_env: &Env, params: &[(LocalId, Ty)]) -> LResult<ActionFn> {
+        match self.lower_stmt_fn_with_params(name.clone(), e, LEnv::new(base_env.clone()), params, false) {
             // Enumerating every branch is too large: count the paths of
             // non-assigning conjuncts instead.
             Err(Unsupported(m)) if m == BUDGET_EXCEEDED => {
                 self.count_branches = true;
-                let r = self.lower_stmt_fn(a.name.clone(), &a.expr, LEnv::new(a.env.clone()), false);
+                let r = self.lower_stmt_fn_with_params(name, e, LEnv::new(base_env.clone()), params, false);
                 self.count_branches = false;
                 r
             }
@@ -414,7 +421,14 @@ impl<'a> Lowerer<'a> {
     }
 
     pub fn lower_init(&mut self, init: &hir::Expr) -> LResult<ActionFn> {
-        self.lower_stmt_fn("Init".into(), init, LEnv::new(Env::default()), true)
+        self.lower_stmt_fn_with_params("Init".into(), init, LEnv::new(Env::default()), &[], true)
+    }
+
+    /// Lower all actions of a model into `K <= N` compiled templates plus their
+    /// shared [`ActionDispatch`] table (standalone entry point without an
+    /// incremental reuse cache).
+    pub fn lower_actions(&mut self, actions: &[Action], notes: &mut Vec<String>) -> templates::LoweredActions {
+        self.lower_actions_templated(actions, None, notes)
     }
 
     /// A state predicate (invariant).
@@ -441,7 +455,14 @@ impl<'a> Lowerer<'a> {
         r
     }
 
-    fn lower_stmt_fn(&mut self, name: Arc<str>, e: &hir::Expr, env: LEnv, init: bool) -> LResult<ActionFn> {
+    fn lower_stmt_fn_with_params(
+        &mut self,
+        name: Arc<str>,
+        e: &hir::Expr,
+        base_env: LEnv,
+        params: &[(LocalId, Ty)],
+        init: bool,
+    ) -> LResult<ActionFn> {
         tlx_value::fuel::with_fuel(tlx_eval::Interp::PROBE_PASS_FUEL, || {
             self.stmts = 0;
             self.total_work = 0;
@@ -449,6 +470,13 @@ impl<'a> Lowerer<'a> {
             self.expr_limit = EXPR_WORK_BUDGET;
             debug_assert!(self.stmt_stack.is_empty() && self.count_stack.is_empty());
             self.in_frame(|this| {
+                let mut param_temps = Vec::with_capacity(params.len());
+                let mut env = base_env;
+                for &(local, ty) in params {
+                    let t = this.temp(ty);
+                    param_temps.push(t);
+                    env = env.bind(local, LBind::Ir(temp_ref(ty, t)));
+                }
                 let st = St::new(this.nvars(), init, false);
                 let mut body = this.go(e, &env, &Cont::default(), &st)?;
                 if this.expr_unwind {
@@ -459,7 +487,7 @@ impl<'a> Lowerer<'a> {
                 // The action's temps are the frame's; `ActionFn` keeps them and
                 // the caller's frame comes back.
                 let temps = std::mem::take(&mut this.frame.temps);
-                Ok(ActionFn { name, temps, body })
+                Ok(ActionFn { name, params: param_temps, temps, body })
             })
         })
     }
@@ -507,7 +535,12 @@ impl<'a> Lowerer<'a> {
             crate::ir::lut::fold_expr(&mut value, &self.typing);
             let temps = std::mem::take(&mut self.frame.temps);
             self.frame = outer;
-            Some(ActionFn { name: name.into(), temps, body: Stmt::Assign { var: var as u32, value, body: Box::new(Stmt::Emit) } })
+            Some(ActionFn {
+                name: name.into(),
+                params: Vec::new(),
+                temps,
+                body: Stmt::Assign { var: var as u32, value, body: Box::new(Stmt::Emit) },
+            })
         })
     }
 

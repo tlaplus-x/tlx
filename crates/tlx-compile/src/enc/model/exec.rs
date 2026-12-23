@@ -299,12 +299,15 @@ impl EncModel {
             };
             return (rc == OK).then(|| self.native_path(ACTION, i));
         }
-        let Some(f) = &self.actions[i] else { return None };
-        if !self.exec_ok[i] {
+        let (tpl, param_off) = self.template_for(i)?;
+        let f = self.actions[tpl].as_ref()?;
+        if !self.exec_ok[tpl] {
             return None;
         }
         let decode = |w: &[u64]| self.cached_values(w, true);
-        if let Some((prog, a)) = self.fast.actions[i].as_ref().map(|a| (&self.fast.prog, a)) {
+        if let Some((prog, a)) = self.fast.actions[tpl].as_ref().map(|a| (&self.fast.prog, a)) {
+            let row_words = self.template_row_words[tpl];
+            let params = &self.action_dispatch.param_words[param_off..param_off + row_words];
             let run = fast::Run::words(&self.base.ip, &self.typing, prog, s.level).with_decoder(&decode).with_memo(self.memo.exec_id());
             let r = if let Some((v, mode)) = dedup {
                 let mut pending = 0u64;
@@ -320,7 +323,7 @@ impl EncModel {
                 };
                 // SAFETY: the matching encoder/program produced these words.
                 // Active Dyn handles were published before this call.
-                let r = unsafe { fast::run_action_words(&run, a, &s.words, &mut emit) };
+                let r = unsafe { fast::run_action_words_with_params(&run, a, &s.words, params, &mut emit) };
                 if r.is_ok() {
                     buf.add_trailing_filtered(pending);
                 }
@@ -332,7 +335,7 @@ impl EncModel {
                 };
                 // SAFETY: the matching encoder/program produced these words.
                 // Active Dyn handles were published before this call.
-                unsafe { fast::run_action_words(&run, a, &s.words, &mut emit) }
+                unsafe { fast::run_action_words_with_params(&run, a, &s.words, params, &mut emit) }
             };
             if let Err(e) = &r {
                 bailout_debug(&format!("action {}", f.name), e);
@@ -547,7 +550,7 @@ impl EncModel {
         if self.native_lib(|n| native && n.has.actions[i]).is_some() {
             Some(self.native_path(ACTION, i))
         } else {
-            (self.actions[i].is_some() && self.exec_ok[i]).then_some(Path::Ir)
+            (self.action_is_lowered(i) && self.action_exec_ok(i)).then_some(Path::Ir)
         }
     }
 
@@ -585,7 +588,7 @@ impl EncModel {
         if has_store {
             tlx_layout::store::clear_full_hit();
         }
-        let (ok, pending_lines) = if self.prints[i] {
+        let (ok, pending_lines) = if self.action_prints(i) {
             self.compiled_successors_printing_hold(s, i, native, &mut buf)
         } else {
             let view = probe.and_then(|p| p.view());
@@ -625,7 +628,7 @@ impl EncModel {
                 }
             }
             // (Not counting runs the adaptive tiering gave the interpreter.)
-            if self.actions[i].is_some() && (native || compiled) {
+            if self.action_is_lowered(i) && (native || compiled) {
                 self.bailouts.add(1);
             }
             let path = if compiled { Path::Fallback } else { Path::Interp };
@@ -668,7 +671,7 @@ impl EncModel {
             if has_store {
                 tlx_layout::store::clear_full_hit();
             }
-            let (ok, lines) = if self.prints[i] {
+            let (ok, lines) = if self.action_prints(i) {
                 self.compiled_successors_printing_hold(s, i, native, &mut buf)
             } else {
                 (self.compiled_successors(s, i, native, &mut buf), Vec::new())
@@ -693,7 +696,7 @@ impl EncModel {
                     return (Ok(false), Path::Fallback);
                 }
                 let compiled = self.compiled_path(i, native).is_some();
-                if self.actions[i].is_some() && (native || compiled) {
+                if self.action_is_lowered(i) && (native || compiled) {
                     self.bailouts.add(1);
                 }
                 return (self.interpreted_successors_gc(s, i, sink), Path::Fallback);
@@ -724,7 +727,7 @@ impl EncModel {
                     return (r, Path::Fallback);
                 }
             }
-            if self.actions[i].is_some() && (native || compiled) {
+            if self.action_is_lowered(i) && (native || compiled) {
                 self.bailouts.add(1);
             }
             let path = if compiled { Path::Fallback } else { Path::Interp };
@@ -951,7 +954,7 @@ impl EncModel {
         };
         if rc == OK || (rc == STOP && paused_action.is_none()) {
             if self.paranoid {
-                if let Err(e) = self.cross_check_fused(s, prio, self.actions.len(), true, &buf) {
+                if let Err(e) = self.cross_check_fused(s, prio, self.action_count(), true, &buf) {
                     return Some(Err(e));
                 }
             }
@@ -989,7 +992,7 @@ impl EncModel {
         if store_full {
             return Some(Err(self.store_full_error()));
         }
-        Some(self.sweep_actions_dedup(s, k..self.actions.len(), true, probe, sink))
+        Some(self.sweep_actions_dedup(s, k..self.action_count(), true, probe, sink))
     }
 
     /// Per-action successor sweep supporting optional read-only `FpSet`

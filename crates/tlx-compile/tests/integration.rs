@@ -6,6 +6,7 @@
 //! process-wide environment variables.
 
 mod action_let_setmode;
+mod action_templates;
 mod atom_equality;
 mod bags;
 mod composition;
@@ -68,6 +69,7 @@ mod volatile;
 fn all_test_files_registered() {
     const REGISTERED: &[&str] = &[
         "action_let_setmode",
+        "action_templates",
         "atom_equality",
         "bags",
         "composition",

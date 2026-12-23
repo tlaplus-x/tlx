@@ -20,8 +20,26 @@ use tlx_sema::hir::{self, ConstId, DefId, DefKind, ExprKind as H, LocalId, OpRef
 
 use crate::binding::{Flow, Policy, Scope, State};
 use crate::ir::{ActionFn, Expr, ExprKind, FnDef, PredFn, RefOp, ShapeId, Stmt, Ty};
+use crate::lower::templates::{ActionTemplateMeta, ParamShape};
 use crate::lower::Lowerer;
 use crate::types::Typing;
+
+/// Structural cache key for a lowered action or parameterized action template
+/// across layout-miss restarts (`enc::cache`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ActionCacheKey {
+    pub(crate) first_action: usize,
+    pub(crate) member_count: usize,
+    pub(crate) expr_ptr: usize,
+    pub(crate) param_locals: Vec<LocalId>,
+    pub(crate) param_shapes: Vec<ParamShape>,
+}
+
+impl ActionCacheKey {
+    fn index_key(&self) -> (usize, usize, usize) {
+        (self.first_action, self.member_count, self.expr_ptr)
+    }
+}
 
 /// Cross-attempt compilation cache owned by `Speculation` in `enc::driver`.
 #[derive(Default)]
@@ -37,13 +55,17 @@ struct PrevIr {
     typing: Typing,
     def_shapes: Vec<(DefId, Shape)>,
     next_repeat: u32,
-    actions: Vec<Option<CachedAction>>,
+    n_logical_actions: usize,
+    /// Keyed by `(first_action, member_count, expr_ptr)` (unique per attempt);
+    /// `reuse_template` verifies exact `ActionCacheKey` equality before reuse.
+    actions: HashMap<(usize, usize, usize), CachedAction>,
     invariants: Vec<CachedPred>,
     aprops: Vec<CachedPred>,
     live_action_sub_total: Vec<bool>,
 }
 
 struct CachedAction {
+    key: ActionCacheKey,
     func: ActionFn,
     deps: IrDeps,
 }
@@ -92,7 +114,9 @@ pub(crate) struct ReuseSession<'a> {
 /// Verified IR items recorded into [`CompileCache::update`].
 pub(crate) struct CompiledItems<'a> {
     pub(crate) def_shapes: &'a [(DefId, Shape)],
+    pub(crate) n_logical_actions: usize,
     pub(crate) actions: &'a [Option<ActionFn>],
+    pub(crate) action_meta: &'a [Option<ActionTemplateMeta>],
     pub(crate) invariants: &'a [PredFn],
     pub(crate) aprops: &'a [PredFn],
     pub(crate) live_action_sub_total: &'a [bool],
@@ -113,7 +137,7 @@ impl CompileCache {
     ) -> Option<ReuseSession<'a>> {
         let prev = self.prev.as_ref()?;
         if prev.typing.layout.vars.len() != new_vars.len()
-            || prev.actions.len() != n_actions
+            || prev.n_logical_actions != n_actions
             || prev.invariants.len() != n_invariants
             || prev.aprops.len() != n_aprops
         {
@@ -131,25 +155,18 @@ impl CompileCache {
     /// can prune a branch or fold a guard to `FALSE`) and compiled-IR read
     /// summaries (via `Lowerer::expression_summary`).
     pub(crate) fn update(&mut self, base: &InterpModel, lw: &Lowerer<'_>, items: CompiledItems<'_>) {
-        let CompiledItems { def_shapes, actions, invariants, aprops, live_action_sub_total } = items;
+        let CompiledItems { def_shapes, n_logical_actions, actions, action_meta, invariants, aprops, live_action_sub_total } = items;
         let typing: &Typing = &lw.typing;
         let nvars = typing.layout.vars.len();
-        let actions = actions
-            .iter()
-            .enumerate()
-            .map(|(i, a)| {
-                a.as_ref().map(|f| {
-                    let mut deps = IrDeps::new(nvars);
-                    if let Some(act) = base.actions().get(i) {
-                        scan_hir(&base.ip, &act.expr, &act.env, true, &mut deps);
-                    } else {
-                        deps.all = true;
-                    }
-                    scan_stmt_ir(&f.body, lw, typing, &mut deps);
-                    CachedAction { func: f.clone(), deps }
-                })
-            })
-            .collect();
+        let mut cached_actions = HashMap::with_capacity(actions.len());
+        for (a, meta) in actions.iter().zip(action_meta) {
+            let (Some(f), Some(m)) = (a.as_ref(), meta.as_ref()) else { continue };
+            let mut deps = IrDeps::new(nvars);
+            scan_hir(&base.ip, &m.expr, &m.base_env, true, &mut deps);
+            scan_stmt_ir(&f.body, lw, typing, &mut deps);
+            let key = m.cache_key();
+            cached_actions.insert(key.index_key(), CachedAction { key, func: f.clone(), deps });
+        }
         let empty_env = Env::default();
         let mut inv_hirs: Vec<(&hir::Expr, &Env)> = Vec::with_capacity(invariants.len());
         for e in base.invariant_exprs() {
@@ -205,7 +222,8 @@ impl CompileCache {
             typing: typing.clone(),
             def_shapes: def_shapes.to_vec(),
             next_repeat: lw.repeats(),
-            actions,
+            n_logical_actions,
+            actions: cached_actions,
             invariants,
             aprops,
             live_action_sub_total: live_action_sub_total.to_vec(),
@@ -214,16 +232,19 @@ impl CompileCache {
 }
 
 impl ReuseSession<'_> {
-    /// Import cached action `i` into `lw` if its shape dependencies are
-    /// unaffected by the layout change.
-    pub(crate) fn reuse_action(&mut self, i: usize, lw: &mut Lowerer<'_>) -> Option<ActionFn> {
-        let cached = self.prev.actions.get(i)?.as_ref()?;
-        if !cached.deps.unaffected(&self.changed_vars) {
+    /// Import cached action or parameterized template `key` into `lw` if its
+    /// shape dependencies and materialized definitions are unaffected.
+    pub(crate) fn reuse_template(&mut self, key: &ActionCacheKey, lw: &mut Lowerer<'_>) -> Option<ActionFn> {
+        if self.defs_changed {
+            return None;
+        }
+        let cached = self.prev.actions.get(&key.index_key())?;
+        if cached.key != *key || !cached.deps.unaffected(&self.changed_vars) {
             return None;
         }
         let temps = cached.func.temps.iter().map(|&t| self.remap_ty(t, lw)).collect();
         let body = self.remap_stmt(&cached.func.body, lw);
-        Some(ActionFn { name: cached.func.name.clone(), temps, body })
+        Some(ActionFn { name: cached.func.name.clone(), params: cached.func.params.clone(), temps, body })
     }
 
     /// Import cached invariant `i` into `lw` if neither its variable shape
@@ -634,15 +655,24 @@ InvBag == Cardinality(bag) <= 4
         ]));
         let mut lw0 = Lowerer::with_typing(&base.ip, Typing::new(layout0));
         let init0 = lw0.lower_init(base.init_expr()).ok();
-        let acts0: Vec<_> = base.actions().iter().map(|a| lw0.lower_action(a).ok()).collect();
+        let mut notes0 = Vec::new();
+        let acts0 = lw0.lower_actions_templated(base.actions(), None, &mut notes0);
         let invs0: Vec<_> = base.invariant_exprs().iter().zip(base.invariant_names()).map(|(e, n)| lw0.lower_pred(n, e)).collect();
-        Program::new(&lw0.typing, init0.as_ref(), &acts0, &invs0, &[]).expect("attempt 0 valid");
+        Program::with_dispatch(&lw0.typing, init0.as_ref(), &acts0.templates, &acts0.dispatch, &invs0, &[]).expect("attempt 0 valid");
 
         let mut cache = CompileCache::default();
         cache.update(
             &base,
             &lw0,
-            CompiledItems { def_shapes: &[], actions: &acts0, invariants: &invs0, aprops: &[], live_action_sub_total: &[] },
+            CompiledItems {
+                def_shapes: &[],
+                n_logical_actions: base.actions().len(),
+                actions: &acts0.templates,
+                action_meta: &acts0.meta,
+                invariants: &invs0,
+                aprops: &[],
+                live_action_sub_total: &[],
+            },
         );
 
         // Attempt 1: var 0 (`bag`) widens to max_card 4, shifting offsets of x and y.
@@ -652,43 +682,47 @@ InvBag == Cardinality(bag) <= 4
             int03.clone(),
         ]));
         let mut lw1 = Lowerer::with_typing(&base.ip, Typing::new(layout1.clone()));
-        let mut sess = cache.begin(&mut lw1, &layout1.vars, &[], acts0.len(), invs0.len(), 0).expect("reuse session");
+        let mut sess = cache.begin(&mut lw1, &layout1.vars, &[], base.actions().len(), invs0.len(), 0).expect("reuse session");
 
         // TouchBag inspects bag -> must NOT reuse; TouchXY only copies bag unchanged -> MUST reuse.
         let mut reused_names = Vec::new();
-        let mut acts1 = Vec::new();
-        for (i, a) in base.actions().iter().enumerate() {
-            if let Some(f) = sess.reuse_action(i, &mut lw1) {
+        for (a, m) in base.actions().iter().zip(&acts0.meta) {
+            let key = m.as_ref().unwrap().cache_key();
+            if sess.reuse_template(&key, &mut lw1).is_some() {
                 reused_names.push(a.name.to_string());
-                acts1.push(Some(f));
-            } else {
-                acts1.push(lw1.lower_action(a).ok());
             }
         }
         assert!(reused_names.iter().any(|n| n.contains("TouchXY")), "expected TouchXY reused, got {reused_names:?}");
         assert!(!reused_names.iter().any(|n| n.contains("TouchBag")), "TouchBag must not be reused, got {reused_names:?}");
 
+        let mut lw1_full = Lowerer::with_typing(&base.ip, Typing::new(layout1.clone()));
+        let mut sess_full = cache.begin(&mut lw1_full, &layout1.vars, &[], base.actions().len(), invs0.len(), 0).unwrap();
+        let mut notes1 = Vec::new();
+        let acts1 = lw1_full.lower_actions_templated(base.actions(), Some(&mut sess_full), &mut notes1);
+        assert_eq!(acts1.reused, 1, "expected exactly TouchXY reused");
+
         // InvXY does not read bag -> MUST reuse; InvBag reads bag -> must NOT reuse.
         let mut reused_invs = Vec::new();
         let mut invs1 = Vec::new();
         for (i, (e, n)) in base.invariant_exprs().iter().zip(base.invariant_names()).enumerate() {
-            if let Some(p) = sess.reuse_invariant(i, &mut lw1) {
+            if let Some(p) = sess_full.reuse_invariant(i, &mut lw1_full) {
                 reused_invs.push(n.clone());
                 invs1.push(p);
             } else {
-                invs1.push(lw1.lower_pred(n, e));
+                invs1.push(lw1_full.lower_pred(n, e));
             }
         }
         assert_eq!(reused_invs, vec!["InvXY".to_string()]);
-        drop(sess);
+        drop(sess_full);
 
-        let init1 = lw1.lower_init(base.init_expr()).ok();
-        let verified1 = Program::new(&lw1.typing, init1.as_ref(), &acts1, &invs1, &[]).expect("reused attempt 1 verifies");
+        let init1 = lw1_full.lower_init(base.init_expr()).ok();
+        let verified1 = Program::with_dispatch(&lw1_full.typing, init1.as_ref(), &acts1.templates, &acts1.dispatch, &invs1, &[])
+            .expect("reused attempt 1 verifies");
 
         // Verify JIT cache also reuses compiled machine code for TouchXY and InvXY.
         #[cfg(feature = "jit")]
         {
-            let verified0 = Program::new(&lw0.typing, init0.as_ref(), &acts0, &invs0, &[]).unwrap();
+            let verified0 = Program::with_dispatch(&lw0.typing, init0.as_ref(), &acts0.templates, &acts0.dispatch, &invs0, &[]).unwrap();
             let _j0 =
                 crate::jit::library_with_cache(&verified0, None, None, base.action_names(), base.invariant_names(), Some(&mut cache.jit))
                     .expect("attempt 0 JIT");
@@ -698,6 +732,80 @@ InvBag == Cardinality(bag) <= 4
                     .expect("attempt 1 JIT");
             assert!(before > 0);
             assert!(cache.jit.hits() > 0, "expected JIT cache hits for unaffected functions across var 0 widening");
+        }
+    }
+
+    #[test]
+    fn reuses_unaffected_action_template_and_invalidates_affected_template() {
+        let src = module(
+            "TemplateCacheReuse",
+            r#"
+EXTENDS Naturals, FiniteSets
+VARIABLES bag, x, y
+Init == bag = {} /\ x = 0 /\ y = 0
+SetBag == \E p \in 1..20 : bag' = bag \cup {p} /\ UNCHANGED <<x, y>>
+SetXY == \E p \in 1..20 : x' = p /\ y' = p /\ UNCHANGED bag
+Next == SetBag \/ SetXY
+"#,
+        );
+        let cfg = "INIT Init\nNEXT Next\n";
+        let base = spec::load(&src, cfg);
+        assert_eq!(base.actions().len(), 40);
+
+        let int020 = Shape::Int { lo: 0, hi: 20 };
+        let layout0 = Arc::new(Layout::new(vec![
+            Shape::Set { elem: Box::new(int020.clone()), max_card: 1, witness: tlx_layout::SetWitness::Enumerated },
+            int020.clone(),
+            int020.clone(),
+        ]));
+        let mut lw0 = Lowerer::with_typing(&base.ip, Typing::new(layout0));
+        let init0 = lw0.lower_init(base.init_expr()).ok();
+        let mut notes0 = Vec::new();
+        let acts0 = lw0.lower_actions_templated(base.actions(), None, &mut notes0);
+        assert_eq!(acts0.templates.len(), 2, "expected 2 parameterized templates (SetBag, SetXY)");
+        let verified0 = Program::with_dispatch(&lw0.typing, init0.as_ref(), &acts0.templates, &acts0.dispatch, &[], &[]).unwrap();
+
+        let mut cache = CompileCache::default();
+        cache.update(
+            &base,
+            &lw0,
+            CompiledItems {
+                def_shapes: &[],
+                n_logical_actions: base.actions().len(),
+                actions: &acts0.templates,
+                action_meta: &acts0.meta,
+                invariants: &[],
+                aprops: &[],
+                live_action_sub_total: &[],
+            },
+        );
+
+        // Widen bag (var 0): SetXY template must reuse (20 logical actions), SetBag must re-lower.
+        let layout1 = Arc::new(Layout::new(vec![
+            Shape::Set { elem: Box::new(int020.clone()), max_card: 4, witness: tlx_layout::SetWitness::Enumerated },
+            int020.clone(),
+            int020.clone(),
+        ]));
+        let mut lw1 = Lowerer::with_typing(&base.ip, Typing::new(layout1.clone()));
+        let mut sess = cache.begin(&mut lw1, &layout1.vars, &[], base.actions().len(), 0, 0).expect("reuse session");
+        let mut notes1 = Vec::new();
+        let acts1 = lw1.lower_actions_templated(base.actions(), Some(&mut sess), &mut notes1);
+        drop(sess);
+        assert_eq!(acts1.templates.len(), 2);
+        assert_eq!(acts1.reused, 20, "expected the 20-action SetXY template reused and SetBag re-lowered");
+        let init1 = lw1.lower_init(base.init_expr()).ok();
+        let verified1 = Program::with_dispatch(&lw1.typing, init1.as_ref(), &acts1.templates, &acts1.dispatch, &[], &[])
+            .expect("reused template program verifies");
+
+        #[cfg(feature = "jit")]
+        {
+            let _j0 =
+                crate::jit::library_with_cache(&verified0, None, None, base.action_names(), base.invariant_names(), Some(&mut cache.jit))
+                    .expect("attempt 0 JIT");
+            let _j1 =
+                crate::jit::library_with_cache(&verified1, None, None, base.action_names(), base.invariant_names(), Some(&mut cache.jit))
+                    .expect("attempt 1 JIT");
+            assert!(cache.jit.hits() > 0, "expected JIT cache hit for unaffected SetXY template across var 0 widening");
         }
     }
 
@@ -722,21 +830,31 @@ InvLate == n = 15 => x <= 1
         // and InvLate (`Const(true)`).
         let layout0 = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 2 }, Shape::Int { lo: 0, hi: 1 }]));
         let mut lw0 = Lowerer::with_typing(&base.ip, Typing::new(layout0));
-        let acts0: Vec<_> = base.actions().iter().map(|a| lw0.lower_action(a).ok()).collect();
+        let mut notes0 = Vec::new();
+        let acts0 = lw0.lower_actions_templated(base.actions(), None, &mut notes0);
         let invs0: Vec<_> = base.invariant_exprs().iter().zip(base.invariant_names()).map(|(e, n)| lw0.lower_pred(n, e)).collect();
         let mut cache = CompileCache::default();
         cache.update(
             &base,
             &lw0,
-            CompiledItems { def_shapes: &[], actions: &acts0, invariants: &invs0, aprops: &[], live_action_sub_total: &[] },
+            CompiledItems {
+                def_shapes: &[],
+                n_logical_actions: base.actions().len(),
+                actions: &acts0.templates,
+                action_meta: &acts0.meta,
+                invariants: &invs0,
+                aprops: &[],
+                live_action_sub_total: &[],
+            },
         );
 
         // Attempt 1: n widens to 0..15; neither Late nor InvLate may be reused!
         let layout1 = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 15 }, Shape::Int { lo: 0, hi: 1 }]));
         let mut lw1 = Lowerer::with_typing(&base.ip, Typing::new(layout1.clone()));
-        let mut sess = cache.begin(&mut lw1, &layout1.vars, &[], acts0.len(), invs0.len(), 0).unwrap();
-        for i in 0..acts0.len() {
-            assert!(sess.reuse_action(i, &mut lw1).is_none(), "action {i} depends on n via HIR and must re-lower");
+        let mut sess = cache.begin(&mut lw1, &layout1.vars, &[], base.actions().len(), invs0.len(), 0).unwrap();
+        for (i, m) in acts0.meta.iter().enumerate() {
+            let key = m.as_ref().unwrap().cache_key();
+            assert!(sess.reuse_template(&key, &mut lw1).is_none(), "action {i} depends on n via HIR and must re-lower");
         }
         assert!(sess.reuse_invariant(0, &mut lw1).is_none(), "InvLate depends on n via HIR and must re-lower");
     }
@@ -764,23 +882,33 @@ InvX == x <= 2
         // Attempt 0: y is 0..2, so `C = 10` (via `C <- Override == y`) folds to FALSE.
         let layout0 = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 2 }, Shape::Int { lo: 0, hi: 2 }]));
         let mut lw0 = Lowerer::with_typing(&base.ip, Typing::new(layout0));
-        let acts0: Vec<_> = base.actions().iter().map(|a| lw0.lower_action(a).ok()).collect();
+        let mut notes0 = Vec::new();
+        let acts0 = lw0.lower_actions_templated(base.actions(), None, &mut notes0);
         let invs0: Vec<_> = base.invariant_exprs().iter().zip(base.invariant_names()).map(|(e, n)| lw0.lower_pred(n, e)).collect();
         let mut cache = CompileCache::default();
         cache.update(
             &base,
             &lw0,
-            CompiledItems { def_shapes: &[], actions: &acts0, invariants: &invs0, aprops: &[], live_action_sub_total: &[] },
+            CompiledItems {
+                def_shapes: &[],
+                n_logical_actions: base.actions().len(),
+                actions: &acts0.templates,
+                action_meta: &acts0.meta,
+                invariants: &invs0,
+                aprops: &[],
+                live_action_sub_total: &[],
+            },
         );
 
         // Attempt 1: y widens to 0..10. `UseConst` and `InvConst` read y through
         // `CONSTANT C <- Override` and MUST NOT be reused, while `OnlyX` and `InvX` MUST be reused.
         let layout1 = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 2 }, Shape::Int { lo: 0, hi: 10 }]));
         let mut lw1 = Lowerer::with_typing(&base.ip, Typing::new(layout1.clone()));
-        let mut sess = cache.begin(&mut lw1, &layout1.vars, &[], acts0.len(), invs0.len(), 0).unwrap();
+        let mut sess = cache.begin(&mut lw1, &layout1.vars, &[], base.actions().len(), invs0.len(), 0).unwrap();
         let mut reused_acts = Vec::new();
-        for (i, a) in base.actions().iter().enumerate() {
-            if sess.reuse_action(i, &mut lw1).is_some() {
+        for (a, m) in base.actions().iter().zip(&acts0.meta) {
+            let key = m.as_ref().unwrap().cache_key();
+            if sess.reuse_template(&key, &mut lw1).is_some() {
                 reused_acts.push(a.name.to_string());
             }
         }

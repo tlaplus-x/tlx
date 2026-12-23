@@ -99,6 +99,7 @@ pub(crate) struct ProgramIdentity {
     typing: usize,
     init: usize,
     actions: (usize, usize),
+    dispatch: Option<(usize, usize, usize)>,
     predicates: (usize, usize),
     transitions: (usize, usize),
 }
@@ -109,6 +110,7 @@ impl ProgramIdentity {
             typing: p.typing() as *const Typing as usize,
             init: p.init().map_or(0, |f| f as *const ActionFn as usize),
             actions: (p.actions().as_ptr() as usize, p.actions().len()),
+            dispatch: p.dispatch().map(|d| (d.entries.as_ptr() as usize, d.entries.len(), d.param_words.as_ptr() as usize)),
             predicates: (p.predicates().as_ptr() as usize, p.predicates().len()),
             transitions: (p.transitions().as_ptr() as usize, p.transitions().len()),
         }
@@ -132,7 +134,11 @@ pub struct NativePlan {
     pub(crate) fn_native: Vec<bool>,
     /// Whether `init` was planned with mixed mode enabled.
     pub(crate) init_mixing: bool,
-    /// Per action: whether it was planned with mixed mode enabled.
+    /// Per action template (`Program::actions`): whether it is native.
+    pub(crate) template_native: Vec<bool>,
+    /// Per action template (`Program::actions`): whether it calls host regions.
+    pub(crate) template_mixed: Vec<bool>,
+    /// Per action template (`Program::actions`): whether it was planned with mixed mode enabled.
     pub(crate) action_mixing: Vec<bool>,
     /// Per invariant: emission mode selected by planning.
     pub(crate) inv_modes: Vec<PredMode>,

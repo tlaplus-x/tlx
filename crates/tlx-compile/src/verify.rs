@@ -1106,8 +1106,25 @@ fn check_typing(t: &Typing, parts: (&[StateContract], &[bool])) -> Result {
     Ok(())
 }
 
+fn check_action_fn(t: &Typing, parts: (&[StateContract], &[bool]), f: &ActionFn, context: Context) -> Result {
+    if !matches!(context, Context::Action) {
+        require(f.params.is_empty(), "Init/Value action cannot have parameters")?;
+    }
+    let mut c = Check::new(t, parts, &f.temps, context)?;
+    let mut row_words = 0usize;
+    for &p in &f.params {
+        let ty = c.temp(p)?;
+        require(!c.defined[p as usize], "duplicate action parameter")?;
+        let w = ActionDispatch::param_word_width(t, ty).ok_or("boxed action parameter")?;
+        row_words = row_words.checked_add(w).ok_or("action parameter row width overflow")?;
+        c.defined[p as usize] = true;
+    }
+    require(row_words.checked_mul(8).is_some_and(|bytes| i32::try_from(bytes).is_ok()), "action parameter row byte size exceeds i32::MAX")?;
+    c.stmt(&f.body)
+}
+
 pub fn action(t: &Typing, f: &ActionFn, context: Context) -> Result {
-    measured(|| Check::new(t, verified(t).parts(), &f.temps, context)?.stmt(&f.body).map_err(|e| format!("action {}: {e}", f.name)))
+    measured(|| check_action_fn(t, verified(t).parts(), f, context).map_err(|e| format!("action {}: {e}", f.name)))
 }
 pub fn predicate(t: &Typing, p: &PredFn, context: Context) -> Result {
     measured(|| {
@@ -1143,6 +1160,7 @@ pub struct Program<'a> {
     typing: &'a Typing,
     init: Option<&'a ActionFn>,
     actions: &'a [Option<ActionFn>],
+    dispatch: Option<&'a ActionDispatch>,
     predicates: &'a [PredFn],
     transitions: &'a [PredFn],
 }
@@ -1172,15 +1190,26 @@ impl<'a> Program<'a> {
         predicates: &'a [PredFn],
         transitions: &'a [PredFn],
     ) -> Result<Self> {
-        Self::check(t.into(), init, actions, predicates, transitions, Context::Action)
+        Self::check(t.into(), init, actions, None, predicates, transitions, Context::Action)
+    }
+    pub fn with_dispatch(
+        t: impl Into<Input<'a>>,
+        init: Option<&'a ActionFn>,
+        actions: &'a [Option<ActionFn>],
+        dispatch: &'a ActionDispatch,
+        predicates: &'a [PredFn],
+        transitions: &'a [PredFn],
+    ) -> Result<Self> {
+        Self::check(t.into(), init, actions, Some(dispatch), predicates, transitions, Context::Action)
     }
     pub(crate) fn view(t: &'a Typing, actions: &'a [Option<ActionFn>]) -> Result<Self> {
-        Self::check(t.into(), None, actions, &[], &[], Context::Value)
+        Self::check(t.into(), None, actions, None, &[], &[], Context::Value)
     }
     fn check(
         input: Input<'a>,
         init: Option<&'a ActionFn>,
         actions: &'a [Option<ActionFn>],
+        dispatch: Option<&'a ActionDispatch>,
         predicates: &'a [PredFn],
         transitions: &'a [PredFn],
         context: Context,
@@ -1192,10 +1221,35 @@ impl<'a> Program<'a> {
             v.typing.clone()?;
             let parts = v.parts();
             if let Some(f) = init {
-                Check::new(t, parts, &f.temps, Context::Init)?.stmt(&f.body).map_err(|e| format!("Init {}: {e}", f.name))?;
+                check_action_fn(t, parts, f, Context::Init).map_err(|e| format!("Init {}: {e}", f.name))?;
             }
             for f in actions.iter().flatten() {
-                Check::new(t, parts, &f.temps, context)?.stmt(&f.body).map_err(|e| format!("action {}: {e}", f.name))?;
+                if dispatch.is_none() {
+                    require(f.params.is_empty(), "parameterized action requires ActionDispatch")
+                        .map_err(|e| format!("action {}: {e}", f.name))?;
+                }
+                check_action_fn(t, parts, f, context).map_err(|e| format!("action {}: {e}", f.name))?;
+            }
+            if let Some(d) = dispatch {
+                require(actions.len() < NO_TEMPLATE as usize, "action template count reaches NO_TEMPLATE sentinel")?;
+                require(u32::try_from(d.entries.len()).is_ok(), "logical action count exceeds u32::MAX")?;
+                require(u32::try_from(d.param_words.len()).is_ok(), "action parameter buffer exceeds u32::MAX words")?;
+                let row_words: Vec<usize> = actions
+                    .iter()
+                    .map(|a| a.as_ref().map_or(0, |f| ActionDispatch::action_row_words(t, f).expect("verified action row words")))
+                    .collect();
+                for entry in &d.entries {
+                    let Some((tpl, off)) = *entry else { continue };
+                    let tpl_idx = tpl as usize;
+                    require(tpl_idx < actions.len(), "action dispatch template out of bounds")?;
+                    require(actions[tpl_idx].is_some(), "action dispatch targets unlowered template")?;
+                    let rw = row_words[tpl_idx];
+                    if rw == 0 {
+                        require(off == 0, "unparameterized template has non-zero parameter offset")?;
+                    }
+                    let end = (off as usize).checked_add(rw).ok_or("action parameter offset overflow")?;
+                    require(end <= d.param_words.len(), "action parameter slice out of bounds")?;
+                }
             }
             for p in predicates {
                 Check::new(t, parts, &p.temps, Context::State)?
@@ -1207,7 +1261,7 @@ impl<'a> Program<'a> {
                     .expect(&p.body, Ty::Bool)
                     .map_err(|e| format!("transition {}: {e}", p.name))?;
             }
-            Ok(Self { typing: t, init, actions, predicates, transitions })
+            Ok(Self { typing: t, init, actions, dispatch, predicates, transitions })
         })();
         tlx_runtime::stats::add_secs("IR verification", start.elapsed());
         result
@@ -1220,6 +1274,23 @@ impl<'a> Program<'a> {
     }
     pub fn actions(&self) -> &'a [Option<ActionFn>] {
         self.actions
+    }
+    pub fn dispatch(&self) -> Option<&'a ActionDispatch> {
+        self.dispatch
+    }
+    pub fn logical_action_count(&self) -> usize {
+        self.dispatch.map_or(self.actions.len(), ActionDispatch::len)
+    }
+    pub fn logical_action_template(&self, i: usize) -> Option<(usize, usize)> {
+        match self.dispatch {
+            Some(d) => d.entries[i].map(|(t, off)| (t as usize, off as usize)),
+            None => self.actions[i].as_ref().map(|_| (i, 0)),
+        }
+    }
+    /// Whether backends should emit template-dispatched action lookup instead of
+    /// 1:1 unparameterized dispatch.
+    pub fn uses_action_dispatch(&self) -> bool {
+        self.dispatch.is_some_and(|d| !d.is_identity_for(self.actions))
     }
     pub fn predicates(&self) -> &'a [PredFn] {
         self.predicates

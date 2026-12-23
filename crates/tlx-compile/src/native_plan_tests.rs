@@ -59,7 +59,7 @@ impl RegionOracle for Volatile {
 
 #[test]
 fn volatile_functions_are_not_mixed() {
-    let f = ActionFn { name: "A".into(), temps: Vec::new(), body: Stmt::Stop };
+    let f = ActionFn { name: "A".into(), params: Vec::new(), temps: Vec::new(), body: Stmt::Stop };
     let p = PredFn { name: "P".into(), temps: Vec::new(), body: konst(true) };
     assert!(Volatile(false).mixes_action(&f) && Volatile(false).mixes_pred(&p));
     assert!(!Volatile(true).mixes_action(&f) && !Volatile(true).mixes_pred(&p));
@@ -83,6 +83,8 @@ fn regions_are_called_once_at_their_sites() {
 
     let plan = NativePlan {
         native: NativeSet::default(),
+        template_native: Vec::new(),
+        template_mixed: Vec::new(),
         regions: table,
         sites,
         fn_native: Vec::new(),

@@ -24,7 +24,7 @@
 //! - `diag`: diagnostics (coverage logging, IR dumps).
 
 mod adapt;
-mod cache;
+pub(crate) mod cache;
 mod closure;
 mod diag;
 mod driver;
