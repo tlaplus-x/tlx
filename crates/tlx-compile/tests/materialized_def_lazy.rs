@@ -658,16 +658,7 @@ CHECK_DEADLOCK FALSE
 
     // Differential harness across closure IR and native C on ALL reachable
     // states (including `x = 0`): assert 0 `Fail` bailouts and 0 unsupported!
-    let h = Harness::with_lowerer(&src, cfg, shapes, &mut |lw| {
-        let hsid = lw.typing.id(&Shape::Int { lo: 5, hi: 10 });
-        let hrsid = lw.typing.id(&helper_rec_shape);
-        let tsid = lw.typing.id(&Shape::Int { lo: 5, hi: 7 });
-        let trsid = lw.typing.id(&total_rec_shape);
-        lw.typing.def_sid.insert(helper_id, hsid);
-        lw.typing.def_sid.insert(helper_rec_id, hrsid);
-        lw.typing.def_sid.insert(total_id, tsid);
-        lw.typing.def_sid.insert(total_rec_id, trsid);
-    });
+    let h = Harness::with_defs(&src, cfg, shapes, &def_shapes);
     assert!(h.not_native().is_empty(), "expected all native, got {:?}", h.not_native());
     let rep = h.run_reachable(100);
     rep.assert_ok("guarded fallible def_sid reachable");
@@ -761,10 +752,7 @@ CHECK_DEADLOCK FALSE
         assert!(!root_lets_contain_div(&p.body), "fallible `Bucket` must not hoist to predicate root of {n}: {:#?}", p.body);
     }
 
-    let h = Harness::with_lowerer(&src, cfg, shapes, &mut |lw| {
-        let bsid = lw.typing.id(&bucket_shape);
-        lw.typing.def_sid.insert(bucket_id, bsid);
-    });
+    let h = Harness::with_defs(&src, cfg, shapes, &def_shapes);
     assert!(h.not_native().is_empty(), "expected all native, got {:?}", h.not_native());
     let rep = h.run_reachable(100);
     rep.assert_ok("empty-domain mapped set / union / SelectSeq reachable");
