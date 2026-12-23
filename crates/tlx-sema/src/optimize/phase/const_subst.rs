@@ -163,6 +163,7 @@ impl<'a> CanonWriter<'a> {
             ExprKind::Bool(b) => self.push(&format!("Bool({b})")),
             ExprKind::CfgLiteral(v) => self.push(&cfg_value_repr(v)),
             ExprKind::Num(n) => self.push(&format!("Num({n})")),
+            ExprKind::BigNum(s) => self.push(&format!("BigNum({s:?})")),
             ExprKind::Str(s) => self.push(&format!("Str({s:?})")),
             ExprKind::Decimal(s) => self.push(&format!("Dec({s:?})")),
             ExprKind::Var(v) => self.push(&format!("Var({})", self.program.vars[v.idx()].name)),

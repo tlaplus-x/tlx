@@ -329,3 +329,146 @@ fn dependent_quantifier_through_helper_preserves_invariant_split() {
         assert!(out.text().contains("Error: Invariant"), "dependent_helper_control ({mode}): {}", out.text());
     }
 }
+
+const BIG_LITERAL: &str = "TLC can't handle a number this big.";
+const REAL_LITERAL: &str = "TLC can't handle real numbers.";
+
+fn assert_literal_case(label: &str, tla: &str, cfg: &str, code: i32, text: &str) {
+    let dir = tlx_testkit::TempDir::with_spec(&format!("pc-lit-{label}"), tla, cfg);
+    assert_modes(label, &dir, code, text);
+}
+
+fn literal_spec(body: &str) -> String {
+    format!("---- MODULE P ----\nEXTENDS Integers, Sequences\nVARIABLE x\nInit == x = 0\nNext == x' = x\n{body}\n====\n")
+}
+
+#[test]
+fn out_of_range_literal_precedes_invariant_property_assume_and_cfg_errors() {
+    let big_msg = format!("{BIG_LITERAL}\n2147483648");
+    let cases: &[(&str, String, &str)] = &[
+        ("inv_false", literal_spec("Big == 2147483648\nInv == FALSE"), "INIT Init\nNEXT Next\nINVARIANT Inv\n"),
+        ("prop_false", literal_spec("Big == 2147483648\nProp == FALSE"), "INIT Init\nNEXT Next\nPROPERTY Prop\n"),
+        ("prop_false_conjunct", literal_spec("Big == 2147483648\nProp == [](x >= 0) /\\ FALSE"), "INIT Init\nNEXT Next\nPROPERTY Prop\n"),
+        ("prop_liveness_head", literal_spec("Big == 2147483648\nProp == <>(Head(<<>>) = 1)"), "INIT Init\nNEXT Next\nPROPERTY Prop\n"),
+        ("assume_false", literal_spec("Big == 2147483648\nASSUME FALSE"), "INIT Init\nNEXT Next\n"),
+        (
+            "missing_constant",
+            "---- MODULE P ----\nEXTENDS Integers\nCONSTANT K\nVARIABLE x\nInit == x = 0\nNext == x' = x\nBig == 2147483648\n====\n"
+                .to_string(),
+            "INIT Init\nNEXT Next\n",
+        ),
+        ("prop_liveness_comparison", literal_spec("Prop == <>(1 < 2147483648)"), "INIT Init\nNEXT Next\nPROPERTY Prop\n"),
+    ];
+    for (label, tla, cfg) in cases {
+        assert_literal_case(label, tla, cfg, 255, &big_msg);
+    }
+}
+
+#[test]
+fn literal_boundaries_and_radix_forms_match_tlc_ranges() {
+    let ok_spec = "---- MODULE P ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 2147483647\nNext == x' = x\nInv == x = 2147483647\n====\n";
+    assert_literal_case(
+        "i32_max_ok",
+        ok_spec,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        0,
+        "Model checking completed. No error has been found.",
+    );
+
+    let neg_ok =
+        "---- MODULE P ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x = 0 /\\ -2147483647 - 1 < 0\n====\n";
+    assert_literal_case(
+        "negated_min_ok",
+        neg_ok,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        0,
+        "Model checking completed. No error has been found.",
+    );
+
+    let neg_bad = "---- MODULE P ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == 1 < -2147483648\n====\n";
+    assert_literal_case(
+        "negated_min_operand_bad",
+        neg_bad,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        255,
+        &format!("{BIG_LITERAL}\n2147483648"),
+    );
+
+    for (label, literal) in
+        [("hex_over_i32", "\\h80000000"), ("octal_over_i32", "\\o20000000000"), ("binary_over_i32", "\\b10000000000000000000000000000000")]
+    {
+        let tla = format!("---- MODULE P ----\nEXTENDS Integers\nVARIABLE x\nInit == x = {literal}\nNext == x' = x\n====\n");
+        assert_literal_case(label, &tla, "INIT Init\nNEXT Next\n", 255, &format!("{BIG_LITERAL}\n2147483648"));
+    }
+
+    let huge = "9999999999999999999999999999999999999999";
+    let huge_tla = format!("---- MODULE P ----\nEXTENDS Integers\nVARIABLE x\nInit == x = {huge}\nNext == x' = x\n====\n");
+    assert_literal_case("decimal_over_i128", &huge_tla, "INIT Init\nNEXT Next\n", 255, &format!("{BIG_LITERAL}\n{huge}"));
+
+    let huge_radix = "\\h80000000000000000000000000000000";
+    let huge_radix_tla = format!("---- MODULE P ----\nEXTENDS Integers\nVARIABLE x\nInit == x = {huge_radix}\nNext == x' = x\n====\n");
+    assert_literal_case(
+        "hex_over_i128",
+        &huge_radix_tla,
+        "INIT Init\nNEXT Next\n",
+        255,
+        &format!("{BIG_LITERAL}\n170141183460469231731687303715884105728"),
+    );
+}
+
+#[test]
+fn literal_audit_walks_inner_modules_instances_and_theorems() {
+    let big_msg = format!("{BIG_LITERAL}\n2147483648");
+    let inner = "---- MODULE P ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x\n---- MODULE Inner ----\nBIG == 2147483648\n====\n====\n";
+    assert_literal_case("uninstantiated_inner_module", inner, "INIT Init\nNEXT Next\n", 255, &big_msg);
+
+    let p = "---- MODULE P ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x\nI == INSTANCE Other\n====\n";
+    let other = "---- MODULE Other ----\nEXTENDS Integers\nBIG == 2147483648\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("pc-lit-instance-module", p, "INIT Init\nNEXT Next\n");
+    dir.write("Other.tla", other);
+    assert_modes("instance_module", &dir, 255, &big_msg);
+
+    let theorem = "---- MODULE P ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x\nTHEOREM 1 < 2147483648\n====\n";
+    assert_literal_case("theorem_statement", theorem, "INIT Init\nNEXT Next\n", 255, &big_msg);
+
+    let named_theorem =
+        "---- MODULE P ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x\nTHEOREM BigThm == 1 < 2147483648\n====\n";
+    assert_literal_case("named_theorem_statement", named_theorem, "INIT Init\nNEXT Next\n", 255, &big_msg);
+}
+
+#[test]
+fn real_literal_rejection_precedes_formula_classification() {
+    let real_msg = format!("{REAL_LITERAL}\n1.5");
+    let inv_false = literal_spec("Real == 1.5\nInv == FALSE");
+    assert_literal_case("real_inv_false", &inv_false, "INIT Init\nNEXT Next\nINVARIANT Inv\n", 151, &real_msg);
+
+    let prop_false = literal_spec("Real == 1.5\nProp == FALSE");
+    assert_literal_case("real_prop_false", &prop_false, "INIT Init\nNEXT Next\nPROPERTY Prop\n", 151, &real_msg);
+
+    let nested = "---- MODULE P ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = CASE x = 0 -> IF FALSE THEN 1.5 ELSE 0 [] OTHER -> 0\n====\n";
+    assert_literal_case("real_nested_case", nested, "INIT Init\nNEXT Next\n", 151, &real_msg);
+}
+
+#[test]
+fn literal_audit_visits_nested_expression_forms_and_repairs_cleanly() {
+    let big_msg = format!("{BIG_LITERAL}\n2147483648");
+    let bad_forms = [
+        ("let_body", "Unused == LET y == 2147483648 IN y"),
+        ("case_arm", "Unused == CASE x = 0 -> 2147483648 [] OTHER -> 0"),
+        ("record_field", "Unused == [a |-> 2147483648]"),
+        ("set_quantifier_bound", "Unused == \\A i \\in {2147483648} : TRUE"),
+        ("except_value", "R == [a |-> 0]\nUnused == [R EXCEPT !.a = 2147483648]"),
+        ("function_body", "Unused == [i \\in {1} |-> 2147483648]"),
+        ("tuple_element", "Unused == <<0, {2147483648}>>"),
+    ];
+    for (label, body) in bad_forms {
+        let tla = literal_spec(body);
+        assert_literal_case(label, &tla, "INIT Init\nNEXT Next\n", 255, &big_msg);
+    }
+
+    // Repairing every literal to the in-range boundary passes.
+    let repaired = literal_spec(
+        "Unused1 == LET y == 2147483647 IN y\nUnused2 == CASE x = 0 -> 2147483647 [] OTHER -> 0\nUnused3 == [a |-> 2147483647]\nUnused4 == \\A i \\in {2147483647} : TRUE\nUnused5 == <<0, {2147483647}>>",
+    );
+    assert_literal_case("repaired_nested", &repaired, "INIT Init\nNEXT Next\n", 0, "Model checking completed. No error has been found.");
+}

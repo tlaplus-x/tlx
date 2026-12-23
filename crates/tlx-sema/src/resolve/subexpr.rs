@@ -395,7 +395,7 @@ fn find_label(e: &ast::Expr, name: &str, lets: &mut Vec<Vec<ast::Unit>>) -> Opti
     }
     let mut kids: Vec<&ast::Expr> = Vec::new();
     match &*e.kind {
-        A::Num(_) | A::Decimal(_) | A::Str(_) | A::Bool(_) | A::At | A::Label { .. } | A::Let { .. } => {}
+        A::Num(_) | A::BigNum(_) | A::Decimal(_) | A::Str(_) | A::Bool(_) | A::At | A::Label { .. } | A::Let { .. } => {}
         A::OpAppl { prefix, args, .. } => {
             kids.extend(prefix.iter().flat_map(|p| &p.args));
             kids.extend(args.iter());

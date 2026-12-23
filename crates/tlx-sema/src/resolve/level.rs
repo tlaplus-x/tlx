@@ -594,6 +594,7 @@ impl Checker<'_> {
         let span = e.span;
         match &*e.kind {
             ExprKind::Num(_)
+            | ExprKind::BigNum(_)
             | ExprKind::Decimal(_)
             | ExprKind::Str(_)
             | ExprKind::Bool(_)

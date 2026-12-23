@@ -173,6 +173,7 @@ fn write_expr(s: &mut String, e: &Expr) {
         ExprKind::Num(n) => {
             let _ = write!(s, "{n}");
         }
+        ExprKind::BigNum(d) => s.push_str(d),
         ExprKind::Decimal(d) => s.push_str(d),
         ExprKind::Str(t) => {
             let _ = write!(s, "{t:?}");

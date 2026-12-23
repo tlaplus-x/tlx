@@ -22,7 +22,7 @@ impl<'a> Analyzer<'a> {
             return Sh::any(ALL);
         }
         match &*e.kind {
-            ExprKind::Num(_) => Sh::plain_int(),
+            ExprKind::Num(_) | ExprKind::BigNum(_) => Sh::plain_int(),
             ExprKind::Decimal(_) | ExprKind::Bool(_) => Sh::plain(),
             ExprKind::Str(s) => self.str_lit(s, e.span),
             // Synthesized by certified normalization or temporal atom reification:

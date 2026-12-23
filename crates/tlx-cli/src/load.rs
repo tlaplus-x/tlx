@@ -7,13 +7,22 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use tlx_eval::{Interp, InterpModel};
-use tlx_sema::Program;
+use tlx_runtime::ErrorKind;
+use tlx_sema::{BadLiteral, Program};
 
 use crate::args::{Args, CliInvariant};
 use crate::out;
 use crate::out::code;
-use crate::report::{EXIT_CONFIG_ERROR, EXIT_EVAL_ERROR, EXIT_LIVENESS_EVAL, EXIT_SAFETY_EVAL, EXIT_SETUP_ERROR};
+use crate::report::{EXIT_CONFIG_ERROR, EXIT_EVAL_ERROR, EXIT_GENERAL_ERROR, EXIT_LIVENESS_EVAL, EXIT_SAFETY_EVAL, EXIT_SETUP_ERROR};
 use crate::{cfg_name_error, cfg_subst_error};
+
+/// What loading a specification produced: a configured model, or an
+/// unsupported numeric literal that `check` must report with TLC's startup
+/// framing before any configuration binding or model construction.
+pub(crate) enum LoadOutcome {
+    Model(Box<InterpModel>),
+    BadLiteral(BadLiteral),
+}
 
 /// Locate the configuration file for `a` via `tlx_front::cfg::resolve_cfg_path`.
 pub(crate) fn cfg_path(a: &Args) -> PathBuf {
@@ -22,7 +31,7 @@ pub(crate) fn cfg_path(a: &Args) -> PathBuf {
 
 /// Parse the spec and the cfg and set up the interpreted model, printing
 /// errors TLC-style.
-pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<InterpModel, ExitCode> {
+pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<LoadOutcome, ExitCode> {
     let includes = a.includes.clone();
     let classpath = a.classpath.clone();
     let cfg_path = cfg_path(a);
@@ -50,24 +59,6 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<InterpModel, ExitCod
         out::error(code::GENERAL, "Parsing the configuration failed.");
         ExitCode::from(EXIT_SETUP_ERROR)
     })?;
-    // TLC (SpecProcessor.processConfig): a constant the configuration does not
-    // assign is an error before anything is checked, even if it is never used
-    // (EC.TLC_CONFIG_VALUE_NOT_ASSIGNED_TO_CONSTANT_PARAM, exit 151).
-    if let Some(name) = prog.check_cfg_constants(&cfg) {
-        out::error(
-            code::TLC_CONFIG_VALUE_NOT_ASSIGNED_TO_CONSTANT_PARAM,
-            &format!("The constant parameter {name} is not assigned a value by the configuration file."),
-        );
-        return Err(ExitCode::from(EXIT_CONFIG_ERROR));
-    }
-    // TLC applies the `<-` substitutions next (SpecProcessor.processSpec): a
-    // side that names nothing, a mismatch of arguments or a substituted-for
-    // right-hand side is a configuration error (exit 151).
-    if let Some(e) = prog.check_cfg_substitutions(&cfg) {
-        let (c, text) = cfg_subst_error(&e);
-        out::error(c, &text);
-        return Err(ExitCode::from(EXIT_CONFIG_ERROR));
-    }
     // Attach CLI `-inv` / `-invlevel` invariants in CLI order after `.cfg`
     // invariants, and CLI `-postCondition` entries after `.cfg` postconditions.
     let mut synth_idx = 1usize;
@@ -104,6 +95,29 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<InterpModel, ExitCod
         }
     }
     cfg.cli_postconditions = a.postconditions.clone();
+    // TLC walks every module AST and definition right after SANY resolution,
+    // before configuration binding or any constant evaluation.
+    if let Err(bad) = prog.check_supported_literals() {
+        return Ok(LoadOutcome::BadLiteral(bad));
+    }
+    // TLC (SpecProcessor.processConfig): a constant the configuration does not
+    // assign is an error before anything is checked, even if it is never used
+    // (EC.TLC_CONFIG_VALUE_NOT_ASSIGNED_TO_CONSTANT_PARAM, exit 151).
+    if let Some(name) = prog.check_cfg_constants(&cfg) {
+        out::error(
+            code::TLC_CONFIG_VALUE_NOT_ASSIGNED_TO_CONSTANT_PARAM,
+            &format!("The constant parameter {name} is not assigned a value by the configuration file."),
+        );
+        return Err(ExitCode::from(EXIT_CONFIG_ERROR));
+    }
+    // TLC applies the `<-` substitutions next (SpecProcessor.processSpec): a
+    // side that names nothing, a mismatch of arguments or a substituted-for
+    // right-hand side is a configuration error (exit 151).
+    if let Some(e) = prog.check_cfg_substitutions(&cfg) {
+        let (c, text) = cfg_subst_error(&e);
+        out::error(c, &text);
+        return Err(ExitCode::from(EXIT_CONFIG_ERROR));
+    }
     // Then the names the sections refer to (SpecProcessor.processConfig)...
     if let Some(e) = prog.check_cfg_defs(&cfg) {
         let (c, text) = cfg_name_error(&e);
@@ -159,7 +173,10 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<InterpModel, ExitCod
             Some(tlx_eval::ConfigErrorKind::PropertyFalse) => (code::TLC_CONFIG_ID_HAS_VALUE, EXIT_CONFIG_ERROR),
             Some(tlx_eval::ConfigErrorKind::SpecTrivial) => (code::TLC_CONFIG_SPEC_IS_TRIVIAL, EXIT_CONFIG_ERROR),
             Some(tlx_eval::ConfigErrorKind::MissingNext) => (code::TLC_CONFIG_MISSING_NEXT, EXIT_CONFIG_ERROR),
-            Some(tlx_eval::ConfigErrorKind::Eval) => (out::kind_code(e.kind), EXIT_EVAL_ERROR),
+            Some(tlx_eval::ConfigErrorKind::Eval) => {
+                let exit = if e.kind == ErrorKind::IntegerTooBig { EXIT_GENERAL_ERROR } else { EXIT_EVAL_ERROR };
+                (out::kind_code(e.kind), exit)
+            }
             None => (code::GENERAL, EXIT_SETUP_ERROR),
         };
         out::error(c, &e.message);
@@ -181,5 +198,5 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<InterpModel, ExitCod
         }
         tlx_eval::model::SpecInit::Empty => model.has_behavior = false,
     }
-    Ok(model)
+    Ok(LoadOutcome::Model(Box::new(model)))
 }

@@ -238,9 +238,13 @@ pub fn is_closed_expr(e: &Expr) -> bool {
 
 fn is_closed_rec(e: &Expr, bound: &mut Vec<LocalId>, allow_at: bool) -> bool {
     match &*e.kind {
-        ExprKind::Num(_) | ExprKind::Decimal(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::Const(_) | ExprKind::CfgLiteral(_) => {
-            true
-        }
+        ExprKind::Num(_)
+        | ExprKind::BigNum(_)
+        | ExprKind::Decimal(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Const(_)
+        | ExprKind::CfgLiteral(_) => true,
         ExprKind::Var(_)
         | ExprKind::InstVar { .. }
         | ExprKind::Apply { .. }

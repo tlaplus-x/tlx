@@ -90,6 +90,7 @@ impl Program {
         let in_arg = std::mem::replace(&mut env.in_arg, false);
         let k = match &*e.kind {
             A::Num(n) => ExprKind::Num(*n),
+            A::BigNum(d) => ExprKind::BigNum(d.clone()),
             A::Decimal(d) => ExprKind::Decimal(d.clone()),
             A::Str(s) => ExprKind::Str(s.clone()),
             A::Bool(b) => ExprKind::Bool(*b),

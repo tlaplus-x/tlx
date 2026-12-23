@@ -156,6 +156,8 @@ pub enum ExceptKey {
 #[derive(Clone, Debug)]
 pub enum ExprKind {
     Num(i128),
+    /// A natural number literal beyond `i128::MAX`, as canonical base-10 text.
+    BigNum(Arc<str>),
     Decimal(Arc<str>),
     Str(Arc<str>),
     Bool(bool),

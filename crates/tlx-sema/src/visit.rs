@@ -10,6 +10,7 @@ macro_rules! for_each_child {
     ($kind:expr, $f:ident, $iter:ident $(, $m:tt)?) => {
         match $kind {
             ExprKind::Num(_)
+            | ExprKind::BigNum(_)
             | ExprKind::Decimal(_)
             | ExprKind::Str(_)
             | ExprKind::Bool(_)

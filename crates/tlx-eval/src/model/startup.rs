@@ -2,8 +2,7 @@
 
 use std::sync::Arc;
 
-use tlx_sema::hir::{DefKind, Expr, ExprKind, OpRef};
-use tlx_sema::Program;
+use tlx_sema::hir::{Expr, ExprKind, OpRef};
 use tlx_value::Value;
 
 use super::{cfg_true_const, def_ref, spec, InterpModel};
@@ -13,52 +12,6 @@ use crate::{
     eval::Ctx,
     interp::Interp,
 };
-
-/// A numeric literal in a specification that falls outside TLC's supported
-/// 32-bit signed integer domain (integers `> i32::MAX` or decimal/real literals).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum BadLiteral {
-    Big(i128),
-    Real(Arc<str>),
-}
-
-impl BadLiteral {
-    /// TLC's diagnostic message for this unsupported literal.
-    pub fn message(&self) -> String {
-        match self {
-            Self::Big(n) => format!("TLC can't handle a number this big.\n{n}"),
-            Self::Real(d) => format!("TLC can't handle real numbers.\n{d}"),
-        }
-    }
-}
-
-/// Reject integer literals outside TLC's 32-bit integer range (`> i32::MAX`)
-/// and real/decimal literals anywhere in `prog`'s definitions or assumptions.
-pub fn check_supported_literals(prog: &Program) -> Result<(), BadLiteral> {
-    fn find(e: &Expr) -> Option<BadLiteral> {
-        match &*e.kind {
-            ExprKind::Num(n) if *n > i32::MAX as i128 => return Some(BadLiteral::Big(*n)),
-            ExprKind::Decimal(d) => return Some(BadLiteral::Real(d.clone())),
-            _ => {}
-        }
-        let mut found = None;
-        tlx_sema::visit::children(e, &mut |c| {
-            if found.is_none() {
-                found = find(c);
-            }
-        });
-        found
-    }
-    let bodies = prog.defs.iter().flat_map(|d| match &d.kind {
-        DefKind::Op(body) => vec![body],
-        DefKind::Fn { bounds, body } => bounds.iter().map(|b| &b.set).chain([body]).collect(),
-        DefKind::Pending => vec![],
-    });
-    match bodies.chain(&prog.assumes).find_map(find) {
-        Some(bad) => Err(bad),
-        None => Ok(()),
-    }
-}
 
 /// Whether `e` is one of the syntactic atoms TLC's `SpecProcessor` already
 /// holds as a `BoolValue` before state generation: a `TRUE`/`FALSE` literal,
@@ -197,35 +150,5 @@ impl InterpModel {
             || self.init_props.iter().any(|(_, e)| checked(e))
             || !self.action_props.is_empty()
             || !self.live.is_empty()
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn load_program(name: &str, body: &str) -> Program {
-        let dir = tlx_testkit::TempDir::new(name);
-        let path = dir.write(&format!("{name}.tla"), body);
-        Program::load(&path, &[]).unwrap()
-    }
-
-    #[test]
-    fn check_supported_literals_accepts_i32_and_rejects_overflow_and_decimal() {
-        let ok =
-            load_program("OkLit", "---- MODULE OkLit ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 2147483647\nNext == x' = x\n====\n");
-        assert_eq!(check_supported_literals(&ok), Ok(()));
-
-        let big =
-            load_program("BigLit", "---- MODULE BigLit ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 2147483648\nNext == x' = x\n====\n");
-        let err = check_supported_literals(&big).unwrap_err();
-        assert_eq!(err, BadLiteral::Big(2_147_483_648));
-        assert_eq!(err.message(), "TLC can't handle a number this big.\n2147483648");
-
-        let real =
-            load_program("RealLit", "---- MODULE RealLit ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 1.5\nNext == x' = x\n====\n");
-        let err = check_supported_literals(&real).unwrap_err();
-        assert_eq!(err, BadLiteral::Real(Arc::from("1.5")));
-        assert_eq!(err.message(), "TLC can't handle real numbers.\n1.5");
     }
 }

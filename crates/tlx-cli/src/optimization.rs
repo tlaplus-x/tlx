@@ -66,7 +66,7 @@ fn generate() -> Result<(), String> {
     includes.extend(env.path);
     let mut program = Program::load_with_late(&spec, &includes, &env.classpath)
         .map_err(|errors| errors.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"))?;
-    if let Err(bad) = tlx_eval::model::check_supported_literals(&program) {
+    if let Err(bad) = program.check_supported_literals() {
         return Err(bad.message());
     }
     let mut artifact = optimize::optimize_model(&mut program, &cfg).map_err(|error| match error.span {

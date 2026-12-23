@@ -264,6 +264,7 @@ fn hir_expr_kind_name(kind: &hir::ExprKind) -> &'static str {
     use tlx_sema::hir::ExprKind as H;
     match kind {
         H::Num(_) => "Num",
+        H::BigNum(_) => "BigNum",
         H::Decimal(_) => "Decimal",
         H::Str(_) => "Str",
         H::Bool(_) => "Bool",
