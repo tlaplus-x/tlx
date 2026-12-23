@@ -470,7 +470,14 @@ fn state_check_trie_short_circuits_deep_nested_and_preserves_static_tbgraph() {
     });
     assert_eq!(nested_res, Err(2), "D=true must reach P before A in [D, P, A]");
     assert!(nested_reached.contains(&1) && nested_reached.contains(&2));
+}
 
+#[test]
+#[cfg_attr(miri, ignore)]
+fn irreducible_exponential_tableau_check_rejects_cleanly() {
+    // Exhausts the 64 MiB row budget by design, so Miri's interpreter would
+    // spend tens of minutes emulating the rejected exploration; native runs
+    // cover the full exponential rejection.
     // Irreducible exponential `T::Or` formula (`<>( /\_{i=0..22} (p_i \/ q_i) )`)
     // exceeds the hard startup safety limit and returns `Err(LiveLimitError)`
     // cleanly rather than falling back to unguarded singleton checks.

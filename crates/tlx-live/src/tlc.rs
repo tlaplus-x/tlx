@@ -602,8 +602,12 @@ mod tests {
             // defers `p0` past `p1` at step 1.
             nt(ev(Ltl::And(vec![al(al(st(0))), ev(al(st(1))), ev(st(2))]))),
         ];
+        // Miri validates the one-layer corpus and the first fairness mode of
+        // the mixed cases; the full three fairness modes and all layers run
+        // natively so the interpreter stays within the sanitizer timeout.
+        let mixed_fairs: &[&[Fairness]] = if cfg!(miri) { &fair_cases[..1] } else { &fair_cases[..] };
         for (idx, mf) in mixed_cases.iter().enumerate() {
-            for fair in fair_cases {
+            for &fair in mixed_fairs {
                 let sols = solutions(mf, fair);
                 let (want_check_state, want_particles, want_init, want_ref) = want_for(&sols, fair);
                 let got = schedule_checks([mf], fair).unwrap();
