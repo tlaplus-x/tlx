@@ -66,7 +66,7 @@ pub(super) fn emit(
     if constrained {
         out.push_str("  initObserve := initObserve sem\n  constraint := constraint sem\n");
     }
-    Some(super::super::OpenCert::new(out, include_str!("certificate.lean"), "GeneratedLength", constrained, false, false))
+    Some(super::super::OpenCert::standard(out, "GeneratedLength", "C × (Key → List E)", constrained))
 }
 
 struct Emitter<'a> {

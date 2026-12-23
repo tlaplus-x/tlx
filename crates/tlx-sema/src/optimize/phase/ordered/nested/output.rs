@@ -77,7 +77,16 @@ impl Emitter<'_, '_> {
                 "  initObserve := initObserve sem\n  constraint := constraint sem\n  actionConstraint := actionConstraint sem\n  actionObserve := actionObserve sem\n",
             );
         }
-        super::super::super::OpenCert::new(out, include_str!("certificate.lean"), "GeneratedNested", constrained, false, false)
+        super::super::super::OpenCert::standard(out, "GeneratedNested", "(model sem).State", constrained)
+            .with_extra(&Self::runtime_key_extra("rankKey"), &["runtime_key_equivalent"])
+    }
+    pub(super) fn runtime_key_extra(method: &str) -> String {
+        format!(
+            "def runtimeKey := (model sem).{method} references\n\
+             theorem runtime_key_equivalent (s t : (model sem).State) :\n\
+             \x20 runtimeKey sem s = runtimeKey sem t ↔ project sem s = project sem t :=\n\
+             \x20 (model sem).runtime_key_equivalent references references_complete s t\n"
+        )
     }
     fn layout(&self, out: &mut String) {
         out.push_str("def layout (f : Family) : Layout (Anchor f) :=\n  match f with\n");

@@ -115,9 +115,19 @@ pub(super) fn emit<'a>(
         if constrained {
             out.push_str("  initObserve := initObserve sem\n  constraint := constraint sem\n");
         }
-        Some(super::super::OpenCert::new(out, include_str!("certificate.lean"), "GeneratedAge", constrained, false, false))
+        Some(super::super::OpenCert::standard(out, "GeneratedAge", "State C Key", constrained).with_extra("", AGE_EXTRA_AXIOMS))
     }
 }
+
+const AGE_EXTRA_AXIOMS: &[&str] = &[
+    "TlxOptimization.AgeRule.Decision.commutes",
+    "TlxOptimization.AgeRule.Decision.bindValue_concrete",
+    "TlxOptimization.AgeRule.Decision.bindValue_reduced",
+    "TlxOptimization.AgeRule.Test.bind_concrete",
+    "TlxOptimization.AgeRule.Test.bind_reduced",
+    "TlxOptimization.AgeRule.Test.select_concrete",
+    "TlxOptimization.AgeRule.Test.select_reduced",
+];
 
 struct Emitter<'a, 'd> {
     proof: &'a Proof<'d>,

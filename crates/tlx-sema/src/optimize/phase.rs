@@ -9,8 +9,7 @@
 
 mod age;
 mod branch;
-#[allow(dead_code)] // unused convenience wrappers in `cert.rs` stay unedited here to avoid Stage 8 conflicts
-mod cert;
+pub(in crate::optimize) mod cert;
 mod cfg_override;
 mod choose_sym;
 mod confluence;

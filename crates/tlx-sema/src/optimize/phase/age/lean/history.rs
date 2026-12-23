@@ -132,7 +132,7 @@ impl Emitter<'_, '_> {
         if constrained {
             out.push_str("  initObserve := initObserve sem\n  constraint := constraint sem\n");
         }
-        let tail = include_str!("../certificate.lean").replace("State C Key", "(State C Key × History V)");
-        super::super::super::OpenCert::new(out, &tail, "GeneratedAgeHistory", constrained, false, false)
+        super::super::super::OpenCert::standard(out, "GeneratedAgeHistory", "(State C Key × History V)", constrained)
+            .with_extra("", super::AGE_EXTRA_AXIOMS)
     }
 }

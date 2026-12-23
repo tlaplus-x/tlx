@@ -224,5 +224,14 @@ pub(super) fn emit_cert(
 
     write_branches_and_spec(&mut out, program.vars.len(), schema, model, &meta);
 
-    OpenCert::new(out, include_str!("certificate.lean"), "GeneratedFreshAllocSymmetry", model.constrained, false, true)
+    let extra = "theorem generators_valid : generatorsValid consts generators = true := by decide\n\
+         theorem generated_subgroup_sound (word : List (FinPerm groupSizes)) (hw : ∀ fp ∈ word, fp ∈ generators)\n\
+         \x20   (s : (model sem).RState) :\n\
+         \x20   ∃ p : GroupPerm groupSizes, SubgroupSymRule.fixesConsts consts p = true ∧\n\
+         \x20     (∀ k, p.toFun k = word.foldl (fun acc fp => fp.apply acc) k) ∧\n\
+         \x20     SubgroupOrbit consts ((model sem).viewState s) ((model sem).viewState (renameState p s)) := by\n\
+         \x20 obtain ⟨p, hfix, hfun⟩ := generated_word_in_subgroup generators_valid word hw\n\
+         \x20 exact ⟨p, hfix, hfun, (model sem).viewOrbit_rename hfix s⟩\n";
+    OpenCert::valid_state(out, "GeneratedFreshAllocSymmetry", model.constrained)
+        .with_extra(extra, &["generators_valid", "generated_subgroup_sound"])
 }
