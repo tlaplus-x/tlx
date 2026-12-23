@@ -511,7 +511,14 @@ impl Interp {
     /// Whether it is sound and cheap to evaluate `args` eagerly once (with
     /// error deferral) before probing `def_memo` for `d`.
     ///
-    /// Definitions with `def_by_name == false` already evaluate arguments
+    /// Under `cx.keep_lazy() && self.def_defer_errors[d]`, eager evaluation is
+    /// sound only when every actual argument is mode-invariant
+    /// (`is_keep_lazy_invariant_arg`: atomic literal, concrete config constant,
+    /// defined non-`Init` state variable, or already-evaluated `Binding::Val`
+    /// local), so `call_def_memo_with` never forces a non-trivial argument
+    /// under `keep_lazy = true`.
+    ///
+    /// Definitions with `def_by_name == false` otherwise evaluate arguments
     /// eagerly in both `eval.rs` and `code.rs`. When `def_by_name == true`
     /// (first-order pure constant-level callers of higher-order helpers),
     /// eager evaluation preserves call-by-name semantics only when every
@@ -521,6 +528,9 @@ impl Interp {
     /// combinatorial builtins, or uncached function constructions).
     #[inline]
     pub(crate) fn memo_args_safe(&self, d: DefId, args: &[Expr], env: &Env, cx: &Ctx) -> bool {
+        if cx.keep_lazy() && self.def_defer_errors[d.idx()] && !args.iter().all(|a| self.is_keep_lazy_invariant_arg(a, env, cx)) {
+            return false;
+        }
         if !self.def_by_name[d.idx()] {
             return true;
         }
@@ -698,6 +708,7 @@ impl Interp {
         debug_assert!(!cx.is_init());
         let params = &self.prog.defs[d.idx()].params;
         let defer_errors = self.def_defer_errors[d.idx()];
+        debug_assert!(!cx.keep_lazy() || !defer_errors || args.iter().all(|a| self.is_keep_lazy_invariant_arg(a, env, cx)));
         let n = params.len();
         let mut inline: [Option<Cow<'a>>; MEMO_INLINE] = [const { None }; MEMO_INLINE];
         let mut heap: Vec<Cow<'a>> = if n > MEMO_INLINE { Vec::with_capacity(n) } else { Vec::new() };

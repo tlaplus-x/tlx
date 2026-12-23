@@ -46,15 +46,17 @@ fn assert_backends(case: &str, spec: &str, cfg: &str, expected_code: i32) {
     }
 }
 
-/// All 8 upstream constant-level variant rows (plus recursive LET and
-/// unshared-arg Row 4 controls) across `-tlc`, `-tlc -interp`, `-compile`,
-/// `-interp`, and `TLX_PARANOID=1`.
+/// All 9 upstream constant-level variant rows (plus recursive LET, unshared-arg
+/// Row 4 controls, and multi-binder / `0..0` / `LAMBDA` / forwarded-thunk
+/// perturbations) across `-tlc`, `-tlc -interp`, `-compile`, `-interp`, and
+/// `TLX_PARANOID=1`.
 #[test]
 fn upstream_constant_keep_lazy_matrix_matches_tlc() {
     let header = r#"---- MODULE M ----
 EXTENDS Naturals, Sequences
 VARIABLE x
 Variant(tag, val) == [k \in {tag} |-> val]
+VariantGetUnsafe(tag, v) == v[tag]
 VariantGetOrElse(tag, v, default) == IF tag \in DOMAIN v THEN v[tag] ELSE default
 V == VariantGetOrElse("A", Variant("B", CASE FALSE -> <<1>>), <<1, 2, 3>>)
 VOk == VariantGetOrElse("A", Variant("B", <<1>>), <<1, 2, 3>>)
@@ -63,6 +65,17 @@ LenOfRec(s) == LET r[t \in {s}] == IF FALSE THEN r[t] ELSE Len(t) IN r[s]
 LenAt(s) == LET r[t \in {1}] == Len(s) IN r[1]
 LenAtRec(s) == LET r[t \in {1}] == IF FALSE THEN r[t] ELSE Len(s) IN r[1]
 LenOfLambda(s) == [t \in {s} |-> Len(t)][s]
+Mk(i, v) == [t \in {i} |-> v]
+Mk3(a, b, v) == [p \in {a}, q \in {b} |-> v]
+MkZero(v) == [t \in 0..0 |-> v]
+ApplyMk(Op(_, _), i, v) == Op(i, v)
+Id(z) == z
+MkShared(s) == [t \in {Id(s)} |-> Len(s)]
+OuterShared(s) == MkShared(s)[<<1, 2, 3>>]
+MkUnused(a, s) == [t \in {a} |-> Len(s)]
+PartialF == [k \in {1, 2} |-> CASE k = 1 -> 10]
+GetDom(g) == [u \in {g[1]} |-> 0]
+OuterDetach(s, f) == << f[1], GetDom([t \in {1} |-> s])[<<1, 2, 3>>], Len(s) >>[3]
 "#;
     let footer = "\nNext == UNCHANGED x\nInv == x = 3\n====\n";
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
@@ -86,9 +99,27 @@ LenOfLambda(s) == [t \in {s} |-> Len(t)][s]
         ("row5-direct", "Init == x = Len(V)", 75),
         // Row 6: LET-bound function constructor applied strictly fails.
         ("row6-let-lambda", "Init == x = (LET f == [t \\in {1} |-> Len(V)] IN f[1])", 75),
-        // Rows 7-8: non-failing Variant control cases succeed.
-        ("row7-lenof-ok", "Init == x = LenOf(VOk)", 0),
-        ("row8-lambda-ok", "Init == x = [t \\in {1} |-> Len(VOk)][1]", 0),
+        // Row 7: nested operator call returning a function constructor applied strictly.
+        ("row7-variant-get-unsafe", "Init == x = Len(VariantGetUnsafe(\"A\", Variant(\"A\", V)))", 75),
+        // Row 8: operator wrapper returning a function constructor applied strictly.
+        ("row8-mk-applied", "Init == x = Len(Mk(1, V)[1])", 75),
+        // Row 9: strict (unapplied) operator wrapper fails.
+        ("row9-mk-strict", "Init == x = Mk(1, V)", 75),
+        // Syntactic perturbations: multi-binder, 0..0 domain, LAMBDA wrapper,
+        // unused-in-domain parameter vs. shared domain-and-body forwarding.
+        ("pert-mk3-multi-binder", "Init == x = Len(Mk3(1, 2, V)[1, 2])", 75),
+        ("pert-mk-zero-domain", "Init == x = Len(MkZero(V)[0])", 75),
+        ("pert-lambda-wrapper", "Init == x = Len(ApplyMk(LAMBDA i, v : [t \\in {i} |-> v], 1, V)[1])", 75),
+        ("pert-mk-unused-param", "Init == x = MkUnused(1, V)[1]", 75),
+        ("pert-mk-shared-forward", "Init == x = MkShared(V)[<<1, 2, 3>>]", 0),
+        ("pert-outer-shared-forward", "Init == x = OuterShared(V)", 0),
+        ("pert-detach-shared-probe", "Init == x = OuterDetach(V, PartialF)", 0),
+        ("pert-detach-shared-control", "Init == x = OuterDetach(V, <<10>>)", 0),
+        // Non-failing Variant control cases succeed.
+        ("ctrl-lenof-ok", "Init == x = LenOf(VOk)", 0),
+        ("ctrl-lambda-ok", "Init == x = [t \\in {1} |-> Len(VOk)][1]", 0),
+        ("ctrl-variant-get-unsafe-ok", "Init == x = Len(VariantGetUnsafe(\"A\", Variant(\"A\", VOk)))", 0),
+        ("ctrl-mk-ok", "Init == x = Len(Mk(1, VOk)[1])", 0),
     ];
 
     for (name, init, expected) in cases {
@@ -106,6 +137,7 @@ fn state_dependent_next_and_inv_keep_lazy_across_backends() {
 EXTENDS Naturals, Sequences
 VARIABLES x, y
 Variant(tag, val) == [k \in {tag} |-> val]
+VariantGetUnsafe(tag, v) == v[tag]
 VariantGetOrElse(tag, v, default) == IF tag \in DOMAIN v THEN v[tag] ELSE default
 V(z) == VariantGetOrElse("A", Variant("B", CASE z = 99 -> <<1>>), <<1, 2, 3>>)
 LenOf(s) == LET r[t \in {s}] == Len(t) IN r[s]
@@ -113,6 +145,13 @@ LenOfRec(s) == LET r[t \in {s}] == IF FALSE THEN r[t] ELSE Len(t) IN r[s]
 LenAt(s) == LET r[t \in {1}] == Len(s) IN r[1]
 LenAtRec(s) == LET r[t \in {1}] == IF FALSE THEN r[t] ELSE Len(s) IN r[1]
 LenOfLambda(s) == [t \in {s} |-> Len(t)][s]
+Mk(i, v) == [t \in {i} |-> v]
+Mk3(a, b, v) == [p \in {a}, q \in {b} |-> v]
+MkZero(v) == [t \in 0..0 |-> v]
+ApplyMk(Op(_, _), i, v) == Op(i, v)
+Id(z) == z
+MkShared(s) == [t \in {Id(s)} |-> Len(s)]
+MkUnused(a, s) == [t \in {a} |-> Len(s)]
 Init == x = 0 /\ y = 0
 "#;
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
@@ -127,6 +166,14 @@ Init == x = 0 /\ y = 0
         ("next-row4-lit-arg", "Next == x' = ([t \\in {V(y)} |-> Len(t)])[<<1, 2, 3>>] /\\ y' = y", "Inv == x \\in {0, 3}", 0),
         ("next-row4-unshared", "Next == x' = [t \\in {V(y)} |-> Len(t)][V(y)] /\\ y' = y", "Inv == TRUE", 75),
         ("next-row6", "Next == x' = (LET f == [t \\in {1} |-> Len(V(y))] IN f[1]) /\\ y' = y", "Inv == TRUE", 75),
+        ("next-row7", "Next == x' = Len(VariantGetUnsafe(\"A\", Variant(\"A\", V(y)))) /\\ y' = y", "Inv == TRUE", 75),
+        ("next-row8", "Next == x' = Len(Mk(1, V(y))[1]) /\\ y' = y", "Inv == TRUE", 75),
+        ("next-row9", "Next == (Mk(1, V(y)) = Mk(1, V(y))) /\\ x' = 1 /\\ y' = y", "Inv == TRUE", 75),
+        ("next-mk3", "Next == x' = Len(Mk3(1, 2, V(y))[1, 2]) /\\ y' = y", "Inv == TRUE", 75),
+        ("next-mk-zero", "Next == x' = Len(MkZero(V(y))[0]) /\\ y' = y", "Inv == TRUE", 75),
+        ("next-lambda-mk", "Next == x' = Len(ApplyMk(LAMBDA i, v : [t \\in {i} |-> v], 1, V(y))[1]) /\\ y' = y", "Inv == TRUE", 75),
+        ("next-mk-unused", "Next == x' = MkUnused(1, V(y))[1] /\\ y' = y", "Inv == TRUE", 75),
+        ("next-mk-shared", "Next == x' = MkShared(V(y))[<<1, 2, 3>>] /\\ y' = y", "Inv == x \\in {0, 3}", 0),
         // Partial function constructor: applied point succeeds, whole equality fails.
         ("next-partial-app", "Next == x' = [t \\in {1, 2} |-> CASE t = 1 -> y + 10][1] /\\ y' = y", "Inv == x \\in {0, 10}", 0),
         (
@@ -144,6 +191,9 @@ Init == x = 0 /\ y = 0
         // Invariant-position check (not constant-folded).
         ("inv-row1", "Next == UNCHANGED <<x, y>>", "Inv == LenOf(V(y)) = 3", 0),
         ("inv-row2", "Next == UNCHANGED <<x, y>>", "Inv == LenAt(V(y)) = 3", 75),
+        ("inv-row7", "Next == UNCHANGED <<x, y>>", "Inv == Len(VariantGetUnsafe(\"A\", Variant(\"A\", V(y)))) = 3", 75),
+        ("inv-row8", "Next == UNCHANGED <<x, y>>", "Inv == Len(Mk(1, V(y))[1]) = 3", 75),
+        ("inv-mk-shared", "Next == UNCHANGED <<x, y>>", "Inv == MkShared(V(y))[<<1, 2, 3>>] = 3", 0),
     ];
 
     for (name, next, inv, expected) in next_cases {

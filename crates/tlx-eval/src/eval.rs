@@ -561,6 +561,22 @@ impl Interp {
         )
     }
 
+    #[inline]
+    fn detach_thunk_result(&self, res: EResult<Value>) -> EResult<Value> {
+        match res {
+            Ok(v) if v.has_lazy_callable() => Ok(self.lazy_handles.detach_value(v)),
+            other => other,
+        }
+    }
+
+    #[inline]
+    fn reattach_thunk_result(self: &Arc<Self>, res: EResult<Value>) -> EResult<Value> {
+        match res {
+            Ok(v) if v.has_lazy_callable() => Ok(self.lazy_handles.reattach_value(self, v)),
+            other => other,
+        }
+    }
+
     /// Read local `l` from `env` under `cx`.
     ///
     /// For a memoized `Binding::Thunk` whose `owner_frame_id` matches
@@ -574,6 +590,10 @@ impl Interp {
     ///   cached strict `Ok(v)` from mode `0` (a strictly materialized value is
     ///   also valid lazily), while never reusing a strict `Err(e)` from mode
     ///   `0` so partial `LazyFcn` values keep TLC's lazy semantics.
+    /// - Cached lazy callables are stored detached (`Weak<Interp>`) and
+    ///   reattached on read so a `Thunk` captured inside `const_lazy_cache`,
+    ///   `memo::TABLE`, or `TLCSet` registers can never form an `Arc<Interp>`
+    ///   cycle (`CODE-15`).
     /// - `depth::Guard` errors are never cached in either mode.
     ///
     /// When `memo.matches_frame(cx.state_frame_id())` is `false`, `memo` is
@@ -588,25 +608,27 @@ impl Interp {
                             let frame_id = cx.state_frame_id();
                             let keep_lazy = cx.keep_lazy();
                             if let Some(cached) = memo.get_active(frame_id, keep_lazy) {
-                                return cached;
+                                return self.reattach_thunk_result(cached);
                             }
                             let res = self.eval(&t.expr, &t.env, cx);
                             if matches!(&res, Err(e) if e.is_non_cacheable_abort()) {
                                 return res;
                             }
-                            return memo.store_active(frame_id, keep_lazy, res);
+                            let stored = self.detach_thunk_result(res);
+                            return self.reattach_thunk_result(memo.store_active(frame_id, keep_lazy, stored));
                         }
                         return self.eval(&t.expr, &t.env, cx);
                     }
                     if memo.matches_frame(cx.state_frame_id()) {
                         if let Some(cached) = memo.get(cx.keep_lazy()) {
-                            return cached.clone();
+                            return self.reattach_thunk_result(cached.clone());
                         }
                         let res = self.eval(&t.expr, &t.env, cx);
                         if matches!(&res, Err(e) if e.is_non_cacheable_abort()) {
                             return res;
                         }
-                        return memo.get_or_init(cx.keep_lazy(), || res).clone();
+                        let stored = self.detach_thunk_result(res);
+                        return self.reattach_thunk_result(memo.get_or_init(cx.keep_lazy(), || stored).clone());
                     }
                 }
                 self.eval(&t.expr, &t.env, cx)
