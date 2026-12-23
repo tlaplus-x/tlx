@@ -12,17 +12,17 @@ mod lower;
 mod schema;
 mod synth;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
-use tlx_front::cfg::{CfgValue, Config, EffectiveConst};
+use tlx_front::cfg::Config;
 
 use crate::hir::*;
-use crate::optimize::phase::choose_sym::domain_infer::{expr_has_choose, split_branches};
+use crate::optimize::phase::choose_sym::domain_infer::split_branches;
 use crate::optimize::phase::equiv_sym::lower::LowerCtx;
-use crate::optimize::phase::equiv_sym::{validate_typed_groups, AtomKey, GroupMask};
+use crate::optimize::phase::equiv_sym::{collect_const_bindings, validate_typed_groups, AtomKey, GroupMask};
 use crate::optimize::phase::sym_norm::SymNormalizer;
 use crate::optimize::phase::sym_totality::{collect_const_info, TotalityChecker};
-use crate::optimize::phase::{cfg_constants_supported, max_local, Branch, CheckSpec, SymGroup, SymGroupKind};
+use crate::optimize::phase::{cfg_constants_supported, expr_has_choose, max_local, Branch, CheckSpec, SymGroup, SymGroupKind};
 use crate::Program;
 
 pub(in crate::optimize::phase::choose_sym) fn certify(
@@ -78,7 +78,7 @@ pub(in crate::optimize::phase::choose_sym) fn certify(
     }
     totality.disable_choose_folds();
 
-    let consts = cfg_const_values(program, cfg)?;
+    let consts = collect_const_bindings(program, cfg)?;
     let schema = schema::ModelSchema::infer(program, &groups, &consts, totality.var_shapes(), &init_branches, &step_branches)?;
 
     let mut next_local = norm
@@ -120,14 +120,4 @@ pub(in crate::optimize::phase::choose_sym) fn certify(
     let inv = synth::synthesize_inv(&schema, &mut lowered)?;
     let cert = emit::emit_cert(program, &groups, &ctx, &initial, &schema, &lowered, &inv);
     norm.attach_const_subst(cert)
-}
-
-fn cfg_const_values<'a>(program: &Program, cfg: &'a Config) -> Option<BTreeMap<ConstId, &'a CfgValue>> {
-    let mut map = BTreeMap::new();
-    for (ci, c) in program.consts.iter().enumerate() {
-        if let Some(EffectiveConst::Value(v)) = cfg.effective_constant(&c.name) {
-            map.insert(ConstId(ci as u32), v);
-        }
-    }
-    Some(map)
 }

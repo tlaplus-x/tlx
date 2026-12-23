@@ -17,8 +17,7 @@ use tree_sitter::Node;
 
 use super::{node_span, ops, SrcMap};
 use crate::ast::*;
-use crate::escape;
-use crate::Diagnostic;
+use crate::{unescape, Diagnostic};
 
 /// Named, non-extra (i.e. not comment) children of `n`.
 fn kids<'t>(n: Node<'t>) -> Vec<Node<'t>> {
@@ -46,7 +45,7 @@ fn number_set_name(kind: &str) -> Option<&'static str> {
     })
 }
 
-pub struct Lower<'s> {
+pub(super) struct Lower<'s> {
     src: &'s str,
     map: &'s SrcMap,
     file: FileId,
@@ -302,7 +301,7 @@ pub(crate) fn decode_string(text: &str) -> (String, Option<char>) {
             continue;
         }
         match chars.next() {
-            Some(esc) => match escape::unescape(esc) {
+            Some(esc) => match unescape(esc) {
                 Some(d) => out.push(d),
                 None => {
                     bad.get_or_insert(esc);

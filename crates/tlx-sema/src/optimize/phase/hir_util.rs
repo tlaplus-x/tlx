@@ -449,6 +449,20 @@ pub(in crate::optimize::phase) fn atom_nat(domains: &Domains, e: &Expr) -> Optio
     (0..=i128::from(i32::MAX)).contains(&n).then_some(n)
 }
 
+/// Whether `e` contains any `ExprKind::Choose` node.
+pub(in crate::optimize::phase) fn expr_has_choose(e: &Expr) -> bool {
+    if matches!(&*e.kind, ExprKind::Choose { .. }) {
+        return true;
+    }
+    let mut found = false;
+    visit::children(e, &mut |c| {
+        if !found {
+            found = expr_has_choose(c);
+        }
+    });
+    found
+}
+
 /// Whether `a` and `b` are structurally identical over the scalar, tuple,
 /// set-enumeration, field, function-application and builtin applications
 /// compared by the threshold-counter and `sym_norm` passes.
@@ -458,6 +472,8 @@ pub(in crate::optimize::phase) fn expr_structurally_eq(a: &Expr, b: &Expr) -> bo
         (ExprKind::Local(x), ExprKind::Local(y)) => x == y,
         (ExprKind::Const(x), ExprKind::Const(y)) => x == y,
         (ExprKind::Num(x), ExprKind::Num(y)) => x == y,
+        (ExprKind::BigNum(x), ExprKind::BigNum(y)) => x == y,
+        (ExprKind::Decimal(x), ExprKind::Decimal(y)) => x == y,
         (ExprKind::Str(x), ExprKind::Str(y)) => x == y,
         (ExprKind::Bool(x), ExprKind::Bool(y)) => x == y,
         (ExprKind::CfgLiteral(x), ExprKind::CfgLiteral(y)) => x == y,
@@ -624,94 +640,155 @@ fn expr_alpha_eq_rec(a: &Expr, ap: bool, b: &Expr, bp: bool, ctx: &AlphaEqCtx<'_
         return false;
     }
     state.budget -= 1;
+    if let ExprKind::Builtin { op: B::TLCEval, args } = &*a.kind {
+        if args.len() == 1 {
+            return expr_alpha_eq_rec(&args[0], ap, b, bp, ctx, state);
+        }
+    }
+    if let ExprKind::Builtin { op: B::TLCEval, args } = &*b.kind {
+        if args.len() == 1 {
+            return expr_alpha_eq_rec(a, ap, &args[0], bp, ctx, state);
+        }
+    }
+    if ctx.distribute_prime && !ap {
+        if let ExprKind::Builtin { op: B::Prime, args } = &*a.kind {
+            if args.len() == 1 {
+                return expr_alpha_eq_rec(&args[0], true, b, bp, ctx, state);
+            }
+        }
+    }
+    if ctx.distribute_prime && !bp {
+        if let ExprKind::Builtin { op: B::Prime, args } = &*b.kind {
+            if args.len() == 1 {
+                return expr_alpha_eq_rec(a, ap, &args[0], true, ctx, state);
+            }
+        }
+    }
     let all = |xs: &[Expr], ys: &[Expr], state: &mut AlphaEqState| {
         xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| expr_alpha_eq_rec(x, ap, y, bp, ctx, state))
     };
-    match (&*a.kind, &*b.kind) {
-        (ExprKind::Builtin { op: B::TLCEval, args }, _) if args.len() == 1 => expr_alpha_eq_rec(&args[0], ap, b, bp, ctx, state),
-        (_, ExprKind::Builtin { op: B::TLCEval, args }) if args.len() == 1 => expr_alpha_eq_rec(a, ap, &args[0], bp, ctx, state),
-        (ExprKind::Builtin { op: B::Prime, args: aa }, _) if ctx.distribute_prime && !ap && aa.len() == 1 => {
-            expr_alpha_eq_rec(&aa[0], true, b, bp, ctx, state)
+    let opt = |x: &Option<Expr>, y: &Option<Expr>, state: &mut AlphaEqState| match (x, y) {
+        (Some(x), Some(y)) => expr_alpha_eq_rec(x, ap, y, bp, ctx, state),
+        (None, None) => true,
+        _ => false,
+    };
+    match &*a.kind {
+        ExprKind::Var(v1) => matches!(&*b.kind, ExprKind::Var(v2) if v1 == v2 && ap == bp),
+        ExprKind::Local(l1) => matches!(&*b.kind, ExprKind::Local(l2) if locals_alpha_eq(*l1, *l2, &state.map)),
+        ExprKind::Const(c1) => matches!(&*b.kind, ExprKind::Const(c2) if c1 == c2),
+        ExprKind::Num(n1) => matches!(&*b.kind, ExprKind::Num(n2) if n1 == n2),
+        ExprKind::BigNum(n1) => matches!(&*b.kind, ExprKind::BigNum(n2) if n1 == n2),
+        ExprKind::Decimal(d1) => matches!(&*b.kind, ExprKind::Decimal(d2) if d1 == d2),
+        ExprKind::Str(s1) => matches!(&*b.kind, ExprKind::Str(s2) if s1 == s2),
+        ExprKind::Bool(b1) => matches!(&*b.kind, ExprKind::Bool(b2) if b1 == b2),
+        ExprKind::CfgLiteral(v1) => matches!(&*b.kind, ExprKind::CfgLiteral(v2) if v1 == v2),
+        ExprKind::At => matches!(&*b.kind, ExprKind::At) && ap == bp,
+        ExprKind::OpArg(op1) => matches!(&*b.kind, ExprKind::OpArg(op2) if ap == bp && op_refs_alpha_eq(*op1, *op2, &state.map)),
+        ExprKind::InstVar { slot: s1, subst: e1 } => {
+            matches!(&*b.kind, ExprKind::InstVar { slot: s2, subst: e2 } if ap == bp && s1 == s2 && expr_alpha_eq_rec(e1, ap, e2, bp, ctx, state))
         }
-        (_, ExprKind::Builtin { op: B::Prime, args: ba }) if ctx.distribute_prime && !bp && ba.len() == 1 => {
-            expr_alpha_eq_rec(a, ap, &ba[0], true, ctx, state)
+        ExprKind::Let { defs: d1, body: b1 } => matches!(
+            &*b.kind,
+            ExprKind::Let { defs: d2, body: b2 }
+                if ap == bp
+                    && d1 == d2
+                    && state.map.iter().all(|(x, y)| x == y)
+                    && expr_alpha_eq_rec(b1, ap, b2, bp, ctx, state)
+        ),
+        ExprKind::Field { record: r1, field: f1 } => {
+            matches!(&*b.kind, ExprKind::Field { record: r2, field: f2 } if f1 == f2 && expr_alpha_eq_rec(r1, ap, r2, bp, ctx, state))
         }
-        (ExprKind::Var(v1), ExprKind::Var(v2)) => v1 == v2 && ap == bp,
-        (ExprKind::Local(l1), ExprKind::Local(l2)) => locals_alpha_eq(*l1, *l2, &state.map),
-        (ExprKind::Const(c1), ExprKind::Const(c2)) => c1 == c2,
-        (ExprKind::Num(n1), ExprKind::Num(n2)) => n1 == n2,
-        (ExprKind::Decimal(d1), ExprKind::Decimal(d2)) => d1 == d2,
-        (ExprKind::Str(s1), ExprKind::Str(s2)) => s1 == s2,
-        (ExprKind::Bool(b1), ExprKind::Bool(b2)) => b1 == b2,
-        (ExprKind::CfgLiteral(v1), ExprKind::CfgLiteral(v2)) => v1 == v2,
-        (ExprKind::At, ExprKind::At) => ap == bp,
-        (ExprKind::OpArg(op1), ExprKind::OpArg(op2)) => ap == bp && op_refs_alpha_eq(*op1, *op2, &state.map),
-        (ExprKind::Field { record: r1, field: f1 }, ExprKind::Field { record: r2, field: f2 }) => {
-            f1 == f2 && expr_alpha_eq_rec(r1, ap, r2, bp, ctx, state)
+        ExprKind::FnApp { func: f1, args: a1 } => {
+            matches!(&*b.kind, ExprKind::FnApp { func: f2, args: a2 } if expr_alpha_eq_rec(f1, ap, f2, bp, ctx, state) && all(a1, a2, state))
         }
-        (ExprKind::FnApp { func: f1, args: a1 }, ExprKind::FnApp { func: f2, args: a2 }) => {
-            expr_alpha_eq_rec(f1, ap, f2, bp, ctx, state) && all(a1, a2, state)
+        ExprKind::Tuple(a1) => matches!(&*b.kind, ExprKind::Tuple(a2) if all(a1, a2, state)),
+        ExprKind::SetEnum(a1) => matches!(&*b.kind, ExprKind::SetEnum(a2) if all(a1, a2, state)),
+        ExprKind::And(a1) => matches!(&*b.kind, ExprKind::And(a2) if all(a1, a2, state)),
+        ExprKind::Or(a1) => matches!(&*b.kind, ExprKind::Or(a2) if all(a1, a2, state)),
+        ExprKind::Record(f1) | ExprKind::RecordSet(f1) => match (&*a.kind, &*b.kind) {
+            (ExprKind::Record(_), ExprKind::Record(f2)) | (ExprKind::RecordSet(_), ExprKind::RecordSet(f2)) => {
+                f1.len() == f2.len()
+                    && f1.iter().zip(f2).all(|((k1, v1), (k2, v2))| k1 == k2 && expr_alpha_eq_rec(v1, ap, v2, bp, ctx, state))
+            }
+            _ => false,
+        },
+        ExprKind::FnSet { domain: d1, range: r1 } => {
+            matches!(&*b.kind, ExprKind::FnSet { domain: d2, range: r2 } if expr_alpha_eq_rec(d1, ap, d2, bp, ctx, state) && expr_alpha_eq_rec(r1, ap, r2, bp, ctx, state))
         }
-        (ExprKind::Tuple(a1), ExprKind::Tuple(a2))
-        | (ExprKind::SetEnum(a1), ExprKind::SetEnum(a2))
-        | (ExprKind::And(a1), ExprKind::And(a2))
-        | (ExprKind::Or(a1), ExprKind::Or(a2)) => all(a1, a2, state),
-        (ExprKind::Record(f1), ExprKind::Record(f2)) | (ExprKind::RecordSet(f1), ExprKind::RecordSet(f2)) => {
-            f1.len() == f2.len() && f1.iter().zip(f2).all(|((k1, v1), (k2, v2))| k1 == k2 && expr_alpha_eq_rec(v1, ap, v2, bp, ctx, state))
+        ExprKind::BoxAction { action: a1, sub: s1 } | ExprKind::AngleAction { action: a1, sub: s1 } => match (&*a.kind, &*b.kind) {
+            (ExprKind::BoxAction { .. }, ExprKind::BoxAction { action: a2, sub: s2 })
+            | (ExprKind::AngleAction { .. }, ExprKind::AngleAction { action: a2, sub: s2 }) => {
+                ap == bp && expr_alpha_eq_rec(a1, ap, a2, bp, ctx, state) && expr_alpha_eq_rec(s1, ap, s2, bp, ctx, state)
+            }
+            _ => false,
+        },
+        ExprKind::Fairness { kind: k1, sub: s1, action: a1, enabled: e1 } => matches!(
+            &*b.kind,
+            ExprKind::Fairness { kind: k2, sub: s2, action: a2, enabled: e2 }
+                if ap == bp
+                    && k1 == k2
+                    && expr_alpha_eq_rec(s1, ap, s2, bp, ctx, state)
+                    && expr_alpha_eq_rec(a1, ap, a2, bp, ctx, state)
+                    && opt(e1, e2, state)
+        ),
+        ExprKind::If { cond: c1, then: t1, els: e1 } => matches!(
+            &*b.kind,
+            ExprKind::If { cond: c2, then: t2, els: e2 }
+                if expr_alpha_eq_rec(c1, ap, c2, bp, ctx, state)
+                    && expr_alpha_eq_rec(t1, ap, t2, bp, ctx, state)
+                    && expr_alpha_eq_rec(e1, ap, e2, bp, ctx, state)
+        ),
+        ExprKind::Case { arms: a1, other: o1 } => matches!(
+            &*b.kind,
+            ExprKind::Case { arms: a2, other: o2 }
+                if a1.len() == a2.len()
+                    && a1.iter().zip(a2).all(|((c1, v1), (c2, v2))| {
+                        expr_alpha_eq_rec(c1, ap, c2, bp, ctx, state) && expr_alpha_eq_rec(v1, ap, v2, bp, ctx, state)
+                    })
+                    && opt(o1, o2, state)
+        ),
+        ExprKind::Builtin { op: op1, args: a1 } => matches!(
+            &*b.kind,
+            ExprKind::Builtin { op: op2, args: a2 }
+                if op1 == op2 && (!matches!(op1, B::Prime | B::Unchanged | B::Enabled) || ap == bp) && all(a1, a2, state)
+        ),
+        ExprKind::Apply { op: op1, args: a1 } => matches!(
+            &*b.kind,
+            ExprKind::Apply { op: op2, args: a2 } if ap == bp && op_refs_alpha_eq(*op1, *op2, &state.map) && all(a1, a2, state)
+        ),
+        ExprKind::Lambda { params: p1, body: b1 } => {
+            matches!(&*b.kind, ExprKind::Lambda { params: p2, body: b2 } if alpha_eq_simple_binder((p1, b1, ap), (p2, b2, bp), ctx, state))
         }
-        (ExprKind::FnSet { domain: d1, range: r1 }, ExprKind::FnSet { domain: d2, range: r2 }) => {
-            expr_alpha_eq_rec(d1, ap, d2, bp, ctx, state) && expr_alpha_eq_rec(r1, ap, r2, bp, ctx, state)
-        }
-        (ExprKind::BoxAction { action: a1, sub: s1 }, ExprKind::BoxAction { action: a2, sub: s2 })
-        | (ExprKind::AngleAction { action: a1, sub: s1 }, ExprKind::AngleAction { action: a2, sub: s2 }) => {
-            ap == bp && expr_alpha_eq_rec(a1, ap, a2, bp, ctx, state) && expr_alpha_eq_rec(s1, ap, s2, bp, ctx, state)
-        }
-        (ExprKind::If { cond: c1, then: t1, els: e1 }, ExprKind::If { cond: c2, then: t2, els: e2 }) => {
-            expr_alpha_eq_rec(c1, ap, c2, bp, ctx, state)
-                && expr_alpha_eq_rec(t1, ap, t2, bp, ctx, state)
-                && expr_alpha_eq_rec(e1, ap, e2, bp, ctx, state)
-        }
-        (ExprKind::Case { arms: a1, other: o1 }, ExprKind::Case { arms: a2, other: o2 }) => {
-            a1.len() == a2.len()
-                && a1.iter().zip(a2).all(|((c1, v1), (c2, v2))| {
-                    expr_alpha_eq_rec(c1, ap, c2, bp, ctx, state) && expr_alpha_eq_rec(v1, ap, v2, bp, ctx, state)
-                })
-                && match (o1, o2) {
-                    (Some(x), Some(y)) => expr_alpha_eq_rec(x, ap, y, bp, ctx, state),
-                    (None, None) => true,
-                    _ => false,
-                }
-        }
-        (ExprKind::Builtin { op: op1, args: a1 }, ExprKind::Builtin { op: op2, args: a2 }) => {
-            op1 == op2 && (!matches!(op1, B::Prime | B::Unchanged | B::Enabled) || ap == bp) && all(a1, a2, state)
-        }
-        (ExprKind::Apply { op: op1, args: a1 }, ExprKind::Apply { op: op2, args: a2 }) => {
-            ap == bp && op_refs_alpha_eq(*op1, *op2, &state.map) && all(a1, a2, state)
-        }
-        (ExprKind::Lambda { params: p1, body: b1 }, ExprKind::Lambda { params: p2, body: b2 }) => {
-            alpha_eq_simple_binder((p1, b1, ap), (p2, b2, bp), ctx, state)
-        }
-        (ExprKind::QuantUnbounded { kind: k1, vars: v1, body: b1 }, ExprKind::QuantUnbounded { kind: k2, vars: v2, body: b2 })
-            if k1 == k2 =>
-        {
-            alpha_eq_simple_binder((v1, b1, ap), (v2, b2, bp), ctx, state)
-        }
-        (ExprKind::TemporalQuant { kind: k1, vars: v1, body: b1 }, ExprKind::TemporalQuant { kind: k2, vars: v2, body: b2 })
-            if ap == bp && k1 == k2 =>
-        {
-            alpha_eq_simple_binder((v1, b1, ap), (v2, b2, bp), ctx, state)
-        }
-        (ExprKind::SetFilter { bound: b1, pred: p1 }, ExprKind::SetFilter { bound: b2, pred: p2 }) => {
-            alpha_eq_bounded_body((std::slice::from_ref(b1), p1, ap), (std::slice::from_ref(b2), p2, bp), ctx, state)
-        }
-        (ExprKind::SetMap { expr: e1, bounds: bs1 }, ExprKind::SetMap { expr: e2, bounds: bs2 })
-        | (ExprKind::FnConstruct { bounds: bs1, body: e1 }, ExprKind::FnConstruct { bounds: bs2, body: e2 }) => {
-            alpha_eq_bounded_body((bs1, e1, ap), (bs2, e2, bp), ctx, state)
-        }
-        (ExprKind::Quant { kind: k1, bounds: bs1, body: e1 }, ExprKind::Quant { kind: k2, bounds: bs2, body: e2 }) if k1 == k2 => {
-            alpha_eq_bounded_body((bs1, e1, ap), (bs2, e2, bp), ctx, state)
-        }
-        (ExprKind::Choose { vars: v1, set: s1, body: e1 }, ExprKind::Choose { vars: v2, set: s2, body: e2 }) => {
+        ExprKind::QuantUnbounded { kind: k1, vars: v1, body: b1 } => matches!(
+            &*b.kind,
+            ExprKind::QuantUnbounded { kind: k2, vars: v2, body: b2 }
+                if k1 == k2 && alpha_eq_simple_binder((v1, b1, ap), (v2, b2, bp), ctx, state)
+        ),
+        ExprKind::TemporalQuant { kind: k1, vars: v1, body: b1 } => matches!(
+            &*b.kind,
+            ExprKind::TemporalQuant { kind: k2, vars: v2, body: b2 }
+                if ap == bp && k1 == k2 && alpha_eq_simple_binder((v1, b1, ap), (v2, b2, bp), ctx, state)
+        ),
+        ExprKind::SetFilter { bound: b1, pred: p1 } => matches!(
+            &*b.kind,
+            ExprKind::SetFilter { bound: b2, pred: p2 }
+                if alpha_eq_bounded_body((std::slice::from_ref(b1), p1, ap), (std::slice::from_ref(b2), p2, bp), ctx, state)
+        ),
+        ExprKind::SetMap { expr: e1, bounds: bs1 } => matches!(
+            &*b.kind,
+            ExprKind::SetMap { expr: e2, bounds: bs2 } if alpha_eq_bounded_body((bs1, e1, ap), (bs2, e2, bp), ctx, state)
+        ),
+        ExprKind::FnConstruct { bounds: bs1, body: e1 } => matches!(
+            &*b.kind,
+            ExprKind::FnConstruct { bounds: bs2, body: e2 } if alpha_eq_bounded_body((bs1, e1, ap), (bs2, e2, bp), ctx, state)
+        ),
+        ExprKind::Quant { kind: k1, bounds: bs1, body: e1 } => matches!(
+            &*b.kind,
+            ExprKind::Quant { kind: k2, bounds: bs2, body: e2 }
+                if k1 == k2 && alpha_eq_bounded_body((bs1, e1, ap), (bs2, e2, bp), ctx, state)
+        ),
+        ExprKind::Choose { vars: v1, set: s1, body: e1 } => {
+            let ExprKind::Choose { vars: v2, set: s2, body: e2 } = &*b.kind else { return false };
             if let Some(fvs) = ctx.fold_vars {
                 let (l1s, l2s) = (v1.locals(), v2.locals());
                 if l1s.len() != l2s.len() {
@@ -728,12 +805,7 @@ fn expr_alpha_eq_rec(a: &Expr, ap: bool, b: &Expr, bp: bool, ctx: &AlphaEqCtx<'_
                     }
                 }
             }
-            let sets_eq = match (s1, s2) {
-                (Some(x), Some(y)) => expr_alpha_eq_rec(x, ap, y, bp, ctx, state),
-                (None, None) => true,
-                _ => false,
-            };
-            if !sets_eq {
+            if !opt(s1, s2, state) {
                 return false;
             }
             let saved = state.map.len();
@@ -744,20 +816,21 @@ fn expr_alpha_eq_rec(a: &Expr, ap: bool, b: &Expr, bp: bool, ctx: &AlphaEqCtx<'_
             state.map.truncate(saved);
             eq
         }
-        (ExprKind::Except { base: b1, updates: u1 }, ExprKind::Except { base: b2, updates: u2 }) => {
-            u1.len() == u2.len()
-                && expr_alpha_eq_rec(b1, ap, b2, bp, ctx, state)
-                && u1.iter().zip(u2).all(|((p1, r1), (p2, r2))| {
-                    p1.len() == p2.len()
-                        && p1.iter().zip(p2).all(|(k1, k2)| match (k1, k2) {
-                            (ExceptKey::Field(f1), ExceptKey::Field(f2)) => f1 == f2,
-                            (ExceptKey::Index(x1), ExceptKey::Index(x2)) => all(x1, x2, state),
-                            _ => false,
-                        })
-                        && expr_alpha_eq_rec(r1, ap, r2, bp, ctx, state)
-                })
-        }
-        _ => false,
+        ExprKind::Except { base: b1, updates: u1 } => matches!(
+            &*b.kind,
+            ExprKind::Except { base: b2, updates: u2 }
+                if u1.len() == u2.len()
+                    && expr_alpha_eq_rec(b1, ap, b2, bp, ctx, state)
+                    && u1.iter().zip(u2).all(|((p1, r1), (p2, r2))| {
+                        p1.len() == p2.len()
+                            && p1.iter().zip(p2).all(|(k1, k2)| match (k1, k2) {
+                                (ExceptKey::Field(f1), ExceptKey::Field(f2)) => f1 == f2,
+                                (ExceptKey::Index(x1), ExceptKey::Index(x2)) => all(x1, x2, state),
+                                _ => false,
+                            })
+                            && expr_alpha_eq_rec(r1, ap, r2, bp, ctx, state)
+                    })
+        ),
     }
 }
 
@@ -1202,5 +1275,35 @@ Next == x' = x
         assert!(matches!(&*idx_args[0].kind, ExprKind::Var(VarId(7))), "nested ExceptKey::Index must rewrite outer @");
         let ExprKind::Builtin { op: B::Plus, args } = &*rhs.kind else { panic!("expected Plus") };
         assert!(matches!(&*args[0].kind, ExprKind::At), "nested Except RHS must preserve inner @");
+    }
+
+    #[test]
+    fn expr_alpha_eq_covers_bignum_fairness_instvar_and_let() {
+        let big_a = e(ExprKind::BigNum("123456789012345678901234567890".into()));
+        let big_b = e(ExprKind::BigNum("987654321098765432109876543210".into()));
+        assert!(expr_alpha_eq(&big_a, &big_a));
+        assert!(!expr_alpha_eq(&big_a, &big_b));
+        assert!(expr_structurally_eq(&big_a, &big_a));
+        assert!(!expr_structurally_eq(&big_a, &big_b));
+        let dec = e(ExprKind::Decimal("3.14".into()));
+        assert!(expr_structurally_eq(&dec, &dec));
+        assert!(!expr_structurally_eq(&dec, &e(ExprKind::Decimal("2.71".into()))));
+
+        let wf = e(ExprKind::Fairness { kind: FairnessKind::Weak, sub: var(0), action: var(1), enabled: None });
+        let sf = e(ExprKind::Fairness { kind: FairnessKind::Strong, sub: var(0), action: var(1), enabled: None });
+        assert!(expr_alpha_eq(&wf, &wf));
+        assert!(!expr_alpha_eq(&wf, &sf));
+
+        let iv0 = e(ExprKind::InstVar { slot: 0, subst: var(0) });
+        let iv1 = e(ExprKind::InstVar { slot: 1, subst: var(0) });
+        assert!(expr_alpha_eq(&iv0, &iv0));
+        assert!(!expr_alpha_eq(&iv0, &iv1));
+
+        let let_a = e(ExprKind::Let { defs: vec![DefId(3)], body: var(0) });
+        let let_b = e(ExprKind::Let { defs: vec![DefId(4)], body: var(0) });
+        assert!(expr_alpha_eq(&let_a, &let_a));
+        assert!(!expr_alpha_eq(&let_a, &let_b));
+        // Non-identity outer binder renaming fails closed on `Let` because `DefId` bodies may capture outer locals.
+        assert!(!expr_alpha_eq_with_bindings(&let_a, &let_a, &[(LocalId(1), LocalId(2))], None));
     }
 }

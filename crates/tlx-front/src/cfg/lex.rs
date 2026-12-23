@@ -2,8 +2,7 @@
 
 use super::Keyword;
 use crate::ast::Span;
-use crate::escape;
-use crate::Diagnostic;
+use crate::{unescape, Diagnostic};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Tok {
@@ -157,7 +156,7 @@ impl<'a> Lexer<'a> {
                 Some('\\') => {
                     let esc_start = self.here();
                     self.bump();
-                    match self.peek().and_then(escape::unescape) {
+                    match self.peek().and_then(unescape) {
                         Some(c) => {
                             self.bump();
                             out.push(c);

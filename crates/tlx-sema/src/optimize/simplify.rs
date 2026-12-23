@@ -1,8 +1,7 @@
 //! Fold domain-implied comparisons and Boolean identities in pure predicates.
 
-use super::analysis::AnalysisManager;
 use super::ir::{Comparison as C, Domain, Model, Predicate as P};
-use super::passes::{Evidence, Pass, Proposal};
+use super::passes::{AnalysisManager, Evidence, Pass, Proposal};
 use super::Diagnostic;
 
 pub(super) struct SimplifyPredicates;

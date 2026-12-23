@@ -1,8 +1,10 @@
 //! Choice-free total expression lowering (`PureTest` and `PureExpr`).
 
-use super::super::sym_groups::{expr_mentions_moved_str_or_field, expr_node_mentions_moved_str_or_field};
-use super::super::{max_local, try_subst_local, variable};
-use super::domain_infer::{exact_k_subset_family, group_mask_exact, independent, is_pure_bool_domain, VarShape};
+use super::super::{expr_has_choose, max_local, try_subst_local, variable};
+use super::domain_infer::{
+    exact_k_subset_family, expr_mentions_moved_str_or_field, expr_node_mentions_moved_str_or_field, group_mask_exact, independent,
+    is_pure_bool_domain, VarShape,
+};
 use super::{Emitter, GroupMask, KeyRef, Locals};
 use crate::{builtins::Builtin as B, hir::*, visit};
 use std::sync::Arc;
@@ -54,7 +56,7 @@ impl Emitter<'_> {
     }
 
     fn pure_test_inner(&mut self, e: &Expr, keys: &[(LocalId, GroupMask)], aux: &AuxScope) -> Option<String> {
-        if self.contains_any_choose(e) {
+        if expr_has_choose(e) {
             return None;
         }
         match &*e.kind {
@@ -238,20 +240,28 @@ impl Emitter<'_> {
         None
     }
 
-    fn msgset_empty_eq(&self, a: &Expr, b: &Expr) -> Option<String> {
+    pub(super) fn msgset_empty_id(&self, a: &Expr, b: &Expr) -> Option<usize> {
         let va = variable(a, false)?;
         let VarShape::MsgSet { msg_id, .. } = self.shapes[va.idx()] else { return None };
         let ExprKind::SetEnum(es) = &*b.kind else { return None };
-        es.is_empty().then(|| format!("(PureTest.msgEmpty ⟨{msg_id}, by decide⟩)"))
+        es.is_empty().then_some(msg_id)
     }
 
-    fn keyset_flag_empty_eq(&self, a: &Expr, b: &Expr) -> Option<String> {
+    fn msgset_empty_eq(&self, a: &Expr, b: &Expr) -> Option<String> {
+        let msg_id = self.msgset_empty_id(a, b)?;
+        Some(format!("(PureTest.msgEmpty ⟨{msg_id}, by decide⟩)"))
+    }
+
+    pub(super) fn keyset_flag_empty_id(&self, a: &Expr, b: &Expr) -> Option<(usize, GroupMask)> {
         let va = variable(a, false)?;
         let VarShape::KeySetFlag { mask, flag_id } = self.shapes[va.idx()] else { return None };
         let ExprKind::SetEnum(es) = &*b.kind else { return None };
-        es.is_empty().then(|| {
-            format!("(PureTest.all {} (PureTest.neg (PureTest.flag ⟨{flag_id}, by decide⟩ (KeyRef.bound 0))))", self.mask_lean(mask))
-        })
+        es.is_empty().then_some((flag_id, mask))
+    }
+
+    fn keyset_flag_empty_eq(&self, a: &Expr, b: &Expr) -> Option<String> {
+        let (flag_id, mask) = self.keyset_flag_empty_id(a, b)?;
+        Some(format!("(PureTest.all {} (PureTest.neg (PureTest.flag ⟨{flag_id}, by decide⟩ (KeyRef.bound 0))))", self.mask_lean(mask)))
     }
 
     fn map_pure_equality(&mut self, a: &Expr, b: &Expr, keys: &[(LocalId, GroupMask)], aux: &AuxScope) -> Option<String> {
@@ -511,7 +521,7 @@ impl Emitter<'_> {
     }
 
     pub(super) fn pure_expr(&mut self, e: &Expr, keys: &[(LocalId, GroupMask)], aux: &AuxScope) -> Option<String> {
-        if self.contains_any_choose(e) {
+        if expr_has_choose(e) {
             return None;
         }
         if let ExprKind::If { cond, then, els } = &*e.kind {
@@ -834,7 +844,7 @@ impl Emitter<'_> {
     }
 
     fn action_pure_test(&mut self, e: &Expr, keys: &[(LocalId, GroupMask)], in_prime: bool) -> Option<String> {
-        if self.contains_any_choose(e) {
+        if expr_has_choose(e) {
             return None;
         }
         match &*e.kind {

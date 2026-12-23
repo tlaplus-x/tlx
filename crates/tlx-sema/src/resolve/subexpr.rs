@@ -224,7 +224,7 @@ fn operands(e: &ast::Expr) -> Result<Vec<ast::Expr>, String> {
         }
         A::SetFilter { bound, .. } => vec![bound.set.clone()],
         A::Choose { set: Some(s), .. } => vec![s.clone()],
-        A::Num(_) | A::Decimal(_) | A::Str(_) | A::Bool(_) | A::At => {
+        A::Num(_) | A::BigNum(_) | A::Decimal(_) | A::Str(_) | A::Bool(_) | A::At => {
             return Err("choosing an operand of a subexpression with no operands".into())
         }
         _ => return Err("this kind of expression has no operands that can be selected".into()),
@@ -393,60 +393,11 @@ fn find_label(e: &ast::Expr, name: &str, lets: &mut Vec<Vec<ast::Unit>>) -> Opti
         }
         return r;
     }
-    let mut kids: Vec<&ast::Expr> = Vec::new();
-    match &*e.kind {
-        A::Num(_) | A::BigNum(_) | A::Decimal(_) | A::Str(_) | A::Bool(_) | A::At | A::Label { .. } | A::Let { .. } => {}
-        A::OpAppl { prefix, args, .. } => {
-            kids.extend(prefix.iter().flat_map(|p| &p.args));
-            kids.extend(args.iter());
+    let mut found = None;
+    ast::each_child(e, &mut |k| {
+        if found.is_none() {
+            found = find_label(k, name, lets);
         }
-        A::Subexpr { base, .. } => kids.push(base),
-        A::Lambda { body, .. } | A::QuantUnbounded { body, .. } | A::TemporalQuant { body, .. } => kids.push(body),
-        A::And(es) | A::Or(es) | A::Tuple(es) | A::SetEnum(es) => kids.extend(es.iter()),
-        A::Quant { bounds, body, .. } | A::FnConstruct { bounds, body } => {
-            kids.extend(bounds.iter().map(|b| &b.set));
-            kids.push(body);
-        }
-        A::SetMap { expr, bounds } => {
-            kids.extend(bounds.iter().map(|b| &b.set));
-            kids.push(expr);
-        }
-        A::Choose { set, body, .. } => {
-            kids.extend(set.iter());
-            kids.push(body);
-        }
-        A::SetFilter { bound, pred } => {
-            kids.push(&bound.set);
-            kids.push(pred);
-        }
-        A::If { cond, then, els } => kids.extend([cond, then, els]),
-        A::Case { arms, other } => {
-            for (g, v) in arms {
-                kids.push(g);
-                kids.push(v);
-            }
-            kids.extend(other.iter());
-        }
-        A::FnApp { func, args } => {
-            kids.push(func);
-            kids.extend(args.iter());
-        }
-        A::FnSet { domain, range } => kids.extend([domain, range]),
-        A::Record(fs) | A::RecordSet(fs) => kids.extend(fs.iter().map(|(_, v)| v)),
-        A::Field { record, .. } => kids.push(record),
-        A::Except { base, updates } => {
-            kids.push(base);
-            for (keys, v) in updates {
-                for k in keys {
-                    if let ast::ExceptKey::Index(ix) = k {
-                        kids.extend(ix.iter());
-                    }
-                }
-                kids.push(v);
-            }
-        }
-        A::BoxAction { action, sub } | A::AngleAction { action, sub } => kids.extend([action, sub]),
-        A::Fairness { sub, action, .. } => kids.extend([sub, action]),
-    }
-    kids.into_iter().find_map(|k| find_label(k, name, lets))
+    });
+    found
 }

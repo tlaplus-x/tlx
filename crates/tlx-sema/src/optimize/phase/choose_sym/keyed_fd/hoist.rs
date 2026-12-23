@@ -14,12 +14,11 @@ use super::lower::{
     RawChooseSite, SimpleExpr, StepItemLowered,
 };
 use super::schema::{MapStepRaw, ModelSchema, MsgStepRaw};
-use crate::optimize::phase::choose_sym::domain_infer::expr_has_choose;
 use crate::optimize::phase::equiv_sym::lower::{LowerCtx, LowerScope};
 use crate::optimize::phase::equiv_sym::{fold_form_conj, AtomKey, GroupInfo, MovedKeys};
 use crate::optimize::phase::hir_util::expr_alpha_eq_primed;
 use crate::optimize::phase::sym_totality::join_shape_pub;
-use crate::optimize::phase::{flatten_conjuncts, mentions_local, try_subst_local, variable};
+use crate::optimize::phase::{expr_has_choose, flatten_conjuncts, mentions_local, try_subst_local, variable};
 use crate::{builtins::Builtin as B, hir::*, visit};
 
 #[allow(clippy::too_many_arguments)]

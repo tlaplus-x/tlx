@@ -1,6 +1,6 @@
 //! `.cfg` constant-substitution and definition/builtin/value override
-//! resolution, redirect tables, and [`CfgOverrideResolver`] shared by
-//! [`super::normalize::Normalizer`] and [`super::sym_norm::SymNormalizer`].
+//! resolution, redirect tables, and [`CfgOverrideResolver`] used by
+//! [`super::sym_norm::SymNormalizer`].
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -307,8 +307,7 @@ pub(in crate::optimize::phase) fn resolve_const_subst_chain(
 
 /// Single source of truth for `.cfg` constant-substitution and definition,
 /// builtin, and value override lookup, arity validation, site recording, and
-/// certificate obligation attachment, shared by [`super::normalize::Normalizer`]
-/// and [`super::sym_norm::SymNormalizer`].
+/// certificate obligation attachment in [`super::sym_norm::SymNormalizer`].
 pub(in crate::optimize::phase) struct CfgOverrideResolver<'a> {
     program: &'a Program,
     cfg: Option<&'a Config>,

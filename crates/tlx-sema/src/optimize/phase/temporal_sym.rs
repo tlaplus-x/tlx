@@ -13,9 +13,7 @@ use super::equiv_sym::{
     collect_const_bindings, lower::LowerCtx, lower_safety_forms, output as equiv_out, validate_subgroup, validate_typed_groups,
     ConstOracle, GroupInfo, GroupMask, MovedKeys,
 };
-use super::spec::{
-    model_groups, CertifiedSymmetry, CheckSpec, OwnedTemporalSpec, ScalarsetLayout, SymGroup, SymGroupKind, SymSubgroup, TemporalSpec,
-};
+use super::spec::{CertifiedSymmetry, CheckSpec, OwnedTemporalSpec, ScalarsetLayout, SymGroup, SymGroupKind, SymSubgroup, TemporalSpec};
 use super::sym_norm::SymNormalizer;
 use super::sym_totality::{self, CheckEnv, TotalityChecker};
 use super::{expr_alpha_eq, OpenCert};
@@ -39,38 +37,9 @@ struct LoweredFair {
 
 /// Generate a connected `GeneratedTemporalSymmetry` Lean certificate covering
 /// safety, admission constraints, temporal state/action atoms, individual
-/// `WF`/`SF` obligations, and finite-orbit lasso lifting for `ModelValue` groups.
-pub fn temporal_symmetry_certificate_with_spec(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-    temporal: TemporalSpec<'_>,
-    groups: &[Vec<String>],
-) -> Option<String> {
-    let typed = model_groups(groups);
-    temporal_symmetry_certificate_with_typed_groups_and_layout(program, cfg, init, next, spec, temporal, &typed).map(|c| c.certificate)
-}
-
-/// Typed-group counterpart of [`temporal_symmetry_certificate_with_spec`]
-/// supporting `Model`, opaque `Str`, and sort-separated `Int` scalarset groups,
-/// also returning the certified per-variable [`ScalarsetLayout`] whenever any
-/// `SymGroupKind::Int` group is present.
-pub fn temporal_symmetry_certificate_with_typed_groups_and_layout(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-    temporal: TemporalSpec<'_>,
-    groups: &[SymGroup],
-) -> Option<CertifiedSymmetry> {
-    temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, temporal, groups, None)
-}
-
-/// Like [`temporal_symmetry_certificate_with_typed_groups_and_layout`], using
-/// `oracle` when provided to evaluate closed constant subexpressions via `tlx-eval`.
+/// `WF`/`SF` obligations, and finite-orbit lasso lifting for `Model`, opaque
+/// `Str`, and sort-separated `Int` scalarset groups, using `oracle` when
+/// provided to evaluate closed constant subexpressions via `tlx-eval`.
 #[allow(clippy::too_many_arguments)] // mirrors equiv_sym oracle entrypoint + temporal spec
 pub fn temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle(
     program: &Program,
@@ -89,21 +58,8 @@ pub fn temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle(
 /// Generate a connected `GeneratedTemporalSubgroupSymmetry` Lean certificate for
 /// a constant-stabilizing permutation subgroup up to [`super::SUBGROUP_MAX_ORDER`],
 /// returning per-variable [`ScalarsetLayout`]s whenever any `SymGroupKind::Int`
-/// group is present.
-pub fn temporal_subgroup_symmetry_certificate_with_spec_and_layout(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-    temporal: TemporalSpec<'_>,
-    subgroup: &SymSubgroup,
-) -> Option<CertifiedSymmetry> {
-    temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(program, cfg, init, next, spec, temporal, subgroup, None)
-}
-
-/// Like [`temporal_subgroup_symmetry_certificate_with_spec_and_layout`], using
-/// `oracle` when provided to evaluate closed constant subexpressions via `tlx-eval`.
+/// group is present and using `oracle` when provided to evaluate closed constant
+/// subexpressions via `tlx-eval`.
 #[allow(clippy::too_many_arguments)] // mirrors subgroup oracle entrypoint + temporal spec
 pub fn temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
     program: &Program,

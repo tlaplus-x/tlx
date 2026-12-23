@@ -3,47 +3,16 @@
 //! including syntactic perturbations, combined `MCNano`-shaped `[Mod]` overrides,
 //! and negative soundness controls.
 
+use super::{load_spec, root_call, symmetry_certificate_with_spec, verify_lean as verify_lean_if_available};
 use tlx_front::cfg::parse_cfg;
-use tlx_sema::{
-    hir::{Expr, ExprKind, OpRef, RootSymbol},
-    optimize::{symmetry_certificate_with_spec, CheckSpec},
-    Program,
-};
-
-const RULES_LEAN: &str = include_str!("../src/optimize/Rules.lean");
-
-fn verify_lean_if_available(label: &str, cert: &str, expected_theorems: &[&str]) {
-    let standalone = format!("{RULES_LEAN}\n{cert}");
-    tlx_testkit::lean::verify_standalone_if_available(label, &standalone, expected_theorems);
-}
-
-fn load_spec(files: &[(&str, &str)], root: &str) -> Program {
-    let dir = tlx_testkit::TempDir::new("sema-rec-symmetry");
-    let mut root_path = None;
-    for (name, src) in files {
-        let p = dir.write(name, src);
-        if *name == root {
-            root_path = Some(p);
-        }
-    }
-    let mut prog = Program::load(&root_path.expect("root file"), &[]).unwrap();
-    prog.resolve_all_root();
-    prog
-}
-
-fn root_call(prog: &mut Program, name: &str) -> Expr {
-    let Some(RootSymbol::Def(id)) = prog.lookup_root(name) else {
-        panic!("missing root def {name}");
-    };
-    Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, prog.defs[id.idx()].span)
-}
+use tlx_sema::optimize::CheckSpec;
 
 fn certify_files(files: &[(&str, &str)], root: &str, cfg_src: &str, groups: &[Vec<String>]) -> Option<String> {
-    let mut prog = load_spec(files, root);
+    let prog = load_spec(files, root);
     let cfg = parse_cfg(cfg_src).unwrap();
-    let init = root_call(&mut prog, "Init");
-    let next = root_call(&mut prog, "Next");
-    let inv = root_call(&mut prog, "Inv");
+    let init = root_call(&prog, "Init");
+    let next = root_call(&prog, "Next");
+    let inv = root_call(&prog, "Inv");
     symmetry_certificate_with_spec(&prog, &cfg, &init, &next, CheckSpec::invariants_only(&[inv]), groups)
 }
 

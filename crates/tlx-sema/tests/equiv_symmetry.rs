@@ -1,36 +1,47 @@
+use super::{load_single, root_call, symmetry_certificate, symmetry_certificate_with_typed_groups_and_layout};
 use tlx_front::cfg::parse_cfg;
 use tlx_sema::{
-    hir::{Expr, ExprKind, OpRef, RootSymbol, VarId},
+    hir::{Expr, ExprKind, VarId},
     optimize::{
-        choose_symmetry_certificate_with_typed_groups, equiv_symmetry_certificate, equiv_symmetry_certificate_with_typed_groups,
-        symmetry_certificate, symmetry_certificate_with_typed_groups, symmetry_projection_certificate_with_typed_groups,
-        symmetry_view_certificate_with_typed_groups, CheckSpec, SymGroup,
+        choose_symmetry_certificate_with_typed_groups, sequence_length_projection_with_spec,
+        symmetry_projection_certificate_with_typed_groups, symmetry_view_certificate_with_typed_groups, CheckSpec, ProofCertKind, SymGroup,
     },
-    Program,
 };
 
+const ACCORD_INVS: &[&str] = &[
+    "TypeOK",
+    "Inv_LockerIsFifo",
+    "Inv_LockLeads",
+    "Inv_OneProspectiveLocker",
+    "Inv_AtMostOneLock",
+    "Inv_Isolation",
+    "RankOK",
+    "NoCycle",
+    "NoStuck",
+];
+
+const ACCORD_CFG_TAIL: &str = "\
+  MinBatch = 1
+  PAlwaysReady = \"ON_NON_SUBSET\"
+  PPartialRounds = TRUE
+  PUpgradeOnStart = TRUE
+  PSubmitBeforeRelease = TRUE
+  PAllowUnseqIncrWithTxn = FALSE
+  PAllowFifoAdoption = FALSE
+  PAllowDoubleLock = FALSE
+  PBagInterleaves = FALSE
+INIT Init
+NEXT Next
+";
+
 fn certify(name: &str, spec: &str, cfg: &str, groups: &[Vec<String>]) -> Option<String> {
-    let dir = tlx_testkit::TempDir::new("equiv-sema");
-    let path = dir.write(&format!("{name}.tla"), spec);
-    let mut p = Program::load(&path, &[]).unwrap();
-    p.resolve_all_root();
-    let roots = ["Init", "Next", "Inv"].map(|root| {
-        let Some(RootSymbol::Def(id)) = p.lookup_root(root) else { panic!("missing {root}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    });
+    let p = load_single(name, spec);
+    let roots = ["Init", "Next", "Inv"].map(|root| root_call(&p, root));
     symmetry_certificate(&p, &parse_cfg(cfg).unwrap(), &roots[0], &roots[1], &roots[2..], groups)
 }
 
 fn certify_equiv_direct(name: &str, spec: &str, cfg: &str, groups: &[Vec<String>]) -> Option<String> {
-    let dir = tlx_testkit::TempDir::new("equiv-direct");
-    let path = dir.write(&format!("{name}.tla"), spec);
-    let mut p = Program::load(&path, &[]).unwrap();
-    p.resolve_all_root();
-    let roots = ["Init", "Next", "Inv"].map(|root| {
-        let Some(RootSymbol::Def(id)) = p.lookup_root(root) else { panic!("missing {root}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    });
-    equiv_symmetry_certificate(&p, &parse_cfg(cfg).unwrap(), &roots[0], &roots[1], &roots[2..], groups)
+    certify_roots(name, spec, cfg, "Init", "Next", &["Inv"], groups)
 }
 
 #[test]
@@ -289,18 +300,7 @@ Inv == \A p \in Proc : n + 1 > 0
 }
 
 fn certify_roots(name: &str, spec: &str, cfg: &str, init: &str, next: &str, invs: &[&str], groups: &[Vec<String>]) -> Option<String> {
-    let dir = tlx_testkit::TempDir::new("equiv-roots");
-    let path = dir.write(&format!("{name}.tla"), spec);
-    let mut p = Program::load(&path, &[]).unwrap();
-    p.resolve_all_root();
-    let mut resolve = |root: &str| {
-        let Some(RootSymbol::Def(id)) = p.lookup_root(root) else { panic!("missing {root}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    };
-    let init_e = resolve(init);
-    let next_e = resolve(next);
-    let inv_es: Vec<Expr> = invs.iter().map(|r| resolve(r)).collect();
-    equiv_symmetry_certificate(&p, &parse_cfg(cfg).unwrap(), &init_e, &next_e, &inv_es, groups)
+    certify_typed_roots(name, spec, cfg, init, next, invs, &super::model_groups(groups))
 }
 
 #[test]
@@ -999,20 +999,14 @@ Next == Len(q) = 0 /\ (q' = Append(q, "a") \/ q' = Append(q, "b"))
 Inv == Len(q) = 0 \/ q \in Seq(DOMAIN [a |-> IF q[1] = "a" THEN 1 ELSE 1 \div 0, b |-> 0])
 ====
 "#;
-    let dir_r7_1 = tlx_testkit::TempDir::new("domain-partial");
-    let path_r7_1 = dir_r7_1.write("DomainPartialRecord.tla", r7_1);
-    let mut p_r7_1 = Program::load(&path_r7_1, &[]).unwrap();
-    p_r7_1.resolve_all_root();
-    let roots_r7_1 = ["Init", "Next", "Inv"].map(|root| {
-        let Some(RootSymbol::Def(id)) = p_r7_1.lookup_root(root) else { panic!("missing {root}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p_r7_1.defs[id.idx()].span)
-    });
-    let plan_r7_1 = tlx_sema::optimize::sequence_length_projection(
+    let p_r7_1 = load_single("DomainPartialRecord", r7_1);
+    let roots_r7_1 = ["Init", "Next", "Inv"].map(|root| root_call(&p_r7_1, root));
+    let plan_r7_1 = sequence_length_projection_with_spec(
         &p_r7_1,
         &parse_cfg(r7_1_cfg).unwrap(),
         &roots_r7_1[0],
         &roots_r7_1[1],
-        &roots_r7_1[2..],
+        CheckSpec::invariants_only(&roots_r7_1[2..]),
     );
     assert!(plan_r7_1.is_none(), "must not project away partial DOMAIN record check");
 
@@ -1122,12 +1116,8 @@ Next == \E p \in Proc : m' = [m EXCEPT ![p].a = 1, ![p] = [m[p] EXCEPT !.b = 2]]
 Inv == \A p \in Proc : m[p].a = 0
 ====
 "#;
-    let dir_r8_5 = tlx_testkit::TempDir::new("nested-except");
-    let path_r8_5 = dir_r8_5.write("NestedExceptSourceBase.tla", r8_5);
-    let mut p_r8_5 = Program::load(&path_r8_5, &[]).unwrap();
-    p_r8_5.resolve_all_root();
-    let Some(RootSymbol::Def(next_id)) = p_r8_5.lookup_root("Next") else { panic!("missing Next") };
-    let next_expr = Expr::new(ExprKind::Apply { op: OpRef::Def(next_id), args: vec![] }, p_r8_5.defs[next_id.idx()].span);
+    let p_r8_5 = load_single("NestedExceptSourceBase", r8_5);
+    let next_expr = root_call(&p_r8_5, "Next");
     let mut norm = tlx_sema::optimize::SymNormalizer::new(&p_r8_5);
     let expanded = norm.normalize(&next_expr).expect("normalize");
     // The second update must remain a replacement `![p] = [m[p] EXCEPT !.b = 2]`, not flattened `![p].b = 2`.
@@ -1175,20 +1165,14 @@ fn lazy_set_ops_dynamic_map_except_and_subseteq_assign_refusals() {
     let group = &[vec!["p1".into(), "p2".into(), "p3".into()]];
 
     let seq_projection = |name: &str, tla: &str| -> bool {
-        let dir = tlx_testkit::TempDir::new(name);
-        let path = dir.write(&format!("{name}.tla"), tla);
-        let mut prog = Program::load(&path, &[]).unwrap();
-        prog.resolve_all_root();
-        let roots = ["Init", "Next", "Inv"].map(|root| {
-            let Some(RootSymbol::Def(id)) = prog.lookup_root(root) else { panic!("missing {root}") };
-            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, prog.defs[id.idx()].span)
-        });
-        tlx_sema::optimize::sequence_length_projection(
+        let prog = load_single(name, tla);
+        let roots = ["Init", "Next", "Inv"].map(|root| root_call(&prog, root));
+        sequence_length_projection_with_spec(
             &prog,
             &parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap(),
             &roots[0],
             &roots[1],
-            &roots[2..],
+            CheckSpec::invariants_only(&roots[2..]),
         )
         .is_some()
     };
@@ -1207,52 +1191,30 @@ fn lazy_set_ops_dynamic_map_except_and_subseteq_assign_refusals() {
         assert!(certify(name, &src, cfg, group).is_none(), "{name} must refuse");
     }
 
-    // structural lazy sets: `UNION`, `SetFilter`, `kSubset`, and `Product` lazy membership checks.
-    for (name, expr) in [
-        ("UnionLazySubset", "p \\in UNION {SUBSET Proc}"),
-        ("FilterLazySubset", "p \\in {x \\in SUBSET {1} : TRUE}"),
-        ("KSubsetMember", "p \\in kSubset(1, {1, 2})"),
-        ("UnionLazyProductFcn", "[q \\in Proc |-> 1] \\in UNION {{1} \\X {1}}"),
-        ("DomainLazyFcnSubset", "p \\in DOMAIN [x \\in SUBSET {1} |-> 0]"),
-    ] {
-        let src = format!(
-            "---- MODULE {name} ----\nEXTENDS Naturals, FiniteSets, FiniteSetsExt\nCONSTANTS Proc\nVARIABLE owner\n\
-             Init == \\E p \\in Proc : owner = <<p>>\nNext == UNCHANGED owner\n\
-             Inv == \\E p \\in Proc : owner = <<p>> \\/ {expr}\n====\n"
-        );
-        assert!(certify(name, &src, cfg, group).is_none(), "{name} must refuse");
-    }
-
-    // `EXCEPT` index must inhabit the runtime domain representation (never untyped model values on
-    // interval/empty/string functions, nor incompatible shared record fields on lazy record-domain functions).
-    for (name, expr) in [
-        ("ExceptIntInterval", "[[i \\in 2..3 |-> i] EXCEPT ![p] = 0] = [i \\in 2..3 |-> i]"),
-        ("ExceptEmptyInterval", "[[i \\in 2..1 |-> i] EXCEPT ![p] = 0] = <<>>"),
-        ("ExceptStrDomain", "[[s \\in {\"a\"} |-> 0] EXCEPT ![p] = 0] = [s \\in {\"a\"} |-> 0]"),
+    // Structural lazy sets, `EXCEPT` domain mismatches, and oversized set-cardinality bans must refuse.
+    for (name, ext, expr) in [
+        ("UnionLazySubset", "Naturals, FiniteSets, FiniteSetsExt", "p \\in UNION {SUBSET Proc}"),
+        ("FilterLazySubset", "Naturals, FiniteSets, FiniteSetsExt", "p \\in {x \\in SUBSET {1} : TRUE}"),
+        ("KSubsetMember", "Naturals, FiniteSets, FiniteSetsExt", "p \\in kSubset(1, {1, 2})"),
+        ("UnionLazyProductFcn", "Naturals, FiniteSets, FiniteSetsExt", "[q \\in Proc |-> 1] \\in UNION {{1} \\X {1}}"),
+        ("DomainLazyFcnSubset", "Naturals, FiniteSets, FiniteSetsExt", "p \\in DOMAIN [x \\in SUBSET {1} |-> 0]"),
+        ("ExceptIntInterval", "Naturals", "[[i \\in 2..3 |-> i] EXCEPT ![p] = 0] = [i \\in 2..3 |-> i]"),
+        ("ExceptEmptyInterval", "Naturals", "[[i \\in 2..1 |-> i] EXCEPT ![p] = 0] = <<>>"),
+        ("ExceptStrDomain", "Naturals", "[[s \\in {\"a\"} |-> 0] EXCEPT ![p] = 0] = [s \\in {\"a\"} |-> 0]"),
         (
             "ExceptLazyRecordDom",
+            "Naturals",
             "[[r \\in [a : {1}, b : {2}] |-> 0] EXCEPT ![[a |-> \"x\", c |-> 7]] = 1] = [r \\in [a : {1}, b : {2}] |-> 0]",
         ),
+        ("FnSetDomCardOverflow", "Naturals, Sequences", "<<>> \\in [[1..32 -> BOOLEAN] -> Nat]"),
+        ("FnSetSingletonRangeOverflow", "Naturals, Sequences", "<<>> \\in [[1..32 -> BOOLEAN] -> {0}]"),
+        ("FnSetValueCardOverflow", "Naturals, Sequences", "[1..32 -> BOOLEAN] = {}"),
+        ("TimesCardOverflow", "Naturals, Sequences", "((1..50000) \\X (1..50000)) = {}"),
+        ("RecordSetCardOverflow", "Naturals, Sequences", "[a : 1..50000, b : 1..50000] = {}"),
+        ("FnConstructCardOverflow", "Naturals, Sequences", "([x \\in 1..50000, y \\in 1..50000 |-> 0])[1, 1] = 0"),
     ] {
         let src = format!(
-            "---- MODULE {name} ----\nEXTENDS Naturals\nCONSTANTS Proc\nVARIABLE owner\n\
-             Init == \\E p \\in Proc : owner = <<p>>\nNext == UNCHANGED owner\n\
-             Inv == \\E p \\in Proc : owner = <<p>> \\/ {expr}\n====\n"
-        );
-        assert!(certify(name, &src, cfg, group).is_none(), "{name} must refuse");
-    }
-
-    // structural set-cardinality ban: oversized `FnSet`, `Times`, `RecordSet`, and `FnConstruct` domains must refuse.
-    for (name, expr) in [
-        ("FnSetDomCardOverflow", "<<>> \\in [[1..32 -> BOOLEAN] -> Nat]"),
-        ("FnSetSingletonRangeOverflow", "<<>> \\in [[1..32 -> BOOLEAN] -> {0}]"),
-        ("FnSetValueCardOverflow", "[1..32 -> BOOLEAN] = {}"),
-        ("TimesCardOverflow", "((1..50000) \\X (1..50000)) = {}"),
-        ("RecordSetCardOverflow", "[a : 1..50000, b : 1..50000] = {}"),
-        ("FnConstructCardOverflow", "([x \\in 1..50000, y \\in 1..50000 |-> 0])[1, 1] = 0"),
-    ] {
-        let src = format!(
-            "---- MODULE {name} ----\nEXTENDS Naturals, Sequences\nCONSTANTS Proc\nVARIABLE owner\n\
+            "---- MODULE {name} ----\nEXTENDS {ext}\nCONSTANTS Proc\nVARIABLE owner\n\
              Init == \\E p \\in Proc : owner = <<p>>\nNext == UNCHANGED owner\n\
              Inv == \\E p \\in Proc : owner = <<p>> \\/ {expr}\n====\n"
         );
@@ -1821,48 +1783,17 @@ MCTaskParentDeep == <<0, 0, 2, 3>>
 ====
 "#;
 
-    let all_invs = &[
-        "TypeOK",
-        "Inv_LockerIsFifo",
-        "Inv_LockLeads",
-        "Inv_OneProspectiveLocker",
-        "Inv_AtMostOneLock",
-        "Inv_Isolation",
-        "RankOK",
-        "NoCycle",
-        "NoStuck",
-    ];
-
     // Topology 1: two lockers with loading, adoption, partial rounds, and product of 2 groups.
-    let cfg_two = r#"CONSTANTS
-  CmdEntries = {c1, c2}
-  KeyEntries = {k1, k2}
-  NumTasks = 2
-  TaskTxns <- MCTaskTxnsTwo
-  TaskKeys <- MCTaskKeysTwo
-  TaskParent <- MCTaskParentTwo
-  MinBatch = 1
-  BlockedLimit = 1
-  PAlwaysReady = "ON_NON_SUBSET"
-  PModelLoading = TRUE
-  PAllowAdoption = TRUE
-  PPartialRounds = TRUE
-  PUpgradeOnStart = TRUE
-  PSubmitBeforeRelease = TRUE
-  PAllowUnseqIncrWithTxn = FALSE
-  PAllowFifoAdoption = FALSE
-  PAllowDoubleLock = FALSE
-  PBagInterleaves = FALSE
-INIT Init
-NEXT Next
-"#;
+    let cfg_two = format!(
+        "CONSTANTS\n  CmdEntries = {{c1, c2}}\n  KeyEntries = {{k1, k2}}\n  NumTasks = 2\n  TaskTxns <- MCTaskTxnsTwo\n  TaskKeys <- MCTaskKeysTwo\n  TaskParent <- MCTaskParentTwo\n  BlockedLimit = 1\n  PModelLoading = TRUE\n  PAllowAdoption = TRUE\n{ACCORD_CFG_TAIL}"
+    );
     let proof_two = certify_roots(
         "AccordModelValue",
         spec,
-        cfg_two,
+        &cfg_two,
         "Init",
         "Next",
-        all_invs,
+        ACCORD_INVS,
         &[vec!["c1".into(), "c2".into()], vec!["k1".into(), "k2".into()]],
     )
     .expect("AccordExec-faithful ModelValue two-lockers spec must certify");
@@ -1881,29 +1812,10 @@ NEXT Next
 
     // Topology 2: deep consequence chain (`TaskParent = <<0, 0, 2, 3>>`) exercising multi-hop `UnitOf`,
     // `InheritedStamp`, `newKids`, and `IsChild` narrowing.
-    let cfg_deep = r#"CONSTANTS
-  CmdEntries = {c1}
-  KeyEntries = {k1, k2}
-  NumTasks = 4
-  TaskTxns <- MCTaskTxnsDeep
-  TaskKeys <- MCTaskKeysDeep
-  TaskParent <- MCTaskParentDeep
-  MinBatch = 1
-  BlockedLimit = 0
-  PAlwaysReady = "ON_NON_SUBSET"
-  PModelLoading = FALSE
-  PAllowAdoption = TRUE
-  PPartialRounds = TRUE
-  PUpgradeOnStart = TRUE
-  PSubmitBeforeRelease = TRUE
-  PAllowUnseqIncrWithTxn = FALSE
-  PAllowFifoAdoption = FALSE
-  PAllowDoubleLock = FALSE
-  PBagInterleaves = FALSE
-INIT Init
-NEXT Next
-"#;
-    let proof_deep = certify_roots("AccordModelValue", spec, cfg_deep, "Init", "Next", all_invs, &[vec!["k1".into(), "k2".into()]])
+    let cfg_deep = format!(
+        "CONSTANTS\n  CmdEntries = {{c1}}\n  KeyEntries = {{k1, k2}}\n  NumTasks = 4\n  TaskTxns <- MCTaskTxnsDeep\n  TaskKeys <- MCTaskKeysDeep\n  TaskParent <- MCTaskParentDeep\n  BlockedLimit = 0\n  PModelLoading = FALSE\n  PAllowAdoption = TRUE\n{ACCORD_CFG_TAIL}"
+    );
+    let proof_deep = certify_roots("AccordModelValue", spec, &cfg_deep, "Init", "Next", ACCORD_INVS, &[vec!["k1".into(), "k2".into()]])
         .expect("AccordExec-faithful ModelValue deep-chain spec must certify");
     assert!(proof_deep.contains("Expr.chooseKeyFree"));
     assert!(proof_deep.contains("Expr.fixSet"));
@@ -2182,18 +2094,11 @@ Inv == \A x \in big : (<<1, 2, 3, 4, 5, 6, 7, 8>>)[x] > 0
 }
 
 fn certify_typed_roots(name: &str, spec: &str, cfg: &str, init: &str, next: &str, invs: &[&str], groups: &[SymGroup]) -> Option<String> {
-    let dir = tlx_testkit::TempDir::new("equiv-typed-roots");
-    let path = dir.write(&format!("{name}.tla"), spec);
-    let mut p = Program::load(&path, &[]).unwrap();
-    p.resolve_all_root();
-    let mut resolve = |root: &str| {
-        let Some(RootSymbol::Def(id)) = p.lookup_root(root) else { panic!("missing {root}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    };
-    let init_e = resolve(init);
-    let next_e = resolve(next);
-    let inv_es: Vec<Expr> = invs.iter().map(|r| resolve(r)).collect();
-    equiv_symmetry_certificate_with_typed_groups(
+    let p = load_single(name, spec);
+    let init_e = root_call(&p, init);
+    let next_e = root_call(&p, next);
+    let inv_es: Vec<Expr> = invs.iter().map(|r| root_call(&p, r)).collect();
+    symmetry_certificate_with_typed_groups_and_layout(
         &p,
         &parse_cfg(cfg).unwrap(),
         &init_e,
@@ -2201,6 +2106,8 @@ fn certify_typed_roots(name: &str, spec: &str, cfg: &str, init: &str, next: &str
         CheckSpec::invariants_only(&inv_es),
         groups,
     )
+    .filter(|c| c.kind == ProofCertKind::EquivSymmetry)
+    .map(|c| c.certificate)
 }
 
 #[test]
@@ -2271,17 +2178,10 @@ Inv == \A n \in Nodes : DOMAIN owner[n] = Keys /\ (\A k \in Keys : k \in STRING)
 
     // 4. Full-retention tuple VIEW composes with Str group; omitting-var VIEW declines.
     {
-        let dir = tlx_testkit::TempDir::new("str-view");
-        let path = dir.write("StrTwoTypeOK.tla", str2_spec);
-        let mut p = Program::load(&path, &[]).unwrap();
-        p.resolve_all_root();
-        let mut resolve = |root: &str| {
-            let Some(RootSymbol::Def(id)) = p.lookup_root(root) else { panic!("missing {root}") };
-            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-        };
-        let init_e = resolve("Init");
-        let next_e = resolve("Next");
-        let inv_es = [resolve("TypeOK")];
+        let p = load_single("StrTwoTypeOK", str2_spec);
+        let init_e = root_call(&p, "Init");
+        let next_e = root_call(&p, "Next");
+        let inv_es = [root_call(&p, "TypeOK")];
         let cfg_parsed = parse_cfg(str2_cfg).unwrap();
         let all_vars: Vec<VarId> = (0..p.vars.len()).map(|i| VarId(i as u32)).collect();
         assert!(symmetry_view_certificate_with_typed_groups(
@@ -2567,40 +2467,10 @@ MCTaskKeys == <<{"k1", "k2"}, {"k1", "k2"}>>
 MCTaskParent == <<0, 0>>
 ====
 "#;
-    let accord_cfg = r#"CONSTANTS
-  CmdEntries = {"c1"}
-  KeyEntries = {"k1", "k2"}
-  NumTasks = 2
-  TaskTxns <- MCTaskTxns
-  TaskKeys <- MCTaskKeys
-  TaskParent <- MCTaskParent
-  MinBatch = 1
-  BlockedLimit = 0
-  PAlwaysReady = "ON_NON_SUBSET"
-  PModelLoading = FALSE
-  PAllowAdoption = FALSE
-  PPartialRounds = TRUE
-  PUpgradeOnStart = TRUE
-  PSubmitBeforeRelease = TRUE
-  PAllowUnseqIncrWithTxn = FALSE
-  PAllowFifoAdoption = FALSE
-  PAllowDoubleLock = FALSE
-  PBagInterleaves = FALSE
-INIT Init
-NEXT Next
-"#;
-    let all_invs = &[
-        "TypeOK",
-        "Inv_LockerIsFifo",
-        "Inv_LockLeads",
-        "Inv_OneProspectiveLocker",
-        "Inv_AtMostOneLock",
-        "Inv_Isolation",
-        "RankOK",
-        "NoCycle",
-        "NoStuck",
-    ];
-    let proof_accord = certify_typed_roots("AccordStrTwoLockers", accord_str_spec, accord_cfg, "Init", "Next", all_invs, &str2_groups)
+    let accord_cfg = format!(
+        "CONSTANTS\n  CmdEntries = {{\"c1\"}}\n  KeyEntries = {{\"k1\", \"k2\"}}\n  NumTasks = 2\n  TaskTxns <- MCTaskTxns\n  TaskKeys <- MCTaskKeys\n  TaskParent <- MCTaskParent\n  BlockedLimit = 0\n  PModelLoading = FALSE\n  PAllowAdoption = FALSE\n{ACCORD_CFG_TAIL}"
+    );
+    let proof_accord = certify_typed_roots("AccordStrTwoLockers", accord_str_spec, &accord_cfg, "Init", "Next", ACCORD_INVS, &str2_groups)
         .expect("Accord_baseline__two_lockers with Str KeyEntries must certify");
     for needle in [
         "namespace TlxOptimization.GeneratedEquivSymmetry",
@@ -2755,9 +2625,8 @@ Inv == x \in S
     );
 
     // 9. Public typed entry points certify Str groups across EquivSym and composed projection emitters.
-    let dir = tlx_testkit::TempDir::new("public-str-cert");
-    let path = dir.write(
-        "StrCertPub.tla",
+    let p = load_single(
+        "StrCertPub",
         r#"---- MODULE StrCertPub ----
 CONSTANTS KeyEntries
 VARIABLES x, dead
@@ -2767,21 +2636,16 @@ Inv == x \in KeyEntries
 ====
 "#,
     );
-    let mut p = Program::load(&path, &[]).unwrap();
-    p.resolve_all_root();
-    let mut resolve = |root: &str| {
-        let Some(RootSymbol::Def(id)) = p.lookup_root(root) else { panic!("missing {root}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    };
-    let init_e = resolve("Init");
-    let next_e = resolve("Next");
-    let inv_es = [resolve("Inv")];
+    let init_e = root_call(&p, "Init");
+    let next_e = root_call(&p, "Next");
+    let inv_es = [root_call(&p, "Inv")];
     let view_e = Expr::new(ExprKind::Tuple(vec![Expr::new(ExprKind::Var(VarId(0)), p.vars[0].span)]), init_e.span);
     let cfg_parsed = parse_cfg(base_cfg).unwrap();
     let spec = CheckSpec::invariants_only(&inv_es);
     // No CHOOSE in this model, so choose_sym still declines.
     assert!(choose_symmetry_certificate_with_typed_groups(&p, &cfg_parsed, &init_e, &next_e, spec, &str_group).is_none());
-    let dispatched = symmetry_certificate_with_typed_groups(&p, &cfg_parsed, &init_e, &next_e, spec, &str_group)
+    let dispatched = symmetry_certificate_with_typed_groups_and_layout(&p, &cfg_parsed, &init_e, &next_e, spec, &str_group)
+        .map(|c| c.certificate)
         .expect("symmetry_certificate_with_typed_groups should certify Str groups via EquivSym");
     assert!(dispatched.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
     let dispatched_proj = symmetry_projection_certificate_with_typed_groups(&p, &cfg_parsed, &init_e, &next_e, spec, &str_group, &view_e)

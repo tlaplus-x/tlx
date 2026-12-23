@@ -37,14 +37,13 @@ use crate::{
 pub(in crate::optimize::phase) use folds::{classify_ac_op, is_chooses_first_lambda, AcOpKind};
 pub use folds::{classify_ac_op_body, match_rec_fold_let};
 pub(in crate::optimize::phase) use helpers::{
-    block_non_target, block_unchanged_tuple, desugar_except_at, exact_tuple_arity, lookup_resolved_root,
+    block_non_target, block_unchanged_tuple, desugar_except_at, exact_tuple_arity, lookup_resolved_root, opaque_recursive_def_vars,
 };
-pub use helpers::{infer_var_domains, proves_var_membership};
 use rec::ActiveRec;
 pub(in crate::optimize::phase) use rec::RecOpKind;
 
 use super::{CfgOverrideResolver, ConstSubstTarget};
-use helpers::{expr_contains_at, is_infallible_path, paths_disjoint};
+use helpers::{expr_contains_at, is_infallible_path, paths_disjoint, strict_call_preserves_args};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum NormMode {
@@ -52,6 +51,8 @@ enum NormMode {
     Equiv,
     Choose,
     Erasure,
+    Phase,
+    Threshold,
 }
 
 #[derive(Clone)]
@@ -88,7 +89,7 @@ pub struct SymNormalizer<'a> {
     /// Cached recursion check for `NormMode::Erasure`.
     recursive_cache: HashMap<DefId, bool>,
     /// Transitive state-variable reads of opaque recursive definitions kept unexpanded
-    /// in `NormMode::Erasure` (shared with `normalize::opaque_recursive_def_vars`).
+    /// in `NormMode::Erasure` / `NormMode::Threshold`.
     opaque_vars_cache: HashMap<DefId, Option<BTreeSet<VarId>>>,
 }
 
@@ -123,8 +124,31 @@ impl<'a> SymNormalizer<'a> {
         Self::with_mode(program, Some(cfg), NormMode::Erasure)
     }
 
+    /// Create a normalizer for general state projections (`phase`, `age`,
+    /// `history`, `sequence`, `ordered`, `confluence`): pure call-by-name
+    /// expansion without target-blocking wrappers or higher-order lambdas.
+    pub(in crate::optimize::phase) fn for_phase_with_config(program: &'a Program, cfg: &'a Config) -> Self {
+        Self::with_mode(program, Some(cfg), NormMode::Phase)
+    }
+
+    /// Create a normalizer for threshold-counter saturation: like
+    /// [`Self::for_phase_with_config`], additionally expanding `InstVar` outside
+    /// `ENABLED`, keeping lexically closed pure `RECURSIVE` helpers opaque, and
+    /// rebasing sequential `@` updates in `EXCEPT`.
+    pub(in crate::optimize::phase) fn for_threshold_with_config(program: &'a Program, cfg: &'a Config) -> Self {
+        Self::with_mode(program, Some(cfg), NormMode::Threshold)
+    }
+
     pub(in crate::optimize::phase) fn opaque_vars_cache(&self) -> &HashMap<DefId, Option<BTreeSet<VarId>>> {
         &self.opaque_vars_cache
+    }
+
+    pub(in crate::optimize::phase) fn opaque_vars_cache_mut(&mut self) -> &mut HashMap<DefId, Option<BTreeSet<VarId>>> {
+        &mut self.opaque_vars_cache
+    }
+
+    fn blocks_targets(&self) -> bool {
+        !matches!(self.mode, NormMode::Phase | NormMode::Threshold)
     }
 
     fn is_recursive_def(&mut self, id: DefId) -> bool {
@@ -142,7 +166,7 @@ impl<'a> SymNormalizer<'a> {
         let remaining = match mode {
             NormMode::Erasure => 400_000,
             NormMode::Equiv => 150_000,
-            NormMode::Standard | NormMode::Choose => 100_000,
+            NormMode::Standard | NormMode::Choose | NormMode::Phase | NormMode::Threshold => 100_000,
         };
         Self {
             program,
@@ -256,7 +280,7 @@ impl<'a> SymNormalizer<'a> {
 
     /// Re-derive an applied `.cfg` override from the configuration alone, for
     /// the certificate's binding obligation.
-    fn expand_declared_override(&self, module: Option<&str>, name: &str, args: &[Expr]) -> Option<String> {
+    pub(in crate::optimize::phase) fn expand_declared_override(&self, module: Option<&str>, name: &str, args: &[Expr]) -> Option<String> {
         let cfg = self.overrides.cfg()?;
         CfgOverrideResolver::expand_declared_override(self.program, cfg, module, name, args, |target, args| {
             let mut fresh = Self::with_mode(self.program, Some(cfg), self.mode);
@@ -284,9 +308,102 @@ impl<'a> SymNormalizer<'a> {
                 let mut fresh = Self::with_mode(self.program, Some(cfg), self.mode);
                 fresh.int_def_lits = self.int_def_lits.clone();
                 fresh.overrides.extend_const_stack(seen);
-                fresh.apply_def(id, &[], &HashMap::new(), &HashMap::new(), None, None, d.span, 1).map(block_non_target)
+                let res = fresh.apply_def(id, &[], &HashMap::new(), &HashMap::new(), None, None, d.span, 1);
+                if fresh.blocks_targets() {
+                    res.map(block_non_target)
+                } else {
+                    res
+                }
             },
         )
+    }
+
+    fn with_guard<R>(&mut self, undo: impl FnOnce(&mut Self), f: impl FnOnce(&mut Self) -> R) -> R {
+        struct Guard<'n, 'a, F: FnOnce(&mut SymNormalizer<'a>)> {
+            norm: &'n mut SymNormalizer<'a>,
+            undo: Option<F>,
+        }
+        impl<'a, F: FnOnce(&mut SymNormalizer<'a>)> Drop for Guard<'_, 'a, F> {
+            fn drop(&mut self) {
+                if let Some(undo) = self.undo.take() {
+                    undo(self.norm);
+                }
+            }
+        }
+        let guard = Guard { norm: self, undo: Some(undo) };
+        f(guard.norm)
+    }
+
+    pub(super) fn with_stack_frame<R>(&mut self, id: DefId, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.stack.push(id);
+        self.with_guard(
+            |n| {
+                n.stack.pop();
+            },
+            f,
+        )
+    }
+
+    fn with_isolated_active_rec<R>(&mut self, rec: ActiveRec, f: impl FnOnce(&mut Self) -> R) -> (R, bool) {
+        let saved_stack = std::mem::take(&mut self.stack);
+        self.active_rec.push(rec);
+        let mut saw = false;
+        let res = self.with_guard(
+            |n| {
+                if let Some(a) = n.active_rec.pop() {
+                    saw = a.saw_rec_call;
+                }
+                n.stack = saved_stack;
+            },
+            f,
+        );
+        (res, saw)
+    }
+
+    fn with_at_frame<R>(&mut self, old: Expr, f: impl FnOnce(&mut Self, usize) -> R) -> (R, bool) {
+        let idx = self.at_stack.len();
+        self.at_stack.push((old, false));
+        let mut used = false;
+        let res = self.with_guard(
+            |n| {
+                if let Some((_, u)) = n.at_stack.pop() {
+                    used = u;
+                }
+            },
+            |n| f(n, idx),
+        );
+        (res, used)
+    }
+
+    fn with_let_at<R>(&mut self, defs: &[DefId], lex_at: Option<usize>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev: Vec<_> = defs.iter().map(|&d| (d, self.let_at.insert(d, lex_at))).collect();
+        self.with_guard(
+            |n| {
+                for (d, old) in prev.into_iter().rev() {
+                    match old {
+                        Some(v) => {
+                            n.let_at.insert(d, v);
+                        }
+                        None => {
+                            n.let_at.remove(&d);
+                        }
+                    }
+                }
+            },
+            f,
+        )
+    }
+
+    fn with_in_enabled<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = std::mem::replace(&mut self.in_enabled, true);
+        self.with_guard(|n| n.in_enabled = prev, f)
+    }
+
+    fn with_const_frame(&mut self, c: ConstId, f: impl FnOnce(&mut Self) -> Option<Expr>) -> Option<Expr> {
+        if !self.overrides.push_const(c) {
+            return None;
+        }
+        self.with_guard(|n| n.overrides.pop_const(), f)
     }
 
     pub(super) fn alloc_local(&mut self) -> LocalId {
@@ -444,34 +561,35 @@ impl<'a> SymNormalizer<'a> {
             }
             ExprKind::Const(c) => {
                 if self.overrides.has_const_subst(*c) {
-                    if !self.overrides.push_const(*c) {
-                        return None;
-                    }
-                    let res = match self.overrides.const_subst_target(*c) {
+                    let res = self.with_const_frame(*c, |this| match this.overrides.const_subst_target(*c) {
                         Some(ConstSubstTarget::PureBuiltin(op, span)) => {
                             // A substituted builtin may itself be replaced by a
                             // definition override (`C <- Nat`, `Nat <- ...`).
-                            self.expand_apply(OpRef::Builtin(op), &[], env, op_env, cur_except, lex_at, span, depth + 1)
+                            this.expand_apply(OpRef::Builtin(op), &[], env, op_env, cur_except, lex_at, span, depth + 1)
                         }
                         Some(ConstSubstTarget::Def(def_id)) => {
-                            self.apply_def(def_id, &[], env, op_env, cur_except, lex_at, e.span, depth + 1).map(block_non_target)
+                            let r = this.apply_def(def_id, &[], env, op_env, cur_except, lex_at, e.span, depth + 1);
+                            if this.blocks_targets() {
+                                r.map(block_non_target)
+                            } else {
+                                r
+                            }
                         }
                         Some(ConstSubstTarget::Const(other)) => {
-                            self.expand(&Expr::new(ExprKind::Const(other), e.span), env, op_env, cur_except, lex_at, depth + 1)
+                            this.expand(&Expr::new(ExprKind::Const(other), e.span), env, op_env, cur_except, lex_at, depth + 1)
                         }
                         None => None,
-                    };
-                    self.overrides.pop_const();
-                    let res = res?;
+                    })?;
                     return self.overrides.record_const_subst(*c, &res).then_some(res);
                 }
                 ExprKind::Const(*c)
             }
             ExprKind::InstVar { subst, .. } => {
-                if !matches!(self.mode, NormMode::Standard | NormMode::Erasure) || self.in_enabled {
+                if !matches!(self.mode, NormMode::Standard | NormMode::Erasure | NormMode::Threshold) || self.in_enabled {
                     return None;
                 }
-                return self.expand(subst, env, op_env, cur_except, lex_at, depth + 1).map(block_non_target);
+                let res = self.expand(subst, env, op_env, cur_except, lex_at, depth + 1);
+                return if self.blocks_targets() { res.map(block_non_target) } else { res };
             }
             ExprKind::At => {
                 if self.mode == NormMode::Equiv {
@@ -487,19 +605,8 @@ impl<'a> SymNormalizer<'a> {
                 }
             }
             ExprKind::Let { defs, body } => {
-                let prev: Vec<_> = defs.iter().map(|&d| (d, self.let_at.insert(d, lex_at))).collect();
-                let res = self.expand(body, env, op_env, cur_except, lex_at, depth + 1);
-                for (d, old) in prev {
-                    match old {
-                        Some(v) => {
-                            self.let_at.insert(d, v);
-                        }
-                        None => {
-                            self.let_at.remove(&d);
-                        }
-                    }
-                }
-                return res.map(block_unchanged_tuple);
+                let res = self.with_let_at(defs, lex_at, |this| this.expand(body, env, op_env, cur_except, lex_at, depth + 1));
+                return if self.blocks_targets() { res.map(block_unchanged_tuple) } else { res };
             }
             ExprKind::Apply { op, args } => {
                 return self.expand_apply(*op, args, env, op_env, cur_except, lex_at, e.span, depth + 1);
@@ -711,20 +818,16 @@ impl<'a> SymNormalizer<'a> {
                 keys.push(key);
             }
             let old = build_old(&cur_base, &keys);
-            let at_idx = self.at_stack.len();
-            self.at_stack.push((old.clone(), false));
-            let rhs_res = self.expand(rhs, env, op_env, cur_except, Some(at_idx), depth + 1);
-            let (_, at_used) = self.at_stack.pop().unwrap();
+            let (rhs_res, at_used) =
+                self.with_at_frame(old.clone(), |this, at_idx| this.expand(rhs, env, op_env, cur_except, Some(at_idx), depth + 1));
             let rhs = if at_used && expanded.iter().any(|(prior, _)| !paths_disjoint(prior, &keys)) {
-                if self.mode != NormMode::Erasure {
+                if !matches!(self.mode, NormMode::Erasure | NormMode::Threshold) {
                     return None;
                 }
                 cur_base = Expr::new(ExprKind::Except { base: cur_base, updates: std::mem::take(&mut expanded) }, span);
                 let seq_old = build_old(&cur_base, &keys);
-                let seq_idx = self.at_stack.len();
-                self.at_stack.push((seq_old, false));
-                let seq_rhs = self.expand(rhs, env, op_env, cur_except, Some(seq_idx), depth + 1);
-                self.at_stack.pop().unwrap();
+                let (seq_rhs, _) =
+                    self.with_at_frame(seq_old, |this, seq_idx| this.expand(rhs, env, op_env, cur_except, Some(seq_idx), depth + 1));
                 seq_rhs?
             } else {
                 rhs_res?
@@ -778,18 +881,26 @@ impl<'a> SymNormalizer<'a> {
                 let (name, def_id) = self.overrides.resolve_param_const_override(c)?;
                 let expanded_args =
                     args.iter().map(|a| self.expand(a, env, op_env, cur_except, lex_at, depth + 1)).collect::<Option<Vec<_>>>()?;
-                let result = self.apply_def(def_id, args, env, op_env, cur_except, lex_at, span, depth).map(block_non_target)?;
+                let raw = self.apply_def(def_id, args, env, op_env, cur_except, lex_at, span, depth);
+                let result = if self.blocks_targets() { raw.map(block_non_target) } else { raw }?;
                 let target_name = self.program.defs[def_id.idx()].name.to_string();
                 self.overrides.record_override(None, name, target_name, &expanded_args, &result)?;
                 Some(result)
             }
-            OpRef::Param(p) => match op_env.get(&p)?.clone() {
-                OpBinding::Ref(inner) => self.expand_apply(inner, args, env, op_env, cur_except, lex_at, span, depth).map(block_non_target),
-                OpBinding::Lambda { params, body, env: mut cap_env, op_env: mut cap_op_env, lex_at: lam_at } => {
-                    self.bind_call_args(&params, args, env, op_env, &mut cap_env, &mut cap_op_env, cur_except, lex_at, depth)?;
-                    self.expand(&body, &cap_env, &cap_op_env, cur_except, lam_at, depth + 1).map(block_non_target)
+            OpRef::Param(p) => {
+                if matches!(self.mode, NormMode::Phase | NormMode::Threshold) {
+                    return None;
                 }
-            },
+                match op_env.get(&p)?.clone() {
+                    OpBinding::Ref(inner) => {
+                        self.expand_apply(inner, args, env, op_env, cur_except, lex_at, span, depth).map(block_non_target)
+                    }
+                    OpBinding::Lambda { params, body, env: mut cap_env, op_env: mut cap_op_env, lex_at: lam_at } => {
+                        self.bind_call_args(&params, args, env, op_env, &mut cap_env, &mut cap_op_env, cur_except, lex_at, depth)?;
+                        self.expand(&body, &cap_env, &cap_op_env, cur_except, lam_at, depth + 1).map(block_non_target)
+                    }
+                }
+            }
         }
     }
 
@@ -868,11 +979,9 @@ impl<'a> SymNormalizer<'a> {
         span: Span,
         depth: usize,
     ) -> Option<Expr> {
-        let prev = self.in_enabled;
-        self.in_enabled = true;
-        let expanded: Option<Vec<_>> = args.iter().map(|a| self.expand(a, env, op_env, cur_except, lex_at, depth + 1)).collect();
-        self.in_enabled = prev;
-        let expanded = expanded?;
+        let expanded = self.with_in_enabled(|this| {
+            args.iter().map(|a| this.expand(a, env, op_env, cur_except, lex_at, depth + 1)).collect::<Option<Vec<_>>>()
+        })?;
         Some(Expr::new(ExprKind::Builtin { op: B::Enabled, args: expanded }, span))
     }
 
@@ -985,7 +1094,7 @@ impl<'a> SymNormalizer<'a> {
             && !args.is_empty()
             && !self.stack.contains(&id)
             && d.params.len() == args.len()
-            && (!self.program.is_strict_call_def(id) || super::normalize::strict_call_preserves_args(self.program, d))
+            && (!self.program.is_strict_call_def(id) || strict_call_preserves_args(self.program, d))
         {
             let sum_only = self.mode == NormMode::Choose;
             if let DefKind::Op(body) = &d.kind {
@@ -1019,12 +1128,12 @@ impl<'a> SymNormalizer<'a> {
                 }
             }
         }
-        if self.mode == NormMode::Erasure && self.is_recursive_def(id) {
+        if matches!(self.mode, NormMode::Erasure | NormMode::Threshold) && self.is_recursive_def(id) {
             if d.params.len() != args.len() || d.params.iter().any(|p| self.program.locals[p.idx()].arity != 0) {
                 return None;
             }
             let cfg = self.overrides.cfg()?;
-            super::normalize::opaque_recursive_def_vars(self.program, cfg, id, &mut self.opaque_vars_cache)?;
+            opaque_recursive_def_vars(self.program, cfg, id, &mut self.opaque_vars_cache)?;
             let expanded_args =
                 args.iter().map(|a| self.expand(a, env, op_env, cur_except, lex_at, depth + 1)).collect::<Option<Vec<_>>>()?;
             return Some(Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: expanded_args }, span));
@@ -1032,7 +1141,7 @@ impl<'a> SymNormalizer<'a> {
         if self.stack.contains(&id) || d.params.len() != args.len() {
             return None;
         }
-        if self.program.is_strict_call_def(id) && !super::normalize::strict_call_preserves_args(self.program, d) {
+        if self.program.is_strict_call_def(id) && !strict_call_preserves_args(self.program, d) {
             return None;
         }
         let mut scope = env.clone();
@@ -1041,13 +1150,62 @@ impl<'a> SymNormalizer<'a> {
         let is_plain_nullary = args.is_empty() && matches!(d.kind, DefKind::Op(_));
         let body = super::def_body(d)?;
         let def_at = self.let_at.get(&id).copied().unwrap_or(None);
-        self.stack.push(id);
-        let result = self.expand(&body, &scope, &op_scope, cur_except, def_at, depth + 1);
-        self.stack.pop();
-        if is_plain_nullary {
+        let result = self.with_stack_frame(id, |this| this.expand(&body, &scope, &op_scope, cur_except, def_at, depth + 1));
+        if is_plain_nullary || !self.blocks_targets() {
             result
         } else {
             result.map(block_non_target)
         }
+    }
+}
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    #[test]
+    fn raii_scope_guards_restore_state_on_early_return_and_unwind() {
+        let dir = tlx_testkit::TempDir::new("sym-norm-raii");
+        let path = dir.write("M.tla", "---- MODULE M ----\nVARIABLE x\nInit == x = 0\n====\n");
+        let prog = Program::load(&path, &[]).unwrap();
+        let mut norm = SymNormalizer::new(&prog);
+        let span = Span::default();
+        let sentinel = Expr::new(ExprKind::Num(1), span);
+
+        assert!(norm
+            .with_stack_frame(DefId(0), |n| {
+                assert_eq!(n.stack, vec![DefId(0)]);
+                None::<()>
+            })
+            .is_none());
+        assert!(norm.stack.is_empty());
+
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            norm.with_stack_frame(DefId(1), |n| {
+                n.with_at_frame(sentinel.clone(), |n, idx| {
+                    n.with_let_at(&[DefId(2)], Some(idx), |n| {
+                        n.with_in_enabled(|n| {
+                            n.with_const_frame(ConstId(0), |n| {
+                                n.with_isolated_active_rec(
+                                    ActiveRec { def_id: DefId(3), varying: 0, invariant_args: vec![], saw_rec_call: false },
+                                    |_| -> Option<Expr> {
+                                        panic!("simulated unwind");
+                                    },
+                                );
+                                None
+                            })
+                        })
+                    })
+                })
+            });
+        }));
+        assert!(norm.stack.is_empty());
+        assert!(norm.at_stack.is_empty());
+        assert!(norm.let_at.is_empty());
+        assert!(!norm.in_enabled);
+        assert!(norm.active_rec.is_empty());
+        // Pushing the same ConstId again succeeds only if `with_const_frame` popped it on unwind.
+        assert!(norm.with_const_frame(ConstId(0), |_| Some(sentinel.clone())).is_some());
     }
 }

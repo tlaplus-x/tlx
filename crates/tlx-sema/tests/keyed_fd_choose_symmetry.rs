@@ -3,53 +3,17 @@
 
 use std::path::Path;
 
-use tlx_front::cfg::parse_cfg;
-use tlx_sema::hir::{Expr, ExprKind, OpRef, RootSymbol};
-use tlx_sema::optimize::{choose_symmetry_certificate_with_spec, CheckSpec};
-use tlx_sema::Program;
-
-const RULES_LEAN: &str = include_str!("../src/optimize/Rules.lean");
-
-const KEYED_CHOOSE_THEOREMS: &[&str] = &[
-    "inductive_invariant",
-    "orbit_key_equivalent",
-    "certificate",
-    "optimization_correct",
-    "specification_correct",
-    "counterexample_lifts",
-    "deadlock_preserved",
-];
+use super::{choose_symmetry_certificate_with_spec, with_cfg_spec, SAFETY_THEOREMS};
 
 fn load_and_certify(name: &str, tla: &str, cfg_src: &str, groups: &[Vec<String>]) -> Option<String> {
-    let dir = tlx_testkit::TempDir::with_spec(name, tla, cfg_src);
-    let tla_path = dir.join(format!("{name}.tla"));
-    let mut prog = Program::load(&tla_path, &[]).expect("load program");
-    prog.resolve_all_root();
-    let cfg = parse_cfg(cfg_src).expect("parse cfg");
-    let mut root_expr = |root: &str| {
-        let Some(RootSymbol::Def(id)) = prog.lookup_root(root) else { panic!("missing {root}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, prog.defs[id.idx()].span)
-    };
-    let init = root_expr(cfg.init.as_deref().expect("INIT"));
-    let next = root_expr(cfg.next.as_deref().expect("NEXT"));
-    let invariants: Vec<_> = cfg.invariants.iter().map(|n| root_expr(n)).collect();
-    let constraints: Vec<_> = cfg.constraints.iter().map(|n| root_expr(n)).collect();
-    let action_constraints: Vec<_> = cfg.action_constraints.iter().map(|n| root_expr(n)).collect();
-    let spec = CheckSpec {
-        invariants: &invariants,
-        init_props: &[],
-        constraints: &constraints,
-        action_constraints: &action_constraints,
-        action_props: &[],
-    };
-    choose_symmetry_certificate_with_spec(&prog, &cfg, &init, &next, spec, groups)
+    with_cfg_spec(name, tla, cfg_src, |p, cfg, init, next, spec| choose_symmetry_certificate_with_spec(p, cfg, init, next, spec, groups))
 }
 
 fn verify_lean(label: &str, cert: &str, extra_theorems: &[&str]) {
-    let standalone = format!("{RULES_LEAN}\n{cert}");
-    let mut theorems: Vec<&str> = KEYED_CHOOSE_THEOREMS.to_vec();
+    let mut theorems = vec!["inductive_invariant"];
+    theorems.extend_from_slice(SAFETY_THEOREMS);
     theorems.extend_from_slice(extra_theorems);
-    tlx_testkit::lean::verify_standalone_if_available(label, &standalone, &theorems);
+    super::verify_lean(label, cert, &theorems);
 }
 
 fn fixture_sources() -> (String, String, Vec<Vec<String>>) {

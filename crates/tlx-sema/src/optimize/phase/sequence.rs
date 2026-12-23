@@ -10,21 +10,10 @@ use crate::{builtins::Builtin as B, hir::*, visit, Program};
 use super::{
     binding, branches,
     domain::{Domain, Domains},
-    normalize::Normalizer,
-    ordinary_unchanged, unchanged, variable, Branch, FieldProjection,
+    ordinary_unchanged,
+    sym_norm::SymNormalizer,
+    unchanged, variable, Branch, FieldProjection,
 };
-
-/// Prove a length-only key for top-level sequences. All observations must be
-/// supplied, with the same execution boundary as `phase_projection`.
-pub fn sequence_length_projection(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    observations: &[Expr],
-) -> Option<FieldProjection> {
-    sequence_length_projection_with_spec(program, cfg, init, next, super::CheckSpec::invariants_only(observations))
-}
 
 /// Prove a length-only key for top-level sequences covering invariants,
 /// state constraints, and init properties.
@@ -39,10 +28,10 @@ pub fn sequence_length_projection_with_spec(
     if !super::cfg_constants_supported(program, cfg) {
         return None;
     }
-    let mut expand = Normalizer::with_config(program, cfg);
-    let initial = branches(&expand.root(init)?)?;
-    let steps = branches(&expand.root(next)?)?;
-    let norm = spec.try_map(|e| expand.root(e))?;
+    let mut expand = SymNormalizer::for_phase_with_config(program, cfg);
+    let initial = branches(&expand.normalize(init)?)?;
+    let steps = branches(&expand.normalize(next)?)?;
+    let norm = spec.try_map(|e| expand.normalize(e))?;
     let norm_spec = norm.as_spec();
     let domains = Domains::infer(program, cfg, &initial, &steps)?;
     let mut projected = Vec::new();

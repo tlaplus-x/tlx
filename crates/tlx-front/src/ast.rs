@@ -504,25 +504,23 @@ pub(crate) mod opnames {
     pub(crate) const ATAT: &str = "@@";
 }
 
-/// Visit `e` and all of its subexpressions (pre-order), including those of
-/// LET definitions, instance-path arguments, EXCEPT paths and subexpression
+/// Visit each direct child expression of `e` in source order, including those
+/// of LET definitions, instance-path arguments, EXCEPT paths and subexpression
 /// selector arguments.
-pub fn walk(e: &Expr, f: &mut impl FnMut(&Expr)) {
-    f(e);
-    let mut go = |x: &Expr| walk(x, f);
+pub fn each_child<'a>(e: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
     match &*e.kind {
         ExprKind::Num(_) | ExprKind::BigNum(_) | ExprKind::Decimal(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::At => {}
         ExprKind::OpAppl { prefix, args, .. } => {
-            prefix.iter().flat_map(|p| &p.args).for_each(&mut go);
-            args.iter().for_each(&mut go);
+            prefix.iter().flat_map(|p| &p.args).for_each(&mut *f);
+            args.iter().for_each(f);
         }
         ExprKind::Subexpr { base, path } => {
-            go(base);
+            f(base);
             // Selector argument expressions (`!lab(e, ...)`, `!(e, ...)`) are
             // subexpressions of the reference too, in source order.
             for sel in path {
                 match sel {
-                    Selector::Args(es) | Selector::Label(_, es) => es.iter().for_each(&mut go),
+                    Selector::Args(es) | Selector::Label(_, es) => es.iter().for_each(&mut *f),
                     Selector::Index(_) | Selector::Left | Selector::Right | Selector::At | Selector::Colon => {}
                 }
             }
@@ -530,80 +528,88 @@ pub fn walk(e: &Expr, f: &mut impl FnMut(&Expr)) {
         ExprKind::Label { body, .. }
         | ExprKind::Lambda { body, .. }
         | ExprKind::QuantUnbounded { body, .. }
-        | ExprKind::TemporalQuant { body, .. } => go(body),
-        ExprKind::And(es) | ExprKind::Or(es) | ExprKind::SetEnum(es) | ExprKind::Tuple(es) => es.iter().for_each(&mut go),
+        | ExprKind::TemporalQuant { body, .. } => f(body),
+        ExprKind::And(es) | ExprKind::Or(es) | ExprKind::SetEnum(es) | ExprKind::Tuple(es) => es.iter().for_each(f),
         ExprKind::Quant { bounds, body, .. } | ExprKind::FnConstruct { bounds, body } => {
-            bounds.iter().for_each(|b| go(&b.set));
-            go(body);
+            bounds.iter().for_each(|b| f(&b.set));
+            f(body);
         }
         ExprKind::Choose { set, body, .. } => {
-            set.iter().for_each(&mut go);
-            go(body);
+            set.iter().for_each(&mut *f);
+            f(body);
         }
         ExprKind::If { cond, then, els } => {
-            go(cond);
-            go(then);
-            go(els);
+            f(cond);
+            f(then);
+            f(els);
         }
         ExprKind::Case { arms, other } => {
             for (g, v) in arms {
-                go(g);
-                go(v);
+                f(g);
+                f(v);
             }
-            other.iter().for_each(&mut go);
+            other.iter().for_each(f);
         }
         ExprKind::Let { defs, body } => {
             for d in defs {
                 match d {
-                    Unit::OpDef(od) => go(&od.body),
+                    Unit::OpDef(od) => f(&od.body),
                     Unit::FnDef(fd) => {
-                        fd.bounds.iter().for_each(|b| go(&b.set));
-                        go(&fd.body);
+                        fd.bounds.iter().for_each(|b| f(&b.set));
+                        f(&fd.body);
                     }
-                    Unit::Instance(inst) => inst.substs.iter().for_each(|(_, v)| go(v)),
+                    Unit::Instance(inst) => inst.substs.iter().for_each(|(_, v)| f(v)),
                     _ => {}
                 }
             }
-            go(body);
+            f(body);
         }
         ExprKind::SetFilter { bound, pred } => {
-            go(&bound.set);
-            go(pred);
+            f(&bound.set);
+            f(pred);
         }
         ExprKind::SetMap { expr, bounds } => {
-            bounds.iter().for_each(|b| go(&b.set));
-            go(expr);
+            bounds.iter().for_each(|b| f(&b.set));
+            f(expr);
         }
         ExprKind::FnApp { func, args } => {
-            go(func);
-            args.iter().for_each(&mut go);
+            f(func);
+            args.iter().for_each(f);
         }
         ExprKind::FnSet { domain, range } => {
-            go(domain);
-            go(range);
+            f(domain);
+            f(range);
         }
-        ExprKind::Record(fs) | ExprKind::RecordSet(fs) => fs.iter().for_each(|(_, v)| go(v)),
-        ExprKind::Field { record, .. } => go(record),
+        ExprKind::Record(fs) | ExprKind::RecordSet(fs) => fs.iter().for_each(|(_, v)| f(v)),
+        ExprKind::Field { record, .. } => f(record),
         ExprKind::Except { base, updates } => {
-            go(base);
+            f(base);
             for (keys, v) in updates {
                 for k in keys {
                     if let ExceptKey::Index(ix) = k {
-                        ix.iter().for_each(&mut go);
+                        ix.iter().for_each(&mut *f);
                     }
                 }
-                go(v);
+                f(v);
             }
         }
         ExprKind::BoxAction { action, sub } | ExprKind::AngleAction { action, sub } => {
-            go(action);
-            go(sub);
+            f(action);
+            f(sub);
         }
         ExprKind::Fairness { sub, action, .. } => {
-            go(sub);
-            go(action);
+            f(sub);
+            f(action);
         }
     }
+}
+
+/// Visit `e` and all of its subexpressions (pre-order), including those of
+/// LET definitions, instance-path arguments, EXCEPT paths and subexpression
+/// selector arguments.
+pub fn walk(e: &Expr, f: &mut impl FnMut(&Expr)) {
+    f(e);
+    each_child(e, &mut |child| walk(child, f));
 }
 
 #[cfg(test)]

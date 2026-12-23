@@ -8,7 +8,7 @@
 use crate::ast::opnames as op;
 
 /// Canonical name of a prefix operator symbol node kind.
-pub fn prefix_name(kind: &str) -> Option<&'static str> {
+pub(super) fn prefix_name(kind: &str) -> Option<&'static str> {
     Some(match kind {
         "lnot" => op::NOT,
         "union" => op::UNION,
@@ -27,7 +27,7 @@ pub fn prefix_name(kind: &str) -> Option<&'static str> {
 
 /// Canonical name of an infix operator symbol node kind. `land`/`lor` map to
 /// `/\` and `\/`; callers turn applications of those into `And`/`Or`.
-pub fn infix_name(kind: &str) -> Option<&'static str> {
+pub(super) fn infix_name(kind: &str) -> Option<&'static str> {
     Some(match kind {
         "implies" => op::IMPLIES,
         "plus_arrow" => "-+->",
@@ -120,7 +120,7 @@ pub fn infix_name(kind: &str) -> Option<&'static str> {
 }
 
 /// Canonical name of a postfix operator symbol node kind.
-pub fn postfix_name(kind: &str) -> Option<&'static str> {
+pub(super) fn postfix_name(kind: &str) -> Option<&'static str> {
     Some(match kind {
         "sup_plus" => "^+",
         "asterisk" => "^*",
@@ -131,6 +131,6 @@ pub fn postfix_name(kind: &str) -> Option<&'static str> {
 }
 
 /// Canonical name for a bare symbol kind of any fixity.
-pub fn any_name(kind: &str) -> Option<&'static str> {
+pub(super) fn any_name(kind: &str) -> Option<&'static str> {
     prefix_name(kind).or_else(|| infix_name(kind)).or_else(|| postfix_name(kind))
 }

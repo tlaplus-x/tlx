@@ -825,3 +825,14 @@ fn blank_comments_keeps_unrelated_syntax_error_diagnostics() {
     let key = |ds: &[tlx_front::Diagnostic]| ds.iter().map(|d| (d.span, d.message.clone())).collect::<Vec<_>>();
     assert_eq!(key(&before), key(&after));
 }
+
+#[test]
+fn blank_comments_unterminated_backslash_string_does_not_swallow_next_line_comment() {
+    let src = "\"unterminated\\\n\\* comment\n---- MODULE M ----\n";
+    let blanked = blank_comments(src);
+    assert_eq!(blanked.len(), src.len());
+    let lines: Vec<&str> = blanked.lines().collect();
+    assert_eq!(lines[0], "\"unterminated\\");
+    assert!(lines[1].bytes().all(|b| b == b' '), "line 2 comment must be blanked: {:?}", lines[1]);
+    assert_eq!(lines[2], "---- MODULE M ----");
+}

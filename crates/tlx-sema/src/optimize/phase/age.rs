@@ -11,8 +11,9 @@ use crate::{builtins::Builtin as B, hir::*, visit, Program};
 use super::{
     binding, branches,
     domain::{Atom, Domain, Domains},
-    normalize::Normalizer,
-    ordinary_unchanged, variable, Branch, FieldProjection,
+    ordinary_unchanged,
+    sym_norm::SymNormalizer,
+    variable, Branch, FieldProjection,
 };
 
 mod lean;
@@ -29,14 +30,9 @@ struct Proof<'a> {
     domains: &'a Domains,
 }
 
-/// Prove a quotient for one logical clock. The caller must explicitly permit
-/// mathematical clock semantics and apply the ordinary safety-only boundary.
-pub fn age_projection(program: &Program, cfg: &Config, init: &Expr, next: &Expr, observations: &[Expr]) -> Option<FieldProjection> {
-    age_projection_with_spec(program, cfg, init, next, super::CheckSpec::invariants_only(observations))
-}
-
 /// Prove a quotient for one logical clock covering invariants, state constraints,
-/// and init properties.
+/// and init properties. The caller must explicitly permit mathematical clock
+/// semantics and apply the ordinary safety-only boundary.
 pub fn age_projection_with_spec(
     program: &Program,
     cfg: &Config,
@@ -48,10 +44,10 @@ pub fn age_projection_with_spec(
     if !super::cfg_constants_supported(program, cfg) {
         return None;
     }
-    let mut expand = Normalizer::with_config(program, cfg);
-    let initial = branches(&expand.root(init)?)?;
-    let steps = branches(&expand.root(next)?)?;
-    let norm = spec.try_map(|e| expand.root(e))?;
+    let mut expand = SymNormalizer::for_phase_with_config(program, cfg);
+    let initial = branches(&expand.normalize(init)?)?;
+    let steps = branches(&expand.normalize(next)?)?;
+    let norm = spec.try_map(|e| expand.normalize(e))?;
     let norm_spec = norm.as_spec();
     let domains = Domains::infer(program, cfg, &initial, &steps)?;
     for i in 0..program.vars.len() {
@@ -92,12 +88,14 @@ pub fn age_projection_with_spec(
             continue;
         }
         let (mut view, mut fields) = proof.view(program);
+        let empty_keys = super::equiv_sym::MovedKeys::default();
+        let totality = super::sym_totality::build_age_totality_checker(program, cfg, &empty_keys, init, next, clock);
         let mut combined = None;
         for (j, domain) in domains.vars.iter().enumerate() {
             let Some(history) = super::history::candidate(program, &domains, j, domain, &initial, &steps, norm_spec) else {
                 continue;
             };
-            if let Some(certificate) = lean::emit(&proof, &initial, &steps, norm_spec, Some(&history)) {
+            if let Some(certificate) = lean::emit(&proof, &initial, &steps, norm_spec, Some(&history), totality.as_ref()) {
                 let ExprKind::Tuple(values) = std::sync::Arc::make_mut(&mut view.kind) else { unreachable!() };
                 values[j] = history.summary;
                 fields.push(format!("{}.history", program.vars[j].name));
@@ -105,7 +103,9 @@ pub fn age_projection_with_spec(
                 break;
             }
         }
-        let Some(certificate) = combined.or_else(|| lean::emit(&proof, &initial, &steps, norm_spec, None)) else { continue };
+        let Some(certificate) = combined.or_else(|| lean::emit(&proof, &initial, &steps, norm_spec, None, totality.as_ref())) else {
+            continue;
+        };
         let Some(certificate) = expand.attach_const_subst(certificate) else {
             continue;
         };

@@ -181,7 +181,14 @@ fn uncertified_candidates_are_not_accepted_as_reductions() {
             let DefKind::Op(e) = &def.kind else { panic!() };
             e.clone()
         };
-        let result = ordered_projection(&program, &tlx_front::cfg::parse_cfg(cfg).unwrap(), &expr("Init"), &expr("Next"), &[expr("Inv")]);
+        let invs = [expr("Inv")];
+        let result = ordered_projection_with_spec(
+            &program,
+            &tlx_front::cfg::parse_cfg(cfg).unwrap(),
+            &expr("Init"),
+            &expr("Next"),
+            super::super::CheckSpec::invariants_only(&invs),
+        );
         assert_eq!(result.is_some(), namespace.is_some());
         if let Some(namespace) = namespace {
             assert!(result.unwrap().certificate.contains(namespace));

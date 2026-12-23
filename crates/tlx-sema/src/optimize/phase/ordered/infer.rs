@@ -196,7 +196,7 @@ impl Analysis<'_> {
                 let delta = &self.increments[family];
                 let within = match (&*args[1].kind, &*delta.kind) {
                     (ExprKind::Num(n), ExprKind::Num(d)) => n <= d,
-                    _ => syntax::same(&args[1], delta),
+                    _ => super::super::expr_alpha_eq(&args[1], delta),
                 };
                 if !within {
                     return None;

@@ -411,6 +411,9 @@ fn subexpression_selectors() {
          G == Thm!:\n\
          H == LET Q(a) == /\\ a > 1 /\\ a < 3 IN Q(2)!1!2\n\
          K == \\A v \\in {1} : LET R == /\\ v > 1 /\\ P:: v < 3 IN R!P /\\ R!1\n\
+         QBind == \\A i \\in {1} : i = 0\n\
+         Wrap == QBind!(Lab:: 7)\n\
+         UseLab == Wrap!Lab\n\
          ====\n",
     )]);
     let (a, n) = applied(&mut p, "A");
@@ -446,6 +449,9 @@ fn subexpression_selectors() {
     assert_eq!(args.len(), 1);
     assert!(p.def_is_let(*q2));
     def_body(&mut p, "K");
+    let (use_lab, n) = applied(&mut p, "UseLab");
+    assert_eq!(n, 0);
+    assert!(matches!(&*op_body(&p, use_lab).kind, ExprKind::Num(7)));
 }
 
 #[test]
@@ -513,6 +519,7 @@ fn subexpression_selector_errors() {
         ("Q == /\\ TRUE /\\ FALSE\nX == Q!3", "out of range"),
         ("Q == /\\ TRUE /\\ FALSE\nX == Q!Nope", "label `Nope` not found"),
         ("Q == LET R == L:: TRUE IN R\nX == Q!L", "not found"),
+        ("Q == 1000000000000000000000000000000000000000\nX == Q!1", "choosing an operand of a subexpression with no operands"),
         ("X == Undefined!1", "Unknown operator: `Undefined'."),
     ];
     for (i, (body, msg)) in cases.iter().enumerate() {
@@ -601,4 +608,48 @@ fn corpus_resolves() {
         eprintln!("  {f}");
     }
     assert!(failures.is_empty());
+}
+
+fn bundled_tables() -> [(&'static str, &'static [(&'static str, &'static str)]); 2] {
+    [("stdlib", tlx_sema::builtins::STD_MODULES), ("community", tlx_sema::builtins::COMMUNITY_MODULES)]
+}
+
+/// ARCH-09: every embedded source is the exact content of an owner-local file.
+#[test]
+fn embedded_sources_are_owner_local_files() {
+    let owner = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = owner.join("modules");
+    let mut checked = 0;
+    for (dir, table) in bundled_tables() {
+        for (name, src) in table {
+            let path = root.join(dir).join(format!("{name}.tla"));
+            let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert_eq!(bytes, src.as_bytes(), "embedded bytes differ from {}", path.display());
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 47, "the two tables embed 47 .tla files");
+    let front = owner.join("../tlx-front");
+    assert!(front.join("Cargo.toml").is_file(), "owner check must point at a crate");
+    for dir in ["stdlib", "community"] {
+        assert!(!front.join(dir).exists(), "{} must not exist", front.join(dir).display());
+    }
+}
+
+#[test]
+fn tables_are_unique_and_files_are_named_after_their_modules() {
+    assert_eq!(tlx_sema::builtins::STD_MODULES.len(), 13, "standard modules");
+    assert_eq!(tlx_sema::builtins::COMMUNITY_MODULES.len(), 34, "Community modules");
+    for (dir, table) in bundled_tables() {
+        let mut names: Vec<&str> = table.iter().map(|(n, _)| *n).collect();
+        let total = names.len();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), total, "duplicate module names in {dir}");
+        for (name, src) in table {
+            let mods = tlx_front::parse::parse_modules(src, tlx_front::ast::FileId(0))
+                .unwrap_or_else(|ds| panic!("{dir}/{name}.tla: {} diagnostics", ds.len()));
+            assert_eq!(&*mods[0].name.name, *name, "{dir}/{name}.tla must contain module {name}");
+        }
+    }
 }

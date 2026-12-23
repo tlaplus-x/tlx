@@ -1,35 +1,41 @@
+use super::{load_single, model_groups, root_call, std_roots};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use tlx_front::cfg::parse_cfg;
 use tlx_sema::{
-    hir::{Expr, ExprKind, OpRef, RootSymbol, VarId},
+    hir::{Expr, ExprKind, VarId},
     optimize::{
-        phase_projection_with_spec_avoiding, symmetry_projection_certificate, symmetry_projection_certificate_with_typed_groups,
-        threshold_counter_projection_with_spec, CheckSpec, SymGroup,
+        phase_projection_with_spec_avoiding, symmetry_projection_certificate_with_typed_groups, threshold_counter_projection_with_spec,
+        CheckSpec, SymGroup,
     },
-    Program,
 };
-fn certificate(source: &str, kept: &[u32]) -> Option<String> {
-    let dir = tlx_testkit::TempDir::new("erased-symmetry");
-    let path = dir.write("Erased.tla", source);
-    let mut p = Program::load(&path, &[]).unwrap();
-    p.resolve_all_root();
-    let roots = ["Init", "Next", "Inv"].map(|name| {
-        let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    });
+
+fn certify_erased(name: &str, source: &str, cfg_src: &str, kept: &[u32], groups: &[SymGroup]) -> Option<String> {
+    let p = load_single(name, source);
+    let roots = std_roots(&p);
     let view = Expr::new(
         ExprKind::Tuple(kept.iter().map(|i| Expr::new(ExprKind::Var(VarId(*i)), p.vars[*i as usize].span)).collect()),
         roots[0].span,
     );
-    symmetry_projection_certificate(
+    symmetry_projection_certificate_with_typed_groups(
         &p,
-        &parse_cfg(include_str!("../../../proofs/symmetry/Erased.cfg")).unwrap(),
+        &parse_cfg(cfg_src).unwrap(),
         &roots[0],
         &roots[1],
-        &roots[2..],
-        &[vec!["p1".into(), "p2".into(), "p3".into()]],
+        CheckSpec::invariants_only(&roots[2..]),
+        groups,
         &view,
+    )
+    .map(|c| c.lean)
+}
+
+fn certificate(source: &str, kept: &[u32]) -> Option<String> {
+    certify_erased(
+        "Erased",
+        source,
+        include_str!("../../../proofs/symmetry/Erased.cfg"),
+        kept,
+        &[SymGroup::model(vec!["p1".into(), "p2".into(), "p3".into()])],
     )
 }
 #[test]
@@ -65,27 +71,7 @@ fn observed_or_partial_hidden_values_and_wrong_views_refuse() {
 }
 
 fn multi_key_certificate(source: &str, kept: &[u32], groups: &[Vec<String>]) -> Option<String> {
-    let dir = tlx_testkit::TempDir::new("erased-equiv-symmetry");
-    let path = dir.write("ErasedMultiKey.tla", source);
-    let mut p = Program::load(&path, &[]).unwrap();
-    p.resolve_all_root();
-    let roots = ["Init", "Next", "Inv"].map(|name| {
-        let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    });
-    let view = Expr::new(
-        ExprKind::Tuple(kept.iter().map(|i| Expr::new(ExprKind::Var(VarId(*i)), p.vars[*i as usize].span)).collect()),
-        roots[0].span,
-    );
-    symmetry_projection_certificate(
-        &p,
-        &parse_cfg(include_str!("../../../proofs/symmetry/ErasedMultiKey.cfg")).unwrap(),
-        &roots[0],
-        &roots[1],
-        &roots[2..],
-        groups,
-        &view,
-    )
+    certify_erased("ErasedMultiKey", source, include_str!("../../../proofs/symmetry/ErasedMultiKey.cfg"), kept, &model_groups(groups))
 }
 
 #[test]
@@ -143,59 +129,25 @@ fn erased_equiv_symmetry_refuses_observed_partial_overflow_primed_and_wrong_view
 
 #[test]
 fn opaque_string_scalarsets_certify_all_composed_projection_families_and_refuse_collisions() {
-    // 1. ErasedEquivCertificate on Str scalarset (Erased.tla).
-    {
-        let dir = tlx_testkit::TempDir::new("erased-keyed-str");
-        let path = dir.write("Erased.tla", include_str!("../../../proofs/symmetry/Erased.tla"));
-        let mut p = Program::load(&path, &[]).unwrap();
-        p.resolve_all_root();
-        let roots = ["Init", "Next", "Inv"].map(|name| {
-            let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
-            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-        });
-        let view = Expr::new(ExprKind::Tuple(vec![Expr::new(ExprKind::Var(VarId(2)), p.vars[2].span)]), roots[0].span);
-        let cfg = parse_cfg("CONSTANTS Proc = {\"p1\", \"p2\", \"p3\"}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
-        let groups = [SymGroup::str(vec!["p1".into(), "p2".into(), "p3".into()])];
-        let proof = symmetry_projection_certificate_with_typed_groups(
-            &p,
-            &cfg,
-            &roots[0],
-            &roots[1],
-            CheckSpec::invariants_only(&roots[2..]),
-            &groups,
-            &view,
-        )
-        .expect("Erased.tla with Str scalarset should certify");
-        assert!(proof.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry"));
-        assert!(proof.contains("theorem erasure_certificate"));
-    }
-
-    // 2. ErasedEquivCertificate on Str scalarset.
-    {
-        let dir = tlx_testkit::TempDir::new("erased-equiv-str");
-        let path = dir.write("ErasedMultiKey.tla", include_str!("../../../proofs/symmetry/ErasedMultiKey.tla"));
-        let mut p = Program::load(&path, &[]).unwrap();
-        p.resolve_all_root();
-        let roots = ["Init", "Next", "Inv"].map(|name| {
-            let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
-            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-        });
-        let view = Expr::new(
-            ExprKind::Tuple(vec![Expr::new(ExprKind::Var(VarId(0)), p.vars[0].span), Expr::new(ExprKind::Var(VarId(1)), p.vars[1].span)]),
-            roots[0].span,
-        );
-        let cfg = parse_cfg("CONSTANT Node = {\"n1\", \"n2\", \"n3\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
-        let groups = [SymGroup::str(vec!["n1".into(), "n2".into(), "n3".into()])];
-        let proof = symmetry_projection_certificate_with_typed_groups(
-            &p,
-            &cfg,
-            &roots[0],
-            &roots[1],
-            CheckSpec::invariants_only(&roots[2..]),
-            &groups,
-            &view,
-        )
-        .expect("ErasedMultiKey.tla with Str scalarset should certify");
+    // 1. ErasedEquivCertificate on Str scalarset (Erased.tla) and ErasedMultiKey.tla.
+    for (name, tla, cfg, kept, keys) in [
+        (
+            "Erased",
+            include_str!("../../../proofs/symmetry/Erased.tla"),
+            "CONSTANTS Proc = {\"p1\", \"p2\", \"p3\"}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+            &[2u32][..],
+            vec!["p1".into(), "p2".into(), "p3".into()],
+        ),
+        (
+            "ErasedMultiKey",
+            include_str!("../../../proofs/symmetry/ErasedMultiKey.tla"),
+            "CONSTANT Node = {\"n1\", \"n2\", \"n3\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+            &[0u32, 1][..],
+            vec!["n1".into(), "n2".into(), "n3".into()],
+        ),
+    ] {
+        let proof = certify_erased(name, tla, cfg, kept, &[SymGroup::str(keys)])
+            .unwrap_or_else(|| panic!("{name}.tla with Str scalarset should certify"));
         assert!(proof.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry"));
         assert!(proof.contains("theorem erasure_certificate"));
     }
@@ -219,14 +171,8 @@ Next == Start \/ Finish
 Inv == \A a \in Actors : r[a].mode \in {"idle", "busy"}
 ====
 "#;
-        let dir = tlx_testkit::TempDir::new("field-sym-str");
-        let path = dir.write("FieldSymStr.tla", field_str_spec);
-        let mut p = Program::load(&path, &[]).unwrap();
-        p.resolve_all_root();
-        let roots = ["Init", "Next", "Inv"].map(|name| {
-            let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
-            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-        });
+        let p = load_single("FieldSymStr", field_str_spec);
+        let roots = std_roots(&p);
         let cfg = parse_cfg("CONSTANT Actors = {\"a1\", \"a2\", \"a3\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
         let groups = [SymGroup::str(vec!["a1".into(), "a2".into(), "a3".into()])];
         let avoid: BTreeSet<Arc<str>> = ["a1", "a2", "a3"].into_iter().map(Arc::from).collect();
@@ -254,14 +200,8 @@ Inv == \A a \in Actors : r[a].mode \in {"idle", "busy"}
         for (label, bad_spec) in
             [("FieldSymCtrlCollide", field_str_spec.replace("mode", "a1")), ("FieldSymDataCollide", field_str_spec.replace("peer", "a1"))]
         {
-            let bdir = tlx_testkit::TempDir::new(label);
-            let bpath = bdir.write("FieldSymStr.tla", &bad_spec);
-            let mut bp = Program::load(&bpath, &[]).unwrap();
-            bp.resolve_all_root();
-            let broots = ["Init", "Next", "Inv"].map(|name| {
-                let Some(RootSymbol::Def(id)) = bp.lookup_root(name) else { panic!("missing {name}") };
-                Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, bp.defs[id.idx()].span)
-            });
+            let bp = load_single("FieldSymStr", &bad_spec);
+            let broots = ["Init", "Next", "Inv"].map(|name| root_call(&bp, name));
             let bcheck = CheckSpec::invariants_only(&broots[2..]);
             if let Some(bproj) = phase_projection_with_spec_avoiding(&bp, &cfg, &broots[0], &broots[1], bcheck, &avoid) {
                 assert!(
@@ -275,18 +215,11 @@ Inv == \A a \in Actors : r[a].mode \in {"idle", "busy"}
 
     // 4. ThresholdSymCertificate on Str scalarset (including constrained).
     {
-        let dir = tlx_testkit::TempDir::new("threshold-sym-str");
-        let path = dir.write("ThresholdProtocol.tla", include_str!("../../../proofs/counter/ThresholdProtocol.tla"));
-        let mut p = Program::load(&path, &[]).unwrap();
-        p.resolve_all_root();
-        let mut resolve = |name: &str| {
-            let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
-            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-        };
-        let init = resolve("Init");
-        let next = resolve("Next");
-        let invs = [resolve("TypeOK"), resolve("EscalatedImpliesRetries"), resolve("DegradedImpliesFailure")];
-        let cons = [resolve("TypeOK")];
+        let p = load_single("ThresholdProtocol", include_str!("../../../proofs/counter/ThresholdProtocol.tla"));
+        let init = root_call(&p, "Init");
+        let next = root_call(&p, "Next");
+        let invs = [root_call(&p, "TypeOK"), root_call(&p, "EscalatedImpliesRetries"), root_call(&p, "DegradedImpliesFailure")];
+        let cons = [root_call(&p, "TypeOK")];
         let cfg = parse_cfg("CONSTANT Actor = {\"a1\", \"a2\", \"a3\"}\nINIT Init\nNEXT Next\nINVARIANTS TypeOK EscalatedImpliesRetries DegradedImpliesFailure\nCONSTRAINT TypeOK\n").unwrap();
         let groups = [SymGroup::str(vec!["a1".into(), "a2".into(), "a3".into()])];
         let check = CheckSpec { invariants: &invs, constraints: &cons, ..CheckSpec::default() };
@@ -317,17 +250,10 @@ Next ==
 Inv == seen \subseteq DOMAIN c
 ====
 "#;
-    let dir = tlx_testkit::TempDir::new("threshold-domain-core");
-    let path = dir.write("ThresholdDomainCore.tla", dom_eq_spec);
-    let mut p = Program::load(&path, &[]).unwrap();
-    p.resolve_all_root();
-    let mut resolve = |name: &str| {
-        let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    };
-    let init = resolve("Init");
-    let next = resolve("Next");
-    let invs = [resolve("Inv")];
+    let p = load_single("ThresholdDomainCore", dom_eq_spec);
+    let init = root_call(&p, "Init");
+    let next = root_call(&p, "Next");
+    let invs = [root_call(&p, "Inv")];
     let cfg = parse_cfg("CONSTANT Actor = {a1, a2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
     let check = CheckSpec::invariants_only(&invs);
     let proj = threshold_counter_projection_with_spec(&p, &cfg, &init, &next, check)

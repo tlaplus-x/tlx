@@ -1,9 +1,5 @@
-use super::analysis::AnalysisManager;
-use super::constant::ConstantState;
-use super::counter::CounterSaturation;
-use super::dead::DeadActions;
 use super::ir::*;
-use super::passes::{Evidence, Pass, Pipeline, Proposal};
+use super::passes::{AnalysisManager, ConstantState, CounterSaturation, DeadActions, Evidence, Pass, Pipeline, Proposal};
 use super::simplify::SimplifyPredicates;
 use super::{tests::model, verify};
 

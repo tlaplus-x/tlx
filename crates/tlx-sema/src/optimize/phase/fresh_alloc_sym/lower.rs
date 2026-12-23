@@ -8,12 +8,11 @@ use tlx_front::cfg::CfgValue;
 use super::schema::{partition_init_conjuncts, FreshAllocSchema, WitnessSourceInfo};
 use crate::builtins::Builtin as B;
 use crate::hir::*;
-use crate::optimize::phase::choose_sym::expr_has_choose;
 use crate::optimize::phase::equiv_sym::lower::LowerCtx;
 use crate::optimize::phase::equiv_sym::{expr_as_key_free_atom, expr_as_single_group, fold_form_conj, AtomKey, GroupInfo, MovedKeys};
 use crate::optimize::phase::{
-    collect_unchanged_vars, expr_alpha_eq, max_local, mentions_local, mentions_prime_or_unchanged, ordinary_unchanged, subst_primed_var,
-    CheckSpec,
+    collect_unchanged_vars, expr_alpha_eq, expr_has_choose, max_local, mentions_local, mentions_prime_or_unchanged, ordinary_unchanged,
+    subst_primed_var, CheckSpec,
 };
 use crate::Program;
 

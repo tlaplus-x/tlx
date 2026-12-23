@@ -4,24 +4,16 @@
 
 use std::path::Path;
 
-use tlx_front::cfg::parse_cfg;
-use tlx_sema::hir::{Expr, ExprKind, OpRef, RootSymbol, VarId};
+use super::{root_call, with_cfg_spec, SAFETY_THEOREMS};
+use tlx_sema::hir::VarId;
 use tlx_sema::optimize::{fresh_alloc_subgroup_symmetry_certificate_with_spec, CheckSpec, SymGroup, SymSubgroup};
-use tlx_sema::Program;
 
-const RULES_LEAN: &str = include_str!("../src/optimize/Rules.lean");
-
-const FRESH_ALLOC_THEOREMS: &[&str] = &[
-    "generators_valid",
-    "generated_subgroup_sound",
-    "inductive_invariant",
-    "orbit_key_equivalent",
-    "certificate",
-    "optimization_correct",
-    "specification_correct",
-    "counterexample_lifts",
-    "deadlock_preserved",
-];
+fn verify_lean(label: &str, cert: &str, extra: &[&str]) {
+    let mut theorems = vec!["generators_valid", "generated_subgroup_sound", "inductive_invariant"];
+    theorems.extend_from_slice(SAFETY_THEOREMS);
+    theorems.extend_from_slice(extra);
+    super::verify_lean(label, cert, &theorems);
+}
 
 fn fixture_sources() -> (String, String) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -47,39 +39,15 @@ fn coupled_hash_subgroup() -> SymSubgroup {
 }
 
 fn load_and_certify(name: &str, tla: &str, cfg_src: &str, subgroup: &SymSubgroup, retained_names: Option<&[&str]>) -> Option<String> {
-    let dir = tlx_testkit::TempDir::with_spec(name, tla, cfg_src);
-    let tla_path = dir.join(format!("{name}.tla"));
-    let mut prog = Program::load(&tla_path, &[]).expect("load program");
-    prog.resolve_all_root();
-    let cfg = parse_cfg(cfg_src).expect("parse cfg");
-    let mut root_expr = |root: &str| {
-        let Some(RootSymbol::Def(id)) = prog.lookup_root(root) else {
-            panic!("missing {root}");
-        };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, prog.defs[id.idx()].span)
-    };
-    let init = root_expr(cfg.init.as_deref().expect("INIT"));
-    let next = root_expr(cfg.next.as_deref().expect("NEXT"));
-    let invariants: Vec<_> = cfg.invariants.iter().map(|n| root_expr(n)).collect();
-    let constraints: Vec<_> = cfg.constraints.iter().map(|n| root_expr(n)).collect();
-    let action_constraints: Vec<_> = cfg.action_constraints.iter().map(|n| root_expr(n)).collect();
-    let spec = CheckSpec {
-        invariants: &invariants,
-        init_props: &[],
-        constraints: &constraints,
-        action_constraints: &action_constraints,
-        action_props: &[],
-    };
-    let retained: Option<Vec<VarId>> = retained_names.map(|names| {
-        names
-            .iter()
-            .map(|nm| {
-                let idx = prog.vars.iter().position(|v| v.name.as_ref() == *nm).unwrap_or_else(|| panic!("missing var {nm}"));
-                VarId(idx as u32)
-            })
-            .collect()
-    });
-    fresh_alloc_subgroup_symmetry_certificate_with_spec(&prog, &cfg, &init, &next, spec, subgroup, retained.as_deref(), None)
+    with_cfg_spec(name, tla, cfg_src, |prog, cfg, init, next, spec| {
+        let retained: Option<Vec<VarId>> = retained_names.map(|names| {
+            names
+                .iter()
+                .map(|nm| VarId(prog.vars.iter().position(|v| v.name.as_ref() == *nm).unwrap_or_else(|| panic!("missing var {nm}")) as u32))
+                .collect()
+        });
+        fresh_alloc_subgroup_symmetry_certificate_with_spec(prog, cfg, init, next, spec, subgroup, retained.as_deref(), None)
+    })
 }
 
 #[test]
@@ -90,10 +58,7 @@ fn fresh_alloc_choose_fixture_certifies_and_verifies_in_lean() {
     let cert = load_and_certify("FreshAllocChoose", &tla, &cfg, &sg, Some(&["ledger", "received"]))
         .expect("FreshAllocChoose must certify with omitting VIEW");
     assert!(cert.contains("namespace TlxOptimization.GeneratedFreshAllocSymmetry"));
-    assert!(!cert.contains("sorry"));
-
-    let standalone = format!("{RULES_LEAN}\n{cert}");
-    tlx_testkit::lean::verify_standalone_if_available("fresh-alloc-choose", &standalone, FRESH_ALLOC_THEOREMS);
+    verify_lean("fresh-alloc-choose", &cert, &[]);
 }
 
 #[test]
@@ -368,20 +333,11 @@ INIT Init
 NEXT Next
 INVARIANT Safety
 "#;
-    let dir = tlx_testkit::TempDir::new("fresh-alloc-mod-override");
-    dir.write("SubAlloc.tla", sub_tla);
-    dir.write("MainAlloc.tla", main_tla);
-    dir.write("MainAlloc.cfg", cfg_src);
-    let mut prog = Program::load(&dir.join("MainAlloc.tla"), &[]).expect("load MainAlloc");
-    prog.resolve_all_root();
-    let cfg = parse_cfg(cfg_src).expect("parse cfg");
-    let mut root_expr = |name: &str| {
-        let Some(RootSymbol::Def(id)) = prog.lookup_root(name) else { panic!("missing {name}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, prog.defs[id.idx()].span)
-    };
-    let init = root_expr("Init");
-    let next = root_expr("Next");
-    let inv = root_expr("Safety");
+    let prog = super::load_spec(&[("SubAlloc.tla", sub_tla), ("MainAlloc.tla", main_tla)], "MainAlloc.tla");
+    let cfg = tlx_front::cfg::parse_cfg(cfg_src).expect("parse cfg");
+    let init = root_call(&prog, "Init");
+    let next = root_call(&prog, "Next");
+    let inv = root_call(&prog, "Safety");
     let spec = CheckSpec { invariants: &[inv], init_props: &[], constraints: &[], action_constraints: &[], action_props: &[] };
     let sg = SymSubgroup {
         groups: vec![SymGroup::model(vec!["h1".into(), "h2".into(), "h3".into()])],
@@ -409,10 +365,7 @@ fn repeated_init_equality_certifies_and_verifies_in_lean() {
     let cert = load_and_certify("FreshAllocChoose", &dup_tla, &cfg, &sg, Some(&["ledger", "received"]))
         .expect("repeated constant Init equality must certify");
     assert!(cert.contains("namespace TlxOptimization.GeneratedFreshAllocSymmetry"));
-    assert!(!cert.contains("sorry"));
-
-    let standalone = format!("{RULES_LEAN}\n{cert}");
-    tlx_testkit::lean::verify_standalone_if_available("fresh-alloc-dup-init", &standalone, FRESH_ALLOC_THEOREMS);
+    verify_lean("fresh-alloc-dup-init", &cert, &[]);
 
     // State-variable-referencing Init guards (both direct inequality and
     // duplicate equality referencing another state variable) must be refused

@@ -2,18 +2,7 @@
 //!
 //! `expr` is the dispatcher: one arm per tree-sitter node kind, in the same
 //! order, and no wildcard over an expression family, so a new kind stays a
-//! compile error until it is handled (CODE-03). The long handlers of the three
-//! families that only dispatch from here live next to it, split by family
-//! (CODE-02, CODE-23): `binders` holds the forms that introduce bound
-//! variables in a nested scope, `records` the record, tuple and function
-//! forms, and `except` EXCEPT with its update paths. The bound-variable
-//! primitives `bound_vars` and `bound` stay here because the rest of the
-//! module (`definition`'s function definitions, the proof binders) uses them
-//! too, and `postfix_operand` is shared by the function and record handlers.
-
-mod binders;
-mod except;
-mod records;
+//! compile error until it is handled (CODE-03).
 
 use std::sync::Arc;
 
@@ -426,4 +415,179 @@ fn product_operands<'t>(lhs: Node<'t>, rhs: Node<'t>) -> Vec<Node<'t>> {
     }
     operands.reverse();
     operands
+}
+
+impl Lower<'_> {
+    /// `LAMBDA x, y: body`.
+    fn lambda(&mut self, n: Node) -> Expr {
+        let ks = kids(n);
+        let Some((last, ids)) = ks.split_last() else {
+            return self.err_expr(n, "empty LAMBDA");
+        };
+        let params = ids.iter().map(|i| self.ident(*i)).collect();
+        let body = self.expr(*last);
+        self.mk(n, ExprKind::Lambda { params, body })
+    }
+
+    /// `unbounded_quantification`: `\A x, y: body`.
+    fn unbounded_quant(&mut self, n: Node) -> Expr {
+        let q = field(n, "quantifier");
+        let kind = quant_kind(q);
+        let temporal = matches!(q.map(|q| q.kind()), Some("temporal_forall" | "temporal_exists"));
+        let vars = field_kids(n, "intro").into_iter().map(|i| self.ident(i)).collect();
+        let body = self.field_expr(n, "expression");
+        if temporal {
+            self.mk(n, ExprKind::TemporalQuant { kind, vars, body })
+        } else {
+            self.mk(n, ExprKind::QuantUnbounded { kind, vars, body })
+        }
+    }
+
+    /// `bounded_quantification`: `\A x, y \in S: body`.
+    fn bounded_quant(&mut self, n: Node) -> Expr {
+        let kind = quant_kind(field(n, "quantifier"));
+        let bounds = field_kids(n, "bound").into_iter().map(|b| self.bound(b)).collect();
+        let body = self.field_expr(n, "expression");
+        self.mk(n, ExprKind::Quant { kind, bounds, body })
+    }
+
+    /// `CHOOSE x \in S: body`.
+    fn choose(&mut self, n: Node) -> Expr {
+        let intro = field_kids(n, "intro");
+        let vars = self.bound_vars(&intro);
+        let set = field(n, "set").map(|s| self.expr(s));
+        let body = self.field_expr(n, "expression");
+        self.mk(n, ExprKind::Choose { vars, set, body })
+    }
+
+    /// `{x \in S : pred}`.
+    fn set_filter(&mut self, n: Node) -> Expr {
+        let bound = match field(n, "generator") {
+            Some(g) => self.bound(g),
+            None => Bound { vars: BoundVars::Many(vec![]), set: self.err_expr(n, "set filter without a bound") },
+        };
+        let pred = self.field_expr(n, "filter");
+        self.mk(n, ExprKind::SetFilter { bound, pred })
+    }
+
+    /// `{expr : x \in S}`.
+    fn set_map(&mut self, n: Node) -> Expr {
+        let expr = self.field_expr(n, "map");
+        let bounds = field_kids(n, "generator").into_iter().map(|b| self.bound(b)).collect();
+        self.mk(n, ExprKind::SetMap { expr, bounds })
+    }
+
+    /// `LET defs IN body`.
+    fn let_expr(&mut self, n: Node) -> Expr {
+        let mut defs = Vec::new();
+        for d in field_kids(n, "definitions") {
+            match d.kind() {
+                "recursive_declaration" => self.unit(d, &mut defs),
+                _ => defs.push(self.definition(d, false, self.span(d))),
+            }
+        }
+        let body = self.field_expr(n, "expression");
+        self.mk(n, ExprKind::Let { defs, body })
+    }
+
+    /// `<<a, b, ...>>`.
+    fn tuple(&mut self, n: Node) -> Expr {
+        let elems =
+            kids(n).into_iter().filter(|k| k.kind() != "langle_bracket" && k.kind() != "rangle_bracket").map(|e| self.expr(e)).collect();
+        self.mk(n, ExprKind::Tuple(elems))
+    }
+
+    /// `[x \in S |-> e]`
+    fn function_literal(&mut self, n: Node) -> Expr {
+        let mut bounds = Vec::new();
+        let mut body = None;
+        for k in kids(n) {
+            match k.kind() {
+                "quantifier_bound" => bounds.push(self.bound(k)),
+                "all_map_to" => {}
+                _ => body = Some(self.expr(k)),
+            }
+        }
+        let body = body.unwrap_or_else(|| self.err_expr(n, "function constructor without a body"));
+        self.mk(n, ExprKind::FnConstruct { bounds, body })
+    }
+
+    /// `f[a, b]`
+    fn function_evaluation(&mut self, n: Node) -> Expr {
+        let all = kids(n);
+        let Some((f, args)) = all.split_first() else {
+            return self.err_expr(n, "malformed function application");
+        };
+        let args: Vec<Expr> = args.iter().map(|a| self.expr(*a)).collect();
+        self.postfix_operand(*f, &mut |s, func| s.mk(n, ExprKind::FnApp { func, args: args.clone() }))
+    }
+
+    /// `[S -> T]`
+    fn set_of_functions(&mut self, n: Node) -> Expr {
+        let parts: Vec<Node> = kids(n).into_iter().filter(|k| k.kind() != "maps_to").collect();
+        let [d, r] = parts.as_slice() else {
+            return self.err_expr(n, "malformed function set");
+        };
+        let domain = self.expr(*d);
+        let range = self.expr(*r);
+        self.mk(n, ExprKind::FnSet { domain, range })
+    }
+
+    /// `[a |-> e, ...]` / `[a : S, ...]`
+    fn record(&mut self, n: Node) -> Expr {
+        let parts: Vec<Node> = kids(n).into_iter().filter(|k| k.kind() != "all_map_to").collect();
+        if !parts.len().is_multiple_of(2) {
+            return self.err_expr(n, "malformed record");
+        }
+        let fields = parts.chunks(2).map(|c| (self.ident(c[0]), self.expr(c[1]))).collect();
+        if n.kind() == "record_literal" {
+            self.mk(n, ExprKind::Record(fields))
+        } else {
+            self.mk(n, ExprKind::RecordSet(fields))
+        }
+    }
+
+    /// `r.f`
+    fn record_value(&mut self, n: Node) -> Expr {
+        let parts = kids(n);
+        let [r, f] = parts.as_slice() else {
+            return self.err_expr(n, "malformed record field access");
+        };
+        let field = self.ident(*f);
+        self.postfix_operand(*r, &mut |s, record| s.mk(n, ExprKind::Field { record, field: field.clone() }))
+    }
+
+    /// `[f EXCEPT ![a] = e, ...]`
+    fn except(&mut self, n: Node) -> Expr {
+        let base = self.field_expr(n, "expr_to_update");
+        let mut updates = Vec::new();
+        for u in kids(n).into_iter().filter(|k| k.kind() == "except_update") {
+            let mut path = Vec::new();
+            if let Some(spec) = kids(u).into_iter().find(|k| k.kind() == "except_update_specifier") {
+                for step in kids(spec) {
+                    match step.kind() {
+                        "except_update_record_field" => match kids(step).into_iter().next() {
+                            Some(f) => path.push(ExceptKey::Field(self.ident(f))),
+                            None => self.err(step, "EXCEPT field without a name"),
+                        },
+                        "except_update_fn_appl" => {
+                            let args = kids(step).into_iter().map(|a| self.expr(a)).collect();
+                            path.push(ExceptKey::Index(args))
+                        }
+                        k => self.err(step, format!("unexpected `{k}` in EXCEPT path")),
+                    }
+                }
+            }
+            let val = self.field_expr(u, "new_val");
+            updates.push((path, val));
+        }
+        self.mk(n, ExprKind::Except { base, updates })
+    }
+}
+
+fn quant_kind(n: Option<Node>) -> QuantKind {
+    match n.map(|q| q.kind()) {
+        Some("exists") | Some("temporal_exists") => QuantKind::Exists,
+        _ => QuantKind::Forall,
+    }
 }

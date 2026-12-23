@@ -80,9 +80,18 @@ pub fn blank_comments(src: &str) -> String {
         } else if b[i] == b'"' {
             i += 1;
             while i < b.len() && b[i] != b'"' && b[i] != b'\n' {
-                i += if b[i] == b'\\' { 2 } else { 1 };
+                if b[i] == b'\\' {
+                    i += 1;
+                    if i < b.len() && b[i] != b'\n' {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
             }
-            i += 1;
+            if i < b.len() && b[i] == b'"' {
+                i += 1;
+            }
         } else {
             i += 1;
         }

@@ -573,3 +573,44 @@ fn resolve_cfg_path_and_read_cfg_text() {
     assert_eq!(mono_cfg, spec);
     assert_eq!(read_cfg_text(&mono_cfg).unwrap(), "INIT Init\nNEXT Next");
 }
+
+#[test]
+fn both_readers_decode_the_six_escapes_identically() {
+    use tlx_front::ast::{ExprKind, FileId, Unit};
+    use tlx_front::parse::parse_module;
+
+    const SIX: &str = r#""a\"b\\c\nd\te\rf\fg""#;
+    const SIX_DECODED: &str = "a\"b\\c\nd\te\rf\u{c}g";
+
+    let cfg = parse_cfg(&format!("CONSTANT Name = {SIX}")).unwrap();
+    let [ConstBinding::Value { value: CfgValue::Str(s), .. }] = &cfg.constants[..] else {
+        panic!("unexpected cfg constants: {:?}", cfg.constants);
+    };
+    assert_eq!(s, SIX_DECODED);
+
+    let m = parse_module(&format!("---- MODULE T ----\nX == {SIX}\n====\n"), FileId(0)).unwrap();
+    let [Unit::OpDef(d)] = &m.units[..] else { panic!("unexpected units: {:?}", m.units) };
+    let ExprKind::Str(s) = &*d.body.kind else { panic!("unexpected body: {:?}", d.body.kind) };
+    assert_eq!(&**s, SIX_DECODED);
+}
+
+#[test]
+fn each_reader_reports_the_unknown_escape_its_own_way() {
+    use tlx_front::ast::FileId;
+    use tlx_front::parse::parse_module;
+    use tlx_front::Diagnostic;
+
+    const UNKNOWN: &str = r#""a\qb""#;
+    const CFG_INVALID_ESCAPE: &str = r#"1:19: invalid escape sequence in string literal (expected one of \" \\ \n \t \r \f)"#;
+    const TLA_UNKNOWN_ESCAPE: &str = r#"2:6: unknown string escape `\q`"#;
+
+    let cfg_errs: Vec<String> = parse_cfg(&format!("CONSTANT Name = {UNKNOWN}")).unwrap_err().iter().map(Diagnostic::to_string).collect();
+    assert_eq!(cfg_errs, [CFG_INVALID_ESCAPE.to_string()]);
+
+    let tla_errs: Vec<String> = parse_module(&format!("---- MODULE T ----\nX == {UNKNOWN}\n====\n"), FileId(0))
+        .unwrap_err()
+        .iter()
+        .map(Diagnostic::to_string)
+        .collect();
+    assert_eq!(tla_errs, [TLA_UNKNOWN_ESCAPE.to_string()]);
+}

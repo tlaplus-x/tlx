@@ -1,5 +1,6 @@
 //! Shared, conservative totality & finite-shape gate for all automatic symmetry
-//! certificate engines (`keyed`, `erased`, `equiv_sym`, and `choose_sym`).
+//! certificate engines (`equiv_sym`, `choose_sym`, `fresh_alloc_sym`, and
+//! composed projection × symmetry certificates).
 //!
 //! In `tlx`/TLC semantics, short-circuiting over a symmetric key set (`\E`, `\A`,
 //! `f = g`, `f # g`, `CHOOSE`) makes any runtime evaluation error order-dependent.
@@ -297,6 +298,77 @@ fn check_observations_total_inner(
         }
     }
     true
+}
+
+/// Build a `TotalityChecker` configured for age-projection guarded-filter
+/// totality checks (mathematical `clock` comparisons and unbounded sequence
+/// lengths) regardless of whether the spec carries `CONSTRAINT` clauses.
+pub(crate) fn build_age_totality_checker<'a>(
+    program: &'a Program,
+    cfg: &'a Config,
+    empty_keys: &'a MovedKeys,
+    init: &Expr,
+    next: &Expr,
+    clock: VarId,
+) -> Option<TotalityChecker<'a>> {
+    let empty_spec = super::CheckSpec::default();
+    let (init_norm, next_norm, _, consts, rec_ops) = normalize_for_totality(program, cfg, init, next, empty_spec)?;
+    let mut checker = TotalityChecker::with_const_info_and_rec_ops(program, &[], empty_keys, consts, &init_norm, &next_norm, None, rec_ops);
+    checker.allow_unbounded_seq_len = true;
+    checker.age_clock = Some(clock);
+    Some(checker)
+}
+
+fn shape_from_atom(atom: &super::domain::Atom) -> Shape {
+    use super::domain::Atom;
+    match atom {
+        Atom::Num(n) => i32::try_from(*n).map_or(Shape::Int(None), |v| Shape::Int(Some((v, v)))),
+        Atom::Str(s) => Shape::Str { groups: 0, unmoved: Some(Arc::new([s.clone()].into())) },
+        Atom::Bool(_) => Shape::Bool,
+        Atom::Model(m) => Shape::Model { groups: 0, mv_type: MvType::of_name(m), unmoved: Some(Arc::new([m.clone()].into())) },
+    }
+}
+
+fn shape_exact_atom_card(s: &Shape) -> Option<u64> {
+    match s {
+        Shape::Bottom => Some(0),
+        Shape::Bool => Some(2),
+        Shape::Int(Some((lo, hi))) if lo <= hi => Some((i64::from(*hi) - i64::from(*lo) + 1) as u64),
+        Shape::Str { groups: 0, unmoved: Some(ss) } => Some(ss.len() as u64),
+        Shape::Model { groups: 0, unmoved: Some(ms), .. } => Some(ms.len() as u64),
+        Shape::Union(ms) => ms.iter().try_fold(0u64, |acc, m| acc.checked_add(shape_exact_atom_card(m)?)),
+        _ => None,
+    }
+}
+
+fn shape_from_domain(dom: &super::domain::Domain) -> Shape {
+    use super::domain::Domain;
+    match dom {
+        Domain::Bottom => Shape::Bottom,
+        Domain::Top => Shape::Top,
+        Domain::Atoms(atoms) => atoms.iter().fold(Shape::Bottom, |acc, a| join_shape(&acc, &shape_from_atom(a))),
+        Domain::Integer(_) => Shape::Int(None),
+        Domain::Set(elem) => Shape::Set { elem: Box::new(shape_from_domain(elem)), finite: false, max_card: None },
+        Domain::Seq(elem) => Shape::Seq { elem: Box::new(shape_from_domain(elem)), min_len: 0, max_len: None },
+        Domain::Record(fs) => Shape::Record(Arc::new(fs.iter().map(|(k, v)| (k.clone(), shape_from_domain(v))).collect())),
+        Domain::Records(rs) => rs.iter().fold(Shape::Bottom, |acc, r| {
+            let rec = Shape::Record(Arc::new(r.iter().map(|(k, v)| (k.clone(), shape_from_domain(v))).collect()));
+            join_shape(&acc, &rec)
+        }),
+        Domain::Function(ks, r) => {
+            let dom_shape = shape_from_domain(&Domain::Atoms(ks.clone()));
+            let exact_dom = shape_exact_atom_card(&dom_shape) == Some(ks.len() as u64);
+            Shape::Func {
+                dom: Box::new(dom_shape),
+                exact_dom,
+                range: Box::new(shape_from_domain(r)),
+                max_dom: u32::try_from(ks.len()).ok(),
+            }
+        }
+        Domain::Mapping(r) => {
+            Shape::Func { dom: Box::new(Shape::Top), exact_dom: false, range: Box::new(shape_from_domain(r)), max_dom: None }
+        }
+    }
 }
 
 /// Build and run the shared `TotalityChecker` for `choose_sym` on its already-normalized
@@ -662,6 +734,69 @@ impl<'a> TotalityChecker<'a> {
     pub(crate) fn check_form_total(&self, e: &Expr, allow_prime: bool, in_prime: bool, env: &CheckEnv) -> bool {
         let mut steps = MAX_STEPS;
         self.check_form(e, allow_prime, in_prime, env, &mut steps)
+    }
+
+    /// Check whether a guarded `SetFilter` `{local \in bound.set : pred}` (evaluated
+    /// across `keys` by age projection's `Test.select`) is strictly total without
+    /// any enclosing `IF`/short-circuit guard, reusing `check_form_total` and
+    /// `check_expr_total_shape` with the age clock, bound key shapes, and any
+    /// age/history-certified total Boolean reads.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn check_age_guarded_filter(
+        &self,
+        bound: &Bound,
+        pred: &Expr,
+        branch_locals: &super::domain::Locals,
+        scope: &[(LocalId, super::domain::Atom)],
+        keys: &[super::domain::Atom],
+        exact: bool,
+        mut is_total_bool_read: impl FnMut(&Expr) -> bool,
+    ) -> bool {
+        let BoundVars::Many(ids) = &bound.vars else { return false };
+        let [local] = ids.as_slice() else { return false };
+        let mut env = CheckEnv::default();
+        let mut fresh_id = local.0.max(super::max_local(pred)).max(super::max_local(&bound.set));
+        for (id, dom) in branch_locals {
+            fresh_id = fresh_id.max(id.0);
+            env.locals.insert(*id, shape_from_domain(dom));
+        }
+        for (id, atom) in scope {
+            fresh_id = fresh_id.max(id.0);
+            env.locals.insert(*id, shape_from_atom(atom));
+        }
+        let Some(bool_local) = fresh_id.checked_add(1).map(LocalId) else { return false };
+        env.locals.insert(bool_local, Shape::Bool);
+        fn mask_total_reads(e: &Expr, hole: LocalId, is_total: &mut impl FnMut(&Expr) -> bool) -> Expr {
+            if is_total(e) {
+                return Expr::new(ExprKind::Local(hole), e.span);
+            }
+            let mut out = e.clone();
+            crate::visit::children_mut(&mut out, &mut |c| *c = mask_total_reads(c, hole, is_total));
+            out
+        }
+        let span = pred.span;
+        let bound_set = if exact { bound.set.clone() } else { mask_total_reads(&bound.set, bool_local, &mut is_total_bool_read) };
+        let pred = mask_total_reads(pred, bool_local, &mut is_total_bool_read);
+        if !exact {
+            let mut steps = MAX_STEPS;
+            if self.check_enumerable_set(&bound_set, false, false, &env, &mut steps).is_none() {
+                return false;
+            }
+        }
+        let check_expr = if exact {
+            pred
+        } else {
+            let member = Expr::new(
+                ExprKind::Builtin { op: crate::builtins::Builtin::In, args: vec![Expr::new(ExprKind::Local(*local), span), bound_set] },
+                span,
+            );
+            Expr::new(ExprKind::And(vec![member, pred]), span)
+        };
+        keys.iter().all(|key| {
+            let mut key_env = env.clone();
+            key_env.locals.insert(*local, shape_from_atom(key));
+            self.check_form_total(&check_expr, false, false, &key_env)
+        })
     }
 
     /// Check an action expression appearing inside `ENABLED(e)`: verifies strict

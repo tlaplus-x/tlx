@@ -571,7 +571,7 @@ mod const_subst_tests {
     use super::*;
     use crate::builtins::Builtin as B;
     use crate::hir::{DefKind, OpRef, Span};
-    use crate::optimize::phase::{normalize, SymNormalizer};
+    use crate::optimize::phase::SymNormalizer;
     use tlx_front::cfg::parse_cfg;
 
     #[test]
@@ -591,7 +591,7 @@ mod const_subst_tests {
             &cfg,
             &good,
             &[],
-            |c| normalize::Normalizer::expand_declared_const_subst(&program, &cfg, c),
+            |c| SymNormalizer::for_phase_with_config(&program, &cfg).expand_declared_const_subst(c),
             |_, _, _| None,
             dummy_cert.clone(),
         )
@@ -610,7 +610,7 @@ mod const_subst_tests {
             &cfg,
             &good,
             &[],
-            |c| normalize::Normalizer::expand_declared_const_subst(&program, &cfg, c),
+            |c| SymNormalizer::for_phase_with_config(&program, &cfg).expand_declared_const_subst(c),
             |_, _, _| None,
             constrained_cert,
         )
@@ -625,7 +625,7 @@ mod const_subst_tests {
             &cfg,
             &bad,
             &[],
-            |c| normalize::Normalizer::expand_declared_const_subst(&program, &cfg, c),
+            |c| SymNormalizer::for_phase_with_config(&program, &cfg).expand_declared_const_subst(c),
             |_, _, _| None,
             dummy_cert,
         )
@@ -656,7 +656,7 @@ mod const_subst_tests {
             &BTreeMap::new(),
             std::slice::from_ref(&good_override),
             |_| None,
-            |module, name, args| normalize::Normalizer::expand_declared_override(&program, &cfg, module, name, args),
+            |module, name, args| SymNormalizer::for_phase_with_config(&program, &cfg).expand_declared_override(module, name, args),
             composed_constrained.clone(),
         )
         .expect("composed constrained certificate with matching override must succeed");
@@ -678,7 +678,7 @@ mod const_subst_tests {
             &BTreeMap::new(),
             &[bad_override],
             |_| None,
-            |module, name, args| normalize::Normalizer::expand_declared_override(&program, &cfg, module, name, args),
+            |module, name, args| SymNormalizer::for_phase_with_config(&program, &cfg).expand_declared_override(module, name, args),
             composed_constrained.clone(),
         )
         .is_none());
@@ -693,7 +693,7 @@ mod const_subst_tests {
             &BTreeMap::new(),
             &over_cap,
             |_| None,
-            |module, name, args| normalize::Normalizer::expand_declared_override(&program, &cfg, module, name, args),
+            |module, name, args| SymNormalizer::for_phase_with_config(&program, &cfg).expand_declared_override(module, name, args),
             composed_constrained,
         )
         .is_none());
@@ -723,21 +723,21 @@ Next == x' = x
         let cid = ConstId(0);
         let did = ConstId(1);
 
-        let repr_many = normalize::Normalizer::expand_declared_const_subst(&program, &cm, cid).unwrap();
-        let repr_tuple = normalize::Normalizer::expand_declared_const_subst(&program, &ct, cid).unwrap();
+        let repr_many = SymNormalizer::for_phase_with_config(&program, &cm).expand_declared_const_subst(cid).unwrap();
+        let repr_tuple = SymNormalizer::for_phase_with_config(&program, &ct).expand_declared_const_subst(cid).unwrap();
         assert_ne!(repr_many, repr_tuple, "Many vs Tuple binders must not conflate: {repr_many}");
         assert!(repr_many.contains("Many("), "{repr_many}");
         assert!(repr_tuple.contains("Tuple("), "{repr_tuple}");
 
         // CHOOSE binder variants must also remain distinct.
-        let mut n = normalize::Normalizer::with_config(&program, &cm);
+        let mut n = SymNormalizer::for_phase_with_config(&program, &cm);
         let def = |name: &str| {
             let d = program.defs.iter().find(|d| &*d.name == name).unwrap();
             let DefKind::Op(e) = &d.kind else { panic!() };
             e.clone()
         };
-        let cm_repr = canonical_expr_repr(&program, &n.root(&def("ChooseMany")).unwrap()).unwrap();
-        let ct_repr = canonical_expr_repr(&program, &n.root(&def("ChooseTuple")).unwrap()).unwrap();
+        let cm_repr = canonical_expr_repr(&program, &n.normalize(&def("ChooseMany")).unwrap()).unwrap();
+        let ct_repr = canonical_expr_repr(&program, &n.normalize(&def("ChooseTuple")).unwrap()).unwrap();
         assert_ne!(cm_repr, ct_repr);
         assert!(cm_repr.contains("Choose(") && cm_repr.contains("Many("), "{cm_repr}");
         assert!(ct_repr.contains("Choose(") && ct_repr.contains("Tuple("), "{ct_repr}");
@@ -749,7 +749,7 @@ Next == x' = x
             &cm,
             &BTreeMap::from([(cid, repr_tuple.clone())]),
             &[],
-            |c| normalize::Normalizer::expand_declared_const_subst(&program, &cm, c),
+            |c| SymNormalizer::for_phase_with_config(&program, &cm).expand_declared_const_subst(c),
             |_, _, _| None,
             dummy_cert.clone(),
         )
@@ -759,21 +759,21 @@ Next == x' = x
             &ct,
             &BTreeMap::from([(cid, repr_many.clone())]),
             &[],
-            |c| normalize::Normalizer::expand_declared_const_subst(&program, &ct, c),
+            |c| SymNormalizer::for_phase_with_config(&program, &ct).expand_declared_const_subst(c),
             |_, _, _| None,
             dummy_cert.clone(),
         )
         .is_none());
 
         // Builtin `D <- Nat` MUST resolve to `Builtin(Nat)`, never the placeholder `SetEnum()`.
-        let nat_repr = normalize::Normalizer::expand_declared_const_subst(&program, &cm, did).unwrap();
+        let nat_repr = SymNormalizer::for_phase_with_config(&program, &cm).expand_declared_const_subst(did).unwrap();
         assert_eq!(nat_repr, "Builtin(Nat)");
         assert!(attach_const_subst_obligation(
             &program,
             &cm,
             &BTreeMap::from([(did, "SetEnum()".to_owned())]),
             &[],
-            |c| normalize::Normalizer::expand_declared_const_subst(&program, &cm, c),
+            |c| SymNormalizer::for_phase_with_config(&program, &cm).expand_declared_const_subst(c),
             |_, _, _| None,
             dummy_cert,
         )
@@ -880,7 +880,7 @@ Next == x' = x
             &cfg,
             &at_cap,
             &[],
-            |c| normalize::Normalizer::expand_declared_const_subst(&program, &cfg, c),
+            |c| SymNormalizer::for_phase_with_config(&program, &cfg).expand_declared_const_subst(c),
             |_, _, _| None,
             cert.clone(),
         )
@@ -893,7 +893,7 @@ Next == x' = x
             &cfg,
             &over_cap,
             &[],
-            |c| normalize::Normalizer::expand_declared_const_subst(&program, &cfg, c),
+            |c| SymNormalizer::for_phase_with_config(&program, &cfg).expand_declared_const_subst(c),
             |_, _, _| None,
             cert,
         )

@@ -14,38 +14,12 @@ use std::collections::HashMap;
 use tlx_front::cfg::Config;
 
 use crate::hir::*;
-use crate::optimize::phase::choose_sym::expr_has_choose;
 use crate::optimize::phase::equiv_sym::lower::LowerCtx;
 use crate::optimize::phase::equiv_sym::{collect_const_bindings, validate_subgroup, AtomKey, ConstOracle, GroupInfo, GroupMask, MovedKeys};
 use crate::optimize::phase::sym_norm::SymNormalizer;
 use crate::optimize::phase::sym_totality::{collect_const_info, TotalityChecker};
-use crate::optimize::phase::{cfg_constants_supported_with_value_defs, CheckSpec, SymGroup, SymGroupKind, SymSubgroup};
+use crate::optimize::phase::{cfg_constants_supported_with_value_defs, expr_has_choose, CheckSpec, SymGroup, SymGroupKind, SymSubgroup};
 use crate::Program;
-
-fn full_sym_subgroup(groups: &[SymGroup]) -> Option<SymSubgroup> {
-    if groups.is_empty() {
-        return None;
-    }
-    let id_tables: Vec<Vec<usize>> = groups.iter().map(|g| (0..g.keys.len()).collect()).collect();
-    let mut generators = Vec::new();
-    for (gi, g) in groups.iter().enumerate() {
-        let n = g.keys.len();
-        if n < 2 {
-            return None;
-        }
-        let mut swap = id_tables.clone();
-        swap[gi].swap(0, 1);
-        generators.push(swap);
-        if n >= 3 {
-            let mut cycle = id_tables.clone();
-            let mut cyc: Vec<usize> = (1..n).collect();
-            cyc.push(0);
-            cycle[gi] = cyc;
-            generators.push(cycle);
-        }
-    }
-    Some(SymSubgroup { groups: groups.to_vec(), generators })
-}
 
 /// Generate a connected `GeneratedFreshAllocSymmetry` Lean certificate for a
 /// full product of `Model` / `Str` permutation groups (with optional omitting
@@ -61,7 +35,7 @@ pub fn fresh_alloc_symmetry_certificate_with_spec(
     retained_vars: Option<&[VarId]>,
     oracle: Option<&dyn ConstOracle>,
 ) -> Option<String> {
-    let sg = full_sym_subgroup(groups)?;
+    let sg = SymSubgroup::from_full_groups(groups)?;
     fresh_alloc_subgroup_symmetry_certificate_with_spec(program, cfg, init, next, spec, &sg, retained_vars, oracle)
 }
 

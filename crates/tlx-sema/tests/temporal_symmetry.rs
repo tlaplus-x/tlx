@@ -7,40 +7,21 @@
 //! negative soundness rejections, and Lean 4 + `proofs/check_generated.py --negative`
 //! kernel verification.
 
-use tlx_front::cfg::{parse_cfg, Config};
+use super::{
+    angle_action, load_with_cfg as load, model_groups, root_call as def_call, temporal_subgroup_symmetry_certificate_with_spec_and_layout,
+    temporal_symmetry_certificate_with_typed_groups_and_layout, verify_lean, RULES_LEAN, TEMPORAL_THEOREMS,
+};
+use tlx_front::cfg::Config;
 use tlx_sema::{
     builtins::Builtin as B,
-    hir::{DefId, Expr, ExprKind, OpRef, Span, VarId},
-    optimize::{
-        projection_lean, temporal_subgroup_symmetry_certificate_with_spec_and_layout, temporal_symmetry_certificate_with_spec,
-        temporal_symmetry_certificate_with_typed_groups_and_layout, CheckSpec, SymGroup, SymSubgroup, TemporalFairness, TemporalSpec,
-    },
+    hir::{Expr, ExprKind, Span, VarId},
+    optimize::{projection_lean, CheckSpec, SymGroup, SymSubgroup, TemporalFairness, TemporalSpec},
     Program,
 };
-
-const RULES_LEAN: &str = include_str!("../src/optimize/Rules.lean");
-
-fn load(name: &str, tla: &str, cfg_src: &str) -> (Program, Config) {
-    let dir = tlx_testkit::TempDir::with_spec(name, tla, cfg_src);
-    let mut program = Program::load(&dir.join(format!("{name}.tla")), &[]).unwrap();
-    program.resolve_all_root();
-    let cfg = parse_cfg(cfg_src).unwrap();
-    (program, cfg)
-}
-
-fn def_call(program: &Program, name: &str) -> Expr {
-    let idx = program.defs.iter().position(|d| &*d.name == name).unwrap_or_else(|| panic!("missing def {name}"));
-    Expr::new(ExprKind::Apply { op: OpRef::Def(DefId(idx as u32)), args: vec![] }, program.defs[idx].span)
-}
 
 fn var_expr(program: &Program, name: &str) -> Expr {
     let idx = program.vars.iter().position(|v| &*v.name == name).unwrap_or_else(|| panic!("missing var {name}"));
     Expr::new(ExprKind::Var(VarId(idx as u32)), program.vars[idx].span)
-}
-
-fn angle_action(action: Expr, sub: Expr) -> Expr {
-    let span = action.span;
-    Expr::new(ExprKind::AngleAction { action, sub }, span)
 }
 
 fn enabled_expr(inner: Expr) -> Expr {
@@ -49,45 +30,20 @@ fn enabled_expr(inner: Expr) -> Expr {
 }
 
 fn assert_temporal_markers(cert: &str, namespace: &str) {
-    for needle in [
-        format!("namespace TlxOptimization.{namespace}\n"),
-        "theorem certificate :".to_string(),
-        "theorem optimization_correct :".to_string(),
-        "theorem specification_correct :".to_string(),
-        "theorem counterexample_lifts".to_string(),
-        "theorem deadlock_preserved".to_string(),
-        "theorem orbit_key_equivalent".to_string(),
-        "theorem trace_projects".to_string(),
-        "theorem quotient_trace_lifts".to_string(),
-        "theorem temporal_optimization_correct".to_string(),
-        "theorem quotient_lasso_lifts".to_string(),
-        "theorem orbit_finite".to_string(),
-        "#print axioms temporal_optimization_correct".to_string(),
-        "#print axioms quotient_lasso_lifts".to_string(),
-        "#print axioms orbit_finite".to_string(),
-    ] {
-        assert!(cert.contains(&needle), "missing `{needle}` in {namespace}");
+    assert!(cert.contains(&format!("namespace TlxOptimization.{namespace}\n")), "missing namespace {namespace}");
+    for thm in TEMPORAL_THEOREMS {
+        assert!(cert.contains(&format!("theorem {thm}")), "missing `theorem {thm}` in {namespace}");
+    }
+    for ax in ["temporal_optimization_correct", "quotient_lasso_lifts", "orbit_finite"] {
+        assert!(cert.contains(&format!("#print axioms {ax}")), "missing `#print axioms {ax}` in {namespace}");
     }
     assert!(!cert.contains("sorry"), "{namespace} must not contain sorry");
 }
 
 fn verify_lean_if_available(label: &str, cert: &str, extra_theorems: &[&str]) {
-    let standalone = format!("{RULES_LEAN}\n{cert}");
-    let mut theorems = vec![
-        "certificate",
-        "optimization_correct",
-        "specification_correct",
-        "counterexample_lifts",
-        "deadlock_preserved",
-        "orbit_key_equivalent",
-        "trace_projects",
-        "quotient_trace_lifts",
-        "temporal_optimization_correct",
-        "quotient_lasso_lifts",
-        "orbit_finite",
-    ];
+    let mut theorems = TEMPORAL_THEOREMS.to_vec();
     theorems.extend_from_slice(extra_theorems);
-    tlx_testkit::lean::verify_standalone_if_available(label, &standalone, &theorems);
+    verify_lean(label, cert, &theorems);
 }
 
 fn fixture_model_constrained_temporal() -> (Program, Config, String) {
@@ -198,20 +154,16 @@ AnyStep == \E p \in Proc : Step(p)
 "#;
     let cfg_src = "CONSTANTS Proc = {\"p1\", \"p2\", \"p3\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
     let (p, cfg) = load("TemporalStr", tla, cfg_src);
-    let init = def_call(&p, "Init");
-    let next = def_call(&p, "Next");
-    let invs = [def_call(&p, "Inv")];
-    let pc_var = Expr::new(ExprKind::Var(tlx_sema::hir::VarId(0)), Span::default());
-    let wf_step = angle_action(def_call(&p, "AnyStep"), pc_var);
-    let state_atoms = [def_call(&p, "AllDone")];
-    let action_atoms = [wf_step.clone()];
+    let [init, next, inv] = super::std_roots(&p);
+    let wf_step = angle_action(def_call(&p, "AnyStep"), Expr::new(ExprKind::Var(tlx_sema::hir::VarId(0)), Span::default()));
+    let (state_atoms, action_atoms) = ([def_call(&p, "AllDone")], [wf_step.clone()]);
     let fairness = [TemporalFairness { strong: false, step: &wf_step, enabled_pred: None }];
     let certified = temporal_symmetry_certificate_with_typed_groups_and_layout(
         &p,
         &cfg,
         &init,
         &next,
-        CheckSpec::invariants_only(&invs),
+        CheckSpec::invariants_only(&[inv]),
         TemporalSpec { state_atoms: &state_atoms, action_atoms: &action_atoms, fairness: &fairness },
         &[SymGroup::str(vec!["p1".into(), "p2".into(), "p3".into()])],
     )
@@ -246,21 +198,17 @@ StepAny == \E p \in Proc : Step(p)
 "#;
     let cfg_src = "CONSTANTS Proc = {1, 2, 3}\n Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
     let (p, cfg) = load("TemporalIntScalarset", tla, cfg_src);
-    let init = def_call(&p, "Init");
-    let next = def_call(&p, "Next");
-    let vars = def_call(&p, "vars");
-    let invs = [def_call(&p, "Inv")];
-    let wf_step = angle_action(def_call(&p, "StepAny"), vars);
+    let [init, next, inv] = super::std_roots(&p);
+    let wf_step = angle_action(def_call(&p, "StepAny"), def_call(&p, "vars"));
     let wf_en = enabled_expr(wf_step.clone());
-    let state_atoms = [def_call(&p, "Done")];
-    let action_atoms = [wf_step.clone()];
+    let (state_atoms, action_atoms) = ([def_call(&p, "Done")], [wf_step.clone()]);
     let fairness = [TemporalFairness { strong: false, step: &wf_step, enabled_pred: Some(&wf_en) }];
     let certified = temporal_symmetry_certificate_with_typed_groups_and_layout(
         &p,
         &cfg,
         &init,
         &next,
-        CheckSpec::invariants_only(&invs),
+        CheckSpec::invariants_only(&[inv]),
         TemporalSpec { state_atoms: &state_atoms, action_atoms: &action_atoms, fairness: &fairness },
         &[SymGroup::int(vec![1, 2, 3])],
     )
@@ -293,15 +241,11 @@ MoveAny == \E m \in Node : Move(m)
 "#;
     let cfg_src = "CONSTANTS Node = {n1, n2, n3, n4}\n n1 = n1\n n2 = n2\n n3 = n3\n n4 = n4\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
     let (p, cfg) = load("TemporalRingSubgroup", tla, cfg_src);
-    let init = def_call(&p, "Init");
-    let next = def_call(&p, "Next");
+    let [init, next, inv] = super::std_roots(&p);
     let vars = def_call(&p, "vars");
-    let invs = [def_call(&p, "Inv")];
-    let wf_step = angle_action(def_call(&p, "MoveAny"), vars.clone());
-    let sf_step = angle_action(def_call(&p, "Reset"), vars);
+    let (wf_step, sf_step) = (angle_action(def_call(&p, "MoveAny"), vars.clone()), angle_action(def_call(&p, "Reset"), vars));
     let sf_en = enabled_expr(sf_step.clone());
-    let state_atoms = [def_call(&p, "AllVisited")];
-    let action_atoms = [wf_step.clone()];
+    let (state_atoms, action_atoms) = ([def_call(&p, "AllVisited")], [wf_step.clone()]);
     let fairness = [
         TemporalFairness { strong: false, step: &wf_step, enabled_pred: None },
         TemporalFairness { strong: true, step: &sf_step, enabled_pred: Some(&sf_en) },
@@ -312,7 +256,7 @@ MoveAny == \E m \in Node : Move(m)
         &cfg,
         &init,
         &next,
-        CheckSpec::invariants_only(&invs),
+        CheckSpec::invariants_only(&[inv]),
         TemporalSpec { state_atoms: &state_atoms, action_atoms: &action_atoms, fairness: &fairness },
         &sub,
     )
@@ -352,25 +296,11 @@ AllActive == active = Client
 AcquireAny == \E c \in Client, k \in Key : Acquire(c, k)
 ====
 "#;
-    let cfg_src = "\
-CONSTANTS
-  Client = {c1, c2, c3}
-  Key = {1, 2, 3}
-  c1 = c1
-  c2 = c2
-  c3 = c3
-INIT Init
-NEXT Next
-INVARIANT Inv
-";
+    let cfg_src = "CONSTANTS Client = {c1, c2, c3}\n Key = {1, 2, 3}\n c1 = c1\n c2 = c2\n c3 = c3\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
     let (p, cfg) = load("TemporalCoupledIntSubgroup", tla, cfg_src);
-    let init = def_call(&p, "Init");
-    let next = def_call(&p, "Next");
-    let vars = def_call(&p, "vars");
-    let invs = [def_call(&p, "Inv")];
-    let wf_step = angle_action(def_call(&p, "AcquireAny"), vars);
-    let state_atoms = [def_call(&p, "AllActive")];
-    let action_atoms = [wf_step.clone()];
+    let [init, next, inv] = super::std_roots(&p);
+    let wf_step = angle_action(def_call(&p, "AcquireAny"), def_call(&p, "vars"));
+    let (state_atoms, action_atoms) = ([def_call(&p, "AllActive")], [wf_step.clone()]);
     let fairness = [TemporalFairness { strong: false, step: &wf_step, enabled_pred: None }];
     let coupled_s3 = SymSubgroup {
         groups: vec![SymGroup::model(vec!["c1".into(), "c2".into(), "c3".into()]), SymGroup::int(vec![1, 2, 3])],
@@ -381,7 +311,7 @@ INVARIANT Inv
         &cfg,
         &init,
         &next,
-        CheckSpec::invariants_only(&invs),
+        CheckSpec::invariants_only(&[inv]),
         TemporalSpec { state_atoms: &state_atoms, action_atoms: &action_atoms, fairness: &fairness },
         &coupled_s3,
     )
@@ -497,15 +427,16 @@ FairStep == \E r, q, p \in Proc : (r \in Proc /\ q # p) /\ (b = q /\ a = p) /\ (
         let state_atoms = [def_call(&p, "PropAtom")];
         let action_atoms = [step.clone()];
         let fairness = [TemporalFairness { strong: false, step: &step, enabled_pred: None }];
-        let cert = temporal_symmetry_certificate_with_spec(
+        let cert = temporal_symmetry_certificate_with_typed_groups_and_layout(
             &p,
             &cfg,
             &init,
             &next,
             CheckSpec::invariants_only(&invs),
             TemporalSpec { state_atoms: &state_atoms, action_atoms: &action_atoms, fairness: &fairness },
-            &groups,
+            &model_groups(&groups),
         )
+        .map(|c| c.certificate)
         .unwrap_or_else(|| panic!("{name} should certify under syntactic perturbation"));
         assert_temporal_markers(&cert, "GeneratedTemporalSymmetry");
     }

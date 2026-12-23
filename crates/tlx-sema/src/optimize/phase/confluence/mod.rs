@@ -30,7 +30,7 @@ use crate::hir::{Expr, ExprKind, LocalId};
 use crate::{visit, Program};
 
 use super::domain::{cfg_atom, Domains};
-use super::normalize::Normalizer;
+use super::sym_norm::SymNormalizer;
 use super::{branches, branches_with_if, cfg_constants_supported_with_value_defs, CheckSpec, ConstOracle, EvalCtx};
 
 const MAX_ACTIONS: usize = 128;
@@ -87,14 +87,14 @@ pub fn confluence_reduction_avoiding(
         return None;
     }
 
-    let mut expand = Normalizer::with_config(program, cfg);
-    let init_norm = expand.root(init)?;
-    let next_norm = expand.root(next)?;
-    let invs_norm: Vec<Expr> = spec.invariants.iter().map(|e| expand.root(e)).collect::<Option<_>>()?;
+    let mut expand = SymNormalizer::for_phase_with_config(program, cfg);
+    let init_norm = expand.normalize(init)?;
+    let next_norm = expand.normalize(next)?;
+    let invs_norm: Vec<Expr> = spec.invariants.iter().map(|e| expand.normalize(e)).collect::<Option<_>>()?;
 
     let mut norm_actions = Vec::with_capacity(actions.len());
     for act in actions {
-        let expr = expand.root(&act.expr)?;
+        let expr = expand.normalize(&act.expr)?;
         let mut aliases = BTreeMap::new();
         for (lid, val) in &act.bindings {
             let atom = cfg_atom(val)?;

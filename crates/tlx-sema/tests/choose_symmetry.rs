@@ -1,41 +1,32 @@
+use super::{
+    choose_symmetry_certificate_with_spec, load_single, root_call, symmetry_certificate, symmetry_certificate_with_typed_groups_and_layout,
+};
 use tlx_front::cfg::parse_cfg;
 use tlx_sema::{
-    hir::{Expr, ExprKind, OpRef, RootSymbol},
-    optimize::{
-        choose_symmetry_certificate, choose_symmetry_certificate_with_typed_groups, symmetry_certificate,
-        symmetry_certificate_with_typed_groups, CheckSpec, SymGroup,
-    },
-    Program,
+    hir::Expr,
+    optimize::{choose_symmetry_certificate_with_typed_groups, CheckSpec, SymGroup},
 };
 
+fn with_roots<R>(
+    name: &str,
+    spec: &str,
+    cfg: &str,
+    inv_names: &[&str],
+    f: impl FnOnce(&tlx_sema::Program, &tlx_front::cfg::Config, &Expr, &Expr, &[Expr]) -> R,
+) -> R {
+    let p = load_single(name, spec);
+    let obs: Vec<Expr> = inv_names.iter().map(|n| root_call(&p, n)).collect();
+    f(&p, &parse_cfg(cfg).unwrap(), &root_call(&p, "Init"), &root_call(&p, "Next"), &obs)
+}
+
 fn choose_cert_with_invs(name: &str, spec: &str, cfg: &str, inv_names: &[&str], groups: &[Vec<String>]) -> Option<String> {
-    let dir = tlx_testkit::TempDir::new("choose-sym-sema-direct");
-    let path = dir.write(&format!("{name}.tla"), spec);
-    let mut p = Program::load(&path, &[]).unwrap();
-    p.resolve_all_root();
-    let mut root_expr = |root: &str| {
-        let Some(RootSymbol::Def(id)) = p.lookup_root(root) else { panic!("missing {root}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    };
-    let init = root_expr("Init");
-    let next = root_expr("Next");
-    let obs: Vec<Expr> = inv_names.iter().map(|n| root_expr(n)).collect();
-    choose_symmetry_certificate(&p, &parse_cfg(cfg).unwrap(), &init, &next, &obs, groups)
+    with_roots(name, spec, cfg, inv_names, |p, c, i, n, o| {
+        choose_symmetry_certificate_with_spec(p, c, i, n, CheckSpec::invariants_only(o), groups)
+    })
 }
 
 fn cert_with_invs(name: &str, spec: &str, cfg: &str, inv_names: &[&str], groups: &[Vec<String>]) -> Option<String> {
-    let dir = tlx_testkit::TempDir::new("choose-sym-sema");
-    let path = dir.write(&format!("{name}.tla"), spec);
-    let mut p = Program::load(&path, &[]).unwrap();
-    p.resolve_all_root();
-    let mut root_expr = |root: &str| {
-        let Some(RootSymbol::Def(id)) = p.lookup_root(root) else { panic!("missing {root}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    };
-    let init = root_expr("Init");
-    let next = root_expr("Next");
-    let obs: Vec<Expr> = inv_names.iter().map(|n| root_expr(n)).collect();
-    symmetry_certificate(&p, &parse_cfg(cfg).unwrap(), &init, &next, &obs, groups)
+    with_roots(name, spec, cfg, inv_names, |p, c, i, n, o| symmetry_certificate(p, c, i, n, o, groups))
 }
 
 fn cert(spec: &str) -> Option<String> {
@@ -68,9 +59,7 @@ fn choose_sym_showcase_emits_inductive_leader_uniform_msg_and_fold_proof() {
     }
 }
 
-#[test]
-fn cigarette_smokers_pattern_emits_choose_one_and_cardinal_proof() {
-    let spec = r#"---- MODULE Smokers ----
+const SMOKERS_SPEC: &str = r#"---- MODULE Smokers ----
 EXTENDS Integers, FiniteSets
 CONSTANT Ingredients, Offers
 VARIABLES smokers, dealer
@@ -90,6 +79,10 @@ Next == startSmoking \/ stopSmoking
 AtMostOne == Cardinality({r \in Ingredients : smokers[r].smoking}) <= 1
 ====
 "#;
+
+#[test]
+fn cigarette_smokers_pattern_emits_choose_one_and_cardinal_proof() {
+    let spec = SMOKERS_SPEC;
     let cfg = "CONSTANTS\n  Ingredients = {matches, paper, tobacco}\n  Offers = {{matches, paper}, {matches, tobacco}, {paper, tobacco}}\nINIT Init\nNEXT Next\nINVARIANTS TypeOK AtMostOne\n";
     let proof = cert_with_invs("Smokers", spec, cfg, &["TypeOK", "AtMostOne"], &[vec!["matches".into(), "paper".into(), "tobacco".into()]])
         .unwrap();
@@ -724,19 +717,9 @@ Inv == (CHOOSE m \in msgs : TRUE).val = 7
 }
 
 fn typed_choose_cert(name: &str, spec: &str, cfg: &str, inv_names: &[&str], groups: &[SymGroup]) -> Option<String> {
-    let dir = tlx_testkit::TempDir::new("choose-sym-typed");
-    let path = dir.write(&format!("{name}.tla"), spec);
-    let mut p = Program::load(&path, &[]).unwrap();
-    p.resolve_all_root();
-    let mut root_expr = |root: &str| {
-        let Some(RootSymbol::Def(id)) = p.lookup_root(root) else { panic!("missing {root}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    };
-    let init = root_expr("Init");
-    let next = root_expr("Next");
-    let obs: Vec<Expr> = inv_names.iter().map(|n| root_expr(n)).collect();
-    choose_symmetry_certificate_with_typed_groups(&p, &parse_cfg(cfg).unwrap(), &init, &next, CheckSpec::invariants_only(&obs), groups)
-        .map(|c| c.lean)
+    with_roots(name, spec, cfg, inv_names, |p, c, i, n, o| {
+        choose_symmetry_certificate_with_typed_groups(p, c, i, n, CheckSpec::invariants_only(o), groups).map(|r| r.lean)
+    })
 }
 
 #[test]
@@ -757,29 +740,10 @@ fn opaque_string_scalarsets_certify_all_choose_patterns_and_refuse_capture() {
     }
 
     // Cigarette Smokers pattern with Str scalarset and exact k-subset family over Str!
-    let smokers_spec = r#"---- MODULE SmokersStr ----
-EXTENDS Integers, FiniteSets
-CONSTANT Ingredients, Offers
-VARIABLES smokers, dealer
-TypeOK == /\ smokers \in [Ingredients -> [smoking: BOOLEAN]]
-          /\ dealer \in Offers \/ dealer = {}
-ChooseOne(S, P(_)) == CHOOSE x \in S : P(x) /\ \A y \in S : P(y) => y = x
-Init == /\ smokers = [r \in Ingredients |-> [smoking |-> FALSE]]
-        /\ dealer \in Offers
-startSmoking == /\ dealer /= {}
-                /\ smokers' = [r \in Ingredients |-> [smoking |-> {r} \cup dealer = Ingredients]]
-                /\ dealer' = {}
-stopSmoking == /\ dealer = {}
-               /\ LET r == ChooseOne(Ingredients, LAMBDA x : smokers[x].smoking)
-                  IN smokers' = [smokers EXCEPT ![r].smoking = FALSE]
-               /\ dealer' \in Offers
-Next == startSmoking \/ stopSmoking
-AtMostOne == Cardinality({r \in Ingredients : smokers[r].smoking}) <= 1
-====
-"#;
+    let smokers_spec = SMOKERS_SPEC.replace("MODULE Smokers", "MODULE SmokersStr");
     let smokers_cfg = "CONSTANTS\n  Ingredients = {\"matches\", \"paper\", \"tobacco\"}\n  Offers = {{\"matches\", \"paper\"}, {\"matches\", \"tobacco\"}, {\"paper\", \"tobacco\"}}\nINIT Init\nNEXT Next\nINVARIANTS TypeOK AtMostOne\n";
     let ing_group = [SymGroup::str(vec!["matches".into(), "paper".into(), "tobacco".into()])];
-    let smokers_proof = typed_choose_cert("SmokersStr", smokers_spec, smokers_cfg, &["TypeOK", "AtMostOne"], &ing_group)
+    let smokers_proof = typed_choose_cert("SmokersStr", &smokers_spec, smokers_cfg, &["TypeOK", "AtMostOne"], &ing_group)
         .expect("Smokers with Str k-subset Offers should certify");
     assert!(smokers_proof.contains("namespace TlxOptimization.GeneratedChooseSymmetry"));
     assert!(smokers_proof.contains("UniqueKind.only"));
@@ -822,17 +786,10 @@ Inv == round = 0
             .to_string(),
         ),
     ] {
-        let dir = tlx_testkit::TempDir::new(label);
-        let path = dir.write(&format!("{mod_name}.tla"), &mutated);
-        let mut p = Program::load(&path, &[]).unwrap();
-        p.resolve_all_root();
-        let mut root_expr = |root: &str| {
-            let Some(RootSymbol::Def(id)) = p.lookup_root(root) else { panic!("missing {root}") };
-            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-        };
-        let init = root_expr("Init");
-        let next = root_expr("Next");
-        let inv = [root_expr("Inv")];
+        let p = load_single(mod_name, &mutated);
+        let init = root_call(&p, "Init");
+        let next = root_call(&p, "Next");
+        let inv = [root_call(&p, "Inv")];
         let parsed_cfg = parse_cfg(choose_cfg).unwrap();
         let check = CheckSpec::invariants_only(&inv);
         assert!(
@@ -840,7 +797,7 @@ Inv == round = 0
             "{label} must fail closed in choose_sym"
         );
         assert!(
-            symmetry_certificate_with_typed_groups(&p, &parsed_cfg, &init, &next, check, &str_procs).is_none(),
+            symmetry_certificate_with_typed_groups_and_layout(&p, &parsed_cfg, &init, &next, check, &str_procs).is_none(),
             "{label} must fail closed across all symmetry emitters"
         );
     }
@@ -848,30 +805,19 @@ Inv == round = 0
 
 #[test]
 fn choose_sym_eliminates_deterministic_enabled_in_next_and_invariants_only() {
-    let base_spec = r#"---- MODULE SmokersEnabled ----
-EXTENDS Integers, FiniteSets
-CONSTANT Ingredients, Offers
-VARIABLES smokers, dealer
-TypeOK == /\ smokers \in [Ingredients -> [smoking: BOOLEAN]]
-          /\ dealer \in Offers \/ dealer = {}
-ChooseOne(S, P(_)) == CHOOSE x \in S : P(x) /\ \A y \in S : P(y) => y = x
-CanClearDealer == /\ dealer /= {}
-                  /\ dealer' = {}
-                  /\ UNCHANGED smokers
-Init == /\ smokers = [r \in Ingredients |-> [smoking |-> FALSE]]
-        /\ dealer \in Offers
-startSmoking == /\ ENABLED CanClearDealer
-                /\ smokers' = [r \in Ingredients |-> [smoking |-> {r} \cup dealer = Ingredients]]
-                /\ dealer' = {}
-stopSmoking == /\ ~ENABLED CanClearDealer
-               /\ LET r == ChooseOne(Ingredients, LAMBDA x : smokers[x].smoking)
-                  IN smokers' = [smokers EXCEPT ![r].smoking = FALSE]
-               /\ dealer' \in Offers
-Next == startSmoking \/ stopSmoking
-AtMostOne == /\ Cardinality({r \in Ingredients : smokers[r].smoking}) <= 1
-             /\ (ENABLED CanClearDealer) \/ dealer = {}
-====
-"#;
+    let base_spec = SMOKERS_SPEC
+        .replace("MODULE Smokers", "MODULE SmokersEnabled")
+        .replace(
+            "Init ==",
+            "CanClearDealer == /\\ dealer /= {}\n                  /\\ dealer' = {}\n                  /\\ UNCHANGED smokers\nInit ==",
+        )
+        .replace("startSmoking == /\\ dealer /= {}", "startSmoking == /\\ ENABLED CanClearDealer")
+        .replace("stopSmoking == /\\ dealer = {}", "stopSmoking == /\\ ~ENABLED CanClearDealer")
+        .replace(
+            "AtMostOne == Cardinality({r \\in Ingredients : smokers[r].smoking}) <= 1",
+            "AtMostOne == /\\ Cardinality({r \\in Ingredients : smokers[r].smoking}) <= 1\n             /\\ (ENABLED CanClearDealer) \\/ dealer = {}",
+        );
+    let base_spec = base_spec.as_str();
     let cfg = "CONSTANTS\n  Ingredients = {matches, paper, tobacco}\n  Offers = {{matches, paper}, {matches, tobacco}, {paper, tobacco}}\nINIT Init\nNEXT Next\nINVARIANTS TypeOK AtMostOne\n";
     let group = &[vec!["matches".into(), "paper".into(), "tobacco".into()]];
     let proof = cert_with_invs("SmokersEnabled", base_spec, cfg, &["TypeOK", "AtMostOne"], group)

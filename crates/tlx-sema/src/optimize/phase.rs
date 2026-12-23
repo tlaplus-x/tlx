@@ -9,6 +9,7 @@
 
 mod age;
 mod branch;
+#[allow(dead_code)] // unused convenience wrappers in `cert.rs` stay unedited here to avoid Stage 8 conflicts
 mod cert;
 mod cfg_override;
 mod choose_sym;
@@ -23,50 +24,41 @@ mod hir_util;
 mod history;
 mod liveness;
 mod nonneg;
-mod normalize;
 mod ordered;
 mod sequence;
 mod spec;
-mod sym_groups;
 pub(crate) mod sym_norm;
 mod sym_totality;
 mod temporal_sym;
 mod threshold;
 
-pub use age::{age_projection, age_projection_with_spec};
-pub use cert::{
-    symmetry_certificate, symmetry_certificate_with_spec, symmetry_certificate_with_typed_groups,
-    symmetry_certificate_with_typed_groups_and_layout, symmetry_certificate_with_typed_groups_and_layout_with_oracle,
-    symmetry_projection_certificate, symmetry_projection_certificate_with_spec, symmetry_projection_certificate_with_typed_groups,
-};
-pub use choose_sym::{choose_symmetry_certificate, choose_symmetry_certificate_with_spec, choose_symmetry_certificate_with_typed_groups};
+pub use age::age_projection_with_spec;
+pub use cert::{symmetry_certificate_with_typed_groups_and_layout_with_oracle, symmetry_projection_certificate_with_typed_groups};
+pub use choose_sym::choose_symmetry_certificate_with_typed_groups;
 pub use confluence::{
     confluence_reduction_avoiding, confluence_subgroup_symmetry_certificate, confluence_symmetry_certificate, ConfluenceActionInput,
 };
 pub use equiv_sym::{
-    is_closed_expr, partial_symmetry_certificate_with_spec as partial_equiv_symmetry_certificate_with_spec,
+    is_closed_expr,
     partial_symmetry_certificate_with_typed_groups_and_layout_with_oracle as partial_equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
-    subgroup_symmetry_certificate_with_spec, subgroup_symmetry_certificate_with_spec_and_layout_with_oracle,
-    symmetry_certificate as equiv_symmetry_certificate, symmetry_certificate_with_spec as equiv_symmetry_certificate_with_spec,
-    symmetry_certificate_with_typed_groups as equiv_symmetry_certificate_with_typed_groups, ConstOracle, IntLeafCollector, PosStep,
-    RawConst, MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_SET_CARD,
+    subgroup_symmetry_certificate_with_spec_and_layout_with_oracle, ConstOracle, IntLeafCollector, PosStep, RawConst, MAX_CONST_DEPTH,
+    MAX_CONST_NODES, MAX_SET_CARD,
 };
-pub use erasure::{unobserved_projection_with_spec, unobserved_projection_with_spec_avoiding};
+pub use erasure::unobserved_projection_with_spec_avoiding;
 pub use fresh_alloc_sym::{fresh_alloc_subgroup_symmetry_certificate_with_spec, fresh_alloc_symmetry_certificate_with_spec};
 pub use hir_util::unwrap_tlc_eval;
 pub use history::history_projection_with_spec;
-pub use ordered::{ordered_projection, ordered_projection_with_spec, OrderedHistory, OrderedPlan, OrderedShape};
-pub use sequence::{sequence_length_projection, sequence_length_projection_with_spec};
+pub use ordered::{ordered_projection_with_spec, OrderedHistory, OrderedPlan, OrderedShape};
+pub use sequence::sequence_length_projection_with_spec;
 pub use spec::{
-    CertifiedSymmetry, CheckSpec, FieldProjection, ProofCertKind, ProofCertificate, ScalarsetLayout, SymGroup, SymGroupKind, SymSubgroup,
-    TemporalFairness, TemporalSpec, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
+    bounded_perm_group_order, CertifiedSymmetry, CheckSpec, FieldProjection, ProofCertKind, ProofCertificate, ScalarsetLayout, SymGroup,
+    SymGroupKind, SymSubgroup, TemporalFairness, TemporalSpec, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, SUBGROUP_MAX_ORDER,
+    SUBGROUP_MAX_UNIVERSE,
 };
-pub use sym_groups::bounded_perm_group_order;
-pub use sym_norm::{classify_ac_op_body, infer_var_domains, match_rec_fold_let, proves_var_membership, SymNormalizer};
+pub use sym_norm::{classify_ac_op_body, match_rec_fold_let, SymNormalizer};
 pub use sym_totality::{cfg_constants_supported, cfg_constants_supported_with_value_defs};
 pub use temporal_sym::{
-    temporal_subgroup_symmetry_certificate_with_spec_and_layout, temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle,
-    temporal_symmetry_certificate_with_spec, temporal_symmetry_certificate_with_typed_groups_and_layout,
+    temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle,
     temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
 };
 
@@ -75,8 +67,9 @@ pub use threshold::threshold_counter_projection_with_spec;
 // Supporting items the `phase` submodules import from `super`.
 pub(in crate::optimize::phase) use branch::{
     binding, binding_with_index, branches, branches_positioned, branches_with_hooks, branches_with_if, branches_with_if_positioned,
-    mentions_phase_var, split_aliased_branches, unchanged, variable, AliasedBranch, Branch, BranchBindings, BranchSplitHooks,
-    ExistsHandling,
+    collect_phase_vars, is_short_circuit_hoist_barrier, is_state_modal_barrier, map_hoist_children_guarded, mentions_phase_var,
+    split_aliased_branches, unchanged, variable, visit_except_hoist_children, AliasedBranch, Branch, BranchBindings, BranchSplitHooks,
+    ExceptChild, ExceptPos, ExistsHandling,
 };
 pub(in crate::optimize::phase) use cert::OpenCert;
 pub(in crate::optimize::phase) use cfg_override::{
@@ -87,14 +80,14 @@ pub(in crate::optimize::phase) use const_eval::{eval_const_atom, eval_const_exac
 pub(in crate::optimize) use hir_util::flatten_conjuncts;
 pub(in crate::optimize::phase) use hir_util::{
     atom_nat, collect_unchanged_excluding, collect_unchanged_vars, compute_dag_ranks, def_body, def_is_recursive, expr_alpha_eq,
-    expr_alpha_eq_with_bindings, expr_alpha_eq_with_locals, expr_structurally_eq, max_local, mentions_any_local, mentions_any_var,
-    mentions_free_local, mentions_local, mentions_prime_or_unchanged, mentions_var, mentions_var_where, mentions_vars, next_fresh_local,
-    ordinary_unchanged, subst_primed_var, try_subst_at_bounded, try_subst_local, try_subst_locals, MAX_SUBST_DEPTH,
+    expr_alpha_eq_with_bindings, expr_alpha_eq_with_locals, expr_has_choose, expr_structurally_eq, max_local, mentions_any_local,
+    mentions_any_var, mentions_free_local, mentions_local, mentions_prime_or_unchanged, mentions_var, mentions_var_where, mentions_vars,
+    next_fresh_local, ordinary_unchanged, subst_primed_var, try_subst_at_bounded, try_subst_local, try_subst_locals, MAX_SUBST_DEPTH,
 };
 pub(in crate::optimize::phase) use nonneg::{
     detect_nat_counter_vars, guards_imply_ge, guards_imply_upper_bound, is_inductively_nonneg, is_scalar_add_sub,
 };
-pub(in crate::optimize::phase) use spec::{model_groups, ObsBundle, OwnedCheckSpec};
+pub(in crate::optimize::phase) use spec::{ObsBundle, OwnedCheckSpec};
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -105,25 +98,6 @@ use crate::hir::{Expr, ExprKind, Span, VarId};
 use crate::Program;
 
 use domain::Domains;
-
-/// Derive one field projection. An unknown transfer, observation, effect or
-/// exhausted analysis budget cannot authorize dropping information. The caller
-/// supplies all observations, excludes overrides and liveness, and checks
-/// equivariance before composing the result with symmetry.
-pub fn phase_projection(program: &Program, cfg: &Config, init: &Expr, next: &Expr, observations: &[Expr]) -> Option<FieldProjection> {
-    phase_projection_with_spec(program, cfg, init, next, CheckSpec::invariants_only(observations))
-}
-
-/// Derive one field projection covering invariants, state constraints, and init properties.
-pub fn phase_projection_with_spec(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-) -> Option<FieldProjection> {
-    phase_projection_with_spec_avoiding(program, cfg, init, next, spec, &BTreeSet::new())
-}
 
 /// Derive one field projection while avoiding any model or opaque string key in
 /// `avoid_keys` as a dead-field sentinel, so the resulting `VIEW` remains
@@ -139,14 +113,14 @@ pub fn phase_projection_with_spec_avoiding(
     if !cfg_constants_supported(program, cfg) {
         return None;
     }
-    let mut expand = normalize::Normalizer::with_config(program, cfg);
-    let init_norm = expand.root(init)?;
-    let next_norm = expand.root(next)?;
+    let mut expand = SymNormalizer::for_phase_with_config(program, cfg);
+    let init_norm = expand.normalize(init)?;
+    let next_norm = expand.normalize(next)?;
     let init_pos = branches_with_if_positioned(&init_norm).or_else(|| branches_positioned(&init_norm))?;
     let step_pos = branches_with_if_positioned(&next_norm).or_else(|| branches_positioned(&next_norm))?;
     let initial: Vec<Branch> = init_pos.iter().map(|(b, _)| b.clone()).collect();
     let steps: Vec<Branch> = step_pos.iter().map(|(b, _)| b.clone()).collect();
-    let norm = spec.try_map(|e| expand.root(e))?;
+    let norm = spec.try_map(|e| expand.normalize(e))?;
     let norm_spec = norm.as_spec();
     let domains = Domains::infer(program, cfg, &initial, &steps)?;
     let avoid = (!avoid_keys.is_empty()).then_some(avoid_keys);
@@ -173,32 +147,14 @@ pub fn phase_projection_with_spec_avoiding(
 
 /// Certify a declared tuple `VIEW`, described by the exact retained variable
 /// list its cfg-aware resolver produced, composed with a disjoint product of
-/// full permutation groups. A `VIEW` that retains every state variable uses
-/// the plain symmetry certificate (the view is a bijection on states); one
-/// that omits variables composes unobserved-variable erasure
-/// (`ErasedEquivCertificate`) with the orbit
-/// quotient over the exact retained tuple. Fails closed on an empty list, a
-/// repeated variable, an out-of-range variable, or an omitted variable that is
-/// not certified erasable by the shared erasure walkers.
+/// typed `Model` and opaque `Str` full permutation groups. A `VIEW` that retains
+/// every state variable uses the plain symmetry certificate (the view is a
+/// bijection on states); one that omits variables composes unobserved-variable
+/// erasure (`ErasedEquivCertificate`) with the orbit quotient over the exact
+/// retained tuple. Fails closed on an empty list, a repeated variable, an
+/// out-of-range variable, or an omitted variable that is not certified erasable
+/// by the shared erasure walkers.
 #[allow(clippy::too_many_arguments)] // mirrors the certificate dispatch signatures; `span` only locates the flat view
-pub fn symmetry_view_certificate_with_spec(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-    groups: &[Vec<String>],
-    retained: &[VarId],
-    span: Span,
-) -> Option<String> {
-    let typed = model_groups(groups);
-    symmetry_view_certificate_with_typed_groups(program, cfg, init, next, spec, &typed, retained, span).map(|c| c.lean)
-}
-
-/// Typed-group counterpart of [`symmetry_view_certificate_with_spec`]. Both
-/// full-retention views and views omitting variables support typed `Model` and
-/// opaque `Str` scalarset groups.
-#[allow(clippy::too_many_arguments)]
 pub fn symmetry_view_certificate_with_typed_groups(
     program: &Program,
     cfg: &Config,
@@ -215,7 +171,7 @@ pub fn symmetry_view_certificate_with_typed_groups(
         return None;
     }
     if retained.len() == program.vars.len() {
-        return symmetry_certificate_with_typed_groups_and_layout(program, cfg, init, next, spec, groups)
+        return symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, groups, None)
             .map(|c| ProofCertificate::new(c.kind, c.certificate));
     }
     let flat = Expr::new(ExprKind::Tuple(retained.iter().map(|&v| Expr::new(ExprKind::Var(v), span)).collect()), span);
