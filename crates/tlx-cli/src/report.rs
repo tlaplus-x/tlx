@@ -414,6 +414,13 @@ pub(crate) fn liveness<T: Tier>(
     if !matches!(r.outcome, Outcome::Ok) || base.live.is_empty() {
         return None;
     }
+    // A non-layout-miss liveness atom error halted BFS during search: hand it
+    // directly to `live::find_error` without emitting the post-search
+    // "Checking temporal properties..." banner (matching TLC).
+    if r.live_error.as_ref().is_some_and(|e| !e.is_layout_miss()) {
+        record_search_stats(base, r);
+        return Some((live::Liveness::Error(r.live_error.take().unwrap()), Duration::ZERO));
+    }
     let st = &r.stats;
     let space = if r.live_witness.is_some() { "partial" } else { "complete" };
     print_progress(st.depth as u64, st.generated, st.distinct, st.left, None);

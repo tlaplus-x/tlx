@@ -165,7 +165,7 @@ impl<M: Model> SearchObserver<M::State> for LiveErrors<'_, M> {
     }
 
     fn wants_rejected_staged(&self) -> bool {
-        self.early.as_ref().is_some_and(|e| e.lock().unwrap().cx.bits.has_action_atoms())
+        self.early.as_ref().is_some_and(|e| e.lock().unwrap().cx.bits.has_rejected_action_atoms())
     }
 
     fn stage_rejected(&self, t: &M::State) -> Option<Box<dyn Any + Send + Sync>> {

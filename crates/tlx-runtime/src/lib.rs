@@ -19,8 +19,8 @@ pub use dump::{DumpObserver, DumpOptions};
 pub use explore::{
     explore, explore_from, explore_observed, explore_resumable, ActionMasks, AfterCommit, AtomBits, Bits, CheckpointConfig,
     CheckpointEvent, Checkpointer, ContinuedViolation, Coverage, CoverageReport, Csr, ExpandedBatch, Fps, Ids, LiveGraph, Offsets, Options,
-    Outcome, Outdegree, Progress, Recovery, Report, ResumePoint, SearchObserver, SliceBuf, Start, Stats, Stutter, TemporalLasso, TraceStep,
-    TranscodeError,
+    Outcome, Outdegree, Progress, Recovery, Report, ResumePoint, SearchObserver, SliceBuf, SourceMemo, Start, Stats, Stutter,
+    TemporalLasso, TraceStep, TranscodeError,
 };
 pub use fpset::FpConfig;
 pub use live::{CurrentAction, LiveStats};

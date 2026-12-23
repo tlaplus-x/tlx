@@ -800,6 +800,9 @@ impl<M: Model> WorkerState<'_, '_, M> {
                     shared.fail(outcome, at);
                     break;
                 }
+                if self.shard.edges.as_ref().is_some_and(|e| e.has_eval_error()) {
+                    shared.note_live_atom_error(None);
+                }
             }
             // Counted before the checks: TLC reports the depth of a
             // violating state.

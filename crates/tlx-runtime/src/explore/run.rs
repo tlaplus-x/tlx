@@ -143,6 +143,8 @@ pub(super) fn prepare<'m, M: Model>(
         base_outdegree,
         safepoint_every: opts.safepoint_every,
         live_atoms,
+        live_atom_failed: AtomicBool::new(false),
+        init_live_error: Mutex::new(None),
         periodic: live_atoms.filter(|a| observer.is_none() && a.live_input().is_some()).map(|_| super::periodic::Periodic::new()),
         live_pre: Mutex::new(Vec::new()),
         live_pre_edges: Mutex::new(super::PreEdges::Pending),
@@ -236,7 +238,8 @@ pub(super) fn workers<'m, M: Model>(
     // The first level, expanded by all workers (unless init/resume/recover
     // or a pre-search observer already stopped the search).
     seed.advance();
-    if shared.control().stopped() {
+    let already_stopped = shared.control().stopped();
+    if already_stopped {
         shared.levels.mark_done();
     }
     let monitor_done = tlx_base::par::Done::new();
@@ -245,14 +248,16 @@ pub(super) fn workers<'m, M: Model>(
     let mut seed = Some(seed);
     std::thread::scope(|sc| {
         let monitor_done = &monitor_done;
-        if let Some(p) = &opts.progress {
-            tlx_base::stack::spawn_default(sc, move || progress_monitor(shared, p, monitor_done));
-        }
-        if let (Some(c), true) = (&opts.coverage_report, opts.coverage) {
-            tlx_base::stack::spawn_default(sc, move || coverage::coverage_monitor(shared, c, monitor_done));
-        }
-        if shared.budget.limited() {
-            tlx_base::stack::spawn_default(sc, move || budget_monitor(shared, monitor_done));
+        if !already_stopped {
+            if let Some(p) = &opts.progress {
+                tlx_base::stack::spawn_default(sc, move || progress_monitor(shared, p, monitor_done));
+            }
+            if let (Some(c), true) = (&opts.coverage_report, opts.coverage) {
+                tlx_base::stack::spawn_default(sc, move || coverage::coverage_monitor(shared, c, monitor_done));
+            }
+            if shared.budget.limited() {
+                tlx_base::stack::spawn_default(sc, move || budget_monitor(shared, monitor_done));
+            }
         }
         let handles: Vec<_> = (0..nworkers)
             .map(|id| {

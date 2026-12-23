@@ -535,6 +535,12 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             let init_log = (task.depth == 1).then_some(task.log);
             self.apply_edge_op(&[&task.state], task.log, |edges| edges.end(&task.state, fp, init_log))?;
         }
+        if self.shard.edges.as_ref().is_some_and(|e| e.has_eval_error()) {
+            self.shared.note_live_atom_error(None);
+            if self.shared.slots.len() == 1 {
+                self.shared.halt_on_live_error();
+            }
+        }
         Ok(())
     }
 
@@ -1157,7 +1163,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             if self.defer_edges {
                 if in_model {
                     self.edge_pending.push(PendingEdge::State { state: t.clone(), fp, action, in_model: true, is_new_in_model: new });
-                } else if let Some(atoms) = model.caps().live_atoms.filter(|a| a.has_action_atoms()) {
+                } else if let Some(atoms) = model.caps().live_atoms.filter(|a| a.has_rejected_action_atoms()) {
                     if let Some(tok) = atoms.stage_state(&t) {
                         self.edge_pending.push(PendingEdge::RejectedStaged { tok, fp, action });
                     } else {
@@ -1316,9 +1322,11 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
 
 /// After recording liveness edges: an atom error that interrupts the
 /// search (a layout miss while the search can restart, see
-/// `Effects::interrupts`) stops it at `at`, so that it restarts and records
-/// its edges in the widened layout; other errors only stop the recording
-/// (`Report::live_error` carries the first one to liveness).
+/// `Effects::interrupts`, or `StoreFull`) stops it immediately at `at`.
+/// Other evaluation errors stop recording and signal primary BFS to halt
+/// after the current state (1 worker) or level barrier (`> 1` workers) so
+/// `Report::live_error` hands off to `live::find_error`; a non-interrupting
+/// layout miss lets exploration finish and falls back to interpreted liveness.
 #[inline]
 pub(super) fn edge_error<M: Model>(model: &M, r: Result<(), ModelError>, at: LogRef) -> Result<(), Failure> {
     match r {

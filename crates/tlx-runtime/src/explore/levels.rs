@@ -397,7 +397,7 @@ pub(super) fn run_levels<M: Model>(w: &mut WorkerState<'_, '_, M>) {
                     w.resolve_kept();
                 }
                 let width = w.local.next_len();
-                let end = width == 0 || shared.control().stopped();
+                let end = width == 0 || shared.control().stopped() || shared.live_atom_failed();
                 if since_mark >= SOLO_SAMPLE || end {
                     let now = Instant::now();
                     cost.add((now - mark).as_nanos() as u64, since_mark);
@@ -432,6 +432,9 @@ pub(super) fn run_levels<M: Model>(w: &mut WorkerState<'_, '_, M>) {
             shared.frontier.install();
             if shared.model.stop_requested() {
                 shared.control().stop();
+            }
+            if shared.live_atom_failed() {
+                shared.halt_on_live_error();
             }
             // (Not when the search stops: a resumed search expands this
             // level again.)

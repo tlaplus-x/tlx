@@ -72,11 +72,12 @@ fn trace_states<M: Model>(
         }
         let n = nodes.len() as u32;
         let node = *nodes.get_or_insert_with(m.fingerprint(s), || n);
-        let mut memo = tlx_live::AtomMemo::default();
+        let mut memo = crate::SourceMemo::default();
         let stutter = bits.action_in(&mut memo, s, s, None)?;
         let mut outs = vec![stutter.clone()];
         for (t, _) in succs.get(i).map_or(&[][..], |v| v.as_slice()) {
-            outs.push(bits.action_in(&mut memo, s, t, None)?);
+            let b = bits.action_in(&mut memo, s, t, None)?;
+            outs.push(b);
         }
         let refs: Vec<&[u64]> = outs.iter().map(|b| b.as_slice()).collect();
         let sbits = bits.state_in(&mut memo, s, &refs)?;
