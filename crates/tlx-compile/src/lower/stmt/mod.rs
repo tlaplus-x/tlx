@@ -400,32 +400,66 @@ impl Lowerer<'_> {
         Ok(combos)
     }
 
-    /// `\A` over a non-assigning, branching body as a `Repeat` (one binder
-    /// at a time; further binders become an inner `\A`).
+    /// `\A` over a non-assigning, branching body as nested `Stmt::Repeat`
+    /// loops, evaluating and validating all bound domains upfront in binding
+    /// order and short-circuiting the entire product when any domain is empty.
     fn repeat_forall(&mut self, bounds: &[hir::Bound], body: &hir::Expr, env: &LEnv, k: &Cont, st: &St) -> LResult<Option<Stmt>> {
-        let Some((b, more)) = bounds.split_first() else { return Ok(None) };
-        let BoundVars::Many(ls) = &b.vars else { return Ok(None) };
-        let Some((l, ls_rest)) = ls.split_first() else { return Ok(None) };
-        let mut inner_bounds = Vec::new();
-        if !ls_rest.is_empty() {
-            inner_bounds.push(hir::Bound { vars: BoundVars::Many(ls_rest.to_vec()), set: b.set.clone() });
+        if bounds.is_empty() || bounds.iter().any(|b| !matches!(&b.vars, BoundVars::Many(ls) if !ls.is_empty())) {
+            return Ok(None);
         }
-        inner_bounds.extend(more.iter().cloned());
-        let inner = if inner_bounds.is_empty() {
-            body.clone()
-        } else {
-            hir::Expr::new(H::Quant { kind: QuantKind::Forall, bounds: inner_bounds, body: body.clone() }, body.span)
-        };
-        let set = self.action_iter_set_expr(&b.set, env, st);
-        let (set, ety) = self.typed_iter(set);
-        let t = self.iter_temp(ety, &set);
-        let id = self.repeats;
-        self.repeats += 1;
-        let env2 = env.bind(*l, LBind::Ir(temp_ref(ety, t)));
-        let kb = Cont::default().push(Item::Count(id));
-        let body_s = self.go(&inner, &env2, &kb, st)?;
-        let rest = self.cont(k, st)?;
-        Ok(Some(Stmt::Repeat { id, bind: t, set, body: Box::new(body_s), rest: Box::new(rest) }))
+        // In partial contexts (`ENABLED`, `Compose`), nested `Stmt::Repeat`
+        // loops would multiply inner path counts via `Stmt::Count` before the
+        // outermost loop can emit its first witness; fall back to the
+        // interpreter, which stops on the first witness at every nesting depth.
+        if st.partial && bounds.iter().map(|b| b.vars.locals().len()).sum::<usize>() > 1 {
+            return unsupported("multi-slot branching \\A in partial context");
+        }
+        let multi = bounds.len() > 1;
+        // Probing every bound upfront would replay a volatile lazy-filter
+        // domain when the product is non-empty; decline so `forall_instances`
+        // / interpreter handles volatile multi-bound domains without replay.
+        if multi && bounds.iter().any(|b| self.hir_volatile(&b.set, env, 0)) {
+            return Ok(None);
+        }
+        let (mut upfront, mut nonempty_guards, mut slots) = (Vec::new(), Vec::new(), Vec::new());
+        let mut env2 = env.clone();
+        for b in bounds {
+            let BoundVars::Many(ls) = &b.vars else { unreachable!() };
+            let raw = self.action_iter_set_expr(&b.set, env, st);
+            let (set, ety) = self.typed_iter(raw);
+            let set = if multi || ls.len() > 1 { self.hoist_valid_bound(set, &mut upfront) } else { set };
+            if multi {
+                let (chk, probe) = self.probe_bound_nonempty(&set, ety);
+                upfront.push((chk, probe));
+                nonempty_guards.push(temp_ref(Ty::Bool, chk));
+            }
+            for &l in ls {
+                let t = self.iter_temp(ety, &set);
+                env2 = env2.bind(l, LBind::Ir(temp_ref(ety, t)));
+                slots.push((t, set.clone()));
+            }
+        }
+        let n = slots.len();
+        let base_id = self.repeats;
+        self.repeats += n as u32;
+        let slot_id = |idx: usize| base_id + (n - 1 - idx) as u32;
+        let mut s = self.go(body, &env2, &Cont::default().push(Item::Count(slot_id(0))), st)?;
+        let mut rest = Some(self.cont(k, st)?);
+        // First slot varies fastest (innermost loop), matching TLC's
+        // ContextEnumerator. Keep `rest` directly on the outermost `Repeat`
+        // so early-stopping consumers like `ENABLED` terminate on the first
+        // witness without exhausting path-count increments.
+        for (idx, (t, set)) in slots.into_iter().enumerate() {
+            let loop_rest = if idx + 1 == n { rest.take().unwrap() } else { Stmt::Count(slot_id(idx + 1)) };
+            s = Stmt::Repeat { id: slot_id(idx), bind: t, set, body: Box::new(s), rest: Box::new(loop_rest) };
+        }
+        if multi {
+            // Skip the entire product in O(1) when any domain is empty, running
+            // the continuation once directly after all domains are validated.
+            let empty_rest = self.cont(k, st)?;
+            s = if_stmt(and(nonempty_guards), s, empty_rest);
+        }
+        Ok(Some(upfront.into_iter().rev().fold(s, |body, (temp, value)| Stmt::Let { temp, value, body: Box::new(body) })))
     }
 
     /// CASE: the first true guard, in order; none true is an error.
@@ -1072,12 +1106,27 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Bind the variables of `\E` bounds: returns the extended environment and
-    /// a function wrapping a body into the corresponding loops (first
-    /// variable varies fastest, like TLC's ContextEnumerator).
-    /// All the domains of `bounds` are constant valid finite sets and at least
-    /// one is empty (there is nothing to enumerate, and no domain raises an
-    /// error).
+    /// Return `Some(card)` when constant value `v` is a valid enumerable
+    /// quantifier bound with known cardinality `card`, matching TLC's upfront
+    /// `Enumerable.elements()` validation (e.g. `[Int -> {1}]` has cardinality
+    /// 1 yet is not enumerable, while `[Int -> {}]` is empty and enumerable)
+    /// and `-maxSetSize` materialization bound.
+    pub(super) fn const_enumerable_bound_card(v: &Value) -> Option<i64> {
+        consts::with_const_fuel(|| {
+            if !v.is_set() || tlx_value::ops::materialization_error(v).is_some() || tlx_value::ops::check_enumerable(v).is_err() {
+                return None;
+            }
+            let card = tlx_value::ops::cardinality(v).ok()?;
+            if tlx_value::ops::materializes_under_growth_limit(v) && card > tlx_value::limits::growth_limit() {
+                return None;
+            }
+            Some(card)
+        })
+    }
+
+    /// All the domains of `bounds` are constant valid enumerable finite sets
+    /// and at least one is empty (there is nothing to enumerate, and no domain
+    /// raises an error).
     pub(super) fn some_bound_empty(&self, bounds: &[hir::Bound], env: &LEnv) -> bool {
         let Some(sets): Option<Vec<Value>> = bounds.iter().map(|b| self.const_value(&b.set, env)).collect() else {
             return false;
@@ -1092,12 +1141,7 @@ impl Lowerer<'_> {
                 }
                 continue;
             }
-            let Some(card) = consts::with_const_fuel(|| {
-                if !s.is_set() || tlx_value::ops::materialization_error(s).is_some() {
-                    return None;
-                }
-                tlx_value::ops::cardinality(s).ok()
-            }) else {
+            let Some(card) = Self::const_enumerable_bound_card(s) else {
                 return false;
             };
             if card == 0 {
@@ -1111,9 +1155,7 @@ impl Lowerer<'_> {
     /// fail with a non-set / non-enumerable bound error when iterated).
     pub(super) fn bound_is_valid_set(&self, set: &Expr) -> bool {
         match &*set.kind {
-            ExprKind::Const(v) => consts::with_const_fuel(|| {
-                v.is_set() && tlx_value::ops::materialization_error(v).is_none() && tlx_value::ops::cardinality(v).is_ok()
-            }),
+            ExprKind::Const(v) => Self::const_enumerable_bound_card(v).is_some(),
             ExprKind::IntRange(_, _)
             | ExprKind::ConstElems { .. }
             | ExprKind::Subsets { .. }
@@ -1176,36 +1218,32 @@ impl Lowerer<'_> {
         }
     }
 
+    /// Build a bounded `Exists _ \in set : TRUE` probe validating `set`'s
+    /// enumerability and checking non-emptiness in one O(1) / O(|base|) pass.
+    fn probe_bound_nonempty(&mut self, set: &Expr, ety: Ty) -> (Temp, Expr) {
+        let dummy = self.iter_temp(ety, set);
+        let chk = self.temp(Ty::Bool);
+        (chk, Expr::new(Ty::Bool, ExprKind::Exists { bind: dummy, set: set.clone(), body: bool_lit(true) }))
+    }
+
     /// Hoist `set` (with element type `ety`) into `guards.upfront` when needed
     /// for multi-bound left-to-right domain evaluation/validation, recording
     /// earlier non-emptiness guards and an optional empty-branch probe for an
     /// unvalidated final domain when `guards.check_empty` is active.
     pub(super) fn hoist_bound_set(&mut self, set: Expr, ety: Ty, is_last: bool, guards: &mut BoundGuards) -> Expr {
-        let need_upfront = guards.check_empty || (guards.multi && !is_last);
-        if !need_upfront {
+        if !(guards.check_empty || (guards.multi && !is_last)) {
             return set;
         }
         let valid = self.bound_is_valid_set(&set);
-        let s = if valid {
-            self.hoist_valid_bound(set, &mut guards.upfront)
-        } else {
-            let (s, bnd) = self.share(set);
-            guards.upfront.extend(bnd);
-            s
-        };
+        let s = self.hoist_valid_bound(set, &mut guards.upfront);
         if !is_last && (guards.check_empty || !valid) {
-            let dummy = self.iter_temp(ety, &s);
-            let chk = self.temp(Ty::Bool);
-            let probe = Expr::new(Ty::Bool, ExprKind::Exists { bind: dummy, set: s.clone(), body: bool_lit(true) });
+            let (chk, probe) = self.probe_bound_nonempty(&s, ety);
             guards.upfront.push((chk, probe));
             if guards.check_empty {
                 guards.earlier_guards.push(temp_ref(Ty::Bool, chk));
             }
         } else if is_last && guards.check_empty && !valid {
-            let dummy = self.iter_temp(ety, &s);
-            let chk = self.temp(Ty::Bool);
-            let probe = Expr::new(Ty::Bool, ExprKind::Exists { bind: dummy, set: s.clone(), body: bool_lit(true) });
-            guards.last_probe = Some((chk, probe));
+            guards.last_probe = Some(self.probe_bound_nonempty(&s, ety));
         }
         s
     }

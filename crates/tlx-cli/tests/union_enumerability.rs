@@ -7,7 +7,9 @@
 //! `nextElement()` yields its first element, while keeping filter predicates
 //! over lazy enumerable bases unevaluated until reached.
 
-use crate::common::{check_backends, Backend, BACKENDS_WITH_PARANOID};
+use std::time::Duration;
+
+use crate::common::{check_backends, check_backends_within, Backend, BACKENDS_WITH_PARANOID};
 
 const ALL_MODES: [Backend; 7] = [
     ("tlc", &["-tlc"], &[]),
@@ -999,4 +1001,145 @@ Inv == x = {}
         0,
         "2 states generated, 1 distinct states found",
     );
+}
+
+#[test]
+fn quantifier_constant_bound_enumerability_matches_tlc_and_interp() {
+    // Include explicit `-tlc -compile` with `TLX_PRERUN_REUSE=0` alongside
+    // `ALL_MODES` so tiny specs cannot mask compiled-tier regressions behind
+    // interpreted pre-run reuse.
+    const MODES: [Backend; 8] = [
+        ALL_MODES[0],
+        ("tlc-compile", &["-tlc", "-compile"], &[("TLX_PRERUN_REUSE", "0")]),
+        ALL_MODES[1],
+        ALL_MODES[2],
+        ALL_MODES[3],
+        ALL_MODES[4],
+        ALL_MODES[5],
+        ALL_MODES[6],
+    ];
+    let spec_with = |name: &str, next: &str, inv: &str| {
+        format!(
+            "---- MODULE {name} ----\n\
+             EXTENDS Integers, FiniteSets\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             {next}\n\
+             Spec == Init /\\ [][Next]_x\n\
+             {inv}\n\
+             ====\n"
+        )
+    };
+    let cfg_spec = "SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let default_next = "Next == x < 2 /\\ x' = x + 1";
+    let fcn_err = "Attempted to enumerate a set of the form [D -> R]";
+
+    let failing_cases: [(&str, &str, &str, &str); 22] = [
+        // All 11 upstream rows.
+        ("QuantEmptyFcnInt", default_next, "Inv == \\A a \\in {}, b \\in [Int -> {1}] : TRUE", fcn_err),
+        ("QuantEmptyFcnNat", default_next, "Inv == \\A a \\in {}, b \\in [Nat -> {1}] : TRUE", fcn_err),
+        ("QuantNotExistsEmptyFcnInt", default_next, "Inv == ~\\E a \\in {}, b \\in [Int -> {1}] : TRUE", fcn_err),
+        ("QuantEmptyFcnVarRange", default_next, "Inv == \\A a \\in {}, b \\in [Int -> {x}] : TRUE", fcn_err),
+        ("QuantEmptyFcnTwoElemRange", default_next, "Inv == \\A a \\in {}, b \\in [Int -> {1, 2}] : TRUE", fcn_err),
+        ("QuantNonEmptyFcnInt", default_next, "Inv == \\A a \\in {1}, b \\in [Int -> {1}] : TRUE", fcn_err),
+        ("QuantSingleFcnInt", default_next, "Inv == \\A b \\in [Int -> {1}] : TRUE", fcn_err),
+        ("QuantFcnIntBeforeEmpty", default_next, "Inv == \\A b \\in [Int -> {1}], a \\in {} : TRUE", fcn_err),
+        ("QuantSetMapEmptyFcnInt", default_next, "Inv == { a : a \\in {}, b \\in [Int -> {1}] } = {}", fcn_err),
+        (
+            "QuantNextGuardEmptyFcnInt",
+            "Next == x < 2 /\\ (\\A a \\in {}, b \\in [Int -> {1}] : TRUE) /\\ x' = x + 1",
+            "Inv == TRUE",
+            fcn_err,
+        ),
+        (
+            "QuantNextExistsEmptyFcnInt",
+            "Next == x < 2 /\\ ((\\E a \\in {}, b \\in [Int -> {1}] : x' = 5) \\/ x' = x + 1)",
+            "Inv == TRUE",
+            fcn_err,
+        ),
+        // Syntactic perturbations: 3+ binders (first/middle/last), dynamic
+        // empty bounds, wrapped singleton function sets, STRING domain, and
+        // action `\E` / branching `\A` with dynamic empty sibling bounds.
+        ("QuantThreeBindersLast", default_next, "Inv == \\A a \\in {}, b \\in {0}, c \\in [Int -> {1}] : TRUE", fcn_err),
+        ("QuantThreeBindersMiddle", default_next, "Inv == \\A a \\in {}, c \\in [Int -> {1}], b \\in {0} : TRUE", fcn_err),
+        ("QuantThreeBindersFirst", default_next, "Inv == \\A c \\in [Int -> {1}], a \\in {}, b \\in {0} : TRUE", fcn_err),
+        ("QuantDynEmptyBeforeFcnInt", default_next, "Inv == \\A a \\in 1..x, b \\in [Int -> {1}] : TRUE", fcn_err),
+        ("QuantFcnIntBeforeDynEmpty", default_next, "Inv == \\A b \\in [Int -> {1}], a \\in 1..x : TRUE", fcn_err),
+        ("QuantEmptyProductFcnInt", default_next, "Inv == \\A a \\in {}, b \\in ({1} \\X [Int -> {1}]) : TRUE", fcn_err),
+        ("QuantEmptyRecordFcnNat", default_next, "Inv == \\A a \\in {}, b \\in [k : [Nat -> {1}]] : TRUE", fcn_err),
+        ("QuantEmptyFcnString", default_next, "Inv == \\A a \\in {}, b \\in [STRING -> {\"a\"}] : TRUE", fcn_err),
+        (
+            "QuantNextExistsDynEmptyFcnInt",
+            "Next == x < 2 /\\ ((\\E a \\in 1..x, b \\in [Int -> {1}] : x' = 5) \\/ x' = x + 1)",
+            "Inv == TRUE",
+            fcn_err,
+        ),
+        (
+            "QuantNextRepeatForallEmptyFcnInt",
+            "Next == x < 2 /\\ (\\A a \\in {}, b \\in [Int -> {1}] : (x = 0 \\/ x = 1)) /\\ x' = x + 1",
+            "Inv == TRUE",
+            fcn_err,
+        ),
+        (
+            "QuantNextRepeatForallDynEmptyFcnInt",
+            "Next == x < 2 /\\ (\\A a \\in 1..x, b \\in [Int -> {1}] : (x = 0 \\/ x = 1)) /\\ x' = x + 1",
+            "Inv == TRUE",
+            fcn_err,
+        ),
+    ];
+
+    for (name, next, inv, substr) in failing_cases {
+        let spec = spec_with(name, next, inv);
+        check_backends(&MODES, name, &spec, cfg_spec, &[], 75, substr);
+    }
+
+    // `-maxSetSize` bound must not be folded away by an empty sibling bound.
+    let max_set_spec = spec_with("QuantEmptyMaxSetSize", default_next, "Inv == \\A a \\in {}, b \\in [1..2 -> 1..4] : TRUE");
+    check_backends(&MODES, "QuantEmptyMaxSetSize", &max_set_spec, cfg_spec, &["-maxSetSize", "10"], 75, "too many elements");
+
+    // Positive controls that must succeed across all backends and modes.
+    let ok_cases = [
+        ("QuantEmptyRangeFcnSetOk", "Inv == \\A b \\in [Int -> {}] : FALSE"),
+        ("QuantEmptyDomFcnSetOk", "Inv == \\A a \\in {}, b \\in [{} -> Int] : TRUE"),
+        ("QuantDependentEmptyOuterOk", "Inv == \\A a \\in {} : \\A b \\in [Int -> {a}] : TRUE"),
+        ("QuantDependentDynEmptyOuterOk", "Inv == x = 0 => (\\A a \\in 1..x : \\A b \\in [Int -> {a}] : TRUE)"),
+        ("QuantCardinalityFcnIntSingletonOk", "Inv == Cardinality([Int -> {1}]) = 1 /\\ IsFiniteSet([Int -> {1}])"),
+    ];
+    for (name, inv) in ok_cases {
+        let spec = spec_with(name, default_next, inv);
+        check_backends(&MODES, name, &spec, cfg_spec, &[], 0, "Model checking completed. No error has been found.");
+    }
+
+    // Valid dynamic-empty first domain paired with a huge 10^16 sibling
+    // product in a branching action `\A` must short-circuit the entire product
+    // after upfront validation (bounded timeout prevents hangs across all
+    // backends).
+    let huge_empty_next = spec_with(
+        "QuantRepeatForallDynEmptyHugeProduct",
+        "Next == x < 1 /\\ (\\A a \\in 1..x, b, c, d, e \\in 1..10000 : (a = b \\/ c + d = e)) /\\ x' = x + 1",
+        "Inv == x \\in 0..1",
+    );
+    check_backends_within(
+        &MODES,
+        "QuantRepeatForallDynEmptyHugeProduct",
+        &huge_empty_next,
+        cfg_spec,
+        &[],
+        Some(Duration::from_secs(15)),
+        (0, "2 distinct states found"),
+    );
+
+    // `ENABLED` over a multi-bound branching `\A` with overlapping successful
+    // branches (both 8x9 and asymmetric 64x2 / 2x64 where an inner `Repeat`
+    // alone saturates `u64::MAX`) must accept its first witness immediately
+    // across all backends (including closure IR / `TLX_NO_NATIVE=1`).
+    let enabled_cases = [
+        ("QuantRepeatForallEnabledOverlap8x9", "Inv == ENABLED ((\\A i \\in 1..8, j \\in 1..9 : (i > x \\/ j > x)) /\\ x' = x)"),
+        ("QuantRepeatForallEnabledOverlap64x2", "Inv == ENABLED ((\\A i \\in 1..64, j \\in 1..2 : (i > x \\/ j > x)) /\\ x' = x)"),
+        ("QuantRepeatForallEnabledOverlap2x64", "Inv == ENABLED ((\\A i \\in 1..2, j \\in 1..64 : (i > x \\/ j > x)) /\\ x' = x)"),
+    ];
+    for (name, inv) in enabled_cases {
+        let spec = spec_with(name, "Next == x' = 1 - x", inv);
+        check_backends_within(&MODES, name, &spec, cfg_spec, &[], Some(Duration::from_secs(15)), (12, "Invariant Inv is violated"));
+    }
 }

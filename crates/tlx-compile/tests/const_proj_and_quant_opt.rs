@@ -432,3 +432,212 @@ Inv == ~(\E y \in Rows[i].members, u \in pending : y = 2)
 "#;
     check_both_error("QuantNoPruneSkipEarlierInvalidDom", invalid_before_prune_exists, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
 }
+
+#[test]
+fn quant_const_bound_enumerability_matches_interp_across_backends() {
+    // Non-enumerable constant sets with finite cardinality 1 (such as
+    // `[Int -> {1}]` and product/record wrappers) must NOT be folded away by
+    // empty-bound folding or treated as pre-validated bounds across expression
+    // quantifiers, action `\E`, branching action `\A`, and `const_fn_quant`.
+    let error_cases = [
+        (
+            "ConstEmptyBeforeFcnIntSingleton",
+            r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == \A a \in {}, b \in [Int -> {1}] : TRUE
+"#,
+        ),
+        (
+            "ConstFcnIntSingletonBeforeEmpty",
+            r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == \A b \in [Int -> {1}], a \in {} : TRUE
+"#,
+        ),
+        (
+            "DynamicEmptyBeforeFcnIntSingleton",
+            r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == \A a \in 1..x, b \in [Int -> {1}] : TRUE
+"#,
+        ),
+        (
+            "ThreeBindersFcnIntSingletonMiddle",
+            r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == \A a \in {}, b \in [Int -> {1}], c \in {0} : TRUE
+"#,
+        ),
+        (
+            "ProductWrappedFcnIntSingleton",
+            r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == \A a \in {}, b \in ({1} \X [Int -> {1}]) : TRUE
+"#,
+        ),
+        (
+            "RecordWrappedFcnNatSingleton",
+            r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv == \A a \in {}, b \in [k : {1}, f : [Nat -> {1}]] : TRUE
+"#,
+        ),
+        (
+            "ActionExistsConstEmptyAndFcnIntSingleton",
+            r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ ((\E a \in {}, b \in [Int -> {1}] : x' = 5) \/ x' = x + 1)
+Inv == TRUE
+"#,
+        ),
+        (
+            "ActionExistsDynEmptyAndFcnIntSingleton",
+            r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ ((\E a \in 1..x, b \in [Int -> {1}] : x' = 5) \/ x' = x + 1)
+Inv == TRUE
+"#,
+        ),
+        (
+            "ActionRepeatForallConstEmptyAndFcnIntSingleton",
+            r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ (\A a \in {}, b \in [Int -> {1}] : (x = 0 \/ x = 1)) /\ x' = x + 1
+Inv == TRUE
+"#,
+        ),
+        (
+            "ActionRepeatForallDynEmptyAndFcnIntSingleton",
+            r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ (\A a \in 1..x, b \in [Int -> {1}] : (x = 0 \/ x = 1)) /\ x' = x + 1
+Inv == TRUE
+"#,
+        ),
+        (
+            "ConstFnQuantNonEnumerableEntry",
+            r#"EXTENDS Integers
+VARIABLE x
+Tbl == << [Int -> {}], [Int -> {1}] >>
+Init == x = 1
+Next == x < 2 /\ x' = x + 1
+Inv == \A v \in Tbl[x] : TRUE
+"#,
+        ),
+    ];
+
+    for (name, src) in error_cases {
+        check_both_error(name, src, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    }
+
+    // Positive controls: genuinely empty function/product/record sets,
+    // nested dependent bounds under an empty outer domain, `Cardinality` /
+    // `IsFiniteSet` on `[Int -> {1}]`, and multi-bound branching action `\A`
+    // must agree across interpreter, closure IR, JIT, and C.
+    let ok_src = r#"EXTENDS Integers, FiniteSets
+VARIABLE x
+Tbl == << [Int -> {}], {1, 2} >>
+Init == x = 0
+Next ==
+    /\ x < 2
+    /\ (\A a \in 1..2, b \in 1..2 : (a + b >= 2 \/ a = 1))
+    /\ x' = x + 1
+Inv ==
+    /\ (\A b \in [Int -> {}] : FALSE)
+    /\ ~(\E b \in [Int -> {}] : TRUE)
+    /\ (\A b \in ({} \X [Int -> {1}]) : FALSE)
+    /\ (\A b \in [a : {}, c : [Int -> {1}]] : FALSE)
+    /\ (\A a \in {}, b \in [{} -> Int] : TRUE)
+    /\ (\A a \in {} : \A b \in [Int -> {a}] : TRUE)
+    /\ (x = 0 => (\A a \in 1..x : \A b \in [Int -> {a}] : TRUE))
+    /\ (\A v \in Tbl[IF x = 0 THEN 1 ELSE 2] : v > 0)
+    /\ Cardinality([Int -> {1}]) = 1
+    /\ IsFiniteSet([Int -> {1}])
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let h = Harness::new(&module("QuantConstBoundControls", ok_src), cfg);
+    let report = h.run_reachable(20);
+    report.assert_ok("quantifier constant-bound positive controls");
+    let (exec, native) = report.totals();
+    assert!(exec.agree > 0 && native.agree > 0, "nothing compared\n{}", report.render());
+    assert_eq!(exec.wrong + native.wrong, 0, "{}", report.render());
+
+    // Multi-bound branching action `\A` with a dynamically empty domain paired
+    // with a huge valid product (`10^16` combinations) must validate all
+    // domains upfront and short-circuit the entire product in O(1) across both
+    // boxed constant intervals (`1..10000 > MAX_CONST_ELEMS`) and 100% native
+    // `IntRange` loops (`1..(10000 + x)`) in closure, JIT, and C.
+    let huge_empty_const = r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next ==
+    /\ x < 1
+    /\ (\A a \in 1..x, b, c, d, e \in 1..10000 : (a = b \/ c + d = e))
+    /\ (\A b, c, d, e \in 1..10000, a \in 1..x : (a = b \/ c + d = e))
+    /\ x' = x + 1
+Inv == x \in 0..1
+"#;
+    let h_huge_const = Harness::new(&module("RepeatForallHugeEmptyConst", huge_empty_const), cfg);
+    assert!(h_huge_const.notes.is_empty(), "not lowered: {:?}", h_huge_const.notes);
+    let rep_huge_const = h_huge_const.run_reachable(10);
+    rep_huge_const.assert_ok("multi-bound repeat_forall huge empty constant product short-circuits");
+    let (exec, native) = rep_huge_const.totals();
+    assert!(exec.agree > 0 && native.agree > 0, "nothing compared\n{}", rep_huge_const.render());
+    assert_eq!(exec.wrong + native.wrong, 0, "{}", rep_huge_const.render());
+
+    let huge_empty_native = r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next ==
+    /\ x < 1
+    /\ (\A a \in 1..x, b, c, d, e \in 1..(10000 + x) : (a = b \/ c + d = e))
+    /\ (\A b, c, d, e \in 1..(10000 + x), a \in 1..x : (a = b \/ c + d = e))
+    /\ x' = x + 1
+Inv == x \in 0..1
+"#;
+    let h_huge_native = Harness::new(&module("RepeatForallHugeEmptyNative", huge_empty_native), cfg);
+    assert!(h_huge_native.notes.is_empty(), "not lowered: {:?}", h_huge_native.notes);
+    assert!(h_huge_native.not_native().is_empty(), "unexpected host regions: {:?}", h_huge_native.not_native());
+    let rep_huge_native = h_huge_native.run_reachable(10);
+    rep_huge_native.assert_ok("multi-bound repeat_forall huge empty native product short-circuits");
+    let (exec, native) = rep_huge_native.totals();
+    assert!(exec.agree > 0 && native.agree > 0, "nothing compared\n{}", rep_huge_native.render());
+    assert_eq!(exec.wrong + native.wrong, 0, "{}", rep_huge_native.render());
+
+    // `ENABLED` over a multi-bound branching `\A` with overlapping successful
+    // branches (both symmetric 8x9 and asymmetric 64x2 / 2x64 where an inner
+    // `Repeat` alone would saturate `u64::MAX`) must stop on the first witness
+    // without exhausting path-count increments.
+    let enabled_overlap = r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Inv8x9 == ENABLED ((\A i \in 1..8, j \in 1..9 : (i > x \/ j > x)) /\ x' = x)
+Inv64x2 == ENABLED ((\A i \in 1..64, j \in 1..2 : (i > x \/ j > x)) /\ x' = x)
+Inv2x64 == ENABLED ((\A i \in 1..2, j \in 1..64 : (i > x \/ j > x)) /\ x' = x)
+"#;
+    let enabled_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv8x9 Inv64x2 Inv2x64\n";
+    let h_enabled = Harness::new(&module("RepeatForallEnabledFirstWitness", enabled_overlap), enabled_cfg);
+    assert!(h_enabled.notes.is_empty(), "not lowered: {:?}", h_enabled.notes);
+    let rep_enabled = h_enabled.run_reachable(10);
+    rep_enabled.assert_ok("multi-bound repeat_forall ENABLED stops on first witness");
+    let (exec, native) = rep_enabled.totals();
+    assert!(exec.agree > 0 && native.agree > 0, "nothing compared\n{}", rep_enabled.render());
+    assert_eq!(exec.wrong + native.wrong, 0, "{}", rep_enabled.render());
+}
