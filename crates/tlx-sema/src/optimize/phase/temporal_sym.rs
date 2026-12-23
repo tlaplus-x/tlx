@@ -379,11 +379,83 @@ fn render_temporal(
         );
     }
 
-    let mut tail = String::from(include_str!("temporal_sym/common.lean"));
-    if is_subgroup {
-        tail.push_str(include_str!("temporal_sym/subgroup.lean"));
+    let mut cert = OpenCert::standard(out, namespace, "State VarId groupSizes A", forms.constrained)
+        .with_project("def project (_sem : Semantics A) := (model _sem).project")
+        .with_extra(
+            TEMPORAL_COMMON_DECLS,
+            &["trace_projects", "quotient_trace_lifts", "temporal_optimization_correct", "quotient_lasso_lifts", "orbit_finite"],
+        );
+    cert = if is_subgroup {
+        cert.with_extra(TEMPORAL_SUBGROUP_DECLS, &["generators_valid", "generated_subgroup_sound", "orbit_key_equivalent"])
     } else {
-        tail.push_str(include_str!("temporal_sym/certificate.lean"));
-    }
-    Some(OpenCert::new(out, &tail, namespace, forms.constrained, false, false))
+        cert.with_extra(TEMPORAL_FULL_DECL, &["orbit_key_equivalent"])
+    };
+    Some(cert)
 }
+
+const TEMPORAL_COMMON_DECLS: &str = "\
+theorem trace_projects (σ : Nat → State VarId groupSizes A)
+    (hσ : (model sem).toTemporalSystem.ConcreteFairTrace σ) :
+    let τ := fun n => project sem (σ n)
+    let lbl := fun n => (model sem).toTemporalSystem.concreteLabel (σ n) (σ (n + 1))
+    (model sem).toTemporalSystem.QuotientFairTrace τ lbl ∧
+      ∀ φ n, (model sem).toTemporalSystem.evalConcreteLtl φ σ n ↔
+        (model sem).toTemporalSystem.evalQuotientLtl φ τ lbl n :=
+  (model sem).trace_projects σ hσ
+theorem quotient_trace_lifts (τ : Nat → QState (model sem).oq)
+    (lbl : Nat → StepLabel actionAtoms.length fairness.length)
+    (hτ : (model sem).toTemporalSystem.QuotientFairTrace τ lbl) :
+    ∃ σ : Nat → State VarId groupSizes A,
+      (model sem).toTemporalSystem.ConcreteFairTrace σ ∧
+      (∀ n, project sem (σ n) = τ n) ∧
+      (∀ n, (model sem).toTemporalSystem.stepMatchesLabel (σ n) (σ (n + 1)) (lbl n)) ∧
+      (∀ φ n, (model sem).toTemporalSystem.evalConcreteLtl φ σ n ↔
+        (model sem).toTemporalSystem.evalQuotientLtl φ τ lbl n) :=
+  (model sem).quotient_trace_lifts τ lbl hτ
+theorem temporal_optimization_correct (φ : LtlFormula stateAtoms.length actionAtoms.length) :
+    (∀ σ, (model sem).toTemporalSystem.ConcreteFairTrace σ →
+      (model sem).toTemporalSystem.evalConcreteLtl φ σ 0) ↔
+    (∀ τ lbl, (model sem).toTemporalSystem.QuotientFairTrace τ lbl →
+      (model sem).toTemporalSystem.evalQuotientLtl φ τ lbl 0) :=
+  (model sem).temporal_optimization_correct φ
+theorem quotient_lasso_lifts
+    (lasso : QuotientLasso (model sem).toTemporalSystem)
+    (hfair : (model sem).toTemporalSystem.QuotientFairTrace lasso.trace lasso.labels)
+    (orbit_cover : List (State VarId groupSizes A))
+    (hcover : ∀ s', project sem s' = lasso.cycleEntry → s' ∈ orbit_cover) :
+    ∃ (cl : ConcreteLasso (State VarId groupSizes A)) (i j : Nat),
+      i < j ∧
+      j ≤ orbit_cover.length ∧
+      cl.prefixLen = lasso.pref.length + i * lasso.cyc.length ∧
+      cl.cycleLen = (j - i) * lasso.cyc.length ∧
+      (model sem).toTemporalSystem.ConcreteFairTrace cl.trace ∧
+      (∀ n, project sem (cl.trace n) = lasso.trace n) ∧
+      (∀ φ, (model sem).toTemporalSystem.evalConcreteLtl φ cl.trace 0 ↔
+        (model sem).toTemporalSystem.evalQuotientLtl φ lasso.trace lasso.labels 0) :=
+  (model sem).quotient_lasso_lifts lasso hfair orbit_cover hcover
+theorem orbit_finite (q : QState (model sem).oq) :
+    ∃ orbit_cover : List (State VarId groupSizes A),
+      ∀ s', project sem s' = q → s' ∈ orbit_cover :=
+  (model sem).orbit_finite q
+";
+
+const TEMPORAL_SUBGROUP_DECLS: &str = "\
+theorem generated_subgroup_sound (word : List (FinPerm groupSizes)) (hw : ∀ fp ∈ word, fp ∈ generators)
+    (s : State VarId groupSizes A) :
+    ∃ p : GroupPerm groupSizes, GeneratedMem generators p ∧ SubgroupSymRule.fixesConsts consts p = true ∧
+      (∀ k, p.toFun k = word.foldl (fun acc fp => fp.apply acc) k) ∧
+      project sem (renameState p s) = project sem s := by
+  obtain ⟨p, hmem, hfun⟩ := generated_word_in_generatedSubgroup generators_valid word hw
+  exact ⟨p, hmem, generatedMem_fixesConsts generators_valid hmem, hfun,
+    (model sem).oq.symProject_rename hmem s⟩
+theorem orbit_key_equivalent (s t : State VarId groupSizes A) :
+    project sem s = project sem t ↔ GeneratedOrbit generators s t :=
+  (model sem).orbit_key_equivalent s t
+";
+
+const TEMPORAL_FULL_DECL: &str = "\
+theorem orbit_key_equivalent (s t : State VarId groupSizes A) :
+    project sem s = project sem t ↔ EquivRule.Orbit s t :=
+  ((model sem).orbit_key_equivalent s t).trans
+    ⟨fun ⟨p, _, h⟩ => ⟨p, h⟩, fun ⟨p, h⟩ => ⟨p, trivial, h⟩⟩
+";

@@ -341,10 +341,6 @@ pub fn bounded_perm_group_order(universe: usize, generators: &[Vec<usize>], max_
     Some(visited.len())
 }
 
-pub(in crate::optimize::phase) fn model_groups(raw: &[Vec<String>]) -> Vec<SymGroup> {
-    raw.iter().map(|keys| SymGroup::model(keys.clone())).collect()
-}
-
 /// All safety-level observations and admission constraints checked by `tlx-runtime`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CheckSpec<'a> {

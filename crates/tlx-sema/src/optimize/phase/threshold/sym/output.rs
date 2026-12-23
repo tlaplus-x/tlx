@@ -99,13 +99,14 @@ pub(super) fn render(spec: &RenderSpec<'_>) -> OpenCert {
          \x20 constraintValid := by decide\n",
     );
 
-    OpenCert::new_composed(
+    OpenCert::composed(
         out,
-        include_str!("../sym.lean"),
         "GeneratedThresholdSymmetry",
         spec.constrained,
         "threshold",
         "thresholdProject",
+        "(model sem).TState",
+        "ThresholdOrbit",
     )
 }
 

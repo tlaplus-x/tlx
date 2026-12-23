@@ -582,7 +582,7 @@ mod const_subst_tests {
         let program = Program::load(&dir.join("SubstMismatch.tla"), &[]).unwrap();
         let cfg = parse_cfg(cfg_src).unwrap();
         let cid = ConstId(0);
-        let dummy_cert = OpenCert::new("namespace TlxOptimization.GeneratedTest\n".to_owned(), "", "GeneratedTest", false, false, false);
+        let dummy_cert = OpenCert::standard("namespace TlxOptimization.GeneratedTest\n".to_owned(), "GeneratedTest", "Unit", false);
 
         // Matching expansion (`Num(2)` for `C <- Two`) succeeds and records canonical lowered HIR.
         let good = BTreeMap::from([(cid, "Num(2)".to_owned())]);
@@ -603,8 +603,7 @@ mod const_subst_tests {
         assert!(emitted.ends_with("end\nend TlxOptimization.GeneratedTest\n"));
 
         // Constrained flag explicitly selects `const_subst_constrained_sound`.
-        let constrained_cert =
-            OpenCert::new("namespace TlxOptimization.GeneratedTest\n".to_owned(), "", "GeneratedTest", true, false, false);
+        let constrained_cert = OpenCert::standard("namespace TlxOptimization.GeneratedTest\n".to_owned(), "GeneratedTest", "Unit", true);
         let constrained_emitted = attach_const_subst_obligation(
             &program,
             &cfg,
@@ -639,13 +638,14 @@ mod const_subst_tests {
         let dir = tlx_testkit::TempDir::with_spec("override-mismatch", tla, cfg_src);
         let program = Program::load(&dir.join("OverrideMismatch.tla"), &[]).unwrap();
         let cfg = parse_cfg(cfg_src).unwrap();
-        let composed_constrained = OpenCert::new_composed(
+        let composed_constrained = OpenCert::composed(
             "namespace TlxOptimization.GeneratedFieldSymmetry\n".to_owned(),
-            "",
             "GeneratedFieldSymmetry",
             true,
             "field",
             "fieldProject",
+            "(model sem).FState",
+            "FieldOrbit",
         );
 
         let good_override =
@@ -743,7 +743,7 @@ Next == x' = x
         assert!(ct_repr.contains("Choose(") && ct_repr.contains("Tuple("), "{ct_repr}");
 
         // Swapping Many/Tuple expansions against a fixed declaration MUST be refused.
-        let dummy_cert = OpenCert::new("namespace TlxOptimization.GeneratedTest\n".to_owned(), "", "GeneratedTest", false, false, false);
+        let dummy_cert = OpenCert::standard("namespace TlxOptimization.GeneratedTest\n".to_owned(), "GeneratedTest", "Unit", false);
         assert!(attach_const_subst_obligation(
             &program,
             &cm,
@@ -838,7 +838,7 @@ Next == x' = x
         let mut sym = SymNormalizer::for_equiv_with_config(&program, &cfg);
         let c_expr = Expr::new(ExprKind::Const(ConstId(0)), Span::default());
         assert!(sym.normalize(&c_expr).is_some());
-        let cert = OpenCert::new("namespace TlxOptimization.GeneratedTest\n".to_owned(), "", "GeneratedTest", false, false, false);
+        let cert = OpenCert::standard("namespace TlxOptimization.GeneratedTest\n".to_owned(), "GeneratedTest", "Unit", false);
         let attached = sym.attach_const_subst(cert).expect("SelectSeq lambda substitution should match declared expansion");
         assert!(attached.contains("Lambda([L0],Builtin(Gt,Local(0),Num(0)))"), "{attached}");
 
@@ -872,7 +872,7 @@ Next == x' = x
         let dir = tlx_testkit::TempDir::with_spec("many-consts", &tla, &cfg_src);
         let program = Program::load(&dir.join("ManyConsts.tla"), &[]).unwrap();
         let cfg = parse_cfg(&cfg_src).unwrap();
-        let cert = OpenCert::new("namespace TlxOptimization.GeneratedTest\n".to_owned(), "", "GeneratedTest", false, false, false);
+        let cert = OpenCert::standard("namespace TlxOptimization.GeneratedTest\n".to_owned(), "GeneratedTest", "Unit", false);
 
         let at_cap: BTreeMap<ConstId, String> = (0..MAX_CERT_CONST_SUBSTS).map(|i| (ConstId(i as u32), "Num(1)".into())).collect();
         let ok = attach_const_subst_obligation(

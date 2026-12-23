@@ -24,8 +24,7 @@ pub(super) fn emit(_program: &Program, analysis: &ConfluenceAnalysis) -> Option<
     emit_slot_tables(&mut out, analysis);
     emit_slot_spec(&mut out);
     emit_slot_model_section(&mut out);
-    let tail = build_theorem_tail();
-    Some(OpenCert::new_confluence(out, &tail, "GeneratedConfluence"))
+    Some(OpenCert::confluence(out, CONFLUENCE_THEOREM_TAIL, &[], "GeneratedConfluence"))
 }
 
 pub(super) fn emit_slot_tables(out: &mut String, analysis: &ConfluenceAnalysis) {
@@ -199,40 +198,25 @@ fn emit_slot_model_section(out: &mut String) {
     );
 }
 
-fn build_theorem_tail() -> String {
-    let mut tail = String::new();
-    tail.push_str("def before := (model sem).concrete\n");
-    tail.push_str("def tauAll := (model sem).tauAll\n");
-    tail.push_str("def tauPrio := (model sem).tauPrio\n");
-    tail.push_str("def measure := (model sem).measure\n");
-    tail.push_str("def after := reduced (before sem) (tauPrio sem)\n");
-    tail.push_str(
-        "theorem certificate : ConfluenceCert (before sem) (tauAll sem) (tauPrio sem) (measure sem) := (model sem).certificate\n",
-    );
-    tail.push_str(
-        "theorem optimization_correct :\n\
-         \x20 (∀ s, Reachable (before sem) s → (before sem).safe s) ↔\n\
-         \x20 (∀ s, Reachable (after sem) s → (after sem).safe s) := confluence_safety_iff (certificate sem)\n",
-    );
-    tail.push_str(
-        "theorem specification_correct :\n\
-         \x20 (∀ s, Reachable (withStuttering (before sem)) s → (before sem).safe s) ↔\n\
-         \x20 (∀ s, Reachable (withStuttering (after sem)) s → (after sem).safe s) := confluence_specification_iff (certificate sem)\n",
-    );
-    tail.push_str(
-        "theorem counterexample_lifts {s} (hr : Reachable (after sem) s) (bad : ¬ (after sem).safe s) :\n\
-         \x20 Reachable (before sem) s ∧ ¬ (before sem).safe s := confluence_counterexample_lifts (certificate sem) hr bad\n",
-    );
-    tail.push_str(
-        "theorem deadlock_preserved :\n\
-         \x20 (∃ s, Reachable (before sem) s ∧ ¬ ∃ t, (before sem).next s t) ↔\n\
-         \x20 (∃ s, Reachable (after sem) s ∧ ¬ ∃ t, (after sem).next s t) := confluence_deadlock_iff (certificate sem)\n",
-    );
-    for thm in ["certificate", "optimization_correct", "specification_correct", "counterexample_lifts", "deadlock_preserved"] {
-        writeln!(tail, "#print axioms {thm}").unwrap();
-    }
-    tail
-}
+const CONFLUENCE_THEOREM_TAIL: &str = "\
+def before := (model sem).concrete
+def tauAll := (model sem).tauAll
+def tauPrio := (model sem).tauPrio
+def measure := (model sem).measure
+def after := reduced (before sem) (tauPrio sem)
+theorem certificate : ConfluenceCert (before sem) (tauAll sem) (tauPrio sem) (measure sem) := (model sem).certificate
+theorem optimization_correct :
+  (∀ s, Reachable (before sem) s → (before sem).safe s) ↔
+  (∀ s, Reachable (after sem) s → (after sem).safe s) := confluence_safety_iff (certificate sem)
+theorem specification_correct :
+  (∀ s, Reachable (withStuttering (before sem)) s → (before sem).safe s) ↔
+  (∀ s, Reachable (withStuttering (after sem)) s → (after sem).safe s) := confluence_specification_iff (certificate sem)
+theorem counterexample_lifts {s} (hr : Reachable (after sem) s) (bad : ¬ (after sem).safe s) :
+  Reachable (before sem) s ∧ ¬ (before sem).safe s := confluence_counterexample_lifts (certificate sem) hr bad
+theorem deadlock_preserved :
+  (∃ s, Reachable (before sem) s ∧ ¬ ∃ t, (before sem).next s t) ↔
+  (∃ s, Reachable (after sem) s ∧ ¬ ∃ t, (after sem).next s t) := confluence_deadlock_iff (certificate sem)
+";
 
 fn format_phase_expr(pe: &PhaseExpr) -> String {
     match pe {

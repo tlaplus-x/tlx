@@ -342,30 +342,53 @@ fn render_with_mode(
         )
         .unwrap();
     }
-    let tail_owned: String;
-    let tail = if partial {
+    let mut cert = super::super::OpenCert::standard(out, "GeneratedEquivSymmetry", "State VarId groupSizes A", forms.constrained);
+    if partial {
+        cert = cert.with_project("def project := (model sem).orbitQuotient.symProject").with_extra(
+            "theorem orbit_key_equivalent (s t : State VarId groupSizes A) :\n\
+             \x20 project sem s = project sem t ↔ Orbit s t := by\n\
+             \x20 dsimp only [project]\n\
+             \x20 rw [(model sem).orbitQuotient.orbit_key_equivalent]\n\
+             \x20 exact ⟨fun ⟨p, _, hp⟩ => ⟨p, hp⟩, fun ⟨p, hp⟩ => ⟨p, trivial, hp⟩⟩\n\
+             theorem init_error_preserved :\n\
+             \x20 (∃ s, (model sem).initErr s) ↔ (∃ a, (model sem).reducedInitErr a) :=\n\
+             \x20 (model sem).init_error_preserved\n\
+             theorem error_preserved (s : State VarId groupSizes A) :\n\
+             \x20 (model sem).stateErr s ↔ (model sem).reducedErr (project sem s) :=\n\
+             \x20 (model sem).error_preserved s\n\
+             theorem error_reachable_preserved :\n\
+             \x20 (∃ s, Reachable (before sem) s ∧ (model sem).stateErr s) ↔\n\
+             \x20 (∃ a, Reachable (after sem) a ∧ (model sem).reducedErr a) :=\n\
+             \x20 (model sem).error_reachable_preserved\n",
+            &["orbit_key_equivalent", "init_error_preserved", "error_preserved", "error_reachable_preserved"],
+        );
         if forms.constrained {
-            tail_owned = format!(
-                "{}\n\
-                 theorem constrained_error_reachable_preserved :\n\
-                 ((∃ s, (model sem).initErr s) ∨\n\
-                  (∃ s, (before sem).initial s ∧ (model sem).initCheckErr s) ∨\n\
-                  (∃ s, AdmittedReachable (model sem).constrainedConcrete s ∧ (model sem).constrainedStepErr s)) ↔\n\
-                 ((∃ a, (model sem).reducedInitErr a) ∨\n\
-                  (∃ a, (after sem).initial a ∧ (model sem).reducedInitCheckErr a) ∨\n\
-                  (∃ a, AdmittedReachable (model sem).constrainedReduced a ∧ (model sem).reducedConstrainedStepErr a)) :=\n\
-                 (model sem).constrained_error_reachable_preserved\n\
-                 #print axioms constrained_error_reachable_preserved\n",
-                include_str!("certificate_partial.lean")
+            cert = cert.with_extra(
+                "theorem constrained_error_reachable_preserved :\n\
+                 \x20 ((∃ s, (model sem).initErr s) ∨\n\
+                 \x20  (∃ s, (before sem).initial s ∧ (model sem).initCheckErr s) ∨\n\
+                 \x20  (∃ s, AdmittedReachable (model sem).constrainedConcrete s ∧ (model sem).constrainedStepErr s)) ↔\n\
+                 \x20 ((∃ a, (model sem).reducedInitErr a) ∨\n\
+                 \x20  (∃ a, (after sem).initial a ∧ (model sem).reducedInitCheckErr a) ∨\n\
+                 \x20  (∃ a, AdmittedReachable (model sem).constrainedReduced a ∧ (model sem).reducedConstrainedStepErr a)) :=\n\
+                 \x20 (model sem).constrained_error_reachable_preserved\n",
+                &["constrained_error_reachable_preserved"],
             );
-            &tail_owned
-        } else {
-            include_str!("certificate_partial.lean")
         }
     } else {
-        include_str!("certificate.lean")
-    };
-    Some(super::super::OpenCert::new(out, tail, "GeneratedEquivSymmetry", forms.constrained, false, false))
+        cert = cert
+            .with_project("def project (_sem : Semantics A) := EquivRule.project (V := VarId) (sizes := groupSizes) (A := A)")
+            .with_extra(
+                "theorem orbit_key_equivalent (s t : State VarId groupSizes A) :\n\
+                 \x20 project sem s = project sem t ↔ Orbit s t := by\n\
+                 \x20 constructor\n\
+                 \x20 · exact Quotient.exact\n\
+                 \x20 · intro h\n\
+                 \x20   exact Quotient.sound (show (orbits VarId groupSizes A).r s t from h)\n",
+                &["orbit_key_equivalent"],
+            );
+    }
+    Some(cert)
 }
 
 pub(super) fn render_subgroup(
@@ -449,7 +472,27 @@ pub(super) fn render_subgroup(
              \x20 obsForm := obsForm\n",
         );
     }
-    Some(super::super::OpenCert::new(out, include_str!("subgroup.lean"), "GeneratedSubgroupSymmetry", forms.constrained, false, false))
+    Some(
+        super::super::OpenCert::standard(out, "GeneratedSubgroupSymmetry", "State VarId groupSizes A", forms.constrained)
+            .with_project("def project (_sem : Semantics A) := SubgroupSymRule.project (V := VarId) (sizes := groupSizes) (A := A) consts")
+            .with_extra(
+                "theorem generators_valid : generatorsValid consts generators = true := by decide\n\
+                 theorem generated_subgroup_sound (word : List (FinPerm groupSizes)) (hw : ∀ fp ∈ word, fp ∈ generators)\n\
+                 \x20   (s : State VarId groupSizes A) :\n\
+                 \x20   ∃ p : GroupPerm groupSizes, SubgroupSymRule.fixesConsts consts p = true ∧\n\
+                 \x20     (∀ k, p.toFun k = word.foldl (fun acc fp => fp.apply acc) k) ∧\n\
+                 \x20     project sem (renameState p s) = project sem s := by\n\
+                 \x20 obtain ⟨p, hfix, hfun⟩ := generated_word_in_subgroup generators_valid word hw\n\
+                 \x20 exact ⟨p, hfix, hfun, SubgroupSymRule.project_rename hfix s⟩\n\
+                 theorem orbit_key_equivalent (s t : State VarId groupSizes A) :\n\
+                 \x20 project sem s = project sem t ↔ SubgroupOrbit consts s t := by\n\
+                 \x20 constructor\n\
+                 \x20 · exact Quotient.exact\n\
+                 \x20 · intro h\n\
+                 \x20   exact Quotient.sound (show (subgroupOrbits VarId groupSizes A consts).r s t from h)\n",
+                &["generators_valid", "generated_subgroup_sound", "orbit_key_equivalent"],
+            ),
+    )
 }
 
 pub(super) fn render_erased(groups: &[GroupInfo], ctx: &LowerCtx<'_>, initial: &Expr, spec: &ErasedSpec<'_>) -> super::super::OpenCert {
@@ -539,5 +582,16 @@ pub(super) fn render_erased(groups: &[GroupInfo], ctx: &LowerCtx<'_>, initial: &
              \x20 actionObsForm := actionObsForm\n",
         );
     }
-    super::super::OpenCert::new(out, include_str!("erasure.lean"), "GeneratedErasedEquivSymmetry", spec.constrained, true, false)
+    super::super::OpenCert::standard(out, "GeneratedErasedEquivSymmetry", "(model sem).Source", spec.constrained)
+        .with_erasure_constrained()
+        .with_extra(
+            "def intermediate := (model sem).erased.concrete\n\
+             def erase := (model sem).erase\n\
+             theorem erasure_certificate : Certificate (before sem) (intermediate sem) (erase sem) :=\n\
+             \x20 (model sem).erasure_certificate\n\
+             theorem orbit_key_equivalent (s t : (model sem).Source) :\n\
+             \x20 project sem s = project sem t ↔ Orbit s.1 t.1 :=\n\
+             \x20 (model sem).orbit_key_equivalent s t\n",
+            &["erasure_certificate", "orbit_key_equivalent"],
+        )
 }

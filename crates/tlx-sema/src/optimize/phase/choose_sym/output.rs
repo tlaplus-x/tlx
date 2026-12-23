@@ -53,7 +53,7 @@ impl Emitter<'_> {
         out.push_str(include_str!("../../ChooseSymCertificate.lean"));
         self.write_header_and_metadata(&mut out, initial, init_cases.len(), step_cases, inv);
         self.write_branches_and_model(&mut out, init_cases, step_cases, obs);
-        OpenCert::new(out, include_str!("certificate.lean"), "GeneratedChooseSymmetry", obs.constrained, false, true)
+        OpenCert::valid_state(out, "GeneratedChooseSymmetry", obs.constrained)
     }
 
     fn write_header_and_metadata(&self, out: &mut String, initial: &Expr, init_len: usize, step_cases: &[StepCase], inv: &InvPlan) {

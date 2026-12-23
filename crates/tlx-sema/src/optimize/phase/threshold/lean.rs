@@ -597,7 +597,7 @@ pub(super) fn emit(input: EmitInput<'_>, opaque_cache: &mut HashMap<DefId, Optio
         );
     }
 
-    Some(OpenCert::new(out, include_str!("certificate.lean"), "GeneratedThresholdCounter", constrained, false, false))
+    Some(OpenCert::standard(out, "GeneratedThresholdCounter", "C × (Fin SlotCount → Nat)", constrained))
 }
 
 struct PlainBackend {

@@ -1,78 +1,142 @@
-//! Lean certificate bodies: the shared constrained-theorem boilerplate opened by
-//! every emitter and the automatic-symmetry dispatch across the specialized IRs.
+//! Lean certificate bodies: the shared unconstrained and constrained theorem
+//! footers rendered by `OpenCert::finish`, plus automatic-symmetry dispatch.
 
+use std::fmt::Write;
 use tlx_front::cfg::Config;
 
 use crate::hir::Expr;
 use crate::Program;
 
-use super::spec::{model_groups, CertifiedSymmetry, CheckSpec, ProofCertKind, ProofCertificate, SymGroup, SymGroupKind};
+use super::spec::{CertifiedSymmetry, CheckSpec, ProofCertKind, ProofCertificate, SymGroup, SymGroupKind};
 use super::{choose_sym, equiv_sym, liveness, threshold};
+
+/// Standard safety, stuttering, counterexample-lifting, and deadlock theorems
+/// audited with `#print axioms` on every generated certificate.
+pub(in crate::optimize) const STANDARD_AXIOMS: [&str; 5] =
+    ["certificate", "optimization_correct", "specification_correct", "counterexample_lifts", "deadlock_preserved"];
 
 /// Structural shape of an open Lean certificate before finalization.
 #[derive(Clone, Copy, Debug)]
 pub(in crate::optimize::phase) enum CertKind {
-    Standard { include_erasure_cert: bool, is_choose: bool },
-    Composed { stage_prefix: &'static str, stage_project: &'static str },
+    Standard { state_ty: &'static str, project_def: Option<&'static str>, include_erasure_cert: bool },
+    ValidState,
+    Composed { stage_prefix: &'static str, stage_project: &'static str, state_ty: &'static str, orbit_rel: &'static str },
     Confluence,
 }
 
 /// An emitted Lean certificate body whose `TlxOptimization.<namespace>` section
-/// remains open until optional constrained theorems and `.cfg` substitution or
-/// override obligations are appended structurally and the namespace is closed
-/// once.
+/// remains open until its unconstrained theorem tail, optional constrained
+/// theorems, and `.cfg` substitution or override obligations are appended
+/// structurally and the namespace is closed once.
 #[derive(Clone)]
 pub(in crate::optimize::phase) struct OpenCert {
     body: String,
-    tail: String,
+    extra_decls: String,
+    extra_axioms: Vec<&'static str>,
     namespace: &'static str,
     constrained: bool,
     kind: CertKind,
 }
 
 impl OpenCert {
-    pub(in crate::optimize::phase) fn new(
-        body: String,
-        tail: &str,
-        namespace: &'static str,
-        constrained: bool,
-        include_erasure_cert: bool,
-        is_choose: bool,
-    ) -> Self {
-        Self { body, tail: tail.to_owned(), namespace, constrained, kind: CertKind::Standard { include_erasure_cert, is_choose } }
+    pub(in crate::optimize::phase) fn standard(body: String, namespace: &'static str, state_ty: &'static str, constrained: bool) -> Self {
+        Self {
+            body,
+            extra_decls: String::new(),
+            extra_axioms: Vec::new(),
+            namespace,
+            constrained,
+            kind: CertKind::Standard { state_ty, project_def: None, include_erasure_cert: false },
+        }
     }
 
-    pub(in crate::optimize::phase) fn new_composed(
+    pub(in crate::optimize::phase) fn valid_state(body: String, namespace: &'static str, constrained: bool) -> Self {
+        Self { body, extra_decls: String::new(), extra_axioms: Vec::new(), namespace, constrained, kind: CertKind::ValidState }
+    }
+
+    pub(in crate::optimize::phase) fn composed(
         body: String,
-        tail: &str,
         namespace: &'static str,
         constrained: bool,
         stage_prefix: &'static str,
         stage_project: &'static str,
+        state_ty: &'static str,
+        orbit_rel: &'static str,
     ) -> Self {
-        Self { body, tail: tail.to_owned(), namespace, constrained, kind: CertKind::Composed { stage_prefix, stage_project } }
-    }
-
-    pub(in crate::optimize::phase) fn new_confluence(body: String, tail: &str, namespace: &'static str) -> Self {
-        Self { body, tail: tail.to_owned(), namespace, constrained: false, kind: CertKind::Confluence }
-    }
-
-    /// Render the emitter tail and optional constrained theorems, invoke
-    /// `append_obligations` to attach structured `.cfg` substitution/override
-    /// obligations without post-hoc text splicing, and close the namespace once.
-    pub(in crate::optimize::phase) fn finish(self, append_obligations: impl FnOnce(&mut String, CertKind, bool)) -> String {
-        use std::fmt::Write;
-        let mut out = self.body;
-        out.push_str(&self.tail);
-        if !out.is_empty() && !out.ends_with('\n') {
-            out.push('\n');
+        Self {
+            body,
+            extra_decls: String::new(),
+            extra_axioms: Vec::new(),
+            namespace,
+            constrained,
+            kind: CertKind::Composed { stage_prefix, stage_project, state_ty, orbit_rel },
         }
+    }
+
+    pub(in crate::optimize::phase) fn confluence(
+        body: String,
+        decls: &str,
+        extra_axioms: &[&'static str],
+        namespace: &'static str,
+    ) -> Self {
+        Self {
+            body,
+            extra_decls: decls.to_owned(),
+            extra_axioms: extra_axioms.to_vec(),
+            namespace,
+            constrained: false,
+            kind: CertKind::Confluence,
+        }
+    }
+
+    /// Override the default `def project := (model sem).project` line on a
+    /// `Standard` certificate.
+    pub(in crate::optimize::phase) fn with_project(mut self, project_def: &'static str) -> Self {
+        match &mut self.kind {
+            CertKind::Standard { project_def: slot, .. } => *slot = Some(project_def),
+            other => panic!("with_project requires CertKind::Standard, got {other:?}"),
+        }
+        self
+    }
+
+    /// Include `constrainedIntermediate` and `erasure_constrained_certificate`
+    /// when a `Standard` erased-symmetry certificate is constrained.
+    pub(in crate::optimize::phase) fn with_erasure_constrained(mut self) -> Self {
+        match &mut self.kind {
+            CertKind::Standard { include_erasure_cert, .. } => *include_erasure_cert = true,
+            other => panic!("with_erasure_constrained requires CertKind::Standard, got {other:?}"),
+        }
+        self
+    }
+
+    /// Append family-specific definitions/theorems and extra `#print axioms`
+    /// names emitted alongside the standard unconstrained footer.
+    pub(in crate::optimize::phase) fn with_extra(mut self, decls: &str, axioms: &[&'static str]) -> Self {
+        if !decls.is_empty() {
+            ensure_newline(&mut self.extra_decls);
+            self.extra_decls.push_str(decls);
+        }
+        self.extra_axioms.extend_from_slice(axioms);
+        self
+    }
+
+    /// Render the unconstrained theorem footer, optional constrained theorems,
+    /// invoke `append_obligations` to attach structured `.cfg` substitution or
+    /// override obligations without post-hoc text splicing, and close the
+    /// namespace once.
+    pub(in crate::optimize::phase) fn finish(self, append_obligations: impl FnOnce(&mut String, CertKind, bool)) -> String {
+        let mut out = self.body;
+        ensure_newline(&mut out);
+        push_unconstrained_footer(&mut out, self.kind, &self.extra_decls, &self.extra_axioms);
         if self.constrained {
             match self.kind {
-                CertKind::Standard { include_erasure_cert, is_choose } => {
-                    push_constrained_theorems(&mut out, include_erasure_cert, is_choose);
+                CertKind::Standard { include_erasure_cert, .. } => {
+                    push_constrained_theorems(&mut out, include_erasure_cert, false);
                 }
-                CertKind::Composed { stage_prefix, stage_project } => {
+                CertKind::ValidState => {
+                    push_constrained_theorems(&mut out, false, true);
+                }
+                CertKind::Composed { stage_prefix, stage_project, .. } => {
                     push_composed_constrained_theorems(&mut out, stage_prefix, stage_project);
                 }
                 CertKind::Confluence => {}
@@ -84,30 +148,160 @@ impl OpenCert {
     }
 }
 
-fn push_composed_constrained_theorems(out: &mut String, stage_prefix: &str, stage_project: &str) {
-    out.push_str(&format!(
-        "def constrainedBefore := (model sem).constrainedConcrete\n\
-         def constrainedIntermediate := (model sem).constrainedIntermediate\n\
-         def constrainedAfter := (model sem).constrainedReduced\n\
-         theorem {stage_prefix}_constrained_certificate :\n\
-         \x20 ConstrainedCertificate (constrainedBefore sem) (constrainedIntermediate sem) ({stage_project} sem) :=\n\
-         \x20 (model sem).{stage_prefix}_constrained_certificate\n\
-         theorem symmetry_constrained_certificate :\n\
-         \x20 ConstrainedCertificate (constrainedIntermediate sem) (constrainedAfter sem) (symProject sem) :=\n\
-         \x20 (model sem).symmetry_constrained_certificate\n\
-         theorem constrained_certificate :\n\
+fn ensure_newline(out: &mut String) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+}
+
+pub(in crate::optimize) fn push_print_axioms(out: &mut String, names: &[&str]) {
+    for name in names {
+        writeln!(out, "#print axioms {name}").unwrap();
+    }
+}
+
+fn push_standard_five_theorems(out: &mut String, state_ty: &str) {
+    writeln!(
+        out,
+        "theorem certificate : Certificate (before sem) (after sem) (project sem) :=\n\
+         \x20 (model sem).certificate\n\
+         theorem optimization_correct :\n\
+         \x20 (∀ s, Reachable (before sem) s → (before sem).safe s) ↔\n\
+         \x20 (∀ a, Reachable (after sem) a → (after sem).safe a) :=\n\
+         \x20 (model sem).optimization_correct\n\
+         theorem specification_correct :\n\
+         \x20 (∀ s, Reachable (withStuttering (before sem)) s → (before sem).safe s) ↔\n\
+         \x20 (∀ a, Reachable (withStuttering (after sem)) a → (after sem).safe a) :=\n\
+         \x20 (model sem).specification_correct\n\
+         theorem counterexample_lifts {{a}} (ha : Reachable (after sem) a) (bad : ¬ (after sem).safe a) :\n\
+         \x20 ∃ s, Reachable (before sem) s ∧ project sem s = a ∧ ¬ (before sem).safe s :=\n\
+         \x20 (model sem).counterexample_lifts ha bad\n\
+         theorem deadlock_preserved (s : {state_ty}) :\n\
+         \x20 (¬ ∃ t, (before sem).next s t) ↔ (¬ ∃ a, (after sem).next (project sem s) a) :=\n\
+         \x20 (model sem).deadlock_preserved s"
+    )
+    .unwrap();
+}
+
+fn push_unconstrained_footer(out: &mut String, kind: CertKind, extra_decls: &str, extra_axioms: &[&str]) {
+    match kind {
+        CertKind::Standard { state_ty, project_def, .. } => {
+            let proj = project_def.unwrap_or("def project := (model sem).project");
+            writeln!(out, "def before := (model sem).concrete\ndef after := (model sem).reduced\n{proj}").unwrap();
+            push_standard_five_theorems(out, state_ty);
+            if !extra_decls.is_empty() {
+                out.push_str(extra_decls);
+                ensure_newline(out);
+            }
+            push_print_axioms(out, extra_axioms);
+            push_print_axioms(out, &STANDARD_AXIOMS);
+        }
+        CertKind::ValidState => {
+            out.push_str(
+                "def rawBefore := (model sem).rawConcrete\n\
+                 def before := (model sem).validConcrete\n\
+                 def after := (model sem).reduced\n\
+                 def project := (model sem).project\n\
+                 theorem inductive_invariant (s : (model sem).RState) (hs : Reachable (rawBefore sem) s) :\n\
+                 \x20 (model sem).valid s :=\n\
+                 \x20 (model sem).inductive_invariant s hs\n\
+                 theorem certificate : Certificate (before sem) (after sem) (project sem) :=\n\
+                 \x20 (model sem).certificate\n\
+                 theorem optimization_correct :\n\
+                 \x20 (∀ s, Reachable (rawBefore sem) s → (rawBefore sem).safe s) ↔\n\
+                 \x20 (∀ a, Reachable (after sem) a → (after sem).safe a) :=\n\
+                 \x20 (model sem).optimization_correct\n\
+                 theorem specification_correct :\n\
+                 \x20 (∀ s, Reachable (withStuttering (rawBefore sem)) s → (rawBefore sem).safe s) ↔\n\
+                 \x20 (∀ a, Reachable (withStuttering (after sem)) a → (after sem).safe a) :=\n\
+                 \x20 (model sem).specification_correct\n\
+                 theorem counterexample_lifts {a} (ha : Reachable (after sem) a) (bad : ¬ (after sem).safe a) :\n\
+                 \x20 ∃ s : (model sem).ValidState, Reachable (rawBefore sem) s.val ∧ project sem s = a ∧ ¬ (rawBefore sem).safe s.val :=\n\
+                 \x20 (model sem).counterexample_lifts ha bad\n\
+                 theorem deadlock_preserved (s : (model sem).ValidState) :\n\
+                 \x20 (¬ ∃ t, (rawBefore sem).next s.val t) ↔ (¬ ∃ a, (after sem).next (project sem s) a) :=\n\
+                 \x20 (model sem).deadlock_preserved s\n\
+                 theorem orbit_key_equivalent (s t : (model sem).ValidState) :\n\
+                 \x20 project sem s = project sem t ↔ (model sem).Orbit s t :=\n\
+                 \x20 (model sem).orbit_key_equivalent s t\n",
+            );
+            if !extra_decls.is_empty() {
+                out.push_str(extra_decls);
+                ensure_newline(out);
+            }
+            push_print_axioms(out, extra_axioms);
+            push_print_axioms(out, &["inductive_invariant", "orbit_key_equivalent"]);
+            push_print_axioms(out, &STANDARD_AXIOMS);
+        }
+        CertKind::Composed { stage_prefix, stage_project, state_ty, orbit_rel } => {
+            writeln!(
+                out,
+                "def before := (model sem).concrete\n\
+                 def intermediate := (model sem).intermediate\n\
+                 def {stage_project} := (model sem).{stage_project}\n\
+                 def symProject := (model sem).symProject\n\
+                 def after := (model sem).reduced\n\
+                 def project := (model sem).project\n\
+                 theorem {stage_prefix}_certificate : Certificate (before sem) (intermediate sem) ({stage_project} sem) :=\n\
+                 \x20 (model sem).{stage_prefix}_certificate\n\
+                 theorem symmetry_certificate : Certificate (intermediate sem) (after sem) (symProject sem) :=\n\
+                 \x20 (model sem).symmetry_certificate"
+            )
+            .unwrap();
+            push_standard_five_theorems(out, state_ty);
+            writeln!(
+                out,
+                "theorem orbit_key_equivalent (s t : {state_ty}) :\n\
+                 \x20 project sem s = project sem t ↔ (model sem).{orbit_rel} ({stage_project} sem s) ({stage_project} sem t) :=\n\
+                 \x20 (model sem).orbit_key_equivalent s t"
+            )
+            .unwrap();
+            if !extra_decls.is_empty() {
+                out.push_str(extra_decls);
+                ensure_newline(out);
+            }
+            writeln!(out, "#print axioms {stage_prefix}_certificate").unwrap();
+            push_print_axioms(out, extra_axioms);
+            push_print_axioms(out, &["symmetry_certificate", "orbit_key_equivalent"]);
+            push_print_axioms(out, &STANDARD_AXIOMS);
+        }
+        CertKind::Confluence => {
+            if !extra_decls.is_empty() {
+                out.push_str(extra_decls);
+                ensure_newline(out);
+            }
+            push_print_axioms(out, extra_axioms);
+            push_print_axioms(out, &STANDARD_AXIOMS);
+        }
+    }
+}
+
+/// Standard constrained safety, counterexample-lifting, and deadlock theorems
+/// audited with `#print axioms` whenever a certificate has `.cfg` constraints or
+/// action/init properties.
+const CONSTRAINED_AXIOMS: [&str; 5] = [
+    "constrained_certificate",
+    "constrained_optimization_correct",
+    "constrained_init_counterexample_lifts",
+    "constrained_step_counterexample_lifts",
+    "admitted_deadlock_preserved",
+];
+
+fn push_common_constrained_theorems(out: &mut String) {
+    out.push_str(
+        "theorem constrained_certificate :\n\
          \x20 ConstrainedCertificate (constrainedBefore sem) (constrainedAfter sem) (project sem) :=\n\
          \x20 (model sem).constrained_certificate\n\
          theorem constrained_optimization_correct :\n\
          \x20 ConstrainedSafe (constrainedBefore sem) ↔ ConstrainedSafe (constrainedAfter sem) :=\n\
          \x20 TlxOptimization.constrained_safety_iff (constrained_certificate sem)\n\
-         theorem constrained_init_counterexample_lifts {{a}}\n\
+         theorem constrained_init_counterexample_lifts {a}\n\
          \x20 (ha : (constrainedAfter sem).initial a)\n\
          \x20 (bad : ¬ ((constrainedAfter sem).safe a ∧ (constrainedAfter sem).initSafe a)) :\n\
          \x20 ∃ s, (constrainedBefore sem).initial s ∧ project sem s = a ∧\n\
          \x20   ¬ ((constrainedBefore sem).safe s ∧ (constrainedBefore sem).initSafe s) :=\n\
          \x20 TlxOptimization.constrained_init_counterexample_lifts (constrained_certificate sem) ha bad\n\
-         theorem constrained_step_counterexample_lifts {{a b}}\n\
+         theorem constrained_step_counterexample_lifts {a b}\n\
          \x20 (ha : AdmittedReachable (constrainedAfter sem) a)\n\
          \x20 (hab : (constrainedAfter sem).next a b)\n\
          \x20 (bad : ¬ ((constrainedAfter sem).safe b ∧ (constrainedAfter sem).actionSafe a b)) :\n\
@@ -118,15 +312,27 @@ fn push_composed_constrained_theorems(out: &mut String, stage_prefix: &str, stag
          theorem admitted_deadlock_preserved :\n\
          \x20 (∃ s, AdmittedReachable (constrainedBefore sem) s ∧ ¬ ∃ t, (constrainedBefore sem).next s t) ↔\n\
          \x20 (∃ a, AdmittedReachable (constrainedAfter sem) a ∧ ¬ ∃ b, (constrainedAfter sem).next a b) :=\n\
-         \x20 TlxOptimization.constrained_deadlock_iff (constrained_certificate sem)\n\
-         #print axioms {stage_prefix}_constrained_certificate\n\
-         #print axioms symmetry_constrained_certificate\n\
-         #print axioms constrained_certificate\n\
-         #print axioms constrained_optimization_correct\n\
-         #print axioms constrained_init_counterexample_lifts\n\
-         #print axioms constrained_step_counterexample_lifts\n\
-         #print axioms admitted_deadlock_preserved\n"
-    ));
+         \x20 TlxOptimization.constrained_deadlock_iff (constrained_certificate sem)\n",
+    );
+}
+
+fn push_composed_constrained_theorems(out: &mut String, stage_prefix: &str, stage_project: &str) {
+    writeln!(
+        out,
+        "def constrainedBefore := (model sem).constrainedConcrete\n\
+         def constrainedIntermediate := (model sem).constrainedIntermediate\n\
+         def constrainedAfter := (model sem).constrainedReduced\n\
+         theorem {stage_prefix}_constrained_certificate :\n\
+         \x20 ConstrainedCertificate (constrainedBefore sem) (constrainedIntermediate sem) ({stage_project} sem) :=\n\
+         \x20 (model sem).{stage_prefix}_constrained_certificate\n\
+         theorem symmetry_constrained_certificate :\n\
+         \x20 ConstrainedCertificate (constrainedIntermediate sem) (constrainedAfter sem) (symProject sem) :=\n\
+         \x20 (model sem).symmetry_constrained_certificate"
+    )
+    .unwrap();
+    push_common_constrained_theorems(out);
+    writeln!(out, "#print axioms {stage_prefix}_constrained_certificate\n#print axioms symmetry_constrained_certificate").unwrap();
+    push_print_axioms(out, &CONSTRAINED_AXIOMS);
 }
 
 fn push_constrained_theorems(out: &mut String, include_erasure_cert: bool, is_choose: bool) {
@@ -158,13 +364,9 @@ fn push_constrained_theorems(out: &mut String, include_erasure_cert: bool, is_ch
              theorem admitted_deadlock_preserved :\n\
              \x20 (∃ s : (model sem).RState, AdmittedReachable (rawConstrainedBefore sem) s ∧ ¬ ∃ t : (model sem).RState, (rawConstrainedBefore sem).next s t) ↔\n\
              \x20 (∃ a, AdmittedReachable (constrainedAfter sem) a ∧ ¬ ∃ b, (constrainedAfter sem).next a b) :=\n\
-             \x20 (model sem).admitted_deadlock_preserved\n\
-             #print axioms constrained_certificate\n\
-             #print axioms constrained_optimization_correct\n\
-             #print axioms constrained_init_counterexample_lifts\n\
-             #print axioms constrained_step_counterexample_lifts\n\
-             #print axioms admitted_deadlock_preserved\n",
+             \x20 (model sem).admitted_deadlock_preserved\n",
         );
+        push_print_axioms(out, &CONSTRAINED_AXIOMS);
     } else {
         out.push_str(
             "def constrainedBefore := (model sem).constrainedConcrete\n\
@@ -178,103 +380,19 @@ fn push_constrained_theorems(out: &mut String, include_erasure_cert: bool, is_ch
                  \x20 (model sem).erasure_constrained_certificate\n",
             );
         }
-        out.push_str(
-            "theorem constrained_certificate :\n\
-             \x20 ConstrainedCertificate (constrainedBefore sem) (constrainedAfter sem) (project sem) :=\n\
-             \x20 (model sem).constrained_certificate\n\
-             theorem constrained_optimization_correct :\n\
-             \x20 ConstrainedSafe (constrainedBefore sem) ↔ ConstrainedSafe (constrainedAfter sem) :=\n\
-             \x20 TlxOptimization.constrained_safety_iff (constrained_certificate sem)\n\
-             theorem constrained_init_counterexample_lifts {a}\n\
-             \x20 (ha : (constrainedAfter sem).initial a)\n\
-             \x20 (bad : ¬ ((constrainedAfter sem).safe a ∧ (constrainedAfter sem).initSafe a)) :\n\
-             \x20 ∃ s, (constrainedBefore sem).initial s ∧ project sem s = a ∧\n\
-             \x20   ¬ ((constrainedBefore sem).safe s ∧ (constrainedBefore sem).initSafe s) :=\n\
-             \x20 TlxOptimization.constrained_init_counterexample_lifts (constrained_certificate sem) ha bad\n\
-             theorem constrained_step_counterexample_lifts {a b}\n\
-             \x20 (ha : AdmittedReachable (constrainedAfter sem) a)\n\
-             \x20 (hab : (constrainedAfter sem).next a b)\n\
-             \x20 (bad : ¬ ((constrainedAfter sem).safe b ∧ (constrainedAfter sem).actionSafe a b)) :\n\
-             \x20 ∃ s t, AdmittedReachable (constrainedBefore sem) s ∧ (constrainedBefore sem).next s t ∧\n\
-             \x20   project sem s = a ∧ project sem t = b ∧\n\
-             \x20   ¬ ((constrainedBefore sem).safe t ∧ (constrainedBefore sem).actionSafe s t) :=\n\
-             \x20 TlxOptimization.constrained_step_counterexample_lifts (constrained_certificate sem) ha hab bad\n\
-             theorem admitted_deadlock_preserved :\n\
-             \x20 (∃ s, AdmittedReachable (constrainedBefore sem) s ∧ ¬ ∃ t, (constrainedBefore sem).next s t) ↔\n\
-             \x20 (∃ a, AdmittedReachable (constrainedAfter sem) a ∧ ¬ ∃ b, (constrainedAfter sem).next a b) :=\n\
-             \x20 TlxOptimization.constrained_deadlock_iff (constrained_certificate sem)\n",
-        );
+        push_common_constrained_theorems(out);
         if include_erasure_cert {
             out.push_str("#print axioms erasure_constrained_certificate\n");
         }
-        out.push_str(
-            "#print axioms constrained_certificate\n\
-             #print axioms constrained_optimization_correct\n\
-             #print axioms constrained_init_counterexample_lifts\n\
-             #print axioms constrained_step_counterexample_lifts\n\
-             #print axioms admitted_deadlock_preserved\n",
-        );
+        push_print_axioms(out, &CONSTRAINED_AXIOMS);
     }
 }
 
-/// Generate a connected Lean symmetry certificate for a disjoint product of full
-/// permutation groups. Uses the generic recursive equivariant value & expression
-/// IR (`EquivSymCertificate`), falling back to certified choice-irrelevant
-/// symmetry (`ChooseSymCertificate` / `KeyedChooseEquivCertificate`) when
-/// `CHOOSE` expressions are present.
-pub fn symmetry_certificate(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    observations: &[Expr],
-    groups: &[Vec<String>],
-) -> Option<String> {
-    symmetry_certificate_with_spec(program, cfg, init, next, CheckSpec::invariants_only(observations), groups)
-}
-
 /// Generate a connected Lean symmetry certificate covering invariants, init properties,
-/// constraints, action constraints, and action properties for `ModelValue` groups.
-pub fn symmetry_certificate_with_spec(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-    groups: &[Vec<String>],
-) -> Option<String> {
-    let typed = model_groups(groups);
-    symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, &typed)
-}
-
-/// Generate a connected Lean symmetry certificate covering invariants, init properties,
-/// constraints, action constraints, and action properties for typed `Model` / `Str` / `Int` groups.
-pub fn symmetry_certificate_with_typed_groups(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-    groups: &[SymGroup],
-) -> Option<String> {
-    symmetry_certificate_with_typed_groups_and_layout(program, cfg, init, next, spec, groups).map(|c| c.certificate)
-}
-
-/// Like [`symmetry_certificate_with_typed_groups`], also returning the certified
-/// per-variable [`super::ScalarsetLayout`] whenever any `SymGroupKind::Int` group is present.
-pub fn symmetry_certificate_with_typed_groups_and_layout(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-    groups: &[SymGroup],
-) -> Option<CertifiedSymmetry> {
-    symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, groups, None)
-}
-
-/// Like [`symmetry_certificate_with_typed_groups_and_layout`], using `oracle`
-/// when provided to evaluate closed constant subexpressions via `tlx-eval`.
+/// constraints, action constraints, and action properties for typed `Model` / `Str` / `Int`
+/// groups, returning the certified per-variable [`super::ScalarsetLayout`] whenever any
+/// `SymGroupKind::Int` group is present and using `oracle` when provided to evaluate closed
+/// constant subexpressions via `tlx-eval`.
 pub fn symmetry_certificate_with_typed_groups_and_layout_with_oracle(
     program: &Program,
     cfg: &Config,
@@ -296,40 +414,11 @@ pub fn symmetry_certificate_with_typed_groups_and_layout_with_oracle(
     })
 }
 
-/// Certify unobserved-variable erasure followed by symmetry for the exact
-/// installed retained-variable tuple via `ErasedEquivCertificate`.
-pub fn symmetry_projection_certificate(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    observations: &[Expr],
-    groups: &[Vec<String>],
-    view: &Expr,
-) -> Option<String> {
-    symmetry_projection_certificate_with_spec(program, cfg, init, next, CheckSpec::invariants_only(observations), groups, view)
-}
-
 /// Certify a structural projection followed by symmetry covering invariants,
-/// init properties, constraints, action constraints, and action properties:
-/// unobserved-variable erasure (`ErasedEquivCertificate`),
-/// phase-dependent field masking (`FieldSymCertificate`), or in-place
-/// threshold-counter saturation (`ThresholdSymCertificate`).
-pub fn symmetry_projection_certificate_with_spec(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-    groups: &[Vec<String>],
-    view: &Expr,
-) -> Option<String> {
-    let typed = model_groups(groups);
-    symmetry_projection_certificate_with_typed_groups(program, cfg, init, next, spec, &typed, view).map(|c| c.lean)
-}
-
-/// Typed-group counterpart of [`symmetry_projection_certificate_with_spec`] supporting
-/// both `Model` and opaque `Str` scalarset groups across all composed emitters.
+/// init properties, constraints, action constraints, and action properties for
+/// both `Model` and opaque `Str` scalarset groups: unobserved-variable erasure
+/// (`ErasedEquivCertificate`), phase-dependent field masking (`FieldSymCertificate`),
+/// or in-place threshold-counter saturation (`ThresholdSymCertificate`).
 pub fn symmetry_projection_certificate_with_typed_groups(
     program: &Program,
     cfg: &Config,
@@ -392,12 +481,85 @@ Inv == x \in K
                 .expect("ErasedEquiv should certify Str groups");
         assert!(erased_equiv_cert.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry"));
 
-        let dispatched = symmetry_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups)
-            .expect("top-level typed dispatch should certify Str groups");
+        let dispatched = symmetry_certificate_with_typed_groups_and_layout_with_oracle(&p, &cfg, &init, &next, check, &str_groups, None)
+            .expect("top-level typed dispatch should certify Str groups")
+            .certificate;
         assert!(dispatched.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
 
         let dispatched_proj = symmetry_projection_certificate_with_typed_groups(&p, &cfg, &init, &next, check, &str_groups, &view)
             .expect("top-level typed projection dispatch should certify Str groups");
         assert!(dispatched_proj.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry"));
+    }
+
+    #[test]
+    fn open_cert_renders_all_footer_shapes() {
+        let cases: &[(&str, OpenCert, &[&str])] = &[
+            (
+                "standard",
+                OpenCert::standard("def model := ()".into(), "GeneratedStd", "MyState", true)
+                    .with_project("def project := customProj")
+                    .with_erasure_constrained()
+                    .with_extra("theorem extra_thm : True := trivial", &["extra_thm"]),
+                &[
+                    "def project := customProj\n",
+                    "theorem deadlock_preserved (s : MyState) :",
+                    "theorem extra_thm : True := trivial\n",
+                    "#print axioms extra_thm\n",
+                    "#print axioms deadlock_preserved\n",
+                    "#print axioms erasure_constrained_certificate\n",
+                    "#print axioms admitted_deadlock_preserved\n",
+                    "end\nend TlxOptimization.GeneratedStd\n",
+                ],
+            ),
+            (
+                "valid_state",
+                OpenCert::valid_state("def model := ()\n".into(), "GeneratedValid", true)
+                    .with_extra("theorem generators_valid : True := trivial\n", &["generators_valid"]),
+                &[
+                    "def rawBefore := (model sem).rawConcrete\n",
+                    "theorem inductive_invariant",
+                    "#print axioms generators_valid\n",
+                    "#print axioms orbit_key_equivalent\n",
+                    "def rawConstrainedBefore := (model sem).rawConstrained\n",
+                    "end\nend TlxOptimization.GeneratedValid\n",
+                ],
+            ),
+            (
+                "composed",
+                OpenCert::composed(
+                    "def model := ()\n".into(),
+                    "GeneratedComp",
+                    true,
+                    "field",
+                    "fieldProject",
+                    "(model sem).FState",
+                    "FieldOrbit",
+                ),
+                &[
+                    "def intermediate := (model sem).intermediate\n",
+                    "theorem field_certificate :",
+                    "(model sem).FieldOrbit (fieldProject sem s) (fieldProject sem t)",
+                    "#print axioms field_certificate\n",
+                    "#print axioms field_constrained_certificate\n",
+                    "end\nend TlxOptimization.GeneratedComp\n",
+                ],
+            ),
+            (
+                "confluence",
+                OpenCert::confluence("def model := ()\n".into(), "def before := ()\n", &["extra_conf"], "GeneratedConf"),
+                &[
+                    "def before := ()\n",
+                    "#print axioms extra_conf\n",
+                    "#print axioms certificate\n",
+                    "end\nend TlxOptimization.GeneratedConf\n",
+                ],
+            ),
+        ];
+        for (name, cert, needles) in cases {
+            let rendered = cert.clone().finish(|_, _, _| {});
+            for needle in *needles {
+                assert!(rendered.contains(needle), "{name}: missing {needle:?} in:\n{rendered}");
+            }
+        }
     }
 }

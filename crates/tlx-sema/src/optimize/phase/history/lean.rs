@@ -73,31 +73,7 @@ pub(super) fn emit(
             writeln!(out, "  {field} := @{field} C V W sem").unwrap();
         }
     }
-    let tail = "\ndef before := (model sem).concrete\n\
-         def after := (model sem).reduced\n\
-         def project := (model sem).project\n\n\
-         theorem certificate : Certificate (before sem) (after sem) (project sem) :=\n\
-         \x20 (model sem).certificate\n\n\
-         theorem optimization_correct :\n\
-         \x20 (∀ s, Reachable (before sem) s → (before sem).safe s) ↔\n\
-         \x20 (∀ a, Reachable (after sem) a → (after sem).safe a) :=\n\
-         \x20 (model sem).optimization_correct\n\n\
-         theorem specification_correct :\n\
-         \x20 (∀ s, Reachable (withStuttering (before sem)) s → (before sem).safe s) ↔\n\
-         \x20 (∀ a, Reachable (withStuttering (after sem)) a → (after sem).safe a) :=\n\
-         \x20 (model sem).specification_correct\n\
-         theorem counterexample_lifts {a} (ha : Reachable (after sem) a) (bad : ¬ (after sem).safe a) :\n\
-         \x20 ∃ s, Reachable (before sem) s ∧ project sem s = a ∧ ¬ (before sem).safe s :=\n\
-         \x20 (model sem).counterexample_lifts ha bad\n\
-         theorem deadlock_preserved (s : C × History V) :\n\
-         \x20 (¬ ∃ t, (before sem).next s t) ↔ (¬ ∃ a, (after sem).next (project sem s) a) :=\n\
-         \x20 (model sem).deadlock_preserved s\n\n\
-         #print axioms certificate\n\
-         #print axioms optimization_correct\n\
-         #print axioms specification_correct\n\
-         #print axioms counterexample_lifts\n\
-         #print axioms deadlock_preserved\n";
-    Some(super::super::OpenCert::new(out, tail, "GeneratedHistory", constrained, false, false))
+    Some(super::super::OpenCert::standard(out, "GeneratedHistory", "C × History V", constrained))
 }
 
 pub(in super::super) const SEMANTICS: &str = "\n-- These are universal semantic parameters, not correctness axioms.\n\

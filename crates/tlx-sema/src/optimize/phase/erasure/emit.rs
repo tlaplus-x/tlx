@@ -289,26 +289,22 @@ impl<'a> Emitter<'a> {
                 writeln!(out, "  {field} := @{field} C V W sem").unwrap();
             }
         }
-        let mut tail = String::new();
-        tail.push_str("def before := (model sem).concrete\ndef after := (model sem).reduced\ndef project := (model sem).project\n");
-        tail.push_str("theorem certificate : Certificate (before sem) (after sem) (project sem) := (model sem).certificate\n");
-        tail.push_str("theorem optimization_correct :\n  (∀ s, Reachable (before sem) s → (before sem).safe s) ↔\n  (∀ a, Reachable (after sem) a → (after sem).safe a) := (model sem).optimization_correct\n");
-        tail.push_str("theorem specification_correct :\n  (∀ s, Reachable (withStuttering (before sem)) s → (before sem).safe s) ↔\n  (∀ a, Reachable (withStuttering (after sem)) a → (after sem).safe a) := (model sem).specification_correct\n");
-        tail.push_str("theorem counterexample_lifts {a} (ha : Reachable (after sem) a) (bad : ¬ (after sem).safe a) :\n  ∃ s, Reachable (before sem) s ∧ project sem s = a ∧ ¬ (before sem).safe s := (model sem).counterexample_lifts ha bad\n");
-        tail.push_str("theorem deadlock_preserved (s : C × (Fin HiddenCount → V)) :\n  (¬ ∃ t, (before sem).next s t) ↔ (¬ ∃ a, (after sem).next (project sem s) a) := (model sem).deadlock_preserved s\n");
-        tail.push_str("theorem project_equivariant {G : Type} (actC : G → C → C) (actH : G → (Fin HiddenCount → V) → (Fin HiddenCount → V))\n    (g : G) (s : C × (Fin HiddenCount → V)) :\n    project sem (actC g s.1, actH g s.2) = actC g (project sem s) :=\n  (model sem).project_equivariant actC actH g s\n");
-        tail.push_str("theorem reduced_automorphism_of_concrete {G : Type} (actC : G → C → C) (actH : G → (Fin HiddenCount → V) → (Fin HiddenCount → V))\n    (g : G)\n    (hInit : ∀ s, (before sem).initial s → (before sem).initial (actC g s.1, actH g s.2))\n    (hNext : ∀ s t, (before sem).next s t → (before sem).next (actC g s.1, actH g s.2) (actC g t.1, actH g t.2))\n    (hSafe : ∀ s, (before sem).safe (actC g s.1, actH g s.2) ↔ (before sem).safe s) :\n    (∀ c, (after sem).initial c → (after sem).initial (actC g c)) ∧\n    (∀ c d, (after sem).next c d → (after sem).next (actC g c) (actC g d)) ∧\n    (∀ c, (after sem).safe (actC g c) ↔ (after sem).safe c) :=\n  (model sem).reduced_automorphism_of_concrete actC actH (fun _ => sem.boolean false) g hInit hNext hSafe\n");
-        for theorem in [
-            "certificate",
-            "optimization_correct",
-            "specification_correct",
-            "counterexample_lifts",
-            "deadlock_preserved",
-            "project_equivariant",
-            "reduced_automorphism_of_concrete",
-        ] {
-            writeln!(tail, "#print axioms {theorem}").unwrap();
-        }
-        Some(OpenCert::new(out, &tail, "GeneratedErasure", constrained, false, false))
+        let extra = "theorem project_equivariant {G : Type} (actC : G → C → C) (actH : G → (Fin HiddenCount → V) → (Fin HiddenCount → V))\n\
+             \x20   (g : G) (s : C × (Fin HiddenCount → V)) :\n\
+             \x20   project sem (actC g s.1, actH g s.2) = actC g (project sem s) :=\n\
+             \x20 (model sem).project_equivariant actC actH g s\n\
+             theorem reduced_automorphism_of_concrete {G : Type} (actC : G → C → C) (actH : G → (Fin HiddenCount → V) → (Fin HiddenCount → V))\n\
+             \x20   (g : G)\n\
+             \x20   (hInit : ∀ s, (before sem).initial s → (before sem).initial (actC g s.1, actH g s.2))\n\
+             \x20   (hNext : ∀ s t, (before sem).next s t → (before sem).next (actC g s.1, actH g s.2) (actC g t.1, actH g t.2))\n\
+             \x20   (hSafe : ∀ s, (before sem).safe (actC g s.1, actH g s.2) ↔ (before sem).safe s) :\n\
+             \x20   (∀ c, (after sem).initial c → (after sem).initial (actC g c)) ∧\n\
+             \x20   (∀ c d, (after sem).next c d → (after sem).next (actC g c) (actC g d)) ∧\n\
+             \x20   (∀ c, (after sem).safe (actC g c) ↔ (after sem).safe c) :=\n\
+             \x20 (model sem).reduced_automorphism_of_concrete actC actH (fun _ => sem.boolean false) g hInit hNext hSafe\n";
+        Some(
+            OpenCert::standard(out, "GeneratedErasure", "C × (Fin HiddenCount → V)", constrained)
+                .with_extra(extra, &["project_equivariant", "reduced_automorphism_of_concrete"]),
+        )
     }
 }

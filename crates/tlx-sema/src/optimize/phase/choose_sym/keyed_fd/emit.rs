@@ -98,7 +98,7 @@ pub(super) fn emit_cert(
     )
     .unwrap();
 
-    OpenCert::new(out, include_str!("../certificate.lean"), "GeneratedKeyedChooseSymmetry", model.constrained, false, true)
+    OpenCert::valid_state(out, "GeneratedKeyedChooseSymmetry", model.constrained)
 }
 
 fn write_var_roles(out: &mut String, schema: &ModelSchema) {

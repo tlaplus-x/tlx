@@ -240,5 +240,5 @@ pub(super) fn render(spec: &RenderSpec<'_>) -> OpenCert {
     }
     writeln!(out, "    | _ + {}, h => exact absurd h (by omega)", spec.var_roles.len()).unwrap();
 
-    OpenCert::new_composed(out, include_str!("../sym.lean"), "GeneratedFieldSymmetry", spec.constrained, "field", "fieldProject")
+    OpenCert::composed(out, "GeneratedFieldSymmetry", spec.constrained, "field", "fieldProject", "(model sem).FState", "FieldOrbit")
 }

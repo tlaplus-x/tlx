@@ -102,7 +102,39 @@ impl Builder {
             }
             writeln!(out, "  exact h{}", n - 1).unwrap();
         }
-        out.push_str(include_str!("certify/certificate.lean"));
+        out.push_str(
+            "theorem optimization_correct :\n\
+             \x20   (∀ s, Reachable rawBefore s → rawBefore.safe s) ↔\n\
+             \x20   (∀ a, Reachable rawAfter a → rawAfter.safe a) :=\n\
+             \x20 (reachableSystem_safety rawBefore).trans\n\
+             \x20   ((safety_iff certificate).trans (reachableSystem_safety rawAfter).symm)\n\
+             theorem specification_correct :\n\
+             \x20   (∀ s, Reachable (withStuttering rawBefore) s → rawBefore.safe s) ↔\n\
+             \x20   (∀ a, Reachable (withStuttering rawAfter) a → rawAfter.safe a) := by\n\
+             \x20 simpa only [stuttering_reachable_iff] using optimization_correct\n\
+             theorem counterexample_lifts {a} (ha : Reachable rawAfter a) (bad : ¬ rawAfter.safe a) :\n\
+             \x20   ∃ s : {s // Reachable rawBefore s}, (project s).val = a ∧ ¬ rawBefore.safe s.val := by\n\
+             \x20 obtain ⟨s, _, he⟩ := reachable_backward certificate (reachableSystem_all rawAfter ⟨a, ha⟩)\n\
+             \x20 refine ⟨s, congrArg Subtype.val he, ?_⟩\n\
+             \x20 intro good\n\
+             \x20 apply bad\n\
+             \x20 have h := (certificate.observe s).mp good\n\
+             \x20 rw [he] at h\n\
+             \x20 exact h\n\
+             theorem deadlock_preserved (s : {s // Reachable rawBefore s}) :\n\
+             \x20   (¬ ∃ t, rawBefore.next s.val t) ↔ (¬ ∃ a, rawAfter.next (project s).val a) := by\n\
+             \x20 constructor\n\
+             \x20 · intro noStep ⟨a, ha⟩\n\
+             \x20   have ar : Reachable rawAfter a := .step (project s).property ha\n\
+             \x20   obtain ⟨t, ht, _⟩ := (certificate.next s ⟨a, ar⟩).mp ha\n\
+             \x20   exact noStep ⟨t.val, ht⟩\n\
+             \x20 · intro noStep ⟨t, ht⟩\n\
+             \x20   have tr : Reachable rawBefore t := .step s.property ht\n\
+             \x20   have hn := (certificate.next s (project ⟨t, tr⟩)).mpr ⟨⟨t, tr⟩, ht, rfl⟩\n\
+             \x20   exact noStep ⟨(project ⟨t, tr⟩).val, hn⟩\n",
+        );
+        super::phase::cert::push_print_axioms(out, &super::phase::cert::STANDARD_AXIOMS);
+        out.push_str("end TlxOptimization.GeneratedPipeline\n");
         self.out
     }
 }

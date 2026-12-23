@@ -81,35 +81,13 @@ pub(super) fn emit(
             "  initObserve := initObserve sem\n  constraint := constraint sem\n  actionConstraint := actionConstraint sem\n  actionObserve := actionObserve sem\n",
         );
     }
-    let tail = "def before := (model sem).concrete\n\
-         def after := (model sem).reduced\n\
-         def project := (model sem).project\n\
-         theorem runtime_key_equivalent (s t : State C (model sem).seed) :\n\
+    let runtime_key_thm = "theorem runtime_key_equivalent (s t : State C (model sem).seed) :\n\
          \x20 (model sem).rankKey s = (model sem).rankKey t ↔ project sem s = project sem t :=\n\
-         \x20 (model sem).runtime_key_equivalent s t\n\
-         theorem certificate : Certificate (before sem) (after sem) (project sem) :=\n\
-         \x20 (model sem).certificate\n\
-         theorem optimization_correct :\n\
-         \x20 (∀ s, Reachable (before sem) s → (before sem).safe s) ↔\n\
-         \x20 (∀ a, Reachable (after sem) a → (after sem).safe a) :=\n\
-         \x20 (model sem).optimization_correct\n\
-         theorem specification_correct :\n\
-         \x20 (∀ s, Reachable (withStuttering (before sem)) s → (before sem).safe s) ↔\n\
-         \x20 (∀ a, Reachable (withStuttering (after sem)) a → (after sem).safe a) :=\n\
-         \x20 (model sem).specification_correct\n\
-         theorem counterexample_lifts {a} (ha : Reachable (after sem) a) (bad : ¬ (after sem).safe a) :\n\
-         \x20 ∃ s, Reachable (before sem) s ∧ project sem s = a ∧ ¬ (before sem).safe s :=\n\
-         \x20 (model sem).counterexample_lifts ha bad\n\
-         theorem deadlock_preserved (s : State C (model sem).seed) :\n\
-         \x20 (¬ ∃ t, (before sem).next s t) ↔ (¬ ∃ a, (after sem).next (project sem s) a) :=\n\
-         \x20 (model sem).deadlock_preserved s\n\
-         #print axioms certificate\n\
-         #print axioms runtime_key_equivalent\n\
-         #print axioms optimization_correct\n\
-         #print axioms specification_correct\n\
-         #print axioms counterexample_lifts\n\
-         #print axioms deadlock_preserved\n";
-    Some(super::super::OpenCert::new(out, tail, "GeneratedOrdered", constrained, false, false))
+         \x20 (model sem).runtime_key_equivalent s t\n";
+    Some(
+        super::super::OpenCert::standard(out, "GeneratedOrdered", "State C (model sem).seed", constrained)
+            .with_extra(runtime_key_thm, &["runtime_key_equivalent"]),
+    )
 }
 
 struct Emitter {

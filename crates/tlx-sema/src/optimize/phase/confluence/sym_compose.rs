@@ -703,8 +703,18 @@ fn emit_composed_lean(
     emit_layout_and_form_tables(&mut out, analysis, model);
     emit_model_and_obligations(&mut out, program.vars.len());
 
-    let tail = build_composed_theorem_tail(program.vars.len());
-    OpenCert::new_confluence(out, &tail, "GeneratedConfluenceSymmetry")
+    OpenCert::confluence(
+        out,
+        COMPOSED_CONFLUENCE_THEOREM_TAIL,
+        &[
+            "generators_valid",
+            "generated_subgroup_sound",
+            "symmetry_certificate",
+            "quotient_confluence_certificate",
+            "orbit_key_equivalent",
+        ],
+        "GeneratedConfluenceSymmetry",
+    )
 }
 
 fn emit_info_fn(out: &mut String, name: &str, count_ty: &str, info: &[Option<KeyTag>]) {
@@ -888,72 +898,54 @@ fn emit_model_and_obligations(out: &mut String, var_count: usize) {
     .unwrap();
 }
 
-fn build_composed_theorem_tail(_var_count: usize) -> String {
-    let mut tail = String::new();
-    tail.push_str(
-        "def before := (model sem).concrete\n\
-         def quotient := (model sem).quotient\n\
-         def project := (model sem).project\n\
-         def tauAll := (model sem).tauAll\n\
-         def tauPrio := (model sem).tauPrio\n\
-         def measure := (model sem).measure\n\
-         def tauAllQ := (model sem).tauAllQ\n\
-         def tauPrioQ (rep : Quotient (model sem).orbitQuotient.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount) :=\n\
-         \x20 (model sem).tauPrioQ rep\n\
-         def measureQ := (model sem).measureQ\n\
-         def after (rep : Quotient (model sem).orbitQuotient.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount) :=\n\
-         \x20 (model sem).reduced rep\n\
-         theorem symmetry_certificate : Certificate (before sem) (quotient sem) (project sem) :=\n\
-         \x20 (model sem).symmetry_certificate\n\
-         theorem certificate : ConfluenceCert (before sem) (tauAll sem) (tauPrio sem) (measure sem) :=\n\
-         \x20 (model sem).confluence_certificate\n\
-         theorem quotient_confluence_certificate\n\
-         \x20 (rep : Quotient (model sem).orbitQuotient.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount)\n\
-         \x20 (hRep : ∀ q, project sem (rep q) = q) :\n\
-         \x20 ConfluenceCert (quotient sem) (tauAllQ sem) (tauPrioQ sem rep) (measureQ sem) :=\n\
-         \x20 (model sem).quotient_confluence_certificate rep hRep\n\
-         theorem optimization_correct\n\
-         \x20 (rep : Quotient (model sem).orbitQuotient.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount)\n\
-         \x20 (hRep : ∀ q, project sem (rep q) = q) :\n\
-         \x20 (∀ s, Reachable (before sem) s → (before sem).safe s) ↔\n\
-         \x20 (∀ q, Reachable (after sem rep) q → (after sem rep).safe q) :=\n\
-         \x20 (model sem).optimization_correct rep hRep\n\
-         theorem specification_correct\n\
-         \x20 (rep : Quotient (model sem).orbitQuotient.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount)\n\
-         \x20 (hRep : ∀ q, project sem (rep q) = q) :\n\
-         \x20 (∀ s, Reachable (withStuttering (before sem)) s → (before sem).safe s) ↔\n\
-         \x20 (∀ q, Reachable (withStuttering (after sem rep)) q → (after sem rep).safe q) :=\n\
-         \x20 (model sem).specification_correct rep hRep\n\
-         theorem counterexample_lifts\n\
-         \x20 (rep : Quotient (model sem).orbitQuotient.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount)\n\
-         \x20 (hRep : ∀ q, project sem (rep q) = q)\n\
-         \x20 {q : Quotient (model sem).orbitQuotient.setoid}\n\
-         \x20 (hr : Reachable (after sem rep) q) (bad : ¬ (after sem rep).safe q) :\n\
-         \x20 ∃ s, Reachable (before sem) s ∧ project sem s = q ∧ ¬ (before sem).safe s :=\n\
-         \x20 (model sem).counterexample_lifts rep hRep hr bad\n\
-         theorem deadlock_preserved\n\
-         \x20 (rep : Quotient (model sem).orbitQuotient.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount)\n\
-         \x20 (hRep : ∀ q, project sem (rep q) = q) :\n\
-         \x20 (∃ s, Reachable (before sem) s ∧ ¬ ∃ t, (before sem).next s t) ↔\n\
-         \x20 (∃ q, Reachable (after sem rep) q ∧ ¬ ∃ r, (after sem rep).next q r) :=\n\
-         \x20 (model sem).deadlock_preserved rep hRep\n\
-         theorem orbit_key_equivalent (s t : SlotState groupSizes A PCount PhaseCount DCount NCount) :\n\
-         \x20 project sem s = project sem t ↔ (model sem).SlotOrbit s t :=\n\
-         \x20 (model sem).orbit_key_equivalent s t\n",
-    );
-    for thm in [
-        "generators_valid",
-        "generated_subgroup_sound",
-        "symmetry_certificate",
-        "certificate",
-        "quotient_confluence_certificate",
-        "optimization_correct",
-        "specification_correct",
-        "counterexample_lifts",
-        "deadlock_preserved",
-        "orbit_key_equivalent",
-    ] {
-        writeln!(tail, "#print axioms {thm}").unwrap();
-    }
-    tail
-}
+const COMPOSED_CONFLUENCE_THEOREM_TAIL: &str = "\
+def before := (model sem).concrete
+def quotient := (model sem).quotient
+def project := (model sem).project
+def tauAll := (model sem).tauAll
+def tauPrio := (model sem).tauPrio
+def measure := (model sem).measure
+def tauAllQ := (model sem).tauAllQ
+def tauPrioQ (rep : Quotient (model sem).orbitQuotient.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount) :=
+  (model sem).tauPrioQ rep
+def measureQ := (model sem).measureQ
+def after (rep : Quotient (model sem).orbitQuotient.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount) :=
+  (model sem).reduced rep
+theorem symmetry_certificate : Certificate (before sem) (quotient sem) (project sem) :=
+  (model sem).symmetry_certificate
+theorem certificate : ConfluenceCert (before sem) (tauAll sem) (tauPrio sem) (measure sem) :=
+  (model sem).confluence_certificate
+theorem quotient_confluence_certificate
+  (rep : Quotient (model sem).orbitQuotient.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount)
+  (hRep : ∀ q, project sem (rep q) = q) :
+  ConfluenceCert (quotient sem) (tauAllQ sem) (tauPrioQ sem rep) (measureQ sem) :=
+  (model sem).quotient_confluence_certificate rep hRep
+theorem optimization_correct
+  (rep : Quotient (model sem).orbitQuotient.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount)
+  (hRep : ∀ q, project sem (rep q) = q) :
+  (∀ s, Reachable (before sem) s → (before sem).safe s) ↔
+  (∀ q, Reachable (after sem rep) q → (after sem rep).safe q) :=
+  (model sem).optimization_correct rep hRep
+theorem specification_correct
+  (rep : Quotient (model sem).orbitQuotient.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount)
+  (hRep : ∀ q, project sem (rep q) = q) :
+  (∀ s, Reachable (withStuttering (before sem)) s → (before sem).safe s) ↔
+  (∀ q, Reachable (withStuttering (after sem rep)) q → (after sem rep).safe q) :=
+  (model sem).specification_correct rep hRep
+theorem counterexample_lifts
+  (rep : Quotient (model sem).orbitQuotient.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount)
+  (hRep : ∀ q, project sem (rep q) = q)
+  {q : Quotient (model sem).orbitQuotient.setoid}
+  (hr : Reachable (after sem rep) q) (bad : ¬ (after sem rep).safe q) :
+  ∃ s, Reachable (before sem) s ∧ project sem s = q ∧ ¬ (before sem).safe s :=
+  (model sem).counterexample_lifts rep hRep hr bad
+theorem deadlock_preserved
+  (rep : Quotient (model sem).orbitQuotient.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount)
+  (hRep : ∀ q, project sem (rep q) = q) :
+  (∃ s, Reachable (before sem) s ∧ ¬ ∃ t, (before sem).next s t) ↔
+  (∃ q, Reachable (after sem rep) q ∧ ¬ ∃ r, (after sem rep).next q r) :=
+  (model sem).deadlock_preserved rep hRep
+theorem orbit_key_equivalent (s t : SlotState groupSizes A PCount PhaseCount DCount NCount) :
+  project sem s = project sem t ↔ (model sem).SlotOrbit s t :=
+  (model sem).orbit_key_equivalent s t
+";

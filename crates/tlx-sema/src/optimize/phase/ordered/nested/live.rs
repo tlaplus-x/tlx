@@ -122,7 +122,7 @@ impl Emitter<'_, '_> {
                 "  initObserve := initObserve sem\n  constraint := constraint sem\n  actionConstraint := actionConstraint sem\n  actionObserve := actionObserve sem\n",
             );
         }
-        let tail = include_str!("certificate.lean").replace("rankKey", "runtimeKey");
-        super::super::super::OpenCert::new(out, &tail, "GeneratedLive", constrained, false, false)
+        super::super::super::OpenCert::standard(out, "GeneratedLive", "(model sem).State", constrained)
+            .with_extra(&Self::runtime_key_extra("runtimeKey"), &["runtime_key_equivalent"])
     }
 }

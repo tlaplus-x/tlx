@@ -169,7 +169,7 @@ impl Emitter<'_, '_> {
         if constrained {
             out.push_str("  initObserve := initObserve sem\n  constraint := constraint sem\n  actionConstraint := actionConstraint sem\n  actionObserve := actionObserve sem\n");
         }
-        super::super::super::OpenCert::new(out, include_str!("certificate.lean"), "GeneratedField", constrained, false, false)
+        super::super::super::OpenCert::standard(out, "GeneratedField", "State C Key Phase Field V", constrained)
     }
 
     fn seeds(&self, out: &mut String, params: &str, seeds: &[Seed], tys: TableTypes<'_>) {
