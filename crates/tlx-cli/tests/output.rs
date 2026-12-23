@@ -992,3 +992,41 @@ fn diagnostic_line(err: &str, cfg: bool) -> &str {
         panic!("no diagnostic matching {pattern} in {err:?}")
     })
 }
+
+#[test]
+fn startup_literal_rejection_frames_once_with_sany_finished_starting_and_finished() {
+    for (spec, exit, err_code, body) in [
+        ("C2.tla", 255, 2265, "TLC can't handle a number this big.\n3000000000"),
+        ("RL2.tla", 151, 2244, "TLC can't handle real numbers.\n1.5"),
+    ] {
+        let (out, code) = run(&[spec, "-tool"]);
+        assert_eq!(code, exit, "{spec}: {out}");
+        let top = frames(&out);
+        for c in [2219u32, 2185, err_code, 2186] {
+            assert_eq!(top.iter().filter(|&&(k, _)| k == c).count(), 1, "{spec}: code {c} in {top:?}\n{out}");
+        }
+        assert!(top.contains(&(err_code, 1)), "{spec}: missing error frame {err_code}:1 in {top:?}\n{out}");
+        let pos = |c: u32| top.iter().position(|&(k, _)| k == c).unwrap();
+        assert!(
+            pos(2219) < pos(2185) && pos(2185) < pos(err_code) && pos(err_code) < pos(2186),
+            "{spec}: wrong frame order {top:?}\n{out}"
+        );
+        assert_eq!(frame_body(&out, err_code, 1), body, "{spec}: {out}");
+    }
+
+    // A big literal paired with `Inv == FALSE` still reports the literal with
+    // TLC's startup framing (exit 255, one 2219, one 2185, one 2265, one 2186).
+    const SPEC: &str =
+        "---- MODULE P ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x\nBig == 2147483648\nInv == FALSE\n====\n";
+    const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let dir = tlx_testkit::TempDir::with_spec("output-lit-tool-inv-false", SPEC, CFG);
+    let out = tlx_testkit::tlx_default!().check("P.tla").args(["-tool"]).dir(&dir).run();
+    assert_eq!(out.code, 255, "{}", out.text());
+    let top = frames(&out.stdout);
+    for c in [2219u32, 2185, 2265, 2186] {
+        assert_eq!(top.iter().filter(|&&(k, _)| k == c).count(), 1, "code {c} in {top:?}\n{}", out.stdout);
+    }
+    let pos = |c: u32| top.iter().position(|&(k, _)| k == c).unwrap();
+    assert!(pos(2219) < pos(2185) && pos(2185) < pos(2265) && pos(2265) < pos(2186), "{top:?}\n{}", out.stdout);
+    assert_eq!(frame_body(&out.stdout, 2265, 1), "TLC can't handle a number this big.\n2147483648", "{}", out.stdout);
+}

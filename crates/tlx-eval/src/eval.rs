@@ -330,6 +330,9 @@ impl Interp {
                 }
                 Value::Int(*n as i64)
             }
+            ExprKind::BigNum(d) => {
+                return Err(EvalError::of_kind(tlx_runtime::ErrorKind::IntegerTooBig, format!("TLC can't handle a number this big.\n{d}")));
+            }
             ExprKind::Decimal(d) => return Err(EvalError::new(format!("real number literal {d} is not supported"))),
             ExprKind::Str(s) => Value::Str(self.syms.get(s)),
             ExprKind::Bool(b) => Value::Bool(*b),

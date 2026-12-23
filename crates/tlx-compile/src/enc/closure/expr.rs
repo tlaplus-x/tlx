@@ -30,7 +30,7 @@ impl<'a> Analyzer<'a> {
         }
         match &*e.kind {
             H::Num(n) => i64::try_from(*n).map_or(VShape::Shape(Shape::Dyn), |n| VShape::Shape(Shape::Int { lo: n, hi: n })),
-            H::Decimal(_) => VShape::Shape(Shape::Dyn),
+            H::BigNum(_) | H::Decimal(_) => VShape::Shape(Shape::Dyn),
             H::Str(s) => VShape::Shape(Shape::Atom(vec![Value::Str(Sym::new(s.as_ref()))].into())),
             H::Bool(_) => VShape::Shape(Shape::Bool),
             // Synthesized only by a certified normalization, never by a program

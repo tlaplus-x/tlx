@@ -47,7 +47,7 @@ pub(crate) use report::fmt_state;
 pub use report::{location_record, ActionInfo, StateRenderOpts};
 use spec::PropPart;
 pub use spec::TAUTOLOGY;
-pub use startup::{check_supported_literals, BadLiteral, SpecInit};
+pub use startup::SpecInit;
 pub use symmetry::StateVals;
 use symmetry::{ChosenPerm, Group, Perm};
 pub use witness::SafetyWitnessKind;

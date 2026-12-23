@@ -484,6 +484,11 @@ impl Program {
         &self.files[id.0 as usize]
     }
 
+    /// The loaded module ASTs in module load order.
+    pub(crate) fn module_asts(&self) -> impl Iterator<Item = &ast::Module> {
+        self.mods.iter().map(|m| &*m.ast)
+    }
+
     /// Whether `d` is a standard- or community-module definition that TLC
     /// overrides by a Java method taking eagerly evaluated arguments
     /// (`TLC_STD_STRICT` / `TLC_OVERRIDES`), matched by `(module, operator)`

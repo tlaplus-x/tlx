@@ -5,9 +5,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use tlx_eval::model::{check_supported_literals, BadLiteral, StateRenderOpts, WarningKind};
+use tlx_eval::model::{StateRenderOpts, WarningKind};
 use tlx_eval::InterpModel;
 use tlx_runtime::{explore, ErrorContext, Model, Options, Outcome, Report};
+use tlx_sema::BadLiteral;
 
 use crate::args::{parse_args, Args};
 use crate::out::code;
@@ -42,6 +43,12 @@ struct Prepared {
     recovery: Option<tlx_runtime::Recovery>,
     seed: Option<u64>,
     check_deadlock: bool,
+}
+
+/// Emit TLC's `Starting...` message in one place for the normal and
+/// startup-literal-rejection paths.
+fn print_starting() {
+    out::info(code::TLC_STARTING, &format!("Starting... ({})", out::now()));
 }
 
 /// Preserve TLC's setup/error order: restore strings before loading, bind
@@ -124,7 +131,22 @@ fn prepare(started: Instant) -> Result<Prepared, ExitCode> {
         out::info(code::TLC_SANY_START, "Starting SANY...");
     }
     let model_seed = seed.or(a.seed).unwrap_or(0);
-    let mut model = stats::timed("front end (parse, sema, cfg)", || load::load_model(&mut a, model_seed))?;
+    let mut model = match stats::timed("front end (parse, sema, cfg)", || load::load_model(&mut a, model_seed))? {
+        load::LoadOutcome::Model(model) => *model,
+        load::LoadOutcome::BadLiteral(bad) => {
+            if out::tool() {
+                out::info(code::TLC_SANY_END, "SANY finished.");
+            }
+            print_starting();
+            let (c, exit) = match &bad {
+                BadLiteral::Big(_) => (code::TLC_INTEGER_TOO_BIG, EXIT_GENERAL_ERROR),
+                BadLiteral::Real(_) => (code::TLC_CANT_HANDLE_REAL_NUMBERS, EXIT_CONFIG_ERROR),
+            };
+            out::error(c, &bad.message());
+            print_finished(started);
+            return Err(ExitCode::from(exit));
+        }
+    };
     if out::tool() {
         out::info(code::TLC_SANY_END, "SANY finished.");
     }
@@ -157,7 +179,7 @@ fn prepare(started: Instant) -> Result<Prepared, ExitCode> {
             seed: seed as i64,
         });
     }
-    out::info(code::TLC_STARTING, &format!("Starting... ({})", out::now()));
+    print_starting();
     if let (Some(note), false) = (&a.tier_note, a.checksymmetry) {
         tlx_base::diag::emit(tlx_base::diag::Topic::Compile, note);
     }
@@ -168,17 +190,6 @@ fn prepare(started: Instant) -> Result<Prepared, ExitCode> {
             WarningKind::SubscriptWithoutVariable => code::TLC_SUBSCRIPT_CONTAIN_NO_STATE_VAR,
         };
         out::warning(c, &w.text);
-    }
-    // TLC rejects integer literals it cannot represent and real number
-    // literals while it processes the specification.
-    if let Err(bad) = check_supported_literals(&model.ip.prog) {
-        let (c, exit) = match &bad {
-            BadLiteral::Big(_) => (code::TLC_INTEGER_TOO_BIG, EXIT_GENERAL_ERROR),
-            BadLiteral::Real(_) => (code::TLC_CANT_HANDLE_REAL_NUMBERS, EXIT_CONFIG_ERROR),
-        };
-        out::error(c, &bad.message());
-        print_finished(started);
-        return Err(ExitCode::from(exit));
     }
     // TLC (ModelChecker.modelCheckImpl) refuses temporal properties that
     // are tautologies before it checks the assumptions.

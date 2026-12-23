@@ -859,7 +859,7 @@ impl Checker<'_> {
         use ast::ExprKind as A;
         let mark = sc.locals.len();
         match &*e.kind {
-            A::Num(_) | A::Decimal(_) | A::Str(_) | A::Bool(_) | A::At => {}
+            A::Num(_) | A::BigNum(_) | A::Decimal(_) | A::Str(_) | A::Bool(_) | A::At => {}
             A::OpAppl { prefix, name, args } => {
                 self.prefix_args(sc, prefix);
                 let first = prefix.first().map_or(name, |p| &p.name);

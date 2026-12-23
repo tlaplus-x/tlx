@@ -478,7 +478,7 @@ impl Compiler<'_> {
             return Err(ScanErr::NotConst);
         }
         match &*e.kind {
-            H::Num(_) | H::Decimal(_) | H::Str(_) | H::Bool(_) => return Ok(()),
+            H::Num(_) | H::BigNum(_) | H::Decimal(_) | H::Str(_) | H::Bool(_) => return Ok(()),
             H::CfgLiteral(_)
             | H::Var(_)
             | H::InstVar { .. }

@@ -380,7 +380,7 @@ impl<'a> Typer<'a> {
         self.budget -= 1;
         let n = self.env.len();
         let t = match &*e.kind {
-            H::Num(_) | H::Decimal(_) | H::Bool(_) => Ty::scalar(),
+            H::Num(_) | H::BigNum(_) | H::Decimal(_) | H::Bool(_) => Ty::scalar(),
             H::Str(_) => Ty::Top,
             // Synthesized only by a certified normalization, never by a program
             // the runtime analyses.

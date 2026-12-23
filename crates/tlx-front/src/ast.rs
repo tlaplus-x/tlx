@@ -311,6 +311,8 @@ pub enum ExprKind {
     // ---- literals ----
     /// Natural number literal (decimal, `\b`, `\o`, `\h` forms all normalized).
     Num(i128),
+    /// Natural number literal beyond `i128::MAX`, kept as canonical base-10 text.
+    BigNum(Arc<str>),
     /// Decimal literal `1.5`, kept as text.
     Decimal(Arc<str>),
     /// String literal, escapes already decoded.
@@ -509,7 +511,7 @@ pub fn walk(e: &Expr, f: &mut impl FnMut(&Expr)) {
     f(e);
     let mut go = |x: &Expr| walk(x, f);
     match &*e.kind {
-        ExprKind::Num(_) | ExprKind::Decimal(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::At => {}
+        ExprKind::Num(_) | ExprKind::BigNum(_) | ExprKind::Decimal(_) | ExprKind::Str(_) | ExprKind::Bool(_) | ExprKind::At => {}
         ExprKind::OpAppl { prefix, args, .. } => {
             prefix.iter().flat_map(|p| &p.args).for_each(&mut go);
             args.iter().for_each(&mut go);

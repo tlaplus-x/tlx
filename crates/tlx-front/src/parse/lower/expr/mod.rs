@@ -220,7 +220,10 @@ impl Lower<'_> {
     fn number(&mut self, n: Node, digits: &str, radix: u32) -> Expr {
         match i128::from_str_radix(digits, radix) {
             Ok(v) => self.mk(n, ExprKind::Num(v)),
-            Err(_) => self.err_expr(n, format!("number literal `{}` out of range", self.text(n))),
+            Err(_) => match decimal_literal(digits, radix) {
+                Some(v) => self.mk(n, ExprKind::BigNum(Arc::from(v))),
+                None => self.err_expr(n, format!("number literal `{}` out of range", self.text(n))),
+            },
         }
     }
 
@@ -375,6 +378,28 @@ impl Lower<'_> {
             self.mk(n, ExprKind::AngleAction { action, sub })
         }
     }
+}
+
+/// Canonical base-10 text for a numeral whose value exceeds `i128::MAX`.
+/// Returns `None` for a digit outside `radix`.
+fn decimal_literal(digits: &str, radix: u32) -> Option<String> {
+    let mut dec: Vec<u8> = vec![0];
+    for ch in digits.chars() {
+        let mut carry = ch.to_digit(radix)?;
+        for slot in &mut dec {
+            let v = u32::from(*slot) * radix + carry;
+            *slot = (v % 10) as u8;
+            carry = v / 10;
+        }
+        while carry > 0 {
+            dec.push((carry % 10) as u8);
+            carry /= 10;
+        }
+    }
+    while dec.len() > 1 && dec.last() == Some(&0) {
+        dec.pop();
+    }
+    Some(dec.iter().rev().map(|d| char::from(b'0' + *d)).collect())
 }
 
 /// Operands of an unparenthesized `A \X B \X C`, which is one n-ary product.
