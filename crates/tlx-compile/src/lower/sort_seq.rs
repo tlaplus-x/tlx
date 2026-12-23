@@ -41,12 +41,7 @@ impl Lowerer<'_> {
         // materialize definitions of the enclosing predicate); a decline
         // must leave the frame exactly as it was, or the caller's fallback
         // would keep a half-lowered subexpression nobody reads.
-        let mark = self.frame.snapshot();
-        let out = self.sort_seq_attempt(seq, cmp, env, st);
-        if out.is_none() {
-            self.frame.restore(mark);
-        }
-        out
+        self.try_speculative(|this| this.sort_seq_attempt(seq, cmp, env, st))
     }
 
     fn sort_seq_attempt(&mut self, seq: &hir::Expr, cmp: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {

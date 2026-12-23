@@ -72,6 +72,14 @@ pub struct Frame {
     /// hits a shadowed `capture()` conflict, unwinding to the enclosing clean
     /// expression boundary where `ExprKind::Interp` is sound.
     pub(super) expr_unwind: bool,
+    /// Lowering inside a conditional or short-circuiting branch (`/\`, `\/`,
+    /// `=>`, `IF`, `CASE`, quantifier/set/function bodies, `[A]_v`, `<<A>>_v`):
+    /// predicate 0-ary `def_sid` materialization may hoist into `mat` only when
+    /// provably pure and total.
+    pub(super) in_guarded_branch: bool,
+    /// Active nesting depth of unrolled folds (`MapThenFoldSet`, `FoldFunction`,
+    /// `FoldSeq`, `FoldFunctionOnSet`) within this frame.
+    pub(super) fold_unroll_depth: usize,
 }
 
 impl Frame {

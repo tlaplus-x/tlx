@@ -565,7 +565,7 @@ impl<'a> Lowerer<'a> {
                     let u = self.unchanged_typed(sub, &env, &st);
                     let mat_ok = self.mat.as_ref().is_none_or(materialize::Materialized::is_empty);
                     sub_total = mat_ok && self.total_filter_predicate(&u) && !self.hir_volatile(sub, &env, 0);
-                    let a = self.bool_expr(action, &env, &st);
+                    let a = self.with_guarded_branch(true, |this| this.bool_expr(action, &env, &st));
                     and(vec![not(u), a])
                 }
                 _ => self.bool_expr(e, &env, &st),
@@ -822,6 +822,34 @@ impl<'a> Lowerer<'a> {
         let out = f(self);
         self.keep_lazy = prev;
         out
+    }
+
+    /// Run `f` with `in_guarded_branch` set to `self.in_guarded_branch || guarded`,
+    /// restoring the previous value on every return path (`CODE-12`).
+    pub(super) fn with_guarded_branch<T>(&mut self, guarded: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.in_guarded_branch;
+        self.in_guarded_branch = prev || guarded;
+        let out = f(self);
+        self.in_guarded_branch = prev;
+        out
+    }
+
+    /// Run a speculative lowering probe `f` transactionally: if `f` returns
+    /// `None` or newly trips `self.expr_unwind`, restores `self.frame` to its
+    /// pre-probe snapshot and resets `self.expr_unwind` (keeping monotone
+    /// `self.expr_work` intact so repeated failing probes cannot spin).
+    pub(super) fn try_speculative<T>(&mut self, f: impl FnOnce(&mut Self) -> Option<T>) -> Option<T> {
+        if self.expr_unwind {
+            return None;
+        }
+        let mark = self.frame.snapshot();
+        let res = f(self);
+        if res.is_none() || self.expr_unwind {
+            self.frame.restore(mark);
+            self.expr_unwind = false;
+            return None;
+        }
+        res
     }
 
     /// Run `f` with `frame` pushed onto `stmt_stack`, popping on both `Ok` and `Err`.
@@ -1217,8 +1245,11 @@ Next == \A i \in {j \in 1..3 : j <= x} : x' = i
         lw.frame.inline_stack = vec![hir::DefId(0)];
         lw.frame.fn_result = vec![(hir::DefId(0), Ty::Int, false)];
         lw.frame.primed = true;
+        lw.frame.keep_lazy = true;
         lw.frame.expr_depth = 1;
         lw.frame.expr_unwind = true;
+        lw.frame.in_guarded_branch = true;
+        lw.frame.fold_unroll_depth = 2;
     }
 
     /// Every field of `junk` is still there.
@@ -1232,8 +1263,11 @@ Next == \A i \in {j \in 1..3 : j <= x} : x' = i
         assert_eq!(lw.frame.inline_stack, vec![hir::DefId(0)], "inline_stack");
         assert_eq!(lw.frame.fn_result, vec![(hir::DefId(0), Ty::Int, false)], "fn_result");
         assert!(lw.frame.primed, "primed");
+        assert!(lw.frame.keep_lazy, "keep_lazy");
         assert_eq!(lw.frame.expr_depth, 1, "expr_depth");
         assert!(lw.frame.expr_unwind, "expr_unwind");
+        assert!(lw.frame.in_guarded_branch, "in_guarded_branch");
+        assert_eq!(lw.frame.fold_unroll_depth, 2, "fold_unroll_depth");
     }
 
     /// No frame-scoped field is left behind.
@@ -1247,8 +1281,11 @@ Next == \A i \in {j \in 1..3 : j <= x} : x' = i
         assert!(lw.frame.inline_stack.is_empty(), "inline_stack");
         assert!(lw.frame.fn_result.is_empty(), "fn_result");
         assert!(!lw.frame.primed, "primed");
+        assert!(!lw.frame.keep_lazy, "keep_lazy");
         assert_eq!(lw.frame.expr_depth, 0, "expr_depth");
         assert!(!lw.frame.expr_unwind, "expr_unwind");
+        assert!(!lw.frame.in_guarded_branch, "in_guarded_branch");
+        assert_eq!(lw.frame.fold_unroll_depth, 0, "fold_unroll_depth");
     }
 
     fn dump(s: &Stmt) -> String {

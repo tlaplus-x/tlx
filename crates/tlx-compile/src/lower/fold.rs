@@ -21,6 +21,27 @@ use tlx_value::Value;
 use super::*;
 
 impl Lowerer<'_> {
+    /// Maximum element/slot count unrolled by a fold at the current nesting
+    /// depth (`fold_unroll_depth`), bounding multiplicative unrolling across
+    /// nested `MapThenFoldSet` / `FoldFunction` / `FoldSeq` / `FoldFunctionOnSet`
+    /// calls (mirroring `expr_unroll_limit`).
+    fn max_fold_unroll_elems(&self) -> usize {
+        match self.fold_unroll_depth {
+            0 => 64,
+            1 => 8,
+            _ => 1,
+        }
+    }
+
+    /// Run `f` with `fold_unroll_depth` incremented by 1, restoring the
+    /// previous depth on every return path (`CODE-12`).
+    fn with_fold_unroll<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        self.fold_unroll_depth += 1;
+        let out = f(self);
+        self.fold_unroll_depth -= 1;
+        out
+    }
+
     pub(super) fn typed_fold(&mut self, args: &[hir::Expr], env: &LEnv, st: &St) -> Option<Expr> {
         let [op, base, f, choose, set] = args else { return None };
         if !self.is_min_chooser(choose, env) {
@@ -28,51 +49,91 @@ impl Lowerer<'_> {
         }
         let op = self.op_arg(op, env).ok()?;
         let f = self.op_arg(f, env).ok()?;
-        let s = self.expr(set, env, st);
-        // The elements, in ascending order, each with an optional guard.
-        let mut len_bind = None;
-        let elems: Vec<(Expr, Option<Expr>)> = match &*s.kind {
-            ExprKind::Const(v) => {
-                let es = consts::with_const_fuel(|| tlx_value::ops::enumerate_normalized(v)).ok()?;
-                if es.len() > 64 {
-                    return None;
-                }
-                es.into_iter().map(|e| (const_expr(e), None)).collect()
+        self.try_speculative(|this| {
+            let max_elems = this.max_fold_unroll_elems();
+            let s = this.expr(set, env, st);
+            if this.expr_unwind {
+                return None;
             }
-            ExprKind::ValOp { op: B::DotDot, args } => {
-                let lo = self.as_int(args[0].clone()).ok()?;
-                let hi = self.as_int(args[1].clone()).ok()?;
-                let (ExprKind::Const(Value::Int(1)), ExprKind::SeqLen(seq)) = (&*lo.kind, &*hi.kind) else { return None };
-                let Some(Shape::Seq { max_len, .. }) = self.shape_of(seq.ty).cloned() else { return None };
-                if max_len > 64 {
-                    return None;
+            // The elements, in ascending order, each with an optional guard.
+            let mut len_bind = None;
+            let elems: Vec<(Expr, Option<Expr>)> = match &*s.kind {
+                ExprKind::Const(v) => {
+                    if tlx_value::ops::size_if_known(v).is_some_and(|n| n > max_elems as i64) {
+                        return None;
+                    }
+                    let es = consts::with_const_fuel(|| tlx_value::ops::enumerate_normalized(v)).ok()?;
+                    if es.len() > max_elems {
+                        return None;
+                    }
+                    es.into_iter().map(|e| (const_expr(e), None)).collect()
                 }
-                let (len, bind) = self.share(hi.clone());
-                len_bind = bind;
-                (1..=max_len as i64)
-                    .map(|i| (int_lit(i), Some(Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, int_lit(i), len.clone())))))
-                    .collect()
-            }
-            _ => return self.sum_fold(&op, base, Some(&f), s, env, st),
-        };
-        // The accumulator takes the encoding of f(x).
-        let (first, _) = elems.first()?;
-        let probe = self.apply_op_lowered(&f, vec![first.clone()], env, st, None)?;
-        let Ty::Enc(sid) = probe.ty else { return None };
-        let b = self.expr_into(base, env, st, sid);
-        let mut acc = self.coerce_enc(b, sid);
-        for (x, guard) in elems.into_iter().rev() {
-            let fx = self.apply_op_lowered(&f, vec![x], env, st, None)?;
-            let (prev, bind) = self.share(acc);
-            let step = self.apply_op_lowered(&op, vec![fx, prev.clone()], env, st, Some(sid))?;
-            let step = self.coerce_enc(step, sid);
-            let next = match guard {
-                Some(g) => Expr::new(Ty::Enc(sid), ExprKind::If(g, step, prev)),
-                None => step,
+                ExprKind::ValOp { op: B::DotDot, args } => {
+                    let lo = this.as_int(args[0].clone()).ok()?;
+                    let hi = this.as_int(args[1].clone()).ok()?;
+                    let (ExprKind::Const(Value::Int(1)), ExprKind::SeqLen(seq)) = (&*lo.kind, &*hi.kind) else { return None };
+                    let Some(Shape::Seq { max_len, .. }) = this.shape_of(seq.ty).cloned() else { return None };
+                    if max_len > max_elems {
+                        return None;
+                    }
+                    let (len, bind) = this.share(hi.clone());
+                    len_bind = bind;
+                    (1..=max_len as i64)
+                        .map(|i| (int_lit(i), Some(Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, int_lit(i), len.clone())))))
+                        .collect()
+                }
+                _ => return this.sum_fold(&op, base, Some(&f), s, env, st),
             };
-            acc = let_in(bind, next);
-        }
-        Some(let_in(len_bind, acc))
+            // The accumulator takes the encoding of f(x). Probe inside a
+            // nested rollback so probe temps and materialized defs never leak.
+            let (first, first_guard) = elems.first()?;
+            let mut sid = None;
+            let _ = this.with_fold_unroll(|this| {
+                this.try_speculative(|this| {
+                    let probe = this
+                        .with_guarded_branch(first_guard.is_some(), |this| this.apply_op_lowered(&f, vec![first.clone()], env, st, None))?;
+                    if !this.expr_unwind {
+                        if let Ty::Enc(s) = probe.ty {
+                            sid = Some(s);
+                        }
+                    }
+                    None::<()>
+                })
+            });
+            let sid = sid?;
+            let b = this.expr_into(base, env, st, sid);
+            if this.expr_unwind {
+                return None;
+            }
+            let acc = this.coerce_enc(b, sid);
+            let acc = this.with_fold_unroll(|this| {
+                let mut acc = acc;
+                for (x, guard) in elems.into_iter().rev() {
+                    if this.expr_unwind {
+                        return None;
+                    }
+                    let guarded = guard.is_some();
+                    let fx = this.with_guarded_branch(guarded, |this| this.apply_op_lowered(&f, vec![x], env, st, None))?;
+                    if this.expr_unwind {
+                        return None;
+                    }
+                    let (prev, bind) = this.share(acc);
+                    let step =
+                        this.with_guarded_branch(guarded, |this| this.apply_op_lowered(&op, vec![fx, prev.clone()], env, st, Some(sid)))?;
+                    if this.expr_unwind {
+                        return None;
+                    }
+                    let step = this.coerce_enc(step, sid);
+                    let next = match guard {
+                        Some(g) => Expr::new(Ty::Enc(sid), ExprKind::If(g, step, prev)),
+                        None => step,
+                    };
+                    acc = let_in(bind, next);
+                }
+                Some(acc)
+            })?;
+            Some(let_in(len_bind, acc))
+        })
     }
 
     /// `FoldSet(op, base, S)` (FiniteSetsExt): `acc = op(x, acc)` over S in
@@ -80,8 +141,10 @@ impl Lowerer<'_> {
     pub(super) fn typed_fold_set(&mut self, args: &[hir::Expr], env: &LEnv, st: &St) -> Option<Expr> {
         let [op, base, set] = args else { return None };
         let op = self.op_arg(op, env).ok()?;
-        let s = self.expr(set, env, st);
-        self.sum_fold(&op, base, None, s, env, st)
+        self.try_speculative(|this| {
+            let s = this.expr(set, env, st);
+            this.sum_fold(&op, base, None, s, env, st)
+        })
     }
 
     /// `base + f(x1) + f(x2) + ...` over the elements of the encoded set
@@ -105,7 +168,7 @@ impl Lowerer<'_> {
         let t = self.iter_temp(ety, &src);
         let x = temp_ref(ety, t);
         let body = match f {
-            Some(f) => self.apply_op_lowered(f, vec![x], env, st, None)?,
+            Some(f) => self.with_guarded_branch(true, |this| this.apply_op_lowered(f, vec![x], env, st, None))?,
             None => x,
         };
         let body = self.as_int(body).ok()?;
@@ -121,7 +184,7 @@ impl Lowerer<'_> {
 
     /// `FoldFunctionOnSet(op, base, fun, indices)` over a fixed-domain encoded
     /// `fun` (`Shape::Fcn` without `FcnWitness::Dynamic`, `Shape::Tuple`,
-    /// `Shape::Record`, `<= 64` slots):
+    /// `Shape::Record`, `<= max_fold_unroll_elems()` slots):
     /// - Case 1: `indices` peels to `{i \in S : P(i)}` with constant `S \subseteq dom`
     ///   (evaluates `P(i)` in TLC order without materializing an intermediate set);
     /// - Case 2: `indices` lowers to a constant subset `iv \subseteq dom`;
@@ -134,12 +197,7 @@ impl Lowerer<'_> {
         if self.is_literal_op(&op, env) {
             return None;
         }
-        let mark = self.frame.snapshot();
-        let res = self.typed_fold_function_on_set_inner(&op, base, fun, indices, env, st);
-        if res.is_none() {
-            self.frame.restore(mark);
-        }
-        res
+        self.try_speculative(|this| this.typed_fold_function_on_set_inner(&op, base, fun, indices, env, st))
     }
 
     fn typed_fold_function_on_set_inner(
@@ -152,6 +210,9 @@ impl Lowerer<'_> {
         st: &St,
     ) -> Option<Expr> {
         let f = self.expr(fun, env, st);
+        if self.expr_unwind {
+            return None;
+        }
         let f = self.encode_const_fn(f);
         let shape = self.shape_of(f.ty)?.clone();
         let fixed_ok = match &shape {
@@ -167,11 +228,18 @@ impl Lowerer<'_> {
         let mut pre_binds: Vec<(Temp, Expr)> = f_bind.into_iter().collect();
 
         // Case 1: HIR `{i \in S : P(i)}` over a constant subset `S \subseteq dom`.
-        let filter_mark = self.frame.snapshot();
-        let (subset_ok, elems) = if let Some(elems) = self.fold_on_set_filter(indices, env, st, &ordered, &mut pre_binds) {
+        let saved_len = pre_binds.len();
+        let (subset_ok, elems) = if let Some(elems) = self.try_speculative(|this| {
+            let res = this.fold_on_set_filter(indices, env, st, &ordered, &mut pre_binds);
+            if res.is_none() || this.expr_unwind {
+                pre_binds.truncate(saved_len);
+                return None;
+            }
+            res
+        }) {
             (None, elems)
         } else {
-            self.frame.restore(filter_mark);
+            pre_binds.truncate(saved_len);
             self.fold_on_set_lowered(indices, env, st, &ordered, &mut pre_binds)?
         };
         let mut acc = self.unroll_guarded_fold(op, base, elems, env, st)?;
@@ -211,22 +279,32 @@ impl Lowerer<'_> {
             matched.push((k, slot));
         }
         let saved_len = pre_binds.len();
-        let mut elems = Vec::with_capacity(matched.len());
-        for (k, slot) in matched {
-            let Some(kenv) = binders::bind_const(&bound.vars, k, &penv) else {
-                pre_binds.truncate(saved_len);
-                return None;
-            };
-            let g = self.bool_expr(pred, &kenv, st);
-            let (g, bg) = self.share(g);
-            pre_binds.extend(bg);
-            if is_false(&g) {
-                continue;
+        self.with_fold_unroll(|this| {
+            let mut elems = Vec::with_capacity(matched.len());
+            for (i, (k, slot)) in matched.into_iter().enumerate() {
+                if this.expr_unwind {
+                    pre_binds.truncate(saved_len);
+                    return None;
+                }
+                let Some(kenv) = binders::bind_const(&bound.vars, k, &penv) else {
+                    pre_binds.truncate(saved_len);
+                    return None;
+                };
+                let g = this.with_guarded_branch(i > 0, |this| this.bool_expr(pred, &kenv, st));
+                if this.expr_unwind {
+                    pre_binds.truncate(saved_len);
+                    return None;
+                }
+                let (g, bg) = this.share(g);
+                pre_binds.extend(bg);
+                if is_false(&g) {
+                    continue;
+                }
+                let guard = (!matches!(&*g.kind, ExprKind::Const(Value::Bool(true)))).then_some(g);
+                elems.push((slot.clone(), guard));
             }
-            let guard = (!matches!(&*g.kind, ExprKind::Const(Value::Bool(true)))).then_some(g);
-            elems.push((slot.clone(), guard));
-        }
-        Some(elems)
+            Some(elems)
+        })
     }
 
     /// Cases 2 & 3 of `typed_fold_function_on_set`: lowered constant subset,
@@ -306,8 +384,11 @@ impl Lowerer<'_> {
         let subset_ok = self.member_subset(&idx, &idx_shape, &dom_val, 0)?;
         let mut elems = Vec::with_capacity(ordered.len());
         for (k, slot) in ordered {
+            if self.expr_unwind {
+                return None;
+            }
             let g = to_bool(self.member_lowered(const_expr(k.clone()), None, idx.clone(), env, st));
-            if member::has_boxed_member(&g) {
+            if self.expr_unwind || member::has_boxed_member(&g) {
                 return None;
             }
             if is_false(&g) {
@@ -329,56 +410,49 @@ impl Lowerer<'_> {
         if self.is_literal_op(&op, env) {
             return None;
         }
-        let mark = self.frame.snapshot();
-        let f = self.expr(fun, env, st);
-        let f = self.encode_const_fn(f);
-        let Some(shape) = self.shape_of(f.ty).cloned() else {
-            self.frame.restore(mark);
-            return None;
-        };
-        let (f, f_bind) = self.share(f);
-        // The elements f[i] in TLC's order of the domain, each with an
-        // optional guard.
-        let mut len_bind = None;
-        let elems: Vec<(Expr, Option<Expr>)> = match &shape {
-            Shape::Seq { elem, max_len } => {
-                if *max_len > 64 {
-                    self.frame.restore(mark);
-                    return None;
-                }
-                let (len, bind) = self.share(Expr::new(Ty::Int, ExprKind::SeqLen(f.clone())));
-                len_bind = bind;
-                (1..=*max_len as i64)
-                    .map(|i| {
-                        let x = self.seq_index(f.clone(), int_lit(i), elem);
-                        (x, Some(Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, int_lit(i), len.clone()))))
-                    })
-                    .collect()
-            }
-            Shape::Fcn { .. } | Shape::Tuple(_) | Shape::Record(_) => {
-                let Some(ordered) = self.ordered_fixed_slots(&f, &shape) else {
-                    self.frame.restore(mark);
-                    return None;
-                };
-                ordered.into_iter().map(|(_, slot)| (slot, None)).collect()
-            }
-            _ => {
-                self.frame.restore(mark);
+        self.try_speculative(|this| {
+            let max_elems = this.max_fold_unroll_elems();
+            let f = this.expr(fun, env, st);
+            if this.expr_unwind {
                 return None;
             }
-        };
-        let Some(acc) = self.unroll_guarded_fold(&op, base, elems, env, st) else {
-            self.frame.restore(mark);
-            return None;
-        };
-        Some(let_in(f_bind.into_iter().chain(len_bind), acc))
+            let f = this.encode_const_fn(f);
+            let shape = this.shape_of(f.ty)?.clone();
+            let (f, f_bind) = this.share(f);
+            // The elements f[i] in TLC's order of the domain, each with an
+            // optional guard.
+            let mut len_bind = None;
+            let elems: Vec<(Expr, Option<Expr>)> = match &shape {
+                Shape::Seq { elem, max_len } => {
+                    if *max_len > max_elems {
+                        return None;
+                    }
+                    let (len, bind) = this.share(Expr::new(Ty::Int, ExprKind::SeqLen(f.clone())));
+                    len_bind = bind;
+                    (1..=*max_len as i64)
+                        .map(|i| {
+                            let x = this.seq_index(f.clone(), int_lit(i), elem);
+                            (x, Some(Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, int_lit(i), len.clone()))))
+                        })
+                        .collect()
+                }
+                Shape::Fcn { .. } | Shape::Tuple(_) | Shape::Record(_) => {
+                    let ordered = this.ordered_fixed_slots(&f, &shape)?;
+                    ordered.into_iter().map(|(_, slot)| (slot, None)).collect()
+                }
+                _ => return None,
+            };
+            let acc = this.unroll_guarded_fold(&op, base, elems, env, st)?;
+            Some(let_in(f_bind.into_iter().chain(len_bind), acc))
+        })
     }
 
     /// Slots `(key, slice_expr)` of a fixed-domain encoded function, tuple, or
-    /// record (`<= 64` slots), ordered in ascending TLC domain order.
+    /// record (`<= max_fold_unroll_elems()` slots), ordered in ascending TLC
+    /// domain order.
     fn ordered_fixed_slots(&mut self, f: &Expr, shape: &Shape) -> Option<Vec<(Value, Expr)>> {
         let slots = self.slots(shape)?;
-        if slots.len() > 64 {
+        if slots.len() > self.max_fold_unroll_elems() {
             return None;
         }
         let dom = Value::set_from(slots.iter().map(|(d, _, _)| d.clone()).collect()).ok()?;
@@ -396,6 +470,9 @@ impl Lowerer<'_> {
     /// whose optional guard evaluates to `FALSE`, starting from `base`.
     /// Shared by `typed_fold_function` and `typed_fold_function_on_set`.
     fn unroll_guarded_fold(&mut self, op: &LOp, base: &hir::Expr, elems: Vec<(Expr, Option<Expr>)>, env: &LEnv, st: &St) -> Option<Expr> {
+        if elems.len() > self.max_fold_unroll_elems() {
+            return None;
+        }
         let Some((first, _)) = elems.first() else {
             return Some(self.expr(base, env, st));
         };
@@ -406,6 +483,9 @@ impl Lowerer<'_> {
         // the accumulated values leave the ranges of the elements (e.g.
         // DyadicRationals sums).
         let b = self.expr(base, env, st);
+        if self.expr_unwind {
+            return None;
+        }
         let kind = |l: &Self, s: ShapeId| l.typing.shape(s).kind_key();
         let acc_ty = match (b.ty, &*b.kind) {
             (Ty::Int, _) | (Ty::Val, ExprKind::Const(Value::Int(_))) => Ty::Int,
@@ -429,22 +509,32 @@ impl Lowerer<'_> {
                 _ => None,
             }
         };
-        let mut acc = fit(self, b)?;
-        for (x, guard) in elems {
-            let (prev, bind) = self.share(acc);
-            let into = match acc_ty {
-                Ty::Enc(s) => Some(s),
-                _ => None,
-            };
-            let step = self.apply_op_lowered(op, vec![x, prev.clone()], env, st, into)?;
-            let step = fit(self, step)?;
-            let next = match guard {
-                Some(g) => Expr::new(step.ty, ExprKind::If(g, step, prev)),
-                None => step,
-            };
-            acc = let_in(bind, next);
-        }
-        Some(acc)
+        let acc = fit(self, b)?;
+        self.with_fold_unroll(|this| {
+            let mut acc = acc;
+            for (x, guard) in elems {
+                if this.expr_unwind {
+                    return None;
+                }
+                let (prev, bind) = this.share(acc);
+                let into = match acc_ty {
+                    Ty::Enc(s) => Some(s),
+                    _ => None,
+                };
+                let step =
+                    this.with_guarded_branch(guard.is_some(), |this| this.apply_op_lowered(op, vec![x, prev.clone()], env, st, into))?;
+                if this.expr_unwind {
+                    return None;
+                }
+                let step = fit(this, step)?;
+                let next = match guard {
+                    Some(g) => Expr::new(step.ty, ExprKind::If(g, step, prev)),
+                    None => step,
+                };
+                acc = let_in(bind, next);
+            }
+            Some(acc)
+        })
     }
 
     /// `op` is a lambda or user operator whose body is a bare numeric or

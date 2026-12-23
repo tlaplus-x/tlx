@@ -72,23 +72,31 @@ impl Lowerer<'_> {
                     })
                 }
                 (H::FnConstruct { .. }, _) if this.keep_lazy => None,
-                (H::FnConstruct { bounds, body }, Shape::Fcn { .. } | Shape::Tuple(_)) => this.fcn_into(bounds, body, env, st, sid),
-                (H::FnConstruct { bounds, body }, Shape::Map { .. }) => this.map_build_into(bounds, body, env, st, sid),
+                (H::FnConstruct { bounds, body }, Shape::Fcn { .. } | Shape::Tuple(_)) => {
+                    this.with_guarded_branch(true, |this| this.fcn_into(bounds, body, env, st, sid))
+                }
+                (H::FnConstruct { bounds, body }, Shape::Map { .. }) => {
+                    this.with_guarded_branch(true, |this| this.map_build_into(bounds, body, env, st, sid))
+                }
                 (H::FnConstruct { bounds, body }, Shape::Seq { elem, max_len }) => {
-                    this.seq_fcn_into(bounds, body, elem, *max_len, env, st, sid)
+                    this.with_guarded_branch(true, |this| this.seq_fcn_into(bounds, body, elem, *max_len, env, st, sid))
                 }
                 (H::Builtin { op, args }, _) => this.builtin_into(*op, args, &shape, ctx),
                 (H::SetMap { expr: f, bounds }, Shape::Set { elem, max_card, witness }) => {
-                    this.wrap_enum_set(sid, elem, *max_card, *witness, None, |this, esid| this.set_map_into(f, bounds, elem, env, st, esid))
+                    this.wrap_enum_set(sid, elem, *max_card, *witness, None, |this, esid| {
+                        this.with_guarded_branch(true, |this| this.set_map_into(f, bounds, elem, env, st, esid))
+                    })
                 }
                 (H::SetFilter { bound, pred }, Shape::Set { elem, max_card, witness }) => {
                     this.wrap_enum_set(sid, elem, *max_card, *witness, None, |this, esid| {
-                        let x = this.extensional_set_expr(e, env, st);
-                        if x.ty == Ty::Enc(esid) {
-                            Some(x)
-                        } else {
-                            this.set_filter_into(bound, pred, elem, env, st, esid).map(|m| this.within_set_bound(m))
-                        }
+                        this.with_guarded_branch(true, |this| {
+                            let x = this.extensional_set_expr(e, env, st);
+                            if x.ty == Ty::Enc(esid) {
+                                Some(x)
+                            } else {
+                                this.set_filter_into(bound, pred, elem, env, st, esid).map(|m| this.within_set_bound(m))
+                            }
+                        })
                     })
                 }
                 (H::Apply { op: OpRef::Def(d), args }, _) if args.is_empty() => this.def_into(e, *d, env, st, sid, mode),
@@ -224,8 +232,11 @@ impl Lowerer<'_> {
         if self.expr_unwind {
             return ControlFlow::Break(Expr::new(Ty::Enc(sid), ExprKind::Fail("expression lowering unwind".into())));
         }
-        let t = let_in(plan.then_lets.into_iter().rev(), self.expr_into_mode(then, &plan.then_env, st, sid, mode));
-        let f = let_in(plan.else_lets.into_iter().rev(), self.expr_into_mode(els, &plan.else_env, st, sid, mode));
+        let (t, f) = self.with_guarded_branch(true, |this| {
+            let t = let_in(plan.then_lets.into_iter().rev(), this.expr_into_mode(then, &plan.then_env, st, sid, mode));
+            let f = let_in(plan.else_lets.into_iter().rev(), this.expr_into_mode(els, &plan.else_env, st, sid, mode));
+            (t, f)
+        });
         ControlFlow::Continue(let_in(plan.outer_lets.into_iter().rev(), Expr::new(Ty::Enc(sid), ExprKind::If(plan.cond, t, f))))
     }
 
@@ -258,12 +269,13 @@ impl Lowerer<'_> {
         if self.expr_unwind {
             return None;
         }
+        let guarded = !arms.is_empty();
         let mut acc = match other {
-            Some(o) => self.expr_into_mode(o, env, st, sid, mode),
+            Some(o) => self.with_guarded_branch(guarded, |this| this.expr_into_mode(o, env, st, sid, mode)),
             None => Expr::new(Ty::Enc(sid), ExprKind::Fail("No CASE arm is true.".into())),
         };
         for (c, v) in arms.into_iter().rev() {
-            let t = self.expr_into_mode(v, env, st, sid, mode);
+            let t = self.with_guarded_branch(true, |this| this.expr_into_mode(v, env, st, sid, mode));
             acc = Expr::new(Ty::Enc(sid), ExprKind::If(c, t, acc));
         }
         Some(acc)

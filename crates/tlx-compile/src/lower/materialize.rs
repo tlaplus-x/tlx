@@ -76,7 +76,12 @@ impl Lowerer<'_> {
 
     /// A reference to a materialized 0-ary definition: its value is
     /// computed once per predicate evaluation (in the encoding inferred for
-    /// it) and bound to a temp.
+    /// it) and bound to a temp. When first reached inside a conditional or
+    /// short-circuiting branch (`in_guarded_branch`), hoisting to the
+    /// predicate root is accepted only if the definition is pure,
+    /// string-creation-free, and provably total (`total_filter_predicate`);
+    /// otherwise lowering rolls back cleanly so the definition inlines in
+    /// place inside the guarded branch.
     pub(super) fn materialized(&mut self, d: hir::DefId, st: &St) -> Option<Expr> {
         self.mat.as_ref()?;
         let d = self.ip.redirect_def(d);
@@ -87,17 +92,30 @@ impl Lowerer<'_> {
         }
         let DefKind::Op(body) = &self.ip.prog.defs[d.idx()].kind else { return None };
         let body = body.clone();
-        let saved_at = self.at.take();
-        self.inline_stack.push(d);
-        let v = self.expr_into(&body, &LEnv::new(Env::default()), st, sid);
-        self.inline_stack.pop();
-        self.at = saved_at;
-        let v = self.coerce_enc(v, sid);
-        let t = self.temp(Ty::Enc(sid));
-        let mat = self.mat.as_mut()?;
-        mat.temps.insert(key, t);
-        mat.lets.push((t, v));
-        Some(temp_ref(Ty::Enc(sid), t))
+        let empty_env = LEnv::new(Env::default());
+        let require_total = self.in_guarded_branch || self.probing_totality;
+        if require_total && (self.hir_volatile(&body, &empty_env, 0) || self.expr_makes_strings(&body, &empty_env)) {
+            return None;
+        }
+        self.try_speculative(|this| {
+            let saved_at = this.at.take();
+            this.inline_stack.push(d);
+            let v = this.expr_into(&body, &empty_env, st, sid);
+            this.inline_stack.pop();
+            this.at = saved_at;
+            if this.expr_unwind {
+                return None;
+            }
+            let v = this.coerce_enc(v, sid);
+            if require_total && !this.total_filter_predicate(&v) {
+                return None;
+            }
+            let t = this.temp(Ty::Enc(sid));
+            let mat = this.mat.as_mut()?;
+            mat.temps.insert(key, t);
+            mat.lets.push((t, v));
+            Some(temp_ref(Ty::Enc(sid), t))
+        })
     }
 }
 
@@ -229,5 +247,53 @@ Next == x' = x + 1
         // An unreachable target stays unreached.
         let absent = def(&model, "Override");
         assert!(!shared(&lw, &fallback(&model, "Rec"), &[absent]).contains(&absent));
+    }
+
+    #[test]
+    fn try_speculative_rolls_back_frame_mat_and_newly_latched_unwind() {
+        let source = tlx_testkit::module(
+            "SpeculativeRollback",
+            r#"
+EXTENDS Naturals
+VARIABLE x
+Good == x + 1
+Init == x = 0
+Next == x' = x
+Inv == Good >= 1
+"#,
+        );
+        let model = tlx_testkit::spec::load(&source, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+        let layout = Arc::new(tlx_layout::Layout::new(vec![tlx_layout::Shape::Int { lo: 0, hi: 4 }]));
+        let good = def(&model, "Good");
+        let mut lw = Lowerer::with_typing(&model.ip, Typing::with_defs(layout, &[(good, tlx_layout::Shape::Int { lo: 1, hi: 5 })]));
+        lw.mat = Some(Materialized::default());
+        let st = St::new(1, false, false);
+
+        // Declining a speculative probe must discard temps and mat entries.
+        let declined: Option<()> = lw.try_speculative(|this| {
+            let _ = this.materialized(good, &st)?;
+            assert!(!this.mat.as_ref().unwrap().is_empty());
+            None
+        });
+        assert!(declined.is_none());
+        assert!(lw.temps.is_empty(), "declined probe must truncate temps");
+        assert!(lw.mat.as_ref().unwrap().is_empty(), "declined probe must roll back mat");
+        assert!(!lw.expr_unwind);
+
+        // Tripping expr_unwind inside a speculative probe must roll back temps,
+        // mat, and expr_unwind while keeping expr_work monotone.
+        let mut work_inside = 0;
+        let unwound: Option<Expr> = lw.try_speculative(|this| {
+            let e = this.materialized(good, &st)?;
+            this.expr_work += 7;
+            work_inside = this.expr_work;
+            this.expr_unwind = true;
+            Some(e)
+        });
+        assert!(unwound.is_none());
+        assert!(lw.temps.is_empty(), "unwound probe must truncate temps");
+        assert!(lw.mat.as_ref().unwrap().is_empty(), "unwound probe must roll back mat");
+        assert!(!lw.expr_unwind, "unwound probe must clear newly latched expr_unwind");
+        assert_eq!(lw.expr_work, work_inside, "expr_work must remain monotone");
     }
 }

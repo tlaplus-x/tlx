@@ -18,12 +18,13 @@
 //!    `TLX_PARANOID=1`).
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::support::backends;
 use tlx_compile::cgen::CGen;
 use tlx_compile::coverage::Coverage;
 use tlx_compile::enc::{self, EncModel, Prerun, PrerunBudget};
+use tlx_compile::ir::ExprKind;
 use tlx_compile::lower::Lowerer;
 use tlx_compile::types::Typing;
 use tlx_compile::verify;
@@ -31,6 +32,7 @@ use tlx_eval::InterpModel;
 use tlx_layout::{Layout, Shape};
 use tlx_runtime::{explore, Model, Options, Outcome};
 use tlx_sema::hir::DefId;
+use tlx_testkit::diff::Harness;
 use tlx_testkit::{module, spec};
 
 fn load_spec(main_src: &str, extra: &[&str], cfg: &str) -> Arc<InterpModel> {
@@ -511,4 +513,435 @@ InvFnApp == (flag = 1) => ([f EXCEPT ![1] = Loop[1] \cup {1}] = f)
     verify::Program::new(&typing, Some(&init), &actions, &invariants, &[]).expect("valid lowered IR");
 
     assert_explore_all_backends_and_paranoid(&base, &layout, &def_shapes, "recursive zero-ary cycle", Some(&Outcome::Ok));
+}
+
+// ---------------------------------------------------------------------------
+// 4. Guarded fallible `def_sid` materialization, transactional probes, and
+//    depth-bounded nested fold unrolling
+// ---------------------------------------------------------------------------
+
+fn def_id_by_name(base: &InterpModel, name: &str) -> DefId {
+    let idx = base.ip.prog.defs.iter().position(|d| &*d.name == name).unwrap_or_else(|| panic!("definition `{name}` not found"));
+    DefId(idx as u32)
+}
+
+fn contains_div(e: &tlx_compile::ir::Expr) -> bool {
+    let mut found = matches!(&*e.kind, ExprKind::IntBin(tlx_compile::ir::IntOp::DivFloor | tlx_compile::ir::IntOp::DivNat, _, _));
+    if !found {
+        e.for_each_child(&mut |c| found |= contains_div(c));
+    }
+    found
+}
+
+fn root_lets_contain_div(mut e: &tlx_compile::ir::Expr) -> bool {
+    while let ExprKind::Let { value, body, .. } = &*e.kind {
+        if contains_div(value) {
+            return true;
+        }
+        e = body;
+    }
+    false
+}
+
+#[test]
+fn guarded_fallible_materialized_def_stays_native_without_root_hoist_bailout() {
+    // Pre-run visits only `x \in {1, 2}` (`HelperRec == [q |-> 10 \div x]`
+    // inferred as a record shape, and `Helper == 10 \div x` registered as
+    // `Shape::Int { lo: 5, hi: 10 }`), then full exploration reaches `x = 0`.
+    // Every short-circuiting / conditional guard must keep fallible `def_sid`
+    // helpers inline rather than hoisting `10 \div x` to predicate root,
+    // yielding zero `Fail` bailouts on `x = 0` and full native execution across
+    // closure/JIT/C.
+    let src = module(
+        "GuardedFallibleMaterialize",
+        r#"EXTENDS Integers
+VARIABLES x, y
+
+Helper == 10 \div x
+HelperRec == [q |-> 10 \div x]
+TotalHelper == x + 5
+TotalRec == [q |-> x + 5]
+OpThunk(a) == IF x = 0 THEN TRUE ELSE (a >= 5 /\ a <= 10)
+
+Init == x = 1 /\ y = 5
+Next ==
+    \/ (x = 1 /\ x' = 2 /\ y' = 5)
+    \/ (x = 2 /\ x' = 0 /\ y' = 5)
+    \/ (x = 0 /\ UNCHANGED <<x, y>>)
+
+InvOr == (x = 0) \/ (Helper >= 5 /\ HelperRec.q >= 5)
+InvIf == IF x = 0 THEN TRUE ELSE (Helper >= 5 /\ HelperRec.q >= 5)
+InvImplies == (x # 0) => (Helper >= 5 /\ HelperRec.q >= 5)
+InvCase == CASE x = 0 -> TRUE [] OTHER -> (Helper >= 5 /\ HelperRec.q >= 5)
+InvAnd == ~((x # 0) /\ (Helper < 5 \/ HelperRec.q < 5))
+InvIfInto == (IF x = 0 THEN y ELSE Helper) = (IF x = 0 THEN 5 ELSE 10 \div x)
+InvCaseInto == (CASE x = 0 -> y [] OTHER -> Helper) = (IF x = 0 THEN 5 ELSE 10 \div x)
+InvMemberIf == y \in (IF x = 0 THEN {5} ELSE {Helper, 5})
+InvThunk == OpThunk(Helper)
+InvQuant == \A k \in 1..x : Helper >= 5 /\ HelperRec.q >= 5
+InvTotalGuarded == (x = 0) \/ (TotalHelper >= 5 /\ TotalRec.q <= 10)
+PropPrimed == [][(x' = 0) \/ (Helper' >= 5 /\ HelperRec'.q >= 5)]_<<x, y>>
+"#,
+    );
+    let cfg = "\
+INIT Init
+NEXT Next
+INVARIANTS InvOr InvIf InvImplies InvCase InvAnd InvIfInto InvCaseInto InvMemberIf InvThunk InvQuant InvTotalGuarded
+PROPERTY PropPrimed
+CHECK_DEADLOCK FALSE
+";
+    let base = load_spec(&src, &[], cfg);
+
+    // Confirm a bounded pre-run over `{x = 1, x = 2}` actually infers
+    // `HelperRec` and `TotalRec` as materialized container shapes.
+    let hints = enc::hints(&base);
+    let defs = enc::materialize_candidates(&base);
+    let pre = enc::prerun_shapes(
+        &base,
+        PrerunBudget { states: 2, time: Duration::from_secs(5), walk_depth: 0, settle: 0, workers: 1 },
+        &hints,
+        &defs,
+        &|p: Prerun| (p.shapes, Vec::new()),
+        None,
+    )
+    .expect("prerun effects")
+    .expect("prerun ok");
+    let prerun_defs: Vec<(DefId, Shape)> = defs.into_iter().zip(pre.defs).filter_map(|(d, s)| s.map(|s| (d, s))).collect();
+    let helper_id = def_id_by_name(&base, "Helper");
+    let helper_rec_id = def_id_by_name(&base, "HelperRec");
+    let total_id = def_id_by_name(&base, "TotalHelper");
+    let total_rec_id = def_id_by_name(&base, "TotalRec");
+    let helper_rec_shape = prerun_defs
+        .iter()
+        .find_map(|(d, s)| (*d == helper_rec_id).then(|| s.clone()))
+        .unwrap_or_else(|| panic!("expected prerun to infer HelperRec, got {prerun_defs:?}"));
+    let total_rec_shape = prerun_defs
+        .iter()
+        .find_map(|(d, s)| (*d == total_rec_id).then(|| s.clone()))
+        .unwrap_or_else(|| panic!("expected prerun to infer TotalRec, got {prerun_defs:?}"));
+
+    // Widen `x` to cover `0..2` while retaining `Helper: Int[5..10]`,
+    // `HelperRec`, `TotalHelper: Int[5..7]`, and `TotalRec` in `def_shapes`.
+    let shapes = vec![Shape::Int { lo: 0, hi: 2 }, Shape::Int { lo: 5, hi: 10 }];
+    let layout = Arc::new(Layout::new(shapes.clone()));
+    let def_shapes = vec![
+        (helper_id, Shape::Int { lo: 5, hi: 10 }),
+        (helper_rec_id, helper_rec_shape.clone()),
+        (total_id, Shape::Int { lo: 5, hi: 7 }),
+        (total_rec_id, total_rec_shape.clone()),
+    ];
+
+    // All invariants and action properties must stay 100% native with 0 host
+    // regions, 0 boxed nodes, and 0 interpreter nodes.
+    assert_zero_boxed_interp_and_regions(&base, &layout, &def_shapes, "guarded fallible def_sid");
+
+    // Verify `TotalHelper` / `TotalRec` STILL materialize (`Let` at predicate
+    // root) while `Helper` / `HelperRec` (`10 \div x`) are NEVER hoisted into
+    // any predicate-root `Let` binding.
+    let mut lw = Lowerer::with_typing(&base.ip, Typing::with_defs(layout.clone(), &def_shapes));
+    for (e, n) in base.invariant_exprs().iter().zip(base.invariant_names()) {
+        let p = lw.lower_pred(n, e);
+        if n == "InvTotalGuarded" {
+            assert!(
+                matches!(&*p.body.kind, ExprKind::Let { .. }),
+                "total guarded def_sid `TotalHelper`/`TotalRec` should still materialize at root: {:#?}",
+                p.body
+            );
+        } else {
+            assert!(
+                !root_lets_contain_div(&p.body),
+                "fallible guarded def_sid `Helper`/`HelperRec` must not hoist to root of {n}: {:#?}",
+                p.body
+            );
+        }
+    }
+
+    // Differential harness across closure IR and native C on ALL reachable
+    // states (including `x = 0`): assert 0 `Fail` bailouts and 0 unsupported!
+    let h = Harness::with_lowerer(&src, cfg, shapes, &mut |lw| {
+        let hsid = lw.typing.id(&Shape::Int { lo: 5, hi: 10 });
+        let hrsid = lw.typing.id(&helper_rec_shape);
+        let tsid = lw.typing.id(&Shape::Int { lo: 5, hi: 7 });
+        let trsid = lw.typing.id(&total_rec_shape);
+        lw.typing.def_sid.insert(helper_id, hsid);
+        lw.typing.def_sid.insert(helper_rec_id, hrsid);
+        lw.typing.def_sid.insert(total_id, tsid);
+        lw.typing.def_sid.insert(total_rec_id, trsid);
+    });
+    assert!(h.not_native().is_empty(), "expected all native, got {:?}", h.not_native());
+    let rep = h.run_reachable(100);
+    rep.assert_ok("guarded fallible def_sid reachable");
+    let (ir, native) = rep.totals();
+    assert_eq!(ir.bailout, 0, "expected 0 IR Fail bailouts on x=0: {}", rep.render());
+    assert_eq!(native.bailout, 0, "expected 0 native Fail bailouts on x=0: {}", rep.render());
+    assert_eq!(ir.unsupported, 0, "expected 0 IR unsupported: {}", rep.render());
+    assert_eq!(native.unsupported, 0, "expected 0 native unsupported: {}", rep.render());
+    assert!(ir.agree > 0 && native.agree > 0, "expected checks to run: {}", rep.render());
+
+    // End-to-end exploration across `-interp`, closure IR, Cranelift JIT, C,
+    // and `TLX_PARANOID=1`.
+    assert_explore_all_backends_and_paranoid(&base, &layout, &def_shapes, "guarded fallible def_sid", Some(&Outcome::Ok));
+}
+
+#[test]
+fn empty_domain_mapped_set_union_and_select_seq_do_not_hoist_fallible_helpers() {
+    // Regression for empty-domain `{Bucket : i \in S}` membership probes
+    // (`mapped_images_comparable`), `UNION {Bucket : i \in S}` (inferred and
+    // destination-typed `big_union_set_map`), and `SelectSeq` over an empty
+    // sequence: `Bucket == {10 \div x}` inferred as an enumerated bitset on
+    // `x \in {1, 2}` must NOT hoist to predicate root when `S = {}` / `seq = <<>>`
+    // at `x = 0`, keeping 0 `Fail` bailouts and 100% native execution.
+    let src = module(
+        "EmptyDomainMappedUnion",
+        r#"EXTENDS Integers, Sequences, FiniteSets
+VARIABLES x, y, S, seq
+
+Bucket == {10 \div x}
+
+Init == x = 1 /\ y = {7} /\ S = {1} /\ seq = <<10>>
+Next ==
+    \/ (x = 1 /\ x' = 2 /\ y' = {7} /\ S' = {1} /\ seq' = <<5>>)
+    \/ (x = 2 /\ x' = 0 /\ y' = {7} /\ S' = {} /\ seq' = <<>>)
+    \/ (x = 0 /\ UNCHANGED <<x, y, S, seq>>)
+
+InvNotInMapSet == y \notin {Bucket : i \in S}
+InvNotInMapSeq == y \notin {Bucket : i \in 1..Len(seq)}
+InvUnionInferred == Cardinality(UNION {Bucket : i \in S}) <= 1
+InvUnionDest == (UNION {Bucket : i \in S}) = (IF x = 0 THEN {} ELSE {10 \div x})
+InvSelectSeq == SelectSeq(seq, LAMBDA e: e \in Bucket) = seq
+"#,
+    );
+    let cfg = "\
+INIT Init
+NEXT Next
+INVARIANTS InvNotInMapSet InvNotInMapSeq InvUnionInferred InvUnionDest InvSelectSeq
+CHECK_DEADLOCK FALSE
+";
+    let base = load_spec(&src, &[], cfg);
+
+    // Bounded pre-run over `{x = 1, x = 2}` infers `Bucket` as an enumerated
+    // bitset `Shape::Set`.
+    let hints = enc::hints(&base);
+    let defs = enc::materialize_candidates(&base);
+    let pre = enc::prerun_shapes(
+        &base,
+        PrerunBudget { states: 2, time: Duration::from_secs(5), walk_depth: 0, settle: 0, workers: 1 },
+        &hints,
+        &defs,
+        &|p: Prerun| (p.shapes, Vec::new()),
+        None,
+    )
+    .expect("prerun effects")
+    .expect("prerun ok");
+    let prerun_defs: Vec<(DefId, Shape)> = defs.into_iter().zip(pre.defs).filter_map(|(d, s)| s.map(|s| (d, s))).collect();
+    let bucket_id = def_id_by_name(&base, "Bucket");
+    let bucket_shape = prerun_defs
+        .iter()
+        .find_map(|(d, s)| (*d == bucket_id).then(|| s.clone()))
+        .unwrap_or_else(|| panic!("expected prerun to infer Bucket bitset shape, got {prerun_defs:?}"));
+    assert!(
+        matches!(bucket_shape, Shape::Set { witness: tlx_layout::SetWitness::Enumerated, .. }),
+        "expected enumerated bitset for Bucket, got {bucket_shape:?}"
+    );
+
+    let shapes = vec![
+        Shape::Int { lo: 0, hi: 2 },
+        Shape::Set { elem: Box::new(Shape::Int { lo: 5, hi: 10 }), max_card: 6, witness: tlx_layout::SetWitness::Enumerated },
+        Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 1 }), max_card: 1, witness: tlx_layout::SetWitness::Enumerated },
+        Shape::Seq { elem: Box::new(Shape::Int { lo: 5, hi: 10 }), max_len: 1 },
+    ];
+    let layout = Arc::new(Layout::new(shapes.clone()));
+    let def_shapes = vec![(bucket_id, bucket_shape.clone())];
+
+    assert_zero_boxed_interp_and_regions(&base, &layout, &def_shapes, "empty-domain mapped set / union / SelectSeq");
+
+    let mut lw = Lowerer::with_typing(&base.ip, Typing::with_defs(layout.clone(), &def_shapes));
+    for (e, n) in base.invariant_exprs().iter().zip(base.invariant_names()) {
+        let p = lw.lower_pred(n, e);
+        assert!(!root_lets_contain_div(&p.body), "fallible `Bucket` must not hoist to predicate root of {n}: {:#?}", p.body);
+    }
+
+    let h = Harness::with_lowerer(&src, cfg, shapes, &mut |lw| {
+        let bsid = lw.typing.id(&bucket_shape);
+        lw.typing.def_sid.insert(bucket_id, bsid);
+    });
+    assert!(h.not_native().is_empty(), "expected all native, got {:?}", h.not_native());
+    let rep = h.run_reachable(100);
+    rep.assert_ok("empty-domain mapped set / union / SelectSeq reachable");
+    let (ir, native) = rep.totals();
+    assert_eq!(ir.bailout, 0, "expected 0 IR Fail bailouts on x=0: {}", rep.render());
+    assert_eq!(native.bailout, 0, "expected 0 native Fail bailouts on x=0: {}", rep.render());
+    assert_eq!(ir.unsupported, 0, "expected 0 IR unsupported: {}", rep.render());
+    assert_eq!(native.unsupported, 0, "expected 0 native unsupported: {}", rep.render());
+    assert!(ir.agree > 0 && native.agree > 0, "expected checks to run: {}", rep.render());
+
+    assert_explore_all_backends_and_paranoid(
+        &base,
+        &layout,
+        &def_shapes,
+        "empty-domain mapped set / union / SelectSeq",
+        Some(&Outcome::Ok),
+    );
+}
+
+#[test]
+fn declined_speculative_probes_rollback_mat_and_expr_unwind() {
+    // Part A: Declined `MapThenFoldSet` (unboxed `Ty::Int` probe and >64 elems)
+    // and declined `CHOOSE f \in [1..n -> S] : IsInjective(f)` (`cap > 64`)
+    // referencing a fallible `def_sid` helper inside both static-FALSE and
+    // runtime-FALSE guards must not leak `Bad` into `Frame::mat`.
+    let src = module(
+        "DeclinedSpeculativeProbes",
+        r#"EXTENDS Integers, Sequences, Folds, Functions
+VARIABLE x
+
+Bad == 10 \div x
+BadZero == 10 \div 0
+Add(a, b) == a + b
+MinChoose(S) == CHOOSE e \in S : TRUE
+
+Init == x = 0
+Next == (x = 0 /\ x' = 1) \/ (x = 1 /\ x' = 0)
+
+InvFoldInt ==
+    IF FALSE THEN MapThenFoldSet(Add, 0, LAMBDA i: BadZero + i, MinChoose, 1..3) = 0
+    ELSE IF x = 0 THEN TRUE
+    ELSE MapThenFoldSet(Add, 0, LAMBDA i: Bad + i, MinChoose, 1..3) > 0
+
+InvFoldOverCap ==
+    IF x = 0 THEN TRUE
+    ELSE MapThenFoldSet(Add, 0, LAMBDA i: Bad + i, MinChoose, 1..70) > 0
+
+InvChooseOverCap ==
+    IF FALSE THEN (CHOOSE f \in [1..2 -> (1..70)] : IsInjective(f))[1] = BadZero
+    ELSE IF x = 0 THEN TRUE
+    ELSE (CHOOSE f \in [1..2 -> (1..70)] : IsInjective(f))[1] + Bad > 0
+"#,
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANTS InvFoldInt InvFoldOverCap InvChooseOverCap\nCHECK_DEADLOCK FALSE\n";
+    let base = load_spec(&src, &[], cfg);
+    let bad_id = def_id_by_name(&base, "Bad");
+    let bad_zero_id = def_id_by_name(&base, "BadZero");
+    let layout = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 1 }]));
+    let def_shapes = vec![(bad_id, Shape::Int { lo: 1, hi: 10 }), (bad_zero_id, Shape::Int { lo: 1, hi: 10 })];
+
+    let mut lw = Lowerer::with_typing(&base.ip, Typing::with_defs(layout.clone(), &def_shapes));
+    for (e, n) in base.invariant_exprs().iter().zip(base.invariant_names()) {
+        let p = lw.lower_pred(n, e);
+        assert!(
+            !matches!(&*p.body.kind, ExprKind::Let { .. }),
+            "declined speculative probe must not retain Bad/BadZero in root mat of {n}: {:#?}",
+            p.body
+        );
+    }
+    assert_explore_all_backends_and_paranoid(&base, &layout, &def_shapes, "declined speculative probes", Some(&Outcome::Ok));
+
+    // Part B: Speculative `quant_expr_plain` unroll exceeding `EXPR_CALL_BUDGET`
+    // under an outer quantifier binder (`LBind::Ir`) must restore `FrameMark`
+    // and clear `expr_unwind`, returning `plain` cleanly with zero
+    // `debug_assert!(!self.expr_unwind)` panic.
+    let unwind_src = module(
+        "QuantUnrollBudgetRollback",
+        r#"EXTENDS Integers
+VARIABLE x
+
+B0(a, b) == a + b
+B1(a, b) == B0(a, b) + B0(a, b)
+B2(a, b) == B1(a, b) + B1(a, b)
+B3(a, b) == B2(a, b) + B2(a, b)
+B4(a, b) == B3(a, b) + B3(a, b)
+B5(a, b) == B4(a, b) + B4(a, b)
+B6(a, b) == B5(a, b) + B5(a, b)
+B7(a, b) == B6(a, b) + B6(a, b)
+B8(a, b) == B7(a, b) + B7(a, b)
+B9(a, b) == B8(a, b) + B8(a, b)
+
+Check(k) == \A i \in 1..8 : \A j \in 1..i : B9(k, j) >= 0
+
+Init == x = 1
+Next == x' = x
+Inv == \A k \in {x} : Check(k)
+"#,
+    );
+    let unwind_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let unwind_base = load_spec(&unwind_src, &[], unwind_cfg);
+    let unwind_layout = Arc::new(Layout::new(vec![Shape::Int { lo: 1, hi: 2 }]));
+
+    let mut lw = Lowerer::with_typing(&unwind_base.ip, Typing::new(unwind_layout.clone()));
+    let invs: Vec<_> = unwind_base.invariant_exprs().iter().zip(unwind_base.invariant_names()).map(|(e, n)| lw.lower_pred(n, e)).collect();
+    let typing = lw.into_typing();
+    verify::Program::new(&typing, None, &[], &invs, &[]).expect("valid IR after rolled-back quant unroll");
+    assert_explore_all_backends_and_paranoid(&unwind_base, &unwind_layout, &[], "quant unroll budget rollback", Some(&Outcome::Ok));
+}
+
+#[test]
+fn three_deep_nested_folds_compile_and_check_within_bound() {
+    // 3-deep nested `FoldSeq`, `FoldFunction`, and `MapThenFoldSet` over
+    // 40-element sequences/functions must stay bounded (no 40^3 unroll hang),
+    // compile and check well under 2s, and agree across all tiers + paranoid.
+    let src = module(
+        "NestedFoldBounds",
+        r#"EXTENDS Integers, Sequences, SequencesExt, Functions, Folds
+VARIABLES s, f
+
+Seq40 == [i \in 1..40 |-> 1]
+Fcn40 == [i \in 1..40 |-> 1]
+MinChoose(S) == CHOOSE e \in S : TRUE
+
+Init == s = Seq40 /\ f = Fcn40
+Next == UNCHANGED <<s, f>>
+
+InvNestedFoldSeq ==
+    FoldSeq(
+        LAMBDA a, acc1:
+            acc1 + FoldSeq(
+                LAMBDA b, acc2:
+                    acc2 + FoldSeq(LAMBDA c, acc3: acc3 + c, 0, s),
+                0,
+                s),
+        0,
+        s) = 64000
+
+InvNestedFoldFunction ==
+    FoldFunction(
+        LAMBDA a, acc1:
+            acc1 + FoldFunction(
+                LAMBDA b, acc2:
+                    acc2 + FoldFunction(LAMBDA c, acc3: acc3 + c, 0, f),
+                0,
+                f),
+        0,
+        f) = 64000
+
+InvNestedMixed ==
+    MapThenFoldSet(
+        LAMBDA a, acc1: acc1 + a,
+        0,
+        LAMBDA i:
+            FoldFunction(
+                LAMBDA b, acc2:
+                    acc2 + FoldSeq(LAMBDA c, acc3: acc3 + c, 0, s),
+                0,
+                f),
+        MinChoose,
+        1..Len(s)) = 64000
+"#,
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANTS InvNestedFoldSeq InvNestedFoldFunction InvNestedMixed\nCHECK_DEADLOCK FALSE\n";
+    let base = load_spec(&src, &[], cfg);
+    let (layout, def_shapes) = speculate_layout_and_defs(&base, false);
+
+    let start = Instant::now();
+    let mut lw = Lowerer::with_typing(&base.ip, Typing::with_defs(layout.clone(), &def_shapes));
+    let init = lw.lower_init(base.init_expr()).expect("Init lowers");
+    let actions: Vec<_> = base.actions().iter().map(|a| lw.lower_action(a).ok()).collect();
+    let invariants: Vec<_> = base.invariant_exprs().iter().zip(base.invariant_names()).map(|(e, n)| lw.lower_pred(n, e)).collect();
+    let typing = lw.into_typing();
+    verify::Program::new(&typing, Some(&init), &actions, &invariants, &[]).expect("valid IR for nested folds");
+    let lower_elapsed = start.elapsed();
+    assert!(lower_elapsed < Duration::from_secs(2), "3-deep 40-element nested folds took {lower_elapsed:?} to lower (expected < 2s)");
+
+    // Verify full execution across `-interp`, closure IR, JIT, C, and
+    // `TLX_PARANOID=1` agrees on `Outcome::Ok`.
+    assert_explore_all_backends_and_paranoid(&base, &layout, &def_shapes, "3-deep nested folds", Some(&Outcome::Ok));
 }

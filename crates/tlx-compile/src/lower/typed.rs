@@ -107,7 +107,7 @@ impl Lowerer<'_> {
             H::Builtin { op: FoldFunction | FoldSeq, args } => self.typed_fold_function(args, env, st),
             H::Builtin { op: op @ (SetMax | SetMin), args } => self.typed_set_extremum(*op == SetMax, &args[0], env, st),
             H::Builtin { op: SubSeq, args } if !overridden(SubSeq) => self.typed_subseq(&args[0], &args[1], &args[2], env, st),
-            H::SetMap { expr: f, bounds } => self.typed_set_map(f, bounds, env, st),
+            H::SetMap { expr: f, bounds } => self.with_guarded_branch(true, |this| this.typed_set_map(f, bounds, env, st)),
             H::FnApp { func, args } if args.len() == 1 => Some(self.typed_fn_app(func, &args[0], env, st)),
             H::FnApp { func, args } => {
                 if let Some(x) = self.inline_fn_def(func, args, env, st) {
@@ -126,7 +126,7 @@ impl Lowerer<'_> {
                 self.apply_product(f, comps)
             }
             H::Except { base, updates } => self.typed_except(base, updates, env, st),
-            H::FnConstruct { bounds, body } => self.typed_fn_construct(bounds, body, env, st),
+            H::FnConstruct { bounds, body } => self.with_guarded_branch(true, |this| this.typed_fn_construct(bounds, body, env, st)),
             H::SetEnum(es) if !es.is_empty() => self.typed_set_enum(es, env, st),
             H::Tuple(es) if !es.is_empty() => {
                 let comps: Vec<(Option<tlx_value::Sym>, hir::Expr)> = es.iter().map(|e| (None, e.clone())).collect();
@@ -151,17 +151,19 @@ impl Lowerer<'_> {
             // `Lowerer::lower_live_action_in` (`!(v' = v) && A`).
             H::BoxAction { action, sub } if !st.init && !self.primed => {
                 let a = self.bool_expr(action, env, st);
-                let u = self.unchanged_typed(sub, env, st);
+                let u = self.with_guarded_branch(true, |this| this.unchanged_typed(sub, env, st));
                 Some(or(vec![a, u]))
             }
             H::AngleAction { action, sub } if !st.init && !self.primed => {
                 let a = self.bool_expr(action, env, st);
-                let u = self.unchanged_typed(sub, env, st);
+                let u = self.with_guarded_branch(true, |this| this.unchanged_typed(sub, env, st));
                 Some(and(vec![a, not(u)]))
             }
             H::If { cond, then, els } => Some(self.typed_if(cond, then, els, env, st, mode)),
             H::Case { arms, other } => Some(self.typed_case(arms, other.as_ref(), env, st, mode)),
-            H::SetFilter { bound, pred } if binders::single_binder(bound) => self.typed_filter(bound, pred, env, st, mode),
+            H::SetFilter { bound, pred } if binders::single_binder(bound) => {
+                self.with_guarded_branch(true, |this| this.typed_filter(bound, pred, env, st, mode))
+            }
             H::Builtin { op: op @ (In | NotIn), args } => {
                 let m = self.typed_in(&args[0], &args[1], env, st);
                 Some(if *op == NotIn { not(to_bool(m)) } else { m })
@@ -283,18 +285,20 @@ impl Lowerer<'_> {
         // constructor in the other branch's encoding, which a constructor of
         // its own choosing would not match. (Only a shape of the layout:
         // values of a state variable's shape fit it.)
-        let (t, f) = if self.builds(then, &plan.then_env, 4) && !self.constructs(els, &plan.else_env) {
-            let f = let_in(plan.else_lets.into_iter().rev(), self.expr_with_mode(els, &plan.else_env, st, mode));
-            let t_body = match f.ty {
-                Ty::Enc(sid) if self.typing.in_layout(sid) => self.expr_as_mode(then, f.ty, &plan.then_env, st, mode),
-                _ => self.expr_with_mode(then, &plan.then_env, st, mode),
-            };
-            (let_in(plan.then_lets.into_iter().rev(), t_body), f)
-        } else {
-            let t = let_in(plan.then_lets.into_iter().rev(), self.expr_with_mode(then, &plan.then_env, st, mode));
-            let f = let_in(plan.else_lets.into_iter().rev(), self.expr_as_mode(els, t.ty, &plan.else_env, st, mode));
-            (t, f)
-        };
+        let (t, f) = self.with_guarded_branch(true, |this| {
+            if this.builds(then, &plan.then_env, 4) && !this.constructs(els, &plan.else_env) {
+                let f = let_in(plan.else_lets.into_iter().rev(), this.expr_with_mode(els, &plan.else_env, st, mode));
+                let t_body = match f.ty {
+                    Ty::Enc(sid) if this.typing.in_layout(sid) => this.expr_as_mode(then, f.ty, &plan.then_env, st, mode),
+                    _ => this.expr_with_mode(then, &plan.then_env, st, mode),
+                };
+                (let_in(plan.then_lets.into_iter().rev(), t_body), f)
+            } else {
+                let t = let_in(plan.then_lets.into_iter().rev(), this.expr_with_mode(then, &plan.then_env, st, mode));
+                let f = let_in(plan.else_lets.into_iter().rev(), this.expr_as_mode(els, t.ty, &plan.else_env, st, mode));
+                (t, f)
+            }
+        });
         let (t, f) = self.unify_branches(t, f, mode);
         let_in(plan.outer_lets.into_iter().rev(), Expr::new(t.ty, ExprKind::If(plan.cond, t, f)))
     }
@@ -313,7 +317,7 @@ impl Lowerer<'_> {
         let mut live = Vec::with_capacity(arms.len());
         for (g, v) in arms {
             let mark = self.frame.snapshot();
-            let c = self.bool_expr(g, env, st);
+            let c = self.with_guarded_branch(!live.is_empty(), |this| this.bool_expr(g, env, st));
             if self.expr_unwind {
                 return (Vec::new(), None);
             }
@@ -338,12 +342,13 @@ impl Lowerer<'_> {
         if self.expr_unwind {
             return Expr::new(Ty::Val, ExprKind::Fail("expression lowering unwind".into()));
         }
+        let guarded = !arms.is_empty();
         let mut acc = match other {
-            Some(o) => self.expr_with_mode(o, env, st, mode),
+            Some(o) => self.with_guarded_branch(guarded, |this| this.expr_with_mode(o, env, st, mode)),
             None => Expr::new(Ty::Val, ExprKind::Fail("No CASE arm is true.".into())),
         };
         for (c, v) in arms.into_iter().rev() {
-            let t = self.expr_with_mode(v, env, st, mode);
+            let t = self.with_guarded_branch(true, |this| this.expr_with_mode(v, env, st, mode));
             let (t, f) = self.unify_branches(t, acc, mode);
             acc = Expr::new(t.ty, ExprKind::If(c, t, f));
         }
@@ -355,22 +360,24 @@ impl Lowerer<'_> {
     fn typed_set_extremum(&mut self, max: bool, s: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
         let (p, penv) = self.peel(s, env)?;
         let H::SetEnum(es) = &*p.kind else { return self.encoded_set_extremum(max, s, env, st) };
-        let mut acc: Option<Expr> = None;
-        for e in es {
-            let x = self.expr(e, &penv, st);
-            let x = self.as_int(x).ok()?;
-            acc = Some(match acc {
-                None => x,
-                Some(m) => {
-                    let (x, bx) = self.share(x);
-                    let (m, bm) = self.share(m);
-                    let better = Expr::new(Ty::Bool, ExprKind::IntCmp(if max { CmpOp::Gt } else { CmpOp::Lt }, x.clone(), m.clone()));
-                    let pick = Expr::new(Ty::Int, ExprKind::If(better, x, m));
-                    let_in(bx.into_iter().chain(bm), pick)
-                }
-            });
-        }
-        acc
+        self.try_speculative(|this| {
+            let mut acc: Option<Expr> = None;
+            for e in es {
+                let x = this.expr(e, &penv, st);
+                let x = this.as_int(x).ok()?;
+                acc = Some(match acc {
+                    None => x,
+                    Some(m) => {
+                        let (x, bx) = this.share(x);
+                        let (m, bm) = this.share(m);
+                        let better = Expr::new(Ty::Bool, ExprKind::IntCmp(if max { CmpOp::Gt } else { CmpOp::Lt }, x.clone(), m.clone()));
+                        let pick = Expr::new(Ty::Int, ExprKind::If(better, x, m));
+                        let_in(bx.into_iter().chain(bm), pick)
+                    }
+                });
+            }
+            acc
+        })
     }
 
     /// `IsInjective(f)` (Functions) of an encoded fixed-domain function,
@@ -378,58 +385,62 @@ impl Lowerer<'_> {
     /// order of the domain (as the Java override does).
     fn typed_is_injective(&mut self, f: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
         const MAX_SLOTS: usize = 16;
-        let x = self.expr(f, env, st);
-        let x = self.encode_const_fn(x);
-        let shape = self.shape_of(x.ty)?.clone();
-        if !matches!(shape, Shape::Fcn { .. } | Shape::Tuple(_) | Shape::Record(_)) {
-            return None;
-        }
-        let slots = self.slots(&shape)?;
-        if slots.len() > MAX_SLOTS {
-            return None;
-        }
-        let dom = Value::set_from(slots.iter().map(|(d, _, _)| d.clone()).collect()).ok()?;
-        let (x, bind) = self.share(x);
-        let mut vals = Vec::with_capacity(slots.len());
-        for k in tlx_value::ops::enumerate_normalized(&dom).ok()? {
-            let (_, loc, sh) = slots.iter().find(|(d, _, _)| *d == k)?;
-            let ssid = self.sid(sh);
-            vals.push(Expr::new(Ty::Enc(ssid), ExprKind::Slice { base: x.clone(), loc: *loc }));
-        }
-        let mut distinct = Vec::new();
-        for (i, a) in vals.iter().enumerate() {
-            for b in &vals[i + 1..] {
-                distinct.push(not(self.typed_eq(a.clone(), b.clone())));
+        self.try_speculative(|this| {
+            let x = this.expr(f, env, st);
+            let x = this.encode_const_fn(x);
+            let shape = this.shape_of(x.ty)?.clone();
+            if !matches!(shape, Shape::Fcn { .. } | Shape::Tuple(_) | Shape::Record(_)) {
+                return None;
             }
-        }
-        let r = if distinct.is_empty() { bool_lit(true) } else { and(distinct) };
-        Some(let_in(bind, r))
+            let slots = this.slots(&shape)?;
+            if slots.len() > MAX_SLOTS {
+                return None;
+            }
+            let dom = Value::set_from(slots.iter().map(|(d, _, _)| d.clone()).collect()).ok()?;
+            let (x, bind) = this.share(x);
+            let mut vals = Vec::with_capacity(slots.len());
+            for k in tlx_value::ops::enumerate_normalized(&dom).ok()? {
+                let (_, loc, sh) = slots.iter().find(|(d, _, _)| *d == k)?;
+                let ssid = this.sid(sh);
+                vals.push(Expr::new(Ty::Enc(ssid), ExprKind::Slice { base: x.clone(), loc: *loc }));
+            }
+            let mut distinct = Vec::new();
+            for (i, a) in vals.iter().enumerate() {
+                for b in &vals[i + 1..] {
+                    distinct.push(not(this.typed_eq(a.clone(), b.clone())));
+                }
+            }
+            let r = if distinct.is_empty() { bool_lit(true) } else { and(distinct) };
+            Some(let_in(bind, r))
+        })
     }
 
     /// `Max(S)` / `Min(S)` of an encoded set of integers: the element not
     /// less (greater) than any other (as the module defines it; an empty
     /// set is a CHOOSE error, reported by the interpreter).
     fn encoded_set_extremum(&mut self, max: bool, s: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
-        let x = self.expr(s, env, st);
-        let x = self.set_operand(x);
-        let Some(Shape::Set { elem, .. }) = self.shape_of(x.ty) else { return None };
-        if !matches!(**elem, Shape::Int { .. }) {
-            return None;
-        }
-        let (x, bind) = self.share(x);
-        let (outer, ety) = self.typed_iter_in(x.clone(), true);
-        let (inner, _) = self.typed_iter_in(x, true);
-        if !outer.is_typed_source() || !inner.is_typed_source() {
-            return None;
-        }
-        let (t1, t2) = (self.temp(ety), self.temp(ety));
-        let a = self.as_int(temp_ref(ety, t1)).ok()?;
-        let b = self.as_int(temp_ref(ety, t2)).ok()?;
-        let cmp = Expr::new(Ty::Bool, ExprKind::IntCmp(if max { CmpOp::Ge } else { CmpOp::Le }, a, b));
-        let all = Expr::new(Ty::Bool, ExprKind::Forall { bind: t2, set: inner, body: cmp });
-        let pick = Expr::new(ety, ExprKind::Choose { bind: t1, set: outer, body: all });
-        let r = self.as_int(pick).ok()?;
-        Some(let_in(bind, r))
+        self.try_speculative(|this| {
+            let x = this.expr(s, env, st);
+            let x = this.set_operand(x);
+            let Some(Shape::Set { elem, .. }) = this.shape_of(x.ty) else { return None };
+            if !matches!(**elem, Shape::Int { .. }) {
+                return None;
+            }
+            let (x, bind) = this.share(x);
+            let (outer, ety) = this.typed_iter_in(x.clone(), true);
+            let (inner, _) = this.typed_iter_in(x, true);
+            if !outer.is_typed_source() || !inner.is_typed_source() {
+                return None;
+            }
+            let (t1, t2) = (this.temp(ety), this.temp(ety));
+            let a = this.as_int(temp_ref(ety, t1)).ok()?;
+            let b = this.as_int(temp_ref(ety, t2)).ok()?;
+            let cmp = Expr::new(Ty::Bool, ExprKind::IntCmp(if max { CmpOp::Ge } else { CmpOp::Le }, a, b));
+            let all = Expr::new(Ty::Bool, ExprKind::Forall { bind: t2, set: inner, body: cmp });
+            let pick = Expr::new(ety, ExprKind::Choose { bind: t1, set: outer, body: all });
+            let r = this.as_int(pick).ok()?;
+            Some(let_in(bind, r))
+        })
     }
 
     /// `(constant value, other side)` when one side of `=` is a constant
@@ -447,16 +458,18 @@ impl Lowerer<'_> {
     }
 
     fn eq_const_into(&mut self, k: &Value, other: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
-        // Tuples as sequences: the other side may be a sequence of another
-        // capacity (or a tuple literal, which a sequence holds as well).
-        let shape = seqify(&self.fit_shape(std::slice::from_ref(k))?);
-        let sid = self.sid(&shape);
-        let c = self.const_words(k, sid)?;
-        let x = self.expr_into(other, env, st, sid);
-        if x.ty != Ty::Enc(sid) {
-            return None;
-        }
-        Some(eq(x, c))
+        self.try_speculative(|this| {
+            // Tuples as sequences: the other side may be a sequence of another
+            // capacity (or a tuple literal, which a sequence holds as well).
+            let shape = seqify(&this.fit_shape(std::slice::from_ref(k))?);
+            let sid = this.sid(&shape);
+            let c = this.const_words(k, sid)?;
+            let x = this.expr_into(other, env, st, sid);
+            if x.ty != Ty::Enc(sid) {
+                return None;
+            }
+            Some(eq(x, c))
+        })
     }
 
     /// Bring two conditional branches to one representation.
