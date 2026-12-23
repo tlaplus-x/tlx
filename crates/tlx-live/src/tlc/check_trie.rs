@@ -30,6 +30,11 @@ const MAX_CHECK_IMPS: usize = 262_144;
 /// tableau row's check extraction before returning [`LiveLimitError`] (`CODE-15`).
 pub(super) const MAX_CHECK_ROW_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum cumulative retained bytes of tableau-extracted `check_action`
+/// expressions (including deduplication set storage) across the whole schedule
+/// before returning [`LiveLimitError`] (`CODE-15`).
+pub(super) const MAX_CHECK_ACTION_BYTES: usize = 16 * 1024 * 1024;
+
 /// Startup resource budget for check-trie extraction (`CODE-15`).
 ///
 /// Charges storage *before* allocating or cloning particles so wide irreducible
@@ -257,5 +262,130 @@ impl TrieBuilder {
 
     pub(super) fn finish(self) -> StateCheckTrie {
         self.trie
+    }
+}
+
+/// Per-state or per-step memoization of evaluated atom booleans, stored inline
+/// as two `u64` bitmasks for `<= 64` atoms (zero heap allocation) and spilling
+/// to a `Vec<Option<bool>>` for larger atom tables.
+#[derive(Clone, Debug)]
+pub enum AtomMemo {
+    Inline { known: u64, value: u64 },
+    Heap(Vec<Option<bool>>),
+}
+
+impl Default for AtomMemo {
+    fn default() -> Self {
+        Self::Inline { known: 0, value: 0 }
+    }
+}
+
+impl AtomMemo {
+    /// Allocate a memo sized for `n` atoms without heap allocation when `n <= 64`.
+    pub fn new(n: usize) -> Self {
+        if n <= 64 {
+            Self::Inline { known: 0, value: 0 }
+        } else {
+            Self::Heap(vec![None; n])
+        }
+    }
+
+    /// Ensure this memo can store indices `0..n` while retaining already-cached
+    /// entries.
+    #[inline]
+    pub fn ensure(&mut self, n: usize) {
+        if n <= 64 {
+            return;
+        }
+        match self {
+            Self::Inline { known, value } => {
+                let (k, v) = (*known, *value);
+                let mut vec = vec![None; n];
+                for (i, slot) in vec.iter_mut().enumerate().take(64) {
+                    if (k >> i) & 1 != 0 {
+                        *slot = Some((v >> i) & 1 != 0);
+                    }
+                }
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(v) => {
+                if v.len() < n {
+                    v.resize(n, None);
+                }
+            }
+        }
+    }
+
+    /// Clear all cached entries while retaining any existing heap buffer.
+    #[inline]
+    pub fn clear(&mut self) {
+        match self {
+            Self::Inline { known, value } => {
+                *known = 0;
+                *value = 0;
+            }
+            Self::Heap(v) => v.fill(None),
+        }
+    }
+
+    #[inline]
+    pub fn get(&self, i: usize) -> Option<bool> {
+        match self {
+            Self::Inline { known, value } => (i < 64 && (known >> i) & 1 != 0).then(|| (value >> i) & 1 != 0),
+            Self::Heap(v) => v.get(i).copied().flatten(),
+        }
+    }
+
+    #[inline]
+    pub fn set(&mut self, i: usize, b: bool) {
+        if i >= 64 {
+            self.ensure(i + 1);
+        }
+        match self {
+            Self::Inline { known, value } => {
+                let bit = 1u64 << i;
+                *known |= bit;
+                if b {
+                    *value |= bit;
+                } else {
+                    *value &= !bit;
+                }
+            }
+            Self::Heap(v) => {
+                if i >= v.len() {
+                    v.resize(i + 1, None);
+                }
+                v[i] = Some(b);
+            }
+        }
+    }
+
+    /// Pack the cached true bits for atoms `0..n` into `n.div_ceil(64)` `u64`
+    /// words (unreached atoms remain 0).
+    #[inline]
+    pub fn to_bits(&self, n: usize) -> Vec<u64> {
+        if n == 0 {
+            return Vec::new();
+        }
+        match self {
+            Self::Inline { value, .. } => {
+                if n <= 64 {
+                    vec![*value]
+                } else {
+                    let mut out = vec![0u64; n.div_ceil(64)];
+                    out[0] = *value;
+                    out
+                }
+            }
+            Self::Heap(v) => {
+                let mut out = vec![0u64; n.div_ceil(64)];
+                for (i, &b) in v.iter().take(n).enumerate() {
+                    if b == Some(true) {
+                        out[i / 64] |= 1 << (i % 64);
+                    }
+                }
+                out
+            }
+        }
     }
 }

@@ -1,6 +1,6 @@
 use tlx_base::hash::FxSet;
 
-use super::check_trie::{CheckBudget, LiveLimitError, StateCheckTrie, TrieBuilder};
+use super::check_trie::{CheckBudget, LiveLimitError, StateCheckTrie, TrieBuilder, MAX_CHECK_ACTION_BYTES};
 use crate::{Bits, Fairness, Ltl};
 
 // ---------------------------------------------------------------------------
@@ -265,15 +265,27 @@ fn unwrap_single(mut f: &F) -> &F {
     f
 }
 
+/// Extract `(body, is_action_level)` from a simplified top-level PEM leaf
+/// (`<>[]body` or `[]<>body` with `body` free of temporal operators).
+fn pem_body(c: &F) -> Option<(&F, bool)> {
+    match unwrap_single(c) {
+        F::Even(x) => match unwrap_single(x) {
+            F::All(y) if y.level() < TEMPORAL_LEVEL => Some((y, y.level() == ACTION_LEVEL)),
+            _ => None,
+        },
+        F::All(x) => match unwrap_single(x) {
+            F::Even(y) if y.level() <= ACTION_LEVEL => Some((y, y.level() == ACTION_LEVEL)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Whether a simplified top-level conjunct `c` is a cycle condition (`<>[]A`
 /// or `[]<>A` with `A` free of temporal operators) rather than a tableau
 /// formula (`solutions`).
 pub(super) fn is_pem(c: &F) -> bool {
-    match unwrap_single(c) {
-        F::Even(x) => matches!(unwrap_single(x), F::All(y) if y.level() < TEMPORAL_LEVEL),
-        F::All(x) => matches!(unwrap_single(x), F::Even(y) if y.level() <= ACTION_LEVEL),
-        _ => false,
-    }
+    pem_body(c).is_some()
 }
 
 /// Flatten `Or` children, collect `[]<>A` disjuncts by moving their boxed
@@ -462,31 +474,259 @@ fn prepare_tableau_rows(prop: &Ltl, fairness: &[Fairness]) -> Option<F> {
     (h != F::Bool(true)).then_some(h)
 }
 
-/// Visit every literal `(action, atom)` in `f` in pre-order.
-fn visit_lits(f: &F, visit: &mut impl FnMut(bool, u32)) {
-    match f {
-        F::Bool(_) => {}
-        &F::Lit { action, atom, .. } => visit(action, atom),
-        F::And(xs) | F::Or(xs) => xs.iter().for_each(|x| visit_lits(x, visit)),
-        F::All(x) | F::Even(x) => visit_lits(x, visit),
+/// Propositional short-circuiting check expression for TLC's `OrderOfSolution`
+/// `checkState` and `checkAction` schedules (`LNDisj.eval`, `LNConj.eval`,
+/// `LNNeg.eval`) and guarded tableau-particle action literals.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CheckExpr {
+    Bool(bool),
+    State(u32),
+    Action(u32),
+    Not(Box<CheckExpr>),
+    And(Vec<CheckExpr>),
+    Or(Vec<CheckExpr>),
+}
+
+impl CheckExpr {
+    pub(super) fn from_f(f: &F) -> Self {
+        match f {
+            F::Bool(b) => CheckExpr::Bool(*b),
+            &F::Lit { action, atom, pos } => {
+                let leaf = if action { CheckExpr::Action(atom) } else { CheckExpr::State(atom) };
+                if pos {
+                    leaf
+                } else {
+                    CheckExpr::Not(Box::new(leaf))
+                }
+            }
+            F::And(xs) if xs.len() == 1 => Self::from_f(&xs[0]),
+            F::Or(xs) if xs.len() == 1 => Self::from_f(&xs[0]),
+            F::And(xs) => CheckExpr::And(xs.iter().map(Self::from_f).collect()),
+            F::Or(xs) => CheckExpr::Or(xs.iter().map(Self::from_f).collect()),
+            F::All(_) | F::Even(_) => unreachable!("temporal operator in propositional CheckExpr"),
+        }
+    }
+
+    /// Build a conjunction `And([state_lits..., action_lits...])` for a tableau
+    /// particle's guarded action-predicate check.
+    pub(super) fn from_particle_lits(state_lits: &[(u32, bool)], action_lits: &[(u32, bool)]) -> Self {
+        let lit = |action: bool, atom: u32, pos: bool| {
+            let leaf = if action { CheckExpr::Action(atom) } else { CheckExpr::State(atom) };
+            if pos {
+                leaf
+            } else {
+                CheckExpr::Not(Box::new(leaf))
+            }
+        };
+        let total = state_lits.len() + action_lits.len();
+        debug_assert!(total > 0, "empty particle action check");
+        if total == 1 {
+            return if let Some(&(atom, pos)) = action_lits.first() {
+                lit(true, atom, pos)
+            } else {
+                let (atom, pos) = state_lits[0];
+                lit(false, atom, pos)
+            };
+        }
+        let mut xs = Vec::with_capacity(total);
+        for &(atom, pos) in state_lits {
+            xs.push(lit(false, atom, pos));
+        }
+        for &(atom, pos) in action_lits {
+            xs.push(lit(true, atom, pos));
+        }
+        CheckExpr::And(xs)
+    }
+
+    /// Evaluate left-to-right with propositional short-circuiting (`And` stops
+    /// on `false`, `Or` stops on `true`).
+    pub fn eval<E>(
+        &self,
+        eval_state: &mut impl FnMut(u32) -> Result<bool, E>,
+        eval_action: &mut impl FnMut(u32) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        match self {
+            CheckExpr::Bool(b) => Ok(*b),
+            &CheckExpr::State(a) => eval_state(a),
+            &CheckExpr::Action(a) => eval_action(a),
+            CheckExpr::Not(x) => Ok(!x.eval(eval_state, eval_action)?),
+            CheckExpr::And(xs) => {
+                for x in xs {
+                    if !x.eval(eval_state, eval_action)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            CheckExpr::Or(xs) => {
+                for x in xs {
+                    if x.eval(eval_state, eval_action)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Append every state- and action-atom index referenced in this expression.
+    pub fn collect_atoms(&self, states: &mut Vec<u32>, actions: &mut Vec<u32>) {
+        match self {
+            CheckExpr::Bool(_) => {}
+            &CheckExpr::State(a) => states.push(a),
+            &CheckExpr::Action(a) => actions.push(a),
+            CheckExpr::Not(x) => x.collect_atoms(states, actions),
+            CheckExpr::And(xs) | CheckExpr::Or(xs) => {
+                for x in xs {
+                    x.collect_atoms(states, actions);
+                }
+            }
+        }
+    }
+
+    /// Append every action-atom index whose truth value controls whether a
+    /// later operand of an enclosing `And` or `Or` is evaluated (any `Action`
+    /// atom in a non-tail position of a junction).
+    pub fn collect_guard_actions(&self, out: &mut Vec<u32>) {
+        self.collect_guard_actions_in(true, out);
+    }
+
+    fn collect_guard_actions_in(&self, is_tail: bool, out: &mut Vec<u32>) {
+        match self {
+            CheckExpr::Bool(_) | CheckExpr::State(_) => {}
+            &CheckExpr::Action(a) => {
+                if !is_tail {
+                    out.push(a);
+                }
+            }
+            CheckExpr::Not(x) => x.collect_guard_actions_in(is_tail, out),
+            CheckExpr::And(xs) | CheckExpr::Or(xs) => {
+                if let Some((last, init)) = xs.split_last() {
+                    for x in init {
+                        x.collect_guard_actions_in(false, out);
+                    }
+                    last.collect_guard_actions_in(is_tail, out);
+                }
+            }
+        }
+    }
+
+    /// Remap every state- and action-atom index in place via bijective maps.
+    pub fn remap_atoms(&mut self, state_map: &[u32], action_map: &[u32]) {
+        match self {
+            CheckExpr::Bool(_) => {}
+            CheckExpr::State(a) => *a = state_map[*a as usize],
+            CheckExpr::Action(a) => *a = action_map[*a as usize],
+            CheckExpr::Not(x) => x.remap_atoms(state_map, action_map),
+            CheckExpr::And(xs) | CheckExpr::Or(xs) => {
+                for x in xs {
+                    x.remap_atoms(state_map, action_map);
+                }
+            }
+        }
+    }
+
+    /// Whether every stored state- and action-atom index is strictly in bounds.
+    pub fn all_atoms_lt(&self, n_states: usize, n_actions: usize) -> bool {
+        match self {
+            CheckExpr::Bool(_) => true,
+            &CheckExpr::State(a) => (a as usize) < n_states,
+            &CheckExpr::Action(a) => (a as usize) < n_actions,
+            CheckExpr::Not(x) => x.all_atoms_lt(n_states, n_actions),
+            CheckExpr::And(xs) | CheckExpr::Or(xs) => xs.iter().all(|x| x.all_atoms_lt(n_states, n_actions)),
+        }
+    }
+
+    /// Approximate retained footprint in bytes of one [`CheckExpr`] tree
+    /// (inline node, boxed `Not` children, and `And`/`Or` `Vec` buffers).
+    pub(super) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>().saturating_add(self.heap_bytes())
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            CheckExpr::Bool(_) | CheckExpr::State(_) | CheckExpr::Action(_) => 0,
+            CheckExpr::Not(x) => std::mem::size_of::<Self>().saturating_add(x.heap_bytes()),
+            CheckExpr::And(xs) | CheckExpr::Or(xs) => xs
+                .capacity()
+                .max(xs.len())
+                .saturating_mul(std::mem::size_of::<Self>())
+                .saturating_add(xs.iter().fold(0usize, |acc, x| acc.saturating_add(x.heap_bytes()))),
+        }
     }
 }
 
-/// Visit every literal inside top-level PEM leaves (`[]<>A` / `<>[]A`) of a
-/// `merge_ae_or`-normalized formula `f`.
-fn visit_pem_lits(f: &F, visit: &mut impl FnMut(bool, u32)) {
-    match f {
-        F::And(xs) | F::Or(xs) => xs.iter().for_each(|x| visit_pem_lits(x, visit)),
-        c if is_pem(c) => visit_lits(c, visit),
-        _ => {}
+/// Deduplicating sink for `check_action` expressions collected from PEMs and
+/// reachable static tableau particles, with a cumulative retained-storage
+/// allowance across the whole schedule (`CODE-15`).
+pub(super) struct ActionCheckSink<'a> {
+    check_action: &'a mut Vec<CheckExpr>,
+    seen: &'a mut FxSet<CheckExpr>,
+    retained_bytes_left: usize,
+}
+
+impl<'a> ActionCheckSink<'a> {
+    pub(super) fn new(check_action: &'a mut Vec<CheckExpr>, seen: &'a mut FxSet<CheckExpr>) -> Self {
+        Self::with_limit(check_action, seen, MAX_CHECK_ACTION_BYTES)
+    }
+
+    pub(super) fn with_limit(check_action: &'a mut Vec<CheckExpr>, seen: &'a mut FxSet<CheckExpr>, retained_bytes_limit: usize) -> Self {
+        Self { check_action, seen, retained_bytes_left: retained_bytes_limit }
+    }
+
+    /// Retain a fairness or PEM action check directly (bounded by input spec size).
+    pub(super) fn push_unbounded(&mut self, expr: CheckExpr) {
+        if matches!(expr, CheckExpr::Bool(_)) || self.seen.contains(&expr) {
+            return;
+        }
+        self.seen.insert(expr.clone());
+        self.check_action.push(expr);
+    }
+
+    /// Retain a tableau-extracted action check, charging its deep footprint
+    /// (both `check_action` and `seen` copies, including boxed children)
+    /// against the sink's cumulative retained-storage allowance before
+    /// retaining it. Duplicates cost nothing.
+    pub(super) fn push_tableau(&mut self, expr: CheckExpr) -> Result<(), LiveLimitError> {
+        if matches!(expr, CheckExpr::Bool(_)) || self.seen.contains(&expr) {
+            return Ok(());
+        }
+        let bytes = expr.retained_bytes().saturating_mul(2);
+        if bytes > self.retained_bytes_left {
+            self.retained_bytes_left = 0;
+            return Err(LiveLimitError);
+        }
+        self.retained_bytes_left -= bytes;
+        self.seen.insert(expr.clone());
+        self.check_action.push(expr);
+        Ok(())
     }
 }
 
-/// Scheduled state-predicate evaluation plan and exact reachable atom sets
-/// matching TLC's `LiveCheck`:
-/// - `check_state`: deduplicated state atoms evaluated unconditionally on
-///   every expanded state (`OrderOfSolution.checkState` + fairness `enabled`),
-///   in first-occurrence order.
+/// Visit every top-level PEM leaf (`[]<>body` / `<>[]body`) of a
+/// `merge_ae_or`-normalized formula `f` in left-to-right order.
+fn visit_pem_checks(f: &F, visit: &mut impl FnMut(&F, bool)) {
+    if let Some((body, is_action)) = pem_body(f) {
+        visit(body, is_action);
+        return;
+    }
+    if let F::And(xs) | F::Or(xs) = f {
+        for x in xs {
+            visit_pem_checks(x, visit);
+        }
+    }
+}
+
+/// Scheduled state- and action-predicate evaluation plan and exact reachable
+/// atom sets matching TLC's `LiveCheck`:
+/// - `check_state`: deduplicated propositional [`CheckExpr`] trees evaluated
+///   with left-to-right short-circuiting on every expanded state
+///   (`OrderOfSolution.checkState` + strong fairness `<>[]~enabled`), in
+///   first-occurrence order.
+/// - `check_action`: deduplicated propositional [`CheckExpr`] trees evaluated
+///   with left-to-right short-circuiting on every outgoing step `(s, t)` and
+///   `(s, s)` (`OrderOfSolution.checkAction`, weak/strong fairness, and
+///   state-guarded tableau action literals), in first-occurrence order.
 /// - `tableau`: prefix-shared [`StateCheckTrie`] over ordered `(atom, positive)`
 ///   state-literal checks for every reachable static `TBGraphNode` across all
 ///   properties' tableaux, evaluated depth-first with short-circuiting.
@@ -495,48 +735,74 @@ fn visit_pem_lits(f: &F, visit: &mut impl FnMut(bool, u32)) {
 ///   particles (before `FALSE`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveChecks {
-    pub check_state: Vec<u32>,
+    pub check_state: Vec<CheckExpr>,
+    pub check_action: Vec<CheckExpr>,
     pub tableau: StateCheckTrie,
     pub referenced_states: Vec<u32>,
     pub referenced_actions: Vec<u32>,
 }
 
 impl LiveChecks {
-    /// Remap every stored state-atom index in place via a bijective `map`.
-    pub fn remap_state_atoms(&mut self, map: &[u32]) {
-        for atom in &mut self.check_state {
-            *atom = map[*atom as usize];
+    /// Remap every stored state- and action-atom index in place via bijective
+    /// maps.
+    pub fn remap_atoms(&mut self, state_map: &[u32], action_map: &[u32]) {
+        for expr in &mut self.check_state {
+            expr.remap_atoms(state_map, action_map);
         }
-        self.tableau.remap_atoms(map);
+        for expr in &mut self.check_action {
+            expr.remap_atoms(state_map, action_map);
+        }
+        self.tableau.remap_atoms(state_map);
         for atom in &mut self.referenced_states {
-            *atom = map[*atom as usize];
+            *atom = state_map[*atom as usize];
         }
         self.referenced_states.sort_unstable();
+        for atom in &mut self.referenced_actions {
+            *atom = action_map[*atom as usize];
+        }
+        self.referenced_actions.sort_unstable();
+    }
+
+    /// Whether every stored state- and action-atom index is strictly in bounds.
+    pub fn all_atoms_lt(&self, n_states: usize, n_actions: usize) -> bool {
+        self.check_state.iter().all(|e| e.all_atoms_lt(n_states, n_actions))
+            && self.check_action.iter().all(|e| e.all_atoms_lt(n_states, n_actions))
+            && self.tableau.all_atoms_lt(n_states)
     }
 }
 
-/// Compute TLC's exact state-predicate evaluation schedule and reachable atom
-/// sets for `props` under `fairness` in a single tableau traversal.
+/// Compute TLC's exact state- and action-predicate evaluation schedule and
+/// reachable atom sets for `props` under `fairness` in a single traversal.
 ///
-/// For each property, PEM cycle-condition state atoms (`[]<>` / `<>[]`) and
-/// fairness `enabled` atoms go into `check_state` (evaluated unconditionally
-/// on each expanded state). Tableau formulas (`OrderOfSolution.tf`) populate
-/// the prefix-shared `tableau` [`StateCheckTrie`] across every reachable static
-/// `TBGraph` particle (matching `TBGraphNode.isConsistent` short-circuiting),
-/// and simultaneously record reachable action atoms from `FALSE`-free particles.
+/// State-level PEM cycle conditions (`[]<>P`, `<>[]P`) and strong-fairness
+/// `<>[]~enabled` populate `check_state`; action-level PEM cycle conditions
+/// (`[]<>A`, `<>[]A`), weak/strong fairness action clauses, and state-guarded
+/// tableau action literals populate `check_action`. Tableau formulas
+/// (`OrderOfSolution.tf`) populate the prefix-shared `tableau`
+/// [`StateCheckTrie`] across every reachable static `TBGraph` particle.
 ///
 /// Returns `Err(LiveLimitError)` if an irreducible formula exceeds the hard
 /// startup trie-node or closure-step safety bound, never degrading to unguarded
 /// singleton checks (`CODE-04` / `CODE-15`).
 pub fn schedule_checks<'a>(props: impl IntoIterator<Item = &'a Ltl>, fairness: &[Fairness]) -> Result<LiveChecks, LiveLimitError> {
     let mut check_state = Vec::new();
-    let mut seen_check = FxSet::default();
-    let mut action_set = FxSet::default();
-    for f in fairness {
-        if seen_check.insert(f.enabled) {
-            check_state.push(f.enabled);
+    let mut seen_state = FxSet::default();
+    let mut check_action = Vec::new();
+    let mut seen_action = FxSet::default();
+    let mut push_state = |expr: CheckExpr| {
+        if !matches!(expr, CheckExpr::Bool(_)) && seen_state.insert(expr.clone()) {
+            check_state.push(expr);
         }
-        action_set.insert(f.taken);
+    };
+    let mut action_sink = ActionCheckSink::new(&mut check_action, &mut seen_action);
+    for f in fairness {
+        if f.strong {
+            push_state(CheckExpr::Not(Box::new(CheckExpr::State(f.enabled))));
+            action_sink.push_unbounded(CheckExpr::Action(f.taken));
+        } else {
+            action_sink
+                .push_unbounded(CheckExpr::Or(vec![CheckExpr::Not(Box::new(CheckExpr::State(f.enabled))), CheckExpr::Action(f.taken)]));
+        }
     }
     let mut trie_builder = TrieBuilder::new();
     let mut limit_err: Option<LiveLimitError> = None;
@@ -546,11 +812,12 @@ pub fn schedule_checks<'a>(props: impl IntoIterator<Item = &'a Ltl>, fairness: &
             continue;
         }
         let m = merge_ae_or(g);
-        visit_pem_lits(&m, &mut |action, atom| {
-            if action {
-                action_set.insert(atom);
-            } else if seen_check.insert(atom) {
-                check_state.push(atom);
+        visit_pem_checks(&m, &mut |body, is_action| {
+            let expr = CheckExpr::from_f(body);
+            if is_action {
+                action_sink.push_unbounded(expr);
+            } else {
+                push_state(expr);
             }
         });
         let h = fold_tableau_pems(m);
@@ -559,7 +826,7 @@ pub fn schedule_checks<'a>(props: impl IntoIterator<Item = &'a Ltl>, fairness: &
         }
         let mut budget = CheckBudget::default();
         visit_unique_tableau_rows(&h, |row| {
-            if let Err(err) = super::tableau::collect_row_checks(row, &mut trie_builder, &mut action_set, &mut budget) {
+            if let Err(err) = super::tableau::collect_row_checks(row, &mut trie_builder, &mut action_sink, &mut budget) {
                 limit_err = Some(err);
                 return false;
             }
@@ -570,13 +837,20 @@ pub fn schedule_checks<'a>(props: impl IntoIterator<Item = &'a Ltl>, fairness: &
         }
     }
     let tableau = trie_builder.finish();
-    let mut referenced_states = check_state.clone();
+    let mut referenced_states = Vec::new();
+    let mut referenced_actions = Vec::new();
+    for expr in &check_state {
+        expr.collect_atoms(&mut referenced_states, &mut referenced_actions);
+    }
+    for expr in &check_action {
+        expr.collect_atoms(&mut referenced_states, &mut referenced_actions);
+    }
     tableau.collect_atoms(&mut referenced_states);
     referenced_states.sort_unstable();
     referenced_states.dedup();
-    let mut referenced_actions: Vec<u32> = action_set.into_iter().collect();
     referenced_actions.sort_unstable();
-    Ok(LiveChecks { check_state, tableau, referenced_states, referenced_actions })
+    referenced_actions.dedup();
+    Ok(LiveChecks { check_state, check_action, tableau, referenced_states, referenced_actions })
 }
 
 /// State and action atom indices reachable by TLC for `props` under
@@ -810,6 +1084,7 @@ mod tests {
         let want_body = F::And(vec![F::Lit { action: false, atom: 0, pos: true }, F::Lit { action: true, atom: 0, pos: false }]);
         let want_simplified = F::Even(Box::new(F::All(Box::new(want_body.clone()))));
 
+        let want_action_check = CheckExpr::And(vec![CheckExpr::State(0), CheckExpr::Not(Box::new(CheckExpr::Action(0)))]);
         for prop in [&base, &boxed, &nested] {
             assert_eq!(F::nnf(prop, true).simplify(), want_simplified);
             let sols = solutions(prop, &[]);
@@ -820,7 +1095,8 @@ mod tests {
             assert!(sols[0].pems[0].ae_action.is_empty());
             assert_eq!(sols[0].pems[0].ea, vec![want_body.clone()]);
             let checks = schedule_checks([prop], &[]).unwrap();
-            assert_eq!(checks.check_state, vec![0]);
+            assert!(checks.check_state.is_empty());
+            assert_eq!(checks.check_action, vec![want_action_check.clone()]);
             assert!(checks.tableau.is_empty());
             assert!(tableau_initial_checks([prop], &[]).unwrap().is_empty());
             assert!(!super::super::reports_early(prop, &[]));
@@ -834,7 +1110,11 @@ mod tests {
         assert!(sols[0].tf.is_none());
         assert_eq!(sols[0].pems.len(), 2);
         let conj_checks = schedule_checks([&conj], &[]).unwrap();
-        assert_eq!(conj_checks.check_state, vec![0, 1]);
+        assert!(conj_checks.check_state.is_empty());
+        assert_eq!(
+            conj_checks.check_action,
+            vec![want_action_check.clone(), CheckExpr::And(vec![CheckExpr::State(1), CheckExpr::Not(Box::new(CheckExpr::Action(1)))]),]
+        );
         assert!(conj_checks.tableau.is_empty());
         assert!(tableau_initial_checks([&conj], &[]).unwrap().is_empty());
 
@@ -846,7 +1126,8 @@ mod tests {
         assert_eq!(sols[0].pems.len(), 1);
         assert_eq!(sols[0].pems[0].ea, vec![want_body]);
         let guarded_checks = schedule_checks([&guarded], &[]).unwrap();
-        assert_eq!(guarded_checks.check_state, vec![0]);
+        assert!(guarded_checks.check_state.is_empty());
+        assert_eq!(guarded_checks.check_action, vec![want_action_check]);
         assert_eq!(guarded_checks.tableau, StateCheckTrie::from_particles([[(2, true)]]));
         assert_eq!(tableau_initial_checks([&guarded], &[]).unwrap(), StateCheckTrie::from_particles([[(2, true)]]));
 
@@ -899,7 +1180,33 @@ mod tests {
         // `[]<>b => []<>Q`: pure PEM (`[]<>b /\ <>[]~Q`), both atoms in `check_state`.
         let pem_imp = Ltl::Or(vec![not(al(ev(b))), al(ev(q))]);
         let pem_checks = schedule_checks([&pem_imp], &[]).unwrap();
-        assert_eq!(pem_checks.check_state, vec![0, 1]);
+        assert_eq!(pem_checks.check_state, vec![CheckExpr::State(0), CheckExpr::Not(Box::new(CheckExpr::State(1)))]);
+        assert!(pem_checks.check_action.is_empty());
         assert!(pem_checks.tableau.is_empty());
+    }
+
+    #[test]
+    fn check_expr_collect_guard_actions_keeps_tail_atoms_maskable() {
+        let collect = |expr: &CheckExpr| {
+            let mut out = Vec::new();
+            expr.collect_guard_actions(&mut out);
+            out
+        };
+        let not_expr = |e: CheckExpr| CheckExpr::Not(Box::new(e));
+
+        // Standalone action literals and WF / ~WF keep their action atom in tail position.
+        assert!(collect(&CheckExpr::Action(0)).is_empty());
+        assert!(collect(&not_expr(CheckExpr::Action(0))).is_empty());
+        assert!(collect(&CheckExpr::Or(vec![not_expr(CheckExpr::State(0)), CheckExpr::Action(0)])).is_empty());
+        assert!(collect(&CheckExpr::And(vec![CheckExpr::State(0), not_expr(CheckExpr::Action(0))])).is_empty());
+
+        // Non-tail action atoms in disjunctions, tableau particles, nested junctions, and negations are guards.
+        assert_eq!(collect(&CheckExpr::Or(vec![CheckExpr::Action(0), CheckExpr::Action(1)])), vec![0]);
+        assert_eq!(collect(&CheckExpr::And(vec![CheckExpr::State(0), CheckExpr::Action(1), CheckExpr::Action(2)])), vec![1]);
+        assert_eq!(
+            collect(&CheckExpr::Or(vec![CheckExpr::And(vec![CheckExpr::State(0), CheckExpr::Action(1)]), CheckExpr::Action(2),])),
+            vec![1]
+        );
+        assert_eq!(collect(&CheckExpr::And(vec![not_expr(CheckExpr::Action(3)), CheckExpr::State(0)])), vec![3]);
     }
 }

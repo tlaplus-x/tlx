@@ -316,7 +316,8 @@ impl<'a, M: Model> Concrete<'a, M> {
             roots.extend(rejected_states.iter());
             self.collect_with(hook, force_drop, &roots)
         };
-        let stutter = self.retry_with(|| self.bits.action(s, s), &mut collect_initial, hook)?;
+        let mut memo = tlx_live::AtomMemo::default();
+        let stutter = self.retry_with(|| self.bits.action_in(&mut memo, s, s, None), &mut collect_initial, hook)?;
         let s_tab = self.retry_with(|| self.bits.tableau_bits(s), &mut collect_initial, hook)?;
 
         let mut cut = Vec::with_capacity(rejected_staged.len() + rejected_states.len());
@@ -339,13 +340,13 @@ impl<'a, M: Model> Concrete<'a, M> {
                 r.extend(rejected_states.iter());
                 self.collect_with(hook, force_drop, &r)
             };
-            let step = self.retry_with(|| self.bits.action(s, &t), &mut collect_adm, hook)?;
+            let step = self.retry_with(|| self.bits.action_in(&mut memo, s, &t, None), &mut collect_adm, hook)?;
             let tab = self.retry_with(|| self.bits.tableau_bits(&t), &mut collect_adm, hook)?;
             steps.push(ConcreteStep { fp, bits: tab, state: t, step, action: a });
         }
 
         for tok in rejected_staged {
-            cut.push(self.bits.action_staged(s, tok.as_ref())?);
+            cut.push(self.bits.action_staged_in(&mut memo, s, tok.as_ref())?);
         }
         let mut rem_rej = rejected_states.into_iter();
         while let Some(t) = rem_rej.next() {
@@ -360,7 +361,7 @@ impl<'a, M: Model> Concrete<'a, M> {
                 r.extend(rem_rej.as_slice().iter());
                 self.collect_with(hook, force_drop, &r)
             };
-            cut.push(self.retry_with(|| self.bits.action(s, &t), collect_rej, hook)?);
+            cut.push(self.retry_with(|| self.bits.action_in(&mut memo, s, &t, None), collect_rej, hook)?);
         }
 
         let outs: Vec<&[u64]> = steps.iter().map(|c| c.step.as_slice()).chain(cut.iter().map(|b| b.as_slice())).collect();
@@ -373,7 +374,7 @@ impl<'a, M: Model> Concrete<'a, M> {
             }
             self.collect_with(hook, force_drop, &r)
         };
-        let sbits = self.retry_with(|| self.bits.state(s, &outs), collect_state, hook)?;
+        let sbits = self.retry_with(|| self.bits.state_in(&mut memo, s, &outs), collect_state, hook)?;
         Ok(ConcreteExpansion { bits: sbits, succ: steps })
     }
 

@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use tlx_base::hash::{FpMap, Interner};
 
-pub use tlx_live::{Bits, Csr, Ids, Offsets, SliceBuf, Stutter};
+pub use tlx_live::{AtomMemo, Bits, Csr, Ids, Offsets, SliceBuf, Stutter};
 
 use crate::io::{IoError, MappedArrayBuilder, MappedSlice, MappedWriter, Plain, Spill, SpillMode, SpillVec};
 use crate::model::{ErrorKind, ModelError};
@@ -189,8 +189,23 @@ pub trait AtomBits<S> {
     /// State-atom bits of `s`, given the action-atom bits of its outgoing
     /// steps (for `ENABLED` atoms derived from them).
     fn state(&self, s: &S, out: &[&[u64]]) -> Result<Vec<u64>, ModelError>;
+    /// State-atom bits of `s`, reusing and completing per-source-state memoized
+    /// state-atom verdicts accumulated across `action_in` / `action_staged_in`.
+    fn state_in(&self, memo: &mut AtomMemo, s: &S, out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
+        let _ = memo;
+        self.state(s, out)
+    }
     /// Action-atom bits of the step `s -> t`.
     fn action(&self, s: &S, t: &S) -> Result<Vec<u64>, ModelError>;
+    /// Action-atom bits of the step `s -> t` (with optional `ActionMasks` mask),
+    /// caching source-state atom verdicts of `s` across outgoing steps in `memo`.
+    fn action_in(&self, memo: &mut AtomMemo, s: &S, t: &S, mask: Option<&[u64]>) -> Result<Vec<u64>, ModelError> {
+        let _ = memo;
+        match mask {
+            Some(m) => self.action_only(s, t, m),
+            None => self.action(s, t),
+        }
+    }
     /// Evaluate the state atoms of the tableaux on `t` (TLC evaluates them
     /// on the successors of each state it expands): only whether that fails.
     fn tableau(&self, _t: &S) -> Result<(), ModelError> {
@@ -233,6 +248,11 @@ pub trait AtomBits<S> {
     /// Action-atom bits of `s -> staged` where `staged` came from `stage_state`.
     fn action_staged(&self, _s: &S, _staged: &(dyn std::any::Any + Send + Sync)) -> Result<Vec<u64>, ModelError> {
         unreachable!("action_staged called without stage_state")
+    }
+    /// Action-atom bits of `s -> staged`, reusing `memo` for source state `s`.
+    fn action_staged_in(&self, memo: &mut AtomMemo, s: &S, staged: &(dyn std::any::Any + Send + Sync)) -> Result<Vec<u64>, ModelError> {
+        let _ = memo;
+        self.action_staged(s, staged)
     }
 }
 
@@ -360,6 +380,9 @@ pub(super) struct EdgeRec<'m, S> {
     cur_fps: Vec<u64>,
     cur_pats: Vec<u32>,
     cur_cut: Vec<u32>,
+    /// Per-source-state memo of evaluated state atoms reused across all
+    /// outgoing steps `(s, t)`, `(s, s)`, and `end(s)`.
+    cur_state_memo: AtomMemo,
     /// With `masks`: the actions of the steps in the model, the targets and
     /// actions of the steps leaving it, and scratch space.
     masks: Option<&'m ActionMasks>,
@@ -392,6 +415,7 @@ impl<'m, S> EdgeRec<'m, S> {
             cur_fps: Vec::new(),
             cur_pats: Vec::new(),
             cur_cut: Vec::new(),
+            cur_state_memo: AtomMemo::default(),
             masks: atoms.action_masks().filter(|m| m.any()),
             cur_acts: Vec::new(),
             cut_fps: Vec::new(),
@@ -411,6 +435,7 @@ impl<'m, S> EdgeRec<'m, S> {
         self.stutter_pat = None;
         self.stutter_varies = false;
         self.init = Vec::new();
+        self.cur_state_memo.clear();
         Err(e)
     }
 
@@ -429,6 +454,7 @@ impl<'m, S> EdgeRec<'m, S> {
         self.cur_fps.clear();
         self.cur_pats.clear();
         self.cur_cut.clear();
+        self.cur_state_memo.clear();
         self.cur_acts.clear();
         self.cut_fps.clear();
         self.cut_acts.clear();
@@ -443,11 +469,8 @@ impl<'m, S> EdgeRec<'m, S> {
         if self.failed {
             return Ok(());
         }
-        let b = match self.masks.and_then(|m| m.eval.get(action as usize)) {
-            Some(mask) => self.atoms.action_only(s, t, mask),
-            None => self.atoms.action(s, t),
-        };
-        let b = match b {
+        let mask = self.masks.and_then(|m| m.eval.get(action as usize)).map(Vec::as_slice);
+        let b = match self.atoms.action_in(&mut self.cur_state_memo, s, t, mask) {
             Ok(b) => b,
             Err(e) if e.is_store_full() => return Err(e),
             Err(e) => return self.fail(e),
@@ -468,7 +491,7 @@ impl<'m, S> EdgeRec<'m, S> {
         if self.failed {
             return Ok(());
         }
-        let b = match self.atoms.action_staged(s, staged) {
+        let b = match self.atoms.action_staged_in(&mut self.cur_state_memo, s, staged) {
             Ok(b) => b,
             Err(e) if e.is_store_full() => return Err(e),
             Err(e) => return self.fail(e),
@@ -576,7 +599,7 @@ impl<'m, S> EdgeRec<'m, S> {
             return Ok(());
         }
         self.share_decided();
-        let stutter = match self.atoms.action(s, s) {
+        let stutter = match self.atoms.action_in(&mut self.cur_state_memo, s, s, None) {
             Ok(b) => self.actions.intern(b),
             Err(e) if e.is_store_full() => return Err(e),
             Err(e) => return self.fail(e),
@@ -584,7 +607,7 @@ impl<'m, S> EdgeRec<'m, S> {
         let pats = &self.actions.pats;
         let outs: Vec<&[u64]> =
             self.cur_pats.iter().chain(std::iter::once(&stutter)).chain(&self.cur_cut).map(|&p| &*pats[p as usize]).collect();
-        let b = match self.atoms.state(s, &outs) {
+        let b = match self.atoms.state_in(&mut self.cur_state_memo, s, &outs) {
             Ok(b) => b,
             Err(e) if e.is_store_full() => return Err(e),
             Err(e) => return self.fail(e),

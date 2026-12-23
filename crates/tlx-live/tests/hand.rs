@@ -247,11 +247,22 @@ fn referenced_and_scheduled_checks_prune_unreachable_tableau_subformulas() {
     assert_eq!(tlx_live::referenced_atoms([&nested_prop], &[]).unwrap(), (vec![], vec![]));
     assert!(tlx_live::schedule_checks([&nested_prop], &[]).unwrap().tableau.is_empty());
 
-    // Under fairness, only fairness atoms survive in check_state.
+    // Under fairness, SF puts `~enabled` in `check_state` and `taken` in
+    // `check_action`, while WF puts `~enabled \/ taken` in `check_action`.
     let fair = [wf(2, 1), sf(3, 4)];
     assert_eq!(tlx_live::referenced_atoms([&nested_prop], &fair).unwrap(), (vec![2, 3], vec![1, 4]));
     let fair_checks = tlx_live::schedule_checks([&nested_prop], &fair).unwrap();
-    assert_eq!(fair_checks.check_state, vec![2, 3]);
+    assert_eq!(fair_checks.check_state, vec![tlx_live::CheckExpr::Not(Box::new(tlx_live::CheckExpr::State(3)))]);
+    assert_eq!(
+        fair_checks.check_action,
+        vec![
+            tlx_live::CheckExpr::Or(vec![
+                tlx_live::CheckExpr::Not(Box::new(tlx_live::CheckExpr::State(2))),
+                tlx_live::CheckExpr::Action(1),
+            ]),
+            tlx_live::CheckExpr::Action(4),
+        ]
+    );
     assert!(fair_checks.tableau.is_empty());
 
     // ~([]TRUE /\ []([]TRUE \/ <>State(0))): subsumed inside [].

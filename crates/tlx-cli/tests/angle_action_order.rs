@@ -362,4 +362,27 @@ fn action_mask_escaped_late_outlier_preserves_subscript_error() {
         assert_eq!(code, EXIT_EVAL, "late_outlier [{mode}]: expected exit {EXIT_EVAL}, got {code}\n{text}");
         assert!(text.contains("compare") || text.contains("equality"), "late_outlier [{mode}]: unexpected diagnostic\n{text}");
     }
+
+    // Conversely, under `WF_x(A)` where `A` is disabled (`n > 20`) when `x` escapes
+    // to `"a"`, `ENABLED <<A>>_x` is false and short-circuits `<<A>>_x` (including
+    // `check_masked_action_sub`), so escaped states do not raise a spurious
+    // subscript type error.
+    let wf_tla = "---- MODULE LateWf ----\n\
+        EXTENDS Naturals\n\
+        VARIABLES n, x\n\
+        Init == n = 0 /\\ x = TRUE\n\
+        A == n > 20 /\\ n' = 0 /\\ x' = x\n\
+        B == n < 10 /\\ n' = n + 1 /\\ x' = IF n = 9 THEN \"a\" ELSE x\n\
+        Next == A \\/ B\n\
+        Spec == Init /\\ [][Next]_<<n, x>> /\\ WF_x(A)\n\
+        Prop == <>(n = 0)\n\
+        ====\n";
+    let dir_wf = write_spec("angle-escape-late-wf", "LateWf", wf_tla, cfg);
+    for &(mode, args, env) in escape_modes {
+        let mut full_args = args.to_vec();
+        full_args.push("-deadlock");
+        let (code, text) = run(dir_wf.path(), "LateWf", &full_args, env);
+        assert_eq!(code, EXIT_OK, "late_outlier_wf [{mode}]: expected exit {EXIT_OK}, got {code}\n{text}");
+        assert!(text.contains("No error has been found"), "late_outlier_wf [{mode}]:\n{text}");
+    }
 }

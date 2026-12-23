@@ -104,10 +104,15 @@ pub struct LiveSpec {
     /// counterexample to name the properties it violates).
     pub alone: Vec<Ltl>,
     pub fairness: Vec<Fair>,
-    /// State atoms evaluated unconditionally on every expanded state
-    /// (`OrderOfSolution.checkState` + fairness `enabled`), populated by
-    /// `tlx_live::schedule_checks`.
-    pub check_state: Vec<u32>,
+    /// Propositional state-predicate check trees evaluated with left-to-right
+    /// short-circuiting on every expanded state (`OrderOfSolution.checkState` +
+    /// strong fairness `<>[]~enabled`), populated by `tlx_live::schedule_checks`.
+    pub check_state: Vec<tlx_live::CheckExpr>,
+    /// Propositional action-predicate check trees evaluated with left-to-right
+    /// short-circuiting on every outgoing step `(s, t)` and `(s, s)`
+    /// (`OrderOfSolution.checkAction`, weak/strong fairness, and state-guarded
+    /// tableau action literals), populated by `tlx_live::schedule_checks`.
+    pub check_action: Vec<tlx_live::CheckExpr>,
     /// Prefix-shared check trie over ordered `(atom, positive)` state-literal
     /// paths for every reachable static `TBGraphNode` across the properties'
     /// tableaux, populated by `tlx_live::schedule_checks` and evaluated
@@ -116,6 +121,9 @@ pub struct LiveSpec {
     /// Ordered initial-node consistency check trie, built lazily when locating
     /// a liveness evaluation error on an initial state.
     initial_checks: std::sync::OnceLock<Result<tlx_live::StateCheckTrie, tlx_live::LiveLimitError>>,
+    /// Cached result of whether any state or action atom reaches an effectful
+    /// builtin (`TLCGet`/`TLCSet`, `Print`/`PrintT`, IO, random, `Trace`).
+    has_effects: std::sync::OnceLock<bool>,
     /// Per action atom (missing: `FromSteps::No`): whether it is an
     /// `<<A>>_v` evaluated from the enumeration of A's steps (see `Steps`).
     pub from_steps: LiveCacheVec<FromSteps>,
@@ -162,78 +170,82 @@ pub enum FromSteps {
 const STEPS_BOUND: usize = 64;
 const STEPS_OVER: u32 = 8;
 
-/// Per-state memoization of evaluated state atoms so an atom shared across
-/// `check_state` and multiple tableau particles is evaluated at most once per
-/// state without heap allocation for `<= 64` state atoms.
-enum AtomMemo {
-    Inline { known: u64, value: u64 },
-    Heap(Vec<Option<bool>>),
-}
-
-impl AtomMemo {
-    fn new(n: usize) -> Self {
-        if n <= 64 {
-            Self::Inline { known: 0, value: 0 }
-        } else {
-            Self::Heap(vec![None; n])
-        }
-    }
-
-    #[inline]
-    fn get(&self, i: usize) -> Option<bool> {
-        match self {
-            Self::Inline { known, value } => ((known >> i) & 1 != 0).then(|| (value >> i) & 1 != 0),
-            Self::Heap(v) => v[i],
-        }
-    }
-
-    #[inline]
-    fn set(&mut self, i: usize, b: bool) {
-        match self {
-            Self::Inline { known, value } => {
-                let bit = 1u64 << i;
-                *known |= bit;
-                if b {
-                    *value |= bit;
-                }
-            }
-            Self::Heap(v) => v[i] = Some(b),
-        }
-    }
-
-    #[inline]
-    fn into_bits(self, n: usize) -> Vec<u64> {
-        match self {
-            Self::Inline { value, .. } => {
-                if n == 0 {
-                    Vec::new()
-                } else {
-                    vec![value]
-                }
-            }
-            Self::Heap(v) => {
-                let mut out = vec![0u64; n.div_ceil(64)];
-                for (i, b) in v.into_iter().enumerate() {
-                    if b == Some(true) {
-                        out[i / 64] |= 1 << (i % 64);
-                    }
-                }
-                out
-            }
-        }
-    }
-}
-
 impl LiveSpec {
     pub fn is_empty(&self) -> bool {
         self.props.is_empty()
+    }
+
+    /// If `expr` is a standalone weak-fairness check (`~en \/ t` or `en /\ ~t`),
+    /// return `(en, t)`. Its `en` atom is unguarded on every expanded state.
+    pub fn standalone_wf(expr: &tlx_live::CheckExpr) -> Option<(usize, usize)> {
+        use tlx_live::CheckExpr;
+        match expr {
+            CheckExpr::Or(xs) if xs.len() == 2 => match (&xs[0], &xs[1]) {
+                (CheckExpr::Not(inner), &CheckExpr::Action(t)) => match &**inner {
+                    &CheckExpr::State(en) => Some((en as usize, t as usize)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            CheckExpr::And(xs) if xs.len() == 2 => match (&xs[0], &xs[1]) {
+                (&CheckExpr::State(en), CheckExpr::Not(inner)) => match &**inner {
+                    &CheckExpr::Action(t) => Some((en as usize, t as usize)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// If `expr` is a standalone weak-fairness check (`~en \/ t` or `en /\ ~t`)
+    /// whose `en` is a covered `StateAtom::EnabledVia(t, _)`, return `(en, t)`.
+    pub fn standalone_wf_enabled_via(&self, expr: &tlx_live::CheckExpr) -> Option<(usize, usize)> {
+        let (en, t) = Self::standalone_wf(expr)?;
+        matches!(self.state_atoms.get(en), Some(StateAtom::EnabledVia(a, _)) if *a as usize == t).then_some((en, t))
+    }
+
+    /// Evaluate a [`tlx_live::CheckExpr`] left-to-right with short-circuiting,
+    /// caching state-atom verdicts in `state_memo` and action-atom verdicts in
+    /// `action_memo`.
+    pub fn eval_check_expr_into<E>(
+        expr: &tlx_live::CheckExpr,
+        state_memo: &mut tlx_live::AtomMemo,
+        action_memo: &mut tlx_live::AtomMemo,
+        eval_state: &mut impl FnMut(usize) -> Result<bool, E>,
+        eval_action: &mut impl FnMut(usize) -> Result<bool, E>,
+    ) -> Result<bool, E> {
+        expr.eval(
+            &mut |atom| {
+                let idx = atom as usize;
+                match state_memo.get(idx) {
+                    Some(b) => Ok(b),
+                    None => {
+                        let b = eval_state(idx)?;
+                        state_memo.set(idx, b);
+                        Ok(b)
+                    }
+                }
+            },
+            &mut |atom| {
+                let idx = atom as usize;
+                match action_memo.get(idx) {
+                    Some(b) => Ok(b),
+                    None => {
+                        let b = eval_action(idx)?;
+                        action_memo.set(idx, b);
+                        Ok(b)
+                    }
+                }
+            },
+        )
     }
 
     /// Evaluate a prefix-shared state-predicate check trie depth-first with
     /// short-circuiting and per-state memoization into `memo`.
     fn eval_trie_into<E>(
         trie: &tlx_live::StateCheckTrie,
-        memo: &mut AtomMemo,
+        memo: &mut tlx_live::AtomMemo,
         eval: &mut impl FnMut(usize) -> Result<bool, E>,
     ) -> Result<(), E> {
         trie.eval(|atom, positive| {
@@ -250,14 +262,25 @@ impl LiveSpec {
         })
     }
 
-    /// Evaluate `check_state` unconditionally and then `tableau` depth-first
-    /// with short-circuiting, reusing atom verdicts in `memo`.
-    fn eval_state_checks_into<E>(&self, memo: &mut AtomMemo, eval: &mut impl FnMut(usize) -> Result<bool, E>) -> Result<(), E> {
-        for &atom in &self.check_state {
-            let idx = atom as usize;
-            if memo.get(idx).is_none() {
-                let b = eval(idx)?;
-                memo.set(idx, b);
+    /// Evaluate `check_state` PEM trees (with propositional short-circuiting),
+    /// any uncached standalone weak-fairness `enabled` guard, and then `tableau`
+    /// depth-first with short-circuiting, reusing atom verdicts in `memo`.
+    pub fn eval_state_checks_into<E>(
+        &self,
+        memo: &mut tlx_live::AtomMemo,
+        eval: &mut impl FnMut(usize) -> Result<bool, E>,
+    ) -> Result<(), E> {
+        memo.ensure(self.state_atoms.len());
+        let mut no_action = tlx_live::AtomMemo::default();
+        for expr in &self.check_state {
+            Self::eval_check_expr_into(expr, memo, &mut no_action, eval, &mut |_| unreachable!("action atom in check_state"))?;
+        }
+        for expr in &self.check_action {
+            if let Some((en, _)) = Self::standalone_wf(expr) {
+                if memo.get(en).is_none() {
+                    let b = eval(en)?;
+                    memo.set(en, b);
+                }
             }
         }
         Self::eval_trie_into(&self.tableau, memo, eval)
@@ -266,7 +289,7 @@ impl LiveSpec {
     /// Evaluate `tableau` depth-first with short-circuiting using caller-supplied
     /// atom evaluator `eval`.
     pub fn eval_tableau_with<E>(&self, mut eval: impl FnMut(usize) -> Result<bool, E>) -> Result<(), E> {
-        let mut memo = AtomMemo::new(self.state_atoms.len());
+        let mut memo = tlx_live::AtomMemo::new(self.state_atoms.len());
         Self::eval_trie_into(&self.tableau, &mut memo, &mut eval)
     }
 
@@ -274,26 +297,48 @@ impl LiveSpec {
     /// bitvector of evaluated state atoms (unreached atoms remain 0).
     pub fn eval_tableau_bits_with<E>(&self, mut eval: impl FnMut(usize) -> Result<bool, E>) -> Result<Vec<u64>, E> {
         let n = self.state_atoms.len();
-        let mut memo = AtomMemo::new(n);
+        let mut memo = tlx_live::AtomMemo::new(n);
         Self::eval_trie_into(&self.tableau, &mut memo, &mut eval)?;
-        Ok(memo.into_bits(n))
+        Ok(memo.to_bits(n))
     }
 
-    /// Evaluate `check_state` unconditionally and `tableau` depth-first with
-    /// short-circuiting, returning the packed bitvector of state atoms
-    /// (unreached atoms remain 0).
-    pub fn eval_state_bits_with<E>(&self, mut eval: impl FnMut(usize) -> Result<bool, E>) -> Result<Vec<u64>, E> {
+    /// Evaluate `check_state` and `tableau` into an existing per-source-state
+    /// `memo` (preserving verdicts already cached during `check_action`), and
+    /// return the packed bitvector of state atoms (unreached atoms remain 0).
+    pub fn eval_state_bits_in<E>(
+        &self,
+        memo: &mut tlx_live::AtomMemo,
+        mut eval: impl FnMut(usize) -> Result<bool, E>,
+    ) -> Result<Vec<u64>, E> {
         let n = self.state_atoms.len();
-        let mut memo = AtomMemo::new(n);
-        self.eval_state_checks_into(&mut memo, &mut eval)?;
-        Ok(memo.into_bits(n))
+        self.eval_state_checks_into(memo, &mut eval)?;
+        Ok(memo.to_bits(n))
     }
 
-    /// Evaluate `check_state` unconditionally and `tableau` depth-first with
-    /// short-circuiting without allocating a packed bitvector.
-    pub fn eval_expanded_state_with<E>(&self, mut eval: impl FnMut(usize) -> Result<bool, E>) -> Result<(), E> {
-        let mut memo = AtomMemo::new(self.state_atoms.len());
-        self.eval_state_checks_into(&mut memo, &mut eval)
+    /// Evaluate `check_state` and `tableau` into a fresh memo, returning the
+    /// packed bitvector of state atoms (unreached atoms remain 0).
+    pub fn eval_state_bits_with<E>(&self, eval: impl FnMut(usize) -> Result<bool, E>) -> Result<Vec<u64>, E> {
+        let mut memo = tlx_live::AtomMemo::new(self.state_atoms.len());
+        self.eval_state_bits_in(&mut memo, eval)
+    }
+
+    /// Evaluate `check_action` PEM and guarded tableau-action trees
+    /// left-to-right with short-circuiting, caching source-state atom verdicts
+    /// in `state_memo` and returning the packed action-atom bitvector for this
+    /// step (unreached action atoms remain 0).
+    pub fn eval_action_bits_with<E>(
+        &self,
+        state_memo: &mut tlx_live::AtomMemo,
+        mut eval_state: impl FnMut(usize) -> Result<bool, E>,
+        mut eval_action: impl FnMut(usize) -> Result<bool, E>,
+    ) -> Result<Vec<u64>, E> {
+        let n_act = self.action_atoms.len();
+        state_memo.ensure(self.state_atoms.len());
+        let mut action_memo = tlx_live::AtomMemo::new(n_act);
+        for expr in &self.check_action {
+            Self::eval_check_expr_into(expr, state_memo, &mut action_memo, &mut eval_state, &mut eval_action)?;
+        }
+        Ok(action_memo.to_bits(n_act))
     }
 
     /// Evaluate the tableaux' ordered state-predicate checks on `s` at `level`
@@ -304,26 +349,60 @@ impl LiveSpec {
         self.eval_tableau_with(|i| self.eval_state_atom_ctx(ip, i, &cx))
     }
 
+    /// State atom `i` on `s` at `level`, consulting `STEPS` for `enabled_steps`
+    /// `Pred` atoms and direct `ENABLED` evaluation for `EnabledVia` atoms.
+    fn eval_state_with_steps(
+        &self,
+        ip: &Arc<Interp>,
+        steps: &std::cell::RefCell<Steps>,
+        i: usize,
+        s: &[Value],
+        level: u32,
+        cx: &Ctx<'_>,
+    ) -> EResult<bool> {
+        match &self.state_atoms[i] {
+            StateAtom::Pred(a) => {
+                if let Some(t) = self.enabled_steps.get(i).copied().flatten() {
+                    let cached = {
+                        let mut st = steps.borrow_mut();
+                        st.from(self, ip, s, level);
+                        st.enabled(self, ip, t as usize, s, level)
+                    };
+                    if let Some(b) = cached {
+                        return Ok(b);
+                    }
+                }
+                ip.eval_bool(&a.expr, &a.env, cx)
+            }
+            StateAtom::EnabledVia(_, a) => ip.eval_bool(&a.expr, &a.env, cx),
+        }
+    }
+
     /// The bits of the state atoms on state `s` (at `level`) whose outgoing
-    /// steps have the action-atom bits `out`: evaluates `check_state`
-    /// unconditionally and `tableau` depth-first with short-circuiting.
-    pub fn state_bits(&self, ip: &Arc<Interp>, s: &[Value], level: u32, out: &[&[u64]]) -> EResult<Vec<u64>> {
+    /// steps have the action-atom bits `out`, reusing and completing `memo`.
+    pub fn state_bits_in(
+        &self,
+        ip: &Arc<Interp>,
+        memo: &mut tlx_live::AtomMemo,
+        s: &[Value],
+        level: u32,
+        out: &[&[u64]],
+    ) -> EResult<Vec<u64>> {
         let cx = Ctx::state(s, level);
         STEPS.with(|steps| {
-            let mut steps = steps.borrow_mut();
-            self.eval_state_bits_with(|i| match &self.state_atoms[i] {
-                StateAtom::Pred(a) => {
-                    if let Some(t) = self.enabled_steps.get(i).copied().flatten() {
-                        steps.from(self, ip, s, level);
-                        if let Some(b) = steps.enabled(self, ip, t as usize, s, level) {
-                            return Ok(b);
-                        }
-                    }
-                    ip.eval_bool(&a.expr, &a.env, &cx)
-                }
+            self.eval_state_bits_in(memo, |i| match &self.state_atoms[i] {
+                StateAtom::Pred(_) => self.eval_state_with_steps(ip, steps, i, s, level, &cx),
                 StateAtom::EnabledVia(t, _) => Ok(out.iter().any(|b| b[*t as usize / 64] >> (t % 64) & 1 == 1)),
             })
         })
+    }
+
+    /// The bits of the state atoms on state `s` (at `level`) whose outgoing
+    /// steps have the action-atom bits `out`: evaluates `check_state` and
+    /// `tableau` with short-circuiting.
+    pub fn state_bits(&self, ip: &Arc<Interp>, s: &[Value], level: u32, out: &[&[u64]]) -> EResult<Vec<u64>> {
+        let mut memo = tlx_live::AtomMemo::new(self.state_atoms.len());
+        self.state_bits_in(ip, &mut memo, s, level, out)
     }
 
     /// The bits of the tableau state atoms reached on `s` via per-particle
@@ -364,10 +443,23 @@ impl LiveSpec {
     /// environment with the same bindings, see `leaves`): A's steps from a
     /// state are the successors these actions generate, so on a step
     /// generated by another action the atom holds only if one of them
-    /// generates the same successor (`action_masks`). Not with VIEW or
-    /// SYMMETRY (the caller does not set it then: steps to states with the
-    /// same fingerprint need not be steps to the same state).
+    /// generates the same successor (`action_masks`). Action atoms that guard
+    /// short-circuiting of a later operand in `check_action` are excluded so
+    /// branching always sees their exact value before `EdgeRec::share_decided`
+    /// merges duplicate targets. Not with VIEW or SYMMETRY (the caller does
+    /// not set it then: steps to states with the same fingerprint need not be
+    /// steps to the same state).
     pub fn label_actions(&mut self, ip: &Arc<Interp>, actions: &[crate::enumerate::Action]) {
+        let mut guard_actions = vec![false; self.action_atoms.len()];
+        let mut guards = Vec::new();
+        for expr in &self.check_action {
+            expr.collect_guard_actions(&mut guards);
+        }
+        for a in guards {
+            if let Some(slot) = guard_actions.get_mut(a as usize) {
+                *slot = true;
+            }
+        }
         let mut by_expr: HashMap<*const ExprKind, Vec<usize>> = HashMap::new();
         for (j, a) in actions.iter().enumerate() {
             by_expr.entry(Arc::as_ptr(&a.expr.kind)).or_default().push(j);
@@ -376,6 +468,9 @@ impl LiveSpec {
         let mut decided = vec![0u64; words];
         let mut per_action = vec![vec![0u64; words]; actions.len()];
         for (i, atom) in self.action_atoms.iter().enumerate() {
+            if guard_actions[i] {
+                continue;
+            }
             let ExprKind::AngleAction { action, .. } = &*atom.expr.kind else { continue };
             let mut mine = Vec::new();
             leaves(ip, action, &atom.env, &mut mine);
@@ -460,25 +555,46 @@ impl LiveSpec {
     /// The bits of the action atoms on the step `s -> t` (`s` at `level`), with
     /// `mask` only those of the atoms in it (the others 0).
     pub fn action_bits_only(&self, ip: &Arc<Interp>, s: &[Value], t: &[Value], level: u32, mask: Option<&[u64]>) -> EResult<Vec<u64>> {
+        let mut state_memo = tlx_live::AtomMemo::new(self.state_atoms.len());
+        self.action_bits_in(ip, &mut state_memo, s, t, level, mask)
+    }
+
+    /// The bits of the action atoms on the step `s -> t` (`s` at `level`),
+    /// evaluating `check_action` with left-to-right short-circuiting and
+    /// caching source-state atom verdicts in `state_memo`.
+    pub fn action_bits_in(
+        &self,
+        ip: &Arc<Interp>,
+        state_memo: &mut tlx_live::AtomMemo,
+        s: &[Value],
+        t: &[Value],
+        level: u32,
+        mask: Option<&[u64]>,
+    ) -> EResult<Vec<u64>> {
+        let cx = Ctx::state(s, level);
         let mut t1: Option<Vec<Option<Value>>> = None;
         STEPS.with(|steps| {
-            let mut steps = steps.borrow_mut();
-            steps.from(self, ip, s, level);
+            steps.borrow_mut().from(self, ip, s, level);
             let th = std::cell::OnceCell::new();
             let skip = |i: usize| mask.is_some_and(|m| m[i / 64] >> (i % 64) & 1 == 0);
-            bits(self.action_atoms.len(), |i| {
-                if skip(i) {
-                    self.check_masked_action_sub_with(ip, i, s, t, &mut t1, level)?;
-                    return Ok(false);
-                }
-                match self.step_atom(ip, i, s, t, level).or_else(|| steps.angle(self, ip, i, s, t, level, &th)) {
-                    Some(b) => Ok(b),
-                    None => {
-                        let t1 = t1.get_or_insert_with(|| t.iter().cloned().map(Some).collect());
-                        self.eval_action_atom_ctx(ip, i, s, t1, level)
+            self.eval_action_bits_with(
+                state_memo,
+                |i| self.eval_state_with_steps(ip, steps, i, s, level, &cx),
+                |i| {
+                    if skip(i) {
+                        self.check_masked_action_sub_with(ip, i, s, t, &mut t1, level)?;
+                        return Ok(false);
                     }
-                }
-            })
+                    let fast = self.step_atom(ip, i, s, t, level).or_else(|| steps.borrow_mut().angle(self, ip, i, s, t, level, &th));
+                    match fast {
+                        Some(b) => Ok(b),
+                        None => {
+                            let t1 = t1.get_or_insert_with(|| t.iter().cloned().map(Some).collect());
+                            self.eval_action_atom_ctx(ip, i, s, t1, level)
+                        }
+                    }
+                },
+            )
         })
     }
 }
@@ -716,16 +832,6 @@ impl Steps {
     }
 }
 
-fn bits(n: usize, mut f: impl FnMut(usize) -> EResult<bool>) -> EResult<Vec<u64>> {
-    let mut out = vec![0u64; n.div_ceil(64)];
-    for i in 0..n {
-        if f(i)? {
-            out[i / 64] |= 1 << (i % 64);
-        }
-    }
-    Ok(out)
-}
-
 /// Translate the temporal property parts (with names) under the temporal
 /// conjuncts of the SPECIFICATION (fairness and other assumptions).
 /// `next` is the next-state relation.
@@ -756,13 +862,14 @@ pub(super) fn live_spec(ip: &Arc<Interp>, props: &[(String, Expr)], spec_tempora
     }
     let mut checks =
         tlx_live::schedule_checks(b.spec.props.iter().map(|(_, f)| f), &fairness).map_err(|e| EvalError::new(e.to_string()))?;
-    if let Some(state_map) = b.spec.prune_unreferenced_atoms(&checks.referenced_states, &checks.referenced_actions) {
-        checks.remap_state_atoms(&state_map);
+    if let Some((state_map, action_map)) = b.spec.prune_unreferenced_atoms(&checks.referenced_states, &checks.referenced_actions) {
+        checks.remap_atoms(&state_map, &action_map);
     }
     let n_states = b.spec.state_atoms.len();
-    debug_assert!(checks.check_state.iter().all(|&a| (a as usize) < n_states));
-    debug_assert!(checks.tableau.all_atoms_lt(n_states));
+    let n_actions = b.spec.action_atoms.len();
+    debug_assert!(checks.all_atoms_lt(n_states, n_actions));
     b.spec.check_state = checks.check_state;
+    b.spec.check_action = checks.check_action;
     b.spec.tableau = checks.tableau;
     b.spec.next_steps = b
         .spec
@@ -789,10 +896,11 @@ impl LiveSpec {
     /// reads any index `>= live_len` as `false`, which is semantically
     /// equivalent for every behavior because the pruned atoms are unreachable
     /// in every accepting run.
-    /// Returns the bijective state-atom remap table (`old_idx -> new_idx`) if
-    /// any state or action atom was pruned.
-    fn prune_unreferenced_atoms(&mut self, ref_states: &[u32], ref_actions: &[u32]) -> Option<Vec<u32>> {
+    /// Returns the bijective `(state_map, action_map)` remap tables
+    /// (`old_idx -> new_idx`) if any state or action atom was pruned.
+    fn prune_unreferenced_atoms(&mut self, ref_states: &[u32], ref_actions: &[u32]) -> Option<(Vec<u32>, Vec<u32>)> {
         debug_assert!(self.check_state.is_empty());
+        debug_assert!(self.check_action.is_empty());
         debug_assert!(self.tableau.is_empty());
         debug_assert!(self.next_steps.is_empty());
         debug_assert!(self.action_masks.is_none());
@@ -896,7 +1004,7 @@ impl LiveSpec {
         for f in &mut self.alone {
             remap_ltl(f, &state_map, &action_map);
         }
-        Some(state_map)
+        Some((state_map, action_map))
     }
 }
 
@@ -1230,6 +1338,7 @@ fn neg(f: Ltl) -> Ltl {
 
 /// Evaluation of the atoms of a `LiveSpec` on the states of some model
 /// (`EnabledVia` atoms from the action-atom bits of the outgoing steps).
+pub use tlx_live::{AtomMemo, CheckExpr};
 pub use tlx_runtime::AtomBits;
 
 impl super::InterpModel {
@@ -1263,14 +1372,16 @@ impl super::InterpModel {
     /// Whether any liveness state or action atom may evaluate an effectful
     /// builtin (`TLCGet`/`TLCSet`, `Print`/`PrintT`, IO, random, `Trace`).
     pub fn live_atoms_have_effects(&self) -> bool {
-        let cap = self.live.state_atoms.len() + self.live.action_atoms.len();
-        let mut roots = Vec::with_capacity(cap);
-        let mut envs: Vec<&Env> = Vec::with_capacity(cap);
-        for (expr, env) in self.live.atoms() {
-            roots.push(expr.clone());
-            envs.push(env);
-        }
-        super::spec::reaches_builtin(&self.ip, roots, &envs, |op| self.ip.is_effectful_builtin(op))
+        *self.live.has_effects.get_or_init(|| {
+            let cap = self.live.state_atoms.len() + self.live.action_atoms.len();
+            let mut roots = Vec::with_capacity(cap);
+            let mut envs: Vec<&Env> = Vec::with_capacity(cap);
+            for (expr, env) in self.live.atoms() {
+                roots.push(expr.clone());
+                envs.push(env);
+            }
+            super::spec::reaches_builtin(&self.ip, roots, &envs, |op| self.ip.is_effectful_builtin(op))
+        })
     }
 }
 
@@ -1283,8 +1394,20 @@ impl AtomBits<super::State> for super::InterpModel {
     fn state(&self, s: &super::State, out: &[&[u64]]) -> Result<Vec<u64>, tlx_runtime::ModelError> {
         self.live.state_bits(&self.ip, &s.vals, s.level, out).map_err(|e| self.error(e))
     }
+    fn state_in(&self, memo: &mut tlx_live::AtomMemo, s: &super::State, out: &[&[u64]]) -> Result<Vec<u64>, tlx_runtime::ModelError> {
+        self.live.state_bits_in(&self.ip, memo, &s.vals, s.level, out).map_err(|e| self.error(e))
+    }
     fn action(&self, s: &super::State, t: &super::State) -> Result<Vec<u64>, tlx_runtime::ModelError> {
         self.live.action_bits(&self.ip, &s.vals, &t.vals, s.level).map_err(|e| self.error(e))
+    }
+    fn action_in(
+        &self,
+        memo: &mut tlx_live::AtomMemo,
+        s: &super::State,
+        t: &super::State,
+        mask: Option<&[u64]>,
+    ) -> Result<Vec<u64>, tlx_runtime::ModelError> {
+        self.live.action_bits_in(&self.ip, memo, &s.vals, &t.vals, s.level, mask).map_err(|e| self.error(e))
     }
     fn action_masks(&self) -> Option<&tlx_runtime::ActionMasks> {
         self.live.action_masks.as_ref()
@@ -1333,7 +1456,7 @@ impl<S> tlx_runtime::liveness::SearchAtoms<S> for InterpSearchAtoms<'_, S> {
             .as_ref()
             .map_err(|e| self.base.error(EvalError::new(e.to_string())))?;
         let cx = Ctx::state(&vs, (self.level)(s));
-        let mut memo = AtomMemo::new(live.state_atoms.len());
+        let mut memo = tlx_live::AtomMemo::new(live.state_atoms.len());
         LiveSpec::eval_trie_into(checks, &mut memo, &mut |i| live.eval_state_atom_ctx(ip, i, &cx).map_err(|e| self.base.error(e)))
     }
 
@@ -1341,11 +1464,12 @@ impl<S> tlx_runtime::liveness::SearchAtoms<S> for InterpSearchAtoms<'_, S> {
         let (live, ip) = (&self.base.live, &self.base.ip);
         let (vs, ls) = ((self.values)(s), (self.level)(s));
         let vts: Vec<_> = succ.iter().map(|t| ((self.values)(t), (self.level)(t))).collect();
-        for vt in std::iter::once(&vs).chain(vts.iter().map(|(v, _)| v)) {
-            live.action_bits(ip, &vs, vt, ls).map_err(|e| self.base.error(e))?;
-        }
+        let mut state_memo = tlx_live::AtomMemo::new(live.state_atoms.len());
         let cx = Ctx::state(&vs, ls);
-        live.eval_expanded_state_with(|i| live.eval_state_atom_ctx(ip, i, &cx).map_err(|e| self.base.error(e)))?;
+        live.eval_state_checks_into(&mut state_memo, &mut |i| live.eval_state_atom_ctx(ip, i, &cx).map_err(|e| self.base.error(e)))?;
+        for vt in std::iter::once(&vs).chain(vts.iter().map(|(v, _)| v)) {
+            live.action_bits_in(ip, &mut state_memo, &vs, vt, ls, None).map_err(|e| self.base.error(e))?;
+        }
         for (vt, lt) in &vts {
             live.eval_tableau(ip, vt, *lt).map_err(|e| self.base.error(e))?;
         }

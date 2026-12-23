@@ -350,7 +350,14 @@ fn nested_tail_conditions_and_strong_fairness_startup_scale_linearly() {
         let wide_prop = always(or((0..wk).map(|i| or(vec![not(st(i)), eventually(always(st(wk + i)))])).collect()));
         let t_wide = Instant::now();
         let checks = schedule_checks([&wide_prop], &[wf(0, 0)]).unwrap();
-        assert_eq!(checks.check_state, vec![0]);
+        assert!(checks.check_state.is_empty());
+        assert_eq!(
+            checks.check_action,
+            vec![tlx_live::CheckExpr::Or(vec![
+                tlx_live::CheckExpr::Not(Box::new(tlx_live::CheckExpr::State(0))),
+                tlx_live::CheckExpr::Action(0),
+            ])]
+        );
         assert_eq!(checks.referenced_states.len(), 2 * wk as usize, "retained atoms for wide k={wk}");
         assert!(checks.tableau.len() <= 3 * wk as usize, "trie must stay O(k) for wide k={wk}, got {}", checks.tableau.len());
         // Exact short-circuiting check: when `s_0` is false, `s_1 .. s_{k-1}`
