@@ -385,3 +385,342 @@ pub fn map_domain_shape(key: &Shape) -> Shape {
 pub fn sorted_map_domain_shape(key: &Shape, max_card: usize) -> Shape {
     Shape::Set { elem: Box::new(key.clone()), max_card, witness: tlx_layout::SetWitness::Enumerated }
 }
+
+/// Feed a length-prefixed UTF-8 string into a structural digest hasher.
+#[inline]
+pub(crate) fn hash_str<H: std::hash::Hasher>(h: &mut H, s: &str) {
+    h.write_u64(s.len() as u64);
+    h.write(s.as_bytes());
+}
+
+/// Feed a `FcnDom` tag into a structural digest hasher (`CODE-13`).
+#[inline]
+fn hash_fcn_dom<H: std::hash::Hasher>(h: &mut H, dom: tlx_value::FcnDom) {
+    h.write_u8(match dom {
+        tlx_value::FcnDom::Enumerated => 0,
+        tlx_value::FcnDom::Interval => 1,
+    });
+}
+
+/// Feed a `LazySet` structure into `h`, delegating child `Value`s to `on_val`.
+fn hash_lazy_set<H: std::hash::Hasher>(h: &mut H, ls: &tlx_value::LazySet, mut on_val: impl FnMut(&mut H, &tlx_value::Value)) {
+    use tlx_value::LazySet as L;
+    match ls {
+        L::Enum(es) => {
+            h.write_u8(0);
+            h.write_u64(es.len() as u64);
+            for e in es.iter() {
+                on_val(h, e);
+            }
+        }
+        L::Product(es) => {
+            h.write_u8(1);
+            h.write_u64(es.len() as u64);
+            for e in es.iter() {
+                on_val(h, e);
+            }
+        }
+        L::Subset(s) => {
+            h.write_u8(2);
+            on_val(h, s);
+        }
+        L::Seq(s) => {
+            h.write_u8(3);
+            on_val(h, s);
+        }
+        L::Union(s) => {
+            h.write_u8(4);
+            on_val(h, s);
+        }
+        L::KSubset(k, s) => {
+            h.write_u8(5);
+            h.write_u64(*k as u64);
+            on_val(h, s);
+        }
+        L::FcnSet(d, r) => {
+            h.write_u8(6);
+            on_val(h, d);
+            on_val(h, r);
+        }
+        L::Cup(d, r) => {
+            h.write_u8(7);
+            on_val(h, d);
+            on_val(h, r);
+        }
+        L::Cap(d, r) => {
+            h.write_u8(8);
+            on_val(h, d);
+            on_val(h, r);
+        }
+        L::Diff(d, r) => {
+            h.write_u8(9);
+            on_val(h, d);
+            on_val(h, r);
+        }
+        L::RecordSet(fs) => {
+            h.write_u8(10);
+            h.write_u64(fs.len() as u64);
+            for (k, s) in fs.iter() {
+                hash_str(h, k.as_str());
+                on_val(h, s);
+            }
+        }
+        L::Nat => h.write_u8(11),
+        L::Int => h.write_u8(12),
+        L::StringSet => h.write_u8(13),
+        L::Any => h.write_u8(14),
+        // Same ABI invariant as `Value::LazyFcn`: the host supplies the live
+        // custom set at runtime, so avoid formatting or evaluating it here.
+        L::Custom(_) => {
+            h.write_u8(15);
+            h.write_u64(0x4c43_5553);
+        }
+    }
+}
+
+/// Feed a `Value`'s canonical tag and scalar/header payload (including `FcnDom`,
+/// container length, `LazySet` recursion via `on_val`, and opaque `LazyFcn`
+/// marker) into `h` (`CODE-08`, `CODE-13`, `ARCH-07`).
+///
+/// Returns `Some(addr)` (the backing `Arc` pointer address) for the four shared
+/// container variants (`Set`, `Tuple`, `Record`, `Fcn`) after hashing their tag,
+/// domain (for `Fcn`), and length so callers can hash container elements either
+/// structurally or via address-memoized digests.
+pub(crate) fn hash_value_header<H: std::hash::Hasher>(
+    h: &mut H,
+    v: &tlx_value::Value,
+    on_val: impl FnMut(&mut H, &tlx_value::Value),
+) -> Option<usize> {
+    use tlx_value::Value;
+    match v {
+        Value::Bool(b) => {
+            h.write_u8(0);
+            h.write_u64(u64::from(*b));
+            None
+        }
+        Value::Int(n) => {
+            h.write_u8(1);
+            h.write_u64(*n as u64);
+            None
+        }
+        Value::Str(s) => {
+            h.write_u8(2);
+            hash_str(h, s.as_str());
+            None
+        }
+        Value::ModelValue(s) => {
+            h.write_u8(3);
+            hash_str(h, s.as_str());
+            None
+        }
+        Value::Interval(lo, hi) => {
+            h.write_u8(4);
+            h.write_u64(*lo as u64);
+            h.write_u64(*hi as u64);
+            None
+        }
+        Value::Set(es) => {
+            h.write_u8(5);
+            h.write_u64(es.len() as u64);
+            Some(Arc::as_ptr(es) as *const () as usize)
+        }
+        Value::Tuple(es) => {
+            h.write_u8(6);
+            h.write_u64(es.len() as u64);
+            Some(Arc::as_ptr(es) as *const () as usize)
+        }
+        Value::Record(fs) => {
+            h.write_u8(7);
+            h.write_u64(fs.len() as u64);
+            Some(Arc::as_ptr(fs) as *const () as usize)
+        }
+        Value::Fcn(ps, dom) => {
+            h.write_u8(8);
+            hash_fcn_dom(h, *dom);
+            h.write_u64(ps.len() as u64);
+            Some(Arc::as_ptr(ps) as *const () as usize)
+        }
+        Value::LazySet(ls) => {
+            h.write_u8(9);
+            hash_lazy_set(h, ls, on_val);
+            None
+        }
+        Value::LazyFcn(_) => {
+            h.write_u8(10);
+            h.write_u64(0x4c46_434e);
+            None
+        }
+    }
+}
+
+/// Feed a structural, allocation-free digest of `v` into `h` (`CODE-13`).
+pub(crate) fn hash_value_structural<H: std::hash::Hasher>(h: &mut H, v: &tlx_value::Value) {
+    use tlx_value::Value;
+    if hash_value_header(h, v, hash_value_structural).is_none() {
+        return;
+    }
+    match v {
+        Value::Set(es) | Value::Tuple(es) => {
+            for e in es.iter() {
+                hash_value_structural(h, e);
+            }
+        }
+        Value::Record(fs) => {
+            for (k, x) in fs.iter() {
+                hash_str(h, k.as_str());
+                hash_value_structural(h, x);
+            }
+        }
+        Value::Fcn(ps, _) => {
+            for (k, x) in ps.iter() {
+                hash_value_structural(h, k);
+                hash_value_structural(h, x);
+            }
+        }
+        _ => unreachable!("hash_value_header only returns Some for container variants"),
+    }
+}
+
+/// Feed a structural, allocation-free digest of `Shape` into `h` (`CODE-13`),
+/// independent of Rust compiler `Debug` formatting and symbol interning ids.
+pub(crate) fn hash_shape<H: std::hash::Hasher>(h: &mut H, s: &Shape) {
+    let set_witness = |h: &mut H, w: tlx_layout::SetWitness| {
+        h.write_u8(match w {
+            tlx_layout::SetWitness::Enumerated => 0,
+            tlx_layout::SetWitness::Interval => 1,
+            tlx_layout::SetWitness::Dynamic => 2,
+        });
+    };
+    let fcn_witness = |h: &mut H, w: tlx_layout::FcnWitness| {
+        h.write_u8(match w {
+            tlx_layout::FcnWitness::Enumerated => 0,
+            tlx_layout::FcnWitness::Interval => 1,
+            tlx_layout::FcnWitness::Dynamic => 2,
+        });
+    };
+    match s {
+        Shape::Never => h.write_u8(0),
+        Shape::Bool => h.write_u8(1),
+        Shape::Int { lo, hi } => {
+            h.write_u8(2);
+            h.write_u64(*lo as u64);
+            h.write_u64(*hi as u64);
+        }
+        Shape::Atom(vs) => {
+            h.write_u8(3);
+            h.write_u64(vs.len() as u64);
+            for v in vs.iter() {
+                hash_value_structural(h, v);
+            }
+        }
+        Shape::Set { elem, max_card, witness } => {
+            h.write_u8(4);
+            hash_shape(h, elem);
+            h.write_u64(*max_card as u64);
+            set_witness(h, *witness);
+        }
+        Shape::Fcn { dom, range, witness, key_variants } => {
+            h.write_u8(5);
+            h.write_u64(dom.len() as u64);
+            for d in dom.iter() {
+                hash_value_structural(h, d);
+            }
+            hash_shape(h, range);
+            fcn_witness(h, *witness);
+            h.write_u64(key_variants.len() as u64);
+            for (pos, vs) in key_variants.iter() {
+                h.write_u64(*pos as u64);
+                h.write_u64(vs.len() as u64);
+                for v in vs.iter() {
+                    hash_value_structural(h, v);
+                }
+            }
+        }
+        Shape::Map { key, range, max_card, witness } => {
+            h.write_u8(6);
+            hash_shape(h, key);
+            hash_shape(h, range);
+            h.write_u64(*max_card as u64);
+            fcn_witness(h, *witness);
+        }
+        Shape::Record(fs) => {
+            h.write_u8(7);
+            h.write_u64(fs.len() as u64);
+            for (k, f) in fs.iter() {
+                hash_str(h, k.as_str());
+                hash_shape(h, f);
+            }
+        }
+        Shape::Tuple(es) => {
+            h.write_u8(8);
+            h.write_u64(es.len() as u64);
+            for e in es.iter() {
+                hash_shape(h, e);
+            }
+        }
+        Shape::Seq { elem, max_len } => {
+            h.write_u8(9);
+            hash_shape(h, elem);
+            h.write_u64(*max_len as u64);
+        }
+        Shape::Union(arms) => {
+            h.write_u8(10);
+            h.write_u64(arms.len() as u64);
+            for a in arms.iter() {
+                hash_shape(h, a);
+            }
+        }
+        Shape::Dyn => h.write_u8(11),
+        // `Ref` store identity is per-run; cached libraries are reused across runs.
+        Shape::Ref(_) => h.write_u8(12),
+    }
+}
+
+/// Feed a structural, allocation-free digest of `RefOp` into `h` (`CODE-13`),
+/// delegating `FromEnc`/`ToEnc` shape ids to `on_shape`.
+pub(crate) fn hash_ref_op<H: std::hash::Hasher>(h: &mut H, op: &crate::ir::RefOp, mut on_shape: impl FnMut(&mut H, ShapeId)) {
+    use crate::ir::RefOp as O;
+    match op {
+        O::Domain => h.write_u8(0),
+        O::Apply => h.write_u8(1),
+        O::Select => h.write_u8(2),
+        O::ValueAt => h.write_u8(3),
+        O::SetAt => h.write_u8(4),
+        O::Single => h.write_u8(5),
+        O::Merge => h.write_u8(6),
+        O::Member => h.write_u8(7),
+        O::InDomain => h.write_u8(8),
+        O::Field(name) => {
+            h.write_u8(9);
+            hash_str(h, name.as_str());
+        }
+        O::Cardinality => h.write_u8(10),
+        O::Len => h.write_u8(11),
+        O::Append => h.write_u8(12),
+        O::Head => h.write_u8(13),
+        O::Tail => h.write_u8(14),
+        O::Concat => h.write_u8(15),
+        O::SubSeq => h.write_u8(16),
+        O::Tuple => h.write_u8(17),
+        O::Record(names) => {
+            h.write_u8(18);
+            h.write_u64(names.len() as u64);
+            for name in names.iter() {
+                hash_str(h, name.as_str());
+            }
+        }
+        O::Eq => h.write_u8(19),
+        O::FromInt => h.write_u8(20),
+        O::FromBool => h.write_u8(21),
+        O::ToInt => h.write_u8(22),
+        O::ToBool => h.write_u8(23),
+        O::FromEnc(sid) => {
+            h.write_u8(24);
+            on_shape(h, *sid);
+        }
+        O::ToEnc(sid) => {
+            h.write_u8(25);
+            on_shape(h, *sid);
+        }
+    }
+}

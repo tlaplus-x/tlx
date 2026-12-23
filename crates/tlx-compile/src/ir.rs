@@ -883,6 +883,12 @@ impl Expr {
 }
 
 impl Stmt {
+    /// Wrap `self` in nested `Stmt::Let` bindings in forward order (the first
+    /// item in `lets` is the outermost binding).
+    pub(crate) fn wrap_lets(self, lets: impl IntoIterator<Item = (Temp, Expr), IntoIter: DoubleEndedIterator>) -> Stmt {
+        lets.into_iter().rev().fold(self, |body, (temp, value)| Stmt::Let { temp, value, body: Box::new(body) })
+    }
+
     /// Whether this statement reaches `Stmt::Emit` at most once on any run
     /// (so `Stmt::Then` can redirect `Emit` to a single join point without
     /// duplicating `rest`).

@@ -246,7 +246,7 @@ impl Src {
             Src::Subsets { set, n, min_card, max_card } => {
                 let Slot::W(off, _) = bind else { return bind_mismatch() };
                 let l = set.at(fx)?;
-                let ranks: Vec<usize> = super::super::words::bit_ranks(fx.get(l, *n)).collect();
+                let ranks: Vec<usize> = super::super::encops::bit_ranks(fx.get(l, *n)).collect();
                 // Keep the 24-element cap aligned with C/JIT so >24-element
                 // bases fall back to the streaming interpreter, and in batch
                 // action/Init mode also refuse ranges whose combination count

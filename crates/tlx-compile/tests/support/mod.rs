@@ -1,11 +1,8 @@
-//! Shared helpers for the consolidated `tlx-compile` integration test binary.
-
-mod backends;
+//! Shared helpers for the `tlx-compile` integration tests.
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
-pub(crate) use backends::backends;
 use tlx_compile::enc::EncModel;
 use tlx_compile::settings::Settings;
 use tlx_eval::InterpModel;
@@ -15,6 +12,39 @@ use tlx_runtime::fpset::MIN_SLOTS;
 use tlx_runtime::{explore, FpConfig, Model, Options, Outcome, Report};
 use tlx_testkit::diff::{expr_kinds, stmt_kinds, Harness};
 use tlx_testkit::spec;
+
+/// Compiled backend configurations (`ir`, `c`, and `jit` when enabled) for
+/// normal or `TLX_PARANOID=1` exploration.
+pub(crate) fn backends(paranoid: bool) -> Vec<(&'static str, Settings)> {
+    let p = if paranoid { "1" } else { "0" };
+    let ir = Settings::from_lookup(|k| match k {
+        "TLX_NO_NATIVE" => Some("1".into()),
+        "TLX_PARANOID" => Some(p.into()),
+        _ => None,
+    })
+    .unwrap();
+    let c = Settings::from_lookup(|k| match k {
+        "TLX_JIT" => Some("0".into()),
+        "TLX_NATIVE_SYNC" => Some("1".into()),
+        "TLX_PARANOID" => Some(p.into()),
+        _ => None,
+    })
+    .unwrap();
+    #[cfg(feature = "jit")]
+    {
+        let jit = Settings::from_lookup(|k| match k {
+            "TLX_JIT" => Some("only".into()),
+            "TLX_PARANOID" => Some(p.into()),
+            _ => None,
+        })
+        .unwrap();
+        vec![("ir", ir), ("c", c), ("jit", jit)]
+    }
+    #[cfg(not(feature = "jit"))]
+    {
+        vec![("ir", ir), ("c", c)]
+    }
+}
 
 /// Native-only backend configurations (`c`, plus `jit` when enabled).
 pub(crate) fn native_backends(paranoid: bool) -> Vec<(&'static str, Settings)> {

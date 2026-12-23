@@ -1,7 +1,7 @@
 //! Map family of the closure compiler: `MapGet`, `MapPut`, `MapBuild` and
 //! `MapMerge` (moved verbatim from `encoded.rs`).
 
-use super::super::super::words;
+use super::super::super::encops;
 use super::super::Code;
 use super::*;
 use crate::ir::*;
@@ -42,7 +42,7 @@ impl<'c> Compiler<'c> {
                                 return err("function argument outside the layout");
                             }
                             let lv = v.at(fx)?;
-                            words::bit_set(&mut fx.fr.w[out..out + bw], r as usize);
+                            encops::bit_set(&mut fx.fr.w[out..out + bw], r as usize);
                             match slot {
                                 SlotLayout::Words(w) => {
                                     fx.copy_to(lv, out + bw + r as usize * w, w);
@@ -77,8 +77,8 @@ impl<'c> Compiler<'c> {
                         let (lo, hi) = fx.fr.w.split_at_mut(out);
                         let f = &lo[fstage..fstage + n];
                         let m = &mut hi[..n];
-                        for r in words::bit_ranks(&f[..bw]) {
-                            words::bit_set(m, r);
+                        for r in encops::bit_ranks(&f[..bw]) {
+                            encops::bit_set(m, r);
                             match slot {
                                 SlotLayout::Words(w) => {
                                     let off = bw + r * w;
@@ -161,9 +161,9 @@ impl<'c> Compiler<'c> {
                 if insert && !inside {
                     return err("function argument outside the layout");
                 }
-                if inside && (insert || words::bit_test(&fx.fr.w[out..out + bw], r)) {
+                if inside && (insert || encops::bit_test(&fx.fr.w[out..out + bw], r)) {
                     let lv = v.at(fx)?;
-                    words::bit_set(&mut fx.fr.w[out..out + bw], r as usize);
+                    encops::bit_set(&mut fx.fr.w[out..out + bw], r as usize);
                     match slot {
                         SlotLayout::Words(w) => {
                             fx.copy_to(lv, out + bw + r as usize * w, w);
@@ -204,9 +204,9 @@ impl<'c> Compiler<'c> {
                 let l = b.at(fx)?;
                 let r = r(fx)?;
                 fx.copy_to(l, out, n);
-                if r >= 0 && (r as usize) < u && words::bit_test(&fx.fr.w[out..out + bw], r) {
+                if r >= 0 && (r as usize) < u && encops::bit_test(&fx.fr.w[out..out + bw], r) {
                     let ru = r as usize;
-                    words::bit_clear(&mut fx.fr.w[out..out + bw], ru);
+                    encops::bit_clear(&mut fx.fr.w[out..out + bw], ru);
                     match slot {
                         SlotLayout::Words(w) => {
                             fx.fr.w[out + bw + ru * w..out + bw + (ru + 1) * w].fill(0);

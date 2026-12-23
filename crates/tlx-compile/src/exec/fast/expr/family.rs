@@ -4,7 +4,7 @@ use tlx_eval::EvalError;
 use tlx_layout::Shape;
 use tlx_value::{order, Value};
 
-use super::super::super::words;
+use super::super::super::encops;
 use super::super::{copy_words, move_words, BoolF, Code, Fx, Loc, R};
 use super::*;
 use crate::ir::*;
@@ -431,7 +431,7 @@ impl<'c> Compiler<'c> {
                         if r < 0 || r as u64 >= u {
                             return err("set element outside the layout universe");
                         }
-                        words::bit_set(&mut fx.fr.w[out..out + n], r as usize);
+                        encops::bit_set(&mut fx.fr.w[out..out + n], r as usize);
                         Ok(true)
                     })?;
                     Ok(Loc::frame(out))

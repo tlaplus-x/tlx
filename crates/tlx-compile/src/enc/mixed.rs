@@ -17,13 +17,14 @@ use std::sync::{Arc, OnceLock};
 
 use tlx_base::hash::StableHasher;
 use tlx_eval::Interp;
+use tlx_layout::Shape;
 use tlx_native::mixed::{Args, In, Kind, Out, RegionEnv, RegionError, RegionSig, Regions};
 use tlx_runtime::stats;
 use tlx_value::Value;
 
 use crate::exec::{fast, memo, S1View};
-use crate::ir::{Expr, IndexMap, ShapeId, Stmt, Temp, Ty};
-use crate::types::Typing;
+use crate::ir::{CmpOp, Expr, IndexMap, IntOp, IterMode, SetOp, ShapeId, Stmt, Temp, Ty};
+use crate::types::{hash_ref_op, hash_shape, hash_value_header, hash_value_structural, Typing};
 
 /// Where a region is called from: which states it sees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -104,8 +105,9 @@ pub struct RegionTable {
     /// hash (a second, independent hash for the build cache key).
     hash: u64,
     second: u64,
-    /// For `canonical()`.
-    shapes: Vec<String>,
+    /// Shapes registered in the typing this table belongs to (hashed structurally
+    /// and compared directly in `verify_typing`).
+    shapes: Vec<Shape>,
     /// Per region: its results may be memoized (pure, known read set).
     memo_ok: Vec<bool>,
     /// Per region: the region whose memo node it shares (equivalent
@@ -155,7 +157,7 @@ impl RegionTable {
             .iter()
             .map(|r| RegionSig { inputs: r.inputs.iter().map(|t| kind(r.temps[*t as usize])).collect(), result: kind(r.expr.ty) })
             .collect();
-        let shapes = (0..typing.num_shapes() as ShapeId).map(|sid| format!("{:?}", typing.shape(sid))).collect();
+        let shapes = (0..typing.num_shapes() as ShapeId).map(|sid| typing.shape(sid).clone()).collect();
         let s1_reads = regions.iter().map(Region::s1_reads).collect();
         let memo_ok = regions.iter().map(|r| r.info.pure && r.info.reads.is_some()).collect();
         let counts = regions.iter().map(|_| std::array::from_fn(|_| AtomicU64::new(0))).collect();
@@ -191,9 +193,7 @@ impl RegionTable {
     }
 
     pub(crate) fn verify_typing(&self, typing: &Typing) -> Result<(), String> {
-        if self.shapes.len() != typing.num_shapes()
-            || self.shapes.iter().enumerate().any(|(i, s)| *s != format!("{:?}", typing.shape(i as ShapeId)))
-        {
+        if self.shapes.len() != typing.num_shapes() || self.shapes.iter().enumerate().any(|(i, s)| s != typing.shape(i as ShapeId)) {
             return Err("region table belongs to a different shape registry".into());
         }
         for r in &self.regions {
@@ -375,8 +375,10 @@ impl RegionTable {
     /// meaningful within one typing).
     fn ty_text(&self, t: Ty) -> String {
         match t {
-            Ty::Enc(sid) => format!("Enc({})", self.shapes[sid as usize]),
-            t => format!("{t:?}"),
+            Ty::Bool => "Bool".into(),
+            Ty::Int => "Int".into(),
+            Ty::Val => "Val".into(),
+            Ty::Enc(sid) => format!("Enc({:?})", self.shapes[sid as usize]),
         }
     }
 
@@ -422,7 +424,7 @@ impl RegionTable {
     fn hash_structure(&self, h: &mut Hashing) {
         h.u64(self.shapes.len() as u64);
         for s in &self.shapes {
-            h.str(s);
+            hash_shape(h, s);
         }
         h.u64(self.regions.len() as u64);
         for r in &self.regions {
@@ -434,7 +436,12 @@ impl RegionTable {
             for t in &r.inputs {
                 h.u64(*t as u64);
             }
-            h.u64(r.ctx as u64);
+            h.u8(match r.ctx {
+                RegionCtx::Init => 0,
+                RegionCtx::Action => 1,
+                RegionCtx::StatePred => 2,
+                RegionCtx::TransPred => 3,
+            });
             h.u64(r.assigned.len() as u64);
             for a in r.assigned.iter() {
                 h.u64(*a as u64);
@@ -465,6 +472,162 @@ fn hash_ty(h: &mut Hashing, t: Ty) {
     }
 }
 
+fn expr_kind_tag(k: &crate::ir::ExprKind) -> u8 {
+    use crate::ir::ExprKind as K;
+    match k {
+        K::Const(_) => 0,
+        K::ConstWords(_) => 1,
+        K::OrderedSet { .. } => 2,
+        K::SortedMapKeys { .. } => 3,
+        K::Var(_) => 4,
+        K::NextVar(_) => 5,
+        K::Temp(_) => 6,
+        K::Not(_) => 7,
+        K::If(..) => 8,
+        K::Neg(_) => 9,
+        K::Eq(..) => 10,
+        K::Convert(_) => 11,
+        K::Apply(..) => 12,
+        K::BitMember { .. } => 13,
+        K::BitCard(_) => 14,
+        K::Rank(_) => 15,
+        K::SeqLen(_) => 16,
+        K::IntRange(..) => 17,
+        K::Subsets { .. } => 18,
+        K::MapGet { .. } => 19,
+        K::MapMerge(..) => 20,
+        K::SortedMapGet { .. } => 21,
+        K::SortedMapMember { .. } => 22,
+        K::SortedMapMerge(..) => 23,
+        K::SortedMapDom(_) => 24,
+        K::And(_) => 25,
+        K::Or(_) => 26,
+        K::Concat(_) => 27,
+        K::BitSet(_) => 28,
+        K::Tuple(_) => 29,
+        K::BoolLut { .. } => 30,
+        K::Pack { .. } => 31,
+        K::IntBin(..) => 32,
+        K::IntCmp(..) => 33,
+        K::BitSetOp(..) => 34,
+        K::Exists { .. } => 35,
+        K::Forall { .. } => 36,
+        K::Choose { .. } => 37,
+        K::Filter { .. } => 38,
+        K::Collect { .. } => 39,
+        K::UnionFold { .. } => 40,
+        K::MapBuild { .. } => 41,
+        K::SortedMapBuild { .. } => 42,
+        K::MapDel { .. } => 43,
+        K::SortedMapDel { .. } => 44,
+        K::MapSet { .. } => 45,
+        K::Fold { .. } => 46,
+        K::IterFold { .. } => 47,
+        K::Let { .. } => 48,
+        K::ValField(..) => 49,
+        K::RefOp { .. } => 50,
+        K::RefElems(_) => 51,
+        K::Slice { .. } => 52,
+        K::ExceptAt { .. } => 53,
+        K::Index { .. } => 54,
+        K::ExceptIndex { .. } => 55,
+        K::SeqIndex { .. } => 56,
+        K::SeqTail { .. } => 57,
+        K::SeqSub { .. } => 58,
+        K::SortedMember { .. } => 59,
+        K::SeqAppend { .. } => 60,
+        K::SeqConcat { .. } => 61,
+        K::SortedInsert { .. } => 62,
+        K::SortedOp { .. } => 63,
+        K::SeqFilter { .. } => 64,
+        K::UnionField { .. } => 65,
+        K::UnionFieldInt { .. } => 66,
+        K::ConstElems { .. } => 67,
+        K::Fail(_) => 68,
+        K::RankFlat { .. } => 69,
+        K::Recode { .. } => 70,
+        K::RankUnion { .. } => 71,
+        K::Lookup { .. } => 72,
+        K::MapPut { .. } => 73,
+        K::SortedMapPut { .. } => 74,
+        K::Enabled(_) => 75,
+        K::Call { .. } => 76,
+        K::ValOp { .. } => 77,
+        K::Interp { .. } => 78,
+    }
+}
+
+fn stmt_tag(s: &Stmt) -> u8 {
+    match s {
+        Stmt::Stop => 0,
+        Stmt::Emit => 1,
+        Stmt::Guard { .. } => 2,
+        Stmt::If { .. } => 3,
+        Stmt::Then { .. } => 4,
+        Stmt::Branches(_) => 5,
+        Stmt::Let { .. } => 6,
+        Stmt::ForEach { .. } => 7,
+        Stmt::Assign { .. } => 8,
+        Stmt::Error(_) => 9,
+        Stmt::Repeat { .. } => 10,
+        Stmt::Count(_) => 11,
+        Stmt::Compose { .. } => 12,
+    }
+}
+
+fn int_op_tag(op: IntOp) -> u8 {
+    match op {
+        IntOp::Add => 0,
+        IntOp::Sub => 1,
+        IntOp::Mul => 2,
+        IntOp::DivFloor => 3,
+        IntOp::DivNat => 4,
+        IntOp::Pow => 5,
+        IntOp::Gcd => 6,
+        IntOp::Mod => 7,
+    }
+}
+
+fn cmp_op_tag(op: CmpOp) -> u8 {
+    match op {
+        CmpOp::Lt => 0,
+        CmpOp::Le => 1,
+        CmpOp::Gt => 2,
+        CmpOp::Ge => 3,
+    }
+}
+
+fn set_op_tag(op: SetOp) -> u8 {
+    match op {
+        SetOp::Union => 0,
+        SetOp::Inter => 1,
+        SetOp::Diff => 2,
+    }
+}
+
+fn hash_op_ref(h: &mut Hashing, r: tlx_sema::hir::OpRef) {
+    use tlx_sema::hir::OpRef;
+    match r {
+        OpRef::Def(d) => {
+            h.u8(0);
+            h.u64(d.0 as u64);
+        }
+        OpRef::Const(c) => {
+            h.u8(1);
+            h.u64(c.0 as u64);
+        }
+        OpRef::Param(p) => {
+            h.u8(2);
+            h.u64(p.0 as u64);
+        }
+        OpRef::Builtin(b) => {
+            h.u8(3);
+            h.u64(b as u32 as u64);
+            h.str(b.name());
+        }
+    }
+}
+
 /// Feed the structure of `e` to `h`: per node its kind, type and every
 /// payload that is not a child expression (indices, offsets, sizes,
 /// tables, constants, operators, flags, the number of children of a
@@ -474,8 +637,7 @@ fn hash_ty(h: &mut Hashing, t: Ty) {
 /// not compile until its payload is hashed here.
 fn hash_expr(h: &mut Hashing, e: &Expr) {
     use crate::ir::{Deferred, ExprKind as K};
-    // (The variant's index, through `Hashing`'s `Hasher`.)
-    std::hash::Hash::hash(&std::mem::discriminant(&*e.kind), h);
+    h.u8(expr_kind_tag(&e.kind));
     hash_ty(h, e.ty);
     let span = |h: &mut Hashing, x: &tlx_sema::hir::Expr| {
         h.u64(x.span.file.0 as u64);
@@ -491,21 +653,21 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
     };
     let loc = |h: &mut Hashing, l: crate::ir::FieldLoc| match l {
         crate::ir::FieldLoc::Words(w) => {
-            h.u64(0);
+            h.u8(0);
             h.u64(w as u64);
         }
         crate::ir::FieldLoc::Bits(p) => {
-            h.u64(1);
+            h.u8(1);
             h.u64((p.word as u64) << 16 | (p.shift as u64) << 8 | p.bits as u64);
         }
     };
     let slot = |h: &mut Hashing, s: crate::ir::SlotLayout| match s {
         crate::ir::SlotLayout::Words(w) => {
-            h.u64(0);
+            h.u8(0);
             h.u64(w as u64);
         }
         crate::ir::SlotLayout::Bits { bits, top } => {
-            h.u64(1);
+            h.u8(1);
             h.u64((bits as u64) << 8 | top as u64);
         }
     };
@@ -514,9 +676,9 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
         K::ConstWords(w) => words(h, w),
         K::OrderedSet { plan, .. } => words(h, plan),
         K::SortedMapKeys { plan, .. } => match plan {
-            None => h.u64(0),
+            None => h.u8(0),
             Some(p) => {
-                h.u64(1);
+                h.u8(1);
                 words(h, p);
             }
         },
@@ -539,7 +701,8 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
         | K::SortedMapGet { .. }
         | K::SortedMapMember { .. }
         | K::SortedMapMerge(..)
-        | K::SortedMapDom(_) => {}
+        | K::SortedMapDom(_)
+        | K::RefElems(_) => {}
         K::And(xs) | K::Or(xs) | K::Concat(xs) | K::BitSet(xs) | K::Tuple(xs) => h.u64(xs.len() as u64),
         K::BoolLut { mask, inputs } => {
             h.u64(*mask);
@@ -549,9 +712,9 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
             h.u64(parts.len() as u64);
             locs.iter().for_each(|l| loc(h, *l));
         }
-        K::IntBin(op, ..) => h.str(&format!("{op:?}")),
-        K::IntCmp(op, ..) => h.str(&format!("{op:?}")),
-        K::BitSetOp(op, ..) => h.str(&format!("{op:?}")),
+        K::IntBin(op, ..) => h.u8(int_op_tag(*op)),
+        K::IntCmp(op, ..) => h.u8(cmp_op_tag(*op)),
+        K::BitSetOp(op, ..) => h.u8(set_op_tag(*op)),
         K::Exists { bind, .. }
         | K::Forall { bind, .. }
         | K::Choose { bind, .. }
@@ -572,23 +735,22 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
             h.u64(*bind as u64);
         }
         K::Let { temp, .. } => h.u64(*temp as u64),
-        K::ValField(_, f) => h.str(&format!("{f:?}")),
+        K::ValField(_, f) => h.str(f.as_str()),
         K::RefOp { op, args } => {
-            h.str(&format!("{op:?}"));
+            hash_ref_op(h, op, |h, sid| h.u64(sid as u64));
             h.u64(args.len() as u64);
         }
-        K::RefElems(_) => h.str("refelems"),
         K::Slice { loc: l, .. } | K::ExceptAt { loc: l, .. } => loc(h, *l),
         K::Index { map, slot: s, .. } | K::ExceptIndex { map, slot: s, .. } => {
             slot(h, *s);
             match map {
                 IndexMap::IntRange { lo, n } => {
-                    h.u64(0);
+                    h.u8(0);
                     h.u64(*lo as u64);
                     h.u64(*n as u64);
                 }
                 IndexMap::Table(t) => {
-                    h.u64(1);
+                    h.u8(1);
                     table(h, t);
                 }
             }
@@ -601,7 +763,7 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
         }
         K::SortedInsert { elem_words, max_card: max, .. } => h.u64((*elem_words as u64) << 32 | *max as u64),
         K::SortedOp { op, elem_words, max_card, .. } => {
-            h.str(&format!("{op:?}"));
+            h.u8(set_op_tag(*op));
             h.u64((*elem_words as u64) << 32 | *max_card as u64);
         }
         K::SeqFilter { bind, slot: s, .. } => {
@@ -612,8 +774,11 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
             h.u64(locs.len() as u64);
             for o in locs.iter() {
                 match o {
-                    None => h.u64(u64::MAX),
-                    Some(l) => loc(h, *l),
+                    None => h.u8(0),
+                    Some(l) => {
+                        h.u8(1);
+                        loc(h, *l);
+                    }
                 }
             }
         }
@@ -621,8 +786,9 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
             h.u64(entries.len() as u64);
             for x in entries.iter() {
                 match x {
-                    None => h.u64(u64::MAX),
+                    None => h.u8(0),
                     Some((l, lo)) => {
+                        h.u8(1);
                         loc(h, *l);
                         h.u64(*lo as u64);
                     }
@@ -666,6 +832,7 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
             h.u64(args.len() as u64);
         }
         K::ValOp { op, args } => {
+            h.u64(*op as u32 as u64);
             h.str(op.name());
             h.u64(args.len() as u64);
         }
@@ -681,21 +848,28 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
             }
             h.u64(deferred.len() as u64);
             for x in deferred {
-                std::hash::Hash::hash(&std::mem::discriminant(x), h);
                 match x {
-                    Deferred::Thunk(l, x) | Deferred::Once(l, x) => {
+                    Deferred::Thunk(l, x) => {
+                        h.u8(0);
+                        h.u64(l.0 as u64);
+                        span(h, x);
+                    }
+                    Deferred::Once(l, x) => {
+                        h.u8(1);
                         h.u64(l.0 as u64);
                         span(h, x);
                     }
                     Deferred::Lambda(l, params, x) => {
+                        h.u8(2);
                         h.u64(l.0 as u64);
                         h.u64(params.len() as u64);
                         params.iter().for_each(|p| h.u64(p.0 as u64));
                         span(h, x);
                     }
                     Deferred::OpRef(l, r) => {
+                        h.u8(3);
                         h.u64(l.0 as u64);
-                        h.str(&format!("{r:?}"));
+                        hash_op_ref(h, *r);
                     }
                 }
             }
@@ -708,7 +882,7 @@ fn hash_expr(h: &mut Hashing, e: &Expr) {
 /// per statement its kind and payload, then its expression and its
 /// sub-statements.
 fn hash_stmt(h: &mut Hashing, s: &Stmt) {
-    std::hash::Hash::hash(&std::mem::discriminant(s), h);
+    h.u8(stmt_tag(s));
     match s {
         Stmt::Stop | Stmt::Emit | Stmt::Guard { .. } | Stmt::If { .. } => {}
         Stmt::Then { paths, .. } => {
@@ -722,7 +896,14 @@ fn hash_stmt(h: &mut Hashing, s: &Stmt) {
         }
         Stmt::Branches(bs) => h.u64(bs.len() as u64),
         Stmt::Let { temp, .. } => h.u64(*temp as u64),
-        Stmt::ForEach { bind, iter, .. } => h.u64((*bind as u64) << 2 | *iter as u64),
+        Stmt::ForEach { bind, iter, .. } => {
+            let mode = match iter {
+                IterMode::Enumerate => 0u64,
+                IterMode::Bound => 1,
+                IterMode::Normalized => 2,
+            };
+            h.u64((*bind as u64) << 2 | mode);
+        }
         Stmt::Assign { var, .. } => h.u64(*var as u64),
         Stmt::Error(m) => h.str(m),
         Stmt::Repeat { id, bind, .. } => h.u64((*id as u64) << 32 | *bind as u64),
@@ -746,8 +927,7 @@ fn hash_stmt(h: &mut Hashing, s: &Stmt) {
 const FNV_BASIS: u64 = 0xcbf29ce484222325;
 
 /// Two hashes (FNV-1a and `StableHasher`) of what is fed to it. (Also a
-/// `Hasher`, with integers fed little-endian, for values that only offer
-/// `Hash`.)
+/// `Hasher`, with integers fed little-endian, for shared structural hashers.)
 struct Hashing {
     fnv: u64,
     second: StableHasher,
@@ -760,6 +940,9 @@ struct Hashing {
 impl std::hash::Hasher for Hashing {
     fn write(&mut self, b: &[u8]) {
         self.bytes(b);
+    }
+    fn write_u8(&mut self, x: u8) {
+        self.u8(x);
     }
     fn write_u64(&mut self, x: u64) {
         self.u64(x);
@@ -781,6 +964,10 @@ impl Hashing {
         self.second.write(b);
     }
 
+    fn u8(&mut self, x: u8) {
+        self.bytes(&[x]);
+    }
+
     fn u64(&mut self, x: u64) {
         self.bytes(&x.to_le_bytes());
     }
@@ -796,36 +983,24 @@ impl Hashing {
     /// materializing lazy sets or invoking evaluator code otherwise), computed
     /// once per shared value.
     fn value(&mut self, v: &Value) {
-        let shared = match v {
-            Value::Set(a) | Value::Tuple(a) => Some((Arc::as_ptr(a) as *const () as usize, a.len())),
-            Value::Record(a) => Some((Arc::as_ptr(a) as *const () as usize, a.len())),
-            Value::Fcn(a, dom) => {
-                self.str(&format!("{dom:?}"));
-                Some((Arc::as_ptr(a) as *const () as usize, a.len()))
-            }
-            _ => None,
-        };
-        let Some((at, len)) = shared else {
-            self.value_unshared(v);
+        let Some(at) = hash_value_header(self, v, Hashing::value) else {
             return;
         };
-        std::hash::Hash::hash(&std::mem::discriminant(v), self);
-        self.u64(len as u64);
         let digest = match self.consts.get(&at) {
             Some(&d) => d,
             None => {
                 // Containers with nested `LazyFcn` / `LazySet::Custom` bypass
                 // `fingerprint` so hashing never re-enters evaluator code.
                 let d = if v.has_lazy_callable() {
-                    let mut sub = Hashing { fnv: FNV_BASIS, second: StableHasher::new(), consts: Default::default() };
-                    sub.value_structural(v);
-                    sub.second.finish()
+                    let mut sub = StableHasher::new();
+                    hash_value_structural(&mut sub, v);
+                    sub.finish()
                 } else {
                     tlx_value::fuel::with_fuel(tlx_eval::Interp::CONST_FOLD_EVAL_FUEL, || tlx_value::fingerprint::fingerprint(v))
                         .unwrap_or_else(|_| {
-                            let mut sub = Hashing { fnv: FNV_BASIS, second: StableHasher::new(), consts: Default::default() };
-                            sub.value_structural(v);
-                            sub.second.finish()
+                            let mut sub = StableHasher::new();
+                            hash_value_structural(&mut sub, v);
+                            sub.finish()
                         })
                 };
                 self.consts.insert(at, d);
@@ -833,88 +1008,6 @@ impl Hashing {
             }
         };
         self.u64(digest);
-    }
-
-    fn value_unshared(&mut self, v: &Value) {
-        std::hash::Hash::hash(&std::mem::discriminant(v), self);
-        match v {
-            Value::Bool(b) => self.u64(u64::from(*b)),
-            Value::Int(n) => self.u64(*n as u64),
-            Value::Str(s) | Value::ModelValue(s) => self.str(s.as_str()),
-            Value::Interval(lo, hi) => {
-                self.u64(*lo as u64);
-                self.u64(*hi as u64);
-            }
-            Value::LazySet(ls) => self.lazy_set(ls),
-            // Generated code relies only on the region ABI (ids, input/result
-            // shapes) and the host `RegionTable` supplies the live callable at
-            // runtime (see `RegionTable::hash_structure`), so hash an opaque
-            // variant tag without formatting or materializing the callable.
-            Value::LazyFcn(_) => self.u64(0x4c46_434e),
-            Value::Set(_) | Value::Tuple(_) | Value::Record(_) | Value::Fcn(_, _) => self.value_structural(v),
-        }
-    }
-
-    fn lazy_set(&mut self, ls: &tlx_value::LazySet) {
-        use tlx_value::LazySet as L;
-        std::hash::Hash::hash(&std::mem::discriminant(ls), self);
-        match ls {
-            L::Enum(es) | L::Product(es) => {
-                self.u64(es.len() as u64);
-                for e in es.iter() {
-                    self.value(e);
-                }
-            }
-            L::Subset(s) | L::Seq(s) | L::Union(s) => self.value(s),
-            L::KSubset(k, s) => {
-                self.u64(*k as u64);
-                self.value(s);
-            }
-            L::FcnSet(d, r) | L::Cup(d, r) | L::Cap(d, r) | L::Diff(d, r) => {
-                self.value(d);
-                self.value(r);
-            }
-            L::RecordSet(fs) => {
-                self.u64(fs.len() as u64);
-                for (k, s) in fs.iter() {
-                    self.str(k.as_str());
-                    self.value(s);
-                }
-            }
-            L::Nat | L::Int | L::StringSet | L::Any => {}
-            // Same ABI invariant as `Value::LazyFcn`: the host `RegionTable`
-            // supplies the live custom set at runtime, so avoid formatting or
-            // evaluating its predicate during build-cache hashing.
-            L::Custom(_) => self.u64(0x4c43_5553),
-        }
-    }
-
-    fn value_structural(&mut self, v: &Value) {
-        std::hash::Hash::hash(&std::mem::discriminant(v), self);
-        match v {
-            Value::Set(es) | Value::Tuple(es) => {
-                self.u64(es.len() as u64);
-                for e in es.iter() {
-                    self.value(e);
-                }
-            }
-            Value::Record(fs) => {
-                self.u64(fs.len() as u64);
-                for (k, x) in fs.iter() {
-                    self.str(k.as_str());
-                    self.value(x);
-                }
-            }
-            Value::Fcn(ps, dom) => {
-                self.str(&format!("{dom:?}"));
-                self.u64(ps.len() as u64);
-                for (k, x) in ps.iter() {
-                    self.value(k);
-                    self.value(x);
-                }
-            }
-            _ => self.value_unshared(v),
-        }
     }
 }
 

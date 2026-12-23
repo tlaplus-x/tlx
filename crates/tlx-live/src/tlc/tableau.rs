@@ -91,8 +91,8 @@ impl Arena {
         }
     }
 
-    /// TLC's `makeBinary` over a pre-flattened conjunction row without cloning `F`.
-    fn binary_conj_row(&mut self, row: &[&F]) -> Id {
+    /// Flatten a conjunction row `row` into its leaf conjunct references without cloning `F`.
+    fn flatten_conj_row<'a>(row: &[&'a F]) -> Vec<&'a F> {
         let mut flat = Vec::with_capacity(row.len());
         for &f in row {
             if let F::And(ys) = f {
@@ -101,6 +101,12 @@ impl Arena {
                 flat.push(f);
             }
         }
+        flat
+    }
+
+    /// TLC's `makeBinary` over a pre-flattened conjunction row without cloning `F`.
+    fn binary_conj_row(&mut self, row: &[&F]) -> Id {
+        let flat = Self::flatten_conj_row(row);
         self.binary_refs(true, &flat)
     }
 
@@ -638,20 +644,28 @@ impl PreparedArena {
         let mut prefix_buf: Vec<(u32, bool)> = Vec::new();
         let mut act_buf: Vec<(u32, bool)> = Vec::new();
 
+        let enqueue = |succ_seed: Option<Vec<Id>>,
+                       seen_imps: &mut FxSet<ParBits>,
+                       queue: &mut VecDeque<Vec<Id>>,
+                       budget: &mut CheckBudget|
+         -> Result<(), LiveLimitError> {
+            let Some(succ_seed) = succ_seed else { return Ok(()) };
+            let bits = ParBits::from_ids(&succ_seed, self.num_ids());
+            if seen_imps.insert(bits) {
+                if seen_imps.len() > budget.max_imps {
+                    return Err(LiveLimitError);
+                }
+                budget.charge_bytes(par_set_bytes(succ_seed.len(), self.num_ids()))?;
+                queue.push_back(succ_seed);
+            }
+            Ok(())
+        };
+
         if mode == CheckMode::SuccessorsOnly {
             let init_pars = self.particle_closure_factored(&[root], true, budget)?;
             for fp in init_pars {
                 let succ_seed = if fp.indep_evens.is_empty() { Some(self.next_imps(&fp.base.ids)) } else { fp.factored_succ };
-                if let Some(succ_seed) = succ_seed {
-                    let bits = ParBits::from_ids(&succ_seed, self.num_ids());
-                    if seen_imps.insert(bits) {
-                        if seen_imps.len() > budget.max_imps {
-                            return Err(LiveLimitError);
-                        }
-                        budget.charge_bytes(par_set_bytes(succ_seed.len(), self.num_ids()))?;
-                        queue.push_back(succ_seed);
-                    }
-                }
+                enqueue(succ_seed, &mut seen_imps, &mut queue, budget)?;
             }
         } else {
             let root_seed = vec![root];
@@ -692,16 +706,7 @@ impl PreparedArena {
                     budget.charge_bytes(par_set_bytes(fp.base.ids.len(), self.num_ids()))?;
                     seen_factored.push(fp);
                 }
-                if let Some(succ_seed) = succ_seed {
-                    let bits = ParBits::from_ids(&succ_seed, self.num_ids());
-                    if seen_imps.insert(bits) {
-                        if seen_imps.len() > budget.max_imps {
-                            return Err(LiveLimitError);
-                        }
-                        budget.charge_bytes(par_set_bytes(succ_seed.len(), self.num_ids()))?;
-                        queue.push_back(succ_seed);
-                    }
-                }
+                enqueue(succ_seed, &mut seen_imps, &mut queue, budget)?;
             }
             if mode == CheckMode::InitialOnly {
                 break;
@@ -849,6 +854,28 @@ impl PreparedArena {
         Ok(vec![t1])
     }
 
+    /// Scan `ids` for state literals (stopping at the first `T::Bool(false)`).
+    /// Returns whether `T::Bool(false)` was seen.
+    fn collect_state_lits(&self, ids: &[Id], out: &mut Vec<(u32, bool)>) -> bool {
+        for &x in ids {
+            match self.nodes[x as usize] {
+                T::Bool(false) => return true,
+                T::Lit { action: false, atom, pos } => out.push((atom, pos)),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Append action literals of `ids` to `out`.
+    fn collect_action_lits(&self, ids: &[Id], out: &mut Vec<(u32, bool)>) {
+        for &x in ids {
+            if let T::Lit { action: true, atom, pos } = self.nodes[x as usize] {
+                out.push((atom, pos));
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments, reason = "reuses caller scratch buffers across factored particle emission")]
     fn emit_factored_checks(
         &self,
@@ -862,36 +889,23 @@ impl PreparedArena {
         act_buf: &mut Vec<(u32, bool)>,
     ) -> Result<(), LiveLimitError> {
         prefix_buf.clear();
-        let mut has_false = false;
-        for &x in &fp.base.ids {
-            match self.nodes[x as usize] {
-                T::Bool(false) => {
-                    has_false = true;
-                    break;
-                }
-                T::Lit { action: false, atom, pos } => prefix_buf.push((atom, pos)),
-                _ => {}
-            }
-        }
+        let has_false = self.collect_state_lits(&fp.base.ids, prefix_buf);
         let prefix_node = trie.insert_path_under(parent_node, prefix_buf)?;
         if has_false {
             return Ok(());
         }
+        let push_action = |sink: &mut ActionCheckSink<'_>, acts: &[(u32, bool)]| {
+            let mut state_lits = Vec::with_capacity(parent_state.len() + prefix_buf.len());
+            state_lits.extend_from_slice(parent_state);
+            state_lits.extend_from_slice(prefix_buf);
+            sink.push_tableau(CheckExpr::from_particle_lits(&state_lits, acts))
+        };
         act_buf.clear();
-        if actions.is_some() {
+        if let Some(sink) = actions.as_deref_mut() {
             act_buf.extend_from_slice(parent_acts);
-            for &x in &fp.base.ids {
-                if let T::Lit { action: true, atom, pos } = self.nodes[x as usize] {
-                    act_buf.push((atom, pos));
-                }
-            }
-            let has_own_acts = act_buf.len() > parent_acts.len();
-            if has_own_acts {
-                let mut state_lits = Vec::with_capacity(parent_state.len() + prefix_buf.len());
-                state_lits.extend_from_slice(parent_state);
-                state_lits.extend_from_slice(prefix_buf);
-                let expr = CheckExpr::from_particle_lits(&state_lits, act_buf);
-                actions.as_deref_mut().expect("checked above").push_tableau(expr)?;
+            self.collect_action_lits(&fp.base.ids, act_buf);
+            if act_buf.len() > parent_acts.len() {
+                push_action(sink, act_buf)?;
             }
         }
         for &e in &fp.indep_evens {
@@ -906,13 +920,10 @@ impl PreparedArena {
                 }
                 T::Lit { action: true, atom, pos } => {
                     if let Some(sink) = actions.as_deref_mut() {
-                        let mut state_lits = Vec::with_capacity(parent_state.len() + prefix_buf.len());
-                        state_lits.extend_from_slice(parent_state);
-                        state_lits.extend_from_slice(prefix_buf);
                         act_buf.push((atom, pos));
-                        let expr = CheckExpr::from_particle_lits(&state_lits, act_buf);
+                        let res = push_action(sink, act_buf);
                         act_buf.pop();
-                        sink.push_tableau(expr)?;
+                        res?;
                     }
                 }
                 T::Bool(_) => {}
@@ -988,24 +999,10 @@ fn collect_symbols(f: &F, out: &mut FxSet<(u8, u32)>) {
 
 fn extract_alpha_state(ar: &PreparedArena, par: &ParSet) -> (Vec<(u32, bool)>, bool, Vec<(u32, bool)>) {
     let mut prefix = Vec::new();
-    let mut has_false = false;
-    for &x in &par.ids {
-        match ar.nodes[x as usize] {
-            T::Bool(false) => {
-                has_false = true;
-                break;
-            }
-            T::Lit { action: false, atom, pos } => prefix.push((atom, pos)),
-            _ => {}
-        }
-    }
+    let has_false = ar.collect_state_lits(&par.ids, &mut prefix);
     let mut acts = Vec::new();
     if !has_false {
-        for &x in &par.ids {
-            if let T::Lit { action: true, atom, pos } = ar.nodes[x as usize] {
-                acts.push((atom, pos));
-            }
-        }
+        ar.collect_action_lits(&par.ids, &mut acts);
     }
     (prefix, has_false, acts)
 }
@@ -1027,27 +1024,13 @@ fn try_collect_factored_components(
     mut actions: Option<&mut ActionCheckSink<'_>>,
     budget: &mut CheckBudget,
 ) -> Result<bool, LiveLimitError> {
-    let mut flat = Vec::with_capacity(row.len());
-    let source = if row.len() == 1 {
-        if let F::Even(inner) = row[0] {
-            std::slice::from_ref(&**inner)
-        } else {
-            &[]
-        }
+    let flat = if let [F::Even(inner)] = row {
+        let mut flat = Vec::new();
+        Arena::collect_flat(true, std::slice::from_ref(&**inner), &mut flat);
+        flat
     } else {
-        &[]
+        Arena::flatten_conj_row(row)
     };
-    if !source.is_empty() {
-        Arena::collect_flat(true, source, &mut flat);
-    } else {
-        for &f in row {
-            if let F::And(ys) = f {
-                Arena::collect_flat(true, ys, &mut flat);
-            } else {
-                flat.push(f);
-            }
-        }
-    }
     let mut pure_alpha: Vec<&F> = Vec::new();
     let mut components: Vec<&F> = Vec::new();
     for &f in &flat {
@@ -1121,68 +1104,53 @@ fn try_collect_factored_components(
         (p0, hf0, a0, p1, hf1, a1)
     };
 
-    let node_0 = trie.insert_path_under(NO_ID, &prefix_0)?;
-    if !has_false_0 {
-        if !acts_0.is_empty() {
-            if let Some(sink) = actions.as_deref_mut() {
-                sink.push_tableau(CheckExpr::from_particle_lits(&prefix_0, &acts_0))?;
-            }
+    let mut emit_phase = |prefix: &[(u32, bool)], has_false: bool, acts: &[(u32, bool)], mode: CheckMode| -> Result<(), LiveLimitError> {
+        let node = trie.insert_path_under(NO_ID, prefix)?;
+        if has_false {
+            return Ok(());
         }
-        if include_successors && !has_false_1 && prefix_0 == prefix_1 && acts_0 == acts_1 {
-            for (comp, root) in &prepared_comps {
-                comp.collect_checks_under(
-                    *root,
-                    CheckMode::AllReachable,
-                    node_0,
-                    &prefix_0,
-                    &acts_0,
-                    trie,
-                    actions.as_deref_mut(),
-                    budget,
-                )?;
+        if !acts.is_empty() {
+            if let Some(sink) = actions.as_deref_mut() {
+                sink.push_tableau(CheckExpr::from_particle_lits(prefix, acts))?;
             }
-            return Ok(true);
         }
         for (comp, root) in &prepared_comps {
-            comp.collect_checks_under(*root, CheckMode::InitialOnly, node_0, &prefix_0, &acts_0, trie, actions.as_deref_mut(), budget)?;
+            comp.collect_checks_under(*root, mode, node, prefix, acts, trie, actions.as_deref_mut(), budget)?;
         }
-    }
-    if include_successors {
-        let node_1 = trie.insert_path_under(NO_ID, &prefix_1)?;
-        if !has_false_1 {
-            if !acts_1.is_empty() {
-                if let Some(sink) = actions.as_deref_mut() {
-                    sink.push_tableau(CheckExpr::from_particle_lits(&prefix_1, &acts_1))?;
-                }
-            }
-            for (comp, root) in &prepared_comps {
-                comp.collect_checks_under(
-                    *root,
-                    CheckMode::SuccessorsOnly,
-                    node_1,
-                    &prefix_1,
-                    &acts_1,
-                    trie,
-                    actions.as_deref_mut(),
-                    budget,
-                )?;
-            }
+        Ok(())
+    };
+    if include_successors && !has_false_0 && !has_false_1 && prefix_0 == prefix_1 && acts_0 == acts_1 {
+        emit_phase(&prefix_0, false, &acts_0, CheckMode::AllReachable)?;
+    } else {
+        emit_phase(&prefix_0, has_false_0, &acts_0, CheckMode::InitialOnly)?;
+        if include_successors {
+            emit_phase(&prefix_1, has_false_1, &acts_1, CheckMode::SuccessorsOnly)?;
         }
     }
     Ok(true)
 }
 
-/// Collect ordered state-predicate checks for the initial tableau particles of
-/// conjunction row `row` into `trie`.
-pub(super) fn collect_initial_row_checks(row: &[&F], trie: &mut TrieBuilder, budget: &mut CheckBudget) -> Result<(), LiveLimitError> {
+fn collect_row_checks_mode(
+    row: &[&F],
+    mode: CheckMode,
+    trie: &mut TrieBuilder,
+    mut actions: Option<&mut ActionCheckSink<'_>>,
+    budget: &mut CheckBudget,
+) -> Result<(), LiveLimitError> {
     budget.reset_row_bytes(MAX_CHECK_ROW_BYTES);
-    if try_collect_factored_components(row, false, trie, None, budget)? {
+    if try_collect_factored_components(row, mode != CheckMode::InitialOnly, trie, actions.as_deref_mut(), budget)? {
         return Ok(());
     }
     let mut ar = Arena::default();
     let root = ar.binary_conj_row(row);
     let prepared = ar.prepare(root);
-    prepared.collect_checks_under(root, CheckMode::InitialOnly, NO_ID, &[], &[], trie, None, budget)
+    prepared.collect_checks_under(root, mode, NO_ID, &[], &[], trie, actions, budget)
+}
+
+/// Collect ordered state-predicate checks for the initial tableau particles of
+/// conjunction row `row` into `trie`.
+pub(super) fn collect_initial_row_checks(row: &[&F], trie: &mut TrieBuilder, budget: &mut CheckBudget) -> Result<(), LiveLimitError> {
+    collect_row_checks_mode(row, CheckMode::InitialOnly, trie, None, budget)
 }
 
 /// Collect exact ordered state-predicate checks (into `trie`) and state-guarded
@@ -1194,14 +1162,7 @@ pub(super) fn collect_row_checks(
     actions: &mut ActionCheckSink<'_>,
     budget: &mut CheckBudget,
 ) -> Result<(), LiveLimitError> {
-    budget.reset_row_bytes(MAX_CHECK_ROW_BYTES);
-    if try_collect_factored_components(row, true, trie, Some(actions), budget)? {
-        return Ok(());
-    }
-    let mut ar = Arena::default();
-    let root = ar.binary_conj_row(row);
-    let prepared = ar.prepare(root);
-    prepared.collect_checks_under(root, CheckMode::AllReachable, NO_ID, &[], &[], trie, Some(actions), budget)
+    collect_row_checks_mode(row, CheckMode::AllReachable, trie, Some(actions), budget)
 }
 
 /// Whether `f` can structurally avoid carrying a sticky `T::All` obligation
@@ -1221,14 +1182,7 @@ fn may_have_accepting_sink(f: &F) -> bool {
 /// (a reachable empty particle `[] -> []`), decided without materializing the
 /// full exponential particle graph on wide or sticky conjunctions.
 pub(super) fn row_has_accepting_sink(row: &[&F]) -> bool {
-    let mut flat = Vec::with_capacity(row.len());
-    for &f in row {
-        if let F::And(ys) = f {
-            Arena::collect_flat(true, ys, &mut flat);
-        } else {
-            flat.push(f);
-        }
-    }
+    let mut flat = Arena::flatten_conj_row(row);
     // Unwrap a single outer `<>` repeatedly (`<>X` reaches `[]` iff `X` does).
     while flat.len() == 1 {
         if let F::Even(inner) = flat[0] {

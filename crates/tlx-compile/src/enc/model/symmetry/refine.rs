@@ -603,13 +603,13 @@ fn refine_fixed_map_slots(
             range,
             range_node,
             item.group_id,
-            crate::exec::words::bit_ranks(&item.raw[..bw]).map(|r| dims.slot.extract_at(&item.raw[bw..], r)),
+            crate::exec::encops::bit_ranks(&item.raw[..bw]).map(|r| dims.slot.extract_at(&item.raw[bw..], r)),
             mode,
             scratch,
         ),
         SlotLayout::Words(rw) => {
             let range_wide = item.wide_bitset && range.has_wide_bitset();
-            let children = crate::exec::words::bit_ranks(&item.raw[..bw]).map(|r| {
+            let children = crate::exec::encops::bit_ranks(&item.raw[..bw]).map(|r| {
                 let o = bw + r * rw;
                 PendingItem::Word(WorkItem {
                     plan: range,

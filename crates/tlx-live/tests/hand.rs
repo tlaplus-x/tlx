@@ -1,8 +1,6 @@
 //! Hand-made liveness scenarios.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use tlx_live::{check_lasso, Fairness, Graph, Lasso, Ltl};
 
 fn violated(g: &Graph, prop: &Ltl, fair: &[Fairness]) -> Lasso {

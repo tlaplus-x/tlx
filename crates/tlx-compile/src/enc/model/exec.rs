@@ -16,6 +16,7 @@ use tlx_runtime::stats::{self, Path, C};
 use tlx_runtime::{ErrorKind, GcEvent, Model, ModelError, StoreGcRetry, SuccessorEvent};
 
 use super::fingerprint::Fingerprint;
+use super::fp_paranoid::mismatch;
 use super::symmetry::{orbit_fp_factorized, orbit_fp_semi_factorized, FactorSymmetry, SemiFactorSymmetry, SmallOrbitTable, SymmetryEngine};
 use super::tier::{
     raw_probe_factor_sym, raw_probe_of, raw_probe_projected_orbit, raw_probe_projected_view, raw_probe_semi_factor_sym,
@@ -26,7 +27,6 @@ use super::{bailout_debug, BatchLease, EState, EmitGuard, EncModel, PredAt, Stat
 use crate::enc::adapt::{ACTION, STATE_PRED, TRANS_PRED};
 use crate::enc::native::Native;
 use crate::exec::fast;
-use crate::paranoid::mismatch;
 use crate::settings::InjectKind;
 
 /// Active in-kernel duplicate pre-filtering strategy for an `EncModel`.

@@ -3,12 +3,11 @@
 
 mod calls;
 mod emit_slab;
-mod fingerprint;
 mod loops;
 mod memory;
-pub(super) use emit_slab::{declare_emit_state, define_emit_state};
 #[cfg(test)]
-pub(super) use fingerprint::fp_words_ir;
+pub(super) use emit_slab::fp_words_ir;
+pub(super) use emit_slab::{declare_emit_state, define_emit_state};
 
 use std::collections::{HashMap, HashSet};
 
@@ -769,40 +768,29 @@ impl<'c, 't, 'f> Gen<'c, 't, 'f> {
     /// without speculative probing.
     pub(super) fn pred_prefix_planned(&mut self, p: &PredFn, prefix: crate::native_plan::PredPrefix) -> R<()> {
         self.set_temps(&p.temps);
-        self.emit_pred_prefix(&p.body, prefix)
+        let (lets, target) = prefix.unwrap_lets_and_arms(&p.body).map_err(|m| super::Unsupported(m.into()))?;
+        self.emit_pred_prefix_lets(&lets, target)
     }
 
-    fn emit_pred_prefix(&mut self, e: &Expr, prefix: crate::native_plan::PredPrefix) -> R<()> {
-        use crate::native_plan::{PredPrefix, PrefixCutoff};
-        if prefix.let_depth > 0 {
-            let ExprKind::Let { temp: t, value, body } = &*e.kind else {
-                return no("planned predicate prefix expected Let");
-            };
+    fn emit_pred_prefix_lets(&mut self, lets: &[(Temp, &Expr)], target: crate::native_plan::PredPrefixTarget<'_>) -> R<()> {
+        use crate::native_plan::PredPrefixTarget;
+        if let Some((&(t, value), rest)) = lets.split_first() {
             if value.ty == Ty::Val {
                 return no("boxed value");
             }
             let v = self.expr(value)?;
-            let inner = PredPrefix { let_depth: prefix.let_depth - 1, cutoff: prefix.cutoff };
-            return self.with_temp(*t, v, |g| g.emit_pred_prefix(body, inner));
+            return self.with_temp(t, v, |g| g.emit_pred_prefix_lets(rest, target));
         }
-        match prefix.cutoff {
-            PrefixCutoff::Whole => {
-                let c = self.bool_expr(e)?;
+        match target {
+            PredPrefixTarget::Whole(body) => {
+                let c = self.bool_expr(body)?;
                 let r = self.b.ins().ireduce(I32, c);
                 self.b.ins().return_(&[r]);
                 self.dead();
                 Ok(())
             }
-            PrefixCutoff::Leading(decided) => {
-                let (and, xs) = match &*e.kind {
-                    ExprKind::And(xs) => (true, xs),
-                    ExprKind::Or(xs) => (false, xs),
-                    _ => return no("planned predicate prefix expected And/Or"),
-                };
-                if decided == 0 || decided > xs.len() {
-                    return no("planned predicate prefix cutoff out of range");
-                }
-                for x in &xs[..decided] {
+            PredPrefixTarget::Leading { and, arms } => {
+                for x in arms {
                     let c = self.bool_expr(x)?;
                     let (exit, cont) = (self.b.create_block(), self.b.create_block());
                     if and {

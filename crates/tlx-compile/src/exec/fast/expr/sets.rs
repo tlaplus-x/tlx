@@ -1,7 +1,7 @@
 //! Set family of the closure compiler: bit sets, sorted sets, the ranks, the recodes,
 //! union field access and the boxed builders (moved verbatim from `encoded.rs`).
 
-use super::super::super::words;
+use super::super::super::encops;
 use super::*;
 use crate::ir::*;
 
@@ -253,7 +253,7 @@ impl<'c> Compiler<'c> {
                             if r < 0 || r as u64 >= u {
                                 return err("set element outside the layout");
                             }
-                            words::bit_set(&mut fx.fr.w[out..out + n], r as usize);
+                            encops::bit_set(&mut fx.fr.w[out..out + n], r as usize);
                         }
                         Ok(Loc::frame(out))
                     }),

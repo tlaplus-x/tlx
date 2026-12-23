@@ -1,8 +1,6 @@
 //! Randomized cross-check of `check_lasso` against brute-force lasso enumeration.
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use tlx_live::{check_lasso, Bits, Graph, Ltl};
 
 use tlx_testkit::XorShift64Star as Rng;

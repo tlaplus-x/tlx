@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tlx_layout::store::{self, RefOpError, Store, StorePin};
 
 use crate::ir::RefOp;
-use crate::types::Typing;
+use crate::types::{hash_ref_op, hash_shape, Typing};
 
 /// An argument of an operation: a word (a handle, an integer, a Boolean
 /// as 0/1) or the words of an encoding (`RefOp::FromEnc`).
@@ -177,20 +177,7 @@ impl RefOpTable {
                 _ => None,
             })
             .collect();
-        let mut text = String::new();
-        for (i, (op, n)) in ops.iter().enumerate() {
-            let shape = match op {
-                RefOp::FromEnc(sid) | RefOp::ToEnc(sid) => format!(" {:?}", typing.shape(*sid)),
-                _ => String::new(),
-            };
-            text += &format!("{i}: {} {n}{shape}\n", op_text(op));
-        }
-        let hash = {
-            use std::hash::Hasher;
-            let mut h = tlx_base::hash::StableHasher::new();
-            h.write(text.as_bytes());
-            h.finish()
-        };
+        let (text, hash) = format_and_hash_refops(&ops, typing);
         let counts = ops.iter().map(|_| [AtomicU64::new(0), AtomicU64::new(0)]).collect();
         let store = store?;
         Some(std::sync::Arc::new(RefOpTable { ops, ids, nodes, store, typing: typing.clone(), text, hash, counts }))
@@ -226,12 +213,60 @@ impl RefOpTable {
     }
 }
 
-/// An operation as text independent of interning (names, not symbol ids).
+/// Structural digest and canonical C-comment text of a `RefOpTable` (`CODE-13`),
+/// independent of Rust compiler `Debug` formatting and symbol interning ids.
+fn format_and_hash_refops(ops: &[(RefOp, usize)], typing: &Typing) -> (String, u64) {
+    use std::fmt::Write as _;
+    use std::hash::Hasher;
+    let mut h = tlx_base::hash::StableHasher::new();
+    h.write_u64(ops.len() as u64);
+    let mut text = String::new();
+    for (i, (op, n)) in ops.iter().enumerate() {
+        hash_ref_op(&mut h, op, |h, sid| hash_shape(h, typing.shape(sid)));
+        h.write_u64(*n as u64);
+        let _ = write!(text, "{i}: {} {n}", op_text(op));
+        if let RefOp::FromEnc(sid) | RefOp::ToEnc(sid) = op {
+            let mut sh = tlx_base::hash::StableHasher::new();
+            hash_shape(&mut sh, typing.shape(*sid));
+            let _ = write!(text, " shape={:016x}", sh.finish());
+        }
+        text.push('\n');
+    }
+    let hash = h.finish();
+    let _ = writeln!(text, "digest: {hash:016x}");
+    (text, hash)
+}
+
+/// An operation as stable text independent of interning and `Debug` formatting.
 fn op_text(op: &RefOp) -> String {
+    use RefOp as O;
     match op {
-        RefOp::Field(s) => format!("Field({})", s.as_str()),
-        RefOp::Record(ns) => format!("Record({})", ns.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",")),
-        op => format!("{op:?}"),
+        O::Domain => "Domain".into(),
+        O::Apply => "Apply".into(),
+        O::Select => "Select".into(),
+        O::ValueAt => "ValueAt".into(),
+        O::SetAt => "SetAt".into(),
+        O::Single => "Single".into(),
+        O::Merge => "Merge".into(),
+        O::Member => "Member".into(),
+        O::InDomain => "InDomain".into(),
+        O::Field(s) => format!("Field({})", s.as_str()),
+        O::Cardinality => "Cardinality".into(),
+        O::Len => "Len".into(),
+        O::Append => "Append".into(),
+        O::Head => "Head".into(),
+        O::Tail => "Tail".into(),
+        O::Concat => "Concat".into(),
+        O::SubSeq => "SubSeq".into(),
+        O::Tuple => "Tuple".into(),
+        O::Record(ns) => format!("Record({})", ns.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(",")),
+        O::Eq => "Eq".into(),
+        O::FromInt => "FromInt".into(),
+        O::FromBool => "FromBool".into(),
+        O::ToInt => "ToInt".into(),
+        O::ToBool => "ToBool".into(),
+        O::FromEnc(sid) => format!("FromEnc({sid})"),
+        O::ToEnc(sid) => format!("ToEnc({sid})"),
     }
 }
 
@@ -368,5 +403,81 @@ mod tests {
                 assert_eq!(encoded.assume_init(), expected);
             }
         });
+    }
+
+    #[test]
+    fn distinct_refops_and_shape_witnesses_produce_distinct_refop_digests() {
+        use std::collections::HashSet;
+        use tlx_layout::{FcnWitness, SetWitness};
+        use tlx_value::Sym;
+
+        let store = store::StoreRef::new(1 << 16);
+        let mut typing = Typing::new(Arc::new(Layout::new(vec![Shape::Ref(store)])));
+        let s_enum = typing.id(&Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 3 }), max_card: 4, witness: SetWitness::Enumerated });
+        let s_intv = typing.id(&Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 3 }), max_card: 4, witness: SetWitness::Interval });
+        let s_dyn = typing.id(&Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 3 }), max_card: 4, witness: SetWitness::Dynamic });
+        let m_enum = typing.id(&Shape::Map {
+            key: Box::new(Shape::Int { lo: 1, hi: 2 }),
+            range: Box::new(Shape::Bool),
+            max_card: 2,
+            witness: FcnWitness::Enumerated,
+        });
+        let m_intv = typing.id(&Shape::Map {
+            key: Box::new(Shape::Int { lo: 1, hi: 2 }),
+            range: Box::new(Shape::Bool),
+            max_card: 2,
+            witness: FcnWitness::Interval,
+        });
+        let m_dyn = typing.id(&Shape::Map {
+            key: Box::new(Shape::Int { lo: 1, hi: 2 }),
+            range: Box::new(Shape::Bool),
+            max_card: 2,
+            witness: FcnWitness::Dynamic,
+        });
+
+        let cases = [
+            (RefOp::Domain, 1),
+            (RefOp::Apply, 2),
+            (RefOp::Select, 2),
+            (RefOp::ValueAt, 2),
+            (RefOp::SetAt, 3),
+            (RefOp::Single, 2),
+            (RefOp::Merge, 2),
+            (RefOp::Member, 2),
+            (RefOp::InDomain, 2),
+            (RefOp::Field(Sym::new("a")), 1),
+            (RefOp::Field(Sym::new("b")), 1),
+            (RefOp::Cardinality, 1),
+            (RefOp::Len, 1),
+            (RefOp::Append, 2),
+            (RefOp::Head, 1),
+            (RefOp::Tail, 1),
+            (RefOp::Concat, 2),
+            (RefOp::SubSeq, 3),
+            (RefOp::Tuple, 2),
+            (RefOp::Tuple, 3),
+            (RefOp::Record(Arc::from([Sym::new("a"), Sym::new("b")])), 2),
+            (RefOp::Record(Arc::from([Sym::new("b"), Sym::new("a")])), 2),
+            (RefOp::Eq, 2),
+            (RefOp::FromInt, 1),
+            (RefOp::FromBool, 1),
+            (RefOp::ToInt, 1),
+            (RefOp::ToBool, 1),
+            (RefOp::FromEnc(s_enum), 1),
+            (RefOp::FromEnc(s_intv), 1),
+            (RefOp::FromEnc(s_dyn), 1),
+            (RefOp::ToEnc(s_enum), 1),
+            (RefOp::ToEnc(s_intv), 1),
+            (RefOp::FromEnc(m_enum), 1),
+            (RefOp::FromEnc(m_intv), 1),
+            (RefOp::FromEnc(m_dyn), 1),
+        ];
+        let mut hashes = HashSet::new();
+        let mut texts = HashSet::new();
+        for case in &cases {
+            let (text, hash) = format_and_hash_refops(std::slice::from_ref(case), &typing);
+            assert!(hashes.insert(hash), "duplicate RefOp digest for {case:?}");
+            assert!(texts.insert(text), "duplicate RefOp text for {case:?}");
+        }
     }
 }

@@ -15,6 +15,7 @@ use tlx_eval::env::{Binding, Env};
 use tlx_eval::model::liveness::StateAtom;
 use tlx_eval::{Interp, InterpModel};
 use tlx_layout::Shape;
+use tlx_runtime::Model;
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::{self, ConstId, DefId, DefKind, ExprKind as H, LocalId, OpRef};
 
@@ -168,56 +169,8 @@ impl CompileCache {
             cached_actions.insert(key.index_key(), CachedAction { key, func: f.clone(), deps });
         }
         let empty_env = Env::default();
-        let mut inv_hirs: Vec<(&hir::Expr, &Env)> = Vec::with_capacity(invariants.len());
-        for e in base.invariant_exprs() {
-            inv_hirs.push((e, &empty_env));
-        }
-        for e in base.constraint_exprs() {
-            inv_hirs.push((e, &empty_env));
-        }
-        for atom in base.live.state_atoms.iter() {
-            if let StateAtom::Pred(a) = atom {
-                inv_hirs.push((&a.expr, &a.env));
-            }
-        }
-        let invariants = invariants
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let mut deps = IrDeps::new(nvars);
-                if let Some(&(e, env)) = inv_hirs.get(i) {
-                    scan_hir(&base.ip, e, env, false, &mut deps);
-                } else {
-                    deps.all = true;
-                }
-                add_expr_summary(&p.body, lw, &mut deps);
-                CachedPred { func: p.clone(), deps }
-            })
-            .collect();
-        let mut aprop_hirs: Vec<(&hir::Expr, &Env)> = Vec::with_capacity(aprops.len());
-        for e in base.action_property_exprs() {
-            aprop_hirs.push((e, &empty_env));
-        }
-        for e in base.action_constraint_exprs() {
-            aprop_hirs.push((e, &empty_env));
-        }
-        for atom in base.live.action_atoms.iter() {
-            aprop_hirs.push((&atom.expr, &atom.env));
-        }
-        let aprops = aprops
-            .iter()
-            .enumerate()
-            .map(|(i, p)| {
-                let mut deps = IrDeps::new(nvars);
-                if let Some(&(e, env)) = aprop_hirs.get(i) {
-                    scan_hir(&base.ip, e, env, false, &mut deps);
-                } else {
-                    deps.all = true;
-                }
-                add_expr_summary(&p.body, lw, &mut deps);
-                CachedPred { func: p.clone(), deps }
-            })
-            .collect();
+        let invariants = build_cached_preds(invariants, state_pred_specs(base).map(|s| s.expr_and_env(&empty_env)), &base.ip, lw, nvars);
+        let aprops = build_cached_preds(aprops, action_pred_specs(base).map(|s| s.expr_and_env(&empty_env)), &base.ip, lw, nvars);
         self.prev = Some(PrevIr {
             typing: typing.clone(),
             def_shapes: def_shapes.to_vec(),
@@ -229,6 +182,92 @@ impl CompileCache {
             live_action_sub_total: live_action_sub_total.to_vec(),
         });
     }
+}
+
+/// Single owner of the 3-segment state-predicate (`invariants`) index ordering
+/// shared by `EncModel` lowering and `LoweringCache::update` (`ARCH-06`).
+pub(crate) enum StatePredSpec<'a> {
+    Invariant { name: &'a str, expr: &'a hir::Expr },
+    Constraint { index: usize, expr: &'a hir::Expr },
+    LiveState { atom_index: usize, expr: &'a hir::Expr, env: &'a Env },
+}
+
+impl<'a> StatePredSpec<'a> {
+    fn expr_and_env<'b>(&self, empty: &'b Env) -> (&'a hir::Expr, &'b Env)
+    where
+        'a: 'b,
+    {
+        match *self {
+            Self::Invariant { expr, .. } | Self::Constraint { expr, .. } => (expr, empty),
+            Self::LiveState { expr, env, .. } => (expr, env),
+        }
+    }
+}
+
+/// Single owner of the 3-segment transition-predicate (`aprops`) index ordering
+/// shared by `EncModel` lowering and `LoweringCache::update` (`ARCH-06`).
+pub(crate) enum ActionPredSpec<'a> {
+    Property { name: &'a str, expr: &'a hir::Expr },
+    Constraint { index: usize, expr: &'a hir::Expr },
+    LiveAction { atom_index: usize, expr: &'a hir::Expr, env: &'a Env },
+}
+
+impl<'a> ActionPredSpec<'a> {
+    fn expr_and_env<'b>(&self, empty: &'b Env) -> (&'a hir::Expr, &'b Env)
+    where
+        'a: 'b,
+    {
+        match *self {
+            Self::Property { expr, .. } | Self::Constraint { expr, .. } => (expr, empty),
+            Self::LiveAction { expr, env, .. } => (expr, env),
+        }
+    }
+}
+
+/// Ordered state predicates lowered into `EncModel::invariants`.
+pub(crate) fn state_pred_specs(base: &InterpModel) -> impl Iterator<Item = StatePredSpec<'_>> {
+    let invs = base.invariant_exprs().iter().zip(base.invariant_names()).map(|(expr, name)| StatePredSpec::Invariant { name, expr });
+    let cons = base.constraint_exprs().iter().enumerate().map(|(index, expr)| StatePredSpec::Constraint { index, expr });
+    let live = base.live.state_atoms.iter().enumerate().filter_map(|(atom_index, atom)| match atom {
+        StateAtom::Pred(a) => Some(StatePredSpec::LiveState { atom_index, expr: &a.expr, env: &a.env }),
+        StateAtom::EnabledVia(..) => None,
+    });
+    invs.chain(cons).chain(live)
+}
+
+/// Ordered transition predicates lowered into `EncModel::aprops`.
+pub(crate) fn action_pred_specs(base: &InterpModel) -> impl Iterator<Item = ActionPredSpec<'_>> {
+    let props =
+        base.action_property_exprs().iter().zip(base.action_property_names()).map(|(expr, name)| ActionPredSpec::Property { name, expr });
+    let cons = base.action_constraint_exprs().iter().enumerate().map(|(index, expr)| ActionPredSpec::Constraint { index, expr });
+    let live = base.live.action_atoms.iter().enumerate().map(|(atom_index, a)| ActionPredSpec::LiveAction {
+        atom_index,
+        expr: &a.expr,
+        env: &a.env,
+    });
+    props.chain(cons).chain(live)
+}
+
+fn build_cached_preds<'a>(
+    preds: &[PredFn],
+    mut specs: impl Iterator<Item = (&'a hir::Expr, &'a Env)>,
+    ip: &Interp,
+    lw: &Lowerer<'_>,
+    nvars: usize,
+) -> Vec<CachedPred> {
+    preds
+        .iter()
+        .map(|p| {
+            let mut deps = IrDeps::new(nvars);
+            if let Some((e, env)) = specs.next() {
+                scan_hir(ip, e, env, false, &mut deps);
+            } else {
+                deps.all = true;
+            }
+            add_expr_summary(&p.body, lw, &mut deps);
+            CachedPred { func: p.clone(), deps }
+        })
+        .collect()
 }
 
 impl ReuseSession<'_> {

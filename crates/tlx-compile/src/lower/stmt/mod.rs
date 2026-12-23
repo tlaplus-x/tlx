@@ -170,6 +170,27 @@ impl Lowerer<'_> {
         not(self.unchanged_expr(e, env, st))
     }
 
+    /// Repeat `rest` `n` times (`1..n`).
+    fn repeat_n(&mut self, n: Expr, rest: Stmt) -> Stmt {
+        let t = self.temp(Ty::Int);
+        let set = Expr::new(Ty::Val, ExprKind::IntRange(int_lit(1), n));
+        Stmt::ForEach { bind: t, set, iter: IterMode::Enumerate, body: Box::new(rest) }
+    }
+
+    /// Whether `e` cannot assign, branch, perform volatile effects, or allocate
+    /// fresh strings, so it can be lowered directly as a pure boolean test.
+    fn is_pure_test(&self, e: &hir::Expr, env: &LEnv, st: &St) -> bool {
+        !self.may_assign(e, env, st) && !self.may_branch(e, env, 0) && !self.volatile_expr(e, env) && !self.expr_makes_strings(e, env)
+    }
+
+    /// Reject a recursive expansion whose unrolling depth reached its limit.
+    fn recursion_limit_err(&self, e: &hir::Expr, env: &LEnv, st: &St) -> LResult<Stmt> {
+        if !self.count_branches && !self.may_assign(e, env, st) {
+            return unsupported(BUDGET_EXCEEDED);
+        }
+        unsupported("recursive action deeper than compiled unrolling")
+    }
+
     /// Enumerate `e` as an action conjunct, then continue with `k`.
     pub(super) fn go(&mut self, e: &hir::Expr, env: &LEnv, k: &Cont, st: &St) -> LResult<Stmt> {
         self.count()?;
@@ -184,9 +205,7 @@ impl Lowerer<'_> {
             // The continuation, once per path through `e`.
             let n = self.path_count(e, env, st)?;
             let rest = self.cont(k, st)?;
-            let t = self.temp(Ty::Int);
-            let set = Expr::new(Ty::Val, ExprKind::IntRange(int_lit(1), n));
-            return Ok(Stmt::ForEach { bind: t, set, iter: IterMode::Enumerate, body: Box::new(rest) });
+            return Ok(self.repeat_n(n, rest));
         }
         if !st.partial
             && self.cont_nontrivial(k, st)
@@ -200,9 +219,7 @@ impl Lowerer<'_> {
             match self.path_count(e, env, st) {
                 Ok(n) if native_path_count(&n) => {
                     let rest = self.cont(k, st)?;
-                    let t = self.temp(Ty::Int);
-                    let set = Expr::new(Ty::Val, ExprKind::IntRange(int_lit(1), n));
-                    return Ok(Stmt::ForEach { bind: t, set, iter: IterMode::Enumerate, body: Box::new(rest) });
+                    return Ok(self.repeat_n(n, rest));
                 }
                 Ok(_) => {
                     self.frame.restore(mark);
@@ -256,11 +273,7 @@ impl Lowerer<'_> {
             }
             H::Let { defs, body } => {
                 let (env2, lets) = self.let_temps_stmt(defs, body, env, st);
-                let mut s = self.go(body, &env2, k, st)?;
-                for (t, v) in lets.into_iter().rev() {
-                    s = Stmt::Let { temp: t, value: v, body: Box::new(s) };
-                }
-                Ok(s)
+                Ok(self.go(body, &env2, k, st)?.wrap_lets(lets))
             }
             H::Apply { op, args } => self.go_apply(e, *op, args, env, k, st),
             H::Local(l) => match env.lookup(*l, &self.ip.prog) {
@@ -459,7 +472,7 @@ impl Lowerer<'_> {
             let empty_rest = self.cont(k, st)?;
             s = if_stmt(and(nonempty_guards), s, empty_rest);
         }
-        Ok(Some(upfront.into_iter().rev().fold(s, |body, (temp, value)| Stmt::Let { temp, value, body: Box::new(body) })))
+        Ok(Some(s.wrap_lets(upfront)))
     }
 
     /// CASE: the first true guard, in order; none true is an error.
@@ -513,10 +526,7 @@ impl Lowerer<'_> {
         let t = self.temp(ety);
         let body = self.assign(v, temp_ref(ety, t), k, st)?;
         let each = Stmt::ForEach { bind: t, set, iter: IterMode::Enumerate, body: Box::new(body) };
-        Ok(match outer {
-            Some((temp, value)) => Stmt::Let { temp, value, body: Box::new(each) },
-            None => each,
-        })
+        Ok(each.wrap_lets(outer))
     }
 
     /// `x' \subseteq S` for an unassigned `x`: a branch per subset, in
@@ -545,10 +555,7 @@ impl Lowerer<'_> {
         let key = RecFrame::FnBody(std::sync::Arc::as_ptr(&body.kind) as usize);
         let depth = self.stmt_stack.iter().filter(|f| **f == key).count();
         if depth >= RECURSION_UNROLL {
-            if !self.count_branches && !self.may_assign(e, env, st) {
-                return unsupported(BUDGET_EXCEEDED);
-            }
-            return unsupported("recursive action deeper than compiled unrolling");
+            return self.recursion_limit_err(e, env, st);
         }
         let mark = self.frame.snapshot();
         let prep = match self.prepare_fn_app(&bounds, args, &fenv, env, st) {
@@ -561,7 +568,7 @@ impl Lowerer<'_> {
                 return Err(err);
             }
         };
-        let (lets, mut out) = match prep {
+        let (lets, out) = match prep {
             FnAppPrep::Fail { lets, msg } => (lets, Stmt::Error(msg.into())),
             FnAppPrep::Ready { lets, domain_check, tuple_check, env: env2 } => {
                 let body_stmt = match tuple_check {
@@ -580,10 +587,7 @@ impl Lowerer<'_> {
                 (lets, guarded)
             }
         };
-        for (temp, value) in lets.into_iter().rev() {
-            out = Stmt::Let { temp, value, body: Box::new(out) };
-        }
-        Ok(out)
+        Ok(out.wrap_lets(lets))
     }
 
     /// Lower domain validation, argument evaluation, membership guards, and
@@ -619,39 +623,29 @@ impl Lowerer<'_> {
         }
         // 2. Evaluate arguments in caller `env` left-to-right and unpack slots.
         let mut domain_checks: Vec<Expr> = Vec::new();
+        let eval_shared = |this: &mut Self, a: &hir::Expr, lets: &mut Vec<(Temp, Expr)>| {
+            let raw = this.expr(a, env, st);
+            let (x, bind) = this.share(raw);
+            lets.extend(bind);
+            x
+        };
         let slot_args: Vec<Expr> = if args.len() == total_slots {
-            let mut out = Vec::with_capacity(total_slots);
-            for a in args {
-                let raw = self.expr(a, env, st);
-                let (x, bind) = self.share(raw);
-                lets.extend(bind);
-                out.push(x);
-            }
-            out
+            args.iter().map(|a| eval_shared(self, a, &mut lets)).collect()
         } else if total_slots == 1 && args.len() > 1 {
             let tup = hir::Expr::new(H::Tuple(args.to_vec()), args[0].span);
-            let raw = self.expr(&tup, env, st);
-            let (x, bind) = self.share(raw);
-            lets.extend(bind);
-            vec![x]
+            vec![eval_shared(self, &tup, &mut lets)]
         } else if total_slots > 1 && args.len() == 1 {
-            let raw = self.expr(&args[0], env, st);
-            let (p, bind) = self.share(raw);
-            lets.extend(bind);
+            let p = eval_shared(self, &args[0], &mut lets);
             match self.unpack_tuple_slots(&p, total_slots) {
                 TupleSlots::Mismatch => return Ok(FnAppPrep::Fail { lets, msg: FN_DOMAIN_ERR }),
                 TupleSlots::Slots(parts, check) => {
-                    if let Some(c) = check {
-                        domain_checks.push(c);
-                    }
+                    domain_checks.extend(check);
                     parts
                 }
             }
         } else {
             for a in args {
-                let raw = self.expr(a, env, st);
-                let (_, bind) = self.share(raw);
-                lets.extend(bind);
+                eval_shared(self, a, &mut lets);
             }
             return Ok(FnAppPrep::Fail { lets, msg: FN_DOMAIN_ERR });
         };
@@ -726,23 +720,16 @@ impl Lowerer<'_> {
                 }
             }
         }
-        match self.set_validity(&raw) {
-            SetValidity::AlwaysSet => {
-                let (s, bind) = self.share(raw);
-                lets.extend(bind);
-                Ok(Some(LoweredDomain::Expr(s)))
-            }
-            SetValidity::NeverSet => {
-                let (_, bind) = self.share(raw);
-                lets.extend(bind);
-                Ok(None)
-            }
+        let validity = self.set_validity(&raw);
+        if matches!(validity, SetValidity::Dynamic) && self.ip.is_builtin_overridden(B::KSubset) {
+            return unsupported("dynamic function domain with overridden kSubset");
+        }
+        let (s, bind) = self.share(raw);
+        lets.extend(bind);
+        match validity {
+            SetValidity::AlwaysSet => Ok(Some(LoweredDomain::Expr(s))),
+            SetValidity::NeverSet => Ok(None),
             SetValidity::Dynamic => {
-                if self.ip.is_builtin_overridden(B::KSubset) {
-                    return unsupported("dynamic function domain with overridden kSubset");
-                }
-                let (s, bind) = self.share(raw);
-                lets.extend(bind);
                 let k_tmp = self.temp(Ty::Val);
                 let validate =
                     Expr::new(Ty::Val, ExprKind::ValOp { op: B::KSubset, args: vec![val_lit(Value::Int(0)), to_val(s.clone())] });
@@ -894,11 +881,7 @@ impl Lowerer<'_> {
                 let Some((d, def, body)) = self.action_op_body(d) else {
                     return self.test(e, env, k, st);
                 };
-                if !self.may_assign(e, env, st)
-                    && !self.may_branch(e, env, 0)
-                    && !self.volatile_expr(e, env)
-                    && !self.expr_makes_strings(e, env)
-                {
+                if self.is_pure_test(e, env, st) {
                     return self.test(e, env, k, st);
                 }
                 let params = def.params.clone();
@@ -907,23 +890,17 @@ impl Lowerer<'_> {
                 if recursive {
                     let depth = self.stmt_stack.iter().filter(|x| **x == RecFrame::Def(d)).count();
                     if self.recursion_limit_hit(depth, &params, args, env) {
-                        if !self.count_branches && !self.may_assign(e, env, st) {
-                            return unsupported(BUDGET_EXCEEDED);
-                        }
-                        return unsupported("recursive action deeper than compiled unrolling");
+                        return self.recursion_limit_err(e, env, st);
                     }
                 }
                 let base = self.def_env(d, env);
                 let (env2, lets) = self.bind_params_for_body(&params, args, &body, env, base, st)?;
-                let mut out = if recursive {
+                let out = if recursive {
                     self.with_stmt_frame(RecFrame::Def(d), |this| this.go(&body, &env2, k, &st.deeper()))?
                 } else {
                     self.go(&body, &env2, k, &st.deeper())?
                 };
-                for (temp, value) in lets.into_iter().rev() {
-                    out = Stmt::Let { temp, value, body: Box::new(out) };
-                }
-                Ok(out)
+                Ok(out.wrap_lets(lets))
             }
             OpRef::Const(c) => match self.ip.const_op_ref(c) {
                 Some(OpRef::Def(d)) => self.go_call(d, args, e, env, k, st),
@@ -935,19 +912,11 @@ impl Lowerer<'_> {
                 Some(LBind::Op(LOp::Ref(OpRef::Builtin(b)))) => self.go_builtin_ref(b, args, e, env, k, st),
                 Some(LBind::Op(LOp::Ref(OpRef::Const(c)))) => self.go_apply(e, OpRef::Const(c), args, env, k, st),
                 Some(LBind::Op(LOp::Lambda(params, body, lenv))) => {
-                    if !self.may_assign(e, env, st)
-                        && !self.may_branch(e, env, 0)
-                        && !self.volatile_expr(e, env)
-                        && !self.expr_makes_strings(e, env)
-                    {
+                    if self.is_pure_test(e, env, st) {
                         return self.test(e, env, k, st);
                     }
                     let (env2, lets) = self.bind_params_for_body(&params, args, &body, env, lenv, st)?;
-                    let mut out = self.go(&body, &env2, k, &st.deeper())?;
-                    for (temp, value) in lets.into_iter().rev() {
-                        out = Stmt::Let { temp, value, body: Box::new(out) };
-                    }
-                    Ok(out)
+                    Ok(self.go(&body, &env2, k, &st.deeper())?.wrap_lets(lets))
                 }
                 _ => self.test(e, env, k, st),
             },
@@ -989,38 +958,27 @@ impl Lowerer<'_> {
                     let u = hir::Expr::new(H::Builtin { op: B::Unchanged, args: vec![c.clone()] }, c.span);
                     k2.push(Item::Expr(u, env.clone()))
                 });
-                self.cont(&k2, st)
+                return self.cont(&k2, st);
             }
-            H::Apply { op: OpRef::Def(d), args } if args.is_empty() => match self.op_body(*d) {
-                Some((d, body)) => {
+            H::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
+                if let Some((d, body)) = self.op_body(*d) {
                     let base = self.def_env(d, env);
-                    self.go_unchanged(&body, &base, k, st)
+                    return self.go_unchanged(&body, &base, k, st);
                 }
-                None => {
-                    let u = self.unchanged_expr(e, env, st);
-                    self.guarded(u, k, st)
+            }
+            H::Local(l) => {
+                if let Some(LBind::Thunk(te, tenv)) = env.lookup(*l, &self.ip.prog) {
+                    return self.go_unchanged(&te, &tenv, k, st);
                 }
-            },
-            H::Local(l) => match env.lookup(*l, &self.ip.prog) {
-                Some(LBind::Thunk(te, tenv)) => self.go_unchanged(&te, &tenv, k, st),
-                _ => {
-                    let u = self.unchanged_expr(e, env, st);
-                    self.guarded(u, k, st)
-                }
-            },
+            }
             H::Let { defs, body } => {
                 let (env2, lets) = self.let_temps(defs, body, env, st, Some(expr::SetMode::Exact));
-                let mut s = self.go_unchanged(body, &env2, k, st)?;
-                for (t, v) in lets.into_iter().rev() {
-                    s = Stmt::Let { temp: t, value: v, body: Box::new(s) };
-                }
-                Ok(s)
+                return Ok(self.go_unchanged(body, &env2, k, st)?.wrap_lets(lets));
             }
-            _ => {
-                let u = self.unchanged_expr(e, env, st);
-                self.guarded(u, k, st)
-            }
+            _ => {}
         }
+        let u = self.unchanged_expr(e, env, st);
+        self.guarded(u, k, st)
     }
 
     /// Assign next-state variable `v` (in its encoding) and continue.
@@ -1397,7 +1355,7 @@ impl Lowerer<'_> {
                 };
                 if_stmt(and(guards.earlier_guards), looped, empty_branch)
             };
-            guards.upfront.into_iter().rev().fold(guarded, |body, (temp, value)| Stmt::Let { temp, value, body: Box::new(body) })
+            guarded.wrap_lets(guards.upfront)
         };
         Ok((env2, Box::new(wrap)))
     }

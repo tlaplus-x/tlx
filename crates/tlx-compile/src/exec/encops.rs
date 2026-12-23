@@ -335,6 +335,35 @@ pub fn try_for_each_combination<E>(n: u32, min_card: u32, max_card: u32, mut f: 
     Ok(true)
 }
 
+/// Ranks of the elements of a bitset (`u64` word array), ascending.
+pub fn bit_ranks(w: &[u64]) -> impl Iterator<Item = usize> + '_ {
+    w.iter().enumerate().flat_map(|(i, &word)| {
+        let mut b = word;
+        std::iter::from_fn(move || {
+            (b != 0).then(|| {
+                let r = i * 64 + b.trailing_zeros() as usize;
+                b &= b - 1;
+                r
+            })
+        })
+    })
+}
+
+/// Whether rank `r` is in the bitset (false outside the universe).
+pub fn bit_test(w: &[u64], r: i64) -> bool {
+    r >= 0 && (r as usize) < w.len() * 64 && (w[r as usize / 64] >> (r % 64)) & 1 == 1
+}
+
+/// Add rank `r` (checked by the caller to be inside the universe).
+pub fn bit_set(w: &mut [u64], r: usize) {
+    w[r / 64] |= 1 << (r % 64);
+}
+
+/// Remove rank `r` (checked by the caller to be inside the universe).
+pub fn bit_clear(w: &mut [u64], r: usize) {
+    w[r / 64] &= !(1 << (r % 64));
+}
+
 #[cfg(test)]
 #[path = "encops_tests.rs"]
 mod tests;

@@ -7,14 +7,13 @@ pub mod coverage;
 pub mod enc;
 pub(crate) mod encoded_order;
 pub mod exec;
-pub mod inplace;
+pub(crate) mod inplace;
 pub mod ir;
 pub mod ir_fmt;
 #[cfg(feature = "jit")]
 pub mod jit;
 pub mod lower;
 pub mod native_plan;
-pub(crate) mod paranoid;
 pub(crate) mod rankmask;
 pub mod settings;
 pub mod types;
@@ -27,7 +26,7 @@ pub const MAX_NATIVE_STACK_BYTES: usize = 64 * 1024;
 
 /// Tighter per-frame byte ceiling for potentially recursive compiled helper
 /// functions (`fn_i`) in both C and Cranelift JIT backends.
-pub const MAX_NATIVE_FN_STACK_BYTES: usize = 4 * 1024;
+pub(crate) const MAX_NATIVE_FN_STACK_BYTES: usize = 4 * 1024;
 
 /// Maximum cumulative stack-frame bytes summed across `static inline` action or
 /// invariant helpers in generated C, preventing `cc -O2` from summing large

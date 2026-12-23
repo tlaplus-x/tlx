@@ -267,7 +267,7 @@ fn run_check(
             // A proof bug must never turn into a wrong result: paranoid runs
             // fail loudly, ordinary runs fall back to the archive.
             if settings.paranoid {
-                crate::paranoid::mismatch(format_args!("a run proved closed against misses stopped with a layout-miss"));
+                super::model::fp_paranoid::mismatch(format_args!("a run proved closed against misses stopped with a layout-miss"));
             }
             log("closed-layout proof refuted by a layout-miss; keeping the archive for the rest of the run");
             stats::set("closed-layout proof refuted", Metric::Text("a layout-miss occurred".into()));

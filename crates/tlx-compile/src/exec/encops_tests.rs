@@ -94,6 +94,18 @@ fn union_intersection_difference() {
     }
 }
 
+#[test]
+fn bitsets() {
+    let mut w = [0u64; 2];
+    for r in [0, 5, 63, 64, 100] {
+        bit_set(&mut w, r);
+    }
+    assert_eq!(bit_ranks(&w).collect::<Vec<_>>(), [0, 5, 63, 64, 100]);
+    assert!(bit_test(&w, 64) && !bit_test(&w, 65) && !bit_test(&w, -1) && !bit_test(&w, 128));
+    bit_clear(&mut w, 64);
+    assert!(!bit_test(&w, 64));
+}
+
 /// `SUBSET` order: by size, then lexicographically.
 #[test]
 fn combinations() {

@@ -9,8 +9,8 @@ use tlx_runtime::stats;
 use tlx_runtime::{Model, ModelError};
 use tlx_value::Value;
 
+use super::fp_paranoid::{compare_states, mismatch, state_list};
 use super::{EState, EncModel, PredAt, StateBatch};
-use crate::paranoid::{compare_states, mismatch, state_list};
 
 /// Outcome of attempting the fused `tlx_inv_all` fast path over
 /// `start..self.pure_native_inv_prefix`.
