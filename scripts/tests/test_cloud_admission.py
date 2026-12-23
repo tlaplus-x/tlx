@@ -8,8 +8,11 @@ then checked with a valid control.
 
 usage: python3 -m unittest discover -s scripts -p test_cloud_admission.py
 """
+import subprocess
 import contextlib, io, json, os, signal, sys, tempfile, time, unittest
+from types import SimpleNamespace
 from unittest import mock
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from cloud import ledger as cloud_ledger, admission as cloud_admission, config as cloud_config, transport as cloud_transport
@@ -104,17 +107,12 @@ class DeadBootProvider(FakeProvider):
 
 class LedgerCase(testkit.GuardedTestCase):
     def setUp(self):
-        # run_checked's cleanup ignores SIGINT/SIGTERM/SIGHUP (run() restores them); a
-        # test that calls it directly must restore them too, or every later child
-        # process inherits an ignored SIGTERM (test_tlxlib's timeout then sees SIGKILL).
         for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             self.addCleanup(signal.signal, sig, signal.getsignal(sig))
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
         self.dir = d.name
         self.ledger = cv.LaunchLedger(os.path.join(d.name, "ledger.json"))
-        # Grant fixtures use known branch identities, without spending launches.
-        import subprocess
         repo = os.path.join(d.name, "repo")
         subprocess.run(["git", "init", "-qb", "worker", repo], check=True)
         subprocess.run(["git", "-C", repo, "-c", "user.email=fixture@example.com",
@@ -175,8 +173,6 @@ class Counting(LedgerCase):
             {"owner": "a", "time": now - 600, "instance": "ins-a-0", "provider": "tencent", "status": "launched", "max_minutes": 60},
         ]
         d = cloud_admission.admit((listed, now), rows, "a", "tencent", "spot", 10, 2, now=now)
-        # a, b, untagged, c (terminating still holds quota), e (in flight), g (launched after the listing);
-        # not: on-demand d, f (stale reservation), h (gone from the listing), i (released), j, k.
         self.assertEqual(d.in_use, 6)
         self.assertEqual(d.yours, 1)
         self.assertEqual(d.line(), "6 of 10 account spot slots in use (yours 1, share 2)")
@@ -261,11 +257,6 @@ class QuotaAdmission(LedgerCase):
                              "(5 CNY base + 5 CNY from grants, 1.25 CNY used)")
 
     def test_known_bad_the_launchers_own_cap_refuses_a_launch_the_quota_admits(self):
-        # 2026-10-10: `--max-account-slots N` is the launcher's own cap on the
-        # account (a wave of launchers of one account stops together at N, the
-        # listing being account-wide), where the hand-built slot gate used to be
-        # the only way to hold a wave under a number the cloud config did not
-        # carry. Here the config allows 10 and the launcher allows 3.
         provider = FakeProvider([holders("a", "b", "c")])
         a = self.args("--max-account-slots", "3")
         admitter = cloud_admission.Admitter(provider, "tencent", "worker", "spot", {"spot_instance_quota": 10}, 1,
@@ -404,7 +395,6 @@ class Share(LedgerCase):
         self.assertEqual(self.rows()[-1]["slots"], 2)
 
     def test_launch_slots_raises_share_and_respects_account_caps(self):
-        # Launch --slots raises the owner's share without a grant, and takes max(grant, --slots).
         with self.ledger.locked() as rows:
             self.assertEqual(self.ledger.share(rows, "worker", 1, requested=4), 4)
         self.ledger.grant("worker", "share grant", slots=6)
@@ -412,7 +402,6 @@ class Share(LedgerCase):
             self.assertEqual(self.ledger.share(rows, "worker", 1, requested=4), 6)
             self.assertEqual(self.ledger.share(rows, "worker", 1, requested=8), 8)
 
-        # A wave of concurrent shards with --slots 4 stops at min(share=4, spot_instance_quota=3).
         provider = FakeProvider([[]])
         counter = [0]
 
@@ -437,7 +426,6 @@ class Share(LedgerCase):
         self.assertIn("3 of 3 account spot slots in use", str(raised.exception))
         self.assertEqual(len(provider.run_instances), 3)
 
-        # --max-account-slots tighter than both --slots and spot_instance_quota still caps admission.
         provider2 = FakeProvider([[]])
         a2 = self.args("--slots", "5", "--max-account-slots", "2")
         admitter2 = cloud_admission.Admitter(provider2, "tencent", "other", "spot", {"spot_instance_quota": 10}, 5,
@@ -700,7 +688,6 @@ class ProviderDryRunAdmission(LedgerCase):
         admitter, a, _ = self.admitter(p, quota=10, wait="10")
 
         def freed(*args, **kw):
-            # (The probe itself is wait_for_quota's, tested in test_quota_wait.)
             p.admit_dry_run = lambda offer, params: None
         with mock.patch.object(cloud_admission, "wait_for_quota", side_effect=freed) as waited:
             entry = self.launch(p, admitter, a)
@@ -784,9 +771,6 @@ class ZoneQuotaRetry(LedgerCase):
                 return {}
             kind = "dry" if params.get("DryRun") else "run"
             self.calls.append((kind, region, zone))
-            # The subnet of the request: a fallback zone must be probed with
-            # its own zone's subnet, not the original zone's (the probe cannot
-            # read the zone off `offer`, which zone_scan has already moved).
             self.subnets.append((kind, zone, (params.get("VirtualPrivateCloud") or {}).get("SubnetId")))
             error = (dry_run(zone) if kind == "dry" else real(zone)) if callable(
                 dry_run if kind == "dry" else real) else (dry_run if kind == "dry" else real)
@@ -956,7 +940,6 @@ class DeadBootRelease(LedgerCase):
         self.assertTrue(row["dead_boot"])
         self.assertIn("released", row)
         self.assertEqual((row["status"], row["instance"]), ("launched", "ins-new"))   # still evidence
-        # The 7-minute provider minimum, not the 180 minutes it never ran.
         self.assertAlmostEqual(row["estimated_cost"], 0.16 * 7 / 60)
 
     def test_the_release_is_a_no_op_for_a_row_that_is_not_this_launch(self):
@@ -1014,9 +997,6 @@ class DeadBootRetry(LedgerCase):
         self.assertEqual(dead["instance"], "ins-1")
 
     def test_a_dead_first_boot_is_not_charged_its_whole_max_minutes_against_the_cap(self):
-        # $3/h x 60 min twice would be 6 CNY against the 5 CNY base cap; the
-        # dead VM lived seconds, so only the 7-minute minimum is charged and the
-        # second offer fits.
         provider = self.provider([PRICEY, PRICEY_NEXT])
         rc = self.run_boot(provider, "--quick", "--max-minutes", "60")
         self.assertEqual(rc, 0)
@@ -1183,7 +1163,6 @@ class GrantBudget(LedgerCase):
             with self.ledger.launch("worker", a, OFFER) as entry:
                 entry["instance"] = f"ins-{i}"
         self.assertEqual(self.ledger.recent_launches("worker"), 5)
-        # 5 * 0.16 = 0.80 CNY used; adding 4.50 CNY crosses the 5 CNY cap.
         with self.assertRaises(CloudStop) as raised:
             self.admit(4.5)
         self.assertEqual(raised.exception.code, 25)
@@ -1197,7 +1176,6 @@ class BareHubCoordinator(testkit.GuardedTestCase):
     invocations and non-bare linked worktrees."""
 
     def setUp(self):
-        import subprocess
         self.subprocess = subprocess
         d = tempfile.TemporaryDirectory()
         self.addCleanup(d.cleanup)
@@ -1206,12 +1184,10 @@ class BareHubCoordinator(testkit.GuardedTestCase):
         subprocess.run(["git", "init", "-qb", "main", seed], check=True)
         subprocess.run(["git", "-C", seed, "-c", "user.email=fixture@example.com",
                         "-c", "user.name=Fixture", "commit", "--allow-empty", "-qm", "Initial"], check=True)
-        # Bare hub + linked worktree
         self.hub = os.path.join(self.dir, "hub.git")
         subprocess.run(["git", "clone", "--bare", "-q", seed, self.hub], check=True)
         self.bare_wt = os.path.join(self.dir, "bare-wt")
         subprocess.run(["git", "-C", self.hub, "worktree", "add", "-q", "-b", "feature/shard", self.bare_wt], check=True)
-        # Standard non-bare repo + linked worktree
         self.std_main = os.path.join(self.dir, "std-main")
         subprocess.run(["git", "clone", "-q", seed, self.std_main], check=True)
         self.std_wt = os.path.join(self.dir, "std-wt")
@@ -1256,16 +1232,13 @@ class BareHubCoordinator(testkit.GuardedTestCase):
 
     def test_control_bare_hub_with_coordinator_hub_authorizes_grant_override_and_prune(self):
         with self._patch_repo(self.bare_wt):
-            # 1. --grant writes into the bare common dir's shared ledger.
             rc = cv.run_checked(cv.parse_args(["--coordinator-hub", "--grant", "feature/shard", "--minutes", "180"]), cv.Cancel())
             self.assertEqual(rc, 0)
             ledger_path = os.path.join(os.path.realpath(self.hub), "tlx-cloud-ledger.json")
             with open(ledger_path) as f:
                 rows = json.load(f)
             self.assertEqual((rows[-1]["owner"], rows[-1]["minutes"]), ("feature/shard", 180))
-            # 2. --budget-override passes coordinator check.
             cloud_ledger.check_override("approved bare-hub override", coordinator_hub=True, git_fn=cv.git)
-            # 3. --cleanup --prune-sg succeeds under the shared lock when idle.
             provider = mock.Mock(all_regions=["ap-shanghai"])
             provider.name = "tencent"
             provider.check_account.return_value = "qcs::cam:100000000001:uin/100000000002"
@@ -1276,7 +1249,6 @@ class BareHubCoordinator(testkit.GuardedTestCase):
             provider.prune_ssh_rules.assert_called_once_with(["ap-shanghai"])
 
     def test_control_git_dir_pointing_to_bare_hub_works_even_with_unborn_head(self):
-        # Point bare HEAD at an unborn branch to ensure --grant and --prune-sg never crash on bare HEAD.
         self.subprocess.run(["git", "--git-dir", self.hub, "symbolic-ref", "HEAD", "refs/heads/unborn"], check=True)
         with self._patch_repo(self.bare_wt, extra_env={"GIT_DIR": self.hub}):
             rc = cv.run_checked(cv.parse_args(["--grant", "feature/shard", "--minutes", "120"]), cv.Cancel())
@@ -1297,6 +1269,61 @@ class BareHubCoordinator(testkit.GuardedTestCase):
                 cloud_ledger.check_coordinator(coordinator_hub=True, git_fn=cv.git)
             self.assertEqual(raised.exception.code, 25)
 
+
+class QuotaWait(unittest.TestCase):
+    def test_wait_retries_only_dry_runs_and_logs_without_spending_launch(self):
+        offer = Offer(.3, 'same-region', 'same-zone', 'same-type', vcpus=16)
+        provider = Mock()
+        provider.describe_plan.side_effect = [CloudStop('LimitExceeded.UserSpotQuota', 20),
+                                             ['RunInstances DryRun: would succeed']]
+        clock = testkit.FakeClock()
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = cv.LaunchLedger(directory + '/ledger.json')
+            args = cv.parse_args(['--provider', 'tencent', '--wait-quota', '10'])
+            with patch.object(cv, 'log'):
+                cloud_admission.wait_for_quota(provider, offer, 'x86_64', args.wait_quota, ledger, 'worker',
+                                  monotonic=clock, sleep=clock.sleep)
+            self.assertEqual(ledger.recent_launches('worker'), 0)
+            with ledger.locked() as rows:
+                self.assertEqual(rows[0]['region'], offer.region)
+                self.assertEqual(rows[0]['type'], offer.itype)
+                self.assertEqual(rows[0]['code'], 20)
+        self.assertEqual(sum(clock.sleeps), 360)
+        self.assertLessEqual(max(clock.sleeps), 60)
+        self.assertEqual(provider.describe_plan.call_count, 2)
+        for call in provider.describe_plan.call_args_list:
+            self.assertEqual(call.args, (offer, 'x86_64'))
+        provider.launch.assert_not_called()
+
+    def test_expiry_and_nonquota_errors_never_launch(self):
+        offer = Offer(.3, 'region', 'zone', 'type', vcpus=16)
+        for error, minutes in ((CloudStop('LimitExceeded.UserSpotQuota', 20), 1),
+                               (CloudStop('risk refusal', 21), 10)):
+            provider = Mock()
+            provider.describe_plan.side_effect = error
+            clock = testkit.FakeClock()
+            with tempfile.TemporaryDirectory() as directory, \
+                 patch.object(cv, 'log'), self.assertRaises(CloudStop) as raised:
+                cloud_admission.wait_for_quota(provider, offer, 'x86_64', minutes,
+                                  cv.LaunchLedger(directory + '/ledger.json'), 'worker',
+                                  monotonic=clock, sleep=clock.sleep)
+            self.assertEqual(raised.exception.code, error.code)
+            provider.launch.assert_not_called()
+
+    def test_refused_launch_then_one_launch_after_successful_probe(self):
+        provider = Mock()
+        provider.launch.side_effect = [CloudStop('LimitExceeded.UserSpotQuota', 20), None]
+        provider.find_launched.return_value = None
+        offer = Offer(.3, 'region', 'zone', 'type', vcpus=16)
+        machine = SimpleNamespace(offer=offer)
+        args = cv.parse_args(['--provider', 'tencent', '--wait-quota', '10'])
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = cv.LaunchLedger(directory + '/ledger.json')
+            with patch.object(cloud_admission, 'wait_for_quota') as waiting:
+                cloud_admission.launch_with_quota_wait(provider, machine, [], False, args, ledger, 'worker', set())
+            waiting.assert_called_once()
+            self.assertEqual(provider.launch.call_count, 2)
+            self.assertEqual(ledger.recent_launches('worker'), 1)
 
 if __name__ == "__main__":
     unittest.main()

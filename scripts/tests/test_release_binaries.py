@@ -1,4 +1,6 @@
 """Verify cargo-binstall metadata and the GitHub Actions release workflow stay aligned."""
+import subprocess
+import textwrap
 
 from pathlib import Path
 import re
@@ -98,13 +100,11 @@ class ReleaseBinariesContract(unittest.TestCase):
         matrix_pairs = tuple(re.findall(r'-\s+target:\s+(\S+)\n\s+os:\s+(\S+)', text))
         self.assertEqual(matrix_pairs, EXPECTED_TARGETS)
 
-        # Packaging builds the exact directory and archive binstall expects.
         self.assertIn('archive_dir="tlx-${TARGET}-v${VERSION}"', text)
         self.assertIn('archive="${archive_dir}.tar.gz"', text)
         self.assertIn('COPYFILE_DISABLE=1 tar -C dist -czf "dist/${archive}" "${archive_dir}"', text)
         self.assertIn('bin="${smoke_dir}/${archive_dir}/tlx"', text)
 
-        # Publish verifies and uploads all three targets plus SHA256SUMS.
         for target, _ in EXPECTED_TARGETS:
             self.assertIn(f'"tlx-{target}-v${{VERSION}}.tar.gz"', text)
             self.assertIn(f'"dist/tlx-{target}-v${{VERSION}}.tar.gz"', text)
@@ -115,7 +115,6 @@ class ReleaseBinariesContract(unittest.TestCase):
     def test_workflow_security_and_release_idempotency(self):
         text = WORKFLOW.read_text(encoding='utf-8')
 
-        # Every action is pinned to a 40-hex commit SHA, including crates-io-auth-action.
         uses_refs = re.findall(r'uses:\s+([^\s#]+)', text)
         self.assertGreaterEqual(len(uses_refs), 7)
         for ref in uses_refs:
@@ -125,7 +124,6 @@ class ReleaseBinariesContract(unittest.TestCase):
             uses_refs,
         )
 
-        # Least-privilege permissions: read at top level, exact per-job scopes only.
         self.assertIn('\npermissions:\n  contents: read\n', text)
         self.assertNotIn('pull-requests:', text)
         jobs = testkit.split_workflow_jobs(text)
@@ -142,15 +140,12 @@ class ReleaseBinariesContract(unittest.TestCase):
         )
         self.assertEqual(parse_job_permissions(jobs['publish-homebrew-tap']), {})
 
-        # Untrusted inputs are passed through env, never interpolated directly in run blocks.
         run_blocks = re.findall(r'run:\s*\|\n((?:[ \t]+.*\n|\n)+)', text)
         self.assertTrue(run_blocks)
         for block in run_blocks:
             self.assertNotIn('${{ inputs.', block)
             self.assertNotIn('${{ github.ref_name', block)
 
-        # Existing releases receive --clobber uploads without clobbering release notes;
-        # missing releases are created.
         self.assertIn('gh release view "$TAG" --repo "$GITHUB_REPOSITORY"', text)
         self.assertIn('gh release upload "$TAG" "${assets[@]}" --clobber --repo "$GITHUB_REPOSITORY"', text)
         self.assertIn('gh release create "$TAG" "${assets[@]}"', text)
@@ -159,8 +154,6 @@ class ReleaseBinariesContract(unittest.TestCase):
         text = WORKFLOW.read_text(encoding='utf-8')
         publish = testkit.split_workflow_jobs(text)['publish']
 
-        # The installer and its generator come from the resolved release commit,
-        # checked out into a subdirectory so `dist/` survives.
         self.assertIn('ref: ${{ needs.resolve.outputs.sha }}', publish)
         self.assertIn('sparse-checkout: |', publish)
         self.assertIn('scripts/install.sh', publish)
@@ -169,20 +162,17 @@ class ReleaseBinariesContract(unittest.TestCase):
         self.assertIn('EXPECTED_SHA: ${{ needs.resolve.outputs.sha }}', publish)
         self.assertIn('actual="$(git -C src rev-parse HEAD)"', publish)
 
-        # The installer is staged, syntax-checked and checksummed with the archives.
         staged = publish.index('cp src/scripts/install.sh dist/tlx-installer.sh')
         self.assertLess(staged, publish.index('chmod 0755 dist/tlx-installer.sh'))
         self.assertLess(staged, publish.index('sh -n dist/tlx-installer.sh'))
         self.assertLess(staged, publish.index('LC_ALL=C sha256sum'))
         self.assertIn('"tlx-installer.sh"', publish)
 
-        # The formula is rendered from the same SHA256SUMS after checksumming.
         rendered = publish.index('python3 src/scripts/render_homebrew_formula.py')
         self.assertLess(publish.index('LC_ALL=C sha256sum'), rendered)
         self.assertIn('--sha256sums dist/SHA256SUMS', publish)
         self.assertIn('--output dist/tlx.rb', publish)
 
-        # Both derived assets are uploaded beside the archives and the digests.
         self.assertIn('"dist/tlx-installer.sh"', publish)
         self.assertIn('"dist/tlx.rb"', publish)
 
@@ -201,9 +191,7 @@ class ReleaseBinariesContract(unittest.TestCase):
                 self.assertNotRegex(invalid, pattern)
 
     def test_workflow_version_check_accepts_matching_tag_and_rejects_mismatch(self):
-        import subprocess
         import sys
-        import textwrap
 
         text = WORKFLOW.read_text(encoding='utf-8')
         match = re.search(r"python3 - \"\$sha\" \"\$version\" <<'PY'\n(.*?)\n[ \t]+PY", text, re.S)
@@ -269,8 +257,6 @@ class ReleaseBinariesContract(unittest.TestCase):
         self.assertNotIn('--force', tap_job)
 
     def test_homebrew_tap_version_guard_prevents_downgrade_and_allows_upgrade(self):
-        import subprocess
-        import textwrap
 
         text = WORKFLOW.read_text(encoding='utf-8')
         tap_job = testkit.split_workflow_jobs(text)['publish-homebrew-tap']

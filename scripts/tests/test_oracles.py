@@ -59,7 +59,7 @@ class OracleRefresh(unittest.TestCase):
     def test_unknown_age_does_not_overwrite_and_naive_dates_are_safe(self):
         local = self.row('unknown')
         self.assertEqual(oracles.merge_rows({'a': self.row()}, {'a': local}, self.root)[1][0]['decision'], 'unknown-age')
-        self.assertTrue(oracles.newer(self.row('2026-10-03T00:00:00Z'), self.row(), self.root))
+        self.assertEqual(oracles.decision(self.row('2026-10-03T00:00:00Z'), self.row(), self.root), 'updated')
 
     def test_file_merge_is_direction_neutral_and_sync_remains_worker_only(self):
         source = self.source / 'tlc.json'; target = self.target / 'tlc.json'
@@ -71,7 +71,6 @@ class OracleRefresh(unittest.TestCase):
         self.assertIn('1 updated', output.getvalue())
         with self.assertRaises(ValueError):
             oracles.sync(self.target, self.target)
-        # Main checkout is derived from Git, never from a destination's spelling.
         with patch.object(oracles, 'main_cache', return_value=self.target):
             with self.assertRaisesRegex(ValueError, 'main cache'):
                 oracles.sync(self.source, self.target)

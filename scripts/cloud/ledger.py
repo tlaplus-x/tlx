@@ -179,13 +179,6 @@ class LaunchLedger:
             values.append(requested)
         return max(values)
 
-    @staticmethod
-    def extra_budget(rows, owner):
-        """The CNY allowance of `owner`'s grants in the 12 h window (consumed or not)."""
-        cutoff = time.time() - GRANT_WINDOW_SECS
-        return sum(row.get("budget_cny", 0) for row in rows
-                   if row.get("owner") == owner and row.get("grant") and row.get("time", 0) > cutoff)
-
     def available_grant(self, rows, owner, minutes):
         return next((row for row in rows if row.get("owner") == owner and row.get("grant")
                      and row.get("time", 0) > time.time() - GRANT_WINDOW_SECS

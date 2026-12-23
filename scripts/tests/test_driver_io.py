@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from harness import process as owned_process
 
 import autosym_mutants, corpus, matrix, sanydiff, spectest, tlc, tlxlib, verify_compare
+from harness.process import ProcResult
 
 
 def fake_proc(stdout="", returncode=0, stderr=""):
@@ -139,6 +140,60 @@ class DriverIO(unittest.TestCase):
         self.assertEqual(exited.exception.code, 1)
         self.assertIn("CPU timeout", printed.getvalue())
 
+    def test_corpus_tlc_zero_selection_exits_2(self):
+        for argv, message in ((["corpus.py", "tlc"], "no model selected"),
+                              (["corpus.py", "tlc", "--ids", "missing/ID"], "--ids: not in this selection")):
+            with self.subTest(argv=argv), patch.object(corpus, "models", return_value=[]), \
+                 patch.object(sys, "argv", argv), \
+                 contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as exited:
+                    corpus.main()
+            self.assertEqual(exited.exception.code, 2)
+            self.assertIn(message, err.getvalue())
+
+    def test_corpus_tlc_empty_only_failed_selection_exits_2_without_running(self):
+        model = {"id": "M", "tla": "M.tla", "cfg": "M.cfg", "flags": [], "features": [],
+                 "tlc": {"result": "success", "exit": 0}}
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "tlc.json"), "w") as source:
+                json.dump({"M": {**model, "provenance": {"ok": True}}}, source)
+            with patch.object(corpus, "select", return_value=([model], "tlc")), \
+                 patch.object(corpus, "OUT", root), patch.object(corpus, "issue", return_value=None), \
+                 patch.object(corpus, "ThreadPoolExecutor") as pool, \
+                 patch.object(sys, "argv", ["corpus.py", "tlc", "--only-failed"]), \
+                 contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as exited:
+                    corpus.main()
+            self.assertEqual(exited.exception.code, 2)
+            self.assertIn("no model selected after --only-failed", err.getvalue())
+            pool.assert_not_called()
+
+    def test_spectest_failed_refresh_does_not_roll_back_a_concurrent_update(self):
+        from harness.storage import locked_json_update
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "expected.json")
+            with open(path, "w") as source:
+                json.dump({"A1": {"result": "success", "distinct": 2}}, source)
+            args = argparse.Namespace(names=["A1"], refresh=True, extra="", timeout=.01, suite=None,
+                                      results_json=None)
+
+            def run_proc(*pos, **kw):
+                locked_json_update(path, lambda disk: disk.update({"A1": {"result": "success", "distinct": 3}}))
+                raise subprocess.TimeoutExpired(["fake"], .01)
+
+            with patch.object(spectest, "SPECS", root), \
+                 patch.object(spectest, "VALIDATED", os.path.join(root, "validated.json")), \
+                 patch.object(spectest, "tlc_output", return_value=("oracle", 0, False)), \
+                 patch.object(spectest, "must", return_value={"result": "success", "violated": None, "exit": 0,
+                                                              "distinct": 2, "generated": 4, "depth": 2}), \
+                 patch.object(spectest, "run_proc", side_effect=run_proc), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as exited:
+                    spectest.run_specs(args, ["A1"], "fake")
+            self.assertEqual(exited.exception.code, 1)
+            with open(path) as source:
+                self.assertEqual(json.load(source)["A1"]["distinct"], 3)
+
     def test_matrix_state_is_a_list_of_pairs(self):
         self.assertEqual(matrix.parse_state("/\\ x = 1\n/\\ y = <<1,\n   2>>\n"), [["x", "1"], ["y", "<<1, 2>>"]])
 
@@ -186,7 +241,7 @@ class DriverIO(unittest.TestCase):
                         corpus.main()
                 with open(path) as source:
                     self.assertEqual(json.load(source), original)
-                self.assertEqual(sorted(os.listdir(root)), ["New.cfg", "tlc.json"])
+                self.assertEqual(sorted(os.listdir(root)), ["New.cfg", "tlc.json", "tlc.json.lock"])
                 corpus.main()
             with open(path) as source:
                 stored = json.load(source)
@@ -232,8 +287,6 @@ class SanyDiffTests(unittest.TestCase):
         return exited.exception.code, out.getvalue(), err.getvalue()
 
     def test_missing_engine_output_is_never_an_agreement(self):
-        # tlx crashed and printed nothing while SANY rejected the file: the two
-        # used to look equal.
         code, out, _ = self.run_sanydiff(fake_proc(self.REJECTS, 1), [])
         self.assertEqual(code, 2)
         self.assertIn("no verdict: tlx printed no OK/ERR line", out)
@@ -241,8 +294,6 @@ class SanyDiffTests(unittest.TestCase):
         self.assertIn("sanydiff: 1 case(s) produced no usable engine output", out)
 
     def test_partial_engine_output_is_infrastructure(self):
-        # Two files, a verdict for one: the run compared one case and may not
-        # report success for the batch it never fully observed.
         other = os.path.join(self.root.name, "N.tla")
         with open(other, "w") as out:
             out.write("---- MODULE N ----\n====\n")
@@ -323,6 +374,26 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(exited.exception.code, 2)
         self.assertIn("no spec selected", err.getvalue())
 
+    def test_matrix_preserves_a_concurrent_locked_expected_update(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = os.path.join(root, "expected.json")
+            tlxlib.json_update(path, lambda _: {"M000": {"result": "success"}, "keep": {"result": "success"}})
+            args = SimpleNamespace(tiers="interp", workers="1", j=1, timeout=1, v=False)
+
+            def run_tlx(binary, r, tier, workers, timeout):
+                matrix.locked_json_update(path, lambda disk: disk.update(concurrent={"result": "success"}))
+                return {"result": "success"}, ""
+
+            with patch.object(matrix, "EXPECTED", path), patch.object(matrix, "OUT", root), \
+                 patch.object(matrix, "run_tlx", side_effect=run_tlx), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as exited:
+                    matrix.check_matrix(args, [self.row()], {"M000": {"result": "success"}}, {}, {}, "unused")
+            self.assertEqual(exited.exception.code, 0)
+            with open(path) as source:
+                stored = json.load(source)
+            self.assertEqual({k for k in stored if k != "validated"}, {"M000", "keep", "concurrent"})
+
     def test_zero_runs_refuses(self):
         args = SimpleNamespace(tiers="", workers="", j=1, timeout=1, v=False)
         with contextlib.redirect_stderr(io.StringIO()) as err:
@@ -358,14 +429,11 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("1 specs, 1 tlx runs", out)
         self.assertIn("observations: selected=1, eligible=1, executed=1, observed=1", out)
-        # Every selected combination names its executable, spec and limits.
         self.assertEqual(self.calls, [("unused", "M000", "interp", 1, 1)])
 
     def test_run_without_engine_output_is_never_a_pass(self):
         with tempfile.TemporaryDirectory() as root:
             code, out = self.run_matrix(root, {"result": "unknown"})
-        # A run that printed no result is a failed run (exit 1, as the docstring
-        # of matrix.py says); exit 2 is reserved for a selection that ran nothing.
         self.assertEqual(code, 1)
         self.assertIn("infra_failed=1", out)
         self.assertIn("FAIL M000/interp/w1", out)
@@ -531,6 +599,38 @@ class VerifyCompareTests(unittest.TestCase):
         self.assertIn("1 timeout-only differences", out)
         self.assertIn("inconclusive=1", out)
 
+
+class JvmEnvironment(unittest.TestCase):
+    def test_strips_preloads_from_an_environment(self):
+        env = tlc.jvm_env({
+            "LD_PRELOAD": "/asan/libclang_rt.asan-x86_64.so",
+            "DYLD_INSERT_LIBRARIES": "/asan/libclang_rt.asan_osx_dynamic.dylib",
+            "PATH": "/bin",
+        })
+        self.assertEqual(env, {"PATH": "/bin"})
+        self.assertEqual(tlc.PRELOAD_VARS, ("LD_PRELOAD", "DYLD_INSERT_LIBRARIES"))
+
+    def test_defaults_to_the_process_environment(self):
+        with patch.dict(os.environ, {"LD_PRELOAD": "/asan/libclang_rt.asan.so", "TLX_JAVA": "java"}, clear=True):
+            self.assertEqual(tlc.jvm_env(), {"TLX_JAVA": "java"})
+
+    def test_tlc_runs_do_not_inherit_preloads(self):
+        commands = []
+
+        def run(cmd, **kwargs):
+            commands.append((cmd, kwargs))
+            return ProcResult("", "", 0, 0.0)
+
+        with patch.object(tlc, "run_proc", side_effect=run), \
+                patch.object(tlc, "check_tlc_model"), \
+                patch.dict(os.environ, {"LD_PRELOAD": "/asan/libclang_rt.asan.so",
+                                        "DYLD_INSERT_LIBRARIES": "/asan/libclang_rt.asan.dylib"}):
+            out, rc, wall = tlc.run_tlc_raw("Model.tla", [])
+        self.assertEqual((out, rc, wall), ("", 0, 0.0))
+        self.assertEqual(len(commands), 1)
+        _, kwargs = commands[0]
+        self.assertNotIn("LD_PRELOAD", kwargs["env"])
+        self.assertNotIn("DYLD_INSERT_LIBRARIES", kwargs["env"])
 
 if __name__ == "__main__":
     unittest.main()

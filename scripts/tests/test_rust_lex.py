@@ -37,7 +37,6 @@ class TokensTest(unittest.TestCase):
         kinds = {(source[t.start:t.end], t.kind) for t in rust_lex.tokens(source)}
         self.assertIn(("'\\''", rust_lex.CHAR), kinds)
         self.assertIn(("b'\"'", rust_lex.CHAR), kinds)
-        # A lifetime marker is punctuation plus an identifier, not a char.
         self.assertIn(("'", rust_lex.OTHER), kinds)
         self.assertIn(('a', rust_lex.IDENT), kinds)
 
@@ -69,8 +68,6 @@ class StripTest(unittest.TestCase):
         self.assertEqual([i for i, c in enumerate(source) if c == '\n'], [i for i, c in enumerate(stripped) if c == '\n'])
         self.assertNotIn('std::env::temp_dir', stripped)
         self.assertNotIn('env::temp_dir', stripped)
-        # The path attribute's value is blanked in place; the raw source still
-        # provides it at the same span.
         self.assertIn('#[path =', stripped)
         self.assertNotIn('native_plan_tests.rs', stripped)
         self.assertIn('tlx_testkit::TempDir', stripped)

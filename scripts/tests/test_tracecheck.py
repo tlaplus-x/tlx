@@ -78,29 +78,20 @@ class Structure(unittest.TestCase):
         self.assertEqual(tracecheck.cfg_sections(cfg), [("CONSTANT", " RM = {r1, r2} \n \n"), ("INVARIANT", " TypeOK\n")])
 
     def test_cfg_sections_read_the_longer_keyword(self):
-        # (The scanner knows the keywords, not the grammar: a word of a body
-        # that is one of them splits its section - the checker reads no such
-        # cfg. The longer keyword still wins its own line.)
         sections = tracecheck.cfg_sections("CONSTANTS A = 1\nCONSTANT B = 2\nTYPE_CONSTRAINT TC\nTYPE T\n")
         self.assertEqual([k for k, _ in sections], ["CONSTANTS", "CONSTANT", "TYPE_CONSTRAINT", "TYPE"])
 
     def test_parse_state_joins_a_value_broken_over_lines(self):
         self.assertEqual(tracecheck.parse_state("/\\ x = 1\n/\\ y = <<1,\n   2>>\n"), [("x", "1"), ("y", "<<1, 2>>")])
-        # (An empty line is not part of the value, and the printed whitespace
-        # inside it is collapsed: the same value prints differently in
-        # different runs.)
         self.assertEqual(tracecheck.parse_state("/\\ y = {1,\n\n  2}\n"), [("y", "{1, 2}")])
         self.assertEqual(tracecheck.parse_state("/\\ s = \"a  b\"\n"), [("s", '"a b"')])
         self.assertEqual(tracecheck.parse_state("\n  \n"), [])
 
     def test_loop_target_of_both_output_forms(self):
-        # (-tool writes the step's number before the phrase; a plain run
-        # writes it after it, the form tlx prints too.)
         self.assertEqual(tracecheck.lasso([("1: Back to state: <Exit>", "")]), ([], 1))
         self.assertEqual(tracecheck.lasso([("Back to state 3: <Exit>", "")]), ([], 3))
         self.assertEqual(tracecheck.lasso([("4: Stuttering", "")]), ([], "stutter"))
         self.assertEqual(tracecheck.lasso([("State 4: Stuttering", "")]), ([], "stutter"))
-        # A plain state header is not a loop.
         self.assertEqual(tracecheck.lasso([("2: <Enter(1) line 8>", "/\\ x = 1\n")]), ([[("x", "1")]], None))
 
     def test_initial_state_violation_is_one_state(self):
@@ -119,9 +110,6 @@ class Structure(unittest.TestCase):
     def test_definition_body_drops_a_line_comment(self):
         text = "---- MODULE M ----\nSpec == Init /\\ [][Next]_x \\* the root\nOther == 1\n"
         self.assertEqual(structure.definition(text, "Spec"), " Init /\\ [][Next]_x \n")
-        # (A block comment is not the body reader's business: a caller that
-        # resolves a root spec strips the module's comments first, see
-        # autosym_mutants.find_init_next.)
 
 
 @unittest.skipUnless(tracecheck.java_available(), "no java")
@@ -129,9 +117,7 @@ class Safety(unittest.TestCase):
     def test_invariant(self):
         _, _, states, _, _ = tlc_counterexample("B2")
         self.assertEqual(check("B2")[0], "valid")
-        # Not an initial state.
         self.assertEqual(check("B2", change(states, 0, "x", "5"))[0], "invalid")
-        # The last state does not violate the invariant.
         self.assertEqual(check("B2", states[:1])[0], "invalid")
 
     def test_invariant_middle_state_changed(self):
@@ -148,10 +134,8 @@ class Safety(unittest.TestCase):
     def test_deadlock(self):
         _, _, states, _, _ = tlc_counterexample("K2")
         self.assertEqual(check("K2", names=[None])[0], "valid")
-        # A state in the middle changed: not a step of the spec.
         var, value = states[1][0]
         self.assertEqual(check("K2", change(states, 1, var, str(int(value) + 7)), names=[None])[0], "invalid")
-        # Without its last state: not a deadlock.
         self.assertEqual(check("K2", states[:-1], names=[None])[0], "invalid")
 
     def test_action_property(self):
@@ -170,32 +154,20 @@ class Liveness(unittest.TestCase):
     def test_lasso_back_to_state(self):
         _, _, states, loop, _ = tlc_counterexample("LC3")
         self.assertEqual(check("LC3")[0], "valid")
-        # One state changed (turn of state 3): not a behavior of the spec.
         self.assertEqual(check("LC3", change(states, 2, "turn", "1"))[0], "invalid")
-        # Looping back to another state: the closing step is no step.
         self.assertEqual(check("LC3", loop=2)[0], "invalid")
 
     def test_reported_names(self):
         self.assertEqual(check("LM2")[0], "valid")
-        # P2 is not violated by TLC's lasso (TLC reports P3, Both and P1).
         self.assertEqual(check("LM2", names=["P2"])[0], "invalid")
 
     def test_lasso_modulo_view(self):
-        # TLC's lasso closes on a state with the VIEW of a successor of its
-        # last state, not on a successor: valid modulo the VIEW.
         self.assertEqual(check("RT44View")[0], "valid")
-        # Back to the initial state: no successor of the last state has its
-        # VIEW.
         self.assertEqual(check("RT44View", loop=1)[0], "invalid")
 
     def test_lasso_modulo_symmetry(self):
-        # TLC's lasso closes on a state symmetric to the successor of its
-        # last state (<<p1, 1>> -> <<p2, 0>>, printed as state 1).
         self.assertEqual(check("LV3C1")[0], "valid")
-        # Stuttering in the last state: not fair.
         self.assertEqual(check("LV3C1", loop=2)[0], "invalid")
-        # No permutation of the model values maps <<p1, 0>> to a successor
-        # of <<p1, 0>>.
         cfg, k, st, lp, violated = tlc_counterexample("LV3C1")
         self.assertEqual(tracecheck.check(SPECS, "LV3C1", cfg, k, st[:1], 1, ["Live"])[0], "invalid")
 
@@ -232,14 +204,10 @@ class Spectest(unittest.TestCase):
         return spectest.compare(name, want, got, False, False, {})
 
     def test_more_violated_names_pass(self):
-        # tlx names a property more than TLC, which its lasso violates.
         diff, note, _ = self.compare("LM2", lambda out: out.replace("P3, Both, and P1", "P3 and P1"), tlc_edited=True)
         self.assertEqual((diff, note), ([], "violated properties differ, valid"))
 
     def test_unnamed_like_tlc(self):
-        # Under VIEW TLC may name no property (none is violated by the
-        # concrete states of its lasso). tlx naming none either passes if
-        # its lasso violates some property (modulo the VIEW).
         def unnamed(out):
             return out.replace("Temporal property Live1 was violated.", "Temporal properties were violated.")
 
@@ -269,7 +237,6 @@ class Spectest(unittest.TestCase):
         self.assertEqual(self.compare("B5", drop_second_state)[0], ["trace length"])
 
     def test_wrong_loop_fails(self):
-        # Exit(2) in state 4 leads back to state 1, not 3.
         diff, _, detail = self.compare("LC3", lambda out: out.replace("1: Back to state", "3: Back to state"))
         self.assertEqual(diff, ["trace"])
         self.assertIn("invalid", detail)

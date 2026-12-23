@@ -1,4 +1,5 @@
 """Synthetic contract/coverage regressions: no TLC or cloud launches."""
+import tlc
 
 from benchmarking import models as bench_models
 import contextlib
@@ -55,7 +56,6 @@ class ContractTests(unittest.TestCase):
         self.assertFalse(contract.compare(want, got, asymmetric_symmetry=True, workers=8).differs)
 
     def test_optimized_runs_are_not_compared_as_tlc(self):
-        import tlc
         out = ("Optimizations: symmetry Permutations(RM) x Permutations(Acceptor) (proven; safety checks only).\n"
                "Model checking completed. No error has been found.\n"
                "2419208 states generated, 146376 distinct states found, 0 states left on queue (symmetry-reduced).\n"
@@ -66,7 +66,6 @@ class ContractTests(unittest.TestCase):
         want = dict(result="success", distinct=3409605, generated=56349379, depth=13)
         with self.assertRaises(contract.OptimizedRun):
             contract.compare(want, got)
-        # A verdict-equivalence comparison: counts skipped, depth preserved.
         c = contract.compare(want, got, optimized=True)
         self.assertFalse(c.differs)
         self.assertIn("depth", c.checked)
@@ -79,11 +78,9 @@ class ContractTests(unittest.TestCase):
         self.assertIn("trace length", c.checked)
         self.assertIn("depth", c.skipped)
         self.assertIn("trace length", contract.compare(violated, {**got_v, "trace_length": 5}, optimized=True).differs)
-        # No optimization applied: TLC-comparable.
         plain = tlc.parse(out.replace(out.splitlines()[0], "Optimizations: none applicable."), 0, 0)
         self.assertEqual(plain["optimizations"], [])
         self.assertIn("distinct", contract.compare(want, plain).differs)
-        # Unknown optimizations preserve nothing.
         self.assertEqual(contract.preserved(["sleep sets"]), set())
         self.assertEqual(contract.preserved(["symmetry X", "sleep sets"]), set())
 
@@ -101,7 +98,6 @@ class ContractTests(unittest.TestCase):
         self.assertIsNone(counts_check(got, ref, asymmetric_symmetry=True))
         self.assertFalse(counts_check({**got, 'workers': 1}, ref, asymmetric_symmetry=True))
         self.assertFalse(counts_check({**got, 'result': 'deadlock'}, ref, asymmetric_symmetry=True))
-        # A reduced search of the default mode: the verdict only.
         reduced = {**got, 'workers': 1, 'optimizations': ['symmetry Permutations(RM) (proven; safety checks only)']}
         self.assertTrue(counts_check(reduced, ref))
         self.assertFalse(counts_check({**reduced, 'result': 'deadlock'}, ref))
@@ -140,12 +136,6 @@ class VocabularyTests(unittest.TestCase):
                           "infra_failed", "infra_failed", "infra_failed"])
 
     def test_a_failure_of_the_machine_is_not_a_model_outcome(self):
-        # 2026-10-10: a TLC run that died on a full disk (TLC's default
-        # fingerprint set spills there, so a huge model can outgrow the disk)
-        # was parsed as a model "error" and stored as one in the TLC baseline
-        # store; it produced no usable result at all, and "error" claims the
-        # model was judged.
-        import tlc
         out = ("TLC2 Version 2.19 of 08 August 2024\nError: when writing the disk "
                "(StatePoolWriter.run):\nNo space left on device\n")
         r = tlc.parse(out, 1.0, 1)
@@ -153,7 +143,6 @@ class VocabularyTests(unittest.TestCase):
         self.assertEqual(r["infra"], "disk full")
         self.assertIn("No space left on device", r["error"])
         self.assertEqual(contract.classify(r), contract.INFRA_FAILED)
-        # A verdict TLC reached before the machine failed is still the model's.
         self.assertEqual(tlc.parse(out + "Error: Invariant Inv is violated.\n", 1.0, 12)["result"],
                          "safety failure")
 
@@ -169,7 +158,6 @@ class VocabularyTests(unittest.TestCase):
     def test_refusal_needs_an_observation(self):
         self.assertIn("observed nothing", contract.Observations(selected=4, skipped=4).refusal())
         self.assertIsNone(contract.Observations(selected=2, executed=1, observed=1).refusal())
-        # A class outside the vocabulary is a bug, not a silently dropped count.
         with self.assertRaises(ValueError):
             contract.Observations().count("ok")
 
@@ -178,8 +166,6 @@ class VocabularyTests(unittest.TestCase):
                           ({"result": None}, {"result": None})):
             with self.assertRaises(contract.NoObservation):
                 contract.compare(want, got)
-        # One side missing stays a plain difference: difftest compares a tlx run
-        # whose result did not arrive against its oracle.
         for want, got in (({"result": "success"}, {}), ({}, {"result": "success"}),
                           ({"result": "success"}, {"result": "unknown"}),
                           ({"result": "unknown"}, {"result": "success"})):

@@ -25,14 +25,26 @@ class FakeClockTests(testkit.GuardedTestCase):
                 raise ConnectionResetError("name resolution error")
             return "done"
 
-        # retry_network backs off 5 + 10 + 20 s in real time; the fake clock
-        # runs it to completion without waiting (the incident this rule fixes).
         result, clock = testkit.with_fake_time(
             cloud_transport.retry_network, flaky, "unit", budget=600,
             retry=cloud_transport.is_network_error, clock=testkit.FakeClock())
         self.assertEqual(result, "done")
         self.assertEqual(clock.sleeps, [5, 10, 20])
 
+
+
+class RecordingCommandTests(testkit.GuardedTestCase):
+    def test_records_the_complete_argv_including_the_executable(self):
+        import json, os, subprocess, sys, tempfile
+        with tempfile.TemporaryDirectory() as directory:
+            script = os.path.join(directory, "fake.py")
+            log = os.path.join(directory, "calls.jsonl")
+            testkit.write_recording_command(script, log, "print('ok')\n")
+            result = subprocess.run([script, "--flag", "value with space"], capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout, "ok\n")
+            with open(log, encoding="utf-8") as stream:
+                recorded = [json.loads(line) for line in stream]
+        self.assertEqual(recorded, [[script, "--flag", "value with space"]])
 
 
 class NoPatchLeakTests(testkit.GuardedTestCase):
@@ -60,8 +72,6 @@ class NoPatchLeakTests(testkit.GuardedTestCase):
         before = testkit.patch_depth()
         result = unittest.TestResult()
         Leaky("test_leaks").run(result)
-        # The unguarded leak is exactly the silent failure: green test, dirty
-        # process-wide state.
         self.assertTrue(result.wasSuccessful())
         self.assertEqual(testkit.patch_depth(), before + 1)
         for patcher in mock._patch._active_patches[before:]:

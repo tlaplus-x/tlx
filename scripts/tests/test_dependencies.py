@@ -15,8 +15,6 @@ import dependencies, testkit, tlxlib
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SPEC = {"repo": "owner/name", "commit": "a" * 40, "root": "root"}
 
-# A revision a synthetic jar's manifest reports; never the committed baseline
-# (1813307068...), so a test that accepts it can only have used its own pin.
 SYNTH_REV = "a1b2c3d4" * 5
 
 
@@ -121,12 +119,10 @@ class Layout(testkit.GuardedTestCase):
 class Ownership(Layout):
 
     def test_require_owner_refuses_a_linked_worktree_but_not_its_owner(self):
-        # Known bad: the worktree reaches another checkout's third_party through a symlink.
         self.assertFalse(dependencies.owns_store(self.work))
         with self.assertRaises(SystemExit) as caught:
             dependencies.require_owner(self.work)
         self.assertIn("refusing", str(caught.exception))
-        # Control: the owning checkout may install.
         self.assertTrue(dependencies.owns_store(self.main))
         self.assertEqual(dependencies.require_owner(self.main), os.path.realpath(self.store()))
 
@@ -142,8 +138,6 @@ class Ownership(Layout):
         self.assertEqual(snapshot(self.store()), before, "a worker install must not write the shared store")
 
     def test_a_linked_worktree_reads_the_same_store(self):
-        # The worktree's third_party/ is the owner's tree: an owner install is
-        # visible through it, which is exactly the write a worker must not make.
         self.assertTrue(os.path.islink(os.path.join(self.work, "third_party")))
         fx, _ = self.fetch_env(self.main, tarball({"name-abc/root/a.tla": b"A"}))
         fx.fetch_repo("name", SPEC)
@@ -561,8 +555,6 @@ class Install(Layout):
         self.assertEqual(calls, [])
 
     def test_overlay_only_applies_the_branch_overlay_and_keeps_the_uploaded_commit(self):
-        # The cloud rsyncs third_party/ from the shared store, so a cfg this branch
-        # changed only reaches the instance through the overlay (2026-10-09).
         fx, calls = self.fetch_env(self.main, b"", {"name/d/x.cfg": b"ours"})
         dest = os.path.join(self.main, "third_party", "external", "name")
         os.makedirs(os.path.join(dest, "d"))
@@ -606,14 +598,10 @@ class Install(Layout):
 
 
 
-# The retry policy every download must carry: GitHub release assets are served
-# through a short-lived signed URL, so HTTP 618 (jwt:expired) and dropped
-# connections are transient and a fresh request usually succeeds.
 CURL_RETRY = r"--retry \d+ --retry-all-errors --retry-delay \d+ --retry-max-time \d+"
 
 FAKE_LIB = """record() {
-  name="$1"; shift
-  { printf '%s' "$name"; for a in "$@"; do printf ' %s' "$a"; done; printf '\\n'; } >>"$FAKE_LOG"
+  { printf '%s' "$0"; for a in "$@"; do printf ' %s' "$a"; done; printf '\\n'; } >>"$FAKE_LOG"
 }
 """
 
@@ -623,7 +611,7 @@ FAKE_LIB = """record() {
 FAKES = {
     "curl": """#!/bin/sh
 . "$FAKE_LIB"
-record curl "$@"
+record "$@"
 out=""; url=""
 while [ $# -gt 0 ]; do
   case "$1" in -o) out="$2"; shift 2 ;; *) url="$1"; shift ;; esac
@@ -639,14 +627,14 @@ esac
 """,
     "git": """#!/bin/sh
 . "$FAKE_LIB"
-record git "$@"
+record "$@"
 case "$1" in
   clone) for last in "$@"; do :; done; mkdir -p "$last"; printf 'clone\\n' >"$last/README" ;;
 esac
 """,
     "unzip": """#!/bin/sh
 . "$FAKE_LIB"
-record unzip "$@"
+record "$@"
 dir="."
 while [ $# -gt 0 ]; do
   case "$1" in -d) dir="$2"; shift 2 ;; *) shift ;; esac
@@ -656,7 +644,7 @@ printf 'module\\n' >"$dir/CommunityModules.tla"
 """,
     "tar": """#!/bin/sh
 . "$FAKE_LIB"
-record tar "$@"
+record "$@"
 dir="."
 while [ $# -gt 0 ]; do
   case "$1" in -C) dir="$2"; shift 2 ;; *) shift ;; esac
@@ -672,8 +660,6 @@ class FetchDepsScript(Layout):
 
     def setUp(self):
         super().setUp()
-        # The declared baselines are fixed jars; a test cannot reproduce their
-        # bytes, so it declares synthetic ones through the pin overrides.
         self.jar = synthetic_jar()
         self.jar_path = os.path.join(self.tmp.name, "synthetic-tla2tools.jar")
         with open(self.jar_path, "wb") as out:
@@ -773,28 +759,28 @@ class FetchDepsScript(Layout):
                          "the verified CommunityModules download must be the published jar")
         with open(log) as source:
             argv = source.read().splitlines()
-        # Staged next to the target (same filesystem) and renamed into place.
-        # The URL comes from the declared pin, not from a literal in the script.
+        def invoked(line, name):
+            return os.path.basename(line.split(" ", 1)[0]) == name
         self.assertTrue(any(re.fullmatch(
-            r"curl -sSfL " + CURL_RETRY + r" -o \./\.tla2tools\.jar\.\w+ "
+            r"\S*/curl -sSfL " + CURL_RETRY + r" -o \./\.tla2tools\.jar\.\w+ "
             + re.escape(dependencies.TLA2TOOLS_PIN["url"]), line)
             for line in argv), argv)
         self.assertTrue(any(re.fullmatch(
-            r"curl -sSfL " + CURL_RETRY + r" -o \.community\.\w+/\.modules\.jar\.\w+ "
+            r"\S*/curl -sSfL " + CURL_RETRY + r" -o \.community\.\w+/\.modules\.jar\.\w+ "
             + re.escape(dependencies.COMMUNITY_MODULES_PIN["url"]), line)
             for line in argv), argv)
         # The retry policy is defined once in fetch_url: every download,
         # including the Apalache and tlapm sources, carries it (HARNESS-01).
         self.assertTrue(argv, "the fetch must record its downloads")
         for line in argv:
-            if line.startswith("curl "):
-                self.assertRegex(line, r"^curl -sSfL " + CURL_RETRY + r" -o ")
+            if invoked(line, "curl"):
+                self.assertRegex(line, r"\S*/curl -sSfL " + CURL_RETRY + r" -o ")
         self.assertNotIn("releases/latest", "\n".join(argv),
                          "the community download must use the pinned release URL")
-        self.assertTrue(any(re.fullmatch(r"git clone -q --depth 1 https://github\.com/tlaplus/Examples\.git "
+        self.assertTrue(any(re.fullmatch(r"\S*/git clone -q --depth 1 https://github\.com/tlaplus/Examples\.git "
                                          r"\.Examples\.\w+", line) for line in argv), argv)
-        self.assertTrue(any(line.startswith("unzip -q -o ") and line.endswith(" -d .") for line in argv), argv)
-        self.assertTrue(any(line.startswith("tar -xzf ") and " -C " in line for line in argv), argv)
+        self.assertTrue(any(invoked(line, "unzip") and " -q -o " in line and line.endswith(" -d .") for line in argv), argv)
+        self.assertTrue(any(invoked(line, "tar") and " -xzf " in line and " -C " in line for line in argv), argv)
         self.assertFalse([n for n in os.listdir(store) if n.startswith(".") and n != dependencies.LOCK_NAME],
                          "no staging leftovers may survive")
         before = snapshot(store)
@@ -819,7 +805,6 @@ class FetchDepsScript(Layout):
         with open(foreign, "rb") as source:
             self.assertEqual(source.read(), b"an older or arbitrary jar",
                              "the refused jar must be left as it was, not replaced")
-        # Control: the jar that IS the declared baseline is accepted in place.
         with open(foreign, "wb") as out:
             out.write(self.jar)
         again = subprocess.run(["bash", script], cwd=root, capture_output=True, text=True,
@@ -843,7 +828,6 @@ class FetchDepsScript(Layout):
         with open(foreign, "rb") as source:
             self.assertEqual(source.read(), b"an older or arbitrary CommunityModules jar",
                              "the refused community jar must be left as it was, not replaced")
-        # Control: the jar that IS the declared baseline is accepted in place.
         with open(foreign, "wb") as out:
             out.write(self.community)
         again = subprocess.run(["bash", script, "--tests-only"], cwd=root, capture_output=True,

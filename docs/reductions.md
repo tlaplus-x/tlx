@@ -6,7 +6,7 @@ connected to the reduction (`EquivSymCertificate`,
 `ChooseSymCertificate`, or the constant-hypergraph `SubgroupSymCertificate`); unproved reduction
 algorithms are not kept in the codebase.
 [optimization.md](optimization.md#proof-coverage) owns the current certificate inventory
-and enabled opt-in state projections. [compat.md](compat.md) owns compatibility,
+and enabled default-mode/opt-in state projections. [compat.md](compat.md) owns compatibility,
 [usage.md](usage.md) owns user behavior, and [configuration.md](configuration.md) owns options.
 
 ## 1. Modes and the guarantee contract
@@ -224,7 +224,7 @@ the exact union of the group's `k`-subsets, and the lowering emits
 `{Q \cup F : Q \in SUBSET G, |Q| \in K}` unions, so fixed atoms no longer force a plain
 enumeration. Certified unobserved-variable
 erasure can compose with certified automatic equivariant symmetry (including disjoint products of
-full groups) through `ErasedEquivCertificate`, both for the `-optimize`
+full groups) through `ErasedEquivCertificate`, both for the default-mode and `-optimize`
 `unobserved-state-projection` and for a declared tuple `VIEW` that omits certified-erasable
 variables ([optimization.md](optimization.md#composing-projection-with-symmetry)); other
 projections stay standalone. Mandatory Lean is written before exploration; it is not verified
@@ -317,7 +317,7 @@ The numbers of a reduced run must never be compared with a TLC oracle as if they
 forgotten flag must fail loudly instead of producing a plausible wrong result. `scripts/tlc.py`
 records the `Optimizations:` start line, and `contract.compare` refuses a run that used optimizations
 unless the caller asked for the default mode; then it compares only the verdict and the fields of
-`preserved`. `spectest.py`, `difftest.py` and `tlxsuite.py` pass `-tlc` by default and opt in with
+`preserved`. `spectest.py`, `difftest.py` and `tlcsuite.py` pass `-tlc` by default and opt in with
 `--default-mode`; the benchmark report refuses to compare counts of a reduced run the same way.
 [testing.md](testing.md) owns the tiers these drivers run in.
 

@@ -80,7 +80,7 @@ import os
 import sys
 import tracecheck
 from modelcheck.fuzz_spec.campaign import run
-from modelcheck.fuzz_spec.constants import MODES
+from modelcheck.fuzz_spec.model import MODES
 from modelcheck.fuzz_spec.generation import SpecGen
 from modelcheck.fuzz_spec.render import render
 from modelcheck.fuzz_spec.replay import record

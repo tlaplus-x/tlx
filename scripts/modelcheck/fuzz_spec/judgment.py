@@ -2,10 +2,10 @@
 import os
 from contract import compare as compare_contract
 from modelcheck.fuzz_expr.hetero import ORACLE_SIZE_ERROR, UNION_PROBES, function_comparison_defect
-from modelcheck.results import must
 from modelcheck.structure import cfg_names, cfg_sections, has_view_or_symmetry
 import tracecheck
-from .constants import SAFETY
+from tracecheck import must
+from .model import SAFETY
 
 
 def paranoid_text(out):

@@ -10,8 +10,8 @@ reachable states, and checks safety and liveness properties. It compiles models 
 (using an interpreter for expressions or actions it cannot compile) and supports
 Lean-certified [state reductions](#state-reduction-and-lean-certificates) — automatic symmetry over
 interchangeable model values, opaque strings, and position-typed `Int` scalarsets (including
-constant-hypergraph subgroups) in default mode, and opt-in state projections under `-optimize` — for
-safety checking. Java is not needed to run it.
+constant-hypergraph subgroups), Class-A state projections and tau-confluence in default mode, plus
+the full projection suite under `-optimize` — for safety checking. Java is not needed to run it.
 
 Core design and architecture:
 
@@ -29,9 +29,10 @@ Core design and architecture:
   table, supporting concurrent successor generation and duplicate detection.
 - **Lean-certified state reduction.** Safety runs apply automatic symmetry over interchangeable
   model-value, opaque-string, and position-typed `Int` scalarset orbits — plus constant-hypergraph
-  subgroup automorphisms — in default mode and opt-in state projections under `-optimize` (including
-  certified projection × symmetry compositions), each gated on a compiler-generated Lean certificate
-  while preserving concrete counterexamples.
+  subgroup automorphisms — and Class-A machine-integer-preserving state projections and
+  tau-confluence in default mode, with heavier structural projections and mathematical-integer
+  saturation under `-optimize` (including certified projection × symmetry compositions), each gated
+  on a compiler-generated Lean certificate while preserving concrete counterexamples.
 
 [docs/design.md](docs/design.md), [docs/optimization.md](docs/optimization.md) and
 [docs/reductions.md](docs/reductions.md) explain these mechanisms and the guarded interpreter
@@ -221,7 +222,7 @@ tlx check Spec.tla -workers auto               # level-synchronous parallel BFS 
 tlx check Spec.tla -interp                     # the interpreter only (tlx's semantic reference)
 tlx check Spec.tla -tlc                        # TLC-compatible results (counts, depth, traces)
 tlx check Spec.tla -noautosymmetry             # disable default-mode automatic symmetry
-tlx check Spec.tla -optimize                   # opt-in state projection and Lean output
+tlx check Spec.tla -optimize                   # full state-projection suite and Lean output
 tlx optimize Spec.tla -output DIR              # export a reduced scalar model + Lean proof
 tlx check Spec.tla -simulate num=100 -depth 50 -seed 1   # random simulation
 tlx check Spec.tla -checkpoint 10 -metadir DIR           # checkpoint every 10 minutes
@@ -269,10 +270,14 @@ that application:
    distinct state variables composes with the certified group: a full-retention tuple is a
    bijection on states, and a tuple that omits certified-erasable variables reuses the erasure
    composition below; computed or guard-live views keep their declared search.
-2. **Opt-in state projections (`-optimize`).** Installs a certified `VIEW` key while keeping
-   concrete states and transitions intact for counterexample replay; each certificate proves
-   initialization, successor correspondence, observations, counterexample lifting and deadlock
-   preservation:
+2. **State projections (default-mode Class-A and `-optimize`).** Installs a certified `VIEW` key
+   while keeping concrete states and transitions intact for counterexample replay; each certificate
+   proves initialization, successor correspondence, observations, counterexample lifting and
+   deadlock preservation. Default mode applies the Class-A machine-integer-preserving subset
+   (`unobserved-state-projection`, merge-witnessed `phase-field-projection`, statically
+   `i32`-bounded `threshold-counter-projection`, and `tau-confluence-prioritization`; disabled by
+   `-noproject`); `-optimize` adds mathematical-integer threshold saturation and the heavier
+   structural projections below:
    - *Unobserved variables:* erases dead variables with literal/copy/frame updates (and can
      [compose with equivariant symmetry](proofs/symmetry/README.md) through one shared source model as
      `ErasedEquivCertificate`).
@@ -380,8 +385,8 @@ liveness checking needs memory for the behavior graph; `-coverage` reports per a
 - The front end uses [tree-sitter-tlaplus](https://github.com/tlaplus-community/tree-sitter-tlaplus);
   a semantic layer re-implements SANY's name resolution, scoping and level checking.
 - Before safety exploration (unless `-tlc` is given), semantic state reduction (`tlx-sema`,
-  `tlx-eval`) applies certified automatic symmetry in default mode and certified `-optimize`
-  projections via `VIEW`, writing standalone Lean certificates while keeping concrete transitions
+  `tlx-eval`) applies certified automatic symmetry and Class-A projections in default mode plus
+  certified `-optimize` projections via `VIEW`, writing standalone Lean certificates while keeping concrete transitions
   for counterexample reconstruction ([State reduction and Lean certificates](#state-reduction-and-lean-certificates)).
 - The interpreter (`-interp`) is the reference implementation of TLC's semantics.
 - The compiled tier is the default (`-compile` selects it explicitly): a short interpreted pre-run

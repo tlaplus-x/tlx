@@ -1,4 +1,7 @@
 """Native census contracts: actual path counts, missing evidence and attribution."""
+from types import SimpleNamespace
+from benchmarking import bench_smoke
+import argparse
 import unittest
 import json
 import os
@@ -75,7 +78,6 @@ class Reports(unittest.TestCase):
         self.assertIn('(unknown)', out.getvalue())
 
     def test_supplied_timeout_stats_are_partial_even_with_success_output(self):
-        from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as tmp:
             tla, cfg = os.path.join(tmp, 'A.tla'), os.path.join(tmp, 'A.cfg')
             for path in (tla, cfg):
@@ -110,10 +112,6 @@ class Reports(unittest.TestCase):
                         "Init == x = 0\nNext == x < 1000000000 /\\ x' \\in {2*x + 1, 2*x + 2}\n====\n")
             with open(cfg, 'w') as f:
                 f.write('INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n')
-            # Branching keeps the search active with a small depth histogram,
-            # so rendering its report fits the bounded shutdown allowance.
-            # Allow enough time for C compilation on slow CI runners so the
-            # static coverage report is printed before SIGTERM stops BFS.
             r = C.run({'id': 'signal-fixture', 'tla': tla, 'cfg': cfg}, 15, binary, True)
             self.assertEqual(r['status'], 'timeout')
             self.assertTrue(r['static']['reported'], r['output'])
@@ -152,7 +150,6 @@ class Reports(unittest.TestCase):
         self.assertGreater(r['dynamic']['evaluations'], 0)
 
     def test_truncated_final_stats_remain_an_explicit_gap(self):
-        from types import SimpleNamespace
         with tempfile.TemporaryDirectory() as tmp:
             tla, cfg = os.path.join(tmp, 'A.tla'), os.path.join(tmp, 'A.cfg')
             for path in (tla, cfg):
@@ -204,8 +201,6 @@ class SubprocessFailures(unittest.TestCase):
         for driver in ('coverage.py', 'bench.py'):
             with self.subTest(driver=driver), tempfile.TemporaryDirectory() as tmp:
                 out = os.path.join(tmp, 'report.json')
-                # Copy the complete import closure rather than depending on a
-                # contributor's installed Examples corpus or a hand-picked module list.
                 scripts = os.path.join(tmp, 'scripts')
                 shutil.copytree(os.path.dirname(os.path.dirname(__file__)), scripts,
                                 ignore=shutil.ignore_patterns('__pycache__'))
@@ -240,9 +235,7 @@ class SubprocessFailures(unittest.TestCase):
 
 class CloudSmoke(unittest.TestCase):
     def test_cloud_prelaunch_accepts_census_and_uses_its_measurement_path(self):
-        from benchmarking import bench_smoke
         self.assertIn('coverage', bench_smoke.MEASURE_COMMANDS)
-        import argparse
         with patch.object(C, 'run', return_value={'status': 'success', 'wall_s': .01, 'dynamic': {'native_share': 1.0}}) as run:
             with patch.object(bench_smoke.os, 'access', return_value=True):
                 self.assertEqual(bench_smoke.run(argparse.Namespace(cmd='coverage')), 0)
@@ -250,8 +243,6 @@ class CloudSmoke(unittest.TestCase):
         self.assertTrue(run.call_args.args[3])
 
     def test_prelaunch_clippy_error_is_rejected_before_rebuild_or_provision(self):
-        from benchmarking import bench_smoke
-        from types import SimpleNamespace
         fresh = unittest.mock.Mock()
         with patch.object(bench_smoke.subprocess, 'run', return_value=SimpleNamespace(returncode=1, stdout='', stderr='clippy sentinel')) as run:
             with self.assertRaisesRegex(ValueError, 'clippy sentinel'):
@@ -261,8 +252,6 @@ class CloudSmoke(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][:2], ['cargo', 'clippy'])
 
     def test_prelaunch_rejects_success_without_a_measured_metric(self):
-        from benchmarking import bench_smoke
-        import argparse
         with patch.object(C, 'run', return_value={'status': 'success', 'wall_s': .01}):
             with patch.object(bench_smoke.os, 'access', return_value=True):
                 with self.assertRaisesRegex(ValueError, 'no dynamic native-share measurement'):

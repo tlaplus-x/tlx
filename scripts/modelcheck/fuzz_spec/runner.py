@@ -7,10 +7,10 @@ import threading
 import time
 import tempdirs
 from modelcheck.fuzz_expr.hetero import HETERO_OPEN
-from modelcheck.results import must
+from tracecheck import must
 from tlc import tlc_cmd
 from tlxlib import IR_REPORT, NATIVE_REPORT, parity_args, parity_env, run_proc, tlx_env
-from .constants import ABORT_EXIT, FILTER_TIMEOUT, TLC_TIMEOUT, SAFETY
+from .model import ABORT_EXIT, FILTER_TIMEOUT, TLC_TIMEOUT, SAFETY
 from .judgment import brief, expected_outcome, heterogeneous_issue, infinite_issue, judge, known_issue
 from .render import features, render, write_spec
 import tracecheck

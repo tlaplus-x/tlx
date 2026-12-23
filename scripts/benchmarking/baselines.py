@@ -287,14 +287,6 @@ def store_baseline(record, root=ROOT):
     return False
 
 
-def seed_baselines(records, root=ROOT):
-    """Import every TLC timing, including incomplete runs, without laundering provenance."""
-    for r in records:
-        if r.get('tool') != 'tlc':
-            continue
-        store_baseline(r, root)
-
-
 def instance_arches(root=ROOT):
     """`{instance_type: {arch}}` as recorded in the store, read once per process.
 

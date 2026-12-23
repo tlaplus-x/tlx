@@ -24,15 +24,15 @@ class Helpers(unittest.TestCase):
             tlxlib.json_update(path, lambda _: original)
             self.assertEqual(tlxlib.load_oracle(ids="one")["one"]["tla"], os.path.join(root, "third_party/one.tla"))
             self.assertEqual(tlxlib.load_oracle("missing"), {})
-            # difftest passes ids="" when --ids is not given: every model.
             self.assertEqual(list(tlxlib.load_oracle(ids="")), ["one"])
             self.assertEqual(list(tlxlib.load_oracle()), ["one"])
             with open(path) as source:
                 self.assertEqual(json.load(source), original)
 
-    def test_compiler_slots_survive_semantics_environment_cleanup(self):
-        with patch.dict(os.environ, {"TLX_RUSTC_SLOTS": "2", "TLX_PARANOID": "1"}, clear=True):
-            self.assertEqual(tlxlib.tlx_env(True), {"TLX_RUSTC_SLOTS": "2"})
+    def test_retired_knobs_are_stripped_by_environment_cleanup(self):
+        with patch.dict(os.environ, {"TLX_CACHE": "cache", "TLX_" + "RUSTC_SLOTS": "2",
+                                     "TLX_" + "MAIN": "/old", "TLX_PARANOID": "1"}, clear=True):
+            self.assertEqual(tlxlib.tlx_env(True), {"TLX_CACHE": "cache"})
 
     def test_atomic_json(self):
         with tempfile.TemporaryDirectory() as root:
@@ -43,7 +43,7 @@ class Helpers(unittest.TestCase):
                     tlxlib.json_update(path, lambda data: data.update(two=2))
             with open(path) as source:
                 self.assertEqual(source.read(), '{\n "one": 1\n}')
-            self.assertEqual(os.listdir(root), ["oracle.json"])
+            self.assertEqual(set(os.listdir(root)), {"oracle.json", "oracle.json.lock"})
             tlxlib.json_update(path, lambda data: data.update(two=2))
             with open(path) as source:
                 self.assertEqual(json.load(source), {"one": 1, "two": 2})
@@ -132,8 +132,6 @@ class Helpers(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "callback failed"):
             tlxlib.run_proc([sys.executable, "-c", "import time; print('trigger', flush=True); time.sleep(60)"],
                             2, on_line=fail)
-        # The raising callback must abort the run at once; the bound is loose so
-        # that only a child which kept going (the real failure) reaches it.
         self.assertLess(time.monotonic() - started, 20)
 
     def test_streaming_closed_output_timeout(self):
@@ -149,8 +147,6 @@ class Helpers(unittest.TestCase):
         self.assertEqual(tlxlib.expected_match(entries, "spectest", "A1", "error"), entries[0])
         self.assertIsNone(tlxlib.expected_match(entries, "spectest", "A1", "success"))
         self.assertEqual(tlxlib.expected_match(entries, "spectest", "A1", match_result=False), entries[0])
-        with patch.dict(os.environ, TLX_MAIN="/chosen"):
-            self.assertEqual(tlxlib.main_checkout(), "/chosen")
 
     def test_tlc_command(self):
         import tlc

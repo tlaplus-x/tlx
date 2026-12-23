@@ -36,11 +36,6 @@ from benchmarking.records import normalize
 from harness.process import ProcResult
 from tlc import parse
 
-# A measured child: it records its whole argv, runs the mode of argv[1] for
-# argv[2] (CPU seconds for "burn", wall seconds for "sleep"), reports a
-# completed model check and exits with argv[3]. With BENCH_CONTEXT it also
-# records how it was launched (its own cwd and environment, and the files it
-# can see), which is what a staged run has to hand over.
 CHILD_SOURCE = '''#!/usr/bin/env python3
 import json, os, resource, sys, time
 
@@ -154,7 +149,6 @@ class MeasuredChild(unittest.TestCase):
         return bench_disk.run_sampled([self.exe, *args], **kwargs)
 
     def test_a_child_that_ends_by_itself_is_neither_killed_nor_called_a_timeout(self):
-        # (The known positive first: this child's own CPU is accounted to it.)
         run = self.run_sampled("burn", "0.4", "0", timeout=30)
         self.assertFalse(run.timed_out)
         self.assertEqual((run.returncode, run.problems), (0, []))
@@ -174,8 +168,6 @@ class MeasuredChild(unittest.TestCase):
         self.assertEqual((r["result"], r["wall_s"]), ("timeout", 1))
 
     def test_a_timeout_does_not_wait_for_a_signal_that_never_lands(self):
-        # (A refused or lost kill must not hold the run open until the child
-        # ends by itself: the wait is bounded and the child is still reaped.)
         asked = []
         with patch.object(bench_disk, "kill_pid", lambda pid, as_root: asked.append(pid)), \
              patch.object(bench_disk, "KILL_GRACE_S", 0.5):
@@ -190,8 +182,6 @@ class MeasuredChild(unittest.TestCase):
         self.addCleanup(lambda: (decoy.kill(), decoy.wait()))
         group = os.path.join(self.tmp.name, "cgroup")
         os.mkdir(group)
-        # (The group this runner made holds the measured process, which here is
-        # the decoy: the only other pid the runner may signal.)
         with open(os.path.join(group, "cgroup.procs"), "w") as stream:
             stream.write(f"{decoy.pid}\n")
         killed = []
@@ -214,8 +204,6 @@ class MeasuredChild(unittest.TestCase):
         self.assertEqual(len(run.problems), 1)
         self.assertIn("reader: RuntimeError: no progress report", run.problems[0])
         r = bench_disk.finish_record(parse(run.output, run.wall, run.returncode), run, 30)
-        # (A run whose observation failed is not a complete sample, even when
-        # the child itself exited successfully.)
         self.assertEqual(r["result"], "bench-error")
         self.assertIn("no progress report", r["error"])
 
@@ -252,10 +240,6 @@ class MeasuredChild(unittest.TestCase):
         self.assertEqual(bench_disk.describe(r).split()[4:6], ["cpu", "-"])
 
     def test_disk_telemetry_without_wait4_has_no_peak_rss(self):
-        # The disk lane's `samples` are telemetry vectors (elapsed seconds,
-        # instantaneous RSS, read/write bytes, disk bytes, state count, cgroup
-        # MiB). Without wait4 usage none of them is this run's peak RSS, and the
-        # importer must not read the read-byte column as MiB.
         sampler = SimpleNamespace(io={}, peak_disk=0, peak_cg=0,
                                   samples=[[1, 64, 4096, 1048576, 2097152, 40000, 128]])
         run = SimpleNamespace(rusage=None, timed_out=False, problems=[], sampler=sampler,
@@ -291,8 +275,6 @@ class ControlGroupFailures(unittest.TestCase):
         self.assertFalse(sampled.called)
 
     def test_a_half_made_control_group_is_released_again(self):
-        # (The directory is made and the limit is not: `with` never calls
-        # __exit__ when __enter__ raises, so the failed enter releases it.)
         released, made = [], []
 
         def fake_run(cmd, **kwargs):
@@ -340,8 +322,6 @@ class ReapRepeatedTlc(testkit.GuardedTestCase):
             return runner._collect_tlc(self.model, 1, timeout)
 
     def test_parallel_lanes_keep_their_own_cpu(self):
-        # (Two lanes at once, each with its own known CPU burn: the sum of both
-        # would be wrong for either record.)
         results = {}
 
         def lane(name, amount):
@@ -402,7 +382,6 @@ class StagedChild(testkit.GuardedTestCase):
         self.assertEqual(seen["files"], ["A.cfg", "A.tla", "data.csv"])  # the whole directory
         self.assertIn("TLX_CLASSPATH", seen["env"])  # what a measured tlx child needs
         self.assertFalse(os.path.exists(seen["cwd"]))  # removed with the run
-        # The model the run built its command from points into that copy.
         self.assertEqual(os.path.realpath(os.path.dirname(asked[0][0]["tla"])), seen["cwd"])
         self.assertEqual(os.path.basename(asked[0][0]["cfg"]), "A.cfg")
         self.assertEqual(sorted(os.listdir(self.spec)), ["A.cfg", "A.tla", "data.csv"])  # original untouched
@@ -468,7 +447,6 @@ class RootRelativeStaging(testkit.GuardedTestCase):
         self.assertEqual(r["result"], "success")
         seen = recorded(context)
         self.assertEqual(os.path.realpath(seen["cwd"]), os.path.realpath(self.root))
-        # The relative input the spec names resolves here, and nowhere else.
         self.assertIn("A.ndjson", os.listdir(os.path.join(seen["cwd"], "specifications", "A")))
 
     def test_run_dir_is_the_corpus_root_only_for_a_root_relative_model(self):
@@ -502,7 +480,6 @@ class MeasurementAdapters(testkit.GuardedTestCase):
     def test_the_check_command_names_the_model_its_mode_and_its_extra_flags(self):
         self.assertEqual(measurement.check_argv("/bin/tlx", self.model, ["-workers", "2"]),
                          ["/bin/tlx", "check", "/spec/A.tla", "-config", "/spec/A.cfg", "-workers", "2"])
-        # (One caller's own measurement is appended after the mode's arguments.)
         self.assertEqual(measurement.check_argv("/bin/tlx", self.model, ["-compile"], extra=["-metadir", "/tmp/md"]),
                          ["/bin/tlx", "check", "/spec/A.tla", "-config", "/spec/A.cfg", "-compile", "-metadir", "/tmp/md"])
 
@@ -525,8 +502,6 @@ class MeasurementAdapters(testkit.GuardedTestCase):
         self.assertEqual(measurement.cpu_seconds(usage), 0.75)
         self.assertEqual(measurement.cpu_seconds(usage, decimals=None), 0.75)
         for platform, divisor in (("darwin", 1 << 20), ("linux", 1 << 10)):
-            # (ru_maxrss is bytes on macOS and KiB on Linux: the same child
-            # reads as a different number of MiB if the divisor is guessed.)
             with patch.object(measurement, "sys", SimpleNamespace(platform=platform)):
                 self.assertEqual(measurement.rss_mib(usage), round(2 * 1024 * 1024 / divisor, 1))
                 self.assertEqual(measurement.rss_mib(usage, decimals=None), 2 * 1024 * 1024 / divisor)
@@ -548,8 +523,6 @@ class TimeoutClassification(unittest.TestCase):
         with patch.object(bench_profile, "run_proc", return_value=failed), \
              patch.object(runner, "tlx_cmd", return_value=["fake", "check"]):
             r = bench_profile.run_one(self.model, [], 120, "fake")
-        # (The classifier this replaces read any nonzero exit after the deadline
-        # as a timeout; the child's own exit code is the measurement.)
         self.assertEqual((r["result"], r["exit"]), ("safety failure", 3))
 
     def test_a_run_killed_below_its_deadline_is_not_a_timeout(self):
@@ -613,8 +586,6 @@ class TlcCollectorArguments(testkit.GuardedTestCase):
              patch.object(tlc, "tlc_cmd", self.capture_tlc_cmd):
             r = runner._collect_tlc(self.model, 1, 10)
         self.assert_oracle_arguments()
-        # A fresh `run --tlc` baseline needs this child's own peak RSS, not just
-        # its CPU time, or the history row and the canonical baseline lose it.
         self.assertEqual(r["maxrss_mib"], measurement.rss_mib(RUSAGE))
 
     def test_tlcbase_measured_collector_passes_the_oracle_arguments(self):

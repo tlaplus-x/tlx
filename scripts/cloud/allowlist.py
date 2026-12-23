@@ -11,9 +11,8 @@ import re
 import time
 import threading
 
-from cloud.config import log, warning
+from cloud.config import bound as deadline_bound, log, remaining as deadline_remaining, warning
 from cloud.transport import TERMINATE_RESERVE_SECS, network_deadline, over_ssh
-from cloud import deadline as request_deadline
 
 # Provider calls are rate-limited across all steps/threads of one instance.
 # A later outage gets a fresh window; an individual step is still bounded.
@@ -159,8 +158,8 @@ class SshAccess:
         try:
             # Preserve a second reserve while diagnosing: no request or lock
             # wait may spend the time reserved for releasing the instance.
-            with request_deadline.bound(deadline - TERMINATE_RESERVE_SECS, now=self._now):
-                request_deadline.remaining()
+            with deadline_bound(deadline - TERMINATE_RESERVE_SECS, now=self._now):
+                deadline_remaining()
                 return self._repair(reason)
         except TimeoutError as error:
             self.repair_note = str(error)
@@ -196,7 +195,7 @@ class SshAccess:
                                        f"re-applying the allowlist")
             return False
         try:
-            request_deadline.remaining()
+            deadline_remaining()
             ips = self.provider.public_ips(self.m.proxy)
         except Exception as e:  # noqa: BLE001 - the caller's failure is already in hand
             self.say("address", f"cannot reach {self.m.id} over ssh ({reason}) and cannot read this machine's "
@@ -208,7 +207,7 @@ class SshAccess:
                 f"with {', '.join(self.written)}. Re-applying it ({self.rounds} of {self.max_rounds}); by hand "
                 f"that is:\n    {self.hint(ips)}")
         try:
-            request_deadline.remaining()
+            deadline_remaining()
             note = self.provider.allow_ssh(self.m, ips)
         except Exception as e:  # noqa: BLE001 - reported with the command that fixes it
             self.say("write", f"could not add {', '.join(ips)} to the ssh allowlist of {self.m.id} ({e}); add it "
@@ -216,7 +215,7 @@ class SshAccess:
             return False
         self.written = list(ips)
         log(f"{note}; waiting for ssh rules to settle on {self.m.id}")
-        self._sleep(min(self.settle, request_deadline.remaining(self.settle)))
+        self._sleep(min(self.settle, deadline_remaining(self.settle)))
         return True
 
     def state(self):

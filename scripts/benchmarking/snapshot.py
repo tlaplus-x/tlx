@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import tomllib
 
+from harness.git import run as run_git
 from benchmarking import performance_doc, records as store_records, suite as suite_schema
 ROOT = Path(__file__).resolve().parents[2]
 INPUTS = ('bench/README.md', 'bench/suite.json', 'bench/report-policy.json',
@@ -147,8 +148,8 @@ def create(root, output):
             target.write_bytes(data)
             hashes[name] = digest(data)
         count = verify_report(captured)
-        git = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=root, capture_output=True, text=True)
-        status = subprocess.run(['git', 'status', '--porcelain'], cwd=root, capture_output=True, text=True)
+        git = run_git('rev-parse', 'HEAD', cwd=root, text=True)
+        status = run_git('status', '--porcelain', cwd=root, text=True)
         metadata = {'version': 1, 'records': count, 'files': hashes,
                     'source_revision': git.stdout.strip() if git.returncode == 0 else None,
                     'source_dirty': bool(status.stdout) if status.returncode == 0 else None}

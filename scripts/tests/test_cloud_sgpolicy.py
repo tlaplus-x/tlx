@@ -38,8 +38,6 @@ class Description(testkit.GuardedTestCase):
         self.assertTrue(sgpolicy.names_owner(sgpolicy.describe("owner-a")))
 
     def test_the_marker_alone_names_nobody(self):
-        # What every rule written before owner tags existed carries: it is not
-        # ours (any owner that ran that code could have written it).
         self.assertEqual(sgpolicy.describe(""), "cloud_verify")
         self.assertFalse(sgpolicy.names_owner("cloud_verify"))
 
@@ -52,8 +50,6 @@ class Description(testkit.GuardedTestCase):
         self.assertNotIn(" ", tag)
 
     def test_the_owner_lookup_that_fails_leaves_no_owner(self):
-        # A caller that is already reporting a failure must not fail on this:
-        # no owner means untagged rules, which nobody revokes.
         with mock.patch.object(sgpolicy, "current_owner", side_effect=OSError("no git here")):
             self.assertEqual(sgpolicy.owner_now(None), None)
         self.assertEqual(sgpolicy.owner_now("owner-a"), "owner-a")   # never looked up
@@ -78,8 +74,6 @@ class ThePlan(testkit.GuardedTestCase):
         return sgpolicy.ssh_rules([22, 443, 2222], ips)
 
     def test_another_owners_rule_is_never_stale(self):
-        # The incident, at the policy level: A's launch finds B's rule for an
-        # address A does not use, and leaves it alone.
         change = sgpolicy.plan([rule(cidr=f"{OLD}/32", description="cloud_verify:owner-b")],
                                self.want(), "owner-a")
         self.assertEqual(change.stale, [])
@@ -99,16 +93,12 @@ class ThePlan(testkit.GuardedTestCase):
         self.assertEqual(len(change.kept), 2)
 
     def test_a_rule_the_provider_cannot_name_back_is_kept(self):
-        # No handle, no revoke: a rule the provider did not identify could not
-        # be pointed at, and the change is not worth guessing at.
         change = sgpolicy.plan([rule(cidr=f"{THIRD}/32", description="cloud_verify:owner-a", ref=None)],
                                self.want(), "owner-a")
         self.assertEqual(change.stale, [])
         self.assertEqual(len(change.kept), 1)
 
     def test_an_address_another_owner_already_allowed_is_not_added_twice(self):
-        # Every owner on this machine egresses from the same address: the rule
-        # asked for twice is one rule, and asking again is a provider error.
         change = sgpolicy.plan([rule(cidr=f"{NEW}/32", description="cloud_verify:owner-b")], self.want(), "owner-a")
         self.assertEqual(set(change.missing), {("443", f"{NEW}/32"), ("2222", f"{NEW}/32")})
 
@@ -116,13 +106,9 @@ class ThePlan(testkit.GuardedTestCase):
         change = sgpolicy.plan([rule(cidr=f"{NEW}/32", protocol="UDP"),
                                 rule(cidr=f"{NEW}/32", action="DROP")], self.want(), "owner-a")
         self.assertIn(("22", f"{NEW}/32"), change.missing)
-        # ... and neither of them is ours to revoke.
         self.assertEqual(change.stale, [])
 
     def test_a_world_open_rule_is_never_written(self):
-        # Every rule this tool writes is a single address, so the guard is the
-        # last line of defence: a want that would open the group is refused
-        # rather than written.
         with self.assertRaises(InfraError) as ctx:
             sgpolicy.plan([], {("22", "0.0.0.0/0")}, "owner-a")
         self.assertIn("0.0.0.0/0", str(ctx.exception))
@@ -178,7 +164,6 @@ class SharedReconcileHelpers(testkit.GuardedTestCase):
                 log=lambda m: None, warning=lambda m: None)
         self.assertIn("limit 5", str(raised.exception))
         self.assertEqual(added, [])
-        # The passing control at the exact capacity allows the three additions.
         change = sgpolicy.reconcile_ssh_ingress(
             holes, self.want(), "owner-a", limit=6,
             add=lambda missing, owner: added.append(missing),
@@ -212,14 +197,12 @@ class SharedReconcileHelpers(testkit.GuardedTestCase):
         self.assertEqual(change.stale, [])
         self.assertEqual(added, [(sorted(self.want()), "owner-a")])
         self.assertEqual(warns, [])
-        # World-open existing rule is kept and warned about, never revoked.
         warns.clear()
         change = sgpolicy.allow_ssh_ingress(
             [rule(cidr="0.0.0.0/0", description="")], self.want(), "owner-a",
             add=None, log=logs.append, warning=warns.append)
         self.assertEqual(change.stale, [])
         self.assertTrue(any("0.0.0.0/0" in w for w in warns))
-        # Capacity refusal happens before the provider write.
         added.clear()
         with self.assertRaises(InfraError):
             sgpolicy.allow_ssh_ingress(

@@ -1,10 +1,9 @@
 """Deterministic TLA+, cfg and helper-module rendering for state specs."""
 import json
 import os
-from modelcheck.fuzz_expr.constants import EXTENDS, MVS
+from modelcheck.fuzz_expr.node import EXTENDS, MVS
 from modelcheck.fuzz_expr.render import FIELDS_LINE
-from .constants import CONSTANTS_LINE
-from .model import fair_set_constant
+from .model import CONSTANTS_LINE, fair_set_constant
 from .shapes import ok_pred
 
 

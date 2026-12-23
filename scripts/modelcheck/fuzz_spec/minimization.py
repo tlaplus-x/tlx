@@ -8,12 +8,12 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 from modelcheck.fuzz_expr.shrink import shrink_candidates, shrink_ty
-from modelcheck.results import must
+from tracecheck import must
 from tlxlib import ROOT
 from .artifacts import save_regression
-from .constants import FILTER_TIMEOUT
 from .expressions import StateGen, subst
 from .judgment import brief, judge
+from .model import FILTER_TIMEOUT
 from .render import features, render, write_spec
 from .runner import mode_variant, run_tlc, run_tlx
 

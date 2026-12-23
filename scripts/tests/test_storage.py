@@ -23,7 +23,7 @@ class Storage(unittest.TestCase):
 
     def test_mutation_replacement_and_missing_parent(self):
         path = self.root / 'nested/value.json'
-        self.assertEqual(storage.atomic_json_update(path, lambda d: d.update(a=1)), {'a': 1})
+        self.assertEqual(storage.locked_json_update(path, lambda d: d.update(a=1)), {'a': 1})
         self.assertEqual(storage.locked_json_update(path, lambda _: [2]), [2])
         self.assertEqual(json.loads(path.read_text()), [2])
 
@@ -32,9 +32,9 @@ class Storage(unittest.TestCase):
         before = self.path.read_bytes()
         with patch.object(storage.os, 'replace', side_effect=OSError('interrupted')):
             with self.assertRaisesRegex(OSError, 'interrupted'):
-                storage.atomic_json_update(self.path, lambda d: d.update(new=2))
+                storage.locked_json_update(self.path, lambda d: d.update(new=2))
         self.assertEqual(self.path.read_bytes(), before)
-        self.assertEqual(list(self.root.iterdir()), [self.path])
+        self.assertEqual({p.name for p in self.root.iterdir()}, {'value.json', 'value.json.lock'})
 
     def test_invalid_json_callback_and_serialization_errors_preserve_destination(self):
         self.path.write_text('{broken')

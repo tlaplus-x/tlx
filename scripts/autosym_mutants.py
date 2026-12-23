@@ -32,6 +32,7 @@ usage: scripts/autosym_mutants.py [--filter S] [--ids A,B] [-j N] [--seed N]
            [--reference-args ARGS] [--default-args ARGS] [--refresh]
 """
 import argparse
+import contextlib
 import tempdirs
 import hashlib
 import itertools
@@ -43,10 +44,12 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import contract
 from modelcheck import structure
+from harness.storage import atomic_json_replace, locked_json_update
 from tlxlib import mode_args, ROOT, DEFAULT_JOBS, build_tlx, load_oracle, run_proc, tlx_env, add_profile_args, profile_of
 from tlc import parse
 
@@ -206,7 +209,7 @@ def env_args(spec):
     return env, args
 
 
-def model_mutants(a, binary, mid, m, cache):
+def model_mutants(a, binary, mid, m, cache, lock=None):
     """Generate and run the mutants of model `mid`; the per-mutant reports."""
     src_dir = os.path.dirname(m["tla"])
     root = os.path.splitext(os.path.basename(m["tla"]))[0]
@@ -291,12 +294,14 @@ def model_mutants(a, binary, mid, m, cache):
             cfg_path = write_cfg(work, sections, name, init, deadlocks, declared)
             with open(cfg_path) as stream:
                 key = f"{mid}|{a.seed}|{name}|{hash_text(module + stream.read())}"
-            ref = cache.get(key)
+            with lock or contextlib.nullcontext():
+                ref = cache.get(key)
             if ref is None or a.refresh:
                 ref = run_env(binary, "AutosymMutants.tla", cfg_path, work, [*flags, *ref_args], ref_env, a.timeout)
                 ref.pop("out", None)
                 ref.pop("reduced", None)
-                cache[key] = ref
+                with lock or contextlib.nullcontext():
+                    cache[key] = ref
             got = run_env(binary, "AutosymMutants.tla", cfg_path, work, [*flags, *mode_args(binary, def_args, mode="default")], def_env, a.timeout)
             report = judge(mid, kind, name, ref, got)
             if kind == "deadlock" and report["status"] == "invalid":
@@ -402,16 +407,17 @@ def main():
     if os.path.exists(CACHE):
         with open(CACHE) as stream:
             cache = json.load(stream)
+    original = dict(cache)
+    cache_lock = threading.Lock()
     with build_tlx(profile=profile_of(a), prefix="tlx-mutants-") as binary:
         with ThreadPoolExecutor(a.j) as ex:
-            results = list(ex.map(lambda kv: model_mutants(a, binary, kv[0], kv[1], cache), sorted(models.items())))
-    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-    with open(CACHE, "w") as output:
-        json.dump(cache, output, indent=1, sort_keys=True)
+            results = list(ex.map(lambda kv: model_mutants(a, binary, kv[0], kv[1], cache, cache_lock), sorted(models.items())))
+    changed = {k: v for k, v in cache.items() if original.get(k) != v}
+    if changed or not os.path.exists(CACHE):
+        locked_json_update(CACHE, lambda disk: disk.update(changed), indent=1, sort_keys=True)
     reports = [r for rs in results for r in rs]
     if a.report:
-        with open(a.report, "w") as output:
-            json.dump(reports, output, indent=1)
+        atomic_json_replace(a.report, reports, indent=1)
     tested = [r for r in reports if "status" in r]
     bad = [r for r in tested if r["status"] not in ("ok", "invalid")]
     for r in reports:

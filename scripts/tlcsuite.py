@@ -746,11 +746,6 @@ def run_tlx(binary, case, timeout, extra):
     return r
 
 
-def compare(case, tlc, tlx):
-    """Tier 1/2 differences, including deterministic failures."""
-    return comparison(case, tlc, tlx).differs
-
-
 def comparison(case, tlc, tlx):
     # These TLC regression specs call RandomSubset in Next (compat D-4).
     # An explicit policy avoids treating every EXTENDS Randomization as random.

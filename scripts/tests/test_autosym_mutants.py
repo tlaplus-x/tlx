@@ -52,9 +52,6 @@ class MutantHelpers(unittest.TestCase):
         self.assertIn("INIT Init\nNEXT Next0\nCHECK_DEADLOCK TRUE", dl)
 
     def test_cfg_sections_read_the_sections_a_mutant_cfg_keeps(self):
-        # (The script re-emits the sections of a cfg it patches, so unlike
-        # the checking module it must recognize POSTCONDITIONS and
-        # _PERIODIC: they are the adapter's own keywords.)
         cfg = "POSTCONDITIONS P\nPOSTCONDITION Q\n_PERIODIC R\nCONSTANT A = {a}\n"
         self.assertEqual([k for k, _ in am.cfg_sections(cfg)],
                          ["POSTCONDITIONS", "POSTCONDITION", "_PERIODIC", "CONSTANT"])
@@ -65,8 +62,6 @@ class MutantHelpers(unittest.TestCase):
         self.assertEqual(am.parse_states("State 1:\nchosen = {}\n\nState 2:\nchosen = {a}\n"), [{"chosen": "{}"}, {"chosen": "{a}"}])
 
     def test_parse_states_ignores_the_dump_header(self):
-        # (A reduced dump starts with a `\\*` note; an empty line is not part
-        # of a value.)
         dump = "\\* reduced by symmetry; use -tlc for the full graph\nState 1:\n/\\ x = {1,\n\n  2}\n"
         self.assertEqual(am.parse_states(dump), [{"x": "{1, 2}"}])
 
@@ -76,16 +71,12 @@ class MutantHelpers(unittest.TestCase):
 
     def test_find_init_next_resolves_the_root_spec(self):
         with tempfile.TemporaryDirectory() as d:
-            # (The root may be defined in another module of the model, and is
-            # read the way TLA+ joins a definition: an indented continuation.)
             Path(d, "M.tla").write_text("---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n")
             Path(d, "MC.tla").write_text("---- MODULE MC ----\nEXTENDS M\n"
                                          "Spec ==\n  Init\n  /\\ [][Next]_x\n  /\\ WF_x(Next)\n====\n")
             self.assertEqual(am.find_init_next(d, am.cfg_sections("SPECIFICATION Spec\n")), ("Init", "Next"))
-            # (A root that only appears in a comment is not the spec's.)
             Path(d, "MC.tla").write_text("---- MODULE MC ----\nEXTENDS M\n(* Spec == Wrong /\\ [][Wrong]_x *)\n====\n")
             self.assertEqual(am.find_init_next(d, am.cfg_sections("SPECIFICATION Spec\n")), (None, None))
-            # (No SPECIFICATION: no root to resolve.)
             self.assertEqual(am.find_init_next(d, am.cfg_sections("INVARIANT TypeOK\n")), (None, None))
 
     def test_find_init_next_needs_the_root_shape(self):
@@ -159,7 +150,6 @@ class JudgeTests(unittest.TestCase):
             got = am.run_env("tlx", "M.tla", "M.cfg", ".", [], {}, 1)
             self.assertEqual(got["result"], "unknown")
             self.assertIn("PermissionError", got["error"])
-        # An engine that ran but printed nothing usable is a result too.
         with patch.object(am, "run_proc", return_value=tlxlib.ProcResult("", "", 0, .01, False, None)):
             self.assertEqual(am.run_env("tlx", "M.tla", "M.cfg", ".", [], {}, 1)["result"], "unknown")
 

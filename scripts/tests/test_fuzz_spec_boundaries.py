@@ -14,13 +14,13 @@ import ast
 from unittest.mock import patch
 
 import fuzz_spec as fs
-from modelcheck.fuzz_spec import (artifacts, constants as fs_constants,
+import tracecheck
+from modelcheck.fuzz_spec import (artifacts, model as fs_model,
                                   generation as fs_generation, judgment as fs_judgment,
                                   minimization as fs_minimization, render as fs_render,
                                   replay as fs_replay, runner as fs_runner,
                                   runner as state_runner)
-from modelcheck.results import must
-from modelcheck import results
+from tracecheck import must
 from tlxlib import finish_cases
 import spectest
 
@@ -29,8 +29,6 @@ SUCCESS = ("Model checking completed. No error has been found.\n"
            "3 states generated, 2 distinct states found, 0 states left on queue.\n"
            "The depth of the complete state graph search is 2.\n")
 
-# Every invocation records the executable as well as argv, cwd, mode environment
-# and exit status. The child runs no checker and reads only its private fixture.
 CHILD = '''import json, os, pathlib, sys, time
 root = pathlib.Path(__file__).parent
 settings = json.loads((root / "child.json").read_text())
@@ -59,10 +57,6 @@ def digest(parts):
 
 
 class SeededReceipts(unittest.TestCase):
-    # Captured for this generator, including heterogeneous and dedicated probe
-    # families, helper modules, cfg bytes and feature ordering. Changing these
-    # requires a generator change; the anchor indices stay on random specs (the
-    # probe families own indices 5, 7 and 9 of every 12).
     def test_seed_render_bytes(self):
         expected = {
             1: "c8c57799884c124d54a5cddaf462a23e3f37e80f62d315c956e097d086b7dfcc",
@@ -117,7 +111,7 @@ class ExecutionFixtures(unittest.TestCase):
         return [json.loads(line) for line in (self.work / "calls.jsonl").read_text().splitlines()]
 
     def test_all_modes_full_command_and_environment(self):
-        for mode in fs_constants.MODES:
+        for mode in fs_model.MODES:
             with self.subTest(mode=mode):
                 got = state_runner.run_tlx(self.binary, str(self.work), "S", mode, 60, distinct=9)  # success path: catches a hang, not a slow machine
                 self.assertEqual(got["result"], "success")
@@ -160,8 +154,6 @@ class ExecutionFixtures(unittest.TestCase):
         got = state_runner.run_tlx(self.binary, str(self.work), "S", "interp", 0.1)
         self.assertEqual(got["result"], "timeout")
         self.assertEqual(fs_judgment.judge("", "S", must(SUCCESS, 0), got, 1, {})[0], ["timeout"])
-        # The 0.1 s deadline above is the assertion; this bound only catches a
-        # child that hung instead of timing out, so it tolerates a loaded box.
         self.assertLess(got["wall"], 30)
 
     def test_recover_aborts_then_resumes_with_remaining_budget(self):
@@ -177,7 +169,7 @@ class ExecutionFixtures(unittest.TestCase):
             got = state_runner.run_tlx(self.binary, str(self.work), "S", "recover", 60, distinct=9)  # success path: catches a hang
         self.assertEqual((got["result"], got["recovered"]), ("success", True))
         first, resumed = self.calls()[-2:]
-        self.assertEqual(first["exit"], fs_constants.ABORT_EXIT)
+        self.assertEqual(first["exit"], fs_model.ABORT_EXIT)
         self.assertEqual(first["argv"][-2], "-metadir")
         self.assertEqual(resumed["argv"], [*first["argv"][:-2], "-recover", first["argv"][-1]])
         self.assertEqual(resumed["env"]["TLX_CHECKPOINT_ABORT"], None)
@@ -197,8 +189,6 @@ class ExecutionFixtures(unittest.TestCase):
             features_seen.append(features)
             return [self.binary, name, *args, "-metadir", state_dir]
 
-        # Action composition needs its JVM feature; the module text decides, so
-        # campaign execution, shrinking and replay reach TLC through one owner.
         (self.work / "S.tla").write_text("---- MODULE S ----\nA == (x' = 0) \\cdot (x' = 1)\n====\n")
         with patch.object(state_runner, "tlc_cmd", side_effect=cmd):
             state_runner.run_tlc(str(self.work), "S", timeout=60)
@@ -241,8 +231,6 @@ class ExecutionFixtures(unittest.TestCase):
         spec = fs_generation.SpecGen(17, 3).spec()
         fs_render.write_spec(str(saved), spec)
         (saved / "tlc" / f"{spec.name}.out").write_text(SUCCESS)
-        # Replace only build provisioning and the saved manifest root: the CLI,
-        # replay, result writer and real engine subprocess all execute normally.
         adapter = '''import contextlib, sys
 sys.path.insert(0, sys.argv[1])
 import fuzz_spec as fs
@@ -258,7 +246,7 @@ sys.argv = ["fuzz_spec.py", *sys.argv[4:]]
 fs.main()
 '''
         for index, output, modes, code in ((0, SUCCESS, "interp", 0), (1, "", "interp", 1),
-                                            (2, "partial", "interp", 1), (3, SUCCESS, "", 1)):
+                                            (2, "partial", "interp", 1), (3, SUCCESS, "", 2)):
             with self.subTest(output=output, modes=modes):
                 self.settings(out=output)
                 results = self.work / f"results-{index}.json"
@@ -277,7 +265,7 @@ fs.main()
 class AdmissionAndJudgments(unittest.TestCase):
     def test_library_imports_do_not_return_to_fuzz_or_spec_entrypoints(self):
         forbidden = {"fuzz_expr", "fuzz_spec", "spectest", "test_fuzz_spec", "test_fuzz_heterogeneous"}
-        paths = [Path(results.__file__), *Path(state_runner.__file__).parent.glob("*.py")]
+        paths = [Path(tracecheck.__file__), *Path(state_runner.__file__).parent.glob("*.py")]
         for path in paths:
             with self.subTest(path=path.name):
                 tree = ast.parse(path.read_text())
@@ -286,8 +274,8 @@ class AdmissionAndJudgments(unittest.TestCase):
                         self.assertFalse(forbidden & {a.name.split(".")[0] for a in node.names})
                     elif isinstance(node, ast.ImportFrom):
                         self.assertNotIn((node.module or "").split(".")[0], forbidden)
-        self.assertIs(spectest.must, results.must)
-        self.assertIs(spectest.layout_free, results.layout_free)
+        self.assertIs(spectest.must, tracecheck.must)
+        self.assertIs(spectest.layout_free, tracecheck.layout_free)
 
     def test_filter_timeouts_preserve_skip_evidence(self):
         with tempfile.TemporaryDirectory() as d:
@@ -298,7 +286,7 @@ class AdmissionAndJudgments(unittest.TestCase):
                  patch.object(state_runner, "run_tlc") as oracle:
                 got = runner.check(spec, d, ["compile"])
             self.assertEqual((got["status"], got["why"]), ("skip", "too big (interpreter)"))
-            interp.assert_called_once_with("unused", d, spec.name, "interp", fs_constants.FILTER_TIMEOUT)
+            interp.assert_called_once_with("unused", d, spec.name, "interp", fs_model.FILTER_TIMEOUT)
             oracle.assert_not_called()
             with patch.object(state_runner, "run_tlx", return_value={"result": "success", "wall": 1}), \
                  patch.object(state_runner, "run_tlc", return_value=(None, -1, 60)):

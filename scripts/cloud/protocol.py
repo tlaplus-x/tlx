@@ -16,6 +16,8 @@ entrypoint callback record passed into a session. Both live here so
 import dataclasses
 from typing import Any, Callable, Protocol, TYPE_CHECKING, runtime_checkable
 
+from cloud.config import InfraError, sleep_provider
+
 if TYPE_CHECKING:
     from cloud.config import Offer
 
@@ -80,3 +82,47 @@ class SessionState(Protocol):
     launched_ids: set
     rc: int
     fetched_at: float | None
+
+
+def next_cidr(used, base="172.16"):
+    """The first unused /24 under `base`.0.0/16 (deterministic order)."""
+    return next(c for c in (f"{base}.{i}.0/24" for i in range(256)) if c not in used)
+
+
+def identity_mismatch(label, profile, actual, expected):
+    """The shared refusal text when a provider identity is not the configured one."""
+    where = f"{label} " if label else ""
+    return f"cloud_verify: {where}profile {profile!r} is {actual}, expected {expected}; aborting"
+
+
+READY_ATTEMPTS = 100
+READY_POLL_SECONDS = 3
+
+
+def classify_instance_state(present, state, gone_states, stopped_states):
+    """The shared instance_state vocabulary: gone, stopped or running."""
+    if not present or state in gone_states:
+        return "gone"
+    return "stopped" if state in stopped_states else "running"
+
+
+def wait_until_running(provider, m, observe, ready_states, bad_states, ready_label):
+    """Poll a just-launched instance to ready on the provider's shared clock.
+
+    `observe()` returns `(raw_state, public_ip)` or None while the instance is
+    not visible yet. A ready state requires a public IP; a gone/stopped state
+    fails immediately instead of burning the poll budget.
+    """
+    for _ in range(READY_ATTEMPTS):
+        observed = observe()
+        if observed is not None:
+            state, ip = observed
+            if state in ready_states:
+                if not ip:
+                    raise InfraError("the instance has no public IP")
+                m.ip = ip
+                return
+            if state in bad_states:
+                raise InfraError(f"{m.id} is {state}")
+        sleep_provider(provider, READY_POLL_SECONDS)
+    raise InfraError(f"{m.id} did not reach {ready_label}")

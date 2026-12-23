@@ -31,8 +31,6 @@ def problems(files, cycles=()):
         return check_imports.problems_in(tree(files))
 
 
-#: The ceiling the synthetic clusters in these tests declare; high enough that
-#: only the size cases reach it.
 ROOMY = 10 ** 6
 
 
@@ -114,8 +112,6 @@ class CycleCluster(unittest.TestCase):
             "scripts/bench.py": PROGRAM + "from benchmarking import bench_suite\nfrom benchmarking import bench_smoke\n",
         })
         found = problems(joined, cluster("bench", "benchmarking.bench_suite"))
-        # Both facts need an action: the cluster as it stands is not the declared one,
-        # and the declaration it no longer matches excuses nothing.
         self.assertEqual(len(found), 2, found)
         self.assertIn("undeclared import cycle", found[0])
         self.assertIn("bench_smoke", found[0])
@@ -149,8 +145,6 @@ class ClusterSize(unittest.TestCase):
     one, and the declaration itself is validated so a cluster cannot exist with
     no ceiling at all."""
 
-    #: `bench.py` is PROGRAM (3 physical lines) plus one import, `bench_suite.py`
-    #: is one line, so this cluster measures 5.
     FILES = {
         "scripts/bench.py": PROGRAM + "from benchmarking import bench_suite\n",
         "scripts/benchmarking/bench_suite.py": "import bench\n",
@@ -181,8 +175,6 @@ class ClusterSize(unittest.TestCase):
                 self.assertIn(f"cluster for bench has invalid max_lines {value!r}", found[0])
 
     def test_a_partial_tree_does_not_measure_half_a_cluster(self):
-        # Only one member is in this tree, so the summed size is undefined: the
-        # cluster is reported as stale (the existing rule) and not as oversized.
         found = problems({
             "scripts/bench.py": PROGRAM + "from benchmarking import bench_suite\n",
         }, cluster(*self.MEMBERS, max_lines=1))
@@ -206,9 +198,6 @@ class PartialTree(unittest.TestCase):
         })), [])
 
     def test_a_tree_holding_one_member_reports_the_stale_cluster(self):
-        # The declaration is synthetic: the real tree no longer holds this
-        # cluster, and a partial fixture must still report a declared cluster it
-        # only half contains as stale.
         found = problems({
             "scripts/bench.py": PROGRAM + "from benchmarking import bench_suite\n",
             "scripts/benchmarking/bench_suite.py": "VALUE = 1\n",
@@ -309,8 +298,6 @@ class PreCommitHook(unittest.TestCase):
     PROBE = {"scripts/probe.py": PROGRAM + "import probe_lib\n",
              "scripts/probe_lib.py": "def run():\n    import probe\n"}
 
-    #: The directory `repository()` copies and the entry point `hook()` drives,
-    #: both under the checkout this module belongs to.
     HOOK_DIR = check_imports.ROOT / ".githooks"
 
     def setUp(self):

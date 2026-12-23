@@ -25,6 +25,7 @@ Model ids: an Examples manifest model, bench/<name> (bench/scaling), or
 ext/<repo>/<name>; suffix `@interp` runs it without -compile.
 """
 
+from harness.storage import atomic_json_replace
 from benchmarking import models as bench_models, machine as bench_machine
 
 from benchmarking import bench_budget
@@ -263,8 +264,7 @@ def run(a):
     def save():
         bench_budget.record(h)
         h["date_end"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        with open(out, "w") as stream:
-            json.dump(h, stream, indent=1, sort_keys=True)
+        atomic_json_replace(out, h, indent=1, sort_keys=True)
 
     ctx = runner.build_release("tlx-prof-") if not a.bin else None
     exe = os.path.abspath(a.bin) if a.bin else ctx.__enter__()

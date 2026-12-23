@@ -23,6 +23,7 @@ import argparse, json, os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
 import contract
+from harness.storage import locked_json_update
 from tlxlib import DEFAULT_JOBS, ROOT, TP, add_profile_args, include_args, profile_dir, profile_of, run_proc
 from tlc import CLASSPATH, JAVA
 
@@ -89,13 +90,13 @@ def main():
     todo = [f for f in files if not cached(f)]
     with ThreadPoolExecutor(jobs) as ex:
         fresh = dict(zip(todo, ex.map(sany, todo)))
+    updates = {}
     for f, r in fresh.items():
         if r["ok"] is not None:
             r["mtime"] = os.path.getmtime(f)
-            cache[f] = r
-    os.makedirs(os.path.dirname(CACHE), exist_ok=True)
-    with open(CACHE, "w") as out:
-        json.dump(cache, out, indent=1, sort_keys=True)
+            cache[f] = updates[f] = r
+    if updates or not os.path.exists(CACHE):
+        locked_json_update(CACHE, lambda disk: disk.update(updates), indent=1, sort_keys=True)
 
     profile = profile_of(a)
     subprocess.run(["cargo", "build", "-q", "--profile", profile, "-p", "tlx-sema", "--example", "check"], cwd=ROOT, check=True)

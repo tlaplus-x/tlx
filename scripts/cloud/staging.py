@@ -19,6 +19,7 @@ import urllib.request
 import uuid
 
 from tlxlib import ROOT, fmt_secs
+from harness.git import run as run_git
 from cloud.config import (
     BENCH_THIRD_PARTY_FILTER, InfraError, ORACLE_FILES, RSPROXY, THIRD_PARTY_FILTER,
     TRIPLES, log, warning,
@@ -260,12 +261,12 @@ def fetch_rust_tarball(toolchain, arch):
 def vendor_crates(sha):
     """A local `cargo vendor` directory for the Cargo.lock of `sha` (cached by its hash)."""
     import hashlib, tempfile
-    lock = subprocess.run(["git", "show", f"{sha}:Cargo.lock"], cwd=ROOT, check=True, capture_output=True).stdout
+    lock = run_git("show", f"{sha}:Cargo.lock", cwd=ROOT, check=True, text=False).stdout
     out = os.path.join(ROOT, "target", "cloud-cache", "vendor-" + hashlib.sha256(lock).hexdigest()[:16])
     if os.path.isdir(out):
         return out
     with tempfile.TemporaryDirectory() as tmp:
-        archive = subprocess.run(["git", "archive", sha], cwd=ROOT, check=True, capture_output=True).stdout
+        archive = run_git("archive", sha, cwd=ROOT, check=True, text=False).stdout
         subprocess.run(["tar", "x", "-C", tmp], input=archive, check=True)
         subprocess.run(["cargo", "vendor", "--locked", "-q", out + ".part"], cwd=tmp, check=True, stdout=subprocess.DEVNULL)
     os.rename(out + ".part", out)

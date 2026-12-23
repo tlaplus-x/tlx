@@ -33,7 +33,6 @@ TARGETS = ('aarch64-apple-darwin', 'aarch64-unknown-linux-gnu', 'x86_64-unknown-
 GLIBC = 'ldd (Ubuntu GLIBC 2.39-0ubuntu8.3) 2.39'
 MUSL = 'musl libc (x86_64)'
 
-#: The stub `tlx` every synthetic archive carries; `check -h` succeeds silently.
 STUB = b'#!/bin/sh\nexit 0\n'
 
 
@@ -120,7 +119,6 @@ class InstallerTests(unittest.TestCase):
     def tearDown(self):
         self._directory.cleanup()
 
-    # -- fixtures -----------------------------------------------------------
 
     def _shim(self, name, body):
         """Write an executable `name` that appends its full argv to the JSONL log."""
@@ -169,7 +167,6 @@ class InstallerTests(unittest.TestCase):
             302, (('Location', f'/{REPO}/releases/tag/{TAG}'),), b'')
         self.server.routes[f'/{REPO}/releases/tag/{TAG}'] = (200, (), b'')
 
-    # -- helpers ------------------------------------------------------------
 
     def env(self):
         env = {
@@ -202,7 +199,6 @@ class InstallerTests(unittest.TestCase):
     def requests(self):
         return [path for _, path in self.server.requests]
 
-    # -- contract -----------------------------------------------------------
 
     def test_script_is_valid_posix_sh(self):
         done = subprocess.run(['sh', '-n', str(SCRIPT)], capture_output=True, text=True)
@@ -321,9 +317,6 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual([entry.name for entry in self.install_dir.iterdir()], ['tlx'])
 
     def test_staging_path_is_allocated_not_predicted(self):
-        # `exec` keeps the PID, so this wrapper's $$ is the PID install.sh runs
-        # under. A previous installer derived its staging name from that PID and
-        # removed it on failure; a path this run never created must survive.
         self.install_shims('Linux', 'x86_64', ldd_output=GLIBC)
         name = release_name('x86_64-unknown-linux-gnu')
         archive = archive_bytes('x86_64-unknown-linux-gnu')

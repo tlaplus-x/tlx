@@ -4,12 +4,11 @@ Operator selection, literal and variable pools, the liftable literals of the
 constant tier and the deterministic heterogeneous quota all use the campaign
 RNG in the same order as before (CODE-14).
 """
-from .constants import FIELDS, INT_MAX, MVS, STRS
 from .exprtypes import BOOL, INT, MV, SCALAR, STR, base, fits
 from .hetero import (HETERO_EVERY, HETERO_TYPES, INFINITE_EVERY, INFINITE_OFFSET,
                      POISON_EVERY, POISON_OFFSET, heterogeneous, infinite_enum,
                      max_ty, poisoned_fold)
-from .node import Node, P
+from .node import FIELDS, INT_MAX, MVS, STRS, Node, P
 
 
 class Gen:

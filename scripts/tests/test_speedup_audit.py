@@ -57,8 +57,6 @@ class SpeedupAuditTest(unittest.TestCase):
         self.assertIn('300.00×', speedup_audit.markdown(cases))
 
     def test_excluded_rows_are_not_claims(self):
-        # An expectation mismatch, a diagnostic run and an incomplete repetition
-        # all fail `cohorts.eligible`, so the report never publishes them.
         for reason, a_tlx in (
                 ('expectation mismatch', row(count_problems=['1 != 2'])),
                 ('diagnostic', row(raw_stats={'phases': {'search': 1}})),
@@ -72,16 +70,12 @@ class SpeedupAuditTest(unittest.TestCase):
         tlx = dict(row(), baseline=self.tlc['id'])
         self.assertEqual(speedup_audit.inventory([tlx, other], threshold=100.0), [])
 
-        # Outside default mode a changed distinct count is not the same
-        # measurement, so the report refuses the pairing.
         mismatched = dict(self.tlc)
         mismatched['counts'] = {**self.tlc['counts'], 'distinct': 11}
         tlx = dict(row(), baseline=self.tlc['id'])
         self.assertEqual(speedup_audit.inventory([tlx, mismatched], threshold=100.0), [])
 
     def test_a_default_mode_row_carries_its_unreduced_twin(self):
-        # The audit can now show, next to the TLC ratio, the like-for-like
-        # unreduced factor: same model, revision, instance, workers and input.
         reduced = row(mode='default', walls=[2.0])
         reduced['id'] = 'reduced'
         reduced['baseline'] = self.tlc['id']
@@ -122,7 +116,6 @@ class SpeedupAuditTest(unittest.TestCase):
                 self.assertIsNone(cases[0]['unreduced_twin'])
                 self.assertFalse(cases[0]['checks']['unreduced_twin'])
                 self.assertNotIn('-tlc / default', speedup_audit.markdown(cases))
-        # Outside default mode the row has no twin protocol at all.
         compiled = row(walls=[2.0])
         compiled['baseline'] = self.tlc['id']
         cases = speedup_audit.inventory([compiled, twin, self.tlc], threshold=2.0)
@@ -145,8 +138,6 @@ class SpeedupAuditTest(unittest.TestCase):
                 twin = row(mode='-tlc', tool='tlx', walls=[12.0])
                 twin['id'] = 'twin'
                 cases = speedup_audit.inventory([change(reduced), change(twin), self.tlc], threshold=2.0)
-                # An unknown machine also loses the TLC-baseline pairing, so the
-                # case may be absent; it is never present with a twin.
                 self.assertTrue(not cases or cases[0]['unreduced_twin'] is None)
 
     def test_a_newer_twin_on_another_revision_keeps_the_matching_one(self):

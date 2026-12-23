@@ -5,6 +5,13 @@ type; ``node_from_json`` reads a minimized finding back.
 """
 
 
+EXTENDS = "Integers, Sequences, FiniteSets, TLC, Bags, FiniteSetsExt, Functions, SequencesExt, Folds"
+MVS = ["m1", "m2", "m3"]
+STRS = ["a", "b", "c", "x", "", "ab"]
+FIELDS = ["a", "b", "c"]
+INT_MAX = 2147483647
+
+
 class Node:
     """An expression: `parts` are strings and kid indices."""
     __slots__ = ("parts", "kids", "ty", "free", "lit", "svals", "binds", "tag")

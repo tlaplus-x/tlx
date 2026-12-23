@@ -4,6 +4,7 @@
 execution mode, counts the compiled tier's native coverage and attributes a
 state-level failure to one expression.
 """
+import contextlib
 import os
 import re
 import shutil
@@ -12,9 +13,9 @@ import threading
 
 from contract import compare as compare_contract
 from tlc import tlc_cmd
-from tlxlib import IR_REPORT, NATIVE_REPORT, parity_args, run_proc, tlx_env
+from tlxlib import FAST_PROFILE, IR_REPORT, NATIVE_REPORT, ROOT, parity_args, run_proc, tlc_slot, tlx_env
 
-from .constants import TLC_SEM, TLX
+TLX = os.path.join(ROOT, "target", FAST_PROFILE, "tlx")
 from .render import PRINT_RE, const_cfg, const_spec, norm_error, state_spec, unescape
 
 # ---------------------------------------------------------------------------
@@ -39,27 +40,22 @@ class Runner:
         return d
 
     def run(self, kind, d, name, cfg, flags=(), env=None, timeout=120):
-        if kind == "tlc":
+        is_tlc = kind == "tlc"
+        if is_tlc:
             cmd = tlc_cmd(name + ".tla", ["-workers", "1", "-config", cfg], jvm_extra=["-Xmx1g"], state_dir=os.path.join(d, "states"))
             self.stats["tlc_runs"] += 1
-            sem = TLC_SEM
         else:
             cmd = [self.binary, "check", name + ".tla", "-config", cfg, "-workers", "1", *parity_args(self.binary, flags)]
             self.stats["tlx_runs"] += 1
-            sem = None
         e = tlx_env(drop=("TLX_PARANOID", "TLX_INJECT_MISMATCH", "TLX_NO_NATIVE", "TLX_PRERUN", "TLX_NATIVE_SYNC"),
                     classpath=True, extra=env)
         try:
-            if sem:
-                sem.acquire()
-            p = run_proc(cmd, timeout, cwd=d, env=e)
+            with tlc_slot() if is_tlc else contextlib.nullcontext():
+                p = run_proc(cmd, timeout, cwd=d, env=e)
             return p.stdout + p.stderr, p.returncode
         except subprocess.TimeoutExpired as ex:
             out = (ex.stdout or b"").decode() if isinstance(ex.stdout, bytes) else (ex.stdout or "")
             return out + "\n@@TIMEOUT@@", -1
-        finally:
-            if sem:
-                sem.release()
 
     def note_coverage(self, mode, out):
         """Count what the compiled tier ran natively (the action and invariant

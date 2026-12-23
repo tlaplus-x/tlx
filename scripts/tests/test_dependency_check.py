@@ -114,11 +114,6 @@ class EdgePolicy(unittest.TestCase):
         self.assertEqual(dependency_check.cycle_problems(harness), [])
 
     def test_a_dev_detour_does_not_hide_a_production_cycle(self):
-        # The path a depth-first walk closes runs from the successor it
-        # re-enters to wherever it reached that successor, so the first
-        # version of this check - filter the whole graph's cycles for one
-        # without a dev edge - reported `a -> b -> c -> a` here, saw the dev
-        # edges, and waved the real `a -> c -> a` through.
         problems = dependency_check.cycle_problems(
             {("a", "c"): "normal", ("c", "a"): "normal", ("a", "b"): "dev", ("b", "c"): "dev"})
         self.assertEqual(len(problems), 1, problems)
@@ -133,8 +128,6 @@ class EdgePolicy(unittest.TestCase):
         self.assertEqual(edges, {("a", "b"): "normal", ("a", "c"): "optional", ("a", "d"): "dev"})
 
     def test_a_dependency_listed_as_dev_and_normal_counts_as_normal(self):
-        # The most binding kind wins: an edge cannot hide a production cycle
-        # by also appearing as a dev-dependency.
         document = metadata(package("a", [dependency("b", kind=["dev"]), dependency("b")]), package("b"))
         edges = dependency_check.declared_edges(dependency_check.workspace_packages(document))
         self.assertEqual(edges, {("a", "b"): "normal"})
@@ -221,10 +214,6 @@ class FeatureClosures(unittest.TestCase):
         self.assertIn("error: no such package", problems[0])
 
     def test_two_closures_each_retry_once_for_offline_resolution_and_download(self):
-        # The scripts-only CI job has no Rust cache. The first closure fails
-        # resolving the index; after its online retry populates the index, the
-        # next closure still fails `--offline` on an uncached crate download.
-        # Both failures must take the one online retry, in closure order.
         first = closure(name="first", package="first-pkg", no_default=True)
         second = closure(name="second", package="second-pkg", no_default=False,
                          features=("values",), required=("tlx-base",))
@@ -288,7 +277,6 @@ class CfgProbe(unittest.TestCase):
         problems, double = self.run_probe(self.PROBE_OK,
                                           Result(returncode=1, stderr=f"error: {dependency_check.PROBE_MARKER}\n"))
         self.assertEqual(problems, [])
-        # The complete ordered argv of both runs, cfg before the source file.
         self.assertEqual([call[0][0] for call in double.calls], ["rustc", "rustc"])
         with_cfg = double.calls[1][0]
         self.assertEqual(with_cfg[1:5], ["--crate-type=lib", "--edition=2021", "--emit=metadata", "--out-dir"])
@@ -339,8 +327,6 @@ class RealWorkspace(unittest.TestCase):
         self.assertEqual(dependency_check.check(REPO_ROOT), [])
 
     def test_an_undeclared_edge_reaches_main_as_a_failure(self):
-        # End to end through `check`: one extra edge in the metadata must reach
-        # the command's problem list, not stop at the unit function.
         document = metadata(package("a", [dependency("b")]), package("b"))
         double = CommandDouble(
             (lambda argv: argv[0] == "cargo" and argv[1] == "metadata", Result(stdout=json.dumps(document))),

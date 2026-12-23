@@ -49,8 +49,6 @@ class DocTla(unittest.TestCase):
         self.assertIn('cargo build', notes[0])
 
     def test_stale_binary_without_parse_is_skipped_loudly(self):
-        # A binary built before `tlx parse` (doccheck runs before the gate's build) answers
-        # every parse with its usage text: that is not a documentation error.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             binary = root / 'tlx'

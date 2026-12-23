@@ -12,10 +12,13 @@ from modelcheck import external_fetch, manifest
 from modelcheck.fuzz_expr import runner as fuzz_runner
 
 
+def table_cells(line):
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
 class Drivers(unittest.TestCase):
 
     def test_driver_and_verify_judgment(self):
-        # A driver report is authoritative even when the log says PASS.
         with tempfile.TemporaryDirectory() as root:
             ctx = SimpleNamespace(wt=root, profile="release", env={}, cache=None, logdir=root,
                                   jobs=3, tier="quick", verbose=False, filter="", quick_corpus=["A"])
@@ -34,7 +37,6 @@ class Drivers(unittest.TestCase):
                             result = verify.run_suite("test-suite", kind, [], {}, ctx)
                         report = tlxlib.finish_cases([case], ["A"])
                         self.assertEqual(bool(result.error), bool(report["exit_code"]))
-            # A nonzero process cannot be hidden by a successful report.
             def failed_process(cmd, *_):
                 tlxlib.finish_cases([tlxlib.CaseResult("A", "pass", {})], ["A"], cmd[cmd.index("--results-json") + 1])
                 return 7, "1/1 passed\n"
@@ -43,7 +45,7 @@ class Drivers(unittest.TestCase):
             _, checked = tlxlib.read_case_report(os.path.join(root, "test-suite.log.cases.json"), 7)
             self.assertEqual(checked["exit_code"], 1)
             for selected, cases in (([], []), (["A"], []), (["A"], [tlxlib.CaseResult("A", "skip", {})])):
-                self.assertEqual(tlxlib.finish_cases(cases, selected)["exit_code"], 1)
+                self.assertEqual(tlxlib.finish_cases(cases, selected)["exit_code"], 2)
 
     def test_spectest_standalone_matches_verify(self):
         with tempfile.TemporaryDirectory() as root:
@@ -74,7 +76,7 @@ class Drivers(unittest.TestCase):
                         spectest.run_specs(a, [] if mode == "zero" else ["A"], "fake")
                     result = verify.Result("spectest")
                     verify.consume_case_report(result, a.results_json, exited.exception.code)
-                    self.assertEqual(exited.exception.code, 0 if mode in ("pass", "workers") else 1)
+                    self.assertEqual(exited.exception.code, 2 if mode == "zero" else 0 if mode in ("pass", "workers") else 1)
                     self.assertEqual(bool(result.error), bool(exited.exception.code))
                     if mode != "zero":
                         self.assertEqual(run.call_args.kwargs.get("timeout"), a.timeout)
@@ -101,12 +103,10 @@ class Drivers(unittest.TestCase):
                         report = difftest.run_models(a, "fake")
                     result = verify.Result("corpus-compile")
                     verify.consume_case_report(result, a.results_json, report["exit_code"])
-                    self.assertEqual(report["exit_code"], 0 if mode == "pass" else 1)
+                    self.assertEqual(report["exit_code"], 2 if mode == "zero" else 0 if mode == "pass" else 1)
                     self.assertEqual(bool(result.error), bool(report["exit_code"]))
 
     def test_difftest_depth_contract(self):
-        # Early-stop depth is exact with one worker, scheduling-dependent with
-        # several; completed searches still compare it with either worker count.
         with tempfile.TemporaryDirectory() as root:
             os.makedirs(os.path.join(root, "corpus", "out"))
             a = SimpleNamespace(filter="", ids="", oracle="", tag="", workers=1, failed=False, extra="",
@@ -185,8 +185,6 @@ class Drivers(unittest.TestCase):
                     self.assertEqual(report["coverage"]["missing"], want)
                     self.assertEqual(report["coverage"]["verified"], 1 - want)
                     self.assertEqual(report["coverage"]["to_test"], 1)
-                # Changing an input invalidates a completed oracle. If collecting
-                # its replacement times out, the selected case must still fail.
                 with open(os.path.join(tm, "M.tla"), "a") as source:
                     source.write("changed")
                 with patch.object(sys, "argv", ["tlcsuite.py", "--ids", "A", "--oracle-timeout", "10",
@@ -211,8 +209,6 @@ class Drivers(unittest.TestCase):
             self.assertEqual(got.status, want)
 
     def test_worker_exceptions_accept_only_their_verdict(self):
-        # The multi-worker exceptions name the alternative verdict they accept:
-        # a checker that reports success instead of the violation must fail.
         with open(os.path.join(tlxlib.ROOT, "tests", "expected_failures.json")) as source:
             entries = json.load(source)["expected_failures"]
         suite = "spectest-compile-w8"
@@ -229,7 +225,6 @@ class Drivers(unittest.TestCase):
                 self.assertEqual(tlxlib.finish_cases([false_success], [name], suite=suite)["exit_code"], 1)
                 passed = tlxlib.judge_case(tlxlib.CaseResult(name, "pass", {"kind": "success"}), entries, suite)
                 self.assertEqual(passed.status, passing)
-        # Non-flaky verdict-scoped entries still reject a passing case as xpass.
         non_flaky = [{"suite": "spectest*-w8", "id": "SynthLive", "result": "liveness failure", "reason": "test"}]
         self.assertEqual(tlxlib.judge_case(tlxlib.CaseResult("SynthLive", "fail", {"kind": "liveness failure"}), non_flaky, suite).status, "xfail")
         self.assertEqual(tlxlib.judge_case(tlxlib.CaseResult("SynthLive", "fail", {"kind": "success"}), non_flaky, suite).status, "fail")
@@ -270,7 +265,7 @@ class Drivers(unittest.TestCase):
                         tlcsuite.main()
                     result = verify.Result("tlcsuite")
                     verify.consume_case_report(result, report_path, exited.exception.code)
-                    self.assertEqual(exited.exception.code, 0 if mode in ("pass", "timeout") else 1)
+                    self.assertEqual(exited.exception.code, 2 if mode == "zero" else 0 if mode in ("pass", "timeout") else 1)
                     self.assertEqual(bool(result.error), bool(exited.exception.code))
                     if mode == "timeout":
                         self.assertEqual(result.case_report["counts"]["xfail"], 1)
@@ -318,31 +313,23 @@ class Drivers(unittest.TestCase):
             self.assertTrue(tlcsuite.oracle_retry(entry, {}, 10))
 
     def test_spectest_includes(self):
-        # (tlapm/library is not passed: its Bags.tla would shadow the
-        # standard Bags.)
         self.assertEqual(spectest.INCLUDES[1::2], [os.path.join(tlxlib.ROOT, "third_party", d) for d in ("community", "apalache")])
 
     def test_spectest_workers(self):
         self.assertEqual([spectest.extra_workers(e.split()) for e in ("", "-compile", "-workers 8", "-compile -workers 3", "-workers auto", "-workers")], [1, 1, 8, 3, 0, 1])
         res = lambda result, violated=None, d=5, g=9, depth=3: {"result": result, "violated": violated, "distinct": d, "generated": g, "depth": depth}
         cw = lambda want, got, sim=False: spectest.compare_workers("S1", want, got, sim)[0]
-        # An early stop counts whatever the workers had done: not compared.
         self.assertEqual(cw(res("safety failure", "Inv"), res("safety failure", "Inv", d=7, g=12)), [])
         self.assertEqual(cw(res("deadlock"), res("deadlock", g=11, depth=19)), [])
-        # The verdict and the violated name still are.
         self.assertEqual(cw(res("safety failure", "Inv"), res("safety failure", "Other")), ["violated"])
         self.assertEqual(cw(res("success"), res("deadlock")), ["result"])
-        # A complete run matches TLC's counts and depth exactly.
         self.assertEqual(cw(res("success"), res("success")), [])
         self.assertEqual(cw(res("success"), res("success", d=6)), ["distinct"])
         self.assertEqual(cw(res("success"), res("success", depth=4)), ["depth"])
-        # TLC's evaluation error may lose the race to a violation, not to success.
         self.assertEqual(cw(res("error"), res("safety failure", "Inv")), [])
         self.assertEqual(cw(res("error"), res("success")), ["result"])
-        # A simulation only has a verdict.
         self.assertEqual(cw(res("success"), res("success", g=99), sim=True), [])
         self.assertEqual(cw(res("success"), res("safety failure", "Inv"), sim=True), ["result", "violated"])
-        # Specs reading TLC registers or statistics depend on the schedule.
         self.assertTrue(spectest.schedule_dependent("M3"))
         self.assertFalse(spectest.schedule_dependent("S6"))
         self.assertEqual(spectest.compare_workers("M3", res("success"), res("postcondition failure", "Post"), False)[0], [])
@@ -362,11 +349,9 @@ class Drivers(unittest.TestCase):
             write_cfg("WithSym", "SPECIFICATION Spec\nSYMMETRY S\nPROPERTY Prop\n")
 
             with patch.object(spectest, "SPECS", root):
-                # Refusal: plain cfg (or commented VIEW/SYMMETRY) with unnamed got must fail on "violated".
                 for name in ("Plain", "Commented"):
                     diff, _, _ = spectest.compare(name, base, dict(base), False, False, {})
                     self.assertEqual(diff, ["violated"], name)
-                # Repair (LZS2 shape): want is unnamed, got names "Prop" -> passes scalar check and validates via tracecheck.
                 named = {**base, "violated": "Prop"}
                 with patch.object(spectest.tracecheck, "check_against", return_value=("valid", "")) as check:
                     diff, note, _ = spectest.compare("Plain", base, named, True, False, {})
@@ -400,21 +385,18 @@ class Drivers(unittest.TestCase):
             with open(os.path.join(root, "Sim.cfg"), "w") as f:
                 f.write("SPECIFICATION Spec\nINVARIANT Inv\n")
             with patch.object(spectest, "SPECS", root):
-                # Refusal: invalid simulation counterexample fails even though simulation=True.
                 with patch.object(spectest.tracecheck, "check_against", return_value=("invalid", "bad step")) as check:
                     diff, _, detail = spectest.compare("Sim", want, longer_got, True, False, {})
                 self.assertEqual(diff, ["trace"])
                 self.assertIn("invalid: bad step", detail)
                 check.assert_called_once()
                 self.assertTrue(check.call_args.kwargs["simulation"])
-                # Pass: valid simulation counterexample of different length succeeds.
                 with patch.object(spectest.tracecheck, "check_against", return_value=("valid", "")) as check:
                     diff, note, _ = spectest.compare("Sim", want, longer_got, True, False, {})
                 self.assertEqual(diff, [])
                 self.assertEqual(note, "trace differs, valid")
                 check.assert_called_once()
                 self.assertTrue(check.call_args.kwargs["simulation"])
-                # Non-simulation BFS still enforces exact trace-length equality before tracecheck.
                 bfs_longer = {**want, "trace": longer_got["trace"], "lasso": longer_got["lasso"]}
                 with patch.object(spectest.tracecheck, "check_against") as check:
                     diff, _, _ = spectest.compare("Sim", want, bfs_longer, False, False, {})
@@ -464,7 +446,6 @@ class Drivers(unittest.TestCase):
                          ("2", "3", "1", "20", "4", "5"))
         self.assertEqual(coverage.PRED_REPORT.search("IR action properties: 2 lowered; IR nodes 9 (1 boxed, 2 interpreter)").groups(),
                          ("action properties", "2", "9", "1", "2"))
-        # the action report must not match the predicate lines (and vice versa)
         self.assertIsNone(coverage.ACTION_REPORT.search("IR invariants: 2 lowered; IR nodes 9 (1 boxed, 2 interpreter)"))
 
     def test_expected_failures(self):
@@ -495,7 +476,6 @@ class Drivers(unittest.TestCase):
         with patch.object(runner, "build_tlx") as build:
             runner.build_release("p-")
             build.assert_called_once_with(profile="release", prefix="p-")
-        # An older revision's tlxlib (cloud_verify.py --bench): no `profile`, release by default.
         def old(copy=True, *, release=True, prefix="tlx-run-", build=True):
             return prefix
         with patch.object(runner, "build_tlx", side_effect=old):
@@ -580,13 +560,6 @@ class Drivers(unittest.TestCase):
         self.assertIn("1 improvement(s)", output)
 
     def test_bench_fixed_stress_selection(self):
-        # The `bench/<name>` id family resolves to a configuration file in the
-        # measurement store, which a checkout of the published sources does not
-        # carry (docs/benchmarking.md section 6.2), so the test owns the one
-        # file it reads: it asserts the resolution *and* the property read, and
-        # the store is neither. A checkout path compiled into `stress_models`
-        # instead of the root it is handed fails here, rather than passing on
-        # data the contributor happens to have on disk.
         with tempfile.TemporaryDirectory() as root:
             cfg = os.path.join(root, "bench", "stress", "ClockSettles.cfg")
             os.makedirs(os.path.dirname(cfg))
@@ -612,7 +585,6 @@ class Drivers(unittest.TestCase):
                 with open(os.path.join(root, "scripts", script), "w") as source:
                     source.write("add_profile_args(ap)\n")
                 self.assertEqual(verify.profile_args(ctx, script), ["--profile", "release"])
-                # A checkout from before --profile: its old defaults.
                 with open(os.path.join(root, "scripts", script), "w") as source:
                     source.write("ap.add_argument('--release')\n")
             self.assertEqual(verify.profile_args(ctx, "spectest.py"), [])
@@ -636,7 +608,6 @@ class Drivers(unittest.TestCase):
                 return calls
 
             [cmd] = run("corpus-ext")
-            # Its own selection: no quick-corpus ids, the filter ext/.
             self.assertNotIn("--ids", cmd)
             self.assertEqual(cmd[cmd.index("--filter") + 1], "ext/")
             [cmd] = run("corpus-ext-large", "ext/ccf/")
@@ -644,7 +615,6 @@ class Drivers(unittest.TestCase):
             self.assertEqual(cmd[cmd.index("--oracle") + 1], "tlc-ext-large")
             self.assertEqual(cmd[cmd.index("-j") + 1], "1")
             self.assertEqual(cmd[cmd.index("--tiers") + 1], "medium,large")
-            # A filter of the Examples corpus: the external suites run nothing.
             self.assertEqual(run("corpus-ext", "DieHard"), [])
             [cmd] = run("corpus-compile", "DieHard")
             self.assertEqual(cmd[cmd.index("--filter") + 1], "DieHard")
@@ -664,7 +634,6 @@ class Drivers(unittest.TestCase):
                 self.assertEqual(run.call_count, 1)
 
     def test_verify_clippy_gate(self):
-        # The build suite runs clippy only for revisions that declare [workspace.lints]; its warnings fail verify.
         with tempfile.TemporaryDirectory() as root:
             ctx = SimpleNamespace(env={}, cache=None, logdir=root, wt=root, jobs=3, verbose=False)
             self.assertFalse(verify.has_workspace_lints(root))
@@ -690,7 +659,6 @@ class Drivers(unittest.TestCase):
             measured = runner.tlx({"tla": "Spec.tla", "cfg": "Spec.cfg"}, [], 10, exe="private-tlx")
         self.assertEqual(measured["result"], "success")
         self.assertEqual(measured["cpu_s"], .75)
-        # (By absolute path: a scratch model runs in another directory.)
         self.assertEqual(run.call_args.args[0][0], os.path.abspath("private-tlx"))
         self.assertTrue(run.call_args.kwargs["rusage"])
 
@@ -700,14 +668,12 @@ class Drivers(unittest.TestCase):
         self.assertTrue(all(k.startswith("ext/") for ks in sel.values() for k in ks))
         medium = sel["ext-medium"][0]
         self.assertEqual(bench_models.external_selection("small,medium", medium), {"ext-medium": [medium]})
-        # A model without a TLC oracle result comes from the manifest, with an empty one.
         with patch.object(bench_models, "load_oracle", return_value={}):
             d = bench_models.oracle([medium])
         self.assertEqual((d[medium]["tlc"], d[medium]["tier"]), ({}, "medium"))
         self.assertTrue(d[medium]["cfg"].endswith(".cfg"))
         with patch.object(bench_models, "load_oracle", return_value={}):
             self.assertEqual(bench_models.oracle(), {})
-        # The cloud runs upload the external trees.
         from cloud import config as cloud_config
         self.assertIn("--include=/external/***", cloud_config.THIRD_PARTY_FILTER)
         self.assertLess(cloud_config.THIRD_PARTY_FILTER.index("--include=/external/***"), cloud_config.THIRD_PARTY_FILTER.index("--exclude=*"))
@@ -717,11 +683,9 @@ class Drivers(unittest.TestCase):
             "tier": tier, "model": model, "mode": mode, "workers": w, "min": t, "walls": [t], "cpu": [t], "result": result, "distinct": d}
         rs = [run("ext-small", "A", "tlc", 1, 8.0), run("ext-small", "A", "tlc", 16, 2.0), run("ext-small", "A", "interp", 1, 4.0),
               run("ext-small", "A", "compile", 1, 4.0), run("ext-small", "A", "compile", 16, 0.5),
-              # A violation: the counts at the stop are not compared, the verdict is.
               run("ext-medium", "B", "tlc", 1, 100.0, "deadlock", 7), run("ext-medium", "B", "compile", 1, 10.0, "deadlock", 9),
               run("ext-medium", "B", "compile", 16, 1.0, "safety failure", 9),
               run("ext-medium", "C", "tlc", 1, 50.0, "timeout"), run("ext-medium", "C", "compile", 1, 5.0),
-              # TLC 1w timed out: the counts are checked against TLC Nw.
               run("ext-large", "D", "tlc", 1, 50.0, "timeout"), run("ext-large", "D", "tlc", 16, 20.0), run("ext-large", "D", "compile", 16, 2.0)]
         h = {"runs": {f"{r['tier']}:{r['model']}:{r['mode']}:{r['workers']}w": r for r in rs}}
         self.assertTrue(bench_report.counts_check(rs[3], rs[0]))
@@ -730,11 +694,10 @@ class Drivers(unittest.TestCase):
         self.assertFalse(bench_report.counts_check(rs[7], rs[5]))
         self.assertIsNone(bench_report.counts_check(rs[9], rs[8]))
         out = bench_report.report_markdown(h)
-        rows = {bench_report.table_cells(l)[0]: bench_report.table_cells(l) for l in out if l.startswith("| ") and not l.startswith("| model")}
+        rows = {table_cells(l)[0]: table_cells(l) for l in out if l.startswith("| ") and not l.startswith("| model")}
         self.assertEqual(rows["A"][1:], ["ext-small", "success", "10", "8.00", "2.00", "4.00", "4.00", "0.50", "2.0×", "2.0×", "4.0×", "✓"])
         self.assertEqual(rows["B"][-1], "✗")
         self.assertEqual(rows["C"][4:8] + rows["C"][-1:], [">50", "-", "-", "5.00", "?"])
-        # TLC timed out, tlx finished: a lower bound.
         self.assertEqual(rows["C"][10], ">10.0×")
         self.assertEqual(rows["D"][2:6] + rows["D"][-2:], ["success", "10", ">50", "20.00", "10.0×", "✓"])
         self.assertEqual(rows["tier ext-medium"][1:4], ["2", "-", "10.0×"])
@@ -744,10 +707,9 @@ class Drivers(unittest.TestCase):
         self.assertNotIn("B (", out[-3])
         self.assertIn("16w is less than 3×", out[-1])
         self.assertNotIn("A (", out[-1])
-        # TLC's multi-worker counts differing from its own 1-worker ones are noted, not a tlx failure.
         rs += [run("ext-small", "E", "tlc", 1, 8.0), run("ext-small", "E", "tlc", 16, 2.0, d=11), run("ext-small", "E", "compile", 16, 0.5)]
         out = bench_report.report_markdown({"runs": {f"{r['tier']}:{r['model']}:{r['mode']}:{r['workers']}w": r for r in rs}})
-        rows = {bench_report.table_cells(l)[0]: bench_report.table_cells(l) for l in out if l.startswith("| ") and not l.startswith("| model")}
+        rows = {table_cells(l)[0]: table_cells(l) for l in out if l.startswith("| ") and not l.startswith("| model")}
         self.assertEqual(rows["E"][-1], "✓")
         self.assertIn("E (success 11 vs success 10)", out[-1])
 
@@ -759,10 +721,6 @@ class Drivers(unittest.TestCase):
                          ("192", "2", "96", "1", "2"))
         self.assertEqual(topo["numa_cpus"], {"node0": "0-47,96-143", "node1": "48-95,144-191"})
         self.assertEqual(sorted(bench_models.scale_models(["bench/MCLamportMutex_clock14"])), ["bench/MCLamportMutex_clock14"])
-        # The hand-written list's ids are well-formed `bench/<name>` keys that
-        # `scale_models` resolves to `bench/scaling/<name>.cfg`; that the file
-        # is on disk is a fact about the measurement store, which the published
-        # sources do not carry (docs/testing.md, "Python driver tests").
         for k in bench_models.SCALE_CFGS:
             self.assertTrue(k.startswith("bench/") and k.split("/", 1)[1], k)
 
@@ -776,21 +734,19 @@ class Drivers(unittest.TestCase):
             "D": {"tlx": {"1": run(1.0, d=9)}, "tlc": {}, "reference": {"distinct": 9, "source": "tlc-x"}},
         }}
         self.assertEqual([bench_report.scale_counts(h["models"][k]) for k in "ABCD"], ["✓", "✗", "?", "✓"])
-        # Unfinished runs (timed out, killed) neither count nor fail.
         unfinished = {"tlx": {"1": run(1.0), "4": {"result": "timeout", "min": 9.0}}, "tlc": {"4": {"result": "killed", "wall_s": 3.0}}}
         self.assertEqual(bench_report.scale_counts(unfinished), "?")
         self.assertEqual(bench_report.scale_counts({**unfinished, "tlc": {**unfinished["tlc"], "1": tlc(9.0)}}), "✓")
         self.assertEqual(bench_report.scale_counts({**unfinished, "tlc": {"1": {**tlc(9.0), "result": "deadlock"}}}), "✗")
         out = bench_report.scale_report(h)
-        rows = {(i // 5, bench_report.table_cells(l)[2]): bench_report.table_cells(l)[3:5] for i, l in enumerate(out[2:22])}
+        rows = {(i // 5, table_cells(l)[2]): table_cells(l)[3:5] for i, l in enumerate(out[2:22])}
         self.assertEqual(rows[0, "tlx s"], ["64.00", "20.00"])
         self.assertEqual(rows[0, "tlx speedup over TLC"], ["10.0×", "16.0×"])
         self.assertEqual(rows[0, "tlx efficiency"], ["100%", "80%"])
         self.assertEqual(rows[0, "TLC efficiency"], ["100%", "50%"])
-        # B has no TLC 1-worker run: TLC's efficiency is relative to its smallest count.
         self.assertEqual(rows[1, "TLC efficiency (vs 4w)"], ["-", "100%"])
         self.assertEqual(rows[1, "tlx speedup over TLC"], ["-", "10.0×"])
-        gm = {bench_report.table_cells(l)[0]: bench_report.table_cells(l)[1:] for l in out[23:]}
+        gm = {table_cells(l)[0]: table_cells(l)[1:] for l in out[23:]}
         self.assertEqual(gm["tlx speedup over TLC"], ["10.0×", f"{(16.0 * 10.0) ** .5:.1f}×"])
         self.assertEqual(gm["TLC efficiency (models with a TLC 1w run)"], ["100%", "50%"])
 
@@ -832,9 +788,7 @@ class ExternalCorpora(unittest.TestCase):
             self.assertTrue(m["tla"].endswith(".tla") and m["cfg"].endswith(".cfg"), m["name"])
             self.assertNotIn((m["repo"], m["name"]), ids)
             ids.add((m["repo"], m["name"]))
-            # A model without a cfg or wrapper of ours must not name a file that is not upstream's.
             self.assertFalse(os.path.isabs(m["tla"]) or os.path.isabs(m["cfg"]), m["name"])
-        # Our own files live below corpus/external/<repo>/ for a repository of the manifest.
         overlay = os.path.join(tlxlib.ROOT, "corpus", "external")
         for name in os.listdir(overlay):
             self.assertIn(name, self.manifest["repos"])
@@ -877,7 +831,6 @@ class ExternalCorpora(unittest.TestCase):
         self.assertEqual(len(ms), len(self.manifest["models"]))
         self.assertTrue(all(m["id"].startswith("ext/") and m["id"].count("/") == 2 for m in ms))
         self.assertTrue(all(m["tla"].startswith(manifest.EXTERNAL) and m["cfg"].startswith(manifest.EXTERNAL) for m in ms))
-        # The default selection never has the large and huge models.
         default = {m["id"] for m in corpus.external_models()}
         self.assertTrue(all(m["tier"] in ("small", "medium") for m in ms if m["id"] in default))
         self.assertTrue(default <= {m["id"] for m in ms})
@@ -896,7 +849,6 @@ class ExternalCorpora(unittest.TestCase):
             self.assertEqual(models.call_args.args, (700, 61))
             self.assertEqual(corpus.select(args(tier="huge")), ([], "tlc-huge"))
             self.assertEqual(models.call_args.args, (corpus.HUGE_MAX_RUNTIME, corpus.HUGE_MIN_RUNTIME))
-        # Unknown runtimes (10**9 s) are not in the huge tier.
         self.assertLess(corpus.HUGE_MAX_RUNTIME, manifest.secs("unknown"))
         self.assertGreater(manifest.secs("00:11:41"), 700)
 
@@ -1019,22 +971,19 @@ public class %s extends ModelCheckerTestCase {
                 self.assertIn("SPECIFICATION Spec", f.read())
             self.assertEqual(tlcsuite.prepare(dict(base, ignored=True), tmp, "j")["skip"], "ignored in the JUnit sources")
             self.assertEqual(tlcsuite.prepare(dict(base, spec="Missing"), tmp, "j")["skip"], "spec not found")
-            # A test that checks deadlock keeps it on.
             self.assertNotIn("-deadlock", tlcsuite.prepare(dict(base, deadlock=True, args=[]), tmp, "j")["run_args"])
 
     def test_compare(self):
         res = lambda result, violated=None, d=5, g=9, depth=3: {"result": result, "violated": violated, "distinct": d, "generated": g, "depth": depth}
         case = {"run_args": ["-deadlock"]}
         sim = {"run_args": ["-simulate", "num=3"]}
-        cmp = tlcsuite.compare
+        cmp = lambda case, tlc, tlx: tlcsuite.comparison(case, tlc, tlx).differs
         self.assertEqual(cmp(case, res("success"), res("success")), [])
         self.assertEqual(cmp(case, res("success"), res("success", d=6, depth=4)), ["distinct", "depth"])
         self.assertEqual(cmp(sim, res("success"), res("success", g=1)), [])
         self.assertEqual(cmp(case, res("success"), res("error")), ["result"])
-        # Deterministic failing runs compare counts as well as violated names.
         self.assertEqual(cmp(case, res("safety failure", "Inv"), res("safety failure", "Inv", d=1)), ["distinct"])
         self.assertEqual(cmp(case, res("safety failure", "Inv"), res("safety failure", "Other")), ["violated"])
-        # A liveness failure only needs a name.
         self.assertEqual(cmp(case, res("liveness failure", None), res("liveness failure", "P")), [])
         self.assertEqual(cmp(case, res("liveness failure", None), res("liveness failure", None)), ["violated"])
         self.assertEqual(cmp(case, res("error"), res("error")), [])

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import knobs_check
 import tlxlib
-from harness.git import run
+from harness.git import git_bytes, git_text, run
 
 
 class GitResults(unittest.TestCase):
@@ -44,17 +44,14 @@ class GitResults(unittest.TestCase):
         with patch('harness.git.subprocess.run', return_value=result):
             self.assertEqual(tlxlib.git('status', cwd='/synthetic'), 'M path')
             self.assertEqual(tlxlib.git('status', cwd='/synthetic', strip=False), ' M path\n')
-            # The `text=False` adapter (the knob registry's index reader) hands
-            # the payload back as it came, without the text adapter's strip.
-            self.assertEqual(knobs_check.git('/synthetic', 'status'), ' M path\n')
+            self.assertEqual(git_text('status', cwd='/synthetic'), 'M path')
+            self.assertEqual(git_text('status', cwd='/synthetic', strip=False), ' M path\n')
+            self.assertEqual(git_bytes('status', cwd='/synthetic'), ' M path\n')
         result = subprocess.CompletedProcess(['git'], 0, b'a\0b\0', b'')
         with patch('harness.git.subprocess.run', return_value=result):
-            self.assertEqual(knobs_check.git('/synthetic', 'ls-files', '-z'), b'a\0b\0')
+            self.assertEqual(git_bytes('ls-files', '-z', cwd='/synthetic'), b'a\0b\0')
         result = subprocess.CompletedProcess(['git'], 128, '', ' fatal: missing\n')
         with patch('harness.git.subprocess.run', return_value=result):
-            # The runner itself never raises: the rejection policy belongs to
-            # the adapter (`done_check`'s ValueError one moved with it into the
-            # harness), and `check=False` is how a product adapter opts out.
             self.assertEqual(tlxlib.git('status', cwd='/synthetic', check=False), '')
 
     def test_knobs_index_blobs_are_binary_safe_in_real_repository(self):

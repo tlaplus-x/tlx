@@ -111,7 +111,7 @@ the names of the existing ones; changing the covering array renames specs,
 and changed specs are re-run on TLC automatically (bump CACHE_FORMAT when
 the cached fields change).
 """
-import argparse, hashlib, itertools, json, os, random, re, shutil, subprocess, sys, time
+import argparse, hashlib, itertools, json, os, random, re, shutil, subprocess, sys, threading, time
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
@@ -119,6 +119,7 @@ import contract
 from modelcheck import structure
 from tlxlib import ROOT, DEFAULT_JOBS, add_profile_args, build_tlx, parity_args, profile_of, run_proc, tlx_env
 from tlc import TEMPORAL_VIOLATED, parse, untool, tlc_cmd
+from harness.storage import atomic_json_replace, locked_json_update
 import tracecheck
 
 OUT = os.path.join(ROOT, "target", "matrix")
@@ -630,22 +631,25 @@ def main():
         expected = {}
     todo = [r for r in rows if a.refresh or expected.get(r["name"], {}).get("result") == "timeout"
             or expected.get(r["name"], {}).get("hash") != r["hash"]]
+    updates = {}
     if todo:
         print(f"running TLC on {len(todo)} specs", flush=True)
         with ThreadPoolExecutor(a.tlc_j) as ex:
             for r, s in zip(todo, ex.map(lambda r: run_tlc(r, a.timeout), todo)):
-                expected[r["name"]] = s
+                expected[r["name"]] = updates[r["name"]] = s
                 print(f'  TLC {r["name"]}: {s.get("result")} {s.get("violated") or ""}', flush=True)
-        os.makedirs(os.path.dirname(EXPECTED), exist_ok=True)
-        with open(EXPECTED, "w") as output:
-            json.dump(expected, output, indent=1, sort_keys=True)
-    # Drop cache entries of specs that are no longer generated (full runs only).
+    names = {r["name"] for r in rows}
+    def save(disk):
+        disk.update(updates)
+        if not a.filter:
+            for k in [k for k in disk if k not in names and k not in ("validated", "lasso")]:
+                del disk[k]
+        disk.pop("lasso", None)
+    if updates or not a.filter or "lasso" in expected:
+        locked_json_update(EXPECTED, save, indent=1, sort_keys=True)
     if not a.filter:
-        names = {r["name"] for r in rows}
-        for k in [k for k in expected if k not in names and k != "validated"]:
+        for k in [k for k in expected if k not in names and k not in ("validated", "lasso")]:
             del expected[k]
-    # TLC's checks of tlx's counterexamples (scripts/tracecheck.py; "lasso":
-    # the format before it).
     expected.pop("lasso", None)
     validated = expected.setdefault("validated", {})
     notes = {}
@@ -670,6 +674,8 @@ def check_matrix(a, rows, expected, validated, notes, binary):
 
     observations = contract.Observations(selected=len(jobs), eligible=len(jobs))
     results, fails = {}, []
+    cache_lock = threading.Lock()
+    validated_before = dict(validated)
     with ThreadPoolExecutor(a.j) as ex:
         for (r, t, w), got, out in ex.map(one, jobs):
             observations.count_result(got)
@@ -677,8 +683,9 @@ def check_matrix(a, rows, expected, validated, notes, binary):
             diffs = compare(r, want, got, w)
             if "validate" in diffs:
                 diffs.remove("validate")
-                verdict, detail = validate(r, want, got, validated, a.timeout)
-                notes[verdict] = notes.get(verdict, 0) + 1
+                with cache_lock:
+                    verdict, detail = validate(r, want, got, validated, a.timeout)
+                    notes[verdict] = notes.get(verdict, 0) + 1
                 if verdict in ("invalid", "error"):
                     diffs.append(f"tlx counterexample differs from TLC's and is {verdict}: {detail}")
                 elif verdict == "unchecked" and a.v:
@@ -691,11 +698,11 @@ def check_matrix(a, rows, expected, validated, notes, binary):
                 print(f'FAIL {key:22} {features(r)}\n     ' + "\n     ".join(diffs), flush=True)
                 if a.v:
                     print("     " + out[-1500:].replace("\n", "\n     "))
-    with open(EXPECTED, "w") as output:
-        json.dump(expected, output, indent=1, sort_keys=True)
-    os.makedirs(OUT, exist_ok=True)
-    with open(os.path.join(OUT, "results.json"), "w") as output:
-        json.dump(results, output, indent=1)
+    def save_validated(disk):
+        disk.setdefault("validated", {}).update(
+            {k: v for k, v in validated.items() if validated_before.get(k) != v})
+    locked_json_update(EXPECTED, save_validated, indent=1, sort_keys=True)
+    atomic_json_replace(os.path.join(OUT, "results.json"), results, indent=1)
     print(f"\n{len(results) - len(fails)}/{len(results)} runs passed, 0 known issues, "
           f"{len(fails)} failed ({len(rows)} specs); counterexamples differing from TLC's: "
           + (", ".join(f"{v} {k}" for k, v in sorted(notes.items())) or "none"))

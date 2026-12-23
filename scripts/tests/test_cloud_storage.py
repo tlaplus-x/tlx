@@ -65,7 +65,6 @@ class AtomicCloudJson(testkit.GuardedTestCase):
         self.assertEqual(Path(path).read_bytes(), before)
         self.assertEqual({n for n in os.listdir(self.root) if not n.startswith(".")}, {"ledger.json", "ledger.json.tmp"})
         self.assertEqual(Path(decoy).read_text(encoding="utf-8"), "another writer owns this")
-        # The passing control publishes the replacement without the decoy's bytes.
         book.write(first + [{"owner": "worker", "time": 2.0, "status": "launched"}])
         with ledger.LaunchLedger(path).locked() as rows:
             self.assertEqual(len(rows), 2)

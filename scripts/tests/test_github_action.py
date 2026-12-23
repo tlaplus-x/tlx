@@ -31,20 +31,16 @@ from tests import test_install_script as installer
 ROOT = Path(__file__).resolve().parents[2]
 ACTION = ROOT / 'action.yml'
 
-#: The release the installer suite's mirror publishes, and its stub binary.
 VERSION = installer.VERSION
 TAG = installer.TAG
 REPO = installer.REPO
 STUB = installer.STUB
 
-#: The platform the installer suite's shims report; the action must not map one.
 TARGET = 'x86_64-unknown-linux-gnu'
 
-#: An expression that would let a workflow input reach the shell as code.
 INTERPOLATION = r'\$\{\{\s*(?:inputs|github)\.'
 
 
-# -- YAML subset -------------------------------------------------------------
 
 class YamlError(ValueError):
     """The document is outside the subset this module needs to read."""
@@ -87,7 +83,6 @@ def _block_scalar(lines, index, parent_indent):
             break
         body.append(raw)
         index += 1
-    # Clip chomping: the trailing blank lines end the scalar, they are not content.
     while body and not body[-1].strip():
         body.pop()
     if not body:
@@ -248,8 +243,6 @@ class ActionContract(unittest.TestCase):
         self.assertEqual(step['shell'], 'bash')
         self.assertEqual(step['env']['INPUT_VERSION'], '${{ inputs.version }}')
         self.assertEqual(step['env']['INPUT_INSTALL_DIR'], '${{ inputs.install-dir }}')
-        # The runner clears github.action_ref before the embedded shell step
-        # runs, so the ref must be captured while this env mapping is evaluated.
         self.assertEqual(step['env']['ACTION_REF'], '${{ github.action_ref }}')
         self.assertNotIn('${{ inputs.', step['run'])
         self.assertNotIn('${{ github.', step['run'])
@@ -259,9 +252,6 @@ class ActionContract(unittest.TestCase):
         self.assertEqual(interpolations(self.runs[0]), [])
 
     def test_run_block_preserves_the_whole_shell_scalar(self):
-        # The interpolation scan and the end-to-end run must see exactly what
-        # GitHub hands to Bash: every blank line and every comment line of the
-        # scalar, which GitHub evaluates like any other.
         lines = ACTION.read_text(encoding='utf-8').splitlines()
         start = next(index for index, line in enumerate(lines)
                      if line.strip() == 'run: |') + 1
@@ -298,8 +288,6 @@ class ActionContract(unittest.TestCase):
         bad_github = bad.replace('inputs.version', 'github.ref_name')
         self.assertEqual(interpolations(next(run_values(parse_yaml_subset(bad_github)))),
                          ['${{ github.'])
-        # A comment line is scanned too: GitHub expands it even though Bash
-        # ignores it, so trimming it would hide an injection from the guard.
         commented = (
             'runs:\n'
             '  using: "composite"\n'
@@ -341,7 +329,6 @@ class ReleaseFixture:
     never collects the installer cases a second time here.
     """
 
-    # The installer fixture's own allocation of the temporary tree and log.
     setUp = installer.InstallerTests.setUp
     tearDown = installer.InstallerTests.tearDown
     _shim = installer.InstallerTests._shim
@@ -350,7 +337,6 @@ class ReleaseFixture:
     env = installer.InstallerTests.env
     requests = installer.InstallerTests.requests
     invocations = installer.InstallerTests.invocations
-    # Rebind the descriptor so `cls` is this suite's case, not the installer's.
     setUpClass = classmethod(installer.InstallerTests.setUpClass.__func__)
     tearDownClass = classmethod(installer.InstallerTests.tearDownClass.__func__)
 
@@ -375,7 +361,6 @@ class CompositeActionRun(ReleaseFixture, unittest.TestCase):
         self.script = self.root / 'run.sh'
         self.script.write_text(self.run_block + '\n', encoding='utf-8')
 
-    # -- fixtures -----------------------------------------------------------
 
     def install_platform_shims(self):
         """Report Linux x86_64 with glibc, whatever the host runs."""
@@ -390,8 +375,6 @@ class CompositeActionRun(ReleaseFixture, unittest.TestCase):
             'GITHUB_OUTPUT': str(self.github_output),
             'INSTALL_BASE_URL': self.base_url,
         })
-        # The runner does not export the action ref to the embedded shell step;
-        # the action reads it from the evaluated ACTION_REF mapping instead.
         env.pop('GITHUB_ACTION_REF', None)
         return env
 
@@ -406,7 +389,6 @@ class CompositeActionRun(ReleaseFixture, unittest.TestCase):
         text = self.github_output.read_text(encoding='utf-8')
         return dict(line.split('=', 1) for line in text.splitlines() if '=' in line)
 
-    # -- contract -----------------------------------------------------------
 
     def test_pinned_action_ref_installs_that_release(self):
         self.install_platform_shims()
@@ -430,7 +412,6 @@ class CompositeActionRun(ReleaseFixture, unittest.TestCase):
         self.assertFalse(
             any(path.endswith('/releases/latest') for path in self.requests()),
             'a release-tag ref must not resolve the latest release')
-        # The platform detection belongs to install.sh, not to the action.
         self.assertEqual(self.invocations(), [
             [str(self.bin / 'uname'), '-s'],
             [str(self.bin / 'uname'), '-m'],

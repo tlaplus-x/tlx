@@ -21,6 +21,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from harness.git import run as run_git
+
 #: Documents a checkout of this tree is expected to carry; each is checked when
 #: it is here. Partial checkouts report missing documents explicitly.
 PUBLISHED_DOCS = ('README.md', 'AGENTS.md')
@@ -109,8 +111,7 @@ def current_docs(root):
         if (root / name).is_file():
             out.append(name)
     out.extend(sorted(p.relative_to(root).as_posix() for p in (root / 'docs').glob('**/*.md')))
-    tracked = subprocess.run(['git', 'ls-files', '-z', '--', '.agents/skills', 'bench'],
-                             cwd=root, capture_output=True, text=True)
+    tracked = run_git('ls-files', '-z', '--', '.agents/skills', 'bench', cwd=root, text=True)
     # Standalone source archives have no index; check all their Markdown instead.
     if tracked.returncode == 0:
         extra = tracked.stdout.split('\0')
@@ -309,16 +310,26 @@ def check_doc_terms(root, docs, problems):
         for ln, line in enumerate(text.splitlines(), 1):
             for m in re.finditer(STALE, line):
                 problems.append(f'{p}:{ln}: stale term {m.group(0)}')
+    file_ref = re.compile(r'(?<![A-Za-z0-9_./-])((?:scripts|crates)/[A-Za-z0-9_./-]+?\.'
+                          r'(?:py|rs|lean|h|tla|toml|sh|flags))(?![A-Za-z0-9_./-])')
     for p in docs:
         text = (root / p).read_text(encoding='utf-8')
         for ln, line in enumerate(text.splitlines(), 1):
+            if IGNORE_MARK in line:
+                continue
+            refs = set()
             for m in re.finditer(r'`((?:crates/)?tlx-[a-z]+/(?:src|tests|community|stdlib)/'
                                  r'[A-Za-z0-9_./-]+?\.(?:rs|h|tla))', line):
                 f = m.group(1)
                 if not f.startswith('crates/'):
                     f = 'crates/' + f
+                refs.add(f)
+            for m in file_ref.finditer(line):
+                if '...' not in m.group(1) and '..' not in m.group(1):
+                    refs.add(m.group(1))
+            for f in sorted(refs):
                 if not (root / f).exists():
-                    problems.append(f'{p}:{ln}: missing file {m.group(1)}')
+                    problems.append(f'{p}:{ln}: missing file {f}')
 
 
 def check_code(path, root, state):
@@ -359,11 +370,38 @@ def collect_code(root):
     return code
 
 
+
+# ---- compatibility difference table (docs/compat.md) ------------------------
+
+ENTRY = re.compile(r'^\s*\|\s*D-(\d+)\s*\|', re.M)
+REFERENCE = re.compile(r'\bD-(\d+)\b')
+
+
+def compat_check(text, references=()):
+    problems, seen, previous = [], set(), 0
+    for match in ENTRY.finditer(text):
+        number = int(match.group(1))
+        line = text.count('\n', 0, match.start()) + 1
+        if number in seen:
+            problems.append(f'docs/compat.md:{line}: duplicate D-{number}')
+        if number <= previous:
+            problems.append(f'docs/compat.md:{line}: out-of-order D-{number} after D-{previous}')
+        seen.add(number)
+        previous = number
+    for path, contents in [('docs/compat.md', text), *references]:
+        for line, contents in enumerate(contents.splitlines(), 1):
+            if 'doccheck: ignore' in contents:
+                continue
+            for match in REFERENCE.finditer(contents):
+                if int(match.group(1)) not in seen:
+                    problems.append(f'{path}:{line}: reference to nonexistent D-{match.group(1)}')
+    return problems
+
+
 def compat_problems(root, docs, code):
     compat = root / 'docs/compat.md'
     if not compat.is_file():
         return []
-    from compat_check import check as compat_check
     references = []
     for rel in [*docs, *sorted(code)]:
         if rel == 'docs/compat.md':

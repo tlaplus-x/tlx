@@ -13,9 +13,6 @@ class OverlayClosure(unittest.TestCase):
 
     def test_closure_is_recursive_and_source_relative(self):
         files = verify.overlay_files(os.path.join(verify.ROOT, "scripts"), ("difftest", "tlxlib", "tlc"))
-        # The seeds plus every sibling they import (transitively), as repository
-        # relative paths: difftest -> contract, oracle, tlc, tlxlib, tempdirs;
-        # oracle and tlxlib -> modelcheck.manifest.
         self.assertEqual(files, [os.path.join("scripts", name) for name in
                                  ("contract.py", "difftest.py", "harness/__init__.py",
                                   "harness/git.py", "harness/process.py", "harness/storage.py",
@@ -36,7 +33,6 @@ class OverlayClosure(unittest.TestCase):
                          [os.path.join("scripts", "rust_lex.py"), os.path.join("scripts", "tempdirs.py")])
 
     def test_unknown_names_are_ignored(self):
-        # Standard-library and non-existent modules are not harness modules.
         self.assertEqual(verify.overlay_files(os.path.join(verify.ROOT, "scripts"), ("argparse", "no.such.module")), [])
 
     def test_package_module_keeps_its_path_and_gains_the_marker(self):

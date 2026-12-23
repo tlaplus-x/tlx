@@ -47,6 +47,7 @@ import tempdirs
 import json, math, os, shutil, sys, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
+from harness.storage import atomic_json_replace
 from tlxlib import ROOT
 
 # Explicit exit statuses of `bench.py ttfr` (see the module docstring).
@@ -217,7 +218,11 @@ def run(a):
         # (Status 0 requires a nonempty selection: an empty one is never PASS.)
         print("no models selected: check --models, --filter and --external", file=sys.stderr, flush=True)
         return EXIT_INCOMPLETE
-    out = json.load(open(a.out)) if a.resume and os.path.exists(a.out) else {}
+    if a.resume and os.path.exists(a.out):
+        with open(a.out) as source:
+            out = json.load(source)
+    else:
+        out = {}
     out.setdefault("machine", bench_machine.machine_desc())
     out.setdefault("commit", bench_machine.git_commit())
     out.setdefault("date", time.strftime("%Y-%m-%d %H:%M:%S"))
@@ -283,7 +288,8 @@ def run(a):
                     s = runner.tlx(m, [*args, "-stats", f"json={sf}"], cap, exe=path, env={"TLX_CACHE": sc})
                     runner.wait_builds(sc)
                     try:
-                        ph = json.load(open(sf)).get("phases", {})
+                        with open(sf) as source:
+                            ph = json.load(source).get("phases", {})
                         r["stats"] = {"wall_s": s.get("wall_s"), **{n: ph.get(key) for key, n in PHASES if ph.get(key) is not None},
                                       "C build": ph.get("C build -O2"), "C cache": ph.get("C build -O2 cache"),
                                       "native -O2 ready at": ph.get("native -O2 ready at (since start)"),
@@ -303,9 +309,7 @@ def run(a):
             (out.get("errors") or {}).pop(k, None)
             if k in (out.get("skipped_deadline") or []):
                 out["skipped_deadline"].remove(k)
-            tmp = a.out + ".tmp"
-            json.dump(out, open(tmp, "w"), indent=1, sort_keys=True)
-            os.replace(tmp, a.out)
+            atomic_json_replace(a.out, out, indent=1, sort_keys=True)
             cells = " ".join(f"{n} {ratio(rec, n, 'cold')}/{ratio(rec, n, 'warm')}" for n in bins)
             print(f"[{len(out['models'])}/{len(ms)} {time.time() - start:6.0f}s] {k:<62} TLC {t.get('wall_s')} ({t['source']}) {cells}", flush=True)
 
@@ -326,7 +330,7 @@ def run(a):
     # keeps what it measured even when it exits non-zero.)
     status, counts = outcome(ms, out)
     out["outcome"] = {"status": status, **counts}
-    json.dump(out, open(a.out, "w"), indent=1, sort_keys=True)
+    atomic_json_replace(a.out, out, indent=1, sort_keys=True)
     from benchmarking.bench_records import generate
     from benchmarking.legacy import ingest
     ingest(a.out)
@@ -414,22 +418,6 @@ def fmt(r):
     if not r:
         return "-"
     return "timeout" if r.get("result") == "timeout" else f"{r.get('wall_s')}"
-
-
-def merged(files):
-    """The ttfr files `files` as one: per model the TLC time of the first
-    file that has the model, and per binary the runs of the last."""
-    hs = [json.load(open(f if os.path.exists(f) else os.path.join(ROOT, f))) for f in files]
-    out = {**hs[0], "models": {}, "bins": {}}
-    for h in hs:
-        out["bins"].update(h["bins"])
-        for k, rec in h["models"].items():
-            cur = out["models"].setdefault(k, {**rec, "bins": {}})
-            cur["bins"].update(rec["bins"])
-    if len(hs) > 1:
-        out["commit"] = " + ".join(str(h.get("commit")) for h in hs)
-        out["date_end"] = hs[-1].get("date_end", "?")
-    return out
 
 
 def run_report(a):

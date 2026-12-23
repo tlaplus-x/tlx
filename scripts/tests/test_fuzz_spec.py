@@ -1,5 +1,10 @@
 """Tests of scripts/fuzz_spec.py's generator, shrinker and comparator, and of
 the fuzz suites' wiring (no java or tlx needed)."""
+import contextlib, io, json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from modelcheck.fuzz_spec import campaign, minimization, artifacts
 import math, os, random, re, tempfile, time, tracecheck, unittest
 
 import cloud_verify
@@ -10,21 +15,16 @@ from modelcheck.fuzz_expr.serializer import classify, expected_expr
 from modelcheck.fuzz_spec import runner as state_runner
 from tlxlib import CaseResult, finish_cases
 from unittest.mock import patch
-from modelcheck.fuzz_spec import (artifacts as fs_artifacts, campaign as fs_campaign, constants as fs_constants,
+from modelcheck.fuzz_spec import (artifacts as fs_artifacts, campaign as fs_campaign, model as fs_model,
                                   generation as fs_generation, judgment as fs_judgment, minimization as fs_minimization,
                                   render as fs_render, runner as fs_runner, shapes as fs_shapes)
 
 def fs_patch(name, value):
-    from unittest.mock import patch
     return patch.object(state_runner, name, value)
 
 
 DEFS = re.compile(r"(?m)^(\w+)(?:\([^)]*\))? ==")
 
-# The dedicated probe families are fixed templates rather than random shapes:
-# their universe is intentionally wide (#474), and their hand-written
-# expressions do not carry free-variable sets, so the random-spec shrinking
-# checks do not apply.
 DEDICATED = ("infinite_fn_isfiniteset", "nested_poisoned_fold", "wide_collection_chain")
 
 
@@ -52,9 +52,6 @@ class ExpectedExpression(unittest.TestCase):
 
 class ExpressionContract(unittest.TestCase):
     def test_incomplete_output_is_not_an_evaluation_error(self):
-        from tempfile import TemporaryDirectory
-        from types import SimpleNamespace
-        from unittest.mock import patch
         for output, code in (("tlx: internal error: panic", 101), ("", 0), ("Error: partial", -9)):
             with self.subTest(code=code), TemporaryDirectory() as work:
                 runner = fx_runner.Runner(SimpleNamespace(keep=False), work)
@@ -72,7 +69,6 @@ class ExpressionContract(unittest.TestCase):
         self.assertEqual(classify(('ok', '1'), ('ok', '2')), "value")
 
     def state_result(self, compiled, interpreted, expected=None, codes=(10, 12)):
-        from unittest.mock import patch
         runner = fx_runner.Runner(None, "/nonexistent")
         with patch.object(runner, "state_run", side_effect=[(compiled, codes[0], {}), (interpreted, codes[1], {})]):
             return runner.eval_state("compile", [(None, "inv", expected, 1)], "")[0]
@@ -112,34 +108,27 @@ class Generator(unittest.TestCase):
             defs = set(DEFS.findall(tla))
             names = [v for v, _ in s.vars]
             if not s.features.get("wide_collection_chain"):
-                self.assertLessEqual(math.prod(fs_shapes.size(t) for _, t in s.vars), fs_constants.UNIVERSE_CAP)
+                self.assertLessEqual(math.prod(fs_shapes.size(t) for _, t in s.vars), fs_model.UNIVERSE_CAP)
             kinds |= {t[0] for _, t in s.vars}
-            # Every name of the cfg is defined in the module.
             for line in cfg.splitlines():
                 key, *rest = line.split()
                 if key in ("INVARIANT", "PROPERTY", "CONSTRAINT", "ACTION_CONSTRAINT", "VIEW", "SYMMETRY", "SPECIFICATION"):
                     for name in rest:
                         self.assertIn(name, defs, f"{s.name}: {line}")
-            # Init assigns every variable; every action determines every variable.
             init = tla[tla.index("Init =="):tla.index("\n", tla.index("Init ==") + len("Init ==\n") + 1)]
             self.assertTrue(all(f"/\\ {v} " in tla.split("Init ==")[1].split("\nA1")[0] for v in names), s.name)
             for a in s.actions:
                 text = fs_render.render_action(s, a)
                 if a.fn_app and a.fn_app[0] == "named":
-                    # A module-level action function holds the assignments.
                     text += fs_render.fn_def(s, a)
                 for v in names:
                     through_instance = s.instance and s.instance[0] == v and ("I!Same" in text or "I!Put(" in text)
                     self.assertTrue(f"{v}'" in text or re.search(rf"UNCHANGED <<[^>]*\b{v}\b", text) or through_instance,
                                     f"{s.name} {a.name} {v}")
-            # Bound identifiers do not clash with variables or definitions.
             bound = set(re.findall(r"\\[AE] (\w+)(?:, (\w+))? \\in", tla)) | set(re.findall(r"LET (\w+)", tla))
             flat = {n for pair in bound for n in (pair if isinstance(pair, tuple) else (pair,)) if n}
             self.assertFalse(flat & (set(names) | {"Init", "Next", "Spec", "vars", "TypeOK", "Pool", "Fields", "View", "Sym"}),
                              s.name)
-            # The printed form of values is tier 3; the one exception is the
-            # dedicated `ToString` refusal probe of #473, which must fail the
-            # same way in both engines rather than compare printed values.
             if not s.features.get("infinite_fn_isfiniteset"):
                 self.assertNotIn("ToString", tla)
             self.assertEqual("Fair ==" in tla, bool(s.live and s.fairness))
@@ -223,9 +212,6 @@ class FuzztlaFamilies(unittest.TestCase):
         for s in probes:
             tla, _ = fs_render.render(s)
             variant = s.features["infinite_fn_isfiniteset"]
-            # The reported #473 shape: the set literal holds functions over an
-            # infinite domain and is not stored (an infinite value cannot be
-            # fingerprinted), so `r' = ...` observes it directly.
             self.assertIn("r' = ", tla, s.name)
             self.assertTrue(any(w in tla for w in ("IsFiniteSet(", "Cardinality(", "ToString(", "m1 \\in ")), (variant, s.name))
             if variant.startswith("is_finite_set_"):
@@ -247,7 +233,6 @@ class FuzztlaFamilies(unittest.TestCase):
             self.assertIn("<<>>[1]" if levels == "Q" else "\\div 0", tla, s.name)
             action = tla[tla.index("A1 =="):tla.index("Next ==")]
             if surface == "primed":
-                # The primed read comes after the assignments it needs.
                 self.assertLess(action.index("v1' = 0"), action.index("(NestedFail)'"), s.name)
             elif surface == "init_enabled":
                 init = tla[tla.index("Init =="):tla.index("A1 ==")]
@@ -269,7 +254,6 @@ class FuzztlaFamilies(unittest.TestCase):
             steps, width, peak, chunk = (int(parts[k]) for k in ("steps", "width", "peak", "chunk"))
             self.assertTrue(10 <= steps <= 40, s.name)
             self.assertTrue(100 <= width <= 300, s.name)
-            # The chunked growth really reaches the requested width.
             self.assertGreaterEqual(peak, width, s.name)
             self.assertGreaterEqual(peak, 1 + (steps - 4) * chunk, s.name)
             self.assertIn(f"1..{chunk} |-> <<step, j>>", tla, s.name)
@@ -277,7 +261,6 @@ class FuzztlaFamilies(unittest.TestCase):
             self.assertIn(f"1..{width}", tla, s.name)
             self.assertIn(f"Len(seq) >= {width}", tla, s.name)
             self.assertIn("INVARIANT Inv1", cfg, s.name)
-            # The linear chain keeps the distinct state count bounded.
             self.assertLessEqual(steps + 1, 50)
 
     def test_inline_action_functions_cover_safe_and_unsafe_shapes(self):
@@ -290,8 +273,6 @@ class FuzztlaFamilies(unittest.TestCase):
         rendered = {arg.render() for w in wraps for arg in w[-1]}
         self.assertTrue(rendered & {"3", "m3", "<<1, 2, 3>>"}, rendered)
         self.assertTrue(rendered - {"3", "m3", "<<1, 2, 3>>"}, rendered)
-        # A named `DefKind::Fn` action function is defined once per module and
-        # applied by the action; the definition body never applies itself.
         named = [s for s in self.sweep(240) if any(a.fn_app and a.fn_app[0] == "named" for a in s.actions)]
         self.assertTrue(named)
         for s in named:
@@ -421,7 +402,6 @@ class Comparison(unittest.TestCase):
     def test_tiers(self):
         self.assertEqual(fs_judgment.judge("", "S", self.WANT, self.got(), 1, {}), ([], ""))
         self.assertEqual(fs_judgment.judge("", "S", self.WANT, self.got(distinct=6), 1, {})[0], ["distinct"])
-        # Several workers: counts after a stop race; differing names need trace validation.
         self.assertEqual(fs_judgment.judge("", "S", self.WANT, self.got(distinct=6, depth=2), 4, {})[0], [])
         self.assertEqual(fs_judgment.judge("", "S", self.WANT, self.got(violated="Inv2"), 4, {})[0], ["violated"])
         self.assertEqual(fs_judgment.judge("", "S", self.WANT, self.got(result="deadlock", violated=None), 1, {})[0][0], "result")
@@ -437,8 +417,6 @@ class Comparison(unittest.TestCase):
         self.assertEqual(fs_judgment.judge("", "S", self.WANT, other, 1, {}, interp=True), ([], ""))
 
     def test_unnamed_liveness_requires_view_or_symmetry(self):
-        from tempfile import TemporaryDirectory
-        from unittest.mock import patch
         want = {"result": "liveness failure", "violated": None, "distinct": 3, "generated": 5, "depth": 2, "exit": 12,
                 "trace": [("1: <Initial predicate>", "/\\ x = 0")], "lasso": ([[("x", "0")]], 1)}
         got = {**want, "out": ""}
@@ -452,10 +430,8 @@ class Comparison(unittest.TestCase):
             write_cfg("WithView", "SPECIFICATION Spec\nVIEW View\nPROPERTY Prop\n")
             write_cfg("WithSym", "SPECIFICATION Spec\nSYMMETRY Sym\nPROPERTY Prop\n")
 
-            # Refusal: plain cfg (or commented VIEW/SYMMETRY) rejects unnamed liveness verdict.
             for name in ("Plain", "Commented"):
                 self.assertEqual(fs_judgment.judge(root, name, want, got, 1, {})[0], ["violated"], name)
-            # Repair: naming the violated property passes scalar comparison and triggers tracecheck.
             named = {**got, "violated": "Prop"}
             with patch.object(tracecheck, "check_against", return_value=("valid", "")) as check:
                 self.assertEqual(fs_judgment.judge(root, "Plain", want, named, 1, {}), ([], "trace differs, valid"))
@@ -478,7 +454,6 @@ class Comparison(unittest.TestCase):
         self.assertIsNone(fs_judgment.known_issue("", "", "compile", "VIEW View", ["generated"]))
 
     def test_several_workers_rejects_different_levels(self):
-        from unittest.mock import patch
         runner = fs_runner.Runner(None, "tlx", "/nonexistent")
         got = {"result": "deadlock", "violated": None, "depth": 2,
                "lasso": ([[("x", "0")]], None)}
@@ -494,7 +469,6 @@ class Comparison(unittest.TestCase):
         got = self.got(result="property failure", violated="AP", depth=2,
                        lasso=([[("x", "0")], [("x", "1")]], None))
         with fs_patch("run_tlc", lambda *a, **k: (None, None, 0)):
-            from unittest.mock import patch
             with patch.object(tracecheck, "read", return_value="SPECIFICATION Spec"), \
                  patch.object(tracecheck, "check", return_value=("invalid", "not a behavior")):
                 self.assertEqual(runner.several_workers("d", "S", want, got, 4, ["result", "violated"], "")[0],
@@ -534,7 +508,7 @@ class Comparison(unittest.TestCase):
 
     def test_mode_variants(self):
         for name in ("F1_2", "F3_59", "F8_15"):
-            for mode in fs_constants.MODES:
+            for mode in fs_model.MODES:
                 flags, env, workers = fs_runner.mode_variant(name, mode)
                 self.assertEqual(fs_runner.mode_variant(name, mode), (flags, env, workers))
                 self.assertEqual(workers, 4 if mode == "w4" else workers)
@@ -551,7 +525,6 @@ class Comparison(unittest.TestCase):
             self.assertEqual(sflags[-5:], ["num=6", "-depth", "16", "-seed", "1"])
             self.assertIn(sflags[-6], ("-simulate", "-generate"))
 
-        # Deterministic rotations reach every paranoid, default, and simulate variant.
         paranoid_envs = [fs_runner.mode_variant(f"F1_{i}", "paranoid")[1] for i in range(64)]
         self.assertIn({"TLX_PARANOID": "1", "TLX_LIVE_CHECK_FIRST": "2"}, paranoid_envs)
         self.assertIn({"TLX_PARANOID": "1", "TLX_JIT": "1"}, paranoid_envs)
@@ -570,24 +543,17 @@ class Comparison(unittest.TestCase):
         })
 
     def test_default_mode_judgment(self):
-        from tempfile import TemporaryDirectory
-        from unittest.mock import patch
         want_ok = {"result": "success", "distinct": 10, "generated": 20, "depth": 4, "exit": 0}
-        # Reduced counts pass in default mode when optimizations are recorded.
         got_sym = {**want_ok, "distinct": 3, "generated": 6, "out": "",
                    "optimizations": ["symmetry Permutations(S) (proven; safety checks only)"]}
         self.assertEqual(fs_judgment.judge("", "S", want_ok, got_sym, 1, {}, mode="default"), ([], ""))
-        # Without -tlc, default mode may skip redundant generated transitions even with no state reduction,
-        # while still checking distinct/depth when no reduction applied.
         got_unreduced = {**want_ok, "generated": 12, "out": "", "optimizations": []}
         self.assertEqual(fs_judgment.judge("", "S", want_ok, got_unreduced, 1, {}, mode="default"), ([], ""))
         self.assertEqual(fs_judgment.judge("", "S", want_ok, {**got_unreduced, "distinct": 9}, 1, {}, mode="default")[0],
                          ["distinct"])
-        # Refusal: bogus verdict in default mode fails even with optimizations.
         got_bogus = {**got_sym, "result": "safety failure", "violated": "Inv1",
                      "trace": [("1: <Initial predicate>", "/\\ x = 0")], "lasso": ([[("x", "0")]], None)}
         self.assertEqual(fs_judgment.judge("", "S", want_ok, got_bogus, 1, {}, mode="default")[0], ["result", "violated"])
-        # Refusal: differing trace in default mode is checked via tracecheck.
         with TemporaryDirectory() as root:
             with open(os.path.join(root, "S.cfg"), "w") as f:
                 f.write("SPECIFICATION Spec\nINVARIANT Inv1\n")
@@ -600,8 +566,6 @@ class Comparison(unittest.TestCase):
                 self.assertEqual(fs_judgment.judge(root, "S", self.WANT, other, 1, {}, mode="default"), ([], "trace differs, valid"))
 
     def test_simulate_mode_judgment(self):
-        from tempfile import TemporaryDirectory
-        from unittest.mock import patch
         want_ok = {"result": "success", "distinct": 10, "generated": 20, "depth": 4, "exit": 0}
         want_deep_viol = {**self.WANT, "depth": 8}
         want_startup_err = {"result": "error", "depth": None, "exit": 10}
@@ -609,8 +573,6 @@ class Comparison(unittest.TestCase):
         want_next_err = {"result": "error", "depth": 1, "exit": 10}
         got_ok = {"result": "success", "exit": 0, "out": ""}
 
-        # Passing controls: incomplete walk reports success on BFS-success, deep violation, Next error,
-        # tautology error, or liveness-predicate Init error (unsampled initial state).
         self.assertEqual(fs_judgment.judge("", "S", want_ok, got_ok, 1, {}, mode="simulate"), ([], ""))
         self.assertEqual(fs_judgment.judge("", "S", want_deep_viol, got_ok, 1, {}, mode="simulate"), ([], ""))
         self.assertEqual(
@@ -630,19 +592,16 @@ class Comparison(unittest.TestCase):
             ([], ""),
         )
 
-        # Refusals: simulation missing a startup or Init error fails.
         self.assertEqual(fs_judgment.judge("", "S", want_startup_err, got_ok, 1, {}, mode="simulate")[0], ["result"])
         self.assertEqual(
             fs_judgment.judge("", "S", want_init_err, got_ok, 1, {}, mode="simulate",
                      tlc_out="While working on the initial state:\nError: div by 0")[0],
             ["result"],
         )
-        # Refusal: simulation reporting an error on a BFS-success spec fails.
         self.assertEqual(
             fs_judgment.judge("", "S", want_ok, {"result": "error", "exit": 10, "out": "Error: div"}, 1, {}, mode="simulate")[0],
             ["result"],
         )
-        # Control + refusal: empty initial state set (BFS distinct=0) allows simulation's empty-init error only.
         empty_init_err = {"result": "error", "exit": 255,
                           "out": "Error: There is no state satisfying the initial state predicate and the state-constraint(s)."}
         self.assertEqual(
@@ -665,43 +624,36 @@ class Comparison(unittest.TestCase):
             write_cfg("WithView", "SPECIFICATION Spec\nVIEW V\n")
             write_cfg("LivePlain", "SPECIFICATION Spec\nPROPERTY Prop\n")
 
-            # Passing control: VIEW evaluation error during BFS doInit legitimately succeeds in simulation.
             self.assertEqual(
                 fs_judgment.judge(root, "WithView", want_init_err, got_ok, 1, {}, mode="simulate",
                          tlc_out="While working on the initial state:\nError: div by 0"),
                 ([], ""),
             )
 
-            # Refusal: simulation reporting a safety violation on a BFS-success spec fails.
             got_viol = self.got()
             self.assertEqual(fs_judgment.judge(root, "Plain", want_ok, got_viol, 1, {}, mode="simulate")[0], ["result"])
 
-            # Refusal: deadlock without CONSTRAINT on BFS-success fails.
             got_dead = {"result": "deadlock", "violated": None, "exit": 11, "out": "",
                         "trace": [("1: <Initial predicate>", "/\\ x = 0")], "lasso": ([[("x", "0")]], None)}
             self.assertEqual(fs_judgment.judge(root, "Plain", want_ok, got_dead, 1, {}, mode="simulate")[0], ["result"])
 
-            # Refusal: deadlock when CHECK_DEADLOCK FALSE is declared fails even with CONSTRAINT.
             self.assertEqual(
                 fs_judgment.judge(root, "NoDeadlockConstrained", want_ok, got_dead, 1, {}, mode="simulate")[0],
                 ["result"],
             )
 
-            # Control + refusal: deadlock WITH CONSTRAINT on BFS-success requires tracecheck(..., simulation=True).
             with patch.object(tracecheck, "check", return_value=("valid", "")) as check:
                 self.assertEqual(fs_judgment.judge(root, "Constrained", want_ok, got_dead, 1, {}, mode="simulate")[0], [])
             self.assertTrue(check.call_args.kwargs["simulation"])
             with patch.object(tracecheck, "check", return_value=("invalid", "has enabled step")):
                 self.assertEqual(fs_judgment.judge(root, "Constrained", want_ok, got_dead, 1, {}, mode="simulate")[0], ["trace"])
 
-            # Refusal: invalid differing violation on a failing BFS spec fails; valid passes.
             got_other = self.got(violated="Inv2", trace=[("1: <Initial predicate>", "/\\ x = 1")])
             with patch.object(tracecheck, "check", return_value=("invalid", "not violated")):
                 self.assertEqual(fs_judgment.judge(root, "Plain", want_deep_viol, got_other, 1, {}, mode="simulate")[0], ["trace"])
             with patch.object(tracecheck, "check", return_value=("valid", "")):
                 self.assertEqual(fs_judgment.judge(root, "Plain", want_deep_viol, got_other, 1, {}, mode="simulate")[0], [])
 
-            # Refusal: unnamed liveness violation without VIEW/SYMMETRY fails.
             got_unnamed_live = {"result": "liveness failure", "violated": None, "exit": 12, "out": "",
                                 "trace": [("1: <Initial predicate>", "/\\ x = 0")], "lasso": ([[("x", "0")]], 1)}
             self.assertEqual(
@@ -710,7 +662,6 @@ class Comparison(unittest.TestCase):
                 ["violated"],
             )
 
-            # Refusals: malformed counterexample shapes fail instead of passing as tracecheck "unchecked".
             want_live = {"result": "liveness failure", "violated": "Prop",
                          "trace": [("1: <Initial predicate>", "/\\ x = 0")], "lasso": ([[("x", "0")]], 1)}
             malformed_live_no_loop = {"result": "liveness failure", "violated": "Prop", "exit": 12, "out": "",
@@ -759,7 +710,6 @@ class CampaignBoundaries(unittest.TestCase):
     """Synthetic campaigns only: no checker, Java, build or cloud calls."""
 
     def args(self, **kw):
-        from types import SimpleNamespace
         return SimpleNamespace(**{**dict(minutes=0, start=3, count=1, jobs=1, keep=False,
                                         verbose=False, shrink_known=False, shrink=3,
                                         shrink_minutes=2, save=False), **kw})
@@ -768,10 +718,6 @@ class CampaignBoundaries(unittest.TestCase):
         return {"seed": 17, "modes": ["interp"], "specs": [], "findings": [], "stats": {}}
 
     def test_generation_judgments_and_partial_artifacts(self):
-        import contextlib, io, tempfile
-        from pathlib import Path
-        from unittest.mock import patch
-        from modelcheck.fuzz_spec import campaign
         variants = [("pass", {}, "pass", 0),
                     ("xfail", {"interp": {"diffs": ["result"], "known": ["D-29", "documented"],
                                            "note": "", "tlx": {}}}, "xfail", 0),
@@ -810,9 +756,6 @@ class CampaignBoundaries(unittest.TestCase):
                 self.assertEqual(list(scratch.iterdir()), [])
 
     def test_expired_campaign_admits_no_spec(self):
-        import contextlib, io, tempfile
-        from unittest.mock import patch
-        from modelcheck.fuzz_spec import campaign
         with tempfile.TemporaryDirectory() as work:
             runner = fs_runner.Runner(None, "unused", work)
             with patch.object(campaign, "SpecGen") as generator, patch.object(runner, "check") as child, \
@@ -826,9 +769,6 @@ class CampaignBoundaries(unittest.TestCase):
             self.assertNotEqual(result["exit_code"], 0)
 
     def test_shrink_selection_order_and_signature_quota(self):
-        from unittest.mock import patch
-        from modelcheck.fuzz_spec import minimization
-        import contextlib, io
         spec = fs_generation.SpecGen(17, 3).spec()
         other = spec.clone()
         other.name = "F17_7"
@@ -850,9 +790,6 @@ class CampaignBoundaries(unittest.TestCase):
 
     def test_minimized_timeout_keeps_spec_without_publishing_regression(self):
         import tempfile
-        from pathlib import Path
-        from unittest.mock import patch
-        from modelcheck.fuzz_spec import minimization
         spec = fs_generation.SpecGen(17, 3).spec()
         finding = {"spec": spec, "mode": "interp", "diffs": ["distinct"]}
         with tempfile.TemporaryDirectory() as work:
@@ -872,9 +809,6 @@ class CampaignBoundaries(unittest.TestCase):
             save.assert_not_called()
 
     def test_saved_artifact_and_report_bytes(self):
-        import tempfile, json
-        from pathlib import Path
-        from modelcheck.fuzz_spec import artifacts
         with tempfile.TemporaryDirectory() as work:
             src, dest = Path(work) / "src", Path(work) / "saved"
             spec = fs_generation.SpecGen(17, 3).spec()

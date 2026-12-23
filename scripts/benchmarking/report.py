@@ -110,10 +110,6 @@ def compare_runs(ra, rb, *, metric="wall", threshold=0.05, max_noise=0.05, min_d
 
 
 
-def table_cells(line):
-    return [c.strip() for c in line.strip().strip("|").split("|")]
-
-
 def best(rs):
     """The run with the least wall time (timeouts last)."""
     return min(rs, key=lambda r: (r.get("result") == "timeout", r.get("wall_s") or 0))

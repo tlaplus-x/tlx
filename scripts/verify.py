@@ -105,6 +105,7 @@ from pathlib import Path
 from check_imports import module_imports
 from oracle import REFRESH_ORACLES_HINT
 from tlc import compile_fallback
+from harness.git import run as run_git
 from tlxlib import (ROOT, DEFAULT_JOBS, build_worktree_binary, git, fmt_secs, tlx_env, run_proc,
                     expected_match, TEST_LINE, read_case_report)
 
@@ -235,8 +236,8 @@ class Checkout:
 
     def populate(self, here):
         if here:
-            out = subprocess.run(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=ROOT,
-                                 check=True, capture_output=True).stdout.decode()
+            out = run_git("ls-files", "--others", "--exclude-standard", "-z", cwd=ROOT,
+                          check=True, text=False).stdout.decode()
             for f in filter(None, out.split("\0")):
                 dst = os.path.join(self.path, f)
                 os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -252,7 +253,7 @@ class Checkout:
         if self.keep:
             print(f"worktree kept: {self.path}  (remove with: git worktree remove --force {self.path})")
             return
-        subprocess.run(["git", "worktree", "remove", "--force", self.path], cwd=ROOT, capture_output=True)
+        run_git("worktree", "remove", "--force", self.path, cwd=ROOT)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 

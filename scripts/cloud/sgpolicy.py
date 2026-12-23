@@ -180,3 +180,17 @@ def allow_ssh_ingress(rules, want, owner, *, add=None, limit=None, count=None, l
     """The recovery widening of the shared ssh group for this machine's address."""
     return _apply_ssh_ingress(rules, want, owner, limit=limit, count=count, add=add,
                               launch=False, log=log, warning=warning)
+
+
+def require_ssh_group(group, region, group_name):
+    """The provider's own tagged ssh group, or the shared missing-group refusal."""
+    if not group:
+        raise InfraError(f"security group {group_name} does not exist in {region}; create it before ssh can work")
+    return group
+
+
+def allow_ssh_note(group, ips, change):
+    """The result line `allow_ssh` returns after one add-only recovery reconcile."""
+    missing = change.missing
+    return (f"security group {group}: ssh allowed from {', '.join(ips)} "
+            + (f"({len(missing)} new rule(s))" if missing else "(rules already present)"))

@@ -56,9 +56,6 @@ def dead_target(document, target):
 
 def tracked_documents():
     listed = subprocess.run(['git', 'ls-files'], cwd=ROOT, capture_output=True, text=True, check=True)
-    # The *released* documents: one the release does not carry is read in no
-    # checkout that has its targets either, so its links say nothing about a
-    # fresh clone.
     return sorted(p for p in listed.stdout.split('\n')
                   if p.endswith('.md') and not unshipped.covers(p))
 
@@ -77,7 +74,6 @@ class ReportEvidence(unittest.TestCase):
         tc = record(tool='tlc', mode='-tlc', revision=None, tlc_version='1813307', workers=1, id='tlc1')
         tx['baseline'] = tc['id']
         text = performance_doc.render([tx, tc], {'models': []})
-        # The record is named - revision, instance, date and the store file ...
         self.assertIn('../bench/records/', text)
         self.assertIn('../bench/tlc-baselines/', text)
         self.assertIn('](../bench/records/', text)
@@ -97,23 +93,14 @@ class ReportEvidence(unittest.TestCase):
         self.assertEqual(broken, [], 'documents link measurement files the release does not carry')
 
     def test_the_rule_refuses_a_link_into_the_unshipped_set(self):
-        # Known-bad control for the shared set: a set that stopped covering the
-        # store or the harness would make the assertion above vacuous, and this
-        # is the run that says so.
         self.assertTrue(unshipped.covers(dead_target('docs/performance.md', '../work/archive/a.json')))
         self.assertFalse(unshipped.covers(dead_target('docs/performance.md', '../bench/records/a.json')))
         self.assertTrue(unshipped.covers(dead_target('docs/testing.md', '../harness/merge_gate.py')))
-        # A third family, so the control is not only the store and the harness.
-        # The notes' own evidence used to be this case; on 2026-10-10 it moved
-        # out of the repository entirely (to `work/notes/`), so it is no longer
-        # part of the set and the agent files are the third entry instead.
         self.assertTrue(unshipped.covers(dead_target('docs/testing.md', '../.agents/skills/x.md')))
         self.assertFalse(unshipped.covers(dead_target('docs/testing.md', '../scripts/bench.py')))
         self.assertFalse(unshipped.covers(dead_target('docs/testing.md', '../scripts/harness/git.py')))
 
     def test_the_generated_report_links_the_current_store(self):
-        # The committed bytes, not a render: this catches a report regenerated
-        # before the evidence form changed and committed as it was.
         text = (ROOT / 'docs/performance.md').read_text(encoding='utf-8')
         self.assertIn('](../bench/records/', text)
         self.assertIn('](../bench/tlc-baselines/', text)

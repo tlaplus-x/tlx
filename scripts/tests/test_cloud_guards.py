@@ -1,4 +1,6 @@
 """Cloud and local load policies: fake providers, no network."""
+import argparse
+from benchmarking import bench_profile, cli
 import unittest.mock
 import contextlib, concurrent.futures, io, json, os, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
@@ -55,7 +57,6 @@ class CloudGuards(unittest.TestCase):
                     entry["instance"] = iid
             self.assertEqual(ledger.recent_launches("owner"), 3)
             self.assertEqual(ledger.recent_launches("other"), 0)
-            # Short <=60m launches did not consume the 180m grant.
             with ledger.launch("owner", long_a, offer) as entry:
                 entry["instance"] = "i4"
             with self.assertRaises(cloud_config.CloudStop):
@@ -77,7 +78,6 @@ class CloudGuards(unittest.TestCase):
             self.assertIn("--reason", str(raised.exception))
             with self.assertRaises(cloud_config.CloudStop):
                 ledger.grant("owner", "a named heavy job", minutes=cloud.MAX_LONG_GRANT_MINUTES + 1)
-            # a ten-hour lane also costs more than the base cap, so the grant carries its budget
             row = ledger.grant("owner", "named heavy TLC oracle lane", minutes=600, budget_cny=20)
             self.assertEqual((row["minutes"], row["budget_cny"]), (600, 20))
             a = cloud.parse_args(["--max-minutes", "600"])
@@ -250,23 +250,15 @@ class LocalGuards(unittest.TestCase):
         self.assertFalse(tlxlib.heap_pinned([]))
 
     def test_measured_tlc_keeps_the_jvm_default_heap(self):
-        # The collected baselines and the oracle measure TLC at the JVM's
-        # default heap; `tlc_heap`'s 4 GB local default must not reach them.
         self.assertEqual(tlcbase.measured_jvm_options([]), [tlxlib.TLC_JVM_DEFAULT_HEAP])
         cmd = tlxlib.tlc_heap(tlc.tlc_cmd("M.tla", [], [], [tlcbase.TLC_MS_PROP, *tlcbase.measured_jvm_options([])]))
         self.assertEqual([x for x in cmd if x.startswith("-Xmx")], [])
-        # An explicitly measured heap wins, and then carries no default-heap marker.
         self.assertEqual(tlcbase.measured_jvm_options(["-Xmx6g"]), ["-Xmx6g"])
         self.assertEqual(tlcbase.measured_jvm_options(["-Xmx6g"], default_heap=False), ["-Xmx6g"])
         cmd = tlxlib.tlc_heap(tlc.tlc_cmd("M.tla", [], [], [tlcbase.TLC_MS_PROP, *tlcbase.measured_jvm_options(["-Xmx6g"])]))
         self.assertEqual([x for x in cmd if x.startswith("-Xmx")], ["-Xmx6g"])
 
     def test_tlcbase_measures_at_the_default_heap_under_one_key(self):
-        # The baseline key commits to the caller's heap request (none = the JVM
-        # default) and never to the marker, so the stored default-heap
-        # baselines stay reusable and a pinned-heap run cannot satisfy them.
-        # `cached_tlc` is authoritative in `benchmarking.baselines`, so patch
-        # the library module.
         import benchmarking.baselines
         model = {"id": "M", "tla": "M.tla", "cfg": "M.cfg"}
         keys = []
@@ -279,7 +271,6 @@ class LocalGuards(unittest.TestCase):
         self.assertNotIn(tlxlib.TLC_JVM_DEFAULT_HEAP, json.dumps(keys))
 
     def test_tlcbase_header_records_the_heap_policy(self):
-        import argparse
         with tempfile.TemporaryDirectory() as tmp:
             out = os.path.join(tmp, "tlc.json")
             model = {"id": "M", "tla": "M.tla", "cfg": "M.cfg", "source": "fixture"}
@@ -310,8 +301,6 @@ class LocalGuards(unittest.TestCase):
                     tlxlib.check_tlc_model(cmd, os.path.dirname(spec))
                 with self.assertRaisesRegex(SystemExit, "STOP:.*heavy"):
                     tlxlib.check_tlc_model(["java", "tlc2.TLC", "-config", "big", spec[:-4]], os.path.dirname(spec))
-                # Broad Exception handlers in corpus.py must not turn a guard
-                # refusal into a cached semantic oracle or a successful exit.
                 with self.assertRaises(SystemExit):
                     try:
                         tlxlib.check_tlc_model(cmd, os.path.dirname(spec))
@@ -365,7 +354,6 @@ class LocalGuards(unittest.TestCase):
                     tlxlib.run_proc(["java", "tlc2.TLC", "Spec.tla"], .1)
                 self.assertIn("-Xmx4g", run.call_args.args[0])
                 self.assertEqual(len(run.call_args.kwargs["pass_fds"]), 1)
-            # Both locks must be available again after timeout cleanup.
             with tlxlib.tlc_slot(), tlxlib.tlc_slot():
                 pass
 
@@ -382,7 +370,6 @@ class LocalGuards(unittest.TestCase):
 
 class HarnessUpload(unittest.TestCase):
     def test_the_whole_harness_is_uploaded(self):
-        # A partial overlay (bench.py without bench_profile.py) crashed a cloud run.
         names = [os.path.basename(p) for p in cloud_staging.harness_files()]
         for required in ("bench.py", "bench_profile.py", "bench_suite.py", "verify.py", "tlxlib.py", "corpus.py", "tlc.py"):
             self.assertIn(required, names)
@@ -410,8 +397,6 @@ class HarnessUpload(unittest.TestCase):
             self.assertFalse(any("__pycache__" in f for f in files))
 
     def test_checked_forwards_extra_run_keywords(self):
-        # The upload passes cwd= so rsync's -R resolves source-relative paths
-        # from the repository root.
         m = Mock()
         m.run.return_value = Mock(returncode=0, stdout="done\n", stderr="")
         self.assertEqual(cloud_staging.checked(m, ["rsync"], "upload", cwd="/repo"), "done")
@@ -423,8 +408,6 @@ class HarnessUpload(unittest.TestCase):
 
 class ProfilePreflightOptions(unittest.TestCase):
     def test_profile_preflight_accepts_the_options_bench_adds_to_every_subcommand(self):
-        # The preflight parser lacked --deadline-min/--deadline-at/--smoke (audit 2026-10-07).
-        from benchmarking import bench_profile
         with unittest.mock.patch.object(bench_profile, "resolve", return_value={}):
             a = cloud.parse_args(["--provider", "tencent", "--bench", "profile --models A --deadline-min 5 --smoke"])
         self.assertEqual(len(a.bench), 1)
@@ -433,8 +416,6 @@ class ProfilePreflightOptions(unittest.TestCase):
         # One parser for the entry point and the preflight (HARNESS-02): the
         # preflight must go through bench.py's parser owner, not a copy of the
         # profile subparser that drifts from it.
-        from benchmarking import cli
-        from benchmarking import bench_profile
         with unittest.mock.patch.object(bench_profile, "resolve", return_value={}) as resolve, \
              unittest.mock.patch.object(cli, "parse_args", wraps=cli.parse_args) as parse:
             cloud.parse_args(["--provider", "tencent", "--bench", "profile --models A --deadline-min 5"])
@@ -447,17 +428,12 @@ class ProfilePreflightOptions(unittest.TestCase):
         --deadline-min 5` (exit 2, "unrecognized arguments") although bench.py itself
         accepts it. Kept as the reproduction, not as the fix.
         """
-        import argparse
-        from benchmarking import bench_profile
-        from benchmarking import cli
         hand_built = argparse.ArgumentParser(prog="bench.py profile")
         bench_profile.add_args(hand_built)
         with self.assertRaises(SystemExit) as refused, contextlib.redirect_stderr(io.StringIO()) as stderr:
             hand_built.parse_args(["--models", "A", "--deadline-min", "5"])
         self.assertEqual(refused.exception.code, 2)
         self.assertIn("unrecognized arguments: --deadline-min", stderr.getvalue())
-        # The execution parser accepts the same command, which is what the preflight
-        # now runs (the shared flags reach every subcommand).
         _, options = cli.parse_args(["profile", "--models", "A", "--deadline-min", "5"])
         self.assertEqual((options.cmd, options.models, options.deadline_min), ("profile", "A", 5.0))
 

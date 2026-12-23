@@ -83,7 +83,14 @@ def main():
                          "well-formed but stale (a result a staging fix changes) is not a failure")
     a = ap.parse_args()
     ms, name = select(a)
-    ms = by_id(ms, a.ids)
+    try:
+        ms = by_id(ms, a.ids)
+    except SystemExit as error:
+        print(str(error), file=sys.stderr)
+        sys.exit(2)
+    if not ms:
+        print("corpus.py tlc: no model selected", file=sys.stderr)
+        sys.exit(2)
     if a.tlc_heap:
         # (Several TLC JVMs at a time: the JVM's default heap is a quarter of
         # the physical memory each, and together they can exhaust it.)
@@ -95,6 +102,8 @@ def main():
         for m in ms:
             print(f'{m["id"]:60} {m["runtime"]:>9} {m["result"] or "-":16} {m["distinct"]}')
         print(len(ms), "models", file=sys.stderr)
+        if not ms:
+            sys.exit(2)
         return
     path = os.path.join(OUT, f"{name}.json")
     if os.path.exists(path):
@@ -127,6 +136,9 @@ def main():
 
     if a.only_failed:
         ms = [m for m in ms if issue({**prev.get(m["id"], {}), **m}) or not prev.get(m["id"], {}).get("provenance")]
+        if not ms:
+            print("corpus.py tlc: no model selected after --only-failed", file=sys.stderr)
+            sys.exit(2)
     with ThreadPoolExecutor(a.j) as ex:
         list(ex.map(one, ms))
     bad = [m["id"] for m in ms if issue(prev[m["id"]])]
