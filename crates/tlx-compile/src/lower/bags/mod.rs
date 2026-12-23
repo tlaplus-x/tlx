@@ -586,102 +586,84 @@ impl Lowerer<'_> {
         if self.is_literal_op(&op, env) {
             return None;
         }
-        let mark = self.frame.snapshot();
-        let bl = self.expr(bag_hir, env, st);
-        let Some((bl, info)) = self.as_map_bag(bl, None) else {
-            self.frame.restore(mark);
-            return None;
-        };
-        let (bs, b_bind) = self.share(bl);
-        // Must iterate keys in EXACT TLC domain order (pure = false).
-        let Some((keys_src, ety)) = self.bag_keys_iter(bs.clone(), &info, false) else {
-            self.frame.restore(mark);
-            return None;
-        };
-        let b_expr = match target {
-            Some(sid) => self.expr_into(base_hir, env, st, sid),
-            None => self.expr(base_hir, env, st),
-        };
-        let acc_ty = match target {
-            Some(sid) => match self.typing.shape(sid) {
-                Shape::Int { .. } => Ty::Int,
-                Shape::Bool => Ty::Bool,
-                _ => Ty::Enc(sid),
-            },
-            None => match (b_expr.ty, &*b_expr.kind) {
-                (Ty::Int, _) | (Ty::Val, ExprKind::Const(Value::Int(_))) => Ty::Int,
-                (Ty::Bool, _) | (Ty::Val, ExprKind::Const(Value::Bool(_))) => Ty::Bool,
-                (Ty::Enc(s), _) if matches!(self.typing.shape(s), Shape::Int { .. }) => Ty::Int,
-                (Ty::Enc(s), _) if matches!(self.typing.shape(s), Shape::Bool) => Ty::Bool,
-                (Ty::Enc(s), _) => {
-                    let wide = super::fold::widen_ints(self.typing.shape(s));
-                    Ty::Enc(self.sid(&wide))
+        self.try_speculative(|this| {
+            let bl = this.expr(bag_hir, env, st);
+            let (bl, info) = this.as_map_bag(bl, None)?;
+            let (bs, b_bind) = this.share(bl);
+            // Must iterate keys in EXACT TLC domain order (pure = false).
+            let (keys_src, ety) = this.bag_keys_iter(bs.clone(), &info, false)?;
+            let b_expr = match target {
+                Some(sid) => this.expr_into(base_hir, env, st, sid),
+                None => this.expr(base_hir, env, st),
+            };
+            let acc_ty = match target {
+                Some(sid) => match this.typing.shape(sid) {
+                    Shape::Int { .. } => Ty::Int,
+                    Shape::Bool => Ty::Bool,
+                    _ => Ty::Enc(sid),
+                },
+                None => match (b_expr.ty, &*b_expr.kind) {
+                    (Ty::Int, _) | (Ty::Val, ExprKind::Const(Value::Int(_))) => Ty::Int,
+                    (Ty::Bool, _) | (Ty::Val, ExprKind::Const(Value::Bool(_))) => Ty::Bool,
+                    (Ty::Enc(s), _) if matches!(this.typing.shape(s), Shape::Int { .. }) => Ty::Int,
+                    (Ty::Enc(s), _) if matches!(this.typing.shape(s), Shape::Bool) => Ty::Bool,
+                    (Ty::Enc(s), _) => {
+                        let wide = super::fold::widen_ints(this.typing.shape(s));
+                        Ty::Enc(this.sid(&wide))
+                    }
+                    _ => return None,
+                },
+            };
+            let fit = |this: &mut Self, x: Expr| -> Option<Expr> {
+                match acc_ty {
+                    Ty::Int => this.as_int(x).ok(),
+                    Ty::Bool => this.as_bool(x).ok(),
+                    Ty::Enc(s) => {
+                        let c = this.coerce_enc(x, s);
+                        (!matches!(&*c.kind, ExprKind::Convert(inner) if inner.ty == Ty::Val)).then_some(c)
+                    }
+                    Ty::Val => None,
                 }
-                _ => {
-                    self.frame.restore(mark);
-                    return None;
-                }
-            },
-        };
-        let fit = |this: &mut Self, x: Expr| -> Option<Expr> {
-            match acc_ty {
-                Ty::Int => this.as_int(x).ok(),
-                Ty::Bool => this.as_bool(x).ok(),
-                Ty::Enc(s) => {
-                    let c = this.coerce_enc(x, s);
-                    (!matches!(&*c.kind, ExprKind::Convert(inner) if inner.ty == Ty::Val)).then_some(c)
-                }
-                Ty::Val => None,
-            }
-        };
-        let Some(init) = fit(self, b_expr) else {
-            self.frame.restore(mark);
-            return None;
-        };
-        let outer_acc = self.temp(acc_ty);
-        let key_temp = self.temp(ety);
-        let inner_acc = self.temp(acc_ty);
-        let rep_temp = self.temp(Ty::Int);
-        let Some(count) = self.bag_present_count(bs, &info, temp_ref(ety, key_temp)) else {
-            self.frame.restore(mark);
-            return None;
-        };
-        let into = match acc_ty {
-            Ty::Enc(s) => Some(s),
-            _ => None,
-        };
-        // FoldBag applies `op(acc, d)` — accumulator first, element second.
-        let Some(step_raw) = self.apply_op_lowered(&op, vec![temp_ref(acc_ty, inner_acc), temp_ref(ety, key_temp)], env, st, into) else {
-            self.frame.restore(mark);
-            return None;
-        };
-        let Some(step) = fit(self, step_raw) else {
-            self.frame.restore(mark);
-            return None;
-        };
-        let (cnt, cnt_bind) = self.share(count);
-        let inner = Expr::new(
-            acc_ty,
-            ExprKind::IterFold {
-                acc: inner_acc,
-                init: temp_ref(acc_ty, outer_acc),
-                bind: rep_temp,
-                set: Expr::new(Ty::Val, ExprKind::IntRange(int_lit(1), cnt.clone())),
-                body: step,
-            },
-        );
-        let outer_body = if info.range_lo >= 1 {
-            let_in(cnt_bind, inner)
-        } else {
-            let pos = Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Gt, cnt, int_lit(0)));
-            let fail = Expr::new(acc_ty, ExprKind::Fail("value is not a bag".into()));
-            let_in(cnt_bind, Expr::new(acc_ty, ExprKind::If(pos, inner, fail)))
-        };
-        let folded = Expr::new(acc_ty, ExprKind::IterFold { acc: outer_acc, init, bind: key_temp, set: keys_src, body: outer_body });
-        let out = match target {
-            Some(sid) if folded.ty != Ty::Enc(sid) => self.coerce_enc(folded, sid),
-            _ => folded,
-        };
-        Some(let_in(b_bind, out))
+            };
+            let init = fit(this, b_expr)?;
+            let outer_acc = this.temp(acc_ty);
+            let key_temp = this.temp(ety);
+            let inner_acc = this.temp(acc_ty);
+            let rep_temp = this.temp(Ty::Int);
+            let count = this.bag_present_count(bs, &info, temp_ref(ety, key_temp))?;
+            let into = match acc_ty {
+                Ty::Enc(s) => Some(s),
+                _ => None,
+            };
+            // FoldBag applies `op(acc, d)` — accumulator first, element second.
+            let step_raw = this.with_guarded_branch(true, |this| {
+                this.apply_op_lowered(&op, vec![temp_ref(acc_ty, inner_acc), temp_ref(ety, key_temp)], env, st, into)
+            })?;
+            let step = fit(this, step_raw)?;
+            let (cnt, cnt_bind) = this.share(count);
+            let inner = Expr::new(
+                acc_ty,
+                ExprKind::IterFold {
+                    acc: inner_acc,
+                    init: temp_ref(acc_ty, outer_acc),
+                    bind: rep_temp,
+                    set: Expr::new(Ty::Val, ExprKind::IntRange(int_lit(1), cnt.clone())),
+                    body: step,
+                },
+            );
+            let outer_body = if info.range_lo >= 1 {
+                let_in(cnt_bind, inner)
+            } else {
+                let pos = Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Gt, cnt, int_lit(0)));
+                let fail = Expr::new(acc_ty, ExprKind::Fail("value is not a bag".into()));
+                let_in(cnt_bind, Expr::new(acc_ty, ExprKind::If(pos, inner, fail)))
+            };
+            let folded = Expr::new(acc_ty, ExprKind::IterFold { acc: outer_acc, init, bind: key_temp, set: keys_src, body: outer_body });
+            let out = match target {
+                Some(sid) if folded.ty != Ty::Enc(sid) => this.coerce_enc(folded, sid),
+                _ => folded,
+            };
+            Some(let_in(b_bind, out))
+        })
     }
 }

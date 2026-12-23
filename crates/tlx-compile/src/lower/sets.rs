@@ -979,55 +979,57 @@ impl Lowerer<'_> {
         if !binders::single_binder(b) {
             return None;
         }
-        let s = self.extensional_set_expr(&b.set, &penv, st);
-        let (src, ety) = self.typed_iter_in(s, true);
-        if !src.is_typed_source() {
-            return None;
-        }
-        // TLC constructs `{f(x) : x \in S}` eagerly before deduplication, so
-        // the growth bound applies to the domain size even if the union is small.
-        if self.iter_bound(&src).is_none_or(|n| n as i64 > tlx_value::limits::growth_limit()) {
-            return None;
-        }
-        let t = self.temp(ety);
-        let (env2, check) = self.bind_elem(&b.vars, &temp_ref(ety, t), &penv)?;
-        let raw = match into {
-            Some(sid) => self.expr_into(f, &env2, st, sid),
-            None => self.expr_with_mode(f, &env2, st, mode),
-        };
-        let x = binders::checked(check, raw);
-        let (sid, x) = match into {
-            Some(sid) => {
-                let x = if mode == expr::SetMode::SetExt {
-                    self.strip_set_witness(x)
-                } else if matches!(self.shape_of(x.ty), Some(Shape::Set { witness, .. }) if *witness != tlx_layout::SetWitness::Enumerated)
-                {
-                    return None;
-                } else {
-                    x
-                };
-                let x = self.coerce_enc(x, sid);
-                if x.ty != Ty::Enc(sid) {
-                    return None;
-                }
-                (sid, x)
+        self.try_speculative(|this| {
+            let s = this.extensional_set_expr(&b.set, &penv, st);
+            let (src, ety) = this.typed_iter_in(s, true);
+            if !src.is_typed_source() {
+                return None;
             }
-            None => {
-                let x = if mode == expr::SetMode::SetExt {
-                    self.strip_set_witness(x)
-                } else if matches!(self.shape_of(x.ty), Some(Shape::Set { witness: tlx_layout::SetWitness::Enumerated, .. })) {
-                    x
-                } else {
-                    return None;
-                };
-                let Ty::Enc(sid) = x.ty else { return None };
-                if !self.is_bitset(x.ty) {
-                    return None;
-                }
-                (sid, x)
+            // TLC constructs `{f(x) : x \in S}` eagerly before deduplication, so
+            // the growth bound applies to the domain size even if the union is small.
+            if this.iter_bound(&src).is_none_or(|n| n as i64 > tlx_value::limits::growth_limit()) {
+                return None;
             }
-        };
-        Some(self.within_set_bound(Expr::new(Ty::Enc(sid), ExprKind::UnionFold { bind: t, set: src, body: x })))
+            let t = this.temp(ety);
+            let (env2, check) = this.bind_elem(&b.vars, &temp_ref(ety, t), &penv)?;
+            let raw = this.with_guarded_branch(true, |this| match into {
+                Some(sid) => this.expr_into(f, &env2, st, sid),
+                None => this.expr_with_mode(f, &env2, st, mode),
+            });
+            let x = binders::checked(check, raw);
+            let (sid, x) = match into {
+                Some(sid) => {
+                    let x = if mode == expr::SetMode::SetExt {
+                        this.strip_set_witness(x)
+                    } else if matches!(this.shape_of(x.ty), Some(Shape::Set { witness, .. }) if *witness != tlx_layout::SetWitness::Enumerated)
+                    {
+                        return None;
+                    } else {
+                        x
+                    };
+                    let x = this.coerce_enc(x, sid);
+                    if x.ty != Ty::Enc(sid) {
+                        return None;
+                    }
+                    (sid, x)
+                }
+                None => {
+                    let x = if mode == expr::SetMode::SetExt {
+                        this.strip_set_witness(x)
+                    } else if matches!(this.shape_of(x.ty), Some(Shape::Set { witness: tlx_layout::SetWitness::Enumerated, .. })) {
+                        x
+                    } else {
+                        return None;
+                    };
+                    let Ty::Enc(sid) = x.ty else { return None };
+                    if !this.is_bitset(x.ty) {
+                        return None;
+                    }
+                    (sid, x)
+                }
+            };
+            Some(this.within_set_bound(Expr::new(Ty::Enc(sid), ExprKind::UnionFold { bind: t, set: src, body: x })))
+        })
     }
 
     /// `UNION S` of an encoded set `S` of bitsets with a small element
@@ -1036,34 +1038,36 @@ impl Lowerer<'_> {
     fn big_union_of_bitsets(&mut self, arg: &hir::Expr, env: &LEnv, st: &St, mode: expr::SetMode) -> Option<Expr> {
         const MAX_UNIVERSE: u64 = 256;
         let extensional = mode == expr::SetMode::SetExt;
-        let s = self.expr_with_mode(arg, env, st, mode);
-        let s = self.set_operand(s);
-        let Some(Shape::Set { elem: inner, .. }) = self.shape_of(s.ty).cloned() else { return None };
-        let Shape::Set { elem, witness: inner_witness, .. } = &*inner else { return None };
-        if !extensional && *inner_witness != tlx_layout::SetWitness::Enumerated {
-            return None;
-        }
-        let n = bitset_universe(elem).filter(|&n| n <= MAX_UNIVERSE)?;
-        let (src, ity) = self.typed_iter_in(s, true);
-        if !src.is_typed_source() || ity != Ty::Enc(self.sid(&inner)) {
-            return None;
-        }
-        let rsid = self.sid(&Shape::Set { elem: elem.clone(), max_card: n as usize, witness: tlx_layout::SetWitness::Enumerated });
-        let esid = self.sid(elem);
-        let mut full = vec![0u64; self.words(rsid) as usize];
-        for r in 0..n as usize {
-            full[r / 64] |= 1 << (r % 64);
-        }
-        let (src, bind) = self.share(src);
-        let (u, x) = (self.temp(Ty::Enc(esid)), self.temp(ity));
-        let x_set = if extensional { self.strip_set_witness(temp_ref(ity, x)) } else { temp_ref(ity, x) };
-        let rank = self.bit_rank(&x_set, &temp_ref(Ty::Enc(esid), u), true)?;
-        let member = Expr::new(Ty::Bool, ExprKind::BitMember { set: x_set, rank });
-        let some = Expr::new(Ty::Bool, ExprKind::Exists { bind: x, set: src, body: member });
-        let full = Expr::new(Ty::Enc(rsid), ExprKind::ConstWords(full.into()));
-        let r = Expr::new(Ty::Enc(rsid), ExprKind::Filter { bind: u, set: full, pred: some });
-        // TLC's eager `UNION` appends each distinct element.
-        Some(let_in(bind, self.within_set_bound(r)))
+        self.try_speculative(|this| {
+            let s = this.expr_with_mode(arg, env, st, mode);
+            let s = this.set_operand(s);
+            let Some(Shape::Set { elem: inner, .. }) = this.shape_of(s.ty).cloned() else { return None };
+            let Shape::Set { elem, witness: inner_witness, .. } = &*inner else { return None };
+            if !extensional && *inner_witness != tlx_layout::SetWitness::Enumerated {
+                return None;
+            }
+            let n = bitset_universe(elem).filter(|&n| n <= MAX_UNIVERSE)?;
+            let (src, ity) = this.typed_iter_in(s, true);
+            if !src.is_typed_source() || ity != Ty::Enc(this.sid(&inner)) {
+                return None;
+            }
+            let rsid = this.sid(&Shape::Set { elem: elem.clone(), max_card: n as usize, witness: tlx_layout::SetWitness::Enumerated });
+            let esid = this.sid(elem);
+            let mut full = vec![0u64; this.words(rsid) as usize];
+            for r in 0..n as usize {
+                full[r / 64] |= 1 << (r % 64);
+            }
+            let (src, bind) = this.share(src);
+            let (u, x) = (this.temp(Ty::Enc(esid)), this.temp(ity));
+            let x_set = if extensional { this.strip_set_witness(temp_ref(ity, x)) } else { temp_ref(ity, x) };
+            let rank = this.bit_rank(&x_set, &temp_ref(Ty::Enc(esid), u), true)?;
+            let member = Expr::new(Ty::Bool, ExprKind::BitMember { set: x_set, rank });
+            let some = Expr::new(Ty::Bool, ExprKind::Exists { bind: x, set: src, body: member });
+            let full = Expr::new(Ty::Enc(rsid), ExprKind::ConstWords(full.into()));
+            let r = Expr::new(Ty::Enc(rsid), ExprKind::Filter { bind: u, set: full, pred: some });
+            // TLC's eager `UNION` appends each distinct element.
+            Some(let_in(bind, this.within_set_bound(r)))
+        })
     }
 
     /// `UNION {f(x) : x \in S}` / `UNION {a, b, ...}` for a constant `S`
@@ -1072,76 +1076,87 @@ impl Lowerer<'_> {
     fn big_union_listed(&mut self, arg: &hir::Expr, env: &LEnv, st: &St, mode: expr::SetMode) -> Option<Expr> {
         let extensional = mode.is_extensional();
         let (p, penv) = self.peel(arg, env)?;
-        let mut members = Vec::new();
-        match &*p.kind {
-            H::SetMap { expr: f, bounds } => {
-                let [b] = &bounds[..] else { return None };
-                if !binders::single_binder(b) {
-                    return None;
-                }
-                let dom = self.const_domain(&b.set, &penv, st)?;
-                let elems = consts::with_const_fuel(|| tlx_value::ops::enumerate(&dom)).ok()?;
-                // TLC builds the family first: one append per element, before
-                // the union deduplicates.
-                if elems.is_empty() || elems.len() > 64 || elems.len() as i64 > tlx_value::limits::growth_limit() {
-                    return None;
-                }
-                for x in elems {
-                    let env2 = binders::bind_const(&b.vars, &x, &penv)?;
-                    let m = self.expr_with_mode(f, &env2, st, mode);
-                    if m.ty == Ty::Val && !matches!(&*m.kind, ExprKind::Const(_)) {
+        self.try_speculative(|this| {
+            let mut members = Vec::new();
+            match &*p.kind {
+                H::SetMap { expr: f, bounds } => {
+                    let [b] = &bounds[..] else { return None };
+                    if !binders::single_binder(b) {
                         return None;
                     }
-                    let m = if extensional {
-                        self.strip_set_witness(m)
-                    } else if matches!(self.shape_of(m.ty), Some(Shape::Set { witness, .. }) if *witness != tlx_layout::SetWitness::Enumerated)
-                    {
-                        return None;
-                    } else {
-                        m
-                    };
-                    members.push(m);
-                }
-            }
-            H::SetEnum(es) if !es.is_empty() && es.len() <= 64 => {
-                for e in es {
-                    let m = self.expr_with_mode(e, &penv, st, mode);
-                    let m = if extensional {
-                        self.strip_set_witness(m)
-                    } else if matches!(self.shape_of(m.ty), Some(Shape::Set { witness, .. }) if *witness != tlx_layout::SetWitness::Enumerated)
-                    {
-                        return None;
-                    } else {
-                        m
-                    };
-                    members.push(m);
-                }
-            }
-            _ => return None,
-        }
-        let sid = members.iter().find_map(|m| match m.ty {
-            Ty::Enc(s) if self.is_bitset(m.ty) => Some(s),
-            _ => None,
-        })?;
-        let mut acc: Option<Expr> = None;
-        for m in members {
-            let m = match m.ty {
-                Ty::Enc(s) if s == sid => m,
-                _ => {
-                    let v = typed::const_of(&m)?;
-                    if !typed::const_preserves_lazy(&v, mode) || (!extensional && v.enum_elements().is_none()) {
+                    let dom = this.const_domain(&b.set, &penv, st)?;
+                    let elems = consts::with_const_fuel(|| tlx_value::ops::enumerate(&dom)).ok()?;
+                    // TLC builds the family first: one append per element, before
+                    // the union deduplicates.
+                    if elems.is_empty() || elems.len() > 64 || elems.len() as i64 > tlx_value::limits::growth_limit() {
                         return None;
                     }
-                    self.const_words(&v, sid)?
+                    for (i, x) in elems.into_iter().enumerate() {
+                        if this.expr_unwind {
+                            return None;
+                        }
+                        let env2 = binders::bind_const(&b.vars, &x, &penv)?;
+                        let m = this.with_guarded_branch(i > 0, |this| this.expr_with_mode(f, &env2, st, mode));
+                        if this.expr_unwind || (m.ty == Ty::Val && !matches!(&*m.kind, ExprKind::Const(_))) {
+                            return None;
+                        }
+                        let m = if extensional {
+                            this.strip_set_witness(m)
+                        } else if matches!(this.shape_of(m.ty), Some(Shape::Set { witness, .. }) if *witness != tlx_layout::SetWitness::Enumerated)
+                        {
+                            return None;
+                        } else {
+                            m
+                        };
+                        members.push(m);
+                    }
                 }
-            };
-            acc = Some(match acc {
-                None => m,
-                Some(a) => Expr::new(Ty::Enc(sid), ExprKind::BitSetOp(SetOp::Union, a, m)),
-            });
-        }
-        let acc = self.card_checked(acc?, None);
-        Some(self.within_set_bound(acc))
+                H::SetEnum(es) if !es.is_empty() && es.len() <= 64 => {
+                    for (i, e) in es.iter().enumerate() {
+                        if this.expr_unwind {
+                            return None;
+                        }
+                        let m = this.with_guarded_branch(i > 0, |this| this.expr_with_mode(e, &penv, st, mode));
+                        if this.expr_unwind {
+                            return None;
+                        }
+                        let m = if extensional {
+                            this.strip_set_witness(m)
+                        } else if matches!(this.shape_of(m.ty), Some(Shape::Set { witness, .. }) if *witness != tlx_layout::SetWitness::Enumerated)
+                        {
+                            return None;
+                        } else {
+                            m
+                        };
+                        members.push(m);
+                    }
+                }
+                _ => return None,
+            }
+            let sid = members.iter().find_map(|m| match m.ty {
+                Ty::Enc(s) if this.is_bitset(m.ty) => Some(s),
+                _ => None,
+            })?;
+            let mut acc: Option<Expr> = None;
+            for m in members {
+                let m = match m.ty {
+                    Ty::Enc(s) if s == sid => m,
+                    _ => {
+                        let v = typed::const_of(&m)?;
+                        if !typed::const_preserves_lazy(&v, mode) || (!extensional && v.enum_elements().is_none()) {
+                            return None;
+                        }
+                        this.const_words(&v, sid)?
+                    }
+                };
+                acc = Some(match acc {
+                    None => m,
+                    Some(a) => Expr::new(Ty::Enc(sid), ExprKind::BitSetOp(SetOp::Union, a, m)),
+                });
+            }
+            let acc = this.card_checked(acc?, None);
+            Some(this.within_set_bound(acc))
+        })
     }
 
     /// `{e1, ..., en}` without a target encoding: the elements in a common
@@ -1349,15 +1364,17 @@ impl Lowerer<'_> {
 
     /// `SelectSeq(s, Test)` on an encoded sequence.
     pub(super) fn typed_select_seq(&mut self, s: &hir::Expr, test: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
-        let s = self.expr(s, env, st);
-        let Some(Shape::Seq { elem, .. }) = self.shape_of(s.ty).cloned() else { return None };
-        let op = self.op_arg(test, env).ok()?;
-        let esid = self.sid(&elem);
-        let slot = SlotLayout::of(&elem);
-        let t = self.temp(Ty::Enc(esid));
-        let pred = self.apply_op_to(&op, temp_ref(Ty::Enc(esid), t), env, st)?;
-        let ty = s.ty;
-        Some(Expr::new(ty, ExprKind::SeqFilter { bind: t, seq: s, pred: to_bool(pred), slot }))
+        self.try_speculative(|this| {
+            let s = this.expr(s, env, st);
+            let Some(Shape::Seq { elem, .. }) = this.shape_of(s.ty).cloned() else { return None };
+            let op = this.op_arg(test, env).ok()?;
+            let esid = this.sid(&elem);
+            let slot = SlotLayout::of(&elem);
+            let t = this.temp(Ty::Enc(esid));
+            let pred = this.with_guarded_branch(true, |this| this.apply_op_to(&op, temp_ref(Ty::Enc(esid), t), env, st))?;
+            let ty = s.ty;
+            Some(Expr::new(ty, ExprKind::SeqFilter { bind: t, seq: s, pred: to_bool(pred), slot }))
+        })
     }
 
     /// A one-argument operator (argument) applied to a lowered value.

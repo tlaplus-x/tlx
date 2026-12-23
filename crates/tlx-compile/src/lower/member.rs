@@ -378,8 +378,11 @@ impl Lowerer<'_> {
                 let t = self.temp(xl.ty);
                 let tx = temp_ref(xl.ty, t);
                 let c = self.bool_expr(cond, &senv, st);
-                let a = to_bool(self.member_of(tx.clone(), then, &senv, st));
-                let b = to_bool(self.member_of(tx, els, &senv, st));
+                let (a, b) = self.with_guarded_branch(true, |this| {
+                    let a = to_bool(this.member_of(tx.clone(), then, &senv, st));
+                    let b = to_bool(this.member_of(tx, els, &senv, st));
+                    (a, b)
+                });
                 Some(let_in([(t, xl)], Expr::new(Ty::Bool, ExprKind::If(c, a, b))))
             }
             H::SetFilter { bound, pred } => {
@@ -419,7 +422,7 @@ impl Lowerer<'_> {
                     self.frame.restore(mark);
                     return None;
                 };
-                let p = binders::checked(check, self.bool_expr(pred, &penv, st));
+                let p = binders::checked(check, self.with_guarded_branch(true, |this| this.bool_expr(pred, &penv, st)));
                 if self.expr_unwind {
                     self.frame.restore(mark);
                     return None;
@@ -431,59 +434,61 @@ impl Lowerer<'_> {
                 if !binders::single_binder(b) {
                     return None;
                 }
-                let s = self.expr(&b.set, &senv, st);
-                // A sequence domain is a runtime integer interval, not an
-                // encoded set. Count matching images without materializing
-                // the mapped tuples. Unlike EXISTS, a sum evaluates every
-                // image, retaining errors after an earlier match.
-                if !matches!(self.shape_of(s.ty), Some(Shape::Set { .. })) {
-                    let (source, ety) = self.typed_iter(s);
-                    let bound = self.iter_bound(&source)?;
-                    // TLC's set former appends once per iteration before
-                    // deduplication: answer membership directly only when the
-                    // domain cannot exceed `-maxSetSize`.
-                    if !matches!(&*source.kind, ExprKind::IntRange(..)) || bound > tlx_value::limits::growth_limit() as usize {
+                self.try_speculative(|this| {
+                    let s = this.expr(&b.set, &senv, st);
+                    // A sequence domain is a runtime integer interval, not an
+                    // encoded set. Count matching images without materializing
+                    // the mapped tuples. Unlike EXISTS, a sum evaluates every
+                    // image, retaining errors after an earlier match.
+                    if !matches!(this.shape_of(s.ty), Some(Shape::Set { .. })) {
+                        let (source, ety) = this.typed_iter(s);
+                        let bound = this.iter_bound(&source)?;
+                        // TLC's set former appends once per iteration before
+                        // deduplication: answer membership directly only when the
+                        // domain cannot exceed `-maxSetSize`.
+                        if !matches!(&*source.kind, ExprKind::IntRange(..)) || bound > tlx_value::limits::growth_limit() as usize {
+                            return None;
+                        }
+                        let t = this.iter_temp(ety, &source);
+                        let (menv, check) = this.bind_elem(&b.vars, &temp_ref(ety, t), &senv)?;
+                        // Building the mapped set also compares its images with
+                        // each other. A query (e.g. an untyped model value) can
+                        // compare with every image even when the images cannot
+                        // be sorted together. Keep that normalization error.
+                        if !this.mapped_images_comparable(f, &menv, st) {
+                            return None;
+                        }
+                        let (mut binds, eq) = this.eq_after_eval(x, xenv, f, &menv, st);
+                        let pred = binders::checked(check, to_bool(eq));
+                        let body = Expr::new(Ty::Int, ExprKind::If(pred, int_lit(1), int_lit(0)));
+                        let count = Expr::new(Ty::Int, ExprKind::Fold { product: false, bind: t, set: source, body });
+                        binds.reverse();
+                        return Some(let_in(binds, Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Gt, count, int_lit(0)))));
+                    }
+                    if this.iter_bound(&s).is_none_or(|n| n as i64 > tlx_value::limits::growth_limit()) {
                         return None;
                     }
-                    let t = self.iter_temp(ety, &source);
-                    let (menv, check) = self.bind_elem(&b.vars, &temp_ref(ety, t), &senv)?;
-                    // Building the mapped set also compares its images with
-                    // each other. A query (e.g. an untyped model value) can
-                    // compare with every image even when the images cannot
-                    // be sorted together. Keep that normalization error.
-                    if !self.mapped_images_comparable(f, &menv, st) {
+                    let Some(Shape::Set { elem, .. }) = this.shape_of(s.ty).cloned() else { unreachable!() };
+                    if is_composite_bitset_elem(&elem) {
                         return None;
                     }
-                    let (mut binds, eq) = self.eq_after_eval(x, xenv, f, &menv, st);
+                    let s = this.strip_set_witness(s);
+                    let sty = s.ty;
+                    let esid = this.sid(&elem);
+                    let t = this.temp(Ty::Enc(esid));
+                    let (menv, check) = this.bind_elem(&b.vars, &temp_ref(Ty::Enc(esid), t), &senv)?;
+                    if !this.mapped_images_comparable(f, &menv, st) {
+                        return None;
+                    }
+                    // TLC evaluates `x` before it builds `{f : y \in S}`, so an
+                    // erroring `x` is reported even when S has no element to
+                    // compare with: the filter never runs the equality.
+                    let (mut binds, eq) = this.eq_after_eval(x, xenv, f, &menv, st);
                     let pred = binders::checked(check, to_bool(eq));
-                    let body = Expr::new(Ty::Int, ExprKind::If(pred, int_lit(1), int_lit(0)));
-                    let count = Expr::new(Ty::Int, ExprKind::Fold { product: false, bind: t, set: source, body });
+                    let filtered = Expr::new(sty, ExprKind::Filter { bind: t, set: s, pred });
                     binds.reverse();
-                    return Some(let_in(binds, Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Gt, count, int_lit(0)))));
-                }
-                if self.iter_bound(&s).is_none_or(|n| n as i64 > tlx_value::limits::growth_limit()) {
-                    return None;
-                }
-                let Some(Shape::Set { elem, .. }) = self.shape_of(s.ty).cloned() else { unreachable!() };
-                if is_composite_bitset_elem(&elem) {
-                    return None;
-                }
-                let s = self.strip_set_witness(s);
-                let sty = s.ty;
-                let esid = self.sid(&elem);
-                let t = self.temp(Ty::Enc(esid));
-                let (menv, check) = self.bind_elem(&b.vars, &temp_ref(Ty::Enc(esid), t), &senv)?;
-                if !self.mapped_images_comparable(f, &menv, st) {
-                    return None;
-                }
-                // TLC evaluates `x` before it builds `{f : y \in S}`, so an
-                // erroring `x` is reported even when S has no element to
-                // compare with: the filter never runs the equality.
-                let (mut binds, eq) = self.eq_after_eval(x, xenv, f, &menv, st);
-                let pred = binders::checked(check, to_bool(eq));
-                let filtered = Expr::new(sty, ExprKind::Filter { bind: t, set: s, pred });
-                binds.reverse();
-                Some(let_in(binds, self.nonempty(filtered)?))
+                    Some(let_in(binds, this.nonempty(filtered)?))
+                })
             }
             _ => None,
         }
@@ -798,23 +803,32 @@ impl Lowerer<'_> {
         }
         let x = self.expr(a, aenv, st);
         let (tx, bind) = self.share(x);
-        let y = self.expr_as(b, tx.ty, benv, st);
+        let y = self.with_guarded_branch(true, |this| this.expr_as(b, tx.ty, benv, st));
         (bind.into_iter().collect(), self.typed_eq(tx, y))
     }
 
     /// Images of a mapped sequence domain can be normalized without a
     /// cross-element type error. Tuple images are commonly constructed
     /// without an encoding (log index/term pairs), so inspect their fields.
+    /// Runs as a rollback-only type probe so no temps or materialized
+    /// definitions leak into the caller's frame.
     fn mapped_images_comparable(&mut self, e: &hir::Expr, env: &LEnv, st: &St) -> bool {
         if let H::Tuple(parts) = &*e.kind {
             return parts.iter().all(|p| self.mapped_images_comparable(p, env, st));
         }
-        let x = self.expr(e, env, st);
-        match x.ty {
-            Ty::Int | Ty::Bool => true,
-            Ty::Enc(sid) => typed::shapes_comparable(self.typing.shape(sid), self.typing.shape(sid)),
-            Ty::Val => false,
-        }
+        let mut ok = false;
+        let _ = self.try_speculative(|this| {
+            let x = this.with_guarded_branch(true, |this| this.expr(e, env, st));
+            if !this.expr_unwind {
+                ok = match x.ty {
+                    Ty::Int | Ty::Bool => true,
+                    Ty::Enc(sid) => typed::shapes_comparable(this.typing.shape(sid), this.typing.shape(sid)),
+                    Ty::Val => false,
+                };
+            }
+            None::<()>
+        });
+        ok
     }
 
     /// Membership of an unboxed integer in a constant set.

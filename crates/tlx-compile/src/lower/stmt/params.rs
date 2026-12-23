@@ -413,20 +413,13 @@ impl Lowerer<'_> {
     /// `total_filter_predicate`. Restores `keep_lazy`, `expr_unwind`, and (on
     /// refusal) `frame` on every exit (`CODE-12`).
     fn try_probe_total_expr(&mut self, f: impl FnOnce(&mut Self) -> Expr) -> Option<Expr> {
-        if self.probing_totality || self.expr_unwind {
+        if self.probing_totality {
             return None;
         }
-        let mark = self.frame.snapshot();
-        let prev_unwind = self.expr_unwind;
-        let x = self.with_keep_lazy(false, |this| this.with_totality_probe(f));
-        let ok = !self.expr_unwind && self.total_filter_predicate(&x);
-        self.expr_unwind = prev_unwind;
-        if ok {
-            Some(x)
-        } else {
-            self.frame.restore(mark);
-            None
-        }
+        self.try_speculative(|this| {
+            let x = this.with_keep_lazy(false, |this| this.with_guarded_branch(true, |this| this.with_totality_probe(f)));
+            (!this.expr_unwind && this.total_filter_predicate(&x)).then_some(x)
+        })
     }
 
     /// Probe once whether pure non-strict argument `args[idx]` is statically
@@ -673,7 +666,7 @@ impl Lowerer<'_> {
                 cond = c;
                 cond_shared = true;
             }
-            let x = self.expr(te, tenv, st);
+            let x = self.with_guarded_branch(true, |this| this.expr(te, tenv, st));
             let b = self.share_inline_arg(x, &mut outer_lets);
             env_both = env_both.bind(l, b);
             joint_bound += 1;
@@ -689,7 +682,7 @@ impl Lowerer<'_> {
                     // are never evaluated ahead of an earlier fallible thunk.
                     break;
                 }
-                let x = self.expr(te, tenv, st);
+                let x = self.with_guarded_branch(true, |this| this.expr(te, tenv, st));
                 let b = self.share_inline_arg(x, &mut blets);
                 benv = benv.bind(l, b);
             }

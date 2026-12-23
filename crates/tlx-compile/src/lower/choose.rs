@@ -21,35 +21,37 @@ impl Lowerer<'_> {
         if !self.is_injectivity(body, *f, 0) {
             return None;
         }
-        let n = self.seq_domain_len(domain, &senv, st)?;
-        let r = self.expr(range, &senv, st);
-        let (src, ety) = self.typed_iter_in(r, false);
-        let Ty::Enc(esid) = ety else { return None };
-        if !src.is_typed_source() {
-            return None;
-        }
-        // (Not the set shape's maximal cardinality: only the bitsets of the
-        // layout's shapes respect it, see `iter_bound`; a smaller buffer
-        // made the evaluation fail and fall back to the interpreter.)
-        let cap = self.iter_bound(&src)?;
-        if cap > 64 {
-            return None;
-        }
-        let elem = self.shape_of(ety)?.clone();
-        if select::has_dyn_or_ref(&elem) {
-            return None;
-        }
-        let slot = SlotLayout::of(&elem);
-        let sid = self.sid(&Shape::Seq { elem: Box::new(elem), max_len: cap });
-        let t = self.temp(Ty::Enc(esid));
-        let all = Expr::new(Ty::Enc(sid), ExprKind::Collect { bind: t, set: src, elem: temp_ref(Ty::Enc(esid), t) });
-        let (n, bn) = self.share(n);
-        let (all, ba) = self.share(all);
-        let len = Expr::new(Ty::Int, ExprKind::SeqLen(all.clone()));
-        let fits = Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, n.clone(), len));
-        let prefix = Expr::new(Ty::Enc(sid), ExprKind::SeqSub { base: all, lo: int_lit(1), hi: n, slot });
-        let fail = Expr::new(Ty::Enc(sid), ExprKind::Fail(CHOOSE_NONE.into()));
-        Some(let_in(ba.into_iter().chain(bn), Expr::new(Ty::Enc(sid), ExprKind::If(fits, prefix, fail))))
+        self.try_speculative(|this| {
+            let n = this.seq_domain_len(domain, &senv, st)?;
+            let r = this.expr(range, &senv, st);
+            let (src, ety) = this.typed_iter_in(r, false);
+            let Ty::Enc(esid) = ety else { return None };
+            if !src.is_typed_source() {
+                return None;
+            }
+            // (Not the set shape's maximal cardinality: only the bitsets of the
+            // layout's shapes respect it, see `iter_bound`; a smaller buffer
+            // made the evaluation fail and fall back to the interpreter.)
+            let cap = this.iter_bound(&src)?;
+            if cap > 64 {
+                return None;
+            }
+            let elem = this.shape_of(ety)?.clone();
+            if select::has_dyn_or_ref(&elem) {
+                return None;
+            }
+            let slot = SlotLayout::of(&elem);
+            let sid = this.sid(&Shape::Seq { elem: Box::new(elem), max_len: cap });
+            let t = this.temp(Ty::Enc(esid));
+            let all = Expr::new(Ty::Enc(sid), ExprKind::Collect { bind: t, set: src, elem: temp_ref(Ty::Enc(esid), t) });
+            let (n, bn) = this.share(n);
+            let (all, ba) = this.share(all);
+            let len = Expr::new(Ty::Int, ExprKind::SeqLen(all.clone()));
+            let fits = Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, n.clone(), len));
+            let prefix = Expr::new(Ty::Enc(sid), ExprKind::SeqSub { base: all, lo: int_lit(1), hi: n, slot });
+            let fail = Expr::new(Ty::Enc(sid), ExprKind::Fail(CHOOSE_NONE.into()));
+            Some(let_in(ba.into_iter().chain(bn), Expr::new(Ty::Enc(sid), ExprKind::If(fits, prefix, fail))))
+        })
     }
 
     /// Whether `e` is `\A a, b \in DOMAIN f : f[a] = f[b] => a = b` for the
@@ -110,32 +112,34 @@ impl Lowerer<'_> {
     /// no element compiled code does not); several witnesses fail at run
     /// time (the interpreter takes over, choosing in TLC order).
     pub(super) fn verified_choose(&mut self, vars: &BoundVars, set: &Expr, body: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
-        let (_, ety) = self.typed_iter_in(set.clone(), false);
-        if ety != Ty::Val {
-            return None;
-        }
-        let (_, ety) = self.typed_iter_in(set.clone(), true);
-        if ety == Ty::Val {
-            return None;
-        }
-        let (s, bs) = self.share(set.clone());
-        let (src, ety) = self.typed_iter_in(s.clone(), true);
-        let t = self.temp(ety);
-        let (env2, check) = self.bind_elem(vars, &temp_ref(ety, t), env)?;
-        let b = self.bool_expr(body, &env2, st);
-        if b.ty != Ty::Bool {
-            return None;
-        }
-        let w = Expr::new(ety, ExprKind::Choose { bind: t, set: src, body: binders::checked(check, b) });
-        let (w, bw) = self.share(w);
-        let (src2, _) = self.typed_iter_in(s, true);
-        let u = self.temp(ety);
-        let (env3, check) = self.bind_elem(vars, &temp_ref(ety, u), env)?;
-        let b2 = self.bool_expr(body, &env3, st);
-        let other = and(vec![not(eq(temp_ref(ety, u), w.clone())), binders::checked(check, b2)]);
-        let several = Expr::new(Ty::Bool, ExprKind::Exists { bind: u, set: src2, body: other });
-        let fail = Expr::new(ety, ExprKind::Fail("CHOOSE with several witnesses over a set not in TLC order".into()));
-        Some(let_in(bw.into_iter().chain(bs), Expr::new(ety, ExprKind::If(several, fail, w))))
+        self.try_speculative(|this| {
+            let (_, ety) = this.typed_iter_in(set.clone(), false);
+            if ety != Ty::Val {
+                return None;
+            }
+            let (_, ety) = this.typed_iter_in(set.clone(), true);
+            if ety == Ty::Val {
+                return None;
+            }
+            let (s, bs) = this.share(set.clone());
+            let (src, ety) = this.typed_iter_in(s.clone(), true);
+            let t = this.temp(ety);
+            let (env2, check) = this.bind_elem(vars, &temp_ref(ety, t), env)?;
+            let b = this.with_guarded_branch(true, |this| this.bool_expr(body, &env2, st));
+            if b.ty != Ty::Bool {
+                return None;
+            }
+            let w = Expr::new(ety, ExprKind::Choose { bind: t, set: src, body: binders::checked(check, b) });
+            let (w, bw) = this.share(w);
+            let (src2, _) = this.typed_iter_in(s, true);
+            let u = this.temp(ety);
+            let (env3, check) = this.bind_elem(vars, &temp_ref(ety, u), env)?;
+            let b2 = this.with_guarded_branch(true, |this| this.bool_expr(body, &env3, st));
+            let other = and(vec![not(eq(temp_ref(ety, u), w.clone())), binders::checked(check, b2)]);
+            let several = Expr::new(Ty::Bool, ExprKind::Exists { bind: u, set: src2, body: other });
+            let fail = Expr::new(ety, ExprKind::Fail("CHOOSE with several witnesses over a set not in TLC order".into()));
+            Some(let_in(bw.into_iter().chain(bs), Expr::new(ety, ExprKind::If(several, fail, w))))
+        })
     }
 
     /// Whether `CHOOSE x \in set : body` has at most one witness whatever
