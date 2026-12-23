@@ -519,3 +519,234 @@ Inv == Table[0] = 42
         "1 distinct states found",
     );
 }
+
+#[test]
+fn set_filter_membership_preserves_reducible_errors_and_lazy_short_circuit() {
+    let spec_cfg = "SPECIFICATION Spec\nINVARIANT Inv\n";
+    let init_next_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+    let check_both_modes = |name: &str, spec: &str, cfg: &str, expected_code: i32, expected_substr: &str| {
+        check_backends(&BACKENDS_WITH_PARANOID, name, spec, cfg, &["-deadlock"], expected_code, expected_substr);
+        check_backends(&BACKENDS_WITH_PARANOID, name, spec, cfg, &["-tlc", "-deadlock"], expected_code, expected_substr);
+    };
+
+    // Row 1: `\notin` over reducible singleton set with partial predicate.
+    let row1 = r#"---- MODULE FilterMemberRow1 ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Inv == x \notin {y \in {5} : <<1>>[2] = y}
+====
+"#;
+    check_both_modes("FilterMemberRow1", row1, spec_cfg, 75, "");
+
+    // Row 2: `\in` matching first element while second element errors.
+    let row2 = r#"---- MODULE FilterMemberRow2 ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Inv == 5 \in {y \in {5, 6} : y = 5 \/ <<1>>[2] = y}
+====
+"#;
+    check_both_modes("FilterMemberRow2", row2, spec_cfg, 75, "");
+
+    // Row 3: `CASE FALSE` partial predicate in reducible filter.
+    let row3 = r#"---- MODULE FilterMemberRow3 ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Inv == x \notin {y \in {5} : CASE FALSE -> TRUE}
+====
+"#;
+    check_both_modes("FilterMemberRow3", row3, spec_cfg, 75, "");
+
+    // Row 4: single-use and multi-use `LET`-bound reducible filter.
+    let row4_single = r#"---- MODULE FilterMemberRow4Single ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Inv == LET S == {y \in {5} : <<1>>[2] = y} IN x \notin S
+====
+"#;
+    check_both_modes("FilterMemberRow4Single", row4_single, spec_cfg, 75, "");
+
+    let row4_multi = r#"---- MODULE FilterMemberRow4Multi ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Inv == LET S == {y \in {5} : <<1>>[2] = y} IN x \notin S /\ x \notin S
+====
+"#;
+    check_both_modes("FilterMemberRow4Multi", row4_multi, spec_cfg, 75, "");
+
+    // Row 5: reducible filter membership in `Next`.
+    let row5 = r#"---- MODULE FilterMemberRow5 ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x \notin {y \in {5} : <<1>>[2] = y} /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Inv == TRUE
+====
+"#;
+    check_both_modes("FilterMemberRow5", row5, spec_cfg, 75, "");
+
+    // Row 6: reducible filter membership in `Init`.
+    let row6 = r#"---- MODULE FilterMemberRow6 ----
+EXTENDS Integers
+VARIABLE x
+Init == x \in {0} /\ x \notin {y \in {5} : <<1>>[2] = y}
+Next == x < 2 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Inv == TRUE
+====
+"#;
+    check_both_modes("FilterMemberRow6", row6, spec_cfg, 75, "");
+
+    // Row 7: reducible filter nested in another set.
+    let row7 = r#"---- MODULE FilterMemberRow7 ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Inv == \A S \in {{y \in {5} : <<1>>[2] = y}} : x \notin S
+====
+"#;
+    check_both_modes("FilterMemberRow7", row7, spec_cfg, 75, "");
+
+    // Row 8: reducible filter in `\subseteq`.
+    let row8 = r#"---- MODULE FilterMemberRow8 ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Inv == {y \in {5} : <<1>>[2] = y} \subseteq {5}
+====
+"#;
+    check_both_modes("FilterMemberRow8", row8, spec_cfg, 75, "");
+
+    // Row 9: infinite non-reducible `Nat` domain stays lazy and exits 0.
+    let row9 = r#"---- MODULE FilterMemberRow9 ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Inv == x \notin {y \in Nat : y > 3 /\ <<1>>[2] = y}
+====
+"#;
+    check_both_modes("FilterMemberRow9", row9, spec_cfg, 0, "No error has been found");
+
+    // Perturbation: interval domain `1..3` is reducible -> evaluates `y = 3` and errors.
+    let interval_case = r#"---- MODULE FilterMemberInterval ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == x \notin {y \in 1..3 : 1 \div (y - 3) = 0}
+====
+"#;
+    check_both_modes("FilterMemberInterval", interval_case, init_next_cfg, 75, "The second argument of \\div is 0.");
+
+    // Perturbation: tuple destructuring binder over reducible set.
+    let tuple_reducible = r#"---- MODULE FilterMemberTupleReducible ----
+EXTENDS Integers
+VARIABLE p
+Init == p = <<1, 0>>
+Next == UNCHANGED p
+Inv == p \notin {<<a, b>> \in {<<2, 0>>} : 1 \div b = 1}
+====
+"#;
+    check_both_modes("FilterMemberTupleReducible", tuple_reducible, init_next_cfg, 75, "The second argument of \\div is 0.");
+
+    // Perturbation: non-boolean predicate over reducible set errors even when LHS is absent.
+    let non_bool_pred = r#"---- MODULE FilterMemberNonBool ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == x \notin {y \in {5} : y + 1}
+====
+"#;
+    check_both_modes("FilterMemberNonBool", non_bool_pred, init_next_cfg, 75, "");
+
+    // Perturbation: volatile predicate (`PrintT`) over reducible set still runs.
+    let volatile_pred = r#"---- MODULE FilterMemberVolatile ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == x \notin {y \in {5} : PrintT("filter-side-effect") /\ y = 5}
+====
+"#;
+    check_both_modes("FilterMemberVolatile", volatile_pred, init_next_cfg, 0, "filter-side-effect");
+
+    // Perturbation: non-reducible finite lazy sets (`\X`, `SUBSET`, `[a : S]`,
+    // `[D -> R]`, `Seq(T)`, and dynamic `\X`) stay lazy `SetPredValue`.
+    let lazy_finite_sets = r#"---- MODULE FilterMemberLazyFinite ----
+EXTENDS Integers, Sequences
+VARIABLE x, p, s, r, f, q
+Init ==
+  /\ x = 0
+  /\ p = <<1, 0>>
+  /\ s = {1}
+  /\ r = [a |-> 1]
+  /\ f = [i \in {1} |-> 1]
+  /\ q = <<1>>
+Next == UNCHANGED <<x, p, s, r, f, q>>
+Inv ==
+  /\ <<1, 0>> \notin {<<a, b>> \in ({1, 2} \X {0}) : a = 2 /\ 1 \div b = 1}
+  /\ p \notin {<<a, b>> \in ({1, x + 2} \X {0}) : a = 2 /\ 1 \div b = 1}
+  /\ s \notin {t \in SUBSET {1, 2} : 2 \in t /\ <<1>>[2] = 1}
+  /\ r \notin {u \in [a : {1, 2}] : u.a = 2 /\ <<1>>[2] = 1}
+  /\ f \notin {g \in [{1} -> {1, 2}] : g[1] = 2 /\ <<1>>[2] = 1}
+  /\ q \notin {w \in Seq({1, 2}) : Len(w) = 2 /\ <<1>>[2] = 1}
+====
+"#;
+    check_both_modes("FilterMemberLazyFinite", lazy_finite_sets, init_next_cfg, 0, "No error has been found");
+
+    // Perturbation: incomparable LHS against empty reducible filter is FALSE without error.
+    let incomparable_empty = r#"---- MODULE FilterMemberIncomparableEmpty ----
+EXTENDS Integers
+VARIABLE x
+Init == x = "a"
+Next == UNCHANGED x
+Inv == x \notin {y \in {5} : y > 10} /\ x \notin {y \in 1..5 : FALSE}
+====
+"#;
+    check_both_modes("FilterMemberIncomparableEmpty", incomparable_empty, init_next_cfg, 0, "No error has been found");
+
+    // Perturbation: LHS-before-RHS error order (`x` fails before `{y \in S : P}` builds),
+    // for both constant and state-dependent LHS expressions.
+    let lhs_const_before_rhs = r#"---- MODULE FilterMemberLhsConstBeforeRhs ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == (1 \div 0) \in {y \in {5} : <<1>>[2] = y}
+====
+"#;
+    check_both_modes("FilterMemberLhsConstBeforeRhs", lhs_const_before_rhs, init_next_cfg, 75, "The second argument of \\div is 0.");
+
+    let lhs_var_before_rhs = r#"---- MODULE FilterMemberLhsVarBeforeRhs ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == (1 \div x) \in {y \in {5} : <<1>>[2] = y}
+====
+"#;
+    check_both_modes("FilterMemberLhsVarBeforeRhs", lhs_var_before_rhs, init_next_cfg, 75, "The second argument of \\div is 0.");
+}

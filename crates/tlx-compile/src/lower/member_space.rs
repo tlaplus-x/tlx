@@ -405,8 +405,9 @@ impl Lowerer<'_> {
     }
 
     /// Whether `e` evaluates to a non-reducible lazy set (`ops::union` then
-    /// constructs `LazySet::Cup` without enumerating or comparing elements).
-    fn is_non_reducible_set_space(&self, e: &hir::Expr, env: &LEnv) -> bool {
+    /// constructs `LazySet::Cup` without enumerating or comparing elements, and
+    /// `{y \in e : P}` stays a lazy `SetPredValue`).
+    pub(super) fn is_non_reducible_set_space(&self, e: &hir::Expr, env: &LEnv) -> bool {
         if let Some(v) = self.const_value(e, env) {
             return v.is_set() && !tlx_value::ops::is_reducible(&v);
         }

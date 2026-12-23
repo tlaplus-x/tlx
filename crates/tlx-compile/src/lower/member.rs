@@ -113,6 +113,7 @@ impl Lowerer<'_> {
         // first all the same (see `after_eval`).
         // (Repeated: only an infallible slice of a variable or temp, not
         // a computed application.)
+        let typed_mark = self.frame.snapshot();
         let (xs, bind) = if self.cannot_fail(&x) && is_slice_path(&x) { (x.clone(), None) } else { self.share(x.clone()) };
         let typed = match (xs.ty, &*set.kind) {
             (Ty::Enc(sid), ExprKind::Const(v)) => self.member_const(&xs, sid, v, 0),
@@ -135,6 +136,7 @@ impl Lowerer<'_> {
         if let Some(m) = typed {
             return let_in(bind, m);
         }
+        self.frame.restore(typed_mark);
         let x = match (src, self.shape_of(set.ty).cloned()) {
             (Some(e), Some(Shape::Set { elem, .. }))
                 if bitset_universe(&elem).is_some()
@@ -168,10 +170,15 @@ impl Lowerer<'_> {
         }
         // Rank directly against the bitset before attempting fallible recode /
         // union-arm coercions so wider or partial-overlap shapes return `-1`
-        // (`false`) natively without a runtime layout miss.
-        if let Some(rank) = self.bit_rank(&set, &x, true) {
-            return Expr::new(Ty::Bool, ExprKind::BitMember { set, rank });
+        // (`false`) natively without a runtime layout miss. Backends evaluate
+        // `BitMember.set` before `BitMember.rank`, so evaluate a fallible `x`
+        // ahead of a fallible `set` to preserve TLC's LHS-before-RHS order.
+        let rank_mark = self.frame.snapshot();
+        let (rx, bind_rx) = if !self.cannot_fail(&x) && !self.cannot_fail(&set) { self.share(x.clone()) } else { (x.clone(), None) };
+        if let Some(rank) = self.bit_rank(&set, &rx, true) {
+            return let_in(bind_rx, Expr::new(Ty::Bool, ExprKind::BitMember { set, rank }));
         }
+        self.frame.restore(rank_mark);
         // An encoded element of another scalar(-ish) / arm encoding: bring it
         // into the set's element encoding for sorted-set / sorted-map lookup.
         let x = match (x.ty, self.shape_of(set.ty).cloned()) {
@@ -213,7 +220,8 @@ impl Lowerer<'_> {
                     Some(e) if x.ty != Ty::Enc(ksid) && self.constructs(e, env) => self.expr_into(e, env, st, ksid),
                     _ => self.sorted_map_coerce_key(&key, x),
                 };
-                return Expr::new(Ty::Bool, ExprKind::SortedMapMember { base: m, key });
+                let (key, bind_key) = if !self.cannot_fail(&key) && !self.cannot_fail(&m) { self.share(key) } else { (key, None) };
+                return let_in(bind_key, Expr::new(Ty::Bool, ExprKind::SortedMapMember { base: m, key }));
             }
         }
         match self.sorted_elem(set.ty) {
@@ -222,7 +230,8 @@ impl Lowerer<'_> {
                     Some(e) if x.ty != Ty::Enc(esid) && self.constructs(e, env) => self.expr_into(e, env, st, esid),
                     _ => self.coerce_enc(x, esid),
                 };
-                Expr::new(Ty::Bool, ExprKind::SortedMember { set, elem, elem_words: ew })
+                let (elem, bind_elem) = if !self.cannot_fail(&elem) && !self.cannot_fail(&set) { self.share(elem) } else { (elem, None) };
+                let_in(bind_elem, Expr::new(Ty::Bool, ExprKind::SortedMember { set, elem, elem_words: ew }))
             }
             None => self.val_op(B::In, vec![x, set]),
         }
@@ -374,29 +383,47 @@ impl Lowerer<'_> {
                 Some(let_in([(t, xl)], Expr::new(Ty::Bool, ExprKind::If(c, a, b))))
             }
             H::SetFilter { bound, pred } => {
-                // x \in {y \in S : P} <=> x \in S /\ P[y := x] (in that order).
+                // x \in {y \in S : P} <=> x \in S /\ P[y := x] (in that order),
+                // unconditionally when `S` is non-reducible (`SetPredValue`),
+                // or over a reducible `S` only when `-maxSetSize` holds, `x`
+                // compares without error against `S`'s elements, and `P` is
+                // pure, string-creation-free, and provably total over `S`.
                 if !binders::single_binder(bound) {
                     return None;
                 }
+                let mark = self.frame.snapshot();
                 let xl = self.expr(x, xenv, st);
-                if xl.ty == Ty::Val {
+                if self.expr_unwind || xl.ty == Ty::Val {
+                    self.frame.restore(mark);
                     return None;
                 }
                 let t = self.temp(xl.ty);
                 let tx = temp_ref(xl.ty, t);
                 let base = self.expr(&bound.set, &senv, st);
-                // TLC constructs `{y \in S : P}` eagerly only when `S` is
-                // reducible (appending each kept element, so `-maxSetSize`
-                // applies). A lazy source like `SUBSET T` stays `SetPredValue`
-                // and never materializes for membership.
-                let lazy_base = matches!(&*base.kind, ExprKind::ValOp { op: B::Subset, .. } | ExprKind::Subsets { .. })
-                    || matches!(&*base.kind, ExprKind::Const(v) if !tlx_value::ops::is_reducible(v));
-                if !lazy_base && self.iter_bound(&base).is_none_or(|n| n as i64 > tlx_value::limits::growth_limit()) {
+                if self.expr_unwind {
+                    self.frame.restore(mark);
+                    return None;
+                }
+                let lazy_base = self.is_lazy_filter_base(&bound.set, &base, &senv);
+                if !lazy_base
+                    && (self.iter_bound(&base).is_none_or(|n| n as i64 > tlx_value::limits::growth_limit())
+                        || self.volatile_expr(pred, &senv)
+                        || self.expr_makes_strings(pred, &senv)
+                        || !self.filter_pred_total_over(&xl, &base, &bound.vars, pred, &senv, st))
+                {
+                    self.frame.restore(mark);
                     return None;
                 }
                 let in_base = self.member_lowered(tx.clone(), None, base, &senv, st);
-                let (penv, check) = self.bind_elem(&bound.vars, &tx, &senv)?;
+                let Some((penv, check)) = self.bind_elem(&bound.vars, &tx, &senv) else {
+                    self.frame.restore(mark);
+                    return None;
+                };
                 let p = binders::checked(check, self.bool_expr(pred, &penv, st));
+                if self.expr_unwind {
+                    self.frame.restore(mark);
+                    return None;
+                }
                 Some(let_in([(t, xl)], and(vec![to_bool(in_base), p])))
             }
             H::SetMap { expr: f, bounds } => {
@@ -460,6 +487,86 @@ impl Lowerer<'_> {
             }
             _ => None,
         }
+    }
+
+    /// Whether `{y \in base_hir : P}` is guaranteed to stay a lazy
+    /// `SetPredValue` in TLC (i.e. `base` is unconditionally non-`Reducible`).
+    fn is_lazy_filter_base(&self, base_hir: &hir::Expr, base: &Expr, senv: &LEnv) -> bool {
+        self.is_non_reducible_set_space(base_hir, senv)
+            || matches!(&*base.kind, ExprKind::Subsets { .. })
+            || matches!(
+                &*base.kind,
+                ExprKind::ValOp { op: op @ (B::Subset | B::Times | B::Seq), .. } if !self.ip.is_builtin_overridden(*op)
+            )
+            || matches!(&*base.kind, ExprKind::Const(v) if v.is_set() && !tlx_value::ops::is_reducible(v))
+    }
+
+    /// Whether `x \in {y \in base : pred}` over a reducible `base` can safely
+    /// rewrite to `x \in base /\ pred[y := x]`: `x` must compare without error
+    /// against `base`'s elements (so an empty filtered set cannot hide a
+    /// comparability error), and `pred` must be provably total (error-free and
+    /// boolean-valued) on every element of `base`.
+    fn filter_pred_total_over(&mut self, xl: &Expr, base: &Expr, vars: &BoundVars, pred: &hir::Expr, senv: &LEnv, st: &St) -> bool {
+        if self.probing_totality {
+            return false;
+        }
+        let Some(xs) = self.value_shape_of(xl) else {
+            return false;
+        };
+        let probe_mark = self.frame.snapshot();
+        let prev_unwind = self.expr_unwind;
+        let ok = self.with_totality_probe(|this| {
+            let (source, ety, validated_const_interval) = match &*base.kind {
+                // Constant intervals larger than `MAX_CONST_ELEMS` still have
+                // exact integer bounds as an `IntRange`, avoiding unnecessary
+                // materialization of total filters over e.g. `1..10000` or
+                // large-offset windows like `1700000000..1700086399`.
+                ExprKind::Const(Value::Interval(lo, hi)) if lo <= hi => {
+                    (Expr::new(Ty::Val, ExprKind::IntRange(int_lit(*lo), int_lit(*hi))), Ty::Int, true)
+                }
+                _ => {
+                    let (source, ety) = this.typed_iter_in(base.clone(), true);
+                    (source, ety, false)
+                }
+            };
+            if ety == Ty::Val {
+                return false;
+            }
+            let probe_t = this.iter_temp(ety, &source);
+            let probe_ref = temp_ref(ety, probe_t);
+            let Some(elem_shape) = this.value_shape_of(&probe_ref) else {
+                return false;
+            };
+            if !typed::shapes_comparable(&xs, &elem_shape) {
+                return false;
+            }
+            let Some((probe_env, probe_check)) = this.bind_elem(vars, &probe_ref, senv) else {
+                return false;
+            };
+            let probe_p = binders::checked(probe_check, this.bool_expr(pred, &probe_env, st));
+            if this.expr_unwind {
+                return false;
+            }
+            let forall = Expr::new(Ty::Bool, ExprKind::Forall { bind: probe_t, set: source, body: probe_p });
+            if this.total_filter_predicate(&forall) {
+                return true;
+            }
+            // A validated constant `Value::Interval(lo, hi)` cannot fail to
+            // enumerate, even when its endpoints exceed `int_range_in`'s
+            // magnitude cap (causing `total_iter_source` on `IntRange` to
+            // decline). Re-check `probe_p` directly without seeded integer
+            // bounds so pure comparisons stay O(1) while arithmetic remains
+            // conservative.
+            if validated_const_interval {
+                if let ExprKind::Forall { body, .. } = &*forall.kind {
+                    return this.total_filter_predicate(body);
+                }
+            }
+            false
+        });
+        self.frame.restore(probe_mark);
+        self.expr_unwind = prev_unwind;
+        ok
     }
 
     /// Membership of a lowered `x` in `set`, structurally for composite set
