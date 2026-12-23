@@ -13,7 +13,6 @@ use tlx_live::Bits;
 use tlx_sema::hir::Expr;
 use tlx_value::Value;
 
-use super::liveness::StateAtom;
 use super::{autosym, behavior, Behavior, FpMode, InterpModel, State};
 use crate::env::Env;
 use crate::eval::Ctx;
@@ -115,7 +114,6 @@ impl InterpModel {
             }
 
             let need_concrete_eval = !next_volatile && !live_volatile;
-            let has_enabled_via = self.live.state_atoms.iter().any(|a| matches!(a, StateAtom::EnabledVia(_, _)));
             let mut state_bits = Vec::with_capacity(if need_concrete_eval { states.len() } else { 0 });
             let mut step_bits = Vec::with_capacity(if need_concrete_eval { states.len() } else { 0 });
 
@@ -123,25 +121,15 @@ impl InterpModel {
                 let next_k = if k + 1 < states.len() { k + 1 } else { cycle };
                 let level = k as u32 + 1;
                 let stuttering = states_equal(&states[k], &states[next_k]);
-                let mut all_succ = Vec::new();
 
-                if !next_volatile {
-                    if need_concrete_eval && has_enabled_via {
-                        plain_next_until(&plain, &states[k], level, |t| {
-                            all_succ.push(t);
-                            Ok(true)
-                        })?;
-                        if !stuttering {
-                            self.verify_concrete_step_in_succs(&plain, &states[k], &states[next_k], level, &all_succ)?;
-                        }
-                    } else if !stuttering {
-                        self.verify_step(&plain, &states[k], &states[next_k], level, true, false)?;
-                    }
+                if !next_volatile && !stuttering {
+                    self.verify_step(&plain, &states[k], &states[next_k], level, true, false)?;
                 }
 
                 if need_concrete_eval {
-                    state_bits.push(self.eval_concrete_state_bits(&states[k], level, &all_succ)?);
-                    step_bits.push(self.eval_concrete_step_bits(&states[k], &states[next_k], level)?);
+                    let (sb, ab) = self.eval_concrete_lasso_pos(&states[k], &states[next_k], level)?;
+                    state_bits.push(sb);
+                    step_bits.push(ab);
                 }
             }
 
@@ -330,22 +318,6 @@ impl InterpModel {
         Ok(())
     }
 
-    fn verify_concrete_step_in_succs(
-        &self,
-        plain: &InterpModel,
-        src: &Arc<[Value]>,
-        dst: &Arc<[Value]>,
-        level: u32,
-        succs: &[Arc<[Value]>],
-    ) -> Result<(), String> {
-        for t in succs {
-            if states_equal(t, dst) && plain.state_admitted(src, t, level)? {
-                return Ok(());
-            }
-        }
-        Err(format!("step {} -> {} is not a valid Next transition", level, level + 1))
-    }
-
     fn verify_safety_terminal(
         &self,
         plain: &InterpModel,
@@ -445,29 +417,17 @@ impl InterpModel {
         }
     }
 
-    fn eval_concrete_state_bits(&self, state: &Arc<[Value]>, level: u32, all_succ: &[Arc<[Value]>]) -> Result<Bits, String> {
-        let words = self.live.eval_state_bits_with(|i| match &self.live.state_atoms[i] {
-            StateAtom::Pred(_) => self.live.eval_state_atom(&self.ip, i, state, level).map_err(|e| self.error(e).message),
-            StateAtom::EnabledVia(action_idx, _) => {
-                for succ in std::iter::once(state).chain(all_succ.iter()) {
-                    if self.live.eval_action_atom(&self.ip, *action_idx as usize, state, succ, level).map_err(|e| self.error(e).message)? {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
+    fn eval_concrete_lasso_pos(&self, src: &Arc<[Value]>, dst: &Arc<[Value]>, level: u32) -> Result<(Bits, Bits), String> {
+        let mut state_memo = tlx_live::AtomMemo::new(self.live.state_atoms.len());
+        let step_words = self.live.eval_action_bits_with(
+            &mut state_memo,
+            |i| self.live.eval_state_atom(&self.ip, i, src, level).map_err(|e| self.error(e).message),
+            |i| self.live.eval_action_atom(&self.ip, i, src, dst, level).map_err(|e| self.error(e).message),
+        )?;
+        let state_words = self.live.eval_state_bits_in(&mut state_memo, |i| {
+            self.live.eval_state_atom(&self.ip, i, src, level).map_err(|e| self.error(e).message)
         })?;
-        Ok(Bits::from_words(&words))
-    }
-
-    fn eval_concrete_step_bits(&self, src: &Arc<[Value]>, dst: &Arc<[Value]>, level: u32) -> Result<Bits, String> {
-        let mut bits = Bits::new();
-        for i in 0..self.live.action_atoms.len() {
-            if self.live.eval_action_atom(&self.ip, i, src, dst, level).map_err(|e| self.error(e).message)? {
-                bits.set(i as u32, true);
-            }
-        }
-        Ok(bits)
+        Ok((Bits::from_words(&state_words), Bits::from_words(&step_words)))
     }
 }
 
@@ -645,6 +605,22 @@ AlwaysSmall == [](x < 3)
         // Illegal transition in lasso: 0 -> 1 -> 2 (2 is not a successor of 1).
         let err = model.verify_liveness_witness(&["ReachTwo".into()], &[s1(0), s1(1), s1(2)], 2).unwrap_err();
         assert!(err.contains("not a valid Next transition"), "{err}");
+
+        // Disabled WF with broken subscript (`WF_Bad(FALSE)`) must short-circuit
+        // `<<FALSE>>_Bad` during paranoid concrete lasso validation.
+        let wf_bad_tla = r#"---- MODULE WfBadWitness ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = 0
+Next == (x < 1 /\ x' = x + 1) \/ (x = 1 /\ UNCHANGED x)
+Bad == Head(<<>>)
+Spec == Init /\ [][Next]_x /\ WF_Bad(FALSE)
+Prop == <>(x = 2)
+====
+"#;
+        let wf_bad_cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+        let wf_bad_model = load_model("WfBadWitness", wf_bad_tla, wf_bad_cfg);
+        wf_bad_model.verify_liveness_witness(&["Prop".into()], &[s1(0), s1(1)], 1).unwrap();
     }
 
     #[test]

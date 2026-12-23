@@ -11,6 +11,7 @@ fn fixture(action: &str) -> (Arc<Interp>, LiveSpec) {
     let ip = Interp::new(prog, Default::default()).unwrap();
     let mut live = LiveSpec::default();
     live.action_atoms.push(atom);
+    live.check_action.push(tlx_live::CheckExpr::Action(0));
     live.from_steps.push(FromSteps::Bounded);
     (ip, live)
 }
@@ -32,6 +33,7 @@ fn steps_same_address_replacement() {
     let address = &live as *const LiveSpec;
     let mut replacement = LiveSpec::default();
     replacement.action_atoms.push(Atom { expr: other(&ip), env: Env::default() });
+    replacement.check_action.push(tlx_live::CheckExpr::Action(0));
     replacement.from_steps.push(FromSteps::Bounded);
     live = replacement;
     assert_eq!(&live as *const LiveSpec, address);
@@ -45,9 +47,11 @@ fn steps_changed_atom_count() {
     assert_eq!(edge(&live, &ip, 0, 1), [1]);
     let atom = live.action_atoms[0].clone();
     live.action_atoms.push(atom);
+    live.check_action.push(tlx_live::CheckExpr::Action(1));
     live.from_steps.push(FromSteps::Bounded);
     assert_eq!(edge(&live, &ip, 0, 1), [3]);
     live.action_atoms.truncate(1);
+    live.check_action.truncate(1);
     assert_eq!(edge(&live, &ip, 0, 1), [1]);
 }
 
@@ -134,7 +138,7 @@ fn steps_state_enabled_observes_atom_mutation() {
     let enabled = Expr::new(ExprKind::Builtin { op: B::Enabled, args: vec![live.action_atoms[0].expr.clone()] }, Span::default());
     live.state_atoms.push(StateAtom::Pred(Atom { expr: enabled, env: Env::default() }));
     live.enabled_steps.push(Some(0));
-    live.check_state.push(0);
+    live.check_state.push(tlx_live::CheckExpr::State(0));
     assert_eq!(live.state_bits(&ip, &[Value::Int(2)], 1, &[]).unwrap(), [1]);
     live.action_atoms[0].expr = other(&ip);
     assert_eq!(live.state_bits(&ip, &[Value::Int(2)], 1, &[]).unwrap(), [0]);
@@ -161,11 +165,12 @@ fn steps_cache_tracks_bfs_level() {
     let ip = Interp::new(prog, Default::default()).unwrap();
     let mut live = LiveSpec::default();
     live.action_atoms.push(atom.clone());
+    live.check_action.push(tlx_live::CheckExpr::Action(0));
     live.from_steps.push(FromSteps::Bounded);
     let enabled = Expr::new(ExprKind::Builtin { op: B::Enabled, args: vec![atom.expr] }, Span::default());
     live.state_atoms.push(StateAtom::Pred(Atom { expr: enabled, env: Env::default() }));
     live.enabled_steps.push(Some(0));
-    live.check_state.push(0);
+    live.check_state.push(tlx_live::CheckExpr::State(0));
 
     // Same state `x = 1`, different BFS levels: at level 1, A steps to x' = 1 (no change);
     // at level 2, A steps to x' = 2 (changes x).
@@ -200,13 +205,16 @@ fn prune_unreferenced_atoms_compacts_and_keeps_transitive_actions() {
     live.alone.push(prop);
 
     // Prime thread-local STEPS cache before pruning so we verify generation rotation.
+    live.check_action = vec![tlx_live::CheckExpr::Action(0), tlx_live::CheckExpr::Action(1), tlx_live::CheckExpr::Action(2)];
     assert_eq!(edge(&live, &ip, 0, 1), [0b101]);
+    live.check_action.clear();
     let gen_actions = live.action_atoms.generation.clone();
     let gen_from = live.from_steps.generation.clone();
 
     // Only state 1 and state 2 are marked directly; action 1 must survive via EnabledVia(1)
     // and action 2 via enabled_steps[2] == Some(2).
     live.prune_unreferenced_atoms(&[1, 2], &[]);
+    live.check_action = vec![tlx_live::CheckExpr::Action(0), tlx_live::CheckExpr::Action(1)];
 
     assert!(!Arc::ptr_eq(&gen_actions, &live.action_atoms.generation));
     assert!(!Arc::ptr_eq(&gen_from, &live.from_steps.generation));
@@ -265,7 +273,7 @@ fn eval_particles_short_circuits_and_memoizes_inline_and_heap() {
         let last = (total - 1) as u32;
         let guard = (total - 2) as u32;
         let pem = 0u32;
-        live.check_state = vec![pem];
+        live.check_state = vec![tlx_live::CheckExpr::State(pem)];
         live.tableau = tlx_live::StateCheckTrie::from_particles([[(guard, true), (last, false)], [(guard, false), (pem, true)]]);
 
         let mut calls = vec![0usize; total];
@@ -311,6 +319,7 @@ fn angle_action_atom_short_circuits_stuttering_and_preserves_sub_errors() {
     //    while a changed step evaluates `A` (and fails when `CASE` has no true arm).
     let mut live = LiveSpec::default();
     live.action_atoms.push(Atom { expr: def_expr("AngleCase"), env: Env::default() });
+    live.check_action.push(tlx_live::CheckExpr::Action(0));
     live.from_steps.push(FromSteps::Bounded);
     assert_eq!(live.action_bits(&ip, &[Value::Int(0)], &[Value::Int(0)], 1).unwrap(), [0]);
     STEPS.with(|steps| assert_eq!(steps.borrow().off, [false], "stuttering step must not enumerate A or poison cache"));
@@ -335,6 +344,7 @@ fn angle_action_atom_short_circuits_stuttering_and_preserves_sub_errors() {
     ] {
         let mut spec = LiveSpec::default();
         spec.action_atoms.push(Atom { expr: def_expr(name), env: Env::default() });
+        spec.check_action.push(tlx_live::CheckExpr::Action(0));
         spec.from_steps.push(FromSteps::Bounded);
         let err = spec.action_bits(&ip, std::slice::from_ref(&s), std::slice::from_ref(&t), 1).unwrap_err();
         assert!(err.to_string().contains(needle), "{name} ({s} -> {t}): expected {needle}, got {err}");
@@ -347,10 +357,11 @@ fn angle_action_atom_short_circuits_stuttering_and_preserves_sub_errors() {
     let angle = def_expr("BrokenSubSrc");
     let enabled = Expr::new(ExprKind::Builtin { op: B::Enabled, args: vec![angle.clone()] }, Span::default());
     en_spec.action_atoms.push(Atom { expr: angle, env: Env::default() });
+    en_spec.check_action.push(tlx_live::CheckExpr::Action(0));
     en_spec.from_steps.push(FromSteps::Bounded);
     en_spec.state_atoms.push(StateAtom::Pred(Atom { expr: enabled, env: Env::default() }));
     en_spec.enabled_steps.push(Some(0));
-    en_spec.check_state.push(0);
+    en_spec.check_state.push(tlx_live::CheckExpr::State(0));
     assert_eq!(en_spec.state_bits(&ip, &[Value::Int(0)], 1, &[]).unwrap(), [0]);
     let err = en_spec.action_bits(&ip, &[Value::Int(0)], &[Value::Int(0)], 1).unwrap_err();
     assert!(err.to_string().contains("Head"), "unexpected error: {err}");
@@ -359,6 +370,7 @@ fn angle_action_atom_short_circuits_stuttering_and_preserves_sub_errors() {
     //    and `eq_tlc(v, v')` (surfacing subscript errors) while skipping `A`.
     let mut masked_err = LiveSpec::default();
     masked_err.action_atoms.push(Atom { expr: def_expr("AngleCase"), env: Env::default() });
+    masked_err.check_action.push(tlx_live::CheckExpr::Action(0));
     // Valid comparable changed step (0 -> 1): `AngleCase` would fail if `A` ran,
     // so masked `Ok([0])` proves `A` is still skipped when `sub` succeeds.
     assert_eq!(masked_err.action_bits_only(&ip, &[Value::Int(0)], &[Value::Int(1)], 1, Some(&[0])).unwrap(), [0]);
@@ -370,6 +382,7 @@ fn angle_action_atom_short_circuits_stuttering_and_preserves_sub_errors() {
     // Non-variable broken subscript on masked edge must surface `Head` error.
     let mut masked_head = LiveSpec::default();
     masked_head.action_atoms.push(Atom { expr: def_expr("BrokenSubDst"), env: Env::default() });
+    masked_head.check_action.push(tlx_live::CheckExpr::Action(0));
     let err = masked_head.action_bits_only(&ip, &[Value::Int(1)], &[Value::Int(0)], 1, Some(&[0])).unwrap_err();
     assert!(err.to_string().contains("Head"), "masked broken sub must fail: {err}");
 }
@@ -404,4 +417,97 @@ fn live_spec_remaps_check_trie_after_pruning_and_preserves_static_tbgraph() {
     let model_static = crate::model::InterpModel::new(ip_static).unwrap();
     let err = model_static.live.eval_tableau(&model_static.ip, &[Value::Int(1)], 1).unwrap_err();
     assert!(err.to_string().contains("Head"), "expected Head error on static non-initial node, got {err}");
+}
+
+#[test]
+fn live_spec_remaps_check_action_after_pruning_leading_dead_action_atom() {
+    let dir = tlx_testkit::TempDir::new("live-action-remap");
+    let body = "EXTENDS Integers, Sequences\n\
+        VARIABLE x\n\
+        Init == x = 0\n\
+        Next == x' = x\n\
+        Bad == Head(<<>>)\n\
+        Prop == (FALSE ~> <>(<<x' = 1>>_x)) /\\ WF_Bad(FALSE)\n";
+    let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+    let cfg = tlx_front::cfg::parse_cfg("INIT Init\nNEXT Next\nPROPERTY Prop\n").unwrap();
+    let prog = tlx_sema::Program::load(&path, &[]).unwrap();
+    let ip = Interp::new(prog, cfg).unwrap();
+    let model = crate::model::InterpModel::new(ip).unwrap();
+    // Dead leading action atom `<<x' = 1>>_x` is pruned; surviving `WF_Bad(FALSE)`
+    // remaps to state 0 / action 0 and short-circuits `Bad` cleanly.
+    assert_eq!(model.live.state_atoms.len(), 1);
+    assert_eq!(model.live.action_atoms.len(), 1);
+    assert_eq!(
+        model.live.check_action,
+        vec![tlx_live::CheckExpr::And(vec![
+            tlx_live::CheckExpr::State(0),
+            tlx_live::CheckExpr::Not(Box::new(tlx_live::CheckExpr::Action(0))),
+        ])]
+    );
+    let mut memo = tlx_live::AtomMemo::default();
+    let step = model.live.action_bits_in(&model.ip, &mut memo, &[Value::Int(0)], &[Value::Int(0)], 1, None).unwrap();
+    assert_eq!(step, [0]);
+    assert_eq!(memo.get(0), Some(false));
+    let sbits = model.live.state_bits_in(&model.ip, &mut memo, &[Value::Int(0)], 1, &[&step]).unwrap();
+    assert_eq!(sbits, [0]);
+}
+
+#[test]
+fn atom_memo_inline_and_heap_round_trip() {
+    let mut memo = tlx_live::AtomMemo::default();
+    memo.set(0, true);
+    memo.set(5, false);
+    memo.set(63, true);
+    assert_eq!(memo.get(0), Some(true));
+    assert_eq!(memo.get(5), Some(false));
+    assert_eq!(memo.get(63), Some(true));
+    assert_eq!(memo.get(1), None);
+    assert_eq!(memo.to_bits(64), vec![(1u64 << 0) | (1u64 << 63)]);
+    // Overwriting true -> false clears the bit.
+    memo.set(0, false);
+    assert_eq!(memo.get(0), Some(false));
+    assert_eq!(memo.to_bits(64), vec![1u64 << 63]);
+    // Promoting inline -> heap preserves cached entries.
+    memo.ensure(130);
+    assert_eq!(memo.get(0), Some(false));
+    assert_eq!(memo.get(5), Some(false));
+    assert_eq!(memo.get(63), Some(true));
+    assert_eq!(memo.get(64), None);
+    memo.set(129, true);
+    assert_eq!(memo.to_bits(130), vec![1u64 << 63, 0, 1u64 << 1]);
+    memo.clear();
+    assert_eq!(memo.get(63), None);
+    assert_eq!(memo.get(129), None);
+    assert_eq!(memo.to_bits(130), vec![0, 0, 0]);
+}
+
+#[test]
+fn label_actions_excludes_guard_actions_and_keeps_standalone_wf_masked() {
+    let dir = tlx_testkit::TempDir::new("live-label-guards");
+    let body = "EXTENDS Integers, Sequences\n\
+        VARIABLE x\n\
+        Init == x = 0\n\
+        A == x' = 1 - x\n\
+        B == x = 0 /\\ x' = 1\n\
+        Next == A \\/ B\n\
+        PropGuard == ~([]<>(<<A>>_x) \\/ []<>(<<Head(<<>>) = x'>>_x))\n\
+        PropWf == WF_x(A)\n";
+    let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+
+    // Merged `[]<>` disjunction uses `<<A>>_x` as a non-tail short-circuit guard:
+    // `label_actions` must exclude it from `action_masks.decided`.
+    let cfg_guard = tlx_front::cfg::parse_cfg("INIT Init\nNEXT Next\nPROPERTY PropGuard\n").unwrap();
+    let prog_guard = tlx_sema::Program::load(&path, &[]).unwrap();
+    let ip_guard = Interp::new(prog_guard, cfg_guard).unwrap();
+    let model_guard = crate::model::InterpModel::new(ip_guard).unwrap();
+    assert!(model_guard.live.action_masks.is_none(), "guard action <<A>>_x must not be masked");
+
+    // Standalone `WF_x(A)` has `<<A>>_x` only in tail position: `label_actions`
+    // retains the mask decision and standalone WF fast path.
+    let cfg_wf = tlx_front::cfg::parse_cfg("INIT Init\nNEXT Next\nPROPERTY PropWf\n").unwrap();
+    let prog_wf = tlx_sema::Program::load(&path, &[]).unwrap();
+    let ip_wf = Interp::new(prog_wf, cfg_wf).unwrap();
+    let model_wf = crate::model::InterpModel::new(ip_wf).unwrap();
+    let masks = model_wf.live.action_masks.as_ref().expect("standalone WF action must remain masked");
+    assert_eq!(masks.decided, vec![1u64], "standalone WF <<A>>_x should stay decided in action_masks");
 }

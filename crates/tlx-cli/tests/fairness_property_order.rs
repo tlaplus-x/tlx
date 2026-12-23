@@ -206,3 +206,379 @@ fn syntactic_perturbations_of_boxed_wf_all_defer_liveness_eval() {
         }
     }
 }
+
+const BACKEND_MODES: &[(&str, &[&str], &[(&str, &str)])] = &[
+    ("-tlc -interp", &["-tlc", "-interp", "-workers", "1", "-deadlock"], &[]),
+    (
+        "-tlc -compile (c)",
+        &["-tlc", "-compile", "-workers", "1", "-deadlock"],
+        &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1"), ("TLX_PRERUN_REUSE", "0")],
+    ),
+    ("-tlc -compile (jit)", &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[("TLX_JIT", "only"), ("TLX_PRERUN_REUSE", "0")]),
+    ("-tlc -compile (closure)", &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[("TLX_NO_NATIVE", "1"), ("TLX_PRERUN_REUSE", "0")]),
+    ("default -compile", &["-compile", "-workers", "1", "-deadlock"], &[]),
+    ("-tlc -compile (paranoid)", &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[("TLX_PARANOID", "1")]),
+    ("default -compile (paranoid)", &["-compile", "-workers", "1", "-deadlock"], &[("TLX_PARANOID", "1")]),
+];
+
+fn assert_backend_cases(tag: &str, cases: &[(&str, String, &str, i32, &str)]) {
+    for (name, tla, cfg, expected_code, needle) in cases {
+        let dir = write_spec(&format!("{tag}-{name}"), "M", tla, cfg);
+        for &(mode, args, env) in BACKEND_MODES {
+            let (code, text) = run(dir.path(), "M", args, env);
+            assert_eq!(code, *expected_code, "{name} [{mode}]: expected exit {expected_code}, got {code}\n{text}");
+            assert!(text.contains(needle), "{name} [{mode}]: expected output containing {needle:?}\n{text}");
+        }
+    }
+}
+
+const WF_SC_HEADER: &str =
+    "---- MODULE M ----\nEXTENDS Integers, Sequences\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nBad == Head(<<>>)\n";
+
+#[test]
+fn wf_disabled_short_circuits_subscript_across_all_backends_and_modes() {
+    let ok = "No error has been found";
+    let head = "Head";
+    let base_header = WF_SC_HEADER;
+
+    // All 9 upstream matrix rows for disabled/enabled `WF` and `SF` subscript short-circuiting.
+    let cases: &[(&str, String, &str, i32, &str)] = &[
+        // Row 1: `WF_Bad(FALSE)` in PROPERTY -> 0
+        ("row1_wf_bad_false", format!("{base_header}Prop == WF_Bad(FALSE)\n====\n"), "INIT Init\nNEXT Next\nPROPERTY Prop\n", EXIT_OK, ok),
+        // Row 2: `WF_Bad(x > 5)` in PROPERTY -> 0
+        ("row2_wf_bad_disabled_guard", format!("{base_header}Prop == WF_Bad(x > 5)\n====\n"), "INIT Init\nNEXT Next\nPROPERTY Prop\n", EXIT_OK, ok),
+        // Row 3: `WF_<<x, Bad>>(FALSE)` in PROPERTY -> 0
+        ("row3_wf_tuple_bad_false", format!("{base_header}Prop == WF_<<x, Bad>>(FALSE)\n====\n"), "INIT Init\nNEXT Next\nPROPERTY Prop\n", EXIT_OK, ok),
+        // Row 4: `[](WF_Bad(FALSE))` in PROPERTY -> 0
+        ("row4_boxed_wf_bad_false", format!("{base_header}Prop == [](WF_Bad(FALSE))\n====\n"), "INIT Init\nNEXT Next\nPROPERTY Prop\n", EXIT_OK, ok),
+        // Row 5: `Spec` with `WF_Bad(FALSE)` + `Prop == <>(x = 0)` -> 0
+        (
+            "row5_spec_wf_bad_false_holds",
+            format!("{base_header}Spec == Init /\\ [][Next]_x /\\ WF_Bad(FALSE)\nProp == <>(x = 0)\n====\n"),
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            EXIT_OK,
+            ok,
+        ),
+        // Row 6: `Spec` with `WF_Bad(FALSE)` + `Prop == <>(x = 2)` (with x staying in {0, 1}) -> 13 (also exercises TLX_PARANOID=1 lasso verification!)
+        (
+            "row6_spec_wf_bad_false_violated",
+            "---- MODULE M ----\nEXTENDS Integers, Sequences\nVARIABLE x\nInit == x = 0\nNext == x < 1 /\\ x' = x + 1\nBad == Head(<<>>)\nSpec == Init /\\ [][Next]_x /\\ WF_Bad(FALSE)\nProp == <>(x = 2)\n====\n".to_string(),
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            EXIT_TEMPORAL,
+            "Temporal property Prop was violated",
+        ),
+        // Row 7: `Inv == x < 2` + `Prop == WF_Bad(FALSE)` -> 12 (Invariant violated, exercises `find_error` / `InterpSearchAtoms`)
+        (
+            "row7_inv_violated_before_wf_bad_false",
+            format!("{base_header}Inv == x < 2\nProp == WF_Bad(FALSE)\n====\n"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n",
+            EXIT_INVARIANT,
+            "Invariant Inv is violated",
+        ),
+        // Row 8: `SF_Bad(FALSE)` -> 255 (`<>[]~<<FALSE>>_Bad` is unguarded)
+        ("row8_sf_bad_false_prop", format!("{base_header}Prop == SF_Bad(FALSE)\n====\n"), "INIT Init\nNEXT Next\nPROPERTY Prop\n", EXIT_EVAL, head),
+        (
+            "row8_sf_bad_false_spec",
+            format!("{base_header}Spec == Init /\\ [][Next]_x /\\ SF_Bad(FALSE)\nProp == <>(x = 0)\n====\n"),
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            EXIT_EVAL,
+            head,
+        ),
+        // Row 9: `WF_Bad(TRUE)` -> 255 (`ENABLED <<TRUE>>_Bad` evaluates `Bad`)
+        ("row9_wf_bad_true_prop", format!("{base_header}Prop == WF_Bad(TRUE)\n====\n"), "INIT Init\nNEXT Next\nPROPERTY Prop\n", EXIT_EVAL, head),
+        (
+            "row9_wf_bad_true_spec",
+            format!("{base_header}Spec == Init /\\ [][Next]_x /\\ WF_Bad(TRUE)\nProp == <>(x = 0)\n====\n"),
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            EXIT_EVAL,
+            head,
+        ),
+    ];
+    assert_backend_cases("wf-sc", cases);
+}
+
+#[test]
+fn covered_subaction_merged_ae_and_guarded_tableau_actions_short_circuit() {
+    let ok = "No error has been found";
+    let head = "Head";
+    let base_header = WF_SC_HEADER;
+
+    let cases: &[(&str, String, &str, i32, &str)] = &[
+        // Covered sub-action `EnabledVia` + `ActionMasks`: `x > 5 /\ x' = 0` is a disjunct of `Next`.
+        (
+            "covered_subaction_enabled_via_disabled",
+            "---- MODULE M ----\nEXTENDS Integers, Sequences\nVARIABLE x\nInit == x = 0\nA == x < 2 /\\ x' = x + 1\nB == x > 5 /\\ x' = 0\nNext == A \\/ B\nBad == Head(<<>>)\nSpec == Init /\\ [][Next]_x /\\ WF_Bad(B)\nProp == <>(x = 0)\n====\n".to_string(),
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            EXIT_OK,
+            ok,
+        ),
+        (
+            "covered_subaction_enabled_via_prop",
+            "---- MODULE M ----\nEXTENDS Integers, Sequences\nVARIABLE x\nInit == x = 0\nA == x < 2 /\\ x' = x + 1\nB == x > 5 /\\ x' = 0\nNext == A \\/ B\nBad == Head(<<>>)\nProp == WF_Bad(B)\n====\n".to_string(),
+            "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            EXIT_OK,
+            ok,
+        ),
+        // Disabled `Next` with `WF_Bad(Next)` -> 0.
+        (
+            "disabled_next_wf_bad_next",
+            "---- MODULE M ----\nEXTENDS Integers, Sequences\nVARIABLE x\nInit == x = 0\nNext == x > 5 /\\ x' = 1\nBad == Head(<<>>)\nSpec == Init /\\ [][Next]_x /\\ WF_Bad(Next)\nProp == <>(x = 0)\n====\n".to_string(),
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            EXIT_OK,
+            ok,
+        ),
+        // State-dependent partial subscript `Bad == IF x = 2 THEN Head(<<>>) ELSE x`:
+        // Enabled only at `x = 0` (`x = 0 /\ x' = 1`): skips `Bad` on `(1, 2)` and `(2, 2)` -> 0.
+        (
+            "state_dep_sub_enabled_at_0_skips_2",
+            "---- MODULE M ----\nEXTENDS Integers, Sequences\nVARIABLE x\nInit == x = 0\nA == x = 0 /\\ x' = 1\nB == x = 1 /\\ x' = 2\nNext == A \\/ B\nBad == IF x = 2 THEN Head(<<>>) ELSE x\nSpec == Init /\\ [][Next]_x /\\ WF_Bad(A)\nProp == <>(x = 0)\n====\n".to_string(),
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            EXIT_OK,
+            ok,
+        ),
+        // Enabled at `x = 1` (`x = 1 /\ x' = 0`): on outgoing `B`-step `1 -> 2`, `ENABLED` is true,
+        // so `<<A>>_Bad` (and `check_masked_action_sub`) MUST run and fail on `Bad(2)` -> 255!
+        (
+            "state_dep_sub_enabled_at_1_errors_on_2",
+            "---- MODULE M ----\nEXTENDS Integers, Sequences\nVARIABLE x\nInit == x = 0\nA == x = 1 /\\ x' = 0\nB == (x = 0 /\\ x' = 1) \\/ (x = 1 /\\ x' = 2)\nNext == A \\/ B\nBad == IF x = 2 THEN Head(<<>>) ELSE x\nSpec == Init /\\ [][Next]_x /\\ WF_Bad(A)\nProp == <>(x = 0)\n====\n".to_string(),
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            EXIT_EVAL,
+            head,
+        ),
+        // Merged `[]<>` disjunctions (`LNDisj.toDNF` general short-circuiting):
+        (
+            "merged_ae_action_short_circuits_angle",
+            format!("{base_header}Prop == ~([]<>(x >= 0) \\/ []<>(<<FALSE>>_Bad))\n====\n"),
+            "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            EXIT_TEMPORAL,
+            "Temporal property Prop was violated",
+        ),
+        (
+            "merged_ae_action_short_circuits_wf_enabled_and_taken",
+            format!("{base_header}Prop == ~([]<>(x >= 0) \\/ WF_Bad(TRUE))\n====\n"),
+            "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            EXIT_TEMPORAL,
+            "Temporal property Prop was violated",
+        ),
+        (
+            "merged_ae_state_short_circuits_head",
+            format!("{base_header}Prop == ~([]<>(x >= 0) \\/ []<>(Head(<<>>) = x))\n====\n"),
+            "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            EXIT_TEMPORAL,
+            "Temporal property Prop was violated",
+        ),
+        // Negative controls for merged `[]<>` disjunctions: when guard `x < 0` is false, RHS errors!
+        (
+            "merged_ae_action_false_guard_errors",
+            format!("{base_header}Prop == ~([]<>(x < 0) \\/ WF_Bad(TRUE))\n====\n"),
+            "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            EXIT_EVAL,
+            head,
+        ),
+        (
+            "merged_ae_state_false_guard_errors",
+            format!("{base_header}Prop == ~([]<>(x < 0) \\/ []<>(Head(<<>>) = x))\n====\n"),
+            "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            EXIT_EVAL,
+            head,
+        ),
+        // Guarded tableau action predicate: `[](x = 99) ~> <>(<<FALSE>>_Bad)` short-circuits when `x = 99` is false,
+        // and fails when `[](x = 0) ~> <>(<<FALSE>>_Bad)` is reached on `x = 0`.
+        (
+            "guarded_tableau_action_short_circuits",
+            format!("{base_header}Prop == [](x = 99) ~> <>(<<FALSE>>_Bad)\n====\n"),
+            "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            EXIT_OK,
+            ok,
+        ),
+        (
+            "guarded_tableau_action_active_errors",
+            format!("{base_header}Prop == [](x = 0) ~> <>(<<FALSE>>_Bad)\n====\n"),
+            "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            EXIT_EVAL,
+            head,
+        ),
+    ];
+    assert_backend_cases("wf-sc-gen", cases);
+}
+
+#[test]
+fn overlapping_generator_action_guards_exclude_mask_and_preserve_short_circuit() {
+    let head = "Head";
+    let base_header = WF_SC_HEADER;
+    let cases: &[(&str, String, &str, i32, &str)] = &[
+        // Overlapping `Next` disjuncts where `<<A>>_x` guards a short-circuited RHS:
+        // `A` must not be provisionally masked to false on `B`'s copy of `0 -> 1`.
+        (
+            "overlapping_generator_guard_skips_rhs",
+            "---- MODULE M ----\nEXTENDS Integers, Sequences\nVARIABLE x\nInit == x = 0\nA == x' = 1 - x\nB == x = 0 /\\ x' = 1\nNext == A \\/ B\nProp == ~([]<>(<<A>>_x) \\/ []<>(<<Head(<<>>) = x'>>_x))\n====\n".to_string(),
+            "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            EXIT_TEMPORAL,
+            "Temporal property Prop was violated",
+        ),
+        // Control where `B` generates a genuine non-`A` changing step (`0 -> 2`):
+        // `<<A>>_x` is truly false on `0 -> 2`, so the RHS MUST evaluate and error.
+        (
+            "overlapping_generator_non_a_step_errors",
+            "---- MODULE M ----\nEXTENDS Integers, Sequences\nVARIABLE x\nInit == x = 0\nA == x = 0 /\\ x' = 1\nB == x = 0 /\\ x' = 2\nNext == A \\/ B\nProp == ~([]<>(<<A>>_x) \\/ []<>(<<Head(<<>>) = x'>>_x))\n====\n".to_string(),
+            "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            EXIT_EVAL,
+            head,
+        ),
+        // Same action atom `<<A>>_x` in BOTH standalone `WF_x(A)` (tail) and a
+        // merged `[]<>` guard (non-tail): must remain unmasked everywhere.
+        (
+            "overlapping_generator_wf_and_guard_skips_rhs",
+            "---- MODULE M ----\nEXTENDS Integers, Sequences\nVARIABLE x\nInit == x = 0\nA == x' = 1 - x\nB == x = 0 /\\ x' = 1\nNext == A \\/ B\nSpec == Init /\\ [][Next]_x /\\ WF_x(A)\nProp == ~([]<>(<<A>>_x) \\/ []<>(<<Head(<<>>) = x'>>_x))\n====\n".to_string(),
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            EXIT_TEMPORAL,
+            "Temporal property Prop was violated",
+        ),
+        // `WF_x(A)` merged into an outer `[]<>` disjunction moves `<<A>>_x` from
+        // tail into a non-tail guard position: must stay unmasked on `B`'s copy of `0 -> 1`.
+        (
+            "overlapping_generator_merged_wf_guard_skips_rhs",
+            "---- MODULE M ----\nEXTENDS Integers, Sequences\nVARIABLE x\nInit == x = 0\nA == x' = 1 - x\nB == x = 0 /\\ x' = 1\nNext == A \\/ B\nProp == ~(WF_x(A) \\/ []<>(<<Head(<<>>) = x'>>_x))\n====\n".to_string(),
+            "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+            EXIT_TEMPORAL,
+            "Temporal property Prop was violated",
+        ),
+        // Disabled `WF_Bad(FALSE)` sharing action atom `<<FALSE>>_Bad` with an
+        // unguarded `~[]<><<FALSE>>_Bad` must still report the `Head` error.
+        (
+            "disabled_wf_and_unguarded_same_action_errors",
+            format!("{base_header}Spec == Init /\\ [][Next]_x /\\ WF_Bad(FALSE)\nProp == ~[]<>(<<FALSE>>_Bad)\n====\n"),
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            EXIT_EVAL,
+            head,
+        ),
+    ];
+    assert_backend_cases("wf-sc-mask", cases);
+}
+
+#[test]
+fn wf_disabled_short_circuits_under_view_symmetry_and_simulate() {
+    let ok = "No error has been found";
+
+    // 1. VIEW (`Concrete` liveness path: `expand.rs` / `concrete.rs`):
+    let view_ok_tla = "\
+---- MODULE ViewWf ----
+EXTENDS Integers, Sequences
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+Next == x < 2 /\\ x' = x + 1 /\\ y' = y
+View == x
+Bad == Head(<<>>)
+Spec == Init /\\ [][Next]_<<x, y>> /\\ WF_Bad(FALSE)
+Prop == WF_Bad(x > 5)
+====
+";
+    let view_ok_cfg = "SPECIFICATION Spec\nVIEW View\nPROPERTY Prop\n";
+    let dir_vok = write_spec("wf-view-ok", "ViewWf", view_ok_tla, view_ok_cfg);
+    for &(mode, args, env) in &[
+        ("-tlc -interp", &["-tlc", "-interp", "-workers", "1", "-deadlock"][..], &[][..]),
+        ("-tlc -compile", &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[]),
+        ("paranoid", &["-compile", "-workers", "1", "-deadlock"], &[("TLX_PARANOID", "1")]),
+    ] {
+        let (code, text) = run(dir_vok.path(), "ViewWf", args, env);
+        assert_eq!(code, EXIT_OK, "view_ok [{mode}]:\n{text}");
+        assert!(text.contains(ok), "view_ok [{mode}]:\n{text}");
+    }
+
+    // 2. VIEW violation (Row 6 + merged `[]<>` under VIEW):
+    let view_viol_tla = "\
+---- MODULE ViewWfViol ----
+EXTENDS Integers, Sequences
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+Next == x < 1 /\\ x' = x + 1 /\\ y' = y
+View == x
+Bad == Head(<<>>)
+Spec == Init /\\ [][Next]_<<x, y>> /\\ WF_Bad(FALSE)
+Prop == ~([]<>(x >= 0) \\/ WF_Bad(TRUE))
+====
+";
+    let view_viol_cfg = "SPECIFICATION Spec\nVIEW View\nPROPERTY Prop\n";
+    let dir_vviol = write_spec("wf-view-viol", "ViewWfViol", view_viol_tla, view_viol_cfg);
+    for &(mode, args, env) in &[
+        ("-tlc -interp", &["-tlc", "-interp", "-workers", "1", "-deadlock"][..], &[][..]),
+        ("-tlc -compile", &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[]),
+        ("paranoid", &["-compile", "-workers", "1", "-deadlock"], &[("TLX_PARANOID", "1")]),
+    ] {
+        let (code, text) = run(dir_vviol.path(), "ViewWfViol", args, env);
+        assert_eq!(code, EXIT_TEMPORAL, "view_viol [{mode}]:\n{text}");
+        assert!(text.contains("Temporal property Prop was violated"), "view_viol [{mode}]:\n{text}");
+    }
+
+    // 3. SYMMETRY (`Concrete` liveness path):
+    let sym_tla = "\
+---- MODULE SymWf ----
+EXTENDS Integers, Sequences, TLC
+CONSTANTS a, b
+VARIABLES p, x
+Sym == Permutations({a, b})
+Init == p = a /\\ x = 0
+Next == (p = a /\\ p' = b /\\ x' = 1) \\/ (p = b /\\ p' = a /\\ x' = 0)
+Bad == Head(<<>>)
+Spec == Init /\\ [][Next]_<<p, x>> /\\ WF_Bad(FALSE)
+Prop == <>(x = 0)
+====
+";
+    let sym_cfg = "CONSTANTS a = a b = b\nSPECIFICATION Spec\nSYMMETRY Sym\nPROPERTY Prop\n";
+    let dir_sym = write_spec("wf-sym", "SymWf", sym_tla, sym_cfg);
+    for &(mode, args, env) in &[
+        ("-tlc -interp", &["-tlc", "-interp", "-workers", "1", "-deadlock"][..], &[][..]),
+        ("-tlc -compile", &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[]),
+        ("paranoid", &["-compile", "-workers", "1", "-deadlock"], &[("TLX_PARANOID", "1")]),
+    ] {
+        let (code, text) = run(dir_sym.path(), "SymWf", args, env);
+        assert_eq!(code, EXIT_OK, "sym_ok [{mode}]:\n{text}");
+        assert!(text.contains(ok), "sym_ok [{mode}]:\n{text}");
+    }
+
+    // 4. Simulation (`-simulate`, exercises `trace.rs`):
+    let sim_ok_tla = "\
+---- MODULE SimWf ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+Bad == Head(<<>>)
+Spec == Init /\\ [][Next]_x /\\ WF_Bad(FALSE)
+Prop == WF_Bad(x > 5)
+====
+";
+    let sim_ok_cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let dir_sok = write_spec("wf-sim-ok", "SimWf", sim_ok_tla, sim_ok_cfg);
+    for &(mode, args, env) in &[
+        ("sim -interp", &["-interp", "-simulate", "num=3", "-depth", "5", "-seed", "1", "-deadlock"][..], &[][..]),
+        ("sim -compile", &["-compile", "-simulate", "num=3", "-depth", "5", "-seed", "1", "-deadlock"], &[]),
+        ("sim -compile paranoid", &["-compile", "-simulate", "num=3", "-depth", "5", "-seed", "1", "-deadlock"], &[("TLX_PARANOID", "1")]),
+    ] {
+        let (code, text) = run(dir_sok.path(), "SimWf", args, env);
+        assert_eq!(code, EXIT_OK, "sim_ok [{mode}]:\n{text}");
+    }
+
+    let sim_viol_tla = "\
+---- MODULE SimWfViol ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 2
+Bad == Head(<<>>)
+Spec == Init /\\ [][Next]_x /\\ WF_Bad(FALSE)
+Prop == ~([]<>(x >= 0) \\/ WF_Bad(TRUE))
+====
+";
+    let sim_viol_cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let dir_sviol = write_spec("wf-sim-viol", "SimWfViol", sim_viol_tla, sim_viol_cfg);
+    for &(mode, args, env) in &[
+        ("sim -interp", &["-interp", "-simulate", "num=3", "-depth", "5", "-seed", "1", "-deadlock"][..], &[][..]),
+        ("sim -compile", &["-compile", "-simulate", "num=3", "-depth", "5", "-seed", "1", "-deadlock"], &[]),
+        ("sim -compile paranoid", &["-compile", "-simulate", "num=3", "-depth", "5", "-seed", "1", "-deadlock"], &[("TLX_PARANOID", "1")]),
+    ] {
+        let (code, text) = run(dir_sviol.path(), "SimWfViol", args, env);
+        assert_eq!(code, EXIT_TEMPORAL, "sim_viol [{mode}]:\n{text}");
+        assert!(text.contains("Temporal property Prop was violated"), "sim_viol [{mode}]:\n{text}");
+    }
+}

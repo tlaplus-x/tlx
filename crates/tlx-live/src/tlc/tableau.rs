@@ -4,7 +4,7 @@ use tlx_base::disjoint_sets::DisjointSets;
 use tlx_base::hash::{FxMap, FxSet, Interner};
 
 use super::check_trie::{CheckBudget, LiveLimitError, TrieBuilder, MAX_CHECK_ROW_BYTES};
-use super::formula::F;
+use super::formula::{ActionCheckSink, CheckExpr, F};
 use super::par_set::{par_bits_key_bytes, par_set_bytes, Id, ParBits, ParSet, NO_ID};
 use crate::tableau::{AState, Automaton};
 
@@ -613,14 +613,18 @@ impl PreparedArena {
     }
 
     /// Collect exact ordered state-predicate checks (into `trie`, rooted under
-    /// `parent_node`) and reachable action atoms (into `actions`) for `root`.
+    /// `parent_node`) and state-guarded tableau action checks (into `actions`)
+    /// for `root`.
+    #[allow(clippy::too_many_arguments, reason = "threads factored alpha state/action prefixes into check emission")]
     fn collect_checks_under(
         &self,
         root: Id,
         mode: CheckMode,
         parent_node: u32,
+        parent_state: &[(u32, bool)],
+        parent_acts: &[(u32, bool)],
         trie: &mut TrieBuilder,
-        mut actions: Option<&mut FxSet<u32>>,
+        mut actions: Option<&mut ActionCheckSink<'_>>,
         budget: &mut CheckBudget,
     ) -> Result<(), LiveLimitError> {
         let arena_bytes = self.num_ids().saturating_mul(std::mem::size_of::<T>() + 2 * std::mem::size_of::<Id>());
@@ -632,6 +636,7 @@ impl PreparedArena {
         let mut seen_pars: FxSet<ParBits> = FxSet::default();
         let mut seen_factored: Vec<FactoredPar> = Vec::new();
         let mut prefix_buf: Vec<(u32, bool)> = Vec::new();
+        let mut act_buf: Vec<(u32, bool)> = Vec::new();
 
         if mode == CheckMode::SuccessorsOnly {
             let init_pars = self.particle_closure_factored(&[root], true, budget)?;
@@ -663,7 +668,16 @@ impl PreparedArena {
                 }
                 budget.charge_bytes(par_bits_key_bytes(self.num_ids()))?;
                 seen_pars.insert(fp.base.bits.clone());
-                self.emit_factored_checks(&fp, parent_node, trie, actions.as_deref_mut(), &mut prefix_buf)?;
+                self.emit_factored_checks(
+                    &fp,
+                    parent_node,
+                    parent_state,
+                    parent_acts,
+                    trie,
+                    actions.as_deref_mut(),
+                    &mut prefix_buf,
+                    &mut act_buf,
+                )?;
 
                 let succ_seed = if include_successors {
                     if fp.indep_evens.is_empty() {
@@ -835,13 +849,17 @@ impl PreparedArena {
         Ok(vec![t1])
     }
 
+    #[allow(clippy::too_many_arguments, reason = "reuses caller scratch buffers across factored particle emission")]
     fn emit_factored_checks(
         &self,
         fp: &FactoredPar,
         parent_node: u32,
+        parent_state: &[(u32, bool)],
+        parent_acts: &[(u32, bool)],
         trie: &mut TrieBuilder,
-        mut actions: Option<&mut FxSet<u32>>,
+        mut actions: Option<&mut ActionCheckSink<'_>>,
         prefix_buf: &mut Vec<(u32, bool)>,
+        act_buf: &mut Vec<(u32, bool)>,
     ) -> Result<(), LiveLimitError> {
         prefix_buf.clear();
         let mut has_false = false;
@@ -859,11 +877,21 @@ impl PreparedArena {
         if has_false {
             return Ok(());
         }
-        if let Some(acts) = actions.as_deref_mut() {
+        act_buf.clear();
+        if actions.is_some() {
+            act_buf.extend_from_slice(parent_acts);
             for &x in &fp.base.ids {
-                if let T::Lit { action: true, atom, .. } = self.nodes[x as usize] {
-                    acts.insert(atom);
+                if let T::Lit { action: true, atom, pos } = self.nodes[x as usize] {
+                    act_buf.push((atom, pos));
                 }
+            }
+            let has_own_acts = act_buf.len() > parent_acts.len();
+            if has_own_acts {
+                let mut state_lits = Vec::with_capacity(parent_state.len() + prefix_buf.len());
+                state_lits.extend_from_slice(parent_state);
+                state_lits.extend_from_slice(prefix_buf);
+                let expr = CheckExpr::from_particle_lits(&state_lits, act_buf);
+                actions.as_deref_mut().expect("checked above").push_tableau(expr)?;
             }
         }
         for &e in &fp.indep_evens {
@@ -876,9 +904,15 @@ impl PreparedArena {
                 T::Lit { action: false, atom, pos } => {
                     trie.insert_edge(prefix_node, atom, pos)?;
                 }
-                T::Lit { action: true, atom, .. } => {
-                    if let Some(acts) = actions.as_deref_mut() {
-                        acts.insert(atom);
+                T::Lit { action: true, atom, pos } => {
+                    if let Some(sink) = actions.as_deref_mut() {
+                        let mut state_lits = Vec::with_capacity(parent_state.len() + prefix_buf.len());
+                        state_lits.extend_from_slice(parent_state);
+                        state_lits.extend_from_slice(prefix_buf);
+                        act_buf.push((atom, pos));
+                        let expr = CheckExpr::from_particle_lits(&state_lits, act_buf);
+                        act_buf.pop();
+                        sink.push_tableau(expr)?;
                     }
                 }
                 T::Bool(_) => {}
@@ -952,7 +986,7 @@ fn collect_symbols(f: &F, out: &mut FxSet<(u8, u32)>) {
     }
 }
 
-fn extract_alpha_state(ar: &PreparedArena, par: &ParSet) -> (Vec<(u32, bool)>, bool, Vec<u32>) {
+fn extract_alpha_state(ar: &PreparedArena, par: &ParSet) -> (Vec<(u32, bool)>, bool, Vec<(u32, bool)>) {
     let mut prefix = Vec::new();
     let mut has_false = false;
     for &x in &par.ids {
@@ -968,8 +1002,8 @@ fn extract_alpha_state(ar: &PreparedArena, par: &ParSet) -> (Vec<(u32, bool)>, b
     let mut acts = Vec::new();
     if !has_false {
         for &x in &par.ids {
-            if let T::Lit { action: true, atom, .. } = ar.nodes[x as usize] {
-                acts.push(atom);
+            if let T::Lit { action: true, atom, pos } = ar.nodes[x as usize] {
+                acts.push((atom, pos));
             }
         }
     }
@@ -984,13 +1018,13 @@ fn extract_alpha_state(ar: &PreparedArena, par: &ParSet) -> (Vec<(u32, bool)>, b
 /// Because `B` has a deterministic <= 2-state alpha chain `(b_0, b_1)` and every
 /// `C_j` can stay on its empty-check path at every step `d >= 0` while `C_i`
 /// visits any reachable particle `p_i`, the product tableau's `StateCheckTrie`
-/// and reachable action atoms decompose cleanly into the *sum* of components
+/// and reachable action checks decompose cleanly into the *sum* of components
 /// rooted under `b_0` (step 0) and `b_1` (steps `d >= 1`).
 fn try_collect_factored_components(
     row: &[&F],
     include_successors: bool,
     trie: &mut TrieBuilder,
-    mut actions: Option<&mut FxSet<u32>>,
+    mut actions: Option<&mut ActionCheckSink<'_>>,
     budget: &mut CheckBudget,
 ) -> Result<bool, LiveLimitError> {
     let mut flat = Vec::with_capacity(row.len());
@@ -1089,30 +1123,49 @@ fn try_collect_factored_components(
 
     let node_0 = trie.insert_path_under(NO_ID, &prefix_0)?;
     if !has_false_0 {
-        if let Some(acts) = actions.as_deref_mut() {
-            acts.extend(acts_0);
-        }
-        if include_successors && !has_false_1 && prefix_0 == prefix_1 {
-            if let Some(acts) = actions.as_deref_mut() {
-                acts.extend(acts_1);
+        if !acts_0.is_empty() {
+            if let Some(sink) = actions.as_deref_mut() {
+                sink.push_tableau(CheckExpr::from_particle_lits(&prefix_0, &acts_0))?;
             }
+        }
+        if include_successors && !has_false_1 && prefix_0 == prefix_1 && acts_0 == acts_1 {
             for (comp, root) in &prepared_comps {
-                comp.collect_checks_under(*root, CheckMode::AllReachable, node_0, trie, actions.as_deref_mut(), budget)?;
+                comp.collect_checks_under(
+                    *root,
+                    CheckMode::AllReachable,
+                    node_0,
+                    &prefix_0,
+                    &acts_0,
+                    trie,
+                    actions.as_deref_mut(),
+                    budget,
+                )?;
             }
             return Ok(true);
         }
         for (comp, root) in &prepared_comps {
-            comp.collect_checks_under(*root, CheckMode::InitialOnly, node_0, trie, actions.as_deref_mut(), budget)?;
+            comp.collect_checks_under(*root, CheckMode::InitialOnly, node_0, &prefix_0, &acts_0, trie, actions.as_deref_mut(), budget)?;
         }
     }
     if include_successors {
         let node_1 = trie.insert_path_under(NO_ID, &prefix_1)?;
         if !has_false_1 {
-            if let Some(acts) = actions.as_deref_mut() {
-                acts.extend(acts_1);
+            if !acts_1.is_empty() {
+                if let Some(sink) = actions.as_deref_mut() {
+                    sink.push_tableau(CheckExpr::from_particle_lits(&prefix_1, &acts_1))?;
+                }
             }
             for (comp, root) in &prepared_comps {
-                comp.collect_checks_under(*root, CheckMode::SuccessorsOnly, node_1, trie, actions.as_deref_mut(), budget)?;
+                comp.collect_checks_under(
+                    *root,
+                    CheckMode::SuccessorsOnly,
+                    node_1,
+                    &prefix_1,
+                    &acts_1,
+                    trie,
+                    actions.as_deref_mut(),
+                    budget,
+                )?;
             }
         }
     }
@@ -1129,16 +1182,16 @@ pub(super) fn collect_initial_row_checks(row: &[&F], trie: &mut TrieBuilder, bud
     let mut ar = Arena::default();
     let root = ar.binary_conj_row(row);
     let prepared = ar.prepare(root);
-    prepared.collect_checks_under(root, CheckMode::InitialOnly, NO_ID, trie, None, budget)
+    prepared.collect_checks_under(root, CheckMode::InitialOnly, NO_ID, &[], &[], trie, None, budget)
 }
 
-/// Collect exact ordered state-predicate checks (into `trie`) and reachable
-/// action atoms (into `actions`) across every reachable static `TBGraph`
-/// particle of conjunction tableau row `row`.
+/// Collect exact ordered state-predicate checks (into `trie`) and state-guarded
+/// tableau action checks (into `actions`) across every reachable static
+/// `TBGraph` particle of conjunction tableau row `row`.
 pub(super) fn collect_row_checks(
     row: &[&F],
     trie: &mut TrieBuilder,
-    actions: &mut FxSet<u32>,
+    actions: &mut ActionCheckSink<'_>,
     budget: &mut CheckBudget,
 ) -> Result<(), LiveLimitError> {
     budget.reset_row_bytes(MAX_CHECK_ROW_BYTES);
@@ -1148,7 +1201,7 @@ pub(super) fn collect_row_checks(
     let mut ar = Arena::default();
     let root = ar.binary_conj_row(row);
     let prepared = ar.prepare(root);
-    prepared.collect_checks_under(root, CheckMode::AllReachable, NO_ID, trie, Some(actions), budget)
+    prepared.collect_checks_under(root, CheckMode::AllReachable, NO_ID, &[], &[], trie, Some(actions), budget)
 }
 
 /// Whether `f` can structurally avoid carrying a sticky `T::All` obligation
@@ -1365,140 +1418,4 @@ pub(super) fn particle_tableau(tf: &F) -> (Automaton, Vec<bool>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn check_trie_preserves_order_and_rejects_limit_overflow_cleanly() {
-        let guarded = F::Even(Box::new(F::And(vec![
-            F::All(Box::new(F::Lit { action: false, atom: 0, pos: true })),
-            F::All(Box::new(F::Lit { action: false, atom: 1, pos: false })),
-        ])));
-        let g_row: [&F; 1] = [&guarded];
-
-        let mut trie_builder = TrieBuilder::new();
-        let mut actions = FxSet::default();
-        let mut budget = CheckBudget::default();
-        collect_row_checks(&g_row, &mut trie_builder, &mut actions, &mut budget).unwrap();
-        let trie = trie_builder.finish();
-        assert_eq!(trie.len(), 2);
-        assert!(actions.is_empty());
-
-        // When atom 0 is false, atom 1 is short-circuited.
-        let mut seen = Vec::new();
-        trie.eval(|atom, pos| -> Result<bool, ()> {
-            seen.push((atom, pos));
-            Ok(false)
-        })
-        .unwrap();
-        assert_eq!(seen, vec![(0, true)]);
-
-        // When atom 0 is true, atom 1 is evaluated next.
-        seen.clear();
-        trie.eval(|atom, pos| -> Result<bool, ()> {
-            seen.push((atom, pos));
-            Ok(atom == 0)
-        })
-        .unwrap();
-        assert_eq!(seen, vec![(0, true), (1, false)]);
-
-        // Exceeding node, step, or byte-storage limits returns `Err(LiveLimitError)`
-        // cleanly before cloning or retaining unbounded particles.
-        let mut tiny_nodes = TrieBuilder::with_limit(1);
-        let mut budget_ok = CheckBudget::default();
-        assert_eq!(collect_row_checks(&g_row, &mut tiny_nodes, &mut FxSet::default(), &mut budget_ok), Err(LiveLimitError));
-
-        let mut ok_nodes = TrieBuilder::new();
-        let mut zero_steps = CheckBudget { steps_left: 0, ..CheckBudget::default() };
-        assert_eq!(collect_row_checks(&g_row, &mut ok_nodes, &mut FxSet::default(), &mut zero_steps), Err(LiveLimitError));
-
-        let mut ar = Arena::default();
-        let root = ar.binary_conj_row(&g_row);
-        let prepared = ar.prepare(root);
-        let mut tiny_bytes = CheckBudget { row_bytes_left: 16, ..CheckBudget::default() };
-        assert_eq!(
-            prepared.collect_checks_under(
-                root,
-                CheckMode::AllReachable,
-                NO_ID,
-                &mut TrieBuilder::new(),
-                Some(&mut FxSet::default()),
-                &mut tiny_bytes
-            ),
-            Err(LiveLimitError)
-        );
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn wide_irreducible_or_hits_byte_budget_cleanly() {
-        // Exhausts the 64 MiB row budget by design, so Miri's interpreter
-        // would spend tens of minutes emulating the rejected exploration;
-        // the budget-refusal path stays covered under Miri by the small
-        // `empty_path_probe` and `check_trie` cases above.
-        // 4,096 `[]S_i` + 18 `(P_j \/ Q_j)` under one outer `<>`: disjunctions
-        // have no empty-check path so component factoring cannot apply, and 2^18
-        // wide leaves would require >12 GiB without pre-allocation byte
-        // accounting. Must fail fast with `LiveLimitError`.
-        let mut conj = Vec::with_capacity(4096 + 18);
-        for i in 0..4096u32 {
-            conj.push(F::All(Box::new(F::Lit { action: false, atom: i, pos: true })));
-        }
-        for j in 0..18u32 {
-            let p = F::Lit { action: false, atom: 10_000 + 2 * j, pos: true };
-            let q = F::Lit { action: false, atom: 10_000 + 2 * j + 1, pos: true };
-            conj.push(F::Or(vec![p, q]));
-        }
-        let f = F::Even(Box::new(F::And(conj)));
-        let row: [&F; 1] = [&f];
-        let mut trie = TrieBuilder::new();
-        let mut actions = FxSet::default();
-        let mut budget = CheckBudget::default();
-        assert_eq!(collect_row_checks(&row, &mut trie, &mut actions, &mut budget), Err(LiveLimitError));
-    }
-
-    #[test]
-    fn empty_path_probe_respects_byte_budget_during_expansion_and_indexing() {
-        // Wide conjunction of `<>p_i` under `[]` has a non-trivial alpha
-        // expansion and empty-path cycle (`Next(<>p_i)`).
-        let conj: Vec<F> = (0..64u32).map(|i| F::Even(Box::new(F::Lit { action: false, atom: i, pos: true }))).collect();
-        let f = F::All(Box::new(F::And(conj)));
-        let mut ar = Arena::default();
-        let root = ar.binary(&f);
-        let prepared = ar.prepare(root);
-
-        // 1. Admits the initial 1-term seed, but exhausts budget during alpha
-        //    expansion / beta cloning before returning from `empty_closure`.
-        let seed_only = par_set_bytes(1, prepared.num_ids());
-        let mut exp_budget = CheckBudget { row_bytes_left: seed_only + 8, ..CheckBudget::default() };
-        assert_eq!(prepared.has_empty_path(root, false, &mut exp_budget), Err(LiveLimitError));
-
-        // 2. Measure the exact bytes consumed by `empty_closure(&[root])` so
-        //    `need_cycle = false` succeeds while `need_cycle = true` fails
-        //    cleanly when charging retained `index` keys before cloning.
-        let mut measure = CheckBudget::default();
-        let before = measure.row_bytes_left;
-        assert_eq!(prepared.has_empty_path(root, false, &mut measure), Ok(true));
-        let closure_bytes = before - measure.row_bytes_left;
-        let mut idx_budget = CheckBudget { row_bytes_left: closure_bytes, ..CheckBudget::default() };
-        assert_eq!(prepared.has_empty_path(root, false, &mut idx_budget), Ok(true));
-        let mut idx_budget = CheckBudget { row_bytes_left: closure_bytes, ..CheckBudget::default() };
-        assert_eq!(prepared.has_empty_path(root, true, &mut idx_budget), Err(LiveLimitError));
-    }
-
-    #[test]
-    fn par_bits_covers_inline1_inline2_and_heap_widths() {
-        for num_ids in [1usize, 64, 65, 128, 129, 300] {
-            let mut bits = ParBits::empty(num_ids);
-            assert!(bits.insert(0));
-            assert!(!bits.insert(0));
-            assert!(bits.contains(0));
-            let last = (num_ids - 1) as Id;
-            if last > 0 {
-                assert!(!bits.contains(last));
-                assert!(bits.insert(last));
-                assert!(bits.contains(last));
-            }
-        }
-    }
-}
+mod tests;

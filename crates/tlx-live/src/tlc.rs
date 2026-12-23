@@ -288,8 +288,8 @@ mod par_set;
 mod product;
 mod tableau;
 
-pub use check_trie::{LiveLimitError, StateCheckTrie};
-pub use formula::{check_size, referenced_atoms, schedule_checks, tableau_initial_checks, LiveChecks};
+pub use check_trie::{AtomMemo, LiveLimitError, StateCheckTrie};
+pub use formula::{check_size, referenced_atoms, schedule_checks, tableau_initial_checks, CheckExpr, LiveChecks};
 use formula::{has_pem_free_accepting_sink, solutions, Pem, Solution};
 use product::{Pats, TProduct};
 use tableau::particle_tableau;
@@ -378,30 +378,45 @@ mod tests {
         let fair_cases: [&[Fairness]; 3] =
             [&[], &[Fairness { strong: false, enabled: 1, taken: 0 }], &[Fairness { strong: true, enabled: 1, taken: 0 }]];
         let want_for = |sols: &[Solution], fair: &[Fairness]| {
-            fn collect_all(f: &F, states: &mut Vec<u32>, actions: &mut Vec<u32>) {
-                match f {
-                    F::Bool(_) => {}
-                    &F::Lit { action, atom, .. } => {
-                        if action {
-                            actions.push(atom);
-                        } else {
-                            states.push(atom);
-                        }
-                    }
-                    F::And(xs) | F::Or(xs) => xs.iter().for_each(|x| collect_all(x, states, actions)),
-                    F::All(x) | F::Even(x) => collect_all(x, states, actions),
+            let mut want_check_state: Vec<CheckExpr> = Vec::new();
+            let mut want_check_action: Vec<CheckExpr> = Vec::new();
+            let push_expr = |dst: &mut Vec<CheckExpr>, expr: CheckExpr| {
+                if !matches!(expr, CheckExpr::Bool(_)) && !dst.contains(&expr) {
+                    dst.push(expr);
+                }
+            };
+            for f in fair {
+                if f.strong {
+                    push_expr(&mut want_check_state, CheckExpr::Not(Box::new(CheckExpr::State(f.enabled))));
+                    push_expr(&mut want_check_action, CheckExpr::Action(f.taken));
+                } else {
+                    push_expr(
+                        &mut want_check_action,
+                        CheckExpr::Or(vec![CheckExpr::Not(Box::new(CheckExpr::State(f.enabled))), CheckExpr::Action(f.taken)]),
+                    );
                 }
             }
-            let mut want_check_state: Vec<u32> = fair.iter().map(|f| f.enabled).collect();
             let mut want_particles: Vec<Vec<(u32, bool)>> = Vec::new();
             let mut want_init: Vec<Vec<(u32, bool)>> = Vec::new();
-            let mut ref_states: Vec<u32> = fair.iter().map(|f| f.enabled).collect();
-            let mut ref_actions: Vec<u32> = fair.iter().map(|f| f.taken).collect();
+            let mut ref_states: Vec<u32> = Vec::new();
+            let mut ref_actions: Vec<u32> = Vec::new();
             for sol in sols {
                 for pem in &sol.pems {
-                    for e in pem.ae_state.iter().chain(&pem.ae_action).chain(&pem.ea) {
-                        collect_all(e, &mut ref_states, &mut ref_actions);
-                        collect_all(e, &mut want_check_state, &mut Vec::new());
+                    for e in &pem.ae_state {
+                        push_expr(&mut want_check_state, CheckExpr::from_f(e));
+                    }
+                    for e in &pem.ae_action {
+                        push_expr(&mut want_check_action, CheckExpr::from_f(e));
+                    }
+                    for e in &pem.ea {
+                        let expr = CheckExpr::from_f(e);
+                        let mut acts = Vec::new();
+                        expr.collect_atoms(&mut Vec::new(), &mut acts);
+                        if acts.is_empty() {
+                            push_expr(&mut want_check_state, expr);
+                        } else {
+                            push_expr(&mut want_check_action, expr);
+                        }
                     }
                 }
                 if let Some(tf) = &sol.tf {
@@ -421,24 +436,157 @@ mod tests {
                             want_particles.push(p.clone());
                         }
                         if aut.init.contains(&(idx as u32)) && !p.is_empty() {
-                            want_init.push(p);
+                            want_init.push(p.clone());
                         }
-                        if !saw_false {
-                            for &(atom, _) in &st.action_lits {
-                                ref_actions.push(atom);
-                            }
+                        if !saw_false && !st.action_lits.is_empty() {
+                            push_expr(&mut want_check_action, CheckExpr::from_particle_lits(&p, &st.action_lits));
                         }
                     }
                 }
             }
-            want_check_state.sort_unstable();
-            want_check_state.dedup();
+            for e in &want_check_state {
+                e.collect_atoms(&mut ref_states, &mut ref_actions);
+            }
+            for e in &want_check_action {
+                e.collect_atoms(&mut ref_states, &mut ref_actions);
+            }
             ref_states.sort_unstable();
             ref_states.dedup();
             ref_actions.sort_unstable();
             ref_actions.dedup();
-            (want_check_state, want_particles, want_init, (ref_states, ref_actions))
+            (want_check_state, want_check_action, want_particles, want_init, (ref_states, ref_actions))
         };
+        // Exhaustively verify that `got` (`tableau` + `check_state` + `check_action`)
+        // and the reference `solutions` + `particle_tableau` evaluate the exact
+        // same state and action atoms and produce the exact same error/bitmask
+        // outcome under per-state + per-step memoization across all
+        // 3^(n_states + n_actions) (false / true / error) assignments.
+        fn assert_schedule_equiv(
+            got: &LiveChecks,
+            want_state: &[CheckExpr],
+            want_action: &[CheckExpr],
+            want_particles: &[Vec<(u32, bool)>],
+            n_states: usize,
+            n_actions: usize,
+            ctx: &str,
+        ) {
+            if got.check_state == want_state && got.check_action == want_action {
+                return;
+            }
+            let n_total = n_states + n_actions;
+            let total = 3usize.pow(n_total as u32);
+            let eval_state_only = |list: &[CheckExpr], outcome: &[u8]| -> Result<(u32, u32), ()> {
+                let (mut sk, mut sv) = (0u32, 0u32);
+                for expr in list {
+                    expr.eval(
+                        &mut |a| {
+                            let bit = 1u32 << a;
+                            if sk & bit != 0 {
+                                return Ok(sv & bit != 0);
+                            }
+                            match outcome[a as usize] {
+                                0 => {
+                                    sk |= bit;
+                                    Ok(false)
+                                }
+                                1 => {
+                                    sk |= bit;
+                                    sv |= bit;
+                                    Ok(true)
+                                }
+                                _ => Err(()),
+                            }
+                        },
+                        &mut |_| unreachable!("action atom in check_state"),
+                    )?;
+                }
+                Ok((sk, sv))
+            };
+            let eval_all = |use_got: bool, outcome: &[u8]| -> Result<(u32, u32, u32, u32), ()> {
+                let (mut sk, mut sv, mut ak, mut av) = (0u32, 0u32, 0u32, 0u32);
+                let mut eval_s = |a: u32| -> Result<bool, ()> {
+                    let bit = 1u32 << a;
+                    if sk & bit != 0 {
+                        return Ok(sv & bit != 0);
+                    }
+                    match outcome[a as usize] {
+                        0 => {
+                            sk |= bit;
+                            Ok(false)
+                        }
+                        1 => {
+                            sk |= bit;
+                            sv |= bit;
+                            Ok(true)
+                        }
+                        _ => Err(()),
+                    }
+                };
+                let mut eval_a = |a: u32| -> Result<bool, ()> {
+                    let bit = 1u32 << a;
+                    if ak & bit != 0 {
+                        return Ok(av & bit != 0);
+                    }
+                    match outcome[n_states + a as usize] {
+                        0 => {
+                            ak |= bit;
+                            Ok(false)
+                        }
+                        1 => {
+                            ak |= bit;
+                            av |= bit;
+                            Ok(true)
+                        }
+                        _ => Err(()),
+                    }
+                };
+                if use_got {
+                    got.tableau.eval(|a, pos| Ok(eval_s(a)? == pos))?;
+                    for expr in &got.check_state {
+                        expr.eval(&mut eval_s, &mut eval_a)?;
+                    }
+                    for expr in &got.check_action {
+                        expr.eval(&mut eval_s, &mut eval_a)?;
+                    }
+                } else {
+                    for p in want_particles {
+                        for &(a, pos) in p {
+                            if eval_s(a)? != pos {
+                                break;
+                            }
+                        }
+                    }
+                    for expr in want_state {
+                        expr.eval(&mut eval_s, &mut eval_a)?;
+                    }
+                    for expr in want_action {
+                        expr.eval(&mut eval_s, &mut eval_a)?;
+                    }
+                }
+                Ok((sk, sv, ak, av))
+            };
+            for mut code in 0..total {
+                let mut outcome = [0u8; 6]; // 0 = false, 1 = true, 2 = error
+                for slot in outcome.iter_mut().take(n_total) {
+                    *slot = (code % 3) as u8;
+                    code /= 3;
+                }
+                assert_eq!(
+                    eval_state_only(&got.check_state, &outcome),
+                    eval_state_only(want_state, &outcome),
+                    "{ctx} check_state failed on assignment {:?} (got={:?}, want={want_state:?})",
+                    &outcome[..n_states],
+                    got.check_state
+                );
+                assert_eq!(
+                    eval_all(true, &outcome),
+                    eval_all(false, &outcome),
+                    "{ctx} combined schedule failed on assignment {:?} (got={:?}, want_action={want_action:?})",
+                    &outcome[..n_total],
+                    got.check_action
+                );
+            }
+        }
         // Exhaustively verify that `trie` evaluates the exact same atoms and
         // produces the exact same error/bitmask outcome as evaluating every
         // reference `TBGraph` particle left-to-right under per-state memoization
@@ -512,13 +660,17 @@ mod tests {
             for fair in fair_cases {
                 assert!(check_size(f, fair).is_ok());
                 let sols = solutions(f, fair);
-                let (want_check_state, want_particles, want_init, want_ref) = want_for(&sols, fair);
+                let (want_check_state, want_check_action, want_particles, want_init, want_ref) = want_for(&sols, fair);
                 let got = schedule_checks([f], fair).unwrap();
-                let mut got_check_state = got.check_state.clone();
-                got_check_state.sort_unstable();
-                got_check_state.dedup();
-                assert_eq!(got_check_state.len(), got.check_state.len(), "check_state has duplicates for {f:?} under {fair:?}");
-                assert_eq!(got_check_state, want_check_state, "schedule_checks.check_state of {f:?} under {fair:?}");
+                assert_schedule_equiv(
+                    &got,
+                    &want_check_state,
+                    &want_check_action,
+                    &want_particles,
+                    2,
+                    1,
+                    &format!("schedule_checks of {f:?} under {fair:?}"),
+                );
                 assert_trie_equiv(&got.tableau, &want_particles, 2, &format!("schedule_checks.tableau of {f:?} under {fair:?}"));
                 let got_init = tableau_initial_checks([f], fair).unwrap();
                 assert_trie_equiv(&got_init, &want_init, 2, &format!("tableau_initial_checks of {f:?} under {fair:?}"));
@@ -609,12 +761,17 @@ mod tests {
         for (idx, mf) in mixed_cases.iter().enumerate() {
             for &fair in mixed_fairs {
                 let sols = solutions(mf, fair);
-                let (want_check_state, want_particles, want_init, want_ref) = want_for(&sols, fair);
+                let (want_check_state, want_check_action, want_particles, want_init, want_ref) = want_for(&sols, fair);
                 let got = schedule_checks([mf], fair).unwrap();
-                let mut got_check_state = got.check_state.clone();
-                got_check_state.sort_unstable();
-                got_check_state.dedup();
-                assert_eq!(got_check_state, want_check_state, "mixed case {idx} check_state under {fair:?}");
+                assert_schedule_equiv(
+                    &got,
+                    &want_check_state,
+                    &want_check_action,
+                    &want_particles,
+                    4,
+                    1,
+                    &format!("mixed case {idx} under {fair:?}"),
+                );
                 assert_trie_equiv(&got.tableau, &want_particles, 4, &format!("mixed case {idx} tableau under {fair:?}"));
                 let got_init = tableau_initial_checks([mf], fair).unwrap();
                 assert_trie_equiv(&got_init, &want_init, 4, &format!("mixed case {idx} init checks under {fair:?}"));
@@ -636,9 +793,10 @@ mod tests {
         ];
         for (idx, mf) in five_atom_cases.iter().enumerate() {
             let sols = solutions(mf, &[]);
-            let (want_check_state, want_particles, want_init, want_ref) = want_for(&sols, &[]);
+            let (want_check_state, want_check_action, want_particles, want_init, want_ref) = want_for(&sols, &[]);
             let got = schedule_checks([mf], &[]).unwrap();
             assert_eq!(got.check_state, want_check_state, "5-atom case {idx} check_state");
+            assert_eq!(got.check_action, want_check_action, "5-atom case {idx} check_action");
             assert_trie_equiv(&got.tableau, &want_particles, 5, &format!("5-atom case {idx} tableau"));
             let got_init = tableau_initial_checks([mf], &[]).unwrap();
             assert_trie_equiv(&got_init, &want_init, 5, &format!("5-atom case {idx} init checks"));
@@ -647,8 +805,8 @@ mod tests {
                 sols.iter().any(|sol| sol.tf.is_some() && sol.pems.iter().any(Pem::is_empty) && automaton(sol).1.iter().any(|&b| b));
             assert_eq!(reports_early(mf, &[]), want_early, "5-atom case {idx} reports_early");
         }
-        assert_eq!(schedule_checks([&mixed_cases[0]], &[]).unwrap().check_state, vec![1]);
-        assert_eq!(schedule_checks([&mixed_cases[1]], &[]).unwrap().check_state, vec![2]);
+        assert_eq!(schedule_checks([&mixed_cases[0]], &[]).unwrap().check_state, vec![CheckExpr::Not(Box::new(CheckExpr::State(1)))]);
+        assert_eq!(schedule_checks([&mixed_cases[1]], &[]).unwrap().check_state, vec![CheckExpr::Not(Box::new(CheckExpr::State(2)))]);
         assert!(!reports_early(&mixed_cases[3], &[]));
         // Wide flat disjunction (100,000 copies of `[]p0`, negated to one flat
         // conjunction) must not overflow the call stack.

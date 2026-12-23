@@ -85,12 +85,13 @@ pub fn concrete_bits<M: crate::Model>(
     s: &M::State,
     succ: ConcreteSuccessors<M::State>,
 ) -> Result<ConcreteExpansion<M::State>, crate::ModelError> {
-    let stutter = bits.action(s, s)?;
+    let mut memo = tlx_live::AtomMemo::default();
+    let stutter = bits.action_in(&mut memo, s, s, None)?;
     let mut cut = Vec::new();
     let mut steps = Vec::with_capacity(succ.all.len() + 1);
     steps.push(ConcreteStep { fp: m.fingerprint(s), state: s.clone(), bits: bits.tableau_bits(s)?, step: stutter, action: STUTTER });
     for (t, a, fp, ok) in succ.all {
-        let step = bits.action(s, &t)?;
+        let step = bits.action_in(&mut memo, s, &t, None)?;
         if !ok {
             cut.push(step);
             continue;
@@ -98,7 +99,7 @@ pub fn concrete_bits<M: crate::Model>(
         steps.push(ConcreteStep { fp, bits: bits.tableau_bits(&t)?, state: t, step, action: a });
     }
     let outs: Vec<&[u64]> = steps.iter().map(|c| c.step.as_slice()).chain(cut.iter().map(|b| b.as_slice())).collect();
-    let sbits = bits.state(s, &outs)?;
+    let sbits = bits.state_in(&mut memo, s, &outs)?;
     Ok(ConcreteExpansion { bits: sbits, succ: steps })
 }
 

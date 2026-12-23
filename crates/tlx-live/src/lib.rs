@@ -25,8 +25,8 @@ pub(crate) use graph::CsrView;
 pub use graph::{Bits, Csr, Ids, Offsets, SliceBuf, Stutter};
 pub use normal::{branches, is_tautology, needs_cycle_conditions};
 pub use tlc::{
-    check_concrete, check_size, check_trace, referenced_atoms, reports_early, schedule_checks, tableau_initial_checks, CLasso, CStep, Conc,
-    ConcreteChecker, Event, Expand, Expansion, LiveChecks, LiveLimitError, StateCheckTrie, Succ, TraceState,
+    check_concrete, check_size, check_trace, referenced_atoms, reports_early, schedule_checks, tableau_initial_checks, AtomMemo, CLasso,
+    CStep, CheckExpr, Conc, ConcreteChecker, Event, Expand, Expansion, LiveChecks, LiveLimitError, StateCheckTrie, Succ, TraceState,
 };
 
 /// Temporal formula over pre-evaluated atoms (no `Next` operator: TLA+
