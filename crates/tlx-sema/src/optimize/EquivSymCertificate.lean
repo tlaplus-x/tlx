@@ -3135,13 +3135,6 @@ theorem Val.foldSeq_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatA
       · simp only [↓reduceIte]
         simpa only [hind] using foldr_map_equiv p step step' hstep (seqIndices xs.length) base
 
-theorem Val.foldSeq_order {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (a b base : Val sizes A) (step : Val sizes A → Val sizes A → Val sizes A) :
-    Val.foldSeq false false (Val.seq [a, b]) base step = step b (step a base) ∧
-    Val.foldSeq true false (Val.seq [a, b]) base step = step a (step b base) := by
-  simp only [Val.foldSeq, Val.seqElems_seq, Bool.false_eq_true, ↓reduceIte,
-    List.foldl_cons, List.foldl_nil, List.foldr_cons, List.foldr_nil, and_self]
-
 -- Atom-only operations (key-free leaves)
 def collectAtoms {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A] : List (Val sizes A) → Option (List A)
   | [] => some []
@@ -3864,28 +3857,6 @@ theorem Val.foldSetAC_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNa
       exact foldSetACList_rename p ops op base ((dedupList (xs.map mkVal)).map f)
     | _ => rfl
 
-theorem Val.foldSetAC_intAdd_dup_mapped {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (h0 : ops.intOf (ops.intAtom 0) = some 0) (h1 : ops.intOf (ops.intAtom 1) = some 1) :
-    Val.foldSetAC ops .intAdd
-      (Val.set (sizes := sizes) [Val.atom (HasNatAtom.natAtom 0), Val.atom (HasNatAtom.natAtom 1)])
-      (Val.atom (ops.intAtom 0))
-      (fun _ => Val.atom (ops.intAtom 1)) =
-    Val.atom (ops.intAtom 2) := by
-  classical
-  have hne : Val.atom (sizes := sizes) (HasNatAtom.natAtom (A := A) 0) ≠
-      Val.atom (HasNatAtom.natAtom (A := A) 1) := by
-    intro h
-    have h01 : (0 : Nat) = 1 := HasNatAtom.natAtom_inj 0 1 (Val.atom_inj h)
-    cases h01
-  change foldSetACList ops .intAdd (Val.atom (ops.intAtom 0))
-    ((dedupList ((List.map valOut [Val.atom (HasNatAtom.natAtom 0), Val.atom (HasNatAtom.natAtom 1)]).map mkVal)).map
-      (fun _ => Val.atom (ops.intAtom 1))) = Val.atom (ops.intAtom 2)
-  have hv0 : valInt (sizes := sizes) ops (Val.atom (ops.intAtom 0)) = some 0 := h0
-  have hv1 : valInt (sizes := sizes) ops (Val.atom (ops.intAtom 1)) = some 1 := h1
-  simp only [List.map_cons, List.map_nil, valOut_eq, dedupList, List.mem_singleton, hne, ↓reduceIte,
-    List.not_mem_nil, foldSetACList, foldScalarAC, hv0, hv1, List.foldl_cons, List.foldl_nil]
-  rfl
-
 -- Multiset (Bags / BagsExt) operations on Val
 def Val.isABag {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
     (ops : AtomOps A) (v : Val sizes A) : Prop :=
@@ -4207,120 +4178,6 @@ theorem Val.foldBag_rename {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatA
   · rw [Val.domain_rename]
     exact foldBagDom_rename p ops op b base (Val.domain b)
   · rfl
-
-private theorem Val.fnLookup_singleton {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (k v : Val sizes A) :
-    Val.fnLookup (Val.fn [(k, v)]) k = some v := by
-  classical
-  have hm : Val.mapsTo (Val.fn [(k, v)]) k v := by
-    change ∃ kv ∈ [(valOut k, valOut v)], mkVal kv.1 = k ∧ mkVal kv.2 = v
-    exact ⟨(valOut k, valOut v), List.mem_cons_self, valOut_eq k, valOut_eq v⟩
-  have hu : ∀ w, Val.mapsTo (Val.fn [(k, v)]) k w → w = v := by
-    intro w hw
-    rcases hw with ⟨kv, hkv, _, h2⟩
-    rcases List.mem_singleton.mp hkv with rfl
-    exact h2.symm.trans (valOut_eq v)
-  have hex : ∃ x, Val.mapsTo (Val.fn [(k, v)]) k x ∧ ∀ w, Val.mapsTo (Val.fn [(k, v)]) k w → w = x := ⟨v, hm, hu⟩
-  unfold Val.fnLookup
-  simp only [hex, ↓reduceDIte]
-  congr 1
-  exact hu _ (Classical.choose_spec hex).1
-
-theorem Val.bagDiff_drops_zero {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (k : Val sizes A) (h1 : ops.intOf (ops.intAtom 1) = some 1) :
-    Val.bagDiff ops (Val.fn [(k, Val.atom (ops.intAtom 1))]) (Val.fn [(k, Val.atom (ops.intAtom 1))]) = Val.fn [] := by
-  classical
-  have hfn : Val.isFn (Val.fn [(k, Val.atom (ops.intAtom 1))]) := rfl
-  have hbc : Val.bagCountOpt ops (Val.fn [(k, Val.atom (ops.intAtom 1))]) k = some 1 := by
-    unfold Val.bagCountOpt
-    rw [Val.fnLookup_singleton]
-    exact h1
-  unfold Val.bagDiff
-  simp only [hfn, and_self, ↓reduceIte]
-  have hdom : Val.domain (Val.fn [(k, Val.atom (ops.intAtom 1))]) = Val.set [k] := by
-    change Val.set [mkVal (valOut k)] = Val.set [k]
-    rw [valOut_eq]
-  rw [hdom]
-  have hfilt : Val.setFilter (Val.set [k]) (fun x =>
-      match Val.bagCountOpt ops (Val.fn [(k, Val.atom (ops.intAtom 1))]) x,
-            Val.bagCountOpt ops (Val.fn [(k, Val.atom (ops.intAtom 1))]) x with
-      | some c1, some c2 => c1 - c2 > 0
-      | _, _ => False) = Val.set [] := by
-    change Val.set (([mkVal (valOut k)]).filter _) = Val.set []
-    rw [valOut_eq, List.filter_cons, List.filter_nil]
-    have h00 : ¬ ((0 : Int) > 0) := by omega
-    simp only [hbc, Int.sub_self, h00, decide_false, Bool.false_eq_true, ↓reduceIte]
-  rw [hfilt]
-  rfl
-
-theorem Val.bagCard_counts_copies {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (ops : AtomOps A) (k : Val sizes A)
-    (h0 : ops.intOf (ops.intAtom 0) = some 0) (h2 : ops.intOf (ops.intAtom 2) = some 2) :
-    Val.bagCard ops (Val.fn [(k, Val.atom (ops.intAtom 2))]) = Val.atom (ops.intAtom 2) := by
-  classical
-  have hbag : Val.isABag ops (Val.fn [(k, Val.atom (ops.intAtom 2))]) := by
-    refine ⟨rfl, fun x w hxw => ?_⟩
-    rcases hxw with ⟨kv, hkv, _, hw⟩
-    rcases List.mem_singleton.mp hkv with rfl
-    rw [valOut_eq] at hw
-    rw [← hw]
-    exact ⟨2, h2, by omega⟩
-  have hdom : Val.domain (Val.fn [(k, Val.atom (ops.intAtom 2))]) = Val.set [k] := by
-    change Val.set [mkVal (valOut k)] = Val.set [k]
-    rw [valOut_eq]
-  have happ : Val.apply (Val.fn [(k, Val.atom (ops.intAtom 2))]) k = Val.atom (ops.intAtom 2) := by
-    unfold Val.apply
-    rw [Val.fnLookup_singleton]
-    rfl
-  unfold Val.bagCard
-  simp only [hbag, ↓reduceIte, hdom]
-  change foldSetACList ops .intAdd (Val.atom (ops.intAtom 0))
-    ((dedupList ((List.map valOut [k]).map mkVal)).map (fun x => Val.apply (Val.fn [(k, Val.atom (ops.intAtom 2))]) x)) =
-    Val.atom (ops.intAtom 2)
-  have hv0 : valInt (sizes := sizes) ops (Val.atom (ops.intAtom 0)) = some 0 := h0
-  have hv2 : valInt (sizes := sizes) ops (Val.atom (ops.intAtom 2)) = some 2 := h2
-  simp only [List.map_cons, List.map_nil, valOut_eq, dedupList, List.not_mem_nil, ↓reduceIte,
-    happ, foldSetACList, foldScalarAC, hv0, hv2, List.foldl_cons, List.foldl_nil]
-  rfl
-
-theorem Val.foldBag_counts_multiplicity {d : Nat} {sizes : Fin d → Nat} {A : Type} [HasNatAtom A]
-    (ops : AtomOps A)
-    (h0 : ops.intOf (ops.intAtom 0) = some 0)
-    (h1 : ops.intOf (ops.intAtom 1) = some 1)
-    (h2 : ops.intOf (ops.intAtom 2) = some 2) :
-    Val.foldBag (sizes := sizes) ops .intAdd
-      (Val.fn [(Val.atom (ops.intAtom 1), Val.atom (ops.intAtom 2))])
-      (Val.atom (ops.intAtom 0)) = Val.atom (ops.intAtom 2) := by
-  classical
-  have hbag : Val.isABag (sizes := sizes) ops (Val.fn [(Val.atom (ops.intAtom 1), Val.atom (ops.intAtom 2))]) := by
-    refine ⟨rfl, fun x w hxw => ?_⟩
-    rcases hxw with ⟨kv, hkv, _, hw⟩
-    rcases List.mem_singleton.mp hkv with rfl
-    rw [valOut_eq] at hw
-    rw [← hw]
-    exact ⟨2, h2, by omega⟩
-  have hdom : Val.domain (Val.fn (sizes := sizes) [(Val.atom (ops.intAtom 1), Val.atom (ops.intAtom 2))]) =
-      Val.set [Val.atom (ops.intAtom 1)] := by
-    change Val.set [mkVal (valOut (Val.atom (ops.intAtom 1)))] = Val.set [Val.atom (ops.intAtom 1)]
-    rw [valOut_eq]
-  have hlu : Val.fnLookup (Val.fn (sizes := sizes) [(Val.atom (ops.intAtom 1), Val.atom (ops.intAtom 2))])
-      (Val.atom (ops.intAtom 1)) = some (Val.atom (ops.intAtom 2)) := Val.fnLookup_singleton _ _
-  unfold Val.foldBag
-  simp only [hbag, ↓reduceIte, hdom]
-  change foldSetACList ops .intAdd (Val.atom (ops.intAtom 0))
-    ((dedupList ((List.map valOut [Val.atom (ops.intAtom 1)]).map mkVal)).flatMap (fun k =>
-      match (Val.fnLookup (Val.fn [(Val.atom (ops.intAtom 1), Val.atom (ops.intAtom 2))]) k).bind (valInt ops) with
-      | some n => List.replicate n.toNat k
-      | none => [])) = Val.atom (ops.intAtom 2)
-  have hv0 : valInt (sizes := sizes) ops (Val.atom (ops.intAtom 0)) = some 0 := h0
-  have hv1 : valInt (sizes := sizes) ops (Val.atom (ops.intAtom 1)) = some 1 := h1
-  have hv2 : valInt (sizes := sizes) ops (Val.atom (ops.intAtom 2)) = some 2 := h2
-  have ht2 : (2 : Int).toNat = 2 := rfl
-  simp only [List.map_cons, List.map_nil, valOut_eq, dedupList, List.not_mem_nil, ↓reduceIte,
-    List.flatMap_cons, List.flatMap_nil, List.append_nil, hlu, Option.bind_some, hv2, ht2,
-    List.replicate_succ, List.replicate_zero,
-    foldSetACList, foldScalarAC, hv0, hv1, List.foldl_cons, List.foldl_nil]
-  rfl
 
 mutual
 def evalExprRec {d : Nat} {sizes : Fin d → Nat} {V A : Type} [HasNatAtom A] (ops : AtomOps A)

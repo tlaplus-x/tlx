@@ -571,6 +571,82 @@ theorem admitted_deadlock_restrict_iff {S : Type} {raw : ConstrainedSystem S} {v
     have hvt := hnext s.val t s.property ht
     exact hno ⟨⟨t, hvt⟩, ht⟩
 
+theorem restrict_optimization_correct {S A : Type} {raw : System S} {valid : S → Prop}
+    {red : System A} {proj : { s : S // valid s } → A}
+    (hinit : ∀ s, raw.initial s → valid s)
+    (hnext : ∀ s t, valid s → raw.next s t → valid t)
+    (cert : Certificate (restrictSystem raw valid) red proj) :
+    (∀ st : S, Reachable raw st → raw.safe st) ↔
+    (∀ a, Reachable red a → red.safe a) :=
+  (raw_safety_restrictSystem_iff hinit hnext).trans (safety_iff cert)
+
+theorem restrict_specification_correct {S A : Type} {raw : System S} {valid : S → Prop}
+    {red : System A} {proj : { s : S // valid s } → A}
+    (hinit : ∀ s, raw.initial s → valid s)
+    (hnext : ∀ s t, valid s → raw.next s t → valid t)
+    (cert : Certificate (restrictSystem raw valid) red proj) :
+    (∀ st : S, Reachable (withStuttering raw) st → raw.safe st) ↔
+    (∀ a, Reachable (withStuttering red) a → red.safe a) := by
+  simpa only [stuttering_reachable_iff] using restrict_optimization_correct hinit hnext cert
+
+theorem restrict_counterexample_lifts {S A : Type} {raw : System S} {valid : S → Prop}
+    {red : System A} {proj : { s : S // valid s } → A}
+    (hinit : ∀ s, raw.initial s → valid s)
+    (hnext : ∀ s t, valid s → raw.next s t → valid t)
+    (cert : Certificate (restrictSystem raw valid) red proj)
+    {a} (ha : Reachable red a) (bad : ¬ red.safe a) :
+    ∃ s : { s : S // valid s }, Reachable raw s.val ∧ proj s = a ∧ ¬ raw.safe s.val := by
+  obtain ⟨s, hs, he⟩ := reachable_backward cert ha
+  refine ⟨s, (reachable_restrictSystem_iff hinit hnext s).mp hs, he, ?_⟩
+  intro good
+  apply bad
+  rw [← he]
+  exact (cert.observe s).mp good
+
+theorem restrict_deadlock_preserved {S A : Type} {raw : System S} {valid : S → Prop}
+    {red : System A} {proj : { s : S // valid s } → A}
+    (hnext : ∀ s t, valid s → raw.next s t → valid t)
+    (cert : Certificate (restrictSystem raw valid) red proj)
+    (s : { s : S // valid s }) :
+    (¬ ∃ t : S, raw.next s.val t) ↔ (¬ ∃ a, red.next (proj s) a) := by
+  constructor
+  · intro noStep ⟨a, ha⟩
+    obtain ⟨t, ht, _⟩ := (cert.next s a).mp ha
+    exact noStep ⟨t.val, ht⟩
+  · intro noStep ⟨t, ht⟩
+    have hvt := hnext s.val t s.property ht
+    exact noStep ⟨proj ⟨t, hvt⟩, (cert.next s _).mpr ⟨⟨t, hvt⟩, ht, rfl⟩⟩
+
+theorem restrict_constrained_optimization_correct {S A : Type} {raw : ConstrainedSystem S}
+    {valid : S → Prop} {red : ConstrainedSystem A} {proj : { s : S // valid s } → A}
+    (hinit : ∀ s, raw.toSystem.initial s → valid s)
+    (hnext : ∀ s t, valid s → raw.toSystem.next s t → valid t)
+    (ccert : ConstrainedCertificate (restrictConstrained raw valid) red proj) :
+    ConstrainedSafe raw ↔ ConstrainedSafe red :=
+  (raw_constrained_safety_restrictConstrained_iff hinit hnext).trans (constrained_safety_iff ccert)
+
+theorem restrict_constrained_step_counterexample_lifts {S A : Type} {raw : ConstrainedSystem S}
+    {valid : S → Prop} {red : ConstrainedSystem A} {proj : { s : S // valid s } → A}
+    (hinit : ∀ s, raw.toSystem.initial s → valid s)
+    (hnext : ∀ s t, valid s → raw.toSystem.next s t → valid t)
+    (ccert : ConstrainedCertificate (restrictConstrained raw valid) red proj)
+    {a b} (ha : AdmittedReachable red a) (hab : red.next a b)
+    (bad : ¬ (red.safe b ∧ red.actionSafe a b)) :
+    ∃ s t : { s : S // valid s }, AdmittedReachable raw s.val ∧ raw.next s.val t.val ∧
+      proj s = a ∧ proj t = b ∧ ¬ (raw.safe t.val ∧ raw.actionSafe s.val t.val) := by
+  obtain ⟨s, t, hs, hst, hps, hpt, hbad⟩ :=
+    TlxOptimization.constrained_step_counterexample_lifts ccert ha hab bad
+  exact ⟨s, t, (admitted_restrictConstrained_iff hinit hnext s).mp hs, hst, hps, hpt, hbad⟩
+
+theorem restrict_admitted_deadlock_preserved {S A : Type} {raw : ConstrainedSystem S}
+    {valid : S → Prop} {red : ConstrainedSystem A} {proj : { s : S // valid s } → A}
+    (hinit : ∀ s, raw.toSystem.initial s → valid s)
+    (hnext : ∀ s t, valid s → raw.toSystem.next s t → valid t)
+    (ccert : ConstrainedCertificate (restrictConstrained raw valid) red proj) :
+    (∃ s : S, AdmittedReachable raw s ∧ ¬ ∃ t : S, raw.next s t) ↔
+    (∃ a, AdmittedReachable red a ∧ ¬ ∃ b, red.next a b) :=
+  (admitted_deadlock_restrict_iff hinit hnext).trans (constrained_deadlock_iff ccert)
+
 end ValidRestriction
 
 end

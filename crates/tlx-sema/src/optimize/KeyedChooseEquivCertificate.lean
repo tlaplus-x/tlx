@@ -2872,34 +2872,23 @@ theorem constrained_certificate :
 theorem inductive_invariant (st : m.RState) (hr : Reachable m.rawConcrete st) : m.valid st :=
   ChooseSymPrelude.inductive_invariant_of m.initial_valid m.next_valid st hr
 
-theorem reachable_validConcrete_iff (s : m.ValidState) :
-    Reachable m.validConcrete s ↔ Reachable m.rawConcrete s.val :=
-  ChooseSymPrelude.reachable_restrictSystem_iff m.initial_valid m.next_valid s
-
-theorem raw_safety_iff :
-    (∀ st : m.RState, Reachable m.rawConcrete st → m.rawConcrete.safe st) ↔
-    (∀ s : m.ValidState, Reachable m.validConcrete s → m.validConcrete.safe s) :=
-  ChooseSymPrelude.raw_safety_restrictSystem_iff m.initial_valid m.next_valid
-
 theorem optimization_correct :
     (∀ st : m.RState, Reachable m.rawConcrete st → m.rawConcrete.safe st) ↔
     (∀ a, Reachable m.reduced a → m.reduced.safe a) :=
-  m.raw_safety_iff.trans m.orbitQuotient.optimization_correct
+  ChooseSymPrelude.restrict_optimization_correct m.initial_valid m.next_valid m.certificate
 
 theorem specification_correct :
     (∀ st : m.RState, Reachable (withStuttering m.rawConcrete) st → m.rawConcrete.safe st) ↔
-    (∀ a, Reachable (withStuttering m.reduced) a → m.reduced.safe a) := by
-  simpa only [stuttering_reachable_iff] using m.optimization_correct
+    (∀ a, Reachable (withStuttering m.reduced) a → m.reduced.safe a) :=
+  ChooseSymPrelude.restrict_specification_correct m.initial_valid m.next_valid m.certificate
 
 theorem counterexample_lifts {a} (ha : Reachable m.reduced a) (bad : ¬ m.reduced.safe a) :
-    ∃ s : m.ValidState, Reachable m.rawConcrete s.val ∧ m.project s = a ∧ ¬ m.rawConcrete.safe s.val := by
-  obtain ⟨s, hs, hp, hbad⟩ := m.orbitQuotient.counterexample_lifts ha bad
-  exact ⟨s, (m.reachable_validConcrete_iff s).mp hs, hp, hbad⟩
+    ∃ s : m.ValidState, Reachable m.rawConcrete s.val ∧ m.project s = a ∧ ¬ m.rawConcrete.safe s.val :=
+  ChooseSymPrelude.restrict_counterexample_lifts m.initial_valid m.next_valid m.certificate ha bad
 
 theorem deadlock_preserved (s : m.ValidState) :
     (¬ ∃ t : m.RState, m.rawConcrete.next s.val t) ↔ (¬ ∃ a, m.reduced.next (m.project s) a) :=
-  ⟨fun hno => (m.orbitQuotient.deadlock_preserved s).mp (fun ⟨t, ht⟩ => hno ⟨t.val, ht⟩),
-   fun hno ⟨t, ht⟩ => (m.orbitQuotient.deadlock_preserved s).mpr hno ⟨⟨t, m.next_valid s.val t s.property ht⟩, ht⟩⟩
+  ChooseSymPrelude.restrict_deadlock_preserved m.next_valid m.certificate s
 
 theorem orbit_key_equivalent (s t : m.ValidState) :
     m.project s = m.project t ↔ m.Orbit s t :=
@@ -2907,17 +2896,9 @@ theorem orbit_key_equivalent (s t : m.ValidState) :
     ⟨fun ⟨p, _, hp⟩ => ⟨p, congrArg Subtype.val hp⟩,
      fun ⟨p, hp⟩ => ⟨p, trivial, Subtype.ext hp⟩⟩
 
-theorem admitted_validConstrained_iff (s : m.ValidState) :
-    AdmittedReachable m.validConstrained s ↔ AdmittedReachable m.rawConstrained s.val :=
-  ChooseSymPrelude.admitted_restrictConstrained_iff m.initial_valid m.next_valid s
-
-theorem raw_constrained_safety_iff :
-    ConstrainedSafe m.rawConstrained ↔ ConstrainedSafe m.validConstrained :=
-  ChooseSymPrelude.raw_constrained_safety_restrictConstrained_iff m.initial_valid m.next_valid
-
 theorem constrained_optimization_correct :
     ConstrainedSafe m.rawConstrained ↔ ConstrainedSafe m.constrainedReduced :=
-  m.raw_constrained_safety_iff.trans (constrained_safety_iff m.constrained_certificate)
+  ChooseSymPrelude.restrict_constrained_optimization_correct m.initial_valid m.next_valid m.constrained_certificate
 
 theorem constrained_init_counterexample_lifts {a}
     (ha : m.constrainedReduced.initial a)
@@ -2931,16 +2912,13 @@ theorem constrained_step_counterexample_lifts {a b}
     (bad : ¬ (m.constrainedReduced.safe b ∧ m.constrainedReduced.actionSafe a b)) :
     ∃ s t : m.ValidState, AdmittedReachable m.rawConstrained s.val ∧ m.rawConstrained.next s.val t.val ∧
       m.project s = a ∧ m.project t = b ∧
-      ¬ (m.rawConstrained.safe t.val ∧ m.rawConstrained.actionSafe s.val t.val) := by
-  obtain ⟨s, t, hs, hst, hps, hpt, hbad⟩ :=
-    TlxOptimization.constrained_step_counterexample_lifts m.constrained_certificate ha hab bad
-  exact ⟨s, t, (m.admitted_validConstrained_iff s).mp hs, hst, hps, hpt, hbad⟩
+      ¬ (m.rawConstrained.safe t.val ∧ m.rawConstrained.actionSafe s.val t.val) :=
+  ChooseSymPrelude.restrict_constrained_step_counterexample_lifts m.initial_valid m.next_valid m.constrained_certificate ha hab bad
 
 theorem admitted_deadlock_preserved :
     (∃ s : m.RState, AdmittedReachable m.rawConstrained s ∧ ¬ ∃ t : m.RState, m.rawConstrained.next s t) ↔
     (∃ a, AdmittedReachable m.constrainedReduced a ∧ ¬ ∃ b, m.constrainedReduced.next a b) :=
-  (ChooseSymPrelude.admitted_deadlock_restrict_iff m.initial_valid m.next_valid).trans
-    (constrained_deadlock_iff m.constrained_certificate)
+  ChooseSymPrelude.restrict_admitted_deadlock_preserved m.initial_valid m.next_valid m.constrained_certificate
 
 end Model
 end

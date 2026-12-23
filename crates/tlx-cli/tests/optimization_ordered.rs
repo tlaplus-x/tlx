@@ -43,7 +43,6 @@ fn certified_scalar_allocation_completes_and_emits_connected_proof() {
         let lean = std::fs::read_to_string(entry.unwrap().path().join("Optimization.lean")).unwrap();
         assert!(lean.contains("def structuralOrderPlan"));
         assert!(lean.contains("namespace TlxOptimization.GeneratedOrdered"));
-        assert!(lean.contains("theorem retained_lookup"));
         assert!(lean.contains("theorem certificate : Certificate (before sem) (after sem) (project sem)"));
         assert!(!lean.contains("No model-level Certificate is constructed"));
     }

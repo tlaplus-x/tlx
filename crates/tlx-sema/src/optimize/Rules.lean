@@ -381,4 +381,81 @@ theorem const_subst_constrained_certificate {S A V : Type} {k : Nat}
   rw [hEq]
   exact cert
 
+/-- Quotient of a `ConstrainedSystem` by a state equivalence relation that
+preserves state predicates and satisfies step simulation with action-predicate
+correspondence. Shared across orbit-quotient and inductive symmetry certificates. -/
+structure SimQuotient (S : Type) where
+  system : ConstrainedSystem S
+  setoid : Setoid S
+  statePred_equiv : ∀ {s1 s2 : S}, setoid.r s1 s2 →
+    (system.toSystem.safe s1 ↔ system.toSystem.safe s2) ∧
+    (system.initSafe s1 ↔ system.initSafe s2) ∧
+    (system.constraint s1 ↔ system.constraint s2)
+  step_sim : ∀ {s1 s2 t1 : S}, setoid.r s1 s2 → system.toSystem.next s1 t1 →
+    ∃ t2 : S, system.toSystem.next s2 t2 ∧ setoid.r t2 t1 ∧
+      (system.actionConstraint s2 t2 ↔ system.actionConstraint s1 t1) ∧
+      (system.actionSafe s2 t2 ↔ system.actionSafe s1 t1)
+
+namespace SimQuotient
+variable {S : Type} (sq : SimQuotient S)
+
+def project (s : S) : Quotient sq.setoid :=
+  Quotient.mk sq.setoid s
+
+theorem sim_key_equivalent (s t : S) :
+    sq.project s = sq.project t ↔ sq.setoid.r s t :=
+  ⟨Quotient.exact, fun h => Quotient.sound h⟩
+
+def reduced : System (Quotient sq.setoid) where
+  initial a := ∃ s : S, sq.system.toSystem.initial s ∧ sq.project s = a
+  next a b := ∃ s t : S, sq.project s = a ∧ sq.system.toSystem.next s t ∧ sq.project t = b
+  safe a := Quotient.liftOn a sq.system.toSystem.safe (fun _ _ h => propext (sq.statePred_equiv h).1)
+
+theorem sim_certificate : Certificate sq.system.toSystem sq.reduced sq.project := by
+  constructor
+  · intro a; exact Iff.rfl
+  · intro s a
+    constructor
+    · rintro ⟨x, b, hx, hn, hb⟩
+      obtain ⟨t, ht, htx, _, _⟩ := sq.step_sim (Quotient.exact hx) hn
+      exact ⟨t, ht, (Quotient.sound htx).trans hb⟩
+    · rintro ⟨t, hn, ht⟩
+      exact ⟨s, t, rfl, hn, ht⟩
+  · intro s; exact Iff.rfl
+
+def constrainedReduced : ConstrainedSystem (Quotient sq.setoid) where
+  toSystem := sq.reduced
+  initSafe a := Quotient.liftOn a sq.system.initSafe (fun _ _ h => propext (sq.statePred_equiv h).2.1)
+  constraint a := Quotient.liftOn a sq.system.constraint (fun _ _ h => propext (sq.statePred_equiv h).2.2)
+  actionConstraint a b := ∃ s t : S, sq.project s = a ∧ sq.system.toSystem.next s t ∧
+    sq.system.actionConstraint s t ∧ sq.project t = b
+  actionSafe a b := ∀ s t : S, sq.project s = a → sq.project t = b → sq.system.toSystem.next s t →
+    sq.system.actionSafe s t
+
+theorem sim_constrained_certificate :
+    ConstrainedCertificate sq.system sq.constrainedReduced sq.project := by
+  refine ⟨sq.sim_certificate.initial, sq.sim_certificate.next, sq.sim_certificate.observe,
+    fun _ => Iff.rfl, fun _ => Iff.rfl, ?_, ?_⟩
+  · intro s a
+    constructor
+    · rintro ⟨_, hc, x, y, hx, hxy, hac, hy⟩
+      obtain ⟨t, hnext, hty, hacIff, _⟩ := sq.step_sim (Quotient.exact hx) hxy
+      have hpt : sq.project t = a := (Quotient.sound hty).trans hy
+      have hct : sq.system.constraint t := by
+        change sq.constrainedReduced.constraint (sq.project t)
+        rw [hpt]
+        exact hc
+      exact ⟨t, hnext, hct, hacIff.mpr hac, hpt⟩
+    · rintro ⟨t, hn, hc, hac, rfl⟩
+      exact ⟨⟨s, t, rfl, hn, rfl⟩, hc, ⟨s, t, rfl, hn, hac, rfl⟩⟩
+  · intro s a
+    constructor
+    · intro h _ x y hx hy hxy
+      obtain ⟨t, hnext, hty, _, hasIff⟩ := sq.step_sim (Quotient.exact hx) hxy
+      exact hasIff.mp (h t hnext ((Quotient.sound hty).trans hy))
+    · intro h t hst hpt
+      exact h ⟨s, t, rfl, hst, hpt⟩ s t rfl hpt hst
+
+end SimQuotient
+
 end TlxOptimization
