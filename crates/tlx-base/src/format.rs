@@ -36,7 +36,7 @@ pub enum JsonNewline {
 /// is copied unchanged. The result is valid JSON, not a JavaScript-safe
 /// literal; writers that must match Gson's spelling (`ToJson`) use their
 /// own escaper.
-pub fn push_json_string(out: &mut String, s: &str, newline: JsonNewline) {
+fn push_json_string(out: &mut String, s: &str, newline: JsonNewline) {
     out.push('"');
     for c in s.chars() {
         match c {

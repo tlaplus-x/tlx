@@ -12,7 +12,7 @@ use tlx_runtime::liveness::{LiveResult, STUTTER};
 use tlx_runtime::mem::RssGuard;
 use tlx_value::Value;
 
-use crate::tier::Tier;
+use crate::Tier;
 
 /// The outcome of liveness checking.
 pub enum Liveness {
@@ -101,18 +101,28 @@ impl<'a, S> TraceView<'a, S> {
     /// by `prev` and followed by `next` if any. The states of a trace are
     /// shown in order: `Trace` in the ALIAS is the trace up to the state
     /// shown.
-    pub fn show(&self, i: usize, s: &S, prev: Option<&S>, next: Option<&S>, into: Option<u32>) -> String {
+    fn show_with_path(
+        &self,
+        i: usize,
+        into: Option<u32>,
+        values: impl FnOnce() -> Arc<[Value]>,
+        render: impl FnOnce() -> String,
+    ) -> String {
         use tlx_runtime::live::{with_path, CurrentPath, PathNode};
-        let Some(path) = &self.path else { return (self.text)(i, s, prev, next) };
+        let Some(path) = &self.path else { return render() };
         let node = {
             let mut p = path.borrow_mut();
             p.truncate(i);
             let parent = p.last().cloned();
-            let node = Arc::new(PathNode { values: (self.values)(s), action: into, parent });
+            let node = Arc::new(PathNode { values: values(), action: into, parent });
             p.push(node.clone());
             node
         };
-        with_path(Some(CurrentPath::Known(node)), || (self.text)(i, s, prev, next))
+        with_path(Some(CurrentPath::Known(node)), render)
+    }
+
+    pub fn show(&self, i: usize, s: &S, prev: Option<&S>, next: Option<&S>, into: Option<u32>) -> String {
+        self.show_with_path(i, into, || (self.values)(s), || (self.text)(i, s, prev, next))
     }
 
     /// Like `show`, rendering pre-decoded owned variable values so traces
@@ -125,17 +135,7 @@ impl<'a, S> TraceView<'a, S> {
         next: Option<&Arc<[Value]>>,
         into: Option<u32>,
     ) -> String {
-        use tlx_runtime::live::{with_path, CurrentPath, PathNode};
-        let Some(path) = &self.path else { return (self.val_text)(i, vals, prev, next) };
-        let node = {
-            let mut p = path.borrow_mut();
-            p.truncate(i);
-            let parent = p.last().cloned();
-            let node = Arc::new(PathNode { values: vals.clone(), action: into, parent });
-            p.push(node.clone());
-            node
-        };
-        with_path(Some(CurrentPath::Known(node)), || (self.val_text)(i, vals, prev, next))
+        self.show_with_path(i, into, || vals.clone(), || (self.val_text)(i, vals, prev, next))
     }
 
     /// The label of a step: `<Initial predicate>` or `<Action ...>`, by the

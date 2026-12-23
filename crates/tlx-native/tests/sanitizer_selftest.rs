@@ -139,26 +139,22 @@ fn run(driver: &Path, library: &Path, runtime: &Path, entry: &str) -> Output {
 }
 
 #[test]
-#[ignore = "run by the sanitizers workflow: cargo test --test sanitizer_selftest -- --ignored"]
+#[ignore = "run by the sanitizers workflow: cargo test --test integration sanitizer_selftest:: -- --ignored"]
 fn sanitizer_build_halts_on_address_and_undefined_behavior() {
-    let dir = std::env::temp_dir().join(format!("tlx-sanitizer-selftest-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = tlx_testkit::TempDir::new("sanitizer-selftest");
 
     // Build the probe through the production builder, with a fresh cache so the
     // sanitized library is built here (not reused from an earlier run).
-    let opts = BuildOptions { debug: true, cache_dir: dir.join("cache"), ..Default::default() };
+    let opts = BuildOptions { debug: true, cache_dir: dir.path().join("cache"), ..Default::default() };
     let library = match build(PROBE, &opts) {
         Ok(library) => library,
         Err(e) => {
             skip_or_fail(&format!("{} cannot build a sanitized library: {e}", opts.cc), "");
-            let _ = std::fs::remove_dir_all(&dir);
             return;
         }
     };
     let Some(runtime) = asan_runtime(&opts.cc) else {
         skip_or_fail(&format!("{} does not ship the shared Clang sanitizer runtime to preload", opts.cc), "");
-        let _ = std::fs::remove_dir_all(&dir);
         return;
     };
 
@@ -174,7 +170,6 @@ fn sanitizer_build_halts_on_address_and_undefined_behavior() {
     if !compiled.status.success() {
         let stderr = String::from_utf8_lossy(&compiled.stderr);
         skip_or_fail(&format!("{} cannot build the probe driver", opts.cc), &stderr);
-        let _ = std::fs::remove_dir_all(&dir);
         return;
     }
 
@@ -193,6 +188,4 @@ fn sanitizer_build_halts_on_address_and_undefined_behavior() {
     let ubsan_out = format!("{}{}", String::from_utf8_lossy(&ubsan.stdout), String::from_utf8_lossy(&ubsan.stderr));
     assert!(!ubsan.status.success(), "the signed overflow must not exit zero:\n{ubsan_out}");
     assert!(ubsan_out.contains("runtime error:"), "no UndefinedBehaviorSanitizer diagnostic:\n{ubsan_out}");
-
-    let _ = std::fs::remove_dir_all(&dir);
 }

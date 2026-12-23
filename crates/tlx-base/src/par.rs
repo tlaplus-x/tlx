@@ -54,7 +54,7 @@ impl Abort {
 
 /// Join every handle (the abort flag makes the other workers stop early),
 /// then re-raise the first panic among them.
-pub fn join_pool<T>(handles: Vec<std::thread::ScopedJoinHandle<'_, T>>) -> Vec<T> {
+fn join_pool<T>(handles: Vec<std::thread::ScopedJoinHandle<'_, T>>) -> Vec<T> {
     join_pool_with(handles, || {})
 }
 

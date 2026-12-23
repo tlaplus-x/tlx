@@ -300,51 +300,23 @@ fn verify_outcome_witness(
     witness_index: &mut u64,
 ) {
     use tlx_eval::model::SafetyWitnessKind;
-    match outcome {
-        Outcome::InvariantViolated(name) => {
-            if partial {
-                return;
-            }
-            let mut states = decode_states();
-            corrupt_witness_if_injected(&mut states, inject_at, witness_index);
-            if let Err(err) = base.verify_safety_witness(SafetyWitnessKind::Invariant { name, in_init }, &states) {
-                panic!("TLX_PARANOID: invalid counterexample witness: {err}");
-            }
-        }
-        Outcome::InitPropertyViolated(name) => {
-            if partial {
-                return;
-            }
-            let mut states = decode_states();
-            corrupt_witness_if_injected(&mut states, inject_at, witness_index);
-            if let Err(err) = base.verify_safety_witness(SafetyWitnessKind::InitProperty { name }, &states) {
-                panic!("TLX_PARANOID: invalid counterexample witness: {err}");
-            }
-        }
-        Outcome::ActionPropertyViolated(name) => {
-            if partial {
-                return;
-            }
-            let mut states = decode_states();
-            corrupt_witness_if_injected(&mut states, inject_at, witness_index);
-            if let Err(err) = base.verify_safety_witness(SafetyWitnessKind::ActionProperty { name }, &states) {
-                panic!("TLX_PARANOID: invalid counterexample witness: {err}");
-            }
-        }
-        Outcome::Deadlock => {
-            if partial {
-                return;
-            }
-            let mut states = decode_states();
-            corrupt_witness_if_injected(&mut states, inject_at, witness_index);
-            if let Err(err) = base.verify_safety_witness(SafetyWitnessKind::Deadlock { simulation }, &states) {
-                panic!("TLX_PARANOID: invalid counterexample witness: {err}");
-            }
-        }
-        Outcome::TemporalViolated { properties, lasso, .. } => {
-            verify_liveness_counterexample(base, properties, lasso.as_deref(), inject_at, witness_index);
-        }
-        _ => {}
+    if let Outcome::TemporalViolated { properties, lasso, .. } = outcome {
+        return verify_liveness_counterexample(base, properties, lasso.as_deref(), inject_at, witness_index);
+    }
+    if partial {
+        return;
+    }
+    let kind = match outcome {
+        Outcome::InvariantViolated(name) => SafetyWitnessKind::Invariant { name, in_init },
+        Outcome::InitPropertyViolated(name) => SafetyWitnessKind::InitProperty { name },
+        Outcome::ActionPropertyViolated(name) => SafetyWitnessKind::ActionProperty { name },
+        Outcome::Deadlock => SafetyWitnessKind::Deadlock { simulation },
+        _ => return,
+    };
+    let mut states = decode_states();
+    corrupt_witness_if_injected(&mut states, inject_at, witness_index);
+    if let Err(err) = base.verify_safety_witness(kind, &states) {
+        panic!("TLX_PARANOID: invalid counterexample witness: {err}");
     }
 }
 

@@ -99,90 +99,21 @@ fn write(proofdir: Option<&Path>, contents: &str) -> io::Result<PathBuf> {
     if let Some(cache) = env.path("TLX_CACHE") {
         return write_in(&cache.join("proofs"), contents);
     }
-    let primary =
-        std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from).map(|home| home.join(".cache").join("tlx").join("proofs"));
+    let primary = tlx_base::paths::home().map(|home| home.join(".cache").join("tlx").join("proofs"));
     if let Some(dir) = primary {
         match write_in(&dir, contents) {
             Ok(path) => return Ok(path),
             Err(first) => {
-                if let Ok(fallback) = private_fallback_dir() {
-                    if let Ok(path) = write_in(&fallback, contents) {
-                        return Ok(path);
-                    }
+                let fallback = tlx_base::paths::private_tmp_dir("tlx-proofs")?;
+                if let Ok(path) = write_in(&fallback, contents) {
+                    return Ok(path);
                 }
                 return Err(first);
             }
         }
     }
-    let fallback = private_fallback_dir()?;
+    let fallback = tlx_base::paths::private_tmp_dir("tlx-proofs")?;
     write_in(&fallback, contents)
-}
-
-fn private_fallback_dir() -> io::Result<PathBuf> {
-    private_fallback_dir_in(&std::env::temp_dir())
-}
-
-#[cfg(unix)]
-fn private_fallback_dir_in(tmp_root: &Path) -> io::Result<PathBuf> {
-    use std::fs::DirBuilder;
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-
-    let uid = current_uid_in(tmp_root)?;
-    let dir = tmp_root.join(format!("tlx-proofs-{uid}"));
-    match DirBuilder::new().mode(0o700).create(&dir) {
-        Ok(()) => {}
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(err) => return Err(err),
-    }
-    // Use lstat (`symlink_metadata`) so symlinks are rejected rather than followed.
-    let meta = std::fs::symlink_metadata(&dir)?;
-    if !meta.file_type().is_dir() {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("fallback proof path is not a directory: {}", dir.display())));
-    }
-    if meta.uid() != uid {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("fallback proof directory is not owned by current user: {}", dir.display()),
-        ));
-    }
-    let mode = meta.permissions().mode();
-    if (mode & 0o077) != 0 || (mode & 0o700) != 0o700 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("fallback proof directory must have private 0700 permissions: {}", dir.display()),
-        ));
-    }
-    Ok(dir)
-}
-
-/// Determine the current effective UID in `tmp_root` without `unsafe` FFI by
-/// creating an exclusive `0600` probe file and inspecting its inode via `fstat`.
-#[cfg(unix)]
-fn current_uid_in(tmp_root: &Path) -> io::Result<u32> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-    static PROBE: AtomicU64 = AtomicU64::new(0);
-    let pid = std::process::id();
-    for _ in 0..1_000 {
-        let n = PROBE.fetch_add(1, Ordering::Relaxed);
-        let probe = tmp_root.join(format!(".tlx-proofs-uid.{pid}.{n}"));
-        match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&probe) {
-            Ok(file) => {
-                let res = file.metadata().map(|m| m.uid());
-                drop(file);
-                let _ = std::fs::remove_file(&probe);
-                return res;
-            }
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(err) => return Err(err),
-        }
-    }
-    Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot reserve a temporary uid probe file"))
-}
-
-#[cfg(not(unix))]
-fn private_fallback_dir_in(tmp_root: &Path) -> io::Result<PathBuf> {
-    Ok(tmp_root.join("tlx-proofs"))
 }
 
 /// Content-addressed write under `base/<key>/Optimization.lean`.
@@ -362,7 +293,7 @@ mod tests {
         use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 
         let root = tlx_testkit::TempDir::new("proofs-fallback");
-        let dir = private_fallback_dir_in(root.path()).expect("create private fallback dir");
+        let dir = tlx_base::paths::private_tmp_dir_in(root.path(), "tlx-proofs").expect("create private fallback dir");
         let name = dir.file_name().unwrap().to_str().unwrap();
         assert!(name.starts_with("tlx-proofs-"), "expected per-user dir name, got {name}");
         let meta = std::fs::symlink_metadata(&dir).unwrap();
@@ -371,11 +302,11 @@ mod tests {
         assert_eq!(name, format!("tlx-proofs-{}", meta.uid()));
 
         // Reusing an existing valid 0700 owner directory succeeds.
-        assert_eq!(private_fallback_dir_in(root.path()).unwrap(), dir);
+        assert_eq!(tlx_base::paths::private_tmp_dir_in(root.path(), "tlx-proofs").unwrap(), dir);
 
         // Loose group/other permissions must be refused.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let err = private_fallback_dir_in(root.path()).unwrap_err();
+        let err = tlx_base::paths::private_tmp_dir_in(root.path(), "tlx-proofs").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
         // A symlink at the fallback path must be refused.
@@ -384,7 +315,7 @@ mod tests {
         std::fs::create_dir(&target).unwrap();
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700)).unwrap();
         symlink(&target, &dir).unwrap();
-        let err = private_fallback_dir_in(root.path()).unwrap_err();
+        let err = tlx_base::paths::private_tmp_dir_in(root.path(), "tlx-proofs").unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     }
 
@@ -462,9 +393,10 @@ mod tests {
         // 5. When create_new itself fails with PermissionDenied, propagate PermissionDenied cleanly.
         #[cfg(unix)]
         {
+            use std::os::unix::fs::MetadataExt;
             use std::os::unix::fs::PermissionsExt;
             let root = tlx_testkit::TempDir::new("proofs-link-fallback-ro");
-            if current_uid_in(root.path()).ok() != Some(0) {
+            if std::fs::symlink_metadata(root.path()).map(|m| m.uid()).ok() != Some(0) {
                 let ro_dir = root.join("readonly");
                 std::fs::create_dir(&ro_dir).unwrap();
                 std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();

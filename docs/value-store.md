@@ -313,7 +313,7 @@ Stored runs support both TLC's default 30-minute checkpoint interval and explici
 - `crates/tlx-cli/tests/repr_litmus.rs` — the value-contract litmus specs
   (`tests/specs/Repr*.tla`: aliases, empty function, missing EXCEPT path, CHOOSE order, lazy union,
   EXCEPT side effects and errors) on the interpreter and the closure, C and JIT executors, with the
-  store off, on and `all`, under `TLX_PARANOID`; `crates/tlx-cli/tests/set_comparison.rs` — fallible
+  store off, on and `all`, under `TLX_PARANOID`; `crates/tlx-cli/tests/tlc_equality.rs` — fallible
   set comparisons across the same three settings.
 
 ## 10. Status and remaining gaps

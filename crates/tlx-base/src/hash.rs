@@ -4,7 +4,7 @@ use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 
-pub const INTEGER_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
+const INTEGER_MULTIPLIER: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// The general-purpose in-memory hasher: `rustc-hash` 2 (deterministic, unseeded,
 /// well distributed in the low bits that hashbrown uses). Its finishing rotation

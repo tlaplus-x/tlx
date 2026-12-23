@@ -6,6 +6,11 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Generated-C compilation, caching, and dynamic loading for the tlx TLA+ model checker"
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [dependencies]
 tlx-base.workspace = true
@@ -15,6 +20,7 @@ tlx-value.workspace = true
 
 [dev-dependencies]
 tlx-runtime = { version = "0.3.3", path = "../tlx-runtime" }
+tlx-testkit.workspace = true
 
 [lints]
 workspace = true

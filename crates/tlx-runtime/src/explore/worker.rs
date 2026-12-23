@@ -530,14 +530,10 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         if self.defer_edges {
             self.drain_deferred_edges(task)?;
         }
-        if let Some(edges) = &mut self.shard.edges {
+        if self.shard.edges.is_some() {
             let fp = model.fingerprint(&task.state);
             let init_log = (task.depth == 1).then_some(task.log);
-            let r = match edges.end(&task.state, fp, init_log) {
-                Err(e) if e.is_store_full() => self.retry_edge(&[&task.state], e, |edges| edges.end(&task.state, fp, init_log)),
-                other => other,
-            };
-            edge_error(model, r, task.log)?;
+            self.apply_edge_op(&[&task.state], task.log, |edges| edges.end(&task.state, fp, init_log))?;
         }
         Ok(())
     }
@@ -671,20 +667,19 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         res
     }
 
-    #[inline(never)]
-    fn expand_with_store_gc<const STATS: bool, const ORDERED: bool, const COV: bool>(
-        &mut self,
-        task: &Task<M::State>,
-        count: &mut u64,
-        failure: &mut Option<Failure>,
-    ) -> Result<(), ModelError> {
+    /// Run `model.successors_gc` for `state`, parking at store-GC safepoints
+    /// and latching a hard full when generation reports `StoreFull`.
+    fn for_each_successor_gc<F>(&mut self, state: &M::State, mut emit: F) -> Result<(), ModelError>
+    where
+        F: FnMut(&mut Self, M::State, u32) -> bool,
+    {
         let model = self.shared.model;
         let gc = self.shared.store_gc.expect("store_gc");
         model
-            .successors_gc(&task.state, &mut |ev| match ev {
-                crate::model::GcEvent::Emit(t, act) => self.successor::<STATS, ORDERED, COV, false>(task, t, act, count, failure, 0),
+            .successors_gc(state, &mut |ev| match ev {
+                crate::model::GcEvent::Emit(t, act) => emit(self, t, act),
                 crate::model::GcEvent::Collect { force_drop_archive } => {
-                    self.park_for_store_gc(&[&task.state], force_drop_archive);
+                    self.park_for_store_gc(&[state], force_drop_archive);
                     !self.shared.control().stopped()
                 }
             })
@@ -693,6 +688,18 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
                     gc.mark_full();
                 }
             })
+    }
+
+    #[inline(never)]
+    fn expand_with_store_gc<const STATS: bool, const ORDERED: bool, const COV: bool>(
+        &mut self,
+        task: &Task<M::State>,
+        count: &mut u64,
+        failure: &mut Option<Failure>,
+    ) -> Result<(), ModelError> {
+        self.for_each_successor_gc(&task.state, |this, t, act| {
+            this.successor::<STATS, ORDERED, COV, false>(task, t, act, count, failure, 0)
+        })
     }
 
     /// Unified cold retry path for liveness edge recorder operations (`end`,
@@ -731,56 +738,60 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         Err(last)
     }
 
-    #[inline(never)]
-    fn admits_with_store_gc(&mut self, task: &Task<M::State>, t: &M::State) -> Result<bool, ModelError> {
-        let model = self.shared.model;
+    /// Run one store-GC-aware check of `(task.state, t)`: the collect
+    /// callback parks at a safepoint and reports whether the search stopped,
+    /// and a `StoreFull` result latches the hard-full watermark unless stopped.
+    fn with_store_gc_check<R>(
+        &mut self,
+        task: &Task<M::State>,
+        t: &M::State,
+        run: impl FnOnce(&mut dyn FnMut(bool) -> bool) -> R,
+        is_store_full: impl FnOnce(&R) -> bool,
+    ) -> R {
         let gc = self.shared.store_gc.expect("store_gc");
         let mut stopped = false;
-        let r = crate::model::admits_gc(model, &task.state, t, &mut |force_drop| {
+        let r = run(&mut |force_drop| {
             self.park_for_store_gc(&[&task.state, t], force_drop);
             stopped = self.shared.control().stopped();
             !stopped
         });
-        if let Err(ref e) = r {
-            if e.is_store_full() && !stopped {
-                gc.mark_full();
-            }
+        if is_store_full(&r) && !stopped {
+            gc.mark_full();
         }
         r
+    }
+
+    #[inline(never)]
+    fn admits_with_store_gc(&mut self, task: &Task<M::State>, t: &M::State) -> Result<bool, ModelError> {
+        let model = self.shared.model;
+        self.with_store_gc_check(
+            task,
+            t,
+            |collect| crate::model::admits_gc(model, &task.state, t, collect),
+            |r| matches!(r, Err(e) if e.is_store_full()),
+        )
     }
 
     #[inline(never)]
     fn invariant_with_store_gc(&mut self, task: &Task<M::State>, t: &M::State, r: LogRef) -> Option<Failure> {
         let model = self.shared.model;
-        let gc = self.shared.store_gc.expect("store_gc");
-        let mut stopped = false;
-        let f = super::invariant_failure_gc(model, t, r, &mut |force_drop| {
-            self.park_for_store_gc(&[&task.state, t], force_drop);
-            stopped = self.shared.control().stopped();
-            !stopped
-        });
-        if matches!(&f, Some((Outcome::Error(e), _)) if e.is_store_full()) && !stopped {
-            gc.mark_full();
-        }
-        f
+        self.with_store_gc_check(
+            task,
+            t,
+            |collect| super::invariant_failure_gc(model, t, r, collect),
+            |f| matches!(f, Some((Outcome::Error(e), _)) if e.is_store_full()),
+        )
     }
 
     #[inline(never)]
     fn transition_with_store_gc(&mut self, task: &Task<M::State>, t: &M::State) -> Result<Option<usize>, ModelError> {
         let model = self.shared.model;
-        let gc = self.shared.store_gc.expect("store_gc");
-        let mut stopped = false;
-        let r = model.check_transition_gc(&task.state, t, &mut |force_drop| {
-            self.park_for_store_gc(&[&task.state, t], force_drop);
-            stopped = self.shared.control().stopped();
-            !stopped
-        });
-        if let Err(ref e) = r {
-            if e.is_store_full() && !stopped {
-                gc.mark_full();
-            }
-        }
-        r
+        self.with_store_gc_check(
+            task,
+            t,
+            |collect| model.check_transition_gc(&task.state, t, collect),
+            |r| matches!(r, Err(e) if e.is_store_full()),
+        )
     }
 
     /// Process successor `t` of `task` by action `a` as it is generated
@@ -880,22 +891,10 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         let o = self.shared.observer.expect("an observed search");
         let from = model.fingerprint(&task.state);
         if !o.buffers() {
-            if let Some(gc) = self.shared.store_gc {
-                return model
-                    .successors_gc(&task.state, &mut |ev| match ev {
-                        crate::model::GcEvent::Emit(t, act) => {
-                            self.successor::<STATS, ORDERED, COV, true>(task, t, act, count, failure, from)
-                        }
-                        crate::model::GcEvent::Collect { force_drop_archive } => {
-                            self.park_for_store_gc(&[&task.state], force_drop_archive);
-                            !self.shared.control().stopped()
-                        }
-                    })
-                    .inspect_err(|e| {
-                        if e.is_store_full() {
-                            gc.mark_full();
-                        }
-                    });
+            if self.shared.store_gc.is_some() {
+                return self.for_each_successor_gc(&task.state, |this, t, act| {
+                    this.successor::<STATS, ORDERED, COV, true>(task, t, act, count, failure, from)
+                });
             }
             return model
                 .successors(&task.state, &mut |t, a| self.successor::<STATS, ORDERED, COV, true>(task, t, a, count, failure, from));
@@ -913,23 +912,11 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             deferred_queued: 0,
             defer_enqueue: self.shared.slots.len() > 1,
         };
-        let res = if let Some(gc) = self.shared.store_gc {
-            model
-                .successors_gc(&task.state, &mut |ev| match ev {
-                    crate::model::GcEvent::Emit(t, act) => {
-                        let fp = model.fingerprint(&t);
-                        self.successor_checked::<STATS, ORDERED, COV, true>(task, t, act, fp, count, failure, from, Some(&mut buf))
-                    }
-                    crate::model::GcEvent::Collect { force_drop_archive } => {
-                        self.park_for_store_gc(&[&task.state], force_drop_archive);
-                        !self.shared.control().stopped()
-                    }
-                })
-                .inspect_err(|e| {
-                    if e.is_store_full() {
-                        gc.mark_full();
-                    }
-                })
+        let res = if self.shared.store_gc.is_some() {
+            self.for_each_successor_gc(&task.state, |this, t, act| {
+                let fp = model.fingerprint(&t);
+                this.successor_checked::<STATS, ORDERED, COV, true>(task, t, act, fp, count, failure, from, Some(&mut buf))
+            })
         } else {
             model.successors(&task.state, &mut |t, act| {
                 let fp = model.fingerprint(&t);
@@ -1205,6 +1192,21 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         Ok(())
     }
 
+    /// Run one liveness-edge recorder operation, retrying `StoreFull` at
+    /// store-GC safepoints and mapping interrupting errors to `Failure`.
+    fn apply_edge_op<F>(&mut self, in_flight: &[&M::State], log: LogRef, mut op: F) -> Result<(), Failure>
+    where
+        F: FnMut(&mut super::edges::EdgeRec<'m, M::State>) -> Result<(), ModelError>,
+    {
+        let Some(edges) = self.shard.edges.as_mut() else { return Ok(()) };
+        let first = op(edges);
+        let r = match first {
+            Err(e) if e.is_store_full() => self.retry_edge(in_flight, e, op),
+            other => other,
+        };
+        edge_error(self.shared.model, r, log)
+    }
+
     /// Record `edges.successor` and (for newly admitted states) `edges.found`
     /// for one transition `task.state -> t`.
     fn record_edge_for_successor(
@@ -1216,24 +1218,11 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         in_model: bool,
         is_new_in_model: bool,
     ) -> Result<(), Failure> {
-        let model = self.shared.model;
-        if let Some(edges) = &mut self.shard.edges {
-            let r = match edges.successor(&task.state, t, fp, action, in_model) {
-                Err(e) if e.is_store_full() => {
-                    self.retry_edge(&[&task.state, t], e, |edges| edges.successor(&task.state, t, fp, action, in_model))
-                }
-                other => other,
-            };
-            edge_error(model, r, task.log)?;
+        if self.shard.edges.is_some() {
+            self.apply_edge_op(&[&task.state, t], task.log, |edges| edges.successor(&task.state, t, fp, action, in_model))?;
         }
-        if is_new_in_model {
-            if let Some(edges) = &mut self.shard.edges {
-                let er = match edges.found(t) {
-                    Err(e) if e.is_store_full() => self.retry_edge(&[&task.state, t], e, |edges| edges.found(t)),
-                    other => other,
-                };
-                edge_error(model, er, task.log)?;
-            }
+        if is_new_in_model && self.shard.edges.is_some() {
+            self.apply_edge_op(&[&task.state, t], task.log, |edges| edges.found(t))?;
         }
         Ok(())
     }
@@ -1243,26 +1232,15 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
     /// checks, keeping remaining state-bearing entries rooted in
     /// `self.edge_pending` across any `StoreGc` safepoint.
     fn drain_deferred_edges(&mut self, task: &Task<M::State>) -> Result<(), Failure> {
-        let model = self.shared.model;
         self.edge_pending.reverse();
         while let Some(entry) = self.edge_pending.pop() {
             let step = match entry {
                 PendingEdge::State { state, fp, action, in_model, is_new_in_model } => {
                     self.record_edge_for_successor(task, &state, fp, action, in_model, is_new_in_model)
                 }
-                PendingEdge::RejectedStaged { tok, fp, action } => {
-                    if let Some(edges) = &mut self.shard.edges {
-                        let r = match edges.successor_rejected_staged(&task.state, tok.as_ref(), fp, action) {
-                            Err(e) if e.is_store_full() => self.retry_edge(&[&task.state], e, |edges| {
-                                edges.successor_rejected_staged(&task.state, tok.as_ref(), fp, action)
-                            }),
-                            other => other,
-                        };
-                        edge_error(model, r, task.log)
-                    } else {
-                        Ok(())
-                    }
-                }
+                PendingEdge::RejectedStaged { tok, fp, action } => self.apply_edge_op(&[&task.state], task.log, |edges| {
+                    edges.successor_rejected_staged(&task.state, tok.as_ref(), fp, action)
+                }),
             };
             if let Err(f) = step {
                 self.edge_pending.clear();
@@ -1356,8 +1334,7 @@ pub(super) fn run_worker<'s, 'm, M: Model>(
     local: Local<'s, 'm, M::State>,
     shard: Shard<'m, M::State>,
 ) -> WorkerOut<'m, M::State> {
-    live::set_current_worker(Some(me));
-    live::with_source(shared, || run_worker_in(shared, me, local, shard))
+    live::with_worker(Some(me), || live::with_source(shared, || run_worker_in(shared, me, local, shard)))
 }
 
 /// `run_worker`, with the live statistics installed.

@@ -17,7 +17,7 @@ use crate::report::{
     finish, finish_with_traces, live_branches, print_continued_violations, Run, SavedTraces, EXIT_ASSUMPTION, EXIT_CONFIG_ERROR,
     EXIT_EVAL_ERROR, EXIT_GENERAL_ERROR, EXIT_LIVENESS_EVAL,
 };
-use crate::tier::Tier;
+use crate::Tier;
 use crate::{autosym, coverage, load, out, process, recovery, settings, simulation, stats, symcheck};
 use crate::{parse_only, print_finished, print_mode, PROGRESS_EVERY, PROGRESS_EVERY_SHORT};
 

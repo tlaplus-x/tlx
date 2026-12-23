@@ -682,6 +682,7 @@ dependencies = [
  "libloading",
  "tlx-base",
  "tlx-runtime",
+ "tlx-testkit",
  "tlx-value",
 ]
 

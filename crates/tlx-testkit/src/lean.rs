@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use std::process::Command;
 
 /// Standard Lean axioms permitted in verified certificates.
-pub const ALLOWED_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
+const ALLOWED_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
 
 /// Locate a `lean` binary from `$LEAN_BIN`, `PATH`, or `$HOME/.elan/bin/lean`.
-pub fn find_lean_binary() -> Option<PathBuf> {
+fn find_lean_binary() -> Option<PathBuf> {
     if let Ok(explicit) = std::env::var("LEAN_BIN") {
         let p = PathBuf::from(explicit);
         if p.is_file() {

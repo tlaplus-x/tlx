@@ -280,3 +280,32 @@ fn sim_view_tableau_consistency_vl6_passes() {
         assert_eq!(code, 0, "VL6 [{mode_name}] expected exit 0:\n{out}");
     }
 }
+
+/// A constraint observing `TLCGet("action")` on a successor must see the
+/// incoming action that generated it, not the predecessor's action. Both
+/// CONSTRAINT and ACTION_CONSTRAINT are checked with the incoming action in
+/// scope; `A` is the only action leaving x = 0, so restoring the predecessor
+/// early rejects the sole successor and falsely reports a deadlock.
+#[test]
+fn sim_constraint_sees_incoming_action() {
+    let tla = "\
+---- MODULE SimConstraintAction ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+A == x = 0 /\\ x' = 1
+Next == A
+Spec == Init /\\ [][Next]_x
+Allowed == x = 0 \\/ TLCGet(\"action\").name = \"A\"
+====
+";
+    let cfg = "SPECIFICATION Spec\nCONSTRAINT Allowed\nACTION_CONSTRAINT Allowed\n";
+    let dir = write_spec("SimConstraintAction", tla, cfg);
+    for tier in ["-interp", "-compile"] {
+        let args = [tier, "-simulate", "num=1", "-depth", "1", "-workers", "1", "-seed", "1"];
+        let (code, out) = run(&dir, "SimConstraintAction", &args, &[]);
+        assert_eq!(code, 0, "constraint must admit the incoming-action successor ({tier}):\n{out}");
+        assert!(!out.contains("Deadlock"), "{tier} must not report deadlock:\n{out}");
+        assert!(out.contains("The number of states generated: 2"), "{tier} simulation must take the A step:\n{out}");
+    }
+}

@@ -427,6 +427,11 @@ impl<'m, S> EdgeRec<'m, S> {
     }
 
     pub(super) fn fail(&mut self, e: ModelError) -> Result<(), ModelError> {
+        self.record_fail(&e);
+        Err(e)
+    }
+
+    fn record_fail(&mut self, e: &ModelError) {
         self.failed = true;
         self.error = Some(e.clone());
         let b = self.fps.block_len() * 8;
@@ -436,7 +441,21 @@ impl<'m, S> EdgeRec<'m, S> {
         self.stutter_varies = false;
         self.init = Vec::new();
         self.cur_state_memo.clear();
-        Err(e)
+    }
+
+    /// Evaluate one liveness atom: a `StoreFull` error is returned for a
+    /// store-GC retry without failing the recorder; any other error latches
+    /// the recorder as failed (dropping partial recordings) and is returned.
+    #[inline]
+    fn eval_atom<T>(&mut self, result: Result<T, ModelError>) -> Result<T, ModelError> {
+        match result {
+            Ok(value) => Ok(value),
+            Err(e) if e.is_store_full() => Err(e),
+            Err(e) => {
+                self.record_fail(&e);
+                Err(e)
+            }
+        }
     }
 
     #[inline]
@@ -470,11 +489,8 @@ impl<'m, S> EdgeRec<'m, S> {
             return Ok(());
         }
         let mask = self.masks.and_then(|m| m.eval.get(action as usize)).map(Vec::as_slice);
-        let b = match self.atoms.action_in(&mut self.cur_state_memo, s, t, mask) {
-            Ok(b) => b,
-            Err(e) if e.is_store_full() => return Err(e),
-            Err(e) => return self.fail(e),
-        };
+        let r = self.atoms.action_in(&mut self.cur_state_memo, s, t, mask);
+        let b = self.eval_atom(r)?;
         self.record_step(b, fp, action, in_model);
         Ok(())
     }
@@ -491,11 +507,8 @@ impl<'m, S> EdgeRec<'m, S> {
         if self.failed {
             return Ok(());
         }
-        let b = match self.atoms.action_staged_in(&mut self.cur_state_memo, s, staged) {
-            Ok(b) => b,
-            Err(e) if e.is_store_full() => return Err(e),
-            Err(e) => return self.fail(e),
-        };
+        let r = self.atoms.action_staged_in(&mut self.cur_state_memo, s, staged);
+        let b = self.eval_atom(r)?;
         self.record_step(b, fp, action, false);
         Ok(())
     }
@@ -584,11 +597,8 @@ impl<'m, S> EdgeRec<'m, S> {
         if self.failed {
             return Ok(());
         }
-        match self.atoms.tableau(t) {
-            Ok(()) => Ok(()),
-            Err(e) if e.is_store_full() => Err(e),
-            Err(e) => self.fail(e),
-        }
+        let r = self.atoms.tableau(t);
+        self.eval_atom(r)
     }
 
     /// After all successors of `s` (fingerprint `fp`) were generated
@@ -599,19 +609,14 @@ impl<'m, S> EdgeRec<'m, S> {
             return Ok(());
         }
         self.share_decided();
-        let stutter = match self.atoms.action_in(&mut self.cur_state_memo, s, s, None) {
-            Ok(b) => self.actions.intern(b),
-            Err(e) if e.is_store_full() => return Err(e),
-            Err(e) => return self.fail(e),
-        };
+        let r = self.atoms.action_in(&mut self.cur_state_memo, s, s, None);
+        let b = self.eval_atom(r)?;
+        let stutter = self.actions.intern(b);
         let pats = &self.actions.pats;
         let outs: Vec<&[u64]> =
             self.cur_pats.iter().chain(std::iter::once(&stutter)).chain(&self.cur_cut).map(|&p| &*pats[p as usize]).collect();
-        let b = match self.atoms.state_in(&mut self.cur_state_memo, s, &outs) {
-            Ok(b) => b,
-            Err(e) if e.is_store_full() => return Err(e),
-            Err(e) => return self.fail(e),
-        };
+        let r = self.atoms.state_in(&mut self.cur_state_memo, s, &outs);
+        let b = self.eval_atom(r)?;
         let sp = self.states.intern(b);
         self.fps.push(fp);
         self.meta.push(sp);
@@ -765,22 +770,9 @@ impl<'m, S> EdgeRec<'m, S> {
 }
 
 /// The checkpoint codes of the error kinds (the context of an atom's error
-/// is `Other`). Append only: the codes are in checkpoints.
+/// is `Other`). Append only: the codes are in checkpoints (`KINDS` order).
 fn kind_code(k: ErrorKind) -> u8 {
-    match k {
-        ErrorKind::General => 0,
-        ErrorKind::Unsupported => 1,
-        ErrorKind::AssertFailed => 2,
-        ErrorKind::DivisionByZero => 3,
-        ErrorKind::ArgumentError => 4,
-        ErrorKind::Overflow => 5,
-        ErrorKind::NullPowerNull => 6,
-        ErrorKind::ApplyEmptySeq => 7,
-        ErrorKind::IntegerTooBig => 8,
-        ErrorKind::LayoutMiss => 9,
-        ErrorKind::FunctionDomain => 10,
-        ErrorKind::StoreFull => 11,
-    }
+    KINDS.iter().position(|&x| x == k).expect("error kind in KINDS") as u8
 }
 
 fn kind_of_code(c: u8) -> Option<ErrorKind> {
@@ -911,6 +903,25 @@ pub fn liveness_memory_error(what: &str, need: usize, budget: usize) -> String {
     )
 }
 
+/// Run `f` over one part per record with at most `workers` threads (never
+/// more than the record parts, at least one); true when every part completed
+/// (`Some(())`), false when a part stopped early.
+fn map_record_parts<P: Send, E: Send>(
+    parts: Vec<P>,
+    workers: usize,
+    f: impl Fn(&tlx_base::par::Abort, P) -> Result<Option<()>, E> + Sync,
+) -> Result<bool, E> {
+    if parts.is_empty() {
+        return Ok(true);
+    }
+    let threads = parts.len().min(workers.max(1));
+    #[cfg(test)]
+    tests::note_pool_threads(threads);
+    let pool = tlx_base::par::Pool { threads, stack: tlx_base::par::Stack::Default };
+    let results = pool.map_owned(parts, f)?;
+    Ok(results.into_iter().all(|result| result.is_some()))
+}
+
 /// The CSR graph of the records of all workers (in worker order), or None
 /// if a record is missing: an atom failed, or a target was not expanded (the
 /// search did not explore the whole state space). Spilled records are read
@@ -926,8 +937,9 @@ pub(super) fn build<S>(
     spill: &Spill,
     partial: bool,
     stream_csr: bool,
+    workers: usize,
 ) -> Result<Option<LiveGraph>, IoError> {
-    build_graph(recs.iter_mut().collect(), spill, partial, true, stream_csr)
+    build_graph(recs.iter_mut().collect(), spill, partial, true, stream_csr, workers)
 }
 
 /// A periodic snapshot borrows the same logs that final translation drains.
@@ -937,6 +949,7 @@ pub(super) fn build_graph<S>(
     partial: bool,
     drain: bool,
     stream_csr: bool,
+    workers: usize,
 ) -> Result<Option<LiveGraph>, IoError> {
     if recs.iter().any(|r| r.failed) {
         return Ok(None);
@@ -1031,7 +1044,7 @@ pub(super) fn build_graph<S>(
     // Pass 2a: translate target fingerprints into `tgt` (in-memory or
     // streamed to a read-only mapped spill file) using `index`, then drop
     // `index` before Pass 2b populates `edge_pat` and `state_pat`.
-    let tgt = build_targets(&mut recs, &index, sink, &off, e_stored, implicit, spill, drain, stream_csr)?;
+    let tgt = build_targets(&mut recs, &index, sink, &off, e_stored, implicit, spill, drain, stream_csr, workers)?;
     let index_bytes = index.bytes();
     drop(index);
     if index_bytes >= 64 << 20 || stream_csr {
@@ -1045,7 +1058,7 @@ pub(super) fn build_graph<S>(
     let max_apat = actions.pats.len().saturating_sub(1) as u32;
     let max_spat = states.pats.len().saturating_sub(1) as u32;
     let Some((edge_pat, state_pat)) =
-        build_patterns(recs, remap, &off, e_stored, total_nodes, n, max_apat, max_spat, implicit, spill, drain, stream_csr)?
+        build_patterns(recs, remap, &off, e_stored, total_nodes, n, max_apat, max_spat, implicit, spill, drain, stream_csr, workers)?
     else {
         return Ok(None);
     };
@@ -1172,12 +1185,13 @@ fn build_targets<S>(
     spill: &Spill,
     drain: bool,
     stream_csr: bool,
+    workers: usize,
 ) -> Result<Option<SliceBuf<u32>>, IoError> {
     if stream_csr {
         let mut builder = MappedArrayBuilder::<u32>::new(spill, "liveness-tgt", e_stored)?;
         let ranges = worker_edge_ranges(recs, off);
         let writers = builder.split_ranges(&ranges, CSR_STREAM_BUF_BYTES);
-        let ok = translate_targets_into(recs, index, sink, off, writers, implicit, spill, drain)?;
+        let ok = translate_targets_into(recs, index, sink, off, writers, implicit, spill, drain, workers)?;
         if !ok {
             return Ok(None);
         }
@@ -1185,7 +1199,7 @@ fn build_targets<S>(
     }
     let mut tgt = vec![0u32; e_stored];
     let sinks = split_slice_sinks(&mut tgt, recs, off);
-    let ok = translate_targets_into(recs, index, sink, off, sinks, implicit, spill, drain)?;
+    let ok = translate_targets_into(recs, index, sink, off, sinks, implicit, spill, drain, workers)?;
     Ok(ok.then_some(SliceBuf::Heap(tgt)))
 }
 
@@ -1201,6 +1215,7 @@ fn translate_targets_into<S, W: ElemSink<u32>>(
     implicit: bool,
     spill: &Spill,
     drain: bool,
+    workers: usize,
 ) -> Result<bool, IoError> {
     let extra_edge = usize::from(!implicit);
     let mut parts = Vec::with_capacity(recs.len());
@@ -1211,11 +1226,7 @@ fn translate_targets_into<S, W: ElemSink<u32>>(
         base += records;
         parts.push((&mut **r, out, first, records));
     }
-    if parts.is_empty() {
-        return Ok(true);
-    }
-    let pool = tlx_base::par::Pool { threads: parts.len(), stack: tlx_base::par::Stack::Default };
-    let results = pool.map_owned(parts, |abort, (r, mut out, first, records)| {
+    map_record_parts(parts, workers, |abort, (r, mut out, first, records)| {
         let EdgeRec { fps, .. } = r;
         let mut it =
             if drain { std::mem::replace(fps, SpillVec::new(4096, "edges-fps")).drain(Some(spill)) } else { fps.iter(Some(spill)) };
@@ -1252,8 +1263,7 @@ fn translate_targets_into<S, W: ElemSink<u32>>(
             Some(e) => Err(e),
             None => Ok(ok),
         }
-    })?;
-    Ok(results.into_iter().all(|result| result.is_some()))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1270,23 +1280,35 @@ fn build_patterns<S>(
     spill: &Spill,
     drain: bool,
     stream_csr: bool,
+    workers: usize,
 ) -> Result<Option<(Ids, Ids)>, IoError> {
     let mut state_pat = Ids::zeros(total_nodes, max_spat);
     if stream_csr {
         let edge_pat = if max_apat <= u8::MAX as u32 {
-            build_patterns_streamed::<S, u8>(recs, remap, off, e_stored, &mut state_pat, n, implicit, spill, drain)?
+            build_patterns_streamed::<S, u8>(recs, remap, off, e_stored, &mut state_pat, n, implicit, spill, drain, workers)?
                 .map(|m| Ids::U8(slice_buf_from_mapped(m)))
         } else if max_apat <= u16::MAX as u32 {
-            build_patterns_streamed::<S, u16>(recs, remap, off, e_stored, &mut state_pat, n, implicit, spill, drain)?
+            build_patterns_streamed::<S, u16>(recs, remap, off, e_stored, &mut state_pat, n, implicit, spill, drain, workers)?
                 .map(|m| Ids::U16(slice_buf_from_mapped(m)))
         } else {
-            build_patterns_streamed::<S, u32>(recs, remap, off, e_stored, &mut state_pat, n, implicit, spill, drain)?
+            build_patterns_streamed::<S, u32>(recs, remap, off, e_stored, &mut state_pat, n, implicit, spill, drain, workers)?
                 .map(|m| Ids::U32(slice_buf_from_mapped(m)))
         };
         return Ok(edge_pat.map(|ep| (ep, state_pat)));
     }
     let mut edge_pat = Ids::zeros(e_stored, max_apat);
-    let ok = translate_patterns_mem(recs, remap, off, &mut edge_pat, &mut state_pat, n, implicit, spill, drain)?;
+    macro_rules! dispatch {
+        ($ep:expr, $e:ty) => {{
+            let ep = $ep.as_mut_slice().expect("in-memory edge_pat");
+            let sinks = split_slice_sinks(ep, &recs, off);
+            translate_patterns_state::<S, $e, _>(recs, remap, sinks, &mut state_pat, n, implicit, spill, drain, workers)?
+        }};
+    }
+    let ok = match &mut edge_pat {
+        Ids::U8(ep) => dispatch!(ep, u8),
+        Ids::U16(ep) => dispatch!(ep, u16),
+        Ids::U32(ep) => dispatch!(ep, u32),
+    };
     Ok(ok.then_some((edge_pat, state_pat)))
 }
 
@@ -1301,68 +1323,42 @@ fn build_patterns_streamed<S, E: PatId + Plain>(
     implicit: bool,
     spill: &Spill,
     drain: bool,
+    workers: usize,
 ) -> Result<Option<MappedSlice<E>>, IoError> {
     let mut builder = MappedArrayBuilder::<E>::new(spill, "liveness-edge-pat", e_stored)?;
     let ranges = worker_edge_ranges(&recs, off);
     let writers = builder.split_ranges(&ranges, CSR_STREAM_BUF_BYTES);
-    let ok = match state_pat {
-        Ids::U8(sp) => {
-            let sp = sp.as_mut_slice().expect("in-memory state_pat");
-            translate_patterns_into(recs, remap, writers, &mut sp[..n], implicit, spill, drain)?
-        }
-        Ids::U16(sp) => {
-            let sp = sp.as_mut_slice().expect("in-memory state_pat");
-            translate_patterns_into(recs, remap, writers, &mut sp[..n], implicit, spill, drain)?
-        }
-        Ids::U32(sp) => {
-            let sp = sp.as_mut_slice().expect("in-memory state_pat");
-            translate_patterns_into(recs, remap, writers, &mut sp[..n], implicit, spill, drain)?
-        }
-    };
+    let ok = translate_patterns_state::<S, E, _>(recs, remap, writers, state_pat, n, implicit, spill, drain, workers)?;
     if !ok {
         return Ok(None);
     }
     Ok(Some(builder.finish()?))
 }
 
-/// Pass 2b of `build_graph` (in-memory): dispatch on the narrow `Ids` widths
-/// of `edge_pat` and `state_pat` and fill both from `r.meta` after `index` is dropped.
+/// Dispatch on the width of `state_pat`'s `Ids` slice, filling it and the
+/// `sinks` from `r.meta` after `index` is dropped.
 #[allow(clippy::too_many_arguments)]
-fn translate_patterns_mem<S>(
+fn translate_patterns_state<S, E: PatId, W: ElemSink<E>>(
     recs: Vec<&mut EdgeRec<'_, S>>,
     remap: Vec<(Vec<u32>, Vec<u32>)>,
-    off: &Offsets,
-    edge_pat: &mut Ids,
+    sinks: Vec<W>,
     state_pat: &mut Ids,
     n: usize,
     implicit: bool,
     spill: &Spill,
     drain: bool,
+    workers: usize,
 ) -> Result<bool, IoError> {
     macro_rules! dispatch {
-        ($ep:expr) => {{
-            let ep = $ep.as_mut_slice().expect("in-memory edge_pat");
-            let sinks = split_slice_sinks(ep, &recs, off);
-            match state_pat {
-                Ids::U8(sp) => {
-                    let sp = sp.as_mut_slice().expect("in-memory state_pat");
-                    translate_patterns_into(recs, remap, sinks, &mut sp[..n], implicit, spill, drain)
-                }
-                Ids::U16(sp) => {
-                    let sp = sp.as_mut_slice().expect("in-memory state_pat");
-                    translate_patterns_into(recs, remap, sinks, &mut sp[..n], implicit, spill, drain)
-                }
-                Ids::U32(sp) => {
-                    let sp = sp.as_mut_slice().expect("in-memory state_pat");
-                    translate_patterns_into(recs, remap, sinks, &mut sp[..n], implicit, spill, drain)
-                }
-            }
+        ($sp:expr) => {{
+            let sp = $sp.as_mut_slice().expect("in-memory state_pat");
+            translate_patterns_into(recs, remap, sinks, &mut sp[..n], implicit, spill, drain, workers)
         }};
     }
-    match edge_pat {
-        Ids::U8(ep) => dispatch!(ep),
-        Ids::U16(ep) => dispatch!(ep),
-        Ids::U32(ep) => dispatch!(ep),
+    match state_pat {
+        Ids::U8(sp) => dispatch!(sp),
+        Ids::U16(sp) => dispatch!(sp),
+        Ids::U32(sp) => dispatch!(sp),
     }
 }
 
@@ -1375,6 +1371,7 @@ fn translate_patterns_into<S, E: PatId, P: PatId, W: ElemSink<E>>(
     implicit: bool,
     spill: &Spill,
     drain: bool,
+    workers: usize,
 ) -> Result<bool, IoError> {
     let mut parts = Vec::with_capacity(recs.len());
     let mut sp_rest = state_pat;
@@ -1384,11 +1381,7 @@ fn translate_patterns_into<S, E: PatId, P: PatId, W: ElemSink<E>>(
         sp_rest = sr;
         parts.push((r, smap, amap, out, s));
     }
-    if parts.is_empty() {
-        return Ok(true);
-    }
-    let pool = tlx_base::par::Pool { threads: parts.len(), stack: tlx_base::par::Stack::Default };
-    let results = pool.map_owned(parts, |abort, (r, smap, amap, mut out, s)| {
+    map_record_parts(parts, workers, |abort, (r, smap, amap, mut out, s)| {
         let EdgeRec { meta, .. } = r;
         let mut mi =
             if drain { std::mem::replace(meta, SpillVec::new(4096, "edges-meta")).drain(Some(spill)) } else { meta.iter(Some(spill)) };
@@ -1424,8 +1417,7 @@ fn translate_patterns_into<S, E: PatId, P: PatId, W: ElemSink<E>>(
             Some(e) => Err(e),
             None => Ok(ok),
         }
-    })?;
-    Ok(results.into_iter().all(|result| result.is_some()))
+    })
 }
 
 #[cfg(test)]

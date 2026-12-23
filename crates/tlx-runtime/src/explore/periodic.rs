@@ -105,7 +105,7 @@ impl Periodic {
             }
             stream_csr
         };
-        let graph = match edges::build_graph(records, &shared.opts.spill, true, false, stream_csr) {
+        let graph = match edges::build_graph(records, &shared.opts.spill, true, false, stream_csr, shared.opts.workers) {
             Ok(Some(g)) => g,
             Ok(None) => return,
             Err(e) => {

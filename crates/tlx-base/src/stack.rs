@@ -43,7 +43,7 @@ where
 }
 
 /// Spawn a scoped thread with the overflow fallback installed before `f`.
-pub fn spawn_scoped<'scope, 'env, F, T>(
+fn spawn_scoped<'scope, 'env, F, T>(
     builder: std::thread::Builder,
     scope: &'scope std::thread::Scope<'scope, 'env>,
     f: F,
