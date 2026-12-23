@@ -5,12 +5,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use tlx_front::cfg::CfgValue;
 
-use super::schema::{expr_as_key_free_atom, expr_as_single_group, partition_init_conjuncts, FreshAllocSchema, WitnessSourceInfo};
+use super::schema::{partition_init_conjuncts, FreshAllocSchema, WitnessSourceInfo};
 use crate::builtins::Builtin as B;
 use crate::hir::*;
 use crate::optimize::phase::choose_sym::expr_has_choose;
 use crate::optimize::phase::equiv_sym::lower::LowerCtx;
-use crate::optimize::phase::equiv_sym::{AtomKey, GroupInfo, MovedKeys};
+use crate::optimize::phase::equiv_sym::{expr_as_key_free_atom, expr_as_single_group, fold_form_conj, AtomKey, GroupInfo, MovedKeys};
 use crate::optimize::phase::{
     collect_unchanged_vars, expr_alpha_eq, max_local, mentions_local, mentions_prime_or_unchanged, ordinary_unchanged, subst_primed_var,
     CheckSpec,
@@ -291,14 +291,6 @@ fn replace_alloc_ite(
     out
 }
 
-fn fold_conj_lean(forms: &[String]) -> String {
-    let mut it = forms.iter();
-    let Some(first) = it.next() else {
-        return "(Form.truth true)".to_string();
-    };
-    it.fold(first.clone(), |acc, f| format!("(Form.conj {acc} {f})"))
-}
-
 /// Lower one `Init` branch using the canonical `partition_init_conjuncts` split
 /// shared with schema inference and validation.
 fn lower_init_branch(program: &Program, rb: &RawBranch, ctx: &mut LowerCtx<'_>) -> Option<LoweredInitBranch> {
@@ -321,7 +313,7 @@ fn lower_init_branch(program: &Program, rb: &RawBranch, ctx: &mut LowerCtx<'_>) 
         for e in &inits_raw {
             inits.push(scope.lower_expr(e, false)?);
         }
-        Some(LoweredInitBranch { bounds: bound_leans, bounds_raw, guard: fold_conj_lean(&guard_leans), guards_raw, inits, inits_raw })
+        Some(LoweredInitBranch { bounds: bound_leans, bounds_raw, guard: fold_form_conj(guard_leans), guards_raw, inits, inits_raw })
     })
 }
 
@@ -851,7 +843,7 @@ fn lower_step_branch(
             scope.apply_positive_fact(g);
             pre_leans.push(gl);
         }
-        let pre_guard_lean = fold_conj_lean(&pre_leans);
+        let pre_guard_lean = fold_form_conj(pre_leans);
         let alloc_val_lean = match &alloc_v {
             None => None,
             Some(v) => Some(scope.lower_expr(v, false)?),
@@ -867,7 +859,7 @@ fn lower_step_branch(
             scope.apply_positive_fact(g);
             post_leans.push(gl);
         }
-        let post_guard_lean = fold_conj_lean(&post_leans);
+        let post_guard_lean = fold_form_conj(post_leans);
 
         let mut updates_lean = vec![String::new(); nvars];
         let mut map_upds = Vec::with_capacity(schema.map_defaults.len());
@@ -1088,30 +1080,6 @@ pub(super) fn lower_model(
     let constraint_lean = crate::optimize::phase::equiv_sym::lower_form_conj(ctx, spec.constraints, false)?;
     let action_constraint_lean = crate::optimize::phase::equiv_sym::lower_form_conj(ctx, spec.action_constraints, true)?;
     let action_obs_lean = crate::optimize::phase::equiv_sym::lower_form_conj(ctx, spec.action_props, true)?;
-
-    // Intern all schema and witness atoms so atom IDs are available before emission.
-    ctx.atom_id_of(schema.empty_atom.clone());
-    if let Some((_, ref ek)) = schema.last_var {
-        ctx.atom_id_of(ek.clone());
-    }
-    for md in &schema.map_defaults {
-        ctx.atom_id_of(md.default_atom.clone());
-    }
-    for ws in &witness_sources {
-        match ws {
-            WitnessSourceInfo::MapSource { val_path, empty_atom, .. } => {
-                ctx.atom_id_of(empty_atom.clone());
-                for f in val_path {
-                    ctx.atom_id_of(f.clone());
-                }
-            }
-            WitnessSourceInfo::SetSource { key_path, val_path, .. } => {
-                for f in key_path.iter().chain(val_path.iter()) {
-                    ctx.atom_id_of(f.clone());
-                }
-            }
-        }
-    }
 
     Some(LoweredFreshAllocModel {
         init_branches: lowered_inits,

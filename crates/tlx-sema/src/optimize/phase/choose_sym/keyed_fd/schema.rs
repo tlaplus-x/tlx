@@ -10,12 +10,12 @@ use std::sync::Arc;
 
 use tlx_front::cfg::CfgValue;
 
-use crate::optimize::phase::equiv_sym::{GroupInfo, GroupMask, MovedKeys};
+use crate::optimize::phase::equiv_sym::{exact_sym_mask_of_set_expr, GroupInfo, GroupMask};
 use crate::optimize::phase::hir_util::{
     expr_alpha_eq_primed, is_ordinary_unchanged_of, mentions_primed_var, mentions_var, try_subst_at_bounded, MAX_SUBST_DEPTH,
 };
 use crate::optimize::phase::sym_totality::Shape;
-use crate::optimize::phase::{variable, Branch, SymGroupKind};
+use crate::optimize::phase::{variable, Branch};
 use crate::{builtins::Builtin as B, hir::*, Program};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +62,6 @@ impl ModelSchema {
     pub(super) fn infer(
         program: &Program,
         groups: &[GroupInfo],
-        all_keys: &MovedKeys,
         consts: &BTreeMap<ConstId, &CfgValue>,
         var_shapes: &[Shape],
         init_branches: &[Branch],
@@ -80,9 +79,7 @@ impl ModelSchema {
                 let id = msg_sets.len();
                 msg_sets.push(MsgSetSchema { var });
                 roles.push(VarRole::MsgSet(id));
-            } else if let Some((key_groups, record_fields)) =
-                infer_keyed_map(var, shape, groups, all_keys, consts, init_branches, step_branches)
-            {
+            } else if let Some((key_groups, record_fields)) = infer_keyed_map(var, shape, groups, consts, init_branches, step_branches) {
                 let id = maps.len();
                 maps.push(MapSchema { var, key_groups, record_fields });
                 roles.push(VarRole::Map(id));
@@ -136,7 +133,6 @@ fn infer_keyed_map(
     var: VarId,
     shape: &Shape,
     groups: &[GroupInfo],
-    all_keys: &MovedKeys,
     consts: &BTreeMap<ConstId, &CfgValue>,
     init_branches: &[Branch],
     step_branches: &[Branch],
@@ -156,7 +152,7 @@ fn infer_keyed_map(
         _ => None,
     };
     for b in init_branches {
-        extract_map_init(b, var, &key_groups, groups, all_keys, consts)?;
+        extract_map_init(b, var, &key_groups, groups, consts)?;
     }
     for b in step_branches {
         extract_map_step(b, var, key_groups.len(), record_fields.as_deref())?;
@@ -179,100 +175,6 @@ pub(super) fn exact_sym_mask_of_shape(s: &Shape) -> Option<GroupMask> {
     }
 }
 
-pub(super) fn exact_sym_mask_of_set_expr(
-    e: &Expr,
-    groups: &[GroupInfo],
-    all_keys: &MovedKeys,
-    consts: &BTreeMap<ConstId, &CfgValue>,
-) -> Option<GroupMask> {
-    match &*e.kind {
-        ExprKind::Const(cid) => {
-            let cfg_val = consts.get(cid)?;
-            exact_sym_mask_of_cfg_val(cfg_val, groups, all_keys)
-        }
-        ExprKind::CfgLiteral(v) => exact_sym_mask_of_cfg_val(v, groups, all_keys),
-        ExprKind::SetEnum(es) => {
-            let mut models = BTreeSet::new();
-            let mut strs = BTreeSet::new();
-            for item in es {
-                match &*item.kind {
-                    ExprKind::Str(s) => {
-                        if !all_keys.contains_str(s) {
-                            return None;
-                        }
-                        strs.insert(s.clone());
-                    }
-                    ExprKind::CfgLiteral(v) => {
-                        let CfgValue::ModelValue(m) = &**v else { return None };
-                        let a: Arc<str> = Arc::from(m.as_str());
-                        if !all_keys.contains_model(&a) {
-                            return None;
-                        }
-                        models.insert(a);
-                    }
-                    _ => return None,
-                }
-            }
-            match_key_sets_to_mask(&models, &strs, groups)
-        }
-        ExprKind::Builtin { op: B::Cup, args } if args.len() == 2 => {
-            let m1 = exact_sym_mask_of_set_expr(&args[0], groups, all_keys, consts)?;
-            let m2 = exact_sym_mask_of_set_expr(&args[1], groups, all_keys, consts)?;
-            Some(m1 | m2)
-        }
-        _ => None,
-    }
-}
-
-fn exact_sym_mask_of_cfg_val(val: &CfgValue, groups: &[GroupInfo], all_keys: &MovedKeys) -> Option<GroupMask> {
-    let CfgValue::Set(items) = val else { return None };
-    let mut models = BTreeSet::new();
-    let mut strs = BTreeSet::new();
-    for item in items {
-        match item {
-            CfgValue::ModelValue(m) => {
-                let a: Arc<str> = Arc::from(m.as_str());
-                if !all_keys.contains_model(&a) {
-                    return None;
-                }
-                models.insert(a);
-            }
-            CfgValue::Str(s) => {
-                let a: Arc<str> = Arc::from(s.as_str());
-                if !all_keys.contains_str(&a) {
-                    return None;
-                }
-                strs.insert(a);
-            }
-            _ => return None,
-        }
-    }
-    match_key_sets_to_mask(&models, &strs, groups)
-}
-
-fn match_key_sets_to_mask(models: &BTreeSet<Arc<str>>, strs: &BTreeSet<Arc<str>>, groups: &[GroupInfo]) -> Option<GroupMask> {
-    if models.is_empty() && strs.is_empty() {
-        return None;
-    }
-    let mut mask = 0u16;
-    let mut rem_models = models.clone();
-    let mut rem_strs = strs.clone();
-    for (gi, g) in groups.iter().enumerate() {
-        let target = match g.kind {
-            SymGroupKind::Model => &mut rem_models,
-            SymGroupKind::Str => &mut rem_strs,
-            SymGroupKind::Int => continue,
-        };
-        if g.key_set.iter().all(|k| target.contains(k)) {
-            for k in &g.key_set {
-                target.remove(k);
-            }
-            mask |= 1u16 << gi;
-        }
-    }
-    (mask != 0 && rem_models.is_empty() && rem_strs.is_empty()).then_some(mask)
-}
-
 pub(super) fn extract_init_rhs(branch: &Branch, var: VarId) -> Option<&Expr> {
     let mut found = None;
     for t in &branch.terms {
@@ -293,7 +195,6 @@ pub(super) fn extract_map_init(
     var: VarId,
     key_groups: &[GroupMask],
     groups: &[GroupInfo],
-    all_keys: &MovedKeys,
     consts: &BTreeMap<ConstId, &CfgValue>,
 ) -> Option<MapInitRaw> {
     let mut cur = extract_init_rhs(branch, var)?;
@@ -307,7 +208,7 @@ pub(super) fn extract_map_init(
         if vs.len() != 1 {
             return None;
         }
-        let dom_mask = exact_sym_mask_of_set_expr(&bounds[0].set, groups, all_keys, consts)?;
+        let dom_mask = exact_sym_mask_of_set_expr(&bounds[0].set, groups, consts, true)?;
         if dom_mask != expected_mask {
             return None;
         }

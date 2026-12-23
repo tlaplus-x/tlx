@@ -10,7 +10,6 @@
 //!
 //! while preserving empty-witness `CHOOSE` errors (`none`) and refusing partial/unsound choices.
 
-mod bounds;
 mod domain_infer;
 pub(in crate::optimize::phase) use domain_infer::expr_has_choose;
 mod expressions;
@@ -27,7 +26,6 @@ use super::{
     expr_alpha_eq_with_bindings, max_local, mentions_any_local, mentions_any_var, mentions_free_local, mentions_local, variable, Branch,
 };
 use crate::{builtins::Builtin as B, hir::*, Program};
-use bounds::{infer_model_bounds, LocalBounds, ModelBounds};
 use domain_infer::{
     classify_var, collect_projected_fields, exact_k_subset_family, group_mask_exact, independent, mask_atoms_domain, split_branches,
     validate_typed_groups, VarShape,
@@ -36,7 +34,7 @@ use invariant::{FlagInitKind, InvPlan, MsgInitKind};
 use pure_expr::AuxScope;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
-use step::{val_bound_to_hint, StepCase};
+use step::StepCase;
 use tlx_front::cfg::Config;
 
 struct InitCase {
@@ -48,10 +46,8 @@ struct Emitter<'a> {
     program: &'a Program,
     cfg: &'a Config,
     domains: &'a Domains,
-    model_bounds: ModelBounds,
     totality: &'a super::sym_totality::TotalityChecker<'a>,
     step_locals: Locals,
-    step_local_bounds: LocalBounds,
     step_check_env: super::sym_totality::CheckEnv,
     fold_vars: &'a HashMap<LocalId, Option<Expr>>,
     groups: &'a [GroupInfo],
@@ -189,8 +185,6 @@ fn certify_classic(
     }
 
     let (equiv_groups, equiv_all_keys) = super::equiv_sym::validate_typed_groups(typed_groups)?;
-    let model_bounds = infer_model_bounds(program, cfg, &domains, &shapes, &norm.fold_vars, &groups, &init_branches, &steps);
-    let bound_hints: Vec<Option<super::sym_totality::IntBoundHint>> = model_bounds.vars.iter().map(val_bound_to_hint).collect();
     let totality = super::sym_totality::build_choose_totality_checker(
         program,
         cfg,
@@ -200,7 +194,6 @@ fn certify_classic(
         &next_norm,
         norm_spec,
         &norm.fold_vars,
-        &bound_hints,
     )?;
 
     let next_local = norm
@@ -214,10 +207,8 @@ fn certify_classic(
         program,
         cfg,
         domains: &domains,
-        model_bounds,
         totality: &totality,
         step_locals: Locals::new(),
-        step_local_bounds: LocalBounds::new(),
         step_check_env: super::sym_totality::CheckEnv::default(),
         fold_vars: &norm.fold_vars,
         groups: &groups,
@@ -624,10 +615,8 @@ mod tests {
             program: &program,
             cfg: &cfg,
             domains: &domains,
-            model_bounds: infer_model_bounds(&program, &cfg, &domains, &[VarShape::Core], &empty_folds, &groups, &[], &[]),
             totality: &totality,
             step_locals: Locals::new(),
-            step_local_bounds: LocalBounds::new(),
             step_check_env: super::super::sym_totality::CheckEnv::default(),
             fold_vars: &empty_folds,
             groups: &groups,

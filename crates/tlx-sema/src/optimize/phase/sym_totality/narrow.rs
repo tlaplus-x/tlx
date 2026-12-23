@@ -515,6 +515,9 @@ impl<'a> TotalityChecker<'a> {
         if set_elems_provably_nonempty(self, set) {
             env.nonempty_sets.push((Expr::new(ExprKind::Local(id), set.span), in_prime));
         }
+        if !expr_mentions_free_at(set) {
+            env.proven_members.push((Expr::new(ExprKind::Local(id), set.span), set.clone(), in_prime));
+        }
         self.apply_set_filter_facts_to_local(id, set, in_prime, env);
     }
 
@@ -770,6 +773,11 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::Field { record, field } => {
                 self.narrow_bool_tag_field(record, field, positive, in_prime, vars, env);
             }
+            ExprKind::FnApp { func, args } if positive && args.len() == 1 && matches!(&*func.kind, ExprKind::Var(_)) => {
+                if !expr_mentions_free_at(cond) {
+                    push_positive_fact(env, cond.clone(), in_prime);
+                }
+            }
             ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => {
                 self.apply_fact_with_vars(&args[0], positive, in_prime, vars, env);
             }
@@ -789,6 +797,21 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 => {
                 if positive && (is_cardinality_expr(&args[0]) || is_cardinality_expr(&args[1])) {
                     push_positive_fact(env, cond.clone(), in_prime);
+                }
+                if positive && !expr_mentions_free_at(cond) {
+                    let bool_app = if matches!(&*args[1].kind, ExprKind::Bool(true)) {
+                        Some(&args[0])
+                    } else if matches!(&*args[0].kind, ExprKind::Bool(true)) {
+                        Some(&args[1])
+                    } else {
+                        None
+                    };
+                    if let Some(app) = bool_app {
+                        if matches!(&*app.kind, ExprKind::FnApp { func, args: fa } if fa.len() == 1 && matches!(&*func.kind, ExprKind::Var(_)))
+                        {
+                            push_positive_fact(env, app.clone(), in_prime);
+                        }
+                    }
                 }
                 if !positive {
                     if is_empty_set_lit(&args[1]) {

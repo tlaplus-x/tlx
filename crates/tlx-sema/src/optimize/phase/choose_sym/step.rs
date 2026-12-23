@@ -1,16 +1,14 @@
 //! Step-branch lowering (`preGuard`, hoisted `BranchChoice` sequence, `postGuard`,
 //! `Write` / `ChoiceSlotExpr` / `FlagStep` / `MsgStep` emission) for `choose_sym`.
 
-use super::super::sym_totality::IntBoundHint;
 use super::super::{collect_unchanged_vars, flatten_conjuncts, mentions_any_local, mentions_any_var, variable, Branch};
-use super::bounds::{eval_elem_bound, LocalBounds, ValBound};
 use super::domain_infer::{collect_primed_vars, exact_k_subset_family, group_mask_exact, independent, mentions_primed_var, VarShape};
 use super::expressions::{find_first_choice_node, replace_cached_choices, ExtractedChoice};
 use super::invariant::{record_empty_guards, FlagStepKind, MsgStepKind};
 use super::pure_expr::{bounded, AuxScope};
 use super::{mentions_local, Emitter, GroupMask, KeyRef, Locals};
 use crate::{builtins::Builtin as B, hir::*};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 pub(super) struct StepCase {
@@ -48,35 +46,12 @@ struct PreparedStepGuards {
 impl Emitter<'_> {
     pub(super) fn lower_step_branch(&mut self, b: &Branch) -> Option<StepCase> {
         let mut step_locals = self.domains.locals(&b.bounds);
-        let mut step_local_bounds = LocalBounds::new();
-        let mut step_hints = HashMap::new();
-        for bnd in &b.bounds {
-            let eb = eval_elem_bound(
-                &bnd.set,
-                &self.model_bounds,
-                &step_local_bounds,
-                None,
-                self.domains,
-                self.fold_vars,
-                self.groups,
-                &self.shapes,
-                0,
-            );
-            for l in bnd.vars.locals() {
-                let lb = if matches!(bnd.vars, BoundVars::Many(_)) { eb.clone() } else { ValBound::Top };
-                if let Some(h) = val_bound_to_hint(&lb) {
-                    step_hints.insert(*l, h);
-                }
-                step_local_bounds.insert(*l, lb);
-            }
-        }
-        let mut step_check_env = self.totality.bind_step_bounds(&b.bounds, &step_hints)?;
+        let mut step_check_env = super::super::sym_totality::CheckEnv::default();
+        self.totality.bind_branch_bounds(&b.bounds, &mut step_check_env)?;
         std::mem::swap(&mut self.step_locals, &mut step_locals);
-        std::mem::swap(&mut self.step_local_bounds, &mut step_local_bounds);
         std::mem::swap(&mut self.step_check_env, &mut step_check_env);
         let res = self.lower_step_branch_inner(b);
         self.step_locals = step_locals;
-        self.step_local_bounds = step_local_bounds;
         self.step_check_env = step_check_env;
         res
     }
@@ -775,21 +750,5 @@ fn build_meta_record(fs: &[(Arc<str>, Expr)], key_field: &Arc<str>, val_field: O
         Expr::new(ExprKind::Num(0), span)
     } else {
         Expr::new(ExprKind::Record(kept), span)
-    }
-}
-
-pub(super) fn val_bound_to_hint(b: &ValBound) -> Option<IntBoundHint> {
-    match b {
-        ValBound::Int(ib) => {
-            let (lo, hi) = ib.fits_i32()?;
-            Some(IntBoundHint::Int(lo as i32, hi as i32))
-        }
-        ValBound::Map(inner) => Some(IntBoundHint::Map(Box::new(val_bound_to_hint(inner)?))),
-        ValBound::Set(inner) => Some(IntBoundHint::Set(Box::new(val_bound_to_hint(inner)?))),
-        ValBound::Record(fs) => {
-            let map: BTreeMap<Arc<str>, IntBoundHint> = fs.iter().filter_map(|(k, v)| Some((k.clone(), val_bound_to_hint(v)?))).collect();
-            (!map.is_empty()).then_some(IntBoundHint::Record(map))
-        }
-        ValBound::Bottom | ValBound::Top => None,
     }
 }

@@ -858,19 +858,26 @@ pub(super) fn guards_prove_in(guards: &[Expr], elem: &Expr, set: &Expr) -> bool 
     })
 }
 
-pub(super) fn is_syntactic_subset_of(sub: &Expr, target: &Expr) -> bool {
-    if expr_alpha_eq(sub, false, target, false) {
-        return true;
-    }
-    match &*sub.kind {
-        ExprKind::SetFilter { bound, .. } => is_syntactic_subset_of(&bound.set, target),
-        ExprKind::Builtin { op: B::SetMinus, args } if args.len() == 2 => is_syntactic_subset_of(&args[0], target),
-        ExprKind::Builtin { op: B::Cap, args } if args.len() == 2 => {
-            is_syntactic_subset_of(&args[0], target) || is_syntactic_subset_of(&args[1], target)
+pub(super) fn syntactic_subset_matches(sub: &Expr, target: &Expr, mut on_filter: impl FnMut(&Bound, &Expr) -> bool) -> bool {
+    fn rec(sub: &Expr, target: &Expr, on_filter: &mut impl FnMut(&Bound, &Expr) -> bool) -> bool {
+        if expr_alpha_eq(sub, false, target, false) {
+            return true;
         }
-        ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => is_syntactic_subset_of(&args[0], target),
-        _ => false,
+        match &*sub.kind {
+            ExprKind::SetFilter { bound, pred } => on_filter(bound, pred) || rec(&bound.set, target, on_filter),
+            ExprKind::Builtin { op: B::SetMinus, args } if args.len() == 2 => rec(&args[0], target, on_filter),
+            ExprKind::Builtin { op: B::Cap, args } if args.len() == 2 => {
+                rec(&args[0], target, on_filter) || rec(&args[1], target, on_filter)
+            }
+            ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => rec(&args[0], target, on_filter),
+            _ => false,
+        }
     }
+    rec(sub, target, &mut on_filter)
+}
+
+pub(super) fn is_syntactic_subset_of(sub: &Expr, target: &Expr) -> bool {
+    syntactic_subset_matches(sub, target, |_, _| false)
 }
 
 pub(super) fn branch_proves_in(branch: &ActionBranch, elem: &Expr, set: &Expr) -> bool {

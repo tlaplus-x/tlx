@@ -1053,7 +1053,7 @@ impl<'a> TotalityChecker<'a> {
             if absent {
                 continue;
             }
-            let old_at = except_old_at_shape(base, &cur, path, in_prime, env, ui == 0);
+            let old_at = self.except_old_at_shape_with_flags(base, &cur, path, in_prime, env, ui == 0);
             let mut rhs_env = env.clone();
             rhs_env.enter_except_rhs(old_at);
             rhs_env.at_is_threshold_counter = !in_prime
@@ -1114,11 +1114,11 @@ impl<'a> TotalityChecker<'a> {
             if proven_dom && fnapp_index_valid_for(&fs, &key_shape, self.groups) {
                 if let Some(key) = fn_app_place(func, args, in_prime) {
                     if let Some(ov) = env.fn_app_overrides.get(&key) {
-                        return Some(ov.clone());
+                        return Some(self.refine_flagged_fn_app(func, args, in_prime, env, ov.clone()));
                     }
                 }
                 if let Some((_, range, _)) = fn_dom_range(&fs) {
-                    return Some(range);
+                    return Some(self.refine_flagged_fn_app(func, args, in_prime, env, range));
                 }
             }
             if let Shape::Tuple(ts) = &fs {
@@ -1162,10 +1162,10 @@ impl<'a> TotalityChecker<'a> {
             if shape_in_exact_domain(&key_shape, dom) && fnapp_index_valid_for(&fs, &key_shape, self.groups) {
                 if let Some(key) = fn_app_place(func, args, in_prime) {
                     if let Some(ov) = env.fn_app_overrides.get(&key) {
-                        return Some(ov.clone());
+                        return Some(self.refine_flagged_fn_app(func, args, in_prime, env, ov.clone()));
                     }
                 }
-                return Some((**range).clone());
+                return Some(self.refine_flagged_fn_app(func, args, in_prime, env, (**range).clone()));
             }
         }
         if env.partial_key_free {

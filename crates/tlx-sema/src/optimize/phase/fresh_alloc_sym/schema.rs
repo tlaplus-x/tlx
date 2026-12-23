@@ -5,15 +5,13 @@
 //! and `elemFixedVars` purely from normalized `Init` branches and generator
 //! structure — never hardcoding variable, constant, or sort names.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::collections::BTreeMap;
 
 use tlx_front::cfg::CfgValue;
 
 use crate::builtins::Builtin as B;
 use crate::hir::*;
-use crate::optimize::phase::equiv_sym::{AtomKey, GroupInfo, MovedKeys};
-use crate::optimize::phase::SymGroupKind;
+use crate::optimize::phase::equiv_sym::{expr_as_key_free_atom, expr_as_single_group, AtomKey, GroupInfo, MovedKeys};
 use crate::Program;
 
 #[derive(Clone, Debug)]
@@ -44,97 +42,6 @@ pub(super) struct FreshAllocSchema {
     pub(super) retained: Vec<bool>,
     pub(super) map_defaults: Vec<MapDefaultInfo>,
     pub(super) elem_fixed_vars: Vec<ElemFixedInfo>,
-}
-
-/// Extract a constant key-free atom (`AtomKey`) from an HIR expression.
-pub(super) fn expr_as_key_free_atom(e: &Expr, consts: &BTreeMap<ConstId, &CfgValue>, all_keys: &MovedKeys) -> Option<AtomKey> {
-    match &*e.kind {
-        ExprKind::Num(n) => Some(AtomKey::Int(*n)),
-        ExprKind::Bool(b) => Some(AtomKey::Bool(*b)),
-        ExprKind::Str(s) => (!all_keys.contains_str(s)).then(|| AtomKey::Str(s.clone())),
-        ExprKind::Const(cid) => cfg_value_as_key_free_atom(consts.get(cid)?, all_keys),
-        ExprKind::CfgLiteral(cv) => cfg_value_as_key_free_atom(cv, all_keys),
-        _ => None,
-    }
-}
-
-fn cfg_value_as_key_free_atom(cv: &CfgValue, all_keys: &MovedKeys) -> Option<AtomKey> {
-    match cv {
-        CfgValue::Int(n) => Some(AtomKey::Int(*n as i128)),
-        CfgValue::Bool(b) => Some(AtomKey::Bool(*b)),
-        CfgValue::Str(s) => (!all_keys.contains_str(s)).then(|| AtomKey::Str(Arc::from(s.as_str()))),
-        CfgValue::ModelValue(m) => (!all_keys.contains_model(m)).then(|| AtomKey::Model(Arc::from(m.as_str()))),
-        CfgValue::Set(_) | CfgValue::Tuple(_) => None,
-    }
-}
-
-/// Match an HIR expression representing the exact set of keys of a single sort `g`.
-pub(super) fn expr_as_single_group(e: &Expr, groups: &[GroupInfo], consts: &BTreeMap<ConstId, &CfgValue>) -> Option<usize> {
-    match &*e.kind {
-        ExprKind::Const(cid) => cfg_set_as_single_group(consts.get(cid)?, groups),
-        ExprKind::CfgLiteral(cv) => cfg_set_as_single_group(cv, groups),
-        ExprKind::SetEnum(elems) => {
-            if elems.is_empty() {
-                return None;
-            }
-            // Check Model or Str set enum
-            if let Some(names) = elems
-                .iter()
-                .map(|el| match &*el.kind {
-                    ExprKind::Str(s) => Some((SymGroupKind::Str, s.clone())),
-                    ExprKind::Const(cid) => match consts.get(cid)? {
-                        CfgValue::ModelValue(m) => Some((SymGroupKind::Model, Arc::from(m.as_str()))),
-                        CfgValue::Str(s) => Some((SymGroupKind::Str, Arc::from(s.as_str()))),
-                        _ => None,
-                    },
-                    ExprKind::CfgLiteral(cv) => match &**cv {
-                        CfgValue::ModelValue(m) => Some((SymGroupKind::Model, Arc::from(m.as_str()))),
-                        CfgValue::Str(s) => Some((SymGroupKind::Str, Arc::from(s.as_str()))),
-                        _ => None,
-                    },
-                    _ => None,
-                })
-                .collect::<Option<Vec<_>>>()
-            {
-                let kind = names[0].0;
-                if names.iter().any(|(k, _)| *k != kind) {
-                    return None;
-                }
-                let set: BTreeSet<Arc<str>> = names.into_iter().map(|(_, s)| s).collect();
-                return groups.iter().position(|g| g.kind == kind && g.key_set == set);
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn cfg_set_as_single_group(cv: &CfgValue, groups: &[GroupInfo]) -> Option<usize> {
-    let CfgValue::Set(elems) = cv else { return None };
-    if elems.is_empty() {
-        return None;
-    }
-    if elems.iter().all(|e| matches!(e, CfgValue::ModelValue(_))) {
-        let set: BTreeSet<Arc<str>> = elems
-            .iter()
-            .filter_map(|e| match e {
-                CfgValue::ModelValue(m) => Some(Arc::from(m.as_str())),
-                _ => None,
-            })
-            .collect();
-        return groups.iter().position(|g| g.kind == SymGroupKind::Model && g.key_set == set);
-    }
-    if elems.iter().all(|e| matches!(e, CfgValue::Str(_))) {
-        let set: BTreeSet<Arc<str>> = elems
-            .iter()
-            .filter_map(|e| match e {
-                CfgValue::Str(s) => Some(Arc::from(s.as_str())),
-                _ => None,
-            })
-            .collect();
-        return groups.iter().position(|g| g.kind == SymGroupKind::Str && g.key_set == set);
-    }
-    None
 }
 
 /// Check that the runtime generator set contains the full symmetric group `S_n`

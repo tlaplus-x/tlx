@@ -137,92 +137,12 @@ impl LowerCtx<'_> {
         }
     }
 
-    fn try_const_cfg_value(&self, e: &Expr, depth: usize) -> Option<CfgValue> {
-        if depth == 0 {
-            return None;
-        }
-        match &*e.kind {
-            ExprKind::Bool(b) => Some(CfgValue::Bool(*b)),
-            ExprKind::Num(n) => i64::try_from(*n).ok().map(CfgValue::Int),
-            ExprKind::Str(s) => Some(CfgValue::Str(s.to_string())),
-            ExprKind::Const(cid) => Some((*self.consts.get(cid)?).clone()),
-            ExprKind::CfgLiteral(v) => Some((**v).clone()),
-            ExprKind::Tuple(es) => es.iter().map(|x| self.try_const_cfg_value(x, depth - 1)).collect::<Option<_>>().map(CfgValue::Tuple),
-            ExprKind::SetEnum(es) => es.iter().map(|x| self.try_const_cfg_value(x, depth - 1)).collect::<Option<_>>().map(CfgValue::Set),
-            ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => self.try_const_cfg_value(&args[0], depth - 1),
-            _ => None,
-        }
-    }
-
     pub(super) fn try_const_set_enum(&self, es: &[Expr]) -> Option<CfgValue> {
-        let mut vals = Vec::with_capacity(es.len());
-        for e in es {
-            vals.push(self.try_const_cfg_value(e, 32)?);
-        }
-        Some(CfgValue::Set(vals))
+        es.iter().map(|e| super::super::try_const_cfg_value(e, self.consts)).collect::<Option<_>>().map(CfgValue::Set)
     }
 
     pub(super) fn try_group_set<'b>(&self, val: &'b CfgValue) -> Option<(GroupMask, Vec<&'b CfgValue>)> {
-        let CfgValue::Set(elems) = val else { return None };
-        // Exact sort-separated Int scalarset group set (e.g. `KEY = {1, 2}`).
-        if self.int_groups_mask() != 0 && !elems.is_empty() {
-            if let Some(ints) = elems
-                .iter()
-                .map(|e| match e {
-                    CfgValue::Int(n) => i32::try_from(*n).ok(),
-                    _ => None,
-                })
-                .collect::<Option<BTreeSet<i32>>>()
-            {
-                for (gi, g) in self.groups.iter().enumerate() {
-                    if g.kind == SymGroupKind::Int && g.int_key_set == ints {
-                        return Some((1 << gi, Vec::new()));
-                    }
-                }
-            }
-        }
-        let mut model_names: BTreeSet<&str> = BTreeSet::new();
-        let mut str_names: BTreeSet<&str> = BTreeSet::new();
-        let mut fixed = Vec::new();
-        for elem in elems {
-            match elem {
-                CfgValue::ModelValue(m) if self.all_keys.contains_model(m.as_str()) => {
-                    model_names.insert(m.as_str());
-                }
-                CfgValue::Str(s) if self.all_keys.contains_str(s.as_str()) => {
-                    str_names.insert(s.as_str());
-                }
-                _ => fixed.push(elem),
-            }
-        }
-        let mut mask: GroupMask = 0;
-        for (gi, g) in self.groups.iter().enumerate() {
-            let names = match g.kind {
-                SymGroupKind::Model => &model_names,
-                SymGroupKind::Str => &str_names,
-                SymGroupKind::Int => continue,
-            };
-            let count = g.key_set.iter().filter(|k| names.contains(k.as_ref())).count();
-            if count == g.key_set.len() {
-                mask |= 1 << gi;
-            } else if count > 0 {
-                return None;
-            }
-        }
-        Some((mask, fixed))
-    }
-
-    /// A `.cfg` value that is one key-free atom, for the fixed part of a
-    /// stratified `k`-subset family. Symmetric moved keys (both `Model` and `Str`)
-    /// belong on the moved side and are never fixed here.
-    fn fixed_atom_key(&self, v: &CfgValue) -> Option<AtomKey> {
-        match v {
-            CfgValue::Int(n) => Some(AtomKey::Int(i128::from(*n))),
-            CfgValue::Str(s) if !self.all_keys.contains_str(s.as_str()) => Some(AtomKey::Str(Arc::from(s.as_str()))),
-            CfgValue::Bool(b) => Some(AtomKey::Bool(*b)),
-            CfgValue::ModelValue(m) if !self.all_keys.contains_model(m.as_str()) => Some(AtomKey::Model(Arc::from(m.as_str()))),
-            _ => None,
-        }
+        super::super::match_cfg_group_set(val, self.groups, self.int_groups_mask() != 0)
     }
 
     /// Recognize a set of `k`-subsets of one group per fixed-atom stratum, e.g.
@@ -264,7 +184,7 @@ impl LowerCtx<'_> {
                         moved.insert(Arc::from(s.as_str()));
                     }
                     other => {
-                        fixed.insert(self.fixed_atom_key(other)?);
+                        fixed.insert(super::super::cfg_value_as_key_free_atom(other, self.all_keys)?);
                     }
                 }
             }
@@ -339,26 +259,13 @@ impl LowerCtx<'_> {
 
     pub(super) fn lower_cfg_value(&mut self, val: &CfgValue) -> Option<String> {
         self.bump()?;
+        if let Some(atom) = super::super::cfg_value_as_key_free_atom(val, self.all_keys) {
+            return Some(match atom {
+                AtomKey::Int(n) => self.int_expr(n),
+                other => format!("(Expr.atom {})", self.atom_id(other)),
+            });
+        }
         match val {
-            CfgValue::Int(n) => Some(self.int_expr(i128::from(*n))),
-            CfgValue::Str(s) => {
-                if self.all_keys.contains_str(s.as_str()) {
-                    return None;
-                }
-                let id = self.atom_id(AtomKey::Str(Arc::from(s.as_str())));
-                Some(format!("(Expr.atom {id})"))
-            }
-            CfgValue::Bool(b) => {
-                let id = self.atom_id(AtomKey::Bool(*b));
-                Some(format!("(Expr.atom {id})"))
-            }
-            CfgValue::ModelValue(m) => {
-                if self.all_keys.contains_model(m.as_str()) {
-                    return None;
-                }
-                let id = self.atom_id(AtomKey::Model(Arc::from(m.as_str())));
-                Some(format!("(Expr.atom {id})"))
-            }
             CfgValue::Tuple(es) => {
                 let items: Vec<_> = es.iter().map(|e| self.lower_cfg_value(e)).collect::<Option<_>>()?;
                 Some(format!("(Expr.seqLit [{}])", items.join(", ")))
@@ -381,18 +288,14 @@ impl LowerCtx<'_> {
                 let items: Vec<_> = elems.iter().map(|e| self.lower_cfg_value(e)).collect::<Option<_>>()?;
                 Some(format!("(Expr.setEnum [{}])", items.join(", ")))
             }
+            _ => None,
         }
     }
 
     /// Whether a `.cfg` value is one key-free atom: the same test `lower_cfg_value`
     /// applies when it lowers the value to `Expr.atom`.
     fn cfg_value_is_atom(&self, v: &CfgValue) -> bool {
-        match v {
-            CfgValue::Int(_) | CfgValue::Bool(_) => true,
-            CfgValue::Str(s) => !self.all_keys.contains_str(s.as_str()),
-            CfgValue::ModelValue(m) => !self.all_keys.contains_model(m.as_str()),
-            _ => false,
-        }
+        super::super::cfg_value_as_key_free_atom(v, self.all_keys).is_some()
     }
 
     fn is_definitely_atom(&self, e: &Expr) -> bool {
