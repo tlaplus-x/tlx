@@ -1425,3 +1425,51 @@ InvRev == (5 = d) <=> (d = 5)
     assert!(exec.agree > 0 && native.agree > 0, "{}", rep.render());
     assert_eq!(exec.wrong + native.wrong, 0, "{}", rep.render());
 }
+
+#[test]
+fn table_driven_dispatch_40_exec_vs_native() {
+    use std::fmt::Write as _;
+    use tlx_compile::enc::EncModel;
+    use tlx_layout::Layout;
+    use tlx_runtime::{explore, Options, Outcome};
+
+    let n = 40usize;
+    let mut body = String::from("EXTENDS Integers, Sequences, TLC\nVARIABLES x, y, b\nInit == x = 0 /\\ y = 0 /\\ b = FALSE\n");
+    for i in 0..n {
+        let parity = if i % 2 == 0 { "TRUE" } else { "FALSE" };
+        if i == 19 {
+            writeln!(body, "A{i} == x < 2 /\\ x' = x + 1 /\\ y' = Len(ToString(x)) + {i} /\\ b' = {parity}").unwrap();
+        } else {
+            writeln!(body, "A{i} == x < 2 /\\ x' = x + 1 /\\ y' = {i} /\\ b' = {parity}").unwrap();
+        }
+        writeln!(body, "Inv{i} == y # {}", i + 100).unwrap();
+        writeln!(body, "AP{i} == [][y' >= 0 /\\ y' # {}]_<<x, y, b>>", i + 100).unwrap();
+    }
+    let disj = (0..n).map(|i| format!("A{i}")).collect::<Vec<_>>().join(" \\/ ");
+    writeln!(body, "Next == {disj}").unwrap();
+    let mut cfg = String::from("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+    for i in 0..n {
+        writeln!(cfg, "INVARIANT Inv{i}\nPROPERTY AP{i}").unwrap();
+    }
+    let src = module("TableDispatch40", &body);
+    let shapes = vec![Shape::Int { lo: 0, hi: 2 }, Shape::Int { lo: 0, hi: 40 }, Shape::Bool];
+    let h = Harness::with_shapes(&src, &cfg, shapes.clone());
+    assert_eq!(h.not_native(), vec!["action A19".to_string()]);
+    let rep = h.run_reachable(60);
+    rep.assert_ok("table-driven dispatch >32 exec vs native");
+    let (exec, native) = rep.totals();
+    assert!(exec.agree > 0 && native.agree > 0, "{}", rep.render());
+
+    // Paranoid EncModel parity across closure, C, and JIT on the sparse 40-action model.
+    let base = Arc::new(tlx_testkit::spec::load(&src, &cfg));
+    let layout = Arc::new(Layout::new(shapes));
+    let opts = Options { workers: 1, check_deadlock: false, ..Default::default() };
+    let interp = explore(&*base, &opts);
+    assert_eq!(interp.outcome, Outcome::Ok);
+    for (label, settings) in crate::support::backends(true) {
+        let model = EncModel::new(base.clone(), layout.clone(), vec![], &settings);
+        let got = explore(&model, &opts);
+        assert_eq!(got.outcome, Outcome::Ok, "{label} sparse 40-action paranoid");
+        assert_eq!(got.stats.distinct, interp.stats.distinct, "{label} distinct mismatch");
+    }
+}

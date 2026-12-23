@@ -183,7 +183,7 @@ impl<'a> CGen<'a> {
         if let Some(cursor) = &self.regions {
             cursor.finish_exact_order("C")?;
         }
-        Ok(self.assemble_tu(plan, &funcs, action_names, inv_names))
+        self.assemble_tu(plan, &funcs, action_names, inv_names)
     }
 
     fn emit_init(&mut self, plan: &NativePlan, funcs: &mut String) -> Result<(), String> {
@@ -259,7 +259,8 @@ impl<'a> CGen<'a> {
             let sig = format!("{qual} int act_{i}(const tlx_host *h, tlx_ctx *cx, const uint64_t *s0)");
             match body {
                 Some(b) => writeln!(funcs, "{sig} {{\n{act_prologue}{b}  return emitted_ ? TLX_OK_EMITTED : TLX_OK;\n}}\n").unwrap(),
-                None => writeln!(funcs, "{sig} {{ return {UNSUPPORTED}; }}\n").unwrap(),
+                None if actions.len() <= INLINE_MAX_FNS => writeln!(funcs, "{sig} {{ return {UNSUPPORTED}; }}\n").unwrap(),
+                None => {}
             }
         }
         Ok(())
@@ -313,7 +314,10 @@ impl<'a> CGen<'a> {
             let sig = format!("{qual} int inv_{i}(const tlx_host *h, tlx_ctx *cx, const uint64_t *s0)");
             match body {
                 Some(b) => writeln!(funcs, "{sig} {{\n{prologue}{b}}}\n").unwrap(),
-                None => writeln!(funcs, "{sig} {{ return {UNSUPPORTED}; }}\n").unwrap(),
+                None if invariants.len() <= INLINE_MAX_FNS || (n_user_invs <= INLINE_MAX_FNS && i < n_user_invs) => {
+                    writeln!(funcs, "{sig} {{ return {UNSUPPORTED}; }}\n").unwrap();
+                }
+                None => {}
             }
         }
         Ok(())
@@ -325,7 +329,9 @@ impl<'a> CGen<'a> {
             let sig = format!("static int aprop_{i}(const tlx_host *h, tlx_ctx *cx, const uint64_t *s0, const uint64_t *s1)");
             let mode = plan.aprop_modes[i];
             if mode == PredMode::Unsupported {
-                writeln!(funcs, "{sig} {{ return {UNSUPPORTED}; }}\n").unwrap();
+                if aprops.len() <= INLINE_MAX_FNS {
+                    writeln!(funcs, "{sig} {{ return {UNSUPPORTED}; }}\n").unwrap();
+                }
                 continue;
             }
             let r0 = self.region_calls();
@@ -344,10 +350,13 @@ impl<'a> CGen<'a> {
         Ok(())
     }
 
-    fn assemble_tu(&self, plan: &NativePlan, funcs: &str, action_names: &[String], inv_names: &[String]) -> String {
+    fn assemble_tu(&self, plan: &NativePlan, funcs: &str, action_names: &[String], inv_names: &[String]) -> Result<String, String> {
         let actions = self.verified.actions();
         let invariants = self.verified.predicates();
         let aprops = self.verified.transitions();
+        let _ = u32::try_from(actions.len()).map_err(|_| "action count exceeds u32::MAX".to_string())?;
+        let _ = u32::try_from(invariants.len()).map_err(|_| "invariant count exceeds u32::MAX".to_string())?;
+        let _ = u32::try_from(aprops.len()).map_err(|_| "action property count exceeds u32::MAX".to_string())?;
         let n_user_invs = inv_names.len().min(invariants.len());
         let words = self.ty.layout.words;
         let regions = &plan.regions;
@@ -392,24 +401,37 @@ impl<'a> CGen<'a> {
         .unwrap();
         src.push_str("const tlx_spec_info *tlx_info(void) { return &info; }\n");
         src.push_str("int tlx_init(const tlx_host *h, tlx_ctx *cx) { return init_fn(h, cx); }\n");
-        emit_next(&mut src, actions.len());
-        emit_next_all(&mut src, actions.len());
-        dispatch(
+        emit_action_dispatchers(&mut src, &plan.native.actions);
+        emit_pred_dispatcher(
             &mut src,
-            "int tlx_invariant(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t i)",
-            "i",
-            invariants.len(),
-            |i| format!("inv_{i}(h, cx, s)"),
+            &PredDispatchSpec {
+                sig: "int tlx_invariant(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t i)",
+                sel: "i",
+                typedef_name: "tlx_inv_fn",
+                params_sig: "const tlx_host *, tlx_ctx *, const uint64_t *",
+                table_name: "tlx_inv_table",
+                fn_prefix: "inv",
+                call_args: "h, cx, s",
+                unused_voids: "(void)h; (void)cx; (void)s; (void)i;",
+            },
+            &plan.native.invariants,
         );
         emit_inv_all(&mut src, n_user_invs);
-        dispatch(
+        emit_pred_dispatcher(
             &mut src,
-            "int tlx_action_property(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, const uint64_t *t, uint32_t i)",
-            "i",
-            aprops.len(),
-            |i| format!("aprop_{i}(h, cx, s, t)"),
+            &PredDispatchSpec {
+                sig: "int tlx_action_property(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, const uint64_t *t, uint32_t i)",
+                sel: "i",
+                typedef_name: "tlx_aprop_fn",
+                params_sig: "const tlx_host *, tlx_ctx *, const uint64_t *, const uint64_t *",
+                table_name: "tlx_aprop_table",
+                fn_prefix: "aprop",
+                call_args: "h, cx, s, t",
+                unused_voids: "(void)h; (void)cx; (void)s; (void)t; (void)i;",
+            },
+            &plan.native.action_properties,
         );
-        src
+        Ok(src)
     }
 
     /// Emit prototypes and definitions for the compiled functions (`Typing::funcs`)
@@ -669,24 +691,111 @@ impl<'a> CGen<'a> {
     }
 }
 
-/// Compile-time inlining caps for `static inline` helpers in `tlx_next_all` and
-/// `tlx_inv_all` so Clang CSEs shared loads/extractions without blowing up C
-/// compile time on very large specs.
-const INLINE_MAX_FNS: usize = 32;
+/// Shared inline/unroll cap across both generated C and Cranelift JIT (`ARCH-07`):
+/// families up to this count emit direct switches and unrolled loops so C/JIT
+/// optimize small models inline; larger families switch to O(1)-block read-only
+/// function-pointer tables and loops.
+pub(crate) const INLINE_MAX_FNS: usize = 32;
 const INLINE_MAX_ONE_BYTES: usize = 8 * 1024;
 const INLINE_MAX_TOTAL_BYTES: usize = 48 * 1024;
 
-/// `sig { switch (sel) { case i: return call(i); ... } }` over `n` cases.
-fn dispatch(src: &mut String, sig: &str, sel: &str, n: usize, call: impl Fn(usize) -> String) {
-    writeln!(src, "{sig} {{\n  switch ({sel}) {{").unwrap();
-    for i in 0..n {
-        writeln!(src, "  case {i}: return {};", call(i)).unwrap();
+const _: () = assert!(INLINE_MAX_FNS > 0);
+
+/// Emit a read-only dense function-pointer table of `native.len()` slots with
+/// `NULL` in non-native positions.
+fn emit_fn_table(src: &mut String, typedef_name: &str, params_sig: &str, table_name: &str, fn_prefix: &str, native: &[bool]) {
+    writeln!(src, "typedef int (*{typedef_name})({params_sig});").unwrap();
+    writeln!(src, "static const {typedef_name} {table_name}[{}] = {{", native.len()).unwrap();
+    for (chunk_idx, chunk) in native.chunks(8).enumerate() {
+        src.push_str("  ");
+        for (off, &ok) in chunk.iter().enumerate() {
+            let i = chunk_idx * 8 + off;
+            if off > 0 {
+                src.push_str(", ");
+            }
+            if ok {
+                write!(src, "{fn_prefix}_{i}").unwrap();
+            } else {
+                src.push_str("NULL");
+            }
+        }
+        if (chunk_idx + 1) * 8 < native.len() {
+            src.push(',');
+        }
+        src.push('\n');
     }
-    src.push_str("  default: return TLX_UNSUPPORTED;\n  }\n}\n");
+    src.push_str("};\n");
 }
 
-/// Emit `tlx_next`, normalizing internal `TLX_OK_EMITTED` back to `TLX_OK`.
-fn emit_next(src: &mut String, n: usize) {
+struct PredDispatchSpec<'a> {
+    sig: &'a str,
+    sel: &'a str,
+    typedef_name: &'a str,
+    params_sig: &'a str,
+    table_name: &'a str,
+    fn_prefix: &'a str,
+    call_args: &'a str,
+    unused_voids: &'a str,
+}
+
+/// Emit `tlx_invariant` or `tlx_action_property`: direct `switch` up to
+/// [`INLINE_MAX_FNS`], or a read-only function-pointer table above it.
+fn emit_pred_dispatcher(src: &mut String, spec: &PredDispatchSpec<'_>, native: &[bool]) {
+    let n = native.len();
+    if n <= INLINE_MAX_FNS {
+        writeln!(src, "{} {{\n  switch ({}) {{", spec.sig, spec.sel).unwrap();
+        for i in 0..n {
+            writeln!(src, "  case {i}: return {}_{i}({});", spec.fn_prefix, spec.call_args).unwrap();
+        }
+        src.push_str("  default: return TLX_UNSUPPORTED;\n  }\n}\n");
+        return;
+    }
+    if !native.iter().any(|&ok| ok) {
+        writeln!(src, "{} {{\n  {}\n  return TLX_UNSUPPORTED;\n}}\n", spec.sig, spec.unused_voids).unwrap();
+        return;
+    }
+    emit_fn_table(src, spec.typedef_name, spec.params_sig, spec.table_name, spec.fn_prefix, native);
+    writeln!(
+        src,
+        "{} {{\n  if ({} >= {n}u) return TLX_UNSUPPORTED;\n  {} fn_ = {}[{}];\n  if (!fn_) return TLX_UNSUPPORTED;\n  return fn_({});\n}}\n",
+        spec.sig, spec.sel, spec.typedef_name, spec.table_name, spec.sel, spec.call_args
+    )
+    .unwrap();
+}
+
+/// Emit `tlx_next` and `tlx_next_all`: direct `switch` / unrolled calls up to
+/// [`INLINE_MAX_FNS`], or a shared read-only `tlx_act_table` + O(1) loop above it.
+fn emit_action_dispatchers(src: &mut String, native: &[bool]) {
+    let n = native.len();
+    if n <= INLINE_MAX_FNS {
+        emit_next_inline(src, n);
+        emit_next_all_inline(src, n);
+        return;
+    }
+    if !native.iter().any(|&ok| ok) {
+        src.push_str(
+            "int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t a) {\n  (void)h; (void)cx; (void)s; (void)a;\n  return TLX_UNSUPPORTED;\n}\n",
+        );
+        src.push_str(
+            "int tlx_next_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t prio_count, uint32_t *failed_action_out) {\n  (void)h; (void)cx; (void)s; (void)prio_count;\n  if (failed_action_out) *failed_action_out = 0u;\n  return TLX_UNSUPPORTED;\n}\n",
+        );
+        return;
+    }
+    emit_fn_table(src, "tlx_act_fn", "const tlx_host *, tlx_ctx *, const uint64_t *", "tlx_act_table", "act", native);
+    writeln!(
+        src,
+        "int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t a) {{\n  if (a >= {n}u) return TLX_UNSUPPORTED;\n  tlx_act_fn fn_ = tlx_act_table[a];\n  if (!fn_) return TLX_UNSUPPORTED;\n  int r_ = fn_(h, cx, s);\n  return r_ == TLX_OK_EMITTED ? TLX_OK : r_;\n}}"
+    )
+    .unwrap();
+    writeln!(
+        src,
+        "int tlx_next_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t prio_count, uint32_t *failed_action_out) {{\n  for (uint32_t i_ = 0; i_ < {n}u; i_++) {{\n    tlx_act_fn fn_ = tlx_act_table[i_];\n    if (!fn_) {{ if (failed_action_out) *failed_action_out = i_; return TLX_UNSUPPORTED; }}\n    int r_ = fn_(h, cx, s);\n    if (r_ < 0) {{ if (failed_action_out) *failed_action_out = i_; return r_; }}\n    if (r_ == TLX_STOP) return TLX_STOP;\n    if (i_ < prio_count && r_ == TLX_OK_EMITTED) return TLX_OK;\n  }}\n  return TLX_OK;\n}}"
+    )
+    .unwrap();
+}
+
+/// Emit `tlx_next` with an inline `switch`, normalizing `TLX_OK_EMITTED` to `TLX_OK`.
+fn emit_next_inline(src: &mut String, n: usize) {
     src.push_str("int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t a) {\n");
     if n == 0 {
         src.push_str("  (void)h; (void)cx; (void)s; (void)a;\n  return TLX_UNSUPPORTED;\n}\n");
@@ -699,8 +808,8 @@ fn emit_next(src: &mut String, n: usize) {
     src.push_str("  default: return TLX_UNSUPPORTED;\n  }\n  return r_ == TLX_OK_EMITTED ? TLX_OK : r_;\n}\n");
 }
 
-/// Emit fused `tlx_next_all` calling `act_0 .. act_{n-1}` in declaration order.
-fn emit_next_all(src: &mut String, n: usize) {
+/// Emit unrolled fused `tlx_next_all` calling `act_0 .. act_{n-1}` in declaration order.
+fn emit_next_all_inline(src: &mut String, n: usize) {
     src.push_str(
         "int tlx_next_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t prio_count, uint32_t *failed_action_out) {\n",
     );
@@ -734,4 +843,410 @@ fn emit_inv_all(src: &mut String, n_user_invs: usize) {
     src.push_str(
         "  for (uint32_t k_ = 0; k_ < count; k_++) {\n    uint32_t i_;\n    int r_;\n    if (k_ > UINT32_MAX - start) {\n      i_ = UINT32_MAX;\n      r_ = TLX_UNSUPPORTED;\n    } else {\n      i_ = start + k_;\n      r_ = tlx_invariant(h, cx, s, i_);\n    }\n    if (r_ != 1) { if (status_out) *status_out = r_; return (int)i_; }\n  }\n  return -1;\n}\n",
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt::Write as _;
+    use std::sync::Arc;
+
+    use tlx_layout::{Layout, Shape};
+    use tlx_native::native::{InvAllResult, NativeLib, NextAllResult, ERR, OK, STOP, UNSUPPORTED};
+    use tlx_runtime::Model;
+    use tlx_testkit::diff::Harness;
+    use tlx_testkit::spec::load;
+    use tlx_value::Value;
+
+    use super::{CGen, INLINE_MAX_FNS};
+    use crate::ir::{ActionFn, PredFn};
+    use crate::lower::Lowerer;
+    use crate::native_plan::{build_plan, NativeSet};
+    use crate::types::Typing;
+
+    const N_LARGE: usize = INLINE_MAX_FNS + 8; // 40 > 32
+
+    fn lower_and_build(
+        tla: &str,
+        cfg: &str,
+        shapes: Vec<Shape>,
+        #[cfg(feature = "jit")] jit_cache: Option<&mut crate::jit::JitCache>,
+    ) -> (Arc<Layout>, NativeSet, String, NativeLib, Vec<(&'static str, NativeLib)>) {
+        let h = Harness::with_shapes(tla, cfg, shapes.clone());
+        let c_lib = h.lib.expect("C library built");
+        let base = load(tla, cfg);
+        let layout = Arc::new(Layout::new(shapes));
+        let ip = base.ip.clone();
+        let mut lw = Lowerer::with_typing(&ip, Typing::new(layout.clone()));
+        let init = lw.lower_init(base.init_expr()).ok();
+        let actions: Vec<Option<ActionFn>> = base.actions().iter().map(|a| lw.lower_action(a).ok()).collect();
+        let invariants: Vec<PredFn> = base.invariant_exprs().iter().zip(base.invariant_names()).map(|(e, n)| lw.lower_pred(n, e)).collect();
+        let aprops: Vec<PredFn> =
+            base.action_property_exprs().iter().zip(base.action_property_names()).map(|(e, n)| lw.lower_trans_pred(n, e)).collect();
+        let typing = lw.into_typing();
+        let verified = crate::verify::Program::new(&typing, init.as_ref(), &actions, &invariants, &aprops).expect("verified IR");
+        let plan = build_plan(&verified, None, None);
+        let c_src =
+            CGen::new(&verified).library(&plan, base.action_names(), base.invariant_names()).expect("C library generation succeeds");
+        #[allow(unused_mut)]
+        let mut jit_libs: Vec<(&'static str, NativeLib)> = Vec::new();
+        #[cfg(feature = "jit")]
+        {
+            let j = crate::jit::library_with_cache(&verified, Some(&plan), None, base.action_names(), base.invariant_names(), jit_cache)
+                .expect("JIT library compilation succeeds");
+            assert_eq!(j.native, plan.native, "JIT and C NativeSet must match");
+            jit_libs.push(("jit", j.lib));
+        }
+        (layout, plan.native, c_src, c_lib, jit_libs)
+    }
+
+    fn encode(layout: &Layout, x: i64, y: i64, flag: bool) -> Vec<u64> {
+        let mut w = vec![0u64; layout.words];
+        layout.encode_state(&[Value::Int(x), Value::Int(y), Value::Bool(flag)], &mut w).expect("encode state");
+        w
+    }
+
+    fn decode_runs(layout: &Layout, slab: &[u64], runs: &[(u32, usize)]) -> Vec<(u32, Vec<Value>)> {
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        for &(act, end) in runs {
+            while pos < end {
+                let w = &slab[pos * layout.words..(pos + 1) * layout.words];
+                out.push((act, layout.decode_state(w)));
+                pos += 1;
+            }
+        }
+        out
+    }
+
+    /// Table-driven `tlx_next` and `tlx_next_all` above `INLINE_MAX_FNS` across
+    /// both C and Cranelift JIT: normal completion + packed bit-word zeroing,
+    /// `prio_count > 32` early stop, budget `STOP`, mid-sequence `ERR` (idx 27)
+    /// and `MISS` (idx 37) `failed_out` attribution, OOB `UNSUPPORTED`, and
+    /// layout-widening `JitCache` reuse under `TLX_PARANOID=1`.
+    #[test]
+    fn table_driven_actions_above_inline_cap_c_and_jit() {
+        let mut tla =
+            String::from("---- MODULE TableAct40 ----\nEXTENDS Integers\nVARIABLES x, y, flag\nInit == x = 0 /\\ y = 0 /\\ flag = FALSE\n");
+        for i in 0..N_LARGE {
+            let even = if i % 2 == 0 { "TRUE" } else { "FALSE" };
+            let s1_body = if i == 27 {
+                format!("x' = 1 \\div (x - 1) /\\ y' = {i} /\\ flag' = FALSE")
+            } else {
+                format!("x' = 2 /\\ y' = {i} /\\ flag' = FALSE")
+            };
+            let s2_body = if i == 37 {
+                "x' = 3 /\\ y' = 999 /\\ flag' = FALSE".to_string()
+            } else {
+                format!("x' = 3 /\\ y' = {i} /\\ flag' = FALSE")
+            };
+            let s3_body = if i >= 34 { format!("x' = 4 /\\ y' = {i} /\\ flag' = {even}") } else { "FALSE".to_string() };
+            writeln!(
+                tla,
+                "A{i} == IF x = 0 THEN x' = 1 /\\ y' = {i} /\\ flag' = {even} ELSE IF x = 1 THEN {s1_body} ELSE IF x = 2 THEN {s2_body} ELSE IF x = 3 THEN {s3_body} ELSE FALSE"
+            )
+            .unwrap();
+        }
+        let disj = (0..N_LARGE).map(|i| format!("A{i}")).collect::<Vec<_>>().join(" \\/ ");
+        writeln!(tla, "Next == {disj}\n====").unwrap();
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let shapes = vec![Shape::Int { lo: 0, hi: 5 }, Shape::Int { lo: 0, hi: 50 }, Shape::Bool];
+
+        #[cfg(feature = "jit")]
+        let mut jit_cache = crate::jit::JitCache::default();
+        let (layout, native, c_src, c_lib, jit_libs) = lower_and_build(
+            &tla,
+            cfg,
+            shapes.clone(),
+            #[cfg(feature = "jit")]
+            Some(&mut jit_cache),
+        );
+        assert_eq!(native.actions.len(), N_LARGE);
+        assert!(native.actions.iter().all(|&ok| ok), "all 40 actions must be native");
+        assert!(c_src.contains("static const tlx_act_fn tlx_act_table[40]"), "C must emit table-driven tlx_act_table");
+        assert!(!c_src.contains("case 39:"), "C must not emit 40-arm switch");
+
+        let libs: Vec<(&str, &NativeLib)> = std::iter::once(("c", &c_lib)).chain(jit_libs.iter().map(|(n, l)| (*n, l))).collect();
+        let s0 = encode(&layout, 0, 0, false);
+        let s1 = encode(&layout, 1, 0, false);
+        let s2 = encode(&layout, 2, 0, false);
+        let s3 = encode(&layout, 3, 0, false);
+
+        for &(name, lib) in &libs {
+            // (a) All 40 actions succeed in order with packed bit-word zeroing on s1.
+            let (mut slab, mut runs) = (Vec::new(), Vec::new());
+            let r = lib.next_all_flat(&s0, 0, &mut slab, &mut runs);
+            assert_eq!(
+                r,
+                NextAllResult { rc: OK, states: N_LARGE, raw_emitted: N_LARGE, failed_action: None, paused_action: None },
+                "{name} all-ok"
+            );
+            let decoded = decode_runs(&layout, &slab, &runs);
+            assert_eq!(decoded.len(), N_LARGE);
+            for (i, (act, vals)) in decoded.iter().enumerate() {
+                assert_eq!(*act, i as u32, "{name} action order");
+                assert_eq!(vals, &[Value::Int(1), Value::Int(i as i64), Value::Bool(i % 2 == 0)], "{name} action {i} state");
+            }
+
+            // (b1) Early stop via prio_count = 35 > INLINE_MAX_FNS: actions 0..34 disabled on s3, 34 emits and stops.
+            slab.clear();
+            runs.clear();
+            let r = lib.next_all_flat(&s3, 35, &mut slab, &mut runs);
+            assert_eq!(r, NextAllResult { rc: OK, states: 1, raw_emitted: 1, failed_action: None, paused_action: None }, "{name} prio=35");
+            assert_eq!(runs, vec![(34, 1)], "{name} prio=35 stops at action 34");
+
+            // (b2) Early stop via live word budget -> STOP with exact paused_action.
+            slab.clear();
+            runs.clear();
+            let r = lib.next_all_flat_bounded(&s0, 0, layout.words * 35, &mut slab, &mut runs);
+            assert_eq!(r.rc, STOP, "{name} budget STOP");
+            assert_eq!(r.paused_action, Some(35), "{name} paused at 35");
+            assert_eq!(r.states, 35, "{name} kept 0..35");
+
+            // (c1) Mid-sequence ERR at index 27: failed_action == Some(27), 0..27 committed.
+            slab.clear();
+            runs.clear();
+            let r = lib.next_all_flat(&s1, 0, &mut slab, &mut runs);
+            assert_eq!(r.rc, ERR, "{name} ERR at 27");
+            assert_eq!(r.failed_action, Some(27), "{name} failed_out == 27");
+            assert_eq!(r.states, 27, "{name} kept 0..27 before ERR");
+
+            // (c2) Mid-sequence layout-miss bailout (TLX_ERR) at index 37: failed_action == Some(37), 0..37 committed.
+            slab.clear();
+            runs.clear();
+            let r = lib.next_all_flat(&s2, 0, &mut slab, &mut runs);
+            assert_eq!(r.rc, ERR, "{name} layout-miss bailout at 37");
+            assert_eq!(r.failed_action, Some(37), "{name} failed_out == 37");
+            assert_eq!(r.states, 37, "{name} kept 0..37 before bailout");
+
+            // (d) Direct tlx_next: OK_EMITTED normalized to OK, and OOB returns UNSUPPORTED.
+            for sel in [0u32, 27, 39] {
+                let mut out = Vec::new();
+                let res = lib.next_flat(&s0, sel, &mut out);
+                assert_eq!(res.rc, OK, "{name} next({sel}) rc");
+                assert_eq!(res.states, 1, "{name} next({sel}) states");
+                assert_eq!(layout.decode_state(&out), vec![Value::Int(1), Value::Int(sel as i64), Value::Bool(sel % 2 == 0)]);
+            }
+            for oob in [N_LARGE as u32, u32::MAX] {
+                let mut out = Vec::new();
+                let res = lib.next_flat(&s0, oob, &mut out);
+                assert_eq!(res.rc, UNSUPPORTED, "{name} next({oob}) OOB");
+                assert_eq!(res.states, 0);
+            }
+        }
+
+        // (e) Layout-widening JitCache reuse: compile a second widened module into the same
+        // JitCache and verify the table-driven dispatchers remap DataId relocations cleanly.
+        #[cfg(feature = "jit")]
+        {
+            let wide_shapes = vec![Shape::Int { lo: 0, hi: 5 }, Shape::Int { lo: 0, hi: 1000 }, Shape::Bool];
+            let (wide_layout, _, _, _, wide_jit) = lower_and_build(&tla, cfg, wide_shapes, Some(&mut jit_cache));
+            assert!(jit_cache.hits() > 0, "widened recompile should hit JitCache");
+            let ws2 = encode(&wide_layout, 2, 0, false);
+            let (mut slab, mut runs) = (Vec::new(), Vec::new());
+            let r = wide_jit[0].1.next_all_flat(&ws2, 0, &mut slab, &mut runs);
+            assert_eq!(r.rc, OK, "widened JIT table dispatch must accept y' = 999");
+            assert_eq!(r.states, N_LARGE);
+        }
+    }
+
+    /// Sparse native/interpreted actions (`N = 40`, slot 19 non-native), table-driven
+    /// invariants (`tlx_invariant`/`tlx_inv_all`, `N = 40`), and table-driven action
+    /// properties (`tlx_action_property`, `N = 40`).
+    #[test]
+    fn table_driven_sparse_actions_invs_and_aprops() {
+        let mut tla =
+            String::from("---- MODULE Sparse40 ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\n");
+        for i in 0..N_LARGE {
+            if i == 19 {
+                writeln!(tla, "A{i} == x = 0 /\\ x' = 1 /\\ y' = Len(ToString(x)) + {i}").unwrap();
+            } else {
+                writeln!(tla, "A{i} == x = 0 /\\ x' = 1 /\\ y' = {i}").unwrap();
+            }
+        }
+        let disj = (0..N_LARGE).map(|i| format!("A{i}")).collect::<Vec<_>>().join(" \\/ ");
+        writeln!(tla, "Next == {disj}").unwrap();
+        for i in 0..N_LARGE {
+            if i == 19 {
+                writeln!(tla, "Inv{i} == Len(ToString(x)) >= 0").unwrap();
+                writeln!(tla, "AP{i} == [][Len(ToString(x')) >= 0]_<<x, y>>").unwrap();
+            } else if i == 35 {
+                writeln!(tla, "Inv{i} == y # 35").unwrap();
+                writeln!(tla, "AP{i} == [][y' >= 0]_<<x, y>>").unwrap();
+            } else if i == 36 {
+                writeln!(tla, "Inv{i} == y >= 0").unwrap();
+                writeln!(tla, "AP{i} == [][y' # 36]_<<x, y>>").unwrap();
+            } else {
+                writeln!(tla, "Inv{i} == y >= 0").unwrap();
+                writeln!(tla, "AP{i} == [][y' >= 0]_<<x, y>>").unwrap();
+            }
+        }
+        tla.push_str("====\n");
+        let mut cfg = String::from("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+        for i in 0..N_LARGE {
+            writeln!(cfg, "INVARIANT Inv{i}").unwrap();
+            writeln!(cfg, "PROPERTY AP{i}").unwrap();
+        }
+
+        let shapes = vec![Shape::Int { lo: 0, hi: 5 }, Shape::Int { lo: 0, hi: 50 }];
+        let (layout, native, c_src, c_lib, jit_libs) = lower_and_build(
+            &tla,
+            &cfg,
+            shapes.clone(),
+            #[cfg(feature = "jit")]
+            None,
+        );
+        assert_eq!(native.actions.len(), N_LARGE);
+        assert_eq!(native.invariants.len(), N_LARGE);
+        assert_eq!(native.action_properties.len(), N_LARGE);
+        assert!(!native.actions[19], "action 19 must be non-native");
+        assert!(native.actions.iter().enumerate().all(|(i, &ok)| ok == (i != 19)));
+        assert!(!native.invariants[19], "invariant 19 must be non-native");
+        assert!(native.invariants.iter().enumerate().all(|(i, &ok)| ok == (i != 19)));
+        assert!(!native.action_properties[19], "aprop 19 must be non-native");
+        assert!(native.action_properties.iter().enumerate().all(|(i, &ok)| ok == (i != 19)));
+
+        assert!(c_src.contains("tlx_act_table[40]"));
+        assert!(c_src.contains("tlx_inv_table[40]"));
+        assert!(c_src.contains("tlx_aprop_table[40]"));
+        assert!(c_src.contains("NULL"));
+        assert!(!c_src.contains("act_19("), "non-native act_19 stub should be omitted above INLINE_MAX_FNS");
+        assert!(!c_src.contains("inv_19("), "non-native inv_19 stub should be omitted above INLINE_MAX_FNS");
+        assert!(!c_src.contains("aprop_19("), "non-native aprop_19 stub should be omitted above INLINE_MAX_FNS");
+
+        let libs: Vec<(&str, &NativeLib)> = std::iter::once(("c", &c_lib)).chain(jit_libs.iter().map(|(n, l)| (*n, l))).collect();
+
+        let mut s0 = vec![0u64; layout.words];
+        layout.encode_state(&[Value::Int(0), Value::Int(35)], &mut s0).unwrap();
+        let mut s_next = vec![0u64; layout.words];
+        layout.encode_state(&[Value::Int(1), Value::Int(36)], &mut s_next).unwrap();
+
+        for &(name, lib) in &libs {
+            // Sparse tlx_next: 18, 20, 39 succeed; 19 and 40 return UNSUPPORTED.
+            for (sel, exp_rc, exp_states) in [(18u32, OK, 1), (19, UNSUPPORTED, 0), (20, OK, 1), (39, OK, 1), (40, UNSUPPORTED, 0)] {
+                let mut out = Vec::new();
+                let r = lib.next_flat(&s0, sel, &mut out);
+                assert_eq!((r.rc, r.states), (exp_rc, exp_states), "{name} sparse next({sel})");
+            }
+            // Sparse tlx_next_all: runs 0..19 then returns UNSUPPORTED with failed_action == Some(19).
+            let (mut slab, mut runs) = (Vec::new(), Vec::new());
+            let r = lib.next_all_flat(&s0, 0, &mut slab, &mut runs);
+            assert_eq!(r.rc, UNSUPPORTED, "{name} sparse next_all rc");
+            assert_eq!(r.failed_action, Some(19), "{name} sparse next_all failed_action");
+            assert_eq!(r.states, 19, "{name} sparse next_all kept 0..19");
+            // Early prio stop before reaching non-native slot 19.
+            slab.clear();
+            runs.clear();
+            let r = lib.next_all_flat(&s0, 5, &mut slab, &mut runs);
+            assert_eq!(r.rc, OK, "{name} sparse next_all prio=5");
+            assert_eq!(r.states, 1, "{name} sparse next_all prio=5 stopped at 0");
+
+            // Table-driven tlx_invariant and tlx_inv_all.
+            assert_eq!(lib.invariant_raw(&s0, 0), 1, "{name} inv 0");
+            assert_eq!(lib.invariant_raw(&s0, 19), UNSUPPORTED, "{name} inv 19 NULL");
+            assert_eq!(lib.invariant_raw(&s0, 35), 0, "{name} inv 35 violated");
+            assert_eq!(lib.invariant_raw(&s0, 39), 1, "{name} inv 39");
+            assert_eq!(lib.invariant_raw(&s0, 40), UNSUPPORTED, "{name} inv 40 OOB");
+            assert_eq!(lib.invariant_raw(&s0, u32::MAX), UNSUPPORTED, "{name} inv u32::MAX OOB");
+            assert_eq!(lib.invariants_all_raw(&s0, 0, 40), InvAllResult::Stopped { idx: 19, status: UNSUPPORTED }, "{name} inv_all 0..40");
+            assert_eq!(lib.invariants_all_raw(&s0, 20, 20), InvAllResult::Stopped { idx: 35, status: 0 }, "{name} inv_all 20..40");
+            assert_eq!(lib.invariants_all_raw(&s0, 36, 4), InvAllResult::AllHold, "{name} inv_all 36..40");
+
+            // Table-driven tlx_action_property.
+            assert_eq!(lib.action_property_raw(&s0, &s_next, 0), 1, "{name} aprop 0");
+            assert_eq!(lib.action_property_raw(&s0, &s_next, 19), UNSUPPORTED, "{name} aprop 19 NULL");
+            assert_eq!(lib.action_property_raw(&s0, &s_next, 36), 0, "{name} aprop 36 violated");
+            assert_eq!(lib.action_property_raw(&s0, &s_next, 39), 1, "{name} aprop 39");
+            assert_eq!(lib.action_property_raw(&s0, &s_next, 40), UNSUPPORTED, "{name} aprop 40 OOB");
+        }
+    }
+
+    /// All-non-native families above `INLINE_MAX_FNS` omit unused C tables and
+    /// return `UNSUPPORTED` across both C and Cranelift JIT.
+    #[test]
+    fn table_driven_all_unsupported_above_inline_cap() {
+        let mut all_unsup = String::from("---- MODULE AllUnsup40 ----\nEXTENDS Integers, Sequences, TLC\nVARIABLE x\nInit == x = 0\n");
+        for i in 0..N_LARGE {
+            writeln!(all_unsup, "A{i} == x' = Len(ToString(x)) + {i}").unwrap();
+            writeln!(all_unsup, "Inv{i} == Len(ToString(x)) >= 0").unwrap();
+            writeln!(all_unsup, "AP{i} == [][Len(ToString(x')) >= 0]_x").unwrap();
+        }
+        let disj = (0..N_LARGE).map(|i| format!("A{i}")).collect::<Vec<_>>().join(" \\/ ");
+        writeln!(all_unsup, "Next == {disj}\n====").unwrap();
+        let mut ucfg = String::from("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+        for i in 0..N_LARGE {
+            writeln!(ucfg, "INVARIANT Inv{i}\nPROPERTY AP{i}").unwrap();
+        }
+        let (ulayout, unative, uc_src, uc_lib, ujit_libs) = lower_and_build(
+            &all_unsup,
+            &ucfg,
+            vec![Shape::Int { lo: 0, hi: 50 }],
+            #[cfg(feature = "jit")]
+            None,
+        );
+        assert!(unative.actions.iter().all(|&ok| !ok));
+        assert!(!uc_src.contains("tlx_act_table"), "all-non-native C should omit unused table");
+        let ulibs: Vec<(&str, &NativeLib)> = std::iter::once(("c", &uc_lib)).chain(ujit_libs.iter().map(|(n, l)| (*n, l))).collect();
+        let mut ux = vec![0u64; ulayout.words];
+        ulayout.encode_state(&[Value::Int(0)], &mut ux).unwrap();
+        for &(name, lib) in &ulibs {
+            let (mut slab, mut runs) = (Vec::new(), Vec::new());
+            let r = lib.next_all_flat(&ux, 0, &mut slab, &mut runs);
+            assert_eq!((r.rc, r.failed_action), (UNSUPPORTED, Some(0)), "{name} all-unsup next_all");
+            let mut out = Vec::new();
+            assert_eq!(lib.next_flat(&ux, 0, &mut out).rc, UNSUPPORTED, "{name} all-unsup next");
+            assert_eq!(lib.invariant_raw(&ux, 0), UNSUPPORTED, "{name} all-unsup inv");
+            assert_eq!(lib.action_property_raw(&ux, &ux, 0), UNSUPPORTED, "{name} all-unsup aprop");
+        }
+    }
+
+    /// Hybrid boundary: `n_user_invs <= INLINE_MAX_FNS < invariants.len()` (e.g.
+    /// few user invariants plus many liveness state predicates) keeps `inv_i`
+    /// stubs required by `tlx_inv_all`'s inline fast path while emitting
+    /// `tlx_inv_table` for `tlx_invariant` cleanly in both C and JIT.
+    #[test]
+    fn table_driven_small_user_invs_with_many_predicates() {
+        let mut tla =
+            String::from("---- MODULE HybridInvs ----\nEXTENDS Integers, Sequences, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\n");
+        for i in 0..N_LARGE {
+            if i == 1 || i == 35 {
+                writeln!(tla, "Inv{i} == Len(ToString(x)) >= 0").unwrap();
+            } else {
+                writeln!(tla, "Inv{i} == x # {i}").unwrap();
+            }
+        }
+        tla.push_str("====\n");
+        let mut cfg = String::from("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+        for i in 0..N_LARGE {
+            writeln!(cfg, "INVARIANT Inv{i}").unwrap();
+        }
+        let base = load(&tla, &cfg);
+        let layout = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 50 }]));
+        let ip = base.ip.clone();
+        let mut lw = Lowerer::with_typing(&ip, Typing::new(layout.clone()));
+        let init = lw.lower_init(base.init_expr()).ok();
+        let actions: Vec<Option<ActionFn>> = base.actions().iter().map(|a| lw.lower_action(a).ok()).collect();
+        let invariants: Vec<PredFn> = base.invariant_exprs().iter().zip(base.invariant_names()).map(|(e, n)| lw.lower_pred(n, e)).collect();
+        let typing = lw.into_typing();
+        let verified = crate::verify::Program::new(&typing, init.as_ref(), &actions, &invariants, &[]).expect("verified IR");
+        let plan = build_plan(&verified, None, None);
+        // Only the first 3 are user invariants (<= INLINE_MAX_FNS); slots 3..40 represent extra predicates.
+        let user_invs = &base.invariant_names()[..3];
+        let c_src = CGen::new(&verified).library(&plan, base.action_names(), user_invs).expect("C gen succeeds");
+        assert!(c_src.contains("tlx_inv_table[40]"));
+        assert!(c_src.contains("inv_1("), "non-native user inv_1 stub must be retained for tlx_inv_all fast path");
+        assert!(!c_src.contains("inv_35("), "non-native extra predicate inv_35 stub should be omitted");
+        let tmp = tlx_testkit::TempDir::new("hybrid-invs-c");
+        let opts = tlx_native::build::BuildOptions { cache_dir: tmp.path().to_path_buf(), ..Default::default() };
+        tlx_native::build::build(&c_src, &opts).expect("hybrid C TU compiles cleanly");
+        #[cfg(feature = "jit")]
+        {
+            let j = crate::jit::library_with_plan(&verified, &plan, None, base.action_names(), user_invs).expect("JIT builds");
+            let mut s = vec![0u64; layout.words];
+            layout.encode_state(&[Value::Int(2)], &mut s).unwrap();
+            assert_eq!(j.lib.invariants_all_raw(&s, 0, 3), InvAllResult::Stopped { idx: 1, status: UNSUPPORTED });
+            assert_eq!(j.lib.invariants_all_raw(&s, 2, 1), InvAllResult::Stopped { idx: 2, status: 0 });
+            assert_eq!(j.lib.invariant_raw(&s, 35), UNSUPPORTED);
+            assert_eq!(j.lib.invariant_raw(&s, 36), 1);
+        }
+    }
 }
