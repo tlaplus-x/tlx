@@ -1430,7 +1430,12 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn wide_irreducible_or_hits_byte_budget_cleanly() {
+        // Exhausts the 64 MiB row budget by design, so Miri's interpreter
+        // would spend tens of minutes emulating the rejected exploration;
+        // the budget-refusal path stays covered under Miri by the small
+        // `empty_path_probe` and `check_trie` cases above.
         // 4,096 `[]S_i` + 18 `(P_j \/ Q_j)` under one outer `<>`: disjunctions
         // have no empty-check path so component factoring cannot apply, and 2^18
         // wide leaves would require >12 GiB without pre-allocation byte
