@@ -108,15 +108,14 @@ pub struct LiveSpec {
     /// (`OrderOfSolution.checkState` + fairness `enabled`), populated by
     /// `tlx_live::schedule_checks`.
     pub check_state: Vec<u32>,
-    /// Deduplicated ordered `(atom, positive)` state-literal lists for every
-    /// reachable `TBGraphNode` across the properties' tableaux, populated by
-    /// `tlx_live::schedule_checks` and evaluated with per-particle
-    /// short-circuiting.
-    pub tableau_particles: Vec<Vec<(u32, bool)>>,
-    /// Ordered consistency checks, needed only when locating a liveness
-    /// evaluation error. Building particles eagerly at startup bypasses
-    /// the memory budget of the regular liveness checker.
-    initial_checks: std::sync::OnceLock<Vec<Vec<(u32, bool)>>>,
+    /// Prefix-shared check trie over ordered `(atom, positive)` state-literal
+    /// paths for every reachable static `TBGraphNode` across the properties'
+    /// tableaux, populated by `tlx_live::schedule_checks` and evaluated
+    /// depth-first with short-circuiting.
+    pub tableau: tlx_live::StateCheckTrie,
+    /// Ordered initial-node consistency check trie, built lazily when locating
+    /// a liveness evaluation error on an initial state.
+    initial_checks: std::sync::OnceLock<Result<tlx_live::StateCheckTrie, tlx_live::LiveLimitError>>,
     /// Per action atom (missing: `FromSteps::No`): whether it is an
     /// `<<A>>_v` evaluated from the enumeration of A's steps (see `Steps`).
     pub from_steps: LiveCacheVec<FromSteps>,
@@ -230,37 +229,29 @@ impl LiveSpec {
         self.props.is_empty()
     }
 
-    /// Evaluate ordered per-particle state-predicate checks with per-particle
+    /// Evaluate a prefix-shared state-predicate check trie depth-first with
     /// short-circuiting and per-state memoization into `memo`.
-    fn eval_particles_into<E>(
-        particles: &[Vec<(u32, bool)>],
+    fn eval_trie_into<E>(
+        trie: &tlx_live::StateCheckTrie,
         memo: &mut AtomMemo,
         eval: &mut impl FnMut(usize) -> Result<bool, E>,
     ) -> Result<(), E> {
-        for particle in particles {
-            for &(atom, positive) in particle {
-                if atom == u32::MAX {
-                    break;
+        trie.eval(|atom, positive| {
+            let idx = atom as usize;
+            let holds = match memo.get(idx) {
+                Some(b) => b,
+                None => {
+                    let b = eval(idx)?;
+                    memo.set(idx, b);
+                    b
                 }
-                let idx = atom as usize;
-                let holds = match memo.get(idx) {
-                    Some(b) => b,
-                    None => {
-                        let b = eval(idx)?;
-                        memo.set(idx, b);
-                        b
-                    }
-                };
-                if holds != positive {
-                    break;
-                }
-            }
-        }
-        Ok(())
+            };
+            Ok(holds == positive)
+        })
     }
 
-    /// Evaluate `check_state` unconditionally and then `tableau_particles` with
-    /// per-particle short-circuiting, reusing atom verdicts in `memo`.
+    /// Evaluate `check_state` unconditionally and then `tableau` depth-first
+    /// with short-circuiting, reusing atom verdicts in `memo`.
     fn eval_state_checks_into<E>(&self, memo: &mut AtomMemo, eval: &mut impl FnMut(usize) -> Result<bool, E>) -> Result<(), E> {
         for &atom in &self.check_state {
             let idx = atom as usize;
@@ -269,28 +260,28 @@ impl LiveSpec {
                 memo.set(idx, b);
             }
         }
-        Self::eval_particles_into(&self.tableau_particles, memo, eval)
+        Self::eval_trie_into(&self.tableau, memo, eval)
     }
 
-    /// Evaluate `tableau_particles` with per-particle short-circuiting using
-    /// caller-supplied atom evaluator `eval`.
+    /// Evaluate `tableau` depth-first with short-circuiting using caller-supplied
+    /// atom evaluator `eval`.
     pub fn eval_tableau_with<E>(&self, mut eval: impl FnMut(usize) -> Result<bool, E>) -> Result<(), E> {
         let mut memo = AtomMemo::new(self.state_atoms.len());
-        Self::eval_particles_into(&self.tableau_particles, &mut memo, &mut eval)
+        Self::eval_trie_into(&self.tableau, &mut memo, &mut eval)
     }
 
-    /// Evaluate `tableau_particles` with per-particle short-circuiting and return
-    /// the packed bitvector of evaluated state atoms (unreached atoms remain 0).
+    /// Evaluate `tableau` depth-first with short-circuiting and return the packed
+    /// bitvector of evaluated state atoms (unreached atoms remain 0).
     pub fn eval_tableau_bits_with<E>(&self, mut eval: impl FnMut(usize) -> Result<bool, E>) -> Result<Vec<u64>, E> {
         let n = self.state_atoms.len();
         let mut memo = AtomMemo::new(n);
-        Self::eval_particles_into(&self.tableau_particles, &mut memo, &mut eval)?;
+        Self::eval_trie_into(&self.tableau, &mut memo, &mut eval)?;
         Ok(memo.into_bits(n))
     }
 
-    /// Evaluate `check_state` unconditionally and `tableau_particles` with
-    /// per-particle short-circuiting, returning the packed bitvector of state
-    /// atoms (unreached atoms remain 0).
+    /// Evaluate `check_state` unconditionally and `tableau` depth-first with
+    /// short-circuiting, returning the packed bitvector of state atoms
+    /// (unreached atoms remain 0).
     pub fn eval_state_bits_with<E>(&self, mut eval: impl FnMut(usize) -> Result<bool, E>) -> Result<Vec<u64>, E> {
         let n = self.state_atoms.len();
         let mut memo = AtomMemo::new(n);
@@ -298,16 +289,16 @@ impl LiveSpec {
         Ok(memo.into_bits(n))
     }
 
-    /// Evaluate `check_state` unconditionally and `tableau_particles` with
-    /// per-particle short-circuiting without allocating a packed bitvector.
+    /// Evaluate `check_state` unconditionally and `tableau` depth-first with
+    /// short-circuiting without allocating a packed bitvector.
     pub fn eval_expanded_state_with<E>(&self, mut eval: impl FnMut(usize) -> Result<bool, E>) -> Result<(), E> {
         let mut memo = AtomMemo::new(self.state_atoms.len());
         self.eval_state_checks_into(&mut memo, &mut eval)
     }
 
-    /// Evaluate the tableaux' ordered per-particle checks on `s` at `level`
+    /// Evaluate the tableaux' ordered state-predicate checks on `s` at `level`
     /// (`TLCGet("level")`, as TLC's `s0.getLevel()`), short-circuiting each
-    /// particle on its first mismatch.
+    /// subtree on its first mismatch.
     pub fn eval_tableau(&self, ip: &Arc<Interp>, s: &[Value], level: u32) -> EResult<()> {
         let cx = Ctx::state(s, level);
         self.eval_tableau_with(|i| self.eval_state_atom_ctx(ip, i, &cx))
@@ -315,7 +306,7 @@ impl LiveSpec {
 
     /// The bits of the state atoms on state `s` (at `level`) whose outgoing
     /// steps have the action-atom bits `out`: evaluates `check_state`
-    /// unconditionally and `tableau_particles` with per-particle short-circuiting.
+    /// unconditionally and `tableau` depth-first with short-circuiting.
     pub fn state_bits(&self, ip: &Arc<Interp>, s: &[Value], level: u32, out: &[&[u64]]) -> EResult<Vec<u64>> {
         let cx = Ctx::state(s, level);
         STEPS.with(|steps| {
@@ -763,25 +754,16 @@ pub(super) fn live_spec(ip: &Arc<Interp>, props: &[(String, Expr)], spec_tempora
     for (_, f) in &b.spec.props {
         tlx_live::check_size(f, &fairness).map_err(EvalError::new)?;
     }
-    let (live_states, live_actions) = tlx_live::referenced_atoms(b.spec.props.iter().map(|(_, f)| f), &fairness);
-    b.spec.prune_unreferenced_atoms(&live_states, &live_actions);
-    let fairness: Vec<tlx_live::Fairness> =
-        b.spec.fairness.iter().map(|f| tlx_live::Fairness { strong: f.strong, enabled: f.enabled, taken: f.taken }).collect();
-    let mut checks = tlx_live::schedule_checks(b.spec.props.iter().map(|(_, f)| f), &fairness);
+    let mut checks =
+        tlx_live::schedule_checks(b.spec.props.iter().map(|(_, f)| f), &fairness).map_err(|e| EvalError::new(e.to_string()))?;
+    if let Some(state_map) = b.spec.prune_unreferenced_atoms(&checks.referenced_states, &checks.referenced_actions) {
+        checks.remap_state_atoms(&state_map);
+    }
     let n_states = b.spec.state_atoms.len();
     debug_assert!(checks.check_state.iter().all(|&a| (a as usize) < n_states));
-    // Pruned atoms (already proved unreachable in `TBGraph` by `referenced_atoms`)
-    // live at `n_states..`; drop any fallback singleton referencing one if
-    // `schedule_checks` exceeded its particle cap after `referenced_atoms` succeeded.
-    checks.tableau_particles.retain(|p| {
-        if p.len() == 1 && (p[0].0 as usize) >= n_states {
-            return false;
-        }
-        debug_assert!(p.iter().all(|&(a, _)| (a as usize) < n_states));
-        true
-    });
+    debug_assert!(checks.tableau.all_atoms_lt(n_states));
     b.spec.check_state = checks.check_state;
-    b.spec.tableau_particles = checks.tableau_particles;
+    b.spec.tableau = checks.tableau;
     b.spec.next_steps = b
         .spec
         .action_atoms
@@ -807,9 +789,11 @@ impl LiveSpec {
     /// reads any index `>= live_len` as `false`, which is semantically
     /// equivalent for every behavior because the pruned atoms are unreachable
     /// in every accepting run.
-    fn prune_unreferenced_atoms(&mut self, ref_states: &[u32], ref_actions: &[u32]) {
+    /// Returns the bijective state-atom remap table (`old_idx -> new_idx`) if
+    /// any state or action atom was pruned.
+    fn prune_unreferenced_atoms(&mut self, ref_states: &[u32], ref_actions: &[u32]) -> Option<Vec<u32>> {
         debug_assert!(self.check_state.is_empty());
-        debug_assert!(self.tableau_particles.is_empty());
+        debug_assert!(self.tableau.is_empty());
         debug_assert!(self.next_steps.is_empty());
         debug_assert!(self.action_masks.is_none());
         debug_assert!(self.initial_checks.get().is_none());
@@ -836,7 +820,7 @@ impl LiveSpec {
             }
         }
         if live_states.iter().all(|&b| b) && live_actions.iter().all(|&b| b) {
-            return;
+            return None;
         }
 
         let mut action_map = vec![0u32; self.action_atoms.len()];
@@ -912,6 +896,7 @@ impl LiveSpec {
         for f in &mut self.alone {
             remap_ltl(f, &state_map, &action_map);
         }
+        Some(state_map)
     }
 }
 
@@ -1335,17 +1320,21 @@ impl<S> tlx_runtime::liveness::SearchAtoms<S> for InterpSearchAtoms<'_, S> {
     fn init(&self, s: &S) -> Result<(), tlx_runtime::ModelError> {
         let (live, ip) = (&self.base.live, &self.base.ip);
         let vs = (self.values)(s);
-        let checks = live.initial_checks.get_or_init(|| {
-            let fairness = live
-                .fairness
-                .iter()
-                .map(|f| tlx_live::Fairness { strong: f.strong, enabled: f.enabled, taken: f.taken })
-                .collect::<Vec<_>>();
-            live.props.iter().flat_map(|(_, f)| tlx_live::tableau_initial_checks(f, &fairness)).collect()
-        });
+        let checks = live
+            .initial_checks
+            .get_or_init(|| {
+                let fairness = live
+                    .fairness
+                    .iter()
+                    .map(|f| tlx_live::Fairness { strong: f.strong, enabled: f.enabled, taken: f.taken })
+                    .collect::<Vec<_>>();
+                tlx_live::tableau_initial_checks(live.props.iter().map(|(_, f)| f), &fairness)
+            })
+            .as_ref()
+            .map_err(|e| self.base.error(EvalError::new(e.to_string())))?;
         let cx = Ctx::state(&vs, (self.level)(s));
         let mut memo = AtomMemo::new(live.state_atoms.len());
-        LiveSpec::eval_particles_into(checks, &mut memo, &mut |i| live.eval_state_atom_ctx(ip, i, &cx).map_err(|e| self.base.error(e)))
+        LiveSpec::eval_trie_into(checks, &mut memo, &mut |i| live.eval_state_atom_ctx(ip, i, &cx).map_err(|e| self.base.error(e)))
     }
 
     fn expanded(&self, s: &S, succ: &[S]) -> Result<(), tlx_runtime::ModelError> {

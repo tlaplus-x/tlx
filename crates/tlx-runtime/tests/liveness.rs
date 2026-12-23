@@ -189,9 +189,9 @@ fn a_property_that_holds_is_not_named() {
 #[test]
 fn schedule_checks_deduplicates_across_properties() {
     let props = [infinitely_often_zero().remove(0), ("P2".to_string(), Ltl::Eventually(Box::new(Ltl::State(0))))];
-    let checks = tlx_live::schedule_checks(props.iter().map(|(_, f)| f), &[]);
+    let checks = tlx_live::schedule_checks(props.iter().map(|(_, f)| f), &[]).unwrap();
     assert_eq!(checks.check_state, vec![0]);
-    assert_eq!(checks.tableau_particles, vec![vec![(0, false)]]);
+    assert_eq!(checks.tableau, tlx_live::StateCheckTrie::from_particles([[(0, false)]]));
 }
 
 /// A model whose CONSTRAINT and ACTION_CONSTRAINT fail or hold as told,

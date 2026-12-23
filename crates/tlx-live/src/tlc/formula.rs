@@ -1,3 +1,6 @@
+use tlx_base::hash::FxSet;
+
+use super::check_trie::{CheckBudget, LiveLimitError, StateCheckTrie, TrieBuilder};
 use crate::{Bits, Fairness, Ltl};
 
 // ---------------------------------------------------------------------------
@@ -445,15 +448,6 @@ fn visit_unique_tableau_rows<'a>(h: &'a F, mut visit: impl FnMut(&[&'a F]) -> bo
     });
 }
 
-/// Assemble a prepared non-empty row of leaf conjuncts into a single `F`.
-fn row_to_formula<'a>(row: &[&'a F]) -> std::borrow::Cow<'a, F> {
-    if row.len() == 1 {
-        std::borrow::Cow::Borrowed(row[0])
-    } else {
-        std::borrow::Cow::Owned(F::And(row.iter().map(|&f| f.clone()).collect()))
-    }
-}
-
 /// Prepare `prop` under `fairness` for first-occurrence tableau row traversal.
 /// Returns `None` when no tableau formulas exist (`Bool(false)` or pure PEMs).
 fn prepare_tableau_rows(prop: &Ltl, fairness: &[Fairness]) -> Option<F> {
@@ -488,80 +482,64 @@ fn visit_pem_lits(f: &F, visit: &mut impl FnMut(bool, u32)) {
     }
 }
 
-/// Visit literals `(action, atom)` of a prepared tableau formula `h`
-/// (from `fold_tableau_pems`) that TLC's `TBGraph` can actually evaluate,
-/// in TLC's first-occurrence row and syntactic order.
-fn visit_tableau_lits(h: &F, visit: &mut impl FnMut(bool, u32)) {
-    if *h == F::Bool(true) {
-        return;
-    }
-    let mut budget = super::tableau::ReachabilityBudget::default();
-    visit_unique_tableau_rows(h, |row| {
-        match super::tableau::reachable_lits_row(row, &mut budget) {
-            Some(reachable) => {
-                for f in row {
-                    visit_lits(f, &mut |action, atom| {
-                        if reachable.contains(&(action, atom)) {
-                            visit(action, atom);
-                        }
-                    });
-                }
-            }
-            None => {
-                for f in row {
-                    visit_lits(f, visit);
-                }
-            }
-        }
-        true
-    });
-}
-
-/// Maximum total deduplicated particles collected across all properties
-/// before falling back to flat syntactic state checks for the overflowing
-/// property (bounded startup work, `CODE-15`).
-const MAX_SCHEDULE_PARTICLES: usize = 4096;
-
-/// Scheduled state-predicate evaluation plan matching TLC's `LiveCheck`:
+/// Scheduled state-predicate evaluation plan and exact reachable atom sets
+/// matching TLC's `LiveCheck`:
 /// - `check_state`: deduplicated state atoms evaluated unconditionally on
 ///   every expanded state (`OrderOfSolution.checkState` + fairness `enabled`),
 ///   in first-occurrence order.
-/// - `tableau_particles`: deduplicated, non-empty ordered `(atom, positive)`
-///   state-literal lists for every reachable `TBGraphNode` across all
-///   properties' tableaux, evaluated with per-particle short-circuiting.
+/// - `tableau`: prefix-shared [`StateCheckTrie`] over ordered `(atom, positive)`
+///   state-literal checks for every reachable static `TBGraphNode` across all
+///   properties' tableaux, evaluated depth-first with short-circuiting.
+/// - `referenced_states` / `referenced_actions`: deduplicated, sorted state
+///   and action atom indices reachable in PEMs, fairness, or static `TBGraph`
+///   particles (before `FALSE`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LiveChecks {
     pub check_state: Vec<u32>,
-    pub tableau_particles: Vec<Vec<(u32, bool)>>,
+    pub tableau: StateCheckTrie,
+    pub referenced_states: Vec<u32>,
+    pub referenced_actions: Vec<u32>,
 }
 
-/// Compute TLC's state-predicate evaluation schedule for `props` under
-/// `fairness`.
+impl LiveChecks {
+    /// Remap every stored state-atom index in place via a bijective `map`.
+    pub fn remap_state_atoms(&mut self, map: &[u32]) {
+        for atom in &mut self.check_state {
+            *atom = map[*atom as usize];
+        }
+        self.tableau.remap_atoms(map);
+        for atom in &mut self.referenced_states {
+            *atom = map[*atom as usize];
+        }
+        self.referenced_states.sort_unstable();
+    }
+}
+
+/// Compute TLC's exact state-predicate evaluation schedule and reachable atom
+/// sets for `props` under `fairness` in a single tableau traversal.
 ///
 /// For each property, PEM cycle-condition state atoms (`[]<>` / `<>[]`) and
 /// fairness `enabled` atoms go into `check_state` (evaluated unconditionally
-/// on each expanded state). Tableau formulas (`OrderOfSolution.tf`) emit
-/// ordered per-particle `(atom, positive)` checks across all reachable
-/// `TBGraph` nodes (matching `TBGraphNode.isConsistent` short-circuiting).
-/// If bounded particle construction exceeds its work or particle budget on a
-/// property, that property falls back conservatively to singleton syntactic
-/// state checks without exhausting memory at startup.
-pub fn schedule_checks<'a>(props: impl IntoIterator<Item = &'a Ltl>, fairness: &[Fairness]) -> LiveChecks {
+/// on each expanded state). Tableau formulas (`OrderOfSolution.tf`) populate
+/// the prefix-shared `tableau` [`StateCheckTrie`] across every reachable static
+/// `TBGraph` particle (matching `TBGraphNode.isConsistent` short-circuiting),
+/// and simultaneously record reachable action atoms from `FALSE`-free particles.
+///
+/// Returns `Err(LiveLimitError)` if an irreducible formula exceeds the hard
+/// startup trie-node or closure-step safety bound, never degrading to unguarded
+/// singleton checks (`CODE-04` / `CODE-15`).
+pub fn schedule_checks<'a>(props: impl IntoIterator<Item = &'a Ltl>, fairness: &[Fairness]) -> Result<LiveChecks, LiveLimitError> {
     let mut check_state = Vec::new();
-    let mut seen_check = std::collections::HashSet::new();
+    let mut seen_check = FxSet::default();
+    let mut action_set = FxSet::default();
     for f in fairness {
         if seen_check.insert(f.enabled) {
             check_state.push(f.enabled);
         }
+        action_set.insert(f.taken);
     }
-    let mut tableau_particles = Vec::new();
-    let mut seen_particles: std::collections::HashSet<Vec<(u32, bool)>> = std::collections::HashSet::new();
-    let mut push_particle = |p: Vec<(u32, bool)>| {
-        if !p.is_empty() && seen_particles.insert(p.clone()) {
-            tableau_particles.push(p);
-        }
-        tableau_particles.len()
-    };
+    let mut trie_builder = TrieBuilder::new();
+    let mut limit_err: Option<LiveLimitError> = None;
     for prop in props {
         let g = F::nnf(prop, true).simplify();
         if matches!(g, F::Bool(_)) {
@@ -569,7 +547,9 @@ pub fn schedule_checks<'a>(props: impl IntoIterator<Item = &'a Ltl>, fairness: &
         }
         let m = merge_ae_or(g);
         visit_pem_lits(&m, &mut |action, atom| {
-            if !action && seen_check.insert(atom) {
+            if action {
+                action_set.insert(atom);
+            } else if seen_check.insert(atom) {
                 check_state.push(atom);
             }
         });
@@ -577,94 +557,69 @@ pub fn schedule_checks<'a>(props: impl IntoIterator<Item = &'a Ltl>, fairness: &
         if h == F::Bool(true) {
             continue;
         }
-        let mut budget = super::tableau::ReachabilityBudget::default();
-        let mut exhausted = false;
-        visit_unique_tableau_rows(&h, |row| match super::tableau::row_particle_checks(row, &mut budget) {
-            Some(particles) => {
-                for p in particles {
-                    if push_particle(p) > MAX_SCHEDULE_PARTICLES {
-                        exhausted = true;
-                        return false;
-                    }
-                }
-                true
+        let mut budget = CheckBudget::default();
+        visit_unique_tableau_rows(&h, |row| {
+            if let Err(err) = super::tableau::collect_row_checks(row, &mut trie_builder, &mut action_set, &mut budget) {
+                limit_err = Some(err);
+                return false;
             }
-            None => {
-                exhausted = true;
-                false
-            }
+            true
         });
-        if exhausted {
-            visit_lits(&h, &mut |action, atom| {
-                if !action {
-                    push_particle(vec![(atom, true)]);
-                }
-            });
+        if let Some(err) = limit_err {
+            return Err(err);
         }
     }
-    LiveChecks { check_state, tableau_particles }
+    let tableau = trie_builder.finish();
+    let mut referenced_states = check_state.clone();
+    tableau.collect_atoms(&mut referenced_states);
+    referenced_states.sort_unstable();
+    referenced_states.dedup();
+    let mut referenced_actions: Vec<u32> = action_set.into_iter().collect();
+    referenced_actions.sort_unstable();
+    Ok(LiveChecks { check_state, tableau, referenced_states, referenced_actions })
 }
 
 /// State and action atom indices reachable by TLC for `props` under
-/// `fairness`: atoms appearing in cycle-condition PEMs (`checkState` /
-/// `checkAction`) or reachable before `FALSE` in `TBGraph` particles after
-/// TLC's `pushNeg(false).simplify()` + DNF decomposition, plus every
-/// `f.enabled` (state) and `f.taken` (action) in `fairness` so fairness
-/// indices remain valid even when a property simplifies away.
+/// `fairness`, derived from the same exact traversal as [`schedule_checks`].
 ///
-/// Returns deduplicated, sorted `(state_atoms, action_atoms)`. Pruning
-/// atoms that neither PEMs nor `TBGraph` can evaluate keeps atom evaluation
-/// in parity with TLC without eagerly building unbounded tableaux.
-pub fn referenced_atoms<'a>(props: impl IntoIterator<Item = &'a Ltl>, fairness: &[Fairness]) -> (Vec<u32>, Vec<u32>) {
-    let mut states = Vec::new();
-    let mut actions = Vec::new();
-    for f in fairness {
-        states.push(f.enabled);
-        actions.push(f.taken);
-    }
-    let mut push = |action: bool, atom: u32| {
-        if action {
-            actions.push(atom);
-        } else {
-            states.push(atom);
-        }
-    };
-    for prop in props {
-        let g = F::nnf(prop, true).simplify();
-        if matches!(g, F::Bool(_)) {
-            continue;
-        }
-        let m = merge_ae_or(g);
-        visit_pem_lits(&m, &mut push);
-        let h = fold_tableau_pems(m);
-        if h != F::Bool(true) {
-            visit_tableau_lits(&h, &mut push);
-        }
-    }
-    states.sort_unstable();
-    states.dedup();
-    actions.sort_unstable();
-    actions.dedup();
-    (states, actions)
+/// Returns deduplicated, sorted `(state_atoms, action_atoms)`.
+pub fn referenced_atoms<'a>(
+    props: impl IntoIterator<Item = &'a Ltl>,
+    fairness: &[Fairness],
+) -> Result<(Vec<u32>, Vec<u32>), LiveLimitError> {
+    let checks = schedule_checks(props, fairness)?;
+    Ok((checks.referenced_states, checks.referenced_actions))
 }
 
-/// State literals checked, in order, for each initial tableau node.
-/// TLC's TBGraphNode.isConsistent short-circuits each node at its first
-/// false literal; flattening these lists evaluates predicates TLC skips.
-pub fn tableau_initial_checks(prop: &Ltl, fairness: &[Fairness]) -> Vec<Vec<(u32, bool)>> {
-    let Some(h) = prepare_tableau_rows(prop, fairness) else {
-        return Vec::new();
-    };
-    if h == F::Bool(true) {
-        return super::tableau::initial_checks(&F::Bool(true));
+/// Prefix-shared ordered state-predicate checks for the initial tableau nodes
+/// of `props` under `fairness`, matching TLC's `TBGraphNode.isConsistent`
+/// short-circuiting on `0..initNodeCnt`.
+pub fn tableau_initial_checks<'a>(
+    props: impl IntoIterator<Item = &'a Ltl>,
+    fairness: &[Fairness],
+) -> Result<StateCheckTrie, LiveLimitError> {
+    let mut trie_builder = TrieBuilder::new();
+    let mut limit_err: Option<LiveLimitError> = None;
+    for prop in props {
+        let Some(h) = prepare_tableau_rows(prop, fairness) else {
+            continue;
+        };
+        if h == F::Bool(true) {
+            continue;
+        }
+        let mut budget = CheckBudget::default();
+        visit_unique_tableau_rows(&h, |row| {
+            if let Err(err) = super::tableau::collect_initial_row_checks(row, &mut trie_builder, &mut budget) {
+                limit_err = Some(err);
+                return false;
+            }
+            true
+        });
+        if let Some(err) = limit_err {
+            return Err(err);
+        }
     }
-    let mut checks = Vec::new();
-    visit_unique_tableau_rows(&h, |row| {
-        let tf = row_to_formula(row);
-        checks.extend(super::tableau::initial_checks(&tf));
-        true
-    });
-    checks
+    Ok(trie_builder.finish())
 }
 
 /// A temporal formula whose disjunctive normal form is too large for TLC.
@@ -818,8 +773,7 @@ pub(super) fn has_pem_free_accepting_sink(prop: &Ltl) -> bool {
     }
     let mut found = false;
     visit_unique_tableau_rows(&h, |row| {
-        let tf = row_to_formula(row);
-        if super::tableau::particle_tableau(&tf).1.iter().any(|&b| b) {
+        if super::tableau::row_has_accepting_sink(row) {
             found = true;
             return false;
         }
@@ -865,12 +819,12 @@ mod tests {
             assert!(sols[0].pems[0].ae_state.is_empty());
             assert!(sols[0].pems[0].ae_action.is_empty());
             assert_eq!(sols[0].pems[0].ea, vec![want_body.clone()]);
-            let checks = schedule_checks([prop], &[]);
+            let checks = schedule_checks([prop], &[]).unwrap();
             assert_eq!(checks.check_state, vec![0]);
-            assert!(checks.tableau_particles.is_empty());
-            assert!(tableau_initial_checks(prop, &[]).is_empty());
+            assert!(checks.tableau.is_empty());
+            assert!(tableau_initial_checks([prop], &[]).unwrap().is_empty());
             assert!(!super::super::reports_early(prop, &[]));
-            assert_eq!(referenced_atoms([prop], &[]), (vec![0], vec![0]));
+            assert_eq!(referenced_atoms([prop], &[]).unwrap(), (vec![0], vec![0]));
         }
 
         // Conjunction of boxed WFs shares one tableau-free solution with two PEMs.
@@ -879,10 +833,10 @@ mod tests {
         assert_eq!(sols.len(), 1);
         assert!(sols[0].tf.is_none());
         assert_eq!(sols[0].pems.len(), 2);
-        let conj_checks = schedule_checks([&conj], &[]);
+        let conj_checks = schedule_checks([&conj], &[]).unwrap();
         assert_eq!(conj_checks.check_state, vec![0, 1]);
-        assert!(conj_checks.tableau_particles.is_empty());
-        assert!(tableau_initial_checks(&conj, &[]).is_empty());
+        assert!(conj_checks.tableau.is_empty());
+        assert!(tableau_initial_checks([&conj], &[]).unwrap().is_empty());
 
         // Implication `P => [](WF)` keeps only `P` in the tableau, not `WF`'s ENABLED atom.
         let guarded = Ltl::Or(vec![not(Ltl::State(2)), al(wf(0, 0))]);
@@ -891,20 +845,20 @@ mod tests {
         assert_eq!(sols[0].tf, Some(F::Lit { action: false, atom: 2, pos: true }));
         assert_eq!(sols[0].pems.len(), 1);
         assert_eq!(sols[0].pems[0].ea, vec![want_body]);
-        let guarded_checks = schedule_checks([&guarded], &[]);
+        let guarded_checks = schedule_checks([&guarded], &[]).unwrap();
         assert_eq!(guarded_checks.check_state, vec![0]);
-        assert_eq!(guarded_checks.tableau_particles, vec![vec![(2, true)]]);
-        assert_eq!(tableau_initial_checks(&guarded, &[]), vec![vec![(2, true)]]);
+        assert_eq!(guarded_checks.tableau, StateCheckTrie::from_particles([[(2, true)]]));
+        assert_eq!(tableau_initial_checks([&guarded], &[]).unwrap(), StateCheckTrie::from_particles([[(2, true)]]));
 
         // Boxed SF still produces a tableau containing `en`.
         let boxed_sf = al(sf(0, 0));
         let sf_sols = solutions(&boxed_sf, &[]);
         assert_eq!(sf_sols.len(), 1);
         assert!(sf_sols[0].tf.is_some());
-        let sf_checks = schedule_checks([&boxed_sf], &[]);
+        let sf_checks = schedule_checks([&boxed_sf], &[]).unwrap();
         assert!(sf_checks.check_state.is_empty());
-        assert_eq!(sf_checks.tableau_particles, vec![vec![(0, true)]]);
-        assert!(!tableau_initial_checks(&boxed_sf, &[]).is_empty());
+        assert_eq!(sf_checks.tableau, StateCheckTrie::from_particles([[(0, true)]]));
+        assert!(!tableau_initial_checks([&boxed_sf], &[]).unwrap().is_empty());
     }
 
     #[test]
@@ -917,27 +871,35 @@ mod tests {
 
         // `[]b ~> Q`: every particle containing `~Q` checks `(b, true)` first.
         let box_leads = leads_to(al(b.clone()), q.clone());
-        let checks = schedule_checks([&box_leads], &[]);
+        let checks = schedule_checks([&box_leads], &[]).unwrap();
         assert!(checks.check_state.is_empty());
-        assert_eq!(checks.tableau_particles, vec![vec![(0, true), (1, false)]]);
+        assert_eq!(checks.tableau, StateCheckTrie::from_particles([[(0, true), (1, false)]]));
 
         // `[]b => <>Q`: same ordered particle `[(b, true), (Q, false)]`.
         let box_imp_ev = Ltl::Or(vec![not(al(b.clone())), ev(q.clone())]);
-        let imp_checks = schedule_checks([&box_imp_ev], &[]);
+        let imp_checks = schedule_checks([&box_imp_ev], &[]).unwrap();
         assert!(imp_checks.check_state.is_empty());
-        assert_eq!(imp_checks.tableau_particles, vec![vec![(0, true), (1, false)]]);
+        assert_eq!(imp_checks.tableau, StateCheckTrie::from_particles([[(0, true), (1, false)]]));
 
         // `<>[]b ~> Q`: beta expansion of `<>[]b` creates a particle `[(Q, false)]`
         // unguarded by `b`, so `Q` MUST be evaluated even when `b = FALSE`.
         let ev_box_leads = leads_to(ev(al(b.clone())), q.clone());
-        let ev_checks = schedule_checks([&ev_box_leads], &[]);
+        let ev_checks = schedule_checks([&ev_box_leads], &[]).unwrap();
         assert!(ev_checks.check_state.is_empty());
-        assert!(ev_checks.tableau_particles.contains(&vec![(1, false)]), "particles: {:?}", ev_checks.tableau_particles);
+        let mut seen = Vec::new();
+        ev_checks
+            .tableau
+            .eval(|atom, pos| -> Result<bool, ()> {
+                seen.push((atom, pos));
+                Ok(false)
+            })
+            .unwrap();
+        assert!(seen.contains(&(1, false)), "Q must be evaluated when b=FALSE: {seen:?}");
 
         // `[]<>b => []<>Q`: pure PEM (`[]<>b /\ <>[]~Q`), both atoms in `check_state`.
         let pem_imp = Ltl::Or(vec![not(al(ev(b))), al(ev(q))]);
-        let pem_checks = schedule_checks([&pem_imp], &[]);
+        let pem_checks = schedule_checks([&pem_imp], &[]).unwrap();
         assert_eq!(pem_checks.check_state, vec![0, 1]);
-        assert!(pem_checks.tableau_particles.is_empty());
+        assert!(pem_checks.tableau.is_empty());
     }
 }

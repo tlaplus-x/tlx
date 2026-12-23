@@ -266,7 +266,7 @@ fn eval_particles_short_circuits_and_memoizes_inline_and_heap() {
         let guard = (total - 2) as u32;
         let pem = 0u32;
         live.check_state = vec![pem];
-        live.tableau_particles = vec![vec![(guard, true), (last, false)], vec![(guard, false), (pem, true)]];
+        live.tableau = tlx_live::StateCheckTrie::from_particles([[(guard, true), (last, false)], [(guard, false), (pem, true)]]);
 
         let mut calls = vec![0usize; total];
         let bits = live
@@ -372,4 +372,36 @@ fn angle_action_atom_short_circuits_stuttering_and_preserves_sub_errors() {
     masked_head.action_atoms.push(Atom { expr: def_expr("BrokenSubDst"), env: Env::default() });
     let err = masked_head.action_bits_only(&ip, &[Value::Int(1)], &[Value::Int(0)], 1, Some(&[0])).unwrap_err();
     assert!(err.to_string().contains("Head"), "masked broken sub must fail: {err}");
+}
+
+#[test]
+fn live_spec_remaps_check_trie_after_pruning_and_preserves_static_tbgraph() {
+    let dir = tlx_testkit::TempDir::new("live-trie-remap");
+    let body = "EXTENDS Integers, Sequences\n\
+        VARIABLE x\n\
+        Init == x = 1\n\
+        Next == x' = 1\n\
+        P == Head(<<>>) = x\n\
+        Q == x >= 0\n\
+        PropPrune == (FALSE ~> (x = 99)) /\\ ((\\A q \\in {1, 2, 3} : <>P ~> Q) ~> Q)\n\
+        PropStaticNode == [](x = 0 => [](x = 1 => P))\n";
+    let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+
+    // Pruned leading atom (`x = 99` in `FALSE ~> (x = 99)`) shifts all surviving
+    // state-atom indices down; remapped `StateCheckTrie` must remain in bounds
+    // and short-circuit `P` at `~Q`.
+    let cfg_prune = tlx_front::cfg::parse_cfg("INIT Init\nNEXT Next\nPROPERTY PropPrune\n").unwrap();
+    let prog_prune = tlx_sema::Program::load(&path, &[]).unwrap();
+    let ip_prune = Interp::new(prog_prune, cfg_prune).unwrap();
+    let model_prune = crate::model::InterpModel::new(ip_prune).unwrap();
+    assert!(model_prune.live.tableau.all_atoms_lt(model_prune.live.state_atoms.len()));
+    model_prune.live.eval_tableau(&model_prune.ip, &[Value::Int(1)], 1).expect("remapped trie must short-circuit P");
+
+    // Static non-initial `TBGraph` node `[x = 1, ~P]` must still be checked and fail.
+    let cfg_static = tlx_front::cfg::parse_cfg("INIT Init\nNEXT Next\nPROPERTY PropStaticNode\n").unwrap();
+    let prog_static = tlx_sema::Program::load(&path, &[]).unwrap();
+    let ip_static = Interp::new(prog_static, cfg_static).unwrap();
+    let model_static = crate::model::InterpModel::new(ip_static).unwrap();
+    let err = model_static.live.eval_tableau(&model_static.ip, &[Value::Int(1)], 1).unwrap_err();
+    assert!(err.to_string().contains("Head"), "expected Head error on static non-initial node, got {err}");
 }
