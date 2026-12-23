@@ -352,7 +352,12 @@ impl Lowerer<'_> {
             .map(|(idx, p)| (*p, idx))
             .collect();
         let value_count = eligible.len();
-        if skip_refine || self.probing_totality || strict_order.len() >= value_count || !has_conditional_on_spine(self.ip, body, 0) {
+        if skip_refine
+            || self.probing_totality
+            || self.expr_unwind
+            || strict_order.len() >= value_count
+            || !has_conditional_on_spine(self.ip, body, 0)
+        {
             return DeferPlan { strict_order, prelowered, arg_total };
         }
         for _ in 0..value_count {
@@ -367,6 +372,9 @@ impl Lowerer<'_> {
                     continue;
                 }
                 prelowered[idx] = Some(self.expr(a, env, st));
+                if self.expr_unwind {
+                    return DeferPlan { strict_order, prelowered, arg_total };
+                }
             }
             let prev_len = strict_order.len();
             let mark = self.frame.snapshot();
@@ -399,6 +407,28 @@ impl Lowerer<'_> {
         DeferPlan { strict_order, prelowered, arg_total }
     }
 
+    /// Speculatively lower `f` strictly (`keep_lazy = false`) inside a
+    /// totality probe, returning `Some(x)` (retaining allocated frame temps)
+    /// only when lowering finishes without unwinding and satisfies
+    /// `total_filter_predicate`. Restores `keep_lazy`, `expr_unwind`, and (on
+    /// refusal) `frame` on every exit (`CODE-12`).
+    fn try_probe_total_expr(&mut self, f: impl FnOnce(&mut Self) -> Expr) -> Option<Expr> {
+        if self.probing_totality || self.expr_unwind {
+            return None;
+        }
+        let mark = self.frame.snapshot();
+        let prev_unwind = self.expr_unwind;
+        let x = self.with_keep_lazy(false, |this| this.with_totality_probe(f));
+        let ok = !self.expr_unwind && self.total_filter_predicate(&x);
+        self.expr_unwind = prev_unwind;
+        if ok {
+            Some(x)
+        } else {
+            self.frame.restore(mark);
+            None
+        }
+    }
+
     /// Probe once whether pure non-strict argument `args[idx]` is statically
     /// total, caching both the verdict and (when total) the lowered expression
     /// in `plan` so later outlining/inlining never lowers it again.
@@ -406,17 +436,15 @@ impl Lowerer<'_> {
         if let Some(ok) = plan.arg_total[idx] {
             return ok;
         }
-        if self.probing_totality {
+        if self.probing_totality || self.expr_unwind {
             return false;
         }
-        let mark = self.frame.snapshot();
-        let x = self.with_totality_probe(|this| this.expr(a, env, st));
-        let ok = self.total_filter_predicate(&x);
-        if ok {
+        let ok = if let Some(x) = self.try_probe_total_expr(|this| this.expr(a, env, st)) {
             plan.prelowered[idx] = Some(x);
+            true
         } else {
-            self.frame.restore(mark);
-        }
+            false
+        };
         plan.arg_total[idx] = Some(ok);
         ok
     }
@@ -535,15 +563,11 @@ impl Lowerer<'_> {
                 if !self.volatile_expr(a, env) && !self.expr_makes_strings(a, env) {
                     let is_total = match plan.as_deref_mut() {
                         Some(p) => self.probe_arg_total(idx, a, env, st, p),
-                        None if self.probing_totality => false,
                         None => {
-                            let mark = self.frame.snapshot();
-                            let x = self.with_totality_probe(|this| this.expr_with_mode(a, env, st, arg_mode));
-                            if self.total_filter_predicate(&x) {
+                            if let Some(x) = self.try_probe_total_expr(|this| this.expr_with_mode(a, env, st, arg_mode)) {
                                 binds[idx] = Some(self.share_inline_arg(x, &mut lets));
                                 continue;
                             }
-                            self.frame.restore(mark);
                             false
                         }
                     };
@@ -551,14 +575,9 @@ impl Lowerer<'_> {
                         let x = if arg_mode == expr::SetMode::Exact {
                             plan.as_deref_mut().and_then(|p| p.prelowered[idx].take()).unwrap_or_else(|| self.expr(a, env, st))
                         } else {
-                            let mark = self.frame.snapshot();
-                            let cand = self.expr_with_mode(a, env, st, arg_mode);
-                            if self.total_filter_predicate(&cand) {
-                                cand
-                            } else {
-                                self.frame.restore(mark);
+                            self.try_probe_total_expr(|this| this.expr_with_mode(a, env, st, arg_mode)).unwrap_or_else(|| {
                                 plan.as_deref_mut().and_then(|p| p.prelowered[idx].take()).unwrap_or_else(|| self.expr(a, env, st))
-                            }
+                            })
                         };
                         binds[idx] = Some(self.share_inline_arg(x, &mut lets));
                     } else {
@@ -738,15 +757,13 @@ impl TotalOracle<'_, '_> {
         if self.lowerer.volatile_expr(e, self.probe_env) || self.lowerer.expr_makes_strings(e, self.probe_env) {
             return false;
         }
+        let probe_env = self.probe_env;
+        let st = self.st;
         let mark = self.lowerer.frame.snapshot();
-        let x = self.lowerer.with_totality_probe(|this| {
-            if as_bool {
-                this.bool_expr(e, self.probe_env, self.st)
-            } else {
-                this.expr(e, self.probe_env, self.st)
-            }
-        });
-        let ok = self.lowerer.total_filter_predicate(&x);
+        let ok = self
+            .lowerer
+            .try_probe_total_expr(|this| if as_bool { this.bool_expr(e, probe_env, st) } else { this.expr(e, probe_env, st) })
+            .is_some();
         self.lowerer.frame.restore(mark);
         ok
     }
@@ -813,11 +830,12 @@ fn refine_callee_strict(
     callee_strict: &mut Vec<usize>,
     depth: usize,
 ) {
-    if depth > 12 {
+    if depth > 12 || caller.lowerer.expr_unwind {
         return;
     }
     let ip = caller.lowerer.ip;
     let mark = caller.lowerer.frame.snapshot();
+    let prev_unwind = caller.lowerer.expr_unwind;
     let mut callee_env = caller.lowerer.def_env(callee_def, caller.probe_env);
     let mut callee_bound: Vec<LocalId> = Vec::new();
     for (l, b) in callee_env.binds.iter() {
@@ -839,7 +857,13 @@ fn refine_callee_strict(
             {
                 continue;
             }
-            let x = caller.lowerer.with_totality_probe(|this| this.expr(a, caller.probe_env, caller.st));
+            let arg_mark = caller.lowerer.frame.snapshot();
+            let x = caller.lowerer.with_keep_lazy(false, |this| this.with_totality_probe(|this| this.expr(a, caller.probe_env, caller.st)));
+            if caller.lowerer.expr_unwind {
+                caller.lowerer.expr_unwind = prev_unwind;
+                caller.lowerer.frame.restore(arg_mark);
+                continue;
+            }
             let t = caller.lowerer.temp(x.ty);
             caller.lowerer.note_temp(t, &x);
             callee_env = callee_env.bind(cp, LBind::Ir(temp_ref(x.ty, t)));
@@ -862,6 +886,7 @@ fn refine_callee_strict(
             break;
         }
     }
+    caller.lowerer.expr_unwind = prev_unwind;
     caller.lowerer.frame.restore(mark);
 }
 
@@ -1275,5 +1300,51 @@ Next == TRUE
         let (p, body) = def_body_and_params(&m_tainted.ip, "Check");
         let ok = crate::binding::check_let_scoped(&m_tainted.ip, &body, None, &mut |_| true, &mut |_| true, &mut |l| l != p[1]);
         assert!(!ok, "outer x captured at leaf of quantified LET chain must be detected");
+    }
+
+    #[test]
+    fn keep_lazy_totality_probes_do_not_leak_expr_unwind() {
+        let src = module(
+            "KeepLazyProbeHygiene",
+            r#"EXTENDS Naturals, Sequences
+VARIABLE y
+Variant(tag, val) == [k \in {tag} |-> val]
+VariantGetOrElse(tag, v, default) == IF tag \in DOMAIN v THEN v[tag] ELSE default
+V(z) == VariantGetOrElse("A", Variant("B", CASE z = 99 -> <<1>>), <<1, 2, 3>>)
+Mk(i, v) == [t \in {i} |-> v]
+Call == Mk(1, V(y))
+Init == y = 0
+Next == y' = y
+"#,
+        );
+        let m = spec::load(&src, "INIT Init\nNEXT Next\n");
+        let mut lw = Lowerer::with_typing(&m.ip, Typing::new(Arc::new(tlx_layout::Layout::new(vec![Shape::Int { lo: 0, hi: 1 }]))));
+        let (params, body) = def_body_and_params(&m.ip, "Mk");
+        let (_, call) = def_body_and_params(&m.ip, "Call");
+        let H::Apply { args, .. } = &*call.kind else { panic!("expected Apply in Call") };
+        let env = LEnv::new(Env::default());
+        let st = St { init: false, assigned: vec![false; m.ip.prog.vars.len()], depth: 0, partial: false };
+
+        // Under `keep_lazy = true`, probing the non-total argument `V(y)` via
+        // both `probe_arg_total` (with a `DeferPlan`) and `bind_inline_params`
+        // (`plan = None`) must decline cleanly, restore `keep_lazy` and
+        // `expr_unwind`, and bind `v` as an unforced `LBind::Thunk`.
+        lw.with_keep_lazy(true, |lw| {
+            let mut plan = lw.prepare_defer_plan(&params, args, &body, &env, &env, &st, false);
+            assert!(!lw.expr_unwind, "prepare_defer_plan must not leak expr_unwind");
+            assert!(!lw.probe_arg_total(1, &args[1], &env, &st, &mut plan));
+            assert!(lw.keep_lazy, "probe_arg_total must preserve keep_lazy");
+            assert!(!lw.expr_unwind, "probe_arg_total must not leak expr_unwind");
+
+            let (env2, _lets) = lw.bind_inline_params(&params, args, &body, None, false, false, &env, env.clone(), &st).unwrap();
+            assert!(lw.keep_lazy, "bind_inline_params must preserve keep_lazy");
+            assert!(!lw.expr_unwind, "bind_inline_params must not leak expr_unwind");
+            assert!(
+                matches!(env2.lookup(params[1], &m.ip.prog), Some(LBind::Thunk(..))),
+                "non-total argument under keep_lazy must remain a Thunk"
+            );
+        });
+        assert!(!lw.keep_lazy);
+        assert!(!lw.expr_unwind);
     }
 }

@@ -539,8 +539,13 @@ enum MemoStorage {
 /// `Ok(_)`), plus a 2-bit proven purity code in bits `2..4` so subsequent fold
 /// steps skip walking the thunk chain in O(1) without losing `StateLevel` /
 /// `FrameAction` distinctions.
+#[derive(Clone)]
 pub struct ThunkMemo {
-    storage: MemoStorage,
+    /// Shared via `Arc` so `Env::map_values` (detaching/reattaching lazy
+    /// callables in enclosing environments) preserves single-`LazyValue` memo
+    /// identity; cached lazy callables are stored detached (`Weak<Interp>`) so
+    /// sharing never creates an `Arc<Interp>` cycle.
+    storage: Arc<MemoStorage>,
     flags: u8,
 }
 
@@ -548,20 +553,23 @@ impl ThunkMemo {
     /// An empty, non-poisoned fixed-frame memo cell scoped to `owner_frame_id`
     /// without a `DeferPurity` proof.
     pub fn new(owner_frame_id: u64) -> Self {
-        Self { storage: MemoStorage::Fixed { cells: Default::default(), owner_frame_id }, flags: 0 }
+        Self { storage: Arc::new(MemoStorage::Fixed { cells: Default::default(), owner_frame_id }), flags: 0 }
     }
 
     /// An empty, non-poisoned active-frame memo cell for action state
     /// arguments, keyed by the active unprimed `Ctx::state_frame_id` at read
     /// time.
     pub(crate) fn active_frame() -> Self {
-        Self { storage: MemoStorage::Active(std::sync::Mutex::new(ActiveFrameSlot { frame_id: 0, cells: [None, None] })), flags: 0 }
+        Self {
+            storage: Arc::new(MemoStorage::Active(std::sync::Mutex::new(ActiveFrameSlot { frame_id: 0, cells: [None, None] }))),
+            flags: 0,
+        }
     }
 
     /// Whether this memo cell is an active-frame cache (`Self::active_frame`).
     #[inline]
     pub(crate) fn is_active_frame(&self) -> bool {
-        matches!(self.storage, MemoStorage::Active(_))
+        matches!(&*self.storage, MemoStorage::Active(_))
     }
 
     /// An empty, non-poisoned memo cell whose expression has already been
@@ -569,7 +577,7 @@ impl ThunkMemo {
     pub(crate) fn effect_free(owner_frame_id: u64, purity: DeferPurity) -> Self {
         debug_assert!(!purity.is_impure());
         debug_assert!(owner_frame_id != 0 || purity == DeferPurity::Constant);
-        Self { storage: MemoStorage::Fixed { cells: Default::default(), owner_frame_id }, flags: purity_bits(purity) }
+        Self { storage: Arc::new(MemoStorage::Fixed { cells: Default::default(), owner_frame_id }), flags: purity_bits(purity) }
     }
 
     /// A memo cell pre-populated with a non-depth evaluation error in mode
@@ -579,7 +587,7 @@ impl ThunkMemo {
         debug_assert!(owner_frame_id != 0 || purity == DeferPurity::Constant);
         let cells: [std::sync::OnceLock<crate::error::EResult<Value>>; 2] = Default::default();
         let _ = cells[keep_lazy as usize].set(Err(err));
-        Self { storage: MemoStorage::Fixed { cells, owner_frame_id }, flags: mode_bit(keep_lazy) | purity_bits(purity) }
+        Self { storage: Arc::new(MemoStorage::Fixed { cells, owner_frame_id }), flags: mode_bit(keep_lazy) | purity_bits(purity) }
     }
 
     /// An empty memo cell marked poisoned in mode `keep_lazy` because its
@@ -588,7 +596,10 @@ impl ThunkMemo {
     pub(crate) fn poisoned_pending(owner_frame_id: u64, keep_lazy: bool, purity: DeferPurity) -> Self {
         debug_assert!(!purity.is_impure());
         debug_assert!(owner_frame_id != 0 || purity == DeferPurity::Constant);
-        Self { storage: MemoStorage::Fixed { cells: Default::default(), owner_frame_id }, flags: mode_bit(keep_lazy) | purity_bits(purity) }
+        Self {
+            storage: Arc::new(MemoStorage::Fixed { cells: Default::default(), owner_frame_id }),
+            flags: mode_bit(keep_lazy) | purity_bits(purity),
+        }
     }
 
     /// Whether this fixed-frame memo cell is valid for reading/populating in
@@ -598,7 +609,7 @@ impl ThunkMemo {
     /// via [`Self::get_active`] / [`Self::store_active`]).
     #[inline]
     pub fn matches_frame(&self, frame_id: u64) -> bool {
-        match &self.storage {
+        match &*self.storage {
             MemoStorage::Fixed { owner_frame_id, .. } => *owner_frame_id == 0 || *owner_frame_id == frame_id,
             MemoStorage::Active(_) => false,
         }
@@ -608,7 +619,7 @@ impl ThunkMemo {
     /// active-frame memos).
     #[inline]
     pub fn owner_frame_id(&self) -> u64 {
-        match &self.storage {
+        match &*self.storage {
             MemoStorage::Fixed { owner_frame_id, .. } => *owner_frame_id,
             MemoStorage::Active(lock) => lock.lock().unwrap_or_else(|e| e.into_inner()).frame_id,
         }
@@ -619,7 +630,7 @@ impl ThunkMemo {
     /// [`Self::matches_frame`] first.
     #[inline]
     pub fn get(&self, keep_lazy: bool) -> Option<&crate::error::EResult<Value>> {
-        match &self.storage {
+        match &*self.storage {
             MemoStorage::Fixed { cells, .. } => read_slot([cells[0].get(), cells[1].get()], keep_lazy),
             MemoStorage::Active(_) => None,
         }
@@ -630,7 +641,7 @@ impl ThunkMemo {
     /// [`Self::matches_frame`] first.
     #[inline]
     pub fn get_or_init(&self, keep_lazy: bool, f: impl FnOnce() -> crate::error::EResult<Value>) -> &crate::error::EResult<Value> {
-        match &self.storage {
+        match &*self.storage {
             MemoStorage::Fixed { cells, .. } => cells[keep_lazy as usize].get_or_init(f),
             MemoStorage::Active(_) => unreachable!("get_or_init called on active-frame ThunkMemo"),
         }
@@ -640,7 +651,7 @@ impl ThunkMemo {
     /// active-frame memo. Returns `None` on frame mismatch or cache miss.
     #[inline]
     pub(crate) fn get_active(&self, frame_id: u64, keep_lazy: bool) -> Option<crate::error::EResult<Value>> {
-        let MemoStorage::Active(lock) = &self.storage else { return None };
+        let MemoStorage::Active(lock) = &*self.storage else { return None };
         let slot = lock.lock().unwrap_or_else(|e| e.into_inner());
         if slot.frame_id != frame_id {
             return None;
@@ -653,7 +664,7 @@ impl ThunkMemo {
     /// branches stay isolated while reads in the same active frame share.
     #[inline]
     pub(crate) fn store_active(&self, frame_id: u64, keep_lazy: bool, res: crate::error::EResult<Value>) -> crate::error::EResult<Value> {
-        let MemoStorage::Active(lock) = &self.storage else {
+        let MemoStorage::Active(lock) = &*self.storage else {
             unreachable!("store_active called on fixed-frame ThunkMemo");
         };
         let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -668,7 +679,7 @@ impl ThunkMemo {
     /// `pred`.
     #[inline]
     pub(crate) fn any_ok(&self, pred: impl Fn(&Value) -> bool) -> bool {
-        match &self.storage {
+        match &*self.storage {
             MemoStorage::Fixed { cells, .. } => cells.iter().any(|c| c.get().is_some_and(|r| r.as_ref().is_ok_and(&pred))),
             MemoStorage::Active(lock) => {
                 let slot = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -682,7 +693,7 @@ impl ThunkMemo {
     /// has not yet resolved to `Ok(_)`.
     #[inline]
     pub fn poisoned_mask(&self) -> u8 {
-        let MemoStorage::Fixed { cells, .. } = &self.storage else {
+        let MemoStorage::Fixed { cells, .. } = &*self.storage else {
             return 0;
         };
         let concrete_lazy_ok = matches!(cells[1].get(), Some(Ok(v)) if !v.has_lazy_callable());
@@ -752,28 +763,6 @@ impl ThunkMemo {
     #[inline]
     pub(crate) fn thunk_flags(&self) -> u8 {
         self.poisoned_mask() | if self.is_proven_effect_free() { PROVEN_EFFECT_FREE_BIT } else { 0 }
-    }
-
-    fn map_values(&self, f: &impl Fn(&Value) -> Value) -> Self {
-        let map_res = |r: &crate::error::EResult<Value>| match r {
-            Ok(v) => Ok(f(v)),
-            Err(e) => Err(e.clone()),
-        };
-        let storage = match &self.storage {
-            MemoStorage::Fixed { cells, owner_frame_id } => {
-                let mapped: [std::sync::OnceLock<crate::error::EResult<Value>>; 2] = std::array::from_fn(|i| match cells[i].get() {
-                    Some(r) => std::sync::OnceLock::from(map_res(r)),
-                    None => std::sync::OnceLock::new(),
-                });
-                MemoStorage::Fixed { cells: mapped, owner_frame_id: *owner_frame_id }
-            }
-            MemoStorage::Active(lock) => {
-                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                let cells = std::array::from_fn(|i| guard.cells[i].as_ref().map(map_res));
-                MemoStorage::Active(std::sync::Mutex::new(ActiveFrameSlot { frame_id: guard.frame_id, cells }))
-            }
-        };
-        Self { storage, flags: self.flags }
     }
 }
 
@@ -1150,11 +1139,17 @@ impl Env {
             let entries = fr.slots.iter().map(|s| {
                 let b = match &s.binding {
                     Binding::Val(v) => Binding::Val(f(v)),
-                    Binding::Thunk(t) => Binding::Thunk(Arc::new(Thunk {
-                        expr: t.expr.clone(),
-                        env: resolve(&t.env, &memo),
-                        memo: t.memo.as_ref().map(|m| m.map_values(f)),
-                    })),
+                    Binding::Thunk(t) => {
+                        let new_env = resolve(&t.env, &memo);
+                        if new_env.ptr_id() == t.env.ptr_id() {
+                            Binding::Thunk(Arc::clone(t))
+                        } else {
+                            // `ThunkMemo` stores detached (`Weak<Interp>`) lazy
+                            // callables and is shared via `Arc`, so detaching
+                            // or reattaching `t.env` preserves memo identity.
+                            Binding::Thunk(Arc::new(Thunk { expr: t.expr.clone(), env: new_env, memo: t.memo.clone() }))
+                        }
+                    }
                     Binding::Name(expr_id, e) => Binding::Name(*expr_id, resolve(e, &memo)),
                     Binding::Op(OpVal::Lambda(lam)) => Binding::Op(OpVal::Lambda(Arc::new(Lambda {
                         params: lam.params.clone(),

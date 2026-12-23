@@ -276,7 +276,7 @@ impl Interp {
     /// Returns `None` in O(1) via a single bitmask check when `env` holds no
     /// proven-effect-free thunks.
     #[inline]
-    pub(crate) fn forward_effect_free_thunk(&self, a: &Expr, env: &Env, cx: &Ctx) -> Option<Binding> {
+    pub(crate) fn forward_effect_free_thunk(self: &Arc<Self>, a: &Expr, env: &Env, cx: &Ctx) -> Option<Binding> {
         if !env.has_effect_free_thunk() {
             return None;
         }
@@ -287,7 +287,8 @@ impl Interp {
             return None;
         }
         if let Some(Ok(v)) = memo.get(cx.keep_lazy()) {
-            return Some(Binding::Val(v.clone()));
+            let v = if v.has_lazy_callable() { self.lazy_handles.reattach_value(self, v.clone()) } else { v.clone() };
+            return Some(Binding::Val(v));
         }
         Some(b.clone())
     }
@@ -326,14 +327,94 @@ impl Interp {
         None
     }
 
+    /// Whether `a` is an atomic constant literal (`i32`-range `Num`, `Bool`,
+    /// `Str`), a concrete `ConstVal::Value` constant, a defined state variable
+    /// outside `Init`, or a `Local` already resolved to `Binding::Val` in
+    /// `env`, whose value is mode-invariant across `keep_lazy` and strict
+    /// evaluation.
+    #[inline]
+    pub(crate) fn is_keep_lazy_invariant_arg(&self, a: &Expr, env: &Env, cx: &Ctx) -> bool {
+        match &*a.kind {
+            ExprKind::Num(n) => i32::try_from(*n).is_ok(),
+            ExprKind::Bool(_) | ExprKind::Str(_) => true,
+            ExprKind::Const(c) => matches!(&self.consts[c.idx()], Some(ConstVal::Value(_))),
+            ExprKind::Var(v) => !cx.is_init() && cx.var_value(*v).is_some(),
+            ExprKind::Local(l) => matches!(env.lookup(*l), Some(Binding::Val(_))),
+            _ => false,
+        }
+    }
+
+    /// Bind an argument of a non-strict operator call (`defer_errors`) under
+    /// `cx.keep_lazy() == true` without eagerly evaluating non-trivial
+    /// expressions in lazy mode (matching TLC's `Spec.getOpContext` `LazyValue`
+    /// binding).
+    ///
+    /// Atomic literals, concrete config constants, defined non-`Init` state
+    /// variables, and already-resolved `Binding::Val` locals bind directly to
+    /// `Binding::Val`; locals already bound to a frame-compatible or
+    /// active-frame `Binding::Thunk` forward that shared thunk (preserving
+    /// single-`LazyValue` cross-mode sharing across helper wrappers); poisoned
+    /// arguments pre-defer in O(1); all other pure expressions get an unforced
+    /// frame-stamped `ThunkMemo::effect_free`, and effectful/unmemoizable
+    /// expressions fall back to `bind_by_name`.
+    #[inline]
+    fn bind_keep_lazy_arg(&self, a: &Expr, env: &Env, cx: &Ctx) -> Binding {
+        match &*a.kind {
+            ExprKind::Num(n) => {
+                if let Ok(v) = i32::try_from(*n) {
+                    return Binding::Val(Value::Int(i64::from(v)));
+                }
+            }
+            ExprKind::Bool(b) => return Binding::Val(Value::Bool(*b)),
+            ExprKind::Str(s) => return Binding::Val(Value::Str(self.syms.get(s))),
+            ExprKind::Const(c) => {
+                if let Some(ConstVal::Value(v)) = &self.consts[c.idx()] {
+                    return Binding::Val(v.clone());
+                }
+            }
+            ExprKind::Var(v) if !cx.is_init() => {
+                if let Some(val) = cx.var_value(*v) {
+                    return Binding::Val(val.clone());
+                }
+            }
+            ExprKind::Local(l) => match env.lookup(*l) {
+                Some(Binding::Val(v)) => return Binding::Val(v.clone()),
+                Some(b @ Binding::Thunk(t))
+                    if t.memo.as_ref().is_some_and(|m| m.is_active_frame() || m.matches_frame(cx.state_frame_id())) =>
+                {
+                    return b.clone();
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        if let Some(b) = self.pre_defer_poisoned_arg(a, env, cx) {
+            return b;
+        }
+        if let Some((owner_frame_id, purity)) = self.thunk_memo_owner(a, env, cx) {
+            return Binding::Thunk(Arc::new(Thunk {
+                expr: a.clone(),
+                env: env.clone(),
+                memo: Some(ThunkMemo::effect_free(owner_frame_id, purity)),
+            }));
+        }
+        self.bind_by_name(a, env)
+    }
+
     /// Shared eager-argument binding helper for `bind_params` (`eval.rs`) and
     /// `exec_call` (`code.rs`).
     ///
-    /// With `defer_errors`, pre-defers arguments referencing a poisoned local,
-    /// forwards unforced proven-effect-free call-by-need thunks without
-    /// forcing, binds pure operator-parameter applications call-by-need when
-    /// `ho_recursive` is set, and defers non-depth evaluation failures via
-    /// [`Self::bind_deferred_err`].
+    /// With `defer_errors`:
+    /// - Under `cx.keep_lazy() == true`, binds non-trivial arguments lazily via
+    ///   [`Self::bind_keep_lazy_arg`] so values unused while `keep_lazy` is
+    ///   active (e.g. a `LambdaFcn` body value `v` in `[t \in {i} |-> v]`) are
+    ///   forced under the eventual caller's strictness rather than pre-baked in
+    ///   lazy mode.
+    /// - Under `!cx.keep_lazy()`, pre-defers arguments referencing a poisoned
+    ///   local, forwards unforced proven-effect-free call-by-need thunks
+    ///   without forcing, binds pure operator-parameter applications
+    ///   call-by-need when `ho_recursive` is set, and defers non-depth
+    ///   evaluation failures via [`Self::bind_deferred_err`].
     #[inline]
     pub(crate) fn bind_eager_arg(
         self: &Arc<Self>,
@@ -345,6 +426,9 @@ impl Interp {
         eval: impl FnOnce() -> EResult<Value>,
     ) -> EResult<Binding> {
         if defer_errors {
+            if cx.keep_lazy() {
+                return Ok(self.bind_keep_lazy_arg(a, env, cx));
+            }
             if let Some(b) = self.pre_defer_poisoned_arg(a, env, cx) {
                 return Ok(b);
             }

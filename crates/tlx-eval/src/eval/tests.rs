@@ -106,16 +106,23 @@ fn deferred_argument_errors_are_owned_and_mode_isolated() {
     assert!(!strict_bound.has_poisoned_thunk_in(true), "frame must not set mode 1 poison bit");
     assert!(strict_thunk.memo.as_ref().unwrap().get(true).is_none());
 
-    // KeepLazy deferred error populates mode 1 without poisoning or populating
-    // mode 0 (strict).
+    // KeepLazy binds non-trivial arguments lazily as an unforced call-by-need
+    // thunk: both slots start empty, reading under `keep_lazy = true` populates
+    // mode 1 without poisoning or populating mode 0 (strict), and reading under
+    // strict mode populates mode 0 independently.
     let lazy_bound = ip.bind_params(&[param], &args, &Env::default(), &Ctx::NONE.lazy(true), Env::default(), false, true, false).unwrap();
     let Some(Binding::Thunk(lazy_thunk)) = lazy_bound.lookup(param) else { panic!("owned thunk") };
-    assert!(lazy_thunk.is_poisoned_in(true), "keep_lazy deferred error must poison mode 1");
-    assert!(lazy_thunk.has_err_in(true), "keep_lazy deferred error must populate mode 1");
-    assert!(lazy_bound.has_poisoned_thunk_in(true), "frame must set mode 1 poison bit");
-    assert!(!lazy_thunk.is_poisoned_in(false), "keep_lazy deferred error must not poison strict mode");
-    assert!(!lazy_thunk.has_err_in(false), "keep_lazy deferred error must not leak into strict mode");
-    assert!(!lazy_bound.has_poisoned_thunk_in(false), "frame must not set mode 0 poison bit");
+    assert!(!lazy_thunk.is_poisoned_in(true), "unforced keep_lazy thunk must not poison mode 1 before read");
+    assert!(!lazy_thunk.has_err_in(true), "unforced keep_lazy thunk must leave mode 1 empty before read");
+    assert!(!lazy_bound.has_poisoned_thunk_in(true), "unforced keep_lazy frame must not set mode 1 poison bit");
+    assert!(lazy_thunk.memo.as_ref().unwrap().get(true).is_none());
+    assert!(lazy_thunk.memo.as_ref().unwrap().get(false).is_none());
+    let local = Expr::new(ExprKind::Local(param), Span::default());
+    assert!(ip.eval(&local, &lazy_bound, &Ctx::NONE.lazy(true)).is_err());
+    assert!(lazy_thunk.is_poisoned_in(true), "keep_lazy read error must poison mode 1");
+    assert!(lazy_thunk.has_err_in(true), "keep_lazy read error must populate mode 1");
+    assert!(!lazy_thunk.is_poisoned_in(false), "keep_lazy read error must not poison strict mode");
+    assert!(!lazy_thunk.has_err_in(false), "keep_lazy read error must not leak into strict mode");
     assert!(lazy_thunk.memo.as_ref().unwrap().get(false).is_none());
 
     // Primed and shifted contexts attach a frame-stamped memo cell isolated to
@@ -949,4 +956,105 @@ fn partial_state_diagnostics_do_not_depend_on_the_context_shape() {
     assert_eq!(traced(&Ctx::init(&x_assigned)), missing("y"));
     assert_eq!(traced(&Ctx::init(&y_assigned)), missing("x"));
     assert_eq!(traced(&shifted), missing("y"));
+}
+
+#[test]
+fn keep_lazy_operator_args_defer_forcing_and_share_forwarded_thunks() {
+    let dir = tlx_testkit::TempDir::new("keep_lazy_op_args");
+    let path = dir.write(
+        "KeepLazyOpArgs.tla",
+        "---- MODULE KeepLazyOpArgs ----\n\
+         EXTENDS Integers, Sequences\n\
+         Variant(tag, val) == [k \\in {tag} |-> val]\n\
+         VariantGetUnsafe(tag, v) == v[tag]\n\
+         VariantGetOrElse(tag, v, default) == IF tag \\in DOMAIN v THEN v[tag] ELSE default\n\
+         V == VariantGetOrElse(\"A\", Variant(\"B\", CASE FALSE -> <<1>>), <<1, 2, 3>>)\n\
+         Mk(i, v) == [t \\in {i} |-> v]\n\
+         Id(z) == z\n\
+         MkShared(s) == [t \\in {Id(s)} |-> Len(s)]\n\
+         MkUnused(a, s) == [t \\in {a} |-> Len(s)]\n\
+         OuterShared(s) == MkShared(s)[<<1, 2, 3>>]\n\
+         ApplyHO(Op(_, _), i, v) == Op(i, v)\n\
+         Row7 == VariantGetUnsafe(\"A\", Variant(\"A\", V))\n\
+         Row8 == Mk(1, V)[1]\n\
+         Row8Lam == ApplyHO(LAMBDA i, v : [t \\in {i} |-> v], 1, V)[1]\n\
+         Shared == MkShared(V)[<<1, 2, 3>>]\n\
+         OuterSharedCall == OuterShared(V)\n\
+         Unused == MkUnused(1, V)[1]\n\
+         MemoCheckNonTrivial == Mk(1, V)\n\
+         MemoCheckAtomic == Mk(1, 2)\n\
+         PartialF == [k \\in {1, 2} |-> CASE k = 1 -> 10]\n\
+         UsePartial(f) == << f[1], Mk(1, f)[1] >>\n\
+         PartialLeakCheck == UsePartial(PartialF)\n\
+         Get(g) == [u \\in {g[1]} |-> 0]\n\
+         Outer(s, f) == << f[1], Get([t \\in {1} |-> s])[<<1, 2, 3>>], Len(s) >>\n\
+         DetachSharedProbe == Outer(V, PartialF)\n\
+         DetachSharedControl == Outer(V, <<10>>)\n\
+         OuterNested(f) ==\n\
+             LET Inner(s) == << f[1], Get([t \\in {1} |-> s])[<<1, 2, 3>>], Len(s) >>\n\
+             IN Inner(IF f[1] = 6 THEN V ELSE <<>>)\n\
+         DetachNestedProbe == OuterNested([k \\in Int |-> k + 5])\n\
+         DetachNestedControl == OuterNested([k \\in {1} |-> 6])\n\
+         ====\n",
+    );
+    for paranoid in [false, true] {
+        let mut prog = tlx_sema::Program::load(&path, &[]).unwrap();
+        let lookup = |prog: &mut tlx_sema::Program, name: &str| -> (DefId, Expr) {
+            let Some(RootSymbol::Def(d)) = prog.lookup_root(name) else { panic!("missing {name}") };
+            let DefKind::Op(body) = &prog.defs[d.idx()].kind else { panic!("expected Op {name}") };
+            (d, body.clone())
+        };
+        let (mk_d, _) = lookup(&mut prog, "Mk");
+        let (_, row7) = lookup(&mut prog, "Row7");
+        let (_, row8) = lookup(&mut prog, "Row8");
+        let (_, row8_lam) = lookup(&mut prog, "Row8Lam");
+        let (_, shared) = lookup(&mut prog, "Shared");
+        let (_, outer_shared) = lookup(&mut prog, "OuterSharedCall");
+        let (_, unused) = lookup(&mut prog, "Unused");
+        let (_, memo_nontrivial) = lookup(&mut prog, "MemoCheckNonTrivial");
+        let (_, memo_atomic) = lookup(&mut prog, "MemoCheckAtomic");
+        let (_, partial_leak) = lookup(&mut prog, "PartialLeakCheck");
+        let (_, detach_probe) = lookup(&mut prog, "DetachSharedProbe");
+        let (_, detach_control) = lookup(&mut prog, "DetachSharedControl");
+        let (_, nested_probe) = lookup(&mut prog, "DetachNestedProbe");
+        let (_, nested_control) = lookup(&mut prog, "DetachNestedControl");
+
+        let mut ip = Interp::new(prog, Default::default()).unwrap();
+        Arc::get_mut(&mut ip).expect("unique Interp").paranoid = paranoid;
+        let weak_ip = Arc::downgrade(&ip);
+        let env = Env::default();
+
+        // Operator memo gate under KeepLazy = true rejects non-trivial arguments
+        // (`V`) while still permitting atomic/resolved arguments (`1, 2`).
+        let ExprKind::Apply { args: nt_args, .. } = &*memo_nontrivial.kind else { panic!("apply") };
+        let ExprKind::Apply { args: at_args, .. } = &*memo_atomic.kind else { panic!("apply") };
+        assert!(!ip.memo_args_safe(mk_d, nt_args, &env, &Ctx::NONE.lazy(true)));
+        assert!(ip.memo_args_safe(mk_d, at_args, &env, &Ctx::NONE.lazy(true)));
+
+        // Rows 7, 8, LAMBDA wrapper, unused-in-domain, and forwarded partial
+        // LazyFcn must all fail strictly on evaluation.
+        assert!(ip.eval(&row7, &env, &Ctx::NONE).is_err(), "paranoid={paranoid}: Row7 must fail");
+        assert!(ip.eval(&row8, &env, &Ctx::NONE).is_err(), "paranoid={paranoid}: Row8 must fail");
+        assert!(ip.eval(&row8_lam, &env, &Ctx::NONE).is_err(), "paranoid={paranoid}: Row8Lam must fail");
+        assert!(ip.eval(&unused, &env, &Ctx::NONE).is_err(), "paranoid={paranoid}: Unused must fail");
+        assert!(ip.eval(&partial_leak, &env, &Ctx::NONE).is_err(), "paranoid={paranoid}: PartialLeakCheck must fail");
+
+        // Shared domain-and-body parameter forwarding reuses concrete slot 1 -> 0.
+        assert_eq!(ip.eval(&shared, &env, &Ctx::NONE).unwrap(), Value::Int(3), "paranoid={paranoid}: Shared");
+        assert_eq!(ip.eval(&outer_shared, &env, &Ctx::NONE).unwrap(), Value::Int(3), "paranoid={paranoid}: OuterShared");
+
+        // Detaching/reattaching an enclosing lazy argument must preserve shared
+        // ThunkMemo identity for both sibling thunks (`DetachSharedProbe`) and
+        // thunks whose own captured env holds a lazy callable (`DetachNestedProbe`),
+        // without retaining `Arc<Interp>` on teardown.
+        let expected_detach = Value::tuple(vec![Value::Int(10), Value::Int(0), Value::Int(3)]);
+        assert_eq!(ip.eval(&detach_control, &env, &Ctx::NONE).unwrap(), expected_detach, "paranoid={paranoid}: DetachSharedControl");
+        assert_eq!(ip.eval(&detach_probe, &env, &Ctx::NONE).unwrap(), expected_detach, "paranoid={paranoid}: DetachSharedProbe");
+        let expected_nested = Value::tuple(vec![Value::Int(6), Value::Int(0), Value::Int(3)]);
+        assert_eq!(ip.eval(&nested_control, &env, &Ctx::NONE).unwrap(), expected_nested, "paranoid={paranoid}: DetachNestedControl");
+        assert_eq!(ip.eval(&nested_probe, &env, &Ctx::NONE).unwrap(), expected_nested, "paranoid={paranoid}: DetachNestedProbe");
+
+        drop(ip);
+        assert_eq!(weak_ip.strong_count(), 0, "paranoid={paranoid}: shared ThunkMemo must not retain Arc<Interp>");
+    }
 }
