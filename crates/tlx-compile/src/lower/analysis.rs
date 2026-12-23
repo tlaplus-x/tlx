@@ -893,7 +893,7 @@ impl Lowerer<'_> {
             }
             // Arguments evaluated eagerly: no component may be
             // selected without evaluating the others.
-            if !self.defers_arg_errors(def, &body) {
+            if !self.defers_arg_errors(def) {
                 return None;
             }
             let mut env2 = base;

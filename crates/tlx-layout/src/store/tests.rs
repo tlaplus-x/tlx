@@ -1420,3 +1420,30 @@ fn set_elems_bounds_large_intervals_and_accounts_bytes_across_gc() {
     assert_eq!(tight.stats().node_bytes, tight_before);
     assert!(!tight.is_full());
 }
+
+#[test]
+fn with_full_hit_isolates_stale_nests_and_restores_on_unwind() {
+    let full = Store::new(1);
+    let tuple = Value::tuple(vec![Value::Int(1)]);
+    // (a) Does not inherit a stale STORE_FULL_HIT bit; (b) nested scopes start clean and preserve outer's full_hit.
+    let (_, outer_hit) = Store::with_full_hit(|| {
+        assert_eq!(full.freeze(&tuple), Err(StoreError::Full));
+        assert!(peek_full_hit());
+        assert_eq!(Store::with_full_hit(peek_full_hit), (false, false));
+        assert!(peek_full_hit());
+        assert!(std::panic::catch_unwind(|| Store::with_full_hit(|| panic!("inner"))).is_err());
+        assert!(peek_full_hit());
+    });
+    assert!(outer_hit && !peek_full_hit());
+    let (inner_hit, outer_hit) = Store::with_full_hit(|| Store::with_full_hit(|| assert_eq!(full.freeze(&tuple), Err(StoreError::Full))).1);
+    assert!(inner_hit && !outer_hit && !peek_full_hit());
+    // (c) Cleans up STORE_FULL_HIT on top-level catch_unwind.
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        Store::with_full_hit(|| {
+            assert_eq!(full.freeze(&tuple), Err(StoreError::Full));
+            assert!(peek_full_hit());
+            panic!("outer");
+        })
+    }));
+    assert!(res.is_err() && !peek_full_hit());
+}

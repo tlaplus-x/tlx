@@ -1068,7 +1068,7 @@ Next == UNCHANGED r
     //    plus one extra tuple node, then choose a tight budget that fits the
     //    encoded state with `< 1` node of headroom (below the 75% soft-GC
     //    watermark on entry when `base_bytes` is small, so the first call hits
-    //    `StoreError::Full` mid-orbit and triggers `take_full_hit()`, and the
+    //    `StoreError::Full` mid-orbit and triggers `Store::with_full_hit`, and the
     //    second call enters `store_pressure() == true` directly!).
     let probe_store = StoreRef::new(usize::MAX);
     let probe_layout = Arc::new(Layout::new(vec![make_record_shape(probe_store.clone())]));

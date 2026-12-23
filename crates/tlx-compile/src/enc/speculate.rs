@@ -87,14 +87,14 @@ pub fn prerun_shapes(
     // The pre-run is not the search: Print/PrintT must not print (the
     // search prints those lines, as TLC does), files it writes (CSVWrite)
     // are restored.
-    let printing = base.ip.print_suppressed();
-    base.ip.set_suppress_print(true);
-    base.ip.effects_active(true);
-    let r = prerun_shapes_inner(base, budget, hints, defs, layout, search);
-    // (Undone as a run started over; the results of the programs it ran
-    // are kept for the search.)
-    let restored = base.ip.effects_finish_prerun();
-    base.ip.set_suppress_print(printing);
+    let (r, restored) = base.ip.with_suppressed_print(|| {
+        base.ip.effects_active(true);
+        let r = prerun_shapes_inner(base, budget, hints, defs, layout, search);
+        // (Undone as a run started over; the results of the programs it ran
+        // are kept for the search.)
+        let restored = base.ip.effects_finish_prerun();
+        (r, restored)
+    });
     restored?;
     Ok(r)
 }

@@ -81,20 +81,17 @@ impl Model for EncModel {
     }
 
     fn init_states(&self, out: &mut dyn FnMut(EState)) -> Result<(), ModelError> {
-        let has_store = self.value_store().is_some();
         // (Random choices restart for each evaluation, as in the interpreter.)
         tlx_eval::Interp::begin_random_scope();
         if self.base.coverage {
             return self.interpreted_init(out);
         }
         let mut buf = BatchLease::acquire(self.layout.words);
-        if has_store {
-            tlx_layout::store::clear_full_hit();
-        }
         // (With -coverage, the interpreter counts what Init rejects.)
-        if !self.compiled_init(&mut buf) {
+        let (ok, full_hit) = self.with_store_full_hit(|| self.compiled_init(&mut buf));
+        if !ok {
             drop(buf);
-            if has_store && tlx_layout::store::take_full_hit() {
+            if full_hit {
                 return Err(self.store_full_error());
             }
             return self.interpreted_init(out);
@@ -113,7 +110,6 @@ impl Model for EncModel {
     }
 
     fn init_states_gc(&self, sink: &mut dyn FnMut(GcEvent<EState>) -> bool) -> Result<(), ModelError> {
-        let has_store = self.value_store().is_some();
         tlx_eval::Interp::begin_random_scope();
         if self.base.coverage {
             return self.interpreted_init_gc(sink);
@@ -122,13 +118,11 @@ impl Model for EncModel {
         let mut tries = 0usize;
         let ok = loop {
             buf.clear();
-            if has_store {
-                tlx_layout::store::clear_full_hit();
-            }
-            if self.compiled_init(&mut buf) {
+            let (ok, full_hit) = self.with_store_full_hit(|| self.compiled_init(&mut buf));
+            if ok {
                 break true;
             }
-            if has_store && tlx_layout::store::take_full_hit() {
+            if full_hit {
                 if let Some(stage) = StoreGcRetry::COMPILED_STAGES.get(tries) {
                     tries += 1;
                     if !sink(GcEvent::Collect { force_drop_archive: stage.force_drop_archive }) {

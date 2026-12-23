@@ -241,7 +241,12 @@ impl EncModel {
                     }
                 };
                 let dst = &mut out[off..off + w];
-                match permute_var(var, node, src, dst)? {
+                let (post, full_hit) = if node.has_ref() {
+                    tlx_layout::store::Store::with_full_hit(|| permute_var(var, node, src, dst))
+                } else {
+                    (permute_var(var, node, src, dst), false)
+                };
+                match post? {
                     PermVarPost::Done => {}
                     PermVarPost::Identity => {
                         dst.copy_from_slice(src);
@@ -251,10 +256,10 @@ impl EncModel {
                         }
                     }
                     PermVarPost::Applied => {
+                        if full_hit {
+                            return Ok(None);
+                        }
                         if node.has_ref() {
-                            if tlx_layout::store::take_full_hit() {
-                                return Ok(None);
-                            }
                             self.digest_var_refs(var, dst);
                         }
                         if node.has_dynamic_witness() {
@@ -335,20 +340,11 @@ impl EncModel {
 
     /// Shared store-pressure and paranoid-generator preamble for `sym_view_fp_*`.
     /// Returns `true` when the caller should delegate directly to `sym_view_fp_values`.
-    fn sym_view_needs_value_fallback(&self, has_store: bool, paranoid_check: impl FnOnce()) -> bool {
-        if has_store && self.store_pressure() {
+    fn sym_view_needs_value_fallback(&self, paranoid_check: impl FnOnce()) -> bool {
+        if self.value_store().is_some() && self.store_pressure() {
             return true;
         }
-        if has_store {
-            tlx_layout::store::clear_full_hit();
-        }
-        if self.paranoid {
-            paranoid_check();
-            if has_store && tlx_layout::store::take_full_hit() {
-                return true;
-            }
-        }
-        false
+        self.paranoid && self.with_store_full_hit(paranoid_check).1
     }
 
     fn sym_view_fp_factorized(
@@ -359,8 +355,7 @@ impl EncModel {
         words: &[u64],
         level: u32,
     ) -> Result<u64, ModelError> {
-        let has_store = self.value_store().is_some();
-        if self.sym_view_needs_value_fallback(has_store, || self.check_factor_generators(fsym, words, None)) {
+        if self.sym_view_needs_value_fallback(|| self.check_factor_generators(fsym, words, None)) {
             return self.sym_view_fp_values(v, words, level);
         }
         let mut store_full = false;
@@ -384,8 +379,7 @@ impl EncModel {
                         };
                     }
                 }
-                apply_factor_img(fsym, &self.layout, img_buf, words, best_buf);
-                if has_store && tlx_layout::store::take_full_hit() {
+                if self.with_store_full_hit(|| apply_factor_img(fsym, &self.layout, img_buf, words, best_buf)).1 {
                     store_full = true;
                     return None;
                 }
@@ -434,8 +428,7 @@ impl EncModel {
         }
         PERM_BUF.with(|b| {
             b.borrow_mut().with_mut(|(buf, _, _)| {
-                apply_factor_img(fsym, &self.layout, &img, words, buf);
-                if has_store && tlx_layout::store::take_full_hit() {
+                if self.with_store_full_hit(|| apply_factor_img(fsym, &self.layout, &img, words, buf)).1 {
                     return self.sym_view_fp_values(v, words, level);
                 }
                 self.view_fp(v, buf, level)
@@ -451,8 +444,7 @@ impl EncModel {
         words: &[u64],
         level: u32,
     ) -> Result<u64, ModelError> {
-        let has_store = self.value_store().is_some();
-        if self.sym_view_needs_value_fallback(has_store, || self.check_semi_factor_generators(semi, words, None)) {
+        if self.sym_view_needs_value_fallback(|| self.check_semi_factor_generators(semi, words, None)) {
             return self.sym_view_fp_values(v, words, level);
         }
         let word_res = PERM_BUF.with(|b| {
@@ -479,24 +471,27 @@ impl EncModel {
         };
         PERM_BUF.with(|b| {
             b.borrow_mut().with_mut(|(buf, tmp, _)| {
-                let after_h: &[u64] = match coset_opt {
-                    Some(ci) => {
-                        tmp.resize(words.len(), 0);
-                        apply_coset_words(&self.layout, &semi.cosets[ci], false, words, tmp);
-                        tmp.as_slice()
-                    }
-                    None => words,
-                };
-                let winning: &[u64] = match f_img_opt.as_deref() {
-                    Some(img) => {
+                let ((), full_hit) = self.with_store_full_hit(|| {
+                    let after_h: &[u64] = match coset_opt {
+                        Some(ci) => {
+                            tmp.resize(words.len(), 0);
+                            apply_coset_words(&self.layout, &semi.cosets[ci], false, words, tmp);
+                            tmp.as_slice()
+                        }
+                        None => words,
+                    };
+                    if let Some(img) = f_img_opt.as_deref() {
                         apply_factor_img(&semi.factor, &self.layout, img, after_h, buf);
-                        buf.as_slice()
                     }
-                    None => after_h,
-                };
-                if has_store && tlx_layout::store::take_full_hit() {
+                });
+                if full_hit {
                     return self.sym_view_fp_values(v, words, level);
                 }
+                let winning: &[u64] = match (f_img_opt.is_some(), coset_opt.is_some()) {
+                    (true, _) => buf,
+                    (false, true) => tmp,
+                    _ => words,
+                };
                 self.view_fp(v, winning, level)
             })
         })
@@ -504,15 +499,16 @@ impl EncModel {
 
     fn sym_view_fp_explicit(&self, plans: &SymmetryPlans, order: &[usize], v: &View, words: &[u64], level: u32) -> Result<u64, ModelError> {
         let group = &plans.group;
-        let has_store = self.value_store().is_some();
-        if self.sym_view_needs_value_fallback(has_store, || self.check_permutations(group, words, None)) {
+        if self.sym_view_needs_value_fallback(|| self.check_permutations(group, words, None)) {
             return self.sym_view_fp_values(v, words, level);
         }
         let direct_projected = !self.paranoid && matches!(v, View::Projected(_));
         let mut store_full = false;
         let word_res = PERM_BUF.with(|b| {
             b.borrow_mut().with_mut(|(best_buf, cand_buf, _)| {
-                let least = self.least_perm_words(plans, order, words, !direct_projected, best_buf, cand_buf)?;
+                let (least, full_hit) =
+                    self.with_store_full_hit(|| self.least_perm_words(plans, order, words, !direct_projected, best_buf, cand_buf));
+                let least = least?;
                 if direct_projected {
                     return match least {
                         None => Some(self.view_fp(v, words, level)),
@@ -533,7 +529,7 @@ impl EncModel {
                 // variables, which may intern value-store images. A full store
                 // keeps the old handle in the encoding, so retry after reclamation
                 // instead of fingerprinting a partially permuted state.
-                if has_store && tlx_layout::store::take_full_hit() {
+                if full_hit {
                     store_full = true;
                     return None;
                 }
@@ -587,12 +583,14 @@ impl EncModel {
         }
         PERM_BUF.with(|b| {
             b.borrow_mut().with_mut(|(buf, _, _)| {
-                buf.resize(words.len(), 0);
-                for (i, plan) in group[p].iter().enumerate() {
-                    // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
-                    unsafe { self.apply_var_perm(plan, i, words, buf) };
-                }
-                if has_store && tlx_layout::store::take_full_hit() {
+                let ((), full_hit) = self.with_store_full_hit(|| {
+                    buf.resize(words.len(), 0);
+                    for (i, plan) in group[p].iter().enumerate() {
+                        // SAFETY: valid words from the matching encoder/program, with published Dyn handles.
+                        unsafe { self.apply_var_perm(plan, i, words, buf) };
+                    }
+                });
+                if full_hit {
                     return self.sym_view_fp_values(v, words, level);
                 }
                 self.view_fp(v, buf, level)

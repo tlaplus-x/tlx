@@ -534,9 +534,6 @@ impl EncModel {
         if used_digest_fallback || (has_store && self.store_pressure()) {
             return Ok(());
         }
-        if has_store {
-            tlx_layout::store::clear_full_hit();
-        }
         let target = OrbitCheckTarget {
             layout: &orb.layout,
             sem: orb.sem.as_ref(),
@@ -548,21 +545,23 @@ impl EncModel {
                 SymmetryEngine::Explicit(_) => "projected orbit (explicit)",
             },
         };
-        match &orb.engine {
-            SymmetryEngine::Factorized(fsym) => {
-                self.check_factor_generators_in(&target, fsym, &vals, &proj, Some(expected_fp), |buf| {
-                    orbit_fp_factorized(fsym, target.layout, buf, target.sem)
-                });
+        tlx_layout::store::Store::with_full_hit(|| -> Result<(), ModelError> {
+            match &orb.engine {
+                SymmetryEngine::Factorized(fsym) => {
+                    self.check_factor_generators_in(&target, fsym, &vals, &proj, Some(expected_fp), |buf| {
+                        orbit_fp_factorized(fsym, target.layout, buf, target.sem)
+                    });
+                }
+                SymmetryEngine::SemiFactorized(semi) => {
+                    self.check_semi_factor_generators_in(&target, semi, &vals, &proj, Some(expected_fp))
+                }
+                SymmetryEngine::Explicit(plans) => {
+                    self.check_permutations_in(&target, &plans.group, &vals, &proj, Some((plans, &orb.order, expected_fp)))?;
+                }
             }
-            SymmetryEngine::SemiFactorized(semi) => self.check_semi_factor_generators_in(&target, semi, &vals, &proj, Some(expected_fp)),
-            SymmetryEngine::Explicit(plans) => {
-                self.check_permutations_in(&target, &plans.group, &vals, &proj, Some((plans, &orb.order, expected_fp)))?;
-            }
-        }
-        if has_store {
-            let _ = tlx_layout::store::take_full_hit();
-        }
-        Ok(())
+            Ok(())
+        })
+        .0
     }
 
     /// Paranoid: verify that a compiled `VIEW` encoding matches the

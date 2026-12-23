@@ -1350,8 +1350,7 @@ impl Interp {
             OpVal::Ref(r) => self.apply(*r, args, env, cx, span),
             OpVal::Lambda(lam) => {
                 let lazy = by_name(cx) && self.lambda_is_action(&lam.body);
-                let env2 =
-                    self.bind_params(&lam.params, args, env, cx, lam.env.clone(), lazy, self.lambda_lazy_args(lam.body.span.file), false)?;
+                let env2 = self.bind_params(&lam.params, args, env, cx, lam.env.clone(), lazy, true, false)?;
                 self.eval(&lam.body, &env2, cx)
             }
         }

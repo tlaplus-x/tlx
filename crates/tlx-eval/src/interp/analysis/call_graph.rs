@@ -172,7 +172,6 @@ impl Interp {
             .collect();
         self.def_by_name = act;
         self.def_defer_errors = (0..n).map(|i| !self.prog.is_strict_call_def(DefId(i as u32))).collect();
-        self.file_lazy_args = (0..self.prog.files.len()).map(|f| self.lazy_args_in(tlx_front::ast::FileId(f as u32), None)).collect();
         self.lambda_action = (0..self.prog.arena_len()).map(|_| AtomicU8::new(0)).collect();
         self.def_cheap_actual = self.compute_def_cheap_actual(&const_deps, &override_deps);
         self.def_ho_recursive = (0..n)

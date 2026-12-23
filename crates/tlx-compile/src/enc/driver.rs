@@ -157,7 +157,7 @@ fn run_check(
     let mut repeated = 0;
     let mut archive_lost = false;
     for attempt in first.. {
-        let mut m = spec.model(&base, settings, attempt);
+        let mut m = spec.model(&base, settings, attempt, opts.maxmem);
         m.restartable = !spec.fallback;
         if attempt > first {
             m.note_restart();
@@ -344,9 +344,21 @@ pub fn simulate<S>(
     depth: u32,
     seed: u64,
     max_restarts: usize,
+    maxmem: usize,
     run: &mut dyn FnMut(&EncModel) -> (Report<EState>, S),
 ) -> Result<(EncModel, Report<EState>, S), String> {
-    let settings = Settings::global();
+    simulate_with_settings(base, depth, seed, max_restarts, maxmem, Settings::global(), run)
+}
+
+fn simulate_with_settings<S>(
+    base: Arc<InterpModel>,
+    depth: u32,
+    seed: u64,
+    max_restarts: usize,
+    maxmem: usize,
+    settings: &Settings,
+    run: &mut dyn FnMut(&EncModel) -> (Report<EState>, S),
+) -> Result<(EncModel, Report<EState>, S), String> {
     let max_restarts = settings.max_restarts.unwrap_or(max_restarts);
     // (The pre-run's evaluations may set TLCGet registers.)
     let registers = base.ip.save_registers();
@@ -356,7 +368,7 @@ pub fn simulate<S>(
         Err(SpeculationError::Search(_)) => unreachable!("the pre-run is not the simulation"),
     };
     if settings.value_store && !settings.escape {
-        spec.store = Some(StoreRef::new(settings.value_store_bytes(usize::MAX)));
+        spec.store = Some(StoreRef::new(settings.value_store_bytes(maxmem)));
         spec.store_all = settings.value_store_all;
     }
     for attempt in 0.. {
@@ -369,7 +381,7 @@ pub fn simulate<S>(
         base.ip.effects_active(!spec.fallback);
         base.ip.restore_registers(&registers);
         base.ip.new_workers();
-        let mut m = spec.model(&base, settings, attempt);
+        let mut m = spec.model(&base, settings, attempt, maxmem);
         m.restartable = !spec.fallback;
         if attempt > 0 {
             m.note_restart();
@@ -573,11 +585,11 @@ impl Speculation {
     }
 
     /// The model of attempt `attempt` (in the current shapes).
-    fn model(&mut self, base: &Arc<InterpModel>, settings: &Settings, attempt: usize) -> EncModel {
+    fn model(&mut self, base: &Arc<InterpModel>, settings: &Settings, attempt: usize, maxmem: usize) -> EncModel {
         let (shapes, defs) = self.layout_shapes();
         let layout = Arc::new(Layout::new(shapes));
         let t0 = Instant::now();
-        let m = EncModel::new_with_cache(base.clone(), layout, defs, settings, Some(&mut self.cache));
+        let m = EncModel::new_with_cache(base.clone(), layout, defs, settings, Some(&mut self.cache), maxmem);
         log(format_args!("lowering and code generation: {:.2}s", t0.elapsed().as_secs_f64()));
         stats::set("state words", Metric::Count(m.layout.words as u64));
         stats::add_secs("model build (lowering, C generation)", t0.elapsed());
@@ -1168,7 +1180,7 @@ Next ==
             closed: None,
             closure_refuted: false,
         };
-        let m0 = spec.model(&base, &settings, 0);
+        let m0 = spec.model(&base, &settings, 0, usize::MAX);
         let r0 = tlx_runtime::explore(&m0, &opts);
         assert!(matches!(&r0.outcome, Outcome::Error(e) if e.is_layout_miss()), "{:?}", r0.outcome);
         assert!(spec.after_run(&m0, &r0, 0, 5), "expected restart after layout miss on held");
@@ -1180,7 +1192,7 @@ Next ==
         }
         assert!(spec.shapes[1].contains(&Value::str("none")));
 
-        let m1 = spec.model(&base, &settings, 1);
+        let m1 = spec.model(&base, &settings, 1, usize::MAX);
         assert!(m1.notes.iter().any(|n| n == "symmetry: permuting encodings"), "{:?}", m1.notes);
         let reference = tlx_runtime::explore(&*base, &opts);
         let compiled = tlx_runtime::explore(&m1, &opts);
@@ -1315,5 +1327,23 @@ Next ==
         old[0] = 1;
         let Err(e) = recover(&old, &bad, None, Some(StoreMode::Off), false) else { panic!("a checkpoint of version 1 was recovered") };
         assert_eq!(e, "the checkpoint's compiled-tier shapes are of version 1, this tlx reads version 4");
+    }
+
+    #[test]
+    fn simulate_escape_honors_maxmem_budget() {
+        use tlx_runtime::SimOptions;
+        let src = "---- MODULE SimEscapeMem ----\nVARIABLE x\nInit == x = 0\nNext == x' = <<1, 2>>\n====";
+        let base = Arc::new(tlx_testkit::spec::load(src, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n"));
+        let env = [("TLX_ESCAPE", "1"), ("TLX_NO_NATIVE", "1"), ("TLX_PRERUN", "1"), ("TLX_PRERUN_MS", "0")];
+        let settings = Settings::from_lookup(|k| env.iter().find(|(n, _)| *n == k).map(|(_, v)| (*v).into())).unwrap();
+        let sim =
+            SimOptions { workers: 1, check_deadlock: false, traces: 1, depth: 3, seed: 1, generate: false, continue_on_violation: false };
+        let mut run = |m: &EncModel| (tlx_runtime::simulate(m, &sim, &|_| {}, None), m.escape.as_ref().unwrap().codec.store_stats());
+        let (_, r_tight, st_tight) = simulate_with_settings(base.clone(), 3, 1, 0, 1, &settings, &mut run).unwrap();
+        assert_eq!(st_tight.expect("escape store initialized").budget, 1);
+        assert!(matches!(&r_tight.outcome, Outcome::Error(e) if e.message.contains("escape store: Full")), "{:?}", r_tight.outcome);
+        let (_, r_open, st_open) = simulate_with_settings(base, 3, 1, 0, usize::MAX, &settings, &mut run).unwrap();
+        assert_eq!(st_open.expect("escape store initialized").budget, tlx_layout::escape::EscapeLayout::DEFAULT_BUDGET as u64);
+        assert!(matches!(r_open.outcome, Outcome::Ok), "{:?}", r_open.outcome);
     }
 }

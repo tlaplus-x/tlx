@@ -46,42 +46,31 @@ pub(crate) fn run(a: &Args, model: InterpModel, traces: u64, seed: u64, check_de
         continue_on_violation: a.continue_on_violation,
     };
     let init_printed = AtomicBool::new(false);
-    if a.compile {
-        // A layout miss restarts the simulation (with the same seed).
-        let mut run = |m: &tlx_compile::enc::EncModel| run_simulation(a, m, &opts, &init_printed);
-        let (m, r, p) = match tlx_compile::enc::simulate(Arc::new(model), a.depth, seed, 16, &mut run) {
-            Ok(result) => result,
-            Err(e) => {
-                out::error(code::GENERAL, &e);
-                return ExitCode::from(EXIT_GENERAL_ERROR);
-            }
-        };
-        let run = Run {
-            workers: a.workers,
-            actions: m.base.action_names().to_vec(),
-            started,
-            sim: Some(Sim { seed, init_label: m.base.init_label(), progress: p }),
-            fp_mem: a.fp_mem(),
-            opts: None,
-            coverage: None,
-            checkpoint: None,
-            render: a.render_opts(),
-        };
-        return finish(&m, r, &run);
-    }
-    let (r, p) = run_simulation(a, &model, &opts, &init_printed);
-    let run = Run {
+    let make_run = |base: &InterpModel, progress| Run {
         workers: a.workers,
-        actions: model.action_names().to_vec(),
+        actions: base.action_names().to_vec(),
         started,
-        sim: Some(Sim { seed, init_label: model.init_label(), progress: p }),
+        sim: Some(Sim { seed, init_label: base.init_label(), progress }),
         fp_mem: a.fp_mem(),
         opts: None,
         coverage: None,
         checkpoint: None,
         render: a.render_opts(),
     };
-    finish(&model, r, &run)
+    if a.compile {
+        // A layout miss restarts the simulation (with the same seed).
+        let mut run = |m: &tlx_compile::enc::EncModel| run_simulation(a, m, &opts, &init_printed);
+        let (m, r, p) = match tlx_compile::enc::simulate(Arc::new(model), a.depth, seed, 16, a.maxmem(), &mut run) {
+            Ok(result) => result,
+            Err(e) => {
+                out::error(code::GENERAL, &e);
+                return ExitCode::from(EXIT_GENERAL_ERROR);
+            }
+        };
+        return finish(&m, r, &make_run(&m.base, p));
+    }
+    let (r, p) = run_simulation(a, &model, &opts, &init_printed);
+    finish(&model, r, &make_run(&model, p))
 }
 
 /// Simulate `m` (a model of `base`), reporting progress (the initial states

@@ -268,7 +268,7 @@ pub struct EncModel {
 
 impl EncModel {
     pub fn new(base: Arc<InterpModel>, layout: Arc<Layout>, def_shapes: Vec<(DefId, Shape)>, settings: &Settings) -> EncModel {
-        Self::new_with_cache(base, layout, def_shapes, settings, None)
+        Self::new_with_cache(base, layout, def_shapes, settings, None, usize::MAX)
     }
 
     pub(super) fn new_with_cache(
@@ -277,6 +277,7 @@ impl EncModel {
         def_shapes: Vec<(DefId, Shape)>,
         settings: &Settings,
         mut cache: Option<&mut super::cache::CompileCache>,
+        maxmem: usize,
     ) -> EncModel {
         let lowering_start = std::time::Instant::now();
         let ip = base.ip.clone();
@@ -512,8 +513,10 @@ impl EncModel {
         } else {
             base
         };
-        let escape =
-            settings.escape.then(|| super::escape::Escape::new(layout.clone(), base.clone(), settings, irreversible_actions.unwrap()));
+        let escape_budget = maxmem.min(tlx_layout::escape::EscapeLayout::DEFAULT_BUDGET);
+        let escape = settings
+            .escape
+            .then(|| super::escape::Escape::new(layout.clone(), base.clone(), settings, irreversible_actions.unwrap(), escape_budget));
         let id = MODEL_IDS.fetch_add(1, Ordering::Relaxed);
         if stats::on() {
             if let Some(t) = native.as_deref().and_then(|n| n.regions.as_ref()) {
@@ -617,6 +620,16 @@ impl EncModel {
             speculation: Vec::new(),
             checkpoint_store: None,
             pinned_handles,
+        }
+    }
+
+    /// Run `f` under `Store::with_full_hit` when this model has a value store.
+    #[inline]
+    pub(super) fn with_store_full_hit<R>(&self, f: impl FnOnce() -> R) -> (R, bool) {
+        if self.value_store().is_some() {
+            tlx_layout::store::Store::with_full_hit(f)
+        } else {
+            (f(), false)
         }
     }
 

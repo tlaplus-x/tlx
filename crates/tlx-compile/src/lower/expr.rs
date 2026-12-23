@@ -906,7 +906,7 @@ impl Lowerer<'_> {
             // Definitions TLC overrides by Java methods (standard and community
             // modules) evaluate every argument, used or not (the
             // interpreter's `bind_params` without `defer_errors`).
-            let eager = !by_name && !this.defers_arg_errors(def, &body);
+            let eager = !by_name && !this.defers_arg_errors(def);
             let skip_refine = def.is_some_and(|d| this.calls.compiling(d));
             let mut defer_plan = (!eager && !by_name).then(|| this.prepare_defer_plan(&params, args, &body, env, &base, st, skip_refine));
             if this.expr_unwind {
@@ -1338,14 +1338,11 @@ impl Lowerer<'_> {
         (in_dom.ty == Ty::Bool).then_some(in_dom)
     }
 
-    /// Whether the operator (definition `def`, else a LAMBDA with `body`)
-    /// takes its arguments lazily, so that an unused failing argument is no
-    /// error (see `Interp::defers_arg_errors`).
-    pub(super) fn defers_arg_errors(&self, def: Option<hir::DefId>, body: &hir::Expr) -> bool {
-        match def {
-            Some(d) => self.ip.defers_arg_errors(d),
-            None => self.ip.lambda_defers_arg_errors(body.span.file),
-        }
+    /// Whether the operator (definition `def`, else a LAMBDA) takes its
+    /// arguments lazily, so that an unused failing argument is no error
+    /// (see `Interp::defers_arg_errors`).
+    pub(super) fn defers_arg_errors(&self, def: Option<hir::DefId>) -> bool {
+        def.is_none_or(|d| self.ip.defers_arg_errors(d))
     }
 
     /// A record or tuple literal (behind definitions / by-name arguments):

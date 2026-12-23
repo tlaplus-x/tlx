@@ -92,9 +92,6 @@ pub struct Interp {
     /// TLC overrides by Java methods): an argument whose evaluation fails is
     /// bound by name, so that the error happens only if the body uses it.
     pub(crate) def_defer_errors: Vec<bool>,
-    /// The same for LAMBDA operators, by the file they are written in
-    /// (computed once: a LAMBDA is applied in hot loops).
-    pub(crate) file_lazy_args: Vec<bool>,
     /// `scan_action` of the bodies of applied LAMBDAs (and LET operators
     /// passed as arguments), by arena expression (0: not computed yet,
     /// 1: no, 2: yes): `apply_opval` needs it at every application in an
@@ -436,7 +433,6 @@ impl Interp {
             def_by_name: Vec::new(),
             uses_trace: false,
             def_defer_errors: Vec::new(),
-            file_lazy_args: Vec::new(),
             lambda_action: Box::default(),
             def_state_cacheable: Vec::new(),
             def_read_vars: Vec::new(),
@@ -757,11 +753,6 @@ impl Interp {
     /// methods: those evaluate every argument.
     pub fn defers_arg_errors(&self, d: DefId) -> bool {
         self.def_defer_errors[d.idx()]
-    }
-
-    /// `defers_arg_errors` for a LAMBDA written in `file`.
-    pub fn lambda_defers_arg_errors(&self, file: tlx_front::ast::FileId) -> bool {
-        self.lambda_lazy_args(file)
     }
 
     /// 0-ary LET definition whose value may be computed once per LET.

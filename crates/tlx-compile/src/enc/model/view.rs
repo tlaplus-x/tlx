@@ -597,31 +597,29 @@ impl EncModel {
     }
 
     fn compiled_view_fp(&self, v: &CompiledView, words: &[u64], level: u32) -> Result<u64, ModelError> {
-        let has_store = self.value_store().is_some();
-        let skip_compiled = has_store && Self::transient_fallback();
+        let skip_compiled = self.value_store().is_some() && Self::transient_fallback();
         VIEW_BUF.with(|b| {
             b.borrow_mut().with_mut(|(ext, out)| {
                 ext.clear();
                 ext.extend_from_slice(words);
                 ext.resize(v.typing.layout.words, 0);
                 out.clear();
-                if has_store {
-                    tlx_layout::store::clear_full_hit();
-                }
-                if !skip_compiled && v.compiled(&self.base, ext, level, out) {
-                    if self.paranoid {
-                        self.check_compiled_view(v, words, level, out)?;
+                if !skip_compiled {
+                    let (ok, full_hit) = self.with_store_full_hit(|| v.compiled(&self.base, ext, level, out));
+                    if ok {
+                        if self.paranoid {
+                            self.check_compiled_view(v, words, level, out)?;
+                        }
+                        return Ok(self.hash_view_words(v, out));
                     }
-                } else {
-                    if !skip_compiled && has_store && tlx_layout::store::take_full_hit() {
+                    if full_hit {
                         return Err(self.store_full_error());
                     }
-                    match self.view_interpreted(v, words, level)? {
-                        ViewEncoded::Words(w) => *out = w,
-                        ViewEncoded::Digest(d) => return Ok(fp_words(&[u64::MAX, d])),
-                    }
                 }
-                Ok(self.hash_view_words(v, out))
+                match self.view_interpreted(v, words, level)? {
+                    ViewEncoded::Words(w) => Ok(self.hash_view_words(v, &w)),
+                    ViewEncoded::Digest(d) => Ok(fp_words(&[u64::MAX, d])),
+                }
             })
         })
     }
