@@ -2,11 +2,9 @@
 //! against the reference `Product::build` path (`check_lasso_csr_stats` versus
 //! `check_lasso_csr_stats_reference`).
 
-mod common;
-
 use std::sync::Arc;
 
-use common::*;
+use crate::common::*;
 use tlx_live::{
     check_lasso_csr_stats, check_lasso_csr_stats_reference, Bits, CheckStats, Csr, Fairness, Graph, Ids, Lasso, Ltl, SliceBuf, Stutter,
 };

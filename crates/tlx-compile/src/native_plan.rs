@@ -78,6 +78,43 @@ pub(crate) struct PredPrefix {
     pub(crate) cutoff: PrefixCutoff,
 }
 
+/// Validated terminal body of a [`PredPrefix`] after unwrapping its `Let` chain.
+pub(crate) enum PredPrefixTarget<'a> {
+    Whole(&'a Expr),
+    Leading { and: bool, arms: &'a [Expr] },
+}
+
+impl PredPrefix {
+    /// Unwrap `let_depth` nested `ExprKind::Let` bindings and validate `cutoff`,
+    /// returning the ordered `(temp, value)` bindings and terminal target
+    /// shared by both C and Cranelift JIT emitters (`ARCH-08`).
+    pub(crate) fn unwrap_lets_and_arms<'a>(&self, mut e: &'a Expr) -> Result<(Vec<(Temp, &'a Expr)>, PredPrefixTarget<'a>), &'static str> {
+        let mut lets = Vec::with_capacity(self.let_depth);
+        for _ in 0..self.let_depth {
+            let ExprKind::Let { temp, value, body } = &*e.kind else {
+                return Err("planned predicate prefix expected Let");
+            };
+            lets.push((*temp, value));
+            e = body;
+        }
+        let target = match self.cutoff {
+            PrefixCutoff::Whole => PredPrefixTarget::Whole(e),
+            PrefixCutoff::Leading(decided) => {
+                let (and, xs) = match &*e.kind {
+                    ExprKind::And(xs) => (true, xs),
+                    ExprKind::Or(xs) => (false, xs),
+                    _ => return Err("planned predicate prefix expected And/Or"),
+                };
+                if decided == 0 || decided > xs.len() {
+                    return Err("planned predicate prefix cutoff out of range");
+                }
+                PredPrefixTarget::Leading { and, arms: &xs[..decided] }
+            }
+        };
+        Ok((lets, target))
+    }
+}
+
 /// How a predicate (invariant or action property) was planned for native emission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PredMode {

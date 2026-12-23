@@ -12,8 +12,8 @@ use tlx_runtime::stats::{self, C, T};
 use tlx_runtime::{ErrorKind, ModelError};
 use tlx_value::Value;
 
+use super::fp_paranoid::{mismatch, state_list};
 use super::{EState, EncModel, Fingerprint, StateWords, View, DYN_FILE, MISS_MSG, SPECULATION_FILE, STORE_FILE};
-use crate::paranoid::{mismatch, state_list};
 
 impl EncModel {
     /// The run's value store (`TLX_VALUE_STORE`), if the layout has

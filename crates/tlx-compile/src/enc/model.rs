@@ -19,7 +19,6 @@ use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use tlx_eval::model::liveness::StateAtom;
 use tlx_eval::model::State as VState;
 use tlx_eval::{FpMode, InterpModel};
 use tlx_layout::{Layout, Shape};
@@ -35,7 +34,7 @@ mod codec;
 mod escape_tests;
 mod exec;
 mod fingerprint;
-mod fp_paranoid;
+pub(super) mod fp_paranoid;
 mod liveness;
 mod runtime_adapter;
 mod sem;
@@ -46,6 +45,7 @@ mod view;
 mod view_shape;
 mod words;
 
+use super::cache::{action_pred_specs, state_pred_specs, ActionPredSpec, StatePredSpec};
 use super::mixed::FastRegions;
 use super::native::{self, NativeHandle};
 use crate::exec::fast;
@@ -284,87 +284,68 @@ impl EncModel {
         lw.set_compatibility(base.compatibility);
         let mut notes = Vec::new();
         let live = &base.live;
-        let total_invariants = base.invariant_exprs().len()
-            + base.constraint_exprs().len()
-            + live.state_atoms.iter().filter(|a| matches!(a, StateAtom::Pred(_))).count();
-        let total_aprops = base.action_property_exprs().len() + base.action_constraint_exprs().len() + live.action_atoms.len();
+        let total_invariants = state_pred_specs(&base).count();
+        let total_aprops = action_pred_specs(&base).count();
         let mut reuse = cache
             .as_deref()
             .and_then(|c| c.begin(&mut lw, &layout.vars, &def_shapes, base.actions().len(), total_invariants, total_aprops));
         let (init, lowered_actions) = lower_init_and_actions(&mut lw, &base, reuse.as_mut(), &mut notes);
         let LoweredActions { templates: actions, dispatch: action_dispatch, meta: action_meta, reused: reused_actions } = lowered_actions;
         let mut reused_preds = 0u64;
+        let constraint_at = base.invariant_exprs().len();
+        let mut live_state = vec![None; live.state_atoms.len()];
         let mut invariants: Vec<PredFn> = Vec::with_capacity(total_invariants);
-        for (e, n) in base.invariant_exprs().iter().zip(base.invariant_names()) {
+        for spec in state_pred_specs(&base) {
             let idx = invariants.len();
-            if let Some(p) = reuse.as_mut().and_then(|r| r.reuse_invariant(idx, &mut lw)) {
+            let pred = if let Some(p) = reuse.as_mut().and_then(|r| r.reuse_invariant(idx, &mut lw)) {
                 reused_preds += 1;
-                invariants.push(p);
+                p
             } else {
-                invariants.push(lw.lower_pred(n, e));
-            }
-        }
-        let mut aprops: Vec<PredFn> = Vec::with_capacity(total_aprops);
-        for (e, n) in base.action_property_exprs().iter().zip(base.action_property_names()) {
-            let idx = aprops.len();
-            if let Some(p) = reuse.as_mut().and_then(|r| r.reuse_aprop(idx, &mut lw)) {
-                reused_preds += 1;
-                aprops.push(p);
-            } else {
-                aprops.push(lw.lower_trans_pred(n, e));
-            }
-        }
-        let constraint_at = invariants.len();
-        for (k, e) in base.constraint_exprs().iter().enumerate() {
-            let idx = invariants.len();
-            if let Some(p) = reuse.as_mut().and_then(|r| r.reuse_invariant(idx, &mut lw)) {
-                reused_preds += 1;
-                invariants.push(p);
-            } else {
-                invariants.push(lw.lower_pred(&format!("constraint_{k}"), e));
-            }
-        }
-        let action_constraint_at = aprops.len();
-        for (k, e) in base.action_constraint_exprs().iter().enumerate() {
-            let idx = aprops.len();
-            if let Some(p) = reuse.as_mut().and_then(|r| r.reuse_aprop(idx, &mut lw)) {
-                reused_preds += 1;
-                aprops.push(p);
-            } else {
-                aprops.push(lw.lower_trans_pred(&format!("action_constraint_{k}"), e));
-            }
-        }
-        let live_state = live
-            .state_atoms
-            .iter()
-            .enumerate()
-            .map(|(k, a)| match a {
-                StateAtom::Pred(a) => {
-                    let idx = invariants.len();
-                    if let Some(p) = reuse.as_mut().and_then(|r| r.reuse_invariant(idx, &mut lw)) {
-                        reused_preds += 1;
-                        invariants.push(p);
-                    } else {
-                        invariants.push(lw.lower_pred_in(&format!("live_state_{k}"), &a.expr, &a.env, false));
+                match spec {
+                    StatePredSpec::Invariant { name, expr } => lw.lower_pred(name, expr),
+                    StatePredSpec::Constraint { index, expr } => lw.lower_pred(&format!("constraint_{index}"), expr),
+                    StatePredSpec::LiveState { atom_index, expr, env } => {
+                        lw.lower_pred_in(&format!("live_state_{atom_index}"), expr, env, false)
                     }
-                    Some(invariants.len() - 1)
                 }
-                StateAtom::EnabledVia(..) => None,
-            })
-            .collect();
-        let live_action = aprops.len();
-        let mut live_action_sub_total = Vec::with_capacity(live.action_atoms.len());
-        for (k, a) in live.action_atoms.iter().enumerate() {
-            let idx = aprops.len();
-            if let Some((p, sub_total)) = reuse.as_mut().and_then(|r| r.reuse_live_action(idx, k, &mut lw)) {
-                reused_preds += 1;
-                aprops.push(p);
-                live_action_sub_total.push(sub_total);
-            } else {
-                let (p, sub_total) = lw.lower_live_action_in(&format!("live_action_{k}"), &a.expr, &a.env);
-                aprops.push(p);
-                live_action_sub_total.push(sub_total);
+            };
+            if let StatePredSpec::LiveState { atom_index, .. } = spec {
+                live_state[atom_index] = Some(idx);
             }
+            invariants.push(pred);
+        }
+        let action_constraint_at = base.action_property_exprs().len();
+        let live_action = action_constraint_at + base.action_constraint_exprs().len();
+        let mut aprops: Vec<PredFn> = Vec::with_capacity(total_aprops);
+        let mut live_action_sub_total = Vec::with_capacity(live.action_atoms.len());
+        for spec in action_pred_specs(&base) {
+            let idx = aprops.len();
+            let pred = match spec {
+                ActionPredSpec::LiveAction { atom_index, expr, env } => {
+                    let (p, sub_total) = match reuse.as_mut().and_then(|r| r.reuse_live_action(idx, atom_index, &mut lw)) {
+                        Some(pair) => {
+                            reused_preds += 1;
+                            pair
+                        }
+                        None => lw.lower_live_action_in(&format!("live_action_{atom_index}"), expr, env),
+                    };
+                    live_action_sub_total.push(sub_total);
+                    p
+                }
+                ActionPredSpec::Property { .. } | ActionPredSpec::Constraint { .. } => {
+                    if let Some(p) = reuse.as_mut().and_then(|r| r.reuse_aprop(idx, &mut lw)) {
+                        reused_preds += 1;
+                        p
+                    } else if let ActionPredSpec::Property { name, expr } = spec {
+                        lw.lower_trans_pred(name, expr)
+                    } else if let ActionPredSpec::Constraint { index, expr } = spec {
+                        lw.lower_trans_pred(&format!("action_constraint_{index}"), expr)
+                    } else {
+                        unreachable!()
+                    }
+                }
+            };
+            aprops.push(pred);
         }
         drop(reuse);
         if reused_actions > 0 {
@@ -824,7 +805,7 @@ fn vec_bytes<T>(v: &Vec<T>) -> usize {
     v.capacity().saturating_mul(std::mem::size_of::<T>())
 }
 
-impl ScratchBuf for (Vec<u64>, Vec<u64>) {
+impl<A, B> ScratchBuf for (Vec<A>, Vec<B>) {
     #[inline]
     fn retained_bytes(&self) -> usize {
         vec_bytes(&self.0).saturating_add(vec_bytes(&self.1))
@@ -837,21 +818,7 @@ impl ScratchBuf for (Vec<u64>, Vec<u64>) {
     }
 }
 
-impl ScratchBuf for (Vec<u64>, Vec<u64>, Vec<u64>) {
-    #[inline]
-    fn retained_bytes(&self) -> usize {
-        vec_bytes(&self.0).saturating_add(vec_bytes(&self.1)).saturating_add(vec_bytes(&self.2))
-    }
-
-    #[inline]
-    fn release_memory(&mut self) {
-        self.0 = Vec::new();
-        self.1 = Vec::new();
-        self.2 = Vec::new();
-    }
-}
-
-impl ScratchBuf for (Vec<u64>, Vec<u64>, Vec<u16>) {
+impl<A, B, C> ScratchBuf for (Vec<A>, Vec<B>, Vec<C>) {
     #[inline]
     fn retained_bytes(&self) -> usize {
         vec_bytes(&self.0).saturating_add(vec_bytes(&self.1)).saturating_add(vec_bytes(&self.2))

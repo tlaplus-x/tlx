@@ -193,3 +193,79 @@ fn census_region_json_uses_search_counts_without_initial_predicate_work() {
     drop(table);
     assert_eq!(source(), json, "the source owns its counters independently of the table");
 }
+
+#[test]
+fn distinct_ops_and_shape_witnesses_produce_distinct_region_digests() {
+    use std::collections::HashSet;
+    use tlx_layout::{FcnWitness, Layout, SetWitness, Shape};
+    use tlx_value::{FcnDom, Sym};
+
+    let int_ops = [IntOp::Add, IntOp::Sub, IntOp::Mul, IntOp::DivFloor, IntOp::DivNat, IntOp::Pow, IntOp::Gcd, IntOp::Mod];
+    let int_digests: HashSet<_> = int_ops.iter().map(|&op| digest(int(K::IntBin(op, var(0), var(1))))).collect();
+    assert_eq!(int_digests.len(), int_ops.len(), "distinct IntOp variants must hash distinctly");
+
+    let cmp_ops = [CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge];
+    let cmp_digests: HashSet<_> = cmp_ops.iter().map(|&op| digest(Expr::new(Ty::Bool, K::IntCmp(op, var(0), var(1))))).collect();
+    assert_eq!(cmp_digests.len(), cmp_ops.len(), "distinct CmpOp variants must hash distinctly");
+
+    let set_ops = [SetOp::Union, SetOp::Inter, SetOp::Diff];
+    let bit_digests: HashSet<_> = set_ops.iter().map(|&op| digest(int(K::BitSetOp(op, var(0), var(1))))).collect();
+    assert_eq!(bit_digests.len(), set_ops.len(), "distinct BitSetOp variants must hash distinctly");
+    let sorted_digests: HashSet<_> =
+        set_ops.iter().map(|&op| digest(int(K::SortedOp { op, a: var(0), b: var(1), elem_words: 1, max_card: 4 }))).collect();
+    assert_eq!(sorted_digests.len(), set_ops.len(), "distinct SortedOp variants must hash distinctly");
+
+    let ref_ops = [
+        crate::ir::RefOp::Domain,
+        crate::ir::RefOp::Apply,
+        crate::ir::RefOp::Select,
+        crate::ir::RefOp::Single,
+        crate::ir::RefOp::Merge,
+        crate::ir::RefOp::Member,
+        crate::ir::RefOp::Field(Sym::new("a")),
+        crate::ir::RefOp::Field(Sym::new("b")),
+        crate::ir::RefOp::Record(Arc::from([Sym::new("a"), Sym::new("b")])),
+        crate::ir::RefOp::Record(Arc::from([Sym::new("b"), Sym::new("a")])),
+        crate::ir::RefOp::FromEnc(0),
+        crate::ir::RefOp::ToEnc(0),
+        crate::ir::RefOp::FromEnc(1),
+    ];
+    let ref_digests: HashSet<_> = ref_ops.iter().map(|op| digest(int(K::RefOp { op: op.clone(), args: vec![var(0)] }))).collect();
+    assert_eq!(ref_digests.len(), ref_ops.len(), "distinct RefOp variants must hash distinctly");
+
+    let pairs = Arc::from([(Value::Int(1), Value::Int(10))]);
+    let fcn_enum = Expr::new(Ty::Val, K::Const(Value::Fcn(Arc::clone(&pairs), FcnDom::Enumerated)));
+    let fcn_intv = Expr::new(Ty::Val, K::Const(Value::Fcn(pairs, FcnDom::Interval)));
+    assert_ne!(digest(fcn_enum), digest(fcn_intv), "distinct FcnDom witnesses must hash distinctly");
+
+    let table_hash = |shape: Shape| {
+        let typing = Typing::new(Arc::new(Layout::new(vec![shape])));
+        let table = RegionTable::new(
+            &typing,
+            vec![Region {
+                expr: Expr::new(Ty::Int, K::Const(Value::Int(0))),
+                temps: Arc::from([]),
+                inputs: vec![],
+                ctx: RegionCtx::StatePred,
+                assigned: Arc::from([]),
+                info: RegionInfo::default(),
+            }],
+        );
+        (table.hash(), table.digest())
+    };
+    let witness_shapes = [
+        Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 3 }), max_card: 4, witness: SetWitness::Enumerated },
+        Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 3 }), max_card: 4, witness: SetWitness::Interval },
+        Shape::Set { elem: Box::new(Shape::Int { lo: 0, hi: 3 }), max_card: 4, witness: SetWitness::Dynamic },
+        Shape::Map {
+            key: Box::new(Shape::Int { lo: 1, hi: 2 }),
+            range: Box::new(Shape::Bool),
+            max_card: 2,
+            witness: FcnWitness::Enumerated,
+        },
+        Shape::Map { key: Box::new(Shape::Int { lo: 1, hi: 2 }), range: Box::new(Shape::Bool), max_card: 2, witness: FcnWitness::Interval },
+        Shape::Map { key: Box::new(Shape::Int { lo: 1, hi: 2 }), range: Box::new(Shape::Bool), max_card: 2, witness: FcnWitness::Dynamic },
+    ];
+    let shape_digests: HashSet<_> = witness_shapes.into_iter().map(table_hash).collect();
+    assert_eq!(shape_digests.len(), 6, "distinct SetWitness/FcnWitness shapes must produce distinct RegionTable digests");
+}

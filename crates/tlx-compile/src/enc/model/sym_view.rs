@@ -10,13 +10,13 @@ use tlx_layout::Shape;
 use tlx_native::fp_words;
 use tlx_runtime::ModelError;
 
+use super::fp_paranoid::mismatch;
 use super::symmetry::{
     apply_coset_words, apply_factor_img, choose_least_factor_img, choose_least_semi_factor_words, FactorSymmetry, SemiFactorSymmetry,
     SymmetryEngine, SymmetryPlans,
 };
 use super::view::{with_view_out_buf, ProjectedView};
 use super::{EncModel, View};
-use crate::paranoid::mismatch;
 
 const DYN_ORBIT_CACHE_SLOTS: usize = 1024;
 

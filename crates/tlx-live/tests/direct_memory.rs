@@ -3,35 +3,55 @@
 //! reachability bitset plus the graph-sized SCC search arrays, and it fits a
 //! live-heap budget of that size that `Product::build` exceeds (HARNESS-11).
 //!
-//! This file's isolated test binary installs a `GlobalAlloc` wrapper that
-//! records the live-heap high-water mark synchronously on every allocation,
-//! reallocation and deallocation, so the peak covers the whole call (including
-//! `Search`'s arrays and Tarjan's node list) and is reproducible without a
-//! sampling thread.
+//! This module installs a `GlobalAlloc` wrapper that records the live-heap
+//! high-water mark synchronously on every allocation, reallocation and
+//! deallocation while `measure` is active on the calling thread (gated by a
+//! `const`-initialized thread-local flag so concurrent tests in the shared
+//! `integration` binary do not perturb the measurement), so the peak covers
+//! the whole single-threaded call (including `Search`'s arrays and Tarjan's
+//! node list) and is reproducible without a sampling thread.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use tlx_live::{
     check_lasso_csr_stats, check_lasso_csr_stats_reference, Bits, CheckStats, Csr, Exhausted, Ids, Lasso, Ltl, Offsets, SliceBuf, Stutter,
 };
 
-/// The live heap and its high-water mark, recorded by [`PeakAlloc`].
+/// The live heap and its high-water mark, recorded by [`PeakAlloc`] while
+/// `MEASURING` is enabled on the calling thread.
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
+static MEASURE_LOCK: Mutex<()> = Mutex::new(());
+
+thread_local! {
+    /// Zero-allocation `const` TLS flag gating `PeakAlloc` accounting to the
+    /// thread currently inside `measure` (`CODE-12`).
+    static MEASURING: Cell<bool> = const { Cell::new(false) };
+}
 
 struct PeakAlloc;
 
 #[inline]
+fn is_measuring() -> bool {
+    MEASURING.try_with(Cell::get).unwrap_or(false)
+}
+
+#[inline]
 fn grew(bytes: usize) {
-    let live = LIVE.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
-    PEAK.fetch_max(live, Ordering::Relaxed);
+    if is_measuring() {
+        let live = LIVE.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
+        PEAK.fetch_max(live, Ordering::Relaxed);
+    }
 }
 
 #[inline]
 fn shrank(bytes: usize) {
-    LIVE.fetch_sub(bytes, Ordering::Relaxed);
+    if is_measuring() {
+        let _ = LIVE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| Some(v.saturating_sub(bytes)));
+    }
 }
 
 // SAFETY: every method delegates to `System` with the caller's original
@@ -86,14 +106,25 @@ fn live() -> usize {
     LIVE.load(Ordering::Relaxed)
 }
 
-/// Runs `f` and returns its value with the live-heap high-water mark above the
-/// live heap before the call. A panic propagates normally: nothing is sampled
-/// from another thread.
+/// Runs `f` and returns its value with the calling thread's live-heap
+/// high-water mark during the call. An RAII guard disables `MEASURING` on
+/// normal return or panic (`CODE-12`).
 fn measure<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    let base = live();
-    PEAK.store(base, Ordering::Relaxed);
+    let _lock = MEASURE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = MEASURING.try_with(|c| c.set(false));
+        }
+    }
+    LIVE.store(0, Ordering::Relaxed);
+    PEAK.store(0, Ordering::Relaxed);
+    MEASURING.with(|c| c.set(true));
+    let _guard = Guard;
     let r = f();
-    (r, PEAK.load(Ordering::Relaxed).saturating_sub(base))
+    let peak = PEAK.load(Ordering::Relaxed);
+    drop(_guard);
+    (r, peak)
 }
 
 /// A star rooted at state 0: state 0 steps to every other state, and each

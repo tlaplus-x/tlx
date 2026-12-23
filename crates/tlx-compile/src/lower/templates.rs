@@ -146,14 +146,6 @@ fn op_ref_key(r: OpRef) -> (u8, u32) {
     }
 }
 
-fn shape_has_dyn_or_ref(s: &Shape) -> bool {
-    let mut found = matches!(s, Shape::Dyn | Shape::Ref(_));
-    if !found {
-        s.for_each_child(|c| found |= shape_has_dyn_or_ref(c));
-    }
-    found
-}
-
 /// Non-forcing representation-exact equality: checks `Arc` pointer identity
 /// first (including `LazyFcn` / `LazySet` shared across an outer binding) and
 /// only invokes `Value::exact_eq` when both values are recursively inert
@@ -312,15 +304,16 @@ fn split_by_exact_vals(actions: &[Action], group: Vec<usize>, other_locals: &[Lo
     out.extend(subs.into_iter().map(EnvPartition::Template));
 }
 
-/// Fit an `Atom` shape for homogeneous `ModelValue` or `Str` values,
-/// deduplicating by `Sym` before cloning and preferring an already-interned
-/// `Shape::Atom` that covers all distinct values.
-fn fit_atom_param_shape(typing: &Typing, vals: &[&Value]) -> Option<Shape> {
-    let is_mv = matches!(vals.first()?, Value::ModelValue(_));
+/// Fit an `Atom` shape for homogeneous `ModelValue` or `Str` values in a single
+/// streaming pass, deduplicating by `Sym` before cloning and preferring an
+/// already-interned `Shape::Atom` that covers all distinct values.
+fn fit_atom_param_shape<'a>(typing: &Typing, vals: impl IntoIterator<Item = &'a Value>) -> Option<Shape> {
+    let mut iter = vals.into_iter().peekable();
+    let is_mv = matches!(iter.peek()?, Value::ModelValue(_));
     let mut syms: Vec<Sym> = Vec::new();
     let mut seen: std::collections::HashSet<Sym> = std::collections::HashSet::new();
-    for v in vals {
-        let sym = match (is_mv, *v) {
+    for v in iter {
+        let sym = match (is_mv, v) {
             (true, Value::ModelValue(s)) | (false, Value::Str(s)) => *s,
             _ => return None,
         };
@@ -351,7 +344,7 @@ fn fit_atom_param_shape(typing: &Typing, vals: &[&Value]) -> Option<Shape> {
 /// `max_card`, verifying it is bitset-or-small-array encodable within
 /// `MAX_PARAM_WORDS` and contains no `Dyn`/`Ref`/dynamic witness.
 fn finalize_set_param_shape(elem: Shape, max_card: usize, witness: SetWitness) -> Option<Shape> {
-    if shape_has_dyn_or_ref(&elem) || elem.has_dynamic_witness() {
+    if super::select::has_dyn_or_ref(&elem) || elem.has_dynamic_witness() {
         return None;
     }
     if witness != SetWitness::Enumerated && !matches!(elem, Shape::Never | Shape::Int { .. }) {
@@ -406,51 +399,26 @@ fn fit_enumerated_set_param_shape(typing: &Typing, vals: &[&Value], depth: usize
     let Some(sample) = first_elem else {
         return finalize_set_param_shape(Shape::Never, 0, SetWitness::Enumerated);
     };
+    let elems = || {
+        vals.iter().flat_map(|v| match *v {
+            Value::Set(es) => es.iter(),
+            _ => unreachable!("verified Value::Set above"),
+        })
+    };
     // Streaming scalar fast paths: zero temporary element allocation across 40k+ actions.
     match sample {
         Value::Int(_) => {
-            let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-            for v in vals {
-                let Value::Set(es) = *v else { return None };
-                for e in es.iter() {
-                    let Value::Int(n) = *e else { return None };
-                    lo = lo.min(n);
-                    hi = hi.max(n);
-                }
-            }
+            let (lo, hi) = int_bounds(elems())?;
             return finalize_set_param_shape(covering_int_shape(typing, lo, hi), max_card, SetWitness::Enumerated);
         }
         Value::Bool(_) => {
-            for v in vals {
-                let Value::Set(es) = *v else { return None };
-                if !es.iter().all(|e| matches!(e, Value::Bool(_))) {
-                    return None;
-                }
+            if !elems().all(|e| matches!(e, Value::Bool(_))) {
+                return None;
             }
             return finalize_set_param_shape(Shape::Bool, max_card, SetWitness::Enumerated);
         }
         Value::ModelValue(_) | Value::Str(_) => {
-            let is_mv = matches!(sample, Value::ModelValue(_));
-            let mut syms: Vec<Sym> = Vec::new();
-            let mut seen: std::collections::HashSet<Sym> = std::collections::HashSet::new();
-            for v in vals {
-                let Value::Set(es) = *v else { return None };
-                for e in es.iter() {
-                    let sym = match (is_mv, e) {
-                        (true, Value::ModelValue(s)) | (false, Value::Str(s)) => *s,
-                        _ => return None,
-                    };
-                    if seen.insert(sym) {
-                        if syms.len() >= MAX_ATOM_UNIVERSE {
-                            return None;
-                        }
-                        syms.push(sym);
-                    }
-                }
-            }
-            let unique_vals: Vec<Value> = syms.into_iter().map(|s| if is_mv { Value::ModelValue(s) } else { Value::Str(s) }).collect();
-            let refs: Vec<&Value> = unique_vals.iter().collect();
-            let elem = fit_atom_param_shape(typing, &refs)?;
+            let elem = fit_atom_param_shape(typing, elems())?;
             return finalize_set_param_shape(elem, max_card, SetWitness::Enumerated);
         }
         _ => {}
@@ -488,7 +456,7 @@ fn fit_shape_bounded(typing: &Typing, vals: &[&Value], depth: usize, work_budget
             }
             Shape::Bool
         }
-        Value::ModelValue(_) | Value::Str(_) => fit_atom_param_shape(typing, vals)?,
+        Value::ModelValue(_) | Value::Str(_) => fit_atom_param_shape(typing, vals.iter().copied())?,
         Value::Interval(..) => return fit_interval_param_shape(typing, vals),
         Value::Set(_) => return fit_enumerated_set_param_shape(typing, vals, depth, work_budget),
         Value::Tuple(_) => {
@@ -510,7 +478,7 @@ fn fit_shape_bounded(typing: &Typing, vals: &[&Value], depth: usize, work_budget
         })?,
         Value::LazySet(_) | Value::LazyFcn(_) => return None,
     };
-    if shape_has_dyn_or_ref(&shape) || shape.has_dynamic_witness() || tlx_layout::layout::words(&shape) > MAX_PARAM_WORDS {
+    if super::select::has_dyn_or_ref(&shape) || shape.has_dynamic_witness() || tlx_layout::layout::words(&shape) > MAX_PARAM_WORDS {
         return None;
     }
     Some(shape)

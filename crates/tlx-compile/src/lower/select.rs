@@ -239,9 +239,8 @@ impl Lowerer<'_> {
         let tsid = self.sid(&joined);
         let mark = self.frame.snapshot();
         let (base, bind) = self.share(r);
-        let tag = self.int_word(base.clone(), 0, arms as i64 - 1);
-        let mut x = Expr::new(Ty::Enc(tsid), ExprKind::Fail("arm of a record union without the field".into()));
-        for (i, entry) in found.iter().enumerate().rev() {
+        let mut cases = Vec::with_capacity(found.len());
+        for (i, entry) in found.iter().enumerate() {
             let Some((loc, shape)) = entry else { continue };
             let ssid = self.sid(shape);
             let slot = Expr::new(Ty::Enc(ssid), ExprKind::Slice { base: base.clone(), loc: loc.offset_words(1) });
@@ -257,8 +256,10 @@ impl Lowerer<'_> {
                 }
                 c
             };
-            x = Expr::new(Ty::Enc(tsid), ExprKind::If(eq(tag.clone(), int_lit(i as i64)), value, x));
+            cases.push((i, value));
         }
+        let default = Expr::new(Ty::Enc(tsid), ExprKind::Fail("arm of a record union without the field".into()));
+        let x = self.union_tag_if(base, arms, Ty::Enc(tsid), default, cases.into_iter());
         Some(let_in(bind, x))
     }
 
@@ -461,11 +462,8 @@ impl Lowerer<'_> {
             results = ints?;
         }
         let ty = results[0].1.ty;
-        let tag = self.int_word(fb, 0, arms.len() as i64 - 1);
-        let mut x = Expr::new(ty, ExprKind::Fail("Attempted to apply a non-function value.".into()));
-        for (i, r) in results.into_iter().rev() {
-            x = Expr::new(ty, ExprKind::If(eq(tag.clone(), int_lit(i as i64)), r, x));
-        }
+        let default = Expr::new(ty, ExprKind::Fail("Attempted to apply a non-function value.".into()));
+        let x = self.union_tag_if(fb, arms.len(), ty, default, results.into_iter());
         Some(let_in(bind.into_iter().chain(abind), x))
     }
 
@@ -703,12 +701,9 @@ impl Lowerer<'_> {
         let mut pos: Option<Expr> = None;
         let mut valid = Vec::new();
         for (col, comp) in cols.iter().zip(comps) {
-            let (p, ok) = self.column_position(col, comp)?;
-            let (p, b) = self.share(p);
+            let (p, ok, b) = self.column_position(col, comp)?;
             binds.extend(b);
-            if let Some(ok) = ok {
-                valid.push(ok(p.clone()));
-            }
+            valid.push(ok);
             let size = int_lit(col.len() as i64);
             pos = Some(match pos {
                 None => p,
@@ -721,53 +716,45 @@ impl Lowerer<'_> {
         Some((pos?, and_all(valid), binds))
     }
 
-    /// Position of `x` within a sorted column of domain values, and a check
-    /// (on the position) that `x` is in the column.
-    fn column_position(&mut self, col: &[Value], x: Expr) -> Option<(Expr, Option<Box<dyn Fn(Expr) -> Expr>>)> {
-        if let ExprKind::Const(v) = &*x.kind {
+    /// Position of `x` within a sorted column of domain values, a range check
+    /// proving `x` belongs to the column, and any temp binding needed to share `p`.
+    fn column_position(&mut self, col: &[Value], x: Expr) -> Option<(Expr, Expr, Option<(Temp, Expr)>)> {
+        let (p, hi) = if let ExprKind::Const(v) = &*x.kind {
             if !tlx_value::order::self_comparison_is_inert(v) {
                 return None;
             }
-            let mut p = -1i64;
-            for (i, c) in col.iter().enumerate() {
-                if tlx_value::order::eq_tlc(c, v).ok()? && p < 0 {
-                    p = i as i64;
-                }
-            }
-            let ok: Box<dyn Fn(Expr) -> Expr> = Box::new(|p| Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, p, int_lit(0))));
-            return Some((int_lit(p), Some(ok)));
-        }
-        if let Some(Value::Int(lo)) = col.first() {
-            let lo = *lo;
-            let contiguous = col.iter().enumerate().all(|(i, c)| *c == Value::Int(lo + i as i64));
-            if !contiguous {
+            (int_lit(col_pos(col, v)? as i64), None)
+        } else if let Some(&Value::Int(lo)) = col.first() {
+            if !col.iter().enumerate().all(|(i, c)| *c == Value::Int(lo + i as i64)) {
                 return None;
             }
             let xi = self.as_int(x).ok()?;
-            let p = Expr::new(Ty::Int, ExprKind::IntBin(IntOp::Sub, xi, int_lit(lo)));
-            let hi = col.len() as i64 - 1;
-            let ok: Box<dyn Fn(Expr) -> Expr> = Box::new(move |p: Expr| {
-                and(vec![
-                    Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, p.clone(), int_lit(0))),
-                    Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, p, int_lit(hi))),
-                ])
-            });
-            return Some((p, Some(ok)));
-        }
-        let Some(Shape::Atom(univ)) = self.shape_of(x.ty).cloned() else { return None };
-        let mut table = Vec::with_capacity(univ.len());
-        for u in univ.iter() {
-            let mut pos = -1i32;
-            for (i, c) in col.iter().enumerate() {
-                if tlx_value::order::eq_tlc(c, u).ok()? && pos < 0 {
-                    pos = i as i32;
-                }
-            }
-            table.push(pos);
-        }
-        let p = Expr::new(Ty::Int, ExprKind::Lookup { x, table: table.into() });
-        let ok: Box<dyn Fn(Expr) -> Expr> = Box::new(|p| Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, p, int_lit(0))));
-        Some((p, Some(ok)))
+            (Expr::new(Ty::Int, ExprKind::IntBin(IntOp::Sub, xi, int_lit(lo))), Some(col.len() as i64 - 1))
+        } else {
+            let Shape::Atom(univ) = self.shape_of(x.ty)? else { return None };
+            let table: Vec<i32> = univ.iter().map(|u| col_pos(col, u)).collect::<Option<_>>()?;
+            (Expr::new(Ty::Int, ExprKind::Lookup { x, table: table.into() }), None)
+        };
+        let (p, b) = self.share(p);
+        let ge0 = Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, p.clone(), int_lit(0)));
+        let ok = match hi {
+            Some(hi) => and(vec![ge0, Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, p.clone(), int_lit(hi)))]),
+            None => ge0,
+        };
+        Some((p, ok, b))
+    }
+
+    /// Dispatch on a union's tag word over `(arm_index, expr)` pairs.
+    fn union_tag_if(
+        &mut self,
+        base: Expr,
+        n_arms: usize,
+        ty: Ty,
+        default: Expr,
+        cases: impl DoubleEndedIterator<Item = (usize, Expr)>,
+    ) -> Expr {
+        let tag = self.int_word(base, 0, n_arms as i64 - 1);
+        cases.rev().fold(default, |acc, (i, value)| Expr::new(ty, ExprKind::If(eq(tag.clone(), int_lit(i as i64)), value, acc)))
     }
 
     /// `[b EXCEPT !k1!k2... = val]` on an encoded `b` (the result has `b`'s
@@ -822,44 +809,39 @@ impl Lowerer<'_> {
                 return self.except_product(b, bind_b, comps, keys, val, env, st);
             }
         };
-        if self.map_parts(b.ty).is_some() {
-            let x = self.map_except(b, key, keys, val, env, st)?;
-            return Some(let_in(bind_b, x));
-        }
-        if self.sorted_map_info(b.ty).is_some() {
-            let x = self.sorted_map_except(b, key, keys, val, env, st)?;
-            return Some(let_in(bind_b, x));
-        }
-        if let Some(Shape::Seq { elem, max_len }) = self.shape_of(b.ty).cloned() {
-            let x = self.seq_except(b, key, &elem, max_len, keys, val, env, st)?;
-            return Some(let_in(bind_b, x));
-        }
-        if let (ExprKind::Const(k), Some(shape)) = (&*key.kind, self.shape_of(b.ty).cloned()) {
-            // Tuples, records, and fixed-domain functions as the interpreter
-            // treats them: a key rejected by the witness is an error; a
-            // comparable key outside the domain leaves the value unchanged;
-            // non-inert/lazy keys defer to boxed runtime EXCEPT.
-            let fail = || Expr::new(Ty::Enc(bsid), ExprKind::Fail("EXCEPT with a key of the wrong kind".into()));
-            match lookup_const_key(&shape, k) {
-                Some(ConstKeyLookup::InDomain(_)) | None => {}
-                Some(ConstKeyLookup::Absent) => return Some(let_in(bind_b, b)),
-                Some(ConstKeyLookup::TypeError) => return Some(fail()),
-                Some(ConstKeyLookup::DynamicAbsent { enum_ok: true }) => {
-                    let Shape::Fcn { dom, range, .. } = &shape else { unreachable!("DynamicAbsent is only for Shape::Fcn") };
-                    let w_off = SlotLayout::of_fixed(range, dom.len()).array_words(dom.len());
-                    let w_word = self.int_word(b.clone(), w_off, 1);
-                    return Some(let_in(bind_b, Expr::new(Ty::Enc(bsid), ExprKind::If(eq(w_word, int_lit(1)), b, fail()))));
+        let x = if self.map_parts(b.ty).is_some() {
+            self.map_except(b, key, keys, val, env, st)?
+        } else if self.sorted_map_info(b.ty).is_some() {
+            self.sorted_map_except(b, key, keys, val, env, st)?
+        } else if let Some(Shape::Seq { elem, max_len }) = self.shape_of(b.ty).cloned() {
+            self.seq_except(b, key, &elem, max_len, keys, val, env, st)?
+        } else {
+            if let (ExprKind::Const(k), Some(shape)) = (&*key.kind, self.shape_of(b.ty).cloned()) {
+                // Tuples, records, and fixed-domain functions as the interpreter
+                // treats them: a key rejected by the witness is an error; a
+                // comparable key outside the domain leaves the value unchanged;
+                // non-inert/lazy keys defer to boxed runtime EXCEPT.
+                let fail = || Expr::new(Ty::Enc(bsid), ExprKind::Fail("EXCEPT with a key of the wrong kind".into()));
+                match lookup_const_key(&shape, k) {
+                    Some(ConstKeyLookup::InDomain(_)) | None => {}
+                    Some(ConstKeyLookup::Absent) => return Some(let_in(bind_b, b)),
+                    Some(ConstKeyLookup::TypeError) => return Some(fail()),
+                    Some(ConstKeyLookup::DynamicAbsent { enum_ok: true }) => {
+                        let Shape::Fcn { dom, range, .. } = &shape else { unreachable!("DynamicAbsent is only for Shape::Fcn") };
+                        let w_off = SlotLayout::of_fixed(range, dom.len()).array_words(dom.len());
+                        let w_word = self.int_word(b.clone(), w_off, 1);
+                        return Some(let_in(bind_b, Expr::new(Ty::Enc(bsid), ExprKind::If(eq(w_word, int_lit(1)), b, fail()))));
+                    }
+                    Some(ConstKeyLookup::DynamicAbsent { enum_ok: false }) | Some(ConstKeyLookup::Defer) => return None,
                 }
-                Some(ConstKeyLookup::DynamicAbsent { enum_ok: false }) | Some(ConstKeyLookup::Defer) => return None,
             }
-        }
-        // A union of function-like arms (e.g. a snapshot that is a function or
-        // a placeholder value): the arm's tag selects the one to update.
-        if let Some(Shape::Union(_)) = self.shape_of(b.ty) {
-            let x = self.except_union(b, key, keys, val, env, st)?;
-            return Some(let_in(bind_b, x));
-        }
-        let x = self.except_at(b, key, keys, val, env, st)?;
+            // A union of function-like arms: the arm's tag selects the one to update.
+            if matches!(self.shape_of(b.ty), Some(Shape::Union(_))) {
+                self.except_union(b, key, keys, val, env, st)?
+            } else {
+                self.except_at(b, key, keys, val, env, st)?
+            }
+        };
         Some(let_in(bind_b, x))
     }
 
@@ -960,13 +942,11 @@ impl Lowerer<'_> {
             };
             arm_positions.push((i, arm_pos));
         }
-        let mut pos = int_lit(-1);
-        if !arm_positions.is_empty() {
-            let tag = self.int_word(key.clone(), 0, arms.len() as i64 - 1);
-            for (i, arm_pos) in arm_positions.into_iter().rev() {
-                pos = Expr::new(Ty::Int, ExprKind::If(eq(tag.clone(), int_lit(i as i64)), arm_pos, pos));
-            }
-        }
+        let pos = if arm_positions.is_empty() {
+            int_lit(-1)
+        } else {
+            self.union_tag_if(key.clone(), arms.len(), Ty::Int, int_lit(-1), arm_positions.into_iter())
+        };
         let (pos, bind_p) = self.share(pos);
         Some((Sel::Pos(pos, dom.len() as u32, slot), rsid, bind_p))
     }
@@ -1005,11 +985,8 @@ impl Lowerer<'_> {
             // Arm index, then the arm's encoding padded to the widest arm.
             parts.push((i, self.union_arm_coerce(&r, bsid)?));
         }
-        let tag = self.int_word(b, 0, arms.len() as i64 - 1);
-        let mut x = Expr::new(Ty::Enc(bsid), ExprKind::Fail("EXCEPT applied to a value that is not a function".into()));
-        for (i, r) in parts.into_iter().rev() {
-            x = Expr::new(Ty::Enc(bsid), ExprKind::If(eq(tag.clone(), int_lit(i as i64)), r, x));
-        }
+        let default = Expr::new(Ty::Enc(bsid), ExprKind::Fail("EXCEPT applied to a value that is not a function".into()));
+        let x = self.union_tag_if(b, arms.len(), Ty::Enc(bsid), default, parts.into_iter());
         Some(let_in(bind_k, x))
     }
 
@@ -1099,36 +1076,25 @@ impl Lowerer<'_> {
         let ssid = self.sid(&Shape::Tuple(vec![elem.clone(); max_len].into()));
         let len_word = Expr::new(Ty::Enc(lsid), ExprKind::Slice { base: b.clone(), loc: FieldLoc::Words(0) });
         let tup_slot = SlotLayout::of_fixed(elem, max_len);
-        let new = match tup_slot {
-            SlotLayout::Bits { top, .. } if top < 64 => {
-                let loc = FieldLoc::Bits(BitPos::new(1, 64 - top, top));
-                let slots = Expr::new(Ty::Enc(ssid), ExprKind::Slice { base: b.clone(), loc });
-                let upd = Expr::new(
-                    Ty::Enc(ssid),
-                    ExprKind::ExceptIndex {
-                        base: slots,
-                        arg: i.clone(),
-                        map: IndexMap::IntRange { lo: 1, n: max_len as u32 },
-                        slot: tup_slot,
-                        value: v,
-                    },
-                );
-                Expr::new(Ty::Enc(bsid), ExprKind::Pack { locs: vec![FieldLoc::Words(0), loc].into(), parts: vec![len_word, upd] })
-            }
-            SlotLayout::Words(_) | SlotLayout::Bits { .. } => {
-                let slots = Expr::new(Ty::Enc(ssid), ExprKind::Slice { base: b.clone(), loc: FieldLoc::Words(1) });
-                let upd = Expr::new(
-                    Ty::Enc(ssid),
-                    ExprKind::ExceptIndex {
-                        base: slots,
-                        arg: i.clone(),
-                        map: IndexMap::IntRange { lo: 1, n: max_len as u32 },
-                        slot,
-                        value: v,
-                    },
-                );
-                Expr::new(Ty::Enc(bsid), ExprKind::Concat(vec![len_word, upd]))
-            }
+        let (loc, upd_slot, packed) = match tup_slot {
+            SlotLayout::Bits { top, .. } if top < 64 => (FieldLoc::Bits(BitPos::new(1, 64 - top, top)), tup_slot, true),
+            SlotLayout::Words(_) | SlotLayout::Bits { .. } => (FieldLoc::Words(1), slot, false),
+        };
+        let slots = Expr::new(Ty::Enc(ssid), ExprKind::Slice { base: b.clone(), loc });
+        let upd = Expr::new(
+            Ty::Enc(ssid),
+            ExprKind::ExceptIndex {
+                base: slots,
+                arg: i.clone(),
+                map: IndexMap::IntRange { lo: 1, n: max_len as u32 },
+                slot: upd_slot,
+                value: v,
+            },
+        );
+        let new = if packed {
+            Expr::new(Ty::Enc(bsid), ExprKind::Pack { locs: vec![FieldLoc::Words(0), loc].into(), parts: vec![len_word, upd] })
+        } else {
+            Expr::new(Ty::Enc(bsid), ExprKind::Concat(vec![len_word, upd]))
         };
         let len = Expr::new(Ty::Int, ExprKind::SeqLen(b.clone()));
         let inside = and(vec![
@@ -1193,23 +1159,21 @@ impl Lowerer<'_> {
             Some(Shape::Union(arms)) if arms.iter().any(|a| matches!(a, Shape::Tuple(_) | Shape::Seq { .. })) => {
                 let arms = arms.clone();
                 let (u, bind) = self.share(s);
-                let tag = self.int_word(u.clone(), 0, arms.len() as i64 - 1);
-                let mut x = Expr::new(Ty::Int, ExprKind::Fail("Len of a non-sequence".into()));
-                for (i, a) in arms.iter().enumerate().rev() {
-                    let len = match a {
-                        Shape::Tuple(es) => int_lit(es.len() as i64),
+                let cases: Vec<(usize, Expr)> = arms
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, a)| match a {
+                        Shape::Tuple(es) => Some((i, int_lit(es.len() as i64))),
                         Shape::Seq { .. } => {
                             let asid = self.sid(a);
-                            Expr::new(
-                                Ty::Int,
-                                ExprKind::SeqLen(Expr::new(Ty::Enc(asid), ExprKind::Slice { base: u.clone(), loc: FieldLoc::Words(1) })),
-                            )
+                            let slice = Expr::new(Ty::Enc(asid), ExprKind::Slice { base: u.clone(), loc: FieldLoc::Words(1) });
+                            Some((i, Expr::new(Ty::Int, ExprKind::SeqLen(slice))))
                         }
-                        _ => continue,
-                    };
-                    x = Expr::new(Ty::Int, ExprKind::If(eq(tag.clone(), int_lit(i as i64)), len, x));
-                }
-                return let_in(bind, x);
+                        _ => None,
+                    })
+                    .collect();
+                let default = Expr::new(Ty::Int, ExprKind::Fail("Len of a non-sequence".into()));
+                return let_in(bind, self.union_tag_if(u, arms.len(), Ty::Int, default, cases.into_iter()));
             }
             _ => {}
         }
@@ -1381,21 +1345,12 @@ impl Lowerer<'_> {
             }
         };
         // A constant operand: in the other operand's encoding if it fits.
+        let encode_const = |x: Expr, sid: ShapeId| {
+            typed::const_of(&x).filter(|v| !typed::has_non_reducible_lazy_set(v)).and_then(|v| self.const_words(&v, sid)).unwrap_or(x)
+        };
         let (la, lb) = match (la.ty, lb.ty) {
-            (Ty::Enc(sid), Ty::Val) => {
-                let lb = typed::const_of(&lb)
-                    .filter(|v| !typed::has_non_reducible_lazy_set(v))
-                    .and_then(|v| self.const_words(&v, sid))
-                    .unwrap_or(lb);
-                (la, lb)
-            }
-            (Ty::Val, Ty::Enc(sid)) => {
-                let la = typed::const_of(&la)
-                    .filter(|v| !typed::has_non_reducible_lazy_set(v))
-                    .and_then(|v| self.const_words(&v, sid))
-                    .unwrap_or(la);
-                (la, lb)
-            }
+            (Ty::Enc(sid), Ty::Val) => (la, encode_const(lb, sid)),
+            (Ty::Val, Ty::Enc(sid)) => (encode_const(la, sid), lb),
             _ => (la, lb),
         };
         if self.is_ref(la.ty) || self.is_ref(lb.ty) {
@@ -1476,6 +1431,16 @@ impl Lowerer<'_> {
         let x = self.expr(x, env, st);
         self.val_op(B::Append, vec![s, x])
     }
+}
+
+fn col_pos(col: &[Value], v: &Value) -> Option<i32> {
+    let mut pos = -1i32;
+    for (i, c) in col.iter().enumerate() {
+        if tlx_value::order::eq_tlc(c, v).ok()? && pos < 0 {
+            pos = i as i32;
+        }
+    }
+    Some(pos)
 }
 
 pub(super) fn has_dyn_or_ref(s: &Shape) -> bool {

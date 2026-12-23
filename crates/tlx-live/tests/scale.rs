@@ -1,9 +1,7 @@
 //! Scale smoke test: a large graph must be checked in reasonable time.
 //! `TLX_LIVE_SCALE=<states>` overrides the size (default 200_000).
 
-mod common;
-
-use common::*;
+use crate::common::*;
 use std::time::Instant;
 use tlx_live::{check_lasso, Bits, Graph, Ltl};
 

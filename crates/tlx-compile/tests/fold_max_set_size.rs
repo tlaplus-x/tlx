@@ -3,8 +3,8 @@
 //! own test binary because `tlx_value::limits::set_max_set_size` mutates
 //! process-wide state.
 
-#[path = "support/backends.rs"]
-mod backends;
+#[allow(dead_code, reason = "isolated test binary only uses support::backends")]
+mod support;
 
 use std::sync::Arc;
 
@@ -116,7 +116,7 @@ Inv == {inv_expr}
         assert_eq!(interp.outcome, Outcome::Ok, "{label}: expected interpreter Ok");
     }
     for paranoid in [false, true] {
-        for (backend, settings) in backends::backends(paranoid) {
+        for (backend, settings) in support::backends(paranoid) {
             let model = EncModel::new(base.clone(), h.layout.clone(), vec![], &settings);
             let got = explore(&model, &opts);
             if expect_err {

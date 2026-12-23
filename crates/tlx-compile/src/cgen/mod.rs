@@ -36,7 +36,7 @@ use tlx_layout::Shape;
 
 use crate::enc::mixed::RegionCtx;
 use crate::ir::*;
-use crate::native_plan::{NativePlan, PredMode, PredPrefix, PrefixCutoff, RegionCursor, StackBudget};
+use crate::native_plan::{NativePlan, PredMode, PredPrefix, RegionCursor, StackBudget};
 use crate::types::Typing;
 
 /// Return code of a generated function that is not implemented natively.
@@ -608,34 +608,21 @@ impl<'a> CGen<'a> {
     /// followed by `PrefixCutoff::Whole` or `PrefixCutoff::Leading(n)`) without
     /// speculative re-probing, reporting an emission error if C cannot honor it.
     fn pred_prefix_planned(&mut self, e: &Expr, prefix: PredPrefix) -> R<String> {
+        use crate::native_plan::PredPrefixTarget;
+        let (lets, target) = prefix.unwrap_lets_and_arms(e).map_err(|m| Unsupported(m.into()))?;
         let mut out = String::new();
-        if prefix.let_depth > 0 {
-            let ExprKind::Let { temp: t, value, body } = &*e.kind else {
-                return no("planned predicate prefix expected Let");
-            };
+        for (t, value) in &lets {
             let ct = self.c_ty(value.ty)?;
             let v = self.expr(value)?;
             out.push_str(&format!("  {{ {ct} {} = {v};\n", temp(*t)));
-            let inner = PredPrefix { let_depth: prefix.let_depth - 1, cutoff: prefix.cutoff };
-            out.push_str(&self.pred_prefix_planned(body, inner)?);
-            out.push_str("  }\n");
-            return Ok(out);
         }
-        match prefix.cutoff {
-            PrefixCutoff::Whole => {
-                let c = self.bool_expr(e)?;
-                Ok(format!("  return ({c}) ? 1 : 0;\n"))
+        match target {
+            PredPrefixTarget::Whole(body) => {
+                let c = self.bool_expr(body)?;
+                out.push_str(&format!("  return ({c}) ? 1 : 0;\n"));
             }
-            PrefixCutoff::Leading(decided) => {
-                let (and, xs) = match &*e.kind {
-                    ExprKind::And(xs) => (true, xs),
-                    ExprKind::Or(xs) => (false, xs),
-                    _ => return no("planned predicate prefix expected And/Or"),
-                };
-                if decided == 0 || decided > xs.len() {
-                    return no("planned predicate prefix cutoff out of range");
-                }
-                for x in &xs[..decided] {
+            PredPrefixTarget::Leading { and, arms } => {
+                for x in arms {
                     let c = self.bool_expr(x)?;
                     if and {
                         out.push_str(&format!("  if (!({c})) return 0;\n"));
@@ -644,9 +631,12 @@ impl<'a> CGen<'a> {
                     }
                 }
                 out.push_str("  return TLX_UNSUPPORTED;\n");
-                Ok(out)
             }
         }
+        for _ in 0..lets.len() {
+            out.push_str("  }\n");
+        }
+        Ok(out)
     }
 
     fn words(&self, sid: ShapeId) -> usize {
