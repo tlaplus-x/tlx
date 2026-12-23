@@ -1,53 +1,27 @@
 //! Regression tests for canonical `.cfg` binding, override, arity, and
 //! `sym_totality` / `ordered` resolution.
 
+use super::{
+    load_spec, model_groups, phase_projection_with_spec, root_call, std_roots, symmetry_certificate, symmetry_certificate_with_spec,
+    symmetry_projection_certificate_with_spec, verify_lean, verify_lean_rejects as verify_lean_mutation_rejected_if_available,
+};
 use tlx_front::cfg::parse_cfg;
 use tlx_sema::{
-    hir::{Expr, ExprKind, OpRef, RootSymbol, VarId},
+    hir::VarId,
     optimize::{
-        cfg_constants_supported, cfg_constants_supported_with_value_defs, ordered_projection, phase_projection_with_spec,
-        subgroup_symmetry_certificate_with_spec, symmetry_certificate, symmetry_certificate_with_spec,
-        symmetry_projection_certificate_with_spec, symmetry_view_certificate_with_spec, threshold_counter_projection_with_spec, CheckSpec,
-        SymGroup, SymSubgroup,
+        cfg_constants_supported, cfg_constants_supported_with_value_defs, ordered_projection_with_spec,
+        subgroup_symmetry_certificate_with_spec_and_layout_with_oracle, symmetry_view_certificate_with_typed_groups,
+        threshold_counter_projection_with_spec, CheckSpec, SymGroup, SymSubgroup,
     },
     CfgNameError, CfgSubstError, Program,
 };
-
-const RULES_LEAN: &str = include_str!("../src/optimize/Rules.lean");
 
 /// Verify a generated Lean certificate with real `lean` + `#print axioms`
 /// (accepting only standard Lean axioms `propext`, `Classical.choice`, `Quot.sound`).
 fn verify_lean_if_available(label: &str, cert: &str, expected_theorems: &[&str]) {
     assert!(!cert.contains("defSubstModelHIR"), "{label}: vacuous model HIR window must not be emitted");
     assert!(!cert.contains("def_subst_model_slice"), "{label}: vacuous model slice must not be emitted");
-    let standalone = format!("{RULES_LEAN}\n{cert}");
-    tlx_testkit::lean::verify_standalone_if_available(label, &standalone, expected_theorems);
-}
-
-fn verify_lean_mutation_rejected_if_available(label: &str, mutated_cert: &str) {
-    let standalone = format!("{RULES_LEAN}\n{mutated_cert}");
-    tlx_testkit::lean::verify_mutation_rejected_if_available(label, &standalone);
-}
-
-fn load_spec(files: &[(&str, &str)], root: &str) -> Program {
-    let dir = tlx_testkit::TempDir::new("sema-cfg-overrides");
-    let mut root_path = None;
-    for (name, src) in files {
-        let p = dir.write(name, src);
-        if *name == root {
-            root_path = Some(p);
-        }
-    }
-    let mut prog = Program::load(&root_path.expect("root file"), &[]).unwrap();
-    prog.resolve_all_root();
-    prog
-}
-
-fn root_call(prog: &mut Program, name: &str) -> Expr {
-    let Some(RootSymbol::Def(id)) = prog.lookup_root(name) else {
-        panic!("missing root def {name}");
-    };
-    Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, prog.defs[id.idx()].span)
+    verify_lean(label, cert, expected_theorems);
 }
 
 #[test]
@@ -66,35 +40,23 @@ Next == owner' \in Proc /\ Flag
 Inv == owner \in Proc
 ====
 "#;
-    let mut prog = load_spec(&[("Helper.tla", helper), ("AnonInstOvr.tla", main)], "AnonInstOvr.tla");
-    let init = root_call(&mut prog, "Init");
-    let next = root_call(&mut prog, "Next");
-    let inv = root_call(&mut prog, "Inv");
+    let prog = load_spec(&[("Helper.tla", helper), ("AnonInstOvr.tla", main)], "AnonInstOvr.tla");
 
     // Baseline without overrides certifies.
-    let cfg_plain = parse_cfg("CONSTANT Proc = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
     assert!(
-        symmetry_certificate(&prog, &cfg_plain, &init, &next, std::slice::from_ref(&inv), &[vec!["p1".into(), "p2".into()]]).is_some(),
+        cert_for(&prog, "CONSTANT Proc = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n", "Inv").is_some(),
         "baseline without override should certify"
     );
 
-    // A value assignment on an operator imported via anonymous INSTANCE is a
-    // zero-arity root definition the runtime binds (`bind_value`), so the
-    // certified lowering replaces it with the configured literal.
-    let cfg_val = parse_cfg("CONSTANT Proc = {p1, p2}\nCONSTANT Flag = FALSE\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
-    let cert = symmetry_certificate(&prog, &cfg_val, &init, &next, std::slice::from_ref(&inv), &[vec!["p1".into(), "p2".into()]])
-        .expect("zero-arity Def = value on an anonymous-INSTANCE operator must certify");
-    assert!(cert.contains("def_subst_bindings_match"), "value-override obligation missing");
-    assert!(cert.contains("certificate_with_overrides"), "value-override certificate missing");
-
-    // A pure substitution of an operator imported via anonymous INSTANCE is
-    // what the runtime applies (`bind_cfg` looks it up in root scope), so the
-    // certified lowering follows the replacement and records the obligation.
-    let cfg_subst = parse_cfg("CONSTANT Proc = {p1, p2}\nCONSTANT Flag <- BadFlag\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
-    let cert = symmetry_certificate(&prog, &cfg_subst, &init, &next, std::slice::from_ref(&inv), &[vec!["p1".into(), "p2".into()]])
-        .expect("pure anonymous-INSTANCE substitution must certify the applied replacement");
-    assert!(cert.contains("def_subst_bindings_match"), "override obligation missing");
-    assert!(cert.contains("certificate_with_overrides"), "override certificate missing");
+    // Value assignment and pure substitution on an anonymous-INSTANCE operator both certify.
+    for (label, cfg_src) in [
+        ("value", "CONSTANT Proc = {p1, p2}\nCONSTANT Flag = FALSE\nINIT Init\nNEXT Next\nINVARIANT Inv\n"),
+        ("subst", "CONSTANT Proc = {p1, p2}\nCONSTANT Flag <- BadFlag\nINIT Init\nNEXT Next\nINVARIANT Inv\n"),
+    ] {
+        let cert = cert_for(&prog, cfg_src, "Inv").unwrap_or_else(|| panic!("anonymous-INSTANCE {label} override must certify"));
+        assert!(cert.contains("def_subst_bindings_match"), "{label}: override obligation missing");
+        assert!(cert.contains("certificate_with_overrides"), "{label}: override certificate missing");
+    }
 }
 
 #[test]
@@ -114,22 +76,14 @@ Next == owner' \in Proc /\ M!Flag
 Inv == owner \in Proc
 ====
 "#;
-    let mut prog = load_spec(&[("SubMod.tla", sub), ("NamedInstOvr.tla", main)], "NamedInstOvr.tla");
-    let init = root_call(&mut prog, "Init");
-    let next = root_call(&mut prog, "Next");
-    let inv = root_call(&mut prog, "Inv");
+    let prog = load_spec(&[("SubMod.tla", sub), ("NamedInstOvr.tla", main)], "NamedInstOvr.tla");
 
-    // Overriding `Flag` (defined only inside named INSTANCE `M`) must be rejected.
-    let cfg_ovr = parse_cfg("CONSTANT Proc = {p1, p2}\nCONSTANT Flag <- BadFlag\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
     assert!(
-        symmetry_certificate(&prog, &cfg_ovr, &init, &next, std::slice::from_ref(&inv), &[vec!["p1".into(), "p2".into()]]).is_none(),
+        cert_for(&prog, "CONSTANT Proc = {p1, p2}\nCONSTANT Flag <- BadFlag\nINIT Init\nNEXT Next\nINVARIANT Inv\n", "Inv").is_none(),
         "must reject .cfg subst override of named INSTANCE operator"
     );
-
-    // Binding root `CONSTANT Proc` even though `SubMod` also defines `Proc` is NOT an override.
-    let cfg_plain = parse_cfg("CONSTANT Proc = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
     assert!(
-        symmetry_certificate(&prog, &cfg_plain, &init, &next, std::slice::from_ref(&inv), &[vec!["p1".into(), "p2".into()]]).is_some(),
+        cert_for(&prog, "CONSTANT Proc = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT Inv\n", "Inv").is_some(),
         "root CONSTANT sharing a name with a named-instance def must still certify"
     );
 }
@@ -145,13 +99,9 @@ Next == LET Hidden == 1 IN owner' \in Proc /\ N = Hidden
 Inv == owner \in Proc
 ====
 "#;
-    let mut prog = load_spec(&[("LetSubstTarget.tla", let_spec)], "LetSubstTarget.tla");
-    let init = root_call(&mut prog, "Init");
-    let next = root_call(&mut prog, "Next");
-    let inv = root_call(&mut prog, "Inv");
-    let cfg = parse_cfg("CONSTANT Proc = {p1, p2}\nCONSTANT N <- Hidden\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let prog = load_spec(&[("LetSubstTarget.tla", let_spec)], "LetSubstTarget.tla");
     assert!(
-        symmetry_certificate(&prog, &cfg, &init, &next, &[inv], &[vec!["p1".into(), "p2".into()]]).is_none(),
+        cert_for(&prog, "CONSTANT Proc = {p1, p2}\nCONSTANT N <- Hidden\nINIT Init\nNEXT Next\nINVARIANT Inv\n", "Inv").is_none(),
         "must not resolve ConstBinding::Subst to a LET definition"
     );
 
@@ -166,13 +116,9 @@ Next == f' = [p \in Proc |-> IF p \in C THEN 1 ELSE 1] /\ 1 \in (1..C)
 Inv == \A p \in Proc : f[p] = 1
 ====
 "#;
-    let mut prog = load_spec(&[("CycSubst.tla", cyc_spec)], "CycSubst.tla");
-    let init = root_call(&mut prog, "Init");
-    let next = root_call(&mut prog, "Next");
-    let inv = root_call(&mut prog, "Inv");
-    let cfg = parse_cfg("CONSTANT Proc = {p1, p2}\nCONSTANT C <- Cyc\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let prog = load_spec(&[("CycSubst.tla", cyc_spec)], "CycSubst.tla");
     assert!(
-        symmetry_certificate(&prog, &cfg, &init, &next, &[inv], &[vec!["p1".into(), "p2".into()]]).is_none(),
+        cert_for(&prog, "CONSTANT Proc = {p1, p2}\nCONSTANT C <- Cyc\nINIT Init\nNEXT Next\nINVARIANT Inv\n", "Inv").is_none(),
         "cyclic ConstInfo::Subst must terminate cleanly and fail closed"
     );
 }
@@ -191,13 +137,11 @@ Next == ver' = ver + 1 /\ \A x \in S : (flag' = flag /\ UNCHANGED flag)
 Inv == flag = 0
 ====
 "#;
-    let mut prog = load_spec(&[("DupConstEmptyFrame.tla", spec)], "DupConstEmptyFrame.tla");
-    let init = root_call(&mut prog, "Init");
-    let next = root_call(&mut prog, "Next");
-    let inv = root_call(&mut prog, "Inv");
+    let prog = load_spec(&[("DupConstEmptyFrame.tla", spec)], "DupConstEmptyFrame.tla");
+    let [init, next, inv] = std_roots(&prog);
     let cfg = parse_cfg("CONSTANT S = {1}\nCONSTANT S = {}\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
     assert!(
-        ordered_projection(&prog, &cfg, &init, &next, &[inv]).is_none(),
+        ordered_projection_with_spec(&prog, &cfg, &init, &next, CheckSpec::invariants_only(&[inv])).is_none(),
         "ordered_projection must not lift UNCHANGED out of a vacuously empty last-bound constant set"
     );
 }
@@ -274,17 +218,10 @@ Next == UNCHANGED x
 
 fn cert_for(prog: &Program, cfg_src: &str, inv_name: &str) -> Option<String> {
     let cfg = parse_cfg(cfg_src).unwrap();
-    let init = root_call_prog(prog, "Init");
-    let next = root_call_prog(prog, "Next");
-    let inv = root_call_prog(prog, inv_name);
+    let init = root_call(prog, "Init");
+    let next = root_call(prog, "Next");
+    let inv = root_call(prog, inv_name);
     symmetry_certificate(prog, &cfg, &init, &next, std::slice::from_ref(&inv), &[vec!["p1".into(), "p2".into()]])
-}
-
-fn root_call_prog(prog: &Program, name: &str) -> Expr {
-    let Some(RootSymbol::Def(id)) = prog.lookup_resolved_root(name) else {
-        panic!("missing root def {name}");
-    };
-    Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, prog.defs[id.idx()].span)
 }
 
 #[test]
@@ -370,14 +307,8 @@ Inv == Orig(0) /\ x >= 0
 }
 
 fn certify(name: &str, tla: &str, cfg: &str, groups: &[Vec<String>]) -> Option<String> {
-    let dir = tlx_testkit::TempDir::new("cfg-value-override");
-    let path = dir.write(&format!("{name}.tla"), tla);
-    let mut p = Program::load(&path, &[]).unwrap();
-    p.resolve_all_root();
-    let roots = ["Init", "Next", "Inv"].map(|root| {
-        let Some(RootSymbol::Def(id)) = p.lookup_root(root) else { panic!("missing {root}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    });
+    let p = super::load_single(name, tla);
+    let roots = ["Init", "Next", "Inv"].map(|root| root_call(&p, root));
     symmetry_certificate(&p, &parse_cfg(cfg).unwrap(), &roots[0], &roots[1], &roots[2..], groups)
 }
 
@@ -547,17 +478,7 @@ fn fixed_atom_stratified_k_subsets_certify() {
 fn stratified_k_subsets_reject_broken_strata() {
     let groups = [vec!["v1".to_string(), "v2".to_string()], vec!["a1".to_string(), "a2".to_string(), "a3".to_string()]];
     let replace = |from: &str, to: &str| FIXED_ATOM_CFG.replace(from, to);
-    let certify_with = |cfg: &str| {
-        let dir = tlx_testkit::TempDir::new("cfg-k-subset-neg");
-        let path = dir.write("FixedAtomSubsets.tla", FIXED_ATOM_TLA);
-        let mut p = Program::load(&path, &[]).unwrap();
-        p.resolve_all_root();
-        let roots = ["Init", "Next", "Inv"].map(|root| {
-            let Some(RootSymbol::Def(id)) = p.lookup_root(root) else { panic!("missing {root}") };
-            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-        });
-        symmetry_certificate(&p, &parse_cfg(cfg).unwrap(), &roots[0], &roots[1], &roots[2..], &groups)
-    };
+    let certify_with = |cfg: &str| certify("FixedAtomSubsets", FIXED_ATOM_TLA, cfg, &groups);
     // Baseline.
     assert!(certify_with(FIXED_ATOM_CFG).is_some(), "baseline must certify");
     // Omitting `{a2, a3, fa1}` leaves the `{fa1}` stratum short of the exact
@@ -601,10 +522,10 @@ StateBound == \A p \in Proc : r[p].pc \in {"idle", "busy"}
     let field_cfg_src = "CONSTANTS\n  Proc = {p1, p2}\n  Allow <- AllowReal\nINIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT StateBound\n";
     let field_prog = load_spec(&[("FieldSymOverride.tla", field_tla)], "FieldSymOverride.tla");
     let field_cfg = parse_cfg(field_cfg_src).unwrap();
-    let f_init = root_call_prog(&field_prog, "Init");
-    let f_next = root_call_prog(&field_prog, "Next");
-    let f_inv = [root_call_prog(&field_prog, "Inv")];
-    let f_constraint = [root_call_prog(&field_prog, "StateBound")];
+    let f_init = root_call(&field_prog, "Init");
+    let f_next = root_call(&field_prog, "Next");
+    let f_inv = [root_call(&field_prog, "Inv")];
+    let f_constraint = [root_call(&field_prog, "StateBound")];
     let f_spec = CheckSpec { invariants: &f_inv, constraints: &f_constraint, ..CheckSpec::default() };
     let proj = phase_projection_with_spec(&field_prog, &field_cfg, &f_init, &f_next, f_spec)
         .expect("constrained field projection with override must derive");
@@ -647,10 +568,10 @@ StateBound == owner \in Proc /\ count \in Nat
     let thresh_cfg_src = "CONSTANTS\n  Proc = {p1, p2}\n  IncOk <- IncOkReal\nINIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT StateBound\n";
     let thresh_prog = load_spec(&[("ThresholdSymOverride.tla", thresh_tla)], "ThresholdSymOverride.tla");
     let thresh_cfg = parse_cfg(thresh_cfg_src).unwrap();
-    let t_init = root_call_prog(&thresh_prog, "Init");
-    let t_next = root_call_prog(&thresh_prog, "Next");
-    let t_inv = [root_call_prog(&thresh_prog, "Inv")];
-    let t_constraint = [root_call_prog(&thresh_prog, "StateBound")];
+    let t_init = root_call(&thresh_prog, "Init");
+    let t_next = root_call(&thresh_prog, "Next");
+    let t_inv = [root_call(&thresh_prog, "Inv")];
+    let t_constraint = [root_call(&thresh_prog, "StateBound")];
     let t_spec = CheckSpec { invariants: &t_inv, constraints: &t_constraint, ..CheckSpec::default() };
     let t_proj = threshold_counter_projection_with_spec(&thresh_prog, &thresh_cfg, &t_init, &t_next, t_spec)
         .expect("constrained threshold projection with override must derive");
@@ -697,10 +618,10 @@ StateBound == step <= Limit
         "CONSTANTS\n  Proc = {p1, p2}\n  Limit <- MaxVal\n  Ok <- OkBound\nINIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT StateBound\n",
     )
     .unwrap();
-    let init = root_call_prog(&prog, "Init");
-    let next = root_call_prog(&prog, "Next");
-    let inv = [root_call_prog(&prog, "Inv")];
-    let constraint = [root_call_prog(&prog, "StateBound")];
+    let init = root_call(&prog, "Init");
+    let next = root_call(&prog, "Next");
+    let inv = [root_call(&prog, "Inv")];
+    let constraint = [root_call(&prog, "StateBound")];
     let spec = CheckSpec { invariants: &inv, constraints: &constraint, ..CheckSpec::default() };
     let groups = [vec!["p1".to_string(), "p2".to_string()]];
     let cert = symmetry_certificate_with_spec(&prog, &cfg, &init, &next, spec, &groups)
@@ -845,16 +766,16 @@ INIT Init
 NEXT Next
 INVARIANT Inv
 ";
-    let mut prog = load_spec(&[("Nano.tla", nano), ("MCNano.tla", mc_nano)], "MCNano.tla");
+    let prog = load_spec(&[("Nano.tla", nano), ("MCNano.tla", mc_nano)], "MCNano.tla");
     let cfg = parse_cfg(cfg_src).unwrap();
     assert!(
         cfg_constants_supported_with_value_defs(&prog, &cfg),
         "module-scoped [Nano] value + subst overrides must pass cfg_constants_supported_with_value_defs"
     );
 
-    let init = root_call(&mut prog, "Init");
-    let next = root_call(&mut prog, "Next");
-    let inv = root_call(&mut prog, "Inv");
+    let init = root_call(&prog, "Init");
+    let next = root_call(&prog, "Next");
+    let inv = root_call(&prog, "Inv");
     let groups = [vec!["n1".into(), "n2".into()], vec!["sk1".into(), "sk2".into()], vec!["pk1".into(), "pk2".into()]];
 
     // 1. EquivSym without View certifies Aut(Node, PrivateKey, PublicKey) and emits `[Nano]` obligations.
@@ -883,16 +804,17 @@ INVARIANT Inv
 
     // 2. Full-tuple View certifies identically on the same MCNano fixture.
     let retained: Vec<VarId> = (0..prog.vars.len()).map(|i| VarId(i as u32)).collect();
-    let view_cert = symmetry_view_certificate_with_spec(
+    let view_cert = symmetry_view_certificate_with_typed_groups(
         &prog,
         &cfg,
         &init,
         &next,
         CheckSpec::invariants_only(std::slice::from_ref(&inv)),
-        &groups,
+        &model_groups(&groups),
         &retained,
         init.span,
     )
+    .map(|c| c.lean)
     .expect("MCNano with full-tuple View must certify");
     assert_eq!(view_cert, cert, "full-tuple View should reuse the exact EquivSym certificate");
 
@@ -905,8 +827,17 @@ INVARIANT Inv
         ],
         generators: vec![vec![vec![1, 0], vec![1, 0], vec![1, 0]]],
     };
-    let sub_cert = subgroup_symmetry_certificate_with_spec(&prog, &cfg, &init, &next, CheckSpec::invariants_only(&[inv]), &coupled)
-        .expect("MCNano with [Nano] overrides must certify SubgroupSym");
+    let sub_cert = subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
+        &prog,
+        &cfg,
+        &init,
+        &next,
+        CheckSpec::invariants_only(&[inv]),
+        &coupled,
+        None,
+    )
+    .map(|c| c.certificate)
+    .expect("MCNano with [Nano] overrides must certify SubgroupSym");
     assert!(sub_cert.contains("[Nano]NoHash") && sub_cert.contains("[Nano]CalculateHash"));
     verify_lean_if_available(
         "module-scoped-mc-nano-subgroup",
@@ -963,10 +894,10 @@ Next == N!Next
 Inv == N!Inv
 ====
 "#;
-    let mut prog = load_spec(&[("NanoNeg.tla", nano), ("MCNanoNeg.tla", mc)], "MCNanoNeg.tla");
-    let init = root_call(&mut prog, "Init");
-    let next = root_call(&mut prog, "Next");
-    let inv = root_call(&mut prog, "Inv");
+    let prog = load_spec(&[("NanoNeg.tla", nano), ("MCNanoNeg.tla", mc)], "MCNanoNeg.tla");
+    let init = root_call(&prog, "Init");
+    let next = root_call(&prog, "Next");
+    let inv = root_call(&prog, "Inv");
     let hash_group = [vec!["h1".into(), "h2".into()]];
 
     // (a) [NanoNeg] NoHash bound to a moved symmetric element `h1` breaks equivariance -> refused.
@@ -1050,15 +981,15 @@ Next == \E n \in Node : x' = P(n)!Val
 Inv == x \in Node
 ====
 "#;
-    let mut p_prog = load_spec(&[("ParamSub.tla", param_sub), ("ParamRoot.tla", param_root)], "ParamRoot.tla");
+    let p_prog = load_spec(&[("ParamSub.tla", param_sub), ("ParamRoot.tla", param_root)], "ParamRoot.tla");
     let p_cfg = parse_cfg("CONSTANTS\n  Node = {n1, n2}\n  Val = [ParamSub] FixedVal\nINIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
     assert!(
         !cfg_constants_supported_with_value_defs(&p_prog, &p_cfg),
         "module-scoped override on parameterized-instance symbol must be refused"
     );
-    let p_init = root_call(&mut p_prog, "Init");
-    let p_next = root_call(&mut p_prog, "Next");
-    let p_inv = root_call(&mut p_prog, "Inv");
+    let p_init = root_call(&p_prog, "Init");
+    let p_next = root_call(&p_prog, "Next");
+    let p_inv = root_call(&p_prog, "Inv");
     assert!(
         symmetry_certificate_with_spec(
             &p_prog,

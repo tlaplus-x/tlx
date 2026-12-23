@@ -11,7 +11,6 @@
 //! while preserving empty-witness `CHOOSE` errors (`none`) and refusing partial/unsound choices.
 
 mod domain_infer;
-pub(in crate::optimize::phase) use domain_infer::expr_has_choose;
 mod expressions;
 mod invariant;
 mod keyed_fd;
@@ -20,15 +19,15 @@ mod pure_expr;
 mod step;
 
 use super::domain::{Atom, Domain, Domains, Locals};
-use super::sym_groups::{expr_mentions_moved_str_or_field, ActionKeyRef, FixedAtomInterner, GroupInfo, GroupMask, KeyRef};
 use super::sym_norm::SymNormalizer;
 use super::{
-    expr_alpha_eq_with_bindings, max_local, mentions_any_local, mentions_any_var, mentions_free_local, mentions_local, variable, Branch,
+    expr_alpha_eq_with_bindings, expr_has_choose, max_local, mentions_any_local, mentions_any_var, mentions_free_local, mentions_local,
+    variable, Branch,
 };
 use crate::{builtins::Builtin as B, hir::*, Program};
 use domain_infer::{
-    classify_var, collect_projected_fields, exact_k_subset_family, group_mask_exact, independent, mask_atoms_domain, split_branches,
-    validate_typed_groups, VarShape,
+    classify_var, collect_projected_fields, exact_k_subset_family, expr_mentions_moved_str_or_field, group_mask_exact, independent,
+    mask_atoms_domain, split_branches, validate_typed_groups, ActionKeyRef, FixedAtomInterner, GroupInfo, GroupMask, KeyRef, VarShape,
 };
 use invariant::{FlagInitKind, InvPlan, MsgInitKind};
 use pure_expr::AuxScope;
@@ -68,36 +67,9 @@ struct Emitter<'a> {
     req_uniform_msgs: BTreeSet<usize>,
 }
 
-/// Generate a connected `ChooseSymCertificate.lean` proof for a disjoint product
-/// of full permutation groups on a `CHOOSE`-bearing model. Returns `None` if no
-/// `CHOOSE` is used or if any choice, invariant, or operation is unsupported.
-pub fn choose_symmetry_certificate(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    observations: &[Expr],
-    raw_groups: &[Vec<String>],
-) -> Option<String> {
-    choose_symmetry_certificate_with_spec(program, cfg, init, next, super::CheckSpec::invariants_only(observations), raw_groups)
-}
-
-/// Generate a connected `ChooseSymCertificate.lean` proof covering invariants,
-/// init properties, state constraints, action constraints, and action properties.
-pub fn choose_symmetry_certificate_with_spec(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: super::CheckSpec<'_>,
-    raw_groups: &[Vec<String>],
-) -> Option<String> {
-    let typed = super::model_groups(raw_groups);
-    choose_symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, &typed).map(|c| c.lean)
-}
-
-/// Typed-group counterpart of [`choose_symmetry_certificate_with_spec`] supporting
-/// both `Model` and opaque `Str` scalarset groups.
+/// Generate a connected `ChooseSymCertificate.lean` or `KeyedChooseEquivCertificate.lean`
+/// proof covering invariants, init properties, state constraints, action constraints,
+/// and action properties for typed `Model` and opaque `Str` scalarset groups.
 pub fn choose_symmetry_certificate_with_typed_groups(
     program: &Program,
     cfg: &Config,
@@ -232,14 +204,6 @@ fn certify_classic(
     norm.attach_const_subst(e.finish(&initial, &init_branches, &steps, norm_spec)?)
 }
 
-fn count_unchanged_var(e: &Expr, v: VarId) -> usize {
-    match &*e.kind {
-        ExprKind::Var(x) => usize::from(*x == v),
-        ExprKind::Tuple(es) => es.iter().map(|x| count_unchanged_var(x, v)).sum(),
-        _ => 0,
-    }
-}
-
 impl Emitter<'_> {
     fn is_non_core(&self, v: VarId) -> bool {
         !matches!(self.shapes[v.idx()], VarShape::Core)
@@ -324,7 +288,7 @@ impl Emitter<'_> {
                     ins.push((idx, args[1].clone()));
                 }
                 ExprKind::Builtin { op: B::Unchanged, args } if primed && args.len() == 1 => {
-                    unchanged += count_unchanged_var(&args[0], v);
+                    unchanged += super::unchanged(&args[0], v);
                 }
                 _ => {}
             }
@@ -381,7 +345,7 @@ impl Emitter<'_> {
                     }
                     if let [(idx, rhs)] = eqs.as_slice() {
                         let _ = self.choice_slot_expr(rhs, mask, has_fixed, &keys, &aux)?;
-                        if self.contains_any_choose(rhs) {
+                        if expr_has_choose(rhs) {
                             return None;
                         }
                         consumed_terms[*idx] = true;
@@ -555,7 +519,7 @@ impl Emitter<'_> {
             // witness may occur free in message initialization fields.
             if mentions_free_local(fexpr, None)
                 || self.mentions_non_core(fexpr)
-                || self.contains_any_choose(fexpr)
+                || expr_has_choose(fexpr)
                 || expr_mentions_moved_str_or_field(fexpr, self.all_keys)
                 || !independent(&self.eval_expr_domain(fexpr, &Locals::new()), self.all_keys)
             {

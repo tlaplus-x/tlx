@@ -2,19 +2,20 @@
 //! retained payloads and field presence, never absolute time or timestamp ages.
 use std::fmt::Write;
 
-mod decisions;
 mod filters;
 mod history;
 
+use super::super::{domain::Locals, is_short_circuit_hoist_barrier, visit_except_hoist_children, ExceptChild, ExceptPos};
 use super::{binding, clock_transfer, variable, Atom, Branch, Domain, Proof};
 use crate::{builtins::Builtin as B, hir::*, optimize::lean::literal, visit};
 
-pub(super) fn emit(
-    proof: &Proof<'_>,
+pub(super) fn emit<'a>(
+    proof: &'a Proof<'_>,
     initial: &[Branch],
     steps: &[Branch],
     spec: super::super::CheckSpec<'_>,
-    history: Option<&super::super::history::Candidate>,
+    history: Option<&'a super::super::history::Candidate>,
+    totality: Option<&'a super::super::sym_totality::TotalityChecker<'a>>,
 ) -> Option<super::super::OpenCert> {
     let mut slots = vec![];
     for (i, stamp) in proof.stamps.iter().enumerate() {
@@ -31,7 +32,9 @@ pub(super) fn emit(
         slots,
         atoms: vec![],
         scope: vec![],
+        branch_locals: Locals::new(),
         history: history.map(|h| super::super::history::lean::Emitter::new(h.var, &h.monitors)),
+        totality,
         remaining: 100_000,
     };
     let history_code = e.history_code(initial, steps)?;
@@ -121,7 +124,9 @@ struct Emitter<'a, 'd> {
     slots: Vec<(usize, Atom)>,
     atoms: Vec<String>,
     scope: Vec<(LocalId, Atom)>,
+    branch_locals: Locals,
     history: Option<super::super::history::lean::Emitter<'a>>,
+    totality: Option<&'a super::super::sym_totality::TotalityChecker<'a>>,
     remaining: usize,
 }
 impl Emitter<'_, '_> {
@@ -205,7 +210,36 @@ impl Emitter<'_, '_> {
         Some(if observation { format!("sem.observe {id} c p") } else { format!("sem.test {id} c d p choice.2") })
     }
 
+    fn with_branch_locals<R>(&mut self, bounds: &[Bound], f: impl FnOnce(&mut Self) -> R) -> R {
+        struct Guard<'e, 'a, 'd> {
+            emitter: &'e mut Emitter<'a, 'd>,
+            prev: Locals,
+        }
+        impl Drop for Guard<'_, '_, '_> {
+            fn drop(&mut self) {
+                self.emitter.branch_locals = std::mem::take(&mut self.prev);
+            }
+        }
+        let mut locals = Locals::new();
+        for bound in bounds {
+            if let BoundVars::Many(ids) = &bound.vars {
+                if let Domain::Set(elem) = self.proof.domains.value(&bound.set, &locals) {
+                    for &id in ids {
+                        locals.insert(id, (*elem).clone());
+                    }
+                }
+            }
+        }
+        let prev = std::mem::replace(&mut self.branch_locals, locals);
+        let guard = Guard { emitter: self, prev };
+        f(guard.emitter)
+    }
+
     fn branch(&mut self, b: &Branch, primed: bool) -> Option<(String, Vec<String>, bool)> {
+        self.with_branch_locals(&b.bounds, |this| this.branch_inner(b, primed))
+    }
+
+    fn branch_inner(&mut self, b: &Branch, primed: bool) -> Option<(String, Vec<String>, bool)> {
         let tick = primed && clock_transfer(&binding(b, self.proof.clock, true)?, self.proof.clock)?;
         let mut tests = vec![];
         let mut changes = vec!["(Decision.pure Change.keep)".to_owned(); self.slots.len()];
@@ -501,6 +535,126 @@ impl Emitter<'_, '_> {
             alternatives.push(format!("(Test.conj {key} {predicate})"));
         }
         Some(fold(alternatives, "disj", "False"))
+    }
+
+    /// Lift quotient-observable values into the shared, proved decision tree.
+    /// Each branch substitutes a literal result into its original expression.
+    pub(super) fn split_decision(&mut self, e: &Expr) -> Option<(String, Expr, Expr)> {
+        self.split_decision_inner(e, false, true)
+    }
+
+    /// Split only `IF` subexpressions in unconditionally-evaluated positions,
+    /// leaving unguarded comparisons and summary reads to `mask_filters`'s
+    /// linear `Test.bind` lowering.
+    pub(super) fn split_if_subexpr(&mut self, e: &Expr, observation: bool) -> Option<(String, Expr, Expr)> {
+        self.split_decision_inner(e, observation, false)
+    }
+
+    fn split_decision_inner(&mut self, e: &Expr, observation: bool, split_booleans: bool) -> Option<(String, Expr, Expr)> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        if self.independent(e) {
+            return None;
+        }
+        // Always split `IF` on its condition first — even when `cond` is
+        // independent — so a dependent or partial `then`/`els` arm is never
+        // hoisted outside its guard.
+        if let ExprKind::If { cond, then, els } = &*e.kind {
+            return Some((self.test(cond, observation)?, then.clone(), els.clone()));
+        }
+        if split_booleans {
+            let boolean = matches!(
+                &*e.kind,
+                ExprKind::Builtin { op: B::Eq | B::Neq | B::Lt | B::Le | B::Gt | B::Ge | B::In, .. } | ExprKind::Quant { .. }
+            );
+            if boolean {
+                if let Some(test) = self.test(e, observation) {
+                    return Some((test, Expr::new(ExprKind::Bool(true), e.span), Expr::new(ExprKind::Bool(false), e.span)));
+                }
+            }
+        }
+        // Never hoist a dependent decision across binders, modal operators, or
+        // short-circuiting / conditional control-flow barriers.
+        if is_short_circuit_hoist_barrier(e) {
+            return None;
+        }
+        if let ExprKind::Except { base, updates } = &*e.kind {
+            return self.split_decision_except(e, base, updates, observation, split_booleans);
+        }
+        let mut split = None;
+        let mut index = 0;
+        visit::children(e, &mut |child| {
+            if split.is_none() {
+                split = self.split_decision_inner(child, observation, split_booleans).map(|decision| (index, decision));
+            }
+            index += 1;
+        });
+        let (selected, (test, yes, no)) = split?;
+        let replace = |value: Expr| {
+            let mut result = e.clone();
+            let mut index = 0;
+            visit::children_mut(&mut result, &mut |child| {
+                if index == selected {
+                    *child = value.clone();
+                }
+                index += 1;
+            });
+            result
+        };
+        Some((test, replace(yes), replace(no)))
+    }
+
+    fn except_stamp_var(&self, mut e: &Expr) -> Option<VarId> {
+        while let ExprKind::Except { base, .. } = &*e.kind {
+            e = base;
+        }
+        variable(e, false).filter(|v| self.proof.stamps.iter().any(|s| s.var == *v))
+    }
+
+    fn except_single_index_unconditional(&self, base: &Expr, path: &[ExceptKey]) -> bool {
+        let Some(var) = self.except_stamp_var(base) else { return false };
+        let Domain::Function(keys, _) = &self.proof.domains.vars[var.idx()] else { return false };
+        let [ExceptKey::Index(indices)] = path else { return false };
+        let [idx] = indices.as_slice() else { return false };
+        let mut locals = self.branch_locals.clone();
+        for (id, atom) in &self.scope {
+            locals.insert(*id, Domain::Atoms([atom.clone()].into()));
+        }
+        let Domain::Atoms(atoms) = self.proof.domains.value(idx, &locals) else { return false };
+        !atoms.is_empty() && atoms.is_subset(keys)
+    }
+
+    fn split_decision_except(
+        &mut self,
+        e: &Expr,
+        base: &Expr,
+        updates: &[(Vec<ExceptKey>, Expr)],
+        observation: bool,
+        split_booleans: bool,
+    ) -> Option<(String, Expr, Expr)> {
+        use std::ops::ControlFlow;
+        let selected = visit_except_hoist_children(base, updates, |child| match child {
+            ExceptChild::Unconditional { pos: ExceptPos::Base, expr } => {
+                let is_stamp_var = matches!(&*expr.kind, ExprKind::Var(v) if self.proof.stamps.iter().any(|s| s.var == *v));
+                if !self.independent(expr) && !is_stamp_var {
+                    ControlFlow::Break(Some((ExceptPos::Base, expr)))
+                } else {
+                    ControlFlow::Continue(())
+                }
+            }
+            ExceptChild::Unconditional { pos, expr } if !self.independent(expr) => ControlFlow::Break(Some((pos, expr))),
+            ExceptChild::GuardedIndex(ix) if !self.independent(ix) => ControlFlow::Break(None),
+            ExceptChild::Rhs { pos, path, expr } if !self.independent(expr) => {
+                if self.except_single_index_unconditional(base, path) {
+                    ControlFlow::Break(Some((pos, expr)))
+                } else {
+                    ControlFlow::Break(None)
+                }
+            }
+            _ => ControlFlow::Continue(()),
+        })?;
+        let (pos, target) = selected?;
+        let (test, yes, no) = self.split_decision_inner(target, observation, split_booleans)?;
+        Some((test, pos.replace(e, yes), pos.replace(e, no)))
     }
 }
 fn builtin(op: B, args: Vec<Expr>, at: &Expr) -> Expr {

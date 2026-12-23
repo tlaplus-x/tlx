@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 use crate::builtins::Builtin as B;
-use crate::hir::{Bound, Expr, ExprKind, LocalId, QuantKind, VarId};
+use crate::hir::{Bound, ExceptKey, Expr, ExprKind, LocalId, QuantKind, VarId};
+use crate::visit;
 
 use super::domain::Atom;
 use super::{collect_unchanged_vars, mentions_prime_or_unchanged};
@@ -339,7 +340,7 @@ pub(in crate::optimize::phase) fn mentions_phase_var(e: &Expr, primed: bool) -> 
     }
 }
 
-fn collect_phase_vars(e: &Expr, primed: bool, out: &mut std::collections::BTreeSet<VarId>) {
+pub(in crate::optimize::phase) fn collect_phase_vars(e: &Expr, primed: bool, out: &mut std::collections::BTreeSet<VarId>) {
     match &*e.kind {
         ExprKind::Var(v) if !primed => {
             out.insert(*v);
@@ -481,4 +482,233 @@ pub(in crate::optimize::phase) fn binding(branch: &Branch, v: VarId, primed: boo
 
 pub(in crate::optimize::phase) fn binding_with_index(branch: &Branch, v: VarId, primed: bool) -> Option<(usize, Expr)> {
     BranchBindings::new(branch, primed).get_with_index(v)
+}
+
+/// Whether `e` is a modal, temporal, `LET`, or `InstVar` expression across
+/// which state-level subexpressions must not be rewritten or hoisted.
+pub(in crate::optimize::phase) fn is_state_modal_barrier(e: &Expr) -> bool {
+    matches!(
+        &*e.kind,
+        ExprKind::TemporalQuant { .. }
+            | ExprKind::Let { .. }
+            | ExprKind::InstVar { .. }
+            | ExprKind::BoxAction { .. }
+            | ExprKind::AngleAction { .. }
+            | ExprKind::Fairness { .. }
+            | ExprKind::Builtin {
+                op: B::Prime | B::Enabled | B::Unchanged | B::Always | B::Eventually | B::LeadsTo | B::Compose | B::WhilePlus,
+                ..
+            }
+    )
+}
+
+fn is_hoist_scope_barrier(e: &Expr) -> bool {
+    is_state_modal_barrier(e)
+        || matches!(
+            &*e.kind,
+            ExprKind::Quant { .. }
+                | ExprKind::QuantUnbounded { .. }
+                | ExprKind::Choose { .. }
+                | ExprKind::FnConstruct { .. }
+                | ExprKind::SetFilter { .. }
+                | ExprKind::SetMap { .. }
+                | ExprKind::Lambda { .. }
+                | ExprKind::Apply { .. }
+                | ExprKind::Builtin { op: B::Equiv, .. }
+        )
+}
+
+/// Whether `e` introduces a binding scope, modal/temporal boundary, or
+/// short-circuiting / conditional control-flow barrier (`And`, `Or`, `If`,
+/// `Case`, `Implies`, `Equiv`, `Apply`, binders, modal/temporal ops) across
+/// which a potentially partial or state-dependent subexpression must not be
+/// hoisted unconditionally.
+///
+/// Callers hoisting out of `ExprKind::Except` must additionally handle
+/// conditional multi-step paths and RHS updates explicitly or treat `Except`
+/// as a barrier.
+pub(in crate::optimize::phase) fn is_short_circuit_hoist_barrier(e: &Expr) -> bool {
+    is_hoist_scope_barrier(e)
+        || matches!(
+            &*e.kind,
+            ExprKind::And(_) | ExprKind::Or(_) | ExprKind::If { .. } | ExprKind::Case { .. } | ExprKind::Builtin { op: B::Implies, .. }
+        )
+}
+
+/// Map direct children of `e` for short-circuit-aware hoisting, passing
+/// `guarded = true` into conditionally evaluated arms (`If` branches, tail arms
+/// of `And`/`Or`, `Implies` RHS, `Case` tail guards/bodies, and `Except`
+/// indices/RHS) and returning `None` on scope/modal barriers.
+pub(in crate::optimize::phase) fn map_hoist_children_guarded(
+    e: &Expr,
+    guarded: bool,
+    mut f: impl FnMut(&Expr, bool) -> Option<Expr>,
+) -> Option<Expr> {
+    if is_hoist_scope_barrier(e) {
+        return None;
+    }
+    match &*e.kind {
+        ExprKind::If { cond, then, els } => {
+            Some(Expr::new(ExprKind::If { cond: f(cond, guarded)?, then: f(then, true)?, els: f(els, true)? }, e.span))
+        }
+        ExprKind::And(es) | ExprKind::Or(es) => {
+            let masked = es.iter().enumerate().map(|(i, a)| f(a, guarded || i > 0)).collect::<Option<Vec<_>>>()?;
+            Some(Expr::new(if matches!(&*e.kind, ExprKind::And(_)) { ExprKind::And(masked) } else { ExprKind::Or(masked) }, e.span))
+        }
+        ExprKind::Builtin { op: B::Implies, args } => {
+            let [p, q] = args.as_slice() else { return None };
+            Some(Expr::new(ExprKind::Builtin { op: B::Implies, args: vec![f(p, guarded)?, f(q, true)?] }, e.span))
+        }
+        ExprKind::Case { arms, other } => {
+            let arms = arms.iter().enumerate().map(|(i, (g, b))| Some((f(g, guarded || i > 0)?, f(b, true)?))).collect::<Option<_>>()?;
+            let other = match other {
+                Some(o) => Some(f(o, true)?),
+                None => None,
+            };
+            Some(Expr::new(ExprKind::Case { arms, other }, e.span))
+        }
+        ExprKind::Except { base, updates } => {
+            let base = f(base, guarded)?;
+            let updates = updates
+                .iter()
+                .map(|(path, rhs)| {
+                    let path = path
+                        .iter()
+                        .map(|k| match k {
+                            ExceptKey::Field(fld) => Some(ExceptKey::Field(fld.clone())),
+                            ExceptKey::Index(ixs) => Some(ExceptKey::Index(ixs.iter().map(|ix| f(ix, true)).collect::<Option<_>>()?)),
+                        })
+                        .collect::<Option<_>>()?;
+                    Some((path, f(rhs, true)?))
+                })
+                .collect::<Option<_>>()?;
+            Some(Expr::new(ExprKind::Except { base, updates }, e.span))
+        }
+        _ => {
+            let mut result = e.clone();
+            let mut valid = true;
+            visit::children_mut(&mut result, &mut |child| match f(child, guarded) {
+                Some(masked) => *child = masked,
+                None => valid = false,
+            });
+            valid.then_some(result)
+        }
+    }
+}
+
+/// Replaceable position inside `ExprKind::Except { base, updates }` for
+/// short-circuit-safe hoisting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::optimize::phase) enum ExceptPos {
+    Base,
+    FirstIndex { update: usize, arg: usize },
+    Rhs(usize),
+}
+
+impl ExceptPos {
+    /// Rebuild `except_expr` (`ExprKind::Except`) with `self` replaced by `value`.
+    pub(in crate::optimize::phase) fn replace(self, except_expr: &Expr, value: Expr) -> Expr {
+        let ExprKind::Except { base, updates } = &*except_expr.kind else {
+            unreachable!("ExceptPos::replace requires ExprKind::Except");
+        };
+        let (base, updates) = match self {
+            Self::Base => (value, updates.clone()),
+            Self::FirstIndex { update, arg } => {
+                let mut next = updates.clone();
+                if let Some(ExceptKey::Index(ixs)) = next[update].0.first_mut() {
+                    ixs[arg] = value;
+                }
+                (base.clone(), next)
+            }
+            Self::Rhs(update) => {
+                let mut next = updates.clone();
+                next[update].1 = value;
+                (base.clone(), next)
+            }
+        };
+        Expr::new(ExprKind::Except { base, updates }, except_expr.span)
+    }
+}
+
+/// Ordered candidate child of `ExprKind::Except { base, updates }` classified by
+/// whether evaluation is unconditional or guarded by preceding key membership.
+pub(in crate::optimize::phase) enum ExceptChild<'a> {
+    /// Always evaluated (`base` or first path step's index arg).
+    Unconditional { pos: ExceptPos, expr: &'a Expr },
+    /// Evaluated only when preceding path steps are in `DOMAIN base`.
+    GuardedIndex(&'a Expr),
+    /// Update RHS; unconditional only if the caller proves `path` is in-domain.
+    Rhs { pos: ExceptPos, path: &'a [ExceptKey], expr: &'a Expr },
+}
+
+/// Walk `ExprKind::Except { base, updates }` children in evaluation order
+/// (`base`, then each update's first-step indices, deeper guarded indices, and
+/// `rhs`), stopping early on `ControlFlow::Break`.
+pub(in crate::optimize::phase) fn visit_except_hoist_children<'a, T>(
+    base: &'a Expr,
+    updates: &'a [(Vec<ExceptKey>, Expr)],
+    mut f: impl FnMut(ExceptChild<'a>) -> std::ops::ControlFlow<T>,
+) -> Option<T> {
+    use std::ops::ControlFlow;
+    if let ControlFlow::Break(v) = f(ExceptChild::Unconditional { pos: ExceptPos::Base, expr: base }) {
+        return Some(v);
+    }
+    for (update, (path, rhs)) in updates.iter().enumerate() {
+        if let Some(ExceptKey::Index(ixs)) = path.first() {
+            for (arg, expr) in ixs.iter().enumerate() {
+                if let ControlFlow::Break(v) = f(ExceptChild::Unconditional { pos: ExceptPos::FirstIndex { update, arg }, expr }) {
+                    return Some(v);
+                }
+            }
+        }
+        for key in path.iter().skip(1) {
+            if let ExceptKey::Index(ixs) = key {
+                for expr in ixs {
+                    if let ControlFlow::Break(v) = f(ExceptChild::GuardedIndex(expr)) {
+                        return Some(v);
+                    }
+                }
+            }
+        }
+        if let ControlFlow::Break(v) = f(ExceptChild::Rhs { pos: ExceptPos::Rhs(update), path, expr: rhs }) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hir::Span;
+
+    #[test]
+    fn except_hoist_traversal_orders_and_rebuilds_positions() {
+        let e = |kind| Expr::new(kind, Span::default());
+        let num = |n| e(ExprKind::Num(n));
+        let ex = e(ExprKind::Except {
+            base: e(ExprKind::Var(VarId(0))),
+            updates: vec![(vec![ExceptKey::Index(vec![num(1), num(2)]), ExceptKey::Index(vec![num(3)])], num(4))],
+        });
+        let ExprKind::Except { base, updates } = &*ex.kind else { unreachable!() };
+        let mut seen = Vec::new();
+        visit_except_hoist_children::<()>(base, updates, |c| {
+            match c {
+                ExceptChild::Unconditional { pos, .. } => seen.push(format!("{pos:?}")),
+                ExceptChild::GuardedIndex(_) => seen.push("GuardedIndex".into()),
+                ExceptChild::Rhs { pos, .. } => seen.push(format!("Rhs({pos:?})")),
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        assert_eq!(seen, ["Base", "FirstIndex { update: 0, arg: 0 }", "FirstIndex { update: 0, arg: 1 }", "GuardedIndex", "Rhs(Rhs(0))"]);
+        let b_rep = ExceptPos::Base.replace(&ex, num(9));
+        let i_rep = ExceptPos::FirstIndex { update: 0, arg: 1 }.replace(&ex, num(8));
+        let r_rep = ExceptPos::Rhs(0).replace(&ex, num(7));
+        assert!(matches!(&*b_rep.kind, ExprKind::Except { base, .. } if matches!(&*base.kind, ExprKind::Num(9))));
+        assert!(matches!(
+            &*i_rep.kind,
+            ExprKind::Except { updates, .. } if matches!(&updates[0].0[0], ExceptKey::Index(ixs) if matches!(&*ixs[1].kind, ExprKind::Num(8)))
+        ));
+        assert!(matches!(&*r_rep.kind, ExprKind::Except { updates, .. } if matches!(&*updates[0].1.kind, ExprKind::Num(7))));
+    }
 }

@@ -1,8 +1,9 @@
+use super::{load_single, root_call};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use tlx_front::cfg::parse_cfg;
 use tlx_sema::{
-    hir::{Expr, ExprKind, OpRef, RootSymbol},
+    hir::Expr,
     optimize::{
         symmetry_projection_certificate_with_typed_groups, unobserved_projection_with_spec_avoiding, CheckSpec, FieldProjection, SymGroup,
     },
@@ -10,14 +11,8 @@ use tlx_sema::{
 };
 
 fn load_roots(name: &str, tla: &str) -> (Program, Expr, Expr, Vec<Expr>) {
-    let dir = tlx_testkit::TempDir::new("erasure-record-fields");
-    let path = dir.write(&format!("{name}.tla"), tla);
-    let mut p = Program::load(&path, &[]).unwrap_or_else(|es| panic!("load {name} failed: {es:?}"));
-    p.resolve_all_root();
-    let [init, next, inv] = ["Init", "Next", "Inv"].map(|sym| {
-        let Some(RootSymbol::Def(id)) = p.lookup_root(sym) else { panic!("missing {sym}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    });
+    let p = load_single(name, tla);
+    let [init, next, inv] = ["Init", "Next", "Inv"].map(|sym| root_call(&p, sym));
     (p, init, next, vec![inv])
 }
 

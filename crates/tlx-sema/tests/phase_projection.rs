@@ -1,13 +1,11 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use super::{load_single, phase_projection_with_spec, root_call};
 use tlx_front::cfg::parse_cfg;
-use tlx_sema::hir::{Expr, ExprKind, OpRef, RootSymbol};
-use tlx_sema::{
-    optimize::{
-        phase_projection, phase_projection_with_spec_avoiding, symmetry_projection_certificate_with_typed_groups, CheckSpec, SymGroup,
-    },
-    Program,
+use tlx_sema::optimize::{
+    ordered_projection_with_spec, phase_projection_with_spec_avoiding, sequence_length_projection_with_spec,
+    symmetry_projection_certificate_with_typed_groups, CheckSpec, FieldProjection, ProofCertKind, SymGroup,
 };
 
 const BODY: &str = r#"
@@ -27,16 +25,10 @@ fn projection(body: &str) -> Vec<String> {
 }
 
 fn configured_projection(body: &str, constants: &str) -> Vec<String> {
-    let dir = tlx_testkit::TempDir::new("phase-sema");
-    let path = dir.write("Phase.tla", &format!("---- MODULE Phase ----\nEXTENDS Integers, Sequences, TLC\n{body}\n====\n"));
-    let mut p = Program::load(&path, &[]).unwrap();
-    p.resolve_all_root();
-    let roots = ["Init", "Next", "Inv"].map(|name| {
-        let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    });
+    let p = load_single("Phase", &format!("---- MODULE Phase ----\nEXTENDS Integers, Sequences, TLC\n{body}\n====\n"));
+    let roots = ["Init", "Next", "Inv"].map(|name| root_call(&p, name));
     let cfg = parse_cfg(&format!("INIT Init\nNEXT Next\nINVARIANT Inv\n{constants}")).unwrap();
-    phase_projection(&p, &cfg, &roots[0], &roots[1], &roots[2..])
+    phase_projection_with_spec(&p, &cfg, &roots[0], &roots[1], CheckSpec::invariants_only(&roots[2..]))
         .map(|a| {
             assert!(a.certificate.contains("namespace TlxOptimization.GeneratedField"), "missing certificate");
             a.fields
@@ -336,26 +328,19 @@ Inv == pc \in [{1, 2} -> {"idle", "busy"}]
     assert!(projection(&unoverwritten).is_empty());
 
     // Action property `[A]_sub` mentioning a projected companion refuses projection.
-    let dir = tlx_testkit::TempDir::new("phase-sema-action-sub");
     let spec_src = format!(
         "---- MODULE Phase ----\nEXTENDS Integers\n{scalar_comp}\nActProp == [][pc' = pc \\/ pc' = \"busy\" \\/ pc' = \"idle\"]_<<pc, buf>>\n====\n"
     );
-    let path = dir.write("Phase.tla", &spec_src);
-    let mut p = Program::load(&path, &[]).unwrap();
-    p.resolve_all_root();
-    let [init, next, inv, act_prop] = ["Init", "Next", "Inv", "ActProp"].map(|name| {
-        let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    });
+    let p = load_single("Phase", &spec_src);
+    let [init, next, inv, act_prop] = ["Init", "Next", "Inv", "ActProp"].map(|name| root_call(&p, name));
     let cfg = parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY ActProp\n").unwrap();
     let invs = [inv];
     let action_props = [act_prop];
-    let spec = tlx_sema::optimize::CheckSpec { invariants: &invs, action_props: &action_props, ..Default::default() };
-    assert!(tlx_sema::optimize::phase_projection_with_spec(&p, &cfg, &init, &next, spec).is_none());
+    let spec = CheckSpec { invariants: &invs, action_props: &action_props, ..Default::default() };
+    assert!(phase_projection_with_spec(&p, &cfg, &init, &next, spec).is_none());
 
     // Action constraint reading `DOMAIN buf` on a fixed-domain parallel map uses
     // the shared action-read classifier and keeps `buf[*]` certifiable.
-    let dir_dom = tlx_testkit::TempDir::new("phase-sema-action-domain");
     let dom_src = r#"---- MODULE Phase ----
 EXTENDS Integers
 VARIABLES pc, buf
@@ -367,18 +352,13 @@ Inv == pc \in [{1, 2} -> {"idle", "busy"}] /\ (\A k \in {1, 2}: pc[k] = "busy" =
 ActDom == DOMAIN buf = {1, 2}
 ====
 "#;
-    let path_dom = dir_dom.write("Phase.tla", dom_src);
-    let mut p_dom = Program::load(&path_dom, &[]).unwrap();
-    p_dom.resolve_all_root();
-    let [init_d, next_d, inv_d, act_dom] = ["Init", "Next", "Inv", "ActDom"].map(|name| {
-        let Some(RootSymbol::Def(id)) = p_dom.lookup_root(name) else { panic!("missing {name}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p_dom.defs[id.idx()].span)
-    });
+    let p_dom = load_single("Phase", dom_src);
+    let [init_d, next_d, inv_d, act_dom] = ["Init", "Next", "Inv", "ActDom"].map(|name| root_call(&p_dom, name));
     let cfg_dom = parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv\nACTION_CONSTRAINT ActDom\n").unwrap();
     let invs_d = [inv_d];
     let act_cons = [act_dom];
-    let spec_d = tlx_sema::optimize::CheckSpec { invariants: &invs_d, action_constraints: &act_cons, ..Default::default() };
-    let proj_d = tlx_sema::optimize::phase_projection_with_spec(&p_dom, &cfg_dom, &init_d, &next_d, spec_d)
+    let spec_d = CheckSpec { invariants: &invs_d, action_constraints: &act_cons, ..Default::default() };
+    let proj_d = phase_projection_with_spec(&p_dom, &cfg_dom, &init_d, &next_d, spec_d)
         .expect("DOMAIN buf in ACTION_CONSTRAINT must not drop parallel companion");
     assert_eq!(proj_d.fields, vec!["buf[*]"]);
     assert!(proj_d.certificate.contains("namespace TlxOptimization.GeneratedField"));
@@ -528,14 +508,8 @@ Inv == /\ \A a \in Actors : r[a].mode \in {{"idle", "busy"}}
     let avoid: BTreeSet<Arc<str>> = ["a1", "a2"].into_iter().map(Arc::from).collect();
 
     // Derive the exact projected VIEW from the base spec (masking `r[*].data` in `"idle"`).
-    let base_dir = tlx_testkit::TempDir::new("field-sym-lambda-base");
-    let base_path = base_dir.write("FieldSymLambda.tla", &build_spec("TRUE"));
-    let mut base_prog = Program::load(&base_path, &[]).unwrap();
-    base_prog.resolve_all_root();
-    let base_roots = ["Init", "Next", "Inv"].map(|name| {
-        let Some(RootSymbol::Def(id)) = base_prog.lookup_root(name) else { panic!("missing {name}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, base_prog.defs[id.idx()].span)
-    });
+    let base_prog = load_single("FieldSymLambda", &build_spec("TRUE"));
+    let base_roots = ["Init", "Next", "Inv"].map(|name| root_call(&base_prog, name));
     let base_proj = phase_projection_with_spec_avoiding(
         &base_prog,
         &cfg,
@@ -547,15 +521,9 @@ Inv == /\ \A a \in Actors : r[a].mode \in {{"idle", "busy"}}
     .expect("base FieldSymLambda projection must succeed");
     assert_eq!(base_proj.fields, ["r[*].data"]);
 
-    let certify_with_inv = |label: &str, inv_extra: &str| -> Option<String> {
-        let dir = tlx_testkit::TempDir::new(label);
-        let path = dir.write("FieldSymLambda.tla", &build_spec(inv_extra));
-        let mut p = Program::load(&path, &[]).unwrap();
-        p.resolve_all_root();
-        let roots = ["Init", "Next", "Inv"].map(|name| {
-            let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
-            Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-        });
+    let certify_with_inv = |_label: &str, inv_extra: &str| -> Option<String> {
+        let p = load_single("FieldSymLambda", &build_spec(inv_extra));
+        let roots = ["Init", "Next", "Inv"].map(|name| root_call(&p, name));
         symmetry_projection_certificate_with_typed_groups(
             &p,
             &cfg,
@@ -596,4 +564,140 @@ Inv == /\ \A a \in Actors : r[a].mode \in {{"idle", "busy"}}
             "{label}: reading managed field via unguarded LAMBDA param must refuse projection"
         );
     }
+}
+
+fn ordered_cert(module: &str, source: &str, cfg: &str) -> Option<String> {
+    let p = load_single(module, source);
+    let [init, next, inv] = ["Init", "Next", "Inv"].map(|n| root_call(&p, n));
+    ordered_projection_with_spec(&p, &parse_cfg(cfg).unwrap(), &init, &next, CheckSpec::invariants_only(&[inv])).map(|p| p.certificate.lean)
+}
+
+#[test]
+fn nested_fields_arrays_maps_and_independent_families_are_connected() {
+    let proof =
+        ordered_cert("Nested", include_str!("../../../proofs/ordered/Nested.tla"), include_str!("../../../proofs/ordered/Nested.cfg"))
+            .expect("connected nested certificate");
+    for text in [
+        "abbrev Family := Fin 2",
+        "Transfer.branch",
+        "Token.fresh",
+        "sourceLayout",
+        "theorem runtime_key_equivalent",
+        "theorem counterexample_lifts",
+    ] {
+        assert!(proof.contains(text), "missing {text}");
+    }
+}
+
+#[test]
+fn unsupported_numeric_uses_and_shape_changes_refuse() {
+    let spec = include_str!("../../../proofs/ordered/Nested.tla");
+    let cfg = include_str!("../../../proofs/ordered/Nested.cfg");
+    for source in [
+        spec.replace("records[a].items[1].stamp <= frontier", "frontier - records[a].items[1].stamp = 1"),
+        spec.replace("frontier + 1,", "frontier + 2,"),
+        spec.replace("records[a].items[1].stamp <= frontier", "records[a].items[1].stamp <= serial"),
+        spec.replace("records[a].items[1].stamp <= frontier", "records'[a].items[1].stamp <= frontier"),
+        spec.replace("![a] = records[b]", "![a] = [items |-> <<[stamp |-> frontier, serial |-> serial]>>]"),
+        spec.replace(
+            "![a].ready = TRUE",
+            "![a].items = <<[stamp |-> frontier, serial |-> serial], [stamp |-> frontier, serial |-> serial]>>",
+        ),
+    ] {
+        assert!(ordered_cert("Nested", &source, cfg).is_none(), "accepted {source}");
+    }
+}
+
+#[test]
+fn live_versions_have_connected_payload_reads_and_collection() {
+    let proof = ordered_cert(
+        "LiveVersions",
+        include_str!("../../../proofs/ordered/LiveVersions.tla"),
+        include_str!("../../../proofs/ordered/LiveVersions.cfg"),
+    )
+    .expect("connected live-version certificate");
+    for text in ["GeneratedLive", "LiveRule.Model", "sem.payload", "Reads V", "payload lookup from reads", "theorem runtime_key_equivalent"]
+    {
+        assert!(proof.contains(text), "missing {text}");
+    }
+}
+
+#[test]
+fn version_table_escapes_and_primed_reads_are_refused() {
+    let source = include_str!("../../../proofs/ordered/LiveVersions.tla");
+    let cfg = include_str!("../../../proofs/ordered/LiveVersions.cfg");
+    for source in [
+        source.replace("observed' = versions[held[a]]", "observed' = versions'[held[a]]"),
+        source.replace("observed' = versions[held[a]]", "observed' = (versions[held[a]])'"),
+        source.replace("observed' = versions[held[a]]", "observed' = versions"),
+        source.replace("versions @@ [k \\in {frontier + 1} |-> ~versions[frontier]]", "[versions EXCEPT ![frontier] = TRUE]"),
+        source.replace("~versions[frontier]", "frontier"),
+        source.replace("versions[frontier] = flag", "versions[frontier - 1] = flag"),
+        source.replace("versions[held[a]] \\in BOOLEAN", "DOMAIN versions = {held[a]}"),
+    ] {
+        assert!(ordered_cert("LiveVersions", &source, cfg).is_none(), "accepted {source}");
+    }
+}
+
+#[test]
+fn version_collection_keeps_other_allocation_families_separate() {
+    let cfg = include_str!("../../../proofs/ordered/LiveVersions.cfg");
+    let source = include_str!("../../../proofs/ordered/LiveVersions.tla")
+        .replace("VARIABLES frontier", "VARIABLES epoch, frontier")
+        .replace("Init ==", "Init == /\\ epoch = 10")
+        .replace("Publish ==", "Publish == /\\ epoch' = epoch + 2")
+        .replace("UNCHANGED <<frontier, versions, flag", "UNCHANGED <<epoch, frontier, versions, flag")
+        .replace("Inv ==", "Inv == /\\ epoch >= 10");
+    let proof = ordered_cert("LiveVersions", &source, cfg).unwrap();
+    assert!(proof.contains("abbrev Family := Fin 2"));
+    assert!(proof.contains("def historyFamily : Family := ⟨1,"));
+    let source = source.replace("~versions[frontier]", "epoch");
+    assert!(ordered_cert("LiveVersions", &source, cfg).is_none(), "accepted allocation IDs in a version payload");
+}
+
+fn project_length(spec: &str) -> Option<FieldProjection> {
+    let p = load_single("Length", spec);
+    let [init, next, inv] = ["Init", "Next", "TypeOK"].map(|n| root_call(&p, n));
+    sequence_length_projection_with_spec(
+        &p,
+        &parse_cfg("INIT Init\nNEXT Next\nINVARIANT TypeOK\n").unwrap(),
+        &init,
+        &next,
+        CheckSpec::invariants_only(&[inv]),
+    )
+}
+
+#[test]
+fn multiple_lengths_and_dependent_transfers_have_a_connected_certificate() {
+    let proj = project_length(include_str!("../../../proofs/length/Length.tla")).unwrap();
+    assert_eq!(proj.certificate.kind, ProofCertKind::SequenceLength);
+    let proof = &proj.certificate;
+    assert!(proof.contains("abbrev Key := Fin 2"));
+    assert!(proof.contains("Transfer.append"));
+    assert!(proof.contains("Transfer.reset"));
+    assert!(proof.contains("Length holes"));
+    assert!(proof.contains("theorem counterexample_lifts"));
+}
+
+#[test]
+fn content_and_next_state_length_inputs_remain_uncertified() {
+    let spec = include_str!("../../../proofs/length/Length.tla");
+    for spec in [
+        spec.replace("seen' = Len(log)", "seen' = (Len(log))'"),
+        spec.replace("seen' = Len(log)", "seen' = Len(log')"),
+        spec.replace("seen' = Len(log)", "seen' = IF Len(log) = 0 THEN 0 ELSE Head(log)"),
+        spec.replace("seen' = Len(log)", "seen' = IF Len(log) = 0 THEN 0 ELSE Len(Tail(log))"),
+    ] {
+        let proj = project_length(&spec).expect("unaffected certifiable sequence variable must still project");
+        assert_eq!(proj.fields, ["audit.contents"]);
+        assert_eq!(proj.certificate.kind, tlx_sema::optimize::ProofCertKind::SequenceLength);
+        assert!(proj.certificate.contains("namespace TlxOptimization.GeneratedLength"));
+        assert!(proj.certificate.contains("abbrev Key := Fin 1"));
+        assert!(!proj.certificate.contains("abbrev Key := Fin 2"));
+    }
+
+    let all_uncertifiable = spec.replace("seen' = Len(log)", "seen' = IF Len(log) = 0 THEN Len(Tail(audit)) ELSE Head(log)");
+    assert!(project_length(&all_uncertifiable).is_none());
+    let both_primed = spec.replace("seen' = Len(log)", "seen' = Len(log') + Len(audit')");
+    assert!(project_length(&both_primed).is_none());
 }

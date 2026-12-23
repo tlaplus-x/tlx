@@ -21,8 +21,9 @@ use super::{
 use crate::optimize::phase::{
     binding, collect_unchanged_excluding,
     domain::{Atom, Domains},
-    normalize::opaque_recursive_def_vars,
-    ordinary_unchanged, variable, Branch, CheckSpec, OpenCert,
+    ordinary_unchanged,
+    sym_norm::opaque_recursive_def_vars,
+    variable, Branch, CheckSpec, OpenCert,
 };
 
 pub(super) const MAX_LOWER_WORK: usize = 200_000;

@@ -1,11 +1,12 @@
 //! Regression tests for canonical module origin (`ModuleOrigin`),
 //! `Program::is_strict_call_def`, and strict-override argument preservation
-//! during HIR normalization (`Normalizer` and `SymNormalizer`).
+//! during HIR normalization (`SymNormalizer`).
 
+use super::{phase_projection_with_spec, symmetry_certificate};
 use tlx_front::cfg;
 use tlx_sema::{
     hir::RootSymbol,
-    optimize::{phase_projection, symmetry_certificate, SymNormalizer},
+    optimize::{CheckSpec, SymNormalizer},
     ModuleOrigin, Program,
 };
 
@@ -115,7 +116,7 @@ Inv  == \E p \in Proc : p = owner \/ shiftR(1 \div 0, 0) = 0
         "symmetry certification must refuse spec with strict override on 1 \\div 0"
     );
     assert!(
-        phase_projection(&prog, &cfg, &init_e, &next_e, &[inv_e]).is_none(),
+        phase_projection_with_spec(&prog, &cfg, &init_e, &next_e, CheckSpec::invariants_only(&[inv_e])).is_none(),
         "phase projection must refuse spec with strict override on 1 \\div 0"
     );
 }

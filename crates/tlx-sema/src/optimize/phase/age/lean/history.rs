@@ -26,7 +26,10 @@ impl Emitter<'_, '_> {
                 self.history.as_mut()?.transfer(&rhs, false)
             })
             .collect::<Option<Vec<_>>>()?;
-        let transfers = steps.iter().map(|b| self.history_transfer(&binding(b, var, true)?)).collect::<Option<Vec<_>>>()?;
+        let transfers = steps
+            .iter()
+            .map(|b| self.with_branch_locals(&b.bounds, |this| this.history_transfer(&binding(b, var, true)?)))
+            .collect::<Option<Vec<_>>>()?;
         Some(Some(Code { predicates, seeds, transfers }))
     }
 

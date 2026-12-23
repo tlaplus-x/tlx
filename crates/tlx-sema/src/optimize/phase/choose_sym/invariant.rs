@@ -2,7 +2,7 @@
 //! and branch empty/uniform guard extraction.
 
 use super::super::variable;
-use super::domain_infer::VarShape;
+use super::domain_infer::{group_mask_exact, VarShape};
 use super::mentions_local;
 use super::pure_expr::AuxScope;
 use super::{Emitter, GroupMask, InitCase, KeyRef, StepCase};
@@ -223,51 +223,66 @@ impl Emitter<'_> {
 
         Some(InvPlan { at_most_one_flags, const_val_msgs, uniform_val_msgs })
     }
-}
 
-pub(super) fn record_empty_guards(
-    pt: &str,
-    num_groups: usize,
-    empty_flag_guards: &mut Vec<(usize, GroupMask)>,
-    empty_msg_guards: &mut Vec<usize>,
-) {
-    if let Some(rest) = pt.strip_prefix("(PureTest.msgEmpty ⟨") {
-        if let Some((num_str, _)) = rest.split_once(',') {
-            if let Ok(mid) = num_str.trim().parse::<usize>() {
-                empty_msg_guards.push(mid);
-            }
-        }
-    }
-    if let Some(rest) = pt.strip_prefix("(PureTest.all ") {
-        if let Some((mask_str, tail)) = rest.split_once(" (PureTest.neg (PureTest.flag ⟨") {
-            if let Some((fid_str, end)) = tail.split_once(", by decide⟩ (KeyRef.bound 0))))") {
-                if end.is_empty() {
-                    if let (Some(gmask), Ok(fid)) = (parse_mask_lean(mask_str, num_groups), fid_str.trim().parse::<usize>()) {
-                        empty_flag_guards.push((fid, gmask));
-                    }
+    /// Structurally match empty-message-set and empty-flag guards directly on
+    /// HIR (`m = {}`, `S = {}`, or `\A x \in G: ~flag[x]` / `x \notin S`)
+    /// instead of scraping rendered Lean `PureTest` strings.
+    pub(super) fn inspect_empty_guard(
+        &self,
+        gexpr: &Expr,
+        empty_flag_guards: &mut Vec<(usize, GroupMask)>,
+        empty_msg_guards: &mut Vec<usize>,
+    ) {
+        match &*gexpr.kind {
+            ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 => {
+                if let Some(mid) = self.msgset_empty_id(&args[0], &args[1]).or_else(|| self.msgset_empty_id(&args[1], &args[0])) {
+                    empty_msg_guards.push(mid);
+                }
+                if let Some(pair) = self.keyset_flag_empty_id(&args[0], &args[1]).or_else(|| self.keyset_flag_empty_id(&args[1], &args[0]))
+                {
+                    empty_flag_guards.push(pair);
                 }
             }
-        }
-    }
-}
-
-fn parse_mask_lean(s: &str, num_groups: usize) -> Option<GroupMask> {
-    let all_mask: GroupMask = (1u16 << num_groups) - 1;
-    if s == "(fun _ => true)" {
-        return Some(all_mask);
-    }
-    if s == "(fun _ => false)" {
-        return Some(0);
-    }
-    let mut mask: GroupMask = 0;
-    for part in s.split("| ") {
-        if let Some((idx_s, _)) = part.split_once(" => true") {
-            if let Ok(gi) = idx_s.trim().parse::<usize>() {
-                if gi < num_groups {
-                    mask |= 1 << gi;
+            ExprKind::Quant { kind: QuantKind::Forall, bounds, body } if bounds.len() == 1 => {
+                let BoundVars::Many(ids) = &bounds[0].vars else { return };
+                let [id] = ids.as_slice() else { return };
+                let Some(exact) = self.domains.exact_set(&bounds[0].set) else { return };
+                let Some((gmask, fixed)) = group_mask_exact(self.groups, &exact) else { return };
+                if gmask == 0 || !fixed.is_empty() {
+                    return;
+                }
+                if let Some(fid) = self.negated_flag_at_local(body, *id, gmask) {
+                    empty_flag_guards.push((fid, gmask));
                 }
             }
+            _ => {}
         }
     }
-    (mask != 0).then_some(mask)
+
+    fn negated_flag_at_local(&self, body: &Expr, id: LocalId, gmask: GroupMask) -> Option<usize> {
+        let is_id = |e: &Expr| matches!(&*e.kind, ExprKind::Local(l) if *l == id);
+        let match_pos_flag = |e: &Expr| -> Option<usize> {
+            match &*e.kind {
+                ExprKind::FnApp { func, args } if args.len() == 1 && is_id(&args[0]) => {
+                    let (fmask, flag_id) = self.bool_map_flag_target(func)?;
+                    ((gmask & !fmask) == 0).then_some(flag_id)
+                }
+                ExprKind::Builtin { op: B::In, args } if args.len() == 2 && is_id(&args[0]) => {
+                    let v = variable(&args[1], false)?;
+                    let VarShape::KeySetFlag { mask: fmask, flag_id } = self.shapes[v.idx()] else { return None };
+                    ((gmask & !fmask) == 0).then_some(flag_id)
+                }
+                _ => None,
+            }
+        };
+        match &*body.kind {
+            ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => match_pos_flag(&args[0]),
+            ExprKind::Builtin { op: B::NotIn, args } if args.len() == 2 && is_id(&args[0]) => {
+                let v = variable(&args[1], false)?;
+                let VarShape::KeySetFlag { mask: fmask, flag_id } = self.shapes[v.idx()] else { return None };
+                ((gmask & !fmask) == 0).then_some(flag_id)
+            }
+            _ => None,
+        }
+    }
 }

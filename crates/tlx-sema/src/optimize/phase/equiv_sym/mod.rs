@@ -2,8 +2,8 @@
 //!
 //! Covers arbitrary finite combinations of symmetric keys, key-free atoms,
 //! sequences/tuples, finite sets, finite functions, and records over disjoint
-//! products of full permutation groups (order <= 5040). Used as a certified
-//! fallback when the narrower `keyed` certificate does not apply.
+//! products of full permutation groups (order <= 5040) and constant-stabilizing
+//! subgroups (order <= 720).
 
 pub(in crate::optimize::phase) mod const_eval;
 pub use const_eval::{is_closed_expr, ConstOracle, IntLeafCollector, PosStep, RawConst, MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_SET_CARD};
@@ -17,7 +17,7 @@ use tlx_front::cfg::{CfgValue, Config, EffectiveConst};
 
 use super::domain::Atom;
 use super::sym_norm::SymNormalizer;
-use super::{model_groups, CertifiedSymmetry, CheckSpec, ScalarsetLayout, SymGroup, SymGroupKind, SymSubgroup};
+use super::{CertifiedSymmetry, CheckSpec, ScalarsetLayout, SymGroup, SymGroupKind, SymSubgroup};
 use crate::{hir::*, Program};
 
 pub(in crate::optimize::phase) type GroupMask = u16;
@@ -255,37 +255,11 @@ pub(in crate::optimize::phase) fn lower_safety_forms(
     })
 }
 
-/// Generate a connected `EquivRule` certificate for a disjoint product of full
-/// permutation groups. Unsupported constructs fail closed (`None`).
-pub fn symmetry_certificate(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    observations: &[Expr],
-    groups: &[Vec<String>],
-) -> Option<String> {
-    symmetry_certificate_with_spec(program, cfg, init, next, CheckSpec::invariants_only(observations), groups)
-}
-
-/// Generate a connected `EquivRule` certificate covering invariants, init properties,
-/// constraints, action constraints, and action properties for `ModelValue` groups.
-pub fn symmetry_certificate_with_spec(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-    groups: &[Vec<String>],
-) -> Option<String> {
-    let typed = model_groups(groups);
-    symmetry_certificate_with_typed_groups(program, cfg, init, next, spec, &typed)
-}
-
 /// Generate a connected `EquivRule` certificate covering invariants, init properties,
 /// constraints, action constraints, and action properties for typed `Model`, opaque
 /// `Str`, and sort-separated `Int` scalarset permutation groups.
-pub fn symmetry_certificate_with_typed_groups(
+#[cfg(test)]
+pub(super) fn symmetry_certificate_with_typed_groups(
     program: &Program,
     cfg: &Config,
     init: &Expr,
@@ -296,9 +270,11 @@ pub fn symmetry_certificate_with_typed_groups(
     symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, groups, None).map(|c| c.certificate)
 }
 
-/// Like [`symmetry_certificate_with_typed_groups`], also returning the certified
-/// per-variable [`ScalarsetLayout`] whenever any `SymGroupKind::Int` group is
-/// present and using `oracle` when provided to evaluate closed constant
+/// Generate a connected `EquivRule` certificate covering invariants, init properties,
+/// constraints, action constraints, and action properties for typed `Model`, opaque
+/// `Str`, and sort-separated `Int` scalarset permutation groups, returning the
+/// certified per-variable [`ScalarsetLayout`] whenever any `SymGroupKind::Int`
+/// group is present and using `oracle` when provided to evaluate closed constant
 /// subexpressions via `tlx-eval`.
 pub(in crate::optimize::phase) fn symmetry_certificate_with_typed_groups_and_layout_with_oracle(
     program: &Program,
@@ -310,21 +286,6 @@ pub(in crate::optimize::phase) fn symmetry_certificate_with_typed_groups_and_lay
     oracle: Option<&dyn ConstOracle>,
 ) -> Option<CertifiedSymmetry> {
     symmetry_certificate_inner(program, cfg, init, next, spec, groups, oracle, false)
-}
-
-/// Error-equivariant partial variant of [`symmetry_certificate_with_spec`] targeting
-/// `EquivRule.PartialModel` (`PartialEquivSymCertificate.lean`).
-pub fn partial_symmetry_certificate_with_spec(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-    groups: &[Vec<String>],
-) -> Option<String> {
-    let typed = model_groups(groups);
-    partial_symmetry_certificate_with_typed_groups_and_layout_with_oracle(program, cfg, init, next, spec, &typed, None)
-        .map(|c| c.certificate)
 }
 
 /// Error-equivariant partial variant of [`symmetry_certificate_with_typed_groups_and_layout_with_oracle`]
@@ -408,28 +369,16 @@ fn symmetry_certificate_inner(
 
 /// Generate a connected `SubgroupSymRule` certificate covering invariants,
 /// init properties, constraints, action constraints, and action properties for
-/// a constant-stabilizing permutation subgroup `G <= prod_i Sym(S_i)`.
+/// a constant-stabilizing permutation subgroup `G <= prod_i Sym(S_i)`,
+/// returning the certified per-variable [`ScalarsetLayout`] whenever any
+/// `SymGroupKind::Int` group is present and using `oracle` when provided to
+/// evaluate closed constant subexpressions via `tlx-eval`.
 ///
 /// Closed constant expressions referencing moved keys (such as coupled maps
 /// `c1 :> k1 @@ c2 :> k2` or ring adjacency tables) are evaluated to `ConstVal`
 /// entries in `consts`, checked against every generator in `subgroup.generators`,
 /// and re-verified decidably inside Lean (`generatorsValid consts generators = true`).
 /// Unsupported constructs or non-automorphic generators fail closed (`None`).
-pub fn subgroup_symmetry_certificate_with_spec(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-    subgroup: &SymSubgroup,
-) -> Option<String> {
-    subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(program, cfg, init, next, spec, subgroup, None).map(|c| c.certificate)
-}
-
-/// Like [`subgroup_symmetry_certificate_with_spec`], also returning the certified
-/// per-variable [`ScalarsetLayout`] whenever any `SymGroupKind::Int` group is
-/// present and using `oracle` when provided to evaluate closed constant
-/// subexpressions via `tlx-eval`.
 pub fn subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
     program: &Program,
     cfg: &Config,
@@ -1050,14 +999,32 @@ Inv == cur \in Node
 ====
 "#;
         let (pu, cfgu, initu, nextu, invsu) = load_and_resolve("UndirRing", tla_undir, cfg_src);
-        let cert_d4 = subgroup_symmetry_certificate_with_spec(&pu, &cfgu, &initu, &nextu, CheckSpec::invariants_only(&invsu), &d4)
-            .expect("undirected D_4 ring with literal Edges should certify");
+        let cert_d4 = subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
+            &pu,
+            &cfgu,
+            &initu,
+            &nextu,
+            CheckSpec::invariants_only(&invsu),
+            &d4,
+            None,
+        )
+        .expect("undirected D_4 ring with literal Edges should certify")
+        .certificate;
         assert!(cert_d4.contains("namespace TlxOptimization.GeneratedSubgroupSymmetry"));
         assert!(cert_d4.contains("theorem generators_valid"));
 
         // Transposition `(n1 n2)` breaks Edges (`{n2, n3}` -> `{n1, n3}`) and must fail closed.
         let bad = SymSubgroup { groups: d4.groups.clone(), generators: vec![vec![vec![1, 0, 2, 3]]] };
-        assert!(subgroup_symmetry_certificate_with_spec(&pu, &cfgu, &initu, &nextu, CheckSpec::invariants_only(&invsu), &bad).is_none());
+        assert!(subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
+            &pu,
+            &cfgu,
+            &initu,
+            &nextu,
+            CheckSpec::invariants_only(&invsu),
+            &bad,
+            None,
+        )
+        .is_none());
     }
 
     #[test]

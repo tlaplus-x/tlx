@@ -1,10 +1,14 @@
 //! Step-branch lowering (`preGuard`, hoisted `BranchChoice` sequence, `postGuard`,
 //! `Write` / `ChoiceSlotExpr` / `FlagStep` / `MsgStep` emission) for `choose_sym`.
 
-use super::super::{collect_unchanged_vars, flatten_conjuncts, mentions_any_local, mentions_any_var, variable, Branch};
-use super::domain_infer::{collect_primed_vars, exact_k_subset_family, group_mask_exact, independent, mentions_primed_var, VarShape};
+use super::super::{
+    collect_phase_vars, collect_unchanged_vars, expr_has_choose, flatten_conjuncts, mentions_any_local, mentions_any_var, variable, Branch,
+};
+use super::domain_infer::{
+    exact_k_subset_family, expr_mentions_moved_str_or_field, group_mask_exact, independent, mentions_primed_var, VarShape,
+};
 use super::expressions::{find_first_choice_node, replace_cached_choices, ExtractedChoice};
-use super::invariant::{record_empty_guards, FlagStepKind, MsgStepKind};
+use super::invariant::{FlagStepKind, MsgStepKind};
 use super::pure_expr::{bounded, AuxScope};
 use super::{mentions_local, Emitter, GroupMask, KeyRef, Locals};
 use crate::{builtins::Builtin as B, hir::*};
@@ -73,7 +77,7 @@ impl Emitter<'_> {
                 if variable(rhs, false) == Some(var) {
                     continue;
                 }
-                let rewritten = if self.contains_any_choose(rhs) {
+                let rewritten = if expr_has_choose(rhs) {
                     match self.shapes[vi] {
                         VarShape::KeySetFlag { .. } | VarShape::BoolMapFlag { .. } | VarShape::MsgSet { .. } => {
                             if !allow_branch_hoist {
@@ -230,13 +234,13 @@ impl Emitter<'_> {
         let mut seen_choose_assign = false;
         let mut primed_mentioned: BTreeSet<VarId> = BTreeSet::new();
         for (idx, term) in b.terms.iter().enumerate() {
-            let has_choose = self.contains_any_choose(term);
+            let has_choose = expr_has_choose(term);
             if consumed_terms[idx] {
                 if has_choose {
                     seen_choose = true;
                     seen_choose_assign = true;
                 }
-                collect_primed_vars(term, false, &mut primed_mentioned);
+                collect_phase_vars(term, true, &mut primed_mentioned);
                 continue;
             }
             let term = if let ExprKind::Builtin { op: B::Unchanged, args } = &*term.kind {
@@ -272,7 +276,7 @@ impl Emitter<'_> {
                     }
                     _ => false,
                 };
-            collect_primed_vars(&term, false, &mut primed_mentioned);
+            collect_phase_vars(&term, true, &mut primed_mentioned);
             if seen_choose_assign && !is_fresh_core_assign {
                 return None;
             }
@@ -297,7 +301,7 @@ impl Emitter<'_> {
             for sub in flat {
                 self.inspect_uniform_guard(sub, &keys, &base_aux, &mut uniform_guards);
                 let pt = self.pure_test(sub, &keys, &base_aux)?;
-                record_empty_guards(&pt, self.groups.len(), &mut empty_flag_guards, &mut empty_msg_guards);
+                self.inspect_empty_guard(sub, &mut empty_flag_guards, &mut empty_msg_guards);
                 pre_guard_parts.push(pt);
             }
         }
@@ -393,7 +397,7 @@ impl Emitter<'_> {
         cache: &mut Vec<(Expr, Expr)>,
     ) -> Option<Expr> {
         let mut cur = replace_cached_choices(e, cache, self.fold_vars);
-        while self.contains_any_choose(&cur) {
+        while expr_has_choose(&cur) {
             let orig_sub = find_first_choice_node(&cur, self.fold_vars)?;
             match self.extract_one_choice(&cur, cur_keys, cur_aux)? {
                 ExtractedChoice::Fold { mask, filter, term, hole, replaced } => {
@@ -687,7 +691,7 @@ impl Emitter<'_> {
                         let (_, vexpr) = fs.iter().find(|(k, _)| k == vf)?;
                         if !mentions_any_var(vexpr)
                             && !mentions_any_local(vexpr)
-                            && !super::super::sym_groups::expr_mentions_moved_str_or_field(vexpr, self.all_keys)
+                            && !expr_mentions_moved_str_or_field(vexpr, self.all_keys)
                             && independent(&self.eval_expr_domain(vexpr, &Locals::new()), self.all_keys)
                         {
                             let const_id = self.intern_const_val(Some(vexpr), format!("{vexpr:#?}"));

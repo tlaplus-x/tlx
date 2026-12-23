@@ -18,8 +18,9 @@ use crate::{builtins::Builtin as B, hir::*, visit, Program};
 use super::{
     binding, branches,
     domain::{compatible, Domain, Domains, Locals},
-    normalize::Normalizer,
-    ordinary_unchanged, unchanged, variable, Branch, FieldProjection,
+    ordinary_unchanged,
+    sym_norm::SymNormalizer,
+    unchanged, variable, Branch, FieldProjection,
 };
 
 /// Prove a finite summary for one history covering invariants, state constraints,
@@ -35,10 +36,10 @@ pub fn history_projection_with_spec(
     if !super::cfg_constants_supported(program, cfg) {
         return None;
     }
-    let mut expand = Normalizer::with_config(program, cfg);
-    let initial = branches(&expand.root(init)?)?;
-    let steps = branches(&expand.root(next)?)?;
-    let norm = spec.try_map(|e| expand.root(e))?;
+    let mut expand = SymNormalizer::for_phase_with_config(program, cfg);
+    let initial = branches(&expand.normalize(init)?)?;
+    let steps = branches(&expand.normalize(next)?)?;
+    let norm = spec.try_map(|e| expand.normalize(e))?;
     let norm_spec = norm.as_spec();
     let domains = Domains::infer(program, cfg, &initial, &steps)?;
     for (i, domain) in domains.vars.iter().enumerate() {

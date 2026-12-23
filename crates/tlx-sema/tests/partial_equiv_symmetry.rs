@@ -2,38 +2,28 @@
 //! key-free `CHOOSE`, unbounded pointer-chasing `RECURSIVE` (`IterRec`), phase-correlated
 //! tuples, `CASE ... [] OTHER`, and lazy `LET` bindings.
 
+use super::{equiv_symmetry_certificate_with_spec, load_single, partial_equiv_symmetry_certificate_with_spec, root_call, RULES_LEAN};
 use tlx_front::cfg::parse_cfg;
-use tlx_sema::{
-    hir::{Expr, ExprKind, OpRef, RootSymbol},
-    optimize::{equiv_symmetry_certificate_with_spec, partial_equiv_symmetry_certificate_with_spec, CheckSpec},
-    Program,
-};
+use tlx_sema::{hir::Expr, optimize::CheckSpec, Program};
 
 const BASE_SPEC: &str = include_str!("../../../proofs/symmetry/PartialPointerTree.tla");
 const BASE_CFG: &str = include_str!("../../../proofs/symmetry/PartialPointerTree.cfg");
 
-fn load_and_roots(name: &str, spec: &str, inv_names: &[&str]) -> (tlx_testkit::TempDir, Program, Expr, Expr, Vec<Expr>) {
-    let dir = tlx_testkit::TempDir::new("partial-equiv-sema");
-    let path = dir.write(&format!("{name}.tla"), spec);
-    let mut p = Program::load(&path, &[]).unwrap();
-    p.resolve_all_root();
-    let mut resolve = |root: &str| {
-        let Some(RootSymbol::Def(id)) = p.lookup_root(root) else { panic!("missing {root}") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    };
-    let init = resolve("Init");
-    let next = resolve("Next");
-    let invs = inv_names.iter().map(|n| resolve(n)).collect();
-    (dir, p, init, next, invs)
+fn load_and_roots(name: &str, spec: &str, inv_names: &[&str]) -> (Program, Expr, Expr, Vec<Expr>) {
+    let p = load_single(name, spec);
+    let init = root_call(&p, "Init");
+    let next = root_call(&p, "Next");
+    let invs = inv_names.iter().map(|n| root_call(&p, n)).collect();
+    (p, init, next, invs)
 }
 
 fn certify_strict(name: &str, spec: &str, cfg: &str, inv_names: &[&str], groups: &[Vec<String>]) -> Option<String> {
-    let (_dir, p, init, next, invs) = load_and_roots(name, spec, inv_names);
+    let (p, init, next, invs) = load_and_roots(name, spec, inv_names);
     equiv_symmetry_certificate_with_spec(&p, &parse_cfg(cfg).unwrap(), &init, &next, CheckSpec::invariants_only(&invs), groups)
 }
 
 fn certify_partial(name: &str, spec: &str, cfg: &str, inv_names: &[&str], groups: &[Vec<String>]) -> Option<String> {
-    let (_dir, p, init, next, invs) = load_and_roots(name, spec, inv_names);
+    let (p, init, next, invs) = load_and_roots(name, spec, inv_names);
     partial_equiv_symmetry_certificate_with_spec(&p, &parse_cfg(cfg).unwrap(), &init, &next, CheckSpec::invariants_only(&invs), groups)
 }
 
@@ -191,24 +181,6 @@ fn syntactic_perturbations_certify_identically() {
         certify_partial("PartialPointerTree", &mv_spec, &mv_cfg, &["TypeOk", "ChildKeysValid"], &vals_3()).is_some(),
         "ModelValue phase tags must certify identically to string phase tags"
     );
-}
-
-fn find_lean_bin() -> Option<std::path::PathBuf> {
-    if let Ok(path) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path) {
-            let cand = dir.join("lean");
-            if cand.is_file() {
-                return Some(cand);
-            }
-        }
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let elan = std::path::PathBuf::from(home).join(".elan/bin/lean");
-        if elan.is_file() {
-            return Some(elan);
-        }
-    }
-    None
 }
 
 /// Build a concrete `PartialAtomOps Int` interpretation matching the `def atom*`
@@ -388,19 +360,9 @@ def key1 : Val groupSizes Int := Val.key ⟨⟨0, by decide⟩, ⟨1, by decide�
 }
 
 fn verify_lean_witness(label: &str, proof: &str, witness_tail: &str) {
-    let Some(lean) = find_lean_bin() else { return };
-    let rules = include_str!("../src/optimize/Rules.lean");
     let ops = concrete_int_ops_lean(proof);
-    let full = format!("{rules}\n{proof}\n{ops}\n{witness_tail}\nend\nend TlxOptimization.GeneratedEquivSymmetry\n");
-    let dir = tlx_testkit::TempDir::new("partial-lean-witness");
-    let file = dir.write(&format!("{label}.lean"), &full);
-    let out = std::process::Command::new(&lean).arg("-DwarningAsError=true").arg(&file).output().unwrap();
-    assert!(
-        out.status.success(),
-        "{label}: Lean witness check failed:\n{}\n{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let full = format!("{RULES_LEAN}\n{proof}\n{ops}\n{witness_tail}\nend\nend TlxOptimization.GeneratedEquivSymmetry\n");
+    tlx_testkit::lean::verify_standalone_if_available(label, &full, &[]);
 }
 
 #[test]
@@ -542,11 +504,8 @@ Inv == x \in Vals
 ====
 "#;
     let cfg_c = "CONSTANT Vals = {a, b}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Keep\n";
-    let (_dir, mut p, init, next, invs) = load_and_roots("Constrained", spec_c, &["Inv"]);
-    let keep = {
-        let Some(RootSymbol::Def(id)) = p.lookup_root("Keep") else { panic!("missing Keep") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
-    };
+    let (p, init, next, invs) = load_and_roots("Constrained", spec_c, &["Inv"]);
+    let keep = root_call(&p, "Keep");
     let check_spec = CheckSpec { invariants: &invs, init_props: &[], constraints: &[keep], action_constraints: &[], action_props: &[] };
     let proof_c = partial_equiv_symmetry_certificate_with_spec(&p, &parse_cfg(cfg_c).unwrap(), &init, &next, check_spec, &groups)
         .expect("Constrained should certify via PartialModel");
@@ -607,11 +566,8 @@ Inv == x \in Vals
 ====
 "#;
     let cfg_ac = "CONSTANT Vals = {a, b}\nINIT Init\nNEXT Next\nINVARIANT Inv\nACTION_CONSTRAINT KeepStep\n";
-    let (_dir2, mut p2, init2, next2, invs2) = load_and_roots("ActionConstrained", spec_ac, &["Inv"]);
-    let keep_step = {
-        let Some(RootSymbol::Def(id)) = p2.lookup_root("KeepStep") else { panic!("missing KeepStep") };
-        Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p2.defs[id.idx()].span)
-    };
+    let (p2, init2, next2, invs2) = load_and_roots("ActionConstrained", spec_ac, &["Inv"]);
+    let keep_step = root_call(&p2, "KeepStep");
     let check_spec2 =
         CheckSpec { invariants: &invs2, init_props: &[], constraints: &[], action_constraints: &[keep_step], action_props: &[] };
     let proof_ac = partial_equiv_symmetry_certificate_with_spec(&p2, &parse_cfg(cfg_ac).unwrap(), &init2, &next2, check_spec2, &groups)

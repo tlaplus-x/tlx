@@ -950,7 +950,7 @@ impl Analysis<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::optimize::phase::{branches_positioned, domain::Domains, normalize::Normalizer};
+    use crate::optimize::phase::{branches_positioned, domain::Domains, sym_norm::SymNormalizer};
     use crate::Program;
     use std::sync::Arc;
     use tlx_front::cfg::parse_cfg;
@@ -995,9 +995,9 @@ Next == \E k \in {1, 2}, n \in {0, 1} :
             let Some(RootSymbol::Def(id)) = p.lookup_root(name) else { panic!("missing {name}") };
             Expr::new(ExprKind::Apply { op: OpRef::Def(id), args: vec![] }, p.defs[id.idx()].span)
         });
-        let mut norm = Normalizer::with_config(&p, &cfg);
-        let init_n = norm.root(&init_e).unwrap();
-        let next_n = norm.root(&next_e).unwrap();
+        let mut norm = SymNormalizer::for_phase_with_config(&p, &cfg);
+        let init_n = norm.normalize(&init_e).unwrap();
+        let next_n = norm.normalize(&next_e).unwrap();
         let initial: Vec<_> = branches_positioned(&init_n).unwrap().into_iter().map(|(b, _)| b).collect();
         let steps: Vec<_> = branches_positioned(&next_n).unwrap().into_iter().map(|(b, _)| b).collect();
         let domains = Domains::infer(&p, &cfg, &initial, &steps).unwrap();

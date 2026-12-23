@@ -536,10 +536,8 @@ impl SymNormalizer<'_> {
         let s_var = self.alloc_local();
         scope.insert(s_local, (Expr::new(ExprKind::Local(s_var), span), cur_except));
         let def_at = self.let_at.get(&def_id).copied().unwrap_or(None);
-        self.stack.push(def_id);
-        let step = self.expand(&matched.step_raw, &scope, &op_scope, cur_except, def_at, depth + 1);
-        self.stack.pop();
-        let step = step?;
+        let step =
+            self.with_stack_frame(def_id, |this| this.expand(&matched.step_raw, &scope, &op_scope, cur_except, def_at, depth + 1))?;
         self.rec_ops.insert(def_id, RecOpKind::FixSet);
         let step_lam = Expr::new(ExprKind::Lambda { params: vec![s_var], body: step }, span);
         Some(Expr::new(ExprKind::Apply { op: OpRef::Def(def_id), args: vec![init, step_lam] }, span))
@@ -588,11 +586,12 @@ impl SymNormalizer<'_> {
         let x_var = self.alloc_local();
         scope.insert(x_local, (Expr::new(ExprKind::Local(x_var), span), cur_except));
         let def_at = self.let_at.get(&def_id).copied().unwrap_or(None);
-        self.stack.push(def_id);
-        let cond = self.expand(&matched.cond_raw, &scope, &op_scope, cur_except, def_at, depth + 1);
-        let step = self.expand(&matched.step_raw, &scope, &op_scope, cur_except, def_at, depth + 1);
-        let base = self.expand(&matched.base_raw, &scope, &op_scope, cur_except, def_at, depth + 1);
-        self.stack.pop();
+        let (cond, step, base) = self.with_stack_frame(def_id, |this| {
+            let cond = this.expand(&matched.cond_raw, &scope, &op_scope, cur_except, def_at, depth + 1);
+            let step = this.expand(&matched.step_raw, &scope, &op_scope, cur_except, def_at, depth + 1);
+            let base = this.expand(&matched.base_raw, &scope, &op_scope, cur_except, def_at, depth + 1);
+            (cond, step, base)
+        });
         let (mut cond, step, base) = (cond?, step?, base?);
         if matched.negate_cond {
             cond = Expr::new(ExprKind::Builtin { op: B::Not, args: vec![cond] }, span);
@@ -655,14 +654,13 @@ impl SymNormalizer<'_> {
         // Isolate `self.stack` so an outer SCC helper that invoked `def_id`
         // (e.g., `ValueOfSendBlock -> BalanceAt -> ValueOfSendBlock`) can be
         // inlined once inside `def_id`'s body while `active_rec` cuts `def_id`.
-        let saved_stack = std::mem::take(&mut self.stack);
-        self.active_rec.push(ActiveRec { def_id, varying: k, invariant_args: inv_args, saw_rec_call: false });
-        let body_res = self.expand(raw_body, &scope, &op_scope, cur_except, def_at, depth + 1);
-        let active = self.active_rec.pop().expect("balanced active_rec push/pop");
-        self.stack = saved_stack;
+        let (body_res, saw_rec_call) = self
+            .with_isolated_active_rec(ActiveRec { def_id, varying: k, invariant_args: inv_args, saw_rec_call: false }, |this| {
+                this.expand(raw_body, &scope, &op_scope, cur_except, def_at, depth + 1)
+            });
 
         let body = body_res.ok_or(())?;
-        if !active.saw_rec_call {
+        if !saw_rec_call {
             return Err(());
         }
         if let Some((cond, step, base)) = extract_simple_iter_rec(def_id, &body, span) {

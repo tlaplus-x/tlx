@@ -21,9 +21,9 @@ use crate::{builtins::Builtin as B, hir::*, visit, Program};
 use super::{
     atom_nat, binding, binding_with_index, branches_with_if,
     domain::{compatible, Atom, Domain, Domains, Locals},
-    expr_structurally_eq,
-    normalize::{opaque_recursive_def_vars, Normalizer},
-    ordinary_unchanged, variable, Branch, CheckSpec, FieldProjection,
+    expr_structurally_eq, ordinary_unchanged,
+    sym_norm::{opaque_recursive_def_vars, SymNormalizer},
+    variable, Branch, CheckSpec, FieldProjection,
 };
 
 const MAX_CAP: i128 = (i32::MAX as i128) - 1;
@@ -184,13 +184,13 @@ pub fn threshold_counter_projection_with_spec(
     if !super::cfg_constants_supported(program, cfg) {
         return None;
     }
-    let mut expand = Normalizer::with_config_threshold(program, cfg);
-    let initial = branches_with_if(&expand.root(init)?)?;
-    let steps = branches_with_if(&expand.root(next)?)?;
+    let mut expand = SymNormalizer::for_threshold_with_config(program, cfg);
+    let initial = branches_with_if(&expand.normalize(init)?)?;
+    let steps = branches_with_if(&expand.normalize(next)?)?;
     if initial.is_empty() || steps.is_empty() {
         return None;
     }
-    let norm = spec.try_map(|e| expand.root(e))?;
+    let norm = spec.try_map(|e| expand.normalize(e))?;
     let norm_spec = norm.as_spec();
     let (domains, counters) = analyze_counters(program, cfg, &initial, &steps, norm_spec, expand.opaque_vars_cache_mut())?;
 

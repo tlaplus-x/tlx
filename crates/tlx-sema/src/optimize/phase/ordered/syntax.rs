@@ -1,6 +1,5 @@
 use super::{binding, variable, Branch, Family, History};
 use crate::{builtins::Builtin as B, hir::*, visit};
-use std::collections::HashMap;
 
 pub(super) fn conditionals(e: &Expr) -> Expr {
     let kind = match &*e.kind {
@@ -112,60 +111,6 @@ pub(super) fn latest(e: &Expr, history: VarId) -> bool {
 }
 fn domain(e: &Expr, v: VarId) -> bool {
     matches!(&*e.kind, ExprKind::Builtin { op: B::Domain, args } if args.len() == 1 && variable(&args[0], false) == Some(v))
-}
-
-/// Compare normalized expressions modulo bound-local renaming and locations.
-/// Free locals remain distinct. Normalization gives hygienic binding IDs.
-pub(super) fn same(a: &Expr, b: &Expr) -> bool {
-    fn canonical(e: &Expr) -> String {
-        fn collect(e: &Expr, ids: &mut HashMap<LocalId, LocalId>) {
-            let mut bind = |v: &BoundVars| {
-                for id in v.locals() {
-                    let next = LocalId(u32::MAX - ids.len() as u32);
-                    ids.entry(*id).or_insert(next);
-                }
-            };
-            match &*e.kind {
-                ExprKind::Quant { bounds, .. } | ExprKind::FnConstruct { bounds, .. } | ExprKind::SetMap { bounds, .. } => {
-                    for b in bounds {
-                        bind(&b.vars);
-                    }
-                }
-                ExprKind::Choose { vars, .. } => bind(vars),
-                ExprKind::SetFilter { bound, .. } => bind(&bound.vars),
-                _ => {}
-            }
-            visit::children(e, &mut |c| collect(c, ids));
-        }
-        fn rewrite(e: &mut Expr, ids: &HashMap<LocalId, LocalId>) {
-            let mut kind = (*e.kind).clone();
-            let bind = |v: &mut BoundVars| {
-                *v = match v {
-                    BoundVars::Many(v) => BoundVars::Many(v.iter().map(|l| ids[l]).collect()),
-                    BoundVars::Tuple(v) => BoundVars::Tuple(v.iter().map(|l| ids[l]).collect()),
-                };
-            };
-            match &mut kind {
-                ExprKind::Local(l) => *l = ids.get(l).copied().unwrap_or(*l),
-                ExprKind::Quant { bounds, .. } | ExprKind::FnConstruct { bounds, .. } | ExprKind::SetMap { bounds, .. } => {
-                    for b in bounds {
-                        bind(&mut b.vars);
-                    }
-                }
-                ExprKind::Choose { vars, .. } => bind(vars),
-                ExprKind::SetFilter { bound, .. } => bind(&mut bound.vars),
-                _ => {}
-            }
-            *e = Expr::new(kind, Span::default());
-            visit::children_mut(e, &mut |c| rewrite(c, ids));
-        }
-        let mut ids = HashMap::new();
-        collect(e, &mut ids);
-        let mut out = e.clone();
-        rewrite(&mut out, &ids);
-        format!("{out:?}")
-    }
-    canonical(a) == canonical(b)
 }
 
 /// Pull an independent stuttering frame out of a nonempty universal action.

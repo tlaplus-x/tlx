@@ -113,26 +113,9 @@ pub fn confluence_subgroup_symmetry_certificate(
     build_composed_certificate(program, cfg, init, next, actions, tau_count, spec, &group_infos, &all_keys, &generators, oracle)
 }
 
-/// Generate a compact generating set (adjacent transposition `(0 1)` plus full
-/// `n`-cycle when `n >= 3`, per sort) for the full direct product `∏_i S_{n_i}`.
 fn full_product_generators(groups: &[GroupInfo]) -> Vec<Vec<Vec<usize>>> {
-    let identity: Vec<Vec<usize>> = groups.iter().map(|g| (0..g.keys.len()).collect()).collect();
-    let mut gens = Vec::new();
-    for (gi, g) in groups.iter().enumerate() {
-        let n = g.keys.len();
-        debug_assert!(n >= 2);
-        let mut swap = identity.clone();
-        swap[gi].swap(0, 1);
-        gens.push(swap);
-        if n >= 3 {
-            let mut cycle = identity.clone();
-            for (i, slot) in cycle[gi].iter_mut().enumerate() {
-                *slot = (i + 1) % n;
-            }
-            gens.push(cycle);
-        }
-    }
-    gens
+    let sizes: Vec<usize> = groups.iter().map(|g| g.keys.len()).collect();
+    super::super::spec::full_product_generators(&sizes).expect("validated groups each have >= 2 keys")
 }
 
 #[allow(clippy::too_many_arguments)] // single shared entry point for full-product and subgroup composition

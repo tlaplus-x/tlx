@@ -260,10 +260,7 @@ impl SymNormalizer<'_> {
         depth: usize,
     ) -> Option<Expr> {
         let base = if matches!(self.mode, NormMode::Equiv | NormMode::Erasure) {
-            self.stack.push(sum_id);
-            let b = self.expand(&matched.base_raw, scope, op_scope, cur_except, def_at, depth + 1);
-            self.stack.pop();
-            let b = b?;
+            let b = self.with_stack_frame(sum_id, |this| this.expand(&matched.base_raw, scope, op_scope, cur_except, def_at, depth + 1))?;
             if mentions_local(&b, s_local) {
                 return None;
             }

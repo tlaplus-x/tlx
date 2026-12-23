@@ -1,7 +1,5 @@
-use super::analysis::AnalysisManager;
-use super::counter::CounterSaturation;
 use super::ir::*;
-use super::passes::{Evidence, Pass, Pipeline, Proposal};
+use super::passes::{AnalysisManager, CounterSaturation, Evidence, Pass, Pipeline, Proposal};
 use super::{lower, verify};
 
 pub(super) fn model() -> Model {

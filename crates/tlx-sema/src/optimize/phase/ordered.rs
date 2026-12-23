@@ -9,7 +9,7 @@ mod syntax;
 #[cfg(test)]
 mod tests;
 
-use super::{binding, branches, normalize::Normalizer, variable, Branch, FieldProjection};
+use super::{binding, branches, sym_norm::SymNormalizer, variable, Branch, FieldProjection};
 use crate::{builtins::Builtin as B, hir::*, Program};
 use shape::Shape;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -68,10 +68,6 @@ struct Candidate {
     certificate: Option<super::ProofCertificate>,
 }
 
-pub fn ordered_projection(program: &Program, cfg: &Config, init: &Expr, next: &Expr, observations: &[Expr]) -> Option<FieldProjection> {
-    ordered_projection_with_spec(program, cfg, init, next, super::CheckSpec::invariants_only(observations))
-}
-
 pub fn ordered_projection_with_spec(
     program: &Program,
     cfg: &Config,
@@ -93,10 +89,10 @@ fn candidate(program: &Program, cfg: &Config, init: &Expr, next: &Expr, spec: su
     if !super::cfg_constants_supported(program, cfg) {
         return None;
     }
-    let mut expand = Normalizer::with_config(program, cfg);
-    let initial = branches(&syntax::conditionals(&expand.root(init)?))?;
-    let steps = branches(&syntax::conditionals(&syntax::lift_frames(&expand.root(next)?, program, cfg)))?;
-    let norm = spec.try_map(|e| expand.root(e))?;
+    let mut expand = SymNormalizer::for_phase_with_config(program, cfg);
+    let initial = branches(&syntax::conditionals(&expand.normalize(init)?))?;
+    let steps = branches(&syntax::conditionals(&syntax::lift_frames(&expand.normalize(next)?, program, cfg)))?;
+    let norm = spec.try_map(|e| expand.normalize(e))?;
     let norm_spec = norm.as_spec();
     let mut families = Vec::new();
     for i in 0..program.vars.len() {

@@ -2,74 +2,20 @@
 //! coexistence, uniform-filter cardinality `CHOOSE` witness discharge, and Lean 4
 //! verification of generated safety and temporal certificates.
 
-use tlx_front::cfg::{parse_cfg, Config};
-use tlx_sema::{
-    hir::{DefId, Expr, ExprKind, OpRef},
-    optimize::{
-        symmetry_certificate_with_typed_groups_and_layout, temporal_symmetry_certificate_with_typed_groups_and_layout, CheckSpec,
-        ScalarsetLayout, SymGroup, SymGroupKind, TemporalFairness, TemporalSpec,
-    },
-    Program,
+use super::{
+    angle_action, load_with_cfg as load, root_call as def_call, symmetry_certificate_with_typed_groups_and_layout,
+    temporal_symmetry_certificate_with_typed_groups_and_layout, verify_lean, SAFETY_THEOREMS, TEMPORAL_THEOREMS,
 };
-
-const RULES_LEAN: &str = include_str!("../src/optimize/Rules.lean");
-
-fn load(name: &str, tla: &str, cfg_src: &str) -> (Program, Config) {
-    let dir = tlx_testkit::TempDir::with_spec(name, tla, cfg_src);
-    let mut program = Program::load(&dir.join(format!("{name}.tla")), &[]).unwrap();
-    program.resolve_all_root();
-    let cfg = parse_cfg(cfg_src).unwrap();
-    (program, cfg)
-}
-
-fn def_call(program: &Program, name: &str) -> Expr {
-    let idx = program.defs.iter().position(|d| &*d.name == name).unwrap_or_else(|| panic!("missing def {name}"));
-    Expr::new(ExprKind::Apply { op: OpRef::Def(DefId(idx as u32)), args: vec![] }, program.defs[idx].span)
-}
-
-fn angle_action(action: Expr, sub: Expr) -> Expr {
-    let span = action.span;
-    Expr::new(ExprKind::AngleAction { action, sub }, span)
-}
+use tlx_sema::optimize::{CheckSpec, ScalarsetLayout, SymGroup, SymGroupKind, TemporalFairness, TemporalSpec};
 
 fn verify_safety_lean(label: &str, cert: &str) {
-    assert!(!cert.contains("sorry"), "{label} must not contain sorry");
-    let standalone = format!("{RULES_LEAN}\n{cert}");
-    tlx_testkit::lean::verify_standalone_if_available(
-        label,
-        &standalone,
-        &[
-            "sorts_valid",
-            "orbit_key_equivalent",
-            "certificate",
-            "optimization_correct",
-            "specification_correct",
-            "counterexample_lifts",
-            "deadlock_preserved",
-        ],
-    );
+    let mut theorems = vec!["sorts_valid"];
+    theorems.extend_from_slice(SAFETY_THEOREMS);
+    verify_lean(label, cert, &theorems);
 }
 
 fn verify_temporal_lean(label: &str, cert: &str) {
-    assert!(!cert.contains("sorry"), "{label} must not contain sorry");
-    let standalone = format!("{RULES_LEAN}\n{cert}");
-    tlx_testkit::lean::verify_standalone_if_available(
-        label,
-        &standalone,
-        &[
-            "certificate",
-            "optimization_correct",
-            "specification_correct",
-            "counterexample_lifts",
-            "deadlock_preserved",
-            "orbit_key_equivalent",
-            "trace_projects",
-            "quotient_trace_lifts",
-            "temporal_optimization_correct",
-            "quotient_lasso_lifts",
-            "orbit_finite",
-        ],
-    );
+    verify_lean(label, cert, TEMPORAL_THEOREMS);
 }
 
 #[test]

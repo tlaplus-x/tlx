@@ -77,16 +77,6 @@ pub(in crate::optimize::phase) fn branch_hidden_binding(branch: &Branch, v: VarI
     Some(binding)
 }
 
-pub fn unobserved_projection_with_spec(
-    program: &Program,
-    cfg: &Config,
-    init: &Expr,
-    next: &Expr,
-    spec: CheckSpec<'_>,
-) -> Option<FieldProjection> {
-    unobserved_projection_with_spec_avoiding(program, cfg, init, next, spec, &BTreeSet::new())
-}
-
 /// Derive a connected `ErasureRule` projection while refusing to partially
 /// erase any fixed-schema record variable whose schema contains a string field
 /// name moved by an active symmetry group (`avoid_str_keys`).
@@ -328,20 +318,6 @@ pub(in crate::optimize::phase) fn record_field_certifiable(
     true
 }
 
-/// Collect all primed state variables read inside `e`.
-fn collect_primed_reads(e: &Expr, in_prime: bool, out: &mut BTreeSet<VarId>) {
-    match &*e.kind {
-        ExprKind::Var(v) if in_prime => {
-            out.insert(*v);
-        }
-        ExprKind::Builtin { op: B::Prime, args } if args.len() == 1 => {
-            collect_primed_reads(&args[0], true, out);
-        }
-        ExprKind::Builtin { op: B::Unchanged | B::Enabled, .. } => {}
-        _ => crate::visit::children(e, &mut |c| collect_primed_reads(c, in_prime, out)),
-    }
-}
-
 /// Verify totality and `i32` overflow freedom of a hidden variable/field RHS
 /// (or boolean `IF`/`CASE` condition when `is_form` is true) at `term_idx`
 /// within `branch`, respecting TLC's left-to-right short-circuiting evaluation
@@ -368,7 +344,7 @@ fn check_hidden_term_total(
         // retained coordinate (never whole-omitted or partially erased) so
         // `update : C -> C -> W -> H -> H` reads it purely from successor `d : C`.
         let mut primed_vars = BTreeSet::new();
-        collect_primed_reads(rhs, false, &mut primed_vars);
+        super::collect_phase_vars(rhs, true, &mut primed_vars);
         if primed_vars.iter().any(|u| omitted_whole.contains(u) || partial.contains_key(u)) {
             return false;
         }
@@ -445,7 +421,14 @@ Inv == x \in {0, 1}
             e.clone()
         };
         let invs = [expr("Inv")];
-        unobserved_projection_with_spec(&program, &Config::default(), &expr("Init"), &expr("Next"), CheckSpec::invariants_only(&invs))
+        unobserved_projection_with_spec_avoiding(
+            &program,
+            &Config::default(),
+            &expr("Init"),
+            &expr("Next"),
+            CheckSpec::invariants_only(&invs),
+            &BTreeSet::new(),
+        )
     }
 
     #[test]

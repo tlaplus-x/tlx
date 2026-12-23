@@ -1,23 +1,18 @@
 //! Connected constrained-certificate tests across all rule families and refusal gates.
 
+use super::{
+    choose_symmetry_certificate_with_spec, equiv_symmetry_certificate_with_spec, load_with_cfg as load, phase_projection_with_spec,
+    symmetry_certificate_with_spec, symmetry_projection_certificate_with_spec, unobserved_projection_with_spec,
+};
 use tlx_front::cfg::{parse_cfg, Config};
 use tlx_sema::{
     hir::{DefKind, Expr},
     optimize::{
-        age_projection_with_spec, cfg_constants_supported, choose_symmetry_certificate_with_spec, equiv_symmetry_certificate_with_spec,
-        history_projection_with_spec, ordered_projection_with_spec, phase_projection_with_spec, sequence_length_projection_with_spec,
-        symmetry_certificate_with_spec, symmetry_projection_certificate_with_spec, threshold_counter_projection_with_spec,
-        unobserved_projection_with_spec, CheckSpec, FieldProjection,
+        age_projection_with_spec, cfg_constants_supported, history_projection_with_spec, ordered_projection_with_spec,
+        sequence_length_projection_with_spec, threshold_counter_projection_with_spec, CheckSpec, FieldProjection,
     },
     Program,
 };
-
-fn load(name: &str, tla: &str, cfg_src: &str) -> (Program, Config) {
-    let dir = tlx_testkit::TempDir::with_spec(name, tla, cfg_src);
-    let program = Program::load(&dir.join(format!("{name}.tla")), &[]).unwrap();
-    let cfg = parse_cfg(cfg_src).unwrap();
-    (program, cfg)
-}
 
 fn def_expr(program: &Program, name: &str) -> Expr {
     let def = program.defs.iter().find(|d| &*d.name == name).unwrap_or_else(|| panic!("missing def {name}"));
@@ -32,6 +27,25 @@ fn action_prop_expr(program: &Program, name: &str) -> Expr {
         tlx_sema::hir::ExprKind::Builtin { op: tlx_sema::builtins::Builtin::Always, args } if args.len() == 1 => args[0].clone(),
         _ => e,
     }
+}
+
+fn with_spec<R>(
+    p: &Program,
+    invs: &[&str],
+    ips: &[&str],
+    cs: &[&str],
+    acs: &[&str],
+    aps: &[&str],
+    f: impl FnOnce(&Expr, &Expr, CheckSpec<'_>) -> R,
+) -> R {
+    let v = |ns: &[&str]| ns.iter().map(|n| def_expr(p, n)).collect::<Vec<_>>();
+    let (inv, ip, c, ac) = (v(invs), v(ips), v(cs), v(acs));
+    let ap: Vec<_> = aps.iter().map(|n| action_prop_expr(p, n)).collect();
+    f(
+        &def_expr(p, "Init"),
+        &def_expr(p, "Next"),
+        CheckSpec { invariants: &inv, init_props: &ip, constraints: &c, action_constraints: &ac, action_props: &ap },
+    )
 }
 
 fn assert_constrained_lean(cert: &str, namespace: &str) {
@@ -71,16 +85,10 @@ ActProp == [][count' >= count]_<<state, count>>
     let cfg_src = "INIT Init\nNEXT Next\nCONSTANTS\n  n1 = n1\n  n2 = n2\n  n3 = n3\n  Nodes <- DefaultNodes\n  Limit <- DefaultLimit\nINVARIANT Inv\nCONSTRAINT StateLimit\nACTION_CONSTRAINT ActLimit\n";
     let (p, cfg) = load("KeyedConstrained", tla, cfg_src);
     assert!(cfg_constants_supported(&p, &cfg));
-    let (inv, ip, c, ac, ap) = (
-        [def_expr(&p, "Inv")],
-        [def_expr(&p, "InitProp")],
-        [def_expr(&p, "StateLimit")],
-        [def_expr(&p, "ActLimit")],
-        [action_prop_expr(&p, "ActProp")],
-    );
-    let spec = CheckSpec { invariants: &inv, init_props: &ip, constraints: &c, action_constraints: &ac, action_props: &ap };
-    symmetry_certificate_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec, &node_groups())
-        .expect("keyed symmetry should certify constrained model with const subst")
+    with_spec(&p, &["Inv"], &["InitProp"], &["StateLimit"], &["ActLimit"], &["ActProp"], |init, next, spec| {
+        symmetry_certificate_with_spec(&p, &cfg, init, next, spec, &node_groups())
+            .expect("keyed symmetry should certify constrained model with const subst")
+    })
 }
 
 fn fixture_equiv_constrained() -> String {
@@ -102,16 +110,10 @@ ActProp == [][count' >= count]_<<log, count>>
 ====
 "#;
     let (p, cfg) = load("EquivConstrained", tla, "INIT Init\nNEXT Next\nCONSTANT Nodes = {n1, n2, n3}\nINVARIANT Inv\n");
-    let (inv, ip, c, ac, ap) = (
-        [def_expr(&p, "Inv")],
-        [def_expr(&p, "InitProp")],
-        [def_expr(&p, "StateLimit")],
-        [def_expr(&p, "ActLimit")],
-        [action_prop_expr(&p, "ActProp")],
-    );
-    let spec = CheckSpec { invariants: &inv, init_props: &ip, constraints: &c, action_constraints: &ac, action_props: &ap };
-    equiv_symmetry_certificate_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec, &node_groups())
-        .expect("equiv symmetry should certify constrained model")
+    with_spec(&p, &["Inv"], &["InitProp"], &["StateLimit"], &["ActLimit"], &["ActProp"], |init, next, spec| {
+        equiv_symmetry_certificate_with_spec(&p, &cfg, init, next, spec, &node_groups())
+            .expect("equiv symmetry should certify constrained model")
+    })
 }
 
 fn fixture_choose_constrained() -> String {
@@ -137,16 +139,10 @@ ActProp == [][count' >= count]_<<active, done, count>>
 ====
 "#;
     let (p, cfg) = load("ChooseConstrained", tla, "INIT Init\nNEXT Next\nCONSTANT Nodes = {n1, n2, n3}\nINVARIANT Inv\n");
-    let (inv, ip, c, ac, ap) = (
-        [def_expr(&p, "Inv")],
-        [def_expr(&p, "InitProp")],
-        [def_expr(&p, "StateLimit")],
-        [def_expr(&p, "ActLimit")],
-        [action_prop_expr(&p, "ActProp")],
-    );
-    let spec = CheckSpec { invariants: &inv, init_props: &ip, constraints: &c, action_constraints: &ac, action_props: &ap };
-    choose_symmetry_certificate_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec, &node_groups())
-        .expect("choose symmetry should certify constrained model")
+    with_spec(&p, &["Inv"], &["InitProp"], &["StateLimit"], &["ActLimit"], &["ActProp"], |init, next, spec| {
+        choose_symmetry_certificate_with_spec(&p, &cfg, init, next, spec, &node_groups())
+            .expect("choose symmetry should certify constrained model")
+    })
 }
 
 fn fixture_erased_constrained() -> (Program, Config, FieldProjection, String) {
@@ -167,19 +163,13 @@ ActPropMentionsTag == [][\A n \in Nodes : state'[n] \in {0, 1}]_<<state, tag>>
 ====
 "#;
     let (p, cfg) = load("ErasedConstrained", tla, "INIT Init\nNEXT Next\nCONSTANT Nodes = {n1, n2, n3}\nINVARIANT Inv\n");
-    let (inv, ip, c, ac, ap) = (
-        [def_expr(&p, "Inv")],
-        [def_expr(&p, "InitProp")],
-        [def_expr(&p, "StateLimit")],
-        [def_expr(&p, "ActLimit")],
-        [action_prop_expr(&p, "ActPropSafe")],
-    );
-    let spec = CheckSpec { invariants: &inv, init_props: &ip, constraints: &c, action_constraints: &ac, action_props: &ap };
-    let proj = unobserved_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
-        .expect("erasure should drop tag when [][A]_state does not mention tag");
-    let composed =
-        symmetry_projection_certificate_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec, &node_groups(), &proj.view)
+    let (proj, composed) = with_spec(&p, &["Inv"], &["InitProp"], &["StateLimit"], &["ActLimit"], &["ActPropSafe"], |init, next, spec| {
+        let proj = unobserved_projection_with_spec(&p, &cfg, init, next, spec)
+            .expect("erasure should drop tag when [][A]_state does not mention tag");
+        let composed = symmetry_projection_certificate_with_spec(&p, &cfg, init, next, spec, &node_groups(), &proj.view)
             .expect("erased keyed symmetry should compose with constrained erasure");
+        (proj, composed)
+    });
     (p, cfg, proj, composed)
 }
 
@@ -209,19 +199,13 @@ ActPropMentionsAudit == [][Cardinality(msgs') >= Cardinality(msgs)]_<<msgs, audi
         "INIT Init\nNEXT Next\nCONSTANTS\n  n1 = n1\n  n2 = n2\n  n3 = n3\n  Nodes <- DefaultNodes\n  Cap <- DefaultCap\nINVARIANT Inv\n";
     let (p, cfg) = load("ErasedEquivConstrained", tla, cfg_src);
     assert!(cfg_constants_supported(&p, &cfg));
-    let (inv, ip, c, ac, ap) = (
-        [def_expr(&p, "Inv")],
-        [def_expr(&p, "InitProp")],
-        [def_expr(&p, "StateLimit")],
-        [def_expr(&p, "ActLimit")],
-        [action_prop_expr(&p, "ActPropSafe")],
-    );
-    let spec = CheckSpec { invariants: &inv, init_props: &ip, constraints: &c, action_constraints: &ac, action_props: &ap };
-    let proj = unobserved_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
-        .expect("erasure should drop structured audit when [][A]_msgs does not mention audit");
-    let composed =
-        symmetry_projection_certificate_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec, &node_groups(), &proj.view)
+    let (proj, composed) = with_spec(&p, &["Inv"], &["InitProp"], &["StateLimit"], &["ActLimit"], &["ActPropSafe"], |init, next, spec| {
+        let proj = unobserved_projection_with_spec(&p, &cfg, init, next, spec)
+            .expect("erasure should drop structured audit when [][A]_msgs does not mention audit");
+        let composed = symmetry_projection_certificate_with_spec(&p, &cfg, init, next, spec, &node_groups(), &proj.view)
             .expect("erased equiv symmetry should compose with constrained erasure");
+        (proj, composed)
+    });
     (p, cfg, proj, composed)
 }
 
@@ -242,15 +226,8 @@ ActLimit == r'.pc \in {"idle", "busy"}
 ====
 "#;
     let (p, cfg) = load("FieldConstrained", tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
-    let (inv, lim) = ([def_expr(&p, "Inv")], [def_expr(&p, "StateLimit")]);
-    let proj = phase_projection_with_spec(
-        &p,
-        &cfg,
-        &def_expr(&p, "Init"),
-        &def_expr(&p, "Next"),
-        CheckSpec { invariants: &inv, constraints: &lim, ..CheckSpec::default() },
-    )
-    .expect("field projection with state CONSTRAINT");
+    let proj = with_spec(&p, &["Inv"], &[], &["StateLimit"], &[], &[], |i, n, s| phase_projection_with_spec(&p, &cfg, i, n, s))
+        .expect("field projection with state CONSTRAINT");
     (p, cfg, proj)
 }
 
@@ -266,15 +243,8 @@ ActLimit == Len(s') >= Len(s)
 ====
 "#;
     let (p, cfg) = load("SeqConstrained", tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
-    let (inv, lim) = ([def_expr(&p, "Inv")], [def_expr(&p, "StateLimit")]);
-    let proj = sequence_length_projection_with_spec(
-        &p,
-        &cfg,
-        &def_expr(&p, "Init"),
-        &def_expr(&p, "Next"),
-        CheckSpec { invariants: &inv, constraints: &lim, ..CheckSpec::default() },
-    )
-    .expect("sequence length projection with state CONSTRAINT");
+    let proj = with_spec(&p, &["Inv"], &[], &["StateLimit"], &[], &[], |i, n, s| sequence_length_projection_with_spec(&p, &cfg, i, n, s))
+        .expect("sequence length projection with state CONSTRAINT");
     (p, cfg, proj)
 }
 
@@ -289,17 +259,10 @@ StateLimit == \A i \in 1..Len(h) : h[i] = 0 \/ h[i] = 1
 ====
 "#;
     let (p, cfg) = load("HistConstrained", tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
-    let (inv, lim) = ([def_expr(&p, "Inv")], [def_expr(&p, "StateLimit")]);
-    history_projection_with_spec(
-        &p,
-        &cfg,
-        &def_expr(&p, "Init"),
-        &def_expr(&p, "Next"),
-        CheckSpec { invariants: &inv, constraints: &lim, ..CheckSpec::default() },
-    )
-    .expect("history projection with monitor in CONSTRAINT")
-    .certificate
-    .lean
+    with_spec(&p, &["Inv"], &[], &["StateLimit"], &[], &[], |i, n, s| history_projection_with_spec(&p, &cfg, i, n, s))
+        .expect("history projection with monitor in CONSTRAINT")
+        .certificate
+        .lean
 }
 
 fn fixture_age_constrained() -> FieldProjection {
@@ -316,15 +279,8 @@ StateLimit == rec[1].created + 2 >= clock
 ====
 "#;
     let (p, cfg) = load("AgeConstrained", tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
-    let (inv, lim) = ([def_expr(&p, "Inv")], [def_expr(&p, "StateLimit")]);
-    age_projection_with_spec(
-        &p,
-        &cfg,
-        &def_expr(&p, "Init"),
-        &def_expr(&p, "Next"),
-        CheckSpec { invariants: &inv, constraints: &lim, ..CheckSpec::default() },
-    )
-    .expect("age projection with deadline in CONSTRAINT")
+    with_spec(&p, &["Inv"], &[], &["StateLimit"], &[], &[], |i, n, s| age_projection_with_spec(&p, &cfg, i, n, s))
+        .expect("age projection with deadline in CONSTRAINT")
 }
 
 fn fixture_ordered_constrained() -> String {
@@ -340,35 +296,20 @@ StateLimit == bit \in BOOLEAN
 ====
 "#;
     let (p, cfg) = load("OrdConstrained", tla, "INIT Init\nNEXT Next\nCONSTANT Step <- DefaultStep\nINVARIANT Inv\n");
-    let (inv, lim) = ([def_expr(&p, "Inv")], [def_expr(&p, "StateLimit")]);
-    ordered_projection_with_spec(
-        &p,
-        &cfg,
-        &def_expr(&p, "Init"),
-        &def_expr(&p, "Next"),
-        CheckSpec { invariants: &inv, constraints: &lim, ..CheckSpec::default() },
-    )
-    .expect("ordered projection with CONSTANT <- and CONSTRAINT")
-    .certificate
-    .lean
+    with_spec(&p, &["Inv"], &[], &["StateLimit"], &[], &[], |i, n, s| ordered_projection_with_spec(&p, &cfg, i, n, s))
+        .expect("ordered projection with CONSTANT <- and CONSTRAINT")
+        .certificate
+        .lean
 }
 
 fn fixture_age_history_constrained() -> String {
     let tla = include_str!("../../../proofs/age/AgeHistory.tla")
         .replace("====", "Lim == \\A k \\in {1} : records[k] = Empty \\/ records[k].created + 3 >= clock\n====");
     let (p, cfg) = load("AgeHistory", &tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
-    let inv = [def_expr(&p, "Inv"), def_expr(&p, "Past"), def_expr(&p, "Ordered")];
-    let lim = [def_expr(&p, "Lim")];
-    age_projection_with_spec(
-        &p,
-        &cfg,
-        &def_expr(&p, "Init"),
-        &def_expr(&p, "Next"),
-        CheckSpec { invariants: &inv, constraints: &lim, ..CheckSpec::default() },
-    )
-    .expect("age-history projection with state CONSTRAINT")
-    .certificate
-    .lean
+    with_spec(&p, &["Inv", "Past", "Ordered"], &[], &["Lim"], &[], &[], |i, n, s| age_projection_with_spec(&p, &cfg, i, n, s))
+        .expect("age-history projection with state CONSTRAINT")
+        .certificate
+        .lean
 }
 
 fn fixture_nested_constrained() -> String {
@@ -380,17 +321,10 @@ fn fixture_nested_constrained() -> String {
         );
     let cfg_src = "INIT Init\nNEXT Next\nCONSTANTS\n  a1 = a1\n  a2 = a2\n  Actors <- DefaultActors\nINVARIANT Inv\n";
     let (p, cfg) = load("Nested", &tla, cfg_src);
-    let (inv, lim) = ([def_expr(&p, "Inv")], [def_expr(&p, "Lim")]);
-    ordered_projection_with_spec(
-        &p,
-        &cfg,
-        &def_expr(&p, "Init"),
-        &def_expr(&p, "Next"),
-        CheckSpec { invariants: &inv, constraints: &lim, ..CheckSpec::default() },
-    )
-    .expect("nested projection with CONSTANT <- and CONSTRAINT")
-    .certificate
-    .lean
+    with_spec(&p, &["Inv"], &[], &["Lim"], &[], &[], |i, n, s| ordered_projection_with_spec(&p, &cfg, i, n, s))
+        .expect("nested projection with CONSTANT <- and CONSTRAINT")
+        .certificate
+        .lean
 }
 
 fn fixture_live_constrained() -> String {
@@ -399,25 +333,15 @@ fn fixture_live_constrained() -> String {
         "Lim == observed \\in BOOLEAN\n=============================================================================",
     );
     let (p, cfg) = load("LiveVersions", &tla, "INIT Init\nNEXT Next\nCONSTANT Actors = {a1, a2}\nINVARIANT Inv\n");
-    let (inv, lim) = ([def_expr(&p, "Inv")], [def_expr(&p, "Lim")]);
-    ordered_projection_with_spec(
-        &p,
-        &cfg,
-        &def_expr(&p, "Init"),
-        &def_expr(&p, "Next"),
-        CheckSpec { invariants: &inv, constraints: &lim, ..CheckSpec::default() },
-    )
-    .expect("live versions projection with CONSTRAINT")
-    .certificate
-    .lean
+    with_spec(&p, &["Inv"], &[], &["Lim"], &[], &[], |i, n, s| ordered_projection_with_spec(&p, &cfg, i, n, s))
+        .expect("live versions projection with CONSTRAINT")
+        .certificate
+        .lean
 }
 
 fn fixture_field_action_certificate() -> String {
     let (p, cfg) = fixture_field_action_constrained();
-    let (inv, c, ac, ap) =
-        ([def_expr(&p, "Inv")], [def_expr(&p, "StateLimit")], [def_expr(&p, "ActLimit")], [action_prop_expr(&p, "ActProp")]);
-    let spec = CheckSpec { invariants: &inv, constraints: &c, action_constraints: &ac, action_props: &ap, ..CheckSpec::default() };
-    phase_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
+    with_spec(&p, &["Inv"], &[], &["StateLimit"], &["ActLimit"], &["ActProp"], |i, n, s| phase_projection_with_spec(&p, &cfg, i, n, s))
         .expect("field projection with action checks")
         .certificate
         .lean
@@ -458,10 +382,7 @@ ActProp == [][ bit' \in BOOLEAN ]_bit
 ====
 "#;
     let (p, cfg) = load("OrdAction", tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
-    let (inv, c, ac, ap) =
-        ([def_expr(&p, "Inv")], [def_expr(&p, "StateLimit")], [def_expr(&p, "ActLimit")], [action_prop_expr(&p, "ActProp")]);
-    let spec = CheckSpec { invariants: &inv, constraints: &c, action_constraints: &ac, action_props: &ap, ..CheckSpec::default() };
-    ordered_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
+    with_spec(&p, &["Inv"], &[], &["StateLimit"], &["ActLimit"], &["ActProp"], |i, n, s| ordered_projection_with_spec(&p, &cfg, i, n, s))
         .expect("ordered projection should certify core-only action checks")
         .certificate
         .lean
@@ -480,9 +401,7 @@ fn fixture_nested_action_constrained() -> String {
         );
     let cfg_src = "INIT Init\nNEXT Next\nCONSTANTS\n  a1 = a1\n  a2 = a2\n  Actors <- DefaultActors\nINVARIANT Inv\n";
     let (p, cfg) = load("Nested", &tla, cfg_src);
-    let (inv, lim, ac, ap) = ([def_expr(&p, "Inv")], [def_expr(&p, "Lim")], [def_expr(&p, "ActLimit")], [action_prop_expr(&p, "ActProp")]);
-    let spec = CheckSpec { invariants: &inv, constraints: &lim, action_constraints: &ac, action_props: &ap, ..CheckSpec::default() };
-    ordered_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
+    with_spec(&p, &["Inv"], &[], &["Lim"], &["ActLimit"], &["ActProp"], |i, n, s| ordered_projection_with_spec(&p, &cfg, i, n, s))
         .expect("nested projection should certify retained-only action checks")
         .certificate
         .lean
@@ -501,9 +420,7 @@ fn fixture_live_action_constrained() -> String {
         );
     let cfg_src = "INIT Init\nNEXT Next\nCONSTANT Actors = {a1, a2}\nINVARIANT Inv\n";
     let (p, cfg) = load("LiveVersions", &tla, cfg_src);
-    let (inv, lim, ac, ap) = ([def_expr(&p, "Inv")], [def_expr(&p, "Lim")], [def_expr(&p, "ActLimit")], [action_prop_expr(&p, "ActProp")]);
-    let spec = CheckSpec { invariants: &inv, constraints: &lim, action_constraints: &ac, action_props: &ap, ..CheckSpec::default() };
-    ordered_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), spec)
+    with_spec(&p, &["Inv"], &[], &["Lim"], &["ActLimit"], &["ActProp"], |i, n, s| ordered_projection_with_spec(&p, &cfg, i, n, s))
         .expect("live-version projection should certify retained-only action checks")
         .certificate
         .lean
@@ -721,17 +638,10 @@ BadQuantLimit == \A i \in C : i >= 0
 ====
 "#;
     let (p, cfg) = load("ConstSubstNat", tla, "INIT Init\nNEXT Next\nCONSTANT C <- Nat\nINVARIANT Inv\n");
-    let (inv, good) = ([def_expr(&p, "Inv")], [def_expr(&p, "GoodLimit")]);
-    let cert = unobserved_projection_with_spec(
-        &p,
-        &cfg,
-        &def_expr(&p, "Init"),
-        &def_expr(&p, "Next"),
-        CheckSpec { invariants: &inv, constraints: &good, ..CheckSpec::default() },
-    )
-    .expect("C <- Nat with `1 \\in C` should certify faithfully as Builtin(Nat)")
-    .certificate
-    .lean;
+    let cert = with_spec(&p, &["Inv"], &[], &["GoodLimit"], &[], &[], |i, n, s| unobserved_projection_with_spec(&p, &cfg, i, n, s))
+        .expect("C <- Nat with `1 \\in C` should certify faithfully as Builtin(Nat)")
+        .certificate
+        .lean;
     (p, cfg, cert)
 }
 
@@ -754,17 +664,10 @@ fn build_large_bindings_spec(count: usize) -> (Program, Config) {
 
 fn fixture_large_const_subst_512() -> String {
     let (p, cfg) = build_large_bindings_spec(512);
-    let (inv, lim) = ([def_expr(&p, "Inv")], [def_expr(&p, "Lim")]);
-    unobserved_projection_with_spec(
-        &p,
-        &cfg,
-        &def_expr(&p, "Init"),
-        &def_expr(&p, "Next"),
-        CheckSpec { invariants: &inv, constraints: &lim, ..CheckSpec::default() },
-    )
-    .expect("512 constant substitutions should certify with scalable proof")
-    .certificate
-    .lean
+    with_spec(&p, &["Inv"], &[], &["Lim"], &[], &[], |i, n, s| unobserved_projection_with_spec(&p, &cfg, i, n, s))
+        .expect("512 constant substitutions should certify with scalable proof")
+        .certificate
+        .lean
 }
 
 fn fixture_marker_strings_in_model_data() -> (String, String) {
@@ -773,32 +676,19 @@ fn fixture_marker_strings_in_model_data() -> (String, String) {
         "---- MODULE LabelsPlain ----\nEXTENDS Naturals\nVARIABLE x, tag\nInit == x = 0 /\\ tag = {marker_payload:?}\nNext == x' = 1 /\\ tag' = \"step\"\nInv == x \\in {{0, 1}}\n====\n"
     );
     let (p1, c1) = load("LabelsPlain", &uncons_tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
-    let plain_cert = unobserved_projection_with_spec(
-        &p1,
-        &c1,
-        &def_expr(&p1, "Init"),
-        &def_expr(&p1, "Next"),
-        CheckSpec::invariants_only(&[def_expr(&p1, "Inv")]),
-    )
-    .expect("unconstrained erasure with marker text in model data")
-    .certificate
-    .lean;
+    let plain_cert = with_spec(&p1, &["Inv"], &[], &[], &[], &[], |i, n, s| unobserved_projection_with_spec(&p1, &c1, i, n, s))
+        .expect("unconstrained erasure with marker text in model data")
+        .certificate
+        .lean;
 
     let cons_tla = format!(
         "---- MODULE LabelsConstrained ----\nEXTENDS Naturals\nCONSTANT Cap\nVARIABLE x, tag\nTwo == 2\nInit == x = 0 /\\ tag = {marker_payload:?}\nNext == x' = 1 /\\ tag' = \"step\"\nInv == x <= Cap\nLim == x < Cap\n====\n"
     );
     let (p2, c2) = load("LabelsConstrained", &cons_tla, "INIT Init\nNEXT Next\nCONSTANT Cap <- Two\nINVARIANT Inv\nCONSTRAINT Lim\n");
-    let (inv2, lim2) = ([def_expr(&p2, "Inv")], [def_expr(&p2, "Lim")]);
-    let cons_cert = unobserved_projection_with_spec(
-        &p2,
-        &c2,
-        &def_expr(&p2, "Init"),
-        &def_expr(&p2, "Next"),
-        CheckSpec { invariants: &inv2, constraints: &lim2, ..CheckSpec::default() },
-    )
-    .expect("constrained erasure with substitution and marker text in model data")
-    .certificate
-    .lean;
+    let cons_cert = with_spec(&p2, &["Inv"], &[], &["Lim"], &[], &[], |i, n, s| unobserved_projection_with_spec(&p2, &c2, i, n, s))
+        .expect("constrained erasure with substitution and marker text in model data")
+        .certificate
+        .lean;
     (plain_cert, cons_cert)
 }
 
@@ -826,25 +716,10 @@ fn erasure_and_erased_keyed_certify_constrained_and_refuse_observed_subscript() 
     assert_constrained_lean(&composed, "GeneratedErasedEquivSymmetry");
     assert!(composed.contains("theorem erasure_constrained_certificate :"));
 
-    let (inv, ip, c, ac, ap_bad) = (
-        [def_expr(&p, "Inv")],
-        [def_expr(&p, "InitProp")],
-        [def_expr(&p, "StateLimit")],
-        [def_expr(&p, "ActLimit")],
-        [action_prop_expr(&p, "ActPropMentionsTag")],
-    );
-    let bad_spec = CheckSpec { invariants: &inv, init_props: &ip, constraints: &c, action_constraints: &ac, action_props: &ap_bad };
-    assert!(unobserved_projection_with_spec(&p, &cfg, &def_expr(&p, "Init"), &def_expr(&p, "Next"), bad_spec).is_none());
-    assert!(symmetry_projection_certificate_with_spec(
-        &p,
-        &cfg,
-        &def_expr(&p, "Init"),
-        &def_expr(&p, "Next"),
-        bad_spec,
-        &node_groups(),
-        &proj.view,
-    )
-    .is_none());
+    with_spec(&p, &["Inv"], &["InitProp"], &["StateLimit"], &["ActLimit"], &["ActPropMentionsTag"], |i, n, bad| {
+        assert!(unobserved_projection_with_spec(&p, &cfg, i, n, bad).is_none());
+        assert!(symmetry_projection_certificate_with_spec(&p, &cfg, i, n, bad, &node_groups(), &proj.view).is_none());
+    });
 
     let (ep, ecfg, eproj, ecomposed) = fixture_erased_equiv_constrained();
     assert_eq!(eproj.fields, vec!["audit"]);
@@ -852,64 +727,31 @@ fn erasure_and_erased_keyed_certify_constrained_and_refuse_observed_subscript() 
     assert_constrained_lean(&ecomposed, "GeneratedErasedEquivSymmetry");
     assert!(ecomposed.contains("theorem erasure_constrained_certificate :"));
 
-    let (einv, eip, ec, eac, eap_bad) = (
-        [def_expr(&ep, "Inv")],
-        [def_expr(&ep, "InitProp")],
-        [def_expr(&ep, "StateLimit")],
-        [def_expr(&ep, "ActLimit")],
-        [action_prop_expr(&ep, "ActPropMentionsAudit")],
-    );
-    let ebad_spec = CheckSpec { invariants: &einv, init_props: &eip, constraints: &ec, action_constraints: &eac, action_props: &eap_bad };
-    assert!(unobserved_projection_with_spec(&ep, &ecfg, &def_expr(&ep, "Init"), &def_expr(&ep, "Next"), ebad_spec).is_none());
-    assert!(symmetry_projection_certificate_with_spec(
-        &ep,
-        &ecfg,
-        &def_expr(&ep, "Init"),
-        &def_expr(&ep, "Next"),
-        ebad_spec,
-        &node_groups(),
-        &eproj.view,
-    )
-    .is_none());
+    with_spec(&ep, &["Inv"], &["InitProp"], &["StateLimit"], &["ActLimit"], &["ActPropMentionsAudit"], |i, n, bad| {
+        assert!(unobserved_projection_with_spec(&ep, &ecfg, i, n, bad).is_none());
+        assert!(symmetry_projection_certificate_with_spec(&ep, &ecfg, i, n, bad, &node_groups(), &eproj.view).is_none());
+    });
 }
 
 #[test]
 fn state_constraints_certify_and_sequence_projection_still_refuses_action_checks() {
     let (fp, fcfg, field_proj) = fixture_field_constrained();
     assert_constrained_lean(&field_proj.certificate, "GeneratedField");
-    let (finv, reads_buf, fact) = ([def_expr(&fp, "Inv")], [def_expr(&fp, "ConstraintReadsBuf")], [def_expr(&fp, "ActLimit")]);
-    assert!(phase_projection_with_spec(
-        &fp,
-        &fcfg,
-        &def_expr(&fp, "Init"),
-        &def_expr(&fp, "Next"),
-        CheckSpec { invariants: &finv, constraints: &reads_buf, ..CheckSpec::default() },
-    )
-    .is_none());
+    with_spec(&fp, &["Inv"], &[], &["ConstraintReadsBuf"], &[], &[], |i, n, s| {
+        assert!(phase_projection_with_spec(&fp, &fcfg, i, n, s).is_none());
+    });
     // An endpoint action check over the retained control field is now certified.
-    let action_proj = phase_projection_with_spec(
-        &fp,
-        &fcfg,
-        &def_expr(&fp, "Init"),
-        &def_expr(&fp, "Next"),
-        CheckSpec { invariants: &finv, action_constraints: &fact, ..CheckSpec::default() },
-    )
-    .expect("field projection with a control-field action constraint");
+    let action_proj = with_spec(&fp, &["Inv"], &[], &[], &["ActLimit"], &[], |i, n, s| phase_projection_with_spec(&fp, &fcfg, i, n, s))
+        .expect("field projection with a control-field action constraint");
     let action_cert = &action_proj.certificate;
     assert_constrained_lean(action_cert, "GeneratedField");
     assert!(action_cert.contains("def actionConstraint"));
 
     let (sp, scfg, seq_proj) = fixture_sequence_constrained();
     assert_constrained_lean(&seq_proj.certificate, "GeneratedLength");
-    let (sinv, sact) = ([def_expr(&sp, "Inv")], [def_expr(&sp, "ActLimit")]);
-    assert!(sequence_length_projection_with_spec(
-        &sp,
-        &scfg,
-        &def_expr(&sp, "Init"),
-        &def_expr(&sp, "Next"),
-        CheckSpec { invariants: &sinv, action_constraints: &sact, ..CheckSpec::default() },
-    )
-    .is_none());
+    with_spec(&sp, &["Inv"], &[], &[], &["ActLimit"], &[], |i, n, s| {
+        assert!(sequence_length_projection_with_spec(&sp, &scfg, i, n, s).is_none());
+    });
 
     assert_constrained_lean(&fixture_history_constrained(), "GeneratedHistory");
 
@@ -1029,25 +871,12 @@ Inv == x \in {0, 1}
         let cfg_src = format!("INIT Init\nNEXT Next\nCONSTANT C <- {target}\nINVARIANT Inv\n");
         let (p, cfg) = load("UnusedEffectSubst", effect_tla, &cfg_src);
         assert!(!cfg_constants_supported(&p, &cfg), "{target} must be rejected as impure");
-        assert!(unobserved_projection_with_spec(
-            &p,
-            &cfg,
-            &def_expr(&p, "Init"),
-            &def_expr(&p, "Next"),
-            CheckSpec::invariants_only(&[def_expr(&p, "Inv")]),
-        )
-        .is_none());
+        assert!(with_spec(&p, &["Inv"], &[], &[], &[], &[], |i, n, s| unobserved_projection_with_spec(&p, &cfg, i, n, s)).is_none());
     }
     let (p, cfg) = load("UnusedEffectSubst", effect_tla, "INIT Init\nNEXT Next\nCONSTANT C <- PureWrapper\nINVARIANT Inv\n");
     assert!(cfg_constants_supported(&p, &cfg), "PureWrapper must be accepted as pure");
-    let proj = unobserved_projection_with_spec(
-        &p,
-        &cfg,
-        &def_expr(&p, "Init"),
-        &def_expr(&p, "Next"),
-        CheckSpec::invariants_only(&[def_expr(&p, "Inv")]),
-    )
-    .expect("pure unused substitution target should still certify erasure");
+    let proj = with_spec(&p, &["Inv"], &[], &[], &[], &[], |i, n, s| unobserved_projection_with_spec(&p, &cfg, i, n, s))
+        .expect("pure unused substitution target should still certify erasure");
     assert_eq!(proj.fields, vec!["tag"]);
 }
 
@@ -1147,16 +976,8 @@ fn refuses_partial_and_overflowing_state_projection_constraints() {
     ];
     for (name, tla, derive) in cases {
         let (p, cfg) = load(name, tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
-        let (inv, lim) = ([def_expr(&p, "Inv")], [def_expr(&p, "Limit")]);
         assert!(
-            derive(
-                &p,
-                &cfg,
-                &def_expr(&p, "Init"),
-                &def_expr(&p, "Next"),
-                CheckSpec { invariants: &inv, constraints: &lim, ..CheckSpec::default() }
-            )
-            .is_none(),
+            with_spec(&p, &["Inv"], &[], &["Limit"], &[], &[], |i, n, s| derive(&p, &cfg, i, n, s)).is_none(),
             "{name} must refuse partial or overflowing constraint"
         );
     }
@@ -1168,15 +989,9 @@ fn certifies_builtin_nat_and_distinguishes_tuple_vs_many_const_substs() {
     assert_constrained_lean(&cert, "GeneratedErasure");
     assert!(cert.contains("\"Builtin(Nat)\""), "expected Builtin(Nat), got:\n{cert}");
     assert!(!cert.contains("\"SetEnum()\""), "Nat must never lower to placeholder SetEnum()");
-    let (inv, bad) = ([def_expr(&p, "Inv")], [def_expr(&p, "BadQuantLimit")]);
-    assert!(unobserved_projection_with_spec(
-        &p,
-        &cfg,
-        &def_expr(&p, "Init"),
-        &def_expr(&p, "Next"),
-        CheckSpec { invariants: &inv, constraints: &bad, ..CheckSpec::default() },
-    )
-    .is_none());
+    assert!(
+        with_spec(&p, &["Inv"], &[], &["BadQuantLimit"], &[], &[], |i, n, s| unobserved_projection_with_spec(&p, &cfg, i, n, s)).is_none()
+    );
 
     let binder_tla = r#"---- MODULE BinderConstCert ----
 EXTENDS Naturals
@@ -1193,26 +1008,14 @@ Lim == C
 "#;
     let (pm, cm) = load("BinderConstCert", binder_tla, "INIT Init\nNEXT Next\nCONSTANT C <- TruthMany\nINVARIANT Inv\n");
     let (pt, ct) = load("BinderConstCert", binder_tla, "INIT Init\nNEXT Next\nCONSTANT C <- TruthTuple\nINVARIANT Inv\n");
-    let cert_many = unobserved_projection_with_spec(
-        &pm,
-        &cm,
-        &def_expr(&pm, "Init"),
-        &def_expr(&pm, "Next"),
-        CheckSpec { invariants: &[def_expr(&pm, "Inv")], constraints: &[def_expr(&pm, "Lim")], ..CheckSpec::default() },
-    )
-    .unwrap()
-    .certificate
-    .lean;
-    let cert_tuple = unobserved_projection_with_spec(
-        &pt,
-        &ct,
-        &def_expr(&pt, "Init"),
-        &def_expr(&pt, "Next"),
-        CheckSpec { invariants: &[def_expr(&pt, "Inv")], constraints: &[def_expr(&pt, "Lim")], ..CheckSpec::default() },
-    )
-    .unwrap()
-    .certificate
-    .lean;
+    let cert_many = with_spec(&pm, &["Inv"], &[], &["Lim"], &[], &[], |i, n, s| unobserved_projection_with_spec(&pm, &cm, i, n, s))
+        .unwrap()
+        .certificate
+        .lean;
+    let cert_tuple = with_spec(&pt, &["Inv"], &[], &["Lim"], &[], &[], |i, n, s| unobserved_projection_with_spec(&pt, &ct, i, n, s))
+        .unwrap()
+        .certificate
+        .lean;
     assert!(cert_many.contains("Many(") && !cert_many.contains("Tuple(L"));
     assert!(cert_tuple.contains("Tuple(L"));
     assert_ne!(cert_many, cert_tuple);
@@ -1227,15 +1030,8 @@ fn large_const_subst_scales_to_512_and_refuses_above_cap_and_handles_marker_lite
 
     // Above MAX_CERT_CONST_SUBSTS (1024), erasure must refuse cleanly before installing any reduction.
     let (p_over, cfg_over) = build_large_bindings_spec(1025);
-    let (inv, lim) = ([def_expr(&p_over, "Inv")], [def_expr(&p_over, "Lim")]);
-    assert!(unobserved_projection_with_spec(
-        &p_over,
-        &cfg_over,
-        &def_expr(&p_over, "Init"),
-        &def_expr(&p_over, "Next"),
-        CheckSpec { invariants: &inv, constraints: &lim, ..CheckSpec::default() },
-    )
-    .is_none());
+    assert!(with_spec(&p_over, &["Inv"], &[], &["Lim"], &[], &[], |i, n, s| unobserved_projection_with_spec(&p_over, &cfg_over, i, n, s))
+        .is_none());
 
     let (plain_markers, cons_markers) = fixture_marker_strings_in_model_data();
     assert!(plain_markers.contains("def constSubstDeclared"));
@@ -1252,17 +1048,12 @@ fn fixture_shipped_action_checks() -> String {
     let cfg_src = std::fs::read_to_string(root.join("proofs/field/ActionChecks.cfg")).unwrap();
     let program = Program::load(&root.join("proofs/field/ActionChecks.tla"), &[]).unwrap();
     let cfg = parse_cfg(&cfg_src).unwrap();
-    let (inv, lim, ac, ap) = (
-        [def_expr(&program, "Inv")],
-        [def_expr(&program, "StateLimit")],
-        [def_expr(&program, "ActLimit")],
-        [action_prop_expr(&program, "ActProp")],
-    );
-    let spec = CheckSpec { invariants: &inv, constraints: &lim, action_constraints: &ac, action_props: &ap, ..CheckSpec::default() };
-    phase_projection_with_spec(&program, &cfg, &def_expr(&program, "Init"), &def_expr(&program, "Next"), spec)
-        .expect("the shipped ActionChecks projection")
-        .certificate
-        .lean
+    with_spec(&program, &["Inv"], &[], &["StateLimit"], &["ActLimit"], &["ActProp"], |i, n, s| {
+        phase_projection_with_spec(&program, &cfg, i, n, s)
+    })
+    .expect("the shipped ActionChecks projection")
+    .certificate
+    .lean
 }
 
 /// A certificate whose only data field is dead in every phase, so clearing the
@@ -1468,16 +1259,8 @@ Inv == m \in [{1} -> Nat]
     ];
     for (name, tla) in cases {
         let (p, cfg) = load(name, tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
-        let inv = [def_expr(&p, "Inv")];
         assert!(
-            threshold_counter_projection_with_spec(
-                &p,
-                &cfg,
-                &def_expr(&p, "Init"),
-                &def_expr(&p, "Next"),
-                CheckSpec::invariants_only(&inv)
-            )
-            .is_none(),
+            with_spec(&p, &["Inv"], &[], &[], &[], &[], |i, n, s| threshold_counter_projection_with_spec(&p, &cfg, i, n, s)).is_none(),
             "{name} must refuse projection when opaque recursive def has unresolved captures"
         );
     }
@@ -1542,15 +1325,8 @@ Inv == m \in [{1} -> Nat]
 
     for (name, tla, expect_math) in cases {
         let (p, cfg) = load(name, tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
-        let inv = [def_expr(&p, "Inv")];
-        let proj = threshold_counter_projection_with_spec(
-            &p,
-            &cfg,
-            &def_expr(&p, "Init"),
-            &def_expr(&p, "Next"),
-            CheckSpec::invariants_only(&inv),
-        )
-        .unwrap_or_else(|| panic!("{name} should certify"));
+        let proj = with_spec(&p, &["Inv"], &[], &[], &[], &[], |i, n, s| threshold_counter_projection_with_spec(&p, &cfg, i, n, s))
+            .unwrap_or_else(|| panic!("{name} should certify"));
         assert_eq!(proj.mathematical_counter_arithmetic, expect_math, "{name}: expected mathematical_counter_arithmetic={expect_math}");
     }
 }
@@ -1637,16 +1413,11 @@ StateBound == \A n \in Nodes : state[n] <= 2
         "INIT Init\nNEXT Next\nCONSTANTS\n  Nodes = {n1, n2}\n  Ok <- Bound\nINVARIANT Inv\nCONSTRAINT StateBound\nCHECK_DEADLOCK FALSE\n",
     );
     assert!(cfg_constants_supported(&program, &cfg));
-    let cert = unobserved_projection_with_spec(
-        &program,
-        &cfg,
-        &def_expr(&program, "Init"),
-        &def_expr(&program, "Next"),
-        CheckSpec { invariants: &[def_expr(&program, "Inv")], constraints: &[def_expr(&program, "StateBound")], ..CheckSpec::default() },
-    )
-    .expect("constrained override projection must certify")
-    .certificate
-    .lean;
+    let cert =
+        with_spec(&program, &["Inv"], &[], &["StateBound"], &[], &[], |i, n, s| unobserved_projection_with_spec(&program, &cfg, i, n, s))
+            .expect("constrained override projection must certify")
+            .certificate
+            .lean;
     assert!(cert.contains("def_subst_bindings_match"), "declared/applied binding missing");
     assert!(cert.contains("def_subst_sound"), "override soundness lifting missing");
     assert!(cert.contains("def_subst_constrained_sound"), "constrained override soundness lifting missing");

@@ -2,8 +2,11 @@
 //! with `UniqueKind`, `ProjKind`, `bindFold`, and leaf candidate totality verification.
 
 use super::super::sym_totality::{CheckEnv, Shape};
-use super::super::{expr_alpha_eq_with_bindings, flatten_conjuncts, try_subst_local, variable};
-use super::domain_infer::{domain_is_integer, expr_has_choose, group_mask_exact, mask_atoms_domain, GroupInfo, VarShape};
+use super::super::{
+    expr_alpha_eq_with_bindings, expr_has_choose, flatten_conjuncts, is_short_circuit_hoist_barrier, is_state_modal_barrier,
+    try_subst_local, variable, visit_except_hoist_children, ExceptChild,
+};
+use super::domain_infer::{domain_is_integer, group_mask_exact, mask_atoms_domain, GroupInfo, VarShape};
 use super::mentions_local;
 use super::pure_expr::{bounded, AuxScope, MsgBoundVar};
 use super::{Atom, Domain, Domains, Emitter, GroupMask, KeyRef, Locals};
@@ -27,16 +30,15 @@ pub(super) enum ExtractedChoice {
     Unique { uk: String, mask: GroupMask, hole: LocalId, replaced: Expr },
 }
 
-impl Emitter<'_> {
-    pub(super) fn contains_any_choose(&self, e: &Expr) -> bool {
-        if matches!(&*e.kind, ExprKind::Choose { .. }) {
-            return true;
+impl ExtractedChoice {
+    fn replaced_mut(&mut self) -> &mut Expr {
+        match self {
+            Self::Fold { replaced, .. } | Self::Proj { replaced, .. } | Self::Unique { replaced, .. } => replaced,
         }
-        let mut found = false;
-        visit::children(e, &mut |c| found |= self.contains_any_choose(c));
-        found
     }
+}
 
+impl Emitter<'_> {
     pub(super) fn choose_scope_locals(&self, keys: &[(LocalId, GroupMask)], aux: &AuxScope) -> Locals {
         let mut locals = self.step_locals.clone();
         for &(lid, kmask) in keys {
@@ -172,8 +174,38 @@ impl Emitter<'_> {
         Some(out)
     }
 
+    fn bind_extracted_choice(
+        &mut self,
+        prefix: &str,
+        ex: ExtractedChoice,
+        keys: &[(LocalId, GroupMask)],
+        aux: &AuxScope,
+        lower_inner: impl FnOnce(&mut Self, &Expr, &[(LocalId, GroupMask)], &AuxScope) -> Option<String>,
+    ) -> Option<String> {
+        match ex {
+            ExtractedChoice::Fold { mask, filter, term, hole, replaced } => {
+                let mut aux2 = aux.clone();
+                aux2.fold_ints.insert(0, hole);
+                let inner = lower_inner(self, &replaced, keys, &aux2)?;
+                bounded(format!("({prefix}.bindFold {} {filter} {term} {inner})", self.mask_lean(mask)))
+            }
+            ExtractedChoice::Proj { pk, hole, replaced } => {
+                let mut aux2 = aux.clone();
+                aux2.proj_vals.insert(0, hole);
+                let inner = lower_inner(self, &replaced, keys, &aux2)?;
+                bounded(format!("({prefix}.bindProj {pk} {inner})"))
+            }
+            ExtractedChoice::Unique { uk, mask, hole, replaced } => {
+                let mut keys2 = keys.to_vec();
+                keys2.insert(0, (hole, mask));
+                let inner = lower_inner(self, &replaced, &keys2, aux)?;
+                bounded(format!("({prefix}.bindUnique {uk} {inner})"))
+            }
+        }
+    }
+
     fn choice_test(&mut self, e: &Expr, keys: &[(LocalId, GroupMask)], aux: &AuxScope) -> Option<String> {
-        if !self.contains_any_choose(e) {
+        if !expr_has_choose(e) {
             return bounded(format!("(ChoiceTest.pure {})", self.pure_test(e, keys, aux)?));
         }
         match &*e.kind {
@@ -207,30 +239,12 @@ impl Emitter<'_> {
             }
             _ => {}
         }
-        match self.extract_one_choice(e, keys, aux)? {
-            ExtractedChoice::Fold { mask, filter, term, hole, replaced } => {
-                let mut aux2 = aux.clone();
-                aux2.fold_ints.insert(0, hole);
-                let inner = self.choice_test(&replaced, keys, &aux2)?;
-                bounded(format!("(ChoiceTest.bindFold {} {filter} {term} {inner})", self.mask_lean(mask)))
-            }
-            ExtractedChoice::Proj { pk, hole, replaced } => {
-                let mut aux2 = aux.clone();
-                aux2.proj_vals.insert(0, hole);
-                let inner = self.choice_test(&replaced, keys, &aux2)?;
-                bounded(format!("(ChoiceTest.bindProj {pk} {inner})"))
-            }
-            ExtractedChoice::Unique { uk, mask, hole, replaced } => {
-                let mut keys2 = keys.to_vec();
-                keys2.insert(0, (hole, mask));
-                let inner = self.choice_test(&replaced, &keys2, aux)?;
-                bounded(format!("(ChoiceTest.bindUnique {uk} {inner})"))
-            }
-        }
+        let ex = self.extract_one_choice(e, keys, aux)?;
+        self.bind_extracted_choice("ChoiceTest", ex, keys, aux, Self::choice_test)
     }
 
     pub(super) fn choice_expr(&mut self, e: &Expr, keys: &[(LocalId, GroupMask)], aux: &AuxScope) -> Option<String> {
-        if !self.contains_any_choose(e) {
+        if !expr_has_choose(e) {
             return bounded(format!("(ChoiceExpr.pure {})", self.pure_expr(e, keys, aux)?));
         }
         if let ExprKind::If { cond, then, els } = &*e.kind {
@@ -241,26 +255,8 @@ impl Emitter<'_> {
                 self.choice_expr(els, keys, aux)?
             ));
         }
-        match self.extract_one_choice(e, keys, aux)? {
-            ExtractedChoice::Fold { mask, filter, term, hole, replaced } => {
-                let mut aux2 = aux.clone();
-                aux2.fold_ints.insert(0, hole);
-                let inner = self.choice_expr(&replaced, keys, &aux2)?;
-                bounded(format!("(ChoiceExpr.bindFold {} {filter} {term} {inner})", self.mask_lean(mask)))
-            }
-            ExtractedChoice::Proj { pk, hole, replaced } => {
-                let mut aux2 = aux.clone();
-                aux2.proj_vals.insert(0, hole);
-                let inner = self.choice_expr(&replaced, keys, &aux2)?;
-                bounded(format!("(ChoiceExpr.bindProj {pk} {inner})"))
-            }
-            ExtractedChoice::Unique { uk, mask, hole, replaced } => {
-                let mut keys2 = keys.to_vec();
-                keys2.insert(0, (hole, mask));
-                let inner = self.choice_expr(&replaced, &keys2, aux)?;
-                bounded(format!("(ChoiceExpr.bindUnique {uk} {inner})"))
-            }
-        }
+        let ex = self.extract_one_choice(e, keys, aux)?;
+        self.bind_extracted_choice("ChoiceExpr", ex, keys, aux, Self::choice_expr)
     }
 
     pub(super) fn choice_slot_expr(
@@ -271,26 +267,6 @@ impl Emitter<'_> {
         keys: &[(LocalId, GroupMask)],
         aux: &AuxScope,
     ) -> Option<String> {
-        if !self.contains_any_choose(e) {
-            if let ExprKind::If { cond, then, els } = &*e.kind {
-                return bounded(format!(
-                    "(ChoiceSlotExpr.ite (ChoiceTest.pure {}) {} {})",
-                    self.pure_test(cond, keys, aux)?,
-                    self.choice_slot_expr(then, mask, has_fixed, keys, aux)?,
-                    self.choice_slot_expr(els, mask, has_fixed, keys, aux)?
-                ));
-            }
-            if let Some((kref, kmask, k_has_fixed)) = self.key_ref(e, keys, aux) {
-                if (kmask & !mask) != 0 || (k_has_fixed && !has_fixed) {
-                    return None;
-                }
-                return Some(format!("(ChoiceSlotExpr.ref {})", kref.lean()));
-            }
-            if has_fixed {
-                return bounded(format!("(ChoiceSlotExpr.fixedVal {})", self.pure_expr(e, keys, aux)?));
-            }
-            return None;
-        }
         if let ExprKind::If { cond, then, els } = &*e.kind {
             return bounded(format!(
                 "(ChoiceSlotExpr.ite {} {} {})",
@@ -299,26 +275,17 @@ impl Emitter<'_> {
                 self.choice_slot_expr(els, mask, has_fixed, keys, aux)?
             ));
         }
-        match self.extract_one_choice(e, keys, aux)? {
-            ExtractedChoice::Fold { mask: fmask, filter, term, hole, replaced } => {
-                let mut aux2 = aux.clone();
-                aux2.fold_ints.insert(0, hole);
-                let inner = self.choice_slot_expr(&replaced, mask, has_fixed, keys, &aux2)?;
-                bounded(format!("(ChoiceSlotExpr.bindFold {} {filter} {term} {inner})", self.mask_lean(fmask)))
+        if !expr_has_choose(e) {
+            if let Some((kref, kmask, k_has_fixed)) = self.key_ref(e, keys, aux) {
+                if (kmask & !mask) != 0 || (k_has_fixed && !has_fixed) {
+                    return None;
+                }
+                return Some(format!("(ChoiceSlotExpr.ref {})", kref.lean()));
             }
-            ExtractedChoice::Proj { pk, hole, replaced } => {
-                let mut aux2 = aux.clone();
-                aux2.proj_vals.insert(0, hole);
-                let inner = self.choice_slot_expr(&replaced, mask, has_fixed, keys, &aux2)?;
-                bounded(format!("(ChoiceSlotExpr.bindProj {pk} {inner})"))
-            }
-            ExtractedChoice::Unique { uk, mask: umask, hole, replaced } => {
-                let mut keys2 = keys.to_vec();
-                keys2.insert(0, (hole, umask));
-                let inner = self.choice_slot_expr(&replaced, mask, has_fixed, &keys2, aux)?;
-                bounded(format!("(ChoiceSlotExpr.bindUnique {uk} {inner})"))
-            }
+            return if has_fixed { bounded(format!("(ChoiceSlotExpr.fixedVal {})", self.pure_expr(e, keys, aux)?)) } else { None };
         }
+        let ex = self.extract_one_choice(e, keys, aux)?;
+        self.bind_extracted_choice("ChoiceSlotExpr", ex, keys, aux, |this, r, k, a| this.choice_slot_expr(r, mask, has_fixed, k, a))
     }
 
     /// Extract the leftmost unconditional choice item from `e` without crossing
@@ -349,93 +316,47 @@ impl Emitter<'_> {
             let replaced = Expr::new(ExprKind::Local(hole), e.span);
             return Some(ExtractedChoice::Unique { uk, mask, hole, replaced });
         }
-        if is_choice_hoist_barrier(e) {
+        if is_short_circuit_hoist_barrier(e) {
             return None;
         }
         // In `[base EXCEPT ![k1][k2] = rhs]`, `base` and `k1` are always evaluated
         // unconditionally; `rhs` is unconditionally evaluated only when `k1` is proved to be in
         // `DOMAIN base` (e.g. a single-key update on a `FixedMap`/`BoolMapFlag` variable).
         if let ExprKind::Except { base, updates } = &*e.kind {
-            if updates.iter().any(|(path, rhs)| {
-                path.iter().skip(1).any(|k| matches!(k, ExceptKey::Index(ixs) if ixs.iter().any(|x| self.contains_any_choose(x))))
-                    || (self.contains_any_choose(rhs) && !self.except_update_unconditional(base, path))
-            }) {
+            use std::ops::ControlFlow;
+            // Reject upfront if any guarded deeper index or unproved RHS carries CHOOSE.
+            let blocked = visit_except_hoist_children(base, updates, |child| match child {
+                ExceptChild::GuardedIndex(ix) if expr_has_choose(ix) => ControlFlow::Break(()),
+                ExceptChild::Rhs { path, expr, .. } if expr_has_choose(expr) && !self.except_update_unconditional(base, path) => {
+                    ControlFlow::Break(())
+                }
+                _ => ControlFlow::Continue(()),
+            })
+            .is_some();
+            if blocked {
                 return None;
             }
-            if self.contains_any_choose(base) {
-                let mut ex = self.extract_one_choice(base, keys, aux)?;
-                let repl = match &ex {
-                    ExtractedChoice::Fold { replaced, .. }
-                    | ExtractedChoice::Proj { replaced, .. }
-                    | ExtractedChoice::Unique { replaced, .. } => replaced.clone(),
-                };
-                let out = Expr::new(ExprKind::Except { base: repl, updates: updates.clone() }, e.span);
-                match &mut ex {
-                    ExtractedChoice::Fold { replaced, .. }
-                    | ExtractedChoice::Proj { replaced, .. }
-                    | ExtractedChoice::Unique { replaced, .. } => *replaced = out,
+            let (pos, child) = visit_except_hoist_children(base, updates, |child| match child {
+                ExceptChild::Unconditional { pos, expr } | ExceptChild::Rhs { pos, expr, .. } if expr_has_choose(expr) => {
+                    ControlFlow::Break((pos, expr))
                 }
-                return Some(ex);
-            }
-            for (ui, (path, rhs)) in updates.iter().enumerate() {
-                if let Some(ExceptKey::Index(ixs)) = path.first() {
-                    for (ii, ix) in ixs.iter().enumerate() {
-                        if self.contains_any_choose(ix) {
-                            let mut ex = self.extract_one_choice(ix, keys, aux)?;
-                            let repl = match &ex {
-                                ExtractedChoice::Fold { replaced, .. }
-                                | ExtractedChoice::Proj { replaced, .. }
-                                | ExtractedChoice::Unique { replaced, .. } => replaced.clone(),
-                            };
-                            let mut new_updates = updates.clone();
-                            if let ExceptKey::Index(ref mut new_ixs) = new_updates[ui].0[0] {
-                                new_ixs[ii] = repl;
-                            }
-                            let out = Expr::new(ExprKind::Except { base: base.clone(), updates: new_updates }, e.span);
-                            match &mut ex {
-                                ExtractedChoice::Fold { replaced, .. }
-                                | ExtractedChoice::Proj { replaced, .. }
-                                | ExtractedChoice::Unique { replaced, .. } => *replaced = out,
-                            }
-                            return Some(ex);
-                        }
-                    }
-                }
-                if self.contains_any_choose(rhs) && self.except_update_unconditional(base, path) {
-                    let mut ex = self.extract_one_choice(rhs, keys, aux)?;
-                    let repl = match &ex {
-                        ExtractedChoice::Fold { replaced, .. }
-                        | ExtractedChoice::Proj { replaced, .. }
-                        | ExtractedChoice::Unique { replaced, .. } => replaced.clone(),
-                    };
-                    let mut new_updates = updates.clone();
-                    new_updates[ui].1 = repl;
-                    let out = Expr::new(ExprKind::Except { base: base.clone(), updates: new_updates }, e.span);
-                    match &mut ex {
-                        ExtractedChoice::Fold { replaced, .. }
-                        | ExtractedChoice::Proj { replaced, .. }
-                        | ExtractedChoice::Unique { replaced, .. } => *replaced = out,
-                    }
-                    return Some(ex);
-                }
-            }
-            return None;
+                _ => ControlFlow::Continue(()),
+            })?;
+            let mut ex = self.extract_one_choice(child, keys, aux)?;
+            let repl = ex.replaced_mut().clone();
+            *ex.replaced_mut() = pos.replace(e, repl);
+            return Some(ex);
         }
         let mut extracted: Option<ExtractedChoice> = None;
         let mut failed = false;
         let mut out = e.clone();
         visit::children_mut(&mut out, &mut |child| {
-            if extracted.is_some() || failed || !self.contains_any_choose(child) {
+            if extracted.is_some() || failed || !expr_has_choose(child) {
                 return;
             }
             match self.extract_one_choice(child, keys, aux) {
-                Some(ex) => {
-                    let repl = match &ex {
-                        ExtractedChoice::Fold { replaced, .. }
-                        | ExtractedChoice::Proj { replaced, .. }
-                        | ExtractedChoice::Unique { replaced, .. } => replaced.clone(),
-                    };
-                    *child = repl;
+                Some(mut ex) => {
+                    *child = ex.replaced_mut().clone();
                     extracted = Some(ex);
                 }
                 None => failed = true,
@@ -445,11 +366,7 @@ impl Emitter<'_> {
             return None;
         }
         if let Some(mut ex) = extracted {
-            match &mut ex {
-                ExtractedChoice::Fold { replaced, .. }
-                | ExtractedChoice::Proj { replaced, .. }
-                | ExtractedChoice::Unique { replaced, .. } => *replaced = out,
-            }
+            *ex.replaced_mut() = out;
             return Some(ex);
         }
         None
@@ -924,42 +841,6 @@ fn match_only_pattern<'a>(
     Some(q)
 }
 
-fn is_state_modal_barrier(e: &Expr) -> bool {
-    matches!(
-        &*e.kind,
-        ExprKind::TemporalQuant { .. }
-            | ExprKind::Let { .. }
-            | ExprKind::InstVar { .. }
-            | ExprKind::BoxAction { .. }
-            | ExprKind::AngleAction { .. }
-            | ExprKind::Fairness { .. }
-            | ExprKind::Builtin {
-                op: B::Prime | B::Enabled | B::Unchanged | B::Always | B::Eventually | B::LeadsTo | B::Compose | B::WhilePlus,
-                ..
-            }
-    )
-}
-
-fn is_choice_hoist_barrier(e: &Expr) -> bool {
-    is_state_modal_barrier(e)
-        || matches!(
-            &*e.kind,
-            ExprKind::And(_)
-                | ExprKind::Or(_)
-                | ExprKind::If { .. }
-                | ExprKind::Case { .. }
-                | ExprKind::Quant { .. }
-                | ExprKind::QuantUnbounded { .. }
-                | ExprKind::Choose { .. }
-                | ExprKind::FnConstruct { .. }
-                | ExprKind::SetFilter { .. }
-                | ExprKind::SetMap { .. }
-                | ExprKind::Lambda { .. }
-                | ExprKind::Apply { .. }
-                | ExprKind::Builtin { op: B::Implies | B::Equiv, .. }
-        )
-}
-
 pub(super) fn find_first_choice_node(e: &Expr, fold_vars: &HashMap<LocalId, Option<Expr>>) -> Option<Expr> {
     if let ExprKind::Field { record, .. } = &*e.kind {
         if let ExprKind::Choose { vars: BoundVars::Many(ids), set: Some(_), .. } = &*record.kind {
@@ -973,7 +854,7 @@ pub(super) fn find_first_choice_node(e: &Expr, fold_vars: &HashMap<LocalId, Opti
     if matches!(&*e.kind, ExprKind::Choose { .. }) {
         return Some(e.clone());
     }
-    if is_choice_hoist_barrier(e) {
+    if is_short_circuit_hoist_barrier(e) {
         return None;
     }
     let mut found = None;

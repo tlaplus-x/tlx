@@ -2,11 +2,9 @@
 //! Unchanged, history-free HIR leaves are recorded and universally interpreted;
 //! they cannot access the forgotten history. No source-model names are special.
 
-mod feedback;
-
 use std::{fmt::Write, sync::Arc};
 
-use super::super::{binding, mentions_var, unchanged, variable, Branch};
+use super::super::{binding, map_hoist_children_guarded, max_local, mentions_var, unchanged, variable, Branch};
 use super::{interval_end, one_local};
 use crate::{builtins::Builtin as B, hir::*, optimize::lean::literal};
 
@@ -295,21 +293,10 @@ impl<'a> Emitter<'a> {
     }
 
     pub(in super::super) fn summary_read(&mut self, e: &Expr) -> Option<String> {
-        if let Some(i) = self.monitors.iter().position(|m| Arc::ptr_eq(&m.kind, &e.kind)) {
-            let bit = format!("(s.2 ⟨{i}, by decide⟩)");
-            return Some(if matches!(&*e.kind, ExprKind::Quant { kind: QuantKind::Exists, .. }) { format!("(¬ {bit})") } else { bit });
+        if let Some(total) = self.total_summary_read(e) {
+            return Some(total);
         }
         match &*e.kind {
-            ExprKind::Builtin { op: B::Eq | B::Neq, args } if args.len() == 2 => {
-                let empty = |e: &Expr| matches!(&*e.kind, ExprKind::Tuple(es) if es.is_empty());
-                if (variable(&args[0], false) == Some(self.var) && empty(&args[1]))
-                    || (variable(&args[1], false) == Some(self.var) && empty(&args[0]))
-                {
-                    Some(if matches!(&*e.kind, ExprKind::Builtin { op: B::Eq, .. }) { "(¬ ∃ e, s.1 e)" } else { "(∃ e, s.1 e)" }.into())
-                } else {
-                    None
-                }
-            }
             ExprKind::Builtin { op: B::In, args } if args.len() == 2 && variable(&args[0], false) == Some(self.var) => {
                 let ExprKind::Builtin { op: B::Seq, args } = &*args[1].kind else { return None };
                 if args.len() != 1 {
@@ -320,6 +307,92 @@ impl<'a> Emitter<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Summary predicates that inspect only the state variable `self.var`
+    /// (monitored prefix bits or `h = <<>>` / `h # <<>>`) with zero subexpressions
+    /// that can fail at runtime, so hoisting them into a feedback hole is total.
+    pub(in super::super) fn total_summary_read(&self, e: &Expr) -> Option<String> {
+        if let Some(i) = self.monitors.iter().position(|m| Arc::ptr_eq(&m.kind, &e.kind)) {
+            let bit = format!("(s.2 ⟨{i}, by decide⟩)");
+            return Some(if matches!(&*e.kind, ExprKind::Quant { kind: QuantKind::Exists, .. }) { format!("(¬ {bit})") } else { bit });
+        }
+        if let ExprKind::Builtin { op: B::Eq | B::Neq, args } = &*e.kind {
+            if args.len() == 2 {
+                let empty = |e: &Expr| matches!(&*e.kind, ExprKind::Tuple(es) if es.is_empty());
+                if (variable(&args[0], false) == Some(self.var) && empty(&args[1]))
+                    || (variable(&args[1], false) == Some(self.var) && empty(&args[0]))
+                {
+                    return Some(
+                        if matches!(&*e.kind, ExprKind::Builtin { op: B::Eq, .. }) { "(¬ ∃ e, s.1 e)" } else { "(∃ e, s.1 e)" }.into(),
+                    );
+                }
+            }
+        }
+        None
+    }
+
+    pub(in super::super) fn value(&mut self, e: &Expr, primed: bool) -> Option<String> {
+        if self.independent(e) {
+            let next = if primed { "d" } else { "c" };
+            return Some(format!("(sem.value {} c {next} choice.2)", self.atom(e)?));
+        }
+        if !primed {
+            return None;
+        }
+        self.feedback(e, "Value")
+    }
+
+    fn feedback(&mut self, e: &Expr, kind: &str) -> Option<String> {
+        let local = max_local(e);
+        let mut next_local = local.checked_add(1)?;
+        let mut holes = vec![];
+        let mut remaining = 10_000;
+        let masked = self.mask_feedback(e, false, &mut next_local, &mut holes, &mut remaining)?;
+        if holes.is_empty() || !self.independent(&masked) {
+            return None;
+        }
+        let id = self.atoms.len();
+        self.atoms.push(format!("Summary consumer HIR: {masked:#?}\nBoolean holes (in argument order): {holes:#?}"));
+        let args = holes.iter().map(|(_, p)| format!("decide ({p})")).collect::<Vec<_>>().join(", ");
+        Some(if kind == "Observe" {
+            format!("(sem.feedbackObserve {id} c [{args}])")
+        } else {
+            format!("(sem.feedback{kind} {id} c d choice.2 [{args}])")
+        })
+    }
+
+    fn alloc_feedback_hole(&self, next: &mut u32, holes: &mut Vec<(LocalId, String)>, predicate: String, span: Span) -> Option<Expr> {
+        if holes.len() >= 256 {
+            return None;
+        }
+        let local = LocalId(*next);
+        *next = next.checked_add(1)?;
+        holes.push((local, predicate));
+        Some(Expr::new(ExprKind::Local(local), span))
+    }
+
+    fn mask_feedback(
+        &mut self,
+        e: &Expr,
+        guarded: bool,
+        next: &mut u32,
+        holes: &mut Vec<(LocalId, String)>,
+        remaining: &mut usize,
+    ) -> Option<Expr> {
+        *remaining = remaining.checked_sub(1)?;
+        if self.independent(e) {
+            return Some(e.clone());
+        }
+        // Only total summary reads (monitor bits / `h = <<>>`) may be hoisted
+        // from a guarded/short-circuited subexpression; partial summary reads
+        // such as `h \in Seq(S)` stay confined to unconditionally evaluated sites.
+        let predicate = if guarded { self.total_summary_read(e) } else { self.summary_read(e) };
+        if let Some(predicate) = predicate {
+            return self.alloc_feedback_hole(next, holes, predicate, e.span);
+        }
+        let result = map_hoist_children_guarded(e, guarded, |child, g| self.mask_feedback(child, g, next, holes, remaining))?;
+        self.independent(&result).then_some(result)
     }
 }
 

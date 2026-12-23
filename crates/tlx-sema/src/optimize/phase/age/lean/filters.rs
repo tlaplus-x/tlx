@@ -1,8 +1,8 @@
 //! Finite filters and quantified deadline observations. Filter predicates stay
 //! explicit in Lean; only consumers of their exact selected sets are leaves.
-use super::super::super::max_local;
+use super::super::super::{map_hoist_children_guarded, max_local};
 use super::{fold, Emitter};
-use crate::{builtins::Builtin as B, hir::*, visit};
+use crate::{builtins::Builtin as B, hir::*};
 
 struct Filter {
     local: LocalId,
@@ -88,6 +88,26 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn filtered_consumer(&mut self, e: &Expr, observation: bool) -> Option<String> {
+        let atoms_start = self.atoms.len();
+        let history_atoms_start = self.history.as_ref().map_or(0, |h| h.atoms.len());
+        if let Some(masked) = self.masked_consumer(e, observation) {
+            return Some(masked);
+        }
+        self.atoms.truncate(atoms_start);
+        if let Some(history) = &mut self.history {
+            history.atoms.truncate(history_atoms_start);
+        }
+        // When guarded masking declines (e.g. a guarded `IF` arm contains a
+        // potentially partial filter or comparison), split the unconditional
+        // `IF` on its condition so partial reads stay under their guard.
+        let (test, then, els) = self.split_if_subexpr(e, observation)?;
+        let yes = self.test(&then, observation)?;
+        let no = self.test(&els, observation)?;
+        self.remaining = self.remaining.checked_sub(test.len() * 2 + yes.len() + no.len())?;
+        Some(format!("(Test.disj (Test.conj {test} {yes}) (Test.conj (Test.neg {test}) {no}))"))
+    }
+
+    fn masked_consumer(&mut self, e: &Expr, observation: bool) -> Option<String> {
         // No hole is introduced under a binder. Above all referenced and
         // declared locals (including enumerated scopes), these IDs cannot
         // capture source uses.
@@ -95,7 +115,7 @@ impl Emitter<'_, '_> {
         local = local.max(max_local(e));
         let mut next_local = local.checked_add(1)?;
         let mut inputs = Inputs::default();
-        let masked = self.mask_filters(e, observation, &mut next_local, &mut inputs)?;
+        let masked = self.mask_filters(e, observation, false, &mut next_local, &mut inputs)?;
         if (inputs.filters.is_empty() && inputs.predicates.is_empty()) || !self.independent(&masked) {
             return None;
         }
@@ -135,16 +155,17 @@ impl Emitter<'_, '_> {
         Some(test)
     }
 
-    fn mask_filters(&mut self, e: &Expr, observation: bool, next_local: &mut u32, inputs: &mut Inputs) -> Option<Expr> {
+    fn mask_filters(&mut self, e: &Expr, observation: bool, guarded: bool, next_local: &mut u32, inputs: &mut Inputs) -> Option<Expr> {
         self.remaining = self.remaining.checked_sub(1)?;
         if self.independent(e) {
             return Some(e.clone());
         }
-        // Only recognized summary predicates can become Boolean holes. An
-        // arbitrary history-dependent expression might be a set or a value.
+        // Only recognized summary predicates can become Boolean holes; inside a
+        // guarded/short-circuited arm, only total summary reads may be hoisted.
         if self.age_independent(e) {
             if let Some(history) = &mut self.history {
-                if let Some(predicate) = history.summary_read(e) {
+                let predicate = if guarded { history.total_summary_read(e) } else { history.summary_read(e) };
+                if let Some(predicate) = predicate {
                     if inputs.predicates.len() >= 256 {
                         return None;
                     }
@@ -155,54 +176,43 @@ impl Emitter<'_, '_> {
                 }
             }
         }
-        if let ExprKind::Builtin { op: B::Eq | B::Neq | B::Lt | B::Le | B::Gt | B::Ge, args } = &*e.kind {
-            if let [a, b] = args.as_slice() {
-                let ExprKind::Builtin { op, .. } = &*e.kind else { unreachable!() };
-                if let Some(predicate) = self.comparison(*op, a, b, observation) {
-                    if inputs.predicates.len() >= 256 {
-                        return None;
+        if !guarded {
+            if let ExprKind::Builtin { op: B::Eq | B::Neq | B::Lt | B::Le | B::Gt | B::Ge, args } = &*e.kind {
+                if let [a, b] = args.as_slice() {
+                    let ExprKind::Builtin { op, .. } = &*e.kind else { unreachable!() };
+                    if let Some(predicate) = self.comparison(*op, a, b, observation) {
+                        if inputs.predicates.len() >= 256 {
+                            return None;
+                        }
+                        let local = LocalId(*next_local);
+                        *next_local = next_local.checked_add(1)?;
+                        inputs.predicates.push((local, predicate));
+                        return Some(Expr::new(ExprKind::Local(local), e.span));
                     }
-                    let local = LocalId(*next_local);
-                    *next_local = next_local.checked_add(1)?;
-                    inputs.predicates.push((local, predicate));
-                    return Some(Expr::new(ExprKind::Local(local), e.span));
                 }
             }
         }
-        match &*e.kind {
-            ExprKind::SetFilter { bound, pred } => {
-                let (keys, predicates) = self.finite_predicates(bound, pred, observation, false)?;
-                if inputs.filters.iter().map(|f| f.keys.len()).sum::<usize>() + keys.len() > 256 {
-                    return None;
-                }
-                let local = LocalId(*next_local);
-                *next_local = next_local.checked_add(1)?;
-                inputs.filters.push(Filter { local, keys, predicates });
-                Some(Expr::new(ExprKind::Local(local), e.span))
+        if let ExprKind::SetFilter { bound, pred } = &*e.kind {
+            let exact = self.proof.domains.exact_set(&bound.set).is_some();
+            let (keys, predicates) = self.finite_predicates(bound, pred, observation, false)?;
+            if guarded
+                && !self.totality.is_some_and(|t| {
+                    t.check_age_guarded_filter(bound, pred, &self.branch_locals, &self.scope, &keys, exact, |sub| {
+                        self.history.as_ref().is_some_and(|h| h.total_summary_read(sub).is_some())
+                    })
+                })
+            {
+                return None;
             }
-            // Enumerated filters own their predicate binders. Other dependent
-            // binders need separate lowering; do not pretend they are free W.
-            ExprKind::Quant { .. }
-            | ExprKind::QuantUnbounded { .. }
-            | ExprKind::FnConstruct { .. }
-            | ExprKind::SetMap { .. }
-            | ExprKind::Choose { .. }
-            | ExprKind::Lambda { .. }
-            | ExprKind::TemporalQuant { .. }
-            // Test.select inspects current stamps, not next-state stamps.
-            | ExprKind::Builtin { op: B::Prime, .. } => None,
-            _ => {
-                let mut result = e.clone();
-                let mut valid = true;
-                visit::children_mut(&mut result, &mut |child| {
-                    if let Some(masked) = self.mask_filters(child, observation, next_local, inputs) {
-                        *child = masked;
-                    } else {
-                        valid = false;
-                    }
-                });
-                (valid && self.independent(&result)).then_some(result)
+            if inputs.filters.iter().map(|f| f.keys.len()).sum::<usize>() + keys.len() > 256 {
+                return None;
             }
+            let local = LocalId(*next_local);
+            *next_local = next_local.checked_add(1)?;
+            inputs.filters.push(Filter { local, keys, predicates });
+            return Some(Expr::new(ExprKind::Local(local), e.span));
         }
+        let result = map_hoist_children_guarded(e, guarded, |child, g| self.mask_filters(child, observation, g, next_local, inputs))?;
+        self.independent(&result).then_some(result)
     }
 }
