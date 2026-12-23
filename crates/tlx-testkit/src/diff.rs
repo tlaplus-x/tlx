@@ -43,6 +43,7 @@ use tlx_layout::{Layout, Shape};
 use tlx_native::build::BuildOptions;
 use tlx_native::native::{NativeLib, OK, UNSUPPORTED};
 use tlx_runtime::Model;
+use tlx_sema::hir::DefId;
 use tlx_value::Value;
 
 use crate::spec;
@@ -472,10 +473,23 @@ impl Harness {
         Self::build(spec::load(src, cfg), shapes, edit)
     }
 
+    /// As `with_shapes`, with the given materialized definition shapes
+    /// registered in the lowering typing (as `Typing::with_defs` does in the
+    /// encoded model path).
+    pub fn with_defs(src: &str, cfg: &str, shapes: Vec<Shape>, defs: &[(DefId, Shape)]) -> Harness {
+        let layout = Arc::new(Layout::new(shapes));
+        Self::build_typing(spec::load(src, cfg), Typing::with_defs(layout, defs), &mut |_, _| {})
+    }
+
     fn build(base: InterpModel, shapes: Vec<Shape>, edit: &mut dyn FnMut(&mut Typing, &mut [Option<ActionFn>])) -> Harness {
         let layout = Arc::new(Layout::new(shapes));
+        Self::build_typing(base, Typing::new(layout), edit)
+    }
+
+    fn build_typing(base: InterpModel, typing: Typing, edit: &mut dyn FnMut(&mut Typing, &mut [Option<ActionFn>])) -> Harness {
+        let layout = typing.layout.clone();
         let ip = base.ip.clone();
-        let mut lw = Lowerer::with_typing(&ip, Typing::new(layout.clone()));
+        let mut lw = Lowerer::with_typing(&ip, typing);
         let mut notes = Vec::new();
         let init = lw.lower_init(base.init_expr()).map_err(|e| notes.push(format!("Init not lowered: {}", e.0))).ok();
         let mut actions: Vec<Option<ActionFn>> = base
