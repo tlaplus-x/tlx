@@ -35,8 +35,6 @@ pub fn projection_lean(
         );
     }
     out.push_str(include_str!("Rules.lean"));
-    out.push_str(include_str!("Age.lean"));
-    out.push_str(include_str!("Ordered.lean"));
     out.push_str("\nnamespace TlxOptimization.Generated\n");
     let cert_kind = certificate.map(|(kind, _)| kind);
     for (name, value) in [

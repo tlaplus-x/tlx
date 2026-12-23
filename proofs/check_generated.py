@@ -199,6 +199,225 @@ THEOREMS = {
 ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
 
 
+def _sim_quotient_mutations(kind="quotient"):
+    return (
+        ("next a b := ∃ s t : S, sq.project s = a ∧ sq.system.toSystem.next s t ∧ sq.project t = b",
+         "next a b := False ∧ ∃ s t : S, sq.project s = a ∧ sq.system.toSystem.next s t ∧ sq.project t = b",
+         f"discarded {kind} successors"),
+        ("initial a := ∃ s : S, sq.system.toSystem.initial s ∧ sq.project s = a",
+         "initial a := False ∧ ∃ s : S, sq.system.toSystem.initial s ∧ sq.project s = a",
+         f"discarded {kind} initialization"),
+    )
+
+
+KEY_RENAME_MUTATION = (
+    ("| .key k => .key (p.toFun k)", "| .key k => .key k", "failed to rename keys"),
+)
+RAW_RENAME_MUTATIONS = KEY_RENAME_MUTATION + (
+    ("| .seq xs => .seq (renameRawList p xs)", "| .seq xs => .seq xs", "failed to rename sequence elements"),
+    ("| .set xs => .set (renameRawList p xs)", "| .set xs => .set xs", "failed to rename set elements"),
+    ("| .fn ps => .fn (renameRawPairs p ps)", "| .fn ps => .fn ps", "failed to rename function entries"),
+)
+RAW_NO_KEY_MUTATION = (
+    ("| .key _ => false", "| .key _ => true", "treated symmetric keys as key-free in rawHasNoKey"),
+)
+SUBGROUP_FIXES_CONSTS_MUTATION = (
+    ("consts.all (fun c => rawEqb (renameRaw p c) c)", "consts.all (fun _ => true)", "bypassed fixesConsts stabilizer check"),
+)
+SUBGROUP_CONST_VAL_MUTATION = (
+    ("| .inr i => ConstVal.toVal ops (consts[i])", "| .inr _ => Val.atom (ops.intAtom 0)", "dropped lifted constant values"),
+)
+SUBGROUP_FINPERM_MUTATION = (
+    ("decide (fp.invFun g (fp.toFun g i) = i) && decide (fp.toFun g (fp.invFun g i) = i)", "true", "bypassed FinPerm bijection check"),
+)
+SUBGROUP_CORE_MUTATIONS = SUBGROUP_FIXES_CONSTS_MUTATION + SUBGROUP_CONST_VAL_MUTATION + SUBGROUP_FINPERM_MUTATION
+FIELD_MUTATIONS = (
+    ("if m.live (p k) f then v k f else m.missing f", "if m.live (p k) f then m.missing f else v k f", "erased live fields"),
+    ("if m.observed (p k) f then v k f else m.missing f", "v k f", "dropped observation phase mask"),
+    ("s = m.project (m.seed c b w)", "s = m.seed c b w", "omitted initial projection"),
+    ("t = m.project (m.advance s t.1 b w)", "t = m.project s", "dropped reduced transfers"),
+)
+AGE_MUTATIONS = (
+    ("min (n + delta) cap", "min (n + delta - delta) cap", "failed to advance capped ages"),
+    ("| .reset, _ => some 0", "| .reset, _ => some cap", "reset to the wrong age"),
+    ("| .erase, _ => none\n\ntheorem update_commutes", "| .erase, a => a\n\ntheorem update_commutes", "failed to erase a timestamp"),
+    ("h k = some n ∧ d ≤ n", "h k = some n ∧ d < n", "changed deadline strictness"),
+)
+THRESHOLD_MUTATIONS = (
+    ("| .le, t => t + 1", "| .le, t => t", "off-by-one cap on <= comparison"),
+    ("| .add d => min (a i + d) (cap i)", "| .add d => min (a i) (cap i)", "dropped increment in reduced transfer"),
+    ("(m.guard a.1 b.1 w).eval a.2", "(m.guard a.1 b.1 w).eval (fun _ => 0)", "discarded threshold guard feedback"),
+)
+TEMPORAL_COMMON_MUTATIONS = (
+    ("(∀ j, ts.actionAtom j s t ↔ l.act j) ∧ (∀ k, ts.fairTaken k s t ↔ l.fair k)", "(∀ j, ts.actionAtom j s t ↔ l.act j) ∧ True", "dropped fairness taken label correspondence"),
+    ("∃ a b : S, ts.oq.symProject a = q ∧ ts.admittedOrStutter a b ∧ ts.oq.symProject b = r ∧ ts.stepMatchesLabel a b l", "False ∧ ∃ a b : S, ts.oq.symProject a = q ∧ ts.admittedOrStutter a b ∧ ts.oq.symProject b = r ∧ ts.stepMatchesLabel a b l", "discarded labeled temporal quotient steps"),
+    ("refine ⟨ts.oq.rename p b, ?_, (ts.oq.symProject_rename hp b).trans hb, ?_, ?_⟩", "refine ⟨b, ?_, hb, ?_, ?_⟩", "dropped group permutation when lifting quotient step"),
+    ("fun n => if n < P then σ n else σ (P + (n - P) % L)", "fun n => if n < P then σ n else σ P", "collapsed periodic lasso cycle to constant state"),
+)
+CONFLUENCE_PRIO_MUTATION = (
+    ("@_root_.ite Prop (∃ u, tauPrio s u) (Classical.propDecidable _) (tauPrio s t) (next s t)", "False ∧ next s t", "dropped prioritized reduction transition relation"),
+)
+EQUIV_SYMMETRY_MUTATIONS = RAW_RENAME_MUTATIONS + (
+    ("| .set xs => some (dedupList (xs.map mkVal)).length", "| .set xs => some xs.length", "replaced set cardinality with non-extensional list length"),
+    ("| .set xs => foldSetACList ops op base ((dedupList (xs.map mkVal)).map f)", "| .set xs => foldSetACList ops op base ((xs.map mkVal).map f)", "dropped key-set dedupList in AC fold"),
+    ("| .set xs => foldSetACList ops op base ((dedupList (xs.map mkVal)).map f)", "| .set xs => foldSetACList ops op base (dedupList ((xs.map mkVal).map f))", "deduplicated mapped AC fold outputs instead of source set"),
+    ("| .intMax => foldScalarAC (valInt ops) ops.intAtom max base vals", "| .intMax => foldScalarAC (valInt ops) ops.intAtom (fun a _ => a) base vals", "replaced intMax with order-sensitive left projection"),
+    ("| .intMin => foldScalarAC (valInt ops) ops.intAtom min base vals", "| .intMin => foldScalarAC (valInt ops) ops.intAtom (fun _ b => b) base vals", "replaced intMin with order-sensitive right projection"),
+    ("if right then items.foldr step base", "if right then items.foldl (fun acc x => step x acc) base", "swapped sequence foldRight direction to foldLeft"),
+    ("Val.setFilter (Val.domain b1) (fun k =>\n        match Val.bagCountOpt ops b1 k, Val.bagCountOpt ops b2 k with\n        | some c1, some c2 => c1 - c2 > 0",
+     "Val.setFilter (Val.domain b1) (fun k =>\n        match Val.bagCountOpt ops b1 k, Val.bagCountOpt ops b2 k with\n        | some c1, some c2 => c1 - c2 ≥ 0",
+     "dropped positive-count filtering in bagDiff"),
+    ("(Val.foldSetAC ops .intAdd (Val.domain b) (Val.atom (ops.intAtom 0)) (fun k => Val.apply b k))",
+     "(Val.foldSetAC ops .intAdd (Val.domain b) (Val.atom (ops.intAtom 0)) (fun _ => Val.atom (ops.intAtom 1)))",
+     "replaced bagCard count sum with domain size"),
+    ("match (Val.fnLookup b k).bind (valInt ops) with\n          | some n => List.replicate n.toNat k",
+     "match (Val.fnLookup b k).bind (valInt ops) with\n          | some _ => [k]",
+     "dropped multiplicity replication in foldBag"),
+) + RAW_NO_KEY_MUTATION + (
+    ("| n + 1, acc => evalFixSet step n (Val.cup acc (step acc))", "| n + 1, acc => evalFixSet step n (step acc)", "dropped inflationary union in evalFixSet"),
+    ("next a b := ∃ s t, project s = a ∧ m.concrete.next s t ∧ project t = b", "next a b := False ∧ ∃ s t, project s = a ∧ m.concrete.next s t ∧ project t = b", "discarded quotient successors"),
+    ("initial a := ∃ s, m.concrete.initial s ∧ project s = a", "initial a := False ∧ ∃ s, m.concrete.initial s ∧ project s = a", "discarded quotient initialization"),
+)
+
+# Declarative preamble mutation rules keyed by certificate family
+# (`"GeneratedEquivSymmetry:partial"` selects the partial-evaluator variant).
+MUTATION_RULES = {
+    "GeneratedHistory": (
+        ("fun i => s.2 i ∧ q i e", "fun i => q i e", "lost prefix verdict"),
+        ("m.step s.1 t.1 w s.2", "m.step s.1 t.1 w (History.summary m.predicate History.empty)", "discarded guard feedback"),
+        ("m.transfer s.1 t.1 w s.2", "m.transfer s.1 t.1 w (History.summary m.predicate History.empty)", "discarded transfer feedback"),
+    ),
+    "GeneratedOrdered": (
+        ("(phase m.seed s.1.val, s.2)", "(false, s.2)", "forgot the initial anchor"),
+        ("t.1 = (s.1 && decide (m.delta w = 0))", "t.1 = s.1", "failed to advance the reduced phase"),
+    ),
+    "GeneratedErasure": (
+        ("next c d := ∃ w, m.step c d w", "next c d := False ∧ ∃ w, m.step c d w", "removed reduced successors"),
+        ("s.2 = m.seed s.1 w", "False ∧ s.2 = m.seed s.1 w", "removed concrete hidden initialization"),
+        ("t.2 = m.update s.1 t.1 w s.2", "False ∧ t.2 = m.update s.1 t.1 w s.2", "removed concrete hidden successors"),
+    ),
+    "GeneratedLength": (
+        ("| .keep => n", "| .keep => 0", "discarded preserved length"),
+        ("| .reset values => values.length", "| .reset values => 0", "discarded reset contents length"),
+        ("previous.reduced n + 1", "previous.reduced n + 2", "appended the wrong length"),
+        ("m.step s.1 t.1 w s.2", "m.step s.1 t.1 w (fun _ => 0)", "discarded length guard feedback"),
+        ("m.transfer s.1 d w s.2 k", "m.transfer s.1 d w (fun _ => 0) k", "discarded length transfer feedback"),
+    ),
+    "GeneratedField": FIELD_MUTATIONS,
+    "GeneratedEquivSymmetry:partial": RAW_RENAME_MUTATIONS + RAW_NO_KEY_MUTATION + (
+        ("def stateErr (s : State V sizes A) : Prop :=\n  m.initErr s ∨ m.stepErr s ∨ m.obsErr s",
+         "def stateErr (s : State V sizes A) : Prop :=\n  False ∧ (m.initErr s ∨ m.stepErr s ∨ m.obsErr s)",
+         "dropped partial error obligations"),
+        ("m.obsErr t ∨ m.actionObsErr s t ∨ m.constraintErr t ∨",
+         "m.obsErr t ∨ m.actionObsErr s t ∨ (False ∧ m.constraintErr t) ∨",
+         "dropped constrained state-constraint error obligation"),
+        ("evalIterRecPStep cond step base n x'", "some (base x')", "dropped recursive step in evalIterRecPStep"),
+    ) + _sim_quotient_mutations("partial orbit quotient"),
+    "GeneratedEquivSymmetry": EQUIV_SYMMETRY_MUTATIONS,
+    "GeneratedErasedEquivSymmetry": EQUIV_SYMMETRY_MUTATIONS + (
+        ("s.2 = m.hiddenSeed b s.1 ws", "False ∧ s.2 = m.hiddenSeed b s.1 ws", "removed concrete hidden initialization"),
+        ("t.2 = m.hiddenUpdate b s.1 t.1 ws s.2", "False ∧ t.2 = m.hiddenUpdate b s.1 t.1 ws s.2", "removed concrete hidden successors"),
+    ),
+    "GeneratedSubgroupSymmetry": SUBGROUP_CORE_MUTATIONS + _sim_quotient_mutations("subgroup quotient"),
+    "GeneratedChooseSymmetry": (
+        ("fun i => p.toFun (keys i)", "fun i => keys i", "failed to rename bound keys"),
+        ("fun m k => r m (p.invFun k)", "fun m k => r m k", "failed to permute map keys"),
+        ("fun f k => fl f (p.invFun k)", "fun f k => fl f k", "failed to permute flag keys"),
+        ("fun id k => ms id (p.invFun k)", "fun id k => ms id k", "failed to permute message-set keys"),
+        ("!(mask y.1 && q.eval testFn fixedAtom st (push keys y) aux) || decide (y = k)",
+         "!(mask y.1 && q.eval testFn fixedAtom st (push keys y) aux) || true",
+         "dropped syntactic uniqueness guard in CHOOSE"),
+        ("| .atMostOneFlag mask flag _ =>\n      inv.atMostOneFlags.any (fun item => decide (item.1 = flag) && maskImplies mask item.2)",
+         "| .atMostOneFlag _ _ _ => true",
+         "accepted unproved unique-flag choice"),
+        ("| .msgUniform ms _ =>\n      inv.uniformValMsgs.any (fun m => decide (m = ms)) ||\n        inv.constValMsgs.any (fun item => decide (item.1 = ms))",
+         "| .msgUniform _ _ => true",
+         "accepted unproved projected-value choice"),
+    ) + _sim_quotient_mutations(),
+    "GeneratedKeyedChooseSymmetry": KEY_RENAME_MUTATION + _sim_quotient_mutations(),
+    "GeneratedFreshAllocSymmetry": (),
+    "GeneratedNested": (
+        ("slots := fun i => ((transfers i).eval layout s).eval layout s", "slots := fun _ => 0", "discarded nested slot transfers"),
+        ("(∀ i, sentinel (read layout s i) = sentinel (read layout t i))", "True", "forgot exact nonpositive sentinels"),
+        ("next a b := ∃ s t, m.project s = a ∧ m.concrete.next s t ∧ m.project t = b", "next a b := False ∧ ∃ s t, m.project s = a ∧ m.concrete.next s t ∧ m.project t = b", "discarded quotient successors"),
+        ("initial a := ∃ s, m.concrete.initial s ∧ m.project s = a", "initial a := False ∧ ∃ s, m.concrete.initial s ∧ m.project s = a", "discarded quotient initialization"),
+    ),
+    "GeneratedLive": (
+        ("then some v else h.values k", "then some v else none", "discarded still-live old versions"),
+        ("k = ((clock + 1 : Nat) : Int)", "k = ((clock + 2 : Nat) : Int)", "inserted at the wrong fresh key"),
+        ("(s.core, m.numericKey refs s, m.retainedTable refs s)", "(s.core, m.numericKey refs s, fun (_ : Int) (_ : V) => False)", "discarded retained payloads from the key"),
+    ),
+    "GeneratedAge": AGE_MUTATIONS,
+    "GeneratedAgeHistory": AGE_MUTATIONS + (
+        ("fun i => s.2 i ∧ q i e", "fun i => q i e", "lost prefix verdict"),
+        ("m.guard s.1.1 t.1.1 w (presence s.1.2) s.2", "m.guard s.1.1 t.1.1 w (presence s.1.2) (History.summary m.predicate History.empty)", "discarded guard feedback"),
+        ("m.historyTransfer s.1.1 d w (presence s.1.2) s.2", "m.historyTransfer s.1.1 d w (presence s.1.2) (History.summary m.predicate History.empty)", "discarded transfer feedback"),
+        ("(m.age.project s.1, History.summary m.predicate s.2)", "(m.age.project s.1, History.summary m.predicate History.empty)", "discarded observed history"),
+    ),
+    "GeneratedThresholdCounter": THRESHOLD_MUTATIONS,
+    "GeneratedFieldSymmetry": (
+        ("evalExpr m.ops emptyCoreState emptyCoreState emptyEnv (m.sentinelExpr f)", "keyElemToVal m.fixedAtom m.defaultKey", "non-equivariant dead-field sentinel"),
+    ) + FIELD_MUTATIONS + KEY_RENAME_MUTATION + (
+        ("| .inr ⟨k, hk⟩ => .inr ⟨p.toFun k, hk⟩", "| .inr ⟨k, hk⟩ => .inr ⟨k, hk⟩", "failed to rename field-map keys"),
+    ) + _sim_quotient_mutations(),
+    "GeneratedThresholdSymmetry": THRESHOLD_MUTATIONS + KEY_RENAME_MUTATION + (
+        ("fun i => n (m.permSlot p.inverse i)", "fun i => n i", "failed to permute symmetric counter slots"),
+    ) + _sim_quotient_mutations(),
+    "GeneratedTemporalSymmetry": KEY_RENAME_MUTATION + _sim_quotient_mutations("temporal quotient") + TEMPORAL_COMMON_MUTATIONS,
+    "GeneratedTemporalSubgroupSymmetry": (
+        KEY_RENAME_MUTATION + SUBGROUP_CORE_MUTATIONS + _sim_quotient_mutations("temporal subgroup quotient") + TEMPORAL_COMMON_MUTATIONS
+    ),
+    "GeneratedConfluence": CONFLUENCE_PRIO_MUTATION + (
+        ("∃ t : Fin TauCount, m.tauStep t s u ∧ ∀ t' : Fin TauCount, t'.val < t.val → ¬ m.tauEnabled t' s", "∃ t : Fin TauCount, m.tauStep t s u", "dropped deterministic priority ordering on tauPrio"),
+        ("next s t := ∃ a : Fin ActCount, m.actionStep a s t", "next s t := False ∧ ∃ a : Fin ActCount, m.actionStep a s t", "discarded concrete action transitions"),
+        ("foldlAdd (fun i => m.phaseRank i (s.1 i)) (List.finRange PCount) +\n  foldlAdd (fun k => (m.natMeasureKind k).eval (s.2.2 k)) (List.finRange NCount)", "0", "dropped well-founded measure function"),
+    ),
+    "GeneratedConfluenceSymmetry": (
+        ("∃ a b, oq.symProject a = q ∧ tauAll a b ∧ oq.symProject b = r", "False ∧ ∃ a b, oq.symProject a = q ∧ tauAll a b ∧ oq.symProject b = r", "discarded quotient tauAll transitions"),
+        ("∃ u, tauPrio (rep q) u ∧ oq.symProject u = r", "False ∧ ∃ u, tauPrio (rep q) u ∧ oq.symProject u = r", "discarded quotient tauPrio transitions"),
+    ) + SUBGROUP_FIXES_CONSTS_MUTATION + SUBGROUP_FINPERM_MUTATION + CONFLUENCE_PRIO_MUTATION + _sim_quotient_mutations("orbit quotient"),
+}
+
+
+def decouple_first_lean_generator(gen_block, path, label, *, min_moved=0):
+    """Replace one moved sort with the identity in the first generator moving >= `min_moved` sorts."""
+    for gm in re.finditer(r"(?m)^(  FinPerm\.ofTables )(\[\[[^\n]+\]\]) (\[\[[^\n]+\]\])", gen_block):
+        tables = json.loads(gm.group(2))
+        moved = [i for i, row in enumerate(tables) if row != list(range(len(row)))]
+        if len(moved) < min_moved:
+            continue
+        mut = [list(row) for row in tables]
+        mut_idx = moved[0] if moved else 0
+        mut[mut_idx] = list(range(len(mut[mut_idx])))
+        inv = [[0] * len(row) for row in mut]
+        for row, inv_row in zip(mut, inv):
+            for s, d in enumerate(row):
+                inv_row[d] = s
+        new_entry = f"{gm.group(1)}{json.dumps(mut)} {json.dumps(inv)}"
+        return replace_once_in(gen_block, gm.group(0), new_entry, path, label)
+    return None
+
+
+def build_receipt(path, namespace, theorem_audits, axioms, mutations):
+    print(f"PASS: {path} ({theorem_audits} theorem audits, {len(mutations)} rejected mutations)")
+    return {
+        "file": str(path),
+        "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        "axioms": axioms,
+        "rejected_mutations": mutations,
+        "scope": ("Closed counter-pipeline IR; source lowering, TLA+ emission and runtime remain trusted."
+                  if namespace == "GeneratedPipeline" else
+                  f"Parametric {namespace} rule IR; lowering, totality and runtime remain trusted."),
+    }
+
+
+def _run_tlx(cmd, namespace, subcommand, ok_codes):
+    result = subprocess.run(cmd, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, check=False)
+    if result.returncode not in ok_codes:
+        raise RuntimeError(f"{namespace}: tlx {subcommand} failed ({result.returncode}):\n{result.stdout}")
+    return result
+
+
 def invoke(lean, path):
     return subprocess.run(
         [lean, "-t0", "-DwarningAsError=true", "-R", str(path.parent), str(path)],
@@ -668,150 +887,8 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 new_gen = replace_once_in(gen_block, before, after, path, label)
                 add_mutation(preamble + ns_open + new_gen + ns_close + suffix, label)
         else:
-            preamble_changes = ([
-                ("fun i => s.2 i ∧ q i e", "fun i => q i e", "lost prefix verdict"),
-            ] if namespace == "GeneratedHistory" else [
-                ("next c d := ∃ w, m.step c d w", "next c d := False ∧ ∃ w, m.step c d w", "removed reduced successors"),
-                ("s.2 = m.seed s.1 w", "False ∧ s.2 = m.seed s.1 w", "removed concrete hidden initialization"),
-                ("t.2 = m.update s.1 t.1 w s.2", "False ∧ t.2 = m.update s.1 t.1 w s.2", "removed concrete hidden successors"),
-            ] if namespace == "GeneratedErasure" else [
-                ("| .keep => n", "| .keep => 0", "discarded preserved length"),
-                ("| .reset values => values.length", "| .reset values => 0", "discarded reset contents length"),
-                ("previous.reduced n + 1", "previous.reduced n + 2", "appended the wrong length"),
-                ("m.step s.1 t.1 w s.2", "m.step s.1 t.1 w (fun _ => 0)", "discarded length guard feedback"),
-                ("m.transfer s.1 d w s.2 k", "m.transfer s.1 d w (fun _ => 0) k", "discarded length transfer feedback"),
-            ] if namespace == "GeneratedLength" else [
-                ("if m.live (p k) f then v k f else m.missing f", "if m.live (p k) f then m.missing f else v k f", "erased live fields"),
-                ("if m.observed (p k) f then v k f else m.missing f", "v k f", "dropped observation phase mask"),
-                ("s = m.project (m.seed c b w)", "s = m.seed c b w", "omitted initial projection"),
-                ("t = m.project (m.advance s t.1 b w)", "t = m.project s", "dropped reduced transfers"),
-            ] if namespace == "GeneratedField" else [
-                ("| .key k => .key (p.toFun k)", "| .key k => .key k", "failed to rename keys"),
-                ("| .seq xs => .seq (renameRawList p xs)", "| .seq xs => .seq xs", "failed to rename sequence elements"),
-                ("| .set xs => .set (renameRawList p xs)", "| .set xs => .set xs", "failed to rename set elements"),
-                ("| .fn ps => .fn (renameRawPairs p ps)", "| .fn ps => .fn ps", "failed to rename function entries"),
-                ("| .key _ => false", "| .key _ => true", "treated symmetric keys as key-free in rawHasNoKey"),
-                ("def stateErr (s : State V sizes A) : Prop :=\n  m.initErr s ∨ m.stepErr s ∨ m.obsErr s", "def stateErr (s : State V sizes A) : Prop :=\n  False ∧ (m.initErr s ∨ m.stepErr s ∨ m.obsErr s)", "dropped partial error obligations"),
-                ("m.obsErr t ∨ m.actionObsErr s t ∨ m.constraintErr t ∨", "m.obsErr t ∨ m.actionObsErr s t ∨ (False ∧ m.constraintErr t) ∨", "dropped constrained state-constraint error obligation"),
-                ("evalIterRecPStep cond step base n x'", "some (base x')", "dropped recursive step in evalIterRecPStep"),
-                ("next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "next q r := False ∧ ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "discarded partial orbit quotient successors"),
-                ("initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "initial q := False ∧ ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "discarded partial orbit quotient initialization"),
-            ] if is_partial else [
-                ("| .key k => .key (p.toFun k)", "| .key k => .key k", "failed to rename keys"),
-                ("| .seq xs => .seq (renameRawList p xs)", "| .seq xs => .seq xs", "failed to rename sequence elements"),
-                ("| .set xs => .set (renameRawList p xs)", "| .set xs => .set xs", "failed to rename set elements"),
-                ("| .fn ps => .fn (renameRawPairs p ps)", "| .fn ps => .fn ps", "failed to rename function entries"),
-                ("| .set xs => some (dedupList (xs.map mkVal)).length", "| .set xs => some xs.length", "replaced set cardinality with non-extensional list length"),
-                ("| .set xs => foldSetACList ops op base ((dedupList (xs.map mkVal)).map f)", "| .set xs => foldSetACList ops op base ((xs.map mkVal).map f)", "dropped key-set dedupList in AC fold"),
-                ("| .set xs => foldSetACList ops op base ((dedupList (xs.map mkVal)).map f)", "| .set xs => foldSetACList ops op base (dedupList ((xs.map mkVal).map f))", "deduplicated mapped AC fold outputs instead of source set"),
-                ("| .intMax => foldScalarAC (valInt ops) ops.intAtom max base vals", "| .intMax => foldScalarAC (valInt ops) ops.intAtom (fun a _ => a) base vals", "replaced intMax with order-sensitive left projection"),
-                ("| .intMin => foldScalarAC (valInt ops) ops.intAtom min base vals", "| .intMin => foldScalarAC (valInt ops) ops.intAtom (fun _ b => b) base vals", "replaced intMin with order-sensitive right projection"),
-                ("if right then items.foldr step base", "if right then items.foldl (fun acc x => step x acc) base", "swapped sequence foldRight direction to foldLeft"),
-                ("Val.setFilter (Val.domain b1) (fun k =>\n        match Val.bagCountOpt ops b1 k, Val.bagCountOpt ops b2 k with\n        | some c1, some c2 => c1 - c2 > 0", "Val.setFilter (Val.domain b1) (fun k =>\n        match Val.bagCountOpt ops b1 k, Val.bagCountOpt ops b2 k with\n        | some c1, some c2 => c1 - c2 ≥ 0", "dropped positive-count filtering in bagDiff"),
-                ("(Val.foldSetAC ops .intAdd (Val.domain b) (Val.atom (ops.intAtom 0)) (fun k => Val.apply b k))", "(Val.foldSetAC ops .intAdd (Val.domain b) (Val.atom (ops.intAtom 0)) (fun _ => Val.atom (ops.intAtom 1)))", "replaced bagCard count sum with domain size"),
-                ("match (Val.fnLookup b k).bind (valInt ops) with\n          | some n => List.replicate n.toNat k", "match (Val.fnLookup b k).bind (valInt ops) with\n          | some _ => [k]", "dropped multiplicity replication in foldBag"),
-                ("| .key _ => false", "| .key _ => true", "treated symmetric keys as key-free in rawHasNoKey"),
-                ("| n + 1, acc => evalFixSet step n (Val.cup acc (step acc))", "| n + 1, acc => evalFixSet step n (step acc)", "dropped inflationary union in evalFixSet"),
-                ("next a b := ∃ s t, project s = a ∧ m.concrete.next s t ∧ project t = b", "next a b := False ∧ ∃ s t, project s = a ∧ m.concrete.next s t ∧ project t = b", "discarded quotient successors"),
-                ("initial a := ∃ s, m.concrete.initial s ∧ project s = a", "initial a := False ∧ ∃ s, m.concrete.initial s ∧ project s = a", "discarded quotient initialization"),
-            ] if namespace in {"GeneratedEquivSymmetry", "GeneratedErasedEquivSymmetry"} else [
-                ("consts.all (fun c => rawEqb (renameRaw p c) c)", "consts.all (fun _ => true)", "bypassed fixesConsts stabilizer check"),
-                ("| .inr i => ConstVal.toVal ops (consts[i])", "| .inr _ => Val.atom (ops.intAtom 0)", "dropped lifted constant values"),
-                ("decide (fp.invFun g (fp.toFun g i) = i) && decide (fp.toFun g (fp.invFun g i) = i)", "true", "bypassed FinPerm bijection check"),
-                ("next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "next q r := False ∧ ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "discarded subgroup quotient successors"),
-                ("initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "initial q := False ∧ ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "discarded subgroup quotient initialization"),
-            ] if namespace == "GeneratedSubgroupSymmetry" else [
-                ("fun i => p.toFun (keys i)", "fun i => keys i", "failed to rename bound keys"),
-                ("fun m k => r m (p.invFun k)", "fun m k => r m k", "failed to permute map keys"),
-                ("fun f k => fl f (p.invFun k)", "fun f k => fl f k", "failed to permute flag keys"),
-                ("fun id k => ms id (p.invFun k)", "fun id k => ms id k", "failed to permute message-set keys"),
-                ("!(mask y.1 && q.eval testFn fixedAtom st (push keys y) aux) || decide (y = k)", "!(mask y.1 && q.eval testFn fixedAtom st (push keys y) aux) || true", "dropped syntactic uniqueness guard in CHOOSE"),
-                ("| .atMostOneFlag mask flag _ =>\n      inv.atMostOneFlags.any (fun item => decide (item.1 = flag) && maskImplies mask item.2)", "| .atMostOneFlag _ _ _ => true", "accepted unproved unique-flag choice"),
-                ("| .msgUniform ms _ =>\n      inv.uniformValMsgs.any (fun m => decide (m = ms)) ||\n        inv.constValMsgs.any (fun item => decide (item.1 = ms))", "| .msgUniform _ _ => true", "accepted unproved projected-value choice"),
-                ("next a b := ∃ s t, m.project s = a ∧ m.validConcrete.next s t ∧ m.project t = b", "next a b := False ∧ ∃ s t, m.project s = a ∧ m.validConcrete.next s t ∧ m.project t = b", "discarded quotient successors"),
-                ("initial a := ∃ s, m.validConcrete.initial s ∧ m.project s = a", "initial a := False ∧ ∃ s, m.validConcrete.initial s ∧ m.project s = a", "discarded quotient initialization"),
-            ] if namespace == "GeneratedChooseSymmetry" else [
-                ("| .key k => .key (p.toFun k)", "| .key k => .key k", "failed to rename keys"),
-                ("next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "next q r := False ∧ ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "discarded quotient successors"),
-                ("initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "initial q := False ∧ ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "discarded quotient initialization"),
-            ] if namespace == "GeneratedKeyedChooseSymmetry" else [
-            ] if namespace == "GeneratedFreshAllocSymmetry" else [
-                ("slots := fun i => ((transfers i).eval layout s).eval layout s", "slots := fun _ => 0", "discarded nested slot transfers"),
-                ("(∀ i, sentinel (read layout s i) = sentinel (read layout t i))", "True", "forgot exact nonpositive sentinels"),
-                ("next a b := ∃ s t, m.project s = a ∧ m.concrete.next s t ∧ m.project t = b", "next a b := False ∧ ∃ s t, m.project s = a ∧ m.concrete.next s t ∧ m.project t = b", "discarded quotient successors"),
-                ("initial a := ∃ s, m.concrete.initial s ∧ m.project s = a", "initial a := False ∧ ∃ s, m.concrete.initial s ∧ m.project s = a", "discarded quotient initialization"),
-            ] if namespace == "GeneratedNested" else [
-                ("then some v else h.values k", "then some v else none", "discarded still-live old versions"),
-                ("k = ((clock + 1 : Nat) : Int)", "k = ((clock + 2 : Nat) : Int)", "inserted at the wrong fresh key"),
-                ("(s.core, m.numericKey refs s, m.retainedTable refs s)", "(s.core, m.numericKey refs s, fun (_ : Int) (_ : V) => False)", "discarded retained payloads from the key"),
-            ] if namespace == "GeneratedLive" else [
-                ("min (n + delta) cap", "min (n + delta - delta) cap", "failed to advance capped ages"),
-                ("| .reset, _ => some 0", "| .reset, _ => some cap", "reset to the wrong age"),
-                ("| .erase, _ => none\n\ntheorem update_commutes", "| .erase, a => a\n\ntheorem update_commutes", "failed to erase a timestamp"),
-                ("h k = some n ∧ d ≤ n", "h k = some n ∧ d < n", "changed deadline strictness"),
-            ] if namespace in {"GeneratedAge", "GeneratedAgeHistory"} else [
-                ("| .le, t => t + 1", "| .le, t => t", "off-by-one cap on <= comparison"),
-                ("| .add d => min (a i + d) (cap i)", "| .add d => min (a i) (cap i)", "dropped increment in reduced transfer"),
-                ("(m.guard a.1 b.1 w).eval a.2", "(m.guard a.1 b.1 w).eval (fun _ => 0)", "discarded threshold guard feedback"),
-            ] if namespace == "GeneratedThresholdCounter" else [
-                ("evalExpr m.ops emptyCoreState emptyCoreState emptyEnv (m.sentinelExpr f)", "keyElemToVal m.fixedAtom m.defaultKey", "non-equivariant dead-field sentinel"),
-                ("if m.live (p k) f then v k f else m.missing f", "if m.live (p k) f then m.missing f else v k f", "erased live fields"),
-                ("if m.observed (p k) f then v k f else m.missing f", "v k f", "dropped observation phase mask"),
-                ("s = m.project (m.seed c b w)", "s = m.seed c b w", "omitted initial projection"),
-                ("t = m.project (m.advance s t.1 b w)", "t = m.project s", "dropped reduced transfers"),
-                ("| .key k => .key (p.toFun k)", "| .key k => .key k", "failed to rename keys"),
-                ("| .inr ⟨k, hk⟩ => .inr ⟨p.toFun k, hk⟩", "| .inr ⟨k, hk⟩ => .inr ⟨k, hk⟩", "failed to rename field-map keys"),
-                ("next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "next q r := False ∧ ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "discarded quotient successors"),
-                ("initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "initial q := False ∧ ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "discarded quotient initialization"),
-            ] if namespace == "GeneratedFieldSymmetry" else [
-                ("| .le, t => t + 1", "| .le, t => t", "off-by-one cap on <= comparison"),
-                ("| .add d => min (a i + d) (cap i)", "| .add d => min (a i) (cap i)", "dropped increment in reduced transfer"),
-                ("(m.guard a.1 b.1 w).eval a.2", "(m.guard a.1 b.1 w).eval (fun _ => 0)", "discarded threshold guard feedback"),
-                ("| .key k => .key (p.toFun k)", "| .key k => .key k", "failed to rename keys"),
-                ("fun i => n (m.permSlot p.inverse i)", "fun i => n i", "failed to permute symmetric counter slots"),
-                ("next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "next q r := False ∧ ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "discarded quotient successors"),
-                ("initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "initial q := False ∧ ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "discarded quotient initialization"),
-            ] if namespace == "GeneratedThresholdSymmetry" else [
-                ("| .key k => .key (p.toFun k)", "| .key k => .key k", "failed to rename keys"),
-                ("next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "next q r := False ∧ ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "discarded temporal quotient successors"),
-                ("initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "initial q := False ∧ ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "discarded temporal quotient initialization"),
-                ("(∀ j, ts.actionAtom j s t ↔ l.act j) ∧ (∀ k, ts.fairTaken k s t ↔ l.fair k)", "(∀ j, ts.actionAtom j s t ↔ l.act j) ∧ True", "dropped fairness taken label correspondence"),
-                ("∃ a b : S, ts.oq.symProject a = q ∧ ts.admittedOrStutter a b ∧ ts.oq.symProject b = r ∧ ts.stepMatchesLabel a b l", "False ∧ ∃ a b : S, ts.oq.symProject a = q ∧ ts.admittedOrStutter a b ∧ ts.oq.symProject b = r ∧ ts.stepMatchesLabel a b l", "discarded labeled temporal quotient steps"),
-                ("refine ⟨ts.oq.rename p b, ?_, (ts.oq.symProject_rename hp b).trans hb, ?_, ?_⟩", "refine ⟨b, ?_, hb, ?_, ?_⟩", "dropped group permutation when lifting quotient step"),
-                ("fun n => if n < P then σ n else σ (P + (n - P) % L)", "fun n => if n < P then σ n else σ P", "collapsed periodic lasso cycle to constant state"),
-            ] if namespace == "GeneratedTemporalSymmetry" else [
-                ("| .key k => .key (p.toFun k)", "| .key k => .key k", "failed to rename keys"),
-                ("consts.all (fun c => rawEqb (renameRaw p c) c)", "consts.all (fun _ => true)", "bypassed fixesConsts stabilizer check"),
-                ("| .inr i => ConstVal.toVal ops (consts[i])", "| .inr _ => Val.atom (ops.intAtom 0)", "dropped lifted constant values"),
-                ("decide (fp.invFun g (fp.toFun g i) = i) && decide (fp.toFun g (fp.invFun g i) = i)", "true", "bypassed FinPerm bijection check"),
-                ("next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "next q r := False ∧ ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "discarded temporal subgroup quotient successors"),
-                ("initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "initial q := False ∧ ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "discarded temporal subgroup quotient initialization"),
-                ("(∀ j, ts.actionAtom j s t ↔ l.act j) ∧ (∀ k, ts.fairTaken k s t ↔ l.fair k)", "(∀ j, ts.actionAtom j s t ↔ l.act j) ∧ True", "dropped fairness taken label correspondence"),
-                ("∃ a b : S, ts.oq.symProject a = q ∧ ts.admittedOrStutter a b ∧ ts.oq.symProject b = r ∧ ts.stepMatchesLabel a b l", "False ∧ ∃ a b : S, ts.oq.symProject a = q ∧ ts.admittedOrStutter a b ∧ ts.oq.symProject b = r ∧ ts.stepMatchesLabel a b l", "discarded labeled temporal subgroup quotient steps"),
-                ("refine ⟨ts.oq.rename p b, ?_, (ts.oq.symProject_rename hp b).trans hb, ?_, ?_⟩", "refine ⟨b, ?_, hb, ?_, ?_⟩", "dropped group permutation when lifting quotient step"),
-                ("fun n => if n < P then σ n else σ (P + (n - P) % L)", "fun n => if n < P then σ n else σ P", "collapsed periodic lasso cycle to constant state"),
-            ] if namespace == "GeneratedTemporalSubgroupSymmetry" else [
-                ("@_root_.ite Prop (∃ u, tauPrio s u) (Classical.propDecidable _) (tauPrio s t) (next s t)", "False ∧ next s t", "dropped prioritized reduction transition relation"),
-                ("∃ t : Fin TauCount, m.tauStep t s u ∧ ∀ t' : Fin TauCount, t'.val < t.val → ¬ m.tauEnabled t' s", "∃ t : Fin TauCount, m.tauStep t s u", "dropped deterministic priority ordering on tauPrio"),
-                ("next s t := ∃ a : Fin ActCount, m.actionStep a s t", "next s t := False ∧ ∃ a : Fin ActCount, m.actionStep a s t", "discarded concrete action transitions"),
-                ("foldlAdd (fun i => m.phaseRank i (s.1 i)) (List.finRange PCount) +\n  foldlAdd (fun k => (m.natMeasureKind k).eval (s.2.2 k)) (List.finRange NCount)", "0", "dropped well-founded measure function"),
-            ] if namespace == "GeneratedConfluence" else [
-                ("∃ a b, oq.symProject a = q ∧ tauAll a b ∧ oq.symProject b = r", "False ∧ ∃ a b, oq.symProject a = q ∧ tauAll a b ∧ oq.symProject b = r", "discarded quotient tauAll transitions"),
-                ("∃ u, tauPrio (rep q) u ∧ oq.symProject u = r", "False ∧ ∃ u, tauPrio (rep q) u ∧ oq.symProject u = r", "discarded quotient tauPrio transitions"),
-                ("consts.all (fun c => rawEqb (renameRaw p c) c)", "consts.all (fun _ => true)", "bypassed fixesConsts stabilizer check"),
-                ("decide (fp.invFun g (fp.toFun g i) = i) && decide (fp.toFun g (fp.invFun g i) = i)", "true", "bypassed FinPerm bijection check"),
-                ("@_root_.ite Prop (∃ u, tauPrio s u) (Classical.propDecidable _) (tauPrio s t) (next s t)", "False ∧ next s t", "dropped prioritized reduction transition relation"),
-                ("next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "next q r := False ∧ ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r", "discarded orbit quotient successors"),
-                ("initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "initial q := False ∧ ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q", "discarded orbit quotient initialization"),
-            ] if namespace == "GeneratedConfluenceSymmetry" else [
-                ("(phase m.seed s.1.val, s.2)", "(false, s.2)", "forgot the initial anchor"),
-                ("t.1 = (s.1 && decide (m.delta w = 0))", "t.1 = s.1", "failed to advance the reduced phase"),
-            ])
-            if namespace == "GeneratedErasedEquivSymmetry":
-                preamble_changes.extend([
-                    ("s.2 = m.hiddenSeed b s.1 ws", "False ∧ s.2 = m.hiddenSeed b s.1 ws", "removed concrete hidden initialization"),
-                    ("t.2 = m.hiddenUpdate b s.1 t.1 ws s.2", "False ∧ t.2 = m.hiddenUpdate b s.1 t.1 ws s.2", "removed concrete hidden successors"),
-                ])
+            rule_key = "GeneratedEquivSymmetry:partial" if is_partial else namespace
+            preamble_changes = list(MUTATION_RULES[rule_key])
             if namespace in {"GeneratedAge", "GeneratedAgeHistory"} and has_select:
                 preamble_changes.extend([
                     ("(b = true ↔ p.reduced h)", "(b = false ↔ p.reduced h)", "inverted filter decision"),
@@ -824,19 +901,12 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     ("(yes.reduced h) (no.reduced h)", "(no.reduced h) (yes.reduced h)", "swapped reduced update decision"),
                     (".branch p (yes.bindValue f) (no.bindValue f)", ".branch p (no.bindValue f) (yes.bindValue f)", "swapped value continuation branches"),
                 ])
-            if namespace == "GeneratedHistory":
-                preamble_changes.extend([
-                    ("m.step s.1 t.1 w s.2", "m.step s.1 t.1 w (History.summary m.predicate History.empty)", "discarded guard feedback"),
-                    ("m.transfer s.1 t.1 w s.2", "m.transfer s.1 t.1 w (History.summary m.predicate History.empty)", "discarded transfer feedback"),
-                ])
             if namespace == "GeneratedAgeHistory":
-                preamble_changes.extend([
-                    ("fun i => s.2 i ∧ q i e", "fun i => q i e", "lost prefix verdict"),
-                    ("m.guard s.1.1 t.1.1 w (presence s.1.2) s.2", "m.guard s.1.1 t.1.1 w (presence s.1.2) (History.summary m.predicate History.empty)", "discarded guard feedback"),
-                    ("m.historyTransfer s.1.1 d w (presence s.1.2) s.2", "m.historyTransfer s.1.1 d w (presence s.1.2) (History.summary m.predicate History.empty)", "discarded transfer feedback"),
-                    ("((m.historyTransfer s.1.1 d w (presence s.1.2) s.2).reduced s.1.2).reduced m.predicate s.2" if has_commutes else "(m.historyTransfer s.1.1 d w (presence s.1.2) s.2).reduced m.predicate s.2", "(HistoryRule.Transfer.keep).reduced m.predicate s.2", "dropped the shared branch history transfer"),
-                    ("(m.age.project s.1, History.summary m.predicate s.2)", "(m.age.project s.1, History.summary m.predicate History.empty)", "discarded observed history"),
-                ])
+                preamble_changes.append((
+                    "((m.historyTransfer s.1.1 d w (presence s.1.2) s.2).reduced s.1.2).reduced m.predicate s.2" if has_commutes else "(m.historyTransfer s.1.1 d w (presence s.1.2) s.2).reduced m.predicate s.2",
+                    "(HistoryRule.Transfer.keep).reduced m.predicate s.2",
+                    "dropped the shared branch history transfer",
+                ))
             if namespace == "GeneratedAgeHistory" and has_commutes:
                 preamble_changes.append(("m.change s.1.1 d w (presence s.1.2) s.2 k", "m.change s.1.1 d w (presence s.1.2) (History.summary m.predicate History.empty) k", "discarded timestamp history feedback"))
             for before, after, label in preamble_changes:
@@ -896,28 +966,13 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     "invariant-hiding tau diamond",
                 )
 
-            def add_decouple_first_gen_mutation():
-                # Break coupling by replacing the first moved sort's table in the first
-                # generator with the identity while keeping the remaining sort(s) permuted.
-                def _decouple_first_gen(m):
-                    prefix, tables_str = m.group(1), m.group(2)
-                    tables = json.loads(tables_str)
-                    mut = [list(row) for row in tables]
-                    mut_idx = next((i for i, row in enumerate(mut) if row != list(range(len(row)))), 0)
-                    mut[mut_idx] = list(range(len(mut[mut_idx])))
-                    inv = []
-                    for row in mut:
-                        inv_row = [0] * len(row)
-                        for s, d in enumerate(row):
-                            inv_row[d] = s
-                        inv.append(inv_row)
-                    return f"{prefix}{json.dumps(mut)} {json.dumps(inv)}"
-
-                add_gen_decl_mutation(
-                    r"^(def generators : List \(FinPerm groupSizes\) := \[\n  FinPerm\.ofTables )(\[\[[^\n]+\]\]) \[\[[^\n]+\]\]",
-                    _decouple_first_gen,
-                    "decoupled non-automorphic generator violating coupled constants",
-                )
+            def add_decouple_first_gen_mutation(label="decoupled non-automorphic generator violating coupled constants", *, min_moved=0, required=True):
+                new_gen = decouple_first_lean_generator(gen_block, path, label, min_moved=min_moved)
+                if new_gen is None:
+                    if required:
+                        raise RuntimeError(f"{path}: generator mutation target not found: {label}")
+                    return
+                add_mutation(preamble + ns_open + new_gen + ns_close + suffix, label)
 
             def add_corrupt_finperm_inv_mutation():
                 # Corrupt inverse table so FinPerm.isValid fails.
@@ -1067,25 +1122,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
 
             if namespace == "GeneratedFreshAllocSymmetry":
                 add_corrupt_finperm_inv_mutation()
-                # Decouple the first coupled generator (one moving >= 2 groups).
-                gen_lines = list(re.finditer(r"(?m)^(  FinPerm\.ofTables )(\[\[[^\n]+\]\]) (\[\[[^\n]+\]\])", gen_block))
-                for gm in gen_lines:
-                    tables = json.loads(gm.group(2))
-                    moved = [i for i, row in enumerate(tables) if row != list(range(len(row)))]
-                    if len(moved) >= 2:
-                        mut = [list(row) for row in tables]
-                        mut[moved[0]] = list(range(len(mut[moved[0]])))
-                        inv = []
-                        for row in mut:
-                            inv_row = [0] * len(row)
-                            for s, d in enumerate(row):
-                                inv_row[d] = s
-                            inv.append(inv_row)
-                        old_entry = gm.group(0)
-                        new_entry = f"{gm.group(1)}{json.dumps(mut)} {json.dumps(inv)}"
-                        new_gen = replace_once_in(gen_block, old_entry, new_entry, path, "decoupled coupled generator in fresh-alloc cert")
-                        add_mutation(preamble + ns_open + new_gen + ns_close + suffix, "decoupled coupled generator in fresh-alloc cert")
-                        break
+                add_decouple_first_gen_mutation("decoupled coupled generator in fresh-alloc cert", min_moved=2, required=False)
                 # Drop witnessSources when tblVar is omitted from VIEW.
                 if "witnessSources := [(" in gen_block:
                     add_gen_decl_mutation(
@@ -1205,14 +1242,7 @@ def verify(lean, path, negative, lean_pool=None, preamble_cache=None):
         else:
             mutations = [check_mutation(lean, path, item, preamble_cache) for item in mutated_sources]
 
-    print(f"PASS: {path} ({len(theorems)} theorem audits, {len(mutations)} rejected mutations)")
-    return {
-        "file": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-        "axioms": axioms, "rejected_mutations": mutations,
-        "scope": ("Closed counter-pipeline IR; source lowering, TLA+ emission and runtime remain trusted."
-                  if namespace == "GeneratedPipeline" else
-                  f"Parametric {namespace} rule IR; lowering, totality and runtime remain trusted."),
-    }
+    return build_receipt(path, namespace, len(theorems), axioms, mutations)
 
 
 def partition_sharded_tasks(spec_sizes, tasks, shard_total):
@@ -1324,14 +1354,7 @@ def verify_sharded(lean, paths, negative, workers, shard_index, shard_total, pre
         if entry["axioms"] is None and not entry["mutations"]:
             continue
         audits = len(theorems) if entry["axioms"] is not None else 0
-        print(f"PASS: {path} ({audits} theorem audits, {len(entry['mutations'])} rejected mutations)")
-        results.append({
-            "file": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
-            "axioms": entry["axioms"] or {}, "rejected_mutations": entry["mutations"],
-            "scope": ("Closed counter-pipeline IR; source lowering, TLA+ emission and runtime remain trusted."
-                      if namespace == "GeneratedPipeline" else
-                      f"Parametric {namespace} rule IR; lowering, totality and runtime remain trusted."),
-        })
+        results.append(build_receipt(path, namespace, audits, entry["axioms"] or {}, entry["mutations"]))
     print(f"Shard {shard_index}/{shard_total}: {pos_count} positive, {neg_count} negative checks passed")
     return results
 
@@ -1374,9 +1397,7 @@ def generate_default_certificates(tlx, workdir):
         if subcommand == "optimize":
             out_dir = case_dir / "out"
             cmd = [tlx, "optimize", str(spec), "-output", str(out_dir), *extra_args]
-            result = subprocess.run(cmd, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, check=False)
-            if result.returncode not in ok_codes:
-                raise RuntimeError(f"{namespace}: tlx optimize failed ({result.returncode}):\n{result.stdout}")
+            _run_tlx(cmd, namespace, "optimize", ok_codes)
             cert = out_dir / "Optimization.lean"
         else:
             proof_dir = case_dir / "proofs"
@@ -1386,9 +1407,7 @@ def generate_default_certificates(tlx, workdir):
                 cfg_path.write_text(inline_cfg)
                 cmd.extend(["-config", str(cfg_path)])
             cmd.extend(["-proofdir", str(proof_dir), *extra_args])
-            result = subprocess.run(cmd, cwd=ROOT, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120, check=False)
-            if result.returncode not in ok_codes:
-                raise RuntimeError(f"{namespace}: tlx check failed ({result.returncode}):\n{result.stdout}")
+            result = _run_tlx(cmd, namespace, "check", ok_codes)
             certs = sorted(proof_dir.glob("*/Optimization.lean"))
             if len(certs) != 1:
                 raise RuntimeError(f"{namespace}: expected 1 generated certificate under {proof_dir}, found {len(certs)}\n{result.stdout}")

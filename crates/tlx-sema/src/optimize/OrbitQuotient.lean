@@ -110,8 +110,21 @@ def setoid : Setoid S where
       rintro s t u ⟨p, hp, rfl⟩ ⟨q, hq, rfl⟩
       exact ⟨p.then q, oq.subgroup.mem_then p q hp hq, oq.rename_then p q s⟩ }
 
+def simQuotient : SimQuotient S where
+  system := oq.system
+  setoid := oq.setoid
+  statePred_equiv := by
+    rintro a b ⟨p, hp, rfl⟩
+    exact ⟨(oq.safe_rename p hp a).symm, (oq.initSafe_rename p hp a).symm,
+      (oq.constraint_rename p hp a).symm⟩
+  step_sim := by
+    rintro a b t1 ⟨p, hp, rfl⟩ hnext
+    refine ⟨oq.rename p t1, oq.next_rename p hp a t1 hnext,
+      ⟨p.inverse, oq.subgroup.mem_inverse p hp, oq.rename_inverse p t1⟩,
+      oq.actionConstraint_rename p hp a t1, oq.actionSafe_rename p hp a t1⟩
+
 def symProject (a : S) : Quotient oq.setoid :=
-  Quotient.mk _ a
+  oq.simQuotient.project a
 
 theorem symProject_rename {p : GroupPerm sizes} (hp : oq.subgroup.mem p) (a : S) :
     oq.symProject (oq.rename p a) = oq.symProject a := by
@@ -120,33 +133,14 @@ theorem symProject_rename {p : GroupPerm sizes} (hp : oq.subgroup.mem p) (a : S)
   exact h.symm
 
 theorem orbit_key_equivalent (a b : S) :
-    oq.symProject a = oq.symProject b ↔ oq.Orbit a b := by
-  constructor
-  · exact Quotient.exact
-  · intro h
-    exact Quotient.sound (show oq.setoid.r a b from h)
+    oq.symProject a = oq.symProject b ↔ oq.Orbit a b :=
+  oq.simQuotient.sim_key_equivalent a b
 
-def reduced : System (Quotient oq.setoid) where
-  initial q := ∃ a, oq.system.toSystem.initial a ∧ oq.symProject a = q
-  next q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧ oq.symProject b = r
-  safe q := Quotient.liftOn q oq.system.toSystem.safe (by
-    rintro a b ⟨p, hp, rfl⟩
-    exact propext (oq.safe_rename p hp a).symm)
+def reduced : System (Quotient oq.setoid) :=
+  oq.simQuotient.reduced
 
-theorem symmetry_certificate : Certificate oq.system.toSystem oq.reduced oq.symProject := by
-  constructor
-  · intro q; rfl
-  · intro a q
-    constructor
-    · rintro ⟨x, b, hx, hn, hb⟩
-      obtain ⟨p, hp, hpx⟩ := Quotient.exact hx
-      refine ⟨oq.rename p b, ?_, (oq.symProject_rename hp b).trans hb⟩
-      have h := oq.next_rename p hp x b hn
-      rw [hpx] at h
-      exact h
-    · rintro ⟨b, hn, hb⟩
-      exact ⟨a, b, rfl, hn, hb⟩
-  · intro a; rfl
+theorem symmetry_certificate : Certificate oq.system.toSystem oq.reduced oq.symProject :=
+  oq.simQuotient.sim_certificate
 
 theorem optimization_correct :
     (∀ s, Reachable oq.system.toSystem s → oq.system.toSystem.safe s) ↔
@@ -166,57 +160,12 @@ theorem deadlock_preserved (s : S) :
     (¬ ∃ t, oq.system.toSystem.next s t) ↔ (¬ ∃ q, oq.reduced.next (oq.symProject s) q) :=
   certificate_deadlock_preserved oq.symmetry_certificate s
 
-def constrainedReduced : ConstrainedSystem (Quotient oq.setoid) where
-  toSystem := oq.reduced
-  initSafe q := Quotient.liftOn q oq.system.initSafe (by
-    rintro a b ⟨p, hp, rfl⟩
-    exact propext (oq.initSafe_rename p hp a).symm)
-  constraint q := Quotient.liftOn q oq.system.constraint (by
-    rintro a b ⟨p, hp, rfl⟩
-    exact propext (oq.constraint_rename p hp a).symm)
-  actionConstraint q r := ∃ a b, oq.symProject a = q ∧ oq.system.toSystem.next a b ∧
-    oq.system.actionConstraint a b ∧ oq.symProject b = r
-  actionSafe q r := ∀ a b, oq.symProject a = q → oq.symProject b = r → oq.system.toSystem.next a b →
-    oq.system.actionSafe a b
+def constrainedReduced : ConstrainedSystem (Quotient oq.setoid) :=
+  oq.simQuotient.constrainedReduced
 
 theorem symmetry_constrained_certificate :
-    ConstrainedCertificate oq.system oq.constrainedReduced oq.symProject := by
-  refine ⟨oq.symmetry_certificate.initial, oq.symmetry_certificate.next, oq.symmetry_certificate.observe,
-    fun _ => Iff.rfl, fun _ => Iff.rfl, ?_, ?_⟩
-  · intro a q
-    constructor
-    · rintro ⟨_, hc, x, y, hx, hxy, hac, hy⟩
-      obtain ⟨p, hp, hpx⟩ := Quotient.exact hx
-      let b := oq.rename p y
-      have hnext : oq.system.toSystem.next a b := by
-        have h := oq.next_rename p hp x y hxy
-        rwa [hpx] at h
-      have hact : oq.system.actionConstraint a b := by
-        have h := (oq.actionConstraint_rename p hp x y).mpr hac
-        rwa [hpx] at h
-      have hqb : oq.symProject b = q := (oq.symProject_rename hp y).trans hy
-      have hcb : oq.system.constraint b := by
-        change oq.constrainedReduced.constraint (oq.symProject b)
-        rw [hqb]
-        exact hc
-      exact ⟨b, hnext, hcb, hact, hqb⟩
-    · rintro ⟨b, hn, hc, hac, rfl⟩
-      exact ⟨⟨a, b, rfl, hn, rfl⟩, hc, ⟨a, b, rfl, hn, hac, rfl⟩⟩
-  · intro a q
-    constructor
-    · intro h _ x y hx hy hxy
-      obtain ⟨p, hp, hpx⟩ := Quotient.exact hx
-      let b := oq.rename p y
-      have hnext : oq.system.toSystem.next a b := by
-        have hn := oq.next_rename p hp x y hxy
-        rwa [hpx] at hn
-      have hqb : oq.symProject b = q := (oq.symProject_rename hp y).trans hy
-      have has := h b hnext hqb
-      have hrew := (oq.actionSafe_rename p hp x y).mp
-      rw [hpx] at hrew
-      exact hrew has
-    · intro h b hab hqb
-      exact h ⟨a, b, rfl, hab, hqb⟩ a b rfl hqb hab
+    ConstrainedCertificate oq.system oq.constrainedReduced oq.symProject :=
+  oq.simQuotient.sim_constrained_certificate
 
 section Composed
 variable {C : Type}

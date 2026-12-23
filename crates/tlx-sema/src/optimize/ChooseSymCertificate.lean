@@ -611,6 +611,21 @@ def PureExpr.eval {d : Nat} {sizes : Fin d → Nat} {C M S F MS Meta V A R : Typ
       let n := countKeys sizes mask (fun k => pred.eval testFn fixedAtom st (push keys k) aux)
       body.eval testFn valFn fixedAtom st keys { aux with nats := n :: aux.nats }
 
+theorem PureTest.countKeys_rename {d : Nat} {sizes : Fin d → Nat} {C M S F MS Meta V A : Type}
+    (p : GroupPerm sizes) (testFn : Nat → LeafArgs Meta V A → Bool)
+    (fixedAtom : Nat → A) (st : RawState C M S F MS (Key sizes) Meta V A)
+    (mask : GroupMask d) (pred : PureTest d M S F MS)
+    (keys : Environment (Key sizes)) (aux : AuxEnv Meta V) :
+    countKeys sizes mask (fun k => pred.eval testFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux) =
+      countKeys sizes mask (fun k => pred.eval testFn fixedAtom st (push keys k) aux) := by
+  have hp' : (fun k => pred.eval testFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux) =
+      (fun k => pred.eval testFn fixedAtom st (push keys (p.invFun k)) aux) := by
+    funext k
+    have h := PureTest.equivariant p testFn fixedAtom st pred (push keys (p.invFun k)) aux
+    rwa [renameKeys_push, p.right] at h
+  rw [hp']
+  exact ChooseSymPrelude.countKeys_rename p mask (fun k => pred.eval testFn fixedAtom st (push keys k) aux)
+
 theorem PureExpr.equivariant {d : Nat} {sizes : Fin d → Nat} {C M S F MS Meta V A R : Type}
     (p : GroupPerm sizes) (testFn : Nat → LeafArgs Meta V A → Bool)
     (valFn : Nat → LeafArgs Meta V A → R)
@@ -623,18 +638,29 @@ theorem PureExpr.equivariant {d : Nat} {sizes : Fin d → Nat} {C M S F MS Meta 
   | branch cond yes no ihy ihn =>
     simp only [PureExpr.eval, PureTest.equivariant, ihy, ihn]
   | bindCount mask pred body ihb =>
-    simp only [PureExpr.eval]
-    have hc : countKeys sizes mask (fun k => pred.eval testFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux) =
-        countKeys sizes mask (fun k => pred.eval testFn fixedAtom st (push keys k) aux) := by
-      have hp' : (fun k => pred.eval testFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux) =
-          (fun k => pred.eval testFn fixedAtom st (push keys (p.invFun k)) aux) := by
-        funext k
-        have h := PureTest.equivariant p testFn fixedAtom st pred (push keys (p.invFun k)) aux
-        rwa [renameKeys_push, p.right] at h
-      rw [hp']
-      exact countKeys_rename p mask (fun k => pred.eval testFn fixedAtom st (push keys k) aux)
-    rw [hc]
+    simp only [PureExpr.eval, PureTest.countKeys_rename]
     exact ihb keys _
+
+theorem chooseFoldAdd_pure_rename {d : Nat} {sizes : Fin d → Nat} {C M S F MS Meta V A : Type}
+    (p : GroupPerm sizes) (keyRank : Key sizes → Nat)
+    (testFn : Nat → LeafArgs Meta V A → Bool) (intFn : Nat → LeafArgs Meta V A → Int)
+    (fixedAtom : Nat → A) (st : RawState C M S F MS (Key sizes) Meta V A)
+    (mask : GroupMask d) (filter : PureTest d M S F MS) (term : PureExpr d M S F MS)
+    (keys : Environment (Key sizes)) (aux : AuxEnv Meta V) :
+    chooseFoldAdd keyRank (allKeys sizes) (allKeys sizes).length
+      (fun k => mask k.1 && filter.eval testFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux)
+      (fun k => term.eval testFn intFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux) =
+    chooseFoldAdd keyRank (allKeys sizes) (allKeys sizes).length
+      (fun k => mask k.1 && filter.eval testFn fixedAtom st (push keys k) aux)
+      (fun k => term.eval testFn intFn fixedAtom st (push keys k) aux) := by
+  apply chooseFoldAdd_rename p keyRank
+  · intro k
+    have h := PureTest.equivariant p testFn fixedAtom st filter (push keys (p.invFun k)) aux
+    rw [renameKeys_push, p.right] at h
+    simp only [GroupPerm.invFun_fst, h]
+  · intro k
+    have h := PureExpr.equivariant p testFn intFn fixedAtom st term (push keys (p.invFun k)) aux
+    rwa [renameKeys_push, p.right] at h
 
 -- Explicit CHOOSE witness justifications.
 inductive UniqueKind (d : Nat) (M S F MS : Type) where
@@ -1721,17 +1747,7 @@ theorem ChoiceTest.equivariant
     | some bv => cases bv <;> simp only [ihy hjust.1.2 keys aux, ihn hjust.2 keys aux]
   | bindCount mask pred body ihb =>
     simp only [ChoiceTest.justified] at hjust
-    simp only [ChoiceTest.eval]
-    have hc : countKeys sizes mask (fun k => pred.eval testFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux) =
-        countKeys sizes mask (fun k => pred.eval testFn fixedAtom st (push keys k) aux) := by
-      have hp' : (fun k => pred.eval testFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux) =
-          (fun k => pred.eval testFn fixedAtom st (push keys (p.invFun k)) aux) := by
-        funext k
-        have h := PureTest.equivariant p testFn fixedAtom st pred (push keys (p.invFun k)) aux
-        rwa [renameKeys_push, p.right] at h
-      rw [hp']
-      exact countKeys_rename p mask (fun k => pred.eval testFn fixedAtom st (push keys k) aux)
-    rw [hc]
+    simp only [ChoiceTest.eval, PureTest.countKeys_rename]
     exact ihb hjust keys _
   | bindUnique uk body ihb =>
     simp only [ChoiceTest.justified, Bool.and_eq_true] at hjust
@@ -1749,22 +1765,7 @@ theorem ChoiceTest.equivariant
     | some v => exact ihb hjust.2 keys { aux with vals := v :: aux.vals }
   | bindFold mask filter term body ihb =>
     simp only [ChoiceTest.justified] at hjust
-    simp only [ChoiceTest.eval]
-    have hf : chooseFoldAdd keyRank (allKeys sizes) (allKeys sizes).length
-        (fun k => mask k.1 && filter.eval testFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux)
-        (fun k => term.eval testFn intFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux) =
-      chooseFoldAdd keyRank (allKeys sizes) (allKeys sizes).length
-        (fun k => mask k.1 && filter.eval testFn fixedAtom st (push keys k) aux)
-        (fun k => term.eval testFn intFn fixedAtom st (push keys k) aux) := by
-      apply chooseFoldAdd_rename p keyRank
-      · intro k
-        have h := PureTest.equivariant p testFn fixedAtom st filter (push keys (p.invFun k)) aux
-        rw [renameKeys_push, p.right] at h
-        simp only [GroupPerm.invFun_fst, h]
-      · intro k
-        have h := PureExpr.equivariant p testFn intFn fixedAtom st term (push keys (p.invFun k)) aux
-        rwa [renameKeys_push, p.right] at h
-    rw [hf]
+    simp only [ChoiceTest.eval, chooseFoldAdd_pure_rename]
     exact ihb hjust keys _
 
 theorem ChoiceExpr.equivariant {R : Type}
@@ -1790,17 +1791,7 @@ theorem ChoiceExpr.equivariant {R : Type}
     | some bv => cases bv <;> simp only [ihy hjust.1.2 keys aux, ihn hjust.2 keys aux]
   | bindCount mask pred body ihb =>
     simp only [ChoiceExpr.justified] at hjust
-    simp only [ChoiceExpr.eval]
-    have hc : countKeys sizes mask (fun k => pred.eval testFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux) =
-        countKeys sizes mask (fun k => pred.eval testFn fixedAtom st (push keys k) aux) := by
-      have hp' : (fun k => pred.eval testFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux) =
-          (fun k => pred.eval testFn fixedAtom st (push keys (p.invFun k)) aux) := by
-        funext k
-        have h := PureTest.equivariant p testFn fixedAtom st pred (push keys (p.invFun k)) aux
-        rwa [renameKeys_push, p.right] at h
-      rw [hp']
-      exact countKeys_rename p mask (fun k => pred.eval testFn fixedAtom st (push keys k) aux)
-    rw [hc]
+    simp only [ChoiceExpr.eval, PureTest.countKeys_rename]
     exact ihb hjust keys _
   | bindUnique uk body ihb =>
     simp only [ChoiceExpr.justified, Bool.and_eq_true] at hjust
@@ -1818,22 +1809,7 @@ theorem ChoiceExpr.equivariant {R : Type}
     | some v => exact ihb hjust.2 keys { aux with vals := v :: aux.vals }
   | bindFold mask filter term body ihb =>
     simp only [ChoiceExpr.justified] at hjust
-    simp only [ChoiceExpr.eval]
-    have hf : chooseFoldAdd keyRank (allKeys sizes) (allKeys sizes).length
-        (fun k => mask k.1 && filter.eval testFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux)
-        (fun k => term.eval testFn intFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux) =
-      chooseFoldAdd keyRank (allKeys sizes) (allKeys sizes).length
-        (fun k => mask k.1 && filter.eval testFn fixedAtom st (push keys k) aux)
-        (fun k => term.eval testFn intFn fixedAtom st (push keys k) aux) := by
-      apply chooseFoldAdd_rename p keyRank
-      · intro k
-        have h := PureTest.equivariant p testFn fixedAtom st filter (push keys (p.invFun k)) aux
-        rw [renameKeys_push, p.right] at h
-        simp only [GroupPerm.invFun_fst, h]
-      · intro k
-        have h := PureExpr.equivariant p testFn intFn fixedAtom st term (push keys (p.invFun k)) aux
-        rwa [renameKeys_push, p.right] at h
-    rw [hf]
+    simp only [ChoiceExpr.eval, chooseFoldAdd_pure_rename]
     exact ihb hjust keys _
 
 theorem ChoiceSlotExpr.equivariant
@@ -1862,17 +1838,7 @@ theorem ChoiceSlotExpr.equivariant
     | some bv => cases bv <;> simp only [ihy hjust.1.2 keys aux, ihn hjust.2 keys aux]
   | bindCount mask pred body ihb =>
     simp only [ChoiceSlotExpr.justified] at hjust
-    simp only [ChoiceSlotExpr.eval]
-    have hc : countKeys sizes mask (fun k => pred.eval testFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux) =
-        countKeys sizes mask (fun k => pred.eval testFn fixedAtom st (push keys k) aux) := by
-      have hp' : (fun k => pred.eval testFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux) =
-          (fun k => pred.eval testFn fixedAtom st (push keys (p.invFun k)) aux) := by
-        funext k
-        have h := PureTest.equivariant p testFn fixedAtom st pred (push keys (p.invFun k)) aux
-        rwa [renameKeys_push, p.right] at h
-      rw [hp']
-      exact countKeys_rename p mask (fun k => pred.eval testFn fixedAtom st (push keys k) aux)
-    rw [hc]
+    simp only [ChoiceSlotExpr.eval, PureTest.countKeys_rename]
     exact ihb hjust keys _
   | bindUnique uk body ihb =>
     simp only [ChoiceSlotExpr.justified, Bool.and_eq_true] at hjust
@@ -1890,22 +1856,7 @@ theorem ChoiceSlotExpr.equivariant
     | some v => exact ihb hjust.2 keys { aux with vals := v :: aux.vals }
   | bindFold mask filter term body ihb =>
     simp only [ChoiceSlotExpr.justified] at hjust
-    simp only [ChoiceSlotExpr.eval]
-    have hf : chooseFoldAdd keyRank (allKeys sizes) (allKeys sizes).length
-        (fun k => mask k.1 && filter.eval testFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux)
-        (fun k => term.eval testFn intFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux) =
-      chooseFoldAdd keyRank (allKeys sizes) (allKeys sizes).length
-        (fun k => mask k.1 && filter.eval testFn fixedAtom st (push keys k) aux)
-        (fun k => term.eval testFn intFn fixedAtom st (push keys k) aux) := by
-      apply chooseFoldAdd_rename p keyRank
-      · intro k
-        have h := PureTest.equivariant p testFn fixedAtom st filter (push keys (p.invFun k)) aux
-        rw [renameKeys_push, p.right] at h
-        simp only [GroupPerm.invFun_fst, h]
-      · intro k
-        have h := PureExpr.equivariant p testFn intFn fixedAtom st term (push keys (p.invFun k)) aux
-        rwa [renameKeys_push, p.right] at h
-    rw [hf]
+    simp only [ChoiceSlotExpr.eval, chooseFoldAdd_pure_rename]
     exact ihb hjust keys _
 
 theorem evalBranchChoices_equivariant
@@ -1942,22 +1893,7 @@ theorem evalBranchChoices_equivariant
       | none => rfl
       | some v => exact ih hjust.2 keys { aux with vals := v :: aux.vals }
     | foldInt mask filter term =>
-      simp only [evalBranchChoices]
-      have hf : chooseFoldAdd keyRank (allKeys sizes) (allKeys sizes).length
-          (fun k => mask k.1 && filter.eval testFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux)
-          (fun k => term.eval testFn intFn fixedAtom (rename p st) (push (renameKeys p keys) k) aux) =
-        chooseFoldAdd keyRank (allKeys sizes) (allKeys sizes).length
-          (fun k => mask k.1 && filter.eval testFn fixedAtom st (push keys k) aux)
-          (fun k => term.eval testFn intFn fixedAtom st (push keys k) aux) := by
-        apply chooseFoldAdd_rename p keyRank
-        · intro k
-          have h := PureTest.equivariant p testFn fixedAtom st filter (push keys (p.invFun k)) aux
-          rw [renameKeys_push, p.right] at h
-          simp only [GroupPerm.invFun_fst, h]
-        · intro k
-          have h := PureExpr.equivariant p testFn intFn fixedAtom st term (push keys (p.invFun k)) aux
-          rwa [renameKeys_push, p.right] at h
-      rw [hf]
+      simp only [evalBranchChoices, chooseFoldAdd_pure_rename]
       exact ih hjust.2 keys _
 
 theorem Write.equivariant
@@ -2779,7 +2715,7 @@ theorem safe_rename (p : GroupPerm sizes) (st : m.RState) (hv : m.valid st) :
       rw [rename_inverse] at herr'
       exact hnoerr b herr'
 
--- Validated concrete system, orbit quotient, and connection back to unrestricted `rawConcrete`.
+-- Validated concrete system, shared `SimQuotient`, and connection back to unrestricted `rawConcrete`.
 abbrev ValidState := { st : m.RState // m.valid st }
 
 def renameValid (p : GroupPerm sizes) (s : m.ValidState) : m.ValidState :=
@@ -2799,85 +2735,8 @@ def orbits : Setoid m.ValidState where
       rintro s t u ⟨p, hp⟩ ⟨q, hq⟩
       exact ⟨p.then q, by rw [rename_then, hp, hq]⟩ }
 
-def project (s : m.ValidState) : Quotient m.orbits := Quotient.mk m.orbits s
-
-theorem project_rename (p : GroupPerm sizes) (s : m.ValidState) :
-    m.project (m.renameValid p s) = m.project s :=
-  (Quotient.sound (show m.orbits.r s (m.renameValid p s) from ⟨p, rfl⟩)).symm
-
 def validConcrete : System m.ValidState :=
   restrictSystem m.rawConcrete m.valid
-
-def reduced : System (Quotient m.orbits) where
-  initial a := ∃ s, m.validConcrete.initial s ∧ m.project s = a
-  next a b := ∃ s t, m.project s = a ∧ m.validConcrete.next s t ∧ m.project t = b
-  safe a := Quotient.liftOn a m.validConcrete.safe (by
-    rintro s t ⟨p, hp⟩
-    have hts : t = m.renameValid p s := Subtype.ext hp.symm
-    subst hts
-    exact propext (m.safe_rename p s.val s.property).symm)
-
-theorem certificate : Certificate m.validConcrete m.reduced m.project := by
-  constructor
-  · intro a; rfl
-  · intro s a
-    constructor
-    · rintro ⟨x, t, hx, hn, ht⟩
-      obtain ⟨p, hp⟩ := Quotient.exact hx
-      have hsx : s = m.renameValid p x := Subtype.ext hp.symm
-      subst hsx
-      refine ⟨m.renameValid p t, m.next_rename p x.val t.val x.property hn, (m.project_rename p t).trans ht⟩
-    · rintro ⟨t, hn, ht⟩
-      exact ⟨s, t, rfl, hn, ht⟩
-  · intro s; rfl
-
-theorem inductive_invariant (st : m.RState) (hr : Reachable m.rawConcrete st) : m.valid st :=
-  inductive_invariant_of m.initial_valid m.next_valid st hr
-
-theorem reachable_validConcrete_iff (s : m.ValidState) :
-    Reachable m.validConcrete s ↔ Reachable m.rawConcrete s.val :=
-  reachable_restrictSystem_iff m.initial_valid m.next_valid s
-
-theorem raw_safety_iff :
-    (∀ st : m.RState, Reachable m.rawConcrete st → m.rawConcrete.safe st) ↔
-    (∀ s : m.ValidState, Reachable m.validConcrete s → m.validConcrete.safe s) :=
-  raw_safety_restrictSystem_iff m.initial_valid m.next_valid
-
-theorem optimization_correct :
-    (∀ st : m.RState, Reachable m.rawConcrete st → m.rawConcrete.safe st) ↔
-    (∀ a, Reachable m.reduced a → m.reduced.safe a) :=
-  m.raw_safety_iff.trans (safety_iff m.certificate)
-
-theorem specification_correct :
-    (∀ st : m.RState, Reachable (withStuttering m.rawConcrete) st → m.rawConcrete.safe st) ↔
-    (∀ a, Reachable (withStuttering m.reduced) a → m.reduced.safe a) := by
-  simpa only [stuttering_reachable_iff] using m.optimization_correct
-
-theorem counterexample_lifts {a} (ha : Reachable m.reduced a) (bad : ¬ m.reduced.safe a) :
-    ∃ s : m.ValidState, Reachable m.rawConcrete s.val ∧ m.project s = a ∧ ¬ m.rawConcrete.safe s.val := by
-  obtain ⟨s, hs, he⟩ := reachable_backward m.certificate ha
-  refine ⟨s, (m.reachable_validConcrete_iff s).mp hs, he, ?_⟩
-  intro good
-  apply bad
-  rw [← he]
-  exact (m.certificate.observe s).mp good
-
-theorem deadlock_preserved (s : m.ValidState) :
-    (¬ ∃ t : m.RState, m.rawConcrete.next s.val t) ↔ (¬ ∃ a, m.reduced.next (m.project s) a) := by
-  constructor
-  · intro noStep ⟨a, ha⟩
-    obtain ⟨t, ht, _⟩ := (m.certificate.next s a).mp ha
-    exact noStep ⟨t.val, ht⟩
-  · intro noStep ⟨t, ht⟩
-    have hvt := m.next_valid s.val t s.property ht
-    exact noStep ⟨m.project ⟨t, hvt⟩, (m.certificate.next s (m.project ⟨t, hvt⟩)).mpr ⟨⟨t, hvt⟩, ht, rfl⟩⟩
-
-theorem orbit_key_equivalent (s t : m.ValidState) :
-    m.project s = m.project t ↔ m.Orbit s t := by
-  constructor
-  · exact Quotient.exact
-  · intro h
-    exact Quotient.sound (show m.orbits.r s t from h)
 
 def rawConstrained : ConstrainedSystem m.RState where
   toSystem := m.rawConcrete
@@ -2892,136 +2751,127 @@ def rawConstrained : ConstrainedSystem m.RState where
   actionSafe st t := ∀ keys, m.ops.actionObservation.eval
     (m.sem.actionTest st.core t.core) m.sem.fixedAtom st t keys {} = true
 
-theorem initSafe_rename (p : GroupPerm sizes) (st : m.RState) (hv : m.valid st) :
-    m.rawConstrained.initSafe (rename p st) ↔ m.rawConstrained.initSafe st := by
-  have hjust := m.opsValid_constrained_parts.1
+private theorem choiceTest_forall_rename (p : GroupPerm sizes) (st : m.RState) (hv : m.valid st)
+    (ct : ChoiceTest d M S F MS) (hjust : ct.justified m.ops.inv = true) :
+    (∀ keys, ct.eval m.sem.keyRank m.sem.recRank
+      (m.sem.obsTest (rename p st).core) (m.sem.obsVal (rename p st).core) (m.sem.obsInt (rename p st).core)
+      m.sem.fixedAtom (rename p st) keys {} = some true) ↔
+    (∀ keys, ct.eval m.sem.keyRank m.sem.recRank
+      (m.sem.obsTest st.core) (m.sem.obsVal st.core) (m.sem.obsInt st.core)
+      m.sem.fixedAtom st keys {} = some true) := by
   constructor
   · intro h keys
     have hp := h (renameKeys p keys)
     simp only [rename_core] at hp
     rwa [ChoiceTest.equivariant p m.sem.constVal m.ops.inv m.sem.keyRank m.sem.recRank
       (m.sem.obsTest st.core) (m.sem.obsVal st.core) (m.sem.obsInt st.core)
-      m.sem.fixedAtom st hv m.ops.initObservation hjust keys {}] at hp
+      m.sem.fixedAtom st hv ct hjust keys {}] at hp
   · intro h keys
     have hk : renameKeys p (renameKeys p.inverse keys) = keys := by funext i; exact p.right (keys i)
     simp only [rename_core]
     rw [← hk, ChoiceTest.equivariant p m.sem.constVal m.ops.inv m.sem.keyRank m.sem.recRank
       (m.sem.obsTest st.core) (m.sem.obsVal st.core) (m.sem.obsInt st.core)
-      m.sem.fixedAtom st hv m.ops.initObservation hjust (renameKeys p.inverse keys) {}]
+      m.sem.fixedAtom st hv ct hjust (renameKeys p.inverse keys) {}]
     exact h _
 
-theorem constraint_rename (p : GroupPerm sizes) (st : m.RState) (hv : m.valid st) :
-    m.rawConstrained.constraint (rename p st) ↔ m.rawConstrained.constraint st := by
-  have hjust := m.opsValid_constrained_parts.2
+private theorem actionPureTest_forall_rename (p : GroupPerm sizes) (st t : m.RState)
+    (atst : ActionPureTest d M S F MS) :
+    (∀ keys, atst.eval (m.sem.actionTest (rename p st).core (rename p t).core)
+      m.sem.fixedAtom (rename p st) (rename p t) keys {} = true) ↔
+    (∀ keys, atst.eval (m.sem.actionTest st.core t.core) m.sem.fixedAtom st t keys {} = true) := by
   constructor
   · intro h keys
     have hp := h (renameKeys p keys)
     simp only [rename_core] at hp
-    rwa [ChoiceTest.equivariant p m.sem.constVal m.ops.inv m.sem.keyRank m.sem.recRank
-      (m.sem.obsTest st.core) (m.sem.obsVal st.core) (m.sem.obsInt st.core)
-      m.sem.fixedAtom st hv m.ops.constraintTest hjust keys {}] at hp
+    rwa [ActionPureTest.equivariant p (m.sem.actionTest st.core t.core) m.sem.fixedAtom st t atst keys {}] at hp
   · intro h keys
     have hk : renameKeys p (renameKeys p.inverse keys) = keys := by funext i; exact p.right (keys i)
     simp only [rename_core]
-    rw [← hk, ChoiceTest.equivariant p m.sem.constVal m.ops.inv m.sem.keyRank m.sem.recRank
-      (m.sem.obsTest st.core) (m.sem.obsVal st.core) (m.sem.obsInt st.core)
-      m.sem.fixedAtom st hv m.ops.constraintTest hjust (renameKeys p.inverse keys) {}]
+    rw [← hk, ActionPureTest.equivariant p (m.sem.actionTest st.core t.core) m.sem.fixedAtom st t atst (renameKeys p.inverse keys) {}]
     exact h _
+
+theorem initSafe_rename (p : GroupPerm sizes) (st : m.RState) (hv : m.valid st) :
+    m.rawConstrained.initSafe (rename p st) ↔ m.rawConstrained.initSafe st :=
+  m.choiceTest_forall_rename p st hv m.ops.initObservation m.opsValid_constrained_parts.1
+
+theorem constraint_rename (p : GroupPerm sizes) (st : m.RState) (hv : m.valid st) :
+    m.rawConstrained.constraint (rename p st) ↔ m.rawConstrained.constraint st :=
+  m.choiceTest_forall_rename p st hv m.ops.constraintTest m.opsValid_constrained_parts.2
 
 theorem actionConstraint_rename (p : GroupPerm sizes) (st t : m.RState) :
     m.rawConstrained.actionConstraint (rename p st) (rename p t) ↔
-      m.rawConstrained.actionConstraint st t := by
-  constructor
-  · intro h keys
-    have hp := h (renameKeys p keys)
-    simp only [rename_core] at hp
-    rwa [ActionPureTest.equivariant p (m.sem.actionTest st.core t.core) m.sem.fixedAtom st t m.ops.actionConstraintTest keys {}] at hp
-  · intro h keys
-    have hk : renameKeys p (renameKeys p.inverse keys) = keys := by funext i; exact p.right (keys i)
-    simp only [rename_core]
-    rw [← hk, ActionPureTest.equivariant p (m.sem.actionTest st.core t.core) m.sem.fixedAtom st t m.ops.actionConstraintTest (renameKeys p.inverse keys) {}]
-    exact h _
+      m.rawConstrained.actionConstraint st t :=
+  m.actionPureTest_forall_rename p st t m.ops.actionConstraintTest
 
 theorem actionSafe_rename (p : GroupPerm sizes) (st t : m.RState) :
     m.rawConstrained.actionSafe (rename p st) (rename p t) ↔
-      m.rawConstrained.actionSafe st t := by
-  constructor
-  · intro h keys
-    have hp := h (renameKeys p keys)
-    simp only [rename_core] at hp
-    rwa [ActionPureTest.equivariant p (m.sem.actionTest st.core t.core) m.sem.fixedAtom st t m.ops.actionObservation keys {}] at hp
-  · intro h keys
-    have hk : renameKeys p (renameKeys p.inverse keys) = keys := by funext i; exact p.right (keys i)
-    simp only [rename_core]
-    rw [← hk, ActionPureTest.equivariant p (m.sem.actionTest st.core t.core) m.sem.fixedAtom st t m.ops.actionObservation (renameKeys p.inverse keys) {}]
-    exact h _
+      m.rawConstrained.actionSafe st t :=
+  m.actionPureTest_forall_rename p st t m.ops.actionObservation
 
 def validConstrained : ConstrainedSystem m.ValidState :=
   restrictConstrained m.rawConstrained m.valid
 
-def constrainedReduced : ConstrainedSystem (Quotient m.orbits) where
-  toSystem := m.reduced
-  initSafe a := Quotient.liftOn a m.validConstrained.initSafe (by
-    rintro s t ⟨p, hp⟩
-    have hts : t = m.renameValid p s := Subtype.ext hp.symm
-    subst hts
-    exact propext (m.initSafe_rename p s.val s.property).symm)
-  constraint a := Quotient.liftOn a m.validConstrained.constraint (by
-    rintro s t ⟨p, hp⟩
-    have hts : t = m.renameValid p s := Subtype.ext hp.symm
-    subst hts
-    exact propext (m.constraint_rename p s.val s.property).symm)
-  actionConstraint a b := ∃ s t, m.project s = a ∧ m.validConcrete.next s t ∧
-    m.validConstrained.actionConstraint s t ∧ m.project t = b
-  actionSafe a b := ∀ s t, m.project s = a → m.project t = b → m.validConcrete.next s t →
-    m.validConstrained.actionSafe s t
+def simQuotient : SimQuotient m.ValidState where
+  system := m.validConstrained
+  setoid := m.orbits
+  statePred_equiv := by
+    rintro s1 s2 ⟨p, hp⟩
+    have hs : s2 = m.renameValid p s1 := Subtype.ext hp.symm
+    subst hs
+    exact ⟨(m.safe_rename p s1.val s1.property).symm,
+      (m.initSafe_rename p s1.val s1.property).symm,
+      (m.constraint_rename p s1.val s1.property).symm⟩
+  step_sim := by
+    rintro s1 s2 t1 ⟨p, hp⟩ hn
+    have hs : s2 = m.renameValid p s1 := Subtype.ext hp.symm
+    subst hs
+    refine ⟨m.renameValid p t1, m.next_rename p s1.val t1.val s1.property hn,
+      ⟨p.inverse, by simp [renameValid, rename_inverse]⟩,
+      m.actionConstraint_rename p s1.val t1.val,
+      m.actionSafe_rename p s1.val t1.val⟩
+
+def project (s : m.ValidState) : Quotient m.orbits := m.simQuotient.project s
+
+def reduced : System (Quotient m.orbits) := m.simQuotient.reduced
+
+theorem certificate : Certificate m.validConcrete m.reduced m.project :=
+  m.simQuotient.sim_certificate
+
+def constrainedReduced : ConstrainedSystem (Quotient m.orbits) :=
+  m.simQuotient.constrainedReduced
 
 theorem constrained_certificate :
-    ConstrainedCertificate m.validConstrained m.constrainedReduced m.project := by
-  refine ⟨m.certificate.initial, m.certificate.next, m.certificate.observe, fun _ => Iff.rfl, fun _ => Iff.rfl, ?_, ?_⟩
-  · intro s a
-    constructor
-    · rintro ⟨_, hc, x, y, hx, hxy, hac, hy⟩
-      obtain ⟨p, hp⟩ := Quotient.exact hx
-      have hsx : s = m.renameValid p x := Subtype.ext hp.symm
-      subst hsx
-      let t := m.renameValid p y
-      have hnext : m.validConcrete.next (m.renameValid p x) t := m.next_rename p x.val y.val x.property hxy
-      have hact : m.validConstrained.actionConstraint (m.renameValid p x) t :=
-        (m.actionConstraint_rename p x.val y.val).mpr hac
-      have hpt : m.project t = a := (m.project_rename p y).trans hy
-      have hct : m.validConstrained.constraint t := by
-        change m.constrainedReduced.constraint (m.project t)
-        rw [hpt]
-        exact hc
-      exact ⟨t, hnext, hct, hact, hpt⟩
-    · rintro ⟨t, hn, hc, hac, rfl⟩
-      exact ⟨⟨s, t, rfl, hn, rfl⟩, hc, ⟨s, t, rfl, hn, hac, rfl⟩⟩
-  · intro s a
-    constructor
-    · intro h _ x y hx hy hxy
-      obtain ⟨p, hp⟩ := Quotient.exact hx
-      have hsx : s = m.renameValid p x := Subtype.ext hp.symm
-      subst hsx
-      let t := m.renameValid p y
-      have hnext : m.validConcrete.next (m.renameValid p x) t := m.next_rename p x.val y.val x.property hxy
-      have hpt : m.project t = a := (m.project_rename p y).trans hy
-      have has := h t hnext hpt
-      exact (m.actionSafe_rename p x.val y.val).mp has
-    · intro h t hst hpt
-      exact h ⟨s, t, rfl, hst, hpt⟩ s t rfl hpt hst
+    ConstrainedCertificate m.validConstrained m.constrainedReduced m.project :=
+  m.simQuotient.sim_constrained_certificate
 
-theorem admitted_validConstrained_iff (s : m.ValidState) :
-    AdmittedReachable m.validConstrained s ↔ AdmittedReachable m.rawConstrained s.val :=
-  admitted_restrictConstrained_iff m.initial_valid m.next_valid s
+theorem inductive_invariant (st : m.RState) (hr : Reachable m.rawConcrete st) : m.valid st :=
+  inductive_invariant_of m.initial_valid m.next_valid st hr
 
-theorem raw_constrained_safety_iff :
-    ConstrainedSafe m.rawConstrained ↔ ConstrainedSafe m.validConstrained :=
-  raw_constrained_safety_restrictConstrained_iff m.initial_valid m.next_valid
+theorem optimization_correct :
+    (∀ st : m.RState, Reachable m.rawConcrete st → m.rawConcrete.safe st) ↔
+    (∀ a, Reachable m.reduced a → m.reduced.safe a) :=
+  restrict_optimization_correct m.initial_valid m.next_valid m.certificate
+
+theorem specification_correct :
+    (∀ st : m.RState, Reachable (withStuttering m.rawConcrete) st → m.rawConcrete.safe st) ↔
+    (∀ a, Reachable (withStuttering m.reduced) a → m.reduced.safe a) :=
+  restrict_specification_correct m.initial_valid m.next_valid m.certificate
+
+theorem counterexample_lifts {a} (ha : Reachable m.reduced a) (bad : ¬ m.reduced.safe a) :
+    ∃ s : m.ValidState, Reachable m.rawConcrete s.val ∧ m.project s = a ∧ ¬ m.rawConcrete.safe s.val :=
+  restrict_counterexample_lifts m.initial_valid m.next_valid m.certificate ha bad
+
+theorem deadlock_preserved (s : m.ValidState) :
+    (¬ ∃ t : m.RState, m.rawConcrete.next s.val t) ↔ (¬ ∃ a, m.reduced.next (m.project s) a) :=
+  restrict_deadlock_preserved m.next_valid m.certificate s
+
+theorem orbit_key_equivalent (s t : m.ValidState) :
+    m.project s = m.project t ↔ m.Orbit s t :=
+  m.simQuotient.sim_key_equivalent s t
 
 theorem constrained_optimization_correct :
     ConstrainedSafe m.rawConstrained ↔ ConstrainedSafe m.constrainedReduced :=
-  m.raw_constrained_safety_iff.trans (constrained_safety_iff m.constrained_certificate)
+  restrict_constrained_optimization_correct m.initial_valid m.next_valid m.constrained_certificate
 
 theorem constrained_init_counterexample_lifts {a}
     (ha : m.constrainedReduced.initial a)
@@ -3035,15 +2885,13 @@ theorem constrained_step_counterexample_lifts {a b}
     (bad : ¬ (m.constrainedReduced.safe b ∧ m.constrainedReduced.actionSafe a b)) :
     ∃ s t : m.ValidState, AdmittedReachable m.rawConstrained s.val ∧ m.rawConstrained.next s.val t.val ∧
       m.project s = a ∧ m.project t = b ∧
-      ¬ (m.rawConstrained.safe t.val ∧ m.rawConstrained.actionSafe s.val t.val) := by
-  obtain ⟨s, t, hs, hst, hps, hpt, hbad⟩ :=
-    TlxOptimization.constrained_step_counterexample_lifts m.constrained_certificate ha hab bad
-  exact ⟨s, t, (m.admitted_validConstrained_iff s).mp hs, hst, hps, hpt, hbad⟩
+      ¬ (m.rawConstrained.safe t.val ∧ m.rawConstrained.actionSafe s.val t.val) :=
+  restrict_constrained_step_counterexample_lifts m.initial_valid m.next_valid m.constrained_certificate ha hab bad
 
 theorem admitted_deadlock_preserved :
     (∃ s : m.RState, AdmittedReachable m.rawConstrained s ∧ ¬ ∃ t : m.RState, m.rawConstrained.next s t) ↔
     (∃ a, AdmittedReachable m.constrainedReduced a ∧ ¬ ∃ b, m.constrainedReduced.next a b) :=
-  (admitted_deadlock_restrict_iff m.initial_valid m.next_valid).trans (constrained_deadlock_iff m.constrained_certificate)
+  restrict_admitted_deadlock_preserved m.initial_valid m.next_valid m.constrained_certificate
 
 end Model
 end
