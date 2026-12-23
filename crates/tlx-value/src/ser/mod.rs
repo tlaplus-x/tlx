@@ -462,23 +462,6 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Encode one value as a self-contained stream.
-#[doc(hidden)]
-pub fn encode_value(v: &Value) -> crate::Result<Vec<u8>> {
-    let mut w = Writer::new();
-    w.value(v)?;
-    Ok(w.into_bytes())
-}
-
-/// Decode a stream holding exactly one value.
-#[doc(hidden)]
-pub fn decode_value(b: &[u8]) -> DecodeResult<Value> {
-    let mut r = Reader::new(b);
-    let v = r.value()?;
-    r.finish()?;
-    Ok(v)
-}
-
 /// Write the full string intern table (`intern::snapshot`): count, then
 /// each text in id order.
 pub fn write_intern_table(w: &mut Writer) {

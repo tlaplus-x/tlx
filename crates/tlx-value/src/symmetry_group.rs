@@ -136,7 +136,7 @@ pub fn close_under_composition(gens: impl IntoIterator<Item = Perm>, max_non_id:
 }
 
 /// Lexicographical Lehmer rank (`0..n!`) of a permutation `img` of `0..n`.
-pub fn lehmer_rank(img: &[u16]) -> usize {
+fn lehmer_rank(img: &[u16]) -> usize {
     let n = img.len();
     let mut rank = 0usize;
     let mut fact = 1usize;

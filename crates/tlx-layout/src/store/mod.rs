@@ -324,9 +324,12 @@ pub struct Node {
     /// The semantic digest (see the module comment).
     pub digest: u64,
     pub body: Body,
-    /// `DOMAIN` of a function node, computed on first use (cleared on GC).
+    /// `DOMAIN` of a function node, computed on first use (cleared on GC; the
+    /// domain node itself is interned and accounted by `intern_impl`).
     pub(super) domain: OnceLock<u64>,
-    /// The elements of an interval node as handles, for iteration (cleared on GC).
+    /// The elements of an interval node as handles, for iteration (cleared on
+    /// GC; its heap slice bytes are charged to `Store::bytes` on population
+    /// and reclaimed in `store/gc.rs`).
     pub(super) elems: OnceLock<Box<[u64]>>,
 }
 
@@ -360,9 +363,7 @@ pub(super) enum Ids {
     Many(Vec<u64>),
 }
 
-#[repr(align(128))]
-#[derive(Default)]
-pub(super) struct Shard(pub(super) Mutex<HashMap<u64, Ids, BuildHasherDefault<IdHasher>>>);
+pub(super) type Shard = tlx_base::padded::Padded<Mutex<HashMap<u64, Ids, BuildHasherDefault<IdHasher>>>>;
 
 /// Statistics of a store.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -915,21 +916,59 @@ impl<'a> StorePin<'a> {
         Ok(*node.domain.get_or_init(|| d))
     }
 
+    /// Maximum number of interval elements lazily materialized into `Node::elems`
+    /// by [`StorePin::set_elems`]. Larger intervals return `None` so callers stream
+    /// or fall back cleanly without huge allocations (`CODE-15`).
+    const MAX_INTERVAL_ELEMS: u128 = tlx_value::limits::DEFAULT_MAX_SET_SIZE as u128;
+
     /// The elements of a set handle as handles, in normalized order (an
-    /// interval's are materialized once). None: not a set node, or a non-empty
-    /// interval whose endpoints do not fit immediate integer handles.
+    /// interval's are materialized once, bounded by `MAX_INTERVAL_ELEMS` /
+    /// `max_set_size()` and charged against `Store::budget`). Returns `None`
+    /// if `s` is not a set node, or is a non-empty interval whose endpoints do
+    /// not fit immediate integer handles, exceeds the materialization cap, or
+    /// would exceed the store's byte budget.
     pub fn set_elems(&self, s: u64) -> Option<&[u64]> {
         let node = self.node(s)?;
         match &node.body {
             Body::Set(es) => Some(es),
             Body::Interval(lo, hi) => {
+                if let Some(es) = node.elems.get() {
+                    return Some(es);
+                }
                 if hi < lo {
                     return Some(&[]);
                 }
                 if int_handle(*lo).is_none() || int_handle(*hi).is_none() {
                     return None;
                 }
-                Some(node.elems.get_or_init(|| (*lo..=*hi).map(|i| int_handle(i).expect("interval of immediate integers")).collect()))
+                let len_u128 = ((*hi as i128) - (*lo as i128) + 1) as u128;
+                let max_elems = (tlx_value::limits::max_set_size().max(1) as u128).min(Self::MAX_INTERVAL_ELEMS);
+                if len_u128 > max_elems {
+                    return None;
+                }
+                let len = usize::try_from(len_u128).ok()?;
+                let elem_bytes = len.checked_mul(std::mem::size_of::<u64>())?;
+                let prev = self.store.bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    cur.checked_add(elem_bytes).filter(|&n| n <= self.store.budget)
+                });
+                let Ok(prev) = prev else {
+                    if elem_bytes <= self.store.budget && self.store.gc_active.load(Ordering::Relaxed) > 0 {
+                        self.store.gc_requested.store(true, Ordering::Release);
+                    }
+                    return None;
+                };
+                let elems: Box<[u64]> = (*lo..=*hi).map(|i| int_handle(i).expect("interval of immediate integers")).collect();
+                match node.elems.set(elems) {
+                    Ok(()) => {
+                        if prev + elem_bytes > self.store.soft_limit.load(Ordering::Relaxed) {
+                            self.store.gc_requested.store(true, Ordering::Release);
+                        }
+                    }
+                    Err(_) => {
+                        self.store.bytes.fetch_sub(elem_bytes, Ordering::Relaxed);
+                    }
+                }
+                node.elems.get().map(Box::as_ref)
             }
             _ => None,
         }

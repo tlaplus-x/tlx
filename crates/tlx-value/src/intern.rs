@@ -20,6 +20,8 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+use tlx_base::padded::Padded;
+
 /// Interned string. `Ord` is intern order, not lexicographic order.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Sym(u32);
@@ -175,11 +177,10 @@ const EMPTY: u64 = u64::MAX;
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// A shard's lock and table, alone on its cache lines (no false sharing).
-#[repr(align(128))]
-struct Shard(Mutex<Index>);
+type Shard = Padded<Mutex<Index>>;
 
 #[allow(clippy::declare_interior_mutable_const)]
-const NEW_SHARD: Shard = Shard(Mutex::new(Index { slots: Vec::new(), len: 0 }));
+const NEW_SHARD: Shard = Padded(Mutex::new(Index { slots: Vec::new(), len: 0 }));
 static SHARDS: [Shard; SHARD_COUNT] = [NEW_SHARD; SHARD_COUNT];
 
 /// The shard of a text hash: its top bits (independent of the tag, the low

@@ -18,7 +18,7 @@
 //! - `ser`: binary serialization of shapes, layouts and the `Dyn` interner.
 
 pub mod cap;
-pub mod closure;
+mod closure;
 pub mod decisions;
 pub mod dynval;
 pub mod escape;

@@ -181,8 +181,29 @@ fn read_shape_at(r: &mut Reader<'_>, depth: u32) -> DecodeResult<Shape> {
     Ok(match tag {
         S_NEVER => Shape::Never,
         S_BOOL => Shape::Bool,
-        S_INT => Shape::Int { lo: r.ivar()?, hi: r.ivar()? },
-        S_ATOM => Shape::Atom(read_values(r)?),
+        S_INT => {
+            let lo = r.ivar()?;
+            let hi = r.ivar()?;
+            if lo > hi {
+                return r.error(format!("invalid integer shape range {lo}..{hi}"));
+            }
+            Shape::Int { lo, hi }
+        }
+        S_ATOM => {
+            let vs = read_values(r)?;
+            if vs.is_empty() {
+                return r.error("empty atom shape universe");
+            }
+            if !vs.iter().all(|v| matches!(v, tlx_value::Value::Str(_) | tlx_value::Value::ModelValue(_))) {
+                return r.error("atom shape universe must contain only strings or model values");
+            }
+            for w in vs.windows(2) {
+                if w[0] >= w[1] {
+                    return r.error("atom shape universe must be strictly increasing in canonical order");
+                }
+            }
+            Shape::Atom(vs)
+        }
         S_SET => {
             let elem = Box::new(read_shape_at(r, d)?);
             let max_card = r.usize()?;
@@ -194,6 +215,14 @@ fn read_shape_at(r: &mut Reader<'_>, depth: u32) -> DecodeResult<Shape> {
         }
         S_FCN => {
             let dom = read_values(r)?;
+            if !crate::shape::fcn_dom_inert(&dom) {
+                return r.error("function shape domain contains non-inert key");
+            }
+            for w in dom.windows(2) {
+                if !matches!(tlx_value::order::try_total_cmp(&w[0], &w[1]), Ok(std::cmp::Ordering::Less)) {
+                    return r.error("function shape domain must be strictly increasing in canonical order");
+                }
+            }
             let range = Box::new(read_shape_at(r, d)?);
             let witness = read_witness(r)?;
             let kv_n = r.count(2)?;
@@ -235,9 +264,16 @@ fn read_shape_at(r: &mut Reader<'_>, depth: u32) -> DecodeResult<Shape> {
         }
         S_RECORD => {
             let n = r.count(2)?;
-            let mut fs = Vec::with_capacity(n);
+            if n == 0 {
+                return r.error("empty record shape");
+            }
+            let mut fs: Vec<(tlx_value::Sym, Shape)> = Vec::with_capacity(n);
             for _ in 0..n {
                 let k = r.sym()?;
+                if fs.last().is_some_and(|l| l.0 >= k) {
+                    return r
+                        .error(format!("record shape fields out of order at {:?} (intern order differs from the writer's?)", k.as_str()));
+                }
                 fs.push((k, read_shape_at(r, d)?));
             }
             Shape::Record(Arc::from(fs))
@@ -268,10 +304,12 @@ fn read_values(r: &mut Reader<'_>) -> DecodeResult<Arc<[tlx_value::Value]>> {
     decode_arc(n, tlx_value::Value::FALSE, || r.value())
 }
 
+#[doc(hidden)]
 pub fn write_layout(w: &mut Writer, l: &Layout) {
     write_shapes(w, &l.vars);
 }
 
+#[doc(hidden)]
 pub fn read_layout(r: &mut Reader<'_>) -> DecodeResult<Layout> {
     Ok(Layout::new(read_shapes_vec(r, 0)?))
 }

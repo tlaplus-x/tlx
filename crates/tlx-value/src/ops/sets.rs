@@ -27,7 +27,7 @@ pub fn cardinality(s: &Value) -> Result<i64> {
 
 /// TLC's error for the size of an overridden value (`UserValue.size`: Nat,
 /// Int, STRING, Seq(S), Any).
-pub fn overridden_size_error(s: &Value) -> ValueError {
+pub(crate) fn overridden_size_error(s: &Value) -> ValueError {
     let s = s.clone();
     ValueError::lazy(ValueErrorKind::General, move || format!("Attempted to compute the number of elements in the overridden value {s}."))
 }

@@ -22,10 +22,8 @@
 use std::sync::Arc;
 
 use crate::layout_tree::LayoutNode;
-pub use crate::pack::{
-    bit_mask, bits_for_max, extract_bits, insert_bits, pack_bits, scalar_bits, top_level_bits, BitPos, FieldGroup, FieldLayout, FieldLoc,
-    PackMode, SlotLayout,
-};
+use crate::pack::PackMode;
+pub use crate::pack::{bit_mask, extract_bits, pack_bits, top_level_bits, BitPos, FieldGroup, FieldLayout, FieldLoc, SlotLayout};
 use crate::shape::{FcnWitness, Shape, MAX_BITSET_UNIVERSE};
 use tlx_value::Value;
 
@@ -147,7 +145,7 @@ impl Layout {
 
     /// Zero any trailing dynamic witness words of variable `i` in `state_words`.
     #[inline]
-    pub fn canonicalize_var(&self, i: usize, state_words: &mut [u64]) {
+    pub(crate) fn canonicalize_var(&self, i: usize, state_words: &mut [u64]) {
         if !self.nodes[i].has_dynamic_witness() {
             return;
         }
@@ -286,7 +284,7 @@ impl Layout {
     /// Clear variable `i`'s bits/words in `state_words` to `0`, preserving
     /// sibling bits in shared packed words.
     #[inline]
-    pub fn zero_var(&self, i: usize, state_words: &mut [u64]) {
+    pub(crate) fn zero_var(&self, i: usize, state_words: &mut [u64]) {
         match self.locs[i] {
             FieldLoc::Words(o) => {
                 let w = self.nodes[i].words();
@@ -328,7 +326,7 @@ impl Layout {
     }
 
     /// Check that all unused padding bits in packed words of `state_words` are `0`.
-    pub fn validate_bit_padding(&self, state_words: &[u64]) -> Result<(), String> {
+    pub(crate) fn validate_bit_padding(&self, state_words: &[u64]) -> Result<(), String> {
         if state_words.len() < self.words {
             return Err("short encoded state".into());
         }
@@ -341,7 +339,7 @@ impl Layout {
     }
 
     /// Strict canonical validation of a single variable `i` in `state_words`.
-    pub fn validate_var_canonical(&self, i: usize, state_words: &[u64]) -> Result<(), String> {
+    pub(crate) fn validate_var_canonical(&self, i: usize, state_words: &[u64]) -> Result<(), String> {
         let n = &self.nodes[i];
         match self.locs[i] {
             FieldLoc::Words(o) => n.validate_canonical_words(state_words.get(o..o + n.words()).ok_or("short encoded state")?),
@@ -471,11 +469,6 @@ impl MapDims {
         dense_map_dims(key, range, *witness)
     }
 
-    /// The dimensions of dense maps with keys `key` and values `range`.
-    pub fn of_parts(key: &Shape, range: &Shape) -> MapDims {
-        MapDims::new(bitset_universe(key).expect("map key universe") as usize, SlotLayout::of(range))
-    }
-
     /// Words of the bitset and slots (excluding any trailing dynamic witness word).
     #[inline]
     pub fn words(&self) -> usize {
@@ -534,13 +527,13 @@ impl SortedMapDims {
 
     /// Word offset of key `i` (from the start of the map encoding).
     #[inline]
-    pub fn key_offset(&self, i: usize) -> usize {
+    pub(crate) fn key_offset(&self, i: usize) -> usize {
         1 + i * self.entry_words()
     }
 
     /// Word offset of range value `i` (from the start of the map encoding).
     #[inline]
-    pub fn val_offset(&self, i: usize) -> usize {
+    pub(crate) fn val_offset(&self, i: usize) -> usize {
         1 + i * self.entry_words() + self.key_words
     }
 }
@@ -555,14 +548,10 @@ pub enum MapRepr {
 impl MapRepr {
     pub fn of(s: &Shape) -> Option<Self> {
         let Shape::Map { key, range, max_card, witness } = s else { return None };
-        Some(Self::of_parts(key, range, *max_card, *witness))
-    }
-
-    pub fn of_parts(key: &Shape, range: &Shape, max_card: usize, witness: FcnWitness) -> Self {
-        match dense_map_dims(key, range, witness) {
+        Some(match dense_map_dims(key, range, *witness) {
             Some(d) => Self::Dense(d),
-            None => Self::Sorted(SortedMapDims::new(max_card, words(key), words(range))),
-        }
+            None => Self::Sorted(SortedMapDims::new(*max_card, words(key), words(range))),
+        })
     }
 
     #[inline]

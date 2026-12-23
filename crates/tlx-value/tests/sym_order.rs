@@ -9,11 +9,14 @@
 //! interns the same texts in another order gets other fingerprints and
 //! cannot decode the writer's records.
 
+mod common;
+
 use std::path::PathBuf;
 use std::process::Command;
 
+use common::{decode_value, encode_value};
 use tlx_value::fingerprint::fingerprint;
-use tlx_value::ser::{decode_value, encode_value, read_intern_table, write_intern_table, Reader, Writer};
+use tlx_value::ser::{read_intern_table, write_intern_table, Reader, Writer};
 use tlx_value::{intern, Sym, Value};
 
 const FILE_ENV: &str = "SYM_ORDER_TEST_FILE";

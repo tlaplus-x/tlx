@@ -34,7 +34,12 @@ fn shape(r: &mut Rng, depth: u32) -> Shape {
                 let lo = r.next_u64() as i64 >> r.below(64);
                 Shape::Int { lo, hi: lo.saturating_add(r.below(100) as i64) }
             }
-            3 => Shape::Atom((0..r.below(5)).map(|_| atom(r)).collect()),
+            3 => {
+                let mut vs: Vec<Value> = (0..1 + r.below(4)).map(|_| atom(r)).collect();
+                vs.sort();
+                vs.dedup();
+                Shape::Atom(vs.into())
+            }
             _ => Shape::Dyn,
         };
     }
@@ -65,8 +70,11 @@ fn shape(r: &mut Rng, depth: u32) -> Shape {
                     key_variants: Arc::from([(0usize, Arc::from([tup_key, enum_key]))]),
                 }
             } else {
+                let mut dom: Vec<Value> = (0..n).map(|i| if i % 2 == 0 { atom(r) } else { Value::Int(r.below(9) as i64) }).collect();
+                dom.sort();
+                dom.dedup();
                 Shape::Fcn {
-                    dom: (0..n).map(|i| if i % 2 == 0 { atom(r) } else { Value::Int(r.below(9) as i64) }).collect(),
+                    dom: dom.into(),
                     range: Box::new(shape(r, d)),
                     witness: match r.below(3) {
                         0 => FcnWitness::Enumerated,
@@ -87,7 +95,12 @@ fn shape(r: &mut Rng, depth: u32) -> Shape {
                 _ => FcnWitness::Dynamic,
             },
         },
-        3 => Shape::Record((0..n).map(|_| (Sym::new(NAMES[r.below(6) as usize]), shape(r, d))).collect()),
+        3 => {
+            let mut fs: Vec<(Sym, Shape)> = (0..1 + n).map(|_| (Sym::new(NAMES[r.below(6) as usize]), shape(r, d))).collect();
+            fs.sort_by_key(|(k, _)| *k);
+            fs.dedup_by_key(|(k, _)| *k);
+            Shape::Record(fs.into())
+        }
         4 => Shape::Tuple((0..n).map(|_| shape(r, d)).collect()),
         5 => Shape::Seq { elem: Box::new(shape(r, d)), max_len: r.below(1000) as usize },
         6 => Shape::Union((0..n).map(|_| shape(r, d)).collect()),
@@ -269,4 +282,113 @@ fn rejects_non_integer_interval_set_witness() {
         let mut r = Reader::new(&bytes);
         assert!(ser::read_shape(&mut r).is_err(), "decoder must reject non-integer interval witness: {bad:?}");
     }
+}
+
+#[test]
+fn read_layout_handles_full_i64_interval_set_without_panicking() {
+    for witness in [SetWitness::Interval, SetWitness::Dynamic] {
+        let s = Shape::Set { elem: Box::new(Shape::Int { lo: i64::MIN, hi: i64::MAX }), max_card: 4, witness };
+        let mut w = Writer::new();
+        w.usize(1);
+        ser::write_shape(&mut w, &s);
+        let bytes = w.into_bytes();
+        let mut r = Reader::new(&bytes);
+        let layout = ser::read_layout(&mut r).expect("full-span i64 interval set layout must decode without panicking");
+        r.finish().unwrap();
+        assert_eq!(layout.vars, vec![s]);
+        assert_eq!(layout.node(0).cardinality(), None);
+    }
+}
+
+#[test]
+fn read_layout_handles_huge_max_len_seq_with_empty_or_singleton_elem_without_alloc_overflow() {
+    // 14-byte crafted layout: 1 var, S_SEQ(S_INT(0, 0), max_len = 1 << 61).
+    let raw_singleton: [u8; 14] = [1, 9, 2, 0, 0, 128, 128, 128, 128, 128, 128, 128, 128, 32];
+    let mut r = Reader::new(&raw_singleton);
+    let layout = ser::read_layout(&mut r).expect("singleton-element huge-max_len sequence must decode without OOM/panic");
+    r.finish().unwrap();
+    let node = layout.node(0);
+    assert_eq!(node.cardinality(), Some((1u64 << 61) + 1));
+    assert_eq!(node.rank(&Value::tuple(vec![])).unwrap(), 0);
+    assert_eq!(node.rank(&Value::tuple(vec![Value::Int(0)])).unwrap(), 1);
+    assert_eq!(node.rank(&Value::tuple(vec![Value::Int(0); 3])).unwrap(), 3);
+    assert_eq!(node.unrank(0), Value::tuple(vec![]));
+    assert_eq!(node.unrank(1), Value::tuple(vec![Value::Int(0)]));
+    assert_eq!(node.unrank(3), Value::tuple(vec![Value::Int(0); 3]));
+    assert!(node.rank(&Value::tuple(vec![Value::Int(1)])).is_err());
+
+    // `Never`-element sequence with huge `max_len` (cardinality 1: only `<<>>`).
+    let never_seq = Shape::Seq { elem: Box::new(Shape::Never), max_len: 1usize << 61 };
+    let mut w = Writer::new();
+    w.usize(1);
+    ser::write_shape(&mut w, &never_seq);
+    let bytes = w.into_bytes();
+    let mut r2 = Reader::new(&bytes);
+    let layout2 = ser::read_layout(&mut r2).expect("Never-element huge-max_len sequence must decode without OOM/panic");
+    r2.finish().unwrap();
+    let node2 = layout2.node(0);
+    assert_eq!(node2.cardinality(), Some(1));
+    assert_eq!(node2.rank(&Value::tuple(vec![])).unwrap(), 0);
+    assert_eq!(node2.unrank(0), Value::tuple(vec![]));
+    assert!(node2.rank(&Value::tuple(vec![Value::Int(0)])).is_err());
+}
+
+#[test]
+fn rejects_non_canonical_int_atom_record_and_fcn_shapes() {
+    let sa = Sym::new("ser_canon_a");
+    let sb = Sym::new("ser_canon_b");
+    let (s_lo, s_hi) = if sa < sb { (sa, sb) } else { (sb, sa) };
+    let v_lo = Value::Str(s_lo);
+    let v_hi = Value::Str(s_hi);
+
+    let bad_shapes = [
+        // Inverted integer bounds (lo > hi).
+        Shape::Int { lo: 5, hi: 2 },
+        // Empty atom universe.
+        Shape::Atom(Arc::from([])),
+        // Non-atom element inside Atom universe.
+        Shape::Atom(Arc::from([Value::Int(1)])),
+        // Unsorted atom universe.
+        Shape::Atom(Arc::from([v_hi.clone(), v_lo.clone()])),
+        // Duplicate atom universe.
+        Shape::Atom(Arc::from([v_lo.clone(), v_lo.clone()])),
+        // Empty record shape.
+        Shape::Record(Arc::from([])),
+        // Unsorted record fields (violating Sym order).
+        Shape::Record(Arc::from([(s_hi, Shape::Bool), (s_lo, Shape::Bool)])),
+        // Duplicate record fields.
+        Shape::Record(Arc::from([(s_lo, Shape::Bool), (s_lo, Shape::Bool)])),
+        // Unsorted function domain.
+        Shape::Fcn {
+            dom: Arc::from([Value::Int(2), Value::Int(1)]),
+            range: Box::new(Shape::Bool),
+            witness: FcnWitness::Enumerated,
+            key_variants: Arc::from([]),
+        },
+        // Duplicate function domain key.
+        Shape::Fcn {
+            dom: Arc::from([Value::Int(1), Value::Int(1)]),
+            range: Box::new(Shape::Bool),
+            witness: FcnWitness::Enumerated,
+            key_variants: Arc::from([]),
+        },
+    ];
+
+    for bad in &bad_shapes {
+        let mut w = Writer::new();
+        ser::write_shape(&mut w, bad);
+        let bytes = w.into_bytes();
+        let mut r = Reader::new(&bytes);
+        assert!(ser::read_shape(&mut r).is_err(), "decoder must reject non-canonical shape: {bad:?}");
+    }
+
+    // Valid mixed ModelValue + Str atom universe in canonical Value::cmp order round-trips.
+    let mut mixed = vec![Value::Str(s_lo), Value::ModelValue(s_hi)];
+    mixed.sort();
+    let good_atom = Shape::Atom(mixed.into());
+    assert_eq!(round_trip(&good_atom), good_atom);
+
+    // Valid record in Sym order round-trips.
+    let good_rec = Shape::Record(Arc::from([(s_lo, Shape::Bool), (s_hi, Shape::Int { lo: -1, hi: 1 })]));
+    assert_eq!(round_trip(&good_rec), good_rec);
 }

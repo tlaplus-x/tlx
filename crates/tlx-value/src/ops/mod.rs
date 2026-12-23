@@ -47,9 +47,10 @@ pub use ksubset::ksubset;
 pub use member::member;
 pub use prepared::{check_enumerable, prepare_enumerated, PreparedEnum};
 pub use seqs::{append, concat, head, len, seq_set, subseq, tail};
+pub(crate) use sets::overridden_size_error;
 pub use sets::{
-    big_union, cardinality, cardinality_of_normalized, difference, fcn_set, intersect, interval, is_finite_set, overridden_size_error,
-    powerset, product, record_set, sets_disjoint, size, subseteq, union,
+    big_union, cardinality, cardinality_of_normalized, difference, fcn_set, intersect, interval, is_finite_set, powerset, product,
+    record_set, sets_disjoint, size, subseteq, union,
 };
 
 pub(super) fn lazy(l: LazySet) -> Value {
