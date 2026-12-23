@@ -36,7 +36,7 @@ from benchmarking.legacy import install_history
 from benchmarking.records import ROOT, load_records, peak_rss, same_revision
 from cloud.receipt import (bench_results_dir, is_verdict_exit, receipt_names as receipt_dirs,
                            select_bench_receipt)
-from harness.git import run as run_git
+from harness.git import git_optional, run as run_git
 from tlxlib import geomean
 
 # The machine class the cross-release numbers are quotable on: the same one the
@@ -58,21 +58,15 @@ HISTORY = os.path.join('bench', 'history')
 # ------------------------------------------------------------------ the tags
 
 
-def _git(*args, root=ROOT):
-    """Git's standard output, stripped, or None when git refused the request."""
-    p = run_git(*args, cwd=str(root), text=True)
-    return p.stdout.strip() if p.returncode == 0 else None
-
-
 def release_tags(root=ROOT):
     """The `v*.*.*` release tags, newest version first."""
-    out = _git('tag', '-l', 'v*.*.*', '--sort=-v:refname', root=root) or ''
+    out = git_optional('tag', '-l', 'v*.*.*', '--sort=-v:refname', cwd=str(root)) or ''
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
 def commit_of(rev, root=ROOT):
     """The full 40-character commit `rev` names, or None when it names none."""
-    out = _git('rev-parse', '--verify', f'{rev}^{{commit}}', root=root) or ''
+    out = git_optional('rev-parse', '--verify', f'{rev}^{{commit}}', cwd=str(root)) or ''
     return out if re.fullmatch(r'[0-9a-f]{40}', out) else None
 
 

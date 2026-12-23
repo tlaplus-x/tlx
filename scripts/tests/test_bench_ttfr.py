@@ -73,7 +73,6 @@ class Outcome(unittest.TestCase):
         self.assertOutcome(['A'], {'models': {'A': fallback}}, bench_ttfr.EXIT_ERRORS, error=1)
 
     def test_one_failed_binary_makes_the_whole_model_incomplete(self):
-        # (The whole file is read: a later successful binary cannot hide an earlier cut-off.)
         two = {'bins': {'a': {'cold': {'result': 'success', 'wall_s': 1}, 'warm': None, 'same': True},
                         'b': {'cold': {'result': 'timeout', 'wall_s': 20}, 'warm': None, 'same': True}}}
         self.assertOutcome(['A'], {'models': {'A': two}}, bench_ttfr.EXIT_INCOMPLETE, timeout=1)

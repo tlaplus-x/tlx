@@ -10,7 +10,6 @@ import tempdirs
 
 class TempDirs(unittest.TestCase):
     def setUp(self):
-        # A synthetic "system" temp root so the tests never touch the real one.
         self._scratch = tempfile.TemporaryDirectory()
         base = Path(self._scratch.name)
         self.root = base / 'worker'
@@ -108,14 +107,9 @@ class TempDirs(unittest.TestCase):
         self.assertIn(str(Path(second)), self.report())
 
     def test_rust_temp_dir_writes_the_same_marker_name(self):
-        # The Rust side pins the JSON keys in its own unit test; the two languages
-        # must agree at least on the marker file name, so a rename on one side
-        # fails here instead of silently losing leftover attribution.
         source = (Path(tempdirs.ROOT) / 'crates/tlx-testkit/src/lib.rs').read_text()
         self.assertIn(tempdirs.MARKER, source)
         for key in ('root', 'pid'):
-            # In the Rust source the JSON keys appear escaped (\"root\"); check the
-            # emitted form so a rename of either key fails here, next to the parser.
             self.assertIn('\\"%s\\"' % key, source,
                           f'the Rust marker must emit the {key!r} key this parser reads')
 

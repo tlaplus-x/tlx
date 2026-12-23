@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 
+from harness.git import run as run_git
 from harness.storage import atomic_json_replace, file_lock
 _MISSING = object()
 
@@ -91,10 +92,6 @@ def decision(incoming, local, root):
     return 'updated' if a > b else 'older' if a < b else 'same-age'
 
 
-def newer(incoming, local, root):
-    return decision(incoming, local, root) == 'updated'
-
-
 def merge_rows(incoming, local, root):
     """Return a merged object and per-key decisions, without mutating either input.
 
@@ -134,9 +131,8 @@ def merge_file(source, destination, *, root, preserve=None):
 
 def main_cache():
     """Git's common directory identifies main even when this script runs in a worker."""
-    result = subprocess.run(['git', 'rev-parse', '--path-format=absolute', '--git-common-dir'],
-                            cwd=Path(__file__).resolve().parent.parent, capture_output=True, text=True,
-                            timeout=30, check=True)
+    result = run_git('rev-parse', '--path-format=absolute', '--git-common-dir',
+                     cwd=Path(__file__).resolve().parent.parent, text=True, timeout=30, check=True)
     return Path(result.stdout.strip()).parent / 'corpus/out'
 
 

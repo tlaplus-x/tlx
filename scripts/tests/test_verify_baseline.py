@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import tlxlib
 import tempdirs
+import testkit
 import verify
 
 
@@ -70,7 +71,6 @@ def main():
                 self.assertTrue(verify.result_failed(r))
                 r.unexpected.clear()
                 self.assertFalse(verify.result_failed(r))
-            # Exercise the actual CLI aggregator too: only old failures exit 0.
             (root / "tests").mkdir()
             (root / "tests/quick_corpus.json").write_text(json.dumps({"models": []}))
             for name in ("expected_failures.json", "tlcsuite_expected_failures.json"):
@@ -123,15 +123,20 @@ def main():
             fake_bin = root / "bin"
             fake_bin.mkdir()
             cargo = fake_bin / "cargo"
-            cargo.write_text('#!/bin/sh\nmkdir -p "$CARGO_TARGET_DIR/release"\ncp version "$CARGO_TARGET_DIR/release/tlx"\nchmod +x "$CARGO_TARGET_DIR/release/tlx"\nprintf "build\\n" >> "' + str(root / "builds") + '"\n')
-            cargo.chmod(0o755)
+            testkit.write_recording_command(cargo, root / "builds", (
+                "import shutil\n"
+                "target = os.path.join(os.environ['CARGO_TARGET_DIR'], 'release')\n"
+                "os.makedirs(target, exist_ok=True)\n"
+                "shutil.copyfile('version', os.path.join(target, 'tlx'))\n"
+                "os.chmod(os.path.join(target, 'tlx'), 0o755)\n"))
             env["PATH"] = str(fake_bin) + os.pathsep + env["PATH"]
             with patch.dict(os.environ, env, clear=True):
                 binary = verify.baseline_binary(base, "release", 3, root=root)
                 again = verify.baseline_binary(base, "release", 3, root=root)
             self.assertEqual(binary, again)
             self.assertEqual(Path(binary).read_text(), "old\n")
-            self.assertEqual((root / "builds").read_text().splitlines(), ["build"])
+            builds = [json.loads(line) for line in (root / "builds").read_text().splitlines()]
+            self.assertEqual(builds, [[str(cargo), "build", "--profile", "release", "-j", "3"]])
             self.assertEqual(git("worktree", "list", "--porcelain").count("worktree "), 1)
 
 

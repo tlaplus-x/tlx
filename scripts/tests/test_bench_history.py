@@ -45,7 +45,6 @@ class HistoryReportRSS(unittest.TestCase):
                    'runs': {'M#tlc': self.tlc_run(), 'M#compile': self.tlx_run()}}
         text = self.report(history)
         self.assertIn('rss', text)
-        # wall 8/2, CPU 4/1.5, RSS 400/100, as the same geometric-mean column set.
         self.assertRegex(text, r'small\s+compile\s+1\s+1\s+4\.00×\s+2\.67×\s+4\.00×')
         self.assertRegex(text, r'all models\s+compile\s+1\s+1\s+4\.00×\s+2\.67×\s+4\.00×')
 
@@ -55,8 +54,6 @@ class HistoryReportRSS(unittest.TestCase):
         self.assertRegex(text, r'small\s+compile\s+1\s+1\s+4\.00×\s+2\.67×\s+4\.00×')
 
     def test_legacy_history_falls_back_to_its_timed_samples(self):
-        # A history written before `run` kept an aggregate RSS still has the
-        # timed samples' own `maxrss_mib`; both sides of 480/120 are present.
         tlx = self.tlx_run()
         del tlx['rss_mib']
         tlx['samples'] = [{'maxrss_mib': 100.0}, {'maxrss_mib': 140.0}]
@@ -65,8 +62,6 @@ class HistoryReportRSS(unittest.TestCase):
         self.assertRegex(text, r'small\s+compile\s+1\s+1\s+4\.00×\s+2\.67×\s+4\.00×')
 
     def test_mixed_rss_list_drops_the_unknown_sample(self):
-        # [0, 100] is one real 100 MiB measurement, not a 50 MiB median: the
-        # store import and history-report have to agree on 400/100 = 4.00×.
         history = {'commit': 'abc', 'date': 'd', 'machine': 'm',
                    'runs': {'M#tlc': self.tlc_run(rss_mib=[400.0]),
                             'M#compile': self.tlx_run(rss_mib=[0, 100.0])}}
@@ -75,9 +70,6 @@ class HistoryReportRSS(unittest.TestCase):
         self.assertNotIn('8.00×', text)
 
     def test_repeated_baseline_prefers_its_retained_samples(self):
-        # An existing repeated baseline may carry a stale aggregate (the plain
-        # median 200 of [0, 400]) next to the retained timed samples; the 400 MiB
-        # real measurement is what the tlx 100 MiB row has to be compared with.
         history = {'commit': 'abc', 'date': 'd', 'machine': 'm', 'runs': {'M#compile': self.tlx_run()}}
         text = self.report(history, baseline='tlc.json', baseline_rss=200.0,
                            baseline_samples=[{'maxrss_mib': 0}, {'maxrss_mib': 400.0}])

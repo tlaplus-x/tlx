@@ -23,6 +23,8 @@ from benchmarking.records import COMPLETE, evidence_of, same_revision
 from benchmarking.report import compare_runs
 from benchmarking.suite_run import INCONCLUSIVE, exit_status, judge, print_verdict
 from cloud import receipt as cloud_receipt
+from harness.git import run as run_git
+from harness.storage import atomic_json_replace
 from tlxlib import ROOT, git
 
 #: The committed history a suite row is recorded under (`bench/history`).
@@ -52,7 +54,7 @@ def load_history(directory=None):
 
 def previous_recorded(rev, hists, is_ancestor=None):
     """The newest suite history before `rev` whose commit is an ancestor of it."""
-    is_ancestor = is_ancestor or (lambda c, r: subprocess.run(["git", "merge-base", "--is-ancestor", c, r], cwd=ROOT, capture_output=True).returncode == 0)
+    is_ancestor = is_ancestor or (lambda c, r: run_git("merge-base", "--is-ancestor", c, r, cwd=ROOT).returncode == 0)
     for h in reversed(hists):
         commit = h.get("commit")
         if not commit:
@@ -347,9 +349,7 @@ def cmd_suite_merge(a):
                                                 min_delta=j["min_delta"], distinct_success_only=True)
     v = judge(base_runs if _base_commit(first) else None, out["runs"], [], skipped, compare)
     out["verdict"] = v
-    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
-    with open(a.out, "w") as stream:
-        json.dump(out, stream, indent=1, sort_keys=True)
+    atomic_json_replace(a.out, out, indent=1, sort_keys=True)
     print(f"{len(out['runs'])} runs ({len(skipped)} skipped) from {len(hs)} slices -> {a.out}", flush=True)
     print_verdict(out, v)
     return exit_status(v)

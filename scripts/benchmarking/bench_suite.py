@@ -13,6 +13,8 @@ import json
 import os
 import sys
 
+from harness.storage import atomic_json_replace
+
 from benchmarking import models as bench_models
 from benchmarking import runner
 from benchmarking.report import compare_runs
@@ -34,8 +36,7 @@ def cmd_judge(a):
     print_verdict(h, v)
     if a.write:
         h["verdict"] = v
-        with open(a.file, "w") as f:
-            json.dump(h, f, indent=1, sort_keys=True)
+        atomic_json_replace(a.file, h, indent=1, sort_keys=True)
     return exit_status(v)
 
 

@@ -23,8 +23,12 @@ attributed rules.
 """
 import datetime, re, time, urllib.request, uuid
 
-from cloud.config import AccountError, CloudStop, current_owner, stop_code, warning, InfraError, KEY_FILE, Offer, SkipOffer, cloud_identity, deadman_user_data, log
-from cloud import sgpolicy, deadline
+from cloud.config import (AccountError, CloudStop, current_owner, stop_code, warning, InfraError, KEY_FILE, Offer, SkipOffer,
+                          active as deadline_active, cloud_identity, deadman_user_data, log,
+                          remaining as deadline_remaining, sleep_provider)
+from cloud.protocol import classify_instance_state, identity_mismatch, wait_until_running
+from cloud.transport import RetryClock, direct_public_ip
+from cloud import sgpolicy
 
 REGIONS = ["ap-northeast-1", "ap-southeast-1"]
 SPOT_VCPU_QUOTA = "L-34B43A08"  # All Standard (A, C, D, H, I, M, R, T, Z) Spot Instance Requests
@@ -58,6 +62,7 @@ class AwsProvider:
     def __init__(self):
         self.owner = current_owner(required=False)
         self._sess = None
+        self.clock = RetryClock()
         ident = cloud_identity("aws")
         self.profile, self.account = ident["profile"], ident["account"]
 
@@ -71,11 +76,12 @@ class AwsProvider:
         return self._sess
 
     def ec2(self, region):
-        if deadline.active():
+        if deadline_active():
             from botocore.config import Config
             # One attempt: connect + read share the remaining budget. A later
             # API call recomputes it, rather than reusing a stale SDK timeout.
-            return deadline.Client(lambda budget: self.sess().client("ec2", region_name=region,
+            from cloud.config import Client as DeadlineClient
+            return DeadlineClient(lambda budget: self.sess().client("ec2", region_name=region,
                     config=Config(connect_timeout=budget / 2, read_timeout=budget / 2,
                                   retries={"total_max_attempts": 1})))
         return self.sess().client("ec2", region_name=region)
@@ -88,7 +94,7 @@ class AwsProvider:
         except Exception as e:  # noqa: BLE001 - missing profile, invalid or disabled key
             raise AccountError(f"profile {self.profile!r}: {type(e).__name__}: {e}") from e
         if ident["Account"] != self.account:
-            raise AccountError(f"cloud_verify: profile {self.profile!r} is account {ident['Account']}, expected {self.account}; aborting")
+            raise AccountError(identity_mismatch("", self.profile, f"account {ident['Account']}", self.account))
         return f"account {ident['Account']} ({ident['Arn']})"
 
     def mainland(self, region):
@@ -148,23 +154,23 @@ class AwsProvider:
 
     def public_ips(self, proxy):
         """The IPv4 addresses ssh connections may come from. Without a proxy,
-        this machine's address. With one (ssh then tunnels through it), its
-        exit addresses as several echo services see them: a rule-based proxy
-        may route different destinations through different exits, so all of
-        them are allowed (each a /32 of this operator)."""
-        direct = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        proxied = urllib.request.build_opener(urllib.request.ProxyHandler({"http": f"http://{proxy}", "https": f"http://{proxy}"})) if proxy else None
+        this machine's direct address (IPv4-pinned like every provider). With
+        one (ssh then tunnels through it), its exit addresses as several echo
+        services see them: a rule-based proxy may route different destinations
+        through different exits, so all of them are allowed (each a /32)."""
+        if not proxy:
+            return [direct_public_ip()]
+        proxied = urllib.request.build_opener(urllib.request.ProxyHandler({"http": f"http://{proxy}", "https": f"http://{proxy}"}))
         urls = ["https://checkip.amazonaws.com", "https://api.ipify.org", "https://ipv4.icanhazip.com"]
         ips = set()
-        for opener in ([proxied] if proxied else [direct]):
-            for url in urls:
-                try:
-                    with opener.open(url, timeout=deadline.remaining(10)) as r:
-                        ip = r.read().decode().strip()
-                    if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
-                        ips.add(ip)
-                except Exception:  # noqa: BLE001 - some services are unreachable from some networks
-                    pass
+        for url in urls:
+            try:
+                with proxied.open(url, timeout=deadline_remaining(10)) as r:
+                    ip = r.read().decode().strip()
+                if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", ip):
+                    ips.add(ip)
+            except Exception:  # noqa: BLE001 - some services are unreachable from some networks
+                pass
         if not ips:
             raise InfraError("cannot determine this machine's public IP (checkip.amazonaws.com and others failed)")
         return sorted(ips)
@@ -277,13 +283,9 @@ class AwsProvider:
         ec2 = self.ec2(m.region)
         groups = ec2.describe_security_groups(Filters=[{"Name": "group-name", "Values": [SG_NAME]},
                                                        {"Name": "vpc-id", "Values": [self.default_vpc(ec2)]}])["SecurityGroups"]
-        if not groups:
-            raise InfraError(f"security group {SG_NAME} does not exist in {m.region}; create it before ssh can work")
-        sg = groups[0]
+        sg = sgpolicy.require_ssh_group(groups[0] if groups else None, m.region, SG_NAME)
         change = self.ssh_group_ingress(ec2, sg, ips, recovery=True)
-        new = change.missing
-        return (f"security group {sg['GroupId']}: ssh allowed from {', '.join(ips)} "
-                + (f"({len(new)} new rule(s))" if new else "(rules already present)"))
+        return sgpolicy.allow_ssh_note(sg["GroupId"], ips, change)
 
     def allow_hint(self, m, ips):
         """The exact aws CLI call that would allow `ips` into this project's own
@@ -324,7 +326,7 @@ class AwsProvider:
                 InstanceMarketOptions={"MarketType": "spot", "SpotOptions": {
                     "SpotInstanceType": "one-time", "InstanceInterruptionBehavior": "terminate"}},
                 InstanceInitiatedShutdownBehavior="terminate",
-                BlockDeviceMappings=[{"DeviceName": root_dev, "Ebs": {"VolumeSize": DISK_GB, "VolumeType": "gp3", "DeleteOnTermination": True}}],
+                BlockDeviceMappings=[{"DeviceName": root_dev, "Ebs": {"VolumeSize": getattr(self, "disk_gb", None) or DISK_GB, "VolumeType": "gp3", "DeleteOnTermination": True}}],
                 UserData=deadman_user_data(max_minutes).replace("# dead-man's switch", "# dead-man's switch: the shutdown behavior is terminate"),
                 TagSpecifications=[{"ResourceType": t, "Tags": tags} for t in ("instance", "volume", "spot-instances-request", "network-interface")])
         except ClientError as e:
@@ -362,20 +364,27 @@ class AwsProvider:
                 raise
             return "gone"
         insts = [i for r in rs for i in r["Instances"]]
-        if not insts:
-            return "gone"
-        state = insts[0]["State"]["Name"]
-        if state in GONE_STATES:
-            return "gone"
-        return "stopped" if state in STOPPED_STATES else "running"
+        return classify_instance_state(insts, insts[0]["State"]["Name"] if insts else None,
+                                       GONE_STATES, STOPPED_STATES)
 
     def wait_ready(self, m):
+        from botocore.exceptions import ClientError
         ec2 = self.ec2(m.region)
-        ec2.get_waiter("instance_running").wait(InstanceIds=[m.id], WaiterConfig={"Delay": 3, "MaxAttempts": 100})
-        inst = ec2.describe_instances(InstanceIds=[m.id])["Reservations"][0]["Instances"][0]
-        m.ip = inst.get("PublicIpAddress")
-        if not m.ip:
-            raise InfraError("the instance has no public IP")
+
+        def observe():
+            try:
+                rs = ec2.describe_instances(InstanceIds=[m.id])["Reservations"]
+            except ClientError as e:
+                if e.response["Error"]["Code"] != "InvalidInstanceID.NotFound":
+                    raise
+                return None
+            inst = rs[0]["Instances"][0] if rs and rs[0]["Instances"] else None
+            if not inst:
+                return None
+            state = (inst.get("State") or {}).get("Name")
+            return (state, inst.get("PublicIpAddress")) if state else None
+
+        wait_until_running(self, m, observe, ("running",), GONE_STATES + STOPPED_STATES, "running")
 
     def terminate_hint(self, m):
         return f"aws ec2 terminate-instances --profile {self.profile} --region {m.region} --instance-ids {m.id}"
@@ -390,7 +399,7 @@ class AwsProvider:
                 if stop_code(str(e)) in (20, 21, 22, 24):
                     raise InfraError(f"termination refused: {e}", stop_code(str(e))) from e
                 warning(f"terminate failed ({e}), retrying")
-                time.sleep(3)
+                sleep_provider(self, 3)
         else:
             return False
         try:

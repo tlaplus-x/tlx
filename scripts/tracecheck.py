@@ -125,6 +125,27 @@ def property_names(violated):
     return [n for n in re.split(r",\s*(?:and\s+)?|\s+and\s+", violated) if n]
 
 
+def layout_free(blocks):
+    """A counterexample without the layout of its values (TLC breaks long
+    values over several lines, tlx does not: the states are compared as
+    values)."""
+    def norm(text):
+        text = re.sub(r"\s+", " ", text)
+        return re.sub(r" ?(<<|>>|[\[\]{}()]) ?", r"\1", text)
+    return [(h, norm(b)) for h, b in blocks]
+
+
+def must(out, rc):
+    """The compared fields of a -tool output (and the exit code, shown
+    only), and its counterexample: `trace` (its states as values, with
+    their headers) and `lasso` ((states, loop), for scripts/tracecheck.py)."""
+    r = parse(out, 0, rc)
+    blocks = trace_blocks(out)
+    return {"result": r.get("result"), "violated": r.get("violated"), "exit": rc, "distinct": r.get("distinct"),
+            "generated": r.get("generated"), "depth": r.get("depth"), "trace": layout_free(blocks),
+            "lasso": lasso(blocks), "optimizations": r.get("optimizations")}
+
+
 # ---------------------------------------------------------------- the cfg
 
 # The cfg structure and the keyword set live in modelcheck.structure; the

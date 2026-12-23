@@ -151,7 +151,6 @@ class Receipt(unittest.TestCase):
         self.assertEqual(payload["results"][0]["base"]["ir"], payload["results"][0]["candidate"]["ir"])
         self.assertEqual(payload["results"][0]["base"]["stdout"],
                          payload["results"][0]["candidate"]["stdout"])
-        # The volatile markers really differ and are folded, not dropped.
         normalized = ir_receipt.normalize(base_ir)
         self.assertIn("[pid: N]", normalized)
         self.assertIn("<secs>", normalized)
@@ -192,8 +191,6 @@ class Receipt(unittest.TestCase):
             code, payload, _ = self.run_receipt(base, candidate)
         self.assertEqual(code, 0)
         self.assertTrue(payload["identical"])
-        # The instrumented binary is sensitive: with TLX_PRERUN_REUSE gone it
-        # dumps nothing, and "no dump" is a failure, never "identical".
         without_reuse = {key: value for key, value in ir_receipt.KNOBS.items() if key != "TLX_PRERUN_REUSE"}
         with tempfile.TemporaryDirectory() as directory:
             base = fake_binary(directory, "base", require=guard)

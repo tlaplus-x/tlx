@@ -1,16 +1,15 @@
 """Seeded generation of finite whole-state specifications."""
 import math
 import random
-from modelcheck.fuzz_expr.constants import MVS
+from modelcheck.fuzz_expr.node import MVS
 from modelcheck.fuzz_expr.exprtypes import BOOL, INT, MV, SCALAR, STR
 from modelcheck.fuzz_expr.hetero import (HETERO_EVERY, INFINITE_EVERY, INFINITE_OFFSET, MIXED,
                                          POISON_DEPTHS, POISON_EVERY, POISON_OFFSET,
                                          heterogeneous, infinite_enum)
 from modelcheck.fuzz_expr.node import Node, P
 from modelcheck.fuzz_expr.shrink import descendants
-from .constants import UNIVERSE_CAP
 from .expressions import StateGen, leaf, text_node
-from .model import Action, Spec
+from .model import UNIVERSE_CAP, Action, Spec
 from .shapes import state_type, size
 
 # Dedicated probe families take their own slots of the spec index stream, next

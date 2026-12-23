@@ -229,7 +229,6 @@ class Pairing(unittest.TestCase):
         self.assertEqual(pairs[0]['new_optimizations'], ['threshold counters'])
 
     def test_a_row_without_a_previous_release_states_no_new_optimization(self):
-        # Every optimization of an unpaired row is its own, not a new one.
         new = row(optimizations=['automatic symmetry'])
         pairs = R.compare_releases([new], NEW, None)
         self.assertEqual(pairs[0]['new_optimizations'], [])
@@ -294,7 +293,6 @@ class Report(unittest.TestCase):
         pairs = [self.pair(old_wall=8.0, new_wall=4.0, rss_old=400.0, rss_new=100.0)]
         text = R.render_release_report(pairs, tag='v0.1.2', prev_tag='v0.1.1')
         table = section(text, '### Largest peak-memory reductions')
-        # 400 MiB -> 100 MiB is 75% saved (a 4.00x ratio), never 300%.
         self.assertIn('| 75.00% | 4.00× |', table)
         self.assertNotIn('300.00%', table)
 
@@ -331,7 +329,6 @@ class Report(unittest.TestCase):
                  self.pair(old_wall=8.0, new_wall=2.0, model='ext/b/y')]
         text = R.render_release_report(pairs, tag='v0.1.2', prev_tag='v0.1.1')
         summary = section(text, '## Cohort summary')
-        # medians of prev/new = {2, 4}: median 3, geometric mean sqrt(8) = 2.83
         self.assertIn('| default / 1 | 2 | 2 | 3.00× | 2.83×', summary)
 
     def test_the_report_is_deterministic(self):
@@ -454,8 +451,6 @@ class CampaignSelection(unittest.TestCase):
         return R.campaign_commands(release_args(['v0.1.2', *argv]), TAGS, self.HEAD, self.SUITE)
 
     def test_a_substring_becomes_exact_ids_on_both_launches(self):
-        # `tlcbase --models` accepts only ids that exist, so the substring the
-        # suite understands has to be resolved before it is forwarded.
         launches = self.launches('--models', 'ext/etcd')
         self.assertIn('--models ext/etcd/A,ext/etcd/B', launches[0]['bench'])
         self.assertIn('--models ext/etcd/A,ext/etcd/B', launches[1]['bench'])
@@ -472,17 +467,12 @@ class CampaignSelection(unittest.TestCase):
         self.assertIn('selects no model', str(refused.exception))
 
     def test_sizes_all_is_not_a_size_class(self):
-        # `--sizes all` is the suite's own spelling for every class (huge
-        # included); read as a literal class name it selected nothing.
         launches = self.launches('--sizes', 'all')
         self.assertNotIn('--models', launches[0]['bench'])
         self.assertNotIn('--models', launches[1]['bench'])
         self.assertIn('--sizes all', launches[1]['bench'])
 
     def test_a_huge_model_named_without_sizes_is_not_dropped(self):
-        # `suite --sizes` defaults to small,medium,large: an explicit --models
-        # has to keep a `huge` model, or the instance is provisioned to run
-        # nothing.
         launches = self.launches('--models', 'ext/etcd/B')
         self.assertIn('--models ext/etcd/B', launches[0]['bench'])
         self.assertIn('--models ext/etcd/B', launches[1]['bench'])
@@ -561,7 +551,6 @@ class Campaign(unittest.TestCase):
         self.assertEqual(R.launch_result(self.HEAD, self.launch(), 0, self.root), (None, False))
 
     def test_a_receipt_of_another_launch_authorizes_nothing(self):
-        # Every shard shares revision and pinned binary; the command tells them apart.
         self.receipt_dir('run1', bench='suite --missing --slice 2/2 --out ' + self.OUT)
         self.assertEqual(R.launch_result(self.HEAD, self.launch(), 0, self.root), (None, False))
 
@@ -571,14 +560,10 @@ class Campaign(unittest.TestCase):
         self.assertEqual(R.launch_result(self.HEAD, self.launch(), 0, self.root), (None, False))
 
     def test_a_zero_exit_with_a_receipt_and_no_history_is_a_no_op(self):
-        # `--missing` with nothing missing completes without writing `--out`.
         self.receipt_dir('run1', history=False)
         self.assertEqual(R.launch_result(self.HEAD, self.launch(), 0, self.root), (None, True))
 
     def test_a_rerun_of_a_zero_missing_launch_uses_only_its_new_receipt(self):
-        # Resuming a campaign re-issues the same command (a 0-missing launch
-        # leaves no history file to take the name), so the earlier no-op's
-        # receipt is still on disk and must not make this one ambiguous.
         self.receipt_dir('previous', history=False)
         fresh = self.receipt_dir('fresh', history=False)
         before = frozenset({'previous'})
@@ -592,8 +577,6 @@ class Campaign(unittest.TestCase):
                                         exclude=frozenset({'previous'})), (None, False))
 
     def test_a_zero_missing_launch_does_not_stop_the_campaign(self):
-        # Regression: the baseline pass exits 0 without a history file whenever
-        # nothing is missing, which aborted every later release's campaign.
         launches = [self.launch(bench='tlcbase --missing --collect'), self.launch()]
         ok, record, generate = self.checked_campaign(
             0, launches, [{'bench': 'tlcbase --missing --collect', 'history': False}, {}])
@@ -603,8 +586,6 @@ class Campaign(unittest.TestCase):
         generate.assert_called_once_with(root=self.root, refresh=True)
 
     def test_a_resumed_zero_missing_launch_does_not_stop_the_campaign(self):
-        # Regression: the second invocation's receipt joins the first no-op's,
-        # and both match revision, binary, exit and command.
         self.receipt_dir('previous', bench='tlcbase --missing --collect', history=False)
         launches = [self.launch(bench='tlcbase --missing --collect')]
         ok, record, generate = self.checked_campaign(
@@ -626,7 +607,6 @@ class Campaign(unittest.TestCase):
         generate.assert_not_called()
 
     def test_a_stale_receipt_does_not_stand_in_for_this_launch(self):
-        # The only matching receipt predates the launch: it authorizes nothing.
         self.receipt_dir('previous')
         ok, record, generate = self.checked_campaign(0, [self.launch()], [None])
         self.assertFalse(ok)
@@ -656,8 +636,6 @@ class ReleaseWorkflow(unittest.TestCase):
 
     def test_the_tag_check_is_a_strict_release_pattern(self):
         text = (Path(R.ROOT) / '.github/workflows/release-benchmark.yml').read_text()
-        # The GitHub glob trigger also matches `v0.2.0-rc1`; only the strict
-        # pattern gates the webhook, and it keeps the payload JSON-safe.
         self.assertIn(r'[[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]', text)
         self.assertNotIn('v[0-9]*.[0-9]*.[0-9]*', text)
 

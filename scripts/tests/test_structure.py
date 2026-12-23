@@ -24,15 +24,10 @@ class Sections(unittest.TestCase):
                          [("CONSTANTS", " A = {a, b} \n \n"), ("INVARIANT", " Inv\n")])
 
     def test_a_backslash_star_inside_a_block_comment_is_part_of_it(self):
-        # (Block comments first: the `\*` inside one does not end the
-        # comment early and leave a stray `(*`.)
         cfg = "(* a comment \\* still the comment *)\nINIT Init\n"
         self.assertEqual(structure.cfg_sections(cfg), [("INIT", " Init\n")])
 
     def test_the_keywords_are_the_callers(self):
-        # (The shared set is what a caller that only reads a cfg needs;
-        # autosym_mutants, which re-emits every section of a cfg it patches,
-        # passes its own tuple with POSTCONDITIONS and _PERIODIC.)
         cfg = "POSTCONDITIONS P\n_PERIODIC R\nCONSTANT A = 1\n"
         self.assertEqual([k for k, _ in structure.cfg_sections(cfg)], ["CONSTANT"])
         self.assertEqual([k for k, _ in structure.cfg_sections(cfg, structure.CFG_KEYWORDS + ("POSTCONDITIONS", "_PERIODIC"))],
@@ -49,9 +44,7 @@ class Sections(unittest.TestCase):
         self.assertTrue(structure.has_view_or_symmetry("SPECIFICATION Spec\nVIEW View\n"))
         self.assertTrue(structure.has_view_or_symmetry("SPECIFICATION Spec\nSYMMETRY Sym\n"))
         self.assertTrue(structure.has_view_or_symmetry("VIEW View\nSYMMETRY Sym\n"))
-        # Commented-out VIEW / SYMMETRY directives do not count.
         self.assertFalse(structure.has_view_or_symmetry("SPECIFICATION Spec\n\\* VIEW View\n(* SYMMETRY Sym *)\n"))
-        # Empty section body without a name does not count.
         self.assertFalse(structure.has_view_or_symmetry("SPECIFICATION Spec\nVIEW\nPROPERTY Prop\n"))
 
 
@@ -69,8 +62,6 @@ class States(unittest.TestCase):
         self.assertEqual(structure.printed_pairs("\n  \n"), [])
 
     def test_a_printed_value_keeps_its_whitespace(self):
-        # (A value that goes back into generated TLA+ must keep the
-        # whitespace inside a string literal.)
         self.assertEqual(structure.printed_pairs('/\\ s = "a  b"\n'), [("s", '"a  b"')])
 
     def test_a_canonical_value_collapses_it(self):
@@ -80,8 +71,6 @@ class States(unittest.TestCase):
 
 class Loops(unittest.TestCase):
     def test_a_back_edge_in_the_form_of_each_output(self):
-        # (-tool writes the step's number before the phrase, a plain run
-        # after it; tlx prints the plain form.)
         self.assertEqual(structure.loop_target("1: Back to state: <Exit(2) line 9>"), 1)
         self.assertEqual(structure.loop_target("Back to state 3: <Exit(2) line 9>"), 3)
 
@@ -97,8 +86,6 @@ class Loops(unittest.TestCase):
 
 class Roots(unittest.TestCase):
     def test_the_body_ends_at_the_next_line_in_column_0(self):
-        # (TLA+ joins a definition with its indented lines: the next
-        # top-level definition ends the body.)
         text = "Init == x = 0\nSpec ==\n  Init\n  /\\ [][Next]_x\nOther == 1\n"
         self.assertEqual(structure.definition(text, "Spec"), "\n  Init\n  /\\ [][Next]_x\n")
         self.assertEqual(structure.definition(text, "Other"), " 1\n")

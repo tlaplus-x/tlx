@@ -29,9 +29,6 @@ HISTORY_SOURCE = "\n".join([
     "end TlxOptimization.GeneratedHistory",
 ]) + "\n"
 
-# A generated field certificate carries one extra scheduling path: the
-# dead-to-live probe that decides whether the write-table mutation
-# applies. It must queue behind the same --jobs bound as everything else.
 FIELD_SOURCE = "\n".join([
     "def mask (p : K → P) (v : K → F → V) : K → F → V :=",
     "  fun k f => if m.live (p k) f then v k f else m.missing f",
@@ -55,8 +52,6 @@ FIELD_SOURCE = "\n".join([
 
 class LeanConcurrency(unittest.TestCase):
     def test_jobs_caps_positive_checks_mutations_and_field_probe_together(self):
-        # Only scheduling is under test; fake Lean accepts the original and
-        # rejects each mutation with the same diagnostic contract as Lean.
         for jobs in (1, 2):
             with self.subTest(jobs=jobs), TemporaryDirectory() as tmp:
                 paths = [Path(tmp) / name for name in ("Field.lean", "Fast.lean")]
@@ -79,9 +74,6 @@ class LeanConcurrency(unittest.TestCase):
                             negatives += broken
                     try:
                         if probe:
-                            # Stay in flight long enough for the field worker's
-                            # mutation batch to start. If the probe bypasses the
-                            # pool, that batch plus this probe exceeds --jobs.
                             time.sleep(0.4)
                             return subprocess.CompletedProcess([], 0, "true\n")
                         time.sleep(0.02)
@@ -209,10 +201,8 @@ class LeanConcurrency(unittest.TestCase):
                 self.assertIn("set_option autoImplicit false\n", written)
                 self.assertNotIn("open Bar", written)
                 self.assertIn(body, written)
-                # Singleton preamble is skipped when min_uses=2 and falls back cleanly.
                 cache.precompile(["def single := 1\n"])
                 self.assertEqual(len(calls), 2)
-                # Unknown preamble falls back cleanly to standalone invoke.
                 with patch.object(checker, "invoke", return_value=subprocess.CompletedProcess([], 1, "error: unsolved goals")) as mock_inv:
                     fallback = cache.invoke_with_preamble(bad, "def single := 1\n", body)
                     self.assertEqual(fallback.returncode, 1)
@@ -246,7 +236,6 @@ class LeanConcurrency(unittest.TestCase):
         self.assertIn("TlxOptimization.Generated", body_a)
         self.assertIn("def ok := false", body_a)
         self.assertNotEqual(body_a, body_b)
-        # Mutations before the first top-level `end` have no cacheable prefix.
         early_mut = orig_a.replace("def base := 1", "def base := 2")
         self.assertEqual(checker.split_cacheable_prefix(orig_a, early_mut, min_bytes=10), (None, early_mut))
 
@@ -269,21 +258,16 @@ class LeanConcurrency(unittest.TestCase):
             "def after := 3",
             "end TlxOptimization.After",
         ]) + "\n"
-        # Mutating after `mutual ... end` or `noncomputable section ... end` inside `EquivRule`
-        # must NOT split inside `EquivRule` (depth stays > 0 until `end TlxOptimization.EquivRule`).
         mut_mid = orig.replace("def mid := 1", "def mid := 9")
         mut_tail = orig.replace("def tail := 2", "def tail := 9")
         self.assertEqual(checker.split_cacheable_prefix(orig, mut_mid, min_bytes=10), (None, mut_mid))
         self.assertEqual(checker.split_cacheable_prefix(orig, mut_tail, min_bytes=10), (None, mut_tail))
-        # Mutating in `After` splits strictly after `end TlxOptimization.EquivRule`.
         mut_after = orig.replace("def after := 3", "def after := 9")
         pre, body = checker.split_cacheable_prefix(orig, mut_after, min_bytes=10)
         self.assertIsNotNone(pre)
         self.assertTrue(pre.endswith("end TlxOptimization.EquivRule\n"))
         self.assertTrue(body.startswith("namespace TlxOptimization.After\n"))
-        # Neither inner `open` leaks out of `EquivRule`.
         self.assertEqual(checker.preamble_directives(pre), "set_option autoImplicit false\n")
-        # Depth underflow fails closed to standalone.
         unbalanced = "end Stray\n" + orig
         self.assertEqual(checker.split_cacheable_prefix(unbalanced, unbalanced.replace("def after := 3", "def after := 9"), min_bytes=10), (None, unbalanced.replace("def after := 3", "def after := 9")))
 
@@ -301,7 +285,6 @@ class LeanConcurrency(unittest.TestCase):
                     self.assertIn("malformed Lean error", str(ctx.exception))
 
     def test_partition_sharded_tasks_balances_heavy_positives_and_colocates_prefixes(self):
-        # 4 heavy positive certificates + 2 shared cached prefix groups + 4 standalone mutations.
         spec_sizes = [1_300_000, 1_200_000, 1_100_000, 1_000_000]
         pre_a = "A" * 50_000
         pre_b = "B" * 50_000
@@ -322,19 +305,15 @@ class LeanConcurrency(unittest.TestCase):
         ]
         buckets = checker.partition_sharded_tasks(spec_sizes, tasks, 4)
         self.assertEqual(len(buckets), 4)
-        # Exact disjoint exhaustive partition.
         flat = [t for b in buckets for t in b]
         self.assertEqual(len(flat), len(tasks))
         self.assertEqual(set((t[0], t[1], t[2][1] if t[2] else None) for t in flat),
                          set((t[0], t[1], t[2][1] if t[2] else None) for t in tasks))
-        # Each of the 4 heavy positive certs lands on a distinct shard.
         self.assertEqual([sum(1 for t in b if t[0] == "pos") for b in buckets], [1, 1, 1, 1])
-        # All mutations sharing pre_a stay co-located on one shard, and pre_b on one shard.
         pre_a_shards = {i for i, b in enumerate(buckets) for t in b if t[0] == "neg" and t[2][2] == pre_a}
         pre_b_shards = {i for i, b in enumerate(buckets) for t in b if t[0] == "neg" and t[2][2] == pre_b}
         self.assertEqual(len(pre_a_shards), 1)
         self.assertEqual(len(pre_b_shards), 1)
-        # Deterministic across repeated calls.
         self.assertEqual(buckets, checker.partition_sharded_tasks(spec_sizes, tasks, 4))
 
 

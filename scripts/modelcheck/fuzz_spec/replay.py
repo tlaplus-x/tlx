@@ -4,7 +4,7 @@ import os
 import shutil
 import sys
 import tempdirs
-from modelcheck.results import must
+from tracecheck import must
 from tlxlib import CaseResult
 from . import artifacts
 from .artifacts import normalize

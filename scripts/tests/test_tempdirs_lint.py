@@ -46,8 +46,6 @@ class RustTestTempDirTest(unittest.TestCase):
             root = Path(tmp)
             write(root, SRC_FILE, CALL + '#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { let p = std::env::temp_dir(); }\n}\n')
             self.assertTrue(any('unallowlisted' in problem for problem in problems(root)))
-            # Production code is outside the scan (the reviewed production
-            # exceptions keep their fallback).
             write(root, SRC_FILE, CALL)
             self.assertEqual(problems(root), [])
 
@@ -66,8 +64,6 @@ class RustTestTempDirTest(unittest.TestCase):
             )
             write(root, TEST_TARGET, mentions)
             self.assertEqual(problems(root), [])
-            # Refusal trigger: the same file with a real call is rejected, so the
-            # control above proves the stripper, not an empty scan.
             write(root, TEST_TARGET, mentions + CALL)
             self.assertTrue(any('unallowlisted' in problem for problem in problems(root)))
 
@@ -89,9 +85,6 @@ class RustTestTempDirTest(unittest.TestCase):
             self.assertEqual(missing, ['crates/foo/tests/absent.rs: allowlisted Rust test file is missing'])
 
     def test_out_of_line_cfg_test_module_is_refused_then_repaired(self):
-        # `#[cfg(test)] mod tests;` in `src/lib.rs` with the call in
-        # `src/tests.rs` must be scanned as a whole test file (the repository
-        # uses this layout, e.g. crates/tlx-runtime/src/io/mod.rs).
         with tempdirs.TemporaryDirectory(prefix='tlx-tempdirs-') as tmp:
             root = Path(tmp)
             write(root, 'crates/foo/src/lib.rs', '#[cfg(test)]\nmod tests;\n')
@@ -103,28 +96,20 @@ class RustTestTempDirTest(unittest.TestCase):
             self.assertEqual(problems(root), [])
 
     def test_sibling_out_of_line_module_and_scoped_stale_entry(self):
-        # A non-`mod.rs` source resolves its test module under `src/<stem>/`.
         with tempdirs.TemporaryDirectory(prefix='tlx-tempdirs-') as tmp:
             root = Path(tmp)
             write(root, 'crates/foo/src/bar.rs', '#[cfg(test)]\nmod tests;\n')
             write(root, 'crates/foo/src/bar/tests.rs', CALL)
             found = problems(root)
             self.assertTrue(any('crates/foo/src/bar/tests.rs' in problem and 'unallowlisted' in problem for problem in found), found)
-            # An allowlist entry is stale when the file's only `temp_dir`
-            # mention is not a scoped call (a comment/string, or production
-            # code), not merely because the identifier appears somewhere.
             write(root, 'crates/foo/src/bar/tests.rs',
                   '// std::env::temp_dir()\nconst NAME: &str = "std::env::temp_dir";\n')
             stale = problems(root, {'crates/foo/src/bar/tests.rs'})
             self.assertEqual(stale, ['crates/foo/src/bar/tests.rs: stale allowlist entry (no scoped env::temp_dir call)'])
-            # Repair: the real call makes the reviewed exception valid again.
             write(root, 'crates/foo/src/bar/tests.rs', CALL)
             self.assertEqual(problems(root, {'crates/foo/src/bar/tests.rs'}), [])
 
     def test_out_of_line_module_with_explicit_path_is_scanned(self):
-        # `#[cfg(test)] #[path = "native_plan_tests.rs"] mod tests;` loads a
-        # sibling file whose name is not the module name (six existing test
-        # modules use this layout).
         with tempdirs.TemporaryDirectory(prefix='tlx-tempdirs-') as tmp:
             root = Path(tmp)
             declaration = '#[cfg(test)]\n#[path = "native_plan_tests.rs"]\nmod tests;\n'
@@ -132,15 +117,11 @@ class RustTestTempDirTest(unittest.TestCase):
             write(root, 'crates/foo/src/native_plan_tests.rs', CALL)
             found = problems(root)
             self.assertTrue(any('crates/foo/src/native_plan_tests.rs' in problem and 'unallowlisted' in problem for problem in found), found)
-            # Repair.
             write(root, 'crates/foo/src/native_plan_tests.rs', 'fn t() { let dir = tlx_testkit::TempDir::new("scratch"); }\n')
             self.assertEqual(problems(root), [])
-            # The explicit path wins over the default `src/native_plan/tests.rs`
-            # location: a call there is not loaded by this declaration.
             write(root, 'crates/foo/src/native_plan/tests.rs', CALL)
             write(root, 'crates/foo/src/native_plan_tests.rs', 'fn t() { let dir = tlx_testkit::TempDir::new("scratch"); }\n')
             self.assertEqual(problems(root), [])
-            # The attribute block may list `path` before `cfg(test)` too.
             write(root, 'crates/foo/src/native_plan.rs', '#[path = "native_plan_tests.rs"]\n#[cfg(test)]\nmod tests;\n')
             write(root, 'crates/foo/src/native_plan_tests.rs', CALL)
             found = problems(root)
@@ -153,11 +134,9 @@ class RustTestTempDirTest(unittest.TestCase):
         for rel in sorted(allow):
             path = ROOT / rel
             self.assertTrue(path.is_file(), rel)
-            # No stale entry: every reviewed file still contains a call.
             self.assertIn('temp_dir', tempdirs.strip_rust(path.read_text(encoding='utf-8')), rel)
         scanned, counts = tempdirs.scan_rust_test_tempdirs(ROOT)
         self.assertEqual(scanned, [])
-        # The scan is not vacuous and every hit it finds is allowlisted.
         self.assertGreater(counts['hits'], 0)
         self.assertLessEqual(counts['hits'], len(allow))
 

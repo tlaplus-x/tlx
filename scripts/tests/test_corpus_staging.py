@@ -13,6 +13,7 @@ that writes nothing `cwd=None`, so a measured tlx (or TLC) child inherited the
 driver's own directory and the model's relative input was not there.
 """
 
+import contextlib
 import io
 import os
 import json
@@ -46,8 +47,6 @@ class ModelCwd(testkit.GuardedTestCase):
             tlxlib.model_cwd(m)
 
     def test_a_root_relative_model_that_writes_files_is_refused(self):
-        # (A staged copy of the spec directory is not the corpus root; the
-        # combination would silently run in the wrong directory.)
         m = {"id": "A", "tla": "/root/specifications/a/A.tla", "cfg": "/root/specifications/a/A.cfg",
              "root": "/root", "cwd": "root", "scratch": True}
         with self.assertRaises(ValueError):
@@ -75,8 +74,6 @@ class ModelCwd(testkit.GuardedTestCase):
             self.assertIsNone(ms['ewd998/EWD998ChanID'].get('cwd'))
 
     def test_the_id_filter_selects_exactly_the_named_models(self):
-        # (The refresh recipe of a row whose result a staging fix changed:
-        # `corpus.py tlc --ids <id>` of docs/testing.md section 6.1.)
         models = [{"id": "A/one"}, {"id": "A/two"}]
         self.assertEqual(corpus.by_id(models, ""), models)
         self.assertEqual(corpus.by_id(models, "A/two"), [models[1]])
@@ -117,9 +114,12 @@ class InvalidUpstreamModels(testkit.GuardedTestCase):
         for model_id in self.invalid_ids:
             self.assertNotIn(model_id, out.getvalue())
             with self.subTest(model_id=model_id), patch("sys.argv", ["corpus.py", "tlc", "--ids", model_id]), \
-                    patch.object(tlc, "run_tlc") as run:
-                with self.assertRaisesRegex(SystemExit, "invalid upstream input: MCInit leaves passes unassigned"):
+                    patch.object(tlc, "run_tlc") as run, \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as exited:
                     corpus.main()
+                self.assertEqual(exited.exception.code, 2)
+                self.assertIn("invalid upstream input: MCInit leaves passes unassigned", err.getvalue())
                 run.assert_not_called()
 
     def test_oracle_selection_cannot_restore_invalid_cached_rows(self):
@@ -149,7 +149,6 @@ class DriverRunDirectory(testkit.GuardedTestCase):
         for name in ("A.tla", "A.cfg"):
             with open(os.path.join(self.spec, name), "w") as stream:
                 stream.write("---- MODULE A ----\n====\n")
-        # An input named the way the corpus root's relative paths name it.
         with open(os.path.join(self.root, "specifications", "A", "trace.ndjson"), "w") as stream:
             stream.write("{}\n")
 

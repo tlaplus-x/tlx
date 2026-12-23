@@ -54,7 +54,6 @@ class BenchmarkChartTest(unittest.TestCase):
 
     def test_render_svg_is_valid_xml_deterministic_and_pairs_1w_16w_identically(self):
         rows = []
-        # Include <1x, 2-5x, 5-10x (reduced), and 10-25x models to test every code path.
         specs = [
             ('SlowModel', 2.0, 1.0, 20.0, 10.0, []),
             ('MidModel', 1.0, 4.0, 20.0, 100.0, []),
@@ -68,11 +67,9 @@ class BenchmarkChartTest(unittest.TestCase):
             rows.extend(_make_pair(model, mode='default', workers=16, category=('corpus', 'scaling'),
                                    tlx_wall=tw * 0.5, tlc_wall=cw * 0.5, tlx_rss=tr * 1.2, tlc_rss=cr,
                                    optimizations=opts))
-        # Extra 1w-only corpus model must be excluded from paired 1w/16w intersection.
         rows.extend(_make_pair('OneWorkerOnlyModel', mode='default', workers=1, category=('corpus',),
                                tlx_wall=1.0, tlc_wall=50.0, tlx_rss=10.0, tlc_rss=100.0,
                                optimizations=[]))
-        # Deprecated -compile rows must not appear on the chart.
         rows.extend(_make_pair('CompModel', mode='compile', workers=16, category=('compiled', 'scaling'),
                                tlx_wall=0.5, tlc_wall=6.0, tlx_rss=30.0, tlc_rss=240.0,
                                optimizations=[]))
@@ -91,7 +88,6 @@ class BenchmarkChartTest(unittest.TestCase):
         self.assertIn('Full state space (3)', first)
         self.assertIn('State-space reduction (1)', first)
         self.assertIn('3/4 (75.0%) faster than TLC', first)
-        # Equal 1w/16w state-reduced counts must not emit the revision-skew note.
         self.assertNotIn('Lean-certificate symmetry gating', first)
 
     def test_generate_and_check_enforce_chart_sync_and_stale_cleanup(self):
@@ -108,13 +104,11 @@ class BenchmarkChartTest(unittest.TestCase):
             self.assertIn('![tlx vs. TLC benchmark summary](assets/performance.svg)', report)
             self.assertEqual(br.check(root, sources=False), [])
 
-            # Tampering with the chart must fail check().
             original = chart_path.read_text()
             chart_path.write_text(original + '<!-- edited -->\n')
             problems = br.check(root, sources=False)
             self.assertTrue(any('performance chart differs' in p for p in problems), problems)
 
-            # Removing the baseline leaves no matched pairs; check() flags stale chart and generate() cleans it.
             tx['baseline'] = None
             store.realign_store([tx], root)
             (root / 'docs/performance.md').write_text(performance_doc.render([tx], {'models': []}, ages={}))
@@ -137,7 +131,6 @@ class BenchmarkChartTest(unittest.TestCase):
             'serif', 'id="pat-rss"', 'id="pat-opt"', '(a) ', '(b) ',
         ):
             self.assertIn(token, committed)
-        # Verify the four paired cohorts publish all 8 headline ratios and stay synced with README.md.
         ratios = re.findall(r'class="val-(?:wall|rss)">([^<]+)</text>', committed)
         self.assertEqual(len(ratios), 8, f'expected 8 wall/RSS medians in {performance_doc.CHART_PATH}, got {ratios}')
         readme = (ROOT / 'README.md').read_text(encoding='utf-8')

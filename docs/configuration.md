@@ -218,9 +218,7 @@ results or validate a concrete trace for the original specification.
 | `TLX_LIVE_CHECK_FIRST` | positive integer (expanded states) | 250000 | First level boundary for periodic recorded-graph liveness checking. Subsequent checks require twice as many expanded states. | Test | `crates/tlx-runtime/src/explore/periodic.rs` |
 | `TLX_LIVE_SCALE` | integer (states) | 200000 | Number of states of the `tlx-live` scale test | Test | `crates/tlx-live/tests/scale.rs` |
 | `TLX_TRACE` | boolean (on when set) | off | The `tlx-sema` resolve test prints the model being processed | Test | `crates/tlx-sema/tests/resolve.rs` |
-| `TLX_RUSTC_SLOTS` | positive integer | optional | Reserved for local build integrations; public build commands use their explicit `-j` limit | Developer | `crates/tlx-base/src/knobs.rs` |
 | `TLX_HOOKS` | text | unset | Reserved for local development integrations; not required by the released sources | Developer | `crates/tlx-base/src/knobs.rs` |
-| `TLX_MAIN` | directory | detected automatically | Location of the main checkout when public tools run from a linked worktree | Developer | `scripts/tlxlib.py` |
 | `TLX_SEED` | integer | chosen by each test | Seed of the property tests (printed on failure), to replay a seed | Test | `crates/tlx-testkit/src/lib.rs` |
 | `TLX_PROP_STATES` | integer | chosen by each test | `exec_vs_native_random`: number of states per family and seed | Test | `crates/tlx-compile/tests/exec_vs_native_random.rs` |
 | `TLX_PROP_SEEDS` | integer | 20 | Number of seeds of the `--ignored` multi-seed test of `exec_vs_native_random` | Test | same |

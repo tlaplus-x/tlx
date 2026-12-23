@@ -20,6 +20,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from harness.git import run as run_git
 from benchmarking import measurement
 from tlxlib import ROOT, interp_args, run_proc, tlx_env
 from tlc import parse
@@ -52,7 +53,7 @@ def probe(directory, revision, name):
     d = directory / name
     d.mkdir()
     def source(path):
-        return subprocess.check_output(['git', 'show', f'{revision}:{path}'], text=True, cwd=ROOT)
+        return run_git('show', f'{revision}:{path}', text=True, cwd=ROOT, check=True).stdout
     tableau = source('crates/tlx-live/src/tableau.rs')
     (d / 'tableau.rs').write_text(tableau)
     optimized = 'for_negation_within' in tableau
@@ -111,7 +112,7 @@ def run(a):
     budget = bench_budget.current()
     if budget.admit('liveness', 1) is None:
         return
-    after = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+    after = run_git('rev-parse', 'HEAD', text=True, cwd=ROOT, check=True).stdout.strip()
     result = {'before': a.before, 'after': after, 'machine': os.environ.get('TLX_BENCH_MACHINE', ''),
               'timeout_s': a.timeout, 'address_limit_mib': {'automaton': 2048, 'model': 8192} if sys.platform == 'linux' else None, 'model_maxmem_mib': 2048, 'runs': []}
     if budget.until is not None:

@@ -42,6 +42,7 @@ if __package__ in (None, ""):
 
 import tempdirs
 
+from harness.storage import atomic_json_replace
 from benchmarking import bench_budget
 
 import dataclasses
@@ -578,9 +579,7 @@ def run_bins(a, bins):
     def save():
         bench_budget.record(h)
         h["date_end"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-        with open(out, "w") as stream:
-            json.dump(h, stream, indent=1, sort_keys=True)
+        atomic_json_replace(out, h, indent=1, sort_keys=True)
     print(f"disk scaling on {h['machine']}: {len(ms)} models, {w} workers, plan {a.plan}, bins {[n for n, _ in bins]} -> "
           f"{os.path.relpath(out, ROOT)}", flush=True)
     base = a.args.split() + ["-workers", str(w)]

@@ -96,16 +96,12 @@ class DoccheckTest(unittest.TestCase):
                 self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
 
     def test_a_partial_checkout_names_what_it_cannot_check(self):
-        # A partial checkout may lack AGENTS.md. Report the omission instead of
-        # crashing or silently claiming that the document was checked.
         result = run_doccheck({}, drop=("AGENTS.md",))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("documents: absent from this checkout, not checked: AGENTS.md", result.stdout)
         self.assertIn("-- 0 problems", result.stdout)
 
     def test_a_link_to_a_file_the_checkout_lacks_is_still_broken(self):
-        # Unshipped data is named as text, never linked: the release tree must
-        # fail on the reference, not excuse it because the file is elsewhere.
         for link, target in [("missing.md", "missing.md"),
                              ("../AGENTS.md", "../AGENTS.md"),
                              ("../bench/records/one.json", "../bench/records/one.json")]:
@@ -136,7 +132,6 @@ class DoccheckTest(unittest.TestCase):
             with self.subTest(fence=fence):
                 text = (f"{fence}markdown\n# Ghost\n[bad](missing.md)\n"
                         "docs/absent.md §99\n```\n" + fence + "\n# Real\n[ok](#real)\n")  # doccheck: ignore
-                # A shorter delimiter inside a longer fence must not close it.
                 if fence == "```":
                     text = text.replace("```\n```\n", "```\n")
                 good = run_doccheck({"README.md": text})
@@ -233,6 +228,18 @@ class DoccheckTest(unittest.TestCase):
         bad = run_doccheck(files)
         self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
         self.assertIn("reductions.md has no \u00a799", bad.stdout)
+
+    def test_missing_script_and_crate_paths_are_refused(self):
+        # HARNESS-11: deleted scripts and crate modules must fail, naming the missing path.
+        for path in ("scripts/nonexistent.py", "crates/tlx-layout/src/nonexistent.rs"):
+            with self.subTest(path=path):
+                bad = run_doccheck({"README.md": f"see `{path}`\n"})
+                self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+                self.assertIn(f"README.md:1: missing file {path}", bad.stdout)
+                parent = os.path.dirname(path)
+                files = {"README.md": f"see `{path}`\n", path: "present\n"}
+                good = run_doccheck(files)
+                self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
 
     def test_unknown_knob_literal_in_registry_is_not_accepted(self):
         files = {"crates/tlx-base/src/knobs.rs":

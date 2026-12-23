@@ -1,10 +1,17 @@
 """Canonical benchmark records, conservative migration, cache and report gates."""
+import argparse
+import platform
+import threading
+import bench
+from benchmarking.commands import tlcbase
+from benchmarking import suite_run
+from benchmarking.cli import parse_args
 
 import ast
 from benchmarking import baselines, legacy, machine as bench_machine, records as store
 from benchmarking import tlcbase as tlcbase_lib
 from benchmarking.baselines import (cached_tlc, content_digest, find_baseline, historical_match,
-                                    raw_baseline, seed_baselines)
+                                    raw_baseline, store_baseline)
 from benchmarking.legacy import adopt_legacy, ingest, legacy_rows, measurement_rows, migrate
 from benchmarking.records import (load_records, load_store, normalize, receipt_revisions,
                                   store_lock, validate, write_records)
@@ -23,6 +30,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 from benchmarking import bench_records as br, cohorts, performance_doc
+
+
+def seed_baselines(records, root=None):
+    for r in records:
+        if r.get("tool") == "tlc":
+            store_baseline(r, root)
 
 
 class RecordsTest(unittest.TestCase):
@@ -67,8 +80,6 @@ class RecordsTest(unittest.TestCase):
         for root in (corrupt_root, clean_root):
             (root / 'bench' / 'records').mkdir(parents=True)
             (root / 'bench' / 'tlc-baselines').mkdir(parents=True)
-        # A legacy store file whose measurement lacks current schema fields is
-        # counted as unreadable by the tolerant migration reader.
         (corrupt_root / 'bench' / 'records' / 'legacy-old.json').write_text(
             json.dumps({'key': {}, 'measurement': {'model': 'Old'}}))
         self.assertEqual(load_store(corrupt_root), [])
@@ -79,7 +90,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(load_store(clean_root), [good])
         self.assertEqual(store.UNREADABLE, [])
         self.assertEqual(load_records(clean_root), [good])
-        # The clean root's report check sees no stale errors from the prior root.
         (clean_root / 'bench' / 'suite.json').write_text(json.dumps({'version': 1, 'models': []}))
         br.generate(clean_root)
         self.assertEqual(br.check(clean_root, sources=False), [])
@@ -100,9 +110,6 @@ class RecordsTest(unittest.TestCase):
             validate(r)
 
     def test_peak_rss_skips_unknown_samples_and_legacy_spellings(self):
-        # One reader for the store import, the report and history-report: a
-        # zero sample is unknown, so it is dropped instead of averaging into a
-        # real measurement, and the legacy spellings stay readable.
         header = {'commit': 'abc123', 'date': '2026-10-07', 'machine': 'x86_64, tencent SA5.4XLARGE32'}
         raw = {'model': 'M', 'mode': 'compile', 'workers': 1, 'walls': [1.0, 2.0],
                'cpu': [1.0, 2.0], 'result': 'success', 'distinct': 10, 'rss_mib': [0, 100]}
@@ -112,19 +119,12 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(store.peak_rss({'rss_mib': [0, 100.0]}), 100.0)
         self.assertEqual(store.peak_rss({'maxrss_mib': 400.0}), 400.0)
         self.assertEqual(store.peak_rss({'samples': [{'maxrss_mib': 100.0}, {'maxrss_mib': 140.0}]}), 120.0)
-        # Retained repeated-baseline samples outrank a stored aggregate that
-        # could have been computed with an unknown sample.
         self.assertEqual(store.peak_rss({'maxrss_mib': 200.0,
                                          'tlc_samples': [{'maxrss_mib': 0}, {'maxrss_mib': 400.0}]}), 400.0)
         self.assertIsNone(store.peak_rss({'rss_mib': [0, None]}))
         self.assertIsNone(store.peak_rss({'rss': 0}))
 
     def test_disk_telemetry_is_not_read_as_peak_rss(self):
-        # The disk lane reuses `samples` for telemetry vectors: elapsed time,
-        # instantaneous RSS, I/O and disk byte counts, state count, cgroup MiB.
-        # Only named RSS fields under samples are measurements, so a run whose
-        # wait4 usage was lost stays unknown instead of publishing the number
-        # that happens to sit in the read-byte column.
         header = {'machine': 'x86_64, tencent SA5.4XLARGE32'}
         raw = {'model': 'M', 'mode': 'compile', 'workers': 1, 'walls': [1.0], 'cpu': [1.0],
                'result': 'bench-error', 'distinct': 10,
@@ -148,9 +148,6 @@ class RecordsTest(unittest.TestCase):
         self.assertFalse(historical_match(new, tlc))
 
     def test_multi_worker_early_stop_pairs_without_exact_distinct_parity(self):
-        # docs/compat.md §0 Tier 3: multi-worker early-stop verdicts have
-        # worker-interleaving-dependent counts, whereas 1w runs and complete
-        # `success` searches still require exact `distinct` parity.
         header = {'machine': 'x86_64 SA5.4XLARGE32'}
         for verdict in ('deadlock', 'safety failure'):
             for mode in ('compile', 'tlc'):
@@ -163,14 +160,12 @@ class RecordsTest(unittest.TestCase):
                                             'distinct': 107549, 'wall_s': 20.0, 'tool': 'tlc'},
                                    'bench/history/tlc.json', '/runs/M')
                     self.assertTrue(historical_match(tx, tc))
-                    # Single-worker early stops still require exact distinct parity.
                     tx_1w = copy.deepcopy(tx)
                     tc_1w = copy.deepcopy(tc)
                     tx_1w['workers'] = tc_1w['workers'] = 1
                     self.assertFalse(historical_match(tx_1w, tc_1w))
                     tx_1w['counts']['distinct'] = tc_1w['counts']['distinct']
                     self.assertTrue(historical_match(tx_1w, tc_1w))
-        # Multi-worker `success` still requires exact distinct parity.
         tx_ok = normalize(header, {'model': 'M', 'mode': 'compile', 'workers': 16, 'result': 'success',
                                    'distinct': 100, 'wall_s': 2.0, 'compatibility': True, 'tool': 'tlx'},
                           'bench/history/a.json', '/runs/M')
@@ -178,7 +173,6 @@ class RecordsTest(unittest.TestCase):
                                    'distinct': 101, 'wall_s': 20.0, 'tool': 'tlc'},
                           'bench/history/tlc.json', '/runs/M')
         self.assertFalse(historical_match(tx_ok, tc_ok))
-        # When both sides record a violated property name, they must agree.
         tx_v = normalize(header, {'model': 'M', 'mode': 'compile', 'workers': 16, 'result': 'safety failure',
                                   'distinct': 50, 'wall_s': 2.0, 'compatibility': True, 'tool': 'tlx',
                                   'samples': [{'result': 'safety failure', 'violated': 'InvA'}]},
@@ -317,7 +311,6 @@ class RecordsTest(unittest.TestCase):
         migrated = [r for r in migrate(self.root) if r['configuration']['variant'] == 'new']
         self.assertEqual(migrated[0]['revision'], 'deadbeef')
         self.assertEqual(migrated[0]['provenance']['revision_source'], 'cloud receipt 2026-10-07-host')
-        # The producer path (ingest) shares the recovery, on a root of its own.
         other = Path(self.tmp.name) / 'ingest-root'
         other.mkdir()
         ingested, = ingest(build(other), other)
@@ -361,7 +354,6 @@ class RecordsTest(unittest.TestCase):
             'warmups': [{'result': 'success', 'wall_s': 2.0, 'optimizations': ['symmetry']}],
         }
         (self.root / 'bench/history').mkdir(parents=True)
-        # 1. Receipted bare --bin attributes revision and preserves samples/warmups.
         v012 = self.root / 'bench/history/v012.json'
         v012.write_text(json.dumps({'suite': True, 'repeat': 1, 'commit': 'checkout-sha',
                                     'machine': 'x86_64 SA5.4XLARGE32', 'runs': {'small:M:default:1w': run_row}}))
@@ -371,7 +363,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(row_v012['raw_result']['samples'], run_row['samples'])
         self.assertEqual(row_v012['raw_result']['warmups'], run_row['warmups'])
         self.assertEqual(performance_doc.reduction_note(row_v012), 'symmetry')
-        # 2. Both --bin= and --base-bin= are attributed independently.
         ab = self.root / 'bench/history/ab.json'
         ab.write_text(json.dumps({'suite': True, 'repeat': 1, 'commit': 'checkout-sha',
                                   'machine': 'x86_64 SA5.4XLARGE32',
@@ -381,14 +372,12 @@ class RecordsTest(unittest.TestCase):
         by_var = {r['configuration']['variant']: r for r in rows_ab}
         self.assertEqual(by_var[None]['revision'], 'e5dffafd5419e069ccd854d7aa674d18631eea15')
         self.assertEqual(by_var['base']['revision'], '1111111111111111111111111111111111111111')
-        # 3. Unreceipted bare --bin stays None (never inherits checkout-sha).
         unrec = self.root / 'bench/history/unreceipted.json'
         unrec.write_text(json.dumps({'suite': True, 'repeat': 1, 'commit': 'checkout-sha',
                                      'machine': 'x86_64 SA5.4XLARGE32', 'runs': {'small:M:default:1w': run_row}}))
         row_unrec, = ingest(unrec, self.root)
         self.assertIsNone(row_unrec['revision'])
         self.assertNotIn('revision_source', row_unrec['provenance'])
-        # 4. --base-bin only keeps checkout commit for HEAD ('new') and pins 'base'.
         track = self.root / 'bench/history/track.json'
         track.write_text(json.dumps({'suite': True, 'repeat': 1, 'commit': 'checkout-sha',
                                      'machine': 'x86_64 SA5.4XLARGE32',
@@ -399,9 +388,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(rows_track['base']['revision'], '1111111111111111111111111111111111111111')
 
     def test_check_passes_for_overlapping_cloud_receipt_suite_bin_runs(self):
-        # Overlapping receipted and unreceipted `suite --bin` histories must
-        # normalize under the same receipt-attributed revision in `migrate` and
-        # `bench_records.check(..., sources=True)`.
         (self.root / 'bench/suite.json').write_text(json.dumps({'models': [{'id': 'M'}, {'id': 'N'}]}))
         (self.root / 'bench/history').mkdir(parents=True)
         (self.root / 'target/bench/2026-11-28-host').mkdir(parents=True)
@@ -432,9 +418,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(br.check(self.root, sources=True), [])
 
     def test_policy_refresh_preserves_verified_baseline_inputs_in_partial_checkout(self):
-        # Partial checkouts missing e.g. third_party/Examples must not erase or
-        # overwrite verified baseline_inputs digests with None, and refresh=False
-        # must leave reference_revision and ages untouched.
         (self.root / 'bench/suite.json').write_text(json.dumps({'models': [
             {'id': 'Present'}, {'id': 'MissingFiles'}, {'id': 'AbsentFromOracle'}]}))
         policy_path = self.root / 'bench/report-policy.json'
@@ -450,10 +433,8 @@ class RecordsTest(unittest.TestCase):
             },
         }
         policy_path.write_text(json.dumps(initial, indent=2, sort_keys=True) + '\n')
-        # refresh=False leaves everything untouched.
         unchanged = br.policy(self.root, refresh=False)
         self.assertEqual(unchanged, initial)
-        # refresh=True updates only Present and preserves MissingFiles & AbsentFromOracle.
         missing_model = {'id': 'MissingFiles', 'tla': str(self.root / 'no.tla'), 'cfg': str(self.root / 'no.cfg')}
         oracle = {'Present': self.model, 'MissingFiles': missing_model}
         with patch.object(br, 'ROOT', self.root), \
@@ -484,13 +465,10 @@ class RecordsTest(unittest.TestCase):
         mem = {'wall_s': 8.0, 'result': 'success', 'distinct': 10, 'diagnostic': True,
                'samples': [[1, 64, 0, 0, 0, 5, 0]], 'disk_peak_bytes': 0, 'io': {'write_bytes': 0}}
         r = normalize(h, mem, 'bench/history/disk-x.json', '/models/M/runs/new mem', model='M', mode='-compile')
-        # The P calibration run is diagnostic and has no cap, so it is neither a
-        # headline timing nor a beyond-memory row.
         self.assertIn('diagnostic', r['category'])
         self.assertNotIn('beyond-memory', r['category'])
         self.assertEqual(r['raw_result']['samples'], mem['samples'])
         self.assertIsNone(r['configuration']['cgroup_mib'])
-        # A control-group cap keeps the row in the beyond-memory lane without -maxmem.
         cg = {'wall_s': 30.0, 'result': 'error', 'cgroup_mib': 512, 'cgroup_peak_mib': 511.5,
               'cgroup_events': {'oom_kill': 1}, 'error': 'killed', 'exit': -9,
               'disk_peak_bytes': 7, 'samples': [[1, 64, 0, 0, 0, 5, 512]], 'tail': ['x'],
@@ -500,9 +478,7 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(row['configuration']['cgroup_mib'], 512)
         for field in ('cgroup_peak_mib', 'cgroup_events', 'disk_peak_bytes', 'exit', 'error', 'tail', 'stats'):
             self.assertIn(field, row['raw_result'])
-        # The -stats layout dump is JIT tuning text, not measurement evidence.
         self.assertEqual(row['raw_result']['stats'], {'s': 1})
-        # Disk telemetry vectors are not sample dicts: the report reads them without raising.
         self.assertEqual(performance_doc.optimizations(row), ())
         self.assertEqual(performance_doc.reduction_note(row), 'unknown')
         capped = {'wall_s': 1.0, 'result': 'success', 'cmd': '-compile -workers 4 -maxmem 100M'}
@@ -556,7 +532,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(r['counts']['result'], 'success')
         self.assertFalse(cohorts.eligible(r))
         self.assertEqual(r['provenance']['repetitions'], {'requested': 3, 'completed': 2})
-        # Refresh completeness even when preserving an existing verified identity.
         del r['provenance']['repetitions']
         write_records([r], self.root)
         r, = migrate(self.root)
@@ -567,7 +542,6 @@ class RecordsTest(unittest.TestCase):
         self.assertTrue(cohorts.eligible(r))
 
     def test_suite_expectation_failures_survive_ingest_migration_and_render(self):
-        from benchmarking import suite_run
         entry = {'size': 'large', 'model': 'ext/ccf/MCccfraft_1C3N',
                  'mode': 'compile', 'workers': 1, 'expect': {'result': 'success', 'distinct': 10}}
         good = {'result': 'success', 'distinct': 10, 'wall_s': 12, 'cpu_s': 12}
@@ -594,8 +568,6 @@ class RecordsTest(unittest.TestCase):
                 self.assertIn('excluded expectation mismatches: 1', report)
                 self.assertIn(performance_doc.store_file(stored), report)
                 self.assertNotIn('| ' + entry['model'], report.split('## Coverage and gaps')[0])
-                # Replay repairs a canonical row written by the old normalizer,
-                # even when migration preserves its verified input identity.
                 del r['provenance']['count_problems']
                 write_records([r], self.root)
                 (self.root / 'bench/suite.json').write_text(json.dumps({'models': []}))
@@ -606,7 +578,6 @@ class RecordsTest(unittest.TestCase):
                 repaired, = migrate(self.root)
                 self.assertEqual(repaired['provenance']['count_problems'], raw['count_problems'])
                 self.assertFalse(cohorts.eligible(repaired))
-                # An explicit successful recheck can clear that diagnosis.
                 h['runs']['M']['count_problems'] = []
                 source.write_text(json.dumps(h))
                 write_records([repaired], self.root)
@@ -615,7 +586,6 @@ class RecordsTest(unittest.TestCase):
                 self.assertTrue(cohorts.eligible(repaired))
 
     def test_expected_complete_verdicts_and_legacy_rows_remain_eligible(self):
-        from benchmarking import suite_run
         for verdict in ('success', 'safety failure', 'deadlock'):
             entry = {'size': 'small', 'model': 'M', 'mode': 'compile',
                      'workers': 1, 'expect': {'result': verdict}}
@@ -668,10 +638,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(next(r for r in rows if r['configuration']['variant'] == 'new-warm')['aggregation'], 'minimum')
 
     def test_seed_preserves_adopted_provenance_label(self):
-        # The store carries no separate provenance status: a row's label is
-        # derived from the measurement itself, so an adopted row keeps its
-        # `provenance.adoption` through seeding, filed under its derived key,
-        # and re-seeding a reusable row does not rewrite it.
         r = self.record(tool='tlc', mode='-tlc', content_digest='digest', tlc_version='version')
         r['provenance']['adoption'] = {'method': 'exact oracle match'}
         seed_baselines([r], self.root)
@@ -683,10 +649,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text()), stored)
 
     def test_store_replaces_a_non_reusable_row_with_a_reusable_one(self):
-        # The key pins model digest/TLC version/workers/instance, so a timeout
-        # (or error/skipped) row is not a measurement: a reusable one for the
-        # same key must supersede it, or `find_baseline` reports the key missing
-        # forever (the store is otherwise first-write-wins).
         stale = self.record(tool='tlc', mode='-tlc', content_digest='digest', tlc_version='version',
                             counts={'generated': None, 'distinct': None, 'depth': None, 'result': 'timeout'})
         stale['metrics']['wall_s'] = 1800.0
@@ -699,7 +661,6 @@ class RecordsTest(unittest.TestCase):
         self.assertTrue(baselines.reusable(stored))
         self.assertEqual(stored['measurement']['counts']['result'], 'success')
         self.assertEqual(stored['measurement']['metrics']['wall_s'], 3)
-        # A reusable row stays immutable: another reusable row does not replace it.
         other = copy.deepcopy(fresh)
         other['id'] = 'another'
         other['metrics']['wall_s'] = 1.0
@@ -707,11 +668,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(json.loads(path.read_text())['measurement']['metrics']['wall_s'], 3)
 
     def test_store_keeps_the_stronger_unreusable_row(self):
-        # An unreusable row is the record of why the key has no measurement, so
-        # the store keeps the strongest record for it: a timeout measured at a
-        # longer bound outranks a shorter one (a later re-run at the default
-        # bound must not hide how long TLC really needed), and otherwise the
-        # newer record is the current evidence.
         def timeout(bound, date, ident=None):
             r = self.record(tool='tlc', mode='-tlc', content_digest='digest', tlc_version='version', date=date,
                             counts={'generated': None, 'distinct': None, 'depth': None, 'result': 'timeout'})
@@ -724,20 +680,15 @@ class RecordsTest(unittest.TestCase):
         path = next((self.root / 'bench/tlc-baselines').glob('*.json'))
         seed_baselines([timeout(14400.0, '2026-10-09 07:50:21', 'long')], self.root)
         self.assertEqual(json.loads(path.read_text())['measurement']['id'], 'long')
-        # A re-run at the default bound states less: it does not replace it.
         seed_baselines([timeout(1800.0, '2026-10-10 09:00:00', 'rerun')], self.root)
         self.assertEqual(json.loads(path.read_text())['measurement']['id'], 'long')
-        # Among equally long timeouts the newer date is the current evidence.
         seed_baselines([timeout(14400.0, '2026-10-10 11:00:00', 'newer')], self.root)
         self.assertEqual(json.loads(path.read_text())['measurement']['id'], 'newer')
-        # An error row proves only that the run failed at once, so it never
-        # outranks a timeout that burned its bound.
         failed = self.record(tool='tlc', mode='-tlc', content_digest='digest', tlc_version='version',
                              date='2026-10-11 09:00:00',
                              counts={'generated': None, 'distinct': None, 'depth': None, 'result': 'error'})
         seed_baselines([failed], self.root)
         self.assertEqual(json.loads(path.read_text())['measurement']['id'], 'newer')
-        # Between two errors of the same key the newer record wins.
         older = self.record(tool='tlc', mode='-tlc', content_digest='digest2', tlc_version='version',
                             date='2026-10-11 09:00:00',
                             counts={'generated': None, 'distinct': None, 'depth': None, 'result': 'error'})
@@ -751,11 +702,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(other['measurement']['id'], 'newer-error')
 
     def test_two_revisions_and_two_configurations_coexist_in_the_store(self):
-        # The store's identity is the key, not the model or the source: a
-        # re-measurement of one configuration at another commit, and a
-        # measurement of another configuration at the same commit, are different
-        # keys. Each keeps its own file, all of them stay retrievable, and none
-        # is read as a supersession of another.
         first = self.record(revision='commit-a')
         first['id'] = 'commit-a'
         second = self.record(revision='commit-b')
@@ -775,11 +721,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(store.measurement_key(loaded['commit-a'])['revision'], 'commit-a')
 
     def test_coverage_attributes_are_validated_and_null_is_absence(self):
-        # A coverage census lives in the row it describes: its attributes pass
-        # `validate`, an unknown field is refused, and an attribute that is
-        # present but null is refused too - absent means "carried no census",
-        # and null would be indistinguishable from "measured as nothing". A
-        # metric present with value null is still the schema's "unmeasured".
         r = self.record()
         r.update({'native_share': 0.5, 'host_time_share': 0.25, 'host_s': 1.0,
                   'host_calls': 10, 'evaluations': 100, 'coverage': {'ops': [{'op': 'a', 'n': 1}]}})
@@ -794,11 +735,6 @@ class RecordsTest(unittest.TestCase):
                 validate({**r, field: None})
 
     def test_incompletely_keyed_rows_keep_their_own_identity(self):
-        # A row whose key is not fully determined - a historical TLC row with no
-        # recorded input digest or TLC version - cannot be filed under a key, so
-        # it keeps its own `legacy-<id>` file. Two such rows from different
-        # sources must not collapse into one, or the only record of one of them
-        # is lost.
         def legacy(source):
             return normalize({'machine': 'x86_64 SA5.4XLARGE32', 'commit': 'abc'},
                              {'model': 'M', 'tool': 'tlc', 'mode': '-tlc', 'workers': 1, 'wall_s': 2,
@@ -812,10 +748,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual({r['id'] for r in load_records(self.root)}, {a['id'], b['id']})
 
     def test_load_records_refuses_a_file_that_drifts_from_its_key(self):
-        # The store's identity is the key and the file name is that key's digest:
-        # a file whose envelope key disagrees with its measurement, or whose name
-        # does not identify it, is not readable under the contract the store
-        # claims.
         r = self.record()
         write_records([r], self.root)
         path = self.root / store.record_path(r)
@@ -831,10 +763,6 @@ class RecordsTest(unittest.TestCase):
             load_records(self.root)
 
     def test_layout_files_each_tool_in_its_own_container(self):
-        # Two containers, one envelope: a TLC baseline is filed under
-        # bench/tlc-baselines and a tlx row under bench/records, each holding
-        # exactly {schema_version, key, measurement}, and `load_records` reads
-        # both back.
         tlc = self.record(tool='tlc', mode='-tlc', content_digest='digest', tlc_version='version')
         tlc['id'] = 'tlc-row'
         tlx = self.record()
@@ -893,7 +821,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(row['samples']['cpu_s'], [None, 1, 2])
 
     def test_repetition_count_rejected_before_collection(self):
-        from benchmarking.cli import parse_args
         for n in [0, -1]:
             with self.assertRaises(SystemExit):
                 parse_args(['tlcbase', '--tlc-repetitions', str(n)])
@@ -928,8 +855,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(measured.call_count, 5)
 
     def test_a_cache_miss_keeps_the_collected_peak_rss(self):
-        # A cache miss runs the collector and stores its record; the peak RSS
-        # the collector measured must reach both the returned row and the store.
         measured = Mock(return_value={'wall_s': 8, 'cpu_s': 9, 'maxrss_mib': 400,
                                       'result': 'success', 'distinct': 10})
         raw = cached_tlc(self.model, 1, measured, root=self.root, version='v', instance='SA5.4XLARGE32')
@@ -937,9 +862,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(load_records(self.root)[0]['metrics']['rss_mib'], 400)
 
     def test_repeated_tlc_baseline_uses_the_positive_sample_median(self):
-        # [0, 100] is one real 100 MiB measurement: the aggregate, the stored
-        # record and the retained samples must all say 100, not the 50 MiB a
-        # plain median including the unknown sample would publish.
         samples = [dict(result='success', exit=0, distinct=10, wall_s=1, cpu_s=1, maxrss_mib=0),
                    dict(result='success', exit=0, distinct=10, wall_s=1, cpu_s=1, maxrss_mib=100)]
         raw = cached_tlc(self.model, 1, Mock(side_effect=samples), root=self.root,
@@ -950,9 +872,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(raw_baseline({'measurement': row})['maxrss_mib'], 100)
 
     def test_collected_baseline_keeps_the_key_version(self):
-        # (TLC prints its version as "2026.10.02.163556 (rev: 1813307)"; the
-        # key names the tla2tools revision, and check() requires the
-        # measurement to carry the same.)
         measured = Mock(return_value={'wall_s': 8, 'cpu_s': 9, 'result': 'success', 'distinct': 10,
                                       'tlc_version': '2026.10.02.163556 (rev: 1813307)'})
         cached_tlc(self.model, 1, measured, root=self.root, version='1813307068bb', instance='SA5.4XLARGE32')
@@ -962,7 +881,6 @@ class RecordsTest(unittest.TestCase):
 
     def test_concurrent_collectors_share_one_baseline(self):
         from concurrent.futures import ThreadPoolExecutor
-        import threading
         started, release = threading.Event(), threading.Event()
         def collect():
             started.set()
@@ -1003,9 +921,6 @@ class RecordsTest(unittest.TestCase):
         return p
 
     def stored(self, source):
-        # The store is one file per key, not one container per source, so a
-        # source's rows are read back by their provenance rather than by a
-        # container path.
         return [r for r in load_records(self.root) if r['provenance']['source'] == source]
 
     def test_empty_source_replacement_clears_the_owned_container(self):
@@ -1054,7 +969,6 @@ class RecordsTest(unittest.TestCase):
         self.assertIn(baseline['baseline_id'], [r['id'] for r in load_records(self.root)])
 
     def test_store_writes_are_serialized_by_the_lock(self):
-        import threading
         entered, release = threading.Event(), threading.Event()
 
         def hold():
@@ -1083,10 +997,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(len(self.stored('bench/h.json')), 1)
 
     def test_concurrent_source_ingests_do_not_lose_measurements(self):
-        # Two lanes ingest sources at once. Each source is a distinct
-        # measurement (its own model), so the store lock must serialize the
-        # whole read-modify-write: neither lane's rows are dropped by the other.
-        import threading
         barrier = threading.Barrier(2)
 
         def run(prefix):
@@ -1129,10 +1039,6 @@ class RecordsTest(unittest.TestCase):
         self.assertTrue(any('source file is missing' in q for q in br.check(self.root)))
 
     def test_tlcbase_collection_ingestion_reuse_and_report_preserve_evidence(self):
-        import argparse
-        import platform
-        import bench
-        from benchmarking.commands import tlcbase
         path = self.root / 'bench/history/repeated.json'
         model = {**self.model, 'source': 'fixture', 'tlc': {}}
         a = argparse.Namespace(workers='1', missing=False, out=str(path), timeout=60, slice='', tlc_repetitions=3)
@@ -1173,7 +1079,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(history['tlc_samples'], samples)
 
     def test_history_owned_baseline_survives_reingestion_and_migration_until_removed(self):
-        import platform
         path = self.root / 'bench/history/owned.json'
         path.parent.mkdir(parents=True, exist_ok=True)
         digest = content_digest(self.model)
@@ -1193,15 +1098,11 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(before, {p: p.read_bytes() for p in store.store_files(self.root)})
         migrate(self.root)
         self.assertEqual(before, {p: p.read_bytes() for p in store.store_files(self.root)})
-        # Removing the row from its owning history still deletes the stored file.
         path.write_text(json.dumps({**header, 'models': {}}))
         ingest(path, self.root)
         self.assertEqual(store.store_files(self.root), [])
 
     def test_cached_tlc_reuses_shipped_legacy_baseline_with_historical_revision(self):
-        import argparse
-        import bench
-        from benchmarking.commands import tlcbase
         shipped = store.ROOT / 'bench/tlc-baselines/3f4ec027479e1fb9ca60dea542a93ca1101fff3aef7532868eeef0f6dae94079.json'
         entry = json.loads(shipped.read_bytes())
         key = entry['key']
@@ -1240,10 +1141,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(saved['baseline_id'], entry['measurement']['id'])
 
     def test_merged_multi_sample_history_preserves_raw_attempts_across_stores(self):
-        import argparse
-        import platform
-        import bench
-        from benchmarking.commands import tlcbase
         src_out = self.root / 'bench/history/slice.json'
         model = {**self.model, 'source': 'fixture', 'tlc': {}}
         samples = [dict(result='success', exit=0, distinct=10, wall_s=w, cpu_s=c, maxrss_mib=r)
@@ -1283,8 +1180,6 @@ class RecordsTest(unittest.TestCase):
             self.assertAlmostEqual(reused['sample_spread']['wall_s'], 0.8)
 
     def test_rejected_tlc_attempts_keep_timeout_bound_and_leave_timing_summary(self):
-        import argparse
-        import bench
         good = dict(result='success', exit=0, distinct=10, wall_s=20, cpu_s=1)
         timeout = dict(result='timeout', exit=124, wall_s=4, cpu_s=2)
         raw = cached_tlc(self.model, 1, Mock(side_effect=[good, timeout]), root=self.root,
@@ -1306,9 +1201,6 @@ class RecordsTest(unittest.TestCase):
         self.assertIn('15-60s: 0', output.getvalue())
 
     def test_tlcbase_missing_ignores_stale_raw_history_shortcut(self):
-        import argparse
-        import bench
-        from benchmarking.commands import tlcbase
         path = self.root / 'old-baseline.json'
         path.write_text(json.dumps({'kind': 'tlc-baseline', 'models': {
             'M': {'runs': {'1': {'result': 'success', 'wall_s': 123}}}}}))
@@ -1323,13 +1215,11 @@ class RecordsTest(unittest.TestCase):
 
     def test_cached_tlc_persists_strongest_incomplete_bounds_and_upgrades_repetitions(self):
         kw = dict(root=self.root, version='v', instance='SA5.4XLARGE32')
-        # 1. Error is persisted as non-reusable evidence.
         cached_tlc(self.model, 1, Mock(return_value={'result': 'error', 'wall_s': 1.0, 'exit': 255}), **kw)
         stored = baselines.stored_baseline(self.model, 1, **kw)
         self.assertIsNotNone(stored)
         self.assertFalse(baselines.reusable(stored))
         self.assertEqual(stored['measurement']['counts']['result'], 'error')
-        # 2. Timeout outranks error; longer timeout outranks shorter; shorter does not downgrade.
         cached_tlc(self.model, 1, Mock(return_value={'result': 'timeout', 'wall_s': 600.0, 'exit': 124}), **kw)
         self.assertEqual(baselines.stored_baseline(self.model, 1, **kw)['measurement']['metrics']['wall_s'], 600.0)
         cached_tlc(self.model, 1, Mock(return_value={'result': 'timeout', 'wall_s': 1800.0, 'exit': 124}), **kw)
@@ -1338,7 +1228,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(baselines.stored_baseline(self.model, 1, **kw)['measurement']['metrics']['wall_s'], 1800.0)
         cached_tlc(self.model, 1, Mock(return_value={'result': 'error', 'wall_s': 1.0, 'exit': 255}), **kw)
         self.assertEqual(baselines.stored_baseline(self.model, 1, **kw)['measurement']['counts']['result'], 'timeout')
-        # 3. Completed 1-sample run replaces timeout; failed 3-sample upgrade never overwrites it.
         cached_tlc(self.model, 1, Mock(return_value={'result': 'success', 'exit': 0, 'distinct': 10, 'wall_s': 5.0}), **kw)
         self.assertTrue(baselines.reusable(baselines.stored_baseline(self.model, 1, **kw)))
         self.assertEqual(baselines.completed_repetitions(baselines.stored_baseline(self.model, 1, **kw)), 1)
@@ -1347,13 +1236,11 @@ class RecordsTest(unittest.TestCase):
         still_one = baselines.stored_baseline(self.model, 1, **kw)
         self.assertTrue(baselines.reusable(still_one))
         self.assertEqual(baselines.completed_repetitions(still_one), 1)
-        # 4. Successful 3-sample upgrade replaces legacy 1-sample record cleanly.
         samples = [dict(result='success', exit=0, distinct=10, wall_s=w, cpu_s=w) for w in (4.0, 6.0, 5.0)]
         cached_tlc(self.model, 1, Mock(side_effect=samples), repetitions=3, min_repetitions=3, **kw)
         upgraded = baselines.stored_baseline(self.model, 1, **kw)
         self.assertEqual(baselines.completed_repetitions(upgraded), 3)
         self.assertEqual(upgraded['measurement']['metrics']['wall_s'], 5.0)
-        # 5. Multi-sample timeout preserves timeout bound in evidence().
         other = {'id': 'M2', 'tla': self.model['tla'], 'cfg': self.model['cfg']}
         cached_tlc(other, 1, Mock(return_value={'result': 'timeout', 'wall_s': 1800.0, 'exit': 124}),
                    repetitions=3, **kw)
@@ -1361,11 +1248,6 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(store.evidence(to_entry['measurement'])[:2], (1, 1800.0))
 
     def test_tlcbase_missing_classifies_bounds_honors_manifest_timeout_and_min_repetitions(self):
-        import argparse
-        import platform
-        import bench
-        from benchmarking.cli import parse_args
-        from benchmarking.commands import tlcbase
         with self.assertRaises(SystemExit):
             parse_args(['tlcbase', '--min-repetitions', '0'])
         models = {}
@@ -1408,30 +1290,19 @@ class RecordsTest(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()) as buf:
                 bench.cmd_tlcbase(a)
             return buf.getvalue(), calls
-        # Default (min_repetitions=1): Unmeasured + ShortTimeout (60 < 300) are unmeasured/stale;
-        # BoundedTimeout (120 >= 120) is bounded-timeout; TlcError is tlc-error; LegacyOne & DoneThree satisfied.
         text, calls = run_missing(collect=True)
         self.assertIn('2 unmeasured/stale, 1 bounded-timeout, 1 tlc-error', text)
         self.assertEqual([(mid, t) for mid, _, t, _ in calls], [('Unmeasured', 240), ('ShortTimeout', 300)])
-        # --min-repetitions 3 also flags LegacyOne (1 < 3) using non-suite default timeout 1800s.
         text3, calls3 = run_missing(min_repetitions=3, collect=True)
         self.assertIn('3 unmeasured/stale, 1 bounded-timeout, 1 tlc-error', text3)
         self.assertEqual([(mid, t, mkw['min_repetitions'], mkw['repetitions']) for mid, _, t, mkw in calls3],
                          [('Unmeasured', 240, 3, 3), ('ShortTimeout', 300, 3, 3), ('LegacyOne', 1800, 3, 3)])
-        # --retry-incomplete includes BoundedTimeout and TlcError too, and explicit --timeout overrides manifest.
         text_retry, calls_retry = run_missing(retry_incomplete=True, collect=True, timeout=900)
         self.assertIn('--retry-incomplete', text_retry)
         self.assertEqual([(mid, t) for mid, _, t, _ in calls_retry],
                          [('Unmeasured', 900), ('BoundedTimeout', 900), ('ShortTimeout', 900), ('TlcError', 900)])
 
     def test_cmd_tlcbase_timeout_and_error_survive_real_ingest_and_history_archive(self):
-        # End-to-end: cmd_tlcbase -> real cached_tlc -> real legacy.ingest must
-        # keep every persisted timeout/error self-owned with full raw_result,
-        # never racing the history copy on SHA-256 id ties.
-        import argparse
-        import platform
-        import bench
-        from benchmarking.commands import tlcbase
         models = {}
         outcomes = {}
         for i in range(10):
@@ -1478,28 +1349,21 @@ class RecordsTest(unittest.TestCase):
                 self.assertIn('error', row['raw_result'])
         br.generate(self.root)
         self.assertEqual(br.check(self.root, sources=True), [])
-        # Archiving (removing) the raw history file keeps all 20 self-owned bounds valid.
         out_path.unlink()
         self.assertEqual(br.check(self.root, sources=True), [])
         self.assertEqual(len(migrate(self.root)), 20)
 
     def test_source_sync_rejects_relabelled_execution_mode(self):
         (self.root / 'bench/suite.json').write_text(json.dumps({'models': []}))
-        # A machine is recorded so the row's key is complete: the mode is then a
-        # key dimension, and relabelling it files the row elsewhere.
         self.write_source('history.json', {'M': {'model': 'M', 'mode': 'compile', 'workers': 1,
                                                  'wall_s': 1, 'result': 'success'}})
         records = migrate(self.root)
         records[0]['mode'] = 'default'
-        # The store is derived, so a relabelled row is published as the whole
-        # store (dropping the file the old mode named); check must see that the
-        # source still derives `-compile` and no stored row carries it.
         store.realign_store(records, self.root)
         br.generate(self.root)
         self.assertTrue(any('unimported/changed' in p for p in br.check(self.root)))
 
     def test_cache_only_baseline_survives_migration_and_matches_new_tlx(self):
-        import platform
         baseline = cached_tlc(self.model, 1, lambda: {'wall_s': 8, 'result': 'success', 'distinct': 10},
                               root=self.root, version='v', instance='i')
         raw = {'model': 'M', 'mode': 'compile', 'workers': 1, 'wall_s': 1, 'result': 'success', 'distinct': 10,
@@ -1567,8 +1431,6 @@ class RecordsTest(unittest.TestCase):
         base = {'model': 'M', 'workers': 1, 'walls': [1.0, 1.0, 1.0], 'cpu': [1.0, 1.0, 1.0],
                 'result': 'success', 'distinct': 10, 'generated': 20, 'depth': 3,
                 'content_digest': 'd', 'tlc_version': 'v',
-                # Every suite/track/run record states its cache conditions; the
-                # pairing key requires them, so the fixture states them too.
                 'cache': {'mode': 'shared-batch', 'initial_state': 'unknown', 'warmup': True}}
         reduced = normalize(header, {**base, 'mode': 'default', **(default or {})},
                             'bench/history/a.json', '/runs/default')
@@ -1579,19 +1441,14 @@ class RecordsTest(unittest.TestCase):
         return reduced, companion
 
     def test_report_pairs_a_default_mode_row_with_its_same_instance_tlc_twin(self):
-        # The reduced default-mode row carries the unreduced twin's own timing:
-        # the factor is quotable because both were measured on one instance.
         reduced, companion = self.twin_pair()
         text = performance_doc.render([reduced, companion], {'models': []})
         detail = text.split('## ' + performance_doc.SECTIONS[1])[1].split('\n## ')[0]
         self.assertIn('| -tlc twin s | -tlc / default |', detail)
         self.assertIn('| 9.00 | 9.00× |', detail)
         self.assertIn('-tlc / default` divides it', text)
-        # Every published number is named by its record: the twin time/factor
-        # cite the `-tlc` row in the same row's Evidence column.
         self.assertIn('-tlc twin (', detail)
         self.assertIn(performance_doc.store_file(companion), detail)
-        # A store without a twin renders exactly the old header and no new prose.
         alone = performance_doc.render([reduced], {'models': []})
         self.assertNotIn('-tlc twin', alone)
         self.assertNotIn('-tlc / default', alone)
@@ -1606,8 +1463,6 @@ class RecordsTest(unittest.TestCase):
             'other input bytes': {'content_digest': 'other'},
             'other arguments': {'configuration': {**companion['configuration'], 'args': ['-maxmem', '512']}},
             'another TLC version': {'tlc_version': 'w'},
-            # Unknown provenance fails closed: two untyped hosts, two unknown
-            # inputs and two unknown cache regimes are not the same measurement.
             'unknown instance type': {'instance': {'type': None, 'arch': 'x86_64', 'description': 'x'}},
             'unknown architecture': {'instance': {'type': 'SA5.4XLARGE32', 'arch': None, 'description': 'x'}},
             'unknown input bytes': {'content_digest': None},
@@ -1618,16 +1473,12 @@ class RecordsTest(unittest.TestCase):
         for label, change in changes.items():
             with self.subTest(change=label):
                 self.assertNotIn('-tlc twin', performance_doc.render([reduced, {**companion, **change}], {'models': []}))
-        # Equal recorded cache conditions are part of what makes a twin match.
         cache = {'mode': 'fresh-per-model', 'initial_state': 'empty', 'warmup': True}
         same_cache = ([{**reduced, 'provenance': {**reduced['provenance'], 'cache': cache}},
                        {**companion, 'provenance': {**companion['provenance'], 'cache': cache}}])
         self.assertIn('-tlc twin', performance_doc.render(same_cache, {'models': []}))
 
     def test_an_unknown_pairing_dimension_on_both_sides_is_not_paired(self):
-        # `None == None` is not evidence: two rows that both omit the machine
-        # type, architecture, input bytes or cache provenance are not shown to
-        # be the same measurement and must not publish a ratio.
         reduced, companion = self.twin_pair()
         def drop_cache(r):
             return {**r, 'provenance': {k: v for k, v in r['provenance'].items() if k != 'cache'}}
@@ -1642,19 +1493,14 @@ class RecordsTest(unittest.TestCase):
                 text = performance_doc.render([change(reduced), change(companion)], {'models': []})
                 self.assertNotIn('-tlc twin', text)
                 self.assertNotIn('-tlc / default', text)
-        # Rejected evidence cannot label a published ratio either.
         rejected = {**companion, 'provenance': {**companion['provenance'], 'count_problems': ['1 != 2']}}
         self.assertNotIn('-tlc twin', performance_doc.render([reduced, rejected], {'models': []}))
         unfinished = {**companion, 'counts': {**companion['counts'], 'result': 'timeout'}}
         self.assertNotIn('-tlc twin', performance_doc.render([reduced, unfinished], {'models': []}))
-        # A reduced compiled row has no `default`-mode twin by this protocol.
         compiled, _ = self.twin_pair(default={'mode': '-compile'})
         self.assertNotIn('-tlc twin', performance_doc.render([compiled, companion], {'models': []}))
 
     def test_a_newer_twin_on_another_revision_does_not_hide_the_matching_one(self):
-        # The report's latest-per-key selection does not key by revision, so a
-        # newer `-tlc` run of the same configuration must not evict the older
-        # revision's twin from the pairing lookup.
         reduced, companion = self.twin_pair()
         newer = {**companion, 'id': 'newer', 'date': '2026-11-01', 'revision': 'newrev'}
         detail = performance_doc.render([reduced, companion, newer], {'models': []}).split('## ' + performance_doc.SECTIONS[1])[1].split('\n## ')[0]
@@ -1663,9 +1509,6 @@ class RecordsTest(unittest.TestCase):
         self.assertNotIn(performance_doc.store_file(newer), detail)
 
     def test_compile_with_tlc_serves_as_unreduced_twin_and_yields_to_newer_or_tied_tlc(self):
-        # A `-compile` record with `args: ["-tlc"]` and `compatibility: True`
-        # executes the identical unreduced compiled search and pairs with a
-        # matching `default` row on the same instance/cache/digest.
         reduced, compile_twin = self.twin_pair(
             default={'args': ['-maxmem', '512']},
             twin={'mode': '-compile', 'args': ['-tlc', '-maxmem', '512'], 'compatibility': True},
@@ -1673,7 +1516,6 @@ class RecordsTest(unittest.TestCase):
         detail = performance_doc.render([reduced, compile_twin], {'models': []}).split('## ' + performance_doc.SECTIONS[1])[1].split('\n## ')[0]
         self.assertIn('| 9.00 | 9.00× |', detail)
         self.assertIn(performance_doc.store_file(compile_twin), detail)
-        # Missing `-tlc`, compatibility != True, or differing extra args must not pair.
         for label, over in (
                 ('no -tlc arg', {'args': ['-maxmem', '512'], 'compatibility': True}),
                 ('compatibility False', {'args': ['-tlc', '-maxmem', '512'], 'compatibility': False}),
@@ -1686,20 +1528,14 @@ class RecordsTest(unittest.TestCase):
                 if label == 'compatibility absent':
                     bad['configuration'].pop('compatibility', None)
                 self.assertNotIn('-tlc twin', performance_doc.render([reduced, bad], {'models': []}))
-        # A default row that already passes `-tlc` is not paired with a twin.
         default_tlc, _ = self.twin_pair(default={'args': ['-tlc', '-maxmem', '512']})
         self.assertNotIn('-tlc twin', performance_doc.render([default_tlc, compile_twin], {'models': []}))
-        # Precedence between `-compile -tlc` and dedicated `-tlc`: newer date wins;
-        # on an exact date tie, dedicated `-tlc` wins.
         _, dedicated = self.twin_pair(default={'args': ['-maxmem', '512']},
                                       twin={'mode': '-tlc', 'args': ['-maxmem', '512'], 'walls': [12.0, 12.0, 12.0]})
         dedicated['id'] = 'dedicated-tlc'
-        # Equal date -> dedicated `-tlc` wins.
         self.assertEqual(cohorts.unreduced_twin(reduced, cohorts.unreduced_twins([compile_twin, dedicated]))['id'], 'dedicated-tlc')
-        # Newer `-compile -tlc` beats older `-tlc`.
         newer_compile = {**compile_twin, 'id': 'newer-compile', 'date': '2026-10-08'}
         self.assertEqual(cohorts.unreduced_twin(reduced, cohorts.unreduced_twins([newer_compile, dedicated]))['id'], 'newer-compile')
-        # Newer `-tlc` beats older `-compile -tlc`.
         newer_dedicated = {**dedicated, 'id': 'newer-tlc', 'date': '2026-10-09'}
         self.assertEqual(cohorts.unreduced_twin(reduced, cohorts.unreduced_twins([newer_compile, newer_dedicated]))['id'], 'newer-tlc')
 
@@ -1720,8 +1556,6 @@ class RecordsTest(unittest.TestCase):
         self.assertNotIn('3.00×', performance_doc.render([tx, tc], {'models': []}))
 
     def test_deprecated_compile_cohorts_are_omitted_from_summary(self):
-        # Historical standalone `-compile` runs are preserved in the deprecated
-        # provenance section, but never clutter `## Summary`.
         tx = self.record(category=['corpus', 'compiled'], content_digest='digest')
         tc = self.record(tool='tlc', mode='-tlc', content_digest='digest', tlc_version='v')
         tc['metrics']['wall_s'] = 9
@@ -1736,8 +1570,6 @@ class RecordsTest(unittest.TestCase):
         self.assertIn('| 3.00× |', detail)
 
     def test_report_pairs_peak_rss_in_the_summary_and_detail_tables(self):
-        # The stored RSS of both tools is published side by side: the summary's
-        # cohort median and range, and each detail row's TLC footprint and ratio.
         tx = self.record(mode='default', category=['corpus'], content_digest='digest')
         tx['metrics']['rss_mib'] = 100.0
         tc = self.record(tool='tlc', mode='-tlc', content_digest='digest', tlc_version='v')
@@ -1751,13 +1583,9 @@ class RecordsTest(unittest.TestCase):
         self.assertIn('| 3.00× | 3.00–3.00× | 4.00× | 4.00–4.00× |', summary)
         detail = text.split('## ' + performance_doc.SECTIONS[1])[1].split('## ')[0]
         self.assertIn('TLC RSS MiB', detail)
-        # TLC wall/CPU, TLC RSS, wall ratio, RSS ratio: a 400 MiB baseline
-        # against a 100 MiB tlx row is a 4× footprint reduction.
         self.assertIn('| 9.00 / 2.00 | 400.00 | 3.00× | 4.00× |', detail)
 
     def test_missing_or_zero_peak_rss_stays_unknown_not_zero(self):
-        # Unknown metadata stays unknown (never 0.00), on either side and in
-        # the summary, which therefore says `—` rather than inventing a ratio.
         tx = self.record(mode='default', category=['corpus'], content_digest='digest')
         tc = self.record(tool='tlc', mode='-tlc', content_digest='digest', tlc_version='v')
         tc['metrics']['wall_s'] = 9
@@ -1771,8 +1599,6 @@ class RecordsTest(unittest.TestCase):
                 summary = text.split('## Summary')[1].split('## ')[0]
                 self.assertIn('| 3.00× | 3.00–3.00× | — | — |', summary)
                 detail = text.split('## ' + performance_doc.SECTIONS[1])[1].split('## ')[0]
-                # The tlx footprint cell follows the same unknown rule as the
-                # ratio and the TLC cell: a stored zero is not 0.00 MiB.
                 if tlx_rss in (None, 0):
                     self.assertIn('| 3.00 | 2.00 | — | — |', detail)
                 else:
@@ -1809,8 +1635,6 @@ class RecordsTest(unittest.TestCase):
         baseline['metrics']['wall_s'] = 9.0
         line = ['symmetry Permutations(RM) (proven; safety checks only)']
 
-        # A row whose record names the optimization is labelled with it, and the
-        # group it belongs to counts it.
         tx = self.reduced_row([{'optimizations': line}], category=['corpus'], baseline='baseline')
         text = performance_doc.render([tx, baseline], {'models': []})
         self.assertIn('tlx optimizations', text)
@@ -1818,9 +1642,6 @@ class RecordsTest(unittest.TestCase):
         self.assertIn('| ' + line[0] + ' |', text)
         self.assertIn('| 1 |', text.split('## Summary')[1].split('##')[0])
 
-        # The label is the record's statement, not a count difference: the same
-        # counts with no recorded line are `none`, and a reduced row whose
-        # counts happen to equal the baseline keeps its label.
         counts_unlike = self.reduced_row([{'optimizations': []}], category=['corpus'], baseline='baseline')
         counts_unlike['counts']['distinct'] = 11
         text = performance_doc.render([counts_unlike, baseline], {'models': []})
@@ -1832,9 +1653,6 @@ class RecordsTest(unittest.TestCase):
         self.assertIn(line[0], performance_doc.render([counts_like, baseline], {'models': []}))
 
     def test_a_sample_without_the_optimizations_key_is_unknown_not_none(self):
-        # Older compatible samples simply do not carry the key. That is "the
-        # record does not state it", which must not read as "the run used no
-        # optimization" (unknown metadata stays unknown).
         baseline = self.record(tool='tlc', mode='-tlc', content_digest='d', tlc_version='v')
         baseline['id'] = 'baseline'
         baseline['metrics']['wall_s'] = 9.0
@@ -1850,26 +1668,18 @@ class RecordsTest(unittest.TestCase):
                 self.assertIn('| unknown |', text)
                 self.assertNotIn('| none |', text)
 
-        # Explicitly recorded, and explicitly empty, is `none`.
         tx = self.reduced_row([{'optimizations': []}], category=['corpus'], baseline='baseline')
         self.assertIn('| none |', performance_doc.render([tx, baseline], {'models': []}))
 
-        # A record with no per-sample detail at all is unknown too.
         tx['raw_result'] = {}
         self.assertIn('| unknown |', performance_doc.render([tx, baseline], {'models': []}))
 
     def test_report_states_the_timing_and_cache_conditions(self):
-        # The timed value follows a discarded warm-up in the same process
-        # sequence, and the native cache is not isolated per configuration, so
-        # the report may not call the discarded run cold (benchmarking.md
-        # section 1 owns the protocol).
         text = performance_doc.render([self.record(category=['corpus'])], {'models': []})
         self.assertIn('each timed sample is a separate process run that follows a discarded warm-up', text)
         self.assertIn('not a cold-cache measurement', text)
         self.assertIn('instead of being isolated per configuration', text)
         self.assertIn('A TLC time is its one process, including its own start-up.', text)
-        # The label states the tlx side's record; it does not claim the TLC
-        # baseline was unreduced (a TLC baseline may declare SYMMETRY too).
         self.assertIn('it does not claim the TLC baseline was unreduced', text)
 
     def test_incomplete_current_key_is_a_coverage_gap(self):
@@ -1966,8 +1776,6 @@ class InputIdentityTest(unittest.TestCase):
         self.assertIsNone(content_digest(model))
 
     def test_a_model_without_the_layout_keeps_its_identity(self):
-        # Every other model keeps the digest it was measured under, so the
-        # frozen report and its pinned input keys stay valid.
         plain = {'id': 'A', 'tla': self.tla, 'cfg': self.cfg}
         self.assertEqual(content_digest(plain), content_digest({**plain, 'flags': [], 'features': []}))
 
@@ -1994,15 +1802,10 @@ class InputIdentityTest(unittest.TestCase):
         self.assertEqual(content_digest(self.model(root=self.root)), content_digest(there))
 
     def test_the_working_directory_change_invalidates_reuse(self):
-        # The pre-fix identity is spec, config and module closure, with no
-        # layout: the model without the new fields still hashes to it, so the
-        # old key matched the failing staging's evidence.
         without_layout = {k: v for k, v in self.model(root=self.root).items()
                           if k not in ('cwd', 'root', 'inputs')}
         next_to_spec = self.model(cwd=None, inputs=None)
         self.assertEqual(content_digest(without_layout), content_digest(next_to_spec))
-        # With the layout the corrected staging is a different key, so a
-        # collected baseline no longer satisfies it and the collection reruns.
         store_root = Path(self.tmp.name) / 'store'
         (store_root / 'bench').mkdir(parents=True)
         measured = Mock(return_value={'wall_s': 1, 'cpu_s': 1, 'result': 'success', 'distinct': 14})
@@ -2202,10 +2005,6 @@ class TestStoreRootsTest(unittest.TestCase):
     store reader takes a root, and the root a test passes must be its own.
     """
 
-    # The modules whose callables read the store. A test that reaches one of
-    # them and hands it the checkout root is the mistake this guards against;
-    # `test_check_modes.check(root)` is a different `check` (a lint over
-    # scripts/) and is not one of them.
     STORE_MODULES = ('benchmarking.bench_records', 'benchmarking.records', 'benchmarking.baselines', 'benchmarking.legacy')
 
     @classmethod
@@ -2346,7 +2145,6 @@ class ColdCacheReportAndStandaloneIngestTest(unittest.TestCase):
         self.assertIn('| 10.00× | 2.00 | 5.00× |', text)
         self.assertIn(f'/ [cold](../{store.record_path(cold)})', text)
 
-        # Mismatched content_digest or instance.type must fail closed ('—') for the per-model twin.
         for label, kw in (
             ('digest mismatch', {'cold_digest': 'dig-other'}),
             ('instance mismatch', {'cold_instance': 'OTHER.XLARGE'}),
@@ -2402,7 +2200,6 @@ class ColdCacheReportAndStandaloneIngestTest(unittest.TestCase):
             self.assertEqual(r['provenance']['pointer'], '/measurement')
             self.assertIn('scratch-cold.json/', r['provenance']['measurement_source'])
 
-        # Delete the raw scratch history; standalone store records must still pass check(..., sources=True).
         scratch.unlink()
         br.generate(self.root)
         self.assertEqual(br.check(self.root, sources=True), [])

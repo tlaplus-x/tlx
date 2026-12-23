@@ -11,9 +11,7 @@ import os, re, subprocess, sys, unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tlxlib import ROOT
 
-# Placeholder identities used by the docs and the tests.
 PLACEHOLDERS = {"123456789012", "210987654321", "1234567890123456", "100000000001", "100000000002", "00000000"}
-# Numbers shorter than this are obviously fake (`qcs::cam:1:uin/2`).
 MIN_DIGITS = 6
 PATTERNS = [
     ("AWS ARN account", re.compile(r"arn:aws[\w-]*:[\w-]*:[\w-]*:(\d+)")),

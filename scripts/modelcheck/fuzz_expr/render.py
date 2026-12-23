@@ -8,7 +8,7 @@ import json
 import random
 import re
 
-from .constants import EXTENDS, FIELDS
+from .node import EXTENDS, FIELDS
 from .serializer import expected_expr
 
 HEADER = "---- MODULE {name} ----\nEXTENDS " + EXTENDS + "\nCONSTANTS m1, m2, m3{extra}\n"

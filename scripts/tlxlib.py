@@ -1,9 +1,9 @@
 """Shared policies for the repository's Python drivers (TLC semantics live in tlc)."""
 import tempdirs
 
-from harness.git import run as run_git
+from harness.git import git_text
 from harness.process import ProcResult, capture as _run_proc
-from harness.storage import atomic_json_update
+from harness.storage import locked_json_update
 
 import contextlib, fcntl, fnmatch, json, math, os, re, shutil, subprocess, tempfile, time
 from dataclasses import dataclass
@@ -14,7 +14,7 @@ from modelcheck.manifest import CORPUS_ROOT_CWD, ROOT
 TP = os.path.join(ROOT, "third_party")
 DEFAULT_JOBS = 3
 CLASSPATH_DIRS = [os.path.join(TP, path) for path in ("community", "tlapm/library", "apalache")]
-TLX_ENV_KEEP = {"TLX_CACHE", "TLX_JAVA", "TLX_CLOUD_HOST", "TLX_TLC_XMX", "TLX_RUSTC_SLOTS"}
+TLX_ENV_KEEP = {"TLX_CACHE", "TLX_JAVA", "TLX_CLOUD_HOST", "TLX_TLC_XMX"}
 # `tlc_heap` pins 4 GB (`TLX_TLC_XMX`) for the local drivers; a *measured* TLC
 # run must instead keep the JVM's default max heap, which is the documented
 # baseline method and what the oracle uses (docs/testing.md "TLC baseline").
@@ -404,17 +404,13 @@ def run_proc(cmd, timeout=None, *, allow_local_heavy=False, **kwargs):
 
 
 def json_update(path, update, *, indent=1):
-    """Compatibility adapter: atomic replacement; callers serialize updates."""
-    atomic_json_update(path, update, indent=indent)
+    """Transactional JSON update under the shared sidecar lock."""
+    locked_json_update(path, update, indent=indent)
 
 
 def git(*args, cwd=ROOT, check=True, strip=True):
-    output = run_git(*args, cwd=cwd, check=check).stdout
-    return output.strip() if strip else output
+    return git_text(*args, cwd=cwd, check=check, strip=strip)
 
-
-def main_checkout():
-    return os.environ.get("TLX_MAIN") or ((c := git("rev-parse", "--git-common-dir", check=False)) and os.path.dirname(os.path.realpath(os.path.join(ROOT, c))) or ROOT)
 
 
 def fmt_secs(seconds):
@@ -495,9 +491,10 @@ def finish_cases(cases, selected, path=None, *, coverage=None, suite=None):
         errors.append("no case executed")
     if coverage and (coverage.get("missing", 0) or coverage.get("stale", 0)):
         errors.append("incomplete oracle coverage")
+    empty = not selected or not any(c.status != "skip" for c in cases)
     report = {"version": 1, "suite": suite, "selected": selected, "cases": [asdict(c) for c in cases],
               "counts": counts, "coverage": coverage or {}, "errors": errors,
-              "exit_code": int(bool(errors) or any(c.status in BAD_STATUSES for c in cases))}
+              "exit_code": 2 if empty else int(bool(errors) or any(c.status in BAD_STATUSES for c in cases))}
     if path:
         json_update(path, lambda _: report)
     return report

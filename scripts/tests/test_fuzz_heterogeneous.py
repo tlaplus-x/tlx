@@ -6,7 +6,7 @@ import unittest
 
 from modelcheck.fuzz_expr import (generation as fx_generation, hetero as fx_hetero,
                                   node as fx_node, shrink as fx_shrink)
-from modelcheck.fuzz_spec import (constants as fs_constants, generation as fs_generation,
+from modelcheck.fuzz_spec import (model as fs_model, generation as fs_generation,
                                   judgment as fs_judgment, render as fs_render, shapes as fs_shapes)
 
 
@@ -41,7 +41,6 @@ class HeterogeneousCoverage(unittest.TestCase):
             n, inputs = fx_hetero.heterogeneous(g, i)
             op = n.tag.split(':')[1]
             self.assertIn(tokens[op], n.render())
-            # Inspect the actual expression, not just unused helper inputs.
             kinds = frozenset(k.ty[0] for k in fx_shrink.descendants(n) if k.tag == 'heterogeneous-element')
             self.assertEqual(len(kinds), 2, n.render())
             seen[op].add(kinds)
@@ -66,7 +65,7 @@ class HeterogeneousCoverage(unittest.TestCase):
             self.assertIn("r' = ", tla)
             self.assertIn('pc = 0', tla)
             self.assertFalse(s.ok_guards)
-            self.assertLessEqual(math.prod(fs_shapes.size(t) for _, t in s.vars), fs_constants.UNIVERSE_CAP)
+            self.assertLessEqual(math.prod(fs_shapes.size(t) for _, t in s.vars), fs_model.UNIVERSE_CAP)
             self.assertEqual(fs_render.render(fs_generation.SpecGen(17, int(s.name.split('_')[1])).spec()), (tla, cfg))
 
 
@@ -110,8 +109,6 @@ class DedicatedProbes(unittest.TestCase):
                 self.assertTrue(any(w in text for w in ('IsFiniteSet(', 'Cardinality(', 'ToString(', 'm1 \\in ')), text)
                 if ':is_finite_set_' in n.tag or n.tag.endswith('member_union_lhs'):
                     self.assertIn('IsFiniteSet(' if n.tag.split(':')[1].startswith('is_finite_set') else 'm1 \\in ', text)
-                # The infinite-domain literal stays inline and never enters a type
-                # the shrinker would read from a variable.
                 self.assertFalse(n.lit)
                 self.assertEqual(fx_node.node_from_json(n.to_json()).render(), text)
                 fx_shrink.shrink_candidates(n, random.Random(seed))
@@ -135,9 +132,6 @@ class DedicatedProbes(unittest.TestCase):
                 text = n.render()
                 self.assertIn('(1 \\div 0)', text)
                 self.assertTrue(any(f'{f}(' in text for f in ('FoldSet', 'FoldLeft', 'FoldRight', 'FoldSeq', 'Loop')), text)
-                # SANY rejects a nested lambda or local operator that reuses an
-                # enclosing formal (multiply-defined symbol), so every binder of
-                # a chain must be a fresh name.
                 bound = [name for pair in re.findall(r'LAMBDA (\w+), (\w+)', text) for name in pair]
                 bound += re.findall(r'LET RECURSIVE (\w+)\(_, _\) \1\((\w+), (\w+)\)', text)[0][1:] if 'LET RECURSIVE' in text else []
                 self.assertEqual(len(bound), len(set(bound)), text)

@@ -8,6 +8,7 @@ names that embed an ID (tests/specs/CMP75Slide.tla, `cmp82_*`) don't match
 usage: python3 scripts/tests/test_no_task_ids.py [-v]
 """
 import os, subprocess, sys, unittest
+import testkit
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from tlxlib import ROOT
@@ -20,6 +21,7 @@ from tlxlib import ROOT
 # test module is not a library; the direction of this import is the one the
 # standard allows). The guard keeps its scope, its self-exemption and its
 # good/bad fixtures of its own.
+from benchmarking import policy
 from benchmarking.policy import TASK_ID
 
 SCOPE = ["crates", "scripts", "docs", "tests", "bench", ".agents", "README.md", "CONTRIBUTING.md", "AGENTS.md"]
@@ -67,6 +69,30 @@ class NoTaskIds(unittest.TestCase):
         self.assertEqual(found, [], "internal task IDs in tracked files (describe what they stood for "
                                     "instead):\n" + "\n".join(found))
 
+
+PREFIX = "CMP"
+
+
+class PrivateIdentifierPolicy(testkit.GuardedTestCase):
+    def test_a_task_id_is_redacted_and_the_rest_of_the_line_survives(self):
+        for text in [f"Merge {PREFIX}-122: default tier", "RT" + "-49", "see SEM" + "-40 P2",
+                     "# LV" + "-27(b)", "ENG" + "-33."]:
+            with self.subTest(text=text):
+                redacted = policy.redact(text)
+                self.assertEqual(policy.TASK_ID.findall(redacted), [], redacted)
+                self.assertEqual(redacted, policy.TASK_ID.sub("<task>", text))
+                self.assertNotEqual(redacted, text)
+        self.assertEqual(policy.redact(f"Merge {PREFIX}-122: default tier"), "Merge <task>: default tier")
+
+    def test_an_identifier_that_is_not_a_task_id_is_untouched(self):
+        for text in ["CMP75Slide.tla", "cmp82_fold", "ABC-12", "SHA-256", "UTF-8", "AR-", f"{PREFIX}-",
+                     f"{PREFIX}75Slide", f"x{PREFIX}-1"]:
+            with self.subTest(text=text):
+                self.assertEqual(policy.redact(text), text)
+
+    def test_the_guard_and_production_read_one_policy(self):
+        self.assertIs(TASK_ID, policy.TASK_ID)
+        self.assertEqual(policy.REDACTED, "<task>")
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 
+from harness.git import run as run_git
 from tlxlib import ROOT, git
 
 # The release Clippy that verify.py's build suite and bench_script run on the
@@ -48,8 +49,7 @@ def clean_worktree(root=ROOT):
     """True when no tracked file differs from HEAD, so what a local Clippy
     compiles is the tree a marker or commit describes, not uncommitted edits."""
     try:
-        return subprocess.run(["git", "diff", "HEAD", "--quiet"], cwd=root,
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+        return run_git("diff", "HEAD", "--quiet", cwd=root).returncode == 0
     except OSError:
         return False
 

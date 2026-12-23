@@ -6,6 +6,8 @@ history helpers, stop-code classification, and the public log/warning output
 policy.  No other cloud module is imported here, so every other cloud module
 may depend on it without creating an import cycle.
 """
+import contextlib
+import contextvars
 import dataclasses
 import datetime
 import hashlib
@@ -307,3 +309,65 @@ def deadman_user_data(max_minutes, extra_ssh_ports=()):
         s += ("# a second sshd on other ports (the main one keeps port 22)\n"
               f"mkdir -p /run/sshd && systemd-run --unit=tlx-sshd-extra /usr/sbin/sshd -D {ports} -o PidFile=/run/sshd-extra.pid\n")
     return s
+
+
+# ---- request deadline context shared by provider leaves ----------------
+
+import time as _time
+
+
+_current = contextvars.ContextVar('cloud_request_deadline', default=None)
+
+
+def active():
+    return _current.get() is not None
+
+
+@contextlib.contextmanager
+def bound(until, *, now=None):
+    """Nested bounds may shorten an existing absolute monotonic deadline."""
+    previous = _current.get()
+    if previous is not None:
+        until = min(until, previous[0])
+    token = _current.set((until, _time.monotonic if now is None else now))
+    try:
+        yield
+    finally:
+        _current.reset(token)
+
+
+def remaining(cap=120):
+    """Positive seconds a request may spend; expired contexts start no I/O."""
+    state = _current.get()
+    if state is None:
+        return cap
+    left = state[0] - state[1]()
+    if left <= 0:
+        raise TimeoutError('cloud recovery request deadline expired')
+    return min(cap, left)
+
+
+class Client:
+    """Rebuild an SDK client with the remaining request budget for each call."""
+    def __init__(self, factory):
+        self.factory = factory
+
+    def __getattr__(self, method):
+        def call(*args, **kwargs):
+            client = self.factory(remaining())
+            return getattr(client, method)(*args, **kwargs)
+        return call
+
+
+def sleep_provider(provider, seconds):
+    """Sleep in a provider polling/termination loop via `provider.clock`.
+
+    An active request deadline caps the wait and refuses an already expired
+    context, so a recovery or cleanup path never sleeps past its reserve.
+    """
+    if active():
+        seconds = min(seconds, remaining(seconds))
+    if seconds <= 0:
+        return
+    clock = getattr(provider, "clock", None)
+    (clock.sleep if clock is not None else _time.sleep)(seconds)

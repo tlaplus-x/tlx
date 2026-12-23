@@ -30,7 +30,6 @@ class ResolveNames(unittest.TestCase):
         self.assertEqual(spectest.resolve_names(["A1", "B8"]), ["A1", "B8"])
 
     def test_whitespace_splits(self):
-        # An unsplit shell variable "A B" means the specs A and B.
         self.assertEqual(spectest.resolve_names(["A1 B8"]), ["A1", "B8"])
         self.assertEqual(spectest.resolve_names(["A1\tB8"]), ["A1", "B8"])
         self.assertEqual(spectest.resolve_names([" A1   B8 "]), ["A1", "B8"])
@@ -61,8 +60,6 @@ class ResolveNames(unittest.TestCase):
         self.assertIn("B8", err)
 
     def test_known_specs_are_valid(self):
-        # The discovery rule and validation agree: every NAME.tla + NAME.cfg
-        # resolves, and a .tla without its .cfg would not.
         known = spectest.spec_names()
         self.assertIn("A1", known)
         self.assertIn("B8", known)

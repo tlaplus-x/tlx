@@ -9,18 +9,20 @@ search contract live in [reductions.md](reductions.md).
 
 There are two consumers:
 
-- **Checking reductions (`tlx check -optimize` and default-mode automatic symmetry).** Opt-in
-  state projections prove a quotient over resolved HIR and install an internal `VIEW` that
-  fingerprints only retained state summaries (`crates/tlx-eval/src/model/optimization.rs`);
-  default-mode symmetry canonicalizes orbits over proven model-value or opaque string scalarset
-  groups (`crates/tlx-cli/src/autosym.rs`). Executable actions and stored representatives remain full
+- **Checking reductions (`tlx check`, default mode and `-optimize`).** Default mode applies
+  Class-A machine-integer-preserving state projections, tau-confluence prioritization and automatic
+  symmetry; `-optimize` opts into the full projection suite. Projections prove a quotient over
+  resolved HIR and install an internal `VIEW` that fingerprints only retained state summaries
+  (`crates/tlx-eval/src/model/optimization.rs`); default-mode symmetry canonicalizes orbits over
+  proven model-value or opaque string scalarset groups (`crates/tlx-cli/src/autosym.rs`). Executable actions and stored representatives remain full
   concrete states, and counterexamples are reconstructed along actual `Init` and `Next` transitions.
 - **Finite counter export (`tlx optimize`).** Lowers a restricted scalar counter fragment into a
   typed transition IR, runs cached inductive cleanup and threshold-counter saturation passes,
   validates every step independently, and emits a standalone `Optimized.tla` / `Optimized.cfg` pair
   with a composed Lean certificate. Export does not model-check or transfer verdicts or traces back
   to the source specification; for in-place checking with concrete trace reconstruction and
-  arbitrary retained TLA+ state, `tlx check -optimize` provides `threshold-counter-projection`.
+  arbitrary retained TLA+ state, `tlx check` applies the statically `i32`-bounded
+  `threshold-counter-projection` in default mode and `-optimize` adds unbounded saturation.
 
 Opt-in checking permits proved reductions over mathematical integers to eliminate eventual 32-bit
 machine overflow on proved clock or allocation frontiers, as specified in
@@ -31,7 +33,7 @@ symmetry. Unknown or unsupported constructs fail closed, leaving ordinary checki
 
 ## Proof coverage
 
-Every automatic state reduction — opt-in projection, default-mode symmetry, or finite counter
+Every automatic state reduction — default-mode or opt-in projection, default-mode symmetry, or finite counter
 export — must carry a compiler-generated Lean 4 certificate connected to the actual lowered
 instance. `InterpModel::project_state`, `tlx_cli::autosym`, and `tlx_cli::optimization` enforce
 this gate before installing a reduction or writing exported files. Shared algebra alone, Rust
@@ -42,7 +44,7 @@ negative mutation checks are explicit.
 
 | Reduction | Connected certificate | Current behavior |
 |---|---|---|
-| Unobserved variables | `ErasureCertificate.lean`: proved-total pure deterministic initializations and updates (scalars, records, functions, sets, sequences, conditionals, quantifiers, `EXCEPT`), copy cycles, and iterative pruning of uncertifiable dead dependency cones; independent retained state | Enabled (`-optimize`) |
+| Unobserved variables | `ErasureCertificate.lean`: proved-total pure deterministic initializations and updates (scalars, records, functions, sets, sequences, conditionals, quantifiers, `EXCEPT`), copy cycles, and iterative pruning of uncertifiable dead dependency cones; independent retained state | Enabled in default mode (disabled by `-noproject`) and under `-optimize` |
 | Finite history summary | `HistoryCertificate.lean`: seen-set + prefix-monitor summaries; Boolean hole feedback into guards, retained updates, event values and conditional transfers | Enabled (`-optimize`) |
 | Relative ages | `AgeCertificate.lean`: single logical clock, fixed-domain timestamp maps, keep/reset/erase transfers, capped deadlines, `Decision` trees, and `Test.select` finite/dynamic-bound filters and quantifiers | Enabled (`-optimize`) |
 | Combined age/history | `AgeHistoryCertificate.lean`: one relative-age clock and one finite history over a shared retained core, with `Decision` and `Test.select`/`Test.bind` continuations | Enabled (`-optimize`); falls back to standalone age or history when composition declines |
@@ -50,9 +52,9 @@ negative mutation checks are explicit.
 | Nested ordered allocation | `NestedCertificate.lean` + `NestedRank.lean`: multiple independent frontier families across fixed records, tuples and finite-domain maps, with constrained action checks over retained core state | Enabled (`-optimize`) |
 | Immutable live versions | `LiveCertificate.lean`: singleton-seeded append-only version table with explicit live-root payload feedback, ranked-table key equivalence, and constrained action checks over retained core state | Enabled (`-optimize`) |
 | Sequence length | `LengthCertificate.lean`: multiple sequences, tuple/copy/append/conditional transfers, and current-length feedback | Enabled (`-optimize`) |
-| Phase-dependent fields | `FieldCertificate.lean`: finite control phases over records, fixed-domain maps of records, scalar phase variables with scalar companions, or fixed-domain phase maps with parallel companion maps; whole-record/`EXCEPT`/singleton-`FnConstruct` transfers; phase-indexed observations (`observed : P → F → Bool`), per-slot monomorphic sentinels, kernel-checked (`decide`) liveness tables, and constrained action checks over both endpoints | Enabled (`-optimize`) |
-| Threshold counters | `ThresholdCounterCertificate.lean`: one or more monotone/resettable scalar natural counters or fixed-domain per-actor counter maps `[Actor -> Nat]` saturated in `VIEW` at `min(n_i, cap_i)` alongside arbitrary retained TLA+ state, with constrained state checks and counter-independent action checks | Enabled (`-optimize`) |
-| Well-founded tau-confluence prioritization | `ConfluenceCertificate.lean`: deterministic top-level `Next` disjuncts (`tau`) that preserve checked invariants, commute with every sibling disjunct (leading mutually exclusive phase guards or disjoint phase/data/nat slot footprints), and strictly decrease a well-founded finite phase-rank or direct/bounded natural-counter measure; evaluated first with remaining disjuncts skipped once a `tau` fires | Enabled (`-optimize`) for unconstrained safety |
+| Phase-dependent fields | `FieldCertificate.lean`: finite control phases over records, fixed-domain maps of records, scalar phase variables with scalar companions, or fixed-domain phase maps with parallel companion maps; whole-record/`EXCEPT`/singleton-`FnConstruct` transfers; phase-indexed observations (`observed : P → F → Bool`), per-slot monomorphic sentinels, kernel-checked (`decide`) liveness tables, and constrained action checks over both endpoints | Class-A merge-witnessed subset enabled in default mode (disabled by `-noproject`); full rule under `-optimize` |
+| Threshold counters | `ThresholdCounterCertificate.lean`: one or more monotone/resettable scalar natural counters or fixed-domain per-actor counter maps `[Actor -> Nat]` saturated in `VIEW` at `min(n_i, cap_i)` alongside arbitrary retained TLA+ state, with constrained state checks and counter-independent action checks | Statically `i32`-bounded subset enabled in default mode (disabled by `-noproject`); mathematical-integer saturation under `-optimize` |
+| Well-founded tau-confluence prioritization | `ConfluenceCertificate.lean`: deterministic top-level `Next` disjuncts (`tau`) that preserve checked invariants, commute with every sibling disjunct (leading mutually exclusive phase guards or disjoint phase/data/nat slot footprints), and strictly decrease a well-founded finite phase-rank or direct/bounded natural-counter measure; evaluated first with remaining disjuncts skipped once a `tau` fires | Enabled in default mode for unconstrained safety (disabled by `-noproject`) and under `-optimize` |
 | Automatic equivariant symmetry | `EquivSymCertificate.lean` (plus `PartialEval.lean` + `PartialEquivSymCertificate.lean` for error-equivariant `PartialModel`): disjoint products of full groups (2–7 model values, opaque strings, or sort-separated position-typed `Int` scalarsets each, product order `<= 5040`) over closed recursive finite values and keyed state (fixed/mixed maps, scalar/optional key slots, key sets, key-valued/nested maps, single- and multi-key records, bounded sequences/tuples, sets, comprehensions, `KSubset`, fixed-atom stratified `k`-subset constants, `IsInjective`, standard `Bags` multisets `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll` plus pure `BagsExt` helpers, commutative-associative finite folds `FoldSet`/`FoldFunction`/`FoldFunctionOnSet`/`MapThenFoldSet`/`FoldBag`/recursive `CHOOSE` `+`/`*`/`\cup`/`\cap` folds, index-ordered sequence folds `FoldSeq`/`FoldLeft`/`FoldRight`/`FoldLeftDomain`/`FoldRightDomain`, and error-equivariant key-free `CHOOSE`/pointer-chasing `IterRec` via `PartialModel` with `error_preserved` and `error_reachable_preserved`) | Enabled in default mode when no non-fold `CHOOSE` over keys is used; delegates `CHOOSE`-bearing models to the choice certificates below |
 | Automatic choice-irrelevant symmetry | `ChooseSymCertificate.lean`: disjoint products of full groups (model values or opaque strings) with unique-witness key `CHOOSE`, uniform/constant projected-value `CHOOSE`, and recursive `CHOOSE` integer set-sum folds (`chooseFoldAdd`) | Enabled in default mode when `CHOOSE` is used within this certified subset |
 | Automatic constant-hypergraph symmetry | `SubgroupSymCertificate.lean`: constant-stabilizing subgroups (order `<= 720`, universe `<= 24` moved model values, opaque strings, or position-typed `Int` atoms) of the colored constant hypergraph `Aut(C)`, covering coupled multi-sort mappings and cyclic/dihedral ring automorphisms, with `generatorsValid` checked in Lean | Enabled in default mode when `autosym` deduces candidate subgroups and no certified projection or non-retaining tuple `VIEW` is installed (omitting reconstructible tuple `VIEW`s with fresh-slot allocators fall back to `FreshAllocSymCertificate.lean`) |
@@ -371,7 +373,7 @@ reproduction commands.
 
 ## Unobserved state projection
 
-Unobserved-variable erasure (`projection.rs`, `phase/erasure.rs`) computes a backward cone of
+Unobserved-variable erasure (`phase/erasure/`) computes a backward cone of
 influence over state variables and omits variables that cannot affect any guard, retained state
 update, or checked invariant (such as action-label variables in CCF's `Consistency.tla`). This rule
 is purely structural and never inspects variable, action, or module names:
@@ -410,7 +412,7 @@ representatives retain their real `tag` values for trace replay.
 
 ### Lowered Rule & Lean Certificate
 
-`phase/erasure.rs` splits concrete state into retained core `C` and hidden tuple `Hidden H`,
+`phase/erasure/mod.rs` splits concrete state into retained core `C` and hidden tuple `Hidden H`,
 emitting each hidden variable's literal, retained-copy, hidden-copy/frame, or proved-total
 expression (`initExpr` / `updateExpr`) transfer per normalized branch. Retained guards, updates,
 and observations are parameterized solely over `C` and branch-local witnesses.
@@ -969,7 +971,7 @@ two-stage immutable-pass export pipeline:
 | `verify.rs`, `verify_cleanup.rs` | Independently check IR structure, before/after correspondence, full-domain comparison partitions, complete update vectors, and whole-model finite-domain closure |
 | `certify.rs`, `certify/`, `PipelineCertificate.lean` | Emit closed natural-valued before/after state predicates for every committed pass, prove inductive singleton/interval domains and `alpha` correspondence in Lean arithmetic, and compose passes |
 | `emit.rs` | Emit collision-free `Optimized.tla`, `Optimized.cfg`, and `optimization.txt` (written last after all checks succeed) |
-| `projection.rs`, `phase.rs`, `phase/`, `lean.rs` | Checking projections (`erasure.rs`, `history/`, `age/`, `ordered/`, `sequence/`, `liveness/`) and symmetry certificates (`keyed/`, `equiv_sym/`, `choose_sym/`, `temporal_sym.rs`, `sym_totality/`) |
+| `phase.rs`, `phase/`, `lean.rs`, `OrbitQuotient.lean` | Checking projections (`phase/erasure/`, `phase/history/`, `phase/age/`, `phase/ordered/`, `phase/sequence/`, `phase/liveness/`, `phase/threshold/`, `phase/fresh_alloc_sym/`, `phase/confluence/`) and symmetry certificates (`phase/equiv_sym/`, `phase/choose_sym/`, `phase/temporal_sym.rs`, `phase/sym_totality/`, `SubgroupSymCertificate.lean`) |
 
 Each export pass has an independent validator and closed Lean proof obligation:
 
@@ -1046,7 +1048,7 @@ actions are reordered to leading action indices `0..tau_action_count`, and whene
 
 ## Lean output for checking
 
-Opt-in checking (`-optimize`) and default-mode certified automatic symmetry write standalone Lean 4
+Default-mode certified reductions (automatic symmetry and Class-A projections) and explicit `-optimize` checking write standalone Lean 4
 source (`crates/tlx-cli/src/proofs.rs`) before state exploration begins. Output paths (`-proofdir`
 or `$TLX_CACHE/proofs` / `~/.cache/tlx/proofs`, with private per-user fallback) and write-failure
 exit behavior are documented in

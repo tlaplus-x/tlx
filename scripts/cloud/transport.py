@@ -18,10 +18,9 @@ import time
 import urllib.request
 
 from tlxlib import fmt_secs
-from cloud import deadline as request_deadline
 from cloud.config import (
     AccountError, InfraError, KEY_FILE, TERMINAL_STATES,
-    log, no_proxy_env, warning,
+    bound as deadline_bound, log, no_proxy_env, remaining as request_remaining, warning,
 )
 
 CLI_TIMEOUT = 120
@@ -40,7 +39,7 @@ def capture_json(cmd, *, env, missing, error):
     subprocess.run kills and waits for the child when its 120s deadline expires.
     """
     try:
-        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=request_deadline.remaining(CLI_TIMEOUT))
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=request_remaining(CLI_TIMEOUT))
     except FileNotFoundError as e:
         raise AccountError(missing) from e
     except subprocess.TimeoutExpired as e:
@@ -408,7 +407,7 @@ def direct_public_ip():
     direct = urllib.request.build_opener(urllib.request.ProxyHandler({}), _IPv4HTTPSHandler())
     for url in IP_ECHO_URLS:
         try:
-            with direct.open(url, timeout=request_deadline.remaining(10)) as r:
+            with direct.open(url, timeout=request_remaining(10)) as r:
                 text = r.read().decode(errors="replace")
             if m := re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", text):
                 return m.group(1)
@@ -429,23 +428,28 @@ def active_launch_leftovers(instances, launched_ids):
 def terminate_until_gone(provider, m, deadline=None, sleep=None, monotonic=None):
     """Terminate instance `m`, retrying terminate until the provider no longer
     reports it, or `deadline` (monotonic) passes; a network failure is retried
-    instead of raised. On timeout an explicit LEFTOVER line with the manual
-    command is printed (HARNESS-09), so a local outage cannot silently leave a
-    billed instance. Returns True when the instance is gone."""
+    instead of raised. The provider's own polling loop runs under the same
+    deadline. On timeout an explicit LEFTOVER line with the manual command is
+    printed (HARNESS-09), so a local outage cannot silently leave a billed
+    instance. Returns True when the instance is gone."""
     sleep = time.sleep if sleep is None else sleep
     monotonic = time.monotonic if monotonic is None else monotonic
     hint = provider.terminate_hint(m)
     if deadline is None:
         deadline = monotonic() + NETWORK_RETRY_SECS
-    while True:
+    for _ in range(NETWORK_RETRY_SECS // 5):
+        if monotonic() >= deadline:
+            break
         try:
-            if provider.terminate(m):
-                return True
+            with deadline_bound(deadline, now=monotonic):
+                if provider.terminate(m):
+                    return True
         except Exception as e:  # noqa: BLE001 - a transient failure is retried below
             if not is_network_error(e):
                 raise
             warning(f"terminate {m.id}: {e}")
         if monotonic() >= deadline:
-            print(f"LEFTOVER INSTANCE {m.id} {m.region}: terminate with\n    {hint}\n", flush=True)
-            return False
+            break
         sleep(5)
+    print(f"LEFTOVER INSTANCE {m.id} {m.region}: terminate with\n    {hint}\n", flush=True)
+    return False

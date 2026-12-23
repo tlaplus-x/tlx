@@ -1,6 +1,6 @@
 """Bounded state-variable shapes and their membership predicates."""
 import math
-from modelcheck.fuzz_expr.constants import FIELDS, MVS, STRS
+from modelcheck.fuzz_expr.node import FIELDS, MVS, STRS
 from modelcheck.fuzz_expr.exprtypes import BOOL, INT, MV, STR
 
 

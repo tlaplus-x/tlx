@@ -39,7 +39,6 @@ class DifftestStorage(unittest.TestCase):
     def test_updates_merge_at_publication_instead_of_replaying_old_snapshot(self):
         atomic_json_replace(self.path, {'old': {'ok': True}})
         def execute(*args):
-            # Another run publishes after this driver read its --failed snapshot.
             locked_json_update(self.path, lambda d: d.update(old={'ok': False}, concurrent={'ok': True}))
             return self.verdict
         with patch.object(difftest, 'run_tlx', side_effect=execute):
@@ -82,9 +81,6 @@ if os.path.basename(sys.argv[2]) not in {silent!r}:
                 call, = [json.loads(line) for line in log.read_text().splitlines()]
                 self.assertEqual(call['argv'], [binary, 'check', str(self.root / 'A.tla'), '-config',
                                                 str(self.root / 'A.cfg'), '-workers', '1', '-tlc', '-interp'])
-                # (The run starts in the spec's own directory, as the TLC oracle
-                # does - not in the driver's: a relative input of the spec
-                # resolves next to it, see tlxlib.model_cwd.)
                 self.assertEqual(os.path.realpath(call['cwd']), os.path.realpath(str(self.root)))
                 self.assertIn('TLX_CLASSPATH', call['env'])
                 self.assertEqual(call['exit'], 0)
@@ -97,7 +93,7 @@ if os.path.basename(sys.argv[2]) not in {silent!r}:
         self.assertEqual(report['counts']['error'], 1)
         self.assertEqual(len(log.read_text().splitlines()), 2)
         empty = self.invoke({}, binary)
-        self.assertEqual(empty['exit_code'], 1)
+        self.assertEqual(empty['exit_code'], 2)
         self.assertIn('zero selected cases', empty['errors'])
         self.assertEqual(len(log.read_text().splitlines()), 2)
 

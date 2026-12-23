@@ -5,14 +5,7 @@ from benchmarking import models as bench_models, machine as bench_machine
 from benchmarking import legacy, runner, tlcbase
 from benchmarking.commands import ab as ab_pass, run as run_pass, scale as scale_pass
 from benchmarking.report import compare_runs, counts_check, scale_counts
-import argparse
-import contextlib
-import io
-import json
-import os
-import subprocess
-import sys
-import tempfile
+import argparse, contextlib, io, json, os, subprocess, sys, tempfile
 from pathlib import Path
 import unittest
 from unittest import mock
@@ -57,7 +50,6 @@ class HogPolicy(unittest.TestCase):
             with self.subTest(hog=hog):
                 with self.assertRaisesRegex(SystemExit, "STOP: local --hog is refused") as refused:
                     self.main(hog, "0")
-                # A refusal names the rule and the way out, not just "no".
                 self.assertIn("cloud_verify.py", str(refused.exception))
 
     def test_a_refusal_starts_no_measurement(self):
@@ -86,11 +78,7 @@ class BenchBudget(unittest.TestCase):
                                stats=False, hog=0, interp=False, no_warmup=False)
         result = dict(result='success', distinct=3, generated=4, depth=2,
                       wall_s=1, cpu_s=1, maxrss_mib=1, compatibility=True)
-        with patch.object(ab_pass.os, 'access', return_value=True), \
-             patch.object(bench_models, 'oracle', return_value={'A': {'id': 'A'}}), \
-             patch.object(bench_models, 'bench_flags', return_value=[]), \
-             patch.object(runner, 'tlx', return_value=result) as run, \
-             patch.object(ab_pass, '_ab_summary') as summary, contextlib.redirect_stdout(io.StringIO()):
+        with self._ab_ready(result) as (run, _), patch.object(ab_pass, '_ab_summary') as summary:
             bench.cmd_ab(args)
         self.assertEqual(run.call_count, 6)  # two warmups plus two interleaved rounds
         for call in run.call_args_list:
@@ -110,10 +98,17 @@ class BenchBudget(unittest.TestCase):
         return {**dict(result='success', distinct=3, generated=4, depth=2, wall_s=1, cpu_s=1,
                        maxrss_mib=1, compatibility=True, exit=0), **changes}
 
+    @contextlib.contextmanager
+    def _ab_ready(self, result=None, oracle=None):
+        with patch.object(ab_pass.os, 'access', return_value=True), \
+             patch.object(bench_models, 'oracle', return_value=oracle or {'A': {'id': 'A'}}), \
+             patch.object(ab_pass, 'load_records', return_value=[]), \
+             patch.object(bench_models, 'bench_flags', return_value=[]), \
+             patch.object(runner, 'tlx', return_value=self._sample() if result is None else result) as run, \
+             contextlib.redirect_stdout(io.StringIO()) as output:
+            yield run, output
+
     def test_measured_costs_uses_recorded_history_for_this_mode_and_workers(self):
-        # c-r09/c-d09: deadline admission must reserve what a named model really
-        # cost here, in the mode and worker count this pass measures, not another
-        # tool's estimate. TLC rows and unfinished runs are not history.
         def rec(model, mode, workers, result, wall, tool='tlx'):
             return {'tool': tool, 'model': model, 'mode': mode, 'workers': workers,
                     'counts': {'result': result}, 'metrics': {'wall_s': wall}}
@@ -131,10 +126,6 @@ class BenchBudget(unittest.TestCase):
             self.assertEqual(ab_pass.measured_costs([], 1, '-compile'), {})
 
     def test_warmup_failure_censors_timeouts_and_normal_verdicts_only(self):
-        # bpa-abi: an exit-101 panic printed `unknown/None` and looked like a
-        # missing performance sample; a crash or a non-timeout unknown must stop
-        # the pass, while a censored timeout, a normal verdict and a missing exit
-        # on a normal verdict must not.
         fail = ab_pass._ab_warmup_failure
         self.assertIsNone(fail('M', 'new', {'result': 'timeout', 'wall_s': 5}))
         self.assertIsNone(fail('M', 'new', {'result': 'skipped', 'wall_s': 5}))
@@ -150,8 +141,6 @@ class BenchBudget(unittest.TestCase):
         self.assertIn('unknown', unknown)
 
     def test_ab_backend_declaration_must_select_it_for_every_binary(self):
-        # c-m05: a declared backend that a binary's environment does not select
-        # would time (and warm) another backend; the pass refuses to start.
         args = self._ab_args(env=['new:TLX_JIT=0'], backend='c')
         with patch.object(ab_pass.os, 'access', return_value=True), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(SystemExit) as caught:
@@ -165,38 +154,21 @@ class BenchBudget(unittest.TestCase):
                 bench.cmd_ab(self._ab_args(bin_rev=['ghost=deadbeef']))
         args = self._ab_args(bin_rev=['new=deadbeef'])
         summary = {'A#old': {'complete': True}, 'A#new': {'complete': True}}
-        with patch.object(ab_pass.os, 'access', return_value=True), \
-             patch.object(bench_models, 'oracle', return_value={'A': {'id': 'A'}}), \
-             patch.object(ab_pass, 'load_records', return_value=[]), \
-             patch.object(bench_models, 'bench_flags', return_value=[]), \
-             patch.object(runner, 'tlx', return_value=self._sample()), \
-             patch.object(ab_pass, '_ab_summary', return_value=summary) as reported, \
-             contextlib.redirect_stdout(io.StringIO()):
+        with self._ab_ready(), patch.object(ab_pass, '_ab_summary', return_value=summary) as reported:
             self.assertEqual(bench.cmd_ab(args), 0)
         self.assertEqual(reported.call_args.kwargs['bin_revs'], {'new': 'deadbeef'})
         self.assertEqual(reported.call_args.kwargs['backend'], '')
 
     def test_ab_incomplete_pass_exits_nonzero_and_names_the_model(self):
-        # c-r05/c-r09: a named model without a complete sample set (a skipped or
-        # crashed round) is not a green pass.
         args = self._ab_args(models='A,B', no_warmup=True)
         summary = {'A#old': {'complete': True}, 'A#new': {'complete': True},
                    'B#old': {'complete': True}, 'B#new': {'complete': False}}
-        with patch.object(ab_pass.os, 'access', return_value=True), \
-             patch.object(bench_models, 'oracle', return_value={'A': {'id': 'A'}, 'B': {'id': 'B'}}), \
-             patch.object(ab_pass, 'load_records', return_value=[]), \
-             patch.object(bench_models, 'bench_flags', return_value=[]), \
-             patch.object(runner, 'tlx', return_value=self._sample()), \
-             patch.object(ab_pass, '_ab_summary', return_value=summary), \
-             contextlib.redirect_stdout(io.StringIO()) as output:
+        with self._ab_ready(oracle={'A': {'id': 'A'}, 'B': {'id': 'B'}}) as (_, output), \
+             patch.object(ab_pass, '_ab_summary', return_value=summary):
             self.assertEqual(bench.cmd_ab(args), 1)
         self.assertIn('ab incomplete: B', output.getvalue())
 
     def test_ab_summary_returns_the_mapping_that_carries_completeness(self):
-        # c-r05: cmd_ab reads 'complete' out of this mapping to decide the pass
-        # verdict, so the printed and the returned summary must be one object.
-        # A helper that only printed it (returning None) turned that check into a
-        # TypeError, and no owned test noticed - the regression lived here.
         args = self._ab_args()
         args.tlc_baseline = None
         args.out = None
@@ -214,13 +186,8 @@ class BenchBudget(unittest.TestCase):
 
     def test_ab_warmup_crash_stops_the_pass(self):
         args = self._ab_args()
-        with patch.object(ab_pass.os, 'access', return_value=True), \
-             patch.object(bench_models, 'oracle', return_value={'A': {'id': 'A'}}), \
-             patch.object(ab_pass, 'load_records', return_value=[]), \
-             patch.object(bench_models, 'bench_flags', return_value=[]), \
-             patch.object(runner, 'tlx', return_value=self._sample(result='unknown', exit=101,
-                                                                  raw={'output': 'boom\n', 'exit': 101})), \
-             contextlib.redirect_stdout(io.StringIO()) as output:
+        crash = self._sample(result='unknown', exit=101, raw={'output': 'boom\n', 'exit': 101})
+        with self._ab_ready(crash) as (_, output):
             with self.assertRaises(SystemExit) as caught:
                 bench.cmd_ab(args)
         self.assertIn('ab aborted', str(caught.exception))
@@ -281,7 +248,6 @@ class BenchBudget(unittest.TestCase):
         self.assertLessEqual(run.call_args.kwargs['timeout'], 60)
 
     def test_prelaunch_refreshes_the_binary_before_the_timed_smoke(self):
-        # A rebuild inside the 60 s smoke timed out (2026-10-07): it runs first, untimed.
         order = []
         ok = SimpleNamespace(returncode=0, stdout='', stderr='')
         with patch.object(bench_smoke.subprocess, 'run', side_effect=lambda *a, **k: (order.append('smoke'), ok)[1]):
@@ -430,11 +396,6 @@ class BenchBudget(unittest.TestCase):
         self.assertEqual([row['remaining_s'] for row in b.skipped], [0.0, 0.0, 1.0])
 
     def test_a_key_with_no_known_cost_reserves_only_what_is_left(self):
-        # 2026-10-10: a key with neither a measurement nor an estimate reserved
-        # its whole --timeout, so a --deadline-min shorter than one timeout
-        # skipped every key of the pass (the TLC baseline lanes reported nothing
-        # but deadline skips for a budget their keys could each have fitted in
-        # seconds). A hard timeout is an upper bound, not an expected cost.
         now = [0.0]
         with patch.object(budget.time, 'monotonic', side_effect=lambda: now[0]):
             b = budget.Budget(30)                                   # 1800 s
@@ -453,8 +414,8 @@ class BenchBudget(unittest.TestCase):
         with patch.object(budget.time, 'monotonic', side_effect=lambda: now[0]):
             budget.configure(argparse.Namespace(deadline_min=5))
             with tempfile.TemporaryDirectory() as tmp, \
+                 patch.object(bench_liveness, 'run_git', return_value=mock.Mock(stdout='')), \
                  patch.object(bench_liveness.subprocess, 'run') as run, \
-                 patch.object(bench_liveness.subprocess, 'check_output', return_value=''), \
                  patch.object(bench_liveness.Path, 'glob', side_effect=lambda pattern: [mock.Mock()]):
                 run.return_value = mock.Mock(returncode=0)
                 probe = bench_liveness.probe(Path(tmp), 'rev0', 'before')
@@ -486,7 +447,7 @@ class BenchBudget(unittest.TestCase):
             with patch.object(bench_liveness, 'probe', side_effect=lambda d, rev, name: Path(f'/fake/{name}')), \
                  patch.object(bench_liveness, 'measure', side_effect=measure), \
                  patch.object(bench_liveness, 'parse', return_value={'result': 'liveness failure', 'distinct': 4}), \
-                 patch.object(bench_liveness.subprocess, 'check_output', return_value='rev-after'), \
+                 patch.object(bench_liveness, 'run_git', return_value=mock.Mock(stdout='rev-after')), \
                  patch.object(legacy, 'ingest'), contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(SystemExit) as raised:
                     bench_liveness.run(args)
@@ -533,10 +494,8 @@ class BenchBudget(unittest.TestCase):
                          ['sample 1: result or distinct differs from TLC'])
         self.assertEqual(run_pass.run_problems([ok, ok, dead], ref, mode='compile', workers=1),
                          ['result or distinct differs from TLC'])
-        # Every sample failing the same way is still one aggregate problem.
         self.assertEqual(run_pass.run_problems([dead, dead], ref, mode='compile', workers=1),
                          ['result or distinct differs from TLC'])
-        # A reduced default-mode sample is the positive case, not a problem.
         reduced = {'result': 'success', 'distinct': 2, 'compatibility': False}
         self.assertEqual(run_pass.run_problems([{**reduced, 'distinct': 1}, reduced], ref, mode='default', workers=1), [])
 
@@ -550,23 +509,16 @@ class BenchBudget(unittest.TestCase):
         self.assertEqual([s['result'] for s in rec['samples']], ['success', 'deadlock', 'success'])
         self.assertEqual(rec['problems'], ["sample 2: result 'deadlock', expected 'success'"])
         self.assertEqual(scale_counts({'tlx': {'1': rec}, 'tlc': ref}), '✗')
-        # An unfinished repeat neither counts nor fails (the existing gate).
         rec = scale_pass.scale_runs([{**good, 'result': 'timeout', 'distinct': None}, good])
         self.assertNotIn('problems', rec)
         self.assertEqual(scale_counts({'tlx': {'1': rec}, 'tlc': ref}), '✓')
-        # A budget skip has no counts either, so it is not the reference the
-        # earlier repeats are held to (and not a disagreement).
         rec = scale_pass.scale_runs([good, {**good, 'result': 'skipped', 'distinct': None}])
         self.assertNotIn('problems', rec)
-        # A repeat that ended in a checker error is a disagreement, and an error
-        # is never the reference of the others.
         rec = scale_pass.scale_runs([good, {**good, 'result': 'error', 'distinct': None}])
         self.assertEqual(rec['problems'], ["sample 2: result 'error', expected 'success'"])
-        # Repeats that all fail the same way stay one aggregate failure.
         rec = scale_pass.scale_runs([dead, dead])
         self.assertNotIn('problems', rec)
         self.assertEqual(scale_counts({'tlx': {'1': rec}, 'tlc': ref}), '✗')
-        # No finished run at all: nothing to compare, nothing to report.
         rec = scale_pass.scale_runs([{**good, 'result': 'timeout', 'distinct': None}] * 2)
         self.assertNotIn('problems', rec)
 
@@ -625,7 +577,6 @@ class BenchBudget(unittest.TestCase):
             parsed = tlc.parse(note + '\nModel checking completed. No error has been found.\n', 1, 0)
             self.assertEqual(parsed['result'], 'compile failure')
             self.assertIn(note, parsed['error'])
-        # Region-level fallbacks are expected, and must remain usable.
         parsed = tlc.parse('compile: layout miss checking temporal properties; checking them with the interpreter\n'
                            'Model checking completed. No error has been found.\n', 1, 0)
         self.assertEqual(parsed['result'], 'success')
@@ -647,7 +598,6 @@ class BenchBudget(unittest.TestCase):
             budget.balance_slices(['a'], 2, lambda _: -1.0)
         with self.assertRaises(ValueError):
             budget.balance_slices(['a'], 2, lambda _: float('nan'))
-        # tlcbase_slices delegates directly to balance_slices.
         ms = {'M1': {'tlc': {'wall_s': 100}}, 'M2': {'tlc': {'wall_s': 60}}, 'M3': {'tlc': {'wall_s': 50}}}
         self.assertEqual(tlcbase.tlcbase_slices(ms, 2, 1800, [1]), [['M1'], ['M2', 'M3']])
 

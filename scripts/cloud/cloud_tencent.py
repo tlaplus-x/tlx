@@ -63,8 +63,9 @@ Safety rules:
 """
 import base64, datetime, hashlib, json, os, re, time, uuid
 
-from cloud.config import AccountError, CloudStop, current_owner, stop_code, warning, InfraError, KEY_FILE, Offer, ProviderQuotaFull, SkipOffer, SlotHolder, auto_release_time, cloud_identity, log
-from cloud.transport import capture_json, cli_env as transport_env, direct_public_ip
+from cloud.config import AccountError, CloudStop, current_owner, stop_code, warning, InfraError, KEY_FILE, Offer, ProviderQuotaFull, SkipOffer, SlotHolder, auto_release_time, cloud_identity, log, sleep_provider
+from cloud.protocol import classify_instance_state, identity_mismatch, next_cidr, wait_until_running
+from cloud.transport import RetryClock, capture_json, cli_env as transport_env, direct_public_ip
 from cloud.staging import ubuntu_packages_script, ubuntu_java_script
 from cloud import sgpolicy
 from cloud import cloud_tencent_selfterm as selfterm
@@ -148,13 +149,8 @@ FATAL_HINTS = {
 }
 # RunInstances' answer when the role does not exist or the sub-user may not pass it.
 ROLE_REFUSED = "AuthFailure.CamRoleNameAuthenticateFailed"
-# Re-exported compatibility names owned by cloud_tencent_selfterm.
-SELFTERM_FILE = selfterm.SELFTERM_FILE
-SELFTERM_PATH = selfterm.SELFTERM_PATH
-SELFTERM_UNIT = selfterm.SELFTERM_UNIT
 SHUTDOWN_GRACE = selfterm.SHUTDOWN_GRACE
 DEADLINE_TAG = selfterm.DEADLINE_TAG
-DEADLINE_SLACK = selfterm.DEADLINE_SLACK
 # InstanceState values that mean the instance cannot be ssh'ed into any more
 # (instance_state, cloud/allowlist.py): gone for good, or not running.
 GONE_STATES = ("TERMINATED", "TERMINATING", "LAUNCH_FAILED")
@@ -263,7 +259,6 @@ def user_data(max_minutes, role):
 
 
 deadline = selfterm.deadline
-expired = selfterm.expired
 
 
 class TencentProvider:
@@ -294,6 +289,7 @@ class TencentProvider:
         self._unit_price = {}    # (zone, itype) -> on-demand price per hour (the spot bid cap)
         self._images = {}
         self._role = None        # the selfterm_role or "" (no role), once looked up
+        self.clock = RetryClock()
         self.role_note = ""
         identity()
 
@@ -322,7 +318,7 @@ class TencentProvider:
         except TencentError as e:
             raise AccountError(f"tccli profile {want['profile']!r}: {e}") from e
         if ident.get("Arn") != want["arn"]:
-            raise AccountError(f"cloud_verify: tccli profile {want['profile']!r} is {ident.get('Arn')}, expected {want['arn']}; aborting")
+            raise AccountError(identity_mismatch("tccli", want["profile"], ident.get("Arn"), want["arn"]))
         return f"{ident['Arn']} ({ident.get('Type')})"
 
     def balance(self):
@@ -500,7 +496,7 @@ class TencentProvider:
             if s.get("Zone") == zone:
                 return s["SubnetId"]
         used = {s["CidrBlock"] for s in subnets}
-        cidr = next(c for c in (f"172.16.{i}.0/24" for i in range(256)) if c not in used)
+        cidr = next_cidr(used)
         sn = tccli("vpc", "CreateSubnet", region, VpcId=vpc, SubnetName=f"tlx-verify-{zone}", CidrBlock=cidr, Zone=zone,
                    Tags=TAGS)["Subnet"]["SubnetId"]
         log(f"created subnet {sn} ({cidr}) in {zone}")
@@ -583,13 +579,9 @@ class TencentProvider:
         no group is created, nothing is opened to 0.0.0.0/0 and another
         owner's group is never touched. Returns a line describing what is
         allowed now."""
-        sg = self.find_security_group(m.region)
-        if not sg:
-            raise InfraError(f"security group {SG_NAME} does not exist in {m.region}; create it before ssh can work")
+        sg = sgpolicy.require_ssh_group(self.find_security_group(m.region), m.region, SG_NAME)
         change, _ = self.ssh_group_ingress(m.region, sg, ips, recovery=True)
-        missing = change.missing
-        return (f"security group {sg}: ssh allowed from {', '.join(ips)} "
-                + (f"({len(missing)} new rule(s))" if missing else "(rules already present)"))
+        return sgpolicy.allow_ssh_note(sg, ips, change)
 
     def allow_hint(self, m, ips):
         """The exact tccli call that would allow `ips` into this project's own
@@ -847,26 +839,17 @@ class TencentProvider:
         """'running', 'stopped' or 'gone' (see cloud/allowlist.py): whether an
         ssh failure is the instance's fault or the allowlist's."""
         inst = self.describe(m.region, m.id)
-        if not inst:
-            return "gone"
-        state = inst.get("InstanceState")
-        if state in GONE_STATES:
-            return "gone"
-        return "stopped" if state in STOPPED_STATES else "running"
+        return classify_instance_state(inst, (inst or {}).get("InstanceState"), GONE_STATES, STOPPED_STATES)
 
     def wait_ready(self, m):
-        for _ in range(100):
+        def observe():
             inst = self.describe(m.region, m.id)
-            if inst and inst["InstanceState"] == "RUNNING":
-                ips = inst.get("PublicIpAddresses") or []
-                if not ips:
-                    raise InfraError("the instance has no public IP")
-                m.ip = ips[0]
-                return
-            if inst and inst["InstanceState"] in ("LAUNCH_FAILED", "SHUTDOWN", "TERMINATING"):
-                raise InfraError(f"{m.id} is {inst['InstanceState']}")
-            time.sleep(3)
-        raise InfraError(f"{m.id} did not reach RUNNING")
+            if not inst:
+                return None
+            ips = inst.get("PublicIpAddresses") or []
+            return inst.get("InstanceState"), (ips[0] if ips else None)
+
+        wait_until_running(self, m, observe, ("RUNNING",), GONE_STATES + STOPPED_STATES, "RUNNING")
 
     def terminate_hint(self, m):
         return f"tccli cvm TerminateInstances --profile {identity()['profile']} --region {m.region} --InstanceIds '[\"{m.id}\"]'"
@@ -883,17 +866,16 @@ class TencentProvider:
                 if e.fatal or stop_code(str(e)) == 20:
                     raise InfraError(f"TerminateInstances refused: {e}" + (f" -- {e.hint}" if e.hint else ""), stop_code(str(e))) from e
                 warning(f"TerminateInstances failed ({e}), retrying")
-                time.sleep(5)
+                sleep_provider(self, 5)
         else:
             return False
         for _ in range(20):
             inst = self.describe(m.region, m.id)
-            if not inst or inst["InstanceState"] in ("SHUTDOWN", "TERMINATING"):
+            if not inst or inst.get("InstanceState") in ("TERMINATED", "LAUNCH_FAILED"):
                 log(f"terminated {m.id}" + (f" ({inst['InstanceState']})" if inst else ""))
                 return True
-            time.sleep(3)
-        log(f"terminating {m.id} (state: {inst['InstanceState']})")
-        return True
+            sleep_provider(self, 3)
+        return False
 
     def tagged(self, region, owner=None):
         """DescribeInstances' entries of the instances tagged tlx-project=tlx in `region`."""

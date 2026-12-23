@@ -14,10 +14,6 @@ NAME = re.compile(r"\bTLX_[A-Z0-9_]+\b")
 DECLARATION = re.compile(r'(?<![\w.])(?:Knob::new|flag|flag_on|num|opt_num|text)\(\s*"(TLX_[A-Z0-9_]+)"')
 
 
-def git(root, *args):
-    return run_git(*args, cwd=root, text=False, check=True).stdout
-
-
 def blank_rust_comments(text):
     """Blank Rust comments, preserving offsets and line numbers."""
     pieces, last = [], 0
@@ -59,7 +55,7 @@ def index_texts(root, names):
 
 def check(root=ROOT, staged=False):
     root = Path(root)
-    names = git(root, "ls-files", "-z", "--", "crates", "scripts").decode().split("\0")
+    names = run_git("ls-files", "-z", "--", "crates", "scripts", cwd=root, text=False, check=True).stdout.decode().split("\0")
     names = [name for name in names if name and (name.endswith((".rs", ".py", ".sh")) or name == ALLOWLIST)]
     if staged:
         texts = index_texts(root, names)

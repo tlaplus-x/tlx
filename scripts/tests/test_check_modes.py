@@ -31,11 +31,9 @@ class CheckModes(unittest.TestCase):
         self.assertIn('-tlc', command)
 
     def test_other_tools_that_take_a_check_subcommand_are_not_tlx(self):
-        # The feature-matrix gate step runs `cargo check` (2026-10-07).
         for program in ('"cargo"', '"git"'):
             code = 'def run(j):\n return [' + program + ', "check", "--workspace", "-j", j]'
             self.assertEqual(check_modes.findings('driver.py', code), [])
-        # The binary may be spelled as a path; then the mode is still required.
         for program in ('"tlx"', '"/tmp/target/release/tlx"', 'binary'):
             code = 'def run(binary):\n return [' + program + ', "check", "Spec.tla"]'
             self.assertTrue(check_modes.findings('driver.py', code), program)
@@ -61,8 +59,6 @@ class CheckModes(unittest.TestCase):
             self.assertIn(os.path.join("scripts", "modelcheck", "driver.py"), problems[0])
 
     def test_sources_collects_nested_modules(self):
-        # The collection (before/after) proof for a package move: a module under
-        # scripts/<package>/ is collected once its directory is a package.
         root = Path(__file__).resolve().parents[2]
         collected = {str(p.relative_to(root)) for p in check_modes.sources(root)}
         self.assertIn(os.path.join("scripts", "verify.py"), collected)

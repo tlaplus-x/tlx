@@ -545,7 +545,7 @@ An incomplete key still keeps one row, the strongest record of why it has none: 
 measured at a longer bound outranks a shorter one, otherwise the newer record is the current
 evidence, and a completed measurement supersedes either - so re-running a key at a longer
 timeout replaces the shorter bound it outgrew instead of leaving a stale row behind.
-`cached_tlc` shares this strongest-evidence persistence with `seed_baselines`, so non-reusable
+`cached_tlc` shares this strongest-evidence persistence with its store import, so non-reusable
 `timeout` and `error` runs are persisted when no stronger record exists for that key.
 `tlcbase --missing` inspects the stored row for each key and skips already-bounded timeouts
 (`wall_s` at least the model's target timeout) and stored TLC errors, reporting counts of

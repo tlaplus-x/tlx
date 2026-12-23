@@ -25,25 +25,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import spectest  # noqa: E402
 from modelcheck.fuzz_spec import artifacts  # noqa: E402
-from modelcheck.results import must  # noqa: E402
+from tracecheck import must  # noqa: E402
 from tlxlib import ROOT, no_foreign_home  # noqa: E402
 
 DIRS = [spectest.THIRD_PARTY, os.path.realpath(ROOT), ROOT]
 SPECS_TLC = Path(ROOT) / "tests/specs/tlc"
 FUZZ_TLC = Path(ROOT) / "tests/fuzz/specs/tlc"
 
-# Two patterns, because two things are being refused. A recorded artifact may
-# carry no account name at all: the trees that hold them (tests/, docs/) are
-# scanned for a home prefix, where a source file may legitimately hold a made-up
-# one (`/home/u/...` in a fixture, `/root/...` in the cloud protocol). A home
-# prefix anywhere in the compared tree is the privacy leak itself. It is
-# assembled rather than written out so that this file - which the scan reads
-# like any other - does not carry the string it refuses.
 ARTIFACT_HOME = re.compile(r"/(?:Users|home|root)/[A-Za-z0-9._-]+/")
 HOME_PREFIX = re.compile(os.sep + "Users" + os.sep)
 
-# The spec directory a fuzz finding is recorded in, as an absolute path outside
-# the checkout - built from parts for the same reason.
 RECORDING_MACHINE = os.path.join(os.sep, "Users", "someone", "work")
 
 JAR_LINE = ("Parsing file <tmp>/SequencesExt.tla "
@@ -64,8 +55,6 @@ class JarPaths(unittest.TestCase):
         self.assertEqual(spectest.normalize(JAR_LINE.format(root="/somewhere/else"), DIRS), NORMALIZED_JAR_LINE)
 
     def test_two_checkouts_record_the_same_golden(self):
-        # The portability the rule buys: the same run recorded on the recording
-        # machine and on one whose third_party lives elsewhere normalizes equal.
         self.assertEqual(spectest.normalize(JAR_LINE.format(root=os.path.realpath(ROOT)), DIRS),
                          spectest.normalize(JAR_LINE.format(root="/opt/shared"), DIRS))
 
@@ -82,17 +71,12 @@ class JarPaths(unittest.TestCase):
         self.assertEqual(spectest.normalize(NORMALIZED_JAR_LINE, DIRS), NORMALIZED_JAR_LINE)
 
     def test_an_include_directory_is_normalized_too(self):
-        # The `-I` modules TLC finds are plain files, not jar entries, so the
-        # directory rule - not the jar rule - has to cover them. TLC prints the
-        # resolved path, which for the shared third_party is the symlink target.
         include = os.path.realpath(os.path.join(ROOT, "third_party"))
         out = spectest.normalize(f"Parsing file {include}/apalache/Apalache.tla", DIRS)
         self.assertEqual(out, "Parsing file <dir>/apalache/Apalache.tla")
         self.assertEqual(spectest.normalize(out, DIRS), out)
 
     def test_a_normalized_line_keeps_the_module_it_names(self):
-        # The placeholder replaces the directory, not the fact: which module a jar
-        # supplied is what the line is for.
         self.assertTrue(NORMALIZED_JAR_LINE.endswith("!/SequencesExt.tla)"))
         self.assertEqual(spectest.normalize(NORMALIZED_JAR_LINE, DIRS), NORMALIZED_JAR_LINE)
 
@@ -103,9 +87,6 @@ class FuzzSpecPath(unittest.TestCase):
     name = "FzHeterogeneousFilterErrorCounts"
 
     def test_the_spec_line_is_normalized_wherever_it_was_recorded(self):
-        # A finding is published from the shrinker's scratch directory, which is
-        # not the directory the oracle output was recorded in: the spec's own
-        # line has to be placed by name, not by replacing `d`.
         raw = (f"Parsing file /other/worktree/target/findings/{self.name}/{self.name}.tla\n"
                f"Parsing file <tmp>/Folds.tla (jar:file:/elsewhere/community/modules.jar!/Folds.tla)\n")
         out = artifacts.normalize(raw, "/nonexistent", self.name)
@@ -173,10 +154,6 @@ class SourcesCarryNoHome(unittest.TestCase):
         self.assertEqual(self.scan(("tests", "docs"), ARTIFACT_HOME), [])
 
     def test_the_patterns_see_a_recorded_path(self):
-        # The direction that makes a clean result mean something: both patterns
-        # match the shape the goldens carried (the artifact scan reported 75 of
-        # them before they were re-normalized), and neither matches a normalized
-        # line.
         recorded = f"Parsing file {RECORDING_MACHINE}/Spec.tla\n"
         self.assertTrue(HOME_PREFIX.search(recorded))
         self.assertTrue(ARTIFACT_HOME.search(recorded))
@@ -207,8 +184,6 @@ class ComparisonStillFails(unittest.TestCase):
         self.assertNotEqual((before["result"], before["violated"]), (after["result"], after["violated"]))
 
     def test_the_committed_goldens_are_already_normalized(self):
-        # The re-normalized goldens are not a second dialect: applying each
-        # recorder's own normalizer to a committed golden is a no-op on it.
         for path in sorted(SPECS_TLC.glob("*.out")):
             with self.subTest(golden=path.name):
                 self.assertEqual(spectest.normalize(path.read_text(), DIRS), path.read_text())

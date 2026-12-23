@@ -58,18 +58,12 @@ class MigrateWithoutAStore(unittest.TestCase):
                          'the failure path wrote into the tree it refused')
 
     def test_a_store_directory_without_its_manifest_is_refused_the_same_way(self):
-        # A partial copy of the store is not a store: the manifest is the file
-        # every reader of it starts from, and migration cannot render the report
-        # from rows whose suite it does not have either. The directory is the
-        # user's; a refusal does not fill it in.
         (self.root / 'bench').mkdir()
         self.assert_refused()
         self.assertEqual(sorted(p.name for p in (self.root / 'bench').iterdir()), [],
                          'the failure path wrote into the store directory it refused')
 
     def test_a_root_that_has_the_store_still_migrates_it(self):
-        # The control: the guard refuses an input that is absent, not the
-        # transaction. Without this, refusing everything would pass the cases above.
         (self.root / 'bench').mkdir()
         (self.root / 'bench/suite.json').write_text(json.dumps({'models': []}))
         (self.root / 'bench/a.json').write_text(json.dumps(
@@ -91,8 +85,6 @@ class LayoutWithoutABinary(unittest.TestCase):
         with contextlib.redirect_stdout(out), \
              self.assertRaisesRegex(SystemExit, 'layout needs at least one --bin'):
             bench.cmd_layout(args)
-        # Refused before the header, the model resolution and any run: the empty
-        # list used to be reached after all three (the header was printed).
         self.assertEqual(out.getvalue(), '')
 
 

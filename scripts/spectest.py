@@ -85,9 +85,10 @@ import tempdirs
 
 import argparse, concurrent.futures, difflib, itertools, json, os, re, shutil, subprocess, sys, threading, time
 
-from modelcheck.results import must, layout_free  # re-export for existing driver consumers
+from tracecheck import must, layout_free
 from modelcheck.structure import has_view_or_symmetry
 from contract import compare as compare_contract
+from harness.storage import locked_json_update
 from tlxlib import CaseResult, add_result_args, finish_cases, case_summary, judge_case, load_expected_cases, ROOT, add_profile_args, build_tlx, profile_of, run_proc, parity_args, parity_env, tlx_env, no_foreign_home
 SPECS = os.path.join(ROOT, "tests", "specs")
 NATIVE_MISSING = ("native code disabled:", "C build failed, keeping the JIT code:")
@@ -252,10 +253,6 @@ def run_specs(a, names, binary):
     workers = extra_workers(extra)
     jobs = max(1, getattr(a, "jobs", 1))
     exp_path = os.path.join(SPECS, "expected.json")
-    expected = {}
-    if os.path.exists(exp_path):
-        with open(exp_path) as source:
-            expected = json.load(source)
     # Each worker thread gets its own private copy of the spec directory so specs
     # that write files next to themselves (e.g. RS3-RS5) never race with another
     # worker or another spectest process in the same checkout.
@@ -280,7 +277,7 @@ def run_specs(a, names, binary):
             validated = json.load(source)
     validated_before = dict(validated)
     validated_lock = threading.Lock()
-    results, notes = [], {}
+    results, notes, updates = [], {}, {}
     entries = load_expected_cases()
     suite = a.suite or ("spectest-default" if getattr(a, "default_mode", False) else "spectest-compile" if "-compile" in extra else "spectest")
     if not a.suite and workers != 1:
@@ -372,21 +369,20 @@ def run_specs(a, names, binary):
                 pool.shutdown(wait=True)
         for n, case, expected_entry, note, lines_out in outcomes:
             if expected_entry is not None:
-                expected[n] = expected_entry
+                updates[n] = expected_entry
             if note is not None:
                 notes[note] = notes.get(note, 0) + 1
             results.append(case)
             for line in lines_out:
                 print(line)
-        if refresh or not a.names:
-            with open(exp_path, "w") as output:
-                json.dump(expected, output, indent=1, sort_keys=True)
+        if (refresh or not a.names) and updates:
+            locked_json_update(exp_path, lambda disk: disk.update(updates), indent=1, sort_keys=True)
     finally:
         scratch.cleanup()
-    if validated != validated_before:
-        with open(VALIDATED, "w") as f:
-            json.dump(validated, f, indent=1, sort_keys=True)
-            f.write("\n")
+    changed = {k: v for k, v in validated.items() if validated_before.get(k) != v}
+    if changed:
+        locked_json_update(VALIDATED, lambda disk: disk.update(changed), indent=1, sort_keys=True,
+                           trailing_newline=True)
     counts = ", ".join(f"{v} {k}" for k, v in sorted(notes.items()) if k)
     report = finish_cases(results, names, a.results_json, suite=suite)
     fails = sum(c.status in ("fail", "xpass", "error", "timeout") for c in results)

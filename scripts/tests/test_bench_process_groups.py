@@ -20,8 +20,6 @@ class BenchmarkProcessGroups(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.pids = Path(self.tmp.name) / 'pids.json'
-        # A checker, its compiler child, and the compiler's child. The leaf
-        # announces readiness only after all three exist, then holds stdout.
         leaf = ("import json,os,sys,time; "
                 "print('ready',flush=True); "
                 "tmp=sys.argv[1]+'.tmp'; "
@@ -37,8 +35,6 @@ class BenchmarkProcessGroups(unittest.TestCase):
 
     def clean_fixture(self):
         if self.pids.exists():
-            # These identities come only from this fixture's creation receipt.
-            # The captured leader is a separate session, never our own group.
             group = json.loads(self.pids.read_text())[-1]
             if group != os.getpgrp():
                 with contextlib.suppress(ProcessLookupError):
@@ -55,7 +51,6 @@ class BenchmarkProcessGroups(unittest.TestCase):
             for pid in pids[:3]:
                 state = subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)],
                                        capture_output=True, text=True).stdout.strip()
-                # An orphan zombie is already dead; the OS's adopter reaps it.
                 if state and not state.startswith('Z'):
                     active.append((pid, state))
             if not active or time.monotonic() >= deadline:
@@ -64,7 +59,6 @@ class BenchmarkProcessGroups(unittest.TestCase):
         self.assertEqual(active, [])
 
     def test_benchmark_timeout_cleans_compiler_and_grandchild(self):
-        # An unrelated child in the caller's process group must survive.
         with subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']) as foreign:
             try:
                 with patch.object(runner, 'tlx_cmd', return_value=self.cmd):
@@ -98,8 +92,6 @@ class BenchmarkProcessGroups(unittest.TestCase):
              patch.object(process.os, 'killpg', wraps=os.killpg) as kill_group:
             with self.assertRaises(KeyboardInterrupt):
                 process.capture(self.cmd, 3, rusage=True, start_new_session=True)
-            # Cancellation signals the owned group once, then reaps the child.
-            # A second signal races with the first one's process teardown.
             kill_group.assert_called_once_with(json.loads(self.pids.read_text())[-1], signal.SIGKILL)
         self.assert_stopped()
 
@@ -118,8 +110,6 @@ class BenchmarkProcessGroups(unittest.TestCase):
     def test_fixture_detects_direct_child_only_cleanup(self):
         control = type(self)('test_benchmark_timeout_cleans_compiler_and_grandchild')
         result = unittest.TestResult()
-        # Reproduce the old ownership mistake; the fixture's independent
-        # teardown still kills its own group after detecting live descendants.
         with patch.object(process.OwnedChild, 'signal_group',
                           lambda child, sig: os.kill(child.pid, sig)):
             control.run(result)

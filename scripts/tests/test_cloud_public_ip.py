@@ -17,7 +17,6 @@ import testkit
 
 class Ipv4Only(testkit.GuardedTestCase):
     def test_connection_resolves_ipv4_only(self):
-        # Known bad: an unrestricted resolver would hand back the IPv6 address first.
         seen = []
 
         def getaddrinfo(host, port, family=0, kind=0, *a, **k):
@@ -84,6 +83,17 @@ class DirectPublicIp(testkit.GuardedTestCase):
         self.assertTrue(any(isinstance(h, cloud_transport._IPv4HTTPSHandler) for h in built))
         proxies = [h for h in built if isinstance(h, cloud_transport.urllib.request.ProxyHandler)]
         self.assertEqual([h.proxies for h in proxies], [{}])
+
+
+class AwsPublicIps(Ipv4Only):
+    def test_without_a_proxy_it_uses_the_ipv4_pinned_direct_address(self):
+        from cloud import cloud_aws
+        with mock.patch.object(cloud_aws, 'current_owner', return_value=None), \
+             mock.patch.object(cloud_aws, 'cloud_identity',
+                               return_value={'profile': 'tlx-test', 'account': '123456789012'}), \
+             mock.patch.object(cloud_aws, 'direct_public_ip', return_value='198.51.100.7') as direct:
+            self.assertEqual(cloud_aws.AwsProvider().public_ips(None), ['198.51.100.7'])
+        direct.assert_called_once_with()
 
 
 if __name__ == '__main__':

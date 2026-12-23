@@ -33,8 +33,9 @@ Safety rules:
 """
 import base64, datetime, json, re, time, uuid
 
-from cloud.config import AccountError, CloudStop, current_owner, stop_code, warning, InfraError, KEY_FILE, Offer, SkipOffer, auto_release_time, deadman_user_data, cloud_identity, latest_prices, log
-from cloud.transport import capture_json, cli_env as transport_env, direct_public_ip
+from cloud.config import AccountError, CloudStop, current_owner, stop_code, warning, InfraError, KEY_FILE, Offer, SkipOffer, auto_release_time, deadman_user_data, cloud_identity, latest_prices, log, sleep_provider
+from cloud.protocol import classify_instance_state, identity_mismatch, next_cidr, wait_until_running
+from cloud.transport import RetryClock, capture_json, cli_env as transport_env, direct_public_ip
 from cloud.staging import ubuntu_packages_script, ubuntu_java_script
 from cloud import sgpolicy
 
@@ -126,7 +127,7 @@ class AliyunProvider:
 
     def __init__(self):
         self.owner = current_owner(required=False)
-        self._sg_cache = {}
+        self.clock = RetryClock()
         identity()
 
     def check_account(self):
@@ -136,7 +137,7 @@ class AliyunProvider:
         except AliyunError as e:
             raise AccountError(f"aliyun profile {want['profile']!r}: {e}") from e
         if ident.get("Arn") != want["arn"]:
-            raise AccountError(f"cloud_verify: aliyun profile {want['profile']!r} is {ident.get('Arn')}, expected {want['arn']}; aborting")
+            raise AccountError(identity_mismatch("aliyun", want["profile"], ident.get("Arn"), want["arn"]))
         return f"{ident['Arn']} ({ident.get('IdentityType')})"
 
     def mainland(self, region):
@@ -219,7 +220,7 @@ class AliyunProvider:
             objs = items(aliyun("vpc", api, region, f"--{key}", ident), *list_path)
             if objs and objs[0].get("Status") == "Available":
                 return
-            time.sleep(2)
+            sleep_provider(self, 2)
         raise InfraError(f"{ident} did not become available")
 
     def ensure_vpc(self, region):
@@ -236,7 +237,7 @@ class AliyunProvider:
         if vs:
             return vs
         used = {v["CidrBlock"] for v in items(aliyun("vpc", "DescribeVSwitches", region, "--VpcId", vpc, "--PageSize", 50), "VSwitches", "VSwitch")}
-        cidr = next(c for c in (f"172.16.{i}.0/24" for i in range(256)) if c not in used)
+        cidr = next_cidr(used)
         vs = aliyun("vpc", "CreateVSwitch", region, "--VpcId", vpc, "--ZoneId", zone, "--CidrBlock", cidr,
                     "--VSwitchName", f"tlx-verify-{zone}", *TAG_ARGS)["VSwitchId"]
         log(f"created vSwitch {vs} ({cidr}) in {zone}")
@@ -324,13 +325,9 @@ class AliyunProvider:
         owner's group is never touched. Returns a line describing what is
         allowed now."""
         vpc = self.find_vpc(m.region)
-        sg = self.find_security_group(m.region, vpc) if vpc else None
-        if not sg:
-            raise InfraError(f"security group {SG_NAME} does not exist in {m.region}; create it before ssh can work")
+        sg = sgpolicy.require_ssh_group(self.find_security_group(m.region, vpc) if vpc else None, m.region, SG_NAME)
         change = self.ssh_group_ingress(m.region, sg, ips, recovery=True)
-        missing = change.missing
-        return (f"security group {sg}: ssh allowed from {', '.join(ips)} "
-                + (f"({len(missing)} new rule(s))" if missing else "(rules already present)"))
+        return sgpolicy.allow_ssh_note(sg, ips, change)
 
     def allow_hint(self, m, ips):
         """The exact aliyun CLI call that would allow `ips` into this project's
@@ -373,7 +370,7 @@ class AliyunProvider:
                 "--VSwitchId", vswitch, "--KeyPairName", KEY_NAME, "--InstanceName", "tlx-verify", "--HostName", "tlx-verify",
                 "--InstanceChargeType", "PostPaid", "--SpotStrategy", "SpotAsPriceGo", "--SpotInterruptionBehavior", "Terminate",
                 "--InternetChargeType", "PayByTraffic", "--InternetMaxBandwidthOut", 100,
-                "--SystemDisk.Category", "cloud_essd", "--SystemDisk.PerformanceLevel", "PL0", "--SystemDisk.Size", DISK_GB,
+                "--SystemDisk.Category", "cloud_essd", "--SystemDisk.PerformanceLevel", "PL0", "--SystemDisk.Size", getattr(self, "disk_gb", None) or DISK_GB,
                 "--UserData", base64.b64encode(user_data.encode()).decode(),
                 "--AutoReleaseTime", auto_release_time(now or datetime.datetime.now(datetime.timezone.utc), max_minutes),
                 "--Amount", 1, "--ClientToken", m.token, *TAG_ARGS, "--Tag.2.Key", "tlx-run", "--Tag.2.Value", m.token,
@@ -452,21 +449,17 @@ class AliyunProvider:
         """'running', 'stopped' or 'gone' (see cloud/allowlist.py): whether an
         ssh failure is the instance's fault or the allowlist's."""
         inst = self.describe(m.region, m.id)
-        if not inst or inst.get("Status") in GONE_STATES:
-            return "gone"
-        return "stopped" if inst.get("Status") in STOPPED_STATES else "running"
+        return classify_instance_state(inst, (inst or {}).get("Status"), GONE_STATES, STOPPED_STATES)
 
     def wait_ready(self, m):
-        for _ in range(100):
+        def observe():
             inst = self.describe(m.region, m.id)
-            if inst and inst["Status"] == "Running":
-                ips = items(inst, "PublicIpAddress", "IpAddress")
-                if not ips:
-                    raise InfraError("the instance has no public IP")
-                m.ip = ips[0]
-                return
-            time.sleep(3)
-        raise InfraError(f"{m.id} did not reach Running")
+            if not inst:
+                return None
+            ips = items(inst, "PublicIpAddress", "IpAddress")
+            return inst.get("Status"), (ips[0] if ips else None)
+
+        wait_until_running(self, m, observe, ("Running",), GONE_STATES + STOPPED_STATES, "Running")
 
     def terminate_hint(self, m):
         return (f"aliyun ecs DeleteInstance --profile {identity()['profile']} --region {m.region} --RegionId {m.region} "
@@ -484,7 +477,7 @@ class AliyunProvider:
                 if "NotFound" in e.code:
                     break
                 warning(f"DeleteInstance failed ({e}), retrying")
-                time.sleep(5)
+                sleep_provider(self, 5)
         else:
             return False
         for _ in range(20):
@@ -492,9 +485,8 @@ class AliyunProvider:
             if not inst:
                 log(f"released {m.id}")
                 return True
-            time.sleep(3)
-        log(f"deleted {m.id} (state: {inst['Status']})")
-        return True
+            sleep_provider(self, 3)
+        return False
 
     def leftovers(self, regions, owner=None):
         out = []

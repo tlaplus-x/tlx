@@ -27,7 +27,7 @@ def synthetic(files):
             path = root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
-        with mock.patch.object(knobs_check, "git", return_value=listing):
+        with mock.patch.object(knobs_check, "run_git", return_value=mock.Mock(stdout=listing)):
             return knobs_check.check(root)
 
 

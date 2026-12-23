@@ -34,16 +34,11 @@ class RevisionMatching(unittest.TestCase):
 
     def test_only_a_base_commit_comparison_strips_dirty(self):
         self.assertTrue(records.same_revision("abc1234-dirty", "abc1234", base_commit=True))
-        # Stripping does not relax the prefix bound the canonical rule sets.
         self.assertFalse(records.same_revision("abc-dirty", "abc1234", base_commit=True))
 
     def test_every_reader_uses_the_one_rule(self):
-        # (The imports are the assertion: a module that re-defines the rule
-        # fails here, and `cloud_receipt.same_rev` is a thin base-commit call.)
         self.assertIs(suite.same_revision, records.same_revision)
         self.assertIs(release.same_revision, records.same_revision)
-        # A cloud receipt is an identity check, not a base-commit comparison:
-        # a dirty receipt never authorizes a clean launch or a clean binary pin.
         self.assertFalse(cloud_receipt.same_rev("abc1234-dirty", "abc1234"))
         self.assertTrue(cloud_receipt.same_rev("abc1234-dirty", "abc1234-dirty"))
         self.assertFalse(cloud_receipt.same_rev("abc", "abc1234"))
@@ -71,13 +66,10 @@ class EvidenceOrder(unittest.TestCase):
                          records.evidence_of("success", 2.0, "d", count_problems=True))
 
     def test_an_unmeasured_completed_row_does_not_enter_the_completed_tier(self):
-        # A missing wall is no timing; a measured zero still is one.
         self.assertEqual(records.evidence_of("success", None, "d")[0], 0)
         self.assertEqual(records.evidence_of("success", 0.0, "d")[0], 2)
 
     def test_an_unmeasured_row_never_replaces_a_published_timing(self):
-        # `write_records` publishes one row per key through `record_of_record`,
-        # so an unmeasured later success must not beat the measured row.
         def row(commit, date, walls):
             raw = {"model": "M", "mode": "-compile", "workers": 1, "walls": walls,
                    "cpu": [1.0] * len(walls), "result": "success", "distinct": 10,

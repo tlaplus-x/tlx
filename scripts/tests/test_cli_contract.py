@@ -19,8 +19,6 @@ import cli_contract as contract
 
 ROOT = Path(contract.__file__).resolve().parents[1]
 
-#: A tool that records that its handler ran, so the metadata child can be proved
-#: to stop before it: `ran` is written after `parse_args`, never during it.
 FIXTURE_TOOL = '''#!/usr/bin/env python3
 import argparse, pathlib, sys
 def main():
@@ -41,8 +39,6 @@ if __name__ == "__main__":
     sys.exit(main())
 '''
 
-#: A wrapper that runs the program it is given, before it ever looks at its own
-#: options: the shape `rustc_slots.py RUSTC [ARGS...]` has.
 FORWARDING_TOOL = '''#!/usr/bin/env python3
 import os, pathlib, sys
 def main():
@@ -90,7 +86,6 @@ class Documents(unittest.TestCase):
         return problems
 
     def test_an_option_the_parser_never_had_is_reported(self):
-        # The F9 defect: `--name` is not `--ids`/`--filter`.
         meta = metadata(options("--ids", "--filter"))
         self.assertEqual(
             self.checked("Run `python3 scripts/difftest.py --name M003` for one model.\n", meta),
@@ -107,13 +102,10 @@ class Documents(unittest.TestCase):
             ["doc.md:2: bench.py has no subcommand repr-survey"])
 
     def test_a_subcommand_less_mention_is_checked_against_every_subcommand(self):
-        # `bench.py --hog N` names one subcommand's option without naming it.
         meta = metadata(options(), subcommands={"run": options("--tlc"), "ab": options("--hog")})
         self.assertEqual(self.checked("Measure `scripts/bench.py --hog 4` on the cloud.\n", meta), [])
 
     def test_the_marker_exempts_a_deliberate_counter_example(self):
-        # A document may show a command that is wrong on purpose; the marker is
-        # how it says so, and the example then counts as neither checked nor wrong.
         meta = metadata(options("--extra"))
         exempt = ("`scripts/difftest.py --compile` is not the compiled mode"
                   "  # cli-contract: " + "ignore\n")
@@ -132,8 +124,6 @@ class Documents(unittest.TestCase):
                                                       self.root.name)[0], [])
 
     def test_a_comment_and_a_placeholder_are_not_arguments(self):
-        # `-recover` in the trailing comment and `<commit>` are prose and a value,
-        # not options the parser must accept (docs/testing.md:285, :776).
         meta = metadata(options("--extra", "--recover"))
         self.assertEqual(self.checked(
             "`scripts/difftest.py --extra=-compile --recover 1   # then -recover it`\n", meta), [])
@@ -142,16 +132,12 @@ class Documents(unittest.TestCase):
             "`scripts/bench.py history-report <commit> --tlc-baseline tlc-<rev>`\n", bench), [])
 
     def test_a_positional_choice_is_the_subcommand_of_a_tool_without_subparsers(self):
-        # `corpus.py list|tlc` is a positional, not a subparser: an unknown one
-        # is the same defect as an unknown `bench.py` subcommand.
         meta = metadata(with_positional(options("--name"), "list", "tlc"))
         self.assertEqual(self.checked("`scripts/difftest.py tlcc --name x`\n", meta),
                          ["doc.md:1: difftest.py takes no tlcc (it takes list, tlc)"])
         self.assertEqual(self.checked("```sh\nscripts/difftest.py tlc --name x\n```\n", meta), [])
 
     def test_a_placeholder_is_a_value_the_document_leaves_open(self):
-        # `<cmd>` says the reader chooses; reporting it as a wrong choice would
-        # read a placeholder as a claim.
         meta = metadata(with_positional(options("--name"), "list", "tlc"))
         self.assertEqual(self.checked("`scripts/difftest.py <cmd> --name x`\n", meta), [])
 
@@ -197,7 +183,6 @@ class OptionTable(unittest.TestCase):
                          ["docs/configuration.md:5: difftest.py does not accept --nope"])
 
     def test_an_escaped_pipe_does_not_split_the_row(self):
-        # `list\|tlc` is one cell: splitting on it would read the row as two.
         meta = metadata(options("--name", "--only-failed"))
         body = ("| Script | Options |\n|---|---|\n"
                 "| `corpus.py` | `list\\|tlc`, `--name NAME`, `--only-failed` |\n")
@@ -224,8 +209,6 @@ class Child(unittest.TestCase):
             return subprocess.CompletedProcess(argv, 0, json.dumps(metadata()), "")
 
         contract.metadata("scripts/difftest.py", run=runner)
-        # The executable and every argument, in order: a fake that drops argv[0]
-        # or reorders the flags would assert a different command than the child gets.
         self.assertEqual(seen, [[sys.executable, str(ROOT / "scripts" / "cli_contract.py"),
                                  "--dump", "scripts/difftest.py"]])
 
@@ -244,8 +227,6 @@ class Child(unittest.TestCase):
         self.assertIn("parse_args", meta["why"])
 
     def test_a_tool_that_forwards_its_argv_runs_nothing(self):
-        # `rustc_slots.py RUSTC ...` execs its first argument before it looks at
-        # argv: reading its parser must not run the program the document named.
         path = self.tool(FORWARDING_TOOL)
         ran = Path(self.tmp.name, "ran")
         meta = contract.metadata(path)
@@ -254,7 +235,6 @@ class Child(unittest.TestCase):
         self.assertFalse(ran.exists(), "the forwarded program ran: nothing may execute")
 
     def test_a_real_driver_is_read_by_its_own_parser(self):
-        # No fake: the contract's metadata is the parser of the script it names.
         meta = contract.metadata(str(ROOT / "scripts" / "difftest.py"))
         self.assertTrue(meta["introspectable"], meta)
         self.assertIn("--ids", meta["top"]["options"])
@@ -319,17 +299,12 @@ class WholeCheck(unittest.TestCase):
         self.assertIn(".agents/agents", listed)  # the tracked agent definitions are read
 
     def test_a_checkout_without_the_agent_definitions_says_so(self):
-        # The published tree ships no harness, so there is nothing to read from
-        # `.agents/agents`: the summary names it instead of letting a smaller
-        # example count read as agreement about documents that were never opened.
         problems, counts = contract.check(self.root.name, ["guide.md"], run=self.runner())
         self.assertEqual(counts["absent"], [".agents/agents"])
         self.assertIn("not in this checkout, their examples are unchecked: .agents/agents",
                       contract.summary(counts))
 
     def test_a_definition_on_disk_is_read_even_when_untracked(self):
-        # A definition the index does not list still documents a command; only
-        # its absence justifies reporting the reduced surface.
         definitions = Path(self.root.name, ".agents", "agents")
         definitions.mkdir(parents=True)
         definitions.joinpath("worker.md").write_text("`scripts/difftest.py --name X`\n")

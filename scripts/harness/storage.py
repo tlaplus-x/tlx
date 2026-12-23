@@ -46,24 +46,19 @@ def atomic_json_replace(path, value, *, indent=1, trailing_newline=False, **opti
             os.unlink(temporary)
 
 
-def atomic_json_update(path, update, **options):
-    """Read/modify/replace without a lock; caller must serialize competing updates.
+def locked_json_update(path, update, *, lock_path=None, **options):
+    """Hold the sidecar lock for the entire read/modify/replace transaction.
 
     A missing file starts as {}; callbacks may mutate in place and return None
     or return a replacement value. Return the published value.
     """
-    try:
-        with open(path) as source:
-            data = json.load(source)
-    except FileNotFoundError:
-        data = {}
-    result = update(data)
-    value = data if result is None else result
-    atomic_json_replace(path, value, **options)
-    return value
-
-
-def locked_json_update(path, update, *, lock_path=None, **options):
-    """Hold the sidecar lock for the entire read/modify/replace transaction."""
     with file_lock(lock_path if lock_path is not None else str(path) + '.lock'):
-        return atomic_json_update(path, update, **options)
+        try:
+            with open(path) as source:
+                data = json.load(source)
+        except FileNotFoundError:
+            data = {}
+        result = update(data)
+        value = data if result is None else result
+        atomic_json_replace(path, value, **options)
+        return value

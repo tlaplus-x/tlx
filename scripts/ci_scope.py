@@ -13,6 +13,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from harness.git import run as run_git
+
 #: Output keys written to GITHUB_OUTPUT and consumed by `.github/workflows/ci.yml`.
 SCOPE_KEYS = (
     "rust_fmt",
@@ -151,11 +153,9 @@ def git_changed_paths(base_ref: str, head_ref: str = "HEAD", cwd: str | Path | N
     """
     if not base_ref:
         raise ValueError("base_ref is empty")
-    result = subprocess.run(
-        ["git", "diff", "-z", "--name-only", "--no-renames", f"{base_ref}...{head_ref}"],
-        cwd=cwd,
-        capture_output=True,
-        check=False,
+    result = run_git(
+        "diff", "-z", "--name-only", "--no-renames", f"{base_ref}...{head_ref}",
+        cwd=cwd, text=False, check=False,
     )
     if result.returncode != 0:
         err = result.stderr.decode("utf-8", errors="replace").strip()

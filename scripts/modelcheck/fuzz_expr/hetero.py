@@ -8,9 +8,8 @@ documented TLC function-comparison defect.
 """
 import re
 
-from .constants import INT_MAX
 from .exprtypes import BOOL, INT, MV, STR, base
-from .node import Node, P
+from .node import INT_MAX, Node, P
 
 # A deterministic quota, independent of the random typed productions. Keep the
 # individual nodes structured so the existing lifter and shrinker can operate.

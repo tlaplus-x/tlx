@@ -74,8 +74,6 @@ class Generation(unittest.TestCase):
                 self.assertEqual(back.size(), n.size())
 
     def test_rendered_nodes_reparse_as_expression_atoms(self):
-        # render() output is what the generated TLA+ embeds; it must stay a
-        # single-balanced, non-empty token stream for every seed.
         for seed in SEEDS:
             for n in stream(seed):
                 text = n.render()
@@ -113,7 +111,6 @@ class TinyReplay(unittest.TestCase):
         record = {"layer": "interp-vs-tlc", "kind": "value", "fuzz_seed": seed,
                   "expr": node.render(), "node": node.to_json(), "pool": sorted(g.pool),
                   "detail": "fixture"}
-        # A recorded finding is replayable only if the pool keeps every string.
         self.assertTrue(node.free <= set(g.pool) | {"m1", "m2", "m3"})
         return record
 

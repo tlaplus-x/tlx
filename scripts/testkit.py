@@ -14,7 +14,10 @@ step-back review of the harness's test infrastructure):
   mixin on top of ``unittest.TestCase``; harness tests should use it.
 """
 import inspect
+import os
+from pathlib import Path
 import re
+import sys
 import unittest
 from unittest import mock
 
@@ -69,6 +72,17 @@ class FakeClock:
 
 
 FakeClock.time = FakeClock.__call__
+
+
+class StepClock:
+    """A monotonic clock that advances by ``step`` on every reading."""
+
+    def __init__(self, step=100.0):
+        self.t, self.step = 0.0, step
+
+    def __call__(self):
+        self.t += self.step
+        return self.t
 
 
 def with_fake_time(fn, *args, clock=None, **kwargs):
@@ -131,3 +145,52 @@ class NoPatchLeak:
 
 class GuardedTestCase(NoPatchLeak, unittest.TestCase):
     """The shared base class for the harness's Python tests."""
+
+
+class AccessProvider:
+    """Provider double for the operator-IP allowlist and SshAccess tests."""
+
+    name, ssh_user, ssh_ports = "tencent", "ubuntu", [22, 443, 2222]
+
+    def __init__(self, state="running", ips=("203.0.113.10",), write_error=None):
+        self.state, self.ips, self.write_error = state, list(ips), write_error
+        self.states, self.reads, self.writes, self.hints = [], 0, [], []
+
+    def instance_state(self, m):
+        self.states.append(m.id)
+        self.reads += 1
+        return self.state
+
+    def public_ips(self, proxy):
+        return list(self.ips)
+
+    def allow_ssh(self, m, ips):
+        self.writes.append(list(ips))
+        if self.write_error:
+            raise self.write_error
+        return f"security group sg-1: ssh allowed from {', '.join(ips)} (3 new rule(s))"
+
+    def allow_hint(self, m, ips):
+        self.hints.append(list(ips))
+        return f"tccli vpc CreateSecurityGroupPolicies --SecurityGroupId sg-1 --SecurityGroupPolicies {','.join(ips)}"
+
+
+def write_recording_command(path, log_path, body="", *, record_entry=None):
+    """Write an executable Python command double at `path` (HARNESS-22).
+
+    Every invocation appends one JSON line recording its complete `sys.argv`
+    (including `argv[0]`) to `log_path` before running `body`. `record_entry`
+    is optional Python source for a dict merged into the recorded line, so a
+    fixture can add observed state next to `argv`.
+    """
+    entry = "{'argv': sys.argv, **(%s)}" % record_entry if record_entry else "sys.argv"
+    script = ("#!" + sys.executable + "\n"
+              "import json, os, pathlib, sys\n"
+              f"os.makedirs(os.path.dirname(os.path.abspath({str(log_path)!r})), exist_ok=True)\n"
+              f"with open({str(log_path)!r}, 'a', encoding='utf-8') as _recording_log:\n"
+              f"    _recording_log.write(json.dumps({entry}) + '\\n')\n"
+              + body)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(script, encoding='utf-8')
+    os.chmod(path, 0o755)
+    return path

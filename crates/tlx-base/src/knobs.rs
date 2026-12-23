@@ -230,7 +230,6 @@ pub static KNOBS: &[Knob] = &[
     flag("TLX_CLOUD_HOST", D, "scripts", "set to 1 by cloud_verify on the remote host to permit heavy verification"),
     text("TLX_JAVA", D, "scripts", "/opt/homebrew/opt/openjdk@21/bin/java", "java that the scripts run TLC and SANY with").meta("PROGRAM"),
     text("TLX_BENCH_MACHINE", D, "scripts", "", "appended to the machine description that bench.py records").meta("TEXT"),
-    text("TLX_MAIN", D, "scripts", "", "the main checkout, for scripts run from a worktree").meta("DIR"),
     text("TLX_BUILD_PROFILE", D, "scripts", "test-release", "cargo profile of the tlx binary the test scripts build and run (target/<profile>/tlx)").meta("PROFILE"),
     text("TLX_CLOUD_CONFIG", D, "scripts", "~/.config/tlx/cloud.json", "local file with the cloud identities the cloud scripts may use (they refuse to run without it)").meta("PATH"),
     text("TLX_SPEC_TIMEOUT", D, "scripts", "120", "per-spec time limit in seconds for scripts/spectest.py; a spec that exceeds it fails with status timeout").meta("SECONDS"),
@@ -248,7 +247,6 @@ pub static KNOBS: &[Knob] = &[
     flag("TLX_KEEP_TMP", T, "tlx-testkit", "keep the temporary directories of tests"),
     text("TLX_SER_RECOVER_MODE", T, "tests", "", "ser_recover test: the mode a child process runs in (set by the test itself)"),
     text("TLX_SER_RECOVER_FILE", T, "tests", "", "ser_recover test: the file a child process works on (set by the test itself)"),
-    Knob::new("TLX_RUSTC_SLOTS", Kind::OptNum { min: 1 }, D, "scripts", "machine-wide compiler slots (default: max(4, logical cores - 6)); metadata queries bypass slots").what("a positive slot count").meta("N"),
     text("TLX_HOOKS", D, "scripts/hooks", "", "off bypasses versioned Git hooks with a warning"),
 
     // ---- set by tlx for the C compiler's shell wrapper
@@ -398,9 +396,10 @@ impl<'a> Env<'a> {
 
     /// A `Kind::Millis`.
     pub fn millis(&self, name: &str) -> Result<Duration, String> {
-        let Kind::Millis { default_ms } = Self::kind(name, |k| matches!(k, Kind::Millis { .. })).kind else { unreachable!() };
+        let k = Self::kind(name, |k| matches!(k, Kind::Millis { .. }));
+        let Kind::Millis { default_ms } = k.kind else { unreachable!() };
         match self.var(name) {
-            None => Ok(Duration::from_secs_f64(default_ms / 1000.0)),
+            None => Duration::try_from_secs_f64(default_ms / 1000.0).map_err(|_| Self::invalid(k, &default_ms.to_string())),
             Some(v) => v
                 .trim()
                 .parse::<f64>()
@@ -558,7 +557,9 @@ mod tests {
                 Kind::Flag => assert!(!e.flag(k.name)),
                 Kind::FlagOn => assert!(e.flag(k.name), "{}", k.name),
                 Kind::Num { default, .. } => assert_eq!(e.num(k.name).unwrap(), default, "{}", k.name),
-                Kind::Millis { default_ms } => assert_eq!(e.millis(k.name).unwrap(), Duration::from_secs_f64(default_ms / 1000.0)),
+                Kind::Millis { default_ms } => {
+                    assert_eq!(e.millis(k.name).unwrap(), Duration::try_from_secs_f64(default_ms / 1000.0).unwrap())
+                }
                 Kind::Text { default } => assert_eq!(e.string_or_default(k.name), default),
                 Kind::OptNum { .. } | Kind::Choice { .. } | Kind::Paths | Kind::Path => {}
             }

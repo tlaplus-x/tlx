@@ -25,7 +25,6 @@ class GrantOwner(testkit.GuardedTestCase):
         subprocess.run(['git', '-C', str(self.root), 'commit', '--allow-empty', '-qm', 'Initial'], check=True)
         subprocess.run(['git', '-C', str(self.root), 'branch', 'feature/baseline'], check=True)
         self.ledger = cloud.LaunchLedger(str(self.root / 'ledger.json'))
-        # Keep all git lookups in the isolated repository, including CLI run().
         fixture_git = lambda *args: subprocess.run(['git', *args], cwd=self.root, check=True, capture_output=True, text=True).stdout.strip()
         self.patch = mock.patch.object(cloud, 'git', side_effect=fixture_git)
         self.patch.start()

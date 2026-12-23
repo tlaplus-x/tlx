@@ -21,29 +21,14 @@ import cloud_verify
 import testkit
 from cloud import allowlist, remote
 from cloud import admission as cloud_admission, config as cloud_config, staging as cloud_staging, transport as cloud_transport
+from cloud.session import Session
+from cloud import session as session_module
+from cloud.config import InfraError, Interrupted, Offer
 
 OLD, NEW = '203.0.113.10', '203.0.113.20'
 
 
-class Provider:
-    ssh_user, ssh_ports = 'ubuntu', [22]
-
-    def __init__(self, state='running'):
-        self.status, self.writes, self.reads = state, [], 0
-
-    def instance_state(self, m):
-        self.reads += 1
-        return self.status
-
-    def public_ips(self, proxy):
-        return [OLD]
-
-    def allow_ssh(self, m, ips):
-        self.writes.append(ips)
-        return 'ssh rules restored'
-
-    def allow_hint(self, m, ips):
-        return 'add the operator address'
+Provider = testkit.AccessProvider
 
 
 class Recovery(unittest.TestCase):
@@ -55,8 +40,6 @@ class Recovery(unittest.TestCase):
         return m
 
     def test_default_ssh_captures_transport_failure_and_replays_packages(self):
-        # A real child follows subprocess's capture semantics. A mocked result
-        # with stderr filled even for capture=False hid this failure before.
         with tempfile.TemporaryDirectory() as directory:
             script = Path(directory) / 'ssh'
             counter = Path(directory) / 'count'
@@ -318,8 +301,6 @@ class SharedGroup(unittest.TestCase):
                 group.launch('owner-a', OLD)
                 group.launch('owner-b', OLD)  # B borrows A's address, as in the incident.
                 borrowed = copy.deepcopy(group.rows)
-                # After A reads, B adds another address. Tencent's positional
-                # indexes shift; all providers must preserve B's borrowed access.
                 group.after_read = lambda: group.launch('owner-b', '203.0.113.30')
                 group.launch('owner-a', NEW)
                 self.assertTrue(all(r in group.rows for r in borrowed), group.rows)
@@ -374,8 +355,6 @@ class Prune(unittest.TestCase):
                 self.assertEqual(group.rows, manual)
 
     def test_worker_prune_is_refused_before_provider_calls(self):
-        # Explicit git responses keep this test valid in staged synthetic
-        # checkouts too; no real account/config may be touched by this refusal.
         with tempfile.TemporaryDirectory() as directory:
             git = Path(directory) / 'git'
             git.write_text('#!' + sys.executable + '\nimport sys\n'
@@ -489,11 +468,6 @@ class DetachedJob(unittest.TestCase):
         return Stream()
 
     def test_a_long_stream_may_end_many_times_without_failing_the_run(self):
-        # ap-shanghai-5 drops the streaming connection of a quiet detached job
-        # about every 10 minutes (keepalives do not survive the middlebox), so a
-        # healthy 2.5h run reconnects twenty-plus times. The fail-fast cap must
-        # not abort it: the 2026-10-09 MCetcdraft_3s_t2 lane died at reconnect
-        # 23 with "output stream repeatedly ended while ssh was reachable".
         clock = testkit.FakeClock()
         m = mock.Mock(dead_at=500_000.0, env={})
         m.ssh_cmd.return_value = ['ssh', 'host']
@@ -501,9 +475,6 @@ class DetachedJob(unittest.TestCase):
         m.ssh.side_effect = [mock.Mock()] + [empty] * 25 + [mock.Mock(returncode=0, stdout='0\n')]
 
         def stream_once(*args, **kwargs):
-            # Every reconnect opens a fresh streaming ssh; a single shared
-            # Stream would raise StopIteration without advancing the clock on
-            # the second call and look like an instantly dying stream.
             opened = mock.Mock()
             opened.stdout = self.stream_of(clock, 600)
             return opened
@@ -515,8 +486,6 @@ class DetachedJob(unittest.TestCase):
         self.assertEqual(len(clock.sleeps), 25)
 
     def test_immediate_stream_breaks_wait_until_the_fetch_reserve(self):
-        # A short-lived transport is no stronger evidence of job failure than
-        # a long-lived one. Only the time reserve ends recovery.
         clock = testkit.FakeClock()
         m = mock.Mock(dead_at=500.0, env={}, access=None, id='fixture-instance')
         m.ssh_cmd.return_value = ['ssh', 'host']
@@ -595,6 +564,40 @@ class DetachedJob(unittest.TestCase):
                 self.assertEqual(fetch.call_args.kwargs['deadline'], 3600)
 
 
+class FinalFetch(unittest.TestCase):
+    def test_failures_fetch_existing_results_before_session_cleanup(self):
+        for error in (InfraError('transport deadline'), Interrupted('cancel'), KeyboardInterrupt()):
+            with self.subTest(error=type(error).__name__):
+                events = []
+                session = Session(a=mock.Mock(keep_instance=False),
+                                  plan=mock.Mock(currency='CNY', local_dir='/nonexistent-fixture-results'),
+                                  cancel=mock.Mock(), hooks=mock.Mock())
+                session.machine = mock.Mock(id='fixture-instance', terminated=False, ledger_time=None,
+                                            offer=Offer(1, 'region', 'zone', 'fixture', 16))
+                session.machine.wall.return_value = 1.0
+                session.machine.cost.return_value = 0.01
+                fetch = mock.Mock(side_effect=lambda quiet: events.append('fetch') or 123)
+                def passes(s):
+                    remote.run_pass(s, ['true'], 'verify', fetch)
+                with mock.patch.object(remote, 'boot'), mock.patch.object(remote, 'prepare'), \
+                     mock.patch.object(remote, 'passes', side_effect=passes), \
+                     mock.patch.object(remote, 'run_remote_verify', side_effect=error), \
+                     mock.patch.object(remote, 'periodic_fetch'), \
+                     mock.patch.object(session_module.signal, 'signal'), \
+                     mock.patch.object(session_module, 'terminate_until_gone', side_effect=lambda *a: events.append('terminate') or True) as terminate, \
+                     contextlib.redirect_stdout(io.StringIO()):
+                    session.run()
+                self.assertEqual(events, ['fetch', 'terminate'])
+                self.assertEqual(session.fetched_at, 123)
+                self.assertTrue(session.machine.terminated)
+                terminate.assert_called_once_with(session.plan.provider, session.machine)
+
+    def test_fetch_failure_names_instance_and_loss(self):
+        session = mock.Mock(machine=mock.Mock(id='fixture-instance'), phases={})
+        with mock.patch.object(remote, 'run_remote_verify', return_value=(0, 'results')), \
+             mock.patch.object(remote, 'periodic_fetch'), \
+             self.assertRaisesRegex(InfraError, 'fixture-instance.*results may be lost'):
+            remote.run_pass(session, ['true'], 'verify', mock.Mock(side_effect=OSError('network unavailable')))
 
 if __name__ == '__main__':
     unittest.main()

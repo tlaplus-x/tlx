@@ -178,7 +178,7 @@ class ClassifyPathsTest(unittest.TestCase):
             "scripts/tracecheck.py",
             "scripts/tempdirs.py",
             "scripts/rust_lex.py",
-            "scripts/modelcheck/results.py",
+            "scripts/modelcheck/manifest.py",
             "scripts/harness/process.py",
         ):
             with self.subTest(path=path):
@@ -242,8 +242,6 @@ class ClassifyPathsTest(unittest.TestCase):
         )
 
     def test_spectest_transitive_imports_are_all_classified(self):
-        # Living guard: if scripts/spectest.py gains a new local dependency,
-        # ci_scope must include it so conformance CI cannot miss changes to it.
         deps = [Path(p).as_posix() for p in verify.overlay_files(SCRIPTS, ["spectest"])]
         self.assertIn("scripts/spectest.py", deps)
         for dep in deps:
@@ -296,7 +294,6 @@ class DecideScopeAndGitTest(unittest.TestCase):
             self._git(repo, "commit", "-m", "initial")
             base_sha = self._git(repo, "rev-parse", "HEAD")
 
-            # Docs-only branch skips heavy jobs.
             self._git(repo, "checkout", "-b", "docs-only")
             (repo / "docs/notes.md").write_text("# Updated notes\n", encoding="utf-8")  # doccheck: ignore
             self._git(repo, "commit", "-am", "docs update")
@@ -306,7 +303,6 @@ class DecideScopeAndGitTest(unittest.TestCase):
             self.assertFalse(scope["lean"])
             self.assertTrue(scope["doc_examples"])
 
-            # Renaming a Rust file into docs/ must still trigger full Rust CI (--no-renames).
             self._git(repo, "checkout", "-b", "rename-out", base_sha)
             self._git(repo, "mv", "crates/demo/src/lib.rs", "docs/moved.md")  # doccheck: ignore
             self._git(repo, "commit", "-m", "move crate file out")
@@ -331,19 +327,16 @@ class WorkflowWiringTest(unittest.TestCase):
             {"changes", "quality", "lean", "rust-test", "spectest", "macos", "ci"},
         )
 
-        # `changes` exports every key from SCOPE_KEYS and runs ci_scope.py.
         changes = jobs["changes"]
         self.assertIn("python3 scripts/ci_scope.py", changes)
         for key in ci_scope.SCOPE_KEYS:
             self.assertIn(f"{key}: ${{{{ steps.scope.outputs.{key} }}}}", changes)
 
-        # Heavy jobs depend on `changes` and gate on their matching flag.
         for job_name, key in (("lean", "lean"), ("rust-test", "rust_test"), ("spectest", "spectest")):
             block = jobs[job_name]
             self.assertIn("needs: [changes]", block)
             self.assertIn(f"if: needs.changes.outputs.{key} == 'true'", block)
 
-        # One unified macOS job replaces separate macOS Rust-test and conformance VMs.
         macos = jobs["macos"]
         self.assertIn("runs-on: macos-15", macos)
         self.assertIn("needs: [changes]", macos)
@@ -384,14 +377,12 @@ class WorkflowWiringTest(unittest.TestCase):
         self.assertNotIn("macos-15", jobs["rust-test"])
         self.assertNotIn("macos-15", jobs["spectest"])
 
-        # `quality` depends on `changes` and gates Rust steps + doccheck --require-examples.
         quality = jobs["quality"]
         self.assertIn("needs: [changes]", quality)
         self.assertIn("if: needs.changes.outputs.rust_fmt == 'true'", quality)
         self.assertIn("if: needs.changes.outputs.rust_clippy == 'true'", quality)
         self.assertIn("if: needs.changes.outputs.doc_examples == 'true'", quality)
 
-        # Aggregator `ci` requires `changes` + `quality` and validates every gated job against its flag.
         ci_job = jobs["ci"]
         self.assertIn("needs: [changes, quality, lean, rust-test, spectest, macos]", ci_job)
         self.assertIn('test "$CHANGES_RESULT" = success', ci_job)
