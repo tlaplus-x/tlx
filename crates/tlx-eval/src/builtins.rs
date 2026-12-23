@@ -2,16 +2,12 @@
 //! (tlc-semantics.md §4, §7).
 //!
 //! The operator families with their own helpers live in child modules:
-//! `folds` (`FoldSet`, `FoldSeq`, `FoldLeft`/`FoldRight`, `MapThenFoldSet`),
-//! `bags` (`BagOfAll`, `FoldBag`) and `permutations` (`Permutations`,
-//! `SetToSeqs`).
+//! `folds` (`FoldSet`, `FoldSeq`, `FoldLeft`/`FoldRight`, `MapThenFoldSet`)
+//! and `permutations` (`Permutations`, `SetToSeqs`); `BagOfAll`/`FoldBag` live
+//! with the bag value helpers in `bags`.
 
-mod bags;
 mod folds;
-mod fuel;
 mod permutations;
-
-use fuel::{charge_big_union_fuel, charge_binary_set_fuel};
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -1214,9 +1210,9 @@ impl Interp {
                     let mut pairs = Vec::new();
                     for (k, per_worker) in self.all_registers(named) {
                         let key = if named {
-                            // SAFETY: `k` is `named_register` of a `Sym` this
-                            // process interned (registers are guarded by a mutex).
-                            Value::Str(unsafe { Sym::from_id((-1 - k) as u32) })
+                            let sym = named_register_sym(k)
+                                .ok_or_else(|| EvalError::at(format!("TLCGet(\"all:named\"): invalid named register key {k}"), span))?;
+                            Value::Str(sym)
                         } else {
                             Value::Int(k)
                         };
@@ -1245,6 +1241,88 @@ const NAMED_REGISTER_PREFIX: &str = "s:";
 /// under a negative key (`Sym` ids survive a checkpoint's restore).
 pub(crate) fn named_register(s: Sym) -> i64 {
     -1 - s.id() as i64
+}
+
+/// Decode a negative named-register key back into its interned `"s:..."` symbol.
+/// Rejects overflow (`i64::MIN`), out-of-range symbol IDs, and symbols without
+/// the `s:` named-register prefix.
+pub(crate) fn named_register_sym(k: i64) -> Option<Sym> {
+    (-1i64)
+        .checked_sub(k)
+        .and_then(|id| u32::try_from(id).ok())
+        .and_then(Sym::try_from_id)
+        .filter(|sym| sym.as_str().starts_with(NAMED_REGISTER_PREFIX))
+}
+
+/// O(1) element-count estimate from `ops::size_fact`, plus whether `v` is an
+/// unnormalized `LazySet::Enum` whose raw element slice scans linearly.
+#[inline]
+fn set_work_size(v: &Value) -> (u64, bool) {
+    if let Value::LazySet(ls) = v {
+        if let LazySet::Enum(es) = &**ls {
+            return (es.len() as u64, true);
+        }
+    }
+    (ops::size_fact_fuel(ops::size_fact(v)), false)
+}
+
+#[cold]
+fn charge_binary_set_fuel(op: B, a: &Value, b: &Value) -> EResult<()> {
+    let cost = match op {
+        B::In | B::NotIn => {
+            let (sb, lb) = set_work_size(b);
+            if lb {
+                sb
+            } else if sb > 0 {
+                64 - sb.leading_zeros() as u64
+            } else {
+                0
+            }
+        }
+        B::Cup | B::Cap | B::SetMinus | B::Eq | B::Neq | B::SubsetEq => {
+            let (sa, la) = set_work_size(a);
+            let (sb, lb) = set_work_size(b);
+            if la || lb {
+                sa.saturating_mul(sb).max(sa.saturating_add(sb))
+            } else {
+                sa.saturating_add(sb)
+            }
+        }
+        _ => 0,
+    };
+    if cost > 0 {
+        crate::interp::charge_eval_fuel(cost)?;
+    }
+    Ok(())
+}
+
+#[cold]
+fn charge_big_union_fuel(v: &Value) -> EResult<()> {
+    let (outer, _) = set_work_size(v);
+    let mut cost = outer;
+    match v {
+        Value::Set(es) => {
+            for e in es.iter() {
+                let (sz, lazy) = set_work_size(e);
+                let step = if lazy { sz.saturating_mul(sz).max(sz) } else { sz };
+                cost = cost.saturating_add(step);
+            }
+        }
+        Value::LazySet(ls) => {
+            if let LazySet::Enum(es) = &**ls {
+                for e in es.iter() {
+                    let (sz, lazy) = set_work_size(e);
+                    let step = if lazy { sz.saturating_mul(sz).max(sz) } else { sz };
+                    cost = cost.saturating_add(step);
+                }
+            }
+        }
+        _ => {}
+    }
+    if cost > 0 {
+        crate::interp::charge_eval_fuel(cost)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

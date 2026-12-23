@@ -8,8 +8,9 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
+use tlx_runtime::cache_mem;
 use tlx_sema::hir::{DefKind, ExceptKey, Expr, ExprKind};
 use tlx_value::{Sym, Value};
 
@@ -62,14 +63,41 @@ impl Tables {
 /// Interpreters with tables on this thread (few: usually one).
 const MAX_INTERPS: usize = 4;
 
+struct LocalState {
+    epoch: u64,
+    entries: Vec<(u64, Weak<()>, Tables)>,
+}
+
+impl LocalState {
+    fn new() -> Self {
+        Self { epoch: cache_mem::epoch(), entries: Vec::new() }
+    }
+
+    #[inline]
+    fn sync_epoch(&mut self) {
+        let cur = cache_mem::epoch();
+        if self.epoch != cur {
+            self.epoch = cur;
+            self.entries = Vec::new();
+        }
+    }
+
+    fn prune_dead(&mut self) {
+        self.entries.retain(|(_, live, _)| live.strong_count() > 0);
+        if self.entries.is_empty() && self.entries.capacity() > 0 {
+            self.entries = Vec::new();
+        }
+    }
+}
+
 thread_local! {
-    static LOCAL: RefCell<Vec<(u64, Tables)>> = const { RefCell::new(Vec::new()) };
+    static LOCAL: RefCell<LocalState> = RefCell::new(LocalState::new());
 }
 
 /// This thread's copy of the constant in `slot` of interpreter `uid`;
 /// `shared` gives the shared value on first use (errors are not kept).
 #[inline]
-pub(crate) fn get<E>(uid: u64, slot: Slot, shared: impl FnOnce() -> Result<Value, E>) -> Result<Value, E> {
+pub(crate) fn get<E>(uid: u64, live: &Arc<()>, slot: Slot, shared: impl FnOnce() -> Result<Value, E>) -> Result<Value, E> {
     if let Some(v) = peek(uid, slot) {
         return Ok(v);
     }
@@ -77,7 +105,7 @@ pub(crate) fn get<E>(uid: u64, slot: Slot, shared: impl FnOnce() -> Result<Value
     let v = shared()?;
     let mut budget = COPY_BUDGET;
     let copy = deep_copy(&v, &mut budget);
-    put(uid, slot, copy.clone());
+    put(uid, live, slot, copy.clone());
     Ok(copy)
 }
 
@@ -86,27 +114,34 @@ pub(crate) fn get<E>(uid: u64, slot: Slot, shared: impl FnOnce() -> Result<Value
 pub(crate) fn peek(uid: u64, slot: Slot) -> Option<Value> {
     LOCAL.with(|l| {
         let mut l = l.borrow_mut();
-        let t = l.iter_mut().find(|(u, _)| *u == uid)?;
-        t.1.slot(slot).clone()
+        l.sync_epoch();
+        let t = l.entries.iter_mut().find(|(u, _, _)| *u == uid)?;
+        t.2.slot(slot).clone()
     })
 }
 
 /// Set this thread's value in `slot` of interpreter `uid` (computed by this
 /// thread: not copied).
-pub(crate) fn put(uid: u64, slot: Slot, v: Value) {
+pub(crate) fn put(uid: u64, live: &Arc<()>, slot: Slot, v: Value) {
     LOCAL.with(|l| {
         let mut l = l.borrow_mut();
-        let i = match l.iter().position(|(u, _)| *u == uid) {
+        l.sync_epoch();
+        let i = match l.entries.iter().position(|(u, _, _)| *u == uid) {
             Some(i) => i,
             None => {
-                if l.len() == MAX_INTERPS {
-                    l.remove(0);
+                l.prune_dead();
+                let was_empty = l.entries.is_empty();
+                if l.entries.len() == MAX_INTERPS {
+                    l.entries.remove(0);
                 }
-                l.push((uid, Tables::default()));
-                l.len() - 1
+                l.entries.push((uid, Arc::downgrade(live), Tables::default()));
+                if was_empty {
+                    cache_mem::mark_populated();
+                }
+                l.entries.len() - 1
             }
         };
-        *l[i].1.slot(slot) = Some(v);
+        *l.entries[i].2.slot(slot) = Some(v);
     });
 }
 
@@ -115,7 +150,10 @@ pub(crate) fn put(uid: u64, slot: Slot, v: Value) {
 pub(crate) fn evict(uid: u64) {
     let _ = LOCAL.try_with(|l| {
         if let Ok(mut l) = l.try_borrow_mut() {
-            l.retain(|(u, _)| *u != uid);
+            l.entries.retain(|(u, live, _)| *u != uid && live.strong_count() > 0);
+            if l.entries.is_empty() && l.entries.capacity() > 0 {
+                l.entries = Vec::new();
+            }
         }
     });
 }
@@ -206,5 +244,46 @@ fn deep_copy(v: &Value, budget: &mut usize) -> Value {
         Value::Record(fs) => Value::Record(fs.iter().map(|(k, e)| (*k, deep_copy(e, budget))).collect::<Arc<[_]>>()),
         Value::Fcn(ps, d) => Value::Fcn(ps.iter().map(|(k, e)| (deep_copy(k, budget), deep_copy(e, budget))).collect::<Arc<[_]>>(), *d),
         _ => v.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_cache_clears_on_shrink_and_prunes_dead_tokens() {
+        let _lock = crate::memo::CACHE_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct ResetPressure;
+        impl Drop for ResetPressure {
+            fn drop(&mut self) {
+                cache_mem::reset_pressure();
+            }
+        }
+        let _reset = ResetPressure;
+        cache_mem::reset_pressure();
+
+        let dead_live = Arc::new(());
+        let uid1 = fresh_uid();
+        put(uid1, &dead_live, Slot::Const(0), Value::Int(11));
+        assert_eq!(peek(uid1, Slot::Const(0)), Some(Value::Int(11)));
+
+        // Stage 1 memory pressure clears `LOCAL` on next access.
+        assert!(cache_mem::shrink());
+        assert_eq!(peek(uid1, Slot::Const(0)), None);
+
+        // Re-insert, drop the owner's live token, and verify dead entry is pruned on next insert.
+        put(uid1, &dead_live, Slot::Const(0), Value::Int(22));
+        drop(dead_live);
+        let live2 = Arc::new(());
+        let uid2 = fresh_uid();
+        put(uid2, &live2, Slot::Const(0), Value::Int(33));
+        LOCAL.with(|l| {
+            let l = l.borrow();
+            assert!(!l.entries.iter().any(|(u, _, _)| *u == uid1), "dropped live_token must be pruned");
+            assert!(l.entries.iter().any(|(u, _, _)| *u == uid2));
+        });
+        evict(uid2);
+        LOCAL.with(|l| assert!(l.borrow().entries.is_empty()));
     }
 }

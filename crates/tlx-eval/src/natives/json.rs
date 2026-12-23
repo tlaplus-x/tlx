@@ -124,7 +124,7 @@ pub fn to_json(v: &Value) -> EResult<Value> {
 
 /// `ToJsonArray(value)`: a tuple or set becomes an array, a function that is
 /// not a sequence becomes an object (Json.java `getArrayNode`).
-pub fn to_json_array(v: &Value) -> EResult<Value> {
+pub(crate) fn to_json_array(v: &Value) -> EResult<Value> {
     let v = match v {
         Value::LazyFcn(_) => crate::eval::force_lazy_fcn(v.clone())?,
         _ => v.clone(),
@@ -145,7 +145,7 @@ pub fn to_json_array(v: &Value) -> EResult<Value> {
 /// object, a tuple an object keyed by `"0"`, `"1"`, ... (Json.java
 /// `getObjectNode`; a *function* with domain `1..n` is an array there, but
 /// tlx represents it as a tuple).
-pub fn to_json_object(v: &Value) -> EResult<Value> {
+pub(crate) fn to_json_object(v: &Value) -> EResult<Value> {
     let v = match v {
         Value::LazyFcn(_) => crate::eval::force_lazy_fcn(v.clone())?,
         _ => v.clone(),
@@ -182,7 +182,7 @@ fn read_file(path: &str, op: &str) -> EResult<String> {
 /// sequence or a record (`toTuple` / `toRcd`); the file gets
 /// `ToJson(value)`, without a trailing newline. The writer receives the
 /// serialized bytes after all value evaluation and validation.
-pub fn json_serialize(file: &Value, v: &Value, write: impl FnOnce(&str, &[u8]) -> EResult<()>) -> EResult<Value> {
+pub(crate) fn json_serialize(file: &Value, v: &Value, write: impl FnOnce(&str, &[u8]) -> EResult<()>) -> EResult<Value> {
     let path = path_arg(file, "JsonSerialize", "first")?;
     let v = crate::eval::force_seq(v.clone())?;
     let ok = match &v {
@@ -205,7 +205,7 @@ pub fn json_serialize(file: &Value, v: &Value, write: impl FnOnce(&str, &[u8]) -
 
 /// `ndJsonSerialize(file, value)` (Json.java `ndSerialize`): one line
 /// `ToJson(value[i])` per element of the sequence `value`.
-pub fn nd_json_serialize(file: &Value, v: &Value, write: impl FnOnce(&str, &[u8]) -> EResult<()>) -> EResult<Value> {
+pub(crate) fn nd_json_serialize(file: &Value, v: &Value, write: impl FnOnce(&str, &[u8]) -> EResult<()>) -> EResult<Value> {
     let path = path_arg(file, "ndJsonSerialize", "first")?;
     let v = crate::eval::force_seq(v.clone())?;
     let Value::Tuple(elems) = &v else {
@@ -226,7 +226,7 @@ pub fn nd_json_serialize(file: &Value, v: &Value, write: impl FnOnce(&str, &[u8]
 /// `JsonDeserialize(file)` (Json.java `deserialize`): the file holds one
 /// JSON value; arrays become sequences, objects records, numbers integers
 /// (Gson's `getAsInt`), strings and booleans themselves; `null` is an error.
-pub fn json_deserialize(file: &Value) -> EResult<Value> {
+pub(crate) fn json_deserialize(file: &Value) -> EResult<Value> {
     let path = path_arg(file, "JsonDeserialize", "first")?;
     let text = read_file(path, "JsonDeserialize")?;
     let mut p = Parser { s: text.as_bytes(), i: 0 };
@@ -245,7 +245,7 @@ pub fn json_deserialize(file: &Value) -> EResult<Value> {
 
 /// `ndJsonDeserialize(file)` (Json.java `ndDeserialize`): the sequence of
 /// the JSON values on the file's lines (blank lines are skipped).
-pub fn nd_json_deserialize(file: &Value) -> EResult<Value> {
+pub(crate) fn nd_json_deserialize(file: &Value) -> EResult<Value> {
     let path = path_arg(file, "ndJsonDeserialize", "first")?;
     let text = read_file(path, "ndJsonDeserialize")?;
     let mut out = Vec::new();

@@ -1022,10 +1022,11 @@ impl Interp {
     /// (`registers_snapshot` of worker `i` of the checkpointed search;
     /// the others start from the main thread's).
     pub fn resume_registers(&self, main: &[u8], snaps: &[Vec<u8>]) -> Result<(), String> {
-        if !main.is_empty() {
-            *self.run.main_registers.lock().unwrap() = read_registers(main)?;
-        }
+        let main_regs = (!main.is_empty()).then(|| read_registers(main)).transpose()?;
         let resume = snaps.iter().map(|s| (!s.is_empty()).then(|| read_registers(s)).transpose()).collect::<Result<Vec<_>, String>>()?;
+        if let Some(regs) = main_regs {
+            *self.run.main_registers.lock().unwrap() = regs;
+        }
         self.run.effects.set_resume(resume);
         Ok(())
     }

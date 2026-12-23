@@ -162,6 +162,19 @@ fn paranoid_routing_reaches_the_action_powerset_pruning_decision() {
         !model.ip.without_effects(|| model.ip.prunes_powerset_binder(bound, body, &Env::default())),
         "reference evaluation must not install the powerset pruning plan"
     );
+    // Direct `ip.set_paranoid(true)` (without `without_effects`) must also disable `exists_subset`.
+    let cfg_p = tlx_front::cfg::parse_cfg("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").expect("cfg");
+    let mut ip_p = Interp::new(Program::load(&path, &[]).expect("load spec"), cfg_p).expect("interp");
+    Arc::get_mut(&mut ip_p).expect("unique interpreter").set_paranoid(true);
+    let paranoid_model = tlx_eval::InterpModel::new(ip_p).expect("paranoid model");
+    let p_next = self::body(&paranoid_model.ip, "Next");
+    let ExprKind::Quant { kind: tlx_sema::hir::QuantKind::Exists, bounds: p_bounds, body: p_body } = &*p_next.kind else {
+        panic!("paranoid Next is not an existential");
+    };
+    assert!(
+        !paranoid_model.ip.prunes_powerset_binder(&p_bounds[0], p_body, &Env::default()),
+        "set_paranoid(true) must disable exists_subset directly without without_effects"
+    );
 
     let mut init = Vec::new();
     model
@@ -284,4 +297,89 @@ PrimedFoldErr == (ApaFoldSet(F2, 0, 1..3))'
     assert!(ef.to_string().contains("\\div"));
     assert!(er.to_string().contains("\\div"));
     assert_eq!(reference.compiled_code_count(), 0, "paranoid mode must stay on eval_tree");
+}
+
+/// Direct `ip.set_paranoid(true)` must disable `leading_test_filter` in
+/// `enumerate/binders.rs` and both `LiveSpec::step_atom` and `STEPS` caching
+/// in `model/liveness.rs`, while preserving identical successors and atom bits.
+#[test]
+fn set_paranoid_directly_disables_leading_test_filter_and_liveness_steps_fast_paths() {
+    let dir = tlx_testkit::TempDir::new("paranoid-enum-live");
+    let src = tlx_testkit::module(
+        "ParanoidEnumLive",
+        "EXTENDS Naturals\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Step == \\E i \\in 1..5 : i > 3 /\\ x' = i\n\
+         Next == Step \\/ x' = 0\n\
+         Spec == Init /\\ [][Next]_x /\\ WF_x(Next) /\\ WF_x(Step)\n\
+         Prop == <> (x = 4)\n",
+    );
+    let path = dir.write("ParanoidEnumLive.tla", &src);
+    let load_model = |paranoid: bool| {
+        let cfg = tlx_front::cfg::parse_cfg("SPECIFICATION Spec\nPROPERTY Prop\n").expect("cfg");
+        let mut ip = Interp::new(Program::load(&path, &[]).expect("load"), cfg).expect("interp");
+        Arc::get_mut(&mut ip).expect("unique").set_paranoid(paranoid);
+        tlx_eval::InterpModel::new(ip).expect("model")
+    };
+    let fast = load_model(false);
+    let paranoid = load_model(true);
+
+    // 1. `leading_test_filter`: active in normal mode, disabled directly under `set_paranoid(true)`.
+    let s0 = [Value::Int(0)];
+    fn extract_quant(ip: &Arc<Interp>) -> (&tlx_sema::hir::Bound, &Expr) {
+        let ExprKind::Quant { bounds, body, .. } = &*self::body(ip, "Step").kind else {
+            panic!("Step is not existential");
+        };
+        (&bounds[0], body)
+    }
+    let (fb, fbody) = extract_quant(&fast.ip);
+    let (pb, pbody) = extract_quant(&paranoid.ip);
+    assert!(fast.ip.uses_leading_test_filter(&s0, 0, fb, fbody, &Env::default()), "normal mode must enable leading_test_filter");
+    assert!(
+        !paranoid.ip.uses_leading_test_filter(&s0, 0, pb, pbody, &Env::default()),
+        "set_paranoid(true) must disable leading_test_filter directly"
+    );
+
+    // Both produce identical successors.
+    let mut f_succ = Vec::new();
+    let mut p_succ = Vec::new();
+    let st0 = tlx_eval::model::State::new(Arc::from(s0.as_slice()), 0, 0);
+    for i in 0..fast.actions().len() {
+        fast.successors_of(&st0, i, &mut |s, _| {
+            f_succ.push(s.vals.to_vec());
+            true
+        })
+        .unwrap();
+    }
+    for i in 0..paranoid.actions().len() {
+        paranoid
+            .successors_of(&st0, i, &mut |s, _| {
+                p_succ.push(s.vals.to_vec());
+                true
+            })
+            .unwrap();
+    }
+    assert_eq!(f_succ, p_succ);
+
+    // 2. Liveness `step_atom` & `STEPS` fast paths: active in normal mode, disabled under `set_paranoid(true)`.
+    let s1 = [Value::Int(4)];
+    let next_step_idx = fast.live.next_steps.iter().position(|&b| b).expect("WF_x(Next) installs next_steps atom");
+    assert_eq!(fast.live.step_atom(&fast.ip, next_step_idx, &s0, &s1, 0), Some(true));
+    assert_eq!(
+        paranoid.live.step_atom(&paranoid.ip, next_step_idx, &s0, &s1, 0),
+        None,
+        "set_paranoid(true) must disable LiveSpec::step_atom"
+    );
+
+    let fast_act = fast.live.action_bits(&fast.ip, &s0, &s1, 0).unwrap();
+    assert!(fast.live.steps_cache_active(&fast.ip), "normal mode must populate STEPS");
+    let paranoid_act = paranoid.live.action_bits(&paranoid.ip, &s0, &s1, 0).unwrap();
+    assert!(!paranoid.live.steps_cache_active(&paranoid.ip), "set_paranoid(true) must bypass STEPS in action_bits");
+    assert_eq!(fast_act, paranoid_act, "normal and paranoid action_bits must agree");
+
+    let fast_st = fast.live.state_bits(&fast.ip, &s0, 0, &[fast_act.as_slice()]).unwrap();
+    let paranoid_st = paranoid.live.state_bits(&paranoid.ip, &s0, 0, &[paranoid_act.as_slice()]).unwrap();
+    assert!(!paranoid.live.steps_cache_active(&paranoid.ip), "set_paranoid(true) must bypass STEPS in state_bits");
+    assert_eq!(fast_st, paranoid_st, "normal and paranoid state_bits must agree");
 }

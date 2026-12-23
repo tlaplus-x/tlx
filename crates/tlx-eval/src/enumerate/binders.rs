@@ -87,7 +87,7 @@ impl<'a> Enumerator<'a> {
                 if let [l] = ls.as_slice() {
                     let stream = match ip.bound_elems(set, env, &self.cx())? {
                         BoundElems::Elems(elems) => {
-                            let filtered = if self.ip.is_reference_eval() { None } else { self.leading_test_filter(*l, &elems, body, env) };
+                            let filtered = if self.ip.bypass_fast_paths() { None } else { self.leading_test_filter(*l, &elems, body, env) };
                             return match filtered {
                                 Some(kept) => Interp::for_each_rebound_elems(*l, kept.into_iter(), env, |env2| self.go(body, env2, k)),
                                 None => Interp::for_each_rebound_elems(*l, elems, env, |env2| self.go(body, env2, k)),
@@ -136,7 +136,7 @@ impl<'a> Enumerator<'a> {
             return self.try_randomly(envs, |en, env2| en.go(body, &env2, k));
         }
         let mut go_on = true;
-        if !ip.is_reference_eval() && bounds.iter().any(|b| exists_subset::is_subset_bound(&b.set)) {
+        if !ip.bypass_fast_paths() && bounds.iter().any(|b| exists_subset::is_subset_bound(&b.set)) {
             let prune = |l: LocalId,
                          v: &Value,
                          rest: &[(&BoundVars, Option<LocalId>, BoundElems)],
@@ -450,6 +450,23 @@ fn stream_pruned_subsets(
         Some(e) => Err(e),
         None => Ok(done),
     }
+}
+
+/// Diagnostic (CODE-19 test seam): whether the single-binder existential path
+/// would apply `leading_test_filter` for `\E l \in set : body` on `s0` at
+/// `level`. Uses the exact enumerator gate and filter predicate.
+pub(crate) fn would_leading_test_filter(ip: &Arc<Interp>, s0: &[Value], level: u32, bound: &Bound, body: &Expr, env: &Env) -> bool {
+    if ip.bypass_fast_paths() {
+        return false;
+    }
+    let BoundVars::Many(ls) = &bound.vars else { return false };
+    let [l] = ls.as_slice() else { return false };
+    let mut noop = |_: &[Option<Value>]| Ok(true);
+    let en = Enumerator::new(ip, Some(StateOrigin::full(s0, level)), &mut noop);
+    let Ok(BoundElems::Elems(elems)) = ip.bound_elems(&bound.set, env, &en.cx()) else {
+        return false;
+    };
+    en.leading_test_filter(*l, &elems, body, env).is_some()
 }
 
 /// The largest materialized binder domain whose leading test is evaluated to

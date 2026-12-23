@@ -646,7 +646,9 @@ impl Interp {
     fn exec_other(self: &Arc<Self>, c: &Code, env: &Env, cx: &Ctx) -> EResult<Value> {
         Ok(match &c.node {
             Node::Lit(v) => v.clone(),
-            Node::Shared(v, n) => local::get(self.uid, Slot::Hoist(2 * n), || Ok::<_, crate::error::EvalError>(v.clone()))?,
+            Node::Shared(v, n) => {
+                local::get(self.uid, &self.live_token, Slot::Hoist(2 * n), || Ok::<_, crate::error::EvalError>(v.clone()))?
+            }
             Node::Hoist(inner, n, big) => self.exec_hoisted(inner, *n, big, env, cx)?,
             Node::Var(v) => self.read_var(*v, cx, c.span)?,
             Node::Local(l) => self.read_local(*l, env, cx)?,
@@ -654,7 +656,7 @@ impl Interp {
             Node::Call0(d) => self.call_def(*d, env, cx, c.span)?,
             Node::CfgDef(d) => {
                 let v = self.def_value.get(d).expect("a cfg value");
-                local::get(self.uid, Slot::Def(d.idx()), || Ok::<_, crate::error::EvalError>(v.clone()))?
+                local::get(self.uid, &self.live_token, Slot::Def(d.idx()), || Ok::<_, crate::error::EvalError>(v.clone()))?
             }
             Node::ConstDef(d) | Node::StateDef(d) if cx.keep_lazy() => self.call_def(*d, env, cx, c.span)?,
             Node::StateDef(d) => self.call_def_cached(*d, env, cx, c.span)?,
@@ -773,7 +775,7 @@ impl Interp {
         let v = self.exec(inner, env, cx)?;
         let mut budget = crate::memo::MAX_VALUE_NODES;
         if !v.has_lazy_callable() && crate::memo::small(&v, &mut budget) {
-            local::put(self.uid, slot, v.clone());
+            local::put(self.uid, &self.live_token, slot, v.clone());
         } else {
             big.store(true, Ordering::Relaxed);
         }

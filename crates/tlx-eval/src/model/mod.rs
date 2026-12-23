@@ -5,13 +5,12 @@
 //! The layers that face the outside world live in their own modules so that
 //! construction, execution, persistence and reporting stay at separate
 //! responsibility boundaries (CODE-03): `runtime_adapter.rs` holds the
-//! `tlx_runtime::Model` implementation, `report.rs` the TLC-shaped
-//! locations, coverage labels, ALIAS rendering and evaluation errors, and
-//! `checkpoint.rs` the checkpoint persistence. Their public paths are
-//! re-exported here, so the extraction does not move any API (`ARCH-10`).
+//! `tlx_runtime` (`Model`, `Persist`, `Checkpointed`, `AtomBits`) trait
+//! implementations and string-table checkpoint codecs, and `report.rs` holds
+//! TLC-shaped locations, coverage labels, ALIAS rendering and evaluation
+//! errors. Their public paths are re-exported here (`ARCH-10`).
 
 pub mod autosym;
-mod checkpoint;
 pub mod liveness;
 mod liveness_reify;
 mod optimization;
@@ -41,10 +40,10 @@ use crate::env::Env;
 use crate::error::{ConfigErrorKind, EResult, EvalError};
 use crate::eval::{same_rep, Ctx, DefCache, StateMemo};
 use crate::interp::Interp;
-pub use checkpoint::{restore_strings, strings_snapshot, STRINGS_FILE};
 pub use optimization::{ProjectionMode, ProofCertKind, ReducedProbe, SymmetryCertificate};
 pub(crate) use report::fmt_state;
 pub use report::{location_record, ActionInfo, StateRenderOpts};
+pub use runtime_adapter::{restore_strings, strings_snapshot, STRINGS_FILE};
 use spec::PropPart;
 pub use spec::TAUTOLOGY;
 pub use startup::SpecInit;
@@ -56,11 +55,46 @@ pub use witness::SafetyWitnessKind;
 /// and its latest successors).
 const MEMO_STATES: usize = 4;
 
+struct MemosState {
+    epoch: u64,
+    entries: Vec<(u64, std::sync::Weak<()>, Arc<[Value]>, Rc<StateMemo>)>,
+}
+
+impl MemosState {
+    fn new() -> Self {
+        Self { epoch: tlx_runtime::cache_mem::epoch(), entries: Vec::new() }
+    }
+
+    #[inline]
+    fn sync_epoch(&mut self) {
+        let cur = tlx_runtime::cache_mem::epoch();
+        if self.epoch != cur {
+            self.epoch = cur;
+            self.entries = Vec::new();
+        }
+    }
+}
+
 thread_local! {
     /// Memos of state-level definitions of recently used states, keyed by
     /// interpreter and state (the state is kept alive, so its address is not
-    /// reused while it is a key).
-    static MEMOS: std::cell::RefCell<Vec<(u64, Arc<[Value]>, Rc<StateMemo>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// reused while it is a key), paired with `Interp::live_token` and
+    /// `cache_mem::epoch()` so dropped interpreters and memory pressure
+    /// reclaim entries across worker threads (`CODE-11`, `CODE-15`).
+    static MEMOS: std::cell::RefCell<MemosState> = std::cell::RefCell::new(MemosState::new());
+}
+
+/// Evict this thread's cached state-level memos for a dropped interpreter
+/// (`Drop for Interp`). Safe during TLS teardown (`try_with`).
+pub(crate) fn evict_memos(uid: u64) {
+    let _ = MEMOS.try_with(|m| {
+        if let Ok(mut m) = m.try_borrow_mut() {
+            m.entries.retain(|(u, live, _, _)| *u != uid && live.strong_count() > 0);
+            if m.entries.is_empty() && m.entries.capacity() > 0 {
+                m.entries = Vec::new();
+            }
+        }
+    });
 }
 
 /// An interpreted state: variable values (in `VarId` order) plus the BFS level
@@ -1350,19 +1384,25 @@ impl InterpModel {
     fn memo(&self, s: &State) -> Rc<StateMemo> {
         MEMOS.with(|m| {
             let mut m = m.borrow_mut();
+            m.sync_epoch();
             let uid = self.ip.uid;
-            if let Some(i) = m.iter().position(|(u, v, _)| *u == uid && Arc::ptr_eq(v, &s.vals)) {
+            if let Some(i) = m.entries.iter().position(|(u, _, v, _)| *u == uid && Arc::ptr_eq(v, &s.vals)) {
                 // Most recently used last.
-                let e = m.remove(i);
-                let memo = e.2.clone();
-                m.push(e);
+                let e = m.entries.remove(i);
+                let memo = e.3.clone();
+                m.entries.push(e);
                 return memo;
             }
-            if m.len() == MEMO_STATES {
-                m.remove(0);
+            m.entries.retain(|(_, live, _, _)| live.strong_count() > 0);
+            if m.entries.len() == MEMO_STATES {
+                m.entries.remove(0);
             }
+            let was_empty = m.entries.is_empty();
             let memo = Rc::new(StateMemo::default());
-            m.push((uid, s.vals.clone(), memo.clone()));
+            m.entries.push((uid, Arc::downgrade(&self.ip.live_token), s.vals.clone(), memo.clone()));
+            if was_empty {
+                tlx_runtime::cache_mem::mark_populated();
+            }
             memo
         })
     }

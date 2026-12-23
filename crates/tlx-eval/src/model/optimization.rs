@@ -3,7 +3,6 @@
 mod confluence;
 mod const_oracle;
 mod erasure_sym;
-mod fresh_alloc;
 
 use std::collections::{HashMap, HashSet};
 
@@ -437,10 +436,6 @@ impl InterpModel {
         self.apply_confluence_avoiding(sym_keys)
     }
 
-    fn symmetry_cert_next(&self) -> Option<Expr> {
-        self.symmetry_cert_next_with(false)
-    }
-
     /// The next-state relation a symmetry certificate covers. `declared`
     /// permits a group installed from the cfg's `SYMMETRY` declaration: the
     /// caller certifies the combined product that includes the declared one
@@ -656,104 +651,160 @@ impl InterpModel {
         })
     }
 
+    /// Build the shared symmetry-certification inputs (`next`, `CheckSpec`,
+    /// `InterpConstOracle`) once and invoke `f` with them.
+    pub(super) fn with_sym_cert_inputs<R>(
+        &self,
+        allow_declared_sym: bool,
+        f: impl FnOnce(&Expr, tlx_sema::optimize::CheckSpec<'_>, &InterpConstOracle<'_>) -> Option<R>,
+    ) -> Option<R> {
+        let next = self.symmetry_cert_next_with(allow_declared_sym)?;
+        let init_props = self.init_prop_exprs();
+        let spec = self.check_spec(&init_props);
+        let oracle = InterpConstOracle::new(&self.ip);
+        f(&next, spec, &oracle)
+    }
+
+    /// Build `FreshAllocSymCertificate` inputs (`retained_vars`, `next`, `spec`,
+    /// `oracle`) shared by full-product and subgroup fresh-allocator certifiers.
+    fn with_fresh_alloc_inputs<R>(
+        &self,
+        f: impl FnOnce(&Expr, tlx_sema::optimize::CheckSpec<'_>, Option<&[VarId]>, &InterpConstOracle<'_>) -> Option<R>,
+    ) -> Option<R> {
+        if !self.live.is_empty() || self.state_projection || self.tau_action_count > 0 {
+            return None;
+        }
+        let retained_vars: Option<Vec<VarId>> =
+            if self.has_view() && !self.view_retains_all() { Some(self.tuple_view_vars()?) } else { None };
+        self.with_sym_cert_inputs(false, |next, spec, oracle| f(next, spec, retained_vars.as_deref(), oracle))
+    }
+
+    pub(crate) fn fresh_alloc_symmetry_certificate(&self, groups: &[tlx_sema::optimize::SymGroup]) -> Option<SymmetryCertificate> {
+        let lean = self.with_fresh_alloc_inputs(|next, spec, retained, oracle| {
+            tlx_sema::optimize::fresh_alloc_symmetry_certificate_with_spec(
+                &self.ip.prog,
+                &self.ip.cfg,
+                &self.init,
+                next,
+                spec,
+                groups,
+                retained,
+                Some(oracle),
+            )
+        })?;
+        Some(SymmetryCertificate::new(ProofCertKind::FreshAllocSymmetry, lean))
+    }
+
+    fn fresh_alloc_subgroup_symmetry_certificate(&self, subgroup: &tlx_sema::optimize::SymSubgroup) -> Option<SymmetryCertificate> {
+        let lean = self.with_fresh_alloc_inputs(|next, spec, retained, oracle| {
+            tlx_sema::optimize::fresh_alloc_subgroup_symmetry_certificate_with_spec(
+                &self.ip.prog,
+                &self.ip.cfg,
+                &self.init,
+                next,
+                spec,
+                subgroup,
+                retained,
+                Some(oracle),
+            )
+        })?;
+        Some(SymmetryCertificate::new(ProofCertKind::FreshAllocSymmetry, lean))
+    }
+
     pub(super) fn symmetry_certificate_with_layout_opts(
         &self,
         groups: &[tlx_sema::optimize::SymGroup],
         allow_orbit: bool,
     ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
         let has_int = groups.iter().any(|g| g.kind == tlx_sema::optimize::SymGroupKind::Int);
-        let next = self.symmetry_cert_next()?;
-        if self.tau_action_count > 0 {
-            if has_int {
-                return None;
+        self.with_sym_cert_inputs(false, |next, spec, oracle| {
+            if self.tau_action_count > 0 {
+                if has_int {
+                    return None;
+                }
+                return self.confluence_symmetry_certificate(next, groups).map(|cert| (cert, None));
             }
-            return self.confluence_symmetry_certificate(&next, groups).map(|cert| (cert, None));
-        }
-        let cfg = &self.ip.cfg;
-        let init_props = self.init_prop_exprs();
-        let spec = self.check_spec(&init_props);
-        let oracle = InterpConstOracle::new(&self.ip);
-        if !self.live.is_empty() {
-            let reified = self.live.reify_temporal(&self.ip)?;
-            let mut fair_buf = Vec::new();
-            let temporal = reified.as_temporal_spec(&mut fair_buf);
-            let certified = tlx_sema::optimize::temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle(
-                &self.ip.prog,
-                cfg,
-                &self.init,
-                &next,
-                spec,
-                temporal,
-                groups,
-                Some(&oracle),
-            )?;
-            return Some((SymmetryCertificate::new(certified.kind, certified.certificate), convert_var_layouts(certified.var_layouts)));
-        }
-        if self.state_projection {
-            if has_int {
-                return None;
-            }
-            let cert = tlx_sema::optimize::symmetry_projection_certificate_with_typed_groups(
-                &self.ip.prog,
-                cfg,
-                &self.init,
-                &next,
-                spec,
-                groups,
-                self.view.as_ref()?,
-            )?;
-            Some((cert, None))
-        } else if let Some(retained) = self.tuple_view_vars() {
-            // A declared tuple `VIEW`: a full-retention view is a bijection on
-            // states (plain symmetry certificate); an omitting view composes
-            // certified erasure with the orbit quotient over the exact
-            // retained tuple (fail closed for `Int` groups when omitting vars).
-            if has_int && retained.len() < self.ip.prog.vars.len() {
-                return None;
-            }
-            if has_int {
-                let certified = self.certify_full_symmetry_groups(&next, spec, groups, &oracle)?;
+            let cfg = &self.ip.cfg;
+            if !self.live.is_empty() {
+                let reified = self.live.reify_temporal(&self.ip)?;
+                let mut fair_buf = Vec::new();
+                let temporal = reified.as_temporal_spec(&mut fair_buf);
+                let certified = tlx_sema::optimize::temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle(
+                    &self.ip.prog,
+                    cfg,
+                    &self.init,
+                    next,
+                    spec,
+                    temporal,
+                    groups,
+                    Some(oracle),
+                )?;
                 return Some((SymmetryCertificate::new(certified.kind, certified.certificate), convert_var_layouts(certified.var_layouts)));
             }
-            let span = self.view.as_ref()?.span;
-            if let Some(cert) = tlx_sema::optimize::symmetry_view_certificate_with_typed_groups(
-                &self.ip.prog,
-                cfg,
-                &self.init,
-                &next,
-                spec,
-                groups,
-                &retained,
-                span,
-            ) {
-                return Some((cert, None));
-            }
-            if allow_orbit {
-                self.fresh_alloc_symmetry_certificate(groups).map(|c| (c, None))
+            if self.state_projection {
+                if has_int {
+                    return None;
+                }
+                let cert = tlx_sema::optimize::symmetry_projection_certificate_with_typed_groups(
+                    &self.ip.prog,
+                    cfg,
+                    &self.init,
+                    next,
+                    spec,
+                    groups,
+                    self.view.as_ref()?,
+                )?;
+                Some((cert, None))
+            } else if let Some(retained) = self.tuple_view_vars() {
+                if has_int && retained.len() < self.ip.prog.vars.len() {
+                    return None;
+                }
+                if has_int {
+                    let certified = self.certify_full_symmetry_groups(next, spec, groups, oracle)?;
+                    return Some((
+                        SymmetryCertificate::new(certified.kind, certified.certificate),
+                        convert_var_layouts(certified.var_layouts),
+                    ));
+                }
+                let span = self.view.as_ref()?.span;
+                if let Some(cert) = tlx_sema::optimize::symmetry_view_certificate_with_typed_groups(
+                    &self.ip.prog,
+                    cfg,
+                    &self.init,
+                    next,
+                    spec,
+                    groups,
+                    &retained,
+                    span,
+                ) {
+                    return Some((cert, None));
+                }
+                if allow_orbit {
+                    self.fresh_alloc_symmetry_certificate(groups).map(|c| (c, None))
+                } else {
+                    None
+                }
             } else {
-                None
+                if let Some(certified) = self.certify_full_symmetry_groups(next, spec, groups, oracle) {
+                    return Some((
+                        SymmetryCertificate::new(certified.kind, certified.certificate),
+                        convert_var_layouts(certified.var_layouts),
+                    ));
+                }
+                if allow_orbit {
+                    self.fresh_alloc_symmetry_certificate(groups).map(|c| (c, None))
+                } else {
+                    None
+                }
             }
-        } else {
-            if let Some(certified) = self.certify_full_symmetry_groups(&next, spec, groups, &oracle) {
-                return Some((SymmetryCertificate::new(certified.kind, certified.certificate), convert_var_layouts(certified.var_layouts)));
-            }
-            if allow_orbit {
-                self.fresh_alloc_symmetry_certificate(groups).map(|c| (c, None))
-            } else {
-                None
-            }
-        }
+        })
     }
 
     /// Certify a constant-stabilizing permutation subgroup (`SubgroupSymCertificate.lean`,
     /// or `FreshAllocSymCertificate.lean` when fresh-slot allocator `CHOOSE` / omitting
-    /// reconstructible tuple `VIEW` is present). This does not install the subgroup.
-    pub fn subgroup_symmetry_certificate(&self, subgroup: &tlx_sema::optimize::SymSubgroup) -> Option<SymmetryCertificate> {
-        self.subgroup_symmetry_certificate_with_layout(subgroup).map(|(cert, _)| cert)
-    }
-
-    /// Like [`Self::subgroup_symmetry_certificate`], also returning certified
-    /// per-variable `ScalarsetLayout`s whenever any sort has `SymGroupKind::Int`.
+    /// reconstructible tuple `VIEW` is present), also returning certified per-variable
+    /// `ScalarsetLayout`s whenever any sort has `SymGroupKind::Int`. Does not install.
+    #[doc(hidden)]
     pub fn subgroup_symmetry_certificate_with_layout(
         &self,
         subgroup: &tlx_sema::optimize::SymSubgroup,
@@ -772,46 +823,44 @@ impl InterpModel {
         if self.has_view() && !self.view_retains_all() {
             return if allow_orbit { self.fresh_alloc_subgroup_symmetry_certificate(subgroup).map(|c| (c, None)) } else { None };
         }
-        let next = self.symmetry_cert_next()?;
-        if self.tau_action_count > 0 {
-            return self.confluence_subgroup_symmetry_certificate(&next, subgroup).map(|cert| (cert, None));
-        }
-        let cfg = &self.ip.cfg;
-        let init_props = self.init_prop_exprs();
-        let spec = self.check_spec(&init_props);
-        let oracle = InterpConstOracle::new(&self.ip);
-        if !self.live.is_empty() {
-            let reified = self.live.reify_temporal(&self.ip)?;
-            let mut fair_buf = Vec::new();
-            let temporal = reified.as_temporal_spec(&mut fair_buf);
-            let c = tlx_sema::optimize::temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
+        self.with_sym_cert_inputs(false, |next, spec, oracle| {
+            if self.tau_action_count > 0 {
+                return self.confluence_subgroup_symmetry_certificate(next, subgroup).map(|cert| (cert, None));
+            }
+            let cfg = &self.ip.cfg;
+            if !self.live.is_empty() {
+                let reified = self.live.reify_temporal(&self.ip)?;
+                let mut fair_buf = Vec::new();
+                let temporal = reified.as_temporal_spec(&mut fair_buf);
+                let c = tlx_sema::optimize::temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
+                    &self.ip.prog,
+                    cfg,
+                    &self.init,
+                    next,
+                    spec,
+                    temporal,
+                    subgroup,
+                    Some(oracle),
+                )?;
+                return Some((SymmetryCertificate::new(c.kind, c.certificate), convert_var_layouts(c.var_layouts)));
+            }
+            if let Some(c) = tlx_sema::optimize::subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
                 &self.ip.prog,
                 cfg,
                 &self.init,
-                &next,
+                next,
                 spec,
-                temporal,
                 subgroup,
-                Some(&oracle),
-            )?;
-            return Some((SymmetryCertificate::new(c.kind, c.certificate), convert_var_layouts(c.var_layouts)));
-        }
-        if let Some(c) = tlx_sema::optimize::subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
-            &self.ip.prog,
-            cfg,
-            &self.init,
-            &next,
-            spec,
-            subgroup,
-            Some(&oracle),
-        ) {
-            return Some((SymmetryCertificate::new(c.kind, c.certificate), convert_var_layouts(c.var_layouts)));
-        }
-        if allow_orbit {
-            self.fresh_alloc_subgroup_symmetry_certificate(subgroup).map(|c| (c, None))
-        } else {
-            None
-        }
+                Some(oracle),
+            ) {
+                return Some((SymmetryCertificate::new(c.kind, c.certificate), convert_var_layouts(c.var_layouts)));
+            }
+            if allow_orbit {
+                self.fresh_alloc_subgroup_symmetry_certificate(subgroup).map(|c| (c, None))
+            } else {
+                None
+            }
+        })
     }
 
     /// Certify `combined` — the declared `.cfg` `SYMMETRY` factors plus extra
@@ -831,27 +880,25 @@ impl InterpModel {
         if !declared.iter().all(|factor| combined.contains(factor)) {
             return None;
         }
-        let next = self.symmetry_cert_next_with(true)?;
-        let init_props = self.init_prop_exprs();
-        let spec = self.check_spec(&init_props);
-        let oracle = InterpConstOracle::new(&self.ip);
-        if !self.live.is_empty() {
-            let reified = self.live.reify_temporal(&self.ip)?;
-            let mut fair_buf = Vec::new();
-            let temporal = reified.as_temporal_spec(&mut fair_buf);
-            return tlx_sema::optimize::temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle(
-                &self.ip.prog,
-                &self.ip.cfg,
-                &self.init,
-                &next,
-                spec,
-                temporal,
-                combined,
-                Some(&oracle),
-            )
-            .map(|c| SymmetryCertificate::new(c.kind, c.certificate));
-        }
-        self.certify_full_symmetry_groups(&next, spec, combined, &oracle).map(|c| SymmetryCertificate::new(c.kind, c.certificate))
+        self.with_sym_cert_inputs(true, |next, spec, oracle| {
+            if !self.live.is_empty() {
+                let reified = self.live.reify_temporal(&self.ip)?;
+                let mut fair_buf = Vec::new();
+                let temporal = reified.as_temporal_spec(&mut fair_buf);
+                return tlx_sema::optimize::temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle(
+                    &self.ip.prog,
+                    &self.ip.cfg,
+                    &self.init,
+                    next,
+                    spec,
+                    temporal,
+                    combined,
+                    Some(oracle),
+                )
+                .map(|c| SymmetryCertificate::new(c.kind, c.certificate));
+            }
+            self.certify_full_symmetry_groups(next, spec, combined, oracle).map(|c| SymmetryCertificate::new(c.kind, c.certificate))
+        })
     }
 
     /// Certify a disjoint product of full key permutation groups via the
@@ -870,17 +917,16 @@ impl InterpModel {
             return None;
         }
         if !self.has_view() || self.view_retains_all() {
-            let next = self.symmetry_cert_next()?;
-            let init_props = self.init_prop_exprs();
-            let spec = self.check_spec(&init_props);
-            if let Some(cert) = tlx_sema::optimize::choose_symmetry_certificate_with_typed_groups(
-                &self.ip.prog,
-                &self.ip.cfg,
-                &self.init,
-                &next,
-                spec,
-                groups,
-            ) {
+            if let Some(cert) = self.with_sym_cert_inputs(false, |next, spec, _| {
+                tlx_sema::optimize::choose_symmetry_certificate_with_typed_groups(
+                    &self.ip.prog,
+                    &self.ip.cfg,
+                    &self.init,
+                    next,
+                    spec,
+                    groups,
+                )
+            }) {
                 return Some(cert);
             }
         }

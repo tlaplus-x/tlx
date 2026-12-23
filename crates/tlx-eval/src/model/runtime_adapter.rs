@@ -208,3 +208,141 @@ impl Model for InterpModel {
         a.vals == b.vals
     }
 }
+
+/// The checkpoint file of the string intern table (`strings_snapshot`):
+/// restored first when recovering (`restore_strings`), since the intern
+/// order decides the order of values.
+pub const STRINGS_FILE: &str = "strings";
+
+/// The string intern table, for a checkpoint.
+pub fn strings_snapshot() -> Vec<u8> {
+    let mut w = tlx_value::ser::Writer::new();
+    tlx_value::ser::write_intern_table(&mut w);
+    w.into_bytes()
+}
+
+/// Restore the string intern table of a checkpoint (`strings_snapshot`),
+/// before anything else is interned (before the spec is parsed).
+pub fn restore_strings(b: &[u8]) -> Result<(), String> {
+    let mut r = tlx_value::ser::Reader::new(b);
+    let texts = tlx_value::ser::read_intern_table(&mut r).map_err(|e| format!("corrupt string table: {e}"))?;
+    r.finish().map_err(|e| format!("corrupt string table: {e}"))?;
+    tlx_value::intern::restore(&texts)
+}
+
+/// States in checkpoints: the values of the variables (`tlx_value::ser`).
+impl tlx_runtime::Persist<State> for InterpModel {
+    fn write_state(&self, s: &State, out: &mut Vec<u8>) -> Result<(), String> {
+        let mut w = tlx_value::ser::Writer::new();
+        for v in s.vals.iter() {
+            w.value(v).map_err(|e| format!("cannot write a state to a checkpoint: {e}"))?;
+        }
+        out.extend_from_slice(w.as_bytes());
+        Ok(())
+    }
+
+    fn read_state(&self, b: &[u8], depth: u32, fp: u64) -> Result<State, String> {
+        let mut r = tlx_value::ser::Reader::new(b);
+        let e = |e: tlx_value::ser::DecodeError| format!("corrupt state in the checkpoint: {e}");
+        let vals = (0..self.ip.prog.vars.len()).map(|_| r.value()).collect::<Result<Vec<_>, _>>().map_err(e)?;
+        r.finish().map_err(e)?;
+        Ok(State::new(vals.into(), depth, fp))
+    }
+}
+
+/// Checkpoints: the string table, and the TLCSet registers (with the
+/// counts of the `_POSSIBLE` predicates, which recovery restores).
+impl tlx_runtime::Checkpointed for InterpModel {
+    fn files(&self) -> Result<Vec<(String, Vec<u8>)>, String> {
+        Ok(vec![(STRINGS_FILE.to_string(), strings_snapshot())])
+    }
+
+    fn worker_snapshot(&self) -> Result<Vec<u8>, String> {
+        self.ip.registers_snapshot()
+    }
+
+    fn main_snapshot(&self) -> Result<Vec<u8>, String> {
+        self.ip.main_registers_snapshot()
+    }
+
+    fn restore_workers(&self, main: &[u8], snaps: &[Vec<u8>]) -> Result<(), String> {
+        self.ip.resume_registers(main, snaps)?;
+        self.restore_witnessed(main, snaps)
+    }
+}
+
+impl InterpModel {
+    /// Properties and fairness with the same atom numbering as this model's recorder.
+    pub fn liveness_input(&self) -> tlx_runtime::liveness::LiveInput<'_> {
+        tlx_runtime::liveness::LiveInput {
+            props: &self.live.props,
+            alone: &self.live.alone,
+            fairness: self
+                .live
+                .fairness
+                .iter()
+                .map(|f| tlx_live::Fairness { strong: f.strong, enabled: f.enabled, taken: f.taken })
+                .collect(),
+            concrete: self.has_view_or_symmetry() && (self.compatibility || !self.has_certified_temporal_symmetry()),
+        }
+    }
+
+    /// Whether any liveness state or action atom may evaluate an effectful
+    /// builtin (`TLCGet`/`TLCSet`, `Print`/`PrintT`, IO, random, `Trace`).
+    pub fn live_atoms_have_effects(&self) -> bool {
+        *self.live.has_effects.get_or_init(|| {
+            let cap = self.live.state_atoms.len() + self.live.action_atoms.len();
+            let mut roots = Vec::with_capacity(cap);
+            let mut envs: Vec<&Env> = Vec::with_capacity(cap);
+            for (expr, env) in self.live.atoms() {
+                roots.push(expr.clone());
+                envs.push(env);
+            }
+            spec::reaches_builtin(&self.ip, roots, &envs, |op| self.ip.is_effectful_builtin(op))
+        })
+    }
+}
+
+/// The interpreter's atoms on its own states.
+impl tlx_runtime::AtomBits<State> for InterpModel {
+    fn live_input(&self) -> Option<tlx_runtime::liveness::LiveInput<'_>> {
+        self.records_live_edges().then(|| self.liveness_input())
+    }
+
+    fn state(&self, s: &State, out: &[&[u64]]) -> Result<Vec<u64>, tlx_runtime::ModelError> {
+        self.live.state_bits(&self.ip, &s.vals, s.level, out).map_err(|e| self.error(e))
+    }
+    fn state_in(&self, memo: &mut tlx_live::AtomMemo, s: &State, out: &[&[u64]]) -> Result<Vec<u64>, tlx_runtime::ModelError> {
+        self.live.state_bits_in(&self.ip, memo, &s.vals, s.level, out).map_err(|e| self.error(e))
+    }
+    fn action(&self, s: &State, t: &State) -> Result<Vec<u64>, tlx_runtime::ModelError> {
+        self.live.action_bits(&self.ip, &s.vals, &t.vals, s.level).map_err(|e| self.error(e))
+    }
+    fn action_in(
+        &self,
+        memo: &mut tlx_live::AtomMemo,
+        s: &State,
+        t: &State,
+        mask: Option<&[u64]>,
+    ) -> Result<Vec<u64>, tlx_runtime::ModelError> {
+        self.live.action_bits_in(&self.ip, memo, &s.vals, &t.vals, s.level, mask).map_err(|e| self.error(e))
+    }
+    fn action_masks(&self) -> Option<&tlx_runtime::ActionMasks> {
+        self.live.action_masks.as_ref()
+    }
+    fn action_only(&self, s: &State, t: &State, mask: &[u64]) -> Result<Vec<u64>, tlx_runtime::ModelError> {
+        self.live.action_bits_only(&self.ip, &s.vals, &t.vals, s.level, Some(mask)).map_err(|e| self.error(e))
+    }
+    fn tableau(&self, t: &State) -> Result<(), tlx_runtime::ModelError> {
+        self.live.eval_tableau(&self.ip, &t.vals, t.level).map_err(|e| self.error(e))
+    }
+    fn tableau_bits(&self, t: &State) -> Result<Vec<u64>, tlx_runtime::ModelError> {
+        self.live.tableau_bits(&self.ip, &t.vals, t.level).map_err(|e| self.error(e))
+    }
+    fn has_action_atoms(&self) -> bool {
+        !self.live.action_atoms.is_empty()
+    }
+    fn has_effects(&self) -> bool {
+        self.live_atoms_have_effects()
+    }
+}

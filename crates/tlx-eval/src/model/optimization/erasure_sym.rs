@@ -95,18 +95,16 @@ impl InterpModel {
         if !declared.iter().all(|factor| combined.contains(factor)) {
             return None;
         }
-        let next = self.symmetry_cert_next_with(true)?;
-        let init_props = self.init_prop_exprs();
-        let spec = self.check_spec(&init_props);
-        let cert = tlx_sema::optimize::symmetry_projection_certificate_with_typed_groups(
-            &self.ip.prog,
-            &self.ip.cfg,
-            &self.init,
-            &next,
-            spec,
-            combined,
-            self.view.as_ref()?,
-        )?;
-        Some(cert)
+        self.with_sym_cert_inputs(true, |next, spec, _| {
+            tlx_sema::optimize::symmetry_projection_certificate_with_typed_groups(
+                &self.ip.prog,
+                &self.ip.cfg,
+                &self.init,
+                next,
+                spec,
+                combined,
+                self.view.as_ref()?,
+            )
+        })
     }
 }

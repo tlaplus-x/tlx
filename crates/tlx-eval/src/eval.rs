@@ -203,7 +203,7 @@ impl Interp {
 
     pub(crate) fn const_value(self: &Arc<Self>, c: ConstId, span: Span) -> EResult<Value> {
         match &self.consts[c.idx()] {
-            Some(ConstVal::Value(v)) => local::get(self.uid, Slot::Const(c.idx()), || Ok(v.clone())),
+            Some(ConstVal::Value(v)) => local::get(self.uid, &self.live_token, Slot::Const(c.idx()), || Ok(v.clone())),
             Some(ConstVal::Def(d)) => self.call_def(*d, &Env::default(), &Ctx::NONE, span),
             Some(ConstVal::Op(_) | ConstVal::Table(_)) => Err(EvalError::at("operator constant used as a value", span)),
             None => Err(EvalError::at(
@@ -605,6 +605,9 @@ impl Interp {
         match env.lookup(l) {
             Some(Binding::Val(v)) => Ok(v.clone()),
             Some(Binding::Thunk(t)) => {
+                if tlx_base::stack::low() {
+                    return Err(crate::depth::error(t.expr.span));
+                }
                 if let Some(memo) = &t.memo {
                     if memo.is_active_frame() {
                         if cx.can_memo_unprimed_env() && cx.state_frame_id() != 0 {
@@ -636,7 +639,13 @@ impl Interp {
                 }
                 self.eval(&t.expr, &t.env, cx)
             }
-            Some(Binding::Name(id, aenv)) => self.eval(self.prog.arena_expr(*id), aenv, cx),
+            Some(Binding::Name(id, aenv)) => {
+                let expr = self.prog.arena_expr(*id);
+                if tlx_base::stack::low() {
+                    return Err(crate::depth::error(expr.span));
+                }
+                self.eval(expr, aenv, cx)
+            }
             Some(Binding::Op(_)) => Err(EvalError::new("an operator argument was used as a value")),
             Some(Binding::LetCache(_)) => Err(EvalError::new("internal error: a LET cache was read as a local")),
             None => {
@@ -775,10 +784,10 @@ impl Interp {
         let elems = self.bound_elems_of(&v, set)?;
         match &elems {
             BoundElems::Elems(Elems::Shared(es, _)) if es.len() <= MAX_CACHED => {
-                local::put(self.uid, slot, Value::Tuple(es.clone()));
+                local::put(self.uid, &self.live_token, slot, Value::Tuple(es.clone()));
             }
             BoundElems::Elems(Elems::Interval(lo, end)) => {
-                local::put(self.uid, slot, Value::Interval(*lo, *end - 1));
+                local::put(self.uid, &self.live_token, slot, Value::Interval(*lo, *end - 1));
             }
             // Small closed `SUBSET S` / `kSubset(k, S)` domains (already in
             // normalized order and exempt from `-maxSetSize`): cache once per
@@ -788,7 +797,7 @@ impl Interp {
             BoundElems::Stream(sv) if ops::size_if_known(sv).is_some_and(|sz| sz <= MAX_CACHED as i64) => {
                 if let Ok(vec) = ops::enumerate_normalized(sv) {
                     let es: Arc<[Value]> = Arc::from(vec);
-                    local::put(self.uid, slot, Value::Tuple(es.clone()));
+                    local::put(self.uid, &self.live_token, slot, Value::Tuple(es.clone()));
                     return Ok(BoundElems::Elems(Elems::Shared(es, 0)));
                 }
             }
