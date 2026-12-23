@@ -9,15 +9,29 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use tlx_eval::{Interp, InterpModel};
 use tlx_value::limits;
 
-/// Run `f` under `-maxSetSize 10`, restoring the default afterwards.
-fn with_limit(f: impl FnOnce()) {
+struct MaxSetSizeGuard(i64);
+
+impl Drop for MaxSetSizeGuard {
+    fn drop(&mut self) {
+        limits::set_max_set_size(self.0);
+    }
+}
+
+fn limit_lock() -> MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let lock = LOCK.get_or_init(|| Mutex::new(()));
-    let guard: MutexGuard<'_, ()> = lock.lock().unwrap_or_else(|e| e.into_inner());
+    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn with_limit_unlocked(f: impl FnOnce()) {
+    let _reset = MaxSetSizeGuard(limits::max_set_size());
     limits::set_max_set_size(10);
     f();
-    limits::set_max_set_size(limits::DEFAULT_MAX_SET_SIZE);
-    drop(guard);
+}
+
+/// Run `f` under `-maxSetSize 10`, restoring the prior limit on return or panic.
+fn with_limit(f: impl FnOnce()) {
+    let _guard = limit_lock();
+    with_limit_unlocked(f);
 }
 
 fn load(body: &str, cfg: &str) -> InterpModel {
@@ -82,4 +96,18 @@ Next ==
         let err = successor_error(body, vec![tlx_value::Value::Int(0), base]);
         assert!(err.contains("too many elements"), "{err}");
     });
+}
+
+#[test]
+fn with_limit_restores_max_set_size_on_unwind() {
+    let _guard = limit_lock();
+    let prev = limits::max_set_size();
+    let res = std::panic::catch_unwind(|| {
+        with_limit_unlocked(|| {
+            assert_eq!(limits::max_set_size(), 10);
+            panic!("abort inside with_limit");
+        });
+    });
+    assert!(res.is_err());
+    assert_eq!(limits::max_set_size(), prev);
 }

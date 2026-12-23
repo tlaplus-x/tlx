@@ -44,119 +44,18 @@
 use std::sync::Arc;
 
 use tlx_sema::builtins::Builtin;
-use tlx_sema::hir::{ConstId, Def, DefId, DefKind, ExceptKey, Expr, ExprKind, LocalId, OpRef};
+use tlx_sema::hir::{ConstId, Def, DefId, Expr, ExprKind, LocalId, OpRef};
 use tlx_value::Value;
 
 use crate::env::{Binding, DeferPurity, Env, OpVal, Thunk, ThunkMemo, AT};
 use crate::error::{EResult, EvalError};
 use crate::eval::Ctx;
-use crate::interp::{ConstVal, Interp};
+use crate::interp::{ConstVal, EnvScope, Interp};
 
 /// Depth limit for cross-environment / closure indirections (`Binding::Name`,
-/// `Binding::Thunk`, `OpVal::Lambda`, `OpRef::Param`). Intra-AST `LET`
-/// definitions do not consume this budget and are bounded per `Env` by
-/// `EnvScope::seen_lets` and `EnvScope::clean_lets`.
+/// `Binding::Thunk`, `OpVal::Lambda`, `OpRef::Param`) in the recursive
+/// deferred-error purity and poisoned-arg walkers.
 const MAX_SCAN_DEPTH: usize = 64;
-
-/// Per-`Env` traversal state for `defer.rs` walkers. Creating a fresh
-/// `EnvScope` whenever switching to a different `Env` ensures shadowed locals,
-/// active `LET` recursion guards (`seen_lets`), and verified-clean `LET`
-/// definitions (`clean_lets`) never leak across environment boundaries.
-///
-/// The memo vectors are indexed by `in_enabled as usize` (`[0]` outside
-/// `ENABLED`, `[1]` inside native `ENABLED`; single-mode walkers use `[0]`) so
-/// action-level definitions proven clean inside `ENABLED` never leak to outer
-/// siblings. Whenever `shadowed` grows within an `Env`, callers truncate both
-/// `clean_lets` slots back to their pre-shadow lengths on exit so `LET`
-/// definitions that only appear clean under extra shadowed locals never leak to
-/// outer siblings.
-struct EnvScope<T = ()> {
-    shadowed: Vec<LocalId>,
-    seen_lets: [Vec<DefId>; 2],
-    clean_lets: [Vec<(DefId, T)>; 2],
-    /// Unshadowed locals in this `Env` already verified during the current
-    /// traversal (separated by `in_enabled as usize`), preventing exponential
-    /// rescans when `LET` definitions reference the same `Binding::Name` local
-    /// multiple times (e.g. `T == S \ {w}` where `w == CHOOSE x \in S : TRUE`).
-    clean_locals: [Vec<(LocalId, T)>; 2],
-}
-
-impl<T> Default for EnvScope<T> {
-    fn default() -> Self {
-        Self {
-            shadowed: Vec::new(),
-            seen_lets: [Vec::new(), Vec::new()],
-            clean_lets: [Vec::new(), Vec::new()],
-            clean_locals: [Vec::new(), Vec::new()],
-        }
-    }
-}
-
-impl<T: Copy> EnvScope<T> {
-    fn with_shadowed(locals: &[LocalId]) -> Self {
-        Self { shadowed: locals.to_vec(), ..Self::default() }
-    }
-
-    #[inline]
-    fn clean_lets_marks(&self) -> [usize; 2] {
-        Self::marks_of(&self.clean_lets)
-    }
-
-    #[inline]
-    fn truncate_clean_lets(&mut self, marks: [usize; 2]) {
-        Self::truncate_of(&mut self.clean_lets, marks);
-    }
-
-    #[inline]
-    fn marks_of(clean_lets: &[Vec<(DefId, T)>; 2]) -> [usize; 2] {
-        [clean_lets[0].len(), clean_lets[1].len()]
-    }
-
-    #[inline]
-    fn truncate_of(clean_lets: &mut [Vec<(DefId, T)>; 2], marks: [usize; 2]) {
-        clean_lets[0].truncate(marks[0]);
-        clean_lets[1].truncate(marks[1]);
-    }
-
-    #[inline]
-    fn lookup_clean_let(&self, mode: usize, d: DefId) -> Option<T> {
-        self.clean_lets[mode].iter().find_map(|&(id, v)| (id == d).then_some(v))
-    }
-
-    #[inline]
-    fn lookup_clean_local(&self, mode: usize, l: LocalId) -> Option<T> {
-        self.clean_locals[mode].iter().find_map(|&(id, v)| (id == l).then_some(v))
-    }
-
-    /// Visit direct scoped children of `e`, returning `true` as soon as
-    /// `pred` returns `true` for any child. Truncates both `clean_lets` slots
-    /// whenever a child introduces extra shadowed locals so shadow-dependent
-    /// clean-LET entries never leak to outer siblings (`clean_locals` only
-    /// records unshadowed lookups whose cross-environment walks use fresh
-    /// `EnvScope`s, so it is shadow-independent within this `Env`).
-    fn any_scoped_child(&mut self, e: &Expr, mut pred: impl FnMut(&Expr, &mut EnvScope<T>) -> bool) -> bool {
-        let base_shadowed = self.shadowed.len();
-        !tlx_sema::visit::for_each_scoped_child(e, &mut self.shadowed, &mut |c, sh| {
-            let grew = sh.len() > base_shadowed;
-            let clean_lets_marks = Self::marks_of(&self.clean_lets);
-            let mut child_scope = EnvScope {
-                shadowed: std::mem::take(sh),
-                seen_lets: std::mem::take(&mut self.seen_lets),
-                clean_lets: std::mem::take(&mut self.clean_lets),
-                clean_locals: std::mem::take(&mut self.clean_locals),
-            };
-            let hit = pred(c, &mut child_scope);
-            *sh = child_scope.shadowed;
-            self.seen_lets = child_scope.seen_lets;
-            self.clean_lets = child_scope.clean_lets;
-            self.clean_locals = child_scope.clean_locals;
-            if grew {
-                Self::truncate_of(&mut self.clean_lets, clean_lets_marks);
-            }
-            !hit
-        })
-    }
-}
 
 /// Recursion and completion state for non-LET definitions during
 /// [`Interp::expr_purity_in`].
@@ -176,7 +75,7 @@ impl Interp {
     /// `LazySet::Custom`. O(1) `false` when the program references no
     /// effectful builtins (`!self.program_has_effects`).
     #[inline]
-    fn value_may_have_effects(&self, v: &Value) -> bool {
+    pub(crate) fn value_may_have_effects(&self, v: &Value) -> bool {
         self.program_has_effects && v.has_lazy_callable()
     }
 
@@ -459,10 +358,9 @@ impl Interp {
     /// parameter outside its own parameter list. Used by `analyze_defs` to
     /// mark `LET RECURSIVE` fold helpers (`def_ho_recursive`).
     pub(crate) fn def_uses_enclosing_op_param(&self, d: DefId) -> bool {
-        let def = &self.prog.defs[d.idx()];
-        let mut scope = EnvScope::<()>::with_shadowed(&def.params);
+        let mut scope = EnvScope::<()>::default();
         scope.seen_lets[0].push(d);
-        self.def_body_applies_op_param(def, &mut scope)
+        scope.any_scoped_def_expr(&self.prog.defs[d.idx()], |e, s| self.expr_applies_op_param_in(e, s)).unwrap_or(false)
     }
 
     fn expr_applies_op_param_in(&self, e: &Expr, scope: &mut EnvScope<()>) -> bool {
@@ -487,39 +385,12 @@ impl Interp {
             return false;
         }
         scope.seen_lets[0].push(d);
-        let def = &self.prog.defs[d.idx()];
-        let mark = scope.shadowed.len();
-        let clean_marks = scope.clean_lets_marks();
-        let grew = !def.params.is_empty() || matches!(def.kind, DefKind::Fn { .. });
-        scope.shadowed.extend_from_slice(&def.params);
-        let found = self.def_body_applies_op_param(def, scope);
-        scope.shadowed.truncate(mark);
-        if grew {
-            scope.truncate_clean_lets(clean_marks);
-        }
+        let found = scope.any_scoped_def_expr(&self.prog.defs[d.idx()], |e, s| self.expr_applies_op_param_in(e, s)).unwrap_or(false);
         scope.seen_lets[0].pop();
         if !found {
             scope.clean_lets[0].push((d, ()));
         }
         found
-    }
-
-    fn def_body_applies_op_param(&self, def: &Def, scope: &mut EnvScope<()>) -> bool {
-        match &def.kind {
-            DefKind::Op(body) => self.expr_applies_op_param_in(body, scope),
-            DefKind::Fn { bounds, body } => {
-                let mut hit = false;
-                for b in bounds {
-                    if self.expr_applies_op_param_in(&b.set, scope) {
-                        hit = true;
-                        break;
-                    }
-                    scope.shadowed.extend_from_slice(b.vars.locals());
-                }
-                hit || self.expr_applies_op_param_in(body, scope)
-            }
-            DefKind::Pending => false,
-        }
     }
 
     /// Whether `e` syntactically references a free local (directly, through a
@@ -597,29 +468,6 @@ impl Interp {
             // TLA+ LET definitions are lazy: inspect a LET DefId only when
             // referenced by `Apply` or `OpArg` in `body` (or transitively).
             ExprKind::Let { body, .. } => self.expr_mentions_poisoned_in(body, env, keep_lazy, frame_id, scope, depth),
-            ExprKind::Except { base, updates } => {
-                if self.expr_mentions_poisoned_in(base, env, keep_lazy, frame_id, scope, depth) {
-                    return true;
-                }
-                for (keys, val) in updates {
-                    for k in keys {
-                        if let ExceptKey::Index(ix) = k {
-                            if ix.iter().any(|x| self.expr_mentions_poisoned_in(x, env, keep_lazy, frame_id, scope, depth)) {
-                                return true;
-                            }
-                        }
-                    }
-                    scope.shadowed.push(AT);
-                    let clean_marks = scope.clean_lets_marks();
-                    let hit = self.expr_mentions_poisoned_in(val, env, keep_lazy, frame_id, scope, depth);
-                    scope.truncate_clean_lets(clean_marks);
-                    scope.shadowed.pop();
-                    if hit {
-                        return true;
-                    }
-                }
-                false
-            }
             _ => scope.any_scoped_child(e, |c, s| self.expr_mentions_poisoned_in(c, env, keep_lazy, frame_id, s, depth)),
         }
     }
@@ -637,30 +485,9 @@ impl Interp {
             return false;
         }
         scope.seen_lets[0].push(d);
-        let def = &self.prog.defs[d.idx()];
-        let mark = scope.shadowed.len();
-        let clean_marks = scope.clean_lets_marks();
-        let grew = !def.params.is_empty() || matches!(def.kind, DefKind::Fn { .. });
-        scope.shadowed.extend_from_slice(&def.params);
-        let found = match &def.kind {
-            DefKind::Op(body) => self.expr_mentions_poisoned_in(body, env, keep_lazy, frame_id, scope, depth),
-            DefKind::Fn { bounds, body } => {
-                let mut hit = false;
-                for b in bounds {
-                    if self.expr_mentions_poisoned_in(&b.set, env, keep_lazy, frame_id, scope, depth) {
-                        hit = true;
-                        break;
-                    }
-                    scope.shadowed.extend_from_slice(b.vars.locals());
-                }
-                hit || self.expr_mentions_poisoned_in(body, env, keep_lazy, frame_id, scope, depth)
-            }
-            DefKind::Pending => false,
-        };
-        scope.shadowed.truncate(mark);
-        if grew {
-            scope.truncate_clean_lets(clean_marks);
-        }
+        let found = scope
+            .any_scoped_def_expr(&self.prog.defs[d.idx()], |e, s| self.expr_mentions_poisoned_in(e, env, keep_lazy, frame_id, s, depth))
+            .unwrap_or(false);
         scope.seen_lets[0].pop();
         if !found {
             scope.clean_lets[0].push((d, ()));
@@ -812,33 +639,6 @@ impl Interp {
             // TLA+ LET definitions are lazy: inspect a LET DefId only when
             // referenced by `Apply` or `OpArg` in `body` (or transitively).
             ExprKind::Let { body, .. } => self.expr_purity_walk(body, env, scope, defs, depth, in_enabled),
-            ExprKind::Except { base, updates } => {
-                let mut acc = self.expr_purity_walk(base, env, scope, defs, depth, in_enabled);
-                if acc.is_impure() {
-                    return DeferPurity::Impure;
-                }
-                for (keys, val) in updates {
-                    for k in keys {
-                        if let ExceptKey::Index(ix) = k {
-                            for x in ix {
-                                acc = acc.max(self.expr_purity_walk(x, env, scope, defs, depth, in_enabled));
-                                if acc.is_impure() {
-                                    return DeferPurity::Impure;
-                                }
-                            }
-                        }
-                    }
-                    scope.shadowed.push(AT);
-                    let clean_marks = scope.clean_lets_marks();
-                    acc = acc.max(self.expr_purity_walk(val, env, scope, defs, depth, in_enabled));
-                    scope.truncate_clean_lets(clean_marks);
-                    scope.shadowed.pop();
-                    if acc.is_impure() {
-                        return DeferPurity::Impure;
-                    }
-                }
-                acc
-            }
             ExprKind::Fairness { .. } | ExprKind::TemporalQuant { .. } => DeferPurity::Impure,
             ExprKind::InstVar { .. } | ExprKind::BoxAction { .. } | ExprKind::AngleAction { .. } => {
                 if !in_enabled {
@@ -1059,15 +859,7 @@ impl Interp {
             let prev_cycle = defs.hit_cycle;
             defs.hit_cycle = false;
             scope.seen_lets[mode].push(t);
-            let mark = scope.shadowed.len();
-            let clean_marks = scope.clean_lets_marks();
-            let grew = !def.params.is_empty() || matches!(def.kind, DefKind::Fn { .. });
-            scope.shadowed.extend_from_slice(&def.params);
             let p = self.def_body_purity(def, env, scope, defs, depth, in_enabled);
-            scope.shadowed.truncate(mark);
-            if grew {
-                scope.truncate_clean_lets(clean_marks);
-            }
             scope.seen_lets[mode].pop();
             let local_cycle = defs.hit_cycle;
             let closed = scope.seen_lets[mode].is_empty() && defs.active[mode].is_empty();
@@ -1102,7 +894,7 @@ impl Interp {
         let prev_cycle = defs.hit_cycle;
         defs.hit_cycle = false;
         defs.active[mode].push(t);
-        let mut inner = EnvScope::<DeferPurity>::with_shadowed(&def.params);
+        let mut inner = EnvScope::<DeferPurity>::default();
         let p = self.def_body_purity(def, &Env::EMPTY, &mut inner, defs, depth, in_enabled);
         defs.active[mode].pop();
         let local_cycle = defs.hit_cycle;
@@ -1123,20 +915,13 @@ impl Interp {
         depth: usize,
         in_enabled: bool,
     ) -> DeferPurity {
-        match &def.kind {
-            DefKind::Op(body) => self.expr_purity_walk(body, env, scope, defs, depth, in_enabled),
-            DefKind::Fn { bounds, body } => {
-                let mut acc = DeferPurity::Constant;
-                for b in bounds {
-                    acc = acc.max(self.expr_purity_walk(&b.set, env, scope, defs, depth, in_enabled));
-                    if acc.is_impure() {
-                        return DeferPurity::Impure;
-                    }
-                    scope.shadowed.extend_from_slice(b.vars.locals());
-                }
-                acc.max(self.expr_purity_walk(body, env, scope, defs, depth, in_enabled))
-            }
-            DefKind::Pending => DeferPurity::Impure,
+        let mut acc = DeferPurity::Constant;
+        match scope.any_scoped_def_expr(def, |e, s| {
+            acc = acc.max(self.expr_purity_walk(e, env, s, defs, depth, in_enabled));
+            acc.is_impure()
+        }) {
+            Some(_) => acc,
+            None => DeferPurity::Impure,
         }
     }
 }
@@ -1146,7 +931,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::Ordering;
     use tlx_front::ast::Span;
-    use tlx_sema::hir::{FairnessKind, QuantKind, RootSymbol};
+    use tlx_sema::hir::{DefKind, FairnessKind, QuantKind, RootSymbol};
 
     fn lookup_def(prog: &mut tlx_sema::Program, name: &str) -> DefId {
         match prog.lookup_root(name) {

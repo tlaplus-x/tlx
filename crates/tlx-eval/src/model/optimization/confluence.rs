@@ -44,13 +44,15 @@ impl InterpModel {
         Some(inputs)
     }
 
-    /// Certify composed well-founded tau-confluence prioritization × full-product
-    /// symmetry (`GeneratedConfluenceSymmetry`) for the currently installed
-    /// leading `0..self.tau_action_count` tau actions.
-    pub(super) fn confluence_symmetry_certificate(
+    /// Shared guard & input setup for composed tau-confluence × symmetry certification.
+    fn with_confluence_sym_inputs(
         &self,
-        next: &Expr,
         groups: &[tlx_sema::optimize::SymGroup],
+        f: impl FnOnce(
+            &[tlx_sema::optimize::ConfluenceActionInput],
+            tlx_sema::optimize::CheckSpec<'_>,
+            &InterpConstOracle<'_>,
+        ) -> Option<String>,
     ) -> Option<SymmetryCertificate> {
         if self.tau_action_count == 0
             || !self.confluence_symmetry_eligible()
@@ -62,18 +64,31 @@ impl InterpModel {
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
         let oracle = InterpConstOracle::new(&self.ip);
-        let lean = tlx_sema::optimize::confluence_symmetry_certificate(
-            &self.ip.prog,
-            &self.ip.cfg,
-            &self.init,
-            next,
-            &inputs,
-            self.tau_action_count,
-            spec,
-            groups,
-            Some(&oracle),
-        )?;
+        let lean = f(&inputs, spec, &oracle)?;
         Some(SymmetryCertificate::new(ProofCertKind::ConfluenceSymmetry, lean))
+    }
+
+    /// Certify composed well-founded tau-confluence prioritization × full-product
+    /// symmetry (`GeneratedConfluenceSymmetry`) for the currently installed
+    /// leading `0..self.tau_action_count` tau actions.
+    pub(super) fn confluence_symmetry_certificate(
+        &self,
+        next: &Expr,
+        groups: &[tlx_sema::optimize::SymGroup],
+    ) -> Option<SymmetryCertificate> {
+        self.with_confluence_sym_inputs(groups, |inputs, spec, oracle| {
+            tlx_sema::optimize::confluence_symmetry_certificate(
+                &self.ip.prog,
+                &self.ip.cfg,
+                &self.init,
+                next,
+                inputs,
+                self.tau_action_count,
+                spec,
+                groups,
+                Some(oracle),
+            )
+        })
     }
 
     /// Certify composed well-founded tau-confluence prioritization × constant-
@@ -84,28 +99,19 @@ impl InterpModel {
         next: &Expr,
         subgroup: &tlx_sema::optimize::SymSubgroup,
     ) -> Option<SymmetryCertificate> {
-        if self.tau_action_count == 0
-            || !self.confluence_symmetry_eligible()
-            || subgroup.groups.iter().any(|g| g.kind == tlx_sema::optimize::SymGroupKind::Int)
-        {
-            return None;
-        }
-        let inputs = self.confluence_action_inputs()?;
-        let init_props = self.init_prop_exprs();
-        let spec = self.check_spec(&init_props);
-        let oracle = InterpConstOracle::new(&self.ip);
-        let lean = tlx_sema::optimize::confluence_subgroup_symmetry_certificate(
-            &self.ip.prog,
-            &self.ip.cfg,
-            &self.init,
-            next,
-            &inputs,
-            self.tau_action_count,
-            spec,
-            subgroup,
-            Some(&oracle),
-        )?;
-        Some(SymmetryCertificate::new(ProofCertKind::ConfluenceSymmetry, lean))
+        self.with_confluence_sym_inputs(&subgroup.groups, |inputs, spec, oracle| {
+            tlx_sema::optimize::confluence_subgroup_symmetry_certificate(
+                &self.ip.prog,
+                &self.ip.cfg,
+                &self.init,
+                next,
+                inputs,
+                self.tau_action_count,
+                spec,
+                subgroup,
+                Some(oracle),
+            )
+        })
     }
 
     /// Derive and install certified well-founded tau-confluence action

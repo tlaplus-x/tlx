@@ -10,6 +10,8 @@
 mod call_graph;
 mod expr_query;
 
+pub(crate) use expr_query::EnvScope;
+
 use std::sync::atomic::Ordering;
 
 use tlx_sema::builtins::Builtin as B;

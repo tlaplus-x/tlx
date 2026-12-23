@@ -29,15 +29,26 @@ const MODES: [Mode; 9] = [
     ("compile-paranoid", true, &["-compile"], &[("TLX_PRERUN_REUSE", "0"), ("TLX_PARANOID", "1")]),
 ];
 
-/// Run `spec` / `cfg` across all `MODES` (plus paranoid IR), asserting expected
-/// exit code, required output substring, and bounded wall time.
-fn check_all_modes(name: &str, spec: &str, cfg: &str, expected_code: i32, expected_substr: &str) {
+/// Run `spec` / `cfg` across execution modes, asserting expected exit code,
+/// required output substring, and bounded wall time.
+///
+/// When `include_paranoid` is `false`, `TLX_PARANOID=1` modes are omitted:
+/// paranoid mode disables `exists_subset` narrowing as an unpruned reference
+/// oracle (`CODE-19`), so guarded `2^27` powersets intentionally fall back to
+/// exhaustive `SUBSET` enumeration. Paranoid parity for guarded powerset
+/// narrowing is covered by `variant3_subset_if_20_empty_guard_violates_inv`,
+/// `PerturbMultiTupleErr`, and `small_inline_subset_matches_tlc_counts_across_all_modes`.
+fn check_modes(name: &str, spec: &str, cfg: &str, expected_code: i32, expected_substr: &str, include_paranoid: bool) {
     let dir = tlx_testkit::TempDir::with_spec(name, spec, cfg);
     let tla = format!("{name}.tla");
     let cfg_file = format!("{name}.cfg");
     let extra_paranoid_ir: Mode =
         ("compile-paranoid-ir", true, &["-compile"], &[("TLX_PRERUN_REUSE", "0"), ("TLX_NO_NATIVE", "1"), ("TLX_PARANOID", "1")]);
-    for &(label, default_tier, args, envs) in MODES.iter().chain(std::iter::once(&extra_paranoid_ir)) {
+    let modes = MODES
+        .iter()
+        .chain(include_paranoid.then_some(&extra_paranoid_ir))
+        .filter(|&&(label, _, _, _)| include_paranoid || label != "compile-paranoid");
+    for &(label, default_tier, args, envs) in modes {
         let mut cmd = if default_tier { tlx_testkit::tlx_default!() } else { tlx_testkit::tlx!() };
         cmd.check(&tla).cfg(&cfg_file).args(["-workers", "1"]).args(args).dir(&dir).envs(envs.iter().copied()).timeout(TIMEOUT);
         let t0 = Instant::now();
@@ -49,6 +60,18 @@ fn check_all_modes(name: &str, spec: &str, cfg: &str, expected_code: i32, expect
             assert!(text.contains(expected_substr), "{name} ({label}, {elapsed:?}): missing {expected_substr:?}\n{text}");
         }
     }
+}
+
+/// Run `spec` / `cfg` across all `MODES` (plus paranoid IR).
+fn check_all_modes(name: &str, spec: &str, cfg: &str, expected_code: i32, expected_substr: &str) {
+    check_modes(name, spec, cfg, expected_code, expected_substr, true);
+}
+
+/// Run `spec` / `cfg` across all non-paranoid modes (for guarded `2^27`
+/// powerset narrowing tests where unpruned paranoid reference enumeration is
+/// intentionally exponential).
+fn check_non_paranoid_modes(name: &str, spec: &str, cfg: &str, expected_code: i32, expected_substr: &str) {
+    check_modes(name, spec, cfg, expected_code, expected_substr, false);
 }
 
 const CFG_INV: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
@@ -63,7 +86,7 @@ Next == \E s \in SUBSET (IF x THEN 1..27 ELSE {}) : s = {} /\ x' = FALSE
 Inv == x
 ====
 "#;
-    check_all_modes("Variant1", spec, CFG_INV, 12, "Invariant Inv is violated");
+    check_non_paranoid_modes("Variant1", spec, CFG_INV, 12, "Invariant Inv is violated");
 }
 
 #[test]
@@ -76,7 +99,7 @@ Next == \E s \in SUBSET (IF x THEN 1..27 ELSE {}) : s = {} /\ x' = FALSE
 Inv == TRUE
 ====
 "#;
-    check_all_modes("Variant2", spec, CFG_INV, 0, "2 distinct states found");
+    check_non_paranoid_modes("Variant2", spec, CFG_INV, 0, "2 distinct states found");
 }
 
 #[test]
@@ -129,7 +152,7 @@ Next == \E s \in SUBSET (IF x THEN 0..26 ELSE {}) : {} = s /\ x' = FALSE
 Inv == TRUE
 ====
 "#;
-    check_all_modes("PerturbRevEq", rev_eq, CFG_INV, 0, "2 distinct states found");
+    check_non_paranoid_modes("PerturbRevEq", rev_eq, CFG_INV, 0, "2 distinct states found");
 
     // Subset spelling `s \subseteq {}`, completing 2 states.
     let subset_empty = r#"---- MODULE PerturbSubsetEmpty ----
@@ -140,7 +163,7 @@ Next == \E s \in SUBSET (IF x THEN 1..27 ELSE {}) : s \subseteq {} /\ x' = FALSE
 Inv == TRUE
 ====
 "#;
-    check_all_modes("PerturbSubsetEmpty", subset_empty, CFG_INV, 0, "2 distinct states found");
+    check_non_paranoid_modes("PerturbSubsetEmpty", subset_empty, CFG_INV, 0, "2 distinct states found");
 
     // Helper operator `IsEmpty(t) == {} = t`.
     let helper_empty = r#"---- MODULE PerturbHelperEmpty ----
@@ -152,7 +175,7 @@ Next == \E s \in SUBSET (IF x THEN 1..27 ELSE {}) : IsEmpty(s) /\ x' = FALSE
 Inv == TRUE
 ====
 "#;
-    check_all_modes("PerturbHelperEmpty", helper_empty, CFG_INV, 0, "2 distinct states found");
+    check_non_paranoid_modes("PerturbHelperEmpty", helper_empty, CFG_INV, 0, "2 distinct states found");
 
     // Negated inequality `~(s # {})` and empty-interval equality `s = 1..0` /
     // `~(1..0 # s)` on boxed powerset completing all 2 states with `Inv == TRUE`.
@@ -171,7 +194,7 @@ Inv == TRUE
              Inv == TRUE\n\
              ====\n"
         );
-        check_all_modes(name, &spec, CFG_INV, 0, "2 distinct states found");
+        check_non_paranoid_modes(name, &spec, CFG_INV, 0, "2 distinct states found");
     }
 }
 
@@ -267,7 +290,7 @@ Next == \E k \in {1, 2}, s \in SUBSET (IF x THEN 0..26 ELSE {}) : {} = s /\ x' =
 Inv == x
 ====
 "#;
-    check_all_modes("PerturbMultiBinder", multi, CFG_INV, 12, "Invariant Inv is violated");
+    check_non_paranoid_modes("PerturbMultiBinder", multi, CFG_INV, 12, "Invariant Inv is violated");
 
     // Multi-binder where `k` is observed (`y'`), completing all 3 states
     // in both binder orders (`k` first and `s` first).
@@ -279,7 +302,7 @@ Next == \E k \in {1, 2}, s \in SUBSET (IF x THEN 0..26 ELSE {}) : {} = s /\ y' =
 Inv == x \in BOOLEAN /\ y \in {0, 1, 2}
 ====
 "#;
-    check_all_modes("PerturbMultiBinderUsed", multi_used, CFG_INV, 0, "3 distinct states found");
+    check_non_paranoid_modes("PerturbMultiBinderUsed", multi_used, CFG_INV, 0, "3 distinct states found");
 
     let multi_rev = r#"---- MODULE PerturbMultiBinderRev ----
 EXTENDS Naturals
@@ -289,7 +312,7 @@ Next == \E s \in SUBSET (IF x THEN 0..26 ELSE {}), k \in {1, 2} : {} = s /\ y' =
 Inv == x \in BOOLEAN /\ y \in {0, 1, 2}
 ====
 "#;
-    check_all_modes("PerturbMultiBinderRev", multi_rev, CFG_INV, 0, "3 distinct states found");
+    check_non_paranoid_modes("PerturbMultiBinderRev", multi_rev, CFG_INV, 0, "3 distinct states found");
 
     // Negative control: inner tuple-binder shape mismatch must not be hidden
     // by outer powerset pruning even when the body's empty/nonempty guards are
@@ -314,7 +337,7 @@ Next == \E s \in SUBSET (1..27) : s = {} /\ x' = FALSE
 Inv == x
 ====
 "#;
-    check_all_modes("PerturbDirect27Viol", direct_viol, CFG_INV, 12, "Invariant Inv is violated");
+    check_non_paranoid_modes("PerturbDirect27Viol", direct_viol, CFG_INV, 12, "Invariant Inv is violated");
 
     let direct_ok = r#"---- MODULE PerturbDirect27Ok ----
 EXTENDS Naturals
@@ -324,12 +347,12 @@ Next == \E s \in SUBSET (1..27) : s \subseteq {} /\ x' = FALSE
 Inv == x \in BOOLEAN
 ====
 "#;
-    check_all_modes("PerturbDirect27Ok", direct_ok, CFG_INV, 0, "2 distinct states found");
+    check_non_paranoid_modes("PerturbDirect27Ok", direct_ok, CFG_INV, 0, "2 distinct states found");
 
     // Typed direct powerset within the 24-element native `Subsets` bitset cap
     // (`1..20`) narrowed to `max_card = 0` by `binder_narrow` (`{} = s`).
     // Runs natively in C/JIT/IR in 1 step; exclude `TLX_PARANOID=1` because
-    // `without_effects` disables `exists_subset` on `2^20`.
+    // paranoid reference mode disables `exists_subset` on `2^20`.
     let direct20 = r#"---- MODULE PerturbDirect20 ----
 EXTENDS Naturals
 VARIABLE x
@@ -338,21 +361,7 @@ Next == \E s \in SUBSET (1..20) : {} = s /\ x' = FALSE
 Inv == x \in BOOLEAN
 ====
 "#;
-    let dir20 = tlx_testkit::TempDir::with_spec("PerturbDirect20", direct20, CFG_INV);
-    for &(label, default_tier, args, envs) in MODES.iter().filter(|m| m.0 != "compile-paranoid") {
-        let mut cmd = if default_tier { tlx_testkit::tlx_default!() } else { tlx_testkit::tlx!() };
-        cmd.check("PerturbDirect20.tla")
-            .cfg("PerturbDirect20.cfg")
-            .args(["-workers", "1"])
-            .args(args)
-            .dir(&dir20)
-            .envs(envs.iter().copied())
-            .timeout(TIMEOUT);
-        let out = cmd.run();
-        let text = out.text();
-        assert_eq!(out.code, 0, "PerturbDirect20 ({label}):\n{text}");
-        assert!(text.contains("2 distinct states found"), "PerturbDirect20 ({label}):\n{text}");
-    }
+    check_non_paranoid_modes("PerturbDirect20", direct20, CFG_INV, 0, "2 distinct states found");
 
     // `kSubset(13, ...)` (`C(27, 13) = 20,058,300` subsets): streams lazily and
     // stops on the first 13-subset witness.

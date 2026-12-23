@@ -66,6 +66,7 @@ fn steps_replaced_atom_same_count() {
 
 #[test]
 fn steps_repeated_spec_hits_cache_and_clone_resets_it() {
+    let _lock = crate::memo::CACHE_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (ip, mut live) = fixture("x' = 1");
     assert_eq!(edge(&live, &ip, 0, 1), [1]);
     let cached = STEPS.with(|steps| match &steps.borrow().atoms[0] {
@@ -89,6 +90,7 @@ fn steps_repeated_spec_hits_cache_and_clone_resets_it() {
 
 #[test]
 fn steps_bounded_fallback_and_policy_mutation() {
+    let _lock = crate::memo::CACHE_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (ip, mut live) = fixture(r"x' \in 1..65");
     for s in 0..i64::from(STEPS_OVER) {
         assert_eq!(edge(&live, &ip, s, 65), [1]);
@@ -111,6 +113,7 @@ fn steps_bounded_fallback_and_policy_mutation() {
 
 #[test]
 fn steps_failed_enumeration_preserves_direct_evaluation() {
+    let _lock = crate::memo::CACHE_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (ip, live) = fixture("x' = x'");
     assert_eq!(edge(&live, &ip, 0, 1), [1]);
     assert_eq!(edge(&live, &ip, 0, 0), [0]);
@@ -277,8 +280,9 @@ fn eval_particles_short_circuits_and_memoizes_inline_and_heap() {
         live.tableau = tlx_live::StateCheckTrie::from_particles([[(guard, true), (last, false)], [(guard, false), (pem, true)]]);
 
         let mut calls = vec![0usize; total];
+        let mut memo = tlx_live::AtomMemo::new(live.state_atoms.len());
         let bits = live
-            .eval_state_bits_with(|i| -> Result<bool, ()> {
+            .eval_state_bits_in(&mut memo, |i| -> Result<bool, ()> {
                 calls[i] += 1;
                 if i == last as usize {
                     panic!("trailing atom {last} must be short-circuited when guard {guard} is false");
@@ -510,4 +514,120 @@ fn label_actions_excludes_guard_actions_and_keeps_standalone_wf_masked() {
     let model_wf = crate::model::InterpModel::new(ip_wf).unwrap();
     let masks = model_wf.live.action_masks.as_ref().expect("standalone WF action must remain masked");
     assert_eq!(masks.decided, vec![1u64], "standalone WF <<A>>_x should stay decided in action_masks");
+}
+
+#[test]
+fn steps_from_distinguishes_extensionally_equal_domain_witnesses_and_evicts_on_shrink_and_drop() {
+    let _lock = crate::memo::CACHE_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct ResetPressure;
+    impl Drop for ResetPressure {
+        fn drop(&mut self) {
+            tlx_runtime::cache_mem::reset_pressure();
+        }
+    }
+    let _reset = ResetPressure;
+    tlx_runtime::cache_mem::reset_pressure();
+
+    let dir = tlx_testkit::TempDir::new("live-steps-witness");
+    // `ToString(DOMAIN x)` observes the domain witness: `<<1, 2>>` has domain
+    // `1..2` (`"1..2"`), while `[i \in {1, 2} |-> i]` has domain `{1, 2}` (`"{1, 2}"`).
+    // Adding an independent disjunct `B` ensures `A` is a strict subaction of `Next`
+    // (`next_steps[0] == false`, `from_steps[0] != No`) so `STEPS` handles `<<A>>_v`.
+    let body = "EXTENDS Integers, TLC\n\
+        VARIABLES x, out\n\
+        Init == x = <<1, 2>> /\\ out = \"\"\n\
+        A == out' = ToString(DOMAIN x) /\\ UNCHANGED x\n\
+        B == out' = \"other\" /\\ UNCHANGED x\n\
+        Next == A \\/ B\n\
+        Spec == Init /\\ [][Next]_<<x, out>> /\\ WF_<<x, out>>(A)\n\
+        Prop == <> (out = \"1..2\")\n";
+    let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+    let cfg = tlx_front::cfg::parse_cfg("SPECIFICATION Spec\nPROPERTY Prop\n").unwrap();
+    let prog = tlx_sema::Program::load(&path, &[]).unwrap();
+    let mut ip = Interp::new(prog, cfg).unwrap();
+    Arc::get_mut(&mut ip).unwrap().set_paranoid(false);
+    let model = crate::model::InterpModel::new(ip).unwrap();
+    assert!(!model.live.next_steps.first().copied().unwrap_or(false), "A must route through STEPS, not step_atom");
+    assert_ne!(model.live.from_steps.first().copied().unwrap_or_default(), FromSteps::No, "A must use STEPS enumeration");
+
+    let tuple_val = Value::tuple(vec![Value::Int(1), Value::Int(2)]);
+    let fcn_val = Value::Fcn(Arc::from([(Value::Int(1), Value::Int(1)), (Value::Int(2), Value::Int(2))]), tlx_value::FcnDom::Enumerated);
+    assert_eq!(tuple_val, fcn_val, "Tuple and Enumerated Fcn must be extensionally equal");
+    assert!(!tuple_val.exact_eq(&fcn_val), "Tuple and Enumerated Fcn must differ in exact_eq");
+
+    let s_tuple = [tuple_val.clone(), Value::str("")];
+    let s_fcn = [fcn_val.clone(), Value::str("")];
+    let t_tuple_str = [tuple_val, Value::str("1..2")];
+    let t_fcn_str = [fcn_val, Value::str("{1, 2}")];
+
+    // Evaluating on `s_tuple` populates `STEPS` for `s_tuple`; immediately evaluating
+    // on extensionally equal `s_fcn` must invalidate `STEPS` and recompute for `s_fcn`.
+    let b1 = model.live.action_bits(&model.ip, &s_tuple, &t_tuple_str, 0).unwrap();
+    assert_eq!(b1[0] & 1, 1, "A holds for Tuple -> \"1..2\"");
+    assert!(model.live.steps_cache_active(&model.ip));
+
+    let b2 = model.live.action_bits(&model.ip, &s_fcn, &t_tuple_str, 0).unwrap();
+    assert_eq!(b2[0] & 1, 0, "STEPS must not conflate Fcn with Tuple source state");
+
+    let b3 = model.live.action_bits(&model.ip, &s_fcn, &t_fcn_str, 0).unwrap();
+    assert_eq!(b3[0] & 1, 1, "A holds for Fcn -> \"{{1, 2}}\"");
+
+    // Stage 1 memory pressure (`cache_mem::shrink`) clears `STEPS` on next access.
+    assert!(tlx_runtime::cache_mem::shrink());
+    STEPS.with(|steps| {
+        let mut st = steps.borrow_mut();
+        st.sync_epoch_and_liveness();
+        assert!(st.spec.is_none() && st.src.is_empty(), "STEPS must clear on cache_mem epoch advance");
+    });
+
+    // Repopulate and verify `Drop for Interp` evicts `STEPS`.
+    let _ = model.live.action_bits(&model.ip, &s_tuple, &t_tuple_str, 0).unwrap();
+    assert!(model.live.steps_cache_active(&model.ip));
+    drop(model);
+    STEPS.with(|steps| {
+        let st = steps.borrow();
+        assert!(st.spec.is_none() && st.src.is_empty(), "Drop for Interp must evict STEPS");
+    });
+}
+
+#[test]
+fn recursive_temporal_constant_guard_resolves_past_depth_64_and_rejects_divergence() {
+    let dir = tlx_testkit::TempDir::new("live-rec-temporal-depth");
+    let body = "EXTENDS Naturals\n\
+        VARIABLE x\n\
+        RECURSIVE ap_2(_)\n\
+        ap_2(n) == IF n = 0 THEN <>(x = TRUE) ELSE ap_2(n - 1)\n\
+        RECURSIVE ap_let(_)\n\
+        ap_let(n) == LET m == n IN IF m = 0 THEN <>(x = TRUE) ELSE ap_let(m - 1)\n\
+        RECURSIVE div(_)\n\
+        div(n) == IF n < 0 THEN <>(x = TRUE) ELSE div(n + 1)\n\
+        Spec == x = TRUE /\\ [][x' = ~x]_x /\\ WF_x(x' = ~x)\n\
+        Prop64 == ap_2(64)\n\
+        Prop150 == ap_2(150)\n\
+        PropLet80 == ap_let(80)\n\
+        PropDiv == div(0)\n";
+    let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+
+    for prop in ["Prop64", "Prop150", "PropLet80"] {
+        let cfg = tlx_front::cfg::parse_cfg(&format!("SPECIFICATION Spec\nPROPERTY {prop}\n")).unwrap();
+        let prog = tlx_sema::Program::load(&path, &[]).unwrap();
+        let ip = Interp::new(prog, cfg).unwrap();
+        let model = crate::model::InterpModel::new(ip).unwrap_or_else(|e| panic!("{prop} must succeed: {e}"));
+        assert_eq!(model.live.props.len(), 1, "{prop}");
+        assert!(
+            matches!(model.live.alone.as_slice(), [Ltl::Eventually(inner)] if matches!(**inner, Ltl::State(_))),
+            "{prop} must reduce to <>(x = TRUE), got {:?}",
+            model.live.alone
+        );
+    }
+
+    // Genuinely divergent temporal recursion must still fail cleanly with stack overflow.
+    let cfg_div = tlx_front::cfg::parse_cfg("SPECIFICATION Spec\nPROPERTY PropDiv\n").unwrap();
+    let prog_div = tlx_sema::Program::load(&path, &[]).unwrap();
+    let ip_div = Interp::new(prog_div, cfg_div).unwrap();
+    let err = match crate::model::InterpModel::new(ip_div) {
+        Ok(_) => panic!("PropDiv must fail with stack overflow"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("stack overflow"), "unexpected PropDiv error: {err}");
 }

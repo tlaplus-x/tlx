@@ -3,29 +3,25 @@
 //! partially assigned target state; `x' = e` / `x' \in S` / `x' \subseteq S`
 //! with x' unassigned are assignments, everything else is a test.
 //!
-//! `go_inner` is the exhaustive state machine over expression kinds; the work
-//! of each kind is carried by the continuation-responsibility helpers in the
-//! child modules: `junction` (`\land`, `\lor` and `=>`), `binders` (`\E`,
-//! `\A`, `IF/THEN/ELSE`, `CASE`, `LET` and a lazily represented function
-//! applied), `calls` (an operator applied), `assign` (the assignment-shaped
-//! built-ins), `enabled` (`UNCHANGED`, `[A]_e` and `<<A>>_e`) and `compose`
-//! (`A \cdot B`).
+//! `go_inner` is the exhaustive state machine over expression kinds; the
+//! larger binder and assignment helpers live in `binders` (`\E`, `\A`,
+//! `IF/THEN/ELSE`, `CASE`, `LET`, and lazily represented function calls) and
+//! `assign` (the assignment-shaped built-ins), while connectives, operator
+//! expansion, `UNCHANGED`/`[A]_e`/`<<A>>_e`, and `A \cdot B` live here.
 
 mod assign;
 mod binders;
-mod calls;
-mod compose;
-mod enabled;
-mod junction;
+
+pub(crate) use binders::would_leading_test_filter;
 
 use std::rc::Rc;
 use std::sync::Arc;
 
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::*;
-use tlx_value::Value;
+use tlx_value::{order, Value};
 
-use crate::env::Env;
+use crate::env::{Binding, Env, OpVal};
 use crate::error::{EResult, EvalError};
 use crate::eval::{next_state_frame_id, BoundElems, Ctx, DefCache, StateMemo, StateOrigin};
 use crate::interp::Interp;
@@ -948,4 +944,213 @@ fn cont_has_effects(ip: &Interp, k: &Cont<'_>) -> bool {
 /// elision check may evaluate it once more without changing a run).
 fn domain_has_effects(ip: &Interp, b: &Bound, env: &Env) -> bool {
     has_effects(ip, &b.set, env, 0)
+}
+
+impl<'a> Enumerator<'a> {
+    /// `A /\ B /\ ...`: enumerate the head with the rest pending.
+    fn conjunction(&mut self, es: &[Expr], env: &Env, k: &Cont) -> EResult<bool> {
+        let k2 = Cont::push(Seg::Conj(&es[1..], env), k);
+        self.go(&es[0], env, &k2)
+    }
+
+    /// `A \/ B \/ ...` in generation mode (TLC's `-generate`).
+    fn disjunction_random(&mut self, es: &[Expr], env: &Env, k: &Cont) -> EResult<bool> {
+        let n = es.len();
+        let mut i = tlx_runtime::live::gen_below(n);
+        let stride = tlx_runtime::live::gen_stride();
+        for _ in 0..n {
+            if !self.go(&es[i], env, k)? {
+                return Ok(false);
+            }
+            if tlx_runtime::live::has_states() {
+                break;
+            }
+            i = (i + stride) % n;
+        }
+        Ok(true)
+    }
+
+    /// `A \/ B \/ ...`: enumerate every disjunct.
+    fn disjunction(&mut self, es: &[Expr], env: &Env, k: &Cont) -> EResult<bool> {
+        for c in es {
+            if !self.go(c, env, k)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `A => B`: test the antecedent, then enumerate the consequent or drop the conjunct.
+    fn implies(&mut self, args: &[Expr], env: &Env, k: &Cont) -> EResult<bool> {
+        if self.eval_bool(&args[0], env)? {
+            self.go(&args[1], env, k)
+        } else {
+            self.cont(k)
+        }
+    }
+
+    /// `F(args)` for an operator constant `F` the cfg replaced by a definition.
+    fn apply_const(&mut self, c: &ConstId, args: &[Expr], e: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
+        let ip: &'a Arc<Interp> = self.ip;
+        match ip.const_op_ref(*c) {
+            Some(OpRef::Def(d)) => self.go_call(d, args, e, env, k),
+            Some(OpRef::Builtin(b)) => self.go_builtin(b, args, e, env, k),
+            _ => self.test(e, env, k),
+        }
+    }
+
+    /// `F(args)` for an operator parameter `F`: expand the operator it is bound to.
+    fn apply_param(&mut self, l: &LocalId, args: &[Expr], e: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
+        let ip: &'a Arc<Interp> = self.ip;
+        match env.lookup(*l) {
+            Some(Binding::Op(OpVal::Ref(OpRef::Def(d)))) => self.go_call(*d, args, e, env, k),
+            Some(Binding::Op(OpVal::Ref(OpRef::Builtin(b)))) => self.go_builtin(*b, args, e, env, k),
+            Some(Binding::Op(OpVal::Ref(OpRef::Const(c)))) => self.apply_const(c, args, e, env, k),
+            Some(Binding::Op(OpVal::Lambda(lam))) => {
+                let env2 = ip.bind_params(&lam.params, args, env, &self.cx(), lam.env.clone(), true, false, false)?;
+                self.go(&lam.body, &env2, k)
+            }
+            _ => self.test(e, env, k),
+        }
+    }
+
+    /// Enumerate builtin operator `op` applied to `args` (when reached through
+    /// an operator parameter or constant override).
+    fn go_builtin(&mut self, op: B, args: &[Expr], e: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
+        let call = Expr::new(ExprKind::Builtin { op, args: args.to_vec() }, e.span);
+        self.go(&call, env, k)
+    }
+
+    /// A `Local` bound to a call-by-name expression: enumerate that expression.
+    fn local_expr(&mut self, l: &LocalId, e: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
+        match env.lookup(*l) {
+            Some(b) if b.by_name(&self.ip.prog).is_some() => {
+                let (e, env) = b.by_name(&self.ip.prog).unwrap();
+                self.go(e, env, k)
+            }
+            _ => self.test(e, env, k),
+        }
+    }
+
+    /// `e`, an application of definition `d` to `args`: user-defined operators
+    /// are expanded (arguments by name) so assignments inside them are recognized.
+    fn go_call(&mut self, d: DefId, args: &[Expr], e: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
+        let ip: &'a Arc<Interp> = self.ip;
+        let d = ip.redirect_def(d);
+        let def = &ip.prog.defs[d.idx()];
+        let expand = ip.def_defer_errors[d.idx()] || ip.def_by_name[d.idx()];
+        match &def.kind {
+            DefKind::Op(body) if expand && def.builtin.is_none() && !ip.def_value.contains_key(&d) && !ip.def_const[d.idx()] => {
+                let _depth = if ip.is_recursive(d) { Some(crate::depth::Guard::enter(e.span)?) } else { None };
+                let env2 = ip.bind_params(&def.params, args, env, &self.cx(), ip.def_env(d, env), true, false, false)?;
+                self.go(body, &env2, k)
+            }
+            _ => self.test(e, env, k),
+        }
+    }
+
+    /// `[A]_e`: enumerate `A`, then have `e` unchanged.
+    fn box_action(&mut self, action: &Expr, sub: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
+        if !self.go(action, env, k)? {
+            return Ok(false);
+        }
+        self.unchanged(sub, env, k)
+    }
+
+    /// `<<A>>_e`: enumerate `A` with the elements of `e` required to change.
+    fn angle_action(&mut self, action: &Expr, sub: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
+        let k2 = Cont::push(Seg::MustChange(sub, env), k);
+        self.go(action, env, &k2)
+    }
+
+    /// `UNCHANGED e` as an action: assigns unassigned variables.
+    fn unchanged(&mut self, e: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
+        if let Some(v) = self.var_of(e, env) {
+            let cur = match self.origin.unwrap().s0.get(v.idx()) {
+                Some(x) => x.clone(),
+                None => self.eval(e, env)?,
+            };
+            return match &self.s1[v.idx()] {
+                None => self.assign(v, cur, k),
+                Some(x) => {
+                    if order::eq_tlc(x, &cur)? {
+                        self.cont(k)
+                    } else {
+                        Ok(true)
+                    }
+                }
+            };
+        }
+        let ip: &'a Arc<Interp> = self.ip;
+        match &*e.kind {
+            ExprKind::Tuple(es) if self.enabled && es.len() > 2 => {
+                let k1 = Cont::push(Seg::UnchangedRev(&es[1..], env), k);
+                let k2 = Cont::push(Seg::Unchanged(&es[..1], env), &k1);
+                self.cont(&k2)
+            }
+            ExprKind::Tuple(es) => {
+                let k2 = Cont::push(Seg::Unchanged(es, env), k);
+                self.cont(&k2)
+            }
+            ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => match ip.plain_op_body(*d) {
+                Some((d, body)) => self.unchanged(body, &ip.def_env(d, env), k),
+                None => self.unchanged_eval(e, env, k),
+            },
+            ExprKind::Local(l) => match env.lookup(*l).and_then(|b| b.by_name(&ip.prog)) {
+                Some((inner, inner_env)) => self.unchanged(inner, inner_env, k),
+                None => self.unchanged_eval(e, env, k),
+            },
+            ExprKind::Let { defs, body } => {
+                let (env2, _frame) = ip.let_env(defs, env);
+                self.unchanged(body, &env2, k)
+            }
+            _ => self.unchanged_eval(e, env, k),
+        }
+    }
+
+    /// `UNCHANGED e` evaluated as a test.
+    fn unchanged_eval(&mut self, e: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
+        if self.is_unchanged(e, env)? {
+            self.cont(k)
+        } else {
+            Ok(true)
+        }
+    }
+
+    /// `A \cdot B` (`\E t : A(s0, t) /\ B(t, s1)`): the successors of B from
+    /// each successor of A, continuing with `k` (compat.md D-19).
+    fn compose(&mut self, a: &Expr, b: &Expr, env: &Env, k: &Cont) -> EResult<bool> {
+        let origin = self.origin.expect("composition in Next");
+        let mids = composition_mids_for(self.ip, origin, a, env, self.enabled)?;
+        if self.count_composed {
+            self.ip.count_composed_states(mids.len() as u64);
+        }
+        for mid in mids {
+            let mid_origin = origin.shifted_partial(&mid);
+            for fin in partial_successors_for(self.ip, mid_origin, b, env, usize::MAX, self.enabled)?.unwrap_or_default() {
+                let mut conflict = false;
+                for (x, y) in self.s1.iter().zip(&fin) {
+                    if let (Some(x), Some(y)) = (x, y) {
+                        if !order::eq_tlc(x, y)? {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                }
+                if conflict {
+                    continue;
+                }
+                debug_assert_eq!(self.s1.len(), fin.len());
+                let merged: Vec<Option<Value>> = self.s1.iter().zip(fin).map(|(x, y)| y.or_else(|| x.clone())).collect();
+                let unassigned = merged.iter().filter(|v| v.is_none()).count();
+                let (saved, saved_unassigned) = self.replace_s1(merged, unassigned);
+                let go_on = self.cont(k);
+                self.replace_s1(saved, saved_unassigned);
+                if !go_on? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
 }

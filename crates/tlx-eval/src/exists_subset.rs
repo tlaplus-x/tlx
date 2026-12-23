@@ -62,7 +62,7 @@ pub(crate) fn plan_for(ip: &Interp, vars: &BoundVars, body: &Expr, env: &Env) ->
 /// multi-binder existential), stopping before any leading conjunct that
 /// mentions an unbound inner binder in `forbidden`.
 pub(crate) fn plan_for_local(ip: &Interp, var: LocalId, body: &Expr, env: &Env, forbidden: &[LocalId]) -> Option<ExistsSubsetPlan> {
-    if ip.is_reference_eval() {
+    if ip.bypass_fast_paths() {
         return None;
     }
     ExistsSubsetPlan::compile_local(ip, var, body, env, forbidden)

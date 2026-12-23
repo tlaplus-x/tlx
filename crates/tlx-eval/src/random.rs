@@ -24,7 +24,7 @@ use crate::interp::Interp;
 
 /// `java.util.Random` (48-bit linear congruential generator).
 #[derive(Clone, Debug)]
-pub struct JavaRandom {
+struct JavaRandom {
     seed: u64,
 }
 
@@ -32,7 +32,7 @@ const MULTIPLIER: u64 = 0x5_DEEC_E66D;
 const MASK: u64 = (1 << 48) - 1;
 
 impl JavaRandom {
-    pub fn new(seed: i64) -> JavaRandom {
+    fn new(seed: i64) -> JavaRandom {
         JavaRandom { seed: (seed as u64 ^ MULTIPLIER) & MASK }
     }
 
@@ -42,7 +42,7 @@ impl JavaRandom {
     }
 
     /// `nextInt(bound)` (bound > 0).
-    pub fn next_int(&mut self, bound: i32) -> i32 {
+    fn next_int(&mut self, bound: i32) -> i32 {
         if bound & -bound == bound {
             return ((bound as i64 * self.next(31) as i64) >> 31) as i32;
         }
@@ -55,14 +55,14 @@ impl JavaRandom {
         }
     }
 
-    pub fn next_double(&mut self) -> f64 {
+    fn next_double(&mut self) -> f64 {
         let hi = (self.next(26) as i64) << 27;
         let lo = self.next(27) as i64;
         (hi + lo) as f64 * (1.0 / (1u64 << 53) as f64)
     }
 
     /// `floor(nextDouble() * n)`: TLC's random index into a set of size n.
-    pub fn index(&mut self, n: usize) -> usize {
+    fn index(&mut self, n: usize) -> usize {
         ((self.next_double() * n as f64).floor() as usize).min(n.saturating_sub(1))
     }
 }
@@ -112,7 +112,7 @@ impl Interp {
     }
 
     /// Run `f` with the generator for context `cx`.
-    pub(crate) fn with_random<T>(&self, cx: &Ctx, f: impl FnOnce(&mut JavaRandom) -> T) -> EResult<T> {
+    fn with_random<T>(&self, cx: &Ctx, f: impl FnOnce(&mut JavaRandom) -> T) -> EResult<T> {
         let key = if let Some(s0) = cx.s0() {
             match s0.complete_values() {
                 Some(v) => Key::State(tlx_value::fingerprint::fingerprint(&Value::tuple(v))?),

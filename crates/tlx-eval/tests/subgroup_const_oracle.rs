@@ -217,8 +217,9 @@ Next == \E m \in Node : {cur, m} \in Edges /\ cur' = m
 Inv == cur \in Node
 ====
 "#;
-    let lit_cert =
-        load_model("EdgesLit", lit_tla, ring_cfg).subgroup_symmetry_certificate(&d4).expect("literal Edges should certify under D_4");
+    let (lit_cert, _) = load_model("EdgesLit", lit_tla, ring_cfg)
+        .subgroup_symmetry_certificate_with_layout(&d4)
+        .expect("literal Edges should certify under D_4");
 
     // 2. Recursive LET fold (`RECURSIVE Gather(_)`) computing the same Edges set.
     let rec_let_tla = r#"---- MODULE EdgesRecLet ----
@@ -238,8 +239,8 @@ Next == \E m \in Node : {cur, m} \in Edges /\ cur' = m
 Inv == cur \in Node
 ====
 "#;
-    let rec_let_cert = load_model("EdgesRecLet", rec_let_tla, ring_cfg)
-        .subgroup_symmetry_certificate(&d4)
+    let (rec_let_cert, _) = load_model("EdgesRecLet", rec_let_tla, ring_cfg)
+        .subgroup_symmetry_certificate_with_layout(&d4)
         .expect("recursive LET Edges should certify under D_4");
     assert_eq!(extract_consts_block(&rec_let_cert), extract_consts_block(&lit_cert));
 
@@ -260,14 +261,14 @@ Next == \E m \in Node : {cur, m} \in Edges /\ cur' = m
 Inv == cur \in Node
 ====
 "#;
-    let rec_fn_cert = load_model("EdgesRecFn", rec_fn_tla, ring_cfg)
-        .subgroup_symmetry_certificate(&d4)
+    let (rec_fn_cert, _) = load_model("EdgesRecFn", rec_fn_tla, ring_cfg)
+        .subgroup_symmetry_certificate_with_layout(&d4)
         .expect("recursive LET function Edges should certify under D_4");
     assert_eq!(extract_consts_block(&rec_fn_cert), extract_consts_block(&lit_cert));
 
     // Out-of-domain recursive function LET (`f[Node]` with domain `SUBSET {n1, n2}`) must fail closed.
     let bad_rec_fn_tla = rec_fn_tla.replace("MODULE EdgesRecFn", "MODULE EdgesBadRecFn").replace("SUBSET Node", "SUBSET {n1, n2}");
-    assert!(load_model("EdgesBadRecFn", &bad_rec_fn_tla, ring_cfg).subgroup_symmetry_certificate(&d4).is_none());
+    assert!(load_model("EdgesBadRecFn", &bad_rec_fn_tla, ring_cfg).subgroup_symmetry_certificate_with_layout(&d4).is_none());
 
     // 4. SetFilter over SUBSET Node computing the same Edges set.
     let filter_tla = r#"---- MODULE EdgesFilter ----
@@ -281,8 +282,8 @@ Next == \E m \in Node : {cur, m} \in Edges /\ cur' = m
 Inv == cur \in Node
 ====
 "#;
-    let filter_cert = load_model("EdgesFilter", filter_tla, ring_cfg)
-        .subgroup_symmetry_certificate(&d4)
+    let (filter_cert, _) = load_model("EdgesFilter", filter_tla, ring_cfg)
+        .subgroup_symmetry_certificate_with_layout(&d4)
         .expect("SetFilter Edges should certify under D_4");
     assert_eq!(extract_consts_block(&filter_cert), extract_consts_block(&lit_cert));
 
@@ -298,10 +299,11 @@ Inv == cur \in Node
 ====
 "#;
     let mat_model = load_model("EdgeMatrix", mat_tla, ring_cfg);
-    let mat_cert = mat_model.subgroup_symmetry_certificate(&d4).expect("multi-binder FnConstruct Adj should certify under D_4");
+    let (mat_cert, _) =
+        mat_model.subgroup_symmetry_certificate_with_layout(&d4).expect("multi-binder FnConstruct Adj should certify under D_4");
     verify_lean_if_available("multi-binder-adj", &mat_model, &mat_cert, &["generators_valid", "generated_subgroup_sound"]);
     let bad_swap = SymSubgroup { groups: d4.groups.clone(), generators: vec![vec![vec![1, 0, 2, 3]]] };
-    assert!(mat_model.subgroup_symmetry_certificate(&bad_swap).is_none());
+    assert!(mat_model.subgroup_symmetry_certificate_with_layout(&bad_swap).is_none());
 
     // 6. 1..n function vs tuple literal (`<<k1, k2>>` vs `[i \in 1..2 |-> IF i = 1 THEN k1 ELSE k2]`
     //    vs `[i \in {1, 2} |-> ...]` vs `1 :> k1 @@ 2 :> k2`) normalize identically through InterpConstOracle.
@@ -320,7 +322,8 @@ Inv == cur \in Node
              Pairs == {expr}\nInit == p \\in Pairs\nNext == p' \\in Pairs\nInv == p[1] \\in Key /\\ p[2] \\in Key\n====\n"
         );
         let pair_model = load_model(&format!("Pair{label}"), &tla, pair_cfg);
-        let cert = pair_model.subgroup_symmetry_certificate(&swap_k).unwrap_or_else(|| panic!("{label} should certify identically"));
+        let (cert, _) =
+            pair_model.subgroup_symmetry_certificate_with_layout(&swap_k).unwrap_or_else(|| panic!("{label} should certify identically"));
         let consts = extract_consts_block(&cert).to_owned();
         if let Some(ref prev) = expected_consts {
             assert_eq!(&consts, prev, "{label} must emit identical ConstVal table to TupleLit");
@@ -350,7 +353,7 @@ Inv == x \in Node
 ====
 "#;
     let big_model = load_model("BigInterval", big_interval_tla, cfg);
-    assert!(big_model.subgroup_symmetry_certificate(&swap).is_none());
+    assert!(big_model.subgroup_symmetry_certificate_with_layout(&swap).is_none());
 
     // Direct `Big == 1..1000000` paired with a moved key inside a subgroup constant fails closed in O(1).
     let big_pair_tla = r#"---- MODULE BigPair ----
@@ -365,7 +368,7 @@ Inv == x \in Node
 ====
 "#;
     let big_pair_model = load_model("BigPair", big_pair_tla, cfg);
-    assert!(big_pair_model.subgroup_symmetry_certificate(&swap).is_none());
+    assert!(big_pair_model.subgroup_symmetry_certificate_with_layout(&swap).is_none());
 
     // Multi-binder huge second bound (`[a \in Node, b \in 1..1000000 |-> a]`) and huge Cartesian product
     // (`(1..500) \X (1..500)`) must fail closed in O(1) without enumerating elements.
@@ -373,13 +376,13 @@ Inv == x \in Node
         .replace("MODULE BigInterval", "MODULE BigMulti")
         .replace("BadConst == [i \\in Big |-> n1]", "BadConst == [a \\in Node, b \\in Big |-> a]")
         .replace("BadConst[1]", "BadConst[x, 1]");
-    assert!(load_model("BigMulti", &big_multi_tla, cfg).subgroup_symmetry_certificate(&swap).is_none());
+    assert!(load_model("BigMulti", &big_multi_tla, cfg).subgroup_symmetry_certificate_with_layout(&swap).is_none());
 
     let big_prod_tla = big_interval_tla
         .replace("MODULE BigInterval", "MODULE BigProd")
         .replace("Big == 1..1000000", "Big == (1..500) \\X (1..500)")
         .replace("BadConst[1]", "BadConst[<<1, 1>>]");
-    assert!(load_model("BigProd", &big_prod_tla, cfg).subgroup_symmetry_certificate(&swap).is_none());
+    assert!(load_model("BigProd", &big_prod_tla, cfg).subgroup_symmetry_certificate_with_layout(&swap).is_none());
 
     // Singleton function set over a huge domain (`[1..1000000000 -> {n1}]`) must fail closed
     // BEFORE entering the function-set enumerator (which would otherwise allocate 10^9 entries).
@@ -394,7 +397,7 @@ Inv == x \in Node
 ====
 "#;
     let t0 = std::time::Instant::now();
-    assert!(load_model("HugeSingletonFcnSet", singleton_fcn_set_tla, cfg).subgroup_symmetry_certificate(&swap).is_none());
+    assert!(load_model("HugeSingletonFcnSet", singleton_fcn_set_tla, cfg).subgroup_symmetry_certificate_with_layout(&swap).is_none());
     assert!(t0.elapsed() < std::time::Duration::from_secs(2), "singleton huge FcnSet must fail before enumeration");
 
     // Binder-dependent huge inner powerset (`SUBSET (1..n)` for `n \in {24, 25}`) must fail closed
@@ -411,7 +414,7 @@ Inv == x \in Node
 ====
 "#;
     let t1 = std::time::Instant::now();
-    assert!(load_model("HugeDependentDomain", huge_dep_tla, cfg).subgroup_symmetry_certificate(&swap).is_none());
+    assert!(load_model("HugeDependentDomain", huge_dep_tla, cfg).subgroup_symmetry_certificate_with_layout(&swap).is_none());
     assert!(t1.elapsed() < std::time::Duration::from_secs(2), "binder-dependent huge powerset must fail before enumeration");
 
     // Small passing binder-dependent domain (`n \in {1, 2, 3}` with `SUBSET (1..n)`) certifies and verifies in Lean.
@@ -427,7 +430,8 @@ Inv == x \in Node
 ====
 "#;
     let small_dep_model = load_model("SmallDependentDomain", small_dep_tla, cfg);
-    let small_dep_cert = small_dep_model.subgroup_symmetry_certificate(&swap).expect("small binder-dependent powerset should certify");
+    let (small_dep_cert, _) =
+        small_dep_model.subgroup_symmetry_certificate_with_layout(&swap).expect("small binder-dependent powerset should certify");
     verify_lean_if_available("small-dep-domain", &small_dep_model, &small_dep_cert, &["generators_valid", "generated_subgroup_sound"]);
 
     // Bag builtins (`SetToBag`) are outside the strict allowlist and fail closed at admission
@@ -443,7 +447,7 @@ Inv == x \in Node
 ====
 "#;
     let t2 = std::time::Instant::now();
-    assert!(load_model("HugeSetToBag", huge_s2b_tla, cfg).subgroup_symmetry_certificate(&swap).is_none());
+    assert!(load_model("HugeSetToBag", huge_s2b_tla, cfg).subgroup_symmetry_certificate_with_layout(&swap).is_none());
     assert!(t2.elapsed() < std::time::Duration::from_secs(2), "SetToBag(1..10^9) must fail before materialization");
 
     let small_s2b_tla = r#"---- MODULE SmallSetToBag ----
@@ -456,7 +460,7 @@ Next == x' \in Node /\ BagIn(x, Table[x])
 Inv == x \in Node
 ====
 "#;
-    assert!(load_model("SmallSetToBag", small_s2b_tla, cfg).subgroup_symmetry_certificate(&swap).is_none());
+    assert!(load_model("SmallSetToBag", small_s2b_tla, cfg).subgroup_symmetry_certificate_with_layout(&swap).is_none());
 
     // Oversized interval intersection with an empty result (`(1..1000000000) \cap {}`) must fail closed
     // at admission before scanning the interval, while a small intersection certifies cleanly.
@@ -471,14 +475,15 @@ Inv == x \in Node
 ====
 "#;
     let t3 = std::time::Instant::now();
-    assert!(load_model("HugeIntervalCap", huge_cap_tla, cfg).subgroup_symmetry_certificate(&swap).is_none());
+    assert!(load_model("HugeIntervalCap", huge_cap_tla, cfg).subgroup_symmetry_certificate_with_layout(&swap).is_none());
     assert!(t3.elapsed() < std::time::Duration::from_secs(2), "(1..10^9) \\cap {{}} must fail at admission");
 
     let small_cap_tla = huge_cap_tla
         .replace("MODULE HugeIntervalCap", "MODULE SmallIntervalCap")
         .replace("(1..1000000000) \\cap {}", "(1..4) \\cap {2, 3}");
     let small_cap_model = load_model("SmallIntervalCap", &small_cap_tla, cfg);
-    let small_cap_cert = small_cap_model.subgroup_symmetry_certificate(&swap).expect("small interval intersection should certify");
+    let (small_cap_cert, _) =
+        small_cap_model.subgroup_symmetry_certificate_with_layout(&swap).expect("small interval intersection should certify");
     verify_lean_if_available("small-interval-cap", &small_cap_model, &small_cap_cert, &["generators_valid", "generated_subgroup_sound"]);
 
     // Unstabilized constant (`Special == n1`, or asymmetric map `n1 :> 1 @@ n2 :> 2`) must fail closed.
@@ -493,7 +498,7 @@ Inv == x \in Node
 ====
 "#;
     let unstab_model = load_model("UnstabConst", unstab_tla, cfg);
-    assert!(unstab_model.subgroup_symmetry_certificate(&swap).is_none());
+    assert!(unstab_model.subgroup_symmetry_certificate_with_layout(&swap).is_none());
 }
 
 #[test]
@@ -557,7 +562,9 @@ Inv ==
 ====
 "#;
     let model_3 = load_model("CoupledHostOf3Sort", slush_style_tla, cfg_3);
-    let cert_3 = model_3.subgroup_symmetry_certificate(&s3_3sort).expect("3-sort HostOf CHOOSE + phase counter should certify under S_3");
+    let (cert_3, _) = model_3
+        .subgroup_symmetry_certificate_with_layout(&s3_3sort)
+        .expect("3-sort HostOf CHOOSE + phase counter should certify under S_3");
     verify_lean_if_available(
         "coupled-hostof-3sort",
         &model_3,
@@ -569,8 +576,8 @@ Inv ==
     let perturbed_tla = slush_style_tla
         .replace("MODULE CoupledHostOf3Sort", "MODULE CoupledHostOfPerturbed")
         .replace("CHOOSE n \\in Node : p \\in HostMapping[n]", "CHOOSE n \\in Node : HostMapping[n] \\cap {p} # {}");
-    let cert_pert = load_model("CoupledHostOfPerturbed", &perturbed_tla, cfg_3)
-        .subgroup_symmetry_certificate(&s3_3sort)
+    let (cert_pert, _) = load_model("CoupledHostOfPerturbed", &perturbed_tla, cfg_3)
+        .subgroup_symmetry_certificate_with_layout(&s3_3sort)
         .expect("syntactically perturbed CHOOSE HostOf should certify identically");
     assert_eq!(extract_consts_block(&cert_pert), extract_consts_block(&cert_3));
 
@@ -578,7 +585,7 @@ Inv ==
     let asym_tla =
         slush_style_tla.replace("MODULE CoupledHostOf3Sort", "MODULE CoupledHostOfAsym").replace("n1 :> {l1, q1}", "n1 :> {l1, q1, l2}");
     assert!(
-        load_model("CoupledHostOfAsym", &asym_tla, cfg_3).subgroup_symmetry_certificate(&s3_3sort).is_none(),
+        load_model("CoupledHostOfAsym", &asym_tla, cfg_3).subgroup_symmetry_certificate_with_layout(&s3_3sort).is_none(),
         "asymmetric HostMapping hyperedge must reject S_3"
     );
 
@@ -587,7 +594,7 @@ Inv ==
         .replace("MODULE CoupledHostOf3Sort", "MODULE CoupledHostOfUnbounded")
         .replace("IF loopVar[self] < MaxIter", "IF TRUE");
     assert!(
-        load_model("CoupledHostOfUnbounded", &unbounded_tla, cfg_3).subgroup_symmetry_certificate(&s3_3sort).is_none(),
+        load_model("CoupledHostOfUnbounded", &unbounded_tla, cfg_3).subgroup_symmetry_certificate_with_layout(&s3_3sort).is_none(),
         "unguarded loop counter must fail closed"
     );
 
@@ -616,7 +623,7 @@ Inv == \A n \in Node : active[n] \in BOOLEAN
 ====
 "#;
     let model_4 = load_model("CoupledHostOf4Sort", tla_4, cfg_4);
-    let cert_4 = model_4.subgroup_symmetry_certificate(&s2_4sort).expect("4-sort HostOf should certify");
+    let (cert_4, _) = model_4.subgroup_symmetry_certificate_with_layout(&s2_4sort).expect("4-sort HostOf should certify");
     verify_lean_if_available("coupled-hostof-4sort", &model_4, &cert_4, &["generators_valid", "generated_subgroup_sound"]);
 }
 

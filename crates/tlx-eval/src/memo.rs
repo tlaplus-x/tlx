@@ -30,7 +30,7 @@
 use std::borrow::Borrow;
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use tlx_base::hash::FxMap;
 use tlx_runtime::cache_mem;
@@ -298,19 +298,47 @@ struct Table {
     entries: FxMap<Key, Value>,
     /// Per (interpreter, definition): lookups and hits.
     stats: FxMap<(u64, DefId), (u32, u32)>,
+    /// Liveness tokens of interpreters cached on this thread so entries and
+    /// stats of dropped interpreters are pruned automatically across worker
+    /// threads without retaining `Interp` (`CODE-11`, `CODE-15`).
+    live: FxMap<u64, Weak<()>>,
     /// Last observed `cache_mem::epoch()`.
     epoch: u64,
 }
 
 impl Table {
     fn new() -> Self {
-        Self { entries: FxMap::default(), stats: FxMap::default(), epoch: cache_mem::epoch() }
+        Self { entries: FxMap::default(), stats: FxMap::default(), live: FxMap::default(), epoch: cache_mem::epoch() }
     }
 
-    /// Drop every entry and its bucket allocation (keeping the probation
-    /// statistics, which are cheap and do not hold values).
+    /// Drop every entry and its bucket allocation (keeping probation
+    /// statistics for live interpreters, which are cheap and hold no values).
     fn clear(&mut self) {
         self.entries = FxMap::default();
+        self.prune_dead();
+    }
+
+    /// Drop entries and stats belonging to dropped interpreters (`CODE-11`).
+    fn prune_dead(&mut self) {
+        let before = self.live.len();
+        self.live.retain(|_, w| w.strong_count() > 0);
+        if self.live.len() != before {
+            self.entries.retain(|k, _| self.live.contains_key(&k.uid));
+            self.stats.retain(|(uid, _), _| self.live.contains_key(uid));
+            self.release_empty_maps();
+        }
+    }
+
+    fn release_empty_maps(&mut self) {
+        if self.entries.is_empty() && self.entries.capacity() > 0 {
+            self.entries = FxMap::default();
+        }
+        if self.stats.is_empty() && self.stats.capacity() > 0 {
+            self.stats = FxMap::default();
+        }
+        if self.live.is_empty() && self.live.capacity() > 0 {
+            self.live = FxMap::default();
+        }
     }
 
     /// Poll `cache_mem::epoch()` (one relaxed load); when Stage 1 pressure
@@ -327,6 +355,22 @@ impl Table {
 
 thread_local! {
     static TABLE: RefCell<Table> = RefCell::new(Table::new());
+}
+
+/// Evict all memo entries and probation stats belonging to a dropped
+/// interpreter (`Drop for Interp`), also pruning any other dead interpreters
+/// cached on this thread. Safe during TLS teardown (`try_with`).
+pub(crate) fn evict(uid: u64) {
+    let _ = TABLE.try_with(|t| {
+        if let Ok(mut guard) = t.try_borrow_mut() {
+            let t = &mut *guard;
+            t.live.remove(&uid);
+            t.live.retain(|_, w| w.strong_count() > 0);
+            t.entries.retain(|k, _| k.uid != uid && t.live.contains_key(&k.uid));
+            t.stats.retain(|(u, _), _| *u != uid && t.live.contains_key(u));
+            t.release_empty_maps();
+        }
+    });
 }
 
 /// Process-wide `cache_mem` epoch/shrink state is shared across unit tests in
@@ -359,13 +403,17 @@ pub(crate) fn is_disabled(uid: u64, def: DefId) -> bool {
 }
 
 /// Probe the memo table with borrowed arguments (zero allocation on hit).
-fn lookup(uid: u64, def: DefId, keep_lazy: bool, args: &[&Value]) -> Lookup {
+fn lookup(uid: u64, live: &Arc<()>, def: DefId, keep_lazy: bool, args: &[&Value]) -> Lookup {
     TABLE.with(|t| {
         let mut t = t.borrow_mut();
         t.sync_epoch();
         let (lookups, hits) = *t.stats.get(&(uid, def)).unwrap_or(&(0, 0));
         if lookups >= PROBATION && (hits as u64) * (MIN_HIT_RATIO as u64) < lookups as u64 {
             return Lookup::Disabled;
+        }
+        if !t.live.contains_key(&uid) {
+            t.prune_dead();
+            t.live.insert(uid, Arc::downgrade(live));
         }
         let q = BorrowedKey { uid, def, keep_lazy, args };
         let v = t.entries.get(&q as &dyn MemoKey).cloned();
@@ -383,15 +431,19 @@ fn lookup(uid: u64, def: DefId, keep_lazy: bool, args: &[&Value]) -> Lookup {
 /// Record a computed value for `(uid, def, keep_lazy, args)` if it passes
 /// `small` (including `LazyFcn` and `LazySet` values). Enforces pressure epoch
 /// eviction even when `v` is rejected as oversized.
-fn insert(uid: u64, def: DefId, keep_lazy: bool, args: Vec<Value>, v: &Value) {
+fn insert(uid: u64, live: &Arc<()>, def: DefId, keep_lazy: bool, args: Vec<Value>, v: &Value) {
     let mut budget = MAX_VALUE_NODES;
     let admissible = small(v, &mut budget);
     TABLE.with(|t| {
         let mut t = t.borrow_mut();
         t.sync_epoch();
+        if t.live.len() > 1 || !t.live.contains_key(&uid) {
+            t.prune_dead();
+        }
         if !admissible {
             return;
         }
+        t.live.entry(uid).or_insert_with(|| Arc::downgrade(live));
         if t.entries.len() >= max_entries() {
             t.clear();
         }
@@ -770,7 +822,7 @@ impl Interp {
             heap_refs = heap.iter().map(|x| &**x).collect();
             &heap_refs
         };
-        let res = if keyable_refs(refs) { lookup(self.uid, d, cx.keep_lazy(), refs) } else { Lookup::Disabled };
+        let res = if keyable_refs(refs) { lookup(self.uid, &self.live_token, d, cx.keep_lazy(), refs) } else { Lookup::Disabled };
         if let Lookup::Hit(v) = res {
             return Ok(self.lazy_handles.reattach_value(self, v));
         }
@@ -784,7 +836,7 @@ impl Interp {
             let pure_cx = Ctx::NONE.lazy(cx.keep_lazy());
             let v = self.def_body(d, &env2, &pure_cx, span)?;
             let stored = self.lazy_handles.detach_value(v.clone());
-            insert(self.uid, d, cx.keep_lazy(), owned, &stored);
+            insert(self.uid, &self.live_token, d, cx.keep_lazy(), owned, &stored);
             return Ok(v);
         }
         let env2 = Env::default().bind_all(params.iter().copied().zip(owned.into_iter().map(Binding::Val)));
@@ -851,7 +903,7 @@ impl Interp {
             }
         }
         let refs: &[&Value] = if n <= MEMO_INLINE { &inline_refs[..n] } else { &heap_refs };
-        let res = if keyable_refs(refs) { lookup(self.uid, d, cx.keep_lazy(), refs) } else { Lookup::Disabled };
+        let res = if keyable_refs(refs) { lookup(self.uid, &self.live_token, d, cx.keep_lazy(), refs) } else { Lookup::Disabled };
         if let Lookup::Hit(v) = res {
             return Ok(self.lazy_handles.reattach_value(self, v));
         }
@@ -860,7 +912,7 @@ impl Interp {
         if matches!(res, Lookup::Miss) {
             let owned: Vec<Value> = refs.iter().map(|r| (*r).clone()).collect();
             let stored = self.lazy_handles.detach_value(v.clone());
-            insert(self.uid, d, cx.keep_lazy(), owned, &stored);
+            insert(self.uid, &self.live_token, d, cx.keep_lazy(), owned, &stored);
         }
         Ok(v)
     }
@@ -941,21 +993,22 @@ mod tests {
         let (_guard, _reset) = cache_mem_test();
         assert_eq!(max_entries(), MAX_ENTRIES);
 
+        let live = Arc::new(());
         let v = tuple_of(100);
         for i in 0..64 {
-            insert(1, DefId(i), false, vec![Value::Int(i.into())], &v);
+            insert(1, &live, DefId(i), false, vec![Value::Int(i.into())], &v);
         }
         assert!(cache_mem::has_populated());
         assert_eq!(TABLE.with(|t| t.borrow().entries.len()), 64);
 
         let key = [Value::Int(0)];
         let refs: Vec<&Value> = key.iter().collect();
-        assert!(matches!(lookup(1, DefId(0), false, &refs), Lookup::Hit(_)));
+        assert!(matches!(lookup(1, &live, DefId(0), false, &refs), Lookup::Hit(_)));
 
         // Stage 1 pressure advances epoch and halves max_entries.
         assert!(cache_mem::shrink());
         assert_eq!(max_entries(), MAX_ENTRIES / 2);
-        assert!(matches!(lookup(1, DefId(0), false, &refs), Lookup::Miss), "post-shrink lookup must miss");
+        assert!(matches!(lookup(1, &live, DefId(0), false, &refs), Lookup::Miss), "post-shrink lookup must miss");
         let (len, cap) = TABLE.with(|t| {
             let t = t.borrow();
             (t.entries.len(), t.entries.capacity())
@@ -963,10 +1016,10 @@ mod tests {
         assert_eq!((len, cap), (0, 0), "pressure epoch must release hashbrown buckets");
 
         // Rejected oversized insertion (> MAX_VALUE_NODES) must also enforce pressure epoch.
-        insert(1, DefId(0), false, vec![Value::Int(0)], &v);
+        insert(1, &live, DefId(0), false, vec![Value::Int(0)], &v);
         assert!(cache_mem::shrink());
         let oversized = tuple_of(MAX_VALUE_NODES + 5);
-        insert(1, DefId(99), false, vec![], &oversized);
+        insert(1, &live, DefId(99), false, vec![], &oversized);
         let (len, cap) = TABLE.with(|t| {
             let t = t.borrow();
             (t.entries.len(), t.entries.capacity())
@@ -986,15 +1039,18 @@ mod tests {
     #[test]
     fn disabled_definition_still_enforces_pressure_epoch() {
         let (_guard, _reset) = cache_mem_test();
+        let live = Arc::new(());
         let (uid, def) = (7, DefId(0));
         TABLE.with(|t| {
-            t.borrow_mut().stats.insert((uid, def), (PROBATION, 0));
+            let mut t = t.borrow_mut();
+            t.live.insert(uid, Arc::downgrade(&live));
+            t.stats.insert((uid, def), (PROBATION, 0));
         });
         assert!(is_disabled(uid, def), "probation disabled the definition");
 
         let v = tuple_of(100);
         for i in 1..64 {
-            insert(uid, DefId(i), false, vec![Value::Int(i.into())], &v);
+            insert(uid, &live, DefId(i), false, vec![Value::Int(i.into())], &v);
         }
         assert!(cache_mem::shrink());
         assert!(is_disabled(uid, def), "the definition stays disabled");
@@ -1168,5 +1224,35 @@ A == Fib(16, 1..65537)
         assert_eq!((lookups, hits), (31, 14));
         // The separate cheap-argument check still rejects large intervals.
         assert!(!is_cheap_value(&Value::Interval(1, 65_537)));
+    }
+
+    #[test]
+    fn drop_evicts_memo_table_and_weak_prunes_dead_interpreters_across_threads() {
+        let (_guard, _reset) = cache_mem_test();
+        let (_dir1, ip1) = load_spec("EXTENDS Integers\nF(n) == n + 1\n");
+        let uid1 = ip1.uid;
+        let d1 = def_id(&ip1, "F");
+        assert_eq!(apply_ints(&ip1, d1, &[5], &Ctx::NONE), Value::Int(6));
+        assert!(ip1.memo_entry_count() > 0);
+        drop(ip1);
+        TABLE.with(|t| {
+            let t = t.borrow();
+            assert!(!t.entries.keys().any(|k| k.uid == uid1), "Drop for Interp must evict memo entries");
+            assert!(!t.stats.keys().any(|(u, _)| *u == uid1), "Drop for Interp must evict memo stats");
+        });
+
+        // Cross-thread pruning: a dead interpreter's token is pruned when another interpreter uses `TABLE`.
+        let dead_token = Arc::new(());
+        let dead_uid = 999_991;
+        insert(dead_uid, &dead_token, DefId(0), false, vec![Value::Int(1)], &Value::Int(2));
+        assert!(TABLE.with(|t| t.borrow().entries.keys().any(|k| k.uid == dead_uid)));
+        drop(dead_token);
+        let live_token = Arc::new(());
+        insert(999_992, &live_token, DefId(0), false, vec![Value::Int(1)], &Value::Int(3));
+        TABLE.with(|t| {
+            let t = t.borrow();
+            assert!(!t.entries.keys().any(|k| k.uid == dead_uid), "dead Weak<()> entry must be pruned on next insert");
+            assert!(t.entries.keys().any(|k| k.uid == 999_992));
+        });
     }
 }

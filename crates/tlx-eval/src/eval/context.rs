@@ -707,11 +707,11 @@ impl Interp {
     pub(crate) fn call_def(self: &Arc<Self>, d: DefId, env: &Env, cx: &Ctx, span: Span) -> EResult<Value> {
         let _depth = self.depth_guard(d, span)?;
         if let Some(v) = self.def_value.get(&d) {
-            return local::get(self.uid, Slot::Def(d.idx()), || Ok(v.clone()));
+            return local::get(self.uid, &self.live_token, Slot::Def(d.idx()), || Ok(v.clone()));
         }
         let d = self.redirect_def(d);
         if let Some(v) = self.def_value.get(&d) {
-            return local::get(self.uid, Slot::Def(d.idx()), || Ok(v.clone()));
+            return local::get(self.uid, &self.live_token, Slot::Def(d.idx()), || Ok(v.clone()));
         }
         if let Some(b) = self.prog.defs[d.idx()].builtin {
             return self.builtin(b, &[], env, cx, span);
@@ -850,7 +850,7 @@ impl Interp {
             if crate::interp::is_dry_eval() && !self.def_pure[d.idx()] && self.const_cache[d.idx()].get().is_none() {
                 return self.eval_const_def(d, span);
             }
-            return local::get(self.uid, Slot::Def(d.idx()), || self.eval_const_def(d, span));
+            return local::get(self.uid, &self.live_token, Slot::Def(d.idx()), || self.eval_const_def(d, span));
         }
         let state_level = self.def_state_cacheable[d.idx()];
         if state_level {

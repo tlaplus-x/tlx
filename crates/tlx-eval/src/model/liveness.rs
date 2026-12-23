@@ -123,7 +123,7 @@ pub struct LiveSpec {
     initial_checks: std::sync::OnceLock<Result<tlx_live::StateCheckTrie, tlx_live::LiveLimitError>>,
     /// Cached result of whether any state or action atom reaches an effectful
     /// builtin (`TLCGet`/`TLCSet`, `Print`/`PrintT`, IO, random, `Trace`).
-    has_effects: std::sync::OnceLock<bool>,
+    pub(super) has_effects: std::sync::OnceLock<bool>,
     /// Per action atom (missing: `FromSteps::No`): whether it is an
     /// `<<A>>_v` evaluated from the enumeration of A's steps (see `Steps`).
     pub from_steps: LiveCacheVec<FromSteps>,
@@ -315,13 +315,6 @@ impl LiveSpec {
         Ok(memo.to_bits(n))
     }
 
-    /// Evaluate `check_state` and `tableau` into a fresh memo, returning the
-    /// packed bitvector of state atoms (unreached atoms remain 0).
-    pub fn eval_state_bits_with<E>(&self, eval: impl FnMut(usize) -> Result<bool, E>) -> Result<Vec<u64>, E> {
-        let mut memo = tlx_live::AtomMemo::new(self.state_atoms.len());
-        self.eval_state_bits_in(&mut memo, eval)
-    }
-
     /// Evaluate `check_action` PEM and guarded tableau-action trees
     /// left-to-right with short-circuiting, caching source-state atom verdicts
     /// in `state_memo` and returning the packed action-atom bitvector for this
@@ -362,14 +355,16 @@ impl LiveSpec {
     ) -> EResult<bool> {
         match &self.state_atoms[i] {
             StateAtom::Pred(a) => {
-                if let Some(t) = self.enabled_steps.get(i).copied().flatten() {
-                    let cached = {
-                        let mut st = steps.borrow_mut();
-                        st.from(self, ip, s, level);
-                        st.enabled(self, ip, t as usize, s, level)
-                    };
-                    if let Some(b) = cached {
-                        return Ok(b);
+                if !ip.bypass_fast_paths() {
+                    if let Some(t) = self.enabled_steps.get(i).copied().flatten() {
+                        let cached = {
+                            let mut st = steps.borrow_mut();
+                            st.from(self, ip, s, level);
+                            st.enabled(self, ip, t as usize, s, level)
+                        };
+                        if let Some(b) = cached {
+                            return Ok(b);
+                        }
                     }
                 }
                 ip.eval_bool(&a.expr, &a.env, cx)
@@ -428,7 +423,7 @@ impl LiveSpec {
     /// Action atom `i` on the step `s -> t` of the behavior graph, if it is
     /// a `next_steps` atom and its `v` evaluates on both states.
     pub fn step_atom(&self, ip: &Arc<Interp>, i: usize, s: &[Value], t: &[Value], level: u32) -> Option<bool> {
-        if !self.next_steps.get(i).is_some_and(|&b| b) {
+        if ip.bypass_fast_paths() || !self.next_steps.get(i).is_some_and(|&b| b) {
             return None;
         }
         let a = &self.action_atoms[i];
@@ -573,8 +568,11 @@ impl LiveSpec {
     ) -> EResult<Vec<u64>> {
         let cx = Ctx::state(s, level);
         let mut t1: Option<Vec<Option<Value>>> = None;
+        let bypass = ip.bypass_fast_paths();
         STEPS.with(|steps| {
-            steps.borrow_mut().from(self, ip, s, level);
+            if !bypass {
+                steps.borrow_mut().from(self, ip, s, level);
+            }
             let th = std::cell::OnceCell::new();
             let skip = |i: usize| mask.is_some_and(|m| m[i / 64] >> (i % 64) & 1 == 0);
             self.eval_action_bits_with(
@@ -585,7 +583,11 @@ impl LiveSpec {
                         self.check_masked_action_sub_with(ip, i, s, t, &mut t1, level)?;
                         return Ok(false);
                     }
-                    let fast = self.step_atom(ip, i, s, t, level).or_else(|| steps.borrow_mut().angle(self, ip, i, s, t, level, &th));
+                    let fast = if bypass {
+                        None
+                    } else {
+                        self.step_atom(ip, i, s, t, level).or_else(|| steps.borrow_mut().angle(self, ip, i, s, t, level, &th))
+                    };
                     match fast {
                         Some(b) => Ok(b),
                         None => {
@@ -597,10 +599,34 @@ impl LiveSpec {
             )
         })
     }
+
+    /// Diagnostic (CODE-19 test seam): whether this thread's `STEPS` cache is
+    /// currently populated for `(self, ip)`.
+    #[doc(hidden)]
+    pub fn steps_cache_active(&self, ip: &Arc<Interp>) -> bool {
+        STEPS.with(|steps| {
+            let st = steps.borrow();
+            st.ip_uid == ip.uid
+                && st.spec.as_ref().is_some_and(|(atoms, policies)| {
+                    Arc::ptr_eq(atoms, &self.action_atoms.generation) && Arc::ptr_eq(policies, &self.from_steps.generation)
+                })
+        })
+    }
 }
 
 thread_local! {
-    static STEPS: std::cell::RefCell<Steps> = std::cell::RefCell::new(Steps::default());
+    static STEPS: std::cell::RefCell<Steps> = std::cell::RefCell::new(Steps::new());
+}
+
+/// Evict this thread's `STEPS` cache for a dropped interpreter (`Drop for Interp`).
+pub(crate) fn evict_steps(uid: u64) {
+    let _ = STEPS.try_with(|steps| {
+        if let Ok(mut st) = steps.try_borrow_mut() {
+            if st.ip_uid == uid || (st.spec.is_some() && st.ip.strong_count() == 0) {
+                st.clear();
+            }
+        }
+    });
 }
 
 /// The steps of the `<<A>>_v` action atoms from one state, for all the
@@ -618,14 +644,12 @@ thread_local! {
 /// e.g. on a primed variable A has not determined yet) or `v` fails, the
 /// atom is evaluated on the step, as before (so errors are those of that
 /// evaluation).
-#[derive(Default)]
 struct Steps {
-    /// The generations of the action atoms and their enumeration policies.
-    /// Retaining the tokens prevents address reuse; mutations and clones
-    /// get new tokens. The interpreter allocation is retained weakly for
-    /// the same reason, without keeping a finished model alive.
+    /// Generations of action atoms/policies; `ip` held weakly without retaining `Interp`.
     spec: Option<(Arc<()>, Arc<()>)>,
+    ip_uid: u64,
     ip: std::sync::Weak<Interp>,
+    epoch: u64,
     src: Vec<Value>,
     /// BFS level of `src` (`TLCGet("level")`).
     level: u32,
@@ -633,8 +657,7 @@ struct Steps {
     atoms: Vec<AngleSteps>,
     /// Per action atom: its enumeration failed once (do not try again).
     off: Vec<bool>,
-    /// Per action atom: the states from which it had more than
-    /// `STEPS_BOUND` steps (`FromSteps::Bounded`).
+    /// Per action atom: states exceeding `STEPS_BOUND` (`FromSteps::Bounded`).
     over: Vec<u32>,
 }
 
@@ -697,22 +720,64 @@ fn state_hash(vals: &[Value]) -> u64 {
 }
 
 impl Steps {
+    fn new() -> Self {
+        Self {
+            spec: None,
+            ip_uid: 0,
+            ip: std::sync::Weak::new(),
+            epoch: tlx_runtime::cache_mem::epoch(),
+            src: Vec::new(),
+            level: 0,
+            atoms: Vec::new(),
+            off: Vec::new(),
+            over: Vec::new(),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.spec = None;
+        self.ip_uid = 0;
+        self.ip = std::sync::Weak::new();
+        self.src = Vec::new();
+        self.level = 0;
+        self.atoms = Vec::new();
+        self.off = Vec::new();
+        self.over = Vec::new();
+    }
+
+    fn sync_epoch_and_liveness(&mut self) {
+        let cur = tlx_runtime::cache_mem::epoch();
+        if self.epoch != cur {
+            self.epoch = cur;
+            self.clear();
+        } else if self.spec.is_some() && self.ip.strong_count() == 0 {
+            self.clear();
+        }
+    }
+
     /// Steps from `s` (at BFS `level`) next (of the atoms of `spec`).
     fn from(&mut self, spec: &LiveSpec, ip: &Arc<Interp>, s: &[Value], level: u32) {
+        self.sync_epoch_and_liveness();
+        let was_empty = self.spec.is_none();
         let same = self.spec.as_ref().is_some_and(|(atoms, policies)| {
             Arc::ptr_eq(atoms, &spec.action_atoms.generation) && Arc::ptr_eq(policies, &spec.from_steps.generation)
-        }) && self.ip.as_ptr() == Arc::as_ptr(ip);
+        }) && self.ip_uid == ip.uid
+            && self.ip.as_ptr() == Arc::as_ptr(ip);
         if !same {
             self.spec = Some((spec.action_atoms.generation.clone(), spec.from_steps.generation.clone()));
+            self.ip_uid = ip.uid;
             self.ip = Arc::downgrade(ip);
             self.off = vec![false; spec.action_atoms.len()];
             self.over = vec![0; spec.action_atoms.len()];
-        } else if self.level == level && self.src[..] == *s {
+        } else if self.level == level && self.src.len() == s.len() && self.src.iter().zip(s).all(|(a, b)| a.exact_eq(b)) {
             return;
         }
         self.src = s.to_vec();
         self.level = level;
         self.atoms = vec![AngleSteps::Unknown; spec.action_atoms.len()];
+        if was_empty {
+            tlx_runtime::cache_mem::mark_populated();
+        }
     }
 
     /// Atom `i` on the step `s -> t` (`s` the state of `from`, at `level`),
@@ -729,6 +794,9 @@ impl Steps {
         level: u32,
         th: &std::cell::OnceCell<u64>,
     ) -> Option<bool> {
+        if ip.bypass_fast_paths() {
+            return None;
+        }
         let atom = &spec.action_atoms[i];
         let ExprKind::AngleAction { sub, .. } = &*atom.expr.kind else { return None };
         if spec.from_steps.get(i).copied().unwrap_or_default() == FromSteps::No {
@@ -811,6 +879,9 @@ impl Steps {
     /// undetermined, or `v` fails on a step; the predicate is then
     /// evaluated (TLC's ENABLED, with its errors).
     fn enabled(&mut self, spec: &LiveSpec, ip: &Arc<Interp>, i: usize, s: &[Value], level: u32) -> Option<bool> {
+        if ip.bypass_fast_paths() {
+            return None;
+        }
         self.enumerate_with_v(spec, ip, i, s, level, None);
         let (set, v) = match &self.atoms[i] {
             AngleSteps::Empty(_) => return Some(false),
@@ -1341,23 +1412,6 @@ fn neg(f: Ltl) -> Ltl {
 pub use tlx_live::{AtomMemo, CheckExpr};
 pub use tlx_runtime::AtomBits;
 
-impl super::InterpModel {
-    /// Properties and fairness with the same atom numbering as this model's recorder.
-    pub fn liveness_input(&self) -> tlx_runtime::liveness::LiveInput<'_> {
-        tlx_runtime::liveness::LiveInput {
-            props: &self.live.props,
-            alone: &self.live.alone,
-            fairness: self
-                .live
-                .fairness
-                .iter()
-                .map(|f| tlx_live::Fairness { strong: f.strong, enabled: f.enabled, taken: f.taken })
-                .collect(),
-            concrete: self.has_view_or_symmetry() && (self.compatibility || !self.has_certified_temporal_symmetry()),
-        }
-    }
-}
-
 impl LiveSpec {
     /// All liveness state and action atoms with their captured environments.
     pub fn atoms(&self) -> impl Iterator<Item = (&Expr, &Env)> {
@@ -1365,67 +1419,6 @@ impl LiveSpec {
             StateAtom::Pred(a) | StateAtom::EnabledVia(_, a) => (&a.expr, &a.env),
         });
         state.chain(self.action_atoms.iter().map(|a| (&a.expr, &a.env)))
-    }
-}
-
-impl super::InterpModel {
-    /// Whether any liveness state or action atom may evaluate an effectful
-    /// builtin (`TLCGet`/`TLCSet`, `Print`/`PrintT`, IO, random, `Trace`).
-    pub fn live_atoms_have_effects(&self) -> bool {
-        *self.live.has_effects.get_or_init(|| {
-            let cap = self.live.state_atoms.len() + self.live.action_atoms.len();
-            let mut roots = Vec::with_capacity(cap);
-            let mut envs: Vec<&Env> = Vec::with_capacity(cap);
-            for (expr, env) in self.live.atoms() {
-                roots.push(expr.clone());
-                envs.push(env);
-            }
-            super::spec::reaches_builtin(&self.ip, roots, &envs, |op| self.ip.is_effectful_builtin(op))
-        })
-    }
-}
-
-/// The interpreter's atoms on its own states.
-impl AtomBits<super::State> for super::InterpModel {
-    fn live_input(&self) -> Option<tlx_runtime::liveness::LiveInput<'_>> {
-        self.records_live_edges().then(|| self.liveness_input())
-    }
-
-    fn state(&self, s: &super::State, out: &[&[u64]]) -> Result<Vec<u64>, tlx_runtime::ModelError> {
-        self.live.state_bits(&self.ip, &s.vals, s.level, out).map_err(|e| self.error(e))
-    }
-    fn state_in(&self, memo: &mut tlx_live::AtomMemo, s: &super::State, out: &[&[u64]]) -> Result<Vec<u64>, tlx_runtime::ModelError> {
-        self.live.state_bits_in(&self.ip, memo, &s.vals, s.level, out).map_err(|e| self.error(e))
-    }
-    fn action(&self, s: &super::State, t: &super::State) -> Result<Vec<u64>, tlx_runtime::ModelError> {
-        self.live.action_bits(&self.ip, &s.vals, &t.vals, s.level).map_err(|e| self.error(e))
-    }
-    fn action_in(
-        &self,
-        memo: &mut tlx_live::AtomMemo,
-        s: &super::State,
-        t: &super::State,
-        mask: Option<&[u64]>,
-    ) -> Result<Vec<u64>, tlx_runtime::ModelError> {
-        self.live.action_bits_in(&self.ip, memo, &s.vals, &t.vals, s.level, mask).map_err(|e| self.error(e))
-    }
-    fn action_masks(&self) -> Option<&tlx_runtime::ActionMasks> {
-        self.live.action_masks.as_ref()
-    }
-    fn action_only(&self, s: &super::State, t: &super::State, mask: &[u64]) -> Result<Vec<u64>, tlx_runtime::ModelError> {
-        self.live.action_bits_only(&self.ip, &s.vals, &t.vals, s.level, Some(mask)).map_err(|e| self.error(e))
-    }
-    fn tableau(&self, t: &super::State) -> Result<(), tlx_runtime::ModelError> {
-        self.live.eval_tableau(&self.ip, &t.vals, t.level).map_err(|e| self.error(e))
-    }
-    fn tableau_bits(&self, t: &super::State) -> Result<Vec<u64>, tlx_runtime::ModelError> {
-        self.live.tableau_bits(&self.ip, &t.vals, t.level).map_err(|e| self.error(e))
-    }
-    fn has_action_atoms(&self) -> bool {
-        !self.live.action_atoms.is_empty()
-    }
-    fn has_effects(&self) -> bool {
-        self.live_atoms_have_effects()
     }
 }
 

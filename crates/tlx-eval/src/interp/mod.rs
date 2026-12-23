@@ -12,7 +12,7 @@ pub(crate) mod effects;
 pub(crate) mod local;
 mod run;
 
-pub(crate) use analysis::PrimedVarPolicy;
+pub(crate) use analysis::{EnvScope, PrimedVarPolicy};
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -49,10 +49,11 @@ pub struct Interp {
     pub prog: Program,
     /// Unique id (key of the per-thread constant copies, `local`).
     pub(crate) uid: u64,
-    /// Liveness sentinel held weakly by thread-local `REGISTERS` entries so
-    /// worker threads can detect and evict entries of dropped interpreters
-    /// without retaining `Interp` (`CODE-12`, `CODE-15`).
-    pub(super) live_token: Arc<()>,
+    /// Liveness sentinel held weakly by thread-local caches (`REGISTERS`,
+    /// `LOCAL`, `memo::TABLE`, `MEMOS`) so worker threads can detect and evict
+    /// entries of dropped interpreters without retaining `Interp` (`CODE-11`,
+    /// `CODE-12`, `CODE-15`).
+    pub(crate) live_token: Arc<()>,
     /// Symbols of the strings in the program.
     pub(crate) syms: local::SymTable,
     pub cfg: Config,
@@ -255,6 +256,9 @@ pub(crate) fn read_registers(b: &[u8]) -> Result<Registers, String> {
     let mut regs = Registers::with_capacity_and_hasher(n, Default::default());
     for _ in 0..n {
         let k = r.ivar().map_err(e)?;
+        if k < 0 && crate::builtins::named_register_sym(k).is_none() {
+            return Err(format!("corrupt TLCSet registers in the checkpoint: invalid named register key {k}"));
+        }
         regs.insert(k, r.value().map_err(e)?);
     }
     r.finish().map_err(e)?;
@@ -379,6 +383,9 @@ impl Drop for Interp {
             }
         });
         local::evict(uid);
+        crate::memo::evict(uid);
+        crate::model::evict_memos(uid);
+        crate::model::liveness::evict_steps(uid);
     }
 }
 
@@ -540,6 +547,13 @@ impl Interp {
         run::reference_eval()
     }
 
+    /// Whether evaluator fast paths must be bypassed (`TLX_PARANOID=1` or an
+    /// active `without_effects` reference cross-check).
+    #[inline]
+    pub(crate) fn bypass_fast_paths(&self) -> bool {
+        self.paranoid || self.is_reference_eval()
+    }
+
     /// Whether this interpreter disables the evaluation fast paths
     /// (`TLX_PARANOID=1`): `eval` routes through the plain `eval_tree` walker
     /// and `FilterSet` keeps the unpruned reference enumeration. Diagnostic
@@ -561,12 +575,14 @@ impl Interp {
     /// the expressions it runs; reference (`TLX_PARANOID=1`) evaluation
     /// bypasses `code.rs`, so this stays zero. Reads the existing
     /// `OnceLock`s: zero cost on every hot path.
+    #[doc(hidden)]
     pub fn compiled_code_count(&self) -> usize {
         self.codes.iter().filter(|slot| slot.get().is_some()).count()
     }
 
     /// Diagnostic: whether `e`'s fast-path code is installed on this thread
     /// (see [`Interp::compiled_code_count`]).
+    #[doc(hidden)]
     pub fn has_compiled_code(&self, e: &tlx_sema::hir::Expr) -> bool {
         self.prog.expr_id(e).and_then(|id| self.codes.get(id.index())).is_some_and(|slot| slot.get().is_some())
     }
@@ -576,6 +592,7 @@ impl Interp {
     /// pruning plan on this thread. Runs the enumerator's own decision
     /// (`exists_subset::plan_for`) without enumerating; like the other probes
     /// it reads existing state and costs nothing unless called.
+    #[doc(hidden)]
     pub fn prunes_powerset_binder(self: &Arc<Self>, bound: &Bound, body: &Expr, env: &Env) -> bool {
         let BoundVars::Many(ls) = &bound.vars else { return false };
         if ls.len() != 1 || !crate::exists_subset::is_subset_bound(&bound.set) {
@@ -588,6 +605,15 @@ impl Interp {
             return false;
         }
         crate::exists_subset::plan_for(self, &bound.vars, body, env).is_some()
+    }
+
+    /// Diagnostic (CODE-19 test seam): whether the action enumerator would
+    /// apply its `leading_test_filter` fast path for `\E l \in set : body` on
+    /// `s0` at `level`. Shares the exact enumerator gate and costs nothing
+    /// unless called.
+    #[doc(hidden)]
+    pub fn uses_leading_test_filter(self: &Arc<Self>, s0: &[Value], level: u32, bound: &Bound, body: &Expr, env: &Env) -> bool {
+        crate::enumerate::would_leading_test_filter(self, s0, level, bound, body, env)
     }
 
     /// Whether TLC compatibility mode is on.
@@ -702,9 +728,16 @@ impl Interp {
             if self.def_const[d.idx()] || !def.params.is_empty() || def.builtin.is_some() || self.def_value.contains_key(&d) {
                 continue;
             }
-            self.before_model.store(true, std::sync::atomic::Ordering::Relaxed);
+            struct BeforeModelGuard<'a>(&'a std::sync::atomic::AtomicBool, bool);
+            impl Drop for BeforeModelGuard<'_> {
+                fn drop(&mut self) {
+                    self.0.store(self.1, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            let prev = self.before_model.swap(true, std::sync::atomic::Ordering::Relaxed);
+            let _before_model = BeforeModelGuard(&self.before_model, prev);
             let r = self.call_def(d, &Env::default(), &Ctx::NONE, def.span);
-            self.before_model.store(false, std::sync::atomic::Ordering::Relaxed);
+            drop(_before_model);
             if let Err(e) = r {
                 return Err((self.prog.consts[i].name.to_string(), def.name.to_string(), e.message.to_string()));
             }
@@ -952,5 +985,50 @@ mod checkpoint_tests {
         let mut trailing = V3.to_vec();
         trailing.push(0);
         assert!(read_registers(&trailing).is_err());
+    }
+
+    #[test]
+    fn resume_registers_rejects_corrupt_negative_keys_and_preserves_valid_named_keys() {
+        let dir = tlx_testkit::TempDir::new("resume-registers-neg");
+        let path = dir.write("M.tla", &tlx_testkit::module("M", "EXTENDS Integers, TLC\nAllNamed == TLCGet(\"all:named\")\n"));
+        let ip = Interp::new(Program::load(&path, &[]).unwrap(), Config::default()).unwrap();
+
+        let encode_single = |k: i64, v: &Value| {
+            let mut w = tlx_value::ser::Writer::new();
+            w.usize(1);
+            w.ivar(k);
+            w.value(v).unwrap();
+            w.into_bytes()
+        };
+
+        let non_named_sym = tlx_value::Sym::new("plain_non_named_register_sym");
+        let non_named_key = -1 - non_named_sym.id() as i64;
+        for bad_k in [i64::MIN, -999_999, non_named_key] {
+            let bad_bytes = encode_single(bad_k, &Value::Int(42));
+            let err = read_registers(&bad_bytes).expect_err(&format!("must reject corrupt negative key {bad_k}"));
+            assert!(err.contains("corrupt TLCSet registers"), "unexpected error for {bad_k}: {err}");
+            assert!(ip.resume_registers(&bad_bytes, &[]).is_err(), "resume_registers must reject main key {bad_k}");
+            assert!(ip.resume_registers(&[], &[bad_bytes]).is_err(), "resume_registers must reject worker key {bad_k}");
+        }
+
+        // Valid `"s:"` named register round-trips through checkpoint recovery and `TLCGet("all:named")`.
+        let valid_sym = tlx_value::Sym::new("s:checkpoint_ok");
+        let valid_key = crate::builtins::named_register(valid_sym);
+        let valid_bytes = encode_single(valid_key, &Value::Int(7));
+        ip.resume_registers(&valid_bytes, &[]).expect("valid s: key must decode");
+
+        // Transactionality: corrupt worker snapshot must not overwrite existing `main_registers`.
+        let bad_snap = encode_single(i64::MIN, &Value::Int(99));
+        let other_valid = encode_single(0, &Value::Int(123));
+        assert!(ip.resume_registers(&other_valid, &[bad_snap]).is_err());
+        assert_eq!(ip.run.main_registers.lock().unwrap().get(&valid_key), Some(&Value::Int(7)));
+        assert_eq!(ip.run.main_registers.lock().unwrap().get(&0), None);
+
+        // Evaluate `TLCGet("all:named")` safely without UB.
+        ip.set_register(valid_key, Value::Int(7));
+        let d = ip.root_def("AllNamed").unwrap();
+        let e = Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: vec![] }, Span::default());
+        let all_named = ip.eval(&e, &Env::default(), &Ctx::NONE).unwrap();
+        assert_eq!(all_named, Value::fcn_rcd_from_pairs(vec![(Value::Str(valid_sym), Value::tuple(vec![Value::Int(7)]))]).unwrap());
     }
 }
