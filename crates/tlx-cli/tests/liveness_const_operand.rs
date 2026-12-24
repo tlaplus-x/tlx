@@ -312,3 +312,295 @@ fn effectful_if_and_quant_bounds_preserve_effects_and_pure_siblings_fold() {
         assert_modes(label, &dir, 77, "tautology");
     }
 }
+
+#[test]
+fn parameterized_temporal_ops_param_const_and_spec_assumptions_match_tlc() {
+    let pass_cases: &[(&str, &str, &str)] = &[
+        ("always_of", "AlwaysOf(P) == []P", "AlwaysOf(<>(x = 0))"),
+        ("always_act", "AlwaysAct(A) == []<>A", "AlwaysAct(x' = x)"),
+        ("leads_fold", "Leads(P, Q) == P ~> Q", r"Leads(\E q \in {} : x = q, Head(<<>>) = x)"),
+        ("apply_param_always", "AlwaysOf(P) == []P\nApply(Op(_), arg) == Op(arg)", "Apply(AlwaysOf, <>(x = 0))"),
+        ("apply_param_act", "AlwaysAct(A) == []<>A\nApply(Op(_), arg) == Op(arg)", "Apply(AlwaysAct, x' = x)"),
+        ("apply_lambda_act", "Apply(Op(_), arg) == Op(arg)", "Apply(LAMBDA p : []<>p, x' = x)"),
+        (
+            "apply2_param_leads",
+            "Leads(P, Q) == P ~> Q\nApply2(Op(_, _), a, b) == Op(a, b)",
+            r"Apply2(Leads, \E q \in {} : x = q, Head(<<>>) = x)",
+        ),
+        ("apply2_builtin_leads", "Apply2(Op(_, _), a, b) == Op(a, b)", r"Apply2(~>, \E q \in {} : x = q, Head(<<>>) = x)"),
+        ("let_capture_temp", "WrapLet(P) == LET Q == []P IN Q", "WrapLet(<>(x = 0))"),
+        ("let_capture_act", "WrapLetAct(A) == LET Q == A IN []<>Q", "WrapLetAct(x' = x)"),
+    ];
+    for &(label, extra, prop) in pass_cases {
+        let (tla, cfg) = spec(extra, "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-param-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 0, "Model checking completed. No error has been found.");
+    }
+
+    // Violated negative controls prove parameterized temporal properties are checked, not dropped.
+    for &(label, extra, prop) in &[
+        ("always_of_violated", "AlwaysOf(P) == []P", "AlwaysOf(<>(x = 1))"),
+        ("apply_param_violated", "AlwaysOf(P) == []P\nApply(Op(_), arg) == Op(arg)", "Apply(AlwaysOf, <>(x = 1))"),
+    ] {
+        let (tla, cfg) = spec(extra, "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-param-fail-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 13, "Temporal property Prop was violated.");
+    }
+
+    // `.cfg` operator-constant substitution `C <- TemporalOp` (`OpRef::Const`), both passing and violated.
+    for &(label, target, prop, expected_code, expected_text) in &[
+        ("const_op_state", "TemporalOp", "C(x = 0)", 0, "Model checking completed. No error has been found."),
+        ("const_op_act", "TemporalAct", "C(x = 0)", 0, "Model checking completed. No error has been found."),
+        ("const_op_nested", "TemporalOp", "C(<>(x = 0))", 0, "Model checking completed. No error has been found."),
+        ("const_op_violated", "TemporalOp", "C(x = 1)", 13, "Temporal property Prop was violated."),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers\nCONSTANT C(_)\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nTemporalOp(P) == []<>P\nTemporalAct(P) == []<>(LET d == 0 IN (P /\\ (x' = x)))\nProp == {prop}\n====\n"
+        );
+        let cfg = format!("CONSTANT C <- {target}\nINIT Init\nNEXT Next\nPROPERTY Prop\n");
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-constop-{label}"), &tla, &cfg);
+        assert_modes(label, &dir, expected_code, expected_text);
+    }
+
+    // Parameterized `SPECIFICATION` temporal fairness assumptions (`Local` + `OpRef::Param`).
+    let tla_fair = "---- MODULE M ----\n\
+        EXTENDS Integers\n\
+        VARIABLE x\n\
+        Init == x = 0\n\
+        Next == x' = 1 - x\n\
+        WrapFair(F) == F\n\
+        MakeFair(A) == WF_x(A)\n\
+        ApplyFair(Op(_), A) == Op(A)\n\
+        Spec == Init /\\ [][Next]_x /\\ WrapFair(ApplyFair(MakeFair, Next))\n\
+        Prop == []<>(x = 1)\n\
+        ====\n";
+    let dir_fair = tlx_testkit::TempDir::with_spec("lco-param-spec-fair", tla_fair, "SPECIFICATION Spec\nPROPERTY Prop\n");
+    assert_modes("param_spec_fair", &dir_fair, 0, "Model checking completed. No error has been found.");
+
+    // Non-boolean `Binding::Val` in temporal quantifier fails cleanly at startup (exit 75).
+    let (tla_nb, cfg_nb) = spec("", "x = 0", r"\A b \in {1} : []b");
+    let dir_nb = tlx_testkit::TempDir::with_spec("lco-nonbool-val", &tla_nb, cfg_nb);
+    assert_modes("nonbool_val", &dir_nb, 75, "boolean");
+}
+
+#[test]
+fn action_level_compounds_collapse_to_single_atom_and_check_const_subformulas() {
+    // 1. Level-2 action compounds must stay monolithic `ActionAtom`s and fail on LHS division by zero (exit 255).
+    // SANY forbids `<>` directly on an unsubscripted action; `LET d == 0 IN ...`,
+    // `AlwaysAct(A) == []<>A`, and action compounds alongside `<>` all reach
+    // `Builder::formula` directly on the action-level compound.
+    let runtime_div0_cases: &[(&str, &str, &str)] = &[
+        ("act_or_true", "", r"[]<>(LET d == 0 IN ((1 \div x' = 1) \/ TRUE))"),
+        ("act_or_true_param", "AlwaysAct(A) == []<>A", r"AlwaysAct((1 \div x' = 1) \/ TRUE)"),
+        ("act_and_false", "", r"[]<>(LET d == 0 IN ((1 \div x' = 1) /\ FALSE))"),
+        ("act_implies_true", "", r"[]<>(LET d == 0 IN ((1 \div x' = 1) => TRUE))"),
+        ("act_and_empty_quant", "", r"[]<>(LET d == 0 IN ((1 \div x' = 1) /\ (\E q \in {} : x = q)))"),
+        ("act_not_or_true", "", r"[]<>(LET d == 0 IN (~(1 \div x' = 1) \/ TRUE))"),
+        ("act_empty_quant_or_div0", "", r"[]<>(LET d == 0 IN ((\E q \in {} : x' = q) \/ (1 \div x' = 1)))"),
+    ];
+    for &(label, extra, prop) in runtime_div0_cases {
+        let (tla, cfg) = spec(extra, "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-act-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 255, "\\div");
+    }
+
+    // 2. Left-to-right short-circuiting inside the monolithic `ActionAtom` still passes (exit 0).
+    let short_circuit_cases: &[(&str, &str)] = &[
+        ("act_true_or_div0", r"[]<>(LET d == 0 IN (TRUE \/ (1 \div x' = 1)))"),
+        ("act_not_false_and_div0", r"[]<>(LET d == 0 IN (~(FALSE /\ (1 \div x' = 1))))"),
+        ("act_false_imp_div0", r"[]<>(LET d == 0 IN (FALSE => (1 \div x' = 1)))"),
+    ];
+    for &(label, prop) in short_circuit_cases {
+        let (tla, cfg) = spec("", "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-act-ok-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 0, "Model checking completed. No error has been found.");
+    }
+
+    // 3. Action-level `IF`, propositional compounds, and `Local` thunks check constant subformulas at startup (exit 75).
+    let startup_div0_cases: &[(&str, &str, &str)] = &[
+        ("act_if_const_err", "", r"[]<>(LET d == 0 IN (IF x' = 1 THEN (1 \div 0 = 1) ELSE TRUE))"),
+        ("act_or_const_err", "", r"[]<>(LET d == 0 IN ((1 \div 0 = 1) \/ (x' = 1)))"),
+        ("act_local_const_err", "ActAnd(A, B) == []<>(LET d == 0 IN (A /\\ B))", r"ActAnd(x' = 1, (1 \div 0 = 1) /\ (x = 0))"),
+    ];
+    for &(label, extra, prop) in startup_div0_cases {
+        let (tla, cfg) = spec(extra, r"x \in {}", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-act-start-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 75, "\\div");
+    }
+}
+
+#[test]
+fn temporal_case_rejected_at_startup_and_huge_quantifiers_capped() {
+    // 1. Temporal `CASE` fails at startup even when the temporal arm is untaken (`Init == x = 1`) or `Init` is empty.
+    let case_reject_cases: &[(&str, &str, &str)] = &[
+        ("case_arm_untaken", "x = 1", "[]<>(CASE x = 0 -> <>(x = 1) [] OTHER -> TRUE)"),
+        ("case_arm_empty_init", r"x \in {}", "[]<>(CASE x = 0 -> <>(x = 1) [] OTHER -> TRUE)"),
+        ("case_top_level", "x = 1", "CASE x = 0 -> <>(x = 1) [] OTHER -> TRUE"),
+        ("case_guard_temp", "x = 1", "[]<>(CASE <>(x = 0) -> TRUE [] OTHER -> TRUE)"),
+        ("case_other_temp", "x = 1", "[]<>(CASE x = 0 -> TRUE [] OTHER -> <>(x = 1))"),
+    ];
+    for &(label, init, prop) in case_reject_cases {
+        let (tla, cfg) = spec("", init, prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-case-rej-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 75, "cannot handle the temporal formula");
+    }
+
+    // Non-temporal state/action `CASE` continues to pass.
+    for &(label, prop) in &[
+        ("case_action_ok", "[]<>(LET d == 0 IN (CASE x' = 0 -> TRUE [] OTHER -> TRUE))"),
+        ("case_action_angle_ok", "~[]<><<(CASE x' = 0 -> TRUE [] OTHER -> TRUE)>>_x"),
+        ("case_state_ok", "[]<>(CASE x = 0 -> TRUE [] OTHER -> FALSE)"),
+    ] {
+        let (tla, cfg) = spec("", "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-case-ok-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 0, "Model checking completed. No error has been found.");
+    }
+
+    // 2. Huge temporal quantifier unrolling fails deterministically in < 1s without OOM across all 5 modes.
+    let (tla_q, cfg_q) = spec("", "x = 0", r"\A S \in SUBSET (1..25) : <>(x \in S)");
+    let dir_q = tlx_testkit::TempDir::with_spec("lco-huge-quant", &tla_q, cfg_q);
+    for &(mode, args, envs) in MODES {
+        let start = std::time::Instant::now();
+        let out = check(&dir_q, args, envs);
+        let elapsed = start.elapsed();
+        assert_eq!(out.code, 75, "huge_quant ({mode}): unexpected exit code\n{}", out.text());
+        assert!(out.text().contains("cannot handle the temporal formula"), "huge_quant ({mode}): missing limit error\n{}", out.text());
+        assert!(elapsed < Duration::from_secs(1), "huge_quant ({mode}) took {elapsed:?}, expected < 1s");
+    }
+
+    // 3. Direct `.cfg` configured fairness (`C <- Fair` in `SPECIFICATION`) matches its inlined equivalent.
+    let tla_cfg_fair = "---- MODULE M ----\n\
+        EXTENDS Integers\n\
+        CONSTANT C(_)\n\
+        VARIABLE x\n\
+        Init == x = 0\n\
+        Next == x' = 1 - x\n\
+        Fair(A) == WF_x(A /\\ Next)\n\
+        SpecCfg == Init /\\ [][Next]_x /\\ C(x = 0)\n\
+        SpecInline == Init /\\ [][Next]_x /\\ WF_x((x = 0) /\\ Next)\n\
+        SpecNoFair == Init /\\ [][Next]_x\n\
+        Prop == <>(x = 1)\n\
+        ====\n";
+    let dir_cfg_fair =
+        tlx_testkit::TempDir::with_spec("lco-cfg-fair", tla_cfg_fair, "CONSTANT C <- Fair\nSPECIFICATION SpecCfg\nPROPERTY Prop\n");
+    let dir_inline_fair =
+        tlx_testkit::TempDir::with_spec("lco-inline-fair", tla_cfg_fair, "CONSTANT C <- Fair\nSPECIFICATION SpecInline\nPROPERTY Prop\n");
+    let dir_no_fair =
+        tlx_testkit::TempDir::with_spec("lco-no-fair", tla_cfg_fair, "CONSTANT C <- Fair\nSPECIFICATION SpecNoFair\nPROPERTY Prop\n");
+    assert_modes("cfg_fair", &dir_cfg_fair, 0, "Model checking completed. No error has been found.");
+    assert_modes("inline_fair", &dir_inline_fair, 0, "Model checking completed. No error has been found.");
+    assert_modes("no_fair_control", &dir_no_fair, 13, "Temporal property Prop was violated.");
+
+    // 4. Shared 0-ary DAG invariant (`B0..B16`, `Big == []B16`) stays a state invariant and catches
+    //    violation when `x` changes to `1` across all 5 modes.
+    let mut dag_tla = String::from("---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nB0 == x = 0\n");
+    for i in 1..=16 {
+        dag_tla.push_str(&format!("B{i} == B{} /\\ B{}\n", i - 1, i - 1));
+    }
+    dag_tla.push_str("Big == []B16\n====\n");
+    let dir_dag = tlx_testkit::TempDir::with_spec("lco-dag-inv", &dag_tla, "INIT Init\nNEXT Next\nPROPERTY Big\n");
+    assert_modes("dag_inv_violation", &dir_dag, 12, "Invariant B16 is violated.");
+
+    // 5. Exponential by-name thunk duplication fails deterministically in < 1s without OOM,
+    //    while a small passing control succeeds across all 5 modes.
+    let nest = |depth: usize, leaf: &str| {
+        let mut s = leaf.to_string();
+        for _ in 0..depth {
+            s = format!("D({s})");
+        }
+        s
+    };
+    let (tla_small, cfg_small) = spec("D(p) == p \\/ p", "x = 0", &format!("<>{}", nest(4, "<>(x = 0)")));
+    let dir_small = tlx_testkit::TempDir::with_spec("lco-dup-small", &tla_small, cfg_small);
+    assert_modes("dup_small_control", &dir_small, 0, "Model checking completed. No error has been found.");
+
+    let (tla_dup25, cfg_dup25) = spec("D(p) == p \\/ p", "x = 0", &format!("<>{}", nest(25, "<>(x = 1)")));
+    let dir_dup25 = tlx_testkit::TempDir::with_spec("lco-dup-25", &tla_dup25, cfg_dup25);
+    for &(mode, args, envs) in MODES {
+        let start = std::time::Instant::now();
+        let out = check(&dir_dup25, args, envs);
+        let elapsed = start.elapsed();
+        assert_eq!(out.code, 75, "dup25 ({mode}): unexpected exit code\n{}", out.text());
+        assert!(out.text().contains("cannot handle the temporal formula"), "dup25 ({mode}): missing limit error\n{}", out.text());
+        assert!(elapsed < Duration::from_secs(1), "dup25 ({mode}) took {elapsed:?}, expected < 1s");
+    }
+
+    // 6. Configured mixed Init+Fairness operator (`C <- Pick`), wrapper count & conjunct order,
+    //    and 0-ary temporal DAG splitting bounds across safety-only and liveness configs.
+    let nest_op = |depth: usize, op: &str, leaf: &str| {
+        let mut s = leaf.to_string();
+        for _ in 0..depth {
+            s = format!("{op}({s})");
+        }
+        s
+    };
+    let mut split_tla = format!(
+        "---- MODULE M ----\n\
+         EXTENDS Naturals\n\
+         CONSTANT C(_)\n\
+         VARIABLE x\n\
+         Init == x \\in {{0, 1}}\n\
+         Next == UNCHANGED x\n\
+         Inv == x = 0\n\
+         Base == Init /\\ [][Next]_x\n\
+         Pick(p) == p /\\ WF_x(Next)\n\
+         PickLet(p) == LET Start == x = p IN Start /\\ WF_x(Next)\n\
+         FairFnLet(p) == LET r[i \\in 0..p] == IF i = 0 THEN 0 ELSE r[i - 1] IN WF_x(x = r[p] /\\ Next)\n\
+         PickFnLet(p) == LET r[i \\in 0..p] == IF i = 0 THEN 0 ELSE r[i - 1] IN (x = r[p]) /\\ WF_x(Next)\n\
+         DA(p) == p /\\ p\n\
+         Inline == Base /\\ Pick(x = 0)\n\
+         Cfg == Base /\\ C(x = 0)\n\
+         DirectLet == Base /\\ PickLet(0)\n\
+         CfgZero == Base /\\ C(0)\n\
+         DirectFairFnLet == (x = 0) /\\ [][Next]_x /\\ FairFnLet(0)\n\
+         DirectPickFnLet == Base /\\ PickFnLet(0)\n\
+         Order9A == Base /\\ {} /\\ Pick(x = 0)\n\
+         Order9B == Base /\\ Pick(x = 0) /\\ {}\n\
+         Order25A == Base /\\ {} /\\ Pick(x = 0)\n\
+         Order25B == Base /\\ Pick(x = 0) /\\ {}\n\
+         Prop == <>(x = 0)\n\
+         F0 == WF_x(Next)\n",
+        nest_op(9, "DA", "WF_x(Next)"),
+        nest_op(9, "DA", "WF_x(Next)"),
+        nest_op(25, "DA", "WF_x(Next)"),
+        nest_op(25, "DA", "WF_x(Next)"),
+    );
+    for i in 1..=25 {
+        split_tla.push_str(&format!("F{i} == F{} /\\ F{}\n", i - 1, i - 1));
+    }
+    split_tla.push_str("SpecF25 == Base /\\ F25\n====\n");
+
+    for (label, cfg) in [
+        ("cfg_pick_safety", "CONSTANT C <- Pick\nSPECIFICATION Cfg\nINVARIANT Inv\n"),
+        ("cfg_pick_live", "CONSTANT C <- Pick\nSPECIFICATION Cfg\nINVARIANT Inv\nPROPERTY Prop\n"),
+        ("direct_let_safety", "CONSTANT C <- PickLet\nSPECIFICATION DirectLet\nINVARIANT Inv\n"),
+        ("direct_let_live", "CONSTANT C <- PickLet\nSPECIFICATION DirectLet\nINVARIANT Inv\nPROPERTY Prop\n"),
+        ("cfg_let_safety", "CONSTANT C <- PickLet\nSPECIFICATION CfgZero\nINVARIANT Inv\n"),
+        ("cfg_let_live", "CONSTANT C <- PickLet\nSPECIFICATION CfgZero\nINVARIANT Inv\nPROPERTY Prop\n"),
+        ("pure_fn_let_live", "CONSTANT C <- FairFnLet\nSPECIFICATION DirectFairFnLet\nINVARIANT Inv\nPROPERTY Prop\n"),
+        ("order9_a", "CONSTANT C <- Pick\nSPECIFICATION Order9A\nINVARIANT Inv\n"),
+        ("order9_b", "CONSTANT C <- Pick\nSPECIFICATION Order9B\nINVARIANT Inv\n"),
+    ] {
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-split-{label}"), &split_tla, cfg);
+        assert_modes(label, &dir, 0, "Model checking completed. No error has been found.");
+    }
+
+    for (label, cfg) in [
+        ("order25_a", "CONSTANT C <- Pick\nSPECIFICATION Order25A\nINVARIANT Inv\n"),
+        ("order25_b", "CONSTANT C <- Pick\nSPECIFICATION Order25B\nINVARIANT Inv\n"),
+        ("spec_f25_safety", "CONSTANT C <- Pick\nSPECIFICATION SpecF25\nINVARIANT Inv\n"),
+        ("spec_f25_live", "CONSTANT C <- Pick\nSPECIFICATION SpecF25\nPROPERTY Prop\n"),
+        ("mixed_fn_let_direct", "CONSTANT C <- PickFnLet\nSPECIFICATION DirectPickFnLet\nINVARIANT Inv\n"),
+        ("mixed_fn_let_cfg", "CONSTANT C <- PickFnLet\nSPECIFICATION CfgZero\nINVARIANT Inv\nPROPERTY Prop\n"),
+    ] {
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-split-lim-{label}"), &split_tla, cfg);
+        for &(mode, args, envs) in MODES {
+            let start = std::time::Instant::now();
+            let out = check(&dir, args, envs);
+            let elapsed = start.elapsed();
+            assert_eq!(out.code, 75, "{label} ({mode}): unexpected exit code\n{}", out.text());
+            assert!(out.text().contains("cannot handle the temporal formula"), "{label} ({mode}): missing limit error\n{}", out.text());
+            assert!(elapsed < Duration::from_secs(1), "{label} ({mode}) took {elapsed:?}, expected < 1s");
+        }
+    }
+}
