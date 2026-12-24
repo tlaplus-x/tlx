@@ -544,7 +544,7 @@ pub fn symmetry_projection_certificate_with_typed_groups(
     groups: &[SymGroup],
     view: &Expr,
 ) -> Option<String> {
-    use super::erasure::record_fields::{parse_erased_view, rewrite_record_domains, simplify_pure_const};
+    use super::erasure::record_fields::{parse_erased_view, rewrite_record_domains, simplify_pure_const_with};
 
     if groups.iter().any(|g| g.kind == SymGroupKind::Int) {
         return None;
@@ -552,13 +552,13 @@ pub fn symmetry_projection_certificate_with_typed_groups(
     let parsed = parse_erased_view(program, view)?;
     let (groups, all_keys) = validate_typed_groups(groups)?;
     let const_bindings = collect_const_bindings(program, cfg)?;
+    let const_info = super::sym_totality::collect_const_info(program, cfg);
     let mut norm = SymNormalizer::for_equiv_with_config(program, cfg);
-    let init_norm = simplify_pure_const(&norm.normalize(init)?);
-    let next_norm = simplify_pure_const(&norm.normalize_with_current_state(next)?);
-    let owned_spec = spec.try_map(|e| norm.normalize_with_current_state(e).map(|x| simplify_pure_const(&x)))?;
+    let init_norm = simplify_pure_const_with(&norm.normalize(init)?, &const_info);
+    let next_norm = simplify_pure_const_with(&norm.normalize_with_current_state(next)?, &const_info);
+    let owned_spec = spec.try_map(|e| norm.normalize_with_current_state(e).map(|x| simplify_pure_const_with(&x, &const_info)))?;
     let norm_spec = owned_spec.as_spec();
 
-    let const_info = super::sym_totality::collect_const_info(program, cfg);
     let totality = super::sym_totality::TotalityChecker::with_const_info_and_rec_ops(
         program,
         &groups,

@@ -321,3 +321,113 @@ Inv == x \in {0, 1}
         assert!(cert.contains("theorem project_equivariant"), "{label}");
     }
 }
+
+#[test]
+fn unassigned_and_fallible_const_projections_refuse_erasure_while_assigned_and_bound_locals_simplify() {
+    // Unassigned CONSTANT omitted from .cfg must not be dropped by simplify_pure_const
+    // in record field projections, record indexing, tuple projections, or DOMAIN checks.
+    for (label, rhs) in [
+        ("field-dot", "[a |-> UnassignedConst, b |-> 2].b"),
+        ("field-index", "[a |-> UnassignedConst, b |-> 2][\"b\"]"),
+        ("tuple-index", "<<UnassignedConst, 2>>[2]"),
+        ("domain-in", "IF \"b\" \\in DOMAIN [a |-> UnassignedConst, b |-> 2] THEN 2 ELSE 0"),
+    ] {
+        let tla = format!(
+            "---- MODULE Unassigned ----\n\
+             EXTENDS Naturals\n\
+             CONSTANT UnassignedConst\n\
+             VARIABLES x, dead\n\
+             Init == x = 0 /\\ dead = 0\n\
+             Next == x' = 1 - x /\\ dead' = {rhs}\n\
+             Inv == x \\in {{0, 1}}\n\
+             ====\n"
+        );
+        assert!(
+            run_erasure("Unassigned", &tla, DEFAULT_CFG, &BTreeSet::new()).is_none(),
+            "{label}: unassigned constant sibling must refuse erasure"
+        );
+    }
+
+    // Operator override `C <- FallibleOp` and chain `C <- UnassignedConst` must also refuse.
+    let fallible_override = r#"---- MODULE FallibleConst ----
+EXTENDS Integers
+CONSTANT C
+VARIABLES x, dead
+FallibleOp == 1 \div 0
+Init == x = 0 /\ dead = 0
+Next == x' = 1 - x /\ dead' = [a |-> C, b |-> 2].b
+Inv == x \in {0, 1}
+====
+"#;
+    let fallible_cfg = format!("{DEFAULT_CFG}CONSTANT C <- FallibleOp\n");
+    assert!(
+        run_erasure("FallibleConst", fallible_override, &fallible_cfg, &BTreeSet::new()).is_none(),
+        "C <- FallibleOp must refuse erasure"
+    );
+
+    let unassigned_chain = r#"---- MODULE ChainConst ----
+EXTENDS Naturals
+CONSTANT C, U
+VARIABLES x, dead
+Init == x = 0 /\ dead = 0
+Next == x' = 1 - x /\ dead' = [a |-> C, b |-> 2].b
+Inv == x \in {0, 1}
+====
+"#;
+    let chain_cfg = format!("{DEFAULT_CFG}CONSTANT C <- U\n");
+    assert!(
+        run_erasure("ChainConst", unassigned_chain, &chain_cfg, &BTreeSet::new()).is_none(),
+        "C <- UnassignedConst must refuse erasure"
+    );
+
+    // Assigned scalar / set / model-value .cfg constants and bound quantifier / function /
+    // comprehension locals still simplify cleanly and certify erasure.
+    let assigned_and_bound = r#"---- MODULE AssignedAndBound ----
+EXTENDS Naturals
+CONSTANT C, S, M
+VARIABLES x, rec
+Init == x = 0 /\ rec = [live |-> 0, dead |-> [a |-> C, b |-> 2].b]
+Next ==
+    /\ x' = 1 - x
+    /\ \A k \in {1, 2} : [a |-> k, b |-> 2].b = 2
+    /\ rec' = [live |-> x,
+               dead |-> IF "b" \in DOMAIN [a |-> S, m |-> M, b |-> 2]
+                        THEN [k \in {1, 2} |-> [a |-> k, b |-> 2].b][1]
+                        ELSE 0]
+Inv == x \in {0, 1} /\ rec.live \in {0, 1}
+====
+"#;
+    let assigned_cfg = format!("{DEFAULT_CFG}CONSTANT C = 5\nCONSTANT S = {{1, 2}}\nCONSTANT M = m1\n");
+    let proj = run_erasure("AssignedAndBound", assigned_and_bound, &assigned_cfg, &BTreeSet::new())
+        .expect("assigned constants and bound locals must simplify and certify");
+    assert_eq!(proj.fields, vec!["rec.dead"]);
+
+    // Equivariant symmetry + erasure composition (`equiv_sym/mod.rs`) also refuses when an
+    // unassigned constant sits in a dropped record sibling, and accepts when assigned.
+    let view_tla = r#"---- MODULE SymUnassigned ----
+EXTENDS Naturals
+CONSTANT Nodes, Extra
+VARIABLES cur, dead
+Init == cur = {} /\ dead = 0
+Next == \E n \in Nodes : cur' = cur \union {n} /\ dead' = [a |-> Extra, b |-> 2].b
+Inv == cur \subseteq Nodes
+====
+"#;
+    let p_sym = load_single("SymUnassigned", view_tla);
+    let [init, next, inv] = ["Init", "Next", "Inv"].map(|s| root_call(&p_sym, s));
+    let invs = [inv];
+    let spec = CheckSpec::invariants_only(&invs);
+    let groups = [SymGroup::model(vec!["n1".into(), "n2".into()])];
+    let cfg_present = parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT Nodes = {n1, n2}\nCONSTANT Extra = 7\n").unwrap();
+    let proj_sym = unobserved_projection_with_spec_avoiding(&p_sym, &cfg_present, &init, &next, spec, &BTreeSet::new())
+        .expect("erasure must certify once Extra is assigned");
+    assert!(
+        symmetry_projection_certificate_with_typed_groups(&p_sym, &cfg_present, &init, &next, spec, &groups, &proj_sym.view).is_some(),
+        "equiv_sym must certify once Extra is assigned a cfg value"
+    );
+    let cfg_missing = parse_cfg("INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT Nodes = {n1, n2}\n").unwrap();
+    assert!(
+        symmetry_projection_certificate_with_typed_groups(&p_sym, &cfg_missing, &init, &next, spec, &groups, &proj_sym.view).is_none(),
+        "equiv_sym must refuse unassigned Extra in dropped record sibling"
+    );
+}

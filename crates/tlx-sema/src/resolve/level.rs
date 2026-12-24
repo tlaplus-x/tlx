@@ -53,8 +53,9 @@ impl Info {
         Info { level, ..Info::default() }
     }
 
-    /// Merge `o`'s constraints into `self`.
-    pub(super) fn constraints(&mut self, o: &Info) {
+    /// Merge `o`'s level constraints, higher-order argument constraints/params,
+    /// and error flag into `self` without copying `nonleibniz` flags.
+    pub(super) fn level_constraints(&mut self, o: &Info) {
         self.bad |= o.bad;
         for (&p, &m) in &o.cons {
             constrain(&mut self.cons, p, m);
@@ -64,6 +65,11 @@ impl Info {
             *e = (*e).max(m);
         }
         self.arg_params.extend(o.arg_params.iter().copied());
+    }
+
+    /// Merge `o`'s constraints (including `nonleibniz` flags) into `self`.
+    pub(super) fn constraints(&mut self, o: &Info) {
+        self.level_constraints(o);
         self.nonleibniz.extend(o.nonleibniz.iter().copied());
     }
 
@@ -103,7 +109,7 @@ pub(super) struct Summary {
     nonleibniz: Vec<bool>,
     /// Dependencies on the enclosing definitions' parameters (LET definitions,
     /// LAMBDAs); `free.bad`: the definition has level errors.
-    free: Info,
+    pub(super) free: Info,
 }
 
 impl Summary {
@@ -223,6 +229,14 @@ impl Checker<'_> {
             span,
             format!("Level error in applying operator {op}:\nThe level of argument {i} exceeds the maximum level allowed by the operator."),
         );
+    }
+
+    fn check_assume(&mut self, a: &Expr) {
+        let info = self.expr(a);
+        if info.level > CONSTANT && !info.bad {
+            let l = info.level;
+            self.error(a.span, format!("Level error: assumptions must be level 0 (Constant),\nbut this one has level {l}."));
+        }
     }
 
     pub(super) fn summary(&mut self, d: DefId) -> Arc<Summary> {
@@ -862,17 +876,199 @@ impl Program {
         }
         if start_def == 0 {
             for a in &self.assumes {
-                let info = c.expr(a);
-                if info.level > CONSTANT && !info.bad {
-                    let l = info.level;
-                    c.error(a.span, format!("Level error: assumptions must be level 0 (Constant),\nbut this one has level {l}."));
-                }
+                c.check_assume(a);
             }
         }
         let memo = std::mem::take(&mut c.memo);
         let errors = std::mem::take(&mut c.errors);
         self.level_memo = memo;
         self.errors.extend(errors);
+        self.check_standalone_module_assumes();
+    }
+
+    /// Check SANY's constant-level requirement (`AssumeNode.levelCheck`) on
+    /// every `ASSUME` in modules outside the root module's `EXTENDS` closure
+    /// (instantiated modules, modules extended by instantiated modules, and
+    /// un-instantiated nested submodules) at each module's own standalone
+    /// declaration levels.
+    ///
+    /// Checking in a standalone context (where the module's own `CONSTANT`s
+    /// have level 0 and `VARIABLE`s have level 1) matches SANY's
+    /// `ModuleNode.levelCheck`:
+    /// - a non-constant `ASSUME y = 0` inside an instantiated module is
+    ///   rejected even when `y` is substituted with a constant (`y <- 0`);
+    /// - a constant `ASSUME K = 0` inside a constant module remains accepted
+    ///   even when instantiated with a state/action expression (`K <- x`);
+    /// - declaration-free instantiated modules and un-instantiated nested
+    ///   submodules are checked uniformly.
+    ///
+    /// Temporary scopes, contexts, and definitions created for this check are
+    /// rolled back before returning so the program's HIR tables stay clean.
+    fn check_standalone_module_assumes(&mut self) {
+        let mut root_extends = BTreeSet::new();
+        let mut stack = vec![self.root_mod];
+        while let Some(m) = stack.pop() {
+            if !root_extends.insert(m) {
+                continue;
+            }
+            for ext in &self.mods[m].ast.extends {
+                if let Some(&em) = self.mod_by_name.get(&ext.name) {
+                    stack.push(em);
+                }
+            }
+        }
+
+        let target_mods: Vec<super::ModIdx> = (0..self.mods.len())
+            .filter(|m| {
+                !root_extends.contains(m) && self.mods[*m].ast.units.iter().any(|u| matches!(u, tlx_front::ast::Unit::Assume { .. }))
+            })
+            .collect();
+        if target_mods.is_empty() {
+            return;
+        }
+
+        struct StandaloneRollback<'a> {
+            p: &'a mut Program,
+            defs: usize,
+            locals: usize,
+            inst_vars: usize,
+            ctxs: usize,
+            scopes: usize,
+            insts: usize,
+        }
+        impl Drop for StandaloneRollback<'_> {
+            fn drop(&mut self) {
+                self.p.defs.truncate(self.defs);
+                self.p.def_src.truncate(self.defs);
+                self.p.def_inst.truncate(self.defs);
+                self.p.def_subst_bounds.truncate(self.defs);
+                self.p.locals.truncate(self.locals);
+                self.p.inst_vars.truncate(self.inst_vars);
+                self.p.ctxs.truncate(self.ctxs);
+                self.p.scopes.truncate(self.scopes);
+                self.p.insts.truncate(self.insts);
+                self.p.scope_of.retain(|&(ctx, _), &mut sid| ctx < self.ctxs && sid < self.scopes);
+                self.p.anon_inst_ctx.retain(|&(ctx, _, _), &mut c| ctx < self.ctxs && c < self.ctxs);
+                self.p.nested_prefix.retain(|&(ctx, _), _| ctx < self.ctxs);
+                self.p.inst_var_slot.retain(|&(ctx, _), &mut slot| ctx < self.ctxs && (slot as usize) < self.inst_vars);
+                self.p.subexpr_defs.retain(|_, &mut d| d.idx() < self.defs);
+                self.p.entry_of.retain(|&k, &mut v| k.idx() < self.defs && v.idx() < self.defs);
+                self.p.qualified_entry.retain(|_, &mut v| v.idx() < self.defs);
+            }
+        }
+
+        let errors = {
+            let guard = StandaloneRollback {
+                defs: self.defs.len(),
+                locals: self.locals.len(),
+                inst_vars: self.inst_vars.len(),
+                ctxs: self.ctxs.len(),
+                scopes: self.scopes.len(),
+                insts: self.insts.len(),
+                p: self,
+            };
+
+            let mut standalone_ctxs: std::collections::HashMap<super::ModIdx, super::CtxId> = std::collections::HashMap::new();
+            let mut standalone_assumes: Vec<Expr> = Vec::new();
+            for m in target_mods {
+                let sctx = guard.p.standalone_assume_ctx(m, &mut standalone_ctxs, &root_extends);
+                let ast = guard.p.mods[m].ast.clone();
+                for u in &ast.units {
+                    if let tlx_front::ast::Unit::Assume { body, .. } = u {
+                        let mut env = super::Env::new(sctx, m);
+                        if let Ok(e) = guard.p.expr(&mut env, body) {
+                            standalone_assumes.push(e);
+                        }
+                    }
+                }
+            }
+            guard.p.drain_worklist();
+
+            let n = guard.p.defs.len();
+            let mut memo = guard.p.level_memo.clone();
+            memo.resize(n, None);
+            let mut c = Checker {
+                p: guard.p,
+                memo,
+                in_progress: vec![false; n],
+                errors: Vec::new(),
+                at: Vec::new(),
+                stack: Vec::new(),
+                muted: vec![false; guard.p.ctxs.len()],
+            };
+            for a in &standalone_assumes {
+                c.check_assume(a);
+            }
+            std::mem::take(&mut c.errors)
+        };
+
+        self.errors.extend(errors);
+    }
+
+    /// Build or reuse a temporary standalone context for module `m` where its
+    /// own `CONSTANT` declarations resolve at level 0 and `VARIABLE`
+    /// declarations resolve at level 1, preserving enclosing scopes for nested
+    /// submodules.
+    fn standalone_assume_ctx(
+        &mut self,
+        m: super::ModIdx,
+        cache: &mut std::collections::HashMap<super::ModIdx, super::CtxId>,
+        root_extends: &BTreeSet<super::ModIdx>,
+    ) -> super::CtxId {
+        if root_extends.contains(&m) {
+            return super::ROOT_CTX;
+        }
+        if let Some(&c) = cache.get(&m) {
+            return c;
+        }
+        let (outer_ctx, outer_mod) = match self.mods[m].parent {
+            Some(parent) => {
+                let pctx = self.standalone_assume_ctx(parent, cache, root_extends);
+                self.scope(pctx, parent);
+                (pctx, parent)
+            }
+            None => (super::ROOT_CTX, self.root_mod),
+        };
+        let span = self.mods[m].ast.name.span;
+        let sctx = self.ctxs.len();
+        let subst = super::SubstInfo {
+            outer_ctx,
+            outer_mod,
+            outer_inst: 0,
+            explicit: std::collections::HashMap::new(),
+            target: m,
+            span,
+            captured: None,
+        };
+        self.ctxs.push(super::Ctx { inst_params: Vec::new(), subst: Some(subst), uses_capture: false, fresh: None, copy_of: None });
+        cache.insert(m, sctx);
+
+        let sc = self.scope(sctx, m);
+        let mut decls: Vec<(Arc<str>, usize, bool)> = self.scopes[sc]
+            .names
+            .iter()
+            .filter_map(|(n, s)| match s {
+                Sym::Decl { ctx: c, arity, var } if *c == sctx => Some((n.clone(), *arity, *var)),
+                _ => None,
+            })
+            .collect();
+        decls.sort();
+        let mut cap = Vec::with_capacity(decls.len());
+        for (name, arity, var) in decls {
+            let binding = if var {
+                super::LocalBinding::Value(Expr::new(ExprKind::Var(VarId(0)), span))
+            } else if arity == 0 {
+                super::LocalBinding::Value(Expr::new(ExprKind::Const(ConstId(0)), span))
+            } else {
+                let lid = self.new_local(name.clone(), arity, span);
+                super::LocalBinding::Local(lid, arity)
+            };
+            cap.push((name, binding));
+        }
+        if let Some(s) = self.ctxs[sctx].subst.as_mut() {
+            s.captured = Some(Arc::new(cap));
+        }
+        sctx
     }
 
     /// The level of an expression of the program (its parameters taken as

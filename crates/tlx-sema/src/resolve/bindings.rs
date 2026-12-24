@@ -181,10 +181,20 @@ impl super::level::Checker<'_> {
     }
 
     /// `LET defs IN body`: every definition is summarized, then the body.
+    ///
+    /// Matches SANY's `LetInNode.levelCheck`: the expression's own level,
+    /// `levelParams`, and `nonleibniz` flags come from `body`, while free
+    /// parameter level constraints (`cons`, `arg_cons`, `arg_params`) and
+    /// error flags from every `LET` definition (used or unused) propagate into
+    /// the enclosing operator.
     pub(super) fn let_level(&mut self, defs: &[DefId], body: &Expr) -> Info {
+        let mut def_cons = Info::default();
         for d in defs {
-            self.summary(*d);
+            let s = self.summary(*d);
+            def_cons.level_constraints(&s.free);
         }
-        self.expr(body)
+        let mut out = self.expr(body);
+        out.level_constraints(&def_cons);
+        out
     }
 }

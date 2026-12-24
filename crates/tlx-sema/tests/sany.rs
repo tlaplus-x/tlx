@@ -430,3 +430,129 @@ fn instance_op_level_forwarding() {
     )])
     .expect("SelectSeq with variable-substituted predicate on state sequence must pass");
 }
+
+#[test]
+fn instanced_and_nested_assume_levels() {
+    let assume_err = "Level error: assumptions must be level 0 (Constant),\nbut this one has level";
+
+    // Non-constant ASSUME inside an INSTANCEd module (state, action, temporal, named)
+    // is rejected with SANY's constant-level assumption error.
+    for (sub_assume, expected_level) in
+        [("ASSUME y = 0", "level 1."), ("ASSUME y' = y", "level 2."), ("ASSUME []TRUE", "level 3."), ("ASSUME Bad == y = 0", "level 1.")]
+    {
+        let sub = format!("---- MODULE Sub ----\nVARIABLE y\n{sub_assume}\n====\n");
+        let root = "---- MODULE M ----\nVARIABLE x\nI == INSTANCE Sub WITH y <- x\n====\n";
+        let es = load(&[("M", root), ("Sub", &sub)]).err().unwrap_or_else(|| panic!("expected rejection for {sub_assume}"));
+        assert!(
+            es.iter().any(|e| e.contains(assume_err) && e.contains(expected_level)),
+            "{sub_assume}: expected {expected_level}, got {es:?}"
+        );
+    }
+
+    // Even when a VARIABLE is substituted with a constant (`y <- 0`), Sub's own
+    // `ASSUME y = 0` is level 1 in Sub and must be rejected (matching SANY).
+    let sub_var = "---- MODULE Sub ----\nVARIABLE y\nASSUME y = 0\n====\n";
+    let root_const_subst = "---- MODULE M ----\nI == INSTANCE Sub WITH y <- 0\n====\n";
+    let es = load(&[("M", root_const_subst), ("Sub", sub_var)]).err().expect("y <- 0 must still reject ASSUME y = 0");
+    assert!(es.iter().any(|e| e.contains(assume_err) && e.contains("level 1.")), "{es:?}");
+
+    // Declaration-free instantiated module with temporal ASSUME is rejected.
+    let sub_decl_free = "---- MODULE Sub ----\nASSUME []TRUE\n====\n";
+    let root_decl_free = "---- MODULE M ----\nI == INSTANCE Sub\n====\n";
+    let es = load(&[("M", root_decl_free), ("Sub", sub_decl_free)]).err().expect("decl-free ASSUME []TRUE must fail");
+    assert!(es.iter().any(|e| e.contains(assume_err) && e.contains("level 3.")), "{es:?}");
+
+    // Instantiated module extending a base module with a non-constant ASSUME is rejected.
+    let base_var = "---- MODULE Base ----\nVARIABLE y\nASSUME y = 0\n====\n";
+    let sub_ext = "---- MODULE Sub ----\nEXTENDS Base\n====\n";
+    let root_ext = "---- MODULE M ----\nVARIABLE x\nI == INSTANCE Sub WITH y <- x\n====\n";
+    let es = load(&[("M", root_ext), ("Sub", sub_ext), ("Base", base_var)]).err().expect("extended ASSUME y = 0 must fail");
+    assert!(es.iter().any(|e| e.contains(assume_err) && e.contains("level 1.")), "{es:?}");
+
+    // Constant module with constant-level ASSUME remains accepted even when
+    // instantiated with a state variable or action expression (matching SANY),
+    // while a primed or temporal ASSUME inside a constant module is rejected.
+    let csub_ok = "---- MODULE Sub ----\nCONSTANT K\nASSUME K = 0\nOp == K\n====\n";
+    let root_csub_var = "---- MODULE M ----\nVARIABLE x\nI == INSTANCE Sub WITH K <- x\nJ == INSTANCE Sub WITH K <- x'\n====\n";
+    let prog = load(&[("M", root_csub_var), ("Sub", csub_ok)]).expect("constant module ASSUME K = 0 with K <- x / x' must pass");
+    // Standalone assume checking must not pollute Program::vars or Program::consts.
+    assert_eq!(prog.vars.len(), 1);
+    assert_eq!(prog.consts.len(), 0);
+
+    let csub_prime = "---- MODULE Sub ----\nCONSTANT K\nASSUME K' = K\n====\n";
+    let root_csub_prime = "---- MODULE M ----\nI == INSTANCE Sub WITH K <- 1\n====\n";
+    let es = load(&[("M", root_csub_prime), ("Sub", csub_prime)]).err().expect("ASSUME K' = K must fail");
+    assert!(es.iter().any(|e| e.contains(assume_err) && e.contains("level 2.")), "{es:?}");
+
+    // Parameterized `I(c) == INSTANCE Sub WITH K <- c` with `ASSUME K \in Nat`
+    // remains accepted for both constant and non-constant Sub, whereas `ASSUME y = K`
+    // inside non-constant Sub is rejected.
+    let sub_param_const = "---- MODULE Sub ----\nEXTENDS Naturals\nCONSTANT K\nASSUME K \\in Nat\nOp == K\n====\n";
+    let root_param_const =
+        "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nI(c) == INSTANCE Sub WITH K <- c\nInit == x = I(1)!Op\nNext == x' = I(1)!Op\n====\n";
+    assert!(load(&[("M", root_param_const), ("Sub", sub_param_const)]).is_ok());
+
+    let sub_param_nonconst_ok = "---- MODULE Sub ----\nEXTENDS Naturals\nCONSTANT K\nVARIABLE y\nASSUME K \\in Nat\nOp == y = K\n====\n";
+    let root_param_nonconst =
+        "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nI(c) == INSTANCE Sub WITH K <- c, y <- x\nInit == I(1)!Op\nNext == x' = x /\\ I(1)!Op\n====\n";
+    assert!(load(&[("M", root_param_nonconst), ("Sub", sub_param_nonconst_ok)]).is_ok());
+
+    let sub_param_nonconst_bad = "---- MODULE Sub ----\nEXTENDS Naturals\nCONSTANT K\nVARIABLE y\nASSUME y = K\nOp == y = K\n====\n";
+    let es = load(&[("M", root_param_nonconst), ("Sub", sub_param_nonconst_bad)]).err().expect("ASSUME y = K must fail");
+    assert!(es.iter().any(|e| e.contains(assume_err) && e.contains("level 1.")), "{es:?}");
+
+    // Un-instantiated nested inner modules (single and multi-level) are also checked.
+    rejects("---- MODULE Inner ----\nASSUME x = 0\n====", assume_err);
+    rejects("---- MODULE Inner ----\nVARIABLE y\nASSUME y = 0\n====", assume_err);
+    rejects("---- MODULE Inner ----\nASSUME []TRUE\n====", assume_err);
+    rejects("---- MODULE Inner1 ----\nVARIABLE y\n---- MODULE Inner2 ----\nASSUME y = 0\n====\n====", assume_err);
+    accepts("CONSTANT A\n---- MODULE Inner ----\nCONSTANT B\nASSUME A = B\n====");
+}
+
+#[test]
+fn unused_let_level_constraints() {
+    // Unused LET definition constrains outer parameter `a` to <= state level:
+    // `Op(x')` is rejected, while `ASSUME Op(x)` and `Op(x)` match SANY (level 0, weight 0).
+    rejects("Op(a) == LET Unused == a' IN TRUE\nA == Op(x')", "Level error in applying operator Op:");
+    accepts("Op(a) == LET Unused == a' IN TRUE\nASSUME Op(x)\nA == Op(x)");
+
+    // When `a` is also returned in the LET body, `ASSUME Op(x)` has level 1 and is rejected.
+    rejects(
+        "Op(a) == LET Unused == a' IN a\nASSUME Op(x)",
+        "Level error: assumptions must be level 0 (Constant),\nbut this one has level 1.",
+    );
+    rejects("Op(a) == LET Unused == a' IN a\nA == Op(x')", "Level error in applying operator Op:");
+
+    // Unused LET referencing a state variable does not raise LetInNode's own level (matching SANY).
+    accepts("Op == LET Unused == x IN TRUE\nASSUME Op");
+
+    // Parameterized unused LET def constrains outer parameter `a` without constraining
+    // `Op` on the LET def's own local parameter `b`.
+    rejects("Op(a) == LET Unused(b) == a' + b IN TRUE\nA == Op(x')", "Level error in applying operator Op:");
+    accepts("Op(a) == LET Unused(b) == b' + 1 IN TRUE\nA == Op(x')");
+
+    // Unused LET function definitions propagate constraints from both domain and body.
+    rejects("Op(a) == LET f[k \\in {a'}] == k IN TRUE\nA == Op(x')", "Level error in applying operator Op:");
+    rejects("Op(a) == LET f[k \\in {1}] == a' IN TRUE\nA == Op(x')", "Level error in applying operator Op:");
+
+    // Higher-order `arg_cons` and `arg_params` propagate from unused LET definitions.
+    rejects(
+        "Op(F(_)) == LET Unused == F(x') IN TRUE\nG(a) == a'\nA == Op(G)",
+        "The permitted level of argument 1 of the operator argument 1 \nmust be at least 2.",
+    );
+    rejects(
+        "Op(F(_), a) == LET Unused == F(a) IN TRUE\nG(z) == z'\nA == Op(G, x')",
+        "Level error in applying operator Op:\nThe level of argument 2 exceeds",
+    );
+
+    // Nested unused LET definitions propagate constraints transitively.
+    rejects("Op(a) == LET Outer == LET Inner == a' IN TRUE IN TRUE\nA == Op(x')", "Level error in applying operator Op:");
+
+    // Unused LET definition with `a'` does NOT mark `Op` non-Leibniz in `a`
+    // (matching SANY: `INSTANCE C WITH F <- Op` is accepted), whereas a direct
+    // non-Leibniz body `Op(a) == a'` remains rejected.
+    let cmod = "---- MODULE C ----\nCONSTANT F(_)\nCheck == F(0)\n====\n";
+    let ok_unused_leibniz =
+        "---- MODULE M ----\nVARIABLE x\nOp(a) == LET Unused == a' IN TRUE\nINSTANCE C WITH F <- Op\nInit == x = 0\nNext == x' = x /\\ Check\n====\n";
+    assert!(load(&[("M", ok_unused_leibniz), ("C", cmod)]).is_ok(), "unused LET priming `a` must not reject Leibniz INSTANCE substitution");
+}
