@@ -80,7 +80,7 @@ pub(super) fn prepare<'m, M: Model>(
         });
     }
     let extra_at_start = model.extra_generated();
-    let nworkers = opts.workers.max(1);
+    let requested_workers = opts.workers.max(1);
     let base = match from {
         Start::Init => BaseCounters::none(),
         Start::Resume(c) => c.base.clone(),
@@ -91,15 +91,36 @@ pub(super) fn prepare<'m, M: Model>(
     // (A resumed search records the edges of the levels before its resume
     // point after the search, expanding their states again.) Counting the
     // coverage with several workers, the representatives are chosen in BFS
-    // order (`order`), and the graph is recorded unless the fingerprint
-    // identifies a class of states (VIEW, SYMMETRY: liveness does not use
-    // it then). (Nor for an observer that evaluates the liveness
-    // predicates itself.)
-    let live_atoms = if counting && nworkers > 1 && model.representative_order() || observer.is_some_and(|o| !o.records_live_graph()) {
-        None
-    } else {
-        model.caps().live_atoms
-    };
+    // order (`order`), and the behavior graph is recorded only when
+    // `Caps::record_live_graph` holds (not under uncertified VIEW/SYMMETRY,
+    // `-tlc` + SYMMETRY, or multi-worker `-coverage` + `representative_order`).
+    // Online atom probing (`probe_live_atoms`) stays active whenever the model
+    // has liveness atoms and the observer permits it, so BFS still halts
+    // immediately on liveness atom evaluation errors without allocating edge
+    // logs.
+    //
+    // Ordered multi-worker search (`Order`) defers next-level invariant checks
+    // to `resolve_kept` at level end. When liveness atoms have observable side
+    // effects (`TLCSet`, `PrintT`, ...), evaluating action/state atoms during
+    // expansion would mutate state before `resolve_kept` checks invariants,
+    // while buffering every concrete successor across a whole level is
+    // unbounded in memory. Fall back to a single worker, which preserves exact
+    // BFS representative order, `-coverage` attribution, and checkpoint/resume
+    // compatibility while running all effectful probes strictly after per-state
+    // safety checks with O(single-state) buffering.
+    let caps = model.caps();
+    let observer_allows_live = observer.is_none_or(|o| o.records_live_graph());
+    let probe_live_atoms = caps.live_atoms.filter(|_| observer_allows_live);
+    let would_record_graph =
+        caps.record_live_graph && !(counting && requested_workers > 1 && model.representative_order()) && probe_live_atoms.is_some();
+    let would_order = requested_workers > 1 && (counting || (model.representative_order() && !would_record_graph));
+    // Check `caps.live_atoms` before observer filtering so `LiveErrors` replay
+    // (which sets `records_live_graph() == false` and evaluates liveness atoms
+    // itself in `on_expanded_gc`) also uses 1 worker rather than running
+    // effectful atoms before `Order::resolve_kept` checks invariants.
+    let nworkers = if would_order && caps.live_atoms.is_some_and(|a| a.has_effects()) { 1 } else { requested_workers };
+    let live_atoms =
+        if !caps.record_live_graph || (counting && nworkers > 1 && model.representative_order()) { None } else { probe_live_atoms };
     let resumed = matches!(from, Start::Resume(_));
     // (Under uncertified VIEW/SYMMETRY or compatibility mode, not when
     // recording the behavior graph, which liveness does not use then.
@@ -143,6 +164,7 @@ pub(super) fn prepare<'m, M: Model>(
         base_outdegree,
         safepoint_every: opts.safepoint_every,
         live_atoms,
+        probe_live_atoms,
         live_atom_failed: AtomicBool::new(false),
         init_live_error: Mutex::new(None),
         periodic: live_atoms.filter(|a| observer.is_none() && a.live_input().is_some()).map(|_| super::periodic::Periodic::new()),
@@ -282,6 +304,27 @@ mod tests {
     struct StubModel {
         coarse: bool,
         rep_order: bool,
+        has_live: bool,
+        record_live_graph: bool,
+        live_effects: bool,
+    }
+
+    impl StubModel {
+        fn plain(coarse: bool, rep_order: bool) -> Self {
+            Self { coarse, rep_order, has_live: false, record_live_graph: true, live_effects: false }
+        }
+    }
+
+    impl crate::explore::AtomBits<u64> for StubModel {
+        fn state(&self, _s: &u64, _out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
+            Ok(vec![0])
+        }
+        fn action(&self, _s: &u64, _t: &u64) -> Result<Vec<u64>, ModelError> {
+            Ok(vec![0])
+        }
+        fn has_effects(&self) -> bool {
+            self.live_effects
+        }
     }
 
     impl Model for StubModel {
@@ -315,12 +358,19 @@ mod tests {
         fn render(&self, s: &u64) -> String {
             s.to_string()
         }
+        fn caps(&self) -> crate::Caps<'_, u64> {
+            crate::Caps {
+                live_atoms: self.has_live.then_some(self as _),
+                record_live_graph: self.record_live_graph,
+                ..crate::Caps::default()
+            }
+        }
     }
 
     #[test]
     fn prepare_gates_order_on_representative_order_and_coverage() {
         let now = Instant::now();
-        let equivariant = StubModel { coarse: true, rep_order: false };
+        let equivariant = StubModel::plain(true, false);
         let base_opts = Options { workers: 4, fp: crate::FpConfig::fixed(64), ..Default::default() };
         let run = prepare(&equivariant, &base_opts, &Start::Init, false, None, now);
         assert!(run.shared.order.is_none(), "certified equivariant model must bypass Order");
@@ -329,8 +379,56 @@ mod tests {
         let run_cov = prepare(&equivariant, &cov_opts, &Start::Init, false, None, now);
         assert!(run_cov.shared.order.is_some(), "-coverage must retain Order even when representative_order is false");
 
-        let uncertified = StubModel { coarse: true, rep_order: true };
+        let uncertified = StubModel::plain(true, true);
         let run_uncert = prepare(&uncertified, &base_opts, &Start::Init, false, None, now);
         assert!(run_uncert.shared.order.is_some(), "representative_order == true must construct Order");
+    }
+
+    #[test]
+    fn prepare_clamps_effectful_ordered_live_probes_to_single_worker() {
+        let now = Instant::now();
+        let base_opts = Options { workers: 4, fp: crate::FpConfig::fixed(64), ..Default::default() };
+        let cov_opts = Options { coverage: true, ..base_opts.clone() };
+
+        // Pure coarse probe stays parallel with Order.
+        let pure_coarse = StubModel { coarse: true, rep_order: true, has_live: true, record_live_graph: false, live_effects: false };
+        let r = prepare(&pure_coarse, &base_opts, &Start::Init, false, None, now);
+        assert_eq!(r.shared.slots.len(), 4);
+        assert!(r.shared.order.is_some());
+        assert!(r.shared.probe_live_atoms.is_some());
+
+        // Effectful coarse probe clamps to 1 worker (bypassing Order) while retaining online probing.
+        let eff_coarse = StubModel { live_effects: true, ..pure_coarse };
+        let r = prepare(&eff_coarse, &base_opts, &Start::Init, false, None, now);
+        assert_eq!(r.shared.slots.len(), 1);
+        assert!(r.shared.order.is_none());
+        assert!(r.shared.probe_live_atoms.is_some());
+
+        // Effectful non-coarse with -coverage clamps to 1 worker while keeping graph recording.
+        let eff_plain = StubModel { coarse: false, rep_order: false, has_live: true, record_live_graph: true, live_effects: true };
+        let r_cov = prepare(&eff_plain, &cov_opts, &Start::Init, false, None, now);
+        assert_eq!(r_cov.shared.slots.len(), 1);
+        assert!(r_cov.shared.order.is_none());
+        assert!(r_cov.shared.live_atoms.is_some());
+
+        // Effectful non-coarse without -coverage does not use Order and stays parallel.
+        let r_par = prepare(&eff_plain, &base_opts, &Start::Init, false, None, now);
+        assert_eq!(r_par.shared.slots.len(), 4);
+        assert!(r_par.shared.order.is_none());
+        assert!(r_par.shared.live_atoms.is_some());
+
+        // Replay observer (`records_live_graph() == false`, like `LiveErrors`) still
+        // clamps to 1 worker on effectful coarse models without enabling duplicate probes.
+        struct ReplayObs;
+        impl SearchObserver<u64> for ReplayObs {
+            fn records_live_graph(&self) -> bool {
+                false
+            }
+        }
+        let r_obs = prepare(&eff_coarse, &base_opts, &Start::Init, false, Some(&ReplayObs), now);
+        assert_eq!(r_obs.shared.slots.len(), 1);
+        assert!(r_obs.shared.order.is_none());
+        assert!(r_obs.shared.probe_live_atoms.is_none());
+        assert!(r_obs.shared.live_atoms.is_none());
     }
 }

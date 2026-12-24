@@ -351,7 +351,8 @@ impl Model for EncModel {
     fn caps(&self) -> tlx_runtime::Caps<'_, EState> {
         tlx_runtime::Caps {
             format: Some(tlx_runtime::StateFormat::Words(self)),
-            live_atoms: self.base.records_live_edges().then_some(self as _),
+            live_atoms: (!self.base.live.is_empty()).then_some(self as _),
+            record_live_graph: self.base.records_live_edges(),
             effects: Some(self),
             checkpoint: Some(self),
             gc: self.value_store().map(|_| self as &dyn tlx_runtime::StoreGc<EState>),

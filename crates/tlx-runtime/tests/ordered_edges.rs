@@ -88,7 +88,7 @@ impl Model for Grid {
         format!("/\\ x = {}\n/\\ y = {}", s.0, s.1)
     }
     fn caps(&self) -> Caps<'_, S> {
-        Caps { format: None, live_atoms: Some(self), effects: Some(self), checkpoint: None, gc: None }
+        Caps { format: None, live_atoms: Some(self), record_live_graph: true, effects: Some(self), checkpoint: None, gc: None }
     }
 }
 
@@ -192,6 +192,8 @@ struct LiveStopModel {
     max_state: Option<u64>,
     trap: LiveTrap,
     fail_inv_at: Option<u64>,
+    coarse: bool,
+    record_live_graph: bool,
     expanded: std::sync::atomic::AtomicU64,
     inv_checked: std::sync::atomic::AtomicU64,
     gc_runs: std::sync::atomic::AtomicU64,
@@ -208,6 +210,8 @@ impl LiveStopModel {
             max_state,
             trap,
             fail_inv_at: None,
+            coarse: false,
+            record_live_graph: true,
             expanded: std::sync::atomic::AtomicU64::new(0),
             inv_checked: std::sync::atomic::AtomicU64::new(0),
             gc_runs: std::sync::atomic::AtomicU64::new(0),
@@ -221,7 +225,11 @@ impl LiveStopModel {
 
 impl Model for LiveStopModel {
     type State = u64;
-    tlx_runtime::model_without_checks!();
+    tlx_runtime::model_without_checks!(but coarse_fingerprint);
+
+    fn coarse_fingerprint(&self) -> bool {
+        self.coarse
+    }
 
     fn init_states(&self, out: &mut dyn FnMut(u64)) -> Result<(), ModelError> {
         for i in 0..self.init_count {
@@ -272,6 +280,7 @@ impl Model for LiveStopModel {
         Caps {
             format: None,
             live_atoms: Some(self),
+            record_live_graph: self.record_live_graph,
             effects: Some(self),
             checkpoint: None,
             gc: matches!(self.trap, LiveTrap::InitStoreFullOnce).then_some(self as _),
@@ -484,7 +493,7 @@ fn init_probe_uses_init_tableau_and_rejected_edges_use_rejected_action_in() {
             format!("x = {s}")
         }
         fn caps(&self) -> Caps<'_, u64> {
-            Caps { format: None, live_atoms: Some(self), effects: None, checkpoint: None, gc: None }
+            Caps { format: None, live_atoms: Some(self), record_live_graph: true, effects: None, checkpoint: None, gc: None }
         }
     }
 
@@ -540,5 +549,137 @@ fn init_probe_uses_init_tableau_and_rejected_edges_use_rejected_action_in() {
             u64::from(has_rejected),
             "rejected_action_in must run iff has_rejected_action_atoms"
         );
+    }
+}
+
+#[test]
+fn probe_only_mode_halts_unbounded_bfs_under_coarse_and_coverage() {
+    for (trap, want_msg, max_expanded) in [
+        (LiveTrap::Tableau(0), "tableau boom", 0u64),
+        (LiveTrap::Tableau(2), "tableau boom", 2u64),
+        (LiveTrap::Action(2), "action boom", 3u64),
+        (LiveTrap::State(2), "state boom", 3u64),
+    ] {
+        for (workers, coverage, record_live_graph) in [(1, false, false), (4, false, false), (2, true, false), (2, true, true)] {
+            let mut m = LiveStopModel::new(1, None, trap);
+            m.coarse = true;
+            m.record_live_graph = record_live_graph;
+            let opts = Options { coverage, ..small_live_opts(workers) };
+            let r = explore(&m, &opts);
+            assert_eq!(r.outcome, Outcome::Ok, "workers={workers} cov={coverage} rec={record_live_graph} msg={want_msg}");
+            assert!(r.live_graph.is_none());
+            assert!(!r.live_atoms_ok);
+            assert_eq!(r.live_error.as_ref().map(|e| e.message.as_str()), Some(want_msg));
+            assert_eq!(
+                m.expanded.load(std::sync::atomic::Ordering::Relaxed),
+                max_expanded,
+                "workers={workers} cov={coverage} rec={record_live_graph} msg={want_msg}"
+            );
+            assert_eq!(r.stats.left, 1);
+        }
+    }
+}
+
+#[test]
+fn ordered_effectful_coarse_probe_checks_discarded_duplicate_once_without_double_evaluating_rep() {
+    struct CoarseDupEffectModel {
+        fail_dup: bool,
+        rep_tableau_calls: std::sync::atomic::AtomicU64,
+        dup_tableau_calls: std::sync::atomic::AtomicU64,
+        acts: Vec<String>,
+    }
+
+    impl Model for CoarseDupEffectModel {
+        type State = (u64, u64);
+        tlx_runtime::model_without_checks!(but coarse_fingerprint);
+
+        fn coarse_fingerprint(&self) -> bool {
+            true
+        }
+        fn init_states(&self, out: &mut dyn FnMut((u64, u64))) -> Result<(), ModelError> {
+            out((0, 0));
+            Ok(())
+        }
+        fn successors(&self, &(x, _): &(u64, u64), out: &mut dyn FnMut((u64, u64), u32) -> bool) -> Result<(), ModelError> {
+            if !self.fail_dup && x >= 1 {
+                return Ok(());
+            }
+            let _ = out((x + 1, 0), 0) && out((x + 1, 1), 0);
+            Ok(())
+        }
+        fn fingerprint(&self, &(x, _): &(u64, u64)) -> u64 {
+            x.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        }
+        fn check_invariants(&self, _s: &(u64, u64)) -> Result<Option<usize>, ModelError> {
+            Ok(None)
+        }
+        fn invariant_names(&self) -> &[String] {
+            &[]
+        }
+        fn action_names(&self) -> &[String] {
+            &self.acts
+        }
+        fn render(&self, &(x, y): &(u64, u64)) -> String {
+            format!("x = {x}, y = {y}")
+        }
+        fn caps(&self) -> Caps<'_, (u64, u64)> {
+            Caps { live_atoms: Some(self), record_live_graph: false, ..Caps::default() }
+        }
+    }
+
+    impl AtomBits<(u64, u64)> for CoarseDupEffectModel {
+        fn has_effects(&self) -> bool {
+            true
+        }
+        fn state(&self, _s: &(u64, u64), _out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
+            Ok(vec![0])
+        }
+        fn action(&self, _s: &(u64, u64), _t: &(u64, u64)) -> Result<Vec<u64>, ModelError> {
+            Ok(vec![0])
+        }
+        fn init_tableau(&self, _t: &(u64, u64)) -> Result<(), ModelError> {
+            Ok(())
+        }
+        fn tableau(&self, &(x, y): &(u64, u64)) -> Result<(), ModelError> {
+            if x == 1 && y == 0 {
+                self.rep_tableau_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if x == 1 && y == 1 {
+                self.dup_tableau_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if self.fail_dup {
+                    return Err(ModelError::of_kind(tlx_runtime::ErrorKind::DivisionByZero, "dup-effect-div0"));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    for workers in [1, 4] {
+        // 1. Failing discarded duplicate halts unbounded BFS at depth 2 with each concrete successor checked once.
+        let m_fail = CoarseDupEffectModel {
+            fail_dup: true,
+            rep_tableau_calls: std::sync::atomic::AtomicU64::new(0),
+            dup_tableau_calls: std::sync::atomic::AtomicU64::new(0),
+            acts: vec!["Next".into()],
+        };
+        let r = explore(&m_fail, &small_live_opts(workers));
+        assert_eq!(r.outcome, Outcome::Ok, "workers={workers}");
+        assert!(r.live_graph.is_none());
+        assert_eq!(r.live_error.as_ref().map(|e| e.message.as_str()), Some("dup-effect-div0"), "workers={workers}");
+        assert_eq!(r.stats.left, 1, "workers={workers} must halt at depth 2");
+        assert_eq!(m_fail.rep_tableau_calls.load(std::sync::atomic::Ordering::Relaxed), 1, "rep probed once (workers={workers})");
+        assert_eq!(m_fail.dup_tableau_calls.load(std::sync::atomic::Ordering::Relaxed), 1, "dup probed once (workers={workers})");
+
+        // 2. Passing bounded run evaluates both representative and discarded duplicate exactly once.
+        let m_ok = CoarseDupEffectModel {
+            fail_dup: false,
+            rep_tableau_calls: std::sync::atomic::AtomicU64::new(0),
+            dup_tableau_calls: std::sync::atomic::AtomicU64::new(0),
+            acts: vec!["Next".into()],
+        };
+        let r_ok = explore(&m_ok, &small_live_opts(workers));
+        assert_eq!(r_ok.outcome, Outcome::Ok, "workers={workers}");
+        assert!(r_ok.live_error.is_none(), "workers={workers}");
+        assert_eq!(m_ok.rep_tableau_calls.load(std::sync::atomic::Ordering::Relaxed), 1, "rep probed once (workers={workers})");
+        assert_eq!(m_ok.dup_tableau_calls.load(std::sync::atomic::Ordering::Relaxed), 1, "dup probed once (workers={workers})");
     }
 }

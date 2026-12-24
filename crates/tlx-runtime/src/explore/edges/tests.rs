@@ -115,7 +115,7 @@ fn incomplete_records() {
     let mut w = EdgeRec::new(&Parity, 1 << 20);
     expand(&mut w, 0, &[(u64::MAX, true)], Some(0));
     expand(&mut w, 1, &[], None);
-    assert!(w.failed && w.records == 0);
+    assert!(w.failed() && w.records == 0);
     assert!(build_mem(vec![w]).is_none());
 }
 
@@ -123,7 +123,7 @@ fn incomplete_records() {
 fn the_first_failure_is_kept_and_survives_a_checkpoint() {
     let mut w = EdgeRec::new(&Parity, 1 << 20);
     expand(&mut w, 0, &[(u64::MAX, true)], Some(0));
-    assert_eq!(w.error.as_ref().map(|e| e.message.as_str()), Some("atom failed"));
+    assert_eq!(w.eval.error().map(|e| e.message.as_str()), Some("atom failed"));
     let head = w.header();
 
     let mut back = EdgeRec::read_from(&Parity, 1 << 20, &head, &mut || Ok(None), &mut || Ok(None)).unwrap();
@@ -143,8 +143,7 @@ fn function_domain_and_all_error_kinds_round_trip_checkpoint() {
         assert_eq!(kind_of_code(code), Some(kind), "round-trip for {kind:?}");
     }
     let mut w = EdgeRec::new(&Parity, 1 << 20);
-    w.failed = true;
-    w.error = Some(ModelError::of_kind(ErrorKind::FunctionDomain, "not in domain"));
+    let _ = w.fail(ModelError::of_kind(ErrorKind::FunctionDomain, "not in domain"));
     let head = w.header();
     let mut back = EdgeRec::read_from(&Parity, 1 << 20, &head, &mut || Ok(None), &mut || Ok(None)).unwrap();
     assert!(back.failed());

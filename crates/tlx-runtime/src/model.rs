@@ -469,9 +469,16 @@ pub struct Caps<'a, S> {
     /// model cannot be checkpointed.
     pub format: Option<StateFormat<'a, S>>,
     /// The liveness atoms to evaluate on every expanded state and step
-    /// while searching, recording the behavior graph (`Report::live_graph`);
-    /// None: nothing is recorded.
+    /// while searching (recording the behavior graph when `record_live_graph`
+    /// is true, or probing online for atom evaluation errors otherwise);
+    /// None: no temporal properties to check.
     pub live_atoms: Option<&'a (dyn AtomBits<S> + Sync)>,
+    /// Whether primary BFS may record the liveness behavior graph from
+    /// `live_atoms` (`Report::live_graph`). False under uncertified
+    /// `VIEW`/`SYMMETRY` or `-tlc` + `SYMMETRY`, where post-search liveness
+    /// checks concrete states while primary BFS still probes `live_atoms`
+    /// online to halt immediately on evaluation errors.
+    pub record_live_graph: bool,
     /// Side effects across interrupted and resumed searches.
     pub effects: Option<&'a dyn Effects>,
     /// What checkpoints keep besides the states.
@@ -482,7 +489,7 @@ pub struct Caps<'a, S> {
 
 impl<S> Default for Caps<'_, S> {
     fn default() -> Self {
-        Caps { format: None, live_atoms: None, effects: None, checkpoint: None, gc: None }
+        Caps { format: None, live_atoms: None, record_live_graph: true, effects: None, checkpoint: None, gc: None }
     }
 }
 

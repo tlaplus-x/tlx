@@ -84,8 +84,9 @@ use store::Meta;
 
 use super::coverage::{bump, generated_at};
 use super::frontier::Task;
+use super::live_probe::edge_error;
 use super::tracelog::NO_PARENT;
-use super::worker::{edge_error, WorkerState};
+use super::worker::WorkerState;
 use super::{fp_set_full, invariant_failure, Failure, Outcome, OutdegreeHist, SP_GROW};
 use crate::fpset::Full;
 use crate::model::Model;
@@ -751,6 +752,7 @@ impl<M: Model> WorkerState<'_, '_, M> {
         let (ranks, wide_table) = rank_and_count_kept(&cands, &counts, &mut self.outdegree);
         drop(counts);
         let model = shared.model;
+        let resolve_tableau = self.should_probe_tableau_in_resolve();
         let start = self.shard.log.len();
         let mut entries = TableEntries::with_capacity(cands.len(), wide_table);
         for i in 0..cands.len() {
@@ -782,28 +784,6 @@ impl<M: Model> WorkerState<'_, '_, M> {
             let r = self.append_log(parent, fp);
             entries.push(pos, ranks.get(i));
             bump(&self.slot.cov, generated_at(action) + 1);
-            // The atoms of the tableaux on a new state (recording the
-            // liveness edges: the fingerprint is the state then, see
-            // `explore`), as one worker evaluates them when it finds it.
-            if self.shard.edges.is_some() {
-                let first = self.shard.edges.as_mut().map_or(Ok(()), |e| e.found(&state));
-                let edge_res = match first {
-                    Err(e) if e.is_store_full() => {
-                        self.order.as_mut().unwrap().restore_store(store);
-                        let r = self.retry_edge(&[&state], e, |edges| edges.found(&state));
-                        store = self.order.as_mut().unwrap().take_store();
-                        r
-                    }
-                    other => other,
-                };
-                if let Err((outcome, at)) = edge_error(model, edge_res, parent) {
-                    shared.fail(outcome, at);
-                    break;
-                }
-                if self.shard.edges.as_ref().is_some_and(|e| e.has_eval_error()) {
-                    shared.note_live_atom_error(None);
-                }
-            }
             // Counted before the checks: TLC reports the depth of a
             // violating state.
             if depth > self.max_depth {
@@ -845,6 +825,27 @@ impl<M: Model> WorkerState<'_, '_, M> {
                 } else {
                     shared.fail(outcome, at);
                     break;
+                }
+            }
+            // Evaluate tableau atoms on the kept representative after safety
+            // invariants pass (matching single-worker `worker::add_successor`).
+            if resolve_tableau {
+                let first = self.live_eval().map_or(Ok(()), |mut live| live.found(&state));
+                let edge_res = match first {
+                    Err(e) if e.is_store_full() => {
+                        self.order.as_mut().unwrap().restore_store(store);
+                        let r = self.retry_edge(&[&state], e, |live| live.found(&state));
+                        store = self.order.as_mut().unwrap().take_store();
+                        r
+                    }
+                    other => other,
+                };
+                if let Err((outcome, at)) = edge_error(model, edge_res, parent) {
+                    shared.fail(outcome, at);
+                    break;
+                }
+                if self.live_eval_has_error() {
+                    shared.note_live_atom_error(None);
                 }
             }
             if shared.paths.is_some() {

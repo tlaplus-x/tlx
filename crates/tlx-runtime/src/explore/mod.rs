@@ -31,6 +31,7 @@ mod finish;
 mod frontier;
 mod history;
 mod levels;
+mod live_probe;
 mod observer;
 mod order;
 mod periodic;
@@ -485,6 +486,12 @@ struct Shared<'m, M: Model> {
     /// The liveness atoms evaluated to record the behavior graph, if
     /// recording.
     live_atoms: Option<&'m (dyn AtomBits<M::State> + Sync)>,
+    /// The liveness atoms probed online during primary search to halt
+    /// immediately on atom evaluation errors (superset of `live_atoms`: active
+    /// even when behavior-graph recording is disabled under `VIEW`,
+    /// uncertified `SYMMETRY`, `-tlc` + `SYMMETRY`, or multi-worker `-coverage`
+    /// with `representative_order`, whenever the observer permits it).
+    probe_live_atoms: Option<&'m (dyn AtomBits<M::State> + Sync)>,
     /// Set when a non-interrupting liveness atom evaluation error (not a
     /// compiled layout miss) occurred during primary search, so BFS halts
     /// instead of expanding deeper levels.
@@ -1169,7 +1176,7 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
                         }
                     }
                     if observed.is_none() && err.is_none() {
-                        if let Some(atoms) = shared.live_atoms {
+                        if let Some(atoms) = shared.probe_live_atoms {
                             let mut io_err = None;
                             let r = init_tableau_gc(shared, seed, atoms, &t, &mut io_err);
                             if let Some(io) = io_err {
