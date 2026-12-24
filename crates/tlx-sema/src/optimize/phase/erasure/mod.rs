@@ -19,7 +19,7 @@ use super::{
 use crate::{builtins::Builtin as B, hir::*, Program};
 use emit::Emitter;
 use record_fields::{
-    branch_record_binding, discover_fixed_record_schemas, extract_var_field_read, simplify_pure_const, FieldLivenessGraph,
+    branch_record_binding, discover_fixed_record_schemas, extract_var_field_read, simplify_pure_const_with, FieldLivenessGraph,
     PartialRecordPlan, ReadCoord, RecordBranchBinding,
 };
 
@@ -91,10 +91,11 @@ pub fn unobserved_projection_with_spec_avoiding(
     if !super::cfg_constants_supported(program, cfg) {
         return None;
     }
+    let const_info = collect_const_info(program, cfg);
     let mut expand = SymNormalizer::for_erasure_with_config(program, cfg);
-    let init_norm = simplify_pure_const(&expand.normalize(init)?);
-    let next_norm = simplify_pure_const(&expand.normalize(next)?);
-    let norm = spec.try_map(|e| expand.normalize(e).map(|x| simplify_pure_const(&x)))?;
+    let init_norm = simplify_pure_const_with(&expand.normalize(init)?, &const_info);
+    let next_norm = simplify_pure_const_with(&expand.normalize(next)?, &const_info);
+    let norm = spec.try_map(|e| expand.normalize(e).map(|x| simplify_pure_const_with(&x, &const_info)))?;
     let norm_spec = norm.as_spec();
     let initial = branches_with_if(&init_norm)?;
     let steps = branches_with_if(&next_norm)?;
@@ -102,7 +103,6 @@ pub fn unobserved_projection_with_spec_avoiding(
         return None;
     }
 
-    let const_info = collect_const_info(program, cfg);
     let empty_keys = super::equiv_sym::MovedKeys::default();
     let totality = TotalityChecker::with_const_info(program, &[], &empty_keys, const_info, &init_norm, &next_norm, None);
     if spec.is_constrained() && !constrained_observations_total(&totality, norm_spec) {

@@ -11,8 +11,8 @@ use crate::{
 };
 
 use super::super::{
-    expr_structurally_eq, mentions_phase_var, mentions_var, ordinary_unchanged, try_subst_at_bounded, unchanged, variable, Branch,
-    MAX_SUBST_DEPTH,
+    expr_structurally_eq, mentions_phase_var, mentions_var, ordinary_unchanged, sym_totality::ConstInfo, try_subst_at_bounded, unchanged,
+    variable, Branch, MAX_SUBST_DEPTH,
 };
 
 const MAX_SIMPLIFY_DEPTH: usize = 96;
@@ -60,19 +60,24 @@ pub(in crate::optimize::phase) enum RecordBranchBinding {
 /// any well-scoped state (so dropping it when selecting a sibling tuple/record
 /// element or checking `k \in DOMAIN rec` cannot suppress an evaluation error).
 ///
-/// Rejects `Var(_)` (may be unassigned during `Init`) and `SetEnum` with `>= 2`
-/// elements (element comparison during set normalization can error on
-/// incomparable values).
-fn is_provably_infallible(e: &Expr, depth: usize) -> bool {
+/// Rejects `Var(_)` (may be unassigned during `Init`), unassigned or
+/// operator-substituted `Const(_)` (only `.cfg` value-bound constants are
+/// infallible), unbound `Local(_)` (only in-scope value-bound quantifier /
+/// comprehension / function / bounded-`CHOOSE` locals are infallible), and
+/// `SetEnum` with `>= 2` elements (element comparison during set normalization
+/// can error on incomparable values).
+fn is_provably_infallible(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>, bound_locals: &[LocalId], depth: usize) -> bool {
     if depth >= MAX_SIMPLIFY_DEPTH {
         return false;
     }
     match &*e.kind {
-        ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::Local(_) | ExprKind::Const(_) | ExprKind::CfgLiteral(_) => true,
+        ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::CfgLiteral(_) => true,
+        ExprKind::Local(lid) => bound_locals.contains(lid),
+        ExprKind::Const(cid) => matches!(const_info.get(cid), Some(ConstInfo::Value(_))),
         ExprKind::Num(n) => i32::try_from(*n).is_ok(),
-        ExprKind::Tuple(es) => es.iter().all(|x| is_provably_infallible(x, depth + 1)),
-        ExprKind::SetEnum(es) => es.len() <= 1 && es.iter().all(|x| is_provably_infallible(x, depth + 1)),
-        ExprKind::Record(fs) => fs.iter().all(|(_, v)| is_provably_infallible(v, depth + 1)),
+        ExprKind::Tuple(es) => es.iter().all(|x| is_provably_infallible(x, const_info, bound_locals, depth + 1)),
+        ExprKind::SetEnum(es) => es.len() <= 1 && es.iter().all(|x| is_provably_infallible(x, const_info, bound_locals, depth + 1)),
+        ExprKind::Record(fs) => fs.iter().all(|(_, v)| is_provably_infallible(v, const_info, bound_locals, depth + 1)),
         _ => false,
     }
 }
@@ -110,18 +115,79 @@ fn is_syntactically_boolean(e: &Expr, depth: usize) -> bool {
 
 /// Sound, error-preserving constant simplification for pure literal
 /// equalities, static record `DOMAIN` checks, `IF`/`CASE` on boolean literals,
-/// and infallible-sibling tuple/record projections.
-pub(in crate::optimize::phase) fn simplify_pure_const(e: &Expr) -> Expr {
-    simplify_rec(e, 0)
+/// and infallible-sibling tuple/record projections, gated on `.cfg`-assigned
+/// constants in `const_info` and value-bound locals in scope.
+pub(in crate::optimize::phase) fn simplify_pure_const_with(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>) -> Expr {
+    let mut bound_locals = Vec::new();
+    simplify_rec(e, const_info, &mut bound_locals, 0)
 }
 
-fn simplify_rec(e: &Expr, depth: usize) -> Expr {
+#[cfg(test)]
+fn simplify_pure_const(e: &Expr) -> Expr {
+    simplify_pure_const_with(e, &BTreeMap::new())
+}
+
+/// Recursively simplify every child of `rebuilt`, pushing value-bound locals
+/// onto `bound_locals` only while descending into their scopes (and never into
+/// a binder's own domain set or call-by-name `LAMBDA` parameters).
+fn simplify_children(rebuilt: &mut Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>, bound_locals: &mut Vec<LocalId>, depth: usize) {
+    match Arc::make_mut(&mut rebuilt.kind) {
+        ExprKind::Quant { bounds, body, .. } | ExprKind::FnConstruct { bounds, body } => {
+            for b in bounds.iter_mut() {
+                b.set = simplify_rec(&b.set, const_info, bound_locals, depth);
+            }
+            let mark = bound_locals.len();
+            for b in bounds.iter() {
+                bound_locals.extend_from_slice(b.vars.locals());
+            }
+            *body = simplify_rec(body, const_info, bound_locals, depth);
+            bound_locals.truncate(mark);
+        }
+        ExprKind::SetMap { expr, bounds } => {
+            for b in bounds.iter_mut() {
+                b.set = simplify_rec(&b.set, const_info, bound_locals, depth);
+            }
+            let mark = bound_locals.len();
+            for b in bounds.iter() {
+                bound_locals.extend_from_slice(b.vars.locals());
+            }
+            *expr = simplify_rec(expr, const_info, bound_locals, depth);
+            bound_locals.truncate(mark);
+        }
+        ExprKind::SetFilter { bound, pred } => {
+            bound.set = simplify_rec(&bound.set, const_info, bound_locals, depth);
+            let mark = bound_locals.len();
+            bound_locals.extend_from_slice(bound.vars.locals());
+            *pred = simplify_rec(pred, const_info, bound_locals, depth);
+            bound_locals.truncate(mark);
+        }
+        ExprKind::Choose { vars, set, body } => {
+            let has_set = if let Some(s) = set {
+                *s = simplify_rec(s, const_info, bound_locals, depth);
+                true
+            } else {
+                false
+            };
+            let mark = bound_locals.len();
+            if has_set {
+                bound_locals.extend_from_slice(vars.locals());
+            }
+            *body = simplify_rec(body, const_info, bound_locals, depth);
+            bound_locals.truncate(mark);
+        }
+        _ => {
+            visit::children_mut(rebuilt, &mut |c| *c = simplify_rec(c, const_info, bound_locals, depth));
+        }
+    }
+}
+
+fn simplify_rec(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>, bound_locals: &mut Vec<LocalId>, depth: usize) -> Expr {
     if depth >= MAX_SIMPLIFY_DEPTH {
         return e.clone();
     }
     let span = e.span;
     let mut rebuilt = Expr::new((*e.kind).clone(), span);
-    visit::children_mut(&mut rebuilt, &mut |c| *c = simplify_rec(c, depth + 1));
+    simplify_children(&mut rebuilt, const_info, bound_locals, depth + 1);
 
     match &*rebuilt.kind {
         ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => {
@@ -144,7 +210,7 @@ fn simplify_rec(e: &Expr, depth: usize) -> Expr {
             if let (ExprKind::Str(key), ExprKind::Builtin { op: B::Domain, args: dargs }) = (&*args[0].kind, &*args[1].kind) {
                 if let [rec] = dargs.as_slice() {
                     if let ExprKind::Record(fs) = &*rec.kind {
-                        if fs.iter().all(|(_, v)| is_provably_infallible(v, 0)) {
+                        if fs.iter().all(|(_, v)| is_provably_infallible(v, const_info, bound_locals, 0)) {
                             let member = fs.iter().any(|(f, _)| f == key);
                             return Expr::new(ExprKind::Bool(if *op == B::In { member } else { !member }), span);
                         }
@@ -177,14 +243,16 @@ fn simplify_rec(e: &Expr, depth: usize) -> Expr {
         ExprKind::FnApp { func, args } if args.len() == 1 => match (&*func.kind, &*args[0].kind) {
             (ExprKind::Tuple(es), ExprKind::Num(n)) => {
                 if let Ok(idx) = usize::try_from(*n) {
-                    if (1..=es.len()).contains(&idx) && es.iter().enumerate().all(|(i, x)| i + 1 == idx || is_provably_infallible(x, 0)) {
+                    if (1..=es.len()).contains(&idx)
+                        && es.iter().enumerate().all(|(i, x)| i + 1 == idx || is_provably_infallible(x, const_info, bound_locals, 0))
+                    {
                         return es[idx - 1].clone();
                     }
                 }
             }
             (ExprKind::Record(fs), ExprKind::Str(field)) => {
                 if let Some(pos) = fs.iter().position(|(f, _)| f == field) {
-                    if fs.iter().enumerate().all(|(i, (_, v))| i == pos || is_provably_infallible(v, 0)) {
+                    if fs.iter().enumerate().all(|(i, (_, v))| i == pos || is_provably_infallible(v, const_info, bound_locals, 0)) {
                         return fs[pos].1.clone();
                     }
                 }
@@ -194,7 +262,7 @@ fn simplify_rec(e: &Expr, depth: usize) -> Expr {
         ExprKind::Field { record, field } => {
             if let ExprKind::Record(fs) = &*record.kind {
                 if let Some(pos) = fs.iter().position(|(f, _)| f == field) {
-                    if fs.iter().enumerate().all(|(i, (_, v))| i == pos || is_provably_infallible(v, 0)) {
+                    if fs.iter().enumerate().all(|(i, (_, v))| i == pos || is_provably_infallible(v, const_info, bound_locals, 0)) {
                         return fs[pos].1.clone();
                     }
                 }
@@ -928,4 +996,129 @@ pub(in crate::optimize::phase) fn build_narrowed_record_assign(
     let live_entries = plan.live_fields.iter().map(|f| (f.clone(), decomposed.fields[f].clone())).collect();
     let rhs = Expr::new(ExprKind::Record(live_entries), span);
     Expr::new(ExprKind::Builtin { op: B::Eq, args: vec![lhs, rhs] }, span)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tlx_front::cfg::CfgValue;
+
+    fn sp() -> Span {
+        Span::default()
+    }
+
+    fn num(n: i128) -> Expr {
+        Expr::new(ExprKind::Num(n), sp())
+    }
+
+    fn str_e(s: &str) -> Expr {
+        Expr::new(ExprKind::Str(Arc::from(s)), sp())
+    }
+
+    fn rec_field_proj(a_val: Expr) -> Expr {
+        let rec = Expr::new(ExprKind::Record(vec![(Arc::from("a"), a_val), (Arc::from("b"), num(2))]), sp());
+        Expr::new(ExprKind::Field { record: rec, field: Arc::from("b") }, sp())
+    }
+
+    fn rec_domain_check(a_val: Expr) -> Expr {
+        let rec = Expr::new(ExprKind::Record(vec![(Arc::from("a"), a_val), (Arc::from("b"), num(2))]), sp());
+        let dom = Expr::new(ExprKind::Builtin { op: B::Domain, args: vec![rec] }, sp());
+        Expr::new(ExprKind::Builtin { op: B::In, args: vec![str_e("b"), dom] }, sp())
+    }
+
+    fn tuple_proj(first: Expr) -> Expr {
+        let tup = Expr::new(ExprKind::Tuple(vec![first, num(2)]), sp());
+        Expr::new(ExprKind::FnApp { func: tup, args: vec![num(2)] }, sp())
+    }
+
+    #[test]
+    fn simplify_gates_consts_on_cfg_value_bindings() {
+        let c = ConstId(0);
+        let c_expr = Expr::new(ExprKind::Const(c), sp());
+
+        // Empty const_info rejects all Const(_) expressions.
+        for e in [rec_field_proj(c_expr.clone()), rec_domain_check(c_expr.clone()), tuple_proj(c_expr.clone())] {
+            let out = simplify_pure_const(&e);
+            assert!(!matches!(&*out.kind, ExprKind::Num(2) | ExprKind::Bool(true)), "must not simplify unassigned const: {out:?}");
+        }
+
+        // ConstInfo::Subst and ConstInfo::Builtin must NOT be treated as infallible values.
+        for bad_info in [ConstInfo::Subst(DefId(0)), ConstInfo::Builtin(B::Nat)] {
+            let map = BTreeMap::from([(c, bad_info)]);
+            let out = simplify_pure_const_with(&rec_field_proj(c_expr.clone()), &map);
+            assert!(matches!(&*out.kind, ExprKind::Field { .. }), "must not simplify non-value const: {out:?}");
+        }
+
+        // ConstInfo::Value simplifies record projections, DOMAIN checks, and tuple projections.
+        let val = CfgValue::Int(5);
+        let assigned = BTreeMap::from([(c, ConstInfo::Value(&val))]);
+        assert!(matches!(&*simplify_pure_const_with(&rec_field_proj(c_expr.clone()), &assigned).kind, ExprKind::Num(2)));
+        assert!(matches!(&*simplify_pure_const_with(&rec_domain_check(c_expr.clone()), &assigned).kind, ExprKind::Bool(true)));
+        assert!(matches!(&*simplify_pure_const_with(&tuple_proj(c_expr), &assigned).kind, ExprKind::Num(2)));
+    }
+
+    #[test]
+    fn simplify_gates_locals_on_in_scope_value_binders() {
+        let k = LocalId(0);
+        let k_expr = Expr::new(ExprKind::Local(k), sp());
+        let set_12 = Expr::new(ExprKind::SetEnum(vec![num(1), num(2)]), sp());
+        let bound = Bound { vars: BoundVars::Many(vec![k]), set: set_12.clone() };
+
+        // Unbound local is NOT simplified.
+        assert!(matches!(&*simplify_pure_const(&rec_field_proj(k_expr.clone())).kind, ExprKind::Field { .. }));
+
+        // Value-bound locals inside Quant, FnConstruct, SetMap, SetFilter, and bounded Choose simplify.
+        let quant =
+            Expr::new(ExprKind::Quant { kind: QuantKind::Forall, bounds: vec![bound.clone()], body: rec_field_proj(k_expr.clone()) }, sp());
+        let ExprKind::Quant { body, .. } = &*simplify_pure_const(&quant).kind else { panic!() };
+        assert!(matches!(&*body.kind, ExprKind::Num(2)));
+
+        let fnc = Expr::new(ExprKind::FnConstruct { bounds: vec![bound.clone()], body: rec_field_proj(k_expr.clone()) }, sp());
+        let ExprKind::FnConstruct { body, .. } = &*simplify_pure_const(&fnc).kind else { panic!() };
+        assert!(matches!(&*body.kind, ExprKind::Num(2)));
+
+        let smap = Expr::new(ExprKind::SetMap { expr: rec_field_proj(k_expr.clone()), bounds: vec![bound.clone()] }, sp());
+        let ExprKind::SetMap { expr, .. } = &*simplify_pure_const(&smap).kind else { panic!() };
+        assert!(matches!(&*expr.kind, ExprKind::Num(2)));
+
+        let sfilt = Expr::new(ExprKind::SetFilter { bound: bound.clone(), pred: rec_domain_check(k_expr.clone()) }, sp());
+        let ExprKind::SetFilter { pred, .. } = &*simplify_pure_const(&sfilt).kind else { panic!() };
+        assert!(matches!(&*pred.kind, ExprKind::Bool(true)));
+
+        let bchoose =
+            Expr::new(ExprKind::Choose { vars: BoundVars::Many(vec![k]), set: Some(set_12), body: rec_domain_check(k_expr.clone()) }, sp());
+        let ExprKind::Choose { body, .. } = &*simplify_pure_const(&bchoose).kind else { panic!() };
+        assert!(matches!(&*body.kind, ExprKind::Bool(true)));
+
+        // Non-value binders (Lambda, unbounded Choose, QuantUnbounded, TemporalQuant) and
+        // references inside a bound's own set expression must NOT treat the local as infallible.
+        let lam = Expr::new(ExprKind::Lambda { params: vec![k], body: rec_field_proj(k_expr.clone()) }, sp());
+        let ExprKind::Lambda { body, .. } = &*simplify_pure_const(&lam).kind else { panic!() };
+        assert!(matches!(&*body.kind, ExprKind::Field { .. }));
+
+        let uchoose = Expr::new(ExprKind::Choose { vars: BoundVars::Many(vec![k]), set: None, body: rec_field_proj(k_expr.clone()) }, sp());
+        let ExprKind::Choose { body, .. } = &*simplify_pure_const(&uchoose).kind else { panic!() };
+        assert!(matches!(&*body.kind, ExprKind::Field { .. }));
+
+        let uquant =
+            Expr::new(ExprKind::QuantUnbounded { kind: QuantKind::Forall, vars: vec![k], body: rec_field_proj(k_expr.clone()) }, sp());
+        let ExprKind::QuantUnbounded { body, .. } = &*simplify_pure_const(&uquant).kind else { panic!() };
+        assert!(matches!(&*body.kind, ExprKind::Field { .. }));
+
+        let tquant =
+            Expr::new(ExprKind::TemporalQuant { kind: QuantKind::Exists, vars: vec![k], body: rec_field_proj(k_expr.clone()) }, sp());
+        let ExprKind::TemporalQuant { body, .. } = &*simplify_pure_const(&tquant).kind else { panic!() };
+        assert!(matches!(&*body.kind, ExprKind::Field { .. }));
+
+        let sibling_set = Expr::new(
+            ExprKind::Quant {
+                kind: QuantKind::Forall,
+                bounds: vec![bound, Bound { vars: BoundVars::Many(vec![LocalId(1)]), set: rec_field_proj(k_expr) }],
+                body: Expr::new(ExprKind::Bool(true), sp()),
+            },
+            sp(),
+        );
+        let ExprKind::Quant { bounds, .. } = &*simplify_pure_const(&sibling_set).kind else { panic!() };
+        assert!(matches!(&*bounds[1].set.kind, ExprKind::Field { .. }));
+    }
 }
