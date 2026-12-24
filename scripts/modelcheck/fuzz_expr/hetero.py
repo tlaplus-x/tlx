@@ -20,6 +20,12 @@ INFINITE_EVERY = 12
 INFINITE_OFFSET = 5
 POISON_EVERY = 12
 POISON_OFFSET = 7
+# Adversarial KeepLazy deferral and totality/hoisting probes use their own
+# collision-free index slots (see fuzz_spec.adversarial for the spec slots).
+KEEP_LAZY_EVERY = 12
+KEEP_LAZY_OFFSET = 2
+TOTALITY_EVERY = 12
+TOTALITY_OFFSET = 3
 MIXED = ("mixed",)
 HETERO_TYPES = (("rec", (("a", INT(2)), ("b", INT(2)))), ("tup", (INT(2),)),
                 ("set", INT(2), 2), ("fcn", INT(2), INT(2), 2), STR, INT(2), MV)
@@ -258,6 +264,137 @@ def known_expression(f):
             and function_comparison_defect(heterogeneous_function_kinds(f.get("node", {})), f["tlc"][1])):
         return "heterogeneous-function-comparison-defect"
     return None
+
+
+
+# --- Adversarial KeepLazy deferral and totality/hoisting probes -----------
+#
+# These deterministic probes own dedicated slots of the expression index
+# stream. Their nodes stay structured so the existing lifter and shrinker can
+# operate on them, and their tags name every sub-variant for coverage reports.
+
+KEEP_LAZY_VARIANTS = ("div_receiver", "div_strict", "oob_receiver", "oob_strict",
+                      "cmp_receiver", "cmp_strict", "card_receiver", "lazy_fn_both",
+                      "memo_repeated")
+KEEP_LAZY_DEFS = ("Wrap(a, b) == [i \\in {1, 2} |-> IF i = 1 THEN a ELSE b]",
+                  "Strict(f) == DOMAIN f")
+KEEP_LAZY_LET = "(LET Wrap(a, b) == [i \\in {1, 2} |-> IF i = 1 THEN a ELSE b]"
+
+TOTALITY_VARIANTS = ("empty_first_div", "empty_second_div", "empty_bounds_mixed",
+                     "filter_partial", "filter_nonbool", "sibling_hoist",
+                     "choose_hoist", "def_sid_shortcircuit", "filter_lazy")
+
+
+def _probe_node(template, kids, ty, tag):
+    """A structured Node whose template uses $0$, $1$, ... placeholders."""
+    parts, pos = [], 0
+    for i in range(len(kids)):
+        token = f"${i}$"
+        at = template.index(token, pos)
+        if at > pos:
+            parts.append(template[pos:at])
+        parts.append(i)
+        pos = at + len(token)
+    if pos < len(template):
+        parts.append(template[pos:])
+    n = Node(parts, kids, ty)
+    n.tag = tag
+    return n
+
+
+def _literal(text, ty, lit=True):
+    return Node(P(text), [], ty, lit=lit)
+
+
+def keep_lazy_defer(g, index, module=False):
+    """A failing argument deferred through a user `Wrap(a, b)` operator.
+
+    Alternates strict evaluation (which forces `b`) and KeepLazy receiver
+    function application `(Wrap([k \\in {1, 2} |-> k], Bad))[1]` (which must not
+    force `b`), with repeated calls exercising definition memoization.
+    """
+    name = KEEP_LAZY_VARIANTS[index % len(KEEP_LAZY_VARIANTS)]
+    tag = "keep_lazy_defer:" + name
+    div0 = _literal("1 \\div 0", INT(2), lit=False)
+    oob = _literal("<<>>[1]", INT(2), lit=False)
+    cmp_bad = _literal('1 = "a"', BOOL, lit=False)
+    card = _literal("Cardinality([Int -> {1}])", INT(2), lit=False)
+    fn12 = Node(P("[k \\in {1, 2} |-> k]"), [], ("fcn", INT(2), INT(2), 2), lit=False)
+    lazyfn = Node(P("[i \\in Int |-> i + 1]"), [], INFINITE_FN, lit=False)
+    num1, num2, num7 = _literal("1", INT(2)), _literal("2", INT(2)), _literal("7", INT(2))
+    if name == "memo_repeated":
+        template = ("(LET Wrap(a, b) == [i \\in {1, 2} |-> IF i = 1 THEN a ELSE b] "
+                    "F == Wrap($0$, $1$) G == Wrap($2$, $3$) IN "
+                    "F[1] + F[1] + G[1] + G[1])")
+        return _probe_node(template, [num1, div0, num2, oob], INT(2), tag)
+    strict = name == "lazy_fn_both"
+    prefix = "" if module else KEEP_LAZY_LET + (" Strict(f) == DOMAIN f" if strict else "") + " IN "
+    suffix = "" if module else ")"
+    if name == "div_receiver":
+        body = "(Wrap($0$, $1$))[1]"; kids = [fn12, div0]; ty = INT(2)
+    elif name == "div_strict":
+        body = "Wrap($0$, $1$)"; kids = [num1, div0]; ty = INT(2)
+    elif name == "oob_receiver":
+        body = "(Wrap($0$, $1$))[1]"; kids = [num7, oob]; ty = INT(2)
+    elif name == "oob_strict":
+        body = "Wrap($0$, $1$)"; kids = [num7, oob]; ty = INT(2)
+    elif name == "cmp_receiver":
+        body = "(Wrap($0$, $1$))[1]"; kids = [num7, cmp_bad]; ty = INT(2)
+    elif name == "cmp_strict":
+        body = "Wrap($0$, $1$)"; kids = [num7, cmp_bad]; ty = INT(2)
+    elif name == "card_receiver":
+        body = "(Wrap($0$, $1$))[1]"; kids = [num7, card]; ty = INT(2)
+    else:  # lazy_fn_both
+        body = ("((Wrap($0$, $1$))[1] + (IF Strict(Wrap($2$, $3$)) = {1, 2} THEN 1 ELSE 0))")
+        kids = [num7, lazyfn, _literal("7", INT(2)), Node(P("[i \\in Int |-> i + 1]"), [], INFINITE_FN, lit=False)]
+        ty = INT(2)
+    return _probe_node(prefix + body + suffix, kids, ty, tag)
+
+
+def totality_hoist(g, index):
+    """Empty/non-enumerable bound mixing, partial filter predicates, and
+    loop-hoisting/short-circuit landmines."""
+    name = TOTALITY_VARIANTS[index % len(TOTALITY_VARIANTS)]
+    tag = "totality_and_hoist:" + name
+    # Keep structured subterms so shrinking can simplify the probe.
+    if name == "empty_first_div":
+        kids = [_literal("{}", ("set", INT(1), 0), lit=False),
+                _literal("[Int -> {1}]", ("set", INFINITE_FN, 0), lit=False)]
+        return _probe_node(r"(\A x \in $0$, y \in $1$ : x = y)", kids, BOOL, tag)
+    if name == "empty_second_div":
+        kids = [_literal("[Int -> {1}]", ("set", INFINITE_FN, 0), lit=False),
+                _literal("{}", ("set", INT(1), 0), lit=False)]
+        return _probe_node(r"(\A x \in $0$, y \in $1$ : x = y)", kids, BOOL, tag)
+    if name == "empty_bounds_mixed":
+        empty = _literal("{}", ("set", INT(1), 0), lit=False)
+        kids = [empty,
+                _literal("({1} \\X [Int -> {1}])", ("set", ("tup", (INT(1), INFINITE_FN)), 0), lit=False),
+                _literal("{}", ("set", INT(1), 0), lit=False),
+                _literal("[a : {1}, b : [Int -> {1}]]", ("set", ("rec", (("a", ("set", INT(1), 1)), ("b", INFINITE_FN))), 0), lit=False),
+                _literal("[Nat -> {0, 1}]", ("set", INFINITE_FN, 0), lit=False)]
+        template = (r"((\A x \in $0$, y \in $1$ : x = y) /\ "
+                    r"(\A x \in $2$, y \in $3$ : x = y) /\ "
+                    r"(\E x \in 1..0, y \in $4$ : TRUE))")
+        return _probe_node(template, kids, BOOL, tag)
+    if name == "filter_partial":
+        kids = [_literal("10 \\div (y - 1)", INT(2), lit=False)]
+        return _probe_node(r"(2 \in {y \in {1, 2} : (y = 2) \/ ($0$ = 0)})", kids, BOOL, tag)
+    if name == "filter_nonbool":
+        kids = [_literal("1 + 1", INT(2), lit=False)]
+        return _probe_node(r"(2 \in {y \in {1, 2} : IF y = 2 THEN TRUE ELSE $0$})", kids, BOOL, tag)
+    if name == "sibling_hoist":
+        kids = [_literal("10 \\div x", INT(2), lit=False)]
+        return _probe_node(r'(LET z == 0 IN (\E x \in {0} : ($0$) + (IF "a" = 1 THEN 1 ELSE 0) = 0))', kids, BOOL, tag)
+    if name == "choose_hoist":
+        kids = [_literal("10 \\div z", INT(2), lit=False)]
+        return _probe_node(r"(LET z == 0 IN (CHOOSE x \in {1, 2} : (x = 3) /\ (\E y \in {1} : $0$ = y)) = 0)", kids, BOOL, tag)
+    if name == "def_sid_shortcircuit":
+        kids = [_literal("10 \\div v", INT(2), lit=False)]
+        return _probe_node(r"(LET v == 0 Helper == $0$ IN (v = 0) \/ (Helper > 1))", kids, BOOL, tag)
+    if name == "filter_lazy":
+        kids = [_literal("10 \\div (y - 1)", INT(2), lit=False)]
+        return _probe_node(r"(2 \in {y \in Nat : (y = 2) \/ ($0$ = 0)})", kids, BOOL, tag)
+    raise ValueError(name)
 
 
 def max_ty(tys, req):

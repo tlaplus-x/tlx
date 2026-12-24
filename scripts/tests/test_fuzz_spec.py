@@ -15,9 +15,12 @@ from modelcheck.fuzz_expr.serializer import classify, expected_expr
 from modelcheck.fuzz_spec import runner as state_runner
 from tlxlib import CaseResult, finish_cases
 from unittest.mock import patch
-from modelcheck.fuzz_spec import (artifacts as fs_artifacts, campaign as fs_campaign, model as fs_model,
-                                  generation as fs_generation, judgment as fs_judgment, minimization as fs_minimization,
-                                  render as fs_render, runner as fs_runner, shapes as fs_shapes)
+from modelcheck.fuzz_expr import hetero as fx_hetero
+from modelcheck.fuzz_spec import (adversarial as fs_adversarial, artifacts as fs_artifacts,
+                                  campaign as fs_campaign, model as fs_model,
+                                  generation as fs_generation, judgment as fs_judgment,
+                                  minimization as fs_minimization, render as fs_render,
+                                  runner as fs_runner, shapes as fs_shapes)
 
 def fs_patch(name, value):
     return patch.object(state_runner, name, value)
@@ -26,10 +29,11 @@ def fs_patch(name, value):
 DEFS = re.compile(r"(?m)^(\w+)(?:\([^)]*\))? ==")
 
 DEDICATED = ("infinite_fn_isfiniteset", "nested_poisoned_fold", "wide_collection_chain")
+ADVERSARIAL = ("temporal_partiality", "keep_lazy_defer", "totality_and_hoist", "specialization_cliff")
 
 
 def dedicated(s):
-    return any(s.features.get(k) for k in DEDICATED)
+    return any(s.features.get(k) for k in (*DEDICATED, *ADVERSARIAL))
 
 
 def generated(n=150, seed=17):
@@ -131,7 +135,7 @@ class Generator(unittest.TestCase):
                              s.name)
             if not s.features.get("infinite_fn_isfiniteset"):
                 self.assertNotIn("ToString", tla)
-            self.assertEqual("Fair ==" in tla, bool(s.live and s.fairness))
+            self.assertEqual("Fair ==" in tla, bool((s.live and s.fairness) or s.raw_fairness))
             if s.symmetry:
                 self.assertTrue(s.features["symmetric"])
             self.assertIn(init.split()[0], ("Init",))
@@ -140,7 +144,8 @@ class Generator(unittest.TestCase):
     def test_features_occur(self):
         text = " ".join(fs_render.features(s) for s, _, _ in generated(300, seed=3))
         for f in ("param", "runtime-param", "inner-exists", "ite", "inv", "aprop", "constraint", "aconstraint", "view",
-                  "symmetry", "live+fair", "nodeadlock", "consts", "override", "instance", "action_fn_app", *DEDICATED):
+                  "symmetry", "live+fair", "nodeadlock", "consts", "override", "instance", "action_fn_app",
+                  *DEDICATED, *ADVERSARIAL):
             self.assertIn(f, text)
 
     def test_ok_pred(self):
@@ -182,6 +187,14 @@ class FuzztlaFamilies(unittest.TestCase):
             self.assertEqual("infinite_fn_isfiniteset" in s.features, i % fs_generation.INFINITE_EVERY == fs_generation.INFINITE_OFFSET, i)
             self.assertEqual("nested_poisoned_fold" in s.features, i % fs_generation.POISON_EVERY == fs_generation.POISON_OFFSET, i)
             self.assertEqual("wide_collection_chain" in s.features, i % fs_generation.WIDE_EVERY == fs_generation.WIDE_OFFSET, i)
+            self.assertEqual("temporal_partiality" in s.features,
+                             i % fs_adversarial.TEMPORAL_EVERY in fs_adversarial.TEMPORAL_OFFSETS, i)
+            self.assertEqual("keep_lazy_defer" in s.features,
+                             i % fs_generation.KEEP_LAZY_EVERY == fs_generation.KEEP_LAZY_OFFSET, i)
+            self.assertEqual("totality_and_hoist" in s.features,
+                             i % fs_generation.TOTALITY_EVERY == fs_generation.TOTALITY_OFFSET, i)
+            self.assertEqual("specialization_cliff" in s.features,
+                             i % fs_adversarial.SPECIALIZATION_EVERY == fs_adversarial.SPECIALIZATION_OFFSET, i)
             self.assertEqual("action_fn_app" in fs_render.features(s),
                              any(a.fn_app or a.fn_app_guard for a in s.actions), i)
         again = [fs_generation.SpecGen(self.SEED, i).spec() for i in range(len(specs))]
@@ -264,16 +277,27 @@ class FuzztlaFamilies(unittest.TestCase):
             self.assertLessEqual(steps + 1, 50)
 
     def test_inline_action_functions_cover_safe_and_unsafe_shapes(self):
-        wraps = [a.fn_app for s in self.sweep(240) for a in s.actions if a.fn_app]
+        wraps = [a.fn_app for s in self.sweep(1600) for a in s.actions if a.fn_app]
         self.assertTrue(wraps)
         self.assertEqual({w[0] for w in wraps}, {"inline", "named"})
         self.assertEqual({len(w[-1]) for w in wraps}, {1, 2})
         self.assertTrue(any(w[1].startswith("<<") for w in wraps if w[0] == "inline"))
         self.assertTrue(any(w[2].startswith("<<") for w in wraps if w[0] == "named"))
-        rendered = {arg.render() for w in wraps for arg in w[-1]}
-        self.assertTrue(rendered & {"3", "m3", "<<1, 2, 3>>"}, rendered)
-        self.assertTrue(rendered - {"3", "m3", "<<1, 2, 3>>"}, rendered)
-        named = [s for s in self.sweep(240) if any(a.fn_app and a.fn_app[0] == "named" for a in s.actions)]
+        # Whole argument lists, not individual arguments, distinguish valid and
+        # invalid calls; every spec's first wrapped action must reach both phases
+        # across the ordinary generator slots.
+        valid = {("1",), ("m1",), ("1", "2"), ("<<1, 2>>",)}
+        invalid = {("3",), ("m3",), ("1", "3"), ("<<1, 2, 3>>",)}
+        first_calls = []
+        for s in self.sweep(1600):
+            for a in s.actions:
+                if a.fn_app:
+                    first_calls.append(tuple(arg.render() for arg in a.fn_app[-1]))
+                    break
+        self.assertTrue(set(first_calls) & valid, sorted(set(first_calls)))
+        self.assertTrue(set(first_calls) & invalid, sorted(set(first_calls)))
+        self.assertLessEqual(set(first_calls), valid | invalid)
+        named = [s for s in self.sweep(1600) if any(a.fn_app and a.fn_app[0] == "named" for a in s.actions)]
         self.assertTrue(named)
         for s in named:
             tla, _ = fs_render.render(s)
@@ -283,9 +307,164 @@ class FuzztlaFamilies(unittest.TestCase):
                 self.assertIn("\\in", binders, s.name)
                 self.assertNotIn(f"{name}[", body, s.name)
                 self.assertIn(f"{name}[", tla[tla.index("A1"):], s.name)
-        counted = [g for s in self.sweep(240) for a in s.actions for g in a.guards if g.tag == "action_fn_app"]
+        counted = [g for s in self.sweep(1600) for a in s.actions for g in a.guards if g.tag == "action_fn_app"]
         self.assertTrue(counted)
         self.assertTrue(all("= 1 \\/ " in g.render() and "])" in g.render() for g in counted))
+
+
+class AdversarialFamilies(unittest.TestCase):
+    """The four deterministic adversarial probe families own dedicated slots.
+
+    A 100-case seeded sweep reaches every sub-variant; rendering, feature tags,
+    slot reproducibility and minimization candidates stay pinned (HARNESS-11).
+    """
+
+    def sweep(self, seed=17, n=100):
+        return [fs_generation.SpecGen(seed, i).spec() for i in range(n)]
+
+    def family(self, specs, key):
+        return [s for s in specs if s.features.get(key)]
+
+    def test_slots_and_every_variant_are_emitted(self):
+        specs = self.sweep()
+        temporal = self.family(specs, "temporal_partiality")
+        keep_lazy = self.family(specs, "keep_lazy_defer")
+        totality = self.family(specs, "totality_and_hoist")
+        specialization = self.family(specs, "specialization_cliff")
+        self.assertEqual(len(temporal), 17)
+        self.assertEqual({s.features["temporal_partiality"] for s in temporal},
+                         set(fs_adversarial.TEMPORAL_VARIANTS))
+        self.assertEqual(len(keep_lazy), 9)
+        self.assertEqual({s.features["keep_lazy_defer"] for s in keep_lazy},
+                         set(fx_hetero.KEEP_LAZY_VARIANTS))
+        self.assertEqual(len(totality), 9)
+        self.assertEqual({s.features["totality_and_hoist"] for s in totality},
+                         set(fx_hetero.TOTALITY_VARIANTS))
+        self.assertEqual(len(specialization), 8)
+        self.assertEqual({s.features["specialization_cliff"] for s in specialization},
+                         set(fs_adversarial.SPECIALIZATION_VARIANTS))
+        for i, s in enumerate(specs):
+            self.assertLessEqual(
+                sum(bool(s.features.get(k)) for k in ADVERSARIAL), 1, (i, s.features))
+        again = [fs_generation.SpecGen(17, i).spec() for i in range(100)]
+        self.assertEqual([(fs_render.render(s), fs_render.features(s)) for s in specs],
+                         [(fs_render.render(t), fs_render.features(t)) for t in again])
+
+    def test_rendered_specs_are_valid_balanced_tla_with_feature_tags(self):
+        for s in self.sweep():
+            if not dedicated(s):
+                continue
+            tla, cfg = fs_render.render(s)
+            self.assertTrue(tla.startswith(f"---- MODULE {s.name} ----"), s.name)
+            self.assertTrue(tla.rstrip().endswith("===="), s.name)
+            for left, right in (("(", ")"), ("[", "]"), ("{", "}"), ("<<", ">>")):
+                self.assertEqual(tla.count(left), tla.count(right), (s.name, left))
+            defs = set(DEFS.findall(tla))
+            for name, variant in s.features.items():
+                if name in ADVERSARIAL:
+                    self.assertIn(f"{name}={variant}", fs_render.features(s), s.name)
+            for key in ("INVARIANT", "PROPERTY"):
+                for line in cfg.splitlines():
+                    if line.startswith(key + " "):
+                        for name in line.split()[1:]:
+                            self.assertIn(name, defs, (s.name, line))
+            if s.raw_fairness:
+                self.assertIn("Fair ==", tla, s.name)
+                self.assertIn(" /\\ Fair", tla, s.name)
+            if s.raw_properties:
+                for name, body in s.raw_properties:
+                    self.assertIn(f"{name} == {body}", tla, s.name)
+
+    def test_family_shapes_cover_the_adversarial_templates(self):
+        specs = self.sweep()
+        temporal = "\n".join(fs_render.render(s)[0] for s in self.family(specs, "temporal_partiality"))
+        for token in ("WF_Bad(Disabled)", "SF_Bad(Disabled)", "WF_TRUE(A1)", "WF_FALSE(A1)",
+                      "[][<<A1>>_Bad]_vars", "FALSE ~> Bad", "([]FalsePred) ~> Bad",
+                      "[]((~(Enabled /\\ Bad) \\/ Enabled))", "Disabled == v < 0 /\\ v' = 0",
+                      "Bad == 1 \\div 0", "Bad == IF v = 99 THEN (1 \\div 0) ELSE v",
+                      "L :: [](v >= 0)", "L :: FALSE",
+                      "(L(i) :: [](v # i))", "\\A S \\in {{1}, {}} : \\A x \\in S : [](v = x)",
+                      "v \\in 1..50", "Inv1 == v = 1", "Live == <>((CHOOSE z \\in {v} : z = 2) > 0)",
+                      "[](v >= 0)", "[]<>(v = 0)", "[]<>(v = 1)", "[]<>(v = 2)", "<>(v = 2)",
+                      "<>(1 \\div (v - 1) = 0)", "<>(10 \\div (v - 1) = 99)"):
+            self.assertIn(token, temporal, token)
+
+        keep_lazy = "\n".join(fs_render.render(s)[0] for s in self.family(specs, "keep_lazy_defer"))
+        for token in ("Wrap(a, b) ==", "LET Wrap(a, b) ==", "1 \\div 0", "<<>>[1]",
+                      '1 = "a"', "Cardinality([Int -> {1}])", "[i \\in Int |-> i + 1]",
+                      "F[1] + F[1] + G[1] + G[1]", ")[1]", "Strict(f) == DOMAIN f"):
+            self.assertIn(token, keep_lazy, token)
+
+        totality = "\n".join(fs_render.render(s)[0] for s in self.family(specs, "totality_and_hoist"))
+        for token in ("\\A x \\in {}, y \\in [Int -> {1}]", "\\A x \\in [Int -> {1}], y \\in {}",
+                      "({1} \\X [Int -> {1}])", "[Nat -> {0, 1}]",
+                      "[a : {1}, b : [Int -> {1}]]", "\\E x \\in 1..0, y \\in [Nat -> {0, 1}]",
+                      "2 \\in {y \\in {1, 2} :", "IF y = 2 THEN TRUE ELSE 1 + 1",
+                      "2 \\in {y \\in Nat : (y = 2) \\/ (10 \\div (y - 1) = 0)}",
+                      "\\E x \\in {0} : (10 \\div x)", "CHOOSE x \\in {1, 2} : (x = 3)",
+                      "TenDivV == 10 \\div v", "Inv1 == (v = 0) \\/ (TenDivV > 1)"):
+            self.assertIn(token, totality, token)
+
+        specialization = "\n".join(fs_render.render(s)[0] for s in self.family(specs, "specialization_cliff"))
+        for token in ("\\E i \\in 1..2500 : A1(i)", "\\E i \\in 1..5000 : A1(i)",
+                      "\\E j \\in 1..2500 : A2(j)", "\\A i \\in 1..60 : \\A j \\in 1..60 : [](pc <= i + j)",
+                      "SUBSET (1..14)", "FoldSeq(", "FoldFunction(", "MapThenFoldSet(", "1..20"):
+            self.assertIn(token, specialization, token)
+
+    def test_minimization_candidates_render_for_every_variant(self):
+        seen = set()
+        for i in range(100):
+            s = fs_generation.SpecGen(17, i).spec()
+            for key in ADVERSARIAL:
+                variant = s.features.get(key)
+                if not variant or (key, variant) in seen:
+                    continue
+                seen.add((key, variant))
+                cands = (fs_minimization.structural_candidates(s)
+                         + fs_minimization.expression_candidates(s, random.Random(0), per_slot=1))
+                self.assertTrue(cands, (key, variant))
+                for c in cands:
+                    fs_render.render(c)
+        self.assertEqual(len(seen), (len(fs_adversarial.TEMPORAL_VARIANTS)
+                                     + len(fx_hetero.KEEP_LAZY_VARIANTS)
+                                     + len(fx_hetero.TOTALITY_VARIANTS)
+                                     + len(fs_adversarial.SPECIALIZATION_VARIANTS)))
+
+    def test_judgment_catches_deliberate_mismatches_and_passes_repaired_controls(self):
+        cases = [
+            (1, {"result": "error", "violated": None, "distinct": 2, "generated": 2, "depth": 2, "exit": 255},
+             {"result": "error", "violated": None, "distinct": 1, "generated": 1, "depth": 2, "exit": 255}),
+            (14, {"result": "error", "violated": None, "distinct": 1, "generated": 1, "depth": 1, "exit": 10},
+             {"result": "success", "violated": None, "distinct": 2, "generated": 2, "depth": 1, "exit": 0}),
+            (3, {"result": "error", "violated": None, "distinct": 1, "generated": 1, "depth": 1, "exit": 10},
+             {"result": "success", "violated": None, "distinct": 2, "generated": 2, "depth": 2, "exit": 0}),
+            (10, {"result": "success", "violated": None, "distinct": 2, "generated": 3, "depth": 2, "exit": 0},
+             {"result": "error", "violated": None, "distinct": 1, "generated": 1, "depth": 1, "exit": 10}),
+        ]
+        for index, want_no_out, bad_no_out in cases:
+            with self.subTest(index=index), tempfile.TemporaryDirectory() as work:
+                spec = fs_generation.SpecGen(17, index).spec()
+                spec.symmetry = None
+                def full(d):
+                    return {**d, "out": "", "trace": [], "lasso": ([], None)}
+                runner = fs_runner.Runner(None, "tlx", work)
+                for got_body, expected in ((want_no_out, "pass"), (bad_no_out, "fail")):
+                    got = full(got_body)
+                    with patch.object(state_runner, "run_tlx", return_value=got), \
+                         patch.object(state_runner, "run_tlc", return_value=("TLC", 0, 1.0)), \
+                         patch.object(state_runner, "must", return_value=full(want_no_out)):
+                        res = runner.check(spec, work, ["interp"])
+                    self.assertEqual(res["status"], expected, (index, got_body, res))
+
+    def test_init_race_probe_keeps_the_documented_tlc_replay_difference_known(self):
+        spec = fs_generation.SpecGen(17, 97).spec()
+        text = "\n".join(fs_render.render(spec))
+        self.assertIn("Live ==", text)
+        tlc_out = "While working on the initial state:\nv = 1\n"
+        tlx_out = "Computing initial states...\nError: no element satisfied P.\n"
+        issue = fs_judgment.known_issue(tlc_out, tlx_out, "interp", text,
+                                        ["result", "violated", "distinct", "generated"])
+        self.assertEqual(issue[0], "D-27")
 
 
 class UnionProbeOutcome(unittest.TestCase):
@@ -377,7 +556,9 @@ class Shrinking(unittest.TestCase):
         self.fail("no spec with a VIEW and two actions")
 
     def test_shrinks_expressions(self):
-        for s, tla, _ in generated(80, seed=22):
+        for s, tla, _ in generated(200, seed=22):
+            if dedicated(s):
+                continue
             if "EXCEPT" not in tla or fs_minimization.spec_size(s) < 2000:
                 continue
             small = self.shrink(s, lambda c: "EXCEPT" in fs_render.render(c)[0])

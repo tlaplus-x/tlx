@@ -19,6 +19,7 @@ import sys
 import tempfile
 import unittest
 
+from modelcheck.fuzz_expr import generation as fx_generation, hetero as fx_hetero, shrink as fx_shrink
 from modelcheck.fuzz_expr.campaign import main as campaign_main
 from modelcheck.fuzz_expr.generation import Gen
 from modelcheck.fuzz_expr.hetero import heterogeneous
@@ -100,6 +101,88 @@ class Shrinking(unittest.TestCase):
             n = Gen(random.Random(seed)).top()
             self.assertEqual([c.render() for c in shrink_candidates(n, random.Random(7))],
                              [c.render() for c in shrink_candidates(n, random.Random(7))])
+
+
+class AdversarialProbes(unittest.TestCase):
+    """The KeepLazy deferral and totality/hoisting probe families.
+
+    Both families own deterministic index slots beside the existing semantic
+    probes; a 200-case seeded sweep reaches every variant and each rendered
+    node keeps the evaluator's JSON/shrinker contracts (HARNESS-11, CODE-14).
+    """
+
+    def stream(self, seed, n=240):
+        g = Gen(random.Random(seed))
+        return [g.top() for _ in range(n)]
+
+    def test_slots_and_every_variant_are_emitted(self):
+        for seed in SEEDS:
+            cases = self.stream(seed)
+            keep = [n for n in cases if n.tag.startswith("keep_lazy_defer:")]
+            total = [n for n in cases if n.tag.startswith("totality_and_hoist:")]
+            self.assertEqual({i for i, n in enumerate(cases) if n.tag.startswith("keep_lazy_defer:")},
+                             set(range(fx_hetero.KEEP_LAZY_OFFSET, 240, fx_hetero.KEEP_LAZY_EVERY)), seed)
+            self.assertEqual({i for i, n in enumerate(cases) if n.tag.startswith("totality_and_hoist:")},
+                             set(range(fx_hetero.TOTALITY_OFFSET, 240, fx_hetero.TOTALITY_EVERY)), seed)
+            self.assertEqual({n.tag.split(":", 1)[1] for n in keep}, set(fx_hetero.KEEP_LAZY_VARIANTS), seed)
+            self.assertEqual({n.tag.split(":", 1)[1] for n in total}, set(fx_hetero.TOTALITY_VARIANTS), seed)
+            self.assertEqual([(n.render(), n.tag, n.ty, n.free) for n in cases],
+                             [(n.render(), n.tag, n.ty, n.free) for n in self.stream(seed)])
+
+    def test_rendered_nodes_cover_templates_and_stay_balanced(self):
+        cases = self.stream(17, 120)
+        keep = "\n".join(n.render() for n in cases if n.tag.startswith("keep_lazy_defer:"))
+        for token in ("LET Wrap(a, b) ==", "1 \\div 0", "<<>>[1]", '1 = "a"',
+                      "Cardinality([Int -> {1}])", "[i \\in Int |-> i + 1]",
+                      "Strict(f) == DOMAIN f", "F[1] + F[1] + G[1] + G[1]", ")[1]"):
+            self.assertIn(token, keep, token)
+        total = "\n".join(n.render() for n in cases if n.tag.startswith("totality_and_hoist:"))
+        for token in ("\\A x \\in {}, y \\in [Int -> {1}]", "\\A x \\in [Int -> {1}], y \\in {}",
+                      "\\A x \\in {}, y \\in ({1} \\X [Int -> {1}])",
+                      "\\A x \\in {}, y \\in [a : {1}, b : [Int -> {1}]]",
+                      "\\E x \\in 1..0, y \\in [Nat -> {0, 1}]",
+                      "2 \\in {y \\in {1, 2} :", "IF y = 2 THEN TRUE ELSE 1 + 1",
+                      "2 \\in {y \\in Nat : (y = 2) \\/ (10 \\div (y - 1) = 0)}",
+                      "\\E x \\in {0} : (10 \\div x)", "CHOOSE x \\in {1, 2} : (x = 3)",
+                      "(LET v == 0 Helper == 10 \\div v IN (v = 0) \\/ (Helper > 1))"):
+            self.assertIn(token, total, token)
+        for n in cases:
+            if not (n.tag.startswith("keep_lazy_defer:") or n.tag.startswith("totality_and_hoist:")):
+                continue
+            text = n.render()
+            self.assertEqual(text.count("("), text.count(")"), n.tag)
+            self.assertEqual(text.count("["), text.count("]"), n.tag)
+            self.assertEqual(text.count("{"), text.count("}"), n.tag)
+            self.assertEqual(text.count("<<"), text.count(">>"), n.tag)
+
+    def test_json_roundtrip_and_shrinking_cover_every_new_variant(self):
+        seen = set()
+        for n in self.stream(17, 240):
+            if not (n.tag.startswith("keep_lazy_defer:") or n.tag.startswith("totality_and_hoist:")):
+                continue
+            seen.add(n.tag)
+            back = node_from_json(n.to_json())
+            self.assertEqual((back.render(), back.ty, back.tag, back.free),
+                             (n.render(), n.ty, n.tag, n.free))
+            first = [c.render() for c in shrink_candidates(n, random.Random(0))]
+            second = [c.render() for c in shrink_candidates(n, random.Random(0))]
+            self.assertTrue(first, n.tag)
+            self.assertEqual(first, second, n.tag)
+            self.assertTrue(all(c.size() < n.size() for c in shrink_candidates(n, random.Random(0))), n.tag)
+        self.assertEqual(seen, {f"keep_lazy_defer:{v}" for v in fx_hetero.KEEP_LAZY_VARIANTS}
+                         | {f"totality_and_hoist:{v}" for v in fx_hetero.TOTALITY_VARIANTS})
+
+    def test_deliberate_keep_lazy_mismatch_is_not_classified_away(self):
+        nodes = [n for n in self.stream(17, 120) if n.tag.startswith("keep_lazy_defer:")]
+        lazy = next(n for n in nodes if n.tag == "keep_lazy_defer:lazy_fn_both")
+        finding = {"layer": "interp-vs-tlc", "kind": "error-vs-value", "node": lazy.to_json(),
+                   "tlc": ["err", "The second argument of \\div is 0."], "tlx": ["ok", "8"]}
+        self.assertIsNone(fx_hetero.known_expression(finding))
+        self.assertEqual(classify(("err", "The second argument of \\div is 0.", 10), ("ok", "8")),
+                         "error-vs-value")
+        repair = ("err", "The second argument of \\div is 0.", 12)
+        self.assertIsNone(classify(("err", "The second argument of \\div is 0.", 10), repair))
+        self.assertEqual(fx_shrink.shrink_candidates(lazy, random.Random(0))[0].tag, "")
 
 
 class TinyReplay(unittest.TestCase):

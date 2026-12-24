@@ -59,9 +59,9 @@ def digest(parts):
 class SeededReceipts(unittest.TestCase):
     def test_seed_render_bytes(self):
         expected = {
-            1: "c8c57799884c124d54a5cddaf462a23e3f37e80f62d315c956e097d086b7dfcc",
-            17: "eef43a16c2e5d689c50a1ace0f8161f8e36275f83c856ec5c090d25dcc38cc5b",
-            2026: "7497976a33fa987d9fa0d3d52de63846abf06a7a3b063cf6b86ab8cc078eadb5",
+            1: "5727294846b6b1bd89d7f482291e9469edd6598eb3d6ef3e46f3331c131d22f6",
+            17: "414952f08da4fdf3c1fba7450220e987decb27d15a7865d0fd3a4336cffd54e7",
+            2026: "6e067b22dc01b4aa8007b6dc67dee806fbd0e6327cf67f8a5bdc6d593ce4e3e9",
         }
         for seed, want in expected.items():
             with self.subTest(seed=seed):
@@ -70,9 +70,9 @@ class SeededReceipts(unittest.TestCase):
 
     def test_minimization_candidate_bytes_and_order(self):
         expected = (
-            (6, 3, 37, "ae68cb31076011b0735add39654787c1d2f3096b0bd768f4b3780fc84746cf14"),
-            (9, 6, 40, "9718bbf11b6435a00d1b8be1cf2d7ef55527935288a7091be30dafaf716a8c37"),
-            (21, 10, 46, "9d1c4539029525624a6c0ccd279e87fbb81757c846c6122ce56f6e4262dced41"),
+            (6, 3, 7, "96a7fb113570b6f1f64497524d754f119eec6e38f51794260f7cd19c81100722"),
+            (9, 6, 2, "185371f882473e2096f913cbac01fc6d9325d07ab5f5a5914907b96ad42c297a"),
+            (21, 10, 10, "bffcf9b6fc3f52ab4d58c5a5ada11b48ac64c7f0c5b2a5e8af1aeb74a4ee141b"),
         )
         for seed, index, count, want in expected:
             with self.subTest(seed=seed, index=index):
@@ -90,8 +90,8 @@ class SeededReceipts(unittest.TestCase):
         shrinker = Accept(None, {"mode": "interp", "diffs": ["distinct"]}, fs_generation.SpecGen(21, 10).spec(),
                           "/nonexistent", time.time() + 60)
         small = shrinker.run()
-        self.assertEqual((shrinker.tries, fs_minimization.spec_size(small)), (8, 709))
-        self.assertEqual(digest(fs_render.render(small)), "f23adc60fd33d762a70d8661e870f8daa9cca721d3aa379cafbfcfa5e5c2170d")
+        self.assertEqual((shrinker.tries, fs_minimization.spec_size(small)), (3, 620))
+        self.assertEqual(digest(fs_render.render(small)), "7dda859f6e0c8f47728ebd711d214f7decb9ca40a106b71b91b94370d0e8cdec")
 
 
 class ExecutionFixtures(unittest.TestCase):

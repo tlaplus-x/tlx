@@ -3,11 +3,14 @@ import math
 import random
 from modelcheck.fuzz_expr.node import MVS
 from modelcheck.fuzz_expr.exprtypes import BOOL, INT, MV, SCALAR, STR
-from modelcheck.fuzz_expr.hetero import (HETERO_EVERY, INFINITE_EVERY, INFINITE_OFFSET, MIXED,
+from modelcheck.fuzz_expr.hetero import (HETERO_EVERY, INFINITE_EVERY, INFINITE_OFFSET,
+                                         KEEP_LAZY_EVERY, KEEP_LAZY_OFFSET, MIXED,
                                          POISON_DEPTHS, POISON_EVERY, POISON_OFFSET,
+                                         TOTALITY_EVERY, TOTALITY_OFFSET,
                                          heterogeneous, infinite_enum)
 from modelcheck.fuzz_expr.node import Node, P
 from modelcheck.fuzz_expr.shrink import descendants
+from . import adversarial
 from .expressions import StateGen, leaf, text_node
 from .model import UNIVERSE_CAP, Action, Spec
 from .shapes import state_type, size
@@ -57,6 +60,14 @@ class SpecGen:
             return self.poisoned_fold_spec(name)
         if self.index % WIDE_EVERY == WIDE_OFFSET:
             return self.wide_shape_spec(name)
+        if self.index % adversarial.TEMPORAL_EVERY in adversarial.TEMPORAL_OFFSETS:
+            return adversarial.temporal_partiality_spec(self, name)
+        if self.index % KEEP_LAZY_EVERY == KEEP_LAZY_OFFSET:
+            return adversarial.keep_lazy_spec(self, name)
+        if self.index % TOTALITY_EVERY == TOTALITY_OFFSET:
+            return adversarial.totality_hoist_spec(self, name)
+        if self.index % adversarial.SPECIALIZATION_EVERY == adversarial.SPECIALIZATION_OFFSET:
+            return adversarial.specialization_cliff_spec(self, name)
         nv = r.choice([1, 2, 2, 3, 3, 4])
         for _ in range(30):
             types = [state_type(r) for _ in range(nv)]
@@ -128,16 +139,7 @@ class SpecGen:
         case). `pc` bounds the graph without a shape predicate that could
         itself compare incomparable values.
         """
-        vs = [(v, MIXED) for v in inputs] + [("pc", INT(1)), ("r", MIXED)]
-        init = {v: ("eq", n) for v, n in inputs.items()}
-        init.update(pc=("eq", text_node("0", INT(1))), r=("eq", text_node("0", INT(1))))
-        # A structured guard, so that the shrinker sees the reference and can
-        # drop the counter variable without leaving a dangling read behind.
-        guard = Node(P("(", 0, " = 0)"), [leaf("pc", INT(1))], BOOL)
-        action = Action("A1", guards=[guard],
-                        updates={"pc": ("eq", text_node("1", INT(1))), "r": ("eq", probe)}, order=["pc", "r"])
-        return Spec(name, vs, init, [action], invariants=[("Inv1", invariant)] if invariant else [],
-                    deadlock=False, ok_guards=False, pool=sorted(self.g.pool), variant=name, features=features)
+        return adversarial.probe_spec(self.g, name, probe, inputs, features, invariant=invariant)
 
     def infinite_spec(self, name):
         probe, inputs = infinite_enum(self.g, self.index // INFINITE_EVERY)
@@ -275,7 +277,11 @@ class SpecGen:
             pair, longer = ("tup", (INT(2), INT(2))), ("tup", (INT(2), INT(2), INT(2)))
             binders, domain = f"<<{x}, {y}>>", text_node("{<<1, 2>>, <<2, 1>>}", ("set", pair, 2))
             good, bad = [text_node("<<1, 2>>", pair)], [text_node("<<1, 2, 3>>", longer)]
-        args = bad if (self.index + self.fn_apps) % FN_APP_EVERY == 0 else good
+        # Cycle invalid arguments over the groups of 12 indices (one group
+        # advances per period regardless of which residues are reserved), so a
+        # reserved-residue schedule cannot pin every first call to the same
+        # invalid/valid phase.
+        args = bad if (self.index // WIDE_EVERY + self.fn_apps) % FN_APP_EVERY == 0 else good
         # A module-level action function cannot see the calling action's
         # parameter or inner `\E` variable, so those bodies stay inline.
         captured = a.param is not None or a.inner is not None
