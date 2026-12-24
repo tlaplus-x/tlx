@@ -631,3 +631,157 @@ fn recursive_temporal_constant_guard_resolves_past_depth_64_and_rejects_divergen
     };
     assert!(err.to_string().contains("stack overflow"), "unexpected PropDiv error: {err}");
 }
+
+#[test]
+fn liveness_folds_empty_const_quants_if_and_let_and_preserves_nonfolding_boundaries() {
+    let dir = tlx_testkit::TempDir::new("live-const-fold");
+    let body = "EXTENDS Integers, Sequences\n\
+        VARIABLE x\n\
+        Init == x = 0\n\
+        Next == UNCHANGED x\n\
+        E == {}\n\
+        Wrap(S) == \\E q \\in S : x = q\n\
+        Bad == Head(<<>>) = x\n\
+        PropEmptyExists == (\\E q \\in {} : x = q) ~> Bad\n\
+        PropEmptyExistsDef == (\\E q \\in E : x = q) ~> Bad\n\
+        PropEmptyExistsTemp == (\\E q \\in {} : <>(x = q)) ~> Bad\n\
+        PropMultiLeft == (\\E q \\in {}, r \\in {1} : x = q + r) ~> Bad\n\
+        PropMultiRight == (\\E q \\in {1}, r \\in {} : x = q + r) ~> Bad\n\
+        PropStreamEmpty == (\\E q \\in (SUBSET {1}) \\ {{}, {1}} : x \\in q) ~> Bad\n\
+        PropConstIf == (IF 1 = 2 THEN x = 1 ELSE FALSE) ~> Bad\n\
+        PropShortIf == (IF (1 = 1 \\/ x = 1) THEN FALSE ELSE x = 1) ~> Bad\n\
+        PropShortIfAction == ~[]<>(LET d == 0 IN (IF (1 = 1 \\/ <<x' = 1>>_x) THEN FALSE ELSE (Head(<<>>) = x')))\n\
+        PropLetUnused == (LET D == x = 1 IN FALSE) ~> Bad\n\
+        PropLetEmpty == (LET S == {} IN \\E q \\in S : x = q) ~> Bad\n\
+        PropTautExists == (\\E q \\in {} : x = q) => <>Bad\n\
+        PropTautForallOr == (\\A q \\in {} : x = q) \\/ <>Bad\n\
+        PropTautForallImp == <>Bad => (\\A q \\in {} : x = q)\n\
+        PropNonEmpty == (\\E q \\in 1..50 : x = q) ~> (x = 0)\n\
+        PropWrap == Wrap({}) ~> Bad\n\
+        PropAndCompound == ((\\E q \\in {} : x = q) /\\ (x = 0)) ~> Bad\n\
+        PropStateBound == (\\E q \\in {}, r \\in {x} : x = r) ~> Bad\n";
+    let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+
+    let load_model = |prop: &str| {
+        let cfg = tlx_front::cfg::parse_cfg(&format!("INIT Init\nNEXT Next\nPROPERTY {prop}\n")).unwrap();
+        let prog = tlx_sema::Program::load(&path, &[]).unwrap();
+        let ip = Interp::new(prog, cfg).unwrap();
+        crate::model::InterpModel::new(ip)
+    };
+
+    for prop in [
+        "PropEmptyExists",
+        "PropEmptyExistsDef",
+        "PropEmptyExistsTemp",
+        "PropMultiLeft",
+        "PropMultiRight",
+        "PropStreamEmpty",
+        "PropConstIf",
+        "PropShortIf",
+        "PropShortIfAction",
+        "PropLetUnused",
+        "PropLetEmpty",
+    ] {
+        let model = load_model(prop).unwrap_or_else(|e| panic!("{prop} must build: {e}"));
+        assert!(model.live.state_atoms.is_empty(), "{prop}: expected all dead state atoms pruned");
+        assert!(model.live.action_atoms.is_empty(), "{prop}: expected no action atoms");
+        assert!(!tlx_live::is_tautology(model.live.alone.iter()), "{prop}: ~> is not a tautology");
+    }
+
+    for prop in ["PropTautExists", "PropTautForallOr", "PropTautForallImp"] {
+        let model = load_model(prop).unwrap_or_else(|e| panic!("{prop} must build: {e}"));
+        assert!(model.live.state_atoms.is_empty(), "{prop}: expected all dead state atoms pruned");
+        assert!(
+            tlx_live::is_tautology(model.live.props.iter().map(|(_, f)| f)),
+            "{prop}: must be detected as a tautology by tlx_live::is_tautology"
+        );
+    }
+
+    // Non-empty non-temporal quantifier stays a single StateAtom in O(1) (CODE-15).
+    let non_empty = load_model("PropNonEmpty").unwrap();
+    assert_eq!(non_empty.live.state_atoms.len(), 2, "PropNonEmpty must keep 1 LHS + 1 RHS state atom");
+
+    // Non-folding TLC boundaries keep both LHS and RHS state atoms alive.
+    for prop in ["PropWrap", "PropAndCompound", "PropStateBound"] {
+        let model = load_model(prop).unwrap_or_else(|e| panic!("{prop} must build: {e}"));
+        assert_eq!(model.live.state_atoms.len(), 2, "{prop}: must keep both LHS and RHS state atoms");
+    }
+}
+
+#[test]
+fn speculative_liveness_probes_skip_effectful_guards_and_bounds_while_folding_pure() {
+    let dir = tlx_testkit::TempDir::new("live-effect-guard");
+    let marker = dir.path().join("marker");
+    let marker_lit = marker.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
+    let body = format!(
+        "EXTENDS Integers, Sequences, TLC, IOUtils\n\
+        VARIABLE x\n\
+        Init == x = 0\n\
+        Next == UNCHANGED x\n\
+        Bad == Head(<<>>) = x\n\
+        Monitor == FALSE\n\
+        RunMarker(want) == IOExec(<<\"sh\", \"-c\", \"echo ran >> {marker_lit}\">>).exitValue = want\n\
+        PropIoIf == <>(IF IOExec(<<\"sh\", \"-c\", \"echo ran >> {marker_lit}\">>).exitValue = 0 /\\ x = 0 THEN x = 0 ELSE FALSE)\n\
+        PropIoIfOp == <>(IF RunMarker(0) /\\ x = 0 THEN x = 0 ELSE FALSE)\n\
+        PropIoIfNested == <>(x = 0 /\\ (IF RunMarker(0) /\\ x = 0 THEN x = 0 ELSE FALSE))\n\
+        PropIoQuant == (\\E q \\in (IF RunMarker(0) THEN {{x}} ELSE {{}}) : x = q) ~> (x = 0)\n\
+        PropRegIf == <>(IF TLCSet(1, 0) THEN TLCGet(1) = x ELSE FALSE)\n\
+        PropRegQuant == (\\E q \\in (IF TLCSet(1, 0) THEN {{}} ELSE {{1}}) : x = q) \\/ <>(TLCGet(1) = x)\n\
+        PropPureShortIf == (IF (1 = 1 \\/ x = 1) THEN FALSE ELSE x = 1) ~> Bad\n\
+        PropPureEmptyQuant == (\\E q \\in {{}} : x = q) ~> Bad\n\
+        PropPureEnabledIf == (IF Monitor /\\ ENABLED Next THEN x = 1 ELSE FALSE) => <>(x = 0)\n\
+        PropPureEnabledQuant == (\\E q \\in (IF Monitor /\\ ENABLED Next THEN {{1}} ELSE {{}}) : x = q) => <>(x = 0)\n\
+        PropPureActionIf == ~[]<>(LET d == 0 IN (IF (1 = 1 \\/ <<x' = 1>>_x) THEN FALSE ELSE (Head(<<>>) = x')))\n"
+    );
+    let path = dir.write("M.tla", &tlx_testkit::module("M", &body));
+
+    let load_model = |prop: &str| {
+        let cfg = tlx_front::cfg::parse_cfg(&format!("INIT Init\nNEXT Next\nPROPERTY {prop}\n")).unwrap();
+        let prog = tlx_sema::Program::load(&path, &[]).unwrap();
+        let ip = Interp::new(prog, cfg).unwrap();
+        assert!(ip.program_has_effects, "{prop}: module must have program_has_effects = true");
+        crate::model::InterpModel::new(ip).unwrap_or_else(|e| panic!("{prop} must build: {e}"))
+    };
+
+    // 1. Effectful `IF` (direct, via operator, and nested) and `\E` bounds must never run `IOExec` during startup.
+    let m_io_if = load_model("PropIoIf");
+    assert_eq!(m_io_if.live.state_atoms.len(), 1);
+    assert!(!marker.exists(), "PropIoIf startup must not run IOExec");
+    let _ = load_model("PropIoIfOp");
+    assert!(!marker.exists(), "PropIoIfOp startup must not run IOExec");
+    let _ = load_model("PropIoIfNested");
+    assert!(!marker.exists(), "PropIoIfNested startup must not run IOExec");
+    let m_io_quant = load_model("PropIoQuant");
+    assert_eq!(m_io_quant.live.state_atoms.len(), 2);
+    assert!(!marker.exists(), "PropIoQuant startup must not run IOExec");
+
+    // Evaluating the retained `PropIoIf` state atom once runs `IOExec` exactly once.
+    let bits = m_io_if.live.state_bits(&m_io_if.ip, &[Value::Int(0)], 1, &[]).unwrap();
+    assert_eq!(bits, [1]);
+    let lines = std::fs::read_to_string(&marker).unwrap();
+    assert_eq!(lines.lines().count(), 1, "retained PropIoIf atom must run IOExec once, got: {lines:?}");
+
+    // 2. Effectful `TLCSet` in `IF` guard or `\E` bound must stay un-folded so register writes persist.
+    let m_reg_if = load_model("PropRegIf");
+    assert_eq!(m_reg_if.live.state_atoms.len(), 1);
+    assert_eq!(m_reg_if.live.state_bits(&m_reg_if.ip, &[Value::Int(0)], 1, &[]).unwrap(), [1]);
+
+    let m_reg_quant = load_model("PropRegQuant");
+    assert_eq!(m_reg_quant.live.state_atoms.len(), 2, "effectful quant bound must not fold away TLCSet");
+
+    // 3. Pure short-circuiting `IF` (including `ENABLED` and action guards) and
+    //    empty `\E` in the same effectful module still fold and prune dead atoms.
+    for prop in ["PropPureShortIf", "PropPureEmptyQuant", "PropPureActionIf"] {
+        let m = load_model(prop);
+        assert!(m.live.state_atoms.is_empty(), "{prop}: pure sibling in effectful module must still fold");
+        assert!(m.live.action_atoms.is_empty(), "{prop}: pure sibling in effectful module must prune actions");
+    }
+    for prop in ["PropPureEnabledIf", "PropPureEnabledQuant"] {
+        let m = load_model(prop);
+        assert!(m.live.state_atoms.is_empty(), "{prop}: pure ENABLED short-circuit must still fold");
+        assert!(
+            tlx_live::is_tautology(m.live.props.iter().map(|(_, f)| f)),
+            "{prop}: pure ENABLED short-circuit must remain a tautology despite unrelated effectful defs"
+        );
+    }
+}

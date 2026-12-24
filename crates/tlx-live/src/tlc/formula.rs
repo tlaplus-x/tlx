@@ -83,10 +83,11 @@ impl F {
         }
     }
 
-    /// TLC's `simplify`.
+    /// TLC's `simplify`: flattens and folds boolean constants in `And` / `Or`
+    /// (`LNConj.simplify` / `LNDisj.simplify`, where empty `And` is `TRUE` and
+    /// empty `Or` is `FALSE`) and collapses idempotent `[][]` / `<><>`.
     fn simplify(self) -> F {
         match self {
-            F::And(xs) | F::Or(xs) if xs.is_empty() => F::Bool(true),
             F::And(xs) => {
                 let mut out = Vec::new();
                 for x in xs {
@@ -1208,5 +1209,25 @@ mod tests {
             vec![1]
         );
         assert_eq!(collect(&CheckExpr::And(vec![not_expr(CheckExpr::Action(3)), CheckExpr::State(0)])), vec![3]);
+    }
+
+    #[test]
+    fn empty_junction_simplification_and_schedule_checks() {
+        assert_eq!(F::And(vec![]).simplify(), F::Bool(true));
+        assert_eq!(F::Or(vec![]).simplify(), F::Bool(false));
+        assert_eq!(F::nnf(&Ltl::Or(vec![]), false).simplify(), F::Bool(false));
+        assert_eq!(F::nnf(&Ltl::And(vec![]), true).simplify(), F::Bool(false));
+        assert_eq!(F::nnf(&Ltl::And(vec![]), false).simplify(), F::Bool(true));
+        assert_eq!(F::nnf(&Ltl::Or(vec![]), true).simplify(), F::Bool(true));
+
+        // `(\E q \in {} : ...) ~> Q` with an empty disjunction on the LHS must
+        // simplify its negated property to `<>FALSE`, pruning `Q` completely.
+        let prop = al(Ltl::Or(vec![not(Ltl::Or(vec![])), Ltl::Eventually(Box::new(Ltl::State(0)))]));
+        let checks = schedule_checks([&prop], &[]).unwrap();
+        assert!(checks.referenced_states.is_empty());
+        assert!(checks.referenced_actions.is_empty());
+        assert!(checks.check_state.is_empty());
+        assert!(checks.check_action.is_empty());
+        assert!(checks.tableau.is_empty());
     }
 }

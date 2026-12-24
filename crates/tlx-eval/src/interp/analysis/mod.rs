@@ -226,6 +226,122 @@ impl Interp {
         }
     }
 
+    /// Whether any expression in `stack` or operator/thunk binding in `envs`
+    /// transitively reaches a builtin matching `matches_builtin` (or an
+    /// unresolved `DefKind::Pending` or lazy-callable value), using the
+    /// shared callee resolver (`expr_ref` / `resolve_op_ref` /
+    /// `resolve_builtin_target` / `resolve_def_target`).
+    pub(crate) fn reaches_builtin(
+        &self,
+        mut stack: Vec<Expr>,
+        envs: &[&crate::env::Env],
+        mut matches_builtin: impl FnMut(B) -> bool,
+    ) -> bool {
+        use crate::env::{Binding, Env, OpVal};
+        use std::collections::HashSet;
+
+        let mut seen_defs: HashSet<DefId> = HashSet::new();
+        let mut seen_envs: HashSet<usize> = HashSet::new();
+        let mut env_stack: Vec<Env> = Vec::new();
+        for env in envs {
+            if !env.is_empty() && seen_envs.insert(env.ptr_id()) {
+                env_stack.push((*env).clone());
+            }
+        }
+
+        let push_target = |target: ResolvedTarget<'_>,
+                           seen_defs: &mut HashSet<DefId>,
+                           stack: &mut Vec<Expr>,
+                           matches_builtin: &mut dyn FnMut(B) -> bool|
+         -> bool {
+            match target {
+                ResolvedTarget::Value(v) => v.has_lazy_callable(),
+                ResolvedTarget::Builtin(b) => matches_builtin(b),
+                ResolvedTarget::Def(d) => {
+                    if !seen_defs.insert(d) {
+                        return false;
+                    }
+                    match &self.prog.defs[d.idx()].kind {
+                        DefKind::Op(b) => stack.push(b.clone()),
+                        DefKind::Fn { body, bounds } => {
+                            stack.push(body.clone());
+                            stack.extend(bounds.iter().map(|b| b.set.clone()));
+                        }
+                        DefKind::Pending => return true,
+                    }
+                    false
+                }
+            }
+        };
+
+        let check_ref = |eref: ExprRef<'_>,
+                         seen_defs: &mut HashSet<DefId>,
+                         stack: &mut Vec<Expr>,
+                         matches_builtin: &mut dyn FnMut(B) -> bool|
+         -> bool {
+            match eref {
+                ExprRef::Builtin(b) => push_target(self.resolve_builtin_target(b), seen_defs, stack, matches_builtin),
+                ExprRef::Def(d) => push_target(self.resolve_def_target(d), seen_defs, stack, matches_builtin),
+                ExprRef::ConstValue(v) => v.has_lazy_callable(),
+                ExprRef::OpaqueConst(Some(ConstVal::Table(rows))) => {
+                    rows.iter().any(|(ks, v)| v.has_lazy_callable() || ks.iter().any(tlx_value::Value::has_lazy_callable))
+                }
+                ExprRef::Param | ExprRef::OpaqueConst(_) => false,
+            }
+        };
+
+        while let Some(env) = env_stack.pop() {
+            let mut hit = false;
+            env.any_binding(&mut |binding| {
+                match binding {
+                    Binding::Op(OpVal::Ref(op)) => {
+                        if check_ref(self.resolve_op_ref(*op), &mut seen_defs, &mut stack, &mut matches_builtin) {
+                            hit = true;
+                            return true;
+                        }
+                    }
+                    Binding::Op(OpVal::Lambda(lam)) => {
+                        stack.push(lam.body.clone());
+                        if !lam.env.is_empty() && seen_envs.insert(lam.env.ptr_id()) {
+                            env_stack.push(lam.env.clone());
+                        }
+                    }
+                    Binding::Thunk(t) => {
+                        stack.push(t.expr.clone());
+                        if !t.env.is_empty() && seen_envs.insert(t.env.ptr_id()) {
+                            env_stack.push(t.env.clone());
+                        }
+                    }
+                    Binding::Name(id, e) => {
+                        stack.push(self.prog.arena_expr(*id).clone());
+                        if !e.is_empty() && seen_envs.insert(e.ptr_id()) {
+                            env_stack.push(e.clone());
+                        }
+                    }
+                    Binding::Val(v) if v.has_lazy_callable() => {
+                        hit = true;
+                        return true;
+                    }
+                    Binding::Val(_) | Binding::LetCache(_) => {}
+                }
+                false
+            });
+            if hit {
+                return true;
+            }
+        }
+
+        while let Some(e) = stack.pop() {
+            if let Some(eref) = self.expr_ref(&e) {
+                if check_ref(eref, &mut seen_defs, &mut stack, &mut matches_builtin) {
+                    return true;
+                }
+            }
+            tlx_sema::visit::children(&e, &mut |c| stack.push(c.clone()));
+        }
+        false
+    }
+
     /// `scan_action_in(body, ..., true)` of an operator value's body, cached
     /// per arena expression (a body outside the arena is scanned every time).
     pub(crate) fn lambda_is_action(&self, body: &Expr) -> bool {
