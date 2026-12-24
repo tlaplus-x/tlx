@@ -537,3 +537,58 @@ Inv == y <= 4
 "#;
     assert_matrix("partial-interval-fn-app-keep-lazy-ok", partial_interval_app_spec, cfg, 0);
 }
+
+/// Reflexive `Arc::ptr_eq` value-comparison shortcuts must still force nested
+/// lazy functions/sets when a container is cloned into both operands (e.g. by
+/// `CHOOSE` removal in a recursive operator or a `LET` equality). Covers all
+/// nine upstream variant rows, container-family and syntactic perturbations,
+/// plus passing controls across both mode and backend matrices.
+#[test]
+fn reflexive_container_self_comparison_forces_nested_lazy_values() {
+    let header = r#"---- MODULE M ----
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+RECURSIVE R(_, _)
+R(v, S) == IF S = {} THEN v ELSE R(v, S \ {CHOOSE y \in S : TRUE})
+RECURSIVE R3(_, _, _)
+R3(v, k, S) == IF S = {} THEN v[k] ELSE R3(v, k, S \ {CHOOSE y \in S : TRUE})
+F == [i \in {1} |-> <<1>>[2]]
+F_ok == [i \in {1} |-> <<1, 2>>[2]]
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let cases: &[(&str, &str, i32)] = &[
+        // Upstream nine variant rows.
+        ("row1-tuple-tuple", "Inv == R(<<TRUE>>, {{<<F>>}})[1]", 75),
+        ("row2-fcn-tuple", "Inv == R(<<TRUE>>, {{F}})[1]", 75),
+        ("row3-fcn", "Inv == R(<<TRUE>>, {F})[1]", 75),
+        ("row4-tuple", "Inv == R(<<TRUE>>, {<<F>>})[1]", 75),
+        ("row5-state-dependent", "Inv == R(<<x = x>>, {{<<F>>}})[1]", 75),
+        ("row6-record-result", "Inv == R([a |-> TRUE], {{<<F>>}}).a", 75),
+        ("row7-head", "Inv == Head(R(<<TRUE>>, {{<<F>>}}))", 75),
+        ("row8-equality", "Inv == R(<<TRUE>>, {{<<F>>}}) = <<TRUE>>", 75),
+        ("row9-boolean-receiver", "Inv == R(TRUE, {{<<F>>}})", 75),
+        // Container-family and syntactic perturbations.
+        ("pert-record", "Inv == R(<<TRUE>>, {{[a |-> F]}})[1]", 75),
+        ("pert-fcn-enumerated", "Inv == R(<<TRUE>>, {{(1 :> F)}})[1]", 75),
+        ("pert-fcn-zero", "Inv == R(<<TRUE>>, {{(0 :> F)}})[1]", 75),
+        ("pert-nested-3-tuple", "Inv == R(<<TRUE>>, {{<<1, <<F>>, TRUE>>}})[1]", 75),
+        ("pert-let-tuple-eq", "Inv == (LET t == <<F>> IN IF t = t THEN <<TRUE>> ELSE <<FALSE>>)[1]", 75),
+        ("pert-let-record-eq", "Inv == (LET r == [a |-> F] IN IF r = r THEN <<TRUE>> ELSE <<FALSE>>)[1]", 75),
+        ("pert-let-fcn-eq", "Inv == (LET f == (1 :> F) IN IF f = f THEN <<TRUE>> ELSE <<FALSE>>)[1]", 75),
+        ("pert-r3", "Inv == R3(<<TRUE>>, 1, {{<<F>>}})", 75),
+        ("pert-zero-zero-indexed", "Inv == [j \\in 0..0 |-> R(TRUE, {{<<F>>}})][0]", 75),
+        // Passing controls with a non-failing body.
+        ("ctrl-tuple", "Inv == R(<<TRUE>>, {{<<F_ok>>}})[1]", 0),
+        ("ctrl-record", "Inv == R(<<TRUE>>, {{[a |-> F_ok]}})[1]", 0),
+        ("ctrl-fcn", "Inv == R(<<TRUE>>, {{(1 :> F_ok)}})[1]", 0),
+        ("ctrl-let-tuple-eq", "Inv == (LET t == <<F_ok>> IN IF t = t THEN <<TRUE>> ELSE <<FALSE>>)[1]", 0),
+    ];
+
+    for (name, inv, expected) in cases {
+        let spec = format!("{header}{inv}\n====\n");
+        assert_matrix(name, &spec, cfg, *expected);
+        assert_backends(name, &spec, cfg, *expected);
+    }
+}

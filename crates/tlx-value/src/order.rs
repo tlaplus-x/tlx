@@ -28,16 +28,34 @@ use crate::Result;
 /// A caller may use this only after proving that the result has exactly the
 /// operand's children, in the same order and with the same representations.
 /// It then permits sharing the outer identity, whose comparison fast path can
-/// replace a comparison against that structural clone.
+/// replace a comparison against that structural clone. The `Arc::ptr_eq`
+/// shortcuts in `order.rs` check this predicate directly because ordinary
+/// TLA+ value clones (`LET`, `CHOOSE`, operator parameters) share `Arc`
+/// allocations without going through `ops::union`.
 pub fn self_comparison_is_inert(v: &Value) -> bool {
     match v {
         Value::Int(_) | Value::Bool(_) | Value::Str(_) | Value::ModelValue(_) => true,
         Value::Interval(lo, hi) => crate::repr::interval_len(*lo, *hi).is_ok(),
-        Value::Set(es) | Value::Tuple(es) => es.iter().all(self_comparison_is_inert),
-        Value::Record(fields) => fields.iter().all(|(_, v)| self_comparison_is_inert(v)),
-        Value::Fcn(pairs, _) => pairs.iter().all(|(k, v)| self_comparison_is_inert(k) && self_comparison_is_inert(v)),
+        Value::Set(es) | Value::Tuple(es) => slice_inert(es),
+        Value::Record(fields) => fields_inert(fields),
+        Value::Fcn(pairs, _) => pairs_inert(pairs),
         Value::LazySet(_) | Value::LazyFcn(_) => false,
     }
+}
+
+#[inline]
+fn slice_inert(es: &[Value]) -> bool {
+    es.iter().all(self_comparison_is_inert)
+}
+
+#[inline]
+fn fields_inert(fs: &[(Sym, Value)]) -> bool {
+    fs.iter().all(|(_, v)| self_comparison_is_inert(v))
+}
+
+#[inline]
+fn pairs_inert(ps: &[(Value, Value)]) -> bool {
+    ps.iter().all(|(k, v)| self_comparison_is_inert(k) && self_comparison_is_inert(v))
 }
 
 #[inline]
@@ -180,7 +198,7 @@ pub fn eq_tlc(a: &Value, b: &Value) -> Result<bool> {
         },
         Value::Record(r) => match b {
             Value::Record(s) => {
-                if Arc::ptr_eq(r, s) {
+                if Arc::ptr_eq(r, s) && fields_inert(r) {
                     return Ok(true);
                 }
                 if r.len() != s.len() || r.iter().zip(s.iter()).any(|(x, y)| x.0 != y.0) {
@@ -201,7 +219,7 @@ pub fn eq_tlc(a: &Value, b: &Value) -> Result<bool> {
             _ => err(format!("Attempted to check equality of record:\n{a}\nwith non-record\n{b}")),
         },
         Value::Fcn(f, _) => match b {
-            Value::Fcn(g, _) if Arc::ptr_eq(f, g) => Ok(true),
+            Value::Fcn(g, _) if Arc::ptr_eq(f, g) && pairs_inert(f) => Ok(true),
             Value::Tuple(_) | Value::Record(_) | Value::Fcn(..) => fcn_eq(FcnRef::Fcn(f), FcnRef::of(b).unwrap()),
             Value::LazyFcn(_) => {
                 let mut slot = None;
@@ -232,7 +250,7 @@ fn scalar_kind(v: &Value) -> &'static str {
 /// `<<...>>.compareTo(<<...>>)`: by length, then elementwise (integer
 /// elements compared inline, the common case of tuple keys).
 fn cmp_tuples(t: &Arc<[Value]>, u: &Arc<[Value]>) -> Result<Ordering> {
-    if Arc::ptr_eq(t, u) {
+    if Arc::ptr_eq(t, u) && slice_inert(t) {
         return Ok(Ordering::Equal);
     }
     let c = t.len().cmp(&u.len());
@@ -255,7 +273,7 @@ fn cmp_tuples(t: &Arc<[Value]>, u: &Arc<[Value]>) -> Result<Ordering> {
 /// `<<...>>.equals(<<...>>)`: lengths, then elementwise (integer elements
 /// compared inline).
 fn eq_tuples(t: &Arc<[Value]>, u: &Arc<[Value]>) -> Result<bool> {
-    if Arc::ptr_eq(t, u) {
+    if Arc::ptr_eq(t, u) && slice_inert(t) {
         return Ok(true);
     }
     if t.len() != u.len() {
@@ -413,7 +431,7 @@ fn set_cmp(a: &Value, b: &Value) -> Result<Ordering> {
             }
             return Ok(l1.cmp(l2));
         }
-        (Value::Set(x), Value::Set(y)) if Arc::ptr_eq(x, y) => return Ok(Ordering::Equal),
+        (Value::Set(x), Value::Set(y)) if Arc::ptr_eq(x, y) && slice_inert(x) => return Ok(Ordering::Equal),
         _ => {}
     }
     if let Some(c) = cheap_size_cmp(a, b) {
@@ -574,7 +592,7 @@ fn set_eq(a: &Value, b: &Value) -> Result<bool> {
             let (n1, n2) = (crate::repr::interval_len(*l1, *h1)?, crate::repr::interval_len(*l2, *h2)?);
             return Ok(n1 == n2 && (n1 == 0 || l1 == l2));
         }
-        (Value::Set(x), Value::Set(y)) if Arc::ptr_eq(x, y) => return Ok(true),
+        (Value::Set(x), Value::Set(y)) if Arc::ptr_eq(x, y) && slice_inert(x) => return Ok(true),
         (Value::LazySet(x), Value::LazySet(y)) => {
             if let Some(r) = lazy_set_eq(x, y)? {
                 return Ok(r);
@@ -768,7 +786,7 @@ fn total_cmp_impl<const FUELED: bool>(a: &Value, b: &Value) -> Result<Ordering> 
         }
         match (a, b) {
             (Value::Set(x), Value::Set(y)) => {
-                if Arc::ptr_eq(x, y) {
+                if Arc::ptr_eq(x, y) && slice_inert(x) {
                     return Ok(Ordering::Equal);
                 }
                 let c = x.len().cmp(&y.len());
@@ -811,7 +829,7 @@ fn total_cmp_impl<const FUELED: bool>(a: &Value, b: &Value) -> Result<Ordering> 
     let b = if matches!(b, Value::LazyFcn(_)) { force_fcn(b, &mut sb)? } else { b };
     match (a, b) {
         (Value::Tuple(x), Value::Tuple(y)) => {
-            if Arc::ptr_eq(x, y) {
+            if Arc::ptr_eq(x, y) && slice_inert(x) {
                 return Ok(Ordering::Equal);
             }
             let c = x.len().cmp(&y.len());
