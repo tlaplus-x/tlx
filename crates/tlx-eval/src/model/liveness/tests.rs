@@ -785,3 +785,423 @@ fn speculative_liveness_probes_skip_effectful_guards_and_bounds_while_folding_pu
         );
     }
 }
+
+#[test]
+fn liveness_builder_unwraps_param_const_collapses_action_compounds_rejects_case_and_caps_quants() {
+    let dir = tlx_testkit::TempDir::new("live-param-action-case-cap");
+    let body = "EXTENDS Integers, Sequences\n\
+        CONSTANT C(_)\n\
+        VARIABLE x\n\
+        Init == x = 0\n\
+        Next == UNCHANGED x\n\
+        AlwaysOf(P) == []P\n\
+        AlwaysAct(A) == []<>A\n\
+        Leads(P, Q) == P ~> Q\n\
+        Apply(Op(_), arg) == Op(arg)\n\
+        Apply2(Op(_, _), a, b) == Op(a, b)\n\
+        TemporalOp(P) == []<>P\n\
+        WrapLet(P) == LET Q == []P IN Q\n\
+        WrapLetAct(A) == LET Q == A IN []<>Q\n\
+        PropAlwaysOf == AlwaysOf(<>(x = 0))\n\
+        PropAlwaysAct == AlwaysAct(x' = x)\n\
+        PropLeadsFold == Leads(\\E q \\in {} : x = q, Head(<<>>) = x)\n\
+        PropApplyParam == Apply(AlwaysOf, <>(x = 0))\n\
+        PropApplyLambda == Apply(LAMBDA p : []<>p, x' = x)\n\
+        PropApplyBuiltin == Apply2(~>, \\E q \\in {} : x = q, Head(<<>>) = x)\n\
+        PropConstOpState == C(x = 0)\n\
+        PropConstOpAct == C(x' = x)\n\
+        PropWrapLet == WrapLet(<>(x = 0))\n\
+        PropWrapLetAct == WrapLetAct(x' = x)\n\
+        PropActOr == []<>(LET d == 0 IN ((1 \\div x' = 1) \\/ TRUE))\n\
+        PropActAnd == []<>(LET d == 0 IN ((1 \\div x' = 1) /\\ FALSE))\n\
+        PropActImp == []<>(LET d == 0 IN ((1 \\div x' = 1) => TRUE))\n\
+        PropActEmptyQ == []<>(LET d == 0 IN ((1 \\div x' = 1) /\\ (\\E q \\in {} : x = q)))\n\
+        PropActIfErr == []<>(LET d == 0 IN (IF x' = 1 THEN (1 \\div 0 = 1) ELSE TRUE))\n\
+        PropTempCase == []<>(CASE x = 0 -> <>(x = 1) [] OTHER -> TRUE)\n\
+        PropTempCaseGuard == []<>(CASE <>(x = 0) -> TRUE [] OTHER -> TRUE)\n\
+        PropTempCaseOther == []<>(CASE x = 0 -> TRUE [] OTHER -> <>(x = 1))\n\
+        PropActCase == []<>(LET d == 0 IN (CASE x' = 0 -> TRUE [] OTHER -> TRUE))\n\
+        PropHugeForall == \\A S \\in SUBSET (1..25) : <>(x \\in S)\n\
+        PropHugeExists == \\E S \\in SUBSET (1..25) : <>(x \\in S)\n\
+        SpecHugeFair == Init /\\ [][Next]_x /\\ (\\A S \\in SUBSET (1..25) : WF_x(Next))\n";
+    let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+
+    let load = |cfg_text: &str| {
+        let cfg = tlx_front::cfg::parse_cfg(cfg_text).unwrap();
+        let prog = tlx_sema::Program::load(&path, &[]).unwrap();
+        let ip = Interp::new(prog, cfg).unwrap();
+        crate::model::InterpModel::new(ip)
+    };
+    let load_prop = |prop: &str| load(&format!("CONSTANT C <- TemporalOp\nINIT Init\nNEXT Next\nPROPERTY {prop}\n"));
+
+    // 1. Parameterized temporal operators (`Local`, `OpRef::Param`, `OpRef::Const`, `LAMBDA`, builtin, `LET`).
+    for prop in ["PropAlwaysOf", "PropApplyParam", "PropConstOpState", "PropWrapLet"] {
+        let m = load_prop(prop).unwrap_or_else(|e| panic!("{prop} must build: {e}"));
+        assert_eq!(m.live.state_atoms.len(), 1, "{prop}: expected 1 state atom");
+        assert!(m.live.action_atoms.is_empty(), "{prop}: expected 0 action atoms");
+    }
+    for prop in ["PropAlwaysAct", "PropApplyLambda", "PropConstOpAct", "PropWrapLetAct"] {
+        let m = load_prop(prop).unwrap_or_else(|e| panic!("{prop} must build: {e}"));
+        assert!(m.live.state_atoms.is_empty(), "{prop}: expected 0 state atoms");
+        assert_eq!(m.live.action_atoms.len(), 1, "{prop}: expected 1 action atom");
+    }
+    for prop in ["PropLeadsFold", "PropApplyBuiltin"] {
+        let m = load_prop(prop).unwrap_or_else(|e| panic!("{prop} must build: {e}"));
+        assert!(m.live.state_atoms.is_empty(), "{prop}: folded LHS must prune RHS atom");
+        assert!(m.live.action_atoms.is_empty(), "{prop}: expected 0 action atoms");
+    }
+
+    // 2. Level-2 action compounds collapse to a single monolithic `ActionAtom` (never simplified to True/False).
+    for prop in ["PropActOr", "PropActAnd", "PropActImp", "PropActEmptyQ", "PropActCase"] {
+        let m = load_prop(prop).unwrap_or_else(|e| panic!("{prop} must build: {e}"));
+        assert!(m.live.state_atoms.is_empty(), "{prop}: expected 0 state atoms");
+        assert_eq!(m.live.action_atoms.len(), 1, "{prop}: must stay 1 monolithic ActionAtom");
+    }
+    let err_if = match load_prop("PropActIfErr") {
+        Ok(_) => panic!("PropActIfErr must fail at startup"),
+        Err(e) => e,
+    };
+    assert_eq!(err_if.config, Some(ConfigErrorKind::Eval));
+    assert_eq!(err_if.kind, tlx_runtime::ErrorKind::DivisionByZero);
+
+    // 3. Temporal `CASE` fails deterministically at startup.
+    for prop in ["PropTempCase", "PropTempCaseGuard", "PropTempCaseOther"] {
+        let err = match load_prop(prop) {
+            Ok(_) => panic!("{prop} must fail at startup"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("cannot handle the temporal formula"), "{prop}: unexpected error: {err}");
+    }
+
+    // 4. Huge temporal quantifiers hit `MAX_LIVE_QUANT_BINDINGS` in < 1s without OOM.
+    for (label, cfg_text) in [
+        ("PropHugeForall", "CONSTANT C <- TemporalOp\nINIT Init\nNEXT Next\nPROPERTY PropHugeForall\n"),
+        ("PropHugeExists", "CONSTANT C <- TemporalOp\nINIT Init\nNEXT Next\nPROPERTY PropHugeExists\n"),
+        ("SpecHugeFair", "CONSTANT C <- TemporalOp\nSPECIFICATION SpecHugeFair\nPROPERTY PropAlwaysOf\n"),
+    ] {
+        let start = std::time::Instant::now();
+        let err = match load(cfg_text) {
+            Ok(_) => panic!("{label} must hit quantifier unrolling cap"),
+            Err(e) => e,
+        };
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{label} took {:?}", start.elapsed());
+        assert!(err.to_string().contains("cannot handle the temporal formula"), "{label}: unexpected error: {err}");
+    }
+}
+
+#[test]
+fn configured_fairness_dag_invariant_and_exponential_expansion_bounds() {
+    let dir = tlx_testkit::TempDir::new("live-r1-regressions");
+
+    // 1. Direct `.cfg` configured temporal assumption (`CONSTANT C <- Fair`) must route
+    //    to `spec_temporal` / `live.fairness`, matching its inlined fairness equivalent.
+    let fair_tla = "EXTENDS Integers\n\
+        CONSTANT C(_)\n\
+        VARIABLE x\n\
+        Init == x = 0\n\
+        Next == x' = 1 - x\n\
+        Fair(A) == WF_x(A /\\ Next)\n\
+        SpecCfg == Init /\\ [][Next]_x /\\ C(x = 0)\n\
+        SpecInline == Init /\\ [][Next]_x /\\ WF_x((x = 0) /\\ Next)\n\
+        Prop == <>(x = 1)\n";
+    let fair_path = dir.write("Fair.tla", &tlx_testkit::module("Fair", fair_tla));
+    let load_fair = |cfg_text: &str| {
+        let cfg = tlx_front::cfg::parse_cfg(cfg_text).unwrap();
+        let prog = tlx_sema::Program::load(&fair_path, &[]).unwrap();
+        let ip = Interp::new(prog, cfg).unwrap();
+        crate::model::InterpModel::new(ip).unwrap()
+    };
+    let m_cfg = load_fair("CONSTANT C <- Fair\nSPECIFICATION SpecCfg\nPROPERTY Prop\n");
+    let m_inline = load_fair("CONSTANT C <- Fair\nSPECIFICATION SpecInline\nPROPERTY Prop\n");
+    assert_eq!(m_cfg.live.fairness.len(), 1, "configured C(x = 0) must produce 1 fairness constraint");
+    assert_eq!(m_cfg.live.fairness.len(), m_inline.live.fairness.len());
+    // Init must evaluate cleanly without trying to evaluate fairness as a state value.
+    let mut inits = Vec::new();
+    m_cfg
+        .init_states_until(&mut |s| {
+            inits.push(s);
+            true
+        })
+        .expect("configured fairness must not enter Init");
+    assert_eq!(inits.len(), 1);
+
+    // 2. Shared 0-ary DAG (`B0..B16`) must memoize in `LevelWalker` and classify `[]B16`
+    //    as a state invariant (`0` liveness props, `0` action atoms), NOT an action atom;
+    //    unmemoizable exponential parameterized query (`P0..P17`) must fail explicitly
+    //    instead of silently misclassifying as an action atom.
+    let mut dag_body = String::from("EXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nB0 == x = 0\n");
+    for i in 1..=16 {
+        dag_body.push_str(&format!("B{i} == B{} /\\ B{}\n", i - 1, i - 1));
+    }
+    dag_body.push_str("Big == []B16\nP0(v) == v = 0\n");
+    for i in 1..=17 {
+        dag_body.push_str(&format!("P{i}(v) == P{}(v) /\\ P{}(v)\n", i - 1, i - 1));
+    }
+    dag_body.push_str("BigParam == []P17(x)\n");
+    let dag_path = dir.write("Dag.tla", &tlx_testkit::module("Dag", &dag_body));
+    let load_dag = |prop: &str| {
+        let cfg = tlx_front::cfg::parse_cfg(&format!("INIT Init\nNEXT Next\nPROPERTY {prop}\n")).unwrap();
+        let prog = tlx_sema::Program::load(&dag_path, &[]).unwrap();
+        let ip = Interp::new(prog, cfg).unwrap();
+        crate::model::InterpModel::new(ip)
+    };
+    let m_big = load_dag("Big").expect("Big == []B16 must build cleanly");
+    assert_eq!(m_big.invariants.len(), 1, "[]B16 must classify as a state invariant");
+    assert!(m_big.live.props.is_empty(), "[]B16 must not become a liveness property");
+    assert!(m_big.live.action_atoms.is_empty(), "[]B16 must not become an action atom");
+
+    let start_param = std::time::Instant::now();
+    let err_param = match load_dag("BigParam") {
+        Ok(_) => panic!("BigParam must fail explicitly when level analysis hits budget"),
+        Err(e) => e,
+    };
+    assert!(start_param.elapsed() < std::time::Duration::from_secs(1), "BigParam took {:?}", start_param.elapsed());
+    assert!(err_param.to_string().contains("cannot handle the temporal formula"), "unexpected BigParam error: {err_param}");
+
+    // Sibling calls to the same parameterized operator with different arguments
+    // must never alias in `LevelWalker`'s `clean_pairs` (`CODE-11`).
+    let alias_tla = "EXTENDS Integers\n\
+        VARIABLE x\n\
+        Init == x = 0\n\
+        Next == x' = 1 - x\n\
+        Id(a) == a\n\
+        PropActSibling == []<>(LET d == 0 IN (Id(x = 0) /\\ Id(x' = x)))\n\
+        PropTempSibling == Id(x = 0) \\/ Id(<>(x = 1))\n";
+    let alias_path = dir.write("Alias.tla", &tlx_testkit::module("Alias", alias_tla));
+    let load_alias = |prop: &str| {
+        let cfg = tlx_front::cfg::parse_cfg(&format!("INIT Init\nNEXT Next\nPROPERTY {prop}\n")).unwrap();
+        let prog = tlx_sema::Program::load(&alias_path, &[]).unwrap();
+        let ip = Interp::new(prog, cfg).unwrap();
+        crate::model::InterpModel::new(ip).unwrap()
+    };
+    let m_act_sib = load_alias("PropActSibling");
+    assert_eq!(m_act_sib.live.action_atoms.len(), 1, "Id(x = 0) /\\ Id(x' = x) must be an ActionAtom, not StateAtom");
+    assert!(m_act_sib.live.state_atoms.is_empty());
+    let m_temp_sib = load_alias("PropTempSibling");
+    assert_eq!(m_temp_sib.live.props.len(), 1, "Id(x = 0) \\/ Id(<>(x = 1)) must be temporal");
+    assert_eq!(m_temp_sib.live.state_atoms.len(), 2);
+
+    // 3. Exponential by-name thunk duplication (`D(p) == p \/ p`, `D(p) == p /\ p`, and `<=>`
+    //    cloning) must hit `MAX_LIVE_FORMULA_NODES` in < 1s without OOM, while small nesting passes.
+    let nest = |depth: usize, op: &str, leaf: &str| {
+        let mut s = leaf.to_string();
+        for _ in 0..depth {
+            s = format!("{op}({s})");
+        }
+        s
+    };
+    let mut dup_body = format!(
+        "EXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n\
+         D(p) == p \\/ p\n\
+         DA(p) == p /\\ p\n\
+         DupSmall == <>{}\n\
+         Dup25 == <>{}\n\
+         SpecDup25 == Init /\\ [][Next]_x /\\ {}\n\
+         E0 == <>(x = 0)\n",
+        nest(4, "D", "<>(x = 0)"),
+        nest(25, "D", "<>(x = 1)"),
+        nest(25, "DA", "WF_x(Next)"),
+    );
+    for i in 1..=20 {
+        dup_body.push_str(&format!("E{i} == E{} <=> E{}\n", i - 1, i - 1));
+    }
+    let dup_path = dir.write("Dup.tla", &tlx_testkit::module("Dup", &dup_body));
+    let load_dup = |cfg_text: &str| {
+        let cfg = tlx_front::cfg::parse_cfg(cfg_text).unwrap();
+        let prog = tlx_sema::Program::load(&dup_path, &[]).unwrap();
+        let ip = Interp::new(prog, cfg).unwrap();
+        crate::model::InterpModel::new(ip)
+    };
+    let m_small = load_dup("INIT Init\nNEXT Next\nPROPERTY DupSmall\n").expect("DupSmall must build");
+    assert_eq!(m_small.live.props.len(), 1);
+
+    for (label, cfg_text) in [
+        ("Dup25", "INIT Init\nNEXT Next\nPROPERTY Dup25\n"),
+        ("SpecDup25", "SPECIFICATION SpecDup25\nPROPERTY DupSmall\n"),
+        ("Equiv20", "INIT Init\nNEXT Next\nPROPERTY E20\n"),
+    ] {
+        let start = std::time::Instant::now();
+        let err = match load_dup(cfg_text) {
+            Ok(_) => panic!("{label} must fail on formula-node budget"),
+            Err(e) => e,
+        };
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{label} took {:?}", start.elapsed());
+        assert!(err.to_string().contains("cannot handle the temporal formula"), "{label}: unexpected error: {err}");
+    }
+}
+
+#[test]
+fn split_spec_handles_configured_mixed_ops_conjunct_order_and_zero_ary_dags() {
+    let dir = tlx_testkit::TempDir::new("live-r2-split-spec");
+    let nest = |depth: usize, op: &str, leaf: &str| {
+        let mut s = leaf.to_string();
+        for _ in 0..depth {
+            s = format!("{op}({s})");
+        }
+        s
+    };
+    let mut body = format!(
+        "EXTENDS Naturals\n\
+         CONSTANT C(_)\n\
+         VARIABLE x\n\
+         Init == x \\in {{0, 1}}\n\
+         Next == UNCHANGED x\n\
+         Inv == x = 0\n\
+         Base == Init /\\ [][Next]_x\n\
+         Pick(p) == p /\\ WF_x(Next)\n\
+         PickLet(p) == LET Start == x = p IN Start /\\ WF_x(Next)\n\
+         PickChain(p) == LET A == x = p B == A /\\ x \\in {{0, 1}} IN B /\\ WF_x(Next)\n\
+         PickParamLet(p) == LET F(z) == x = z /\\ z = p IN F(0) /\\ WF_x(Next)\n\
+         FairLet(p) == LET A == x = p /\\ Next IN WF_x(A)\n\
+         FairFnLet(p) == LET r[i \\in 0..p] == IF i = 0 THEN 0 ELSE r[i - 1] IN WF_x(x = r[p] /\\ Next)\n\
+         PickFnLet(p) == LET r[i \\in 0..p] == IF i = 0 THEN 0 ELSE r[i - 1] IN (x = r[p]) /\\ WF_x(Next)\n\
+         DA(p) == p /\\ p\n\
+         Inline == Base /\\ Pick(x = 0)\n\
+         Cfg == Base /\\ C(x = 0)\n\
+         DirectLet == Base /\\ PickLet(0)\n\
+         DirectChain == Base /\\ PickChain(0)\n\
+         DirectParamLet == Base /\\ PickParamLet(0)\n\
+         CfgZero == Base /\\ C(0)\n\
+         DirectFairLet == Base /\\ FairLet(0)\n\
+         DirectFairFnLet == Base /\\ FairFnLet(0)\n\
+         DirectPickFnLet == Base /\\ PickFnLet(0)\n\
+         Order8A == Base /\\ {} /\\ Pick(x = 0)\n\
+         Order8B == Base /\\ Pick(x = 0) /\\ {}\n\
+         Order9A == Base /\\ {} /\\ Pick(x = 0)\n\
+         Order9B == Base /\\ Pick(x = 0) /\\ {}\n\
+         Order25A == Base /\\ {} /\\ Pick(x = 0)\n\
+         Order25B == Base /\\ Pick(x = 0) /\\ {}\n\
+         Prop == <>(x = 0)\n\
+         F0 == WF_x(Next)\n",
+        nest(8, "DA", "WF_x(Next)"),
+        nest(8, "DA", "WF_x(Next)"),
+        nest(9, "DA", "WF_x(Next)"),
+        nest(9, "DA", "WF_x(Next)"),
+        nest(25, "DA", "WF_x(Next)"),
+        nest(25, "DA", "WF_x(Next)"),
+    );
+    for i in 1..=25 {
+        body.push_str(&format!("F{i} == F{} /\\ F{}\n", i - 1, i - 1));
+    }
+    body.push_str("SpecF10 == Base /\\ F10\nSpecF25 == Base /\\ F25\n");
+    body.push_str("PickUnusedLet(p) == LET U0 == x = p\n");
+    for i in 1..200 {
+        body.push_str(&format!("  U{i} == U{} /\\ x = p\n", i - 1));
+    }
+    body.push_str("IN (x = p) /\\ WF_x(Next)\n");
+    body.push_str(&format!(
+        "DirectUnusedLet == Base /\\ PickUnusedLet(0)\nBurstUnusedLet == Base /\\ {}\n",
+        nest(8, "DA", "PickUnusedLet(0)")
+    ));
+    let path = dir.write("Split.tla", &tlx_testkit::module("Split", &body));
+
+    let load = |cfg_text: &str| {
+        let cfg = tlx_front::cfg::parse_cfg(cfg_text).unwrap();
+        let prog = tlx_sema::Program::load(&path, &[]).unwrap();
+        let ip = Interp::new(prog, cfg).unwrap();
+        crate::model::InterpModel::new(ip)
+    };
+    let count_inits = |m: &crate::model::InterpModel| {
+        let mut count = 0usize;
+        m.init_states_until(&mut |s| {
+            assert_eq!(s.vals[0], Value::Int(0), "initial state must satisfy Pick(x = 0)");
+            count += 1;
+            true
+        })
+        .unwrap();
+        count
+    };
+
+    // 1. Configured `C <- Pick` preserves initial-state restriction in both safety-only and liveness configs.
+    for (spec_name, extra_cfg, expect_fair) in [
+        ("Inline", "INVARIANT Inv\n", 0),
+        ("Cfg", "INVARIANT Inv\n", 0),
+        ("Inline", "INVARIANT Inv\nPROPERTY Prop\n", 1),
+        ("Cfg", "INVARIANT Inv\nPROPERTY Prop\n", 1),
+    ] {
+        let m = load(&format!("CONSTANT C <- Pick\nSPECIFICATION {spec_name}\n{extra_cfg}")).unwrap();
+        assert_eq!(count_inits(&m), 1, "{spec_name} ({extra_cfg:?}) must yield 1 initial state");
+        assert_eq!(m.live.fairness.len(), expect_fair, "{spec_name} ({extra_cfg:?}) fairness count");
+    }
+
+    // 2. Varying wrapper count (8, 9) and conjunct order preserves `Pick(x = 0)` initial restriction.
+    for spec_name in ["Order8A", "Order8B", "Order9A", "Order9B"] {
+        let m = load(&format!("CONSTANT C <- Pick\nSPECIFICATION {spec_name}\nINVARIANT Inv\n")).unwrap();
+        assert_eq!(count_inits(&m), 1, "{spec_name} must preserve Pick(x = 0) initial restriction");
+    }
+
+    // 3. Oversized parameterized wrappers (`Order25A`, `Order25B`) and 0-ary temporal DAG (`SpecF25`)
+    //    fail explicitly at startup in < 1s (both safety-only and liveness), while `SpecF10` builds cleanly.
+    let m_f10 = load("CONSTANT C <- Pick\nSPECIFICATION SpecF10\nINVARIANT Inv\n").expect("SpecF10 must build");
+    assert_eq!(m_f10.invariants.len(), 1);
+
+    for (label, cfg_text) in [
+        ("Order25A", "CONSTANT C <- Pick\nSPECIFICATION Order25A\nINVARIANT Inv\n"),
+        ("Order25B", "CONSTANT C <- Pick\nSPECIFICATION Order25B\nINVARIANT Inv\n"),
+        ("SpecF25_safety", "CONSTANT C <- Pick\nSPECIFICATION SpecF25\nINVARIANT Inv\n"),
+        ("SpecF25_live", "CONSTANT C <- Pick\nSPECIFICATION SpecF25\nPROPERTY Prop\n"),
+    ] {
+        let start = std::time::Instant::now();
+        let err = match load(cfg_text) {
+            Ok(_) => panic!("{label} must fail explicitly on split_spec budget"),
+            Err(e) => e,
+        };
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "{label} took {:?}", start.elapsed());
+        assert!(err.to_string().contains("cannot handle the temporal formula"), "{label}: unexpected error: {err}");
+    }
+
+    // 4. Capturing LET definitions inside mixed operators preserve initial-state restrictions
+    //    (direct & configured, chained & parameterized LET), pure temporal LET wrappers (including
+    //    recursive LET functions) remain valid, and non-lowerable mixed recursive LET functions
+    //    fail explicitly before exploration.
+    for (label, cfg_text, expect_fair) in [
+        ("DirectLet_safety", "CONSTANT C <- PickLet\nSPECIFICATION DirectLet\nINVARIANT Inv\n", 0),
+        ("DirectLet_live", "CONSTANT C <- PickLet\nSPECIFICATION DirectLet\nINVARIANT Inv\nPROPERTY Prop\n", 1),
+        ("CfgLet_safety", "CONSTANT C <- PickLet\nSPECIFICATION CfgZero\nINVARIANT Inv\n", 0),
+        ("CfgLet_live", "CONSTANT C <- PickLet\nSPECIFICATION CfgZero\nINVARIANT Inv\nPROPERTY Prop\n", 1),
+        ("DirectChain_safety", "CONSTANT C <- PickChain\nSPECIFICATION DirectChain\nINVARIANT Inv\n", 0),
+        ("CfgChain_live", "CONSTANT C <- PickChain\nSPECIFICATION CfgZero\nINVARIANT Inv\nPROPERTY Prop\n", 1),
+        ("DirectParamLet_safety", "CONSTANT C <- PickParamLet\nSPECIFICATION DirectParamLet\nINVARIANT Inv\n", 0),
+        ("CfgParamLet_live", "CONSTANT C <- PickParamLet\nSPECIFICATION CfgZero\nINVARIANT Inv\nPROPERTY Prop\n", 1),
+    ] {
+        let m = load(cfg_text).unwrap_or_else(|e| panic!("{label}: unexpected error: {e}"));
+        assert_eq!(count_inits(&m), 1, "{label} must yield 1 initial state satisfying x = 0");
+        assert_eq!(m.live.fairness.len(), expect_fair, "{label} fairness count");
+    }
+
+    for (label, cfg_text) in [
+        ("DirectFairLet", "CONSTANT C <- FairLet\nSPECIFICATION DirectFairLet\nPROPERTY Prop\n"),
+        ("CfgFairLet", "CONSTANT C <- FairLet\nSPECIFICATION CfgZero\nPROPERTY Prop\n"),
+        ("DirectFairFnLet", "CONSTANT C <- FairFnLet\nSPECIFICATION DirectFairFnLet\nPROPERTY Prop\n"),
+        ("CfgFairFnLet", "CONSTANT C <- FairFnLet\nSPECIFICATION CfgZero\nPROPERTY Prop\n"),
+    ] {
+        let m = load(cfg_text).unwrap_or_else(|e| panic!("{label}: pure temporal LET wrapper must build: {e}"));
+        assert_eq!(m.live.fairness.len(), 1, "{label} must preserve its fairness assumption");
+    }
+
+    for (label, cfg_text) in [
+        ("DirectPickFnLet_safety", "CONSTANT C <- PickFnLet\nSPECIFICATION DirectPickFnLet\nINVARIANT Inv\n"),
+        ("DirectPickFnLet_live", "CONSTANT C <- PickFnLet\nSPECIFICATION DirectPickFnLet\nINVARIANT Inv\nPROPERTY Prop\n"),
+        ("CfgPickFnLet_safety", "CONSTANT C <- PickFnLet\nSPECIFICATION CfgZero\nINVARIANT Inv\n"),
+        ("CfgPickFnLet_live", "CONSTANT C <- PickFnLet\nSPECIFICATION CfgZero\nINVARIANT Inv\nPROPERTY Prop\n"),
+    ] {
+        let err = match load(cfg_text) {
+            Ok(_) => panic!("{label} must fail explicitly instead of dropping initial restriction"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("cannot handle the temporal formula"), "{label}: unexpected error: {err}");
+    }
+
+    // 5. Large unused capturing LET blocks charge `SplitBudget` linearly (single call passes,
+    //    burst exceeding budget fails explicitly in < 1s).
+    let m_unused =
+        load("CONSTANT C <- PickLet\nSPECIFICATION DirectUnusedLet\nINVARIANT Inv\n").expect("DirectUnusedLet control must build");
+    assert_eq!(count_inits(&m_unused), 1, "DirectUnusedLet must yield 1 initial state");
+    let start = std::time::Instant::now();
+    let err = match load("CONSTANT C <- PickLet\nSPECIFICATION BurstUnusedLet\nINVARIANT Inv\n") {
+        Ok(_) => panic!("BurstUnusedLet must fail explicitly on split_spec budget"),
+        Err(e) => e,
+    };
+    assert!(start.elapsed() < std::time::Duration::from_secs(1), "BurstUnusedLet took {:?}", start.elapsed());
+    assert!(err.to_string().contains("cannot handle the temporal formula"), "BurstUnusedLet: unexpected error: {err}");
+}

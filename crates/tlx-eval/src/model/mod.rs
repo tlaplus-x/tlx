@@ -367,7 +367,7 @@ fn behavior(ip: &Arc<Interp>, cfg: &Config) -> EResult<Behavior> {
             let mut inits = Vec::new();
             let mut next = None;
             let mut temporal = Vec::new();
-            spec::split_spec(ip, &body, None, &mut inits, &mut next, &mut temporal);
+            spec::split_spec(ip, &body, None, &mut inits, &mut next, &mut temporal).map_err(|e| e.with_config(ConfigErrorKind::Eval))?;
             // A conjunct that is a trivial boolean atom (`FALSE`, a boolean
             // constant, or a 0-ary constant-level definition): TLC has its
             // value already and rejects the spec if it is FALSE
