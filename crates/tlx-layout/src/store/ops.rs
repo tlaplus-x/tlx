@@ -14,7 +14,7 @@ use std::cmp::Ordering;
 use tlx_value::plan::{Schedule, Witness, SCAN_LIMIT};
 use tlx_value::{FcnDom, Sym};
 
-use super::order::{cmp_tlc_pin, eq_tlc_pin, fn_view, Fn};
+use super::order::{checked_interval_len, cmp_tlc_pin, eq_tlc_pin, fn_view, Fn};
 use super::{as_int, int_handle, str_handle, tag, Body, Store, StoreError, StorePin, TAG_MODEL_VALUE, TAG_STR};
 
 pub use tlx_value::plan::Absent;
@@ -376,7 +376,7 @@ impl StorePin<'_> {
     pub fn cardinality(&self, set: u64) -> R<i64> {
         match self.node(set).map(|n| &n.body) {
             Some(Body::Set(es)) => Ok(es.len() as i64),
-            Some(Body::Interval(lo, hi)) => Ok(if hi < lo { 0 } else { hi - lo + 1 }),
+            Some(Body::Interval(lo, hi)) => Ok(checked_interval_len(*lo, *hi)? as i64),
             _ => eval(),
         }
     }

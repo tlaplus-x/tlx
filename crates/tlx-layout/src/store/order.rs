@@ -94,12 +94,42 @@ fn delegate_eq(s: &StorePin<'_>, a: u64, b: u64) -> R<bool> {
     tlx_value::order::eq_tlc(&s.thaw(a), &s.thaw(b)).map_err(|_| RefOpError::Eval)
 }
 
-pub(super) fn interval_len(lo: i64, hi: i64) -> usize {
+/// Number of elements of `lo..hi`, enforcing TLC's 32-bit `IntervalValue.size()`
+/// limit (`<= i32::MAX`) using `i128` arithmetic so extreme `i64` bounds never
+/// overflow (`CODE-06`, `CODE-16`).
+pub(super) fn checked_interval_len(lo: i64, hi: i64) -> R<usize> {
     if hi < lo {
-        0
-    } else {
-        (hi - lo + 1) as usize
+        return Ok(0);
     }
+    let n = hi as i128 - lo as i128 + 1;
+    if n > i32::MAX as i128 {
+        return Err(RefOpError::Eval);
+    }
+    Ok(n as usize)
+}
+
+/// Whether comparing `body` with itself cannot fail, computed once at node
+/// publication from its immediate children (whose `Node::self_cmp_inert` flags
+/// are already published).
+pub(super) fn body_self_cmp_inert_pin(s: &StorePin<'_>, body: &Body) -> bool {
+    match body {
+        Body::Int(_) => true,
+        Body::Interval(lo, hi) => checked_interval_len(*lo, *hi).is_ok(),
+        Body::Set(es) | Body::Tuple(es) | Body::Fcn(es, _) => es.iter().all(|&e| self_cmp_inert_pin(s, e)),
+        Body::Record(fs) => fs.iter().all(|&(_, e)| self_cmp_inert_pin(s, e)),
+    }
+}
+
+/// Whether comparing handle `h` with itself cannot fail (`tlx_value::order::self_comparison_is_inert`).
+///
+/// Reads the immutable flag stored on `Node` at publication in O(1), avoiding
+/// exponential re-traversal of shared subtrees in DAG-structured values.
+#[inline]
+pub(super) fn self_cmp_inert_pin(s: &StorePin<'_>, h: u64) -> bool {
+    if is_immediate(h) {
+        return true;
+    }
+    s.node(h).is_some_and(|n| n.self_cmp_inert)
 }
 
 /// Compare a stored handle `h` against a 64-bit integer `v` without allocating
@@ -121,7 +151,7 @@ fn eq_with_int(s: &StorePin<'_>, h: u64, v: i64, h_left: bool) -> R<bool> {
 }
 
 fn eq_set_interval(s: &StorePin<'_>, es: &[u64], lo: i64, hi: i64, set_left: bool) -> R<bool> {
-    if es.len() != interval_len(lo, hi) {
+    if es.len() != checked_interval_len(lo, hi)? {
         return Ok(false);
     }
     for (&h, v) in es.iter().zip(lo..=hi) {
@@ -142,7 +172,7 @@ pub fn eq_tlc_pin(s: &StorePin<'_>, a: u64, b: u64) -> R<bool> {
     if !s.is_valid(a) || !s.is_valid(b) {
         return Err(RefOpError::Eval);
     }
-    if a == b {
+    if a == b && (is_immediate(a) || self_cmp_inert_pin(s, a)) {
         return Ok(true);
     }
     match (tag(a), tag(b)) {
@@ -158,7 +188,10 @@ pub fn eq_tlc_pin(s: &StorePin<'_>, a: u64, b: u64) -> R<bool> {
         (View::BigInt(x), View::BigInt(y)) => Ok(x == y),
         (View::BigInt(_), View::Imm(y)) if tag(y) == TAG_INT => Ok(false),
         (View::Imm(x), View::BigInt(_)) if tag(x) == TAG_INT => Ok(false),
-        (View::Interval(l1, h1), View::Interval(l2, h2)) => Ok(if h1 < l1 { h2 < l2 } else { l1 == l2 && h1 == h2 }),
+        (View::Interval(l1, h1), View::Interval(l2, h2)) => {
+            let (n1, n2) = (checked_interval_len(l1, h1)?, checked_interval_len(l2, h2)?);
+            Ok(n1 == n2 && (n1 == 0 || l1 == l2))
+        }
         (View::Set(x), View::Set(y)) => {
             if x.len() != y.len() {
                 return Ok(false);
@@ -313,7 +346,7 @@ pub(super) fn cmp_tlc_mapped_pin<A: AtomMap, B: AtomMap>(s: &StorePin<'_>, a: u6
     if !s.is_valid(a) || !s.is_valid(b) {
         return Err(RefOpError::Eval);
     }
-    if a == b && same_map {
+    if a == b && same_map && (is_immediate(a) || self_cmp_inert_pin(s, a)) {
         return Ok(Ordering::Equal);
     }
     if !(A::ALWAYS_IDENTITY && B::ALWAYS_IDENTITY) && pa.is_identity() && pb.is_identity() {
@@ -341,7 +374,7 @@ pub(super) fn cmp_tlc_mapped_pin<A: AtomMap, B: AtomMap>(s: &StorePin<'_>, a: u6
         (View::BigInt(x), View::Imm(y)) if tag(y) == TAG_INT => Ok(x.cmp(&(y as i64 >> scalar::TAG_BITS))),
         (View::Imm(x), View::BigInt(y)) if tag(x) == TAG_INT => Ok((x as i64 >> scalar::TAG_BITS).cmp(&y)),
         (View::Interval(l1, h1), View::Interval(l2, h2)) => {
-            let (n1, n2) = (interval_len(l1, h1), interval_len(l2, h2));
+            let (n1, n2) = (checked_interval_len(l1, h1)?, checked_interval_len(l2, h2)?);
             if n1 != n2 || n1 == 0 {
                 return Ok(n1.cmp(&n2));
             }
@@ -424,7 +457,7 @@ fn cmp_sets_mapped<A: AtomMap, B: AtomMap>(s: &StorePin<'_>, x: &[u64], pa: &A, 
 }
 
 fn cmp_set_interval_mapped<M: AtomMap>(s: &StorePin<'_>, es: &[u64], p: &M, lo: i64, hi: i64, set_left: bool) -> R<Ordering> {
-    let n = interval_len(lo, hi);
+    let n = checked_interval_len(lo, hi)?;
     let c = if set_left { es.len().cmp(&n) } else { n.cmp(&es.len()) };
     if c != Ordering::Equal || n == 0 {
         return Ok(c);
