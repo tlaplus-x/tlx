@@ -58,6 +58,26 @@ def alias_steps(block: str) -> list[str]:
     return aliases
 
 
+def java_setup_problems(text: str, *, expected_steps: int) -> list[str]:
+    """Report setup-java steps that do not use the Microsoft JDK 21 distribution."""
+    jobs = testkit.split_workflow_jobs(text)
+    steps = [
+        step
+        for block in jobs.values()
+        for step in workflow_steps(block)
+        if "uses: actions/setup-java@" in step
+    ]
+    problems = []
+    if len(steps) != expected_steps:
+        problems.append(f"expected {expected_steps} setup-java steps, found {len(steps)}")
+    for step in steps:
+        if "distribution: microsoft" not in step:
+            problems.append(f"non-Microsoft Java distribution: {step.splitlines()[0]}")
+        if 'java-version: "21"' not in step:
+            problems.append(f"unexpected Java version: {step.splitlines()[0]}")
+    return problems
+
+
 class ClassifyPathsTest(unittest.TestCase):
     def test_empty_paths_disables_heavy_jobs(self):
         self.assertEqual(ci_scope.classify_paths([]), ci_scope.all_disabled())
@@ -392,6 +412,22 @@ class WorkflowWiringTest(unittest.TestCase):
         self.assertIn('check_job spectest "$RUN_SPECTEST" "$SPECTEST_RESULT"', ci_job)
         self.assertIn('check_job macos "$RUN_MACOS" "$MACOS_RESULT"', ci_job)
         self.assertIn("contains(needs.*.result, 'failure')", ci_job)
+
+    def test_ci_workflows_install_java_without_adoptium_api(self):
+        for path, expected in (
+            (WORKFLOW, 4),
+            (ROOT / ".github/workflows/sanitizers.yml", 1),
+        ):
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(java_setup_problems(text, expected_steps=expected), [], path.name)
+
+    def test_java_setup_guard_rejects_temurin(self):
+        text = WORKFLOW.read_text(encoding="utf-8")
+        bad = text.replace("distribution: microsoft", "distribution: temurin", 1)
+        self.assertNotEqual(bad, text)
+        self.assertNotEqual(java_setup_problems(bad, expected_steps=4), [])
+        repaired = bad.replace("distribution: temurin", "distribution: microsoft", 1)
+        self.assertEqual(java_setup_problems(repaired, expected_steps=4), [])
 
     def test_ci_retry_workflow_runs_trusted_policy_only(self):
         self.assertTrue(RETRY_WORKFLOW.is_file())

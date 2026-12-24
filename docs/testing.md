@@ -35,11 +35,13 @@ run for the same pull request (matched by fork head repository and branch when G
 PR number) or branch ref supersedes the triggering run, so genuine failures and stale runs are
 not retried. The `CI` failure notification fires only when a scheduled job actually
 reported `failure`, not when a runnerless cancellation is awaiting that retry.
-Actions are pinned by commit. The `CI` and `Sanitizers` workflows use read-only repository
-permissions, while the separate `ci-retry.yml` workflow holds `actions: write` only to request a
-rerun and checks out only the base repository's default branch, never code from the triggering
-run. The release workflow's `publish` job has its own `contents: write` permission for publishing
-release assets. The workflows do not
+Actions are pinned by commit. The `CI` and `Sanitizers` workflows install Java 21 from Microsoft
+Build of OpenJDK rather than Temurin: `setup-java`'s Temurin installer resolves versions through
+`api.adoptium.net`, so an outage there fails jobs whose runner has no cached Temurin JDK. The `CI`
+and `Sanitizers` workflows use read-only repository permissions, while the separate `ci-retry.yml`
+workflow holds `actions: write` only to request a rerun and checks out only the base repository's
+default branch, never code from the triggering run. The release workflow's `publish` job has its
+own `contents: write` permission for publishing release assets. The workflows do not
 use cloud credentials or run performance benchmarks. Corpus-wide model-checking runs remain separate cloud jobs.
 The `main` branch accepts changes only through pull requests with a linear history; rebase
 merging is the only enabled merge method, and direct pushes, force pushes, merge commits and
