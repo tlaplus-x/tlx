@@ -217,6 +217,20 @@ impl Lowerer<'_> {
                 ctx.int_bounds.truncate(ib_len);
                 ok
             }
+            ExprKind::MapBuild { bind, set, rank, value, .. } => {
+                let Some(dims) = self.shape_of(e.ty).and_then(tlx_layout::layout::MapDims::of) else { return false };
+                let u = dims.universe as u64;
+                if !self.total_iter_source(set, ctx) {
+                    return false;
+                }
+                let ib_len = ctx.int_bounds.len();
+                self.push_iter_bounds(*bind, set, ctx);
+                let ok = self.total_filter_predicate_in(rank, ctx)
+                    && self.rank_within_universe(rank, u, ctx)
+                    && self.total_filter_predicate_in(value, ctx);
+                ctx.int_bounds.truncate(ib_len);
+                ok
+            }
             ExprKind::Choose { bind, set, body } => {
                 fn peel_set(e: &Expr) -> &Expr {
                     match &*e.kind {

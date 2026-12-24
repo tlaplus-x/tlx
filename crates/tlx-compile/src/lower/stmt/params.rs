@@ -327,6 +327,22 @@ impl Lowerer<'_> {
         out
     }
 
+    /// Collect value-parameter indices of `params` guaranteed to be evaluated
+    /// unconditionally (unshifted) at entry of `body`, in exact left-to-right
+    /// order. Unlike [`Self::strict_expr_params`], does not exclude parameters
+    /// that may also appear under a shifted-state construct later in `body`,
+    /// because callers that only trace strict entry evaluation do not replace
+    /// later shifted uses with an unshifted temp.
+    pub(in super::super) fn strict_entry_params(&self, body: &hir::Expr, params: &[LocalId], st: &St) -> Vec<usize> {
+        let eligible: Vec<(LocalId, usize)> =
+            params.iter().enumerate().filter(|(_, p)| self.ip.prog.locals[p.idx()].arity == 0).map(|(idx, p)| (*p, idx)).collect();
+        let mut out = Vec::new();
+        if !eligible.is_empty() {
+            let _ = walk_strict_expr(self.ip, body, !st.init, &eligible, &[], &mut out, None, 0);
+        }
+        out
+    }
+
     /// Build the per-call-site deferred-argument plan (`strict_order`,
     /// pre-lowered `SetMode::Exact` expressions, and cached totality results)
     /// once in `inline_apply_mode`, refining conditional `IF`/`CASE` strictness
@@ -914,33 +930,26 @@ fn expr_is_compound(prog: &tlx_sema::Program, e: &hir::Expr, env: &LEnv, depth: 
 /// entry of action statement `e`, in exact left-to-right evaluation order before
 /// any branch, guard, short-circuit, assignment, or other fallible evaluation.
 fn walk_strict_stmt(ip: &tlx_eval::Interp, e: &hir::Expr, vars_defined: bool, eligible: &[(LocalId, usize)], out: &mut Vec<usize>) {
-    match &*e.kind {
-        H::And(es) if !es.is_empty() => walk_strict_stmt(ip, &es[0], vars_defined, eligible, out),
-        H::If { cond, .. } => {
-            let _ = walk_strict_expr(ip, cond, vars_defined, eligible, &[], out, None, 0);
+    use super::super::analysis::strict::{strict_stmt_entry, StmtEntry};
+
+    match strict_stmt_entry(e) {
+        StmtEntry::AndFirst(first) => walk_strict_stmt(ip, first, vars_defined, eligible, out),
+        StmtEntry::Expr(x) | StmtEntry::Implies(x) => {
+            let _ = walk_strict_expr(ip, x, vars_defined, eligible, &[], out, None, 0);
         }
-        H::Case { arms, .. } if !arms.is_empty() => {
-            let _ = walk_strict_expr(ip, &arms[0].0, vars_defined, eligible, &[], out, None, 0);
-        }
-        H::Builtin { op: B::Implies, args } if !args.is_empty() => {
-            let _ = walk_strict_expr(ip, &args[0], vars_defined, eligible, &[], out, None, 0);
-        }
-        H::Builtin { op: B::Eq | B::In | B::SubsetEq, args } if args.len() == 2 => {
+        StmtEntry::AssignOrRel { lhs, rhs, .. } => {
             let primed_var = vars_defined
-                && matches!(&*args[0].kind, H::Builtin { op: B::Prime, args: p } if matches!(p.first().map(|x| &*x.kind), Some(H::Var(_))));
+                && matches!(&*lhs.kind, H::Builtin { op: B::Prime, args: p } if matches!(p.first().map(|x| &*x.kind), Some(H::Var(_))));
             if primed_var {
-                let _ = walk_strict_expr(ip, &args[1], vars_defined, eligible, &[], out, None, 0);
+                let _ = walk_strict_expr(ip, rhs, vars_defined, eligible, &[], out, None, 0);
             } else {
                 let _ = walk_strict_expr(ip, e, vars_defined, eligible, &[], out, None, 0);
             }
         }
-        H::Quant { bounds, .. } if !bounds.is_empty() => {
-            let _ = walk_strict_expr(ip, &bounds[0].set, vars_defined, eligible, &[], out, None, 0);
-        }
-        H::Builtin { op, .. } if op.is_strict_value_op() || matches!(op, B::Not | B::Neq) => {
+        StmtEntry::StrictBuiltin(_) => {
             let _ = walk_strict_expr(ip, e, vars_defined, eligible, &[], out, None, 0);
         }
-        _ => {}
+        StmtEntry::LetBody(_) | StmtEntry::None => {}
     }
 }
 
@@ -1046,6 +1055,8 @@ fn walk_strict_expr(
     mut oracle: Option<&mut TotalOracle<'_, '_>>,
     depth: usize,
 ) -> bool {
+    use super::super::analysis::strict::{strict_expr_prefix, ExprPrefix};
+
     if depth > 12 {
         return false;
     }
@@ -1072,93 +1083,72 @@ fn walk_strict_expr(
             walk_strict_apply(ip, *d, args, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
             false
         }
-        H::And(es) | H::Or(es) if !es.is_empty() => {
-            let _ = walk_strict_expr(ip, &es[0], vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
-            false
-        }
-        H::If { cond, then, els } => {
-            let _ = walk_strict_expr(ip, cond, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
-            if let Some(o) = oracle.as_deref_mut() {
-                if o.is_total(cond, true) {
-                    walk_strict_branches(ip, [then, els], vars_defined, eligible, known_ir, out, o, depth);
-                }
-            }
-            false
-        }
-        H::Case { arms, other } if !arms.is_empty() => {
-            let _ = walk_strict_expr(ip, &arms[0].0, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
-            if let (Some(other_body), Some(o)) = (other.as_ref(), oracle.as_deref_mut()) {
-                if arms.iter().all(|(g, _)| o.is_total(g, true)) {
-                    let bodies = arms.iter().map(|(_, b)| b).chain(std::iter::once(other_body));
-                    walk_strict_branches(ip, bodies, vars_defined, eligible, known_ir, out, o, depth);
-                }
-            }
-            false
-        }
-        H::Builtin { op: B::Implies, args } if !args.is_empty() => {
-            let _ = walk_strict_expr(ip, &args[0], vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
-            false
-        }
-        H::Builtin { op, args } if op.is_strict_value_op() || matches!(op, B::Not | B::Eq | B::Neq) => {
-            for a in args {
-                if !walk_strict_expr(ip, a, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
-                    break;
-                }
-            }
-            false
-        }
-        H::Field { record, .. } => {
-            let _ = walk_strict_expr(ip, record, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
-            false
-        }
-        H::FnApp { func, args } => {
-            // `func` is evaluated under `KeepLazy = true`, so parameters
-            // appearing inside `func` must not be eagerly forced strictly;
-            // only when `func` is trivially total without reading an eligible
-            // parameter may strict analysis continue into `args`.
-            let func_strict_total = match &*func.kind {
-                H::Var(_) => vars_defined,
-                H::Local(l) => !eligible.iter().any(|(p, _)| p == l) && known_ir.contains(l),
-                _ => false,
-            };
-            if func_strict_total {
-                for a in args {
-                    if !walk_strict_expr(ip, a, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
-                        break;
+        _ => {
+            match strict_expr_prefix(e) {
+                ExprPrefix::Single(child) => {
+                    let _ = walk_strict_expr(ip, child, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
+                    if let Some(o) = oracle.as_deref_mut() {
+                        match &*e.kind {
+                            H::If { cond, then, els } if o.is_total(cond, true) => {
+                                walk_strict_branches(ip, [then, els], vars_defined, eligible, known_ir, out, o, depth);
+                            }
+                            H::Case { arms, other: Some(other_body) } if arms.iter().all(|(g, _)| o.is_total(g, true)) => {
+                                let bodies = arms.iter().map(|(_, b)| b).chain(std::iter::once(other_body));
+                                walk_strict_branches(ip, bodies, vars_defined, eligible, known_ir, out, o, depth);
+                            }
+                            _ => {}
+                        }
                     }
                 }
-            }
-            false
-        }
-        H::Tuple(es) | H::SetEnum(es) => {
-            for x in es {
-                if !walk_strict_expr(ip, x, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
-                    break;
+                ExprPrefix::Field { record, .. } => {
+                    let _ = walk_strict_expr(ip, record, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
                 }
-            }
-            false
-        }
-        H::Record(fs) => {
-            for (_, v) in fs {
-                if !walk_strict_expr(ip, v, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
-                    break;
+                ExprPrefix::Implies(lhs) => {
+                    let _ = walk_strict_expr(ip, lhs, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
                 }
+                ExprPrefix::Builtin { op, args } if op.is_strict_value_op() || matches!(op, B::Not | B::Eq | B::Neq) => {
+                    for a in args {
+                        if !walk_strict_expr(ip, a, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
+                            break;
+                        }
+                    }
+                }
+                ExprPrefix::FnApp { func, args } => {
+                    // `func` is evaluated under `KeepLazy = true`, so parameters
+                    // appearing inside `func` must not be eagerly forced strictly;
+                    // only when `func` is trivially total without reading an eligible
+                    // parameter may strict analysis continue into `args`.
+                    let func_strict_total = match &*func.kind {
+                        H::Var(_) => vars_defined,
+                        H::Local(l) => !eligible.iter().any(|(p, _)| p == l) && known_ir.contains(l),
+                        _ => false,
+                    };
+                    if func_strict_total {
+                        for a in args {
+                            if !walk_strict_expr(ip, a, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
+                                break;
+                            }
+                        }
+                    }
+                }
+                ExprPrefix::SeqLiteral(es) => {
+                    for x in es {
+                        if !walk_strict_expr(ip, x, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
+                            break;
+                        }
+                    }
+                }
+                ExprPrefix::RecordLiteral(fs) => {
+                    for (_, v) in fs {
+                        if !walk_strict_expr(ip, v, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
+                            break;
+                        }
+                    }
+                }
+                ExprPrefix::Builtin { .. } | ExprPrefix::None => {}
             }
             false
         }
-        H::Quant { bounds, .. } | H::SetMap { bounds, .. } | H::FnConstruct { bounds, .. } if !bounds.is_empty() => {
-            let _ = walk_strict_expr(ip, &bounds[0].set, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
-            false
-        }
-        H::SetFilter { bound, .. } => {
-            let _ = walk_strict_expr(ip, &bound.set, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
-            false
-        }
-        H::Choose { set: Some(set), .. } => {
-            let _ = walk_strict_expr(ip, set, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
-            false
-        }
-        _ => false,
     };
     if done {
         return true;

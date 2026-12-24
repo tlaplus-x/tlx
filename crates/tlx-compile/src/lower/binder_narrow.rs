@@ -268,23 +268,31 @@ impl Lowerer<'_> {
     /// or have an effect, so bounding the source `SUBSET` cannot hide an error
     /// on a skipped subset.
     fn image_total(&mut self, base: &hir::Expr, vars: &BoundVars, expr: &hir::Expr, env: &LEnv, st: &St) -> bool {
-        let set = self.expr(base, env, st);
-        let Ty::Enc(_) = set.ty else { return false };
-        let Some(Shape::Set { elem, .. }) = self.shape_of(set.ty).cloned() else { return false };
-        if !self.is_bitset(set.ty) || is_composite_bitset_elem(&elem) || !crate::encoded_order::order_safe(&elem) {
-            return false;
-        }
-        // Building `{f(e) : e \in E}` pushes one element per binding; a base
-        // whose universe exceeds `-maxSetSize` can raise while constructing
-        // the image of a skipped, larger subset.
-        if elem.cardinality().is_none_or(|universe| universe > tlx_value::limits::growth_limit().max(0) as u64) {
-            return false;
-        }
-        let esid = self.sid(&elem);
-        let t = self.temp(Ty::Enc(esid));
-        let Some((env2, _)) = self.bind_elem(vars, &temp_ref(Ty::Enc(esid), t), env) else { return false };
-        let value = self.expr(expr, &env2, st);
-        self.total_filter_predicate(&value)
+        let mark = self.frame.snapshot();
+        let ok = self.with_guarded_branch(true, |this| {
+            let set = this.expr(base, env, st);
+            if this.expr_unwind {
+                return false;
+            }
+            let Ty::Enc(_) = set.ty else { return false };
+            let Some(Shape::Set { elem, .. }) = this.shape_of(set.ty).cloned() else { return false };
+            if !this.is_bitset(set.ty) || is_composite_bitset_elem(&elem) || !crate::encoded_order::order_safe(&elem) {
+                return false;
+            }
+            // Building `{f(e) : e \in E}` pushes one element per binding; a base
+            // whose universe exceeds `-maxSetSize` can raise while constructing
+            // the image of a skipped, larger subset.
+            if elem.cardinality().is_none_or(|universe| universe > tlx_value::limits::growth_limit().max(0) as u64) {
+                return false;
+            }
+            let esid = this.sid(&elem);
+            let t = this.temp(Ty::Enc(esid));
+            let Some((env2, _)) = this.bind_elem(vars, &temp_ref(Ty::Enc(esid), t), env) else { return false };
+            let value = this.expr(expr, &env2, st);
+            !this.expr_unwind && this.total_filter_predicate(&value)
+        });
+        self.frame.restore(mark);
+        ok
     }
 
     /// Resolve `e` through call-by-name bindings and pure operator calls for
@@ -373,23 +381,28 @@ impl Lowerer<'_> {
     /// `SUBSET {e \in base : pred}` as a typed iteration source, when the
     /// predicate is total on `base`'s elements.
     fn element_filter_source(&mut self, base: &hir::Expr, fb: &hir::Bound, pred: &hir::Expr, env: &LEnv, st: &St) -> Option<(Expr, Ty)> {
-        let set = self.expr(base, env, st);
-        let set = self.strip_set_witness(set);
-        let Ty::Enc(sid) = set.ty else { return None };
-        let Some(Shape::Set { elem, .. }) = self.shape_of(set.ty).cloned() else { return None };
-        if !self.is_bitset(set.ty) || is_composite_bitset_elem(&elem) || !crate::encoded_order::order_safe(&elem) {
-            return None;
-        }
-        let esid = self.sid(&elem);
-        let t = self.temp(Ty::Enc(esid));
-        let (env2, check) = self.bind_elem(&fb.vars, &temp_ref(Ty::Enc(esid), t), env)?;
-        let p = binders::checked(check, self.bool_expr(pred, &env2, st));
-        if !self.total_filter_predicate(&p) {
-            return None;
-        }
-        let filter = Expr::new(Ty::Enc(sid), ExprKind::Filter { bind: t, set, pred: p });
-        let subsets = Expr::new(Ty::Val, ExprKind::ValOp { op: B::Subset, args: vec![filter] });
-        self.subsets_source(&subsets, true)
+        self.try_speculative(|this| {
+            let set = this.expr(base, env, st);
+            if this.expr_unwind {
+                return None;
+            }
+            let set = this.strip_set_witness(set);
+            let Ty::Enc(sid) = set.ty else { return None };
+            let Some(Shape::Set { elem, .. }) = this.shape_of(set.ty).cloned() else { return None };
+            if !this.is_bitset(set.ty) || is_composite_bitset_elem(&elem) || !crate::encoded_order::order_safe(&elem) {
+                return None;
+            }
+            let esid = this.sid(&elem);
+            let t = this.temp(Ty::Enc(esid));
+            let (env2, check) = this.bind_elem(&fb.vars, &temp_ref(Ty::Enc(esid), t), env)?;
+            let p = binders::checked(check, this.with_guarded_branch(true, |this| this.bool_expr(pred, &env2, st)));
+            if this.expr_unwind || !this.total_filter_predicate(&p) {
+                return None;
+            }
+            let filter = Expr::new(Ty::Enc(sid), ExprKind::Filter { bind: t, set, pred: p });
+            let subsets = Expr::new(Ty::Val, ExprKind::ValOp { op: B::Subset, args: vec![filter] });
+            this.subsets_source(&subsets, true)
+        })
     }
 }
 

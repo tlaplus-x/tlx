@@ -770,7 +770,7 @@ impl<'a> Lowerer<'a> {
         self.expr_depth -= 1;
         if let Some(mark) = mark {
             if self.expr_unwind {
-                self.frame.restore(mark);
+                self.frame.restore_keeping_unwind(mark);
                 if let Some(x) = self.try_interp(e, env) {
                     self.expr_unwind = false;
                     return match into {
@@ -802,7 +802,7 @@ impl<'a> Lowerer<'a> {
         let out = f(self);
         self.expr_limit = prev_limit;
         if self.expr_unwind {
-            self.frame.restore(mark);
+            self.frame.restore_keeping_unwind(mark);
             if let Some(x) = self.try_interp(fallback, env) {
                 self.expr_unwind = false;
                 return Some(match into {
@@ -843,9 +843,11 @@ impl<'a> Lowerer<'a> {
             return None;
         }
         let mark = self.frame.snapshot();
+        let seen_helpers = self.calls.seen_helpers_mark();
         let res = f(self);
         if res.is_none() || self.expr_unwind {
             self.frame.restore(mark);
+            self.calls.restore_seen_helpers(seen_helpers);
             self.expr_unwind = false;
             return None;
         }

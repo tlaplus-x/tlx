@@ -93,14 +93,24 @@ impl Frame {
     /// Where the frame stands now, for a lowering step that has to decide by
     /// lowering and may then decline (`Lowerer::typed_sort_seq`).
     pub(super) fn snapshot(&self) -> FrameMark {
-        FrameMark { temps: self.temps.len(), mat: self.mat.clone() }
+        FrameMark { temps: self.temps.len(), mat: self.mat.clone(), expr_unwind: self.expr_unwind }
     }
 
-    /// Undo everything allocated or materialized since `mark`: a declined
-    /// step must leave the frame exactly as it was, or the temps nobody
-    /// reads stay in it and a materialized definition its result never uses
-    /// is still computed once per evaluation.
+    /// Undo everything allocated or materialized since `mark`, restoring
+    /// `expr_unwind` as well: a declined speculative step must leave the frame
+    /// exactly as it was, or unused temps, materialized definitions, or a
+    /// latched unwind flag would leak into the fallback.
     pub(super) fn restore(&mut self, mark: FrameMark) {
+        let unwind = mark.expr_unwind;
+        self.restore_keeping_unwind(mark);
+        self.expr_unwind = unwind;
+    }
+
+    /// Undo temps and materializations allocated since `mark` while keeping
+    /// `self.expr_unwind` intact, for unwind-boundary handlers that only clear
+    /// `expr_unwind` once `try_interp` succeeds and must propagate unwinding
+    /// upward if `try_interp` declines.
+    pub(super) fn restore_keeping_unwind(&mut self, mark: FrameMark) {
         self.temps.truncate(mark.temps);
         self.temp_ranges.retain(|t, _| (*t as usize) < mark.temps);
         self.temp_cards.retain(|t, _| (*t as usize) < mark.temps);
@@ -113,4 +123,35 @@ impl Frame {
 pub(super) struct FrameMark {
     temps: usize,
     mat: Option<Materialized>,
+    expr_unwind: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_mark_restores_expr_unwind_and_keeping_unwind_preserves_it() {
+        let mut f = Frame::default();
+        f.temps.push(Ty::Int);
+        f.temp_ranges.insert(0, (0, 10));
+        assert!(!f.expr_unwind);
+
+        let mark = f.snapshot();
+        f.temps.push(Ty::Bool);
+        f.temp_ranges.insert(1, (1, 2));
+        f.expr_unwind = true;
+        f.restore(mark);
+        assert_eq!(f.temps.len(), 1);
+        assert!(f.temp_ranges.contains_key(&0));
+        assert!(!f.temp_ranges.contains_key(&1));
+        assert!(!f.expr_unwind, "Frame::restore must clear expr_unwind set after snapshot");
+
+        let mark2 = f.snapshot();
+        f.temps.push(Ty::Val);
+        f.expr_unwind = true;
+        f.restore_keeping_unwind(mark2);
+        assert_eq!(f.temps.len(), 1);
+        assert!(f.expr_unwind, "Frame::restore_keeping_unwind must preserve active expr_unwind");
+    }
 }

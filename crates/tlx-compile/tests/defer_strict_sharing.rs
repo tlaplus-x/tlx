@@ -7,9 +7,15 @@
 //! compound thunks) scale linearly in IR size without breaking TLC's lazy
 //! deferred-error semantics or evaluation order.
 
+use std::sync::Arc;
+
 use tlx_compile::ir::Expr;
+use tlx_layout::Layout;
+use tlx_runtime::Outcome;
 use tlx_testkit::diff::{DiffReport, Harness};
-use tlx_testkit::module;
+use tlx_testkit::{module, spec};
+
+use crate::support::{assert_all_tiers_agree, assert_explore_all_backends_and_paranoid, observe_shapes};
 
 fn expr_nodes(e: &Expr) -> usize {
     let mut n = 1;
@@ -329,4 +335,208 @@ Inv == x < 2
         assert!(exec.agree > 0 && native.agree > 0, "{name}\n{}", rep.render());
         assert_eq!(exec.wrong + native.wrong, 0, "{name}\n{}", rep.render());
     }
+}
+
+fn check_keep_lazy_spec(name: &str, body: &str, cfg: &str, expect_error: bool, require_native: bool, require_outlined: Option<&str>) {
+    let src = module(name, body);
+    let base = spec::load(&src, cfg);
+    let layout = Arc::new(Layout::new(observe_shapes(&base)));
+    let interp = assert_explore_all_backends_and_paranoid(&src, cfg, &layout, name);
+    if expect_error {
+        assert!(matches!(interp.outcome, Outcome::Error(_)), "{name}: expected runtime error, got {:?}", interp.outcome);
+    } else {
+        assert_eq!(interp.outcome, Outcome::Ok, "{name}: expected Outcome::Ok, got {:?}", interp.outcome);
+    }
+    let h = Harness::with_shapes(&src, cfg, layout.vars.to_vec());
+    if let Some(fn_name) = require_outlined {
+        assert!(
+            h.typing.funcs.iter().any(|f| &*f.name == fn_name),
+            "{name}: expected `{fn_name}` to be outlined in Typing::funcs, got {:?}",
+            h.typing.funcs.iter().map(|f| f.name.as_ref()).collect::<Vec<_>>()
+        );
+    }
+    if require_native {
+        assert_all_tiers_agree(&h, name, 32, expect_error);
+    } else {
+        let rep = h.run_reachable(32);
+        rep.assert_ok(name);
+        let (ir, native) = rep.totals();
+        assert_eq!(ir.wrong + native.wrong + ir.bailout + native.bailout, 0, "{name}:\n{}", rep.render());
+        if expect_error {
+            assert!(ir.both_fail > 0, "{name}:\n{}", rep.render());
+        } else {
+            assert!(ir.agree > 0, "{name}:\n{}", rep.render());
+        }
+    }
+}
+
+#[test]
+fn outlined_functions_specialize_on_keep_lazy_and_reject_unwind() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    // 1. Outlined RECURSIVE R(k) (k = 7 > RECURSION_UNROLL) called both
+    //    strictly (`R(k).b`, compiling `FnDef(R, keep_lazy = false)`) and under
+    //    `KeepLazy` (`(R(k))["b"]`, must NOT reuse the strict `FnDef`): at
+    //    `y = 0`, `(R(k))["b"]` executes 0 TLCSet mutations and 0 div-by-zero
+    //    bailouts; at `y = 1`, `R(k).b` strictly forces field `a`.
+    let rec_both = r#"EXTENDS Integers, TLC
+VARIABLES k, y
+RECURSIVE R(_)
+R(n) ==
+    IF n = 0 THEN [a |-> [i \in {1, 2} |-> IF TLCSet(1, TLCGet(1) + 1) THEN 1 \div y ELSE 0], b |-> 42]
+    ELSE R(n - 1)
+Init == k = 7 /\ y = 1
+Next == (y = 1 /\ k' = k /\ y' = 0) \/ (y = 0 /\ k' = k /\ y' = 0)
+Inv ==
+    /\ (y = 0 \/ (TLCSet(1, 0) /\ R(k).b = 42 /\ TLCGet(1) = 2))
+    /\ TLCSet(1, 0)
+    /\ (R(k))["b"] = 42
+    /\ TLCGet(1) = 0
+"#;
+    check_keep_lazy_spec("OutlinedRecKeepLazy", rec_both, cfg, false, false, Some("R"));
+
+    // 2. Strict `R(k).b` at `y = 0` MUST force field `a` and raise div-by-zero.
+    let rec_strict_err = r#"EXTENDS Integers
+VARIABLES k, y
+RECURSIVE R(_)
+R(n) ==
+    IF n = 0 THEN [a |-> [i \in {1, 2} |-> 1 \div y], b |-> 42]
+    ELSE R(n - 1)
+Init == k = 7 /\ y = 1
+Next == y = 1 /\ k' = k /\ y' = 0
+Inv == R(k).b = 42
+"#;
+    check_keep_lazy_spec("OutlinedRecStrictErr", rec_strict_err, cfg, true, true, Some("R"));
+
+    // 3. >= 24-node pure non-recursive helper outlined strictly for `BigH(k).b`
+    //    must not be reused under `(BigH(k))["b"]` (`keep_lazy = true`), so
+    //    `y = 0` executes 0 bailouts on `(BigH(k))["b"]` while strict `BigH(k).b`
+    //    still compiles into `Typing::funcs`.
+    let helper_both = r#"EXTENDS Integers
+VARIABLES k, y
+BigH(n) ==
+    LET t1 == (n + 1) + (n + 2)
+        t2 == (t1 + 3) + (t1 + 4)
+        t3 == (t2 + 5) + (t2 + 6)
+        t4 == (t3 + 7) + (t3 + 8)
+    IN [a |-> [i \in {1, 2} |-> (i + t4) \div y], b |-> IF t4 > 0 THEN 42 ELSE 0]
+Init == k = 7 /\ y = 1
+Next == (y = 1 /\ k' = k /\ y' = 0) \/ (y = 0 /\ k' = k /\ y' = 0)
+Inv ==
+    /\ (y = 0 \/ (BigH(k).b = 42 /\ BigH(k + 1).b = 42))
+    /\ (BigH(k))["b"] = 42
+"#;
+    check_keep_lazy_spec("OutlinedHelperKeepLazy", helper_both, cfg, false, false, Some("BigH"));
+
+    // 4. Syntactic perturbations: tuple receiver `(RTup(k))[2]` and 2-param
+    //    `RECURSIVE R2(k, extra)` called under both strict and KeepLazy modes.
+    let tuple_pert = r#"EXTENDS Integers, Sequences, TLC
+VARIABLES k, y
+RECURSIVE RTup(_)
+RTup(n) ==
+    IF n = 0 THEN <<[i \in {1, 2} |-> IF TLCSet(1, TLCGet(1) + 1) THEN 1 \div y ELSE 0], 42>>
+    ELSE RTup(n - 1)
+Init == k = 7 /\ y = 1
+Next == (y = 1 /\ k' = k /\ y' = 0) \/ (y = 0 /\ k' = k /\ y' = 0)
+Inv ==
+    /\ (y = 0 \/ (TLCSet(1, 0) /\ Len(RTup(k)) = 2 /\ TLCGet(1) = 2))
+    /\ TLCSet(1, 0)
+    /\ (RTup(k))[2] = 42
+    /\ TLCGet(1) = 0
+"#;
+    check_keep_lazy_spec("OutlinedTupleKeepLazy", tuple_pert, cfg, false, false, Some("RTup"));
+
+    let two_param_pert = r#"EXTENDS Integers, TLC
+VARIABLES k, y
+RECURSIVE R2(_, _)
+R2(n, extra) ==
+    IF n = 0 THEN [a |-> [i \in {1, 2} |-> IF TLCSet(1, TLCGet(1) + 1) THEN 1 \div y ELSE 0], b |-> 42 + extra]
+    ELSE R2(n - 1, extra)
+Init == k = 7 /\ y = 1
+Next == (y = 1 /\ k' = k /\ y' = 0) \/ (y = 0 /\ k' = k /\ y' = 0)
+Inv ==
+    /\ (y = 0 \/ (TLCSet(1, 0) /\ R2(k, 10).b = 52 /\ TLCGet(1) = 2))
+    /\ TLCSet(1, 0)
+    /\ (R2(k, 10))["b"] = 52
+    /\ TLCGet(1) = 0
+"#;
+    check_keep_lazy_spec("OutlinedTwoParamKeepLazy", two_param_pert, cfg, false, false, Some("R2"));
+
+    // 5. Total outlined recursive function under `(RTotal(k))["b"]` still
+    //    compiles natively into `Typing::funcs`.
+    let total_rec = r#"EXTENDS Integers
+VARIABLES k, y
+RECURSIVE RTotal(_)
+RTotal(n) ==
+    IF n = 0 THEN [a |-> [i \in {1, 2} |-> i + y], b |-> 42]
+    ELSE RTotal(n - 1)
+Init == k = 7 /\ y = 0
+Next == y < 2 /\ k' = k /\ y' = y + 1
+Inv == (RTotal(k))["b"] = 42
+"#;
+    check_keep_lazy_spec("OutlinedTotalKeepLazy", total_rec, cfg, false, true, Some("RTotal"));
+
+    // 6. Unwind-boundary preservation: `EXCEPT` RHS with `KeepLazy` receiver
+    //    referencing `@` (`[g EXCEPT ![1] = (F(@))[2]]`) where `try_interp`
+    //    declines inside `lower_fn_receiver` must keep `expr_unwind = true`
+    //    until the outer `with_root_expr_guard` boundary.
+    let except_lazy_at = r#"EXTENDS Integers
+VARIABLE g
+F(v) == [i \in {1, 2} |-> IF i = 1 THEN 1 \div 0 ELSE v + 1]
+Init == g = [i \in {1} |-> 0]
+Next == g[1] < 2 /\ g' = [g EXCEPT ![1] = (F(@))[2]]
+Inv == g[1] <= 2
+"#;
+    check_keep_lazy_spec("ExceptKeepLazyAtUnwind", except_lazy_at, cfg, false, false, None);
+
+    // 7. Primed partial function application `PartialFn'[1]` must inline
+    //    lazily (never forcing the unapplied point `2 -> 1 \div 0`) while
+    //    evaluating its body in the primed state and staying native.
+    let primed_partial_fn = r#"EXTENDS Integers
+VARIABLE x
+PartialFn == [i \in {1, 2} |-> IF i = 1 THEN x ELSE 1 \div 0]
+Init == x = 0
+Next == x < 2 /\ x' = x + 1 /\ PartialFn'[1] = x + 1
+Inv == x <= 2
+"#;
+    check_keep_lazy_spec("PrimedPartialFnApp", primed_partial_fn, cfg, false, true, None);
+
+    // 8. `SortSeq(q, Cmp)[1]` propagates `keep_lazy = true` into the insertion
+    //    comparator frame (`build_sort_fns`), so `Item(a).key` does not select
+    //    a strict `Item` specialization and force its unused `cost` field
+    //    (both standalone with `Shape::Seq` and alongside a strict
+    //    `SortSeq(q, Cmp)` call in the same spec), while the strict
+    //    `SortSeq(q, Cmp)` control still compiles natively and raises
+    //    div-by-zero.
+    let sort_seq_lazy = r#"EXTENDS Integers, Sequences, TLC
+VARIABLES q, y
+Item(a) == [key |-> a, cost |-> [i \in {1, 2} |-> a \div (y - i)]]
+Cmp(a, b) == Item(a).key < Item(b).key
+Init == q \in {<<2, 1>>, <<1>>} /\ y = 1
+Next == y = 1 /\ y' = 2 /\ q' = q
+Inv == SortSeq(q, Cmp)[1] = 1
+"#;
+    check_keep_lazy_spec("SortSeqKeepLazy", sort_seq_lazy, cfg, false, false, None);
+
+    let sort_seq_mixed = r#"EXTENDS Integers, Sequences, TLC
+VARIABLES q, y
+Item(a) == [key |-> a, cost |-> [i \in {1, 2} |-> a \div (y - i)]]
+Cmp(a, b) == Item(a).key < Item(b).key
+Init == q \in {<<2, 1>>, <<1>>} /\ y = 1
+Next == (y = 1 /\ y' = 2 /\ q' = q) \/ (y = 2 /\ y' = 3 /\ q' = q)
+Inv ==
+    /\ (y < 3 \/ SortSeq(q, Cmp) = IF Len(q) = 2 THEN <<1, 2>> ELSE <<1>>)
+    /\ SortSeq(q, Cmp)[1] = 1
+"#;
+    check_keep_lazy_spec("SortSeqKeepLazyMixed", sort_seq_mixed, cfg, false, false, Some("SortSeq.sort"));
+
+    let sort_seq_strict_err = r#"EXTENDS Integers, Sequences, TLC
+VARIABLES q, y
+Item(a) == [key |-> a, cost |-> [i \in {1, 2} |-> a \div (y - i)]]
+Cmp(a, b) == Item(a).key < Item(b).key
+Init == q \in {<<2, 1>>, <<1>>} /\ y = 1
+Next == y = 1 /\ y' = 2 /\ q' = q
+Inv == Len(q) < 2 \/ SortSeq(q, Cmp) = <<1, 2>>
+"#;
+    check_keep_lazy_spec("SortSeqStrictErr", sort_seq_strict_err, cfg, true, true, Some("SortSeq.sort"));
 }

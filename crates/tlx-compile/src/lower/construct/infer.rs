@@ -36,65 +36,55 @@ impl Lowerer<'_> {
         if keep_lazy && (self.volatile_expr(body, env) || self.expr_makes_strings(body, env)) {
             return None;
         }
-        let mark = self.frame.snapshot();
-        let mut xs = Vec::new();
-        for k in &dom {
-            let Some(env2) = binders::bind_const(&b.vars, k, env) else {
-                self.frame.restore(mark);
+        self.try_speculative(|this| {
+            let mut xs = Vec::new();
+            for k in &dom {
+                let env2 = binders::bind_const(&b.vars, k, env)?;
+                // Eager full-domain construction always materializes `body` strictly;
+                // under `keep_lazy`, require every point to be provably total and
+                // free of lazy callables so partial functions fall back lazily.
+                let x = this.with_keep_lazy(false, |this| this.expr(body, &env2, st));
+                if this.expr_unwind {
+                    return None;
+                }
+                if x.ty == Ty::Val && !matches!(&*x.kind, ExprKind::Const(_)) {
+                    return None;
+                }
+                if keep_lazy && (!this.total_filter_predicate(&x) || matches!(&*x.kind, ExprKind::Const(v) if v.has_lazy_callable())) {
+                    return None;
+                }
+                xs.push(x);
+            }
+            let range = this.common_shape(&mut xs)?;
+            if keep_lazy && !this.preserves_lazy_into(body, env, &range, st) {
                 return None;
+            }
+            let rsid = this.sid(&range);
+            if SlotLayout::of(&range).array_words(dom.len()) > 1 << 12 {
+                return None;
+            }
+            let parts: Vec<Expr> = xs.into_iter().map(|x| this.coerce_enc(x, rsid)).collect();
+            if parts.iter().any(|p| matches!(&*p.kind, ExprKind::Convert(_)) && p.ty == Ty::Enc(rsid) && !this.is_scalar_conv(p)) {
+                return None;
+            }
+            let shape = match dv {
+                Value::Interval(1, _) => Shape::Tuple(vec![range; dom.len()].into()),
+                Value::Interval(..) => Shape::Fcn {
+                    dom: dom.into(),
+                    range: Box::new(range),
+                    witness: tlx_layout::FcnWitness::Interval,
+                    key_variants: Arc::from([]),
+                },
+                _ => Shape::Fcn {
+                    dom: dom.into(),
+                    range: Box::new(range),
+                    witness: tlx_layout::FcnWitness::Enumerated,
+                    key_variants: Arc::from([]),
+                },
             };
-            // Eager full-domain construction always materializes `body` strictly;
-            // under `keep_lazy`, require every point to be provably total and
-            // free of lazy callables so partial functions fall back lazily.
-            let x = self.with_keep_lazy(false, |this| this.expr(body, &env2, st));
-            if self.expr_unwind {
-                return None;
-            }
-            if x.ty == Ty::Val && !matches!(&*x.kind, ExprKind::Const(_)) {
-                self.frame.restore(mark);
-                return None;
-            }
-            if keep_lazy && (!self.total_filter_predicate(&x) || matches!(&*x.kind, ExprKind::Const(v) if v.has_lazy_callable())) {
-                self.frame.restore(mark);
-                return None;
-            }
-            xs.push(x);
-        }
-        let Some(range) = self.common_shape(&mut xs) else {
-            self.frame.restore(mark);
-            return None;
-        };
-        if keep_lazy && !self.preserves_lazy_into(body, env, &range, st) {
-            self.frame.restore(mark);
-            return None;
-        }
-        let rsid = self.sid(&range);
-        if SlotLayout::of(&range).array_words(dom.len()) > 1 << 12 {
-            self.frame.restore(mark);
-            return None;
-        }
-        let parts: Vec<Expr> = xs.into_iter().map(|x| self.coerce_enc(x, rsid)).collect();
-        if parts.iter().any(|p| matches!(&*p.kind, ExprKind::Convert(_)) && p.ty == Ty::Enc(rsid) && !self.is_scalar_conv(p)) {
-            self.frame.restore(mark);
-            return None;
-        }
-        let shape = match dv {
-            Value::Interval(1, _) => Shape::Tuple(vec![range; dom.len()].into()),
-            Value::Interval(..) => Shape::Fcn {
-                dom: dom.into(),
-                range: Box::new(range),
-                witness: tlx_layout::FcnWitness::Interval,
-                key_variants: Arc::from([]),
-            },
-            _ => Shape::Fcn {
-                dom: dom.into(),
-                range: Box::new(range),
-                witness: tlx_layout::FcnWitness::Enumerated,
-                key_variants: Arc::from([]),
-            },
-        };
-        let sid = self.sid(&shape);
-        Some(self.pack_shape(sid, parts))
+            let sid = this.sid(&shape);
+            Some(this.pack_shape(sid, parts))
+        })
     }
 
     /// A tuple / record literal without a target encoding: its components
@@ -102,71 +92,73 @@ impl Lowerer<'_> {
     /// (tuples) a boxed tuple of the lowered components.
     pub(in crate::lower) fn typed_product(&mut self, comps: &[(Option<Sym>, hir::Expr)], env: &LEnv, st: &St) -> Option<Expr> {
         let is_record = comps.first()?.0.is_some();
-        let mut xs: Vec<Expr> = Vec::new();
-        for (_, e) in comps {
-            let x = self.expr(e, env, st);
-            if is_record && x.ty == Ty::Val && !matches!(&*x.kind, ExprKind::Const(_)) {
+        self.try_speculative(|this| {
+            let mut xs: Vec<Expr> = Vec::new();
+            for (_, e) in comps {
+                let x = this.expr(e, env, st);
+                if this.expr_unwind || (is_record && x.ty == Ty::Val && !matches!(&*x.kind, ExprKind::Const(_))) {
+                    return None;
+                }
+                xs.push(x);
+            }
+            let mut shapes = Vec::new();
+            let mut parts = Vec::new();
+            let mut typed = true;
+            for x in &xs {
+                let sh = match x.ty {
+                    Ty::Enc(s) => Some(this.typing.shape(s).clone()),
+                    Ty::Bool => Some(Shape::Bool),
+                    // An integer of unknown range in a record: any TLC integer
+                    // (e.g. the numerators of DyadicRationals sums, whose
+                    // inferred ranges multiply). Records have no boxed fallback.
+                    Ty::Int => match this.int_range(x) {
+                        Some((lo, hi)) => Some(Shape::Int { lo, hi }),
+                        None if is_record => Some(Shape::Int { lo: i32::MIN as i64, hi: i32::MAX as i64 }),
+                        None => None,
+                    },
+                    // A constant component: a shape holding it (preferably one
+                    // of the state's atom universes).
+                    Ty::Val => match &*x.kind {
+                        ExprKind::Const(v) => this.fit_shape(std::slice::from_ref(v)),
+                        _ => None,
+                    },
+                };
+                match sh {
+                    Some(sh) => {
+                        let sid = this.sid(&sh);
+                        parts.push(this.coerce_enc(x.clone(), sid));
+                        shapes.push(sh);
+                    }
+                    None => typed = false,
+                }
+            }
+            if !typed {
+                return (!is_record).then(|| Expr::new(Ty::Val, ExprKind::Tuple(xs.into_iter().map(to_val).collect())));
+            }
+            if !is_record {
+                let sid = this.sid(&Shape::Tuple(shapes.into()));
+                return Some(this.pack_shape(sid, parts));
+            }
+            // Records: fields in name order (the evaluation order of the
+            // literal is kept by binding the components first).
+            let names: Vec<Sym> = comps.iter().map(|(n, _)| n.unwrap()).collect();
+            let mut order: Vec<usize> = (0..names.len()).collect();
+            order.sort_by_key(|&i| names[i]);
+            if order.windows(2).any(|w| names[w[0]] == names[w[1]]) {
                 return None;
             }
-            xs.push(x);
-        }
-        let mut shapes = Vec::new();
-        let mut parts = Vec::new();
-        let mut typed = true;
-        for x in &xs {
-            let sh = match x.ty {
-                Ty::Enc(s) => Some(self.typing.shape(s).clone()),
-                Ty::Bool => Some(Shape::Bool),
-                // An integer of unknown range in a record: any TLC integer
-                // (e.g. the numerators of DyadicRationals sums, whose
-                // inferred ranges multiply). Records have no boxed fallback.
-                Ty::Int => match self.int_range(x) {
-                    Some((lo, hi)) => Some(Shape::Int { lo, hi }),
-                    None if is_record => Some(Shape::Int { lo: i32::MIN as i64, hi: i32::MAX as i64 }),
-                    None => None,
-                },
-                // A constant component: a shape holding it (preferably one
-                // of the state's atom universes).
-                Ty::Val => match &*x.kind {
-                    ExprKind::Const(v) => self.fit_shape(std::slice::from_ref(v)),
-                    _ => None,
-                },
-            };
-            match sh {
-                Some(sh) => {
-                    let sid = self.sid(&sh);
-                    parts.push(self.coerce_enc(x.clone(), sid));
-                    shapes.push(sh);
-                }
-                None => typed = false,
+            let mut binds = Vec::new();
+            let mut shared = Vec::new();
+            for p in parts {
+                let (p, b) = this.share(p);
+                binds.push(b);
+                shared.push(p);
             }
-        }
-        if !typed {
-            return (!is_record).then(|| Expr::new(Ty::Val, ExprKind::Tuple(xs.into_iter().map(to_val).collect())));
-        }
-        if !is_record {
-            let sid = self.sid(&Shape::Tuple(shapes.into()));
-            return Some(self.pack_shape(sid, parts));
-        }
-        // Records: fields in name order (the evaluation order of the
-        // literal is kept by binding the components first).
-        let names: Vec<Sym> = comps.iter().map(|(n, _)| n.unwrap()).collect();
-        let mut order: Vec<usize> = (0..names.len()).collect();
-        order.sort_by_key(|&i| names[i]);
-        if order.windows(2).any(|w| names[w[0]] == names[w[1]]) {
-            return None;
-        }
-        let mut binds = Vec::new();
-        let mut shared = Vec::new();
-        for p in parts {
-            let (p, b) = self.share(p);
-            binds.push(b);
-            shared.push(p);
-        }
-        let fields: Vec<(Sym, Shape)> = order.iter().map(|&i| (names[i], shapes[i].clone())).collect();
-        let sid = self.sid(&Shape::Record(fields.into()));
-        let body = self.pack_shape(sid, order.iter().map(|&i| shared[i].clone()).collect());
-        Some(let_in(binds.into_iter().rev().flatten(), body))
+            let fields: Vec<(Sym, Shape)> = order.iter().map(|&i| (names[i], shapes[i].clone())).collect();
+            let sid = this.sid(&Shape::Record(fields.into()));
+            let body = this.pack_shape(sid, order.iter().map(|&i| shared[i].clone()).collect());
+            Some(let_in(binds.into_iter().rev().flatten(), body))
+        })
     }
 
     /// `[x \in lo..hi |-> body]` with computed bounds of known ranges: a map
@@ -188,72 +180,54 @@ impl Lowerer<'_> {
         if keep_lazy && (self.volatile_expr(body, env) || self.expr_makes_strings(body, env)) {
             return None;
         }
-        let mark = self.frame.snapshot();
-        let s = self.expr(set, env, st);
-        if self.expr_unwind {
-            return None;
-        }
-        let ExprKind::ValOp { op: B::DotDot, args } = &*s.kind else {
-            self.frame.restore(mark);
-            return None;
-        };
-        if self.ip.is_builtin_overridden(B::DotDot) {
-            self.frame.restore(mark);
-            return None;
-        }
-        let (Ok(lo), Ok(hi)) = (self.as_int(args[0].clone()), self.as_int(args[1].clone())) else {
-            self.frame.restore(mark);
-            return None;
-        };
-        let (Some((klo, _)), Some((_, khi))) = (self.int_range(&lo), self.int_range(&hi)) else {
-            self.frame.restore(mark);
-            return None;
-        };
-        if khi < klo || khi - klo >= 1024 {
-            self.frame.restore(mark);
-            return None;
-        }
-        // The range encoding of the body, for a key of the possible range.
-        let t = self.temp(Ty::Int);
-        self.temp_ranges.insert(t, (klo, khi));
-        let probe = self.with_keep_lazy(false, |this| this.expr(body, &env.bind(l, LBind::Ir(temp_ref(Ty::Int, t))), st));
-        if self.expr_unwind {
-            return None;
-        }
-        if keep_lazy && !self.total_filter_predicate(&probe) {
-            self.frame.restore(mark);
-            return None;
-        }
-        let range = match probe.ty {
-            Ty::Enc(sid) => self.typing.shape(sid).clone(),
-            Ty::Bool => Shape::Bool,
-            Ty::Int => {
-                let Some((a, b)) = self.int_range(&probe) else {
-                    self.frame.restore(mark);
-                    return None;
-                };
-                Shape::Int { lo: a, hi: b }
-            }
-            Ty::Val => {
-                self.frame.restore(mark);
+        self.try_speculative(|this| {
+            let s = this.expr(set, env, st);
+            if this.expr_unwind {
                 return None;
             }
-        };
-        let sid = self.sid(&Shape::Map {
-            key: Box::new(Shape::Int { lo: klo, hi: khi }),
-            range: Box::new(range.clone()),
-            max_card: (khi - klo + 1) as usize,
-            witness: tlx_layout::FcnWitness::Interval,
-        });
-        if self.words(sid) > 1 << 12 || !self.preserves_lazy_into(body, env, &range, st) {
-            self.frame.restore(mark);
-            return None;
-        }
-        let out = self.map_build_into(bounds, body, env, st, sid);
-        if out.is_none() && !self.expr_unwind {
-            self.frame.restore(mark);
-        }
-        out
+            let ExprKind::ValOp { op: B::DotDot, args } = &*s.kind else { return None };
+            if this.ip.is_builtin_overridden(B::DotDot) {
+                return None;
+            }
+            let (Ok(lo), Ok(hi)) = (this.as_int(args[0].clone()), this.as_int(args[1].clone())) else {
+                return None;
+            };
+            let (Some((klo, _)), Some((_, khi))) = (this.int_range(&lo), this.int_range(&hi)) else {
+                return None;
+            };
+            if khi < klo || khi - klo >= 1024 {
+                return None;
+            }
+            // The range encoding of the body, for a key of the possible range.
+            let t = this.temp(Ty::Int);
+            this.temp_ranges.insert(t, (klo, khi));
+            let probe = this.with_keep_lazy(false, |this| this.expr(body, &env.bind(l, LBind::Ir(temp_ref(Ty::Int, t))), st));
+            if this.expr_unwind {
+                return None;
+            }
+            if keep_lazy && !this.total_filter_predicate(&probe) {
+                return None;
+            }
+            let range = match probe.ty {
+                Ty::Enc(sid) => this.typing.shape(sid).clone(),
+                Ty::Bool => Shape::Bool,
+                Ty::Int => {
+                    let (a, b) = this.int_range(&probe)?;
+                    Shape::Int { lo: a, hi: b }
+                }
+                Ty::Val => return None,
+            };
+            let sid = this.sid(&Shape::Map {
+                key: Box::new(Shape::Int { lo: klo, hi: khi }),
+                range: Box::new(range.clone()),
+                max_card: (khi - klo + 1) as usize,
+                witness: tlx_layout::FcnWitness::Interval,
+            });
+            if this.words(sid) > 1 << 12 || !this.preserves_lazy_into(body, env, &range, st) {
+                return None;
+            }
+            this.map_build_into(bounds, body, env, st, sid)
+        })
     }
 
     /// `[x \in S |-> body]` over a runtime encoded bitset `S` with an
@@ -311,7 +285,7 @@ impl Lowerer<'_> {
         if !self.preserves_lazy_into(body, env, &range, st) {
             return None;
         }
-        self.map_build_into(bounds, body, env, st, sid)
+        self.try_speculative(|this| this.map_build_into(bounds, body, env, st, sid))
     }
 
     /// A conversion into an encoding that compiled code performs natively

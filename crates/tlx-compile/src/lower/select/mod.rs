@@ -308,7 +308,7 @@ impl Lowerer<'_> {
             return Ok(f);
         }
         if let Some(mark) = mark {
-            self.frame.restore(mark);
+            self.frame.restore_keeping_unwind(mark);
             let app = hir::Expr::new(H::FnApp { func: func.clone(), args: args.to_vec() }, func.span);
             if let Some(x) = self.try_interp(&app, env) {
                 self.expr_unwind = false;

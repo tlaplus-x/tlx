@@ -12,9 +12,8 @@ use tlx_sema::hir::{self, DefKind, ExprKind as H, LocalId, OpRef, QuantKind};
 
 use super::super::calls::{DemandCtx, ParamDemand, ParamDemandKey};
 use super::super::expr::SetMode;
-use super::super::{temp_ref, LBind, LEnv, Lowerer, St};
+use super::super::{LEnv, Lowerer, St};
 use super::{env_key, lhs_may_target_with_params};
-use crate::ir::{Expr, ExprKind, Temp};
 
 /// Target of a syntactic set-mode demand check.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -242,103 +241,20 @@ fn with_extended_params<R>(outer: &[LocalId], inner: &[LocalId], f: impl FnOnce(
 const SET_MODE_DEPTH: usize = 8;
 
 impl Lowerer<'_> {
-    /// LET definitions that are used more than once and whose value cannot
-    /// depend on the next state, computed once at the LET: the extended
-    /// environment and the temp bindings (in order). When `expr_mode` is
-    /// `Some(mode)` (pure expression position, never an action statement),
-    /// each cached 0-arity LET is lowered under the loosest `SetMode` allowed
-    /// by all of its syntactic uses (`Exact < ActionIter < SetExt`).
-    pub(in crate::lower) fn let_temps(
-        &mut self,
-        defs: &[hir::DefId],
-        body: &hir::Expr,
-        env: &LEnv,
-        st: &St,
-        expr_mode: Option<SetMode>,
-    ) -> (LEnv, Vec<(Temp, Expr)>) {
-        self.let_temps_in(defs, body, env, st, expr_mode.map(DemandCtx::Expr))
-    }
-
-    /// Statement-position counterpart to [`Self::let_temps`] (`go`, `H::Let`),
-    /// propagating `SetMode::ActionIter` / `SetMode::SetExt` across action
-    /// quantifiers, unassigned `\in` bounds, guards, and helper calls while
-    /// keeping value-escaping / assignment uses in `SetMode::Exact`.
-    pub(in crate::lower) fn let_temps_stmt(
-        &mut self,
-        defs: &[hir::DefId],
-        body: &hir::Expr,
-        env: &LEnv,
-        st: &St,
-    ) -> (LEnv, Vec<(Temp, Expr)>) {
-        self.let_temps_in(defs, body, env, st, Some(DemandCtx::Stmt))
-    }
-
-    fn let_temps_in(
-        &mut self,
-        defs: &[hir::DefId],
-        body: &hir::Expr,
-        env: &LEnv,
-        st: &St,
-        ctx: Option<DemandCtx>,
-    ) -> (LEnv, Vec<(Temp, Expr)>) {
-        let mut env2 = env.clone();
-        let mut lets = Vec::new();
-        if self.primed || self.keep_lazy {
-            return (env2, lets);
-        }
-        let mut cacheable = Vec::new();
-        for (idx, d) in defs.iter().enumerate() {
-            if !self.ip.is_let_cacheable(*d) {
-                continue;
-            }
-            let mut uses = tlx_sema::visit::zero_ary_def_uses(&self.ip.prog, body, *d);
-            for o in defs {
-                uses += tlx_sema::visit::zero_ary_def_uses_in_def(&self.ip.prog, *o, *d);
-            }
-            if uses >= 2 {
-                cacheable.push((idx, *d));
-            }
-        }
-        if cacheable.is_empty() {
-            return (env2, lets);
-        }
-        let let_modes = ctx.map(|c| {
-            let q = DemandQuery {
-                target: ExtTarget::Local(LocalId(0)),
-                env,
-                active_stack: None,
-                solve: None,
-                action_params: &[],
-                st,
-                in_stmt_ctx: c == DemandCtx::Stmt,
-                depth: SET_MODE_DEPTH,
-            };
-            self.let_set_modes(defs, body, c, q)
-        });
-        for (idx, d) in cacheable {
-            let hir::DefKind::Op(b) = &self.ip.prog.defs[d.idx()].kind else { continue };
-            let b = b.clone();
-            if (self.is_const_table_spine(&b, &env2, st) || matches!(&*b.kind, H::FnConstruct { .. }))
-                && !self.hir_volatile(&b, &env2, 0)
-                && self.let_def_all_projected(d, defs, body)
-            {
-                continue;
-            }
-            let mode = let_modes.as_ref().map_or(SetMode::Exact, |ms| ms[idx]);
-            let v = self.expr_with_mode(&b, &env2, st, mode);
-            if self.expr_unwind {
-                return (env2, lets);
-            }
-            if matches!(&*v.kind, ExprKind::Const(_) | ExprKind::ConstWords(_)) {
-                env2 = env2.bind(tlx_eval::env::let_cache_key(d), LBind::Ir(v));
-                continue;
-            }
-            let t = self.temp(v.ty);
-            self.note_temp(t, &v);
-            env2 = env2.bind(tlx_eval::env::let_cache_key(d), LBind::Ir(temp_ref(v.ty, t)));
-            lets.push((t, v));
-        }
-        (env2, lets)
+    /// Entry point for [`super::let_hoist`] to compute per-definition `SetMode`
+    /// demands for `LET defs IN body` under `ctx`.
+    pub(super) fn let_set_modes_for(&self, defs: &[hir::DefId], body: &hir::Expr, env: &LEnv, st: &St, ctx: DemandCtx) -> Vec<SetMode> {
+        let q = DemandQuery {
+            target: ExtTarget::Local(LocalId(0)),
+            env,
+            active_stack: None,
+            solve: None,
+            action_params: &[],
+            st,
+            in_stmt_ctx: ctx == DemandCtx::Stmt,
+            depth: SET_MODE_DEPTH,
+        };
+        self.let_set_modes(defs, body, ctx, q)
     }
 
     /// For a state-level operator `d(params) == body` whose return value is

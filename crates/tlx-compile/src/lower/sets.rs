@@ -320,99 +320,108 @@ impl Lowerer<'_> {
 
     /// `{x \in S : P}` over an encoded `S` (not a bitset of composites).
     pub(super) fn typed_filter(&mut self, bound: &hir::Bound, pred: &hir::Expr, env: &LEnv, st: &St, mode: expr::SetMode) -> Option<Expr> {
-        let extensional = mode.is_extensional();
-        let set = self.expr(&bound.set, env, st);
-        // Quorum filters over a small powerset: retain the subset's bitset
-        // type, so later quantification does not box every voter. The
-        // element encoding admits the full base universe (its rank is the
-        // bitmask), even if the observed set cardinality was smaller.
-        if extensional {
-            if let Some((_, ety)) = self.subsets_source(&set, true) {
-                let Shape::Set { elem, .. } = self.shape_of(ety)?.clone() else { return None };
-                let universe = bitset_universe(&elem)?;
-                let subset = Shape::Set { elem, max_card: usize::try_from(universe).ok()?, witness: tlx_layout::SetWitness::Enumerated };
-                let count = subset.cardinality()?;
-                // Same inferred-universe budget as computed interval filters;
-                // a lazy powerset filter whose universe exceeds `-maxSetSize`
-                // stays boxed so the surrounding expression decides whether to
-                // materialize or stream it.
-                if count > 4096 || count as i64 > tlx_value::limits::growth_limit() {
+        self.try_speculative(|this| {
+            let extensional = mode.is_extensional();
+            let set = this.expr(&bound.set, env, st);
+            if this.expr_unwind {
+                return None;
+            }
+            // Quorum filters over a small powerset: retain the subset's bitset
+            // type, so later quantification does not box every voter. The
+            // element encoding admits the full base universe (its rank is the
+            // bitmask), even if the observed set cardinality was smaller.
+            if extensional {
+                if let Some((_, ety)) = this.subsets_source(&set, true) {
+                    let Shape::Set { elem, .. } = this.shape_of(ety)?.clone() else { return None };
+                    let universe = bitset_universe(&elem)?;
+                    let subset =
+                        Shape::Set { elem, max_card: usize::try_from(universe).ok()?, witness: tlx_layout::SetWitness::Enumerated };
+                    let count = subset.cardinality()?;
+                    // Same inferred-universe budget as computed interval filters;
+                    // a lazy powerset filter whose universe exceeds `-maxSetSize`
+                    // stays boxed so the surrounding expression decides whether to
+                    // materialize or stream it.
+                    if count > 4096 || count as i64 > tlx_value::limits::growth_limit() {
+                        return None;
+                    }
+                    let sid = this.sid(&Shape::Set {
+                        elem: Box::new(subset.clone()),
+                        max_card: count as usize,
+                        witness: tlx_layout::SetWitness::Enumerated,
+                    });
+                    let mapped = this.set_filter_into(bound, pred, &subset, env, st, sid)?;
+                    // SUBSET filters are lazy. Materialize only a total predicate:
+                    // no errors or effects may appear beyond an early quantifier hit.
+                    return this.total_map_set_cond(&mapped).then_some(mapped);
+                }
+            }
+            if let ExprKind::Const(v) = &*set.kind {
+                let reducible = tlx_value::ops::is_reducible(v);
+                if !typed::const_preserves_lazy(v, mode) || (!extensional && !reducible) {
                     return None;
                 }
-                let sid = self.sid(&Shape::Set {
-                    elem: Box::new(subset.clone()),
-                    max_card: count as usize,
+                // A filter over a constant set: a bitset over its universe.
+                let enc = this.const_bitset(v)?;
+                let Ty::Enc(sid) = enc.ty else { return None };
+                let Some(Shape::Set { elem, max_card, .. }) = this.shape_of(enc.ty).cloned() else { return None };
+                if !reducible && max_card as i64 > tlx_value::limits::growth_limit() {
+                    return None;
+                }
+                let mapped = this.set_filter_into(bound, pred, &elem, env, st, sid)?;
+                if !reducible {
+                    if !this.total_map_set_cond(&mapped) {
+                        return None;
+                    }
+                    return Some(mapped);
+                }
+                return Some(this.within_set_bound(mapped));
+            }
+            if let ExprKind::ValOp { op: B::DotDot, args } = &*set.kind {
+                // A filter over a computed interval: a bitset over the integers
+                // the bounds can take.
+                if this.ip.is_builtin_overridden(B::DotDot) {
+                    return None;
+                }
+                let (lo, hi) = (this.as_int(args[0].clone()).ok()?, this.as_int(args[1].clone()).ok()?);
+                let (lo, hi) = (this.int_range(&lo)?.0, this.int_range(&hi)?.1);
+                if hi < lo || hi - lo >= 4096 {
+                    return None;
+                }
+                let elem = Shape::Int { lo, hi };
+                let sid = this.sid(&Shape::Set {
+                    elem: Box::new(elem.clone()),
+                    max_card: (hi - lo + 1) as usize,
                     witness: tlx_layout::SetWitness::Enumerated,
                 });
-                let mapped = self.set_filter_into(bound, pred, &subset, env, st, sid)?;
-                // SUBSET filters are lazy. Materialize only a total predicate:
-                // no errors or effects may appear beyond an early quantifier hit.
-                return self.total_map_set_cond(&mapped).then_some(mapped);
+                return this.set_filter_into(bound, pred, &elem, env, st, sid).map(|m| this.within_set_bound(m));
             }
-        }
-        if let ExprKind::Const(v) = &*set.kind {
-            let reducible = tlx_value::ops::is_reducible(v);
-            if !typed::const_preserves_lazy(v, mode) || (!extensional && !reducible) {
+            let (set, lazy_domain) = match set.ty {
+                Ty::Enc(_) => (set, false),
+                _ if extensional => (this.expr_with_mode(&bound.set, env, st, mode), true),
+                _ => return None,
+            };
+            if this.expr_unwind {
                 return None;
             }
-            // A filter over a constant set: a bitset over its universe.
-            let enc = self.const_bitset(v)?;
-            let Ty::Enc(sid) = enc.ty else { return None };
-            let Some(Shape::Set { elem, max_card, .. }) = self.shape_of(enc.ty).cloned() else { return None };
-            if !reducible && max_card as i64 > tlx_value::limits::growth_limit() {
+            let set = this.strip_set_witness(set);
+            let Ty::Enc(sid) = set.ty else { return None };
+            let Some(Shape::Set { elem, .. }) = this.shape_of(set.ty).cloned() else { return None };
+            if is_composite_bitset_elem(&elem) {
                 return None;
             }
-            let mapped = self.set_filter_into(bound, pred, &elem, env, st, sid)?;
-            if !reducible {
-                if !self.total_map_set_cond(&mapped) {
-                    return None;
-                }
-                return Some(mapped);
-            }
-            return Some(self.within_set_bound(mapped));
-        }
-        if let ExprKind::ValOp { op: B::DotDot, args } = &*set.kind {
-            // A filter over a computed interval: a bitset over the integers
-            // the bounds can take.
-            if self.ip.is_builtin_overridden(B::DotDot) {
+            let esid = this.sid(&elem);
+            let t = this.temp(Ty::Enc(esid));
+            let (env2, check) = this.bind_elem(&bound.vars, &temp_ref(Ty::Enc(esid), t), env)?;
+            let p = binders::checked(check, this.with_guarded_branch(true, |this| this.bool_expr(pred, &env2, st)));
+            if this.expr_unwind || (lazy_domain && !this.total_filter_predicate(&p)) {
                 return None;
             }
-            let (lo, hi) = (self.as_int(args[0].clone()).ok()?, self.as_int(args[1].clone()).ok()?);
-            let (lo, hi) = (self.int_range(&lo)?.0, self.int_range(&hi)?.1);
-            if hi < lo || hi - lo >= 4096 {
-                return None;
-            }
-            let elem = Shape::Int { lo, hi };
-            let sid = self.sid(&Shape::Set {
-                elem: Box::new(elem.clone()),
-                max_card: (hi - lo + 1) as usize,
-                witness: tlx_layout::SetWitness::Enumerated,
-            });
-            return self.set_filter_into(bound, pred, &elem, env, st, sid).map(|m| self.within_set_bound(m));
-        }
-        let (set, lazy_domain) = match set.ty {
-            Ty::Enc(_) => (set, false),
-            _ if extensional => (self.expr_with_mode(&bound.set, env, st, mode), true),
-            _ => return None,
-        };
-        let set = self.strip_set_witness(set);
-        let Ty::Enc(sid) = set.ty else { return None };
-        let Some(Shape::Set { elem, .. }) = self.shape_of(set.ty).cloned() else { return None };
-        if is_composite_bitset_elem(&elem) {
-            return None;
-        }
-        let esid = self.sid(&elem);
-        let t = self.temp(Ty::Enc(esid));
-        let (env2, check) = self.bind_elem(&bound.vars, &temp_ref(Ty::Enc(esid), t), env)?;
-        let p = binders::checked(check, self.bool_expr(pred, &env2, st));
-        if lazy_domain && !self.total_filter_predicate(&p) {
-            return None;
-        }
-        let f = Expr::new(Ty::Enc(sid), ExprKind::Filter { bind: t, set, pred: p });
-        // TLC's `{x \in S : P}` appends the kept elements, so the bound applies
-        // to the result's size (unlike a set former, which appends per
-        // iteration).
-        Some(self.within_set_bound(f))
+            let f = Expr::new(Ty::Enc(sid), ExprKind::Filter { bind: t, set, pred: p });
+            // TLC's `{x \in S : P}` appends the kept elements, so the bound applies
+            // to the result's size (unlike a set former, which appends per
+            // iteration).
+            Some(this.within_set_bound(f))
+        })
     }
 
     /// `S \subseteq T` for an encoded S: `\A x \in S : x \in T`.
@@ -430,39 +439,47 @@ impl Lowerer<'_> {
     /// `s \subseteq t` for a lowered, encoded `s`; None if `s` is not an
     /// iterable encoded set.
     pub(super) fn subseteq_lowered(&mut self, s: Expr, t: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
-        let s = self.set_operand(s);
-        let tset = self.extensional_set_expr(t, env, st);
-        let tset = self.set_operand(tset);
-        // A small integer set against a constant interval already has native
-        // short-circuit range tests. Keep that established path: replacing it
-        // with a difference adds no native coverage and can regress the whole
-        // predicate even when the C compiler folds away the temporary bitset.
-        // Lowered powersets still use native_bit_subset directly when they
-        // have no structural interval path to retain.
-        let prefer_interval = matches!(&*tset.kind, ExprKind::Const(Value::Interval(..)))
-            && matches!(self.shape_of(s.ty), Some(Shape::Set { elem, .. })
-                if matches!(&**elem, Shape::Int { .. }) && bitset_universe(elem).is_some_and(|n| n <= 64));
-        if !prefer_interval {
-            if let Some(m) = self.native_bit_subset(&s, &tset) {
-                return Some(m);
+        self.try_speculative(|this| {
+            let s = this.set_operand(s);
+            let tset = this.extensional_set_expr(t, env, st);
+            if this.expr_unwind {
+                return None;
             }
-        }
-        if !matches!(self.shape_of(s.ty), Some(Shape::Set { .. })) {
-            return None;
-        }
-        let (s, bind_s) = self.share(s);
-        let (s, ety) = self.typed_iter_in(s, true);
-        if !s.is_typed_source() {
-            return None;
-        }
-        // Construct both operands even when the left set is empty. A lazy
-        // powerset/filter remains lazy; an eager finite filter must still
-        // evaluate its predicate and preserve any errors or effects.
-        let (tset, bind_t) = self.share(tset);
-        let x = self.temp(ety);
-        let m = self.member_lowered(temp_ref(ety, x), None, tset, env, st);
-        let result = Expr::new(Ty::Bool, ExprKind::Forall { bind: x, set: s, body: to_bool(m) });
-        Some(let_in(bind_t.into_iter().chain(bind_s), result))
+            let tset = this.set_operand(tset);
+            // A small integer set against a constant interval already has native
+            // short-circuit range tests. Keep that established path: replacing it
+            // with a difference adds no native coverage and can regress the whole
+            // predicate even when the C compiler folds away the temporary bitset.
+            // Lowered powersets still use native_bit_subset directly when they
+            // have no structural interval path to retain.
+            let prefer_interval = matches!(&*tset.kind, ExprKind::Const(Value::Interval(..)))
+                && matches!(this.shape_of(s.ty), Some(Shape::Set { elem, .. })
+                    if matches!(&**elem, Shape::Int { .. }) && bitset_universe(elem).is_some_and(|n| n <= 64));
+            if !prefer_interval {
+                if let Some(m) = this.native_bit_subset(&s, &tset) {
+                    return Some(m);
+                }
+            }
+            if !matches!(this.shape_of(s.ty), Some(Shape::Set { .. })) {
+                return None;
+            }
+            let (s, bind_s) = this.share(s);
+            let (s, ety) = this.typed_iter_in(s, true);
+            if !s.is_typed_source() {
+                return None;
+            }
+            // Construct both operands even when the left set is empty. A lazy
+            // powerset/filter remains lazy; an eager finite filter must still
+            // evaluate its predicate and preserve any errors or effects.
+            let (tset, bind_t) = this.share(tset);
+            let x = this.temp(ety);
+            let m = this.member_lowered(temp_ref(ety, x), None, tset, env, st);
+            if this.expr_unwind {
+                return None;
+            }
+            let result = Expr::new(Ty::Bool, ExprKind::Forall { bind: x, set: s, body: to_bool(m) });
+            Some(let_in(bind_t.into_iter().chain(bind_s), result))
+        })
     }
 
     /// Coerce an encoded set `x` (sorted-array or bitset) into sorted-array
@@ -532,27 +549,32 @@ impl Lowerer<'_> {
         if !typed::shapes_comparable(elem, elem) {
             return None;
         }
-        let la = self.expr_into(a, env, st, sid);
-        if la.ty != Ty::Enc(sid) || !is_native_coercion(&la) {
-            return None;
-        }
-        if let Some((bp, bpenv)) = self.peel(b, env) {
-            if let H::SetEnum(es) = &*bp.kind {
-                let mut out = la;
-                for x in es {
-                    let elem = self.expr_into(x, &bpenv, st, esid);
-                    let elem = self.coerce_enc(elem, esid);
-                    out = Expr::new(Ty::Enc(sid), ExprKind::SortedInsert { set: out, elem, elem_words: ew, max_card });
-                }
-                return Some(self.within_set_bound(out));
+        self.try_speculative(|this| {
+            let la = this.expr_into(a, env, st, sid);
+            if this.expr_unwind || la.ty != Ty::Enc(sid) || !is_native_coercion(&la) {
+                return None;
             }
-        }
-        let lb = self.expr_into(b, env, st, sid);
-        if lb.ty != Ty::Enc(sid) || !is_native_coercion(&lb) {
-            return None;
-        }
-        let union = Expr::new(Ty::Enc(sid), ExprKind::SortedOp { op: SetOp::Union, a: la, b: lb, elem_words: ew, max_card });
-        Some(self.within_set_bound(union))
+            if let Some((bp, bpenv)) = this.peel(b, env) {
+                if let H::SetEnum(es) = &*bp.kind {
+                    let mut out = la;
+                    for x in es {
+                        let elem = this.expr_into(x, &bpenv, st, esid);
+                        if this.expr_unwind {
+                            return None;
+                        }
+                        let elem = this.coerce_enc(elem, esid);
+                        out = Expr::new(Ty::Enc(sid), ExprKind::SortedInsert { set: out, elem, elem_words: ew, max_card });
+                    }
+                    return Some(this.within_set_bound(out));
+                }
+            }
+            let lb = this.expr_into(b, env, st, sid);
+            if this.expr_unwind || lb.ty != Ty::Enc(sid) || !is_native_coercion(&lb) {
+                return None;
+            }
+            let union = Expr::new(Ty::Enc(sid), ExprKind::SortedOp { op: SetOp::Union, a: la, b: lb, elem_words: ew, max_card });
+            Some(this.within_set_bound(union))
+        })
     }
 
     /// Whether the encoded set shape of `ty` is guaranteed not to exceed TLC's
@@ -1166,42 +1188,44 @@ impl Lowerer<'_> {
         if es.is_empty() || es.len() > 64 {
             return None;
         }
-        let mut xs: Vec<Expr> = Vec::new();
-        for e in es {
-            let x = self.expr(e, env, st);
-            if x.ty == Ty::Val && !matches!(&*x.kind, ExprKind::Const(_)) {
+        self.try_speculative(|this| {
+            let mut xs: Vec<Expr> = Vec::new();
+            for e in es {
+                let x = this.expr(e, env, st);
+                if this.expr_unwind || (x.ty == Ty::Val && !matches!(&*x.kind, ExprKind::Const(_))) {
+                    return None;
+                }
+                xs.push(x);
+            }
+            let elem = this.common_shape(&mut xs)?;
+            // Encoded insertion compares raw words; it cannot preserve a deferred
+            // comparison error or semantically deduplicate dynamic-witness elements.
+            if !typed::shapes_comparable(&elem, &elem) || elem.has_dynamic_witness() {
                 return None;
             }
-            xs.push(x);
-        }
-        let elem = self.common_shape(&mut xs)?;
-        // Encoded insertion compares raw words; it cannot preserve a deferred
-        // comparison error or semantically deduplicate dynamic-witness elements.
-        if !typed::shapes_comparable(&elem, &elem) || elem.has_dynamic_witness() {
-            return None;
-        }
-        let esid = self.sid(&elem);
-        let xs: Vec<Expr> = xs.into_iter().map(|x| self.coerce_enc(x, esid)).collect();
-        if xs.iter().any(|x| matches!(&*x.kind, ExprKind::Convert(y) if y.ty == Ty::Val)) {
-            return None;
-        }
-        let n = es.len();
-        let max_card = elem.cardinality().map_or(n, |c| (c.min(n as u64)) as usize);
-        let sid = self.sid(&Shape::Set { elem: Box::new(elem.clone()), max_card, witness: tlx_layout::SetWitness::Enumerated });
-        if self.is_bitset(Ty::Enc(sid)) {
-            if is_composite_bitset_elem(&elem) {
+            let esid = this.sid(&elem);
+            let xs: Vec<Expr> = xs.into_iter().map(|x| this.coerce_enc(x, esid)).collect();
+            if xs.iter().any(|x| matches!(&*x.kind, ExprKind::Convert(y) if y.ty == Ty::Val)) {
                 return None;
             }
-            let probe = self.zero_enc(sid);
-            let ranks = xs.iter().map(|x| self.bit_rank(&probe, x, false)).collect::<Option<Vec<_>>>()?;
-            return Some(Expr::new(Ty::Enc(sid), ExprKind::BitSet(ranks)));
-        }
-        let ew = self.words(esid);
-        let mut out = self.zero_enc(sid);
-        for x in xs {
-            out = Expr::new(Ty::Enc(sid), ExprKind::SortedInsert { set: out, elem: x, elem_words: ew, max_card: max_card as u32 });
-        }
-        Some(out)
+            let n = es.len();
+            let max_card = elem.cardinality().map_or(n, |c| (c.min(n as u64)) as usize);
+            let sid = this.sid(&Shape::Set { elem: Box::new(elem.clone()), max_card, witness: tlx_layout::SetWitness::Enumerated });
+            if this.is_bitset(Ty::Enc(sid)) {
+                if is_composite_bitset_elem(&elem) {
+                    return None;
+                }
+                let probe = this.zero_enc(sid);
+                let ranks = xs.iter().map(|x| this.bit_rank(&probe, x, false)).collect::<Option<Vec<_>>>()?;
+                return Some(Expr::new(Ty::Enc(sid), ExprKind::BitSet(ranks)));
+            }
+            let ew = this.words(esid);
+            let mut out = this.zero_enc(sid);
+            for x in xs {
+                out = Expr::new(Ty::Enc(sid), ExprKind::SortedInsert { set: out, elem: x, elem_words: ew, max_card: max_card as u32 });
+            }
+            Some(out)
+        })
     }
 
     /// `Cardinality(s)`.
@@ -1234,44 +1258,52 @@ impl Lowerer<'_> {
         if !binders::single_binder(b) {
             return None;
         }
-        let s = self.extensional_set_expr(&b.set, env, st);
-        let (src, ety) = self.typed_iter_in(s, true);
-        if !src.is_typed_source() {
-            return None;
-        }
-        let bound = self.iter_bound(&src)?;
-        // TLC's `{e : x \in S}` appends once per iteration, before
-        // deduplication, so `-maxSetSize` applies to the domain's size: lower
-        // natively only when the iteration cannot exceed it (the shared
-        // interpreter counts the appends).
-        if bound as i64 > tlx_value::limits::growth_limit() {
-            return None;
-        }
-        let t = self.temp(ety);
-        let (env2, check) = self.bind_elem(&b.vars, &temp_ref(ety, t), env)?;
-        let x = self.expr(f, &env2, st);
-        let mut x = binders::checked(check, x);
-        if x.ty == Ty::Int {
-            // Unboxed integers: encode them in their static range.
-            let (lo, hi) = self.int_range(&x)?;
-            let isid = self.sid(&Shape::Int { lo, hi });
-            x = self.coerce_enc(x, isid);
-        }
-        let Ty::Enc(esid) = x.ty else { return None };
-        let elem = self.shape_of(x.ty)?.clone();
-        if !typed::shapes_comparable(&elem, &elem) || elem.has_dynamic_witness() {
-            return None;
-        }
-        let max_card = elem.cardinality().map_or(bound, |c| (c.min(usize::MAX as u64) as usize).min(bound)).max(1);
-        let sid = self.sid(&Shape::Set { elem: Box::new(elem.clone()), max_card, witness: tlx_layout::SetWitness::Enumerated });
-        let x = if self.is_bitset(Ty::Enc(sid)) {
-            let probe = self.zero_enc(sid);
-            self.bit_rank(&probe, &x, false)?
-        } else {
-            let _ = esid;
-            x
-        };
-        Some(Expr::new(Ty::Enc(sid), ExprKind::MapSet { bind: t, set: src, elem: x, cond: None }))
+        self.try_speculative(|this| {
+            let s = this.extensional_set_expr(&b.set, env, st);
+            if this.expr_unwind {
+                return None;
+            }
+            let (src, ety) = this.typed_iter_in(s, true);
+            if !src.is_typed_source() {
+                return None;
+            }
+            let bound = this.iter_bound(&src)?;
+            // TLC's `{e : x \in S}` appends once per iteration, before
+            // deduplication, so `-maxSetSize` applies to the domain's size: lower
+            // natively only when the iteration cannot exceed it (the shared
+            // interpreter counts the appends).
+            if bound as i64 > tlx_value::limits::growth_limit() {
+                return None;
+            }
+            let t = this.temp(ety);
+            let (env2, check) = this.bind_elem(&b.vars, &temp_ref(ety, t), env)?;
+            let x = this.with_guarded_branch(true, |this| this.expr(f, &env2, st));
+            if this.expr_unwind {
+                return None;
+            }
+            let mut x = binders::checked(check, x);
+            if x.ty == Ty::Int {
+                // Unboxed integers: encode them in their static range.
+                let (lo, hi) = this.int_range(&x)?;
+                let isid = this.sid(&Shape::Int { lo, hi });
+                x = this.coerce_enc(x, isid);
+            }
+            let Ty::Enc(esid) = x.ty else { return None };
+            let elem = this.shape_of(x.ty)?.clone();
+            if !typed::shapes_comparable(&elem, &elem) || elem.has_dynamic_witness() {
+                return None;
+            }
+            let max_card = elem.cardinality().map_or(bound, |c| (c.min(usize::MAX as u64) as usize).min(bound)).max(1);
+            let sid = this.sid(&Shape::Set { elem: Box::new(elem.clone()), max_card, witness: tlx_layout::SetWitness::Enumerated });
+            let x = if this.is_bitset(Ty::Enc(sid)) {
+                let probe = this.zero_enc(sid);
+                this.bit_rank(&probe, &x, false)?
+            } else {
+                let _ = esid;
+                x
+            };
+            Some(Expr::new(Ty::Enc(sid), ExprKind::MapSet { bind: t, set: src, elem: x, cond: None }))
+        })
     }
 
     /// Upper bound on the number of elements an iteration source yields.
