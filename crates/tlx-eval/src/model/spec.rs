@@ -3,11 +3,14 @@
 //! during breadth-first search.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::*;
 
 use crate::env::Env;
+use crate::error::EvalError;
+use crate::eval::Ctx;
 use crate::interp::Interp;
 
 /// A part of a PROPERTY that TLC checks during breadth-first search, with
@@ -202,6 +205,117 @@ pub(super) fn is_temporal_expr(ip: &Interp, e: &Expr) -> bool {
     is_temporal(ip, e)
 }
 
+/// Result of probing a quantifier's bound domains in `Ctx::NONE` (empty state).
+pub(super) enum ConstBoundsProbe {
+    /// At least one bound domain evaluated to empty after evaluating every
+    /// bound domain left-to-right.
+    Empty,
+    /// All bound domains are non-empty enumerable sets (`total`: product
+    /// cardinality when `compute_details` is set and bounded by `usize::MAX`).
+    NonEmpty { total: Option<usize> },
+    /// Probing stopped on the active deterministic evaluation-step fuel budget.
+    Incomplete,
+    /// At least one bound could not be evaluated or validated in `Ctx::NONE`
+    /// (state-dependent, non-enumerable, erroring, or invalid tuple shape).
+    Failed,
+}
+
+/// Evaluate every bound domain of `bounds` in `Ctx::NONE` (without effects),
+/// left-to-right, before checking emptiness, matching TLC's `ContextEnumerator`.
+///
+/// Refuses speculative probing when any bound domain expression (or captured
+/// `env` binding) may transitively evaluate an effectful builtin (`IOExec`,
+/// `TLCSet`, `PrintT`, ...), while still permitting pure state/action
+/// constructs (`ENABLED`, primes, subscripted actions) even when unrelated
+/// definitions in the module use effects.
+///
+/// When `compute_details` is `true`, also computes the bounded product
+/// cardinality and validates `BoundVars::Tuple` element shapes when all domains
+/// are non-empty (used by `classify::probe_forall`). When `false`, skips
+/// streamed cardinality computation and post-emptiness tuple validation so
+/// non-empty bounds return in `O(1)` (used by `liveness::Builder::formula`).
+pub(super) fn probe_const_bounds(ip: &Arc<Interp>, bounds: &[Bound], env: &Env, compute_details: bool) -> ConstBoundsProbe {
+    if bounds.is_empty() || exprs_may_have_effects(ip, bounds.iter().map(|b| b.set.clone()), env) {
+        return ConstBoundsProbe::Failed;
+    }
+    let shape = ip.without_effects(|| -> Result<Option<(bool, Option<usize>)>, EvalError> {
+        let mut any_empty = false;
+        let mut total: Option<usize> = compute_details.then_some(1);
+        let mut domains: Vec<(&BoundVars, crate::eval::BoundElems)> =
+            if compute_details { Vec::with_capacity(bounds.len()) } else { Vec::new() };
+        let mul_slots =
+            |total: Option<usize>, len: usize, slots: usize| -> Option<usize> { (0..slots).try_fold(total?, |t, _| t.checked_mul(len)) };
+        for b in bounds {
+            let elems = match ip.bound_elems(&b.set, env, &Ctx::NONE) {
+                Ok(e) => e,
+                Err(e) if e.is_fuel_exhausted() => return Err(e),
+                Err(_) => return Ok(None),
+            };
+            let slots = match &b.vars {
+                BoundVars::Many(ls) => ls.len(),
+                BoundVars::Tuple(_) => 1,
+            };
+            match &elems {
+                crate::eval::BoundElems::Elems(e) => {
+                    if e.is_empty() {
+                        any_empty = true;
+                    } else if !any_empty {
+                        total = mul_slots(total, e.len(), slots);
+                    }
+                }
+                crate::eval::BoundElems::Stream(v) => {
+                    let empty = match tlx_value::ops::for_each_enumerated(v, &mut |_| Ok(false)) {
+                        Ok(empty) => empty,
+                        Err(_) if tlx_value::fuel::is_exhausted() => return Err(EvalError::fuel_exhausted()),
+                        Err(_) => return Ok(None),
+                    };
+                    if empty {
+                        any_empty = true;
+                    } else if !any_empty && total.is_some() {
+                        let card = match tlx_value::ops::cardinality(v) {
+                            Ok(c) => usize::try_from(c).ok(),
+                            Err(_) if tlx_value::fuel::is_exhausted() => return Err(EvalError::fuel_exhausted()),
+                            Err(_) => None,
+                        };
+                        total = card.and_then(|c| mul_slots(total, c, slots));
+                    }
+                }
+            }
+            if compute_details {
+                domains.push((&b.vars, elems));
+            }
+        }
+        if any_empty {
+            return Ok(Some((true, None)));
+        }
+        if compute_details {
+            for (vars, elems) in &domains {
+                if matches!(vars, BoundVars::Tuple(_)) {
+                    match elems {
+                        crate::eval::BoundElems::Elems(e) => {
+                            for i in 0..e.len() {
+                                match ip.bind_bound_vars(vars, e.get(i), env) {
+                                    Ok(_) => {}
+                                    Err(e) if e.is_fuel_exhausted() => return Err(e),
+                                    Err(_) => return Ok(None),
+                                }
+                            }
+                        }
+                        crate::eval::BoundElems::Stream(_) => return Ok(None),
+                    }
+                }
+            }
+        }
+        Ok(Some((false, total)))
+    });
+    match shape {
+        Err(e) if e.is_fuel_exhausted() => ConstBoundsProbe::Incomplete,
+        Err(_) | Ok(None) => ConstBoundsProbe::Failed,
+        Ok(Some((true, _))) => ConstBoundsProbe::Empty,
+        Ok(Some((false, total))) => ConstBoundsProbe::NonEmpty { total },
+    }
+}
+
 /// The body of operator definition `d` (after cfg redirection) if it
 /// contains temporal operators.
 pub(super) fn temporal_body(ip: &Interp, d: DefId) -> Option<&Expr> {
@@ -310,126 +424,20 @@ fn subst(ip: &Interp, e: &mut Expr, map: &HashMap<LocalId, Expr>) -> bool {
     tlx_sema::visit::try_rewrite_locals(e, &mut Vec::new(), 0, &mut SpecSubst { ip, map })
 }
 
+/// Whether any expression in `exprs` (in `env`) may transitively evaluate an
+/// effectful builtin (`IOExec`, `TLCSet`, `TLCGet`, `Print`, `RandomElement`,
+/// ...), while permitting pure state/action constructs such as `ENABLED`,
+/// primes, and subscripted actions even when unrelated module definitions use
+/// effects.
+pub(super) fn exprs_may_have_effects(ip: &Interp, exprs: impl IntoIterator<Item = Expr>, env: &Env) -> bool {
+    ip.program_has_effects && ip.reaches_builtin(exprs.into_iter().collect(), &[env], |op| ip.is_effectful_builtin(op))
+}
+
 /// Whether any expression in `stack` or operator/thunk binding in `envs`
 /// transitively reaches a builtin matching `matches_builtin` (or an unresolved
-/// `DefKind::Pending`).
-pub(super) fn reaches_builtin(ip: &Interp, mut stack: Vec<Expr>, envs: &[&Env], mut matches_builtin: impl FnMut(B) -> bool) -> bool {
-    use crate::env::{Binding, OpVal};
-    use std::collections::HashSet;
-
-    let mut seen_defs: HashSet<DefId> = HashSet::new();
-    let mut seen_envs: HashSet<usize> = HashSet::new();
-    let mut env_stack: Vec<Env> = Vec::new();
-    for env in envs {
-        if !env.is_empty() && seen_envs.insert(env.ptr_id()) {
-            env_stack.push((*env).clone());
-        }
-    }
-
-    let push_def = |d: DefId, seen_defs: &mut HashSet<DefId>, stack: &mut Vec<Expr>, matches_builtin: &mut dyn FnMut(B) -> bool| -> bool {
-        let d = ip.redirect_def(d);
-        if !seen_defs.insert(d) {
-            return false;
-        }
-        let def = &ip.prog.defs[d.idx()];
-        if def.builtin.is_some_and(&mut *matches_builtin) {
-            return true;
-        }
-        match &def.kind {
-            DefKind::Op(b) => stack.push(b.clone()),
-            DefKind::Fn { body, bounds } => {
-                stack.push(body.clone());
-                stack.extend(bounds.iter().map(|b| b.set.clone()));
-            }
-            DefKind::Pending => return true,
-        }
-        false
-    };
-
-    while let Some(env) = env_stack.pop() {
-        let mut hit = false;
-        env.any_binding(&mut |binding| {
-            match binding {
-                Binding::Op(OpVal::Ref(OpRef::Builtin(op))) if matches_builtin(*op) => {
-                    hit = true;
-                    return true;
-                }
-                Binding::Op(OpVal::Ref(OpRef::Def(d))) => {
-                    if push_def(*d, &mut seen_defs, &mut stack, &mut matches_builtin) {
-                        hit = true;
-                        return true;
-                    }
-                }
-                Binding::Op(OpVal::Ref(OpRef::Const(c))) => match ip.const_op_ref(*c) {
-                    Some(OpRef::Builtin(op)) if matches_builtin(op) => {
-                        hit = true;
-                        return true;
-                    }
-                    Some(OpRef::Def(d)) => {
-                        if push_def(d, &mut seen_defs, &mut stack, &mut matches_builtin) {
-                            hit = true;
-                            return true;
-                        }
-                    }
-                    _ => {}
-                },
-                Binding::Op(OpVal::Lambda(lam)) => {
-                    stack.push(lam.body.clone());
-                    if !lam.env.is_empty() && seen_envs.insert(lam.env.ptr_id()) {
-                        env_stack.push(lam.env.clone());
-                    }
-                }
-                Binding::Thunk(t) => {
-                    stack.push(t.expr.clone());
-                    if !t.env.is_empty() && seen_envs.insert(t.env.ptr_id()) {
-                        env_stack.push(t.env.clone());
-                    }
-                }
-                Binding::Name(id, e) => {
-                    stack.push(ip.prog.arena_expr(*id).clone());
-                    if !e.is_empty() && seen_envs.insert(e.ptr_id()) {
-                        env_stack.push(e.clone());
-                    }
-                }
-                Binding::Val(v) if v.has_lazy_callable() => {
-                    hit = true;
-                    return true;
-                }
-                Binding::Val(_)
-                | Binding::LetCache(_)
-                | Binding::Op(OpVal::Ref(OpRef::Param(_)))
-                | Binding::Op(OpVal::Ref(OpRef::Builtin(_))) => {}
-            }
-            false
-        });
-        if hit {
-            return true;
-        }
-    }
-
-    while let Some(e) = stack.pop() {
-        let def = match &*e.kind {
-            ExprKind::Builtin { op, .. } | ExprKind::Apply { op: OpRef::Builtin(op), .. } | ExprKind::OpArg(OpRef::Builtin(op))
-                if matches_builtin(*op) =>
-            {
-                return true;
-            }
-            ExprKind::Apply { op: OpRef::Def(d), .. } | ExprKind::OpArg(OpRef::Def(d)) => Some(*d),
-            ExprKind::Apply { op: OpRef::Const(c), .. } | ExprKind::OpArg(OpRef::Const(c)) => match ip.const_op_ref(*c) {
-                Some(OpRef::Def(d)) => Some(d),
-                Some(OpRef::Builtin(op)) if matches_builtin(op) => return true,
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(d) = def {
-            if push_def(d, &mut seen_defs, &mut stack, &mut matches_builtin) {
-                return true;
-            }
-        }
-        tlx_sema::visit::children(&e, &mut |c| stack.push(c.clone()));
-    }
-    false
+/// `DefKind::Pending` or lazy-callable value).
+pub(super) fn reaches_builtin(ip: &Interp, stack: Vec<Expr>, envs: &[&Env], matches_builtin: impl FnMut(B) -> bool) -> bool {
+    ip.reaches_builtin(stack, envs, matches_builtin)
 }
 
 impl super::InterpModel {

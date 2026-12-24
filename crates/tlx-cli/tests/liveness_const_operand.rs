@@ -173,3 +173,142 @@ fn syntactic_perturbations_preserve_equiv_deferral_and_temporal_equiv() {
         assert_eq!(out.code, 13, "temporal_equiv_fail ({mode}): unexpected exit code\n{}", out.text());
     }
 }
+
+#[test]
+fn empty_quant_const_if_and_let_fold_in_liveness_across_modes() {
+    let pass_cases: &[(&str, &str, &str)] = &[
+        // Upstream EmptyExists variants (exit 0)
+        ("empty_lit", "", r"(\E q \in {} : x = q) ~> (Head(<<>>) = x)"),
+        ("empty_def", "E == {}", r"(\E q \in E : x = q) ~> (Head(<<>>) = x)"),
+        ("empty_diff", "", r"(\E q \in ({1} \ {1}) : x = q) ~> (Head(<<>>) = x)"),
+        ("empty_conj_rhs", "", r"(\E q \in {} : x = q) ~> (x = 1 /\ Head(<<>>) = x)"),
+        ("empty_temporal_body", "", r"(\E q \in {} : <>(x = q)) ~> (Head(<<>>) = x)"),
+        ("const_if_false", "", r"(IF 1 = 2 THEN x = 1 ELSE FALSE) ~> (Head(<<>>) = x)"),
+        ("empty_const_body", "", r"(\E q \in {} : TRUE) ~> (Head(<<>>) = x)"),
+        ("empty_safe_rhs", "", r"(\E q \in {} : x = q) ~> (x = 5)"),
+        // Multi-binder, tuple-binder, and streamed SUBSET empty bounds
+        ("multi_left", "", r"(\E q \in {}, r \in {1} : x = q + r) ~> (Head(<<>>) = x)"),
+        ("multi_right", "", r"(\E q \in {1}, r \in {} : x = q + r) ~> (Head(<<>>) = x)"),
+        ("tuple_empty", "", r"(\E <<a, b>> \in {} : x = a) ~> (Head(<<>>) = x)"),
+        ("stream_subset_empty", "", r"(\E q \in (SUBSET {1}) \ {{}, {1}} : x \in q) ~> (Head(<<>>) = x)"),
+        ("empty_before_stream_tuple", "", r"(\E q \in {}, <<a, b>> \in SUBSET {1} : x = a) ~> (Head(<<>>) = x)"),
+        // LET and label wrappers
+        ("let_unused_state_def", "", r"(LET D == x = 1 IN FALSE) ~> (Head(<<>>) = x)"),
+        ("let_empty_set", "", r"(LET E == {} IN \E q \in E : x = q) ~> (Head(<<>>) = x)"),
+        ("quant_let_empty_set", "", r"\A S \in {{}} : ((LET E == S IN \E q \in E : x = q) ~> (Head(<<>>) = x))"),
+        ("label_empty_exists", "", r"(Lbl :: (\E q \in {} : x = q)) ~> (Head(<<>>) = x)"),
+        // Short-circuiting IF conditions
+        ("if_cond_empty_exists", "", r"(IF (\E q \in {} : x = q) THEN x = 1 ELSE FALSE) ~> (Head(<<>>) = x)"),
+        ("if_cond_short_or_state", "", r"(IF (1 = 1 \/ x = 1) THEN FALSE ELSE x = 1) ~> (Head(<<>>) = x)"),
+        ("if_cond_short_and_state", "", r"(IF (1 = 2 /\ x = 1) THEN x = 1 ELSE FALSE) ~> (Head(<<>>) = x)"),
+        ("if_cond_short_or_action", "", r"~[]<>(LET d == 0 IN (IF (1 = 1 \/ <<x' = 1>>_x) THEN FALSE ELSE (Head(<<>>) = x')))"),
+    ];
+    for &(label, extra, prop) in pass_cases {
+        let (tla, cfg) = spec(extra, "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-fold-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 0, "Model checking completed. No error has been found.");
+    }
+
+    let tautology_cases: &[(&str, &str)] = &[
+        ("taut_empty_exists_imp", r"(\E q \in {} : x = q) => <>(Head(<<>>) = x)"),
+        ("taut_empty_forall_or", r"(\A q \in {} : x = q) \/ <>(Head(<<>>) = x)"),
+        ("taut_empty_forall_imp", r"<>(Head(<<>>) = x) => (\A q \in {} : x = q)"),
+        ("taut_empty_forall_temp", r"(\A q \in {} : <>(x = q)) \/ <>(Head(<<>>) = x)"),
+    ];
+    for &(label, prop) in tautology_cases {
+        let (tla, cfg) = spec("", "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-taut-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 77, "tautology");
+    }
+}
+
+#[test]
+fn liveness_nonfolding_controls_preserve_tlc_errors() {
+    // Negative controls matching TLC: invalid/state second bounds after an
+    // empty first bound, operator-wrapped quantifiers, propositional compounds,
+    // and state-dependent empty bounds must NOT fold away at translation time
+    // and must fail on the reachable state `x = 0`.
+    let fail_cases: &[(&str, &str, &str)] = &[
+        ("empty_then_div0", "", r"(\E q \in {}, r \in (1 \div 0) : x = q) ~> (Head(<<>>) = x)"),
+        ("empty_then_nat", "", r"(\E q \in {}, r \in Nat : x = q) ~> (Head(<<>>) = x)"),
+        ("empty_then_state_set", "", r"(\E q \in {}, r \in {x} : x = r) ~> (Head(<<>>) = x)"),
+        ("op_wrapped_empty", r"Wrap(S) == \E q \in S : x = q", r"Wrap({}) ~> (Head(<<>>) = x)"),
+        ("and_compound_empty", "", r"((\E q \in {} : x = q) /\ (x = 0)) ~> (Head(<<>>) = x)"),
+        ("state_filtered_empty", "", r"(\E q \in {y \in {1} : x > 10} : x = q) ~> (Head(<<>>) = x)"),
+    ];
+    for &(label, extra, prop) in fail_cases {
+        let (tla, cfg) = spec(extra, "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-nofold-{label}"), &tla, cfg);
+        for &(mode, args, envs) in MODES {
+            let out = check(&dir, args, envs);
+            assert_ne!(out.code, 0, "{label} ({mode}): must fail on reachable state x = 0\n{}", out.text());
+        }
+    }
+}
+
+#[test]
+fn effectful_if_and_quant_bounds_preserve_effects_and_pure_siblings_fold() {
+    let eff_spec = |extra: &str, init: &str, prop: &str| {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Sequences, Integers, TLC, IOUtils\nVARIABLE x\nInit == {init}\nNext == UNCHANGED x\n{extra}\nProp == {prop}\n====\n"
+        );
+        (tla, "INIT Init\nNEXT Next\nPROPERTY Prop\n")
+    };
+
+    // 1. Register writes inside IF guards and \E bounds must not be discarded by speculative folding.
+    for &(label, prop) in &[
+        ("tlcset_if_guard", r"<>(IF TLCSet(1, 0) THEN TLCGet(1) = x ELSE FALSE)"),
+        ("tlcset_quant_bound", r"(\E q \in (IF TLCSet(1, 0) THEN {} ELSE {1}) : x = q) \/ <>(TLCGet(1) = x)"),
+    ] {
+        let (tla, cfg) = eff_spec("", "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-eff-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 0, "Model checking completed. No error has been found.");
+    }
+
+    // 2. IOExec in IF guards and \E bounds must not run during startup (0 runs on empty init;
+    //    exactly 1 run on a single reachable state in non-paranoid modes).
+    for &(label, prop) in &[
+        ("ioexec_if_guard", r#"<>(IF IOExec(<<"sh", "-c", "echo ran >> marker">>).exitValue = 0 /\ x = 0 THEN x = 0 ELSE FALSE)"#),
+        (
+            "ioexec_quant_bound",
+            r#"(\E q \in (IF IOExec(<<"sh", "-c", "echo ran >> marker">>).exitValue = 0 THEN {x} ELSE {}) : x = q) ~> (x = 0)"#,
+        ),
+    ] {
+        let (tla_empty, cfg) = eff_spec("", r"x \in {}", prop);
+        let dir_empty = tlx_testkit::TempDir::with_spec(&format!("lco-io-empty-{label}"), &tla_empty, cfg);
+        assert_modes(&format!("{label}_empty"), &dir_empty, 0, "Model checking completed. No error has been found.");
+        assert!(!dir_empty.path().join("marker").exists(), "{label}_empty: startup must not run IOExec");
+    }
+
+    // Pure-PEM `[]<>` evaluates the retained state atom once in `check_state`
+    // (no separate `init_tableau` probe on `s0`).
+    let (tla_one, cfg_one) =
+        eff_spec("", "x = 0", r#"[]<>(IF IOExec(<<"sh", "-c", "echo ran >> marker">>).exitValue = 0 /\ x = 0 THEN x = 0 ELSE FALSE)"#);
+    for &(mode, args, envs) in &MODES[..4] {
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-io-one-{mode}"), &tla_one, cfg_one);
+        let out = check(&dir, args, envs);
+        assert_eq!(out.code, 0, "ioexec_if_one ({mode}): unexpected exit code\n{}", out.text());
+        let marker = std::fs::read_to_string(dir.path().join("marker")).unwrap();
+        assert_eq!(marker.lines().count(), 1, "ioexec_if_one ({mode}): expected 1 marker line, got: {marker:?}");
+    }
+
+    // 3. Pure short-circuiting IF (including ENABLED and action guards) and empty \E
+    //    still fold identically inside a module with unrelated effectful definitions (`Debug`).
+    for &(label, prop) in &[
+        ("pure_short_if_in_eff_mod", r"(IF (1 = 1 \/ x = 1) THEN FALSE ELSE x = 1) ~> (Head(<<>>) = x)"),
+        ("pure_empty_quant_in_eff_mod", r"(\E q \in {} : x = q) ~> (Head(<<>>) = x)"),
+        ("pure_action_if_in_eff_mod", r"~[]<>(LET d == 0 IN (IF (1 = 1 \/ <<x' = 1>>_x) THEN FALSE ELSE (Head(<<>>) = x')))"),
+    ] {
+        let (tla, cfg) = eff_spec("Debug == TLCSet(9, 1)", "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-eff-pure-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 0, "Model checking completed. No error has been found.");
+    }
+    for &(label, prop) in &[
+        ("pure_enabled_if_taut_in_eff_mod", r"(IF Monitor /\ ENABLED Next THEN x = 1 ELSE FALSE) => <>(x = 0)"),
+        ("pure_enabled_quant_taut_in_eff_mod", r"(\E q \in (IF Monitor /\ ENABLED Next THEN {1} ELSE {}) : x = q) => <>(x = 0)"),
+    ] {
+        let (tla, cfg) = eff_spec("Monitor == FALSE\nDebug == TLCSet(9, 1)", "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-eff-taut-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 77, "tautology");
+    }
+}

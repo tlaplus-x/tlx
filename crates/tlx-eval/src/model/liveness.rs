@@ -1083,42 +1083,82 @@ impl Builder<'_> {
         Ok(Some((body.clone(), env2)))
     }
 
-    /// A temporal formula.
+    /// Evaluate a non-temporal `IF` condition in `Ctx::NONE` (TLC `OPCODE_ite`):
+    /// syntactically constant conditions evaluate directly (preserving startup
+    /// errors); non-constant conditions are probed without side effects only
+    /// when effect-free, so pure short-circuiting guards (`1 = 1 \/ x = 1`,
+    /// `\E q \in {} : x = q`) fold without executing or discarding side effects.
+    fn eval_const_if_cond(&self, cond: &Expr, env: &Env) -> EResult<Option<bool>> {
+        if super::spec::is_temporal_expr(self.ip, cond) {
+            return Ok(None);
+        }
+        if is_action_free(self.ip, cond) && self.ip.is_constant_in(cond, env) {
+            return Ok(Some(self.ip.eval_bool(cond, env, &Ctx::NONE)?));
+        }
+        if super::spec::exprs_may_have_effects(self.ip, [cond.clone()], env) {
+            return Ok(None);
+        }
+        Ok(self.ip.without_effects(|| self.ip.eval_bool(cond, env, &Ctx::NONE)).ok())
+    }
+
+    /// Translate a temporal formula following TLC's `Liveness.astToLive` /
+    /// `astToLiveAppl`: descend through `LET`, fold constant-evaluatable `IF`
+    /// conditions and empty constant `\E`/`\A` bounds before leaf collapse,
+    /// while keeping non-empty non-temporal quantifiers, operator calls, and
+    /// propositional compounds as single `StateAtom`/`ActionAtom`s.
     fn formula(&mut self, e: &Expr, env: &Env) -> EResult<Ltl> {
-        Ok(match &*e.kind {
-            // A state predicate is one atom, also when it is a conjunction or
-            // disjunction; a constant one is TRUE or FALSE, as for TLC
-            // (Liveness.astToLive), which counts the branches of the
-            // negated property after folding it.
-            _ if is_action_free(self.ip, e) && !super::spec::is_temporal_expr(self.ip, e) => {
-                if self.ip.is_constant_in(e, env) {
-                    if self.ip.eval_bool(e, env, &Ctx::NONE)? {
-                        Ltl::True
-                    } else {
-                        Ltl::False
+        match &*e.kind {
+            ExprKind::Let { body, .. } => return self.formula(body, env),
+            ExprKind::If { cond, then, els } => {
+                if let Some(b) = self.eval_const_if_cond(cond, env)? {
+                    return self.formula(if b { then } else { els }, env);
+                }
+                if super::spec::is_temporal_expr(self.ip, then) || super::spec::is_temporal_expr(self.ip, els) {
+                    let c = self.formula(cond, env)?;
+                    let (t, f) = (self.formula(then, env)?, self.formula(els, env)?);
+                    return Ok(Ltl::Or(vec![Ltl::And(vec![c.clone(), t]), Ltl::And(vec![neg(c), f])]));
+                }
+                // Guard already failed constant probing: check children once without re-probing `cond`.
+                if is_action_free(self.ip, e) {
+                    for x in [cond, then, els] {
+                        self.check_constant_subformulas(x, env)?;
                     }
-                } else {
-                    self.check_constant_subformulas(e, env)?;
-                    self.state_atom(e.clone(), env)
+                    return Ok(self.state_atom(e.clone(), env));
+                }
+                return Ok(self.action_atom(e.clone(), env));
+            }
+            ExprKind::Quant { kind, bounds, body } => {
+                let empty_ltl = || if *kind == QuantKind::Forall { Ltl::True } else { Ltl::False };
+                if super::spec::is_temporal_expr(self.ip, body) {
+                    let ip = self.ip.clone();
+                    let mut envs = Vec::new();
+                    ip.for_each_binding(bounds, env, &Ctx::NONE, &mut |env2| {
+                        envs.push(env2.clone());
+                        Ok(true)
+                    })?;
+                    if envs.is_empty() {
+                        return Ok(empty_ltl());
+                    }
+                    let parts = envs.iter().map(|env2| self.formula(body, env2)).collect::<EResult<Vec<_>>>()?;
+                    return Ok(if *kind == QuantKind::Forall { Ltl::And(parts) } else { Ltl::Or(parts) });
+                }
+                if matches!(super::spec::probe_const_bounds(self.ip, bounds, env, false), super::spec::ConstBoundsProbe::Empty) {
+                    return Ok(empty_ltl());
                 }
             }
+            _ => {}
+        }
+        // Non-temporal state predicates collapse to a constant boolean or a single `StateAtom`.
+        if is_action_free(self.ip, e) && !super::spec::is_temporal_expr(self.ip, e) {
+            if self.ip.is_constant_in(e, env) {
+                return Ok(if self.ip.eval_bool(e, env, &Ctx::NONE)? { Ltl::True } else { Ltl::False });
+            }
+            self.check_constant_subformulas(e, env)?;
+            return Ok(self.state_atom(e.clone(), env));
+        }
+        Ok(match &*e.kind {
             ExprKind::And(es) => Ltl::And(es.iter().map(|c| self.formula(c, env)).collect::<EResult<_>>()?),
             ExprKind::Or(es) => Ltl::Or(es.iter().map(|c| self.formula(c, env)).collect::<EResult<_>>()?),
-            ExprKind::Let { body, .. } => self.formula(body, env)?,
-            ExprKind::If { cond, then, els }
-                if super::spec::is_temporal_expr(self.ip, then) || super::spec::is_temporal_expr(self.ip, els) =>
-            {
-                // A constant guard selects one branch, so that a recursive
-                // operator whose recursion ends at such a guard expands to
-                // a finite formula (TLC, tlaplus/tlaplus#1389).
-                if is_action_free(self.ip, cond) && self.ip.is_constant_in(cond, env) {
-                    let branch = if self.ip.eval_bool(cond, env, &Ctx::NONE)? { then } else { els };
-                    return self.formula(branch, env);
-                }
-                let c = self.formula(cond, env)?;
-                let (t, f) = (self.formula(then, env)?, self.formula(els, env)?);
-                Ltl::Or(vec![Ltl::And(vec![c.clone(), t]), Ltl::And(vec![neg(c), f])])
-            }
             ExprKind::Builtin { op: B::Not, args } => Ltl::Not(Box::new(self.formula(&args[0], env)?)),
             ExprKind::Builtin { op: B::Implies, args } => {
                 Ltl::Or(vec![Ltl::Not(Box::new(self.formula(&args[0], env)?)), self.formula(&args[1], env)?])
@@ -1138,19 +1178,6 @@ impl Builder<'_> {
             ExprKind::Fairness { kind, sub, action, enabled } => {
                 let (enabled, taken) = self.fairness_atoms(sub, action, enabled.as_ref(), e.span, env);
                 tlx_live::Fairness { strong: matches!(kind, FairnessKind::Strong), enabled, taken }.to_ltl()
-            }
-            ExprKind::Quant { kind, bounds, body } => {
-                let ip = self.ip.clone();
-                let mut envs = Vec::new();
-                ip.for_each_binding(bounds, env, &Ctx::NONE, &mut |env2| {
-                    envs.push(env2.clone());
-                    Ok(true)
-                })?;
-                let parts = envs.iter().map(|env2| self.formula(body, env2)).collect::<EResult<Vec<_>>>()?;
-                match kind {
-                    QuantKind::Forall => Ltl::And(parts),
-                    QuantKind::Exists => Ltl::Or(parts),
-                }
             }
             ExprKind::Apply { op: OpRef::Def(d), args } => match self.expand(*d, args, env)? {
                 Some((body, env2)) => {
@@ -1197,9 +1224,8 @@ impl Builder<'_> {
             }
             ExprKind::Let { body, .. } => self.check_constant_subformulas(body, env)?,
             ExprKind::If { cond, then, els } => {
-                if self.ip.is_constant_in(cond, env) {
-                    let branch = if self.ip.eval_bool(cond, env, &Ctx::NONE)? { then } else { els };
-                    self.check_constant_subformulas(branch, env)?;
+                if let Some(b) = self.eval_const_if_cond(cond, env)? {
+                    self.check_constant_subformulas(if b { then } else { els }, env)?;
                 } else {
                     for x in [cond, then, els] {
                         self.check_constant_subformulas(x, env)?;

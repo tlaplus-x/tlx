@@ -667,99 +667,13 @@ enum ForallProbe {
 }
 
 /// Evaluate every bound domain of a `\A` in `Ctx::NONE` (without effects),
-/// left-to-right, before checking emptiness, as TLC's `ContextEnumerator`
-/// does. Tuple binders are validated against their element shapes.
+/// left-to-right, before checking emptiness, via `spec::probe_const_bounds`.
 fn probe_forall(ip: &Arc<Interp>, bounds: &[Bound], env: &CEnv) -> ForallProbe {
-    if bounds.is_empty() {
-        return ForallProbe::NotForall;
-    }
-    let base = env.interp();
-    let shape = ip.without_effects(|| -> Result<Option<(bool, Option<usize>)>, EvalError> {
-        let mut any_empty = false;
-        let mut total: Option<usize> = Some(1);
-        let mut domains: Vec<(&BoundVars, crate::eval::BoundElems)> = Vec::with_capacity(bounds.len());
-        for b in bounds {
-            let elems = match ip.bound_elems(&b.set, &base, &Ctx::NONE) {
-                Ok(e) => e,
-                Err(e) if e.is_fuel_exhausted() => return Err(e),
-                Err(_) => return Ok(None),
-            };
-            let slots = match &b.vars {
-                BoundVars::Many(ls) => ls.len(),
-                BoundVars::Tuple(_) => 1,
-            };
-            match &elems {
-                crate::eval::BoundElems::Elems(e) => {
-                    if e.is_empty() {
-                        any_empty = true;
-                    }
-                    total = total.and_then(|t| {
-                        let mut t = t;
-                        for _ in 0..slots {
-                            t = t.checked_mul(e.len())?;
-                        }
-                        Some(t)
-                    });
-                }
-                crate::eval::BoundElems::Stream(v) => {
-                    let empty = match tlx_value::ops::for_each_enumerated(v, &mut |_| Ok(false)) {
-                        Ok(empty) => empty,
-                        Err(_) if tlx_value::fuel::is_exhausted() => return Err(EvalError::fuel_exhausted()),
-                        Err(_) => return Ok(None),
-                    };
-                    if empty {
-                        any_empty = true;
-                    } else if matches!(b.vars, BoundVars::Tuple(_)) {
-                        return Ok(None);
-                    }
-                    let card = match tlx_value::ops::cardinality(v) {
-                        Ok(c) => usize::try_from(c).ok(),
-                        Err(_) if tlx_value::fuel::is_exhausted() => return Err(EvalError::fuel_exhausted()),
-                        Err(_) => None,
-                    };
-                    total = match (total, card) {
-                        (Some(mut t), Some(c)) => {
-                            let mut overflow = false;
-                            for _ in 0..slots {
-                                match t.checked_mul(c) {
-                                    Some(n) => t = n,
-                                    None => {
-                                        overflow = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            (!overflow).then_some(t)
-                        }
-                        _ => None,
-                    };
-                }
-            }
-            domains.push((&b.vars, elems));
-        }
-        if any_empty {
-            return Ok(Some((true, None)));
-        }
-        for (vars, elems) in &domains {
-            if matches!(vars, BoundVars::Tuple(_)) {
-                if let crate::eval::BoundElems::Elems(e) = elems {
-                    for i in 0..e.len() {
-                        match ip.bind_bound_vars(vars, e.get(i), &base) {
-                            Ok(_) => {}
-                            Err(e) if e.is_fuel_exhausted() => return Err(e),
-                            Err(_) => return Ok(None),
-                        }
-                    }
-                }
-            }
-        }
-        Ok(Some((false, total)))
-    });
-    match shape {
-        Err(e) if e.is_fuel_exhausted() => ForallProbe::Incomplete,
-        Err(_) | Ok(None) => ForallProbe::NotForall,
-        Ok(Some((true, _))) => ForallProbe::Empty,
-        Ok(Some((false, total))) => ForallProbe::NonEmpty { total },
+    match super::probe_const_bounds(ip, bounds, &env.interp(), true) {
+        super::ConstBoundsProbe::Empty => ForallProbe::Empty,
+        super::ConstBoundsProbe::NonEmpty { total } => ForallProbe::NonEmpty { total },
+        super::ConstBoundsProbe::Incomplete => ForallProbe::Incomplete,
+        super::ConstBoundsProbe::Failed => ForallProbe::NotForall,
     }
 }
 
