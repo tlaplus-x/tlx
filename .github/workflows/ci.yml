@@ -69,7 +69,7 @@ jobs:
           cache-dependency-path: .github/requirements-ci.txt
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: temurin
+          distribution: microsoft
           java-version: "21"
       - name: Select the repository Rust toolchain
         if: needs.changes.outputs.rust_fmt == 'true' || needs.changes.outputs.rust_clippy == 'true' || needs.changes.outputs.doc_examples == 'true'
@@ -211,7 +211,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: temurin
+          distribution: microsoft
           java-version: "21"
       - name: Select the repository Rust toolchain
         run: rustup show active-toolchain
@@ -259,7 +259,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: temurin
+          distribution: microsoft
           java-version: "21"
       - name: Select the repository Rust toolchain
         run: rustup show active-toolchain
@@ -369,7 +369,7 @@ jobs:
           python-version: "3.12"
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
-          distribution: temurin
+          distribution: microsoft
           java-version: "21"
       - name: Select the repository Rust toolchain
         run: rustup show active-toolchain
