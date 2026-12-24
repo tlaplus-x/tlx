@@ -4,11 +4,15 @@
 
 use std::sync::Arc;
 
+use tlx_compile::enc::EncModel;
+use tlx_compile::ir::{Expr, ExprKind};
 use tlx_layout::Layout;
+use tlx_runtime::explore::{explore, Options};
+use tlx_runtime::Outcome;
 use tlx_testkit::diff::Harness;
 use tlx_testkit::{module, spec};
 
-use crate::support::{assert_all_tiers_agree, assert_explore_all_backends_and_paranoid, observe_shapes};
+use crate::support::{assert_all_tiers_agree, assert_explore_all_backends_and_paranoid, backends, observe_shapes};
 
 fn verify_spec(name: &str, body: &str, cfg: &str, want_distinct: u64) {
     let src = module(name, body);
@@ -170,4 +174,194 @@ Inv == v \in {{0, 1}}
     );
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     verify_spec("QuantLetChain", &body, cfg, 2);
+}
+
+fn expr_has_let(e: &Expr) -> bool {
+    let mut found = matches!(&*e.kind, ExprKind::Let { .. });
+    if !found {
+        e.for_each_child(&mut |c| found |= expr_has_let(c));
+    }
+    found
+}
+
+#[test]
+fn multi_use_let_hoisting_respects_short_circuit_and_string_order() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    // 1. Guarded IF with fallible multi-use 0-ary LET (`10 \div x`) must NOT
+    //    hoist past `IF x = 0`.
+    verify_spec(
+        "LetGuardIf",
+        r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv ==
+    LET L == 10 \div x
+    IN (IF x = 0 THEN 0 ELSE L + L) >= 0
+"#,
+        cfg,
+        4,
+    );
+
+    // 2. Short-circuiting `\/` and `=>` with fallible multi-use 0-ary LET.
+    verify_spec(
+        "LetGuardOr",
+        r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv ==
+    LET L == 10 \div x
+    IN ((x = 0) \/ (L + L > 0)) /\ ((x # 0) => (L + L > 0))
+"#,
+        cfg,
+        4,
+    );
+
+    // 3. Action-statement LET guarded by leading conjunct (`x # 0`).
+    verify_spec(
+        "LetGuardAction",
+        r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next ==
+    \/ (x = 0 /\ x' = 1)
+    \/ (LET L == 10 \div x
+        IN /\ x # 0
+           /\ x < 3
+           /\ x' = ((L + L) % 3) + 1)
+Inv == x \in 0..3
+"#,
+        cfg,
+        3,
+    );
+
+    // 4. String-creating multi-use 0-ary LET must NOT hoist past `IF FALSE`,
+    //    preserving runtime string creation order.
+    let str_src = module(
+        "LetStringOrder",
+        r#"EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv ==
+    LET S == "a" \o "b"
+    IN IF FALSE THEN S = S ELSE ("c" \o "d") = "cd"
+"#,
+    );
+    let str_base = spec::load(&str_src, cfg);
+    let str_layout = Arc::new(Layout::new(observe_shapes(&str_base)));
+    let str_interp = assert_explore_all_backends_and_paranoid(&str_src, cfg, &str_layout, "LetStringOrder");
+    assert_eq!(str_interp.outcome, Outcome::Ok);
+    let str_h = Harness::new(&str_src, cfg);
+    assert!(!expr_has_let(&str_h.invariants[0].body), "string-creating LET must not hoist into ExprKind::Let");
+    assert_all_tiers_agree(&str_h, "LetStringOrder", 16, false);
+
+    // 5. Positive control: total multi-use 0-ary `LET T == x + 1` still hoists
+    //    and shares a single temp.
+    let total_src = module(
+        "LetTotalHoist",
+        r#"EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv ==
+    LET T == x + 1
+    IN (IF x = 0 THEN 0 ELSE T + T) >= 0
+"#,
+    );
+    let total_h = Harness::new(&total_src, cfg);
+    assert!(expr_has_let(&total_h.invariants[0].body), "total multi-use LET `x + 1` should still share a single Let temp");
+    assert_all_tiers_agree(&total_h, "LetTotalHoist", 16, false);
+
+    // 6. Strict-first fallible multi-use `LET L == 10 \div x` in `(L = 10) \/ (L = 5)`
+    //    still shares a single temp while matching error behavior when `x = 0`.
+    let strict_ok_src = module(
+        "LetStrictFirstOk",
+        r#"EXTENDS Integers
+VARIABLE x
+Init == x = 1
+Next == x = 1 /\ x' = 2
+Inv ==
+    LET L == 10 \div x
+    IN (L = 10) \/ (L = 5)
+"#,
+    );
+    let strict_ok_h = Harness::new(&strict_ok_src, cfg);
+    assert!(expr_has_let(&strict_ok_h.invariants[0].body), "strict-first multi-use LET should still share a single Let temp");
+    assert_all_tiers_agree(&strict_ok_h, "LetStrictFirstOk", 16, false);
+}
+
+#[test]
+fn image_total_does_not_leak_guarded_materialization() {
+    // Regression for `binder_narrow::image_total`: lowering `{Bad[1] \div y : y \in s}`
+    // speculatively during `Cardinality(...) >= 1` narrowing must NOT hoist
+    // fallible 0-ary `def_sid` `Bad == <<1 \div x>>` into `self.mat` when
+    // `image_total` declines.
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let src = module(
+        "ImageTotalMatLeak",
+        r#"EXTENDS Integers, FiniteSets
+VARIABLE x
+Bad == <<1 \div x>>
+Init == x = 0
+Next ==
+    IF x = 0 THEN x' = 1
+    ELSE \E s \in SUBSET {1, 2} :
+        /\ Cardinality({Bad[1] \div y : y \in s}) >= 1
+        /\ x' = 1
+Inv == x \in {0, 1}
+"#,
+    );
+    let base = Arc::new(spec::load(&src, cfg));
+    base.ip.set_compatibility(true);
+    let layout = Arc::new(Layout::new(observe_shapes(&base)));
+    let bad_def =
+        base.ip.prog.defs.iter().enumerate().find(|(_, d)| &*d.name == "Bad").map(|(i, _)| tlx_sema::hir::DefId(i as u32)).unwrap();
+    let bad_shape = tlx_layout::Shape::Tuple(vec![tlx_layout::Shape::Int { lo: 0, hi: 2 }].into());
+    let def_shapes = vec![(bad_def, bad_shape)];
+
+    let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
+    let interp = explore(base.as_ref(), &opts);
+    assert_eq!(interp.outcome, Outcome::Ok);
+    assert_eq!(interp.stats.distinct, 2);
+
+    for paranoid in [false, true] {
+        for (backend, settings) in backends(paranoid) {
+            let model = EncModel::new(base.clone(), layout.clone(), def_shapes.clone(), &settings);
+            let compiled = explore(&model, &opts);
+            assert_eq!(compiled.outcome, interp.outcome, "ImageTotalMatLeak {backend} paranoid={paranoid}");
+            assert_eq!(compiled.stats.distinct, interp.stats.distinct, "ImageTotalMatLeak {backend} paranoid={paranoid}");
+            assert_eq!(compiled.stats.generated, interp.stats.generated, "ImageTotalMatLeak {backend} paranoid={paranoid}");
+        }
+    }
+
+    // Also verify predicate-position `\A s \in SUBSET {1, 2} : s = {} \/ ...`
+    // with `{Bad[1] \div y : y \in {}}` doesn't leak `Bad` into `mat`.
+    let pred_src = module(
+        "ImageTotalPredLeak",
+        r#"EXTENDS Integers, FiniteSets
+VARIABLE x
+Bad == <<1 \div x>>
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == \A s \in SUBSET {1, 2} : x = 0 \/ s = {} \/ Cardinality({Bad[1] \div y : y \in s}) >= 1
+"#,
+    );
+    let pbase = Arc::new(spec::load(&pred_src, cfg));
+    pbase.ip.set_compatibility(true);
+    let playout = Arc::new(Layout::new(observe_shapes(&pbase)));
+    let pbad = pbase.ip.prog.defs.iter().enumerate().find(|(_, d)| &*d.name == "Bad").map(|(i, _)| tlx_sema::hir::DefId(i as u32)).unwrap();
+    let pdef_shapes = vec![(pbad, tlx_layout::Shape::Tuple(vec![tlx_layout::Shape::Int { lo: 0, hi: 2 }].into()))];
+    let pinterp = explore(pbase.as_ref(), &opts);
+    assert_eq!(pinterp.outcome, Outcome::Ok);
+    for paranoid in [false, true] {
+        for (backend, settings) in backends(paranoid) {
+            let model = EncModel::new(pbase.clone(), playout.clone(), pdef_shapes.clone(), &settings);
+            let compiled = explore(&model, &opts);
+            assert_eq!(compiled.outcome, pinterp.outcome, "ImageTotalPredLeak {backend} paranoid={paranoid}");
+            assert_eq!(compiled.stats.distinct, pinterp.stats.distinct, "ImageTotalPredLeak {backend} paranoid={paranoid}");
+        }
+    }
 }

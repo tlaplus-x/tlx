@@ -64,6 +64,15 @@ impl Lowerer<'_> {
         x
     }
 
+    /// Run `f` with `self.primed` set to `self.primed || primed`, restoring on exit.
+    fn with_primed<T>(&mut self, primed: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = self.primed;
+        self.primed = prev || primed;
+        let out = f(self);
+        self.primed = prev;
+        out
+    }
+
     /// Lower an expression (value semantics).
     pub(super) fn expr(&mut self, e: &hir::Expr, env: &LEnv, st: &St) -> Expr {
         self.expr_with_mode(e, env, st, SetMode::Exact)
@@ -996,7 +1005,7 @@ impl Lowerer<'_> {
     ) -> Option<Expr> {
         let app_expr = hir::Expr::new(H::FnApp { func: func.clone(), args: args.to_vec() }, func.span);
         self.with_expr_call_guard(&app_expr, env, into, |this| {
-            let target = this.fn_target_of(func, env)?;
+            let (target, primed_target) = this.fn_target_of(func, env, !st.init)?;
             let (bounds, body, base_env, def_id) = match &target {
                 FnTarget::Def(d, denv) => {
                     let DefKind::Fn { bounds, body } = &this.ip.prog.defs[d.idx()].kind else { return None };
@@ -1006,7 +1015,7 @@ impl Lowerer<'_> {
             };
             let (vars, bound_args) = this.match_fn_bounds_and_args(bounds, args, env)?;
             let Some(d) = def_id else {
-                let out = this.inline_fn_level(None, &vars, body, &bound_args, &base_env, st)?;
+                let out = this.inline_fn_level(None, &vars, body, &bound_args, &base_env, primed_target, st)?;
                 return Some(match into {
                     Some(sid) => this.coerce_enc(out, sid),
                     None => out,
@@ -1018,6 +1027,9 @@ impl Lowerer<'_> {
             };
             let calls = tlx_sema::visit::def_calls(&this.ip.prog, body, d);
             if calls > 0 {
+                if primed_target {
+                    return None;
+                }
                 if let Some(x) = this.recursive_fn_call(d, &vars, body, &bound_args, denv, calls, into, st) {
                     return Some(x);
                 }
@@ -1062,7 +1074,7 @@ impl Lowerer<'_> {
                 loop {
                     let mark = this.frame.snapshot();
                     this.fn_result.push((d, ty, false));
-                    let out = this.inline_fn_level(Some(d), &vars, body, &bound_args, &base_env, st);
+                    let out = this.inline_fn_level(Some(d), &vars, body, &bound_args, &base_env, primed_target, st);
                     let (_, _, used) = this.fn_result.pop().expect("balanced fn_result");
                     if this.expr_unwind {
                         this.frame.restore(mark);
@@ -1086,7 +1098,7 @@ impl Lowerer<'_> {
                     }
                 }
             }
-            this.inline_fn_level(Some(d), &vars, body, &bound_args, &base_env, st)
+            this.inline_fn_level(Some(d), &vars, body, &bound_args, &base_env, primed_target, st)
         })
     }
 
@@ -1166,31 +1178,39 @@ impl Lowerer<'_> {
     /// `func` denotes (through 0-ary definitions and by-name arguments), and
     /// the environment of its use.
     fn fn_def_of(&self, func: &hir::Expr, env: &LEnv) -> Option<(hir::DefId, LEnv)> {
-        match self.fn_target_of(func, env)? {
-            FnTarget::Def(d, denv) => Some((d, denv)),
-            FnTarget::Construct(..) => None,
+        match self.fn_target_of(func, env, false)? {
+            (FnTarget::Def(d, denv), false) => Some((d, denv)),
+            _ => None,
         }
     }
 
     /// The function definition `f[x \in S] == ...` or function constructor
     /// `[x \in S |-> body]` that `func` denotes through 0-ary definitions and
-    /// by-name arguments, together with the environment of its use.
-    fn fn_target_of(&self, func: &hir::Expr, env: &LEnv) -> Option<FnTarget> {
+    /// by-name arguments, together with the environment of its use and whether
+    /// an enclosing `'` primes its domain and body.
+    fn fn_target_of(&self, func: &hir::Expr, env: &LEnv, allow_prime: bool) -> Option<(FnTarget, bool)> {
         let (mut e, mut env) = (func.clone(), env.clone());
+        let mut primed = false;
         for _ in 0..16 {
             match &*e.kind {
                 H::Local(l) => match env.lookup(*l, &self.ip.prog) {
                     Some(LBind::Thunk(x, xenv)) => (e, env) = (x, xenv),
                     _ => return None,
                 },
-                H::FnConstruct { bounds, body } => return Some(FnTarget::Construct(bounds.clone(), body.clone(), env)),
+                H::Builtin { op: B::Prime, args }
+                    if allow_prime && !primed && !self.primed && args.len() == 1 && !self.ip.is_builtin_overridden(B::Prime) =>
+                {
+                    primed = true;
+                    e = args[0].clone();
+                }
+                H::FnConstruct { bounds, body } => return Some((FnTarget::Construct(bounds.clone(), body.clone(), env), primed)),
                 H::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
                     let d = self.ip.redirect_def(*d);
                     if self.ip.has_def_value(d) || self.ip.prog.defs[d.idx()].builtin.is_some() {
                         return None;
                     }
                     match &self.ip.prog.defs[d.idx()].kind {
-                        DefKind::Fn { .. } => return Some(FnTarget::Def(d, env)),
+                        DefKind::Fn { .. } => return Some((FnTarget::Def(d, env), primed)),
                         DefKind::Op(body) if !self.inline_stack.contains(&d) => {
                             let base = self.def_env(d, &env);
                             (e, env) = (body.clone(), base);
@@ -1209,6 +1229,9 @@ impl Lowerer<'_> {
     /// function's domain and body. Arguments and `body` lower under the
     /// caller's `self.keep_lazy`, while domain membership checks lower under
     /// `keep_lazy = true` (matching TLC `OPCODE_fa` + `OPCODE_fc`/`OPCODE_rfs`).
+    /// When `primed_target` is set (`(f')[args]`), arguments lower in the
+    /// caller's state while domain checks and `body` lower primed.
+    #[allow(clippy::too_many_arguments)]
     fn inline_fn_level(
         &mut self,
         def: Option<hir::DefId>,
@@ -1216,59 +1239,48 @@ impl Lowerer<'_> {
         body: &hir::Expr,
         args: &[(hir::Expr, LEnv)],
         base_env: &LEnv,
+        primed_target: bool,
         st: &St,
     ) -> Option<Expr> {
-        let mark = self.frame.snapshot();
-        let mut benv = base_env.clone();
-        let mut binds = Vec::new();
-        let mut checks = Vec::new();
-        for ((vars, set), (arg, aenv)) in vars.iter().zip(args) {
-            if let BoundVars::Tuple(ls) = vars {
-                let Some(in_dom) = self.bind_tuple_arg(ls, set, arg, aenv, &mut benv, &mut binds, st) else {
-                    if !self.expr_unwind {
-                        self.frame.restore(mark);
-                    }
+        self.try_speculative(|this| {
+            let mut benv = base_env.clone();
+            let mut binds = Vec::new();
+            let mut checks = Vec::new();
+            for ((vars, set), (arg, aenv)) in vars.iter().zip(args) {
+                if let BoundVars::Tuple(ls) = vars {
+                    let in_dom = this.bind_tuple_arg(ls, set, arg, aenv, &mut benv, &mut binds, primed_target, st)?;
+                    checks.push(in_dom);
+                    continue;
+                }
+                let v = vars.locals()[0];
+                let a = this.expr(arg, aenv, st);
+                if this.expr_unwind || (a.ty == Ty::Val && !matches!(&*a.kind, ExprKind::Const(_))) {
                     return None;
-                };
+                }
+                let (a, bind) = this.share(a);
+                binds.extend(bind);
+                benv = benv.bind(v, LBind::Ir(a));
+                let x = hir::Expr::new(H::Local(v), set.span);
+                let in_dom = this.with_primed(primed_target, |this| this.with_keep_lazy(true, |this| this.typed_in(&x, set, &benv, st)));
+                if this.expr_unwind || in_dom.ty != Ty::Bool {
+                    return None;
+                }
                 checks.push(in_dom);
-                continue;
             }
-            let v = vars.locals()[0];
-            let a = self.expr(arg, aenv, st);
-            if self.expr_unwind {
+            if let Some(d) = def {
+                this.inline_stack.push(d);
+            }
+            let out = this.with_primed(primed_target, |this| this.with_guarded_branch(true, |this| this.expr(body, &benv, st)));
+            if def.is_some() {
+                this.inline_stack.pop();
+            }
+            if this.expr_unwind {
                 return None;
             }
-            if a.ty == Ty::Val && !matches!(&*a.kind, ExprKind::Const(_)) {
-                self.frame.restore(mark);
-                return None;
-            }
-            let (a, bind) = self.share(a);
-            binds.extend(bind);
-            benv = benv.bind(v, LBind::Ir(a));
-            let x = hir::Expr::new(H::Local(v), set.span);
-            let in_dom = self.with_keep_lazy(true, |this| this.typed_in(&x, set, &benv, st));
-            if self.expr_unwind {
-                return None;
-            }
-            if in_dom.ty != Ty::Bool {
-                self.frame.restore(mark);
-                return None;
-            }
-            checks.push(in_dom);
-        }
-        if let Some(d) = def {
-            self.inline_stack.push(d);
-        }
-        let out = self.with_guarded_branch(true, |this| this.expr(body, &benv, st));
-        if def.is_some() {
-            self.inline_stack.pop();
-        }
-        if self.expr_unwind {
-            return None;
-        }
-        let fail = Expr::new(out.ty, ExprKind::Fail("Attempted to apply function to an argument not in its domain.".into()));
-        let in_dom = if checks.len() == 1 { checks.pop().unwrap() } else { and(checks) };
-        Some(let_in(binds.into_iter().rev(), Expr::new(out.ty, ExprKind::If(in_dom, out, fail))))
+            let fail = Expr::new(out.ty, ExprKind::Fail("Attempted to apply function to an argument not in its domain.".into()));
+            let in_dom = if checks.len() == 1 { checks.pop().unwrap() } else { and(checks) };
+            Some(let_in(binds.into_iter().rev(), Expr::new(out.ty, ExprKind::If(in_dom, out, fail))))
+        })
     }
 
     /// Bind the tuple binder `ls` (of domain `set`) of a function definition
@@ -1285,6 +1297,7 @@ impl Lowerer<'_> {
         aenv: &LEnv,
         benv: &mut LEnv,
         binds: &mut Vec<(Temp, Expr)>,
+        primed_target: bool,
         st: &St,
     ) -> Option<Expr> {
         if let Some((t, tenv)) = self.peel(arg, aenv) {
@@ -1304,7 +1317,7 @@ impl Lowerer<'_> {
                 }
                 let span = set.span;
                 let tuple = hir::Expr::new(H::Tuple(ls.iter().map(|l| hir::Expr::new(H::Local(*l), span)).collect()), span);
-                let in_dom = self.with_keep_lazy(true, |this| this.typed_in(&tuple, set, benv, st));
+                let in_dom = self.with_primed(primed_target, |this| this.with_keep_lazy(true, |this| this.typed_in(&tuple, set, benv, st)));
                 if self.expr_unwind {
                     return None;
                 }
@@ -1331,7 +1344,7 @@ impl Lowerer<'_> {
         for (l, p) in ls.iter().zip(parts) {
             *benv = benv.bind(*l, LBind::Ir(p));
         }
-        let in_dom = self.with_keep_lazy(true, |this| this.member_of(a, set, benv, st));
+        let in_dom = self.with_primed(primed_target, |this| this.with_keep_lazy(true, |this| this.member_of(a, set, benv, st)));
         if self.expr_unwind {
             return None;
         }

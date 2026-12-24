@@ -32,6 +32,7 @@ pub(super) struct FnKey {
     def: hir::DefId,
     params: Vec<Ty>,
     primed: bool,
+    keep_lazy: bool,
     init: bool,
     assigned: Vec<bool>,
     into: Option<ShapeId>,
@@ -146,6 +147,9 @@ pub(super) struct Calls {
     /// (so a 1-call-site helper shared across multiple split action instances
     /// is outlined from its second encounter onward).
     seen_helpers: std::collections::HashSet<hir::DefId>,
+    /// Undo log of insertions into `seen_helpers` so `try_speculative` can
+    /// roll back helper encounters from declined speculative probes in O(delta).
+    seen_helpers_log: Vec<hir::DefId>,
     /// Memoized converged parameter demands for non-`LET` module operators.
     param_demands: std::cell::RefCell<HashMap<ParamDemandKey, Box<[ParamDemand]>>>,
     /// Map from `(body Arc ptr, first param LocalId)` to non-`LET` module
@@ -162,6 +166,29 @@ impl Calls {
     /// body).
     pub(super) fn compiling(&self, d: hir::DefId) -> bool {
         self.progress.iter().any(|p| p.key.def == d)
+    }
+
+    /// Record a 1-call-site helper encounter; returns `true` on the first
+    /// encounter (logging it so a declined speculative probe can undo it).
+    pub(super) fn mark_seen_helper(&mut self, d: hir::DefId) -> bool {
+        if self.seen_helpers.insert(d) {
+            self.seen_helpers_log.push(d);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Snapshot length of `seen_helpers_log` for speculative rollback.
+    pub(super) fn seen_helpers_mark(&self) -> usize {
+        self.seen_helpers_log.len()
+    }
+
+    /// Undo any `seen_helpers` entries inserted since `mark`.
+    pub(super) fn restore_seen_helpers(&mut self, mark: usize) {
+        for d in self.seen_helpers_log.drain(mark..) {
+            self.seen_helpers.remove(&d);
+        }
     }
 
     /// Look up memoized parameter demands for a completed module operator key.
@@ -297,6 +324,7 @@ impl Lowerer<'_> {
         let in_progress = self.calls.progress.iter().rposition(|p| {
             p.key.def == d
                 && p.key.primed == self.primed
+                && p.key.keep_lazy == self.keep_lazy
                 && p.key.init == st.init
                 && p.key.assigned == assigned
                 && (p.key.ret_mode == expr::SetMode::Exact || ret_mode == expr::SetMode::SetExt)
@@ -320,7 +348,9 @@ impl Lowerer<'_> {
             Some(i) => self.calls.progress[i].param_ext.clone(),
             None => self.operator_param_ext(d, params, body, ret_mode, st),
         };
+        let mark = self.frame.snapshot();
         let Some((vals, lets)) = self.eval_outline_args(args, &param_ext, env, st, defer_plan) else {
+            self.frame.restore(mark);
             if let Some(i) = in_progress {
                 self.calls.progress[i].poisoned = true;
             }
@@ -333,6 +363,7 @@ impl Lowerer<'_> {
             def: d,
             params: vals.iter().map(|x| x.ty).collect(),
             primed: self.primed,
+            keep_lazy: self.keep_lazy,
             init: st.init,
             assigned,
             into,
@@ -340,7 +371,10 @@ impl Lowerer<'_> {
             caps: Vec::new(),
         };
         let src = FnSrc { params: params.to_vec(), body: body.clone(), base: base.clone(), domains: None, caps: Vec::new(), param_ext };
-        let call = self.call_fn(key, &src, vals, st)?;
+        let Some(call) = self.call_fn(key, &src, vals, st) else {
+            self.frame.restore(mark);
+            return None;
+        };
         Some(let_in(lets.into_iter().rev(), call))
     }
 
@@ -377,7 +411,7 @@ impl Lowerer<'_> {
         if !worth_outlining(body) {
             return None;
         }
-        if self.def_ref_count(d) < 2 && self.calls.seen_helpers.insert(d) {
+        if self.def_ref_count(d) < 2 && self.calls.mark_seen_helper(d) {
             return None;
         }
         if !args.is_empty() && self.const_driven_call(args, env) {
@@ -421,6 +455,7 @@ impl Lowerer<'_> {
             def: d,
             params: vals.iter().map(|x| x.ty).collect(),
             primed: self.primed,
+            keep_lazy: self.keep_lazy,
             init: st.init,
             assigned,
             into,
@@ -436,11 +471,14 @@ impl Lowerer<'_> {
         }
         let start = self.typing.funcs.len();
         let src = FnSrc { params: params.to_vec(), body: body.clone(), base: base.clone(), domains: None, caps: Vec::new(), param_ext };
-        let (out, temps, ptemps) = self.lower_fn_body(&key, &src, st);
+        let (out, temps, ptemps, unwound) = self.lower_fn_body(&key, &src, st);
         let mut cov = crate::ir::Coverage::default();
         cov.expr(&out);
-        let ok =
-            out.ty != Ty::Val && cov.fully_typed() && helper_ir_native(&out) && (expr_nodes(&out) >= HELPER_MIN_IR || expr_has_loop(&out));
+        let ok = !unwound
+            && out.ty != Ty::Val
+            && cov.fully_typed()
+            && helper_ir_native(&out)
+            && (expr_nodes(&out) >= HELPER_MIN_IR || expr_has_loop(&out));
         if !ok {
             self.rollback_fns(start);
             if self.calls.progress.is_empty() {
@@ -505,14 +543,24 @@ impl Lowerer<'_> {
         let mut exprs = domains.clone();
         exprs.push(body.clone());
         let mut keys = Vec::new();
-        let (caps, cvals) = self.captures(&exprs, &params, env, &mut keys, st)?;
+        let mark = self.frame.snapshot();
+        let Some((caps, cvals)) = self.captures(&exprs, &params, env, &mut keys, st) else {
+            self.frame.restore(mark);
+            return None;
+        };
         // A definition classified action-level (e.g. through an operator
         // argument) is compiled if it does not access the next state.
         if self.ip.is_action_level(d) && !(exprs.iter().all(|e| self.state_level(e, &mut Vec::new())) && self.caps_state_level(&caps)) {
+            self.frame.restore(mark);
             return None;
         }
         let i = self.calls.progress.iter().rposition(|p| {
-            p.key.def == d && p.key.primed == self.primed && p.key.init == st.init && p.key.assigned == assigned && p.key.caps == keys
+            p.key.def == d
+                && p.key.primed == self.primed
+                && p.key.keep_lazy == self.keep_lazy
+                && p.key.init == st.init
+                && p.key.assigned == assigned
+                && p.key.caps == keys
         });
         let mut vals = Vec::new();
         for (a, aenv) in args {
@@ -520,6 +568,7 @@ impl Lowerer<'_> {
             match self.typed_arg(x) {
                 Some(x) => vals.push(x),
                 None => {
+                    self.frame.restore(mark);
                     if let Some(i) = i {
                         self.calls.progress[i].poisoned = true;
                     }
@@ -535,6 +584,7 @@ impl Lowerer<'_> {
             def: d,
             params: vals.iter().map(|x| x.ty).collect(),
             primed: self.primed,
+            keep_lazy: self.keep_lazy,
             init: st.init,
             assigned,
             into,
@@ -543,7 +593,11 @@ impl Lowerer<'_> {
         };
         let src =
             FnSrc { params, body: body.clone(), base: LEnv::new(Env::default()), domains: Some(domains), caps, param_ext: Vec::new() };
-        self.call_fn(key, &src, vals, st)
+        let Some(call) = self.call_fn(key, &src, vals, st) else {
+            self.frame.restore(mark);
+            return None;
+        };
+        Some(call)
     }
 
     /// The captured locals of `exprs` (bound in `env`, other than `params`):
@@ -820,9 +874,10 @@ impl Lowerer<'_> {
         self.typing.funcs.push(placeholder.clone());
         self.typing.funcs_changed();
         self.calls.progress.push(InProgress { key: key.clone(), id: start as u32, ret, poisoned: false, param_ext: src.param_ext.clone() });
-        let (out, temps, ptemps) = self.lower_fn_body(key, src, st);
+        let (out, temps, ptemps, unwound) = self.lower_fn_body(key, src, st);
         self.typing.invalidate();
-        let poisoned = self.calls.progress.pop().is_none_or(|p| p.poisoned);
+        let popped_poisoned = self.calls.progress.pop().is_none_or(|p| p.poisoned);
+        let poisoned = unwound || popped_poisoned;
         (out, (temps, ptemps), poisoned)
     }
 
@@ -834,13 +889,16 @@ impl Lowerer<'_> {
     }
 
     /// `d`'s body in a fresh frame (the caller's frame is swapped out and
-    /// restored): the result, the frame's temps and the parameter temps.
-    fn lower_fn_body(&mut self, key: &FnKey, src: &FnSrc, st: &St) -> (Expr, Vec<Ty>, Vec<Temp>) {
+    /// restored): the result, the frame's temps, the parameter temps, and
+    /// whether lowering unwound inside the body.
+    fn lower_fn_body(&mut self, key: &FnKey, src: &FnSrc, st: &St) -> (Expr, Vec<Ty>, Vec<Temp>, bool) {
         let outer = self.frame.swap();
         // The body of `key.def` runs with `key.def` on the inline stack (to
-        // stop at its own recursion) and in the primed-ness of the call site.
+        // stop at its own recursion) and in the primed/keep_lazy context of
+        // the call site.
         self.inline_stack.push(key.def);
         self.primed = key.primed;
+        self.keep_lazy = key.keep_lazy;
         let mut env = src.base.clone();
         let mut ptemps = Vec::new();
         let mut tys = key.params.iter().copied();
@@ -876,11 +934,14 @@ impl Lowerer<'_> {
             let fail = Expr::new(out.ty, ExprKind::Fail("Attempted to apply function to an argument not in its domain.".into()));
             out = Expr::new(out.ty, ExprKind::If(in_dom, out, fail));
         }
-        self.hoist_typed(&mut out);
-        self.share_ranks(&mut out);
+        let unwound = self.frame.expr_unwind;
+        if !unwound {
+            self.hoist_typed(&mut out);
+            self.share_ranks(&mut out);
+        }
         let temps = std::mem::take(&mut self.frame.temps);
         self.frame = outer;
-        (out, temps, ptemps)
+        (out, temps, ptemps, unwound)
     }
 
     /// Bind captures `caps` over `env`, the values to parameters of the

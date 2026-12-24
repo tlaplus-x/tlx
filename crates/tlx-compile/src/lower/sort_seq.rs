@@ -191,10 +191,13 @@ impl Lowerer<'_> {
     ) -> Option<u32> {
         let (s_ty, e_ty) = (Ty::Enc(seq_sid), Ty::Enc(esid));
         let primed = self.primed;
+        let keep_lazy = self.keep_lazy;
         let outer = self.frame.swap();
         // The comparator is evaluated in the calling context (its arguments
-        // are the sequence's elements, read from the encoded source).
+        // are the sequence's elements, read from the encoded source; TLC's
+        // `sort_seq` propagates `KeepLazy` into `apply_opval_values`).
         self.primed = primed;
+        self.keep_lazy = keep_lazy;
 
         // insert(p, e): IF len(p) = 0 THEN <<e>>
         //               ELSE IF Op(e, p[len]) THEN insert(p[1..len-1], e) \o <<p[len]>>
@@ -207,6 +210,7 @@ impl Lowerer<'_> {
         let last = Expr::new(e_ty, ExprKind::SeqIndex { base: p_ref.clone(), arg: len.clone(), slot });
         let cenv = lenv.bind(params[0], LBind::Ir(e_ref.clone())).bind(params[1], LBind::Ir(last.clone()));
         let cond = self.bool_expr(body, &cenv, st);
+        let ins_unwound = self.frame.expr_unwind;
         let typed_cond = cond.ty == Ty::Bool;
         let empty = Expr::new(Ty::Bool, ExprKind::Eq(len.clone(), int_lit(0)));
         let tail = Expr::new(
@@ -234,6 +238,7 @@ impl Lowerer<'_> {
         // sort(s, n): IF n = 0 THEN <<>> ELSE insert(sort(s, n - 1), s[n])
         self.frame.swap();
         self.primed = primed;
+        self.keep_lazy = keep_lazy;
         let s_t = self.temp(s_ty);
         let k_t = self.temp(Ty::Int);
         let s_ref = temp_ref(s_ty, s_t);
@@ -244,6 +249,7 @@ impl Lowerer<'_> {
         let kth = Expr::new(e_ty, ExprKind::SeqIndex { base: s_ref, arg: k_ref, slot });
         let step = Expr::new(s_ty, ExprKind::Call { func: PENDING_INSERT, args: vec![sorted, kth] });
         let sort_body = Expr::new(s_ty, ExprKind::If(done, self.zero_enc(seq_sid), step));
+        let sort_unwound = self.frame.expr_unwind;
         let sort_temps = std::mem::take(&mut self.frame.temps);
         let sort_ptemps = vec![s_t, k_t];
         self.frame = outer;
@@ -251,7 +257,7 @@ impl Lowerer<'_> {
         // Both bodies must be fully typed: a boxed node (a comparator the
         // typed lowering could not reach) or an interpreter fallback would
         // make the call a host region, slower than the interpreter alone.
-        if !typed_cond || !sort_typed(&ins_body) || !sort_typed(&sort_body) {
+        if ins_unwound || sort_unwound || !typed_cond || !sort_typed(&ins_body) || !sort_typed(&sort_body) {
             return None;
         }
         let ins_idx = self.typing.funcs.len() as u32;

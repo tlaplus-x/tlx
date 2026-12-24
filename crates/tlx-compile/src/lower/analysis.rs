@@ -3,7 +3,9 @@
 //! or branch, constness, and resolving references to the expressions they
 //! stand for (definitions, LET and call-by-name bindings).
 
+mod let_hoist;
 mod set_mode;
+pub(in crate::lower) mod strict;
 
 use tlx_eval::env::{Binding, Env};
 use tlx_eval::Interp;
