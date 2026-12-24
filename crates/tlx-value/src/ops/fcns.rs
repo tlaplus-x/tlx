@@ -322,7 +322,13 @@ pub fn domain(f: &Value) -> Result<Value> {
 pub fn field(r: &Value, field: Sym) -> Result<Value> {
     match field_ref(r, field)? {
         Some(v) => Ok(v.clone()),
-        None => apply(r, &Value::Str(field)),
+        None => match r {
+            // TLC's `Tool.evalApplImpl` (`OPCODE_rs`) converts any non-record
+            // receiver via `r.toFcnRcd()`, materializing a `LazyFcn` across its
+            // entire domain before selecting `field`.
+            Value::LazyFcn(l) => apply(&crate::value::lazy_fcn_to_value(&**l)?, &Value::Str(field)),
+            _ => unreachable!("field_ref returns None only for Value::LazyFcn"),
+        },
     }
 }
 

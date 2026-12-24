@@ -535,21 +535,63 @@ pub fn difference(s: &Value, t: &Value) -> Result<Value> {
     Ok(lazy(LazySet::Diff(s.clone(), t.clone())))
 }
 
+/// Prepare the base `a` of `SUBSET a` for `(SUBSET a) \subseteq (SUBSET b)`
+/// with the exact validation, `-maxSetSize` bound, 32-bit overflow checks, and
+/// normalized order of TLC's `SubsetValue.elements()`, without materializing
+/// nested powersets: normalize the underlying non-`SUBSET` base once, validate
+/// each powerset layer's 32-bit `size` (`< 31`), and rebuild `SUBSET` lazily.
+fn normalize_subset_base(a: &Value) -> Result<Value> {
+    if !is_enumerable(a) {
+        return err(format!("Attempted to compute the value of an expression of form\nSUBSET S, but S is a non-enumerable value:\n{a}"));
+    }
+    match a {
+        Value::Set(_) => Ok(a.clone()),
+        Value::Interval(lo, hi) => {
+            let _ = interval_len(*lo, *hi)?;
+            Ok(a.clone())
+        }
+        Value::LazySet(l) => match &**l {
+            LazySet::Subset(inner) => {
+                // Match TLC's `SubsetValue.toSetEnum()` checking `size()`
+                // first so compositional overflows fail before enumerating a
+                // large inner base.
+                if super::size_fact(a) == super::SizeFact::Overflow {
+                    let _ = size(a)?;
+                }
+                let rebuilt = lazy(LazySet::Subset(normalize_subset_base(inner)?));
+                let _ = size(&rebuilt)?;
+                Ok(rebuilt)
+            }
+            _ => Ok(Value::Set(Arc::from(enumerate_normalized(a)?))),
+        },
+        _ => unreachable!("is_enumerable only holds for Set, Interval, and enumerable LazySet"),
+    }
+}
+
 /// `s \subseteq t`
 pub fn subseteq(s: &Value, t: &Value) -> Result<bool> {
     if !is_enumerable(s) {
         return err("Attempted to evaluate an expression of form S \\subseteq T, but S was not enumerable.");
     }
     if let (Value::Interval(a, b), Value::Interval(c, d)) = (s, t) {
-        if c <= a && d >= b {
+        // TLC's `IntervalValue.elements()` calls `size()`, enforcing the 32-bit
+        // length bound on the LHS interval before testing membership in `t`
+        // (`IntervalValue.member` on `t` only compares endpoints).
+        let len = interval_len(*a, *b)?;
+        if len == 0 || (c <= a && d >= b) {
             return Ok(true);
         }
     }
     if let (Value::LazySet(x), Value::LazySet(y)) = (s, t) {
         if let (LazySet::Subset(a), LazySet::Subset(b)) = (&**x, &**y) {
-            if is_enumerable(a) {
-                return subseteq(a, b);
-            }
+            // TLC's `SubsetValue.elements()` materializes and normalizes `a` up
+            // front (`-maxSetSize`, filter predicates, pairwise comparability,
+            // 32-bit nested powerset overflow, and normalized order). Once `a`
+            // is normalized, every subset before singleton `{e_i}` uses only
+            // `e_0..e_{i-1}`, so testing `e_i \in b` in normalized order is
+            // equivalent to streaming all `2^|a|` subsets.
+            let norm_a = normalize_subset_base(a)?;
+            return subseteq(&norm_a, b);
         }
     }
     let mut res = true;
