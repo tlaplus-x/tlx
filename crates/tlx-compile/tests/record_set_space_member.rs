@@ -471,3 +471,114 @@ Inv == cur \in QSet
         Some(&Outcome::InvariantViolated("Inv".into())),
     );
 }
+
+#[test]
+fn non_set_space_operands_match_interp_across_all_backends_and_paranoid() {
+    use tlx_compile::ir::ExprKind;
+    use tlx_compile::lower::Lowerer;
+    use tlx_compile::types::Typing;
+    use tlx_testkit::spec;
+
+    // 1. Non-set constant and dynamic/operator-wrapped operands in HIR set spaces
+    //    must be rejected by `set_space_construct_infallible`, `prepare_space_operand`,
+    //    `member_fn_set_hir`, and `map_domain_eq_hir` (falling back to runtime `In`
+    //    instead of lowering structurally), while matching `-interp` across IR, JIT,
+    //    C, and `TLX_PARANOID=1`.
+    let error_cases: &[(&str, &str)] = &[
+        ("seq non-set elem match", "s \\in Seq(42)"),
+        ("seq non-set op-wrapped", "s \\in Seq(BadConst)"),
+        ("seq non-set dynamic", "s \\in Seq(n)"),
+        ("record set non-set field match", "r \\in [a : 42, b : {n}]"),
+        ("record set non-set dynamic field", "r \\in [a : n, b : {n}]"),
+        ("times non-set component match", "t \\in ({1} \\X 42)"),
+        ("times non-set dynamic component", "t \\in ({1, n} \\X 42)"),
+        ("subset record set non-set member", "sr \\in SUBSET [a : 42, b : {n}]"),
+        ("fn set non-set const domain on record", "r \\in [42 -> {n}]"),
+        ("fn set non-set const domain on map", "m \\in [42 -> {n}]"),
+        ("fn set non-set const domain on seq", "s \\in [42 -> {n}]"),
+        ("fn set non-set const domain on tuple", "t \\in [42 -> {n}]"),
+        ("fn set non-set const range on map", "m \\in [{1} -> 42]"),
+        ("fn set non-set op-wrapped domain on map", "m \\in [BadConst -> {n}]"),
+        ("fn set non-set dynamic domain on map", "m \\in [n -> {n}]"),
+    ];
+
+    for &(label, inv_expr) in error_cases {
+        let src = module(
+            "NonSetSpaceErrors",
+            &format!(
+                r#"EXTENDS Integers, Sequences, TLC
+BadConst == 42
+VARIABLES n, s, r, t, sr, m
+Init ==
+    /\ n = 42
+    /\ s = <<1>>
+    /\ r = [a |-> 1, b |-> 42]
+    /\ t = <<1, 2>>
+    /\ sr = {{[a |-> 1, b |-> 42]}}
+    /\ m = (1 :> 42)
+Next == UNCHANGED <<n, s, r, t, sr, m>>
+Inv == {inv_expr}
+"#
+            ),
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let h = Harness::new(&src, cfg);
+        let rep = explore_all_backends_and_paranoid(&src, cfg, &h.layout, label);
+        assert!(matches!(rep.outcome, Outcome::Error(_)), "{label}: expected runtime error, got {:?}", rep.outcome);
+    }
+
+    // 2. Non-set operands in short-circuiting positions (`<<>> \in Seq(42)`,
+    //    `[a |-> 1] \in [z : 42]`, `<<1>> \in ({1} \X 42)`, `{} \in SUBSET [z : 42]`,
+    //    and HIR dynamic-sibling variants) must also agree identically with `-interp`
+    //    across IR, JIT, C, and `TLX_PARANOID=1`, AND HIR `member_space_hir` must
+    //    decline structural decomposition whenever any operand is a non-set constant.
+    let hir_decline_src = module(
+        "NonSetSpaceHirDecline",
+        r#"EXTENDS Integers, Sequences, TLC
+BadConst == 42
+VARIABLES n, s, r, t, sr, m
+Init ==
+    /\ n = 1
+    /\ s = <<>>
+    /\ r = [a |-> 1]
+    /\ t = <<1>>
+    /\ sr = {}
+    /\ m = (1 :> 1)
+Next == UNCHANGED <<n, s, r, t, sr, m>>
+InvSeqEmpty == s \in Seq(42)
+InvRecMismatch == ~(r \in [z : 42])
+InvRecHirMismatch == ~(r \in [z : 42, k : {n}])
+InvTimesLenMismatch == ~(t \in ({1} \X 42))
+InvTimesHirLenMismatch == ~(t \in ({n} \X 42))
+InvSubsetEmpty == sr \in SUBSET [z : 42]
+InvSubsetHirEmpty == sr \in SUBSET [z : 42, k : {n}]
+InvRecHirRaw == r \in [z : 42, k : {n}]
+InvTimesHirRaw == t \in ({n} \X 42)
+InvFnSetHirMap == m \in [42 -> {n}]
+InvFnSetHirMapRange == m \in [{n} -> BadConst]
+"#,
+    );
+    let hir_decline_cfg = "INIT Init\nNEXT Next\n\
+INVARIANTS InvSeqEmpty InvRecMismatch InvRecHirMismatch InvTimesLenMismatch \
+InvTimesHirLenMismatch InvSubsetEmpty InvSubsetHirEmpty\n\
+CHECK_DEADLOCK FALSE\n";
+    let h = Harness::new(&hir_decline_src, hir_decline_cfg);
+    let rep = explore_all_backends_and_paranoid(&hir_decline_src, hir_decline_cfg, &h.layout, "non-set space short-circuit parity");
+    assert_eq!(rep.outcome, Outcome::Ok);
+
+    // Verify `member_space_hir` declines HIR spaces with non-set constant operands
+    // (does not emit `Const(Bool(_))` via structural short-circuit).
+    let base = Arc::new(spec::load(
+        &hir_decline_src,
+        "INIT Init\nNEXT Next\nINVARIANTS InvRecHirRaw InvTimesHirRaw InvSubsetHirEmpty InvFnSetHirMap InvFnSetHirMapRange\nCHECK_DEADLOCK FALSE\n",
+    ));
+    let mut lw = Lowerer::with_typing(&base.ip, Typing::new(h.layout.clone()));
+    for (e, n) in base.invariant_exprs().iter().zip(base.invariant_names()) {
+        let p = lw.lower_pred(n, e);
+        assert!(
+            !matches!(&*p.body.kind, ExprKind::Const(Value::Bool(_))),
+            "{n}: HIR set space with non-set constant operand must fall back instead of constant-folding to {:?}",
+            p.body
+        );
+    }
+}

@@ -244,7 +244,7 @@ impl Lowerer<'_> {
         &mut self,
         m: Expr,
         k: Expr,
-        keys: &[hir::ExceptKey],
+        rest: &[select::LoweredExceptKey],
         val: &hir::Expr,
         env: &LEnv,
         st: &St,
@@ -275,7 +275,7 @@ impl Lowerer<'_> {
         };
         let (k_enc, bind) = self.share(k_enc);
         let old = self.sorted_map_get(m.clone(), k_enc.clone(), &range);
-        let v = self.except_path(old, &keys[1..], val, env, st)?;
+        let v = self.with_guarded_branch(true, |this| this.except_path(old, rest, val, env, st))?;
         let ty = m.ty;
         let plan = self.typing.sorted_map_put_plan(ty, Absent::Unchanged, true, None)?;
         Some(let_in(bind, Expr::new(ty, ExprKind::SortedMapPut { base: m, key: k_enc, value: v, plan })))
@@ -388,7 +388,15 @@ impl Lowerer<'_> {
     /// `m` unchanged, except that empty maps reject non-integer keys
     /// (they decode as tuples).
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn map_except(&mut self, m: Expr, k: Expr, keys: &[hir::ExceptKey], val: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
+    pub(super) fn map_except(
+        &mut self,
+        m: Expr,
+        k: Expr,
+        rest: &[select::LoweredExceptKey],
+        val: &hir::Expr,
+        env: &LEnv,
+        st: &St,
+    ) -> Option<Expr> {
         let Ty::Enc(msid) = m.ty else { return None };
         let (key, range, witness) = self.map_info(m.ty)?;
         if !typed::shapes_comparable(&key, &key) {
@@ -414,7 +422,7 @@ impl Lowerer<'_> {
         let rank = self.map_key_rank(&key, k, true)?;
         let (rank, bind) = self.share(rank);
         let old = self.map_get(m.clone(), rank.clone(), &range);
-        let v = self.except_path(old, &keys[1..], val, env, st)?;
+        let v = self.with_guarded_branch(true, |this| this.except_path(old, rest, val, env, st))?;
         let ty = m.ty;
         let plan = self.typing.map_put_plan(ty, Absent::Unchanged, None);
         Some(let_in(bind, Expr::new(ty, ExprKind::MapPut { base: m, rank, value: v, plan })))
@@ -744,6 +752,9 @@ impl Lowerer<'_> {
         binds: &mut Vec<(Temp, Expr)>,
     ) -> Option<Expr> {
         if let Some(v) = self.const_value(d, env) {
+            if !v.is_set() {
+                return None;
+            }
             if let Some(c) = self.const_words_semantic(&v, dsid) {
                 return Some(to_bool(self.typed_eq(c, dom_x)));
             }

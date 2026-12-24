@@ -379,7 +379,7 @@ impl Lowerer<'_> {
         if depth > MAX_SPACE_DEPTH || self.volatile_expr(e, env) || self.expr_makes_strings(e, env) {
             return false;
         }
-        if self.const_value(e, env).is_some() {
+        if self.const_value(e, env).is_some_and(|v| v.is_set()) {
             return true;
         }
         let Some((p, penv)) = self.peel_call(e, env) else { return false };
@@ -445,7 +445,7 @@ impl Lowerer<'_> {
                 return Some(SpaceOperand::IntRange(lo, hi));
             }
         }
-        if !matches!(self.shape_of(s.ty), Some(Shape::Set { .. })) && !matches!(&*s.kind, ExprKind::Const(_)) {
+        if !matches!(self.shape_of(s.ty), Some(Shape::Set { .. })) && !matches!(&*s.kind, ExprKind::Const(v) if v.is_set()) {
             return None;
         }
         let (s, bs) = self.share(s);
@@ -485,7 +485,8 @@ impl Lowerer<'_> {
         }
         let dom_const = self.const_value(domain, senv);
         let dom = match &dom_const {
-            Some(v) => FnSpaceDomain::Const(v),
+            Some(v) if v.is_set() => FnSpaceDomain::Const(v),
+            Some(_) => return None,
             None => {
                 let dl = self.extensional_set_expr(domain, senv, st);
                 if !matches!(self.shape_of(dl.ty), Some(Shape::Set { .. })) {

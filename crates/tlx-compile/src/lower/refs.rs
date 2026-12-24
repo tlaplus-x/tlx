@@ -131,22 +131,25 @@ impl Lowerer<'_> {
         let mut binds = Vec::new();
         let (mut cur, b) = self.share(f);
         binds.extend(b);
-        for (keys, val) in updates {
-            let mut ks = Vec::with_capacity(keys.len());
-            for k in keys {
-                let x = match k {
-                    ExceptKey::Field(name) => self.as_handle(val_lit(Value::Str(Sym::new(name)))),
-                    ExceptKey::Index(ix) if ix.len() == 1 => self.ref_expr(&ix[0], env, st),
-                    ExceptKey::Index(ix) => {
-                        let args = ix.iter().map(|x| self.ref_expr(x, env, st)).collect();
-                        self.ref_op(RefOp::Tuple, args)
-                    }
-                };
-                let (x, b) = self.share(x);
-                binds.extend(b);
-                ks.push(x);
-            }
-            let next = self.ref_except_path(cur, &ks, val, env, st);
+        for (i, (keys, val)) in updates.iter().enumerate() {
+            let ks = self.with_guarded_branch(i > 0, |this| {
+                let mut ks = Vec::with_capacity(keys.len());
+                for k in keys {
+                    let x = match k {
+                        ExceptKey::Field(name) => this.as_handle(val_lit(Value::Str(Sym::new(name)))),
+                        ExceptKey::Index(ix) if ix.len() == 1 => this.ref_expr(&ix[0], env, st),
+                        ExceptKey::Index(ix) => {
+                            let args = ix.iter().map(|x| this.ref_expr(x, env, st)).collect();
+                            this.ref_op(RefOp::Tuple, args)
+                        }
+                    };
+                    let (x, b) = this.share(x);
+                    binds.extend(b);
+                    ks.push(x);
+                }
+                ks
+            });
+            let next = self.with_guarded_branch(i > 0, |this| this.ref_except_path(cur, &ks, val, env, st));
             let (n, b) = self.share(next);
             binds.extend(b);
             cur = n;
@@ -162,17 +165,19 @@ impl Lowerer<'_> {
         let (i, bi) = self.share(i);
         // (Only where the key is present: the old value and the update.)
         let old = self.ref_op(RefOp::ValueAt, vec![f.clone(), i.clone()]);
-        let set = if keys.len() == 1 {
-            let saved = self.at.replace(old);
-            let v = self.ref_expr(val, env, st);
-            self.at = saved;
-            self.ref_op(RefOp::SetAt, vec![f.clone(), i.clone(), v])
-        } else {
-            let (o, bo) = self.share(old);
-            let inner = self.ref_except_path(o, &keys[1..], val, env, st);
-            let set = self.ref_op(RefOp::SetAt, vec![f.clone(), i.clone(), inner]);
-            let_in(bo, set)
-        };
+        let set = self.with_guarded_branch(true, |this| {
+            if keys.len() == 1 {
+                let saved = this.at.replace(old);
+                let v = this.ref_expr(val, env, st);
+                this.at = saved;
+                this.ref_op(RefOp::SetAt, vec![f.clone(), i.clone(), v])
+            } else {
+                let (o, bo) = this.share(old);
+                let inner = this.ref_except_path(o, &keys[1..], val, env, st);
+                let set = this.ref_op(RefOp::SetAt, vec![f.clone(), i.clone(), inner]);
+                let_in(bo, set)
+            }
+        });
         let present = Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, i, int_lit(0)));
         let h = self.handle_ty();
         let_in(bi, Expr::new(h, ExprKind::If(present, set, f)))

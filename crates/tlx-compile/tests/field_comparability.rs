@@ -129,3 +129,157 @@ fn a_missing_field_still_fails_in_a_set_map() {
     assert!(exec.both_fail > 0, "{}", report.render());
     assert!(native.both_fail + native.unsupported > 0, "{}", report.render());
 }
+
+#[test]
+fn literal_projection_does_not_skip_fallible_unassigned_or_multi_elem_set_components() {
+    use std::sync::Arc;
+    use tlx_compile::ir::ExprKind;
+    use tlx_compile::lower::Lowerer;
+    use tlx_compile::types::Typing;
+    use tlx_layout::{Layout, Shape};
+    use tlx_runtime::{Model, Outcome};
+    use tlx_testkit::spec;
+    use tlx_value::Value;
+
+    use crate::support::assert_explore_all_backends_and_paranoid;
+
+    // 1. Multi-element set literals in unselected components (`[a |-> {x, "s"}, b |-> 42].b`,
+    //    `<<{x, "s"}, 42>>[2]`, `[a |-> {x, "s"}, b |-> 42]["b"]`, 3+ fields/elements,
+    //    and operator-wrapped `Op(x).b`) must NOT be skipped by `others_infallible`,
+    //    while valid comparable singletons (`[a |-> {x}, b |-> 42].b`, `<<{x}, 42>>[2]`)
+    //    still project directly to the selected literal component.
+    let set_proj_src = r#"---- MODULE LiteralProjectionInfallibility ----
+EXTENDS Integers
+VARIABLE x
+Op(v) == [a |-> {v, "s"}, b |-> 42]
+Op3(v) == [a |-> 0, b |-> {v, "s"}, c |-> 42]
+Init == x = 1
+Next == x' = x
+InvRecField == [a |-> {x, "s"}, b |-> 42].b = 42
+InvTupleIdx == <<{x, "s"}, 42>>[2] = 42
+InvRecSub == [a |-> {x, "s"}, b |-> 42]["b"] = 42
+InvRec3 == [a |-> 0, b |-> {x, "s"}, c |-> 42].c = 42
+InvTuple3 == <<0, {x, "s"}, 42>>[3] = 42
+InvOpWrap == Op(x).b = 42
+InvOpWrap3 == Op3(x).c = 42
+InvSingletonRec == [a |-> {x}, b |-> 42].b = 42
+InvSingletonTuple == <<{x}, 42>>[2] = 42
+InvSingletonSub == [a |-> {x}, b |-> 42]["b"] = 42
+====
+"#;
+    let set_proj_cfg = "INIT Init\nNEXT Next\n\
+INVARIANTS InvRecField InvTupleIdx InvRecSub InvRec3 InvTuple3 InvOpWrap InvOpWrap3 \
+InvSingletonRec InvSingletonTuple InvSingletonSub\n\
+CHECK_DEADLOCK FALSE\n";
+    let base = Arc::new(spec::load(set_proj_src, set_proj_cfg));
+    let layout = Arc::new(Layout::new(vec![Shape::Int { lo: 1, hi: 1 }]));
+    let mut lw = Lowerer::with_typing(&base.ip, Typing::new(layout.clone()));
+    let invs: Vec<_> = base.invariant_exprs().iter().zip(base.invariant_names()).map(|(e, n)| lw.lower_pred(n, e)).collect();
+    let by_name = |name: &str| &invs.iter().find(|p| &*p.name == name).unwrap().body;
+    for must_not_fold in ["InvRecField", "InvTupleIdx", "InvRecSub", "InvRec3", "InvTuple3", "InvOpWrap", "InvOpWrap3"] {
+        assert!(
+            !matches!(&*by_name(must_not_fold).kind, ExprKind::Const(Value::Bool(true))),
+            "{must_not_fold} must not fold away multi-element set component: {:?}",
+            by_name(must_not_fold)
+        );
+    }
+    for must_fold in ["InvSingletonRec", "InvSingletonTuple", "InvSingletonSub"] {
+        assert!(
+            matches!(&*by_name(must_fold).kind, ExprKind::Const(Value::Bool(true))),
+            "{must_fold} with comparable singleton set should still project cleanly: {:?}",
+            by_name(must_fold)
+        );
+    }
+    let rep = assert_explore_all_backends_and_paranoid(set_proj_src, set_proj_cfg, &layout, "multi-element vs singleton projection");
+    assert_eq!(rep.outcome, Outcome::Ok);
+
+    // 2. Unassigned primed variable in unselected component: `([a |-> y, b |-> 1].b)'`,
+    //    `<<y, 1>>[2]'`, `([a |-> y, b |-> 1]["b"])'`, 3+ fields, and operator-wrapped
+    //    must raise TLC's unassigned-variable error across all backends and paranoid mode.
+    for (label, rhs) in [
+        ("primed record field", "([a |-> y, b |-> 1].b)'"),
+        ("primed tuple index", "(<<y, 1>>[2])'"),
+        ("primed record subscript", "([a |-> y, b |-> 1][\"b\"])'"),
+        ("primed 3-field record", "([a |-> 0, b |-> y, c |-> 1].c)'"),
+        ("primed op-wrapped record", "(Op.b)'"),
+    ] {
+        let src = format!(
+            "---- MODULE PrimedUnassignedProj ----\n\
+EXTENDS Integers\n\
+VARIABLES x, y\n\
+Op == [a |-> y, b |-> 1]\n\
+Init == x = 0 /\\ y = 0\n\
+Next == x' = {rhs} /\\ y' = 2\n\
+====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let lay = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 2 }, Shape::Int { lo: 0, hi: 2 }]));
+        let rep = assert_explore_all_backends_and_paranoid(&src, cfg, &lay, label);
+        assert!(matches!(rep.outcome, Outcome::Error(_)), "{label}: expected runtime error, got {:?}", rep.outcome);
+    }
+
+    // 3. Unassigned Init variable in unselected component: `Init == x = [a |-> y, b |-> 1].b /\ y = 2`,
+    //    tuple index, record subscript, 3+ fields, and operator-wrapped.
+    for (label, rhs) in [
+        ("init record field", "[a |-> y, b |-> 1].b"),
+        ("init tuple index", "<<y, 1>>[2]"),
+        ("init record subscript", "[a |-> y, b |-> 1][\"b\"]"),
+        ("init 3-field record", "[a |-> 0, b |-> y, c |-> 1].c"),
+        ("init op-wrapped record", "Op.b"),
+    ] {
+        let src = format!(
+            "---- MODULE InitUnassignedProj ----\n\
+EXTENDS Integers\n\
+VARIABLES x, y\n\
+Op == [a |-> y, b |-> 1]\n\
+Init == x = {rhs} /\\ y = 2\n\
+Next == UNCHANGED <<x, y>>\n\
+====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let lay = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 2 }, Shape::Int { lo: 0, hi: 2 }]));
+        let rep = assert_explore_all_backends_and_paranoid(&src, cfg, &lay, label);
+        assert!(matches!(rep.outcome, Outcome::Error(_)), "{label}: expected runtime error, got {:?}", rep.outcome);
+    }
+
+    // 4. Out-of-i32 `H::Num` and fallible operator-wrapped/div-by-zero unselected
+    //    components must raise errors across all backends and paranoid mode.
+    for (label, expr) in [
+        ("num overflow record field", "[a |-> 2147483648, b |-> 42].b = 42"),
+        ("num overflow tuple index", "<<2147483648, 42>>[2] = 42"),
+        ("op-wrapped div-by-zero", "Op(x).b = 42"),
+        ("record field div-by-zero", "[a |-> 1 \\div x, b |-> 42].b = 42"),
+    ] {
+        let src = format!(
+            "---- MODULE FallibleProjComponent ----\n\
+EXTENDS Integers\n\
+VARIABLE x\n\
+Op(v) == [a |-> 1 \\div v, b |-> 42]\n\
+Init == x = 0\n\
+Next == x' = x\n\
+Inv == {expr}\n\
+====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let lay = Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 1 }]));
+        let rep = assert_explore_all_backends_and_paranoid(&src, cfg, &lay, label);
+        assert!(matches!(rep.outcome, Outcome::Error(_)), "{label}: expected runtime error, got {:?}", rep.outcome);
+    }
+
+    // 5. Volatile and string-creating unselected components must not be skipped.
+    let eff_src = r#"---- MODULE ProjectionEffects ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 1
+Next == x' = x
+InvVolatile ==
+    /\ TLCSet(1, 0)
+    /\ [a |-> IF TLCSet(1, TLCGet(1) + 1) THEN 0 ELSE 0, b |-> 42].b = 42
+    /\ TLCGet(1) = 1
+====
+"#;
+    let eff_cfg = "INIT Init\nNEXT Next\nINVARIANT InvVolatile\nCHECK_DEADLOCK FALSE\n";
+    let eff_lay = Arc::new(Layout::new(vec![Shape::Int { lo: 1, hi: 1 }]));
+    let rep = assert_explore_all_backends_and_paranoid(eff_src, eff_cfg, &eff_lay, "volatile unselected component");
+    assert_eq!(rep.outcome, Outcome::Ok);
+}
