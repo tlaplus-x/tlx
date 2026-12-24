@@ -103,7 +103,7 @@ impl Model for TwistModel {
     }
 
     fn caps(&self) -> Caps<'_, u32> {
-        Caps { format: None, live_atoms: Some(self), effects: None, checkpoint: None, gc: None }
+        Caps { format: None, live_atoms: Some(self), record_live_graph: true, effects: None, checkpoint: None, gc: None }
     }
 }
 
@@ -237,7 +237,7 @@ impl Model for ClosureAndMultiEdgeModel {
     }
 
     fn caps(&self) -> Caps<'_, u32> {
-        Caps { format: None, live_atoms: Some(self), effects: None, checkpoint: None, gc: None }
+        Caps { format: None, live_atoms: Some(self), record_live_graph: true, effects: None, checkpoint: None, gc: None }
     }
 }
 
@@ -364,7 +364,7 @@ impl Model for GcTwistModel {
     }
 
     fn caps(&self) -> Caps<'_, u32> {
-        Caps { format: None, live_atoms: Some(self), effects: None, checkpoint: None, gc: Some(self) }
+        Caps { format: None, live_atoms: Some(self), record_live_graph: true, effects: None, checkpoint: None, gc: Some(self) }
     }
 }
 

@@ -1146,3 +1146,349 @@ IdView == x
         }
     }
 }
+
+const VIEW_SYM_MODES: &[(&str, bool, &[&str])] = &[
+    ("interp-tlc-1w", false, &["-interp", "-workers", "1"]),
+    ("interp-tlc-4w", false, &["-interp", "-workers", "4"]),
+    ("compile-tlc-1w", false, &["-compile", "-workers", "1"]),
+    ("compile-tlc-4w", false, &["-compile", "-workers", "4"]),
+    ("default-1w", true, &["-workers", "1"]),
+    ("default-4w", true, &["-workers", "4"]),
+    ("compile-cov-2w", false, &["-compile", "-coverage", "1", "-workers", "2"]),
+];
+
+fn run_view_sym_mode_matrix(tag: &str, tla: &str, cfg: &str, modes: &[(&str, bool, &[&str])], check: impl Fn(&str, i32, &str)) {
+    let module = tla.lines().next().unwrap().split_whitespace().nth(2).unwrap();
+    let file = format!("{module}.tla");
+    let dir = tlx_testkit::TempDir::with_spec(tag, tla, cfg);
+    for &(label, use_default, mode_args) in modes {
+        let mut cmd = if use_default { tlx_testkit::tlx_default!() } else { tlx_testkit::tlx!() };
+        let out = cmd
+            .dir(&dir)
+            .args(["check", &file, "-deadlock"])
+            .args(mode_args)
+            .env("TLX_PARANOID", "1")
+            .timeout(std::time::Duration::from_secs(30))
+            .run();
+        check(label, out.code, &out.text());
+    }
+}
+
+/// Unbounded state spaces with `VIEW`, `SYMMETRY` (`-tlc` and default), and
+/// multi-worker `-coverage` must still probe liveness atoms online and halt
+/// immediately at depth 0/1 on `DivisionByZero` (exit 255) and `Assert`
+/// (exit 14) without emitting the post-search temporal-checking banner.
+#[test]
+fn unbounded_view_live_errors_halt_early() {
+    let cases: &[(&str, &str, &str, i32, &str)] = &[
+        (
+            "view-init-div0",
+            "---- MODULE ViewInitDiv0 ----\n\
+             EXTENDS Naturals\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == x' = x + 1\n\
+             IdView == x\n\
+             Spec == Init /\\ [][Next]_x\n\
+             Prop == <>(1 \\div x = 0)\n\
+             ====\n",
+            "SPECIFICATION Spec\nVIEW IdView\nPROPERTY Prop\n",
+            255,
+            "The second argument of \\div is 0.",
+        ),
+        (
+            "view-init-assert",
+            "---- MODULE ViewInitAssert ----\n\
+             EXTENDS Naturals, TLC\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == x' = x + 1\n\
+             IdView == x\n\
+             Spec == Init /\\ [][Next]_x\n\
+             Prop == <>(Assert(x # 0, \"view-init-assert\"))\n\
+             ====\n",
+            "SPECIFICATION Spec\nVIEW IdView\nPROPERTY Prop\n",
+            14,
+            "view-init-assert",
+        ),
+        (
+            "view-depth1-tableau-div0",
+            "---- MODULE ViewDepth1TabDiv0 ----\n\
+             EXTENDS Naturals\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == x' = x + 1\n\
+             IdView == x\n\
+             Spec == Init /\\ [][Next]_x\n\
+             Prop == []<>(x = 1 => 1 \\div (x - 1) = 0)\n\
+             ====\n",
+            "SPECIFICATION Spec\nVIEW IdView\nPROPERTY Prop\n",
+            255,
+            "The second argument of \\div is 0.",
+        ),
+        (
+            "view-depth1-action-div0",
+            "---- MODULE ViewDepth1ActDiv0 ----\n\
+             EXTENDS Naturals\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == x' = x + 1\n\
+             IdView == x\n\
+             Spec == Init /\\ [][Next]_x\n\
+             Prop == []<><<x = 1 /\\ x' = 1 \\div (x - 1)>>_x\n\
+             ====\n",
+            "SPECIFICATION Spec\nVIEW IdView\nPROPERTY Prop\n",
+            255,
+            "The second argument of \\div is 0.",
+        ),
+        (
+            "view-depth1-wf-assert",
+            "---- MODULE ViewDepth1WfAssert ----\n\
+             EXTENDS Naturals, TLC\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == x' = x + 1\n\
+             IdView == x\n\
+             Bad == x = 1 /\\ Assert(FALSE, \"view-wf-assert\") /\\ x' = 2\n\
+             Spec == Init /\\ [][Next]_x /\\ WF_x(Bad)\n\
+             Prop == <>(x = 2)\n\
+             ====\n",
+            "SPECIFICATION Spec\nVIEW IdView\nPROPERTY Prop\n",
+            14,
+            "view-wf-assert",
+        ),
+        (
+            "view-coarse-dup-tableau",
+            "---- MODULE ViewCoarseDupTab ----\n\
+             EXTENDS Naturals\n\
+             VARIABLES x, y\n\
+             Init == x = 0 /\\ y = 0\n\
+             Next == x' = x + 1 /\\ y' \\in {0, 1}\n\
+             CoarseView == x\n\
+             Spec == Init /\\ [][Next]_<<x, y>>\n\
+             Prop == <>(x = 1 /\\ y = 1 => 1 \\div (y - 1) = 0)\n\
+             ====\n",
+            "SPECIFICATION Spec\nVIEW CoarseView\nPROPERTY Prop\n",
+            255,
+            "The second argument of \\div is 0.",
+        ),
+        (
+            "view-coarse-dup-tableau-effectful",
+            "---- MODULE ViewCoarseDupTabEff ----\n\
+             EXTENDS Naturals, TLC\n\
+             VARIABLES x, y\n\
+             Init == x = 0 /\\ y = 0\n\
+             Next == x' = x + 1 /\\ y' \\in {0, 1}\n\
+             CoarseView == x\n\
+             Spec == Init /\\ [][Next]_<<x, y>>\n\
+             Prop == <>(x = 1 /\\ y = 1 => PrintT(x) /\\ 1 \\div (y - 1) = 0)\n\
+             ====\n",
+            "SPECIFICATION Spec\nVIEW CoarseView\nPROPERTY Prop\n",
+            255,
+            "The second argument of \\div is 0.",
+        ),
+        (
+            "view-coarse-high-fanout-effectful",
+            "---- MODULE ViewCoarseFanoutEff ----\n\
+             EXTENDS Naturals, TLC\n\
+             VARIABLES x, y\n\
+             Init == x \\in 1..400 /\\ y = 0\n\
+             Next == x' = x /\\ y' \\in 1..400\n\
+             V == x\n\
+             Spec == Init /\\ [][Next]_<<x, y>>\n\
+             Prop == <>(y = 1 /\\ PrintT(y) /\\ 1 \\div (y - 1) = 0)\n\
+             ====\n",
+            "SPECIFICATION Spec\nVIEW V\nPROPERTY Prop\n",
+            255,
+            "The second argument of \\div is 0.",
+        ),
+    ];
+    for &(tag, tla, cfg, expected_exit, want_msg) in cases {
+        run_view_sym_mode_matrix(tag, tla, cfg, VIEW_SYM_MODES, |label, code, text| {
+            assert_eq!(code, expected_exit, "{tag} {label}: {text}");
+            assert!(text.contains(want_msg), "{tag} {label} missing {want_msg:?}:\n{text}");
+            assert!(
+                !text.contains("Checking temporal properties for the "),
+                "{tag} {label} printed spurious post-search temporal banner:\n{text}"
+            );
+        });
+    }
+}
+
+#[test]
+fn unbounded_symmetry_live_errors_halt_early() {
+    let cases: &[(&str, &str, &str, i32, &str)] = &[
+        (
+            "sym-depth1-div0",
+            "---- MODULE SymDepth1Div0 ----\n\
+             EXTENDS Naturals, TLC\n\
+             CONSTANT S\n\
+             VARIABLES x, y\n\
+             Init == x = 0 /\\ y \\in S\n\
+             Next == x' = x + 1 /\\ y' \\in S\n\
+             Sym == Permutations(S)\n\
+             Spec == Init /\\ [][Next]_<<x, y>>\n\
+             Prop == []<>(x = 1 => 1 \\div (x - 1) = 0)\n\
+             ====\n",
+            "SPECIFICATION Spec\nCONSTANT S = {a, b}\nSYMMETRY Sym\nPROPERTY Prop\n",
+            255,
+            "The second argument of \\div is 0.",
+        ),
+        (
+            "sym-depth1-assert",
+            "---- MODULE SymDepth1Assert ----\n\
+             EXTENDS Naturals, TLC\n\
+             CONSTANT S\n\
+             VARIABLES x, y\n\
+             Init == x = 0 /\\ y \\in S\n\
+             Next == x' = x + 1 /\\ y' \\in S\n\
+             Sym == Permutations(S)\n\
+             Spec == Init /\\ [][Next]_<<x, y>>\n\
+             Prop == []<>(x = 1 => Assert(x # 1, \"sym-depth1-assert\"))\n\
+             ====\n",
+            "SPECIFICATION Spec\nCONSTANT S = {a, b}\nSYMMETRY Sym\nPROPERTY Prop\n",
+            14,
+            "sym-depth1-assert",
+        ),
+    ];
+    for &(tag, tla, cfg, expected_exit, want_msg) in cases {
+        run_view_sym_mode_matrix(tag, tla, cfg, VIEW_SYM_MODES, |label, code, text| {
+            assert_eq!(code, expected_exit, "{tag} {label}: {text}");
+            assert!(text.contains(want_msg), "{tag} {label} missing {want_msg:?}:\n{text}");
+            assert!(
+                !text.contains("Checking temporal properties for the "),
+                "{tag} {label} printed spurious post-search temporal banner:\n{text}"
+            );
+        });
+    }
+}
+
+/// Safety-before-liveness precedence under `VIEW` and `-tlc` + `SYMMETRY`:
+/// same-state `INVARIANT` violations (exit 12), same-state `Next` evaluation
+/// errors (exit 75), and same-level multi-worker `INVARIANT` violations must
+/// still take precedence over liveness atom evaluation errors.
+#[test]
+fn view_and_symmetry_preserve_safety_before_liveness_precedence() {
+    let modes = VIEW_SYM_MODES;
+    fn assert_inv(ctx: &str, label: &str, code: i32, text: &str) {
+        assert_eq!(code, 12, "{ctx} {label}: {text}");
+        assert!(text.contains("Invariant Inv is violated."), "{ctx} {label}: {text}");
+        assert!(!text.contains("\\div is 0"), "{ctx} {label}: {text}");
+    }
+
+    // 1. Same-state INVARIANT violation precedes liveness atom error in both
+    //    disjunct orders under VIEW and under -tlc + SYMMETRY.
+    for (order_tag, disjuncts) in [("live-then-inv", "x' = 1 \\/ x' = 2"), ("inv-then-live", "x' = 2 \\/ x' = 1")] {
+        let view_tla = format!(
+            "---- MODULE ViewSafetyFirst ----\n\
+             EXTENDS Naturals\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == IF x = 0 THEN ({disjuncts}) ELSE UNCHANGED x\n\
+             IdView == x\n\
+             Inv == x # 2\n\
+             Spec == Init /\\ [][Next]_x\n\
+             Prop == <>(10 \\div (x - 1) = 0)\n\
+             ====\n"
+        );
+        run_view_sym_mode_matrix(
+            &format!("view-inv-{order_tag}"),
+            &view_tla,
+            "SPECIFICATION Spec\nVIEW IdView\nINVARIANT Inv\nPROPERTY Prop\n",
+            modes,
+            |label, code, text| assert_inv(&format!("view-inv {order_tag}"), label, code, text),
+        );
+
+        let sym_tla = format!(
+            "---- MODULE SymSafetyFirst ----\n\
+             EXTENDS Naturals, TLC\n\
+             CONSTANT S\n\
+             VARIABLES x, y\n\
+             Init == x = 0 /\\ y \\in S\n\
+             Next == IF x = 0 THEN (({disjuncts}) /\\ y' = y) ELSE UNCHANGED <<x, y>>\n\
+             Sym == Permutations(S)\n\
+             Inv == x # 2\n\
+             Spec == Init /\\ [][Next]_<<x, y>>\n\
+             Prop == <>(10 \\div (x - 1) = 0)\n\
+             ====\n"
+        );
+        run_view_sym_mode_matrix(
+            &format!("sym-inv-{order_tag}"),
+            &sym_tla,
+            "SPECIFICATION Spec\nCONSTANT S = {a, b}\nSYMMETRY Sym\nINVARIANT Inv\nPROPERTY Prop\n",
+            modes,
+            |label, code, text| assert_inv(&format!("sym-inv {order_tag}"), label, code, text),
+        );
+    }
+
+    // 2. Same-state Next error (exit 75) precedes liveness atom error under VIEW.
+    let next_tla = r#"---- MODULE ViewNextErrFirst ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = CASE x > 5 -> 1
+IdView == x
+Spec == Init /\ [][Next]_x /\ WF_x(<<{1}, {2}>>[x] = {})
+Prop == <>(x = 1)
+====
+"#;
+    run_view_sym_mode_matrix("view-next-err", next_tla, "SPECIFICATION Spec\nVIEW IdView\nPROPERTY Prop\n", modes, |label, code, text| {
+        assert_eq!(code, 75, "view-next-err {label}: {text}");
+        assert!(text.contains("CASE"), "view-next-err {label}: {text}");
+        assert!(!text.contains("index 0"), "view-next-err {label}: {text}");
+    });
+
+    // 3. Multi-worker same-level INVARIANT violation under VIEW precedes a
+    //    sibling state's liveness action error.
+    let sibling_tla = r#"---- MODULE ViewSameLevelSafety ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == CASE x = 0 -> (x' = 1 \/ x' = 2)
+          [] x = 1 -> x' = 10
+          [] x = 2 -> x' = 20
+          [] OTHER -> UNCHANGED x
+IdView == x
+Inv == x # 10
+Spec == Init /\ [][Next]_x
+Prop == []<><<x' = 10 \div (x - 2)>>_x
+====
+"#;
+    run_view_sym_mode_matrix(
+        "view-same-level-safety",
+        sibling_tla,
+        "SPECIFICATION Spec\nVIEW IdView\nINVARIANT Inv\nPROPERTY Prop\n",
+        modes,
+        |label, code, text| assert_inv("view-same-level", label, code, text),
+    );
+
+    // 4. Effectful tableau and fairness atoms under VIEW must not mutate
+    //    TLCSet before Inv checks on sibling successors (1w, 4w, -coverage),
+    //    including during `find_error` replay on an unbounded growing Next.
+    for (tag, module, spec_tail, prop) in [
+        ("view-eff-tab-inv", "ViewEffectTabPrecedence", "", "<>(x = 1 /\\ TLCSet(1, 1))"),
+        ("view-eff-fair-inv", "ViewEffectFairPrecedence", " /\\ WF_x(TLCSet(1, 1) /\\ x' = 1)", "<>(x # 0)"),
+    ] {
+        let tla = format!(
+            "---- MODULE {module} ----\n\
+             EXTENDS Integers, TLC\n\
+             VARIABLE x\n\
+             Init == x = 0 /\\ TLCSet(1, 0)\n\
+             Next == IF x = 0 THEN (x' = 1 \\/ x' = 2) ELSE x' = x + 1\n\
+             IdView == x\n\
+             Inv == x # 2 \\/ TLCGet(1) = 1\n\
+             Spec == Init /\\ [][Next]_x{spec_tail}\n\
+             Prop == {prop}\n\
+             ====\n"
+        );
+        run_view_sym_mode_matrix(
+            tag,
+            &tla,
+            "SPECIFICATION Spec\nVIEW IdView\nINVARIANT Inv\nPROPERTY Prop\n",
+            modes,
+            |label, code, text| {
+                assert_inv(tag, label, code, text);
+            },
+        );
+    }
+}

@@ -8,6 +8,7 @@ use super::coverage::{self, bump, generated_at};
 use super::frontier::{Local, Task};
 use super::history::Shard;
 use super::levels::run_levels;
+use super::live_probe::{LiveProbe, PendingEdge};
 use super::order::OrderLocal;
 use super::pipe::{PipeRing, PIPE_CAP};
 use super::safepoint::STOP;
@@ -45,6 +46,9 @@ pub(super) struct WorkerState<'s, 'm, M: Model> {
     pub(super) local: Local<'s, 'm, M::State>,
     /// The history shard currently leased by this worker.
     pub(super) shard: Shard<'m, M::State>,
+    /// Probe-only online liveness evaluator when `shard.edges` is `None` and
+    /// `shared.probe_live_atoms` is `Some`.
+    pub(super) live_probe: Option<LiveProbe<'m, M::State>>,
     /// This worker's published counters, and its own copies of them.
     pub(super) slot: &'s Slot,
     pub(super) generated: u64,
@@ -96,22 +100,15 @@ pub(super) struct WorkerState<'s, 'm, M: Model> {
     /// `edges.found`) must be deferred until the entire source expansion passes
     /// generation and per-successor safety checks. Pure liveness atoms keep
     /// streaming even when expansion steps themselves have effects.
-    defer_edges: bool,
+    pub(super) defer_edges: bool,
     /// Deferred entries for `edges.successor` / `edges.found` when
     /// `defer_edges` is true (state-bearing entries rooted in `deposit_roots`
     /// across `StoreGc`; rejected candidates under `StoreGc` are staged
     /// store-free or dropped immediately).
-    edge_pending: Vec<PendingEdge<M::State>>,
+    pub(super) edge_pending: Vec<PendingEdge<M::State>>,
     /// Failing states already counted in `Model::extra_generated()` whose
     /// `ModelError` was preempted by an earlier buffered failure in `PipeRing`.
     discarded_extra: u64,
-}
-
-/// One deferred primary-search liveness edge queued until the entire source
-/// expansion completes generation and safety checks.
-enum PendingEdge<S> {
-    State { state: S, fp: u64, action: u32, in_model: bool, is_new_in_model: bool },
-    RejectedStaged { tok: Box<dyn std::any::Any + Send + Sync>, fp: u64, action: u32 },
 }
 
 /// Deferred queue push/offer for multi-worker buffering observed searches so
@@ -157,6 +154,9 @@ pub(super) struct WorkerOut<'m, S> {
     /// Preempted `Model::extra_generated()` counts from discarded later
     /// generation errors in `expand_pipelined`.
     pub(super) discarded_extra: u64,
+    /// First liveness atom error captured by `WorkerState::live_probe` in
+    /// probe-only mode (when `shard.edges` is `None`).
+    pub(super) live_probe_error: Option<ModelError>,
 }
 
 impl<'s, 'm, M: Model> WorkerState<'s, 'm, M> {
@@ -169,12 +169,14 @@ impl<'s, 'm, M: Model> WorkerState<'s, 'm, M> {
         shard: Shard<'m, M::State>,
     ) -> WorkerState<'s, 'm, M> {
         let can_pipeline = shared.model.can_pipeline_successors();
-        let defer_edges = shard.edges.is_some() && shared.model.caps().live_atoms.is_some_and(|a| a.has_effects());
+        let live_probe = if shard.edges.is_none() { shared.probe_live_atoms.map(LiveProbe::new) } else { None };
+        let defer_edges = (shard.edges.is_some() || live_probe.is_some()) && shared.probe_live_atoms.is_some_and(|a| a.has_effects());
         WorkerState {
             shared,
             me,
             local,
             shard,
+            live_probe,
             slot: &shared.slots[me],
             generated: 0,
             max_depth: 0,
@@ -492,8 +494,8 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         }
         let mut count = 0u64;
         let mut failure = None;
-        if let Some(e) = &mut self.shard.edges {
-            e.begin();
+        if let Some(mut live) = self.live_eval() {
+            live.begin();
         }
         if self.defer_edges {
             self.edge_pending.clear();
@@ -502,7 +504,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             self.observed_successors::<STATS, ORDERED, COV>(task, &mut count, &mut failure)
         } else if self.shared.store_gc.is_some() {
             self.expand_with_store_gc::<STATS, ORDERED, COV>(task, &mut count, &mut failure)
-        } else if !ORDERED && self.can_pipeline && self.shard.edges.is_none() {
+        } else if !ORDERED && self.can_pipeline && !self.has_live_eval() {
             self.expand_pipelined::<STATS, COV>(task, &mut count, &mut failure)
         } else {
             model.successors(&task.state, &mut |t, a| self.successor::<STATS, ORDERED, COV, false>(task, t, a, &mut count, &mut failure, 0))
@@ -528,14 +530,15 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             return Err((Outcome::Deadlock, task.log));
         }
         if self.defer_edges {
+            debug_assert!(!ORDERED, "run::prepare falls back to 1 worker when Order meets effectful liveness atoms");
             self.drain_deferred_edges(task)?;
         }
-        if self.shard.edges.is_some() {
+        if self.has_live_eval() {
             let fp = model.fingerprint(&task.state);
             let init_log = (task.depth == 1).then_some(task.log);
-            self.apply_edge_op(&[&task.state], task.log, |edges| edges.end(&task.state, fp, init_log))?;
+            self.apply_edge_op(&[&task.state], task.log, |live| live.end(&task.state, fp, init_log))?;
         }
-        if self.shard.edges.as_ref().is_some_and(|e| e.has_eval_error()) {
+        if self.live_eval_has_error() {
             self.shared.note_live_atom_error(None);
             if self.shared.slots.len() == 1 {
                 self.shared.halt_on_live_error();
@@ -706,42 +709,6 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         self.for_each_successor_gc(&task.state, |this, t, act| {
             this.successor::<STATS, ORDERED, COV, false>(task, t, act, count, failure, 0)
         })
-    }
-
-    /// Unified cold retry path for liveness edge recorder operations (`end`,
-    /// `successor`, `found`, and ordered `resolve::found`). `EdgeRec` returns
-    /// `StoreFull` without setting `failed` or clearing its logs, so retries
-    /// preserve the full behavior graph; only exhausted retries fail the
-    /// recorder, latch `gc.mark_full()`, and propagate via `edge_error`.
-    #[cold]
-    #[inline(never)]
-    pub(super) fn retry_edge<F>(&mut self, in_flight: &[&M::State], first_err: ModelError, mut op: F) -> Result<(), ModelError>
-    where
-        F: FnMut(&mut super::edges::EdgeRec<'m, M::State>) -> Result<(), ModelError>,
-    {
-        let Some(gc) = self.shared.store_gc else {
-            if let Some(edges) = self.shard.edges.as_mut() {
-                let _ = edges.fail(first_err.clone());
-            }
-            return Err(first_err);
-        };
-        let mut last = first_err;
-        for stage in crate::model::StoreGcRetry::STAGES {
-            self.park_for_store_gc(in_flight, stage.force_drop_archive);
-            let _fb = stage.transient_fallback.then(|| super::TransientFallbackGuard::enter(gc));
-            let Some(edges) = self.shard.edges.as_mut() else {
-                return Ok(());
-            };
-            match op(edges) {
-                Err(e) if e.is_store_full() => last = e,
-                other => return other,
-            }
-        }
-        gc.mark_full();
-        if let Some(edges) = self.shard.edges.as_mut() {
-            return edges.fail(last);
-        }
-        Err(last)
     }
 
     /// Run one store-GC-aware check of `(task.state, t)`: the collect
@@ -1153,17 +1120,24 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             }
             Err(e) => return Err((Outcome::Error(e), lr.unwrap_or_else(|| self.append_log(task.log, fp)))),
         }
-        // Record liveness atoms only after per-successor safety checks
+        // Record or probe liveness atoms only after per-successor safety checks
         // (constraints, invariants, action properties) succeed; when liveness
         // atoms may have observable effects (`defer_edges`), defer both
-        // `edges.successor` and `edges.found` until the entire source
-        // expansion finishes while releasing constraint-rejected store handles
-        // promptly via `stage_state` (or dropping them when no action atoms exist).
-        if self.shard.edges.is_some() {
+        // `successor` and `found` until the entire source expansion finishes
+        // while releasing constraint-rejected store handles promptly via
+        // `stage_state` (or dropping them when no action atoms exist).
+        if self.has_live_eval() {
+            let probe_tableau = self.should_probe_tableau_in_expand(in_model, new);
             if self.defer_edges {
                 if in_model {
-                    self.edge_pending.push(PendingEdge::State { state: t.clone(), fp, action, in_model: true, is_new_in_model: new });
-                } else if let Some(atoms) = model.caps().live_atoms.filter(|a| a.has_rejected_action_atoms()) {
+                    self.edge_pending.push(PendingEdge::State {
+                        state: t.clone(),
+                        fp,
+                        action,
+                        in_model: true,
+                        is_new_in_model: probe_tableau,
+                    });
+                } else if let Some(atoms) = self.shared.probe_live_atoms.filter(|a| a.has_rejected_action_atoms()) {
                     if let Some(tok) = atoms.stage_state(&t) {
                         self.edge_pending.push(PendingEdge::RejectedStaged { tok, fp, action });
                     } else {
@@ -1177,7 +1151,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
                     }
                 }
             } else {
-                self.record_edge_for_successor(task, &t, fp, action, in_model, new && in_model)?;
+                self.record_edge_for_successor(task, &t, fp, action, in_model, probe_tableau)?;
             }
         }
         if let Some(f) = filter {
@@ -1193,64 +1167,6 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             drop(t);
             if self.shared.store_gc.is_some_and(|gc| gc.needs_gc()) {
                 self.park_for_store_gc(&[&task.state], false);
-            }
-        }
-        Ok(())
-    }
-
-    /// Run one liveness-edge recorder operation, retrying `StoreFull` at
-    /// store-GC safepoints and mapping interrupting errors to `Failure`.
-    fn apply_edge_op<F>(&mut self, in_flight: &[&M::State], log: LogRef, mut op: F) -> Result<(), Failure>
-    where
-        F: FnMut(&mut super::edges::EdgeRec<'m, M::State>) -> Result<(), ModelError>,
-    {
-        let Some(edges) = self.shard.edges.as_mut() else { return Ok(()) };
-        let first = op(edges);
-        let r = match first {
-            Err(e) if e.is_store_full() => self.retry_edge(in_flight, e, op),
-            other => other,
-        };
-        edge_error(self.shared.model, r, log)
-    }
-
-    /// Record `edges.successor` and (for newly admitted states) `edges.found`
-    /// for one transition `task.state -> t`.
-    fn record_edge_for_successor(
-        &mut self,
-        task: &Task<M::State>,
-        t: &M::State,
-        fp: u64,
-        action: u32,
-        in_model: bool,
-        is_new_in_model: bool,
-    ) -> Result<(), Failure> {
-        if self.shard.edges.is_some() {
-            self.apply_edge_op(&[&task.state, t], task.log, |edges| edges.successor(&task.state, t, fp, action, in_model))?;
-        }
-        if is_new_in_model && self.shard.edges.is_some() {
-            self.apply_edge_op(&[&task.state, t], task.log, |edges| edges.found(t))?;
-        }
-        Ok(())
-    }
-
-    /// Drain deferred `edge_pending` entries in original generation order
-    /// after the entire expansion of `task` passed generation and safety
-    /// checks, keeping remaining state-bearing entries rooted in
-    /// `self.edge_pending` across any `StoreGc` safepoint.
-    fn drain_deferred_edges(&mut self, task: &Task<M::State>) -> Result<(), Failure> {
-        self.edge_pending.reverse();
-        while let Some(entry) = self.edge_pending.pop() {
-            let step = match entry {
-                PendingEdge::State { state, fp, action, in_model, is_new_in_model } => {
-                    self.record_edge_for_successor(task, &state, fp, action, in_model, is_new_in_model)
-                }
-                PendingEdge::RejectedStaged { tok, fp, action } => self.apply_edge_op(&[&task.state], task.log, |edges| {
-                    edges.successor_rejected_staged(&task.state, tok.as_ref(), fp, action)
-                }),
-            };
-            if let Err(f) = step {
-                self.edge_pending.clear();
-                return Err(f);
             }
         }
         Ok(())
@@ -1317,21 +1233,6 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         } else {
             self.obs_pending.push((t, action));
         }
-    }
-}
-
-/// After recording liveness edges: an atom error that interrupts the
-/// search (a layout miss while the search can restart, see
-/// `Effects::interrupts`, or `StoreFull`) stops it immediately at `at`.
-/// Other evaluation errors stop recording and signal primary BFS to halt
-/// after the current state (1 worker) or level barrier (`> 1` workers) so
-/// `Report::live_error` hands off to `live::find_error`; a non-interrupting
-/// layout miss lets exploration finish and falls back to interpreted liveness.
-#[inline]
-pub(super) fn edge_error<M: Model>(model: &M, r: Result<(), ModelError>, at: LogRef) -> Result<(), Failure> {
-    match r {
-        Err(e) if e.is_store_full() || model.caps().interrupts(&e) => Err((Outcome::Error(e), at)),
-        _ => Ok(()),
     }
 }
 
@@ -1416,6 +1317,7 @@ fn run_worker_in<'s, 'm, M: Model>(
         cov,
         level_cov: w.level_cov,
         discarded_extra: w.discarded_extra,
+        live_probe_error: w.live_probe.as_mut().and_then(LiveProbe::take_error),
     }
 }
 

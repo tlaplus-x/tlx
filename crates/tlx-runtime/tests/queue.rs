@@ -116,6 +116,7 @@ impl Model for Bulges {
         Caps {
             format: self.coded.then_some(StateFormat::Words(self)),
             live_atoms: self.live.then_some(self as _),
+            record_live_graph: self.live,
             effects: Some(self),
             checkpoint: None,
             gc: None,

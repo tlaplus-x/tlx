@@ -185,7 +185,8 @@ impl Model for InterpModel {
     fn caps(&self) -> tlx_runtime::Caps<'_, State> {
         tlx_runtime::Caps {
             format: Some(tlx_runtime::StateFormat::Bytes(self)),
-            live_atoms: self.records_live_edges().then_some(self as _),
+            live_atoms: (!self.live.is_empty()).then_some(self as _),
+            record_live_graph: self.records_live_edges(),
             effects: None,
             checkpoint: Some(self),
             gc: None,

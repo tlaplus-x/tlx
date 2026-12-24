@@ -118,7 +118,7 @@ impl Model for Ring {
         format!("/\\ x = {s}")
     }
     fn caps(&self) -> Caps<'_, u32> {
-        Caps { format: None, live_atoms: Some(self), effects: None, checkpoint: None, gc: None }
+        Caps { format: None, live_atoms: Some(self), record_live_graph: true, effects: None, checkpoint: None, gc: None }
     }
 }
 
@@ -313,7 +313,7 @@ impl Model for WideRing {
         format!("/\\ x = {s}")
     }
     fn caps(&self) -> Caps<'_, u32> {
-        Caps { format: None, live_atoms: Some(self), effects: None, checkpoint: None, gc: None }
+        Caps { format: None, live_atoms: Some(self), record_live_graph: true, effects: None, checkpoint: None, gc: None }
     }
 }
 
@@ -604,7 +604,7 @@ impl Model for DenseRing {
         format!("/\\ x = {s}")
     }
     fn caps(&self) -> Caps<'_, u32> {
-        Caps { format: None, live_atoms: Some(self), effects: None, checkpoint: None, gc: None }
+        Caps { format: None, live_atoms: Some(self), record_live_graph: true, effects: None, checkpoint: None, gc: None }
     }
 }
 
@@ -851,7 +851,7 @@ impl Model for ReplayFullModel {
         format!("/\\ x = {s}")
     }
     fn caps(&self) -> Caps<'_, u32> {
-        Caps { format: None, live_atoms: Some(self), effects: None, checkpoint: None, gc: Some(self) }
+        Caps { format: None, live_atoms: Some(self), record_live_graph: true, effects: None, checkpoint: None, gc: Some(self) }
     }
 }
 
@@ -1068,7 +1068,14 @@ impl Model for ReplayLayoutModel {
         format!("/\\ x = {s}")
     }
     fn caps(&self) -> Caps<'_, u32> {
-        Caps { format: None, live_atoms: Some(self), effects: None, checkpoint: None, gc: if self.with_gc { Some(self) } else { None } }
+        Caps {
+            format: None,
+            live_atoms: Some(self),
+            record_live_graph: true,
+            effects: None,
+            checkpoint: None,
+            gc: if self.with_gc { Some(self) } else { None },
+        }
     }
 }
 
@@ -1184,7 +1191,7 @@ impl Model for LiveErrorsGcModel {
         format!("/\\ x = {s}")
     }
     fn caps(&self) -> Caps<'_, u32> {
-        Caps { format: None, live_atoms: Some(self), effects: None, checkpoint: None, gc: Some(&self.gc) }
+        Caps { format: None, live_atoms: Some(self), record_live_graph: true, effects: None, checkpoint: None, gc: Some(&self.gc) }
     }
 }
 

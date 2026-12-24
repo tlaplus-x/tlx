@@ -441,6 +441,7 @@ mod resolve_lifecycle {
             Caps {
                 format: None,
                 live_atoms: None,
+                record_live_graph: false,
                 effects: Some(self),
                 checkpoint: None,
                 gc: self.gc.as_ref().map(|g| g as &dyn StoreGc<State>),

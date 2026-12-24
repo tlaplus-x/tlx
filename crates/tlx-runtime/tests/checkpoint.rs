@@ -128,6 +128,7 @@ impl Model for Layers {
         Caps {
             format: Some(if self.coded { StateFormat::Words(self) } else { StateFormat::Bytes(self) }),
             live_atoms: self.live.then_some(self as _),
+            record_live_graph: self.live,
             effects: None,
             checkpoint: Some(self),
             gc: None,
