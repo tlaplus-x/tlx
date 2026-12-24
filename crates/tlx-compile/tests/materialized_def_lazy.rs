@@ -933,3 +933,295 @@ InvNestedMixed ==
     // `TLX_PARANOID=1` agrees on `Outcome::Ok`.
     assert_explore_all_backends_and_paranoid(&base, &layout, &def_shapes, "3-deep nested folds", Some(&Outcome::Ok));
 }
+
+#[test]
+fn except_guards_prevent_hoisting_fallible_0ary_defs_and_root_blocks_volatile_and_strings() {
+    use tlx_layout::Shape;
+
+    // 1. Fallible 0-ary `def_sid` (`Bad == <<1 \div x>>`) inside conditional EXCEPT
+    //    across Sequence (`seq_except`), Dense Map (`map_except`), Sorted Map
+    //    (`sorted_map_except`), Dynamic Fixed-Domain Function (`except_at` `Sel::Index`),
+    //    Product-Domain Function (`except_product`), Union of Records (`except_union`),
+    //    and Nested (`[f EXCEPT ![present][absent] = Bad[1]]`).
+    //    When the key is absent at `x = 0`, `Bad` must NOT be hoisted to predicate root.
+    let except_src = module(
+        "ExceptGuardedMat",
+        r#"EXTENDS Integers, Sequences, TLC
+VARIABLES x, s, dm, sm, fcn, pfcn, u, nested
+Bad == <<1 \div x>>
+
+Init ==
+    /\ x = 1
+    /\ s = <<1>>
+    /\ dm = (1 :> 1)
+    /\ sm = (1 :> 1)
+    /\ fcn = [i \in 1..2 |-> 1]
+    /\ pfcn = [p \in {1, 2} \X {1, 2} |-> 1]
+    /\ u = [a |-> 1]
+    /\ nested = [k |-> <<1>>]
+
+Next ==
+    \/ /\ x = 1
+       /\ x' = 0
+       /\ s' = <<>>
+       /\ dm' = (2 :> 1)
+       /\ sm' = (2000 :> 1)
+       /\ fcn' = fcn
+       /\ pfcn' = pfcn
+       /\ u' = [b |-> 2]
+       /\ nested' = [k |-> <<>>]
+    \/ /\ x = 0
+       /\ UNCHANGED <<x, s, dm, sm, fcn, pfcn, u, nested>>
+
+InvSeq == [s EXCEPT ![1] = Bad[1]] = s
+InvDenseMap == [dm EXCEPT ![1] = Bad[1]] = dm
+InvSortedMap == [sm EXCEPT ![1] = Bad[1]] = sm
+InvFcnDyn == [fcn EXCEPT ![x] = Bad[1]] = fcn
+InvProduct == [pfcn EXCEPT ![x, 1] = Bad[1]] = pfcn
+InvUnion == [u EXCEPT !.a = Bad[1]] = u
+InvNested == [nested EXCEPT !.k[1] = Bad[1]] = nested
+"#,
+    );
+    let except_cfg = "INIT Init\nNEXT Next\n\
+INVARIANTS InvSeq InvDenseMap InvSortedMap InvFcnDyn InvProduct InvUnion InvNested\n\
+CHECK_DEADLOCK FALSE\n";
+    let base = load_spec(&except_src, &[], except_cfg);
+    let (_, mut def_shapes) = speculate_layout_and_defs(&base, false);
+    let bad_def = DefId(base.ip.prog.defs.iter().position(|d| &*d.name == "Bad").expect("Bad def") as u32);
+    // Ensure `Bad` is explicitly registered in `def_sid` with a concrete tuple shape
+    // (as happens when a pre-run only visits `x = 1` before BFS reaches `x = 0`).
+    let bad_shape = Shape::Tuple(vec![Shape::Int { lo: 1, hi: 1 }].into());
+    if !def_shapes.iter().any(|(d, _)| *d == bad_def) {
+        def_shapes.push((bad_def, bad_shape));
+    }
+    // Build a layout matching all shapes (`Seq`, dense `Map`, sorted `Map`,
+    // fixed `Fcn`, product `Fcn`, `Union` of records, nested record-of-seq).
+    let (layout, _) = speculate_layout_and_defs(&base, true);
+    assert_explore_all_backends_and_paranoid(&base, &layout, &def_shapes, "conditional EXCEPT guarded materialization", Some(&Outcome::Ok));
+
+    // Also test `Shape::Ref` (`ref_except_path`) with `Bad` in `def_sid`.
+    let store = tlx_layout::store::StoreRef::new(1 << 16);
+    let ref_layout = Arc::new(Layout::new(vec![
+        Shape::Int { lo: 0, hi: 1 },
+        Shape::Ref(store.clone()),
+        Shape::Ref(store.clone()),
+        Shape::Ref(store.clone()),
+        Shape::Ref(store.clone()),
+        Shape::Ref(store.clone()),
+        Shape::Ref(store.clone()),
+        Shape::Ref(store),
+    ]));
+    assert_explore_all_backends_and_paranoid(
+        &base,
+        &ref_layout,
+        &def_shapes,
+        "Shape::Ref EXCEPT guarded materialization",
+        Some(&Outcome::Ok),
+    );
+
+    // Negative control: when the key IS present at `x = 0`, `Bad[1]` must still run and error.
+    let present_src = module(
+        "ExceptPresentErrors",
+        r#"EXTENDS Integers, Sequences
+VARIABLES x, s
+Bad == <<1 \div x>>
+Init == x = 1 /\ s = <<1>>
+Next == x' = 0 /\ s' = <<1>>
+Inv == [s EXCEPT ![1] = Bad[1]] = s
+"#,
+    );
+    let present_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let present_base = load_spec(&present_src, &[], present_cfg);
+    let present_bad = DefId(present_base.ip.prog.defs.iter().position(|d| &*d.name == "Bad").expect("Bad def") as u32);
+    let present_layout =
+        Arc::new(Layout::new(vec![Shape::Int { lo: 0, hi: 1 }, Shape::Seq { elem: Box::new(Shape::Int { lo: 1, hi: 1 }), max_len: 1 }]));
+    let present_defs = vec![(present_bad, Shape::Tuple(vec![Shape::Int { lo: 1, hi: 1 }].into()))];
+    let rep = explore(present_base.as_ref(), &Options { workers: 1, check_deadlock: false, ..Options::default() });
+    assert!(matches!(rep.outcome, Outcome::Error(_)), "expected div-by-zero when key is present, got {:?}", rep.outcome);
+    assert_explore_all_backends_and_paranoid(
+        &present_base,
+        &present_layout,
+        &present_defs,
+        "present EXCEPT still errors",
+        Some(&rep.outcome),
+    );
+
+    // 2. Volatile (`TLCSet`) and string-creating (`ToString`) 0-ary `def_sid`s
+    //    must NEVER be hoisted/deduplicated even at predicate root (`in_guarded_branch == false`).
+    let vol_src = module(
+        "RootVolatileAndStringMat",
+        r#"EXTENDS Integers, SequencesExt, TLC
+VARIABLE x
+Vol == IF TLCSet(1, TLCGet(1) + 1) THEN TLCGet(1) ELSE 0
+StrDef == ToString(x + 71001)
+Init == TLCSet(1, 0) /\ x = 1
+Next == x' = x
+InvVolRootDistinct == (Vol + 1) = Vol
+InvVolCount ==
+    /\ TLCSet(1, 0)
+    /\ Vol = 1
+    /\ Vol = 2
+    /\ TLCGet(1) = 2
+InvStrRoot == SetToSeq({ToString(x + 72002), StrDef})[1] = ToString(x + 72002)
+"#,
+    );
+    let vol_cfg = "INIT Init\nNEXT Next\nINVARIANTS InvVolRootDistinct InvVolCount InvStrRoot\nCHECK_DEADLOCK FALSE\n";
+    let vol_base = load_spec(&vol_src, &[], vol_cfg);
+    let vol_def = DefId(vol_base.ip.prog.defs.iter().position(|d| &*d.name == "Vol").expect("Vol def") as u32);
+    let str_def = DefId(vol_base.ip.prog.defs.iter().position(|d| &*d.name == "StrDef").expect("StrDef def") as u32);
+    let vol_layout = Arc::new(Layout::new(vec![Shape::Int { lo: 1, hi: 1 }]));
+    let vol_defs =
+        vec![(vol_def, Shape::Int { lo: 0, hi: 100 }), (str_def, Shape::Atom(vec![tlx_value::Value::str("placeholder")].into()))];
+
+    // Confirm `Lowerer::lower_pred` does NOT hoist `Vol` or `StrDef` into root `Let` bindings
+    // (a root `Let` around `InvVolRootDistinct` or `InvStrRoot` would deduplicate or reorder them).
+    let mut lw = Lowerer::with_typing(&vol_base.ip, Typing::with_defs(vol_layout.clone(), &vol_defs));
+    for (e, n) in vol_base.invariant_exprs().iter().zip(vol_base.invariant_names()) {
+        let pred = lw.lower_pred(n, e);
+        assert!(
+            !matches!(&*pred.body.kind, ExprKind::Let { .. }),
+            "{n}: volatile/string-creating 0-ary def must not be hoisted to root Let: {:?}",
+            pred.body
+        );
+    }
+
+    assert_explore_all_backends_and_paranoid(
+        &vol_base,
+        &vol_layout,
+        &vol_defs,
+        "root volatile and string-creating def materialization",
+        Some(&Outcome::Ok),
+    );
+}
+
+#[test]
+fn nested_except_evaluates_all_keys_eagerly_once_while_guarding_rhs() {
+    use tlx_layout::Shape;
+
+    // 1. Exact nested-key error regression: `Key == Head(q)` in `[s EXCEPT ![1][Key] = 1]`
+    //    must still be evaluated eagerly even when `s = <<>>` (outer key `1` absent),
+    //    raising `ApplyEmptySeq` identically across `-interp`, IR, JIT, C, and `TLX_PARANOID=1`.
+    let key_src = module(
+        "NestedExceptEagerKey",
+        r#"EXTENDS Integers, Sequences
+VARIABLES s, q
+Key == Head(q)
+Init == s = << <<1>> >> /\ q = <<1>>
+Next == s' = <<>> /\ q' = <<>>
+Inv == [s EXCEPT ![1][Key] = 1] = s
+"#,
+    );
+    let key_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let key_base = load_spec(&key_src, &[], key_cfg);
+    let key_def = DefId(key_base.ip.prog.defs.iter().position(|d| &*d.name == "Key").expect("Key def") as u32);
+    let int12 = Shape::Int { lo: 1, hi: 2 };
+    let seq1 = Shape::Seq { elem: Box::new(int12.clone()), max_len: 1 };
+    let key_layout = Arc::new(Layout::new(vec![Shape::Seq { elem: Box::new(seq1.clone()), max_len: 1 }, seq1]));
+    let key_defs = vec![(key_def, int12)];
+    let interp_rep = explore(key_base.as_ref(), &Options { workers: 1, check_deadlock: false, ..Options::default() });
+    assert!(matches!(interp_rep.outcome, Outcome::Error(_)), "expected ApplyEmptySeq, got {:?}", interp_rep.outcome);
+    assert_explore_all_backends_and_paranoid(
+        &key_base,
+        &key_layout,
+        &key_defs,
+        "nested EXCEPT eager key evaluation (def_sid)",
+        Some(&interp_rep.outcome),
+    );
+
+    // 2. Eager nested-key error across all encoded container families (inline `Head(q)`
+    //    under absent outer key: Seq, Dense Map, Sorted Map, Dynamic Fcn, Product Fcn,
+    //    Union of Records, and statically absent Record field).
+    for (label, inv_expr) in [
+        ("seq nested key", "[s EXCEPT ![1][Head(q)] = 1] = s"),
+        ("dense map nested key", "[dm EXCEPT ![1][Head(q)] = 1] = dm"),
+        ("sorted map nested key", "[sm EXCEPT ![1][Head(q)] = 1] = sm"),
+        ("dynamic fcn nested key", "[fcn EXCEPT ![x][Head(q)] = 1] = fcn"),
+        ("product fcn nested key", "[pfcn EXCEPT ![x, 1][Head(q)] = 1] = pfcn"),
+        ("union nested key", "[u EXCEPT !.a[Head(q)] = 1] = u"),
+        ("static absent record nested key", "[rec EXCEPT !.missing[Head(q)] = 1] = rec"),
+    ] {
+        let src = module(
+            "NestedExceptKeyFamilies",
+            &format!(
+                r#"EXTENDS Integers, Sequences, TLC
+VARIABLES x, q, s, dm, sm, fcn, pfcn, u, rec
+Init ==
+    /\ x = 1
+    /\ q = <<1>>
+    /\ s = << <<1>> >>
+    /\ dm = (1 :> <<1>>)
+    /\ sm = (1 :> <<1>>)
+    /\ fcn = [i \in 1..2 |-> <<1>>]
+    /\ pfcn = [p \in {{1, 2}} \X {{1, 2}} |-> <<1>>]
+    /\ u = [a |-> <<1>>]
+    /\ rec = [a |-> <<1>>]
+Next ==
+    \/ /\ x = 1
+       /\ x' = 0
+       /\ q' = <<>>
+       /\ s' = <<>>
+       /\ dm' = (2 :> <<1>>)
+       /\ sm' = (2000 :> <<1>>)
+       /\ fcn' = fcn
+       /\ pfcn' = pfcn
+       /\ u' = [b |-> 2]
+       /\ rec' = rec
+    \/ /\ x = 0
+       /\ UNCHANGED <<x, q, s, dm, sm, fcn, pfcn, u, rec>>
+Inv == {inv_expr}
+"#
+            ),
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let base = load_spec(&src, &[], cfg);
+        let (layout, _) = speculate_layout_and_defs(&base, true);
+        let rep = explore(base.as_ref(), &Options { workers: 1, check_deadlock: false, ..Options::default() });
+        assert!(matches!(rep.outcome, Outcome::Error(_)), "{label}: expected ApplyEmptySeq, got {:?}", rep.outcome);
+        assert_explore_all_backends_and_paranoid(&base, &layout, &[], label, Some(&rep.outcome));
+    }
+
+    // 3. Combined control: valid nested key (`Key == Head(q)` with `q = <<1>>`) executes
+    //    eagerly once (including volatile `TLCSet` count = 1 per update, even on a 2-arm
+    //    union with an absent arm), while fallible 0-ary `def_sid` RHS (`Bad == <<1 \div x>>`
+    //    at `x = 0`) remains guarded and unevaluated when the outer key is absent.
+    let ctrl_src = module(
+        "NestedExceptKeyAndGuardedRhs",
+        r#"EXTENDS Integers, Sequences, TLC
+VARIABLES x, q, s, u
+Key == Head(q)
+Bad == <<1 \div x>>
+Init ==
+    /\ x = 1
+    /\ q = <<1>>
+    /\ s = << <<1>> >>
+    /\ u = [a |-> <<1>>]
+Next ==
+    \/ /\ x = 1
+       /\ x' = 0
+       /\ q' = <<1>>
+       /\ s' = <<>>
+       /\ u' = [b |-> 2]
+    \/ /\ x = 0
+       /\ UNCHANGED <<x, q, s, u>>
+InvGuardedRhs == [s EXCEPT ![1][Key] = Bad[1]] = s
+InvVolatileKeyOnce ==
+    /\ TLCSet(1, 0)
+    /\ [s EXCEPT ![1][IF TLCSet(1, TLCGet(1) + 1) THEN 1 ELSE 1] = Bad[1]] = s
+    /\ [u EXCEPT !.a[IF TLCSet(1, TLCGet(1) + 1) THEN 1 ELSE 1] = Bad[1]] = u
+    /\ TLCGet(1) = 2
+"#,
+    );
+    let ctrl_cfg = "INIT Init\nNEXT Next\nINVARIANTS InvGuardedRhs InvVolatileKeyOnce\nCHECK_DEADLOCK FALSE\n";
+    let ctrl_base = load_spec(&ctrl_src, &[], ctrl_cfg);
+    let key_def = DefId(ctrl_base.ip.prog.defs.iter().position(|d| &*d.name == "Key").expect("Key def") as u32);
+    let bad_def = DefId(ctrl_base.ip.prog.defs.iter().position(|d| &*d.name == "Bad").expect("Bad def") as u32);
+    let (ctrl_layout, _) = speculate_layout_and_defs(&ctrl_base, true);
+    let ctrl_defs = vec![(key_def, Shape::Int { lo: 1, hi: 2 }), (bad_def, Shape::Tuple(vec![Shape::Int { lo: 1, hi: 1 }].into()))];
+    assert_explore_all_backends_and_paranoid(
+        &ctrl_base,
+        &ctrl_layout,
+        &ctrl_defs,
+        "nested EXCEPT eager key + guarded RHS control",
+        Some(&Outcome::Ok),
+    );
+}

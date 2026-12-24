@@ -76,12 +76,13 @@ impl Lowerer<'_> {
 
     /// A reference to a materialized 0-ary definition: its value is
     /// computed once per predicate evaluation (in the encoding inferred for
-    /// it) and bound to a temp. When first reached inside a conditional or
-    /// short-circuiting branch (`in_guarded_branch`), hoisting to the
-    /// predicate root is accepted only if the definition is pure,
-    /// string-creation-free, and provably total (`total_filter_predicate`);
-    /// otherwise lowering rolls back cleanly so the definition inlines in
-    /// place inside the guarded branch.
+    /// it) and bound to a temp. Volatile or string-creating definitions are
+    /// never hoisted so effect counts, ordering, and string-creation order
+    /// match TLC. When first reached inside a conditional or short-circuiting
+    /// branch (`in_guarded_branch`), hoisting to the predicate root is
+    /// accepted only if the definition is provably total
+    /// (`total_filter_predicate`); otherwise lowering rolls back cleanly so
+    /// the definition inlines in place inside the guarded branch.
     pub(super) fn materialized(&mut self, d: hir::DefId, st: &St) -> Option<Expr> {
         self.mat.as_ref()?;
         let d = self.ip.redirect_def(d);
@@ -93,10 +94,10 @@ impl Lowerer<'_> {
         let DefKind::Op(body) = &self.ip.prog.defs[d.idx()].kind else { return None };
         let body = body.clone();
         let empty_env = LEnv::new(Env::default());
-        let require_total = self.in_guarded_branch || self.probing_totality;
-        if require_total && (self.hir_volatile(&body, &empty_env, 0) || self.expr_makes_strings(&body, &empty_env)) {
+        if self.hir_volatile(&body, &empty_env, 0) || self.expr_makes_strings(&body, &empty_env) {
             return None;
         }
+        let require_total = self.in_guarded_branch || self.probing_totality;
         self.try_speculative(|this| {
             let saved_at = this.at.take();
             this.inline_stack.push(d);

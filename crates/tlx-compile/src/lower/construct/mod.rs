@@ -250,16 +250,18 @@ impl Lowerer<'_> {
         st: &St,
         sid: ShapeId,
     ) -> Option<Expr> {
-        // Build the base in the target encoding, then update it.
-        let b = self.expr_into(base, env, st, sid);
-        if self.expr_unwind || b.ty != Ty::Enc(sid) {
-            return None;
-        }
-        let mut cur = b;
-        for (keys, val) in updates {
-            cur = self.except_path(cur, keys, val, env, st)?;
-        }
-        Some(cur)
+        self.try_speculative(|this| {
+            // Build the base in the target encoding, then update it.
+            let b = this.expr_into(base, env, st, sid);
+            if this.expr_unwind || b.ty != Ty::Enc(sid) {
+                return None;
+            }
+            let mut cur = b;
+            for (i, (keys, val)) in updates.iter().enumerate() {
+                cur = this.with_guarded_branch(i > 0, |this| this.except_update(cur, keys, val, env, st))?;
+            }
+            Some(cur)
+        })
     }
 
     /// Destination-propagating `CASE`.
@@ -298,7 +300,7 @@ impl Lowerer<'_> {
         let (r, renv) = self.peel_call(record, env)?;
         let H::Record(fs) = &*r.kind else { return None };
         let es: Vec<&hir::Expr> = fs.iter().map(|(_, e)| e).collect();
-        let i = fs.iter().position(|(n, _)| **n == **field).filter(|&i| self.others_infallible(&es, i, &renv))?;
+        let i = fs.iter().position(|(n, _)| **n == **field).filter(|&i| self.others_infallible(&es, i, &renv, st))?;
         let fe = es[i].clone();
         Some(self.expr_into(&fe, &renv, st, sid))
     }
