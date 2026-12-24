@@ -309,3 +309,211 @@ Allowed == x = 0 \\/ TLCGet(\"action\").name = \"A\"
         assert!(out.contains("The number of states generated: 2"), "{tier} simulation must take the A step:\n{out}");
     }
 }
+
+#[test]
+fn sim_constraint_excluded_successor_does_not_eval_non_enabled_action_atoms() {
+    // `x' = 0` is excluded by CONSTRAINT / ACTION_CONSTRAINT; simulation trace
+    // liveness must only evaluate `<<1 \div x' >= 0>>_x` on stuttering and
+    // taken trace transitions, not on constraint-excluded successors.
+    let tla_wf = "\
+---- MODULE SimConstraintActionAtom ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1
+Next == (x = 1 /\\ x' = 2) \\/ (x = 1 /\\ x' = 0) \\/ (x = 2 /\\ x' = 1)
+Spec == Init /\\ [][Next]_x /\\ WF_x(Next)
+Prop == []<><<1 \\div x' >= 0>>_x
+StateCon == x > 0
+ActCon == x' > 0
+View == x
+====
+";
+    // Syntactic perturbation without fairness (`has_rejected_action_atoms == false`):
+    // `~<><<1 \div x' < 0>>_x` holds on stuttering and on 1 <-> 2, while
+    // evaluating it on the excluded 1 -> 0 branch would crash with DivisionByZero.
+    let tla_nofair = "\
+---- MODULE SimConstraintNoFair ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1
+Next == (x = 1 /\\ x' = 2) \\/ (x = 1 /\\ x' = 0) \\/ (x = 2 /\\ x' = 1)
+Spec == Init /\\ [][Next]_x
+Prop == ~<><<1 \\div x' < 0>>_x
+StateCon == x > 0
+ActCon == x' > 0
+View == x
+====
+";
+    let sim_variants: &[&[&str]] = &[
+        &["-workers", "1", "-simulate", "num=10", "-depth", "10", "-seed", "1"],
+        &["-workers", "1", "-generate", "num=10", "-depth", "10", "-seed", "1"],
+        &["-workers", "1"],
+    ];
+    let cases = [
+        ("SimConstraintActionAtom", tla_wf, "SPECIFICATION Spec\nCONSTRAINT StateCon\nPROPERTY Prop\n"),
+        ("SimConstraintActionAtom", tla_wf, "SPECIFICATION Spec\nACTION_CONSTRAINT ActCon\nPROPERTY Prop\n"),
+        ("SimConstraintActionAtom", tla_wf, "SPECIFICATION Spec\nCONSTRAINT StateCon\nVIEW View\nPROPERTY Prop\n"),
+        ("SimConstraintNoFair", tla_nofair, "SPECIFICATION Spec\nCONSTRAINT StateCon\nPROPERTY Prop\n"),
+        ("SimConstraintNoFair", tla_nofair, "SPECIFICATION Spec\nACTION_CONSTRAINT ActCon\nPROPERTY Prop\n"),
+        ("SimConstraintNoFair", tla_nofair, "SPECIFICATION Spec\nCONSTRAINT StateCon\nVIEW View\nPROPERTY Prop\n"),
+    ];
+    for (name, tla, cfg) in cases {
+        let dir = write_spec(name, tla, cfg);
+        for (mode_name, mode_args, env) in MODES {
+            for variant in sim_variants {
+                let mut args: Vec<&str> = mode_args.to_vec();
+                args.extend_from_slice(variant);
+                let (code, out) = run(&dir, name, &args, env);
+                assert_eq!(code, 0, "{name} ({cfg}) [{mode_name}] {variant:?} expected exit 0:\n{out}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sim_untaken_branch_skips_action_atom_while_taken_branch_reports_error() {
+    // Without CONSTRAINT, `ToTwo` (1 -> 2 -> 3 <-> 2) avoids `x' = 0`, whereas
+    // `ToZero` (1 -> 0) takes the failing transition. The untaken `1 -> 0`
+    // branch must not fail; taking `1 -> 0` must report division by zero.
+    let tla = "\
+---- MODULE SimUntakenBranch ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1
+ToTwo == x = 1 /\\ x' = 2
+ToZero == x = 1 /\\ x' = 0
+Ping == x = 2 /\\ x' = 3
+Pong == x = 3 /\\ x' = 2
+ZeroLoop == x = 0 /\\ x' = 0
+Next == ToTwo \\/ ToZero \\/ Ping \\/ Pong \\/ ZeroLoop
+Spec == Init /\\ [][Next]_x /\\ WF_x(Next)
+Prop == []<><<1 \\div x' >= 0>>_x
+====
+";
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let dir = write_spec("SimUntakenBranch", tla, cfg);
+
+    // Find one deterministic seed that takes ToTwo (exit 0) and one that takes
+    // ToZero (exit 255) under the reference interpreter, then verify all modes
+    // agree identically on both seeds in both `-simulate` and `-generate`.
+    let mut pass_seed = None;
+    let mut fail_seed = None;
+    for seed in 1u32..=50 {
+        let s = seed.to_string();
+        let (code, out) =
+            run(&dir, "SimUntakenBranch", &["-interp", "-workers", "1", "-simulate", "num=1", "-depth", "10", "-seed", &s], &[]);
+        if code == 0 && pass_seed.is_none() {
+            pass_seed = Some(s);
+        } else if code == 255 && out.contains("The second argument of \\div is 0") && fail_seed.is_none() {
+            fail_seed = Some(s);
+        }
+        if pass_seed.is_some() && fail_seed.is_some() {
+            break;
+        }
+    }
+    let pass_seed = pass_seed.expect("expected a deterministic seed taking 1 -> 2 -> 3 <-> 2");
+    let fail_seed = fail_seed.expect("expected a deterministic seed taking 1 -> 0");
+
+    for sim_flag in ["-simulate", "-generate"] {
+        for (mode_name, mode_args, env) in MODES {
+            let mut pass_args: Vec<&str> = mode_args.to_vec();
+            pass_args.extend_from_slice(&["-workers", "1", sim_flag, "num=1", "-depth", "10", "-seed", &pass_seed]);
+            let (code, out) = run(&dir, "SimUntakenBranch", &pass_args, env);
+            assert_eq!(code, 0, "untaken branch seed={pass_seed} {sim_flag} [{mode_name}] expected exit 0:\n{out}");
+
+            let mut fail_args: Vec<&str> = mode_args.to_vec();
+            fail_args.extend_from_slice(&["-workers", "1", sim_flag, "num=1", "-depth", "10", "-seed", &fail_seed]);
+            let (code, out) = run(&dir, "SimUntakenBranch", &fail_args, env);
+            assert_eq!(code, 255, "taken branch seed={fail_seed} {sim_flag} [{mode_name}] expected exit 255:\n{out}");
+            assert!(
+                out.contains("The second argument of \\div is 0"),
+                "taken branch seed={fail_seed} {sim_flag} [{mode_name}] missing div-by-zero:\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn sim_fairness_under_constraint_witnesses_rejected_enabled_and_preserves_enabled_errors() {
+    // 1. Both WF_x(A) and SF_x(A) must still witness ENABLED <<A>>_x via a
+    //    CONSTRAINT-rejected `A`-step (making stuttering at x = 1 unfair so
+    //    <>(x = 2) holds vacuously), while a disabled fairness action still
+    //    violates <>(x = 2).
+    let witness_tla = "\
+---- MODULE SimFairnessWitness ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1
+A == x = 1 /\\ x' = 0
+Disabled == x = 2 /\\ x' = 0
+Stay == x = 1 /\\ x' = 1
+Next == A \\/ Disabled \\/ Stay
+SpecWF == Init /\\ [][Next]_x /\\ WF_x(A)
+SpecSF == Init /\\ [][Next]_x /\\ SF_x(A)
+SpecDisabledWF == Init /\\ [][Next]_x /\\ WF_x(Disabled)
+SpecDisabledSF == Init /\\ [][Next]_x /\\ SF_x(Disabled)
+Prop == <>(x = 2)
+Con == x > 0
+====
+";
+    let sim_variants: &[&[&str]] = &[
+        &["-workers", "1", "-simulate", "num=5", "-depth", "6", "-seed", "1"],
+        &["-workers", "1", "-generate", "num=5", "-depth", "6", "-seed", "1"],
+        &["-workers", "1"],
+    ];
+    for (spec, expect_code) in [("SpecWF", 0), ("SpecSF", 0), ("SpecDisabledWF", 13), ("SpecDisabledSF", 13)] {
+        let cfg = format!("SPECIFICATION {spec}\nCONSTRAINT Con\nPROPERTY Prop\n");
+        let dir = write_spec("SimFairnessWitness", witness_tla, &cfg);
+        for (mode_name, mode_args, env) in MODES {
+            for variant in sim_variants {
+                let mut args: Vec<&str> = mode_args.to_vec();
+                args.extend_from_slice(variant);
+                let (code, out) = run(&dir, "SimFairnessWitness", &args, env);
+                assert_eq!(code, expect_code, "{spec} [{mode_name}] {variant:?} expected exit {expect_code}:\n{out}");
+            }
+        }
+    }
+
+    // 2. Covered EnabledVia fairness with a subscript error on rejected `Bad`:
+    //    - `WF_(1 \div x)(Bad)` / `SF_(1 \div x)(Bad)` has no earlier valid
+    //      witness and must surface DivisionByZero (exit 255).
+    //    - `WF_(1 \div x)(Good \/ Bad)` / `SF_(1 \div x)(Good \/ Bad)` has an
+    //      earlier valid witness `Good` in TLA+ source order (even though `Bad`
+    //      comes before `Good` in `Next`!) and must short-circuit via
+    //      SourceMemo direct-ENABLED fallback and exit 0.
+    let err_tla = "\
+---- MODULE SimFairnessEnabledErr ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1
+Bad == x = 1 /\\ x' = 0
+Good == x = 1 /\\ x' = 2
+Stay == x = 1 /\\ x' = 1
+Next == Bad \\/ Good \\/ Stay
+SpecBadWF == Init /\\ [][Next]_x /\\ WF_(1 \\div x)(Bad)
+SpecBadSF == Init /\\ [][Next]_x /\\ SF_(1 \\div x)(Bad)
+SpecShortWF == Init /\\ [][Next]_x /\\ WF_(1 \\div x)(Good \\/ Bad)
+SpecShortSF == Init /\\ [][Next]_x /\\ SF_(1 \\div x)(Good \\/ Bad)
+Prop == <>(x = 9)
+Con == x = 1
+====
+";
+    for (spec, expect_code) in [("SpecBadWF", 255), ("SpecBadSF", 255), ("SpecShortWF", 0), ("SpecShortSF", 0)] {
+        let cfg = format!("SPECIFICATION {spec}\nCONSTRAINT Con\nPROPERTY Prop\n");
+        let dir = write_spec("SimFairnessEnabledErr", err_tla, &cfg);
+        for (mode_name, mode_args, env) in MODES {
+            for variant in sim_variants {
+                let mut args: Vec<&str> = mode_args.to_vec();
+                args.extend_from_slice(variant);
+                let (code, out) = run(&dir, "SimFairnessEnabledErr", &args, env);
+                assert_eq!(code, expect_code, "{spec} [{mode_name}] {variant:?} expected exit {expect_code}:\n{out}");
+                if expect_code == 255 {
+                    assert!(
+                        out.contains("The second argument of \\div is 0"),
+                        "{spec} [{mode_name}] {variant:?} missing div-by-zero:\n{out}"
+                    );
+                }
+            }
+        }
+    }
+}

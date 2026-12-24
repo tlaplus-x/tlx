@@ -113,8 +113,9 @@ fn welford_step(acc: u64, len: i64, n: u64) -> u64 {
 
 /// Checks one simulated behavior (its states, each with the action that
 /// produced it) against the temporal properties; `succs[i]` are all the
-/// successors of state `i` (for ENABLED). A violation is returned as the
-/// outcome of the simulation.
+/// successors of state `i` (populated when `ENABLED` may be derived from
+/// outgoing steps, else empty). A violation is returned as the outcome of
+/// the simulation.
 pub type TraceCheck<'a, S> = dyn Fn(&[TraceStep<S>], &[Vec<(S, u32)>]) -> Option<Outcome> + Sync + 'a;
 
 pub(crate) use tlx_base::rng::SplitMix64 as Rng;
@@ -440,9 +441,31 @@ enum StepFlow<S> {
     Fail(Outcome, Vec<TraceStep<S>>),
 }
 
+/// Collect all unfiltered outgoing successors of `s` (ignoring `CONSTRAINT` and
+/// `ACTION_CONSTRAINT`) for `StateAtom::EnabledVia` resolution in trace
+/// liveness checking.
+fn collect_all_successors<M: Model>(
+    m: &M,
+    s: &M::State,
+    s_action: CurrentAction,
+) -> Result<Vec<(M::State, u32)>, crate::model::ModelError> {
+    with_action(Some(s_action), || {
+        let mut all = Vec::new();
+        m.successors(s, &mut |t, a| {
+            all.push((t, a));
+            true
+        })?;
+        Ok(all)
+    })
+}
+
 fn worker<M: Model>(sh: &Shared<M>, mut rng: Rng) {
     let m = sh.model;
     let nactions = m.action_names().len();
+    // All successors are only needed when trace liveness checking may resolve
+    // `StateAtom::EnabledVia` from outgoing steps (or when `live_atoms` is
+    // unavailable, e.g. under VIEW/SYMMETRY).
+    let need_succs = sh.check_trace.is_some() && m.caps().live_atoms.is_none_or(|a| a.has_rejected_action_atoms());
     // The generator of the random choices within actions (generation mode).
     let mut gen = rng.next_u64();
     'traces: for _ in 0..sh.opts.traces {
@@ -507,23 +530,6 @@ fn worker<M: Model>(sh: &Shared<M>, mut rng: Rng) {
                         index = (index + p) % nactions;
                     }
                 }
-                if sh.check_trace.is_some() {
-                    // All successors (not only those of the actions tried), for
-                    // ENABLED.
-                    let all = with_action(Some(s_action), || -> Result<Vec<(M::State, u32)>, crate::model::ModelError> {
-                        let mut all = Vec::new();
-                        m.successors(s, &mut |t, a| {
-                            all.push((t, a));
-                            true
-                        })?;
-                        Ok(all)
-                    });
-                    match all {
-                        Ok(all) => succs.push(all),
-                        Err(e) => return StepFlow::Fail(Outcome::Error(e.in_next_state()), std::mem::take(&mut trace)),
-                    }
-                }
-                drop(unit_ends);
                 if next.is_empty() {
                     if sh.opts.check_deadlock {
                         if sh.opts.continue_on_violation {
@@ -534,6 +540,13 @@ fn worker<M: Model>(sh: &Shared<M>, mut rng: Rng) {
                     }
                     return StepFlow::Done;
                 }
+                if need_succs {
+                    match collect_all_successors(m, s, s_action) {
+                        Ok(all) => succs.push(all),
+                        Err(e) => return StepFlow::Fail(Outcome::Error(e.in_next_state()), std::mem::take(&mut trace)),
+                    }
+                }
+                drop(unit_ends);
                 let (t, a) = next.swap_remove(rng.below(next.len()));
                 path = path.take().map(|p| node(&t, Some(a), Some(p)));
                 trace.push(TraceStep { state: t, action: Some(a) });
@@ -551,18 +564,12 @@ fn worker<M: Model>(sh: &Shared<M>, mut rng: Rng) {
                 return;
             }
             let flow = crate::live::with_path(last_set_path, || {
-                if succs.len() < trace.len() {
-                    // The last state (the behavior was cut at the depth).
-                    let state_action = trace.last().unwrap().action.map_or(CurrentAction::Init, CurrentAction::Action);
-                    let succ = with_action(Some(state_action), || -> Result<Vec<(M::State, u32)>, crate::model::ModelError> {
-                        let mut succ = Vec::new();
-                        m.successors(&trace.last().unwrap().state, &mut |t, a| {
-                            succ.push((t, a));
-                            true
-                        })?;
-                        Ok(succ)
-                    });
-                    match succ {
+                if need_succs && succs.len() < trace.len() {
+                    // The last state (the behavior ended early without
+                    // deadlock checking or was cut at the depth).
+                    let last = trace.last().unwrap();
+                    let state_action = last.action.map_or(CurrentAction::Init, CurrentAction::Action);
+                    match collect_all_successors(m, &last.state, state_action) {
                         Ok(succ) => succs.push(succ),
                         Err(e) => return StepFlow::Fail(Outcome::Error(e.in_next_state()), std::mem::take(&mut trace)),
                     }
@@ -606,7 +613,10 @@ fn worker<M: Model>(sh: &Shared<M>, mut rng: Rng) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
     use super::*;
+    use crate::{AtomBits, Caps, ModelError};
 
     #[test]
     fn welford_as_tlc() {
@@ -617,5 +627,183 @@ mod tests {
         }
         let p = SimProgress { welford: acc, traces: 3, ..Default::default() };
         assert_eq!(p.length_stats(), (2, 1, 1));
+    }
+
+    struct SimProbeModel {
+        actions: Vec<String>,
+        expose_live_atoms: bool,
+        has_enabled_via: bool,
+        deadlock_at_1: bool,
+        all_succs_calls: AtomicUsize,
+    }
+
+    impl SimProbeModel {
+        fn new(expose_live_atoms: bool, has_enabled_via: bool, deadlock_at_1: bool) -> Self {
+            Self {
+                actions: vec!["Good".into(), "Rejected".into()],
+                expose_live_atoms,
+                has_enabled_via,
+                deadlock_at_1,
+                all_succs_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl Model for SimProbeModel {
+        type State = u32;
+
+        fn init_states(&self, out: &mut dyn FnMut(u32)) -> Result<(), ModelError> {
+            out(1);
+            Ok(())
+        }
+
+        fn successors(&self, s: &u32, out: &mut dyn FnMut(u32, u32) -> bool) -> Result<(), ModelError> {
+            self.all_succs_calls.fetch_add(1, AtomicOrdering::Relaxed);
+            match *s {
+                1 => {
+                    if !self.deadlock_at_1 && !out(2, 0) {
+                        return Ok(());
+                    }
+                    let _ = out(0, 1);
+                }
+                2 => {
+                    let _ = out(2, 0);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn action_successors(&self, s: &u32, action: u32, out: &mut dyn FnMut(u32, u32) -> bool) -> Result<bool, ModelError> {
+            let cont = match (*s, action) {
+                (1, 0) if !self.deadlock_at_1 => out(2, 0),
+                (1, 1) => out(0, 1),
+                (2, 0) => out(2, 0),
+                _ => true,
+            };
+            Ok(cont)
+        }
+
+        fn coarse_fingerprint(&self) -> bool {
+            false
+        }
+
+        fn check_invariants(&self, _s: &u32) -> Result<Option<usize>, ModelError> {
+            Ok(None)
+        }
+
+        fn check_init_property(&self, _s: &u32) -> Result<Option<String>, ModelError> {
+            Ok(None)
+        }
+
+        fn constraint(&self, s: &u32) -> Result<bool, ModelError> {
+            Ok(*s > 0)
+        }
+
+        fn action_constraint(&self, _s: &u32, _t: &u32) -> Result<bool, ModelError> {
+            Ok(true)
+        }
+
+        fn check_transition(&self, _s: &u32, _t: &u32) -> Result<Option<usize>, ModelError> {
+            Ok(None)
+        }
+
+        fn invariant_names(&self) -> &[String] {
+            &[]
+        }
+
+        fn action_names(&self) -> &[String] {
+            &self.actions
+        }
+
+        fn action_property_names(&self) -> &[String] {
+            &[]
+        }
+
+        fn extra_generated(&self) -> u64 {
+            0
+        }
+
+        fn stop_requested(&self) -> bool {
+            false
+        }
+
+        fn fingerprint(&self, s: &u32) -> u64 {
+            u64::from(*s)
+        }
+
+        fn render(&self, s: &u32) -> String {
+            s.to_string()
+        }
+
+        fn caps(&self) -> Caps<'_, u32> {
+            Caps { live_atoms: self.expose_live_atoms.then_some(self as _), ..Caps::default() }
+        }
+    }
+
+    impl AtomBits<u32> for SimProbeModel {
+        fn state(&self, _s: &u32, _out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
+            Ok(vec![0])
+        }
+
+        fn action(&self, _s: &u32, _t: &u32) -> Result<Vec<u64>, ModelError> {
+            Ok(vec![0])
+        }
+
+        fn has_rejected_action_atoms(&self) -> bool {
+            self.has_enabled_via
+        }
+    }
+
+    #[test]
+    fn simulate_skips_all_successors_without_enabled_via_and_collects_when_needed() {
+        let opts =
+            SimOptions { workers: 1, check_deadlock: true, traces: 2, depth: 3, seed: 7, generate: false, continue_on_violation: false };
+
+        // No EnabledVia: `m.successors` is never called and `succs` is empty.
+        let m_no = SimProbeModel::new(true, false, false);
+        let seen_no = Mutex::new(Vec::new());
+        let check_no = |trace: &[TraceStep<u32>], succs: &[Vec<(u32, u32)>]| {
+            seen_no.lock().push((trace.iter().map(|s| s.state).collect::<Vec<_>>(), succs.len()));
+            None
+        };
+        let r_no = simulate(&m_no, &opts, &|_| {}, Some(&check_no));
+        assert!(matches!(r_no.outcome, Outcome::Ok));
+        assert_eq!(m_no.all_succs_calls.load(AtomicOrdering::Relaxed), 0);
+        assert!(seen_no.lock().iter().all(|(_, n)| *n == 0));
+
+        // With EnabledVia: unfiltered successors (including constraint-rejected 0) are collected.
+        let m_yes = SimProbeModel::new(true, true, false);
+        let seen_yes = Mutex::new(Vec::new());
+        let check_yes = |trace: &[TraceStep<u32>], succs: &[Vec<(u32, u32)>]| {
+            assert_eq!(succs.len(), trace.len());
+            assert!(succs[0].iter().any(|&(t, _)| t == 0), "rejected successor 0 must be kept for ENABLED");
+            seen_yes.lock().push(trace.iter().map(|s| s.state).collect::<Vec<_>>());
+            None
+        };
+        let r_yes = simulate(&m_yes, &opts, &|_| {}, Some(&check_yes));
+        assert!(matches!(r_yes.outcome, Outcome::Ok));
+        assert!(m_yes.all_succs_calls.load(AtomicOrdering::Relaxed) > 0);
+        // Same seed produces the exact same trace sequence regardless of `need_succs`.
+        let traces_no: Vec<Vec<u32>> = seen_no.into_inner().into_iter().map(|(t, _)| t).collect();
+        assert_eq!(traces_no, seen_yes.into_inner());
+
+        // Without Caps::live_atoms (e.g. VIEW/SYMMETRY): still collects unfiltered successors.
+        let m_view = SimProbeModel::new(false, false, false);
+        let check_view = |trace: &[TraceStep<u32>], succs: &[Vec<(u32, u32)>]| {
+            assert_eq!(succs.len(), trace.len());
+            assert!(succs[0].iter().any(|&(t, _)| t == 0));
+            None
+        };
+        let r_view = simulate(&m_view, &opts, &|_| {}, Some(&check_view));
+        assert!(matches!(r_view.outcome, Outcome::Ok));
+        assert!(m_view.all_succs_calls.load(AtomicOrdering::Relaxed) > 0);
+
+        // Deadlock stops before collecting `m.successors`.
+        let m_dead = SimProbeModel::new(true, true, true);
+        let check_dead = |_trace: &[TraceStep<u32>], _succs: &[Vec<(u32, u32)>]| None;
+        let r_dead = simulate(&m_dead, &opts, &|_| {}, Some(&check_dead));
+        assert!(matches!(r_dead.outcome, Outcome::Deadlock));
+        assert_eq!(m_dead.all_succs_calls.load(AtomicOrdering::Relaxed), 0);
     }
 }
