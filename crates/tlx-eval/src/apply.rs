@@ -120,15 +120,18 @@ mod tests {
     /// A lazy function that is lazy only because of KeepLazy, and counts its
     /// applications.
     #[derive(Debug)]
-    struct KeptFcn(Arc<AtomicUsize>);
+    struct KeptFcn {
+        domain: Vec<Value>,
+        calls: Arc<AtomicUsize>,
+    }
 
     impl LazyFcn for KeptFcn {
         fn domain(&self) -> tlx_value::Result<Value> {
-            Ok(Value::Set(vec![Value::Int(0)].into()))
+            Ok(Value::Set(self.domain.clone().into()))
         }
 
         fn apply(&self, _: &Value) -> tlx_value::Result<Value> {
-            self.0.fetch_add(1, Ordering::Relaxed);
+            self.calls.fetch_add(1, Ordering::Relaxed);
             Ok(Value::Int(9))
         }
 
@@ -142,7 +145,7 @@ mod tests {
     }
 
     fn kept_fcn() -> Value {
-        Value::LazyFcn(Arc::new(KeptFcn(Arc::new(AtomicUsize::new(0)))))
+        Value::LazyFcn(Arc::new(KeptFcn { domain: vec![Value::Int(0)], calls: Arc::new(AtomicUsize::new(0)) }))
     }
 
     /// The message of a failed selection (`Cow` is not `Debug`).
@@ -165,7 +168,7 @@ mod tests {
         assert!(std::ptr::eq(v, &items[1]), "the stored element is returned by reference");
 
         let calls = Arc::new(AtomicUsize::new(0));
-        let lazy = Value::LazyFcn(Arc::new(KeptFcn(calls.clone())));
+        let lazy = Value::LazyFcn(Arc::new(KeptFcn { domain: vec![Value::Int(0)], calls: calls.clone() }));
         let Cow::Own(v) = apply_tail(Cow::Ref(&lazy), &Value::Int(0), &Ctx::NONE).unwrap() else {
             panic!("an applied lazy function is computed");
         };
@@ -207,8 +210,8 @@ mod tests {
         assert!(err_of(apply_tail(Cow::Ref(&tuple), &Value::Str(sym("x")), &Ctx::NONE)).contains("non integral index"));
     }
 
-    /// A record field is borrowed by reference; a lazy function's field is
-    /// computed (deferred), like `r.field` on a function value.
+    /// A record field is borrowed by reference; a lazy function's field
+    /// materializes the function across its domain (TLC `OPCODE_rs` `toFcnRcd`).
     #[test]
     fn field_tail_borrows_a_record_and_computes_a_lazy_field() {
         let record = Value::Record(vec![(sym("a"), Value::Int(1)), (sym("b"), Value::Int(2))].into());
@@ -216,7 +219,11 @@ mod tests {
         let Value::Record(fields) = &record else { panic!("record") };
         assert!(std::ptr::eq(v, &fields[1].1));
 
-        assert_eq!(field_tail(Cow::Ref(&kept_fcn()), sym("a")).unwrap().into_owned(), Value::Int(9));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let str_fcn = Value::LazyFcn(Arc::new(KeptFcn { domain: vec![Value::Str(sym("a")), Value::Str(sym("b"))], calls: calls.clone() }));
+        assert_eq!(field_tail(Cow::Ref(&str_fcn), sym("b")).unwrap().into_owned(), Value::Int(9));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        assert!(field_tail(Cow::Ref(&kept_fcn()), sym("a")).is_err());
     }
 
     /// Both dispatches run the shared tail: the program-owned expression goes

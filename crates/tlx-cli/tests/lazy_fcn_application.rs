@@ -592,3 +592,160 @@ Next == x < 2 /\ x' = x + 1
         assert_backends(name, &spec, cfg, *expected);
     }
 }
+
+/// `ops::subseteq` must enforce TLC's 32-bit LHS interval bound on
+/// `Interval \subseteq Interval` and materialize/normalize `A` up front on
+/// `(SUBSET A) \subseteq (SUBSET B)` across `-tlc`, default mode, `-interp`,
+/// `-compile`, and `TLX_PARANOID=1`.
+#[test]
+fn subseteq_interval_and_subset_parity_across_modes() {
+    let header = r#"---- MODULE M ----
+EXTENDS Integers
+VARIABLE y
+Init == y = 0
+Next == y < 2 /\ y' = y + 1
+FailFilter == {k \in SUBSET {1} : IF k = {} THEN TRUE ELSE 1 \div 0 = 0}
+UnnormA == {{2}} \cup SUBSET {1}
+FailOnEmptyB == {s \in SUBSET {1, 2} : IF s = {} THEN 1 \div 0 = 0 ELSE FALSE}
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    let const_cases: &[(&str, &str, i32)] = &[
+        ("interval-huge-self", "Inv == (-2000000000..2000000000) \\subseteq (-2000000000..2000000000)", 75),
+        ("interval-max-plus-one", "Inv == (0..2147483647) \\subseteq (-1..2147483647)", 75),
+        ("interval-empty-in-huge", "Inv == (1..0) \\subseteq (-2000000000..2000000000)", 0),
+        ("interval-small-in-huge", "Inv == (1..5) \\subseteq (-2000000000..2000000000)", 0),
+        ("subset-fail-filter", "Inv == (SUBSET FailFilter) \\subseteq (SUBSET {})", 75),
+        ("subset-max-set-size", "Inv == (SUBSET ((1..1001) \\X (1..1001))) \\subseteq (SUBSET {})", 75),
+        ("subset-incomparable", "Inv == (SUBSET ({x \\in {1} : TRUE} \\cup {\"a\"})) \\subseteq (SUBSET {})", 75),
+        ("subset-norm-order", "Inv == (SUBSET UnnormA) \\subseteq (SUBSET FailOnEmptyB)", 75),
+        ("subset-nested-30-ok", "Inv == (SUBSET (SUBSET (1..30))) \\subseteq (SUBSET (SUBSET (1..31)))", 0),
+        ("subset-nested-30-false", "Inv == ~((SUBSET (SUBSET (1..30))) \\subseteq (SUBSET {}))", 0),
+        ("subset-nested-prod-30-false", "Inv == ~((SUBSET (SUBSET ((1..5) \\X (1..6)))) \\subseteq (SUBSET {}))", 0),
+        ("subset-nested-overflow", "Inv == (SUBSET (SUBSET (1..31))) \\subseteq (SUBSET (SUBSET (1..31)))", 75),
+        ("subset-non-enumerable", "Inv == (SUBSET Int) \\subseteq (SUBSET Int)", 75),
+        ("subset-fast-large", "Inv == (SUBSET (1..25)) \\subseteq (SUBSET (1..30))", 0),
+    ];
+    for (name, inv, expected) in const_cases {
+        let spec = format!("{header}{inv}\n====\n");
+        assert_matrix(name, &spec, cfg, *expected);
+    }
+
+    // State-dependent variants exercise compiled lowering (not constant-folded).
+    let dyn_cases: &[(&str, &str, i32)] = &[
+        ("dyn-interval-huge", "Inv == ((-2000000000 + y)..2000000000) \\subseteq (-2000000000..2000000000)", 75),
+        ("dyn-interval-small-in-huge", "Inv == ((1 + y)..(5 + y)) \\subseteq (-2000000000..2000000000)", 0),
+        (
+            "dyn-subset-fail-filter",
+            "Inv == (SUBSET {k \\in SUBSET {y} : IF k = {} THEN TRUE ELSE 1 \\div 0 = 0}) \\subseteq (SUBSET {})",
+            75,
+        ),
+        (
+            "dyn-subset-norm-order",
+            "Inv == (SUBSET ({{y + 2}} \\cup SUBSET {y + 1})) \\subseteq (SUBSET {s \\in SUBSET {y + 1, y + 2} : IF s = {} THEN 1 \\div 0 = 0 ELSE FALSE})",
+            75,
+        ),
+        ("dyn-subset-fast-large", "Inv == (SUBSET ((1 + y)..(25 + y))) \\subseteq (SUBSET (1..30))", 0),
+    ];
+    for (name, inv, expected) in dyn_cases {
+        let spec = format!("{header}{inv}\n====\n");
+        assert_backends(name, &spec, cfg, *expected);
+    }
+}
+
+/// `r.field` (`ops::field`) must materialize `LazyFcn` receivers across their
+/// entire domain (TLC `OPCODE_rs` `toFcnRcd()`) even under an enclosing
+/// `KeepLazy` subscript, while `Value::Record` receivers still leave unselected
+/// lazy fields unforced.
+#[test]
+fn field_materializes_lazy_fcn_receivers_across_modes() {
+    let header = r#"---- MODULE M ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    let const_cases: &[(&str, &str, &str, i32)] = &[
+        ("field-lazy-string-dom", "Next == x' = ([k \\in STRING |-> 42]).b /\\ y' = y", "Inv == TRUE", 75),
+        (
+            "field-lazy-cup-partial",
+            "Next == x' = ([k \\in ({\"a\"} \\cup {\"b\"}) |-> IF k = \"b\" THEN 42 ELSE 1 \\div 0]).b /\\ y' = y",
+            "Inv == TRUE",
+            75,
+        ),
+        (
+            "field-lazy-filter-cup-partial",
+            "Next == x' = ([k \\in ({\"a\"} \\cup {s \\in {\"b\"} : TRUE}) |-> IF k = \"b\" THEN 42 ELSE 1 \\div 0]).b /\\ y' = y",
+            "Inv == TRUE",
+            75,
+        ),
+        (
+            "field-lazy-under-keeplazy-sub",
+            "Next == x' = (([k \\in {\"a\", \"b\"} |-> IF k = \"b\" THEN <<42>> ELSE 1 \\div 0]).b)[1] /\\ y' = y",
+            "Inv == TRUE",
+            75,
+        ),
+        (
+            "field-lazy-later-key-fails",
+            "Next == x' = (([k \\in {\"b\", \"c\"} |-> IF k = \"b\" THEN <<42>> ELSE 1 \\div 0]).b)[1] /\\ y' = y",
+            "Inv == TRUE",
+            75,
+        ),
+        (
+            "field-rec-fcn-partial",
+            "Next == x' = (LET f[k \\in {\"a\", \"b\"}] == IF k = \"b\" THEN <<42>> ELSE 1 \\div 0 IN f.b)[1] /\\ y' = y",
+            "Inv == TRUE",
+            75,
+        ),
+        (
+            "field-except-lazy-still-fails",
+            "Next == x' = (([[k \\in {\"a\", \"b\"} |-> IF k = \"b\" THEN <<42>> ELSE 1 \\div 0] EXCEPT ![\"b\"] = <<99>>]).b)[1] /\\ y' = y",
+            "Inv == TRUE",
+            75,
+        ),
+        (
+            "field-except-total-ok",
+            "Next == x' = (([[k \\in {\"a\", \"b\"} |-> IF k = \"b\" THEN <<1>> ELSE <<0>>] EXCEPT ![\"b\"] = <<42>>]).b)[1] /\\ y' = y",
+            "Inv == x \\in {0, 42}",
+            0,
+        ),
+        (
+            "field-record-literal-keeplazy-ok",
+            "Next == x' = (([a |-> [k \\in {1} |-> 1 \\div 0], b |-> <<42>>]).b)[1] /\\ y' = y",
+            "Inv == x \\in {0, 42}",
+            0,
+        ),
+        (
+            "field-record-literal-lazy-selected-ok",
+            "Next == x' = (([a |-> [k \\in {1} |-> 1 \\div 0], b |-> [t \\in {1, 2} |-> IF t = 1 THEN 42 ELSE 1 \\div 0]]).b)[1] /\\ y' = y",
+            "Inv == x \\in {0, 42}",
+            0,
+        ),
+    ];
+    for (name, next, inv, expected) in const_cases {
+        let spec = format!("{header}{next}\n{inv}\n====\n");
+        assert_matrix(name, &spec, cfg, *expected);
+    }
+
+    // State-dependent variants across interp, closure, JIT, C, and paranoid.
+    let dyn_cases: &[(&str, &str, &str, i32)] = &[
+        ("dyn-field-lazy-string", "Next == x' = ([k \\in STRING |-> y + 42]).b /\\ y' = y", "Inv == TRUE", 75),
+        (
+            "dyn-field-lazy-keeplazy",
+            "Next == x' = (([k \\in {\"a\", \"b\"} |-> IF k = \"b\" THEN <<y + 42>> ELSE 1 \\div y]).b)[1] /\\ y' = y",
+            "Inv == TRUE",
+            75,
+        ),
+        (
+            "dyn-field-record-keeplazy-ok",
+            "Next == x' = (([a |-> [k \\in {1} |-> 1 \\div y], b |-> <<y + 42>>]).b)[1] /\\ y' = y",
+            "Inv == x \\in {0, 42}",
+            0,
+        ),
+    ];
+    for (name, next, inv, expected) in dyn_cases {
+        let spec = format!("{header}{next}\n{inv}\n====\n");
+        assert_backends(name, &spec, cfg, *expected);
+    }
+}
