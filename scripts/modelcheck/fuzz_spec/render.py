@@ -125,13 +125,16 @@ def render(s):
             fair.append(f"(\\A {p} \\in {ps.render()} : {kind}_vars({a.name}({p})))")
         else:
             fair.append(f"{kind}_vars({action_call(a)})")
-    if s.live and fair:
+    fair += list(s.raw_fairness)
+    if fair:
         lines.append("Fair == " + " /\\ ".join(fair))
-    lines.append("Spec == Init /\\ [][Next]_vars" + (" /\\ Fair" if s.live and fair else ""))
+    lines.append("Spec == Init /\\ [][Next]_vars" + (" /\\ Fair" if fair else ""))
     for name, n in s.invariants:
         lines.append(f"{name} == {n.render()}")
     for name, kind, n in s.aprops:
         lines.append(f"{name} == [][{n.render()}]_vars" if kind == "action" else f"{name} == [](({n.render()}))")
+    for name, body in s.raw_properties:
+        lines.append(f"{name} == {body}")
     if s.live:
         kind, p, q = s.live
         pt, qt = p.render(), q.render()
@@ -151,7 +154,7 @@ def render(s):
     invs = (["TypeOK"] if s.typeok else []) + [n for n, _ in s.invariants]
     if invs:
         cfg.append("INVARIANT " + " ".join(invs))
-    props = [n for n, _, _ in s.aprops] + (["Live"] if s.live else [])
+    props = [n for n, _, _ in s.aprops] + (["Live"] if s.live else []) + [n for n, _ in s.raw_properties]
     if props:
         cfg.append("PROPERTY " + " ".join(props))
     if s.constraint is not None:
@@ -190,7 +193,8 @@ def features(s):
     f = [f"vars={'/'.join(t[0] for _, t in s.vars)}", f"actions={len(s.actions)}"]
     if s.features.get("heterogeneous"):
         f.append("heterogeneous=" + s.features["heterogeneous"])
-    for probe in ("infinite_fn_isfiniteset", "nested_poisoned_fold", "wide_collection_chain"):
+    for probe in ("infinite_fn_isfiniteset", "nested_poisoned_fold", "wide_collection_chain",
+                  "temporal_partiality", "keep_lazy_defer", "totality_and_hoist", "specialization_cliff"):
         if s.features.get(probe):
             f.append(probe + "=" + s.features[probe])
     if any(a.fn_app or a.fn_app_guard for a in s.actions):

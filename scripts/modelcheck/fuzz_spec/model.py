@@ -54,6 +54,8 @@ class Spec:
     symmetry: list = None                               # model values
     live: tuple = None                                  # (kind, P, Q)
     fairness: list = field(default_factory=list)        # [(WF | SF, action index | None (Next))]
+    raw_fairness: list = field(default_factory=list)    # literal fairness conjuncts (adversarial subscripts)
+    raw_properties: list = field(default_factory=list)  # [(name, body)] compound/labelled PROPERTY definitions
     deadlock: bool = True
     ok_guards: bool = True
     pool: list = field(default_factory=list)            # the strings, in intern order
@@ -74,6 +76,7 @@ class Spec:
             a.guards, a.updates, a.order = list(a.guards), dict(a.updates), list(a.order)
             a.ite = (a.ite[0], dict(a.ite[1])) if a.ite else None
         s.invariants, s.aprops, s.fairness = list(self.invariants), list(self.aprops), list(self.fairness)
+        s.raw_fairness, s.raw_properties = list(self.raw_fairness), list(self.raw_properties)
         s.consts, s.overrides = list(self.consts), list(self.overrides)
         s.defs = list(self.defs)
         s.init_extra = list(self.init_extra)
