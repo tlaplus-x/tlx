@@ -37,6 +37,39 @@ const D_SET: u64 = 0x4e98_c06b_7d51_a24f;
 const D_TUPLE: u64 = 0xe1c5_4a87_0e3f_96b3;
 const D_RECORD: u64 = 0x7a0f_b39d_c218_e475;
 const D_FCN: u64 = 0x025e_7c80_b46a_1d99;
+const D_LARGE_INTERVAL: u64 = 0x5d14_8a73_c62e_f903;
+
+/// Maximum interval (and equivalent contiguous integer set) cardinality hashed
+/// element-by-element under `D_SET`. Larger intervals and contiguous integer
+/// sets hash in O(1) via `(D_LARGE_INTERVAL, lo, hi)` so freezing large or
+/// oversized 64-bit intervals (`0..2147483646`, `i64::MIN..i64::MAX`) neither
+/// loops billions of times nor overflows signed 64-bit arithmetic while still
+/// assigning identical digests to equal `Set` and `Interval` values.
+const INTERVAL_DIGEST_INLINE_MAX: u128 = 4_096;
+
+fn large_interval_digest(lo: i64, hi: i64) -> u64 {
+    let mut d = FoldHasher::new();
+    d.word(D_LARGE_INTERVAL);
+    d.word(lo as u64);
+    d.word(hi as u64);
+    d.finish()
+}
+
+fn interval_digest(lo: i64, hi: i64) -> u64 {
+    if hi < lo {
+        return composite_start(D_SET, 0).finish();
+    }
+    let len = (hi as i128 - lo as i128 + 1) as u128;
+    if len > INTERVAL_DIGEST_INLINE_MAX {
+        return large_interval_digest(lo, hi);
+    }
+    let n = len as usize;
+    let mut d = composite_start(D_SET, n);
+    for i in 0..n as i64 {
+        d.word(int_digest(lo + i));
+    }
+    d.finish()
+}
 
 fn int_digest(i: i64) -> u64 {
     let mut d = FoldHasher::new();
@@ -110,24 +143,34 @@ pub(super) fn exact_hash(body: &Body) -> u64 {
 }
 
 impl StorePin<'_> {
+    fn int_value(&self, h: u64) -> Option<i64> {
+        if let Some(i) = as_int(h) {
+            return Some(i);
+        }
+        match self.node(h).map(|n| &n.body) {
+            Some(Body::Int(i)) => Some(*i),
+            _ => None,
+        }
+    }
+
     /// The semantic digest of a body (see `digest_of_value` for the algebra;
     /// both must agree).
     pub(super) fn body_digest(&self, body: &Body) -> u64 {
         match body {
             Body::Int(i) => int_digest(*i),
             Body::Set(es) => {
+                if es.len() as u128 > INTERVAL_DIGEST_INLINE_MAX {
+                    if let (Some(lo), Some(hi)) = (self.int_value(es[0]), self.int_value(es[es.len() - 1])) {
+                        if (hi as i128) - (lo as i128) + 1 == es.len() as i128 {
+                            return large_interval_digest(lo, hi);
+                        }
+                    }
+                }
                 let mut d = composite_start(D_SET, es.len());
                 es.iter().for_each(|e| d.word(self.digest(*e)));
                 d.finish()
             }
-            Body::Interval(lo, hi) => {
-                let n = if hi < lo { 0 } else { (hi - lo + 1) as usize };
-                let mut d = composite_start(D_SET, n);
-                for i in 0..n as i64 {
-                    d.word(int_digest(lo + i));
-                }
-                d.finish()
-            }
+            Body::Interval(lo, hi) => interval_digest(*lo, *hi),
             Body::Tuple(es) => {
                 let mut d = composite_start(D_TUPLE, es.len());
                 es.iter().for_each(|e| d.word(self.digest(*e)));
@@ -193,20 +236,20 @@ fn value_digest(v: &Value) -> Result<u64, StoreError> {
         Value::Str(s) => symbol_digest(D_STR, s),
         Value::ModelValue(s) => symbol_digest(D_MV, s),
         Value::Set(es) => {
+            if es.len() as u128 > INTERVAL_DIGEST_INLINE_MAX {
+                if let (Value::Int(lo), Value::Int(hi)) = (&es[0], &es[es.len() - 1]) {
+                    if (*hi as i128) - (*lo as i128) + 1 == es.len() as i128 {
+                        return Ok(large_interval_digest(*lo, *hi));
+                    }
+                }
+            }
             let mut d = composite_start(D_SET, es.len());
             for e in es.iter() {
                 d.word(value_digest(e)?);
             }
             d.finish()
         }
-        Value::Interval(lo, hi) => {
-            let n = if hi < lo { 0 } else { (hi - lo + 1) as usize };
-            let mut d = composite_start(D_SET, n);
-            for i in 0..n as i64 {
-                d.word(int_digest(lo + i));
-            }
-            d.finish()
-        }
+        Value::Interval(lo, hi) => interval_digest(*lo, *hi),
         Value::Tuple(es) => {
             let mut d = composite_start(D_TUPLE, es.len());
             for e in es.iter() {

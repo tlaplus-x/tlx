@@ -336,3 +336,227 @@ fn checked_raw_handle_rejects_unwritten_slot_in_allocated_segment() {
         assert!(LayoutNode::new(&Shape::Dyn).validate_words(&[raw]).is_err());
     }
 }
+
+#[test]
+fn store_reflexive_comparison_gates_handle_identity_on_inertness() {
+    let _sym = SYM_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    use tlx_layout::permute::FactorGroupSpec;
+    use tlx_layout::store::{cmp_tlc, cmp_tlc_permuted_pin, eq_tlc, FactorAtomMap, RefOpError, Store};
+    use tlx_value::{ops, order, SymAtom};
+
+    let s = Store::new(usize::MAX);
+    let oversized = Value::Interval(0, i32::MAX as i64); // 2^31 == i32::MAX + 1 elements
+    let valid_max = Value::Interval(0, i32::MAX as i64 - 1); // i32::MAX elements
+    let empty_iv = Value::Interval(5, 1);
+    let field_a = Sym::new("inert_field_a");
+    let mut mv_syms = [Sym::new("inert_m1"), Sym::new("inert_m2")];
+    mv_syms.sort_unstable();
+    let m1 = Value::ModelValue(mv_syms[0]);
+    let mv_atoms: Vec<SymAtom> = mv_syms.iter().copied().map(SymAtom::Model).collect();
+    let fg = FactorGroupSpec::new(&[&mv_atoms]);
+    let swap_img = [1u16, 0u16];
+    let swap_map = FactorAtomMap::new(&fg, &swap_img);
+
+    let non_inert_cases = vec![
+        oversized.clone(),
+        Value::Interval(-2_000_000_000, 2_000_000_000),
+        Value::Interval(i64::MIN, 0),
+        Value::Interval(0, i64::MAX),
+        Value::Interval(i64::MIN, i64::MAX),
+        Value::tuple(vec![oversized.clone()]),
+        Value::record(vec![(field_a, oversized.clone())]),
+        Value::set_from(vec![oversized.clone()]).unwrap(),
+        Value::set_from(vec![m1.clone(), oversized.clone()]).unwrap(),
+        ops::single_fcn(Value::Int(1), oversized.clone()).unwrap(),
+        ops::single_fcn(oversized.clone(), Value::Int(1)).unwrap(),
+        ops::single_fcn(Value::Str(field_a), oversized.clone()).unwrap(),
+        Value::fcn_over(&Value::Interval(0, 1), vec![(Value::Int(0), Value::Int(1)), (Value::Int(1), oversized.clone())]).unwrap(),
+        Value::tuple(vec![Value::record(vec![(field_a, Value::set_from(vec![oversized.clone()]).unwrap())])]),
+    ];
+
+    for v in &non_inert_cases {
+        assert!(!order::self_comparison_is_inert(v), "expected non-inert: {v}");
+        assert!(order::eq_tlc(v, v).is_err(), "tlx_value eq_tlc should fail reflexively on {v}");
+        assert!(order::cmp_tlc(v, v).is_err(), "tlx_value cmp_tlc should fail reflexively on {v}");
+
+        let h = s.freeze(v).unwrap();
+        assert_eq!(eq_tlc(&s, h, h), Err(RefOpError::Eval), "store eq_tlc bypassed inert check on {v}");
+        assert_eq!(cmp_tlc(&s, h, h), Err(RefOpError::Eval), "store cmp_tlc bypassed inert check on {v}");
+        let pin = s.pin();
+        assert_eq!(
+            cmp_tlc_permuted_pin(&pin, h, &swap_map, h, &swap_map),
+            Err(RefOpError::Eval),
+            "store permuted cmp_tlc bypassed inert check on {v}"
+        );
+    }
+
+    let inert_cases = vec![
+        valid_max.clone(),
+        empty_iv.clone(),
+        Value::Interval(i64::MAX, i64::MIN),
+        Value::Interval(i64::MIN, i64::MIN + i32::MAX as i64 - 1),
+        Value::Interval(i64::MAX - i32::MAX as i64 + 1, i64::MAX),
+        Value::tuple(vec![valid_max.clone()]),
+        Value::record(vec![(field_a, valid_max.clone())]),
+        Value::set_from(vec![valid_max.clone()]).unwrap(),
+        Value::set_from(vec![m1.clone(), valid_max.clone()]).unwrap(),
+        ops::single_fcn(Value::Int(1), valid_max.clone()).unwrap(),
+        ops::single_fcn(valid_max.clone(), Value::Int(1)).unwrap(),
+        Value::tuple(vec![empty_iv.clone()]),
+    ];
+
+    for v in &inert_cases {
+        assert!(order::self_comparison_is_inert(v), "expected inert: {v}");
+        assert!(order::eq_tlc(v, v).unwrap());
+        assert_eq!(order::cmp_tlc(v, v).unwrap(), std::cmp::Ordering::Equal);
+
+        let h = s.freeze(v).unwrap();
+        assert_eq!(eq_tlc(&s, h, h), Ok(true), "store eq_tlc failed on valid inert {v}");
+        assert_eq!(cmp_tlc(&s, h, h), Ok(std::cmp::Ordering::Equal), "store cmp_tlc failed on valid inert {v}");
+        let pin = s.pin();
+        assert_eq!(
+            cmp_tlc_permuted_pin(&pin, h, &swap_map, h, &swap_map),
+            Ok(std::cmp::Ordering::Equal),
+            "store permuted cmp_tlc failed on valid inert {v}"
+        );
+    }
+
+    // Membership in a set containing an oversized interval must also fail instead of short-circuiting.
+    let h_over = s.freeze(&oversized).unwrap();
+    let h_over_set = s.freeze(&Value::set_from(vec![oversized.clone()]).unwrap()).unwrap();
+    assert_eq!(s.member(h_over, h_over_set), Err(RefOpError::Eval));
+    assert!(ops::member(&oversized, &Value::set_from(vec![oversized.clone()]).unwrap()).is_err());
+    // Integer membership in an oversized interval does not call size() and remains valid.
+    let h_five = s.freeze(&Value::Int(5)).unwrap();
+    let h_neg = s.freeze(&Value::Int(-1)).unwrap();
+    assert_eq!(s.member(h_five, h_over), Ok(true));
+    assert_eq!(s.member(h_neg, h_over), Ok(false));
+    assert!(ops::member(&Value::Int(5), &oversized).unwrap());
+    assert!(!ops::member(&Value::Int(-1), &oversized).unwrap());
+}
+
+#[test]
+fn store_interval_comparisons_cardinality_and_digests_match_value_across_32bit_and_i64_bounds() {
+    let _sym = SYM_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    use tlx_layout::store::{cmp_tlc, digest_of_value, eq_tlc, Store};
+    use tlx_value::{ops, order};
+
+    let s = Store::new(usize::MAX);
+    let max32 = i32::MAX as i64;
+    let vals = vec![
+        Value::Interval(5, 1),
+        Value::Interval(2, 1),
+        Value::Interval(i64::MAX, i64::MIN),
+        Value::Interval(1, 1),
+        Value::Interval(1, 3),
+        Value::Interval(i64::MAX, i64::MAX),
+        Value::Interval(0, max32 - 1),
+        Value::Interval(1, max32),
+        Value::Interval(i64::MIN, i64::MIN + max32 - 1),
+        Value::Interval(i64::MAX - max32 + 1, i64::MAX),
+        Value::Interval(0, max32),
+        Value::Interval(-1, max32 - 1),
+        Value::Interval(i64::MIN, i64::MIN + max32),
+        Value::Interval(i64::MAX - max32, i64::MAX),
+        Value::Interval(-2_000_000_000, 2_000_000_000),
+        Value::Interval(i64::MIN, 0),
+        Value::Interval(0, i64::MAX),
+        Value::Interval(i64::MIN, i64::MAX),
+        Value::empty_set(),
+        Value::set_from(vec![Value::Int(1)]).unwrap(),
+        Value::set_from(vec![Value::Int(1), Value::Int(2), Value::Int(3)]).unwrap(),
+        Value::set_from(vec![Value::Int(i64::MAX)]).unwrap(),
+        Value::set_from(vec![Value::str("not-an-int")]).unwrap(),
+        Value::model_value("iv_bound_untyped"),
+        Value::model_value("t_iv_bound_typed"),
+    ];
+
+    let handles: Vec<u64> = vals.iter().map(|v| s.freeze(v).unwrap()).collect();
+
+    // Cardinality and semantic-digest agreement for every boundary value.
+    for (v, &h) in vals.iter().zip(&handles) {
+        let want_card = ops::cardinality(v).ok();
+        let got_card = s.cardinality(h).ok();
+        assert_eq!(got_card, want_card, "cardinality mismatch for {v}");
+        assert_eq!(s.digest(h), digest_of_value(v).unwrap(), "digest mismatch for {v}");
+    }
+
+    // All-pairs eq_tlc and cmp_tlc parity (same-handle and distinct-handle, both directions).
+    for (i, a) in vals.iter().enumerate() {
+        for (j, b) in vals.iter().enumerate() {
+            assert_eq!(eq_tlc(&s, handles[i], handles[j]).ok(), order::eq_tlc(a, b).ok(), "eq_tlc mismatch: {a} vs {b}");
+            assert_eq!(cmp_tlc(&s, handles[i], handles[j]).ok(), order::cmp_tlc(a, b).ok(), "cmp_tlc mismatch: {a} vs {b}");
+        }
+    }
+
+    // Large contiguous integer Set and Interval agree on digest across the inline-hash threshold (4096).
+    for (lo, hi) in [(0i64, 4095i64), (0i64, 4096i64), (i64::MAX - 4096, i64::MAX)] {
+        let iv = Value::Interval(lo, hi);
+        let set = Value::set_from((lo..=hi).map(Value::Int).collect()).unwrap();
+        let h_iv = s.freeze(&iv).unwrap();
+        let h_set = s.freeze(&set).unwrap();
+        assert_eq!(s.digest(h_iv), s.digest(h_set), "store digest mismatch for {lo}..{hi}");
+        assert_eq!(digest_of_value(&iv).unwrap(), digest_of_value(&set).unwrap(), "digest_of_value mismatch for {lo}..{hi}");
+        assert_eq!(s.digest(h_iv), digest_of_value(&iv).unwrap());
+    }
+    // Extreme full-range interval does not collide with the empty set digest.
+    assert_ne!(s.digest(s.freeze(&Value::Interval(i64::MIN, i64::MAX)).unwrap()), s.digest(s.freeze(&Value::empty_set()).unwrap()));
+}
+
+#[test]
+fn store_same_handle_comparisons_stay_linear_on_deeply_shared_dags() {
+    let _sym = SYM_LOCK.read().unwrap_or_else(|e| e.into_inner());
+    use tlx_layout::permute::FactorGroupSpec;
+    use tlx_layout::store::{cmp_tlc, cmp_tlc_permuted_pin, eq_tlc, FactorAtomMap, RefOpError, Store};
+    use tlx_value::SymAtom;
+
+    let s = Store::new(usize::MAX);
+    let mut mv_syms = [Sym::new("dag_m1"), Sym::new("dag_m2")];
+    mv_syms.sort_unstable();
+    let mv_atoms: Vec<SymAtom> = mv_syms.iter().copied().map(SymAtom::Model).collect();
+    let fg = FactorGroupSpec::new(&[&mv_atoms]);
+    let swap_img = [1u16, 0u16];
+    let swap_map = FactorAtomMap::new(&fg, &swap_img);
+
+    // 1. Depth-48 inert shared DAG (2^48 logical leaves, 48 store nodes):
+    //    O(1) self_cmp_inert lookup completes instantaneously.
+    let mut inert_dag = s.freeze(&Value::Int(1)).unwrap();
+    for _ in 0..48 {
+        inert_dag = s.tuple(&[inert_dag, inert_dag]).unwrap();
+    }
+    assert_eq!(eq_tlc(&s, inert_dag, inert_dag), Ok(true));
+    assert_eq!(cmp_tlc(&s, inert_dag, inert_dag), Ok(std::cmp::Ordering::Equal));
+    {
+        let pin = s.pin();
+        assert_eq!(cmp_tlc_permuted_pin(&pin, inert_dag, &swap_map, inert_dag, &swap_map), Ok(std::cmp::Ordering::Equal));
+    }
+
+    // 2. Depth-48 shared DAG with an oversized interval at every leaf:
+    //    descends once along the left spine in O(depth) and errors.
+    let mut non_inert_left = s.freeze(&Value::Interval(0, i32::MAX as i64)).unwrap();
+    for _ in 0..48 {
+        non_inert_left = s.tuple(&[non_inert_left, non_inert_left]).unwrap();
+    }
+    assert_eq!(eq_tlc(&s, non_inert_left, non_inert_left), Err(RefOpError::Eval));
+    assert_eq!(cmp_tlc(&s, non_inert_left, non_inert_left), Err(RefOpError::Eval));
+    {
+        let pin = s.pin();
+        assert_eq!(cmp_tlc_permuted_pin(&pin, non_inert_left, &swap_map, non_inert_left, &swap_map), Err(RefOpError::Eval));
+    }
+
+    // 3. Depth-48 shared DAG pairing the full inert DAG on the left with a
+    //    nested oversized interval on the right: each level short-circuits its
+    //    shared inert left child in O(1) and reaches the oversized interval in O(depth).
+    let mut inert_spine = s.freeze(&Value::Int(1)).unwrap();
+    let mut non_inert_right = s.freeze(&Value::Interval(0, i32::MAX as i64)).unwrap();
+    for _ in 0..48 {
+        non_inert_right = s.tuple(&[inert_spine, non_inert_right]).unwrap();
+        inert_spine = s.tuple(&[inert_spine, inert_spine]).unwrap();
+    }
+    assert_eq!(eq_tlc(&s, non_inert_right, non_inert_right), Err(RefOpError::Eval));
+    assert_eq!(cmp_tlc(&s, non_inert_right, non_inert_right), Err(RefOpError::Eval));
+    {
+        let pin = s.pin();
+        assert_eq!(cmp_tlc_permuted_pin(&pin, non_inert_right, &swap_map, non_inert_right, &swap_map), Err(RefOpError::Eval));
+    }
+}

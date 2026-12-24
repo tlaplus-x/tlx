@@ -10,7 +10,7 @@ use tlx_base::hash::fmix64;
 use tlx_value::{Sym, SymAtom, Value};
 
 use super::ops::RefOpError;
-use super::order::{cmp_tlc_mapped_pin, eq_tlc_pin};
+use super::order::{checked_interval_len, cmp_tlc_mapped_pin, eq_tlc_pin, self_cmp_inert_pin};
 use super::{int_handle, is_immediate, tag, Body, StorePin, TAG_BOOL, TAG_INT, TAG_MODEL_VALUE, TAG_STR};
 use crate::permute::FactorGroupSpec;
 
@@ -259,19 +259,6 @@ pub fn has_moved_atom_pin(s: &StorePin<'_>, h: u64, is_moved: &impl Fn(SymAtom) 
     }
 }
 
-fn self_cmp_inert_pin(s: &StorePin<'_>, h: u64) -> bool {
-    if is_immediate(h) {
-        return true;
-    }
-    let Some(node) = s.node(h) else { return false };
-    match &node.body {
-        Body::Int(_) => true,
-        Body::Interval(lo, hi) => tlx_value::order::self_comparison_is_inert(&Value::Interval(*lo, *hi)),
-        Body::Set(es) | Body::Tuple(es) | Body::Fcn(es, _) => es.iter().all(|&e| self_cmp_inert_pin(s, e)),
-        Body::Record(fs) => fs.iter().all(|&(_, e)| self_cmp_inert_pin(s, e)),
-    }
-}
-
 struct StoreOrbitView<'a, 's>(&'a StorePin<'s>);
 
 impl<'a, 's> tlx_value::orbit_cmp::OrbitCmpView<'a> for StoreOrbitView<'a, 's> {
@@ -290,7 +277,7 @@ impl<'a, 's> tlx_value::orbit_cmp::OrbitCmpView<'a> for StoreOrbitView<'a, 's> {
         match &node.body {
             Body::Int(_) => OrbitKind::Scalar,
             Body::Interval(lo, hi) => {
-                if tlx_value::order::self_comparison_is_inert(&Value::Interval(*lo, *hi)) {
+                if checked_interval_len(*lo, *hi).is_ok() {
                     OrbitKind::Interval { non_empty: lo <= hi }
                 } else {
                     OrbitKind::Unsafe
@@ -322,7 +309,7 @@ impl<'a, 's> tlx_value::orbit_cmp::OrbitCmpView<'a> for StoreOrbitView<'a, 's> {
         Some(Some(match &node.body {
             Body::Int(_) => CmpKind::Int,
             Body::Interval(lo, hi) => {
-                if !tlx_value::order::self_comparison_is_inert(&Value::Interval(*lo, *hi)) {
+                if checked_interval_len(*lo, *hi).is_err() {
                     return None;
                 }
                 CmpKind::Set

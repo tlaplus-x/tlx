@@ -321,6 +321,11 @@ pub struct Node {
     /// The semantic digest (see the module comment).
     pub digest: u64,
     pub body: Body,
+    /// Whether comparing this node with itself cannot fail
+    /// (`tlx_value::order::self_comparison_is_inert`), computed once at
+    /// publication from its immediate children so `self_cmp_inert_pin` is O(1)
+    /// on shared DAGs.
+    pub(super) self_cmp_inert: bool,
     /// `DOMAIN` of a function node, computed on first use (cleared on GC; the
     /// domain node itself is interned and accounted by `intern_impl`).
     pub(super) domain: OnceLock<u64>,
@@ -787,8 +792,9 @@ impl<'a> StorePin<'a> {
                 return Ok(h);
             }
         }
-        // (Outside the lock: the digest reads only published children.)
+        // (Outside the lock: digest and inertness read only published children.)
         let digest = self.body_digest(&body);
+        let self_cmp_inert = order::body_self_cmp_inert_pin(self, &body);
         let mut index = shard.0.lock().unwrap_or_else(|e| e.into_inner());
         let candidates = |index: &HashMap<u64, Ids, _>| -> Option<u64> {
             let ids: &[u64] = match index.get(&exact)? {
@@ -837,7 +843,7 @@ impl<'a> StorePin<'a> {
             return Err(StoreError::Full);
         };
         let s = (i as usize) & (PAGE - 1);
-        let node = Node { digest, body, domain: OnceLock::new(), elems: OnceLock::new() };
+        let node = Node { digest, body, self_cmp_inert, domain: OnceLock::new(), elems: OnceLock::new() };
         assert!(page[s].set(node).is_ok(), "value store: node slot {i} written twice");
         match index.get_mut(&exact) {
             None => {
