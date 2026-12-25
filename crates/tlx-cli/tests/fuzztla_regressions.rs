@@ -713,3 +713,203 @@ Inv ==
         check_backends(&backends, "EqualSizePosControls", ok_spec, inv_cfg, extra, 0, "No error has been found.");
     }
 }
+
+const D39_SIBLING_HEAD: &str = r#"---- MODULE ReplayInvariantSiblingHead ----
+EXTENDS Sequences
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = 1) \/ (x = 0 /\ x' \in {Head(<<>>)})
+Inv == IF x = 0 THEN TRUE ELSE CHOOSE b \in {} : TRUE
+====
+"#;
+
+const D39_SIBLING_DIV: &str = r#"---- MODULE ReplayInvariantSiblingDiv ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == (x = 0 /\ x' = 1 /\ y' = 1) \/ (x = 0 /\ x' = 1 \div 0 /\ y' = 0)
+Inv == x = 0 \/ CHOOSE b \in {} : TRUE
+====
+"#;
+
+const D39_SIBLING_FN_APP: &str = r#"---- MODULE ReplayInvariantSiblingFnApp ----
+VARIABLES x, y, z
+Init == x = 0 /\ y = 0 /\ z = 0
+Next == (x = 0 /\ x' = 1 /\ y' = 2 /\ z' = 3) \/ (x = 0 /\ x' = [i \in {1} |-> i][2] /\ y' = 0 /\ z' = 0)
+Inv == x = 0 \/ CHOOSE b \in {} : TRUE
+====
+"#;
+
+const D39_CONTROL: &str = r#"---- MODULE ReplayInvariantControl ----
+VARIABLE x
+Init == x = 0
+Next == x = 0 /\ x' = 1
+Inv == IF x = 0 THEN TRUE ELSE CHOOSE b \in {} : TRUE
+====
+"#;
+
+const D27_INIT_LIVENESS: &str = r#"---- MODULE D27InitLivenessEnabled ----
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+Spec == Init /\ [][Next]_x
+Prop == <>(ENABLED (CASE x' -> TRUE))
+====
+"#;
+
+const D27_INIT_LIVENESS_PERTURBED: &str = r#"---- MODULE D27InitLivenessEnabledPerturbed ----
+VARIABLES var0
+Init == var0 = 0
+Next == var0' = 1
+Spec == Init /\ [][Next]_var0
+Prop == <>( (CHOOSE k \in {0} : ENABLED (<<(CASE var0 -> 1)>>'[1] = k)) = 0 )
+====
+"#;
+
+const D27_INIT_INVARIANT: &str = r#"---- MODULE D27InitInvariantEnabled ----
+VARIABLE x
+Init == x = 0
+Next == x' = 0
+Inv == ENABLED (CASE x' -> TRUE)
+====
+"#;
+
+const D27_SUCCESSOR_INVARIANT: &str = r#"---- MODULE D27SuccessorInvariantEnabled ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = x + 1
+Inv == x = 0 \/ ENABLED (CASE x' -> TRUE)
+====
+"#;
+
+const D27_STEP_LIVENESS: &str = r#"---- MODULE D27StepLivenessEnabled ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = x + 1
+Spec == Init /\ [][Next]_x
+Prop == []<>(x = 0 \/ ENABLED (CASE x' -> TRUE))
+====
+"#;
+
+struct ReplayExpectation<'a> {
+    name: &'a str,
+    spec: &'a str,
+    cfg: &'a str,
+    code: i32,
+    messages: &'a [&'a str],
+    counts: &'a str,
+    depth: &'a str,
+}
+
+/// Run one diagnostic-replay case in both default and `-tlc` modes on every
+/// execution tier, asserting exit status, diagnostic, counts and depth.
+fn check_diagnostic_replay(expect: &ReplayExpectation<'_>) {
+    let dir = TempDir::with_spec(expect.name, expect.spec, expect.cfg);
+    let tla = format!("{}.tla", expect.name);
+    let cfg = format!("{}.cfg", expect.name);
+    for mode in [&[][..], &["-tlc"][..]] {
+        for &(backend, args, envs) in &BACKENDS_WITH_PARANOID {
+            let mut cmd = tlx_testkit::tlx_default!();
+            cmd.check(&tla).cfg(&cfg).args(["-workers", "1"]).args(mode).args(args).dir(&dir).envs(envs.iter().copied());
+            let out = cmd.run();
+            let text = out.text();
+            let label = format!("{} ({backend}, mode={mode:?})", expect.name);
+            assert_eq!(out.code, expect.code, "{label}: unexpected exit code\n{text}");
+            for message in expect.messages {
+                assert!(text.contains(message), "{label}: missing {message:?}\n{text}");
+            }
+            assert_eq!(
+                normalized_counts(&text),
+                [expect.counts.to_owned(), expect.depth.to_owned()],
+                "{label}: unexpected counts or depth\n{text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tlc_diagnostic_replay_exit_codes_stay_uncorrupted() {
+    const INV_CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    const SPEC_CFG: &str = "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+    const TWO: &str = "2 states generated, 2 distinct states found, 0 states left on queue.";
+    const TWO_DEPTH: &str = "The depth of the complete state graph search is 2.";
+    const ONE: &str = "1 states generated, 1 distinct states found, 1 states left on queue.";
+    const ONE_DEPTH: &str = "The depth of the complete state graph search is 1.";
+    const UNDEFINED: &str = "is either undefined or not an operator";
+
+    // D-39: a failing sibling `Next` disjunct that the search never reaches
+    // must not be replayed after the successor's invariant evaluation error.
+    for (name, spec) in [
+        ("ReplayInvariantSiblingHead", D39_SIBLING_HEAD),
+        ("ReplayInvariantSiblingDiv", D39_SIBLING_DIV),
+        ("ReplayInvariantSiblingFnApp", D39_SIBLING_FN_APP),
+    ] {
+        check_diagnostic_replay(&ReplayExpectation {
+            name,
+            spec,
+            cfg: INV_CFG,
+            code: 76,
+            messages: &["Evaluating invariant Inv failed."],
+            counts: TWO,
+            depth: TWO_DEPTH,
+        });
+    }
+    // D-39 agreeing control: the same invariant failure without a failing
+    // sibling disjunct has identical verdict, exit status and counts.
+    check_diagnostic_replay(&ReplayExpectation {
+        name: "ReplayInvariantControl",
+        spec: D39_CONTROL,
+        cfg: INV_CFG,
+        code: 76,
+        messages: &["Evaluating invariant Inv failed."],
+        counts: TWO,
+        depth: TWO_DEPTH,
+    });
+
+    // D-27: an initial-state liveness predicate reading an unassigned primed
+    // variable inside `ENABLED` must keep exit 255 (never the raw 150/151 from
+    // `EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR`) and the first error's counts.
+    for (name, spec) in [("D27InitLivenessEnabled", D27_INIT_LIVENESS), ("D27InitLivenessEnabledPerturbed", D27_INIT_LIVENESS_PERTURBED)] {
+        check_diagnostic_replay(&ReplayExpectation {
+            name,
+            spec,
+            cfg: SPEC_CFG,
+            code: 255,
+            messages: &[UNDEFINED],
+            counts: ONE,
+            depth: ONE_DEPTH,
+        });
+    }
+    // Agreeing controls for the same `ENABLED` expression: an initial
+    // invariant reports 75, a successor invariant reports 76, and a step-level
+    // liveness predicate reports 255.
+    check_diagnostic_replay(&ReplayExpectation {
+        name: "D27InitInvariantEnabled",
+        spec: D27_INIT_INVARIANT,
+        cfg: INV_CFG,
+        code: 75,
+        messages: &[UNDEFINED],
+        counts: ONE,
+        depth: ONE_DEPTH,
+    });
+    check_diagnostic_replay(&ReplayExpectation {
+        name: "D27SuccessorInvariantEnabled",
+        spec: D27_SUCCESSOR_INVARIANT,
+        cfg: INV_CFG,
+        code: 76,
+        messages: &["Evaluating invariant Inv failed.", UNDEFINED],
+        counts: TWO,
+        depth: TWO_DEPTH,
+    });
+    check_diagnostic_replay(&ReplayExpectation {
+        name: "D27StepLivenessEnabled",
+        spec: D27_STEP_LIVENESS,
+        cfg: SPEC_CFG,
+        code: 255,
+        messages: &[UNDEFINED],
+        counts: TWO,
+        depth: TWO_DEPTH,
+    });
+}
