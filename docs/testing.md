@@ -668,39 +668,63 @@ SUBSET, UNION, Cardinality, CHOOSE, function application, DOMAIN, set-builder,
 set-map and EXCEPT. Literals and operand order vary with the seed. Comparable
 pairs and comparison errors both go through `contract.compare`: an error versus
 a value fails; differing error wording is informational (tier 3). Structured
-expression nodes preserve lifting and shrinking. Whole-spec probes evaluate the selected operator in Next. Every fourth
-heterogeneous probe stores the collections, functions with mixed domains and
-functions with mixed ranges as state variables; the others store their elements
-separately so an initial fingerprinting error cannot mask the selected operation.
-A program counter bounds these probes to two states without a shape predicate
-that could itself compare incomparable values.
+expression nodes preserve lifting and shrinking. Whole-spec probes evaluate the
+selected operator in Next. Every fourth heterogeneous probe stores the
+collections, functions with mixed domains and functions with mixed ranges as
+state variables; the others store their elements separately so an initial
+fingerprinting error cannot mask the selected operation. A program counter
+bounds these probes to two states without a shape predicate that could itself
+compare incomparable values.
 
-Further probe families keep their own collision-free slots of the index stream, so a
-bounded sweep reaches them without thinning the ordinary flow. Every twelfth case
-(`INFINITE_EVERY`, offset 5) is a set literal holding functions over an infinite
-domain (`Int`, `Nat`, `STRING`), incomparable atoms or `i32::MAX`-scale
-intervals, wrapped in `IsFiniteSet`, membership, `\X {}` and both `\cup` orders (which must
-stay lazily normalized), or in `Cardinality` and `ToString` (which do normalize
-and must fail identically in both engines); whole specs evaluate the probe in
-Next without storing the infinite value. `IsFiniteSet` of a union holding such a
-function is the documented pinned-oracle difference D-38: TLC sizes the function
-and fails while tlx answers `TRUE`, so both campaigns accept exactly that
-error/value pair (an `xfail`) and still fail on any other verdict. Every twelfth case (offset 7) is a 6-8 deep
-`FoldSet`/`FoldLeft`/`FoldRight`/`FoldSeq`
-/`LET RECURSIVE` chain whose innermost step fails, with outer levels that either
-use or ignore the accumulator, so a deferred error is reached through every
-level. Two further families cycle through LET operators: offset 2 (`KEEP_LAZY_EVERY`)
-passes failing arguments (`1 \div 0`, `<<>>[1]`, `1 = "a"`, `Cardinality([Int -> {1}])`)
-or a lazy function constructor to a `Wrap(a, b)` operator, invoking it both
-strictly and in the KeepLazy function-application receiver position
-`(Wrap(..., Bad))[1]`, with repeated calls exercising definition memoization; offset 3
-(`TOTALITY_EVERY`) mixes empty (`{}`, `1..0`) and non-enumerable
-(`[Int -> {1}]`, `[Nat -> {0, 1}]`, `{1} \X [Int -> {1}]`, record) quantifier
-bounds, reducible/lazy filter membership with failing or non-boolean predicates,
-and sibling/CHOOSE hoisting and short-circuit-guarded helper shapes. All quotas
-are index-derived (`CODE-14`): the same seed and index give the same probe, and
-`scripts/tests/test_fuzz_expr.py` plus `scripts/tests/test_fuzz_heterogeneous.py`
-pin the slots and every variant.
+All other dedicated probe families share two of the twelve remaining index
+slots (`ADVERSARIAL_EVERY = 6`, `ADVERSARIAL_OFFSET = 1`, residues 1 and 7 of
+12), leaving seven of twelve (58.3%) indices as ordinary random generation so
+long campaigns do not starve the random stream (`CODE-14`). A 360-case seeded
+sweep reaches every family and every fixed sub-variant; family selection and
+variant cycling stay deterministic per `(seed, index)`. The shared families are:
+
+- Infinite-domain literals: set literals holding functions over an infinite
+  domain (`Int`, `Nat`, `STRING`), incomparable atoms or `i32::MAX`-scale
+  intervals, wrapped in `IsFiniteSet`, membership, `\X {}` and both `\cup` orders
+  (which must stay lazily normalized), or in `Cardinality` and `ToString` (which
+  do normalize and must fail identically in both engines); whole specs evaluate
+  the probe in Next without storing the infinite value. `IsFiniteSet` of a union
+  holding such a function is the documented pinned-oracle difference D-38: TLC
+  sizes the function and fails while tlx answers `TRUE`, so both campaigns accept
+  exactly that error/value pair (an `xfail`) and still fail on any other verdict.
+- Poisoned folds (#467): a 6-8 deep `FoldSet`/`FoldLeft`/`FoldRight`/`FoldSeq`/
+  `LET RECURSIVE` chain whose innermost step fails, with outer levels that either
+  use or ignore the accumulator, so a deferred error is reached through every
+  level; a randomized outer `LET` keeps repeated occurrences distinct.
+- KeepLazy deferral: `Wrap(a, b)` exercises strict evaluation (`Wrap(..., Bad)`)
+  and KeepLazy receiver application `(Wrap(..., Bad))[1]`, inline LET and
+  module-level operator definitions, repeated memoized calls, `card_receiver`
+  and the strict control `card_strict` using `Cardinality([Int -> {1, 2}])`
+  (the singleton range `[Int -> {1}]` is deliberately no longer used), a finite
+  partial function `[k \in {1, 2} |-> CASE k = 1 -> 10]`, and the outlined
+  recursive receiver `(R(7))["b"]` whose definition is module-level in specs
+  and LET RECURSIVE in expressions.
+- Totality/hoisting: empty (`{}`, `{1} \ {1}`, `1..0`) and non-enumerable
+  (`[Int -> {1}]`, `[Nat -> {0, 1}]`, `{1} \X [Int -> {1}]`, record) quantifier
+  bounds, reducible/lazy filter membership over randomized `0..1`/`1..2` or
+  `Nat` domains with failing or non-boolean predicates, and sibling/CHOOSE
+  hoisting and short-circuit-guarded helper shapes. Safe closed leaf operands
+  are marked liftable in expressions (`lit=True`) and stored in state variables
+  by whole-spec probes so compiled runs exercise dynamic loop/filter/hoist IR.
+- Value parity: reflexive container self-comparison over nested lazy functions
+  (`R(<<TRUE>>, {{<<F>>}})[1]`, `LET t == <<F>> IN t = t`), oversized
+  `Interval \subseteq Interval`, `(SUBSET PartialFilter) \subseteq (SUBSET {})`,
+  receiver-position `LazyFcn.field` materialization (`(([k \\in D |-> ...]).b)[1] = 42`)
+  against a total `<<0>>` control, unselected record fields holding set/function
+  siblings, `<<>> \in Seq(42)` / `[a |-> 1] \in [z : 42]`, multi-use
+  `LET L == 10 \div v IN (v = 0) \/ (L + L > 0)`, and conditional
+  `[<<>> EXCEPT ![1] = Bad[1]]` helper guard probes. Random typed expressions
+  also pick set/function types for unselected record/tuple projection siblings
+  (25%), so projection totality is fuzzed in the ordinary stream too.
+
+All quotas are index-derived (`CODE-14`): the same seed and index give the same
+probe, and `scripts/tests/test_fuzz_expr.py` plus
+`scripts/tests/test_fuzz_heterogeneous.py` pin the slots and every variant.
 
 A small local campaign exercises both generators and all execution modes:
 
@@ -733,41 +757,49 @@ with the state in scope. Every update is guarded by `OkV(v')`, a membership pred
 variable's shape, so every state space is finite; specs whose interpreter run takes longer than a few
 seconds, or whose TLC run times out, are skipped.
 
-Seven dedicated templates share the spec index stream: every twelfth spec
-(offset 5) evaluates an infinite-domain `IsFiniteSet` probe in Next (#473) and
-asserts the probe's expected `TRUE` through an invariant; every
-twelfth spec (offset 7) nests failing `ApaFoldSet`/`ApaFoldSeqLeft` chains 6-8
-deep and evaluates them in the reported phase and context: a primed expression
-behind its successor assignments, an `ENABLED` predicate in `Init`, an `A \cdot
-B` right-hand side, or a guard reading a primed variable the action assigns
-first (#467); and every twelfth spec (offset 9) is a 10-40 step linear chain that
-appends bounded chunks so its sequence and record log really reach 100-300
-elements (an invariant fails if they do not), then shrinks through `SubSeq`, while
-the graph stays within 50 distinct states (#474).
-Four adversarial templates cycle their sub-variants across consecutive
-occurrences: residue 1 and 6 (`TEMPORAL_EVERY`) cover temporal partiality and
-phase-order races, including custom fairness/action subscripts (`WF_Bad`,
-`SF_Bad`, `WF_TRUE`, `WF_FALSE`, `[][<<A>>_Bad]_vars`), short-circuited `~>` /
-`[]<>` tableaux, labelled `PROPERTY` shapes (parameterized labels for bound
-variables), sibling safety-versus-liveness ordering, an unbounded `v' = v + 1`
-chain with a depth-1 liveness atom error, and a large `Init` tableau error. The
-last uses the property name `Live`; TLC's documented initial-error replay D-27
-(docs/compat.md) is reported as the known `xfail`, while tlx stops at the first
-initial state; offset 2 exercises `KeepLazy` module-level and LET `Wrap`
-operators with failing arguments, lazy function construction, strict/receiver
-positions and repeated memoized calls; offset 3 covers empty/non-enumerable
-bound mixing, paired reducible `{1, 2}` and lazy `Nat`-base filter membership
-(partial and non-boolean predicates; the lazy witness succeeds while evaluating
-the predicate elsewhere can fail), sibling/CHOOSE hoisting and a
-short-circuit-guarded 0-ary `TenDivV` helper reached after the pre-run sees
-`v \in {0, 1, 2}`. Offset 10 exercises specialization cliffs with constant
-`\E i \in 1..2500` / `1..5000` parameterized split actions and table-driven
-dispatch, nested `\A i \in 1..60 : \A j \in 1..60 : [](pc <= i + j)`,
-`SUBSET (1..14)` existential bounds, and 3-deep nested `FoldSeq` / `FoldFunction`
-/ `MapThenFoldSet` folds over `1..20`. A 100-case seeded sweep reaches every
-temporal (17), KeepLazy (9), totality/hoisting (9) and specialization (6)
-sub-variant; `scripts/tests/test_fuzz_spec.py` pins the slots, rendering,
-feature tags, minimization candidates and judgment refusals.
+Dedicated probe templates share the spec index stream beside the
+heterogeneous quota (every fourth spec): all non-heterogeneous probe families
+share residues 1 and 7 of 12 (`ADVERSARIAL_EVERY = 6`,
+`ADVERSARIAL_OFFSET = 1`), leaving 58.3% of specs as ordinary random `SpecGen` cases. The families
+are randomized per occurrence (initial values, sibling variables, extra
+fields/binders, operator versus LET wrapping, `0..1`/`1..2` ranges). Every
+infinite-domain `IsFiniteSet` probe (#473) asserts the expected `TRUE` through
+an invariant; poisoned folds (#467) nest failing `ApaFoldSet`/`ApaFoldSeqLeft`
+chains 6-8 deep in the reported phase and context (primed expression behind
+successor assignments, `ENABLED` predicate in `Init`, `A \cdot B` right-hand
+side, or a guard reading primed variables assigned first); wide chains (#474)
+run 10-40 linear steps appending bounded chunks to sequences and record logs
+until they reach 100-300 elements, then shrink through `SubSeq` while staying
+within 50 distinct states. Temporal partiality variants cover custom
+fairness/action subscripts (`WF_Bad`, `SF_Bad`, `WF_TRUE`, `WF_FALSE`,
+`WF_<<v1, v2>>(v1' = v1)`), short-circuited `~>`/`[]<>` tableaux, labelled
+`PROPERTY` shapes, sibling safety-versus-liveness ordering, an unbounded
+`v' = v + 1` chain, a large `Init` tableau error (the documented D-27 `xfail`),
+empty quantifier/IF/LET temporal antecedents (#714), parameterized
+`AlwaysOf(<>(v = 0))`, `AlwaysAct(v' = v)` and `Leads(...)` operators,
+`AlwaysAct((1 \div v' = 1) \/ TRUE)` action compounds, temporal `CASE`
+rejection, and a depth-1 liveness error under `VIEW` on a larger domain (#722 /
+`VIEW`/`SYMMETRY` early halting). KeepLazy variants cover `Wrap` strict and
+receiver positions, strict `card_strict` versus `card_receiver` with
+`Cardinality([Int -> {1, 2}])`, finite partial functions, and outlined
+`RECURSIVE R(7)` receivers (`(R(7))["b"]`) with module-level definitions.
+Totality/hoisting probes vary empty/non-enumerable bounds, filter membership
+and sibling/CHOOSE/0-ary helper shapes with real state variables. Specialization
+cliffs cover constant `\E i \in 1..2500`/`1..5000` parameterized split actions,
+table-driven dispatch, `\A i \in 1..60 : \A j \in 1..60 : [](pc <= i + j)`,
+`SUBSET (1..14)` bounds, 3-deep nested folds over `1..20`, and an empty-`Init`
+(`v \in {}`) plus heavy `\E i \in 1..5000` `Next` (#722). Value-parity
+variants cover reflexive nested lazy container equality, oversized interval
+subset, partial SUBSET filter normalization, `LazyFcn.field`, unselected
+record fields with set/function siblings, `Seq(42)`/record-set non-set
+operands, multi-use `LET` short-circuiting, and conditional `EXCEPT` guards.
+A 150-200 case seeded sweep reaches every probe family; a 1300-case sweep
+reaches every fixed sub-variant (27 temporal, 11 KeepLazy, 9 totality/hoisting,
+7 specialization, 11 value-parity, 10 infinite-domain, and 12 poisoned-fold
+surface/depth pairs plus randomized wide chains).
+`scripts/tests/test_fuzz_spec.py` pins the slots, rendering, feature tags,
+minimization candidates (including guarded `drop_var` on raw-string probes) and
+judgment refusals.
 Besides those templates, an action with bounded probability applies its updates
 through an action-level function: an inline constructor (`[b \in D |-> ...][a]`),
 a module-level action function (`ActFn[b \in D] == ...` applied as `ActFn[a]`,

@@ -84,21 +84,29 @@ class DedicatedProbes(unittest.TestCase):
         'is_finite_set_cross_empty', 'member_union_lhs', 'cardinality_int_fn', 'tostring_int_fn',
     }
 
-    def sweep(self, seed, n=240):
+    def sweep(self, seed, n=360):
         g = fx_generation.Gen(random.Random(seed))
         return [g.top() for _ in range(n)]
 
     def test_expression_quotas_and_slots_are_exact(self):
         for seed in (1, 17, 2026):
             g = fx_generation.Gen(random.Random(seed))
-            cases = [g.top() for _ in range(240)]
-            infinite = [n for n in cases if n.tag.startswith('infinite_fn_isfiniteset:')]
-            folds = [n for n in cases if n.tag.startswith('nested_poisoned_fold:')]
-            self.assertEqual((len(infinite), len(folds)), (20, 20), seed)
-            self.assertEqual({i for i, n in enumerate(cases) if n.tag.startswith('infinite_fn_isfiniteset:')},
-                             set(range(5, 240, 12)))
-            self.assertEqual({i for i, n in enumerate(cases) if n.tag.startswith('nested_poisoned_fold:')},
-                             set(range(7, 240, 12)))
+            n = 360
+            cases = [g.top() for _ in range(n)]
+            infinite = [x for x in cases if x.tag.startswith('infinite_fn_isfiniteset:')]
+            folds = [x for x in cases if x.tag.startswith('nested_poisoned_fold:')]
+            self.assertEqual((len(infinite), len(folds)), (12, 12), seed)
+            expected = {}
+            for i in range(n):
+                if i % fx_hetero.ADVERSARIAL_EVERY != fx_hetero.ADVERSARIAL_OFFSET:
+                    continue
+                slot = (i - fx_hetero.ADVERSARIAL_OFFSET) // fx_hetero.ADVERSARIAL_EVERY
+                family = fx_generation.EXPR_PROBE_FAMILIES[slot % len(fx_generation.EXPR_PROBE_FAMILIES)]
+                expected.setdefault(family, set()).add(i)
+            self.assertEqual({i for i, x in enumerate(cases) if x.tag.startswith('infinite_fn_isfiniteset:')},
+                             expected['infinite'], seed)
+            self.assertEqual({i for i, x in enumerate(cases) if x.tag.startswith('nested_poisoned_fold:')},
+                             expected['poison'], seed)
 
     def test_infinite_probes_cover_every_variant(self):
         for seed in (1, 17):
@@ -114,9 +122,9 @@ class DedicatedProbes(unittest.TestCase):
                 fx_shrink.shrink_candidates(n, random.Random(seed))
 
     def test_infinite_specs_render_the_literal_in_next(self):
-        specs = [fs_generation.SpecGen(17, i).spec() for i in range(48)]
+        specs = [fs_generation.SpecGen(17, i).spec() for i in range(180)]
         probes = [s for s in specs if s.features.get('infinite_fn_isfiniteset')]
-        self.assertEqual(len(probes), 4)
+        self.assertGreaterEqual(len(probes), 1)
         for s in probes:
             tla, cfg = fs_render.render(s)
             self.assertIn("r' = ", tla, s.name)
@@ -139,9 +147,9 @@ class DedicatedProbes(unittest.TestCase):
                 fx_shrink.shrink_candidates(n, random.Random(seed))
 
     def test_poisoned_fold_specs_cover_every_action_context(self):
-        specs = [fs_generation.SpecGen(17, i).spec() for i in range(48)]
+        specs = [fs_generation.SpecGen(17, i).spec() for i in range(300)]
         folds = [s for s in specs if s.features.get('nested_poisoned_fold')]
-        self.assertEqual(len(folds), 4)
+        self.assertGreaterEqual(len(folds), 4)
         self.assertEqual({s.features['nested_poisoned_fold'].split(':')[0] for s in folds},
                          set(fs_generation.POISON_SURFACES))
         for s in folds:

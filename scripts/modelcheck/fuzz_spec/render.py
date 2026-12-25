@@ -194,7 +194,8 @@ def features(s):
     if s.features.get("heterogeneous"):
         f.append("heterogeneous=" + s.features["heterogeneous"])
     for probe in ("infinite_fn_isfiniteset", "nested_poisoned_fold", "wide_collection_chain",
-                  "temporal_partiality", "keep_lazy_defer", "totality_and_hoist", "specialization_cliff"):
+                  "temporal_partiality", "keep_lazy_defer", "totality_and_hoist",
+                  "specialization_cliff", "value_parity"):
         if s.features.get(probe):
             f.append(probe + "=" + s.features[probe])
     if any(a.fn_app or a.fn_app_guard for a in s.actions):
@@ -219,8 +220,8 @@ def features(s):
         f.append("view")
     if s.symmetry:
         f.append("symmetry")
-    if s.live:
-        f.append("live" + ("+fair" if s.fairness else ""))
+    if s.live or s.fairness or s.raw_fairness or s.raw_properties:
+        f.append("live" + ("+fair" if s.fairness or s.raw_fairness else ""))
     if not s.deadlock:
         f.append("nodeadlock")
     if s.consts:

@@ -5,11 +5,12 @@ constant tier and the deterministic heterogeneous quota all use the campaign
 RNG in the same order as before (CODE-14).
 """
 from .exprtypes import BOOL, INT, MV, SCALAR, STR, base, fits
-from .hetero import (HETERO_EVERY, HETERO_TYPES, INFINITE_EVERY, INFINITE_OFFSET,
-                     KEEP_LAZY_EVERY, KEEP_LAZY_OFFSET, POISON_EVERY, POISON_OFFSET,
-                     TOTALITY_EVERY, TOTALITY_OFFSET, heterogeneous, infinite_enum,
-                     keep_lazy_defer, max_ty, poisoned_fold, totality_hoist)
+from .hetero import (ADVERSARIAL_EVERY, ADVERSARIAL_OFFSET, HETERO_EVERY,
+                     HETERO_TYPES, heterogeneous, infinite_enum, keep_lazy_defer,
+                     max_ty, poisoned_fold, totality_hoist, value_parity)
 from .node import FIELDS, INT_MAX, MVS, STRS, Node, P
+
+EXPR_PROBE_FAMILIES = ("infinite", "poison", "keep_lazy", "totality", "value_parity")
 
 
 class Gen:
@@ -29,14 +30,19 @@ class Gen:
         self.top_index += 1
         if i % HETERO_EVERY == 0:
             return heterogeneous(self, i // HETERO_EVERY)[0]
-        if i % INFINITE_EVERY == INFINITE_OFFSET:
-            return infinite_enum(self, i // INFINITE_EVERY)[0]
-        if i % POISON_EVERY == POISON_OFFSET:
-            return poisoned_fold(self, i // POISON_EVERY)[0]
-        if i % KEEP_LAZY_EVERY == KEEP_LAZY_OFFSET:
-            return keep_lazy_defer(self, i // KEEP_LAZY_EVERY)
-        if i % TOTALITY_EVERY == TOTALITY_OFFSET:
-            return totality_hoist(self, i // TOTALITY_EVERY)
+        if i % ADVERSARIAL_EVERY == ADVERSARIAL_OFFSET:
+            slot = (i - ADVERSARIAL_OFFSET) // ADVERSARIAL_EVERY
+            family = EXPR_PROBE_FAMILIES[slot % len(EXPR_PROBE_FAMILIES)]
+            occurrence = slot // len(EXPR_PROBE_FAMILIES)
+            if family == "infinite":
+                return infinite_enum(self, occurrence)[0]
+            if family == "poison":
+                return poisoned_fold(self, occurrence)[0]
+            if family == "keep_lazy":
+                return keep_lazy_defer(self, occurrence)
+            if family == "totality":
+                return totality_hoist(self, occurrence)
+            return value_parity(self, occurrence)
         t = self.rand_type(2)
         return self.expr(t, self.rng.randint(2, 5))
 
@@ -46,6 +52,18 @@ class Gen:
 
     def unsafe(self):
         return self.rng.random() < self.p_unsafe
+
+    def sibling_type(self, small=False):
+        """A random type for an unselected record/tuple sibling.
+
+        Unselected fields sometimes hold set/function values so projection
+        totality is fuzzed without always degrading to scalars (#718/#663)."""
+        if self.rng.random() < 0.25:
+            if self.rng.random() < 0.5:
+                return ("fcn", self.rand_scalar(small=True), self.rand_scalar(small=True),
+                        self.rng.choice([2, 3, 4]))
+            return ("set", self.rand_scalar(small=True), self.rng.choice([4, 6, 8]))
+        return self.rand_scalar(small=small)
 
     def rand_scalar(self, small=False):
         r = self.rng.random()
@@ -188,13 +206,13 @@ class Gen:
             # record field
             fs = sorted(r.sample(FIELDS, r.randint(1, 3)))
             f = r.choice(fs)
-            rt = ("rec", tuple((g, t if g == f else self.rand_scalar()) for g in fs))
+            rt = ("rec", tuple((g, t if g == f else self.sibling_type()) for g in fs))
             return Node(P("(", 0, f").{f}"), [self.expr(rt, d - 1)], t)
         if c == 7:
             # tuple projection
             n = r.randint(1, 3)
             i = r.randint(1, n)
-            tt = ("tup", tuple(t if j == i else self.rand_scalar() for j in range(1, n + 1)))
+            tt = ("tup", tuple(t if j == i else self.sibling_type() for j in range(1, n + 1)))
             return Node(P("(", 0, f")[{i}]"), [self.expr(tt, d - 1)], t)
         if c == 8:
             # LET with an operator definition

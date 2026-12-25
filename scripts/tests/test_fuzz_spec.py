@@ -1,5 +1,5 @@
 """Tests of scripts/fuzz_spec.py's generator, shrinker and comparator, and of
-the fuzz suites' wiring (no java or tlx needed)."""
+the fuzz suites' wiring (no java needed; engine controls skip when tlx is absent)."""
 import contextlib, io, json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -11,6 +11,10 @@ import cloud_verify
 import verify
 from modelcheck.fuzz_expr import runner as fx_runner
 from modelcheck.fuzz_expr.exprtypes import BOOL, INT, MV
+try:
+    from tests.test_fuzz_spec_boundaries import run_engine_controls
+except ModuleNotFoundError:
+    from test_fuzz_spec_boundaries import run_engine_controls
 from modelcheck.fuzz_expr.serializer import classify, expected_expr
 from modelcheck.fuzz_spec import runner as state_runner
 from tlxlib import CaseResult, finish_cases
@@ -29,17 +33,27 @@ def fs_patch(name, value):
 DEFS = re.compile(r"(?m)^(\w+)(?:\([^)]*\))? ==")
 
 DEDICATED = ("infinite_fn_isfiniteset", "nested_poisoned_fold", "wide_collection_chain")
-ADVERSARIAL = ("temporal_partiality", "keep_lazy_defer", "totality_and_hoist", "specialization_cliff")
+ADVERSARIAL = ("temporal_partiality", "keep_lazy_defer", "totality_and_hoist",
+               "specialization_cliff", "value_parity")
+PROBES = (*DEDICATED, *ADVERSARIAL)
 
 
 def dedicated(s):
-    return any(s.features.get(k) for k in (*DEDICATED, *ADVERSARIAL))
+    return any(s.features.get(k) for k in PROBES)
 
 
 def generated(n=150, seed=17):
     for i in range(n):
         s = fs_generation.SpecGen(seed, i).spec()
         yield s, *fs_render.render(s)
+
+
+def probe_spec(seed, feature, variant, n=1400):
+    for i in range(n):
+        s = fs_generation.SpecGen(seed, i).spec()
+        if s.features.get(feature) == variant:
+            return s
+    raise AssertionError((seed, feature, variant))
 
 
 class ExpectedExpression(unittest.TestCase):
@@ -165,10 +179,9 @@ class Generator(unittest.TestCase):
 class FuzztlaFamilies(unittest.TestCase):
     """The four FuzzTLA dark regions are generated deterministically (#208).
 
-    Every family owns a slot of the spec index stream, so a bounded seeded
-    sweep reaches all of them without changing the ordinary random stream.
-    Removing a family from the schedule makes the corresponding slot assertion
-    fail (HARNESS-11).
+    Heterogeneous cases take every fourth index; every other dedicated probe
+    family shares two of twelve residues, keeping 7/12 of the spec stream random
+    (CODE-14, HARNESS-11).
     """
 
     SEED = 23
@@ -178,38 +191,38 @@ class FuzztlaFamilies(unittest.TestCase):
         "is_finite_set_cross_empty", "member_union_lhs", "cardinality_int_fn", "tostring_int_fn",
     }
 
-    def sweep(self, n=120):
+    def sweep(self, n=1300):
         return [fs_generation.SpecGen(self.SEED, i).spec() for i in range(n)]
 
     def test_family_slots_are_exact_and_deterministic(self):
-        specs = self.sweep()
+        specs = self.sweep(150)
+        random_count = 0
         for i, s in enumerate(specs):
-            self.assertEqual("infinite_fn_isfiniteset" in s.features, i % fs_generation.INFINITE_EVERY == fs_generation.INFINITE_OFFSET, i)
-            self.assertEqual("nested_poisoned_fold" in s.features, i % fs_generation.POISON_EVERY == fs_generation.POISON_OFFSET, i)
-            self.assertEqual("wide_collection_chain" in s.features, i % fs_generation.WIDE_EVERY == fs_generation.WIDE_OFFSET, i)
-            self.assertEqual("temporal_partiality" in s.features,
-                             i % fs_adversarial.TEMPORAL_EVERY in fs_adversarial.TEMPORAL_OFFSETS, i)
-            self.assertEqual("keep_lazy_defer" in s.features,
-                             i % fs_generation.KEEP_LAZY_EVERY == fs_generation.KEEP_LAZY_OFFSET, i)
-            self.assertEqual("totality_and_hoist" in s.features,
-                             i % fs_generation.TOTALITY_EVERY == fs_generation.TOTALITY_OFFSET, i)
-            self.assertEqual("specialization_cliff" in s.features,
-                             i % fs_adversarial.SPECIALIZATION_EVERY == fs_adversarial.SPECIALIZATION_OFFSET, i)
+            hetero = "heterogeneous" in s.features
+            is_probe = dedicated(s)
+            self.assertEqual(hetero, i % fs_generation.HETERO_EVERY == 0, i)
+            self.assertEqual(is_probe, i % fs_generation.ADVERSARIAL_EVERY == fs_generation.ADVERSARIAL_OFFSET, i)
+            self.assertLessEqual(sum(bool(s.features.get(k)) for k in PROBES), 1, (i, s.features))
+            if not hetero and not is_probe:
+                random_count += 1
+            if i % 12 in (2, 3, 6, 11):
+                self.assertFalse(hetero or is_probe, i)
             self.assertEqual("action_fn_app" in fs_render.features(s),
                              any(a.fn_app or a.fn_app_guard for a in s.actions), i)
+        self.assertGreaterEqual(random_count / len(specs), 0.5)
         again = [fs_generation.SpecGen(self.SEED, i).spec() for i in range(len(specs))]
         self.assertEqual([(fs_render.render(s), fs_render.features(s)) for s in specs],
                          [(fs_render.render(t), fs_render.features(t)) for t in again])
 
     def test_all_four_families_are_emitted(self):
-        specs = self.sweep()
-        tags = {k for s in specs for k in (*DEDICATED, "action_fn_app") if s.features.get(k) or k in fs_render.features(s)}
-        self.assertEqual(tags, set((*DEDICATED, "action_fn_app")))
+        specs = self.sweep(600)
+        tags = {k for s in specs for k in (*PROBES, "action_fn_app") if s.features.get(k) or k in fs_render.features(s)}
+        self.assertEqual(tags, set((*PROBES, "action_fn_app")))
         infinite = [s for s in specs if "infinite_fn_isfiniteset" in s.features]
         self.assertEqual({s.features["infinite_fn_isfiniteset"] for s in infinite}, self.INFINITE)
 
     def test_family_modules_render_as_balanced_tla(self):
-        for s in self.sweep():
+        for s in self.sweep(600):
             if not dedicated(s):
                 continue
             tla, cfg = fs_render.render(s)
@@ -220,8 +233,8 @@ class FuzztlaFamilies(unittest.TestCase):
             self.assertIn("SPECIFICATION Spec", cfg)
 
     def test_infinite_probes_keep_the_infinite_domain_literal_inline(self):
-        probes = [s for s in self.sweep() if s.features.get("infinite_fn_isfiniteset")]
-        self.assertEqual(len(probes), 10)
+        probes = [s for s in self.sweep(600) if s.features.get("infinite_fn_isfiniteset")]
+        self.assertGreaterEqual(len(probes), 10)
         for s in probes:
             tla, _ = fs_render.render(s)
             variant = s.features["infinite_fn_isfiniteset"]
@@ -232,8 +245,8 @@ class FuzztlaFamilies(unittest.TestCase):
             self.assertNotIn("vS", tla, s.name)
 
     def test_poisoned_folds_nest_under_every_action_context(self):
-        folds = [s for s in self.sweep() if s.features.get("nested_poisoned_fold")]
-        self.assertEqual(len(folds), 10)
+        folds = [s for s in self.sweep(600) if s.features.get("nested_poisoned_fold")]
+        self.assertGreaterEqual(len(folds), 10)
         surfaces = set()
         for s in folds:
             tla, _ = fs_render.render(s)
@@ -259,8 +272,8 @@ class FuzztlaFamilies(unittest.TestCase):
         self.assertEqual(surfaces, {"primed", "init_enabled", "compose", "action_prime"})
 
     def test_wide_chains_grow_and_shrink_wide_values(self):
-        wide = [s for s in self.sweep() if s.features.get("wide_collection_chain")]
-        self.assertEqual(len(wide), 10)
+        wide = [s for s in self.sweep(600) if s.features.get("wide_collection_chain")]
+        self.assertGreaterEqual(len(wide), 10)
         for s in wide:
             tla, cfg = fs_render.render(s)
             parts = dict(part.split("=") for part in s.features["wide_collection_chain"].split())
@@ -313,13 +326,14 @@ class FuzztlaFamilies(unittest.TestCase):
 
 
 class AdversarialFamilies(unittest.TestCase):
-    """The four deterministic adversarial probe families own dedicated slots.
+    """All non-heterogeneous deterministic probe families share two residues.
 
-    A 100-case seeded sweep reaches every sub-variant; rendering, feature tags,
-    slot reproducibility and minimization candidates stay pinned (HARNESS-11).
+    A bounded 1300-case seeded sweep (217 probe slots, about 27 per family)
+    reaches every sub-variant; rendering, feature tags, slot reproducibility
+    and minimization candidates stay pinned (HARNESS-11, CODE-14).
     """
 
-    def sweep(self, seed=17, n=100):
+    def sweep(self, seed=17, n=1300):
         return [fs_generation.SpecGen(seed, i).spec() for i in range(n)]
 
     def family(self, specs, key):
@@ -327,31 +341,26 @@ class AdversarialFamilies(unittest.TestCase):
 
     def test_slots_and_every_variant_are_emitted(self):
         specs = self.sweep()
-        temporal = self.family(specs, "temporal_partiality")
-        keep_lazy = self.family(specs, "keep_lazy_defer")
-        totality = self.family(specs, "totality_and_hoist")
-        specialization = self.family(specs, "specialization_cliff")
-        self.assertEqual(len(temporal), 17)
-        self.assertEqual({s.features["temporal_partiality"] for s in temporal},
-                         set(fs_adversarial.TEMPORAL_VARIANTS))
-        self.assertEqual(len(keep_lazy), 9)
-        self.assertEqual({s.features["keep_lazy_defer"] for s in keep_lazy},
-                         set(fx_hetero.KEEP_LAZY_VARIANTS))
-        self.assertEqual(len(totality), 9)
-        self.assertEqual({s.features["totality_and_hoist"] for s in totality},
-                         set(fx_hetero.TOTALITY_VARIANTS))
-        self.assertEqual(len(specialization), 8)
-        self.assertEqual({s.features["specialization_cliff"] for s in specialization},
-                         set(fs_adversarial.SPECIALIZATION_VARIANTS))
+        families = {
+            "temporal_partiality": set(fs_adversarial.TEMPORAL_VARIANTS),
+            "keep_lazy_defer": set(fx_hetero.KEEP_LAZY_VARIANTS),
+            "totality_and_hoist": set(fx_hetero.TOTALITY_VARIANTS),
+            "specialization_cliff": set(fs_adversarial.SPECIALIZATION_VARIANTS),
+            "value_parity": set(fx_hetero.VALUE_PARITY_VARIANTS),
+        }
+        for key, variants in families.items():
+            found = self.family(specs, key)
+            self.assertGreaterEqual(len(found), len(variants), key)
+            self.assertEqual({s.features[key] for s in found}, variants, key)
         for i, s in enumerate(specs):
             self.assertLessEqual(
-                sum(bool(s.features.get(k)) for k in ADVERSARIAL), 1, (i, s.features))
-        again = [fs_generation.SpecGen(17, i).spec() for i in range(100)]
+                sum(bool(s.features.get(k)) for k in PROBES), 1, (i, s.features))
+        again = [fs_generation.SpecGen(17, i).spec() for i in range(1300)]
         self.assertEqual([(fs_render.render(s), fs_render.features(s)) for s in specs],
                          [(fs_render.render(t), fs_render.features(t)) for t in again])
 
     def test_rendered_specs_are_valid_balanced_tla_with_feature_tags(self):
-        for s in self.sweep():
+        for s in self.sweep(n=250):
             if not dedicated(s):
                 continue
             tla, cfg = fs_render.render(s)
@@ -361,7 +370,7 @@ class AdversarialFamilies(unittest.TestCase):
                 self.assertEqual(tla.count(left), tla.count(right), (s.name, left))
             defs = set(DEFS.findall(tla))
             for name, variant in s.features.items():
-                if name in ADVERSARIAL:
+                if name in PROBES:
                     self.assertIn(f"{name}={variant}", fs_render.features(s), s.name)
             for key in ("INVARIANT", "PROPERTY"):
                 for line in cfg.splitlines():
@@ -386,21 +395,31 @@ class AdversarialFamilies(unittest.TestCase):
                       "(L(i) :: [](v # i))", "\\A S \\in {{1}, {}} : \\A x \\in S : [](v = x)",
                       "v \\in 1..50", "Inv1 == v = 1", "Live == <>((CHOOSE z \\in {v} : z = 2) > 0)",
                       "[](v >= 0)", "[]<>(v = 0)", "[]<>(v = 1)", "[]<>(v = 2)", "<>(v = 2)",
-                      "<>(1 \\div (v - 1) = 0)", "<>(10 \\div (v - 1) = 99)"):
+                      "<>(1 \\div (v - 1) = 0)", "<>(10 \\div (v - 1) = 99)",
+                      "(\\E q \\in {} : v = q) ~> (Head(<<>>) = v)",
+                      "LET E == {} IN \\E q \\in E : v = q",
+                      "IF (\\E q \\in {} : v = q) THEN v = 1 ELSE FALSE",
+                      "AlwaysOf(<>(v = 0))", "AlwaysAct(v' = v)",
+                      "Leads(\\E q \\in {} : v = q, Head(<<>>) = v)",
+                      "AlwaysAct((1 \\div v' = 1) \\/ TRUE)",
+                      "[]<>(CASE v = 0 -> <>(v = 1) [] OTHER -> TRUE)",
+                      "WF_<<v1, v2>>(v1' = v1)", "View == v1",
+                      "<>((v1 = 1) /\\ (1 \\div 0 = 0))"):
             self.assertIn(token, temporal, token)
 
         keep_lazy = "\n".join(fs_render.render(s)[0] for s in self.family(specs, "keep_lazy_defer"))
         for token in ("Wrap(a, b) ==", "LET Wrap(a, b) ==", "1 \\div 0", "<<>>[1]",
-                      '1 = "a"', "Cardinality([Int -> {1}])", "[i \\in Int |-> i + 1]",
-                      "F[1] + F[1] + G[1] + G[1]", ")[1]", "Strict(f) == DOMAIN f"):
+                      '1 = "a"', "Cardinality([Int -> {1, 2}])",
+                      "[k \\in {1, 2} |-> CASE k = 1 -> 10]",
+                      "F[1] + F[1] + G[1] + G[1]", ")[1]",
+                      "Strict(f) == (f = f)", "RECURSIVE R(_)", '(R(7))["b"]'):
             self.assertIn(token, keep_lazy, token)
 
         totality = "\n".join(fs_render.render(s)[0] for s in self.family(specs, "totality_and_hoist"))
-        for token in ("\\A x \\in {}, y \\in [Int -> {1}]", "\\A x \\in [Int -> {1}], y \\in {}",
-                      "({1} \\X [Int -> {1}])", "[Nat -> {0, 1}]",
-                      "[a : {1}, b : [Int -> {1}]]", "\\E x \\in 1..0, y \\in [Nat -> {0, 1}]",
-                      "2 \\in {y \\in {1, 2} :", "IF y = 2 THEN TRUE ELSE 1 + 1",
-                      "2 \\in {y \\in Nat : (y = 2) \\/ (10 \\div (y - 1) = 0)}",
+        for token in ("\\A x \\in ", " y \\in [Int -> {1}]", "({1} \\X [Int -> {1}])",
+                      "[Nat -> {0, 1}]", "[a : {1}, b : [Int -> {1}]]",
+                      "\\E x \\in 1..0, y \\in [Nat -> {0, 1}]",
+                      "{y \\in ", "IF y = ", "(10 \\div (y - ", "{y \\in Nat :",
                       "\\E x \\in {0} : (10 \\div x)", "CHOOSE x \\in {1, 2} : (x = 3)",
                       "TenDivV == 10 \\div v", "Inv1 == (v = 0) \\/ (TenDivV > 1)"):
             self.assertIn(token, totality, token)
@@ -408,14 +427,41 @@ class AdversarialFamilies(unittest.TestCase):
         specialization = "\n".join(fs_render.render(s)[0] for s in self.family(specs, "specialization_cliff"))
         for token in ("\\E i \\in 1..2500 : A1(i)", "\\E i \\in 1..5000 : A1(i)",
                       "\\E j \\in 1..2500 : A2(j)", "\\A i \\in 1..60 : \\A j \\in 1..60 : [](pc <= i + j)",
-                      "SUBSET (1..14)", "FoldSeq(", "FoldFunction(", "MapThenFoldSet(", "1..20"):
+                      "SUBSET (1..14)", "FoldSeq(", "FoldFunction(", "MapThenFoldSet(", "1..20",
+                      "IF v < "):
             self.assertIn(token, specialization, token)
+
+        parity = "\n".join(fs_render.render(s)[0] for s in self.family(specs, "value_parity"))
+        for token in ("R(<<TRUE>>, {{<<F>>}})[1]", "IF t = t THEN <<TRUE>> ELSE <<FALSE>>",
+                      "\\subseteq", "SUBSET {k \\in SUBSET v", ']).b)[1] = 42',
+                      "ELSE 1 \\div 0]).b)[1] = 42", "ELSE <<0>>]).b)[1] = 42",
+                      '[a |-> {', ', "s"}, b |-> 42]).b', "<<>> \\in Seq(", "[a |-> 1] \\in [z : v",
+                      "LET v == v0 IN LET L == 10 \\div v",
+                      "LET Bad == <<1 \\div v0>> IN [<<>> EXCEPT ![1] = Bad[1]] = <<>>"):
+            self.assertIn(token, parity, token)
+        fields = [s for s in self.family(specs, "value_parity")
+                  if s.features["value_parity"] in ("lazy_fcn_field", "lazy_fcn_field_total")]
+        self.assertEqual({s.features["value_parity"] for s in fields},
+                         {"lazy_fcn_field", "lazy_fcn_field_total"})
+        for s in fields:
+            tla, _ = fs_render.render(s)
+            self.assertIn("]).b)[1] = 42", tla, s.name)
+            if s.features["value_parity"].endswith("_total"):
+                self.assertIn("ELSE <<0>>", tla, s.name)
+            else:
+                self.assertIn("ELSE 1 \\div 0", tla, s.name)
 
     def test_minimization_candidates_render_for_every_variant(self):
         seen = set()
-        for i in range(100):
+        fixed = ("infinite_fn_isfiniteset", "nested_poisoned_fold", "temporal_partiality",
+                 "keep_lazy_defer", "totality_and_hoist", "specialization_cliff",
+                 "value_parity")
+        wide_seen = 0
+        for i in range(1300):
             s = fs_generation.SpecGen(17, i).spec()
-            for key in ADVERSARIAL:
+            if s.features.get("wide_collection_chain"):
+                wide_seen += 1
+            for key in fixed:
                 variant = s.features.get(key)
                 if not variant or (key, variant) in seen:
                     continue
@@ -425,14 +471,127 @@ class AdversarialFamilies(unittest.TestCase):
                 self.assertTrue(cands, (key, variant))
                 for c in cands:
                     fs_render.render(c)
-        self.assertEqual(len(seen), (len(fs_adversarial.TEMPORAL_VARIANTS)
+                # Multi-variable probes must never drop a variable that is still
+                # referenced by raw definitions/fairness/properties or text nodes.
+                if len(s.vars) > 1:
+                    for v, _ in s.vars:
+                        t = fs_minimization.drop_var(s, v)
+                        tla, _ = fs_render.render(t)
+                        if v not in dict(t.vars):
+                            self.assertIsNone(re.search(rf"(?<![A-Za-z0-9_]){re.escape(v)}(?![A-Za-z0-9_])", tla),
+                                              (key, variant, v))
+        self.assertGreaterEqual(wide_seen, 10)
+        self.assertEqual(len(seen), (len(fx_hetero.INFINITE_VARIANTS)
+                                     + len(fs_generation.POISON_SURFACES) * len(fx_hetero.POISON_DEPTHS)
+                                     + len(fs_adversarial.TEMPORAL_VARIANTS)
                                      + len(fx_hetero.KEEP_LAZY_VARIANTS)
                                      + len(fx_hetero.TOTALITY_VARIANTS)
-                                     + len(fs_adversarial.SPECIALIZATION_VARIANTS)))
+                                     + len(fs_adversarial.SPECIALIZATION_VARIANTS)
+                                     + len(fx_hetero.VALUE_PARITY_VARIANTS)))
+
+    def test_totality_and_keep_lazy_probes_bind_real_state_variables(self):
+        specs = self.sweep(n=600)
+        totality = self.family(specs, "totality_and_hoist")
+        self.assertGreaterEqual(len(totality), len(fx_hetero.TOTALITY_VARIANTS))
+        for s in totality:
+            if s.features["totality_and_hoist"] == "def_sid_shortcircuit":
+                self.assertIn("v", dict(s.vars))
+            else:
+                # pc, r plus at least one probe input variable.
+                self.assertGreater(len(s.vars), 2, s.name)
+                self.assertTrue(any(v not in ("pc", "r") for v, _ in s.vars), s.name)
+        keep = [s for s in self.family(specs, "keep_lazy_defer")
+                if s.features["keep_lazy_defer"] not in ("div_receiver", "div_strict")]
+        self.assertTrue(any(len(s.vars) > 2 for s in keep))
+        # Both module-level and inline LET forms are emitted and randomized.
+        texts = [fs_render.render(s)[0] for s in self.family(specs, "keep_lazy_defer")]
+        self.assertTrue(any("Wrap(a, b) == [i \\in {1, 2} |-> IF i = 1 THEN a ELSE b]\n" in t
+                            and "LET Wrap(a, b)" not in t for t in texts))
+        self.assertTrue(any("LET Wrap(a, b)" in t for t in texts))
+
+    def test_minimization_slots_drop_guards_and_structural_items(self):
+        specs = self.sweep(n=600)
+        temporal = self.family(specs, "temporal_partiality")
+        s = next(x for x in temporal if len(x.vars) >= 2)
+        # Dropping a variable referenced by raw properties/fairness keeps it.
+        raw = list(s.defs) + list(s.raw_fairness) + [body for _, body in s.raw_properties]
+        v0 = next(v for v, _ in s.vars if any(re.search(rf"(?<![A-Za-z0-9_]){re.escape(v)}(?![A-Za-z0-9_])", t) for t in raw))
+        kept = fs_minimization.drop_var(s, v0)
+        self.assertIn(v0, dict(kept.vars))
+        # Dropping an unreferenced sibling removes it cleanly.
+        other = next(v for v, _ in s.vars if v != v0)
+        dropped = fs_minimization.drop_var(s, other)
+        tla, _ = fs_render.render(dropped)
+        if other not in dict(dropped.vars):
+            self.assertIsNone(re.search(rf"(?<![A-Za-z0-9_]){re.escape(other)}(?![A-Za-z0-9_])", tla))
+        # init_extra participates in expression slots and structural drops.
+        poison = next(x for x in specs if x.features.get("nested_poisoned_fold", "").startswith("init_enabled"))
+        self.assertTrue(poison.init_extra)
+        self.assertIn((("init_extra", 0), poison.init_extra[0]), fs_minimization.slots(poison))
+        c = poison.clone()
+        fs_minimization.set_slot(c, ("init_extra", 0), fs_generation.text_node("0", INT(1)))
+        self.assertEqual(len(c.init_extra), 1)
+        drops = fs_minimization.structural_candidates(poison)
+        self.assertTrue(any(len(x.init_extra) == len(poison.init_extra) - 1 for x in drops))
+        probe = next(x for x in specs if x.raw_properties and x.raw_fairness)
+        drops = fs_minimization.structural_candidates(probe)
+        self.assertTrue(any(len(x.raw_properties) == len(probe.raw_properties) - 1 for x in drops))
+        self.assertTrue(any(len(x.raw_fairness) == len(probe.raw_fairness) - 1 for x in drops))
+
+    def test_feature_tags_drive_shrink_dedup_and_live_reporting(self):
+        a = probe_spec(17, "temporal_partiality", "label_always")
+        b = probe_spec(17, "temporal_partiality", "label_false")
+        findings = [{"spec": s, "mode": "interp", "diffs": ["result"], "note": "", "tlc": {}, "tlx": {},
+                     "features": fs_render.features(s)} for s in (a, b)]
+        chosen = []
+        def shrink_one(*args):
+            chosen.append(args[2]["spec"].features.get("temporal_partiality"))
+            return "synthetic"
+        report = {"findings": []}
+        with patch.object(fs_minimization, "shrink_one", side_effect=shrink_one), \
+             contextlib.redirect_stdout(io.StringIO()):
+            fs_minimization.shrink_findings(SimpleNamespace(shrink=2, jobs=1, shrink_minutes=1), None, findings, "unused", report)
+        self.assertEqual(sorted(chosen), ["label_always", "label_false"])
+        self.assertTrue(all("live" in fs_render.features(s) for s in self.family(self.sweep(n=250), "temporal_partiality")))
+        self.assertTrue(any("live+fair" in fs_render.features(s) for s in self.family(self.sweep(n=250), "temporal_partiality")))
+
+    def test_unparam_candidates_have_no_undeclared_identifiers(self):
+        for index in (37, 85, 325):
+            s = fs_generation.SpecGen(17, index).spec()
+            params = [a.param[0] for a in s.actions if a.param]
+            self.assertTrue(params, index)
+            saw_unparam = False
+            for c in fs_minimization.structural_candidates(s):
+                if len(c.actions) != len(s.actions):
+                    continue
+                for old, new in zip(s.actions, c.actions):
+                    if old.param and new.param is None:
+                        saw_unparam = True
+                        tla, _ = fs_render.render(c)
+                        self.assertIsNone(
+                            re.search(rf"(?<![A-Za-z0-9_]){re.escape(old.param[0])}(?![A-Za-z0-9_])", tla),
+                            (index, old.param[0]))
+            self.assertTrue(saw_unparam, index)
+
+    def test_field_and_keep_lazy_spec_engine_controls(self):
+        cases_spec = (
+            ("keep_lazy_defer", "card_receiver", None),
+            ("keep_lazy_defer", "card_strict", "Attempted to compute the number of elements in the overridden value Int."),
+            ("value_parity", "lazy_fcn_field", "The second argument of \\div is 0."),
+            ("value_parity", "lazy_fcn_field_total", None),
+        )
+        cases = []
+        with tempfile.TemporaryDirectory() as work:
+            for family, variant, expected in cases_spec:
+                s = probe_spec(17, family, variant)
+                d = os.path.join(work, s.name + "_" + variant)
+                fs_render.write_spec(d, s)
+                cases.append((f"{family}:{variant}", d, s.name, expected))
+            run_engine_controls(self, cases)
 
     def test_judgment_catches_deliberate_mismatches_and_passes_repaired_controls(self):
         cases = [
-            (1, {"result": "error", "violated": None, "distinct": 2, "generated": 2, "depth": 2, "exit": 255},
+            (2, {"result": "error", "violated": None, "distinct": 2, "generated": 2, "depth": 2, "exit": 255},
              {"result": "error", "violated": None, "distinct": 1, "generated": 1, "depth": 2, "exit": 255}),
             (14, {"result": "error", "violated": None, "distinct": 1, "generated": 1, "depth": 1, "exit": 10},
              {"result": "success", "violated": None, "distinct": 2, "generated": 2, "depth": 1, "exit": 0}),
@@ -457,7 +616,7 @@ class AdversarialFamilies(unittest.TestCase):
                     self.assertEqual(res["status"], expected, (index, got_body, res))
 
     def test_init_race_probe_keeps_the_documented_tlc_replay_difference_known(self):
-        spec = fs_generation.SpecGen(17, 97).spec()
+        spec = probe_spec(17, "temporal_partiality", "race_init_tableau_before_inv")
         text = "\n".join(fs_render.render(spec))
         self.assertIn("Live ==", text)
         tlc_out = "While working on the initial state:\nv = 1\n"
@@ -482,7 +641,7 @@ class UnionProbeOutcome(unittest.TestCase):
         return {"result": "success", "distinct": 2, "generated": 2, "depth": 2, "exit": 0, "out": "", "wall": 0.1}
 
     def check(self, got):
-        s = fs_generation.SpecGen(17, 41).spec()
+        s = probe_spec(17, "infinite_fn_isfiniteset", "is_finite_set_union_rhs")
         self.assertEqual(s.features["infinite_fn_isfiniteset"], "is_finite_set_union_rhs")
 
         def run(_binary, _d, _name, mode, _timeout, *_args, **_kwargs):
