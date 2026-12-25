@@ -48,6 +48,9 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<LoadOutcome, ExitCod
         out::error(code::GENERAL, "Parsing or semantic analysis failed.");
         ExitCode::from(EXIT_SETUP_ERROR)
     })?;
+    for w in prog.take_warnings() {
+        out::warning(code::GENERAL, &w.to_string());
+    }
     let cfg_text = tlx_front::cfg::read_cfg_text(&cfg_path).map_err(|e| {
         out::error(code::GENERAL, &format!("cannot read {}: {e}", cfg_path.display()));
         ExitCode::from(EXIT_SETUP_ERROR)

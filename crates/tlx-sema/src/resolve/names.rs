@@ -4,9 +4,12 @@
 //!   RECURSIVE declaration, whose definition must follow at the same level);
 //! - a module cannot define a name twice, redefine a built-in, or define a
 //!   name it imports; a parameter, bound variable or LET definition cannot
-//!   shadow a name in scope ("Multiply-defined symbol"). Conflicting imports
-//!   of the same kind and arity are only a warning in SANY: the first one
-//!   is kept (and the resolver does the same);
+//!   shadow a name in scope ("Multiply-defined symbol"). A duplicate
+//!   module-level declaration of the same kind and arity (VARIABLE, CONSTANT,
+//!   named INSTANCE, THEOREM/ASSUME, or RECURSIVE) or conflicting imports of
+//!   the same shape are only a warning in SANY: the first one is kept (and the
+//!   resolver does the same); operator and function definitions remain hard
+//!   errors;
 //! - operators are applied to the right number of arguments, operator
 //!   arguments are operators of the right arity, and only declared
 //!   CONSTANTs/VARIABLEs are substituted (each once) by INSTANCE ... WITH;
@@ -22,7 +25,7 @@ use tlx_front::ast::{self, Span};
 
 mod proofs;
 
-use super::{err, ModIdx, Program};
+use super::{err, merge_exported_qualified, merge_qualified_slot, ModIdx, Program, QualifiedSlot};
 use crate::builtins::Builtin;
 
 /// The identity of a module-level symbol: the same definition imported
@@ -68,6 +71,9 @@ pub(super) struct Entry {
     pub(super) params: Arc<[usize]>,
     pub(super) span: Span,
     pub(super) module: Arc<str>,
+    /// For a named INSTANCE: its exported definitions under qualified paths
+    /// (`J!K!Op`), keyed by path segments and retaining winner visibility.
+    pub(super) qualified: Option<Arc<HashMap<Vec<Arc<str>>, QualifiedSlot<Entry>>>>,
 }
 
 impl Entry {
@@ -75,6 +81,25 @@ impl Entry {
         let kind = |k: Kind| if let Kind::Fn(_) = k { Kind::Op } else { k };
         kind(self.kind) == kind(o.kind) && self.arity == o.arity
     }
+
+    fn is_decl_entry(&self) -> bool {
+        matches!(self.kind, Kind::Constant | Kind::Variable)
+    }
+
+    fn shallow(&self) -> Entry {
+        let mut e = self.clone();
+        e.qualified = None;
+        e
+    }
+}
+
+fn qualified_label(prefix: &str, path: &[Arc<str>]) -> String {
+    let mut label = prefix.to_string();
+    for segment in path {
+        label.push('!');
+        label.push_str(segment);
+    }
+    label
 }
 
 #[derive(Clone, Default)]
@@ -116,6 +141,7 @@ fn builtin_entry(name: &str) -> Option<Entry> {
         params: vec![0; arity.unwrap_or(0)].into(),
         span: Span::default(),
         module: "--TLA+ BUILTINS--".into(),
+        qualified: None,
     })
 }
 
@@ -127,6 +153,7 @@ pub(super) fn op_def_entry(od: &ast::OpDef, origin: Origin, module: &Arc<str>) -
         params: od.params.iter().map(|p| p.arity).collect(),
         span: od.name.span,
         module: module.clone(),
+        qualified: None,
     }
 }
 
@@ -140,7 +167,15 @@ pub(super) fn fn_def_entry(fd: &ast::FnDef, origin: Origin, module: &Arc<str>) -
             ast::BoundVars::Tuple(_) => 1,
         })
         .sum();
-    Entry { origin, kind: Kind::Fn(nvars), arity: Some(0), params: Arc::new([]), span: fd.name.span, module: module.clone() }
+    Entry {
+        origin,
+        kind: Kind::Fn(nvars),
+        arity: Some(0),
+        params: Arc::new([]),
+        span: fd.name.span,
+        module: module.clone(),
+        qualified: None,
+    }
 }
 
 /// The origin of the name of `Module::proofs[j]` of module `m`.
@@ -149,7 +184,7 @@ fn proof_origin(m: ModIdx, j: usize) -> Origin {
 }
 
 pub(super) fn simple_entry(kind: Kind, arity: usize, span: Span, origin: Origin, module: &Arc<str>) -> Entry {
-    Entry { origin, kind, arity: Some(arity), params: vec![0; arity].into(), span, module: module.clone() }
+    Entry { origin, kind, arity: Some(arity), params: vec![0; arity].into(), span, module: module.clone(), qualified: None }
 }
 
 pub(super) fn instance_entry(inst: &ast::Instance, span: Span, origin: Origin, module: &Arc<str>) -> Entry {
@@ -160,6 +195,7 @@ pub(super) fn instance_entry(inst: &ast::Instance, span: Span, origin: Origin, m
         params: inst.params.iter().map(|p| p.arity).collect(),
         span,
         module: module.clone(),
+        qualified: None,
     }
 }
 
@@ -214,6 +250,10 @@ impl Program {
 impl Checker<'_> {
     pub(super) fn error(&mut self, span: Span, msg: String) {
         self.p.errors.push(err(span, msg));
+    }
+
+    pub(super) fn warn(&mut self, span: Span, msg: String) {
+        self.p.warn(span, msg);
     }
 
     pub(super) fn mod_name(&self, m: ModIdx) -> Arc<str> {
@@ -322,6 +362,40 @@ impl Checker<'_> {
     // ------------------------------------------------------------------
     // exports
 
+    /// The definitions exported by the module instantiated by `inst`, under
+    /// its qualified paths; declarations are kept as diagnostic fallbacks.
+    fn qualified_exports_of_instance(
+        &mut self,
+        m: ModIdx,
+        inst: &ast::Instance,
+        public: bool,
+    ) -> Arc<HashMap<Vec<Arc<str>>, QualifiedSlot<Entry>>> {
+        let mut out = HashMap::new();
+        if let Some(t) = self.instance_target(m, inst) {
+            let exports = self.exports_of(t);
+            for (n, e) in exports.iter() {
+                merge_qualified_slot(&mut out, vec![n.clone()], QualifiedSlot { value: e.shallow(), public }, Entry::is_decl_entry);
+                if let Some(qmap) = e.qualified.as_ref() {
+                    merge_exported_qualified(&mut out, qmap, public, &Entry::is_decl_entry, |path, entry| {
+                        let mut full = Vec::with_capacity(path.len() + 1);
+                        full.push(n.clone());
+                        full.extend_from_slice(path);
+                        (full, entry.shallow())
+                    });
+                }
+            }
+        }
+        Arc::new(out)
+    }
+
+    /// Push an exported entry, keeping the first unqualified binding. Qualified
+    /// maps are assembled separately with visibility and attached afterwards.
+    fn push_export(&mut self, out: &mut Vec<(Arc<str>, Entry)>, n: &Arc<str>, e: Entry) {
+        if !out.iter().any(|(x, _)| x == n) {
+            out.push((n.clone(), e));
+        }
+    }
+
     /// The names module `m` exports to a module extending it, in order.
     fn exports_of(&mut self, m: ModIdx) -> Arc<Vec<(Arc<str>, Entry)>> {
         if let Some(e) = self.exports.get(&m) {
@@ -331,16 +405,18 @@ impl Checker<'_> {
         let ast = self.p.mods[m].ast.clone();
         let mname = self.mod_name(m);
         let mut out: Vec<(Arc<str>, Entry)> = Vec::new();
-        let push = |out: &mut Vec<(Arc<str>, Entry)>, n: &Arc<str>, e: Entry| {
-            // The first of conflicting imports is kept.
-            if !out.iter().any(|(x, _)| x == n) {
-                out.push((n.clone(), e));
-            }
-        };
+        let mut qualified_by_name: HashMap<Arc<str>, HashMap<Vec<Arc<str>>, QualifiedSlot<Entry>>> = HashMap::new();
         for e in &ast.extends {
             if let Some(em) = self.find(e) {
-                for (n, x) in self.exports_of(em).iter() {
-                    push(&mut out, n, x.clone());
+                let exports = self.exports_of(em);
+                for (n, x) in exports.iter() {
+                    if matches!(x.kind, Kind::Instance) {
+                        if let Some(qmap) = x.qualified.as_ref() {
+                            let dest = qualified_by_name.entry(n.clone()).or_default();
+                            self.merge_qualified_from(n, dest, qmap, true, Some(true));
+                        }
+                    }
+                    self.push_export(&mut out, n, x.shallow());
                 }
             }
         }
@@ -349,37 +425,59 @@ impl Checker<'_> {
             match u {
                 ast::Unit::Constants(ds) => {
                     for (k, d) in ds.iter().enumerate() {
-                        push(&mut out, &d.name.name, simple_entry(Kind::Constant, d.arity, d.name.span, o(k), &mname));
+                        self.push_export(&mut out, &d.name.name, simple_entry(Kind::Constant, d.arity, d.name.span, o(k), &mname));
                     }
                 }
                 ast::Unit::Variables(vs) => {
                     for (k, v) in vs.iter().enumerate() {
-                        push(&mut out, &v.name, simple_entry(Kind::Variable, 0, v.span, o(k), &mname));
+                        self.push_export(&mut out, &v.name, simple_entry(Kind::Variable, 0, v.span, o(k), &mname));
                     }
                 }
-                ast::Unit::OpDef(od) if !od.local => push(&mut out, &od.name.name, op_def_entry(od, o(0), &mname)),
-                ast::Unit::FnDef(fd) if !fd.local => push(&mut out, &fd.name.name, fn_def_entry(fd, o(0), &mname)),
-                ast::Unit::Instance(inst) if !inst.local => match &inst.name {
-                    Some(n) => push(&mut out, &n.name, instance_entry(inst, n.span, o(0), &mname)),
+                ast::Unit::OpDef(od) if !od.local => self.push_export(&mut out, &od.name.name, op_def_entry(od, o(0), &mname)),
+                ast::Unit::FnDef(fd) if !fd.local => self.push_export(&mut out, &fd.name.name, fn_def_entry(fd, o(0), &mname)),
+                ast::Unit::Instance(inst) => match &inst.name {
+                    Some(n) => {
+                        let qmap = self.qualified_exports_of_instance(m, inst, !inst.local);
+                        let dest = qualified_by_name.entry(n.name.clone()).or_default();
+                        self.merge_qualified_from(&n.name, dest, &qmap, false, None);
+                        if !inst.local {
+                            self.push_export(&mut out, &n.name, instance_entry(inst, n.span, o(0), &mname));
+                        }
+                    }
                     None => {
                         if let Some(t) = self.instance_target(m, inst) {
-                            for (n, x) in self.exports_of(t).iter() {
-                                if !matches!(x.kind, Kind::Constant | Kind::Variable) {
-                                    push(&mut out, n, x.clone());
+                            let exports = self.exports_of(t);
+                            for (n, x) in exports.iter() {
+                                if matches!(x.kind, Kind::Instance) {
+                                    if let Some(qmap) = x.qualified.as_ref() {
+                                        let dest = qualified_by_name.entry(n.clone()).or_default();
+                                        self.merge_qualified_from(n, dest, qmap, true, Some(!inst.local));
+                                    }
+                                }
+                                if !inst.local && !matches!(x.kind, Kind::Constant | Kind::Variable) {
+                                    self.push_export(&mut out, n, x.shallow());
                                 }
                             }
                         }
                     }
                 },
                 ast::Unit::Assume { name: Some(n), .. } | ast::Unit::Theorem { name: n, .. } => {
-                    push(&mut out, &n.name, simple_entry(Kind::Theorem, 0, n.span, o(0), &mname))
+                    self.push_export(&mut out, &n.name, simple_entry(Kind::Theorem, 0, n.span, o(0), &mname))
                 }
                 _ => {}
             }
         }
         for (j, (_, pu)) in ast.proofs.iter().enumerate() {
             if let ast::ProofUnit::Theorem { name: Some(n), stmt: ast::Stmt::AssumeProve(_), .. } = pu {
-                push(&mut out, &n.name, simple_entry(Kind::Theorem, 0, n.span, proof_origin(m, j), &mname))
+                self.push_export(&mut out, &n.name, simple_entry(Kind::Theorem, 0, n.span, proof_origin(m, j), &mname))
+            }
+        }
+        for (n, qmap) in qualified_by_name {
+            let public: HashMap<Vec<Arc<str>>, QualifiedSlot<Entry>> = qmap.into_iter().filter(|(_, slot)| slot.public).collect();
+            if let Some((_, entry)) = out.iter_mut().find(|(x, _)| *x == n) {
+                if matches!(entry.kind, Kind::Instance) {
+                    entry.qualified = (!public.is_empty()).then(|| Arc::new(public));
+                }
             }
         }
         let out = Arc::new(out);
@@ -406,6 +504,62 @@ impl Checker<'_> {
             format!("Multiple declarations or definitions for symbol {name}.  \nThis duplicates the one at {}.", pos(old.span, &old.module))
         };
         self.error(new.span, msg);
+    }
+
+    fn duplicate_warning(&mut self, name: &str, old: &Entry, new: &Entry) {
+        let msg = format!(
+            "Multiple declarations or definitions for symbol {name}.  \nThis duplicates the one at {}.",
+            pos(old.span, &old.module)
+        );
+        self.warn(new.span, msg);
+    }
+
+    fn merge_shape_slot(
+        &mut self,
+        prefix: &str,
+        dest: &mut HashMap<Vec<Arc<str>>, QualifiedSlot<Entry>>,
+        path: Vec<Arc<str>>,
+        slot: QualifiedSlot<Entry>,
+    ) {
+        if let Some(existing) = dest.get(&path) {
+            if !existing.value.is_decl_entry() && !slot.value.is_decl_entry() && !existing.value.same_shape(&slot.value) {
+                let label = qualified_label(prefix, &path);
+                self.conflict(&label, &existing.value, &slot.value);
+                return;
+            }
+        }
+        merge_qualified_slot(dest, path, slot, Entry::is_decl_entry);
+    }
+
+    fn merge_qualified_from(
+        &mut self,
+        prefix: &str,
+        dest: &mut HashMap<Vec<Arc<str>>, QualifiedSlot<Entry>>,
+        from: &HashMap<Vec<Arc<str>>, QualifiedSlot<Entry>>,
+        filter_public: bool,
+        public_override: Option<bool>,
+    ) {
+        for (path, slot) in from {
+            if filter_public && !slot.public {
+                continue;
+            }
+            let public = public_override.unwrap_or(slot.public);
+            self.merge_shape_slot(prefix, dest, path.clone(), QualifiedSlot { value: slot.value.shallow(), public });
+        }
+    }
+
+    /// Check a duplicate named instance's exported qualified names against the
+    /// first binding already recorded for each qualified path; incompatible
+    /// shapes are hard errors, matching SANY's symbol table.
+    fn merge_instance_qualified(&mut self, inst_name: &str, old: &mut Entry, new: &Entry) {
+        let Some(new_q) = new.qualified.clone() else { return };
+        let Some(old_q) = old.qualified.clone() else {
+            old.qualified = Some(new_q);
+            return;
+        };
+        let mut merged = (*old_q).clone();
+        self.merge_qualified_from(inst_name, &mut merged, &new_q, false, None);
+        old.qualified = Some(Arc::new(merged));
     }
 
     /// Bind a name defined or declared by the current module (or a LET).
@@ -437,7 +591,23 @@ impl Checker<'_> {
                         self.error(e.span, format!("Definition of {name} has different arity than its RECURSIVE declaration."));
                     }
                 }
-            } else if local || old.origin != e.origin {
+            } else if !local
+                && old.same_shape(&e)
+                && (matches!(e.kind, Kind::Variable | Kind::Constant | Kind::Instance | Kind::Theorem)
+                    || (matches!(e.origin, Origin::Recursive(..)) && matches!(old.origin, Origin::Recursive(..))))
+            {
+                if old.origin != e.origin {
+                    self.duplicate_warning(name, &old, &e);
+                }
+                if matches!(e.kind, Kind::Instance) {
+                    if let Some(old_slot) = sc.module.get_mut(name) {
+                        self.merge_instance_qualified(name, old_slot, &e);
+                    }
+                }
+                return;
+            } else if !local && old.origin == e.origin {
+                return;
+            } else {
                 self.conflict(name, &old, &e);
                 return;
             }
@@ -458,8 +628,17 @@ impl Checker<'_> {
     /// (the first one is kept).
     fn bind_import(&mut self, sc: &mut NameScope, name: &Arc<str>, e: Entry) {
         if let Some(old) = sc.module.get(name).cloned() {
-            if old.origin != e.origin && !old.same_shape(&e) {
-                self.conflict(name, &old, &e);
+            if old.origin != e.origin {
+                if !old.same_shape(&e) {
+                    self.conflict(name, &old, &e);
+                } else {
+                    self.duplicate_warning(name, &old, &e);
+                    if matches!(e.kind, Kind::Instance) {
+                        if let Some(old_slot) = sc.module.get_mut(name) {
+                            self.merge_instance_qualified(name, old_slot, &e);
+                        }
+                    }
+                }
             }
             return;
         }
@@ -526,7 +705,9 @@ impl Checker<'_> {
                     for (k, d) in ds.iter().enumerate() {
                         let e = Entry { origin: Origin::Recursive(m, ui, k), ..simple_entry(Kind::Op, d.arity, d.name.span, o(k), &mname) };
                         self.bind_own(&mut sc, &d.name.name, e, false);
-                        pending.push((d.name.name.clone(), d.name.span));
+                        if !pending.iter().any(|(n, _)| *n == d.name.name) {
+                            pending.push((d.name.name.clone(), d.name.span));
+                        }
                     }
                 }
                 ast::Unit::OpDef(od) => {
@@ -544,7 +725,8 @@ impl Checker<'_> {
                     self.instance(&mut sc, m, inst);
                     match &inst.name {
                         Some(n) => {
-                            let e = instance_entry(inst, n.span, o(0), &mname);
+                            let mut e = instance_entry(inst, n.span, o(0), &mname);
+                            e.qualified = Some(self.qualified_exports_of_instance(m, inst, !inst.local));
                             self.bind_own(&mut sc, &n.name, e, false);
                         }
                         None => {

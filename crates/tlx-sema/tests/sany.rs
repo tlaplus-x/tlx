@@ -3,6 +3,7 @@
 //! must load. Expected messages were checked against SANY
 //! (tla2sany.SANY from third_party/tla2tools.jar).
 
+use tlx_sema::hir::{ConstId, DefKind, ExprKind, RootSymbol};
 use tlx_sema::Program;
 
 /// Write the modules into a fresh directory and load the first one.
@@ -10,6 +11,25 @@ fn load(mods: &[(&str, &str)]) -> Result<Program, Vec<String>> {
     let dir = tlx_testkit::TempDir::new("sany");
     let root = dir.write_modules(mods);
     Program::load(&root, &[]).map_err(|es| es.into_iter().map(|e| e.message).collect())
+}
+
+/// Like `load`, keeping the resolved warnings too.
+fn load_warnings(mods: &[(&str, &str)]) -> (Program, Vec<String>) {
+    let dir = tlx_testkit::TempDir::new("sany-warn");
+    let root = dir.write_modules(mods);
+    match Program::load(&root, &[]) {
+        Ok(mut p) => {
+            p.resolve_all_root();
+            let warnings = p.warnings().iter().map(|w| w.to_string()).collect();
+            (p, warnings)
+        }
+        Err(es) => panic!("load failed: {es:?}"),
+    }
+}
+
+fn def_is_bool(p: &mut Program, name: &str, want: bool) -> bool {
+    let Some(RootSymbol::Def(d)) = p.lookup_root(name) else { return false };
+    matches!(&p.defs[d.idx()].kind, DefKind::Op(e) if matches!(&*e.kind, ExprKind::Bool(b) if *b == want))
 }
 
 /// A module `M` with `EXTENDS Naturals`, `VARIABLE x` and the given body.
@@ -555,4 +575,141 @@ fn unused_let_level_constraints() {
     let ok_unused_leibniz =
         "---- MODULE M ----\nVARIABLE x\nOp(a) == LET Unused == a' IN TRUE\nINSTANCE C WITH F <- Op\nInit == x = 0\nNext == x' = x /\\ Check\n====\n";
     assert!(load(&[("M", ok_unused_leibniz), ("C", cmod)]).is_ok(), "unused LET priming `a` must not reject Leibniz INSTANCE substitution");
+}
+
+#[test]
+fn duplicate_declarations_warn_and_deduplicate() {
+    let (p, ws) = load_warnings(&[("M", "---- MODULE M ----\nVARIABLE x\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n")]);
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert!(ws[0].contains("Multiple declarations or definitions for symbol x."), "{ws:?}");
+    assert!(ws[0].contains("This duplicates the one at line 2, col 10 of module M."), "{ws:?}");
+    assert_eq!(p.vars.len(), 1);
+    assert_eq!(&*p.vars[0].name, "x");
+
+    let (mut p, ws) = load_warnings(&[("M", "---- MODULE M ----\nCONSTANT c\nCONSTANT c\n====\n")]);
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert!(ws[0].contains("Multiple declarations or definitions for symbol c."), "{ws:?}");
+    assert_eq!(p.consts.len(), 1);
+    assert_eq!(p.tlc_constant_defn_order(), vec![RootSymbol::Const(ConstId(0))]);
+
+    // Redeclaring a variable imported by EXTENDS warns and keeps the first VarId.
+    let sub = "---- MODULE SubVar ----\nVARIABLE a\n====\n";
+    let root = "---- MODULE M ----\nEXTENDS SubVar\nVARIABLES b, a\nInit == a = 0 /\\ b = 0\nNext == UNCHANGED <<a, b>>\n====\n";
+    let (p, ws) = load_warnings(&[("M", root), ("SubVar", sub)]);
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert!(ws[0].contains("Multiple declarations or definitions for symbol a."), "{ws:?}");
+    assert_eq!(p.vars.iter().map(|v| v.name.as_ref()).collect::<Vec<_>>(), ["a", "b"]);
+
+    // A duplicate RECURSIVE declaration warns and still completes with one definition.
+    let (mut p, ws) = load_warnings(&[(
+        "M",
+        "---- MODULE M ----\nEXTENDS Naturals\nRECURSIVE F(_)\nRECURSIVE F(_)\nF(n) == IF n = 0 THEN 0 ELSE F(n - 1)\nA == F(2)\n====\n",
+    )]);
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert!(ws[0].contains("Multiple declarations or definitions for symbol F."), "{ws:?}");
+    assert!(matches!(p.lookup_root("F"), Some(RootSymbol::Def(_))));
+
+    // Duplicate named THEOREM and ASSUME warn; the first body remains bound.
+    let (mut p, ws) = load_warnings(&[("M", "---- MODULE M ----\nTHEOREM T == TRUE\nTHEOREM T == FALSE\nA == T\n====\n")]);
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert!(ws[0].contains("Multiple declarations or definitions for symbol T."), "{ws:?}");
+    assert!(def_is_bool(&mut p, "T", true));
+
+    let (mut p, ws) = load_warnings(&[("M", "---- MODULE M ----\nASSUME A == TRUE\nASSUME A == FALSE\nB == A\n====\n")]);
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert!(ws[0].contains("Multiple declarations or definitions for symbol A."), "{ws:?}");
+    assert!(def_is_bool(&mut p, "A", true));
+    assert_eq!(p.assumes.len(), 2, "both ASSUME bodies are still checked");
+
+    // Duplicate named INSTANCE warns and keeps the first.
+    let sub1 = "---- MODULE Sub1 ----\nCONSTANT k\nV == k\n====\n";
+    let sub2 = "---- MODULE Sub2 ----\nCONSTANT k\nV == k\n====\n";
+    let root = "---- MODULE M ----\nVARIABLE x\nI == INSTANCE Sub1 WITH k <- 1\nI == INSTANCE Sub2 WITH k <- 2\nA == I!V\n====\n";
+    let (_, ws) = load_warnings(&[("M", root), ("Sub1", sub1), ("Sub2", sub2)]);
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert!(ws[0].contains("Multiple declarations or definitions for symbol I."), "{ws:?}");
+
+    // Duplicate declarations inside an instantiated module are deduplicated too.
+    let sub = "---- MODULE SubDup ----\nCONSTANT k\nVARIABLE v\nCONSTANT k\nVARIABLE v\nVal == v' = k\n====\n";
+    let root = "---- MODULE M ----\nVARIABLE x\nI == INSTANCE SubDup WITH v <- x, k <- 0\nA == I!Val\n====\n";
+    let (p, ws) = load_warnings(&[("M", root), ("SubDup", sub)]);
+    assert_eq!(ws.len(), 2, "{ws:?}");
+    assert!(ws.iter().any(|w| w.contains("for symbol v.")), "{ws:?}");
+    assert!(ws.iter().any(|w| w.contains("for symbol k.")), "{ws:?}");
+    assert_eq!(p.vars.len(), 1);
+    assert_eq!(p.consts.len(), 0);
+}
+
+#[test]
+fn duplicate_instance_qualified_export_shapes_conflict() {
+    let first = "---- MODULE First ----\nLOCAL B == 1\nA == B\n====\n";
+    let public = "---- MODULE Public ----\nB == 2\nA(y) == y\n====\n";
+    let root = "---- MODULE M ----\nVARIABLE x\nJ == INSTANCE First\nJ == INSTANCE Public\nA == J!B\n====\n";
+    let es = load(&[("M", root), ("First", first), ("Public", public)]).err().expect("conflicting J!A arities must fail");
+    assert!(es.iter().any(|e| e.contains("Multiply-defined symbol 'J!A'")), "{es:?}");
+
+    let read = "---- MODULE Read ----\nA == 1\n====\n";
+    let write = "---- MODULE Write ----\nA(y) == y\n====\n";
+    let left = "---- MODULE Left ----\nK == INSTANCE Read\n====\n";
+    let right = "---- MODULE Right ----\nK == INSTANCE Write\n====\n";
+    let root = "---- MODULE M ----\nVARIABLE x\nJ == INSTANCE Left\nJ == INSTANCE Right\nInit == x = J!K!A\nNext == x' = x\n====\n";
+    let es = load(&[("M", root), ("Left", left), ("Right", right), ("Read", read), ("Write", write)])
+        .err()
+        .expect("conflicting nested J!K!A arities must fail");
+    assert!(es.iter().any(|e| e.contains("Multiply-defined symbol 'J!K!A'")), "{es:?}");
+
+    let alpha = "---- MODULE Alpha ----\nA == 0\n====\n";
+    let public = "---- MODULE Public ----\nB == 2\n====\n";
+    let left = "---- MODULE Left ----\nJ == INSTANCE Alpha\n====\n";
+    let right = "---- MODULE Right ----\nJ == INSTANCE Public\n====\n";
+    let both = "---- MODULE Both ----\nEXTENDS Left, Right\n====\n";
+    let other = "---- MODULE Other ----\nB(y) == y\n====\n";
+    let root = "---- MODULE M ----\nEXTENDS Both\nVARIABLE x\nJ == INSTANCE Other\nInit == x = 0\nNext == x' = x\n====\n";
+    let es = load(&[("M", root), ("Both", both), ("Left", left), ("Right", right), ("Alpha", alpha), ("Public", public), ("Other", other)])
+        .err()
+        .expect("re-exported J!B arity conflict must fail");
+    assert!(es.iter().any(|e| e.contains("Multiply-defined symbol 'J!B'")), "{es:?}");
+}
+
+#[test]
+fn duplicate_declaration_negative_controls() {
+    // Operator and function definitions, cross-kind and cross-arity collisions
+    // stay hard semantic errors (exit 150), not warnings.
+    rejects("F[i \\in {1}] == i\nF[i \\in {1}] == i + 1", "Multiple declarations or definitions for symbol F.");
+    rejects("CONSTANT c(_)\nCONSTANT c", "Multiply-defined symbol 'c'");
+    rejects("CONSTANT c\nCONSTANT c(_)", "Multiply-defined symbol 'c'");
+    rejects("CONSTANT x", "Multiply-defined symbol 'x'");
+    rejects("VARIABLE x\nRECURSIVE x", "Multiply-defined symbol 'x'");
+    rejects("x == 1", "Multiply-defined symbol 'x'");
+    let m = "---- MODULE M ----\nCONSTANT x\nVARIABLE x\n====\n";
+    let es = load(&[("M", m)]).err().expect("CONSTANT x then VARIABLE x must fail");
+    assert!(es.iter().any(|e| e.contains("Multiply-defined symbol 'x'")), "{es:?}");
+    let sub = "---- MODULE Sub ----\nS == 1\n====\n";
+    let root = "---- MODULE M ----\nEXTENDS Sub\nS == 2\n====\n";
+    let es = load(&[("M", root), ("Sub", sub)]).err().expect("redefining an imported operator must fail");
+    assert!(es.iter().any(|e| e.contains("Multiple declarations or definitions for symbol S.")), "{es:?}");
+}
+
+#[test]
+fn syntactic_perturbation_duplicate_variables() {
+    let (p, ws) =
+        load_warnings(&[("M", "---- MODULE M ----\nVARIABLES a, b, a\nInit == a = 0 /\\ b = 0\nNext == UNCHANGED <<a, b>>\n====\n")]);
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert!(ws[0].contains("Multiple declarations or definitions for symbol a."), "{ws:?}");
+    assert_eq!(p.vars.iter().map(|v| v.name.as_ref()).collect::<Vec<_>>(), ["a", "b"]);
+
+    let base = "---- MODULE Base ----\nVARIABLE v\n====\n";
+    let left = "---- MODULE Left ----\nEXTENDS Base\n====\n";
+    let right = "---- MODULE Right ----\nEXTENDS Base\n====\n";
+    let top = "---- MODULE Top ----\nEXTENDS Left, Right\nInit == v = 0\nNext == v' = v\n====\n";
+    let (p, ws) = load_warnings(&[("Top", top), ("Left", left), ("Right", right), ("Base", base)]);
+    assert!(ws.is_empty(), "a diamond of the same origin is silent: {ws:?}");
+    assert_eq!(p.vars.len(), 1);
+
+    let left = "---- MODULE Left ----\nVARIABLE v\n====\n";
+    let right = "---- MODULE Right ----\nVARIABLE v\n====\n";
+    let (p, ws) = load_warnings(&[("Top", top), ("Left", left), ("Right", right)]);
+    assert_eq!(ws.len(), 1, "distinct origins warn once: {ws:?}");
+    assert!(ws[0].contains("Multiple declarations or definitions for symbol v."), "{ws:?}");
+    assert_eq!(p.vars.len(), 1, "the duplicate variable must not allocate a second state slot");
 }

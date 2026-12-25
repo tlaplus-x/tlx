@@ -1,11 +1,12 @@
 //! Operator applications: plain and instance-qualified names, and the
 //! substitution of instantiated modules' declarations.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use tlx_front::ast::{self, Span};
 
-use super::{CtxId, DefSrc, DefState, DefUnit, Env, LocalBinding, ModIdx, Program, Sym, ROOT_CTX};
+use super::{CtxId, DefSrc, DefState, DefUnit, Env, LocalBinding, ModIdx, Program, QualifiedBinding, QualifiedSlot, Sym, ROOT_CTX};
 use crate::builtins::Builtin;
 use crate::hir::*;
 
@@ -548,73 +549,40 @@ impl Program {
         Ok(Expr::new(ExprKind::Lambda { params, body }, span))
     }
 
-    /// Resolve `I1(a1)!...!In(an)!name(args)` (plus selectors `path`).
-    #[allow(clippy::too_many_arguments)] // the argument set of the hot-path/dispatch signature; a bundling struct would only rename them
-    fn qualified_appl(
+    /// Look up a qualified binding for `full_path` (segments after the
+    /// top-level instance name) in `map`. A definition can terminate the path
+    /// early, with the remaining components forming selector labels.
+    fn lookup_qualified_binding(
+        map: &HashMap<Vec<Arc<str>>, QualifiedSlot<QualifiedBinding>>,
+        full_path: &[Arc<str>],
+    ) -> Option<(QualifiedBinding, usize)> {
+        if let Some(slot) = map.get(full_path) {
+            return Some((slot.value.clone(), full_path.len()));
+        }
+        for k in (1..full_path.len()).rev() {
+            if let Some(slot) = map.get(&full_path[..k]) {
+                if matches!(slot.value.sym, Sym::Def(_)) {
+                    return Some((slot.value.clone(), k));
+                }
+            }
+        }
+        None
+    }
+
+    /// Assign arguments and contexts for the selected named-instance chain.
+    fn bind_qualified_chain(
         &mut self,
         env: &mut Env,
         prefix: &[ast::NamePrefix],
-        name: &ast::Ident,
-        args: &[ast::Expr],
-        path: &[ast::Selector],
-        op_arg: bool,
+        binding: &QualifiedBinding,
+        bare_op_arg: bool,
         span: Span,
-    ) -> Result<Expr, ()> {
-        let path_has_args = path.iter().any(|s| matches!(s, ast::Selector::Args(a) | ast::Selector::Label(_, a) if !a.is_empty()));
-        let bare_op_arg = op_arg && args.is_empty() && !path_has_args && prefix.iter().all(|p| p.args.is_empty());
-        // Walk the instance path, collecting instance arguments (or, for a bare
-        // qualified operator argument such as `S!Read`, `S!Pair`, or
-        // `S!Read!HERE`, binding fresh locals for the unapplied prefix formals
-        // in order and routing them through the exact same context transitions).
+    ) -> Result<(Vec<Expr>, Vec<LocalId>), ()> {
         let mut inst_args = env.inst_args.clone();
         let mut path_locals: Vec<LocalId> = Vec::new();
-        let (mut ctx, mut module) = (env.ctx, env.module);
-        for (pi, p) in prefix.iter().enumerate() {
-            // Only the first component can be a LET-bound name.
-            let local = if pi == 0 { env.local(&p.name.name).cloned() } else { None };
-            let found = match local {
-                Some(LocalBinding::Instance(iid)) => Ok(iid),
-                Some(LocalBinding::LetDef(d)) => Err(Some(d)),
-                Some(_) => Err(None),
-                None => {
-                    let sc = self.scope(ctx, module);
-                    match self.scopes[sc].names.get(&p.name.name).copied() {
-                        Some(Sym::Instance(iid)) => Ok(iid),
-                        Some(Sym::Def(d)) => Err(Some(d)),
-                        _ => Err(None),
-                    }
-                }
-            };
-            let iid = match found {
-                Ok(iid) => iid,
-                Err(Some(d)) => {
-                    // `D(a)!lab1!lab2...`: the remaining names are labels in D.
-                    let last = ast::NamePrefix { name: name.clone(), args: args.to_vec() };
-                    let mut sels: Vec<ast::Selector> = Vec::new();
-                    for q in prefix[pi + 1..].iter().chain(std::iter::once(&last)) {
-                        sels.push(ast::Selector::Label(q.name.clone(), q.args.clone()));
-                    }
-                    sels.extend(path.iter().cloned());
-                    let d = if pi > 0 { self.qualified_def(d) } else { d };
-                    if bare_op_arg {
-                        let (sd, _) = self.select(env, d, &sels, true, span)?;
-                        return self.bare_qualified_op(sd, inst_args, path_locals, span);
-                    }
-                    let d_arities = self.def_param_arities(d);
-                    let a = self.arg_exprs_for(env, &p.args, &d_arities)?;
-                    if a.is_empty() && sels.iter().all(|s| matches!(s, ast::Selector::Label(_, sa) if sa.is_empty())) {
-                        if let Some(sel) = prefix[..pi].iter().find(|q| !q.args.is_empty()) {
-                            let (sd, _) = self.select(env, d, &sels, op_arg, span)?;
-                            if self.def_arity(sd) > 0 {
-                                return self.fail(sel.name.span, format!("Selector `{}' should not have argument(s).", sel.name.name));
-                            }
-                        }
-                    }
-                    return self.apply_qualified_def(env, d, inst_args, a, &sels, op_arg, span);
-                }
-                Err(None) => return self.fail(p.name.span, format!("`{}` is not a module instance", p.name.name)),
-            };
-            let Some((c, m)) = self.named_instance(iid) else { return Err(()) };
+        for (pi, p) in prefix.iter().take(binding.insts.len()).enumerate() {
+            let iid = binding.insts[pi];
+            let Some((c, _)) = self.named_instance(iid) else { return Err(()) };
             let params: Vec<usize> = self.insts[iid.0].ast.params.iter().map(|pr| pr.arity).collect();
             let keep = self.ctxs[self.insts[iid.0].ctx].inst_params.len();
             let a = if bare_op_arg {
@@ -638,19 +606,66 @@ impl Program {
                 }
                 a
             };
-            // Arguments for the new context: those of the context the instance was declared in, plus `a`.
             inst_args.truncate(keep);
             inst_args.extend(a);
             if c == ROOT_CTX {
                 inst_args.clear();
             }
-            ctx = c;
-            module = m;
         }
-        let sc = self.scope(ctx, module);
-        let Some(sym) = self.scopes[sc].names.get(&name.name).copied() else {
-            return self.fail(name.span, format!("unknown identifier `{}` in instance", name.name));
-        };
+        Ok((inst_args, path_locals))
+    }
+
+    /// Apply a resolved qualified binding (`binding.insts` selects each named
+    /// instance prefix; `consumed` is the number of path segments the binding
+    /// covers, less than `prefix.len()` when the path ends in a definition
+    /// followed by selector labels).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_qualified_binding(
+        &mut self,
+        env: &mut Env,
+        binding: QualifiedBinding,
+        consumed: usize,
+        prefix: &[ast::NamePrefix],
+        name: &ast::Ident,
+        args: &[ast::Expr],
+        path: &[ast::Selector],
+        op_arg: bool,
+        span: Span,
+        bare_op_arg: bool,
+    ) -> Result<Expr, ()> {
+        let full_len = prefix.len();
+        let instance_count = binding.insts.len();
+        debug_assert_eq!(instance_count, consumed, "qualified binding chain length");
+        let (inst_args, path_locals) = self.bind_qualified_chain(env, prefix, &binding, bare_op_arg, span)?;
+        if consumed < full_len {
+            let Sym::Def(d) = binding.sym else {
+                return self.fail(name.span, format!("unknown identifier `{}` in instance", name.name));
+            };
+            let def_prefix = &prefix[instance_count];
+            let last = ast::NamePrefix { name: name.clone(), args: args.to_vec() };
+            let mut sels: Vec<ast::Selector> = Vec::new();
+            for q in prefix[instance_count + 1..].iter().chain(std::iter::once(&last)) {
+                sels.push(ast::Selector::Label(q.name.clone(), q.args.clone()));
+            }
+            sels.extend(path.iter().cloned());
+            let d = self.qualified_def(d);
+            if bare_op_arg {
+                let (sd, _) = self.select(env, d, &sels, true, span)?;
+                return self.bare_qualified_op(sd, inst_args, path_locals, span);
+            }
+            let d_arities = self.def_param_arities(d);
+            let a = self.arg_exprs_for(env, &def_prefix.args, &d_arities)?;
+            if a.is_empty() && sels.iter().all(|s| matches!(s, ast::Selector::Label(_, sa) if sa.is_empty())) {
+                if let Some(sel) = prefix[..instance_count].iter().find(|q| !q.args.is_empty()) {
+                    let (sd, _) = self.select(env, d, &sels, op_arg, span)?;
+                    if self.def_arity(sd) > 0 {
+                        return self.fail(sel.name.span, format!("Selector `{}' should not have argument(s).", sel.name.name));
+                    }
+                }
+            }
+            return self.apply_qualified_def(env, d, inst_args, a, &sels, op_arg, span);
+        }
+        let sym = binding.sym;
         if !path.is_empty() && !matches!(sym, Sym::Def(_)) {
             return self.fail(name.span, format!("`{}` is not a definition (in a subexpression reference)", name.name));
         }
@@ -666,8 +681,6 @@ impl Program {
                     let (sd, _) = self.select(env, d, path, true, span)?;
                     return self.bare_qualified_op(sd, inst_args, path_locals, span);
                 }
-                // SANY rejects selector arguments on a qualified operator name
-                // used without its own arguments (e.g. `S(1)!Pair` as an operator).
                 if path.is_empty() && args.is_empty() && self.def_arity(d) > 0 {
                     if let Some(sel) = prefix.iter().find(|p| !p.args.is_empty()) {
                         return self.fail(sel.name.span, format!("Selector `{}' should not have argument(s).", sel.name.name));
@@ -682,6 +695,82 @@ impl Program {
                 self.fail(span, format!("Unknown operator: `{}'.", full.join("!")))
             }
             other => self.apply_sym(env, other, &name.name, args, span),
+        }
+    }
+
+    /// Apply `prefix[0]` as a definition with the remaining components as
+    /// label selectors (`D!lab!...`).
+    #[allow(clippy::too_many_arguments)]
+    fn apply_qualified_labels(
+        &mut self,
+        env: &mut Env,
+        d: DefId,
+        prefix: &[ast::NamePrefix],
+        name: &ast::Ident,
+        args: &[ast::Expr],
+        path: &[ast::Selector],
+        op_arg: bool,
+        span: Span,
+        bare_op_arg: bool,
+    ) -> Result<Expr, ()> {
+        let last = ast::NamePrefix { name: name.clone(), args: args.to_vec() };
+        let mut sels: Vec<ast::Selector> = Vec::new();
+        for q in prefix[1..].iter().chain(std::iter::once(&last)) {
+            sels.push(ast::Selector::Label(q.name.clone(), q.args.clone()));
+        }
+        sels.extend(path.iter().cloned());
+        let inst_args = env.inst_args.clone();
+        if bare_op_arg {
+            let (sd, _) = self.select(env, d, &sels, true, span)?;
+            return self.bare_qualified_op(sd, inst_args, Vec::new(), span);
+        }
+        let d_arities = self.def_param_arities(d);
+        let a = self.arg_exprs_for(env, &prefix[0].args, &d_arities)?;
+        self.apply_qualified_def(env, d, inst_args, a, &sels, op_arg, span)
+    }
+
+    /// Resolve `I1(a1)!...!In(an)!name(args)` (plus selectors `path`).
+    #[allow(clippy::too_many_arguments)] // the argument set of the hot-path/dispatch signature; a bundling struct would only rename them
+    fn qualified_appl(
+        &mut self,
+        env: &mut Env,
+        prefix: &[ast::NamePrefix],
+        name: &ast::Ident,
+        args: &[ast::Expr],
+        path: &[ast::Selector],
+        op_arg: bool,
+        span: Span,
+    ) -> Result<Expr, ()> {
+        let path_has_args = path.iter().any(|s| matches!(s, ast::Selector::Args(a) | ast::Selector::Label(_, a) if !a.is_empty()));
+        let bare_op_arg = op_arg && args.is_empty() && !path_has_args && prefix.iter().all(|p| p.args.is_empty());
+        let first = &prefix[0];
+        let full_path: Vec<Arc<str>> =
+            prefix.iter().skip(1).map(|p| p.name.name.clone()).chain(std::iter::once(name.name.clone())).collect();
+        match env.local(&first.name.name).cloned() {
+            Some(LocalBinding::Instance(iid)) => {
+                let map = self.instance_qualified_entries(iid);
+                let Some((binding, consumed)) = Self::lookup_qualified_binding(&map, &full_path) else {
+                    return self.fail(name.span, format!("unknown identifier `{}` in instance", name.name));
+                };
+                return self.apply_qualified_binding(env, binding, consumed, prefix, name, args, path, op_arg, span, bare_op_arg);
+            }
+            Some(LocalBinding::LetDef(d)) => {
+                return self.apply_qualified_labels(env, d, prefix, name, args, path, op_arg, span, bare_op_arg);
+            }
+            Some(_) => return self.fail(first.name.span, format!("`{}` is not a module instance", first.name.name)),
+            None => {}
+        }
+        let sc = self.scope(env.ctx, env.module);
+        match self.scopes[sc].names.get(&first.name.name).copied() {
+            Some(Sym::Instance(_)) => {
+                let map = self.scopes[sc].qualified.get(&first.name.name).cloned().unwrap_or_default();
+                let Some((binding, consumed)) = Self::lookup_qualified_binding(&map, &full_path) else {
+                    return self.fail(name.span, format!("unknown identifier `{}` in instance", name.name));
+                };
+                self.apply_qualified_binding(env, binding, consumed, prefix, name, args, path, op_arg, span, bare_op_arg)
+            }
+            Some(Sym::Def(d)) => self.apply_qualified_labels(env, d, prefix, name, args, path, op_arg, span, bare_op_arg),
+            _ => self.fail(first.name.span, format!("`{}` is not a module instance", first.name.name)),
         }
     }
 }

@@ -221,7 +221,10 @@ impl Program {
             if let ast::Unit::Constants(decls) = u {
                 for d in decls.iter().filter(|d| d.arity == 0) {
                     if let Some(Sym::Const(c)) = self.scopes[sc].names.get(&d.name.name) {
-                        out.push(RootSymbol::Const(*c));
+                        let sym = RootSymbol::Const(*c);
+                        if !out.contains(&sym) {
+                            out.push(sym);
+                        }
                     }
                 }
             }

@@ -85,7 +85,9 @@ impl super::names::Checker<'_> {
                             ..simple_entry(Kind::Op, d.arity, d.name.span, Origin::Local, &mname)
                         };
                         self.bind_own(sc, &d.name.name, e, true);
-                        pending.push((d.name.name.clone(), d.name.span));
+                        if !pending.iter().any(|(n, _)| *n == d.name.name) {
+                            pending.push((d.name.name.clone(), d.name.span));
+                        }
                     }
                 }
                 ast::Unit::OpDef(od) => {

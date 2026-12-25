@@ -21,6 +21,15 @@ fn check(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
     (out.code, out.text())
 }
 
+/// Like `check`, but in default mode and tier (no `-tlc -interp` injected).
+fn check_default(dir: &Path, args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
+    let mut cmd = tlx_testkit::tlx_default!();
+    cmd.args(["check", "Spec.tla", "-config", "Spec.cfg", "-workers", "1"]).args(args).dir(dir);
+    cmd.envs(env.iter().copied());
+    let out = cmd.run();
+    (out.code, out.text())
+}
+
 fn write_spec(dir: &Path, body: &str) {
     std::fs::write(dir.join("Spec.tla"), format!("---- MODULE Spec ----\n{body}\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n"))
         .unwrap();
@@ -124,4 +133,306 @@ fn classpath_finds_modules_that_are_not_built_in() {
     let (code, out) = check(&dir, &[], &[]);
     assert_ne!(code, 0, "{out}");
     assert!(out.contains("OnlyHere"), "{out}");
+}
+
+const DECL_DUPLICATE: &str = "---- MODULE Spec ----\nVARIABLE x\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n";
+const SIMPLE_CFG: &str = "INIT Init\nNEXT Next\n";
+
+#[track_caller]
+fn assert_decl_duplicate_run(out: &str, symbol: &str) {
+    assert!(out.contains("Warning:"), "{out}");
+    assert!(out.contains(&format!("Multiple declarations or definitions for symbol {symbol}.")), "{out}");
+    assert!(out.contains("2 states generated, 1 distinct states found"), "{out}");
+    assert!(out.contains("The depth of the complete state graph search is 1."), "{out}");
+}
+
+#[test]
+fn decl_duplicate_warns_and_deduplicates_in_every_tier() {
+    let dir = tlx_testkit::TempDir::with_spec("decl-duplicate", DECL_DUPLICATE, SIMPLE_CFG);
+    let (code, out) = check(&dir, &[], &[]);
+    assert_eq!(code, 0, "{out}");
+    assert_decl_duplicate_run(&out, "x");
+
+    let (code, out) = check(&dir, &["-compile"], &[]);
+    assert_eq!(code, 0, "{out}");
+    assert_decl_duplicate_run(&out, "x");
+    assert!(out.contains("compile: layout: 1 words"), "{out}");
+
+    let (code, out) = check(&dir, &["-compile"], &[("TLX_PARANOID", "1")]);
+    assert_eq!(code, 0, "{out}");
+    assert_decl_duplicate_run(&out, "x");
+    assert!(out.contains("compile: layout: 1 words"), "{out}");
+
+    let (code, out) = check_default(&dir, &[], &[]);
+    assert_eq!(code, 0, "{out}");
+    assert_decl_duplicate_run(&out, "x");
+    assert!(out.contains("compile: layout: 1 words"), "{out}");
+
+    let (code, out) = check(&dir, &["-nowarning"], &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("Warning:"), "{out}");
+    assert!(!out.contains("Multiple declarations or definitions for symbol x."), "{out}");
+    let (code, out) = check_default(&dir, &["-nowarning"], &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("Warning:"), "{out}");
+    assert!(!out.contains("Multiple declarations or definitions for symbol x."), "{out}");
+}
+
+#[test]
+fn duplicate_declarations_accept_cfg_bindings_and_preserve_assumptions() {
+    let spec = "---- MODULE Spec ----\nCONSTANT c\nCONSTANT c\nVARIABLE x\nInit == x = c\nNext == x' = x\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-const", spec, "INIT Init\nNEXT Next\nCONSTANT c = 7\n");
+    let (code, out) = check(&dir, &[], &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Multiple declarations or definitions for symbol c."), "{out}");
+
+    let spec = "---- MODULE Spec ----\nCONSTANT F(_)\nCONSTANT F(_)\nId(v) == v\nVARIABLE x\nInit == x = F(3)\nNext == x' = x\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-const-op", spec, "INIT Init\nNEXT Next\nCONSTANT F <- Id\n");
+    let (code, out) = check(&dir, &[], &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Multiple declarations or definitions for symbol F."), "{out}");
+
+    // The first `A` (TRUE) stays bound in `Init`, while the second ASSUME
+    // body is still checked and fails with TLC's assumption exit code 10.
+    let spec = "---- MODULE Spec ----\nASSUME A == TRUE\nASSUME A == FALSE\nVARIABLE x\nInit == x = 0 /\\ A\nNext == x' = x\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-assume", spec, SIMPLE_CFG);
+    let (code, out) = check(&dir, &[], &[]);
+    assert_eq!(code, 10, "{out}");
+    assert!(out.contains("Multiple declarations or definitions for symbol A."), "{out}");
+    assert!(out.contains("is false."), "{out}");
+}
+
+#[test]
+fn duplicate_named_instance_keeps_the_first() {
+    let spec = "---- MODULE Spec ----\nEXTENDS Naturals\nVARIABLE x\nI == INSTANCE Sub1 WITH k <- 1\nI == INSTANCE Sub2 WITH k <- 3\nV == I!V\nInit == x = V\nNext == x' = x\nInv == V = 1 /\\ x = 1\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-instance", spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    dir.write("Sub1.tla", "---- MODULE Sub1 ----\nCONSTANT k\nV == k\n====\n");
+    dir.write("Sub2.tla", "---- MODULE Sub2 ----\nEXTENDS Naturals\nCONSTANT k\nV == k + 10\n====\n");
+    let (code, out) = check(&dir, &[], &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Multiple declarations or definitions for symbol I."), "{out}");
+    assert_decl_duplicate_run(&out, "I");
+}
+
+#[test]
+fn duplicate_named_instance_still_checks_later_substitutions() {
+    let spec = "---- MODULE Spec ----\nVARIABLE x\nJ == INSTANCE I WITH c <- 1, v <- x\nJ == INSTANCE I WITH c <- x, v <- x\nInit == x = 0\nNext == x' = x\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-instance-level", spec, SIMPLE_CFG);
+    dir.write("I.tla", "---- MODULE I ----\nCONSTANT c\nVARIABLE v\nA == v' = c\n====\n");
+    for (code, out) in [check(&dir, &[], &[]), check_default(&dir, &[], &[])] {
+        assert_eq!(code, 150, "{out}");
+        assert!(out.contains("substituted for 'c'"), "{out}");
+        assert!(out.contains("must be at most 0"), "{out}");
+    }
+}
+
+#[test]
+fn duplicate_named_instance_qualified_names_fall_through() {
+    let spec = "---- MODULE Spec ----\nVARIABLE x\nJ == INSTANCE I WITH c <- 1, v <- x\nJ == INSTANCE K WITH c <- 2, v <- x\nInit == x = J!B\nNext == x' = x\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-instance-qualified", spec, SIMPLE_CFG);
+    dir.write("I.tla", "---- MODULE I ----\nCONSTANT c\nVARIABLE v\nA == v' = c\n====\n");
+    dir.write("K.tla", "---- MODULE K ----\nCONSTANT c\nVARIABLE v\nB == c\n====\n");
+    for (code, out) in [check(&dir, &[], &[]), check_default(&dir, &[], &[])] {
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("Multiple declarations or definitions for symbol J."), "{out}");
+        assert!(out.contains("2 states generated, 1 distinct states found"), "{out}");
+        assert!(out.contains("The depth of the complete state graph search is 1."), "{out}");
+    }
+}
+
+#[test]
+fn duplicate_named_instance_qualified_names_use_exported_bindings() {
+    let spec = "---- MODULE Spec ----\nVARIABLE x\nJ == INSTANCE First\nJ == INSTANCE Public\nInit == x = J!B\nNext == x' = x\nInv == x = 2\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-instance-private", spec, cfg);
+    dir.write("First.tla", "---- MODULE First ----\nLOCAL B == 1\nA == B\n====\n");
+    dir.write("Public.tla", "---- MODULE Public ----\nB == 2\n====\n");
+    for (code, out) in [check(&dir, &[], &[]), check_default(&dir, &[], &[])] {
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("Multiple declarations or definitions for symbol J."), "{out}");
+        assert!(out.contains("Model checking completed. No error has been found."), "{out}");
+        assert!(out.contains("2 states generated, 1 distinct states found"), "{out}");
+        assert!(out.contains("The depth of the complete state graph search is 1."), "{out}");
+        assert!(!out.contains("Invariant Inv is violated."), "{out}");
+    }
+}
+
+#[test]
+fn duplicate_named_instance_qualified_arity_conflict_is_error() {
+    let spec = "---- MODULE Spec ----\nVARIABLE x\nJ == INSTANCE First\nJ == INSTANCE Public\nInit == x = J!B\nNext == x' = x\nInv == x = 2\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-instance-arity", spec, cfg);
+    dir.write("First.tla", "---- MODULE First ----\nLOCAL B == 1\nA == B\n====\n");
+    dir.write("Public.tla", "---- MODULE Public ----\nB == 2\nA(y) == y\n====\n");
+    for (code, out) in [check(&dir, &[], &[]), check_default(&dir, &[], &[])] {
+        assert_eq!(code, 150, "{out}");
+        assert!(out.contains("Multiply-defined symbol 'J!A'"), "{out}");
+    }
+}
+
+#[test]
+fn duplicate_named_instance_nested_qualified_arity_conflict_is_error() {
+    let spec = "---- MODULE Spec ----\nVARIABLE x\nJ == INSTANCE Left\nJ == INSTANCE Right\nInit == x = J!K!A\nNext == x' = x\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-instance-nested-arity", spec, SIMPLE_CFG);
+    dir.write("Read.tla", "---- MODULE Read ----\nA == 1\n====\n");
+    dir.write("Write.tla", "---- MODULE Write ----\nA(y) == y\n====\n");
+    dir.write("Left.tla", "---- MODULE Left ----\nK == INSTANCE Read\n====\n");
+    dir.write("Right.tla", "---- MODULE Right ----\nK == INSTANCE Write\n====\n");
+    for (code, out) in [check(&dir, &[], &[]), check_default(&dir, &[], &[])] {
+        assert_eq!(code, 150, "{out}");
+        assert!(out.contains("Multiply-defined symbol 'J!K!A'"), "{out}");
+    }
+}
+
+#[test]
+fn exported_named_instance_survives_earlier_local_duplicate() {
+    let spec = "---- MODULE Spec ----\nEXTENDS Facade\nVARIABLE x\nInit == x = J!B\nNext == x' = x\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-instance-local-public", spec, SIMPLE_CFG);
+    dir.write("Read.tla", "---- MODULE Read ----\nA == 1\n====\n");
+    dir.write("Public.tla", "---- MODULE Public ----\nB == 2\n====\n");
+    dir.write("Facade.tla", "---- MODULE Facade ----\nLOCAL J == INSTANCE Read\nJ == INSTANCE Public\n====\n");
+    for (code, out) in [check(&dir, &[], &[]), check_default(&dir, &[], &[])] {
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("Multiple declarations or definitions for symbol J."), "{out}");
+        assert!(out.contains("2 states generated, 1 distinct states found"), "{out}");
+        assert!(out.contains("The depth of the complete state graph search is 1."), "{out}");
+    }
+}
+
+#[test]
+fn local_instance_qualified_binding_shadows_later_public_duplicate() {
+    let spec = "---- MODULE Spec ----\nEXTENDS Facade\nVARIABLE x\nInit == x = J!B\nNext == x' = x\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-instance-local-shadow", spec, SIMPLE_CFG);
+    dir.write("Read.tla", "---- MODULE Read ----\nB == 1\n====\n");
+    dir.write("Public.tla", "---- MODULE Public ----\nB == 2\n====\n");
+    dir.write("Facade.tla", "---- MODULE Facade ----\nLOCAL J == INSTANCE Read\nJ == INSTANCE Public\n====\n");
+    for (code, out) in [check(&dir, &[], &[]), check_default(&dir, &[], &[])] {
+        assert_eq!(code, 150, "{out}");
+        assert!(out.contains("unknown identifier `B` in instance"), "{out}");
+    }
+}
+
+#[test]
+fn reexported_named_instance_keeps_qualified_shapes() {
+    let spec = "---- MODULE Spec ----\nEXTENDS Both\nVARIABLE x\nJ == INSTANCE Other\nInit == x = 0\nNext == x' = x\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-instance-reexport", spec, SIMPLE_CFG);
+    dir.write("Alpha.tla", "---- MODULE Alpha ----\nA == 0\n====\n");
+    dir.write("Public.tla", "---- MODULE Public ----\nB == 2\n====\n");
+    dir.write("Left.tla", "---- MODULE Left ----\nJ == INSTANCE Alpha\n====\n");
+    dir.write("Right.tla", "---- MODULE Right ----\nJ == INSTANCE Public\n====\n");
+    dir.write("Both.tla", "---- MODULE Both ----\nEXTENDS Left, Right\n====\n");
+    dir.write("Other.tla", "---- MODULE Other ----\nB(y) == y\n====\n");
+    for (code, out) in [check(&dir, &[], &[]), check_default(&dir, &[], &[])] {
+        assert_eq!(code, 150, "{out}");
+        assert!(out.contains("Multiply-defined symbol 'J!B'"), "{out}");
+    }
+}
+
+#[test]
+fn sibling_public_qualified_binding_survives_shadowed_local_export() {
+    let spec = "---- MODULE Spec ----\nEXTENDS Wrapper, Right\nVARIABLE x\nInit == x = J!B\nNext == x' = x\nInv == x = 2\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-instance-boundary-valid", spec, cfg);
+    dir.write("Private.tla", "---- MODULE Private ----\nB == 1\n====\n");
+    dir.write("Public.tla", "---- MODULE Public ----\nB == 2\n====\n");
+    dir.write("Alpha.tla", "---- MODULE Alpha ----\nA == 0\n====\n");
+    dir.write("Wrapper.tla", "---- MODULE Wrapper ----\nLOCAL J == INSTANCE Private\nJ == INSTANCE Alpha\n====\n");
+    dir.write("Right.tla", "---- MODULE Right ----\nJ == INSTANCE Public\n====\n");
+    for (code, out) in [check(&dir, &[], &[]), check_default(&dir, &[], &[])] {
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("Model checking completed. No error has been found."), "{out}");
+        assert!(out.contains("2 states generated, 1 distinct states found"), "{out}");
+        assert!(out.contains("The depth of the complete state graph search is 1."), "{out}");
+    }
+}
+
+#[test]
+fn local_anonymous_instance_shadows_public_named_instance_export() {
+    let spec = "---- MODULE Spec ----\nEXTENDS Facade\nVARIABLE x\nInit == x = J!B\nNext == x' = x\nInv == x = 2\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-instance-boundary-invalid", spec, cfg);
+    dir.write("Private.tla", "---- MODULE Private ----\nB == 1\n====\n");
+    dir.write("Public.tla", "---- MODULE Public ----\nB == 2\n====\n");
+    dir.write("Helpers.tla", "---- MODULE Helpers ----\nJ == INSTANCE Private\n====\n");
+    dir.write("Facade.tla", "---- MODULE Facade ----\nLOCAL INSTANCE Helpers\nJ == INSTANCE Public\n====\n");
+    for (code, out) in [check(&dir, &[], &[]), check_default(&dir, &[], &[])] {
+        assert_eq!(code, 150, "{out}");
+        assert!(out.contains("unknown identifier `B` in instance"), "{out}");
+    }
+}
+
+#[test]
+fn substituted_declaration_does_not_block_later_qualified_definition() {
+    let spec = "---- MODULE Spec ----\nVARIABLE x\nJ == INSTANCE Base WITH Limit <- 2\nJ == INSTANCE Defaults\nInit == x = J!Limit\nNext == x' = x\nInv == J!Allowed(x)\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-instance-decl-qualified", spec, cfg);
+    dir.write("Base.tla", "---- MODULE Base ----\nCONSTANT Limit\nAllowed(n) == n = Limit\n====\n");
+    dir.write("Defaults.tla", "---- MODULE Defaults ----\nLimit == 2\n====\n");
+    for (code, out) in [check(&dir, &[], &[]), check_default(&dir, &[], &[])] {
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("Multiple declarations or definitions for symbol J."), "{out}");
+        assert!(out.contains("Model checking completed. No error has been found."), "{out}");
+        assert!(out.contains("2 states generated, 1 distinct states found"), "{out}");
+        assert!(out.contains("The depth of the complete state graph search is 1."), "{out}");
+    }
+}
+
+#[test]
+fn shadowed_qualified_path_does_not_leak_shape_to_importers() {
+    let spec =
+        "---- MODULE Spec ----\nEXTENDS Facade\nVARIABLE x\nJ == INSTANCE Other\nInit == x = 0\nNext == x' = x\nInv == J!B(0) = 0\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-instance-shape-leak", spec, cfg);
+    dir.write("Private.tla", "---- MODULE Private ----\nB == 1\n====\n");
+    dir.write("Public.tla", "---- MODULE Public ----\nB == 2\n====\n");
+    dir.write("Facade.tla", "---- MODULE Facade ----\nLOCAL J == INSTANCE Private\nJ == INSTANCE Public\n====\n");
+    dir.write("Other.tla", "---- MODULE Other ----\nB(y) == y\n====\n");
+    for (code, out) in [check(&dir, &[], &[]), check_default(&dir, &[], &[])] {
+        assert_eq!(code, 0, "{out}");
+        assert!(out.contains("Multiple declarations or definitions for symbol J."), "{out}");
+        assert!(out.contains("Model checking completed. No error has been found."), "{out}");
+        assert!(out.contains("2 states generated, 1 distinct states found"), "{out}");
+    }
+}
+
+#[test]
+fn duplicate_declarations_inside_an_instantiated_module_run() {
+    let spec =
+        "---- MODULE Spec ----\nVARIABLE x\nI == INSTANCE SubDup WITH v <- x, k <- 0\nInv == I!Val\nInit == x = 0\nNext == x' = x\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-inst-sub", spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    let sub = "---- MODULE SubDup ----\nCONSTANT k\nVARIABLE v\nCONSTANT k\nVARIABLE v\nVal == v = k\n====\n";
+    dir.write("SubDup.tla", sub);
+    let (code, out) = check(&dir, &[], &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Multiple declarations or definitions for symbol v."), "{out}");
+    assert!(out.contains("Multiple declarations or definitions for symbol k."), "{out}");
+    assert!(out.contains("2 states generated, 1 distinct states found"), "{out}");
+}
+
+#[test]
+fn diamond_extends_distinct_origins_warns_once_and_runs() {
+    let spec = "---- MODULE Spec ----\nEXTENDS Left, Right\nInit == v = 0\nNext == v' = v\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("dup-diamond", spec, SIMPLE_CFG);
+    dir.write("Left.tla", "---- MODULE Left ----\nVARIABLE v\n====\n");
+    dir.write("Right.tla", "---- MODULE Right ----\nVARIABLE v\n====\n");
+    let (code, out) = check_default(&dir, &[], &[]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("Multiple declarations or definitions for symbol v."), "{out}");
+    assert!(out.contains("compile: layout: 1 words"), "{out}");
+    assert!(out.contains("2 states generated, 1 distinct states found"), "{out}");
+}
+
+#[test]
+fn duplicate_variable_runs_actions_across_closure_jit_and_c() {
+    let spec = "---- MODULE DeclDuplicateActions ----\nVARIABLE x, y\nVARIABLE x\nInit == x = FALSE /\\ y = TRUE\nA1 == ~x /\\ x' = TRUE /\\ UNCHANGED y\nA2 == x /\\ x' = FALSE /\\ UNCHANGED y\nNext == A1 \\/ A2\nInv == y\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    crate::common::check_backends(
+        &crate::common::BACKENDS,
+        "DeclDuplicateActions",
+        spec,
+        cfg,
+        &[],
+        0,
+        "3 states generated, 2 distinct states found",
+    );
 }
