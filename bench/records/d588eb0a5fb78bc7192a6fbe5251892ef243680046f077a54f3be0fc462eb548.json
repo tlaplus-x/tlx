@@ -1,0 +1,229 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "07459b9fce87b7a591c2aa100db2e84726687042c341424d216c2248891047fb",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "ext/alpha-zk/MC_tlx_Zab_new_big",
+    "revision": "2ee34f0b05eb",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": null,
+    "category": [
+      "external",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "07459b9fce87b7a591c2aa100db2e84726687042c341424d216c2248891047fb",
+    "counts": {
+      "depth": 74,
+      "distinct": 87116628,
+      "generated": 196393296,
+      "result": "success"
+    },
+    "date": "2026-12-25 23:32:00",
+    "evaluations": 11123330301,
+    "fully_native": 10954800644,
+    "host_calls": 512950833,
+    "host_s": 3306.82761557,
+    "host_time_share": 0.19789300260867418,
+    "id": "146b08373ed15097f8e3bdb6",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-beijing-8, spot 0.1582 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 14740.08,
+      "instructions": 68866955461459,
+      "rss_mib": 16364.4,
+      "wall_s": 966.702
+    },
+    "mode": "default",
+    "model": "ext/alpha-zk/MC_tlx_Zab_new_big",
+    "native_share": 0.9848489928430113,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/shard-alphazk-16w.json/runs/huge:ext/alpha-zk/MC_tlx_Zab_new_big:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/d588eb0a5fb78bc7192a6fbe5251892ef243680046f077a54f3be0fc462eb548.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "external"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "07459b9fce87b7a591c2aa100db2e84726687042c341424d216c2248891047fb",
+      "count_problems": [],
+      "cpu": [
+        14740.08,
+        14917.461,
+        14686.971
+      ],
+      "depth": 74,
+      "distinct": 87116628,
+      "env": null,
+      "generated": 196393296,
+      "instructions": [
+        68808793939452,
+        69487796799951,
+        68866955461459
+      ],
+      "load": [
+        2.52,
+        16.16
+      ],
+      "median": 966.702,
+      "min": 951.496,
+      "mode": "default",
+      "model": "ext/alpha-zk/MC_tlx_Zab_new_big",
+      "native_coverage": {
+        "diagnostic": true,
+        "evaluations": 11123330301,
+        "fully_native": 10954800644,
+        "host_calls": 512950833,
+        "host_time_s": 3306.82761557,
+        "host_time_share": 0.19789300260867418,
+        "native_share": 0.9848489928430113,
+        "search_thread_s_est": 16710.179602
+      },
+      "result": "success",
+      "rss_mib": [
+        16364.4,
+        16877.1,
+        16199.5
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 14740.08,
+          "depth": 74,
+          "distinct": 87116628,
+          "generated": 196393296,
+          "maxrss_mib": 16364.4,
+          "optimizations": [
+            "unobserved-state-projection (recorder.maxEpoch, recorder.pc; certificate generated; safety checks only)",
+            "composed with symmetry symm_Server"
+          ],
+          "result": "success",
+          "wall_s": 972.621
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 14917.461,
+          "depth": 74,
+          "distinct": 87116628,
+          "generated": 196393296,
+          "maxrss_mib": 16877.1,
+          "optimizations": [
+            "unobserved-state-projection (recorder.maxEpoch, recorder.pc; certificate generated; safety checks only)",
+            "composed with symmetry symm_Server"
+          ],
+          "result": "success",
+          "wall_s": 966.702
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 14686.971,
+          "depth": 74,
+          "distinct": 87116628,
+          "generated": 196393296,
+          "maxrss_mib": 16199.5,
+          "optimizations": [
+            "unobserved-state-projection (recorder.maxEpoch, recorder.pc; certificate generated; safety checks only)",
+            "composed with symmetry symm_Server"
+          ],
+          "result": "success",
+          "wall_s": 951.496
+        }
+      ],
+      "tier": "huge",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        972.621,
+        966.702,
+        951.496
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 16732.912,
+          "depth": 74,
+          "distinct": 87116628,
+          "generated": 196393296,
+          "maxrss_mib": 16246.7,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 11123330301,
+            "fully_native": 10954800644,
+            "host_calls": 512950833,
+            "host_time_s": 3306.82761557,
+            "host_time_share": 0.19789300260867418,
+            "native_share": 0.9848489928430113,
+            "search_thread_s_est": 16710.179602
+          },
+          "optimizations": [
+            "unobserved-state-projection (recorder.maxEpoch, recorder.pc; certificate generated; safety checks only)",
+            "composed with symmetry symm_Server"
+          ],
+          "result": "success",
+          "wall_s": 1101.391
+        }
+      ],
+      "workers": 16
+    },
+    "revision": "2ee34f0b05eb",
+    "samples": {
+      "cpu_s": [
+        14740.08,
+        14917.461,
+        14686.971
+      ],
+      "wall_s": [
+        972.621,
+        966.702,
+        951.496
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 16710.179602,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

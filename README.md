@@ -39,7 +39,7 @@ Core design and architecture:
 fallback.
 
 The current benchmark store shows a **8.01× median speedup and 5.78× median peak-memory
-reduction over TLC at 1 worker** (and **8.13× wall / 4.09× peak RSS at 16 workers**) across **191
+reduction over TLC at 1 worker** (and **8.24× wall / 4.09× peak RSS at 16 workers**) across **191
 paired corpus configurations** (**166** from
 [tlaplus/Examples](https://github.com/tlaplus/Examples) plus **25** repository-local `bench/*`
 configurations, including 22 reduced `bench/Repr*` fixtures), plus **8.20× / 8.75× at 1 worker**
