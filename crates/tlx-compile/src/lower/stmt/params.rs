@@ -113,7 +113,14 @@ impl Lowerer<'_> {
     /// parameter) or any tainted `LET` definition (including enclosing `LET`
     /// definitions not listed in `taint`) closing over `l`.
     fn expr_mentions_tainted(&self, e: &hir::Expr, l: LocalId, taint: &[hir::DefId]) -> bool {
-        !crate::binding::check_let_scoped(self.ip, e, None, &mut |_| true, &mut |rd| !taint.contains(&rd), &mut |x| x != l)
+        !tlx_eval::check_let_scoped(
+            self.ip,
+            e,
+            tlx_eval::LetWalkLimits::let_depth(None),
+            &mut |_| true,
+            &mut |rd| !taint.contains(&rd),
+            &mut |x| x != l,
+        )
     }
 
     /// Check whether an enclosing `LET` definition `rd` references `l` in a
@@ -782,10 +789,10 @@ impl TotalOracle<'_, '_> {
 /// inside nested `H::Let` definitions and `LET` operators reached through
 /// `H::Apply { op: OpRef::Def, .. }` or `H::OpArg(OpRef::Def)` — is in `allowed`.
 fn expr_locals_subset(ip: &tlx_eval::Interp, e: &hir::Expr, allowed: &[LocalId]) -> bool {
-    crate::binding::check_let_scoped(
+    tlx_eval::check_let_scoped(
         ip,
         e,
-        Some(8),
+        tlx_eval::LetWalkLimits::let_depth(Some(8)),
         &mut |node| !matches!(&*node.kind, H::QuantUnbounded { .. } | H::TemporalQuant { .. } | H::Choose { set: None, .. }),
         &mut |_| true,
         &mut |l| allowed.contains(&l),
@@ -1265,10 +1272,10 @@ Next == TRUE
         let m_clean = spec::load(&make_spec("k"), "INIT Init\nNEXT Next\n");
         let (p, body) = def_body_and_params(&m_clean.ip, "Check");
         let mut visits = 0usize;
-        let ok = crate::binding::check_let_scoped(
+        let ok = tlx_eval::check_let_scoped(
             &m_clean.ip,
             &body,
-            None,
+            tlx_eval::LetWalkLimits::let_depth(None),
             &mut |_| {
                 visits += 1;
                 true
@@ -1281,7 +1288,14 @@ Next == TRUE
 
         let m_tainted = spec::load(&make_spec("k + x"), "INIT Init\nNEXT Next\n");
         let (p, body) = def_body_and_params(&m_tainted.ip, "Check");
-        let ok = crate::binding::check_let_scoped(&m_tainted.ip, &body, None, &mut |_| true, &mut |_| true, &mut |l| l != p[1]);
+        let ok = tlx_eval::check_let_scoped(
+            &m_tainted.ip,
+            &body,
+            tlx_eval::LetWalkLimits::let_depth(None),
+            &mut |_| true,
+            &mut |_| true,
+            &mut |l| l != p[1],
+        );
         assert!(!ok, "outer x captured at leaf of quantified LET chain must be detected");
     }
 

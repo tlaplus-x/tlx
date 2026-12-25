@@ -487,3 +487,93 @@ Inv == Cardinality(bag) <= 6
         assert!(out.text().contains(&distinct_line), "misc ({mode}) expected {distinct_line:?}\n{}", out.text());
     }
 }
+
+/// All-backend parity (`interp`, `closure`, `jit`, `c`, `TLX_PARANOID=1`, and
+/// `-tlc`) for leading guarded disjunctions, overlapping disjuncts,
+/// unassigned-variable errors, non-leading side-effecting guards, and guarded
+/// fairness properties (`WF_vars((B \/ C) /\ G1 /\ G2)`).
+#[test]
+fn guarded_disjunction_split_and_liveness_all_backends_parity() {
+    let modes: &[(&str, &[&str], &[(&str, &str)])] = &[
+        ("interp", &["-interp"], &[]),
+        ("closure", &["-compile"], &[("TLX_NO_NATIVE", "1")]),
+        ("jit", &["-compile"], &[("TLX_JIT", "only")]),
+        ("c", &["-compile"], &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1")]),
+        ("paranoid-c", &["-compile"], &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1"), ("TLX_PARANOID", "1")]),
+        ("tlc-interp", &["-tlc", "-interp"], &[]),
+        ("tlc-closure", &["-tlc", "-compile"], &[("TLX_NO_NATIVE", "1")]),
+        ("tlc-jit", &["-tlc", "-compile"], &[("TLX_JIT", "only")]),
+        ("tlc-c", &["-tlc", "-compile"], &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1")]),
+    ];
+
+    // 1. Leading guarded disjunction with overlapping disjuncts + guarded WF fairness (passing + failing).
+    let tla_live = "\
+---- MODULE M ----
+EXTENDS Integers
+VARIABLES x, y
+vars == <<x, y>>
+Init == x = 0 /\\ y = 0
+Crash == x' = 0
+A(p) == x < p /\\ x' = p
+B(p) == x < p /\\ x' = p
+G1 == y' = (y + 1) % 2
+G2 == x' \\in 0..3
+Next == (Crash \\/ (\\E p \\in 1..3 : A(p) \\/ B(p))) /\\ G1 /\\ G2
+SpecOk == Init /\\ [][Next]_vars /\\ WF_vars((A(3) \\/ B(3)) /\\ G1 /\\ G2)
+SpecFail == Init /\\ [][Next]_vars /\\ WF_vars(Crash /\\ G1 /\\ G2)
+LiveReach == <>(x = 3)
+InvOk == x \\in 0..3 /\\ y \\in {0, 1}
+====
+";
+    let dir_ok =
+        tlx_testkit::TempDir::with_spec("guarded-live-ok", tla_live, "SPECIFICATION SpecOk\nINVARIANT InvOk\nPROPERTY LiveReach\n");
+    for &(mode, args, envs) in modes {
+        let out = run_check(&dir_ok, &[], args, envs);
+        assert_eq!(out.code, 0, "guarded-live-ok ({mode})\n{}", out.text());
+        assert!(out.text().contains("8 distinct states found"), "guarded-live-ok ({mode})\n{}", out.text());
+    }
+
+    let dir_fail = tlx_testkit::TempDir::with_spec("guarded-live-fail", tla_live, "SPECIFICATION SpecFail\nPROPERTY LiveReach\n");
+    for &(mode, args, envs) in modes {
+        let out = run_check(&dir_fail, &[], args, envs);
+        assert_eq!(out.code, 13, "guarded-live-fail ({mode}): expected liveness violation\n{}", out.text());
+        assert!(out.text().contains("Temporal property LiveReach was violated."), "guarded-live-fail ({mode})\n{}", out.text());
+    }
+
+    // 2. Leading guarded disjunction with an unassigned variable in one disjunct.
+    let tla_unassigned = "\
+---- MODULE M ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+A == x' = 1 /\\ y' = 1
+B == y' = 2
+G == y' \\in {1, 2}
+Next == (A \\/ B) /\\ G
+====
+";
+    let dir_unassigned = tlx_testkit::TempDir::with_spec("guarded-unassigned", tla_unassigned, "INIT Init\nNEXT Next\n");
+    for &(mode, args, envs) in modes {
+        let out = run_check(&dir_unassigned, &["-deadlock"], args, envs);
+        assert_eq!(out.code, 75, "guarded-unassigned ({mode}): expected unassigned-var error\n{}", out.text());
+        assert!(out.text().contains("not completely specified"), "guarded-unassigned ({mode})\n{}", out.text());
+    }
+
+    // 3. Non-leading disjunction `PreGuard /\ (A \/ B)` must evaluate PreGuard once per state.
+    let tla_effect = "\
+---- MODULE M ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Pre == x = 0 /\\ PrintT(\"once-only\")
+Next == Pre /\\ (x' = 1 \\/ x' = 2)
+====
+";
+    let dir_effect = tlx_testkit::TempDir::with_spec("guarded-nonleading-effect", tla_effect, "INIT Init\nNEXT Next\n");
+    for &(mode, args, envs) in modes {
+        let out = run_check(&dir_effect, &["-deadlock", "-workers", "1"], args, envs);
+        assert_eq!(out.code, 0, "guarded-nonleading-effect ({mode})\n{}", out.text());
+        let hits = out.text().lines().filter(|l| l.trim() == "\"once-only\"").count();
+        assert_eq!(hits, 1, "guarded-nonleading-effect ({mode}): Pre ran {hits} times\n{}", out.text());
+    }
+}

@@ -149,7 +149,7 @@ Inv == v < 13
 
 #[test]
 fn quantified_shared_let_chain_stays_linear_and_agrees() {
-    // Regression for exponential blowup in `binding::check_let_scoped` when a
+    // Regression for exponential blowup in `tlx_eval::check_let_scoped` when a
     // shared 3-use LET chain inside a quantifier references the quantifier's
     // bound variable: at N = 22, unmemoized expansion would do > 3^22 (> 3e10)
     // visits; scoped memoization keeps lowering instant and linear.

@@ -200,15 +200,15 @@ fn classify_binding(b: Option<&Binding>) -> SlotKind {
 
 /// Collect the sorted, deduplicated set of free `LocalId`s (plus any
 /// referenced `LET` cache keys) read by `e`, respecting inner HIR binders via
-/// `crate::binding::check_let_scoped`. Returns `None` on cyclic/pending/deep
-/// `LET`s so callers fall back safely.
+/// `tlx_eval::check_let_scoped`. Returns `None` on cyclic/pending/deep `LET`s
+/// so callers fall back safely.
 fn collect_free_locals(ip: &Interp, e: &hir::Expr) -> Option<Vec<LocalId>> {
     let mut let_locals = Vec::new();
     let mut locals = Vec::new();
-    let ok = crate::binding::check_let_scoped(
+    let ok = tlx_eval::check_let_scoped(
         ip,
         e,
-        Some(64),
+        tlx_eval::LetWalkLimits::let_depth(Some(64)),
         &mut |_| true,
         &mut |d| {
             if ip.prog.def_is_let(d) {

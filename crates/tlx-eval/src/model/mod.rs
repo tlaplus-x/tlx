@@ -44,6 +44,7 @@ pub use optimization::{ProjectionMode, ProofCertKind, ReducedProbe, SymmetryCert
 pub(crate) use report::fmt_state;
 pub use report::{location_record, ActionInfo, StateRenderOpts};
 pub use runtime_adapter::{restore_strings, strings_snapshot, STRINGS_FILE};
+pub(crate) use spec::try_is_action_free_in;
 use spec::PropPart;
 pub use spec::TAUTOLOGY;
 pub use startup::SpecInit;
