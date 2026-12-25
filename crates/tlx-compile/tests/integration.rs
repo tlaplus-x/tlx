@@ -56,6 +56,7 @@ mod semi_factorized_sym;
 mod seq_family;
 mod set_family;
 mod set_ranking_order_union;
+mod set_seq_rec;
 mod set_space_and_subset_fold;
 mod structural_member;
 mod subword_composites_and_small_sym;
@@ -120,6 +121,7 @@ fn all_test_files_registered() {
         "seq_family",
         "set_family",
         "set_ranking_order_union",
+        "set_seq_rec",
         "set_space_and_subset_fold",
         "structural_member",
         "subword_composites_and_small_sym",
