@@ -5,7 +5,10 @@ use std::sync::Arc;
 
 use tlx_front::ast::{self, Span};
 
-use super::{Ctx, CtxId, DefSrc, DefState, DefUnit, InstId, InstInfo, ModIdx, Program, Scope, ScopeId, SubstInfo, Sym, ROOT_CTX};
+use super::{
+    merge_exported_qualified, merge_qualified_slot, Ctx, CtxId, DefSrc, DefState, DefUnit, InstId, InstInfo, ModIdx, Program,
+    QualifiedBinding, QualifiedSlot, Scope, ScopeId, ScopeSnapshot, SubstInfo, Sym, ROOT_CTX,
+};
 use crate::builtins::Builtin;
 use crate::hir::*;
 
@@ -14,6 +17,11 @@ use crate::hir::*;
 struct ScopeBuilder {
     names: HashMap<Arc<str>, Sym>,
     exports: HashMap<Arc<str>, Sym>,
+    qualified: HashMap<Arc<str>, HashMap<Vec<Arc<str>>, QualifiedSlot<QualifiedBinding>>>,
+}
+
+fn is_decl_binding(binding: &QualifiedBinding) -> bool {
+    matches!(binding.sym, Sym::Decl { .. })
 }
 
 impl ScopeBuilder {
@@ -26,10 +34,27 @@ impl ScopeBuilder {
     }
 
     /// Bind an imported name (EXTENDS, anonymous INSTANCE): of conflicting
-    /// imports the first one is kept (as in SANY, which warns).
+    /// imports the first internally visible and first public binding are kept
+    /// separately (as in SANY, which warns).
     fn import(&mut self, name: &Arc<str>, sym: Sym, local: bool) {
         if !self.names.contains_key(name) {
-            self.bind(name, sym, local);
+            self.names.insert(name.clone(), sym);
+        }
+        if !local && !self.exports.contains_key(name) {
+            self.exports.insert(name.clone(), sym);
+        }
+    }
+
+    fn import_qualified(&mut self, name: &Arc<str>, from: &HashMap<Vec<Arc<str>>, QualifiedSlot<QualifiedBinding>>, public: bool) {
+        merge_exported_qualified(self.qualified.entry(name.clone()).or_default(), from, public, &is_decl_binding, |path, binding| {
+            (path.to_vec(), binding.clone())
+        });
+    }
+
+    fn import_qualified_all(&mut self, name: &Arc<str>, from: &HashMap<Vec<Arc<str>>, QualifiedSlot<QualifiedBinding>>) {
+        let entries = self.qualified.entry(name.clone()).or_default();
+        for (path, slot) in from {
+            merge_qualified_slot(entries, path.clone(), QualifiedSlot { value: slot.value.clone(), public: false }, is_decl_binding);
         }
     }
 }
@@ -42,7 +67,7 @@ impl Program {
         }
         // Register the (empty) scope first so that cyclic lookups terminate.
         let sid = self.scopes.len();
-        self.scopes.push(Scope { names: HashMap::new(), exports: HashMap::new() });
+        self.scopes.push(Scope { names: HashMap::new(), exports: HashMap::new(), qualified: HashMap::new() });
         self.scope_of.insert((ctx, m), sid);
 
         let ast = self.mods[m].ast.clone();
@@ -70,9 +95,20 @@ impl Program {
             // scope was built (which may still be in progress, when the
             // parent instantiates the nested module itself).
             let ps = self.scope(pctx, parent);
-            match self.nested_prefix.get(&(pctx, m)) {
-                Some(names) => sb.names.extend(names.clone()),
-                None => sb.names.extend(self.scopes[ps].names.clone()),
+            match self.nested_prefix.get(&(pctx, m)).cloned() {
+                Some(snapshot) => {
+                    sb.names.extend(snapshot.names);
+                    for (n, entries) in snapshot.qualified {
+                        sb.import_qualified_all(&n, &entries);
+                    }
+                }
+                None => {
+                    let parent_scope = &self.scopes[ps];
+                    sb.names.extend(parent_scope.names.clone());
+                    for (n, entries) in parent_scope.qualified.clone() {
+                        sb.import_qualified_all(&n, &entries);
+                    }
+                }
             }
         }
 
@@ -82,15 +118,22 @@ impl Program {
             // unless it declares nothing (then use the root context).
             let ectx = if ctx != ROOT_CTX && !self.has_decls(em, &mut Vec::new()) { ROOT_CTX } else { ctx };
             let es = self.scope(ectx, em);
-            for (n, s) in self.scopes[es].exports.clone() {
+            let (exports, qualified) = {
+                let scope = &self.scopes[es];
+                (scope.exports.clone(), scope.qualified.clone())
+            };
+            for (n, s) in exports {
                 sb.import(&n, s, false);
+            }
+            for (n, entries) in qualified {
+                sb.import_qualified(&n, &entries, true);
             }
         }
 
         for (ui, u) in ast.units.iter().enumerate() {
             self.declare_unit(&mut sb, ctx, m, ui, u);
         }
-        self.scopes[sid] = Scope { names: sb.names, exports: sb.exports };
+        self.scopes[sid] = Scope { names: sb.names, exports: sb.exports, qualified: sb.qualified };
         sid
     }
 
@@ -99,9 +142,15 @@ impl Program {
         match u {
             ast::Unit::Constants(decls) => {
                 for d in decls {
+                    if sb.names.contains_key(&d.name.name) {
+                        continue;
+                    }
                     let s = if ctx == ROOT_CTX {
-                        let id = ConstId(self.consts.len() as u32);
-                        self.consts.push(ConstInfo { name: d.name.name.clone(), arity: d.arity, span: d.name.span });
+                        let id = *self.const_ids.entry(d.name.name.clone()).or_insert_with(|| {
+                            let id = ConstId(self.consts.len() as u32);
+                            self.consts.push(ConstInfo { name: d.name.name.clone(), arity: d.arity, span: d.name.span });
+                            id
+                        });
                         Sym::Const(id)
                     } else {
                         Sym::Decl { ctx, arity: d.arity, var: false }
@@ -111,9 +160,15 @@ impl Program {
             }
             ast::Unit::Variables(vs) => {
                 for v in vs {
+                    if sb.names.contains_key(&v.name) {
+                        continue;
+                    }
                     let s = if ctx == ROOT_CTX {
-                        let id = VarId(self.vars.len() as u32);
-                        self.vars.push(VarInfo { name: v.name.clone(), span: v.span });
+                        let id = *self.var_ids.entry(v.name.clone()).or_insert_with(|| {
+                            let id = VarId(self.vars.len() as u32);
+                            self.vars.push(VarInfo { name: v.name.clone(), span: v.span });
+                            id
+                        });
                         Sym::Var(id)
                     } else {
                         Sym::Decl { ctx, arity: 0, var: true }
@@ -141,10 +196,22 @@ impl Program {
                 if let Some(n) = &inst.name {
                     let id = InstId(self.insts.len());
                     self.insts.push(InstInfo { ctx, module: m, ast: inst.clone(), target: None, captured: None });
-                    sb.bind(&n.name, Sym::Instance(id), inst.local);
+                    let sym = Sym::Instance(id);
+                    if !sb.names.contains_key(&n.name) {
+                        sb.names.insert(n.name.clone(), sym);
+                    }
+                    if !inst.local && !sb.exports.contains_key(&n.name) {
+                        sb.exports.insert(n.name.clone(), sym);
+                    }
+                    let entries = self.instance_qualified_entries(id);
+                    sb.import_qualified(&n.name, &entries, !inst.local);
                 } else if let Some((ictx, im)) = self.anon_instance(ctx, m, ui, inst) {
                     let is = self.scope(ictx, im);
-                    for (n, s) in self.scopes[is].exports.clone() {
+                    let (target_exports, target_qualified) = {
+                        let scope = &self.scopes[is];
+                        (scope.exports.clone(), scope.qualified.clone())
+                    };
+                    for (n, s) in target_exports {
                         // INSTANCE imports definitions only; the instantiated
                         // module's declarations are substituted away.
                         if matches!(s, Sym::Decl { ctx: c, .. } if c == ictx) {
@@ -165,22 +232,56 @@ impl Program {
                         };
                         sb.import(&n, s, inst.local);
                     }
+                    for (n, entries) in target_qualified {
+                        sb.import_qualified(&n, &entries, !inst.local);
+                    }
                 }
             }
             ast::Unit::Assume { name: Some(name), body, span } | ast::Unit::Theorem { name, body, span } => {
                 // Named assumptions and theorems can be referenced like definitions.
-                let od = ast::OpDef { name: name.clone(), params: Vec::new(), body: body.clone(), local: false, span: *span };
-                let d = self.new_module_def(ctx, m, &name.name, None, *span, DefUnit::Op(od));
-                sb.bind(&name.name, Sym::Def(d), false);
+                if !sb.names.contains_key(&name.name) {
+                    let od = ast::OpDef { name: name.clone(), params: Vec::new(), body: body.clone(), local: false, span: *span };
+                    let d = self.new_module_def(ctx, m, &name.name, None, *span, DefUnit::Op(od));
+                    sb.bind(&name.name, Sym::Def(d), false);
+                }
             }
             ast::Unit::Module(nested) => {
                 let n = (0..self.mods.len()).find(|&i| self.mods[i].parent == Some(m) && self.mods[i].name == nested.name.name);
                 if let Some(n) = n {
-                    self.nested_prefix.insert((ctx, n), sb.names.clone());
+                    self.nested_prefix.insert((ctx, n), ScopeSnapshot { names: sb.names.clone(), qualified: sb.qualified.clone() });
                 }
             }
             ast::Unit::Recursive(_) | ast::Unit::Assume { name: None, .. } => {}
         }
+    }
+
+    /// The qualified bindings exported by one named INSTANCE declaration
+    /// (`J == INSTANCE M`): target module exports plus its public qualified
+    /// bindings, prefixed by `id`'s chain.
+    pub(super) fn instance_qualified_entries(&mut self, id: InstId) -> HashMap<Vec<Arc<str>>, QualifiedSlot<QualifiedBinding>> {
+        let Some((c, m)) = self.named_instance(id) else { return HashMap::new() };
+        let ts = self.scope(c, m);
+        let (exports, qualified) = {
+            let scope = &self.scopes[ts];
+            (scope.exports.clone(), scope.qualified.clone())
+        };
+        let mut out = HashMap::new();
+        for (n, sym) in exports {
+            let binding = QualifiedBinding { insts: vec![id], sym };
+            merge_qualified_slot(&mut out, vec![n], QualifiedSlot { value: binding, public: true }, is_decl_binding);
+        }
+        for (n, entries) in qualified {
+            merge_exported_qualified(&mut out, &entries, true, &is_decl_binding, |path, binding| {
+                let mut full_path = Vec::with_capacity(path.len() + 1);
+                full_path.push(n.clone());
+                full_path.extend_from_slice(path);
+                let mut insts = Vec::with_capacity(binding.insts.len() + 1);
+                insts.push(id);
+                insts.extend_from_slice(&binding.insts);
+                (full_path, QualifiedBinding { insts, sym: binding.sym })
+            });
+        }
+        out
     }
 
     /// A (lazily resolved) module-level definition in context `ctx`.

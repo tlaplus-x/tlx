@@ -87,6 +87,7 @@ impl Program {
                 return Err(self.take_load_errors());
             }
             self.index_defs_from(start_def);
+            self.annotate_warnings();
             let sym = *self.scopes[syn_sc].names.get(op_name.as_str()).expect("synthetic CLI invariant definition");
             let root_sc = self.scope(ROOT_CTX, self.root_mod);
             self.scopes[root_sc].names.insert(Arc::from(op_name.as_str()), sym);

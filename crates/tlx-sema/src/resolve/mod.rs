@@ -178,7 +178,7 @@ struct SubstInfo {
 
 /// What a module-level name denotes.
 #[derive(Clone, Copy, Debug)]
-enum Sym {
+pub(super) enum Sym {
     Var(VarId),
     Const(ConstId),
     /// Declaration inside an instance context: replaced by its substitution.
@@ -193,7 +193,64 @@ enum Sym {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct InstId(usize);
+pub(super) struct InstId(usize);
+
+/// A resolved qualified binding under a named instance (`N!path`): the
+/// selected named-instance chain and final exported symbol.
+#[derive(Clone, Debug)]
+pub(super) struct QualifiedBinding {
+    pub(super) insts: Vec<InstId>,
+    pub(super) sym: Sym,
+}
+
+/// One qualified-path binding together with whether the owning scope exports
+/// it publicly. A private winner blocks duplicates in its module but is not
+/// exposed to importers.
+#[derive(Clone, Debug)]
+pub(super) struct QualifiedSlot<B> {
+    pub(super) value: B,
+    pub(super) public: bool,
+}
+
+/// Shared per-path merge policy for qualified bindings: retain the first real
+/// definition with its visibility; a declaration-only entry is only a
+/// diagnostic fallback and is replaced when a real definition arrives.
+pub(super) fn merge_qualified_slot<B>(
+    map: &mut HashMap<Vec<Arc<str>>, QualifiedSlot<B>>,
+    path: Vec<Arc<str>>,
+    slot: QualifiedSlot<B>,
+    is_decl: impl Fn(&B) -> bool,
+) {
+    let replace = match map.get(&path) {
+        Some(old) => is_decl(&old.value) && !is_decl(&slot.value),
+        None => true,
+    };
+    if replace {
+        map.insert(path, slot);
+    }
+}
+
+/// Merge only the public winners of `from` into `into`, applying the importing
+/// statement's locality (`public`) and a path/payload transformation.
+pub(super) fn merge_exported_qualified<B, F, T>(
+    into: &mut HashMap<Vec<Arc<str>>, QualifiedSlot<B>>,
+    from: &HashMap<Vec<Arc<str>>, QualifiedSlot<B>>,
+    public: bool,
+    is_decl: &F,
+    mut transform: T,
+) where
+    B: Clone,
+    F: Fn(&B) -> bool,
+    T: FnMut(&[Arc<str>], &B) -> (Vec<Arc<str>>, B),
+{
+    for (path, slot) in from {
+        if !slot.public {
+            continue;
+        }
+        let (new_path, new_value) = transform(path, &slot.value);
+        merge_qualified_slot(into, new_path, QualifiedSlot { value: new_value, public }, is_decl);
+    }
+}
 
 struct InstInfo {
     /// Context and module containing the INSTANCE definition.
@@ -209,6 +266,17 @@ struct InstInfo {
 struct Scope {
     names: HashMap<Arc<str>, Sym>,
     exports: HashMap<Arc<str>, Sym>,
+    /// First binding per qualified path under each named instance, including
+    /// shadowing private bindings (which block duplicates but are not exported).
+    qualified: HashMap<Arc<str>, HashMap<Vec<Arc<str>>, QualifiedSlot<QualifiedBinding>>>,
+}
+
+/// A snapshot of the parent scope names and qualified bindings seen by a nested
+/// module.
+#[derive(Clone, Default)]
+struct ScopeSnapshot {
+    names: HashMap<Arc<str>, Sym>,
+    qualified: HashMap<Arc<str>, HashMap<Vec<Arc<str>>, QualifiedSlot<QualifiedBinding>>>,
 }
 
 /// Where a definition's body comes from, for lazy resolution.
@@ -305,6 +373,9 @@ pub struct Program {
     /// ASSUME expressions of the root module and its EXTENDS closure.
     pub assumes: Vec<Expr>,
     pub errors: Vec<SemaError>,
+    /// Resolved warnings (e.g. SANY's duplicate declaration warnings); see
+    /// `warnings` / `take_warnings`.
+    warnings: Vec<SemaError>,
     exprs: Vec<Expr>,
     root_mod: ModIdx,
 
@@ -322,12 +393,16 @@ pub struct Program {
     /// Number of leading instance params of each def.
     def_inst: Vec<usize>,
     anon_inst_ctx: HashMap<(CtxId, ModIdx, usize), CtxId>,
-    /// The names a nested module sees from its parent, keyed by (the
-    /// parent's context, the nested module): those bound in the parent
-    /// before the nested module begins (SANY's scoping).
-    nested_prefix: HashMap<(CtxId, ModIdx), HashMap<Arc<str>, Sym>>,
+    /// The names and qualified instance bindings a nested module sees from its
+    /// parent, keyed by (the parent's context, the nested module): those bound
+    /// in the parent before the nested module begins (SANY's scoping).
+    nested_prefix: HashMap<(CtxId, ModIdx), ScopeSnapshot>,
     /// The `InstVar` slot of each VARIABLE (by name) of a fresh context.
     inst_var_slot: HashMap<(CtxId, Arc<str>), u32>,
+    /// Root-context declarations interned by name: SANY keeps the first of a
+    /// duplicate same-shape declaration, so later modules reuse its id.
+    var_ids: HashMap<Arc<str>, VarId>,
+    const_ids: HashMap<Arc<str>, ConstId>,
     /// Synthetic definitions created for subexpression references `D!sel`,
     /// keyed by the selected definition and the (normalized) selector path.
     subexpr_defs: HashMap<(DefId, Vec<SelKey>), DefId>,
@@ -390,6 +465,7 @@ impl Program {
             inst_vars: Vec::new(),
             assumes: Vec::new(),
             errors: Vec::new(),
+            warnings: Vec::new(),
             exprs: Vec::new(),
             root_mod: 0,
             search_paths: sp,
@@ -405,6 +481,8 @@ impl Program {
             anon_inst_ctx: HashMap::new(),
             nested_prefix: HashMap::new(),
             inst_var_slot: HashMap::new(),
+            var_ids: HashMap::new(),
+            const_ids: HashMap::new(),
             subexpr_defs: HashMap::new(),
             entry_of: HashMap::new(),
             qualified_entry: HashMap::new(),
@@ -445,9 +523,32 @@ impl Program {
         }
         if p.errors.is_empty() {
             p.index_exprs();
+            p.annotate_warnings();
             Ok(p)
         } else {
             Err(p.take_load_errors())
+        }
+    }
+
+    /// Record a warning (e.g. SANY's duplicate declaration warning).
+    pub(super) fn warn(&mut self, span: Span, message: impl Into<String>) {
+        self.warnings.push(err(span, message));
+    }
+
+    /// The warnings found while loading, in discovery order.
+    pub fn warnings(&self) -> &[SemaError] {
+        &self.warnings
+    }
+
+    /// Take the accumulated warnings.
+    pub fn take_warnings(&mut self) -> Vec<SemaError> {
+        std::mem::take(&mut self.warnings)
+    }
+
+    fn annotate_warnings(&mut self) {
+        if !self.warnings.is_empty() {
+            let warnings = std::mem::take(&mut self.warnings);
+            self.warnings = self.annotate_files(warnings);
         }
     }
 
