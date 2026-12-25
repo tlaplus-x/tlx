@@ -421,7 +421,7 @@ class AwsProvider:
         return out
 
     def packages_script(self):
-        return "set -e\nsudo dnf install -y -q git gcc clang make rsync python3 >/dev/null\n"
+        return "set -e\nsudo dnf install -y -q git gcc clang make rsync python3 unzip >/dev/null\n"
 
     def java_script(self):
         # TLC for the bench mode.

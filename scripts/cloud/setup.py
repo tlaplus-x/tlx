@@ -143,6 +143,7 @@ class Plan:
     # remote_clippy_needed). Both default to the pre-optimization behavior.
     skip_head_build: bool = False
     skip_remote_clippy: bool = False
+    third_party_from: str = "remote"
 
     @property
     def offer(self):
@@ -171,7 +172,8 @@ class Plan:
         work, so the cost and the dead-man's switch are stated before the call."""
         a, o = self.a, self.offer
         return (f"plan: {o.itype} ({a.arch}, {o.vcpus} vCPUs) {o.market} in {o.zone} at {o.price:.4f} {self.currency}/h; "
-                f"rev {self.label}; remote: Rust {self.toolchain} ({self.rust}), crates ({self.crates}), CC={a.cc} {self.work()}; "
+                f"rev {self.label}; remote: Rust {self.toolchain} ({self.rust}), crates ({self.crates}), "
+                f"third_party ({self.third_party_from}), CC={a.cc} {self.work()}; "
                 f"dead-man's switch {a.max_minutes} min (at most "
                 f"{o.price * max(a.max_minutes, self.provider.min_lifetime_minutes) / 60:.2f} {self.currency}); ssh "
                 + (f"through proxy {self.proxy}" if self.proxy else "direct"))

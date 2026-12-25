@@ -16,6 +16,11 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SPEC = {"repo": "owner/name", "commit": "a" * 40, "root": "root"}
 
 SYNTH_REV = "a1b2c3d4" * 5
+SYNTH_EXAMPLES = {
+    "url": "https://example.invalid/Examples.git",
+    "commit": "d" * 40,
+    "submodules": {"specifications/CCF": "e" * 40},
+}
 
 
 def synthetic_jar(revision=SYNTH_REV, version="2.0 synthetic"):
@@ -270,6 +275,113 @@ class BaselinePin(PinFixtures, unittest.TestCase):
         self.assertNotEqual(self.run_cli("verify-jar").returncode, 0, "verify-jar needs a path")
 
 
+class ExamplesBaselinePin(PinFixtures, unittest.TestCase):
+    """DOC-09/HARNESS-15: the pinned tlaplus/Examples checkout and submodules."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="tlx-examples-")
+        cls.path = os.path.join(cls.tmp, "Examples")
+        cls.commit = cls.make_repo(cls.path, b"root")
+        cls.submodule = "specifications/CCF"
+        cls.sub_commit = cls.make_repo(os.path.join(cls.path, cls.submodule), b"sub")
+        cls.pin = {"url": "https://example.invalid/Examples.git", "commit": cls.commit,
+                   "submodules": {cls.submodule: cls.sub_commit}}
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    @staticmethod
+    def make_repo(path, payload=b"x"):
+        os.makedirs(path, exist_ok=True)
+        with open(os.path.join(path, "marker.txt"), "wb") as out:
+            out.write(payload)
+        for args in (["init", "-q", path],
+                     ["-C", path, "add", "."],
+                     ["-C", path, "-c", "user.name=Tlx Test", "-c", "user.email=test@example.com",
+                      "commit", "-q", "-m", "fixture"]):
+            subprocess.run(["git", *args], check=True, capture_output=True, text=True)
+        return subprocess.run(["git", "-C", path, "rev-parse", "HEAD"],
+                              check=True, capture_output=True, text=True).stdout.strip()
+
+    def test_the_committed_pin_names_the_declared_baseline(self):
+        pin = dependencies.EXAMPLES_PIN
+        self.assertEqual(pin["url"], "https://github.com/tlaplus/Examples.git")
+        self.assertEqual(pin["commit"], "334c3983a2f44ac78fce89d1d20aa79ceb3e6987")
+        self.assertEqual(pin["submodules"], {
+            "specifications/BlockingQueue": "68715979666344cbcc66fa621b27039f281bdd5c",
+            "specifications/CCF": "8575ce8fcea5919b6c74b7a282b8ca641cf37aab",
+            "specifications/azure-cosmos-tla": "4b8785a36ed16faa2cd1bd78b89e224d71711ee3",
+            "specifications/microwave": "5ebaed2cc7d69fef578e950ae142c60cba958f87",
+        })
+        self.assertEqual(dependencies.declared_pin(dependencies.EXAMPLES_PIN,
+                                                   dependencies.EXAMPLES_PIN_OVERRIDE_ENV), pin,
+                         "no override means the committed pin")
+
+    def test_a_matching_checkout_and_submodules_are_accepted_and_override_works(self):
+        self.assertEqual(dependencies.verify_examples(self.path, pin=self.pin),
+                         {"commit": self.pin["commit"], "submodules": self.pin["submodules"]})
+        with patch.dict(os.environ, {dependencies.EXAMPLES_PIN_OVERRIDE_ENV: json.dumps(self.pin)}):
+            self.assertEqual(dependencies.verify_examples(self.path)["commit"], self.pin["commit"])
+
+    def test_a_drifted_head_wrong_submodule_or_missing_checkout_is_refused(self):
+        bad_head = {**self.pin, "commit": "1" * 40}
+        with self.assertRaises(SystemExit) as caught:
+            dependencies.verify_examples(self.path, pin=bad_head)
+        self.assertIn("Examples HEAD", str(caught.exception))
+
+        bad_sub = {**self.pin, "submodules": {self.submodule: "2" * 40}}
+        with self.assertRaises(SystemExit) as caught:
+            dependencies.verify_examples(self.path, pin=bad_sub)
+        self.assertIn(f"submodule {self.submodule} HEAD", str(caught.exception))
+
+        missing_sub = {**self.pin, "submodules": {"specifications/missing": "3" * 40}}
+        with self.assertRaises(SystemExit) as caught:
+            dependencies.verify_examples(self.path, pin=missing_sub)
+        self.assertIn("missing pinned Examples submodule", str(caught.exception))
+
+        with self.assertRaises(SystemExit) as caught:
+            dependencies.verify_examples(os.path.join(self.path, "absent"), pin=self.pin)
+        self.assertIn("no Examples checkout", str(caught.exception))
+
+        not_git = tempfile.mkdtemp(prefix="tlx-not-git-")
+        self.addCleanup(shutil.rmtree, not_git, True)
+        with self.assertRaises(SystemExit) as caught:
+            dependencies.verify_examples(not_git, pin=self.pin)
+        self.assertIn("cannot verify Examples HEAD", str(caught.exception))
+
+    def test_the_override_is_narrow_and_blank_means_committed(self):
+        with patch.dict(os.environ, {dependencies.EXAMPLES_PIN_OVERRIDE_ENV: json.dumps(self.pin)}):
+            self.assertEqual(dependencies.verify_examples(self.path)["commit"], self.pin["commit"])
+        for bad in ("", "{not json", "{}", '{"nosuch": 1}', '[1]'):
+            with patch.dict(os.environ, {dependencies.EXAMPLES_PIN_OVERRIDE_ENV: bad}):
+                if bad == "":
+                    self.assertEqual(dependencies.declared_pin(dependencies.EXAMPLES_PIN,
+                                                               dependencies.EXAMPLES_PIN_OVERRIDE_ENV),
+                                     dependencies.EXAMPLES_PIN)
+                else:
+                    with self.assertRaises(SystemExit):
+                        dependencies.declared_pin(dependencies.EXAMPLES_PIN,
+                                                  dependencies.EXAMPLES_PIN_OVERRIDE_ENV)
+
+    def test_pin_examples_and_verify_examples_commands(self):
+        full = self.run_cli("pin-examples")
+        self.assertEqual(full.returncode, 0, full.stderr)
+        self.assertEqual(json.loads(full.stdout), dependencies.EXAMPLES_PIN)
+        self.assertEqual(self.run_cli("pin-examples", "commit").stdout.strip(),
+                         dependencies.EXAMPLES_PIN["commit"])
+        refused = self.run_cli("verify-examples", self.path)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("Examples HEAD", refused.stderr)
+        accepted = self.run_cli("verify-examples", self.path,
+                                env={dependencies.EXAMPLES_PIN_OVERRIDE_ENV: json.dumps(self.pin)})
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertIn("is the declared baseline", accepted.stdout)
+        self.assertNotEqual(self.run_cli("verify-examples").returncode, 0,
+                            "verify-examples needs a path")
+
+
 class CommunityBaselinePin(PinFixtures, unittest.TestCase):
     """DOC-09/HARNESS-15: CommunityModules is a declared, verified baseline too."""
 
@@ -495,6 +607,34 @@ class Publish(Layout):
         self.assertEqual(os.listdir(dest), ["old"], "the old complete tree must be restored")
         self.assertTrue(os.path.isdir(staging), "the staged tree stays for the caller to clean up")
 
+    def test_prune_restores_a_lone_backup_before_cleaning_staging_leftovers(self):
+        dest = os.path.join(self.tmp.name, "dest")
+        backup = dest + ".prev"
+        os.makedirs(backup)
+        with open(os.path.join(backup, "old"), "w") as out:
+            out.write("old")
+        abandoned = dependencies.staging_dir(dest)
+        with open(os.path.join(abandoned, "partial"), "w") as out:
+            out.write("partial")
+        dependencies.prune(dest)
+        self.assertEqual(os.listdir(dest), ["old"],
+                         "a lone .prev backup is the last complete tree and must be restored")
+        self.assertFalse(os.path.exists(backup))
+        self.assertFalse(os.path.exists(abandoned), "abandoned staging directories must be pruned")
+
+    def test_prune_removes_a_stale_backup_when_the_current_tree_survives(self):
+        dest = os.path.join(self.tmp.name, "dest")
+        backup = dest + ".prev"
+        os.makedirs(dest)
+        os.makedirs(backup)
+        with open(os.path.join(dest, "new"), "w") as out:
+            out.write("new")
+        with open(os.path.join(backup, "old"), "w") as out:
+            out.write("old")
+        dependencies.prune(dest)
+        self.assertEqual(os.listdir(dest), ["new"], "the published tree is kept")
+        self.assertFalse(os.path.exists(backup), "a stale backup must be removed")
+
 
 class Install(Layout):
 
@@ -628,8 +768,24 @@ esac
     "git": """#!/bin/sh
 . "$FAKE_LIB"
 record "$@"
-case "$1" in
-  clone) for last in "$@"; do :; done; mkdir -p "$last"; printf 'clone\\n' >"$last/README" ;;
+dir="$(pwd)"
+while [ "${1:-}" = "-C" ]; do dir="$2"; shift 2; done
+case "${1:-}" in
+  init) mkdir -p "$dir" ;;
+  remote) : ;;
+  fetch)
+    for last in "$@"; do :; done
+    printf '%s\\n' "$last" >"$dir/.fake-head" ;;
+  checkout) : ;;
+  submodule)
+    for pair in ${FAKE_SUBMODULES:-}; do
+      rel="${pair%%=*}"; sha="${pair#*=}"
+      mkdir -p "$dir/$rel"
+      printf '%s\\n' "$sha" >"$dir/$rel/.fake-head"
+    done ;;
+  rev-parse)
+    if [ -f "$dir/.fake-head" ]; then cat "$dir/.fake-head"; exit 0; fi
+    exit 128 ;;
 esac
 """,
     "unzip": """#!/bin/sh
@@ -673,6 +829,9 @@ class FetchDepsScript(Layout):
         """The synthetic pins plus the fake downloads that satisfy them."""
         return {dependencies.PIN_OVERRIDE_ENV: pin_env(self.jar),
                 dependencies.COMMUNITY_PIN_OVERRIDE_ENV: community_pin_env(self.community),
+                dependencies.EXAMPLES_PIN_OVERRIDE_ENV: json.dumps(SYNTH_EXAMPLES),
+                "FAKE_SUBMODULES": " ".join(f"{path}={sha}"
+                                            for path, sha in SYNTH_EXAMPLES["submodules"].items()),
                 "FAKE_CURL_JAR": self.jar_path, "FAKE_CURL_COMMUNITY": self.community_path}
 
     def checkout(self, root):
@@ -752,7 +911,7 @@ class FetchDepsScript(Layout):
                          ["Apalache.tla", "Option.tla", "Variants.tla"])
         self.assertTrue(os.path.isfile(os.path.join(store, "tlapm", "README")))
         self.assertTrue(os.path.isfile(os.path.join(store, "community", "CommunityModules.tla")))
-        self.assertTrue(os.path.isfile(os.path.join(store, "Examples", "README")))
+        self.assertTrue(os.path.isfile(os.path.join(store, "Examples", ".fake-head")))
         self.assertEqual(snapshot(store)["tla2tools.jar"], self.jar,
                          "the verified download must be the published jar")
         self.assertEqual(snapshot(store)["community/modules.jar"], self.community,
@@ -777,8 +936,21 @@ class FetchDepsScript(Layout):
                 self.assertRegex(line, r"\S*/curl -sSfL " + CURL_RETRY + r" -o ")
         self.assertNotIn("releases/latest", "\n".join(argv),
                          "the community download must use the pinned release URL")
-        self.assertTrue(any(re.fullmatch(r"\S*/git clone -q --depth 1 https://github\.com/tlaplus/Examples\.git "
-                                         r"\.Examples\.\w+", line) for line in argv), argv)
+        def git_cmd(pattern):
+            return any(re.fullmatch(pattern, line) for line in argv
+                       if os.path.basename(line.split(" ", 1)[0]) == "git")
+        self.assertTrue(git_cmd(r"\S*/git -C \S*/\.Examples\.\w+ init -q"), argv)
+        self.assertTrue(git_cmd(r"\S*/git -C \S*/\.Examples\.\w+ remote add origin "
+                                + re.escape(SYNTH_EXAMPLES["url"])), argv)
+        self.assertTrue(git_cmd(r"\S*/git -C \S*/\.Examples\.\w+ fetch -q --depth 1 origin "
+                                + SYNTH_EXAMPLES["commit"]), argv)
+        self.assertTrue(git_cmd(r"\S*/git -C \S*/\.Examples\.\w+ checkout -q --detach FETCH_HEAD"), argv)
+        self.assertTrue(git_cmd(r"\S*/git -C \S*/\.Examples\.\w+ submodule update -q --init --depth 1"), argv)
+        with open(os.path.join(store, "Examples", ".fake-head")) as source:
+            self.assertEqual(source.read().strip(), SYNTH_EXAMPLES["commit"],
+                             "Examples must be checked out at the pinned commit")
+        self.assertEqual(snapshot(os.path.join(store, "Examples", "specifications", "CCF")),
+                         {".fake-head": (SYNTH_EXAMPLES["submodules"]["specifications/CCF"] + "\n").encode()})
         self.assertTrue(any(invoked(line, "unzip") and " -q -o " in line and line.endswith(" -d .") for line in argv), argv)
         self.assertTrue(any(invoked(line, "tar") and " -xzf " in line and " -C " in line for line in argv), argv)
         self.assertFalse([n for n in os.listdir(store) if n.startswith(".") and n != dependencies.LOCK_NAME],
@@ -788,6 +960,47 @@ class FetchDepsScript(Layout):
                                env={**os.environ, **env})
         self.assertEqual(again.returncode, 0, again.stderr)
         self.assertEqual(snapshot(store), before, "a second fetch must not rewrite the store")
+
+    def test_a_stale_examples_checkout_is_replaced_by_the_pinned_baseline(self):
+        root = self.main
+        script = self.checkout(root)
+        stale = os.path.join(root, "third_party", "Examples")
+        os.makedirs(stale)
+        with open(os.path.join(stale, "old.txt"), "w") as out:
+            out.write("stale\n")
+        env, _ = self.fake_path()
+        env = {**env, **self.pin_envs()}
+        result = subprocess.run(["bash", script], cwd=root, capture_output=True, text=True,
+                                env={**os.environ, **env})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        store = os.path.join(root, "third_party")
+        self.assertFalse(os.path.exists(os.path.join(store, "Examples", "old.txt")),
+                         "the stale unpinned checkout must be replaced, not kept")
+        with open(os.path.join(store, "Examples", ".fake-head")) as source:
+            self.assertEqual(source.read().strip(), SYNTH_EXAMPLES["commit"])
+        self.assertFalse(os.path.exists(os.path.join(store, "Examples.prev")))
+        self.assertFalse([n for n in os.listdir(store) if n.startswith(".Examples")],
+                         "no staging leftovers may survive")
+
+    def test_a_failed_examples_verification_keeps_the_previous_checkout(self):
+        root = self.main
+        script = self.checkout(root)
+        stale = os.path.join(root, "third_party", "Examples")
+        os.makedirs(stale)
+        with open(os.path.join(stale, "keep.txt"), "w") as out:
+            out.write("previous\n")
+        env, _ = self.fake_path()
+        env = {**env, **self.pin_envs(), "FAKE_SUBMODULES": ""}
+        result = subprocess.run(["bash", script], cwd=root, capture_output=True, text=True,
+                                env={**os.environ, **env})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing pinned Examples submodule specifications/CCF", result.stderr)
+        store = os.path.join(root, "third_party")
+        with open(os.path.join(store, "Examples", "keep.txt")) as source:
+            self.assertEqual(source.read(), "previous\n",
+                             "a failed staged checkout must leave the previous tree in place")
+        self.assertFalse([n for n in os.listdir(store) if n.startswith(".Examples")],
+                         "no staging leftovers may survive a failed verification")
 
     def test_an_existing_foreign_jar_is_refused_not_silently_kept(self):
         root = self.main

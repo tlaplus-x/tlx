@@ -7,6 +7,7 @@ here so providers and tests share one definition.
 """
 import contextlib
 import hashlib
+import json
 import os
 import re
 import shlex
@@ -18,6 +19,7 @@ import time
 import urllib.request
 import uuid
 
+import dependencies
 from tlxlib import ROOT, fmt_secs
 from harness.git import run as run_git
 from cloud.config import (
@@ -274,23 +276,147 @@ def vendor_crates(sha):
 
 
 def harness_files(root=ROOT):
-    """Every harness module (scripts/**/*.py) of this tree, relative to `root`, sorted.
+    """Every harness module (scripts/**/*.py) and scripts/fetch-deps.sh of this tree,
+    relative to `root`, sorted.
 
     Relative paths preserve the package layout across the upload (HARNESS-13):
     a nested scripts/<package>/mod.py lands at tlx/scripts/<package>/mod.py.
     A flat scripts/*.py glob (and a flat rsync) would drop it once modules move
-    into packages."""
+    into packages. The bootstrap shell script travels with the Python modules so
+    remote checkouts of older revisions still get the current pinned fetch."""
     d = os.path.join(root, "scripts")
     files = []
     for base, dirs, names in os.walk(d):
         dirs[:] = [name for name in dirs if name != "__pycache__"]
-        files += [os.path.relpath(os.path.join(base, name), root)
-                  for name in names if name.endswith(".py")]
+        for name in names:
+            if name.endswith(".py") or (base == d and name == "fetch-deps.sh"):
+                files.append(os.path.relpath(os.path.join(base, name), root))
     return sorted(files)
 
 
+def remote_third_party_script():
+    """Remote shell installing the pinned third_party/ store from its upstream pins.
+
+    The checkout and harness overlay of this tree are already in ~/tlx; the
+    script fetches the pinned Examples, tools and external corpora itself from
+    GitHub over the instance's datacenter ingress instead of uploading the
+    multi-gigabyte local store over the coordinator's slow outbound link."""
+    return ("set -e\ncd ~/tlx\nbash scripts/fetch-deps.sh\n"
+            "python3 scripts/fetch-external.py\n")
+
+
+def local_third_party_problems(root=ROOT):
+    """Why the local third_party/ store cannot seed the remote fallback; [] if valid.
+
+    Checks every pinned baseline the store must own (Examples, the TLC oracle and
+    CommunityModules jars, the Apalache/tlapm/community module directories) and
+    the pinned external corpora of corpus/external.json. A partial or drifted
+    store is refused before any bytes are copied so an automatic fallback never
+    publishes stale files over a verified remote tree."""
+    tp = os.path.realpath(os.path.join(root, "third_party"))
+    if not os.path.isdir(tp):
+        return [f"no local third_party directory at {tp}"]
+    problems = []
+
+    def verified(label, path, verifier):
+        try:
+            verifier(path)
+        except (SystemExit, OSError) as e:
+            problems.append(f"{label}: {str(e)}")
+
+    verified("Examples", os.path.join(tp, "Examples"), dependencies.verify_examples)
+    verified("tla2tools.jar", os.path.join(tp, "tla2tools.jar"), dependencies.verify_tla2tools)
+    verified("community/modules.jar", os.path.join(tp, "community", "modules.jar"),
+             dependencies.verify_community_modules)
+    for rel in ("apalache/Apalache.tla", "apalache/Variants.tla", "apalache/Option.tla"):
+        if not os.path.isfile(os.path.join(tp, rel)):
+            problems.append(f"missing required corpus module {rel}")
+    def has_tla(directory):
+        return any(name.endswith(".tla")
+                   for _, _, names in os.walk(directory) for name in names)
+
+    if not os.path.isdir(os.path.join(tp, "community")) or not has_tla(os.path.join(tp, "community")):
+        problems.append("missing required corpus modules under community/")
+    library = os.path.join(tp, "tlapm", "library")
+    if not os.path.isdir(library) or not has_tla(library):
+        problems.append("missing required corpus modules under tlapm/library/")
+    manifest_path = os.path.join(root, "corpus", "external.json")
+    try:
+        with open(manifest_path, encoding="utf-8") as source:
+            manifest = json.load(source)
+    except (OSError, ValueError) as e:
+        problems.append(f"cannot read external corpus manifest {manifest_path}: {e}")
+        return problems
+    for name, spec in sorted(manifest.get("repos", {}).items()):
+        dest = os.path.join(tp, "external", name)
+        if not os.path.isdir(dest):
+            problems.append(f"missing external corpus {name}")
+            continue
+        receipt = os.path.join(dest, ".fetched")
+        try:
+            with open(receipt, encoding="utf-8") as source:
+                fields = source.read().split()
+        except OSError:
+            problems.append(f"external corpus {name} has no completion receipt")
+            continue
+        actual = fields[0] if fields else "missing"
+        if actual != spec["commit"]:
+            problems.append(f"external corpus {name} is at {actual}, manifest pins {spec['commit']}")
+    seen = set()
+    for model in manifest.get("models", []):
+        base = os.path.join(tp, "external", model["repo"])
+        for key in ("tla", "cfg"):
+            rel = model.get(key)
+            if not rel:
+                continue
+            path = os.path.join(base, rel)
+            if path in seen or os.path.isfile(path):
+                continue
+            seen.add(path)
+            problems.append(f"external corpus {model['repo']} missing required model file {rel}")
+    return problems
+
+
+def tla2tools_seed(root=ROOT):
+    """The local verified tla2tools.jar that can seed the remote checkout, or None."""
+    for rel in ("tests/deps/tla2tools.jar", "third_party/tla2tools.jar"):
+        path = os.path.join(root, rel)
+        if not os.path.isfile(path):
+            continue
+        try:
+            dependencies.verify_tla2tools(path)
+        except (SystemExit, OSError):
+            continue
+        return path
+    return None
+
+
+def checkout_has_tla2tools(sha, root=ROOT):
+    """Whether commit `sha` already tracks tests/deps/tla2tools.jar."""
+    return run_git("cat-file", "-e", f"{sha}:tests/deps/tla2tools.jar", cwd=root,
+                   check=False).returncode == 0
+
+
+def seed_tla2tools(m, sha, timings, root=ROOT):
+    """Upload the verified pinned tla2tools.jar when the checkout lacks it.
+
+    Upstream re-uploaded the v1.8.0 asset, so relying on its URL can refuse the
+    re-downloaded bytes; seeding the verified ~4 MB jar into tests/deps lets
+    fetch-deps.sh use them without a network fetch."""
+    if checkout_has_tla2tools(sha, root):
+        return False
+    seed = tla2tools_seed(root)
+    if seed is None:
+        return False
+    t0 = time.time()
+    checked(m, ["rsync", "-az", "-e", m.ssh_transport(), seed,
+                m.remote("tlx/tests/deps/tla2tools.jar")], "tla2tools seed")
+    timings["tla2tools seed"] = time.time() - t0
+    return True
+
+
 def setup_remote(m, sha, toolchain, arch, rust_from, crates_from, timings, bench_refs=None, extra_refs=None, oracle=False,
-                 tlc=False):
+                 tlc=False, third_party_from="remote"):
     """Install packages and Rust, upload the revision, third_party and corpus/out.
     With `bench_refs` ({name: sha}, possibly empty; None: not a bench run)
     also Java and the TLC jars, those revisions (as refs/bench/<name>), and
@@ -298,7 +424,13 @@ def setup_remote(m, sha, toolchain, arch, rust_from, crates_from, timings, bench
     sha}): more revisions to push (as refs/extra/<name>, e.g. for --then).
     With `oracle` also Java and the TLC jars, and this tree's
     scripts/corpus.py and scripts/tlc.py (for --oracle). With `tlc` (a
-    verify.py pass runs TLC: the fuzz suites) also Java and the TLC jars."""
+    verify.py pass runs TLC: the fuzz suites) also Java and the TLC jars.
+    `third_party_from` selects how the instance gets third_party/: `remote`
+    fetches the pinned baseline on the instance after the checkout and harness
+    overlay are in place (falling back to uploading the local store if that
+    fails), `upload` preserves the direct rsync upload."""
+    if third_party_from not in ("remote", "upload"):
+        raise ValueError(f"unknown third_party_from {third_party_from!r}")
     bench = bench_refs is not None
     java = bench or oracle or tlc
     errors = []
@@ -326,46 +458,83 @@ def setup_remote(m, sha, toolchain, arch, rust_from, crates_from, timings, bench
     t0 = time.time()
     m.ssh(m.provider.packages_script() + (m.provider.java_script() if java else "") +
           "git init -q ~/tlx\ngit -C ~/tlx config receive.denyCurrentBranch ignore\n"
-          "mkdir -p ~/tlx/third_party ~/tlx/corpus/out ~/.cargo\n" +
+          "mkdir -p ~/tlx/third_party ~/tlx/tests/deps ~/tlx/corpus/out ~/.cargo\n" +
           (f"cat > ~/.cargo/config.toml <<'EOF'\n{config}EOF\n" if config else ""), step="install packages and initialize checkout")
     timings["packages"] = time.time() - t0
     log(f"packages installed ({fmt_secs(timings['packages'])})")
     tp = os.path.realpath(os.path.join(ROOT, "third_party"))
     out = os.path.realpath(os.path.join(ROOT, "corpus", "out"))
-    jobs += [
-        run_bg(lambda: checked(m, rsync + (BENCH_THIRD_PARTY_FILTER if java else THIRD_PARTY_FILTER)
-                               + [tp + "/", m.remote("tlx/third_party/")], "rsync"),
-               "third_party upload", errors, timings),
-        run_bg(lambda: checked(m, rsync + [out + "/", m.remote("tlx/corpus/out/")], "rsync"), "corpus/out upload", errors, timings),
-    ]
+    jobs.append(run_bg(lambda: checked(m, rsync + [out + "/", m.remote("tlx/corpus/out/")], "rsync"),
+                       "corpus/out upload", errors, timings))
+    if third_party_from == "upload":
+        jobs.append(run_bg(
+            lambda: checked(m, rsync + (BENCH_THIRD_PARTY_FILTER if java else THIRD_PARTY_FILTER)
+                            + [tp + "/", m.remote("tlx/third_party/")], "rsync"),
+            "third_party upload", errors, timings))
     t0 = time.time()
     refspecs = ([f"{sha}:refs/heads/verify"] + [f"{s}:refs/bench/{n}" for n, s in (bench_refs or {}).items()]
                 + [f"{s}:refs/extra/{n}" for n, s in (extra_refs or {}).items()])
     p = m.run(["git", "push", "-q", f"ssh://{m.user}@{m.ip}{home}/tlx", *refspecs],
               cwd=ROOT, env=dict(m.env, GIT_SSH_COMMAND=m.ssh_transport()), capture_output=True, text=True)
-    if p.returncode != 0:
+    pushed = p.returncode == 0
+    if not pushed:
         errors.append(f"git push failed: {p.stderr[-800:]}"
                       + (f"\n{p.ssh_diagnosis}" if hasattr(p, "ssh_diagnosis") else ""))
     else:
         m.ssh(f"git -C ~/tlx checkout -q --detach {sha}")
         timings["git push"] = time.time() - t0
         log(f"git push done ({fmt_secs(timings['git push'])})")
-    # The whole harness (scripts/**/*.py) of this tree, as when verifying an older revision
-    # locally: a partial overlay mixed bench.py of this tree with an older bench_profile.py
-    # and crashed a measurement run (2026-10-07). The checked engine stays the revision's.
-    # -R keeps the source-relative layout, so nested packages land at tlx/scripts/<package>/
-    # instead of being flattened into tlx/scripts/ (HARNESS-13).
+    # The whole harness (scripts/**/*.py plus scripts/fetch-deps.sh) of this tree, as when
+    # verifying an older revision locally: a partial overlay mixed bench.py of this tree with
+    # an older bench_profile.py and crashed a measurement run (2026-10-07). The checked engine
+    # stays the revision's. -R keeps the source-relative layout, so nested packages land at
+    # tlx/scripts/<package>/ instead of being flattened into tlx/scripts/ (HARNESS-13).
     checked(m, ["rsync", "-aR", "-e", m.ssh_transport(), *harness_files(), m.remote("tlx/")],
             "harness upload", cwd=ROOT)
+    remote_ok = False
+    fallback_ok = False
+    if third_party_from == "remote" and pushed:
+        t0 = time.time()
+        remote_error = None
+        try:
+            seed_tla2tools(m, sha, timings)
+            checked(m, m.ssh_cmd() + [remote_third_party_script()], "third_party (remote)")
+            remote_ok = True
+        except Exception as e:  # noqa: BLE001 - fall back to the local store below
+            remote_error = f"{type(e).__name__}: {e}"
+        finally:
+            timings["third_party (remote)"] = time.time() - t0
+        if remote_ok:
+            log(f"third_party fetched remotely ({fmt_secs(timings['third_party (remote)'])})")
+        else:
+            problems = local_third_party_problems(ROOT)
+            if problems:
+                fallback_error = "invalid local third_party/ store: " + "; ".join(problems)
+                warning(f"remote third_party provisioning failed ({remote_error}); "
+                        f"local fallback rejected: {fallback_error}")
+            else:
+                warning(f"remote third_party provisioning failed ({remote_error}); "
+                        "falling back to uploading the local third_party/ store")
+                t1 = time.time()
+                try:
+                    checked(m, rsync + (BENCH_THIRD_PARTY_FILTER if java else THIRD_PARTY_FILTER)
+                            + [tp + "/", m.remote("tlx/third_party/")], "rsync")
+                    timings["third_party upload"] = time.time() - t1
+                    fallback_ok = True
+                except Exception as e:  # noqa: BLE001 - reported with the remote failure
+                    fallback_error = f"{type(e).__name__}: {e}"
+            if not fallback_ok:
+                errors.append(f"remote third_party provisioning failed ({remote_error}); "
+                              f"local upload fallback failed ({fallback_error})")
     for t in jobs:
         t.join()
     if errors:
         raise InfraError("setup failed:\n" + "\n".join(errors))
-    if bench or oracle:
+    if not remote_ok and (bench or oracle or fallback_ok):
         # third_party/ is uploaded from the shared store of the main checkout (its
-        # realpath), so a cfg this branch changed would not reach the instance: apply
-        # the checked-out revision's corpus/external/ overlays over it, as a fetch
-        # would (2026-10-09: a kraft oracle lane ran the pre-fix cfg of its model).
+        # realpath) or from a failed remote fetch: apply the checked-out revision's
+        # corpus/external/ overlays over it, as a fetch would (2026-10-09: a kraft
+        # oracle lane ran the pre-fix cfg of its model).
         t0 = time.time()
         p = m.ssh("cd ~/tlx && python3 scripts/fetch-external.py --overlay-only", capture=True, step="external overlays")
         timings["external overlays"] = time.time() - t0
@@ -558,7 +727,7 @@ def ubuntu_packages_script(sudo):
     return ("set -e\nexport DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1\n"
             "cloud-init status --wait >/dev/null 2>&1 || true\n"
             f"{prefix}apt-get -o DPkg::Lock::Timeout=600 update -qq >/dev/null\n"
-            f"{prefix}apt-get -o DPkg::Lock::Timeout=600 install -y -qq git gcc clang make rsync python3 curl xz-utils >/dev/null\n")
+            f"{prefix}apt-get -o DPkg::Lock::Timeout=600 install -y -qq git gcc clang make rsync python3 curl unzip xz-utils >/dev/null\n")
 
 
 def ubuntu_java_script(sudo):
