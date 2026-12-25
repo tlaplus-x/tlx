@@ -1,35 +1,78 @@
-//! Structural set recursion lowered to an integer fold.
+//! Structural set `CHOOSE` recursion lowered to iterative IR loops.
 //!
-//! The sum idiom of specifications that do not use the Folds module,
+//! Specifications frequently reduce a finite set `T` by repeatedly picking an
+//! element with `LET x == CHOOSE y \in T : TRUE` and recursing on `T \ {x}`
+//! (with zero or more invariant extra parameters passed through unchanged):
 //!
 //! ```tla
 //! Sum(S, f) == LET RECURSIVE S2(_)
 //!                  S2(T) == IF T = {} THEN 0
 //!                           ELSE LET x == CHOOSE y \in T : TRUE IN f[x] + S2(T \ {x})
 //!              IN S2(S)
+//!
+//! OrderSet(S) == IF S = {} THEN <<>>
+//!                ELSE LET e == CHOOSE e \in S : TRUE
+//!                     IN Append(OrderSet(S \ {e}), e)
 //! ```
 //!
-//! visits every element of `T` once. The general path unrolls it
-//! `RECURSION_UNROLL` levels and leaves the rest of the set to the
-//! interpreter, which boxes the sum and, through region widening, every
-//! quantifier around it, so the action runs on the host. For addends of one
-//! sign that are independent of `T` and `S2`, pure, and non-action-level, it
-//! is the integer `Fold` that `FoldSet` lowers to (`lower/fold.rs`): no
-//! partial sum can overflow before the total does. The fold visits the
-//! elements in TLC's order (`CHOOSE y \in T : TRUE`), so `G + S2(T \ {x})`
-//! matches addend evaluation order directly and `S2(T \ {x}) + G` (when `G`
-//! creates no strings) produces the same values and delegates any error back
-//! to the interpreter.
+//! Both shapes visit every element of `T` once in TLC's `CHOOSE` order. The
+//! general recursive path either unrolls `RECURSION_UNROLL` levels and hands
+//! the rest to the interpreter, or executes O(|T|^2) `T \ {x}` set allocations
+//! and fails to infer a sequence capacity from `<<>>`.
+//!
+//! This module lowers two structural set-recursion families onto existing IR
+//! loops (`Fold` and `Collect` / `SeqIndex` / `IntRange` — no new IR opcodes):
+//!
+//! - **`SetStep::Sum`**: base `0`, step `G + d(..., T \ {x}, ...)` or
+//!   `d(..., T \ {x}, ...) + G` for pure, single-sign, non-action-level addends
+//!   independent of `T` and `d` (`Fold`, matching `lower/fold.rs`).
+//! - **`SetStep::SeqCollect`**: base `<<>>`, forward step
+//!   `<<G>> \o d(..., T \ {x}, ...)` (`Collect` in TLC order) or reverse step
+//!   `Append(d(..., T \ {x}, ...), G)` / `d(..., T \ {x}, ...) \o <<G>>`
+//!   (forward `Collect` into a bounded sequence followed by a reversing
+//!   `Collect` over `1..Len(all)`, requiring `G` to create no strings so
+//!   string-ID interning order is preserved; any runtime error in `G` fails and
+//!   delegates back to the interpreter for exact TLC error order).
 
 use tlx_base::hash::FxSet;
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::{self, DefId, DefKind, ExprKind as H, LocalId, OpRef};
 
+use super::seq_rec::{is_empty_seq, is_param, peel_lets, split_recursion};
 use super::*;
 
-/// Maximum HIR nodes inspected while checking addend stability (bounds
+/// Maximum HIR nodes inspected while checking element/addend stability (bounds
 /// repeated thunk/operator expansions in addition to `seen_defs` DAG sharing).
 const STABILITY_BUDGET: usize = 4_096;
+
+/// Maximum sequence capacity materialized by a structural set-to-sequence
+/// `Collect` loop (bounds per-frame sequence buffers in native backends).
+const MAX_SET_SEQ_COLLECT_CAP: usize = 1_024;
+
+/// Maximum peeled outer/step `LET` definitions inspected when attaching used
+/// local helpers to a step expression.
+const MAX_PEELED_LETS: usize = 64;
+
+/// Matched structural set `CHOOSE` recursion shape.
+struct SetRecMatch {
+    /// Index of the stepping set parameter in `params`.
+    set_idx: usize,
+    /// The 0-ary `LET` definition `x == CHOOSE y \in params[set_idx] : TRUE`.
+    x_def: DefId,
+    /// The matched recursion step family.
+    step: SetStep,
+}
+
+/// The iterative loop family a structural set recursion reduces to.
+enum SetStep {
+    /// Base `0`; step `addend + d(..., T \ {x}, ...)` (`rec_first = false`)
+    /// or `d(..., T \ {x}, ...) + addend` (`rec_first = true`).
+    Sum { addend: hir::Expr, rec_first: bool },
+    /// Base `<<>>`; forward `<<elem>> \o d(..., T \ {x}, ...)` (`reverse = false`)
+    /// or reverse `Append(d(..., T \ {x}, ...), elem)` /
+    /// `d(..., T \ {x}, ...) \o <<elem>>` (`reverse = true`).
+    SeqCollect { elem: hir::Expr, reverse: bool, op: B },
+}
 
 #[derive(Clone, Copy)]
 struct AddendCtx {
@@ -54,8 +97,9 @@ impl<'a> StabilityWalk<'a> {
 }
 
 impl Lowerer<'_> {
-    /// The application `d(arg)` of a structural set sum, lowered to a `Fold`
-    /// over the encoded set `arg`; `None` keeps the general path.
+    /// The application `d(args...)` of a structural set `CHOOSE` recursion
+    /// (sum or sequence collection) over one stepping set parameter and zero or
+    /// more invariant extra parameters; `None` keeps the general path.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn set_rec_call(
         &mut self,
@@ -69,52 +113,118 @@ impl Lowerer<'_> {
         into: Option<ShapeId>,
     ) -> Option<Expr> {
         // A primed context reads `x` through the prime, not the LET cache.
-        if into.is_some() || self.primed || !self.ip.is_recursive(d) || self.ip.is_action_level(d) || self.calls.compiling(d) {
+        if self.primed || !self.ip.is_recursive(d) || self.ip.is_action_level(d) || self.calls.compiling(d) {
             return None;
         }
-        let ([p], [arg]) = (params, args) else { return None };
-        if self.ip.prog.locals[p.idx()].arity > 0 {
+        if params.is_empty() || params.len() != args.len() {
             return None;
         }
-        // Only the standard operators: the lowerer never specializes an
-        // overridden builtin (`lower/typed.rs`).
-        if [B::Plus, B::SetMinus, B::Eq, B::Neq].into_iter().any(|op| self.ip.is_builtin_overridden(op)) {
+        if params.iter().any(|p| self.ip.prog.locals[p.idx()].arity > 0) {
             return None;
         }
         // Constant applications are unrolled and folded by the general path.
         if self.const_driven_call(args, env) {
             return None;
         }
-        if self.hir_volatile(body, base, 0) || self.hir_volatile(arg, env, 0) {
+        if self.hir_volatile(body, base, 0) || args.iter().any(|a| self.hir_volatile(a, env, 0)) {
             return None;
         }
-        let (x_def, addend, rec_first) = match_set_sum(body, d, *p, &self.ip.prog)?;
-        let ctx = AddendCtx { p: *p, d, x_def, rec_first };
-        if !self.addend_stable(&addend, base, ctx) {
-            return None;
+        let matched = match_set_recursion(body, d, params, &self.ip.prog)?;
+        // Only the standard operators: the lowerer never specializes an
+        // overridden builtin (`lower/typed.rs`).
+        match &matched.step {
+            SetStep::Sum { .. } => {
+                if into.is_some() || [B::Plus, B::SetMinus, B::Eq, B::Neq].into_iter().any(|op| self.ip.is_builtin_overridden(op)) {
+                    return None;
+                }
+            }
+            SetStep::SeqCollect { op, .. } => {
+                if [*op, B::SetMinus, B::Eq, B::Neq].into_iter().any(|b| self.ip.is_builtin_overridden(b)) {
+                    return None;
+                }
+            }
         }
         let mark = self.frame.snapshot();
-        let out = self.set_rec_attempt(x_def, &addend, base, arg, env, st);
+        let out = self.set_rec_attempt(d, params, base, args, env, st, into, matched);
         if out.is_none() {
             self.frame.restore(mark);
         }
         out
     }
 
-    fn set_rec_attempt(&mut self, x_def: DefId, addend: &hir::Expr, base: &LEnv, arg: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
-        let s = self.expr(arg, env, st);
+    #[allow(clippy::too_many_arguments)]
+    fn set_rec_attempt(
+        &mut self,
+        d: DefId,
+        params: &[LocalId],
+        base: &LEnv,
+        args: &[hir::Expr],
+        env: &LEnv,
+        st: &St,
+        into: Option<ShapeId>,
+        matched: SetRecMatch,
+    ) -> Option<Expr> {
+        let (s, extra_env, arg_binds) = self.lower_rec_args(d, params, base, args, env, st, matched.set_idx)?;
+        if self.expr_unwind {
+            return None;
+        }
+        let (elem_expr, rec_first, is_seq) = match &matched.step {
+            SetStep::Sum { addend, rec_first } => (addend, *rec_first, false),
+            SetStep::SeqCollect { elem, reverse, .. } => (elem, *reverse, true),
+        };
+        let ctx = AddendCtx { p: params[matched.set_idx], d, x_def: matched.x_def, rec_first };
+        if !self.addend_stable(elem_expr, &extra_env, ctx) {
+            return None;
+        }
+        let (src, ety) = self.lower_set_rec_source(s, is_seq)?;
+        let result = match matched.step {
+            SetStep::Sum { addend, .. } => self.lower_set_sum(matched.x_def, &addend, &extra_env, src, ety, st)?,
+            SetStep::SeqCollect { elem, reverse, .. } => {
+                self.lower_set_seq_collect(matched.x_def, &elem, reverse, &extra_env, src, ety, st, into)?
+            }
+        };
+        Some(let_in(arg_binds.into_iter().rev(), result))
+    }
+
+    /// Lower the stepping set argument into a duplicate-free, TLC-ordered typed
+    /// iteration source.
+    fn lower_set_rec_source(&mut self, s: Expr, allow_general_sources: bool) -> Option<(Expr, Ty)> {
         let s = self.set_operand(s);
-        if self.is_ref(s.ty) || !matches!(self.shape_of(s.ty), Some(Shape::Set { .. })) {
+        if self.is_ref(s.ty) {
+            return None;
+        }
+        let ok_input = matches!(self.shape_of(s.ty), Some(Shape::Set { .. }))
+            || (allow_general_sources
+                && (self.peel_sorted_map_domain(&s).is_some()
+                    || matches!(&*s.kind, ExprKind::ValOp { op: B::DotDot, .. })
+                    || matches!(&*s.kind, ExprKind::Const(Value::Set(_) | Value::Interval(..)))));
+        if !ok_input {
             return None;
         }
         let (src, ety) = self.typed_iter_in(s, false);
         if !src.is_typed_source() {
             return None;
         }
+        // `const_iter` falls back to `ConstWords` of a `Shape::Set` without
+        // wrapping in `OrderedSet`; accept that fallback only when encoded
+        // order is TLC order.
+        if matches!(&*src.kind, ExprKind::ConstWords(_)) {
+            let Some(Shape::Set { elem, .. }) = self.shape_of(src.ty) else { return None };
+            if !crate::encoded_order::order_safe(elem) {
+                return None;
+            }
+        }
+        Some((src, ety))
+    }
+
+    fn lower_set_sum(&mut self, x_def: DefId, addend: &hir::Expr, extra_env: &LEnv, src: Expr, ety: Ty, st: &St) -> Option<Expr> {
         let t = self.iter_temp(ety, &src);
         // `x` is the element: bound where the LET cache of `x` is looked up.
-        let env2 = base.bind(tlx_eval::env::let_cache_key(x_def), LBind::Ir(temp_ref(ety, t)));
-        let g = self.expr(addend, &env2, st);
+        let env2 = extra_env.bind(tlx_eval::env::let_cache_key(x_def), LBind::Ir(temp_ref(ety, t)));
+        let g = self.with_guarded_branch(true, |this| this.expr(addend, &env2, st));
+        if self.expr_unwind {
+            return None;
+        }
         let g = self.as_int(g).ok()?;
         let r = self.int_range(&g)?;
         if !fold::same_sign_sum((0, 0), r) {
@@ -123,12 +233,75 @@ impl Lowerer<'_> {
         Some(Expr::new(Ty::Int, ExprKind::Fold { product: false, bind: t, set: src, body: g }))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn lower_set_seq_collect(
+        &mut self,
+        x_def: DefId,
+        elem: &hir::Expr,
+        reverse: bool,
+        extra_env: &LEnv,
+        src: Expr,
+        ety: Ty,
+        st: &St,
+        into: Option<ShapeId>,
+    ) -> Option<Expr> {
+        let cap = self.iter_bound(&src)?;
+        if cap > MAX_SET_SEQ_COLLECT_CAP || cap as i64 > tlx_value::limits::growth_limit() {
+            return None;
+        }
+        let t = self.iter_temp(ety, &src);
+        // `x` is the element: bound where the LET cache of `x` is looked up.
+        let env2 = extra_env.bind(tlx_eval::env::let_cache_key(x_def), LBind::Ir(temp_ref(ety, t)));
+        let dest_elem = into.and_then(|sid| match self.typing.shape(sid) {
+            Shape::Seq { elem: de, .. } if !select::has_dyn_or_ref(de) && !matches!(de.as_ref(), Shape::Never) => Some(de.as_ref().clone()),
+            _ => None,
+        });
+        let g = self.with_guarded_branch(true, |this| match dest_elem {
+            Some(de) if this.preserves_lazy_into(elem, &env2, &de, st) => {
+                let dsid = this.sid(&de);
+                this.expr_into(elem, &env2, st, dsid)
+            }
+            _ => this.expr(elem, &env2, st),
+        });
+        if self.expr_unwind {
+            return None;
+        }
+        let (elem_sid, g) = self.encode_element(g)?;
+        let gshape = self.typing.shape(elem_sid).clone();
+        if select::has_dyn_or_ref(&gshape) || matches!(gshape, Shape::Never) {
+            return None;
+        }
+        let computed = self.sid(&Shape::Seq { elem: Box::new(gshape.clone()), max_len: cap });
+        let direct_ty = self.destination(into, computed, &gshape, cap);
+        let collect_ty = direct_ty.unwrap_or(Ty::Enc(computed));
+        let collected = if !reverse {
+            Expr::new(collect_ty, ExprKind::Collect { bind: t, set: src, elem: g })
+        } else {
+            let fwd = Expr::new(Ty::Enc(computed), ExprKind::Collect { bind: t, set: src, elem: g });
+            let (all, all_bind) = self.share(fwd);
+            let (len, len_bind) = self.share(Expr::new(Ty::Int, ExprKind::SeqLen(all.clone())));
+            let idx = self.temp(Ty::Int);
+            let len_plus_1 = Expr::new(Ty::Int, ExprKind::IntBin(IntOp::Add, len.clone(), int_lit(1)));
+            let rev_idx = Expr::new(Ty::Int, ExprKind::IntBin(IntOp::Sub, len_plus_1, temp_ref(Ty::Int, idx)));
+            let slot = SlotLayout::of(&gshape);
+            let item = Expr::new(Ty::Enc(elem_sid), ExprKind::SeqIndex { base: all, arg: rev_idx, slot });
+            let range = Expr::new(Ty::Val, ExprKind::IntRange(int_lit(1), len));
+            let rev = Expr::new(collect_ty, ExprKind::Collect { bind: idx, set: range, elem: item });
+            let_in(all_bind, let_in(len_bind, rev))
+        };
+        Some(match (direct_ty, into) {
+            (None, Some(sid)) => self.coerce_enc(collected, sid),
+            _ => collected,
+        })
+    }
+
     /// Whether `addend` (evaluated in `base`, transitively through nested and
     /// enclosing `LET` definitions, local function bounds, and referenced
     /// `LEnv` thunks/operators) is independent of `p` and `d`, pure
     /// (non-volatile), non-action-level (so a thunk or operator argument
     /// cannot shift state or bypass the `LET` cache of `x_def`), and — when
-    /// `rec_first` is true (`d(T \ {x}) + addend`) — creates no strings.
+    /// `rec_first` is true (`d(..., T \ {x}, ...) + addend` or reverse
+    /// sequence collection) — creates no strings.
     fn addend_stable(&self, addend: &hir::Expr, base: &LEnv, ctx: AddendCtx) -> bool {
         let mut budget = STABILITY_BUDGET;
         self.addend_stable_with_budget(addend, base, ctx, &mut budget)
@@ -300,41 +473,178 @@ impl Lowerer<'_> {
     }
 }
 
-/// `IF T = {} THEN 0 ELSE LET x == CHOOSE y \in T : TRUE IN G + d(T \ {x})`
-/// (or `d(T \ {x}) + G`, or the test negated with the branches swapped):
-/// returns `(x_def, addend, rec_first)` when `addend` reads `T` only through
-/// `x` and does not refer to `d` (including inside nested `LET` definitions
-/// and local function bounds).
-fn match_set_sum(body: &hir::Expr, d: DefId, p: LocalId, prog: &tlx_sema::Program) -> Option<(DefId, hir::Expr, bool)> {
-    let H::If { cond, then, els } = &*body.kind else { return None };
-    let (zero, step) = match empty_set_test(cond, p)? {
-        true => (then, els),
-        false => (els, then),
-    };
-    if !matches!(&*zero.kind, H::Num(0)) {
+/// Match a structural set `CHOOSE` recursion on `body`:
+/// - `SetStep::Sum`: `IF T = {} THEN 0 ELSE LET x == CHOOSE y \in T : TRUE IN G + d(..., T \ {x}, ...)`
+///   (or `d(...) + G`, or negated/swapped empty test / `CASE`),
+/// - `SetStep::SeqCollect`: `IF T = {} THEN <<>> ELSE LET x == CHOOSE y \in T : TRUE IN ...`
+///   with `<<G>> \o d(..., T \ {x}, ...)` (forward), `Append(d(..., T \ {x}, ...), G)` or
+///   `d(..., T \ {x}, ...) \o <<G>>` (reverse).
+///
+/// Outer and step `LET` helpers used by `G` are attached to `G` via `H::Let`,
+/// and `G` must read `T` only through `x` and never refer to `d`.
+fn match_set_recursion(body: &hir::Expr, d: DefId, params: &[LocalId], prog: &tlx_sema::Program) -> Option<SetRecMatch> {
+    let (outer_lets, core_body) = peel_lets(body);
+    let (set_idx, base, step_expr) = split_recursion(core_body, params, empty_set_test)?;
+    let p = params[set_idx];
+    let (step_lets, step_body) = peel_lets(step_expr);
+    let mut all_lets = outer_lets;
+    all_lets.extend(step_lets);
+    if all_lets.len() > MAX_PEELED_LETS {
         return None;
     }
-    let H::Let { defs, body: step } = &*step.kind else { return None };
-    let [x_def] = defs.as_slice() else { return None };
-    let xd = &prog.defs[x_def.idx()];
-    if !xd.params.is_empty() {
-        return None;
+
+    for &x_def in &all_lets {
+        if !is_choose_true_in(x_def, p, prog) {
+            continue;
+        }
+        let x_aliases = collect_zero_ary_aliases(&all_lets, x_def, prog);
+        let rest_aliases = collect_rest_aliases(&all_lets, p, &x_aliases, prog);
+        if let Some(step) = classify_set_step(base, step_body, d, params, set_idx, x_def, &all_lets, &x_aliases, &rest_aliases, prog) {
+            return Some(SetRecMatch { set_idx, x_def, step });
+        }
     }
-    let DefKind::Op(choose) = &xd.kind else { return None };
-    let H::Choose { vars: hir::BoundVars::Many(vs), set: Some(set), body: pred } = &*choose.kind else { return None };
-    if vs.len() != 1 || !is_param(set, p) || !matches!(&*pred.kind, H::Bool(true)) {
-        return None;
+    None
+}
+
+/// Classify `(base, step_body)` as `SetStep::Sum` or `SetStep::SeqCollect`,
+/// wrapping any used outer/step `LET` helpers onto the element/addend and
+/// rejecting references to `p` or `d`.
+#[allow(clippy::too_many_arguments)]
+fn classify_set_step(
+    base: &hir::Expr,
+    step_body: &hir::Expr,
+    d: DefId,
+    params: &[LocalId],
+    set_idx: usize,
+    x_def: DefId,
+    all_lets: &[DefId],
+    x_aliases: &[DefId],
+    rest_aliases: &[DefId],
+    prog: &tlx_sema::Program,
+) -> Option<SetStep> {
+    let p = params[set_idx];
+    if matches!(&*base.kind, H::Num(0)) {
+        let H::Builtin { op: B::Plus, args } = &*step_body.kind else { return None };
+        let [a, b] = args.as_slice() else { return None };
+        let (raw_addend, rec_first) = if is_step_call(b, d, params, set_idx, x_aliases, rest_aliases) {
+            (a, false)
+        } else if is_step_call(a, d, params, set_idx, x_aliases, rest_aliases) {
+            (b, true)
+        } else {
+            return None;
+        };
+        let addend = wrap_used_lets(raw_addend, all_lets, x_def, prog);
+        return (!mentions(prog, &addend, p, d)).then_some(SetStep::Sum { addend, rec_first });
     }
-    let H::Builtin { op: B::Plus, args } = &*step.kind else { return None };
-    let [a, b] = args.as_slice() else { return None };
-    let (addend, rec_first) = if is_step_call(b, d, p, *x_def) {
-        (a, false)
-    } else if is_step_call(a, d, p, *x_def) {
-        (b, true)
+    if is_empty_seq(base) {
+        let (raw_elem, reverse, op) = match &*step_body.kind {
+            H::Builtin { op: B::Concat, args } => {
+                let [a, b] = args.as_slice() else { return None };
+                if let Some(g) = singleton_tuple(a).filter(|_| is_step_call(b, d, params, set_idx, x_aliases, rest_aliases)) {
+                    (g, false, B::Concat)
+                } else if let Some(g) = singleton_tuple(b).filter(|_| is_step_call(a, d, params, set_idx, x_aliases, rest_aliases)) {
+                    (g, true, B::Concat)
+                } else {
+                    return None;
+                }
+            }
+            H::Builtin { op: B::Append, args } => {
+                let [a, b] = args.as_slice() else { return None };
+                if !is_step_call(a, d, params, set_idx, x_aliases, rest_aliases) {
+                    return None;
+                }
+                (b, true, B::Append)
+            }
+            _ => return None,
+        };
+        let elem = wrap_used_lets(raw_elem, all_lets, x_def, prog);
+        return (!mentions(prog, &elem, p, d)).then_some(SetStep::SeqCollect { elem, reverse, op });
+    }
+    None
+}
+
+/// Whether `ld` is a 0-ary `LET` definition `x == CHOOSE y \in p : TRUE`.
+fn is_choose_true_in(ld: DefId, p: LocalId, prog: &tlx_sema::Program) -> bool {
+    let def = &prog.defs[ld.idx()];
+    if !def.params.is_empty() {
+        return false;
+    }
+    let DefKind::Op(choose) = &def.kind else { return false };
+    let H::Choose { vars: hir::BoundVars::Many(vs), set: Some(set), body: pred } = &*choose.kind else { return false };
+    vs.len() == 1 && is_param(set, p) && matches!(&*pred.kind, H::Bool(true))
+}
+
+/// Collect `x_def` plus any 0-ary `LET` definitions in `all_lets` that directly
+/// alias `x_def` (or an earlier alias).
+fn collect_zero_ary_aliases(all_lets: &[DefId], x_def: DefId, prog: &tlx_sema::Program) -> Vec<DefId> {
+    let mut aliases = vec![x_def];
+    for &ld in all_lets {
+        if ld == x_def {
+            continue;
+        }
+        let def = &prog.defs[ld.idx()];
+        if def.params.is_empty() && matches!(&def.kind, DefKind::Op(b) if is_zero_ary_def_call_in(b, &aliases)) {
+            aliases.push(ld);
+        }
+    }
+    aliases
+}
+
+/// Collect 0-ary `LET` definitions in `all_lets` that alias `p \ {x}` (for `x`
+/// in `x_aliases`) or an earlier such alias.
+fn collect_rest_aliases(all_lets: &[DefId], p: LocalId, x_aliases: &[DefId], prog: &tlx_sema::Program) -> Vec<DefId> {
+    let mut aliases = Vec::new();
+    for &ld in all_lets {
+        let def = &prog.defs[ld.idx()];
+        if !def.params.is_empty() {
+            continue;
+        }
+        if let DefKind::Op(b) = &def.kind {
+            if is_set_minus_singleton(b, p, x_aliases) || is_zero_ary_def_call_in(b, &aliases) {
+                aliases.push(ld);
+            }
+        }
+    }
+    aliases
+}
+
+/// Attach the subset of `available` (excluding `x_def`) transitively referenced
+/// by `expr`, preserving declaration order.
+fn wrap_used_lets(expr: &hir::Expr, available: &[DefId], x_def: DefId, prog: &tlx_sema::Program) -> hir::Expr {
+    let mut needed = FxSet::default();
+    let mut stack = Vec::new();
+    for &ld in available {
+        if ld != x_def && tlx_sema::visit::def_calls(prog, expr, ld) > 0 && needed.insert(ld) {
+            stack.push(ld);
+        }
+    }
+    while let Some(cur) = stack.pop() {
+        let def = &prog.defs[cur.idx()];
+        let mut scan = |e: &hir::Expr| {
+            for &ld in available {
+                if ld != x_def && !needed.contains(&ld) && tlx_sema::visit::def_calls(prog, e, ld) > 0 {
+                    needed.insert(ld);
+                    stack.push(ld);
+                }
+            }
+        };
+        match &def.kind {
+            DefKind::Op(b) => scan(b),
+            DefKind::Fn { bounds, body } => {
+                for b in bounds {
+                    scan(&b.set);
+                }
+                scan(body);
+            }
+            DefKind::Pending => {}
+        }
+    }
+    let defs: Vec<DefId> = available.iter().copied().filter(|ld| needed.contains(ld)).collect();
+    if defs.is_empty() {
+        expr.clone()
     } else {
-        return None;
-    };
-    (!mentions(prog, addend, p, d)).then(|| (*x_def, addend.clone(), rec_first))
+        hir::Expr::new(H::Let { defs, body: expr.clone() }, expr.span)
+    }
 }
 
 /// `Some(true)` for `T = {}` / `{} = T`, `Some(false)` for `T # {}` / `{} # T`.
@@ -352,20 +662,38 @@ fn empty_set_test(e: &hir::Expr, p: LocalId) -> Option<bool> {
     }
 }
 
-/// Whether `e` is `d(T \ {x})`.
-fn is_step_call(e: &hir::Expr, d: DefId, p: LocalId, x_def: DefId) -> bool {
+/// Whether `e` is `d(p_0, ..., T \ {x}, ..., p_{n-1})` with every non-set
+/// parameter passed through unchanged.
+fn is_step_call(e: &hir::Expr, d: DefId, params: &[LocalId], set_idx: usize, x_aliases: &[DefId], rest_aliases: &[DefId]) -> bool {
     let H::Apply { op: OpRef::Def(f), args } = &*e.kind else { return false };
-    let [arg] = args.as_slice() else { return false };
-    let H::Builtin { op: B::SetMinus, args: sm } = &*arg.kind else { return false };
-    let [t, single] = sm.as_slice() else { return false };
-    let H::SetEnum(es) = &*single.kind else { return false };
-    *f == d
-        && is_param(t, p)
-        && matches!(es.as_slice(), [x] if matches!(&*x.kind, H::Apply { op: OpRef::Def(xd), args } if *xd == x_def && args.is_empty()))
+    if *f != d || args.len() != params.len() {
+        return false;
+    }
+    args.iter().enumerate().all(|(i, a)| {
+        if i == set_idx {
+            is_set_minus_singleton(a, params[i], x_aliases) || is_zero_ary_def_call_in(a, rest_aliases)
+        } else {
+            is_param(a, params[i])
+        }
+    })
 }
 
-fn is_param(e: &hir::Expr, p: LocalId) -> bool {
-    matches!(&*e.kind, H::Local(l) if *l == p)
+/// Whether `e` is `p \ {x}` for some `x` in `x_aliases`.
+fn is_set_minus_singleton(e: &hir::Expr, p: LocalId, x_aliases: &[DefId]) -> bool {
+    let H::Builtin { op: B::SetMinus, args: sm } = &*e.kind else { return false };
+    let [t, single] = sm.as_slice() else { return false };
+    let H::SetEnum(es) = &*single.kind else { return false };
+    is_param(t, p) && matches!(es.as_slice(), [x] if is_zero_ary_def_call_in(x, x_aliases))
+}
+
+fn is_zero_ary_def_call_in(e: &hir::Expr, defs: &[DefId]) -> bool {
+    matches!(&*e.kind, H::Apply { op: OpRef::Def(d), args } if args.is_empty() && defs.contains(d))
+}
+
+fn singleton_tuple(e: &hir::Expr) -> Option<&hir::Expr> {
+    let H::Tuple(es) = &*e.kind else { return None };
+    let [x] = es.as_slice() else { return None };
+    Some(x)
 }
 
 /// Whether `e` (including nested `LET` definitions and local function bounds)
@@ -416,8 +744,9 @@ Inv == Sum(on, W) >= 0
         let s2_id = DefId(s2_idx as u32);
         let p = s2_def.params[0];
         let DefKind::Op(body) = &s2_def.kind else { panic!("S2 op") };
-        let (x_def, addend, rec_first) = match_set_sum(body, s2_id, p, &model.ip.prog).expect("matches set sum");
-        let ctx = AddendCtx { p, d: s2_id, x_def, rec_first };
+        let matched = match_set_recursion(body, s2_id, &s2_def.params, &model.ip.prog).expect("matches set sum");
+        let SetStep::Sum { addend, rec_first } = matched.step else { panic!("expected Sum step") };
+        let ctx = AddendCtx { p, d: s2_id, x_def: matched.x_def, rec_first };
         let env = LEnv::new(Env::default());
 
         let mut budget = STABILITY_BUDGET;
@@ -464,8 +793,9 @@ Next == \E p \in P : on' = on \cup {{p}} /\ Sum(on, W) >= 0
         let s2_id = DefId(s2_idx as u32);
         let p = s2_def.params[0];
         let DefKind::Op(body) = &s2_def.kind else { panic!("S2 op") };
-        let (x_def, addend, rec_first) = match_set_sum(body, s2_id, p, &model.ip.prog).expect("matches set sum");
-        let ctx = AddendCtx { p, d: s2_id, x_def, rec_first };
+        let matched = match_set_recursion(body, s2_id, &s2_def.params, &model.ip.prog).expect("matches set sum");
+        let SetStep::Sum { addend, rec_first } = matched.step else { panic!("expected Sum step") };
+        let ctx = AddendCtx { p, d: s2_id, x_def: matched.x_def, rec_first };
         let env = LEnv::new(Env::default());
 
         let mut budget = STABILITY_BUDGET;

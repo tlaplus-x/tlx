@@ -123,7 +123,7 @@ impl Lowerer<'_> {
         into: Option<ShapeId>,
     ) -> Option<Expr> {
         let (outer_lets, core_body) = peel_lets(body);
-        let (seq_idx, empty, step_expr) = split_recursion(core_body, params, &outer_lets, &self.ip.prog)?;
+        let (seq_idx, empty, step_expr) = split_recursion(core_body, params, |cond, p| empty_test(cond, p, &outer_lets, &self.ip.prog))?;
         let seq_param = params[seq_idx];
         let (step_lets, step_body) = peel_lets(step_expr);
         let head_aliases = self.collect_head_aliases(outer_lets.iter().chain(&step_lets).copied(), seq_param);
@@ -148,7 +148,7 @@ impl Lowerer<'_> {
             self.register_let_def(ld, &mut rctx)?;
         }
 
-        let (src, extra_env, arg_binds) = self.lower_seq_rec_args(d, params, base, args, env, st, seq_idx)?;
+        let (src, extra_env, arg_binds) = self.lower_rec_args(d, params, base, args, env, st, seq_idx)?;
         if self.is_ref(src.ty) {
             return None;
         }
@@ -226,12 +226,14 @@ impl Lowerer<'_> {
         Some(let_in(arg_binds.into_iter().rev(), result))
     }
 
-    /// Lower the call arguments: the sequence argument is always evaluated
-    /// eagerly; invariant extra parameters are shared outside the loop when
-    /// infallible (or when the operator is eager), and otherwise passed as
-    /// lazy thunks so an error in an unused argument on `<<>>` matches TLC.
+    /// Lower the call arguments of a structural recursion: the stepping
+    /// argument at `step_idx` is always evaluated eagerly; invariant extra
+    /// parameters are shared outside the loop when infallible and string-free
+    /// (or when the operator is eager), and otherwise passed as lazy thunks so
+    /// an error or string interning in an unused argument on the base case
+    /// matches TLC.
     #[allow(clippy::too_many_arguments)]
-    fn lower_seq_rec_args(
+    pub(super) fn lower_rec_args(
         &mut self,
         d: DefId,
         params: &[LocalId],
@@ -239,14 +241,14 @@ impl Lowerer<'_> {
         args: &[hir::Expr],
         env: &LEnv,
         st: &St,
-        seq_idx: usize,
+        step_idx: usize,
     ) -> Option<(Expr, LEnv, Vec<(Temp, Expr)>)> {
         let defer = self.ip.defers_arg_errors(d);
         let mut env2 = base.clone();
         let mut binds = Vec::new();
         let mut src = None;
         for (idx, (&p, a)) in params.iter().zip(args).enumerate() {
-            if idx == seq_idx {
+            if idx == step_idx {
                 let x = self.expr(a, env, st);
                 if !defer && idx + 1 < args.len() {
                     let (x, b) = self.share(x);
@@ -262,10 +264,10 @@ impl Lowerer<'_> {
                 let (x, b) = self.share(x);
                 binds.extend(b);
                 env2 = env2.bind(p, LBind::Ir(x));
-            } else {
+            } else if !self.expr_makes_strings(a, env) {
                 let mark = self.frame.snapshot();
-                let x = self.expr(a, env, st);
-                if self.cannot_fail(&x) {
+                let x = self.with_guarded_branch(true, |this| this.expr(a, env, st));
+                if !self.expr_unwind && self.cannot_fail(&x) {
                     let (x, b) = self.share(x);
                     binds.extend(b);
                     env2 = env2.bind(p, LBind::Ir(x));
@@ -273,6 +275,8 @@ impl Lowerer<'_> {
                     self.frame.restore(mark);
                     env2 = env2.bind(p, LBind::Thunk(a.clone(), env.clone()));
                 }
+            } else {
+                env2 = env2.bind(p, LBind::Thunk(a.clone(), env.clone()));
             }
         }
         Some((src?, env2, binds))
@@ -465,11 +469,10 @@ impl Lowerer<'_> {
         found
     }
 
-    /// The result type of a map loop: the computed encoding when the call
-    /// has no destination, else the destination's when it is a sequence of
-    /// the same element shape with room for every element (a mapped
-    /// sequence is never longer than its source).
-    fn destination(&self, into: Option<ShapeId>, computed: ShapeId, elem: &Shape, max_len: usize) -> Option<Ty> {
+    /// The result type of a map/collect loop: the computed encoding when the
+    /// call has no destination, else the destination's when it is a sequence of
+    /// the same element shape with room for every element.
+    pub(super) fn destination(&self, into: Option<ShapeId>, computed: ShapeId, elem: &Shape, max_len: usize) -> Option<Ty> {
         let Some(sid) = into else { return Some(Ty::Enc(computed)) };
         let Shape::Seq { elem: de, max_len: dm } = self.typing.shape(sid) else { return None };
         (de.as_ref() == elem && *dm >= max_len).then_some(Ty::Enc(sid))
@@ -477,7 +480,7 @@ impl Lowerer<'_> {
 
     /// `x` in an encoded element shape: a `Collect` element is a value
     /// pointer in every backend, so a scalar is encoded in its shape.
-    fn encode_element(&mut self, x: Expr) -> Option<(ShapeId, Expr)> {
+    pub(super) fn encode_element(&mut self, x: Expr) -> Option<(ShapeId, Expr)> {
         match x.ty {
             Ty::Enc(id) => Some((id, x)),
             Ty::Bool => {
@@ -505,7 +508,7 @@ fn bind_elem_and_lets(base: &LEnv, elem_local: LocalId, elem_val: Expr, let_defs
 }
 
 /// Peel leading `LET` wrappers from `e`, collecting their definitions in order.
-fn peel_lets(mut e: &hir::Expr) -> (Vec<DefId>, &hir::Expr) {
+pub(super) fn peel_lets(mut e: &hir::Expr) -> (Vec<DefId>, &hir::Expr) {
     let mut defs = Vec::new();
     while let H::Let { defs: ds, body } = &*e.kind {
         defs.extend_from_slice(ds);
@@ -515,22 +518,21 @@ fn peel_lets(mut e: &hir::Expr) -> (Vec<DefId>, &hir::Expr) {
 }
 
 /// Whether `e` is the empty sequence literal `<<>>`.
-fn is_empty_seq(e: &hir::Expr) -> bool {
+pub(super) fn is_empty_seq(e: &hir::Expr) -> bool {
     matches!(&*e.kind, H::Tuple(es) if es.is_empty())
 }
 
-/// Find the unique stepping sequence parameter `seq_idx` and split `body` into
-/// its empty-sequence base and recursive step.
-fn split_recursion<'a>(
+/// Find the unique stepping parameter `idx` and split `body` into
+/// `(idx, empty_base, recursive_step)` using `empty_test`.
+pub(super) fn split_recursion<'a>(
     body: &'a hir::Expr,
     params: &[LocalId],
-    outer_lets: &[DefId],
-    prog: &tlx_sema::Program,
+    empty_test: impl Fn(&hir::Expr, LocalId) -> Option<bool>,
 ) -> Option<(usize, &'a hir::Expr, &'a hir::Expr)> {
     let match_cond = |cond: &hir::Expr| -> Option<(usize, bool)> {
         let mut found = None;
         for (i, &p) in params.iter().enumerate() {
-            if let Some(is_empty) = empty_test(cond, p, outer_lets, prog) {
+            if let Some(is_empty) = empty_test(cond, p) {
                 if found.is_some() {
                     return None;
                 }
@@ -647,7 +649,7 @@ fn is_tail(e: &hir::Expr, p: LocalId) -> bool {
 }
 
 /// Whether `e` is parameter `p`.
-fn is_param(e: &hir::Expr, p: LocalId) -> bool {
+pub(super) fn is_param(e: &hir::Expr, p: LocalId) -> bool {
     matches!(&*e.kind, H::Local(l) if *l == p)
 }
 
