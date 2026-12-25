@@ -9,7 +9,7 @@ use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::*;
 
 use crate::env::{Binding, Env, OpVal, Thunk};
-use crate::error::{EResult, EvalError};
+use crate::error::{ConfigErrorKind, EResult, EvalError};
 use crate::eval::Ctx;
 use crate::interp::Interp;
 
@@ -120,7 +120,8 @@ pub(super) fn bind_op_args(ip: &Interp, name: &str, params: &[LocalId], args: &[
 }
 
 /// What level construct [`LevelWalker`] searches for (`CODE-08`: shared
-/// iterative traversal for `is_action_free_in` and `is_temporal_expr_in`).
+/// iterative traversal for `is_action_free_in`, `is_temporal_expr_in`, and
+/// `has_unbound_local_in`).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LevelQuery {
     /// Any action-level or temporal construct (`Prime`, `Unchanged`, `Compose`,
@@ -130,6 +131,9 @@ enum LevelQuery {
     /// Only temporal constructs (`Always`, `Eventually`, `LeadsTo`,
     /// `WhilePlus`, `Fairness`, `TemporalQuant`).
     Temporal,
+    /// Any free `Local` or `OpRef::Param` not shadowed by an enclosing binder
+    /// and not bound in `env`.
+    UnboundLocal,
 }
 
 impl LevelQuery {
@@ -139,7 +143,12 @@ impl LevelQuery {
                 matches!(b, B::Prime | B::Unchanged | B::Compose | B::Always | B::Eventually | B::LeadsTo | B::WhilePlus)
             }
             Self::Temporal => matches!(b, B::Always | B::Eventually | B::LeadsTo | B::WhilePlus),
+            Self::UnboundLocal => false,
         }
+    }
+
+    fn walks_all(self) -> bool {
+        self != Self::Temporal
     }
 }
 
@@ -215,6 +224,14 @@ impl<'a> LevelWalker<'a> {
         self.stack.push(LevelStep::Expr(expr, env));
     }
 
+    fn active_shadowed(&self) -> &[LocalId] {
+        if self.mode == LevelQuery::UnboundLocal {
+            &self.shadowed[..]
+        } else {
+            &self.shadowed[self.shadow_base..]
+        }
+    }
+
     fn push_bound<'b>(
         &mut self,
         sets: impl IntoIterator<Item = &'b Expr>,
@@ -273,7 +290,7 @@ impl<'a> LevelWalker<'a> {
                         ));
                         break;
                     }
-                    let cacheable = self.shadowed[self.shadow_base..].is_empty() && !is_primitive_leaf(&cur_e.kind);
+                    let cacheable = self.active_shadowed().is_empty() && !is_primitive_leaf(&cur_e.kind);
                     if cacheable {
                         let key = (Arc::as_ptr(&cur_e.kind) as usize, cur_env.ptr_id());
                         if self.clean_pairs.contains(&key) {
@@ -295,14 +312,29 @@ impl<'a> LevelWalker<'a> {
 
     fn visit_expr(&mut self, cur_e: Expr, cur_env: Env) -> bool {
         match &*cur_e.kind {
-            ExprKind::Builtin { op: B::Enabled, .. } => false,
+            ExprKind::Builtin { op: B::Enabled, args } => {
+                if self.mode == LevelQuery::UnboundLocal {
+                    for c in args {
+                        self.stack.push(LevelStep::Expr(c.clone(), cur_env.clone()));
+                    }
+                }
+                false
+            }
             ExprKind::Builtin { op, .. } if self.mode.matches_builtin(*op) => true,
-            ExprKind::Fairness { .. } | ExprKind::TemporalQuant { .. } => true,
-            ExprKind::BoxAction { .. } | ExprKind::AngleAction { .. } => self.mode == LevelQuery::ActionOrTemporal,
+            ExprKind::Fairness { .. } | ExprKind::TemporalQuant { .. } if self.mode != LevelQuery::UnboundLocal => true,
+            ExprKind::BoxAction { .. } | ExprKind::AngleAction { .. } if self.mode != LevelQuery::UnboundLocal => {
+                self.mode == LevelQuery::ActionOrTemporal
+            }
             ExprKind::Local(l) => {
-                if !self.shadowed[self.shadow_base..].contains(l) {
-                    if let Some((target, target_env)) = cur_env.lookup(*l).and_then(|b| b.by_name(&self.ip.prog)) {
-                        self.push_scoped(target.clone(), target_env.clone(), None);
+                if !self.active_shadowed().contains(l) {
+                    match cur_env.lookup(*l) {
+                        None if self.mode == LevelQuery::UnboundLocal => return true,
+                        Some(b) => {
+                            if let Some((target, target_env)) = b.by_name(&self.ip.prog) {
+                                self.push_scoped(target.clone(), target_env.clone(), None);
+                            }
+                        }
+                        None => {}
                     }
                 }
                 false
@@ -324,7 +356,7 @@ impl<'a> LevelWalker<'a> {
                 false
             }
             ExprKind::Builtin { op, args } => {
-                if self.mode == LevelQuery::ActionOrTemporal || matches!(op, B::Not | B::Implies | B::Equiv) {
+                if self.mode.walks_all() || matches!(op, B::Not | B::Implies | B::Equiv) {
                     for c in args {
                         self.stack.push(LevelStep::Expr(c.clone(), cur_env.clone()));
                     }
@@ -348,7 +380,7 @@ impl<'a> LevelWalker<'a> {
                 false
             }
             ExprKind::Quant { bounds, body, .. } => {
-                let sets: &[Bound] = if self.mode == LevelQuery::ActionOrTemporal { bounds.as_slice() } else { &[] };
+                let sets: &[Bound] = if self.mode.walks_all() { bounds.as_slice() } else { &[] };
                 self.push_bound(sets.iter().map(|b| &b.set), bounds.iter().flat_map(|b| b.vars.locals().iter().copied()), body, &cur_env);
                 false
             }
@@ -397,7 +429,7 @@ impl<'a> LevelWalker<'a> {
                     self.push_scoped(body.clone(), base_env, Some(LevelStep::PopDef(id)));
                 }
             }
-            ResolvedOp::Fn { id, bounds, body, base_env } if self.mode == LevelQuery::ActionOrTemporal => {
+            ResolvedOp::Fn { id, bounds, body, base_env } if self.mode.walks_all() => {
                 if self.seen_defs.contains(&id) {
                     self.hit_cycle = true;
                 } else {
@@ -409,11 +441,25 @@ impl<'a> LevelWalker<'a> {
     }
 
     fn visit_apply(&mut self, op: OpRef, args: &[Expr], cur_env: &Env) -> bool {
+        if self.mode == LevelQuery::UnboundLocal {
+            if let OpRef::Param(l) = op {
+                if !self.active_shadowed().contains(&l) && cur_env.lookup(l).is_none() {
+                    return true;
+                }
+            }
+        }
         match resolve_op(self.ip, op, cur_env) {
-            ResolvedOp::Builtin(B::Enabled) => false,
+            ResolvedOp::Builtin(B::Enabled) => {
+                if self.mode == LevelQuery::UnboundLocal {
+                    for a in args {
+                        self.stack.push(LevelStep::Expr(a.clone(), cur_env.clone()));
+                    }
+                }
+                false
+            }
             ResolvedOp::Builtin(b) if self.mode.matches_builtin(b) => true,
             ResolvedOp::Builtin(b) => {
-                if self.mode == LevelQuery::ActionOrTemporal || matches!(b, B::Not | B::Implies | B::Equiv) {
+                if self.mode.walks_all() || matches!(b, B::Not | B::Implies | B::Equiv) {
                     for a in args {
                         self.stack.push(LevelStep::Expr(a.clone(), cur_env.clone()));
                     }
@@ -440,7 +486,7 @@ impl<'a> LevelWalker<'a> {
                 for a in args {
                     self.stack.push(LevelStep::Expr(a.clone(), cur_env.clone()));
                 }
-                if self.mode == LevelQuery::ActionOrTemporal {
+                if self.mode.walks_all() {
                     if self.seen_defs.contains(&id) {
                         self.hit_cycle = true;
                     } else {
@@ -473,18 +519,28 @@ impl<'a> LevelWalker<'a> {
     }
 
     fn visit_op_arg(&mut self, op: OpRef, cur_env: &Env) -> bool {
+        if self.mode == LevelQuery::UnboundLocal {
+            if let OpRef::Param(l) = op {
+                if !self.active_shadowed().contains(&l) && cur_env.lookup(l).is_none() {
+                    return true;
+                }
+            }
+        }
         match resolve_op(self.ip, op, cur_env) {
             ResolvedOp::Builtin(b) if self.mode.matches_builtin(b) => true,
-            ResolvedOp::Def { id, body, base_env, .. } => {
+            ResolvedOp::Def { id, params, body, base_env } => {
                 if self.seen_defs.contains(&id) {
                     self.hit_cycle = true;
                 } else {
                     self.seen_defs.push(id);
-                    self.push_scoped(body.clone(), base_env, Some(LevelStep::PopDef(id)));
+                    self.stack.push(LevelStep::PopDef(id));
+                    self.stack.push(LevelStep::RestoreShadowBase(self.shadow_base));
+                    self.shadow_base = self.shadowed.len();
+                    self.push_bound(std::iter::empty(), params.iter().copied(), body, &base_env);
                 }
                 false
             }
-            ResolvedOp::Fn { id, bounds, body, base_env } if self.mode == LevelQuery::ActionOrTemporal => {
+            ResolvedOp::Fn { id, bounds, body, base_env } if self.mode.walks_all() => {
                 if self.seen_defs.contains(&id) {
                     self.hit_cycle = true;
                 } else {
@@ -498,7 +554,10 @@ impl<'a> LevelWalker<'a> {
                     self.hit_cycle = true;
                 } else {
                     self.seen_lambdas.push(lam_ptr);
-                    self.push_scoped(lam.body.clone(), lam.env.clone(), Some(LevelStep::PopLambda(lam_ptr)));
+                    self.stack.push(LevelStep::PopLambda(lam_ptr));
+                    self.stack.push(LevelStep::RestoreShadowBase(self.shadow_base));
+                    self.shadow_base = self.shadowed.len();
+                    self.push_bound(std::iter::empty(), lam.params.iter().copied(), &lam.body, &lam.env);
                 }
                 false
             }
@@ -758,6 +817,23 @@ pub(super) fn is_temporal_expr(ip: &Interp, e: &Expr) -> bool {
     is_temporal_expr_in(ip, e, &Env::EMPTY)
 }
 
+/// Whether `e` in `env` references any free `Local` or operator parameter not
+/// bound in `env` or shadowed by an inner binder. Fails closed (`true`) when
+/// analysis exceeds `MAX_LEVEL_QUERY_STEPS`.
+fn has_unbound_local_in(ip: &Interp, e: &Expr, env: &Env) -> bool {
+    !matches!(LevelWalker::new(ip, e, env, LevelQuery::UnboundLocal, &mut Vec::new()).run(), Ok(false))
+}
+
+/// Whether a quantifier bound domain `set` is syntactically constant and closed
+/// in `env` (no state/action/temporal references, no effects, and no unbound
+/// outer-quantifier locals).
+fn is_closed_const_bound_set(ip: &Interp, set: &Expr, env: &Env) -> bool {
+    is_action_free_in(ip, set, env)
+        && !is_temporal_expr_in(ip, set, env)
+        && ip.is_constant_in(set, env)
+        && !has_unbound_local_in(ip, set, env)
+}
+
 /// Result of probing a quantifier's bound domains in `Ctx::NONE` (empty state).
 pub(super) enum ConstBoundsProbe {
     /// At least one bound domain evaluated to empty after evaluating every
@@ -768,9 +844,22 @@ pub(super) enum ConstBoundsProbe {
     NonEmpty { total: Option<usize> },
     /// Probing stopped on the active deterministic evaluation-step fuel budget.
     Incomplete,
+    /// A closed constant-level bound domain failed evaluation, enumeration, or
+    /// tuple-binder matching in `Ctx::NONE` (startup evaluation error).
+    ConstError(EvalError),
     /// At least one bound could not be evaluated or validated in `Ctx::NONE`
-    /// (state-dependent, non-enumerable, erroring, or invalid tuple shape).
+    /// because it depends on state/action/effects or an unbound outer local.
     Failed,
+}
+
+fn classify_bound_err(ip: &Interp, set: &Expr, env: &Env, err: EvalError) -> ConstBoundsProbe {
+    if err.is_fuel_exhausted() {
+        ConstBoundsProbe::Incomplete
+    } else if !err.is_speculative_abort() && is_closed_const_bound_set(ip, set, env) {
+        ConstBoundsProbe::ConstError(err.with_config(ConfigErrorKind::Eval))
+    } else {
+        ConstBoundsProbe::Failed
+    }
 }
 
 /// Evaluate every bound domain of `bounds` in `Ctx::NONE` (without effects),
@@ -791,18 +880,17 @@ pub(super) fn probe_const_bounds(ip: &Arc<Interp>, bounds: &[Bound], env: &Env, 
     if bounds.is_empty() || exprs_may_have_effects(ip, bounds.iter().map(|b| b.set.clone()), env) {
         return ConstBoundsProbe::Failed;
     }
-    let shape = ip.without_effects(|| -> Result<Option<(bool, Option<usize>)>, EvalError> {
+    ip.without_effects(|| -> ConstBoundsProbe {
         let mut any_empty = false;
         let mut total: Option<usize> = compute_details.then_some(1);
-        let mut domains: Vec<(&BoundVars, crate::eval::BoundElems)> =
+        let mut domains: Vec<(&BoundVars, &Expr, crate::eval::BoundElems)> =
             if compute_details { Vec::with_capacity(bounds.len()) } else { Vec::new() };
         let mul_slots =
             |total: Option<usize>, len: usize, slots: usize| -> Option<usize> { (0..slots).try_fold(total?, |t, _| t.checked_mul(len)) };
         for b in bounds {
             let elems = match ip.bound_elems(&b.set, env, &Ctx::NONE) {
                 Ok(e) => e,
-                Err(e) if e.is_fuel_exhausted() => return Err(e),
-                Err(_) => return Ok(None),
+                Err(err) => return classify_bound_err(ip, &b.set, env, err),
             };
             let slots = match &b.vars {
                 BoundVars::Many(ls) => ls.len(),
@@ -819,15 +907,15 @@ pub(super) fn probe_const_bounds(ip: &Arc<Interp>, bounds: &[Bound], env: &Env, 
                 crate::eval::BoundElems::Stream(v) => {
                     let empty = match tlx_value::ops::for_each_enumerated(v, &mut |_| Ok(false)) {
                         Ok(empty) => empty,
-                        Err(_) if tlx_value::fuel::is_exhausted() => return Err(EvalError::fuel_exhausted()),
-                        Err(_) => return Ok(None),
+                        Err(_) if tlx_value::fuel::is_exhausted() => return ConstBoundsProbe::Incomplete,
+                        Err(err) => return classify_bound_err(ip, &b.set, env, err.into()),
                     };
                     if empty {
                         any_empty = true;
                     } else if !any_empty && total.is_some() {
                         let card = match tlx_value::ops::cardinality(v) {
                             Ok(c) => usize::try_from(c).ok(),
-                            Err(_) if tlx_value::fuel::is_exhausted() => return Err(EvalError::fuel_exhausted()),
+                            Err(_) if tlx_value::fuel::is_exhausted() => return ConstBoundsProbe::Incomplete,
                             Err(_) => None,
                         };
                         total = card.and_then(|c| mul_slots(total, c, slots));
@@ -835,38 +923,55 @@ pub(super) fn probe_const_bounds(ip: &Arc<Interp>, bounds: &[Bound], env: &Env, 
                 }
             }
             if compute_details {
-                domains.push((&b.vars, elems));
+                domains.push((&b.vars, &b.set, elems));
             }
         }
         if any_empty {
-            return Ok(Some((true, None)));
+            return ConstBoundsProbe::Empty;
         }
         if compute_details {
-            for (vars, elems) in &domains {
-                if matches!(vars, BoundVars::Tuple(_)) {
-                    match elems {
-                        crate::eval::BoundElems::Elems(e) => {
-                            for i in 0..e.len() {
-                                match ip.bind_bound_vars(vars, e.get(i), env) {
-                                    Ok(_) => {}
-                                    Err(e) if e.is_fuel_exhausted() => return Err(e),
-                                    Err(_) => return Ok(None),
+            let budgeted = crate::interp::eval_fuel_active();
+            for (vars, set, elems) in &domains {
+                if !matches!(vars, BoundVars::Tuple(_)) {
+                    continue;
+                }
+                match elems {
+                    crate::eval::BoundElems::Elems(e) => {
+                        for i in 0..e.len() {
+                            if budgeted {
+                                if let Err(err) = crate::interp::tick_eval_fuel() {
+                                    return classify_bound_err(ip, set, env, err);
                                 }
                             }
+                            if let Err(err) = ip.bind_bound_vars(vars, e.get(i), env) {
+                                return classify_bound_err(ip, set, env, err);
+                            }
                         }
-                        crate::eval::BoundElems::Stream(_) => return Ok(None),
+                    }
+                    crate::eval::BoundElems::Stream(v) => {
+                        let mut bind_err: Option<EvalError> = None;
+                        let r = tlx_value::ops::for_each_enumerated(v, &mut |elem| match ip.bind_bound_vars(vars, elem, env) {
+                            Ok(_) => Ok(true),
+                            Err(err) => {
+                                bind_err = Some(err);
+                                Ok(false)
+                            }
+                        });
+                        if let Some(err) = bind_err {
+                            return classify_bound_err(ip, set, env, err);
+                        }
+                        if let Err(err) = r {
+                            if tlx_value::fuel::is_exhausted() {
+                                return ConstBoundsProbe::Incomplete;
+                            }
+                            return classify_bound_err(ip, set, env, err.into());
+                        }
                     }
                 }
             }
         }
-        Ok(Some((false, total)))
-    });
-    match shape {
-        Err(e) if e.is_fuel_exhausted() => ConstBoundsProbe::Incomplete,
-        Err(_) | Ok(None) => ConstBoundsProbe::Failed,
-        Ok(Some((true, _))) => ConstBoundsProbe::Empty,
-        Ok(Some((false, total))) => ConstBoundsProbe::NonEmpty { total },
-    }
+        ConstBoundsProbe::NonEmpty { total }
+    })
 }
 
 /// The body of operator definition `d` (after cfg redirection) if it

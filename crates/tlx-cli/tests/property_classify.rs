@@ -634,3 +634,190 @@ fn domain_fuel_incomplete_controls_preserve_verdicts() {
         assert_modes_within(&format!("fuel_invariant_{n}"), &dir, 12, "Error: Invariant", Duration::from_secs(10));
     }
 }
+
+#[test]
+fn post_cap_spec_trivial_conjuncts_reject_on_empty_init() {
+    let prefix = r"\A i \in 1..20000 : \A j \in {i} : [](x >= 0)";
+    // Mix constant and state-dependent inner bounds so normal mode cannot
+    // descend into the inner quantifier; deferred validation must itself
+    // reject literal FALSE, boolean CONSTANT F = FALSE, and 0-ary F == FALSE.
+    let cases: &[(&str, &str, &str, &str, &str)] = &[
+        ("post-cap-false-lit", "", "", r"\A a \in {1, 2} : \A b \in (IF a = 1 THEN {1} ELSE {x}) : FALSE", "FALSE"),
+        (
+            "post-cap-false-const",
+            "CONSTANT F\n",
+            "CONSTANT F = FALSE\n",
+            r"\A a \in {1, 2} : \A b \in (IF a = 1 THEN {1} ELSE {x}) : F",
+            "F",
+        ),
+        ("post-cap-false-def", "F == FALSE\n", "", r"\A a \in {1, 2} : \A b \in (IF a = 1 THEN {1} ELSE {x}) : F", "F"),
+        (
+            "post-cap-late-index-false",
+            "Wrap(v) == v\nF == FALSE\n",
+            "",
+            r"\A k \in 1..20000 : \A b \in (IF k = 19999 THEN {1} ELSE {x}) : Wrap(F)",
+            "F",
+        ),
+    ];
+    for &(label, decls, cfg_extra, tail, expected_name) in cases {
+        let tla = format!(
+            "---- MODULE P ----\nEXTENDS Integers\n{decls}VARIABLE x\nInit == x \\in {{}}\nNext == x' = x\nProp == ({prefix}) /\\ ({tail})\n====\n"
+        );
+        let cfg = format!("{cfg_extra}INIT Init\nNEXT Next\nPROPERTY Prop\n");
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &tla, &cfg);
+        let msg = format!("Error: The spec is trivially false because {expected_name} is false.");
+        assert_modes(label, &dir, 151, &msg);
+    }
+
+    // Positive controls: TRUE / CONSTANT T = TRUE / 0-ary T == TRUE pass on empty Init.
+    for (label, decls, cfg_extra, atom) in [
+        ("post-cap-true-lit", "", "", "TRUE"),
+        ("post-cap-true-const", "CONSTANT T\n", "CONSTANT T = TRUE\n", "T"),
+        ("post-cap-true-def", "T == TRUE\n", "", "T"),
+    ] {
+        let tla = format!(
+            "---- MODULE P ----\nEXTENDS Integers\n{decls}VARIABLE x\nInit == x \\in {{}}\nNext == x' = x\nProp == ({prefix}) /\\ (\\A a \\in {{1, 2}} : \\A b \\in (IF a = 1 THEN {{1}} ELSE {{x}}) : {atom})\n====\n"
+        );
+        let cfg = format!("{cfg_extra}INIT Init\nNEXT Next\nPROPERTY Prop\n");
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &tla, &cfg);
+        assert_modes(label, &dir, 0, "Model checking completed. No error has been found.");
+    }
+}
+
+#[test]
+fn constant_domain_errors_fail_at_startup_while_state_bounds_defer() {
+    let direct_and_post_cap: &[(&str, &str)] = &[
+        ("direct-div0", r"\A j \in {1 \div 0} : x # j"),
+        ("direct-nat", r"\A j \in Nat : x # j"),
+        ("direct-nonset", r"\A j \in 42 : x # j"),
+        ("direct-tuple-arity", r"\A <<a, b>> \in {1} : x # a"),
+        ("direct-tuple-stream", r"\A <<a, b>> \in SUBSET {1} : x # a"),
+        ("direct-empty-then-div0", r"\A a \in {}, j \in {1 \div 0} : x # j"),
+        ("direct-let-shadow-div0", r"\A j \in {k \in 1..2 : LET G == k IN (1 \div 0) = G} : x # j"),
+        ("postcap-div0", r"\A i \in 1..20000 : \A j \in (IF i = 19999 THEN {1 \div 0} ELSE {1}) : x # j"),
+        ("postcap-nat", r"\A i \in 1..20000 : \A j \in (IF i = 19999 THEN Nat ELSE {1}) : x # j"),
+        ("postcap-nonset", r"\A i \in 1..20000 : \A j \in (IF i = 19999 THEN 42 ELSE {1}) : x # j"),
+        ("postcap-tuple-arity", r"\A i \in 1..20000 : \A <<a, b>> \in (IF i = 19999 THEN {1} ELSE {<<1, 2>>}) : x # a"),
+    ];
+    for &(label, prop) in direct_and_post_cap {
+        let (tla, cfg) = spec("", r"x \in {}", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 75, "Error:");
+    }
+
+    // Genuinely state-dependent domains must stay runtime quantifiers and pass on empty Init.
+    for (label, prop) in [
+        ("state-div-x", r"\A j \in {1 \div x} : x # j"),
+        ("state-x-then-div0", r"\A a \in {x}, j \in {1 \div 0} : x # j"),
+        ("state-postcap-div-x", r"\A i \in 1..20000 : \A j \in (IF i = 19999 THEN {1 \div x} ELSE {1}) : x # j"),
+    ] {
+        let (tla, cfg) = spec("", r"x \in {}", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 0, "Model checking completed. No error has been found.");
+    }
+}
+
+#[test]
+fn variable_free_post_cap_all_true_quantifier_exits_zero() {
+    let varfree_tla = |prop: &str| format!("---- MODULE P ----\nEXTENDS Integers\nSpec == TRUE /\\ [][TRUE]_<<>>\nProp == {prop}\n====\n");
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+
+    // Both plain constant Prop and non-constant-level (LET u == []TRUE IN ...)
+    // variable-free Prop (which bypasses `tlc_has_value` and exercises
+    // `handle_forall` + `validate_aborted_forall`) exit 0.
+    for (label, prop) in [
+        ("varfree-all-true", r"\A i \in 1..20000 : \A b \in (IF i > 0 THEN {TRUE} ELSE {FALSE}) : b"),
+        ("varfree-all-true-let-box", r"\A i \in 1..20000 : \A b \in (IF i > 0 THEN {TRUE} ELSE {FALSE}) : (LET u == []TRUE IN b)"),
+        (
+            "varfree-after-exhausted-prefix",
+            r"(\A i \in 1..20000 : \A b \in (IF i > 0 THEN {TRUE} ELSE {FALSE}) : (LET u == []TRUE IN b)) /\ (\A j \in 1..10 : \A c \in (IF j > 0 THEN {TRUE} ELSE {FALSE}) : c)",
+        ),
+    ] {
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &varfree_tla(prop), cfg);
+        assert_modes(label, &dir, 0, "Model checking completed. No error has been found.");
+    }
+
+    // Negative controls: a late non-Boolean element still requires state checking
+    // (missing INIT, exit 151), and a late FALSE raises SpecTrivial (exit 151).
+    let nonbool = r"\A i \in 1..20000 : \A b \in (IF i = 20000 THEN {1} ELSE {TRUE}) : (LET u == []TRUE IN b)";
+    let dir = tlx_testkit::TempDir::with_spec("pc-varfree-late-nonbool", &varfree_tla(nonbool), cfg);
+    assert_modes("varfree_late_nonbool", &dir, 151, "Error:");
+
+    let late_false = r"\A i \in 1..20000 : \A b \in (IF i = 20000 THEN {FALSE} ELSE {TRUE}) : (LET u == []TRUE IN b)";
+    let dir = tlx_testkit::TempDir::with_spec("pc-varfree-late-false", &varfree_tla(late_false), cfg);
+    assert_modes("varfree_late_false", &dir, 151, "Error: The spec is trivially false because b is false.");
+}
+
+#[test]
+fn streamed_validation_rejects_late_empty_domain_above_growth_limit() {
+    for (label, prop) in [
+        ("above-growth-pair", r"\A a, b \in 1..1001 : \A k \in (IF a = 1001 /\ b = 1001 THEN {} ELSE {1}) : [](x # k)"),
+        ("above-growth-nested", r"\A a \in 1..1001 : \A b \in 1..1001 : \A k \in (IF a = 1001 /\ b = 1001 THEN {} ELSE {1}) : [](x # k)"),
+    ] {
+        let (tla, cfg) = spec("", "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &tla, cfg);
+        assert_modes_within(
+            label,
+            &dir,
+            77,
+            "Error: Temporal formula is a tautology (its negation is unsatisfiable).",
+            Duration::from_secs(30),
+        );
+    }
+}
+
+#[test]
+fn nested_dependent_interval_ranges_reuse_validated_prefixes() {
+    // Reviewer regressions: 2,001,000 raw `(i, j)` bindings with only 2,000
+    // unique `j` values — direct, right-growing, helper-wrapped, and multi-bound.
+    for (label, extra, prop) in [
+        ("triangle-empty", "", r"\A i \in 1..2000 : \A j \in 1..i : \A k \in (IF j = 2000 THEN {} ELSE {j}) : x # k"),
+        ("triangle-right-empty", "", r"\A i \in 1..2000 : \A j \in (2001 - i)..2000 : \A k \in (IF j = 1 THEN {} ELSE {j}) : x # k"),
+        (
+            "triangle-helper-empty",
+            "Check(v) == \\A k \\in (IF v = 2000 THEN {} ELSE {v}) : x # k\n",
+            r"\A i \in 1..2000 : \A j \in 1..i : Check(j)",
+        ),
+        (
+            "triangle-multibound-empty",
+            "",
+            r"\A i \in 1..2000 : \A a \in {1, 2}, j \in 1..i : \A k \in (IF a = 2 /\ j = 2000 THEN {} ELSE {j}) : x # k",
+        ),
+    ] {
+        let (tla, cfg) = spec(extra, r"x \in {}", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &tla, cfg);
+        assert_modes_within(
+            label,
+            &dir,
+            77,
+            "Error: Temporal formula is a tautology (its negation is unsatisfiable).",
+            Duration::from_secs(10),
+        );
+    }
+
+    // Valid nested dependent invariant preserves its invariant classification
+    // instead of falling back to liveness expansion.
+    let (tla, cfg) = spec("", "x = 0", r"\A i \in 1..2000 : \A j \in 1..i : \A k \in {j} : [](x # k)");
+    let dir = tlx_testkit::TempDir::with_spec("pc-triangle-inv-ok", &tla, cfg);
+    assert_modes_within("triangle_inv_ok", &dir, 0, "Model checking completed. No error has been found.", Duration::from_secs(10));
+
+    let (tla, cfg) = spec("", "x = 2000", r"\A i \in 1..2000 : \A j \in 1..i : \A k \in {j} : [](x # k)");
+    let dir = tlx_testkit::TempDir::with_spec("pc-triangle-inv-violated", &tla, cfg);
+    assert_modes_within("triangle_inv_violated", &dir, 12, "Error: Invariant", Duration::from_secs(10));
+
+    // Outer-variable dependency in the body prevents false cross-`i` prefix
+    // reuse and still completes across full `1..2000` nested domains.
+    let (tla, cfg) = spec("", r"x \in {}", r"\A i \in 1..2000 : \A j \in 1..i : \A k \in (IF i = 2000 /\ j = 1 THEN {} ELSE {j}) : x # k");
+    let dir = tlx_testkit::TempDir::with_spec("pc-triangle-outer-dep-taut", &tla, cfg);
+    assert_modes_within(
+        "triangle_outer_dep_taut",
+        &dir,
+        77,
+        "Error: Temporal formula is a tautology (its negation is unsatisfiable).",
+        Duration::from_secs(30),
+    );
+
+    let (tla, cfg) = spec("", "x = 0", r"\A i \in 1..2000 : \A j \in 1..i : \A k \in {i + j} : [](x # k)");
+    let dir = tlx_testkit::TempDir::with_spec("pc-triangle-outer-dep-inv", &tla, cfg);
+    assert_modes_within("triangle_outer_dep_inv", &dir, 0, "Model checking completed. No error has been found.", Duration::from_secs(30));
+}
