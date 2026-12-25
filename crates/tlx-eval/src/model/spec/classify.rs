@@ -19,8 +19,8 @@ use crate::interp::Interp;
 
 mod probe;
 use probe::{
-    expr_observes_target, references_scoped_def, spine_observes_locals, validate_expression_domains, with_probe_fuel,
-    MAX_CLASSIFY_PROBE_STEPS,
+    expr_observes_target, references_scoped_def, spine_observes_locals, validate_expression_domains, validation_binding_limit,
+    with_probe_fuel, ValidationSummary, MAX_CLASSIFY_PROBE_STEPS,
 };
 
 /// Split the temporal property `e` of the PROPERTY `name` (its definition
@@ -500,7 +500,10 @@ fn fallback_expansion(
 ) -> CResult {
     let result = probe_classify(ip, body, name, body_subs, body_env, &walk.active, &mut walk.probe_remaining)?;
     if result.aborted {
-        validate_aborted_forall(ip, body, body_subs, body_env, walk)?;
+        let summary = validate_aborted_forall(ip, body, body_subs, body_env, walk)?;
+        if summary.complete && !summary.any_runtime {
+            return Ok(());
+        }
     }
     let summary = result.summary;
     if !summary.runtime {
@@ -660,6 +663,8 @@ enum ForallProbe {
     NotForall,
     /// Evaluation stopped on the active deterministic fuel budget.
     Incomplete,
+    /// A closed constant-level bound domain failed evaluation/enumeration/binding.
+    ConstError(EvalError),
     /// At least one domain is empty (TLC's tautology error).
     Empty,
     /// All domains are nonempty; the product cardinality if bounded.
@@ -673,6 +678,7 @@ fn probe_forall(ip: &Arc<Interp>, bounds: &[Bound], env: &CEnv) -> ForallProbe {
         super::ConstBoundsProbe::Empty => ForallProbe::Empty,
         super::ConstBoundsProbe::NonEmpty { total } => ForallProbe::NonEmpty { total },
         super::ConstBoundsProbe::Incomplete => ForallProbe::Incomplete,
+        super::ConstBoundsProbe::ConstError(err) => ForallProbe::ConstError(err),
         super::ConstBoundsProbe::Failed => ForallProbe::NotForall,
     }
 }
@@ -715,6 +721,7 @@ fn handle_forall(
         ForallProbe::Empty => {
             return Err(ClassifyError::Eval(EvalError::config(ConfigErrorKind::Tautology, TAUTOLOGY)));
         }
+        ForallProbe::ConstError(err) => return Err(ClassifyError::Eval(err)),
         ForallProbe::Incomplete => {
             if walk.probe {
                 walk.probe_aborted = true;
@@ -723,7 +730,10 @@ fn handle_forall(
             // An enclosing exhausted fuel scope prevented the unfueled retry;
             // resolve through deferred validation, which reports an explicit
             // error if evaluation still cannot finish.
-            validate_aborted_forall(ip, e, subs, env, walk)?;
+            let summary = validate_aborted_forall(ip, e, subs, env, walk)?;
+            if summary.complete && !summary.any_runtime {
+                return Ok(());
+            }
             return classify_leaf(ip, e, name, env, walk, out);
         }
         ForallProbe::NotForall => {
@@ -753,14 +763,17 @@ fn handle_forall(
     let bound_locals: Vec<LocalId> = bounds.iter().flat_map(|b| b.vars.locals().iter().copied()).collect();
     let mut spine_active = walk.active.clone();
     let references = spine_observes_locals(ip, body, subs, env, &bound_locals, &mut spine_active, 0);
-    let limit = usize::try_from(tlx_value::limits::growth_limit()).unwrap_or(usize::MAX);
+    let limit = validation_binding_limit();
     if references && total.is_some_and(|n| n <= limit) {
         if walk.probe_remaining == 0 {
             if walk.probe {
                 walk.probe_aborted = true;
                 return classify_leaf(ip, e, name, env, walk, out);
             }
-            validate_aborted_forall(ip, e, subs, env, walk)?;
+            let summary = validate_aborted_forall(ip, e, subs, env, walk)?;
+            if summary.complete && !summary.any_runtime {
+                return Ok(());
+            }
         } else {
             let base = env.interp();
             let active = walk.active.clone();
@@ -808,11 +821,11 @@ fn handle_forall(
                 }
                 Err(err) => return Err(ClassifyError::Eval(err)),
             }
-            for (span, ok) in probe_status {
-                walk.probe_status.entry(span).and_modify(|v| *v &= ok).or_insert(ok);
-            }
             let aborted = probe_aborted || child_aborted;
             if aborted && walk.probe {
+                for (span, ok) in probe_status {
+                    walk.probe_status.entry(span).and_modify(|v| *v &= ok).or_insert(ok);
+                }
                 // The enclosing element probe cannot finish; classify this
                 // quantifier as an opaque leaf so the parent does not drop it
                 // and reports unknown runtime shape. Keep `probe_status` from
@@ -825,7 +838,19 @@ fn handle_forall(
                 return classify_leaf(ip, e, name, env, walk, out);
             }
             if aborted {
-                validate_aborted_forall(ip, e, subs, env, walk)?;
+                let summary = validate_aborted_forall(ip, e, subs, env, walk)?;
+                if !summary.complete {
+                    for span in probe_status.into_keys() {
+                        walk.probe_status.insert(span, false);
+                    }
+                }
+                if summary.complete && !summary.any_runtime {
+                    return Ok(());
+                }
+            } else {
+                for (span, ok) in probe_status {
+                    walk.probe_status.entry(span).and_modify(|v| *v &= ok).or_insert(ok);
+                }
             }
             if !aborted && !any_runtime {
                 // Every element binding classified to TRUE (dropped), as TLC does
@@ -864,7 +889,7 @@ fn handle_forall(
 
 /// Run deferred quantifier checks after speculative probing aborts and record
 /// their complete domain-probe evidence into the classification walk.
-fn validate_aborted_forall(ip: &Arc<Interp>, e: &Expr, subs: bool, env: &CEnv, walk: &mut Walk) -> CResult {
+fn validate_aborted_forall(ip: &Arc<Interp>, e: &Expr, subs: bool, env: &CEnv, walk: &mut Walk) -> CResult<ValidationSummary> {
     let active = walk.active.clone();
     validate_expression_domains(ip, e, subs, env, &active, &mut walk.probe_status).map_err(ClassifyError::Eval)
 }
@@ -1388,5 +1413,77 @@ mod tests {
                 assert_eq!(err.config, Some(ConfigErrorKind::Tautology), "n={n} order={order}");
             }
         }
+    }
+
+    #[test]
+    fn post_cap_spec_trivial_const_domain_errors_and_all_true_drop() {
+        // Post-cap SpecTrivial inside a mixed constant/state inner quantifier.
+        for (extra, atom, expected) in [("", "FALSE", "FALSE"), ("F == FALSE\n", "F", "F")] {
+            let prop = format!(
+                r"(\A i \in 1..20000 : \A j \in {{i}} : [](x >= 0)) /\ (\A a \in {{1, 2}} : \A b \in (IF a = 1 THEN {{1}} ELSE {{x}}) : {atom})"
+            );
+            let err = model(&format!("Init == x \\in {{}}\nNext == x' = x\n{extra}Prop == {prop}")).err().expect("post-cap SpecTrivial");
+            assert_eq!(err.config, Some(ConfigErrorKind::SpecTrivial), "{atom}");
+            assert_eq!(err.message, format!("The spec is trivially false because {expected} is false."), "{atom}");
+        }
+
+        // Direct and post-cap constant domain errors fail with ConfigErrorKind::Eval,
+        // while state-dependent bounds stay runtime Init parts.
+        for prop in [
+            r"\A j \in {1 \div 0} : x # j",
+            r"\A j \in Nat : x # j",
+            r"\A j \in 42 : x # j",
+            r"\A <<a, b>> \in {1} : x # a",
+            r"\A <<a, b>> \in SUBSET {1} : x # a",
+            r"\A j \in {k \in 1..2 : LET G == k IN (1 \div 0) = G} : x # j",
+            r"\A i \in 1..20000 : \A j \in (IF i = 19999 THEN {1 \div 0} ELSE {1}) : x # j",
+        ] {
+            let err = model(&format!("Init == x \\in {{}}\nNext == x' = x\nProp == {prop}"))
+                .err()
+                .unwrap_or_else(|| panic!("expected error: {prop}"));
+            assert_eq!(err.config, Some(ConfigErrorKind::Eval), "{prop}: {}", err.message);
+        }
+        let state_m = model("Init == x \\in {}\nNext == x' = x\nProp == \\A j \\in {1 \\div x} : x # j").expect("state-dependent bound");
+        assert_eq!(state_m.init_props.len(), 1);
+
+        // Post-cap all-TRUE quantifier (with a state-level sibling so
+        // `tlc_has_value` is false and `handle_forall` actually runs) drops
+        // cleanly without emitting a spurious Init part, while a late
+        // non-Boolean element retains its Init part.
+        let all_true = model(&init_next(r"Prop == [](x >= 0) /\ (\A i \in 1..20000 : \A b \in (IF i > 0 THEN {TRUE} ELSE {FALSE}) : b)"))
+            .expect("all-TRUE");
+        assert!(all_true.init_props.is_empty() && all_true.invariants.len() == 1 && all_true.live.is_empty());
+        let late_nonbool =
+            model(&init_next(r"Prop == [](x >= 0) /\ (\A i \in 1..20000 : \A b \in (IF i = 20000 THEN {1} ELSE {TRUE}) : b)"))
+                .expect("late non-bool");
+        assert_eq!(late_nonbool.init_props.len(), 1);
+        assert_eq!(late_nonbool.invariants.len(), 1);
+    }
+
+    #[test]
+    fn streamed_validation_detects_empty_domain_above_growth_limit() {
+        let t = Instant::now();
+        let body = init_next(r"Prop == \A a, b \in 1..1001 : \A k \in (IF a = 1001 /\ b = 1001 THEN {} ELSE {1}) : [](x # k)");
+        let err = model(&body).err().expect("1001x1001 late empty domain must be a tautology");
+        assert_eq!(err.config, Some(ConfigErrorKind::Tautology));
+        assert!(t.elapsed() < Duration::from_secs(15), "1001x1001 validation took {:?}", t.elapsed());
+
+        // Repeated dependent triangle ranges (`2,001,000` raw bindings, `2,000`
+        // unique `j` values) reuse validated interval prefixes and complete.
+        let tri_taut = "Init == x \\in {}\nNext == x' = x\nProp == \\A i \\in 1..2000 : \\A j \\in 1..i : \\A k \\in (IF j = 2000 THEN {} ELSE {j}) : x # k";
+        let err = model(tri_taut).err().expect("triangle late empty domain must be a tautology");
+        assert_eq!(err.config, Some(ConfigErrorKind::Tautology));
+
+        let tri_inv = init_next(r"Prop == \A i \in 1..2000 : \A j \in 1..i : \A k \in {j} : [](x # k)");
+        let m = model(&tri_inv).expect("triangle invariant classifies cleanly");
+        assert_eq!(m.invariants.len(), 1);
+        assert!(m.live.is_empty());
+
+        // Outer-dependent triangle ranges (`2,001,000` unique `(i, j)` pairs
+        // across small per-quantifier domains `<= 2000`) complete fully.
+        let od_taut = "Init == x \\in {}\nNext == x' = x\nProp == \\A i \\in 1..2000 : \\A j \\in 1..i : \\A k \\in (IF i = 2000 /\\ j = 1 THEN {} ELSE {j}) : x # k";
+        assert_eq!(model(od_taut).err().expect("outer-dep tautology").config, Some(ConfigErrorKind::Tautology));
+        let od_inv = model(&init_next(r"Prop == \A i \in 1..2000 : \A j \in 1..i : \A k \in {i + j} : [](x # k)")).expect("outer-dep inv");
+        assert!(od_inv.invariants.len() == 1 && od_inv.live.is_empty());
     }
 }
