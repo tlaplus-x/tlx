@@ -773,11 +773,15 @@ pub(super) fn live_spec(ip: &Arc<Interp>, props: &[(String, Expr)], spec_tempora
     }
     let fairness: Vec<tlx_live::Fairness> =
         b.spec.fairness.iter().map(|f| tlx_live::Fairness { strong: f.strong, enabled: f.enabled, taken: f.taken }).collect();
-    for (_, f) in &b.spec.props {
-        tlx_live::check_size(f, &fairness).map_err(EvalError::new)?;
+    if !assumptions.is_empty() {
+        let spec_check = Ltl::Not(Box::new(Ltl::And(assumptions)));
+        tlx_live::check_size(&spec_check, &fairness).map_err(|e| EvalError::new(e).with_config(ConfigErrorKind::Eval))?;
     }
-    let mut checks =
-        tlx_live::schedule_checks(b.spec.props.iter().map(|(_, f)| f), &fairness).map_err(|e| EvalError::new(e.to_string()))?;
+    for (_, f) in &b.spec.props {
+        tlx_live::check_size(f, &fairness).map_err(|e| EvalError::new(e).with_config(ConfigErrorKind::Eval))?;
+    }
+    let mut checks = tlx_live::schedule_checks(b.spec.props.iter().map(|(_, f)| f), &fairness)
+        .map_err(|e| EvalError::new(e.to_string()).with_config(ConfigErrorKind::Eval))?;
     if let Some((state_map, action_map)) = b.spec.prune_unreferenced_atoms(&checks.referenced_states, &checks.referenced_actions) {
         checks.remap_atoms(&state_map, &action_map);
     }
@@ -980,7 +984,32 @@ fn ltl_size_bounded(f: &Ltl, limit: usize) -> usize {
     count
 }
 
-impl Builder<'_> {
+/// RAII rollback guard restoring `Builder::spec`'s atom and fairness tables on
+/// drop (`CODE-12`) while keeping `formula_nodes` / `quant_bindings` monotonic (`CODE-15`).
+struct BuilderRollback<'a, 'b> {
+    builder: &'a mut Builder<'b>,
+    state_atoms: usize,
+    enabled_steps: usize,
+    action_atoms: usize,
+    from_steps: usize,
+    fairness: usize,
+}
+
+impl Drop for BuilderRollback<'_, '_> {
+    fn drop(&mut self) {
+        self.builder.spec.state_atoms.truncate(self.state_atoms);
+        self.builder.spec.enabled_steps.truncate(self.enabled_steps);
+        if self.builder.spec.action_atoms.len() > self.action_atoms {
+            self.builder.spec.action_atoms.truncate(self.action_atoms);
+        }
+        if self.builder.spec.from_steps.len() > self.from_steps {
+            self.builder.spec.from_steps.truncate(self.from_steps);
+        }
+        self.builder.spec.fairness.truncate(self.fairness);
+    }
+}
+
+impl<'b> Builder<'b> {
     fn state_atom(&mut self, expr: Expr, env: &Env) -> Ltl {
         self.spec.state_atoms.push(StateAtom::Pred(Atom { expr, env: env.clone() }));
         Ltl::State(self.spec.state_atoms.len() as u32 - 1)
@@ -1099,6 +1128,20 @@ impl Builder<'_> {
         Ok(envs)
     }
 
+    /// Validate a discarded `FALSE => rhs` assumption consequent with
+    /// `astToLive` semantics while rolling back all atom/fairness mutations.
+    fn validate_discarded_formula(&mut self, e: &Expr, env: &Env) -> EResult<()> {
+        let guard = BuilderRollback {
+            state_atoms: self.spec.state_atoms.len(),
+            enabled_steps: self.spec.enabled_steps.len(),
+            action_atoms: self.spec.action_atoms.len(),
+            from_steps: self.spec.from_steps.len(),
+            fairness: self.spec.fairness.len(),
+            builder: self,
+        };
+        guard.builder.formula(e, env).map(|_| ())
+    }
+
     /// A temporal conjunct of the SPECIFICATION: fairness becomes a
     /// constraint of the checker; anything else an assumption formula.
     fn assumption(&mut self, e: &Expr, env: &Env, out: &mut Vec<Ltl>) -> EResult<()> {
@@ -1133,19 +1176,15 @@ impl Builder<'_> {
                 self.spec.fairness.push(Fair { strong: matches!(kind, FairnessKind::Strong), enabled, taken });
                 Ok(())
             }
-            // The conditional fairness of the examples of the TLA+ book,
-            // `(guard) => WF_v(A)`: with a constant `guard` the conjunct is
-            // the fairness condition (guard TRUE) or TRUE (guard FALSE), not
-            // an assumption formula. (TLC folds the constant too. Keeping the
-            // implication as an antecedent would leave the `[]<>`s of its
-            // consequent to the tableau of the property, which unfolds the
-            // `2k` of `k` guarded `WF`s into `2^(2k)` automaton states instead
-            // of the checker taking them as cycle conditions.)
+            // Conditional fairness `(guard) => WF_v(A)`: with a constant `guard`
+            // the conjunct is the fairness condition (guard TRUE) or dropped
+            // (guard FALSE) after validating the consequent as TLC's `astToLive`
+            // does before `simplify()` removes it.
             ExprKind::Builtin { op: B::Implies, args } if args.len() == 2 && self.foldable(&args[0], env)? => {
                 if self.ip.eval_bool(&args[0], env, &Ctx::NONE)? {
                     self.assumption(&args[1], env, out)
                 } else {
-                    Ok(())
+                    self.validate_discarded_formula(&args[1], env)
                 }
             }
             ExprKind::Const(c) if try_is_temporal_expr_in(self.ip, e, env)? => match self.ip.const_def(*c) {
@@ -1223,9 +1262,10 @@ impl Builder<'_> {
     /// Translate a temporal formula following TLC's `Liveness.astToLive` /
     /// `astToLiveAppl`: unwrap `Local` bindings, descend through `LET`, fold
     /// constant-evaluatable `IF` conditions and empty constant `\E`/`\A` bounds
-    /// before leaf collapse, check constant propositional subformulas, and
-    /// collapse non-temporal state (`level <= 1`) and action (`level == 2`)
-    /// compounds into single `StateAtom`/`ActionAtom`s.
+    /// before leaf collapse, check constant propositional subformulas, collapse
+    /// non-temporal state (`level <= 1`) and action (`level == 2`) compounds
+    /// into single `StateAtom`/`ActionAtom`s, and reject unsupported temporal
+    /// forms (`<=>`, `CASE`).
     fn formula(&mut self, e: &Expr, env: &Env) -> EResult<Ltl> {
         self.charge_nodes(1, e.span)?;
         match &*e.kind {
@@ -1299,12 +1339,8 @@ impl Builder<'_> {
             ExprKind::Builtin { op: B::Implies, args } => {
                 Ltl::Or(vec![Ltl::Not(Box::new(self.formula(&args[0], env)?)), self.formula(&args[1], env)?])
             }
-            ExprKind::Builtin { op: B::Equiv, args } => {
-                let (a, b) = (self.formula(&args[0], env)?, self.formula(&args[1], env)?);
-                let rem = self.remaining_nodes();
-                let extra = ltl_size_bounded(&a, rem).saturating_add(ltl_size_bounded(&b, rem)).saturating_add(5);
-                self.charge_nodes(extra, e.span)?;
-                Ltl::Or(vec![Ltl::And(vec![a.clone(), b.clone()]), Ltl::And(vec![neg(a), neg(b)])])
+            ExprKind::Builtin { op: B::Equiv, .. } => {
+                return Err(EvalError::at("TLC cannot handle the temporal formula.", e.span));
             }
             ExprKind::Builtin { op: B::Always, args } => Ltl::Always(Box::new(self.formula(&args[0], env)?)),
             ExprKind::Builtin { op: B::Eventually, args } => Ltl::Eventually(Box::new(self.formula(&args[0], env)?)),

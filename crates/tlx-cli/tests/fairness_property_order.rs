@@ -4,7 +4,7 @@
 //! `Liveness.astToLiveAppl`) lets `<><>X -> <>X` idempotence collapse negated
 //! `[](WF_v(A))` into a tableau-free `<>[]` PEM cycle check so safety invariants
 //! fail before liveness atoms are evaluated, while preserving liveness violation
-//! detection, error reporting when invariants hold, and `SF_v` tableau behavior.
+//! detection, error reporting when invariants hold, and `[](SF_v)` rejection.
 
 use std::path::Path;
 
@@ -143,7 +143,8 @@ Prop == [](WF_x(Step))
         assert_eq!(code, EXIT_OK, "BoxWfOk [{mode_name}]:\n{out}");
     }
 
-    // `[](SF_x(CASE FALSE -> TRUE))` still builds a tableau and exits 255 under `-tlc`.
+    // `[](SF_x(...))` negates to `<>([]<>en /\ <>[]~taken)` (non-PEM action formula),
+    // which TLC rejects at startup (`EC.TLC_LIVE_WRONG_FORMULA_FORMAT`, exit 75 in tlx).
     let sf_tla = "\
 ---- MODULE BoxSfErr ----
 VARIABLE x
@@ -156,11 +157,9 @@ Prop == [](SF_x(CASE FALSE -> TRUE))
     let sf_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n";
     let dir = write_spec("fairness_sf", "BoxSfErr", sf_tla, sf_cfg);
     for &(mode_name, mode_args, env) in MODES {
-        if !mode_args.contains(&"-tlc") {
-            continue;
-        }
         let (code, out) = run(&dir, "BoxSfErr", mode_args, env);
-        assert_eq!(code, EXIT_EVAL, "BoxSfErr [{mode_name}]:\n{out}");
+        assert_eq!(code, 75, "BoxSfErr [{mode_name}]:\n{out}");
+        assert!(out.contains("Temporal formulas containing actions must be of forms <>[]A or []<>A."), "BoxSfErr [{mode_name}]:\n{out}");
     }
 }
 
@@ -382,21 +381,21 @@ fn covered_subaction_merged_ae_and_guarded_tableau_actions_short_circuit() {
             EXIT_EVAL,
             head,
         ),
-        // Guarded tableau action predicate: `[](x = 99) ~> <>(<<FALSE>>_Bad)` short-circuits when `x = 99` is false,
-        // and fails when `[](x = 0) ~> <>(<<FALSE>>_Bad)` is reached on `x = 0`.
+        // Non-PEM action formula `[](x = ...) ~> <>(<<FALSE>>_Bad)` is rejected at startup
+        // (`EC.TLC_LIVE_WRONG_FORMULA_FORMAT`, exit 75) matching TLC.
         (
-            "guarded_tableau_action_short_circuits",
+            "non_pem_tableau_action_99",
             format!("{base_header}Prop == [](x = 99) ~> <>(<<FALSE>>_Bad)\n====\n"),
             "INIT Init\nNEXT Next\nPROPERTY Prop\n",
-            EXIT_OK,
-            ok,
+            75,
+            "Temporal formulas containing actions must be of forms <>[]A or []<>A.",
         ),
         (
-            "guarded_tableau_action_active_errors",
+            "non_pem_tableau_action_0",
             format!("{base_header}Prop == [](x = 0) ~> <>(<<FALSE>>_Bad)\n====\n"),
             "INIT Init\nNEXT Next\nPROPERTY Prop\n",
-            EXIT_EVAL,
-            head,
+            75,
+            "Temporal formulas containing actions must be of forms <>[]A or []<>A.",
         ),
     ];
     assert_backend_cases("wf-sc-gen", cases);

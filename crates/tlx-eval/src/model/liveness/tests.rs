@@ -981,8 +981,8 @@ fn configured_fairness_dag_invariant_and_exponential_expansion_bounds() {
     assert_eq!(m_temp_sib.live.props.len(), 1, "Id(x = 0) \\/ Id(<>(x = 1)) must be temporal");
     assert_eq!(m_temp_sib.live.state_atoms.len(), 2);
 
-    // 3. Exponential by-name thunk duplication (`D(p) == p \/ p`, `D(p) == p /\ p`, and `<=>`
-    //    cloning) must hit `MAX_LIVE_FORMULA_NODES` in < 1s without OOM, while small nesting passes.
+    // 3. Exponential by-name thunk duplication (`D(p) == p \/ p`, `D(p) == p /\ p`) must hit
+    //    `MAX_LIVE_FORMULA_NODES` in < 1s without OOM, and temporal `<=>` (`E20`) rejects immediately.
     let nest = |depth: usize, op: &str, leaf: &str| {
         let mut s = leaf.to_string();
         for _ in 0..depth {
@@ -1204,4 +1204,123 @@ fn split_spec_handles_configured_mixed_ops_conjunct_order_and_zero_ary_dags() {
     };
     assert!(start.elapsed() < std::time::Duration::from_secs(1), "BurstUnusedLet took {:?}", start.elapsed());
     assert!(err.to_string().contains("cannot handle the temporal formula"), "BurstUnusedLet: unexpected error: {err}");
+}
+
+#[test]
+fn temporal_equiv_action_forms_and_discarded_assumption_rollback() {
+    let dir = tlx_testkit::TempDir::new("live-equiv-action-forms");
+    let mut dup25 = String::from("<>(x = 1)");
+    for _ in 0..25 {
+        dup25 = format!("D({dup25})");
+    }
+    let body = format!(
+        "EXTENDS Integers, Sequences\n\
+         VARIABLES x, y\n\
+         Init == x = 0 /\\ y = 0\n\
+         Next == UNCHANGED <<x, y>>\n\
+         D(p) == p \\/ p\n\
+         Op(P, Q) == P <=> Q\n\
+         PropTempEquiv == [](x = 0) <=> [](x = 0)\n\
+         PropTempEquivOp == Op([](x = 0), FALSE)\n\
+         PropTempEquivFalseImp == FALSE => ([](x = 0) <=> <>(x = 0))\n\
+         PropStateEquiv == [](x = 0 <=> y = 0)\n\
+         PropActEquiv == []<>(LET d == 0 IN (x' = x <=> y' = y))\n\
+         PropSfLeadsTo == SF_FALSE(x = 0) ~> (x = 0)\n\
+         PropBoxBoxAct == []([]([x' = x]_x))\n\
+         PropEvAngle == <><<x' = x>>_x\n\
+         PropBoxSf == [](SF_x(x' = x))\n\
+         PropBareSf == SF_x(x' = x)\n\
+         PropBoxWf == [](WF_x(x' = x))\n\
+         PropTautInvalidAct == FALSE => <><<x' = x>>_x\n\
+         PropTaut == <>(x = 0 \\/ TRUE)\n\
+         PropPlainAct == []<>(LET d == 0 IN x' = x)\n\
+         SpecFalseImpEquiv == Init /\\ [][Next]_<<x, y>> /\\ (FALSE => ([](x = 0) <=> <>(x = 0)))\n\
+         SpecFalseImpDiv0 == Init /\\ [][Next]_<<x, y>> /\\ (FALSE => (1 \\div 0 = 0 /\\ <>(x = 0)))\n\
+         SpecFalseImpDup25 == Init /\\ [][Next]_<<x, y>> /\\ (FALSE => {dup25})\n\
+         SpecFalseImpWf == Init /\\ [][Next]_<<x, y>> /\\ (FALSE => WF_x(Next)) /\\ (FALSE => <>(x = 0))\n\
+         SpecEvAngle == Init /\\ [][Next]_<<x, y>> /\\ <><<x' = x>>_x\n\
+         SpecDnfOverflow == Init /\\ [][Next]_<<x, y>> /\\ (\\A i \\in 1..6 : \\A j \\in 1..6 : SF_x(Next))\n"
+    );
+    let path = dir.write("M.tla", &tlx_testkit::module("M", &body));
+    let load = |cfg_text: &str| {
+        let cfg = tlx_front::cfg::parse_cfg(cfg_text).unwrap();
+        let prog = tlx_sema::Program::load(&path, &[]).unwrap();
+        let ip = Interp::new(prog, cfg).unwrap();
+        crate::model::InterpModel::new(ip)
+    };
+
+    // 1. Temporal `<=>` (direct, operator-wrapped, under `FALSE =>`, and in `SPECIFICATION`) fails with ConfigErrorKind::Eval.
+    for (label, cfg) in [
+        ("PropTempEquiv", "INIT Init\nNEXT Next\nPROPERTY PropTempEquiv\n"),
+        ("PropTempEquivOp", "INIT Init\nNEXT Next\nPROPERTY PropTempEquivOp\n"),
+        ("PropTempEquivFalseImp", "INIT Init\nNEXT Next\nPROPERTY PropTempEquivFalseImp\n"),
+        ("SpecFalseImpEquiv", "SPECIFICATION SpecFalseImpEquiv\nPROPERTY PropPlainAct\n"),
+    ] {
+        let err = match load(cfg) {
+            Ok(_) => panic!("{label} must fail at startup"),
+            Err(e) => e,
+        };
+        assert_eq!(err.config, Some(ConfigErrorKind::Eval), "{label}");
+        assert!(err.to_string().contains("TLC cannot handle the temporal formula"), "{label}: {err}");
+    }
+
+    // 2. Discarded `FALSE => ...` assumption checks constant errors & monotonic budgets,
+    //    and rolls back all atom/fairness/from_steps tables on success (`CODE-12`, `CODE-15`).
+    let err_div0 = match load("SPECIFICATION SpecFalseImpDiv0\nPROPERTY PropPlainAct\n") {
+        Ok(_) => panic!("SpecFalseImpDiv0 must fail at startup"),
+        Err(e) => e,
+    };
+    assert_eq!(err_div0.config, Some(ConfigErrorKind::Eval));
+    assert_eq!(err_div0.kind, tlx_runtime::ErrorKind::DivisionByZero);
+
+    let err_dup = match load("SPECIFICATION SpecFalseImpDup25\nPROPERTY PropPlainAct\n") {
+        Ok(_) => panic!("SpecFalseImpDup25 must hit formula_nodes budget"),
+        Err(e) => e,
+    };
+    assert_eq!(err_dup.config, Some(ConfigErrorKind::Eval));
+    assert!(err_dup.to_string().contains("cannot handle the temporal formula"), "{err_dup}");
+
+    let m_wf_rollback = load("SPECIFICATION SpecFalseImpWf\nPROPERTY PropPlainAct\n").expect("SpecFalseImpWf must build");
+    assert!(m_wf_rollback.live.fairness.is_empty(), "FALSE => WF must not retain fairness");
+    assert!(m_wf_rollback.live.state_atoms.is_empty(), "FALSE => WF must roll back state atoms");
+    assert!(m_wf_rollback.live.enabled_steps.is_empty(), "FALSE => WF must roll back enabled_steps");
+    assert_eq!(m_wf_rollback.live.action_atoms.len(), 1, "only PropPlainAct's action atom should remain");
+    assert_eq!(
+        m_wf_rollback.live.from_steps.first().copied().unwrap_or_default(),
+        FromSteps::No,
+        "FALSE => WF must roll back from_steps so subsequent non-angle actions do not inherit Covered/Bounded"
+    );
+
+    // 3. Non-PEM action formulas (in PROPERTY or SPECIFICATION) fail with ConfigErrorKind::Eval.
+    for (label, cfg) in [
+        ("PropSfLeadsTo", "INIT Init\nNEXT Next\nPROPERTY PropSfLeadsTo\n"),
+        ("PropBoxBoxAct", "INIT Init\nNEXT Next\nPROPERTY PropBoxBoxAct\n"),
+        ("PropEvAngle", "INIT Init\nNEXT Next\nPROPERTY PropEvAngle\n"),
+        ("PropBoxSf", "INIT Init\nNEXT Next\nPROPERTY PropBoxSf\n"),
+        ("SpecEvAngleTautProp", "SPECIFICATION SpecEvAngle\nPROPERTY PropTaut\n"),
+    ] {
+        let err = match load(cfg) {
+            Ok(_) => panic!("{label} must fail at startup"),
+            Err(e) => e,
+        };
+        assert_eq!(err.config, Some(ConfigErrorKind::Eval), "{label}");
+        assert!(err.to_string().contains("Temporal formulas containing actions must be of forms <>[]A or []<>A."), "{label}: {err}");
+    }
+
+    // 4. DNF overflow also attaches ConfigErrorKind::Eval (exit 75 instead of 150).
+    let err_dnf = match load("SPECIFICATION SpecDnfOverflow\nPROPERTY PropPlainAct\n") {
+        Ok(_) => panic!("SpecDnfOverflow must fail at startup"),
+        Err(e) => e,
+    };
+    assert_eq!(err_dnf.config, Some(ConfigErrorKind::Eval));
+    assert!(err_dnf.to_string().contains("disjunctive normal form"), "{err_dnf}");
+
+    // 5. Negative controls: SpecEvAngle with no PROPERTY, valid PEMs, non-temporal `<=>`, and tautology.
+    let m_no_prop = load("SPECIFICATION SpecEvAngle\n").expect("SpecEvAngle without PROPERTY must succeed");
+    assert!(m_no_prop.live.is_empty());
+    for prop in ["PropStateEquiv", "PropActEquiv", "PropBareSf", "PropBoxWf"] {
+        load(&format!("INIT Init\nNEXT Next\nPROPERTY {prop}\n")).unwrap_or_else(|e| panic!("{prop} must succeed: {e}"));
+    }
+    let m_taut = load("INIT Init\nNEXT Next\nPROPERTY PropTautInvalidAct\n").expect("tautology over invalid action must build");
+    assert!(tlx_live::is_tautology(m_taut.live.props.iter().map(|(_, f)| f)));
 }

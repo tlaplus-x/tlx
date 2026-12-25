@@ -231,8 +231,8 @@ Prop == [][x' = x + 1]_(TRUE) /\\ [][x' = x]_(FALSE) /\\ <>(x = 2)
     assert_eq!(bare_code, paren_code);
     assert_eq!(bare_lines, paren_lines);
 
-    // 2. Violated temporal property: <><<x' = x + 1>>_TRUE is always FALSE
-    //    because TRUE' = TRUE, matching <><<x' = x + 1>>_(TRUE) (exit 13).
+    // 2. Violated temporal property: []<><<x' = x + 1>>_TRUE is always FALSE
+    //    because TRUE' = TRUE, matching []<><<x' = x + 1>>_(TRUE) (exit 13).
     let fail_bare = "\
 ---- MODULE FailSub ----
 EXTENDS Naturals
@@ -240,7 +240,7 @@ VARIABLE x
 Init == x = 0
 Next == x < 2 /\\ x' = x + 1
 Spec == Init /\\ [][Next]_x /\\ WF_x(Next)
-Prop == <><<x' = x + 1>>_TRUE
+Prop == []<><<x' = x + 1>>_TRUE
 ====
 ";
     let fail_paren = "\
@@ -250,7 +250,7 @@ VARIABLE x
 Init == x = 0
 Next == x < 2 /\\ x' = x + 1
 Spec == Init /\\ [][Next]_x /\\ WF_x(Next)
-Prop == <><<x' = x + 1>>_(TRUE)
+Prop == []<><<x' = x + 1>>_(TRUE)
 ====
 ";
     std::fs::write(bare_dir.join("FailSub.tla"), fail_bare).unwrap();

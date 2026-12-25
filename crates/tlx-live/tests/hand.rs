@@ -493,3 +493,35 @@ fn irreducible_exponential_tableau_check_rejects_cleanly() {
     let irreducible = always(or((0..22).map(|i| and(vec![not(st(2 * i)), not(st(2 * i + 1))])).collect()));
     assert_eq!(tlx_live::schedule_checks([&irreducible], &[]), Err(tlx_live::LiveLimitError));
 }
+
+#[test]
+fn check_size_enforces_action_form_rules_on_spec_and_property_formulas() {
+    let wrong = "Temporal formulas containing actions must be of forms <>[]A or []<>A.";
+    let fair_sf = sf(0, 0).to_ltl();
+    let fair_wf = wf(0, 0).to_ltl();
+
+    // Non-PEM action formulas rejected by `check_size` (including negated spec assumptions).
+    for (name, prop) in [
+        ("sf_leads_to_state", leads_to(fair_sf.clone(), st(1))),
+        ("wf_leads_to_state", leads_to(fair_wf.clone(), st(1))),
+        ("double_box_action", always(always(act(0)))),
+        ("eventually_action", eventually(act(0))),
+        ("boxed_sf", always(fair_sf.clone())),
+        ("spec_assumption_eventually_action", not(and(vec![eventually(act(0))]))),
+    ] {
+        let err = tlx_live::check_size(&prop, &[]).expect_err(&format!("{name} must fail check_size"));
+        assert_eq!(err, wrong, "{name}");
+    }
+
+    // Valid PEM action properties, fairness formulas, and tautologies pass `check_size`.
+    for (name, prop) in [
+        ("ae_action", always(eventually(act(0)))),
+        ("ea_action", eventually(always(act(0)))),
+        ("bare_sf", fair_sf),
+        ("boxed_wf", always(fair_wf)),
+        ("tautology_over_invalid_action", or(vec![Ltl::True, eventually(act(0))])),
+        ("spec_assumption_false_and_invalid_action", not(and(vec![Ltl::False, eventually(act(0))]))),
+    ] {
+        assert!(tlx_live::check_size(&prop, &[]).is_ok(), "{name} must pass check_size");
+    }
+}
