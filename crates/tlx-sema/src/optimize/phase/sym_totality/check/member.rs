@@ -205,6 +205,7 @@ impl<'a> TotalityChecker<'a> {
                     ExprKind::SetEnum(_) | ExprKind::SetMap { .. } | ExprKind::Builtin { op: B::DotDot | B::Boolean, .. } => true,
                     ExprKind::Const(c) => matches!(self.consts.get(c), Some(ConstInfo::Value(_))),
                     ExprKind::CfgLiteral(v) => matches!(&**v, CfgValue::Set(_)),
+                    ExprKind::Local(l) if env.materialized_locals.contains(l) => true,
                     _ if !in_prime && !matches!(env.bound_vars, Some((false, _))) && is_prestate_var_projection(set) => true,
                     _ => self.const_oracle.is_some_and(|o| o.is_materialized_closed(set)),
                 };

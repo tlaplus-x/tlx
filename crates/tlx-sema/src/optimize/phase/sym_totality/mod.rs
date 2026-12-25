@@ -27,6 +27,7 @@ mod folds;
 mod infer;
 mod map_dag;
 mod narrow;
+mod narrow_util;
 mod progress;
 mod shape;
 #[cfg(test)]

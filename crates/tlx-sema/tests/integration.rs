@@ -18,6 +18,7 @@ mod rec_symmetry;
 mod resolve;
 mod sany;
 mod sym_norm;
+mod sym_totality_demorgan_bounds;
 mod temporal_symmetry;
 
 use std::collections::BTreeSet;
@@ -247,6 +248,7 @@ fn all_test_files_registered() {
         "resolve",
         "sany",
         "sym_norm",
+        "sym_totality_demorgan_bounds",
         "temporal_symmetry",
     ];
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");

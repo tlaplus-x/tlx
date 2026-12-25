@@ -4,6 +4,7 @@
 mod bool_tag;
 mod expr;
 mod phase_shape;
+mod post_bounds;
 mod work;
 
 pub(super) use bool_tag::BoolTagMap;
@@ -25,6 +26,7 @@ use crate::{builtins::Builtin as B, hir::*};
 const MAX_INIT_ROUNDS: usize = 16;
 const MAX_NEXT_ROUNDS: usize = 40;
 const WIDEN_ROUND: usize = 24;
+const HARD_WIDEN_ROUND: usize = 34;
 const MAX_PROGRESS_PASSES: usize = 4;
 
 impl<'a> TotalityChecker<'a> {
@@ -139,6 +141,7 @@ impl<'a> TotalityChecker<'a> {
 
     fn run_next_fixpoint(&self, next: &Expr, init_shapes: &[Shape], prog_bounds: &[Option<ProgressBound>]) -> (Option<Vec<Shape>>, bool) {
         let n = init_shapes.len();
+        let thresholds = self.collect_int_thresholds(next, init_shapes);
         let mut cur: Vec<Shape> = init_shapes
             .iter()
             .zip(prog_bounds)
@@ -161,9 +164,10 @@ impl<'a> TotalityChecker<'a> {
                 })
                 .collect();
             if round >= WIDEN_ROUND {
+                let active_thresholds: &[i32] = if round < HARD_WIDEN_ROUND { &thresholds } else { &[] };
                 for (i, (old, new)) in cur.iter().zip(&mut joined).enumerate() {
                     if old != new {
-                        let w = widen_diff(old, new);
+                        let w = widen_diff_with_thresholds(old, new, active_thresholds);
                         *new = prog_bounds[i].as_ref().map_or(w.clone(), |pb| apply_progress_bound(&w, pb));
                     }
                 }
@@ -213,18 +217,23 @@ impl<'a> TotalityChecker<'a> {
         *steps -= 1;
         match &*e.kind {
             ExprKind::And(es) => {
-                let mut local_env = env.clone();
-                for (idx, item) in es.iter().enumerate() {
-                    self.collect_assignments(item, primed, vars, &local_env, out, steps);
-                    if *steps == 0
-                        || self.inference_work.exceeded()
-                        || (idx + 1 < es.len() && !self.apply_fact_with_vars_checked(item, true, false, vars, &mut local_env, steps))
-                    {
-                        if self.inference_work.exceeded() {
-                            *steps = 0;
-                        }
+                if primed && es.len() >= 2 && post_bounds::has_post_primed_constraint(es) {
+                    let mut sub_out = vec![Shape::Bottom; out.len()];
+                    let Some(local_env) = self.collect_and_assignments(es, primed, vars, env, &mut sub_out, steps) else {
+                        return;
+                    };
+                    self.clamp_primed_post_constraints(es, vars, &local_env, &mut sub_out, steps);
+                    if *steps == 0 || self.inference_work.exceeded() {
+                        *steps = 0;
                         return;
                     }
+                    for (dst, src) in out.iter_mut().zip(&sub_out) {
+                        if !matches!(src, Shape::Bottom) {
+                            *dst = cap_shape(join_shape(dst, src));
+                        }
+                    }
+                } else {
+                    let _ = self.collect_and_assignments(es, primed, vars, env, out, steps);
                 }
             }
             ExprKind::Or(es) => {
@@ -339,6 +348,31 @@ impl<'a> TotalityChecker<'a> {
         if self.inference_work.exceeded() {
             *steps = 0;
         }
+    }
+
+    fn collect_and_assignments(
+        &self,
+        es: &[Expr],
+        primed: bool,
+        vars: &[Shape],
+        env: &CheckEnv,
+        out: &mut [Shape],
+        steps: &mut usize,
+    ) -> Option<CheckEnv> {
+        let mut local_env = env.clone();
+        for (idx, item) in es.iter().enumerate() {
+            self.collect_assignments(item, primed, vars, &local_env, out, steps);
+            if *steps == 0
+                || self.inference_work.exceeded()
+                || (idx + 1 < es.len() && !self.apply_fact_with_vars_checked(item, true, false, vars, &mut local_env, steps))
+            {
+                if self.inference_work.exceeded() {
+                    *steps = 0;
+                }
+                return None;
+            }
+        }
+        Some(local_env)
     }
 
     fn collect_unchanged(&self, arg: &Expr, vars: &[Shape], out: &mut [Shape]) {

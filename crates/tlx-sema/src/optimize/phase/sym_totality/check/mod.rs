@@ -4,7 +4,7 @@ mod builtins;
 mod choose;
 mod member;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::super::ordinary_unchanged;
 use super::super::sym_norm::RecOpKind;
@@ -22,6 +22,46 @@ fn merge_branch_bound_vars(acc: &mut Option<Option<(bool, BTreeSet<VarId>)>>, br
                     a.retain(|v| b.contains(v));
                 }
             }
+        }
+    }
+}
+
+fn merge_branch_prime_overrides(acc: &mut Option<HashMap<VarId, Shape>>, branch: &CheckEnv) {
+    match acc {
+        None => {
+            let mut map = HashMap::new();
+            for (&(v, primed), sh) in &branch.var_overrides {
+                if primed {
+                    map.insert(v, sh.clone());
+                }
+            }
+            *acc = Some(map);
+        }
+        Some(existing) => {
+            existing.retain(|v, cur| {
+                if let Some(sh) = branch.var_overrides.get(&(*v, true)) {
+                    *cur = cap_shape(join_shape(cur, sh));
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+}
+
+fn apply_joined_prime_overrides(env: &mut CheckEnv, joined: Option<HashMap<VarId, Shape>>) {
+    if let Some(map) = joined {
+        for (v, sh) in map {
+            env.bind_var_override(v, true, sh);
+        }
+    }
+}
+
+fn propagate_prime_overrides(dst: &mut CheckEnv, src: &CheckEnv) {
+    for (&(v, primed), sh) in &src.var_overrides {
+        if primed {
+            dst.bind_var_override(v, true, sh.clone());
         }
     }
 }
@@ -98,6 +138,9 @@ impl<'a> TotalityChecker<'a> {
                 if let (Some(slot), Some(ps)) = (init_plan, sub_plans) {
                     *slot = InitEvalPlan::And(ps);
                 }
+                if allow_prime {
+                    propagate_prime_overrides(env, &local_env);
+                }
                 env.bound_vars = local_env.bound_vars;
                 env.unreachable |= local_env.unreachable;
                 true
@@ -105,6 +148,7 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::Or(es) => {
                 let mut out_bound = bound_targets.clone();
                 let mut def_bound = None;
+                let mut joined_primes = None;
                 let mut all_unreachable = !es.is_empty();
                 let mut sub_plans = init_plan.is_some().then(|| Vec::with_capacity(es.len()));
                 for item in es {
@@ -126,6 +170,7 @@ impl<'a> TotalityChecker<'a> {
                         }
                     } else if !branch_env.unreachable {
                         all_unreachable = false;
+                        merge_branch_prime_overrides(&mut joined_primes, &branch_env);
                         merge_branch_bound_vars(&mut def_bound, branch_env.bound_vars);
                     }
                 }
@@ -135,8 +180,13 @@ impl<'a> TotalityChecker<'a> {
                 *bound_targets = out_bound;
                 if all_unreachable {
                     env.unreachable = true;
-                } else if let Some(db) = def_bound {
-                    env.bound_vars = db;
+                } else {
+                    if let Some(db) = def_bound {
+                        env.bound_vars = db;
+                    }
+                    if allow_prime {
+                        apply_joined_prime_overrides(env, joined_primes);
+                    }
                 }
                 true
             }
@@ -165,6 +215,9 @@ impl<'a> TotalityChecker<'a> {
                 if ok {
                     if let Some(slot) = init_plan {
                         *slot = InitEvalPlan::Exists(Box::new(body_plan));
+                    }
+                    if allow_prime {
+                        propagate_prime_overrides(env, &local_env);
                     }
                 }
                 env.bound_vars = local_env.bound_vars;
@@ -209,16 +262,22 @@ impl<'a> TotalityChecker<'a> {
                     env.bound_vars = t_env.bound_vars;
                     env.var_overrides = t_env.var_overrides;
                 } else {
-                    if allow_prime && env.cond_prime_shapes.len() < 16 {
-                        for (&(v, primed), ts) in &t_env.var_overrides {
-                            if primed && !env.var_overrides.contains_key(&(v, true)) {
-                                if let Some(es) = e_env.var_overrides.get(&(v, true)) {
-                                    if ts != es {
-                                        env.cond_prime_shapes.push((cond.clone(), v, ts.clone(), es.clone()));
+                    if allow_prime {
+                        if env.cond_prime_shapes.len() < 16 {
+                            for (&(v, primed), ts) in &t_env.var_overrides {
+                                if primed && !env.var_overrides.contains_key(&(v, true)) {
+                                    if let Some(es) = e_env.var_overrides.get(&(v, true)) {
+                                        if ts != es {
+                                            env.cond_prime_shapes.push((cond.clone(), v, ts.clone(), es.clone()));
+                                        }
                                     }
                                 }
                             }
                         }
+                        let mut joined_primes = None;
+                        merge_branch_prime_overrides(&mut joined_primes, &t_env);
+                        merge_branch_prime_overrides(&mut joined_primes, &e_env);
+                        apply_joined_prime_overrides(env, joined_primes);
                     }
                     t_env.intersect_var_bound(&e_env.bound_vars);
                     env.bound_vars = t_env.bound_vars;
@@ -258,6 +317,8 @@ impl<'a> TotalityChecker<'a> {
         let Some(o) = other else { return false };
         let mut out_bound = bound_targets.clone();
         let mut def_bound = None;
+        let mut joined_primes = None;
+        let mut all_unreachable = true;
         let mut arm_plans = init_plan.is_some().then(|| Vec::with_capacity(arms.len()));
         for (c, b) in arms {
             if !self.check_form(c, allow_prime, false, env, steps) {
@@ -274,7 +335,16 @@ impl<'a> TotalityChecker<'a> {
                 ps.push(arm_plan);
             }
             out_bound.extend(arm_bound);
-            merge_branch_bound_vars(&mut def_bound, arm_env.bound_vars);
+            if !allow_prime {
+                merge_branch_bound_vars(&mut def_bound, arm_env.bound_vars);
+                if !arm_env.unreachable {
+                    all_unreachable = false;
+                }
+            } else if !arm_env.unreachable {
+                all_unreachable = false;
+                merge_branch_prime_overrides(&mut joined_primes, &arm_env);
+                merge_branch_bound_vars(&mut def_bound, arm_env.bound_vars);
+            }
         }
         let mut other_bound = bound_targets.clone();
         let mut other_env = env.clone();
@@ -287,12 +357,133 @@ impl<'a> TotalityChecker<'a> {
             *slot = InitEvalPlan::Case { arms: ps, other: Box::new(other_plan) };
         }
         out_bound.extend(other_bound);
-        merge_branch_bound_vars(&mut def_bound, other_env.bound_vars);
-        if let Some(db) = def_bound {
-            env.bound_vars = db;
+        if !allow_prime {
+            merge_branch_bound_vars(&mut def_bound, other_env.bound_vars);
+            if !other_env.unreachable {
+                all_unreachable = false;
+            }
+        } else if !other_env.unreachable {
+            all_unreachable = false;
+            merge_branch_prime_overrides(&mut joined_primes, &other_env);
+            merge_branch_bound_vars(&mut def_bound, other_env.bound_vars);
         }
         *bound_targets = out_bound;
+        if all_unreachable {
+            env.unreachable = true;
+        } else {
+            if let Some(db) = def_bound {
+                env.bound_vars = db;
+            }
+            if allow_prime {
+                apply_joined_prime_overrides(env, joined_primes);
+            }
+        }
         true
+    }
+
+    /// Record an earlier primed conjunct from a decomposed action branch in `env`:
+    /// binds unbound primed assignment targets (`u' = rhs`, `u' \in S`, `u' \subseteq S`,
+    /// `UNCHANGED ...`) with their candidate pre-filter shapes, and narrows already-bound
+    /// primed overrides via `apply_positive_fact` on subsequent guards.
+    pub(in crate::optimize::phase) fn apply_primed_branch_term(&self, term: &Expr, env: &mut CheckEnv) {
+        let mut steps = super::MAX_STEPS;
+        if let ExprKind::Builtin { op, args } = &*term.kind {
+            if self.try_bind_action_assign(*op, args, true, env, None, &mut steps).is_some() {
+                return;
+            }
+        }
+        self.apply_positive_fact(term, false, env);
+    }
+
+    /// Shared assignment binder for `UNCHANGED`, `v(') = rhs`, `v(') \in S`, and `v(') \subseteq S`.
+    /// Returns `Some(true)` if an unbound assignment was checked and recorded, `Some(false)` if an
+    /// unbound assignment's RHS/domain failed totality checking, or `None` if `op`/`args` is not an
+    /// unbound assignment (caller falls through to predicate/guard checking).
+    fn try_bind_action_assign(
+        &self,
+        op: B,
+        args: &[Expr],
+        allow_prime: bool,
+        env: &mut CheckEnv,
+        bound_targets: Option<&mut BTreeSet<VarId>>,
+        steps: &mut usize,
+    ) -> Option<bool> {
+        let is_bound = |v: VarId, bt: &Option<&mut BTreeSet<VarId>>, env: &CheckEnv| match bt {
+            Some(set) => set.contains(&v),
+            None => env.is_var_bound(v),
+        };
+        let mut bound_targets = bound_targets;
+        match (op, args) {
+            (B::Unchanged, [arg]) if allow_prime && ordinary_unchanged(arg) => {
+                let mut frame_vars = BTreeSet::new();
+                collect_var_frame(arg, &mut frame_vars);
+                if frame_vars.iter().all(|v| !is_bound(*v, &bound_targets, env)) {
+                    for v in frame_vars {
+                        if let Some(bt) = &mut bound_targets {
+                            bt.insert(v);
+                        }
+                        env.mark_var_bound(v);
+                        let pre = env
+                            .var_overrides
+                            .get(&(v, false))
+                            .cloned()
+                            .unwrap_or_else(|| self.var_shapes.get(v.idx()).cloned().unwrap_or(Shape::Top));
+                        env.bind_var_override(v, true, pre);
+                    }
+                    return Some(true);
+                }
+                None
+            }
+            (B::Eq, [lhs, rhs]) => {
+                let v = target_var(lhs, allow_prime)?;
+                if is_bound(v, &bound_targets, env) {
+                    return None;
+                }
+                let Some(rhs_sh) = self.check_expr(rhs, allow_prime, false, env, steps) else {
+                    return Some(false);
+                };
+                if let Some(bt) = &mut bound_targets {
+                    bt.insert(v);
+                }
+                env.mark_var_bound(v);
+                env.bind_var_override(v, allow_prime, rhs_sh);
+                Some(true)
+            }
+            (B::In, [lhs, rhs]) => {
+                let v = target_var(lhs, allow_prime)?;
+                if is_bound(v, &bound_targets, env) {
+                    return None;
+                }
+                let Some((elem_sh, _)) = self.check_enumerable_set(rhs, allow_prime, false, env, steps) else {
+                    return Some(false);
+                };
+                if let Some(bt) = &mut bound_targets {
+                    bt.insert(v);
+                }
+                env.mark_var_bound(v);
+                env.bind_var_override(v, allow_prime, elem_sh);
+                Some(true)
+            }
+            (B::SubsetEq, [lhs, rhs]) => {
+                let v = target_var(lhs, allow_prime)?;
+                if is_bound(v, &bound_targets, env) {
+                    return None;
+                }
+                let Some((elem_sh, ca)) = self.check_enumerable_set(rhs, allow_prime, false, env, steps) else {
+                    return Some(false);
+                };
+                if ca > 30 {
+                    return Some(false);
+                }
+                if let Some(bt) = &mut bound_targets {
+                    bt.insert(v);
+                }
+                env.mark_var_bound(v);
+                env.bind_var_override(v, allow_prime, Shape::Set { elem: Box::new(elem_sh), finite: true, max_card: Some(ca) });
+                Some(true)
+            }
+            _ => None,
+        }
     }
 
     /// Check `UNCHANGED`, `v(') = rhs`, `v(') \in S`, and `v(') \subseteq S` in action position.
@@ -309,35 +500,16 @@ impl<'a> TotalityChecker<'a> {
         let ExprKind::Builtin { op, args } = &*e.kind else {
             return self.check_form(e, allow_prime, false, env, steps);
         };
+        if let Some(res) = self.try_bind_action_assign(*op, args, allow_prime, env, Some(bound_targets), steps) {
+            return res;
+        }
         match (op, args.as_slice()) {
             (B::Unchanged, [arg]) if allow_prime => {
-                if ordinary_unchanged(arg) {
-                    let mut frame_vars = BTreeSet::new();
-                    collect_var_frame(arg, &mut frame_vars);
-                    if frame_vars.iter().all(|v| !bound_targets.contains(v)) {
-                        for v in frame_vars {
-                            bound_targets.insert(v);
-                            env.mark_var_bound(v);
-                        }
-                        return true;
-                    }
-                }
                 let Some(s0) = self.check_expr(arg, true, false, env, steps) else { return false };
                 let Some(s1) = self.check_expr(arg, true, true, env, steps) else { return false };
                 shapes_comparable(&s0, &s1) && shape_has_safe_set_cards(&s0, self.groups) && shape_has_safe_set_cards(&s1, self.groups)
             }
             (B::Eq, [lhs, rhs]) => {
-                if let Some(v) = target_var(lhs, allow_prime) {
-                    if !bound_targets.contains(&v) {
-                        let Some(rhs_sh) = self.check_expr(rhs, allow_prime, false, env, steps) else {
-                            return false;
-                        };
-                        bound_targets.insert(v);
-                        env.mark_var_bound(v);
-                        env.bind_var_override(v, allow_prime, rhs_sh);
-                        return true;
-                    }
-                }
                 if !self.check_form(e, allow_prime, false, env, steps) {
                     return false;
                 }
@@ -353,32 +525,6 @@ impl<'a> TotalityChecker<'a> {
                     return false;
                 }
                 true
-            }
-            (B::In, [lhs, rhs]) => {
-                if let Some(v) = target_var(lhs, allow_prime) {
-                    if !bound_targets.contains(&v) {
-                        if self.check_enumerable_set(rhs, allow_prime, false, env, steps).is_none() {
-                            return false;
-                        }
-                        bound_targets.insert(v);
-                        env.mark_var_bound(v);
-                        return true;
-                    }
-                }
-                self.check_form(e, allow_prime, false, env, steps)
-            }
-            (B::SubsetEq, [lhs, rhs]) => {
-                if let Some(v) = target_var(lhs, allow_prime) {
-                    if !bound_targets.contains(&v) {
-                        if self.check_enumerable_set(rhs, allow_prime, false, env, steps).is_none_or(|(_, ca)| ca > 30) {
-                            return false;
-                        }
-                        bound_targets.insert(v);
-                        env.mark_var_bound(v);
-                        return true;
-                    }
-                }
-                self.check_form(e, allow_prime, false, env, steps)
             }
             _ => self.check_form(e, allow_prime, false, env, steps),
         }
@@ -609,6 +755,12 @@ impl<'a> TotalityChecker<'a> {
                 if let Some((tracked_prime, bv)) = &env.bound_vars {
                     if in_prime == *tracked_prime && !bv.contains(v) {
                         return None;
+                    }
+                    // Inside `Next`, never fall back to post-filtered `var_shapes` for a primed
+                    // variable: candidate shapes flow through `var_overrides` and narrow only
+                    // after checked guards execute.
+                    if *tracked_prime && in_prime {
+                        return env.var_overrides.get(&(*v, true)).cloned();
                     }
                 }
                 Some(

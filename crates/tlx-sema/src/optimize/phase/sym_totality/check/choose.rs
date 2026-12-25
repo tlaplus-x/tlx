@@ -7,6 +7,7 @@ use std::sync::Arc;
 use super::super::env::RecArgGuard;
 use super::super::infer::collect_rec_call_args;
 use super::super::map_dag::{extract_map_pointer_step, AcyclicMapFact, AllocMode, FieldPath};
+use super::super::narrow::{flip_cmp, negate_cmp};
 use super::super::shape::*;
 use super::super::{CheckEnv, ConstInfo, Shape, TotalityChecker};
 use crate::optimize::phase::flatten_conjuncts;
@@ -216,18 +217,20 @@ impl<'a> TotalityChecker<'a> {
             let ExprKind::Quant { kind: QuantKind::Exists, bounds, body: qbody } = &*peel_singleton_connectives(fact).kind else {
                 return false;
             };
-            let [b] = bounds.as_slice() else { return false };
-            if !expr_alpha_eq(&b.set, *fp, set, in_prime) {
+            let Some((first_vars, first_set, rest_body)) = split_first_quant_bound(QuantKind::Exists, bounds, qbody) else {
+                return false;
+            };
+            if !expr_alpha_eq(first_set, *fp, set, in_prime) {
                 return false;
             }
-            let pairs: Vec<(LocalId, LocalId)> = match (vars, &b.vars) {
+            let pairs: Vec<(LocalId, LocalId)> = match (vars, &first_vars) {
                 (BoundVars::Many(xs), BoundVars::Many(us)) if xs.len() == 1 && us.len() == 1 => vec![(xs[0], us[0])],
                 (BoundVars::Tuple(xs), BoundVars::Tuple(us)) if xs.len() == us.len() => {
                     xs.iter().copied().zip(us.iter().copied()).collect()
                 }
                 _ => return false,
             };
-            expr_alpha_eq_with_map(body, in_prime, peel_singleton_connectives(qbody), *fp, &pairs)
+            pred_alpha_eq_with_map(body, in_prime, &rest_body, *fp, &pairs)
         })
     }
 
@@ -943,16 +946,193 @@ impl<'a> TotalityChecker<'a> {
     }
 }
 
-/// Peel `TLCEval` wrappers and 1-element bulleted `And([single])` / `Or([single])`
-/// connectives without altering Boolean semantics.
-fn peel_singleton_connectives(mut e: &Expr) -> &Expr {
-    loop {
-        match &*e.kind {
-            ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => e = &args[0],
-            ExprKind::And(es) | ExprKind::Or(es) if es.len() == 1 => e = &es[0],
-            _ => return e,
+/// Split off the leading single binder of a (possibly multi-bound) quantifier,
+/// returning `(first_vars, first_set, residual_body)` so curried and multi-bound
+/// quantifiers match uniformly (`\E x \in S, y \in T : P` <-> `\E x \in S : \E y \in T : P`).
+fn split_first_quant_bound<'a>(kind: QuantKind, bounds: &'a [Bound], qbody: &Expr) -> Option<(BoundVars, &'a Expr, Expr)> {
+    let first = bounds.first()?;
+    let tail = &bounds[1..];
+    match &first.vars {
+        BoundVars::Many(us) if us.is_empty() => None,
+        BoundVars::Many(us) if us.len() == 1 => {
+            let rest = if tail.is_empty() {
+                peel_singleton_connectives(qbody).clone()
+            } else {
+                Expr::new(ExprKind::Quant { kind, bounds: tail.to_vec(), body: qbody.clone() }, qbody.span)
+            };
+            Some((BoundVars::Many(vec![us[0]]), &first.set, rest))
+        }
+        BoundVars::Many(us) => {
+            let mut rest_bounds = Vec::with_capacity(bounds.len());
+            rest_bounds.push(Bound { vars: BoundVars::Many(us[1..].to_vec()), set: first.set.clone() });
+            rest_bounds.extend_from_slice(tail);
+            let rest = Expr::new(ExprKind::Quant { kind, bounds: rest_bounds, body: qbody.clone() }, qbody.span);
+            Some((BoundVars::Many(vec![us[0]]), &first.set, rest))
+        }
+        BoundVars::Tuple(us) => {
+            let rest = if tail.is_empty() {
+                peel_singleton_connectives(qbody).clone()
+            } else {
+                Expr::new(ExprKind::Quant { kind, bounds: tail.to_vec(), body: qbody.clone() }, qbody.span)
+            };
+            Some((BoundVars::Tuple(us.clone()), &first.set, rest))
         }
     }
+}
+
+/// Compare two total Boolean predicates up to alpha-equivalence, double negation,
+/// symmetric/flipped comparisons, and classical De Morgan duals (`~(a = b)` <-> `a # b`,
+/// `~(a < b)` <-> `a >= b`, `~(\A ...)` <-> `\E ...`, `~(P => Q)` <-> `P /\ ~Q`).
+fn pred_alpha_eq_with_map(a: &Expr, ap: bool, b: &Expr, bp: bool, initial_map: &[(LocalId, LocalId)]) -> bool {
+    let mut map = initial_map.to_vec();
+    let mut budget = 256usize;
+    pred_equiv(a, ap, false, b, bp, false, &mut map, &mut budget)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pred_equiv(
+    a: &Expr,
+    ap: bool,
+    mut neg_a: bool,
+    b: &Expr,
+    bp: bool,
+    mut neg_b: bool,
+    map: &mut Vec<(LocalId, LocalId)>,
+    budget: &mut usize,
+) -> bool {
+    if *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    let mut a = peel_singleton_connectives(a);
+    while let ExprKind::Builtin { op: B::Not, args } = &*a.kind {
+        if args.len() == 1 {
+            neg_a = !neg_a;
+            a = peel_singleton_connectives(&args[0]);
+        } else {
+            break;
+        }
+    }
+    let mut b = peel_singleton_connectives(b);
+    while let ExprKind::Builtin { op: B::Not, args } = &*b.kind {
+        if args.len() == 1 {
+            neg_b = !neg_b;
+            b = peel_singleton_connectives(&args[0]);
+        } else {
+            break;
+        }
+    }
+    if neg_a == neg_b {
+        if expr_alpha_eq_with_map(a, ap, b, bp, map) {
+            return true;
+        }
+        return match (&*a.kind, &*b.kind) {
+            (ExprKind::Builtin { op: op1 @ (B::Eq | B::Neq), args: aa }, ExprKind::Builtin { op: op2, args: ba })
+                if op1 == op2 && aa.len() == 2 && ba.len() == 2 =>
+            {
+                expr_alpha_eq_with_map(&aa[0], ap, &ba[1], bp, map) && expr_alpha_eq_with_map(&aa[1], ap, &ba[0], bp, map)
+            }
+            (ExprKind::Builtin { op: op1 @ (B::Lt | B::Le | B::Gt | B::Ge), args: aa }, ExprKind::Builtin { op: op2, args: ba })
+                if *op2 == flip_cmp(*op1) && aa.len() == 2 && ba.len() == 2 =>
+            {
+                expr_alpha_eq_with_map(&aa[0], ap, &ba[1], bp, map) && expr_alpha_eq_with_map(&aa[1], ap, &ba[0], bp, map)
+            }
+            (ExprKind::And(aa), ExprKind::And(ba)) | (ExprKind::Or(aa), ExprKind::Or(ba)) if aa.len() == ba.len() => {
+                aa.iter().zip(ba).all(|(x, y)| pred_equiv(x, ap, false, y, bp, false, map, budget))
+            }
+            (ExprKind::Builtin { op: B::Implies, args: aa }, ExprKind::Builtin { op: B::Implies, args: ba })
+                if aa.len() == 2 && ba.len() == 2 =>
+            {
+                pred_equiv(&aa[0], ap, false, &ba[0], bp, false, map, budget)
+                    && pred_equiv(&aa[1], ap, false, &ba[1], bp, false, map, budget)
+            }
+            (ExprKind::Quant { kind: k1, bounds: b1, body: body1 }, ExprKind::Quant { kind: k2, bounds: b2, body: body2 }) if k1 == k2 => {
+                quant_pred_equiv(*k1, b1, body1, ap, false, *k2, b2, body2, bp, false, map, budget)
+            }
+            _ => false,
+        };
+    }
+    match (&*a.kind, &*b.kind) {
+        (ExprKind::Bool(x), ExprKind::Bool(y)) => x != y,
+        (ExprKind::Builtin { op: B::Eq, args: aa }, ExprKind::Builtin { op: B::Neq, args: ba })
+        | (ExprKind::Builtin { op: B::Neq, args: aa }, ExprKind::Builtin { op: B::Eq, args: ba })
+            if aa.len() == 2 && ba.len() == 2 =>
+        {
+            (expr_alpha_eq_with_map(&aa[0], ap, &ba[0], bp, map) && expr_alpha_eq_with_map(&aa[1], ap, &ba[1], bp, map))
+                || (expr_alpha_eq_with_map(&aa[0], ap, &ba[1], bp, map) && expr_alpha_eq_with_map(&aa[1], ap, &ba[0], bp, map))
+        }
+        (ExprKind::Builtin { op: B::In, args: aa }, ExprKind::Builtin { op: B::NotIn, args: ba })
+        | (ExprKind::Builtin { op: B::NotIn, args: aa }, ExprKind::Builtin { op: B::In, args: ba })
+            if aa.len() == 2 && ba.len() == 2 =>
+        {
+            expr_alpha_eq_with_map(&aa[0], ap, &ba[0], bp, map) && expr_alpha_eq_with_map(&aa[1], ap, &ba[1], bp, map)
+        }
+        (
+            ExprKind::Builtin { op: op1 @ (B::Lt | B::Le | B::Gt | B::Ge), args: aa },
+            ExprKind::Builtin { op: op2 @ (B::Lt | B::Le | B::Gt | B::Ge), args: ba },
+        ) if aa.len() == 2 && ba.len() == 2 => {
+            let neg_op = negate_cmp(*op1);
+            if *op2 == neg_op {
+                expr_alpha_eq_with_map(&aa[0], ap, &ba[0], bp, map) && expr_alpha_eq_with_map(&aa[1], ap, &ba[1], bp, map)
+            } else if *op2 == flip_cmp(neg_op) {
+                expr_alpha_eq_with_map(&aa[0], ap, &ba[1], bp, map) && expr_alpha_eq_with_map(&aa[1], ap, &ba[0], bp, map)
+            } else {
+                false
+            }
+        }
+        (ExprKind::And(aa), ExprKind::Or(ba)) | (ExprKind::Or(aa), ExprKind::And(ba)) if aa.len() == ba.len() => {
+            aa.iter().zip(ba).all(|(x, y)| pred_equiv(x, ap, neg_a, y, bp, neg_b, map, budget))
+        }
+        (ExprKind::Builtin { op: B::Implies, args: aa }, ExprKind::And(ba)) if aa.len() == 2 && ba.len() == 2 => {
+            pred_equiv(&aa[0], ap, false, &ba[0], bp, false, map, budget) && pred_equiv(&aa[1], ap, true, &ba[1], bp, false, map, budget)
+        }
+        (ExprKind::And(aa), ExprKind::Builtin { op: B::Implies, args: ba }) if aa.len() == 2 && ba.len() == 2 => {
+            pred_equiv(&aa[0], ap, false, &ba[0], bp, false, map, budget) && pred_equiv(&aa[1], ap, false, &ba[1], bp, true, map, budget)
+        }
+        (
+            ExprKind::Quant { kind: k1 @ QuantKind::Forall, bounds: b1, body: body1 },
+            ExprKind::Quant { kind: k2 @ QuantKind::Exists, bounds: b2, body: body2 },
+        )
+        | (
+            ExprKind::Quant { kind: k1 @ QuantKind::Exists, bounds: b1, body: body1 },
+            ExprKind::Quant { kind: k2 @ QuantKind::Forall, bounds: b2, body: body2 },
+        ) => quant_pred_equiv(*k1, b1, body1, ap, neg_a, *k2, b2, body2, bp, neg_b, map, budget),
+        _ => false,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn quant_pred_equiv(
+    k1: QuantKind,
+    b1: &[Bound],
+    body1: &Expr,
+    ap: bool,
+    neg_a: bool,
+    k2: QuantKind,
+    b2: &[Bound],
+    body2: &Expr,
+    bp: bool,
+    neg_b: bool,
+    map: &mut Vec<(LocalId, LocalId)>,
+    budget: &mut usize,
+) -> bool {
+    let Some((v1, s1, rest1)) = split_first_quant_bound(k1, b1, body1) else { return false };
+    let Some((v2, s2, rest2)) = split_first_quant_bound(k2, b2, body2) else { return false };
+    if !expr_alpha_eq_with_map(s1, ap, s2, bp, map) {
+        return false;
+    }
+    let mark = map.len();
+    match (&v1, &v2) {
+        (BoundVars::Many(xs), BoundVars::Many(ys)) | (BoundVars::Tuple(xs), BoundVars::Tuple(ys)) if xs.len() == ys.len() => {
+            for (&xi, &yi) in xs.iter().zip(ys) {
+                map.push((xi, yi));
+            }
+        }
+        _ => return false,
+    }
+    let ok = pred_equiv(&rest1, ap, neg_a, &rest2, bp, neg_b, map, budget);
+    map.truncate(mark);
+    ok
 }
 
 fn unwrap_cardinality(e: &Expr) -> Option<&Expr> {

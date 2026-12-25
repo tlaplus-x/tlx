@@ -54,6 +54,9 @@ pub(crate) struct CheckEnv {
     pub(super) nonempty_sets: Vec<(Expr, bool)>,
     /// Proven membership facts `(elem, set, in_prime)` along the current path.
     pub(super) proven_members: Vec<(Expr, Expr, bool)>,
+    /// Bound locals enumerated directly from `SUBSET`/`KSubset` domains, which
+    /// always bind materialized `Value::Set` elements (never `LazySet`).
+    pub(super) materialized_locals: BTreeSet<LocalId>,
     /// Positive path facts (existential witnesses, cardinality bounds) recorded for `CHOOSE` totality.
     pub(super) positive_facts: Vec<(Expr, bool)>,
     /// Conditional primed-variable shapes from earlier `IF cond THEN v' = e1 ELSE v' = e2`
@@ -113,6 +116,10 @@ impl CheckEnv {
         }
     }
 
+    pub(super) fn is_var_bound(&self, v: VarId) -> bool {
+        self.bound_vars.as_ref().is_some_and(|(_, bv)| bv.contains(&v))
+    }
+
     pub(super) fn intersect_var_bound(&mut self, other: &Option<(bool, BTreeSet<VarId>)>) {
         if let (Some((p1, a)), Some((p2, b))) = (&mut self.bound_vars, other) {
             if p1 == p2 {
@@ -138,6 +145,7 @@ impl CheckEnv {
     pub(crate) fn bind_local(&mut self, id: LocalId, shape: Shape, dom_origin: Option<(Expr, bool)>) {
         self.locals.insert(id, shape);
         self.seq_bounds.remove(&id);
+        self.materialized_locals.remove(&id);
         if let Some((func, in_prime)) = dom_origin {
             self.local_dom.insert(id, vec![DomOrigin::exact(func, in_prime)]);
         } else {
