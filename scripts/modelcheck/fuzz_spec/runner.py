@@ -6,12 +6,14 @@ import tempfile
 import threading
 import time
 import tempdirs
+from contract import is_startup_error
 from modelcheck.fuzz_expr.hetero import HETERO_OPEN
 from tracecheck import must
 from tlc import tlc_cmd
 from tlxlib import IR_REPORT, NATIVE_REPORT, parity_args, parity_env, run_proc, tlx_env
 from .model import ABORT_EXIT, FILTER_TIMEOUT, TLC_TIMEOUT, SAFETY
-from .judgment import brief, expected_outcome, heterogeneous_issue, infinite_issue, judge, known_issue
+from .judgment import (brief, deadlock_disabled, exit_inconsistent, expected_outcome, heterogeneous_issue,
+                       infinite_issue, judge, known_issue)
 from .render import features, render, write_spec
 import tracecheck
 
@@ -29,14 +31,16 @@ def mode_variant(name, mode):
             {"TLX_PARANOID": "1", "TLX_JIT": "1"},
             {"TLX_PARANOID": "1", "TLX_PRERUN": "1"},
             {"TLX_PARANOID": "1", "TLX_LIVE_CHECK_FIRST": "2"},
-        ][h % 4], 1
+            {"TLX_PARANOID": "1", "TLX_NO_NATIVE": "1"},
+        ][h % 5], 1
     if mode == "w4":
-        return (["-compile"] if h % 2 == 0 else []), {}, 4
+        flags = ["-compile"] if h % 2 == 0 else []
+        return flags, ({"TLX_PRERUN_REUSE": "0"} if flags else {}), 4
     if mode == "recover":
         flags, workers = [(["-compile"], 1), ([], 1), (["-compile"], 4)][(h // 3) % 3]
-        return flags, {}, workers
+        return flags, ({"TLX_PRERUN_REUSE": "0"} if flags else {}), workers
     if mode == "default":
-        flags = ["-compile"] if (h // 5) % 2 else []
+        flags = ["-compile"] if (h // 5) % 2 else ["-interp"]
         return flags, {"TLX_PARANOID": "1", "TLX_SYMMETRY_PARANOID": "1"}, 1
     if mode == "simulate":
         sim_flag, tier = [
@@ -138,7 +142,11 @@ class Runner:
     def compare(self, d, name, want, got, workers, mode="interp", tlc_out=None):
         """The same contract for generated specs and saved regressions."""
         diffs, note = judge(d, name, want, got, workers, self.validated, mode=mode, tlc_out=tlc_out)
-        if diffs and workers > 1 and set(diffs) <= {"result", "violated"}:
+        if (diffs and workers > 1 and set(diffs) <= {"result", "violated"}
+                and want.get("result") in SAFETY and got.get("result") in SAFETY
+                and not is_startup_error(want) and want.get("distinct") is not None
+                and not exit_inconsistent(want) and not exit_inconsistent(got)
+                and not (got.get("result") == "deadlock" and deadlock_disabled(d, name))):
             return self.several_workers(d, name, want, got, workers, diffs, note)
         return diffs, note
 
@@ -146,9 +154,15 @@ class Runner:
         """Accept another same-level safety violation only after TLC validates
         its concrete behavior and the property it actually reports (D-3).
         Depth alone cannot establish that a counterexample is sound."""
+        if want.get("result") not in SAFETY or got.get("result") not in SAFETY:
+            return diffs, note + " (not an eligible alternative violation)"
+        if exit_inconsistent(want) or exit_inconsistent(got):
+            return diffs, note + " (inconsistent exit status)"
+        if got.get("result") == "deadlock" and deadlock_disabled(d, name):
+            return diffs, note + " (deadlock checking disabled)"
         w = want.get("depth") if want.get("result") != "success" else None
         g = got.get("depth")
-        if w is not None and g is not None and abs(w - g) <= 1 and got.get("result") in SAFETY:
+        if w is not None and g is not None and abs(w - g) <= 1:
             cfg = tracecheck.read(os.path.join(d, name + ".cfg"))
             states, loop = got["lasso"]
             names = [got["violated"]] if got.get("violated") else None
@@ -204,6 +218,13 @@ class Runner:
                                                          want.get("distinct"), key=s.variant)
             workers = mode_variant(s.variant or s.name, mode)[2]
             diffs, note = self.compare(d, s.name, want, got, workers, mode=mode, tlc_out=out)
+            if (mode in ("compile", "paranoid", "recover") and "paranoid" not in diffs
+                    and got.get("result") != "timeout" and first.get("result") != "timeout"):
+                baseline, tier_exit = first.get("exit"), got.get("exit")
+                if (baseline is not None and tier_exit is not None and baseline >= 0 and tier_exit >= 0
+                        and baseline != tier_exit and "exit" not in diffs):
+                    diffs.append("exit")
+                    note = (note + "; " if note else "") + f"exit {tier_exit} differs from interp {baseline}"
             diffs = expected_outcome(diffs, got, s.features.get("infinite_fn_isfiniteset"))
             res["modes"][mode] = {"tlx": brief(got), "diffs": diffs, "note": note}
             if got.get("recovered"):

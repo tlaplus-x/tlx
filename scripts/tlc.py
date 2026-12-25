@@ -161,7 +161,74 @@ def machine_failure(out):
     return next((reason for pattern, reason in MACHINE_FAILURES if pattern.search(out)), None)
 
 
+# Error classes of a failed run (`parse` field `error_class`): the startup
+# rejections (`tautology`, `config`, `assume`, `sany`) and the runtime
+# evaluation errors (`assert`, `runtime`). TLC and tlx -tool outputs carry
+# TLC's message codes; plain outputs are classified by their standard lines and
+# exit status. A startup rejection must never be accepted as a runtime error.
+STARTUP_ERROR_CLASSES = ("tautology", "config", "assume", "sany")
+_TOOL_MESSAGE = re.compile(r"@!@!@STARTMSG (\d+):(\d) @!@!@")
+_EXPLORED_LINE = re.compile(r"\d[\d,]* states generated, \d[\d,]* distinct states found|While working on the initial state|Finished computing initial states")
+_SANY_CODES = frozenset((3002,))
+_CONFIG_CODES = frozenset((2222, 2223, 2224, 2225, 2226, 2227, 2228, 2229, 2230, 2231, 2232, 2233, 2237,
+                           2244, 2245, 2272, 2281))
+_INIT_STARTED = re.compile(
+    r"Computing initial states|Finished computing initial states|Computed [\d,]+ initial states"
+    r"|While working on the initial state|\d[\d,]* states generated, \d[\d,]* distinct states found|Progress\(")
+
+
+def pre_init(out):
+    """Whether the failure happened before initial-state computation started.
+
+    Kept separately from `error_class`: a constant-level startup evaluation
+    error and an error after Init or during the search can share the `runtime`
+    class, but only the former is a pre-Init rejection."""
+    text = untool(out or "")
+    return not bool(_INIT_STARTED.search(text))
+
+
+def error_class(out, rc=None):
+    """The error class of a failed run's output (None for a successful run).
+
+    TLC's diagnostic replay leaks code 2280 (an undefined identifier) with
+    exit 151/150 after initial states were generated (docs/compat.md D-27);
+    that is a mid-search evaluation error, not a startup config/SANY rejection.
+    A config `<-` substitution error wraps 2280 inside 2281, so it stays config.
+    """
+    raw = out or ""
+    codes = {int(m.group(1)) for m in _TOOL_MESSAGE.finditer(raw)}
+    text = untool(raw)
+    if rc == 0 and "Error:" not in text and ("Model checking completed. No error has been found." in text
+                                              or "Simulation using seed" in text):
+        return None
+    explored = bool(_EXPLORED_LINE.search(text))
+    d27_leak = ((2280 in codes or "In evaluation, the identifier" in text)
+                and 2281 not in codes and "configuration file substitutes" not in text.lower())
+    if d27_leak and (rc in (150, 151) or explored):
+        return "runtime"
+    if rc == 77 or 2253 in codes or re.search(r"Temporal formula is (?:a tautology|trivially true)", text):
+        return "tautology"
+    if rc == 14 or 2132 in codes or re.search(r"Assert evaluated to FALSE|The first argument of Assert", text):
+        return "assert"
+    if (rc == 153 or 2104 in codes or 2105 in codes
+            or re.search(r"\bAssumption\b.*\bis false\.", text) or "Evaluating assumption" in text):
+        return "assume"
+    if (rc == 150 or bool(codes & _SANY_CODES)
+            or re.search(r"Parsing or semantic analysis failed|Semantic errors:|\*\*\*Parse Error\*\*\*"
+                         r"|Fatal errors while parsing|Parsing the configuration failed", text)):
+        return "sany"
+    if (rc == 151 or bool(codes & _CONFIG_CODES)
+            or re.search(r"is trivially false|is equal to FALSE|did not specify the initial state predicate"
+                         r"|did not specify the next state predicate|is a constant-level formula"
+                         r"|The constant parameter .* is not assigned a value by the configuration file"
+                         r"|specified in the configuration file\s+is not defined in the specification"
+                         r"|The configuration file substitutes", text)):
+        return "runtime" if explored else "config"
+    return "runtime"
+
+
 def parse(out, wall, rc):
+    raw = out
     out = untool(out)
     r = {"wall_s": round(wall, 3), "exit": rc}
     if version := re.search(r"(?m)^TLC2? Version (.+)$", out):
@@ -210,8 +277,13 @@ def parse(out, wall, rc):
         r["result"] = "unknown"
         # (E.g. a JVM out of memory or killed: the end of the output says why.)
         r["error"] = out[-500:]
+    if r.get("result") == "error":
+        r["error_class"] = error_class(raw, rc)
+        r["pre_init"] = pre_init(raw)
     if fallback := compile_fallback(out):
         r.update(result="compile failure", error=fallback)
+        r.pop("error_class", None)
+        r.pop("pre_init", None)
     if r.get("result") in ("safety failure", "deadlock", "property failure", "init property failure"):
         states = re.findall(r"(?m)^State \d+:", out)
         if states:
