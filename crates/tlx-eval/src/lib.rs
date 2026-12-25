@@ -15,6 +15,7 @@ mod exists_subset;
 pub mod interp;
 mod java_order;
 mod lazy;
+mod let_walk;
 mod memo;
 pub mod model;
 pub mod natives;
@@ -25,5 +26,6 @@ mod subsetfilter;
 
 pub use error::{ConfigErrorKind, EvalError};
 pub use interp::{HoldMark, Interp, RunStats, SavedRegisters, SimConfig, SpecInfo};
+pub use let_walk::{check_let_scoped, check_let_scoped_slice, LetWalkLimits};
 pub use model::{FpMode, InterpModel, StateVals};
 pub use natives::json::to_json;

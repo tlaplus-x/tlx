@@ -785,7 +785,7 @@ pub(super) fn vars_not_in_subscript(ip: &Interp, sub: &Expr) -> Vec<VarId> {
 
 /// A state predicate in `env`: no primes, actions or temporal operators.
 /// Returns `Err` if level analysis hits `MAX_LEVEL_QUERY_STEPS` undecided.
-pub(super) fn try_is_action_free_in(ip: &Interp, e: &Expr, env: &Env) -> EResult<bool> {
+pub(crate) fn try_is_action_free_in(ip: &Interp, e: &Expr, env: &Env) -> EResult<bool> {
     LevelWalker::new(ip, e, env, LevelQuery::ActionOrTemporal, &mut Vec::new()).run().map(|found| !found)
 }
 

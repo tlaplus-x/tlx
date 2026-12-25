@@ -11,6 +11,8 @@
 
 mod assign;
 mod binders;
+#[cfg(test)]
+mod split_tests;
 
 pub(crate) use binders::would_leading_test_filter;
 
@@ -505,6 +507,59 @@ impl<'a> Enumerator<'a> {
 // ----------------------------------------------------------------------
 // action splitting (TLC getActions, tlc-semantics.md §5.1)
 
+/// Maximum number of branches accepted when splitting a leading
+/// disjunction/existential inside a conjunction (`(B_1 \/ ... \/ B_k) /\ Tail`)
+/// in default mode (`CODE-15`).
+const MAX_GUARDED_SPLIT_BRANCHES: usize = 64;
+
+/// Maximum recursive splitting depth in `Interp::split` (`CODE-15`). Protects
+/// against cyclic cfg-redirected or recursive operator chains inside guarded
+/// conjunction probes.
+const MAX_SPLIT_DEPTH: usize = 256;
+
+/// Maximum AST/LET recursion depth when collecting free locals of guarded
+/// conjunction tails (`CODE-15`).
+const MAX_SPLIT_WALK_DEPTH: usize = 512;
+
+/// Maximum total AST/LET node visits across one `collect_free_locals_slice`
+/// call (`CODE-15`). Exhausting the budget fails closed and declines the
+/// guarded split.
+const MAX_SPLIT_WALK_VISITS: usize = 4_096;
+
+/// Shared sink for recursive action splitting: collects split actions up to an
+/// optional branch limit and shares wrapped `And` expressions by `(and_ptr,
+/// branch_ptr)` so parameterized action templates group cleanly.
+struct SplitSink<'a> {
+    out: &'a mut Vec<Action>,
+    limit: Option<usize>,
+    /// Current recursion depth inside `Interp::split` (bounded by `MAX_SPLIT_DEPTH`).
+    depth: usize,
+    /// Zero-argument definitions currently being expanded on the active split
+    /// stack, preventing infinite expansion on cyclic cfg redirections.
+    active_zero_ary: &'a mut Vec<DefId>,
+    /// Whether splitting entered a default-mode `ExprKind::And` arm that `-tlc`
+    /// keeps unsplit: effectful existential domains and operator arguments must
+    /// stay at runtime so splitting never moves register writes/reads before
+    /// `Init` or out of per-state evaluation.
+    in_guarded_split: bool,
+    /// Whether any enclosing conjunction tail pending after the expression
+    /// being split can observe or mutate ambient evaluation state (`has_effects`).
+    /// Mirrors `cont_has_effects` in `Enumerator::exists`: unused binders must
+    /// not be elided when each iteration would run an effectful tail.
+    tail_has_effects: bool,
+    and_cache: &'a mut std::collections::HashMap<(*const ExprKind, *const ExprKind), Expr>,
+}
+
+impl SplitSink<'_> {
+    fn push(&mut self, action: Action) -> bool {
+        if self.limit.is_some_and(|l| self.out.len() >= l) {
+            return false;
+        }
+        self.out.push(action);
+        true
+    }
+}
+
 /// An action of the next-state relation, as TLC splits it
 /// (Tool.getActions): the maximal prefix of disjunctions, existentials over
 /// constant sets and definitions applied to constant arguments.
@@ -535,15 +590,29 @@ impl Action {
 impl Interp {
     /// Split the next-state relation into actions as TLC does
     /// (Tool.getActions; does not change the set of successors, only their
-    /// grouping and order). `within`: the next-state relation is under the
-    /// substitutions of the INSTANCE statement at this location (a
-    /// SPECIFICATION from an instance), so it is one action.
+    /// grouping and order). In default mode (`!self.compatibility()`), also
+    /// distributes a leading multi-branch conjunct `(B_1 \/ ... \/ B_k) /\ Tail`
+    /// when evaluation order and lexical scoping are preserved. `within`: the
+    /// next-state relation is under the substitutions of the INSTANCE statement
+    /// at this location (a SPECIFICATION from an instance), so it is one action.
     pub fn split_actions(self: &Arc<Self>, next: &Expr, within: Option<Span>) -> Vec<Action> {
         let mut out = Vec::new();
         match within {
             Some(at) => out.push(Action { name: "Action".into(), expr: next.clone(), env: Env::default(), def: None, at: Some(at) }),
             None => self.with_eval_fuel(Interp::SPLIT_PASS_FUEL, || {
-                self.split(next, &Env::default(), "Action".into(), None, &mut out);
+                let mut and_cache = std::collections::HashMap::new();
+                let mut active_zero_ary = Vec::new();
+                let mut sink = SplitSink {
+                    out: &mut out,
+                    limit: None,
+                    depth: 0,
+                    active_zero_ary: &mut active_zero_ary,
+                    in_guarded_split: false,
+                    tail_has_effects: false,
+                    and_cache: &mut and_cache,
+                };
+                let ok = self.split(next, &Env::default(), "Action".into(), None, &mut sink);
+                debug_assert!(ok, "top-level action split must never abort without fallback");
             }),
         }
         out
@@ -601,25 +670,84 @@ impl Interp {
         Some(kept)
     }
 
-    fn split(self: &Arc<Self>, e: &Expr, env: &Env, name: Arc<str>, def: Option<DefId>, out: &mut Vec<Action>) {
-        let leaf = |out: &mut Vec<Action>, name, def| out.push(Action { name, expr: e.clone(), env: env.clone(), def, at: None });
+    fn split(self: &Arc<Self>, e: &Expr, env: &Env, name: Arc<str>, def: Option<DefId>, sink: &mut SplitSink<'_>) -> bool {
+        let push_leaf = |sink: &mut SplitSink<'_>, name, def| sink.push(Action { name, expr: e.clone(), env: env.clone(), def, at: None });
+        if sink.depth >= MAX_SPLIT_DEPTH || tlx_base::stack::low() {
+            return if sink.in_guarded_split { false } else { push_leaf(sink, name, def) };
+        }
+        sink.depth += 1;
+        let ok = self.split_inner(e, env, name, def, sink);
+        sink.depth -= 1;
+        ok
+    }
+
+    fn split_inner(self: &Arc<Self>, e: &Expr, env: &Env, name: Arc<str>, def: Option<DefId>, sink: &mut SplitSink<'_>) -> bool {
+        let push_leaf = |sink: &mut SplitSink<'_>, name, def| sink.push(Action { name, expr: e.clone(), env: env.clone(), def, at: None });
         match &*e.kind {
             ExprKind::Or(es) => {
                 for c in es {
-                    self.split(c, env, name.clone(), def, out);
+                    if !self.split(c, env, name.clone(), def, sink) {
+                        return false;
+                    }
                 }
+                true
             }
-            ExprKind::Let { body, .. } => self.split(body, env, name, def, out),
+            ExprKind::And(es) if !self.compatibility() => {
+                if es.len() == 1 {
+                    let saved_len = sink.out.len();
+                    let prev_guarded = sink.in_guarded_split;
+                    sink.in_guarded_split = true;
+                    let ok = self.split(&es[0], env, name.clone(), def, sink);
+                    sink.in_guarded_split = prev_guarded;
+                    if ok {
+                        return true;
+                    }
+                    sink.out.truncate(saved_len);
+                    return push_leaf(sink, name, def);
+                }
+                if es.len() >= 2 && matches!(crate::model::try_is_action_free_in(self, &es[0], env), Ok(false)) {
+                    let probe_cap =
+                        sink.limit.map_or(MAX_GUARDED_SPLIT_BRANCHES, |l| l.saturating_sub(sink.out.len()).min(MAX_GUARDED_SPLIT_BRANCHES));
+                    if probe_cap >= 2 {
+                        let sub_tail_effects = sink.tail_has_effects || es[1..].iter().any(|t| has_effects(self, t, env, 0));
+                        let wrapped = self.try_split_eval(Interp::SPLIT_PASS_FUEL, || {
+                            let mut sub = Vec::new();
+                            let ok = {
+                                let mut sub_sink = SplitSink {
+                                    out: &mut sub,
+                                    limit: Some(probe_cap),
+                                    depth: sink.depth,
+                                    active_zero_ary: sink.active_zero_ary,
+                                    in_guarded_split: true,
+                                    tail_has_effects: sub_tail_effects,
+                                    and_cache: sink.and_cache,
+                                };
+                                self.split(&es[0], env, name.clone(), def, &mut sub_sink)
+                            };
+                            if !ok || sub.len() < 2 {
+                                return None;
+                            }
+                            self.wrap_guarded_split(e, es, env, sub, sink.and_cache)
+                        });
+                        if let Some(actions) = wrapped {
+                            sink.out.extend(actions);
+                            return true;
+                        }
+                    }
+                }
+                push_leaf(sink, name, def)
+            }
+            ExprKind::Let { body, .. } => self.split(body, env, name, def, sink),
             ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
-                let kept = if self.compatibility() {
+                if sink.in_guarded_split && bounds.iter().any(|b| domain_has_effects(self, b, env)) {
+                    return push_leaf(sink, name, def);
+                }
+                let kept = if self.compatibility() || sink.tail_has_effects {
                     bounds.clone()
                 } else {
                     match self.split_bounds(bounds, body, env) {
                         Some(kept) => kept,
-                        None => {
-                            leaf(out, name, def);
-                            return;
-                        }
+                        None => return push_leaf(sink, name, def),
                     }
                 };
                 match self.collect_split_bindings(&kept, env) {
@@ -627,37 +755,131 @@ impl Interp {
                     // set as a single unsplit action.)
                     Some(envs) if !envs.is_empty() => {
                         for env2 in envs {
-                            self.split(body, &env2, name.clone(), def, out);
+                            if !self.split(body, &env2, name.clone(), def, sink) {
+                                return false;
+                            }
                         }
+                        true
                     }
-                    _ => leaf(out, name, def),
+                    _ => push_leaf(sink, name, def),
                 }
             }
-            ExprKind::Apply { op: OpRef::Def(d), args } => match self.expand_for_split(*d, args, env) {
-                Some((def_name, body, env2)) => {
-                    let d2 = self.redirect_def(*d);
-                    match self.prog.def_instance(d2) {
-                        // The body of an instance's definition seen from
-                        // outside the instance is under its substitutions
-                        // (TLC's SubstInNode, located at the INSTANCE
-                        // statement), which TLC does not split.
-                        Some((_, at)) => out.push(Action {
-                            name: self.prog.def_qualified_name(d2),
-                            expr: body.clone(),
-                            env: env2,
-                            def: Some(d2),
-                            at: Some(at),
-                        }),
-                        None => self.split(body, &env2, def_name, Some(d2), out),
+            ExprKind::Apply { op: OpRef::Def(d), args } => {
+                if sink.in_guarded_split && args.iter().any(|a| has_effects(self, a, env, 0)) {
+                    return push_leaf(sink, self.prog.def_qualified_name(*d), Some(*d));
+                }
+                match self.expand_for_split(*d, args, env) {
+                    Some((def_name, body, env2)) => {
+                        let d2 = self.redirect_def(*d);
+                        match self.prog.def_instance(d2) {
+                            // The body of an instance's definition seen from
+                            // outside the instance is under its substitutions
+                            // (TLC's SubstInNode, located at the INSTANCE
+                            // statement), which TLC does not split.
+                            Some((_, at)) => sink.push(Action {
+                                name: self.prog.def_qualified_name(d2),
+                                expr: body.clone(),
+                                env: env2,
+                                def: Some(d2),
+                                at: Some(at),
+                            }),
+                            None => {
+                                if args.is_empty() {
+                                    if sink.active_zero_ary.contains(&d2) {
+                                        return if sink.in_guarded_split {
+                                            false
+                                        } else {
+                                            push_leaf(sink, self.prog.def_qualified_name(*d), Some(*d))
+                                        };
+                                    }
+                                    sink.active_zero_ary.push(d2);
+                                    let ok = self.split(body, &env2, def_name, Some(d2), sink);
+                                    sink.active_zero_ary.pop();
+                                    ok
+                                } else {
+                                    self.split(body, &env2, def_name, Some(d2), sink)
+                                }
+                            }
+                        }
+                    }
+                    // An operator applied to arguments that are not constant (or
+                    // a definition TLC evaluates to a value): TLC names the
+                    // action after the operator (Tool.getActionsAppl).
+                    None => push_leaf(sink, self.prog.def_qualified_name(*d), Some(*d)),
+                }
+            }
+            _ => push_leaf(sink, name, def),
+        }
+    }
+
+    /// Wrap each split leading branch `a` of `And(es)` with the shared tail
+    /// `&es[1..]` when no branch crosses an `INSTANCE` boundary and lexical
+    /// bindings for both `a.expr` and `&es[1..]` can be merged without capture.
+    fn wrap_guarded_split(
+        &self,
+        e: &Expr,
+        es: &[Expr],
+        env: &Env,
+        sub: Vec<Action>,
+        and_cache: &mut std::collections::HashMap<(*const ExprKind, *const ExprKind), Expr>,
+    ) -> Option<Vec<Action>> {
+        if sub.iter().any(|a| a.at.is_some()) {
+            return None;
+        }
+        let tail = &es[1..];
+        let mut tail_locals: Vec<LocalId> = collect_free_locals_slice(self, tail)?.into_iter().collect();
+        tail_locals.sort_unstable();
+        let and_ptr = Arc::as_ptr(&e.kind);
+        let mut wrapped = Vec::with_capacity(sub.len());
+        for a in sub {
+            let merged_env = if tail_locals.is_empty() || a.env.ptr_id() == env.ptr_id() {
+                a.env
+            } else {
+                let mut missing = Vec::new();
+                let mut branch_locals = None;
+                for &l in &tail_locals {
+                    match (a.env.lookup(l), env.lookup(l)) {
+                        (Some(inner_b), Some(outer_b)) => {
+                            let same = std::ptr::eq(inner_b, outer_b)
+                                || Env::default()
+                                    .bind(l, inner_b.clone())
+                                    .same_bindings(&Env::default().bind(l, outer_b.clone()), &self.prog);
+                            if !same {
+                                return None;
+                            }
+                        }
+                        (Some(_), None) => return None,
+                        (None, Some(outer_b)) => {
+                            let locals = match &branch_locals {
+                                Some(set) => set,
+                                None => branch_locals.insert(collect_free_locals_slice(self, std::slice::from_ref(&a.expr))?),
+                            };
+                            if locals.contains(&l) {
+                                return None;
+                            }
+                            missing.push((l, outer_b.clone()));
+                        }
+                        (None, None) => {}
                     }
                 }
-                // An operator applied to arguments that are not constant (or
-                // a definition TLC evaluates to a value): TLC names the
-                // action after the operator (Tool.getActionsAppl).
-                None => leaf(out, self.prog.def_qualified_name(*d), Some(*d)),
-            },
-            _ => leaf(out, name, def),
+                if missing.is_empty() {
+                    a.env
+                } else {
+                    a.env.bind_all(missing)
+                }
+            };
+            let expr = and_cache
+                .entry((and_ptr, Arc::as_ptr(&a.expr.kind)))
+                .or_insert_with(|| {
+                    let mut conjuncts = Vec::with_capacity(es.len());
+                    conjuncts.push(a.expr.clone());
+                    conjuncts.extend_from_slice(tail);
+                    Expr::new(ExprKind::And(conjuncts), e.span)
+                })
+                .clone();
+            wrapped.push(Action { name: a.name, expr, env: merged_env, def: a.def, at: None });
         }
+        Some(wrapped)
     }
 
     /// The name, body and environment of a call of user operator `d` that
@@ -835,6 +1057,25 @@ pub(super) fn partial_successors_for(
 /// domains included; a pending definition counts as a use).
 fn expr_uses(prog: &tlx_sema::Program, e: &Expr, l: LocalId) -> bool {
     tlx_sema::visit::local_uses(prog, e, l) > 0
+}
+
+/// Collect all free locals and operator parameters referenced across `exprs`
+/// via the shared scoped `LET` walker (`crate::check_let_scoped_slice`), with
+/// stack checking, full expression depth bound `MAX_SPLIT_WALK_DEPTH`, and
+/// shared `MAX_SPLIT_WALK_VISITS` budget across the slice (`CODE-08`, `CODE-15`).
+fn collect_free_locals_slice(ip: &Interp, exprs: &[Expr]) -> Option<std::collections::HashSet<LocalId>> {
+    let mut out = std::collections::HashSet::new();
+    let limits = crate::LetWalkLimits {
+        max_let_depth: None,
+        max_expr_depth: Some(MAX_SPLIT_WALK_DEPTH),
+        max_visits: Some(MAX_SPLIT_WALK_VISITS),
+        check_stack: true,
+    };
+    crate::check_let_scoped_slice(ip, exprs, limits, &mut |_| true, &mut |_| true, &mut |l| {
+        out.insert(l);
+        true
+    })
+    .then_some(out)
 }
 
 /// Whether evaluating `e` can observe or change ambient evaluation state

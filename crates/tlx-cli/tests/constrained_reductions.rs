@@ -150,7 +150,9 @@ fn read_row_calls(root: &Map<String, Value>, section: &str, row: &str) -> Result
 
 fn check_compiled_rows(root: &Map<String, Value>, want_native: bool) -> Result<(), String> {
     for (section, row) in [
-        ("actions", "Next"),
+        ("actions", "Next #0"),
+        ("actions", "Next #1"),
+        ("actions", "Next #2"),
         ("invariants", "Inv"),
         ("invariants", "constraint_0"),
         ("action_properties", "ActProp"),
@@ -180,7 +182,13 @@ fn check_tier_execution(tier: &str, run: &tlx_testkit::cli::Run, stats_path: &Pa
             if run.stdout.contains("compile:") {
                 return Err("unexpected `compile:` output in interpreter tier".into());
             }
-            for (section, row) in [("actions", "Next"), ("invariants", "Inv"), ("action_properties", "ActProp")] {
+            for (section, row) in [
+                ("actions", "Next #0"),
+                ("actions", "Next #1"),
+                ("actions", "Next #2"),
+                ("invariants", "Inv"),
+                ("action_properties", "ActProp"),
+            ] {
                 let c = read_row_calls(&root, section, row)?;
                 if c.interp == 0 || c.native != 0 || c.ir != 0 || c.fallback != 0 || c.mixed != 0 {
                     return Err(format!("{section}/{row}: expected interp-only execution"));
