@@ -30,9 +30,16 @@ concurrent JVMs. See [configuration.md](configuration.md) for the heap override 
 marker.
 
 Cloud verification is also the Linux portability check, and `--bench` runs `bench.py` there for
-records on a quiet machine. The launcher pushes the revision with git, uploads the parts of
-`third_party/` and `corpus/out/` the tests read (the TLC oracle is cached, so remote runs need no
-Java), installs the pinned Rust toolchain (upstream, or through `rsproxy.cn` in a mainland region
+records on a quiet machine. The launcher pushes the revision with git, uploads `corpus/out/` (the
+TLC oracle is cached, so remote runs need no Java) and the harness scripts, and by default
+provisions `third_party/` on the instance itself: `scripts/fetch-deps.sh` checks out the pinned
+`tlaplus/Examples` baseline and tools, and `scripts/fetch-external.py` fetches the pinned external
+corpora over the instance's fast datacenter ingress instead of uploading the local store over a
+slow outbound link. If that remote fetch fails, the launcher validates the local store (pinned
+`Examples`, TLC and CommunityModules jars, required module files and the pinned external corpora)
+and warns before falling back to uploading it with the same rsync filter as
+`--third-party-from upload`; an incomplete or drifted local store is refused with diagnostics
+instead of being copied. It installs the pinned Rust toolchain (upstream, or through `rsproxy.cn` in a mainland region
 with `--rust-from auto`; a mirror answer that is empty or fails falls back to
 `https://sh.rustup.rs`, and `~/tlx-env.sh` records the source that installed the toolchain), runs
 this tree's `verify.py -j <vCPUs-1>` with the output streamed back, and copies results
@@ -77,7 +84,9 @@ python3 scripts/tests/test_cloud_verify.py                            # logic te
 split long benchmarks) and `--env K=V` (forwarded to the remote `verify.py`) are the main options.
 `--disk-gb N` sizes the system disk (Tencent's default is sized for the corpus, see
 section 1); TLC's disk-backed state queue is unbounded on a large model, so a run that dies with
-`No space left on device` wants a larger disk there.
+`No space left on device` wants a larger disk there. `--third-party-from remote|upload` selects
+how `third_party/` reaches the instance (default `remote`; `upload` rsyncs the local store
+directly).
 `--fuzz-minutes M` is forwarded to `verify.py` (the `fuzz-campaign` suite's duration); a pass that
 runs a fuzz suite (`fuzz-campaign`, or `fuzz` in the full tier) gets Java and the TLC jars installed
 as in benchmark mode ([testing.md](testing.md) section 7.1).

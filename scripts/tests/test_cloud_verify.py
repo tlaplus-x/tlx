@@ -3,7 +3,7 @@
 
 usage: python3 scripts/tests/test_cloud_verify.py [-v]
 """
-import ast, base64, builtins, contextlib, datetime, functools, io, json, os, shutil, signal, socket, subprocess, sys, tempfile, time, types, unittest
+import ast, base64, builtins, contextlib, datetime, functools, hashlib, io, json, os, shutil, signal, socket, subprocess, sys, tempfile, time, types, unittest, zipfile
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -13,6 +13,7 @@ from cloud import cloud_aws
 from cloud import cloud_tencent
 from cloud import cloud_tencent_selfterm
 import cloud_verify
+import dependencies
 import testkit
 
 FakeClock = testkit.StepClock
@@ -327,6 +328,12 @@ class Planning(unittest.TestCase):
     def test_mainland(self):
         p = cloud_aliyun.AliyunProvider()
         self.assertEqual([r for r in cloud_aliyun.REGIONS if p.mainland(r)], ["cn-hangzhou", "cn-shanghai", "cn-beijing"])
+
+    def test_third_party_from_defaults_to_remote_and_accepts_upload(self):
+        self.assertEqual(cloud_verify.parse_args([]).third_party_from, "remote")
+        self.assertEqual(cloud_verify.parse_args(["--third-party-from", "upload"]).third_party_from, "upload")
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            cloud_verify.parse_args(["--third-party-from", "bogus"])
 
     def test_verify_args(self):
         a = cloud_verify.parse_args(["--full", "--filter", "DieHard", "--strict",
@@ -1988,7 +1995,7 @@ class SessionCase(testkit.GuardedTestCase):
                       offers=[BOOT_OFFER], jobs=3, sha="a" * 40, label="abc1234", bins=[], then_shas=[],
                       resolve=lambda r: "sha-" + r, vargs=cloud_setup.verify_args(a, "a" * 40, 3), rust="upstream",
                       crates="upstream", toolchain="1.90", proxy=None, local_dir=self.dir, types=["SA5.MEDIUM4"],
-                      tlc=False)
+                      tlc=False, third_party_from=a.third_party_from)
         fields.update(over)
         hooks = cloud_session.Hooks(launch=self.launcher(provider), key=lambda: False)
         session = cloud_session.Session(a=a, plan=cloud_setup.Plan(**fields), cancel=None, hooks=hooks)
@@ -2225,6 +2232,13 @@ class PreparePhase(SessionCase):
     """What the instance is set up to run: one driver script per mode, written
     once, then run as one pass whose results come back."""
 
+    def test_prepare_passes_third_party_from_to_setup_remote(self):
+        machine = ScriptMachine(0)
+        session = self.session(a=self.args_for("--third-party-from", "upload"), machine=machine)
+        with mock.patch.object(cloud_remote, "setup_remote") as setup:
+            cloud_remote.prepare(session)
+        self.assertEqual(setup.call_args.kwargs["third_party_from"], "upload")
+
     def test_bench_mode_writes_the_driver_and_brings_the_bench_results_back(self):
         machine = ScriptMachine(0)
         session = self.session(a=self.args_for("--bench", "run --models KeyValueStore/MCKVSSafetySmall"),
@@ -2271,6 +2285,310 @@ class PreparePhase(SessionCase):
         self.assertIn("scripts/corpus.py tlc --source external --tier medium", machine.scripts[0])
         self.assertEqual(session.rc, 2)
         self.assertTrue(os.path.exists(os.path.join(self.dir, "oracle", "arrived")))
+
+
+class SetupMachine:
+    """A machine double for setup_remote: records every ssh command/rsync."""
+
+    def __init__(self, fail_remote=False, fail_fallback=False):
+        self.provider = mock.Mock(home="/home/ubuntu")
+        self.provider.packages_script.return_value = "echo packages\n"
+        self.provider.java_script.return_value = "echo java\n"
+        self.calls, self.ssh_scripts = [], []
+        self.fail_remote, self.fail_fallback = fail_remote, fail_fallback
+        self.ip, self.user, self.env = "192.0.2.1", "ubuntu", {}
+
+    def ssh_transport(self):
+        return "ssh -i key"
+
+    def ssh_cmd(self, *extra):
+        return ["ssh", "-i", "key", *extra, f"{self.user}@{self.ip}"]
+
+    def remote(self, path):
+        return f"{self.user}@{self.ip}:{path}"
+
+    def ssh(self, script, check=True, capture=False, step=None, deadline=None):
+        self.ssh_scripts.append(script)
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
+    def run(self, cmd, **kw):
+        self.calls.append((list(cmd), kw))
+        text = "\n".join(map(str, cmd))
+        if self.fail_remote and "bash scripts/fetch-deps.sh" in text:
+            return mock.Mock(returncode=1, stdout="", stderr="remote fetch failed")
+        if (self.fail_fallback and cmd[0] == "rsync"
+                and cmd[-1].endswith("tlx/third_party/")):
+            return mock.Mock(returncode=1, stdout="", stderr="upload denied")
+        return mock.Mock(returncode=0, stdout="ok\n", stderr="")
+
+
+SYNTH_VERIFY_REV = "a1b2c3d4" * 5
+
+
+def synthetic_jar(revision=SYNTH_VERIFY_REV, version="2.0 synthetic"):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as jar:
+        jar.writestr("META-INF/MANIFEST.MF",
+                     "Manifest-Version: 1.0\r\n"
+                     f"X-Git-Revision: {revision}\r\n"
+                     f"X-Git-ShortRevision: {revision[:7]}\r\n"
+                     f"Implementation-Version: {version}\r\n")
+    return buf.getvalue()
+
+
+class ThirdPartyProvisioning(unittest.TestCase):
+    """--third-party-from remote provisions the pinned store on the instance; a
+    failed remote fetch falls back only to a validated local store."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.template = tempfile.mkdtemp(prefix="tlx-cloud-store-")
+        root = cls.template
+        manifest_path = os.path.join(cloud_staging.ROOT, "corpus", "external.json")
+        os.makedirs(os.path.join(root, "corpus"))
+        shutil.copy(manifest_path, os.path.join(root, "corpus", "external.json"))
+        with open(manifest_path, encoding="utf-8") as source:
+            manifest = json.load(source)
+        cls.manifest = manifest
+        cls.repos = sorted(manifest["repos"])
+        tp = os.path.join(root, "third_party")
+        apalache = os.path.join(tp, "apalache")
+        os.makedirs(apalache)
+        for name in ("Apalache.tla", "Variants.tla", "Option.tla"):
+            with open(os.path.join(apalache, name), "w") as out:
+                out.write("EXTENDS Naturals\n")
+        community = os.path.join(tp, "community")
+        os.makedirs(community)
+        with open(os.path.join(community, "CommunityModules.tla"), "w") as out:
+            out.write("module CommunityModules\n")
+        library = os.path.join(tp, "tlapm", "library")
+        os.makedirs(library)
+        with open(os.path.join(library, "Bags.tla"), "w") as out:
+            out.write("module Bags\n")
+        for name, spec in manifest["repos"].items():
+            dest = os.path.join(tp, "external", name)
+            os.makedirs(dest)
+            with open(os.path.join(dest, ".fetched"), "w") as out:
+                out.write(f"{spec['commit']} {'0' * 16}\n")
+        for model in manifest["models"]:
+            for key in ("tla", "cfg"):
+                path = os.path.join(tp, "external", model["repo"], model[key])
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                if not os.path.isfile(path):
+                    with open(path, "w") as out:
+                        out.write("required corpus fixture\n")
+        tla_blob = synthetic_jar()
+        community_blob = synthetic_jar("c" * 40, "CommunityModules synthetic")
+        with open(os.path.join(tp, "tla2tools.jar"), "wb") as out:
+            out.write(tla_blob)
+        with open(os.path.join(community, "modules.jar"), "wb") as out:
+            out.write(community_blob)
+        examples = os.path.join(tp, "Examples")
+        os.makedirs(examples)
+        cls.git(examples, "init", "-q")
+        with open(os.path.join(examples, "marker.tla"), "w") as out:
+            out.write("pinned\n")
+        cls.git(examples, "-C", examples, "add", ".")
+        cls.git(examples, "-C", examples, "commit", "-q", "-m", "pinned")
+        cls.commit = cls.git(examples, "-C", examples, "rev-parse", "HEAD").stdout.strip()
+        with open(os.path.join(examples, "marker.tla"), "w") as out:
+            out.write("drifted\n")
+        cls.git(examples, "-C", examples, "add", ".")
+        cls.git(examples, "-C", examples, "commit", "-q", "-m", "drifted")
+        cls.drift = cls.git(examples, "-C", examples, "rev-parse", "HEAD").stdout.strip()
+        cls.git(examples, "-C", examples, "checkout", "-q", "--detach", cls.commit)
+        cls.pin_env = {
+            dependencies.EXAMPLES_PIN_OVERRIDE_ENV: json.dumps({
+                "url": "https://example.invalid/Examples.git",
+                "commit": cls.commit,
+                "submodules": {},
+            }),
+            dependencies.PIN_OVERRIDE_ENV: json.dumps({
+                "sha256": hashlib.sha256(tla_blob).hexdigest(),
+                "revision": SYNTH_VERIFY_REV,
+                "short": SYNTH_VERIFY_REV[:7],
+                "version": "2.0 synthetic",
+            }),
+            dependencies.COMMUNITY_PIN_OVERRIDE_ENV: json.dumps({
+                "sha256": hashlib.sha256(community_blob).hexdigest(),
+            }),
+        }
+
+    @staticmethod
+    def git(cwd, *args):
+        p = subprocess.run(["git", "-c", "user.name=Tlx Test", "-c", "user.email=test@example.com", *args],
+                           cwd=cwd, check=True, capture_output=True, text=True)
+        return p
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.template, ignore_errors=True)
+
+    def root(self, valid=True):
+        d = tempfile.mkdtemp(prefix="tlx-cloud-fallback-")
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "corpus", "out"))
+        shutil.copy(os.path.join(self.template, "corpus", "external.json"),
+                    os.path.join(d, "corpus", "external.json"))
+        if valid:
+            shutil.copytree(os.path.join(self.template, "third_party"),
+                            os.path.join(d, "third_party"))
+        return d
+
+    def provision(self, machine, root, bench=False, third_party_from="remote", pins=True):
+        timings = {}
+        env_patch = mock.patch.dict(os.environ, self.pin_env) if pins else contextlib.nullcontext()
+        with env_patch, \
+             mock.patch.object(cloud_staging, "ROOT", root), \
+             mock.patch.object(cloud_staging, "log"), \
+             mock.patch.object(cloud_staging, "warning") as warning:
+            cloud_staging.setup_remote(machine, "a" * 40, "1.90", "x86_64", "upstream", "upstream",
+                                       timings, bench_refs={} if bench else None,
+                                       third_party_from=third_party_from)
+        return timings, warning
+
+    def command_index(self, machine, predicate):
+        for i, (cmd, _) in enumerate(machine.calls):
+            if predicate(cmd):
+                return i
+        self.fail(f"no matching command in {machine.calls!r}")
+
+    def test_remote_is_the_default_and_fetches_after_push_harness_upload(self):
+        machine = SetupMachine()
+        timings, warning = self.provision(machine, self.root(valid=False), pins=False)
+        self.assertIn("third_party (remote)", timings)
+        self.assertNotIn("third_party upload", timings)
+        self.assertIn("tla2tools seed", timings,
+                      "a checkout without tests/deps gets the verified pinned jar seeded")
+        self.assertFalse(any(cmd[0] == "rsync" and cmd and cmd[-1].endswith("tlx/third_party/")
+                             for cmd, _ in machine.calls),
+                         "remote mode must not upload the whole third_party/ store")
+        seed = next(cmd for cmd, _ in machine.calls
+                    if cmd[0] == "rsync" and cmd[-1].endswith("tlx/tests/deps/tla2tools.jar"))
+        self.assertIn("tla2tools.jar", seed[-2])
+        push = self.command_index(machine, lambda cmd: cmd[:2] == ["git", "push"])
+        harness = self.command_index(machine, lambda cmd: cmd[0] == "rsync" and "-aR" in cmd)
+        remote = self.command_index(machine, lambda cmd: any("bash scripts/fetch-deps.sh" in str(a)
+                                                             for a in cmd))
+        self.assertLess(push, remote)
+        self.assertLess(harness, remote)
+        remote_cmd = machine.calls[remote][0]
+        self.assertTrue(any("python3 scripts/fetch-external.py" in str(a) for a in remote_cmd))
+        self.assertTrue(any("scripts/fetch-deps.sh" in src for src in
+                            next(cmd for cmd, _ in machine.calls
+                                 if cmd[0] == "rsync" and "-aR" in cmd)))
+        self.assertFalse(any("--overlay-only" in script for script in machine.ssh_scripts),
+                         "fetch-external.py already applied the branch overlay remotely")
+        warning.assert_not_called()
+
+    def test_a_failed_remote_fetch_falls_back_to_the_validated_local_upload_and_overlay(self):
+        machine = SetupMachine(fail_remote=True)
+        timings, warning = self.provision(machine, self.root(), bench=True)
+        self.assertIn("third_party (remote)", timings)
+        self.assertIn("third_party upload", timings)
+        warning.assert_called_once()
+        self.assertIn("remote third_party provisioning failed", warning.call_args.args[0])
+        self.assertIn("falling back", warning.call_args.args[0])
+        fallback = next(cmd for cmd, _ in machine.calls
+                        if cmd[0] == "rsync" and cmd[-1].endswith("tlx/third_party/"))
+        self.assertIn("--include=/tla2tools.jar", fallback)
+        self.assertIn("--include=/Examples/***", fallback)
+        self.assertTrue(any("--overlay-only" in script for script in machine.ssh_scripts))
+
+    def test_remote_fetch_rejects_an_incomplete_local_store(self):
+        machine = SetupMachine(fail_remote=True)
+        root = self.root()
+        tp = os.path.join(root, "third_party")
+        shutil.rmtree(os.path.join(tp, "Examples"))
+        os.unlink(os.path.join(tp, "tla2tools.jar"))
+        shutil.rmtree(os.path.join(tp, "community"))
+        os.unlink(os.path.join(tp, "apalache", "Apalache.tla"))
+        shutil.rmtree(os.path.join(tp, "external", self.repos[0]))
+        other = next(name for name in self.repos if name != self.repos[0])
+        model = next(m for m in self.manifest["models"] if m["repo"] == other)
+        os.unlink(os.path.join(tp, "external", other, model["tla"]))
+        with self.assertRaises(cloud_config.InfraError) as raised:
+            self.provision(machine, root)
+        message = str(raised.exception)
+        self.assertIn("remote fetch failed", message)
+        self.assertIn("invalid local third_party/ store", message)
+        self.assertIn("no Examples checkout", message)
+        self.assertIn("no tla2tools.jar", message)
+        self.assertIn("missing required corpus modules under community/", message)
+        self.assertIn("missing required corpus module apalache/Apalache.tla", message)
+        self.assertIn(f"missing external corpus {self.repos[0]}", message)
+        self.assertIn(f"external corpus {other} missing required model file {model['tla']}", message)
+        self.assertFalse(any(cmd[0] == "rsync" and cmd[-1].endswith("tlx/third_party/")
+                             for cmd, _ in machine.calls),
+                         "an invalid store must not be copied")
+
+    def test_remote_fetch_rejects_a_drifted_local_store(self):
+        machine = SetupMachine(fail_remote=True)
+        root = self.root()
+        tp = os.path.join(root, "third_party")
+        subprocess.run(["git", "-C", os.path.join(tp, "Examples"), "checkout", "-q", "--detach",
+                        self.drift], check=True, capture_output=True, text=True)
+        with open(os.path.join(tp, "tla2tools.jar"), "wb") as out:
+            out.write(b"stale jar bytes")
+        receipt = os.path.join(tp, "external", self.repos[0], ".fetched")
+        with open(receipt, "w") as out:
+            out.write(f"{'f' * 40} {'0' * 16}\n")
+        with self.assertRaises(cloud_config.InfraError) as raised:
+            self.provision(machine, root)
+        message = str(raised.exception)
+        self.assertIn("remote fetch failed", message)
+        self.assertIn("Examples HEAD", message)
+        self.assertIn("not the declared TLC baseline", message)
+        self.assertIn(f"external corpus {self.repos[0]}", message)
+        self.assertIn("manifest pins", message)
+        self.assertFalse(any(cmd[0] == "rsync" and cmd[-1].endswith("tlx/third_party/")
+                             for cmd, _ in machine.calls),
+                         "a drifted store must not be copied")
+
+    def test_remote_fetch_and_missing_local_fallback_raise_with_both_diagnostics(self):
+        machine = SetupMachine(fail_remote=True)
+        with self.assertRaises(cloud_config.InfraError) as raised:
+            self.provision(machine, self.root(valid=False), pins=False)
+        message = str(raised.exception)
+        self.assertIn("remote third_party provisioning failed", message)
+        self.assertIn("no local third_party directory", message)
+        self.assertIn("remote fetch failed", message)
+
+    def test_remote_failure_and_failed_local_upload_raise_with_both_diagnostics(self):
+        machine = SetupMachine(fail_remote=True, fail_fallback=True)
+        with self.assertRaises(cloud_config.InfraError) as raised:
+            self.provision(machine, self.root())
+        message = str(raised.exception)
+        self.assertIn("remote third_party provisioning failed", message)
+        self.assertIn("local upload fallback failed", message)
+        self.assertIn("upload denied", message)
+        self.assertIn("remote fetch failed", message)
+
+    def test_upload_mode_keeps_the_direct_rsync_upload(self):
+        machine = SetupMachine()
+        timings, warning = self.provision(machine, self.root(valid=False), third_party_from="upload",
+                                          pins=False)
+        self.assertIn("third_party upload", timings)
+        self.assertNotIn("third_party (remote)", timings)
+        upload = next(cmd for cmd, _ in machine.calls
+                      if cmd[0] == "rsync" and cmd[-1].endswith("tlx/third_party/"))
+        self.assertIn("--include=/Examples/***", upload)
+        self.assertFalse(any(any("bash scripts/fetch-deps.sh" in str(a) for a in cmd)
+                             for cmd, _ in machine.calls))
+        warning.assert_not_called()
+
+    def test_seed_tla2tools_uses_the_verified_local_baseline_when_missing(self):
+        machine = SetupMachine()
+        timings = {}
+        self.assertTrue(cloud_staging.seed_tla2tools(machine, "b" * 40, timings,
+                                                     root=cloud_staging.ROOT))
+        self.assertIn("tla2tools seed", timings)
+        cmd = machine.calls[0][0]
+        self.assertEqual(cmd[0], "rsync")
+        self.assertEqual(cmd[-1], "ubuntu@192.0.2.1:tlx/tests/deps/tla2tools.jar")
+        self.assertTrue(cmd[-2].endswith("tests/deps/tla2tools.jar"))
+        with tempfile.TemporaryDirectory() as root:
+            self.assertIsNone(cloud_staging.tla2tools_seed(root))
 
 
 class EntrypointAdapters(testkit.GuardedTestCase):

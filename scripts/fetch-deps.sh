@@ -99,16 +99,12 @@ tla2tools() {
 }
 tla2tools
 
+# third_party/Examples is installed through the shared dependency service
+# (EXAMPLES_PIN, staging, verification, publish and rollback live in
+# scripts/dependencies.py, HARNESS-15); the installer is called here under the
+# outer installer lock and reused without locking twice.
 if ! $tests_only; then
-  if [ ! -d Examples ]; then
-    clone="$(mktemp -d .Examples.XXXXXX)"
-    git clone -q --depth 1 https://github.com/tlaplus/Examples.git "$clone"
-    mv "$clone" Examples
-  fi
-  # Examples keeps CCF, azure-cosmos-tla, BlockingQueue and microwave in submodules
-  # (idempotent: also fills a clone made without them).
-  git -C Examples submodule update -q --init --depth 1
-
+  deps install-examples
 fi
 
 # The Examples models whose manifest runtime is above 700 s (the huge tier of

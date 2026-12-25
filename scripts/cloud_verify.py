@@ -8,7 +8,8 @@ usage:
                           [--oracle "CORPUS.PY ARGS"]...
                           [--provider aliyun|tencent|aws] [--arch arm64|x86_64] [--instance-type T]
                           [--region R] [--on-demand] [-j N] [--cc CC] [--rust-from auto|mirror|upload|upstream]
-                          [--crates-from auto|mirror|vendor|upstream] [--ssh-proxy auto|none|HOST:PORT]
+                          [--crates-from auto|mirror|vendor|upstream] [--third-party-from remote|upload]
+                          [--ssh-proxy auto|none|HOST:PORT]
                           [--keep-instance] [--dry-run] [--list] [--cleanup] [--max-minutes N] [-v]
                           [--wait-quota MINUTES|auto] [--slots N] [--max-account-slots N] [--cancel]
                           [--coordinator-hub] [--grant OWNER --minutes M [--slots N] [--budget-cny X] [--reason TEXT]]
@@ -19,10 +20,11 @@ scripts/cloud/cloud_tencent.py; aws: EC2, paused, see scripts/cloud/cloud_aws.py
 cheapest offer for the instance type(s) (--instance-type, or the provider's
 defaults for --arch and the tier), installs packages and the Rust toolchain
 pinned in rust-toolchain.toml, pushes commit REV (default HEAD) to a git
-repository on the instance, copies the parts of third_party/ the tests read
-(Examples without .git, community/*.tla, apalache, tlapm/library, external) and
-corpus/out/ (the cached TLC oracle; no Java or TLC runs remotely, except for
-the fuzz suites, see below), and runs
+repository on the instance, uploads the harness and corpus/out/ (the cached
+TLC oracle; no Java or TLC runs remotely, except for the fuzz suites, see
+below), and provisions third_party/ on the instance from its upstream pins by
+default (--third-party-from remote; --third-party-from upload rsyncs the
+local store instead, as the automatic fallback does), then runs
 this tree's scripts/verify.py there with -j <vCPUs-1> (or -j N), streaming
 its output. The results (summary.json and the per-suite logs) are copied to
 target/verify/<time>-<rev>-<provider>[-x86_64]/, together with cloud.json
@@ -52,6 +54,13 @@ is set). --fuzz-minutes M sets the campaign's duration (forwarded to the
 main verify.py), e.g. --suites build,fuzz-campaign --fuzz-minutes 40
 --max-minutes 60; its report, the failing specs and the minimized findings
 come back with the logs (fuzz-campaign/ in the result directory).
+
+third_party/ is fetched on the instance by default (--third-party-from remote):
+the pinned Examples, tools and external corpora come from their upstream
+pins over the instance's fast datacenter ingress instead of uploading the
+local store over a slow outbound link; if that remote fetch fails the launcher
+warns and falls back to uploading the local store. --third-party-from upload
+always uploads the local third_party/ directly.
 
 Rust and crates in China mainland regions (crates.io and static.rust-lang.org
 are slow or flaky from there): --rust-from mirror (rustup through rsproxy.cn)
@@ -230,6 +239,10 @@ def parse_args(argv=None):
     ap.add_argument("--toolchain", help="Rust toolchain (default: rust-toolchain.toml)")
     ap.add_argument("--rust-from", choices=["auto", "mirror", "upload", "upstream"], default="auto")
     ap.add_argument("--crates-from", choices=["auto", "mirror", "vendor", "upstream"], default="auto")
+    ap.add_argument("--third-party-from", choices=["remote", "upload"], default="remote",
+                    help="how the instance gets third_party/: remote fetches the pinned baseline on the instance "
+                         "after the checkout (falling back to uploading the local store if that fails), upload "
+                         "always rsyncs the local store (default: remote)")
     ap.add_argument("--cc", default="clang", help="C compiler for generated code and C deps (default clang, as on macOS)")
     ap.add_argument("--keep-instance", action="store_true", help="do not release (the dead-man's switch still applies)")
     ap.add_argument("--dry-run", action="store_true")
@@ -549,7 +562,8 @@ def run_checked(a, cancel):
                       # --bench command runs its binary, and runs Clippy only if
                       # this machine's preflight did not already cover the tree.
                       skip_head_build=not head_binary_needed(a.bench),
-                      skip_remote_clippy=not remote_clippy_needed(ran_clippy))
+                      skip_remote_clippy=not remote_clippy_needed(ran_clippy),
+                      third_party_from=a.third_party_from)
     log(plan.description())
     if a.dry_run:
         setup.dry_run(a, best, provider, plan.admitter, ledger)

@@ -371,9 +371,11 @@ class LocalGuards(unittest.TestCase):
 class HarnessUpload(unittest.TestCase):
     def test_the_whole_harness_is_uploaded(self):
         names = [os.path.basename(p) for p in cloud_staging.harness_files()]
-        for required in ("bench.py", "bench_profile.py", "bench_suite.py", "verify.py", "tlxlib.py", "corpus.py", "tlc.py"):
+        for required in ("bench.py", "bench_profile.py", "bench_suite.py", "verify.py", "tlxlib.py",
+                         "corpus.py", "tlc.py", "dependencies.py", "fetch-deps.sh"):
             self.assertIn(required, names)
-        self.assertTrue(all(n.endswith(".py") for n in names))
+        self.assertTrue(all(n.endswith((".py", ".sh")) for n in names))
+        self.assertIn("scripts/fetch-deps.sh", cloud_staging.harness_files())
 
     def test_nested_package_modules_keep_source_relative_paths(self):
         # A module under scripts/<package>/ must keep its path in the upload
