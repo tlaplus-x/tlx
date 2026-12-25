@@ -543,6 +543,7 @@ compile: native code (-O2) ready after 0.60s
 | Line | Meaning |
 |---|---|
 | `pre-run: T, N states` | Pre-run time and state count; `(time budget)` means it was cut off by the time budget. |
+| `interpreter probe: T, N states (the search: its result is the run's)` | The interpreter probe explored the whole state space (or stopped at a violation) within `TLX_PROBE_MS` of CPU time, so its result is the result of the run: nothing was compiled. |
 | `pre-run reused as the search` | The pre-run exhausted the state space (or stopped at a violation) within its budget, so its result is the result of the run (`TLX_PRERUN_REUSE`). |
 | `layout: W words; a/n actions lowered, t fully typed; IR nodes X (b boxed, i interpreter)` | Every state takes W 64-bit words; a of n action instances were lowered, t of them fully typed. Fewer boxed / interpreter nodes is faster. |
 | `native code: a/n actions, i/m invariants, Init` | How many actions and invariants (and Init, action properties) got native code; the rest run in the IR or the interpreter. |

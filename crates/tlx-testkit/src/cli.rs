@@ -45,6 +45,10 @@ impl Tlx {
     pub fn new(binary: impl AsRef<OsStr>) -> Self {
         let mut command = Command::new(binary);
         scrub(&mut command);
+        // The tests of the compiled tier use small specs, whose whole search
+        // the interpreter probe would run instead (`TLX_PROBE_MS`); a test of
+        // the probe sets its own budget.
+        command.env("TLX_PROBE_MS", "0");
         Self { command, timeout: None, parity: true, first: true }
     }
 
