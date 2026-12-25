@@ -608,8 +608,8 @@ impl InterpModel {
             claim: None,
             ip,
         };
-        // What `TLCGet("spec")` and `TLCGet("action")` report.
-        model.ip.set_spec_info(spec_info::spec_info(&model));
+        // Defer `TLCGet("spec")` and `TLCGet("action")` record materialization until first query.
+        model.ip.set_spec_info_inputs(spec_info::prepare(&model, &spec_temporal, &props.liveness));
         Ok(model)
     }
 

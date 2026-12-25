@@ -319,3 +319,165 @@ fn clock_stopped_prerun_retains_late_union_arm_end_to_end() {
     assert!(!text.contains("layout miss"), "late Union arm was discarded and caused a layout miss:\n{text}");
     assert!(text.contains("553 distinct states found"), "{text}");
 }
+
+/// Empty-`Init` (`x \in {}` and `FALSE`) paired with a 50,000-action heavy
+/// `Next` skips IR lowering and JIT/C codegen across `-interp`, `-compile`,
+/// `-compile -workers 4`, `-compile -coverage`, and `TLX_PARANOID=1 -compile`,
+/// and completes well under 2s; `TLX_PRERUN=0` still compiles `Next` normally.
+#[test]
+fn empty_init_heavy_next_skips_compilation_across_modes() {
+    for (name, init_body) in [("EmptySet", r"x \in {}"), ("EmptyFalse", "FALSE")] {
+        let spec = format!(
+            "---- MODULE {name} ----\n\
+             EXTENDS Naturals, FiniteSets\n\
+             VARIABLE x\n\
+             Init == {init_body}\n\
+             Next == \\E i \\in 1..50000 : x' = i /\\ Cardinality(SUBSET (1..12)) = 4096\n\
+             ====\n"
+        );
+        let dir = tlx_testkit::TempDir::with_spec("prerun-empty-init", &spec, "INIT Init\nNEXT Next\n");
+        let tla = format!("{name}.tla");
+        let cfg = format!("{name}.cfg");
+        let modes: [(&str, &[&str], &[(&str, &str)], bool); 5] = [
+            ("interp", &["-interp"], &[], false),
+            ("compile", &["-compile"], &[], true),
+            ("compile-w4", &["-compile", "-workers", "4"], &[], true),
+            ("compile-cov", &["-compile", "-coverage", "1"], &[], true),
+            ("compile-paranoid", &["-compile"], &[("TLX_PARANOID", "1")], true),
+        ];
+        for (label, args, env, compiled) in modes {
+            let t0 = std::time::Instant::now();
+            let out = tlx_testkit::tlx!().args(["check", &tla, "-config", &cfg]).args(args).envs(env.iter().copied()).dir(&dir).run();
+            let dt = t0.elapsed();
+            let text = out.text();
+            assert_eq!(out.code, 0, "{name} {label}:\n{text}");
+            assert!(text.contains("0 distinct states found"), "{name} {label}:\n{text}");
+            assert_eq!(
+                text.lines().filter(|l| l.starts_with("Finished computing initial states:")).count(),
+                1,
+                "{name} {label} must report init_done once:\n{text}"
+            );
+            assert!(dt < std::time::Duration::from_secs(2), "{name} {label} took {dt:?} (>= 2s):\n{text}");
+            if compiled {
+                assert!(!text.contains("compile: lowering"), "{name} {label} unexpectedly compiled Next:\n{text}");
+                assert!(!text.contains("compile: native"), "{name} {label} unexpectedly ran native codegen:\n{text}");
+            }
+        }
+    }
+
+    // String-creating `Next` takes the faithful pre-run path; when faithful
+    // pre-run reuse is disabled (`-workers 4`, `-coverage`, `TLX_PARANOID=1`,
+    // `TLX_PRERUN_REUSE=0`), verified empty `Init` must still bypass lowering.
+    let faithful_empty = r#"---- MODULE EmptyFaithful ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \in {}
+Next == \E i \in 1..2000 : x' = ToString(i)
+====
+"#;
+    let fdir = tlx_testkit::TempDir::with_spec("prerun-empty-faithful", faithful_empty, "INIT Init\nNEXT Next\n");
+    for (label, args, env) in [
+        ("w4", &["-compile", "-workers", "4"][..], &[][..]),
+        ("cov", &["-compile", "-coverage", "1"], &[]),
+        ("paranoid", &["-compile"], &[("TLX_PARANOID", "1")]),
+        ("noreuse", &["-compile"], &[("TLX_PRERUN_REUSE", "0")]),
+        ("deadline-w1", &["-compile"], &[("TLX_PRERUN", "100"), ("TLX_PRERUN_MS", "0")]),
+        ("deadline-w4", &["-compile", "-workers", "4"], &[("TLX_PRERUN", "100"), ("TLX_PRERUN_MS", "0")]),
+    ] {
+        let out = tlx_testkit::tlx!()
+            .args(["check", "EmptyFaithful.tla", "-config", "EmptyFaithful.cfg"])
+            .args(args)
+            .envs(env.iter().copied())
+            .dir(&fdir)
+            .run();
+        let text = out.text();
+        assert_eq!(out.code, 0, "faithful {label}:\n{text}");
+        assert!(text.contains("0 distinct states found"), "faithful {label}:\n{text}");
+        assert_eq!(
+            text.lines().filter(|l| l.starts_with("Finished computing initial states:")).count(),
+            1,
+            "faithful {label} must report init_done once:\n{text}"
+        );
+        assert!(!text.contains("compile: lowering"), "faithful {label} unexpectedly compiled Next:\n{text}");
+    }
+
+    // Negative control: `TLX_PRERUN=0` disables pre-run verification, so
+    // `-compile` must still compile `Next` normally.
+    let small_empty = "---- MODULE EmptyPrerun0 ----\nVARIABLE x\nInit == FALSE\nNext == x' = 1\n====\n";
+    let sdir = tlx_testkit::TempDir::with_spec("prerun-empty-zero", small_empty, "INIT Init\nNEXT Next\n");
+    let out = tlx_testkit::tlx!()
+        .args(["check", "EmptyPrerun0.tla", "-config", "EmptyPrerun0.cfg", "-compile"])
+        .env("TLX_PRERUN", "0")
+        .dir(&sdir)
+        .run();
+    let text = out.text();
+    assert_eq!(out.code, 0, "TLX_PRERUN=0:\n{text}");
+    assert!(text.contains("0 distinct states found"), "TLX_PRERUN=0:\n{text}");
+    assert!(text.contains("compile: lowering"), "TLX_PRERUN=0 must still compile Next:\n{text}");
+}
+
+/// Empty-`Init` with `PrintT`/`TLCSet` in `Init`, `POSTCONDITION` checking the
+/// `TLCGet` register, `_POSSIBLE` predicate, and `-coverage` matches `-interp`
+/// identically in output, exit code, and coverage report across `-compile` modes.
+#[test]
+fn empty_init_effects_postcondition_possible_and_coverage_parity() {
+    let spec = r#"---- MODULE EmptyEffects ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME TLCSet(1, 0)
+Init == PrintT("EMPTY-INIT-EFFECT") /\ TLCSet(1, TLCGet(1) + 1) /\ x \in {}
+Next == x' = 1 \/ x' = 2
+Post == TLCGet(1) = 1
+Poss == x = 1
+====
+"#;
+    let cfgs = [
+        ("post-only", "INIT Init\nNEXT Next\nPOSTCONDITION Post\n", 0),
+        ("post-and-possible", "INIT Init\nNEXT Next\nPOSTCONDITION Post\n_POSSIBLE Poss\n", 10),
+    ];
+    let dir = tlx_testkit::TempDir::with_spec("prerun-empty-effects", spec, cfgs[0].1);
+    let coverage_lines = |text: &str| -> Vec<String> {
+        text.lines().filter(|l| l.starts_with("<Init ") || l.starts_with("<Next ")).map(str::to_owned).collect()
+    };
+    for (case_name, cfg, expected_code) in cfgs {
+        std::fs::write(dir.join("EmptyEffects.cfg"), cfg).unwrap();
+        let run_case = |args: &[&str], env: &[(&str, &str)]| {
+            let out = tlx_testkit::tlx!()
+                .args(["check", "EmptyEffects.tla", "-config", "EmptyEffects.cfg", "-coverage", "1"])
+                .args(args)
+                .envs(env.iter().copied())
+                .dir(&dir)
+                .run();
+            (out.code, out.text())
+        };
+        let (want_code, want_text) = run_case(&["-interp"], &[]);
+        assert_eq!(want_code, expected_code, "{case_name} interp:\n{want_text}");
+        assert!(want_text.contains("The coverage statistics at "), "{case_name} interp:\n{want_text}");
+        let want_lines: Vec<String> = want_text.lines().map(str::to_owned).collect();
+        assert_eq!(printed(&want_lines, "EMPTY-INIT-EFFECT"), 1, "{case_name} interp PrintT:\n{want_text}");
+        let want_results: Vec<String> = tlx_testkit::cli::result_lines(&want_text).into_iter().map(str::to_owned).collect();
+        let want_cov = coverage_lines(&want_text);
+        assert_eq!(want_cov.len(), 3, "{case_name} interp expected Init + 2 Next coverage rows:\n{want_text}");
+
+        for (label, args, env) in [
+            ("compile", &["-compile"][..], &[][..]),
+            ("compile-w4", &["-compile", "-workers", "4"], &[]),
+            ("compile-paranoid", &["-compile"], &[("TLX_PARANOID", "1")]),
+        ] {
+            let (code, text) = run_case(args, env);
+            assert_eq!(code, want_code, "{case_name} {label}:\n{text}\n--- interp:\n{want_text}");
+            assert!(text.contains("The coverage statistics at "), "{case_name} {label}:\n{text}");
+            assert!(!text.contains("compile: lowering"), "{case_name} {label} unexpectedly compiled Next:\n{text}");
+            assert_eq!(
+                text.lines().filter(|l| l.starts_with("Finished computing initial states:")).count(),
+                1,
+                "{case_name} {label} init_done count:\n{text}"
+            );
+            let lines: Vec<String> = text.lines().filter(|l| !l.starts_with("compile:")).map(str::to_owned).collect();
+            assert_eq!(printed(&lines, "EMPTY-INIT-EFFECT"), 1, "{case_name} {label} PrintT count:\n{text}");
+            let got_results: Vec<String> = tlx_testkit::cli::result_lines(&text).into_iter().map(str::to_owned).collect();
+            assert_eq!(got_results, want_results, "{case_name} {label} results:\n{text}\n--- interp:\n{want_text}");
+            assert_eq!(coverage_lines(&text), want_cov, "{case_name} {label} coverage:\n{text}\n--- interp:\n{want_text}");
+        }
+    }
+}

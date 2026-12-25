@@ -58,6 +58,12 @@ pub struct Prerun {
     pub states: usize,
     /// The BFS stopped because the layout settled (see `PrerunBudget`).
     pub settled: bool,
+    /// `Init` ran to completion with `budget.states > 0`, no error, no
+    /// duplicate-capping truncation, and 0 generated/distinct initial states.
+    /// The model is already proved to have 0 reachable states, so `-compile`
+    /// can bypass `Next` IR lowering / JIT / C compilation and run the
+    /// interpreter search directly.
+    pub empty_init_verified: bool,
     /// The report of the faithful pre-run when it is the search's: it
     /// explored the whole state space (or stopped where the search stops)
     /// with the search's options (see `reuse_ok`). The run needs no other
@@ -210,7 +216,9 @@ fn prerun_shapes_inner(
         random_walks(base, &inits, budget.walk_depth, start + budget.time, constrain, &mut |v| obs.state(&chooser, v));
     }
     let settled = !errored && chooser.settled() && (rest || init_sampled || init_dup_capped);
-    Ok(result(&obs.watch, hints, &chooser.bounds, states, settled))
+    let mut out = result(&obs.watch, hints, &chooser.bounds, states, settled);
+    out.empty_init_verified = max_states > 0 && !errored && !init_dup_capped && states == 0;
+    Ok(out)
 }
 
 /// The faithful pre-run (see `search_makes_strings`): the search itself
@@ -239,8 +247,16 @@ fn faithful_prerun<'a>(
 ) -> Result<Prerun, ModelError> {
     // (Its report needs the behavior graph if the search records one.)
     let reuse = reuse.filter(|_| live || !base.records_live_edges());
-    let watcher =
-        Faithful { chooser, obs: Mutex::new(obs), max_states, within, live, reuse: reuse.is_some(), stopped: AtomicBool::new(false) };
+    let watcher = Faithful {
+        chooser,
+        obs: Mutex::new(obs),
+        max_states,
+        within,
+        live,
+        reuse: reuse.is_some(),
+        stopped: AtomicBool::new(false),
+        stopped_in_init: AtomicBool::new(false),
+    };
     // (Not stopping at a deadlock unless the pre-run may be the search:
     // the states after it, which the search does not reach, cannot change
     // the order of the strings it creates; their shapes are observed, as
@@ -277,7 +293,16 @@ fn faithful_prerun<'a>(
     // the pre-run was, which took that one from its queue before it
     // stopped).
     let settled = chooser.settled() && r.stats.left >= 2;
-    Ok(result(&obs.watch, hints, &chooser.bounds, r.stats.distinct as usize, settled))
+    let mut out = result(&obs.watch, hints, &chooser.bounds, r.stats.distinct as usize, settled);
+    // Distinguish an actual `Init` cutoff (`stopped_in_init`) from a post-`Init`
+    // BFS deadline stop (`observer_stops` calls `stop(false, 0)` even when the
+    // initial frontier is empty).
+    out.empty_init_verified = max_states > 0
+        && !watcher.stopped_in_init.load(Ordering::Relaxed)
+        && matches!(r.outcome, Outcome::Ok)
+        && r.stats.init_generated == 0
+        && r.stats.distinct == 0;
+    Ok(out)
 }
 
 /// Watches the faithful pre-run (`faithful_prerun`).
@@ -293,6 +318,8 @@ struct Faithful<'a, 'c> {
     reuse: bool,
     /// The budget stopped the search.
     stopped: AtomicBool,
+    /// The budget stopped initial-state enumeration (`stop(true, ...)`).
+    stopped_in_init: AtomicBool,
 }
 
 impl SearchObserver<State> for Faithful<'_, '_> {
@@ -334,6 +361,9 @@ impl SearchObserver<State> for Faithful<'_, '_> {
         let stop = if init { n >= self.max_states } else { !(self.within)(n) };
         if stop {
             self.stopped.store(true, Ordering::Relaxed);
+            if init {
+                self.stopped_in_init.store(true, Ordering::Relaxed);
+            }
         }
         stop
     }
@@ -811,7 +841,7 @@ fn result(w: &Watch, hints: &Hints, bounds: &[(usize, Shape)], states: usize, se
         }
     }
     let bounded = refined.into_iter().enumerate().filter(|(i, r)| *r != shapes[*i]).collect();
-    Prerun { shapes, defs: w.probe.finalize(hints), states, settled, report: None, bounded }
+    Prerun { shapes, defs: w.probe.finalize(hints), states, settled, empty_init_verified: false, report: None, bounded }
 }
 
 /// Bounds on state variables from the type invariants: conjuncts `x \in S`

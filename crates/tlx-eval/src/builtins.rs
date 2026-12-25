@@ -705,7 +705,7 @@ impl Interp {
     /// only the current state. In simulation each record also has the
     /// action that produced the state (field `_action`, as
     /// `TLCGet("action")`).
-    fn trace(&self, cx: &Ctx, span: Span) -> EResult<Value> {
+    fn trace(self: &Arc<Self>, cx: &Ctx, span: Span) -> EResult<Value> {
         use tlx_runtime::live::{current_path, CurrentPath};
         let vars = &self.prog.vars;
         let unassigned = |missing: Vec<&str>| {
@@ -731,11 +731,12 @@ impl Interp {
         let sim = self.is_simulation();
         let action = |a: Option<u32>| -> Value {
             let info = self.spec_info();
-            match (info, a) {
+            let v = match (info, a) {
                 (Some(i), None) => i.init_action.clone(),
                 (Some(i), Some(a)) if (a as usize) < i.actions.len() => i.actions[a as usize].clone(),
                 _ => Value::record(Vec::new()),
-            }
+            };
+            self.lazy_handles.reattach_value(self, v)
         };
         let record = |vals: &[Value], a: Option<u32>| -> Value {
             let mut fs: Vec<(Sym, Value)> = vars.iter().zip(vals).map(|(d, v)| (Sym::new(&d.name), v.clone())).collect();
@@ -1188,7 +1189,7 @@ impl Interp {
                 "action" => {
                     let info = self.spec_info();
                     let current = if self.is_simulation() { tlx_runtime::live::current_action() } else { None };
-                    Ok(match (info, current) {
+                    let v = match (info, current) {
                         (Some(i), Some(tlx_runtime::CurrentAction::Init)) => i.init_action.clone(),
                         (Some(i), Some(tlx_runtime::CurrentAction::Action(a))) if (a as usize) < i.actions.len() => {
                             i.actions[a as usize].clone()
@@ -1197,10 +1198,11 @@ impl Interp {
                             ("name", Value::str("UnnamedAction")),
                             ("location", crate::model::location_record(&tlx_sema::source::SourceRange::builtins())),
                         ]),
-                    })
+                    };
+                    Ok(self.lazy_handles.reattach_value(self, v))
                 }
                 "spec" => match self.spec_info() {
-                    Some(i) => Ok(i.spec.clone()),
+                    Some(i) => Ok(self.lazy_handles.reattach_value(self, i.spec.clone())),
                     None => Err(EvalError::at("TLCGet(\"spec\") is only available during model checking", span)),
                 },
                 // TLC: [i \in I |-> [w \in 1..workers |-> TLCGet(i) of worker w]]
