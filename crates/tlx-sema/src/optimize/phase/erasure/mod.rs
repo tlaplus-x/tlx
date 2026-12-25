@@ -11,7 +11,7 @@ use std::sync::Arc;
 use tlx_front::cfg::Config;
 
 use super::{
-    branches_with_if, collect_unchanged_vars, mentions_phase_var, mentions_var, ordinary_unchanged,
+    branches_with_if, mentions_phase_var, mentions_var, ordinary_unchanged,
     sym_norm::SymNormalizer,
     sym_totality::{collect_const_info, CheckEnv, TotalityChecker},
     unchanged, variable, Branch, CheckSpec, FieldProjection,
@@ -361,7 +361,6 @@ fn check_hidden_term_total(
     if totality.bind_branch_bounds(&branch.bounds, &mut env).is_none() {
         return false;
     }
-    let mut unch_buf = Vec::new();
     for term in &branch.terms[..term_idx] {
         if !primed {
             match &*term.kind {
@@ -376,21 +375,7 @@ fn check_hidden_term_total(
         } else if !mentions_phase_var(term, true) {
             totality.apply_positive_fact(term, false, &mut env);
         } else if has_primed {
-            match &*term.kind {
-                ExprKind::Builtin { op: B::Eq | B::In, args } if args.len() == 2 => {
-                    if let Some(u) = variable(&args[0], true) {
-                        env.mark_var_bound(u);
-                    }
-                }
-                ExprKind::Builtin { op: B::Unchanged, args } if args.len() == 1 && ordinary_unchanged(&args[0]) => {
-                    unch_buf.clear();
-                    collect_unchanged_vars(&args[0], &mut unch_buf);
-                    for &u in &unch_buf {
-                        env.mark_var_bound(u);
-                    }
-                }
-                _ => {}
-            }
+            totality.apply_primed_branch_term(term, &mut env);
         }
     }
     if is_form {
@@ -586,5 +571,30 @@ Inv == x \in {0, 1} /\ meta.live = 0
             );
             assert!(candidate(&bare).is_none(), "must refuse bare/dynamic read: {bad_read}");
         }
+
+        // Negative 5: a trailing primed bound cannot hide an earlier out-of-domain dead field RHS.
+        let trailing_bound_err = r#"---- MODULE Erase ----
+EXTENDS Naturals, TLC
+VARIABLE x, meta
+Init == x = 0 /\ meta = [live |-> 0, dead |-> 0]
+Next == (x' = x + 1 \/ x' = 0)
+        /\ meta' = [meta EXCEPT !.dead = [i \in 0..2 |-> TRUE][x']]
+        /\ x' <= 2
+Inv == x \in 0..2 /\ meta.live = 0
+===="#;
+        assert!(candidate(trailing_bound_err).is_none(), "trailing bound must not hide dead-field lookup error");
+
+        // Positive control for Negative 5: placing the bound before the dead field RHS allows erasure.
+        let leading_bound_ok = r#"---- MODULE Erase ----
+EXTENDS Naturals, TLC
+VARIABLE x, meta
+Init == x = 0 /\ meta = [live |-> 0, dead |-> 0]
+Next == (x' = x + 1 \/ x' = 0)
+        /\ x' <= 2
+        /\ meta' = [meta EXCEPT !.dead = [i \in 0..2 |-> TRUE][x']]
+Inv == x \in 0..2 /\ meta.live = 0
+===="#;
+        let proj_ok = candidate(leading_bound_ok).expect("bound before dead-field lookup should erase");
+        assert_eq!(proj_ok.fields, ["meta.dead"]);
     }
 }

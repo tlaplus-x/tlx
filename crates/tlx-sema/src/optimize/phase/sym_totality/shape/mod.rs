@@ -21,6 +21,69 @@ pub(super) fn expr_alpha_eq_with_map(a: &Expr, ap: bool, b: &Expr, bp: bool, ini
     super::super::hir_util::expr_alpha_eq_primed(a, ap, b, bp, initial_map)
 }
 
+/// Peel `TLCEval` wrappers and 1-element bulleted `And([single])` / `Or([single])`
+/// connectives without altering Boolean semantics.
+pub(in crate::optimize::phase::sym_totality) fn peel_singleton_connectives(mut e: &Expr) -> &Expr {
+    loop {
+        match &*e.kind {
+            ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => e = &args[0],
+            ExprKind::And(es) | ExprKind::Or(es) if es.len() == 1 => e = &es[0],
+            _ => return e,
+        }
+    }
+}
+
+/// True iff enumerating `e` always yields materialized `Value::Set` elements
+/// (never a `LazySet`), as for `SUBSET S`, `kSubset(k, S)`, and filters/subtractions
+/// over such domains.
+pub(in crate::optimize::phase::sym_totality) fn domain_yields_materialized_sets(e: &Expr) -> bool {
+    match &*peel_singleton_connectives(e).kind {
+        ExprKind::Builtin { op: B::Subset | B::KSubset, .. } => true,
+        ExprKind::SetFilter { bound, .. } => domain_yields_materialized_sets(&bound.set),
+        ExprKind::Builtin { op: B::SetMinus, args } if args.len() == 2 => domain_yields_materialized_sets(&args[0]),
+        ExprKind::Builtin { op: B::Cap, args } if args.len() == 2 => {
+            domain_yields_materialized_sets(&args[0]) && domain_yields_materialized_sets(&args[1])
+        }
+        _ => false,
+    }
+}
+
+const MAX_NEGATE_FACT_DEPTH: usize = 32;
+
+/// Construct a semantically equivalent negation of a total Boolean formula body
+/// for De Morgan fact propagation (e.g., `~(\A x \in S : ~P(x))` -> `\E x \in S : P(x)`).
+pub(in crate::optimize::phase::sym_totality) fn negate_fact_body(e: &Expr, depth: usize) -> Expr {
+    let inner = peel_singleton_connectives(e);
+    if depth >= MAX_NEGATE_FACT_DEPTH {
+        return Expr::new(ExprKind::Builtin { op: B::Not, args: vec![inner.clone()] }, inner.span);
+    }
+    match &*inner.kind {
+        ExprKind::Bool(b) => Expr::new(ExprKind::Bool(!*b), inner.span),
+        ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => peel_singleton_connectives(&args[0]).clone(),
+        ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 => {
+            Expr::new(ExprKind::Builtin { op: B::Neq, args: args.clone() }, inner.span)
+        }
+        ExprKind::Builtin { op: B::Neq, args } if args.len() == 2 => {
+            Expr::new(ExprKind::Builtin { op: B::Eq, args: args.clone() }, inner.span)
+        }
+        ExprKind::Builtin { op: B::In, args } if args.len() == 2 => {
+            Expr::new(ExprKind::Builtin { op: B::NotIn, args: args.clone() }, inner.span)
+        }
+        ExprKind::Builtin { op: B::NotIn, args } if args.len() == 2 => {
+            Expr::new(ExprKind::Builtin { op: B::In, args: args.clone() }, inner.span)
+        }
+        ExprKind::Quant { kind: QuantKind::Forall, bounds, body } if !bounds.is_empty() => Expr::new(
+            ExprKind::Quant { kind: QuantKind::Exists, bounds: bounds.clone(), body: negate_fact_body(body, depth + 1) },
+            inner.span,
+        ),
+        ExprKind::Quant { kind: QuantKind::Exists, bounds, body } if !bounds.is_empty() => Expr::new(
+            ExprKind::Quant { kind: QuantKind::Forall, bounds: bounds.clone(), body: negate_fact_body(body, depth + 1) },
+            inner.span,
+        ),
+        _ => Expr::new(ExprKind::Builtin { op: B::Not, args: vec![inner.clone()] }, inner.span),
+    }
+}
+
 // ---- Checked 32-bit interval arithmetic ----
 
 pub(super) fn arith_add((al, ah): (i32, i32), (bl, bh): (i32, i32)) -> Option<(i32, i32)> {
@@ -352,37 +415,66 @@ pub(super) fn same_variant_family(a: &Shape, b: &Shape) -> bool {
 /// Pairwise widening: only widens sub-shapes that actually grew between `old` and `new`,
 /// preserving already-converged bounds (e.g. bounded integer fields inside growing sets).
 pub(super) fn widen_diff(old: &Shape, new: &Shape) -> Shape {
+    widen_diff_with_thresholds(old, new, &[])
+}
+
+/// Pairwise widening with optional sorted integer thresholds: when an integer
+/// interval grows on one endpoint, jumps that endpoint to the nearest threshold
+/// in `thresholds` while preserving any unchanged endpoint, falling back to
+/// `Shape::Int(None)` if no threshold covers the growing direction.
+pub(super) fn widen_diff_with_thresholds(old: &Shape, new: &Shape, thresholds: &[i32]) -> Shape {
     if old == new {
         return new.clone();
     }
     match (old, new) {
-        (Shape::Int(_), Shape::Int(_)) => Shape::Int(None),
-        (Shape::Set { elem: e1, max_card: c1, .. }, Shape::Set { elem: e2, finite, max_card: c2 }) => {
-            Shape::Set { elem: Box::new(widen_diff(e1, e2)), finite: *finite, max_card: if c1 == c2 { *c2 } else { None } }
+        (Shape::Int(Some((o_lo, o_hi))), Shape::Int(Some((n_lo, n_hi)))) if !thresholds.is_empty() => {
+            let w_lo = if *n_lo < *o_lo {
+                let Some(&t) = thresholds.iter().rev().find(|&&t| t <= *n_lo) else {
+                    return Shape::Int(None);
+                };
+                t
+            } else {
+                *o_lo
+            };
+            let w_hi = if *n_hi > *o_hi {
+                let Some(&t) = thresholds.iter().find(|&&t| t >= *n_hi) else {
+                    return Shape::Int(None);
+                };
+                t
+            } else {
+                *o_hi
+            };
+            Shape::Int(Some((w_lo, w_hi)))
         }
+        (Shape::Int(_), Shape::Int(_)) => Shape::Int(None),
+        (Shape::Set { elem: e1, max_card: c1, .. }, Shape::Set { elem: e2, finite, max_card: c2 }) => Shape::Set {
+            elem: Box::new(widen_diff_with_thresholds(e1, e2, thresholds)),
+            finite: *finite,
+            max_card: if c1 == c2 { *c2 } else { None },
+        },
         (Shape::Seq { elem: e1, min_len: lo1, max_len: hi1 }, Shape::Seq { elem: e2, min_len: lo2, max_len: hi2 }) => Shape::Seq {
-            elem: Box::new(widen_diff(e1, e2)),
+            elem: Box::new(widen_diff_with_thresholds(e1, e2, thresholds)),
             min_len: if lo1 == lo2 { *lo2 } else { 0 },
             max_len: if hi1 == hi2 { *hi2 } else { None },
         },
         (Shape::Tuple(t1), Shape::Tuple(t2)) if t1.len() == t2.len() => {
-            Shape::tuple(t1.iter().zip(t2.iter()).map(|(a, b)| widen_diff(a, b)).collect())
+            Shape::tuple(t1.iter().zip(t2.iter()).map(|(a, b)| widen_diff_with_thresholds(a, b, thresholds)).collect())
         }
         (Shape::Record(r1), Shape::Record(r2)) if r1.len() == r2.len() && r1.keys().eq(r2.keys()) => {
-            Shape::record(r1.iter().map(|(k, v)| (k.clone(), widen_diff(v, &r2[k]))).collect())
+            Shape::record(r1.iter().map(|(k, v)| (k.clone(), widen_diff_with_thresholds(v, &r2[k], thresholds))).collect())
         }
         (Shape::Func { dom: d1, range: r1, max_dom: c1, .. }, Shape::Func { dom: d2, exact_dom, range: r2, max_dom: c2 }) => {
-            let wdom = widen_diff(d1, d2);
+            let wdom = widen_diff_with_thresholds(d1, d2, thresholds);
             let exact = *exact_dom && wdom == **d2;
             Shape::Func {
                 dom: Box::new(wdom),
                 exact_dom: exact,
-                range: Box::new(widen_diff(r1, r2)),
+                range: Box::new(widen_diff_with_thresholds(r1, r2, thresholds)),
                 max_dom: if c1 == c2 { *c2 } else { None },
             }
         }
         (Shape::Union(u1), Shape::Union(u2)) if u1.len() == u2.len() => {
-            let mut next: Vec<Shape> = u1.iter().zip(u2.iter()).map(|(a, b)| widen_diff(a, b)).collect();
+            let mut next: Vec<Shape> = u1.iter().zip(u2.iter()).map(|(a, b)| widen_diff_with_thresholds(a, b, thresholds)).collect();
             next.sort();
             Shape::union(next)
         }
