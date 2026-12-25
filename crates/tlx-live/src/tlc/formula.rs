@@ -36,6 +36,16 @@ impl F {
         }
     }
 
+    /// Whether this formula contains any action literal (`LiveExprNode.containAction`).
+    pub(super) fn contains_action(&self) -> bool {
+        match self {
+            F::Lit { action, .. } => *action,
+            F::Bool(_) => false,
+            F::All(x) | F::Even(x) => x.contains_action(),
+            F::And(xs) | F::Or(xs) => xs.iter().any(F::contains_action),
+        }
+    }
+
     /// A conjunction (`conj`) or disjunction, flattening nested ones (TLC's
     /// `addConj`/`addDisj`).
     pub(super) fn junction(conj: bool, xs: impl IntoIterator<Item = F>) -> F {
@@ -962,13 +972,40 @@ fn check_dnf_size(f: &F) -> Result<DnfShape, DnfTooLarge> {
     })
 }
 
-/// TLC's error for a property whose negation under `fairness` has a
-/// disjunctive normal form TLC cannot represent (EC.TLC_LIVE_CANNOT_HANDLE_FORMULA
-/// from `LNConj.toDNF`), checked before anything else uses the property.
+const WRONG_ACTION_FORM_ERR: &str = "Temporal formulas containing actions must be of forms <>[]A or []<>A.";
+
+/// Validate TLC's `Liveness.classifyExpr` rule (`EC.TLC_LIVE_WRONG_FORMULA_FORMAT`)
+/// in `O(|m|)` over the propositional `And`/`Or` spine of a simplified,
+/// `merge_ae_or`-normalized formula without materializing `into_dnf()` (`CODE-15`).
+/// Every top-level DNF conjunct `c` that is not a PEM (`<>[]A` / `[]<>A` with
+/// non-temporal `A`) must be free of action literals.
+fn check_action_forms(m: &F) -> Result<(), &'static str> {
+    match m {
+        F::And(xs) | F::Or(xs) => {
+            for x in xs {
+                check_action_forms(x)?;
+            }
+            Ok(())
+        }
+        c if !is_pem(c) && c.contains_action() => Err(WRONG_ACTION_FORM_ERR),
+        _ => Ok(()),
+    }
+}
+
+/// Validate a temporal property under `fairness` before exploration, matching
+/// TLC's `LNConj.toDNF` size limit (`EC.TLC_LIVE_CANNOT_HANDLE_FORMULA`) and
+/// `Liveness.classifyExpr` action-form check (`EC.TLC_LIVE_WRONG_FORMULA_FORMAT`):
+/// every non-PEM top-level DNF conjunct must be free of action literals.
 pub fn check_size(prop: &Ltl, fairness: &[Fairness]) -> Result<(), String> {
-    check_dnf_size(&negated_simplified(prop, fairness)).map(|_| ()).map_err(|_| {
+    let g = negated_simplified(prop, fairness);
+    check_dnf_size(&g).map_err(|_| {
         "TLC cannot handle the temporal formula because it exceeds the maximum supported size in disjunctive normal form.".to_string()
-    })
+    })?;
+    if !matches!(g, F::Bool(_)) {
+        let m = merge_ae_or(g);
+        check_action_forms(&m).map_err(str::to_string)?;
+    }
+    Ok(())
 }
 
 /// Decompose an already-computed DNF formula into `OrderOfSolution`s.
@@ -1229,5 +1266,52 @@ mod tests {
         assert!(checks.check_state.is_empty());
         assert!(checks.check_action.is_empty());
         assert!(checks.tableau.is_empty());
+    }
+
+    #[test]
+    fn check_size_rejects_non_pem_action_forms_and_keeps_pems_and_tautologies() {
+        let ev = |f: Ltl| Ltl::Eventually(Box::new(f));
+        let leads_to = |a: Ltl, b: Ltl| al(Ltl::Or(vec![not(a), ev(b)]));
+        let p = Ltl::State(0);
+        let a = Ltl::Action(0);
+
+        // Invalid non-PEM action forms (rejected with TLC's exact classifyExpr error).
+        let invalid = [
+            ("ev_act", ev(a.clone())),
+            ("box_box_act", al(al(a.clone()))),
+            ("sf_leadsto", leads_to(sf(0, 0), p.clone())),
+            ("wf_leadsto", leads_to(wf(0, 0), p.clone())),
+            ("ev_sf", ev(sf(0, 0))),
+            ("box_sf", al(sf(0, 0))),
+            ("ev_box_act_and_ev_p", ev(Ltl::And(vec![al(a.clone()), ev(p.clone())]))),
+            ("ae_p_and_ev_act", al(ev(Ltl::And(vec![p.clone(), ev(a.clone())])))),
+            // Negated `~([]<>A \/ []<>[]P)` merges into `[]<>(A \/ []P)` in `merge_ae_or`.
+            ("merged_ae_act_and_temp", not(Ltl::Or(vec![al(ev(a.clone())), al(ev(al(p.clone())))]))),
+        ];
+        for (name, prop) in invalid {
+            let err = check_size(&prop, &[]).expect_err(&format!("{name} must be rejected"));
+            assert_eq!(err, WRONG_ACTION_FORM_ERR, "{name}");
+        }
+
+        // Valid PEM action forms and tautologies pass `check_size`.
+        let valid = [
+            ("ae_act", al(ev(a.clone()))),
+            ("ea_act", ev(al(a.clone()))),
+            ("wf", wf(0, 0)),
+            ("box_wf", al(wf(0, 0))),
+            ("sf", sf(0, 0)),
+            ("ae_act_or_ae_p", Ltl::Or(vec![al(ev(a.clone())), al(ev(p.clone()))])),
+            ("ae_act_or_ae_box_p", Ltl::Or(vec![al(ev(a.clone())), al(ev(al(p.clone())))])),
+            ("taut_false_imp", Ltl::Or(vec![not(Ltl::False), ev(a.clone())])),
+            ("taut_true_or", Ltl::Or(vec![Ltl::True, ev(a.clone())])),
+        ];
+        for (name, prop) in valid {
+            assert!(check_size(&prop, &[]).is_ok(), "{name} must pass check_size");
+        }
+
+        // DNF size overflow runs before action-form validation without materializing DNF.
+        let huge_sf: Vec<Fairness> = (0..32).map(|i| Fairness { strong: true, enabled: i, taken: i }).collect();
+        let err = check_size(&ev(a), &huge_sf).expect_err("DNF overflow must be rejected");
+        assert!(err.contains("disjunctive normal form"), "unexpected error: {err}");
     }
 }

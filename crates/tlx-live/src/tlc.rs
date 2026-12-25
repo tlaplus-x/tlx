@@ -658,8 +658,15 @@ mod tests {
         }
         for f in &all {
             for fair in fair_cases {
-                assert!(check_size(f, fair).is_ok());
                 let sols = solutions(f, fair);
+                let action_free_tfs = sols.iter().all(|s| s.tf.as_ref().is_none_or(|tf| !tf.contains_action()));
+                match check_size(f, fair) {
+                    Ok(()) => assert!(action_free_tfs, "check_size accepted non-PEM action formula {f:?} under {fair:?}"),
+                    Err(err) => {
+                        assert!(!action_free_tfs, "check_size rejected valid formula {f:?} under {fair:?}: {err}");
+                        assert!(err.contains("<>[]A or []<>A"), "unexpected check_size error: {err}");
+                    }
+                }
                 let (want_check_state, want_check_action, want_particles, want_init, want_ref) = want_for(&sols, fair);
                 let got = schedule_checks([f], fair).unwrap();
                 assert_schedule_equiv(

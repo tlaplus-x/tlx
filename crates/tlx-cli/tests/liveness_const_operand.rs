@@ -158,19 +158,11 @@ fn syntactic_perturbations_preserve_equiv_deferral_and_temporal_equiv() {
     let dir = tlx_testkit::TempDir::with_spec("lco-pert-let-and", &tla, cfg);
     assert_modes("let_and_control", &dir, 75, "\\div");
 
-    // Temporal `<=>` continues to work in default mode (both holding and violated).
-    let (tla, cfg) = spec("", "x = 0", "(<>(x = 0)) <=> (<>(x = 0))");
-    let dir = tlx_testkit::TempDir::with_spec("lco-temporal-equiv-ok", &tla, cfg);
-    for &(mode, args, envs) in &MODES[2..] {
-        let out = check(&dir, args, envs);
-        assert_eq!(out.code, 0, "temporal_equiv_ok ({mode}): unexpected exit code\n{}", out.text());
-    }
-
-    let (tla, cfg) = spec("", "x = 0", "(<>(x = 0)) <=> (<>(x = 1))");
-    let dir = tlx_testkit::TempDir::with_spec("lco-temporal-equiv-fail", &tla, cfg);
-    for &(mode, args, envs) in &MODES[2..] {
-        let out = check(&dir, args, envs);
-        assert_eq!(out.code, 13, "temporal_equiv_fail ({mode}): unexpected exit code\n{}", out.text());
+    // Temporal `<=>` is rejected at startup across all modes (matching TLC's `astToLiveAppl`).
+    for (label, prop) in [("temporal_equiv_same", "(<>(x = 0)) <=> (<>(x = 0))"), ("temporal_equiv_diff", "(<>(x = 0)) <=> (<>(x = 1))")] {
+        let (tla, cfg) = spec("", "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 75, "TLC cannot handle the temporal formula");
     }
 }
 
@@ -602,5 +594,133 @@ fn temporal_case_rejected_at_startup_and_huge_quantifiers_capped() {
             assert!(out.text().contains("cannot handle the temporal formula"), "{label} ({mode}): missing limit error\n{}", out.text());
             assert!(elapsed < Duration::from_secs(1), "{label} ({mode}) took {elapsed:?}, expected < 1s");
         }
+    }
+}
+
+#[test]
+fn temporal_equiv_and_non_pem_action_forms_rejected_at_startup() {
+    const ALL_MODES: &[(&str, &[&str], &[(&str, &str)])] = &[
+        ("tlc-interp", &["-tlc", "-interp"], &[]),
+        ("tlc-compile", &["-tlc", "-compile"], &[]),
+        ("tlc-closure", &["-tlc", "-compile"], &[("TLX_NO_NATIVE", "1")]),
+        ("tlc-paranoid", &["-tlc", "-compile"], &[("TLX_PARANOID", "1")]),
+        ("default-interp", &["-interp"], &[]),
+        ("default-compile", &["-compile"], &[]),
+        ("default-paranoid", &["-compile"], &[("TLX_PARANOID", "1")]),
+    ];
+    let assert_all = |label: &str, dir: &Path, expected_code: i32, expected_text: &str| {
+        for &(mode, args, envs) in ALL_MODES {
+            let out = check(dir, args, envs);
+            assert_eq!(out.code, expected_code, "{label} ({mode}): unexpected exit code\n{}", out.text());
+            assert!(out.text().contains(expected_text), "{label} ({mode}): missing {expected_text:?}\n{}", out.text());
+        }
+    };
+    let wrong_action = "Temporal formulas containing actions must be of forms <>[]A or []<>A.";
+    let bad_formula = "TLC cannot handle the temporal formula";
+
+    // 1. Non-PEM action-containing properties must fail at startup (before initial invariant failure!).
+    let bad_action_props: &[(&str, &str, &str)] = &[
+        ("sf_false_leadsto", "", "SF_FALSE(x = 0) ~> (x = 0)"),
+        ("sf_var_false_leadsto", "", "SF_x(FALSE) ~> FALSE"),
+        ("wf_leadsto", "", "WF_x(x' = x) ~> (x = 0)"),
+        ("ev_sf", "", "<>(SF_x(x' = x))"),
+        ("box_sf", "", "[](SF_x(x' = x))"),
+        ("box_box_act", "", "[]([]([x' = x]_x))"),
+        ("ev_angle_act", "", "<>(<<x' = x>>_x)"),
+        ("ev_box_act_and_ev_st", "", "<>([]([x' = x]_x) /\\ <>(x = 0))"),
+        ("ae_st_and_ev_act", "", "[]<>((x = 0) /\\ <><<x' = x>>_x)"),
+        ("merged_ae_act_and_temp", "", "~([]<><<x' = x>>_x \\/ []<>([] (x = 0)))"),
+        // Syntactic perturbations: operator indirection, LET, IF TRUE, 2 variables.
+        ("leadsto_op_wrap", "Leads(A, B) == A ~> B", "Leads(SF_x(x' = x), x = 0)"),
+        ("let_wrap_ev_act", "", "LET P == <><<x' = x>>_x IN P"),
+        ("if_true_wrap_box_box", "", "IF TRUE THEN []([]([x' = x]_x)) ELSE TRUE"),
+    ];
+    for &(label, extra, prop) in bad_action_props {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == UNCHANGED <<x, y>>\nInv == x # 0\n{extra}\nProp == {prop}\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n";
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-actform-{label}"), &tla, cfg);
+        assert_all(label, &dir, 75, wrong_action);
+    }
+
+    // 2. Temporal `<=>` fails at startup before tautology/invariant checks (including operator/LET/IF wrappers).
+    let bad_equiv_props: &[(&str, &str, &str)] = &[
+        ("box_equiv_box", "", "[](x = 0) <=> [](x = 0)"),
+        ("false_imp_nested_equiv", "", "FALSE => [](<>(<>(<>([]<>FALSE ~> FALSE)) <=> FALSE)) ~> FALSE"),
+        ("op_equiv", "Op(P, Q) == P <=> Q", "Op([](x = 0), <>(y = 0))"),
+        ("let_equiv", "", "LET P == [](x = 0) IN (P <=> <>(y = 0))"),
+        ("if_true_equiv", "", "IF TRUE THEN ([](x = 0) <=> <>(y = 0)) ELSE TRUE"),
+        ("apply2_equiv", "Apply2(F(_, _), a, b) == F(a, b)", "Apply2(<=>, [](x = 0), FALSE)"),
+    ];
+    for &(label, extra, prop) in bad_equiv_props {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == UNCHANGED <<x, y>>\nInv == x # 0\n{extra}\nProp == {prop}\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n";
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-tequiv-{label}"), &tla, cfg);
+        assert_all(label, &dir, 75, bad_formula);
+    }
+
+    // 3. SPECIFICATION temporal assumptions:
+    //    - `FALSE => (temporal <=>)` fails at startup when a PROPERTY is configured.
+    //    - Invalid action assumption `<><<x' = x>>_x` fails even when PROPERTY is tautological,
+    //      but passes when NO PROPERTY is configured.
+    //    - `FALSE => <><<x' = x>>_x` passes because TLC simplifies it before classifyExpr.
+    let spec_tla = "---- MODULE M ----\n\
+        EXTENDS Integers\n\
+        VARIABLES x, y\n\
+        Init == x = 0 /\\ y = 0\n\
+        Next == UNCHANGED <<x, y>>\n\
+        SpecFalseEquiv == Init /\\ [][Next]_<<x, y>> /\\ (FALSE => ([](x = 0) <=> <>(y = 0)))\n\
+        SpecBadAct == Init /\\ [][Next]_<<x, y>> /\\ <><<x' = x>>_x\n\
+        SpecFalseBadAct == Init /\\ [][Next]_<<x, y>> /\\ (FALSE => <><<x' = x>>_x)\n\
+        Prop == <>(x = 0)\n\
+        PropTaut == <>(x = 0 \\/ TRUE)\n\
+        ====\n";
+    let dir_s1 = tlx_testkit::TempDir::with_spec("lco-spec-false-equiv", spec_tla, "SPECIFICATION SpecFalseEquiv\nPROPERTY Prop\n");
+    assert_all("spec_false_equiv", &dir_s1, 75, bad_formula);
+
+    let dir_s2 = tlx_testkit::TempDir::with_spec("lco-spec-bad-act-taut", spec_tla, "SPECIFICATION SpecBadAct\nPROPERTY PropTaut\n");
+    assert_all("spec_bad_act_taut", &dir_s2, 75, wrong_action);
+
+    let dir_s3 = tlx_testkit::TempDir::with_spec("lco-spec-bad-act-noprop", spec_tla, "SPECIFICATION SpecBadAct\n");
+    assert_all("spec_bad_act_noprop", &dir_s3, 0, "Model checking completed. No error has been found.");
+
+    let dir_s4 = tlx_testkit::TempDir::with_spec("lco-spec-false-bad-act", spec_tla, "SPECIFICATION SpecFalseBadAct\nPROPERTY Prop\n");
+    assert_all("spec_false_bad_act", &dir_s4, 0, "Model checking completed. No error has been found.");
+
+    // 4. Negative controls: valid action properties, non-temporal `<=>`, and tautology ordering.
+    let valid_cases: &[(&str, &str, &str)] = &[
+        ("safety_box_act", "x = 0 /\\ y = 0", "[][x' = x]_x"),
+        ("ae_angle_act", "x = 0 /\\ y = 0", "[]<><<x' = x>>_x"),
+        ("ea_box_act", "x = 0 /\\ y = 0", "<>[][x' = x]_x"),
+        ("boxed_wf", "x = 0 /\\ y = 0", "[](WF_x(x' = x))"),
+        ("bare_sf", "x = 0 /\\ y = 0", "SF_x(x' = x)"),
+        ("ae_act_or_ae_st", "x = 0 /\\ y = 0", "[]<><<x' = x>>_x \\/ []<>(x = 0)"),
+        ("state_equiv", "x = 0 /\\ y = 0", "[](x = 0 <=> y = 0)"),
+        ("action_equiv", "x = 0 /\\ y = 0", "[]<>(LET d == 0 IN (x' = x <=> y' = y))"),
+        ("empty_init_div0_equiv", r"x \in {} /\ y = 0", r"[]((1 \div 0 = 0) <=> (x = 0))"),
+    ];
+    for &(label, init, prop) in valid_cases {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLES x, y\nInit == {init}\nNext == UNCHANGED <<x, y>>\nProp == {prop}\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nPROPERTY Prop\n";
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-valid-{label}"), &tla, cfg);
+        // `[]<><<x' = x>>_x` is violated (stuttering never satisfies `<<...>>_x`), others pass;
+        // verify it is accepted at startup and reaches checking rather than failing with exit 75.
+        let (want_code, want_text) = if label == "ae_angle_act" {
+            (13, "Temporal property Prop was violated.")
+        } else {
+            (0, "Model checking completed. No error has been found.")
+        };
+        assert_all(label, &dir, want_code, want_text);
+    }
+
+    for &(label, prop) in &[("taut_false_imp_ev_act", "FALSE => <><<x' = x>>_x"), ("taut_true_or_ev_act", "TRUE \\/ <><<x' = x>>_x")] {
+        let (tla, cfg) = spec("", "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-taut-act-{label}"), &tla, cfg);
+        assert_all(label, &dir, 77, "tautology");
     }
 }

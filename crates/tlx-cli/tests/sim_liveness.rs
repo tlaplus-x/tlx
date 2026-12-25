@@ -215,9 +215,9 @@ Prop == [](x = 1 => <>(x = 3))
 }
 
 #[test]
-fn sim_tableau_action_literal_checked_in_both_directions() {
-    // Violating case: reaches x = 1 and takes Bump (non-Step) under
-    // `[](x = 1 => <><<Step>>_x)`.
+fn sim_action_pem_checked_in_both_directions() {
+    // Violating case: `Step` fires only once (`0 -> 1`), then `Bump` / `Done`
+    // loop without taking `Step`, violating `[]<><<Step>>_x`.
     let bad_tla = "\
 ---- MODULE ActionBad ----
 EXTENDS Naturals
@@ -229,13 +229,13 @@ Bump == x = 1 /\\ y < 2 /\\ y' = y + 1 /\\ UNCHANGED x
 Done == x = 1 /\\ y = 2 /\\ UNCHANGED vars
 Next == Step \\/ Bump \\/ Done
 Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)
-Prop == [](x = 1 => <><<Step>>_x)
+Prop == []<><<Step>>_x
 ====
 ";
     let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
     let bad_dir = write_spec("ActionBad", bad_tla, cfg);
-    // Satisfying control: `Back` always changes `x` from 1 to 0, and `Never`
-    // never fires; ignoring tableau `action_lits` would falsely violate both.
+    // Satisfying control: `Back` occurs infinitely often and `Never` never
+    // fires under valid PEM action forms `[]<><<Back>>_x /\ ~[]<><<Never>>_x`.
     let ok_tla = "\
 ---- MODULE ActionOk ----
 EXTENDS Naturals
@@ -246,7 +246,7 @@ Back == x = 1 /\\ x' = 0
 Never == x = 2 /\\ x' = 3
 Next == Go \\/ Back
 Spec == Init /\\ [][Next]_x /\\ WF_x(Next)
-Prop == [](x = 1 => <><<Back>>_x) /\\ ~<><<Never>>_x
+Prop == []<><<Back>>_x /\\ ~[]<><<Never>>_x
 ====
 ";
     let ok_dir = write_spec("ActionOk", ok_tla, cfg);
@@ -329,7 +329,7 @@ View == x
 ====
 ";
     // Syntactic perturbation without fairness (`has_rejected_action_atoms == false`):
-    // `~<><<1 \div x' < 0>>_x` holds on stuttering and on 1 <-> 2, while
+    // `~[]<><<1 \div x' < 0>>_x` holds on stuttering and on 1 <-> 2, while
     // evaluating it on the excluded 1 -> 0 branch would crash with DivisionByZero.
     let tla_nofair = "\
 ---- MODULE SimConstraintNoFair ----
@@ -338,7 +338,7 @@ VARIABLE x
 Init == x = 1
 Next == (x = 1 /\\ x' = 2) \\/ (x = 1 /\\ x' = 0) \\/ (x = 2 /\\ x' = 1)
 Spec == Init /\\ [][Next]_x
-Prop == ~<><<1 \\div x' < 0>>_x
+Prop == ~[]<><<1 \\div x' < 0>>_x
 StateCon == x > 0
 ActCon == x' > 0
 View == x
