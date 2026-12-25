@@ -1,0 +1,225 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "487cd2b0265b9ddcd835d941b55f4248139c708d3d50b0e47e2d0637b5089b6d",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "FlashProtocol/MCFlashWithMutexLive",
+    "revision": "2ee34f0b05eb",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "61f51b044c5820ec9c2839ed",
+    "category": [
+      "corpus",
+      "liveness"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "487cd2b0265b9ddcd835d941b55f4248139c708d3d50b0e47e2d0637b5089b6d",
+    "counts": {
+      "depth": 21,
+      "distinct": 4048,
+      "generated": 15100,
+      "result": "success"
+    },
+    "date": "2026-12-25 23:34:47",
+    "evaluations": 596948,
+    "fully_native": 596948,
+    "host_calls": 0,
+    "host_s": 0,
+    "host_time_share": 0.0,
+    "id": "f00d4eee1a0d7562e51619d9",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-beijing-8, spot 0.1582 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.294,
+      "instructions": 2203915113,
+      "rss_mib": 73.4,
+      "wall_s": 0.295
+    },
+    "mode": "default",
+    "model": "FlashProtocol/MCFlashWithMutexLive",
+    "native_share": 1.0,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/shard-fast-flash.json/runs/medium:FlashProtocol/MCFlashWithMutexLive:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/b49190bd05fea58ed494cc3beb6807a810604be92abd1c51cc90314b2e6c247e.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "487cd2b0265b9ddcd835d941b55f4248139c708d3d50b0e47e2d0637b5089b6d",
+      "count_problems": [],
+      "cpu": [
+        0.295,
+        0.294,
+        0.294
+      ],
+      "depth": 21,
+      "distinct": 4048,
+      "env": null,
+      "generated": 15100,
+      "instructions": [
+        2203895829,
+        2203964338,
+        2203915113
+      ],
+      "load": [
+        2.67,
+        2.67
+      ],
+      "median": 0.295,
+      "min": 0.295,
+      "mode": "default",
+      "model": "FlashProtocol/MCFlashWithMutexLive",
+      "native_coverage": {
+        "diagnostic": true,
+        "evaluations": 596948,
+        "fully_native": 596948,
+        "host_calls": 0,
+        "host_time_s": 0,
+        "host_time_share": 0.0,
+        "native_share": 1.0,
+        "search_thread_s_est": 0.102476
+      },
+      "result": "success",
+      "rss_mib": [
+        73.4,
+        73.1,
+        73.4
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.295,
+          "depth": 21,
+          "distinct": 4048,
+          "generated": 15100,
+          "maxrss_mib": 73.4,
+          "optimizations": [
+            "symmetry Permutations(DATA) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 0.311
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.294,
+          "depth": 21,
+          "distinct": 4048,
+          "generated": 15100,
+          "maxrss_mib": 73.1,
+          "optimizations": [
+            "symmetry Permutations(DATA) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 0.295
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.294,
+          "depth": 21,
+          "distinct": 4048,
+          "generated": 15100,
+          "maxrss_mib": 73.4,
+          "optimizations": [
+            "symmetry Permutations(DATA) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 0.295
+        }
+      ],
+      "tier": "medium",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        0.311,
+        0.295,
+        0.295
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 2.259,
+          "depth": 21,
+          "distinct": 4048,
+          "generated": 15100,
+          "maxrss_mib": 132.8,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 596948,
+            "fully_native": 596948,
+            "host_calls": 0,
+            "host_time_s": 0,
+            "host_time_share": 0.0,
+            "native_share": 1.0,
+            "search_thread_s_est": 0.102476
+          },
+          "optimizations": [
+            "symmetry Permutations(DATA) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 2.291
+        }
+      ],
+      "workers": 1
+    },
+    "revision": "2ee34f0b05eb",
+    "samples": {
+      "cpu_s": [
+        0.295,
+        0.294,
+        0.294
+      ],
+      "wall_s": [
+        0.311,
+        0.295,
+        0.295
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 0.102476,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}
