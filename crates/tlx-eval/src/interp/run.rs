@@ -7,6 +7,7 @@
 //! fields of `Interp`; the thread-local register and output captures those
 //! methods use are declared in the parent module.)
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -517,7 +518,10 @@ pub(super) struct RunState {
     pub(super) final_stats: Mutex<Option<Value>>,
     /// `TLCGet("stats")` in a simulation (TLC's record differs).
     pub(super) final_sim_stats: Mutex<Option<Value>>,
-    /// `TLCGet("spec")` and the records of `TLCGet("action")`.
+    /// Lightweight inputs for lazy `SpecInfo` construction (no strong
+    /// `Arc<Interp>` references, `CODE-11`).
+    pub(super) spec_info_inputs: OnceLock<crate::model::spec_info::SpecInfoInputs>,
+    /// `TLCGet("spec")` and the records of `TLCGet("action")`, built on demand.
     pub(super) spec_info: OnceLock<SpecInfo>,
 }
 
@@ -536,8 +540,31 @@ impl RunState {
             effects: Default::default(),
             final_stats: Mutex::new(None),
             final_sim_stats: Mutex::new(None),
+            spec_info_inputs: OnceLock::new(),
             spec_info: OnceLock::new(),
         }
+    }
+}
+
+thread_local! {
+    /// Re-entrancy guard for `Interp::spec_info` so an action-parameter thunk
+    /// that calls `TLCGet("spec")` / `TLCGet("action")` returns `None` instead
+    /// of deadlocking `OnceLock::get_or_init`.
+    static BUILDING_SPEC_INFO: Cell<bool> = const { Cell::new(false) };
+}
+
+struct SpecInfoBuildGuard;
+
+impl SpecInfoBuildGuard {
+    fn enter() -> Self {
+        BUILDING_SPEC_INFO.set(true);
+        Self
+    }
+}
+
+impl Drop for SpecInfoBuildGuard {
+    fn drop(&mut self) {
+        BUILDING_SPEC_INFO.set(false);
     }
 }
 
@@ -611,9 +638,10 @@ impl Interp {
         self.run.final_stats.lock().unwrap().clone()
     }
 
-    /// Record what `TLCGet("spec")` and `TLCGet("action")` report.
-    pub(crate) fn set_spec_info(&self, info: SpecInfo) {
-        let _ = self.run.spec_info.set(info);
+    /// Record the lightweight inputs needed to materialize `TLCGet("spec")`
+    /// and `TLCGet("action")` on demand.
+    pub(crate) fn set_spec_info_inputs(&self, inputs: crate::model::spec_info::SpecInfoInputs) {
+        let _ = self.run.spec_info_inputs.set(inputs);
     }
 
     /// Whether the spec applies `TLCExt!Trace` (the search then keeps the
@@ -622,8 +650,23 @@ impl Interp {
         self.uses_trace
     }
 
-    pub(crate) fn spec_info(&self) -> Option<&SpecInfo> {
-        self.run.spec_info.get()
+    pub(crate) fn spec_info(self: &Arc<Self>) -> Option<&SpecInfo> {
+        if let Some(info) = self.run.spec_info.get() {
+            return Some(info);
+        }
+        let inputs = self.run.spec_info_inputs.get()?;
+        if BUILDING_SPEC_INFO.get() {
+            return None;
+        }
+        Some(self.run.spec_info.get_or_init(|| {
+            let _guard = SpecInfoBuildGuard::enter();
+            crate::model::spec_info::build(self, inputs)
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spec_info_initialized(&self) -> bool {
+        self.run.spec_info.get().is_some()
     }
 
     /// Record that the run is a simulation (`TLCGet("config")`).

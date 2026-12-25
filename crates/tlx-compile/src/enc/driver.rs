@@ -41,7 +41,7 @@ fn log(text: impl std::fmt::Display) {
 /// The search is always compiled (its pre-run is never the search, see
 /// `check_from`).
 pub fn check(base: Arc<InterpModel>, opts: &Options, max_restarts: usize) -> Result<(EncModel, Report<EState>), String> {
-    match run_check(base, opts, max_restarts, None, false)? {
+    match run_check(base, opts, max_restarts, None, false, false)? {
         Checked::Compiled(m, r) => Ok((m, r)),
         Checked::Interpreted(_) => unreachable!("the pre-run is not the search"),
     }
@@ -52,10 +52,11 @@ pub fn check(base: Arc<InterpModel>, opts: &Options, max_restarts: usize) -> Res
 pub enum Checked {
     /// The compiled search's model and report.
     Compiled(EncModel, Report<EState>),
-    /// The report of the interpreter's pre-run, which explored the whole
-    /// state space (or stopped where the search stops) with the search's
-    /// options: it is the search's (`TLX_PRERUN_REUSE`, see
-    /// `Prerun::report`), and no model was compiled.
+    /// The report of an interpreted search returned without compiling a
+    /// model: either a faithful pre-run reused directly (`TLX_PRERUN_REUSE`,
+    /// see `Prerun::report`) or an empty-`Init` fast exit where pre-run
+    /// proved 0 initial states and `tlx_runtime::explore` ran directly on the
+    /// reference interpreter model.
     Interpreted(Report<State>),
 }
 
@@ -64,19 +65,23 @@ pub enum Checked {
 /// that states are encoded as there. Err: the checkpoint cannot be used
 /// (its compiled-tier files are missing or do not fit). Unless
 /// `TLX_PRERUN_REUSE=0` or `TLX_PARANOID`, the pre-run may be the search
-/// (`Checked::Interpreted`).
+/// (`Checked::Interpreted`); a verified-empty-`Init` pre-run (`TLX_PRERUN > 0`)
+/// also runs `tlx_runtime::explore` directly without compiling `Next`.
 pub fn check_from(base: Arc<InterpModel>, opts: &Options, max_restarts: usize, recover: Option<&Recovery>) -> Result<Checked, String> {
     let settings = Settings::global();
-    run_check(base, opts, max_restarts, recover, settings.prerun_reuse && !settings.paranoid)
+    run_check(base, opts, max_restarts, recover, settings.prerun_reuse && !settings.paranoid, true)
 }
 
-/// `check_from`; `reuse`: the pre-run may be the search.
+/// `check_from`; `reuse`: the faithful pre-run may be reused directly as the
+/// search; `allow_interpreted`: the caller accepts `Checked::Interpreted`
+/// (true for `check_from`, false for `check`).
 fn run_check(
     base: Arc<InterpModel>,
     opts: &Options,
     max_restarts: usize,
     mut recover: Option<&Recovery>,
     reuse: bool,
+    allow_interpreted: bool,
 ) -> Result<Checked, String> {
     let raw_settings = Settings::global();
     // `TLX_ESCAPE` replaces the layouts value-store slots would sit in, so
@@ -115,6 +120,17 @@ fn run_check(
         }
         None => match Speculation::new(&base, settings, 0, opts.workers, reuse.then_some(opts)) {
             Ok(mut spec) => {
+                if allow_interpreted && spec.empty_init_verified {
+                    log("no initial states; skipping compilation");
+                    stats::add_count("empty-init compilation bypasses", 1);
+                    base.ip.restore_registers(&registers);
+                    base.ip.effects_active(false);
+                    base.ip.new_workers();
+                    // `tlx_runtime::explore` fires `opts.progress.init_done` itself.
+                    let r = tlx_runtime::explore(&*base, opts);
+                    base.ip.effects_finish();
+                    return Ok(Checked::Interpreted(r));
+                }
                 if store_mode != StoreMode::Off {
                     spec.store = Some(StoreRef::new(settings.value_store_bytes(opts.maxmem)));
                     spec.store_all = store_mode == StoreMode::All;
@@ -435,6 +451,9 @@ struct Speculation {
     /// A proven-closed run missed anyway (a bug in the proof): never elide
     /// again for this run, so the archive is available to resume.
     closure_refuted: bool,
+    /// `Init` ran to completion in pre-run (`TLX_PRERUN > 0`) with 0 initial
+    /// states and no error or duplicate-cap truncation.
+    empty_init_verified: bool,
 }
 
 /// The version of `Speculation::encode`, and of the compiled tier's
@@ -550,6 +569,7 @@ impl Speculation {
                 cache: super::cache::CompileCache::default(),
                 closed: None,
                 closure_refuted: false,
+                empty_init_verified: false,
             },
             attempt,
             store_mode,
@@ -566,7 +586,7 @@ impl Speculation {
         search: Option<&Options>,
     ) -> Result<Speculation, SpeculationError> {
         let hints = hints(base);
-        let (shapes, def_shapes) = speculate(base, &hints, settings, walk_depth, workers, search)?;
+        let Speculated { shapes, def_shapes, empty_init_verified } = speculate(base, &hints, settings, walk_depth, workers, search)?;
         let misses = vec![0; shapes.len()];
         let def_misses = vec![0; def_shapes.len()];
         Ok(Speculation {
@@ -581,6 +601,7 @@ impl Speculation {
             cache: super::cache::CompileCache::default(),
             closed: None,
             closure_refuted: false,
+            empty_init_verified,
         })
     }
 
@@ -971,6 +992,12 @@ fn migrate(m: &EncModel, c: ResumePoint<EState>, old: &Layout, workers: usize, s
     }
 }
 
+struct Speculated {
+    shapes: Vec<Shape>,
+    def_shapes: Vec<(DefId, Shape)>,
+    empty_init_verified: bool,
+}
+
 /// Initial shapes of the variables and of the materialized definitions,
 /// from the pre-run (all `Dyn` and none if it fails); Err: the pre-run's
 /// report, which is the search's (see `prerun_shapes`'s `search`).
@@ -981,7 +1008,7 @@ fn speculate(
     walk_depth: u32,
     workers: usize,
     search: Option<&Options>,
-) -> Result<(Vec<Shape>, Vec<(DefId, Shape)>), SpeculationError> {
+) -> Result<Speculated, SpeculationError> {
     let cands = if settings.no_materialize { Vec::new() } else { materialize_candidates(base) };
     if stats::on() {
         tlx_layout::decisions::enable();
@@ -1004,6 +1031,8 @@ fn speculate(
         Ok(p) => {
             let why = if p.report.is_some() {
                 " (the search: its result is the run's)"
+            } else if p.empty_init_verified {
+                " (no initial states)"
             } else if p.settled {
                 " (layout settled)"
             } else if dt >= budget.time {
@@ -1018,16 +1047,17 @@ fn speculate(
     match pre {
         Ok(Prerun { report: Some(r), .. }) => Err(SpeculationError::Search(Box::new(r))),
         Ok(p) => {
+            let empty_init_verified = p.empty_init_verified;
             let (shapes, defs, notes) = layouts(base, &cands, p, &orbits);
             notes.into_iter().for_each(log);
-            Ok((shapes, defs))
+            Ok(Speculated { shapes, def_shapes: defs, empty_init_verified })
         }
         Err(e) => {
             log(format_args!("pre-run failed ({}); using Dyn layout", e.message));
             for v in 0..base.ip.prog.vars.len() {
                 note_for(Slot::Var(v as u32), format!("Dyn: the pre-run failed ({})", e.message));
             }
-            Ok((vec![Shape::Dyn; base.ip.prog.vars.len()], Vec::new()))
+            Ok(Speculated { shapes: vec![Shape::Dyn; base.ip.prog.vars.len()], def_shapes: Vec::new(), empty_init_verified: false })
         }
     }
 }
@@ -1127,7 +1157,7 @@ Next == \E s \in Server : msg' = [dest |-> s, sent |-> TRUE]",
         let settings = Settings { prerun_states: 1, paranoid: true, ..Settings::global().clone() };
         // Isolate the observations from static constant hints that can already
         // cover all four servers in this small fixture.
-        let (shapes, defs) = speculate(&base, &Hints::default(), &settings, 0, 1, None).ok().unwrap();
+        let Speculated { shapes, def_shapes: defs, .. } = speculate(&base, &Hints::default(), &settings, 0, 1, None).ok().unwrap();
         let model = EncModel::new(base.clone(), Arc::new(Layout::new(shapes)), defs, &settings);
         assert!(model.notes.iter().any(|n| n == "symmetry: permuting encodings"), "{:?}", model.notes);
         let opts = Options { workers: 1, ..Options::default() };
@@ -1179,6 +1209,7 @@ Next ==
             cache: super::super::cache::CompileCache::default(),
             closed: None,
             closure_refuted: false,
+            empty_init_verified: false,
         };
         let m0 = spec.model(&base, &settings, 0, usize::MAX);
         let r0 = tlx_runtime::explore(&m0, &opts);
@@ -1223,6 +1254,7 @@ Next ==
             defs: vec![Some(def)],
             states: 1,
             settled: false,
+            empty_init_verified: false,
             report: None,
             bounded: vec![(0, map.clone())],
         };
@@ -1255,6 +1287,7 @@ Next ==
             cache: crate::enc::cache::CompileCache::default(),
             closed: None,
             closure_refuted: false,
+            empty_init_verified: false,
         };
         let shapes = spec.encode(4);
         let recover = |shapes: &[u8], dynv: &[u8], store: Option<&[u8]>, mode: Option<StoreMode>, escape: bool| {
