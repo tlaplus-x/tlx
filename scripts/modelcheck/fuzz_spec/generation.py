@@ -3,11 +3,8 @@ import math
 import random
 from modelcheck.fuzz_expr.node import MVS
 from modelcheck.fuzz_expr.exprtypes import BOOL, INT, MV, SCALAR, STR
-from modelcheck.fuzz_expr.hetero import (HETERO_EVERY, INFINITE_EVERY, INFINITE_OFFSET,
-                                         KEEP_LAZY_EVERY, KEEP_LAZY_OFFSET, MIXED,
-                                         POISON_DEPTHS, POISON_EVERY, POISON_OFFSET,
-                                         TOTALITY_EVERY, TOTALITY_OFFSET,
-                                         heterogeneous, infinite_enum)
+from modelcheck.fuzz_expr.hetero import (ADVERSARIAL_EVERY, ADVERSARIAL_OFFSET, HETERO_EVERY,
+                                         MIXED, POISON_DEPTHS, heterogeneous, infinite_enum)
 from modelcheck.fuzz_expr.node import Node, P
 from modelcheck.fuzz_expr.shrink import descendants
 from . import adversarial
@@ -15,15 +12,14 @@ from .expressions import StateGen, leaf, text_node
 from .model import UNIVERSE_CAP, Action, Spec
 from .shapes import state_type, size
 
-# Dedicated probe families take their own slots of the spec index stream, next
-# to the heterogeneous quota (`HETERO_EVERY`). They are model-checked like
-# any other spec and never change the ordinary random stream.
-WIDE_EVERY = 12
-WIDE_OFFSET = 9
+# Dedicated probe families other than heterogeneous share two of twelve slots
+# of the spec index stream (`ADVERSARIAL_EVERY`/`ADVERSARIAL_OFFSET`), leaving
+# 7/12 = 58.3% of indices for ordinary random specs (CODE-14).
 # Every third inline action function is applied outside its domain (or with a
 # wrong-arity tuple): the ordinary `p_unsafe` is too rare to reach that shape
 # in a bounded campaign, and both tiers must still agree on the failure.
 FN_APP_EVERY = 3
+FN_APP_PERIOD = 12
 
 # The nested failing folds of #467, as module-level operators (the reported
 # shape). `P0` fails; every later level folds over the previous one while the
@@ -54,20 +50,25 @@ class SpecGen:
         name = f"F{self.seed}_{self.index}"
         if self.index % HETERO_EVERY == 0:
             return self.heterogeneous_spec(name)
-        if self.index % INFINITE_EVERY == INFINITE_OFFSET:
-            return self.infinite_spec(name)
-        if self.index % POISON_EVERY == POISON_OFFSET:
-            return self.poisoned_fold_spec(name)
-        if self.index % WIDE_EVERY == WIDE_OFFSET:
-            return self.wide_shape_spec(name)
-        if self.index % adversarial.TEMPORAL_EVERY in adversarial.TEMPORAL_OFFSETS:
-            return adversarial.temporal_partiality_spec(self, name)
-        if self.index % KEEP_LAZY_EVERY == KEEP_LAZY_OFFSET:
-            return adversarial.keep_lazy_spec(self, name)
-        if self.index % TOTALITY_EVERY == TOTALITY_OFFSET:
-            return adversarial.totality_hoist_spec(self, name)
-        if self.index % adversarial.SPECIALIZATION_EVERY == adversarial.SPECIALIZATION_OFFSET:
-            return adversarial.specialization_cliff_spec(self, name)
+        if self.index % ADVERSARIAL_EVERY == ADVERSARIAL_OFFSET:
+            slot = (self.index - ADVERSARIAL_OFFSET) // ADVERSARIAL_EVERY
+            family = adversarial.SPEC_PROBE_FAMILIES[slot % len(adversarial.SPEC_PROBE_FAMILIES)]
+            occurrence = slot // len(adversarial.SPEC_PROBE_FAMILIES)
+            if family == "infinite":
+                return self.infinite_spec(name, occurrence)
+            if family == "poison":
+                return self.poisoned_fold_spec(name, occurrence)
+            if family == "wide":
+                return self.wide_shape_spec(name)
+            if family == "temporal":
+                return adversarial.temporal_partiality_spec(self, name, occurrence)
+            if family == "keep_lazy":
+                return adversarial.keep_lazy_spec(self, name, occurrence)
+            if family == "totality":
+                return adversarial.totality_hoist_spec(self, name, occurrence)
+            if family == "specialization":
+                return adversarial.specialization_cliff_spec(self, name, occurrence)
+            return adversarial.value_parity_spec(self, name, occurrence)
         nv = r.choice([1, 2, 2, 3, 3, 4])
         for _ in range(30):
             types = [state_type(r) for _ in range(nv)]
@@ -141,8 +142,10 @@ class SpecGen:
         """
         return adversarial.probe_spec(self.g, name, probe, inputs, features, invariant=invariant)
 
-    def infinite_spec(self, name):
-        probe, inputs = infinite_enum(self.g, self.index // INFINITE_EVERY)
+    def infinite_spec(self, name, slot=None):
+        if slot is None:
+            slot = (self.index - ADVERSARIAL_OFFSET) // (ADVERSARIAL_EVERY * len(adversarial.SPEC_PROBE_FAMILIES))
+        probe, inputs = infinite_enum(self.g, slot)
         # Every non-erroring infinite probe answers TRUE; a FALSE verdict (for
         # example a union that normalizes) must surface as a violated invariant
         # rather than pass unnoticed.
@@ -150,7 +153,7 @@ class SpecGen:
         return self.probe_spec(name, probe, inputs, {"infinite_fn_isfiniteset": probe.tag.split(":")[1]},
                                invariant=invariant)
 
-    def poisoned_fold_spec(self, name):
+    def poisoned_fold_spec(self, name, slot=None):
         """Nested failing folds (#467) under the action contexts that bypassed
         call-by-need: a primed expression, an `ENABLED` shift, an `A \\cdot B`
         right-hand side, and a guard reading a primed variable and `UNCHANGED`.
@@ -159,7 +162,8 @@ class SpecGen:
         zero, so both engines must report the same failure after one evaluation
         instead of re-evaluating the whole chain per fold step.
         """
-        slot = self.index // POISON_EVERY
+        if slot is None:
+            slot = (self.index - ADVERSARIAL_OFFSET) // (ADVERSARIAL_EVERY * len(adversarial.SPEC_PROBE_FAMILIES))
         depth = POISON_DEPTHS[slot % len(POISON_DEPTHS)]
         surface = POISON_SURFACES[slot % len(POISON_SURFACES)]
         # One fold operator per spec: a higher-order operator applied to a
@@ -281,7 +285,7 @@ class SpecGen:
         # advances per period regardless of which residues are reserved), so a
         # reserved-residue schedule cannot pin every first call to the same
         # invalid/valid phase.
-        args = bad if (self.index // WIDE_EVERY + self.fn_apps) % FN_APP_EVERY == 0 else good
+        args = bad if (self.index // FN_APP_PERIOD + self.fn_apps) % FN_APP_EVERY == 0 else good
         # A module-level action function cannot see the calling action's
         # parameter or inner `\E` variable, so those bodies stay inline.
         captured = a.param is not None or a.inner is not None

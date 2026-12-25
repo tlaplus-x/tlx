@@ -2,6 +2,7 @@
 import json
 import os
 import random
+import re
 import shutil
 import tempfile
 import time
@@ -47,6 +48,7 @@ def slots(s):
             out.append(((k,), getattr(s, k)))
     if s.live:
         out += [(("liveP",), s.live[1]), (("liveQ",), s.live[2])]
+    out += [(("init_extra", i), n) for i, n in enumerate(s.init_extra)]
     return out
 
 
@@ -82,6 +84,8 @@ def set_slot(s, key, n):
         s.live = (s.live[0], n, s.live[2])
     elif k == "liveQ":
         s.live = (s.live[0], s.live[1], n)
+    elif k == "init_extra":
+        s.init_extra[key[1]] = n
 
 
 def subst_all(s, name):
@@ -104,20 +108,23 @@ def drop_instance(s):
     return s
 
 
+def _ident_re(name):
+    return re.compile(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])")
+
+
 def drop_var(s, v):
+    orig = s.clone()
     if s.instance and s.instance[0] == v:
         s = drop_instance(s)
-    s = s.clone()
+    else:
+        s = s.clone()
     s.vars = [(x, t) for x, t in s.vars if x != v]
-    del s.init[v]
+    s.init.pop(v, None)
     for a in s.actions:
         a.order = [x for x in a.order if x != v]
         a.updates.pop(v, None)
         if a.ite:
             a.ite[1].pop(v, None)
-        for nm in (a.param, a.inner):
-            if nm and v in nm[2].free:
-                pass
     subst_all(s, v)
     subst_all(s, v + "'")
     for a in s.actions:
@@ -125,6 +132,15 @@ def drop_var(s, v):
             p = getattr(a, which)
             if p and v in p[2].free:
                 setattr(a, which, (p[0], p[1], literal_of(("set", p[1], 2))))
+    # Raw definitions/fairness/properties and unregistered text nodes cannot
+    # be substituted structurally; keep the variable rather than emitting a
+    # dangling identifier (CODE-23).
+    try:
+        tla, _ = render(s)
+    except Exception:
+        return orig
+    if _ident_re(v).search(tla):
+        return orig
     return s
 
 
@@ -165,26 +181,34 @@ def structural_candidates(s):
             cand(drop)
     if len(s.vars) > 1:
         for v, _ in s.vars:
-            out.append(drop_var(s, v))
+            c = drop_var(s, v)
+            if [x for x, _ in c.vars] != [x for x, _ in s.vars]:
+                out.append(c)
+    for i in range(len(s.init_extra)):
+        cand(lambda c, i=i: c.init_extra.pop(i))
+    for i in range(len(s.raw_fairness)):
+        cand(lambda c, i=i: c.raw_fairness.pop(i))
+    for i in range(len(s.raw_properties)):
+        cand(lambda c, i=i: c.raw_properties.pop(i))
     if s.deadlock:
         cand(lambda c: setattr(c, "deadlock", False))
     if s.ok_guards:
         cand(lambda c: setattr(c, "ok_guards", False))
     for i, a in enumerate(s.actions):
         if a.param:
-            def unparam(c, i=i):
-                b = c.actions[i]
-                name = b.param[0]
-                b.param = None
-                subst_all(c, name)
-            cand(unparam)
+            name = a.param[0]
+            c = s.clone()
+            c.actions[i].param = None
+            subst_all(c, name)
+            if not _ident_re(name).search(render(c)[0]):
+                out.append(c)
         if a.inner:
-            def uninner(c, i=i):
-                b = c.actions[i]
-                name = b.inner[0]
-                b.inner = None
-                subst_all(c, name)
-            cand(uninner)
+            name = a.inner[0]
+            c = s.clone()
+            c.actions[i].inner = None
+            subst_all(c, name)
+            if not _ident_re(name).search(render(c)[0]):
+                out.append(c)
         if a.ite:
             cand(lambda c, i=i: setattr(c.actions[i], "ite", None))
         for j in range(len(a.guards)):
@@ -305,7 +329,8 @@ def shrink_findings(a, runner, findings, out_dir, report):
     --shrink-minutes."""
     seen, specs, chosen = set(), set(), []
     for f in sorted(findings, key=lambda f: (MODE_ORDER[f["mode"]], spec_size(f["spec"]))):
-        sig = (*signature(f["mode"], f["diffs"]), f["spec"].features.get("heterogeneous", ""))
+        probe = tuple(sorted((k, str(val)) for k, val in f["spec"].features.items()))
+        sig = (*signature(f["mode"], f["diffs"]), probe)
         entry = {"spec": f["spec"].name, "mode": f["mode"], "diffs": f["diffs"], "note": f["note"][:500], "tlc": f["tlc"],
                  "tlx": f["tlx"], "features": f["features"], "signature": list(sig)}
         report["findings"].append(entry)

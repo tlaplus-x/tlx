@@ -3,10 +3,12 @@ import hashlib
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import subprocess
 import random
+import shutil
 import tempfile
 import time
 import unittest
@@ -21,8 +23,55 @@ from modelcheck.fuzz_spec import (artifacts, model as fs_model,
                                   replay as fs_replay, runner as fs_runner,
                                   runner as state_runner)
 from tracecheck import must
-from tlxlib import finish_cases
+from tlxlib import ROOT, finish_cases
 import spectest
+
+
+ENGINE_MODES = (("interp", ["-interp"], {}),
+                ("compile", ["-compile"], {"TLX_PRERUN_REUSE": "0"}))
+
+
+def _engine_binary():
+    for rel in ("target/test-release/tlx", "target/release/tlx"):
+        path = os.path.join(str(ROOT), rel)
+        if os.path.isfile(path) and os.access(path, os.X_OK):
+            return path
+    return shutil.which("tlx")
+
+
+def run_engine_controls(test, cases):
+    """Shared engine-control policy for generated fixture modules.
+
+    ``cases`` are ``(label, directory, module_name, expected)`` where
+    ``expected is None`` requires a clean exit 0 and a string requires a
+    runtime evaluation failure at exit 75 whose diagnostic contains that
+    substring. Both modes and all subprocess policy live here.
+    """
+    binary = _engine_binary()
+    if binary is None:
+        test.skipTest("tlx binary unavailable")
+    for label, directory, module, expected in cases:
+        for mode, args, extra in ENGINE_MODES:
+            env = os.environ.copy()
+            env.update({"NO_COLOR": "1", **extra})
+            try:
+                p = subprocess.run(
+                    [binary, "check", module + ".tla", "-config", module + ".cfg",
+                     "-workers", "1", *args], cwd=directory, env=env,
+                    capture_output=True, text=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                test.fail(f"{label} [{mode}]: timed out")
+            out = p.stdout + p.stderr
+            with test.subTest(case=label, mode=mode):
+                test.assertNotIn("Error: Parsing or semantic analysis failed", out)
+                if expected is None:
+                    test.assertEqual(p.returncode, 0, out)
+                    test.assertNotIn("Error:", out)
+                else:
+                    test.assertEqual(p.returncode, 75, out)
+                    test.assertIn("Finished computing initial states:", out)
+                    test.assertIn("Error: TLC threw an unexpected exception.", out)
+                    test.assertIn(expected, out)
 
 
 SUCCESS = ("Model checking completed. No error has been found.\n"
@@ -59,9 +108,9 @@ def digest(parts):
 class SeededReceipts(unittest.TestCase):
     def test_seed_render_bytes(self):
         expected = {
-            1: "5727294846b6b1bd89d7f482291e9469edd6598eb3d6ef3e46f3331c131d22f6",
-            17: "414952f08da4fdf3c1fba7450220e987decb27d15a7865d0fd3a4336cffd54e7",
-            2026: "6e067b22dc01b4aa8007b6dc67dee806fbd0e6327cf67f8a5bdc6d593ce4e3e9",
+            1: "6af4f30f8f95f9fd83debdb513fe2cc94ba7de3fe7ee16339cc5dd903273fb43",
+            17: "f9897e695803b276f5bdad25ba580d560fc3800cb3ca3ffc214a530512b39cad",
+            2026: "a1968089d16fe47082070717213499319c1d359c3d5912f9c967dc842669365d",
         }
         for seed, want in expected.items():
             with self.subTest(seed=seed):
@@ -70,9 +119,9 @@ class SeededReceipts(unittest.TestCase):
 
     def test_minimization_candidate_bytes_and_order(self):
         expected = (
-            (6, 3, 7, "96a7fb113570b6f1f64497524d754f119eec6e38f51794260f7cd19c81100722"),
-            (9, 6, 2, "185371f882473e2096f913cbac01fc6d9325d07ab5f5a5914907b96ad42c297a"),
-            (21, 10, 10, "bffcf9b6fc3f52ab4d58c5a5ada11b48ac64c7f0c5b2a5e8af1aeb74a4ee141b"),
+            (6, 3, 67, "764cbda2715777f52f483ad0cb0fe02b3142793dec15eba31541509ccdc2ad01"),
+            (9, 6, 35, "4f6ff5ce51b2fa7e61307bbfffaa4bf1f4575648d44501a48e641beb9be01127"),
+            (21, 10, 43, "9e86592aad2845d761af5247531e483799e5617ed43560dbba8217c2899d1fd2"),
         )
         for seed, index, count, want in expected:
             with self.subTest(seed=seed, index=index):
@@ -90,8 +139,8 @@ class SeededReceipts(unittest.TestCase):
         shrinker = Accept(None, {"mode": "interp", "diffs": ["distinct"]}, fs_generation.SpecGen(21, 10).spec(),
                           "/nonexistent", time.time() + 60)
         small = shrinker.run()
-        self.assertEqual((shrinker.tries, fs_minimization.spec_size(small)), (3, 620))
-        self.assertEqual(digest(fs_render.render(small)), "7dda859f6e0c8f47728ebd711d214f7decb9ca40a106b71b91b94370d0e8cdec")
+        self.assertEqual((shrinker.tries, fs_minimization.spec_size(small)), (8, 675))
+        self.assertEqual(digest(fs_render.render(small)), "752b753b9d2d17c6f9670295ae1e5f766e23995edf4733f06b6ddfb1843dde95")
 
 
 class ExecutionFixtures(unittest.TestCase):

@@ -14,18 +14,10 @@ from .node import INT_MAX, Node, P
 # A deterministic quota, independent of the random typed productions. Keep the
 # individual nodes structured so the existing lifter and shrinker can operate.
 HETERO_EVERY = 4
-# The other two probe families take their own slots of the same index stream, so
-# a bounded campaign reaches every family without changing the ordinary flow.
-INFINITE_EVERY = 12
-INFINITE_OFFSET = 5
-POISON_EVERY = 12
-POISON_OFFSET = 7
-# Adversarial KeepLazy deferral and totality/hoisting probes use their own
-# collision-free index slots (see fuzz_spec.adversarial for the spec slots).
-KEEP_LAZY_EVERY = 12
-KEEP_LAZY_OFFSET = 2
-TOTALITY_EVERY = 12
-TOTALITY_OFFSET = 3
+# All other dedicated probe families share two of twelve index slots (residues
+# 1 and 7), keeping 7/12 of the stream for ordinary random cases (CODE-14).
+ADVERSARIAL_EVERY = 6
+ADVERSARIAL_OFFSET = 1
 MIXED = ("mixed",)
 HETERO_TYPES = (("rec", (("a", INT(2)), ("b", INT(2)))), ("tup", (INT(2),)),
                 ("set", INT(2), 2), ("fcn", INT(2), INT(2), 2), STR, INT(2), MV)
@@ -121,6 +113,13 @@ def _elements(g, elems, ty=MIXED):
     return g.enum("{", "}", elems, ("set", ty, len(elems)))
 
 
+INFINITE_VARIANTS = (
+    "is_finite_set_int_fn", "is_finite_set_nat_fn", "is_finite_set_atoms",
+    "is_finite_set_union_rhs", "is_finite_set_union_lhs", "is_finite_set_wide_intervals",
+    "is_finite_set_cross_empty", "member_union_lhs", "cardinality_int_fn", "tostring_int_fn",
+)
+
+
 def infinite_enum(g, index):
     """A set literal holding infinite-domain functions or incomparable atoms.
 
@@ -135,28 +134,32 @@ def infinite_enum(g, index):
     Returns `(probe, inputs)` like `heterogeneous`; these probes store no
     inputs because an infinite-domain value cannot be fingerprinted.
     """
+    r = g.rng
     ints = [_fn_construct("Int", "1"), _fn_construct("Int", "2")]
     nats = [_fn_construct("Nat", "1"), _fn_construct("STRING", '"a"')]
     atoms = [Node(P("1"), [], INT(1)), Node(P('"a"'), [], STR), Node(P("TRUE"), [], BOOL)]
+    extras = (Node(P("2"), [], INT(1)), Node(P("m2"), [], MV), Node(P("FALSE"), [], BOOL))
+    atoms += list(r.sample(extras, r.randint(0, 2)))
     mv = _elements(g, [Node(P("m1"), [], MV)])
     pair = _elements(g, ints, INFINITE_FN)
     nat_pair = _elements(g, nats, INFINITE_FN)
     union_rhs = Node(P("(", 0, " \\cup ", 1, ")"), [mv, pair], ("set", MIXED, 3))
     union_lhs = Node(P("(", 0, " \\cup ", 1, ")"), [pair, mv], ("set", MIXED, 3))
     wide = Node(P("{1..2147483647, 0..2147483647}"), [], ("set", INT(INT_MAX), 2))
-    variants = (
-        ("is_finite_set_int_fn", lambda: Node(P("IsFiniteSet(", 0, ")"), [pair], BOOL)),
-        ("is_finite_set_nat_fn", lambda: Node(P("IsFiniteSet(", 0, ")"), [nat_pair], BOOL)),
-        ("is_finite_set_atoms", lambda: Node(P("IsFiniteSet(", 0, ")"), [_elements(g, atoms)], BOOL)),
-        ("is_finite_set_union_rhs", lambda: Node(P("IsFiniteSet(", 0, ")"), [union_rhs], BOOL)),
-        ("is_finite_set_union_lhs", lambda: Node(P("IsFiniteSet(", 0, ")"), [union_lhs], BOOL)),
-        ("is_finite_set_wide_intervals", lambda: Node(P("IsFiniteSet(", 0, ")"), [wide], BOOL)),
-        ("is_finite_set_cross_empty", lambda: Node(P("IsFiniteSet(", 0, " \\X {})"), [pair], BOOL)),
-        ("member_union_lhs", lambda: Node(P("m1 \\in ", 0), [union_lhs], BOOL)),
-        ("cardinality_int_fn", lambda: Node(P("Cardinality(", 0, ")"), [pair], INT(2))),
-        ("tostring_int_fn", lambda: Node(P("ToString(", 0, ")"), [pair], STR)),
-    )
-    name, make = variants[index % len(variants)]
+    variants = {
+        "is_finite_set_int_fn": lambda: Node(P("IsFiniteSet(", 0, ")"), [pair], BOOL),
+        "is_finite_set_nat_fn": lambda: Node(P("IsFiniteSet(", 0, ")"), [nat_pair], BOOL),
+        "is_finite_set_atoms": lambda: Node(P("IsFiniteSet(", 0, ")"), [_elements(g, atoms)], BOOL),
+        "is_finite_set_union_rhs": lambda: Node(P("IsFiniteSet(", 0, ")"), [union_rhs], BOOL),
+        "is_finite_set_union_lhs": lambda: Node(P("IsFiniteSet(", 0, ")"), [union_lhs], BOOL),
+        "is_finite_set_wide_intervals": lambda: Node(P("IsFiniteSet(", 0, ")"), [wide], BOOL),
+        "is_finite_set_cross_empty": lambda: Node(P("IsFiniteSet(", 0, " \\X {})"), [pair], BOOL),
+        "member_union_lhs": lambda: Node(P("m1 \\in ", 0), [union_lhs], BOOL),
+        "cardinality_int_fn": lambda: Node(P("Cardinality(", 0, ")"), [pair], INT(2)),
+        "tostring_int_fn": lambda: Node(P("ToString(", 0, ")"), [pair], STR),
+    }
+    name = INFINITE_VARIANTS[index % len(INFINITE_VARIANTS)]
+    make = variants[name]
     n = make()
     n.tag = "infinite_fn_isfiniteset:" + name
     return n, {}
@@ -184,6 +187,7 @@ def poisoned_fold(g, index):
     # way round. Every level binds fresh names (a nested formal that reuses an
     # enclosing one is a multiply-defined symbol for SANY).
     form = POISON_FORMS[index % len(POISON_FORMS)]
+    r = g.rng
     e = Node(P("(1 \\div 0)"), [], INT(1))
     for k in range(depth):
         pick = (index + k) % len(POISON_FORMS)
@@ -203,6 +207,9 @@ def poisoned_fold(g, index):
                        f" ELSE {a}, {rem} \\ {{CHOOSE {e_} \\in {rem} : TRUE}}) IN {op}(0, {{1, 2}}))"), [e], INT())
         else:
             e = Node(P(f"FoldSet(LAMBDA {x}, {a} : IF {a} = 2 THEN {x} ELSE ", 0, ", 0, {1, 2})"), [e], INT())
+    if r.random() < 0.5:
+        zname = f"ProbeZ{r.randrange(1000)}"
+        e = Node(P(f"(LET {zname} == {r.randrange(10)} IN ", 0, ")"), [e], INT())
     e.tag = "nested_poisoned_fold:" + form
     return e, {}
 
@@ -274,27 +281,41 @@ def known_expression(f):
 # operate on them, and their tags name every sub-variant for coverage reports.
 
 KEEP_LAZY_VARIANTS = ("div_receiver", "div_strict", "oob_receiver", "oob_strict",
-                      "cmp_receiver", "cmp_strict", "card_receiver", "lazy_fn_both",
-                      "memo_repeated")
+                      "cmp_receiver", "cmp_strict", "card_receiver", "card_strict",
+                      "lazy_fn_both", "memo_repeated", "rec_receiver")
 KEEP_LAZY_DEFS = ("Wrap(a, b) == [i \\in {1, 2} |-> IF i = 1 THEN a ELSE b]",
-                  "Strict(f) == DOMAIN f")
+                  "Strict(f) == (f = f)")
+REC_RECEIVER_DEF = ("RECURSIVE R(_)\n"
+                    "R(n) == IF n = 0 THEN [a |-> [i \\in {1, 2} |-> IF i = 1 THEN 1 ELSE 1 \\div 0], b |-> 42] "
+                    "ELSE R(n - 1)")
 KEEP_LAZY_LET = "(LET Wrap(a, b) == [i \\in {1, 2} |-> IF i = 1 THEN a ELSE b]"
 
 TOTALITY_VARIANTS = ("empty_first_div", "empty_second_div", "empty_bounds_mixed",
                      "filter_partial", "filter_nonbool", "sibling_hoist",
                      "choose_hoist", "def_sid_shortcircuit", "filter_lazy")
 
+VALUE_PARITY_VARIANTS = ("reflexive_rec_tuple", "reflexive_let_tuple",
+                         "subset_interval_huge", "subset_partial_filter",
+                         "lazy_fcn_field", "record_unselected_field",
+                         "seq_non_set", "record_set_non_set",
+                         "multi_use_let_shortcircuit", "conditional_except_absent",
+                         "lazy_fcn_field_total")
+
+_PROBE_TOKEN = re.compile(r"\$(\d+)\$")
+
 
 def _probe_node(template, kids, ty, tag):
-    """A structured Node whose template uses $0$, $1$, ... placeholders."""
+    """A structured Node whose template uses $0$, $1$, ... placeholders.
+
+    A placeholder may occur more than once; every occurrence shares the same
+    kid index so lifting and shrinking remain structural.
+    """
     parts, pos = [], 0
-    for i in range(len(kids)):
-        token = f"${i}$"
-        at = template.index(token, pos)
-        if at > pos:
-            parts.append(template[pos:at])
-        parts.append(i)
-        pos = at + len(token)
+    for m in _PROBE_TOKEN.finditer(template):
+        if m.start() > pos:
+            parts.append(template[pos:m.start()])
+        parts.append(int(m.group(1)))
+        pos = m.end()
     if pos < len(template):
         parts.append(template[pos:])
     n = Node(parts, kids, ty)
@@ -306,94 +327,219 @@ def _literal(text, ty, lit=True):
     return Node(P(text), [], ty, lit=lit)
 
 
-def keep_lazy_defer(g, index, module=False):
+def _stateify_root(n):
+    """Single owner for probe input lifting in state mode.
+
+    Direct closed literal leaf children (`lit` with no children or free
+    references) become `(node, inputs)` with unique state-variable references,
+    preserving child order. Unsafe children stay inline by their node metadata.
+    """
+    inputs, new = {}, list(n.kids)
+    for i, k in enumerate(new):
+        if k.lit and not k.kids and not k.free:
+            name = f"v{len(inputs)}"
+            inputs[name] = k
+            new[i] = Node(P(name), [], k.ty, ref=name)
+    if not inputs:
+        return n, {}
+    m = Node(n.parts, new, n.ty, n.binds, lit=n.lit, svals=n.svals)
+    m.tag = n.tag
+    return m, inputs
+
+
+def _probe(template, kids, ty, tag, state=False):
+    n = _probe_node(template, kids, ty, tag)
+    return _stateify_root(n) if state else n
+
+
+def keep_lazy_defer(g, index, module=False, state=False):
     """A failing argument deferred through a user `Wrap(a, b)` operator.
 
     Alternates strict evaluation (which forces `b`) and KeepLazy receiver
     function application `(Wrap([k \\in {1, 2} |-> k], Bad))[1]` (which must not
-    force `b`), with repeated calls exercising definition memoization.
+    force `b`), with repeated calls exercising definition memoization. The
+    strict control for `Cardinality([Int -> {1, 2}])` and the outlined
+    recursive receiver `(R(7))["b"]` cover the post-367 totality/KeepLazy
+    classes without vacuous singleton-range cardinalities.
     """
     name = KEEP_LAZY_VARIANTS[index % len(KEEP_LAZY_VARIANTS)]
     tag = "keep_lazy_defer:" + name
-    div0 = _literal("1 \\div 0", INT(2), lit=False)
-    oob = _literal("<<>>[1]", INT(2), lit=False)
+    r = g.rng
+
+    def done(node):
+        return _stateify_root(node) if state else node
+    n1 = _literal("1", INT(1))
+    n2 = _literal("2", INT(2))
+    nk = _literal(str(r.choice([5, 6, 7, 8])), INT(8))
+    div0 = _literal("1 \\div 0", INT(None), lit=False)
+    oob = _literal("<<>>[1]", INT(None), lit=False)
     cmp_bad = _literal('1 = "a"', BOOL, lit=False)
-    card = _literal("Cardinality([Int -> {1}])", INT(2), lit=False)
+    card = _literal("Cardinality([Int -> {1, 2}])", INT(None), lit=False)
     fn12 = Node(P("[k \\in {1, 2} |-> k]"), [], ("fcn", INT(2), INT(2), 2), lit=False)
-    lazyfn = Node(P("[i \\in Int |-> i + 1]"), [], INFINITE_FN, lit=False)
-    num1, num2, num7 = _literal("1", INT(2)), _literal("2", INT(2)), _literal("7", INT(2))
+    partial = Node(P("[k \\in {1, 2} |-> CASE k = 1 -> 10]"), [], ("fcn", INT(2), INT(10), 2), lit=False)
     if name == "memo_repeated":
         template = ("(LET Wrap(a, b) == [i \\in {1, 2} |-> IF i = 1 THEN a ELSE b] "
                     "F == Wrap($0$, $1$) G == Wrap($2$, $3$) IN "
                     "F[1] + F[1] + G[1] + G[1])")
-        return _probe_node(template, [num1, div0, num2, oob], INT(2), tag)
+        return done(_probe_node(template, [n1, div0, n2, oob], INT(None), tag))
+    if name == "rec_receiver":
+        n7 = _literal("7", INT(7), lit=False)
+        if module:
+            return done(_probe_node("(R($0$))[\"b\"]", [n7], INT(42), tag))
+        template = ("(LET RECURSIVE R(_) R(n) == IF n = 0 THEN "
+                    "[a |-> [i \\in {1, 2} |-> IF i = 1 THEN 1 ELSE 1 \\div 0], b |-> 42] "
+                    "ELSE R(n - 1) IN (R($0$))[\"b\"])")
+        return done(_probe_node(template, [n7], INT(42), tag))
     strict = name == "lazy_fn_both"
-    prefix = "" if module else KEEP_LAZY_LET + (" Strict(f) == DOMAIN f" if strict else "") + " IN "
+    prefix = "" if module else KEEP_LAZY_LET + (" Strict(f) == (f = f)" if strict else "") + " IN "
     suffix = "" if module else ")"
+    z = _literal("0", INT(1))
     if name == "div_receiver":
-        body = "(Wrap($0$, $1$))[1]"; kids = [fn12, div0]; ty = INT(2)
+        body, kids, ty = "(LET z == $2$ IN (Wrap($0$, $1$))[1])", [fn12, div0, z], fn12.ty
     elif name == "div_strict":
-        body = "Wrap($0$, $1$)"; kids = [num1, div0]; ty = INT(2)
+        body, kids, ty = "(LET z == $2$ IN Wrap($0$, $1$))", [n1, div0, z], ("fcn", INT(2), INT(2), 2)
     elif name == "oob_receiver":
-        body = "(Wrap($0$, $1$))[1]"; kids = [num7, oob]; ty = INT(2)
+        body, kids, ty = "(LET z == $2$ IN (Wrap($0$, $1$))[1])", [nk, oob, z], INT(8)
     elif name == "oob_strict":
-        body = "Wrap($0$, $1$)"; kids = [num7, oob]; ty = INT(2)
+        body, kids, ty = "(LET z == $2$ IN Wrap($0$, $1$))", [nk, oob, z], ("fcn", INT(2), INT(2), 2)
     elif name == "cmp_receiver":
-        body = "(Wrap($0$, $1$))[1]"; kids = [num7, cmp_bad]; ty = INT(2)
+        body, kids, ty = "(LET z == $2$ IN (Wrap($0$, $1$))[1])", [nk, cmp_bad, z], INT(8)
     elif name == "cmp_strict":
-        body = "Wrap($0$, $1$)"; kids = [num7, cmp_bad]; ty = INT(2)
+        body, kids, ty = "(LET z == $2$ IN Wrap($0$, $1$))", [nk, cmp_bad, z], ("fcn", INT(2), INT(2), 2)
     elif name == "card_receiver":
-        body = "(Wrap($0$, $1$))[1]"; kids = [num7, card]; ty = INT(2)
+        body, kids, ty = "(LET z == $2$ IN (Wrap($0$, $1$))[1])", [nk, card, z], INT(8)
+    elif name == "card_strict":
+        body, kids, ty = "(LET z == $2$ IN Wrap($0$, $1$))", [n1, card, z], ("fcn", INT(2), INT(2), 2)
     else:  # lazy_fn_both
-        body = ("((Wrap($0$, $1$))[1] + (IF Strict(Wrap($2$, $3$)) = {1, 2} THEN 1 ELSE 0))")
-        kids = [num7, lazyfn, _literal("7", INT(2)), Node(P("[i \\in Int |-> i + 1]"), [], INFINITE_FN, lit=False)]
-        ty = INT(2)
-    return _probe_node(prefix + body + suffix, kids, ty, tag)
+        body = "((Wrap($0$, $1$))[1] + (IF Strict(Wrap($2$, $3$)) THEN 1 ELSE 0))"
+        kids, ty = [nk, partial, nk, partial], INT(9)
+    return done(_probe_node(prefix + body + suffix, kids, ty, tag))
 
 
-def totality_hoist(g, index):
+def totality_hoist(g, index, state=False):
     """Empty/non-enumerable bound mixing, partial filter predicates, and
-    loop-hoisting/short-circuit landmines."""
+    loop-hoisting/short-circuit landmines.
+
+    With `state=True`, finite safe leaf operands become inputs of a probe spec
+    and are replaced by state-variable references; otherwise they keep
+    `lit=True` so the expression lifter can bind them as state variables.
+    """
     name = TOTALITY_VARIANTS[index % len(TOTALITY_VARIANTS)]
     tag = "totality_and_hoist:" + name
-    # Keep structured subterms so shrinking can simplify the probe.
+    r = g.rng
+
+    def empty():
+        return _literal(r.choice(["{}", "{1} \\ {1}", "(1..0)"]), ("set", INT(1), 0), lit=True)
+
     if name == "empty_first_div":
-        kids = [_literal("{}", ("set", INT(1), 0), lit=False),
-                _literal("[Int -> {1}]", ("set", INFINITE_FN, 0), lit=False)]
-        return _probe_node(r"(\A x \in $0$, y \in $1$ : x = y)", kids, BOOL, tag)
+        inf = _literal("[Int -> {1}]", ("set", ("fcn", INT(), INT(1), 0), 0), lit=False)
+        return _probe(r"(\A x \in $0$, y \in $1$ : x = y)", [empty(), inf], BOOL, tag, state)
     if name == "empty_second_div":
-        kids = [_literal("[Int -> {1}]", ("set", INFINITE_FN, 0), lit=False),
-                _literal("{}", ("set", INT(1), 0), lit=False)]
-        return _probe_node(r"(\A x \in $0$, y \in $1$ : x = y)", kids, BOOL, tag)
+        inf = _literal("[Int -> {1}]", ("set", ("fcn", INT(), INT(1), 0), 0), lit=False)
+        return _probe(r"(\A x \in $0$, y \in $1$ : x = y)", [inf, empty()], BOOL, tag, state)
     if name == "empty_bounds_mixed":
-        empty = _literal("{}", ("set", INT(1), 0), lit=False)
-        kids = [empty,
-                _literal("({1} \\X [Int -> {1}])", ("set", ("tup", (INT(1), INFINITE_FN)), 0), lit=False),
-                _literal("{}", ("set", INT(1), 0), lit=False),
-                _literal("[a : {1}, b : [Int -> {1}]]", ("set", ("rec", (("a", ("set", INT(1), 1)), ("b", INFINITE_FN))), 0), lit=False),
-                _literal("[Nat -> {0, 1}]", ("set", INFINITE_FN, 0), lit=False)]
+        cross = _literal("({1} \\X [Int -> {1}])", ("set", ("tup", (INT(1), ("fcn", INT(), INT(1), 0))), 0), lit=False)
+        rec = _literal("[a : {1}, b : [Int -> {1}]]",
+                       ("set", ("rec", (("a", INT(1)), ("b", ("fcn", INT(), INT(1), 0)))), 0), lit=False)
+        nat = _literal("[Nat -> {0, 1}]", ("set", ("fcn", INT(), INT(1), 0), 0), lit=False)
+        kids = [empty(), cross, empty(), rec, nat]
         template = (r"((\A x \in $0$, y \in $1$ : x = y) /\ "
                     r"(\A x \in $2$, y \in $3$ : x = y) /\ "
                     r"(\E x \in 1..0, y \in $4$ : TRUE))")
-        return _probe_node(template, kids, BOOL, tag)
+        return _probe(template, kids, BOOL, tag, state)
     if name == "filter_partial":
-        kids = [_literal("10 \\div (y - 1)", INT(2), lit=False)]
-        return _probe_node(r"(2 \in {y \in {1, 2} : (y = 2) \/ ($0$ = 0)})", kids, BOOL, tag)
+        lo = r.choice([0, 1])
+        hi = lo + 1
+        kids = [_literal(str(hi), INT(2), lit=True),
+                _literal(f"{lo}..{hi}", ("set", INT(2), 2), lit=True),
+                _literal(str(lo), INT(2), lit=True)]
+        template = r"($0$ \in {y \in $1$ : (y = $0$) \/ (10 \div (y - $2$) = 0)})"
+        return _probe(template, kids, BOOL, tag, state)
     if name == "filter_nonbool":
-        kids = [_literal("1 + 1", INT(2), lit=False)]
-        return _probe_node(r"(2 \in {y \in {1, 2} : IF y = 2 THEN TRUE ELSE $0$})", kids, BOOL, tag)
+        lo = r.choice([0, 1])
+        hi = lo + 1
+        kids = [_literal(str(hi), INT(2), lit=True),
+                _literal(f"{lo}..{hi}", ("set", INT(2), 2), lit=True),
+                _literal("1 + 1", INT(2), lit=False)]
+        template = r"($0$ \in {y \in $1$ : IF y = $0$ THEN TRUE ELSE $2$})"
+        return _probe(template, kids, BOOL, tag, state)
     if name == "sibling_hoist":
-        kids = [_literal("10 \\div x", INT(2), lit=False)]
-        return _probe_node(r'(LET z == 0 IN (\E x \in {0} : ($0$) + (IF "a" = 1 THEN 1 ELSE 0) = 0))', kids, BOOL, tag)
+        zval = r.choice([0, 1, 2])
+        kids = [_literal(str(zval), INT(2), lit=True), _literal("10 \\div x", INT(None), lit=False)]
+        template = r"(LET z == $0$ IN (\E x \in {0} : ($1$) + (IF z = 0 THEN 0 ELSE 1) = 0))"
+        return _probe(template, kids, BOOL, tag, state)
     if name == "choose_hoist":
-        kids = [_literal("10 \\div z", INT(2), lit=False)]
-        return _probe_node(r"(LET z == 0 IN (CHOOSE x \in {1, 2} : (x = 3) /\ (\E y \in {1} : $0$ = y)) = 0)", kids, BOOL, tag)
+        kids = [_literal("0", INT(2), lit=True), _literal("10 \\div z", INT(None), lit=False)]
+        template = r"(LET z == $0$ IN (CHOOSE x \in {1, 2} : (x = 3) /\ (\E y \in {1} : $1$ = y)) = 0)"
+        return _probe(template, kids, BOOL, tag, state)
     if name == "def_sid_shortcircuit":
-        kids = [_literal("10 \\div v", INT(2), lit=False)]
-        return _probe_node(r"(LET v == 0 Helper == $0$ IN (v = 0) \/ (Helper > 1))", kids, BOOL, tag)
+        kids = [_literal("0", INT(2), lit=True), _literal("10 \\div v", INT(None), lit=False)]
+        template = r"(LET v == $0$ Helper == $1$ IN (v = 0) \/ (Helper > 1))"
+        return _probe(template, kids, BOOL, tag, state)
     if name == "filter_lazy":
-        kids = [_literal("10 \\div (y - 1)", INT(2), lit=False)]
-        return _probe_node(r"(2 \in {y \in Nat : (y = 2) \/ ($0$ = 0)})", kids, BOOL, tag)
+        kids = [_literal(str(r.randint(2, 4)), INT(4), lit=True)]
+        template = r"($0$ \in {y \in Nat : (y = $0$) \/ (10 \div (y - 1) = 0)})"
+        return _probe(template, kids, BOOL, tag, state)
+    raise ValueError(name)
+
+
+def value_parity(g, index, state=False):
+    """Reflexive container equality, subset/interval bounds, unselected
+    fields/components, and conditional EXCEPT totality probes (#700-#722)."""
+    name = VALUE_PARITY_VARIANTS[index % len(VALUE_PARITY_VARIANTS)]
+    tag = "value_parity:" + name
+    r = g.rng
+    if name == "reflexive_rec_tuple":
+        seq = _literal(r.choice(["<<1>>", "<<2>>"]), ("seq", INT(2), 2), lit=True)
+        template = ("(LET RECURSIVE R(_, _) R(v, S) == IF S = {} THEN v ELSE R(v, S \\ {CHOOSE y \\in S : TRUE}) IN "
+                    "(LET F == [i \\in {1} |-> $0$[2]] IN R(<<TRUE>>, {{<<F>>}})[1]))")
+        return _probe(template, [seq], BOOL, tag, state)
+    if name == "reflexive_let_tuple":
+        seq = _literal(r.choice(["<<1>>", "<<2>>"]), ("seq", INT(2), 2), lit=True)
+        template = ("(LET F == [i \\in {1} |-> $0$[2]] IN "
+                    "(LET t == <<F>> IN IF t = t THEN <<TRUE>> ELSE <<FALSE>>)[1])")
+        return _probe(template, [seq], BOOL, tag, state)
+    if name == "subset_interval_huge":
+        lo = r.choice([0, 1])
+        neg = r.choice([-1, 0])
+        kids = [_literal(str(lo), INT(2), lit=True),
+                _literal(str(INT_MAX), INT(INT_MAX), lit=True),
+                _literal(f"({neg})" if neg < 0 else "0", INT(2), lit=True),
+                _literal(str(INT_MAX), INT(INT_MAX), lit=True)]
+        template = r"(($0$..$1$) \subseteq ($2$..$3$))"
+        return _probe(template, kids, BOOL, tag, state)
+    if name == "subset_partial_filter":
+        m = r.randint(1, 3)
+        kids = [_literal(f"{{{m}}}", ("set", INT(4), 1), lit=True),
+                _literal("0", INT(2), lit=True),
+                _literal("{}", ("set", INT(2), 0), lit=True)]
+        template = r"((SUBSET {k \in SUBSET $0$ : IF k = {} THEN TRUE ELSE 1 \div $1$ = 0}) \subseteq (SUBSET $2$))"
+        return _probe(template, kids, BOOL, tag, state)
+    if name in ("lazy_fcn_field", "lazy_fcn_field_total"):
+        pool = r.choice(['{"a", "b"}', '{"b", "c"}'])
+        kids = [_literal(pool, ("set", STR, 2), lit=True)]
+        else_value = "<<0>>" if name.endswith("_total") else "1 \\div 0"
+        template = (r'((([k \in $0$ |-> IF k = "b" THEN <<42>> ELSE ' + else_value
+                    + r']).b)[1] = 42)')
+        return _probe(template, kids, BOOL, tag, state)
+    if name == "record_unselected_field":
+        kids = [_literal(str(r.randint(1, 4)), INT(4), lit=True)]
+        template = r'([a |-> {$0$, "s"}, b |-> 42]).b'
+        return _probe(template, kids, INT(42), tag, state)
+    if name == "seq_non_set":
+        kids = [_literal("42", INT(42), lit=True)]
+        return _probe(r"(<<>> \in Seq($0$))", kids, BOOL, tag, state)
+    if name == "record_set_non_set":
+        kids = [_literal("42", INT(42), lit=True)]
+        return _probe(r"([a |-> 1] \in [z : $0$])", kids, BOOL, tag, state)
+    if name == "multi_use_let_shortcircuit":
+        kids = [_literal("0", INT(2), lit=True)]
+        template = r"(LET v == $0$ IN LET L == 10 \div v IN (v = 0) \/ (L + L > 0))"
+        return _probe(template, kids, BOOL, tag, state)
+    if name == "conditional_except_absent":
+        kids = [_literal("0", INT(2), lit=True)]
+        template = r"(LET Bad == <<1 \div $0$>> IN [<<>> EXCEPT ![1] = Bad[1]] = <<>>)"
+        return _probe(template, kids, BOOL, tag, state)
     raise ValueError(name)
 
 
