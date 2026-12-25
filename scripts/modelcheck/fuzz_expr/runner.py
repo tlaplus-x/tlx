@@ -94,14 +94,23 @@ class Runner:
             nxt = start
             while nxt in res:
                 nxt += 1
+            msg = norm_error(out)
+            if kind != "tlc" and msg is not None and rc == 0:
+                if nxt >= len(exprs):
+                    nxt = len(exprs) - 1
+                    res.pop(nxt, None)
+                res[nxt] = ("infrastructure", "error reported with exit 0: " + msg[:300], rc)
+                start = nxt + 1
+                continue
             if nxt >= len(exprs):
+                if kind != "tlc" and rc != 0:
+                    res[len(exprs) - 1] = ("infrastructure", f"success output with exit {rc}", rc)
                 break
             if "@@TIMEOUT@@" in out:
                 res[nxt] = ("timeout", "")
             elif "Parsing or semantic analysis failed" in out or "*** Errors:" in out:
                 raise SystemExit(f"{kind}: the generated spec does not parse ({d}):\n{out[-2000:]}")
             else:
-                msg = norm_error(out)
                 if msg is None or rc < 0:
                     res[nxt] = ("infrastructure", "missing output or abnormal exit: " + out[-300:], rc)
                 else:
@@ -124,20 +133,36 @@ class Runner:
             return
         out, rc, lines = self.state_run(mode, [items[i] for i in idx], pool_line, tag)
         expect_err = len(idx) == 1 and items[idx[0]][2] is None
-        if rc == 0 and "Model checking completed. No error has been found." in out:
+        success = "Model checking completed. No error has been found." in out
+        error = state_error(out)
+        if len(idx) == 1 and rc == 0 and error is not None:
+            res[idx[0]] = "error reported with exit 0: " + error[:200]
+            return
+        if len(idx) == 1 and rc > 0 and success and error is None:
+            res[idx[0]] = f"success reported with exit {rc}"
+            return
+        if rc == 0 and success and error is None:
             for i in idx:
                 res[i] = "expected an error, got none" if items[i][2] is None else None
             return
         if expect_err:
-            msg = state_error(out)
-            iout, _, _ = self.state_run("interp", [items[idx[0]]], pool_line, tag)
+            msg = error
+            iout, irc, _ = self.state_run("interp", [items[idx[0]]], pool_line, tag)
             want = state_error(iout)
+            if irc == 0 and want is not None:
+                res[idx[0]] = "interp error reported with exit 0: " + want[:200]
+                return
+            if irc > 0 and want is None and "Model checking completed. No error has been found." in iout:
+                res[idx[0]] = f"interp success reported with exit {irc}"
+                return
             if "TLX_PARANOID" in out:
                 res[idx[0]] = "paranoid: " + paranoid_text(out)
             elif rc < 0:
                 res[idx[0]] = "abnormal exit: " + out[-300:]
             elif msg is None:
                 res[idx[0]] = "no error: " + out[-300:]
+            elif want is not None and tier_exit_mismatch(rc, irc):
+                res[idx[0]] = f"exit code differs from interpreter: {rc} vs {irc}"
             elif compare_contract({"result": "error" if want is not None else "success"},
                                   {"result": "error"}).differs:
                 res[idx[0]] = f"error-vs-value: {msg!r} vs interpreter {iout[-300:]!r}"
@@ -151,6 +176,9 @@ class Runner:
             if state_error(out) is not None:
                 iout, irc, _ = self.state_run("interp", [items[idx[0]]], pool_line, tag)
                 if irc >= 0 and irc != 101 and state_error(iout) is not None and "TLX_PARANOID" not in iout and "@@TIMEOUT@@" not in iout:
+                    if tier_exit_mismatch(rc, irc):
+                        res[idx[0]] = f"exit code differs from interpreter: {rc} vs {irc}"
+                        return
                     res[idx[0]] = None
                     return
         # Attribute the failure to one expression if possible.
@@ -200,6 +228,22 @@ class Runner:
         if not self.args.keep and rc == 0:
             shutil.rmtree(d, ignore_errors=True)
         return out, rc, lines
+
+
+# TLC/tlx violation exit statuses (ASSUME false / deadlock / invariant /
+# liveness or action property). They name a verdict rather than a process
+# error class, and a tier mismatch is reported by the expression comparison;
+# process failure classes (0, 14, 75, 76, 77, 150, 151, 255) must match exactly.
+_VERDICT_EXITS = frozenset((10, 11, 12, 13))
+
+
+def tier_exit_mismatch(compiled, interp):
+    """Whether two tlx tiers disagree on a process failure exit status."""
+    if compiled is None or interp is None or compiled < 0 or interp < 0:
+        return False
+    if compiled in _VERDICT_EXITS and interp in _VERDICT_EXITS:
+        return False
+    return compiled != interp
 
 
 def state_error(out):

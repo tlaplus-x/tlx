@@ -5,11 +5,14 @@ import contextlib, io, json, os, re, subprocess, sys, tarfile, tempfile, unittes
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import bench, corpus, coverage, difftest, spectest, tlcsuite, tlxlib, verify, verify_compare
+import bench, contract, corpus, coverage, difftest, spectest, tlc, tlcsuite, tlxlib, tracecheck, verify, verify_compare
 from benchmarking import report as bench_report
 from benchmarking import runner
 from modelcheck import external_fetch, manifest
 from modelcheck.fuzz_expr import runner as fuzz_runner
+from modelcheck.fuzz_spec import generation as fs_generation
+from modelcheck.fuzz_spec import judgment as fs_judgment
+from modelcheck.fuzz_spec import runner as fs_runner
 
 
 def table_cells(line):
@@ -1031,6 +1034,286 @@ class NativeCRequirement(unittest.TestCase):
 
     def test_accepts_a_native_run(self):
         self.assertIsNone(spectest.native_missing("compile: native code: 4/4 actions, 1/1 invariants, Init\n4 states generated\n"))
+
+
+class FuzzJudgmentGuards(unittest.TestCase):
+    """HARNESS-11 refusal and passing-control fixtures for the fuzz judgments."""
+
+    RUNTIME_ERROR = {"result": "error", "error_class": "runtime", "distinct": 5, "generated": 5,
+                     "depth": 2, "exit": 75, "trace": [], "lasso": ([], None)}
+    SAFETY = {"result": "safety failure", "violated": "Inv", "distinct": 5, "generated": 5,
+              "depth": 2, "exit": 12, "out": "", "trace": [("1: <Initial predicate>", "/\\ x = 0")],
+              "lasso": ([[("x", "0")]], None)}
+
+    def test_w4_racing_error_validates_traces_and_refuses_startup_or_deadlock(self):
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "S.cfg"), "w") as f:
+                f.write("SPECIFICATION Spec\nINVARIANT Inv\n")
+            with open(os.path.join(root, "Dead.cfg"), "w") as f:
+                f.write("SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n")
+            with patch.object(tracecheck, "check_against", return_value=("invalid", "bad step")) as check:
+                diffs, _ = fs_judgment.judge(root, "S", self.RUNTIME_ERROR, self.SAFETY, 4, {})
+            self.assertEqual(diffs, ["trace"])
+            self.assertEqual(check.call_args.args[3], "safety failure")
+            self.assertEqual(check.call_args.args[5], ["Inv"])
+            self.assertIsNone(check.call_args.args[6])
+            with patch.object(tracecheck, "check_against", return_value=("valid", "")) as check:
+                diffs, note = fs_judgment.judge(root, "S", self.RUNTIME_ERROR, self.SAFETY, 4, {})
+            self.assertEqual(diffs, [])
+            self.assertEqual(note, "trace differs, valid")
+            check.assert_called_once()
+
+            startup = tlc.parse("Error: Temporal formula is a tautology (its negation is unsatisfiable).\n", 0, 77)
+            with patch.object(tracecheck, "check_against") as check:
+                diffs, _ = fs_judgment.judge(root, "S", startup, self.SAFETY, 4, {})
+            self.assertIn("result", diffs)
+            check.assert_not_called()
+
+            dead = {**self.SAFETY, "result": "deadlock", "violated": None, "exit": 11}
+            with patch.object(tracecheck, "check_against", return_value=("valid", "")):
+                diffs, _ = fs_judgment.judge(root, "Dead", self.RUNTIME_ERROR, dead, 4, {})
+            self.assertIn("result", diffs)
+            with patch.object(tracecheck, "check_against", return_value=("valid", "")):
+                diffs, _ = fs_judgment.judge(root, "S", self.RUNTIME_ERROR, dead, 4, {})
+            self.assertEqual(diffs, [])
+
+            post = {**self.SAFETY, "result": "postcondition failure", "violated": "Post", "exit": 10}
+            self.assertIn("result", fs_judgment.judge(root, "S", self.RUNTIME_ERROR, post, 4, {})[0])
+
+    def test_runtime_error_does_not_match_startup_rejection(self):
+        taut = tlc.parse("Error: Temporal formula is a tautology (its negation is unsatisfiable).\n", 0, 77)
+        trivial = tlc.parse("@!@!@STARTMSG 2237:1 @!@!@\nThe spec is trivially false because Sane is false.\n@!@!@ENDMSG 2237 @!@!@\n", 0, 151)
+        runtime = {"result": "error", "exit": 75, "out": "Error: The second argument of \\div is 0.\n"}
+        for want in (taut, trivial):
+            with self.subTest(kind=want["error_class"]):
+                diffs, _ = fs_judgment.judge("", "S", want, runtime, 1, {})
+                self.assertIn("error_class", diffs)
+                control = {"result": "error", "exit": want["exit"], "error_class": want["error_class"],
+                           "out": "Error: same startup rejection.\n"}
+                self.assertEqual(fs_judgment.judge("", "S", want, control, 1, {})[0], [])
+        leak = tlc.parse("@!@!@STARTMSG 2102:1 @!@!@\nIn evaluation, the identifier x is either undefined or not an operator.\n"
+                         "While working on the initial state:\n/\\ x = 0\n@!@!@ENDMSG 2102 @!@!@\n", 0, 151)
+        self.assertEqual(leak["error_class"], "runtime")
+        self.assertEqual(fs_judgment.judge("", "S", leak, runtime, 1, {})[0], [])
+
+    def test_exit_code_sanity_and_interp_failure(self):
+        want_ok = {"result": "success", "exit": 0, "distinct": 2, "generated": 2, "depth": 1}
+        error_zero = {"result": "error", "exit": 0, "out": "Error: boom\n"}
+        self.assertIn("result", fs_judgment.judge("", "S", want_ok, error_zero, 1, {})[0])
+        want_err = {"result": "error", "exit": 75, "error_class": "runtime", "distinct": None}
+        same_error_zero = {"result": "error", "exit": 0, "out": "Error: boom\n"}
+        self.assertIn("exit", fs_judgment.judge("", "S", want_err, same_error_zero, 1, {})[0])
+        success_nonzero = {**want_ok, "exit": 7, "out": "Model checking completed. No error has been found.\n"}
+        self.assertIn("exit", fs_judgment.judge("", "S", want_ok, success_nonzero, 1, {})[0])
+        control = {"result": "error", "exit": 75, "out": "Error: boom\n"}
+        self.assertEqual(fs_judgment.judge("", "S", want_err, control, 1, {})[0], [])
+
+        spec = fs_generation.SpecGen(17, 3).spec()
+        spec.symmetry = None
+        want = {"result": "error", "error_class": "runtime", "exit": 75, "distinct": 2,
+                "generated": 2, "depth": 1, "trace": [], "lasso": ([], None), "violated": None}
+        err_out = "Error: The second argument of \\div is 0.\n"
+
+        def got(exit_code):
+            return {"result": "error", "exit": exit_code, "out": err_out, "distinct": 2,
+                    "generated": 2, "depth": 1, "trace": [], "lasso": ([], None),
+                    "violated": None, "wall": 0.1}
+
+        with tempfile.TemporaryDirectory() as work:
+            runner_obj = fs_runner.Runner(None, "tlx", work)
+            with patch.object(fs_runner, "run_tlx", side_effect=[got(75), got(255)]), \
+                 patch.object(fs_runner, "run_tlc", return_value=("TLC", 0, 0.1)), \
+                 patch.object(fs_runner, "must", return_value=want), \
+                 patch.object(fs_runner, "symmetry_ok", return_value=True):
+                res = runner_obj.check(spec, work, ["interp", "compile"], tlc_out="TLC")
+            self.assertEqual(res["status"], "fail")
+            self.assertIn("exit", res["modes"]["compile"]["diffs"])
+            self.assertIn("differs from interp", res["modes"]["compile"]["note"])
+            runner_obj = fs_runner.Runner(None, "tlx", work)
+            with patch.object(fs_runner, "run_tlx", side_effect=[got(75), got(75)]), \
+                 patch.object(fs_runner, "run_tlc", return_value=("TLC", 0, 0.1)), \
+                 patch.object(fs_runner, "must", return_value=want), \
+                 patch.object(fs_runner, "symmetry_ok", return_value=True):
+                res = runner_obj.check(spec, work, ["interp", "compile"], tlc_out="TLC")
+            self.assertEqual(res["status"], "pass")
+
+    def test_racing_violation_requires_complete_valid_trace(self):
+        tlc_out = ("Error: Attempted to apply function outside its domain.\n"
+                   "2 states generated, 2 distinct states found, 0 states left on queue.\n"
+                   "The depth of the complete state graph search is 2.\n")
+        tlx_empty = ("Error: Invariant Inv is violated.\n"
+                     "2 states generated, 2 distinct states found, 0 states left on queue.\n"
+                     "The depth of the complete state graph search is 2.\n")
+        want = tracecheck.must(tlc_out, 75)
+        got = tracecheck.must(tlx_empty, 12)
+        self.assertEqual((got["result"], got["trace"], got["lasso"]), ("safety failure", [], ([], None)))
+        with tempfile.TemporaryDirectory() as work:
+            runner = fs_runner.Runner(None, "tlx", work)
+            diffs, note = runner.compare(work, "S", want, got, 4)
+        self.assertIn("trace", diffs)
+        self.assertIn("no counterexample trace", note)
+        # A missing liveness loop is refused structurally too.
+        live_out = ("Error: Temporal property Prop was violated.\n"
+                    "2 states generated, 2 distinct states found, 0 states left on queue.\n"
+                    "The depth of the complete state graph search is 2.\n")
+        live_want = tracecheck.must(tlc_out, 75)
+        live = tracecheck.must(live_out, 13)
+        self.assertEqual((live["result"], live["violated"], live["lasso"]), ("liveness failure", "Prop", ([], None)))
+        with tempfile.TemporaryDirectory() as work:
+            runner = fs_runner.Runner(None, "tlx", work)
+            diffs, note = runner.compare(work, "S", live_want, live, 4)
+        self.assertIn("trace", diffs)
+        self.assertIn("no counterexample trace", note)
+        # A structurally complete trace still needs TLC's verdict (unchecked is not valid).
+        with tempfile.TemporaryDirectory() as work:
+            with open(os.path.join(work, "S.tla"), "w") as f:
+                f.write("---- MODULE S ----\nVARIABLE x\nInit == x = 0\nNext == x' = 0\n====\n")
+            with open(os.path.join(work, "S.cfg"), "w") as f:
+                f.write("INIT Init\nNEXT Next\nINVARIANT Inv\n")
+            complete = {**got, "lasso": ([[("x", "0")]], None)}
+            runner = fs_runner.Runner(None, "tlx", work)
+            with patch.object(tracecheck, "java_available", return_value=False):
+                diffs, note = runner.compare(work, "S", want, complete, 4)
+        self.assertIn("trace", diffs)
+        self.assertIn("unchecked", note)
+        # Passing control: a TLC-validated trace is accepted.
+        malformed = {**live, "lasso": ([[("x", "0")]], None)}
+        with tempfile.TemporaryDirectory() as work:
+            with open(os.path.join(work, "S.cfg"), "w") as f:
+                f.write("SPECIFICATION Spec\nPROPERTY Prop\n")
+            runner = fs_runner.Runner(None, "tlx", work)
+            with patch.object(tracecheck, "check_against", return_value=("valid", "")):
+                diffs, _ = runner.compare(work, "S", live_want, malformed, 4)
+        self.assertIn("trace", diffs)  # liveness loop missing is rejected before the checker
+        with tempfile.TemporaryDirectory() as work:
+            with open(os.path.join(work, "S.cfg"), "w") as f:
+                f.write("SPECIFICATION Spec\nPROPERTY Prop\n")
+            runner = fs_runner.Runner(None, "tlx", work)
+            looped = {**live, "lasso": ([[("x", "0")]], 1)}
+            with patch.object(tracecheck, "check_against", return_value=("valid", "")):
+                diffs, _ = runner.compare(work, "S", live_want, looped, 4)
+        self.assertEqual(diffs, [])
+
+    def test_disabled_deadlock_and_exit_inconsistency_are_not_rescued_by_fallback(self):
+        want_err = {**self.RUNTIME_ERROR}
+        deadlock = {**self.SAFETY, "result": "deadlock", "violated": None, "exit": 11}
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "Off.cfg"), "w") as f:
+                f.write("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n")
+            with open(os.path.join(root, "On.cfg"), "w") as f:
+                f.write("INIT Init\nNEXT Next\nCHECK_DEADLOCK TRUE\n")
+            runner = fs_runner.Runner(None, "tlx", root)
+            with patch.object(tracecheck, "check", return_value=("valid", "")) as check:
+                diffs, note = runner.compare(root, "Off", want_err, deadlock, 4)
+            self.assertIn("result", diffs)
+            check.assert_not_called()
+            with patch.object(tracecheck, "check", return_value=("valid", "")) as check:
+                diffs, _ = runner.compare(root, "On", want_err, deadlock, 4)
+            self.assertEqual(diffs, [])
+            check.assert_called_once()
+
+            # A safety-vs-deadlock fallback is also refused when deadlocks are off.
+            want_safety = {**self.SAFETY}
+            got_dead = {**deadlock, "distinct": 5, "generated": 5, "depth": 2}
+            with patch.object(tracecheck, "check", return_value=("valid", "")) as check:
+                diffs, _ = runner.compare(root, "Off", want_safety, got_dead, 4)
+            self.assertIn("result", diffs)
+            check.assert_not_called()
+            with patch.object(tracecheck, "check", return_value=("valid", "")) as check:
+                diffs, _ = runner.compare(root, "On", want_safety, got_dead, 4)
+            self.assertEqual(diffs, [])
+            check.assert_called_once()
+
+            # An exit status that contradicts the reported result is terminal:
+            # the same-level fallback must not clear it.
+            got_exit0 = {**self.SAFETY, "result": "property failure", "violated": "AP",
+                         "exit": 0, "distinct": 5, "generated": 5, "depth": 2}
+            want_safety_counts = {**self.SAFETY, "depth": 2}
+            with patch.object(tracecheck, "check", return_value=("valid", "")) as check:
+                diffs, note = runner.compare(root, "On", want_safety_counts, got_exit0, 4)
+            self.assertIn("result", diffs)
+            check.assert_not_called()
+
+    def test_pre_init_rejection_rejects_explored_errors_and_keeps_d27_d39_controls(self):
+        with open(os.path.join(tlxlib.ROOT, "tests", "fuzz", "specs", "tlc", "FzConstTemporalError.out")) as f:
+            startup_out = f.read()
+        with open(os.path.join(tlxlib.ROOT, "tests", "specs", "tlc", "LF7.out")) as f:
+            lf7 = f.read().split("\n", 1)[1]
+        want = tracecheck.must(startup_out, 255)
+        got = tracecheck.must(lf7, 255)
+        self.assertEqual((want["result"], got["result"], want["distinct"], got["distinct"]),
+                         ("error", "error", None, 1))
+        with tempfile.TemporaryDirectory() as work:
+            runner = fs_runner.Runner(None, "tlx", work)
+            diffs, _ = runner.compare(work, "FzConstTemporalError", want, got, 1, tlc_out=startup_out)
+            self.assertIn("pre_init", diffs)
+            same = tracecheck.must(startup_out, 255)
+            same_diffs, _ = runner.compare(work, "FzConstTemporalError", want, same, 1, tlc_out=startup_out)
+            self.assertEqual(same_diffs, [])
+        # D-27 (leaked 2280 after initial states) and D-39 (successor-invariant
+        # replay after the initial states) remain matching runtime errors.
+        d27 = ("@!@!@STARTMSG 2102:1 @!@!@\nIn evaluation, the identifier x is either undefined or not an operator.\n"
+               "While working on the initial state:\n/\\ x = 0\n@!@!@ENDMSG 2102 @!@!@\n"
+               "1 states generated, 1 distinct states found, 1 states left on queue.\n")
+        d27_got = ("Error: Evaluating liveness predicate failed.\n"
+                   "1 states generated, 1 distinct states found, 1 states left on queue.\n")
+        self.assertFalse(contract.compare(tlc.parse(d27, 0, 151), tlc.parse(d27_got, 0, 255)).differs)
+        d39 = ("Computing initial states...\nFinished computing initial states: 1 distinct state generated.\n"
+               "Error: Evaluating invariant Inv failed.\n2 states generated, 2 distinct states found, 0 states left on queue.\n")
+        d39_got = ("Error: Evaluating invariant Inv failed.\n"
+                   "2 states generated, 2 distinct states found, 0 states left on queue.\n")
+        self.assertFalse(contract.compare(tlc.parse(d39, 0, 75), tlc.parse(d39_got, 0, 76)).differs)
+
+    def test_simulation_error_overtakes_only_early_stopping_bfs_oracles(self):
+        got = {"result": "error", "exit": 75, "out": "Error: division by zero\n"}
+        for result, exit_code, expected in (
+            ("liveness failure", 13, ["result"]),
+            ("deadlock", 11, ["result"]),
+            ("success", 0, ["result"]),
+            ("safety failure", 12, []),
+            ("property failure", 13, []),
+            ("init property failure", 13, []),
+            ("error", 75, []),
+        ):
+            with self.subTest(result=result):
+                want = {"result": result, "violated": "Inv", "distinct": 3, "generated": 5,
+                        "depth": 2, "exit": exit_code}
+                self.assertEqual(fs_judgment.judge("", "S", want, got, 1, {}, mode="simulate")[0],
+                                 expected)
+
+    def test_mode_variants_cover_default_interp_no_native_and_prerun_reuse(self):
+        names = [f"F1_{i}" for i in range(128)]
+        default_flags = {tuple(fs_runner.mode_variant(n, "default")[0]) for n in names}
+        self.assertEqual(default_flags, {("-compile",), ("-interp",)})
+        paranoid = [fs_runner.mode_variant(n, "paranoid")[1] for n in names]
+        self.assertIn({"TLX_PARANOID": "1", "TLX_NO_NATIVE": "1"}, paranoid)
+        w4_compile = [fs_runner.mode_variant(n, "w4") for n in names]
+        self.assertTrue(any(flags == ["-compile"] and env == {"TLX_PRERUN_REUSE": "0"}
+                            for flags, env, _ in w4_compile))
+        self.assertTrue(any(flags == [] and env == {} for flags, env, _ in w4_compile))
+        recover_compile = [env for flags, env, _ in (fs_runner.mode_variant(n, "recover") for n in names)
+                           if flags == ["-compile"]]
+        self.assertTrue(recover_compile)
+        self.assertTrue(all(env == {"TLX_PRERUN_REUSE": "0"} for env in recover_compile))
+
+    def test_fuzz_expr_exit_sanity_and_tier_parity(self):
+        err = "Error: Attempted to apply function outside its domain"
+        success = "Model checking completed. No error has been found.\n"
+        runner_obj = fuzz_runner.Runner(None, "/nonexistent")
+        with patch.object(runner_obj, "state_run", side_effect=[(err, 255, {}), (err, 75, {})]):
+            self.assertIn("exit code differs", runner_obj.eval_state("compile", [(None, "inv", None, 1)], "")[0])
+        with patch.object(runner_obj, "state_run", side_effect=[(err, 75, {}), (err, 75, {})]):
+            self.assertIsNone(runner_obj.eval_state("compile", [(None, "inv", None, 1)], "")[0])
+        with patch.object(runner_obj, "state_run", side_effect=[(err, 0, {})]):
+            self.assertIn("error reported with exit 0",
+                          runner_obj.eval_state("compile", [(None, "inv", None, 1)], "")[0])
+        with patch.object(runner_obj, "state_run", side_effect=[(success, 7, {})]):
+            self.assertIn("success reported with exit 7",
+                          runner_obj.eval_state("compile", [(None, "inv", "TRUE", 1)], "")[0])
+        with tempfile.TemporaryDirectory() as work:
+            const_runner = fuzz_runner.Runner(SimpleNamespace(keep=False), work)
+            with patch.object(const_runner, "run", return_value=("Error: boom\n", 0)):
+                self.assertEqual(const_runner.eval_const("interp", ["1"], "")[0][0], "infrastructure")
 
 
 if __name__ == "__main__":

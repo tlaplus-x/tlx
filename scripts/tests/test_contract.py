@@ -116,6 +116,107 @@ class ContractTests(unittest.TestCase):
         self.assertIn('violated', contract.compare(want, {**want, 'violated': '__DebuggerExpr__abc'}).differs)
 
 
+class ErrorClassTests(unittest.TestCase):
+    def test_parse_classifies_startup_and_runtime_failures(self):
+        cases = [
+            ("@!@!@STARTMSG 2253:1 @!@!@\nTemporal formula is a tautology (its negation is unsatisfiable).\n@!@!@ENDMSG 2253 @!@!@\n",
+             77, "tautology"),
+            ("@!@!@STARTMSG 2237:1 @!@!@\nThe spec is trivially false because Sane is false.\n@!@!@ENDMSG 2237 @!@!@\n",
+             151, "config"),
+            ("@!@!@STARTMSG 2104:1 @!@!@\nAssumption line 6, col 8 to line 6, col 12 of module K3 is false.\n@!@!@ENDMSG 2104 @!@!@\n",
+             10, "assume"),
+            ("Semantic errors:\nUnknown operator: `L'.\nError: Parsing or semantic analysis failed.\n", 150, "sany"),
+            ("Error: The first argument of Assert evaluated to FALSE; the second argument was:\n\"boom\"\n", 14, "assert"),
+            ("Error: The second argument of \\div is 0.\n", 75, "runtime"),
+            ("Error: Evaluating invariant Inv failed.\n", 76, "runtime"),
+        ]
+        for out, exit_code, expected in cases:
+            with self.subTest(expected=expected, exit_code=exit_code):
+                parsed = tlc.parse(out, 0, exit_code)
+                self.assertEqual(parsed["result"], "error")
+                self.assertEqual(parsed["error_class"], expected)
+
+    def test_d27_initial_replay_leak_is_runtime_not_config_or_sany(self):
+        leak = ("@!@!@STARTMSG 2102:1 @!@!@\n"
+                "In evaluation, the identifier x is either undefined or not an operator.\n"
+                "While working on the initial state:\n/\\ x = 0\n@!@!@ENDMSG 2102 @!@!@\n")
+        for exit_code in (150, 151):
+            parsed = tlc.parse(leak, 0, exit_code)
+            self.assertEqual(parsed["result"], "error")
+            self.assertEqual(parsed["error_class"], "runtime")
+        # A real `<-` substitution error still wraps 2280 inside 2281: config.
+        subst = ("@!@!@STARTMSG 2281:1 @!@!@\nThe configuration file substitutes constant A with "
+                 "non-constant D - specifically: @!@!@STARTMSG 2280:0 @!@!@\n"
+                 "In evaluation, the identifier v is either undefined or not an operator.\n"
+                 "@!@!@ENDMSG 2280 @!@!@\n@!@!@ENDMSG 2281 @!@!@\n")
+        self.assertEqual(tlc.parse(subst, 0, 151)["error_class"], "config")
+        # A successor invariant evaluation error (D-39) stays runtime for 75/76/255.
+        d39 = "Error: Evaluating invariant Inv failed.\nThe second argument of \\div is 0.\n"
+        for exit_code in (75, 76, 255):
+            self.assertEqual(tlc.parse(d39, 0, exit_code)["error_class"], "runtime")
+
+    def test_pre_init_evidence_is_separate_from_error_class(self):
+        startup = ("@!@!@STARTMSG 1000:1 @!@!@\nTLC threw an unexpected exception.\n"
+                   "This was probably caused by an error in the spec or model.\n"
+                   "The exception was a java.lang.RuntimeException\n"
+                   ": Attempted to apply function to argument 1, which is not in the domain.\n"
+                   "@!@!@ENDMSG 1000 @!@!@\n")
+        explored = ("Computing initial states...\n"
+                    "Error: The second argument of \\div is 0.\n"
+                    "1 states generated, 1 distinct states found, 0 states left on queue.\n"
+                    "The depth of the complete state graph search is 1.\n")
+        want = tlc.parse(startup, 0, 255)
+        got = tlc.parse(explored, 0, 255)
+        self.assertEqual((want["result"], want["error_class"], want["pre_init"]),
+                         ("error", "runtime", True))
+        self.assertEqual((got["result"], got["error_class"], got["pre_init"]),
+                         ("error", "runtime", False))
+        self.assertIn("pre_init", contract.compare(want, got).differs)
+        same = tlc.parse(startup, 0, 255)
+        self.assertFalse(contract.compare(want, same).differs)
+
+        leak = ("@!@!@STARTMSG 2102:1 @!@!@\nIn evaluation, the identifier x is either undefined or not an operator.\n"
+                "While working on the initial state:\n/\\ x = 0\n@!@!@ENDMSG 2102 @!@!@\n")
+        parsed = tlc.parse(leak, 0, 151)
+        self.assertEqual((parsed["error_class"], parsed["pre_init"]), ("runtime", False))
+        d39 = ("Computing initial states...\nFinished computing initial states: 1 distinct state generated.\n"
+               "Error: Evaluating invariant Inv failed.\n2 states generated, 2 distinct states found, 0 states left on queue.\n")
+        parsed = tlc.parse(d39, 0, 75)
+        self.assertEqual((parsed["error_class"], parsed["pre_init"]), ("runtime", False))
+
+    def test_error_class_mismatch_is_a_difference(self):
+        taut = tlc.parse("Error: Temporal formula is a tautology (its negation is unsatisfiable).\n", 0, 77)
+        runtime = tlc.parse("Error: The second argument of \\div is 0.\n", 0, 75)
+        c = contract.compare(taut, runtime)
+        self.assertIn("error_class", c.differs)
+        same = contract.compare(runtime, tlc.parse("Error: Attempted to apply function outside its domain.\n", 0, 255))
+        self.assertFalse(same.differs)
+        # Synthetic results without error_class keep the old result-only comparison.
+        self.assertFalse(contract.compare({"result": "error"}, {"result": "error"}).differs)
+
+    def test_racing_error_excludes_startup_postcondition_and_disabled_deadlock(self):
+        want = {"result": "error", "error_class": "runtime", "distinct": 5, "generated": 5, "depth": 2, "exit": 75}
+        def violation(kind, violated="Inv"):
+            return {"result": kind, "violated": violated, "distinct": 5, "generated": 5, "depth": 2,
+                    "trace": [], "exit": 12}
+        for kind in ("safety failure", "deadlock", "liveness failure", "property failure"):
+            got = violation(kind)
+            if kind == "deadlock":
+                got["violated"] = None
+            self.assertEqual(contract.compare(want, got, workers=4).differs, [], kind)
+        self.assertIn("result", contract.compare(want, violation("postcondition failure"), workers=4).differs)
+        self.assertIn("result", contract.compare(
+            {**want, "distinct": None, "generated": None}, violation("safety failure"), workers=4).differs)
+        startup = {**want, "error_class": "tautology", "exit": 77, "distinct": None, "generated": None}
+        self.assertIn("result", contract.compare(startup, violation("safety failure"), workers=4).differs)
+        dead = violation("deadlock")
+        dead["violated"] = None
+        self.assertFalse(contract.compare(want, dead, workers=4, check_deadlock=True).differs)
+        self.assertIn("result", contract.compare(want, dead, workers=4, check_deadlock=False).differs)
+        self.assertFalse(contract.is_startup_error(want))
+        self.assertTrue(contract.is_startup_error(startup))
+
+
 class VocabularyTests(unittest.TestCase):
     """The shared acceptance vocabulary (HARNESS-05/21): golden counts and the
     refusal rule the auxiliary drivers exit on."""

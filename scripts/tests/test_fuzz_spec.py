@@ -697,7 +697,7 @@ class Comparison(unittest.TestCase):
             self.assertEqual(fs_runner.mode_variant(name, "paranoid")[1]["TLX_PARANOID"], "1")
             self.assertEqual(fs_runner.mode_variant(name, "compile"), (["-compile"], {"TLX_PRERUN_REUSE": "0"}, 1))
             dflags, denv, dworkers = fs_runner.mode_variant(name, "default")
-            self.assertIn(dflags, ([], ["-compile"]))
+            self.assertIn(dflags, (["-interp"], ["-compile"]))
             self.assertEqual(denv, {"TLX_PARANOID": "1", "TLX_SYMMETRY_PARANOID": "1"})
             self.assertEqual(dworkers, 1)
             sflags, senv, sworkers = fs_runner.mode_variant(name, "simulate")
@@ -713,7 +713,7 @@ class Comparison(unittest.TestCase):
         self.assertIn({"TLX_PARANOID": "1"}, paranoid_envs)
 
         default_flags = {tuple(fs_runner.mode_variant(f"F1_{i}", "default")[0]) for i in range(64)}
-        self.assertEqual(default_flags, {(), ("-compile",)})
+        self.assertEqual(default_flags, {("-interp",), ("-compile",)})
 
         sim_flags = {tuple(fs_runner.mode_variant(f"F1_{i}", "simulate")[0]) for i in range(64)}
         self.assertEqual(sim_flags, {

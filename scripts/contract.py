@@ -9,6 +9,8 @@ with, so that a run which observed nothing can never read as a success.
 from dataclasses import dataclass, field
 import re
 
+from tlc import STARTUP_ERROR_CLASSES
+
 NAMED_VIOLATIONS = ("safety failure", "property failure", "init property failure", "postcondition failure")
 SAFETY = (*NAMED_VIOLATIONS[:3], "deadlock")
 _DEBUGGER_EXPR_RE = re.compile(r"^__DebuggerExpr__\d+$")
@@ -63,9 +65,37 @@ class Comparison:
         return {"checked": self.checked, "skipped": self.skipped}
 
 
+def _pre_init(result):
+    """Whether a failed run happened before initial-state computation.
+
+    Explicit `pre_init` metadata wins. Brief parsed results that omit it fall
+    back to the absence of all exploration statistics, which is the same
+    pre-Init evidence without the output text."""
+    if result.get("result") != "error":
+        return False
+    if "pre_init" in result:
+        return bool(result["pre_init"])
+    return (result.get("distinct") is None and result.get("generated") is None
+            and result.get("depth") is None)
+
+
+def _explored_states(result):
+    """Whether a result records that initial-state/search exploration ran."""
+    if result.get("pre_init") is False:
+        return True
+    return any(result.get(k) is not None for k in ("distinct", "generated", "depth"))
+
+
+def is_startup_error(result):
+    """Whether `result` failed before state exploration started."""
+    return ((result or {}).get("result") == "error"
+            and ((result or {}).get("error_class") in STARTUP_ERROR_CLASSES or _pre_init(result or {})))
+
+
 def compare(want, got, *, workers=1, oracle_workers=1, simulation=False,
             deterministic=False, asymmetric_symmetry=False, schedule_dependent=False,
-            allow_unnamed_liveness=False, random_choices=False, optimized=False):
+            allow_unnamed_liveness=False, random_choices=False, optimized=False,
+            check_deadlock=True):
     """Compare tlx's result `got` with TLC's `want` by contract tier. A run
     that used optimizations (default mode, `got["optimizations"]`) is refused
     unless `optimized`: then only the verdict and the fields the
@@ -89,9 +119,20 @@ def compare(want, got, *, workers=1, oracle_workers=1, simulation=False,
         check("completion", got.get("result") not in (None, "unknown", "timeout"))
         c.skipped["result"] = "schedule-dependent TLC registers (D-3)"
         return c
+    # D-3's racing error/violation choice requires a search error: a startup
+    # rejection explored no states, a postcondition runs only after the full
+    # search, and an unrequested deadlock is not a race with an evaluation
+    # error. Such results must match exactly.
     racing_error = (workers != 1 and kind == "error"
-                    and got.get("result") in (*SAFETY, "liveness failure", "postcondition failure"))
+                    and got.get("result") in (*SAFETY, "liveness failure")
+                    and not is_startup_error(want)
+                    and want.get("distinct") is not None
+                    and not (got.get("result") == "deadlock" and not check_deadlock))
     check("result", kind == got.get("result") or racing_error)
+    if kind == "error" and want.get("error_class") is not None and got.get("error_class") is not None:
+        check("error_class", want.get("error_class") == got.get("error_class"))
+    if kind == "error" and got.get("result") == "error" and _pre_init(want) and _explored_states(got):
+        check("pre_init", False)
     if racing_error:
         c.skipped["violated"] = "evaluation error/violation race (D-3)"
     elif kind == "liveness failure":
