@@ -1,0 +1,225 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "6b88c97471a11121b2037d463b97c256d2834cadd2ae3f09edca98bba70865dc",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "NanoBlockchain/MCNanoLarge",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "f4c8ba318c00761ab2f702fc",
+    "category": [
+      "corpus",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "6b88c97471a11121b2037d463b97c256d2834cadd2ae3f09edca98bba70865dc",
+    "counts": {
+      "depth": 15,
+      "distinct": 20415627,
+      "generated": 46146951,
+      "result": "success"
+    },
+    "date": "2026-12-27 22:20:41",
+    "evaluations": 61246879,
+    "fully_native": 61246879,
+    "host_calls": 0,
+    "host_s": 0,
+    "host_time_share": 0.0,
+    "id": "001ecc434810d65234a1a98c",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 306.999,
+      "instructions": 1965918221627,
+      "rss_mib": 6298.3,
+      "wall_s": 19.632
+    },
+    "mode": "default",
+    "model": "NanoBlockchain/MCNanoLarge",
+    "native_share": 1.0,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/warm-ff535c76-w2-zab-nano16w.json/runs/medium:NanoBlockchain/MCNanoLarge:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/02f40f7ca6867f758dd6592cd4cf7e71aa25e3226b189d1bf5ac2a8604c3d2ce.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "6b88c97471a11121b2037d463b97c256d2834cadd2ae3f09edca98bba70865dc",
+      "count_problems": [],
+      "cpu": [
+        306.999,
+        307.095,
+        306.262
+      ],
+      "depth": 15,
+      "distinct": 20415627,
+      "env": null,
+      "generated": 46146951,
+      "instructions": [
+        1965741312243,
+        1967092449276,
+        1965918221627
+      ],
+      "load": [
+        2.51,
+        12.28
+      ],
+      "median": 19.632,
+      "min": 19.579,
+      "mode": "default",
+      "model": "NanoBlockchain/MCNanoLarge",
+      "native_coverage": {
+        "diagnostic": true,
+        "evaluations": 61246879,
+        "fully_native": 61246879,
+        "host_calls": 0,
+        "host_time_s": 0,
+        "host_time_share": 0.0,
+        "native_share": 1.0,
+        "search_thread_s_est": 316.420718
+      },
+      "result": "success",
+      "rss_mib": [
+        6327.9,
+        6298.3,
+        6272.7
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 306.999,
+          "depth": 15,
+          "distinct": 20415627,
+          "generated": 46146951,
+          "maxrss_mib": 6327.9,
+          "optimizations": [
+            "symmetry Aut(PrivateKey, PublicKey, Node; order 2) x Permutations(Hash) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 19.645
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 307.095,
+          "depth": 15,
+          "distinct": 20415627,
+          "generated": 46146951,
+          "maxrss_mib": 6298.3,
+          "optimizations": [
+            "symmetry Aut(PrivateKey, PublicKey, Node; order 2) x Permutations(Hash) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 19.632
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 306.262,
+          "depth": 15,
+          "distinct": 20415627,
+          "generated": 46146951,
+          "maxrss_mib": 6272.7,
+          "optimizations": [
+            "symmetry Aut(PrivateKey, PublicKey, Node; order 2) x Permutations(Hash) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 19.579
+        }
+      ],
+      "tier": "medium",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        19.645,
+        19.632,
+        19.579
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 316.883,
+          "depth": 15,
+          "distinct": 20415627,
+          "generated": 46146951,
+          "maxrss_mib": 6267.0,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 61246879,
+            "fully_native": 61246879,
+            "host_calls": 0,
+            "host_time_s": 0,
+            "host_time_share": 0.0,
+            "native_share": 1.0,
+            "search_thread_s_est": 316.420718
+          },
+          "optimizations": [
+            "symmetry Aut(PrivateKey, PublicKey, Node; order 2) x Permutations(Hash) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 20.929
+        }
+      ],
+      "workers": 16
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        306.999,
+        307.095,
+        306.262
+      ],
+      "wall_s": [
+        19.645,
+        19.632,
+        19.579
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 316.420718,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

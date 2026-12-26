@@ -1,0 +1,209 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "51d85768e8378f8f62eadc6002876643303814f7a69d60db8bf6479f876249f2",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "KnuthYao/SimKnuthYao",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": null,
+    "category": [
+      "corpus",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "51d85768e8378f8f62eadc6002876643303814f7a69d60db8bf6479f876249f2",
+    "counts": {
+      "depth": null,
+      "distinct": null,
+      "generated": null,
+      "result": "error"
+    },
+    "date": "2026-12-27 20:29:52",
+    "evaluations": 21927,
+    "fully_native": 5916,
+    "host_calls": 0,
+    "host_s": 0,
+    "host_time_share": 0.0,
+    "id": "ce9c1f3b5bca95e52fbb7311",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.244,
+      "instructions": 368771891,
+      "rss_mib": 62.1,
+      "wall_s": 0.085
+    },
+    "mode": "default",
+    "model": "KnuthYao/SimKnuthYao",
+    "native_share": 0.26980435080038306,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/warm-ff535c76-s6of7.json/runs/small:KnuthYao/SimKnuthYao:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/9ab2c4ec766a7995640020fbba65416aa0bbc8500fedc9a00a14b725c3b2c308.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "51d85768e8378f8f62eadc6002876643303814f7a69d60db8bf6479f876249f2",
+      "count_problems": [],
+      "cpu": [
+        0.248,
+        0.244,
+        0.219
+      ],
+      "depth": null,
+      "distinct": null,
+      "env": null,
+      "generated": null,
+      "instructions": [
+        368771891,
+        370003687,
+        353001890
+      ],
+      "load": [
+        2.12,
+        2.12
+      ],
+      "median": 0.085,
+      "min": 0.072,
+      "mode": "default",
+      "model": "KnuthYao/SimKnuthYao",
+      "native_coverage": {
+        "diagnostic": true,
+        "evaluations": 21927,
+        "fully_native": 5916,
+        "host_calls": 0,
+        "host_time_s": 0,
+        "host_time_share": 0.0,
+        "native_share": 0.26980435080038306,
+        "search_thread_s_est": 0.41499
+      },
+      "result": "error",
+      "rss_mib": [
+        62.1,
+        62.1,
+        62.1
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.248,
+          "error": "Error: Evaluating postcondition PostCondition at line 88, col 5 to line 92, col 91 of module SimKnuthYao failed.\nThe first argument of Assert evaluated to FALSE; the second argument was:\n<<\"Fewer samples than expected:\", 104>>\nProgress: 7533 states checked, 1600 traces generated (trace length: mean=6, var(x)=2, sd=1)\nFinished in 00s at (2026-12-27 20:30:55)\n",
+          "maxrss_mib": 62.1,
+          "optimizations": [],
+          "result": "error",
+          "wall_s": 0.092
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.244,
+          "error": "Error: Evaluating postcondition PostCondition at line 88, col 5 to line 92, col 91 of module SimKnuthYao failed.\nThe first argument of Assert evaluated to FALSE; the second argument was:\n<<\"Fewer samples than expected:\", 104>>\nProgress: 7489 states checked, 1600 traces generated (trace length: mean=6, var(x)=2, sd=1)\nFinished in 00s at (2026-12-27 20:30:55)\n",
+          "maxrss_mib": 62.1,
+          "optimizations": [],
+          "result": "error",
+          "wall_s": 0.072
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.219,
+          "error": "Error: Evaluating postcondition PostCondition at line 88, col 5 to line 92, col 91 of module SimKnuthYao failed.\nThe first argument of Assert evaluated to FALSE; the second argument was:\n<<\"Fewer samples than expected:\", 103>>\nProgress: 7565 states checked, 1600 traces generated (trace length: mean=6, var(x)=2, sd=1)\nFinished in 00s at (2026-12-27 20:30:55)\n",
+          "maxrss_mib": 62.1,
+          "optimizations": [],
+          "result": "error",
+          "wall_s": 0.085
+        }
+      ],
+      "tier": "small",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        0.092,
+        0.072,
+        0.085
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.323,
+          "error": "Error: Evaluating postcondition PostCondition at line 88, col 5 to line 92, col 91 of module SimKnuthYao failed.\nThe first argument of Assert evaluated to FALSE; the second argument was:\n<<\"Fewer samples than expected:\", 101>>\nProgress: 7560 states checked, 1600 traces generated (trace length: mean=6, var(x)=2, sd=1)\nFinished in 00s at (2026-12-27 20:30:55)\n",
+          "maxrss_mib": 97.2,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 21927,
+            "fully_native": 5916,
+            "host_calls": 0,
+            "host_time_s": 0,
+            "host_time_share": 0.0,
+            "native_share": 0.26980435080038306,
+            "search_thread_s_est": 0.41499
+          },
+          "optimizations": [],
+          "result": "error",
+          "wall_s": 0.213
+        }
+      ],
+      "workers": 16
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.248,
+        0.244,
+        0.219
+      ],
+      "wall_s": [
+        0.092,
+        0.072,
+        0.085
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 0.41499,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

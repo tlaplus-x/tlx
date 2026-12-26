@@ -1,0 +1,185 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "246a74e6595e53caaffc5fc9c9796325a284c948c2445c78115aba98f51cf143",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "ewd840/SyncTerminationDetection",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "cold",
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "2450a009caa1bfd6b95a017d",
+    "category": [
+      "corpus",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": "cold"
+    },
+    "content_digest": "246a74e6595e53caaffc5fc9c9796325a284c948c2445c78115aba98f51cf143",
+    "counts": {
+      "depth": 1,
+      "distinct": 9,
+      "generated": 356,
+      "result": "success"
+    },
+    "date": "2026-12-26 21:38:45",
+    "id": "966fbb966a96ec2af3c27ac4",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.086,
+      "instructions": 275545703,
+      "rss_mib": 74.4,
+      "wall_s": 0.055
+    },
+    "mode": "default",
+    "model": "ewd840/SyncTerminationDetection",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/cold-ff535c76-s3of8.json/runs/small:ewd840/SyncTerminationDetection:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/e684ff359d6e140ec93abde5937a58e5516dd9acade38c7bb94fc9d3009f4a63.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "246a74e6595e53caaffc5fc9c9796325a284c948c2445c78115aba98f51cf143",
+      "count_problems": [],
+      "cpu": [
+        0.085,
+        0.086,
+        0.087
+      ],
+      "depth": 1,
+      "distinct": 9,
+      "env": null,
+      "generated": 356,
+      "instructions": [
+        275462982,
+        275554964,
+        275545703
+      ],
+      "load": [
+        2.67,
+        2.67
+      ],
+      "median": 0.055,
+      "min": 0.055,
+      "mode": "default",
+      "model": "ewd840/SyncTerminationDetection",
+      "result": "success",
+      "rss_mib": [
+        74.4,
+        74.6,
+        71.9
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.085,
+          "depth": 1,
+          "distinct": 9,
+          "generated": 356,
+          "maxrss_mib": 74.4,
+          "optimizations": [
+            "symmetry Permutations(Node) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 0.056
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.086,
+          "depth": 1,
+          "distinct": 9,
+          "generated": 356,
+          "maxrss_mib": 74.6,
+          "optimizations": [
+            "symmetry Permutations(Node) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 0.055
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.087,
+          "depth": 1,
+          "distinct": 9,
+          "generated": 356,
+          "maxrss_mib": 71.9,
+          "optimizations": [
+            "symmetry Permutations(Node) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 0.055
+        }
+      ],
+      "tier": "small",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "variant": "cold",
+      "walls": [
+        0.056,
+        0.055,
+        0.055
+      ],
+      "warmups": [],
+      "workers": 16
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.085,
+        0.086,
+        0.087
+      ],
+      "wall_s": [
+        0.056,
+        0.055,
+        0.055
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

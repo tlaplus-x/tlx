@@ -17,7 +17,7 @@
   },
   "measurement": {
     "aggregation": "median",
-    "baseline": null,
+    "baseline": "2d2bf7cb422004d394ff3e82",
     "category": [
       "corpus"
     ],

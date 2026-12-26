@@ -1,0 +1,185 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "c94e56da300537ca024ffc771d4d70f20852e2c94baa14b5aaf90fe41dd0530b",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "NanoBlockchain/MCNanoSmall",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "cold",
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "43f756d54e197e81adbdde67",
+    "category": [
+      "corpus",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": "cold"
+    },
+    "content_digest": "c94e56da300537ca024ffc771d4d70f20852e2c94baa14b5aaf90fe41dd0530b",
+    "counts": {
+      "depth": 7,
+      "distinct": 1457,
+      "generated": 2998,
+      "result": "success"
+    },
+    "date": "2026-12-26 21:27:59",
+    "id": "e14e95f4f1822f8f59438126",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.399,
+      "instructions": 1983571020,
+      "rss_mib": 133.0,
+      "wall_s": 0.216
+    },
+    "mode": "default",
+    "model": "NanoBlockchain/MCNanoSmall",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/cold-ff535c76-s2of8.json/runs/small:NanoBlockchain/MCNanoSmall:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/8e433ac85066ca2fa828309ce320f705b548aca39314ba581018bc8628b05876.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "c94e56da300537ca024ffc771d4d70f20852e2c94baa14b5aaf90fe41dd0530b",
+      "count_problems": [],
+      "cpu": [
+        0.399,
+        0.388,
+        0.401
+      ],
+      "depth": 7,
+      "distinct": 1457,
+      "env": null,
+      "generated": 2998,
+      "instructions": [
+        1983653406,
+        1981951855,
+        1983571020
+      ],
+      "load": [
+        2.51,
+        2.51
+      ],
+      "median": 0.216,
+      "min": 0.214,
+      "mode": "default",
+      "model": "NanoBlockchain/MCNanoSmall",
+      "result": "success",
+      "rss_mib": [
+        137.3,
+        131.0,
+        133.0
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.399,
+          "depth": 7,
+          "distinct": 1457,
+          "generated": 2998,
+          "maxrss_mib": 137.3,
+          "optimizations": [
+            "symmetry Aut(PrivateKey, PublicKey, Node; order 2) x Permutations(Hash) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.216
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.388,
+          "depth": 7,
+          "distinct": 1457,
+          "generated": 2998,
+          "maxrss_mib": 131.0,
+          "optimizations": [
+            "symmetry Aut(PrivateKey, PublicKey, Node; order 2) x Permutations(Hash) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.214
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.401,
+          "depth": 7,
+          "distinct": 1457,
+          "generated": 2998,
+          "maxrss_mib": 133.0,
+          "optimizations": [
+            "symmetry Aut(PrivateKey, PublicKey, Node; order 2) x Permutations(Hash) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.216
+        }
+      ],
+      "tier": "small",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "variant": "cold",
+      "walls": [
+        0.216,
+        0.214,
+        0.216
+      ],
+      "warmups": [],
+      "workers": 16
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.399,
+        0.388,
+        0.401
+      ],
+      "wall_s": [
+        0.216,
+        0.214,
+        0.216
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

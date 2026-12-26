@@ -38,12 +38,16 @@ evidence. Original collection locators remain metadata; raw runner histories are
 `work/` and are not required to reproduce or validate the report. Superseded
 versions and records for other inputs or machines are archived outside this directory.
 
-The report states the measurement conditions it depends on: a tlx time is the median of the timed
-samples, each a separate process run after a discarded warm-up, and the warm-up is not a cold-cache
-measurement (the native cache may be reused across the batch rather than isolated per configuration).
-A row carries the optimization its recorded samples name in the `tlx optimizations` column
-(`none` only when every sample records an empty list, `unknown` when the record does not state it),
-so a row whose tlx run was reduced says so without claiming what the TLC baseline was configured with.
+The report states the measurement conditions it depends on: warm-cache records (`variant: null`)
+report the median of three timed process runs after one discarded warm-up (not a cold-cache
+measurement; legacy batch runs could share a native cache across models, whereas `--isolate-cache`
+records `provenance.cache.mode: "fresh-per-model"`), while cold-cache records (`variant: "cold"`,
+`provenance.cache.mode: "cold-per-sample"`, `initial_state: "empty"`, `warmup: false`) report the
+median of three timed process runs with zero warm-ups and a fresh empty `TLX_CACHE` and
+`TLX_PROOF_DIR` on every sample. A row carries the optimization its recorded samples name in the
+`tlx optimizations` column (`none` only when every sample records an empty list, `unknown` when the
+record does not state it), so a row whose tlx run was reduced says so without claiming what the TLC
+baseline was configured with.
 
 To run new measurements, fetch dependencies using `bash scripts/fetch-deps.sh` and
 `python3 scripts/fetch-external.py`, then resolve the suite with

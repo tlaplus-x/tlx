@@ -1,0 +1,185 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "81c27fd898049e317104c9a3af99ccd214456d82c247aad069683466e97c8d81",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "bench/ReprKVS",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "cold",
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "9e7ba45596ebd026dae39c0c",
+    "category": [
+      "representation",
+      "corpus"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": "cold"
+    },
+    "content_digest": "81c27fd898049e317104c9a3af99ccd214456d82c247aad069683466e97c8d81",
+    "counts": {
+      "depth": 17,
+      "distinct": 3654,
+      "generated": 40607,
+      "result": "success"
+    },
+    "date": "2026-12-26 23:40:51",
+    "id": "67e43fb8dcc5c05764476b83",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.127,
+      "instructions": 568206031,
+      "rss_mib": 86.2,
+      "wall_s": 0.104
+    },
+    "mode": "default",
+    "model": "bench/ReprKVS",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/cold-ff535c76-s8of8.json/runs/small:bench/ReprKVS:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/6abfdc1624322c82dac95d0f5b613e942053a767be8ace1e8574e79fedf07c8a.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "category": [
+        "representation"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "81c27fd898049e317104c9a3af99ccd214456d82c247aad069683466e97c8d81",
+      "count_problems": [],
+      "cpu": [
+        0.127,
+        0.127,
+        0.127
+      ],
+      "depth": 17,
+      "distinct": 3654,
+      "env": null,
+      "generated": 40607,
+      "instructions": [
+        568206031,
+        564978816,
+        568218593
+      ],
+      "load": [
+        2.27,
+        2.27
+      ],
+      "median": 0.104,
+      "min": 0.103,
+      "mode": "default",
+      "model": "bench/ReprKVS",
+      "result": "success",
+      "rss_mib": [
+        82.2,
+        88.4,
+        86.2
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.127,
+          "depth": 17,
+          "distinct": 3654,
+          "generated": 40607,
+          "maxrss_mib": 82.2,
+          "optimizations": [
+            "symmetry Permutations(Key) x Permutations(Val) x Permutations(TxId) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.105
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.127,
+          "depth": 17,
+          "distinct": 3654,
+          "generated": 40607,
+          "maxrss_mib": 88.4,
+          "optimizations": [
+            "symmetry Permutations(Key) x Permutations(Val) x Permutations(TxId) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.103
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.127,
+          "depth": 17,
+          "distinct": 3654,
+          "generated": 40607,
+          "maxrss_mib": 86.2,
+          "optimizations": [
+            "symmetry Permutations(Key) x Permutations(Val) x Permutations(TxId) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.104
+        }
+      ],
+      "tier": "small",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "variant": "cold",
+      "walls": [
+        0.105,
+        0.103,
+        0.104
+      ],
+      "warmups": [],
+      "workers": 1
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.127,
+        0.127,
+        0.127
+      ],
+      "wall_s": [
+        0.105,
+        0.103,
+        0.104
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}

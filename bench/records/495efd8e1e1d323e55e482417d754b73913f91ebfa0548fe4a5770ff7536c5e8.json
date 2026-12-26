@@ -1,0 +1,173 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "5c6aa973ccbfafedc4480362b6417d37610edf15d39335875a6033abb1b454db",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "ext/etcd-raft/MCetcdraft_3s_t2",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "cold",
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": null,
+    "category": [
+      "external",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": "cold"
+    },
+    "content_digest": "5c6aa973ccbfafedc4480362b6417d37610edf15d39335875a6033abb1b454db",
+    "counts": {
+      "depth": null,
+      "distinct": null,
+      "generated": null,
+      "result": "unknown"
+    },
+    "date": "2026-12-26 22:01:29",
+    "id": "f571f9d24c318f498672a6c4",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 989.554,
+      "instructions": 4561415595739,
+      "rss_mib": 30534.5,
+      "wall_s": 315.285
+    },
+    "mode": "default",
+    "model": "ext/etcd-raft/MCetcdraft_3s_t2",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/cold-ff535c76-s4of8.json/runs/medium:ext/etcd-raft/MCetcdraft_3s_t2:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/495efd8e1e1d323e55e482417d754b73913f91ebfa0548fe4a5770ff7536c5e8.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "category": [
+        "external"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "5c6aa973ccbfafedc4480362b6417d37610edf15d39335875a6033abb1b454db",
+      "count_problems": [],
+      "cpu": [
+        1237.937,
+        989.554,
+        988.028
+      ],
+      "depth": null,
+      "distinct": null,
+      "env": null,
+      "generated": null,
+      "instructions": [
+        5633989000257,
+        4491529898905,
+        4561415595739
+      ],
+      "load": [
+        4.48,
+        7.49
+      ],
+      "median": 315.285,
+      "min": 130.635,
+      "mode": "default",
+      "model": "ext/etcd-raft/MCetcdraft_3s_t2",
+      "result": "unknown",
+      "rss_mib": [
+        30534.5,
+        30543.4,
+        30526.7
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 1237.937,
+          "error": "s left on queue.\ncompile: native code (JIT) ready after 0.043s (compile 0.040s)\ncompile: native code (-O2) ready after 3.35s\ncompile: layout miss on pendingMessages (value ([mdest |-> s3, msource |-> s1, mterm |-> 2, mtype |-> \"RequestVoteRequest\", mlastLogTerm |-> 1, mlastLogIndex |-> 3] :> 13)); widening and restarting\ncompile: lowering and code generation: 0.07s\ncompile: resuming the search at depth 14: 6933744 states re-encoded in 5.62s\n/home/ubuntu/tlx/target/tlx-bench-x61vk2vs/tlx: Killed\n",
+          "maxrss_mib": 30534.5,
+          "optimizations": [],
+          "result": "unknown",
+          "wall_s": 315.285
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 989.554,
+          "error": "s left on queue.\ncompile: native code (JIT) ready after 0.044s (compile 0.040s)\ncompile: native code (-O2) ready after 3.33s\ncompile: layout miss on pendingMessages (value ([mdest |-> s3, msource |-> s1, mterm |-> 2, mtype |-> \"RequestVoteRequest\", mlastLogTerm |-> 1, mlastLogIndex |-> 3] :> 13)); widening and restarting\ncompile: lowering and code generation: 0.07s\ncompile: resuming the search at depth 14: 6933744 states re-encoded in 5.14s\n/home/ubuntu/tlx/target/tlx-bench-x61vk2vs/tlx: Killed\n",
+          "maxrss_mib": 30543.4,
+          "optimizations": [],
+          "result": "unknown",
+          "wall_s": 526.754
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 988.028,
+          "error": "s left on queue.\ncompile: native code (JIT) ready after 0.044s (compile 0.040s)\ncompile: native code (-O2) ready after 3.33s\ncompile: layout miss on pendingMessages (value ([mdest |-> s3, msource |-> s1, mterm |-> 2, mtype |-> \"RequestVoteRequest\", mlastLogTerm |-> 1, mlastLogIndex |-> 3] :> 13)); widening and restarting\ncompile: lowering and code generation: 0.07s\ncompile: resuming the search at depth 14: 6933744 states re-encoded in 5.59s\n/home/ubuntu/tlx/target/tlx-bench-x61vk2vs/tlx: Killed\n",
+          "maxrss_mib": 30526.7,
+          "optimizations": [],
+          "result": "unknown",
+          "wall_s": 130.635
+        }
+      ],
+      "tier": "medium",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "variant": "cold",
+      "walls": [
+        315.285,
+        526.754,
+        130.635
+      ],
+      "warmups": [],
+      "workers": 16
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        1237.937,
+        989.554,
+        988.028
+      ],
+      "wall_s": [
+        315.285,
+        526.754,
+        130.635
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

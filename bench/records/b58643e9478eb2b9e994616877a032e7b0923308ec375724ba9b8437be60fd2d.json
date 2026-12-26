@@ -1,0 +1,221 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "e527dba44220d3ba00b625bacc1e8710f2b6e601bd6127723e739802a487db46",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "SlidingPuzzles/SlidingPuzzles",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "96a2ce1372ccef15a718dd80",
+    "category": [
+      "corpus",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "e527dba44220d3ba00b625bacc1e8710f2b6e601bd6127723e739802a487db46",
+    "counts": {
+      "depth": 117,
+      "distinct": 24040,
+      "generated": 81654,
+      "result": "safety failure"
+    },
+    "date": "2026-12-27 22:16:35",
+    "evaluations": 71955,
+    "fully_native": 71955,
+    "host_calls": 0,
+    "host_s": 0,
+    "host_time_share": 0.0,
+    "id": "7ea81fdf7ee4549fe946fc17",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.505,
+      "instructions": 2325170891,
+      "rss_mib": 99.8,
+      "wall_s": 0.092
+    },
+    "mode": "default",
+    "model": "SlidingPuzzles/SlidingPuzzles",
+    "native_share": 1.0,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/warm-ff535c76-w2-fast.json/runs/small:SlidingPuzzles/SlidingPuzzles:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/b58643e9478eb2b9e994616877a032e7b0923308ec375724ba9b8437be60fd2d.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "e527dba44220d3ba00b625bacc1e8710f2b6e601bd6127723e739802a487db46",
+      "count_problems": [],
+      "cpu": [
+        0.505,
+        0.518,
+        0.505
+      ],
+      "depth": 117,
+      "distinct": 24040,
+      "env": null,
+      "generated": 81654,
+      "instructions": [
+        2325333624,
+        2325170891,
+        2321419225
+      ],
+      "load": [
+        2.46,
+        2.46
+      ],
+      "median": 0.092,
+      "min": 0.092,
+      "mode": "default",
+      "model": "SlidingPuzzles/SlidingPuzzles",
+      "native_coverage": {
+        "diagnostic": true,
+        "evaluations": 71955,
+        "fully_native": 71955,
+        "host_calls": 0,
+        "host_time_s": 0,
+        "host_time_share": 0.0,
+        "native_share": 1.0,
+        "search_thread_s_est": 0.372502
+      },
+      "result": "safety failure",
+      "rss_mib": [
+        100.3,
+        98.0,
+        99.8
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.505,
+          "depth": 117,
+          "distinct": 24048,
+          "generated": 81704,
+          "maxrss_mib": 100.3,
+          "optimizations": [],
+          "result": "safety failure",
+          "violated": "KlotskiGoal",
+          "wall_s": 0.102
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.518,
+          "depth": 117,
+          "distinct": 24037,
+          "generated": 81657,
+          "maxrss_mib": 98.0,
+          "optimizations": [],
+          "result": "safety failure",
+          "violated": "KlotskiGoal",
+          "wall_s": 0.092
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.505,
+          "depth": 117,
+          "distinct": 24040,
+          "generated": 81654,
+          "maxrss_mib": 99.8,
+          "optimizations": [],
+          "result": "safety failure",
+          "violated": "KlotskiGoal",
+          "wall_s": 0.092
+        }
+      ],
+      "tier": "small",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        0.102,
+        0.092,
+        0.092
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.863,
+          "depth": 117,
+          "distinct": 24013,
+          "generated": 81571,
+          "maxrss_mib": 100.2,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 71955,
+            "fully_native": 71955,
+            "host_calls": 0,
+            "host_time_s": 0,
+            "host_time_share": 0.0,
+            "native_share": 1.0,
+            "search_thread_s_est": 0.372502
+          },
+          "optimizations": [],
+          "result": "safety failure",
+          "violated": "KlotskiGoal",
+          "wall_s": 0.463
+        }
+      ],
+      "workers": 16
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.505,
+        0.518,
+        0.505
+      ],
+      "wall_s": [
+        0.102,
+        0.092,
+        0.092
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 0.372502,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

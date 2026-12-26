@@ -1,0 +1,185 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "7e8f9d1557914bbcd52c9dac92dae3ca4ac3d111786aba8c2cf283246b63d5d5",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "CigaretteSmokers/CigaretteSmokers",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "cold",
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "aae59ecad5128f890afcd57b",
+    "category": [
+      "corpus",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": "cold"
+    },
+    "content_digest": "7e8f9d1557914bbcd52c9dac92dae3ca4ac3d111786aba8c2cf283246b63d5d5",
+    "counts": {
+      "depth": 2,
+      "distinct": 2,
+      "generated": 7,
+      "result": "success"
+    },
+    "date": "2026-12-26 23:15:12",
+    "id": "b0dec6b43cc8af63ef2b679b",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.05,
+      "instructions": 78750906,
+      "rss_mib": 70.2,
+      "wall_s": 0.031
+    },
+    "mode": "default",
+    "model": "CigaretteSmokers/CigaretteSmokers",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/cold-ff535c76-s7of8.json/runs/small:CigaretteSmokers/CigaretteSmokers:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/67bd20ca3a0e8f1d473213ec775bd6bf1365fab94d81c72576e4eba028aa6a78.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "7e8f9d1557914bbcd52c9dac92dae3ca4ac3d111786aba8c2cf283246b63d5d5",
+      "count_problems": [],
+      "cpu": [
+        0.05,
+        0.05,
+        0.047
+      ],
+      "depth": 2,
+      "distinct": 2,
+      "env": null,
+      "generated": 7,
+      "instructions": [
+        78884158,
+        78750906,
+        78743420
+      ],
+      "load": [
+        2.55,
+        2.55
+      ],
+      "median": 0.031,
+      "min": 0.03,
+      "mode": "default",
+      "model": "CigaretteSmokers/CigaretteSmokers",
+      "result": "success",
+      "rss_mib": [
+        72.2,
+        70.2,
+        70.1
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.05,
+          "depth": 2,
+          "distinct": 2,
+          "generated": 7,
+          "maxrss_mib": 72.2,
+          "optimizations": [
+            "symmetry Permutations(Ingredients) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.031
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.05,
+          "depth": 2,
+          "distinct": 2,
+          "generated": 7,
+          "maxrss_mib": 70.2,
+          "optimizations": [
+            "symmetry Permutations(Ingredients) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.031
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.047,
+          "depth": 2,
+          "distinct": 2,
+          "generated": 7,
+          "maxrss_mib": 70.1,
+          "optimizations": [
+            "symmetry Permutations(Ingredients) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.03
+        }
+      ],
+      "tier": "small",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "variant": "cold",
+      "walls": [
+        0.031,
+        0.031,
+        0.03
+      ],
+      "warmups": [],
+      "workers": 16
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.05,
+        0.05,
+        0.047
+      ],
+      "wall_s": [
+        0.031,
+        0.031,
+        0.03
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

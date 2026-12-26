@@ -1,0 +1,217 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "11506cdb760fa9b6d8f9fefc9b58f0eceb30a46d4655a0854ad03cfadc5ac9d0",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "ext/vanlightly-kafka/kraft_kip_853_small",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": null,
+    "category": [
+      "external",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "11506cdb760fa9b6d8f9fefc9b58f0eceb30a46d4655a0854ad03cfadc5ac9d0",
+    "counts": {
+      "depth": 10,
+      "distinct": 1828647,
+      "generated": 4677889,
+      "result": "deadlock"
+    },
+    "date": "2026-12-27 22:20:38",
+    "evaluations": 81257607,
+    "fully_native": 26430160,
+    "host_calls": 692834107,
+    "host_s": 253.211060177,
+    "host_time_share": 0.5990808196673636,
+    "id": "0de07c0d79c423ce5d3867bc",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 399.562,
+      "instructions": 1709716187210,
+      "rss_mib": 6188.6,
+      "wall_s": 36.509
+    },
+    "mode": "default",
+    "model": "ext/vanlightly-kafka/kraft_kip_853_small",
+    "native_share": 0.32526382422263556,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/warm-ff535c76-w2-kraft-paxos.json/runs/large:ext/vanlightly-kafka/kraft_kip_853_small:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/f97a51247f49a45457731e29fd9860962f237e0d2581814cb7b28d29dada4c42.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "external"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "11506cdb760fa9b6d8f9fefc9b58f0eceb30a46d4655a0854ad03cfadc5ac9d0",
+      "count_problems": [],
+      "cpu": [
+        399.562,
+        381.483,
+        584.405
+      ],
+      "depth": 10,
+      "distinct": 1828647,
+      "env": null,
+      "generated": 4677889,
+      "instructions": [
+        1709716187210,
+        1633156395596,
+        2524807599374
+      ],
+      "load": [
+        1.0,
+        12.38
+      ],
+      "median": 36.509,
+      "min": 27.367,
+      "mode": "default",
+      "model": "ext/vanlightly-kafka/kraft_kip_853_small",
+      "native_coverage": {
+        "diagnostic": true,
+        "evaluations": 81257607,
+        "fully_native": 26430160,
+        "host_calls": 692834107,
+        "host_time_s": 253.211060177,
+        "host_time_share": 0.5990808196673636,
+        "native_share": 0.32526382422263556,
+        "search_thread_s_est": 422.665944
+      },
+      "result": "deadlock",
+      "rss_mib": [
+        6158.2,
+        6188.6,
+        6192.6
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 399.562,
+          "depth": 10,
+          "distinct": 1166210,
+          "generated": 3051667,
+          "maxrss_mib": 6158.2,
+          "optimizations": [],
+          "result": "deadlock",
+          "wall_s": 27.367
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 381.483,
+          "depth": 10,
+          "distinct": 1324766,
+          "generated": 3369954,
+          "maxrss_mib": 6188.6,
+          "optimizations": [],
+          "result": "deadlock",
+          "wall_s": 36.509
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 584.405,
+          "depth": 10,
+          "distinct": 1828647,
+          "generated": 4677889,
+          "maxrss_mib": 6192.6,
+          "optimizations": [],
+          "result": "deadlock",
+          "wall_s": 38.969
+        }
+      ],
+      "tier": "large",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        27.367,
+        36.509,
+        38.969
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 456.755,
+          "depth": 10,
+          "distinct": 998112,
+          "generated": 2689239,
+          "maxrss_mib": 6181.4,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 81257607,
+            "fully_native": 26430160,
+            "host_calls": 692834107,
+            "host_time_s": 253.211060177,
+            "host_time_share": 0.5990808196673636,
+            "native_share": 0.32526382422263556,
+            "search_thread_s_est": 422.665944
+          },
+          "optimizations": [],
+          "result": "deadlock",
+          "wall_s": 47.07
+        }
+      ],
+      "workers": 16
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        399.562,
+        381.483,
+        584.405
+      ],
+      "wall_s": [
+        27.367,
+        36.509,
+        38.969
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 422.665944,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

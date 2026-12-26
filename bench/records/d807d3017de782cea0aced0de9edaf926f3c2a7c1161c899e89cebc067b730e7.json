@@ -1,0 +1,172 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "fac5a81286b7283aac61dc4d287d02c5b5fbba66235775f187c5c3ef837c888c",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "ext/etcd-raft/MCetcdraft_4s_t3_reconfig",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "cold",
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": null,
+    "category": [
+      "external"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": "cold"
+    },
+    "content_digest": "fac5a81286b7283aac61dc4d287d02c5b5fbba66235775f187c5c3ef837c888c",
+    "counts": {
+      "depth": null,
+      "distinct": null,
+      "generated": null,
+      "result": "unknown"
+    },
+    "date": "2026-12-26 23:15:12",
+    "id": "50dfbf6b84f7efbb20e52d23",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 856.983,
+      "instructions": 7600284799365,
+      "rss_mib": 30530.0,
+      "wall_s": 705.983
+    },
+    "mode": "default",
+    "model": "ext/etcd-raft/MCetcdraft_4s_t3_reconfig",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/cold-ff535c76-s7of8.json/runs/huge:ext/etcd-raft/MCetcdraft_4s_t3_reconfig:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/d807d3017de782cea0aced0de9edaf926f3c2a7c1161c899e89cebc067b730e7.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "category": [
+        "external"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "fac5a81286b7283aac61dc4d287d02c5b5fbba66235775f187c5c3ef837c888c",
+      "count_problems": [],
+      "cpu": [
+        856.983,
+        864.137,
+        848.547
+      ],
+      "depth": null,
+      "distinct": null,
+      "env": null,
+      "generated": null,
+      "instructions": [
+        7600284799365,
+        7640098144242,
+        7588872824010
+      ],
+      "load": [
+        12.22,
+        1.98
+      ],
+      "median": 705.983,
+      "min": 693.688,
+      "mode": "default",
+      "model": "ext/etcd-raft/MCetcdraft_4s_t3_reconfig",
+      "result": "unknown",
+      "rss_mib": [
+        30530.0,
+        30530.0,
+        30530.5
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 856.983,
+          "error": "mlastLogTerm |-> 1, mlastLogIndex |-> 3] :> 1 @@ [mdest |-> s3, msource |-> s1, mterm |-> 2, mtype |-> \"RequestVoteRequest\", mlastLogTerm |-> 1, mlastLogIndex |-> 3] :> 1 @@ [mdest |-> s3, msource |-> s2, mterm |-> 2, mtype |-> \"RequestVoteRequest\", mlastLogTerm |-> 1, mlastLogIndex |-> 3] :> 1)); widening and restarting\ncompile: lowering and code generation: 0.07s\ncompile: resuming the search at depth 13: 6074608 states re-encoded in 8.10s\n/home/ubuntu/tlx/target/tlx-bench-kd2bf08b/tlx: Killed\n",
+          "maxrss_mib": 30530.0,
+          "optimizations": [],
+          "result": "unknown",
+          "wall_s": 707.249
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 864.137,
+          "error": "mlastLogTerm |-> 1, mlastLogIndex |-> 3] :> 1 @@ [mdest |-> s3, msource |-> s1, mterm |-> 2, mtype |-> \"RequestVoteRequest\", mlastLogTerm |-> 1, mlastLogIndex |-> 3] :> 1 @@ [mdest |-> s3, msource |-> s2, mterm |-> 2, mtype |-> \"RequestVoteRequest\", mlastLogTerm |-> 1, mlastLogIndex |-> 3] :> 1)); widening and restarting\ncompile: lowering and code generation: 0.07s\ncompile: resuming the search at depth 13: 6074608 states re-encoded in 7.93s\n/home/ubuntu/tlx/target/tlx-bench-kd2bf08b/tlx: Killed\n",
+          "maxrss_mib": 30530.0,
+          "optimizations": [],
+          "result": "unknown",
+          "wall_s": 705.983
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 848.547,
+          "error": "mlastLogTerm |-> 1, mlastLogIndex |-> 3] :> 1 @@ [mdest |-> s3, msource |-> s1, mterm |-> 2, mtype |-> \"RequestVoteRequest\", mlastLogTerm |-> 1, mlastLogIndex |-> 3] :> 1 @@ [mdest |-> s3, msource |-> s2, mterm |-> 2, mtype |-> \"RequestVoteRequest\", mlastLogTerm |-> 1, mlastLogIndex |-> 3] :> 1)); widening and restarting\ncompile: lowering and code generation: 0.07s\ncompile: resuming the search at depth 13: 6074608 states re-encoded in 7.91s\n/home/ubuntu/tlx/target/tlx-bench-kd2bf08b/tlx: Killed\n",
+          "maxrss_mib": 30530.5,
+          "optimizations": [],
+          "result": "unknown",
+          "wall_s": 693.688
+        }
+      ],
+      "tier": "huge",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "variant": "cold",
+      "walls": [
+        707.249,
+        705.983,
+        693.688
+      ],
+      "warmups": [],
+      "workers": 1
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        856.983,
+        864.137,
+        848.547
+      ],
+      "wall_s": [
+        707.249,
+        705.983,
+        693.688
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}

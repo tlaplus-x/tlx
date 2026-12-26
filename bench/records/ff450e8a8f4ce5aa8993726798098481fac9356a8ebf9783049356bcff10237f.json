@@ -1,0 +1,228 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "9616561516607bde4a027857f6537cc40373e5e93277697b51898a5dd669e8a4",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "MissionariesAndCannibals/MissionariesAndCannibals",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "d7c99c1bb3a97306bb2f9caf",
+    "category": [
+      "corpus"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "9616561516607bde4a027857f6537cc40373e5e93277697b51898a5dd669e8a4",
+    "counts": {
+      "depth": 12,
+      "distinct": 15,
+      "generated": 69,
+      "result": "safety failure"
+    },
+    "date": "2026-12-27 22:16:35",
+    "evaluations": 41,
+    "fully_native": 41,
+    "host_calls": 0,
+    "host_s": 0,
+    "host_time_share": 0.0,
+    "id": "8ae20bc422ae2254f615bb1e",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.054,
+      "instructions": 311312679,
+      "rss_mib": 61.7,
+      "wall_s": 0.054
+    },
+    "mode": "default",
+    "model": "MissionariesAndCannibals/MissionariesAndCannibals",
+    "native_share": 1.0,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/warm-ff535c76-w2-fast.json/runs/small:MissionariesAndCannibals/MissionariesAndCannibals:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/ff450e8a8f4ce5aa8993726798098481fac9356a8ebf9783049356bcff10237f.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "9616561516607bde4a027857f6537cc40373e5e93277697b51898a5dd669e8a4",
+      "count_problems": [],
+      "cpu": [
+        0.054,
+        0.054,
+        0.054
+      ],
+      "depth": 12,
+      "distinct": 15,
+      "env": null,
+      "generated": 69,
+      "instructions": [
+        311312679,
+        311316043,
+        311312534
+      ],
+      "load": [
+        2.34,
+        2.34
+      ],
+      "median": 0.054,
+      "min": 0.054,
+      "mode": "default",
+      "model": "MissionariesAndCannibals/MissionariesAndCannibals",
+      "native_coverage": {
+        "diagnostic": true,
+        "evaluations": 41,
+        "fully_native": 41,
+        "host_calls": 0,
+        "host_time_s": 0,
+        "host_time_share": 0.0,
+        "native_share": 1.0,
+        "search_thread_s_est": 0.00114
+      },
+      "result": "safety failure",
+      "rss_mib": [
+        61.7,
+        61.7,
+        61.7
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.054,
+          "depth": 12,
+          "distinct": 15,
+          "generated": 69,
+          "maxrss_mib": 61.7,
+          "optimizations": [
+            "symmetry Permutations(Missionaries) x Permutations(Cannibals) (certificate generated; safety checks only)"
+          ],
+          "result": "safety failure",
+          "violated": "Solution",
+          "wall_s": 0.054
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.054,
+          "depth": 12,
+          "distinct": 15,
+          "generated": 69,
+          "maxrss_mib": 61.7,
+          "optimizations": [
+            "symmetry Permutations(Missionaries) x Permutations(Cannibals) (certificate generated; safety checks only)"
+          ],
+          "result": "safety failure",
+          "violated": "Solution",
+          "wall_s": 0.054
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.054,
+          "depth": 12,
+          "distinct": 15,
+          "generated": 69,
+          "maxrss_mib": 61.7,
+          "optimizations": [
+            "symmetry Permutations(Missionaries) x Permutations(Cannibals) (certificate generated; safety checks only)"
+          ],
+          "result": "safety failure",
+          "violated": "Solution",
+          "wall_s": 0.054
+        }
+      ],
+      "tier": "small",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        0.054,
+        0.054,
+        0.054
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.233,
+          "depth": 12,
+          "distinct": 15,
+          "generated": 69,
+          "maxrss_mib": 97.5,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 41,
+            "fully_native": 41,
+            "host_calls": 0,
+            "host_time_s": 0,
+            "host_time_share": 0.0,
+            "native_share": 1.0,
+            "search_thread_s_est": 0.00114
+          },
+          "optimizations": [
+            "symmetry Permutations(Missionaries) x Permutations(Cannibals) (certificate generated; safety checks only)"
+          ],
+          "result": "safety failure",
+          "violated": "Solution",
+          "wall_s": 0.248
+        }
+      ],
+      "workers": 1
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.054,
+        0.054,
+        0.054
+      ],
+      "wall_s": [
+        0.054,
+        0.054,
+        0.054
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 0.00114,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}

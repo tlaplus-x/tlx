@@ -39,7 +39,7 @@ def machine_desc():
 def git_commit():
     c = git("rev-parse", "--short=12", "HEAD", check=False) or "unknown"
     # (The benchmark's own outputs and tooling do not change what is measured.)
-    dirty = git("status", "--porcelain", "--untracked-files=no", "--", ".", ":!bench", ":!scripts/bench.py", ":!scripts/tlc.py", check=False)
+    dirty = git("status", "--porcelain", "--untracked-files=no", "--", ".", ":!bench", ":!scripts", check=False)
     return c + ("-dirty" if dirty else "")
 
 

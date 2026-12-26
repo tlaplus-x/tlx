@@ -223,7 +223,8 @@ def _chart_layout(groups, cold_groups):
             continue
         rss_vals = [e['rss_ratio'] for e in entries if e.get('rss_ratio') and e['rss_ratio'] > 0]
         reduced = sum(1 for e in entries if e.get('reduced'))
-        cold_entries = cold_groups.get(group_key) or []
+        warm_models = {e['model'] for e in entries}
+        cold_entries = [e for e in (cold_groups.get(group_key) or []) if e['model'] in warm_models]
         cold_vals = [e['wall_ratio'] for e in cold_entries if e['wall_ratio'] and e['wall_ratio'] > 0]
         cohort_stats.append({
             'label': label,

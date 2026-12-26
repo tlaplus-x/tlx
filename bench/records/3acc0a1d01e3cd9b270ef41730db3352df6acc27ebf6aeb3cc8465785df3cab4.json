@@ -1,0 +1,166 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "5c6aa973ccbfafedc4480362b6417d37610edf15d39335875a6033abb1b454db",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "ext/etcd-raft/MCetcdraft_3s_t2",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": null,
+    "category": [
+      "external"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "5c6aa973ccbfafedc4480362b6417d37610edf15d39335875a6033abb1b454db",
+    "counts": {
+      "depth": null,
+      "distinct": null,
+      "generated": null,
+      "result": "skipped"
+    },
+    "date": "2026-12-27 20:29:58",
+    "id": "6bc58044f6af37916ffd4c3b",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 267.58599999999996,
+      "instructions": 4201825631256,
+      "rss_mib": 15297.199999999999,
+      "wall_s": 547.735
+    },
+    "mode": "default",
+    "model": "ext/etcd-raft/MCetcdraft_3s_t2",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/warm-ff535c76-s2of7.json/runs/medium:ext/etcd-raft/MCetcdraft_3s_t2:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 2,
+        "requested": 3
+      },
+      "source": "bench/records/3acc0a1d01e3cd9b270ef41730db3352df6acc27ebf6aeb3cc8465785df3cab4.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "external"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "completed_samples": 2,
+      "content_digest": "5c6aa973ccbfafedc4480362b6417d37610edf15d39335875a6033abb1b454db",
+      "count_problems": [],
+      "cpu": [
+        535.16,
+        0.012
+      ],
+      "depth": null,
+      "distinct": null,
+      "env": null,
+      "generated": null,
+      "instructions": [
+        4201825631256,
+        null
+      ],
+      "load": [
+        4.46,
+        8.86
+      ],
+      "median": 547.735,
+      "min": 495.47,
+      "mode": "default",
+      "model": "ext/etcd-raft/MCetcdraft_3s_t2",
+      "result": "skipped",
+      "rss_mib": [
+        30531.8,
+        62.6
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 535.16,
+          "error": "93,498 s/min), 6,792,521 distinct states found (789,862 ds/min), 4,394,280 states left on queue.\ncompile: native code (-O2) ready after 0.01s\ncompile: layout miss on pendingMessages (value ([mdest |-> s1, msource |-> s1, mterm |-> 2, mtype |-> \"RequestVoteResponse\", mvoteGranted |-> TRUE] :> 13)); widening and restarting\ncompile: lowering and code generation: 0.03s\ncompile: resuming the search at depth 14: 6933744 states re-encoded in 4.74s\n/home/ubuntu/tlx/target/tlx-bench-fvktcfff/tlx: Killed\n",
+          "maxrss_mib": 30531.8,
+          "optimizations": [],
+          "result": "unknown",
+          "wall_s": 495.47
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.012,
+          "maxrss_mib": 62.6,
+          "result": "timeout",
+          "wall_s": 600
+        }
+      ],
+      "skipped": "sample timeout",
+      "tier": "medium",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        495.47,
+        600
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 587.183,
+          "error": "t 2026-12-27 20:44:54: 37,708,662 states generated (4,904,776 s/min), 6,647,426 distinct states found (771,805 ds/min), 4,307,044 states left on queue.\ncompile: native code (-O2) ready after 1.69s\ncompile: layout miss on pendingMessages (value ([mdest |-> s1, msource |-> s1, mterm |-> 2, mtype |-> \"RequestVoteResponse\", mvoteGranted |-> TRUE] :> 13)); widening and restarting\ncompile: lowering and code generation: 1.79s\ncompile: resuming the search at depth 14: 6933744 states re-encoded in 4.66s\n",
+          "maxrss_mib": 30524.4,
+          "optimizations": [],
+          "result": "unknown",
+          "wall_s": 550.566
+        }
+      ],
+      "workers": 1
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        535.16,
+        0.012
+      ],
+      "wall_s": [
+        495.47,
+        600
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}

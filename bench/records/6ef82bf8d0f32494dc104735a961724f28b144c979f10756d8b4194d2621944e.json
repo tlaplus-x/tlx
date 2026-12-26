@@ -1,0 +1,224 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "e2bcdb0f572ed452a5208bd9fc9fa6d3e7fe38e60ca572629cbc22ce9d140209",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "bcastByz/bcastByz",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "01147306ff7faa78d2d623d4",
+    "category": [
+      "corpus"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "e2bcdb0f572ed452a5208bd9fc9fa6d3e7fe38e60ca572629cbc22ce9d140209",
+    "counts": {
+      "depth": 7,
+      "distinct": 680,
+      "generated": 10434,
+      "result": "success"
+    },
+    "date": "2026-12-27 20:29:56",
+    "evaluations": 22406,
+    "fully_native": 20382,
+    "host_calls": 2088,
+    "host_s": 0.0024907510000000002,
+    "host_time_share": 0.022768833471977185,
+    "id": "6ad9e6986ec7b2bc3ae16797",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.268,
+      "instructions": 1887665790,
+      "rss_mib": 65.3,
+      "wall_s": 0.267
+    },
+    "mode": "default",
+    "model": "bcastByz/bcastByz",
+    "native_share": 0.9096670534678212,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/warm-ff535c76-s3of7.json/runs/small:bcastByz/bcastByz:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/6ef82bf8d0f32494dc104735a961724f28b144c979f10756d8b4194d2621944e.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "e2bcdb0f572ed452a5208bd9fc9fa6d3e7fe38e60ca572629cbc22ce9d140209",
+      "count_problems": [],
+      "cpu": [
+        0.266,
+        0.27,
+        0.268
+      ],
+      "depth": 7,
+      "distinct": 680,
+      "env": null,
+      "generated": 10434,
+      "instructions": [
+        1887665790,
+        1887674039,
+        1887663725
+      ],
+      "load": [
+        1.61,
+        1.61
+      ],
+      "median": 0.267,
+      "min": 0.266,
+      "mode": "default",
+      "model": "bcastByz/bcastByz",
+      "native_coverage": {
+        "diagnostic": true,
+        "evaluations": 22406,
+        "fully_native": 20382,
+        "host_calls": 2088,
+        "host_time_s": 0.0024907510000000002,
+        "host_time_share": 0.022768833471977185,
+        "native_share": 0.9096670534678212,
+        "search_thread_s_est": 0.109393
+      },
+      "result": "success",
+      "rss_mib": [
+        65.7,
+        65.3,
+        65.3
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.266,
+          "depth": 7,
+          "distinct": 680,
+          "generated": 10434,
+          "maxrss_mib": 65.7,
+          "optimizations": [
+            "symmetry Permutations(Proc) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 0.266
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.27,
+          "depth": 7,
+          "distinct": 680,
+          "generated": 10434,
+          "maxrss_mib": 65.3,
+          "optimizations": [
+            "symmetry Permutations(Proc) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 0.277
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.268,
+          "depth": 7,
+          "distinct": 680,
+          "generated": 10434,
+          "maxrss_mib": 65.3,
+          "optimizations": [
+            "symmetry Permutations(Proc) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 0.267
+        }
+      ],
+      "tier": "small",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        0.266,
+        0.277,
+        0.267
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.671,
+          "depth": 7,
+          "distinct": 680,
+          "generated": 10434,
+          "maxrss_mib": 98.6,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 22406,
+            "fully_native": 20382,
+            "host_calls": 2088,
+            "host_time_s": 0.0024907510000000002,
+            "host_time_share": 0.022768833471977185,
+            "native_share": 0.9096670534678212,
+            "search_thread_s_est": 0.109393
+          },
+          "optimizations": [
+            "symmetry Permutations(Proc) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 0.685
+        }
+      ],
+      "workers": 1
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.266,
+        0.27,
+        0.268
+      ],
+      "wall_s": [
+        0.266,
+        0.277,
+        0.267
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 0.109393,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}
