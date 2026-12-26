@@ -453,10 +453,13 @@ impl LiveSpec {
     ) -> EResult<Vec<u64>> {
         let cx = Ctx::state(s, level);
         let (state_memo, direct) = memo.split_state();
+        let bypass = ip.bypass_fast_paths();
         STEPS.with(|steps| {
             self.eval_state_bits_in(state_memo, |i| match &self.state_atoms[i] {
                 StateAtom::Pred(_) => self.eval_state_with_steps(ip, steps, i, s, level, &cx),
-                StateAtom::EnabledVia(t, a) if tlx_runtime::SourceMemo::bit_set(direct, *t as usize) => ip.eval_bool(&a.expr, &a.env, &cx),
+                StateAtom::EnabledVia(t, a) if bypass || tlx_runtime::SourceMemo::bit_set(direct, *t as usize) => {
+                    ip.eval_bool(&a.expr, &a.env, &cx)
+                }
                 StateAtom::EnabledVia(t, _) => Ok(out.iter().any(|b| b[*t as usize / 64] >> (t % 64) & 1 == 1)),
             })
         })
@@ -488,6 +491,13 @@ impl LiveSpec {
     /// `EnabledVia` atom as its predicate `ENABLED <<A>>_v`).
     pub fn eval_state_atom(&self, ip: &Arc<Interp>, i: usize, s: &[Value], level: u32) -> EResult<bool> {
         self.eval_state_atom_ctx(ip, i, &Ctx::state(s, level))
+    }
+
+    /// Whether action atom `i` (including its action body, subscript, and
+    /// captured environment) may evaluate an effectful builtin.
+    pub(super) fn action_atom_has_effects(&self, ip: &Interp, i: usize) -> bool {
+        let atom = &self.action_atoms[i];
+        super::spec::exprs_may_have_effects(ip, [atom.expr.clone()], &atom.env)
     }
 
     /// Action atom `i` on the step `s -> t` of the behavior graph, if it is
@@ -525,9 +535,10 @@ impl LiveSpec {
                 *slot = true;
             }
         }
-        let mut by_first: HashMap<*const ExprKind, Vec<(usize, Clause)>> = HashMap::new();
-        for (j, a) in actions.iter().enumerate() {
-            for clause in clauses(ip, &a.expr, &a.env) {
+        let action_clauses: Vec<Vec<Clause>> = actions.iter().map(|a| clauses(ip, &a.expr, &a.env)).collect();
+        let mut by_first: HashMap<*const ExprKind, Vec<(usize, &Clause)>> = HashMap::new();
+        for (j, cs) in action_clauses.iter().enumerate() {
+            for clause in cs {
                 if let Some((first, _)) = clause.first() {
                     by_first.entry(Arc::as_ptr(&first.kind)).or_default().push((j, clause));
                 }
@@ -537,7 +548,7 @@ impl LiveSpec {
         let mut decided = vec![0u64; words];
         let mut per_action = vec![vec![0u64; words]; actions.len()];
         for (i, atom) in self.action_atoms.iter().enumerate() {
-            if guard_actions[i] {
+            if guard_actions[i] || self.action_atom_has_effects(ip, i) {
                 continue;
             }
             let ExprKind::AngleAction { action, .. } = &*atom.expr.kind else { continue };
@@ -554,7 +565,7 @@ impl LiveSpec {
                     }
                     of.len() > before
                 });
-            if all {
+            if all && clauses_safe_under_excluded(ip, &mine, &action_clauses, &of) {
                 decided[i / 64] |= 1 << (i % 64);
                 for j in of {
                     per_action[j][i / 64] |= 1 << (i % 64);
@@ -737,7 +748,7 @@ impl LiveSpec {
 
 mod clauses;
 mod steps;
-use clauses::{clause_implies, clauses, same_clause_ordered, Clause};
+use clauses::{clauses, clauses_cover_next_safe, clauses_covered, clauses_safe_under_excluded, same_clause_ordered, Clause};
 pub(crate) use steps::evict_steps;
 #[cfg(test)]
 use steps::AngleSteps;
@@ -798,7 +809,14 @@ pub(super) fn live_spec(ip: &Arc<Interp>, props: &[(String, Expr)], spec_tempora
         .spec
         .action_atoms
         .iter()
-        .map(|a| matches!(&*a.expr.kind, ExprKind::AngleAction { action, .. } if b.covers_next(action, &a.env)))
+        .enumerate()
+        .map(|(i, a)| {
+            matches!(
+                &*a.expr.kind,
+                ExprKind::AngleAction { action, .. }
+                    if !b.spec.action_atom_has_effects(ip, i) && b.covers_next(action, &a.env)
+            )
+        })
         .collect();
     Ok(b.spec)
 }
@@ -1021,8 +1039,10 @@ impl<'b> Builder<'b> {
     fn action_atom(&mut self, expr: Expr, env: &Env) -> Ltl {
         let i = self.spec.action_atoms.len();
         if let ExprKind::AngleAction { action, .. } = &*expr.kind {
-            self.spec.from_steps.resize(i + 1, FromSteps::No);
-            self.spec.from_steps[i] = if self.covered(action, env) { FromSteps::Covered } else { FromSteps::Bounded };
+            if !super::spec::exprs_may_have_effects(self.ip, [expr.clone()], env) {
+                self.spec.from_steps.resize(i + 1, FromSteps::No);
+                self.spec.from_steps[i] = if self.covered(action, env) { FromSteps::Covered } else { FromSteps::Bounded };
+            }
         }
         self.spec.action_atoms.push(Atom { expr, env: env.clone() });
         Ltl::Action(i as u32)
@@ -1042,9 +1062,9 @@ impl<'b> Builder<'b> {
             self.spec.state_atoms.push(StateAtom::Pred(enabled));
             return (self.spec.state_atoms.len() as u32 - 1, t);
         }
-        let covered = matches!(self.spec.from_steps.get(t as usize), Some(FromSteps::Covered));
-        let atom = if covered { StateAtom::EnabledVia(t, enabled) } else { StateAtom::Pred(enabled) };
-        if !covered {
+        let how = self.spec.from_steps.get(t as usize).copied().unwrap_or_default();
+        let atom = if how == FromSteps::Covered { StateAtom::EnabledVia(t, enabled) } else { StateAtom::Pred(enabled) };
+        if how == FromSteps::Bounded {
             // (Decided by the enumeration of A's steps where it can be.)
             let k = self.spec.state_atoms.len();
             self.spec.enabled_steps.resize(k + 1, None);
@@ -1055,25 +1075,24 @@ impl<'b> Builder<'b> {
     }
 
     /// Whether every step of `action` (in `env`) is certainly a step of
-    /// the next-state relation: each of its conjunctive clauses implies at
-    /// least one clause of the next-state relation (every conjunct in that
-    /// `Next` clause occurs in `action`'s clause with the same expression node
-    /// and environment bindings; see `clauses`). Then `ENABLED <<A>>_v` is
+    /// the next-state relation in the exact same left-to-right guard order
+    /// without side effects (see `clauses_covered`). Then `ENABLED <<A>>_v` is
     /// whether some successor of the state is an `<<A>>_v` step.
     fn covered(&self, action: &Expr, env: &Env) -> bool {
-        let mine = clauses(self.ip, action, env);
-        !mine.is_empty() && mine.iter().all(|a| self.next_clauses.iter().any(|b| clause_implies(&self.ip.prog, a, b)))
-    }
-
-    /// Whether every step of the next-state relation is a step of `action`
-    /// (in `env`): each conjunctive clause of the next-state relation implies
-    /// at least one clause of `action` (the converse of `covered`).
-    fn covers_next(&self, action: &Expr, env: &Env) -> bool {
-        if self.next_clauses.is_empty() {
+        if super::spec::exprs_may_have_effects(self.ip, [action.clone()], env) {
             return false;
         }
-        let mine = clauses(self.ip, action, env);
-        self.next_clauses.iter().all(|b| mine.iter().any(|a| clause_implies(&self.ip.prog, b, a)))
+        clauses_covered(&self.ip.prog, &clauses(self.ip, action, env), &self.next_clauses)
+    }
+
+    /// Whether every step of the next-state relation is guaranteed to satisfy
+    /// `action` (in `env`) without introducing new evaluation errors or
+    /// skipping side effects (see `clauses_cover_next_safe`).
+    fn covers_next(&self, action: &Expr, env: &Env) -> bool {
+        if self.next_clauses.is_empty() || super::spec::exprs_may_have_effects(self.ip, [action.clone()], env) {
+            return false;
+        }
+        clauses_cover_next_safe(self.ip, &clauses(self.ip, action, env), &self.next_clauses)
     }
 
     fn remaining_nodes(&self) -> usize {

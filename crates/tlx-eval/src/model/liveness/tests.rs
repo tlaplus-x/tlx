@@ -1324,3 +1324,138 @@ fn temporal_equiv_action_forms_and_discarded_assumption_rollback() {
     let m_taut = load("INIT Init\nNEXT Next\nPROPERTY PropTautInvalidAct\n").expect("tautology over invalid action must build");
     assert!(tlx_live::is_tautology(m_taut.live.props.iter().map(|(_, f)| f)));
 }
+
+#[test]
+fn steps_declines_unhashable_lazy_values_and_preserves_eq_tlc_order_and_effects() {
+    let _lock = crate::memo::CACHE_MEM_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tlx_testkit::TempDir::new("live-steps-lazy-eq");
+    let body = "\
+EXTENDS Naturals, TLC
+VARIABLES f, x
+ActSubsetNat == <<f' = SUBSET Nat /\\ x' = 1>>_x
+ActLazyFcn == <<f' = [n \\in Nat |-> n] /\\ x' = 1>>_x
+ActBigSubset == <<f' = SUBSET (1..31) /\\ x' = 1>>_x
+ActIntOnly == <<x' = 1>>_f
+ActIntThenStr == <<(x' = 1) \\/ (x' = \"a\")>>_f
+ActStrThenInt == <<(x' = \"a\") \\/ (x' = 1)>>_f
+ActDiscardedOrB == <<(x' = 1 /\\ f = 1) \\/ (x' = \"a\" /\\ f' = 1)>>_f
+ActDiscardedEmpty == <<x' = 1 /\\ f = 1>>_f
+ActDiscardedSetEmpty == <<x' = {1} /\\ f = 1>>_f
+ActEmptyRecSet == <<x' \\in [a : 1..f]>>_f
+ActEmptyProduct == <<x' \\in (1..f) \\X {0}>>_f
+ActEmptyFcnSet == <<x' \\in [1..2 -> {}]>>_f
+ActEmptyRecSetOrB == <<(x' \\in [a : 1..f]) \\/ (x' = \"a\" /\\ f' = 1)>>_f
+ActEmptyProductOrB == <<(x' \\in (1..f) \\X {0}) \\/ (x' = \"a\" /\\ f' = 1)>>_f
+ActEmptyFcnSetOrB == <<(x' \\in [1..2 -> {}]) \\/ (x' = \"a\" /\\ f' = 1)>>_f
+ActEffect == <<TLCSet(1, TLCGet(1) + 1) /\\ x' = 1>>_x
+InitReg == TLCSet(1, 0)
+ReadReg == TLCGet(1)
+";
+    let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+    let prog = tlx_sema::Program::load(&path, &[]).unwrap();
+    let ip = Interp::new(prog, Default::default()).unwrap();
+    let build_live = |def_name: &str| -> LiveSpec {
+        let d = ip.root_def(def_name).unwrap();
+        let DefKind::Op(expr) = &ip.prog.defs[d.idx()].kind else { panic!("not op") };
+        let mut live = LiveSpec::default();
+        live.action_atoms.push(Atom { expr: expr.clone(), env: Env::default() });
+        live.check_action.push(tlx_live::CheckExpr::Action(0));
+        live.from_steps.push(FromSteps::Bounded);
+        live
+    };
+
+    // 1. Non-hash-ready partial successors (`SUBSET Nat`, `[n \in Nat |-> n]`, `SUBSET (1..31)`)
+    //    must decline STEPS caching without panicking.
+    for def_name in ["ActSubsetNat", "ActLazyFcn", "ActBigSubset"] {
+        let live = build_live(def_name);
+        let s = [Value::Int(0), Value::Int(0)];
+        let t = [Value::Int(0), Value::Int(1)];
+        let res = live.action_bits(&ip, &s, &t, 1);
+        assert!(res.is_err(), "{def_name} comparing Int with lazy value must raise EvalError, not panic");
+        STEPS.with(|steps| assert!(matches!(steps.borrow().atoms[0], AngleSteps::Eval), "{def_name} must decline STEPS caching"));
+    }
+
+    // 2. `StepSet::contains` must raise string-vs-int comparison error on `"a" = 1`,
+    //    and preserve enumeration order when `(x' = 1) \/ (x' = "a")` precedes `"a"`.
+    let live_int = build_live("ActIntOnly");
+    let err = live_int
+        .action_bits(&ip, &[Value::Int(0), Value::Int(0)], &[Value::Int(1), Value::str("a")], 1)
+        .expect_err("x' = 1 on x = \"a\" must raise type error");
+    assert!(err.to_string().contains("equality") || err.to_string().contains("compare"), "{err}");
+
+    let live_int_str = build_live("ActIntThenStr");
+    let err = live_int_str
+        .action_bits(&ip, &[Value::Int(0), Value::Int(0)], &[Value::Int(1), Value::str("a")], 1)
+        .expect_err("(x' = 1) \\/ (x' = \"a\") on x = \"a\" must fail on first disjunct");
+    assert!(err.to_string().contains("equality") || err.to_string().contains("compare"), "{err}");
+
+    let live_str_int = build_live("ActStrThenInt");
+    let bits = live_str_int
+        .action_bits(&ip, &[Value::Int(0), Value::Int(0)], &[Value::Int(1), Value::str("a")], 1)
+        .expect("(x' = \"a\") \\/ (x' = 1) on x = \"a\" must short-circuit on first disjunct");
+    assert_eq!(bits, [1]);
+
+    // 2b. Branches discarded by a trailing filter (`f = 1` at `f = 0`) and empty
+    //     structured/interval membership domains must still preserve target shape/type
+    //     errors, both standalone and when followed by a surviving disjunct.
+    for def_name in [
+        "ActDiscardedOrB",
+        "ActDiscardedEmpty",
+        "ActDiscardedSetEmpty",
+        "ActEmptyRecSet",
+        "ActEmptyProduct",
+        "ActEmptyFcnSet",
+        "ActEmptyRecSetOrB",
+        "ActEmptyProductOrB",
+        "ActEmptyFcnSetOrB",
+    ] {
+        let live_disc = build_live(def_name);
+        let err = live_disc
+            .action_bits(&ip, &[Value::Int(0), Value::str("a")], &[Value::Int(1), Value::str("a")], 1)
+            .expect_err(&format!("{def_name} must raise membership/comparison error on incompatible target"));
+        assert!(!err.to_string().is_empty(), "{def_name}: {err}");
+    }
+
+    // 3. Effectful atoms (`TLCSet`) must bypass STEPS caching so every evaluation executes.
+    let live_eff = build_live("ActEffect");
+    let def_expr = |name: &str| {
+        let d = ip.root_def(name).unwrap();
+        let DefKind::Op(expr) = &ip.prog.defs[d.idx()].kind else { panic!("not op") };
+        expr
+    };
+    ip.eval(def_expr("InitReg"), &Env::default(), &Ctx::NONE).unwrap();
+    assert_eq!(live_eff.action_bits(&ip, &[Value::Int(0), Value::Int(0)], &[Value::Int(0), Value::Int(1)], 1).unwrap(), [1]);
+    assert_eq!(live_eff.action_bits(&ip, &[Value::Int(0), Value::Int(0)], &[Value::Int(0), Value::Int(1)], 1).unwrap(), [1]);
+    let count = ip.eval(def_expr("ReadReg"), &Env::default(), &Ctx::NONE).unwrap();
+    assert_eq!(count, Value::Int(2), "STEPS must not suppress repeated TLCSet side effects");
+}
+
+#[test]
+fn paranoid_state_bits_bypasses_enabled_via_derivation() {
+    let dir = tlx_testkit::TempDir::new("live-paranoid-enabled-via");
+    let body = "\
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+Spec == Init /\\ [][Next]_x /\\ WF_x(Next)
+Prop == <>(x = 1)
+";
+    let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+    let load = |paranoid: bool| {
+        let cfg = tlx_front::cfg::parse_cfg("SPECIFICATION Spec\nPROPERTY Prop\n").unwrap();
+        let prog = tlx_sema::Program::load(&path, &[]).unwrap();
+        let mut ip = Interp::new(prog, cfg).unwrap();
+        Arc::get_mut(&mut ip).unwrap().set_paranoid(paranoid);
+        crate::model::InterpModel::new(ip).unwrap()
+    };
+    let fast = load(false);
+    let paranoid = load(true);
+    let f = fast.live.fairness[0];
+    assert!(matches!(fast.live.state_atoms[f.enabled as usize], StateAtom::EnabledVia(..)));
+    // With empty `out`, non-paranoid derives `0` from `out`, while paranoid evaluates `ENABLED <<Next>>_x` directly (`1`).
+    let fast_bits = fast.live.state_bits(&fast.ip, &[Value::Int(0)], 1, &[]).unwrap();
+    let paranoid_bits = paranoid.live.state_bits(&paranoid.ip, &[Value::Int(0)], 1, &[]).unwrap();
+    assert_eq!((fast_bits[f.enabled as usize / 64] >> (f.enabled % 64)) & 1, 0);
+    assert_eq!((paranoid_bits[f.enabled as usize / 64] >> (f.enabled % 64)) & 1, 1);
+}

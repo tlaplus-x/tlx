@@ -15,6 +15,7 @@ use tlx_testkit::TempDir;
 
 const EXIT_OK: i32 = 0;
 const EXIT_TEMPORAL: i32 = 13;
+const EXIT_ASSERT: i32 = 14;
 const EXIT_ACTION_ERR: i32 = 75;
 const EXIT_EVAL: i32 = 255;
 
@@ -384,5 +385,292 @@ fn action_mask_escaped_late_outlier_preserves_subscript_error() {
         let (code, text) = run(dir_wf.path(), "LateWf", &full_args, env);
         assert_eq!(code, EXIT_OK, "late_outlier_wf [{mode}]: expected exit {EXIT_OK}, got {code}\n{text}");
         assert!(text.contains("No error has been found"), "late_outlier_wf [{mode}]:\n{text}");
+    }
+}
+
+#[test]
+fn covers_next_soundness_regressions() {
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let cases: &[(&str, &str, &str, i32, &str)] = &[
+        // Dropped guard in `<<Act>>_v` must not be skipped by `covers_next`:
+        (
+            "dropped_guard_single_clause",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == (x # 0 /\\ 1 \\div x = 1 /\\ x' = 1) \\/ (x = 0 /\\ x' = 1)\nAct == (1 \\div x = 1 /\\ x' = 1) \\/ (x = 0 /\\ x' = 1)\nSpec == Init /\\ [][Next]_x\nProp == []<><<Act>>_x\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "\\div",
+        ),
+        // Extra failing disjunct before matching `Step` (2- and 3-disjunct perturbations):
+        (
+            "extra_failing_disjunct_two",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nStep == x' = 1 - x\nNext == Step\nSpec == Init /\\ [][Next]_x\nProp == []<><<(1 \\div x = 0) \\/ Step>>_x\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "\\div",
+        ),
+        (
+            "extra_failing_disjunct_three",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nA == x = 0 /\\ x' = 1\nB == x = 1 /\\ x' = 0\nNext == A \\/ B\nSpec == Init /\\ [][Next]_x\nProp == []<><<(1 \\div x = 0) \\/ A \\/ B>>_x\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "\\div",
+        ),
+        // Reordered conjuncts moving partial division ahead of its guard:
+        (
+            "reordered_conjuncts",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == (x # 0 /\\ 1 \\div x = 1 /\\ x' = 1) \\/ (x = 0 /\\ x' = 1)\nAct == (1 \\div x = 1 /\\ x # 0 /\\ x' = 1) \\/ (x = 0 /\\ x' = 1)\nSpec == Init /\\ [][Next]_x\nProp == []<><<Act>>_x\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "\\div",
+        ),
+        // Reordered disjuncts putting an incompatible primed comparison first:
+        (
+            "reordered_disjuncts",
+            "---- MODULE M ----\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nA == x' = 1 /\\ y' = 1\nB == x' = \"a\" /\\ y' = 2\nNext == A \\/ B\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == []<><<B \\/ A>>_y\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "equality",
+        ),
+        // Exact syntactic `Next == A \/ B` with incompatible primed types across disjuncts
+        // must not skip evaluating `A` on `B`'s edge via `covers_next` / `step_atom`:
+        (
+            "heterogeneous_identical_next_preserves_error",
+            "---- MODULE M ----\nVARIABLES x, y\nInit == x = \"a\" /\\ y = 0\nA == x' = 1 /\\ y' = 1\nB == x' = \"a\" /\\ y' = 1\nNext == A \\/ B\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == []<><<Next>>_y\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "equality",
+        ),
+        // Excluded action `B` producing incompatible `x = "a"` must not let `action_masks`
+        // skip evaluating `<<A>>_y` on `B`'s edge:
+        (
+            "heterogeneous_action_mask_preserves_body_error",
+            "---- MODULE M ----\nVARIABLES x, y\nInit == x = \"a\" /\\ y = 0\nA == x' = 1 /\\ y' = 1\nB == x' = \"a\" /\\ y' = 1\nNext == A \\/ B\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == []<><<A>>_y\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "equality",
+        ),
+        // Effectful `TLCSet` inside `<<Next>>_x` must execute rather than being skipped:
+        (
+            "tlcset_effect_not_skipped",
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == TLCSet(1, 0) /\\ x = 0\nNext == x = 0 /\\ x' = 1 /\\ TLCSet(1, TLCGet(1) + 1)\nSpec == Init /\\ [][Next]_x\nProp == <>~<>(<<Next>>_x)\nPost == TLCGet(1) >= 2\n====\n",
+            "SPECIFICATION Spec\nPROPERTY Prop\nPOSTCONDITION Post\n",
+            EXIT_OK,
+            "No error has been found",
+        ),
+        // Positive control: pure `[]<><<Next>>_vars` succeeds across all modes:
+        (
+            "valid_next_covers_next",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLES x, y\nvars == <<x, y>>\nInit == x = 0 /\\ y = 0\nNext == (x = 0 /\\ x' = 1 /\\ y' = 1) \\/ (x = 1 /\\ x' = 0 /\\ y' = 0)\nSpec == Init /\\ [][Next]_vars /\\ WF_vars(Next)\nProp == []<><<Next>>_vars\n====\n",
+            cfg,
+            EXIT_OK,
+            "No error has been found",
+        ),
+    ];
+    check_cases("covers-next", cases);
+}
+
+#[test]
+fn covered_enabled_via_soundness_regressions() {
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let cases: &[(&str, &str, &str, i32, &str)] = &[
+        // Strengthened `SF_vars` with partial conjunct when outgoing step keeps `v' = v`:
+        (
+            "sf_strengthened_partial_conjunct",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLES x, y\nvars == <<x, y>>\nInit == x = 0 /\\ y = 0\nStep == x = 1 /\\ x' = 2\nStutter == x = 0 /\\ x' = 0\nG1 == y' = y\nNext == (Step \\/ Stutter) /\\ G1\nSpec == Init /\\ [][Next]_vars /\\ SF_vars((1 \\div x = 1 /\\ Step) /\\ G1)\nProp == <>(x = 2)\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "\\div",
+        ),
+        // Strengthened `WF_vars` with partial conjunct when outgoing step keeps `v' = v`:
+        (
+            "wf_strengthened_partial_conjunct",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLES x, y\nvars == <<x, y>>\nInit == x = 0 /\\ y = 0\nStep == x = 1 /\\ x' = 2\nStutter == x = 0 /\\ x' = 0\nG1 == y' = y\nNext == (Step \\/ Stutter) /\\ G1\nSpec == Init /\\ [][Next]_vars /\\ WF_vars((1 \\div x = 1 /\\ Step) /\\ G1)\nProp == <>(x = 2)\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "\\div",
+        ),
+        // Reordered conjuncts in `SF_vars` and `WF_vars`:
+        (
+            "sf_reordered_conjuncts",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLES x, y\nvars == <<x, y>>\nInit == x = 0 /\\ y = 0\nA1 == x # 0 /\\ 1 \\div x = 1 /\\ x' = 1\nA2 == x = 0 /\\ x' = 0\nG1 == y' = y\nNext == (A1 \\/ A2) /\\ G1\nSpec == Init /\\ [][Next]_vars /\\ SF_vars((1 \\div x = 1 /\\ x # 0 /\\ x' = 1) /\\ G1)\nProp == <>(x = 1)\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "\\div",
+        ),
+        (
+            "wf_reordered_conjuncts",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLES x, y\nvars == <<x, y>>\nInit == x = 0 /\\ y = 0\nA1 == x # 0 /\\ 1 \\div x = 1 /\\ x' = 1\nA2 == x = 0 /\\ x' = 0\nG1 == y' = y\nNext == (A1 \\/ A2) /\\ G1\nSpec == Init /\\ [][Next]_vars /\\ WF_vars((1 \\div x = 1 /\\ x # 0 /\\ x' = 1) /\\ G1)\nProp == <>(x = 1)\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "\\div",
+        ),
+        // Positive control: exact ordered clause match `WF_vars(A1 /\ G1)` under `Next == (A1 \/ A2) /\ G1`:
+        (
+            "exact_ordered_wf_enabled_via",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLES x, y\nvars == <<x, y>>\nInit == x = 0 /\\ y = 0\nA1 == x = 0 /\\ x' = 1\nA2 == x = 1 /\\ x' = 0\nG1 == y' = y\nNext == (A1 \\/ A2) /\\ G1\nSpec == Init /\\ [][Next]_vars /\\ WF_vars(A1 /\\ G1)\nProp == <>(x = 1)\n====\n",
+            cfg,
+            EXIT_OK,
+            "No error has been found",
+        ),
+    ];
+    check_cases("covered-enabled-via", cases);
+}
+
+#[test]
+fn steps_cache_lazy_values_and_eq_tlc_regressions() {
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let cases: &[(&str, &str, &str, i32, &str)] = &[
+        // Non-enumerable / unhashable partial successors must not panic in `StepSet::new`:
+        (
+            "subset_nat_no_panic",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES f, x\nInit == f = 0 /\\ x = 0\nNext == f' = 0 /\\ x' = 1 - x\nSpec == Init /\\ [][Next]_<<f, x>>\nProp == []<><<f' = SUBSET Nat /\\ x' = 1>>_x\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "equality",
+        ),
+        (
+            "lazy_fcn_nat_no_panic",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES f, x\nInit == f = 0 /\\ x = 0\nNext == f' = 0 /\\ x' = 1 - x\nSpec == Init /\\ [][Next]_<<f, x>>\nProp == []<><<f' = [n \\in Nat |-> n] /\\ x' = 1>>_x\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "equality",
+        ),
+        (
+            "big_subset_no_panic",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES f, x\nInit == f = 0 /\\ x = 0\nNext == f' = 0 /\\ x' = 1 - x\nSpec == Init /\\ [][Next]_<<f, x>>\nProp == []<><<f' = SUBSET (1..31) /\\ x' = 1>>_x\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "equality",
+        ),
+        // `StepSet::contains` must raise TLC's string-vs-int comparison error on `x' = 1` vs `x = "a"`:
+        (
+            "incomparable_str_vs_int",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = \"a\" /\\ y = 0\nNext == x' = \"a\" /\\ y' = 1 - y\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == []<><<x' = 1>>_y\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "equality",
+        ),
+        // Enumeration-order comparability: `(x' = 1) \/ (x' = "a")` fails on `1 = "a"` before `"a" = "a"`:
+        (
+            "enum_order_int_before_str_errors",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = \"a\" /\\ y = 0\nNext == x' = \"a\" /\\ y' = 1 - y\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == []<><<(x' = 1) \\/ (x' = \"a\")>>_y\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "equality",
+        ),
+        // Converse order: `(x' = "a") \/ (x' = 1)` matches `"a" = "a"` first and short-circuits:
+        (
+            "enum_order_str_before_int_succeeds",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = \"a\" /\\ y = 0\nNext == x' = \"a\" /\\ y' = 1 - y\nSpec == Init /\\ [][Next]_<<x, y>> /\\ WF_<<x, y>>(Next)\nProp == []<><<(x' = \"a\") \\/ (x' = 1)>>_y\n====\n",
+            cfg,
+            EXIT_OK,
+            "No error has been found",
+        ),
+        // `STEPS` discarded branches: trailing filter `y = 1` drops `x' = 1` during enumeration,
+        // yet direct evaluation still reaches `x' = 1` on `x = "a"` (both with `\/ B` and empty):
+        (
+            "steps_discarded_branch_with_surviving_disjunct",
+            "---- MODULE M ----\nVARIABLES x, y\nInit == x = \"a\" /\\ y = 0\nB == x' = \"a\" /\\ y' = 1\nNext == B\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == []<><<(x' = 1 /\\ y = 1) \\/ B>>_y\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "equality",
+        ),
+        (
+            "steps_discarded_branch_empty_enumeration",
+            "---- MODULE M ----\nVARIABLES x, y\nInit == x = \"a\" /\\ y = 0\nB == x' = \"a\" /\\ y' = 1\nNext == B\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == []<><<(x' = 1 /\\ y = 1)>>_y\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "equality",
+        ),
+        (
+            "steps_discarded_branch_non_scalar_empty_enumeration",
+            "---- MODULE M ----\nVARIABLES x, y\nInit == x = \"a\" /\\ y = 0\nB == x' = \"a\" /\\ y' = 1\nNext == B\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == []<><<(x' = {1} /\\ y = 1)>>_y\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "equality",
+        ),
+        // Empty structured/interval membership domains still validate target shape in TLC
+        // (both standalone and when followed by a surviving disjunct):
+        (
+            "steps_empty_record_set_membership",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = \"idle\" /\\ y = 0\nNext == x' = \"idle\" /\\ y' = 1\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == []<><<x' \\in [a : 1..y]>>_y\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "record",
+        ),
+        (
+            "steps_empty_product_set_membership",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = \"idle\" /\\ y = 0\nNext == x' = \"idle\" /\\ y' = 1\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == []<><<x' \\in (1..y) \\X {0}>>_y\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "tuple",
+        ),
+        (
+            "steps_empty_fcn_set_membership",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = \"idle\" /\\ y = 0\nNext == x' = \"idle\" /\\ y' = 1\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == []<><<x' \\in [1..2 -> {}]>>_y\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "function",
+        ),
+        (
+            "steps_empty_record_set_membership_with_surviving_disjunct",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = \"idle\" /\\ y = 0\nB == x' = \"idle\" /\\ y' = 1\nNext == B\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == []<><<(x' \\in [a : 1..y]) \\/ B>>_y\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "record",
+        ),
+        (
+            "steps_empty_product_set_membership_with_surviving_disjunct",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = \"idle\" /\\ y = 0\nB == x' = \"idle\" /\\ y' = 1\nNext == B\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == []<><<(x' \\in (1..y) \\X {0}) \\/ B>>_y\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "tuple",
+        ),
+        (
+            "steps_empty_fcn_set_membership_with_surviving_disjunct",
+            "---- MODULE M ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = \"idle\" /\\ y = 0\nB == x' = \"idle\" /\\ y' = 1\nNext == B\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == []<><<(x' \\in [1..2 -> {}]) \\/ B>>_y\n====\n",
+            cfg,
+            EXIT_EVAL,
+            "function",
+        ),
+    ];
+    check_cases("steps-lazy-eq", cases);
+}
+
+#[test]
+fn simulate_and_bfs_liveness_assert_exits_14() {
+    let tla = "---- MODULE SimAssert ----\n\
+        EXTENDS TLC\n\
+        VARIABLE x\n\
+        Init == x = 0\n\
+        Next == x' = 1\n\
+        Spec == Init /\\ [][Next]_x\n\
+        Prop == <>(Assert(x # 0, \"boom\"))\n\
+        ====\n";
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let dir = write_spec("sim-live-assert", "SimAssert", tla, cfg);
+
+    // Model checking across all tiers exits 14 (`EXIT_ASSERT`).
+    for &(mode, args, env) in MODES {
+        let (code, text) = run(dir.path(), "SimAssert", args, env);
+        assert_eq!(code, EXIT_ASSERT, "bfs_assert [{mode}]: expected exit {EXIT_ASSERT}, got {code}\n{text}");
+        assert!(text.contains("\"boom\""), "bfs_assert [{mode}]: missing assert payload\n{text}");
+    }
+
+    // `-simulate` liveness checking also exits 14 (`EXIT_ASSERT`), not 75 or 255.
+    let sim_modes: &[(&str, &[&str], &[(&str, &str)])] = &[
+        ("sim -tlc -interp", &["-tlc", "-interp", "-simulate", "num=2", "-depth", "5", "-seed", "1", "-workers", "1", "-deadlock"], &[]),
+        ("sim -tlc -compile", &["-tlc", "-compile", "-simulate", "num=2", "-depth", "5", "-seed", "1", "-workers", "1", "-deadlock"], &[]),
+        ("sim default", &["-simulate", "num=2", "-depth", "5", "-seed", "1", "-workers", "1", "-deadlock"], &[]),
+        (
+            "sim paranoid",
+            &["-compile", "-simulate", "num=2", "-depth", "5", "-seed", "1", "-workers", "1", "-deadlock"],
+            &[("TLX_PARANOID", "1")],
+        ),
+    ];
+    for &(mode, args, env) in sim_modes {
+        let (code, text) = run(dir.path(), "SimAssert", args, env);
+        assert_eq!(code, EXIT_ASSERT, "sim_assert [{mode}]: expected exit {EXIT_ASSERT}, got {code}\n{text}");
+        assert!(text.contains("\"boom\""), "sim_assert [{mode}]: missing assert payload\n{text}");
     }
 }
