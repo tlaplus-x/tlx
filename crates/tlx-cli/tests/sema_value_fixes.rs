@@ -104,3 +104,132 @@ Inv == (EmptyMap = <<>>)
     assert_eq!(code_cmp, 0, "{out_cmp}");
     assert_eq!(tlx_testkit::cli::counts(&out_cmp), tlx_testkit::cli::counts(&out_tlc), "{out_cmp}");
 }
+
+#[test]
+fn let_subexpr_selector_shadowing_and_fndef_eval() {
+    let spec = r#"---- MODULE LetSubexprEval ----
+EXTENDS Naturals
+VARIABLE x
+
+\* 1. Trailing LET definition shadowing 1-param and 2-param Helper parameters.
+Op1 ==
+    LET A == 1
+        Helper(p) == p + A
+        p == 99
+    IN  Helper(p)
+
+Op2 ==
+    LET A == 1
+        Helper(p, q) == p * 10 + q + A
+        p(a, b) == a + b
+        q == 77
+    IN  Helper(p(1, 2), q)
+
+\* 2. Nested LET inside LET with shadowing at both levels.
+OpNested ==
+    LET Outer(p) ==
+            LET B == p + 2
+                Inner(q) == q + B
+                q == 88
+            IN  Inner(q)
+        p == 500
+    IN  Outer(p)
+
+\* 3. Mutual RECURSIVE with trailing `n == 42` AND interleaved `n == 42`.
+OpMutual ==
+    LET RECURSIVE Even(_), Odd(_)
+        Even(n) == IF n = 0 THEN TRUE ELSE Odd(n - 1)
+        Odd(n) == IF n = 0 THEN FALSE ELSE Even(n - 1)
+        n == 42
+    IN  Even(n)
+
+OpMutualInterleaved ==
+    LET RECURSIVE Even(_), Odd(_)
+        Even(n) == IF n = 0 THEN 0 ELSE Odd(n - 1) + n
+        n == 42
+        Odd(m) == IF m = 0 THEN n ELSE Even(m - 1)
+    IN  Even(3)
+
+\* 4. Interleaved `x == 99` + nested LET + label parameter collision + higher-order param.
+OpMutualNested ==
+    LET RECURSIVE F(_), G(_)
+        F(n) ==
+            LET A == n + 1
+                H(k) == A + k + G(0)
+            IN  H(n)
+        n == 42
+        G(m) == IF m = 0 THEN n ELSE F(m - 1)
+    IN  F(1)
+
+OpMutualLabel ==
+    LET RECURSIVE Even(_), Odd(_)
+        Even(n) == \A y \in {1, 2} : LET A == y + n IN Lab(y):: A + Odd(0)
+        y == 99
+        Odd(m) == m + y
+    IN  Even(1)
+
+Inc(z) == z + 1
+OpMutualHO ==
+    LET RECURSIVE F(_,_), G(_)
+        F(Op(_), k) == IF k = 0 THEN Op(10) ELSE G(k - 1)
+        Op(a, b) == a + b
+        G(m) == Op(m, 5)
+    IN  F(Inc, 0)
+
+\* 5. Non-recursive and recursive LET FnDef selection + chained selectors.
+OpFn ==
+    LET f[i \in 1..3] == i * 2
+        i == 99
+    IN  f[1]
+
+OpRecFn ==
+    LET fact[n \in 0..3] == IF n = 0 THEN 1 ELSE n * fact[n - 1]
+        n == 99
+    IN  fact[3]
+
+Init ==
+    x = << Op1!:!Helper(10),
+           Op1!:!Helper(10)!<<,
+           Op2!:!Helper(2, 3),
+           OpNested!:!Outer(10)!:!Inner(5),
+           OpMutual!:!Even(4),
+           OpMutual!:!Even(3),
+           OpMutualInterleaved!:!Even(2),
+           OpMutualInterleaved!:!Even(1),
+           OpMutualNested!:!F(10)!:!H(5),
+           OpMutualLabel!:!Even(10)!Lab(5),
+           OpMutualHO!:!F(Inc, 0),
+           OpMutualHO!:!F(Inc, 1),
+           OpFn!:!f,
+           OpFn!:!f!1,
+           OpFn!:!f!(2),
+           (OpRecFn!:!fact)[3],
+           OpRecFn!:!fact!(3) >>
+Next == UNCHANGED x
+Inv ==
+    x = << 11,
+           10,
+           24,
+           17,
+           TRUE,
+           FALSE,
+           2,
+           43,
+           58,
+           114,
+           11,
+           5,
+           [i \in 1..3 |-> i * 2],
+           1..3,
+           4,
+           6,
+           6 >>
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let dir = tlx_testkit::TempDir::with_spec("let_subexpr_eval", spec, cfg);
+    for (args, env) in [(&["-tlc", "-interp"][..], &[][..]), (&["-compile"][..], &[("TLX_PRERUN_REUSE", "0"), ("TLX_PARANOID", "1")][..])] {
+        let (code, out) = run(&dir, "LetSubexprEval.tla", args, env);
+        assert_eq!(code, 0, "args={args:?} env={env:?}:\n{out}");
+    }
+}
