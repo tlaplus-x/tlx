@@ -561,7 +561,7 @@ fn snapshot_restore_rejects_corrupt_and_invalid_inputs() {
     assert!(restore(&trailing, usize::MAX).unwrap_err().contains("trailing"));
 
     // Budget overflow rejected cleanly.
-    let need = orig.stats().node_bytes as usize;
+    let need = orig.held_bytes();
     let err = restore(&valid, need - 1).unwrap_err();
     assert!(err.contains("exceeds its budget"), "{err}");
     assert!(restore(&valid, need).is_ok());
@@ -1117,7 +1117,7 @@ fn sparse_survivors_compact_pages_account_backing_storage_and_restore_compactly(
     orig.write_snapshot(&mut w).unwrap();
     let bytes = w.into_bytes();
 
-    let need = st.node_bytes as usize;
+    let need = orig.held_bytes();
     let mut r_tight = Reader::new(&bytes);
     assert!(
         Store::read_snapshot(&mut r_tight, need - 1).unwrap_err().contains("exceeds its budget"),
@@ -1128,6 +1128,9 @@ fn sparse_survivors_compact_pages_account_backing_storage_and_restore_compactly(
     let restored = Store::read_snapshot(&mut r_ok, need).expect("restore at exact compacted backing bytes must succeed");
     assert_eq!(restored.stats().nodes, st.nodes);
     assert_eq!(restored.stats().node_bytes, st.node_bytes);
+    assert_eq!(restored.stats().index_bytes, st.index_bytes);
+    assert_eq!(restored.held_bytes(), orig.held_bytes());
+    assert_eq!(restored.uncollected_growth_bytes(), 0);
     for &(v, h) in &survivors {
         let rh = restored.recover_handle(orig.checkpoint_handle(h)).unwrap();
         assert_eq!(restored.thaw(rh), Value::Int(v));
@@ -1157,18 +1160,20 @@ fn swept_tail_sealing_page_boundary_keeps_consistent_charge_across_sweep_and_res
     // Even mid-page before sealing, snapshot restore at the exact budget must match.
     let mut w_mid = Writer::new();
     store.write_snapshot(&mut w_mid).unwrap();
-    let mid_restored = Store::read_snapshot(&mut Reader::new(&w_mid.into_bytes()), store.stats().node_bytes as usize).unwrap();
+    let mid_restored = Store::read_snapshot(&mut Reader::new(&w_mid.into_bytes()), store.held_bytes()).unwrap();
     assert_eq!(mid_restored.stats().node_bytes, store.stats().node_bytes);
+    assert_eq!(mid_restored.stats().index_bytes, store.stats().index_bytes);
+    assert_eq!(mid_restored.held_bytes(), store.held_bytes());
 
     for i in 100..255 {
         live.push(store.freeze(&large_int(i)).unwrap());
     }
-    let free = budget - store.stats().node_bytes as usize;
+    let free = budget - store.held_bytes();
     let tuple = Value::tuple(vec![Value::Int(1); (free - 1024) / 8]);
     live.push(store.freeze(&tuple).unwrap());
     let before = store.stats();
     assert_eq!(before.nodes, 157);
-    assert!(before.node_bytes as usize <= budget);
+    assert!(store.held_bytes() <= budget);
 
     let mut w = Writer::new();
     store.write_snapshot(&mut w).unwrap();
@@ -1176,6 +1181,7 @@ fn swept_tail_sealing_page_boundary_keeps_consistent_charge_across_sweep_and_res
     let restored = Store::read_snapshot(&mut Reader::new(&bytes), budget).expect("same-budget restore after page seal must succeed");
     assert_eq!(restored.stats().nodes, before.nodes);
     assert_eq!(restored.stats().node_bytes, before.node_bytes);
+    assert_eq!(restored.stats().index_bytes, before.index_bytes);
 
     let gc = store.collect_with(|mark| live.iter().copied().for_each(mark));
     assert_eq!(gc.live_nodes, before.nodes);
@@ -1201,8 +1207,7 @@ fn failed_overflow_dir_reservation_does_not_leak_index_or_charge() {
             store.collect_with(|_| {});
         }
     }
-    let slot = std::mem::size_of::<std::sync::OnceLock<crate::store::Node>>();
-    let free = budget - store.stats().node_bytes as usize;
+    let free = budget - store.held_bytes();
     let tuple = Value::tuple(vec![Value::Int(1); (free - 16384) / 8]);
     store.freeze(&tuple).unwrap();
 
@@ -1211,15 +1216,18 @@ fn failed_overflow_dir_reservation_does_not_leak_index_or_charge() {
     assert!(store.freeze(&large_int(1 << 20)).is_err());
 
     store.collect_with(|_| {});
+    assert_eq!(store.held_bytes(), 0, "dropping all roots must return held_bytes to 0");
     let mut roots = Vec::new();
     for i in 0.. {
-        roots.push(store.freeze(&large_int(i)).unwrap());
-        if budget - (store.stats().node_bytes as usize) < slot {
-            break;
+        match store.freeze(&large_int(i)) {
+            Ok(h) => roots.push(h),
+            Err(StoreError::Full) => break,
+            Err(e) => panic!("unexpected store error: {e:?}"),
         }
     }
     let before = store.stats();
-    assert!(before.node_bytes as usize <= budget);
+    assert!(store.held_bytes() <= budget);
+    assert_eq!(store.held_bytes() as u64, before.node_bytes + before.index_bytes);
 
     let mut w = Writer::new();
     store.write_snapshot(&mut w).unwrap();
@@ -1228,6 +1236,7 @@ fn failed_overflow_dir_reservation_does_not_leak_index_or_charge() {
         Store::read_snapshot(&mut Reader::new(&bytes), budget).expect("same-budget restore after overflow-dir failure must succeed");
     assert_eq!(restored.stats().nodes, before.nodes);
     assert_eq!(restored.stats().node_bytes, before.node_bytes);
+    assert_eq!(restored.stats().index_bytes, before.index_bytes);
 
     let gc = store.collect_with(|mark| roots.iter().copied().for_each(mark));
     assert_eq!(gc.live_nodes, before.nodes);
@@ -1408,16 +1417,15 @@ fn set_elems_bounds_large_intervals_and_accounts_bytes_across_gc() {
     assert_eq!(s.stats().node_bytes, sparse_before);
 
     // 3. Tight store budget refuses interval materialization without allocating or latching full.
-    let node_size = std::mem::size_of::<OnceLock<Node>>();
-    let tight = Store::new(node_size + 32);
+    let tight = Store::new(Page::dense_backing_bytes() + INDEX_BUCKET_BYTES + 32);
     let iv = tight.freeze(&Value::Interval(1, 20)).unwrap(); // needs 160 bytes to materialize
-    let tight_before = tight.stats().node_bytes;
+    let tight_before = tight.held_bytes();
     {
         let pin = tight.pin();
         assert_eq!(pin.set_elems(iv), None);
         assert!(pin.get(iv).elems.get().is_none());
     }
-    assert_eq!(tight.stats().node_bytes, tight_before);
+    assert_eq!(tight.held_bytes(), tight_before);
     assert!(!tight.is_full());
 }
 

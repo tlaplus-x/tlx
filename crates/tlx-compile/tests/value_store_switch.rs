@@ -159,7 +159,7 @@ fn a_run_of_fixed_shapes_stores_nothing() {
 /// larger spec does not invalidate their numbers.
 fn bag_bytes() -> usize {
     let (m, _) = compiled(BAG, &options()).unwrap();
-    let bytes = m.value_store().expect("the run's store").stats().node_bytes as usize;
+    let bytes = m.value_store().expect("the run's store").held_bytes();
     assert!(bytes > 0, "the run stored no values");
     bytes
 }
@@ -449,4 +449,121 @@ Inv == Len(seq) <= 320 /\ rec.cnt = step /\ bigf[1] \in 0..10
     let st = m_gc.value_store().expect("wide gc store").stats();
     assert!(st.gc_cycles >= 1, "expected SP_STORE_GC reclamation cycles under tight budget");
     assert!(st.node_bytes <= tight_budget as u64, "live bytes {} exceeded budget {}", st.node_bytes, tight_budget);
+}
+
+/// Under a `-maxmem` budget where `Store` stays below `Store::soft_limit`
+/// (`< budget / 2`) while non-store process memory pushes `b.used() > budget`,
+/// `Shared::relieve` triggers `SP_STORE_GC` (`gc_cycles >= 1`) across both 1w
+/// and multi-worker runs; a small store below the 4 MiB growth threshold under
+/// the same `-maxmem` pressure avoids thrashing (`gc_cycles == 0`).
+#[test]
+fn pressure_driven_store_gc_reclaims_below_soft_limit_under_maxmem() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tlx_compile::enc::{EState, EncModel};
+    use tlx_compile::settings::Settings;
+    use tlx_layout::store::StoreRef;
+    use tlx_layout::{Layout, Shape};
+    use tlx_runtime::explore::{explore_observed, SearchObserver};
+
+    // Phase 0 builds ~4.6 MiB of dead `bag` nodes across 720 steps (above the
+    // 4 MiB pressure threshold, well below a 16 MiB budget's 8 MiB soft_limit);
+    // Phase 1 resets `bag` to a tiny root and advances 80 levels so workers
+    // serve the monitor-queued `SP_STORE_GC` safepoint reliably.
+    const PRESSURE_SPEC: &str = r#"---- MODULE PressureGc ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLES bag, phase, n
+K(i) == [id |-> i, log |-> <<i, {0..0, {1}}>>]
+Init == bag = (K(0) :> 0) /\ phase = 0 /\ n = 0
+Next == \/ phase = 0 /\ n < 720 /\ bag' = bag @@ (K(n + 1) :> n) /\ phase' = 0 /\ n' = n + 1
+        \/ phase = 0 /\ n = 720 /\ bag' = (K(0) :> 0) /\ phase' = 1 /\ n' = 0
+        \/ phase = 1 /\ n < 80 /\ bag' = bag /\ phase' = 1 /\ n' = n + 1
+====
+"#;
+    // Tiny-store control: only 40 small bags (~100 KiB << 4 MiB threshold) +
+    // same Phase 1 window -> must NOT trigger SP_STORE_GC even across multiple
+    // monitor ticks under pressure.
+    const SMALL_STORE_SPEC: &str = r#"---- MODULE SmallStorePressure ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLES bag, phase, n
+K(i) == [id |-> i, log |-> <<i, {0..0, {1}}>>]
+Init == bag = (K(0) :> 0) /\ phase = 0 /\ n = 0
+Next == \/ phase = 0 /\ n < 40 /\ bag' = bag @@ (K(n + 1) :> n) /\ phase' = 0 /\ n' = n + 1
+        \/ phase = 0 /\ n = 40 /\ bag' = (K(0) :> 0) /\ phase' = 1 /\ n' = 0
+        \/ phase = 1 /\ n < 80 /\ bag' = bag /\ phase' = 1 /\ n' = n + 1
+====
+"#;
+
+    /// Pauses once at `trigger_depth` (right after Phase 0 resets `bag`) so
+    /// the 50 ms `budget_monitor` is guaranteed to tick multiple times on fast
+    /// hosts (e.g. Apple Silicon) before the remaining Phase 1 levels run.
+    struct WaitForMonitorTick {
+        trigger_depth: u32,
+        waited: AtomicBool,
+    }
+    impl SearchObserver<EState> for WaitForMonitorTick {
+        fn on_new_state(&self, _s: &EState, _fp: u64, depth: u32, _parent: Option<u64>) {
+            if depth >= self.trigger_depth && !self.waited.swap(true, Ordering::AcqRel) {
+                std::thread::sleep(Duration::from_millis(180));
+            }
+        }
+    }
+
+    let budget = 16 << 20; // 16 MiB -> Store::soft_limit = 8 MiB; pressure threshold = 4 MiB.
+    let (m_unlim, want) = compiled(PRESSURE_SPEC, &options()).unwrap();
+    let full_held = m_unlim.value_store().expect("pressure store").held_bytes();
+    assert!(
+        full_held >= (4 << 20) && full_held < budget / 2,
+        "test setup requires 4 MiB <= full_held ({full_held}) < soft_limit ({})",
+        budget / 2
+    );
+
+    // Hold 32 MiB of uncompressible pseudo-random non-store memory so process
+    // RSS exceeds `budget` (16 MiB) on both Linux and macOS (resisting VM compression).
+    let non_store_pressure: Vec<u64> = (0..(32 << 20) / 8).map(|i| (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).collect();
+    std::hint::black_box(non_store_pressure.last());
+    if let Some(rss) = tlx_runtime::mem::rss_bytes() {
+        assert!(rss > budget, "expected non-store RSS ({rss}) > budget ({budget})");
+    }
+
+    let run_observed = |src: &str, workers: usize, trigger_depth: u32| -> (EncModel, (u64, u64, u32)) {
+        store_on_environment();
+        let base = load(src, CFG);
+        base.ip.set_run_config(workers, false);
+        let settings = Settings::from_env().unwrap();
+        let store = StoreRef::new(budget);
+        let layout = Arc::new(Layout::new(vec![Shape::Ref(store), Shape::Int { lo: 0, hi: 1 }, Shape::Int { lo: 0, hi: 720 }]));
+        let enc = EncModel::new(Arc::new(base), layout, vec![], &settings);
+        let opts = Options { workers, maxmem: budget, ..options() };
+        let obs = WaitForMonitorTick { trigger_depth, waited: AtomicBool::new(false) };
+        let r = explore_observed(&enc, &opts, &obs);
+        assert!(matches!(r.outcome, Outcome::Ok), "workers={workers}: {:?}", r.outcome);
+        assert!(obs.waited.load(Ordering::Acquire), "observer must reach trigger_depth={trigger_depth}");
+        (enc, (r.stats.generated, r.stats.distinct, r.stats.depth))
+    };
+
+    for workers in [1, 4] {
+        let (m, got) = run_observed(PRESSURE_SPEC, workers, 722);
+        assert_eq!(got, want, "workers={workers}");
+        assert_eq!(m.bailouts.get(), 0, "workers={workers}: expected zero interpreter bailouts");
+        let store = m.value_store().expect("pressure store");
+        let st = store.stats();
+        assert!(
+            st.gc_cycles >= 1,
+            "workers={workers}: expected pressure-driven SP_STORE_GC when held ({full_held}) < soft_limit ({}) under 16 MiB -maxmem",
+            budget / 2
+        );
+        assert!(
+            store.held_bytes() < full_held / 2,
+            "workers={workers}: expected dead Phase-0 bag nodes reclaimed: post-GC held={}, full={full_held}",
+            store.held_bytes()
+        );
+    }
+
+    // Small-store control: well under 4 MiB threshold across 3+ monitor ticks -> zero SP_STORE_GC thrashing.
+    let (m_small, _) = run_observed(SMALL_STORE_SPEC, 1, 42);
+    let small_store = m_small.value_store().expect("small store");
+    assert!(small_store.held_bytes() < (4 << 20));
+    assert_eq!(small_store.stats().gc_cycles, 0, "below-threshold store must not thrash SP_STORE_GC");
+
+    drop(non_store_pressure);
 }

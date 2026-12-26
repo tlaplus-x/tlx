@@ -37,17 +37,17 @@
 
 use std::cmp::Ordering;
 use std::sync::atomic::Ordering as AtomicOrdering;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use tlx_base::bytes::{unzigzag, zigzag};
 use tlx_value::ser::{Reader, Writer};
 use tlx_value::{FcnDom, Sym};
 
 use super::order::cmp_tlc_pin;
-use super::pages::{DIR_BITS, MAX_NODES, PAGE, PAGE_BITS};
+use super::pages::{DIR_BITS, MAX_NODES, PAGE_BITS, RESTORE_PROVISIONAL_SLOT};
 use super::{
-    as_bool, as_int, bool_handle, compute_soft_limit, immediate_value, int_handle, tag, Body, Node, Store, StoreError, StorePin,
-    INDEX_SHIFT, STORE_BITS, TAG_BITS, TAG_BOOL, TAG_INT, TAG_MASK, TAG_MODEL_VALUE, TAG_NODE, TAG_STR,
+    as_bool, as_int, bool_handle, compute_soft_limit, immediate_value, int_handle, tag, Body, Store, StoreError, StorePin, INDEX_SHIFT,
+    STORE_BITS, TAG_BITS, TAG_BOOL, TAG_INT, TAG_MASK, TAG_MODEL_VALUE, TAG_NODE, TAG_STR,
 };
 
 /// Binary format version of `model-store` (sparse ascending live nodes).
@@ -218,7 +218,6 @@ impl Store {
         }
         let store = Store::new(budget);
         let tail_page = next >> PAGE_BITS;
-        let next_in_page = (next as usize) & (PAGE - 1);
         let tail_dir = (tail_page >> DIR_BITS) as usize;
         {
             let mut pin = Some(store.pin());
@@ -242,7 +241,7 @@ impl Store {
                 if let Some(prev_page) = cur_page {
                     if prev_page != page_idx {
                         drop(pin.take());
-                        compact_restored_page_budget(&store, prev_page, tail_page, next_in_page)?;
+                        compact_restored_page_budget(&store, prev_page, tail_page)?;
                         pin = Some(store.pin());
                     }
                 }
@@ -264,18 +263,20 @@ impl Store {
             }
             drop(pin);
             if let Some(last_page) = cur_page {
-                compact_restored_page_budget(&store, last_page, tail_page, next_in_page)?;
+                compact_restored_page_budget(&store, last_page, tail_page)?;
             }
         }
 
         let dir_bytes = store.table.write().finalize_restored_dirs(tail_dir);
-        let cur = store.bytes.load(AtomicOrdering::Relaxed);
-        let Some(live_bytes) = cur.checked_add(dir_bytes).filter(|&b| b <= store.budget) else {
+        let cur_total = store.held_bytes();
+        let Some(held) = cur_total.checked_add(dir_bytes).filter(|&b| b <= store.budget) else {
             return Err(snapshot_budget_err(store.budget));
         };
-        store.bytes.store(live_bytes, AtomicOrdering::Relaxed);
+        store.bytes.fetch_add(dir_bytes, AtomicOrdering::Relaxed);
+        store.total_bytes.store(held, AtomicOrdering::Relaxed);
+        store.last_gc_live_bytes.store(held, AtomicOrdering::Relaxed);
         store.next.store(next, AtomicOrdering::Release);
-        store.soft_limit.store(compute_soft_limit(live_bytes, store.budget), AtomicOrdering::Relaxed);
+        store.soft_limit.store(compute_soft_limit(held, store.budget), AtomicOrdering::Relaxed);
 
         r.finish().map_err(snapshot_decode_err)?;
         Ok(store)
@@ -295,8 +296,9 @@ fn snapshot_budget_err(budget: usize) -> String {
 }
 
 fn check_snapshot_budget(store: &Store, payload_bytes: Option<usize>) -> Result<(), String> {
-    let used = store.bytes.load(AtomicOrdering::Relaxed);
-    let node_size = payload_bytes.and_then(|p| std::mem::size_of::<OnceLock<Node>>().checked_add(p));
+    let used = store.held_bytes();
+    let node_size =
+        payload_bytes.and_then(|p| RESTORE_PROVISIONAL_SLOT.checked_add(p)).and_then(|sz| sz.checked_add(std::mem::size_of::<u64>()));
     let total = node_size.and_then(|sz| used.checked_add(sz));
     if total.is_none_or(|t| t > store.budget) {
         return Err(snapshot_budget_err(store.budget));
@@ -304,14 +306,18 @@ fn check_snapshot_budget(store: &Store, payload_bytes: Option<usize>) -> Result<
     Ok(())
 }
 
-fn compact_restored_page_budget(store: &Store, finished_page: u64, tail_page: u64, next_in_page: usize) -> Result<(), String> {
-    let delta = store.table.write().compact_restored_page(finished_page, tail_page, next_in_page);
-    let cur = store.bytes.load(AtomicOrdering::Relaxed);
-    let updated = if delta >= 0 { cur.checked_add(delta as usize) } else { Some(cur.saturating_sub(delta.unsigned_abs())) };
-    let Some(updated) = updated.filter(|&b| b <= store.budget) else {
+fn compact_restored_page_budget(store: &Store, finished_page: u64, tail_page: u64) -> Result<(), String> {
+    let delta = store.table.write().compact_restored_page(finished_page, tail_page);
+    let cur_total = store.held_bytes();
+    let updated_total =
+        if delta >= 0 { cur_total.checked_add(delta as usize) } else { Some(cur_total.saturating_sub(delta.unsigned_abs())) };
+    let Some(updated_total) = updated_total.filter(|&b| b <= store.budget) else {
         return Err(snapshot_budget_err(store.budget));
     };
-    store.bytes.store(updated, AtomicOrdering::Relaxed);
+    let cur_bytes = store.bytes.load(AtomicOrdering::Relaxed);
+    let updated_bytes = if delta >= 0 { cur_bytes + delta as usize } else { cur_bytes.saturating_sub(delta.unsigned_abs()) };
+    store.bytes.store(updated_bytes, AtomicOrdering::Relaxed);
+    store.total_bytes.store(updated_total, AtomicOrdering::Relaxed);
     Ok(())
 }
 

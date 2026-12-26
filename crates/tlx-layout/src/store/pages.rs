@@ -37,11 +37,25 @@ pub(super) const SPARSE_PAGE_MAX: usize = PAGE / 2;
 /// Maximum live pages in a sealed overflow directory before keeping `Dir::Dense`.
 pub(super) const SPARSE_DIR_MAX: usize = DIR / 8;
 
+/// Provisional per-node slot charge used only while single-threaded snapshot
+/// restoration populates one page before `compact_restored_page` settles its
+/// final `Page::Dense` or `Page::Sparse` backing charge.
+pub(super) const RESTORE_PROVISIONAL_SLOT: usize = std::mem::size_of::<(u16, Node)>();
+
 const _: () = {
     assert!(PAGE.is_power_of_two() && PAGE.is_multiple_of(64));
     assert!(PAGE <= u16::MAX as usize);
     assert!(DIR.is_power_of_two() && DIR <= u16::MAX as usize);
     assert!(ROOT.is_power_of_two() && ROOT > 1);
+    // Compacting a dense page/dir to sparse must never increase backing bytes.
+    assert!(
+        std::mem::size_of::<Page>() + SPARSE_PAGE_MAX * std::mem::size_of::<(u16, Node)>() <= PAGE * std::mem::size_of::<OnceLock<Node>>()
+    );
+    assert!(
+        std::mem::size_of::<Dir>() + SPARSE_DIR_MAX * std::mem::size_of::<(u16, Box<Page>)>()
+            <= DIR * std::mem::size_of::<OnceLock<Box<Page>>>()
+    );
+    assert!(RESTORE_PROVISIONAL_SLOT <= std::mem::size_of::<OnceLock<Node>>());
 };
 
 /// One page of up to `PAGE` node slots: active/dense pages use direct O(1)
@@ -93,18 +107,22 @@ impl Page {
     }
 
     #[inline]
+    pub(super) const fn dense_backing_bytes() -> usize {
+        PAGE * std::mem::size_of::<OnceLock<Node>>()
+    }
+
+    #[inline]
     pub(super) fn sparse_backing_bytes(len: usize) -> usize {
         std::mem::size_of::<Page>() + len * std::mem::size_of::<(u16, Node)>()
     }
 
     /// Unified backing-storage charge (excluding child payloads):
-    /// - `Page::Dense`: charges every slot in `0..used_slots` (`PAGE` for a
-    ///   sealed page, `next & (PAGE - 1)` for the active tail page), matching
-    ///   what monotonic admission reserved across holes.
+    /// - `Page::Dense`: charges the full `PAGE`-slot backing array allocated by
+    ///   `Page::new_dense()` (both active tail and sealed dense pages).
     /// - `Page::Sparse`: charges the `Page` header plus compacted entries.
-    pub(super) fn backing_bytes(&self, used_slots: usize) -> usize {
+    pub(super) fn backing_bytes(&self) -> usize {
         match self {
-            Page::Dense(_) => used_slots * std::mem::size_of::<OnceLock<Node>>(),
+            Page::Dense(_) => Self::dense_backing_bytes(),
             Page::Sparse(entries) => Self::sparse_backing_bytes(entries.len()),
         }
     }
@@ -197,6 +215,54 @@ impl Pages {
         slot.set(Dir::new_dense()).is_ok()
     }
 
+    #[inline]
+    pub(super) fn has_page(&self, page_idx: u64) -> bool {
+        if page_idx < DIR as u64 {
+            return self.dir0[page_idx as usize].get().is_some();
+        }
+        let d = (page_idx >> DIR_BITS) as usize;
+        let p = (page_idx as usize) & (DIR - 1);
+        self.dirs.get().and_then(|ds| ds.get(d - 1)).and_then(|ds| ds.get()).is_some_and(|dir| match &**dir {
+            Dir::Dense(slots) => slots.get(p).is_some_and(|s| s.get().is_some()),
+            Dir::Sparse(_) => false,
+        })
+    }
+
+    pub(super) fn init_dense_page(&self, page_idx: u64) -> bool {
+        if page_idx < DIR as u64 {
+            return self.dir0[page_idx as usize].set(Page::new_dense()).is_ok();
+        }
+        let d = (page_idx >> DIR_BITS) as usize;
+        let p = (page_idx as usize) & (DIR - 1);
+        let Some(dir) = self.dirs.get().and_then(|ds| ds.get(d - 1)).and_then(|ds| ds.get()) else {
+            return false;
+        };
+        let Dir::Dense(slots) = &**dir else {
+            unreachable!("value store: writing into sealed sparse directory {d}");
+        };
+        slots.get(p).is_some_and(|slot| slot.set(Page::new_dense()).is_ok())
+    }
+
+    #[inline]
+    pub(super) fn get_dense_page(&self, i: u64) -> Option<&[OnceLock<Node>]> {
+        let page_idx = i >> PAGE_BITS;
+        let page = if page_idx < DIR as u64 {
+            self.dir0[page_idx as usize].get()?
+        } else {
+            let d = (page_idx >> DIR_BITS) as usize;
+            let p = (page_idx as usize) & (DIR - 1);
+            let dir = self.dirs.get()?.get(d - 1)?.get()?;
+            let Dir::Dense(slots) = &**dir else {
+                unreachable!("value store: writing into sealed sparse directory {d}");
+            };
+            slots.get(p)?.get()?
+        };
+        let Page::Dense(slots) = &**page else {
+            unreachable!("value store: writing into sealed sparse page {page_idx}");
+        };
+        Some(slots)
+    }
+
     pub(super) fn get_or_init_page(&self, i: u64) -> Option<&[OnceLock<Node>]> {
         let page_idx = i >> PAGE_BITS;
         let page = if page_idx < DIR as u64 {
@@ -235,10 +301,11 @@ impl Pages {
 
     /// Finalize one restored page using the unified backing-storage rule:
     /// sealed pages (`page_idx < tail_page`) compact to `Page::Sparse` when
-    /// `live <= SPARSE_PAGE_MAX` and otherwise charge `PAGE` dense slots; the
-    /// active tail page (`page_idx == tail_page`) charges `next_in_page` dense
-    /// slots. Returns the net change in backing bytes (`isize`).
-    pub(super) fn compact_restored_page(&mut self, page_idx: u64, tail_page: u64, next_in_page: usize) -> isize {
+    /// `live <= SPARSE_PAGE_MAX` and otherwise charge `Page::dense_backing_bytes()`;
+    /// the active tail page (`page_idx == tail_page`) stays `Page::Dense` and
+    /// charges `Page::dense_backing_bytes()`. Returns the net change in backing
+    /// bytes (`isize`).
+    pub(super) fn compact_restored_page(&mut self, page_idx: u64, tail_page: u64) -> isize {
         if page_idx > tail_page {
             return 0;
         }
@@ -256,13 +323,13 @@ impl Pages {
         let Some(page) = page_slot.get_mut() else { return 0 };
         let Page::Dense(slots) = &mut **page else { return 0 };
         let live = slots.iter().filter(|s| s.get().is_some()).count();
-        let charged_before = live * std::mem::size_of::<OnceLock<Node>>();
+        let charged_before = live * RESTORE_PROVISIONAL_SLOT;
         if live == 0 {
             page_slot.take();
             return -(charged_before as isize);
         }
         if page_idx == tail_page {
-            let after = page.backing_bytes(next_in_page);
+            let after = page.backing_bytes();
             return after as isize - charged_before as isize;
         }
         if live <= SPARSE_PAGE_MAX {
@@ -273,11 +340,11 @@ impl Pages {
                 }
             }
             let sparse = Page::Sparse(entries.into_boxed_slice());
-            let after = sparse.backing_bytes(PAGE);
+            let after = sparse.backing_bytes();
             **page = sparse;
             after as isize - charged_before as isize
         } else {
-            let after = page.backing_bytes(PAGE);
+            let after = page.backing_bytes();
             after as isize - charged_before as isize
         }
     }

@@ -1073,9 +1073,9 @@ Next == UNCHANGED r
     let probe_store = StoreRef::new(usize::MAX);
     let probe_layout = Arc::new(Layout::new(vec![make_record_shape(probe_store.clone())]));
     let _probe_model = EncModel::new(base.clone(), probe_layout, vec![], &settings);
-    let base_bytes = probe_store.stats().node_bytes as usize;
+    let base_bytes = probe_store.held_bytes();
     probe_store.freeze(&Value::tuple(vec![Value::model_value("p2"), Value::model_value("p3")])).unwrap();
-    let one_extra_node_bytes = probe_store.stats().node_bytes as usize - base_bytes;
+    let one_extra_node_bytes = probe_store.held_bytes() - base_bytes;
     assert!(one_extra_node_bytes > 1);
 
     for (label, state, expected_fp) in

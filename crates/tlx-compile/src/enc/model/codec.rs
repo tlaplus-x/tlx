@@ -278,6 +278,11 @@ impl tlx_runtime::StoreGc<EState> for EncModel {
         self.value_store().is_some_and(|s| s.needs_gc())
     }
 
+    fn should_collect_on_pressure(&self, mem_budget: usize) -> bool {
+        let threshold = (mem_budget / 32).clamp(4 << 20, 256 << 20);
+        self.value_store().is_some_and(|s| s.needs_gc() || s.uncollected_growth_bytes() >= threshold)
+    }
+
     fn mark_full(&self) {
         if let Some(s) = self.value_store() {
             s.mark_full();
@@ -311,11 +316,12 @@ impl tlx_runtime::StoreGc<EState> for EncModel {
             visit_roots(mark)
         })?;
         crate::exec::memo::invalidate_for_store_gc();
+        let held = store.held_bytes();
         Ok(tlx_runtime::GcResult {
-            live_bytes: res.live_bytes as usize,
+            live_bytes: held,
             budget: store.budget(),
             reclaimed_bytes: res.reclaimed_bytes,
-            full: res.live_bytes as usize >= store.budget(),
+            full: held >= store.budget(),
         })
     }
 
@@ -556,5 +562,38 @@ mod tests {
         assert!(!Arc::ptr_eq(&v0, &v0_after), "cached_values must miss and re-decode after cache_mem::shrink");
         assert_eq!(Arc::strong_count(&v0), 1, "previous slot 0 Arc must be evicted after shrink");
         assert_eq!(Arc::strong_count(&v1), 1, "previous slot 1 Arc must also be evicted when epoch syncs");
+    }
+
+    #[test]
+    fn should_collect_on_pressure_tracks_clamped_growth_threshold_across_gc() {
+        use tlx_layout::store::StoreRef;
+        use tlx_runtime::StoreGc;
+
+        let budget = 64 << 20; // 64 MiB -> soft_limit starts at 32 MiB; pressure threshold = clamp(2 MiB, 4 MiB, 256 MiB) = 4 MiB.
+        let store = StoreRef::new(budget);
+        let m = test_model(vec![Shape::Ref(store.clone())], false);
+        assert!(!m.needs_gc());
+        assert!(!m.should_collect_on_pressure(budget));
+
+        // Allocate ~4.5 MiB of nodes: well below Store::soft_limit (32 MiB), above 4 MiB pressure threshold.
+        let mut last = 0u64;
+        let mut i = 0i64;
+        while store.uncollected_growth_bytes() < (4 << 20) + (512 << 10) {
+            let v = Value::tuple((0..512).map(|k| Value::Int(i * 512 + k)).collect());
+            last = store.freeze(&v).unwrap();
+            i += 1;
+        }
+        assert!(!m.needs_gc(), "store must stay well below its isolated soft_limit");
+        assert!(m.should_collect_on_pressure(budget), "64 MiB budget threshold (4 MiB) must trigger");
+        assert!(!m.should_collect_on_pressure(16 << 30), "16 GiB budget threshold (clamped at 256 MiB) must not trigger on 4.5 MiB growth");
+
+        // Sweeping resets uncollected_growth_bytes() to 0 so pressure relief stops triggering.
+        let res = m.collect(&mut |mark| {
+            mark(last);
+            Ok(())
+        });
+        assert!(res.is_ok());
+        assert_eq!(store.uncollected_growth_bytes(), 0);
+        assert!(!m.should_collect_on_pressure(budget), "must not re-trigger immediately after sweep");
     }
 }
