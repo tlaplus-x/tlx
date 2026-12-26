@@ -354,12 +354,16 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
     }
 
     /// Whether `expand` probes `found(t)` for successor `t`: newly admitted
-    /// states, plus every admitted concrete successor under coarse-fingerprint
-    /// probe-only mode (ordered multi-worker search never runs with effectful
-    /// liveness atoms because `run::prepare` falls back to 1 worker).
+    /// states, plus every admitted concrete successor under effectful liveness
+    /// atoms (`defer_edges`, where tableau predicates may depend on destination
+    /// `TLCGet("level")`, registers, `Trace`, or other effects) or
+    /// coarse-fingerprint probe-only mode (`run::prepare` falls back to 1 worker
+    /// whenever ordered multi-worker search meets effectful liveness atoms, so
+    /// `self.order` is always `None` when `self.defer_edges` is `true`).
     #[inline]
     pub(super) fn should_probe_tableau_in_expand(&self, in_model: bool, is_new: bool) -> bool {
-        in_model && (is_new || (self.live_probe.is_some() && self.shared.model.coarse_fingerprint()))
+        debug_assert!(!self.defer_edges || self.order.is_none());
+        in_model && (is_new || self.defer_edges || (self.live_probe.is_some() && self.shared.model.coarse_fingerprint()))
     }
 
     /// Whether `order::resolve_kept` probes `found(&state)` per kept
@@ -367,6 +371,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
     /// probes every admitted concrete successor once during `expand`).
     #[inline]
     pub(super) fn should_probe_tableau_in_resolve(&self) -> bool {
+        debug_assert!(!self.defer_edges || self.order.is_none());
         self.shard.edges.is_some() || (self.live_probe.is_some() && !self.shared.model.coarse_fingerprint())
     }
 
