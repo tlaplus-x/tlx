@@ -9,7 +9,7 @@ use super::super::infer::collect_rec_call_args;
 use super::super::map_dag::{extract_map_pointer_step, AcyclicMapFact, AllocMode, FieldPath};
 use super::super::narrow::{flip_cmp, negate_cmp};
 use super::super::shape::*;
-use super::super::{CheckEnv, ConstInfo, Shape, TotalityChecker};
+use super::super::{CheckEnv, Shape, TotalityChecker};
 use crate::optimize::phase::flatten_conjuncts;
 use crate::{builtins::Builtin as B, hir::*};
 
@@ -109,54 +109,6 @@ impl<'a> TotalityChecker<'a> {
             return None;
         }
         Some(elem)
-    }
-
-    fn is_set_provably_nonempty(&self, s: &Expr, in_prime: bool, env: &CheckEnv, steps: &mut usize) -> bool {
-        if env.unreachable {
-            return true;
-        }
-        if env.nonempty_sets.iter().any(|(ns, np)| expr_alpha_eq(s, in_prime, ns, *np))
-            || env.proven_members.iter().any(|(_, ps, pp)| expr_alpha_eq(s, in_prime, ps, *pp))
-        {
-            return true;
-        }
-        match &*s.kind {
-            ExprKind::SetEnum(es) => !es.is_empty(),
-            ExprKind::Builtin { op: B::Boolean, args } if args.is_empty() => true,
-            ExprKind::Builtin { op: B::Subset, args } if args.len() == 1 => true,
-            ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => self.is_set_provably_nonempty(&args[0], in_prime, env, steps),
-            ExprKind::Builtin { op: B::Cup, args } if args.len() == 2 => {
-                self.is_set_provably_nonempty(&args[0], in_prime, env, steps)
-                    || (!self.inference_work.exceeded() && self.is_set_provably_nonempty(&args[1], in_prime, env, steps))
-            }
-            ExprKind::Builtin { op: B::Times, args } if !args.is_empty() => {
-                args.iter().all(|a| self.is_set_provably_nonempty(a, in_prime, env, steps))
-            }
-            ExprKind::Builtin { op: B::DotDot, args } if args.len() == 2 => {
-                let sa = self.infer_expr(&args[0], in_prime, &self.var_shapes, env, steps);
-                let sb = self.infer_expr(&args[1], in_prime, &self.var_shapes, env, steps);
-                matches!((sa, sb), (Shape::Int(Some((_, ah))), Shape::Int(Some((bl, _)))) if ah <= bl)
-            }
-            ExprKind::Builtin { op: B::Domain, args } if args.len() == 1 => {
-                match self.infer_expr(&args[0], in_prime, &self.var_shapes, env, steps) {
-                    Shape::Tuple(ts) => !ts.is_empty(),
-                    Shape::Seq { min_len, .. } => min_len >= 1,
-                    Shape::Record(fs) => !fs.is_empty(),
-                    _ => false,
-                }
-            }
-            ExprKind::SetMap { bounds, .. } => bounds.iter().all(|b| self.is_set_provably_nonempty(&b.set, in_prime, env, steps)),
-            ExprKind::CfgLiteral(v) => matches!(&**v, tlx_front::cfg::CfgValue::Set(es) if !es.is_empty()),
-            ExprKind::Const(c) => match self.consts.get(c) {
-                Some(ConstInfo::Value(tlx_front::cfg::CfgValue::Set(es))) => !es.is_empty(),
-                Some(ConstInfo::Subst(did)) => match &self.program.defs[did.idx()].kind {
-                    DefKind::Op(body) => self.is_set_provably_nonempty(body, false, &CheckEnv::default(), steps),
-                    _ => false,
-                },
-                _ => false,
-            },
-            _ => false,
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -949,7 +901,7 @@ impl<'a> TotalityChecker<'a> {
 /// Split off the leading single binder of a (possibly multi-bound) quantifier,
 /// returning `(first_vars, first_set, residual_body)` so curried and multi-bound
 /// quantifiers match uniformly (`\E x \in S, y \in T : P` <-> `\E x \in S : \E y \in T : P`).
-fn split_first_quant_bound<'a>(kind: QuantKind, bounds: &'a [Bound], qbody: &Expr) -> Option<(BoundVars, &'a Expr, Expr)> {
+pub(super) fn split_first_quant_bound<'a>(kind: QuantKind, bounds: &'a [Bound], qbody: &Expr) -> Option<(BoundVars, &'a Expr, Expr)> {
     let first = bounds.first()?;
     let tail = &bounds[1..];
     match &first.vars {
@@ -983,7 +935,7 @@ fn split_first_quant_bound<'a>(kind: QuantKind, bounds: &'a [Bound], qbody: &Exp
 /// Compare two total Boolean predicates up to alpha-equivalence, double negation,
 /// symmetric/flipped comparisons, and classical De Morgan duals (`~(a = b)` <-> `a # b`,
 /// `~(a < b)` <-> `a >= b`, `~(\A ...)` <-> `\E ...`, `~(P => Q)` <-> `P /\ ~Q`).
-fn pred_alpha_eq_with_map(a: &Expr, ap: bool, b: &Expr, bp: bool, initial_map: &[(LocalId, LocalId)]) -> bool {
+pub(super) fn pred_alpha_eq_with_map(a: &Expr, ap: bool, b: &Expr, bp: bool, initial_map: &[(LocalId, LocalId)]) -> bool {
     let mut map = initial_map.to_vec();
     let mut budget = 256usize;
     pred_equiv(a, ap, false, b, bp, false, &mut map, &mut budget)
