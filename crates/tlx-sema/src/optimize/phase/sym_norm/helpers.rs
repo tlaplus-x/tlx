@@ -25,7 +25,7 @@ fn is_syntactic_target_or_frame(e: &Expr) -> bool {
 /// Prevent non-nullary operator calls (e.g. `Id(owner')`), operator parameters/lambdas,
 /// constant substitutions, and `InstVar`s from normalizing into bare assignment targets or
 /// `UNCHANGED` variable frames that `Enumerator::target` / `Enumerator::unchanged` reject.
-pub(in crate::optimize::phase) fn block_non_target(e: Expr) -> Expr {
+pub(in crate::optimize) fn block_non_target(e: Expr) -> Expr {
     if is_syntactic_target_or_frame(&e) {
         let span = e.span;
         Expr::new(ExprKind::Builtin { op: B::TLCEval, args: vec![e] }, span)
