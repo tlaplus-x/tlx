@@ -238,3 +238,347 @@ fn seq_domain_set_map_into_a_tuple_is_native_across_tiers() {
     assert!(exec.agree > 0 && native.agree > 0, "nothing compared\n{}", rep.render());
     assert!(native.wrong == 0 && exec.wrong == 0, "{}", rep.render());
 }
+
+// ---------------------------------------------------------------------------
+// Strict LHS-before-RHS evaluation order in `(k :> v) @@ g` and `f @@ (k :> v)`
+
+fn assert_map_merge_all_backends_paranoid(
+    name: &str,
+    body: &str,
+    cfg: &str,
+    shapes: Vec<Shape>,
+    required_node: &str,
+    expect_error_substr: Option<&str>,
+) {
+    use tlx_runtime::Outcome;
+
+    let src = module(name, body);
+    let h = Harness::with_shapes(&src, cfg, shapes);
+    assert!(h.notes.is_empty(), "{name}: lowering notes: {:?}", h.notes);
+    let kinds = h.node_kinds();
+    assert!(kinds.contains(required_node), "{name}: expected {required_node} in lowered IR, got {kinds:?}\n{}", h.dump("Next"));
+
+    let want = crate::support::assert_explore_all_backends_and_paranoid(&src, cfg, &h.layout, name);
+    match expect_error_substr {
+        Some(sub) => match &want.outcome {
+            Outcome::Error(e) => {
+                assert!(e.message.contains(sub), "{name}: interp error {:?} did not contain {:?}", e.message, sub);
+            }
+            other => panic!("{name}: expected interp error containing {sub:?}, got {other:?}"),
+        },
+        None => assert!(matches!(want.outcome, Outcome::Ok), "{name}: expected interp Ok, got {:?}", want.outcome),
+    }
+}
+
+#[test]
+fn map_merge_preserves_lhs_before_rhs_order_across_representations() {
+    use std::sync::Arc;
+    use tlx_layout::FcnWitness;
+    use tlx_value::Value;
+
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    // 1. Fixed-domain `Shape::Fcn` (`fcn_merge_into` -> `ExceptAt`):
+    //    binary `(k :> v) @@ g` and right-nested 3-way `(k1 :> v1) @@ ((k2 :> v2) @@ g)`.
+    let fcn_body = r#"EXTENDS Naturals, TLC
+VARIABLES m, obs, step
+Init == m = [k \in {1, 2} |-> 0] /\ obs = 0 /\ step = 0
+Bin ==
+  /\ step = 0
+  /\ m' = (1 :> (IF TLCSet(1, 10) THEN 5 ELSE 0)) @@ (IF TLCSet(1, 20) THEN m ELSE m)
+  /\ obs' = TLCGet(1)
+  /\ step' = 1
+Chain3 ==
+  /\ step = 1
+  /\ m' = (1 :> (IF TLCSet(1, 10) THEN 5 ELSE 0))
+            @@ ((2 :> (IF TLCSet(1, 20) THEN 6 ELSE 0))
+                  @@ (IF TLCSet(1, 30) THEN m ELSE m))
+  /\ obs' = TLCGet(1)
+  /\ step' = 2
+Next == Bin \/ Chain3
+Inv ==
+  /\ (step = 1 => obs = 20 /\ m[1] = 5 /\ m[2] = 0)
+  /\ (step = 2 => obs = 30 /\ m[1] = 5 /\ m[2] = 6)
+"#;
+    let fcn_shapes = vec![
+        Shape::Fcn {
+            dom: Arc::from(vec![Value::Int(1), Value::Int(2)]),
+            range: Box::new(Shape::Int { lo: 0, hi: 6 }),
+            witness: FcnWitness::Enumerated,
+            key_variants: Arc::from(vec![]),
+        },
+        Shape::Int { lo: 0, hi: 30 },
+        Shape::Int { lo: 0, hi: 2 },
+    ];
+    assert_map_merge_all_backends_paranoid("FcnMergeOrder", fcn_body, cfg, fcn_shapes, "ExceptAt", None);
+
+    // 2. Dense `Shape::Map` (`map_merge_into` -> `MapPut`):
+    //    binary, computed key `k -> v -> g`, right-nested 3-way, and left-nested 3-way.
+    let dense_body = r#"EXTENDS Naturals, TLC
+VARIABLES m, obs, step
+Init == m = [k \in {} |-> 0] /\ obs = 0 /\ step = 0
+Bin ==
+  /\ step = 0
+  /\ m' = (1 :> (IF TLCSet(1, 10) THEN 5 ELSE 0)) @@ (IF TLCSet(1, 20) THEN m ELSE m)
+  /\ obs' = TLCGet(1)
+  /\ step' = 1
+KeyValBase ==
+  /\ step = 1
+  /\ m' = ((IF TLCSet(1, 5) THEN 2 ELSE 2) :> (IF TLCSet(1, 10) THEN 6 ELSE 0))
+            @@ (IF TLCSet(1, 20) THEN m ELSE m)
+  /\ obs' = TLCGet(1)
+  /\ step' = 2
+KeyBeforeVal ==
+  /\ step = 2
+  /\ m' = ((IF TLCSet(1, 10) THEN 1 ELSE 1) :> (IF TLCSet(1, 20) THEN 4 ELSE 0)) @@ m
+  /\ obs' = TLCGet(1)
+  /\ step' = 3
+Chain3Right ==
+  /\ step = 3
+  /\ m' = (1 :> (IF TLCSet(1, 10) THEN 5 ELSE 0))
+            @@ ((2 :> (IF TLCSet(1, 20) THEN 6 ELSE 0))
+                  @@ (IF TLCSet(1, 30) THEN m ELSE m))
+  /\ obs' = TLCGet(1)
+  /\ step' = 4
+Chain3Left ==
+  /\ step = 4
+  /\ m' = ((1 :> (IF TLCSet(1, 10) THEN 3 ELSE 0))
+            @@ (2 :> (IF TLCSet(1, 20) THEN 4 ELSE 0)))
+            @@ (IF TLCSet(1, 30) THEN m ELSE m)
+  /\ obs' = TLCGet(1)
+  /\ step' = 5
+Next == Bin \/ KeyValBase \/ KeyBeforeVal \/ Chain3Right \/ Chain3Left
+Inv ==
+  /\ (step \in {1, 2, 3} => obs = 20)
+  /\ (step \in {4, 5} => obs = 30)
+  /\ (step = 4 => m[1] = 5 /\ m[2] = 6)
+  /\ (step = 5 => m[1] = 3 /\ m[2] = 4)
+"#;
+    let dense_shapes = vec![
+        Shape::Map {
+            key: Box::new(Shape::Int { lo: 1, hi: 3 }),
+            range: Box::new(Shape::Int { lo: 0, hi: 6 }),
+            max_card: 3,
+            witness: FcnWitness::Enumerated,
+        },
+        Shape::Int { lo: 0, hi: 30 },
+        Shape::Int { lo: 0, hi: 5 },
+    ];
+    assert_map_merge_all_backends_paranoid("DenseMapMergeOrder", dense_body, cfg, dense_shapes, "MapPut", None);
+
+    // 3. Sorted `Shape::Map` (`map_merge_into` -> `SortedMapPut`):
+    //    binary `(k :> v) @@ g`, `f @@ (k :> v)`, computed `k -> v -> g`,
+    //    right-nested 3-way, and left-nested 3-way.
+    let sorted_body = r#"EXTENDS Naturals, TLC
+VARIABLES m, obs, step
+Init == m = [k \in {} |-> 0] /\ obs = 0 /\ step = 0
+Bin ==
+  /\ step = 0
+  /\ m' = (1 :> (IF TLCSet(1, 10) THEN 5 ELSE 0)) @@ (IF TLCSet(1, 20) THEN m ELSE m)
+  /\ obs' = TLCGet(1)
+  /\ step' = 1
+KeyValBase ==
+  /\ step = 1
+  /\ m' = ((IF TLCSet(1, 5) THEN 1000 ELSE 1000) :> (IF TLCSet(1, 10) THEN 6 ELSE 0))
+            @@ (IF TLCSet(1, 20) THEN m ELSE m)
+  /\ obs' = TLCGet(1)
+  /\ step' = 2
+BaseBeforeRhsSingle ==
+  /\ step = 2
+  /\ m' = (IF TLCSet(1, 10) THEN m ELSE m)
+            @@ ((IF TLCSet(1, 20) THEN 2000 ELSE 2000) :> (IF TLCSet(1, 30) THEN 4 ELSE 0))
+  /\ obs' = TLCGet(1)
+  /\ step' = 3
+Chain3Right ==
+  /\ step = 3
+  /\ m' = (1 :> (IF TLCSet(1, 10) THEN 5 ELSE 0))
+            @@ ((2 :> (IF TLCSet(1, 20) THEN 6 ELSE 0))
+                  @@ (IF TLCSet(1, 30) THEN m ELSE m))
+  /\ obs' = TLCGet(1)
+  /\ step' = 4
+Chain3Left ==
+  /\ step = 4
+  /\ m' = ((1 :> (IF TLCSet(1, 10) THEN 3 ELSE 0))
+            @@ (2 :> (IF TLCSet(1, 20) THEN 4 ELSE 0)))
+            @@ (IF TLCSet(1, 30) THEN m ELSE m)
+  /\ obs' = TLCGet(1)
+  /\ step' = 5
+Next == Bin \/ KeyValBase \/ BaseBeforeRhsSingle \/ Chain3Right \/ Chain3Left
+Inv ==
+  /\ (step \in {1, 2} => obs = 20)
+  /\ (step \in {3, 4, 5} => obs = 30)
+  /\ (step = 3 => m[2000] = 4)
+  /\ (step = 4 => m[1] = 5 /\ m[2] = 6)
+  /\ (step = 5 => m[1] = 3 /\ m[2] = 4)
+"#;
+    let sorted_shapes = vec![
+        Shape::Map {
+            key: Box::new(Shape::Int { lo: 1, hi: 5000 }),
+            range: Box::new(Shape::Int { lo: 0, hi: 6 }),
+            max_card: 4,
+            witness: FcnWitness::Enumerated,
+        },
+        Shape::Int { lo: 0, hi: 30 },
+        Shape::Int { lo: 0, hi: 5 },
+    ];
+    assert_map_merge_all_backends_paranoid("SortedMapMergeOrder", sorted_body, cfg, sorted_shapes, "SortedMapPut", None);
+}
+
+#[test]
+fn map_merge_preserves_tostring_intern_order_and_lhs_error_precedence() {
+    use std::sync::Arc;
+    use tlx_layout::FcnWitness;
+    use tlx_value::Value;
+
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    // `ToString` + `CHOOSE` interning order: LHS creates `base + 2`
+    // (lexicographically greater) before RHS creates `base + 1`, so TLC's
+    // intern-token `CHOOSE` picks `base + 2` iff LHS ran before RHS.
+    let tostring_cases: Vec<(&str, &str, u32, Vec<Shape>, &str)> = vec![
+        (
+            "FcnMergeToString",
+            "[k \\in {1, 2} |-> 0]",
+            910000,
+            vec![
+                Shape::Fcn {
+                    dom: Arc::from(vec![Value::Int(1), Value::Int(2)]),
+                    range: Box::new(Shape::Int { lo: 0, hi: 5 }),
+                    witness: FcnWitness::Enumerated,
+                    key_variants: Arc::from(vec![]),
+                },
+                Shape::Bool,
+                Shape::Int { lo: 0, hi: 1 },
+            ],
+            "ExceptAt",
+        ),
+        (
+            "DenseMapMergeToString",
+            "[k \\in {} |-> 0]",
+            920000,
+            vec![
+                Shape::Map {
+                    key: Box::new(Shape::Int { lo: 1, hi: 3 }),
+                    range: Box::new(Shape::Int { lo: 0, hi: 5 }),
+                    max_card: 3,
+                    witness: FcnWitness::Enumerated,
+                },
+                Shape::Bool,
+                Shape::Int { lo: 0, hi: 1 },
+            ],
+            "MapPut",
+        ),
+        (
+            "SortedMapMergeToString",
+            "[k \\in {} |-> 0]",
+            930000,
+            vec![
+                Shape::Map {
+                    key: Box::new(Shape::Int { lo: 1, hi: 5000 }),
+                    range: Box::new(Shape::Int { lo: 0, hi: 5 }),
+                    max_card: 3,
+                    witness: FcnWitness::Enumerated,
+                },
+                Shape::Bool,
+                Shape::Int { lo: 0, hi: 1 },
+            ],
+            "SortedMapPut",
+        ),
+    ];
+
+    for (name, init_m, base_num, shapes, node) in tostring_cases {
+        let body = format!(
+            r#"EXTENDS Naturals, TLC
+VARIABLES m, ok, step
+Init == m = {init_m} /\ ok = TRUE /\ step = 0
+Next ==
+  /\ step = 0
+  /\ m' = (1 :> (IF ToString({b2} + step) # "" THEN 5 ELSE 0))
+            @@ (IF ToString({b1} + step) # "" THEN m ELSE m)
+  /\ ok' = ((CHOOSE s \in {{ToString({b1} + step), ToString({b2} + step)}} : TRUE) = ToString({b2} + step))
+  /\ step' = 1
+Inv == ok
+"#,
+            b1 = base_num + 1,
+            b2 = base_num + 2
+        );
+        assert_map_merge_all_backends_paranoid(name, &body, cfg, shapes, node, None);
+    }
+
+    // LHS error precedence over RHS division-by-zero and RHS `TLCSet` side effect
+    // across `Shape::Fcn`, dense `Shape::Map`, and sorted `Shape::Map`.
+    let err_cases: Vec<(&str, &str, Vec<Shape>, &str)> = vec![
+        (
+            "FcnMergeErr",
+            "[k \\in {1, 2} |-> 0]",
+            vec![
+                Shape::Fcn {
+                    dom: Arc::from(vec![Value::Int(1), Value::Int(2)]),
+                    range: Box::new(Shape::Int { lo: 0, hi: 5 }),
+                    witness: FcnWitness::Enumerated,
+                    key_variants: Arc::from(vec![]),
+                },
+                Shape::Int { lo: 0, hi: 1 },
+            ],
+            "ExceptAt",
+        ),
+        (
+            "DenseMapMergeErr",
+            "[k \\in {} |-> 0]",
+            vec![
+                Shape::Map {
+                    key: Box::new(Shape::Int { lo: 1, hi: 3 }),
+                    range: Box::new(Shape::Int { lo: 0, hi: 5 }),
+                    max_card: 3,
+                    witness: FcnWitness::Enumerated,
+                },
+                Shape::Int { lo: 0, hi: 1 },
+            ],
+            "MapPut",
+        ),
+        (
+            "SortedMapMergeErr",
+            "[k \\in {} |-> 0]",
+            vec![
+                Shape::Map {
+                    key: Box::new(Shape::Int { lo: 1, hi: 5000 }),
+                    range: Box::new(Shape::Int { lo: 0, hi: 5 }),
+                    max_card: 3,
+                    witness: FcnWitness::Enumerated,
+                },
+                Shape::Int { lo: 0, hi: 1 },
+            ],
+            "SortedMapPut",
+        ),
+    ];
+
+    for (name, init_m, shapes, node) in err_cases {
+        let div_rhs = format!(
+            r#"EXTENDS Naturals, TLC
+VARIABLES m, step
+Init == m = {init_m} /\ step = 0
+Next ==
+  /\ step = 0
+  /\ m' = (1 :> (IF Assert(FALSE, "lhs_map_merge") THEN 5 ELSE 0))
+            @@ (IF (1 \div step = 0) THEN m ELSE m)
+  /\ step' = 1
+Inv == TRUE
+"#
+        );
+        assert_map_merge_all_backends_paranoid(&format!("{name}Div"), &div_rhs, cfg, shapes.clone(), node, Some("lhs_map_merge"));
+
+        let side_rhs = format!(
+            r#"EXTENDS Naturals, TLC
+VARIABLES m, step
+Init == m = {init_m} /\ step = 0
+Next ==
+  /\ step = 0
+  /\ m' = (1 :> (IF Assert(FALSE, "lhs_before_rhs_effect") THEN 5 ELSE 0))
+            @@ (IF TLCSet(2, 99) THEN m ELSE m)
+  /\ step' = 1
+Inv == TRUE
+"#
+        );
+        assert_map_merge_all_backends_paranoid(&format!("{name}Effect"), &side_rhs, cfg, shapes, node, Some("lhs_before_rhs_effect"));
+    }
+}

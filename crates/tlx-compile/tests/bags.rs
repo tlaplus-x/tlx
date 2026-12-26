@@ -582,3 +582,263 @@ fn syntactic_perturbations_and_except_bags_are_fully_native() {
     assert_zero_boxed_and_diff(&h, "BagPerturbations", 0xb463);
     assert_all_backends_paranoid("BagPerturbationsParanoid", PERTURBATIONS, CFG, None);
 }
+
+// ---------------------------------------------------------------------------
+// 7. Strict LHS-before-RHS evaluation order in bag merges, queries, and folds
+// ---------------------------------------------------------------------------
+
+fn assert_bag_order_all_backends(name: &str, body: &str, shapes: Vec<Shape>, required_node: &str, expect_error_substr: Option<&str>) {
+    let src = module(name, body);
+    let h = Harness::with_shapes(&src, CFG_NO_DEADLOCK, shapes);
+    assert!(h.notes.is_empty(), "{name}: lowering notes: {:?}", h.notes);
+    let kinds = h.node_kinds();
+    assert!(kinds.contains(required_node), "{name}: expected {required_node} in lowered IR, got {kinds:?}\n{}", h.dump("Next"));
+
+    let want = crate::support::assert_explore_all_backends_and_paranoid(&src, CFG_NO_DEADLOCK, &h.layout, name);
+    match expect_error_substr {
+        Some(sub) => match &want.outcome {
+            Outcome::Error(e) => {
+                assert!(e.message.contains(sub), "{name}: interp error {:?} did not contain {:?}", e.message, sub);
+            }
+            other => panic!("{name}: expected interp error containing {sub:?}, got {other:?}"),
+        },
+        None => assert!(matches!(want.outcome, Outcome::Ok), "{name}: expected interp Ok, got {:?}", want.outcome),
+    }
+}
+
+#[test]
+fn bag_cup_enum_and_set_to_bag_preserve_lhs_before_rhs_order() {
+    let cases: Vec<(&str, Shape, u32, u32, &str)> = vec![
+        (
+            "Dense",
+            Shape::Map {
+                key: Box::new(Shape::Int { lo: 1, hi: 3 }),
+                range: Box::new(Shape::Int { lo: 1, hi: 6 }),
+                max_card: 3,
+                witness: FcnWitness::Enumerated,
+            },
+            1,
+            2,
+            "MapPut",
+        ),
+        (
+            "Sorted",
+            Shape::Map {
+                key: Box::new(Shape::Int { lo: 1, hi: 5000 }),
+                range: Box::new(Shape::Int { lo: 1, hi: 6 }),
+                max_card: 4,
+                witness: FcnWitness::Enumerated,
+            },
+            1000,
+            2000,
+            "SortedMapPut",
+        ),
+    ];
+
+    for (tag, bag_shape, k1, k2, put_node) in cases {
+        let body = format!(
+            r#"EXTENDS Naturals, TLC, Bags
+VARIABLES b, obs, step
+Init == b = EmptyBag /\ obs = 0 /\ step = 0
+LhsSetCupBag ==
+  /\ step = 0
+  /\ b' = SetToBag({{IF TLCSet(1, 10) THEN {k1} ELSE {k1}}}) (+) (IF TLCSet(1, 20) THEN b ELSE b)
+  /\ obs' = TLCGet(1)
+  /\ step' = 1
+RhsBagCupSet ==
+  /\ step = 1
+  /\ b' = (IF TLCSet(1, 10) THEN b ELSE b) (+) SetToBag({{IF TLCSet(1, 20) THEN {k1} ELSE {k1}}})
+  /\ obs' = TLCGet(1)
+  /\ step' = 2
+LhsMultiElemOrder ==
+  /\ step = 2
+  /\ b' = SetToBag({{IF TLCSet(1, 10) THEN {k1} ELSE {k1}, IF TLCSet(1, 15) THEN {k2} ELSE {k2}}}) (+) b
+  /\ obs' = TLCGet(1)
+  /\ step' = 3
+LhsMultiBeforeBag ==
+  /\ step = 3
+  /\ b' = SetToBag({{IF TLCSet(1, 10) THEN {k1} ELSE {k1}, IF TLCSet(1, 15) THEN {k2} ELSE {k2}}})
+            (+) (IF TLCSet(1, 20) THEN b ELSE b)
+  /\ obs' = TLCGet(1)
+  /\ step' = 4
+RhsMultiAfterBag ==
+  /\ step = 4
+  /\ b' = (IF TLCSet(1, 10) THEN b ELSE b)
+            (+) SetToBag({{IF TLCSet(1, 15) THEN {k1} ELSE {k1}, IF TLCSet(1, 20) THEN {k2} ELSE {k2}}})
+  /\ obs' = TLCGet(1)
+  /\ step' = 5
+StandaloneSetToBag ==
+  /\ step = 5
+  /\ b' = SetToBag({{IF TLCSet(1, 10) THEN {k1} ELSE {k1}, IF TLCSet(1, 20) THEN {k2} ELSE {k2}}})
+  /\ obs' = TLCGet(1)
+  /\ step' = 6
+Next == LhsSetCupBag \/ RhsBagCupSet \/ LhsMultiElemOrder \/ LhsMultiBeforeBag \/ RhsMultiAfterBag \/ StandaloneSetToBag
+Inv ==
+  /\ (step \in {{1, 2, 4, 5, 6}} => obs = 20)
+  /\ (step = 3 => obs = 15)
+  /\ (step = 6 => CopiesIn({k1}, b) = 1 /\ CopiesIn({k2}, b) = 1)
+"#
+        );
+        let shapes = vec![bag_shape.clone(), Shape::Int { lo: 0, hi: 20 }, Shape::Int { lo: 0, hi: 6 }];
+        assert_bag_order_all_backends(&format!("BagCupOrder{tag}"), &body, shapes, put_node, None);
+
+        // LHS Assert error before RHS division-by-zero for commuted `SetToBag({...}) (+) B`,
+        // `B (+) SetToBag({...})`, and standalone `SetToBag({e1, e2})`.
+        let err_shapes = vec![bag_shape.clone(), Shape::Int { lo: 0, hi: 1 }];
+        let err_lhs_set = format!(
+            r#"EXTENDS Naturals, TLC, Bags
+VARIABLES b, step
+Init == b = EmptyBag /\ step = 0
+Next ==
+  /\ step = 0
+  /\ b' = SetToBag({{IF Assert(FALSE, "lhs_set_cup") THEN {k1} ELSE {k1}}})
+            (+) (IF (1 \div step = 0) THEN b ELSE b)
+  /\ step' = 1
+Inv == TRUE
+"#
+        );
+        assert_bag_order_all_backends(&format!("BagCupErrLhsSet{tag}"), &err_lhs_set, err_shapes.clone(), put_node, Some("lhs_set_cup"));
+
+        let err_lhs_bag = format!(
+            r#"EXTENDS Naturals, TLC, Bags
+VARIABLES b, step
+Init == b = EmptyBag /\ step = 0
+Next ==
+  /\ step = 0
+  /\ b' = (IF Assert(FALSE, "lhs_bag_cup") THEN b ELSE b)
+            (+) SetToBag({{IF (1 \div step = 0) THEN {k1} ELSE {k1}}})
+  /\ step' = 1
+Inv == TRUE
+"#
+        );
+        assert_bag_order_all_backends(&format!("BagCupErrLhsBag{tag}"), &err_lhs_bag, err_shapes.clone(), put_node, Some("lhs_bag_cup"));
+
+        let err_set_to_bag = format!(
+            r#"EXTENDS Naturals, TLC, Bags
+VARIABLES b, step
+Init == b = EmptyBag /\ step = 0
+Next ==
+  /\ step = 0
+  /\ b' = SetToBag({{IF Assert(FALSE, "lhs_set_elem") THEN {k1} ELSE {k1}, IF (1 \div step = 0) THEN {k2} ELSE {k2}}})
+  /\ step' = 1
+Inv == TRUE
+"#
+        );
+        assert_bag_order_all_backends(&format!("SetToBagErrOrder{tag}"), &err_set_to_bag, err_shapes, put_node, Some("lhs_set_elem"));
+    }
+}
+
+#[test]
+fn bag_in_copies_in_and_fold_bag_preserve_lhs_before_rhs_order() {
+    let cases: Vec<(&str, Shape, u32, &str)> = vec![
+        (
+            "Dense",
+            Shape::Map {
+                key: Box::new(Shape::Int { lo: 1, hi: 3 }),
+                range: Box::new(Shape::Int { lo: 1, hi: 3 }),
+                max_card: 3,
+                witness: FcnWitness::Enumerated,
+            },
+            1,
+            "BitMember",
+        ),
+        (
+            "Sorted",
+            Shape::Map {
+                key: Box::new(Shape::Int { lo: 1, hi: 5000 }),
+                range: Box::new(Shape::Int { lo: 1, hi: 3 }),
+                max_card: 3,
+                witness: FcnWitness::Enumerated,
+            },
+            1000,
+            "SortedMapMember",
+        ),
+    ];
+
+    for (tag, bag_shape, k, member_node) in cases {
+        let body = format!(
+            r#"EXTENDS Naturals, TLC, Bags, BagsExt
+VARIABLES b, obs, step
+Init == b = SetToBag({{{k}}}) /\ obs = 0 /\ step = 0
+TestBagIn ==
+  /\ step = 0
+  /\ BagIn(IF TLCSet(1, 10) THEN {k} ELSE {k}, IF TLCSet(1, 20) THEN b ELSE b)
+  /\ obs' = TLCGet(1)
+  /\ step' = 1
+  /\ UNCHANGED b
+TestCopiesIn ==
+  /\ step = 1
+  /\ CopiesIn(IF TLCSet(1, 10) THEN {k} ELSE {k}, IF TLCSet(1, 20) THEN b ELSE b) = 1
+  /\ obs' = TLCGet(1)
+  /\ step' = 2
+  /\ UNCHANGED b
+TestAbsentProbe ==
+  /\ step = 2
+  /\ ~BagIn(IF TLCSet(1, 10) THEN 9999 ELSE 9999, IF TLCSet(1, 20) THEN b ELSE b)
+  /\ obs' = TLCGet(1)
+  /\ step' = 3
+  /\ UNCHANGED b
+TestFoldBag ==
+  /\ step = 3
+  /\ FoldBag(LAMBDA a, x : a + x, IF TLCSet(1, 10) THEN 0 ELSE 0, IF TLCSet(1, 20) THEN b ELSE b) = {k}
+  /\ obs' = TLCGet(1)
+  /\ step' = 4
+  /\ UNCHANGED b
+Next == TestBagIn \/ TestCopiesIn \/ TestAbsentProbe \/ TestFoldBag
+Inv == step > 0 => obs = 20
+"#
+        );
+        let shapes = vec![bag_shape.clone(), Shape::Int { lo: 0, hi: 20 }, Shape::Int { lo: 0, hi: 4 }];
+        assert_bag_order_all_backends(&format!("BagQueryOrder{tag}"), &body, shapes, member_node, None);
+
+        // LHS Assert before RHS `1 \div 0` for `BagIn`, `CopiesIn`, and `FoldBag`.
+        let err_shapes = vec![bag_shape.clone(), Shape::Int { lo: 0, hi: 1 }];
+        let err_bag_in = format!(
+            r#"EXTENDS Naturals, TLC, Bags
+VARIABLES b, step
+Init == b = SetToBag({{{k}}}) /\ step = 0
+Next ==
+  /\ step = 0
+  /\ BagIn(IF Assert(FALSE, "lhs_bag_in") THEN {k} ELSE {k}, IF (1 \div step = 0) THEN b ELSE b)
+  /\ step' = 1
+  /\ UNCHANGED b
+Inv == TRUE
+"#
+        );
+        assert_bag_order_all_backends(&format!("BagInErrOrder{tag}"), &err_bag_in, err_shapes.clone(), member_node, Some("lhs_bag_in"));
+
+        let err_copies_in = format!(
+            r#"EXTENDS Naturals, TLC, Bags
+VARIABLES b, step
+Init == b = SetToBag({{{k}}}) /\ step = 0
+Next ==
+  /\ step = 0
+  /\ CopiesIn(IF Assert(FALSE, "lhs_copies_in") THEN {k} ELSE {k}, IF (1 \div step = 0) THEN b ELSE b) = 1
+  /\ step' = 1
+  /\ UNCHANGED b
+Inv == TRUE
+"#
+        );
+        assert_bag_order_all_backends(
+            &format!("CopiesInErrOrder{tag}"),
+            &err_copies_in,
+            err_shapes.clone(),
+            member_node,
+            Some("lhs_copies_in"),
+        );
+
+        let err_fold_bag = format!(
+            r#"EXTENDS Naturals, TLC, Bags, BagsExt
+VARIABLES b, step
+Init == b = SetToBag({{{k}}}) /\ step = 0
+Next ==
+  /\ step = 0
+  /\ FoldBag(LAMBDA a, x : a + x, IF Assert(FALSE, "lhs_fold_bag") THEN 0 ELSE 0, IF (1 \div step = 0) THEN b ELSE b) = {k}
+  /\ step' = 1
+  /\ UNCHANGED b
+Inv == TRUE
+"#
+        );
+        assert_bag_order_all_backends(&format!("FoldBagErrOrder{tag}"), &err_fold_bag, err_shapes, "IterFold", Some("lhs_fold_bag"));
+    }
+}
