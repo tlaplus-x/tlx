@@ -1492,3 +1492,5 @@ Prop == []<><<x' = 10 \div (x - 2)>>_x
         );
     }
 }
+
+mod back_edge_tableau;

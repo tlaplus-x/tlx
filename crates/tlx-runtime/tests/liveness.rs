@@ -1241,3 +1241,187 @@ fn live_errors_retries_store_full_atoms_through_gc_park() {
     let marked = m.gc.marked.lock().unwrap().clone();
     assert!(marked.contains(&0) && marked.contains(&1), "park rooted the state and its successors: {marked:?}");
 }
+
+/// Cyclic model `(x, level)` whose fingerprint depends only on `x`, so closing
+/// the cycle `n - 1 -> 0` produces a `!is_new` back-edge at destination
+/// `level = n + 1` (and a self-loop at `level = 2` when `n == 1`).
+struct BackEdgeTableauModel {
+    n: u32,
+    has_effects: bool,
+    record_live_graph: bool,
+    coarse: bool,
+    with_rejected: bool,
+    fail_at_level: Option<u32>,
+    init_probed: Mutex<Vec<(u32, u32)>>,
+    tableau_probed: Mutex<Vec<(u32, u32)>>,
+    acts: Vec<String>,
+}
+
+impl BackEdgeTableauModel {
+    fn new(n: u32, has_effects: bool, record_live_graph: bool, coarse: bool, fail_at_level: Option<u32>) -> Self {
+        Self {
+            n,
+            has_effects,
+            record_live_graph,
+            coarse,
+            with_rejected: true,
+            fail_at_level,
+            init_probed: Mutex::new(Vec::new()),
+            tableau_probed: Mutex::new(Vec::new()),
+            acts: vec!["Next".into()],
+        }
+    }
+}
+
+impl Model for BackEdgeTableauModel {
+    type State = (u32, u32);
+
+    fn coarse_fingerprint(&self) -> bool {
+        self.coarse
+    }
+    fn check_init_property(&self, _s: &(u32, u32)) -> Result<Option<String>, ModelError> {
+        Ok(None)
+    }
+    fn constraint(&self, &(x, _): &(u32, u32)) -> Result<bool, ModelError> {
+        Ok(x < self.n)
+    }
+    fn action_constraint(&self, _s: &(u32, u32), _t: &(u32, u32)) -> Result<bool, ModelError> {
+        Ok(true)
+    }
+    fn check_transition(&self, _s: &(u32, u32), _t: &(u32, u32)) -> Result<Option<usize>, ModelError> {
+        Ok(None)
+    }
+    fn action_property_names(&self) -> &[String] {
+        &[]
+    }
+    fn extra_generated(&self) -> u64 {
+        0
+    }
+    fn stop_requested(&self) -> bool {
+        false
+    }
+    fn init_states(&self, out: &mut dyn FnMut((u32, u32))) -> Result<(), ModelError> {
+        out((0, 1));
+        Ok(())
+    }
+    fn successors(&self, &(x, level): &(u32, u32), out: &mut dyn FnMut((u32, u32), u32) -> bool) -> Result<(), ModelError> {
+        if out(((x + 1) % self.n, level + 1), 0) && self.with_rejected {
+            let _ = out((self.n + 99, level + 1), 0);
+        }
+        Ok(())
+    }
+    fn fingerprint(&self, &(x, _): &(u32, u32)) -> u64 {
+        (x as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+    fn check_invariants(&self, _s: &(u32, u32)) -> Result<Option<usize>, ModelError> {
+        Ok(None)
+    }
+    fn invariant_names(&self) -> &[String] {
+        &[]
+    }
+    fn action_names(&self) -> &[String] {
+        &self.acts
+    }
+    fn render(&self, &(x, level): &(u32, u32)) -> String {
+        format!("/\\ x = {x} (* level {level} *)")
+    }
+    fn caps(&self) -> Caps<'_, (u32, u32)> {
+        Caps { format: None, live_atoms: Some(self), record_live_graph: self.record_live_graph, effects: None, checkpoint: None, gc: None }
+    }
+}
+
+impl AtomBits<(u32, u32)> for BackEdgeTableauModel {
+    fn state(&self, &(x, _): &(u32, u32), _out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
+        Ok(vec![u64::from(x == 0)])
+    }
+    fn action(&self, &(sx, _): &(u32, u32), &(tx, _): &(u32, u32)) -> Result<Vec<u64>, ModelError> {
+        Ok(vec![u64::from(sx != tx)])
+    }
+    fn init_tableau(&self, &s: &(u32, u32)) -> Result<(), ModelError> {
+        self.init_probed.lock().unwrap().push(s);
+        Ok(())
+    }
+    fn tableau(&self, &t: &(u32, u32)) -> Result<(), ModelError> {
+        self.tableau_probed.lock().unwrap().push(t);
+        if self.fail_at_level == Some(t.1) {
+            return Err(ModelError::of_kind(ErrorKind::DivisionByZero, "back-edge tableau div0"));
+        }
+        Ok(())
+    }
+    fn has_effects(&self) -> bool {
+        self.has_effects
+    }
+}
+
+#[test]
+fn tableau_back_edge_probing_tracks_atom_effects_without_duplicating_graph() {
+    let opts = |workers| Options { workers, check_deadlock: false, ..Default::default() };
+
+    // 1. Effectful atoms (`has_effects == true`) probe `!is_new` admitted
+    //    back-edges and self-loops at destination `level = s.level + 1` in both
+    //    `EdgeRec` (`record_live_graph = true`) and `LiveProbe` (`false`), while
+    //    never probing constraint-rejected successors and never duplicating
+    //    recorded graph nodes or edges.
+    for n in [1u32, 3] {
+        let want_probed: Vec<(u32, u32)> = (0..n).map(|k| ((k + 1) % n, k + 2)).collect();
+        for record_live_graph in [true, false] {
+            let m = BackEdgeTableauModel::new(n, true, record_live_graph, false, None);
+            let r = explore(&m, &opts(1));
+            assert_eq!(r.outcome, Outcome::Ok, "n={n} rec={record_live_graph}");
+            assert!(r.live_error.is_none(), "n={n} rec={record_live_graph}");
+            assert_eq!(r.live_atoms_ok, record_live_graph, "n={n} rec={record_live_graph}");
+            assert_eq!(*m.init_probed.lock().unwrap(), vec![(0, 1)]);
+            assert_eq!(
+                *m.tableau_probed.lock().unwrap(),
+                want_probed,
+                "effectful atoms must probe every admitted transition including back-edge (n={n} rec={record_live_graph})"
+            );
+            if record_live_graph {
+                let g = r.live_graph.expect("recorded graph").expect("built");
+                assert_eq!(g.fps.len(), n as usize, "no duplicate graph nodes (n={n})");
+                assert_eq!(g.tgt.len(), n as usize, "no duplicate graph edges (n={n})");
+            } else {
+                assert!(r.live_graph.is_none());
+            }
+
+            // Failing on the back-edge at destination `level = n + 1` surfaces
+            // `live_error` and clears `live_atoms_ok` (1 worker and 2 workers).
+            for workers in [1usize, 2] {
+                let mf = BackEdgeTableauModel::new(n, true, record_live_graph, false, Some(n + 1));
+                let rf = explore(&mf, &opts(workers));
+                assert_eq!(rf.outcome, Outcome::Ok, "n={n} rec={record_live_graph} w={workers}");
+                assert!(!rf.live_atoms_ok, "n={n} rec={record_live_graph} w={workers}");
+                assert!(rf.live_graph.is_none(), "n={n} rec={record_live_graph} w={workers}");
+                let err = rf.live_error.expect("back-edge tableau error must be reported");
+                assert_eq!(err.kind, ErrorKind::DivisionByZero);
+                assert_eq!(err.message, "back-edge tableau div0");
+                assert_eq!(*mf.tableau_probed.lock().unwrap(), want_probed);
+            }
+        }
+    }
+
+    // 2. Coarse-fingerprint `LiveProbe` with `has_effects == true` probes each
+    //    admitted transition once without double-probing (1 and 2 workers).
+    for workers in [1usize, 2] {
+        let m = BackEdgeTableauModel::new(3, true, false, true, None);
+        let r = explore(&m, &opts(workers));
+        assert_eq!(r.outcome, Outcome::Ok, "coarse w={workers}");
+        assert!(r.live_error.is_none(), "coarse w={workers}");
+        assert_eq!(*m.tableau_probed.lock().unwrap(), vec![(1, 2), (2, 3), (0, 4)], "coarse w={workers}");
+    }
+
+    // 3. Pure atoms (`has_effects == false`, `!coarse_fingerprint()`) keep
+    //    O(1)-per-distinct-state probing and skip `!is_new` back-edges.
+    for n in [1u32, 3] {
+        let want_distinct: Vec<(u32, u32)> = (1..n).map(|k| (k, k + 1)).collect();
+        for record_live_graph in [true, false] {
+            let m = BackEdgeTableauModel::new(n, false, record_live_graph, false, Some(n + 1));
+            let r = explore(&m, &opts(1));
+            assert_eq!(r.outcome, Outcome::Ok, "pure n={n} rec={record_live_graph}");
+            assert!(r.live_error.is_none(), "pure atoms must not probe back-edge (n={n} rec={record_live_graph})");
+            assert_eq!(r.live_atoms_ok, record_live_graph, "pure n={n} rec={record_live_graph}");
+            assert_eq!(*m.init_probed.lock().unwrap(), vec![(0, 1)]);
+            assert_eq!(*m.tableau_probed.lock().unwrap(), want_distinct, "pure n={n} rec={record_live_graph}");
+        }
+    }
+}
