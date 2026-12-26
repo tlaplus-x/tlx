@@ -313,6 +313,8 @@ impl Lowerer<'_> {
 
     /// `base` with key `k` mapped to `v` (inserted if absent; overwritten iff `overwrite`),
     /// for sorted map shape `sid` (from `:>` / `@@`, so enumerated witness).
+    /// When `base_first` is true (`f @@ (k :> v)`), evaluates `base`, then `k`, then `v`;
+    /// otherwise (`(k :> v) @@ g` or `k :> v`), evaluates `k`, then `v`, then `base`.
     #[allow(clippy::too_many_arguments)]
     fn sorted_map_insert(
         &mut self,
@@ -320,6 +322,7 @@ impl Lowerer<'_> {
         k: &hir::Expr,
         v: &hir::Expr,
         overwrite: bool,
+        base_first: bool,
         env: &LEnv,
         st: &St,
         sid: ShapeId,
@@ -334,7 +337,19 @@ impl Lowerer<'_> {
         let value = self.coerce_enc(value, rsid);
         let insert_witness = (witness == FcnWitness::Dynamic).then_some(1);
         let plan = self.typing.sorted_map_put_plan(Ty::Enc(sid), Absent::Insert, overwrite, insert_witness)?;
-        Some(Expr::new(Ty::Enc(sid), ExprKind::SortedMapPut { base, key: k_enc, value, plan }))
+        let (base, bind_b) = self.share(base);
+        let (k_enc, bind_k) = self.share(k_enc);
+        let (value, bind_v) = self.share(value);
+        let put = Expr::new(Ty::Enc(sid), ExprKind::SortedMapPut { base, key: k_enc, value, plan });
+        // `let_in` folds innermost-first (last binding runs first):
+        // - `base_first`: `base` -> `k` -> `v`
+        // - `!base_first`: `k` -> `v` -> `base`
+        let out = if base_first {
+            let_in(bind_v.into_iter().chain(bind_k).chain(bind_b), put)
+        } else {
+            let_in(bind_b.into_iter().chain(bind_v).chain(bind_k), put)
+        };
+        Some(out)
     }
 
     /// `DOMAIN m` for a map `m` with keys of shape `key`: the presence
@@ -511,7 +526,8 @@ impl Lowerer<'_> {
     }
 
     /// `base` with key `k` mapped to `v` (inserted if absent), for map
-    /// shape `sid` (from `:>` / `@@`, so the result always has an enumerated witness).
+    /// shape `sid` (from `(k :> v) @@ g` or `k :> v`, so the result always has
+    /// an enumerated witness and evaluates `k`, then `v`, then `base`).
     fn map_insert(&mut self, base: Expr, k: &hir::Expr, v: &hir::Expr, env: &LEnv, st: &St, sid: ShapeId) -> Option<Expr> {
         let (key, range, witness) = self.map_info(Ty::Enc(sid))?;
         if witness == FcnWitness::Interval {
@@ -523,7 +539,13 @@ impl Lowerer<'_> {
         let value = self.coerce_enc(value, rsid);
         let insert_witness = (witness == FcnWitness::Dynamic).then_some(1);
         let plan = self.typing.map_put_plan(Ty::Enc(sid), Absent::Insert, insert_witness);
-        Some(Expr::new(Ty::Enc(sid), ExprKind::MapPut { base, rank, value, plan }))
+        let (base, bind_b) = self.share(base);
+        let (rank, bind_r) = self.share(rank);
+        let (value, bind_v) = self.share(value);
+        let put = Expr::new(Ty::Enc(sid), ExprKind::MapPut { base, rank, value, plan });
+        // `let_in` folds innermost-first (last binding runs first):
+        // evaluate `k` (`rank`), then `v` (`value`), then `g` (`base`).
+        Some(let_in(bind_b.into_iter().chain(bind_v).chain(bind_r), put))
     }
 
     /// `k :> v` into map shape `sid`.
@@ -533,7 +555,7 @@ impl Lowerer<'_> {
                 return None;
             }
             let empty = self.zero_enc(sid);
-            return self.sorted_map_insert(empty, k, v, true, env, st, sid);
+            return self.sorted_map_insert(empty, k, v, true, false, env, st, sid);
         }
         let (_, _, witness) = self.map_info(Ty::Enc(sid))?;
         if witness == FcnWitness::Interval {
@@ -553,13 +575,13 @@ impl Lowerer<'_> {
                 if let Some((p, penv)) = self.peel(f, env) {
                     if let H::Builtin { op: B::ColonGt, args } = &*p.kind {
                         let base = self.expr_into(g, env, st, sid);
-                        return self.sorted_map_insert(base, &args[0], &args[1], true, &penv, st, sid);
+                        return self.sorted_map_insert(base, &args[0], &args[1], true, false, &penv, st, sid);
                     }
                 }
                 if let Some((p, penv)) = self.peel(g, env) {
                     if let H::Builtin { op: B::ColonGt, args } = &*p.kind {
                         let base = self.expr_into(f, env, st, sid);
-                        return self.sorted_map_insert(base, &args[0], &args[1], false, &penv, st, sid);
+                        return self.sorted_map_insert(base, &args[0], &args[1], false, true, &penv, st, sid);
                     }
                 }
             }

@@ -801,6 +801,7 @@ impl Lowerer<'_> {
         }
         let v = self.expr_into(&args[1], &penv, st, elem_sid);
         let v = self.coerce_enc(v, elem_sid);
+        let (v, bind_v) = self.share(v);
         let k = match sel {
             Sel::Loc(loc) => ExprKind::ExceptAt { base: b, loc, value: v },
             Sel::Index(map, slot) => {
@@ -816,7 +817,9 @@ impl Lowerer<'_> {
             let w_off = SlotLayout::of_fixed(&range, dom.len()).array_words(dom.len());
             out = Expr::new(Ty::Enc(sid), ExprKind::ExceptAt { base: out, loc: FieldLoc::Words(w_off), value: one });
         }
-        Some(let_in(bind_b, out))
+        // `(k :> v) @@ g`: `key` is trivial (pure/infallible); `let_in` folds
+        // innermost-first (last binding runs first), so evaluate `v` before `g`.
+        Some(let_in(bind_b.into_iter().chain(bind_v), out))
     }
 
     /// Element `i` (1-based, unboxed) of an encoded sequence.

@@ -104,18 +104,28 @@ impl Lowerer<'_> {
             return Some(acc);
         }
         let one = self.coerce_enc(int_lit(1), info.range_sid);
+        let mut k_binds = Vec::new();
         for e in es {
             if !info.sorted {
                 let rank = self.map_key_rank_hir(&info.key, e, env, st, false)?;
+                let (rank, kb) = self.share(rank);
+                k_binds.extend(kb);
                 let plan = self.typing.map_put_plan(Ty::Enc(info.sid), Absent::Insert, insert_w);
                 acc = Expr::new(Ty::Enc(info.sid), ExprKind::MapPut { base: acc, rank, value: one.clone(), plan });
             } else {
                 let k_enc = self.sorted_map_key_hir(&info.key, e, env, st);
+                let (k_enc, kb) = self.share(k_enc);
+                k_binds.extend(kb);
                 let plan = self.typing.sorted_map_put_plan(Ty::Enc(info.sid), Absent::Insert, true, insert_w)?;
                 acc = Expr::new(Ty::Enc(info.sid), ExprKind::SortedMapPut { base: acc, key: k_enc, value: one.clone(), plan });
             }
         }
-        Some(self.map_card_checked(acc, info))
+        let checked = self.map_card_checked(acc, info);
+        // `let_in` folds innermost-first (last binding runs first): evaluate
+        // `{e1, ..., ek}` strictly left-to-right before the chained puts (dense
+        // `MapPut` evaluates `rank` before `base`, which would otherwise invert
+        // nested puts).
+        Some(let_in(k_binds.into_iter().rev(), checked))
     }
 
     /// Build `SetToBag(sl)` into `Shape::Map` `sid` from an already-lowered set
@@ -256,14 +266,17 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Point-update fast path for `B (+) SetToBag({e1, ..., ek})` (or commuted
-    /// `SetToBag({e1, ..., ek}) (+) B`), deduplicating equal elements in `{e1, ...}`.
+    /// Point-update fast path for `B (+) SetToBag({e1, ..., ek})` (`bag_first == true`)
+    /// or `SetToBag({e1, ..., ek}) (+) B` (`bag_first == false`), deduplicating
+    /// equal elements in `{e1, ...}` while preserving strict left-to-right operand
+    /// evaluation order.
     #[allow(clippy::too_many_arguments)]
     fn bag_cup_enum(
         &mut self,
         bag_hir: &hir::Expr,
         elems: &[hir::Expr],
         elem_env: &LEnv,
+        bag_first: bool,
         env: &LEnv,
         st: &St,
         target: Option<ShapeId>,
@@ -339,21 +352,29 @@ impl Lowerer<'_> {
         }
         let acc = self.map_card_checked(acc, &dst);
         let checked = self.require_valid_bag(bs, &src_info, acc)?;
-        Some(let_in(k_binds.into_iter().rev().chain(b_bind), checked))
+        // `let_in` folds innermost-first (last binding runs first):
+        // - `bag_first` (`B (+) SetToBag({e1, ...})`): evaluate `B`, then `e1..ek`.
+        // - `!bag_first` (`SetToBag({e1, ...}) (+) B`): evaluate `e1..ek`, then `B`.
+        let out = if bag_first {
+            let_in(k_binds.into_iter().rev().chain(b_bind), checked)
+        } else {
+            let_in(b_bind.into_iter().chain(k_binds.into_iter().rev()), checked)
+        };
+        Some(out)
     }
 
     /// `b1 (+) b2` (`\oplus`).
     pub(super) fn lower_bag_cup(&mut self, b1: &hir::Expr, b2: &hir::Expr, env: &LEnv, st: &St, target: Option<ShapeId>) -> Option<Expr> {
         if let Some((es, eenv)) = self.peel_set_to_bag_enum(b2, env) {
             let mark = self.frame.snapshot();
-            if let Some(out) = self.bag_cup_enum(b1, &es, &eenv, env, st, target) {
+            if let Some(out) = self.bag_cup_enum(b1, &es, &eenv, true, env, st, target) {
                 return Some(out);
             }
             self.frame.restore(mark);
         }
         if let Some((es, eenv)) = self.peel_set_to_bag_enum(b1, env) {
             let mark = self.frame.snapshot();
-            if let Some(out) = self.bag_cup_enum(b2, &es, &eenv, env, st, target) {
+            if let Some(out) = self.bag_cup_enum(b2, &es, &eenv, false, env, st, target) {
                 return Some(out);
             }
             self.frame.restore(mark);
@@ -531,35 +552,8 @@ impl Lowerer<'_> {
                 }
                 elem_shapes.push(es);
             }
-            let rk = match self.resolve_bag_key(&dst, xl, Some(e), elem_env, st)? {
-                BagKey::Absent { pre } => {
-                    k_binds.extend(pre);
-                    BagKey::Absent { pre: None }
-                }
-                BagKey::DenseRank(r) => {
-                    let (rs, rb) = self.share(r);
-                    k_binds.extend(rb);
-                    BagKey::DenseRank(rs)
-                }
-                BagKey::Sorted { pre, guard, key } => {
-                    // Hoist `pre` (unguarded) and `guard` up front; only hoist
-                    // `key` when unguarded so guarded coercions never execute
-                    // when `guard` is false.
-                    k_binds.extend(pre);
-                    match guard {
-                        Some(g) => {
-                            let (gs, gb) = self.share(g);
-                            k_binds.extend(gb);
-                            BagKey::Sorted { pre: None, guard: Some(gs), key }
-                        }
-                        None => {
-                            let (ks, kb) = self.share(key);
-                            k_binds.extend(kb);
-                            BagKey::Sorted { pre: None, guard: None, key: ks }
-                        }
-                    }
-                }
-            };
+            let rk = self.resolve_bag_key(&dst, xl, Some(e), elem_env, st)?;
+            let rk = self.hoist_bag_key(rk, &mut k_binds);
             keys.push(rk);
         }
         for i in 0..keys.len() {

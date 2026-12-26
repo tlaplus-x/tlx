@@ -351,6 +351,40 @@ impl Lowerer<'_> {
         Some(BagKey::Sorted { pre: None, guard: None, key })
     }
 
+    /// Hoist the evaluation of a resolved `BagKey`'s probe expression (and any
+    /// unguarded rank/key/guard subexpression) into `binds` in forward runtime
+    /// order, returning a `BagKey` whose unguarded parts are pure/trivial refs.
+    /// Guarded sorted-map coercions stay inside the returned `BagKey` so they
+    /// never run when `guard` is false.
+    pub(super) fn hoist_bag_key(&mut self, key: BagKey, binds: &mut Vec<(Temp, Expr)>) -> BagKey {
+        match key {
+            BagKey::Absent { pre } => {
+                binds.extend(pre);
+                BagKey::Absent { pre: None }
+            }
+            BagKey::DenseRank(r) => {
+                let (rs, rb) = self.share(r);
+                binds.extend(rb);
+                BagKey::DenseRank(rs)
+            }
+            BagKey::Sorted { pre, guard, key } => {
+                binds.extend(pre);
+                match guard {
+                    Some(g) => {
+                        let (gs, gb) = self.share(g);
+                        binds.extend(gb);
+                        BagKey::Sorted { pre: None, guard: Some(gs), key }
+                    }
+                    None => {
+                        let (ks, kb) = self.share(key);
+                        binds.extend(kb);
+                        BagKey::Sorted { pre: None, guard: None, key: ks }
+                    }
+                }
+            }
+        }
+    }
+
     /// Lower `CopiesIn(k, bs)` for an already-shared bag `bs` and resolved
     /// `BagKey`.
     pub(super) fn copies_in_resolved(&mut self, bs: Expr, info: &MapBagInfo, key: BagKey) -> Option<Expr> {
@@ -497,13 +531,17 @@ impl Lowerer<'_> {
             self.frame.restore(mark);
             return None;
         };
+        let mut e_binds = Vec::new();
+        let key = self.hoist_bag_key(key, &mut e_binds);
         let (bs, bb) = self.share(bl);
         let out = if copies { self.copies_in_resolved(bs, &info, key) } else { self.bag_in_resolved(bs, &info, key) };
         let Some(out) = out else {
             self.frame.restore(mark);
             return None;
         };
-        Some(let_in(bb, out))
+        // `let_in` folds innermost-first (last binding runs first):
+        // evaluate 1st argument `e` (`e_binds` in forward order) before 2nd argument `b` (`bb`).
+        Some(let_in(bb.into_iter().chain(e_binds.into_iter().rev()), out))
     }
 
     /// `BagCardinality(b)`: sums `b[k]` over `DOMAIN b`, verifying every
@@ -626,6 +664,7 @@ impl Lowerer<'_> {
                 }
             };
             let init = fit(this, b_expr)?;
+            let (init_s, init_bind) = this.share(init);
             let outer_acc = this.temp(acc_ty);
             let key_temp = this.temp(ety);
             let inner_acc = this.temp(acc_ty);
@@ -658,12 +697,15 @@ impl Lowerer<'_> {
                 let fail = Expr::new(acc_ty, ExprKind::Fail("value is not a bag".into()));
                 let_in(cnt_bind, Expr::new(acc_ty, ExprKind::If(pos, inner, fail)))
             };
-            let folded = Expr::new(acc_ty, ExprKind::IterFold { acc: outer_acc, init, bind: key_temp, set: keys_src, body: outer_body });
+            let folded =
+                Expr::new(acc_ty, ExprKind::IterFold { acc: outer_acc, init: init_s, bind: key_temp, set: keys_src, body: outer_body });
             let out = match target {
                 Some(sid) if folded.ty != Ty::Enc(sid) => this.coerce_enc(folded, sid),
                 _ => folded,
             };
-            Some(let_in(b_bind, out))
+            // `let_in` folds innermost-first (last binding runs first):
+            // evaluate `base_hir` (2nd arg) before `bag_hir` (3rd arg).
+            Some(let_in(b_bind.into_iter().chain(init_bind), out))
         })
     }
 }
