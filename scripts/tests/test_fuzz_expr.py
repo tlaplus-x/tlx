@@ -10,7 +10,9 @@ deterministic generation stream and its JSON round-trip, the ordering of shrink
 candidates, the ``--show`` CLI and the replay path that rebuilds a recorded
 finding from its JSON.
 """
+import contextlib
 import inspect
+import io
 import json
 import os
 import random
@@ -19,8 +21,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from modelcheck.fuzz_expr import generation as fx_generation, hetero as fx_hetero, shrink as fx_shrink
+from modelcheck.fuzz_expr import campaign as fx_campaign
 from modelcheck.fuzz_expr.campaign import main as campaign_main
 from modelcheck.fuzz_expr.generation import Gen
 from modelcheck.fuzz_expr.hetero import heterogeneous
@@ -324,6 +329,85 @@ class ShowCli(unittest.TestCase):
             runs.append(proc.stdout.splitlines())
         self.assertEqual(len(runs[0]), 25)
         self.assertEqual(runs[0], runs[1])
+
+
+class FailClosedExpressionRunner(unittest.TestCase):
+    """Startup/panic/fallback and zero-selection guards (HARNESS-05/11)."""
+
+    def state_result(self, compiled, interpreted, codes):
+        runner = Runner(None, "/nonexistent")
+        with patch.object(runner, "state_run", side_effect=[(compiled, codes[0], {}), (interpreted, codes[1], {})]):
+            return runner.eval_state("compile", [(None, "inv", None, 1)], "")[0]
+
+    def test_eval_state_rejects_startup_panic_and_compile_fallback(self):
+        for codes in ((150, 150), (151, 151), (101, 101), (2, 2)):
+            with self.subTest(codes=codes):
+                self.assertIsNotNone(self.state_result("Error: boom", "Error: boom", codes))
+        fallback = "compile: IR verification failed; interpreting the model\nError: boom\n"
+        self.assertIsNotNone(self.state_result(fallback, "Error: boom", (75, 75)))
+
+    def test_eval_const_rejects_startup_panic_and_compile_fallback(self):
+        with tempfile.TemporaryDirectory() as work:
+            runner = Runner(SimpleNamespace(keep=False), work)
+            for out, code in (("Error: boom\n", 101), ("Error: boom\n", 150),
+                              ("Error: boom\n", 151), ("Error: boom\n", 2),
+                              ("compile: IR verification failed; interpreting the model\n", 0)):
+                with self.subTest(code=code, out=out[:20]), patch.object(runner, "run", return_value=(out, code)):
+                    got = runner.eval_const("interp", ["1"], "")[0]
+                    self.assertEqual(got[0], "infrastructure")
+
+    def test_classify_none_and_infrastructure_are_not_agreement(self):
+        self.assertEqual(classify(None, ("ok", "1")), "infrastructure")
+        self.assertEqual(classify(("ok", "1"), None), "infrastructure")
+        self.assertEqual(classify(("infrastructure", "boom"), ("ok", "1")), "infrastructure")
+
+    def test_batch_only_hard_failure_is_preserved(self):
+        success = "Model checking completed. No error has been found.\n"
+        cases = (
+            ("Error: panic\n", 101, "crash"),
+            ("compile: IR verification failed; interpreting the model\n", 0, "compile fallback"),
+            ("Error: TLX_PARANOID mismatch\n", 10, "paranoid"),
+        )
+        for out, code, needle in cases:
+            with self.subTest(needle=needle):
+                runner = Runner(None, "/nonexistent")
+                with patch.object(runner, "state_run", side_effect=[(out, code, {}), (success, 0, {}), (success, 0, {})]):
+                    res = runner.eval_state("compile", [(None, "inv", "TRUE", 1), (None, "inv", "TRUE", 1)], "")
+                self.assertEqual(set(res), {0, 1})
+                for value in res.values():
+                    self.assertIsNotNone(value)
+                    self.assertIn(needle, value)
+
+    def test_run_fuzz_records_interpreter_infrastructure_without_tlc(self):
+        for result in ({0: ("infrastructure", "crash (exit 101): Error: panic", 101)}, {}):
+            with self.subTest(result=result), tempfile.TemporaryDirectory() as work:
+                a = SimpleNamespace(out=work, replay=False, seed=1, batch=150, jobs=1, sbatch=25,
+                                    shrink=0, keep=False, verbose=False, save=False)
+                g = Gen(random.Random(1))
+                nodes = [g.top()]
+                with patch.object(fx_campaign.Runner, "eval_const", return_value=result), \
+                        contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as exited:
+                    fx_campaign.run_fuzz(a, ["interp", "compile"], g, nodes, [], "unused")
+                self.assertEqual(exited.exception.code, 1)
+                with open(os.path.join(work, "findings.jsonl")) as stream:
+                    records = [json.loads(line) for line in stream if line.strip()]
+                self.assertTrue(records)
+                self.assertEqual(records[0]["kind"], "infrastructure")
+
+    def test_cli_rejects_zero_count_and_empty_replay(self):
+        proc = subprocess.run([sys.executable, os.path.join("scripts", "fuzz_expr.py"), "--count", "0"],
+                              cwd=ROOT, capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
+        with tempfile.TemporaryDirectory() as work:
+            path = os.path.join(work, "empty.jsonl")
+            with open(path, "w") as stream:
+                stream.write("\n")
+            proc = subprocess.run([sys.executable, os.path.join("scripts", "fuzz_expr.py"), "--replay", path],
+                                  cwd=ROOT, capture_output=True, text=True, timeout=120)
+        self.assertEqual(proc.returncode, 2, proc.stderr)
+        self.assertNotIn("IndexError", proc.stderr)
+        self.assertNotIn("Traceback", proc.stderr)
 
 
 if __name__ == "__main__":

@@ -143,7 +143,9 @@ def must(out, rc):
     blocks = trace_blocks(out)
     return {"result": r.get("result"), "violated": r.get("violated"), "exit": rc, "distinct": r.get("distinct"),
             "generated": r.get("generated"), "depth": r.get("depth"), "trace": layout_free(blocks),
-            "lasso": lasso(blocks), "optimizations": r.get("optimizations")}
+            "lasso": lasso(blocks), "optimizations": r.get("optimizations"),
+            "fresh_alloc_symmetry": r.get("fresh_alloc_symmetry"),
+            "error_class": r.get("error_class"), "pre_init": r.get("pre_init")}
 
 
 # ---------------------------------------------------------------- the cfg
@@ -335,15 +337,58 @@ def modules_needed(states):
 KINDS = ("safety failure", "deadlock", "property failure", "init property failure", "liveness failure")
 
 
+def structural_error(kind, states, loop=None, names=None, variables=None):
+    """Why a counterexample is structurally malformed, or None.
+
+    This is the shared structural gate for tracecheck, spectest and the fuzz
+    judgments: it runs before capability skips (ALIAS, unsupported Init/Next)
+    and before equality shortcuts."""
+    if kind not in KINDS:
+        return None
+    if not states:
+        return "empty counterexample"
+    if variables is None:
+        keys = [k for k, _ in states[0]]
+        union = set(keys)
+        for st in states[1:]:
+            union.update(k for k, _ in st)
+        for st in states:
+            present = {k for k, _ in st}
+            if present != union:
+                missing = sorted(union - present)
+                return f"a state lacks variables {missing}"
+    else:
+        for st in states:
+            d = dict(st)
+            if any(v not in d for v in variables):
+                return f"a state lacks variables {[v for v in variables if v not in d]}"
+    n = len(states)
+    if kind == "liveness failure":
+        if loop is None:
+            return "liveness counterexample without a loop"
+        if loop != "stutter" and not (isinstance(loop, int) and not isinstance(loop, bool) and 1 <= loop <= n):
+            return f"loop target {loop!r} outside the trace"
+    elif loop is not None:
+        return "a safety counterexample with a loop"
+    if kind in ("safety failure", "property failure") and (not names or names[0] is None):
+        return f"{kind} names no violated property"
+    if kind == "property failure" and n < 2:
+        return f"an action-property violation with {n} states"
+    if kind == "init property failure" and n != 1:
+        return f"a violation of an initial-state property with {n} states"
+    return None
+
+
 def trace_module(spec_dir, name, cfg, kind, states, loop=None, names=None, variables=None, simulation=False):
     """The trace-check module and cfg, and what TLC must report on them:
-    (tla, cfg, expected) or (None, reason, None) when the trace cannot be
-    checked this way."""
+    (tla, cfg, expected); (None, reason, None) for a capability limitation
+    (`unchecked`), or (False, reason, None) for a structurally malformed
+    counterexample (`invalid`)."""
     sections = cfg_sections(cfg)
     if kind not in KINDS:
         return None, f"no counterexample to check for {kind}", None
-    if not states:
-        return None, "empty counterexample", None
+    if reason := structural_error(kind, states, loop, names, variables):
+        return False, reason, None
     if variables is None:
         if cfg_names(sections, "ALIAS"):
             return None, "ALIAS: the printed states are not the variables", None
@@ -351,8 +396,6 @@ def trace_module(spec_dir, name, cfg, kind, states, loop=None, names=None, varia
     rows = []
     for st in states:
         d = dict(st)
-        if any(v not in d for v in variables):
-            return None, f"a state lacks variables {[v for v in variables if v not in d]}", None
         rows.append("<< " + ", ".join(d[v] for v in variables) + " >>")
     # (Only the variables: an ALIAS prints other fields too.)
     states = [[(v, dict(st)[v]) for v in variables] for st in states]
@@ -366,6 +409,8 @@ def trace_module(spec_dir, name, cfg, kind, states, loop=None, names=None, varia
     extends = ", ".join([name] + modules_needed(states))
     allvars = "<<" + ", ".join(variables + ["tlx_pc"]) + ">>"
     vars_ = "<<" + ", ".join(variables) + ">>"
+    constraints = cfg_names(sections, "CONSTRAINT", "CONSTRAINTS")
+    aconstraints = cfg_names(sections, "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS")
 
     def assign(idx, primed):
         p = "'" if primed else ""
@@ -379,11 +424,7 @@ def trace_module(spec_dir, name, cfg, kind, states, loop=None, names=None, varia
     if mvs:
         consts += "CONSTANTS " + " ".join(f"{m} = {m}" for m in mvs) + "\n"
     if kind == "liveness failure":
-        if loop is None:
-            return None, "liveness counterexample without a loop", None
         back = n if loop == "stutter" else loop
-        if not 1 <= back <= n:
-            return None, f"loop target {loop} outside the trace", None
         nxt = ", ".join(str(i + 2) for i in range(n - 1)) + (", " if n > 1 else "") + str(back)
         spec = cfg_names(sections, "SPECIFICATION")
         if spec:
@@ -400,6 +441,11 @@ def trace_module(spec_dir, name, cfg, kind, states, loop=None, names=None, varia
         extra = []
         view = cfg_names(sections, "VIEW")
         if view:
+            # The INSTANCE below instantiates the spec module afresh, which
+            # loses `.cfg` `CONSTANT Op <- Alt` overrides; leave that case to
+            # the capability skip rather than falsely rejecting/accepting.
+            if any(re.search(r"\w+\s*<-", body) for k, body in sections if k.startswith("CONSTANT")):
+                return None, "VIEW with CONSTANT <- overrides cannot be encoded", None
             # Valid modulo the VIEW (docs/compat.md D-10): the step closing
             # the lasso need not be a step of the spec, only go to a state
             # with the VIEW of a successor of the last state (the behavior
@@ -446,8 +492,6 @@ def trace_module(spec_dir, name, cfg, kind, states, loop=None, names=None, varia
             f"tlx_Valid == ({orig}) /\\ {bad}",
             "===="]) + "\n"
         return tla, consts + "SPECIFICATION tlx_Spec\nPROPERTY tlx_Valid\n", {"result": "success"}
-    if loop is not None:
-        return None, "a safety counterexample with a loop", None
     inn = init_next(spec_dir, name, sections)
     if inn is None:
         return None, "cannot find the spec's Init and Next", None
@@ -456,12 +500,17 @@ def trace_module(spec_dir, name, cfg, kind, states, loop=None, names=None, varia
     nxt = ", ".join(str(i + 2) for i in range(n - 1))
     # (Junction lists: the bullets of a list in the same column.)
     ors, ands = " " * len("tlx_Next == "), " " * len("tlx_Next == \\/ ")
+    enforce_constraints = kind in ("safety failure", "property failure", "init property failure")
+    init_constraints = "".join(f" /\\ ({c})" for c in constraints) if enforce_constraints else ""
     body = [f"tlx_Nxt == <<{nxt}>>",
-            f"tlx_Init == {init} /\\ tlx_pc = 1 /\\ {assign(1, False)}",
+            f"tlx_Init == {init} /\\ tlx_pc = 1 /\\ {assign(1, False)}{init_constraints}",
             f"tlx_Next == \\/ /\\ tlx_pc \\in {steps}",
             f"{ands}/\\ {nx}",
             f"{ands}/\\ tlx_pc' = tlx_Nxt[tlx_pc]",
             f"{ands}/\\ {assign('tlx_pc' + chr(39), True)}"]
+    if enforce_constraints:
+        body += [f"{ands}/\\ ({c})'" for c in constraints]
+        body += [f"{ands}/\\ ({c})" for c in aconstraints]
     body.append(f"{ors}\\/ tlx_pc = {n} /\\ UNCHANGED {allvars}")
     out = consts + "INIT tlx_Init\nNEXT tlx_Next\n"
     # tlx_Reached: violated only in the last state (step) of the trace, and
@@ -482,15 +531,13 @@ def trace_module(spec_dir, name, cfg, kind, states, loop=None, names=None, varia
         out += "INVARIANT tlx_Reached\n"
     elif kind == "property failure":
         act = box_action(spec_dir, name, names[0])
-        if act is None or n < 2:
+        if act is None:
             return None, f"cannot find the action of {names[0]} (`{names[0]} == [][A]_v`)", None
         a, v = act
         body.append(f"tlx_Reached == [][~(tlx_pc = {n - 1} /\\ tlx_pc' = {n} /\\ ~(({a}) \\/ UNCHANGED {v}))]_{allvars}")
         out += "PROPERTY tlx_Reached\n"
         expected = {"result": "property failure", "violated": "tlx_Reached"}
     else:
-        if n != 1:
-            return None, f"a violation of an initial-state property with {n} states", None
         # (TLC names the violated property by its location in this case:
         # the cfg's properties are checked.)
         out += "PROPERTY " + " ".join(cfg_names(sections, "PROPERTY", "PROPERTIES")) + "\n"
@@ -512,31 +559,21 @@ def java_available():
     return os.path.exists(JAVA) or shutil.which(JAVA) is not None
 
 
-def check(spec_dir, name, cfg, kind, states, loop=None, names=None, *, variables=None, simulation=False, cache=None,
-          timeout=300):
-    """Whether TLC confirms the counterexample (states, loop) of `kind`
-    violating `names` (the invariant / property; for liveness the reported
-    properties, None: some PROPERTY of the cfg) for the spec `name` in
-    `spec_dir` with cfg text `cfg`. `variables`: the spec's variables, in
-    the order of the module (default: the printed ones; needed with an
-    ALIAS); `simulation`: the counterexample of a simulation (a deadlock
-    is then one under the constraints). Returns (verdict, detail), verdict one of
-      "valid"       TLC confirms;
-      "invalid"     TLC rejects it (detail: what TLC reported);
-      "unchecked"   it cannot be checked (no java; the trace cannot be
-                    expressed as a trace-check module: detail says why);
-      "error"       the trace-check module is rejected by SANY / TLC
-                    (a problem of this script, not of the trace).
-    `cache` (a dict, or None) maps a hash of the inputs to [verdict, detail]."""
+def _check(spec_dir, name, cfg, kind, states, loop=None, names=None, *, variables=None, simulation=False, cache=None,
+           timeout=300):
+    """`check` returning (verdict, detail, structural_invalid)."""
     tla, tcfg, expected = trace_module(spec_dir, name, cfg, kind, states, loop, names, variables, simulation)
     if tla is None:
-        return "unchecked", tcfg
+        return "unchecked", tcfg, False
+    if tla is False:
+        return "invalid", tcfg, True
     spec_text = read(os.path.join(spec_dir, name + ".tla"))
     key = hashlib.sha1("\0".join([CACHE_FORMAT, spec_text, cfg, tla, tcfg]).encode()).hexdigest()[:20]
     if cache is not None and key in cache:
-        return tuple(cache[key])
+        verdict, detail = cache[key]
+        return verdict, detail, False
     if not java_available():
-        return "unchecked", "no java (set TLX_JAVA)"
+        return "unchecked", "no java (set TLX_JAVA)", False
     with tempdirs.TemporaryDirectory(prefix="tlx-tracecheck-") as tmp:
         d = os.path.join(tmp, "specs")
         shutil.copytree(spec_dir, d, ignore=shutil.ignore_patterns("tlc", "*.out", "*_TTrace_*", "states"))
@@ -547,12 +584,33 @@ def check(spec_dir, name, cfg, kind, states, loop=None, names=None, *, variables
         try:
             p = run_proc(cmd, timeout, cwd=d, env=jvm_env())
         except subprocess.TimeoutExpired:
-            return "unchecked", f"TLC timed out after {timeout} s"
+            return "unchecked", f"TLC timed out after {timeout} s", False
     out = p.stdout + p.stderr
     verdict = judge(out, p.returncode, expected)
     if cache is not None and verdict[0] in ("valid", "invalid"):
         cache[key] = list(verdict)
-    return verdict
+    return verdict[0], verdict[1], False
+
+
+def check(spec_dir, name, cfg, kind, states, loop=None, names=None, *, variables=None, simulation=False, cache=None,
+          timeout=300):
+    """Whether TLC confirms the counterexample (states, loop) of `kind`
+    violating `names` (the invariant / property; for liveness the reported
+    properties, None: some PROPERTY of the cfg) for the spec `name` in
+    `spec_dir` with cfg text `cfg`. `variables`: the spec's variables, in
+    the order of the module (default: the printed ones; needed with an
+    ALIAS); `simulation`: the counterexample of a simulation (a deadlock
+    is then one under the constraints). Returns (verdict, detail), verdict one of
+      "valid"       TLC confirms;
+      "invalid"     the trace is malformed or TLC rejects it (detail says why);
+      "unchecked"   it cannot be checked (no java; the trace cannot be
+                    expressed as a trace-check module: detail says why);
+      "error"       the trace-check module is rejected by SANY / TLC
+                    (a problem of this script, not of the trace).
+    `cache` (a dict, or None) maps a hash of the inputs to [verdict, detail]."""
+    verdict, detail, _ = _check(spec_dir, name, cfg, kind, states, loop, names, variables=variables,
+                                simulation=simulation, cache=cache, timeout=timeout)
+    return verdict, detail
 
 
 def check_against(spec_dir, name, cfg, kind, got, names, want, want_names, **options):
@@ -561,10 +619,13 @@ def check_against(spec_dir, name, cfg, kind, got, names, want, want_names, **opt
     control: if TLC rejects tlx's counterexample, it checks its own, and
     if that fails too, the check is inconclusive ("unchecked": the
     trace-check module cannot express the spec's counterexamples, e.g. under
-    VIEW / SYMMETRY). Returns (verdict, detail) as `check`; `options` are
-    those of `check`."""
+    VIEW / SYMMETRY). A structurally malformed trace is always `invalid`.
+    Returns (verdict, detail) as `check`; `options` are those of `check`."""
     verdict, why = check(spec_dir, name, cfg, kind, got[0], got[1], names, **options)
     if verdict != "invalid" or want is None:
+        return verdict, why
+    module_options = {k: options[k] for k in ("variables", "simulation") if k in options}
+    if trace_module(spec_dir, name, cfg, kind, got[0], got[1], names, **module_options)[0] is False:
         return verdict, why
     control, cwhy = check(spec_dir, name, cfg, kind, want[0], want[1], want_names, **options)
     if control == "valid":

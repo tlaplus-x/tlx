@@ -174,7 +174,8 @@ _CONFIG_CODES = frozenset((2222, 2223, 2224, 2225, 2226, 2227, 2228, 2229, 2230,
                            2244, 2245, 2272, 2281))
 _INIT_STARTED = re.compile(
     r"Computing initial states|Finished computing initial states|Computed [\d,]+ initial states"
-    r"|While working on the initial state|\d[\d,]* states generated, \d[\d,]* distinct states found|Progress\(")
+    r"|While working on the initial state|\d[\d,]* states generated, \d[\d,]* distinct states found|Progress\("
+    r"|The number of states generated:|Simulation using seed")
 
 
 def pre_init(out):
@@ -208,22 +209,25 @@ def error_class(out, rc=None):
         return "runtime"
     if rc == 77 or 2253 in codes or re.search(r"Temporal formula is (?:a tautology|trivially true)", text):
         return "tautology"
-    if rc == 14 or 2132 in codes or re.search(r"Assert evaluated to FALSE|The first argument of Assert", text):
-        return "assert"
     if (rc == 153 or 2104 in codes or 2105 in codes
             or re.search(r"\bAssumption\b.*\bis false\.", text) or "Evaluating assumption" in text):
         return "assume"
-    if (rc == 150 or bool(codes & _SANY_CODES)
+    if rc == 14 or 2132 in codes or re.search(r"Assert evaluated to FALSE|The first argument of Assert", text):
+        return "assert"
+    if (bool(codes & _SANY_CODES)
             or re.search(r"Parsing or semantic analysis failed|Semantic errors:|\*\*\*Parse Error\*\*\*"
                          r"|Fatal errors while parsing|Parsing the configuration failed", text)):
         return "sany"
     if (rc == 151 or bool(codes & _CONFIG_CODES)
             or re.search(r"is trivially false|is equal to FALSE|did not specify the initial state predicate"
                          r"|did not specify the next state predicate|is a constant-level formula"
+                         r"|cannot be a constant|Cannot find the next-state relation"
                          r"|The constant parameter .* is not assigned a value by the configuration file"
                          r"|specified in the configuration file\s+is not defined in the specification"
                          r"|The configuration file substitutes", text)):
         return "runtime" if explored else "config"
+    if rc == 150:
+        return "sany"
     return "runtime"
 
 
@@ -246,6 +250,10 @@ def parse(out, wall, rc):
     if m := re.search(r"(?m)^Optimizations: (.*?)\.?$", out):
         text = m.group(1)
         r["optimizations"] = [] if text.startswith("none applicable") else [x.strip() for x in re.split(r",\s+(?![^()]*\))", text)]
+    if m := re.search(r"(?m)^Lean output: .*?\(not verified; (.*?)\)\.?$", out):
+        coverage = m.group(1)
+        r["lean_coverage"] = coverage
+        r["fresh_alloc_symmetry"] = "fresh-slot allocator orbit-symmetry" in coverage
     if m := re.search(r"Finished computing initial states: ([\d,]+) distinct state", out):
         r["init"] = int(m.group(1).replace(",", ""))
     if m := re.search(r"Error: Invariant (\S+|line .+? of module \S+) is violated", out):

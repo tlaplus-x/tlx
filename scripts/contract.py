@@ -46,11 +46,15 @@ class NoObservation(ValueError):
 MISSING_RESULT = (None, "unknown")
 
 
-def preserved(optimizations):
+def preserved(optimizations, *, fresh_alloc=False):
     """The fields every optimization in `optimizations` (tlc.parse) preserves."""
     keep = None
     for o in optimizations:
+        # Equivariant symmetry preserves depth and the shortest trace length;
+        # fresh-slot allocator orbit simulation does not preserve depth.
         fields = next((set(v) for k, v in PRESERVED.items() if o.startswith(k)), set())
+        if fresh_alloc and o.startswith("symmetry"):
+            fields = set()
         keep = fields if keep is None else keep & fields
     return keep or set()
 
@@ -92,6 +96,21 @@ def is_startup_error(result):
             and ((result or {}).get("error_class") in STARTUP_ERROR_CLASSES or _pre_init(result or {})))
 
 
+def _has_phase_evidence(result):
+    """Whether a result records explicit pre-Init metadata or exploration stats."""
+    return "pre_init" in result or any(result.get(k) is not None for k in ("distinct", "generated", "depth"))
+
+
+def pre_init_mismatch(want, got):
+    """Whether two `"error"` outcomes disagree on pre-Init vs explored phase."""
+    if (want or {}).get("result") != "error" or (got or {}).get("result") != "error":
+        return False
+    if not (_has_phase_evidence(want) and _has_phase_evidence(got)):
+        return False
+    return ((_pre_init(want) and _explored_states(got))
+            or (_explored_states(want) and _pre_init(got)))
+
+
 def compare(want, got, *, workers=1, oracle_workers=1, simulation=False,
             deterministic=False, asymmetric_symmetry=False, schedule_dependent=False,
             allow_unnamed_liveness=False, random_choices=False, optimized=False,
@@ -107,7 +126,8 @@ def compare(want, got, *, workers=1, oracle_workers=1, simulation=False,
     if optimizations and not optimized:
         raise OptimizedRun(f"the tlx run used optimizations ({'; '.join(optimizations)}): its counts are not TLC's; "
                            f"run tlx with -tlc to compare it with TLC")
-    keep = preserved(optimizations) if optimizations else None
+    keep = (preserved(optimizations, fresh_alloc=bool(got.get("fresh_alloc_symmetry")))
+            if optimizations else None)
 
     def check(key, equal):
         c.checked.append(key)
@@ -131,7 +151,7 @@ def compare(want, got, *, workers=1, oracle_workers=1, simulation=False,
     check("result", kind == got.get("result") or racing_error)
     if kind == "error" and want.get("error_class") is not None and got.get("error_class") is not None:
         check("error_class", want.get("error_class") == got.get("error_class"))
-    if kind == "error" and got.get("result") == "error" and _pre_init(want) and _explored_states(got):
+    if pre_init_mismatch(want, got):
         check("pre_init", False)
     if racing_error:
         c.skipped["violated"] = "evaluation error/violation race (D-3)"
@@ -162,6 +182,8 @@ def compare(want, got, *, workers=1, oracle_workers=1, simulation=False,
     for key in ("distinct", "generated", "depth"):
         if keep is not None and key not in keep:
             c.skipped[key] = "reduced search (" + "; ".join(optimizations) + ")"
+        elif optimized and key == "generated":
+            c.skipped[key] = "optimized run (redundant generated transitions may be skipped)"
         elif reason and not (simulation and deterministic and key == "generated" and workers == 1):
             c.skipped[key] = reason
         elif want.get(key) is None:

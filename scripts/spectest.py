@@ -397,9 +397,26 @@ VALIDATED = os.path.join(TLC_OUT, "validated.json")
 SAFETY = ("safety failure", "deadlock", "property failure", "init property failure")
 
 
+def _structural_reason(got):
+    """Why `got`'s counterexample is structurally malformed, or None."""
+    if "lasso" not in got and "trace" not in got:
+        return None
+    result = got.get("result")
+    if result not in (*SAFETY, "liveness failure"):
+        return None
+    states, loop = got.get("lasso") or ([], None)
+    names = (tracecheck.property_names(got.get("violated")) or None
+             if result == "liveness failure"
+             else [got["violated"]] if got.get("violated") else None)
+    return tracecheck.structural_error(result, states, loop, names)
+
+
 def compare_workers(n, want, got, simulation, optimized=False):
     """What a run with several workers must match: (differing fields, note,
     detail) as `compare` returns them."""
+    if not schedule_dependent(n):
+        if reason := _structural_reason(got):
+            return ["trace"], "", reason
     comparison = compare_contract(want, got, workers=2, simulation=simulation,
                                   schedule_dependent=schedule_dependent(n), optimized=optimized)
     note = comparison.skipped.get("result", "")
@@ -419,10 +436,16 @@ def compare(n, want, got, simulation, deterministic, validated, optimized=False,
     comparison = compare_contract(want, got, simulation=simulation, deterministic=deterministic,
                                   allow_unnamed_liveness=has_view_or_symmetry(cfg), optimized=optimized)
     diff = comparison.differs
+    reason = _structural_reason(got)
     if diff:
+        if reason and "trace" not in diff:
+            diff.append("trace")
         return diff, "", ""
+    if reason:
+        return ["trace"], "", reason
     if result in SAFETY:
-        if not simulation and len(got["trace"]) != len(want["trace"]):
+        if ("trace length" in comparison.checked and not simulation
+                and len(got["trace"]) != len(want["trace"])):
             return ["trace length"], "", ""
         if got["trace"] == want["trace"]:
             return [], "", ""

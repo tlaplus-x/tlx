@@ -96,10 +96,16 @@ def main():
     if a.replay:
         with open(a.replay) as stream:
             cases = [json.loads(line) for line in stream if line.strip()]
+        if not cases:
+            print(f"fuzz_expr: --replay {a.replay} contains no cases", file=sys.stderr)
+            sys.exit(2)
         nodes = [node_from_json(c["node"]) for c in cases]
         for c in cases:
             gen.pool |= set(c.get("pool", []))
     else:
+        if a.count <= 0:
+            print("fuzz_expr: --count must select at least one expression", file=sys.stderr)
+            sys.exit(2)
         nodes = [gen.top() for _ in range(a.count)]
     if a.show:
         for n in nodes:
@@ -116,7 +122,7 @@ def run_fuzz(a, modes, gen, nodes, cases, binary):
     os.makedirs(work, exist_ok=True)
     runner = Runner(a, work, binary)
     pool_line = pool_def(gen.pool, random.Random(a.seed))
-    if a.replay and cases[0].get("pool_line"):
+    if a.replay and cases and cases[0].get("pool_line"):
         # The recorded string order (missing strings appended).
         pool_line = cases[0]["pool_line"]
         missing = gen.pool - set(json.loads("[" + pool_line[pool_line.index("<<") + 2:pool_line.rindex(">>")] + "]"))
@@ -143,12 +149,19 @@ def run_fuzz(a, modes, gen, nodes, cases, binary):
     info = {}
     if "tlc" in results:
         for i in range(len(nodes)):
-            k = classify(results["tlc"].get(i), results["interp"].get(i))
+            rt, rx = results["tlc"].get(i), results["interp"].get(i)
+            k = classify(rt, rx)
             if k in INFO_KINDS:
-                info.setdefault(k, {}).setdefault(info_key(k, results["tlc"][i], results["interp"][i]), (i, texts[i], results["tlc"][i], results["interp"][i]))
+                info.setdefault(k, {}).setdefault(info_key(k, rt, rx), (i, texts[i], rt, rx))
             elif k:
                 findings.append({"layer": "interp-vs-tlc", "kind": k, "i": i, "expr": texts[i],
-                                 "tlc": results["tlc"][i], "tlx": results["interp"][i]})
+                                 "tlc": rt, "tlx": rx})
+    else:
+        for i in range(len(nodes)):
+            rx = results["interp"].get(i)
+            if rx is None or rx[0] in ("infrastructure", "timeout"):
+                findings.append({"layer": "interp", "kind": rx[0] if rx else "infrastructure",
+                                 "i": i, "expr": texts[i], "tlc": None, "tlx": rx})
 
     # State level.
     smodes = [m for m in modes if m in ("compile", "compile-ir")]
@@ -156,7 +169,8 @@ def run_fuzz(a, modes, gen, nodes, cases, binary):
     items = []
     for i, n in enumerate(nodes):
         ref = results.get("tlc", {}).get(i) or results["interp"].get(i)
-        if ref is None or ref[0] == "timeout" or "tlc" in results and classify(results["tlc"].get(i), results["interp"].get(i)) not in (None, "message"):
+        if (ref is None or ref[0] in ("timeout", "infrastructure")
+                or "tlc" in results and classify(results["tlc"].get(i), results["interp"].get(i)) not in (None, "message")):
             continue
         if ref[0] == "ok" and not expressible(ref[1]):
             continue
@@ -177,9 +191,10 @@ def run_fuzz(a, modes, gen, nodes, cases, binary):
         with ThreadPoolExecutor(a.jobs) as ex:
             for b, r in ex.map(state_job, sb):
                 for j, (i, it) in enumerate(b):
-                    if r.get(j):
+                    problem = r.get(j) if j in r else "missing state result"
+                    if problem:
                         findings.append({"layer": f"{mode}-vs-interp", "kind": "state", "i": i, "expr": texts[i], "ctx": it[1],
-                                         "problem": r[j], "seed": it[4]})
+                                         "problem": problem, "seed": it[4]})
         print(f"state level ({mode}): {len(items)} expressions ({len(err_items)} erroring), {time.time() - t1:.0f}s, {runner.stats}",
               flush=True)
 
@@ -193,8 +208,16 @@ def run_fuzz(a, modes, gen, nodes, cases, binary):
     seen_sig = set()
     # Compiled-tier findings first: they are cheap to minimize.
     for f in sorted(findings, key=lambda f: f["layer"] == "interp-vs-tlc"):
-        sig = (f["layer"], f["kind"], f.get("problem", "")[:40] if f["layer"] != "interp-vs-tlc" else
-               (f["tlc"][1][:60] if f["tlc"][0] == "err" else f["tlx"][1][:60] if f["tlx"][0] == "err" else ""))
+        if f["kind"] in ("infrastructure", "timeout"):
+            f["shrunk"] = None
+            continue
+        if f["layer"] != "interp-vs-tlc":
+            detail = f.get("problem", "")
+        else:
+            rt, rx = f.get("tlc"), f.get("tlx")
+            detail = (rt[1][:60] if rt and rt[0] == "err" else
+                      rx[1][:60] if rx and rx[0] == "err" else "")
+        sig = (f["layer"], f["kind"], detail[:40] if f["layer"] != "interp-vs-tlc" else detail)
         if len(shrunk) >= a.shrink or sig in seen_sig:
             f["shrunk"] = None
             continue
@@ -273,7 +296,7 @@ def minimize(runner, f, node, pool_line, a):
         items = []
         for j, c in enumerate(cands):
             r = ri.get(j)
-            if r is None or r[0] == "timeout" or (r[0] == "ok" and not expressible(r[1])):
+            if r is None or r[0] in ("timeout", "infrastructure") or (r[0] == "ok" and not expressible(r[1])):
                 items.append(None)
                 continue
             items.append((c, f["ctx"], r[1] if r[0] == "ok" else None, r[1] if r[0] == "err" else None, f["seed"]))

@@ -12,7 +12,7 @@ import subprocess
 import threading
 
 from contract import compare as compare_contract
-from tlc import tlc_cmd
+from tlc import compile_fallback, tlc_cmd
 from tlxlib import FAST_PROFILE, IR_REPORT, NATIVE_REPORT, ROOT, parity_args, run_proc, tlc_slot, tlx_env
 
 TLX = os.path.join(ROOT, "target", FAST_PROFILE, "tlx")
@@ -95,6 +95,14 @@ class Runner:
             while nxt in res:
                 nxt += 1
             msg = norm_error(out)
+            hard = hard_failure(out, rc)
+            if hard is not None:
+                if nxt >= len(exprs):
+                    nxt = len(exprs) - 1
+                    res.pop(nxt, None)
+                res[nxt] = ("infrastructure", hard, rc)
+                start = nxt + 1
+                continue
             if kind != "tlc" and msg is not None and rc == 0:
                 if nxt >= len(exprs):
                     nxt = len(exprs) - 1
@@ -132,6 +140,18 @@ class Runner:
         if not idx:
             return
         out, rc, lines = self.state_run(mode, [items[i] for i in idx], pool_line, tag)
+        hard = hard_failure(out, rc)
+        if hard is not None:
+            if len(idx) == 1:
+                res[idx[0]] = hard
+            else:
+                h = len(idx) // 2
+                self._state_rec(mode, idx[:h], items, pool_line, tag, res)
+                self._state_rec(mode, idx[h:], items, pool_line, tag, res)
+                if not any(res.get(i) for i in idx):
+                    for i in idx:
+                        res[i] = hard
+            return
         expect_err = len(idx) == 1 and items[idx[0]][2] is None
         success = "Model checking completed. No error has been found." in out
         error = state_error(out)
@@ -155,7 +175,7 @@ class Runner:
             if irc > 0 and want is None and "Model checking completed. No error has been found." in iout:
                 res[idx[0]] = f"interp success reported with exit {irc}"
                 return
-            if "TLX_PARANOID" in out:
+            if paranoid_marker(out):
                 res[idx[0]] = "paranoid: " + paranoid_text(out)
             elif rc < 0:
                 res[idx[0]] = "abnormal exit: " + out[-300:]
@@ -169,13 +189,14 @@ class Runner:
             else:
                 res[idx[0]] = None
             return
-        if len(idx) == 1 and mode != "interp" and rc >= 0 and rc != 101 and "TLX_PARANOID" not in out and "@@TIMEOUT@@" not in out:
+        if len(idx) == 1 and mode != "interp" and rc >= 0 and rc != 101 and not paranoid_marker(out) and "@@TIMEOUT@@" not in out:
             # Lifting a literal into a state variable adds fingerprinting.
             # A constant membership expression may succeed while the lifted
             # mixed set cannot be stored. Compare the same state program.
             if state_error(out) is not None:
                 iout, irc, _ = self.state_run("interp", [items[idx[0]]], pool_line, tag)
-                if irc >= 0 and irc != 101 and state_error(iout) is not None and "TLX_PARANOID" not in iout and "@@TIMEOUT@@" not in iout:
+                if (irc >= 0 and irc != 101 and state_error(iout) is not None
+                        and not paranoid_marker(iout) and "@@TIMEOUT@@" not in iout):
                     if tier_exit_mismatch(rc, irc):
                         res[idx[0]] = f"exit code differs from interpreter: {rc} vs {irc}"
                         return
@@ -193,14 +214,14 @@ class Runner:
                     break
         if bad is not None and 0 <= bad < len(idx):
             if len(idx) == 1:
-                res[idx[bad]] = describe_state_failure(out)
+                res[idx[bad]] = describe_state_failure(out, rc)
             else:
                 self._state_rec(mode, [idx[bad]], items, pool_line, tag, res)
             rest = idx[:bad] + idx[bad + 1:]
             self._state_rec(mode, rest, items, pool_line, tag, res)
             return
         if len(idx) == 1:
-            res[idx[0]] = describe_state_failure(out)
+            res[idx[0]] = describe_state_failure(out, rc)
             return
         h = len(idx) // 2
         self._state_rec(mode, idx[:h], items, pool_line, tag, res)
@@ -257,13 +278,38 @@ def state_error(out):
     return e.strip()
 
 
+PARANOID_MARKERS = ("TLX_PARANOID", "TLX_SYMMETRY_PARANOID")
+
+
+def paranoid_marker(out):
+    out = out or ""
+    return next((m for m in PARANOID_MARKERS if m in out), None)
+
+
 def paranoid_text(out):
-    i = out.find("TLX_PARANOID")
-    return re.sub(r"\s+", " ", out[i:i + 400])
+    out = out or ""
+    hits = [out.find(m) for m in PARANOID_MARKERS if m in out]
+    i = min(hits) if hits else -1
+    return re.sub(r"\s+", " ", out[i:i + 400]) if i >= 0 else ""
 
 
-def describe_state_failure(out):
-    if "TLX_PARANOID" in out:
+def hard_failure(out, rc):
+    """Why a run is a process/startup failure rather than an expression result."""
+    if marker := paranoid_marker(out):
+        return "paranoid: " + paranoid_text(out)
+    if fallback := compile_fallback(out or ""):
+        return "compile fallback: " + fallback
+    if rc in (2, 101):
+        return f"crash (exit {rc}): " + re.sub(r"\s+", " ", out or "")[-300:]
+    if rc in (150, 151):
+        return f"startup failure (exit {rc}): " + re.sub(r"\s+", " ", out or "")[-300:]
+    return None
+
+
+def describe_state_failure(out, rc=None):
+    if hard := hard_failure(out, rc):
+        return hard
+    if paranoid_marker(out):
         return "paranoid: " + paranoid_text(out)
     if m := re.search(r"Invariant (Inv_\d+) is violated", out):
         st = out[m.end():m.end() + 600]

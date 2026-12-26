@@ -1172,5 +1172,133 @@ class CampaignBoundaries(unittest.TestCase):
             self.assertIn(b"0 pass, 1 failing, 0 known", (Path(work) / "report.md").read_bytes())
 
 
+class FailClosedJudgmentAndReplay(unittest.TestCase):
+    """Fail-closed trace/startup judgments and shared Runner verdicts (HARNESS-01/11)."""
+
+    def test_structural_trace_defects_fail_non_racing_judge(self):
+        want = {"result": "safety failure", "violated": "Inv", "distinct": 5, "generated": 5,
+                "depth": 2, "exit": 12}
+        empty = {**want, "out": "", "trace": [], "lasso": ([], None)}
+        self.assertEqual(fs_judgment.judge("", "S", want, empty, 1, {})[0], ["trace"])
+        success = {"result": "success", "distinct": 5, "generated": 5, "depth": 2, "exit": 0}
+        self.assertIn("trace", fs_judgment.judge("", "S", success, empty, 1, {})[0])
+        live_want = {"result": "liveness failure", "violated": "Prop", "distinct": 5, "generated": 5,
+                     "depth": 2, "exit": 12}
+        loopless = {**live_want, "out": "", "trace": [("1: <Init>", "/\\ x = 0")],
+                    "lasso": ([[("x", "0")]], None)}
+        self.assertEqual(fs_judgment.judge("", "S", live_want, loopless, 1, {})[0], ["trace"])
+        prop_want = {"result": "property failure", "violated": "AP", "distinct": 5, "generated": 5,
+                     "depth": 2, "exit": 12}
+        one_state = {**prop_want, "out": "", "trace": [("1: <Init>", "/\\ x = 0")],
+                     "lasso": ([[("x", "0")]], None)}
+        self.assertEqual(fs_judgment.judge("", "S", prop_want, one_state, 1, {})[0], ["trace"])
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "S.cfg"), "w") as f:
+                f.write("INIT Init\nNEXT Next\nINVARIANT Inv\n")
+            missing = {**want, "out": "",
+                       "trace": [("1: <Init>", "/\\ x = 0"), ("2: <Next>", "/\\ y = 1")],
+                       "lasso": ([[("x", "0")], [("y", "1")]], None)}
+            self.assertEqual(fs_judgment.judge(root, "S", want, missing, 1, {})[0], ["trace"])
+
+    def test_judge_simulation_structural_startup_and_pre_init_guards(self):
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "S.cfg"), "w") as f:
+                f.write("SPECIFICATION Spec\nPROPERTY AP\n")
+            want = {"result": "property failure", "violated": "AP", "distinct": 5, "generated": 5,
+                    "depth": 2, "exit": 12}
+            one_state = {**want, "out": "", "trace": [("1: <Init>", "/\\ x = 0")],
+                         "lasso": ([[("x", "0")]], None)}
+            self.assertEqual(fs_judgment.judge(root, "S", want, one_state, 1, {}, mode="simulate")[0], ["trace"])
+        bfs = {"result": "safety failure", "violated": "Inv", "distinct": 3, "generated": 5,
+               "depth": 2, "exit": 12}
+        startup = {"result": "error", "error_class": "config", "exit": 151,
+                   "out": "Error: The view function View cannot be a constant.\n"}
+        self.assertEqual(fs_judgment.judge("", "S", bfs, startup, 1, {}, mode="simulate")[0], ["result"])
+        explored = {"result": "error", "error_class": "runtime", "pre_init": False,
+                    "distinct": 1, "generated": 1, "depth": 1, "exit": 75}
+        pre = {"result": "error", "error_class": "runtime", "pre_init": True, "exit": 75}
+        self.assertEqual(fs_judgment.judge("", "S", explored, pre, 1, {}, mode="simulate")[0], ["pre_init"])
+
+    def test_default_mode_judge_uses_must_fresh_alloc_flag(self):
+        fresh_out = (
+            "Optimizations: symmetry Permutations(S) (certificate generated; safety checks only).\n"
+            "Lean output: /tmp/Optimization.lean (not verified; parametric fresh-slot allocator "
+            "orbit-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted).\n"
+            "Model checking completed. No error has been found.\n"
+            "10 states generated, 3 distinct states found, 0 states left on queue (symmetry-reduced).\n"
+            "The depth of the complete state graph search is 2.\n")
+        want = {"result": "success", "distinct": 10, "generated": 20, "depth": 3, "exit": 0}
+        got = tracecheck.must(fresh_out, 0)
+        self.assertTrue(got["fresh_alloc_symmetry"])
+        self.assertEqual(fs_judgment.judge("", "S", want, got, 1, {}, mode="default"), ([], ""))
+        equiv_out = fresh_out.replace(
+            "parametric fresh-slot allocator orbit-symmetry rule-IR certificate",
+            "parametric equivariant-symmetry rule-IR certificate")
+        equiv = tracecheck.must(equiv_out, 0)
+        self.assertFalse(equiv["fresh_alloc_symmetry"])
+        self.assertIn("depth", fs_judgment.judge("", "S", want, equiv, 1, {}, mode="default")[0])
+
+    def test_paranoid_markers_and_panic_exit_are_rejected(self):
+        want = {"result": "success", "distinct": 2, "generated": 2, "depth": 1, "exit": 0}
+        sym = {"result": "error", "exit": 101, "out": "TLX_SYMMETRY_PARANOID: mismatch\n"}
+        self.assertEqual(fs_judgment.judge("", "S", want, sym, 1, {})[0], ["paranoid"])
+        panic = {"result": "error", "exit": 101, "out": "Error: internal panic\n"}
+        self.assertEqual(fs_judgment.judge("", "S", want, panic, 1, {})[0], ["crash"])
+
+    def test_several_workers_names_none_fails_cleanly(self):
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "S.cfg"), "w") as f:
+                f.write("SPECIFICATION Spec\nINVARIANT Inv\n")
+            runner = fs_runner.Runner(None, "tlx", root)
+            want = {"result": "safety failure", "violated": "Inv", "distinct": 5, "generated": 5,
+                    "depth": 2, "exit": 12}
+            got = {**want, "violated": None, "lasso": ([[("x", "0")]], None)}
+            diffs, note = runner.several_workers(root, "S", want, got, 4, ["result"], "")
+            self.assertIn("result", diffs)
+            self.assertNotIn("TypeError", note)
+
+    def test_mode_verdict_tier_exit_only_for_one_worker(self):
+        runner = fs_runner.Runner(None, "tlx", "/nonexistent")
+        want = {"result": "safety failure", "violated": "Inv", "distinct": 5, "generated": 5,
+                "depth": 2, "exit": 12, "trace": [("1: <Init>", "/\\ x = 0")],
+                "lasso": ([[("x", "0")]], None)}
+        got = {**want, "exit": 11}
+        self.assertEqual(runner.mode_verdict("", "S", want, got, mode="recover", workers=4, first=want)[0], [])
+        err = {"result": "error", "error_class": "runtime", "pre_init": False, "distinct": 1,
+               "generated": 1, "depth": 1, "exit": 75}
+        compiled = {**err, "exit": 76}
+        self.assertIn("exit", runner.mode_verdict("", "S", err, compiled, mode="compile", workers=1,
+                                                  first=err)[0])
+
+    def test_shrinker_and_replay_reproduce_compile_exit_mismatch(self):
+        spec = fs_generation.SpecGen(17, 3).spec()
+        interp = {"result": "error", "error_class": "runtime", "pre_init": False, "distinct": 1,
+                  "generated": 1, "depth": 1, "exit": 75, "out": "Error: boom\n",
+                  "trace": [], "lasso": ([], None)}
+        compiled = {**interp, "exit": 76}
+        finding = {"mode": "compile", "diffs": ["exit"], "interp_ok": True}
+        with tempfile.TemporaryDirectory() as work, \
+                patch.object(fs_minimization, "run_tlx", side_effect=[interp, compiled]):
+            shrinker = fs_minimization.Shrinker(fs_runner.Runner(None, "tlx", work), finding, spec,
+                                                work, time.time() + 60)
+            self.assertTrue(shrinker.reproduces(spec))
+
+        from modelcheck.fuzz_spec import replay as fs_replay
+        with tempfile.TemporaryDirectory() as work:
+            saved = os.path.join(work, "saved")
+            fs_render.write_spec(saved, spec)
+            os.makedirs(os.path.join(saved, "tlc"), exist_ok=True)
+            with open(os.path.join(saved, "tlc", spec.name + ".out"), "w") as f:
+                f.write("Error: division by zero.\n"
+                        "1 states generated, 1 distinct states found, 0 states left on queue.\n")
+            runner = fs_runner.Runner(None, "tlx", work)
+            with patch.object(fs_artifacts, "SPECS", saved), \
+                    patch.object(fs_artifacts, "VALIDATED", os.path.join(saved, "tlc", "validated.json")), \
+                    patch.object(fs_replay, "run_tlx", side_effect=[interp, compiled]):
+                cases = fs_replay.replay(runner, [spec.name], ["compile"], work)
+            self.assertEqual(cases[0].status, "fail")
+            self.assertIn("exit", cases[0].details["differs"])
+
+
 if __name__ == "__main__":
     unittest.main()
