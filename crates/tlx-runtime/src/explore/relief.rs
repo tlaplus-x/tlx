@@ -268,12 +268,46 @@ impl<M: Model> Shared<'_, M> {
         started
     }
 
+    /// Request `SP_STORE_GC` during an over-budget episode whenever the value
+    /// store has accumulated enough uncollected growth (or retained archive-
+    /// pinned live bytes once the archive is dropped / `Stage::Frontier` is
+    /// reached). Coalesces with an in-flight collection (`store_gc_in_flight`)
+    /// so 50 ms monitor ticks cannot queue a redundant back-to-back sweep after
+    /// `Safepoint::execute` clears `SP_STORE_GC`. Sets `store_gc_drop_archive`
+    /// once the archive is dropped or `Stage::Frontier` has been reached so
+    /// dead archived levels cannot pin `ValueStore` memory under heavy
+    /// pressure.
+    fn maybe_request_pressure_store_gc(&self, total: usize) {
+        let Some(gc) = self.store_gc else { return };
+        if self.store_gc_in_flight.load(Ordering::Acquire) {
+            return;
+        }
+        let drop_archive = self.retention.off() || self.budget.stage() >= Stage::Frontier;
+        let archive_threshold = (total / 32).clamp(1, 256 << 20);
+        let archive_pinned = drop_archive && self.store_gc_archive_live.load(Ordering::Relaxed) >= archive_threshold;
+        if (self.control().requests() & SP_STORE_GC) != 0 {
+            if drop_archive && (archive_pinned || gc.should_collect_on_pressure(total)) {
+                self.store_gc_drop_archive.store(true, Ordering::Release);
+            }
+            return;
+        }
+        if archive_pinned || gc.should_collect_on_pressure(total) {
+            if drop_archive {
+                self.store_gc_drop_archive.store(true, Ordering::Release);
+            }
+            self.control().request(SP_STORE_GC);
+        }
+    }
+
     /// Apply the memory budget (at the start of the search, then on the
     /// monitor thread): over budget, the components give memory back in
     /// the order of `crate::mem` (the fingerprint set's stage applies when
     /// it grows).
     pub(super) fn relieve(&self) {
-        if self.store_gc.is_some_and(|gc| gc.needs_gc()) {
+        if !self.store_gc_in_flight.load(Ordering::Acquire)
+            && (self.control().requests() & SP_STORE_GC) == 0
+            && self.store_gc.is_some_and(|gc| gc.needs_gc())
+        {
             self.control().request(SP_STORE_GC);
         }
         let b = &self.budget;
@@ -308,6 +342,7 @@ impl<M: Model> Shared<'_, M> {
             }
             return;
         }
+        self.maybe_request_pressure_store_gc(total);
         if self.relieve_archive() {
             // (The next period sees what this freed: the workers write the
             // archive out at their next tick, and segments it shares with
@@ -340,6 +375,7 @@ impl<M: Model> Shared<'_, M> {
         // representatives' candidates (VIEW/SYMMETRY) go to disk; if that is
         // not enough (the next period), the queue's segments go to disk.
         b.reach(Stage::Frontier);
+        self.maybe_request_pressure_store_gc(total);
         if let Some(o) = &self.order {
             o.shrink();
         }
@@ -880,5 +916,319 @@ mod tests {
         assert!(over_ceiling(used, total, phys).is_some(), "logical usage alone would cross over_ceiling if passed instead of rss");
         assert!(over_ceiling(rss, total, phys).is_none(), "test process RSS ({rss}) must be below ceiling ({phys})");
         assert!(!shared.control().stopped(), "relieve() must not stop on logical usage while OS RSS is below ceiling");
+    }
+
+    struct PressureGcModel {
+        growth: std::sync::atomic::AtomicUsize,
+        needs: std::sync::atomic::AtomicBool,
+        live_after_keep: usize,
+        gc_cycles: std::sync::atomic::AtomicUsize,
+        pause: Option<(std::sync::Arc<std::sync::Barrier>, std::sync::Arc<std::sync::Barrier>)>,
+    }
+
+    impl PressureGcModel {
+        fn new(growth: usize, live_after_keep: usize) -> Self {
+            Self {
+                growth: std::sync::atomic::AtomicUsize::new(growth),
+                needs: std::sync::atomic::AtomicBool::new(false),
+                live_after_keep,
+                gc_cycles: std::sync::atomic::AtomicUsize::new(0),
+                pause: None,
+            }
+        }
+    }
+
+    impl StateCodec<u64> for PressureGcModel {
+        fn words(&self) -> usize {
+            1
+        }
+        fn encode(&self, s: &u64, out: &mut [u64]) -> u64 {
+            out[0] = *s;
+            *s
+        }
+        fn decode(&self, w: &[u64], _depth: u32, _fp: u64) -> u64 {
+            w[0]
+        }
+    }
+
+    impl crate::model::StoreGc<u64> for PressureGcModel {
+        fn enter_scope(&self) -> Box<dyn std::any::Any + Send + Sync> {
+            Box::new(())
+        }
+        fn needs_gc(&self) -> bool {
+            self.needs.load(Ordering::Acquire)
+        }
+        fn should_collect_on_pressure(&self, _mem_budget: usize) -> bool {
+            self.needs_gc() || self.growth.load(Ordering::Relaxed) >= 4 << 20
+        }
+        fn mark_full(&self) {}
+        fn mark_state(&self, _s: &u64, _mark: &mut dyn FnMut(u64)) {}
+        fn mark_words(&self, _words: &[u64], _mark: &mut dyn FnMut(u64)) {}
+        fn collect(
+            &self,
+            visit_roots: &mut dyn FnMut(&mut dyn FnMut(u64)) -> Result<(), String>,
+        ) -> Result<crate::model::GcResult, String> {
+            visit_roots(&mut |_| {})?;
+            let cycle = self.gc_cycles.fetch_add(1, Ordering::Relaxed);
+            if cycle == 0 {
+                if let Some((entered, release)) = &self.pause {
+                    // Pause BEFORE resetting `growth` / `needs` so a concurrent
+                    // `relieve()` tick sees the exact in-flight collection state.
+                    entered.wait();
+                    release.wait();
+                }
+            }
+            self.growth.store(0, Ordering::Relaxed);
+            self.needs.store(false, Ordering::Release);
+            Ok(crate::model::GcResult { live_bytes: self.live_after_keep, budget: 1 << 30, reclaimed_bytes: 0, full: false })
+        }
+    }
+
+    impl Model for PressureGcModel {
+        type State = u64;
+        crate::model_without_checks!();
+        fn init_states(&self, out: &mut dyn FnMut(u64)) -> Result<(), ModelError> {
+            out(1);
+            Ok(())
+        }
+        fn successors(&self, _s: &u64, _out: &mut dyn FnMut(u64, u32) -> bool) -> Result<(), ModelError> {
+            Ok(())
+        }
+        fn fingerprint(&self, s: &u64) -> u64 {
+            *s
+        }
+        fn check_invariants(&self, _s: &u64) -> Result<Option<usize>, ModelError> {
+            Ok(None)
+        }
+        fn invariant_names(&self) -> &[String] {
+            &[]
+        }
+        fn action_names(&self) -> &[String] {
+            &[]
+        }
+        fn render(&self, s: &u64) -> String {
+            s.to_string()
+        }
+        fn caps(&self) -> Caps<'_, u64> {
+            Caps { format: Some(StateFormat::Words(self)), gc: Some(self), ..Default::default() }
+        }
+    }
+
+    /// Under `-maxmem` pressure when `StoreGc::needs_gc()` stays false:
+    /// - below the uncollected-growth threshold, `relieve()` avoids thrashing;
+    /// - once `should_collect_on_pressure` returns true at `Stage::Frontier`,
+    ///   `relieve()` requests `SP_STORE_GC` and drops archive roots;
+    /// - `gc_store()` advances `budget.purge_epoch()` under `-maxmem` (and
+    ///   never under an unlimited budget).
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn pressure_relief_triggers_store_gc_purges_and_avoids_thrashing() {
+        // 1. Below threshold (`growth < 4 MiB`): no SP_STORE_GC thrashing even at Stage::Frontier.
+        let dir1 = tlx_testkit::TempDir::new("relieve-gc-no-thrash");
+        let quiet_model = PressureGcModel::new(1 << 20, 0);
+        let opts_limited = |dir: &tlx_testkit::TempDir| Options {
+            workers: 1,
+            maxmem: 1,
+            fp: FpConfig::growing(4096).with_initial(1024),
+            spill: Spill::new(SpillConfig { mode: SpillMode::Auto, dir: Some(dir.child_path("spill")), ..Default::default() }),
+            ..Default::default()
+        };
+        let opts1 = opts_limited(&dir1);
+        let r1 = run::prepare(&quiet_model, &opts1, &Start::Init, true, None, Instant::now());
+        assert!(r1.shared.budget.stage() >= Stage::Frontier);
+        assert_eq!(r1.shared.control().requests() & SP_STORE_GC, 0, "below-threshold store must not thrash SP_STORE_GC");
+        assert_eq!(quiet_model.gc_cycles.load(Ordering::Relaxed), 0);
+        drop(r1);
+
+        // 2. Above threshold at Stage::Frontier: requests SP_STORE_GC, drops archive, advances purge_epoch.
+        let dir2 = tlx_testkit::TempDir::new("relieve-gc-pressure");
+        let model = PressureGcModel::new(0, 8 << 20);
+        let opts2 = opts_limited(&dir2);
+        let r2 = run::prepare(&model, &opts2, &Start::Init, true, None, Instant::now());
+        let shared = &r2.shared;
+        assert!(!shared.retention.off(), "spill-auto must keep archive spilled before Stage 4 store GC");
+        assert_eq!(shared.control().requests() & SP_STORE_GC, 0);
+
+        model.growth.store(5 << 20, Ordering::Relaxed);
+        shared.relieve();
+        assert_ne!(shared.control().requests() & SP_STORE_GC, 0, "over-budget growth must request SP_STORE_GC");
+        assert!(shared.store_gc_drop_archive.load(Ordering::Acquire), "Stage::Frontier pressure must set store_gc_drop_archive");
+        let purge_before = shared.budget.purge_epoch();
+        shared.gc_store();
+        assert_eq!(model.gc_cycles.load(Ordering::Relaxed), 1);
+        assert!(shared.retention.off(), "gc_store must drop archive when store_gc_drop_archive was set");
+        assert!(shared.budget.purge_epoch() > purge_before, "gc_store under -maxmem must advance purge_epoch");
+
+        assert_eq!(shared.control().requests() & SP_STORE_GC, 0);
+        shared.relieve();
+        assert_eq!(shared.control().requests() & SP_STORE_GC, 0, "post-GC zero growth must not re-trigger SP_STORE_GC");
+        drop(r2);
+
+        // 3. Unlimited budget (`maxmem = usize::MAX`): gc_store() must NOT advance purge_epoch.
+        let model4 = PressureGcModel::new(0, 0);
+        let opts4 = Options {
+            workers: 1,
+            maxmem: usize::MAX,
+            fp: FpConfig::growing(4096).with_initial(1024),
+            spill: Spill::new(SpillConfig { mode: SpillMode::Off, ..Default::default() }),
+            ..Default::default()
+        };
+        let r4 = run::prepare(&model4, &opts4, &Start::Init, false, None, Instant::now());
+        assert_eq!(r4.shared.budget.purge_epoch(), 0);
+        r4.shared.gc_store();
+        assert_eq!(model4.gc_cycles.load(Ordering::Relaxed), 1);
+        assert_eq!(r4.shared.budget.purge_epoch(), 0, "unlimited run must not purge allocator heaps on gc_store");
+    }
+
+    /// An archive-keeping Stage-1 sweep that leaves significant store bytes
+    /// pinned triggers a one-shot archive-dropping `SP_STORE_GC` once pressure
+    /// reaches `Stage::Frontier`, even with zero new store growth, and stops
+    /// re-triggering once the archive is dropped.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn stage_frontier_drops_archive_pinned_store_bytes_once() {
+        let dir = tlx_testkit::TempDir::new("relieve-gc-archive-pinned");
+        let model = PressureGcModel::new(0, 8 << 20);
+        let opts = Options {
+            workers: 1,
+            maxmem: 1,
+            fp: FpConfig::growing(4096).with_initial(1024),
+            spill: Spill::new(SpillConfig { mode: SpillMode::Auto, dir: Some(dir.child_path("spill")), ..Default::default() }),
+            ..Default::default()
+        };
+        let r = run::prepare(&model, &opts, &Start::Init, true, None, Instant::now());
+        let shared = &r.shared;
+        shared.gc_store();
+        assert_eq!(model.gc_cycles.load(Ordering::Relaxed), 1);
+        assert!(!shared.retention.off(), "first sweep without force_drop must keep archive");
+        assert_eq!(shared.store_gc_archive_live.load(Ordering::Relaxed), 8 << 20);
+        assert_eq!(model.growth.load(Ordering::Relaxed), 0);
+
+        shared.relieve();
+        assert_ne!(shared.control().requests() & SP_STORE_GC, 0, "archive-pinned bytes at Stage::Frontier must trigger SP_STORE_GC");
+        assert!(shared.store_gc_drop_archive.load(Ordering::Acquire));
+        shared.gc_store();
+        assert_eq!(model.gc_cycles.load(Ordering::Relaxed), 2);
+        assert!(shared.retention.off());
+        assert_eq!(shared.store_gc_archive_live.load(Ordering::Relaxed), 0);
+
+        shared.relieve();
+        assert_eq!(shared.control().requests() & SP_STORE_GC, 0, "must not re-trigger after archive is dropped");
+    }
+
+    /// Regression test: a monitor `relieve()` tick arriving after
+    /// `Safepoint::execute` clears `SP_STORE_GC` and before `collect()` resets
+    /// uncollected growth / `needs_gc()` must coalesce with the in-flight
+    /// collection so `WorkerState::proceed_slow()` does not loop into a second
+    /// redundant sweep, while genuine post-sweep archive escalation still runs.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn relieve_during_in_flight_gc_coalesces_without_second_sweep() {
+        use super::super::worker::{test_purges, WorkerState};
+        use std::sync::{Arc, Barrier};
+
+        // Hold the process-wide `test_purges` lock because `worker.proceed()`
+        // under `maxmem: 1` records worker heap purges in the shared test log.
+        let _purges = test_purges::lock();
+
+        // 1. Archive already dropped at Stage::Frontier, both `growth >= 4 MiB`
+        //    and `needs_gc() == true`: pause `collect()` before resetting either,
+        //    tick `relieve()` concurrently, then finish -> exactly 1 sweep.
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let mut model = PressureGcModel::new(0, 0);
+        model.pause = Some((Arc::clone(&entered), Arc::clone(&release)));
+        let opts = Options {
+            workers: 1,
+            maxmem: 1,
+            fp: FpConfig::growing(4096).with_initial(1024),
+            spill: Spill::new(SpillConfig { mode: SpillMode::Off, ..Default::default() }),
+            ..Default::default()
+        };
+        let r = run::prepare(&model, &opts, &Start::Init, false, None, Instant::now());
+        let shared = &r.shared;
+        shared.history.lock().prepare(Vec::new(), 1, None, opts.queue.seg_bytes);
+        let local = shared.frontier.local(0, false);
+        let shard = shared.history.lock().take(0);
+        let mut worker = WorkerState::new(shared, 0, local, shard);
+
+        model.growth.store(5 << 20, Ordering::Relaxed);
+        model.needs.store(true, Ordering::Release);
+        shared.relieve();
+        assert_ne!(shared.control().requests() & SP_STORE_GC, 0);
+
+        std::thread::scope(|s| {
+            let monitor = s.spawn(|| {
+                entered.wait();
+                // `Safepoint::execute` has already cleared `SP_STORE_GC`, while
+                // `growth` and `needs_gc()` are still set inside `collect()`.
+                assert_eq!(shared.control().requests() & SP_STORE_GC, 0);
+                assert!(model.needs.load(Ordering::Acquire));
+                assert!(model.growth.load(Ordering::Relaxed) >= 4 << 20);
+                shared.relieve();
+                shared.relieve();
+                assert_eq!(
+                    shared.control().requests() & SP_STORE_GC,
+                    0,
+                    "relieve() must coalesce with an in-flight store GC for both needs_gc and pressure growth"
+                );
+                release.wait();
+            });
+            assert!(worker.proceed(), "worker resumes cleanly after single safepoint");
+            monitor.join().unwrap();
+        });
+        assert_eq!(model.gc_cycles.load(Ordering::Relaxed), 1, "proceed_slow must not loop into a second sweep");
+        assert!(test_purges::take().contains(&0), "worker must purge its local heap after gc_store()");
+        drop(worker);
+        drop(r);
+
+        // 2. Archive-keeping collection in flight: monitor tick coalesces during
+        //    sweep 1 (keeping archive), and once sweep 1 finishes leaving
+        //    archive-pinned bytes at Stage::Frontier, the next `relieve()` tick
+        //    escalates cleanly to drop the archive in sweep 2.
+        let dir = tlx_testkit::TempDir::new("relieve-inflight-escalate");
+        let entered2 = Arc::new(Barrier::new(2));
+        let release2 = Arc::new(Barrier::new(2));
+        let mut model2 = PressureGcModel::new(0, 8 << 20);
+        model2.pause = Some((Arc::clone(&entered2), Arc::clone(&release2)));
+        let opts2 = Options {
+            workers: 1,
+            maxmem: 1,
+            fp: FpConfig::growing(4096).with_initial(1024),
+            spill: Spill::new(SpillConfig { mode: SpillMode::Auto, dir: Some(dir.child_path("spill")), ..Default::default() }),
+            ..Default::default()
+        };
+        let r2 = run::prepare(&model2, &opts2, &Start::Init, true, None, Instant::now());
+        let shared2 = &r2.shared;
+        shared2.history.lock().prepare(Vec::new(), 1, None, opts2.queue.seg_bytes);
+        let local2 = shared2.frontier.local(0, true);
+        let shard2 = shared2.history.lock().take(0);
+        let mut worker2 = WorkerState::new(shared2, 0, local2, shard2);
+
+        // Queue an archive-keeping collection (`store_gc_drop_archive == false`).
+        model2.growth.store(5 << 20, Ordering::Relaxed);
+        shared2.control().request(SP_STORE_GC);
+        std::thread::scope(|s| {
+            let monitor = s.spawn(|| {
+                entered2.wait();
+                shared2.relieve();
+                assert_eq!(shared2.control().requests() & SP_STORE_GC, 0, "monitor tick during sweep 1 must coalesce");
+                release2.wait();
+            });
+            assert!(worker2.proceed());
+            monitor.join().unwrap();
+        });
+        assert_eq!(model2.gc_cycles.load(Ordering::Relaxed), 1);
+        assert!(!shared2.retention.off(), "sweep 1 kept archive");
+        assert_eq!(shared2.store_gc_archive_live.load(Ordering::Relaxed), 8 << 20);
+
+        // Next tick after sweep 1 completes sees Stage::Frontier + archive-pinned bytes -> drops archive.
+        shared2.relieve();
+        assert_ne!(shared2.control().requests() & SP_STORE_GC, 0);
+        assert!(shared2.store_gc_drop_archive.load(Ordering::Acquire));
+        assert!(worker2.proceed());
+        assert_eq!(model2.gc_cycles.load(Ordering::Relaxed), 2);
+        assert!(shared2.retention.off(), "post-sweep archive escalation must drop archive");
+        let _ = test_purges::take();
     }
 }

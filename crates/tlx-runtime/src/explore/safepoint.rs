@@ -63,6 +63,12 @@ impl Control {
         self.0.fetch_or(bits, Ordering::SeqCst);
     }
 
+    /// Clear specific pending safepoint request `bits` (not `STOP`).
+    pub fn clear(&self, bits: u32) {
+        assert!(bits != 0 && bits & STOP == 0, "safepoint clear bits {bits:#x}");
+        self.0.fetch_and(!bits, Ordering::SeqCst);
+    }
+
     /// The pending safepoint requests.
     pub fn requests(&self) -> u32 {
         self.0.load(Ordering::SeqCst) & !STOP

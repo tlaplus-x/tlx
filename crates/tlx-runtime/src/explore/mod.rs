@@ -532,9 +532,43 @@ struct Shared<'m, M: Model> {
     /// in `park_for_store_gc` know a collection ran before retrying.
     store_gc_epoch: AtomicU64,
     /// Set by a worker retrying a hard allocation failure after a prior GC
-    /// left the layout-miss archive intact: forces the next `gc_store` cycle
-    /// to drop the archive before declaring store exhaustion.
+    /// left the layout-miss archive intact (or by pressure relief once
+    /// `Stage::Frontier` is reached or the archive is dropped): forces the
+    /// next `gc_store` cycle to drop archive roots before sweeping.
     store_gc_drop_archive: AtomicBool,
+    /// Set while a safepoint `SP_STORE_GC` or pre-replay store collection is
+    /// in flight so 50 ms monitor ticks coalesce with the active collection
+    /// instead of re-queuing a redundant back-to-back sweep after
+    /// `Safepoint::execute` clears `SP_STORE_GC`.
+    store_gc_in_flight: AtomicBool,
+    /// Post-sweep live store bytes retained while the layout-miss archive was
+    /// still kept rooted (`0` once the archive is dropped or no archive-kept
+    /// sweep has left bytes behind). Allows `Shared::relieve` to trigger a
+    /// one-shot archive-dropping `SP_STORE_GC` when pressure escalates to
+    /// `Stage::Frontier` (or after `relieve_archive` drops the archive) even
+    /// if little new store growth occurred since the earlier Stage-1 sweep.
+    store_gc_archive_live: AtomicUsize,
+}
+
+/// Scoped guard marking `Shared::store_gc_in_flight` active across a safepoint
+/// or pre-replay collection, restoring the prior state on normal return or
+/// unwind (`CODE-12`).
+pub(super) struct StoreGcInFlightGuard<'a> {
+    flag: &'a AtomicBool,
+    prev: bool,
+}
+
+impl<'a> StoreGcInFlightGuard<'a> {
+    pub(super) fn enter(flag: &'a AtomicBool) -> Self {
+        let prev = flag.swap(true, Ordering::AcqRel);
+        Self { flag, prev }
+    }
+}
+
+impl Drop for StoreGcInFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.flag.store(self.prev, Ordering::Release);
+    }
 }
 
 /// Cached pre-resume edge reconstruction state on [`Shared`].
@@ -764,6 +798,11 @@ impl<M: Model> Shared<'_, M> {
     /// Serve the safepoint requests `req`: every active worker is parked
     /// (see `safepoint`).
     fn serve_safepoint(&self, req: u32, crew: &Crew<'_>) {
+        // Hold `store_gc_in_flight` across the whole safepoint (including any
+        // preceding `SP_DROP_OLD` / `SP_GROW`) once `Safepoint::execute` has
+        // cleared `SP_STORE_GC`, so 50 ms monitor ticks cannot re-queue a
+        // redundant back-to-back sweep before `gc_store()` completes.
+        let _gc_in_flight = (req & SP_STORE_GC != 0).then(|| StoreGcInFlightGuard::enter(&self.store_gc_in_flight));
         if req & SP_DROP_OLD != 0 {
             // SAFETY: every active worker is parked, the others hold no
             // reference into the set.

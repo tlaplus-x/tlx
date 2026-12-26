@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use super::frontier::Local;
 use super::resume::Pre;
-use super::{Outcome, Shared, UnarchivedState, NO_PARENT};
+use super::{Outcome, Shared, StoreGcInFlightGuard, UnarchivedState, NO_PARENT};
 use crate::model::{GcResult, Model, ModelError, StoreGc};
 use crate::queue::codec::XorPrev;
 use crate::queue::{SegCache, StateRef};
@@ -54,8 +54,23 @@ impl<M: Model> Shared<'_, M> {
         if keep_archive && Self::should_drop_archive(&res) {
             self.retention.drop_archive();
             run(false)?;
+            self.store_gc_archive_live.store(0, Ordering::Relaxed);
+        } else if keep_archive {
+            self.store_gc_archive_live.store(res.live_bytes, Ordering::Relaxed);
+        } else {
+            self.store_gc_archive_live.store(0, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    /// Record GC timing and, when `-maxmem` is active, purge freed pages on
+    /// this thread and bump the worker purge epoch before re-sampling RSS.
+    fn finish_store_gc(&self, t0: Instant) {
+        crate::stats::add_secs("value store GC", t0.elapsed());
+        if self.budget.limited() {
+            self.budget.request_worker_purge();
+            self.budget.sample();
+        }
     }
 
     /// Visit the frontier's queued and staged states; a compressed staged block
@@ -107,6 +122,7 @@ impl<M: Model> Shared<'_, M> {
     /// an archive-free collection before the search may declare exhaustion.
     pub(super) fn gc_store(&self) {
         let Some(gc) = self.store_gc else { return };
+        let _in_flight = StoreGcInFlightGuard::enter(&self.store_gc_in_flight);
         let t0 = Instant::now();
         let force_drop = self.store_gc_drop_archive.swap(false, Ordering::AcqRel);
         let mut run = |include_archive: bool| {
@@ -116,11 +132,16 @@ impl<M: Model> Shared<'_, M> {
             self.run_store_gc_with(gc, include_archive, None, &[], &[])
         };
         let res = self.store_gc_two_pass(force_drop, &mut run);
-        self.store_gc_epoch.fetch_add(1, Ordering::Release);
         match res {
-            Ok(()) => crate::stats::add_secs("value store GC", t0.elapsed()),
+            Ok(()) => self.finish_store_gc(t0),
             Err(e) => self.fail(Outcome::Io(e), NO_PARENT),
         }
+        // Clear any stale `SP_STORE_GC` bit queued in the brief window between
+        // `Safepoint::execute`'s `take_requests()` and `StoreGcInFlightGuard::enter()`
+        // (or before a level-barrier `gc_store()`): all active workers are
+        // parked or at the barrier, so no worker can have a newer allocation retry.
+        self.control().clear(super::SP_STORE_GC);
+        self.store_gc_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Collect the value store during a quiescent `Periodic::check` while
@@ -133,6 +154,7 @@ impl<M: Model> Shared<'_, M> {
         force_drop_archive: bool,
         extra: &[&M::State],
     ) -> Result<(), ModelError> {
+        let _in_flight = StoreGcInFlightGuard::enter(&self.store_gc_in_flight);
         let t0 = Instant::now();
         let mut tls = Vec::new();
         gc.take_thread_roots(&mut tls);
@@ -143,7 +165,7 @@ impl<M: Model> Shared<'_, M> {
             self.run_store_gc_with(gc, include_archive, Some(pre), extra, &tls)
         };
         self.store_gc_two_pass(force_drop_archive, &mut run).map_err(ModelError::new)?;
-        crate::stats::add_secs("value store GC", t0.elapsed());
+        self.finish_store_gc(t0);
         Ok(())
     }
 
@@ -261,7 +283,7 @@ impl<M: Model> Shared<'_, M> {
             self.run_store_gc_exclusive(gc, seed, include_archive, extra, &thread_roots)
         };
         self.store_gc_two_pass(force_drop, &mut run)?;
-        crate::stats::add_secs("value store GC", t0.elapsed());
+        self.finish_store_gc(t0);
         Ok(())
     }
 }

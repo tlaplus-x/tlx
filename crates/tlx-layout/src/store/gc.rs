@@ -16,12 +16,14 @@
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use tlx_base::hash::IdHasher;
 
 use super::pages::{Dir, Page, Pages, DIR_BITS, MAX_NODES, PAGE, PAGE_BITS, SPARSE_DIR_MAX, SPARSE_PAGE_MAX};
-use super::{compute_soft_limit, evict_thaw_caches_for_store, tag, Body, Ids, Node, Store, INDEX_SHIFT, STORE_BITS, TAG_BITS, TAG_NODE};
+use super::{
+    bucket_index_bytes, compute_soft_limit, evict_thaw_caches_for_store, tag, Body, Ids, Store, INDEX_SHIFT, STORE_BITS, TAG_BITS, TAG_NODE,
+};
 
 type MarkMap = HashMap<u64, [u64; PAGE / 64], BuildHasherDefault<IdHasher>>;
 
@@ -85,7 +87,7 @@ impl Store {
     {
         let mut pages = self.table.write();
         let marks = mark_reachable(&pages, self.id, visit_roots)?;
-        self.retain_live_shards(&marks);
+        let live_index_bytes = self.retain_live_shards(&marks);
 
         let next = self.next.load(Ordering::Acquire);
         let tail_page = next >> PAGE_BITS;
@@ -101,9 +103,13 @@ impl Store {
                 self.next.store(aligned, Ordering::Release);
             }
         }
+        let held = acc.live_bytes + live_index_bytes;
         self.live_nodes.store(acc.live_nodes, Ordering::Relaxed);
         self.bytes.store(acc.live_bytes, Ordering::Relaxed);
-        self.soft_limit.store(compute_soft_limit(acc.live_bytes, self.budget), Ordering::Relaxed);
+        self.index_bytes.store(live_index_bytes, Ordering::Relaxed);
+        self.total_bytes.store(held, Ordering::Relaxed);
+        self.last_gc_live_bytes.store(held, Ordering::Relaxed);
+        self.soft_limit.store(compute_soft_limit(held, self.budget), Ordering::Relaxed);
         self.gc_requested.store(false, Ordering::Release);
         self.gc_cycles.fetch_add(1, Ordering::Relaxed);
         self.reclaimed_nodes.fetch_add(acc.reclaimed_nodes, Ordering::Relaxed);
@@ -120,8 +126,8 @@ impl Store {
         })
     }
 
-    fn retain_live_shards(&self, marks: &MarkMap) {
-        let mut live_buckets: usize = 0;
+    fn retain_live_shards(&self, marks: &MarkMap) -> usize {
+        let mut live_index_bytes: usize = 0;
         for shard in self.shards.iter() {
             let mut index = shard.0.lock().unwrap_or_else(|e| e.into_inner());
             index.retain(|_, ids| match ids {
@@ -134,16 +140,30 @@ impl Store {
                             *ids = Ids::One(is[0]);
                             true
                         }
-                        _ => true,
+                        _ => {
+                            let target = is.len().saturating_mul(2);
+                            if is.capacity() > is.len().saturating_mul(4) {
+                                is.shrink_to(target);
+                            }
+                            true
+                        }
                     }
                 }
             });
-            if index.capacity() > 64 && index.len() * 4 < index.capacity() {
-                index.shrink_to_fit();
+            let len = index.len();
+            let cap = index.capacity();
+            if len == 0 {
+                if cap > 0 {
+                    index.shrink_to_fit();
+                }
+            } else if cap > len.saturating_mul(4) && (cap - len) >= 1024 {
+                index.shrink_to(len.saturating_mul(2));
             }
-            live_buckets += index.len();
+            for ids in index.values() {
+                live_index_bytes += bucket_index_bytes(ids);
+            }
         }
-        self.index_bytes.store(live_buckets * 24, Ordering::Relaxed);
+        live_index_bytes
     }
 }
 
@@ -206,8 +226,6 @@ fn mark_handle(pages: &Pages, marks: &mut MarkMap, stack: &mut Vec<u64>, store_i
 
 struct SweepAcc {
     tail_page: u64,
-    next_in_page: usize,
-    slot_overhead: usize,
     live_nodes: u64,
     live_bytes: usize,
     reclaimed_nodes: u64,
@@ -219,14 +237,13 @@ struct SweepAcc {
 impl SweepAcc {
     /// Sweep one page in place; returns `false` if the page has zero survivors
     /// and should be dropped. Uses the same backing-storage rule as admission
-    /// and restore: dense sealed pages charge `PAGE` slots, the active dense
-    /// tail page charges `next_in_page` slots, and sealed sparse pages compact
-    /// to `Page::Sparse`.
+    /// and restore: dense pages charge the full `PAGE`-slot backing array,
+    /// empty pages are dropped, and sealed sparse pages compact to
+    /// `Page::Sparse`.
     fn sweep_page(&mut self, page: &mut Page, page_idx: u64, marks: &MarkMap) -> bool {
         let page_marks = marks.get(&page_idx);
         let is_marked_slot = |s: usize| page_marks.is_some_and(|bits| (bits[s >> 6] >> (s & 63)) & 1 != 0);
         let sealed = page_idx < self.tail_page;
-        let used_slots = if sealed { PAGE } else { self.next_in_page };
         match page {
             Page::Dense(slots) => {
                 let mut live_in_page = 0usize;
@@ -247,7 +264,7 @@ impl SweepAcc {
                         slot.take();
                     }
                 }
-                let backing_before = used_slots * self.slot_overhead;
+                let backing_before = Page::dense_backing_bytes();
                 if live_in_page == 0 {
                     self.reclaimed_bytes += backing_before as u64 + dead_payload_bytes;
                     if !sealed {
@@ -265,7 +282,7 @@ impl SweepAcc {
                     }
                     *page = Page::Sparse(entries.into_boxed_slice());
                 }
-                let backing_after = page.backing_bytes(used_slots);
+                let backing_after = page.backing_bytes();
                 self.reclaimed_bytes += backing_before.saturating_sub(backing_after) as u64 + dead_payload_bytes;
                 self.live_bytes += backing_after + payload_bytes;
                 true
@@ -304,9 +321,10 @@ impl SweepAcc {
     }
 
     fn sweep_overflow_dir(&mut self, dir: &mut Dir, d: usize, tail_dir: usize, marks: &MarkMap) -> bool {
+        let dir_backing_before = dir.backing_bytes();
         let d_base = (d as u64) << DIR_BITS;
         let sealed_dir = d < tail_dir;
-        match dir {
+        let kept = match dir {
             Dir::Dense(slots) => {
                 let mut live_pages = 0usize;
                 for (p, page_slot) in slots.iter_mut().enumerate() {
@@ -319,18 +337,19 @@ impl SweepAcc {
                     }
                 }
                 if live_pages == 0 {
-                    return false;
-                }
-                if sealed_dir && live_pages <= SPARSE_DIR_MAX {
-                    let mut entries = Vec::with_capacity(live_pages);
-                    for (p, page_slot) in slots.iter_mut().enumerate() {
-                        if let Some(page) = page_slot.take() {
-                            entries.push((p as u16, page));
+                    false
+                } else {
+                    if sealed_dir && live_pages <= SPARSE_DIR_MAX {
+                        let mut entries = Vec::with_capacity(live_pages);
+                        for (p, page_slot) in slots.iter_mut().enumerate() {
+                            if let Some(page) = page_slot.take() {
+                                entries.push((p as u16, page));
+                            }
                         }
+                        *dir = Dir::Sparse(entries.into_boxed_slice());
                     }
-                    *dir = Dir::Sparse(entries.into_boxed_slice());
+                    true
                 }
-                true
             }
             Dir::Sparse(entries) => {
                 let mut kept = Vec::new();
@@ -343,23 +362,29 @@ impl SweepAcc {
                     }
                 }
                 if kept.is_empty() {
-                    return false;
+                    false
+                } else {
+                    *entries = kept.into_boxed_slice();
+                    true
                 }
-                *entries = kept.into_boxed_slice();
-                true
             }
+        };
+        if kept {
+            let dir_backing_after = dir.backing_bytes();
+            self.reclaimed_bytes += dir_backing_before.saturating_sub(dir_backing_after) as u64;
+            self.live_bytes += dir_backing_after;
+        } else {
+            self.reclaimed_bytes += dir_backing_before as u64;
         }
+        kept
     }
 }
 
 fn sweep_pages(pages: &mut Pages, marks: &MarkMap, next: u64) -> SweepAcc {
     let tail_page = next >> PAGE_BITS;
-    let next_in_page = (next as usize) & (PAGE - 1);
     let tail_dir = (tail_page >> DIR_BITS) as usize;
     let mut acc = SweepAcc {
         tail_page,
-        next_in_page,
-        slot_overhead: std::mem::size_of::<OnceLock<Node>>(),
         live_nodes: 0,
         live_bytes: 0,
         reclaimed_nodes: 0,
@@ -378,17 +403,159 @@ fn sweep_pages(pages: &mut Pages, marks: &MarkMap, next: u64) -> SweepAcc {
     }
 
     // Sweep overflow directories (`d >= 1`), compacting sealed sparse dirs
-    // and charging retained overflow directory backing storage.
+    // and accounting retained/reclaimed overflow directory backing storage.
     if let Some(dirs) = pages.dirs.get_mut() {
         for (i, dir_slot) in dirs.iter_mut().enumerate() {
             let d = i + 1;
             let Some(dir) = dir_slot.get_mut() else { continue };
             if !acc.sweep_overflow_dir(dir, d, tail_dir, marks) {
                 dir_slot.take();
-            } else {
-                acc.live_bytes += dir.backing_bytes();
             }
         }
     }
     acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{StoreError, INDEX_BUCKET_BYTES};
+    use super::*;
+    use tlx_value::Value;
+
+    fn shard_capacities(store: &Store) -> Vec<(usize, usize)> {
+        store
+            .shards
+            .iter()
+            .map(|s| {
+                let g = s.0.lock().unwrap();
+                (g.len(), g.capacity())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn dense_page_and_index_bytes_accounted_with_zero_drift_and_shard_shrinking() {
+        let store = Store::new(usize::MAX);
+        assert_eq!(store.held_bytes(), 0);
+        assert_eq!(store.uncollected_growth_bytes(), 0);
+
+        // 1st node allocates page 0 (`Page::dense_backing_bytes()`) + payload + index bucket.
+        let t0 = Value::tuple(vec![Value::Int(1), Value::Int(2)]);
+        let h0 = store.freeze(&t0).unwrap();
+        let expected_after_first = Page::dense_backing_bytes() + 16 + INDEX_BUCKET_BYTES;
+        assert_eq!(store.stats().node_bytes as usize, Page::dense_backing_bytes() + 16);
+        assert_eq!(store.stats().index_bytes as usize, INDEX_BUCKET_BYTES);
+        assert_eq!(store.held_bytes(), expected_after_first);
+        assert_eq!(store.uncollected_growth_bytes(), expected_after_first);
+
+        // Remaining 255 slots on page 0 charge only payload + index entry (no extra page charge).
+        let mut prev_growth = store.uncollected_growth_bytes();
+        for i in 1..PAGE as i64 {
+            let h = store.freeze(&Value::Int(i64::MAX - i)).unwrap();
+            assert!(store.has_node(h));
+            let g = store.uncollected_growth_bytes();
+            assert!(g > prev_growth, "uncollected_growth_bytes must grow monotonically");
+            prev_growth = g;
+        }
+        assert_eq!(store.stats().node_bytes as usize, Page::dense_backing_bytes() + 16);
+        assert_eq!(store.stats().index_bytes as usize, PAGE * INDEX_BUCKET_BYTES);
+        assert_eq!(store.held_bytes() as u64, store.stats().node_bytes + store.stats().index_bytes);
+
+        // Slot 256 allocates page 1 (`+ Page::dense_backing_bytes()`).
+        let before_p1 = store.stats().node_bytes as usize;
+        let _h_p1 = store.freeze(&Value::Int(i64::MAX - PAGE as i64)).unwrap();
+        assert_eq!(store.stats().node_bytes as usize, before_p1 + Page::dense_backing_bytes());
+
+        // Sweeping with `h0` rooted compacts page 0 to `Page::Sparse`, drops page 1,
+        // and resets `uncollected_growth_bytes()` to 0.
+        let gc1 = store.collect_with(|mark| mark(h0));
+        assert_eq!(gc1.live_nodes, 1);
+        assert_eq!(store.stats().node_bytes as usize, Page::sparse_backing_bytes(1) + 16);
+        assert_eq!(store.stats().index_bytes as usize, INDEX_BUCKET_BYTES);
+        assert_eq!(store.held_bytes() as u64, store.stats().node_bytes + store.stats().index_bytes);
+        assert_eq!(store.uncollected_growth_bytes(), 0);
+
+        // Fill across many pages (> 150,000 nodes -> > 2,000 entries per shard across 64 shards)
+        // so every shard HashMap exceeds 1,024 capacity, then sweep down to 1 live node per shard
+        // (and later 0) to verify shard shrinking and zero accounting drift across cycles.
+        let mut keep = vec![h0];
+        let mut seen_shards = [false; super::super::SHARDS];
+        for i in 0..150_000i64 {
+            let h = store.freeze(&Value::Int(i64::MAX - 10_000 - i)).unwrap();
+            if seen_shards.iter().any(|&b| !b) {
+                let exact = super::super::digest::exact_hash(&Body::Int(i64::MAX - 10_000 - i));
+                let sh = (exact >> (64 - super::super::SHARD_BITS)) as usize;
+                if !seen_shards[sh] {
+                    seen_shards[sh] = true;
+                    keep.push(h);
+                }
+            }
+        }
+        let max_cap_before = shard_capacities(&store).into_iter().map(|(_, c)| c).max().unwrap();
+        assert!(max_cap_before >= 2048, "expected large shard HashMap capacity, got {max_cap_before}");
+
+        store.collect_with(|mark| keep.iter().copied().for_each(mark));
+        assert_eq!(store.uncollected_growth_bytes(), 0);
+        let max_cap_after = shard_capacities(&store).into_iter().map(|(_, c)| c).max().unwrap();
+        assert!(
+            max_cap_after < max_cap_before / 4,
+            "oversized shard HashMaps must shrink after sweep: before={max_cap_before}, after={max_cap_after}"
+        );
+
+        // Repeat fill -> drop-all -> sweep cycles and verify exact 0 baseline with 0 drift.
+        for cycle in 0..3 {
+            for i in 0..1024i64 {
+                let v = Value::tuple(vec![Value::Int(cycle * 10_000 + i), Value::Int(i + 1)]);
+                store.freeze(&v).unwrap();
+            }
+            assert!(store.uncollected_growth_bytes() > 0);
+            store.collect_with(|_| {});
+            let st = store.stats();
+            assert_eq!(st.nodes, 0, "cycle {cycle}");
+            assert_eq!(st.node_bytes, 0, "cycle {cycle}");
+            assert_eq!(st.index_bytes, 0, "cycle {cycle}");
+            assert_eq!(store.held_bytes(), 0, "cycle {cycle}");
+            assert_eq!(store.uncollected_growth_bytes(), 0, "cycle {cycle}");
+            assert!(shard_capacities(&store).into_iter().all(|(l, c)| l == 0 && c == 0), "empty shards must release all bucket capacity");
+        }
+    }
+
+    #[test]
+    fn index_bytes_enforced_against_budget_and_rolled_back_on_full() {
+        // Budget fits page 0 + 3 `Body::Int` index entries, but NOT the 4th entry's index bytes.
+        let budget = Page::dense_backing_bytes() + 3 * INDEX_BUCKET_BYTES + (INDEX_BUCKET_BYTES - 1);
+        let store = Store::new(budget);
+        let _scope = store.enter_gc_scope();
+        let mut live = Vec::new();
+        for i in 0..3i64 {
+            live.push(store.freeze(&Value::Int(i64::MAX - i)).unwrap());
+        }
+        let held_before_fail = store.held_bytes();
+        let st_before_fail = store.stats();
+        assert_eq!(held_before_fail, Page::dense_backing_bytes() + 3 * INDEX_BUCKET_BYTES);
+        assert!(st_before_fail.node_bytes < budget as u64, "node_bytes alone must still be below budget");
+
+        // 4th node fails because `node_bytes + index_bytes > budget`, rolling back with 0 drift.
+        for attempt in 0..5i64 {
+            assert_eq!(store.freeze(&Value::Int(i64::MAX - 100 - attempt)), Err(StoreError::Full));
+            assert_eq!(store.held_bytes(), held_before_fail, "attempt {attempt} drifted held_bytes");
+            assert_eq!(store.stats().node_bytes, st_before_fail.node_bytes);
+            assert_eq!(store.stats().index_bytes, st_before_fail.index_bytes);
+        }
+        assert!(store.needs_gc(), "Full hit under active GC scope must request GC");
+
+        // Sweeping all roots returns cleanly to 0 across repeated Full + GC cycles.
+        store.collect_with(|_| {});
+        assert_eq!(store.held_bytes(), 0);
+        assert_eq!(store.stats().node_bytes, 0);
+        assert_eq!(store.stats().index_bytes, 0);
+        assert_eq!(store.uncollected_growth_bytes(), 0);
+        // Re-inserting 3 nodes succeeds again with identical accounting.
+        for i in 0..3i64 {
+            store.freeze(&Value::Int(i64::MAX - 1000 - i)).unwrap();
+        }
+        assert_eq!(store.held_bytes(), held_before_fail);
+        assert_eq!(store.freeze(&Value::Int(i64::MAX - 2000)), Err(StoreError::Full));
+        assert_eq!(store.held_bytes(), held_before_fail);
+    }
 }

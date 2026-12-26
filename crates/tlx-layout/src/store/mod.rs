@@ -68,7 +68,7 @@ use tlx_base::sync::{RwLock, RwLockReadGuard};
 use tlx_value::{FcnDom, Sym, Value};
 
 use self::digest::{exact_hash, scalar_digest};
-use self::pages::{Page, Pages, DIR, DIR_BITS, MAX_NODES, PAGE, PAGE_BITS};
+use self::pages::{Page, Pages, DIR, DIR_BITS, MAX_NODES, PAGE, PAGE_BITS, RESTORE_PROVISIONAL_SLOT};
 
 /// The immediate scalar schema (tags, mask, payload, integer range, encode
 /// and checked decode) lives in `crate::scalar`, its one owner; `store`
@@ -367,6 +367,18 @@ pub(super) enum Ids {
 
 pub(super) type Shard = tlx_base::padded::Padded<Mutex<HashMap<u64, Ids, BuildHasherDefault<IdHasher>>>>;
 
+/// Accounted bytes per intern-shard hash entry (`(u64, Ids)`), plus
+/// `len * size_of::<u64>()` for `Ids::Many` collision vectors.
+pub(super) const INDEX_BUCKET_BYTES: usize = std::mem::size_of::<(u64, Ids)>();
+
+#[inline]
+pub(super) fn bucket_index_bytes(ids: &Ids) -> usize {
+    match ids {
+        Ids::One(_) => INDEX_BUCKET_BYTES,
+        Ids::Many(is) => INDEX_BUCKET_BYTES + is.len() * std::mem::size_of::<u64>(),
+    }
+}
+
 /// Statistics of a store.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StoreStats {
@@ -404,12 +416,18 @@ pub struct Store {
     next: AtomicU64,
     live_nodes: AtomicU64,
     shards: Box<[Shard]>,
+    /// Accounted node/page/overflow-dir backing, body payloads, and cached `elems`.
     bytes: AtomicUsize,
+    /// Accounted intern-shard index entries and collision vectors.
     index_bytes: AtomicUsize,
+    /// Single atomic reservation counter (`bytes + index_bytes`) enforcing `budget`.
+    total_bytes: AtomicUsize,
+    /// Post-sweep `held_bytes()` recorded after the most recent GC (or restore).
+    last_gc_live_bytes: AtomicUsize,
     budget: usize,
-    /// Serializes lazy overflow directory (`d >= 1`) budget reservation &
-    /// initialization (taken at most once per 1,048,576 nodes).
-    dir_init: Mutex<()>,
+    /// Serializes lazy dense page and overflow directory (`d >= 1`) budget
+    /// reservation & initialization (taken at most once per `PAGE` nodes).
+    table_init: Mutex<()>,
     soft_limit: AtomicUsize,
     full: AtomicBool,
     gc_active: AtomicUsize,
@@ -466,8 +484,10 @@ impl Store {
             shards: (0..SHARDS).map(|_| Shard::default()).collect(),
             bytes: AtomicUsize::new(0),
             index_bytes: AtomicUsize::new(0),
+            total_bytes: AtomicUsize::new(0),
+            last_gc_live_bytes: AtomicUsize::new(0),
             budget,
-            dir_init: Mutex::new(()),
+            table_init: Mutex::new(()),
             soft_limit: AtomicUsize::new(compute_soft_limit(0, budget)),
             full: AtomicBool::new(false),
             gc_active: AtomicUsize::new(0),
@@ -521,6 +541,27 @@ impl Store {
 
     pub fn budget(&self) -> usize {
         self.budget
+    }
+
+    /// Total accounted bytes currently held by this store (node/page backing,
+    /// payloads, cached interval elements, and intern-index entries).
+    #[inline]
+    pub fn held_bytes(&self) -> usize {
+        self.total_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Bytes added to this store since the end of its last GC sweep (or since
+    /// creation/restoration if no sweep has run yet).
+    #[inline]
+    pub fn uncollected_growth_bytes(&self) -> usize {
+        self.held_bytes().saturating_sub(self.last_gc_live_bytes.load(Ordering::Relaxed))
+    }
+
+    #[inline]
+    pub(super) fn reserve_total_bytes(&self, charge: usize) -> Result<usize, ()> {
+        self.total_bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(charge).filter(|&n| n <= self.budget))
+            .map_err(|_| ())
     }
 
     pub fn stats(&self) -> StoreStats {
@@ -806,12 +847,14 @@ impl<'a> StorePin<'a> {
         if let Some(h) = candidates(&index) {
             return Ok(h);
         }
-        let size = std::mem::size_of::<OnceLock<Node>>() + body.bytes();
-        let prev = self
-            .store
-            .bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(size).filter(|&n| n <= self.store.budget));
-        let Ok(prev) = prev else {
+        let index_delta = match index.get(&exact) {
+            None => INDEX_BUCKET_BYTES,
+            Some(Ids::One(_)) => 2 * std::mem::size_of::<u64>(),
+            Some(Ids::Many(_)) => std::mem::size_of::<u64>(),
+        };
+        let node_charge = if fixed_index.is_some() { RESTORE_PROVISIONAL_SLOT + body.bytes() } else { body.bytes() };
+        let total_charge = node_charge + index_delta;
+        let Ok(prev) = self.store.reserve_total_bytes(total_charge) else {
             mark_full_hit();
             if self.store.gc_active.load(Ordering::Relaxed) > 0 {
                 self.store.gc_requested.store(true, Ordering::Release);
@@ -825,7 +868,7 @@ impl<'a> StorePin<'a> {
             None => match self.claim_index() {
                 Ok(idx) => idx,
                 Err(e) => {
-                    self.store.bytes.fetch_sub(size, Ordering::Relaxed);
+                    self.store.total_bytes.fetch_sub(total_charge, Ordering::Relaxed);
                     mark_full_hit();
                     if self.store.gc_active.load(Ordering::Relaxed) > 0 {
                         self.store.gc_requested.store(true, Ordering::Release);
@@ -836,8 +879,12 @@ impl<'a> StorePin<'a> {
                 }
             },
         };
-        let Some(page) = self.pages.get_or_init_page(i) else {
-            self.store.bytes.fetch_sub(size, Ordering::Relaxed);
+        let page = match fixed_index {
+            Some(_) => self.pages.get_or_init_page(i),
+            None => self.pages.get_dense_page(i),
+        };
+        let Some(page) = page else {
+            self.store.total_bytes.fetch_sub(total_charge, Ordering::Relaxed);
             mark_full_hit();
             self.store.full.store(true, Ordering::Relaxed);
             return Err(StoreError::Full);
@@ -848,7 +895,6 @@ impl<'a> StorePin<'a> {
         match index.get_mut(&exact) {
             None => {
                 index.insert(exact, Ids::One(i));
-                self.store.index_bytes.fetch_add(24, Ordering::Relaxed);
             }
             Some(Ids::Many(is)) => is.push(i),
             Some(ids @ Ids::One(_)) => {
@@ -856,31 +902,33 @@ impl<'a> StorePin<'a> {
                 *ids = Ids::Many(vec![j, i]);
             }
         }
+        self.store.bytes.fetch_add(node_charge, Ordering::Relaxed);
+        self.store.index_bytes.fetch_add(index_delta, Ordering::Relaxed);
         self.store.live_nodes.fetch_add(1, Ordering::Relaxed);
-        if fixed_index.is_none() && prev + size > self.store.soft_limit.load(Ordering::Relaxed) {
+        if fixed_index.is_none() && prev + total_charge > self.store.soft_limit.load(Ordering::Relaxed) {
             self.store.gc_requested.store(true, Ordering::Release);
         }
         Ok(self.store.handle_of(i))
     }
 
     /// Claim the next monotonic node index, reserving and initializing any new
-    /// overflow directory (`d >= 1`) *before* advancing `self.store.next` so a
-    /// failed directory reservation never consumes an index or leaves an
-    /// uncharged hole under concurrent insertion.
+    /// overflow directory (`d >= 1`) and dense page *before* advancing
+    /// `self.store.next` so a failed reservation never consumes an index or
+    /// leaves an uncharged hole under concurrent insertion.
     fn claim_index(&self) -> Result<u64, StoreError> {
         loop {
             let cur = self.store.next.load(Ordering::Relaxed);
             if cur >= MAX_NODES {
                 return Err(StoreError::Full);
             }
-            let d = ((cur >> PAGE_BITS) >> DIR_BITS) as usize;
-            if d == 0 || self.pages.has_overflow_dir(d) {
+            let page_idx = cur >> PAGE_BITS;
+            if self.pages.has_page(page_idx) {
                 if self.store.next.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                     return Ok(cur);
                 }
                 continue;
             }
-            if !self.reserve_overflow_dir(d) {
+            if !self.reserve_page(page_idx) {
                 return Err(StoreError::Full);
             }
         }
@@ -888,23 +936,33 @@ impl<'a> StorePin<'a> {
 
     #[cold]
     #[inline(never)]
-    fn reserve_overflow_dir(&self, d: usize) -> bool {
-        let _guard = self.store.dir_init.lock().unwrap_or_else(|e| e.into_inner());
-        if self.pages.has_overflow_dir(d) {
+    fn reserve_page(&self, page_idx: u64) -> bool {
+        let _guard = self.store.table_init.lock().unwrap_or_else(|e| e.into_inner());
+        if self.pages.has_page(page_idx) {
             return true;
         }
-        let dir_bytes = DIR * std::mem::size_of::<OnceLock<Box<Page>>>();
-        if self
-            .store
-            .bytes
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(dir_bytes).filter(|&n| n <= self.store.budget))
-            .is_err()
-        {
+        let d = (page_idx >> DIR_BITS) as usize;
+        let need_dir = d > 0 && !self.pages.has_overflow_dir(d);
+        let dir_bytes = if need_dir { DIR * std::mem::size_of::<OnceLock<Box<Page>>>() } else { 0 };
+        let page_bytes = Page::dense_backing_bytes();
+        let charge = dir_bytes + page_bytes;
+        let Ok(prev) = self.store.reserve_total_bytes(charge) else {
+            return false;
+        };
+        if need_dir && !self.pages.init_overflow_dir(d) {
+            self.store.total_bytes.fetch_sub(charge, Ordering::Relaxed);
             return false;
         }
-        if !self.pages.init_overflow_dir(d) {
-            self.store.bytes.fetch_sub(dir_bytes, Ordering::Relaxed);
+        if !self.pages.init_dense_page(page_idx) {
+            self.store.total_bytes.fetch_sub(page_bytes, Ordering::Relaxed);
+            if need_dir {
+                self.store.bytes.fetch_add(dir_bytes, Ordering::Relaxed);
+            }
             return false;
+        }
+        self.store.bytes.fetch_add(charge, Ordering::Relaxed);
+        if prev + charge > self.store.soft_limit.load(Ordering::Relaxed) {
+            self.store.gc_requested.store(true, Ordering::Release);
         }
         true
     }
@@ -960,10 +1018,7 @@ impl<'a> StorePin<'a> {
                 }
                 let len = usize::try_from(len_u128).ok()?;
                 let elem_bytes = len.checked_mul(std::mem::size_of::<u64>())?;
-                let prev = self.store.bytes.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                    cur.checked_add(elem_bytes).filter(|&n| n <= self.store.budget)
-                });
-                let Ok(prev) = prev else {
+                let Ok(prev) = self.store.reserve_total_bytes(elem_bytes) else {
                     if elem_bytes <= self.store.budget && self.store.gc_active.load(Ordering::Relaxed) > 0 {
                         self.store.gc_requested.store(true, Ordering::Release);
                     }
@@ -972,12 +1027,13 @@ impl<'a> StorePin<'a> {
                 let elems: Box<[u64]> = (*lo..=*hi).map(|i| int_handle(i).expect("interval of immediate integers")).collect();
                 match node.elems.set(elems) {
                     Ok(()) => {
+                        self.store.bytes.fetch_add(elem_bytes, Ordering::Relaxed);
                         if prev + elem_bytes > self.store.soft_limit.load(Ordering::Relaxed) {
                             self.store.gc_requested.store(true, Ordering::Release);
                         }
                     }
                     Err(_) => {
-                        self.store.bytes.fetch_sub(elem_bytes, Ordering::Relaxed);
+                        self.store.total_bytes.fetch_sub(elem_bytes, Ordering::Relaxed);
                     }
                 }
                 node.elems.get().map(Box::as_ref)

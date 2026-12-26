@@ -366,6 +366,13 @@ pub trait StoreGc<S>: Sync {
     /// wants a safepoint collection.
     fn needs_gc(&self) -> bool;
 
+    /// Whether the store holds enough uncollected allocations since its last
+    /// sweep that a process-wide `-maxmem` over-budget episode should trigger
+    /// a safepoint `SP_STORE_GC`.
+    fn should_collect_on_pressure(&self, _mem_budget: usize) -> bool {
+        false
+    }
+
     /// Permanently mark the store exhausted after a GC-backed retry still
     /// could not fit the live root set within the budget.
     fn mark_full(&self);
