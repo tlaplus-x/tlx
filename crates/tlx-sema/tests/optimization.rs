@@ -194,3 +194,76 @@ fn cleanup_does_not_make_unsupported_dead_code_acceptable() {
     let body = "VARIABLE c\nInit == c = 0\nNext == (FALSE /\\ c' = c - 1) \\/ c' = c + 1\nInv == TRUE";
     assert!(abstract_source(body, CFG).is_err());
 }
+
+#[test]
+fn reversed_and_non_target_assignments_are_rejected() {
+    for body in [
+        // Reversed Init equalities (before or after assignment)
+        "VARIABLE c\nInit == 0 = c\nNext == c' = c + 1\nInv == c >= 0",
+        "VARIABLE c\nInit == 0 = c /\\ c = 0\nNext == c' = c + 1\nInv == c >= 0",
+        "VARIABLE c\nInit == c = 0 /\\ 0 = c\nNext == c' = c + 1\nInv == c >= 0",
+        // Reversed Next equalities (unbound RHS prime or post-assignment primed RHS guard)
+        "VARIABLE c\nInit == c = 0\nNext == (0 = c') \\/ UNCHANGED c\nInv == c >= 0",
+        "VARIABLE c\nInit == c = 0\nNext == (c + 1 = c') \\/ UNCHANGED c\nInv == c >= 0",
+        "VARIABLE c\nInit == c = 0\nNext == (c = c') \\/ UNCHANGED c\nInv == c >= 0",
+        "VARIABLE c\nInit == c = 0\nNext == (c' = 0 /\\ 0 = c') \\/ UNCHANGED c\nInv == c >= 0",
+        // 1+-ary operator applications returning assignment / UNCHANGED targets
+        "VARIABLE c\nId(a) == a\nInit == Id(c) = 0\nNext == c' = c + 1\nInv == c >= 0",
+        "VARIABLE c\nId(a) == a\nAlias == Id(c)\nInit == Alias = 0\nNext == c' = c + 1\nInv == c >= 0",
+        "VARIABLE c\nAlias == c\nPick(a) == Alias\nInit == Pick(0) = 0\nNext == c' = c + 1\nInv == c >= 0",
+        "VARIABLE c\nInit == LET Id(a) == a IN Id(c) = 0\nNext == c' = c + 1\nInv == c >= 0",
+        "VARIABLE c\nId(a) == a\nInitStep(x) == x = 0\nInit == InitStep(Id(c))\nNext == c' = c + 1\nInv == c >= 0",
+        "VARIABLE c\nId(a) == a\nInit == c = 0\nNext == Id(c') = c + 1 \\/ UNCHANGED c\nInv == c >= 0",
+        "VARIABLE c\nId(a) == a\nInit == c = 0\nNext == (Id(c))' = c + 1 \\/ UNCHANGED c\nInv == c >= 0",
+        "VARIABLE c\nPick(a) == a'\nInit == c = 0\nNext == Pick(c) = c + 1 \\/ UNCHANGED c\nInv == c >= 0",
+        "VARIABLE c\nId(a) == a\nStep(x) == x' = x + 1\nInit == c = 0\nNext == Step(Id(c)) \\/ UNCHANGED c\nInv == c >= 0",
+        "VARIABLE c\nInit == c = 0\nNext == (LET Id(a) == a IN Id(c') = c + 1) \\/ UNCHANGED c\nInv == c >= 0",
+        "VARIABLE c\nId(a) == a\nInit == c = 0\nNext == UNCHANGED Id(c)\nInv == c >= 0",
+        "VARIABLES c, d\nPair(a, b) == <<a, b>>\nInit == c = 0 /\\ d = 0\nNext == UNCHANGED Pair(c, d)\nInv == c >= 0",
+        "VARIABLES c, d\nId(a) == a\nInit == c = 0 /\\ d = 0\nNext == UNCHANGED <<Id(c), d>>\nInv == c >= 0",
+        "VARIABLE c\nId(a) == a\nKeep(x) == UNCHANGED x\nInit == c = 0\nNext == Keep(Id(c))\nInv == c >= 0",
+        "VARIABLES c, d\nInit == c = 0 /\\ d = 0\nNext == UNCHANGED (LET Pair(a, b) == <<a, b>> IN Pair(c, d))\nInv == c >= 0",
+    ] {
+        let error = abstract_source(body, CFG).unwrap_err();
+        assert!(error.span.is_some(), "{body}: {error:?}");
+    }
+
+    // Explicit TLCEval wrappers cannot act as assignment targets, UNCHANGED frames, or action wrappers.
+    for body in [
+        "VARIABLE c\nInit == TLCEval(c) = 0\nNext == c' = c + 1\nInv == c >= 0",
+        "VARIABLE c\nInit == c = 0\nNext == TLCEval(c') = c + 1 \\/ UNCHANGED c\nInv == c >= 0",
+        "VARIABLE c\nInit == c = 0\nNext == (TLCEval(c))' = c + 1 \\/ UNCHANGED c\nInv == c >= 0",
+        "VARIABLE c\nInit == c = 0\nNext == UNCHANGED TLCEval(c)\nInv == c >= 0",
+        "VARIABLE c\nInit == c = 0\nNext == TLCEval(c' = c + 1) \\/ UNCHANGED c\nInv == c >= 0",
+    ] {
+        let dir = tlx_testkit::TempDir::new("optimization-tlceval");
+        let path = dir.write("Counter.tla", &format!("---- MODULE Counter ----\nEXTENDS Naturals, TLC\n{body}\n====\n"));
+        let mut program = Program::load(&path, &[]).unwrap();
+        let error = optimize_model(&mut program, &parse_cfg(CFG).unwrap()).unwrap_err();
+        assert!(error.span.is_some(), "{body}: {error:?}");
+    }
+}
+
+#[test]
+fn valid_target_aliases_call_by_name_helpers_and_value_id_calls_still_optimize() {
+    for body in [
+        // 0-ary Init and target aliases
+        "VARIABLE c\nZeroAryInit == c = 0\nTarget == c'\nVars == <<c>>\nInit == ZeroAryInit\nNext == Target = c + 1 \\/ UNCHANGED Vars\nInv == c <= 3",
+        "VARIABLE c\nInitVar == c\nVarAlias == c\nInit == InitVar = 0\nNext == VarAlias' = c + 1 \\/ UNCHANGED c\nInv == c <= 3",
+        // Call-by-name action helpers (top-level and LET)
+        "VARIABLE c\nInitStep(x) == x = 0\nStep(x) == x' = x + 1\nInit == InitStep(c)\nNext == Step(c) \\/ UNCHANGED c\nInv == c <= 3",
+        "VARIABLE c\nInit == LET Alias == c IN Alias = 0\nNext == (LET Step(x) == x' = x + 1 IN Step(c)) \\/ UNCHANGED c\nInv == c <= 3",
+        // LET-wrapped single targets and LET-bound 0-ary targets
+        "VARIABLE c\nInit == c = 0\nNext == (LET Target == c' IN Target = c + 1) \\/ UNCHANGED (LET a == 1 IN c)\nInv == c <= 3",
+        "VARIABLE c\nInit == c = 0\nNext == (LET a == 1 IN c)' = c + 1 \\/ (LET a == 1 IN c') = 0\nInv == c <= 3",
+        // 0-ary tuple UNCHANGED, LET tuple UNCHANGED frames, and call-by-name UNCHANGED helper
+        "VARIABLES c, d\nVars == <<c, d>>\nKeep(x) == UNCHANGED x\nInit == c = 0 /\\ d = 0\nNext == (c' = c + 1 /\\ UNCHANGED d) \\/ UNCHANGED Vars \\/ Keep(<<c, d>>)\nInv == c <= 3",
+        "VARIABLES c, d\nInit == c = 0 /\\ d = 0\nNext == (c' = c + 1 /\\ UNCHANGED d) \\/ UNCHANGED (LET pair == <<c, d>> IN pair) \\/ UNCHANGED (LET a == 1 IN <<c, d>>)\nInv == c <= 3",
+        // 1-ary Id(x) == x remains valid in value/read positions (RHS, guards, invariants)
+        "VARIABLE c\nId(a) == a\nInit == c = Id(0)\nNext == (Id(c) < 3 /\\ c' = Id(c) + 1) \\/ (3 <= Id(c) /\\ c' = Id(c)) \\/ (0 = c /\\ c' = 0)\nInv == Id(c) <= 3",
+    ] {
+        let a = abstract_source(body, CFG).unwrap_or_else(|e| panic!("expected Ok for:\n{body}\ngot: {e:?}"));
+        assert!(a.report.contains("domain 0..4"), "{body}:\n{}", a.report);
+        assert!(a.certificate.is_some(), "{body}: missing certificate");
+    }
+}

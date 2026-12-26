@@ -36,8 +36,9 @@ use crate::{
 
 pub(in crate::optimize::phase) use folds::{classify_ac_op, is_chooses_first_lambda, AcOpKind};
 pub use folds::{classify_ac_op_body, match_rec_fold_let};
+pub(in crate::optimize) use helpers::block_non_target;
 pub(in crate::optimize::phase) use helpers::{
-    block_non_target, block_unchanged_tuple, desugar_except_at, exact_tuple_arity, lookup_resolved_root, opaque_recursive_def_vars,
+    block_unchanged_tuple, desugar_except_at, exact_tuple_arity, lookup_resolved_root, opaque_recursive_def_vars,
 };
 use rec::ActiveRec;
 pub(in crate::optimize::phase) use rec::RecOpKind;

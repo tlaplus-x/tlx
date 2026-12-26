@@ -10,7 +10,7 @@ use crate::hir::*;
 use crate::Program;
 
 use super::ir::*;
-use super::phase::flatten_conjuncts;
+use super::phase::{block_non_target, flatten_conjuncts, unwrap_tlc_eval};
 use super::Diagnostic;
 
 pub(super) fn lower(program: &mut Program, cfg: &Config) -> Result<Model, Diagnostic> {
@@ -76,12 +76,11 @@ pub(super) fn lower(program: &mut Program, cfg: &Config) -> Result<Model, Diagno
     flatten_conjuncts(&init, &mut conjuncts);
     for e in conjuncts {
         if let Some((B::Eq, [left, right])) = binary(e) {
-            let (var, value) = match (&*left.kind, &*right.kind) {
-                (ExprKind::Var(v), _) => (v.idx(), natural(right)?),
-                (_, ExprKind::Var(v)) => (v.idx(), natural(left)?),
-                _ => return Err(Diagnostic::at(e.span, "Init requires scalar variable = natural assignments")),
+            let ExprKind::Var(v) = &*left.kind else {
+                return Err(Diagnostic::at(e.span, "Init requires scalar variable = natural assignments"));
             };
-            if initial[var].replace(value).is_some() {
+            let value = natural(right)?;
+            if initial[v.idx()].replace(value).is_some() {
                 return Err(Diagnostic::at(e.span, "duplicate initialization"));
             }
         } else if !matches!(&*e.kind, ExprKind::Bool(true)) {
@@ -168,12 +167,17 @@ impl Expander<'_> {
                         let DefKind::Op(body) = &def.kind else {
                             return Err(Diagnostic::at(e.span, "unsupported function or unresolved definition"));
                         };
+                        let is_nullary = args.is_empty();
                         let mut bound = env.clone();
                         bound.extend(def.params.iter().copied().zip(args));
                         self.stack.push(*d);
                         let result = self.expand(body, &bound, depth + 1);
                         self.stack.pop();
-                        result
+                        if is_nullary {
+                            result
+                        } else {
+                            result.map(block_non_target)
+                        }
                     }
                     _ => Err(Diagnostic::at(e.span, "operator constants and higher-order parameters require effect summaries")),
                 }
@@ -206,6 +210,7 @@ fn binary(e: &Expr) -> Option<(B, &[Expr; 2])> {
 }
 
 fn natural(e: &Expr) -> Result<u32, Diagnostic> {
+    let e = unwrap_tlc_eval(e);
     match &*e.kind {
         ExprKind::Num(n) if (0..=i128::from(i32::MAX)).contains(n) => Ok(*n as u32),
         _ => Err(Diagnostic::at(e.span, "expected a configured natural literal within the backend integer range")),
@@ -242,27 +247,28 @@ fn action(e: &Expr, n: usize) -> Result<Action, Diagnostic> {
                 Ok(())
             }
         };
-        if let Some((B::Eq, [left, right])) = binary(term).filter(|(_, [a, b])| primed_var(a).is_some() || primed_var(b).is_some()) {
-            let (var, rhs) = match primed_var(left) {
-                Some(var) => (var, right),
-                None => (primed_var(right).expect("filtered primed variable"), left),
-            };
-            let update =
-                match &*rhs.kind {
-                    ExprKind::Num(0) => Update::Reset,
-                    ExprKind::Var(v) if v.idx() == var => Update::Keep,
-                    _ => match binary(rhs) {
-                        Some((B::Plus, [a, b]))
-                            if matches!(&*a.kind, ExprKind::Var(v) if v.idx() == var) && matches!(&*b.kind, ExprKind::Num(1)) =>
-                        {
-                            Update::Increment
-                        }
-                        _ => return Err(Diagnostic::at(
+        if let Some((var, right)) =
+            binary(term).filter(|(op, _)| *op == B::Eq).and_then(|(_, [left, right])| Some((primed_var(left)?, right)))
+        {
+            let rhs = unwrap_tlc_eval(right);
+            let update = match &*rhs.kind {
+                ExprKind::Num(0) => Update::Reset,
+                ExprKind::Var(v) if v.idx() == var => Update::Keep,
+                _ => match binary(rhs) {
+                    Some((B::Plus, [a, b]))
+                        if matches!(&*unwrap_tlc_eval(a).kind, ExprKind::Var(v) if v.idx() == var)
+                            && matches!(&*unwrap_tlc_eval(b).kind, ExprKind::Num(1)) =>
+                    {
+                        Update::Increment
+                    }
+                    _ => {
+                        return Err(Diagnostic::at(
                             rhs.span,
                             "counter update must keep, reset to zero, or increment itself by one; copies and decrements are unsupported",
-                        )),
-                    },
-                };
+                        ));
+                    }
+                },
+            };
             assign(var, update)?;
         } else if let ExprKind::Builtin { op: B::Unchanged, args } = &*term.kind {
             let [arg] = args.as_slice() else { return Err(Diagnostic::at(term.span, "malformed UNCHANGED")) };
@@ -286,6 +292,7 @@ fn action(e: &Expr, n: usize) -> Result<Action, Diagnostic> {
 }
 
 fn predicate(e: &Expr) -> Result<Predicate, Diagnostic> {
+    let e = unwrap_tlc_eval(e);
     let result = match &*e.kind {
         ExprKind::Bool(b) => Predicate::Bool(*b),
         ExprKind::And(es) => Predicate::And(es.iter().map(predicate).collect::<Result<_, _>>()?),
@@ -310,7 +317,7 @@ fn predicate(e: &Expr) -> Result<Predicate, Diagnostic> {
                 B::Ge => Comparison::Ge,
                 _ => return Err(Diagnostic::at(e.span, "unsupported observation operator")),
             };
-            match (&*a.kind, &*b.kind) {
+            match (&*unwrap_tlc_eval(a).kind, &*unwrap_tlc_eval(b).kind) {
                 (ExprKind::Var(v), _) => Predicate::Compare { var: v.idx(), op, value: natural(b)? },
                 (_, ExprKind::Var(v)) => Predicate::Compare { var: v.idx(), op: op.reverse(), value: natural(a)? },
                 _ => Predicate::Bool(op.test(u64::from(natural(a)?), u64::from(natural(b)?))),
