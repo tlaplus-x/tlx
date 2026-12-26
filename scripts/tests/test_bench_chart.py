@@ -131,10 +131,11 @@ class BenchmarkChartTest(unittest.TestCase):
             'serif', 'id="pat-rss"', 'id="pat-opt"', '(a) ', '(b) ',
         ):
             self.assertIn(token, committed)
-        ratios = re.findall(r'class="val-(?:wall|rss)">([^<]+)</text>', committed)
+        ratios = re.findall(r'class="val-(?:wall|rss)">([^<]+)(?:<tspan[^>]*>[^<]*</tspan>)?</text>', committed)
         self.assertEqual(len(ratios), 8, f'expected 8 wall/RSS medians in {performance_doc.CHART_PATH}, got {ratios}')
+        cold_ratios = re.findall(r'class="val-wall">[^<]+<tspan[^>]*>\s*\(cold ([^)]+)\)</tspan></text>', committed)
         readme = (ROOT / 'README.md').read_text(encoding='utf-8')
-        for ratio in ratios:
+        for ratio in ratios + cold_ratios:
             self.assertIn(ratio, readme, f'README.md missing headline ratio {ratio} from {performance_doc.CHART_PATH}')
         self.assertNotIn('Compiled', committed)
         self.assertNotIn('Recorded optimization', committed)
@@ -160,6 +161,8 @@ class BenchmarkChartTest(unittest.TestCase):
             ('corpus', 'SA5.4XLARGE32', 'default', 1): [
                 {'model': 'A/One', 'wall_ratio': 6.0, 'rss_ratio': 5.0, 'reduced': False},
                 {'model': 'B/Two', 'wall_ratio': 12.0, 'rss_ratio': 6.0, 'reduced': False},
+                # Unmatched 1w-only cold entry must not skew the paired 1w/16w cohort median.
+                {'model': 'C/Only1w', 'wall_ratio': 100.0, 'rss_ratio': 6.0, 'reduced': False},
             ],
         }
         with_cold = chart.render_svg(groups, cold_groups=cold_groups)

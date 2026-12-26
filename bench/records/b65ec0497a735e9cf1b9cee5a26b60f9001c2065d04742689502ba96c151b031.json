@@ -1,0 +1,181 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "9da588d29b67b2bb9b999e4976c4b522c17e10d5197135c851c0d24eb0564889",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "ewd998/EWD998ChanID_export",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "cold",
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": null,
+    "category": [
+      "corpus"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": "cold"
+    },
+    "content_digest": "9da588d29b67b2bb9b999e4976c4b522c17e10d5197135c851c0d24eb0564889",
+    "counts": {
+      "depth": 6,
+      "distinct": 1775932,
+      "generated": 4073750,
+      "result": "error"
+    },
+    "date": "2026-12-26 22:26:51",
+    "id": "b6748f60f671acc822fc76d2",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 336.459,
+      "instructions": 2749277712528,
+      "rss_mib": 29199.3,
+      "wall_s": 335.248
+    },
+    "mode": "default",
+    "model": "ewd998/EWD998ChanID_export",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/cold-ff535c76-s6of8.json/runs/medium:ewd998/EWD998ChanID_export:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/b65ec0497a735e9cf1b9cee5a26b60f9001c2065d04742689502ba96c151b031.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "9da588d29b67b2bb9b999e4976c4b522c17e10d5197135c851c0d24eb0564889",
+      "count_problems": [],
+      "cpu": [
+        333.998,
+        336.459,
+        336.856
+      ],
+      "depth": 6,
+      "distinct": 1775932,
+      "env": null,
+      "generated": 4073750,
+      "instructions": [
+        2748269220745,
+        2749371515940,
+        2749277712528
+      ],
+      "load": [
+        5.62,
+        1.0
+      ],
+      "median": 335.248,
+      "min": 332.841,
+      "mode": "default",
+      "model": "ewd998/EWD998ChanID_export",
+      "result": "error",
+      "rss_mib": [
+        29187.2,
+        29199.3,
+        29203.6
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 333.998,
+          "depth": 6,
+          "distinct": 1776215,
+          "error": "Error: The search stopped: out of memory: the process holds 29158 MiB, within 2048 MiB of the 31205 MiB it can have, past its budget of 15602 MiB (-maxmem); what it cannot write to disk (the representatives' candidates of a wide level, say) grew past the budget: rerun with more memory\n4074612 states generated, 1776215 distinct states found, 1695371 states left on queue.\nThe depth of the complete state graph search is 6.\nFinished in 05min 32s at (2026-12-26 22:36:47)\n",
+          "generated": 4074612,
+          "maxrss_mib": 29187.2,
+          "optimizations": [],
+          "result": "error",
+          "wall_s": 332.841
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 336.459,
+          "depth": 6,
+          "distinct": 1776056,
+          "error": "Error: The search stopped: out of memory: the process holds 29158 MiB, within 2048 MiB of the 31205 MiB it can have, past its budget of 15602 MiB (-maxmem); what it cannot write to disk (the representatives' candidates of a wide level, say) grew past the budget: rerun with more memory\n4074182 states generated, 1776056 distinct states found, 1695220 states left on queue.\nThe depth of the complete state graph search is 6.\nFinished in 05min 35s at (2026-12-26 22:42:23)\n",
+          "generated": 4074182,
+          "maxrss_mib": 29199.3,
+          "optimizations": [],
+          "result": "error",
+          "wall_s": 335.248
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 336.856,
+          "depth": 6,
+          "distinct": 1775932,
+          "error": "Error: The search stopped: out of memory: the process holds 29162 MiB, within 2048 MiB of the 31205 MiB it can have, past its budget of 15602 MiB (-maxmem); what it cannot write to disk (the representatives' candidates of a wide level, say) grew past the budget: rerun with more memory\n4073750 states generated, 1775932 distinct states found, 1695104 states left on queue.\nThe depth of the complete state graph search is 6.\nFinished in 05min 35s at (2026-12-26 22:47:58)\n",
+          "generated": 4073750,
+          "maxrss_mib": 29203.6,
+          "optimizations": [],
+          "result": "error",
+          "wall_s": 335.633
+        }
+      ],
+      "tier": "medium",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "variant": "cold",
+      "walls": [
+        332.841,
+        335.248,
+        335.633
+      ],
+      "warmups": [],
+      "workers": 1
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        333.998,
+        336.459,
+        336.856
+      ],
+      "wall_s": [
+        332.841,
+        335.248,
+        335.633
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}

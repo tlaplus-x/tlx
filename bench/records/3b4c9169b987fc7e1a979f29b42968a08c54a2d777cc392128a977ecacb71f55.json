@@ -1,0 +1,178 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "0325431998d56ebf63f8f919d25f03dc6b374436b23457ebefb98f04c55b5fe7",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "ext/mongo/MCOrderedTicketSemaphore",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "cold",
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "23bf3ba772a481ec2e1ba08e",
+    "category": [
+      "external"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": "cold"
+    },
+    "content_digest": "0325431998d56ebf63f8f919d25f03dc6b374436b23457ebefb98f04c55b5fe7",
+    "counts": {
+      "depth": 19,
+      "distinct": 139427,
+      "generated": 894938,
+      "result": "success"
+    },
+    "date": "2026-12-26 22:26:51",
+    "id": "1b418e5557e245445ede53fc",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 2.74,
+      "instructions": 28448676556,
+      "rss_mib": 131.8,
+      "wall_s": 2.66
+    },
+    "mode": "default",
+    "model": "ext/mongo/MCOrderedTicketSemaphore",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/cold-ff535c76-s6of8.json/runs/small:ext/mongo/MCOrderedTicketSemaphore:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/3b4c9169b987fc7e1a979f29b42968a08c54a2d777cc392128a977ecacb71f55.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "category": [
+        "external"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "0325431998d56ebf63f8f919d25f03dc6b374436b23457ebefb98f04c55b5fe7",
+      "count_problems": [],
+      "cpu": [
+        2.753,
+        2.74,
+        2.685
+      ],
+      "depth": 19,
+      "distinct": 139427,
+      "env": null,
+      "generated": 894938,
+      "instructions": [
+        28513342175,
+        28448676556,
+        28056172007
+      ],
+      "load": [
+        3.29,
+        3.11
+      ],
+      "median": 2.66,
+      "min": 2.601,
+      "mode": "default",
+      "model": "ext/mongo/MCOrderedTicketSemaphore",
+      "result": "success",
+      "rss_mib": [
+        131.8,
+        134.0,
+        129.8
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 2.753,
+          "depth": 19,
+          "distinct": 139427,
+          "generated": 894938,
+          "maxrss_mib": 131.8,
+          "optimizations": [],
+          "result": "success",
+          "wall_s": 2.673
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 2.74,
+          "depth": 19,
+          "distinct": 139427,
+          "generated": 894938,
+          "maxrss_mib": 134.0,
+          "optimizations": [],
+          "result": "success",
+          "wall_s": 2.66
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 2.685,
+          "depth": 19,
+          "distinct": 139427,
+          "generated": 894938,
+          "maxrss_mib": 129.8,
+          "optimizations": [],
+          "result": "success",
+          "wall_s": 2.601
+        }
+      ],
+      "tier": "small",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "variant": "cold",
+      "walls": [
+        2.673,
+        2.66,
+        2.601
+      ],
+      "warmups": [],
+      "workers": 1
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        2.753,
+        2.74,
+        2.685
+      ],
+      "wall_s": [
+        2.673,
+        2.66,
+        2.601
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}

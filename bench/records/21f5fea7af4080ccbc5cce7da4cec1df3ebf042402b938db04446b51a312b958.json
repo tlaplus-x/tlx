@@ -1,0 +1,143 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "3580ea4ac73db57eedd5139bafa444c8b78a25a26094a926fbf785b9bb463dbb",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "byzpaxos/BPConProof",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "cold",
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": null,
+    "category": [
+      "corpus",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": "cold"
+    },
+    "content_digest": "3580ea4ac73db57eedd5139bafa444c8b78a25a26094a926fbf785b9bb463dbb",
+    "counts": {
+      "depth": null,
+      "distinct": null,
+      "generated": null,
+      "result": "skipped"
+    },
+    "date": "2026-12-26 22:01:29",
+    "id": "0cb415dd8c90521754089b29",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.009,
+      "instructions": null,
+      "rss_mib": 61.0,
+      "wall_s": 1800
+    },
+    "mode": "default",
+    "model": "byzpaxos/BPConProof",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/cold-ff535c76-s4of8.json/runs/large:byzpaxos/BPConProof:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 1,
+        "requested": 3
+      },
+      "source": "bench/records/21f5fea7af4080ccbc5cce7da4cec1df3ebf042402b938db04446b51a312b958.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "completed_samples": 1,
+      "content_digest": "3580ea4ac73db57eedd5139bafa444c8b78a25a26094a926fbf785b9bb463dbb",
+      "count_problems": [],
+      "cpu": [
+        0.009
+      ],
+      "depth": null,
+      "distinct": null,
+      "env": null,
+      "generated": null,
+      "instructions": [
+        null
+      ],
+      "load": [
+        1.0,
+        16.26
+      ],
+      "median": 1800,
+      "min": 1800,
+      "mode": "default",
+      "model": "byzpaxos/BPConProof",
+      "result": "skipped",
+      "rss_mib": [
+        61.0
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.009,
+          "maxrss_mib": 61.0,
+          "result": "timeout",
+          "wall_s": 1800
+        }
+      ],
+      "skipped": "sample timeout",
+      "tier": "large",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "variant": "cold",
+      "walls": [
+        1800
+      ],
+      "warmups": [],
+      "workers": 16
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.009
+      ],
+      "wall_s": [
+        1800
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

@@ -17,7 +17,7 @@
   },
   "measurement": {
     "aggregation": "median",
-    "baseline": null,
+    "baseline": "c485dfa0634023f17938ff1e",
     "category": [
       "corpus",
       "trace-validation"

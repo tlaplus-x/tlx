@@ -1,0 +1,225 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "430b609daf64aa4a524e122fba3996d0610c016961dfd8bf60da4d089a4183c0",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "transaction_commit/PaxosCommit",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "74edeed1d32951534ea71bd6",
+    "category": [
+      "corpus"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "430b609daf64aa4a524e122fba3996d0610c016961dfd8bf60da4d089a4183c0",
+    "counts": {
+      "depth": 28,
+      "distinct": 119992,
+      "generated": 1545109,
+      "result": "success"
+    },
+    "date": "2026-12-27 20:29:56",
+    "evaluations": 2519831,
+    "fully_native": 2519831,
+    "host_calls": 0,
+    "host_s": 0,
+    "host_time_share": 0.0,
+    "id": "c7e3f1632e64962c7682d682",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.86,
+      "instructions": 8747663899,
+      "rss_mib": 62.6,
+      "wall_s": 0.861
+    },
+    "mode": "default",
+    "model": "transaction_commit/PaxosCommit",
+    "native_share": 1.0,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/warm-ff535c76-s3of7.json/runs/medium:transaction_commit/PaxosCommit:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/b1076d2927137a4fba6b0b6eeeeb4fe9f7fe752aecf405ca34017489fbb1be25.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "430b609daf64aa4a524e122fba3996d0610c016961dfd8bf60da4d089a4183c0",
+      "count_problems": [],
+      "cpu": [
+        0.86,
+        0.86,
+        0.861
+      ],
+      "depth": 28,
+      "distinct": 119992,
+      "env": null,
+      "generated": 1545109,
+      "instructions": [
+        8747404668,
+        8749533715,
+        8747663899
+      ],
+      "load": [
+        1.79,
+        1.72
+      ],
+      "median": 0.861,
+      "min": 0.859,
+      "mode": "default",
+      "model": "transaction_commit/PaxosCommit",
+      "native_coverage": {
+        "diagnostic": true,
+        "evaluations": 2519831,
+        "fully_native": 2519831,
+        "host_calls": 0,
+        "host_time_s": 0,
+        "host_time_share": 0.0,
+        "native_share": 1.0,
+        "search_thread_s_est": 1.207709
+      },
+      "result": "success",
+      "rss_mib": [
+        62.6,
+        62.6,
+        62.2
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.86,
+          "depth": 28,
+          "distinct": 119992,
+          "generated": 1545109,
+          "maxrss_mib": 62.6,
+          "optimizations": [
+            "symmetry Permutations(RM) x Permutations(Acceptor) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.87
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.86,
+          "depth": 28,
+          "distinct": 119992,
+          "generated": 1545109,
+          "maxrss_mib": 62.6,
+          "optimizations": [
+            "symmetry Permutations(RM) x Permutations(Acceptor) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.859
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.861,
+          "depth": 28,
+          "distinct": 119992,
+          "generated": 1545109,
+          "maxrss_mib": 62.2,
+          "optimizations": [
+            "symmetry Permutations(RM) x Permutations(Acceptor) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.861
+        }
+      ],
+      "tier": "medium",
+      "tlc_1w_s": 138.3,
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        0.87,
+        0.859,
+        0.861
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 2.386,
+          "depth": 28,
+          "distinct": 119992,
+          "generated": 1545109,
+          "maxrss_mib": 105.1,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 2519831,
+            "fully_native": 2519831,
+            "host_calls": 0,
+            "host_time_s": 0,
+            "host_time_share": 0.0,
+            "native_share": 1.0,
+            "search_thread_s_est": 1.207709
+          },
+          "optimizations": [
+            "symmetry Permutations(RM) x Permutations(Acceptor) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 2.399
+        }
+      ],
+      "workers": 1
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.86,
+        0.86,
+        0.861
+      ],
+      "wall_s": [
+        0.87,
+        0.859,
+        0.861
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 1.207709,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}

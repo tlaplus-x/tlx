@@ -1,0 +1,178 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "a755ebfc0c8551b8a2fa6c30aad81a067abbcaaa4c29fc20dd2e0ce1f5198050",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "cold",
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "cb0ba9546379fef15731fca5",
+    "category": [
+      "corpus"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": "cold"
+    },
+    "content_digest": "a755ebfc0c8551b8a2fa6c30aad81a067abbcaaa4c29fc20dd2e0ce1f5198050",
+    "counts": {
+      "depth": 0,
+      "distinct": 0,
+      "generated": 0,
+      "result": "success"
+    },
+    "date": "2026-12-26 22:26:51",
+    "id": "2d9d5ea38a83079e5c14cc3c",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.02,
+      "instructions": 62784956,
+      "rss_mib": 60.6,
+      "wall_s": 0.02
+    },
+    "mode": "default",
+    "model": "CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/cold-ff535c76-s6of8.json/runs/small:CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/998cf3f0c050054133e1d11f583d15ec682a42db9e6baf63cad01775359f0e22.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "a755ebfc0c8551b8a2fa6c30aad81a067abbcaaa4c29fc20dd2e0ce1f5198050",
+      "count_problems": [],
+      "cpu": [
+        0.02,
+        0.02,
+        0.019
+      ],
+      "depth": 0,
+      "distinct": 0,
+      "env": null,
+      "generated": 0,
+      "instructions": [
+        62786005,
+        62784956,
+        62784632
+      ],
+      "load": [
+        2.58,
+        2.58
+      ],
+      "median": 0.02,
+      "min": 0.019,
+      "mode": "default",
+      "model": "CarTalkPuzzle/CarTalkPuzzle.toolbox/Model_1/MC",
+      "result": "success",
+      "rss_mib": [
+        60.6,
+        60.6,
+        60.6
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.02,
+          "depth": 0,
+          "distinct": 0,
+          "generated": 0,
+          "maxrss_mib": 60.6,
+          "optimizations": [],
+          "result": "success",
+          "wall_s": 0.021
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.02,
+          "depth": 0,
+          "distinct": 0,
+          "generated": 0,
+          "maxrss_mib": 60.6,
+          "optimizations": [],
+          "result": "success",
+          "wall_s": 0.02
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.019,
+          "depth": 0,
+          "distinct": 0,
+          "generated": 0,
+          "maxrss_mib": 60.6,
+          "optimizations": [],
+          "result": "success",
+          "wall_s": 0.019
+        }
+      ],
+      "tier": "small",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "variant": "cold",
+      "walls": [
+        0.021,
+        0.02,
+        0.019
+      ],
+      "warmups": [],
+      "workers": 1
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.02,
+        0.02,
+        0.019
+      ],
+      "wall_s": [
+        0.021,
+        0.02,
+        0.019
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}

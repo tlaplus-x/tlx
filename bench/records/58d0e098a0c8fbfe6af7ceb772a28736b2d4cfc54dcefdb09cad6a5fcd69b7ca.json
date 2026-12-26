@@ -1,0 +1,187 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "d16377d8e05a3d7724276c9880e8d6b98bb5e6963a2b1e60b4e1281c25402310",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "SlushProtocol/SlushMedium",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "cold",
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "3ffdf26e015674f3a6a4c43e",
+    "category": [
+      "corpus"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": "cold"
+    },
+    "content_digest": "d16377d8e05a3d7724276c9880e8d6b98bb5e6963a2b1e60b4e1281c25402310",
+    "counts": {
+      "depth": 90,
+      "distinct": 1567400,
+      "generated": 7463735,
+      "result": "success"
+    },
+    "date": "2026-12-26 22:02:53",
+    "id": "9280314305138ca3593426d6",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 3.836,
+      "instructions": 28295674962,
+      "rss_mib": 148.3,
+      "wall_s": 3.053
+    },
+    "mode": "default",
+    "model": "SlushProtocol/SlushMedium",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/cold-ff535c76-s5of8.json/runs/medium:SlushProtocol/SlushMedium:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/58d0e098a0c8fbfe6af7ceb772a28736b2d4cfc54dcefdb09cad6a5fcd69b7ca.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "d16377d8e05a3d7724276c9880e8d6b98bb5e6963a2b1e60b4e1281c25402310",
+      "count_problems": [],
+      "cpu": [
+        3.84,
+        3.831,
+        3.836
+      ],
+      "depth": 90,
+      "distinct": 1567400,
+      "env": null,
+      "generated": 7463735,
+      "instructions": [
+        28295674962,
+        28286822649,
+        28298604910
+      ],
+      "load": [
+        1.92,
+        1.85
+      ],
+      "median": 3.053,
+      "min": 3.049,
+      "mode": "default",
+      "model": "SlushProtocol/SlushMedium",
+      "result": "success",
+      "rss_mib": [
+        149.4,
+        148.3,
+        145.5
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 3.84,
+          "depth": 90,
+          "distinct": 1567400,
+          "generated": 7463735,
+          "maxrss_mib": 149.4,
+          "optimizations": [
+            "tau-confluence-prioritization (ExecuteSlushLoop (x3); certificate generated; safety checks only)",
+            "composed with symmetry Aut(Node, SlushLoopProcess, SlushQueryProcess; order 6)"
+          ],
+          "result": "success",
+          "wall_s": 3.053
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 3.831,
+          "depth": 90,
+          "distinct": 1567400,
+          "generated": 7463735,
+          "maxrss_mib": 148.3,
+          "optimizations": [
+            "tau-confluence-prioritization (ExecuteSlushLoop (x3); certificate generated; safety checks only)",
+            "composed with symmetry Aut(Node, SlushLoopProcess, SlushQueryProcess; order 6)"
+          ],
+          "result": "success",
+          "wall_s": 3.049
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 3.836,
+          "depth": 90,
+          "distinct": 1567400,
+          "generated": 7463735,
+          "maxrss_mib": 145.5,
+          "optimizations": [
+            "tau-confluence-prioritization (ExecuteSlushLoop (x3); certificate generated; safety checks only)",
+            "composed with symmetry Aut(Node, SlushLoopProcess, SlushQueryProcess; order 6)"
+          ],
+          "result": "success",
+          "wall_s": 3.053
+        }
+      ],
+      "tier": "medium",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "variant": "cold",
+      "walls": [
+        3.053,
+        3.049,
+        3.053
+      ],
+      "warmups": [],
+      "workers": 1
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        3.84,
+        3.831,
+        3.836
+      ],
+      "wall_s": [
+        3.053,
+        3.049,
+        3.053
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}

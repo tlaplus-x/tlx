@@ -12,37 +12,50 @@ from benchmarking.baselines import historical_match
 from benchmarking.records import COMPLETE, exit_ok
 
 
-def _eligible_common(r):
-    if r['provenance'].get('count_problems'):
-        return False
+def _lane_common(r):
+    """Whether `r` is a non-diagnostic, unloaded tlx measurement that ran the model."""
     if 'diagnostic' in r.get('category', []):
         return False
+    raw = r.get('raw_result') or {}
+    if raw.get('result') == 'skipped' and raw.get('skipped') == 'deadline':
+        return False
     c = r.get('configuration', {})
+    return (r.get('tool') != 'tlc' and bool(r.get('revision'))
+            and not c.get('hogs') and not any((c.get('env') or {}).values()))
+
+
+def _warm_lane(r):
+    c = r.get('configuration', {})
+    return _lane_common(r) and c.get('variant') in (None, '', 'new', 'after', 'fix')
+
+
+def _cold_lane(r):
+    c = r.get('configuration', {})
+    cache = (r.get('provenance') or {}).get('cache') or {}
+    return _lane_common(r) and c.get('variant') == 'cold' and cache.get('mode') == 'cold-per-sample'
+
+
+def _eligible_common(r):
+    if not _lane_common(r):
+        return False
+    if r['provenance'].get('count_problems'):
+        return False
     repetitions = r['provenance'].get('repetitions')
     if repetitions and repetitions['completed'] < repetitions['requested']:
         return False
     sample_results = r['provenance'].get('sample_results')
     if sample_results and any(not exit_ok(e.get('result'), e.get('exit')) for e in sample_results):
         return False
-    return (r.get('tool') != 'tlc' and r['revision'] and r['counts']['result'] in COMPLETE
-            and r['metrics']['wall_s'] and not c.get('hogs')
-            and not any((c.get('env') or {}).values()))
+    return bool(r['counts']['result'] in COMPLETE and r['metrics']['wall_s'])
 
 
 def eligible(r):
-    c = r.get('configuration', {})
-    return bool(_eligible_common(r) and c.get('variant') in (None, '', 'new', 'after', 'fix'))
+    return bool(_eligible_common(r) and _warm_lane(r))
 
 
 def eligible_cold(r):
     """Whether `r` is an eligible cold-cache median measurement (`--cold-cache`)."""
-    if not _eligible_common(r):
-        return False
-    c = r.get('configuration') or {}
-    cache = (r.get('provenance') or {}).get('cache') or {}
-    return (c.get('variant') == 'cold'
-            and cache.get('mode') == 'cold-per-sample'
-            and r.get('aggregation') == 'median')
+    return bool(_eligible_common(r) and _cold_lane(r) and r.get('aggregation') == 'median')
 
 
 # The run modes whose search is reduced by default, and the TLC-compatible mode
@@ -200,6 +213,7 @@ def cold_twins(rows):
     selected = latest_rows(
         rows, key=cold_twin_key,
         predicate=lambda r: eligible_cold(r) and r.get('mode') == 'default' and cold_twin_key(r) is not None,
+        lane=lambda r: _cold_lane(r) and r.get('mode') == 'default' and cold_twin_key(r) is not None,
     )
     return {cold_twin_key(r): r for r in selected}
 
@@ -215,23 +229,34 @@ def cold_twin(r, by_key):
     return twin if twin is not None and twin['id'] != r['id'] else None
 
 
-def latest_rows(records, *, key=None, order=None, predicate=None):
+def latest_rows(records, *, key=None, order=None, predicate=None, lane=None):
     """The newest eligible row per measurement identity `key`.
 
-    The report's selection rule ("latest by (date, id) over eligible rows"),
-    shared so an auditor cannot read a different set of rows than the published
-    report: `speedup_audit` and the cross-release report call this instead of
-    keeping their own copy. `key` defaults to `summary_key`; `order` sorts the
-    result (another consumer's identity order); `predicate` defaults to
-    `eligible`.
+    The report's selection rule ("latest by (date, id) in the measurement lane,
+    retained only when eligible"), shared so an auditor cannot read a different
+    set of rows than the published report: `speedup_audit` and the cross-release
+    report call this instead of keeping their own copy. A newer non-diagnostic
+    attempt in the same lane that times out or fails supersedes an older passing
+    row rather than falling back to historical evidence (while shard-deadline
+    skips and diagnostic runs do not). `key` defaults to `summary_key`; `order`
+    sorts the result (another consumer's identity order); `predicate` defaults
+    to `eligible`.
     """
     key = key or summary_key
     predicate = predicate or eligible
+    if lane is None:
+        if predicate is eligible:
+            lane = _warm_lane
+        elif predicate is eligible_cold:
+            lane = _cold_lane
     latest = {}
     for r in sorted(records, key=lambda r: (r.get('date') or '', r['id'])):
-        if predicate(r):
+        if lane is not None:
+            if lane(r):
+                latest[key(r)] = r
+        elif predicate(r):
             latest[key(r)] = r
-    rows = list(latest.values())
+    rows = [r for r in latest.values() if predicate(r)] if lane is not None else list(latest.values())
     if order is not None:
         return sorted(rows, key=order)
     return sorted(rows, key=lambda r: (r['model'], r['mode'], r['workers'],

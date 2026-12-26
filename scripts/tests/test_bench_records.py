@@ -387,6 +387,155 @@ class RecordsTest(unittest.TestCase):
         self.assertEqual(rows_track[None]['revision'], 'checkout-sha')
         self.assertEqual(rows_track['base']['revision'], '1111111111111111111111111111111111111111')
 
+    def test_dirty_history_preserved_despite_unrelated_same_basename_receipt(self):
+        # Dirty histories stay `-dirty` even when an unrelated cloud.json receipt
+        # shares the same base SHA and output basename, so `_record_satisfies_entry`
+        # refuses to treat the dirty row as satisfying a clean measurement.
+        from benchmarking import suite as bench_suite
+
+        clean_sha = 'ff535c76b00b4cd6167c8b8aa8d3c5dc57505334'
+        digest_val = 'a' * 64
+        for name, exit_code in [('2026-12-26-exit1', 1), ('2026-12-26-exit0', 0)]:
+            d = self.root / 'target/bench' / name
+            d.mkdir(parents=True)
+            (d / 'cloud.json').write_text(json.dumps({
+                'rev': clean_sha,
+                'verify_exit': exit_code,
+                'bench': ['suite --models bench/ClockSettles --out bench/history/suite.json'],
+                'bench_bins': [],
+            }))
+        local = self.root / 'work/local'
+        local.mkdir(parents=True)
+        run_row = {
+            'tool': 'tlx', 'model': 'glowingRaccoon/clean', 'mode': 'default', 'workers': 1,
+            'walls': [1.0, 1.0, 1.0], 'cpu': [1.0, 1.0, 1.0], 'result': 'success', 'variant': 'cold',
+            'content_digest': digest_val, 'completed_samples': 3,
+            'cache': {'mode': 'cold-per-sample', 'warmup': False, 'initial_state': 'empty'},
+            'samples': [{'result': 'success', 'wall_s': 1.0}] * 3,
+        }
+        entry = {'model': 'glowingRaccoon/clean', 'mode': 'default', 'workers': 1, 'args': []}
+
+        dirty_path = local / 'suite.json'
+        dirty_path.write_text(json.dumps({
+            'suite': True, 'repeat': 3, 'commit': f'{clean_sha[:12]}-dirty',
+            'machine': 'x86_64, tencent SA5.4XLARGE32',
+            'runs': {'small:glowingRaccoon/clean:default:1w': run_row},
+        }))
+        dirty_row, = ingest(dirty_path, self.root, standalone=True)
+        self.assertEqual(dirty_row['revision'], f'{clean_sha[:12]}-dirty')
+        self.assertFalse(bench_suite._record_satisfies_entry(
+            dirty_row, entry, revision=clean_sha[:12], instance_type='SA5.4XLARGE32',
+            digest_val=digest_val, cold_cache=True))
+
+        clean_path = local / 'suite-clean.json'
+        clean_path.write_text(json.dumps({
+            'suite': True, 'repeat': 3, 'commit': clean_sha[:12],
+            'machine': 'x86_64, tencent SA5.4XLARGE32',
+            'runs': {'small:glowingRaccoon/clean:default:1w': run_row},
+        }))
+        clean_row, = ingest(clean_path, self.root, standalone=True)
+        self.assertTrue(bench_suite._record_satisfies_entry(
+            clean_row, entry, revision=clean_sha[:12], instance_type='SA5.4XLARGE32',
+            digest_val=digest_val, cold_cache=True))
+
+    def test_git_commit_excludes_scripts_harness_overlay(self):
+        # cloud_verify.py overlays scripts/ onto older clean engine checkouts;
+        # git_commit() excludes `:!scripts` alongside `:!bench` while still
+        # tagging engine changes `-dirty`.
+        calls = []
+
+        def fake_git(*args, **_kw):
+            calls.append(args)
+            return 'ff535c76b00b' if args[0] == 'rev-parse' else ''
+
+        with patch.object(bench_machine, 'git', side_effect=fake_git):
+            self.assertEqual(bench_machine.git_commit(), 'ff535c76b00b')
+        status_args = [c for c in calls if c[0] == 'status'][0]
+        self.assertIn(':!bench', status_args)
+        self.assertIn(':!scripts', status_args)
+
+        with patch.object(bench_machine, 'git', side_effect=lambda *a, **_k: 'ff535c76b00b' if a[0] == 'rev-parse' else ' M crates/tlx/src/main.rs'):
+            self.assertEqual(bench_machine.git_commit(), 'ff535c76b00b-dirty')
+
+    def test_newer_ineligible_attempt_supersedes_old_success_in_latest_rows_and_chart(self):
+        # An older eligible warm success superseded by a newer warm timeout must be
+        # excluded from latest_rows, summary headlines, and paired chart cohorts
+        # while remaining in the store as historical evidence; shard-deadline skips
+        # and diagnostic runs must not clobber a valid passing row.
+        from benchmarking import performance_doc as pdoc
+
+        def make_row(rid, model, workers, *, rev, date, wall, result='success', skipped=None,
+                     category=('corpus',), variant=None, cache_mode='fresh-per-model', baseline=None):
+            return {
+                'id': rid, 'tool': 'tlx', 'model': model, 'mode': 'default', 'workers': workers,
+                'revision': rev, 'date': date, 'category': list(category),
+                'content_digest': 'a' * 64, 'tlc_version': 'tlc1', 'baseline': baseline,
+                'aggregation': 'median',
+                'instance': {'type': 'SA5.4XLARGE32', 'arch': 'x86_64'},
+                'configuration': {'args': [], 'cgroup_mib': None, 'env': None, 'hogs': 0, 'variant': variant},
+                'counts': {'result': result, 'distinct': 10 if result == 'success' else None},
+                'metrics': {'wall_s': wall, 'cpu_s': wall, 'rss_mib': 50.0},
+                'provenance': {
+                    'count_problems': [], 'source': f'bench/records/{rid}.json',
+                    'cache': {'mode': cache_mode, 'warmup': variant != 'cold', 'initial_state': 'empty'},
+                    'repetitions': {'completed': 3 if result == 'success' else 0, 'requested': 3},
+                },
+                'raw_result': {'result': result, 'skipped': skipped, 'samples': []},
+            }
+
+        def make_tlc(rid, model, workers, wall):
+            return {
+                'id': rid, 'tool': 'tlc', 'model': model, 'mode': 'tlc', 'workers': workers,
+                'revision': 'tlc1', 'date': '2026-10-10 00:00:00', 'category': ['corpus'],
+                'content_digest': 'a' * 64, 'tlc_version': 'tlc1',
+                'instance': {'type': 'SA5.4XLARGE32', 'arch': 'x86_64'},
+                'configuration': {'args': [], 'cgroup_mib': None, 'env': None, 'hogs': 0, 'variant': None},
+                'counts': {'result': 'success', 'distinct': 10},
+                'metrics': {'wall_s': wall, 'cpu_s': wall, 'rss_mib': 200.0},
+                'provenance': {'count_problems': [], 'source': f'bench/tlc-baselines/{rid}.json'},
+                'raw_result': {'result': 'success', 'samples': []},
+            }
+
+        tlc_a1 = make_tlc('tlc-a1', 'A/Keep', 1, 10.0)
+        tlc_a16 = make_tlc('tlc-a16', 'A/Keep', 16, 10.0)
+        tlc_b1 = make_tlc('tlc-b1', 'B/TimedOut1w', 1, 100.0)
+        tlc_b16 = make_tlc('tlc-b16', 'B/TimedOut1w', 16, 100.0)
+
+        old_b1 = make_row('b1-old', 'B/TimedOut1w', 1, rev='517f59c67a0a', date='2026-10-11 00:00:00',
+                          wall=1.0, baseline='tlc-b1')
+        timeout_b1 = make_row('b1-new', 'B/TimedOut1w', 1, rev='87ba9e70', date='2026-12-18 00:00:00',
+                              wall=None, result='skipped', skipped='sample timeout')
+        cur_b16 = make_row('b16-cur', 'B/TimedOut1w', 16, rev='ff535c76b00b', date='2026-12-27 00:00:00',
+                           wall=2.0, baseline='tlc-b16')
+        cur_a1 = make_row('a1-cur', 'A/Keep', 1, rev='ff535c76b00b', date='2026-12-27 00:00:00',
+                          wall=1.0, baseline='tlc-a1')
+        deadline_a1 = make_row('a1-dl', 'A/Keep', 1, rev='ff535c76b00b', date='2026-12-28 00:00:00',
+                               wall=None, result='skipped', skipped='deadline')
+        diag_a1 = make_row('a1-diag', 'A/Keep', 1, rev='ff535c76b00b', date='2026-12-29 00:00:00',
+                           wall=None, result='error', category=('corpus', 'diagnostic'))
+        cur_a16 = make_row('a16-cur', 'A/Keep', 16, rev='ff535c76b00b', date='2026-12-27 00:00:00',
+                           wall=1.0, baseline='tlc-a16')
+
+        cold_old = make_row('c1-old', 'A/Keep', 1, rev='517f59c67a0a', date='2026-10-11 00:00:00',
+                            wall=2.0, variant='cold', cache_mode='cold-per-sample', baseline='tlc-a1')
+        cold_timeout = make_row('c1-new', 'A/Keep', 1, rev='ff535c76b00b', date='2026-12-27 00:00:00',
+                                wall=600.0, result='skipped', skipped='sample timeout',
+                                variant='cold', cache_mode='cold-per-sample')
+
+        records = [tlc_a1, tlc_a16, tlc_b1, tlc_b16, old_b1, timeout_b1, cur_b16,
+                   cur_a1, deadline_a1, diag_a1, cur_a16, cold_old, cold_timeout]
+
+        warm_ids = {r['id'] for r in cohorts.latest_rows(records)}
+        self.assertEqual(warm_ids, {'a1-cur', 'a16-cur', 'b16-cur'})
+        self.assertEqual(cohorts.latest_rows(records, predicate=cohorts.eligible_cold), [])
+
+        # Before pairing worker cohorts in the chart, B/TimedOut1w 1w is already gone,
+        # so the paired 1w/16w cohort has only A/Keep (10.00x), never skewed by B's old 100.00x.
+        svg = pdoc.render_chart(records)
+        self.assertIn('n</tspan> = 1', svg)
+        self.assertIn('10.00×', svg)
+        self.assertNotIn('100.00×', svg)
+
     def test_check_passes_for_overlapping_cloud_receipt_suite_bin_runs(self):
         (self.root / 'bench/suite.json').write_text(json.dumps({'models': [{'id': 'M'}, {'id': 'N'}]}))
         (self.root / 'bench/history').mkdir(parents=True)

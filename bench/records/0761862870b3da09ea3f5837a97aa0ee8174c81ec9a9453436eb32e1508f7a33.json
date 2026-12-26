@@ -1,0 +1,225 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "c94e56da300537ca024ffc771d4d70f20852e2c94baa14b5aaf90fe41dd0530b",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "NanoBlockchain/MCNanoSmall",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "43f756d54e197e81adbdde67",
+    "category": [
+      "corpus",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "c94e56da300537ca024ffc771d4d70f20852e2c94baa14b5aaf90fe41dd0530b",
+    "counts": {
+      "depth": 7,
+      "distinct": 1457,
+      "generated": 2998,
+      "result": "success"
+    },
+    "date": "2026-12-27 20:29:58",
+    "evaluations": 4369,
+    "fully_native": 4369,
+    "host_calls": 0,
+    "host_s": 0,
+    "host_time_share": 0.0,
+    "id": "1b2fa6ff11987daf07543649",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.369,
+      "instructions": 1775987223,
+      "rss_mib": 90.6,
+      "wall_s": 0.201
+    },
+    "mode": "default",
+    "model": "NanoBlockchain/MCNanoSmall",
+    "native_share": 1.0,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/warm-ff535c76-s2of7.json/runs/small:NanoBlockchain/MCNanoSmall:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/0761862870b3da09ea3f5837a97aa0ee8174c81ec9a9453436eb32e1508f7a33.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "c94e56da300537ca024ffc771d4d70f20852e2c94baa14b5aaf90fe41dd0530b",
+      "count_problems": [],
+      "cpu": [
+        0.369,
+        0.37,
+        0.362
+      ],
+      "depth": 7,
+      "distinct": 1457,
+      "env": null,
+      "generated": 2998,
+      "instructions": [
+        1772310587,
+        1775987223,
+        1777822670
+      ],
+      "load": [
+        2.3,
+        2.3
+      ],
+      "median": 0.201,
+      "min": 0.2,
+      "mode": "default",
+      "model": "NanoBlockchain/MCNanoSmall",
+      "native_coverage": {
+        "diagnostic": true,
+        "evaluations": 4369,
+        "fully_native": 4369,
+        "host_calls": 0,
+        "host_time_s": 0,
+        "host_time_share": 0.0,
+        "native_share": 1.0,
+        "search_thread_s_est": 0.095823
+      },
+      "result": "success",
+      "rss_mib": [
+        90.5,
+        91.9,
+        90.6
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.369,
+          "depth": 7,
+          "distinct": 1457,
+          "generated": 2998,
+          "maxrss_mib": 90.5,
+          "optimizations": [
+            "symmetry Aut(PrivateKey, PublicKey, Node; order 2) x Permutations(Hash) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.21
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.37,
+          "depth": 7,
+          "distinct": 1457,
+          "generated": 2998,
+          "maxrss_mib": 91.9,
+          "optimizations": [
+            "symmetry Aut(PrivateKey, PublicKey, Node; order 2) x Permutations(Hash) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.201
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.362,
+          "depth": 7,
+          "distinct": 1457,
+          "generated": 2998,
+          "maxrss_mib": 90.6,
+          "optimizations": [
+            "symmetry Aut(PrivateKey, PublicKey, Node; order 2) x Permutations(Hash) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.2
+        }
+      ],
+      "tier": "small",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        0.21,
+        0.201,
+        0.2
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 1.013,
+          "depth": 7,
+          "distinct": 1457,
+          "generated": 2998,
+          "maxrss_mib": 103.9,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 4369,
+            "fully_native": 4369,
+            "host_calls": 0,
+            "host_time_s": 0,
+            "host_time_share": 0.0,
+            "native_share": 1.0,
+            "search_thread_s_est": 0.095823
+          },
+          "optimizations": [
+            "symmetry Aut(PrivateKey, PublicKey, Node; order 2) x Permutations(Hash) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.853
+        }
+      ],
+      "workers": 16
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.369,
+        0.37,
+        0.362
+      ],
+      "wall_s": [
+        0.21,
+        0.201,
+        0.2
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 0.095823,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

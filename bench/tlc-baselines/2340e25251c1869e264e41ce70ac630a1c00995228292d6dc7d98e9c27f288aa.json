@@ -1,0 +1,98 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "ef34233af4f71a17e60f4c0cf8e40b1e66ca3e39b815ee98906bae7e27cdf97d",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "-tlc",
+    "model": "KeyValueStore/MCKVsnap",
+    "revision": null,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlc",
+    "variant": null,
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "single-or-legacy-scalar",
+    "baseline": null,
+    "category": [
+      "corpus"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "ef34233af4f71a17e60f4c0cf8e40b1e66ca3e39b815ee98906bae7e27cdf97d",
+    "counts": {
+      "depth": 13,
+      "distinct": 32293,
+      "generated": 63082,
+      "result": "success"
+    },
+    "date": "2026-12-26 21:23:00",
+    "id": "029201ccc348ad948fbc4ee9",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 17.922,
+      "instructions": null,
+      "rss_mib": 2721.5,
+      "wall_s": 12.649
+    },
+    "mode": "-tlc",
+    "model": "KeyValueStore/MCKVsnap",
+    "provenance": {
+      "legacy": false,
+      "measurement_source": "work/bench-archive/tlc-334c398-s3.json/models/KeyValueStore/MCKVsnap/runs/1",
+      "pointer": "/measurement",
+      "reused_from": "029201ccc348ad948fbc4ee9",
+      "source": "bench/tlc-baselines/2340e25251c1869e264e41ce70ac630a1c00995228292d6dc7d98e9c27f288aa.json"
+    },
+    "raw_result": {
+      "baseline_id": "029201ccc348ad948fbc4ee9",
+      "content_digest": "ef34233af4f71a17e60f4c0cf8e40b1e66ca3e39b815ee98906bae7e27cdf97d",
+      "cpu_s": 17.922,
+      "date": "2026-12-26 21:23:00",
+      "depth": 13,
+      "distinct": 32293,
+      "exit": 0,
+      "finished_s": 12.5,
+      "generated": 63082,
+      "init": 1,
+      "left": 0,
+      "load": [
+        10.45,
+        9.0
+      ],
+      "maxrss_mib": 2721.5,
+      "measurement_revision": null,
+      "result": "success",
+      "tlc_memory": "6935MB heap and 64MB offheap memory; Linux 6.8.0-149-generic amd64, Ubuntu 21.0.13.1 64bit, MSBDiskFPSet, DiskStateQueue",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "wall_s": 12.649
+    },
+    "revision": null,
+    "samples": {
+      "cpu_s": [
+        17.922
+      ],
+      "wall_s": [
+        12.649
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlc",
+    "workers": 1
+  },
+  "schema_version": 2
+}

@@ -1,0 +1,184 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "a41cf7a2af44d7d3d4f08df125a99509df50d1d52e6b22939d0a532bc1d038c0",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "byihive/VoucherRedeem",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "cold",
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "8b78318ea5a23c4ad3b720c1",
+    "category": [
+      "corpus"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": "cold"
+    },
+    "content_digest": "a41cf7a2af44d7d3d4f08df125a99509df50d1d52e6b22939d0a532bc1d038c0",
+    "counts": {
+      "depth": 11,
+      "distinct": 401,
+      "generated": 2604,
+      "result": "success"
+    },
+    "date": "2026-12-26 22:26:51",
+    "id": "1148b3347cd4a775050974ae",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.179,
+      "instructions": 1192726541,
+      "rss_mib": 92.7,
+      "wall_s": 0.155
+    },
+    "mode": "default",
+    "model": "byihive/VoucherRedeem",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/cold-ff535c76-s6of8.json/runs/small:byihive/VoucherRedeem:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/b163d52ca57733f41dcf089135099a242dc675a99b02cac1f817e51c206f1853.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "a41cf7a2af44d7d3d4f08df125a99509df50d1d52e6b22939d0a532bc1d038c0",
+      "count_problems": [],
+      "cpu": [
+        0.179,
+        0.179,
+        0.181
+      ],
+      "depth": 11,
+      "distinct": 401,
+      "env": null,
+      "generated": 2604,
+      "instructions": [
+        1192726541,
+        1201065154,
+        1191467264
+      ],
+      "load": [
+        2.53,
+        2.53
+      ],
+      "median": 0.155,
+      "min": 0.154,
+      "mode": "default",
+      "model": "byihive/VoucherRedeem",
+      "result": "success",
+      "rss_mib": [
+        91.4,
+        92.7,
+        92.7
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.179,
+          "depth": 11,
+          "distinct": 401,
+          "generated": 2604,
+          "maxrss_mib": 91.4,
+          "optimizations": [
+            "symmetry Permutations(V) x Permutations(H) x Permutations(C) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.155
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.179,
+          "depth": 11,
+          "distinct": 401,
+          "generated": 2604,
+          "maxrss_mib": 92.7,
+          "optimizations": [
+            "symmetry Permutations(V) x Permutations(H) x Permutations(C) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.154
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.181,
+          "depth": 11,
+          "distinct": 401,
+          "generated": 2604,
+          "maxrss_mib": 92.7,
+          "optimizations": [
+            "symmetry Permutations(V) x Permutations(H) x Permutations(C) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.155
+        }
+      ],
+      "tier": "small",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "variant": "cold",
+      "walls": [
+        0.155,
+        0.154,
+        0.155
+      ],
+      "warmups": [],
+      "workers": 1
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.179,
+        0.179,
+        0.181
+      ],
+      "wall_s": [
+        0.155,
+        0.154,
+        0.155
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}

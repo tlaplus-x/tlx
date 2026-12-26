@@ -1,0 +1,216 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "0ffbf2414cbbf00df77e48819ee5d11d840db76c6a500d3d7bc188f0c3591d1c",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "Moving_Cat_Puzzle/CatEvenBoxes",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "f2c60d69b47c204ffc9a6f99",
+    "category": [
+      "corpus"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "0ffbf2414cbbf00df77e48819ee5d11d840db76c6a500d3d7bc188f0c3591d1c",
+    "counts": {
+      "depth": 1,
+      "distinct": 48,
+      "generated": 128,
+      "result": "success"
+    },
+    "date": "2026-12-27 20:29:56",
+    "evaluations": 320,
+    "fully_native": 320,
+    "host_calls": 0,
+    "host_s": 0,
+    "host_time_share": 0.0,
+    "id": "dcbb2dfa59e37688c9e99189",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.02,
+      "instructions": 42404543,
+      "rss_mib": 62.1,
+      "wall_s": 0.02
+    },
+    "mode": "default",
+    "model": "Moving_Cat_Puzzle/CatEvenBoxes",
+    "native_share": 1.0,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/warm-ff535c76-s3of7.json/runs/small:Moving_Cat_Puzzle/CatEvenBoxes:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/2ac1cc61d2232226790865cda54f4dad685f75d03e9fd3f774216c3f8b66ed01.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "0ffbf2414cbbf00df77e48819ee5d11d840db76c6a500d3d7bc188f0c3591d1c",
+      "count_problems": [],
+      "cpu": [
+        0.02,
+        0.02,
+        0.02
+      ],
+      "depth": 1,
+      "distinct": 48,
+      "env": null,
+      "generated": 128,
+      "instructions": [
+        42404897,
+        42403116,
+        42404543
+      ],
+      "load": [
+        2.62,
+        2.62
+      ],
+      "median": 0.02,
+      "min": 0.02,
+      "mode": "default",
+      "model": "Moving_Cat_Puzzle/CatEvenBoxes",
+      "native_coverage": {
+        "diagnostic": true,
+        "evaluations": 320,
+        "fully_native": 320,
+        "host_calls": 0,
+        "host_time_s": 0,
+        "host_time_share": 0.0,
+        "native_share": 1.0,
+        "search_thread_s_est": 0.000334
+      },
+      "result": "success",
+      "rss_mib": [
+        62.1,
+        62.1,
+        62.1
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.02,
+          "depth": 1,
+          "distinct": 48,
+          "generated": 128,
+          "maxrss_mib": 62.1,
+          "optimizations": [],
+          "result": "success",
+          "wall_s": 0.02
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.02,
+          "depth": 1,
+          "distinct": 48,
+          "generated": 128,
+          "maxrss_mib": 62.1,
+          "optimizations": [],
+          "result": "success",
+          "wall_s": 0.02
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.02,
+          "depth": 1,
+          "distinct": 48,
+          "generated": 128,
+          "maxrss_mib": 62.1,
+          "optimizations": [],
+          "result": "success",
+          "wall_s": 0.021
+        }
+      ],
+      "tier": "small",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        0.02,
+        0.02,
+        0.021
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.19,
+          "depth": 1,
+          "distinct": 48,
+          "generated": 128,
+          "maxrss_mib": 97.1,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 320,
+            "fully_native": 320,
+            "host_calls": 0,
+            "host_time_s": 0,
+            "host_time_share": 0.0,
+            "native_share": 1.0,
+            "search_thread_s_est": 0.000334
+          },
+          "optimizations": [],
+          "result": "success",
+          "wall_s": 0.195
+        }
+      ],
+      "workers": 1
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.02,
+        0.02,
+        0.02
+      ],
+      "wall_s": [
+        0.02,
+        0.02,
+        0.021
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 0.000334,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}

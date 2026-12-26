@@ -1,0 +1,228 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "40128fda5339716b4d72213253a9f22d6c5cb392d12fdfcd3ec88b9ccedcb867",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "locks_auxiliary_vars/Lock",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "cbeffdadd0d886498e9adcab",
+    "category": [
+      "corpus"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "40128fda5339716b4d72213253a9f22d6c5cb392d12fdfcd3ec88b9ccedcb867",
+    "counts": {
+      "depth": 6,
+      "distinct": 8,
+      "generated": 10,
+      "result": "success"
+    },
+    "date": "2026-12-27 22:16:35",
+    "evaluations": 49,
+    "fully_native": 49,
+    "host_calls": 0,
+    "host_s": 0,
+    "host_time_share": 0.0,
+    "id": "542f6d6b65e70dce80fa9181",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.033,
+      "instructions": 148932007,
+      "rss_mib": 61.7,
+      "wall_s": 0.033
+    },
+    "mode": "default",
+    "model": "locks_auxiliary_vars/Lock",
+    "native_share": 1.0,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/warm-ff535c76-w2-fast.json/runs/small:locks_auxiliary_vars/Lock:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/661194cf388d9dd81fe463a1f9be7f62617925262b3810ce9faf496a5f8e4123.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "40128fda5339716b4d72213253a9f22d6c5cb392d12fdfcd3ec88b9ccedcb867",
+      "count_problems": [],
+      "cpu": [
+        0.032,
+        0.033,
+        0.033
+      ],
+      "depth": 6,
+      "distinct": 8,
+      "env": null,
+      "generated": 10,
+      "instructions": [
+        148932007,
+        148933131,
+        148931197
+      ],
+      "load": [
+        2.45,
+        2.45
+      ],
+      "median": 0.033,
+      "min": 0.033,
+      "mode": "default",
+      "model": "locks_auxiliary_vars/Lock",
+      "native_coverage": {
+        "diagnostic": true,
+        "evaluations": 49,
+        "fully_native": 49,
+        "host_calls": 0,
+        "host_time_s": 0,
+        "host_time_share": 0.0,
+        "native_share": 1.0,
+        "search_thread_s_est": 0.000352
+      },
+      "result": "success",
+      "rss_mib": [
+        61.7,
+        61.7,
+        61.7
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.032,
+          "depth": 6,
+          "distinct": 8,
+          "generated": 10,
+          "maxrss_mib": 61.7,
+          "optimizations": [
+            "tau-confluence-prioritization (l0 (x2)",
+            "cs (x2); certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.033
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.033,
+          "depth": 6,
+          "distinct": 8,
+          "generated": 10,
+          "maxrss_mib": 61.7,
+          "optimizations": [
+            "tau-confluence-prioritization (l0 (x2)",
+            "cs (x2); certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.033
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.033,
+          "depth": 6,
+          "distinct": 8,
+          "generated": 10,
+          "maxrss_mib": 61.7,
+          "optimizations": [
+            "tau-confluence-prioritization (l0 (x2)",
+            "cs (x2); certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.033
+        }
+      ],
+      "tier": "small",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        0.033,
+        0.033,
+        0.033
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.201,
+          "depth": 6,
+          "distinct": 8,
+          "generated": 10,
+          "maxrss_mib": 97.2,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 49,
+            "fully_native": 49,
+            "host_calls": 0,
+            "host_time_s": 0,
+            "host_time_share": 0.0,
+            "native_share": 1.0,
+            "search_thread_s_est": 0.000352
+          },
+          "optimizations": [
+            "tau-confluence-prioritization (l0 (x2)",
+            "cs (x2); certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.206
+        }
+      ],
+      "workers": 1
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.032,
+        0.033,
+        0.033
+      ],
+      "wall_s": [
+        0.033,
+        0.033,
+        0.033
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 0.000352,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}

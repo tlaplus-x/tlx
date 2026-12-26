@@ -1,0 +1,143 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "fd101fc04506d52c84f800c95f79ac1663532c91549ac58a0072fefbc799a3d7",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "diskpaxos/MC_HDiskSynod",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "cold",
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": null,
+    "category": [
+      "corpus",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": "cold"
+    },
+    "content_digest": "fd101fc04506d52c84f800c95f79ac1663532c91549ac58a0072fefbc799a3d7",
+    "counts": {
+      "depth": null,
+      "distinct": null,
+      "generated": null,
+      "result": "skipped"
+    },
+    "date": "2026-12-27 04:02:23",
+    "id": "ed37c300a6480c3a20e162b7",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.007,
+      "instructions": null,
+      "rss_mib": 54.9,
+      "wall_s": 3600
+    },
+    "mode": "default",
+    "model": "diskpaxos/MC_HDiskSynod",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/cold-ff535c76-tail-hdisk-16w.json/runs/huge:diskpaxos/MC_HDiskSynod:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 1,
+        "requested": 3
+      },
+      "source": "bench/records/8bfde30a76c93f019a658f73e2620f94fcd8e218fa379eac0247206306c52b64.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "completed_samples": 1,
+      "content_digest": "fd101fc04506d52c84f800c95f79ac1663532c91549ac58a0072fefbc799a3d7",
+      "count_problems": [],
+      "cpu": [
+        0.007
+      ],
+      "depth": null,
+      "distinct": null,
+      "env": null,
+      "generated": null,
+      "instructions": [
+        null
+      ],
+      "load": [
+        2.44,
+        16.0
+      ],
+      "median": 3600,
+      "min": 3600,
+      "mode": "default",
+      "model": "diskpaxos/MC_HDiskSynod",
+      "result": "skipped",
+      "rss_mib": [
+        54.9
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.007,
+          "maxrss_mib": 54.9,
+          "result": "timeout",
+          "wall_s": 3600
+        }
+      ],
+      "skipped": "sample timeout",
+      "tier": "huge",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "variant": "cold",
+      "walls": [
+        3600
+      ],
+      "warmups": [],
+      "workers": 16
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.007
+      ],
+      "wall_s": [
+        3600
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

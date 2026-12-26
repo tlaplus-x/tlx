@@ -1,0 +1,225 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "4989a83e6981af7e45488919d687ca278c8052aca6c735d7996d4a022a3a412d",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "PaxosHowToWinATuringAward/MCPaxosSmall",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "c9555fe82850be7e4c7f482e",
+    "category": [
+      "corpus",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "4989a83e6981af7e45488919d687ca278c8052aca6c735d7996d4a022a3a412d",
+    "counts": {
+      "depth": 25,
+      "distinct": 17153,
+      "generated": 127002,
+      "result": "success"
+    },
+    "date": "2026-12-27 20:30:00",
+    "evaluations": 401448,
+    "fully_native": 401448,
+    "host_calls": 0,
+    "host_s": 0,
+    "host_time_share": 0.0,
+    "id": "34dae3e389551d5d0934ff26",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.931,
+      "instructions": 5512885513,
+      "rss_mib": 120.6,
+      "wall_s": 0.197
+    },
+    "mode": "default",
+    "model": "PaxosHowToWinATuringAward/MCPaxosSmall",
+    "native_share": 1.0,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/warm-ff535c76-s5of7.json/runs/medium:PaxosHowToWinATuringAward/MCPaxosSmall:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/cb3cfc2ddb7997c4fdffffd34fca0e13043198f8d783a22d491d1510d61a1b72.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "4989a83e6981af7e45488919d687ca278c8052aca6c735d7996d4a022a3a412d",
+      "count_problems": [],
+      "cpu": [
+        0.931,
+        0.948,
+        0.91
+      ],
+      "depth": 25,
+      "distinct": 17153,
+      "env": null,
+      "generated": 127002,
+      "instructions": [
+        5471958204,
+        5553782622,
+        5512885513
+      ],
+      "load": [
+        1.18,
+        2.28
+      ],
+      "median": 0.197,
+      "min": 0.193,
+      "mode": "default",
+      "model": "PaxosHowToWinATuringAward/MCPaxosSmall",
+      "native_coverage": {
+        "diagnostic": true,
+        "evaluations": 401448,
+        "fully_native": 401448,
+        "host_calls": 0,
+        "host_time_s": 0,
+        "host_time_share": 0.0,
+        "native_share": 1.0,
+        "search_thread_s_est": 0.861435
+      },
+      "result": "success",
+      "rss_mib": [
+        120.6,
+        122.2,
+        120.3
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.931,
+          "depth": 25,
+          "distinct": 17153,
+          "generated": 127002,
+          "maxrss_mib": 120.6,
+          "optimizations": [
+            "symmetry Permutations(Acceptor) x Permutations(Value) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.209
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.948,
+          "depth": 25,
+          "distinct": 17153,
+          "generated": 127002,
+          "maxrss_mib": 122.2,
+          "optimizations": [
+            "symmetry Permutations(Acceptor) x Permutations(Value) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.197
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.91,
+          "depth": 25,
+          "distinct": 17153,
+          "generated": 127002,
+          "maxrss_mib": 120.3,
+          "optimizations": [
+            "symmetry Permutations(Acceptor) x Permutations(Value) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.193
+        }
+      ],
+      "tier": "medium",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        0.209,
+        0.197,
+        0.193
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 2.273,
+          "depth": 25,
+          "distinct": 17153,
+          "generated": 127002,
+          "maxrss_mib": 122.6,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 401448,
+            "fully_native": 401448,
+            "host_calls": 0,
+            "host_time_s": 0,
+            "host_time_share": 0.0,
+            "native_share": 1.0,
+            "search_thread_s_est": 0.861435
+          },
+          "optimizations": [
+            "symmetry Permutations(Acceptor) x Permutations(Value) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 1.495
+        }
+      ],
+      "workers": 16
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.931,
+        0.948,
+        0.91
+      ],
+      "wall_s": [
+        0.209,
+        0.197,
+        0.193
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 0.861435,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

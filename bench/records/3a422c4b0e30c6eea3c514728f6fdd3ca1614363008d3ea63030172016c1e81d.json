@@ -1,0 +1,221 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "9da588d29b67b2bb9b999e4976c4b522c17e10d5197135c851c0d24eb0564889",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "ewd998/EWD998ChanID_export",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": null,
+    "category": [
+      "corpus",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "9da588d29b67b2bb9b999e4976c4b522c17e10d5197135c851c0d24eb0564889",
+    "counts": {
+      "depth": 6,
+      "distinct": 2079735,
+      "generated": 4487973,
+      "result": "error"
+    },
+    "date": "2026-12-27 22:20:37",
+    "evaluations": 5205687,
+    "fully_native": 3094343,
+    "host_calls": 101,
+    "host_s": 0.004809538,
+    "host_time_share": 5.351648408127844e-06,
+    "id": "18d4834fb2f6cde206ac6593",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 749.437,
+      "instructions": 2217437930133,
+      "rss_mib": 29229.5,
+      "wall_s": 79.673
+    },
+    "mode": "default",
+    "model": "ewd998/EWD998ChanID_export",
+    "native_share": 0.5944158763290993,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/warm-ff535c76-w2-ewd16w.json/runs/medium:ewd998/EWD998ChanID_export:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/3a422c4b0e30c6eea3c514728f6fdd3ca1614363008d3ea63030172016c1e81d.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "9da588d29b67b2bb9b999e4976c4b522c17e10d5197135c851c0d24eb0564889",
+      "count_problems": [],
+      "cpu": [
+        766.141,
+        725.005,
+        749.437
+      ],
+      "depth": 6,
+      "distinct": 2079735,
+      "env": null,
+      "generated": 4487973,
+      "instructions": [
+        2285889351221,
+        2164633228246,
+        2217437930133
+      ],
+      "load": [
+        4.53,
+        8.96
+      ],
+      "median": 79.673,
+      "min": 77.633,
+      "mode": "default",
+      "model": "ewd998/EWD998ChanID_export",
+      "native_coverage": {
+        "diagnostic": true,
+        "evaluations": 5205687,
+        "fully_native": 3094343,
+        "host_calls": 101,
+        "host_time_s": 0.004809538,
+        "host_time_share": 5.351648408127844e-06,
+        "native_share": 0.5944158763290993,
+        "search_thread_s_est": 898.702163
+      },
+      "result": "error",
+      "rss_mib": [
+        29229.5,
+        29221.9,
+        29236.1
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 766.141,
+          "depth": 6,
+          "distinct": 2029409,
+          "error": "Error: The search stopped: out of memory: the process holds 29165 MiB, within 2048 MiB of the 31205 MiB it can have, past its budget of 15602 MiB (-maxmem); what it cannot write to disk (the representatives' candidates of a wide level, say) grew past the budget: rerun with more memory\n4383112 states generated, 2029409 distinct states found, 1943814 states left on queue.\nThe depth of the complete state graph search is 6.\nFinished in 01min 20s at (2026-12-27 22:24:05)\n",
+          "generated": 4383112,
+          "maxrss_mib": 29229.5,
+          "optimizations": [],
+          "result": "error",
+          "wall_s": 80.731
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 725.005,
+          "depth": 6,
+          "distinct": 2120378,
+          "error": "Error: The search stopped: out of memory: the process holds 29174 MiB, within 2048 MiB of the 31205 MiB it can have, past its budget of 15602 MiB (-maxmem); what it cannot write to disk (the representatives' candidates of a wide level, say) grew past the budget: rerun with more memory\n4586426 states generated, 2120378 distinct states found, 2030483 states left on queue.\nThe depth of the complete state graph search is 6.\nFinished in 01min 17s at (2026-12-27 22:25:23)\n",
+          "generated": 4586426,
+          "maxrss_mib": 29221.9,
+          "optimizations": [],
+          "result": "error",
+          "wall_s": 77.633
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 749.437,
+          "depth": 6,
+          "distinct": 2079735,
+          "error": "Error: The search stopped: out of memory: the process holds 29161 MiB, within 2048 MiB of the 31205 MiB it can have, past its budget of 15602 MiB (-maxmem); what it cannot write to disk (the representatives' candidates of a wide level, say) grew past the budget: rerun with more memory\n4487973 states generated, 2079735 distinct states found, 1992063 states left on queue.\nThe depth of the complete state graph search is 6.\nFinished in 01min 19s at (2026-12-27 22:26:43)\n",
+          "generated": 4487973,
+          "maxrss_mib": 29236.1,
+          "optimizations": [],
+          "result": "error",
+          "wall_s": 79.673
+        }
+      ],
+      "tier": "medium",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        80.731,
+        77.633,
+        79.673
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 771.536,
+          "depth": 6,
+          "distinct": 2099150,
+          "error": "Error: The search stopped: out of memory: the process holds 29173 MiB, within 2048 MiB of the 31205 MiB it can have, past its budget of 15602 MiB (-maxmem); what it cannot write to disk (the representatives' candidates of a wide level, say) grew past the budget: rerun with more memory\n4517873 states generated, 2099150 distinct states found, 2010716 states left on queue.\nThe depth of the complete state graph search is 6.\nFinished in 01min 20s at (2026-12-27 22:22:45)\n",
+          "generated": 4517873,
+          "maxrss_mib": 29228.7,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 5205687,
+            "fully_native": 3094343,
+            "host_calls": 101,
+            "host_time_s": 0.004809538,
+            "host_time_share": 5.351648408127844e-06,
+            "native_share": 0.5944158763290993,
+            "search_thread_s_est": 898.702163
+          },
+          "optimizations": [],
+          "result": "error",
+          "wall_s": 80.511
+        }
+      ],
+      "workers": 16
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        766.141,
+        725.005,
+        749.437
+      ],
+      "wall_s": [
+        80.731,
+        77.633,
+        79.673
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 898.702163,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

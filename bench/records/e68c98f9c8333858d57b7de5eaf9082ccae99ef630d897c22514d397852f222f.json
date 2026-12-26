@@ -1,0 +1,225 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "ee82d9ff512d0d7e42a4785a73947b0c3c4c4239ac2b958009c9084bd52486ad",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "PaxosHowToWinATuringAward/MCPaxosTiny",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": null,
+    "workers": 16
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "51c2bad145a77c5f3eeb0078",
+    "category": [
+      "corpus",
+      "scaling"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": null
+    },
+    "content_digest": "ee82d9ff512d0d7e42a4785a73947b0c3c4c4239ac2b958009c9084bd52486ad",
+    "counts": {
+      "depth": 17,
+      "distinct": 443,
+      "generated": 2697,
+      "result": "success"
+    },
+    "date": "2026-12-27 20:29:56",
+    "evaluations": 8454,
+    "fully_native": 8454,
+    "host_calls": 0,
+    "host_s": 0,
+    "host_time_share": 0.0,
+    "id": "f0f909fbdfb4559653a09c9a",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.222,
+      "instructions": 1193274470,
+      "rss_mib": 83.3,
+      "wall_s": 0.143
+    },
+    "mode": "default",
+    "model": "PaxosHowToWinATuringAward/MCPaxosTiny",
+    "native_share": 1.0,
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/warm-ff535c76-s3of7.json/runs/small:PaxosHowToWinATuringAward/MCPaxosTiny:default:16w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/e68c98f9c8333858d57b7de5eaf9082ccae99ef630d897c22514d397852f222f.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "fresh-per-model",
+        "warmup": true
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "ee82d9ff512d0d7e42a4785a73947b0c3c4c4239ac2b958009c9084bd52486ad",
+      "count_problems": [],
+      "cpu": [
+        0.223,
+        0.222,
+        0.222
+      ],
+      "depth": 17,
+      "distinct": 443,
+      "env": null,
+      "generated": 2697,
+      "instructions": [
+        1193612447,
+        1193274470,
+        1191491977
+      ],
+      "load": [
+        1.85,
+        1.79
+      ],
+      "median": 0.143,
+      "min": 0.143,
+      "mode": "default",
+      "model": "PaxosHowToWinATuringAward/MCPaxosTiny",
+      "native_coverage": {
+        "diagnostic": true,
+        "evaluations": 8454,
+        "fully_native": 8454,
+        "host_calls": 0,
+        "host_time_s": 0,
+        "host_time_share": 0.0,
+        "native_share": 1.0,
+        "search_thread_s_est": 0.047702
+      },
+      "result": "success",
+      "rss_mib": [
+        83.0,
+        83.3,
+        83.3
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.223,
+          "depth": 17,
+          "distinct": 443,
+          "generated": 2697,
+          "maxrss_mib": 83.0,
+          "optimizations": [
+            "symmetry Permutations(Acceptor) x Permutations(Value) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.157
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.222,
+          "depth": 17,
+          "distinct": 443,
+          "generated": 2697,
+          "maxrss_mib": 83.3,
+          "optimizations": [
+            "symmetry Permutations(Acceptor) x Permutations(Value) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.143
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.222,
+          "depth": 17,
+          "distinct": 443,
+          "generated": 2697,
+          "maxrss_mib": 83.3,
+          "optimizations": [
+            "symmetry Permutations(Acceptor) x Permutations(Value) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 0.143
+        }
+      ],
+      "tier": "small",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "walls": [
+        0.157,
+        0.143,
+        0.143
+      ],
+      "warmups": [
+        {
+          "compatibility": false,
+          "cpu_s": 1.962,
+          "depth": 17,
+          "distinct": 443,
+          "generated": 2697,
+          "maxrss_mib": 107.6,
+          "native_coverage": {
+            "diagnostic": true,
+            "evaluations": 8454,
+            "fully_native": 8454,
+            "host_calls": 0,
+            "host_time_s": 0,
+            "host_time_share": 0.0,
+            "native_share": 1.0,
+            "search_thread_s_est": 0.047702
+          },
+          "optimizations": [
+            "symmetry Permutations(Acceptor) x Permutations(Value) (certificate generated; safety checks only)"
+          ],
+          "result": "success",
+          "wall_s": 1.901
+        }
+      ],
+      "workers": 16
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.223,
+        0.222,
+        0.222
+      ],
+      "wall_s": [
+        0.157,
+        0.143,
+        0.143
+      ]
+    },
+    "schema_version": 2,
+    "search_thread_s_est": 0.047702,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 16
+  },
+  "schema_version": 2
+}

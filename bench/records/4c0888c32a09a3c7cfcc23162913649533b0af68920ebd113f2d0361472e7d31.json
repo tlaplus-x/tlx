@@ -1,0 +1,184 @@
+{
+  "key": {
+    "args": [],
+    "cgroup_mib": null,
+    "content_digest": "e2bcdb0f572ed452a5208bd9fc9fa6d3e7fe38e60ca572629cbc22ce9d140209",
+    "env": null,
+    "hogs": 0,
+    "instance_arch": "x86_64",
+    "instance_type": "SA5.4XLARGE32",
+    "mode": "default",
+    "model": "bcastByz/bcastByz",
+    "revision": "ff535c76b00b",
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "variant": "cold",
+    "workers": 1
+  },
+  "measurement": {
+    "aggregation": "median",
+    "baseline": "01147306ff7faa78d2d623d4",
+    "category": [
+      "corpus"
+    ],
+    "configuration": {
+      "args": [],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "env": null,
+      "hogs": 0,
+      "variant": "cold"
+    },
+    "content_digest": "e2bcdb0f572ed452a5208bd9fc9fa6d3e7fe38e60ca572629cbc22ce9d140209",
+    "counts": {
+      "depth": 7,
+      "distinct": 680,
+      "generated": 10434,
+      "result": "success"
+    },
+    "date": "2026-12-26 22:02:53",
+    "id": "838676ec2e826cad325ec80d",
+    "instance": {
+      "arch": "x86_64",
+      "description": "x86_64, AMD EPYC 9754 128-Core Processor, 16 cores, THP always [madvise] never, tencent SA5.4XLARGE32 (ap-hongkong-2, spot 0.7160 CNY/h)",
+      "type": "SA5.4XLARGE32"
+    },
+    "metrics": {
+      "cpu_s": 0.297,
+      "instructions": 1980319944,
+      "rss_mib": 105.0,
+      "wall_s": 0.281
+    },
+    "mode": "default",
+    "model": "bcastByz/bcastByz",
+    "provenance": {
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "count_problems": [],
+      "legacy": false,
+      "measurement_source": "work/bench-archive/cold-ff535c76-s5of8.json/runs/small:bcastByz/bcastByz:default:1w",
+      "pointer": "/measurement",
+      "repetitions": {
+        "completed": 3,
+        "requested": 3
+      },
+      "source": "bench/records/4c0888c32a09a3c7cfcc23162913649533b0af68920ebd113f2d0361472e7d31.json"
+    },
+    "raw_result": {
+      "args": [],
+      "cache": {
+        "initial_state": "empty",
+        "mode": "cold-per-sample",
+        "warmup": false
+      },
+      "category": [
+        "corpus"
+      ],
+      "cgroup_mib": null,
+      "compatibility": false,
+      "content_digest": "e2bcdb0f572ed452a5208bd9fc9fa6d3e7fe38e60ca572629cbc22ce9d140209",
+      "count_problems": [],
+      "cpu": [
+        0.296,
+        0.297,
+        0.299
+      ],
+      "depth": 7,
+      "distinct": 680,
+      "env": null,
+      "generated": 10434,
+      "instructions": [
+        1974635124,
+        1980670062,
+        1980319944
+      ],
+      "load": [
+        2.08,
+        2.0
+      ],
+      "median": 0.281,
+      "min": 0.278,
+      "mode": "default",
+      "model": "bcastByz/bcastByz",
+      "result": "success",
+      "rss_mib": [
+        105.0,
+        105.4,
+        103.3
+      ],
+      "samples": [
+        {
+          "compatibility": false,
+          "cpu_s": 0.296,
+          "depth": 7,
+          "distinct": 680,
+          "generated": 10434,
+          "maxrss_mib": 105.0,
+          "optimizations": [
+            "symmetry Permutations(Proc) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 0.29
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.297,
+          "depth": 7,
+          "distinct": 680,
+          "generated": 10434,
+          "maxrss_mib": 105.4,
+          "optimizations": [
+            "symmetry Permutations(Proc) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 0.278
+        },
+        {
+          "compatibility": false,
+          "cpu_s": 0.299,
+          "depth": 7,
+          "distinct": 680,
+          "generated": 10434,
+          "maxrss_mib": 103.3,
+          "optimizations": [
+            "symmetry Permutations(Proc) (certificate generated; safety and liveness checks)"
+          ],
+          "result": "success",
+          "wall_s": 0.281
+        }
+      ],
+      "tier": "small",
+      "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+      "tool": "tlx",
+      "variant": "cold",
+      "walls": [
+        0.29,
+        0.278,
+        0.281
+      ],
+      "warmups": [],
+      "workers": 1
+    },
+    "revision": "ff535c76b00b",
+    "samples": {
+      "cpu_s": [
+        0.296,
+        0.297,
+        0.299
+      ],
+      "wall_s": [
+        0.29,
+        0.278,
+        0.281
+      ]
+    },
+    "schema_version": 2,
+    "tlc_version": "1813307068bbc5759a441df820f3f548948d6b7a",
+    "tool": "tlx",
+    "workers": 1
+  },
+  "schema_version": 2
+}
