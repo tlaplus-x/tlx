@@ -424,13 +424,21 @@ impl<'a> TotalityChecker<'a> {
             if !self.apply_fact_checked(cond, true, in_prime, &mut t_env, steps) {
                 return None;
             }
-            let step_sh = if t_env.unreachable { Shape::Bottom } else { self.check_expr(step, allow_prime, in_prime, &t_env, steps)? };
+            let step_sh = if t_env.unreachable && !self.has_int_groups() {
+                Shape::Bottom
+            } else {
+                self.check_expr(step, allow_prime, in_prime, &t_env, steps)?
+            };
             if shape_leq(&step_sh, &x_union) {
                 let mut f_env = iter_env.clone();
                 if !self.apply_fact_checked(cond, false, in_prime, &mut f_env, steps) {
                     return None;
                 }
-                let base_sh = if f_env.unreachable { Shape::Bottom } else { self.check_expr(base, allow_prime, in_prime, &f_env, steps)? };
+                let base_sh = if f_env.unreachable && !self.has_int_groups() {
+                    Shape::Bottom
+                } else {
+                    self.check_expr(base, allow_prime, in_prime, &f_env, steps)?
+                };
                 if shape_contains_top(&x_union) || shape_contains_top(&base_sh) {
                     return None;
                 }
@@ -548,7 +556,11 @@ impl<'a> TotalityChecker<'a> {
             if !self.apply_fact_checked(cond, true, in_prime, &mut t_env, steps) {
                 return None;
             }
-            let step_sh = if t_env.unreachable { Shape::Bottom } else { self.check_expr(step, allow_prime, in_prime, &t_env, steps)? };
+            let step_sh = if t_env.unreachable && !self.has_int_groups() {
+                Shape::Bottom
+            } else {
+                self.check_expr(step, allow_prime, in_prime, &t_env, steps)?
+            };
             if assumes_allocated && !matches!(step_sh, Shape::Bottom) && !shape_leq(&step_sh, &fact.dom_shape) {
                 return None;
             }

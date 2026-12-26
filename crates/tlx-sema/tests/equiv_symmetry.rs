@@ -3485,3 +3485,172 @@ fn opaque_string_scalarsets_certify_keyed_fixtures_and_refuse_collisions() {
         assert!(certify_typed_roots(name, spec, base_cfg, "Init", "Next", &["Inv"], &k_group).is_none(), "{name} must fail closed");
     }
 }
+
+#[test]
+fn int_scalarset_unreachable_branches_decline_invalid_sorts_and_certify_valid_sorts() {
+    use super::{
+        partial_equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
+        temporal_symmetry_certificate_with_typed_groups_and_layout, unobserved_projection_with_spec, verify_lean, SAFETY_THEOREMS,
+    };
+    use tlx_sema::optimize::{subgroup_symmetry_certificate_with_spec_and_layout_with_oracle, SymSubgroup, TemporalSpec};
+
+    let int_group = [SymGroup::int(vec![1, 2, 3])];
+    let int_subgroup = SymSubgroup { groups: int_group.to_vec(), generators: vec![vec![vec![1, 2, 0]]] };
+    let int_cfg = "CONSTANT Proc = {1, 2, 3}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+    // 1. Negative sort-separation counterexamples: unreachable IF/CASE/Implies/And/Or/EXCEPT
+    //    arms that violate `EquivSymCertificate.lean` `checkModelSorts` MUST cleanly decline
+    //    across total, partial, subgroup, and temporal Int-scalarset certification.
+    let bad_specs = [
+        ("IntUnreachIfThen", "(IF flag = 1 THEN 0 ELSE owner) \\in Proc"),
+        ("IntUnreachIfElse", "(IF flag = 0 THEN owner ELSE 0) \\in Proc"),
+        ("IntUnreachIfBottomArith", "(IF flag = 1 THEN flag + 1 ELSE owner) \\in Proc"),
+        ("IntUnreachCaseArm", "CASE flag = 1 -> owner < 2 [] OTHER -> owner \\in Proc"),
+        ("IntUnreachCaseOther", "CASE flag = 0 -> owner \\in Proc [] OTHER -> owner < 2"),
+        ("IntUnreachCaseExpr", "(CASE flag = 1 -> 0 [] OTHER -> owner) \\in Proc"),
+        ("IntUnreachImplArith", "flag = 1 => owner + 1 = 2"),
+        ("IntUnreachImplBottomPlusKey", "flag = 1 => flag + owner = 2"),
+        ("IntUnreachOwnerEmptyImpl", "owner \\in {} => owner + 1 = 2"),
+        ("IntUnreachAndCmp", "(flag = 1 /\\ owner < 2) \\/ owner \\in Proc"),
+        ("IntUnreachOrCmp", "flag = 0 \\/ owner < 2"),
+        ("IntAbsentExceptKey", "([m EXCEPT ![0] = owner])[1] = 0"),
+    ];
+    for (name, inv_expr) in bad_specs {
+        let spec = format!(
+            "---- MODULE {name} ----\n\
+             EXTENDS Naturals\n\
+             CONSTANT Proc\n\
+             VARIABLES flag, owner, m\n\
+             Init == flag = 0 /\\ owner \\in Proc /\\ m = [i \\in 1..2 |-> 0]\n\
+             Next == UNCHANGED <<flag, owner, m>>\n\
+             Inv == {inv_expr}\n\
+             ====\n"
+        );
+        let p = load_single(name, &spec);
+        let cfg = parse_cfg(int_cfg).unwrap();
+        let init = root_call(&p, "Init");
+        let next = root_call(&p, "Next");
+        let inv = [root_call(&p, "Inv")];
+        let check_spec = CheckSpec::invariants_only(&inv);
+        assert!(
+            symmetry_certificate_with_typed_groups_and_layout(&p, &cfg, &init, &next, check_spec, &int_group).is_none(),
+            "{name}: total Int scalarset certification must decline invalid sort"
+        );
+        assert!(
+            partial_equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle(
+                &p, &cfg, &init, &next, check_spec, &int_group, None,
+            )
+            .is_none(),
+            "{name}: partial Int scalarset certification must decline invalid sort"
+        );
+        assert!(
+            subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(&p, &cfg, &init, &next, check_spec, &int_subgroup, None)
+                .is_none(),
+            "{name}: subgroup Int scalarset certification must decline invalid sort"
+        );
+        let temporal = TemporalSpec { state_atoms: &inv, action_atoms: &[], fairness: &[] };
+        assert!(
+            temporal_symmetry_certificate_with_typed_groups_and_layout(&p, &cfg, &init, &next, CheckSpec::default(), temporal, &int_group)
+                .is_none(),
+            "{name}: temporal Int scalarset certification must decline invalid sort"
+        );
+    }
+
+    // 2. Non-regression when `!has_int_groups()`: ModelValue scalarsets and dead-variable
+    //    erasure (`is_provably_infallible`) continue pruning unreachable branches normally.
+    let mv_spec = r#"---- MODULE MvUnreachPrune ----
+EXTENDS Naturals
+CONSTANT Proc
+VARIABLES flag, owner
+Init == flag = 0 /\ owner \in Proc
+Next == UNCHANGED <<flag, owner>>
+Inv ==
+  /\ (IF flag = 1 THEN 1 \div flag ELSE owner) \in Proc
+  /\ (CASE flag = 1 -> (1 \div flag) = 0 [] OTHER -> owner \in Proc)
+====
+"#;
+    let mv_cfg = "CONSTANT Proc = {p1, p2, p3}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let mv_group = [SymGroup::model(vec!["p1".into(), "p2".into(), "p3".into()])];
+    let mv_cert = certify_typed_roots("MvUnreachPrune", mv_spec, mv_cfg, "Init", "Next", &["Inv"], &mv_group)
+        .expect("ModelValue scalarset must keep pruning unreachable branches");
+    assert!(mv_cert.contains("namespace TlxOptimization.GeneratedEquivSymmetry"));
+
+    let erase_spec = r#"---- MODULE EraseUnreachPrune ----
+EXTENDS Naturals
+VARIABLES flag, dead
+Init == flag = 0 /\ dead = 0
+Next ==
+  /\ flag' = 0
+  /\ dead' = IF flag = 1 THEN 1 \div flag ELSE (CASE flag = 1 -> 1 \div flag [] OTHER -> dead)
+Inv == flag = 0
+====
+"#;
+    let erase_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let ep = load_single("EraseUnreachPrune", erase_spec);
+    let ecfg = parse_cfg(erase_cfg).unwrap();
+    let einit = root_call(&ep, "Init");
+    let enext = root_call(&ep, "Next");
+    let einv = [root_call(&ep, "Inv")];
+    assert!(
+        unobserved_projection_with_spec(&ep, &ecfg, &einit, &enext, CheckSpec::invariants_only(&einv)).is_some(),
+        "dead-variable erasure must keep pruning unreachable IF/CASE branches"
+    );
+
+    // 3. Positive Int scalarset test: unreachable branches that respect Int key sorts still
+    //    certify cleanly and pass Lean 4 kernel checking + `#print axioms`.
+    let good_spec = r#"---- MODULE IntUnreachValidSorts ----
+EXTENDS Naturals
+CONSTANT Proc
+VARIABLES flag, owner
+Init == flag = 0 /\ owner \in Proc
+Next == flag' = 0 /\ owner' \in Proc
+Inv ==
+  /\ (IF flag = 1 THEN owner ELSE owner) \in Proc
+  /\ (CASE flag = 1 -> owner = owner [] OTHER -> owner \in Proc)
+  /\ (flag = 1 => owner \in Proc)
+====
+"#;
+    let gp = load_single("IntUnreachValidSorts", good_spec);
+    let gcfg = parse_cfg(int_cfg).unwrap();
+    let ginit = root_call(&gp, "Init");
+    let gnext = root_call(&gp, "Next");
+    let ginv = [root_call(&gp, "Inv")];
+    let cert = symmetry_certificate_with_typed_groups_and_layout(&gp, &gcfg, &ginit, &gnext, CheckSpec::invariants_only(&ginv), &int_group)
+        .expect("sort-respecting unreachable Int scalarset branches must still certify");
+    assert!(cert.certificate.contains("theorem sorts_valid"));
+    let mut theorems = SAFETY_THEOREMS.to_vec();
+    theorems.push("sorts_valid");
+    verify_lean("int-unreach-valid-sorts", &cert.certificate, &theorems);
+
+    // 4. Default-stack stack-safety regression: a flat 512-invariant list produces a 512-deep
+    //    left-nested `Form.conj` chain; sort validation (parse, eval, and drop) must handle it
+    //    without overflowing the default 2 MiB test thread stack.
+    let flat_spec = r#"---- MODULE IntFlatInvList ----
+EXTENDS Naturals
+CONSTANT Proc
+VARIABLES flag, owner
+Init == flag = 0 /\ owner \in Proc
+Next == flag' = 0 /\ owner' \in Proc
+Inv == owner \in Proc
+BadInv == (IF flag = 1 THEN 0 ELSE owner) \in Proc
+====
+"#;
+    let fp = load_single("IntFlatInvList", flat_spec);
+    let fcfg = parse_cfg(int_cfg).unwrap();
+    let finit = root_call(&fp, "Init");
+    let fnext = root_call(&fp, "Next");
+    let finv = root_call(&fp, "Inv");
+    let many_ok: Vec<Expr> = std::iter::repeat_n(finv.clone(), 512).collect();
+    let many_cert =
+        symmetry_certificate_with_typed_groups_and_layout(&fp, &fcfg, &finit, &fnext, CheckSpec::invariants_only(&many_ok), &int_group)
+            .expect("512 flat valid invariants on Int scalarset must certify on default thread stack");
+    assert!(many_cert.certificate.contains("theorem sorts_valid"));
+
+    let mut many_bad = many_ok;
+    many_bad[0] = root_call(&fp, "BadInv");
+    assert!(
+        symmetry_certificate_with_typed_groups_and_layout(&fp, &fcfg, &finit, &fnext, CheckSpec::invariants_only(&many_bad), &int_group)
+            .is_none(),
+        "512 flat invariants containing an unreachable Int-sort mismatch must cleanly decline on default thread stack"
+    );
+}

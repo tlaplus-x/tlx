@@ -10,8 +10,8 @@ use std::fmt::Write;
 use tlx_front::cfg::Config;
 
 use super::equiv_sym::{
-    collect_const_bindings, lower::LowerCtx, lower_safety_forms, output as equiv_out, validate_subgroup, validate_typed_groups,
-    ConstOracle, GroupInfo, GroupMask, MovedKeys,
+    collect_const_bindings, ir::FormId, lower::LowerCtx, lower_safety_forms, output as equiv_out, sort_check, validate_subgroup,
+    validate_typed_groups, ConstOracle, GroupInfo, GroupMask, MovedKeys,
 };
 use super::spec::{CertifiedSymmetry, CheckSpec, OwnedTemporalSpec, ScalarsetLayout, SymGroup, SymGroupKind, SymSubgroup, TemporalSpec};
 use super::sym_norm::SymNormalizer;
@@ -22,17 +22,99 @@ use crate::hir::{Expr, ExprKind};
 use crate::optimize::lean::literal;
 use crate::Program;
 
-/// Lowered temporal atoms and fairness obligations ready for Lean rendering.
+/// Lowered temporal atoms and fairness obligations stored as shared `RuleIr`
+/// [`FormId`]s so sort checking and Lean rendering consume one representation.
 struct LoweredTemporal {
-    state_atoms: Vec<String>,
-    action_atoms: Vec<String>,
+    state_atoms: Vec<LoweredStateAtom>,
+    action_atoms: Vec<FormId>,
     fairness: Vec<LoweredFair>,
+}
+
+enum LoweredStateAtom {
+    Pred(FormId),
+    Enabled(FormId),
+}
+
+impl LoweredStateAtom {
+    fn form_id(&self) -> FormId {
+        match self {
+            Self::Pred(id) | Self::Enabled(id) => *id,
+        }
+    }
+
+    fn render_lean(&self, ctx: &mut LowerCtx<'_>) -> Option<String> {
+        match self {
+            Self::Pred(id) => Some(format!("(StateAtomForm.pred {})", ctx.render_form_committed(*id)?)),
+            Self::Enabled(id) => Some(format!("(StateAtomForm.enabled {})", ctx.render_form_committed(*id)?)),
+        }
+    }
+}
+
+enum LoweredFairEnabled {
+    GraphStep,
+    RawAction,
+    RawOther(FormId),
+    StatePred(FormId),
+}
+
+impl LoweredFairEnabled {
+    fn form_id(&self) -> Option<FormId> {
+        match self {
+            Self::GraphStep | Self::RawAction => None,
+            Self::RawOther(id) | Self::StatePred(id) => Some(*id),
+        }
+    }
+
+    fn render_lean(&self, ctx: &mut LowerCtx<'_>) -> Option<String> {
+        match self {
+            Self::GraphStep => Some("FairEnabledForm.graphStep".to_string()),
+            Self::RawAction => Some("FairEnabledForm.rawAction".to_string()),
+            Self::RawOther(id) => Some(format!("(FairEnabledForm.rawOther {})", ctx.render_form_committed(*id)?)),
+            Self::StatePred(id) => Some(format!("(FairEnabledForm.statePred {})", ctx.render_form_committed(*id)?)),
+        }
+    }
 }
 
 struct LoweredFair {
     strong: bool,
-    step_form: String,
-    enabled_form: String,
+    step_form: FormId,
+    enabled_form: LoweredFairEnabled,
+}
+
+impl LoweredTemporal {
+    fn extra_form_ids(&self) -> Vec<FormId> {
+        let mut out = Vec::with_capacity(self.state_atoms.len() + self.action_atoms.len() + self.fairness.len() * 2);
+        out.extend(self.state_atoms.iter().map(LoweredStateAtom::form_id));
+        out.extend(self.action_atoms.iter().copied());
+        for fair in &self.fairness {
+            out.push(fair.step_form);
+            if let Some(id) = fair.enabled_form.form_id() {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    fn render_lean(&self, ctx: &mut LowerCtx<'_>) -> Option<RenderedTemporal> {
+        let state_atoms = self.state_atoms.iter().map(|sa| sa.render_lean(ctx)).collect::<Option<Vec<_>>>()?;
+        let action_atoms = self.action_atoms.iter().map(|&id| ctx.render_form_committed(id)).collect::<Option<Vec<_>>>()?;
+        let fairness = self
+            .fairness
+            .iter()
+            .map(|f| {
+                let step = ctx.render_form_committed(f.step_form)?;
+                let enabled = f.enabled_form.render_lean(ctx)?;
+                Some(format!("{{ strong := {}, stepForm := {step}, enabledForm := {enabled} }}", f.strong))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(RenderedTemporal { state_atoms, action_atoms, fairness })
+    }
+}
+
+struct RenderedTemporal {
+    state_atoms: Vec<String>,
+    action_atoms: Vec<String>,
+    fairness: Vec<String>,
 }
 
 /// Generate a connected `GeneratedTemporalSymmetry` Lean certificate covering
@@ -121,7 +203,7 @@ fn certify_temporal_core(
         Some(gens) => LowerCtx::for_subgroup(program, groups, all_keys, &const_bindings, &totality, gens, oracle),
         None => LowerCtx::new_with_oracle(program, groups, all_keys, &const_bindings, &totality, oracle),
     };
-    let owned_forms = lower_safety_forms(&mut ctx, &init_norm, &next_norm, norm_spec)?;
+    let form_ids = lower_safety_forms(&mut ctx, &init_norm, &next_norm, norm_spec)?;
     let lowered_temporal = lower_temporal(&mut ctx, &owned_temporal)?;
 
     let full_mask: GroupMask = ((1u32 << groups.len()) - 1) as GroupMask;
@@ -129,8 +211,7 @@ fn certify_temporal_core(
         return None;
     }
 
-    let forms = owned_forms.as_forms();
-    let open = render_temporal(program, groups, generators, &mut ctx, init, &forms, &lowered_temporal, var_layouts.as_deref())?;
+    let open = render_temporal(program, groups, generators, &mut ctx, init, &form_ids, &lowered_temporal, var_layouts.as_deref())?;
     let cert = norm.attach_const_subst(open)?;
     let kind = if generators.is_some() { super::ProofCertKind::TemporalSubgroupSymmetry } else { super::ProofCertKind::TemporalSymmetry };
     Some(CertifiedSymmetry { kind, certificate: cert, var_layouts })
@@ -179,27 +260,27 @@ fn check_temporal_totality(totality: &TotalityChecker<'_>, temporal: &OwnedTempo
 fn lower_temporal(ctx: &mut LowerCtx<'_>, temporal: &OwnedTemporalSpec) -> Option<LoweredTemporal> {
     let mut state_atoms = Vec::with_capacity(temporal.state_atoms.len());
     for sa in &temporal.state_atoms {
-        let rendered = match unwrap_enabled(sa) {
-            Some(inner) => format!("(StateAtomForm.enabled {})", ctx.lower_action_pred(inner)?),
-            None => format!("(StateAtomForm.pred {})", ctx.lower_form(sa, false)?),
+        let lowered = match unwrap_enabled(sa) {
+            Some(inner) => LoweredStateAtom::Enabled(ctx.lower_action_pred_ir(inner)?),
+            None => LoweredStateAtom::Pred(ctx.lower_form_ir(sa, false)?),
         };
-        state_atoms.push(rendered);
+        state_atoms.push(lowered);
     }
 
     let mut action_atoms = Vec::with_capacity(temporal.action_atoms.len());
     for aa in &temporal.action_atoms {
-        action_atoms.push(ctx.lower_action_pred(aa)?);
+        action_atoms.push(ctx.lower_action_pred_ir(aa)?);
     }
 
     let mut fairness = Vec::with_capacity(temporal.fairness.len());
     for fair in &temporal.fairness {
-        let step_form = ctx.lower_action_pred(&fair.step)?;
+        let step_form = ctx.lower_action_pred_ir(&fair.step)?;
         let enabled_form = match &fair.enabled_pred {
-            None => "FairEnabledForm.graphStep".to_string(),
+            None => LoweredFairEnabled::GraphStep,
             Some(ep) => match unwrap_enabled(ep) {
-                Some(inner) if expr_alpha_eq(inner, &fair.step) => "FairEnabledForm.rawAction".to_string(),
-                Some(inner) => format!("(FairEnabledForm.rawOther {})", ctx.lower_action_pred(inner)?),
-                None => format!("(FairEnabledForm.statePred {})", ctx.lower_form(ep, false)?),
+                Some(inner) if expr_alpha_eq(inner, &fair.step) => LoweredFairEnabled::RawAction,
+                Some(inner) => LoweredFairEnabled::RawOther(ctx.lower_action_pred_ir(inner)?),
+                None => LoweredFairEnabled::StatePred(ctx.lower_form_ir(ep, false)?),
             },
         };
         fairness.push(LoweredFair { strong: fair.strong, step_form, enabled_form });
@@ -221,15 +302,10 @@ fn write_list_def(out: &mut String, decl: &str, items: &[String]) {
     out.push_str("]\n");
 }
 
-fn write_temporal_defs(out: &mut String, var_ty: &str, temporal: &LoweredTemporal) {
+fn write_temporal_defs(out: &mut String, var_ty: &str, temporal: &RenderedTemporal) {
     write_list_def(out, &format!("def stateAtoms : List (StateAtomForm GroupCount {var_ty})"), &temporal.state_atoms);
     write_list_def(out, &format!("def actionAtoms : List (Form GroupCount {var_ty})"), &temporal.action_atoms);
-    let fair_items: Vec<String> = temporal
-        .fairness
-        .iter()
-        .map(|f| format!("{{ strong := {}, stepForm := {}, enabledForm := {} }}", f.strong, f.step_form, f.enabled_form))
-        .collect();
-    write_list_def(out, &format!("def fairness : List (FairObligation GroupCount {var_ty})"), &fair_items);
+    write_list_def(out, &format!("def fairness : List (FairObligation GroupCount {var_ty})"), &temporal.fairness);
 }
 
 fn write_temporal_sorts_valid(out: &mut String, is_subgroup: bool, constrained: bool) {
@@ -266,20 +342,23 @@ fn render_temporal(
     generators: Option<&[Vec<Vec<usize>>]>,
     ctx: &mut LowerCtx<'_>,
     initial: &Expr,
-    forms: &equiv_out::Forms<'_>,
+    form_ids: &equiv_out::SafetyFormIds,
     temporal: &LoweredTemporal,
     var_layouts: Option<&[ScalarsetLayout]>,
 ) -> Option<OpenCert> {
-    let rendered_consts: Vec<String> = if generators.is_some() {
-        let lowered_consts = ctx.lowered_consts.clone();
-        lowered_consts.iter().map(|c| c.to_lean(&mut |k| ctx.atom_id_of(k))).collect()
-    } else {
-        Vec::new()
-    };
-    let rendered_var_sorts: Option<Vec<String>> = match var_layouts {
-        Some(ls) => Some(ls.iter().map(|l| equiv_out::render_sort_ty(l, ctx)).collect::<Option<Vec<_>>>()?),
-        None => None,
-    };
+    let lowered_consts = if generators.is_some() { ctx.lowered_consts.clone() } else { Vec::new() };
+    let rendered_consts: Vec<String> = lowered_consts.iter().map(|c| c.to_lean(&mut |k| ctx.atom_id_of(k))).collect();
+    let var_sorts = equiv_out::build_var_sorts(var_layouts, ctx)?;
+    if let Some(ref vs) = var_sorts {
+        let extra = temporal.extra_form_ids();
+        let consts = generators.is_some().then_some(lowered_consts.as_slice());
+        if !sort_check::check_model_sorts(&ctx.ir, groups, &ctx.atoms, vs, consts, form_ids, &extra) {
+            return None;
+        }
+    }
+    let owned_forms = ctx.render_safety_forms(form_ids)?;
+    let forms = owned_forms.as_forms();
+    let rendered_temporal = temporal.render_lean(ctx)?;
 
     let mut out = String::from(include_str!("../EquivSymCertificate.lean"));
     out.push_str(include_str!("../OrbitQuotient.lean"));
@@ -303,7 +382,7 @@ fn render_temporal(
     );
 
     equiv_out::write_common_header(&mut out, groups, program.vars.len(), ctx, initial);
-    if let Some(ref vs) = rendered_var_sorts {
+    if let Some(ref vs) = var_sorts {
         equiv_out::write_sort_defs(&mut out, groups, vs, &ctx.atoms);
     }
     if let Some(gens) = generators {
@@ -331,9 +410,9 @@ fn render_temporal(
     if let Some(gens) = generators {
         equiv_out::write_subgroup_consts_and_generators(&mut out, &rendered_consts, gens);
     }
-    equiv_out::write_safety_forms(&mut out, var_ty, forms);
-    write_temporal_defs(&mut out, var_ty, temporal);
-    if rendered_var_sorts.is_some() {
+    equiv_out::write_safety_forms(&mut out, var_ty, &forms);
+    write_temporal_defs(&mut out, var_ty, &rendered_temporal);
+    if var_sorts.is_some() {
         write_temporal_sorts_valid(&mut out, is_subgroup, forms.constrained);
     }
     if is_subgroup {

@@ -1,5 +1,5 @@
-//! Lower normalized HIR formulas and set predicates into the `EquivRule` Lean IR
-//! with explicit De Bruijn local bindings.
+//! Lower normalized HIR formulas and set predicates into the shared `equiv_sym`
+//! flat-arena IR (`RuleIr`) with explicit De Bruijn local bindings.
 //!
 //! Scoped frame state lives in [`scope`], core value expressions in [`expr`],
 //! `EXCEPT` paths and comprehensions in [`comprehension`], constant sets and
@@ -21,6 +21,8 @@ use std::sync::Arc;
 use tlx_front::cfg::CfgValue;
 
 use super::const_eval::{self, ConstOracle, ConstVal};
+use super::ir::{self, ExprId, FormId, RuleExpr, RuleForm, RuleIr, RuleSetPred, RuleVar, SetPredId};
+use super::output::{OwnedForms, SafetyFormIds};
 use super::{AtomKey, GroupInfo, GroupMask, MovedKeys};
 use crate::optimize::phase::sym_totality::{CheckEnv, InitEvalPlan, Shape, TotalityChecker};
 use crate::optimize::phase::SymGroupKind;
@@ -55,6 +57,7 @@ pub(in crate::optimize::phase) struct LowerCtx<'a> {
     locals: Vec<Slot>,
     nodes: usize,
     emitted_bytes: usize,
+    pub(in crate::optimize::phase) ir: RuleIr,
     pub(in crate::optimize::phase) used_groups: GroupMask,
     pub(in crate::optimize::phase) atoms: Vec<AtomKey>,
     atom_ids: BTreeMap<AtomKey, usize>,
@@ -148,6 +151,7 @@ impl<'a> LowerCtx<'a> {
             locals: Vec::new(),
             nodes: 0,
             emitted_bytes: 0,
+            ir: RuleIr::new(),
             used_groups: 0,
             atoms: Vec::new(),
             atom_ids: BTreeMap::new(),
@@ -180,12 +184,16 @@ impl<'a> LowerCtx<'a> {
         self.init_eval_plan = Some(init_plan);
     }
 
-    pub(super) fn state_var_term(&self, idx: usize) -> String {
-        if self.subgroup_generators.is_some() {
-            format!("(.inl ⟨{idx}, by decide⟩)")
-        } else {
-            format!("⟨{idx}, by decide⟩")
-        }
+    pub(super) fn expr(&mut self, e: RuleExpr) -> Option<ExprId> {
+        self.ir.push_expr(e)
+    }
+
+    pub(super) fn form(&mut self, f: RuleForm) -> Option<FormId> {
+        self.ir.push_form(f)
+    }
+
+    pub(super) fn set_pred(&mut self, s: RuleSetPred) -> Option<SetPredId> {
+        self.ir.push_set_pred(s)
     }
 
     pub(super) fn int_groups_mask(&self) -> GroupMask {
@@ -201,10 +209,10 @@ impl<'a> LowerCtx<'a> {
     /// In subgroup-certificate mode, evaluate a closed expression into a finite
     /// `ConstVal` (lifting orbit-complete `SymGroupKind::Int` positions when
     /// stabilized by `subgroup_generators`), verify it is fixed by every subgroup
-    /// generator, intern it in `lowered_consts`, and emit `.inr ⟨cid, by decide⟩`.
+    /// generator, intern it in `lowered_consts`, and emit `RuleVar::Const(cid)`.
     /// When `require_int_key` is true, only succeeds if the lifted constant actually
     /// contains at least one `SymGroupKind::Int` key.
-    pub(super) fn try_lower_subgroup_const(&mut self, e: &Expr, require_int_key: bool) -> Option<String> {
+    pub(super) fn try_lower_subgroup_const(&mut self, e: &Expr, require_int_key: bool) -> Option<ExprId> {
         let gens = self.subgroup_generators?;
         let val = const_eval::eval_stabilized_closed_const(
             self.groups,
@@ -226,13 +234,13 @@ impl<'a> LowerCtx<'a> {
             self.lowered_const_ids.insert(val, id);
             id
         };
-        Some(format!("(Expr.var (.inr ⟨{cid}, by decide⟩))"))
+        self.expr(RuleExpr::Var(RuleVar::Const(cid)))
     }
 
     /// In full-product mode (`subgroup_generators.is_none()`), lower a closed
     /// key-free constant expression (`val.used_groups() == 0`) directly into
-    /// `EquivRule.Expr` literals so totality and lowering stay lockstep.
-    pub(super) fn try_lower_key_free_const(&mut self, e: &Expr) -> Option<String> {
+    /// `RuleIr` literals so totality and lowering stay lockstep.
+    pub(super) fn try_lower_key_free_const(&mut self, e: &Expr) -> Option<ExprId> {
         if self.subgroup_generators.is_some() {
             return None;
         }
@@ -247,14 +255,14 @@ impl<'a> LowerCtx<'a> {
         self.lower_key_free_const_val(&val)
     }
 
-    fn lower_key_free_const_val(&mut self, val: &ConstVal) -> Option<String> {
+    fn lower_key_free_const_val(&mut self, val: &ConstVal) -> Option<ExprId> {
         self.bump()?;
         match val {
             ConstVal::Key(_, _) => None,
             ConstVal::Atom(a) => {
                 if let AtomKey::Str(s) = a {
                     let id = self.str_atom_id(s)?;
-                    return Some(format!("(Expr.atom {id})"));
+                    return self.expr(RuleExpr::Atom(id));
                 }
                 if let AtomKey::Model(m) = a {
                     if self.all_keys.contains_model(m) {
@@ -262,19 +270,19 @@ impl<'a> LowerCtx<'a> {
                     }
                 }
                 let id = self.atom_id(a.clone());
-                Some(format!("(Expr.atom {id})"))
+                self.expr(RuleExpr::Atom(id))
             }
             ConstVal::Seq(xs) => {
                 let items: Vec<_> = xs.iter().map(|x| self.lower_key_free_const_val(x)).collect::<Option<_>>()?;
-                self.charge(format!("(Expr.seqLit [{}])", items.join(", ")))
+                self.expr(RuleExpr::SeqLit(items))
             }
             ConstVal::Set(xs) => {
                 let items: Vec<_> = xs.iter().map(|x| self.lower_key_free_const_val(x)).collect::<Option<_>>()?;
-                self.charge(format!("(Expr.setEnum [{}])", items.join(", ")))
+                self.expr(RuleExpr::SetEnum(items))
             }
             ConstVal::Fn(map) => {
                 if map.is_empty() {
-                    return Some("(Expr.seqLit [])".to_string());
+                    return self.expr(RuleExpr::SeqLit(Vec::new()));
                 }
                 if const_eval::is_record_map(map) {
                     let mut pairs = Vec::with_capacity(map.len());
@@ -282,18 +290,22 @@ impl<'a> LowerCtx<'a> {
                         let ConstVal::Atom(AtomKey::Str(name)) = k else { return None };
                         let fid = self.str_atom_id(name)?;
                         let ev = self.lower_key_free_const_val(v)?;
-                        pairs.push(format!("({fid}, {ev})"));
+                        pairs.push((fid, ev));
                     }
-                    return self.charge(format!("(Expr.recLit [{}])", pairs.join(", ")));
+                    return self.expr(RuleExpr::RecLit(pairs));
                 }
                 let mut iter = map.iter();
                 let (k0, v0) = iter.next()?;
-                let mut acc = format!("(Expr.colonGt {} {})", self.lower_key_free_const_val(k0)?, self.lower_key_free_const_val(v0)?);
+                let ek0 = self.lower_key_free_const_val(k0)?;
+                let ev0 = self.lower_key_free_const_val(v0)?;
+                let mut acc = self.expr(RuleExpr::ColonGt(ek0, ev0))?;
                 for (k, v) in iter {
-                    let entry = format!("(Expr.colonGt {} {})", self.lower_key_free_const_val(k)?, self.lower_key_free_const_val(v)?);
-                    acc = self.charge(format!("(Expr.atAt {acc} {entry})"))?;
+                    let ek = self.lower_key_free_const_val(k)?;
+                    let ev = self.lower_key_free_const_val(v)?;
+                    let entry = self.expr(RuleExpr::ColonGt(ek, ev))?;
+                    acc = self.expr(RuleExpr::AtAt(acc, entry))?;
                 }
-                self.charge(acc)
+                Some(acc)
             }
         }
     }
@@ -307,16 +319,41 @@ impl<'a> LowerCtx<'a> {
         (self.nodes <= MAX_NODES && self.emitted_bytes <= MAX_EMITTED_BYTES).then_some(())
     }
 
-    /// Guard an intermediate lowered subtree against exceeding the remaining emitted-byte budget
-    /// without double-charging descendant bytes at every ancestor.
-    fn charge(&self, s: String) -> Option<String> {
-        (self.emitted_bytes.saturating_add(s.len()) <= MAX_EMITTED_BYTES).then_some(s)
+    fn remaining_bytes(&self) -> usize {
+        MAX_EMITTED_BYTES.saturating_sub(self.emitted_bytes)
     }
 
-    /// Commit a completed top-level lowered form/expression against the cumulative byte budget.
     fn commit_bytes(&mut self, s: String) -> Option<String> {
         self.emitted_bytes = self.emitted_bytes.saturating_add(s.len());
         (self.emitted_bytes <= MAX_EMITTED_BYTES).then_some(s)
+    }
+
+    pub(in crate::optimize::phase) fn render_form_committed(&mut self, id: FormId) -> Option<String> {
+        let s = self.ir.render_form(id, self.groups.len(), self.subgroup_generators.is_some(), self.remaining_bytes())?;
+        self.commit_bytes(s)
+    }
+
+    pub(in crate::optimize::phase) fn render_expr_committed(&mut self, id: ExprId) -> Option<String> {
+        let s = self.ir.render_expr(id, self.groups.len(), self.subgroup_generators.is_some(), self.remaining_bytes())?;
+        self.commit_bytes(s)
+    }
+
+    pub(in crate::optimize::phase) fn render_set_pred_committed(&mut self, id: SetPredId) -> Option<String> {
+        let s = self.ir.render_set_pred(id, self.groups.len(), self.subgroup_generators.is_some(), self.remaining_bytes())?;
+        self.commit_bytes(s)
+    }
+
+    pub(in crate::optimize::phase) fn render_safety_forms(&mut self, ids: &SafetyFormIds) -> Option<OwnedForms> {
+        Some(OwnedForms {
+            init: self.render_form_committed(ids.init)?,
+            next: self.render_form_committed(ids.next)?,
+            obs: self.render_form_committed(ids.obs)?,
+            init_obs: self.render_form_committed(ids.init_obs)?,
+            constraint: self.render_form_committed(ids.constraint)?,
+            action_constraint: self.render_form_committed(ids.action_constraint)?,
+            action_obs: self.render_form_committed(ids.action_obs)?,
+            constrained: ids.constrained,
+        })
     }
 
     fn atom_id(&mut self, key: AtomKey) -> usize {
@@ -416,17 +453,9 @@ impl<'a> LowerCtx<'a> {
     }
 
     fn mask_lean(&self, mask: GroupMask) -> String {
-        let mut parts = Vec::new();
-        for gi in 0..self.groups.len() {
-            if (mask & (1 << gi)) != 0 {
-                parts.push(format!("g.val == {gi}"));
-            }
-        }
-        if parts.is_empty() {
-            "(fun _ => false)".to_string()
-        } else {
-            format!("(fun g => {})", parts.join(" || "))
-        }
+        let mut out = String::new();
+        ir::write_group_mask(&mut out, self.groups.len(), mask);
+        out
     }
 
     fn str_groups_mask(&self) -> GroupMask {
@@ -439,9 +468,9 @@ impl<'a> LowerCtx<'a> {
         mask
     }
 
-    fn int_expr(&mut self, n: i128) -> String {
+    fn int_expr(&mut self, n: i128) -> Option<ExprId> {
         let id = self.atom_id(AtomKey::Int(n));
-        format!("(Expr.atom {id})")
+        self.expr(RuleExpr::Atom(id))
     }
 
     /// Lower a key-free string literal or record field name; fails closed (`None`)
@@ -453,31 +482,39 @@ impl<'a> LowerCtx<'a> {
         Some(self.atom_id(AtomKey::Str(s.clone())))
     }
 
+    pub(in crate::optimize::phase) fn lower_form_ir(&mut self, e: &Expr, allow_prime: bool) -> Option<FormId> {
+        self.with_used_groups_rollback(|ctx| ctx.lower_form_rec(e, allow_prime, false, allow_prime))
+    }
+
+    pub(in crate::optimize::phase) fn lower_action_pred_ir(&mut self, e: &Expr) -> Option<FormId> {
+        self.with_used_groups_rollback(|ctx| ctx.lower_form_rec(e, true, false, false))
+    }
+
     pub(in crate::optimize::phase) fn lower_form(&mut self, e: &Expr, allow_prime: bool) -> Option<String> {
         self.with_used_groups_rollback(|ctx| {
-            let out = ctx.lower_form_rec(e, allow_prime, false, allow_prime)?;
-            ctx.commit_bytes(out)
+            let id = ctx.lower_form_rec(e, allow_prime, false, allow_prime)?;
+            ctx.render_form_committed(id)
         })
     }
 
     pub(in crate::optimize::phase) fn lower_action_pred(&mut self, e: &Expr) -> Option<String> {
         self.with_used_groups_rollback(|ctx| {
-            let out = ctx.lower_form_rec(e, true, false, false)?;
-            ctx.commit_bytes(out)
+            let id = ctx.lower_form_rec(e, true, false, false)?;
+            ctx.render_form_committed(id)
         })
     }
 
     pub(in crate::optimize::phase) fn lower_expr(&mut self, e: &Expr, allow_prime: bool) -> Option<String> {
         self.with_used_groups_rollback(|ctx| {
-            let out = ctx.lower_expr_rec(e, allow_prime, false)?;
-            ctx.commit_bytes(out)
+            let id = ctx.lower_expr_rec(e, allow_prime, false)?;
+            ctx.render_expr_committed(id)
         })
     }
 
     pub(in crate::optimize::phase) fn lower_set_pred(&mut self, e: &Expr, allow_prime: bool) -> Option<String> {
         self.with_used_groups_rollback(|ctx| {
-            let out = ctx.lower_set_pred_rec(e, allow_prime, false)?;
-            ctx.commit_bytes(out)
+            let id = ctx.lower_set_pred_rec(e, allow_prime, false)?;
+            ctx.render_set_pred_committed(id)
         })
     }
 
@@ -513,20 +550,20 @@ impl<'a> LowerCtx<'a> {
         self.used_groups |= mask;
     }
 
-    fn lower_form_rec(&mut self, e: &Expr, allow_prime: bool, in_prime: bool, in_action_pos: bool) -> Option<String> {
+    fn lower_form_rec(&mut self, e: &Expr, allow_prime: bool, in_prime: bool, in_action_pos: bool) -> Option<FormId> {
         self.bump()?;
         match &*e.kind {
-            ExprKind::Bool(b) => Some(format!("(Form.truth {b})")),
+            ExprKind::Bool(b) => self.form(RuleForm::Truth(*b)),
             ExprKind::And(es) => {
                 if es.is_empty() {
-                    return Some("(Form.truth true)".to_string());
+                    return self.form(RuleForm::Truth(true));
                 }
                 self.with_scope(|scope| {
                     let mut acc = scope.lower_form_rec(&es[0], allow_prime, in_prime, in_action_pos)?;
                     scope.apply_positive_fact_at(&es[0], in_prime);
                     for item in &es[1..] {
                         let rhs = scope.lower_form_rec(item, allow_prime, in_prime, in_action_pos)?;
-                        acc = scope.charge(format!("(Form.conj {acc} {rhs})"))?;
+                        acc = scope.form(RuleForm::Conj(acc, rhs))?;
                         scope.apply_positive_fact_at(item, in_prime);
                     }
                     Some(acc)
@@ -534,7 +571,7 @@ impl<'a> LowerCtx<'a> {
             }
             ExprKind::Or(es) => {
                 if es.is_empty() {
-                    return Some("(Form.truth false)".to_string());
+                    return self.form(RuleForm::Truth(false));
                 }
                 self.with_scope(|scope| {
                     let mut acc = scope.lower_form_rec(&es[0], allow_prime, in_prime, in_action_pos)?;
@@ -543,7 +580,7 @@ impl<'a> LowerCtx<'a> {
                     }
                     for item in &es[1..] {
                         let rhs = scope.lower_form_rec(item, allow_prime, in_prime, in_action_pos)?;
-                        acc = scope.charge(format!("(Form.disj {acc} {rhs})"))?;
+                        acc = scope.form(RuleForm::Disj(acc, rhs))?;
                         if !in_action_pos {
                             scope.apply_negative_fact_at(item, in_prime);
                         }
@@ -559,19 +596,24 @@ impl<'a> LowerCtx<'a> {
                     scope.reset_check_env_to_entry();
                     scope.apply_negative_fact_at(cond, in_prime);
                     let n = scope.lower_form_rec(els, allow_prime, in_prime, in_action_pos)?;
-                    scope.charge(format!("(Form.ite {c} {y} {n})"))
+                    scope.form(RuleForm::Ite(c, y, n))
                 })
             }
-            ExprKind::Case { arms, other } => self.lower_case("Form.ite", arms, other.as_ref(), allow_prime, in_prime, |ctx, body| {
-                ctx.lower_form_rec(body, allow_prime, in_prime, in_action_pos)
-            }),
+            ExprKind::Case { arms, other } => self.lower_case(
+                arms,
+                other.as_ref(),
+                allow_prime,
+                in_prime,
+                |ctx, body| ctx.lower_form_rec(body, allow_prime, in_prime, in_action_pos),
+                |ctx, c, y, n| ctx.form(RuleForm::Ite(c, y, n)),
+            ),
             ExprKind::BoxAction { action, sub } => {
                 if !allow_prime || in_prime {
                     return None;
                 }
                 let fa = self.lower_form_rec(action, allow_prime, false, false)?;
                 let fu = self.lower_unchanged(sub)?;
-                self.charge(format!("(Form.disj {fa} {fu})"))
+                self.form(RuleForm::Disj(fa, fu))
             }
             ExprKind::AngleAction { action, sub } => {
                 if !allow_prime || in_prime {
@@ -579,28 +621,30 @@ impl<'a> LowerCtx<'a> {
                 }
                 let fa = self.lower_form_rec(action, allow_prime, false, false)?;
                 let fu = self.lower_unchanged(sub)?;
-                self.charge(format!("(Form.conj {fa} (Form.neg {fu}))"))
+                let neg_fu = self.form(RuleForm::Neg(fu))?;
+                self.form(RuleForm::Conj(fa, neg_fu))
             }
             ExprKind::Quant { kind, bounds, body } => self.lower_quant(*kind, bounds, body, allow_prime, in_prime, in_action_pos),
             ExprKind::Builtin { op, args } => self.lower_builtin_form(e, *op, args, allow_prime, in_prime, in_action_pos),
             _ => {
                 let expr = self.lower_expr_rec(e, allow_prime, in_prime)?;
-                Some(format!("(Form.ofExpr {expr})"))
+                self.form(RuleForm::OfExpr(expr))
             }
         }
     }
 
-    pub(super) fn lower_case<F>(
+    pub(super) fn lower_case<T: Copy, F, M>(
         &mut self,
-        ite_ctor: &str,
         arms: &[(Expr, Expr)],
         other: Option<&Expr>,
         allow_prime: bool,
         in_prime: bool,
         mut lower_body: F,
-    ) -> Option<String>
+        mut mk_ite: M,
+    ) -> Option<T>
     where
-        F: FnMut(&mut Self, &Expr) -> Option<String>,
+        F: FnMut(&mut Self, &Expr) -> Option<T>,
+        M: FnMut(&mut Self, FormId, T, T) -> Option<T>,
     {
         self.with_scope(|scope| {
             let mut lowered_arms = Vec::with_capacity(arms.len());
@@ -620,12 +664,12 @@ impl<'a> LowerCtx<'a> {
                         return None;
                     }
                     let (last_c, last_y) = lowered_arms.pop()?;
-                    scope.charge(format!("({ite_ctor} {last_c} {last_y} {last_y})"))?
+                    mk_ite(scope, last_c, last_y, last_y)?
                 }
             };
             let mut acc = base;
             for (c, y) in lowered_arms.into_iter().rev() {
-                acc = scope.charge(format!("({ite_ctor} {c} {y} {acc})"))?;
+                acc = mk_ite(scope, c, y, acc)?;
             }
             Some(acc)
         })
@@ -639,11 +683,11 @@ impl<'a> LowerCtx<'a> {
         allow_prime: bool,
         in_prime: bool,
         in_action_pos: bool,
-    ) -> Option<String> {
+    ) -> Option<FormId> {
         match (op, args) {
             (B::Not, [a]) => {
                 let inner = self.lower_form_rec(a, allow_prime, in_prime, false)?;
-                Some(format!("(Form.neg {inner})"))
+                self.form(RuleForm::Neg(inner))
             }
             (B::Implies, [a, b]) => {
                 let fa = self.lower_form_rec(a, allow_prime, in_prime, false)?;
@@ -651,37 +695,39 @@ impl<'a> LowerCtx<'a> {
                     scope.apply_positive_fact_at(a, in_prime);
                     scope.lower_form_rec(b, allow_prime, in_prime, false)
                 })?;
-                Some(format!("(Form.impl {fa} {fb})"))
+                self.form(RuleForm::Impl(fa, fb))
             }
             (B::Equiv, [a, b]) => {
                 let fa = self.lower_form_rec(a, allow_prime, in_prime, false)?;
                 let fb = self.lower_form_rec(b, allow_prime, in_prime, false)?;
-                Some(format!("(Form.iff {fa} {fb})"))
+                self.form(RuleForm::Iff(fa, fb))
             }
             (B::Eq, [a, b]) => {
                 let ea = self.lower_expr_rec(a, allow_prime, in_prime)?;
                 let eb = self.lower_expr_rec(b, allow_prime, in_prime)?;
-                Some(format!("(Form.eq {ea} {eb})"))
+                self.form(RuleForm::Eq(ea, eb))
             }
             (B::Neq, [a, b]) => {
                 let ea = self.lower_expr_rec(a, allow_prime, in_prime)?;
                 let eb = self.lower_expr_rec(b, allow_prime, in_prime)?;
-                Some(format!("(Form.neg (Form.eq {ea} {eb}))"))
+                let eq = self.form(RuleForm::Eq(ea, eb))?;
+                self.form(RuleForm::Neg(eq))
             }
             (B::In, [a, s]) => {
                 let ea = self.lower_expr_rec(a, allow_prime, in_prime)?;
                 let sp = self.lower_set_pred_rec(s, allow_prime, in_prime)?;
-                Some(format!("(Form.mem {ea} {sp})"))
+                self.form(RuleForm::Mem(ea, sp))
             }
             (B::NotIn, [a, s]) => {
                 let ea = self.lower_expr_rec(a, allow_prime, in_prime)?;
                 let sp = self.lower_set_pred_rec(s, allow_prime, in_prime)?;
-                Some(format!("(Form.neg (Form.mem {ea} {sp}))"))
+                let mem = self.form(RuleForm::Mem(ea, sp))?;
+                self.form(RuleForm::Neg(mem))
             }
             (B::SubsetEq, [a, b]) => {
                 let ea = self.lower_expr_rec(a, allow_prime, in_prime)?;
                 let sp = self.lower_set_pred_rec(b, allow_prime, in_prime)?;
-                Some(format!("(Form.subsetEq {ea} {sp})"))
+                self.form(RuleForm::SubsetEq(ea, sp))
             }
             (B::Unchanged, [arg]) => {
                 if !allow_prime || in_prime {
@@ -699,41 +745,54 @@ impl<'a> LowerCtx<'a> {
                 let ea = self.lower_expr_rec(a, allow_prime, in_prime)?;
                 let eb = self.lower_expr_rec(b, allow_prime, in_prime)?;
                 let id = self.atom_rel_id(op.name());
-                Some(format!("(Form.atomRel {id} [{ea}, {eb}])"))
+                self.form(RuleForm::AtomRel { id, args: vec![ea, eb] })
             }
             (B::IsFiniteSet, [s]) => {
                 let es = self.lower_expr_rec(s, allow_prime, in_prime)?;
-                self.charge(format!("(Form.isFiniteSet {es})"))
+                self.form(RuleForm::IsFiniteSet(es))
             }
             (B::IsABag, [b]) => {
                 let eb = self.lower_expr_rec(b, allow_prime, in_prime)?;
-                self.charge(format!("(Form.isABag {eb})"))
+                self.form(RuleForm::IsABag(eb))
             }
             (B::BagIn, [elem, b]) => {
                 let ee = self.lower_expr_rec(elem, allow_prime, in_prime)?;
                 let eb = self.lower_expr_rec(b, allow_prime, in_prime)?;
-                self.charge(format!("(Form.bagIn {ee} {eb})"))
+                self.form(RuleForm::BagIn(ee, eb))
             }
             (B::SqSubseteq, [b1, b2]) => {
                 let e1 = self.lower_expr_rec(b1, allow_prime, in_prime)?;
                 let e2 = self.lower_expr_rec(b2, allow_prime, in_prime)?;
-                self.charge(format!("(Form.sqSubseteq {e1} {e2})"))
+                self.form(RuleForm::SqSubseteq(e1, e2))
             }
             (B::IsInjective, [f]) => {
                 let ef = self.lower_expr_rec(f, allow_prime, in_prime)?;
-                Some(format!(
-                    "(Form.letBind {ef} (Form.all (SetPred.expr (Expr.domain (Expr.localVar 0))) \
-                     (Form.all (SetPred.expr (Expr.domain (Expr.localVar 1))) \
-                     (Form.impl (Form.eq (Expr.fnApp (Expr.localVar 2) (Expr.localVar 1)) \
-                     (Expr.fnApp (Expr.localVar 2) (Expr.localVar 0))) \
-                     (Form.eq (Expr.localVar 1) (Expr.localVar 0))))))"
-                ))
+                let l0_d1 = self.expr(RuleExpr::LocalVar(0))?;
+                let dom1_e = self.expr(RuleExpr::Domain(l0_d1))?;
+                let dom1 = self.set_pred(RuleSetPred::Expr(dom1_e))?;
+                let l1_d2 = self.expr(RuleExpr::LocalVar(1))?;
+                let dom2_e = self.expr(RuleExpr::Domain(l1_d2))?;
+                let dom2 = self.set_pred(RuleSetPred::Expr(dom2_e))?;
+                let f1 = self.expr(RuleExpr::LocalVar(2))?;
+                let x1 = self.expr(RuleExpr::LocalVar(1))?;
+                let app1 = self.expr(RuleExpr::FnApp(f1, x1))?;
+                let f2 = self.expr(RuleExpr::LocalVar(2))?;
+                let x2 = self.expr(RuleExpr::LocalVar(0))?;
+                let app2 = self.expr(RuleExpr::FnApp(f2, x2))?;
+                let lhs = self.form(RuleForm::Eq(app1, app2))?;
+                let eq_x1 = self.expr(RuleExpr::LocalVar(1))?;
+                let eq_x2 = self.expr(RuleExpr::LocalVar(0))?;
+                let rhs = self.form(RuleForm::Eq(eq_x1, eq_x2))?;
+                let imp = self.form(RuleForm::Impl(lhs, rhs))?;
+                let all2 = self.form(RuleForm::All(dom2, imp))?;
+                let all1 = self.form(RuleForm::All(dom1, all2))?;
+                self.form(RuleForm::LetBind(ef, all1))
             }
             (B::TLCEval, [a]) => self.lower_form_rec(a, allow_prime, in_prime, in_action_pos),
             (B::Assert, _) => None,
             _ => {
                 let expr = self.lower_expr_rec(e, allow_prime, in_prime)?;
-                Some(format!("(Form.ofExpr {expr})"))
+                self.form(RuleForm::OfExpr(expr))
             }
         }
     }
@@ -746,9 +805,10 @@ impl<'a> LowerCtx<'a> {
     ) -> Option<(Vec<String>, String)> {
         self.with_scope(|scope| {
             let mut doms = Vec::new();
-            let body = scope.lower_erased_bounds(&b.bounds, &b.terms, omitted, allow_prime, &mut doms)?;
-            let body = scope.commit_bytes(body)?;
-            Some((doms, body))
+            let body_id = scope.lower_erased_bounds(&b.bounds, &b.terms, omitted, allow_prime, &mut doms)?;
+            let body = scope.render_form_committed(body_id)?;
+            let dom_strs: Vec<String> = doms.into_iter().map(|d| scope.render_set_pred_committed(d)).collect::<Option<_>>()?;
+            Some((dom_strs, body))
         })
     }
 
@@ -758,8 +818,8 @@ impl<'a> LowerCtx<'a> {
         terms: &[Expr],
         omitted: &[VarId],
         allow_prime: bool,
-        doms: &mut Vec<String>,
-    ) -> Option<String> {
+        doms: &mut Vec<SetPredId>,
+    ) -> Option<FormId> {
         if bounds.is_empty() {
             return self.lower_erased_terms(terms, omitted, allow_prime);
         }
@@ -790,8 +850,8 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    fn lower_erased_terms(&mut self, terms: &[Expr], omitted: &[VarId], allow_prime: bool) -> Option<String> {
-        let mut acc: Option<String> = None;
+    fn lower_erased_terms(&mut self, terms: &[Expr], omitted: &[VarId], allow_prime: bool) -> Option<FormId> {
+        let mut acc: Option<FormId> = None;
         for term in terms {
             let lowered = match &*term.kind {
                 ExprKind::Builtin { op: B::Eq, args }
@@ -806,61 +866,71 @@ impl<'a> LowerCtx<'a> {
             };
             acc = Some(match acc {
                 None => lowered,
-                Some(prev) => self.charge(format!("(Form.conj {prev} {lowered})"))?,
+                Some(prev) => self.form(RuleForm::Conj(prev, lowered))?,
             });
             self.totality.apply_positive_fact(term, false, &mut self.check_env);
         }
-        Some(acc.unwrap_or_else(|| "(Form.truth true)".to_string()))
+        match acc {
+            Some(f) => Some(f),
+            None => self.form(RuleForm::Truth(true)),
+        }
     }
 
-    fn lower_unchanged_frame(&mut self, arg: &Expr, omitted: &[VarId]) -> Option<String> {
+    fn lower_unchanged_frame(&mut self, arg: &Expr, omitted: &[VarId]) -> Option<FormId> {
         match &*arg.kind {
-            ExprKind::Var(v) if omitted.contains(v) => Some("(Form.truth true)".to_string()),
+            ExprKind::Var(v) if omitted.contains(v) => self.form(RuleForm::Truth(true)),
             ExprKind::Var(v) => {
                 let idx = self.var_lean_idx(*v)?;
-                let vt = self.state_var_term(idx);
-                Some(format!("(Form.eq (Expr.primeVar {vt}) (Expr.var {vt}))"))
+                let rv = RuleVar::State(idx);
+                let pv = self.expr(RuleExpr::PrimeVar(rv))?;
+                let cv = self.expr(RuleExpr::Var(rv))?;
+                self.form(RuleForm::Eq(pv, cv))
             }
             ExprKind::Tuple(es) => {
-                let mut acc: Option<String> = None;
+                let mut acc: Option<FormId> = None;
                 for item in es {
                     let rhs = self.lower_unchanged_frame(item, omitted)?;
-                    if rhs == "(Form.truth true)" {
+                    if matches!(self.ir.form(rhs), RuleForm::Truth(true)) {
                         continue;
                     }
                     acc = Some(match acc {
                         None => rhs,
-                        Some(prev) => format!("(Form.conj {prev} {rhs})"),
+                        Some(prev) => self.form(RuleForm::Conj(prev, rhs))?,
                     });
                 }
-                Some(acc.unwrap_or_else(|| "(Form.truth true)".to_string()))
+                match acc {
+                    Some(f) => Some(f),
+                    None => self.form(RuleForm::Truth(true)),
+                }
             }
             _ => self.lower_unchanged(arg),
         }
     }
 
-    fn lower_unchanged(&mut self, arg: &Expr) -> Option<String> {
+    fn lower_unchanged(&mut self, arg: &Expr) -> Option<FormId> {
         match &*arg.kind {
             ExprKind::Var(v) => {
                 let idx = self.var_lean_idx(*v)?;
-                let vt = self.state_var_term(idx);
-                Some(format!("(Form.eq (Expr.primeVar {vt}) (Expr.var {vt}))"))
+                let rv = RuleVar::State(idx);
+                let pv = self.expr(RuleExpr::PrimeVar(rv))?;
+                let cv = self.expr(RuleExpr::Var(rv))?;
+                self.form(RuleForm::Eq(pv, cv))
             }
             ExprKind::Tuple(es) => {
                 if es.is_empty() {
-                    return Some("(Form.truth true)".to_string());
+                    return self.form(RuleForm::Truth(true));
                 }
                 let mut acc = self.lower_unchanged(&es[0])?;
                 for item in &es[1..] {
                     let rhs = self.lower_unchanged(item)?;
-                    acc = format!("(Form.conj {acc} {rhs})");
+                    acc = self.form(RuleForm::Conj(acc, rhs))?;
                 }
                 Some(acc)
             }
             _ => {
                 let lhs = self.lower_expr_rec(arg, true, true)?;
                 let rhs = self.lower_expr_rec(arg, true, false)?;
-                Some(format!("(Form.eq {lhs} {rhs})"))
+                self.form(RuleForm::Eq(lhs, rhs))
             }
         }
     }
@@ -873,7 +943,7 @@ impl<'a> LowerCtx<'a> {
         allow_prime: bool,
         in_prime: bool,
         in_action_pos: bool,
-    ) -> Option<String> {
+    ) -> Option<FormId> {
         let body_action_pos = in_action_pos && kind == QuantKind::Exists && allow_prime && !in_prime;
         if !self.in_verified_quant {
             let quant_expr = Expr::new(ExprKind::Quant { kind, bounds: bounds.to_vec(), body: body.clone() }, body.span);
@@ -906,7 +976,7 @@ impl<'a> LowerCtx<'a> {
         in_prime: bool,
         in_action_pos: bool,
         init_plan: Option<&InitEvalPlan>,
-    ) -> Option<String> {
+    ) -> Option<FormId> {
         if self.check_env.is_partial_key_free() && bounds.len() >= 2 {
             let mut all_expr = true;
             let hoisted = self.with_scope(|scope| {
@@ -923,7 +993,7 @@ impl<'a> LowerCtx<'a> {
                 let mut acc =
                     scope.lower_quant_inner(kind, bounds, body, allow_prime, in_prime, in_action_pos, Some(&hoisted_slots), init_plan)?;
                 for e in hoisted_exprs.into_iter().rev() {
-                    acc = scope.charge(format!("(Form.letBind {e} {acc})"))?;
+                    acc = scope.form(RuleForm::LetBind(e, acc))?;
                 }
                 Some(acc)
             });
@@ -950,7 +1020,7 @@ impl<'a> LowerCtx<'a> {
         in_action_pos: bool,
         hoisted_slots: Option<&[usize]>,
         init_plan: Option<&InitEvalPlan>,
-    ) -> Option<String> {
+    ) -> Option<FormId> {
         if bounds.is_empty() {
             return match init_plan {
                 Some(plan) => self.lower_init_form_rec(body, plan),
@@ -961,9 +1031,9 @@ impl<'a> LowerCtx<'a> {
         let rest = &bounds[1..];
         let rest_hoisted = hoisted_slots.map(|hs| &hs[1..]);
         let hoisted_slot = hoisted_slots.map(|hs| hs[0]);
-        let ctor = match kind {
-            QuantKind::Forall => "Form.all",
-            QuantKind::Exists => "Form.some",
+        let wrap_quant = |ctx: &mut Self, dom: SetPredId, inner: FormId| match kind {
+            QuantKind::Forall => ctx.form(RuleForm::All(dom, inner)),
+            QuantKind::Exists => ctx.form(RuleForm::Some(dom, inner)),
         };
         match &b.vars {
             BoundVars::Many(ids) => {
@@ -975,7 +1045,8 @@ impl<'a> LowerCtx<'a> {
                         let dom = match hoisted_slot {
                             Some(slot) => {
                                 let depth = scope.locals.len() - 1 - slot;
-                                scope.charge(format!("(SetPred.expr (Expr.localVar {depth}))"))?
+                                let lv = scope.expr(RuleExpr::LocalVar(depth))?;
+                                scope.set_pred(RuleSetPred::Expr(lv))?
                             }
                             None => scope.lower_set_pred_rec(&b.set, allow_prime, in_prime)?,
                         };
@@ -988,7 +1059,7 @@ impl<'a> LowerCtx<'a> {
                     let mut acc =
                         scope.lower_quant_inner(kind, rest, body, allow_prime, in_prime, in_action_pos, rest_hoisted, init_plan)?;
                     for dom in doms.into_iter().rev() {
-                        acc = scope.charge(format!("({ctor} {dom} {acc})"))?;
+                        acc = wrap_quant(scope, dom, acc)?;
                     }
                     Some(acc)
                 })
@@ -998,7 +1069,8 @@ impl<'a> LowerCtx<'a> {
                 let dom = match hoisted_slot {
                     Some(slot) => {
                         let depth = self.locals.len() - 1 - slot;
-                        self.charge(format!("(SetPred.expr (Expr.localVar {depth}))"))?
+                        let lv = self.expr(RuleExpr::LocalVar(depth))?;
+                        self.set_pred(RuleSetPred::Expr(lv))?
                     }
                     None => self.lower_set_pred_rec(&b.set, allow_prime, in_prime)?,
                 };
@@ -1010,58 +1082,60 @@ impl<'a> LowerCtx<'a> {
                     let inner = scope.bind_tuple_for_form(ids, &elem_shapes, 0, |ctx| {
                         ctx.lower_quant_inner(kind, rest, body, allow_prime, in_prime, in_action_pos, rest_hoisted, init_plan)
                     })?;
-                    scope.charge(format!("({ctor} {dom} {inner})"))
+                    wrap_quant(scope, dom, inner)
                 })
             }
         }
     }
 
-    fn bind_tuple_for_form<F>(&mut self, ids: &[LocalId], elem_shapes: &[Shape], tuple_depth: usize, f: F) -> Option<String>
+    fn bind_tuple_for_form<F>(&mut self, ids: &[LocalId], elem_shapes: &[Shape], tuple_depth: usize, f: F) -> Option<FormId>
     where
-        F: FnOnce(&mut Self) -> Option<String>,
+        F: FnOnce(&mut Self) -> Option<FormId>,
     {
-        self.bind_tuple_step("Form.letBind", ids, elem_shapes, 0, tuple_depth, f)
+        self.bind_tuple_step(|ctx, v, b| ctx.form(RuleForm::LetBind(v, b)), ids, elem_shapes, 0, tuple_depth, f)
     }
 
-    fn bind_tuple_expr_step<F>(&mut self, ids: &[LocalId], elem_shapes: &[Shape], idx: usize, tuple_depth: usize, f: F) -> Option<String>
+    fn bind_tuple_expr_step<F>(&mut self, ids: &[LocalId], elem_shapes: &[Shape], idx: usize, tuple_depth: usize, f: F) -> Option<ExprId>
     where
-        F: FnOnce(&mut Self) -> Option<String>,
+        F: FnOnce(&mut Self) -> Option<ExprId>,
     {
-        self.bind_tuple_step("Expr.letBind", ids, elem_shapes, idx, tuple_depth, f)
+        self.bind_tuple_step(|ctx, v, b| ctx.expr(RuleExpr::LetBind(v, b)), ids, elem_shapes, idx, tuple_depth, f)
     }
 
-    fn bind_tuple_step<F>(
+    fn bind_tuple_step<T, M, F>(
         &mut self,
-        let_ctor: &str,
+        mk_let: M,
         ids: &[LocalId],
         elem_shapes: &[Shape],
         idx: usize,
         tuple_depth: usize,
         f: F,
-    ) -> Option<String>
+    ) -> Option<T>
     where
-        F: FnOnce(&mut Self) -> Option<String>,
+        M: Copy + Fn(&mut Self, ExprId, T) -> Option<T>,
+        F: FnOnce(&mut Self) -> Option<T>,
     {
         if idx == ids.len() {
             return f(self);
         }
-        let one_based = self.int_expr((idx + 1) as i128);
-        let proj = format!("(Expr.fnApp (Expr.localVar {tuple_depth}) {one_based})");
+        let one_based = self.int_expr((idx + 1) as i128)?;
+        let tup_var = self.expr(RuleExpr::LocalVar(tuple_depth))?;
+        let proj = self.expr(RuleExpr::FnApp(tup_var, one_based))?;
         let body = self.with_local_slot(ids[idx], AtomKind::Unknown, elem_shapes[idx].clone(), None, |ctx| {
-            ctx.bind_tuple_step(let_ctor, ids, elem_shapes, idx + 1, tuple_depth + 1, f)
+            ctx.bind_tuple_step(mk_let, ids, elem_shapes, idx + 1, tuple_depth + 1, f)
         })?;
-        self.charge(format!("({let_ctor} {proj} {body})"))
+        mk_let(self, proj, body)
     }
 
-    fn lower_set_pred_rec(&mut self, e: &Expr, allow_prime: bool, in_prime: bool) -> Option<String> {
-        if let Some(s) = self.with_used_groups_rollback(|ctx| ctx.lower_set_pred_rec_inner(e, allow_prime, in_prime)) {
-            return Some(s);
+    fn lower_set_pred_rec(&mut self, e: &Expr, allow_prime: bool, in_prime: bool) -> Option<SetPredId> {
+        if let Some(sp) = self.with_used_groups_rollback(|ctx| ctx.lower_set_pred_rec_inner(e, allow_prime, in_prime)) {
+            return Some(sp);
         }
         let expr = self.try_lower_subgroup_const(e, false)?;
-        Some(format!("(SetPred.expr {expr})"))
+        self.set_pred(RuleSetPred::Expr(expr))
     }
 
-    fn lower_set_pred_rec_inner(&mut self, e: &Expr, allow_prime: bool, in_prime: bool) -> Option<String> {
+    fn lower_set_pred_rec_inner(&mut self, e: &Expr, allow_prime: bool, in_prime: bool) -> Option<SetPredId> {
         self.bump()?;
         match &*e.kind {
             ExprKind::Const(cid) => {
@@ -1069,23 +1143,21 @@ impl<'a> LowerCtx<'a> {
                 if let Some((mask, fixed)) = self.try_group_set(val) {
                     if fixed.is_empty() && mask != 0 {
                         self.used_groups |= mask;
-                        let m = self.mask_lean(mask);
-                        return Some(format!("(SetPred.group {m})"));
+                        return self.set_pred(RuleSetPred::Group(mask));
                     }
                 }
                 let expr = self.lower_cfg_value(val)?;
-                Some(format!("(SetPred.expr {expr})"))
+                self.set_pred(RuleSetPred::Expr(expr))
             }
             ExprKind::CfgLiteral(val) => {
                 if let Some((mask, fixed)) = self.try_group_set(val) {
                     if fixed.is_empty() && mask != 0 {
                         self.used_groups |= mask;
-                        let m = self.mask_lean(mask);
-                        return Some(format!("(SetPred.group {m})"));
+                        return self.set_pred(RuleSetPred::Group(mask));
                     }
                 }
                 let expr = self.lower_cfg_value(val)?;
-                Some(format!("(SetPred.expr {expr})"))
+                self.set_pred(RuleSetPred::Expr(expr))
             }
             ExprKind::SetEnum(es) => {
                 if let Some(cfg_set) = self.try_const_set_enum(es) {
@@ -1093,26 +1165,25 @@ impl<'a> LowerCtx<'a> {
                         if mask != 0 {
                             if fixed.is_empty() {
                                 self.used_groups |= mask;
-                                let m = self.mask_lean(mask);
-                                return Some(format!("(SetPred.group {m})"));
+                                return self.set_pred(RuleSetPred::Group(mask));
                             }
                             let expr = self.lower_cfg_value(&cfg_set)?;
-                            return Some(format!("(SetPred.expr {expr})"));
+                            return self.set_pred(RuleSetPred::Expr(expr));
                         }
                     }
                     if let CfgValue::Set(elems) = &cfg_set {
                         if let Some(ksub) = self.try_symmetric_k_subsets(elems) {
-                            return Some(format!("(SetPred.expr {ksub})"));
+                            return self.set_pred(RuleSetPred::Expr(ksub));
                         }
                     }
                 }
                 if self.subgroup_generators.is_some() && self.int_groups_mask() != 0 {
                     if let Some(expr) = self.try_lower_subgroup_const(e, true) {
-                        return Some(format!("(SetPred.expr {expr})"));
+                        return self.set_pred(RuleSetPred::Expr(expr));
                     }
                 }
                 let items: Vec<_> = es.iter().map(|x| self.lower_expr_rec(x, allow_prime, in_prime)).collect::<Option<_>>()?;
-                Some(format!("(SetPred.enum [{}])", items.join(", ")))
+                self.set_pred(RuleSetPred::Enum(items))
             }
             ExprKind::SetFilter { bound, pred } => {
                 let dom = self.lower_set_pred_rec(&bound.set, allow_prime, in_prime)?;
@@ -1123,14 +1194,14 @@ impl<'a> LowerCtx<'a> {
                         let f = self.with_local_slot(ids[0], ak, elem_shape, dom_origin, |ctx| {
                             ctx.lower_form_rec(pred, allow_prime, in_prime, false)
                         })?;
-                        self.charge(format!("(SetPred.filter {dom} {f})"))
+                        self.set_pred(RuleSetPred::Filter(dom, f))
                     }
                     BoundVars::Tuple(ids) => {
                         let elem_shapes = self.totality.prove_tuple_set_arity(&bound.set, ids.len(), in_prime, &self.check_env)?;
                         let f = self.with_temp_local(|ctx| {
                             ctx.bind_tuple_for_form(ids, &elem_shapes, 0, |ctx| ctx.lower_form_rec(pred, allow_prime, in_prime, false))
                         })?;
-                        self.charge(format!("(SetPred.filter {dom} {f})"))
+                        self.set_pred(RuleSetPred::Filter(dom, f))
                     }
                     _ => None,
                 }
@@ -1138,86 +1209,93 @@ impl<'a> LowerCtx<'a> {
             ExprKind::FnSet { domain, range } => {
                 let d = self.lower_set_pred_rec(domain, allow_prime, in_prime)?;
                 let r = self.lower_set_pred_rec(range, allow_prime, in_prime)?;
-                Some(format!("(SetPred.fnSet {d} {r})"))
+                self.set_pred(RuleSetPred::FnSet(d, r))
             }
             ExprKind::RecordSet(fields) => {
                 let mut pairs = Vec::with_capacity(fields.len());
                 for (name, set) in fields {
                     let fid = self.str_atom_id(name)?;
                     let sp = self.lower_set_pred_rec(set, allow_prime, in_prime)?;
-                    pairs.push(format!("({fid}, {sp})"));
+                    pairs.push((fid, sp));
                 }
-                Some(format!("(SetPred.recSet [{}])", pairs.join(", ")))
+                self.set_pred(RuleSetPred::RecSet(pairs))
             }
             ExprKind::Builtin { op, args } => self.lower_builtin_set_pred(e, *op, args, allow_prime, in_prime),
             _ => {
                 let expr = self.lower_expr_rec(e, allow_prime, in_prime)?;
-                Some(format!("(SetPred.expr {expr})"))
+                self.set_pred(RuleSetPred::Expr(expr))
             }
         }
     }
 
-    fn lower_builtin_set_pred(&mut self, e: &Expr, op: B, args: &[Expr], allow_prime: bool, in_prime: bool) -> Option<String> {
+    fn lower_builtin_set_pred(&mut self, e: &Expr, op: B, args: &[Expr], allow_prime: bool, in_prime: bool) -> Option<SetPredId> {
         match (op, args) {
             (B::Nat, []) => {
                 let id = self.atom_pred_id("Nat");
-                Some(format!("(SetPred.atomPred {id})"))
+                self.set_pred(RuleSetPred::AtomPred(id))
             }
             (B::Int, []) => {
                 let id = self.atom_pred_id("Int");
-                Some(format!("(SetPred.atomPred {id})"))
+                self.set_pred(RuleSetPred::AtomPred(id))
             }
             (B::StringSet, []) => {
                 let id = self.atom_pred_id("STRING");
                 let str_mask = self.str_groups_mask();
+                let pred = self.set_pred(RuleSetPred::AtomPred(id))?;
                 if str_mask != 0 {
-                    let m = self.mask_lean(str_mask);
-                    Some(format!("(SetPred.cup (SetPred.atomPred {id}) (SetPred.group {m}))"))
+                    let grp = self.set_pred(RuleSetPred::Group(str_mask))?;
+                    self.set_pred(RuleSetPred::Cup(pred, grp))
                 } else {
-                    Some(format!("(SetPred.atomPred {id})"))
+                    Some(pred)
                 }
             }
             (B::Boolean, []) => {
                 let t = self.atom_id(AtomKey::Bool(true));
                 let f = self.atom_id(AtomKey::Bool(false));
-                Some(format!("(SetPred.enum [(Expr.atom {t}), (Expr.atom {f})])"))
+                let et = self.expr(RuleExpr::Atom(t))?;
+                let ef = self.expr(RuleExpr::Atom(f))?;
+                self.set_pred(RuleSetPred::Enum(vec![et, ef]))
             }
             (B::Subset, [s]) => {
                 let inner = self.lower_set_pred_rec(s, allow_prime, in_prime)?;
-                Some(format!("(SetPred.subset {inner})"))
+                self.set_pred(RuleSetPred::Subset(inner))
             }
             (B::KSubset, [k, s]) => {
                 let inner = self.lower_set_pred_rec(s, allow_prime, in_prime)?;
                 let ek = self.with_temp_local(|ctx| ctx.lower_expr_rec(k, allow_prime, in_prime))?;
-                Some(format!("(SetPred.filter (SetPred.subset {inner}) (Form.eq (Expr.card (Expr.localVar 0)) {ek}))"))
+                let sub = self.set_pred(RuleSetPred::Subset(inner))?;
+                let l0 = self.expr(RuleExpr::LocalVar(0))?;
+                let card = self.expr(RuleExpr::Card(l0))?;
+                let pred = self.form(RuleForm::Eq(card, ek))?;
+                self.set_pred(RuleSetPred::Filter(sub, pred))
             }
             (B::Seq, [s]) => {
                 let inner = self.lower_set_pred_rec(s, allow_prime, in_prime)?;
-                Some(format!("(SetPred.seq {inner})"))
+                self.set_pred(RuleSetPred::Seq(inner))
             }
             (B::Cup, [a, b]) => {
                 let sa = self.lower_set_pred_rec(a, allow_prime, in_prime)?;
                 let sb = self.lower_set_pred_rec(b, allow_prime, in_prime)?;
-                Some(format!("(SetPred.cup {sa} {sb})"))
+                self.set_pred(RuleSetPred::Cup(sa, sb))
             }
             (B::Cap, [a, b]) => {
                 let sa = self.lower_set_pred_rec(a, allow_prime, in_prime)?;
                 let sb = self.lower_set_pred_rec(b, allow_prime, in_prime)?;
-                Some(format!("(SetPred.cap {sa} {sb})"))
+                self.set_pred(RuleSetPred::Cap(sa, sb))
             }
             (B::SetMinus, [a, b]) => {
                 let sa = self.lower_set_pred_rec(a, allow_prime, in_prime)?;
                 let sb = self.lower_set_pred_rec(b, allow_prime, in_prime)?;
-                Some(format!("(SetPred.diff {sa} {sb})"))
+                self.set_pred(RuleSetPred::Diff(sa, sb))
             }
             (B::Times, ds) if !ds.is_empty() => {
                 let ps: Vec<_> = ds.iter().map(|d| self.lower_set_pred_rec(d, allow_prime, in_prime)).collect::<Option<_>>()?;
-                Some(format!("(SetPred.times [{}])", ps.join(", ")))
+                self.set_pred(RuleSetPred::Times(ps))
             }
             (B::TLCEval, [a]) => self.lower_set_pred_rec(a, allow_prime, in_prime),
             _ => {
                 let expr = self.lower_expr_rec(e, allow_prime, in_prime)?;
-                Some(format!("(SetPred.expr {expr})"))
+                self.set_pred(RuleSetPred::Expr(expr))
             }
         }
     }
