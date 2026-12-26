@@ -283,6 +283,7 @@ impl EncModel {
         let ip = base.ip.clone();
         let mut lw = Lowerer::with_typing(&ip, Typing::with_defs(layout.clone(), &def_shapes));
         lw.set_compatibility(base.compatibility);
+        lw.set_paranoid(settings.paranoid || ip.is_paranoid());
         let mut notes = Vec::new();
         let live = &base.live;
         let total_invariants = state_pred_specs(&base).count();

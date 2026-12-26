@@ -367,3 +367,191 @@ Post == TLCGet("stats").generated = 3
         assert!(!out_on.contains("Postcondition"), "POSTCONDITION must pass under TLX_PARANOID=1:\n{out_on}");
     }
 }
+
+#[test]
+fn seqfilter_quant_order_and_interval_bounds_match_across_modes() {
+    let modes: &[(&str, &[&str], &[(&str, &str)], bool)] = &[
+        ("default", &[], &[], true),
+        ("interp", &["-interp"], &[], false),
+        ("compile", &["-compile"], &[], false),
+        ("tlc-interp", &["-tlc", "-interp", "-workers", "1"], &[], false),
+        ("tlc-compile", &["-tlc", "-compile", "-workers", "1"], &[], false),
+        ("paranoid-interp", &["-interp"], &[("TLX_PARANOID", "1")], false),
+        ("paranoid-compile", &["-compile"], &[("TLX_PARANOID", "1")], false),
+    ];
+
+    let err_cases: &[(&str, &str, &str)] = &[
+        (
+            "SeqFilterQuantOrder",
+            r#"EXTENDS Integers, Sequences
+VARIABLE x
+Init == x \in {s \in [1..2 -> {1, 2}] :
+    \E i, j \in 1..Len(s) :
+        IF i = 1 /\ j = 2 THEN TRUE
+        ELSE IF i = 2 /\ j = 1 THEN s[1] = "boom"
+        ELSE FALSE}
+Next == UNCHANGED x
+"#,
+            "boom",
+        ),
+        (
+            "SeqFilterForallOrder",
+            r#"EXTENDS Integers, Sequences
+VARIABLE x
+Init == x \in {s \in [1..2 -> {1, 2}] :
+    \A i, j \in 1..Len(s) :
+        IF i = 1 /\ j = 2 THEN FALSE
+        ELSE IF i = 2 /\ j = 1 THEN s[1] = "boom"
+        ELSE TRUE}
+Next == UNCHANGED x
+"#,
+            "boom",
+        ),
+        (
+            "SeqFilterZeroBased",
+            r#"EXTENDS Integers, Sequences
+VARIABLE x
+Init == x \in {s \in [1..2 -> {1, 2}] :
+    \E i, j \in 0..(Len(s) - 1) :
+        IF i = 0 /\ j = 1 THEN TRUE
+        ELSE IF i = 1 /\ j = 0 THEN s[1] = "boom"
+        ELSE FALSE}
+Next == UNCHANGED x
+"#,
+            "boom",
+        ),
+        (
+            "SeqFilterThreeBinders",
+            r#"EXTENDS Integers, Sequences
+VARIABLE x
+Init == x \in {s \in [1..2 -> {1, 2}] :
+    \E i \in 1..Len(s), j \in {1, 2}, k \in 0..1 :
+        IF i = 1 /\ j = 1 /\ k = 1 THEN TRUE
+        ELSE IF i = 2 /\ j = 1 /\ k = 0 THEN s[1] = "boom"
+        ELSE FALSE}
+Next == UNCHANGED x
+"#,
+            "boom",
+        ),
+        (
+            "SeqFilterIntervalOverflow",
+            r#"EXTENDS Integers, Sequences
+VARIABLE x
+Init == x \in {s \in [1..2 -> {1, 2}] :
+    \E i \in (-1500000000..1500000000) : i = -1500000000 \/ s[1] = 1}
+Next == UNCHANGED x
+"#,
+            "Size of interval value exceeds the maximum representable size (32bits)",
+        ),
+        (
+            "SeqFilterEmptyThenOverflow",
+            r#"EXTENDS Integers, Sequences
+VARIABLE x
+Init == x \in {s \in [1..2 -> {1, 2}] :
+    \E i \in {}, j \in (-1500000000..1500000000) : s[1] = 1}
+Next == UNCHANGED x
+"#,
+            "Size of interval value exceeds the maximum representable size (32bits)",
+        ),
+    ];
+
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for &(name, body, needle) in err_cases {
+        let src = tlx_testkit::module(name, body);
+        let dir = tlx_testkit::TempDir::with_spec(name, &src, cfg);
+        let tla = format!("{name}.tla");
+        let cfg_name = format!("{name}.cfg");
+        for &(label, args, env, default_mode) in modes {
+            let (code, out) = run_spec(&dir, &tla, &cfg_name, args, env, default_mode);
+            assert_ne!(code, 0, "{name} {label} must fail:\n{out}");
+            assert_ne!(code, 101, "{name} {label} must not panic:\n{out}");
+            assert!(out.contains(needle), "{name} {label} missing {needle:?}:\n{out}");
+        }
+    }
+
+    // Nested separate quantifiers genuinely iterate inner `j` fastest per outer `i`,
+    // so `(i=1, j=2)` precedes `(i=2, j=1)` and must succeed cleanly across all modes.
+    let nested_body = r#"EXTENDS Integers, Sequences
+VARIABLE x
+Init == x \in {s \in [1..2 -> {1, 2}] :
+    \E i \in 1..Len(s) : (\E j \in 1..Len(s) :
+        IF i = 1 /\ j = 2 THEN TRUE
+        ELSE IF i = 2 /\ j = 1 THEN s[1] = "boom"
+        ELSE FALSE)}
+Next == UNCHANGED x
+"#;
+    let nested_src = tlx_testkit::module("SeqFilterNestedOrder", nested_body);
+    let nested_dir = tlx_testkit::TempDir::with_spec("SeqFilterNestedOrder", &nested_src, cfg);
+    for &(label, args, env, default_mode) in modes {
+        let (code, out) = run_spec(&nested_dir, "SeqFilterNestedOrder.tla", "SeqFilterNestedOrder.cfg", args, env, default_mode);
+        assert_eq!(code, 0, "SeqFilterNestedOrder {label}:\n{out}");
+        assert!(out.contains("4 distinct states found"), "SeqFilterNestedOrder {label}:\n{out}");
+        assert!(!out.contains(MISMATCH), "SeqFilterNestedOrder {label}:\n{out}");
+    }
+}
+
+#[test]
+fn paranoid_agrees_with_normal_mode_on_subset_assign_and_unused_leading_binder() {
+    // 1. Constrained powerset assignment (`try_assign_constrained_subsets`).
+    let subset_tla = r#"---- MODULE ParanoidSubsetAssign ----
+EXTENDS Integers, FiniteSets
+VARIABLE x
+Init == x = {}
+Next == x' \in SUBSET (1..8) /\ 1 \in x' /\ Cardinality(x') = 1
+====
+"#;
+    let subset_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let subset_dir = tlx_testkit::TempDir::with_spec("paranoid-subset-assign", subset_tla, subset_cfg);
+    for &(label, args, env, default_mode) in &[
+        ("default", &[][..], &[][..], true),
+        ("interp", &["-interp"][..], &[][..], false),
+        ("compile", &["-compile"][..], &[][..], false),
+        ("paranoid-interp", &["-interp"][..], &[("TLX_PARANOID", "1")][..], true),
+        ("paranoid-compile", &["-compile"][..], &[("TLX_PARANOID", "1")][..], true),
+    ] {
+        let (code, out) = run_spec(&subset_dir, "ParanoidSubsetAssign.tla", "ParanoidSubsetAssign.cfg", args, env, default_mode);
+        assert_eq!(code, 0, "subset assign {label}:\n{out}");
+        assert!(out.contains("2 distinct states found"), "subset assign {label}:\n{out}");
+        assert!(!out.contains(MISMATCH), "subset assign {label}:\n{out}");
+    }
+
+    // 2. Guarded unused leading binder (`Enumerator::exists` & `Lowerer::narrow_exists`).
+    let elide_tla = r#"---- MODULE ParanoidUnusedBinder ----
+EXTENDS Integers, FiniteSets
+CONSTANT Proc, Msg
+VARIABLES pc, bcastMsg, rcvdMsg
+Init == pc = "RUN" /\ bcastMsg = {1, 3, 5} /\ rcvdMsg = {}
+Receive ==
+  pc # "STOP"
+  /\ \E sndr \in Proc, msg \in Msg :
+    /\ msg \in bcastMsg
+    /\ msg \notin rcvdMsg
+    /\ rcvdMsg' = rcvdMsg \cup {msg}
+    /\ bcastMsg' = bcastMsg
+    /\ pc' = pc
+Next == Receive
+====
+"#;
+    let elide_cfg = "CONSTANT Proc = {1, 2, 3, 4}\nCONSTANT Msg = {1, 2, 3, 4, 5, 6}\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let elide_dir = tlx_testkit::TempDir::with_spec("paranoid-unused-binder", elide_tla, elide_cfg);
+
+    let (c_norm, out_norm) = run_spec(&elide_dir, "ParanoidUnusedBinder.tla", "ParanoidUnusedBinder.cfg", &["-interp"], &[], true);
+    assert_eq!(c_norm, 0, "normal default interp:\n{out_norm}");
+    assert!(out_norm.contains("8 distinct states found"), "normal default interp:\n{out_norm}");
+    assert!(out_norm.contains("13 states generated,"), "normal default mode elides sndr (1 + 12 = 13 generated):\n{out_norm}");
+
+    for &(label, args, env, default_mode) in &[
+        ("default-compile", &["-compile"][..], &[][..], true),
+        ("paranoid-interp", &["-interp"][..], &[("TLX_PARANOID", "1")][..], true),
+        ("paranoid-compile", &["-compile"][..], &[("TLX_PARANOID", "1")][..], true),
+        ("paranoid-compile-ir", &["-compile"][..], &[("TLX_PARANOID", "1"), ("TLX_NO_NATIVE", "1")][..], true),
+    ] {
+        let (code, out) = run_spec(&elide_dir, "ParanoidUnusedBinder.tla", "ParanoidUnusedBinder.cfg", args, env, default_mode);
+        assert_eq!(code, 0, "unused binder {label}:\n{out}");
+        assert!(out.contains("8 distinct states found"), "unused binder {label}:\n{out}");
+        assert!(!out.contains(MISMATCH), "unused binder {label}:\n{out}");
+        if label.starts_with("paranoid-") {
+            assert!(out.contains("49 states generated,"), "paranoid mode must not elide sndr (1 + 4*12 = 49 generated):\n{out}");
+        }
+    }
+}

@@ -304,6 +304,9 @@ pub struct Lowerer<'a> {
     /// `-tlc`: TLC compatibility mode. Unused existential binders are only
     /// elided in the default mode (they change generated transition counts).
     compatibility: bool,
+    /// `TLX_PARANOID=1`: keep unused leading binders in lockstep with
+    /// `Enumerator::exists`, which bypasses elision under `bypass_fast_paths()`.
+    paranoid: bool,
     /// Guard preventing nested speculative totality probes in deferred-argument
     /// lowering (prevents exponential `2^D` compile-time blowup).
     probing_totality: bool,
@@ -352,6 +355,7 @@ impl<'a> Lowerer<'a> {
             count_stack: Vec::new(),
             regions: true,
             compatibility: false,
+            paranoid: ip.is_paranoid(),
             probing_totality: false,
             next_synthetic_local: u32::try_from(ip.prog.locals.len()).unwrap_or(u32::MAX / 8),
         }
@@ -380,6 +384,11 @@ impl<'a> Lowerer<'a> {
     /// Set TLC compatibility mode (`-tlc`).
     pub(crate) fn set_compatibility(&mut self, compatibility: bool) {
         self.compatibility = compatibility;
+    }
+
+    /// Set paranoid cross-check mode (`TLX_PARANOID=1`).
+    pub(crate) fn set_paranoid(&mut self, paranoid: bool) {
+        self.paranoid = paranoid;
     }
 
     /// The typing, with the shapes and functions registered while lowering.
