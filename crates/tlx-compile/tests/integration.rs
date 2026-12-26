@@ -25,6 +25,7 @@ mod exec_memo;
 mod exec_region;
 mod exec_vs_native;
 mod exec_vs_native_random;
+mod exists_witness_narrow;
 mod field_comparability;
 mod fused_and_lut;
 mod higher_order_let_hoisting;
@@ -89,6 +90,7 @@ fn all_test_files_registered() {
         "exec_region",
         "exec_vs_native",
         "exec_vs_native_random",
+        "exists_witness_narrow",
         "field_comparability",
         "fold_max_set_size",
         "fused_and_lut",

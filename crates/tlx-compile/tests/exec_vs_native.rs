@@ -747,6 +747,12 @@ EmptyContra ==
     /\ E # {}
     /\ x' = E
     /\ base' = base
+EmptySubsetContra ==
+  \E E \in SUBSET base :
+    /\ E \subseteq {}
+    /\ E # {}
+    /\ x' = E
+    /\ base' = base
 Plain ==
   \E E \in SUBSET base :
     /\ base = base
@@ -757,7 +763,7 @@ Next ==
   \/ Delivery \/ CardLower \/ CardAndFilter \/ CardUpper \/ ImageLower
   \/ QuorumHelper \/ CardImage \/ OverUniverse
   \/ EmptyEq \/ EmptyEqRev \/ EmptySubset \/ EmptyHelper
-  \/ NonEmptyNeq \/ NonEmptyNotEq \/ NonEmptyNotSub \/ EmptyContra
+  \/ NonEmptyNeq \/ NonEmptyNotEq \/ NonEmptyNotSub \/ EmptyContra \/ EmptySubsetContra
   \/ Plain
 "#,
     cfg: CFG,
@@ -906,14 +912,15 @@ fn exists_binders_narrow_the_subsets_enumeration() {
     assert_eq!(found["CardImage"], [(1, u32::MAX, false)], "non-injective image keeps the upper sizes: {found:?}");
     // A lower bound above the element universe is a valid, empty range.
     assert_eq!(found["OverUniverse"], [(9, u32::MAX, false)], "quorum above the universe: {found:?}");
-    assert_eq!(found["EmptyEq"], [(0, 0, false)], "E = {{}} narrows max_card to 0: {found:?}");
-    assert_eq!(found["EmptyEqRev"], [(0, 0, false)], "{{}} = E narrows max_card to 0: {found:?}");
+    assert_eq!(found["EmptyEq"], [], "E = {{}} witness-pins without Subsets loop: {found:?}");
+    assert_eq!(found["EmptyEqRev"], [], "{{}} = E witness-pins without Subsets loop: {found:?}");
     assert_eq!(found["EmptySubset"], [(0, 0, false)], "E \\subseteq {{}} narrows max_card to 0: {found:?}");
-    assert_eq!(found["EmptyHelper"], [(0, 0, false)], "helper IsEmptySet(E) narrows max_card to 0: {found:?}");
+    assert_eq!(found["EmptyHelper"], [], "helper IsEmptySet(E) witness-pins without Subsets loop: {found:?}");
     assert_eq!(found["NonEmptyNeq"], [(1, u32::MAX, true)], "E # {{}} narrows min_card to 1 and lets filter push: {found:?}");
     assert_eq!(found["NonEmptyNotEq"], [(1, u32::MAX, false)], "~({{}} = E) narrows min_card to 1: {found:?}");
     assert_eq!(found["NonEmptyNotSub"], [(1, u32::MAX, false)], "~(E \\subseteq {{}}) narrows min_card to 1: {found:?}");
-    assert_eq!(found["EmptyContra"], [(0, u32::MAX, false)], "contradictory empty/nonempty leaves bound unchanged: {found:?}");
+    assert_eq!(found["EmptyContra"], [], "E = {{}} witness-pins even before E # {{}}: {found:?}");
+    assert_eq!(found["EmptySubsetContra"], [(0, u32::MAX, false)], "contradictory subset/nonempty leaves bound unchanged: {found:?}");
     assert_eq!(found["Plain"], [(0, u32::MAX, false)], "the unrecognized leading conjunct must keep the powerset: {found:?}");
 }
 

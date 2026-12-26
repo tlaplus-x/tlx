@@ -248,7 +248,7 @@ impl Lowerer<'_> {
                 if self.some_bound_empty(bounds, env) {
                     return Ok(Stmt::Stop);
                 }
-                let (narrow, body) = self.narrow_exists(bounds, body, env, st, k)?;
+                let (narrow, body) = self.narrow_exists(bounds, body, env, st, k, false);
                 let (env2, wrap) = self.bind_bounds(bounds, env, st, &narrow)?;
                 let inner = self.go(&body, &env2, k, st)?;
                 Ok(wrap(inner))
@@ -1214,6 +1214,23 @@ impl Lowerer<'_> {
         st: &St,
         narrow: &[BoundNarrow],
     ) -> LResult<(LEnv, Box<dyn FnOnce(Stmt) -> Stmt>)> {
+        if bounds.len() == 1 {
+            if let Some(pw) = narrow.first().and_then(|n| n.pinned_witness.as_ref()) {
+                let BoundVars::Many(ls) = &bounds[0].vars else { unreachable!() };
+                let [x] = ls.as_slice() else { unreachable!() };
+                let env2 = env.bind(*x, LBind::Ir(temp_ref(pw.witness.ty, pw.witness_temp)));
+                let pw = pw.clone();
+                let wrap = move |inner: Stmt| {
+                    let guarded = match pw.base_guard {
+                        Some(g) => if_stmt(g, inner, Stmt::Stop),
+                        None => inner,
+                    };
+                    let bound = Stmt::Let { temp: pw.witness_temp, value: pw.witness, body: Box::new(guarded) };
+                    bound.wrap_lets(pw.upfront)
+                };
+                return Ok((env2, Box::new(wrap)));
+            }
+        }
         // (temp, set, tuple binder check) per enumerated slot, in binding order.
         let mut slots: Vec<(Temp, Expr, Option<Expr>)> = Vec::new();
         let mut env2 = env.clone();
@@ -1231,21 +1248,7 @@ impl Lowerer<'_> {
                         (raw, typed, ety)
                     }
                 };
-                let typed = match &*typed.kind {
-                    ExprKind::Subsets { set, min_card, max_card }
-                        if (n.min_card > 0 && n.min_card > *min_card) || (n.max_card < *max_card) =>
-                    {
-                        Expr::new(
-                            typed.ty,
-                            ExprKind::Subsets {
-                                set: set.clone(),
-                                min_card: (*min_card).max(n.min_card),
-                                max_card: (*max_card).min(n.max_card),
-                            },
-                        )
-                    }
-                    _ => typed,
-                };
+                let typed = n.clamp_subsets(typed);
                 (raw, typed, ety)
             })
             .collect();

@@ -201,6 +201,13 @@ impl Lowerer<'_> {
         Some((out, op_keys))
     }
 
+    /// Bind operator and value parameters for HIR-level lowering analyses,
+    /// returning the extended environment (or `None` on arity mismatch or
+    /// unresolved operator argument).
+    pub(super) fn bind_analysis_env(&self, params: &[LocalId], args: &[hir::Expr], env: &LEnv, base: LEnv) -> Option<LEnv> {
+        self.bind_analysis_params(params, args, env, base).map(|(env2, _)| env2)
+    }
+
     /// Conservative: can evaluating `e` as an action assign a variable?
     /// Inspects `=`/`\in`/`\subseteq`, `UNCHANGED`, `\cdot`, action brackets,
     /// lazy function applications, and expanded definitions/operator arguments
