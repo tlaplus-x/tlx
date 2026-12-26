@@ -17,7 +17,7 @@ use tlx_sema::hir::DefId;
 
 use super::diag;
 use super::model::{EState, EncModel, Miss, DYN_FILE, SPECULATION_FILE, STORE_FILE};
-use super::speculate::{has_dyn, hints, materialize_candidates, prerun_shapes, Prerun, PrerunBudget};
+use super::speculate::{checkpoint_not_due, has_dyn, hints, materialize_candidates, prerun_shapes, Prerun, PrerunBudget};
 use crate::settings::Settings;
 use tlx_base::diag::{emit, Topic};
 
@@ -41,7 +41,7 @@ fn log(text: impl std::fmt::Display) {
 /// The search is always compiled (its pre-run is never the search, see
 /// `check_from`).
 pub fn check(base: Arc<InterpModel>, opts: &Options, max_restarts: usize) -> Result<(EncModel, Report<EState>), String> {
-    match run_check(base, opts, max_restarts, None, false, false)? {
+    match run_check(base, opts, max_restarts, None, false)? {
         Checked::Compiled(m, r) => Ok((m, r)),
         Checked::Interpreted(_) => unreachable!("the pre-run is not the search"),
     }
@@ -54,10 +54,29 @@ pub enum Checked {
     Compiled(EncModel, Report<EState>),
     /// The report of an interpreted search returned without compiling a
     /// model: either a faithful pre-run reused directly (`TLX_PRERUN_REUSE`,
-    /// see `Prerun::report`) or an empty-`Init` fast exit where pre-run
-    /// proved 0 initial states and `tlx_runtime::explore` ran directly on the
-    /// reference interpreter model.
+    /// see `Prerun::report`) or an empty-`Init` fast exit where a
+    /// non-volatile pre-run proved 0 initial states and `tlx_runtime::explore`
+    /// ran directly on the reference interpreter model.
     Interpreted(Report<State>),
+}
+
+/// Whether compiled-tier pre-run shortcuts (`Checked::Interpreted`: faithful
+/// pre-run report reuse or the verified-empty-`Init` compilation bypass) are
+/// allowed under `settings`: disabled by `TLX_PRERUN_REUSE=0` or
+/// `TLX_PARANOID=1`.
+fn prerun_shortcut_allowed(settings: &Settings) -> bool {
+    settings.prerun_reuse && !settings.paranoid
+}
+
+/// Whether a verified-empty-`Init` pre-run may bypass `Next` compilation and
+/// run `tlx_runtime::explore` directly on the interpreter model.
+///
+/// Aligned with `speculate::reuse_ok` and `speculate::faithful_prerun`:
+/// requires caller-permitted pre-run shortcuts, `TLX_PRERUN_REUSE` without
+/// `TLX_PARANOID`, a deterministically verified empty `Init`
+/// (`!search_is_volatile()`), and no checkpoint already due at 0 states.
+fn empty_init_bypass_ok(allow_shortcuts: bool, settings: &Settings, spec: &Speculation, opts: &Options) -> bool {
+    allow_shortcuts && prerun_shortcut_allowed(settings) && spec.empty_init_verified && checkpoint_not_due(opts, 0)
 }
 
 /// `check`, recovering from checkpoint `recover` if given: the shapes and
@@ -65,23 +84,24 @@ pub enum Checked {
 /// that states are encoded as there. Err: the checkpoint cannot be used
 /// (its compiled-tier files are missing or do not fit). Unless
 /// `TLX_PRERUN_REUSE=0` or `TLX_PARANOID`, the pre-run may be the search
-/// (`Checked::Interpreted`); a verified-empty-`Init` pre-run (`TLX_PRERUN > 0`)
-/// also runs `tlx_runtime::explore` directly without compiling `Next`.
+/// (`Checked::Interpreted`), and a deterministically verified empty-`Init`
+/// pre-run (`TLX_PRERUN > 0`, `!search_is_volatile()`, no checkpoint due at
+/// 0 states) may bypass `Next` compilation and run `tlx_runtime::explore`
+/// directly.
 pub fn check_from(base: Arc<InterpModel>, opts: &Options, max_restarts: usize, recover: Option<&Recovery>) -> Result<Checked, String> {
     let settings = Settings::global();
-    run_check(base, opts, max_restarts, recover, settings.prerun_reuse && !settings.paranoid, true)
+    run_check(base, opts, max_restarts, recover, prerun_shortcut_allowed(settings))
 }
 
-/// `check_from`; `reuse`: the faithful pre-run may be reused directly as the
-/// search; `allow_interpreted`: the caller accepts `Checked::Interpreted`
-/// (true for `check_from`, false for `check`).
+/// `check_from`; `allow_shortcuts`: the caller permits `Checked::Interpreted`
+/// pre-run shortcuts (faithful report reuse and verified-empty-`Init`
+/// compilation bypass; false for `check`).
 fn run_check(
     base: Arc<InterpModel>,
     opts: &Options,
     max_restarts: usize,
     mut recover: Option<&Recovery>,
-    reuse: bool,
-    allow_interpreted: bool,
+    allow_shortcuts: bool,
 ) -> Result<Checked, String> {
     let raw_settings = Settings::global();
     // `TLX_ESCAPE` replaces the layouts value-store slots would sit in, so
@@ -110,6 +130,7 @@ fn run_check(
     let max_restarts = settings.max_restarts.unwrap_or(max_restarts);
     // (The pre-run's evaluations may set TLCGet registers.)
     let registers = base.ip.save_registers();
+    let reuse = allow_shortcuts && prerun_shortcut_allowed(settings);
     let (mut spec, first) = match recover {
         Some(r) => {
             let expected_store = raw_settings.value_store_explicit.then_some(store_mode);
@@ -120,7 +141,7 @@ fn run_check(
         }
         None => match Speculation::new(&base, settings, 0, opts.workers, reuse.then_some(opts)) {
             Ok(mut spec) => {
-                if allow_interpreted && spec.empty_init_verified {
+                if empty_init_bypass_ok(reuse, settings, &spec, opts) {
                     log("no initial states; skipping compilation");
                     stats::add_count("empty-init compilation bypasses", 1);
                     base.ip.restore_registers(&registers);
@@ -451,7 +472,8 @@ struct Speculation {
     /// A proven-closed run missed anyway (a bug in the proof): never elide
     /// again for this run, so the archive is available to resume.
     closure_refuted: bool,
-    /// `Init` ran to completion in pre-run (`TLX_PRERUN > 0`) with 0 initial
+    /// `Init` ran to completion in pre-run (`TLX_PRERUN > 0`) on a
+    /// non-volatile search (`!base.search_is_volatile()`) with 0 initial
     /// states and no error or duplicate-cap truncation.
     empty_init_verified: bool,
 }
@@ -1378,5 +1400,65 @@ Next ==
         let (_, r_open, st_open) = simulate_with_settings(base, 3, 1, 0, usize::MAX, &settings, &mut run).unwrap();
         assert_eq!(st_open.expect("escape store initialized").budget, tlx_layout::escape::EscapeLayout::DEFAULT_BUDGET as u64);
         assert!(matches!(r_open.outcome, Outcome::Ok), "{:?}", r_open.outcome);
+    }
+
+    #[test]
+    fn empty_init_verified_and_bypass_gates_enforce_soundness() {
+        use tlx_runtime::{CheckpointConfig, Checkpointer};
+
+        let settings = Settings { prerun_states: 16, prerun_reuse: true, paranoid: false, ..Settings::global().clone() };
+        let cfg = "INIT Init\nNEXT Next\n";
+
+        // 1. Deterministic empty Init sets empty_init_verified on both non-faithful and faithful pre-runs.
+        for (name, next_body) in [("DetPlain", "x' = 1"), ("DetStr", "x' = ToString(1)")] {
+            let src = tlx_testkit::module(name, &format!("EXTENDS Naturals, TLC\nVARIABLE x\nInit == x \\in {{}}\nNext == {next_body}"));
+            let base = tlx_testkit::spec::load(&src, cfg);
+            let spec = Speculation::new(&base, &settings, 0, 1, None).ok().expect("deterministic empty speculation");
+            assert!(spec.empty_init_verified, "{name} should verify empty Init");
+
+            let opts_plain = Options::default();
+            assert!(empty_init_bypass_ok(true, &settings, &spec, &opts_plain));
+            assert!(!empty_init_bypass_ok(false, &settings, &spec, &opts_plain));
+            assert!(!empty_init_bypass_ok(true, &Settings { paranoid: true, ..settings.clone() }, &spec, &opts_plain));
+            assert!(!empty_init_bypass_ok(true, &Settings { prerun_reuse: false, ..settings.clone() }, &spec, &opts_plain));
+
+            let due_now = Checkpointer::new(CheckpointConfig { every: Some(Duration::ZERO), explicit: true, ..Default::default() });
+            let opts_due = Options { checkpoint: Some(due_now), ..Options::default() };
+            assert!(!empty_init_bypass_ok(true, &settings, &spec, &opts_due), "checkpoint due at 0 must block bypass");
+
+            let due_later =
+                Checkpointer::new(CheckpointConfig { every: Some(Duration::from_secs(1800)), explicit: false, ..Default::default() });
+            let opts_later = Options { checkpoint: Some(due_later), ..Options::default() };
+            assert!(empty_init_bypass_ok(true, &settings, &spec, &opts_later), "non-due checkpoint must still allow bypass");
+        }
+
+        // 2. Volatile Init (RandomElement) never sets empty_init_verified even when Init produces 0 states.
+        for (name, next_body) in [("VolPlain", "x' = 1"), ("VolStr", "x' = ToString(1)")] {
+            let src = tlx_testkit::module(
+                name,
+                &format!("EXTENDS Naturals, TLC\nVARIABLE x\nInit == RandomElement({{0, 1}}) = 1 /\\ x = 1\nNext == {next_body}"),
+            );
+            let base = tlx_testkit::spec::load(&src, cfg);
+            let mut saw_zero_init = false;
+            for k in 0u64..32 {
+                let seed = k.wrapping_mul(1_000_000_007);
+                base.ip.set_seed(seed);
+                let mut count = 0usize;
+                base.init_states_until(&mut |_| {
+                    count += 1;
+                    true
+                })
+                .unwrap();
+                if count == 0 {
+                    base.ip.set_seed(seed);
+                    let spec = Speculation::new(&base, &settings, 0, 1, None).ok().expect("volatile speculation");
+                    assert!(!spec.empty_init_verified, "{name} seed={seed}: volatile Init must never set empty_init_verified");
+                    assert!(!empty_init_bypass_ok(true, &settings, &spec, &Options::default()));
+                    saw_zero_init = true;
+                    break;
+                }
+            }
+            assert!(saw_zero_init, "{name}: expected at least one seed drawing 0");
+        }
     }
 }

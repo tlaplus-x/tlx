@@ -59,10 +59,11 @@ pub struct Prerun {
     /// The BFS stopped because the layout settled (see `PrerunBudget`).
     pub settled: bool,
     /// `Init` ran to completion with `budget.states > 0`, no error, no
-    /// duplicate-capping truncation, and 0 generated/distinct initial states.
-    /// The model is already proved to have 0 reachable states, so `-compile`
-    /// can bypass `Next` IR lowering / JIT / C compilation and run the
-    /// interpreter search directly.
+    /// duplicate-capping truncation, 0 generated/distinct initial states, and
+    /// a non-volatile search (`!base.search_is_volatile()`). Because the search
+    /// is deterministic, the model is proved to have 0 reachable states across
+    /// runs, so `-compile` can bypass `Next` IR lowering / JIT / C compilation
+    /// when pre-run shortcuts are allowed and no checkpoint is due at 0 states.
     pub empty_init_verified: bool,
     /// The report of the faithful pre-run when it is the search's: it
     /// explored the whole state space (or stopped where the search stops)
@@ -217,7 +218,7 @@ fn prerun_shapes_inner(
     }
     let settled = !errored && chooser.settled() && (rest || init_sampled || init_dup_capped);
     let mut out = result(&obs.watch, hints, &chooser.bounds, states, settled);
-    out.empty_init_verified = max_states > 0 && !errored && !init_dup_capped && states == 0;
+    out.empty_init_verified = max_states > 0 && !errored && !init_dup_capped && states == 0 && !base.search_is_volatile();
     Ok(out)
 }
 
@@ -274,7 +275,7 @@ fn faithful_prerun<'a>(
     let r = explore_observed(base, &opts, &watcher);
     if let Some(o) = reuse {
         // (Not if the search would have taken a checkpoint by then.)
-        if !watcher.stopped.load(Ordering::Relaxed) && o.checkpoint.as_ref().is_none_or(|c| !c.would_be_due(r.stats.distinct)) {
+        if !watcher.stopped.load(Ordering::Relaxed) && checkpoint_not_due(o, r.stats.distinct) {
             let obs = watcher.obs.into_inner().unwrap();
             let states = r.stats.distinct as usize;
             return Ok(Prerun { report: Some(r), ..result(&obs.watch, hints, &chooser.bounds, states, false) });
@@ -301,7 +302,8 @@ fn faithful_prerun<'a>(
         && !watcher.stopped_in_init.load(Ordering::Relaxed)
         && matches!(r.outcome, Outcome::Ok)
         && r.stats.init_generated == 0
-        && r.stats.distinct == 0;
+        && r.stats.distinct == 0
+        && !base.search_is_volatile();
     Ok(out)
 }
 
@@ -1033,6 +1035,13 @@ fn reuse_ok(base: &InterpModel, opts: &Options) -> bool {
         && !opts.fp.fixed
         && !base.search_is_volatile()
         && !base.live_atoms_have_effects()
+}
+
+/// Whether no checkpoint is already due at `distinct` states (shared by
+/// faithful pre-run report reuse and the verified-empty-`Init` compilation
+/// bypass so neither path skips or misformats a compiled-tier checkpoint).
+pub(super) fn checkpoint_not_due(opts: &Options, distinct: u64) -> bool {
+    opts.checkpoint.as_ref().is_none_or(|c| !c.would_be_due(distinct))
 }
 
 /// Whether generating the states may create strings: in the initial
