@@ -26,6 +26,8 @@ pub(super) struct PreparedMapSlots {
     pub(super) env_map: LEnv,
     /// Conservative upper bound on the Cartesian product of domain iterations.
     pub(super) total_iters: usize,
+    /// Whether every bound domain already iterated in exact TLC order.
+    pub(super) all_in_tlc_order: bool,
 }
 
 impl Lowerer<'_> {
@@ -144,6 +146,7 @@ impl Lowerer<'_> {
         menv: &LEnv,
         st: &St,
         hoist_single: bool,
+        policy: sets::OrderPolicy,
     ) -> Option<PreparedMapSlots> {
         if map_bounds.is_empty() {
             return None;
@@ -153,6 +156,7 @@ impl Lowerer<'_> {
         let mut upfront = Vec::new();
         let mut lowered = Vec::with_capacity(map_bounds.len());
         let mut total_iters: usize = 1;
+        let mut all_in_tlc_order = true;
         for mb in map_bounds {
             if bound_locals.iter().any(|&l| super::expr::local_uses(&self.ip.prog, &mb.set, l) > 0) {
                 return None;
@@ -161,7 +165,9 @@ impl Lowerer<'_> {
             if self.expr_unwind {
                 return None;
             }
-            let (ms, mety) = self.typed_iter_in(raw, true);
+            let src = self.typed_iter_policy(raw, policy);
+            all_in_tlc_order &= src.in_tlc_order;
+            let (ms, mety) = (src.expr, src.ty);
             if !self.bound_is_valid_set(&ms) || !ms.is_typed_source() {
                 return None;
             }
@@ -187,7 +193,43 @@ impl Lowerer<'_> {
             }
         }
         let (slots, env_map) = self.bind_map_slots(&lowered, menv)?;
-        Some(PreparedMapSlots { upfront, lowered, slots, env_map, total_iters })
+        Some(PreparedMapSlots { upfront, lowered, slots, env_map, total_iters, all_in_tlc_order })
+    }
+
+    /// Lower an independent `SetMap` consumer with [`sets::OrderPolicy`]:
+    /// tries `OrderInsensitive` first when `body_hir` is pure/string-free, and
+    /// retries once with `TlcOrder` only if a bound was not already TLC-ordered
+    /// and the lowered body is not provably total (including any tuple checks).
+    pub(super) fn lower_independent_map_body<T>(
+        &mut self,
+        bounds: &[hir::Bound],
+        body_hir: &hir::Expr,
+        env: &LEnv,
+        st: &St,
+        hoist_single: bool,
+        mut build: impl FnMut(&mut Self, PreparedMapSlots) -> Option<(T, bool)>,
+    ) -> Option<T> {
+        let hir_pure = self.hir_order_insensitive_pure(body_hir, env);
+        let init_policy = if hir_pure { sets::OrderPolicy::OrderInsensitive } else { sets::OrderPolicy::TlcOrder };
+        let mut retry_ordered = false;
+        let first = self.try_speculative(|this| {
+            let prepared = this.prepare_independent_map_slots(bounds, env, st, hoist_single, init_policy)?;
+            let all_ordered = prepared.all_in_tlc_order;
+            let checks_none = prepared.slots.iter().all(|(_, _, chk)| chk.is_none());
+            let (out, body_total) = build(this, prepared)?;
+            if hir_pure && !all_ordered && !(checks_none && body_total) {
+                retry_ordered = true;
+                return None;
+            }
+            Some(out)
+        });
+        if first.is_some() || !retry_ordered {
+            return first;
+        }
+        self.try_speculative(|this| {
+            let prepared = this.prepare_independent_map_slots(bounds, env, st, hoist_single, sets::OrderPolicy::TlcOrder)?;
+            build(this, prepared).map(|(out, _)| out)
+        })
     }
 
     /// Guard a multi-domain `SetMap` fold so any empty domain immediately
@@ -321,14 +363,18 @@ mod tests {
         let empty_env = LEnv::new(Env::default());
 
         // 1. Independent multi-bound succeeds with exact product count (3 * 2 = 6).
-        let ok = lw.try_speculative(|this| this.prepare_independent_map_slots(&indep_bounds, &empty_env, &st, false));
+        let ok = lw.try_speculative(|this| {
+            this.prepare_independent_map_slots(&indep_bounds, &empty_env, &st, false, sets::OrderPolicy::OrderInsensitive)
+        });
         let prepared = ok.expect("independent bounds should succeed");
         assert_eq!(prepared.slots.len(), 2);
         assert_eq!(prepared.total_iters, 6);
 
         // 2. Dependent second bound (`y \in 1..x`) cleanly declines and restores frame.
         let temps_before = lw.frame.temps.len();
-        let dep = lw.try_speculative(|this| this.prepare_independent_map_slots(&dep_bounds, &empty_env, &st, false));
+        let dep = lw.try_speculative(|this| {
+            this.prepare_independent_map_slots(&dep_bounds, &empty_env, &st, false, sets::OrderPolicy::OrderInsensitive)
+        });
         assert!(dep.is_none(), "dependent second bound must decline");
         assert_eq!(lw.frame.temps.len(), temps_before, "try_speculative must restore temps on decline");
 
@@ -336,7 +382,9 @@ mod tests {
         //    `prepare_independent_map_slots` must still decline instead of reading
         //    the outer binding of `x_local` when lowering `y \in 1..x`.
         let shadowed_env = empty_env.bind(x_local, LBind::Ir(int_lit(1)));
-        let shadowed = lw.try_speculative(|this| this.prepare_independent_map_slots(&dep_bounds, &shadowed_env, &st, false));
+        let shadowed = lw.try_speculative(|this| {
+            this.prepare_independent_map_slots(&dep_bounds, &shadowed_env, &st, false, sets::OrderPolicy::OrderInsensitive)
+        });
         assert!(shadowed.is_none(), "shadowed dependent LocalId must decline instead of reading outer env");
         assert_eq!(lw.frame.temps.len(), temps_before, "try_speculative must restore temps on shadowed decline");
     }

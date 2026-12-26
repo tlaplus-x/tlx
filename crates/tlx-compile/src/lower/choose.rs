@@ -112,29 +112,41 @@ impl Lowerer<'_> {
     /// no element compiled code does not); several witnesses fail at run
     /// time (the interpreter takes over, choosing in TLC order).
     pub(super) fn verified_choose(&mut self, vars: &BoundVars, set: &Expr, body: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
+        if !self.hir_order_insensitive_pure(body, env) {
+            return None;
+        }
         self.try_speculative(|this| {
-            let (_, ety) = this.typed_iter_in(set.clone(), false);
-            if ety != Ty::Val {
+            if this.typed_iter_policy(set.clone(), sets::OrderPolicy::TlcOrder).ty != Ty::Val {
                 return None;
             }
-            let (_, ety) = this.typed_iter_in(set.clone(), true);
-            if ety == Ty::Val {
+            if this.typed_iter_policy(set.clone(), sets::OrderPolicy::OrderInsensitive).ty == Ty::Val {
                 return None;
             }
             let (s, bs) = this.share(set.clone());
-            let (src, ety) = this.typed_iter_in(s.clone(), true);
+            let src = this.typed_iter_policy(s.clone(), sets::OrderPolicy::OrderInsensitive);
+            let ety = src.ty;
             let t = this.temp(ety);
             let (env2, check) = this.bind_elem(vars, &temp_ref(ety, t), env)?;
             let b = this.with_guarded_branch(true, |this| this.bool_expr(body, &env2, st));
-            if b.ty != Ty::Bool {
+            if this.expr_unwind || b.ty != Ty::Bool {
                 return None;
             }
-            let w = Expr::new(ety, ExprKind::Choose { bind: t, set: src, body: binders::checked(check, b) });
+            let checked_b = binders::checked(check, b);
+            // Evaluating `body` in encoded order (and a second time to verify
+            // uniqueness) is only sound when `body` is total, non-volatile, and
+            // creates no strings.
+            if !this.total_filter_predicate(&checked_b) {
+                return None;
+            }
+            let w = Expr::new(ety, ExprKind::Choose { bind: t, set: src.expr, body: checked_b });
             let (w, bw) = this.share(w);
-            let (src2, _) = this.typed_iter_in(s, true);
+            let src2 = this.typed_iter_policy(s, sets::OrderPolicy::OrderInsensitive).expr;
             let u = this.temp(ety);
             let (env3, check) = this.bind_elem(vars, &temp_ref(ety, u), env)?;
             let b2 = this.with_guarded_branch(true, |this| this.bool_expr(body, &env3, st));
+            if this.expr_unwind {
+                return None;
+            }
             let other = and(vec![not(eq(temp_ref(ety, u), w.clone())), binders::checked(check, b2)]);
             let several = Expr::new(Ty::Bool, ExprKind::Exists { bind: u, set: src2, body: other });
             let fail = Expr::new(ety, ExprKind::Fail("CHOOSE with several witnesses over a set not in TLC order".into()));
@@ -154,7 +166,7 @@ impl Lowerer<'_> {
     pub(super) fn unique_choice(&self, vars: &BoundVars, hir_set: &hir::Expr, set_ir: &Expr, body: &hir::Expr, env: &LEnv) -> bool {
         let BoundVars::Many(ls) = vars else { return false };
         let [x] = ls[..] else { return false };
-        if self.volatile_expr(hir_set, env) || self.volatile_expr(body, env) || self.expr_makes_strings(body, env) {
+        if self.hir_volatile(hir_set, env, 0) || !self.hir_order_insensitive_pure(body, env) {
             return false;
         }
         let (body, body_env) = self.peel_call(body, env).unwrap_or_else(|| (body.clone(), env.clone()));

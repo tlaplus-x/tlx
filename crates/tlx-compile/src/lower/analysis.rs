@@ -16,6 +16,19 @@ use tlx_value::Value;
 use super::{LBind, LEnv, LOp, Lowerer, St};
 use crate::ir::Expr;
 
+/// Policy for the shared higher-order HIR effect/string traversal.
+#[derive(Clone, Copy)]
+enum HirEffectQuery {
+    /// Nondeterministic or side-effecting builtins (ignoring output-only
+    /// builtins when `output_ok` is true).
+    Volatile { output_ok: bool },
+    /// Higher-order / builtin / constant string-creating operator references
+    /// not covered by `tlx_eval::strings::StringMakers::syntactic`. Direct
+    /// `H::Builtin` nodes stay governed by type-aware `StringMakers::expr_in`
+    /// so pure sequence `Tail`/`SubSeq`/`\o` are not over-flagged.
+    ExtraStrings,
+}
+
 /// Pointer key for an immutable `LEnv` (`(binds, base)`) within a single
 /// analysis walk (caller frames keep both `Arc`s alive while the key sits on
 /// `active`). Empty `binds` lists normalize to `0` while preserving
@@ -25,6 +38,113 @@ use crate::ir::Expr;
 fn env_key(env: &LEnv) -> (usize, usize) {
     let binds = if env.binds.is_empty() { 0 } else { std::sync::Arc::as_ptr(&env.binds) as usize };
     (binds, env.base.ptr_id())
+}
+
+/// Item visited by [`any_in_lenv`].
+enum LEnvItem<'a> {
+    Expr(&'a hir::Expr, &'a LEnv),
+    Op(OpRef),
+    Base(&'a Env),
+}
+
+/// Transitively walk every expression (`Thunk` / `Lambda`), operator reference
+/// (`LOp::Ref`), and non-empty `Env` base reachable through `env`'s `LEnv`
+/// bindings with pointer deduplication, returning `true` as soon as `f`
+/// returns `true`.
+fn any_in_lenv(env: &LEnv, mut f: impl FnMut(LEnvItem<'_>) -> bool) -> bool {
+    use std::sync::Arc;
+    let mut seen_env = std::collections::HashSet::new();
+    let mut seen_base = std::collections::HashSet::new();
+    let mut seen_expr = std::collections::HashSet::new();
+    let mut todo: Vec<&LEnv> = Vec::new();
+    if !env.base.is_empty() && seen_base.insert(env.base.ptr_id()) && f(LEnvItem::Base(&env.base)) {
+        return true;
+    }
+    if !env.binds.is_empty() && seen_env.insert(env_key(env)) {
+        todo.push(env);
+    }
+    while let Some(cur) = todo.pop() {
+        for (_, b) in cur.binds.iter() {
+            match b {
+                LBind::Thunk(x, xenv) | LBind::Op(LOp::Lambda(_, x, xenv)) => {
+                    if seen_expr.insert((Arc::as_ptr(&x.kind) as usize, env_key(xenv))) && f(LEnvItem::Expr(x, xenv)) {
+                        return true;
+                    }
+                    if !xenv.base.is_empty() && seen_base.insert(xenv.base.ptr_id()) && f(LEnvItem::Base(&xenv.base)) {
+                        return true;
+                    }
+                    if !xenv.binds.is_empty() && seen_env.insert(env_key(xenv)) {
+                        todo.push(xenv);
+                    }
+                }
+                LBind::Op(LOp::Ref(r)) => {
+                    if f(LEnvItem::Op(*r)) {
+                        return true;
+                    }
+                }
+                LBind::Ir(_) => {}
+            }
+        }
+    }
+    false
+}
+
+/// Item visited by [`any_in_eval_env`].
+enum EvalEnvItem<'a> {
+    Expr(&'a hir::Expr),
+    Op(OpRef),
+}
+
+/// Transitively walk every expression (`Thunk` / `Name` / `Lambda`) and
+/// operator reference (`OpVal::Ref`) reachable through an interpreter `Env`
+/// with pointer deduplication, returning `true` as soon as `f` returns `true`.
+fn any_in_eval_env(prog: &tlx_sema::Program, env: &Env, mut f: impl FnMut(EvalEnvItem<'_>) -> bool) -> bool {
+    use std::sync::Arc;
+    use tlx_eval::env::OpVal;
+    if env.is_empty() {
+        return false;
+    }
+    let mut seen_env = std::collections::HashSet::new();
+    let mut seen_expr = std::collections::HashSet::new();
+    let mut todo = Vec::new();
+    if seen_env.insert(env.ptr_id()) {
+        todo.push(env.clone());
+    }
+    while let Some(cur) = todo.pop() {
+        let mut found = false;
+        cur.for_each_binding(&mut |b| {
+            if found {
+                return;
+            }
+            match b {
+                Binding::Op(OpVal::Ref(r)) => found = f(EvalEnvItem::Op(*r)),
+                Binding::Op(OpVal::Lambda(lam)) => {
+                    if seen_expr.insert((Arc::as_ptr(&lam.body.kind) as usize, lam.env.ptr_id())) && f(EvalEnvItem::Expr(&lam.body)) {
+                        found = true;
+                        return;
+                    }
+                    if !lam.env.is_empty() && seen_env.insert(lam.env.ptr_id()) {
+                        todo.push(lam.env.clone());
+                    }
+                }
+                b => {
+                    if let Some((x, xenv)) = b.by_name(prog) {
+                        if seen_expr.insert((Arc::as_ptr(&x.kind) as usize, xenv.ptr_id())) && f(EvalEnvItem::Expr(x)) {
+                            found = true;
+                            return;
+                        }
+                        if !xenv.is_empty() && seen_env.insert(xenv.ptr_id()) {
+                            todo.push(xenv.clone());
+                        }
+                    }
+                }
+            }
+        });
+        if found {
+            return true;
+        }
+    }
+    false
 }
 
 /// Structural key identifying an operator argument in coinductive
@@ -452,7 +572,7 @@ impl Lowerer<'_> {
         // none.)
         if consts.is_empty() && !self.uses_env_locals(e, env) {
             // The value cannot depend on the environment: evaluate it once.
-            let v = if self.strings.expr_in(e, &env.base) {
+            let v = if self.const_expr_makes_strings(e, &env.base) {
                 None
             } else {
                 self.ip.eval_pure_bounded(e, &env.base, tlx_eval::Interp::CONST_FOLD_EVAL_FUEL).ok()
@@ -471,10 +591,14 @@ impl Lowerer<'_> {
                 if tlx_eval::env::is_let_cache_key(l) { Binding::LetCache(tlx_eval::env::LetCell::with_value(v)) } else { Binding::Val(v) };
             base = base.bind(l, b);
         }
-        if self.strings.expr_in(e, &base) {
+        if self.const_expr_makes_strings(e, &base) {
             return None;
         }
         self.ip.eval_pure_bounded(e, &base, tlx_eval::Interp::CONST_FOLD_EVAL_FUEL).ok().filter(|v| !tlx_value::ops::over_set_bound(v))
+    }
+
+    fn const_expr_makes_strings(&self, e: &hir::Expr, base: &Env) -> bool {
+        self.strings.expr_in(e, base) || self.expr_effect_in(e, HirEffectQuery::ExtraStrings, &mut std::collections::HashSet::new())
     }
 
     /// Whether definition `d` (transitively) uses a nondeterministic or
@@ -487,78 +611,167 @@ impl Lowerer<'_> {
         !self.ip.is_const_def(d) && self.ip.def_effectful(d)
     }
 
-    /// Whether evaluating `e` may use a nondeterministic or side-effecting
-    /// builtin (also through by-name arguments and operator parameters of `env`).
-    pub(super) fn volatile_expr(&self, e: &hir::Expr, env: &LEnv) -> bool {
-        if self.expr_volatile(e) {
-            return true;
+    fn builtin_effect_in(&self, q: HirEffectQuery, b: B, direct_builtin_node: bool) -> bool {
+        match q {
+            HirEffectQuery::Volatile { output_ok } => self.ip.is_effectful_builtin(b) && !(output_ok && b.is_output()),
+            // Direct `H::Builtin` nodes stay governed by type-aware
+            // `StringMakers::expr_in` so pure sequence `Tail`/`SubSeq`/`\o`
+            // are not conservatively flagged.
+            HirEffectQuery::ExtraStrings => !direct_builtin_node && tlx_eval::strings::makes_strings(b),
         }
-        env.binds.iter().any(|(_, b)| match b {
-            LBind::Thunk(t, _) => self.expr_volatile(t),
-            LBind::Op(super::LOp::Ref(r)) => match r {
-                OpRef::Def(d) => self.def_volatile(*d),
-                OpRef::Const(c) => matches!(self.ip.const_op_ref(*c), Some(OpRef::Def(d)) if self.def_volatile(d)),
-                OpRef::Builtin(b) => self.ip.is_effectful_builtin(*b),
-                OpRef::Param(_) => true,
-            },
-            LBind::Op(super::LOp::Lambda(_, body, _)) => self.expr_volatile(body),
-            LBind::Ir(_) => false,
-        })
     }
 
-    /// Whether evaluating `e` may create new strings (also through by-name
-    /// arguments and operator lambdas captured in `env`): string creation
-    /// order affects TLC's string order. Deduplicates shared captured
-    /// environments so multi-parameter recursive inlining stays linear.
-    pub(super) fn expr_makes_strings(&self, e: &hir::Expr, env: &LEnv) -> bool {
-        use std::sync::Arc;
-        if self.strings.expr_in(e, &env.base) {
-            return true;
-        }
-        if env.binds.is_empty() {
-            return false;
-        }
-        let mut seen_env = std::collections::HashSet::new();
-        let mut seen_expr = std::collections::HashSet::new();
-        let mut todo: Vec<&LEnv> = Vec::new();
-        // `LEnv` is immutable and only copied as a whole `(binds, base)` pair,
-        // so `Arc::as_ptr(&binds)` uniquely identifies the non-empty bindings
-        // list and its accompanying `base`.
-        if seen_env.insert(Arc::as_ptr(&env.binds) as usize) {
-            todo.push(env);
-        }
-        while let Some(cur) = todo.pop() {
-            for (_, b) in cur.binds.iter() {
-                let (x, xenv) = match b {
-                    LBind::Thunk(t, tenv) => (t, tenv),
-                    LBind::Op(super::LOp::Lambda(_, body, lenv)) => (body, lenv),
-                    _ => continue,
-                };
-                if seen_expr.insert((Arc::as_ptr(&x.kind) as usize, Arc::as_ptr(&xenv.binds) as usize))
-                    && self.strings.expr_in(x, &xenv.base)
-                {
+    fn def_effect_in(
+        &self,
+        d: hir::DefId,
+        q: HirEffectQuery,
+        seen: &mut std::collections::HashSet<hir::DefId>,
+        include_syntactic_strings: bool,
+    ) -> bool {
+        let d = self.ip.redirect_def(d);
+        match q {
+            HirEffectQuery::Volatile { output_ok } => {
+                if !self.def_volatile(d) {
+                    return false;
+                }
+                if !output_ok {
                     return true;
                 }
-                if !xenv.binds.is_empty() && seen_env.insert(Arc::as_ptr(&xenv.binds) as usize) {
-                    todo.push(xenv);
+            }
+            HirEffectQuery::ExtraStrings => {
+                if include_syntactic_strings && self.strings.def(d) {
+                    return true;
+                }
+                if self.ip.const_def_evaluated(d) {
+                    return false;
                 }
             }
         }
-        false
+        if !seen.insert(d) {
+            return false;
+        }
+        let def = &self.ip.prog.defs[d.idx()];
+        if let Some(b) = def.builtin {
+            return self.builtin_effect_in(q, b, false);
+        }
+        match &def.kind {
+            DefKind::Op(body) => self.expr_effect_in(body, q, seen),
+            DefKind::Fn { bounds, body } => {
+                self.expr_effect_in(body, q, seen) || bounds.iter().any(|b| self.expr_effect_in(&b.set, q, seen))
+            }
+            DefKind::Pending => true,
+        }
     }
 
-    pub(super) fn expr_volatile(&self, e: &hir::Expr) -> bool {
+    fn op_ref_effect_in(
+        &self,
+        op: OpRef,
+        q: HirEffectQuery,
+        seen: &mut std::collections::HashSet<hir::DefId>,
+        param_matches: bool,
+        include_syntactic_strings: bool,
+    ) -> bool {
+        match op {
+            OpRef::Def(d) => self.def_effect_in(d, q, seen, include_syntactic_strings),
+            OpRef::Builtin(b) => self.builtin_effect_in(q, b, false),
+            OpRef::Const(c) => match self.ip.const_op_ref(c) {
+                Some(r @ (OpRef::Def(_) | OpRef::Builtin(_))) => {
+                    self.op_ref_effect_in(r, q, seen, param_matches, include_syntactic_strings)
+                }
+                Some(OpRef::Param(_)) => param_matches,
+                _ => false,
+            },
+            OpRef::Param(_) => param_matches,
+        }
+    }
+
+    fn expr_effect_in(&self, e: &hir::Expr, q: HirEffectQuery, seen: &mut std::collections::HashSet<hir::DefId>) -> bool {
         let here = match &*e.kind {
-            H::Builtin { op, .. } => self.ip.is_effectful_builtin(*op),
-            H::Apply { op: OpRef::Def(d), .. } | H::OpArg(OpRef::Def(d)) => self.def_volatile(*d),
-            H::Apply { op: OpRef::Const(c), .. } => matches!(self.ip.const_op_ref(*c), Some(OpRef::Def(d)) if self.def_volatile(d)),
+            H::Builtin { op, .. } => self.builtin_effect_in(q, *op, true),
+            H::Apply { op, .. } => self.op_ref_effect_in(*op, q, seen, false, false),
+            // `StringMakers::syntactic` visits `H::Apply { op: Const }` and
+            // `H::OpArg(Def)` via `StringMakers::def`, but skips `H::OpArg(Const)`.
+            H::OpArg(op) => self.op_ref_effect_in(*op, q, seen, false, matches!(op, OpRef::Const(_))),
             _ => false,
         };
         let mut found = here;
         if !found {
-            tlx_sema::visit::children(e, &mut |c| found = found || self.expr_volatile(c));
+            tlx_sema::visit::children(e, &mut |c| {
+                if !found {
+                    found = self.expr_effect_in(c, q, seen);
+                }
+            });
         }
         found
+    }
+
+    fn eval_env_effect_in(&self, env: &Env, q: HirEffectQuery, seen: &mut std::collections::HashSet<hir::DefId>) -> bool {
+        any_in_eval_env(&self.ip.prog, env, |item| match item {
+            EvalEnvItem::Expr(x) => self.expr_effect_in(x, q, seen),
+            EvalEnvItem::Op(r) => self.op_ref_effect_in(r, q, seen, true, true),
+        })
+    }
+
+    /// Whether evaluating `e` may use a nondeterministic or side-effecting
+    /// builtin (also transitively through by-name arguments, operator
+    /// parameters, and captured environments of `env`).
+    pub(super) fn volatile_expr(&self, e: &hir::Expr, env: &LEnv) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let q = HirEffectQuery::Volatile { output_ok: false };
+        self.expr_effect_in(e, q, &mut seen)
+            || any_in_lenv(env, |item| match item {
+                LEnvItem::Expr(x, _) => self.expr_effect_in(x, q, &mut seen),
+                LEnvItem::Op(r) => self.op_ref_effect_in(r, q, &mut seen, true, false),
+                LEnvItem::Base(base) => self.eval_env_effect_in(base, q, &mut seen),
+            })
+    }
+
+    /// Whether evaluating `e` may create new strings (also transitively through
+    /// by-name arguments, operator references, and operator lambdas captured in
+    /// `env`): string creation order affects TLC's string order. Deduplicates
+    /// shared captured environments so multi-parameter recursive inlining stays
+    /// linear.
+    pub(super) fn expr_makes_strings(&self, e: &hir::Expr, env: &LEnv) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        let q = HirEffectQuery::ExtraStrings;
+        self.strings.expr_in(e, &env.base)
+            || self.expr_effect_in(e, q, &mut seen)
+            || any_in_lenv(env, |item| match item {
+                LEnvItem::Expr(x, xenv) => self.strings.expr_in(x, &xenv.base) || self.expr_effect_in(x, q, &mut seen),
+                LEnvItem::Op(r) => self.op_ref_effect_in(r, q, &mut seen, true, true),
+                LEnvItem::Base(base) => self.eval_env_effect_in(base, q, &mut seen),
+            })
+    }
+
+    /// Whether HIR expression `body` in `env` has neither volatile effects (even
+    /// inside nested `LET` definitions) nor string creation, so element
+    /// iteration order is unobservable once the lowered IR is also proven total.
+    pub(super) fn hir_order_insensitive_pure(&self, body: &hir::Expr, env: &LEnv) -> bool {
+        !self.hir_volatile(body, env, 0) && !self.expr_makes_strings(body, env)
+    }
+
+    /// Whether iterating an already-validated encoded set/map-domain with
+    /// element shape `elem` in raw encoded order always visits elements in
+    /// exact TLC order.
+    ///
+    /// Stricter `encoded_order::order_safe(elem)` also requires every pair in
+    /// `elem` to be TLC-comparable (needed for arbitrary value comparisons and
+    /// unchecked set construction). For an already-valid encoded set of
+    /// `Shape::Atom(u)`, all elements present in the set are pairwise
+    /// TLC-comparable, and `u` is sorted in `Value::cmp` order, which agrees
+    /// with `cmp_tlc` on every comparable `(ModelValue | Str)` pair.
+    pub(super) fn elem_iter_order_safe(elem: &tlx_layout::Shape) -> bool {
+        crate::encoded_order::order_safe(elem)
+            || matches!(
+                elem,
+                tlx_layout::Shape::Atom(u)
+                    if !u.is_empty()
+                        && u.iter().all(|v| matches!(v, Value::ModelValue(_) | Value::Str(_)))
+            )
+    }
+
+    pub(super) fn expr_volatile(&self, e: &hir::Expr) -> bool {
+        self.expr_effect_in(e, HirEffectQuery::Volatile { output_ok: false }, &mut std::collections::HashSet::new())
     }
 
     /// `volatile_expr`, also inspecting `LET` definition bodies and their
@@ -571,14 +784,24 @@ impl Lowerer<'_> {
         if self.volatile_expr(e, env) {
             return true;
         }
+        self.hir_let_volatile(e, depth)
+    }
+
+    /// Inspect `LET` definition bodies and bound domains inside `e` after
+    /// `volatile_expr(e, env)` has already ruled out volatility in `e` and `env`.
+    fn hir_let_volatile(&self, e: &hir::Expr, depth: usize) -> bool {
+        if depth > 8 {
+            return true;
+        }
         let mut found = false;
         if let H::Let { defs, .. } = &*e.kind {
             for d in defs {
                 match &self.ip.prog.defs[d.idx()].kind {
-                    DefKind::Op(b) => found |= self.hir_volatile(b, env, depth + 1),
+                    DefKind::Op(b) => found |= self.expr_volatile(b) || self.hir_let_volatile(b, depth + 1),
                     DefKind::Fn { bounds, body } => {
-                        found |=
-                            bounds.iter().any(|b| self.hir_volatile(&b.set, env, depth + 1)) || self.hir_volatile(body, env, depth + 1);
+                        found |= bounds.iter().any(|b| self.expr_volatile(&b.set) || self.hir_let_volatile(&b.set, depth + 1))
+                            || self.expr_volatile(body)
+                            || self.hir_let_volatile(body, depth + 1);
                     }
                     DefKind::Pending => return true,
                 }
@@ -588,44 +811,7 @@ impl Lowerer<'_> {
         // (the interpreter's effect walk preserves it too); only LET
         // definition bodies and bound domains above do.
         if !found {
-            tlx_sema::visit::children(e, &mut |c| found = found || self.hir_volatile(c, env, depth));
-        }
-        found
-    }
-
-    /// `expr_volatile`, not counting output (Print/PrintT, see
-    /// `Builtin::is_output`): through definitions whose only effect is
-    /// output (`seen`: the definitions already looked at).
-    pub(super) fn expr_volatile_beyond_output(&self, e: &hir::Expr, seen: &mut std::collections::HashSet<hir::DefId>) -> bool {
-        let def = |d: hir::DefId, seen: &mut std::collections::HashSet<hir::DefId>| {
-            let d = self.ip.redirect_def(d);
-            if !self.def_volatile(d) || !seen.insert(d) {
-                return false;
-            }
-            let def = &self.ip.prog.defs[d.idx()];
-            if let Some(b) = def.builtin {
-                return self.ip.is_effectful_builtin(b) && !b.is_output();
-            }
-            match &def.kind {
-                DefKind::Op(body) => self.expr_volatile_beyond_output(body, seen),
-                DefKind::Fn { body, bounds } => {
-                    self.expr_volatile_beyond_output(body, seen) || bounds.iter().any(|b| self.expr_volatile_beyond_output(&b.set, seen))
-                }
-                DefKind::Pending => true,
-            }
-        };
-        let here = match &*e.kind {
-            H::Builtin { op, .. } => self.ip.is_effectful_builtin(*op) && !op.is_output(),
-            H::Apply { op: OpRef::Def(d), .. } | H::OpArg(OpRef::Def(d)) => def(*d, seen),
-            H::Apply { op: OpRef::Const(c), .. } => match self.ip.const_op_ref(*c) {
-                Some(OpRef::Def(d)) => def(d, seen),
-                _ => false,
-            },
-            _ => false,
-        };
-        let mut found = here;
-        if !found {
-            tlx_sema::visit::children(e, &mut |c| found = found || self.expr_volatile_beyond_output(c, seen));
+            tlx_sema::visit::children(e, &mut |c| found = found || self.hir_let_volatile(c, depth));
         }
         found
     }
@@ -660,26 +846,18 @@ impl Lowerer<'_> {
     /// Effects local to a node; calls and children are summarized centrally.
     pub(super) fn local_volatile(&self, e: &Expr, output_ok: bool) -> bool {
         use crate::ir::{Deferred, ExprKind as K};
-        let hir_volatile = |x: &hir::Expr| match output_ok {
-            false => self.expr_volatile(x),
-            true => self.expr_volatile_beyond_output(x, &mut std::collections::HashSet::new()),
-        };
         match &*e.kind {
-            K::Interp { expr, deferred, .. } => {
-                hir_volatile(expr)
+            K::Interp { expr, deferred, env, .. } => {
+                let mut seen = std::collections::HashSet::new();
+                let q = HirEffectQuery::Volatile { output_ok };
+                self.expr_effect_in(expr, q, &mut seen)
                     || deferred.iter().any(|d| match d {
-                        Deferred::Thunk(_, x) | Deferred::Once(_, x) | Deferred::Lambda(_, _, x) => hir_volatile(x),
-                        Deferred::OpRef(_, OpRef::Def(d)) => match output_ok {
-                            false => self.def_volatile(*d),
-                            true => self.expr_volatile_beyond_output(
-                                &hir::Expr::new(H::OpArg(OpRef::Def(*d)), expr.span),
-                                &mut std::collections::HashSet::new(),
-                            ),
-                        },
-                        Deferred::OpRef(..) => false,
+                        Deferred::Thunk(_, x) | Deferred::Once(_, x) | Deferred::Lambda(_, _, x) => self.expr_effect_in(x, q, &mut seen),
+                        Deferred::OpRef(_, r) => self.op_ref_effect_in(*r, q, &mut seen, true, false),
                     })
+                    || self.eval_env_effect_in(env, q, &mut seen)
             }
-            K::ValOp { op, .. } => self.ip.is_effectful_builtin(*op) && !(output_ok && op.is_output()),
+            K::ValOp { op, .. } => self.builtin_effect_in(HirEffectQuery::Volatile { output_ok }, *op, false),
             _ => false,
         }
     }
@@ -829,9 +1007,19 @@ impl Lowerer<'_> {
                 }
             }
             H::Apply { op: OpRef::Param(_), .. } | H::OpArg(OpRef::Param(_)) => false,
-            H::Apply { op: OpRef::Const(c), .. } => self.ip.const_op_ref(*c).is_none_or(|r| match r {
+            H::Apply { op: OpRef::Builtin(b), .. } | H::OpArg(OpRef::Builtin(b)) => {
+                !matches!(b, B::Prime | B::Unchanged | B::Enabled)
+                    && !self.ip.is_builtin_overridden(*b)
+                    && !self.ip.is_effectful_builtin(*b)
+            }
+            H::Apply { op: OpRef::Const(c), .. } | H::OpArg(OpRef::Const(c)) => self.ip.const_op_ref(*c).is_none_or(|r| match r {
                 OpRef::Def(d) => self.ip.is_pure_def(d) && !self.def_volatile(d),
-                _ => true,
+                OpRef::Builtin(b) => {
+                    !matches!(b, B::Prime | B::Unchanged | B::Enabled)
+                        && !self.ip.is_builtin_overridden(b)
+                        && !self.ip.is_effectful_builtin(b)
+                }
+                OpRef::Param(_) | OpRef::Const(_) => false,
             }),
             H::BoxAction { .. } | H::AngleAction { .. } | H::Fairness { .. } => false,
             _ => true,

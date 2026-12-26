@@ -487,3 +487,287 @@ Next == Pick \/ Step
     assert_eq!(exec.wrong + native.wrong, 0, "{}", report.render());
     assert_eq!(native.unsupported, 0, "{}", report.render());
 }
+
+// ---------------------------------------------------------------------------
+// 4. OrderPolicy Enforcement on Non-order_safe Rankable Sets
+// ---------------------------------------------------------------------------
+
+fn assert_error_matches_all_backends(name: &str, src: &str, cfg: &str, expected_substr: &str, shapes: Vec<Shape>) {
+    let mod_src = module(name, src);
+    let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
+    let layout = Arc::new(tlx_layout::Layout::new(shapes));
+    for compat in [false, true] {
+        let base = Arc::new(spec::load(&mod_src, cfg));
+        base.ip.set_compatibility(compat);
+        let irep = explore(base.as_ref(), &opts);
+        let Outcome::Error(ref want_err) = irep.outcome else {
+            panic!("{name} (compat={compat}): expected interpreter error, got {:?}", irep.outcome);
+        };
+        assert!(
+            want_err.message.to_lowercase().contains(&expected_substr.to_lowercase()),
+            "{name} (compat={compat}): expected {expected_substr:?} in interpreter error, got: {:?}",
+            want_err
+        );
+        for paranoid in [false, true] {
+            for (backend, settings) in crate::support::backends(paranoid) {
+                let em = tlx_compile::enc::EncModel::new(base.clone(), layout.clone(), vec![], &settings);
+                let got = explore(&em, &opts);
+                let Outcome::Error(ref got_err) = got.outcome else {
+                    panic!("{name} (compat={compat} paranoid={paranoid} {backend}): expected error, got {:?}", got.outcome);
+                };
+                assert!(
+                    got_err.message.to_lowercase().contains(&expected_substr.to_lowercase()),
+                    "{name} (compat={compat} paranoid={paranoid} {backend}): expected {expected_substr:?}, got: {:?}",
+                    got_err
+                );
+            }
+        }
+    }
+}
+
+fn bitset_of_bitsets_shape() -> Shape {
+    let inner = Shape::Set { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_card: 3, witness: tlx_layout::SetWitness::Enumerated };
+    Shape::Set { elem: Box::new(inner), max_card: 8, witness: tlx_layout::SetWitness::Enumerated }
+}
+
+#[test]
+fn order_policy_non_order_safe_quantifiers_preserve_short_circuit_errors() {
+    // Bitset-of-bitsets `S = {{1, 2}, {3}, {1, 2, 3}}`: bitmask rank order
+    // visits `{1, 2}` (0b011 = 3) before `{3}` (0b100 = 4), whereas TLC order
+    // visits `{3}` (cardinality 1) first. Fallible short-circuiting `\E`, `\A`,
+    // and `quant_opt` (hoisted guard + peeled multi-bound) must emit
+    // `OrderedSet` and report DivisionByZero across all backends + paranoid.
+    let cases = [
+        ("OrderPolicyExistsShortCircuit", "Inv == \\E x \\in S : IF x = {1, 2} THEN TRUE ELSE (1 \\div 0 = 0)"),
+        ("OrderPolicyForallShortCircuit", "Inv == \\A x \\in S : IF x = {1, 2} THEN FALSE ELSE (1 \\div 0 = 0)"),
+        ("OrderPolicyQuantOptHoist", "Inv == \\E x \\in S : flag /\\ (IF x = {1, 2} THEN TRUE ELSE (1 \\div 0 = 0))"),
+        ("OrderPolicyQuantOptPeel", "Inv == \\E y \\in 1..2, x \\in S : (IF x = {1, 2} THEN TRUE ELSE (1 \\div 0 = 0)) /\\ y = 1"),
+    ];
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for (name, inv) in cases {
+        let src = format!(
+            r#"EXTENDS Integers
+VARIABLES S, flag
+Init == S = {{{{1, 2}}, {{3}}, {{1, 2, 3}}}} /\ flag = TRUE
+Next == UNCHANGED <<S, flag>>
+{inv}
+"#
+        );
+        let h = Harness::with_shapes(&module(name, &src), cfg, vec![bitset_of_bitsets_shape(), Shape::Bool]);
+        assert!(h.notes.is_empty(), "{name}: lowering notes: {:?}", h.notes);
+        assert!(h.node_kinds().contains("OrderedSet"), "{name}: expected OrderedSet in {:?}", h.node_kinds());
+        assert_error_matches_all_backends(name, &src, cfg, "\\div is 0", vec![bitset_of_bitsets_shape(), Shape::Bool]);
+    }
+}
+
+#[test]
+fn order_policy_set_map_filter_choose_preserve_effects_strings_and_first_error() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    // 1. `TLCSet` mutation order in 1-bound SetMap, 2-bound SetMap, and
+    //    SetFilter over `S = {{1, 2}, {3}}`: TLC visits `{3}` first, then
+    //    `{1, 2}`, so final `TLCGet(1)` reflects `{1, 2}` (not `{3}`).
+    let tlc_set_cases = [
+        (
+            "OrderPolicySetMap1TlcSet",
+            r#"Inv ==
+  /\ ({IF TLCSet(1, Cardinality(x)) THEN Cardinality(x) ELSE 0 : x \in S} = {1, 2})
+  /\ (TLCGet(1) = 2)"#,
+        ),
+        (
+            "OrderPolicySetMap2TlcSet",
+            r#"Inv ==
+  /\ ({IF TLCSet(1, Cardinality(x) * 10 + y) THEN Cardinality(x) + y ELSE 0 : y \in {1, 2}, x \in S} = {2, 3, 4})
+  /\ (TLCGet(1) = 22)"#,
+        ),
+        (
+            "OrderPolicySetFilterTlcSet",
+            r#"Inv ==
+  /\ ({x \in S : TLCSet(1, Cardinality(x))} = S)
+  /\ (TLCGet(1) = 2)"#,
+        ),
+    ];
+    for (name, inv) in tlc_set_cases {
+        let src = format!(
+            r#"EXTENDS Integers, FiniteSets, TLC
+VARIABLE S
+Init == S = {{{{1, 2}}, {{3}}}}
+Next == S' = S
+{inv}
+"#
+        );
+        let mod_src = module(name, &src);
+        let h = Harness::with_shapes(&mod_src, cfg, vec![bitset_of_bitsets_shape()]);
+        crate::support::assert_explore_all_backends_and_paranoid(&mod_src, cfg, &h.layout, name);
+    }
+
+    // 2. `-tlc` `ToString` string-creation order in 1-bound SetMap, 2-bound
+    //    SetMap, and SetFilter over `S = {{1, 2}, {3}}`: compute `{BASE} + 1`
+    //    and `{BASE} + 2` dynamically (never writing them as source tokens,
+    //    which the parser interns in parse order) with a fresh base per run so
+    //    each tier genuinely proves `{3}` is interned before `{1, 2}`.
+    let string_cases: &[(&str, &str)] = &[
+        (
+            "OrderPolicySetMap1ToString",
+            r#"Inv ==
+  /\ ({IF ToString({BASE} + Cardinality(x)) # "" THEN Cardinality(x) ELSE 0 : x \in S} = {1, 2})
+  /\ (CHOOSE s \in {ToString({BASE} + 2), ToString({BASE} + 1)} : TRUE) = ToString({BASE} + 1)"#,
+        ),
+        (
+            "OrderPolicySetMap2ToString",
+            r#"Inv ==
+  /\ ({IF ToString({BASE} + Cardinality(x)) # "" THEN Cardinality(x) + y ELSE 0 : y \in {1, 2}, x \in S} = {2, 3, 4})
+  /\ (CHOOSE s \in {ToString({BASE} + 2), ToString({BASE} + 1)} : TRUE) = ToString({BASE} + 1)"#,
+        ),
+        (
+            "OrderPolicySetFilterToString",
+            r#"Inv ==
+  /\ ({x \in S : ToString({BASE} + Cardinality(x)) # ""} = S)
+  /\ (CHOOSE s \in {ToString({BASE} + 2), ToString({BASE} + 1)} : TRUE) = ToString({BASE} + 1)"#,
+        ),
+    ];
+    let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
+    let layout = Arc::new(tlx_layout::Layout::new(vec![bitset_of_bitsets_shape()]));
+    let mut seq_base: u64 = 81_100_000;
+    for (name, inv_tmpl) in string_cases {
+        let make_spec = |b: u64| {
+            let inv = inv_tmpl.replace("{BASE}", &b.to_string());
+            module(
+                name,
+                &format!(
+                    r#"EXTENDS Integers, FiniteSets, TLC
+VARIABLE S
+Init == S = {{{{1, 2}}, {{3}}}}
+Next == S' = S
+{inv}
+"#
+                ),
+            )
+        };
+        let interp_src = make_spec(seq_base);
+        seq_base += 100;
+        let ibase = Arc::new(spec::load(&interp_src, cfg));
+        ibase.ip.set_compatibility(true);
+        let irep = explore(ibase.as_ref(), &opts);
+        assert_eq!(irep.outcome, Outcome::Ok, "{name}: interpreter failed: {:?}", irep.outcome);
+        for paranoid in [false, true] {
+            for (backend, settings) in crate::support::backends(paranoid) {
+                let run_src = make_spec(seq_base);
+                seq_base += 100;
+                let base = Arc::new(spec::load(&run_src, cfg));
+                base.ip.set_compatibility(true);
+                let em = tlx_compile::enc::EncModel::new(base, layout.clone(), vec![], &settings);
+                let got = explore(&em, &opts);
+                assert_eq!(got.outcome, Outcome::Ok, "{name} paranoid={paranoid} {backend}: {:?}", got.outcome);
+            }
+        }
+    }
+
+    // 3. First-error order (`Assert(FALSE, "first_err")` on `{3}` vs `1 \div 0`
+    //    on `{1, 2}`) in 1-bound SetMap, 2-bound SetMap, SetFilter, and
+    //    `unique_choice` (`P(x) /\ \A y \in S : P(y) => y = x`).
+    let first_error_cases = [
+        (
+            "OrderPolicySetMap1FirstError",
+            r#"Inv == {IF x = {3} THEN IF Assert(FALSE, "first_err") THEN 1 ELSE 0 ELSE 1 \div 0 : x \in S} = {1}"#,
+        ),
+        (
+            "OrderPolicySetMap2FirstError",
+            r#"Inv == {IF x = {3} THEN IF Assert(FALSE, "first_err") THEN y ELSE 0 ELSE 1 \div 0 : y \in {1, 2}, x \in S} = {1}"#,
+        ),
+        ("OrderPolicySetFilterFirstError", r#"Inv == {x \in S : IF x = {3} THEN Assert(FALSE, "first_err") ELSE (1 \div 0 = 0)} = S"#),
+        (
+            "OrderPolicyUniqueChoiceFirstError",
+            r#"P(x) == IF x = {3} THEN Assert(FALSE, "first_err") ELSE (1 \div 0 = 0)
+Inv == (CHOOSE x \in S : P(x) /\ \A y \in S : P(y) => y = x) = {3}"#,
+        ),
+    ];
+    for (name, inv) in first_error_cases {
+        let src = format!(
+            r#"EXTENDS Integers, TLC
+VARIABLE S
+Init == S = {{{{1, 2}}, {{3}}}}
+Next == S' = S
+{inv}
+"#
+        );
+        assert_error_matches_all_backends(name, &src, cfg, "first_err", vec![bitset_of_bitsets_shape()]);
+    }
+
+    // 4. `verified_choose` over a non-orderable set of `Shape::Map` (where
+    //    `encoded_order::plan` is `None` so `typed_iter_in(s, false)` is `Ty::Val`
+    //    and `typed_iter_in(s, true)` is `Ty::Enc`): fallible & volatile
+    //    predicates must NOT enter `verified_choose` (must preserve TLC order
+    //    and single evaluation).
+    let verified_src = r#"EXTENDS Integers, TLC
+VARIABLE S
+Init == S = {[k \in {1, 2} |-> k], [k \in {3} |-> k]}
+Next == S' = S
+Inv ==
+  /\ ((CHOOSE f \in S : IF DOMAIN f = {3} THEN TRUE ELSE (1 \div 0 = 0)) = [k \in {3} |-> 3])
+  /\ ((CHOOSE f \in S : TLCSet(1, IF DOMAIN f = {3} THEN 1 ELSE 2) /\ DOMAIN f = {1, 2}) = [k \in {1, 2} |-> k])
+  /\ (TLCGet(1) = 2)
+"#;
+    let map_shape = Shape::Map {
+        key: Box::new(Shape::Int { lo: 1, hi: 3 }),
+        range: Box::new(Shape::Int { lo: 1, hi: 3 }),
+        max_card: 3,
+        witness: tlx_layout::FcnWitness::Enumerated,
+    };
+    let set_of_maps = Shape::Set { elem: Box::new(map_shape), max_card: 4, witness: tlx_layout::SetWitness::Enumerated };
+    let mod_v = module("OrderPolicyVerifiedChoose", verified_src);
+    let h_v = Harness::with_shapes(&mod_v, cfg, vec![set_of_maps]);
+    crate::support::assert_explore_all_backends_and_paranoid(&mod_v, cfg, &h_v.layout, "OrderPolicyVerifiedChoose");
+}
+
+#[test]
+fn order_policy_total_pure_predicates_skip_ordered_set() {
+    // Positive control: total, pure, string-free `\E`, `\A`, `SetFilter`,
+    // 1-bound & 2-bound `SetMap`, and `unique_choice` over bitset-of-bitsets
+    // `S = {{1, 2}, {3}, {1, 2, 3}}` must still iterate WITHOUT `OrderedSet`.
+    let src = r#"EXTENDS Integers, FiniteSets
+VARIABLES S, flag
+Init == S = {{1, 2}, {3}, {1, 2, 3}} /\ flag = TRUE
+Next == UNCHANGED <<S, flag>>
+InvExists == \E x \in S : 2 \in x
+InvForall == \A x \in S : Cardinality(x) >= 1
+InvOpt == \E x \in S : flag /\ (3 \in x)
+InvFilter == {x \in S : 2 \in x} = {{1, 2}, {1, 2, 3}}
+InvMap1 == {Cardinality(x) : x \in S} = {1, 2, 3}
+InvMap2 == {Cardinality(x) + y : y \in {1, 2}, x \in S} = {2, 3, 4, 5}
+InvUnique == (CHOOSE x \in S : (x = {3}) /\ \A y \in S : (y = {3}) => y = x) = {3}
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT InvExists InvForall InvOpt InvFilter InvMap1 InvMap2 InvUnique\nCHECK_DEADLOCK FALSE\n";
+    let mod_src = module("OrderPolicyTotalPureNoOrderedSet", src);
+    let h = Harness::with_shapes(&mod_src, cfg, vec![bitset_of_bitsets_shape(), Shape::Bool]);
+    assert!(h.notes.is_empty(), "lowering notes: {:?}", h.notes);
+    assert!(
+        !h.node_kinds().contains("OrderedSet"),
+        "total pure predicates over bitset-of-bitsets should skip OrderedSet, got: {:?}",
+        h.node_kinds()
+    );
+    assert!(h.not_native().is_empty(), "unexpected host regions: {:?}", h.not_native());
+    crate::support::assert_explore_all_backends_and_paranoid(&mod_src, cfg, &h.layout, "OrderPolicyTotalPureNoOrderedSet");
+}
+
+#[test]
+fn order_policy_unique_choose_union_field_ordered_retry_verifies_ir() {
+    // Regression for CHOOSE ordered retry when the domain is a union-valued
+    // record field narrowed via `set_operand -> narrow_union -> share` whose
+    // element type changes to boxed `Ty::Val` under `TlcOrder`: rebuilding the
+    // ordered source AFTER `frame.restore(mark)` must not leave any discarded
+    // temporary references in the verified IR.
+    let src = r#"EXTENDS Integers
+VARIABLE r
+Init == r = [active |-> TRUE, s |-> {[k \in {1, 2} |-> k], [k \in {30000} |-> k]}]
+Next == r' = [active |-> FALSE, s |-> FALSE]
+P(f) == DOMAIN f = {30000}
+Inv == r.active => (CHOOSE x \in r.s : P(x) /\ \A y \in r.s : P(y) => y = x) = [k \in {30000} |-> k]
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let mod_src = module("OrderPolicyChooseUnionRetry", src);
+    // Inferred layout via `Harness::new` (runs hard IR verification).
+    let h = Harness::new(&mod_src, cfg);
+    h.run_reachable(10).assert_ok("OrderPolicyChooseUnionRetry");
+    crate::support::assert_explore_all_backends_and_paranoid(&mod_src, cfg, &h.layout, "OrderPolicyChooseUnionRetry");
+}

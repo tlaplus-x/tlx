@@ -334,10 +334,9 @@ InvPartial ==
 
     let mut partial_subs = Vec::new();
     collect_subsets(&h.invariants[1].body, &mut partial_subs);
-    assert_eq!(
-        partial_subs,
-        vec![(0, u32::MAX, false)],
-        "partial body over non-order_safe bitset must refuse Filter pushdown: {partial_subs:?}"
+    assert!(
+        partial_subs.is_empty(),
+        "partial body over non-order_safe bitset must refuse raw-order Subsets lowering and Filter pushdown: {partial_subs:?}"
     );
 }
 

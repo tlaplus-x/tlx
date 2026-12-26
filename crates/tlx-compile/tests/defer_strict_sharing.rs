@@ -846,3 +846,61 @@ Inv == Lookup2(m, 99, 1 \div 0) = 42
         );
     }
 }
+
+#[test]
+fn overridden_builtin_never_hoists_unused_arguments() {
+    // `.cfg` `CONSTANT + <- UseSecondOnly`: `+` is overridden by a non-strict
+    // user operator that ignores its first argument. `walk_strict_stmt`,
+    // `walk_strict_expr`, and `has_refinable_spine` must check
+    // `!ip.is_builtin_overridden(op)` so unused `args[0]` (both volatile
+    // `TLCSet` in actions and fallible `1 \div 0` in inline & outlined
+    // helpers) is never eagerly evaluated.
+    let cfg = "CONSTANT + <- UseSecondOnly\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    // 1. Action-level inline & multi-use `Helper(IF TLCSet(1, 99) THEN 1 ELSE 0, 1)`
+    //    never runs `TLCSet(1, 99)`.
+    let action_src = r#"EXTENDS Integers, TLC
+VARIABLE x
+UseSecondOnly(a, b) == b
+HelperStmt(a, b) == /\ (a + b) = 1 /\ (a + b) = 1 /\ x' = 1
+HelperExpr(a, b) == x' = (a + b)
+Init == /\ TLCSet(1, 0) /\ x = 0
+Next ==
+  \/ (x = 0 /\ HelperStmt(IF TLCSet(1, 99) THEN 1 ELSE 0, 1))
+  \/ (x = 1 /\ HelperExpr(IF TLCSet(1, 99) THEN 1 ELSE 0, 1))
+Inv == TLCGet(1) = 0
+"#;
+    let action_mod = module("OverriddenPlusActionLazy", action_src);
+    let action_layout = Arc::new(Layout::new(vec![tlx_layout::Shape::Int { lo: 0, hi: 2 }]));
+    assert_explore_all_backends_and_paranoid(&action_mod, cfg, &action_layout, "OverriddenPlusActionLazy");
+
+    // 2. Expression-level inline, outlined (large multi-call body), and
+    //    conditional/refinable-spine `Helper(1 \div 0, 1)` never evaluates
+    //    unused `args[0]`.
+    let expr_src = r#"EXTENDS Integers, TLC
+VARIABLE x
+UseSecondOnly(a, b) == b
+HelperInline(a, b) == a + b
+HelperRefine(a, b) == IF b = 1 THEN a + b ELSE a + 2
+HelperSpine(a, b) == (IF b = 1 THEN a ELSE a) + b
+HelperOutlined(a, b) ==
+  LET r1 == a + b
+      r2 == IF r1 = 1 THEN r1 ELSE r1
+      r3 == IF r2 = 1 THEN r2 ELSE r2
+      r4 == IF r3 = 1 THEN r3 ELSE r3
+      r5 == IF r4 = 1 THEN r4 ELSE r4
+  IN r5
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Inv ==
+  /\ HelperInline(1 \div 0, 1) = 1
+  /\ HelperRefine(1 \div 0, 1) = 1
+  /\ HelperSpine(1 \div 0, 1) = 1
+  /\ HelperOutlined(1 \div 0, 1) = 1
+  /\ HelperOutlined(1 \div 0, 1) = 1
+  /\ HelperOutlined(1 \div 0, 1) = 1
+"#;
+    let expr_mod = module("OverriddenPlusExprLazy", expr_src);
+    let expr_layout = Arc::new(Layout::new(vec![tlx_layout::Shape::Int { lo: 0, hi: 2 }]));
+    assert_explore_all_backends_and_paranoid(&expr_mod, cfg, &expr_layout, "OverriddenPlusExprLazy");
+}
