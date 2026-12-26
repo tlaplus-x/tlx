@@ -8,9 +8,14 @@ use tlx_value::{ValueError, ValueErrorKind};
 /// message codes and exit statuses (`tlc2.output.EC`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfigErrorKind {
-    /// A `PROPERTY` is a constant-level definition valued `FALSE`
+    /// A constant `PROPERTY` valued `FALSE` or a constant `INVARIANT`,
+    /// `CONSTRAINT` or `ACTION_CONSTRAINT` not valued `TRUE`
     /// (`EC.TLC_CONFIG_ID_HAS_VALUE`, exit 151).
-    PropertyFalse,
+    IdHasValue,
+    /// A constant `VIEW` (or `_POSSIBLE`) definition where TLC requires a
+    /// non-constant operator (`EC.TLC_CONFIG_ID_MUST_NOT_BE_CONSTANT` = 2233,
+    /// also used by TLC for a constant view, exit 151).
+    ViewConstant,
     /// A conjunct of a `SPECIFICATION` or `PROPERTY` is trivially `FALSE`
     /// (`EC.TLC_CONFIG_SPEC_IS_TRIVIAL`, exit 151).
     SpecTrivial,
@@ -21,8 +26,16 @@ pub enum ConfigErrorKind {
     /// action properties or temporal properties requiring one
     /// (`EC.TLC_CONFIG_MISSING_NEXT`, exit 151).
     MissingNext,
+    /// A malformed configuration combination or an undefined configuration
+    /// identifier (an `EC.TLC_CONFIG_*` configuration error, exit 151).
+    ConfigGeneral,
+    /// A startup resource bound hit while binding configuration data, such as
+    /// a `.cfg` set exceeding `-maxSetSize` (reported as a setup error, not an
+    /// undefined configuration name).
+    ConfigLimit,
     /// A TLA+ expression evaluation error raised during startup model/liveness
-    /// translation (`EXIT_EVAL_ERROR`, exit 75).
+    /// translation (`EXIT_EVAL_ERROR`, exit 75; `AssertFailed` keeps exit 14
+    /// and `IntegerTooBig` exit 255).
     Eval,
 }
 

@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use tlx_base::knobs::{self, Audience, Kind, KNOBS};
 
@@ -549,4 +550,126 @@ fn docs_cli_aliases_detect_a_removed_alias() {
     let problems = cli_alias_problems(&without);
     assert_eq!(problems.len(), 1, "{problems:#?}");
     assert!(problems[0].contains("-dumptrace"), "{problems:#?}");
+}
+
+/// Run `tlx check <spec>` in `dir` without the `tlx!` auto `-tlc -interp`
+/// flags, so the caller selects the tier or simulation mode explicitly.
+fn run_check(dir: &Path, spec: &str, args: &[&str]) -> (i32, String, String) {
+    let mut cmd = tlx_testkit::tlx_default!();
+    cmd.check(spec).args(args).dir(dir).timeout(Duration::from_secs(60));
+    let out = cmd.run();
+    (out.code, out.stdout, out.stderr)
+}
+
+const STARTUP_MODES: &[&[&str]] = &[&["-interp"], &["-compile"], &["-simulate", "num=2"]];
+
+fn assert_startup_error(label: &str, tla: &str, cfg: &str, code: i32, tool_code: u32, plain_text: &str, tool_text: &str) {
+    let dir = tlx_testkit::TempDir::with_spec(&format!("cfg-startup-{label}"), tla, cfg);
+    for mode in STARTUP_MODES {
+        let (exit, out, err) = run_check(&dir, "M.tla", mode);
+        assert_eq!(exit, code, "{label} {mode:?}: {out}{err}");
+        assert!(out.contains(plain_text) || err.contains(plain_text), "{label} {mode:?}: {out}{err}");
+
+        let mut tool_args = mode.to_vec();
+        tool_args.push("-tool");
+        let (exit, out, err) = run_check(&dir, "M.tla", &tool_args);
+        assert_eq!(exit, code, "{label} {mode:?} -tool: {out}{err}");
+        assert!(
+            out.contains(&format!("@!@!@STARTMSG {tool_code}:1 @!@!@\n{tool_text}\n@!@!@ENDMSG {tool_code} @!@!@")),
+            "{label} {mode:?} -tool: {out}{err}"
+        );
+    }
+}
+
+fn spec_tla(body: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\n{body}\n====\n"
+    )
+}
+
+#[test]
+fn constant_view_exits_151_with_tlc_config_code() {
+    // TLC reports a constant VIEW with EC.TLC_CONFIG_ID_MUST_NOT_BE_CONSTANT
+    // (2233), while constant INVARIANT/CONSTRAINT/PROPERTY use
+    // EC.TLC_CONFIG_ID_HAS_VALUE (2230).
+    for view in ["View == 1", "View == <<1>>"] {
+        assert_startup_error(
+            "const-view",
+            &spec_tla(view),
+            "SPECIFICATION Spec\nVIEW View\n",
+            151,
+            2233,
+            "The view function View cannot be a constant.",
+            "The view function View cannot be a constant.",
+        );
+    }
+}
+
+#[test]
+fn constant_invariant_constraint_and_action_constraint_exit_151() {
+    let cases = [
+        ("const-inv", "Inv == FALSE", "INVARIANT Inv", "The invariant of Inv is equal to FALSE."),
+        ("const-constr", "Constr == FALSE", "CONSTRAINT Constr", "The constraint of Constr is equal to FALSE."),
+        ("const-ac", "AC == 42", "ACTION_CONSTRAINT AC", "The action constraint of AC is equal to 42."),
+    ];
+    for (label, def, section, message) in cases {
+        assert_startup_error(
+            label,
+            &spec_tla(def),
+            &format!("SPECIFICATION Spec\n{section}\n"),
+            151,
+            2230,
+            &format!("Error: {message}"),
+            message,
+        );
+    }
+}
+
+#[test]
+fn specification_missing_next_state_relation_exits_151_missing_next_code() {
+    let tla = "---- MODULE M ----\nVARIABLE x\nSpec == x = 0\n====\n";
+    assert_startup_error(
+        "missing-next",
+        tla,
+        "SPECIFICATION Spec\n",
+        151,
+        2232,
+        "Cannot find the next-state relation",
+        "Cannot find the next-state relation `[][Next]_vars` in Spec",
+    );
+}
+
+#[test]
+fn startup_symmetry_and_property_domain_eval_errors_use_eval_exit_codes() {
+    // SYMMETRY startup evaluation errors never fall back to the setup-error
+    // exit 150: division by zero is an eval error (75), Assert its own exit
+    // (14); each keeps its TLC evaluation message code under -tool.
+    assert_startup_error(
+        "sym-div0",
+        &spec_tla("BadSym == 1 \\div 0"),
+        "SPECIFICATION Spec\nSYMMETRY BadSym\n",
+        75,
+        2179,
+        "The second argument of \\div is 0.",
+        "The second argument of \\div is 0.",
+    );
+    assert_startup_error(
+        "sym-assert",
+        &spec_tla("BadSym == Assert(FALSE, \"sym\")"),
+        "SPECIFICATION Spec\nSYMMETRY BadSym\n",
+        14,
+        2132,
+        "The first argument of Assert evaluated to FALSE; the second argument was:\n\"sym\"",
+        "The first argument of Assert evaluated to FALSE; the second argument was:\n\"sym\"",
+    );
+    // PROPERTY constant-quantifier domain evaluation failure at startup.
+    assert_startup_error(
+        "prop-domain-div0",
+        &spec_tla("Prop == \\A y \\in (1 \\div 0) : []TRUE"),
+        "SPECIFICATION Spec\nPROPERTY Prop\n",
+        75,
+        2179,
+        "The second argument of \\div is 0.",
+        "The second argument of \\div is 0.",
+    );
 }

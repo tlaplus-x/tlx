@@ -10,7 +10,7 @@ use tlx_sema::Program;
 use tlx_value::{Sym, Value};
 
 use super::ConstVal;
-use crate::error::{EResult, EvalError};
+use crate::error::{ConfigErrorKind, EResult, EvalError};
 
 /// Convert a cfg literal to a value.
 pub fn cfg_value(v: &CfgValue) -> EResult<Value> {
@@ -23,8 +23,9 @@ pub fn cfg_value(v: &CfgValue) -> EResult<Value> {
             // TLC builds configuration sets in a growing `ValueVec`, so
             // `-maxSetSize` applies to the raw cfg entries before deduplication
             // (unlike TLA+ source set literals, which preallocate their length).
-            tlx_value::limits::check_set_size(es.len())?;
-            Value::set_from(es.iter().map(cfg_value).collect::<EResult<_>>()?)?
+            let limit = |e: tlx_value::ValueError| EvalError::from(e).with_config(ConfigErrorKind::ConfigLimit);
+            tlx_value::limits::check_set_size(es.len()).map_err(limit)?;
+            Value::set_from(es.iter().map(cfg_value).collect::<EResult<_>>()?).map_err(limit)?
         }
         CfgValue::Tuple(es) => Value::tuple(es.iter().map(cfg_value).collect::<EResult<_>>()?),
     })

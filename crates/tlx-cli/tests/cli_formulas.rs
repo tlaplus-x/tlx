@@ -119,10 +119,10 @@ fn inv_validation_errors_match_cfg_invariants() {
     assert_eq!(out.code, 151, "{}", out.text());
     assert!(out.text().contains("requires arguments"), "{}", out.text());
 
-    // Constant FALSE -inv rejected at startup (exit 150).
+    // Constant FALSE -inv rejected at startup as a constant value (exit 151).
     for expr in ["ConstFalse", "FALSE", "1 = 2"] {
         let out = run_tlx(&dir, "Base.tla", &["-interp", "-deadlock", "-inv", expr], &[]);
-        assert_eq!(out.code, 150, "expr={expr}: {}", out.text());
+        assert_eq!(out.code, 151, "expr={expr}: {}", out.text());
         assert!(out.text().contains("is equal to FALSE."), "expr={expr}: {}", out.text());
     }
 
@@ -190,7 +190,7 @@ Next == picked' = picked
         "INIT Init\nNEXT Next\n",
     );
     let baseline = run_tlx(&dir, "InternOrder.tla", &["-interp", "-deadlock", "-inv", "FALSE"], &[]);
-    assert_eq!(baseline.code, 150);
+    assert_eq!(baseline.code, 151);
 
     // Dump the single state with no CLI flags, with -inv, and with -invlevel:
     // the chosen string must be identical in all three runs.
@@ -329,13 +329,13 @@ LOCAL OkInv == FALSE
     assert_eq!(out.code, 10, "{}", out.text());
     assert!(out.text().contains("The post condition PostConst cannot be a constant."), "{}", out.text());
 
-    // Non-0-ary and missing operator fail with setup error (150).
+    // Non-0-ary and missing operator fail as configuration errors (151).
     let out = run_tlx(&dir, "Base.tla", &["-interp", "-deadlock", "-I", inc, "-postCondition", "PostMod!PostArg"], &[]);
-    assert_eq!(out.code, 150, "{}", out.text());
+    assert_eq!(out.code, 151, "{}", out.text());
     assert!(out.text().contains("requires arguments"), "{}", out.text());
 
     let out = run_tlx(&dir, "Base.tla", &["-interp", "-deadlock", "-I", inc, "-postCondition", "PostMod!NoSuchOp"], &[]);
-    assert_eq!(out.code, 150, "{}", out.text());
+    assert_eq!(out.code, 151, "{}", out.text());
     assert!(out.text().contains("is not defined"), "{}", out.text());
 
     // Self-import RootMod!Oper fails with circular dependency setup error (exit 150).

@@ -132,7 +132,7 @@ fn nonempty_init_evaluates_equiv_and_preserves_setup_and_config_exit_codes() {
 
     let tla_no_next = "---- MODULE M ----\nVARIABLE x\nSpec == x = 0\n====\n";
     let dir_setup = tlx_testkit::TempDir::with_spec("lco-setup-err", tla_no_next, "SPECIFICATION Spec\n");
-    assert_modes("setup_err", &dir_setup, 150, "Cannot find the next-state relation");
+    assert_modes("setup_err", &dir_setup, 151, "Cannot find the next-state relation");
 }
 
 #[test]
