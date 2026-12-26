@@ -13,7 +13,9 @@ use tlx_sema::{BadLiteral, Program};
 use crate::args::{Args, CliInvariant};
 use crate::out;
 use crate::out::code;
-use crate::report::{EXIT_CONFIG_ERROR, EXIT_EVAL_ERROR, EXIT_GENERAL_ERROR, EXIT_LIVENESS_EVAL, EXIT_SAFETY_EVAL, EXIT_SETUP_ERROR};
+use crate::report::{
+    EXIT_ASSERT, EXIT_CONFIG_ERROR, EXIT_EVAL_ERROR, EXIT_GENERAL_ERROR, EXIT_LIVENESS_EVAL, EXIT_SAFETY_EVAL, EXIT_SETUP_ERROR,
+};
 use crate::{cfg_name_error, cfg_subst_error};
 
 /// What loading a specification produced: a configured model, or an
@@ -157,7 +159,7 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<LoadOutcome, ExitCod
     }
     // (The seed is set first: building the model may evaluate constant
     // definitions, which TLC evaluates at startup with the seeded stream.)
-    let ip = Interp::new(prog, cfg).inspect(|ip| {
+    let ip = Interp::new(prog, cfg).map_err(|e| e.with_config(tlx_eval::ConfigErrorKind::ConfigGeneral)).inspect(|ip| {
         ip.set_seed(seed);
         ip.set_compatibility(a.tlc);
     });
@@ -173,14 +175,27 @@ pub(crate) fn load_model(a: &mut Args, seed: u64) -> Result<LoadOutcome, ExitCod
     let mut model = ip.and_then(if a.checksymmetry { InterpModel::new_unreduced } else { InterpModel::new }).map_err(|e| {
         let (c, exit) = match e.config {
             Some(tlx_eval::ConfigErrorKind::Tautology) => (code::TLC_LIVE_FORMULA_TAUTOLOGY, EXIT_LIVENESS_EVAL),
-            Some(tlx_eval::ConfigErrorKind::PropertyFalse) => (code::TLC_CONFIG_ID_HAS_VALUE, EXIT_CONFIG_ERROR),
+            Some(tlx_eval::ConfigErrorKind::IdHasValue) => (code::TLC_CONFIG_ID_HAS_VALUE, EXIT_CONFIG_ERROR),
+            // TLC uses EC.TLC_CONFIG_ID_MUST_NOT_BE_CONSTANT (2233) for a
+            // constant VIEW as well as for another constant used where an
+            // operator is required.
+            Some(tlx_eval::ConfigErrorKind::ViewConstant) => (code::TLC_CONFIG_ID_MUST_NOT_BE_CONSTANT, EXIT_CONFIG_ERROR),
             Some(tlx_eval::ConfigErrorKind::SpecTrivial) => (code::TLC_CONFIG_SPEC_IS_TRIVIAL, EXIT_CONFIG_ERROR),
             Some(tlx_eval::ConfigErrorKind::MissingNext) => (code::TLC_CONFIG_MISSING_NEXT, EXIT_CONFIG_ERROR),
+            Some(tlx_eval::ConfigErrorKind::ConfigGeneral) => (code::TLC_CONFIG_SPECIFIED_NOT_DEFINED, EXIT_CONFIG_ERROR),
+            Some(tlx_eval::ConfigErrorKind::ConfigLimit) => (code::GENERAL, EXIT_SETUP_ERROR),
             Some(tlx_eval::ConfigErrorKind::Eval) => {
-                let exit = if e.kind == ErrorKind::IntegerTooBig { EXIT_GENERAL_ERROR } else { EXIT_EVAL_ERROR };
+                let exit = match e.kind {
+                    ErrorKind::AssertFailed => EXIT_ASSERT,
+                    ErrorKind::IntegerTooBig => EXIT_GENERAL_ERROR,
+                    _ => EXIT_EVAL_ERROR,
+                };
                 (out::kind_code(e.kind), exit)
             }
-            None => (code::GENERAL, EXIT_SETUP_ERROR),
+            // Interp::new and InterpModel::new* attach a ConfigErrorKind to
+            // every startup error; `None` here is an internal invariant
+            // violation, never a spec/config diagnostic (exit 150).
+            None => (code::GENERAL, EXIT_GENERAL_ERROR),
         };
         out::error(c, &e.message);
         ExitCode::from(exit)

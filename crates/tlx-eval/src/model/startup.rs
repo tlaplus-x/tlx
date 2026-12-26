@@ -59,7 +59,7 @@ pub(super) fn check(ip: &Arc<Interp>) -> EResult<()> {
                 if spec::tlc_has_value(ip, *d) {
                     if let Ok(v) = ip.eval(&e, &Env::default(), &Ctx::NONE) {
                         if v != Value::Bool(true) {
-                            return Err(EvalError::new(format!("The {kind} of {name} is equal to {v}.")));
+                            return Err(EvalError::config(ConfigErrorKind::IdHasValue, format!("The {kind} of {name} is equal to {v}.")));
                         }
                     }
                 }
@@ -78,7 +78,7 @@ pub(super) fn check(ip: &Arc<Interp>) -> EResult<()> {
         if let ExprKind::Apply { op: OpRef::Def(d), args } = &*e.kind {
             if args.is_empty() && spec::tlc_has_value(ip, *d) && matches!(ip.eval(&e, &Env::default(), &Ctx::NONE), Ok(Value::Bool(false)))
             {
-                return Err(EvalError::config(ConfigErrorKind::PropertyFalse, format!("The property of {name} is equal to FALSE")));
+                return Err(EvalError::config(ConfigErrorKind::IdHasValue, format!("The property of {name} is equal to FALSE")));
             }
         }
     }
@@ -88,7 +88,7 @@ pub(super) fn check(ip: &Arc<Interp>) -> EResult<()> {
         let e = def_ref(ip, name)?;
         if let ExprKind::Apply { op: OpRef::Def(d), .. } = &*e.kind {
             if spec::tlc_has_value(ip, *d) && ip.eval(&e, &Env::default(), &Ctx::NONE).is_ok() {
-                return Err(EvalError::new(format!("The view function {name} cannot be a constant.")));
+                return Err(EvalError::config(ConfigErrorKind::ViewConstant, format!("The view function {name} cannot be a constant.")));
             }
         }
     }

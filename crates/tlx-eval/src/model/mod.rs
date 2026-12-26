@@ -267,21 +267,28 @@ fn possible_preds(ip: &Interp, cfg: &Config) -> EResult<Vec<Possible>> {
     for name in &cfg.possible {
         let target = subst_target(ip, name).unwrap_or(name);
         let d = ip.root_def(target).ok_or_else(|| {
-            EvalError::new(format!("The possible {name} specified in the configuration file is not defined in the specification."))
+            EvalError::config(
+                ConfigErrorKind::ConfigGeneral,
+                format!("The possible {name} specified in the configuration file is not defined in the specification."),
+            )
         })?;
         let def = &ip.prog.defs[ip.redirect_def(d).idx()];
         if !def.params.is_empty() {
-            return Err(EvalError::new(format!("TLC requires {name} not to take any argument, but it does.")));
+            return Err(EvalError::config(
+                ConfigErrorKind::ConfigGeneral,
+                format!("TLC requires {name} not to take any argument, but it does."),
+            ));
         }
         // (TLC has the value of a constant-level definition instead.)
         if spec::tlc_has_value(ip, d) {
-            return Err(EvalError::new(format!("The possible {name} cannot be a constant.")));
+            return Err(EvalError::config(ConfigErrorKind::ViewConstant, format!("The possible {name} cannot be a constant.")));
         }
         let e = Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: Vec::new() }, def.span);
         if spec::is_temporal_expr(ip, &e) {
-            return Err(EvalError::new(format!(
-                "The possible {name} is a temporal formula; only state- and action-level predicates are supported."
-            )));
+            return Err(EvalError::config(
+                ConfigErrorKind::IdHasValue,
+                format!("The possible {name} is a temporal formula; only state- and action-level predicates are supported."),
+            ));
         }
         let action = !spec::is_action_free(ip, &e);
         out.push(Possible { name: name.clone(), def: d, action, witnessed: Default::default() });
@@ -299,9 +306,9 @@ fn subst_target<'a>(ip: &'a Interp, name: &str) -> Option<&'a str> {
 /// a `<-` substitution, if any).
 fn def_ref(ip: &Interp, name: &str) -> EResult<Expr> {
     let target = subst_target(ip, name).unwrap_or(name);
-    let d = ip
-        .root_def(target)
-        .ok_or_else(|| EvalError::new(format!("The configuration refers to `{name}`, which is not defined by the spec")))?;
+    let d = ip.root_def(target).ok_or_else(|| {
+        EvalError::config(ConfigErrorKind::ConfigGeneral, format!("The configuration refers to `{name}`, which is not defined by the spec"))
+    })?;
     let span = ip.prog.defs[d.idx()].span;
     Ok(Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: Vec::new() }, span))
 }
@@ -385,9 +392,10 @@ fn behavior(ip: &Arc<Interp>, cfg: &Config) -> EResult<Behavior> {
             let init = if inits.len() == 1 { inits.pop().unwrap() } else { Expr::new(ExprKind::And(inits), body.span) };
             match next {
                 Some((next, sub, within)) => Ok(Behavior::Full { init, next, temporal, sub: Some(sub), within, init_within }),
-                None if temporal.is_empty() => {
-                    Err(EvalError::new(format!("Cannot find the next-state relation `[][Next]_vars` in {spec}")))
-                }
+                None if temporal.is_empty() => Err(EvalError::config(
+                    ConfigErrorKind::MissingNext,
+                    format!("Cannot find the next-state relation `[][Next]_vars` in {spec}"),
+                )),
                 // A labelled temporal conjunct is not a `[][Next]_vars`
                 // definition, but the behavior still has initial states and no
                 // next-state action: TLC computes the initial states and then
@@ -396,7 +404,7 @@ fn behavior(ip: &Arc<Interp>, cfg: &Config) -> EResult<Behavior> {
             }
         }
         (None, None, None) => Ok(Behavior::None),
-        _ => Err(EvalError::new("The configuration must specify INIT and NEXT, or SPECIFICATION")),
+        _ => Err(EvalError::config(ConfigErrorKind::ConfigGeneral, "The configuration must specify INIT and NEXT, or SPECIFICATION")),
     }
 }
 
@@ -468,6 +476,10 @@ impl InterpModel {
     }
 
     fn new_with_reduction(ip: Arc<Interp>, reduce: bool) -> EResult<InterpModel> {
+        Self::new_with_reduction_inner(ip, reduce).map_err(|e| e.with_config(ConfigErrorKind::Eval))
+    }
+
+    fn new_with_reduction_inner(ip: Arc<Interp>, reduce: bool) -> EResult<InterpModel> {
         ip.eval_constant_defns();
         startup::check(&ip)?;
         let cfg = &ip.cfg;
@@ -551,24 +563,32 @@ impl InterpModel {
             .iter()
             .map(|n| {
                 let target = subst_target(&ip, n).unwrap_or(n);
-                let d = ip
-                    .root_def(target)
-                    .ok_or_else(|| EvalError::new(format!("The configuration refers to `{n}`, which is not defined by the spec")))?;
+                let d = ip.root_def(target).ok_or_else(|| {
+                    EvalError::config(
+                        ConfigErrorKind::ConfigGeneral,
+                        format!("The configuration refers to `{n}`, which is not defined by the spec"),
+                    )
+                })?;
                 let def = &ip.prog.defs[ip.redirect_def(d).idx()];
                 if !def.params.is_empty() {
-                    return Err(EvalError::new(format!("The postcondition {n} specified in the configuration file requires arguments.")));
+                    return Err(EvalError::config(
+                        ConfigErrorKind::ConfigGeneral,
+                        format!("The postcondition {n} specified in the configuration file requires arguments."),
+                    ));
                 }
                 Ok((n.clone(), d))
             })
             .collect::<EResult<Vec<_>>>()?;
         for (module, oper) in &cfg.cli_postconditions {
-            let d = ip
-                .prog
-                .lookup_module_def(module, oper)
-                .ok_or_else(|| EvalError::new(format!("The postcondition {oper} in module {module} is not defined.")))?;
+            let d = ip.prog.lookup_module_def(module, oper).ok_or_else(|| {
+                EvalError::config(ConfigErrorKind::ConfigGeneral, format!("The postcondition {oper} in module {module} is not defined."))
+            })?;
             let def = &ip.prog.defs[ip.redirect_def(d).idx()];
             if !def.params.is_empty() {
-                return Err(EvalError::new(format!("The postcondition {oper} in module {module} requires arguments.")));
+                return Err(EvalError::config(
+                    ConfigErrorKind::ConfigGeneral,
+                    format!("The postcondition {oper} in module {module} requires arguments."),
+                ));
             }
             postconditions.push((oper.clone(), d));
         }

@@ -63,8 +63,10 @@ pub(crate) fn classify_property(ip: &Arc<Interp>, e: &Expr, name: &str, out: &mu
         _ => classify(ip, e, name.to_string(), false, &env, &mut walk, out),
     };
     r.map_err(|e| match e {
-        ClassifyError::Eval(e) => e,
-        ClassifyError::Unlowered => EvalError::new("internal error: property classification left an expression unlowered"),
+        ClassifyError::Eval(e) => e.with_config(ConfigErrorKind::Eval),
+        ClassifyError::Unlowered => {
+            EvalError::config(ConfigErrorKind::Eval, "internal error: property classification left an expression unlowered")
+        }
     })
 }
 

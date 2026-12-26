@@ -13,7 +13,7 @@ use tlx_value::symmetry_group::{close_under_composition_bounded, factor_img_rank
 use tlx_value::{ops, FactorGroupSpec, SymAtom, Value};
 
 use crate::env::Env;
-use crate::error::{EResult, EvalError};
+use crate::error::{ConfigErrorKind, EResult, EvalError};
 use crate::eval::Ctx;
 use crate::interp::Interp;
 
@@ -51,6 +51,10 @@ pub(super) enum FallbackOrder {
 /// products of full symmetric groups (`Permutations(S1) \cup Permutations(S2)`)
 /// without expanding `|S|!` or running `O(|G|^2)` group closure.
 pub(in crate::model) fn symmetry_group(ip: &Arc<Interp>, e: &Expr) -> EResult<Group> {
+    symmetry_group_inner(ip, e).map_err(|err| err.with_config(ConfigErrorKind::Eval))
+}
+
+fn symmetry_group_inner(ip: &Arc<Interp>, e: &Expr) -> EResult<Group> {
     let mut raw_factors: Vec<Vec<SymAtom>> = Vec::new();
     if collect_perm_factors(ip, e, &mut raw_factors, 0)? {
         let mut normalized_sets: Vec<Vec<SymAtom>> = raw_factors
@@ -74,7 +78,7 @@ pub(in crate::model) fn symmetry_group(ip: &Arc<Interp>, e: &Expr) -> EResult<Gr
             return Group::from_factors_with_fallback(factors, fallback);
         }
     }
-    let set = ip.eval(e, &Env::default(), &Ctx::NONE)?;
+    let set = ip.eval(e, &Env::default(), &Ctx::NONE).map_err(|err| err.with_config(ConfigErrorKind::Eval))?;
     let mut gens = Vec::new();
     for f in ops::enumerate_normalized(&set)? {
         let m = perm_of(&f)?;
@@ -122,7 +126,7 @@ fn collect_perm_factors(ip: &Arc<Interp>, e: &Expr, out: &mut Vec<Vec<SymAtom>>,
     match (op, &args[..]) {
         (Builtin::Cup, [a, b]) => Ok(collect_perm_factors(ip, a, out, nesting + 1)? && collect_perm_factors(ip, b, out, nesting + 1)?),
         (Builtin::Permutations, [set]) => {
-            let set = ip.eval(set, &Env::default(), &Ctx::NONE)?;
+            let set = ip.eval(set, &Env::default(), &Ctx::NONE).map_err(|err| err.with_config(ConfigErrorKind::Eval))?;
             let values = ops::enumerate_normalized(&set)?;
             let mut syms = Vec::with_capacity(values.len());
             for v in &values {
