@@ -573,3 +573,115 @@ Inv == x >= 0 /\ p \in Proc
     assert!(!u60_ok, "unguarded sibling at limit 60 must be rejected");
     assert!(matches!(u60_shapes[0], Shape::Int(None) | Shape::Top));
 }
+
+#[test]
+fn affine_card_predicates_enforce_exact_positivity_boundaries() {
+    use super::narrow_util::{affine_cmp_forces_pos_card, affine_eq_forces_pos_card};
+    use crate::builtins::Builtin as B;
+
+    // Equality / disequality
+    assert!(affine_eq_forces_pos_card(2, 0, true, 2)); // 2 * c = 2 => c >= 1
+    assert!(affine_eq_forces_pos_card(2, 1, true, 3)); // 2 * c + 1 = 3 => c >= 1
+    assert!(!affine_eq_forces_pos_card(2, 0, true, 0)); // 2 * c = 0 allows c = 0
+    assert!(!affine_eq_forces_pos_card(0, 1, true, 2)); // a = 0 rejected
+    assert!(affine_eq_forces_pos_card(2, 0, false, 0)); // 2 * c # 0 => c >= 1
+    assert!(affine_eq_forces_pos_card(2, 3, false, 3)); // 2 * c + 3 # 3 => c >= 1
+    assert!(!affine_eq_forces_pos_card(2, 0, false, 2)); // 2 * c # 2 allows c = 0
+
+    // Inequalities (a > 0 with Gt/Ge; a < 0 with Lt/Le)
+    assert!(affine_cmp_forces_pos_card(2, 0, B::Gt, 3)); // 2 * c > 3
+    assert!(affine_cmp_forces_pos_card(2, 0, B::Gt, 0)); // 2 * c > 0
+    assert!(!affine_cmp_forces_pos_card(2, 0, B::Gt, -1)); // 2 * c > -1 allows c = 0
+    assert!(!affine_cmp_forces_pos_card(2, 0, B::Ge, 0)); // 2 * c >= 0 allows c = 0
+    assert!(affine_cmp_forces_pos_card(2, 0, B::Ge, 4)); // 2 * c >= 4
+    assert!(affine_cmp_forces_pos_card(3, -1, B::Ge, 6)); // 3 * c - 1 >= 6
+    assert!(!affine_cmp_forces_pos_card(3, 6, B::Ge, 6)); // 3 * c + 6 >= 6 allows c = 0
+    assert!(!affine_cmp_forces_pos_card(-1, 10, B::Gt, 3)); // 10 - c > 3 allows c = 0
+    assert!(!affine_cmp_forces_pos_card(-1, 10, B::Ge, 3)); // 10 - c >= 3 allows c = 0
+    assert!(affine_cmp_forces_pos_card(-1, 10, B::Lt, 10)); // 10 - c < 10 => c >= 1
+    assert!(!affine_cmp_forces_pos_card(-1, 10, B::Lt, 11)); // 10 - c < 11 allows c = 0
+    assert!(affine_cmp_forces_pos_card(-1, 10, B::Le, 9)); // 10 - c <= 9 => c >= 1
+    assert!(!affine_cmp_forces_pos_card(-1, 10, B::Le, 10)); // 10 - c <= 10 allows c = 0
+    assert!(!affine_cmp_forces_pos_card(0, 0, B::Gt, 3)); // a = 0 rejected
+}
+
+#[test]
+fn card_affine_and_union_totality_unit_soundness_controls() {
+    let cfg = "CONSTANTS\n  Disk = {d1, d2, d3}\n  OtherDisk = {d1, d2}\n  N = 3\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let groups = [SymGroup::model(vec!["d1".into(), "d2".into(), "d3".into()])];
+
+    let make_spec = |guard: &str, union_dom: &str, use_primed_union: bool| {
+        let br_ref = if use_primed_union { "blocksRead'" } else { "blocksRead" };
+        format!(
+            r#"---- MODULE UnionGuardUnit ----
+EXTENDS Naturals, FiniteSets
+CONSTANTS Disk, OtherDisk, N
+VARIABLES blocksRead, active, chosen
+Block == [bal : 0..2]
+Init ==
+  /\ blocksRead = [d \in Disk |-> {{}}]
+  /\ active = [d \in Disk |-> FALSE]
+  /\ chosen = 0
+Step ==
+  /\ {guard}
+  /\ blocksRead' = blocksRead
+  /\ active' = active
+  /\ chosen' = (CHOOSE r \in UNION {{{br_ref}[d] : d \in {union_dom}}} : \A s \in UNION {{{br_ref}[d] : d \in {union_dom}}} : r.bal >= s.bal).bal
+Write(d, b) ==
+  /\ blocksRead' = [blocksRead EXCEPT ![d] = @ \cup {{[bal |-> b]}}]
+  /\ active' = [active EXCEPT ![d] = TRUE]
+  /\ chosen' = chosen
+Next == Step \/ (\E d \in Disk, b \in 0..2 : Write(d, b))
+Inv == chosen \in 0..2
+====
+"#
+        )
+    };
+
+    // Positive controls
+    let (_, ok) = build_totality_checker(
+        "UnionGuardUnit",
+        &make_spec("Cardinality({d \\in Disk : \\E br \\in blocksRead[d] : br.bal >= 0}) * 2 > N", "Disk", false),
+        cfg,
+        &groups,
+    );
+    assert!(ok, "canonical affine Cardinality + UNION guard must pass TotalityChecker");
+
+    let (_, ok) = build_totality_checker(
+        "UnionGuardUnit",
+        &make_spec("Cardinality({d \\in Disk : blocksRead[d] # {}}) + Cardinality({d \\in Disk : blocksRead[d] # {}}) > N", "Disk", false),
+        cfg,
+        &groups,
+    );
+    assert!(ok, "sum of two identical Cardinality terms must pass TotalityChecker");
+
+    let (_, ok) = build_totality_checker(
+        "UnionGuardUnit",
+        &make_spec("10 - Cardinality({d \\in Disk : blocksRead[d] # {}}) < 10", "Disk", false),
+        cfg,
+        &groups,
+    );
+    assert!(ok, "decreasing affine 10 - Cardinality(S) < 10 must pass TotalityChecker");
+
+    let (_, ok) = build_totality_checker(
+        "UnionGuardUnit",
+        &make_spec("Cardinality({d \\in Disk : blocksRead[d] # {}}) * 2 > Cardinality(Disk)", "Disk", false),
+        cfg,
+        &groups,
+    );
+    assert!(ok, "interval-bounded RHS Cardinality(Disk) must pass TotalityChecker");
+
+    // Negative controls
+    for (label, guard, dom, primed) in [
+        ("ge_zero", "Cardinality({d \\in Disk : blocksRead[d] # {}}) * 2 >= 0", "Disk", false),
+        ("neg_slope_gt", "10 - Cardinality({d \\in Disk : blocksRead[d] # {}}) > 3", "Disk", false),
+        ("zero_coeff", "Cardinality({d \\in Disk : blocksRead[d] # {}}) * 0 + 5 > 3", "Disk", false),
+        ("neq_two", "2 * Cardinality({d \\in Disk : blocksRead[d] # {}}) # 2", "Disk", false),
+        ("unrelated_pred", "Cardinality({d \\in Disk : active[d]}) * 2 > N", "Disk", false),
+        ("domain_mismatch", "Cardinality({d \\in Disk : blocksRead[d] # {}}) * 2 > N", "OtherDisk", false),
+        ("prime_mismatch", "Cardinality({d \\in Disk : blocksRead[d] # {}}) * 2 > N", "Disk", true),
+    ] {
+        let (_, bad) = build_totality_checker("UnionGuardUnit", &make_spec(guard, dom, primed), cfg, &groups);
+        assert!(!bad, "negative soundness mutation `{label}` must be rejected");
+    }
+}

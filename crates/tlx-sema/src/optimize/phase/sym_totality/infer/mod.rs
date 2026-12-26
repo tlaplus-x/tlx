@@ -551,13 +551,15 @@ impl<'a> TotalityChecker<'a> {
     }
 
     pub(super) fn const_exact_i32(&self, e: &Expr) -> Option<i32> {
-        self.const_exact_i32_inner(e, &mut Vec::new(), 0)
+        let mut steps = 64usize;
+        self.const_exact_i32_inner(e, &mut Vec::new(), 0, &mut steps)
     }
 
-    fn const_exact_i32_inner(&self, e: &Expr, seen: &mut Vec<ConstId>, depth: usize) -> Option<i32> {
-        if depth >= 32 {
+    fn const_exact_i32_inner(&self, e: &Expr, seen: &mut Vec<ConstId>, depth: usize, steps: &mut usize) -> Option<i32> {
+        if depth >= 32 || *steps == 0 {
             return None;
         }
+        *steps -= 1;
         match &*e.kind {
             ExprKind::Num(n) => i32::try_from(*n).ok(),
             ExprKind::CfgLiteral(v) => match &**v {
@@ -572,7 +574,7 @@ impl<'a> TotalityChecker<'a> {
                     }
                     seen.push(*c);
                     let res = match &self.program.defs[def_id.idx()].kind {
-                        DefKind::Op(body) => self.const_exact_i32_inner(body, seen, depth + 1),
+                        DefKind::Op(body) => self.const_exact_i32_inner(body, seen, depth + 1, steps),
                         _ => None,
                     };
                     seen.pop();
@@ -581,9 +583,24 @@ impl<'a> TotalityChecker<'a> {
                 _ => None,
             },
             ExprKind::Builtin { op: B::Neg, args } if args.len() == 1 => {
-                self.const_exact_i32_inner(&args[0], seen, depth + 1)?.checked_neg()
+                self.const_exact_i32_inner(&args[0], seen, depth + 1, steps)?.checked_neg()
             }
-            ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => self.const_exact_i32_inner(&args[0], seen, depth + 1),
+            ExprKind::Builtin { op: B::Plus, args } if args.len() == 2 => {
+                let a = self.const_exact_i32_inner(&args[0], seen, depth + 1, steps)?;
+                let b = self.const_exact_i32_inner(&args[1], seen, depth + 1, steps)?;
+                a.checked_add(b)
+            }
+            ExprKind::Builtin { op: B::Minus, args } if args.len() == 2 => {
+                let a = self.const_exact_i32_inner(&args[0], seen, depth + 1, steps)?;
+                let b = self.const_exact_i32_inner(&args[1], seen, depth + 1, steps)?;
+                a.checked_sub(b)
+            }
+            ExprKind::Builtin { op: B::Mul, args } if args.len() == 2 => {
+                let a = self.const_exact_i32_inner(&args[0], seen, depth + 1, steps)?;
+                let b = self.const_exact_i32_inner(&args[1], seen, depth + 1, steps)?;
+                a.checked_mul(b)
+            }
+            ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => self.const_exact_i32_inner(&args[0], seen, depth + 1, steps),
             _ => None,
         }
     }

@@ -106,18 +106,141 @@ fn guard_proves_nonempty_rec(
     }
 }
 
+const MAX_AFFINE_DEPTH: usize = 16;
+const MAX_AFFINE_STEPS: usize = 64;
+
+/// Parse an affine integer expression `a * Cardinality(S) + b` (`a != 0`) using
+/// checked `i64` arithmetic, bounded recursion depth, and a step budget.
+pub(super) fn extract_card_affine(checker: &TotalityChecker<'_>, e: &Expr) -> Option<(Expr, i64, i64)> {
+    let mut steps = MAX_AFFINE_STEPS;
+    extract_card_affine_rec(checker, e, 0, &mut steps)
+}
+
+fn extract_card_affine_rec(checker: &TotalityChecker<'_>, e: &Expr, depth: usize, steps: &mut usize) -> Option<(Expr, i64, i64)> {
+    if depth >= MAX_AFFINE_DEPTH || *steps == 0 {
+        return None;
+    }
+    *steps -= 1;
+    match &*e.kind {
+        ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => extract_card_affine_rec(checker, &args[0], depth + 1, steps),
+        ExprKind::Builtin { op: B::Cardinality, args } if args.len() == 1 => Some((args[0].clone(), 1, 0)),
+        ExprKind::Builtin { op: B::Neg, args } if args.len() == 1 => {
+            let (s, a, b) = extract_card_affine_rec(checker, &args[0], depth + 1, steps)?;
+            let na = a.checked_neg()?;
+            let nb = b.checked_neg()?;
+            (na != 0).then_some((s, na, nb))
+        }
+        ExprKind::Builtin { op: B::Plus, args } if args.len() == 2 => {
+            if let Some(c) = checker.const_exact_i32(&args[1]) {
+                let (s, a, b) = extract_card_affine_rec(checker, &args[0], depth + 1, steps)?;
+                b.checked_add(i64::from(c)).map(|nb| (s, a, nb))
+            } else if let Some(c) = checker.const_exact_i32(&args[0]) {
+                let (s, a, b) = extract_card_affine_rec(checker, &args[1], depth + 1, steps)?;
+                b.checked_add(i64::from(c)).map(|nb| (s, a, nb))
+            } else {
+                let (s1, a1, b1) = extract_card_affine_rec(checker, &args[0], depth + 1, steps)?;
+                let (s2, a2, b2) = extract_card_affine_rec(checker, &args[1], depth + 1, steps)?;
+                if !expr_alpha_eq(&s1, false, &s2, false) {
+                    return None;
+                }
+                let na = a1.checked_add(a2)?;
+                let nb = b1.checked_add(b2)?;
+                (na != 0).then_some((s1, na, nb))
+            }
+        }
+        ExprKind::Builtin { op: B::Minus, args } if args.len() == 2 => {
+            if let Some(c) = checker.const_exact_i32(&args[1]) {
+                let (s, a, b) = extract_card_affine_rec(checker, &args[0], depth + 1, steps)?;
+                b.checked_sub(i64::from(c)).map(|nb| (s, a, nb))
+            } else if let Some(c) = checker.const_exact_i32(&args[0]) {
+                let (s, a, b) = extract_card_affine_rec(checker, &args[1], depth + 1, steps)?;
+                let na = a.checked_neg()?;
+                let nb = i64::from(c).checked_sub(b)?;
+                (na != 0).then_some((s, na, nb))
+            } else {
+                let (s1, a1, b1) = extract_card_affine_rec(checker, &args[0], depth + 1, steps)?;
+                let (s2, a2, b2) = extract_card_affine_rec(checker, &args[1], depth + 1, steps)?;
+                if !expr_alpha_eq(&s1, false, &s2, false) {
+                    return None;
+                }
+                let na = a1.checked_sub(a2)?;
+                let nb = b1.checked_sub(b2)?;
+                (na != 0).then_some((s1, na, nb))
+            }
+        }
+        ExprKind::Builtin { op: B::Mul, args } if args.len() == 2 => {
+            if let Some(c) = checker.const_exact_i32(&args[1]) {
+                if c == 0 {
+                    return None;
+                }
+                let (s, a, b) = extract_card_affine_rec(checker, &args[0], depth + 1, steps)?;
+                let factor = i64::from(c);
+                let na = a.checked_mul(factor)?;
+                let nb = b.checked_mul(factor)?;
+                (na != 0).then_some((s, na, nb))
+            } else if let Some(c) = checker.const_exact_i32(&args[0]) {
+                if c == 0 {
+                    return None;
+                }
+                let (s, a, b) = extract_card_affine_rec(checker, &args[1], depth + 1, steps)?;
+                let factor = i64::from(c);
+                let na = a.checked_mul(factor)?;
+                let nb = b.checked_mul(factor)?;
+                (na != 0).then_some((s, na, nb))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// True iff `a * card + b == k` (when `eq`) or `a * card + b != k` (when `!eq`)
+/// rules out `card == 0` for every non-negative integer `card`.
+pub(super) fn affine_eq_forces_pos_card(a: i64, b: i64, eq: bool, k: i64) -> bool {
+    a != 0 && if eq { b != k } else { b == k }
+}
+
+/// True iff `a * card + b <op> k` (with `a != 0`) rules out `card == 0` for
+/// every non-negative integer `card` (monotone direction only).
+pub(super) fn affine_cmp_forces_pos_card(a: i64, b: i64, op: B, k: i64) -> bool {
+    match op {
+        B::Gt if a > 0 => b <= k,
+        B::Ge if a > 0 => b < k,
+        B::Lt if a < 0 => b >= k,
+        B::Le if a < 0 => b > k,
+        _ => false,
+    }
+}
+
 fn card_eq_proves_nonempty(checker: &TotalityChecker<'_>, lhs: &Expr, rhs: &Expr, eq: bool, target: &Expr, gp: bool, tp: bool) -> bool {
-    let ExprKind::Builtin { op: B::Cardinality, args } = &*lhs.kind else { return false };
-    let [s] = args.as_slice() else { return false };
-    let Some(k) = checker.const_exact_i32(rhs) else { return false };
-    ((!eq && k == 0) || (eq && k >= 1)) && expr_alpha_eq(s, gp, target, tp)
+    let Some((s, a, b)) = extract_card_affine(checker, lhs) else { return false };
+    if let Some(k) = checker.const_exact_i32(rhs) {
+        return affine_eq_forces_pos_card(a, b, eq, i64::from(k)) && expr_alpha_eq(&s, gp, target, tp);
+    }
+    if let Some((s2, a2, b2)) = extract_card_affine(checker, rhs) {
+        if expr_alpha_eq(&s, gp, &s2, gp) && expr_alpha_eq(&s, gp, target, tp) {
+            if let (Some(da), Some(db)) = (a.checked_sub(a2), b.checked_sub(b2)) {
+                return affine_eq_forces_pos_card(da, db, eq, 0);
+            }
+        }
+    }
+    false
 }
 
 fn card_cmp_proves_nonempty(checker: &TotalityChecker<'_>, lhs: &Expr, op: B, rhs: &Expr, target: &Expr, gp: bool, tp: bool) -> bool {
-    let ExprKind::Builtin { op: B::Cardinality, args } = &*lhs.kind else { return false };
-    let [s] = args.as_slice() else { return false };
-    let Some(k) = checker.const_exact_i32(rhs) else { return false };
-    ((op == B::Gt && k >= 0) || (op == B::Ge && k >= 1)) && expr_alpha_eq(s, gp, target, tp)
+    let Some((s, a, b)) = extract_card_affine(checker, lhs) else { return false };
+    if let Some(k) = checker.const_exact_i32(rhs) {
+        return affine_cmp_forces_pos_card(a, b, op, i64::from(k)) && expr_alpha_eq(&s, gp, target, tp);
+    }
+    if let Some((s2, a2, b2)) = extract_card_affine(checker, rhs) {
+        if expr_alpha_eq(&s, gp, &s2, gp) && expr_alpha_eq(&s, gp, target, tp) {
+            if let (Some(da), Some(db)) = (a.checked_sub(a2), b.checked_sub(b2)) {
+                return affine_cmp_forces_pos_card(da, db, op, 0);
+            }
+        }
+    }
+    false
 }
 
 /// True iff every element drawn from `set` is statically guaranteed to be a non-empty set

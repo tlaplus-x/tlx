@@ -85,6 +85,8 @@ pub(super) struct SeqAffineBound {
 
 const MAX_DOM_RESIDUALS: usize = 8;
 const MAX_POSITIVE_FACTS: usize = 64;
+const MAX_NONEMPTY_SETS: usize = 256;
+const MAX_FILTER_PEEL_DEPTH: usize = 8;
 
 fn singleton_lit_val(s: &Shape) -> Option<super::progress::dag::LitVal> {
     use super::progress::dag::LitVal;
@@ -96,11 +98,22 @@ fn singleton_lit_val(s: &Shape) -> Option<super::progress::dag::LitVal> {
     }
 }
 
-fn is_cardinality_expr(e: &Expr) -> bool {
-    match &*e.kind {
-        ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => is_cardinality_expr(&args[0]),
-        ExprKind::Builtin { op: B::Cardinality, args } => args.len() == 1,
-        _ => false,
+/// Record `s` (and any enclosing `SetFilter` / `SetMinus` base domains) as
+/// provably non-empty along the current path.
+pub(super) fn record_nonempty_set(env: &mut CheckEnv, s: &Expr, in_prime: bool) {
+    let mut cur = s;
+    for _ in 0..MAX_FILTER_PEEL_DEPTH {
+        let unwrapped = peel_singleton_connectives(cur);
+        if env.nonempty_sets.len() < MAX_NONEMPTY_SETS
+            && !env.nonempty_sets.iter().any(|(ns, np)| expr_alpha_eq(unwrapped, in_prime, ns, *np))
+        {
+            env.nonempty_sets.push((unwrapped.clone(), in_prime));
+        }
+        match &*unwrapped.kind {
+            ExprKind::SetFilter { bound, .. } => cur = &bound.set,
+            ExprKind::Builtin { op: B::SetMinus, args } if args.len() == 2 => cur = &args[0],
+            _ => break,
+        }
     }
 }
 
@@ -114,7 +127,7 @@ fn record_quant_nonempty_sets(bounds: &[Bound], in_prime: bool, env: &mut CheckE
     let mut shadowed = Vec::new();
     for b in bounds {
         if !shadowed.iter().any(|&l| mentions_local(&b.set, l)) {
-            env.nonempty_sets.push((b.set.clone(), in_prime));
+            record_nonempty_set(env, &b.set, in_prime);
         }
         shadowed.extend_from_slice(b.vars.locals());
     }
@@ -268,7 +281,7 @@ impl<'a> TotalityChecker<'a> {
             return;
         }
         if set_elems_provably_nonempty(self, set) {
-            env.nonempty_sets.push((Expr::new(ExprKind::Local(id), set.span), in_prime));
+            record_nonempty_set(env, &Expr::new(ExprKind::Local(id), set.span), in_prime);
         }
         if !expr_mentions_free_at(set) {
             env.proven_members.push((Expr::new(ExprKind::Local(id), set.span), set.clone(), in_prime));
@@ -324,10 +337,7 @@ impl<'a> TotalityChecker<'a> {
                             }
                             let fid_expr = Expr::new(ExprKind::Local(*fid), set.span);
                             if tmp_env.nonempty_sets.iter().any(|(ns, np)| expr_alpha_eq(&fid_expr, in_prime, ns, *np)) {
-                                let id_expr = Expr::new(ExprKind::Local(id), set.span);
-                                if !env.nonempty_sets.iter().any(|(ns, np)| expr_alpha_eq(&id_expr, in_prime, ns, *np)) {
-                                    env.nonempty_sets.push((id_expr, in_prime));
-                                }
+                                record_nonempty_set(env, &Expr::new(ExprKind::Local(id), set.span), in_prime);
                             }
                         }
                     }
@@ -558,7 +568,7 @@ impl<'a> TotalityChecker<'a> {
                 self.narrow_primed_overrides_from_forall(cond, vars, env);
             }
             ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 => {
-                if positive && (is_cardinality_expr(&args[0]) || is_cardinality_expr(&args[1])) {
+                if positive && (extract_card_affine(self, &args[0]).is_some() || extract_card_affine(self, &args[1]).is_some()) {
                     push_positive_fact(env, cond.clone(), in_prime);
                 }
                 if positive && !expr_mentions_free_at(cond) {
@@ -578,9 +588,9 @@ impl<'a> TotalityChecker<'a> {
                 }
                 if !positive {
                     if is_empty_set_lit(&args[1]) {
-                        env.nonempty_sets.push((args[0].clone(), in_prime));
+                        record_nonempty_set(env, &args[0], in_prime);
                     } else if is_empty_set_lit(&args[0]) {
-                        env.nonempty_sets.push((args[1].clone(), in_prime));
+                        record_nonempty_set(env, &args[1], in_prime);
                     }
                 }
                 self.narrow_eq(&args[0], &args[1], positive, in_prime, vars, env);
@@ -591,9 +601,9 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::Builtin { op: B::Neq, args } if args.len() == 2 => {
                 if positive {
                     if is_empty_set_lit(&args[1]) {
-                        env.nonempty_sets.push((args[0].clone(), in_prime));
+                        record_nonempty_set(env, &args[0], in_prime);
                     } else if is_empty_set_lit(&args[0]) {
-                        env.nonempty_sets.push((args[1].clone(), in_prime));
+                        record_nonempty_set(env, &args[1], in_prime);
                     }
                 }
                 self.narrow_eq(&args[0], &args[1], !positive, in_prime, vars, env);
@@ -632,8 +642,19 @@ impl<'a> TotalityChecker<'a> {
             }
             ExprKind::Builtin { op: op @ (B::Lt | B::Le | B::Gt | B::Ge), args } if args.len() == 2 => {
                 let eff = if positive { *op } else { negate_cmp(*op) };
-                if is_cardinality_expr(&args[0]) || is_cardinality_expr(&args[1]) {
+                let lhs_card = extract_card_affine(self, &args[0]);
+                let rhs_card = extract_card_affine(self, &args[1]);
+                if lhs_card.is_some() || rhs_card.is_some() {
                     push_positive_fact(env, Expr::new(ExprKind::Builtin { op: eff, args: args.clone() }, cond.span), in_prime);
+                }
+                if let (Some((s1, a1, b1)), Some((s2, a2, b2))) = (lhs_card, rhs_card) {
+                    if expr_alpha_eq(&s1, in_prime, &s2, in_prime) {
+                        if let (Some(da), Some(db)) = (a1.checked_sub(a2), b1.checked_sub(b2)) {
+                            if affine_cmp_forces_pos_card(da, db, eff, 0) {
+                                record_nonempty_set(env, &s1, in_prime);
+                            }
+                        }
+                    }
                 }
                 if let Some(k) = self.const_exact_i32(&args[1]) {
                     self.narrow_int_cmp(&args[0], eff, k, in_prime, vars, env);
@@ -690,7 +711,7 @@ impl<'a> TotalityChecker<'a> {
     }
 
     fn narrow_membership_fact(&self, elem_expr: &Expr, set_expr: &Expr, in_prime: bool, vars: &[Shape], env: &mut CheckEnv) {
-        env.nonempty_sets.push((set_expr.clone(), in_prime));
+        record_nonempty_set(env, set_expr, in_prime);
         env.proven_members.push((elem_expr.clone(), set_expr.clone(), in_prime));
         let mut steps = 2000;
         let elem = self.infer_set_elem(set_expr, in_prime, vars, env, &mut steps);
@@ -723,7 +744,7 @@ impl<'a> TotalityChecker<'a> {
             let origins = self.extract_dom_origins(set_expr, in_prime, vars, env);
             env.add_dom_origins(*l, origins);
             if set_elems_provably_nonempty(self, set_expr) {
-                env.nonempty_sets.push((elem_expr.clone(), in_prime));
+                record_nonempty_set(env, elem_expr, in_prime);
             }
         }
         if let Some(cur) = self.read_place(elem_expr, in_prime, vars, env) {
@@ -793,16 +814,29 @@ impl<'a> TotalityChecker<'a> {
             }
             return;
         }
-        // Sound `Cardinality(S) # 0` / `Cardinality(S) = k` (`k >= 1`) non-emptiness tracking:
-        if let ExprKind::Builtin { op: B::Cardinality, args } = &*place.kind {
-            if args.len() == 1 {
-                if let Some(k) = self.const_exact_i32(other) {
-                    if (!eq && k == 0) || (eq && k >= 1) {
-                        env.nonempty_sets.push((args[0].clone(), in_prime));
+        // Sound affine `a * Cardinality(S) + b = k` / `# k` non-emptiness tracking:
+        if let Some((target_set, a, b)) = extract_card_affine(self, place) {
+            if let Some(k) = self.const_exact_i32(other) {
+                if affine_eq_forces_pos_card(a, b, eq, i64::from(k)) {
+                    record_nonempty_set(env, &target_set, in_prime);
+                }
+            } else if let Some((s2, a2, b2)) = extract_card_affine(self, other) {
+                if expr_alpha_eq(&target_set, in_prime, &s2, in_prime) {
+                    if let (Some(da), Some(db)) = (a.checked_sub(a2), b.checked_sub(b2)) {
+                        if affine_eq_forces_pos_card(da, db, eq, 0) {
+                            record_nonempty_set(env, &target_set, in_prime);
+                        }
                     }
                 }
+            } else if let Some(Shape::Int(Some((lo, hi)))) = self.infer_narrow_expr(other, in_prime, vars, env, 1000) {
+                let forces = if eq { b < i64::from(lo) || b > i64::from(hi) } else { lo == hi && b == i64::from(lo) };
+                if forces {
+                    record_nonempty_set(env, &target_set, in_prime);
+                }
             }
-            return;
+            if matches!(&*place.kind, ExprKind::Builtin { op: B::Cardinality, .. }) {
+                return;
+            }
         }
         // Expression-level narrowing for non-var `FnApp` (e.g. constant tuple `TaskParent[t] # 0`).
         let Some(cur) = self.read_place(place, in_prime, vars, env) else {
@@ -950,11 +984,13 @@ impl<'a> TotalityChecker<'a> {
     }
 
     fn narrow_int_cmp(&self, place: &Expr, op: B, k: i32, in_prime: bool, vars: &[Shape], env: &mut CheckEnv) {
-        if let ExprKind::Builtin { op: B::Cardinality, args } = &*place.kind {
-            if args.len() == 1 && ((op == B::Gt && k >= 0) || (op == B::Ge && k >= 1)) {
-                env.nonempty_sets.push((args[0].clone(), in_prime));
+        if let Some((target_set, a, b)) = extract_card_affine(self, place) {
+            if affine_cmp_forces_pos_card(a, b, op, i64::from(k)) {
+                record_nonempty_set(env, &target_set, in_prime);
             }
-            return;
+            if matches!(&*place.kind, ExprKind::Builtin { op: B::Cardinality, .. }) {
+                return;
+            }
         }
         if let ExprKind::Builtin { op: B::Len, args } = &*place.kind {
             if args.len() == 1 {
