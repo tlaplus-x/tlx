@@ -982,11 +982,11 @@ impl Lowerer<'_> {
         self.big_union_set_map(arg, Some(sid), env, st, mode)
     }
 
-    /// `UNION {f(x) : x \in S}` for a non-constant `S` whose members are
-    /// bitsets of one shape (`into: None` infers the member shape; `into: Some(sid)`
-    /// lowers directly into the destination bitset `sid`). Every element is
-    /// evaluated so errors in any member are reported, and `UnionFold` ors the
-    /// bitset words.
+    /// `UNION {f(x1, ..., xk) : x1 \in S1, ..., xk \in Sk}` for independent
+    /// typed domains whose members are bitsets of one shape (`into: None`
+    /// infers the member shape; `into: Some(sid)` lowers directly into the
+    /// destination bitset `sid`). Every element is evaluated so errors in any
+    /// member are reported, and nested `UnionFold`s OR the bitset words.
     fn big_union_set_map(&mut self, arg: &hir::Expr, into: Option<ShapeId>, env: &LEnv, st: &St, mode: expr::SetMode) -> Option<Expr> {
         if let Some(sid) = into {
             if !matches!(self.shape_of(Ty::Enc(sid)), Some(Shape::Set { witness: tlx_layout::SetWitness::Enumerated, .. }))
@@ -997,37 +997,24 @@ impl Lowerer<'_> {
         }
         let (p, penv) = self.peel(arg, env)?;
         let H::SetMap { expr: f, bounds } = &*p.kind else { return None };
-        let [b] = &bounds[..] else { return None };
-        if !binders::single_binder(b) {
-            return None;
-        }
         self.try_speculative(|this| {
-            let s = this.extensional_set_expr(&b.set, &penv, st);
-            let (src, ety) = this.typed_iter_in(s, true);
-            if !src.is_typed_source() {
-                return None;
-            }
-            // TLC constructs `{f(x) : x \in S}` eagerly before deduplication, so
-            // the growth bound applies to the domain size even if the union is small.
-            if this.iter_bound(&src).is_none_or(|n| n as i64 > tlx_value::limits::growth_limit()) {
-                return None;
-            }
-            let t = this.temp(ety);
-            let (env2, check) = this.bind_elem(&b.vars, &temp_ref(ety, t), &penv)?;
+            let prepared = this.prepare_independent_map_slots(bounds, &penv, st, false)?;
             let raw = this.with_guarded_branch(true, |this| match into {
-                Some(sid) => this.expr_into(f, &env2, st, sid),
-                None => this.expr_with_mode(f, &env2, st, mode),
+                Some(sid) => this.expr_into(f, &prepared.env_map, st, sid),
+                None => this.expr_with_mode(f, &prepared.env_map, st, mode),
             });
-            let x = binders::checked(check, raw);
+            if this.expr_unwind {
+                return None;
+            }
             let (sid, x) = match into {
                 Some(sid) => {
                     let x = if mode == expr::SetMode::SetExt {
-                        this.strip_set_witness(x)
-                    } else if matches!(this.shape_of(x.ty), Some(Shape::Set { witness, .. }) if *witness != tlx_layout::SetWitness::Enumerated)
+                        this.strip_set_witness(raw)
+                    } else if matches!(this.shape_of(raw.ty), Some(Shape::Set { witness, .. }) if *witness != tlx_layout::SetWitness::Enumerated)
                     {
                         return None;
                     } else {
-                        x
+                        raw
                     };
                     let x = this.coerce_enc(x, sid);
                     if x.ty != Ty::Enc(sid) {
@@ -1037,9 +1024,9 @@ impl Lowerer<'_> {
                 }
                 None => {
                     let x = if mode == expr::SetMode::SetExt {
-                        this.strip_set_witness(x)
-                    } else if matches!(this.shape_of(x.ty), Some(Shape::Set { witness: tlx_layout::SetWitness::Enumerated, .. })) {
-                        x
+                        this.strip_set_witness(raw)
+                    } else if matches!(this.shape_of(raw.ty), Some(Shape::Set { witness: tlx_layout::SetWitness::Enumerated, .. })) {
+                        raw
                     } else {
                         return None;
                     };
@@ -1047,10 +1034,25 @@ impl Lowerer<'_> {
                     if !this.is_bitset(x.ty) {
                         return None;
                     }
-                    (sid, x)
+                    let Some(Shape::Set { elem, max_card, witness }) = this.shape_of(x.ty).cloned() else { return None };
+                    let u = bitset_universe(&elem)?;
+                    let union_card = max_card.saturating_mul(prepared.total_iters).min(u as usize).max(max_card);
+                    if union_card > max_card {
+                        let wsid = this.sid(&Shape::Set { elem, max_card: union_card, witness });
+                        (wsid, this.bitset_retype(&x, wsid)?)
+                    } else {
+                        (sid, x)
+                    }
                 }
             };
-            Some(this.within_set_bound(Expr::new(Ty::Enc(sid), ExprKind::UnionFold { bind: t, set: src, body: x })))
+            let folded = prepared.slots.into_iter().fold(x, |acc, (bind, set, check)| {
+                let body = binders::checked(check, acc);
+                Expr::new(Ty::Enc(sid), ExprKind::UnionFold { bind, set, body })
+            });
+            let guarded = this.guard_map_nonempty(&prepared.lowered, folded, |this| this.zero_enc(sid));
+            let out = let_in(prepared.upfront.into_iter().rev(), guarded);
+            let out = if into.is_some() { this.card_checked(out, None) } else { out };
+            Some(this.within_set_bound(out))
         })
     }
 
@@ -1251,58 +1253,49 @@ impl Lowerer<'_> {
         self.val_op(B::Cardinality, vec![s])
     }
 
-    /// `{f(x) : x \in S}` with no target encoding: the element encoding is
-    /// that of `f(x)`, the capacity the number of iterations of `S`.
+    /// `{f(x1, ..., xk) : x1 \in S1, ..., xk \in Sk}` with no target encoding:
+    /// the element encoding is that of `f`, and the capacity is the product of
+    /// domain iterations (multi-bound lowers to bitsets via `MapSet` + outer
+    /// `UnionFold`s; single-bound also supports sorted-array sets).
     pub(super) fn typed_set_map(&mut self, f: &hir::Expr, bounds: &[hir::Bound], env: &LEnv, st: &St) -> Option<Expr> {
-        let [b] = bounds else { return None };
-        if !binders::single_binder(b) {
-            return None;
-        }
         self.try_speculative(|this| {
-            let s = this.extensional_set_expr(&b.set, env, st);
+            let prepared = this.prepare_independent_map_slots(bounds, env, st, false)?;
+            let mut x = this.with_guarded_branch(true, |this| this.expr(f, &prepared.env_map, st));
             if this.expr_unwind {
                 return None;
             }
-            let (src, ety) = this.typed_iter_in(s, true);
-            if !src.is_typed_source() {
-                return None;
-            }
-            let bound = this.iter_bound(&src)?;
-            // TLC's `{e : x \in S}` appends once per iteration, before
-            // deduplication, so `-maxSetSize` applies to the domain's size: lower
-            // natively only when the iteration cannot exceed it (the shared
-            // interpreter counts the appends).
-            if bound as i64 > tlx_value::limits::growth_limit() {
-                return None;
-            }
-            let t = this.temp(ety);
-            let (env2, check) = this.bind_elem(&b.vars, &temp_ref(ety, t), env)?;
-            let x = this.with_guarded_branch(true, |this| this.expr(f, &env2, st));
-            if this.expr_unwind {
-                return None;
-            }
-            let mut x = binders::checked(check, x);
             if x.ty == Ty::Int {
                 // Unboxed integers: encode them in their static range.
                 let (lo, hi) = this.int_range(&x)?;
                 let isid = this.sid(&Shape::Int { lo, hi });
                 x = this.coerce_enc(x, isid);
             }
-            let Ty::Enc(esid) = x.ty else { return None };
+            let Ty::Enc(_) = x.ty else { return None };
             let elem = this.shape_of(x.ty)?.clone();
             if !typed::shapes_comparable(&elem, &elem) || elem.has_dynamic_witness() {
                 return None;
             }
+            let bound = prepared.total_iters;
             let max_card = elem.cardinality().map_or(bound, |c| (c.min(usize::MAX as u64) as usize).min(bound)).max(1);
-            let sid = this.sid(&Shape::Set { elem: Box::new(elem.clone()), max_card, witness: tlx_layout::SetWitness::Enumerated });
-            let x = if this.is_bitset(Ty::Enc(sid)) {
+            let sid = this.sid(&Shape::Set { elem: Box::new(elem), max_card, witness: tlx_layout::SetWitness::Enumerated });
+            let mut slots = prepared.slots.into_iter();
+            let (t0, set0, chk0) = slots.next()?;
+            let body = if this.is_bitset(Ty::Enc(sid)) {
                 let probe = this.zero_enc(sid);
-                this.bit_rank(&probe, &x, false)?
+                let rank = this.bit_rank(&probe, &x, false)?;
+                let inner =
+                    Expr::new(Ty::Enc(sid), ExprKind::MapSet { bind: t0, set: set0, elem: binders::checked(chk0, rank), cond: None });
+                let folded = slots.fold(inner, |acc, (bind, set, check)| {
+                    let body = binders::checked(check, acc);
+                    Expr::new(Ty::Enc(sid), ExprKind::UnionFold { bind, set, body })
+                });
+                this.guard_map_nonempty(&prepared.lowered, folded, |this| this.zero_enc(sid))
+            } else if slots.len() == 0 {
+                Expr::new(Ty::Enc(sid), ExprKind::MapSet { bind: t0, set: set0, elem: binders::checked(chk0, x), cond: None })
             } else {
-                let _ = esid;
-                x
+                return None;
             };
-            Some(Expr::new(Ty::Enc(sid), ExprKind::MapSet { bind: t, set: src, elem: x, cond: None }))
+            Some(let_in(prepared.upfront.into_iter().rev(), body))
         })
     }
 

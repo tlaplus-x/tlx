@@ -444,29 +444,12 @@ impl Lowerer<'_> {
         {
             return None;
         }
-        let mut upfront = Vec::new();
-        let mut lowered = Vec::with_capacity(map_bounds.len());
-        let mut outer_card: usize = 1;
-        for mb in map_bounds {
-            let raw = self.extensional_set_expr(&mb.set, &menv, st);
-            let (ms, mety) = self.typed_iter_in(raw, true);
-            if !self.bound_is_valid_set(&ms) || !ms.is_typed_source() {
-                return None;
-            }
-            let card = self.bound_card(&ms)?;
-            let mult = match &mb.vars {
-                BoundVars::Many(ls) => ls.len(),
-                BoundVars::Tuple(_) => 1,
-            };
-            let mut next_card = outer_card;
-            for _ in 0..mult {
-                next_card = next_card.checked_mul(card)?;
-            }
-            outer_card = checked_set_op_card(&[Some(card)], Some(next_card), None)?;
-            let ms = self.hoist_valid_bound(ms, &mut upfront);
-            lowered.push((mb.vars.clone(), ms, mety));
-        }
-        let (map_slots, env_map) = self.bind_map_slots(&lowered, &menv)?;
+        let prepared = self.prepare_independent_map_slots(map_bounds, &menv, st, true)?;
+        let outer_card = prepared.total_iters;
+        let map_slots = prepared.slots;
+        let lowered = prepared.lowered;
+        let upfront = prepared.upfront;
+        let env_map = prepared.env_map;
         let (inner_out, validate_all, body_only) = self.with_guarded_branch(true, |this| {
             if let Some(plan) = this.int_intervals(f, &env_map, st) {
                 let BoundVars::Many(ls) = &b.vars else { return None };
@@ -552,58 +535,8 @@ impl Lowerer<'_> {
             Some(v) => and(vec![v, looped]),
             None => looped,
         };
+        let guarded = self.guard_map_nonempty(&lowered, guarded, |_| bool_lit(kind == QuantKind::Forall));
         Some(let_in(upfront.into_iter().rev(), guarded))
-    }
-
-    /// Upper bound on the elements of iteration source `ms`, falling back to
-    /// `interval_span` for dynamic `IntRange(lo, hi)` bounds like `0..(n - 1)`.
-    fn bound_card(&mut self, ms: &Expr) -> Option<usize> {
-        if let Some(n) = self.iter_bound(ms) {
-            return Some(n);
-        }
-        if let ExprKind::IntRange(lo, hi) = &*ms.kind {
-            return self.interval_span(lo, hi);
-        }
-        None
-    }
-
-    /// Expand one quantifier or `SetMap` binder `vars` over lowered domain
-    /// `(set, ety)` into `(temp, set, tuple_check)` slots, updating `env`.
-    pub(super) fn push_quant_slots(
-        &mut self,
-        vars: &BoundVars,
-        set: Expr,
-        ety: Ty,
-        env: &mut LEnv,
-        slots: &mut Vec<(Temp, Expr, Option<Expr>)>,
-    ) -> Option<()> {
-        match vars {
-            BoundVars::Many(ls) => {
-                for l in ls {
-                    let t = self.iter_temp(ety, &set);
-                    *env = env.bind(*l, LBind::Ir(temp_ref(ety, t)));
-                    slots.push((t, set.clone(), None));
-                }
-            }
-            BoundVars::Tuple(_) => {
-                let t = self.temp(ety);
-                let (e3, check) = self.bind_elem(vars, &temp_ref(ety, t), env)?;
-                *env = e3;
-                slots.push((t, set, check));
-            }
-        }
-        Some(())
-    }
-
-    /// Allocate fresh iteration temps and bind `lowered` `SetMap` bounds over
-    /// `base_env`, returning `(slots, env2)` in binding order.
-    fn bind_map_slots(&mut self, lowered: &[(BoundVars, Expr, Ty)], base_env: &LEnv) -> Option<(Vec<(Temp, Expr, Option<Expr>)>, LEnv)> {
-        let mut slots = Vec::new();
-        let mut env2 = base_env.clone();
-        for (vars, set, ety) in lowered {
-            self.push_quant_slots(vars, set.clone(), *ety, &mut env2, &mut slots)?;
-        }
-        Some((slots, env2))
     }
 
     /// `x \notin (the union of `skip`)` for the element expression `x`, or
@@ -929,18 +862,15 @@ impl Lowerer<'_> {
         }
         let call_expr = hir::Expr::new(H::Apply { op, args: args.to_vec() }, span);
         self.with_expr_call_guard(&call_expr, env, into, |this| {
-            let (params, body, base, def) = match op {
-                OpRef::Def(d) => this.def_target(d, env)?,
-                OpRef::Const(c) => match this.ip.const_op_ref(c)? {
-                    OpRef::Def(d) => this.def_target(d, env)?,
-                    _ => return None,
-                },
-                OpRef::Param(l) => match env.lookup(l, &this.ip.prog)? {
-                    LBind::Op(LOp::Ref(OpRef::Def(d))) => this.def_target(d, env)?,
+            let (params, body, base, def) = if let Some(d) = this.resolve_peel_def(op, env) {
+                this.def_target(d, env)?
+            } else if let OpRef::Param(l) = op {
+                match env.lookup(l, &this.ip.prog)? {
                     LBind::Op(LOp::Lambda(params, body, lenv)) => (params.to_vec(), body, lenv, None),
                     _ => return None,
-                },
-                OpRef::Builtin(_) => return None,
+                }
+            } else {
+                return None;
             };
             if params.len() != args.len() || this.inline_stack.len() >= INLINE_DEPTH {
                 return None;

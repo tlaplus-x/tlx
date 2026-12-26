@@ -10,6 +10,7 @@ mod action_templates;
 mod atom_equality;
 mod bags;
 mod composition;
+mod const_op_peel_and_multi_union;
 mod const_product_lowering;
 mod const_proj_and_quant_opt;
 mod const_set_shapes;
@@ -75,6 +76,7 @@ fn all_test_files_registered() {
         "atom_equality",
         "bags",
         "composition",
+        "const_op_peel_and_multi_union",
         "const_product_lowering",
         "const_proj_and_quant_opt",
         "const_set_shapes",
