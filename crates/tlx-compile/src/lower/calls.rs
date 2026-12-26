@@ -304,7 +304,7 @@ impl Lowerer<'_> {
         mode: expr::SetMode,
         defer_plan: Option<&mut stmt::DeferPlan>,
     ) -> Option<Expr> {
-        if !self.is_recursive_def(d) || self.ip.prog.def_is_let(d) || self.ip.is_action_level(d) {
+        if self.probing_totality || !self.is_recursive_def(d) || self.ip.prog.def_is_let(d) || self.ip.is_action_level(d) {
             return None;
         }
         if params.iter().any(|p| self.ip.prog.locals[p.idx()].arity > 0) {
@@ -465,7 +465,7 @@ impl Lowerer<'_> {
         if let Some(&(id, ret)) = self.calls.done.get(&key) {
             return Some(let_in(lets.into_iter().rev(), Expr::new(ret, ExprKind::Call { func: id, args: vals })));
         }
-        if self.calls.failed.contains(&key) {
+        if self.probing_totality || self.calls.failed.contains(&key) {
             self.frame.restore(mark);
             return None;
         }
@@ -516,6 +516,9 @@ impl Lowerer<'_> {
         into: Option<ShapeId>,
         st: &St,
     ) -> Option<Expr> {
+        if self.probing_totality {
+            return None;
+        }
         let mut params = Vec::new();
         for (v, _) in vars {
             match v {

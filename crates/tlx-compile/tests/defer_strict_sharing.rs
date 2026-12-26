@@ -337,7 +337,14 @@ Inv == x < 2
     }
 }
 
-fn check_keep_lazy_spec(name: &str, body: &str, cfg: &str, expect_error: bool, require_native: bool, require_outlined: Option<&str>) {
+fn check_keep_lazy_spec(
+    name: &str,
+    body: &str,
+    cfg: &str,
+    expect_error: bool,
+    require_native: bool,
+    require_outlined: Option<&str>,
+) -> Outcome {
     let src = module(name, body);
     let base = spec::load(&src, cfg);
     let layout = Arc::new(Layout::new(observe_shapes(&base)));
@@ -368,6 +375,7 @@ fn check_keep_lazy_spec(name: &str, body: &str, cfg: &str, expect_error: bool, r
             assert!(ir.agree > 0, "{name}:\n{}", rep.render());
         }
     }
+    interp.outcome
 }
 
 #[test]
@@ -539,4 +547,302 @@ Next == y = 1 /\ y' = 2 /\ q' = q
 Inv == Len(q) < 2 \/ SortSeq(q, Cmp) = <<1, 2>>
 "#;
     check_keep_lazy_spec("SortSeqStrictErr", sort_seq_strict_err, cfg, true, true, Some("SortSeq.sort"));
+}
+
+fn count_interp_nodes_expr(e: &Expr) -> usize {
+    let mut n = usize::from(matches!(&*e.kind, tlx_compile::ir::ExprKind::Interp { .. }));
+    e.for_each_child(&mut |c| n += count_interp_nodes_expr(c));
+    n
+}
+
+fn count_interp_nodes_stmt(s: &tlx_compile::ir::Stmt) -> usize {
+    let mut n = 0;
+    s.for_each_expr_deep(&mut |e| n += count_interp_nodes_expr(e));
+    n
+}
+
+fn assert_zero_interp_and_outlined(h: &Harness, name: &str, required_fns: &[&str]) {
+    assert!(h.not_native().is_empty(), "{name}: expected 100% native compilation, got not_native = {:?}", h.not_native());
+    assert!(h.actions.iter().all(Option::is_some), "{name}: expected every action to compile");
+    for fn_name in required_fns {
+        assert!(
+            h.typing.funcs.iter().any(|f| &*f.name == *fn_name),
+            "{name}: expected `{fn_name}` to be outlined in Typing::funcs, got {:?}",
+            h.typing.funcs.iter().map(|f| f.name.as_ref()).collect::<Vec<_>>()
+        );
+    }
+    let action_interps: usize = h.actions.iter().flatten().map(|a| count_interp_nodes_stmt(&a.body)).sum();
+    let inv_interps: usize = h.invariants.iter().map(|p| count_interp_nodes_expr(&p.body)).sum();
+    let fn_interps: usize = h.typing.funcs.iter().map(|f| count_interp_nodes_expr(&f.body)).sum();
+    assert_eq!(
+        action_interps + inv_interps + fn_interps,
+        0,
+        "{name}: expected 0 Interp nodes (actions={action_interps}, invs={inv_interps}, funcs={fn_interps})"
+    );
+}
+
+#[test]
+fn fnapp_total_arg_refinement_outlines_recursive_and_helper_ledger_walkers() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    // 1. Mutually recursive (`BalanceAt` <-> `ValueOfSendBlock`, the latter with
+    //    no `IF`/`CASE` on its spine) + single-recursive (`PublicKeyOf`) ledger
+    //    walkers receiving a total dynamic `Shape::Map` (`ledger`) and fallible
+    //    `UnionField` projections (`b.previous`, `b.source`) on a 3-arm block union.
+    let ledger_src = r#"EXTENDS Integers
+VARIABLE ledger
+
+OpenBlock(pk, bal) == [type |-> "open", pk |-> pk, balance |-> bal]
+SendBlock(prev, bal) == [type |-> "send", previous |-> prev, balance |-> bal]
+RecvBlock(prev, src) == [type |-> "receive", previous |-> prev, source |-> src]
+
+RECURSIVE PublicKeyOf(_, _)
+PublicKeyOf(l, h) ==
+    LET sb == l[h]
+    IN IF sb.type = "open" THEN sb.pk
+       ELSE PublicKeyOf(l, sb.previous)
+
+RECURSIVE BalanceAt(_, _)
+RECURSIVE ValueOfSendBlock(_, _)
+ValueOfSendBlock(l, h) ==
+    LET sb == l[h]
+    IN BalanceAt(l, sb.previous) - sb.balance
+BalanceAt(l, h) ==
+    LET sb == l[h]
+    IN IF sb.type = "open" THEN sb.balance
+       ELSE IF sb.type = "send" THEN sb.balance
+       ELSE BalanceAt(l, sb.previous) + ValueOfSendBlock(l, sb.source)
+
+Init ==
+    ledger = [h \in {1, 2} |-> IF h = 1 THEN OpenBlock(1, 10) ELSE OpenBlock(2, 5)]
+
+AppendSend ==
+    /\ 3 \notin DOMAIN ledger
+    /\ LET b == SendBlock(1, 6)
+       IN /\ PublicKeyOf(ledger, b.previous) = 1
+          /\ BalanceAt(ledger, b.previous) >= b.balance
+          /\ ledger' = [h \in (DOMAIN ledger) \cup {3} |-> IF h = 3 THEN b ELSE ledger[h]]
+
+AppendRecv ==
+    /\ 3 \in DOMAIN ledger
+    /\ 4 \notin DOMAIN ledger
+    /\ LET b == RecvBlock(2, 3)
+       IN /\ PublicKeyOf(ledger, b.previous) = 2
+          /\ ValueOfSendBlock(ledger, b.source) > 0
+          /\ ledger' = [h \in (DOMAIN ledger) \cup {4} |-> IF h = 4 THEN b ELSE ledger[h]]
+
+Next == AppendSend \/ AppendRecv
+
+Inv ==
+    \A h \in DOMAIN ledger :
+        LET b == ledger[h]
+        IN /\ (b.type = "open" \/ PublicKeyOf(ledger, b.previous) \in {1, 2})
+           /\ (b.type # "receive" \/ (BalanceAt(ledger, b.previous) + ValueOfSendBlock(ledger, b.source) = 9))
+"#;
+    let src = module("NanoLedgerWalkers", ledger_src);
+    let base = spec::load(&src, cfg);
+    let layout = Arc::new(Layout::new(observe_shapes(&base)));
+    let interp = assert_explore_all_backends_and_paranoid(&src, cfg, &layout, "NanoLedgerWalkers");
+    assert_eq!(interp.outcome, Outcome::Ok);
+    let h = Harness::with_shapes(&src, cfg, layout.vars.to_vec());
+    assert_zero_interp_and_outlined(&h, "NanoLedgerWalkers", &["PublicKeyOf", "BalanceAt", "ValueOfSendBlock"]);
+    assert_all_tiers_agree(&h, "NanoLedgerWalkers", 32, false);
+
+    // 2. Syntactic perturbations:
+    //    - Reordered parameter order `LookupPK(h, l)`,
+    //    - Non-recursive transitive helper `ReadBal(l, h) == l[h].balance` +
+    //      outlined >= 24-node non-recursive helper `ScoreBlock(l, h)`,
+    //    - Chained `f[k1][k2]` with total fixed-domain `f[acct]` and fallible `k2`,
+    //    - Chained `f[k1][k2]` and `LET row == f[k] IN row["type"]` with fallible `k1`.
+    let pert_specs: [(&str, &str, &[&str]); 4] = [
+        (
+            "ReorderedFnAppParam",
+            r#"EXTENDS Integers
+VARIABLE ledger
+OpenBlock(pk, bal) == [type |-> "open", pk |-> pk, balance |-> bal]
+SendBlock(prev, bal) == [type |-> "send", previous |-> prev, balance |-> bal]
+RECURSIVE LookupPK(_, _)
+LookupPK(h, l) ==
+    LET sb == l[h]
+    IN IF sb.type = "open" THEN sb.pk ELSE LookupPK(sb.previous, l)
+Init == ledger = [h \in {1} |-> OpenBlock(1, 10)]
+Next ==
+    /\ 2 \notin DOMAIN ledger
+    /\ ledger' = [h \in (DOMAIN ledger) \cup {2} |-> IF h = 2 THEN SendBlock(1, 4) ELSE ledger[h]]
+Inv == \A h \in DOMAIN ledger : ledger[h].type = "open" \/ LookupPK(ledger[h].previous, ledger) = 1
+"#,
+            &["LookupPK"],
+        ),
+        (
+            "TransitiveAndOutlinedFnAppHelper",
+            r#"EXTENDS Integers
+VARIABLE ledger
+OpenBlock(pk, bal) == [type |-> "open", pk |-> pk, balance |-> bal]
+SendBlock(prev, bal) == [type |-> "send", previous |-> prev, balance |-> bal]
+ReadBal(l, h) == l[h].balance - 1
+ScoreBlock(l, h) ==
+    LET b0 == ReadBal(l, h)
+    IN ((b0 + 1) + (b0 + 2)) + ((b0 + 3) + (b0 + 4)) + ((b0 + 5) + (b0 + 6)) + ((b0 + 7) + (b0 + 8))
+RECURSIVE SumChain(_, _)
+SumChain(l, h) ==
+    LET b == ReadBal(l, h)
+        sb == l[h]
+    IN IF sb.type = "open" THEN b ELSE b + SumChain(l, sb.previous)
+Init == ledger = [h \in {1} |-> OpenBlock(1, 10)]
+Next ==
+    /\ 2 \notin DOMAIN ledger
+    /\ ledger' = [h \in (DOMAIN ledger) \cup {2} |-> IF h = 2 THEN SendBlock(1, 4) ELSE ledger[h]]
+Inv ==
+    \A h \in DOMAIN ledger :
+        LET blk == ledger[h]
+        IN blk.type = "open" \/ (ScoreBlock(ledger, blk.previous) > 0 /\ ScoreBlock(ledger, blk.previous) > 1 /\ SumChain(ledger, blk.previous) >= 0)
+"#,
+            &["ScoreBlock", "SumChain"],
+        ),
+        (
+            "ChainedFnAppTotalFirstKey",
+            r#"EXTENDS Integers
+VARIABLE tbl
+OpenB(v) == [type |-> "open", val |-> v]
+StepB(p, v) == [type |-> "step", previous |-> p, val |-> v]
+RECURSIVE Walk2(_, _, _)
+Walk2(f, acct, h) ==
+    LET b == f[acct][h]
+    IN IF b.type = "open" THEN b.val ELSE b.val + Walk2(f, acct, b.previous)
+Init ==
+    tbl = [a \in {"a1", "a2"} |-> [h \in {1} |-> OpenB(IF a = "a1" THEN 1 ELSE 2)]]
+Next ==
+    /\ 2 \notin DOMAIN tbl["a1"]
+    /\ tbl' = [a \in {"a1", "a2"} |->
+                [h \in (DOMAIN tbl[a]) \cup {2} |->
+                    IF h = 2 THEN StepB(1, 3) ELSE tbl[a][h]]]
+Inv ==
+    \A a \in {"a1", "a2"} : \A h \in DOMAIN tbl[a] :
+        LET b == tbl[a][h]
+        IN b.type = "open" \/ Walk2(tbl, a, b.previous) \in {1, 2}
+"#,
+            &["Walk2"],
+        ),
+        (
+            "ChainedFnAppFallibleFirstKey",
+            r#"EXTENDS Integers
+VARIABLE ledger
+OpenB(v) == [kind |-> 0, val |-> v]
+StepB(p, v) == [kind |-> 1, previous |-> p, val |-> v]
+RECURSIVE WalkSub(_, _)
+WalkSub(f, h) ==
+    IF f[h]["kind"] = 0 THEN f[h]["val"]
+    ELSE f[h]["val"] + WalkSub(f, f[h]["previous"])
+RECURSIVE WalkLetSub(_, _)
+WalkLetSub(f, h) ==
+    LET row == f[h]
+    IN IF row["kind"] = 0 THEN row["val"]
+       ELSE row["val"] + WalkLetSub(f, row["previous"])
+Init == ledger = [h \in {1} |-> OpenB(7)]
+Next ==
+    /\ 2 \notin DOMAIN ledger
+    /\ ledger' = [h \in (DOMAIN ledger) \cup {2} |-> IF h = 2 THEN StepB(1, 3) ELSE ledger[h]]
+Inv ==
+    \A h \in DOMAIN ledger :
+        LET b == ledger[h]
+        IN b.kind = 0 \/ (WalkSub(ledger, b.previous) = 7 /\ WalkLetSub(ledger, b.previous) = 7)
+"#,
+            &["WalkSub", "WalkLetSub"],
+        ),
+    ];
+
+    for (name, body, req_fns) in pert_specs {
+        let msrc = module(name, body);
+        let base = spec::load(&msrc, cfg);
+        let layout = Arc::new(Layout::new(observe_shapes(&base)));
+        let interp = assert_explore_all_backends_and_paranoid(&msrc, cfg, &layout, name);
+        assert_eq!(interp.outcome, Outcome::Ok, "{name}");
+        let h = Harness::with_shapes(&msrc, cfg, layout.vars.to_vec());
+        assert_zero_interp_and_outlined(&h, name, req_fns);
+        assert_all_tiers_agree(&h, name, 32, false);
+    }
+}
+
+#[test]
+fn fnapp_strictness_preserves_keep_lazy_soundness_and_error_order() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    // 1. Unused lazy-domain `FnConstruct` and `DefKind::Fn` passed to `ApplyFn`:
+    //    when `flag = TRUE`, must return `0` without evaluating `(1..0)[1]`.
+    let unused_lazy_construct = r#"EXTENDS Integers, Sequences
+VARIABLE flag
+ApplyFn(f, k) == IF flag THEN 0 ELSE f[k]
+Init == flag = TRUE
+Next == flag' = flag
+Inv == ApplyFn([x \in (1..0)[1] |-> x], 1) = 0
+"#;
+    check_keep_lazy_spec("FnAppUnusedLazyConstruct", unused_lazy_construct, cfg, false, false, None);
+
+    let unused_lazy_def_fn = r#"EXTENDS Integers, Sequences
+VARIABLE flag
+ApplyFn(f, k) == IF flag THEN 0 ELSE f[k]
+Init == flag = TRUE
+Next == flag' = flag
+Inv ==
+    LET g[x \in (1..0)[1]] == x
+    IN ApplyFn(g, 1) = 0
+"#;
+    check_keep_lazy_spec("FnAppUnusedLazyDefFn", unused_lazy_def_fn, cfg, false, false, None);
+
+    // 2. Partial lazy `FnConstruct` and `DefKind::Fn` applied only to a safe
+    //    point `k = 1` must never eagerly materialize the failing point `x = 2`.
+    let partial_lazy_apply = r#"EXTENDS Integers
+VARIABLE k
+ApplyFn(f, idx) == f[idx]
+Init == k = 1
+Next == k' = k
+Inv ==
+    /\ ApplyFn([x \in {1, 2} |-> IF x = 1 THEN 10 ELSE 1 \div 0], k) = 10
+    /\ (LET g[x \in {1, 2}] == IF x = 1 THEN 10 ELSE 1 \div 0 IN ApplyFn(g, k)) = 10
+"#;
+    check_keep_lazy_spec("FnAppPartialLazyPoint", partial_lazy_apply, cfg, false, false, None);
+
+    // 3. `ApplyFn2(f, k) == f[k]` with failing lazy domain `(1..0)[1]` and
+    //    failing argument `k = 1 \div 0` must preserve exact TLC error order
+    //    across all backends (identical to `-interp`).
+    let bad_dom_and_arg = r#"EXTENDS Integers, Sequences
+VARIABLE x
+ApplyFn2(f, k) == f[k]
+Init == x = 0
+Next == x' = x
+Inv == ApplyFn2([i \in (1..0)[1] |-> i], 1 \div x) = 0
+"#;
+    check_keep_lazy_spec("FnAppBadDomAndArgOrder", bad_dom_and_arg, cfg, true, false, None);
+
+    // 4. Chained `f[k1][k2]` where `k1` is a failing `FnConstruct` (not
+    //    `keep_lazy`-invariant) must NOT force `k1` strictly ahead of `f[k1]`:
+    //    `f[k1]` raises NotInDomain, not DivByZero.
+    let chained_lazy_k1 = r#"EXTENDS Integers
+VARIABLE f
+Lookup2(tbl, k1, k2) == tbl[k1][k2]
+Init == f = [a \in {1} |-> [b \in {1} |-> 42]]
+Next == f' = f
+Inv == Lookup2(f, [i \in {1, 2} |-> 1 \div 0], 1) = 42
+"#;
+    let out_lazy_k1 = check_keep_lazy_spec("FnAppChainedLazyK1", chained_lazy_k1, cfg, true, false, None);
+    if let Outcome::Error(err) = &out_lazy_k1 {
+        assert!(!err.message.to_lowercase().contains("zero"), "FnAppChainedLazyK1 must fail on domain lookup, not div-by-zero: {err:?}");
+    }
+
+    // 5. Chained `f[k1][k2]` on a dynamic `Shape::Map` where `k1 \notin DOMAIN f`
+    //    must NOT hoist failing `k2 = 1 \div 0` ahead of `f[k1]`.
+    let chained_dynamic_map_err = r#"EXTENDS Integers
+VARIABLE m
+Lookup2(tbl, k1, k2) == tbl[k1][k2]
+Init == m = [a \in {1} |-> [b \in {1} |-> 42]]
+Next == m' = [a \in {1, 2} |-> [b \in {1} |-> 42]]
+Inv == Lookup2(m, 99, 1 \div 0) = 42
+"#;
+    let out_dyn_map = check_keep_lazy_spec("FnAppChainedDynamicMapErrOrder", chained_dynamic_map_err, cfg, true, false, None);
+    if let Outcome::Error(err) = &out_dyn_map {
+        assert!(
+            !err.message.to_lowercase().contains("zero"),
+            "FnAppChainedDynamicMapErrOrder must fail on f[99] domain lookup, not div-by-zero: {err:?}"
+        );
+    }
 }
