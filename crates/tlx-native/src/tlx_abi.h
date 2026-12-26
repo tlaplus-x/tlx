@@ -269,28 +269,34 @@ typedef struct {
   uint64_t refops_hash;
 } tlx_spec_info;
 
-const tlx_spec_info *tlx_info(void);
-int tlx_init(const tlx_host *h, tlx_ctx *cx);
-int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t action);
+#ifdef _WIN32
+#define TLX_EXPORT __declspec(dllexport)
+#else
+#define TLX_EXPORT
+#endif
+
+TLX_EXPORT const tlx_spec_info *tlx_info(void);
+TLX_EXPORT int tlx_init(const tlx_host *h, tlx_ctx *cx);
+TLX_EXPORT int tlx_next(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t action);
 /* 1 = holds, 0 = violated, TLX_ERR = error. */
-int tlx_invariant(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t inv);
+TLX_EXPORT int tlx_invariant(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, uint32_t inv);
 /* Action property `i` on the transition s -> t (optional symbol).
    1 = holds, 0 = violated, negative = error/unsupported. */
-int tlx_action_property(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, const uint64_t *t, uint32_t i);
+TLX_EXPORT int tlx_action_property(const tlx_host *h, tlx_ctx *cx, const uint64_t *s, const uint64_t *t, uint32_t i);
 /* Run all actions 0..n_actions in order on s (optional symbol).
    If action a < prio_count emits at least one state, stops early and returns
    TLX_OK. If an action returns a negative code (TLX_ERR/TLX_MISS/TLX_UNSUPPORTED),
    writes that action index to *failed_action_out (when non-NULL) and returns
    that negative code. */
-int tlx_next_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s,
-                 uint32_t prio_count, uint32_t *failed_action_out);
+TLX_EXPORT int tlx_next_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s,
+                            uint32_t prio_count, uint32_t *failed_action_out);
 /* Check invariants start .. start + count in declaration order (optional symbol).
    Returns -1 if all hold; otherwise returns the first index i in
    [start, start + count) whose check did not return 1, and writes its raw
    status (0 = violated, negative = error/unsupported) to *status_out
    (when non-NULL). */
-int tlx_inv_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s,
-                uint32_t start, uint32_t count, int *status_out);
+TLX_EXPORT int tlx_inv_all(const tlx_host *h, tlx_ctx *cx, const uint64_t *s,
+                           uint32_t start, uint32_t count, int *status_out);
 
 /* Fingerprint reference (64-bit mixing over words): the host's `fp_words`
  * and the JIT's `fp_words_ir` are checked against this compiled by cc. */

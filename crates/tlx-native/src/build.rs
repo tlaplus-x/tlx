@@ -1,6 +1,7 @@
 //! Compile generated C into a shared library, cached by content hash.
 
 use std::fs::{File, TryLockError};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -65,7 +66,9 @@ fn content_hash(parts: &[&[u8]]) -> u64 {
 }
 
 fn dylib_ext() -> &'static str {
-    if cfg!(target_os = "macos") {
+    if cfg!(target_os = "windows") {
+        "dll"
+    } else if cfg!(target_os = "macos") {
         "dylib"
     } else {
         "so"
@@ -93,9 +96,14 @@ pub fn cached(source: &str, opts: &BuildOptions) -> Option<PathBuf> {
 pub fn compiler_available(cc: &str) -> bool {
     let p = Path::new(cc);
     if p.components().count() > 1 {
-        return p.is_file();
+        return p.is_file() || (cfg!(windows) && p.extension().is_none() && p.with_extension("exe").is_file());
     }
-    std::env::var_os("PATH").is_some_and(|path| std::env::split_paths(&path).any(|d| d.join(cc).is_file()))
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|d| {
+            let cand = d.join(cc);
+            cand.is_file() || (cfg!(windows) && cand.extension().is_none() && cand.with_extension("exe").is_file())
+        })
+    })
 }
 
 /// The compiler's diagnostics in one line: the first line that reports an
@@ -290,33 +298,54 @@ pub fn start(source: &str, opts: &BuildOptions) -> Result<Build, String> {
     std::fs::write(&c_path, source).map_err(|e| e.to_string())?;
     let tmp = dir.join(format!("{stem}.{}", dylib_ext()));
     let log = dir.join(format!("{stem}.log"));
-    let mut cmd = Command::new("sh");
-    without_sanitizer_preload(&mut cmd);
-    cmd.arg("-c")
-        .arg(r#"cc="$1"; shift; "$cc" "$@" 2>"$TLX_LOG" && mv -f "$TLX_TMP" "$TLX_LIB" && { mv -f "$TLX_SRC" "$TLX_KEEP" || true; rm -f "$TLX_LOG"; } || { rm -f "$TLX_TMP" "$TLX_SRC"; exit 1; }"#)
-        .arg("sh")
-        .arg(&opts.cc)
-        .args(flags.split_whitespace())
-        .args(["-std=c11", "-fPIC", "-shared", "-fno-strict-aliasing", "-Wno-unused"])
-        .arg("-I")
-        .arg(&dir)
-        .arg("-o")
-        .arg(&tmp)
-        .arg(&c_path)
-        .env("TLX_TMP", &tmp)
-        .env("TLX_LIB", &lib)
-        .env("TLX_SRC", &c_path)
-        .env("TLX_LOG", &log)
-        // Keep the source next to the library for inspection.
-        .env("TLX_KEEP", dir.join("model.c"))
-        // The shell and the compiler hold the lock through their standard
-        // input, and have no pipes to tlx (which may exit first).
-        .stdin(Stdio::from(lock))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // The build gets its own process group, so that `Build::wait_or_cancel`
-    // can stop the shell and everything it started with one signal to `-pgid`.
-    match cmd.process_group(0).spawn() {
+    #[cfg(unix)]
+    let spawned = {
+        let mut cmd = Command::new("sh");
+        without_sanitizer_preload(&mut cmd);
+        cmd.arg("-c")
+            .arg(r#"cc="$1"; shift; "$cc" "$@" 2>"$TLX_LOG" && mv -f "$TLX_TMP" "$TLX_LIB" && { mv -f "$TLX_SRC" "$TLX_KEEP" || true; rm -f "$TLX_LOG"; } || { rm -f "$TLX_TMP" "$TLX_SRC"; exit 1; }"#)
+            .arg("sh")
+            .arg(&opts.cc)
+            .args(flags.split_whitespace())
+            .args(["-std=c11", "-fPIC", "-shared", "-fno-strict-aliasing", "-Wno-unused"])
+            .arg("-I")
+            .arg(&dir)
+            .arg("-o")
+            .arg(&tmp)
+            .arg(&c_path)
+            .env("TLX_TMP", &tmp)
+            .env("TLX_LIB", &lib)
+            .env("TLX_SRC", &c_path)
+            .env("TLX_LOG", &log)
+            // Keep the source next to the library for inspection.
+            .env("TLX_KEEP", dir.join("model.c"))
+            // The shell and the compiler hold the lock through their standard
+            // input, and have no pipes to tlx (which may exit first).
+            .stdin(Stdio::from(lock))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        // The build gets its own process group, so that `Build::wait_or_cancel`
+        // can stop the shell and everything it started with one signal to `-pgid`.
+        cmd.process_group(0).spawn()
+    };
+    #[cfg(windows)]
+    let spawned = {
+        let log_file = File::create(&log).map_err(|e| format!("cannot create {}: {e}", log.display()))?;
+        let mut cmd = Command::new(&opts.cc);
+        without_sanitizer_preload(&mut cmd);
+        cmd.args(flags.split_whitespace())
+            .args(["-std=c11", "-shared", "-fno-strict-aliasing", "-Wno-unused"])
+            .arg("-I")
+            .arg(&dir)
+            .arg("-o")
+            .arg(&tmp)
+            .arg(&c_path)
+            .stdin(Stdio::from(lock))
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log_file));
+        cmd.spawn()
+    };
+    match spawned {
         Ok(child) => {
             prune(opts, &dir);
             let files = Files { src: c_path, tmp, log };
@@ -324,6 +353,7 @@ pub fn start(source: &str, opts: &BuildOptions) -> Result<Build, String> {
         }
         Err(e) => {
             let _ = std::fs::remove_file(&c_path);
+            let _ = std::fs::remove_file(&log);
             Err(format!("cannot run {}: {e}", opts.cc))
         }
     }
@@ -443,18 +473,25 @@ fn cancelled(what: &Path) -> String {
 /// left with the background reaper instead of being forgotten (a dropped
 /// `Child` stays a zombie on Unix).
 fn cancel_build(mut child: Child, files: &Files) {
-    let Ok(pgid) = i32::try_from(child.id()) else {
-        files.remove();
-        return;
-    };
-    if pgid > 1 {
-        // SAFETY: spawn used process_group(0), so -pgid addresses only the
-        // group of this build. The leader stays unreaped until after the
-        // signal, so its PID (the group ID) cannot be reused meanwhile.
-        // `kill` takes no pointer.
-        unsafe { libc::kill(-pgid, libc::SIGKILL) };
-        // The leader can leave its group; kill its still-owned PID as well,
-        // never a group it may have joined since.
+    #[cfg(unix)]
+    {
+        let Ok(pgid) = i32::try_from(child.id()) else {
+            files.remove();
+            return;
+        };
+        if pgid > 1 {
+            // SAFETY: spawn used process_group(0), so -pgid addresses only the
+            // group of this build. The leader stays unreaped until after the
+            // signal, so its PID (the group ID) cannot be reused meanwhile.
+            // `kill` takes no pointer.
+            unsafe { libc::kill(-pgid, libc::SIGKILL) };
+            // The leader can leave its group; kill its still-owned PID as well,
+            // never a group it may have joined since.
+            let _ = child.kill();
+        }
+    }
+    #[cfg(not(unix))]
+    {
         let _ = child.kill();
     }
     let start = std::time::Instant::now();
@@ -480,6 +517,19 @@ fn cancel_build(mut child: Child, files: &Files) {
 fn finished(lib: &Path, status: std::process::ExitStatus, files: &Files) -> Result<PathBuf, String> {
     let diagnostics = std::fs::read_to_string(&files.log).unwrap_or_default();
     let _ = std::fs::remove_file(&files.log);
+    #[cfg(windows)]
+    {
+        if status.success() && files.tmp.exists() {
+            if std::fs::rename(&files.tmp, lib).is_ok() {
+                if let Some(dir) = lib.parent() {
+                    let _ = std::fs::rename(&files.src, dir.join("model.c"));
+                }
+            }
+        } else {
+            let _ = std::fs::remove_file(&files.tmp);
+            let _ = std::fs::remove_file(&files.src);
+        }
+    }
     if !status.success() || !lib.exists() {
         return Err(format!("C compilation failed ({}): {}", files.src.display(), first_error(&diagnostics)));
     }
