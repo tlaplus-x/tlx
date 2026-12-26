@@ -207,7 +207,9 @@ pub fn check_trace<T: Tier>(
     succs: &[Vec<(T::State, u32)>],
     view: &TraceView<T::State>,
 ) -> Liveness {
-    let r = tlx_runtime::liveness::check_trace(m, &m.base().liveness_input(), m, trace, succs, &|a, b| m.values(a) == m.values(b));
+    let r = tlx_runtime::liveness::check_trace(m, &m.base().liveness_input(), m, trace, succs, &|a, b| {
+        tlx_value::states_structurally_same(&m.values(a), &m.values(b))
+    });
     rendered(m.base(), r, view, true)
 }
 
@@ -337,6 +339,11 @@ pub fn find_error<T: Tier>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use tlx_eval::model::State;
+    use tlx_value::{LazyFcn, LazySet, Value};
+
     #[test]
     fn violation_message() {
         let m = |names: &[&str]| super::violation_message(&names.iter().map(|n| n.to_string()).collect::<Vec<_>>());
@@ -344,5 +351,126 @@ mod tests {
         assert_eq!(m(&["P"]), "Temporal property P was violated.\n");
         assert_eq!(m(&["P", "Q"]), "Temporal properties P and Q were violated.\n");
         assert_eq!(m(&["P", "Q", "R"]), "Temporal properties P, Q, and R were violated.\n");
+    }
+
+    #[test]
+    fn check_trace_with_non_enumerable_lazy_values_never_panics() {
+        #[derive(Debug)]
+        struct NatId;
+        impl LazyFcn for NatId {
+            fn apply(&self, arg: &Value) -> tlx_value::Result<Value> {
+                Ok(arg.clone())
+            }
+            fn domain(&self) -> tlx_value::Result<Value> {
+                Ok(Value::LazySet(Arc::new(LazySet::Nat)))
+            }
+        }
+
+        // Wrapper delegating `Tier::values` to `InterpModel` while stubbing
+        // `AtomBits` so the test exercises `live::check_trace`'s
+        // `states_structurally_same` path independently of `STEPS` (`steps.rs`).
+        struct LazyTraceTier(tlx_eval::InterpModel);
+        impl tlx_runtime::Model for LazyTraceTier {
+            type State = State;
+            fn init_states(&self, out: &mut dyn FnMut(State)) -> Result<(), tlx_runtime::ModelError> {
+                self.0.init_states(out)
+            }
+            fn successors(&self, s: &State, out: &mut dyn FnMut(State, u32) -> bool) -> Result<(), tlx_runtime::ModelError> {
+                self.0.successors(s, out)
+            }
+            fn fingerprint(&self, s: &State) -> u64 {
+                s.fp
+            }
+            fn coarse_fingerprint(&self) -> bool {
+                true
+            }
+            fn check_invariants(&self, _: &State) -> Result<Option<usize>, tlx_runtime::ModelError> {
+                Ok(None)
+            }
+            fn check_init_property(&self, _: &State) -> Result<Option<String>, tlx_runtime::ModelError> {
+                Ok(None)
+            }
+            fn constraint(&self, _: &State) -> Result<bool, tlx_runtime::ModelError> {
+                Ok(true)
+            }
+            fn action_constraint(&self, _: &State, _: &State) -> Result<bool, tlx_runtime::ModelError> {
+                Ok(true)
+            }
+            fn check_transition(&self, _: &State, _: &State) -> Result<Option<usize>, tlx_runtime::ModelError> {
+                Ok(None)
+            }
+            fn invariant_names(&self) -> &[String] {
+                self.0.invariant_names()
+            }
+            fn action_names(&self) -> &[String] {
+                self.0.action_names()
+            }
+            fn action_property_names(&self) -> &[String] {
+                self.0.action_property_names()
+            }
+            fn extra_generated(&self) -> u64 {
+                0
+            }
+            fn stop_requested(&self) -> bool {
+                false
+            }
+            fn render(&self, s: &State) -> String {
+                self.0.render(s)
+            }
+        }
+        impl tlx_runtime::AtomBits<State> for LazyTraceTier {
+            fn state(&self, _: &State, _: &[&[u64]]) -> Result<Vec<u64>, tlx_runtime::ModelError> {
+                Ok(vec![1])
+            }
+            fn action(&self, _: &State, _: &State) -> Result<Vec<u64>, tlx_runtime::ModelError> {
+                Ok(vec![0])
+            }
+        }
+        impl crate::Tier for LazyTraceTier {
+            fn base(&self) -> &tlx_eval::InterpModel {
+                &self.0
+            }
+            fn values(&self, s: &State) -> Arc<[Value]> {
+                s.vals.clone()
+            }
+            fn level(&self, s: &State) -> u32 {
+                s.level
+            }
+        }
+
+        let dir = tlx_testkit::TempDir::new("live_trace_lazy");
+        let tla = dir.write(
+            "LiveTraceLazy.tla",
+            "---- MODULE LiveTraceLazy ----\n\
+             EXTENDS Naturals\n\
+             VARIABLES x, f\n\
+             Init == x = 0 /\\ f = 0\n\
+             Flip == x = 0 /\\ x' = 1 /\\ UNCHANGED f\n\
+             Stay == x = 1 /\\ UNCHANGED <<x, f>>\n\
+             Next == Flip \\/ Stay\n\
+             Spec == Init /\\ [][Next]_x\n\
+             V == x\n\
+             Prop == [](x \\in {0, 1})\n\
+             ====\n",
+        );
+        let cfg = tlx_front::cfg::parse_cfg("SPECIFICATION Spec\nVIEW V\nPROPERTY Prop\n").unwrap();
+        let prog = tlx_sema::Program::load(&tla, &[]).unwrap();
+        let ip = tlx_eval::Interp::new(prog, cfg).unwrap();
+        let tier = LazyTraceTier(tlx_eval::InterpModel::new(ip).unwrap());
+        let view = super::TraceView::new(&tier, "Init".into(), tlx_eval::model::StateRenderOpts { use_view: false, difftrace: false });
+
+        let subset_nat = Value::LazySet(Arc::new(LazySet::Subset(Value::LazySet(Arc::new(LazySet::Nat)))));
+        let lazy_fcn = Value::LazyFcn(Arc::new(NatId));
+        for lazy_val in [subset_nat, lazy_fcn] {
+            let fresh_subset = Value::LazySet(Arc::new(LazySet::Subset(Value::LazySet(Arc::new(LazySet::Nat)))));
+            let s0 = State { vals: Arc::from([Value::Int(0), lazy_val.clone()]), level: 1, fp: 0, var_fps: None };
+            let s1 = State { vals: Arc::from([Value::Int(1), lazy_val.clone()]), level: 2, fp: 1, var_fps: None };
+            // Shared-Arc self-loop followed by distinct-Arc self-loop at x = 1.
+            let s2 = State { vals: Arc::from([Value::Int(1), lazy_val]), level: 3, fp: 1, var_fps: None };
+            let s3 = State { vals: Arc::from([Value::Int(1), fresh_subset]), level: 4, fp: 1, var_fps: None };
+            let trace = vec![(s0, None), (s1, Some(0)), (s2, Some(1)), (s3, Some(1))];
+            let res = super::check_trace(&tier, &trace, &[], &view);
+            assert!(matches!(res, super::Liveness::Holds), "expected Liveness::Holds without panic");
+        }
     }
 }

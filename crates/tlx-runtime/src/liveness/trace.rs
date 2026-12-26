@@ -57,8 +57,9 @@ fn trace_pos(c: tlx_live::Conc) -> u32 {
 }
 
 /// The states of a behavior for `tlx_live::check_trace` (concrete state:
-/// position in the behavior; graph node: fingerprint class). As TLC, steps
-/// that leave the state unchanged are left out.
+/// position in the behavior; graph node: fingerprint class). Steps that leave
+/// the state unchanged are left out when `!bits.has_effects()`, matching TLC
+/// while preserving level- or register-dependent evaluation on self-loops.
 fn trace_states<M: Model>(
     m: &M,
     bits: &(dyn AtomBits<M::State> + Sync),
@@ -69,8 +70,9 @@ fn trace_states<M: Model>(
     let mut nodes = FpMap::with_capacity(trace.len());
     let mut out = Vec::with_capacity(trace.len());
     let has_enabled_via = bits.has_rejected_action_atoms();
+    let has_effects = bits.has_effects();
     for (i, (s, a)) in trace.iter().enumerate() {
-        if i > 0 && same(&trace[i - 1].0, s) {
+        if i > 0 && !has_effects && same(&trace[i - 1].0, s) {
             continue;
         }
         let n = nodes.len() as u32;
@@ -117,15 +119,25 @@ mod tests {
 
     struct SpyModel {
         has_enabled_via: bool,
+        has_effects: bool,
         calls: Mutex<Vec<Call>>,
         fail_action: Option<(u32, u32, ErrorKind)>,
         fail_rejected: Option<(u32, u32, ErrorKind)>,
         fail_state: Option<(u32, ErrorKind)>,
+        fail_state_on_call: Option<(usize, ErrorKind)>,
     }
 
     impl SpyModel {
         fn new(has_enabled_via: bool) -> Self {
-            Self { has_enabled_via, calls: Mutex::new(Vec::new()), fail_action: None, fail_rejected: None, fail_state: None }
+            Self {
+                has_enabled_via,
+                has_effects: false,
+                calls: Mutex::new(Vec::new()),
+                fail_action: None,
+                fail_rejected: None,
+                fail_state: None,
+                fail_state_on_call: None,
+            }
         }
 
         fn calls(&self) -> Vec<Call> {
@@ -199,7 +211,16 @@ mod tests {
 
     impl AtomBits<u32> for SpyModel {
         fn state(&self, s: &u32, _out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
-            self.calls.lock().unwrap().push(Call::StateIn(*s));
+            let state_calls = {
+                let mut log = self.calls.lock().unwrap();
+                log.push(Call::StateIn(*s));
+                log.iter().filter(|c| matches!(c, Call::StateIn(_))).count()
+            };
+            if let Some((nth, kind)) = self.fail_state_on_call {
+                if state_calls == nth {
+                    return Err(ModelError::of_kind(kind, format!("state fail call #{nth}")));
+                }
+            }
             if let Some((at, kind)) = self.fail_state {
                 if at == *s {
                     return Err(ModelError::of_kind(kind, format!("state fail {s}")));
@@ -250,6 +271,10 @@ mod tests {
 
         fn has_rejected_action_atoms(&self) -> bool {
             self.has_enabled_via
+        }
+
+        fn has_effects(&self) -> bool {
+            self.has_effects
         }
     }
 
@@ -306,5 +331,23 @@ mod tests {
             let err = trace_states(&m, &m, &trace, &succs, &|a, b| a == b).unwrap_err();
             assert_eq!(err.kind, kind);
         }
+    }
+
+    #[test]
+    fn trace_states_evaluates_self_loops_when_has_effects() {
+        let trace = vec![(1, None), (1, Some(0)), (1, Some(0))];
+
+        // Pure atoms still skip unchanged self-loops.
+        let pure = SpyModel::new(false);
+        let states = trace_states(&pure, &pure, &trace, &[], &|a, b| a == b).unwrap();
+        assert_eq!(states.len(), 1);
+        assert_eq!(pure.calls(), vec![Call::ActionIn(1, 1), Call::StateIn(1)]);
+
+        // Effectful atoms evaluate every self-loop step and surface step-3 errors.
+        let mut eff = SpyModel::new(false);
+        eff.has_effects = true;
+        eff.fail_state_on_call = Some((3, ErrorKind::General));
+        let err = trace_states(&eff, &eff, &trace, &[], &|a, b| a == b).unwrap_err();
+        assert!(err.message.contains("state fail call #3"), "unexpected error: {}", err.message);
     }
 }

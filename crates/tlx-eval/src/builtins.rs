@@ -759,7 +759,7 @@ impl Interp {
                 }
             }
         }
-        if last.as_deref() != Some(&cur[..]) {
+        if !last.as_deref().is_some_and(|prev| tlx_value::states_structurally_same(prev, &cur)) {
             // (In simulation, the action producing the state checked.)
             let a = match tlx_runtime::live::current_action() {
                 Some(tlx_runtime::CurrentAction::Action(a)) => Some(a),
@@ -901,7 +901,15 @@ impl Interp {
             children: tlx_base::hash::FxSet<usize>,
         }
         // A1) Each node's lines, nodes in order of first appearance.
-        let mut lines_of: Vec<(Value, Vec<usize>)> = Vec::new();
+        let mut lines_of: Vec<(tlx_value::HashKey, Vec<usize>)> = Vec::new();
+        let find_node = |lines_of: &[(tlx_value::HashKey, Vec<usize>)], target: &Value| -> EResult<Option<usize>> {
+            for (idx, (n, _)) in lines_of.iter().enumerate() {
+                if tlx_value::order::eq_tlc(n.as_value(), target).map_err(|e| EvalError::from(e).with_span(span))? {
+                    return Ok(Some(idx));
+                }
+            }
+            Ok(None)
+        };
         let mut gs: Vec<Line> = Vec::with_capacity(lines.len());
         for l in lines.iter() {
             let id = self.apply_opval_values(&node, vec![l.clone()], cx, span)?;
@@ -909,11 +917,12 @@ impl Interp {
             let time = ops::apply(&vc, &id)?;
             let dom = self.apply_opval_values(&domain, vec![vc.clone()], cx, span)?;
             let hosts = ops::enumerate_normalized(&dom)?;
+            let id_key = tlx_value::HashKey::try_new(&id).map_err(|e| EvalError::from(e).with_span(span))?;
             let g = gs.len();
             gs.push(Line { clock: vc, time, hosts, parents: Default::default(), children: Default::default() });
-            match lines_of.iter_mut().find(|(n, _)| *n == id) {
-                Some((_, ls)) => ls.push(g),
-                None => lines_of.push((id, vec![g])),
+            match find_node(&lines_of, id_key.as_value())? {
+                Some(idx) => lines_of[idx].1.push(g),
+                None => lines_of.push((id_key, vec![g])),
             }
         }
         // A2) Each node's lines by its own clock entry (a stable sort;
@@ -931,15 +940,12 @@ impl Interp {
         }
         // B) The parents of each line: for each node, the latest clock entry
         // of every other node seen so far along its lines.
-        for (host, ls) in &lines_of {
+        for (me, (_, ls)) in lines_of.iter().enumerate() {
             let mut global: Vec<i64> = vec![0; lines_of.len()];
-            let me = lines_of.iter().position(|(n, _)| n == host).expect("a node");
             for &g in ls {
                 global[me] = int(&gs[g].time)?;
                 for other in gs[g].hosts.clone() {
-                    let o = lines_of
-                        .iter()
-                        .position(|(n, _)| *n == other)
+                    let o = find_node(&lines_of, &other)?
                         .ok_or_else(|| missing(&format!("the clock domain names {other}, which has no line in the log")))?;
                     let t = int(&ops::apply(&gs[g].clock, &other)?)?;
                     if global[o] < t {
@@ -953,7 +959,7 @@ impl Interp {
             }
         }
         // C) Take the nodes' first lines without parents, pass after pass.
-        let hashes: Option<Vec<i32>> = lines_of.iter().map(|(n, _)| crate::java_order::tlc_hash_code(n)).collect();
+        let hashes: Option<Vec<i32>> = lines_of.iter().map(|(n, _)| crate::java_order::tlc_hash_code(n.as_value())).collect();
         let order = match hashes {
             Some(hs) => crate::java_order::hash_map_order(&hs),
             None => (0..lines_of.len()).collect(),
@@ -1362,5 +1368,50 @@ mod tests {
             cache.insert(k, &Value::Int(i as i64));
         }
         assert_eq!(cache.0.read().unwrap().len(), 1, "exceeding MAX_INPUT_ENTRIES clears before insert");
+    }
+
+    #[test]
+    fn trace_with_non_enumerable_lazy_values_never_panics() {
+        use tlx_runtime::live::{with_path, CurrentPath, PathNode};
+        use tlx_value::{LazyFcn, LazySet};
+
+        #[derive(Debug)]
+        struct NatId;
+        impl LazyFcn for NatId {
+            fn apply(&self, arg: &Value) -> tlx_value::Result<Value> {
+                Ok(arg.clone())
+            }
+            fn domain(&self) -> tlx_value::Result<Value> {
+                Ok(Value::LazySet(Arc::new(LazySet::Nat)))
+            }
+        }
+
+        let dir = tlx_testkit::TempDir::new("trace_lazy");
+        let path = dir.write(
+            "TraceLazy.tla",
+            "---- MODULE TraceLazy ----\nEXTENDS Naturals, TLCExt\nVARIABLES x, f\nInit == x = 0 /\\ f = 0\nNext == UNCHANGED <<x, f>>\nT == Trace\n====\n",
+        );
+        let prog = tlx_sema::Program::load(&path, &[]).unwrap();
+        let ip = Interp::new(prog, Default::default()).unwrap();
+        let def = ip.prog.defs.iter().find(|d| &*d.name == "T").unwrap();
+        let tlx_sema::hir::DefKind::Op(expr) = &def.kind else { unreachable!() };
+
+        let subset_nat = Value::LazySet(Arc::new(LazySet::Subset(Value::LazySet(Arc::new(LazySet::Nat)))));
+        let lazy_fcn = Value::LazyFcn(Arc::new(NatId));
+        for lazy_val in [subset_nat, lazy_fcn] {
+            let vals: Arc<[Value]> = Arc::from(vec![Value::Int(0), lazy_val.clone()]);
+            let path = Arc::new(PathNode { values: vals.clone(), action: None, parent: None });
+            let out = with_path(Some(CurrentPath::Known(path)), || ip.eval(expr, &Env::default(), &Ctx::state(&vals, 1))).unwrap();
+            let Value::Tuple(entries) = out else { panic!("expected Trace tuple, got {out}") };
+            assert_eq!(entries.len(), 1, "shared lazy state must not be duplicated in Trace");
+
+            // Distinct lazy Arcs in path vs current state must not panic either.
+            let fresh_subset = Value::LazySet(Arc::new(LazySet::Subset(Value::LazySet(Arc::new(LazySet::Nat)))));
+            let cur: Arc<[Value]> = Arc::from(vec![Value::Int(0), fresh_subset]);
+            let path = Arc::new(PathNode { values: vals, action: None, parent: None });
+            let out = with_path(Some(CurrentPath::Known(path)), || ip.eval(expr, &Env::default(), &Ctx::state(&cur, 2))).unwrap();
+            let Value::Tuple(entries) = out else { panic!("expected Trace tuple, got {out}") };
+            assert_eq!(entries.len(), 2);
+        }
     }
 }

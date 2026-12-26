@@ -28,24 +28,36 @@ impl Interp {
             return Err(EvalError::at(format!("Attempted to check if the non-enumerable value\n{set}\nis element of\nSUBSET {set}"), span));
         }
         let mut rest = ops::enumerate_normalized(&set)?;
-        let mut order = Vec::with_capacity(rest.len());
+        let mut fxs = Vec::with_capacity(rest.len());
         if self.chooses_first(&choose) {
             // `CHOOSE x \in s : TRUE` picks the first element of `s` in TLC's
             // normalized order, and `s \ {x}` keeps that order: the elements
             // are taken in sorted order (linear, instead of a set difference
-            // and a CHOOSE per element).
-            order = std::mem::take(&mut rest);
-        }
-        while !rest.is_empty() {
-            let x = self.apply_opval_values(&choose, vec![Value::set_from(rest.clone())?], cx, span)?;
-            let Some(i) = rest.iter().position(|e| *e == x) else {
-                return Err(EvalError::at(format!("MapThenFoldSet: choose returned {x}, which is not in the set"), span));
-            };
-            order.push(rest.remove(i));
+            // and a CHOOSE per element), evaluating `f(x)` forward to match
+            // `Folds.tla`'s `op(f(x), iter[s \ {x}])`.
+            for x in rest {
+                fxs.push(self.apply_opval_values(&f, vec![x], cx, span)?);
+            }
+        } else {
+            while !rest.is_empty() {
+                let cur = Value::Set(Arc::from(rest.as_slice()));
+                let x = self.apply_opval_values(&choose, vec![cur], cx, span)?;
+                let fx = self.apply_opval_values(&f, vec![x.clone()], cx, span)?;
+                let mut next_rest = Vec::with_capacity(rest.len());
+                for e in &rest {
+                    if !tlx_value::order::eq_tlc(e, &x).map_err(|err| EvalError::from(err).with_span(span))? {
+                        next_rest.push(e.clone());
+                    }
+                }
+                if next_rest.len() == rest.len() {
+                    return Err(EvalError::at(format!("MapThenFoldSet: choose returned {x}, which is not in the set"), span));
+                }
+                rest = next_rest;
+                fxs.push(fx);
+            }
         }
         let mut acc = base;
-        for x in order.into_iter().rev() {
-            let fx = self.apply_opval_values(&f, vec![x], cx, span)?;
+        for fx in fxs.into_iter().rev() {
             acc = self.apply_opval_values(&op, vec![fx, acc], cx, span)?;
         }
         Ok(acc)

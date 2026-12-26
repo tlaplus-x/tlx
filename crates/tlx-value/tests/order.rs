@@ -401,3 +401,72 @@ fn function_domain_kind_matrix_uses_tlc_comparison() {
     }
     assert!(ok_pairs > 0 && err_pairs > 0);
 }
+
+#[test]
+fn non_enumerable_lazy_values_return_clean_errors_and_safe_state_equality() {
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+    use tlx_value::fingerprint::fingerprint;
+    use tlx_value::order::try_total_cmp;
+    use tlx_value::{states_structurally_same, HashKey, LazySet};
+
+    let nat = Value::LazySet(Arc::new(LazySet::Nat));
+    let subset_nat = Value::LazySet(Arc::new(LazySet::Subset(nat.clone())));
+    let fcn_set_nat = Value::LazySet(Arc::new(LazySet::FcnSet(nat.clone(), ints(&[0]))));
+    let subset_31 = Value::LazySet(Arc::new(LazySet::Subset(ops::interval(1, 31))));
+    let lazy_fcn_nat = scale(nat.clone(), 1);
+    let seq_subset_nat = Value::LazySet(Arc::new(LazySet::Seq(subset_nat.clone())));
+    let oversized_iv = ops::interval(0, i32::MAX as i64);
+
+    // Non-enumerable sets/functions error deterministically without panicking.
+    for (label, v) in [
+        ("SUBSET Nat", &subset_nat),
+        ("[Nat -> {0}]", &fcn_set_nat),
+        ("SUBSET (1..31)", &subset_31),
+        ("[n \\in Nat |-> n]", &lazy_fcn_nat),
+        ("Seq(SUBSET Nat)", &seq_subset_nat),
+    ] {
+        assert!(try_total_cmp(v, v).is_err(), "try_total_cmp self should err for {label}");
+        assert!(fingerprint(v).is_err(), "fingerprint should err for {label}");
+        assert!(HashKey::try_new(v).is_err(), "HashKey::try_new should err for {label}");
+    }
+    // Cross-kind total order still succeeds without forcing non-enumerable sets/fcns.
+    assert_eq!(try_total_cmp(&int(1), &subset_nat).unwrap(), Ordering::Less);
+    assert_eq!(try_total_cmp(&subset_nat, &s("a")).unwrap(), Ordering::Greater);
+    assert_eq!(try_total_cmp(&subset_nat, &lazy_fcn_nat).unwrap(), Ordering::Less);
+    assert_eq!(try_total_cmp(&nat, &subset_nat).unwrap(), Ordering::Greater);
+    assert!(try_total_cmp(&subset_nat, &ints(&[1])).is_err());
+    assert!(try_total_cmp(&fcn_set_nat, &ints(&[1])).is_err());
+    assert!(try_total_cmp(&subset_31, &ints(&[1])).is_err());
+    assert!(try_total_cmp(&lazy_fcn_nat, &tup(vec![int(1)])).is_err());
+    assert!(HashKey::try_new(&oversized_iv).is_err());
+
+    // Validated HashKey accepts finite lazy sets/functions, intervals, and builtins.
+    let mut hset: HashSet<HashKey> = HashSet::new();
+    let mut bset: BTreeSet<HashKey> = BTreeSet::new();
+    let k_iv = HashKey::try_new(&ops::interval(1, 3)).unwrap();
+    let k_set = HashKey::try_new(&ints(&[1, 2, 3])).unwrap();
+    let k_sub = HashKey::try_new(&ops::powerset(&ints(&[1, 2])).unwrap()).unwrap();
+    let k_lf = HashKey::try_new(&scale(ops::interval(1, 2), 2)).unwrap();
+    let k_nat = HashKey::try_new(&nat).unwrap();
+    let k_seq_nat = HashKey::try_new(&Value::LazySet(Arc::new(LazySet::Seq(nat.clone())))).unwrap();
+    assert_eq!(k_iv, k_set);
+    assert_eq!(k_lf.as_value(), &tup(vec![int(2), int(4)]));
+    assert_eq!(k_sub.clone().into_inner(), ops::powerset(&ints(&[1, 2])).unwrap().normalize().unwrap());
+    for k in [k_iv, k_set, k_sub, k_lf, k_nat, k_seq_nat] {
+        hset.insert(k.clone());
+        bset.insert(k);
+    }
+    assert_eq!(hset.len(), 5);
+    assert_eq!(bset.len(), 5);
+
+    // Non-panicking structural state comparison.
+    let s1 = [int(0), subset_nat.clone(), lazy_fcn_nat.clone()];
+    let s2 = [int(0), subset_nat.clone(), lazy_fcn_nat.clone()];
+    let s_fresh = [int(0), Value::LazySet(Arc::new(LazySet::Subset(nat.clone()))), scale(nat, 1)];
+    assert!(states_structurally_same(&s1, &s2));
+    assert!(!states_structurally_same(&s1, &s_fresh));
+    assert!(!states_structurally_same(&[int(0)], &[int(0), int(1)]));
+    assert!(!states_structurally_same(&[int(1)], &[s("a")]));
+    assert!(states_structurally_same(&[ops::interval(1, 3)], &[ints(&[1, 2, 3])]));
+}

@@ -517,3 +517,277 @@ Con == x = 1
         }
     }
 }
+
+#[test]
+fn map_then_fold_set_lazy_errors_type_mismatch_and_eval_order() {
+    // 1. Non-enumerable lazy values returned by `choose`, incomparable types
+    //    matching `s \ {"bad"}`, and comparable absent values all produce clean
+    //    evaluation errors (exit 255, zero panics).
+    let err_cases: &[(&str, &str, &str)] = &[
+        (
+            "FoldSubsetNat",
+            "MapThenFoldSet(LAMBDA a, b : a, 0, LAMBDA x : x, LAMBDA s : SUBSET Nat, {1, 2})",
+            "Attempted to check equality of integer",
+        ),
+        ("FoldSubsetNatOfSets", "MapThenFoldSet(LAMBDA a, b : a, 0, LAMBDA x : x, LAMBDA s : SUBSET Nat, {{1}, {2}})", "Nat"),
+        (
+            "FoldLazyFcn",
+            "MapThenFoldSet(LAMBDA a, b : a, 0, LAMBDA x : x, LAMBDA s : [n \\in Nat |-> n], {1, 2})",
+            "Attempted to check equality of integer",
+        ),
+        (
+            "FoldTypeMismatch",
+            "MapThenFoldSet(LAMBDA a, b : a, 0, LAMBDA x : x, LAMBDA s : \"bad\", {1})",
+            "Attempted to check equality of integer 1 with non-integer",
+        ),
+        ("FoldAbsent", "MapThenFoldSet(LAMBDA a, b : a, 0, LAMBDA x : x, LAMBDA s : 99, {1, 2})", "not in the set"),
+    ];
+    for (name, expr, want_substr) in err_cases {
+        let tla = format!(
+            "---- MODULE {name} ----\n\
+             EXTENDS Naturals, Folds\n\
+             VARIABLE res\n\
+             Init == res = {expr}\n\
+             Next == UNCHANGED res\n\
+             ====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\n";
+        let dir = write_spec(name, &tla, cfg);
+        for (mode_name, mode_args, env) in MODES {
+            let mut args: Vec<&str> = mode_args.to_vec();
+            args.extend_from_slice(&["-workers", "1"]);
+            let (code, out) = run(&dir, name, &args, env);
+            assert_eq!(code, 75, "{name} [{mode_name}] expected exit 75:\n{out}");
+            assert!(!out.contains("panicked"), "{name} [{mode_name}] panicked:\n{out}");
+            assert!(out.contains(want_substr), "{name} [{mode_name}] missing {want_substr:?}:\n{out}");
+        }
+    }
+
+    // 2. Evaluation order matches `Folds.tla` (`LET x == choose(s) IN op(f(x), iter[s \ {x}])`):
+    //    `f(x)` runs BEFORE recursing into `choose(s \ {x})`, across 2- and 3-element sets.
+    for (name, set_lit, fail_choose_guard) in [
+        ("FoldOrderFail2", "{1, 2}", "IF s = {2} THEN 1 \\div 0 ELSE 1"),
+        ("FoldOrderFail3", "{1, 2, 3}", "IF s = {2, 3} THEN 1 \\div 0 ELSE 1"),
+    ] {
+        // `f(1)` raises an addition type error before `choose` runs on the reduced set (which would divide by zero).
+        let tla = format!(
+            "---- MODULE {name} ----\n\
+             EXTENDS Integers, Folds\n\
+             VARIABLE res\n\
+             Choose(s) == {fail_choose_guard}\n\
+             F(v) == IF v = 1 THEN \"bad\" + 1 ELSE v\n\
+             Init == res = MapThenFoldSet(LAMBDA a, b : a + b, 0, F, Choose, {set_lit})\n\
+             Next == UNCHANGED res\n\
+             ====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\n";
+        let dir = write_spec(name, &tla, cfg);
+        for (mode_name, mode_args, env) in MODES {
+            let mut args: Vec<&str> = mode_args.to_vec();
+            args.extend_from_slice(&["-workers", "1"]);
+            let (code, out) = run(&dir, name, &args, env);
+            assert_eq!(code, 75, "{name} [{mode_name}] expected exit 75:\n{out}");
+            assert!(!out.contains("The second argument of \\div is 0"), "{name} [{mode_name}] ran later choose before f(x):\n{out}");
+        }
+    }
+
+    // 3. Print order interleaves `choose(cur)` then `f(x)` per step before folding `op` right-to-left.
+    for (name, set_lit, want_seq) in [
+        ("FoldOrderPrint2", "{1, 2}", &["\"c\"  1", "\"f\"  1", "\"c\"  2", "\"f\"  2"][..]),
+        ("FoldOrderPrint3", "{1, 2, 3}", &["\"c\"  1", "\"f\"  1", "\"c\"  2", "\"f\"  2", "\"c\"  3", "\"f\"  3"][..]),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\n\
+             EXTENDS Integers, Folds, TLC\n\
+             VARIABLE res\n\
+             Choose(s) == LET m == CHOOSE e \\in s : \\A y \\in s : e <= y IN Print(\"c\", m)\n\
+             F(v) == Print(\"f\", v)\n\
+             Init == res = MapThenFoldSet(LAMBDA a, b : a + b, 0, F, Choose, {set_lit})\n\
+             Next == UNCHANGED res\n\
+             ====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\n";
+        let dir = write_spec(name, &tla, cfg);
+        for (mode_name, mode_args, env) in MODES {
+            let mut args: Vec<&str> = mode_args.to_vec();
+            args.extend_from_slice(&["-workers", "1"]);
+            let (code, out) = run(&dir, name, &args, env);
+            assert_eq!(code, 0, "{name} [{mode_name}] expected exit 0:\n{out}");
+            let mut cursor = 0usize;
+            for needle in want_seq {
+                let pos = out[cursor..].find(needle).unwrap_or_else(|| panic!("{name} [{mode_name}] missing {needle:?} in order:\n{out}"));
+                cursor += pos + needle.len();
+            }
+        }
+    }
+}
+
+#[test]
+fn view_with_non_view_lazy_values_never_panics_in_sim_liveness_or_trace() {
+    // 1. Oversized interval (`0..2147483647`) passes `Value::is_normal()` and
+    //    enters concrete states under `VIEW V == x`; transitioning `(0, 0..2^31-1)`
+    //    -> `(0, {0})` exercises `states_structurally_same` in both
+    //    `live::check_trace` (`-simulate`/`-generate`) and `Interp::trace` (BFS),
+    //    where `Value::eq` previously panicked on `interval_len`.
+    let iv_tla = "\
+---- MODULE ViewOversizedIv ----
+EXTENDS Naturals, Sequences, TLCExt
+VARIABLES f, x, step
+Init == f = 0..2147483647 /\\ x = 0 /\\ step = 0
+Swap == step = 0 /\\ x' = 0 /\\ step' = 1 /\\ f' = {0}
+Advance == step = 1 /\\ x' = 1 /\\ step' = 2 /\\ UNCHANGED f
+Stay == step = 2 /\\ UNCHANGED <<f, x, step>>
+Next == Swap \\/ Advance \\/ Stay
+Spec == Init /\\ [][Next]_<<x, step>> /\\ WF_<<x, step>>(Swap) /\\ WF_<<x, step>>(Advance)
+V == x
+Prop == <>[](x = 1)
+Inv == Len(Trace) >= 1
+====
+";
+    let iv_sim_dir = write_spec("ViewOversizedIv", iv_tla, "SPECIFICATION Spec\nVIEW V\nPROPERTY Prop\n");
+    let iv_trace_dir = write_spec("ViewOversizedIv", iv_tla, "SPECIFICATION Spec\nVIEW V\nINVARIANT Inv\n");
+    for (mode_name, mode_args, env) in MODES {
+        let mut sim_args: Vec<&str> = mode_args.to_vec();
+        sim_args.extend_from_slice(&["-workers", "1", "-simulate", "num=5", "-depth", "10", "-seed", "1"]);
+        let (code, out) = run(&iv_sim_dir, "ViewOversizedIv", &sim_args, env);
+        assert_eq!(code, 0, "ViewOversizedIv sim [{mode_name}] failed:\n{out}");
+        assert!(!out.contains("panicked"), "ViewOversizedIv sim [{mode_name}] panicked:\n{out}");
+
+        let mut bfs_args: Vec<&str> = mode_args.to_vec();
+        bfs_args.extend_from_slice(&["-workers", "1"]);
+        let (code, out) = run(&iv_trace_dir, "ViewOversizedIv", &bfs_args, env);
+        assert_eq!(code, 0, "ViewOversizedIv trace [{mode_name}] failed:\n{out}");
+        assert!(!out.contains("panicked"), "ViewOversizedIv trace [{mode_name}] panicked:\n{out}");
+    }
+    let (code, out) =
+        run(&iv_sim_dir, "ViewOversizedIv", &["-tlc", "-interp", "-workers", "1", "-generate", "num=5", "-depth", "10", "-seed", "1"], &[]);
+    assert_eq!(code, 0, "ViewOversizedIv -generate [-tlc -interp] failed:\n{out}");
+
+    // 2. Non-enumerable lazy sets/functions (`SUBSET Nat`, `[n \in Nat |-> n]`)
+    //    in non-VIEW variables currently fail cleanly during state normalization
+    //    in `Init` (`InterpModel::to_state` / `ValueStore::freeze`) with exit
+    //    255 in `-simulate` and exit 75 in BFS, never panicking.
+    for (name, init_f) in [("ViewSubsetNat", "SUBSET Nat"), ("ViewLazyFcn", "[n \\in Nat |-> n]")] {
+        let tla = format!(
+            "---- MODULE {name} ----\n\
+             EXTENDS Naturals, Sequences, TLCExt\n\
+             VARIABLES x, f\n\
+             Init == x = 0 /\\ f = {init_f}\n\
+             Flip == x = 0 /\\ x' = 1 /\\ UNCHANGED f\n\
+             Stay == x = 1 /\\ UNCHANGED <<x, f>>\n\
+             Next == Flip \\/ Stay\n\
+             Spec == Init /\\ [][Next]_<<x, f>> /\\ WF_<<x, f>>(Flip)\n\
+             V == x\n\
+             Prop == <>[](x = 1)\n\
+             Inv == Len(Trace) >= 1\n\
+             ====\n"
+        );
+        let sim_dir = write_spec(name, &tla, "SPECIFICATION Spec\nVIEW V\nPROPERTY Prop\n");
+        let trace_dir = write_spec(name, &tla, "SPECIFICATION Spec\nVIEW V\nINVARIANT Inv\n");
+
+        for (mode_name, mode_args, env) in MODES {
+            let mut sim_args: Vec<&str> = mode_args.to_vec();
+            sim_args.extend_from_slice(&["-workers", "1", "-simulate", "num=5", "-depth", "10", "-seed", "1"]);
+            let (code, out) = run(&sim_dir, name, &sim_args, env);
+            assert_eq!(code, 255, "{name} sim [{mode_name}] expected clean Init normalization error (exit 255):\n{out}");
+            assert!(out.contains("Nat"), "{name} sim [{mode_name}] missing Nat error:\n{out}");
+            assert!(!out.contains("panicked"), "{name} sim [{mode_name}] panicked:\n{out}");
+
+            let mut bfs_args: Vec<&str> = mode_args.to_vec();
+            bfs_args.extend_from_slice(&["-workers", "1"]);
+            let (code, out) = run(&trace_dir, name, &bfs_args, env);
+            assert_eq!(code, 75, "{name} trace [{mode_name}] expected clean Init normalization error (exit 75):\n{out}");
+            assert!(out.contains("Nat"), "{name} trace [{mode_name}] missing Nat error:\n{out}");
+            assert!(!out.contains("panicked"), "{name} trace [{mode_name}] panicked:\n{out}");
+        }
+    }
+}
+
+#[test]
+fn sim_self_loop_evaluates_level_dependent_temporal_atom_errors() {
+    let tla = "\
+---- MODULE SimSelfLoopLevel ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = 0
+Spec == Init /\\ [][Next]_x
+Prop == []<>(1 \\div (3 - TLCGet(\"level\")) = 0)
+====
+";
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let dir = write_spec("SimSelfLoopLevel", tla, cfg);
+    for sim_flag in ["-simulate", "-generate"] {
+        for (mode_name, mode_args, env) in MODES {
+            let mut args: Vec<&str> = mode_args.to_vec();
+            args.extend_from_slice(&["-workers", "1", sim_flag, "num=1", "-depth", "5", "-seed", "1"]);
+            let (code, out) = run(&dir, "SimSelfLoopLevel", &args, env);
+            assert_eq!(code, 255, "SimSelfLoopLevel {sim_flag} [{mode_name}] expected exit 255:\n{out}");
+            assert!(
+                out.contains("The second argument of \\div is 0"),
+                "SimSelfLoopLevel {sim_flag} [{mode_name}] missing div-by-zero:\n{out}"
+            );
+        }
+    }
+}
+
+#[test]
+fn causal_order_rejects_non_enumerable_and_incomparable_node_ids_without_panicking() {
+    let err_cases: &[(&str, &str, &str)] = &[
+        (
+            "CausalSubsetNatSingle",
+            "CausalOrder(<<[n |-> SUBSET Nat, vc |-> [k \\in {SUBSET Nat} |-> 1]]>>, LAMBDA l : l.vc, LAMBDA l : l.n, LAMBDA vc : DOMAIN vc)",
+            "Nat",
+        ),
+        (
+            "CausalLazyFcnSingle",
+            "CausalOrder(<<[n |-> [i \\in Nat |-> i], vc |-> [k \\in {[i \\in Nat |-> i]} |-> 1]]>>, LAMBDA l : l.vc, LAMBDA l : l.n, LAMBDA vc : DOMAIN vc)",
+            "Nat",
+        ),
+        (
+            "CausalIncomparableNodes",
+            "CausalOrder(<<[n |-> 1, vc |-> [k \\in {1} |-> 1]], [n |-> \"a\", vc |-> [k \\in {\"a\"} |-> 1]]>>, LAMBDA l : l.vc, LAMBDA l : l.n, LAMBDA vc : DOMAIN vc)",
+            "Attempted to check equality of integer",
+        ),
+    ];
+    for (name, expr, want_substr) in err_cases {
+        let tla = format!(
+            "---- MODULE {name} ----\n\
+             EXTENDS Naturals, VectorClocks\n\
+             VARIABLE res\n\
+             Init == res = {expr}\n\
+             Next == UNCHANGED res\n\
+             ====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\n";
+        let dir = write_spec(name, &tla, cfg);
+        for (mode_name, mode_args, env) in MODES {
+            let mut args: Vec<&str> = mode_args.to_vec();
+            args.extend_from_slice(&["-workers", "1"]);
+            let (code, out) = run(&dir, name, &args, env);
+            assert_eq!(code, 75, "{name} [{mode_name}] expected exit 75:\n{out}");
+            assert!(!out.contains("panicked"), "{name} [{mode_name}] panicked:\n{out}");
+            assert!(out.contains(want_substr), "{name} [{mode_name}] missing {want_substr:?}:\n{out}");
+        }
+    }
+
+    // Valid control: equivalent interval/set node IDs (`1..2` vs `{1, 2}`) match cleanly.
+    let ok_tla = "\
+---- MODULE CausalEqSetNodes ----
+EXTENDS Naturals, Sequences, VectorClocks
+VARIABLE x
+Log == <<[n |-> 1..2, vc |-> [k \\in {1..2} |-> 1]], [n |-> {1, 2}, vc |-> [k \\in {{1, 2}} |-> 2]]>>
+Init == x = Len(CausalOrder(Log, LAMBDA l : l.vc, LAMBDA l : l.n, LAMBDA vc : DOMAIN vc))
+Next == UNCHANGED x
+Inv == x = 2
+====
+";
+    let ok_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let ok_dir = write_spec("CausalEqSetNodes", ok_tla, ok_cfg);
+    for (mode_name, mode_args, env) in MODES {
+        let mut args: Vec<&str> = mode_args.to_vec();
+        args.extend_from_slice(&["-workers", "1"]);
+        let (code, out) = run(&ok_dir, "CausalEqSetNodes", &args, env);
+        assert_eq!(code, 0, "CausalEqSetNodes [{mode_name}] expected exit 0:\n{out}");
+    }
+}
