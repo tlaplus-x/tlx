@@ -61,6 +61,15 @@ pub(super) enum Kind {
     Builtin,
 }
 
+/// A named label declared inside a definition, theorem, or proof step body,
+/// together with any labels nested directly inside it.
+#[derive(Clone)]
+pub(super) struct LabelInfo {
+    pub(super) name: Arc<str>,
+    pub(super) arity: usize,
+    pub(super) children: Arc<[LabelInfo]>,
+}
+
 #[derive(Clone)]
 pub(super) struct Entry {
     pub(super) origin: Origin,
@@ -74,6 +83,9 @@ pub(super) struct Entry {
     /// For a named INSTANCE: its exported definitions under qualified paths
     /// (`J!K!Op`), keyed by path segments and retaining winner visibility.
     pub(super) qualified: Option<Arc<HashMap<Vec<Arc<str>>, QualifiedSlot<Entry>>>>,
+    /// Top-level labels of a local (`Origin::Local`) definition or proof step
+    /// (module-level units read labels on demand from `Program::mods`).
+    pub(super) labels: Option<Arc<[LabelInfo]>>,
 }
 
 impl Entry {
@@ -82,7 +94,7 @@ impl Entry {
         kind(self.kind) == kind(o.kind) && self.arity == o.arity
     }
 
-    fn is_decl_entry(&self) -> bool {
+    pub(super) fn is_decl_entry(&self) -> bool {
         matches!(self.kind, Kind::Constant | Kind::Variable)
     }
 
@@ -93,7 +105,7 @@ impl Entry {
     }
 }
 
-fn qualified_label(prefix: &str, path: &[Arc<str>]) -> String {
+pub(super) fn qualified_label(prefix: &str, path: &[Arc<str>]) -> String {
     let mut label = prefix.to_string();
     for segment in path {
         label.push('!');
@@ -120,6 +132,15 @@ pub(super) struct Checker<'p> {
     pub(super) label_mark: usize,
     pub(super) label_levels: Vec<Vec<Arc<str>>>,
     label_ban: Option<&'static str>,
+    /// Whether `@` (`ast::ExprKind::At`) is currently in scope (inside an
+    /// `EXCEPT` update value).
+    in_except: bool,
+    /// Span of a chained proof-step `@` currently allowed as the unparenthesized
+    /// LHS of an infix assertion step (SANY `generateProof` `N_InfixExpr` rule).
+    pub(super) proof_at_span: Option<Span>,
+    /// Whether the checker is inside a proof, `USE`/`HIDE`, or non-unit theorem
+    /// statement that is not later resolved by `apply.rs`.
+    pub(super) in_proof: bool,
 }
 
 const NOT_IN_DEF: &str = "Label not in definition or proof step.";
@@ -142,6 +163,7 @@ fn builtin_entry(name: &str) -> Option<Entry> {
         span: Span::default(),
         module: "--TLA+ BUILTINS--".into(),
         qualified: None,
+        labels: None,
     })
 }
 
@@ -154,6 +176,7 @@ pub(super) fn op_def_entry(od: &ast::OpDef, origin: Origin, module: &Arc<str>) -
         span: od.name.span,
         module: module.clone(),
         qualified: None,
+        labels: None,
     }
 }
 
@@ -175,6 +198,7 @@ pub(super) fn fn_def_entry(fd: &ast::FnDef, origin: Origin, module: &Arc<str>) -
         span: fd.name.span,
         module: module.clone(),
         qualified: None,
+        labels: None,
     }
 }
 
@@ -184,7 +208,7 @@ fn proof_origin(m: ModIdx, j: usize) -> Origin {
 }
 
 pub(super) fn simple_entry(kind: Kind, arity: usize, span: Span, origin: Origin, module: &Arc<str>) -> Entry {
-    Entry { origin, kind, arity: Some(arity), params: vec![0; arity].into(), span, module: module.clone(), qualified: None }
+    Entry { origin, kind, arity: Some(arity), params: vec![0; arity].into(), span, module: module.clone(), qualified: None, labels: None }
 }
 
 pub(super) fn instance_entry(inst: &ast::Instance, span: Span, origin: Origin, module: &Arc<str>) -> Entry {
@@ -196,6 +220,7 @@ pub(super) fn instance_entry(inst: &ast::Instance, span: Span, origin: Origin, m
         span,
         module: module.clone(),
         qualified: None,
+        labels: None,
     }
 }
 
@@ -222,8 +247,17 @@ impl Program {
     /// Check SANY's scoping rules on modules added at or after `start_mod`
     /// (and any modules they transitively load).
     pub(super) fn check_names_from(&mut self, start_mod: usize) {
-        let mut c =
-            Checker { p: self, exports: HashMap::new(), cur_mod: 0, label_mark: 0, label_levels: Vec::new(), label_ban: Some(NOT_IN_DEF) };
+        let mut c = Checker {
+            p: self,
+            exports: HashMap::new(),
+            cur_mod: 0,
+            label_mark: 0,
+            label_levels: Vec::new(),
+            label_ban: Some(NOT_IN_DEF),
+            in_except: false,
+            proof_at_span: None,
+            in_proof: false,
+        };
         if start_mod == 0 {
             c.check_cycles();
         } else {
@@ -364,7 +398,7 @@ impl Checker<'_> {
 
     /// The definitions exported by the module instantiated by `inst`, under
     /// its qualified paths; declarations are kept as diagnostic fallbacks.
-    fn qualified_exports_of_instance(
+    pub(super) fn qualified_exports_of_instance(
         &mut self,
         m: ModIdx,
         inst: &ast::Instance,
@@ -955,6 +989,50 @@ impl Checker<'_> {
         None
     }
 
+    /// Validate that an operator argument's effective arity matches `expected`
+    /// and that it does not itself require higher-order operator parameters.
+    pub(super) fn check_op_arg_signature(
+        &mut self,
+        actual_arity: usize,
+        has_higher_order_param: bool,
+        expected: usize,
+        ctx: Option<(&str, usize)>,
+        span: Span,
+    ) {
+        if actual_arity != expected {
+            self.error(span, format!("Expected arity {expected} but found operator of arity {actual_arity}."));
+        } else if has_higher_order_param {
+            // An operator argument cannot take operator arguments.
+            if let Some((op, i)) = ctx {
+                let msg = format!("Argument number {i} to operator '{op}' \nshould be a {expected}-parameter operator.");
+                self.error(span, msg);
+            }
+        }
+    }
+
+    /// Validate argument count and operand arities for a call to resolved symbol `op`.
+    pub(super) fn check_resolved_appl(&mut self, sc: &mut NameScope, op: &Entry, label: &str, args: &[ast::Expr], span: Span) {
+        if let Some(a) = op.arity {
+            if a != args.len() && op.kind != Kind::Instance {
+                self.error(span, format!("The operator {label} requires {a} arguments."));
+            }
+        }
+        // Only user-defined operators take operator arguments
+        // (unknown before the definition of a RECURSIVE one).
+        let recursive = matches!(op.origin, Origin::Recursive(..));
+        let takes_ops = matches!(op.kind, Kind::Op);
+        for (i, a) in args.iter().enumerate() {
+            let ar = if recursive {
+                ANY
+            } else if takes_ops {
+                op.params.get(i).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            self.operand(sc, a, ar, Some((label, i + 1)));
+        }
+    }
+
     /// An argument (or substitution) in a position where an operator of
     /// arity `arity` (0: an expression; `ANY`: unknown) is expected; `ctx` is
     /// the applied operator and the argument position, for messages.
@@ -971,8 +1049,12 @@ impl Checker<'_> {
                     sc.locals.truncate(mark);
                 }
                 A::OpAppl { prefix, name, args } if args.is_empty() => {
-                    self.prefix_args(sc, prefix);
-                    self.use_name(sc, prefix.first().map_or(name, |p| &p.name));
+                    if !prefix.is_empty() && self.in_proof {
+                        self.check_qualified_proof_op_arg(sc, prefix, name, ANY, None, e.span);
+                    } else {
+                        self.prefix_args(sc, prefix);
+                        self.use_name(sc, prefix.first().map_or(name, |p| &p.name));
+                    }
                 }
                 _ => self.expr(sc, e),
             }
@@ -1005,19 +1087,16 @@ impl Checker<'_> {
                 sc.locals.truncate(mark);
             }
             A::OpAppl { prefix, name, args } if args.is_empty() => {
-                self.prefix_args(sc, prefix);
-                let first = prefix.first().map_or(name, |p| &p.name);
-                let found = self.use_name(sc, first);
-                if prefix.is_empty() {
-                    if let Some(Entry { arity: Some(a), params, kind, .. }) = found {
-                        if a != arity {
-                            self.error(e.span, format!("Expected arity {arity} but found operator of arity {a}."));
-                        } else if kind == Kind::Op && params.iter().any(|&p| p > 0) {
-                            // An operator argument cannot take operator arguments.
-                            if let Some((op, i)) = ctx {
-                                let msg = format!("Argument number {i} to operator '{op}' \nshould be a {arity}-parameter operator.");
-                                self.error(e.span, msg);
-                            }
+                if !prefix.is_empty() && self.in_proof {
+                    self.check_qualified_proof_op_arg(sc, prefix, name, arity, ctx, e.span);
+                } else {
+                    self.prefix_args(sc, prefix);
+                    let first = prefix.first().map_or(name, |p| &p.name);
+                    let found = self.use_name(sc, first);
+                    if prefix.is_empty() {
+                        if let Some(Entry { arity: Some(a), params, kind, .. }) = found {
+                            let has_ho = kind == Kind::Op && params.iter().any(|&p| p > 0);
+                            self.check_op_arg_signature(a, has_ho, arity, ctx, e.span);
                         }
                     }
                 }
@@ -1041,40 +1120,31 @@ impl Checker<'_> {
         use ast::ExprKind as A;
         let mark = sc.locals.len();
         match &*e.kind {
-            A::Num(_) | A::BigNum(_) | A::Decimal(_) | A::Str(_) | A::Bool(_) | A::At => {}
+            A::Num(_) | A::BigNum(_) | A::Decimal(_) | A::Str(_) | A::Bool(_) => {}
+            A::At => {
+                if !self.in_except && self.proof_at_span != Some(e.span) {
+                    self.error(e.span, "@ used where its meaning is not defined.".into());
+                }
+            }
             A::OpAppl { prefix, name, args } => {
-                self.prefix_args(sc, prefix);
-                let first = prefix.first().map_or(name, |p| &p.name);
-                let found = self.use_name(sc, first);
-                match found {
-                    Some(op) if prefix.is_empty() => {
-                        if let Kind::Step(Some(what)) = op.kind {
-                            self.error(e.span, format!("{what} proof step selected instead of expression."));
-                        }
-                        if let Some(a) = op.arity {
-                            if a != args.len() && op.kind != Kind::Instance {
-                                self.error(e.span, format!("The operator {} requires {a} arguments.", name.name));
+                if !prefix.is_empty() && self.in_proof {
+                    self.check_qualified_proof_appl(sc, prefix, name, args, e.span, false);
+                } else {
+                    self.prefix_args(sc, prefix);
+                    let first = prefix.first().map_or(name, |p| &p.name);
+                    let found = self.use_name(sc, first);
+                    match found {
+                        Some(op) if prefix.is_empty() => {
+                            if let Kind::Step(Some(what)) = op.kind {
+                                self.error(e.span, format!("{what} proof step selected instead of expression."));
                             }
+                            self.check_resolved_appl(sc, &op, &name.name, args, e.span);
                         }
-                        // Only user-defined operators take operator arguments
-                        // (unknown before the definition of a RECURSIVE one).
-                        let recursive = matches!(op.origin, Origin::Recursive(..));
-                        let takes_ops = matches!(op.kind, Kind::Op);
-                        for (i, a) in args.iter().enumerate() {
-                            let ar = if recursive {
-                                ANY
-                            } else if takes_ops {
-                                op.params.get(i).copied().unwrap_or(0)
-                            } else {
-                                0
-                            };
-                            self.operand(sc, a, ar, Some((&name.name, i + 1)));
-                        }
-                    }
-                    _ => {
-                        // Instance-qualified (or unknown): arities unknown here.
-                        for a in args {
-                            self.operand(sc, a, ANY, None);
+                        _ => {
+                            // Instance-qualified (or unknown): arities unknown here.
+                            for a in args {
+                                self.operand(sc, a, ANY, None);
+                            }
                         }
                     }
                 }
@@ -1177,8 +1247,10 @@ impl Checker<'_> {
                         }
                     }
                     let saved = self.label_ban;
+                    let saved_except = std::mem::replace(&mut self.in_except, true);
                     self.label_ban = Some("Labels inside EXCEPT clauses are not yet implemented.");
                     self.expr(sc, v);
+                    self.in_except = saved_except;
                     self.label_ban = saved;
                 }
             }
