@@ -846,14 +846,20 @@ impl Lowerer<'_> {
             return None;
         }
         let s = self.extensional_set_expr(&b.set, env, st);
-        let (src, ety) = self.typed_iter_in(s, true);
-        if !src.is_typed_source() {
+        let raw_s = s.clone();
+        let hir_pure = self.hir_order_insensitive_pure(f, env);
+        let init_policy = if hir_pure { sets::OrderPolicy::OrderInsensitive } else { sets::OrderPolicy::TlcOrder };
+        let mut src = self.typed_iter_policy(s, init_policy);
+        if !src.expr.is_typed_source() {
             return None;
         }
-        let t = self.iter_temp(ety, &src);
-        let (env2, check) = self.bind_elem(&b.vars, &temp_ref(ety, t), env)?;
+        let t = self.iter_temp(src.ty, &src.expr);
+        let (env2, check) = self.bind_elem(&b.vars, &temp_ref(src.ty, t), env)?;
         let esid = self.sid(elem);
         let x = self.expr_into(f, &env2, st, esid);
+        if self.expr_unwind {
+            return None;
+        }
         let x = binders::checked(check, self.coerce_enc(x, esid));
         let x = if bits {
             let probe = self.zero_enc(sid);
@@ -861,14 +867,21 @@ impl Lowerer<'_> {
         } else {
             x
         };
-        let bound = self.iter_bound(&src).map(|n| n as u64);
+        if hir_pure && !src.in_tlc_order && !self.total_filter_predicate(&x) {
+            let ord = self.typed_iter_policy(raw_s, sets::OrderPolicy::TlcOrder);
+            if !ord.expr.is_typed_source() || ord.ty != src.ty {
+                return None;
+            }
+            src = ord;
+        }
+        let bound = self.iter_bound(&src.expr).map(|n| n as u64);
         // A set former appends once per iteration (TLC's `OPCODE_soa`), before
         // deduplication: only a domain that cannot exceed `-maxSetSize` is
         // lowered, the interpreter counts the appends otherwise.
         if bound.is_none_or(|n| n as i64 > tlx_value::limits::growth_limit()) {
             return None;
         }
-        Some(self.card_checked(Expr::new(Ty::Enc(sid), ExprKind::MapSet { bind: t, set: src, elem: x, cond: None }), bound))
+        Some(self.card_checked(Expr::new(Ty::Enc(sid), ExprKind::MapSet { bind: t, set: src.expr, elem: x, cond: None }), bound))
     }
 
     /// `{x \in S : p}` built into the encoded set shape `sid` (S any typed
@@ -890,14 +903,20 @@ impl Lowerer<'_> {
             return None;
         }
         let s = self.extensional_set_expr(&bound.set, env, st);
-        let (src, ety) = self.typed_iter_in(s, true);
-        if !src.is_typed_source() {
+        let raw_s = s.clone();
+        let hir_pure = self.hir_order_insensitive_pure(pred, env);
+        let init_policy = if hir_pure { sets::OrderPolicy::OrderInsensitive } else { sets::OrderPolicy::TlcOrder };
+        let mut src = self.typed_iter_policy(s, init_policy);
+        if !src.expr.is_typed_source() {
             return None;
         }
-        let t = self.temp(ety);
-        let x = temp_ref(ety, t);
+        let t = self.temp(src.ty);
+        let x = temp_ref(src.ty, t);
         let (env2, check) = self.bind_elem(&bound.vars, &x, env)?;
         let cond = binders::checked(check, self.bool_expr(pred, &env2, st));
+        if self.expr_unwind {
+            return None;
+        }
         let esid = self.sid(elem);
         let x = self.coerce_enc(x, esid);
         let x = if bits {
@@ -906,8 +925,15 @@ impl Lowerer<'_> {
         } else {
             x
         };
-        let bound = self.iter_bound(&src).map(|n| n as u64);
-        Some(self.card_checked(Expr::new(Ty::Enc(sid), ExprKind::MapSet { bind: t, set: src, elem: x, cond: Some(cond) }), bound))
+        if hir_pure && !src.in_tlc_order && !(self.total_filter_predicate(&cond) && self.total_filter_predicate(&x)) {
+            let ord = self.typed_iter_policy(raw_s, sets::OrderPolicy::TlcOrder);
+            if !ord.expr.is_typed_source() || ord.ty != src.ty {
+                return None;
+            }
+            src = ord;
+        }
+        let bound = self.iter_bound(&src.expr).map(|n| n as u64);
+        Some(self.card_checked(Expr::new(Ty::Enc(sid), ExprKind::MapSet { bind: t, set: src.expr, elem: x, cond: Some(cond) }), bound))
     }
 
     /// Through a 0-ary definition (materialized ones are already encoded).

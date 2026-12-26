@@ -36,8 +36,9 @@ enum Step {
     Filter { keep: hir::Expr, negate: bool },
     /// `<<G(Head(s))>> \o F(..., Tail(s), ...)`: map every element.
     Map { elem: hir::Expr },
-    /// `G(Head(s)) + F(..., Tail(s), ...)` (or reversed) over the empty sum.
-    Sum { elem: hir::Expr },
+    /// `G(Head(s)) + F(..., Tail(s), ...)` (or reversed, `rec_first = true`)
+    /// over the empty sum.
+    Sum { elem: hir::Expr, rec_first: bool },
 }
 
 /// State threaded through [`Lowerer::rewrite_seq_expr`]: replaces `Head(s)` /
@@ -198,7 +199,7 @@ impl Lowerer<'_> {
                 let collect = Expr::new(out_ty, ExprKind::Collect { bind: idx, set, elem: g });
                 let_in(src_bind, collect)
             }
-            Step::Sum { elem: g } => {
+            Step::Sum { elem: g, rec_first } => {
                 if !matches!(&*empty.kind, H::Num(0)) || into.is_some() {
                     return None;
                 }
@@ -208,6 +209,9 @@ impl Lowerer<'_> {
                 let slice = Expr::new(Ty::Enc(esid), ExprKind::SeqIndex { base: src.clone(), arg: temp_ref(Ty::Int, idx), slot });
                 let (elem_ref, elem_bind) = self.share(slice);
                 let env2 = bind_elem_and_lets(&extra_env, elem_local, elem_ref, &rctx.let_defs);
+                if rec_first && self.expr_makes_strings(&g, &env2) {
+                    return None;
+                }
                 let g = self.expr(&g, &env2, st);
                 let g = self.as_int(g).ok()?;
                 let g = let_in(elem_bind, g);
@@ -583,10 +587,10 @@ fn classify(step: &hir::Expr, d: DefId, params: &[LocalId], seq_idx: usize, head
     if let H::Builtin { op: B::Plus, args } = &*step.kind {
         if let [a, b] = args.as_slice() {
             if is_self(b, d, params, seq_idx) {
-                return Some(Step::Sum { elem: a.clone() });
+                return Some(Step::Sum { elem: a.clone(), rec_first: false });
             }
             if is_self(a, d, params, seq_idx) && !matches!(&*b.kind, H::Local(l) if *l == seq_param) {
-                return Some(Step::Sum { elem: b.clone() });
+                return Some(Step::Sum { elem: b.clone(), rec_first: true });
             }
         }
     }

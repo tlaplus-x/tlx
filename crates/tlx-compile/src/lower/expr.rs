@@ -160,24 +160,37 @@ impl Lowerer<'_> {
                     return x;
                 }
                 let set = self.extensional_set_expr(set_hir, env, st);
+                let raw_set = set.clone();
                 let unique = self.unique_choice(vars, set_hir, &set, body, env);
                 if !unique {
                     if let Some(x) = self.verified_choose(vars, &set, body, env, st) {
                         return x;
                     }
                 }
-                let (set, ety) = self.typed_iter_in(set, unique);
-                let mark = self.frame.snapshot();
-                let t = self.iter_temp(ety, &set);
-                match self.bind_elem(vars, &temp_ref(ety, t), env) {
-                    Some((env2, check)) => {
-                        let b = self.with_guarded_branch(true, |this| this.bool_expr(body, &env2, st));
-                        Expr::new(ety, ExprKind::Choose { bind: t, set, body: binders::checked(check, b) })
+                let init_policy = if unique { sets::OrderPolicy::OrderInsensitive } else { sets::OrderPolicy::TlcOrder };
+                let lower_attempt = |this: &mut Self, set_expr: Expr, policy: sets::OrderPolicy| {
+                    let mark = this.frame.snapshot();
+                    let src = this.typed_iter_policy(set_expr, policy);
+                    let t = this.iter_temp(src.ty, &src.expr);
+                    let Some((env2, check)) = this.bind_elem(vars, &temp_ref(src.ty, t), env) else {
+                        this.frame.restore(mark);
+                        return Err(this.interp(e, env));
+                    };
+                    let b = this.with_guarded_branch(true, |this| this.bool_expr(body, &env2, st));
+                    Ok((mark, src, t, binders::checked(check, b)))
+                };
+                let (mark, src, t, checked_b) = match lower_attempt(self, set, init_policy) {
+                    Ok(v) => v,
+                    Err(fallback) => return fallback,
+                };
+                if unique && !src.in_tlc_order && !self.total_filter_predicate(&checked_b) {
+                    self.frame.restore(mark);
+                    match lower_attempt(self, raw_set, sets::OrderPolicy::TlcOrder) {
+                        Ok((_, src, t, checked_b)) => Expr::new(src.ty, ExprKind::Choose { bind: t, set: src.expr, body: checked_b }),
+                        Err(fallback) => fallback,
                     }
-                    None => {
-                        self.frame.restore(mark);
-                        self.interp(e, env)
-                    }
+                } else {
+                    Expr::new(src.ty, ExprKind::Choose { bind: t, set: src.expr, body: checked_b })
                 }
             }
             // A native insertion sort over an encoded sequence when the
@@ -436,107 +449,105 @@ impl Lowerer<'_> {
         }
         let (m, menv) = self.peel_call(&args[0], &uenv)?;
         let H::SetMap { expr: f, bounds: map_bounds } = &*m.kind else { return None };
-        if map_bounds.is_empty()
-            || self.hir_volatile(f, &menv, 0)
-            || self.expr_makes_strings(f, &menv)
-            || self.hir_volatile(body, env, 0)
-            || self.expr_makes_strings(body, env)
-        {
+        if map_bounds.is_empty() || !self.hir_order_insensitive_pure(f, &menv) || !self.hir_order_insensitive_pure(body, env) {
             return None;
         }
-        let prepared = self.prepare_independent_map_slots(map_bounds, &menv, st, true)?;
-        let outer_card = prepared.total_iters;
-        let map_slots = prepared.slots;
-        let lowered = prepared.lowered;
-        let upfront = prepared.upfront;
-        let env_map = prepared.env_map;
-        let (inner_out, validate_all, body_only) = self.with_guarded_branch(true, |this| {
-            if let Some(plan) = this.int_intervals(f, &env_map, st) {
-                let BoundVars::Many(ls) = &b.vars else { return None };
-                let [l] = ls.as_slice() else { return None };
-                // Every interval in `{F(p) : ...}` must fit TLC's 32-bit
-                // `interval_len` limit (`<= i32::MAX`), and `UNION` materializes
-                // the combined quantifier domain under `-maxSetSize` even when
-                // each element is a plain `Value::Interval`.
-                checked_set_op_card(&[plan.result_card], plan.result_card.and_then(|c| outer_card.checked_mul(c)), None)?;
-                let (inner, raw_bodies) = this.interval_loops(kind, *l, &plan.visit, &plan.skip, body, env, st);
-                let inner = let_in(plan.binds.iter().rev().cloned(), inner);
-                let dummy = this.temp(Ty::Int);
-                let probes: Vec<Expr> = plan
-                    .visit
-                    .iter()
-                    .chain(plan.skip.iter())
-                    .map(|(lo, hi)| {
-                        Expr::new(
-                            Ty::Bool,
-                            ExprKind::Forall {
-                                bind: dummy,
-                                set: Expr::new(Ty::Val, ExprKind::IntRange(lo.clone(), hi.clone())),
-                                body: bool_lit(true),
-                            },
-                        )
-                    })
-                    .collect();
-                let probe = wrap_quant_slots(QuantKind::Forall, &map_slots, let_in(plan.binds.into_iter().rev(), and(probes)));
-                let validate = if this.total_filter_predicate(&probe) {
-                    None
+        self.lower_independent_map_body(map_bounds, f, &menv, st, true, |this, prepared| {
+            let outer_card = prepared.total_iters;
+            let map_slots = prepared.slots;
+            let lowered = prepared.lowered;
+            let upfront = prepared.upfront;
+            let env_map = prepared.env_map;
+            let (inner_out, validate_all, body_only) = this.with_guarded_branch(true, |this| {
+                if let Some(plan) = this.int_intervals(f, &env_map, st) {
+                    let BoundVars::Many(ls) = &b.vars else { return None };
+                    let [l] = ls.as_slice() else { return None };
+                    // Every interval in `{F(p) : ...}` must fit TLC's 32-bit
+                    // `interval_len` limit (`<= i32::MAX`), and `UNION` materializes
+                    // the combined quantifier domain under `-maxSetSize` even when
+                    // each element is a plain `Value::Interval`.
+                    checked_set_op_card(&[plan.result_card], plan.result_card.and_then(|c| outer_card.checked_mul(c)), None)?;
+                    let (inner, raw_bodies) = this.interval_loops(kind, *l, &plan.visit, &plan.skip, body, env, st);
+                    let inner = let_in(plan.binds.iter().rev().cloned(), inner);
+                    let dummy = this.temp(Ty::Int);
+                    let probes: Vec<Expr> = plan
+                        .visit
+                        .iter()
+                        .chain(plan.skip.iter())
+                        .map(|(lo, hi)| {
+                            Expr::new(
+                                Ty::Bool,
+                                ExprKind::Forall {
+                                    bind: dummy,
+                                    set: Expr::new(Ty::Val, ExprKind::IntRange(lo.clone(), hi.clone())),
+                                    body: bool_lit(true),
+                                },
+                            )
+                        })
+                        .collect();
+                    let probe = wrap_quant_slots(QuantKind::Forall, &map_slots, let_in(plan.binds.into_iter().rev(), and(probes)));
+                    let validate = if this.total_filter_predicate(&probe) {
+                        None
+                    } else {
+                        let (val_slots, val_env) = this.bind_map_slots(&lowered, &menv)?;
+                        let v_plan = this.int_intervals(f, &val_env, st)?;
+                        Some(wrap_quant_slots(QuantKind::Forall, &val_slots, let_in(v_plan.binds.into_iter().rev(), bool_lit(true))))
+                    };
+                    Some((inner, validate, and(raw_bodies)))
                 } else {
-                    let (val_slots, val_env) = this.bind_map_slots(&lowered, &menv)?;
-                    let v_plan = this.int_intervals(f, &val_env, st)?;
-                    Some(wrap_quant_slots(QuantKind::Forall, &val_slots, let_in(v_plan.binds.into_iter().rev(), bool_lit(true))))
-                };
-                Some((inner, validate, and(raw_bodies)))
+                    let f_expr = this.extensional_set_expr(f, &env_map, st);
+                    let Some(Shape::Set { elem, .. }) = this.shape_of(f_expr.ty).cloned() else { return None };
+                    if !typed::shapes_comparable(&elem, &elem) {
+                        return None;
+                    }
+                    checked_set_op_card(&[], outer_card.checked_mul(this.iter_bound(&f_expr)?), None)?;
+                    let inner_src = this.typed_iter_policy(f_expr, sets::OrderPolicy::OrderInsensitive);
+                    let (inner_set, ety) = (inner_src.expr, inner_src.ty);
+                    if !inner_set.is_typed_source() {
+                        return None;
+                    }
+                    let t = this.iter_temp(ety, &inner_set);
+                    let (body_env, check) = this.bind_elem(&b.vars, &temp_ref(ety, t), env)?;
+                    let bd = binders::checked(check, this.bool_expr(body, &body_env, st));
+                    let inner_k = match kind {
+                        QuantKind::Exists => ExprKind::Exists { bind: t, set: inner_set.clone(), body: bd.clone() },
+                        QuantKind::Forall => ExprKind::Forall { bind: t, set: inner_set.clone(), body: bd.clone() },
+                    };
+                    let dummy = this.temp(ety);
+                    let probe_inner = Expr::new(Ty::Bool, ExprKind::Forall { bind: dummy, set: inner_set, body: bool_lit(true) });
+                    let probe = wrap_quant_slots(QuantKind::Forall, &map_slots, probe_inner);
+                    let validate = if this.total_filter_predicate(&probe) {
+                        None
+                    } else {
+                        let (val_slots, val_env) = this.bind_map_slots(&lowered, &menv)?;
+                        let f_val = this.extensional_set_expr(f, &val_env, st);
+                        let (_, bf) = this.share(f_val);
+                        Some(wrap_quant_slots(QuantKind::Forall, &val_slots, let_in(bf, bool_lit(true))))
+                    };
+                    Some((Expr::new(Ty::Bool, inner_k), validate, bd))
+                }
+            })?;
+            let looped = wrap_quant_slots(kind, &map_slots, inner_out);
+            // Flattening can visit elements in a different order than TLC's
+            // normalized `UNION` (or repeat overlapping elements), so require the
+            // predicate body to be provably total before accepting the flattening.
+            let body_total = if validate_all.is_none() {
+                this.total_filter_predicate(&looped)
             } else {
-                let f_expr = this.extensional_set_expr(f, &env_map, st);
-                let Some(Shape::Set { elem, .. }) = this.shape_of(f_expr.ty).cloned() else { return None };
-                if !typed::shapes_comparable(&elem, &elem) {
-                    return None;
-                }
-                checked_set_op_card(&[], outer_card.checked_mul(this.iter_bound(&f_expr)?), None)?;
-                let (inner_set, ety) = this.typed_iter_in(f_expr, true);
-                if !inner_set.is_typed_source() {
-                    return None;
-                }
-                let t = this.iter_temp(ety, &inner_set);
-                let (body_env, check) = this.bind_elem(&b.vars, &temp_ref(ety, t), env)?;
-                let bd = binders::checked(check, this.bool_expr(body, &body_env, st));
-                let inner_k = match kind {
-                    QuantKind::Exists => ExprKind::Exists { bind: t, set: inner_set.clone(), body: bd.clone() },
-                    QuantKind::Forall => ExprKind::Forall { bind: t, set: inner_set.clone(), body: bd.clone() },
-                };
-                let dummy = this.temp(ety);
-                let probe_inner = Expr::new(Ty::Bool, ExprKind::Forall { bind: dummy, set: inner_set, body: bool_lit(true) });
-                let probe = wrap_quant_slots(QuantKind::Forall, &map_slots, probe_inner);
-                let validate = if this.total_filter_predicate(&probe) {
-                    None
-                } else {
-                    let (val_slots, val_env) = this.bind_map_slots(&lowered, &menv)?;
-                    let f_val = this.extensional_set_expr(f, &val_env, st);
-                    let (_, bf) = this.share(f_val);
-                    Some(wrap_quant_slots(QuantKind::Forall, &val_slots, let_in(bf, bool_lit(true))))
-                };
-                Some((Expr::new(Ty::Bool, inner_k), validate, bd))
+                let body_probe = wrap_quant_slots(QuantKind::Forall, &map_slots, body_only);
+                this.total_filter_predicate(&body_probe)
+            };
+            if !body_total {
+                return None;
             }
-        })?;
-        let looped = wrap_quant_slots(kind, &map_slots, inner_out);
-        // Flattening can visit elements in a different order than TLC's
-        // normalized `UNION` (or repeat overlapping elements), so require the
-        // predicate body to be provably total before accepting the flattening.
-        let body_total = if validate_all.is_none() {
-            self.total_filter_predicate(&looped)
-        } else {
-            let body_probe = wrap_quant_slots(QuantKind::Forall, &map_slots, body_only);
-            self.total_filter_predicate(&body_probe)
-        };
-        if !body_total {
-            return None;
-        }
-        let guarded = match validate_all {
-            Some(v) => and(vec![v, looped]),
-            None => looped,
-        };
-        let guarded = self.guard_map_nonempty(&lowered, guarded, |_| bool_lit(kind == QuantKind::Forall));
-        Some(let_in(upfront.into_iter().rev(), guarded))
+            let f_total = validate_all.is_none();
+            let guarded = match validate_all {
+                Some(v) => and(vec![v, looped]),
+                None => looped,
+            };
+            let guarded = this.guard_map_nonempty(&lowered, guarded, |_| bool_lit(kind == QuantKind::Forall));
+            Some((let_in(upfront.into_iter().rev(), guarded), f_total))
+        })
     }
 
     /// `x \notin (the union of `skip`)` for the element expression `x`, or
@@ -682,7 +693,46 @@ impl Lowerer<'_> {
                 return Some(let_in(pw.upfront.iter().rev().cloned(), bound));
             }
         }
-        let bound_sets: Vec<(BoundVars, (Expr, Ty))> = bounds
+        let hir_pure = self.hir_order_insensitive_pure(body, env);
+        let init_policy = if hir_pure { sets::OrderPolicy::OrderInsensitive } else { sets::OrderPolicy::TlcOrder };
+        let mut retry_ordered = false;
+        let first = self.try_speculative(|this| {
+            let (bound_sets, all_in_tlc_order, no_tuple_checks) = this.build_quant_bounds(bounds, &narrow, init_policy, env, st);
+            let check_totality = hir_pure && !all_in_tlc_order;
+            let mut body_total = !check_totality;
+            let out = this.quant_loops_with(kind, bound_sets, env, |this, env2| {
+                let bd = this.with_guarded_branch(true, |this| this.bool_expr(body, env2, st));
+                if check_totality {
+                    body_total = no_tuple_checks && !this.expr_unwind && this.total_filter_predicate(&bd);
+                }
+                bd
+            })?;
+            if check_totality && !body_total {
+                retry_ordered = true;
+                return None;
+            }
+            Some(out)
+        });
+        if first.is_some() || !retry_ordered {
+            return first;
+        }
+        let (bound_sets, _, _) = self.build_quant_bounds(bounds, &narrow, sets::OrderPolicy::TlcOrder, env, st);
+        self.quant_loops_with(kind, bound_sets, env, |this, env2| this.with_guarded_branch(true, |this| this.bool_expr(body, env2, st)))
+    }
+
+    /// Build `(BoundVars, (Expr, Ty))` pairs for `bounds` using any narrowed
+    /// sources and `policy`, returning `(bound_sets, all_in_tlc_order, no_tuple_checks)`.
+    fn build_quant_bounds(
+        &mut self,
+        bounds: &[hir::Bound],
+        narrow: &[binder_narrow::BoundNarrow],
+        policy: sets::OrderPolicy,
+        env: &LEnv,
+        st: &St,
+    ) -> (Vec<(BoundVars, (Expr, Ty))>, bool, bool) {
+        let mut all_in_tlc_order = true;
+        let mut no_tuple_checks = true;
+        let bound_sets = bounds
             .iter()
             .enumerate()
             .map(|(i, b)| {
@@ -691,9 +741,14 @@ impl Lowerer<'_> {
                     Some((source, ety)) => (source.clone(), *ety),
                     None => {
                         let set = self.extensional_set_expr(&b.set, env, st);
-                        self.typed_iter_in(set, true)
+                        let src = self.typed_iter_policy(set, policy);
+                        all_in_tlc_order &= src.in_tlc_order;
+                        (src.expr, src.ty)
                     }
                 };
+                if matches!(&b.vars, BoundVars::Tuple(_)) && !matches!(self.shape_of(ety), Some(Shape::Tuple(_))) {
+                    no_tuple_checks = false;
+                }
                 let typed = match n {
                     Some(n) => n.clamp_subsets(typed),
                     None => typed,
@@ -701,7 +756,7 @@ impl Lowerer<'_> {
                 (b.vars.clone(), (typed, ety))
             })
             .collect();
-        self.quant_loops_with(kind, bound_sets, env, |this, env2| this.with_guarded_branch(true, |this| this.bool_expr(body, env2, st)))
+        (bound_sets, all_in_tlc_order, no_tuple_checks)
     }
 
     /// Build nested `Exists`/`Forall` loops over already-typed `(vars, (set, ety))`

@@ -27,6 +27,27 @@ use super::*;
 /// The largest sorted-array union shape `typed_union` widens to.
 const MAX_UNION_CARD: usize = 256;
 
+/// Iteration-order policy for [`Lowerer::typed_iter_policy`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OrderPolicy {
+    /// Preserve TLC's normalized element order (required whenever iteration
+    /// order can affect short-circuiting errors, first-error choice, volatile
+    /// side effects, or `-tlc` string-creation order).
+    TlcOrder,
+    /// Element order is unobservable: the per-element body is proven total,
+    /// non-volatile, and string-creation-free, and the aggregate result is
+    /// order-independent.
+    OrderInsensitive,
+}
+
+/// Selected iteration source together with its element type and whether the
+/// chosen source already yields elements in exact TLC order.
+pub(super) struct IterSource {
+    pub(super) expr: Expr,
+    pub(super) ty: Ty,
+    pub(super) in_tlc_order: bool,
+}
+
 /// Whether `e` was coerced natively without falling back to a boxed/encoded
 /// runtime `Convert` node (scalar `Ty::Int`/`Ty::Bool` conversions remain native).
 pub(super) fn is_native_coercion(e: &Expr) -> bool {
@@ -228,37 +249,58 @@ impl Lowerer<'_> {
     /// be encoded) yields encoded elements when the encoded order is TLC's
     /// order; otherwise elements are boxed values.
     pub(super) fn typed_iter(&mut self, set: Expr) -> (Expr, Ty) {
-        self.typed_iter_in(set, false)
+        let s = self.typed_iter_policy(set, OrderPolicy::TlcOrder);
+        (s.expr, s.ty)
     }
 
-    /// `pure`: the iteration result does not depend on the order (`\E`/`\A`
-    /// in expressions), so sets may be iterated in encoded order.
+    /// `pure`: the iteration result does not depend on the order (caller has
+    /// proven totality, non-volatility, and string-creation freedom), so sets
+    /// may be iterated in raw encoded order.
     pub(super) fn typed_iter_in(&mut self, set: Expr, pure: bool) -> (Expr, Ty) {
+        let s = self.typed_iter_policy(set, if pure { OrderPolicy::OrderInsensitive } else { OrderPolicy::TlcOrder });
+        (s.expr, s.ty)
+    }
+
+    /// Select an iteration source under `policy`, reporting whether the chosen
+    /// source already preserves TLC order (`in_tlc_order`) so callers never
+    /// duplicate source-dispatch prediction for ordered retries.
+    pub(super) fn typed_iter_policy(&mut self, set: Expr, policy: OrderPolicy) -> IterSource {
+        let pure = policy == OrderPolicy::OrderInsensitive;
         // A stored set: its elements (normalized, so TLC's order for every
         // consumer) as handles.
         if self.is_ref(set.ty) {
             let h = set.ty;
-            return (Expr::new(Ty::Val, ExprKind::RefElems(set)), h);
+            return IterSource { expr: Expr::new(Ty::Val, ExprKind::RefElems(set)), ty: h, in_tlc_order: true };
         }
         let set = self.set_operand(set);
         let set = self.strip_set_witness(set);
         if let Some(m) = self.peel_sorted_map_domain(&set) {
             if let Some((key, _, _, _, _)) = self.sorted_map_info(m.ty) {
                 let ksid = self.sid(&key);
-                if order_safe(&key) || pure {
-                    return (Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: m, plan: None }), Ty::Enc(ksid));
+                let safe = Self::elem_iter_order_safe(&key);
+                if safe || pure {
+                    return IterSource {
+                        expr: Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: m, plan: None }),
+                        ty: Ty::Enc(ksid),
+                        in_tlc_order: safe,
+                    };
                 }
                 let plan = self.order_plans.entry((key.clone(), false)).or_insert_with(|| crate::encoded_order::plan(&key)).clone();
                 if let Some(plan) = plan {
-                    return (Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: m, plan: Some(plan) }), Ty::Enc(ksid));
+                    return IterSource {
+                        expr: Expr::new(Ty::Val, ExprKind::SortedMapKeys { map: m, plan: Some(plan) }),
+                        ty: Ty::Enc(ksid),
+                        in_tlc_order: true,
+                    };
                 }
-                return (to_val(set), Ty::Val);
+                return IterSource { expr: to_val(set), ty: Ty::Val, in_tlc_order: true };
             }
         }
         if let Some(Shape::Set { elem, .. }) = self.shape_of(set.ty).cloned() {
-            if (order_safe(&elem) || pure) && !is_composite_bitset_elem(&elem) {
+            let safe = Self::elem_iter_order_safe(&elem);
+            if (safe || pure) && !is_composite_bitset_elem(&elem) {
                 let esid = self.sid(&elem);
-                return (set, Ty::Enc(esid));
+                return IterSource { expr: set, ty: Ty::Enc(esid), in_tlc_order: safe };
             }
             if !is_composite_bitset_elem(&elem) {
                 let plan = self
@@ -273,33 +315,41 @@ impl Lowerer<'_> {
                     .clone();
                 if let Some(plan) = plan {
                     let esid = self.sid(&elem);
-                    return (Expr::new(Ty::Val, ExprKind::OrderedSet { set, plan }), Ty::Enc(esid));
+                    return IterSource {
+                        expr: Expr::new(Ty::Val, ExprKind::OrderedSet { set, plan }),
+                        ty: Ty::Enc(esid),
+                        in_tlc_order: true,
+                    };
                 }
             }
-            return (to_val(set), Ty::Val);
+            return IterSource { expr: to_val(set), ty: Ty::Val, in_tlc_order: true };
         }
-        if let Some(x) = self.subsets_source(&set, pure) {
+        if let Some(x) = self.subsets_source_info(&set, pure) {
             return x;
         }
         if let ExprKind::ValOp { op: B::DotDot, args } = &*set.kind {
             if !self.ip.is_builtin_overridden(B::DotDot) {
                 if let (Ok(lo), Ok(hi)) = (self.as_int(args[0].clone()), self.as_int(args[1].clone())) {
-                    return (Expr::new(Ty::Val, ExprKind::IntRange(lo, hi)), Ty::Int);
+                    return IterSource { expr: Expr::new(Ty::Val, ExprKind::IntRange(lo, hi)), ty: Ty::Int, in_tlc_order: true };
                 }
             }
         }
         if let ExprKind::Const(v) = &*set.kind {
-            if let Some(x) = self.const_iter(v) {
-                return x;
+            if let Some((expr, ty)) = self.const_iter(v) {
+                return IterSource { expr, ty, in_tlc_order: true };
             }
         }
-        (to_val(set), Ty::Val)
+        IterSource { expr: to_val(set), ty: Ty::Val, in_tlc_order: true }
     }
 
     /// `SUBSET s` of an encoded bitset `s` as an iteration source of
     /// bitsets of `s`'s shape (in TLC's order if the encoded order of the
     /// elements is TLC's order).
     pub(super) fn subsets_source(&mut self, set: &Expr, pure: bool) -> Option<(Expr, Ty)> {
+        self.subsets_source_info(set, pure).map(|s| (s.expr, s.ty))
+    }
+
+    fn subsets_source_info(&mut self, set: &Expr, pure: bool) -> Option<IterSource> {
         let ExprKind::ValOp { op: B::Subset, args } = &*set.kind else { return None };
         if self.ip.is_builtin_overridden(B::Subset) {
             return None;
@@ -311,11 +361,16 @@ impl Lowerer<'_> {
         let base = self.set_operand(base);
         let base = self.strip_set_witness(base);
         let Some(Shape::Set { elem, .. }) = self.shape_of(base.ty).cloned() else { return None };
-        if !self.is_bitset(base.ty) || !(order_safe(&elem) || pure) {
+        let safe = Self::elem_iter_order_safe(&elem);
+        if !self.is_bitset(base.ty) || !(safe || pure) {
             return None;
         }
         let ty = base.ty;
-        Some((Expr::new(Ty::Val, ExprKind::Subsets { set: base, min_card: 0, max_card: u32::MAX }), ty))
+        Some(IterSource {
+            expr: Expr::new(Ty::Val, ExprKind::Subsets { set: base, min_card: 0, max_card: u32::MAX }),
+            ty,
+            in_tlc_order: safe,
+        })
     }
 
     /// `{x \in S : P}` over an encoded `S` (not a bitset of composites).
@@ -416,6 +471,9 @@ impl Lowerer<'_> {
             if this.expr_unwind || (lazy_domain && !this.total_filter_predicate(&p)) {
                 return None;
             }
+            if !(Self::elem_iter_order_safe(&elem) || (this.hir_order_insensitive_pure(pred, env) && this.total_filter_predicate(&p))) {
+                return this.set_filter_into(bound, pred, &elem, env, st, sid).map(|m| this.within_set_bound(m));
+            }
             let f = Expr::new(Ty::Enc(sid), ExprKind::Filter { bind: t, set, pred: p });
             // TLC's `{x \in S : P}` appends the kept elements, so the bound applies
             // to the result's size (unlike a set former, which appends per
@@ -464,20 +522,29 @@ impl Lowerer<'_> {
                 return None;
             }
             let (s, bind_s) = this.share(s);
-            let (s, ety) = this.typed_iter_in(s, true);
-            if !s.is_typed_source() {
+            let raw_s = s.clone();
+            let mut src = this.typed_iter_policy(s, OrderPolicy::OrderInsensitive);
+            if !src.expr.is_typed_source() {
                 return None;
             }
             // Construct both operands even when the left set is empty. A lazy
             // powerset/filter remains lazy; an eager finite filter must still
             // evaluate its predicate and preserve any errors or effects.
             let (tset, bind_t) = this.share(tset);
-            let x = this.temp(ety);
-            let m = this.member_lowered(temp_ref(ety, x), None, tset, env, st);
+            let x = this.temp(src.ty);
+            let m = this.member_lowered(temp_ref(src.ty, x), None, tset, env, st);
             if this.expr_unwind {
                 return None;
             }
-            let result = Expr::new(Ty::Bool, ExprKind::Forall { bind: x, set: s, body: to_bool(m) });
+            let body = to_bool(m);
+            if !src.in_tlc_order && !this.total_filter_predicate(&body) {
+                let ord = this.typed_iter_policy(raw_s, OrderPolicy::TlcOrder);
+                if !ord.expr.is_typed_source() || ord.ty != src.ty {
+                    return None;
+                }
+                src = ord;
+            }
+            let result = Expr::new(Ty::Bool, ExprKind::Forall { bind: x, set: src.expr, body });
             Some(let_in(bind_t.into_iter().chain(bind_s), result))
         })
     }
@@ -997,8 +1064,7 @@ impl Lowerer<'_> {
         }
         let (p, penv) = self.peel(arg, env)?;
         let H::SetMap { expr: f, bounds } = &*p.kind else { return None };
-        self.try_speculative(|this| {
-            let prepared = this.prepare_independent_map_slots(bounds, &penv, st, false)?;
+        self.lower_independent_map_body(bounds, f, &penv, st, false, |this, prepared| {
             let raw = this.with_guarded_branch(true, |this| match into {
                 Some(sid) => this.expr_into(f, &prepared.env_map, st, sid),
                 None => this.expr_with_mode(f, &prepared.env_map, st, mode),
@@ -1045,6 +1111,7 @@ impl Lowerer<'_> {
                     }
                 }
             };
+            let body_total = prepared.all_in_tlc_order || this.total_filter_predicate(&x);
             let folded = prepared.slots.into_iter().fold(x, |acc, (bind, set, check)| {
                 let body = binders::checked(check, acc);
                 Expr::new(Ty::Enc(sid), ExprKind::UnionFold { bind, set, body })
@@ -1052,7 +1119,7 @@ impl Lowerer<'_> {
             let guarded = this.guard_map_nonempty(&prepared.lowered, folded, |this| this.zero_enc(sid));
             let out = let_in(prepared.upfront.into_iter().rev(), guarded);
             let out = if into.is_some() { this.card_checked(out, None) } else { out };
-            Some(this.within_set_bound(out))
+            Some((this.within_set_bound(out), body_total))
         })
     }
 
@@ -1258,8 +1325,7 @@ impl Lowerer<'_> {
     /// domain iterations (multi-bound lowers to bitsets via `MapSet` + outer
     /// `UnionFold`s; single-bound also supports sorted-array sets).
     pub(super) fn typed_set_map(&mut self, f: &hir::Expr, bounds: &[hir::Bound], env: &LEnv, st: &St) -> Option<Expr> {
-        self.try_speculative(|this| {
-            let prepared = this.prepare_independent_map_slots(bounds, env, st, false)?;
+        self.lower_independent_map_body(bounds, f, env, st, false, |this, prepared| {
             let mut x = this.with_guarded_branch(true, |this| this.expr(f, &prepared.env_map, st));
             if this.expr_unwind {
                 return None;
@@ -1280,6 +1346,7 @@ impl Lowerer<'_> {
             let sid = this.sid(&Shape::Set { elem: Box::new(elem), max_card, witness: tlx_layout::SetWitness::Enumerated });
             let mut slots = prepared.slots.into_iter();
             let (t0, set0, chk0) = slots.next()?;
+            let body_total = prepared.all_in_tlc_order || this.total_filter_predicate(&x);
             let body = if this.is_bitset(Ty::Enc(sid)) {
                 let probe = this.zero_enc(sid);
                 let rank = this.bit_rank(&probe, &x, false)?;
@@ -1295,7 +1362,7 @@ impl Lowerer<'_> {
             } else {
                 return None;
             };
-            Some(let_in(prepared.upfront.into_iter().rev(), body))
+            Some((let_in(prepared.upfront.into_iter().rev(), body), body_total))
         })
     }
 
@@ -1420,8 +1487,6 @@ impl Lowerer<'_> {
         Some(self.expr(&body, &env2, st))
     }
 }
-
-use crate::encoded_order::order_safe;
 
 /// A set constructed syntactically, possibly joined with others by `\cup`
 /// (`{x} \cup S \cup T`): `expr_into` builds it in a given encoding.

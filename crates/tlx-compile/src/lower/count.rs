@@ -272,6 +272,10 @@ impl Lowerer<'_> {
     /// counting is enabled, `e` cannot assign, may branch, and evaluating it
     /// a different number of times than TLC cannot be observed.
     pub(super) fn counts_paths(&self, e: &hir::Expr, env: &LEnv, st: &St) -> bool {
-        self.count_branches && !self.may_assign(e, env, st) && self.may_branch(e, env, 0) && !self.volatile_expr(e, env)
+        self.count_branches
+            && !self.may_assign(e, env, st)
+            && self.may_branch(e, env, 0)
+            && !self.volatile_expr(e, env)
+            && !self.expr_makes_strings(e, env)
     }
 }

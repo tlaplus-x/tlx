@@ -548,3 +548,77 @@ Inv == Len(F(S)) = 2
         }
     }
 }
+
+/// Reverse sequence additive recursion `F(Tail(s)) + G(Head(s))`:
+/// - when `G` creates strings (`ToString`), declines forward `Fold` so `-tlc`
+///   evaluates `G` in reverse sequence order (`s[Len(s)]` before `s[1]`),
+///   matching TLC's `CHOOSE` string order;
+/// - when `G` is pure integer arithmetic, still compiles to `Fold` natively.
+#[test]
+fn seq_rec_reverse_sum_preserves_tlc_string_order_while_pure_folds() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
+
+    // 1. Reverse sum with `ToString` inside `G`: `F(<<10, 20>>)` evaluates
+    //    `F(<<20>>)` before `G(10)`, interning `b + 20` before `b + 10`.
+    //    Each backend run uses a fresh integer base so no prior run can seed
+    //    the global interner.
+    let make_str_src = |b: u64| {
+        module(
+            "SeqRecReverseSumStrings",
+            &format!(
+                r#"EXTENDS Integers, Sequences, TLC
+VARIABLE s
+G(v) == IF ToString({b} + v) # "" THEN v ELSE 0
+RECURSIVE F(_)
+F(seq) == IF seq = <<>> THEN 0 ELSE F(Tail(seq)) + G(Head(seq))
+Init == s = <<10, 20>>
+Next == s' = s
+Inv ==
+  /\ F(s) = 30
+  /\ (CHOOSE t \in {{ToString({b} + 10), ToString({b} + 20)}} : TRUE) = ToString({b} + 20)
+"#
+            ),
+        )
+    };
+    let mut seq_base: u64 = 83_100_000;
+    let h_str =
+        Harness::with_shapes(&make_str_src(seq_base), cfg, vec![Shape::Seq { elem: Box::new(Shape::Int { lo: 10, hi: 20 }), max_len: 2 }]);
+    seq_base += 100;
+    assert!(!all_kinds(&h_str).contains("Fold"), "reverse seq sum with ToString must not emit Fold: {:?}", all_kinds(&h_str));
+    let base_str = Arc::new(tlx_testkit::spec::load(&make_str_src(seq_base), cfg));
+    seq_base += 100;
+    base_str.ip.set_compatibility(true);
+    let irep = explore(base_str.as_ref(), &opts);
+    assert_eq!(irep.outcome, Outcome::Ok, "SeqRecReverseSumStrings interp: {:?}", irep.outcome);
+    for paranoid in [false, true] {
+        for (backend, settings) in backends(paranoid) {
+            let run_base = Arc::new(tlx_testkit::spec::load(&make_str_src(seq_base), cfg));
+            seq_base += 100;
+            run_base.ip.set_compatibility(true);
+            let em = EncModel::new(run_base, h_str.layout.clone(), vec![], &settings);
+            let got = explore(&em, &opts);
+            assert_eq!(got.outcome, Outcome::Ok, "SeqRecReverseSumStrings paranoid={paranoid} {backend}: {:?}", got.outcome);
+        }
+    }
+
+    // 2. Positive control: pure integer `F(Tail(s)) + G(Head(s))` still
+    //    compiles to `Fold` with zero host fallback.
+    let pure_src = module(
+        "SeqRecReverseSumPure",
+        r#"EXTENDS Integers, Sequences
+VARIABLE s
+G(v) == v * 2 + 1
+RECURSIVE F(_)
+F(seq) == IF seq = <<>> THEN 0 ELSE F(Tail(seq)) + G(Head(seq))
+Init == s = <<1, 2, 3>>
+Next == s' = IF Len(s) > 0 THEN Tail(s) ELSE <<1, 2, 3>>
+Inv == F(s) >= 0
+"#,
+    );
+    let h_pure = Harness::with_shapes(&pure_src, cfg, vec![Shape::Seq { elem: Box::new(Shape::Int { lo: 1, hi: 3 }), max_len: 3 }]);
+    assert!(all_kinds(&h_pure).contains("Fold"), "pure reverse seq sum must still emit Fold: {:?}", all_kinds(&h_pure));
+    assert_fully_typed_zero_host(&h_pure, "SeqRecReverseSumPure");
+    assert_native_and_agree(&h_pure, "SeqRecReverseSumPure", 6299);
+    assert_explore_all_backends_and_paranoid(&pure_src, cfg, &h_pure.layout, "SeqRecReverseSumPure");
+}

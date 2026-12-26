@@ -778,16 +778,17 @@ fn has_refinable_spine(ip: &tlx_eval::Interp, e: &hir::Expr, depth: usize) -> bo
                 && matches!(&def.kind, DefKind::Op(b) if has_refinable_spine(ip, b, depth + 1))
         }
         _ => match strict_expr_prefix(e) {
-            ExprPrefix::Single(child) | ExprPrefix::Implies(child) | ExprPrefix::Field { record: child, .. } => {
-                has_refinable_spine(ip, child, depth)
-            }
-            ExprPrefix::Builtin { op, args } if op.is_strict_value_op() || matches!(op, B::Not | B::Eq | B::Neq) => {
+            ExprPrefix::Single(child) | ExprPrefix::Field { record: child, .. } => has_refinable_spine(ip, child, depth),
+            ExprPrefix::Implies(child) if !ip.is_builtin_overridden(B::Implies) => has_refinable_spine(ip, child, depth),
+            ExprPrefix::Builtin { op, args }
+                if !ip.is_builtin_overridden(op) && (op.is_strict_value_op() || matches!(op, B::Not | B::Eq | B::Neq)) =>
+            {
                 args.iter().any(|a| has_refinable_spine(ip, a, depth))
             }
             ExprPrefix::SeqLiteral(es) => es.iter().any(|a| has_refinable_spine(ip, a, depth)),
             ExprPrefix::RecordLiteral(fs) => fs.iter().any(|(_, v)| has_refinable_spine(ip, v, depth)),
             ExprPrefix::FnApp { .. } => true,
-            ExprPrefix::Builtin { .. } | ExprPrefix::None => false,
+            ExprPrefix::Implies(_) | ExprPrefix::Builtin { .. } | ExprPrefix::None => false,
         },
     }
 }
@@ -926,10 +927,13 @@ fn walk_strict_stmt(ip: &tlx_eval::Interp, e: &hir::Expr, vars_defined: bool, el
     let ctx = StrictCtx { ip, vars_defined, eligible, known_ir: &[], keep_lazy_safe: &[] };
     match strict_stmt_entry(e) {
         StmtEntry::AndFirst(first) => walk_strict_stmt(ip, first, vars_defined, eligible, out),
-        StmtEntry::Expr(x) | StmtEntry::Implies(x) => {
+        StmtEntry::Expr(x) => {
             let _ = walk_strict_expr(&ctx, x, out, None, false, 0);
         }
-        StmtEntry::AssignOrRel { lhs, rhs, .. } => {
+        StmtEntry::Implies(x) if !ip.is_builtin_overridden(B::Implies) => {
+            let _ = walk_strict_expr(&ctx, x, out, None, false, 0);
+        }
+        StmtEntry::AssignOrRel { op, lhs, rhs } if !ip.is_builtin_overridden(op) => {
             let primed_var = vars_defined
                 && matches!(&*lhs.kind, H::Builtin { op: B::Prime, args: p } if matches!(p.first().map(|x| &*x.kind), Some(H::Var(_))));
             if primed_var {
@@ -938,10 +942,10 @@ fn walk_strict_stmt(ip: &tlx_eval::Interp, e: &hir::Expr, vars_defined: bool, el
                 let _ = walk_strict_expr(&ctx, e, out, None, false, 0);
             }
         }
-        StmtEntry::StrictBuiltin(_) => {
+        StmtEntry::StrictBuiltin(op) if !ip.is_builtin_overridden(op) => {
             let _ = walk_strict_expr(&ctx, e, out, None, false, 0);
         }
-        StmtEntry::LetBody(_) | StmtEntry::None => {}
+        StmtEntry::Implies(_) | StmtEntry::AssignOrRel { .. } | StmtEntry::StrictBuiltin(_) | StmtEntry::LetBody(_) | StmtEntry::None => {}
     }
 }
 
@@ -966,6 +970,7 @@ fn walk_strict_apply(
         }
     } else if !ip.defers_arg_errors(rd)
         && !ip.has_def_value(rd)
+        && def.builtin.is_none_or(|b| !ip.is_builtin_overridden(b))
         && def.params.len() == args.len()
         && def.params.iter().all(|p| ip.prog.locals[p.idx()].arity == 0)
     {
@@ -1103,10 +1108,12 @@ fn walk_strict_expr(
                 ExprPrefix::Field { record, .. } => {
                     let _ = walk_strict_expr(ctx, record, out, oracle.as_deref_mut(), in_keep_lazy, depth);
                 }
-                ExprPrefix::Implies(lhs) => {
+                ExprPrefix::Implies(lhs) if !ctx.ip.is_builtin_overridden(B::Implies) => {
                     let _ = walk_strict_expr(ctx, lhs, out, oracle.as_deref_mut(), in_keep_lazy, depth);
                 }
-                ExprPrefix::Builtin { op, args } if op.is_strict_value_op() || matches!(op, B::Not | B::Eq | B::Neq) => {
+                ExprPrefix::Builtin { op, args }
+                    if !ctx.ip.is_builtin_overridden(op) && (op.is_strict_value_op() || matches!(op, B::Not | B::Eq | B::Neq)) =>
+                {
                     for a in args {
                         if !walk_strict_expr(ctx, a, out, oracle.as_deref_mut(), in_keep_lazy, depth) {
                             break;
@@ -1150,7 +1157,7 @@ fn walk_strict_expr(
                         }
                     }
                 }
-                ExprPrefix::Builtin { .. } | ExprPrefix::None => {}
+                ExprPrefix::Implies(_) | ExprPrefix::Builtin { .. } | ExprPrefix::None => {}
             }
             false
         }

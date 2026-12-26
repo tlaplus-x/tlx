@@ -358,7 +358,11 @@ impl Lowerer<'_> {
 
         let outer = pre.remove(pick);
         let outer_set = outer.prelowered.clone().expect("prelowered");
-        let (iter_set, ety) = self.typed_iter_in(outer_set, true);
+        let mut src = self.typed_iter_policy(outer_set.clone(), sets::OrderPolicy::OrderInsensitive);
+        if pick == last && !src.in_tlc_order && !self.quant_fully_total(bounds, items, env, st) {
+            src = self.typed_iter_policy(outer_set, sets::OrderPolicy::TlcOrder);
+        }
+        let (iter_set, ety) = (src.expr, src.ty);
         if !self.bound_is_valid_set(&iter_set) {
             self.frame.restore(mark);
             return None;
@@ -422,7 +426,11 @@ impl Lowerer<'_> {
             return None;
         }
         let (small_ref, small_bind) = self.share(small_raw);
-        let (small_iter, small_ety) = self.typed_iter_in(small_ref.clone(), true);
+        // Sound under `OrderInsensitive`: `in_big` is verified total below, and
+        // `rest_ir` is accepted only when either `rest_ir` is total or
+        // `order_safe(&small_elem)` already holds.
+        let small_src = self.typed_iter_policy(small_ref.clone(), sets::OrderPolicy::OrderInsensitive);
+        let (small_iter, small_ety) = (small_src.expr, small_src.ty);
         if !small_iter.is_typed_source() {
             self.frame.restore(mark);
             return None;
@@ -497,16 +505,19 @@ impl Lowerer<'_> {
     /// Lower a quantifier whose domains may already have been evaluated
     /// upfront via the shared `quant_loops_with` builder in `expr.rs`.
     fn lower_prelowered_quant(&mut self, kind: QuantKind, bounds: &[OptBound], items: &[FlatItem], env: &LEnv, st: &St) -> Option<Expr> {
-        let bound_sets: Vec<(BoundVars, (Expr, Ty))> = bounds
+        let raw_sets: Vec<Expr> = bounds
             .iter()
-            .map(|b| {
-                let s = match &b.prelowered {
-                    Some(s) => s.clone(),
-                    None => self.extensional_set_expr(&b.set_hir, env, st),
-                };
-                (b.vars.clone(), self.typed_iter_in(s, true))
+            .map(|b| match &b.prelowered {
+                Some(s) => s.clone(),
+                None => self.extensional_set_expr(&b.set_hir, env, st),
             })
             .collect();
+        let mut srcs: Vec<sets::IterSource> =
+            raw_sets.iter().map(|s| self.typed_iter_policy(s.clone(), sets::OrderPolicy::OrderInsensitive)).collect();
+        if !srcs.iter().all(|s| s.in_tlc_order) && !self.items_total_under_bounds(bounds, items, env, st) {
+            srcs = raw_sets.into_iter().map(|s| self.typed_iter_policy(s, sets::OrderPolicy::TlcOrder)).collect();
+        }
+        let bound_sets: Vec<(BoundVars, (Expr, Ty))> = bounds.iter().zip(srcs).map(|(b, s)| (b.vars.clone(), (s.expr, s.ty))).collect();
         self.quant_loops_with(kind, bound_sets, env, |this, env2| {
             let body_exprs: Vec<Expr> = items.iter().map(|it| this.lower_flat_item(it, env2, st)).collect();
             match kind {
@@ -657,6 +668,7 @@ impl Lowerer<'_> {
     /// evaluated under `bounds` (run inside a temporary frame snapshot).
     fn items_total_under_bounds(&mut self, bounds: &[OptBound], items: &[FlatItem], env: &LEnv, st: &St) -> bool {
         let mark = self.frame.snapshot();
+        let prev_unwind = self.expr_unwind;
         let ok = (|| -> Option<bool> {
             let mut env2 = env.clone();
             let mut slots = Vec::new();
@@ -665,20 +677,25 @@ impl Lowerer<'_> {
                     Some(s) => s.clone(),
                     None => self.extensional_set_expr(&b.set_hir, env, st),
                 };
-                let (iter_s, ety) = self.typed_iter_in(s, true);
-                if !self.is_total_iter_source(&iter_s) {
+                let iter_src = self.typed_iter_policy(s, sets::OrderPolicy::OrderInsensitive);
+                let (iter_s, ety) = (iter_src.expr, iter_src.ty);
+                if self.expr_unwind || !self.is_total_iter_source(&iter_s) {
                     return Some(false);
                 }
                 self.push_quant_slots(&b.vars, iter_s, ety, &mut env2, &mut slots)?;
             }
             let all_ok = items.iter().all(|it| {
                 let lowered = self.lower_flat_item(it, &env2, st);
+                if self.expr_unwind {
+                    return false;
+                }
                 let probe = wrap_quant_slots(QuantKind::Forall, &slots, lowered);
                 self.total_filter_predicate(&probe)
             });
             Some(all_ok)
         })()
         .unwrap_or(false);
+        self.expr_unwind = prev_unwind;
         self.frame.restore(mark);
         ok
     }
