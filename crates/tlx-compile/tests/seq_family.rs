@@ -31,25 +31,27 @@ const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv1 Inv2\n";
 /// - `SubErr` asks for a sub-sequence past the end (`SeqSub`'s guard);
 /// - `Flt` is `SelectSeq` (`SeqFilter`);
 /// - `Write` is an in-place `EXCEPT` on a sequence (`Slice` + `ExceptIndex`
-///   + `Concat`);
+///   + `Pack`);
+/// - `Pair` builds a word-aligned tuple of sequences (`Concat`);
 /// - `Idxt` indexes a tuple (`Index`) and the sequence (`SeqIndex`);
 /// - `IdxErr` indexes one past the end (`SeqIndex`'s bound);
 /// - `Clear` empties the sequence.
 const SEQ: &str = r#"EXTENDS Naturals, Sequences
-VARIABLES q, t
-Init == q = <<>> /\ t = <<0, 0, 0>>
-Push == Len(q) < 3 /\ \E v \in 1..2 : q' = Append(q, v) /\ UNCHANGED t
-Pop == Len(q) > 0 /\ q' = Tail(q) /\ UNCHANGED t
-PopEmpty == Len(q) = 0 /\ q' = Tail(q) /\ UNCHANGED t
-Cat == Len(q) <= 1 /\ q' = q \o q /\ UNCHANGED t
-Sub == Len(q) >= 2 /\ q' = SubSeq(q, 2, Len(q)) /\ UNCHANGED t
-SubErr == q' = SubSeq(q, 2, Len(q) + 1) /\ UNCHANGED t
-Flt == q' = SelectSeq(q, LAMBDA e : e = 1) /\ UNCHANGED t
-Write == \E i \in 1..Len(q) : q' = [q EXCEPT ![i] = IF @ = 1 THEN 2 ELSE 1] /\ UNCHANGED t
-Idxt == \E i \in 1..Len(q) : t' = <<q[i], t[2], t[3]>> /\ UNCHANGED q
-IdxErr == \E i \in 1..Len(q) + 1 : t' = <<q[i], t[2], t[3]>> /\ UNCHANGED q
-Clear == q' = <<>> /\ t' = t
-Next == Push \/ Pop \/ PopEmpty \/ Cat \/ Sub \/ SubErr \/ Flt \/ Write \/ Idxt \/ IdxErr \/ Clear
+VARIABLES q, t, p
+Init == q = <<>> /\ t = <<0, 0, 0>> /\ p = << <<>>, <<>> >>
+Push == Len(q) < 3 /\ \E v \in 1..2 : q' = Append(q, v) /\ UNCHANGED <<t, p>>
+Pop == Len(q) > 0 /\ q' = Tail(q) /\ UNCHANGED <<t, p>>
+PopEmpty == Len(q) = 0 /\ q' = Tail(q) /\ UNCHANGED <<t, p>>
+Cat == Len(q) <= 1 /\ q' = q \o q /\ UNCHANGED <<t, p>>
+Sub == Len(q) >= 2 /\ q' = SubSeq(q, 2, Len(q)) /\ UNCHANGED <<t, p>>
+SubErr == q' = SubSeq(q, 2, Len(q) + 1) /\ UNCHANGED <<t, p>>
+Flt == q' = SelectSeq(q, LAMBDA e : e = 1) /\ UNCHANGED <<t, p>>
+Write == \E i \in 1..Len(q) : q' = [q EXCEPT ![i] = IF @ = 1 THEN 2 ELSE 1] /\ UNCHANGED <<t, p>>
+Pair == p' = <<q, q>> /\ UNCHANGED <<q, t>>
+Idxt == \E i \in 1..Len(q) : t' = <<q[i], t[2], t[3]>> /\ UNCHANGED <<q, p>>
+IdxErr == \E i \in 1..Len(q) + 1 : t' = <<q[i], t[2], t[3]>> /\ UNCHANGED <<q, p>>
+Clear == q' = <<>> /\ t' = t /\ p' = p
+Next == Push \/ Pop \/ PopEmpty \/ Cat \/ Sub \/ SubErr \/ Flt \/ Write \/ Pair \/ Idxt \/ IdxErr \/ Clear
 Inv1 == \A i \in 1..Len(q) : q[i] \in 1..2
 Inv2 == \A i \in 1..Len(t) : t[i] \in 0..2
 "#;

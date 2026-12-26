@@ -155,12 +155,12 @@ impl Lowerer<'_> {
                 Some(x) => x,
                 None => self.interp(e, env),
             },
-            H::Choose { vars, set: Some(set), body } if !matches!(vars, BoundVars::Many(ls) if ls.len() != 1) => {
-                if let Some(x) = self.typed_choose_fn(vars, set, body, env, st) {
+            H::Choose { vars, set: Some(set_hir), body } if !matches!(vars, BoundVars::Many(ls) if ls.len() != 1) => {
+                if let Some(x) = self.typed_choose_fn(vars, set_hir, body, env, st) {
                     return x;
                 }
-                let unique = self.unique_choice(vars, set, body);
-                let set = self.extensional_set_expr(set, env, st);
+                let set = self.extensional_set_expr(set_hir, env, st);
+                let unique = self.unique_choice(vars, set_hir, &set, body, env);
                 if !unique {
                     if let Some(x) = self.verified_choose(vars, &set, body, env, st) {
                         return x;
