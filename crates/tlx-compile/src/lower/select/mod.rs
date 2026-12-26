@@ -1010,7 +1010,8 @@ impl Lowerer<'_> {
                     let la = self.expr(a, env, st);
                     match la.ty {
                         Ty::Enc(sid)
-                            if !matches!(&*lb.kind, ExprKind::Const(_)) && self.preserves_lazy_into(b, env, self.typing.shape(sid), st) =>
+                            if !matches!(&*lb.kind, ExprKind::Const(_) | ExprKind::Fail(_))
+                                && self.preserves_lazy_into(b, env, self.typing.shape(sid), st) =>
                         {
                             let lb = self.expr_into(b, env, st, sid);
                             (la, lb)
