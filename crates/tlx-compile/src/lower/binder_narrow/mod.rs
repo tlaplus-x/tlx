@@ -280,9 +280,9 @@ impl Lowerer<'_> {
         }
     }
 
-    /// Whether `e` refers to the existential local `x` (directly or through
+    /// Whether `e` refers to the bound local `x` (directly or through
     /// call-by-name parameter thunks of an inlined helper).
-    pub(self) fn is_bound_local(&self, e: &hir::Expr, x: LocalId, env: &LEnv) -> bool {
+    pub(in crate::lower) fn is_bound_local(&self, e: &hir::Expr, x: LocalId, env: &LEnv) -> bool {
         let mut cur = e.clone();
         let mut cur_env = env.clone();
         for _ in 0..=8 {

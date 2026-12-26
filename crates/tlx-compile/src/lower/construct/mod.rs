@@ -180,6 +180,12 @@ impl Lowerer<'_> {
             (B::Times, Shape::Set { witness, .. }) if *witness != tlx_layout::SetWitness::Interval => {
                 self.typed_times(args, env, st, expr::SetMode::SetExt).map(|x| self.coerce_enc(x, sid))
             }
+            (B::Concat, Shape::Seq { elem, max_len }) if args.len() == 2 => {
+                self.concat_into_seq(&args[0], &args[1], elem, *max_len, env, st, sid)
+            }
+            (B::Append, Shape::Seq { elem, max_len }) if args.len() == 2 => {
+                self.append_into_seq(&args[0], env, &args[1], env, elem, *max_len, st, sid)
+            }
             (B::Cup, Shape::Set { elem, max_card, witness })
                 if typed::shapes_comparable(elem, elem)
                     && self.domain_witness(&args[1], env, st) == Some(tlx_layout::FcnWitness::Enumerated)
@@ -189,6 +195,99 @@ impl Lowerer<'_> {
             }
             _ => None,
         }
+    }
+
+    /// Lower `a \o b` directly into the destination sequence shape `sid`
+    /// (`Shape::Seq { elem, max_len }`), avoiding oversized `ma + mb`
+    /// intermediate buffers and lowering `a \o <<x>>` directly to `SeqAppend`.
+    #[allow(clippy::too_many_arguments)]
+    fn concat_into_seq(
+        &mut self,
+        a: &hir::Expr,
+        b: &hir::Expr,
+        elem: &Shape,
+        max_len: usize,
+        env: &LEnv,
+        st: &St,
+        sid: ShapeId,
+    ) -> Option<Expr> {
+        if matches!(elem, Shape::Dyn | Shape::Never | Shape::Ref(_)) || select::has_dyn_or_ref(elem) {
+            return None;
+        }
+        if let Some((pb, penv)) = self.peel(b, env) {
+            if let H::Tuple(es) = &*pb.kind {
+                if let [x] = &es[..] {
+                    if let Some(appended) = self.append_into_seq(a, env, x, &penv, elem, max_len, st, sid) {
+                        return Some(appended);
+                    }
+                }
+            }
+        }
+        let target = self.typing.shape(sid).clone();
+        if !self.preserves_lazy_into(a, env, &target, st) || !self.preserves_lazy_into(b, env, &target, st) {
+            return None;
+        }
+        self.try_speculative(|this| {
+            let la = this.expr_into(a, env, st, sid);
+            if this.expr_unwind
+                || la.ty != Ty::Enc(sid)
+                || matches!(&*la.kind, ExprKind::Convert(z) if matches!(z.ty, Ty::Enc(_) | Ty::Val))
+            {
+                return None;
+            }
+            let lb = this.expr_into(b, env, st, sid);
+            if this.expr_unwind
+                || lb.ty != Ty::Enc(sid)
+                || matches!(&*lb.kind, ExprKind::Convert(z) if matches!(z.ty, Ty::Enc(_) | Ty::Val))
+            {
+                return None;
+            }
+            this.sid(elem);
+            let slot = SlotLayout::of(elem);
+            Some(Expr::new(Ty::Enc(sid), ExprKind::SeqConcat { a: la, b: lb, slot, max_len: max_len as u32 }))
+        })
+    }
+
+    /// Lower `Append(s, x)` (and `s \o <<x>>`) directly into the destination
+    /// sequence shape `sid`.
+    #[allow(clippy::too_many_arguments)]
+    fn append_into_seq(
+        &mut self,
+        s: &hir::Expr,
+        senv: &LEnv,
+        x: &hir::Expr,
+        xenv: &LEnv,
+        elem: &Shape,
+        max_len: usize,
+        st: &St,
+        sid: ShapeId,
+    ) -> Option<Expr> {
+        if matches!(elem, Shape::Dyn | Shape::Never | Shape::Ref(_)) || select::has_dyn_or_ref(elem) {
+            return None;
+        }
+        let target = self.typing.shape(sid).clone();
+        if !self.preserves_lazy_into(s, senv, &target, st) || !self.preserves_lazy_into(x, xenv, elem, st) {
+            return None;
+        }
+        self.try_speculative(|this| {
+            let ls = this.expr_into(s, senv, st, sid);
+            if this.expr_unwind
+                || ls.ty != Ty::Enc(sid)
+                || matches!(&*ls.kind, ExprKind::Convert(z) if matches!(z.ty, Ty::Enc(_) | Ty::Val))
+            {
+                return None;
+            }
+            let esid = this.sid(elem);
+            let lx = this.expr_into(x, xenv, st, esid);
+            if this.expr_unwind
+                || lx.ty != Ty::Enc(esid)
+                || matches!(&*lx.kind, ExprKind::Convert(z) if matches!(z.ty, Ty::Enc(_) | Ty::Val))
+            {
+                return None;
+            }
+            let slot = SlotLayout::of(elem);
+            Some(Expr::new(Ty::Enc(sid), ExprKind::SeqAppend { base: ls, value: lx, slot, max_len: max_len as u32 }))
+        })
     }
 
     /// Lower `a \cup b` directly into the witness-free enumerated set `esid`.

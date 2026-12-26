@@ -294,34 +294,50 @@ impl Lowerer<'_> {
                 self.seq_tuple_coerce(&t, sid)
             }
             // Other element shapes (e.g. records whose integer fields have
-            // other ranges): element by element, up to the length (a length
-            // beyond the target's capacity is a runtime layout miss).
-            (Shape::Seq { elem: e1, max_len: m1 }, Shape::Seq { elem: e2, max_len: m2 }) if *m1 <= MAX_SEQ_COERCED => {
-                let (e1sid, e2sid) = (self.sid(e1), self.sid(e2));
-                let s1 = SlotLayout::of(e1);
-                let s2 = SlotLayout::of(e2);
-                let (x, bind) = self.share(x.clone());
-                let (n, bn) = self.share(Expr::new(Ty::Int, ExprKind::SeqLen(x.clone())));
-                let lsid = self.sid(&Shape::Int { lo: 0, hi: *m2 as i64 });
-                let mut locs = Vec::with_capacity(1 + *m2);
-                let mut parts = Vec::with_capacity(1 + *m2);
-                locs.push(FieldLoc::Words(0));
-                parts.push(self.coerce_enc(n.clone(), lsid));
-                for i in 1..=*m2 {
-                    locs.push(s2.loc(1, i - 1));
-                    if i > *m1 {
-                        parts.push(self.zero_enc(e2sid));
-                        continue;
+            // other ranges): element by element across the active prefix
+            // `min(m1, m2)` (a length beyond `m2` is a runtime layout miss).
+            (Shape::Seq { elem: e1, max_len: m1 }, Shape::Seq { elem: e2, max_len: m2 }) if (*m1).min(*m2) <= MAX_SEQ_COERCED => {
+                let active = (*m1).min(*m2);
+                self.try_speculative(|this| {
+                    let (e1sid, e2sid) = (this.sid(e1), this.sid(e2));
+                    let s1 = SlotLayout::of(e1);
+                    let s2 = SlotLayout::of(e2);
+                    let (x, bind) = this.share(x.clone());
+                    let (n, bn) = this.share(Expr::new(Ty::Int, ExprKind::SeqLen(x.clone())));
+                    let lsid = this.sid(&Shape::Int { lo: 0, hi: active as i64 });
+                    let mut locs = Vec::with_capacity(1 + active);
+                    let mut parts = Vec::with_capacity(1 + active);
+                    locs.push(FieldLoc::Words(0));
+                    parts.push(this.coerce_enc(n.clone(), lsid));
+                    for i in 1..=active {
+                        locs.push(s2.loc(1, i - 1));
+                        let slot = Expr::new(Ty::Enc(e1sid), ExprKind::Slice { base: x.clone(), loc: s1.loc(1, i - 1) });
+                        let c = this.coerce_enc(slot, e2sid);
+                        if matches!(&*c.kind, ExprKind::Convert(y) if matches!(y.ty, Ty::Enc(_) | Ty::Val)) {
+                            return None;
+                        }
+                        let inside = Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, int_lit(i as i64), n.clone()));
+                        parts.push(Expr::new(Ty::Enc(e2sid), ExprKind::If(inside, c, this.zero_enc(e2sid))));
                     }
-                    let slot = Expr::new(Ty::Enc(e1sid), ExprKind::Slice { base: x.clone(), loc: s1.loc(1, i - 1) });
-                    let c = self.coerce_enc(slot, e2sid);
-                    if matches!(&*c.kind, ExprKind::Convert(y) if matches!(y.ty, Ty::Enc(_) | Ty::Val)) {
-                        return None;
-                    }
-                    let inside = Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, int_lit(i as i64), n.clone()));
-                    parts.push(Expr::new(Ty::Enc(e2sid), ExprKind::If(inside, c, self.zero_enc(e2sid))));
-                }
-                Some(let_in(bn.into_iter().chain(bind), self.pack_locs(sid, locs, parts)))
+                    let mid_sid = if active == *m2 { sid } else { this.sid(&Shape::Seq { elem: e2.clone(), max_len: active }) };
+                    let packed = this.pack_locs(mid_sid, locs, parts);
+                    let packed = if mid_sid == sid {
+                        packed
+                    } else {
+                        let pad = this.words(sid) as usize - this.words(mid_sid) as usize;
+                        let mut cparts = vec![packed];
+                        cparts.extend(this.zero_pad(pad));
+                        Expr::new(Ty::Enc(sid), ExprKind::Concat(cparts))
+                    };
+                    let body = if *m1 > *m2 {
+                        let fits = Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, n, int_lit(*m2 as i64)));
+                        let fail = Expr::new(Ty::Enc(sid), ExprKind::Fail("sequence longer than the layout allows".into()));
+                        Expr::new(Ty::Enc(sid), ExprKind::If(fits, packed, fail))
+                    } else {
+                        packed
+                    };
+                    Some(let_in(bn.into_iter().chain(bind), body))
+                })
             }
             _ => None,
         }

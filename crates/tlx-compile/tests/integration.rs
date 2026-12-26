@@ -51,6 +51,7 @@ mod raw_state;
 mod read_only_inputs;
 mod record_set_space_member;
 mod recursive_ops;
+mod recursive_seq_coerce_extremum;
 mod region_formation;
 mod regions;
 mod repr_native;
@@ -118,6 +119,7 @@ fn all_test_files_registered() {
         "read_only_inputs",
         "record_set_space_member",
         "recursive_ops",
+        "recursive_seq_coerce_extremum",
         "region_formation",
         "regions",
         "repr_native",

@@ -371,7 +371,7 @@ impl Lowerer<'_> {
             caps: Vec::new(),
         };
         let src = FnSrc { params: params.to_vec(), body: body.clone(), base: base.clone(), domains: None, caps: Vec::new(), param_ext };
-        let Some(call) = self.call_fn(key, &src, vals, st) else {
+        let Some(call) = self.call_fn_or_coerce(key, &src, vals, st) else {
             self.frame.restore(mark);
             return None;
         };
@@ -471,7 +471,7 @@ impl Lowerer<'_> {
         }
         let start = self.typing.funcs.len();
         let src = FnSrc { params: params.to_vec(), body: body.clone(), base: base.clone(), domains: None, caps: Vec::new(), param_ext };
-        let (out, temps, ptemps, unwound) = self.lower_fn_body(&key, &src, st);
+        let (out, temps, ptemps, unwound) = self.lower_fn_body(&key, key.into, &src, st);
         let mut cov = crate::ir::Coverage::default();
         cov.expr(&out);
         let ok = !unwound
@@ -596,7 +596,7 @@ impl Lowerer<'_> {
         };
         let src =
             FnSrc { params, body: body.clone(), base: LEnv::new(Env::default()), domains: Some(domains), caps, param_ext: Vec::new() };
-        let Some(call) = self.call_fn(key, &src, vals, st) else {
+        let Some(call) = self.call_fn_or_coerce(key, &src, vals, st) else {
             self.frame.restore(mark);
             return None;
         };
@@ -704,6 +704,60 @@ impl Lowerer<'_> {
         })
     }
 
+    /// Call the function for `key`; if a requested destination `into` cannot
+    /// serve as a clean recursive fixed-point representation (fails to compile,
+    /// leaves boxed/interpreted fallback nodes, or hits a static layout-miss
+    /// constant/value failure), fall back to inferring the natural return
+    /// representation (`into: None`) and coerce the call result into `into` at
+    /// the call site.
+    fn call_fn_or_coerce(&mut self, key: FnKey, src: &FnSrc, vals: Vec<Expr>, st: &St) -> Option<Expr> {
+        let Some(sid) = key.into else {
+            return self.call_fn(key, src, vals, st);
+        };
+        let start = self.typing.funcs.len();
+        let first = self.call_fn(key.clone(), src, vals.clone(), st);
+        if first.as_ref().is_some_and(|e| self.call_is_clean(e)) {
+            return first;
+        }
+        let mut rolled_back = false;
+        if !self.expr_unwind {
+            if first.is_some() && self.typing.funcs.len() > start {
+                self.rollback_fns(start);
+                rolled_back = true;
+            }
+            let natural_key = FnKey { into: None, ..key.clone() };
+            if let Some(call) = self.call_fn(natural_key, src, vals.clone(), st) {
+                if call.ty != Ty::Val && self.call_is_clean(&call) {
+                    if let Some(coerced) = self.try_speculative(|this| this.to_repr(call, Ty::Enc(sid))) {
+                        if self.calls.progress.is_empty() {
+                            self.calls.failed.insert(key);
+                        }
+                        return Some(coerced);
+                    }
+                }
+            }
+        }
+        if rolled_back {
+            return self.call_fn(key, src, vals, st);
+        }
+        first
+    }
+
+    /// Whether a lowered `ExprKind::Call` targets a compiled function that is
+    /// fully typed and free of static `constant/value outside the layout`
+    /// failures (which indicate an incompatible `into` fixed point).
+    fn call_is_clean(&self, e: &Expr) -> bool {
+        let ExprKind::Call { func, .. } = &*e.kind else {
+            return false;
+        };
+        let Some(f) = self.typing.funcs.get(*func as usize) else {
+            return false;
+        };
+        let mut cov = crate::ir::Coverage::default();
+        cov.expr(&f.body);
+        cov.fully_typed() && !has_static_layout_fail(&f.body)
+    }
+
     /// Call the function for `key` (compiled from `src` if needed).
     fn call_fn(&mut self, key: FnKey, src: &FnSrc, vals: Vec<Expr>, st: &St) -> Option<Expr> {
         let (id, ret) = match self.calls.done.get(&key) {
@@ -762,21 +816,29 @@ impl Lowerer<'_> {
         // the body produces with failing recursive calls, then those of the
         // parameters (e.g. a function returning a value like its argument).
         let mut candidates: Vec<Ty> = Vec::new();
+        let mut inferred_seq: Option<Ty> = None;
         match key.into {
             Some(sid) => candidates.push(Ty::Enc(sid)),
             None => {
-                let (out, _, poisoned) = self.lower_attempt(&key, start, &placeholder, None, src, st);
+                let (out, _, poisoned) = self.lower_attempt(&key, start, &placeholder, None, None, src, st);
                 if !poisoned && out.ty != Ty::Val && !matches!(&*out.kind, ExprKind::Fail(_)) {
                     candidates.push(out.ty);
                 }
                 // A boxed result whose branches are scalars (`IF cur > n
-                // THEN cur ELSE Min({cur, F(cur + 1)})`): the scalar.
+                // THEN cur ELSE Min({cur, F(cur + 1)})`): the scalar, or
+                // a sequence built recursively with `\o` / `Append`.
                 if !poisoned && out.ty == Ty::Val {
                     let mut leaves = Vec::new();
                     branch_types(&out, &mut leaves);
                     for t in leaves {
                         if matches!(t, Ty::Int | Ty::Bool) && !candidates.contains(&t) {
                             candidates.push(t);
+                        }
+                    }
+                    if let Some(seq_ty) = self.infer_seq_return_ty(&out, &key.params) {
+                        inferred_seq = Some(seq_ty);
+                        if !candidates.contains(&seq_ty) {
+                            candidates.push(seq_ty);
                         }
                     }
                 }
@@ -799,10 +861,16 @@ impl Lowerer<'_> {
         // one that converts at all).
         let mut fallback: Option<FnDef> = None;
         let mut tried = 0;
+        let body_into = |r: Ty| {
+            key.into.or_else(|| match r {
+                Ty::Enc(sid) if inferred_seq == Some(r) => Some(sid),
+                _ => None,
+            })
+        };
         while tried < candidates.len() && tried < ATTEMPTS {
             let r = candidates[tried];
             tried += 1;
-            let (out, rest, poisoned) = self.lower_attempt(&key, start, &placeholder, Some(r), src, st);
+            let (out, rest, poisoned) = self.lower_attempt(&key, start, &placeholder, Some(r), body_into(r), src, st);
             if poisoned {
                 continue;
             }
@@ -835,7 +903,7 @@ impl Lowerer<'_> {
         if let Some(f) = fallback {
             // Lower it again so that the functions it calls are its own.
             let r = f.ret;
-            let (out, (temps, ptemps), poisoned) = self.lower_attempt(&key, start, &placeholder, Some(r), src, st);
+            let (out, (temps, ptemps), poisoned) = self.lower_attempt(&key, start, &placeholder, Some(r), body_into(r), src, st);
             if !poisoned {
                 let mut temps = temps;
                 let saved = std::mem::replace(&mut self.temps, std::mem::take(&mut temps));
@@ -848,6 +916,150 @@ impl Lowerer<'_> {
         }
         self.rollback_fns(start);
         None
+    }
+
+    /// Infer a bounded `Shape::Seq` return candidate from a `Ty::Val` probe
+    /// body built via `Concat` (`\o`) or `Append` around failing recursive
+    /// self-calls (without consulting `self.frame.temp_ranges`, which belongs
+    /// to the caller's frame).
+    fn infer_seq_return_ty(&mut self, out: &Expr, params: &[Ty]) -> Option<Ty> {
+        let mut elem: Option<Shape> = None;
+        let mut saw_seq_op = false;
+        let mut seq_operand_max: Option<usize> = None;
+        let step_len = self.collect_seq_return(out, &mut elem, &mut saw_seq_op, &mut seq_operand_max)?;
+        let elem = elem?;
+        if !saw_seq_op
+            || matches!(elem, Shape::Never | Shape::Dyn | Shape::Ref(_))
+            || select::has_dyn_or_ref(&elem)
+            || elem.has_dynamic_witness()
+            || !typed::shapes_comparable(&elem, &elem)
+        {
+            return None;
+        }
+        let raw_len = match seq_operand_max {
+            Some(m) if (8..=64).contains(&m) => m,
+            _ => step_len.max(1).saturating_mul(super::RECURSION_UNROLL).clamp(8, 64),
+        };
+        let elem_words = tlx_layout::layout::words(&elem);
+        let stack_cap =
+            if elem_words > 0 { ((crate::MAX_NATIVE_FN_STACK_BYTES / (8 * 4)).saturating_sub(1) / elem_words).max(8) } else { 64 };
+        let max_len = raw_len.min(stack_cap);
+        if let Some(psid) = params
+            .iter()
+            .filter_map(|t| match *t {
+                Ty::Enc(sid) => match self.typing.shape(sid) {
+                    Shape::Seq { elem: pe, max_len: pm } if **pe == elem && *pm >= max_len => Some((sid, *pm)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .max_by_key(|&(_, pm)| pm)
+            .map(|(sid, _)| sid)
+        {
+            return Some(Ty::Enc(psid));
+        }
+        let seq_shape = Shape::Seq { elem: Box::new(elem.clone()), max_len };
+        if tlx_layout::layout::words(&seq_shape) > 4096 {
+            return None;
+        }
+        if let Shape::Union(arms) = &elem {
+            for arm in arms.iter() {
+                self.sid(arm);
+            }
+        }
+        self.sid(&elem);
+        Some(Ty::Enc(self.sid(&seq_shape)))
+    }
+
+    /// Collect the joined element shape and per-step sequence length bound
+    /// from a sequence-returning probe expression; returns `None` if any
+    /// branch/operand is not a sequence or failing recursive placeholder.
+    fn collect_seq_return(
+        &mut self,
+        e: &Expr,
+        elem: &mut Option<Shape>,
+        saw_seq_op: &mut bool,
+        seq_operand_max: &mut Option<usize>,
+    ) -> Option<usize> {
+        use tlx_sema::builtins::Builtin as B;
+        match &*e.kind {
+            ExprKind::Fail(_) => Some(0),
+            ExprKind::Let { body, .. } => self.collect_seq_return(body, elem, saw_seq_op, seq_operand_max),
+            ExprKind::If(_, t, f) => {
+                let lt = self.collect_seq_return(t, elem, saw_seq_op, seq_operand_max)?;
+                let lf = self.collect_seq_return(f, elem, saw_seq_op, seq_operand_max)?;
+                Some(lt.max(lf))
+            }
+            ExprKind::Convert(x) if e.ty == Ty::Val => self.collect_seq_return(x, elem, saw_seq_op, seq_operand_max),
+            ExprKind::ValOp { op: B::Concat, args } if args.len() == 2 => {
+                *saw_seq_op = true;
+                let la = self.collect_seq_return(&args[0], elem, saw_seq_op, seq_operand_max)?;
+                let lb = self.collect_seq_return(&args[1], elem, saw_seq_op, seq_operand_max)?;
+                Some(la.saturating_add(lb))
+            }
+            ExprKind::ValOp { op: B::Append, args } if args.len() == 2 => {
+                *saw_seq_op = true;
+                let ls = self.collect_seq_return(&args[0], elem, saw_seq_op, seq_operand_max)?;
+                if let Some(el) = self.seq_elem_shape(&args[1]) {
+                    join_shape_opt(elem, el);
+                } else if !matches!(&*args[1].kind, ExprKind::Fail(_)) {
+                    return None;
+                }
+                Some(ls.saturating_add(1))
+            }
+            _ => match e.ty {
+                Ty::Enc(sid) => match self.typing.shape(sid).clone() {
+                    Shape::Seq { elem: se, max_len } => {
+                        join_shape_opt(elem, *se);
+                        *seq_operand_max = Some(seq_operand_max.map_or(max_len, |m| m.max(max_len)));
+                        Some(max_len)
+                    }
+                    Shape::Tuple(es) => {
+                        for s in es.iter() {
+                            join_shape_opt(elem, s.clone());
+                        }
+                        Some(es.len())
+                    }
+                    _ => None,
+                },
+                Ty::Val => match &*e.kind {
+                    ExprKind::Const(Value::Tuple(es)) => {
+                        if !es.is_empty() {
+                            let s = self.fit_shape(es)?;
+                            join_shape_opt(elem, s);
+                        }
+                        Some(es.len())
+                    }
+                    _ => None,
+                },
+                Ty::Int | Ty::Bool => None,
+            },
+        }
+    }
+
+    /// Infer the element shape of an `Append` value operand without touching
+    /// `self.frame.temp_ranges` (which belongs to the caller's frame).
+    fn seq_elem_shape(&mut self, e: &Expr) -> Option<Shape> {
+        match &*e.kind {
+            ExprKind::Convert(x) if e.ty == Ty::Val => self.seq_elem_shape(x),
+            ExprKind::Let { body, .. } => self.seq_elem_shape(body),
+            ExprKind::If(_, t, f) => match (self.seq_elem_shape(t), self.seq_elem_shape(f)) {
+                (Some(a), Some(b)) => Some(if a == b { a } else { a.join(&b) }),
+                (Some(a), None) if matches!(&*f.kind, ExprKind::Fail(_)) => Some(a),
+                (None, Some(b)) if matches!(&*t.kind, ExprKind::Fail(_)) => Some(b),
+                _ => None,
+            },
+            ExprKind::Fail(_) => None,
+            _ => match e.ty {
+                Ty::Enc(sid) => Some(self.typing.shape(sid).clone()),
+                Ty::Bool => Some(Shape::Bool),
+                Ty::Int => Some(Shape::Int { lo: i32::MIN as i64, hi: i32::MAX as i64 }),
+                Ty::Val => match &*e.kind {
+                    ExprKind::Const(v) => self.fit_shape(std::slice::from_ref(v)),
+                    _ => None,
+                },
+            },
+        }
     }
 
     /// Record function `f` (being compiled at index `start`).
@@ -870,6 +1082,7 @@ impl Lowerer<'_> {
         start: usize,
         placeholder: &FnDef,
         ret: Option<Ty>,
+        body_into: Option<ShapeId>,
         src: &FnSrc,
         st: &St,
     ) -> (Expr, (Vec<Ty>, Vec<Temp>), bool) {
@@ -877,7 +1090,7 @@ impl Lowerer<'_> {
         self.typing.funcs.push(placeholder.clone());
         self.typing.funcs_changed();
         self.calls.progress.push(InProgress { key: key.clone(), id: start as u32, ret, poisoned: false, param_ext: src.param_ext.clone() });
-        let (out, temps, ptemps, unwound) = self.lower_fn_body(key, src, st);
+        let (out, temps, ptemps, unwound) = self.lower_fn_body(key, body_into, src, st);
         self.typing.invalidate();
         let popped_poisoned = self.calls.progress.pop().is_none_or(|p| p.poisoned);
         let poisoned = unwound || popped_poisoned;
@@ -894,7 +1107,7 @@ impl Lowerer<'_> {
     /// `d`'s body in a fresh frame (the caller's frame is swapped out and
     /// restored): the result, the frame's temps, the parameter temps, and
     /// whether lowering unwound inside the body.
-    fn lower_fn_body(&mut self, key: &FnKey, src: &FnSrc, st: &St) -> (Expr, Vec<Ty>, Vec<Temp>, bool) {
+    fn lower_fn_body(&mut self, key: &FnKey, body_into: Option<ShapeId>, src: &FnSrc, st: &St) -> (Expr, Vec<Ty>, Vec<Temp>, bool) {
         let outer = self.frame.swap();
         // The body of `key.def` runs with `key.def` on the inline stack (to
         // stop at its own recursion) and in the primed/keep_lazy context of
@@ -912,7 +1125,7 @@ impl Lowerer<'_> {
             env = env.bind(*p, LBind::Ir(temp_ref(t, tmp)));
         }
         env = self.bind_caps(&src.caps, env, &mut tys, &mut ptemps);
-        let mut out = match key.into {
+        let mut out = match body_into {
             Some(sid) => {
                 let x = self.expr_into_mode(&src.body, &env, st, sid, key.ret_mode);
                 self.coerce_enc(x, sid)
@@ -1090,6 +1303,29 @@ impl Lowerer<'_> {
         }
         self.calls.recursive.borrow_mut().insert(d, found);
         found
+    }
+}
+
+/// Whether `e` contains a compile-time `constant/value outside the layout`
+/// failure (indicating a destination `into` shape that rejects a branch of a
+/// recursive operator, such as `<<>>` inside a fixed-length tuple target).
+fn has_static_layout_fail(e: &Expr) -> bool {
+    if let ExprKind::Fail(msg) = &*e.kind {
+        if matches!(msg.as_ref(), "constant outside the layout" | "value outside the layout") {
+            return true;
+        }
+    }
+    let mut found = false;
+    e.for_each_child(&mut |c| found = found || has_static_layout_fail(c));
+    found
+}
+
+/// Join `next` into an optional accumulated element shape.
+fn join_shape_opt(acc: &mut Option<Shape>, next: Shape) {
+    match acc {
+        Some(prev) if *prev == next => {}
+        Some(prev) => *prev = prev.join(&next),
+        None => *acc = Some(next),
     }
 }
 
