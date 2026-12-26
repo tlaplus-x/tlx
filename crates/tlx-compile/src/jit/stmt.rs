@@ -193,9 +193,16 @@ impl Gen<'_, '_, '_> {
                             self.copy_dyn(dst, src, bytes);
                         } else if value.ty == Ty::Enc(sid) {
                             let p = crate::inplace::plan(value, self.cx.ty);
-                            let s1 = self.s1;
-                            let dst = self.var_ptr(s1, i);
-                            self.plan_into(&p, dst)?;
+                            if self.can_plan_into(value, &p) {
+                                let s1 = self.s1;
+                                let dst = self.var_ptr(s1, i);
+                                self.plan_into(&p, dst)?;
+                            } else {
+                                let src = self.encoded(value, sid)?;
+                                let s1 = self.s1;
+                                let dst = self.var_ptr(s1, i);
+                                self.copy(dst, src, n);
+                            }
                         } else {
                             let src = self.encoded(value, sid)?;
                             let s1 = self.s1;
@@ -283,6 +290,36 @@ impl Gen<'_, '_, '_> {
             }
         }
         Ok(())
+    }
+
+    /// Count pending planned host-region sites (`site(n, false)` and
+    /// `site(n, true)`) inside the expression tree `e`.
+    fn expr_region_count(&self, e: &Expr) -> usize {
+        let mut n = self.cx.has_region(crate::native_plan::site(e, false)) as usize
+            + self.cx.has_region(crate::native_plan::site(e, true)) as usize;
+        e.for_each_child(&mut |x| n += self.expr_region_count(x));
+        n
+    }
+
+    /// Whether `plan_into(p, ...)` can emit `e` in lockstep with `NativePlan`:
+    /// `e` itself has no pending host region at `site(e, false)`, every shared
+    /// structural admission check in [`crate::native_plan::visit_plan_leaves`]
+    /// holds, and in mixed mode `p` reaches every pending host region inside
+    /// `e` (none lives on a decomposed intermediate node or an elided `Keep` /
+    /// `None` branch).
+    pub(super) fn can_plan_into(&self, e: &Expr, p: &Plan) -> bool {
+        if self.mixing && self.cx.has_region(crate::native_plan::site(e, false)) {
+            return false;
+        }
+        let mut planned = 0usize;
+        let ok = crate::native_plan::visit_plan_leaves::<&'static str>(p, self.mixing, &mut |leaf| {
+            if self.mixing {
+                planned += self.expr_region_count(leaf);
+            }
+            Ok(())
+        })
+        .is_ok();
+        ok && (!self.mixing || planned == self.expr_region_count(e))
     }
 
     /// Compute the plan `p` into the words at `d` (see `inplace`; as

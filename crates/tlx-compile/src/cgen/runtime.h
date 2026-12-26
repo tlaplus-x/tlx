@@ -8,7 +8,13 @@ static inline int tlx_divf(int64_t a, int64_t b, int64_t *r) {
 }
 static inline int tlx_divn(int64_t a, int64_t b, int64_t *r) {
   if (b == 0) return 0;
-  int64_t q = a / b; if (q < 0 && q * b != a) q--; *r = q; return 1;
+  int32_t ai = (int32_t)a, bi = (int32_t)b;
+  if (bi == 0) return 0;
+  if (ai == INT32_MIN && bi == -1) { *r = INT32_MIN; return 1; }
+  int32_t q = ai / bi;
+  if (q < 0 && (int64_t)q * (int64_t)bi != (int64_t)ai) q--;
+  *r = (int64_t)q;
+  return 1;
 }
 static inline int tlx_pow(int64_t a, int64_t b, int64_t *r) {
   if (b < 0 || (a == 0 && b == 0)) return 0;

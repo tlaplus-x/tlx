@@ -1485,3 +1485,293 @@ fn table_driven_dispatch_40_exec_vs_native() {
 fn action_template_40000_single_template_exact_action_ids() {
     crate::action_templates::assert_40000_single_template_exact_action_ids();
 }
+
+#[test]
+fn div_naturals_and_integers_32bit_boundary_matrix_all_backends() {
+    use tlx_layout::Layout;
+    use tlx_runtime::{Model, Outcome};
+
+    let vals: [i64; 10] = [i32::MIN as i64, i32::MIN as i64 + 1, -7, -2, -1, 0, 1, 2, 7, i32::MAX as i64];
+    let int32 = Shape::Int { lo: i32::MIN as i64, hi: i32::MAX as i64 };
+
+    // 1. Naturals!\div (`IntOp::DivNat`) across all 10x10 32-bit boundary pairs,
+    // including `(-2147483648) \div (-1) = -2147483648` and subsequent `+ 0`
+    // (which would overflow if a backend returned `+2147483648`).
+    let nat_src = module(
+        "DivNatBoundary",
+        r#"EXTENDS Naturals
+VARIABLES a, b, q
+Min32 == (0 - 2147483647) - 1
+Init == a = Min32 /\ b = 0 - 1 /\ q = 0
+DivStep == q' = a \div b /\ UNCHANGED <<a, b>>
+DivAddZero == q' = (a \div b) + 0 /\ UNCHANGED <<a, b>>
+Next == DivStep \/ DivAddZero
+InvMinWrap == (a = Min32 /\ b = 0 - 1) => ((a \div b) = Min32 /\ ((a \div b) + 0) = Min32)
+InvNonZero == b # 0 => ((a \div b) + 0) = (a \div b)
+"#,
+    );
+    let nat_cfg = "INIT Init\nNEXT Next\nINVARIANTS InvMinWrap InvNonZero\n";
+    let nat_shapes = vec![int32.clone(), int32.clone(), int32.clone()];
+    let nat_h = Harness::with_shapes(&nat_src, nat_cfg, nat_shapes.clone());
+    assert!(!nat_h.base.ip.div_is_floor(), "EXTENDS Naturals must use DivNat, not DivFloor");
+    assert!(nat_h.not_native().is_empty(), "DivNat not native: {:?}", nat_h.not_native());
+    assert!(nat_h.c_src.contains("if (!tlx_divn("), "expected generated C action/invariant to call tlx_divn:\n{}", nat_h.dump("DivStep"));
+
+    let mut nat_rep = nat_h.run_reachable(20);
+    for &a in &vals {
+        for &b in &vals {
+            nat_h.check_state(&[Value::Int(a), Value::Int(b), Value::Int(0)], &mut nat_rep);
+        }
+    }
+    nat_rep.assert_ok("Naturals!\\div 32-bit boundary matrix (exec vs C)");
+    let (ne, nn) = nat_rep.totals();
+    assert!(ne.agree > 0 && nn.agree > 0 && ne.both_fail > 0 && nn.both_fail > 0, "{}", nat_rep.render());
+
+    // Direct C vs JIT comparison across every single 10x10 pair on actions and invariants.
+    #[cfg(feature = "jit")]
+    {
+        let verified =
+            tlx_compile::verify::Program::new(&nat_h.typing, nat_h.init.as_ref(), &nat_h.actions, &nat_h.invariants, &nat_h.aprops)
+                .expect("verified DivNat IR");
+        let jit = tlx_compile::jit::library(&verified, None, None, nat_h.base.action_names(), nat_h.base.invariant_names())
+            .expect("JIT DivNat library");
+        let c_lib = nat_h.lib.as_ref().expect("C DivNat library");
+        for &a in &vals {
+            for &b in &vals {
+                let s = nat_h.encode(&[Value::Int(a), Value::Int(b), Value::Int(0)]).expect("enc");
+                let expected = tlx_value::arith::div_naturals(a, b);
+                for act in 0..2u32 {
+                    let (mut co, mut jo) = (Vec::new(), Vec::new());
+                    let cr = c_lib.next_flat(&s, act, &mut co);
+                    let jr = jit.lib.next_flat(&s, act, &mut jo);
+                    assert_eq!((cr.rc, cr.states, &co), (jr.rc, jr.states, &jo), "DivNat act {act} on ({a}, {b})");
+                    match expected {
+                        Ok(q) => {
+                            assert_eq!(
+                                cr.rc,
+                                tlx_native::native::OK,
+                                "DivNat act {act} ({a}, {b}) rc\nIR:\n{}\nC:\n{}",
+                                nat_h.dump("DivStep"),
+                                nat_h.c_src
+                            );
+                            assert_eq!(cr.states, 1);
+                            assert_eq!(nat_h.layout.decode_var(2, &co), Value::Int(q), "DivNat act {act} ({a}, {b}) value");
+                        }
+                        Err(_) => {
+                            assert_eq!(cr.rc, tlx_native::native::ERR, "DivNat act {act} ({a}, {b}) should err");
+                        }
+                    }
+                }
+                for inv in 0..2u32 {
+                    let cr = c_lib.invariant_raw(&s, inv);
+                    let jr = jit.lib.invariant_raw(&s, inv);
+                    assert_eq!(cr, jr, "DivNat inv {inv} on ({a}, {b})");
+                    assert_eq!(cr, 1, "DivNat inv {inv} on ({a}, {b}) should hold");
+                }
+            }
+        }
+    }
+
+    let nat_layout = Arc::new(Layout::new(nat_shapes));
+    let nat_explore = crate::support::assert_explore_all_backends_and_paranoid(&nat_src, nat_cfg, &nat_layout, "DivNat MIN / -1");
+    assert_eq!(nat_explore.outcome, Outcome::Ok);
+
+    // 2. Integers!\div (`IntOp::DivFloor`) across the same 10x10 matrix:
+    // `i32::MIN \div -1` MUST error (overflow), matching `arith::div_floor`.
+    let int_src = module(
+        "DivFloorBoundary",
+        r#"EXTENDS Integers
+VARIABLES a, b, q
+Min32 == (0 - 2147483647) - 1
+Init == a = -7 /\ b = 2 /\ q = 0
+DivStep == q' = a \div b /\ UNCHANGED <<a, b>>
+Next == DivStep
+InvCheck == (b # 0 /\ ~(a = Min32 /\ b = -1)) => ((a \div b) + 0) = (a \div b)
+"#,
+    );
+    let int_cfg = "INIT Init\nNEXT Next\nINVARIANT InvCheck\n";
+    let int_shapes = vec![int32.clone(), int32.clone(), int32];
+    let int_h = Harness::with_shapes(&int_src, int_cfg, int_shapes.clone());
+    assert!(int_h.base.ip.div_is_floor(), "EXTENDS Integers must use DivFloor");
+    assert!(int_h.not_native().is_empty(), "DivFloor not native: {:?}", int_h.not_native());
+    assert!(int_h.c_src.contains("if (!tlx_divf("), "expected generated C to call tlx_divf");
+
+    let mut int_rep = int_h.run_reachable(20);
+    for &a in &vals {
+        for &b in &vals {
+            int_h.check_state(&[Value::Int(a), Value::Int(b), Value::Int(0)], &mut int_rep);
+        }
+    }
+    int_rep.assert_ok("Integers!\\div 32-bit boundary matrix (exec vs C)");
+    let (ie, inat) = int_rep.totals();
+    assert!(ie.agree > 0 && inat.agree > 0 && ie.both_fail > 0 && inat.both_fail > 0, "{}", int_rep.render());
+
+    #[cfg(feature = "jit")]
+    {
+        let verified =
+            tlx_compile::verify::Program::new(&int_h.typing, int_h.init.as_ref(), &int_h.actions, &int_h.invariants, &int_h.aprops)
+                .expect("verified DivFloor IR");
+        let jit = tlx_compile::jit::library(&verified, None, None, int_h.base.action_names(), int_h.base.invariant_names())
+            .expect("JIT DivFloor library");
+        let c_lib = int_h.lib.as_ref().expect("C DivFloor library");
+        for &a in &vals {
+            for &b in &vals {
+                let s = int_h.encode(&[Value::Int(a), Value::Int(b), Value::Int(0)]).expect("enc");
+                let (mut co, mut jo) = (Vec::new(), Vec::new());
+                let cr = c_lib.next_flat(&s, 0, &mut co);
+                let jr = jit.lib.next_flat(&s, 0, &mut jo);
+                assert_eq!((cr.rc, cr.states, &co), (jr.rc, jr.states, &jo), "DivFloor on ({a}, {b})");
+                match tlx_value::arith::div_floor(a, b) {
+                    Ok(q) => {
+                        assert_eq!(cr.rc, tlx_native::native::OK, "DivFloor ({a}, {b}) rc");
+                        assert_eq!(int_h.layout.decode_var(2, &co), Value::Int(q), "DivFloor ({a}, {b}) value");
+                    }
+                    Err(_) => {
+                        assert_eq!(cr.rc, tlx_native::native::ERR, "DivFloor ({a}, {b}) should err");
+                    }
+                }
+            }
+        }
+    }
+
+    let int_layout = Arc::new(Layout::new(int_shapes));
+    let int_explore = crate::support::assert_explore_all_backends_and_paranoid(&int_src, int_cfg, &int_layout, "DivFloor boundary");
+    assert_eq!(int_explore.outcome, Outcome::Ok);
+}
+
+#[test]
+fn except_at_base_before_value_order_small_and_wide() {
+    use tlx_layout::Layout;
+    use tlx_runtime::Outcome;
+
+    // Cover <= 4-word (packed bitfields and 2-word records), > 4-word (6-word),
+    // and > MAX_SSA_WORDS (18-word) records, including stale-read chained EXCEPTs
+    // that force `Plan::Copy` fallback into `cgen/expr/sequences.rs` and
+    // `jit/expr/sequences.rs` `ExceptAt` emission.
+    let src = module(
+        "ExceptAtOrder",
+        r#"EXTENDS Integers
+VARIABLES mode, small, packed, medium, wide
+W(n) == <<n, 0>>
+Init ==
+  /\ mode = 0
+  /\ small = [a |-> W(1), b |-> W(2)]
+  /\ packed = [flag |-> FALSE, tag |-> 0]
+  /\ medium = [f1 |-> W(1), f2 |-> W(2), f3 |-> W(3), f4 |-> W(4), f5 |-> W(5), f6 |-> W(6)]
+  /\ wide = [
+       w01 |-> W(1), w02 |-> W(2), w03 |-> W(3), w04 |-> W(4), w05 |-> W(5), w06 |-> W(6),
+       w07 |-> W(7), w08 |-> W(8), w09 |-> W(9), w10 |-> W(10), w11 |-> W(11), w12 |-> W(12),
+       w13 |-> W(13), w14 |-> W(14), w15 |-> W(15), w16 |-> W(16), w17 |-> W(17), w18 |-> W(18)
+     ]
+
+Step ==
+  /\ mode < 2
+  /\ mode' = mode + 1
+  /\ small' = [small EXCEPT !.a = W(@[1] + 1), !.b = W(@[1] + 1)]
+  /\ packed' = [packed EXCEPT !.flag = ~@, !.tag = (@ + 1) % 3]
+  /\ medium' = [medium EXCEPT !.f1 = W(@[1] + 1), !.f6 = W(@[1] + 1)]
+  /\ wide' = [wide EXCEPT !.w01 = W(@[1] + 1), !.w18 = W(@[1] + 1)]
+
+\* Stale-read chained EXCEPT forces `inplace::plan` to fall back to `Plan::Copy`
+\* for the outer `ExceptAt`, directly hitting `cgen/expr/sequences.rs` and
+\* `jit/expr/sequences.rs` `ExceptAt`.
+StaleSmall ==
+  /\ mode = 0
+  /\ mode' = 1
+  /\ small' = LET t == [small EXCEPT !.a = W(5)] IN [[t EXCEPT !.b = W(9)] EXCEPT !.a = t.b]
+  /\ UNCHANGED <<packed, medium, wide>>
+
+StalePacked ==
+  /\ mode = 0
+  /\ mode' = 1
+  /\ packed' = LET t == [packed EXCEPT !.flag = TRUE] IN [[t EXCEPT !.tag = 2] EXCEPT !.flag = (t.tag = 0)]
+  /\ UNCHANGED <<small, medium, wide>>
+
+StaleMedium ==
+  /\ mode = 0
+  /\ mode' = 1
+  /\ medium' = LET t == [medium EXCEPT !.f1 = W(10)] IN [[t EXCEPT !.f2 = W(20)] EXCEPT !.f3 = t.f2]
+  /\ UNCHANGED <<small, packed, wide>>
+
+StaleWide ==
+  /\ mode = 0
+  /\ mode' = 1
+  /\ wide' = LET t == [wide EXCEPT !.w01 = W(40)] IN [[t EXCEPT !.w02 = W(50)] EXCEPT !.w03 = t.w02]
+  /\ UNCHANGED <<small, packed, medium>>
+
+\* Base fails vs value fails on <= 4-word and > MAX_SSA_WORDS ExceptAt.
+BaseFailSmall ==
+  /\ mode = 1
+  /\ small' = [(IF (1 \div 0) = 0 THEN small ELSE small) EXCEPT !.a = W(7)]
+  /\ UNCHANGED <<mode, packed, medium, wide>>
+
+ValFailSmall ==
+  /\ mode = 1
+  /\ small' = [small EXCEPT !.a = W(1 \div 0)]
+  /\ UNCHANGED <<mode, packed, medium, wide>>
+
+BaseFailWide ==
+  /\ mode = 1
+  /\ wide' = [(IF (1 \div 0) = 0 THEN wide ELSE wide) EXCEPT !.w01 = W(7)]
+  /\ UNCHANGED <<mode, small, packed, medium>>
+
+ValFailWide ==
+  /\ mode = 1
+  /\ wide' = [wide EXCEPT !.w01 = W(1 \div 0)]
+  /\ UNCHANGED <<mode, small, packed, medium>>
+
+Next == Step \/ StaleSmall \/ StalePacked \/ StaleMedium \/ StaleWide \/ BaseFailSmall \/ ValFailSmall \/ BaseFailWide \/ ValFailWide
+
+Inv ==
+  /\ [small EXCEPT !.a = small.a] = small
+  /\ [packed EXCEPT !.flag = packed.flag] = packed
+  /\ [medium EXCEPT !.f1 = medium.f1] = medium
+  /\ [wide EXCEPT !.w01 = wide.w01] = wide
+"#,
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let int32 = Shape::Int { lo: i32::MIN as i64, hi: i32::MAX as i64 };
+    // A 2-element tuple of 32-bit ints occupies exactly 64 bits (1 full word,
+    // non-subword-packable) and lowers 100% natively in all backends.
+    let word_field = Shape::Tuple(Arc::from(vec![int32.clone(), int32]));
+    assert_eq!(tlx_layout::layout::words(&word_field), 1);
+    let rec_from = |mut fs: Vec<(tlx_value::Sym, Shape)>| {
+        fs.sort_by_key(|f| f.0);
+        Shape::Record(Arc::from(fs))
+    };
+    let rec = |names: &[&str], field_shape: Shape| rec_from(names.iter().map(|n| (tlx_value::Sym::new(n), field_shape.clone())).collect());
+    let small_shape = rec(&["a", "b"], word_field.clone());
+    let packed_shape =
+        rec_from(vec![(tlx_value::Sym::new("flag"), Shape::Bool), (tlx_value::Sym::new("tag"), Shape::Int { lo: 0, hi: 3 })]);
+    let medium_shape = rec(&["f1", "f2", "f3", "f4", "f5", "f6"], word_field.clone());
+    let wide_shape = rec(
+        &["w01", "w02", "w03", "w04", "w05", "w06", "w07", "w08", "w09", "w10", "w11", "w12", "w13", "w14", "w15", "w16", "w17", "w18"],
+        word_field,
+    );
+    assert!(tlx_layout::layout::words(&small_shape) <= 4);
+    assert_eq!(tlx_layout::layout::words(&packed_shape), 1);
+    assert!(tlx_layout::layout::words(&medium_shape) > 4);
+    assert!(tlx_layout::layout::words(&wide_shape) > 16);
+
+    let shapes = vec![Shape::Int { lo: 0, hi: 2 }, small_shape, packed_shape, medium_shape, wide_shape];
+    let h = Harness::with_shapes(&src, cfg, shapes.clone());
+    assert!(h.not_native().is_empty(), "ExceptAtOrder not native: {:?}", h.not_native());
+
+    // Verify generated C never evaluates `ExceptAt` value before base.
+    let c_src = &h.c_src;
+    assert!(!c_src.contains("({ const uint64_t *v_ = "), "generated C must not evaluate ExceptAt value before base:\n{c_src}");
+
+    let rep = h.run_reachable(50);
+    rep.assert_ok("ExceptAt small/packed/medium/wide");
+    let (e, n) = rep.totals();
+    assert!(e.agree > 0 && n.agree > 0 && e.both_fail > 0 && n.both_fail > 0, "{}", rep.render());
+
+    // Explore non-erroring subset across interp, exec, C, JIT, and TLX_PARANOID=1.
+    let ok_src = src.replace(
+        "Next == Step \\/ StaleSmall \\/ StalePacked \\/ StaleMedium \\/ StaleWide \\/ BaseFailSmall \\/ ValFailSmall \\/ BaseFailWide \\/ ValFailWide",
+        "Next == Step \\/ StaleSmall \\/ StalePacked \\/ StaleMedium \\/ StaleWide",
+    );
+    let layout = Arc::new(Layout::new(shapes));
+    let res = crate::support::assert_explore_all_backends_and_paranoid(&ok_src, cfg, &layout, "ExceptAtOrder");
+    assert_eq!(res.outcome, Outcome::Ok);
+}
