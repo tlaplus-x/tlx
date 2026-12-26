@@ -167,3 +167,25 @@ fn const_product_respects_max_set_size_before_dedup_both_orientations() {
         assert_const_product_max_set_size_case(&format!("ConstProdMax{idx}"), label, def_a, init_s, inv_expr, *expect_err);
     }
 }
+
+/// Under `-maxSetSize 10`, multi-bound `SetMap` and `UNION { ... : ... }`
+/// enforce the eager `|S1| * |S2| <= maxSetSize` product bound before
+/// deduplication across interpreter, IR, C, JIT, and `TLX_PARANOID=1`.
+#[test]
+fn multi_bound_set_map_and_big_union_enforce_max_set_size_product() {
+    tlx_value::limits::set_max_set_size(10);
+
+    let cases: &[(&str, &str, &str, &str, bool)] = &[
+        // 4 * 3 = 12 > 10 appends even though distinct results are only {1}.
+        ("set_map_prod_over_max", "S1 == 1..4\nS2 == 1..3", "{1}", "{1 : x \\in S1, y \\in S2 \\cup s} = {1}", true),
+        ("big_union_prod_over_max", "S1 == 1..4\nS2 == 1..3", "{1}", "UNION {{1} : x \\in S1, y \\in S2 \\cup s} = {1}", true),
+        ("multi_var_prod_over_max", "S1 == 1..4", "{1}", "{1 : x, y \\in S1 \\cup s} = {1}", true),
+        // 2 * 5 = 10 <= 10 fits within `-maxSetSize 10`.
+        ("set_map_prod_at_limit", "S1 == 1..2\nS2 == 1..5", "{1}", "{1 : x \\in S1, y \\in S2 \\cup s} = {1}", false),
+        ("big_union_prod_at_limit", "S1 == 1..2\nS2 == 1..5", "{1}", "UNION {{1} : x \\in S1, y \\in S2 \\cup s} = {1}", false),
+    ];
+
+    for (idx, (label, def_a, init_s, inv_expr, expect_err)) in cases.iter().enumerate() {
+        assert_const_product_max_set_size_case(&format!("MultiMapMax{idx}"), label, def_a, init_s, inv_expr, *expect_err);
+    }
+}

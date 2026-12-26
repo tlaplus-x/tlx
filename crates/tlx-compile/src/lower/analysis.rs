@@ -488,12 +488,22 @@ impl Lowerer<'_> {
     }
 
     /// Whether evaluating `e` may use a nondeterministic or side-effecting
-    /// builtin (also through by-name arguments of `env`).
+    /// builtin (also through by-name arguments and operator parameters of `env`).
     pub(super) fn volatile_expr(&self, e: &hir::Expr, env: &LEnv) -> bool {
         if self.expr_volatile(e) {
             return true;
         }
-        env.binds.iter().any(|(_, b)| matches!(b, LBind::Thunk(t, _) if self.expr_volatile(t)))
+        env.binds.iter().any(|(_, b)| match b {
+            LBind::Thunk(t, _) => self.expr_volatile(t),
+            LBind::Op(super::LOp::Ref(r)) => match r {
+                OpRef::Def(d) => self.def_volatile(*d),
+                OpRef::Const(c) => matches!(self.ip.const_op_ref(*c), Some(OpRef::Def(d)) if self.def_volatile(d)),
+                OpRef::Builtin(b) => self.ip.is_effectful_builtin(*b),
+                OpRef::Param(_) => true,
+            },
+            LBind::Op(super::LOp::Lambda(_, body, _)) => self.expr_volatile(body),
+            LBind::Ir(_) => false,
+        })
     }
 
     /// Whether evaluating `e` may create new strings (also through by-name
@@ -850,6 +860,27 @@ impl Lowerer<'_> {
         Some((def.params.clone(), body.clone(), self.def_env(d, env), Some(d)))
     }
 
+    /// Resolve an operator reference (`Def`, `.cfg`-substituted `Const`, or
+    /// operator `Param` bound to a `Def`/`Const` ref) to its target `DefId`.
+    pub(super) fn resolve_peel_def(&self, op: OpRef, env: &LEnv) -> Option<hir::DefId> {
+        match op {
+            OpRef::Def(d) => Some(d),
+            OpRef::Const(c) => match self.ip.const_op_ref(c)? {
+                OpRef::Def(d) => Some(d),
+                _ => None,
+            },
+            OpRef::Param(p) => match env.lookup(p, &self.ip.prog)? {
+                LBind::Op(LOp::Ref(OpRef::Def(d))) => Some(d),
+                LBind::Op(LOp::Ref(OpRef::Const(c))) => match self.ip.const_op_ref(c)? {
+                    OpRef::Def(d) => Some(d),
+                    _ => None,
+                },
+                _ => None,
+            },
+            OpRef::Builtin(_) => None,
+        }
+    }
+
     /// Resolve references to zero-arity operators and LET/call-by-name
     /// bindings to the expression they stand for.
     /// Whether `e` is (behind definitions / by-name arguments) a value
@@ -861,9 +892,11 @@ impl Lowerer<'_> {
         }
         // An operator call whose body is a constructor (e.g. a record).
         match &*e.kind {
-            H::Apply { op: OpRef::Def(d), args } if !args.is_empty() => self.def_target(*d, env).is_some_and(|(_, body, base, _)| {
-                is_constructor(&body) || self.peel(&body, &base).is_some_and(|(p, _)| is_constructor(&p))
-            }),
+            H::Apply { op, args } if !args.is_empty() => {
+                self.resolve_peel_def(*op, env).and_then(|d| self.def_target(d, env)).is_some_and(|(_, body, base, _)| {
+                    is_constructor(&body) || self.peel(&body, &base).is_some_and(|(p, _)| is_constructor(&p))
+                })
+            }
             _ => false,
         }
     }
@@ -879,9 +912,11 @@ impl Lowerer<'_> {
         }
         match &*e.kind {
             H::Let { body, .. } => self.builds(body, env, depth - 1),
-            H::Apply { op: OpRef::Def(d), args } if !args.is_empty() => {
+            H::Apply { op, args } if !args.is_empty() => {
                 // (The arguments are not bound: only the body's form matters.)
-                self.def_target(*d, env).is_some_and(|(_, body, base, _)| self.builds(&body, &base, depth - 1))
+                self.resolve_peel_def(*op, env)
+                    .and_then(|d| self.def_target(d, env))
+                    .is_some_and(|(_, body, base, _)| self.builds(&body, &base, depth - 1))
             }
             _ => false,
         }
@@ -892,12 +927,16 @@ impl Lowerer<'_> {
     pub(super) fn peel_call(&self, e: &hir::Expr, env: &LEnv) -> Option<(hir::Expr, LEnv)> {
         let (mut e, mut env) = self.peel(e, env)?;
         for _ in 0..8 {
-            let H::Apply { op: OpRef::Def(d), args } = &*e.kind else { break };
+            let H::Apply { op, args } = &*e.kind else { break };
             if args.is_empty() {
                 break;
             }
-            let (params, body, base, def) = self.def_target(*d, &env)?;
-            if params.len() != args.len() || params.iter().any(|p| self.ip.prog.locals[p.idx()].arity > 0) {
+            let Some(d) = self.resolve_peel_def(*op, &env) else { break };
+            let (params, body, base, def) = self.def_target(d, &env)?;
+            if params.len() != args.len()
+                || params.iter().any(|p| self.ip.prog.locals[p.idx()].arity > 0)
+                || def.is_some_and(|d| self.inline_stack.contains(&d))
+            {
                 return None;
             }
             // Arguments evaluated eagerly: no component may be
@@ -924,13 +963,32 @@ impl Lowerer<'_> {
         let (mut e, mut env) = (e.clone(), env.clone());
         for _ in 0..16 {
             match &*e.kind {
-                H::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
+                H::Apply { op, args } if args.is_empty() => {
+                    let Some(d) = self.resolve_peel_def(*op, &env) else {
+                        return Some((e, env));
+                    };
                     // A LET definition computed once at its LET (see
                     // `let_temps`): not re-evaluated where it is used.
-                    if !primed && matches!(env.lookup(tlx_eval::env::let_cache_key(*d), &self.ip.prog), Some(LBind::Ir(_))) {
+                    if !primed && matches!(env.lookup(tlx_eval::env::let_cache_key(d), &self.ip.prog), Some(LBind::Ir(_))) {
                         return Some((e, env));
                     }
-                    let (params, body, base, def) = self.def_target(*d, &env)?;
+                    let (params, body, base, def) = self.def_target(d, &env)?;
+                    if !params.is_empty() || def.is_some_and(|d| self.inline_stack.contains(&d)) {
+                        return None;
+                    }
+                    (e, env) = (body, base);
+                }
+                H::Const(c) => {
+                    let Some(d) = self.ip.const_def(*c) else {
+                        return Some((e, env));
+                    };
+                    let rd = self.ip.redirect_def(d);
+                    if !self.ip.is_const_def(rd) || self.ip.def_effectful(rd) {
+                        return Some((e, env));
+                    }
+                    let Some((params, body, base, def)) = self.def_target(d, &env) else {
+                        return Some((e, env));
+                    };
                     if !params.is_empty() || def.is_some_and(|d| self.inline_stack.contains(&d)) {
                         return None;
                     }
