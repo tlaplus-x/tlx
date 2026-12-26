@@ -360,14 +360,29 @@ impl Eval<'_> {
                 // is free.)
                 let mut elems = std::mem::take(&mut self.sets[*id]);
                 elems.clear();
+                let mut any_empty = false;
                 for s in sets {
-                    match self.node(s)? {
-                        V::K(s @ (Value::Set(_) | Value::Interval(..))) => elems.push(s),
-                        _ => return None,
+                    match self.node(s) {
+                        Some(V::K(s @ (Value::Set(_) | Value::Interval(..)))) => {
+                            let Ok(len) = tlx_value::ops::size(&s) else {
+                                self.sets[*id] = elems;
+                                return None;
+                            };
+                            any_empty |= len == 0;
+                            elems.push(s);
+                        }
+                        _ => {
+                            self.sets[*id] = elems;
+                            return None;
+                        }
                     }
                 }
+                if any_empty {
+                    self.sets[*id] = elems;
+                    return Some(V::K(Value::Bool(!*exists)));
+                }
                 let mut unknown = false;
-                let decided = self.quant(*exists, vars, &elems, body, 0, &mut unknown);
+                let decided = self.quant(*exists, vars, &elems, body, vars.len(), &mut unknown);
                 self.sets[*id] = elems;
                 if decided? {
                     V::K(Value::Bool(*exists))
@@ -402,11 +417,13 @@ impl Eval<'_> {
         })
     }
 
-    /// The instances of a quantifier from variable `k` on: whether one
-    /// decided it (`exists`: one is TRUE, else one is FALSE); `unknown`:
-    /// one is not known.
+    /// The instances of a quantifier for the first `k` bound variables
+    /// (`vars[..k]`): whether one decided it (`exists`: one is TRUE, else one
+    /// is FALSE); `unknown`: one is not known. Recurses from `k = vars.len()`
+    /// down to `0` so `vars[0]` varies fastest (innermost loop), matching
+    /// TLC's `ContextEnumerator` and `Interp::for_each_binding`.
     fn quant(&mut self, exists: bool, vars: &[(usize, usize)], sets: &[Value], body: &Node, k: usize, unknown: &mut bool) -> Option<bool> {
-        let Some(&(slot, set)) = vars.get(k) else {
+        if k == 0 {
             return Some(match self.boolean(body)? {
                 Some(b) => b == exists,
                 None => {
@@ -414,13 +431,14 @@ impl Eval<'_> {
                     false
                 }
             });
-        };
+        }
+        let (slot, set) = vars[k - 1];
         // (The enumeration order of a set or an interval is its order.)
         match &sets[set] {
             Value::Interval(lo, hi) => {
                 for i in *lo..=*hi {
                     self.slots[slot] = Value::Int(i);
-                    if self.quant(exists, vars, sets, body, k + 1, unknown)? {
+                    if self.quant(exists, vars, sets, body, k - 1, unknown)? {
                         return Some(true);
                     }
                 }
@@ -428,7 +446,7 @@ impl Eval<'_> {
             Value::Set(es) => {
                 for v in es.iter() {
                     self.slots[slot] = v.clone();
-                    if self.quant(exists, vars, sets, body, k + 1, unknown)? {
+                    if self.quant(exists, vars, sets, body, k - 1, unknown)? {
                         return Some(true);
                     }
                 }
@@ -540,5 +558,169 @@ pub(super) fn apply(ip: &Interp, op: B, a: &[&Value]) -> Option<Value> {
             ip.builtin2(op, x, y).ok()
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tlx_sema::hir::{DefKind, ExprKind as H};
+    use tlx_value::{ops, Value};
+
+    use crate::env::Env;
+    use crate::eval::Ctx;
+    use crate::interp::Interp;
+
+    use super::SeqPred;
+
+    fn load_interp(body: &str, paranoid: bool) -> Arc<Interp> {
+        let dir = tlx_testkit::TempDir::new("seqfilter-mod");
+        let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+        let prog = tlx_sema::Program::load(&path, &[]).expect("load program");
+        let mut ip = Interp::new(prog, Default::default()).expect("new interp");
+        Arc::get_mut(&mut ip).expect("unique Interp").set_paranoid(paranoid);
+        ip
+    }
+
+    fn compile_pred(ip: &Arc<Interp>, name: &str) -> SeqPred {
+        let def = ip.root_def(name).unwrap_or_else(|| panic!("missing def {name}"));
+        let DefKind::Op(expr) = &ip.prog.defs[def.idx()].kind else { panic!("{name} is not an Op") };
+        let H::SetFilter { bound, pred } = &*expr.kind else { panic!("{name} is not a SetFilter") };
+        SeqPred::compile(ip, &bound.vars, pred, &Env::default()).unwrap_or_else(|| panic!("{name} must compile as SeqPred"))
+    }
+
+    fn eval_filter_elems(ip: &Arc<Interp>, name: &str) -> Result<Vec<Value>, String> {
+        let def = ip.root_def(name).unwrap_or_else(|| panic!("missing def {name}"));
+        let DefKind::Op(expr) = &ip.prog.defs[def.idx()].kind else { panic!("{name} is not an Op") };
+        let set = ip.eval(expr, &Env::default(), &Ctx::NONE).map_err(|e| e.to_string())?;
+        ops::enumerate_normalized(&set).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn quant_matches_context_enumerator_order_across_arities_and_nesting() {
+        let spec = r#"
+EXTENDS Integers, Sequences
+Exists2 == {s \in [1..2 -> {1, 2}] :
+    \E i, j \in 1..Len(s) :
+        IF i = 1 /\ j = 2 THEN TRUE
+        ELSE IF i = 2 /\ j = 1 THEN s[1] = "boom"
+        ELSE FALSE}
+Forall2 == {s \in [1..2 -> {1, 2}] :
+    \A i, j \in 1..Len(s) :
+        IF i = 1 /\ j = 2 THEN FALSE
+        ELSE IF i = 2 /\ j = 1 THEN s[1] = "boom"
+        ELSE TRUE}
+ZeroBased == {s \in [1..2 -> {1, 2}] :
+    \E i, j \in 0..(Len(s) - 1) :
+        IF i = 0 /\ j = 1 THEN TRUE
+        ELSE IF i = 1 /\ j = 0 THEN s[1] = "boom"
+        ELSE FALSE}
+Exists3FastI == {s \in [1..2 -> {1, 2}] :
+    \E i \in 1..Len(s), j \in {1, 2}, k \in 0..1 :
+        IF i = 1 /\ j = 1 /\ k = 1 THEN TRUE
+        ELSE IF i = 2 /\ j = 1 /\ k = 0 THEN s[1] = "boom"
+        ELSE FALSE}
+Exists3FastJ == {s \in [1..2 -> {1, 2}] :
+    \E i \in 1..Len(s), j \in {1, 2}, k \in 0..1 :
+        IF i = 1 /\ j = 1 /\ k = 1 THEN TRUE
+        ELSE IF i = 1 /\ j = 2 /\ k = 0 THEN s[1] = "boom"
+        ELSE FALSE}
+Forall3 == {s \in [1..2 -> {1, 2}] :
+    \A i \in 1..Len(s), j \in {1, 2}, k \in 0..1 :
+        IF i = 1 /\ j = 1 /\ k = 1 THEN FALSE
+        ELSE IF i = 2 /\ j = 1 /\ k = 0 THEN s[1] = "boom"
+        ELSE TRUE}
+NestedExists == {s \in [1..2 -> {1, 2}] :
+    \E i \in 1..Len(s) : (\E j \in 1..Len(s) :
+        IF i = 1 /\ j = 2 THEN TRUE
+        ELSE IF i = 2 /\ j = 1 THEN s[1] = "boom"
+        ELSE FALSE)}
+NestedForall == {s \in [1..2 -> {1, 2}] :
+    \A i \in 1..Len(s) : (\A j \in 1..Len(s) :
+        IF i = 1 /\ j = 2 THEN FALSE
+        ELSE IF i = 2 /\ j = 1 THEN s[1] = "boom"
+        ELSE TRUE)}
+EmptyFirstExists == {s \in [1..2 -> {1, 2}] :
+    \E i \in {}, j \in 1..Len(s) : s[1] = "boom"}
+EmptyIntervalForall == {s \in [1..2 -> {1, 2}] :
+    \A i \in 2..1, j \in 1..Len(s) : s[1] = "boom"}
+ValidMultiBound == {s \in [1..2 -> {1, 2}] :
+    \E i \in 1..Len(s), j \in {1, 2}, k \in 0..1 : i = 2 /\ j = 1 /\ k = 0 /\ s[i] = j}
+"#;
+        let fast = load_interp(spec, false);
+        let ref_ip = load_interp(spec, true);
+        let range = [Value::Int(1), Value::Int(2)];
+
+        for name in ["Exists2", "Forall2", "ZeroBased", "Exists3FastI", "Exists3FastJ", "Forall3"] {
+            let pred = compile_pred(&fast, name);
+            assert!(pred.quants >= 1, "{name} must exercise runtime Node::Quant");
+            assert_eq!(
+                pred.filter(&fast, 2, &range, &mut |_, _| Ok(true)).expect("filter"),
+                None,
+                "{name}: SeqPred::check must detect the earlier ContextEnumerator error and decline"
+            );
+            let err_fast = eval_filter_elems(&fast, name).expect_err(&format!("{name} fast must err"));
+            let err_ref = eval_filter_elems(&ref_ip, name).expect_err(&format!("{name} ref must err"));
+            assert!(err_fast.contains("boom") || err_fast.contains("compare"), "{name} fast: {err_fast}");
+            assert_eq!(err_fast, err_ref, "{name} fast and paranoid ref errors must match");
+        }
+
+        for (name, expected_len) in [
+            ("NestedExists", 4usize),
+            ("NestedForall", 0usize),
+            ("EmptyFirstExists", 0usize),
+            ("EmptyIntervalForall", 4usize),
+            ("ValidMultiBound", 2usize),
+        ] {
+            let pred = compile_pred(&fast, name);
+            assert!(pred.quants >= 1, "{name} must exercise runtime Node::Quant");
+            let mut visited = Vec::new();
+            let handled = pred
+                .filter(&fast, 2, &range, &mut |x, known| {
+                    assert_eq!(known, Some(true), "{name}: decided prefix must emit known=Some(true)");
+                    visited.push(x);
+                    Ok(true)
+                })
+                .expect("filter");
+            assert_eq!(handled, Some(true), "{name} must be handled directly by SeqPred");
+            let fast_elems = eval_filter_elems(&fast, name).unwrap_or_else(|e| panic!("{name} fast: {e}"));
+            let ref_elems = eval_filter_elems(&ref_ip, name).unwrap_or_else(|e| panic!("{name} ref: {e}"));
+            assert_eq!(fast_elems.len(), expected_len, "{name} len");
+            assert_eq!(visited, ref_elems, "{name} SeqPred vs ref");
+            assert_eq!(fast_elems, ref_elems, "{name} fast vs ref");
+        }
+    }
+
+    #[test]
+    fn quant_validates_32bit_interval_bounds_before_short_circuit_or_empty() {
+        let spec = r#"
+EXTENDS Integers, Sequences
+OverflowLiteral == {s \in [1..2 -> {1, 2}] :
+    \E i \in (-1500000000..1500000000) : i = -1500000000 \/ s[1] = 1}
+OverflowDynamic == {s \in [1..2 -> {1, 2}] :
+    \E i \in (-1500000000..(1500000000 + Len(s))) : i = -1500000000 \/ s[1] = 1}
+EmptyThenOverflow == {s \in [1..2 -> {1, 2}] :
+    \E i \in {}, j \in (-1500000000..1500000000) : s[1] = 1}
+OverflowThenEmpty == {s \in [1..2 -> {1, 2}] :
+    \E i \in (-1500000000..1500000000), j \in {} : s[1] = 1}
+"#;
+        let fast = load_interp(spec, false);
+        let ref_ip = load_interp(spec, true);
+        let range = [Value::Int(1), Value::Int(2)];
+
+        for name in ["OverflowLiteral", "OverflowDynamic", "EmptyThenOverflow", "OverflowThenEmpty"] {
+            let pred = compile_pred(&fast, name);
+            assert!(pred.quants >= 1, "{name} must exercise runtime Node::Quant");
+            assert_eq!(
+                pred.filter(&fast, 2, &range, &mut |_, _| Ok(true)).expect("filter"),
+                None,
+                "{name}: SeqPred must reject overflowing interval bounds and fall back"
+            );
+            let err_fast = eval_filter_elems(&fast, name).expect_err(&format!("{name} fast must err"));
+            let err_ref = eval_filter_elems(&ref_ip, name).expect_err(&format!("{name} ref must err"));
+            assert!(err_fast.contains("Size of interval value exceeds the maximum representable size (32bits)"), "{name} fast: {err_fast}");
+            assert_eq!(err_fast, err_ref, "{name} fast and paranoid ref errors must match");
+        }
     }
 }

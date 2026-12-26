@@ -118,6 +118,7 @@ impl Lowerer<'_> {
         // evaluated under earlier bindings, and TLC evaluates them in order.
         let mut elide_prefix = !expr_ctx
             && !self.compatibility
+            && !self.paranoid
             && !st.partial
             && !self.hir_volatile(&body, env, 0)
             && !super::stmt::cont_volatile(self, k)

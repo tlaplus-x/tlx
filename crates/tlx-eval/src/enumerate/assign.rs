@@ -111,7 +111,10 @@ impl<'a> Enumerator<'a> {
     /// Stream `set` element by element into `self.assign`, propagating the
     /// first error and stopping as soon as the continuation asks to stop.
     fn assign_stream(&mut self, v: VarId, set: &Value, k: &Cont) -> EResult<bool> {
-        if !self.init() && matches!(set, Value::LazySet(l) if matches!(**l, LazySet::Subset(_) | LazySet::Union(_))) {
+        if !self.ip.bypass_fast_paths()
+            && !self.init()
+            && matches!(set, Value::LazySet(l) if matches!(**l, LazySet::Subset(_) | LazySet::Union(_)))
+        {
             if let Some(done) = self.try_assign_constrained_subsets(v, set, k, 0)? {
                 return Ok(done);
             }
@@ -168,6 +171,84 @@ impl<'a> Enumerator<'a> {
                 self.assign_each(v, ops::enumerate_normalized(&ps)?, k)
             }
             None => self.test(e, env, k),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tlx_value::Value;
+
+    use crate::interp::Interp;
+    use crate::InterpModel;
+
+    fn load_model(body: &str, paranoid: bool) -> InterpModel {
+        let dir = tlx_testkit::TempDir::new("assign-paranoid");
+        let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+        let prog = tlx_sema::Program::load(&path, &[]).expect("load");
+        let cfg = tlx_front::cfg::parse_cfg("INIT Init\nNEXT Next\n").expect("cfg");
+        let mut ip = Interp::new(prog, cfg).expect("interp");
+        Arc::get_mut(&mut ip).expect("unique").set_paranoid(paranoid);
+        InterpModel::new(ip).expect("model")
+    }
+
+    fn successors(model: &InterpModel, s0: &[Value]) -> Result<Vec<Vec<Value>>, crate::EvalError> {
+        let mut out = Vec::new();
+        for a in model.actions() {
+            let mut emit = |s1: &[Option<Value>]| {
+                out.push(s1.iter().map(|v| v.clone().expect("assigned")).collect());
+                Ok(true)
+            };
+            model.ip.successors(s0, 0, a, &mut emit)?;
+        }
+        Ok(out)
+    }
+
+    #[test]
+    fn paranoid_bypasses_constrained_subset_assignment_fast_path() {
+        for form in
+            ["x' \\in SUBSET (1..10) /\\ 1 \\in x' /\\ Cardinality(x') = 1", "x' \\subseteq (1..10) /\\ 1 \\in x' /\\ Cardinality(x') = 1"]
+        {
+            let body = format!(
+                "EXTENDS Integers, FiniteSets\n\
+                 VARIABLE x\n\
+                 Init == x = {{}}\n\
+                 Next == {form}\n"
+            );
+            let fast = load_model(&body, false);
+            let paranoid = load_model(&body, true);
+            let s0 = [Value::set_from(vec![]).unwrap()];
+            let expected = vec![vec![Value::set_from(vec![Value::Int(1)]).unwrap()]];
+
+            // Normal mode narrows SUBSET (1..10) directly to {{1}} and finishes well
+            // inside a tight 500-tick evaluation budget.
+            let fast_budgeted = fast.ip.with_eval_fuel(500, || successors(&fast, &s0)).expect("fast path must stay within budget");
+            assert_eq!(fast_budgeted, expected, "{form}: fast budgeted");
+
+            // Under `set_paranoid(true)` or `without_effects`, `bypass_fast_paths()`
+            // skips `try_assign_constrained_subsets` and streams all 2^10 subsets,
+            // exhausting the tight 500-tick budget while yielding the exact same
+            // successors without the cap.
+            let paranoid_err = paranoid
+                .ip
+                .with_eval_fuel(500, || successors(&paranoid, &s0))
+                .expect_err("paranoid mode must bypass try_assign_constrained_subsets");
+            assert!(paranoid_err.is_speculative_abort(), "{form}: expected fuel abort, got {paranoid_err}");
+
+            let ref_err = fast
+                .ip
+                .without_effects(|| fast.ip.with_eval_fuel(500, || successors(&fast, &s0)))
+                .expect_err("without_effects must bypass try_assign_constrained_subsets");
+            assert!(ref_err.is_speculative_abort(), "{form}: expected fuel abort, got {ref_err}");
+
+            assert_eq!(successors(&paranoid, &s0).expect("paranoid unbudgeted"), expected, "{form}: paranoid");
+            assert_eq!(
+                fast.ip.without_effects(|| successors(&fast, &s0)).expect("without_effects unbudgeted"),
+                expected,
+                "{form}: without_effects"
+            );
         }
     }
 }

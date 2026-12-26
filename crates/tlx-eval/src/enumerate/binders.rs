@@ -23,6 +23,7 @@ impl<'a> Enumerator<'a> {
         if !self.random
             && !self.enabled
             && !ip.compatibility()
+            && !ip.bypass_fast_paths()
             && !has_effects(ip, body, env, 0)
             && !cont_has_effects(ip, k)
             && !bounds.iter().any(|b| domain_has_effects(ip, b, env))
@@ -472,3 +473,76 @@ pub(crate) fn would_leading_test_filter(ip: &Arc<Interp>, s0: &[Value], level: u
 /// The largest materialized binder domain whose leading test is evaluated to
 /// filter it (`c1cs`'s message set is 16 elements).
 const MAX_DOMAIN_FILTER: usize = 65536;
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tlx_value::Value;
+
+    use crate::interp::Interp;
+    use crate::InterpModel;
+
+    fn load_model(body: &str, cfg: &str, paranoid: bool) -> InterpModel {
+        let dir = tlx_testkit::TempDir::new("binders-paranoid");
+        let path = dir.write("M.tla", &tlx_testkit::module("M", body));
+        let prog = tlx_sema::Program::load(&path, &[]).expect("load");
+        let parsed = tlx_front::cfg::parse_cfg(cfg).expect("cfg");
+        let mut ip = Interp::new(prog, parsed).expect("interp");
+        Arc::get_mut(&mut ip).expect("unique").set_paranoid(paranoid);
+        InterpModel::new(ip).expect("model")
+    }
+
+    fn successors(model: &InterpModel, s0: &[Value]) -> Vec<Vec<Value>> {
+        let state = crate::model::State::new(Arc::from(s0), 0, 0);
+        let mut out = Vec::new();
+        for i in 0..model.actions().len() {
+            model.successor_values_of(&state, i, &mut |t| out.push(t.to_vec())).expect("successors");
+        }
+        out
+    }
+
+    #[test]
+    fn paranoid_bypasses_unused_leading_binder_elision() {
+        let body = r#"
+EXTENDS Integers, FiniteSets
+CONSTANT Proc, Msg
+VARIABLES pc, bcastMsg, rcvdMsg
+Init == pc = "RUN" /\ bcastMsg = {1, 3, 5} /\ rcvdMsg = {}
+Receive ==
+  pc # "STOP"
+  /\ \E sndr \in Proc, msg \in Msg :
+    /\ msg \in bcastMsg
+    /\ msg \notin rcvdMsg
+    /\ rcvdMsg' = rcvdMsg \cup {msg}
+    /\ bcastMsg' = bcastMsg
+    /\ pc' = pc
+Next == Receive
+"#;
+        let cfg = "CONSTANT Proc = {1, 2, 3, 4}\nCONSTANT Msg = {1, 2, 3, 4, 5, 6}\nINIT Init\nNEXT Next\n";
+        let s0 = vec![
+            Value::str("RUN"),
+            Value::set_from(vec![Value::Int(1), Value::Int(3), Value::Int(5)]).unwrap(),
+            Value::set_from(vec![]).unwrap(),
+        ];
+
+        let fast = load_model(body, cfg, false);
+        let paranoid = load_model(body, cfg, true);
+
+        let fast_succs = successors(&fast, &s0);
+        let paranoid_succs = successors(&paranoid, &s0);
+        let ref_succs = fast.ip.without_effects(|| successors(&fast, &s0));
+
+        assert_eq!(fast_succs.len(), 3, "normal default mode elides unused sndr binder (3 transitions)");
+        assert_eq!(paranoid_succs.len(), 12, "set_paranoid(true) must bypass unused-leading-binder elision (12 transitions)");
+        assert_eq!(ref_succs.len(), 12, "without_effects must bypass unused-leading-binder elision (12 transitions)");
+        assert_eq!(paranoid_succs, ref_succs, "paranoid and without_effects must emit identical transitions");
+
+        let mut dedup = paranoid_succs;
+        dedup.sort();
+        dedup.dedup();
+        let mut fast_sorted = fast_succs;
+        fast_sorted.sort();
+        assert_eq!(dedup, fast_sorted, "distinct successors must match across normal and paranoid modes");
+    }
+}
