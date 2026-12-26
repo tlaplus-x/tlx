@@ -1,6 +1,7 @@
 """Recording and replaying saved state-spec oracle bundles."""
 import json
 import os
+import re
 import shutil
 import sys
 import tempdirs
@@ -33,6 +34,18 @@ def record(names):
     return 0
 
 
+def _probe_variant(meta):
+    """The saved regression's tagged probe variant, when recorded."""
+    feats = meta.get("features")
+    if isinstance(feats, dict):
+        return feats.get("infinite_fn_isfiniteset")
+    if isinstance(feats, str):
+        m = re.search(r"\binfinite_fn_isfiniteset=(\S+)", feats)
+        if m:
+            return m.group(1)
+    return None
+
+
 def replay(runner, names, modes, scratch):
     """[CaseResult] of the saved regressions in `modes`."""
     cases = []
@@ -49,13 +62,25 @@ def replay(runner, names, modes, scratch):
         with open(os.path.join(artifacts.SPECS, "tlc", name + ".out")) as f:
             out = f.read()
         want = must(out, None)
-        key = name
+        meta = {}
         if os.path.exists(os.path.join(artifacts.SPECS, name + ".json")):
             with open(os.path.join(artifacts.SPECS, name + ".json")) as f:
-                key = json.load(f).get("variant", name)
+                meta = json.load(f)
+        key = meta.get("variant", name)
+        variant = _probe_variant(meta)
+        # A 1-worker compiled-tier replay needs the interpreter baseline for
+        # the shared tier-exit parity check.
+        need_baseline = any(m in ("compile", "paranoid", "recover") and mode_variant(key, m)[2] == 1
+                            for m in modes)
+        first = (run_tlx(runner.binary, d, name, "interp", 120, want.get("distinct"), key=key)
+                 if need_baseline else None)
         for mode in modes:
-            got = run_tlx(runner.binary, d, name, mode, 120, want.get("distinct"), key=key)
-            diffs, note = runner.compare(d, name, want, got, mode_variant(key, mode)[2], mode=mode, tlc_out=out)
+            got = first if mode == "interp" and first is not None else run_tlx(
+                runner.binary, d, name, mode, 120, want.get("distinct"), key=key)
+            diffs, note = runner.mode_verdict(d, name, want, got, mode=mode,
+                                              workers=mode_variant(key, mode)[2], tlc_out=out,
+                                              first=first if mode != "interp" else None,
+                                              variant=variant)
             cases.append(CaseResult(f"replay/{name}/{mode}", "fail" if diffs else "pass",
                                     {"kind": got.get("result"), "differs": diffs, "note": note, "tlc": brief(want), "tlx": brief(got)}))
             print(f"{'FAIL' if diffs else 'PASS'} replay/{name}/{mode} tlc={brief(want)} tlx={brief(got)}"

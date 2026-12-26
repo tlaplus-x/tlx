@@ -13,7 +13,7 @@ from tracecheck import must
 from tlxlib import ROOT
 from .artifacts import save_regression
 from .expressions import StateGen, subst
-from .judgment import brief, judge
+from .judgment import brief
 from .model import FILTER_TIMEOUT
 from .render import features, render, write_spec
 from .runner import mode_variant, run_tlc, run_tlx
@@ -273,9 +273,11 @@ class Shrinker:
         try:
             write_spec(d, s)
             r = self.runner
+            variant = s.features.get("infinite_fn_isfiniteset")
             if self.sig[1] in ("paranoid", "crash", "timeout"):
                 got = run_tlx(r.binary, d, s.name, self.mode, 60, key=s.variant)
-                diffs, _ = judge(d, s.name, {"result": "success"}, got, 4, None, mode=self.mode)
+                diffs, _ = r.mode_verdict(d, s.name, {"result": "success"}, got, mode=self.mode,
+                                          workers=4, variant=variant)
                 return self.sig[1] in diffs
             if self.against_interp:
                 want = run_tlx(r.binary, d, s.name, "interp", FILTER_TIMEOUT * 2)
@@ -283,18 +285,26 @@ class Shrinker:
                     return False
                 interp = True
                 tlc_out = want.get("out")
-            else:
-                out, rc, _ = run_tlc(d, s.name, 30)
-                if out is None or "Semantic errors" in out or "*** Errors:" in out:
-                    return False
-                want = must(out, rc)
-                if want["result"] in (None, "unknown"):
-                    return False
-                interp = None
-                tlc_out = out
+                got = run_tlx(r.binary, d, s.name, self.mode, 60, want.get("distinct"), key=s.variant)
+                diffs, _ = r.mode_verdict(d, s.name, want, got, mode=self.mode,
+                                          workers=mode_variant(s.variant or s.name, self.mode)[2],
+                                          tlc_out=tlc_out, interp=True, first=want, variant=variant)
+                return bool(diffs) and signature(self.mode, diffs) == self.sig
+            out, rc, _ = run_tlc(d, s.name, 30)
+            if out is None or "Semantic errors" in out or "*** Errors:" in out:
+                return False
+            want = must(out, rc)
+            if want["result"] in (None, "unknown"):
+                return False
             got = run_tlx(r.binary, d, s.name, self.mode, 60, want.get("distinct"), key=s.variant)
-            diffs, _ = judge(d, s.name, want, got, mode_variant(s.variant or s.name, self.mode)[2],
-                             r.validated, interp=interp, mode=self.mode, tlc_out=tlc_out)
+            workers = mode_variant(s.variant or s.name, self.mode)[2]
+            first = None
+            if self.sig[1] == "exit" and self.mode in ("compile", "paranoid", "recover") and workers == 1:
+                first = run_tlx(r.binary, d, s.name, "interp", 60, key=s.variant)
+                if first["result"] in ("timeout", None, "unknown"):
+                    return False
+            diffs, _ = r.mode_verdict(d, s.name, want, got, mode=self.mode, workers=workers,
+                                      tlc_out=out, first=first, variant=variant)
             return bool(diffs) and signature(self.mode, diffs) == self.sig
         finally:
             shutil.rmtree(d, ignore_errors=True)
@@ -367,8 +377,15 @@ def shrink_one(a, runner, f, entry, out_dir):
     want = must(out, rc)
     key = f["spec"].variant or f["spec"].name
     got = run_tlx(runner.binary, d, small.name, f["mode"], 120, want.get("distinct"), key=key)
-    diffs, note = judge(d, small.name, want, got, mode_variant(key, f["mode"])[2],
-                        runner.validated, mode=f["mode"], tlc_out=out)
+    workers = mode_variant(key, f["mode"])[2]
+    first = None
+    if "exit" in f["diffs"] and f["mode"] in ("compile", "paranoid", "recover") and workers == 1:
+        first = run_tlx(runner.binary, d, small.name, "interp", 120, key=key)
+        if first["result"] in ("timeout", None, "unknown"):
+            first = None
+    diffs, note = runner.mode_verdict(d, small.name, want, got, mode=f["mode"], workers=workers,
+                                      tlc_out=out, first=first,
+                                      variant=small.features.get("infinite_fn_isfiniteset"))
     with open(os.path.join(d, f"tlx-{f['mode']}.out"), "w") as fo:
         fo.write(got.get("out", ""))
     flags, env, workers = mode_variant(key, f["mode"])

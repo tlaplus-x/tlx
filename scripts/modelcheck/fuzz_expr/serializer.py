@@ -34,7 +34,7 @@ def lazy_fn_key(text):
 def classify(tlc, tlx):
     """None if the results agree, else the kind of discrepancy."""
     if tlc is None or tlx is None:
-        return None
+        return "infrastructure"
     if "infrastructure" in (tlc[0], tlx[0]):
         return "infrastructure"
     if tlc[0] == "timeout" or tlx[0] == "timeout":

@@ -1,6 +1,7 @@
 """State-level TLC contract judgments and narrow known-defect classifiers."""
 import os
-from contract import compare as compare_contract
+from contract import compare as compare_contract, is_startup_error, pre_init_mismatch
+from tlc import STARTUP_ERROR_CLASSES
 from modelcheck.fuzz_expr.hetero import ORACLE_SIZE_ERROR, UNION_PROBES, function_comparison_defect
 from modelcheck.structure import cfg_names, cfg_sections, has_view_or_symmetry
 from tlc import error_class, pre_init
@@ -9,9 +10,25 @@ from tracecheck import must
 from .model import SAFETY
 
 
+PARANOID_MARKERS = ("TLX_PARANOID", "TLX_SYMMETRY_PARANOID")
+
+
 def paranoid_text(out):
-    i = out.find("TLX_PARANOID")
+    out = out or ""
+    hits = [out.find(m) for m in PARANOID_MARKERS if m in out]
+    i = min(hits) if hits else -1
     return out[max(0, i - 200):i + 600] if i >= 0 else ""
+
+
+def trace_structure_error(result, got):
+    """Why `got`'s counterexample trace is structurally malformed, or None."""
+    states, loop = got.get("lasso") or ([], None)
+    names = ([got["violated"]] if got.get("violated") else
+             (["?"] if result in ("safety failure", "property failure") else None))
+    reason = tracecheck.structural_error(result, states, loop, names)
+    if reason == "empty counterexample":
+        return f"{result} has no counterexample trace"
+    return reason
 
 
 def _annotate(result, out):
@@ -27,7 +44,19 @@ def _annotate(result, out):
         enriched["error_class"] = error_class(out, result.get("exit"))
     if phase_missing:
         explored = any(result.get(k) is not None for k in ("distinct", "generated", "depth"))
-        enriched["pre_init"] = False if explored else pre_init(out)
+        if explored:
+            enriched["pre_init"] = False
+        elif enriched.get("error_class") in STARTUP_ERROR_CLASSES:
+            enriched["pre_init"] = pre_init(out)
+        else:
+            # A bare synthetic error line without TLC/tlx run context is not
+            # evidence of a pre-Init failure; real outputs carry the banner,
+            # parsing lines or exploration markers.
+            context = any(marker in out for marker in (
+                "TLC", "tlx", "Parsing file", "Computing initial states",
+                "Finished computing initial states", "states generated",
+                "Simulation using seed", "Progress("))
+            enriched["pre_init"] = pre_init(out) if context else False
     return enriched
 
 
@@ -78,6 +107,12 @@ def judge_simulation(d, name, want, got, validated, interp=None, tlc_out=None):
     against an exhaustive BFS oracle `want`."""
     want = _annotate(want, tlc_out if tlc_out is not None else want.get("out"))
     got = _annotate(got, got.get("out"))
+    if any(marker in got.get("out", "") for marker in PARANOID_MARKERS):
+        return ["paranoid"], paranoid_text(got.get("out", ""))
+    if got.get("exit") in (2, 101):
+        return ["crash"], f"simulation exit {got.get('exit')}: {got.get('out', '')[-300:]}"
+    if want.get("exit") in (2, 101):
+        return ["crash"], f"oracle exit {want.get('exit')}"
     if exit_inconsistent(want):
         return ["exit"], f"oracle result {want.get('result')} with exit {want.get('exit')}"
     if exit_inconsistent(got):
@@ -86,6 +121,8 @@ def judge_simulation(d, name, want, got, validated, interp=None, tlc_out=None):
     if (wres == "error" and gres == "error" and want.get("error_class") is not None
             and got.get("error_class") is not None and want.get("error_class") != got.get("error_class")):
         return ["error_class"], f"simulation error class {got.get('error_class')} differs from {want.get('error_class')}"
+    if pre_init_mismatch(want, got):
+        return ["pre_init"], "simulation error phase differs from BFS oracle"
     if gres == "success":
         if wres == "error" and _is_startup_or_init_error(d, name, want, tlc_out):
             return ["result"], "simulation missed startup/initial-state error"
@@ -96,14 +133,15 @@ def judge_simulation(d, name, want, got, validated, interp=None, tlc_out=None):
                     and "no state satisfying the initial state predicate" in got.get("out", "").lower()):
                 return [], "simulation reports empty initial state set (BFS distinct=0)"
             return ["result"], "simulation reported error on BFS-success spec"
+        if is_startup_error(got) and wres != "error":
+            return ["result"], "simulation reported a startup error on a spec whose BFS oracle parsed and explored it"
         # BFS that stopped before exploring every reachable state (an
         # evaluation error, a safety/action-property violation, or an
         # initial-state property violation found in Init before Next runs) can
         # miss an evaluation error that an incomplete simulation reaches.
         # A completed graph (success, deadlock, liveness, postcondition) has
         # no such unexplored states: an evaluation error there is a difference.
-        if wres not in ("error", "safety failure", "property failure", "action property failure",
-                        "init property failure"):
+        if wres not in ("error", "safety failure", "property failure", "init property failure"):
             return ["result"], f"simulation reported error on BFS-{wres} spec"
         return [], ""
     if gres in SAFETY or gres == "liveness failure":
@@ -121,18 +159,8 @@ def judge_simulation(d, name, want, got, validated, interp=None, tlc_out=None):
                 return ["violated"], "simulation safety failure names no violated property"
             names = [got["violated"]] if got.get("violated") else None
         states, loop = got.get("lasso") or ([], None)
-        if not states:
-            return ["trace"], "simulation violation has no counterexample trace"
-        if gres == "liveness failure":
-            valid_loop = (loop == "stutter"
-                          or (isinstance(loop, int) and not isinstance(loop, bool) and 1 <= loop <= len(states)))
-            if not valid_loop:
-                return ["trace"], f"simulation liveness violation has malformed lasso loop: {loop!r}"
-        else:
-            if loop is not None:
-                return ["trace"], f"simulation safety violation has unexpected lasso loop: {loop!r}"
-            if gres == "init property failure" and len(states) != 1:
-                return ["trace"], f"simulation init property failure has {len(states)} states"
+        if reason := tracecheck.structural_error(gres, states, loop, names):
+            return ["trace"], reason
         if wres == "success":
             has_constraint = bool(cfg_names(sections, "CONSTRAINT", "CONSTRAINTS",
                                             "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS"))
@@ -160,14 +188,20 @@ def judge(d, name, want, got, workers, validated, interp=None, mode="interp", tl
     that differs from TLC's must be valid for TLC, with any worker count."""
     if got.get("result") == "timeout":
         return ["timeout"], ""
-    if "TLX_PARANOID" in got.get("out", ""):
-        return ["paranoid"], paranoid_text(got["out"])
-    if got.get("result") in (None, "unknown") or (got.get("exit") or 0) < 0:
+    if any(marker in got.get("out", "") for marker in PARANOID_MARKERS):
+        return ["paranoid"], paranoid_text(got.get("out", ""))
+    if (got.get("result") in (None, "unknown") or (got.get("exit") or 0) < 0
+            or got.get("exit") in (2, 101)):
         return ["crash"], got.get("out", "")[-800:]
     want = _annotate(want, tlc_out if tlc_out is not None else want.get("out"))
     got = _annotate(got, got.get("out"))
     if mode == "simulate":
         return judge_simulation(d, name, want, got, validated, interp=interp, tlc_out=tlc_out)
+    result = got.get("result")
+    if result == "liveness failure":
+        reason = trace_structure_error(result, got)
+        if reason:
+            return ["trace"], reason
     cfg = None
     allow_unnamed = False
     if workers == 1 and want.get("result") == "liveness failure":
@@ -177,12 +211,10 @@ def judge(d, name, want, got, workers, validated, interp=None, mode="interp", tl
     c = compare_contract(want, got, workers=workers, allow_unnamed_liveness=allow_unnamed,
                          optimized=(mode == "default"), check_deadlock=check_deadlock)
     diffs = list(c.differs)
-    if mode == "default":
-        # Default mode (without -tlc) may skip redundant generated transitions
-        # (e.g. dead existential binders) even when no state reduction applies
-        # (docs/compat.md section 0).
-        diffs = [k for k in diffs if k != "generated"]
+    reason = trace_structure_error(result, got) if result in (*SAFETY, "liveness failure") else None
     if diffs:
+        if reason and "trace" not in diffs:
+            diffs.append("trace")
         if (want.get("result") == got.get("result") and "exit" not in diffs
                 and (exit_inconsistent(want) or exit_inconsistent(got))):
             diffs.append("exit")
@@ -191,6 +223,10 @@ def judge(d, name, want, got, workers, validated, interp=None, mode="interp", tl
         return ["exit"], f"oracle result {want.get('result')} with exit {want.get('exit')}"
     if exit_inconsistent(got):
         return ["exit"], f"result {got.get('result')} with exit {got.get('exit')}"
+    if reason:
+        return ["trace"], reason
+    if result in ("safety failure", "property failure", "init property failure") and not got.get("violated"):
+        return ["violated"], f"{result} names no violated property"
     # Dispatch trace validation on tlx's reported outcome, including a D-3
     # `racing_error` violation accepted against TLC's evaluation error.
     result = got.get("result")
@@ -214,22 +250,6 @@ def judge(d, name, want, got, workers, validated, interp=None, mode="interp", tl
         names = names or None
     else:
         return [], ""
-    if racing:
-        # There is no TLC counterexample to fall back on for an error/violation
-        # race: the reported violation must carry a structurally complete trace
-        # and be validated by TLC, not accepted as an unchecked empty trace.
-        states, loop = got.get("lasso") or ([], None)
-        if not states:
-            return ["trace"], f"racing {result} has no counterexample trace"
-        if result == "liveness failure":
-            valid_loop = (loop == "stutter"
-                          or (isinstance(loop, int) and not isinstance(loop, bool) and 1 <= loop <= len(states)))
-            if not valid_loop:
-                return ["trace"], f"racing liveness violation has malformed lasso loop: {loop!r}"
-        elif loop is not None:
-            return ["trace"], f"racing {result} has unexpected lasso loop: {loop!r}"
-        if result in ("safety failure", "property failure", "init property failure") and not names:
-            return ["violated"], f"racing {result} names no violated property"
     if interp is not None:
         # (Against the interpreter, only TLC can judge a differing trace.)
         return [], ""

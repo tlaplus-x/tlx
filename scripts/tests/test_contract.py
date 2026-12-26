@@ -347,5 +347,78 @@ class OracleTests(unittest.TestCase):
         self.assertTrue(all(m['oracle_workers'] == 1 and m['asymmetric_symmetry'] for m in models))
 
 
+class FailClosedContractTests(unittest.TestCase):
+    """Fail-closed startup classification and comparison policy (HARNESS-01/11)."""
+
+    def test_assume_precedes_assert_and_config_phrases_beat_bare_exit_150(self):
+        assume_assert = ("@!@!@STARTMSG 2132:1 @!@!@\nAssert evaluated to FALSE\n@!@!@ENDMSG 2132 @!@!@\n"
+                         "@!@!@STARTMSG 2104:1 @!@!@\nAssumption line 1 is false.\n@!@!@ENDMSG 2104 @!@!@\n")
+        self.assertEqual(tlc.parse(assume_assert, 0, 10)["error_class"], "assume")
+        for out, rc in (
+            ("@!@!@STARTMSG 2230:1 @!@!@\nThe view function View cannot be a constant.\n@!@!@ENDMSG 2230 @!@!@\n", 151),
+            ("@!@!@STARTMSG 2233:1 @!@!@\nThe invariant of Inv is equal to FALSE.\n@!@!@ENDMSG 2233 @!@!@\n", 151),
+            ("Error: The view function View cannot be a constant.\n", 150),
+            ("Error: Cannot find the next-state relation of the specification.\n", None),
+        ):
+            with self.subTest(out=out[:40]):
+                self.assertEqual(tlc.parse(out, 0, rc)["error_class"], "config")
+
+    def test_simulation_markers_are_post_init(self):
+        for out in ("Simulation using seed 1\nError: boom\n",
+                    "The number of states generated: 5\nSimulation using seed 1\nError: boom\n"):
+            parsed = tlc.parse(out, 0, 75)
+            self.assertEqual(parsed["result"], "error")
+            self.assertFalse(parsed["pre_init"])
+
+    def test_must_retains_error_class_and_pre_init(self):
+        import tracecheck
+        out = ("@!@!@STARTMSG 1000:1 @!@!@\nTLC threw an unexpected exception.\n"
+               "The exception was a java.lang.RuntimeException\n: boom\n@!@!@ENDMSG 1000 @!@!@\n")
+        got = tracecheck.must(out, 255)
+        self.assertEqual((got["result"], got["error_class"], got["pre_init"]), ("error", "runtime", True))
+
+    def test_two_way_pre_init_mismatch(self):
+        explored = {"result": "error", "error_class": "runtime", "pre_init": False,
+                    "distinct": 1, "generated": 1, "depth": 1}
+        pre = {"result": "error", "error_class": "runtime", "pre_init": True}
+        self.assertIn("pre_init", contract.compare(explored, pre).differs)
+        self.assertIn("pre_init", contract.compare(pre, explored).differs)
+        self.assertFalse(contract.compare(pre, dict(pre)).differs)
+
+    def test_optimized_without_optimizations_skips_generated(self):
+        want = {"result": "success", "distinct": 2, "generated": 3, "depth": 2}
+        got = {**want, "generated": 9, "optimizations": []}
+        c = contract.compare(want, got, optimized=True)
+        self.assertFalse(c.differs)
+        self.assertIn("generated", c.skipped)
+        self.assertNotIn("generated", c.checked)
+        self.assertIn("generated", contract.compare(want, got).differs)
+
+    def test_fresh_alloc_symmetry_does_not_preserve_depth(self):
+        self.assertEqual(contract.preserved(["symmetry Permutations(S)"], fresh_alloc=True), set())
+        want = {"result": "success", "distinct": 10, "generated": 20, "depth": 3}
+        fresh_out = (
+            "Optimizations: symmetry Permutations(Hash) x Aut(Node; order 2) "
+            "(certificate generated; safety checks only).\n"
+            "Lean output: /tmp/Optimization.lean (not verified; parametric fresh-slot allocator "
+            "orbit-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted).\n"
+            "Model checking completed. No error has been found.\n"
+            "10 states generated, 3 distinct states found, 0 states left on queue (symmetry-reduced).\n"
+            "The depth of the complete state graph search is 2.\n")
+        import tracecheck
+        got = tracecheck.must(fresh_out, 0)
+        self.assertTrue(got["fresh_alloc_symmetry"])
+        c = contract.compare(want, got, optimized=True)
+        self.assertFalse(c.differs)
+        self.assertIn("depth", c.skipped)
+        self.assertIn("trace length", c.skipped)
+        equiv_out = fresh_out.replace(
+            "parametric fresh-slot allocator orbit-symmetry rule-IR certificate",
+            "parametric equivariant-symmetry rule-IR certificate")
+        equiv = tracecheck.must(equiv_out, 0)
+        self.assertFalse(equiv["fresh_alloc_symmetry"])
+        self.assertIn("depth", contract.compare(want, equiv, optimized=True).differs)
+
+
 if __name__ == '__main__':
     unittest.main()

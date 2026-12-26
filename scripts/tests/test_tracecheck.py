@@ -7,6 +7,8 @@ TLC runs need java (skipped without it); each starts one JVM.
 usage: python3 scripts/tests/test_tracecheck.py [-v]
 """
 import os, re, sys, unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import spectest, tracecheck
@@ -251,6 +253,129 @@ class Spectest(unittest.TestCase):
         diff, _, _ = self.compare("LC3", lambda out: out.replace("Temporal property P was violated.",
                                                                  "Temporal properties were violated."))
         self.assertEqual(diff, ["violated"])
+
+
+class StructuralAndConstraintChecks(unittest.TestCase):
+    """Structural trace defects are invalid, not capability-unchecked."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        with open(os.path.join(self.tmp.name, "S.tla"), "w") as f:
+            f.write("---- MODULE S ----\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\n"
+                    "AP == [][x' = x]_x\n====\n")
+        self.cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY AP\n"
+        self.states = [[("x", "0")], [("x", "1")]]
+
+    def check(self, kind, states, loop=None, names=("Inv",), cfg=None):
+        return tracecheck.check(self.tmp.name, "S", cfg or self.cfg, kind, states, loop, list(names) if names else names)
+
+    def test_malformed_traces_are_invalid_not_unchecked(self):
+        cases = [
+            ("safety failure", [], None, ["Inv"]),
+            ("safety failure", self.states, 1, ["Inv"]),
+            ("liveness failure", self.states, None, ["AP"]),
+            ("liveness failure", self.states, 3, ["AP"]),
+            ("property failure", self.states[:1], None, ["AP"]),
+            ("init property failure", self.states, None, ["AP"]),
+            ("safety failure", [[("x", "0")], [("y", "1")]], None, ["Inv"]),
+            ("safety failure", self.states, None, None),
+            ("property failure", self.states, None, None),
+        ]
+        for kind, states, loop, names in cases:
+            with self.subTest(kind=kind, loop=loop, names=names):
+                self.assertEqual(self.check(kind, states, loop, names)[0], "invalid")
+
+    def test_constraints_are_encoded_for_safety_and_property_traces(self):
+        cfg = self.cfg + "CONSTRAINT C\nACTION_CONSTRAINT AC\n"
+        tla, _, _ = tracecheck.trace_module(self.tmp.name, "S", cfg, "safety failure", self.states, None, ["Inv"])
+        self.assertIn("(C)", tla)
+        self.assertIn("(C)'", tla)
+        self.assertIn("(AC)", tla)
+        tla, _, _ = tracecheck.trace_module(self.tmp.name, "S", cfg, "property failure", self.states, None, ["AP"])
+        self.assertIn("(C)'", tla)
+        self.assertIn("(AC)", tla)
+
+    def test_view_with_operator_override_is_unchecked(self):
+        cfg = "SPECIFICATION Spec\nPROPERTY Prop\nVIEW View\nCONSTANT Op <- Alt\n"
+        verdict, why = self.check("liveness failure", self.states, 1, ["Prop"], cfg=cfg)
+        self.assertEqual(verdict, "unchecked")
+        self.assertIn("override", why)
+
+    def test_structural_checks_precede_capability_skips(self):
+        alias_cfg = "INIT Init\nNEXT Next\nALIAS A\n"
+        self.assertEqual(self.check("liveness failure", self.states, None, ["P"], cfg=alias_cfg)[0], "invalid")
+        no_init_cfg = "SPECIFICATION Spec\nPROPERTY AP\n"
+        self.assertEqual(self.check("property failure", self.states[:1], None, ["AP"], cfg=no_init_cfg)[0], "invalid")
+        missing_later = [[("x", "0")], [("x", "1"), ("y", "2")]]
+        self.assertEqual(self.check("safety failure", missing_later, None, ["Inv"])[0], "invalid")
+
+    def test_uncached_tlc_validation_returns_flat_verdict(self):
+        cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT C\n"
+        with open(os.path.join(self.tmp.name, "S.tla"), "w") as f:
+            f.write("---- MODULE S ----\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\n"
+                    "C == x >= 0\nInv == x >= 0\n====\n")
+        seen = []
+
+        def fake_run(cmd, timeout, cwd=None, env=None):
+            tla = tracecheck.read(os.path.join(cwd, "tlxTC.tla"))
+            seen.append(tla)
+            if "(C)'" not in tla:
+                return SimpleNamespace(stdout="Error: Deadlock reached.\n", stderr="", returncode=11)
+            if "-1" in tla:
+                return SimpleNamespace(stdout="Error: Deadlock reached.\n", stderr="", returncode=11)
+            return SimpleNamespace(stdout="Error: Invariant tlx_Reached is violated.\n", stderr="", returncode=12)
+
+        with patch.object(tracecheck, "java_available", return_value=True), \
+                patch.object(tracecheck, "run_proc", side_effect=fake_run):
+            valid, _ = tracecheck.check(self.tmp.name, "S", cfg, "safety failure",
+                                        [[("x", "0")], [("x", "1")]], None, ["Inv"])
+            invalid, _ = tracecheck.check(self.tmp.name, "S", cfg, "safety failure",
+                                          [[("x", "0")], [("x", "-1")]], None, ["Inv"])
+        self.assertEqual(valid, "valid")
+        self.assertEqual(invalid, "invalid")
+        self.assertTrue(seen and all("(C)'" in tla for tla in seen))
+
+
+class SpectestStructural(unittest.TestCase):
+    def test_multi_worker_empty_counterexample_is_rejected(self):
+        out = tracecheck.read(os.path.join(SPECS, "tlc", "B2.out")).split("\n", 1)[1]
+        want = spectest.must(out, 0)
+        got = {**want, "trace": [], "lasso": ([], None)}
+        diff, _, detail = spectest.compare_workers("B2", want, got, False)
+        self.assertEqual(diff, ["trace"])
+        self.assertIn("empty counterexample", detail)
+
+    def test_schedule_dependent_multi_worker_only_checks_completion(self):
+        want = {"result": "success", "violated": None, "distinct": 4, "generated": 4, "depth": 4, "exit": 0}
+        got = {"result": "safety failure", "violated": "Inv", "distinct": 3, "generated": 3,
+               "depth": 3, "exit": 12, "trace": [], "lasso": ([], None)}
+        with patch.object(spectest, "schedule_dependent", return_value=True):
+            diff, _, _ = spectest.compare_workers("IR2", want, got, False)
+        self.assertEqual(diff, [])
+
+    def test_optimized_trace_length_skip_is_not_rechecked(self):
+        cfg = "SPECIFICATION Spec\nINVARIANT Inv\n"
+        fresh_out = (
+            "Optimizations: symmetry Permutations(S) (certificate generated; safety checks only).\n"
+            "Lean output: /tmp/Optimization.lean (not verified; parametric fresh-slot allocator "
+            "orbit-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted).\n"
+            "Error: Invariant Inv is violated.\n"
+            "2 states generated, 2 distinct states found, 0 states left on queue (symmetry-reduced).\n"
+            "The depth of the complete state graph search is 2.\n"
+            "@!@!@STARTMSG 2217:4 @!@!@\n1: <Initial predicate>\n/\\ x = 0\n@!@!@ENDMSG 2217 @!@!@\n"
+            "@!@!@STARTMSG 2217:4 @!@!@\n2: <Next>\n/\\ x = 2\n@!@!@ENDMSG 2217 @!@!@\n"
+            "@!@!@STARTMSG 2217:4 @!@!@\n3: <Next>\n/\\ x = 1\n@!@!@ENDMSG 2217 @!@!@\n")
+        got = tracecheck.must(fresh_out, 12)
+        self.assertTrue(got["fresh_alloc_symmetry"])
+        want = {"result": "safety failure", "violated": "Inv", "distinct": 5, "generated": 5,
+                "depth": 2, "exit": 12, "trace": [("1: <Init>", "/\\ x = 0"), ("2: <Next>", "/\\ x = 1")],
+                "lasso": ([[("x", "0")], [("x", "1")]], None)}
+        with patch.object(tracecheck, "check_against", return_value=("valid", "")):
+            diff, note, _ = spectest.compare("S", want, got, False, False, {}, optimized=True, cfg=cfg)
+        self.assertEqual(diff, [])
+        self.assertEqual(note, "trace differs, valid")
 
 
 if __name__ == "__main__":

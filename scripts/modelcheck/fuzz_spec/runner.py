@@ -139,15 +139,32 @@ class Runner:
         with self.lock:
             self.stats[key] = self.stats.get(key, 0) + n
 
-    def compare(self, d, name, want, got, workers, mode="interp", tlc_out=None):
+    def compare(self, d, name, want, got, workers, mode="interp", tlc_out=None, interp=None):
         """The same contract for generated specs and saved regressions."""
-        diffs, note = judge(d, name, want, got, workers, self.validated, mode=mode, tlc_out=tlc_out)
+        diffs, note = judge(d, name, want, got, workers, self.validated, mode=mode, tlc_out=tlc_out, interp=interp)
         if (diffs and workers > 1 and set(diffs) <= {"result", "violated"}
                 and want.get("result") in SAFETY and got.get("result") in SAFETY
                 and not is_startup_error(want) and want.get("distinct") is not None
                 and not exit_inconsistent(want) and not exit_inconsistent(got)
                 and not (got.get("result") == "deadlock" and deadlock_disabled(d, name))):
             return self.several_workers(d, name, want, got, workers, diffs, note)
+        return diffs, note
+
+    def mode_verdict(self, d, name, want, got, *, mode, workers, tlc_out=None, interp=None,
+                     first=None, variant=None):
+        """The single per-mode verdict owner: shared comparison, 1-worker
+        tier-exit parity against the interpreter baseline `first`, and the
+        tagged probe's expected outcome."""
+        diffs, note = self.compare(d, name, want, got, workers, mode=mode, tlc_out=tlc_out, interp=interp)
+        if (workers == 1 and mode in ("compile", "paranoid", "recover")
+                and first is not None and "paranoid" not in diffs
+                and got.get("result") != "timeout" and first.get("result") != "timeout"):
+            baseline, tier_exit = first.get("exit"), got.get("exit")
+            if (baseline is not None and tier_exit is not None and baseline >= 0 and tier_exit >= 0
+                    and baseline != tier_exit and "exit" not in diffs):
+                diffs = [*diffs, "exit"]
+                note = (note + "; " if note else "") + f"exit {tier_exit} differs from interp {baseline}"
+        diffs = expected_outcome(diffs, got, variant)
         return diffs, note
 
     def several_workers(self, d, name, want, got, workers, diffs, note):
@@ -160,6 +177,8 @@ class Runner:
             return diffs, note + " (inconsistent exit status)"
         if got.get("result") == "deadlock" and deadlock_disabled(d, name):
             return diffs, note + " (deadlock checking disabled)"
+        if got.get("result") in ("safety failure", "property failure", "init property failure") and not got.get("violated"):
+            return diffs, note + " (violation names no property)"
         w = want.get("depth") if want.get("result") != "success" else None
         g = got.get("depth")
         if w is not None and g is not None and abs(w - g) <= 1:
@@ -217,15 +236,9 @@ class Runner:
             got = first if mode == "interp" else run_tlx(self.binary, d, s.name, mode, max(60, 20 * first["wall"]),
                                                          want.get("distinct"), key=s.variant)
             workers = mode_variant(s.variant or s.name, mode)[2]
-            diffs, note = self.compare(d, s.name, want, got, workers, mode=mode, tlc_out=out)
-            if (mode in ("compile", "paranoid", "recover") and "paranoid" not in diffs
-                    and got.get("result") != "timeout" and first.get("result") != "timeout"):
-                baseline, tier_exit = first.get("exit"), got.get("exit")
-                if (baseline is not None and tier_exit is not None and baseline >= 0 and tier_exit >= 0
-                        and baseline != tier_exit and "exit" not in diffs):
-                    diffs.append("exit")
-                    note = (note + "; " if note else "") + f"exit {tier_exit} differs from interp {baseline}"
-            diffs = expected_outcome(diffs, got, s.features.get("infinite_fn_isfiniteset"))
+            diffs, note = self.mode_verdict(d, s.name, want, got, mode=mode, workers=workers,
+                                            tlc_out=out, first=first,
+                                            variant=s.features.get("infinite_fn_isfiniteset"))
             res["modes"][mode] = {"tlx": brief(got), "diffs": diffs, "note": note}
             if got.get("recovered"):
                 res["modes"][mode]["recovered"] = True
