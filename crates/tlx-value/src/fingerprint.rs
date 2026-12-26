@@ -130,7 +130,7 @@ pub(crate) fn walk<S: Sink>(v: &Value, s: &mut S, strict: bool) -> crate::Result
                 }
                 return Ok(());
             }
-            let elems = set_elems(v)?.unwrap();
+            let elems = set_elems(v)?.ok_or_else(|| crate::ValueError::new(format!("Attempted to enumerate non-enumerable value\n{v}")))?;
             s.word(TAG_SET);
             s.word(elems.len() as u64);
             for i in 0..elems.len() {

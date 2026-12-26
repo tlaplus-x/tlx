@@ -923,6 +923,40 @@ impl Hash for Value {
     }
 }
 
+/// A [`Value`] validated through [`Value::prepare_hash_key`] so that [`Eq`],
+/// [`Ord`], and [`Hash`] are guaranteed not to panic on non-enumerable lazy
+/// sets, lazy functions, or oversized intervals.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct HashKey(Value);
+
+impl HashKey {
+    /// Prepare and validate `v` as an infallible map/set key.
+    pub fn try_new(v: &Value) -> crate::Result<Self> {
+        v.prepare_hash_key().map(Self)
+    }
+
+    /// Borrow the prepared inner [`Value`].
+    pub fn as_value(&self) -> &Value {
+        &self.0
+    }
+
+    /// Unwrap the prepared inner [`Value`].
+    pub fn into_inner(self) -> Value {
+        self.0
+    }
+}
+
+/// Non-panicking structural equality on state variable slices.
+///
+/// Compares elementwise via [`crate::order::certainly_equal`]: identical lazy
+/// handles (`Arc::ptr_eq`) match in O(1), and other pairs use fallible
+/// [`crate::order::try_total_cmp`], returning `false` instead of panicking on
+/// non-enumerable lazy sets or functions (such as `SUBSET Nat` or
+/// `[n \in Nat |-> n]`).
+pub fn states_structurally_same(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| crate::order::certainly_equal(x, y))
+}
+
 /// A permutation key whose kind distinguishes values sharing an interned name.
 ///
 /// `from_value` intentionally returns `Some` ONLY for globally unique `Model`

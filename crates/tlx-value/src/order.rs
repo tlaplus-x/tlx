@@ -439,8 +439,8 @@ fn set_cmp(a: &Value, b: &Value) -> Result<Ordering> {
     }
     subset_size(a)?;
     subset_size(b)?;
-    let ea = set_elems(a)?.unwrap();
-    let eb = set_elems(b)?.unwrap();
+    let ea = require_set_elems(a)?;
+    let eb = require_set_elems(b)?;
     let c = ea.len().cmp(&eb.len());
     if c != Ordering::Equal {
         return Ok(c);
@@ -605,8 +605,8 @@ fn set_eq(a: &Value, b: &Value) -> Result<bool> {
     }
     subset_size(a)?;
     subset_size(b)?;
-    let ea = set_elems(a)?.unwrap();
-    let eb = set_elems(b)?.unwrap();
+    let ea = require_set_elems(a)?;
+    let eb = require_set_elems(b)?;
     if ea.len() != eb.len() {
         return Ok(false);
     }
@@ -807,8 +807,8 @@ fn total_cmp_impl<const FUELED: bool>(a: &Value, b: &Value) -> Result<Ordering> 
             }
             _ => {}
         }
-        let ea = set_elems(a)?.unwrap();
-        let eb = set_elems(b)?.unwrap();
+        let ea = require_set_elems(a)?;
+        let eb = require_set_elems(b)?;
         let c = ea.len().cmp(&eb.len());
         if c != Ordering::Equal {
             return Ok(c);
@@ -879,6 +879,10 @@ fn total_cmp_impl<const FUELED: bool>(a: &Value, b: &Value) -> Result<Ordering> 
         }
     }
     Ok(Ordering::Equal)
+}
+
+fn require_set_elems(v: &Value) -> Result<crate::repr::Elems<'_>> {
+    set_elems(v)?.ok_or_else(|| crate::ValueError::new(format!("Attempted to enumerate non-enumerable value\n{v}")))
 }
 
 fn total_seq<const FUELED: bool>(a: &[Value], b: &[Value]) -> Result<Ordering> {

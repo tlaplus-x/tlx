@@ -40,6 +40,6 @@ pub use intern::Sym;
 pub use lazy::{CustomSet, LazyFcn, LazySet};
 pub use scalarset::ScalarsetLayout;
 pub use symmetry_group::ExplicitGroupSpec;
-pub use value::{fold_budget_slice, FcnDom, FcnKind, SymAtom, Value};
+pub use value::{fold_budget_slice, states_structurally_same, FcnDom, FcnKind, HashKey, SymAtom, Value};
 
 pub type Result<T> = std::result::Result<T, ValueError>;
