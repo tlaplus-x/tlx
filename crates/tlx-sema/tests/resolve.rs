@@ -519,6 +519,7 @@ fn subexpression_selector_errors() {
         ("Q == /\\ TRUE /\\ FALSE\nX == Q!3", "out of range"),
         ("Q == /\\ TRUE /\\ FALSE\nX == Q!Nope", "label `Nope` not found"),
         ("Q == LET R == L:: TRUE IN R\nX == Q!L", "not found"),
+        ("Q == LET f[i \\in {1}] == i IN f[1]\nX == Q!:!f(1)", "`f` takes 0 argument(s), 1 given"),
         ("Q == 1000000000000000000000000000000000000000\nX == Q!1", "choosing an operand of a subexpression with no operands"),
         ("X == Undefined!1", "Unknown operator: `Undefined'."),
     ];
@@ -527,6 +528,125 @@ fn subexpression_selector_errors() {
         let es = load_errors(&f);
         assert!(es.iter().any(|e| e.message.contains(msg)), "{body}: {es:?}");
     }
+}
+
+#[test]
+fn let_subexpression_selector_scoping_and_fndef() {
+    let mut p = load(&[(
+        "M",
+        "---- MODULE M ----\n\
+         EXTENDS Naturals\n\
+         OpShadow ==\n\
+             LET A == 1\n\
+                 Helper(x) == x + A\n\
+                 x == 99\n\
+             IN  Helper(x)\n\
+         OpArityShadow ==\n\
+             LET A == 1\n\
+                 Helper(x) == x + A\n\
+                 x(a, b) == a + b\n\
+             IN  Helper(x(2, 3))\n\
+         OpMutual ==\n\
+             LET RECURSIVE Even(_), Odd(_)\n\
+                 Even(n) == IF n = 0 THEN TRUE ELSE Odd(n - 1)\n\
+                 Odd(n) == IF n = 0 THEN FALSE ELSE Even(n - 1)\n\
+                 n == 42\n\
+             IN  Even(n)\n\
+         OpMutualInterleaved ==\n\
+             LET RECURSIVE Even(_), Odd(_)\n\
+                 Even(n) == IF n = 0 THEN 0 ELSE Odd(n - 1)\n\
+                 n == 42\n\
+                 Odd(m) == IF m = 0 THEN n ELSE Even(m - 1)\n\
+             IN  Even(3)\n\
+         OpFn ==\n\
+             LET f[i \\in 1..3] == i * 2\n\
+                 i == 99\n\
+             IN  f[1]\n\
+         OpRecFn ==\n\
+             LET fact[n \\in 0..3] == IF n = 0 THEN 1 ELSE n * fact[n - 1]\n\
+                 n == 99\n\
+             IN  fact[3]\n\
+         SelShadow == OpShadow!:!Helper(10)\n\
+         SelShadowLeft == OpShadow!:!Helper(10)!<<\n\
+         SelArityShadow == OpArityShadow!:!Helper(10)\n\
+         SelMutual == OpMutual!:!Even(4)\n\
+         SelMutualInterleaved == OpMutualInterleaved!:!Even(2)\n\
+         SelFn == OpFn!:!f\n\
+         SelFnColon == OpFn!:!f!:\n\
+         SelFnDom == OpFn!:!f!1\n\
+         SelFnBody == OpFn!:!f!(2)\n\
+         SelRecFn == OpRecFn!:!fact\n\
+         SelRecFnBody == OpRecFn!:!fact!(3)\n\
+         ====\n",
+    )]);
+
+    // Helper's parameter `x` must resolve to the synthetic definition's Local
+    // parameter, NOT to the trailing `x == 99` LET definition (which is truncated).
+    let (sel_shadow, argc) = applied(&mut p, "SelShadow");
+    assert_eq!(argc, 1);
+    let param_x = p.defs[sel_shadow.idx()].params[0];
+    let ExprKind::Let { defs, body } = &*op_body(&p, sel_shadow).kind else { panic!("expected LET") };
+    assert_eq!(defs.len(), 1, "trailing `x == 99` must be excluded from visible LET prefix");
+    let ExprKind::Builtin { args, .. } = &*body.kind else { panic!("expected +") };
+    assert!(matches!(&*args[0].kind, ExprKind::Local(l) if *l == param_x), "x must bind to parameter, got {:?}", args[0].kind);
+
+    // Chained selector `OpShadow!:!Helper(10)!<<` selects parameter `x`.
+    let (sel_left, argc) = applied(&mut p, "SelShadowLeft");
+    assert_eq!(argc, 1);
+    let left_param = p.defs[sel_left.idx()].params[0];
+    let ExprKind::Let { body: left_body, .. } = &*op_body(&p, sel_left).kind else { panic!("expected LET") };
+    assert!(matches!(&*left_body.kind, ExprKind::Local(l) if *l == left_param));
+
+    // Trailing arity-2 `x(a, b)` must not cause an arity error.
+    let (sel_arity, argc) = applied(&mut p, "SelArityShadow");
+    assert_eq!(argc, 1);
+    assert_eq!(p.defs[sel_arity.idx()].params.len(), 1);
+
+    // Mutual RECURSIVE keeps `Even` and `Odd` while excluding trailing `n == 42`.
+    let (sel_mutual, argc) = applied(&mut p, "SelMutual");
+    assert_eq!(argc, 1);
+    let ExprKind::Let { defs: mutual_defs, .. } = &*op_body(&p, sel_mutual).kind else { panic!("expected LET") };
+    assert_eq!(mutual_defs.len(), 2, "Even and Odd kept, trailing n excluded");
+
+    // Interleaved `n == 42` between Even and Odd must stay in LET for Odd while
+    // Even's lifted parameter is alpha-renamed so it binds to Even's argument.
+    let (sel_inter, argc) = applied(&mut p, "SelMutualInterleaved");
+    assert_eq!(argc, 1);
+    let inter_param = p.defs[sel_inter.idx()].params[0];
+    assert_ne!(&*p.locals[inter_param.idx()].name, "n", "colliding lifted parameter must be alpha-renamed");
+    let ExprKind::Let { defs: inter_defs, body: inter_body } = &*op_body(&p, sel_inter).kind else { panic!("expected LET") };
+    assert_eq!(inter_defs.len(), 3, "Even, n == 42, and Odd are all required");
+    let ExprKind::If { cond, .. } = &*inter_body.kind else { panic!("expected IF") };
+    let ExprKind::Builtin { args: eq_args, .. } = &*cond.kind else { panic!("expected =") };
+    assert!(matches!(&*eq_args[0].kind, ExprKind::Local(l) if *l == inter_param));
+
+    // LET FnDef selection: `OpFn!:!f` and `OpFn!:!f!:` share the same synthetic def
+    // returning `LET f[...] == ... IN f` (with trailing `i == 99` excluded).
+    let (sel_fn, argc) = applied(&mut p, "SelFn");
+    assert_eq!(argc, 0);
+    assert_eq!(applied(&mut p, "SelFnColon").0, sel_fn);
+    let ExprKind::Let { defs: fn_defs, body: fn_body } = &*op_body(&p, sel_fn).kind else { panic!("expected LET") };
+    assert_eq!(fn_defs.len(), 1);
+    assert!(matches!(p.defs[fn_defs[0].idx()].kind, DefKind::Fn { .. }));
+    assert!(matches!(&*fn_body.kind, ExprKind::Apply { op: OpRef::Def(d), args } if *d == fn_defs[0] && args.is_empty()));
+
+    // Chained selectors through LET FnDef (`!1` and `!(2)`).
+    let (sel_dom, argc) = applied(&mut p, "SelFnDom");
+    assert_eq!(argc, 0);
+    assert!(matches!(&*op_body(&p, sel_dom).kind, ExprKind::Let { .. }));
+    let (sel_fbody, argc) = applied(&mut p, "SelFnBody");
+    assert_eq!(argc, 1);
+    assert_eq!(p.defs[sel_fbody.idx()].params.len(), 1);
+
+    // Recursive LET FnDef selection and chained `!(3)` resolve cleanly.
+    let (sel_rec, argc) = applied(&mut p, "SelRecFn");
+    assert_eq!(argc, 0);
+    let ExprKind::Let { defs: rec_defs, .. } = &*op_body(&p, sel_rec).kind else { panic!("expected LET") };
+    assert_eq!(rec_defs.len(), 1);
+    assert!(matches!(p.defs[rec_defs[0].idx()].kind, DefKind::Fn { .. }));
+    let (sel_rec_body, argc) = applied(&mut p, "SelRecFnBody");
+    assert_eq!(argc, 1);
+    assert_eq!(p.defs[sel_rec_body.idx()].params.len(), 1);
 }
 
 /// Every exhaustive-search model in the tlaplus/Examples corpus must resolve,
