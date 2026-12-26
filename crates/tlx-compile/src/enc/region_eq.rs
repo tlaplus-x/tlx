@@ -75,6 +75,13 @@ pub(crate) fn expr_alpha_eq(a: &Expr, b: &Expr, x: Temp, y: Temp, temps: &[Ty], 
     m.with_bind(x, y, |m| m.expr(a, b))
 }
 
+/// Whether `a` and `b` (expressions sharing the same `temps` table in the same
+/// lexical scope) are structurally equal up to alpha-renaming of inner binders.
+pub(crate) fn expr_same(a: &Expr, b: &Expr, temps: &[Ty], prog: &Program) -> bool {
+    let mut m = Renaming { ta: temps, tb: temps, ab: HashMap::new(), ba: HashMap::new(), prog, identity_free: true };
+    m.expr(a, b)
+}
+
 /// Whether regions `a` and `b` (both memoizable) compute the same value
 /// from the same memo key.
 fn equivalent(a: &Region, b: &Region, a_s1: &Option<Vec<u32>>, b_s1: &Option<Vec<u32>>, prog: &Program) -> bool {

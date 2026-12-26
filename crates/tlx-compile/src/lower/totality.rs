@@ -63,6 +63,8 @@ impl Lowerer<'_> {
             | ExprKind::RankFlat { x: base, .. }
             | ExprKind::RankUnion { x: base, .. }
             | ExprKind::SeqLen(base) => self.total_filter_predicate_in(base, ctx),
+            ExprKind::UnionField { base, locs } if locs.iter().all(Option::is_some) => self.total_filter_predicate_in(base, ctx),
+            ExprKind::UnionFieldInt { base, entries } if entries.iter().all(Option::is_some) => self.total_filter_predicate_in(base, ctx),
             ExprKind::Concat(xs) | ExprKind::Pack { parts: xs, .. } => xs.iter().all(|x| self.total_filter_predicate_in(x, ctx)),
             ExprKind::BoolLut { inputs, .. } => inputs.iter().all(|x| self.total_filter_predicate_in(x, ctx)),
             ExprKind::And(xs) => {
@@ -119,8 +121,12 @@ impl Lowerer<'_> {
                     };
                 safe && self.total_filter_predicate_in(x, ctx)
             }
-            ExprKind::Eq(a, b) if a.ty != Ty::Val && b.ty != Ty::Val => {
-                self.total_filter_predicate_in(a, ctx) && self.total_filter_predicate_in(b, ctx)
+            ExprKind::Eq(a, b) => {
+                if a.ty != Ty::Val && b.ty != Ty::Val {
+                    self.total_filter_predicate_in(a, ctx) && self.total_filter_predicate_in(b, ctx)
+                } else {
+                    self.total_val_eq(a, b, ctx)
+                }
             }
             ExprKind::Neg(a) => self.total_int_range(e, ctx).is_some() && self.total_filter_predicate_in(a, ctx),
             ExprKind::IntBin(IntOp::Add | IntOp::Sub | IntOp::Mul, a, b) => {
@@ -309,6 +315,44 @@ impl Lowerer<'_> {
                 ctx.seen_funcs = callee_ctx.seen_funcs;
                 ok
             }
+            _ => false,
+        }
+    }
+
+    /// Unwrap an infallible boxed equality operand (`Convert(Enc/Int/Bool -> Val)`
+    /// or `Const(v)`) into its inner expression and static shape or constant value.
+    fn val_eq_operand<'a>(&self, e: &'a Expr) -> Option<(&'a Expr, Option<Shape>, Option<&'a Value>)> {
+        match &*e.kind {
+            ExprKind::Convert(inner) if inner.ty != Ty::Val => {
+                let sh = match inner.ty {
+                    Ty::Bool => Shape::Bool,
+                    Ty::Int => Shape::Int { lo: i64::MIN, hi: i64::MAX },
+                    Ty::Enc(sid) => self.typing.shape(sid).clone(),
+                    Ty::Val => return None,
+                };
+                Some((inner, Some(sh), None))
+            }
+            ExprKind::Const(v) if !matches!(v, Value::LazySet(_) | Value::LazyFcn(_)) => Some((e, None, Some(v))),
+            _ => None,
+        }
+    }
+
+    /// Whether a boxed equality `a = b` (`Ty::Val`) is provably pure and total:
+    /// both operands convert infallibly from total typed/constant values whose
+    /// shapes are TLC-comparable without error.
+    fn total_val_eq(&mut self, a: &Expr, b: &Expr, ctx: &mut TotalCtx) -> bool {
+        let (Some((ea, sa, va)), Some((eb, sb, vb))) = (self.val_eq_operand(a), self.val_eq_operand(b)) else {
+            return false;
+        };
+        if !self.total_filter_predicate_in(ea, ctx) || !self.total_filter_predicate_in(eb, ctx) {
+            return false;
+        }
+        match (sa, va, sb, vb) {
+            (Some(sa), None, Some(sb), None) => compare::pair_comparable(&sa, &sb, true),
+            (Some(s), None, None, Some(v)) | (None, Some(v), Some(s), None) => {
+                consts::with_const_fuel(|| v.normalize()).is_ok_and(|n| compare::comparable(&s, &n))
+            }
+            (None, Some(va), None, Some(vb)) => consts::with_const_fuel(|| tlx_value::order::eq_tlc(va, vb)).is_ok(),
             _ => false,
         }
     }

@@ -727,11 +727,45 @@ impl Lowerer<'_> {
 
     /// `quant_expr` as nested loops.
     fn quant_loops(&mut self, kind: QuantKind, bounds: &[hir::Bound], body: &hir::Expr, env: &LEnv, st: &St) -> Option<Expr> {
+        let (narrow, narrowed_body);
+        let body = if kind == QuantKind::Exists {
+            (narrow, narrowed_body) = self.narrow_exists(bounds, body, env, st, &Cont::default(), true);
+            &narrowed_body
+        } else {
+            narrow = Vec::new();
+            body
+        };
+        if bounds.len() == 1 {
+            if let Some(pw) = narrow.first().and_then(|n| n.pinned_witness.as_ref()) {
+                let BoundVars::Many(ls) = &bounds[0].vars else { unreachable!() };
+                let [x] = ls.as_slice() else { unreachable!() };
+                let env2 = env.bind(*x, LBind::Ir(temp_ref(pw.witness.ty, pw.witness_temp)));
+                let body_ir = self.with_guarded_branch(true, |this| this.bool_expr(body, &env2, st));
+                let guarded = match &pw.base_guard {
+                    Some(g) => and(vec![g.clone(), body_ir]),
+                    None => body_ir,
+                };
+                let bound = Expr::new(Ty::Bool, ExprKind::Let { temp: pw.witness_temp, value: pw.witness.clone(), body: guarded });
+                return Some(let_in(pw.upfront.iter().rev().cloned(), bound));
+            }
+        }
         let bound_sets: Vec<(BoundVars, (Expr, Ty))> = bounds
             .iter()
-            .map(|b| {
-                let set = self.extensional_set_expr(&b.set, env, st);
-                (b.vars.clone(), self.typed_iter_in(set, true))
+            .enumerate()
+            .map(|(i, b)| {
+                let n = narrow.get(i);
+                let (typed, ety) = match n.and_then(|n| n.source.as_ref()) {
+                    Some((source, ety)) => (source.clone(), *ety),
+                    None => {
+                        let set = self.extensional_set_expr(&b.set, env, st);
+                        self.typed_iter_in(set, true)
+                    }
+                };
+                let typed = match n {
+                    Some(n) => n.clamp_subsets(typed),
+                    None => typed,
+                };
+                (b.vars.clone(), (typed, ety))
             })
             .collect();
         self.quant_loops_with(kind, bound_sets, env, |this, env2| this.with_guarded_branch(true, |this| this.bool_expr(body, env2, st)))

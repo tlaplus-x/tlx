@@ -182,7 +182,7 @@ impl Lowerer<'_> {
     /// `left_semantic` / `right_semantic` allow semantic encoding only when the
     /// corresponding constant operand's elements cannot appear in the result
     /// (e.g. `s \subseteq t` for both sides, or the right operand of `\cap`/`\`).
-    fn same_bitsets(&self, a: &Expr, b: &Expr, left_semantic: bool, right_semantic: bool) -> Option<(Expr, Expr, ShapeId)> {
+    pub(super) fn same_bitsets(&self, a: &Expr, b: &Expr, left_semantic: bool, right_semantic: bool) -> Option<(Expr, Expr, ShapeId)> {
         let enc_const = |v: &Value, sid: ShapeId, semantic: bool| {
             if semantic {
                 self.const_words_semantic(v, sid)
@@ -580,7 +580,7 @@ impl Lowerer<'_> {
     /// Whether the encoded set shape of `ty` is guaranteed not to exceed TLC's
     /// `-maxSetSize` bound (so lowering a lazy operand under `SetMode::SetExt`
     /// cannot diverge from TLC's lazy bound checks).
-    fn set_shape_within_growth_limit(&self, ty: Ty) -> bool {
+    pub(super) fn set_shape_within_growth_limit(&self, ty: Ty) -> bool {
         let limit = tlx_value::limits::growth_limit();
         match self.shape_of(ty) {
             Some(Shape::Set { elem, max_card, .. }) => match bitset_universe(elem) {
@@ -843,7 +843,7 @@ impl Lowerer<'_> {
     /// if every element of its shape fits (or, with `lenient`, a computed
     /// set converted into the shape of a state variable: an element that
     /// does not fit is then a runtime failure).
-    fn converted_bitsets(&mut self, a: &Expr, b: &Expr, lenient: bool) -> Option<(Expr, Expr, ShapeId)> {
+    pub(super) fn converted_bitsets(&mut self, a: &Expr, b: &Expr, lenient: bool) -> Option<(Expr, Expr, ShapeId)> {
         let (Ty::Enc(x), Ty::Enc(y)) = (a.ty, b.ty) else { return None };
         let (Some(Shape::Set { elem: ea, .. }), Some(Shape::Set { elem: eb, .. })) =
             (self.shape_of(a.ty).cloned(), self.shape_of(b.ty).cloned())
