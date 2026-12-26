@@ -496,8 +496,10 @@ impl EncModel {
         } else {
             path = Path::Fallback;
         }
-        if let Some(b) = steps() {
-            return Ok((checked(b, " (as a change of its subscript)"), Path::Interp));
+        if path != Path::Fallback && !self.paranoid {
+            if let Some(b) = steps() {
+                return Ok((checked(b, " (as a change of its subscript)"), Path::Interp));
+            }
         }
         if !skip_compiled {
             let (ir, full_hit) = self.with_store_full_hit(|| match p.t {

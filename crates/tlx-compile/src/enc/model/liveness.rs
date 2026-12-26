@@ -28,8 +28,9 @@ impl EncModel {
         let live = &self.base.live;
         let decoded = OnceCell::new();
         let (state_memo, direct) = memo.split_state();
+        let bypass = self.paranoid || self.base.ip.is_paranoid();
         live.eval_state_checks_into(state_memo, &mut |k| match &live.state_atoms[k] {
-            StateAtom::EnabledVia(t, _) if SourceMemo::bit_set(direct, *t as usize) => self.live_tableau_atom(s, k, &decoded),
+            StateAtom::EnabledVia(t, _) if bypass || SourceMemo::bit_set(direct, *t as usize) => self.live_tableau_atom(s, k, &decoded),
             StateAtom::EnabledVia(t, _) => Ok(out.iter().any(|b| b[*t as usize / 64] >> (t % 64) & 1 == 1)),
             StateAtom::Pred(_) => self.live_state_atom(s, k, &decoded),
         })?;
@@ -217,7 +218,8 @@ impl EncModel {
         let decoded_st = OnceCell::new();
         let escaped = self.escaped(s) || self.escaped(t);
         let has_effects = self.has_effects();
-        if self.fast_ordered_action_plan(state_memo, escaped, has_effects) {
+        let paranoid = self.paranoid || self.base.ip.is_paranoid();
+        if !paranoid && self.fast_ordered_action_plan(state_memo, escaped, has_effects) {
             return live_bits(n_act, |k| {
                 if let Some((en, act)) = live.standalone_wf_enabled_via(&live.check_action[k]) {
                     self.eval_standalone_wf_fast(state_memo, s, t, en, act, mask, escaped, &decoded_s, &decoded_st)
@@ -231,7 +233,7 @@ impl EncModel {
         let mut action_memo = AtomMemo::new(n_act);
         for expr in &live.check_action {
             if let Some((en, act)) = live.standalone_wf_enabled_via(expr) {
-                if !escaped && self.live_action_sub_total[act] && !has_effects {
+                if !paranoid && !escaped && self.live_action_sub_total[act] && !has_effects {
                     if state_memo.get(en) != Some(false) && action_memo.get(act).is_none() {
                         if let Some(holds) =
                             self.eval_standalone_wf_fast(state_memo, s, t, en, act, mask, escaped, &decoded_s, &decoded_st)?
@@ -368,7 +370,7 @@ impl AtomBits<EState> for EncModel {
                     return Ok(false);
                 }
                 let vs = decoded_s.get_or_init(|| self.cached_values(&s.words, true));
-                if live.next_steps.get(k).is_some_and(|&b| b) {
+                if !self.paranoid && live.next_steps.get(k).is_some_and(|&b| b) {
                     if let Some(holds) = live.step_atom(&self.base.ip, k, vs, vt, s.level) {
                         return Ok(holds);
                     }

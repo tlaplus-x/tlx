@@ -44,6 +44,17 @@ pub(crate) fn fp_suggestion(opt: &str, cur: u64, want: u64, phys: u64) -> String
     }
 }
 
+/// Exit status for an evaluation error outside a specialized context:
+/// `Assert` keeps `EXIT_ASSERT` (`14`), general/unsupported errors exit `75`,
+/// and other classified runtime errors exit `255` (matching TLC).
+pub(super) fn eval_error_exit(e: &ModelError) -> u8 {
+    match out::error_kind(e) {
+        ErrorKind::General | ErrorKind::Unsupported => EXIT_EVAL_ERROR,
+        ErrorKind::AssertFailed => EXIT_ASSERT,
+        _ => EXIT_GENERAL_ERROR,
+    }
+}
+
 /// How TLC reports evaluation error `e` (raised while computing or checking
 /// the initial states, in `run`): the message code, its text and the exit
 /// status.
@@ -98,25 +109,34 @@ pub(crate) fn error_report(e: &ModelError, in_init: bool, run: &Run) -> (u32, St
             let exit = if kind == ErrorKind::AssertFailed { EXIT_ASSERT } else { EXIT_GENERAL_ERROR };
             (out::kind_code(kind), out::nested(kind, msg), exit)
         }
-        _ if simulation => (code::GENERAL, out::unexpected_exception(kind, msg), EXIT_GENERAL_ERROR),
+        _ if simulation => {
+            let exit = if kind == ErrorKind::AssertFailed { EXIT_ASSERT } else { EXIT_GENERAL_ERROR };
+            (code::GENERAL, out::unexpected_exception(kind, msg), exit)
+        }
         _ if in_init => (code::GENERAL, out::nested(kind, msg), EXIT_EVAL_ERROR),
         ErrorContext::NextState if e.in_fingerprint || matches!(kind, ErrorKind::General | ErrorKind::Unsupported) => {
             (code::GENERAL, out::unexpected_exception(kind, msg), EXIT_EVAL_ERROR)
         }
-        _ => {
-            let exit = match kind {
-                ErrorKind::General | ErrorKind::Unsupported => EXIT_EVAL_ERROR,
-                ErrorKind::AssertFailed => EXIT_ASSERT,
-                _ => EXIT_GENERAL_ERROR,
-            };
-            (out::kind_code(kind), msg.clone(), exit)
-        }
+        _ => (out::kind_code(kind), msg.clone(), eval_error_exit(e)),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::fp_suggestion;
+    use super::{eval_error_exit, fp_suggestion, EXIT_ASSERT, EXIT_EVAL_ERROR, EXIT_GENERAL_ERROR};
+    use tlx_runtime::{ErrorKind, ModelError};
+
+    #[test]
+    fn eval_error_exit_classifies_assert_general_and_runtime_errors() {
+        assert_eq!(eval_error_exit(&ModelError::of_kind(ErrorKind::AssertFailed, "boom")), EXIT_ASSERT);
+        assert_eq!(
+            eval_error_exit(&ModelError::new("The first argument of Assert evaluated to FALSE; the second argument was:\n\"boom\"")),
+            EXIT_ASSERT
+        );
+        assert_eq!(eval_error_exit(&ModelError::of_kind(ErrorKind::DivisionByZero, "div0")), EXIT_GENERAL_ERROR);
+        assert_eq!(eval_error_exit(&ModelError::of_kind(ErrorKind::General, "generic")), EXIT_EVAL_ERROR);
+        assert_eq!(eval_error_exit(&ModelError::of_kind(ErrorKind::Unsupported, "unsupported")), EXIT_EVAL_ERROR);
+    }
 
     #[test]
     fn fp_suggestions_stay_within_the_machine() {

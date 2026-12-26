@@ -1,6 +1,6 @@
 //! TLC-style outcome, trace and statistics presentation, in reporting order.
 
-use super::diagnostic::{error_report, fp_set_full};
+use super::diagnostic::{error_report, eval_error_exit, fp_set_full};
 use super::*;
 
 pub(super) type SavedTrace = [(Arc<[tlx_value::Value]>, Option<u32>)];
@@ -118,7 +118,7 @@ fn outcome<T: Tier>(
                 Some((live::Liveness::Error(e), d)) => {
                     out::error(out::error_code(&e.message), &e.message);
                     liveness_done(*d);
-                    EXIT_EVAL_ERROR
+                    eval_error_exit(e)
                 }
                 // A resource limit of the run, as a full fingerprint set.
                 Some((live::Liveness::OutOfMemory(msg), _)) => {
