@@ -138,12 +138,15 @@ impl Gen<'_, '_, '_> {
 
     fn expr_native(&mut self, e: &Expr) -> R<Value> {
         if let (true, Ty::Enc(sid)) = (crate::inplace::is_update(e), e.ty) {
-            // Copy the base once and update it in place (as `cgen`; small
-            // encodings are built as words instead).
+            // Copy the base once and update it in place (as `Planner` and
+            // `cgen`). In non-mixed mode, small encodings (`<= MAX_SSA_WORDS`)
+            // stay on the SSA word-materialization path; in mixed mode we
+            // follow `inplace::plan` at all widths so `RegionCursor`
+            // consumption stays in lockstep with `NativePlan`.
             let n = self.words_of(sid);
-            if n > MAX_SSA_WORDS {
+            if n > MAX_SSA_WORDS || self.mixing {
                 let p = crate::inplace::plan(e, self.cx.ty);
-                if !p.is_copy() {
+                if !p.is_copy() && self.can_plan_into(e, &p) {
                     let buf = self.buf(n);
                     let d = self.addr(buf);
                     self.plan_into(&p, d)?;

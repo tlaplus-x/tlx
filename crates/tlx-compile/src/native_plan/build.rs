@@ -22,10 +22,97 @@ use crate::types::Typing;
 /// Why an IR construct cannot compile natively.
 pub(super) struct Unsupported(pub(super) String);
 
+impl From<&'static str> for Unsupported {
+    fn from(msg: &'static str) -> Self {
+        Self(msg.into())
+    }
+}
+
 pub(super) type R<T> = Result<T, Unsupported>;
 
 pub(super) fn no<T>(msg: impl Into<String>) -> R<T> {
     Err(Unsupported(msg.into()))
+}
+
+/// Walk every leaf expression evaluated by an in-place [`Plan`] in exact
+/// evaluation order, enforcing the shared structural admission checks
+/// (`Copy`/`Bits` encoded operands, `Let` value type under `mixing`,
+/// `AtIndex` index-map argument type, `If` boolean condition).
+///
+/// Shared by [`Planner::plan_into`] and the Cranelift JIT preflight
+/// (`jit::Gen::can_plan_into`) so both visit the exact same leaves under
+/// identical type rules (`ARCH-08`, `CODE-08`).
+pub(crate) fn visit_plan_leaves<'a, E: From<&'static str>>(
+    p: &Plan<'a>,
+    mixing: bool,
+    visit: &mut impl FnMut(&'a Expr) -> Result<(), E>,
+) -> Result<(), E> {
+    match p {
+        Plan::Keep => Ok(()),
+        Plan::Copy(e) => {
+            if !matches!(e.ty, Ty::Enc(_)) {
+                return Err(E::from("boxed update"));
+            }
+            visit(e)
+        }
+        Plan::Let { value, body, .. } => {
+            if value.ty == Ty::Val && !mixing {
+                return Err(E::from("boxed value"));
+            }
+            visit(value)?;
+            visit_plan_leaves(body, mixing, visit)
+        }
+        Plan::LetHere { value, body, .. } => {
+            visit_plan_leaves(value, mixing, visit)?;
+            visit_plan_leaves(body, mixing, visit)
+        }
+        Plan::At { base, update } => {
+            visit_plan_leaves(base, mixing, visit)?;
+            match update {
+                crate::inplace::AtUpdate::Word { value, .. } => visit_plan_leaves(value, mixing, visit),
+                crate::inplace::AtUpdate::Bits { value: Some(ve), .. } => visit(ve),
+                crate::inplace::AtUpdate::Bits { value: None, .. } => Ok(()),
+            }
+        }
+        Plan::AtIndex { base, arg, map, update } => {
+            visit_plan_leaves(base, mixing, visit)?;
+            match map {
+                IndexMap::IntRange { .. } if arg.ty != Ty::Int => return Err(E::from("non-integer operand")),
+                IndexMap::Table(_) if !matches!(arg.ty, Ty::Enc(_)) => return Err(E::from("boxed function argument")),
+                IndexMap::IntRange { .. } | IndexMap::Table(_) => visit(arg)?,
+            }
+            match update {
+                crate::inplace::IndexUpdate::Words { value, .. } => visit_plan_leaves(value, mixing, visit),
+                crate::inplace::IndexUpdate::Bits { value: Some(ve), .. } => visit(ve),
+                crate::inplace::IndexUpdate::Bits { value: None, .. } => Ok(()),
+            }
+        }
+        Plan::If { cond, then, els } => {
+            if cond.ty != Ty::Bool {
+                return Err(E::from("non-boolean condition"));
+            }
+            visit(cond)?;
+            visit_plan_leaves(then, mixing, visit)?;
+            visit_plan_leaves(els, mixing, visit)
+        }
+        Plan::Concat(parts) => {
+            for (_, part) in parts {
+                visit_plan_leaves(part, mixing, visit)?;
+            }
+            Ok(())
+        }
+        Plan::Insert { set, elem, .. } => {
+            visit_plan_leaves(set, mixing, visit)?;
+            visit(elem)
+        }
+        Plan::Bits { a, b, .. } => {
+            visit_plan_leaves(a, mixing, visit)?;
+            if !matches!(b.ty, Ty::Enc(_)) {
+                return Err(E::from("boxed set"));
+            }
+            visit(b)
+        }
+    }
 }
 
 /// Checked per-function stack-frame byte accounting shared by the planner
@@ -607,59 +694,7 @@ impl<'a> Planner<'a> {
     }
 
     pub(super) fn plan_into(&mut self, p: &Plan) -> R<()> {
-        match p {
-            Plan::Keep => Ok(()),
-            Plan::Copy(e) => {
-                let Ty::Enc(_) = e.ty else { return no("boxed update") };
-                self.expr(e)
-            }
-            Plan::Let { value, body, .. } => {
-                self.c_ty(value.ty)?;
-                self.expr(value)?;
-                self.plan_into(body)
-            }
-            Plan::LetHere { value, body, .. } => {
-                self.plan_into(value)?;
-                self.plan_into(body)
-            }
-            Plan::At { base, update } => {
-                self.plan_into(base)?;
-                match update {
-                    crate::inplace::AtUpdate::Word { value, .. } => self.plan_into(value),
-                    crate::inplace::AtUpdate::Bits { value: Some(ve), .. } => self.expr(ve),
-                    crate::inplace::AtUpdate::Bits { value: None, .. } => Ok(()),
-                }
-            }
-            Plan::AtIndex { base, arg, map, update } => {
-                self.plan_into(base)?;
-                self.slot_or(arg, map)?;
-                match update {
-                    crate::inplace::IndexUpdate::Words { value, .. } => self.plan_into(value),
-                    crate::inplace::IndexUpdate::Bits { value: Some(ve), .. } => self.expr(ve),
-                    crate::inplace::IndexUpdate::Bits { value: None, .. } => Ok(()),
-                }
-            }
-            Plan::If { cond, then, els } => {
-                self.bool_expr(cond)?;
-                self.plan_into(then)?;
-                self.plan_into(els)
-            }
-            Plan::Concat(parts) => {
-                for (_, part) in parts {
-                    self.plan_into(part)?;
-                }
-                Ok(())
-            }
-            Plan::Insert { set, elem, .. } => {
-                self.plan_into(set)?;
-                self.expr(elem)
-            }
-            Plan::Bits { a, b, .. } => {
-                self.plan_into(a)?;
-                let Ty::Enc(_) = b.ty else { return no("boxed set") };
-                self.expr(b)
-            }
-        }
+        visit_plan_leaves(p, self.mixing, &mut |e| self.expr(e))
     }
 
     pub(super) fn foreach(&mut self, bind: Temp, set: &Expr, sorted: Option<bool>) -> R<()> {

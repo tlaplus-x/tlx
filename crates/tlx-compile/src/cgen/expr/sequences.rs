@@ -40,12 +40,12 @@ impl CGen<'_> {
                 match *loc {
                     FieldLoc::Words(offset) => {
                         format!(
-                            "({{ const uint64_t *v_ = {v}; memcpy({buf}, {b}, {n} * 8); memcpy({buf} + {offset}, v_, {vn} * 8); {buf}; }})"
+                            "({{ memcpy({buf}, {b}, {n} * 8); const uint64_t *v_ = {v}; memcpy({buf} + {offset}, v_, {vn} * 8); {buf}; }})"
                         )
                     }
                     FieldLoc::Bits(pos) => {
                         format!(
-                            "({{ const uint64_t *v_ = {v}; memcpy({buf}, {b}, {n} * 8); tlx_bset({buf}, {}, {}, {}, v_[0]); (const uint64_t *){buf}; }})",
+                            "({{ memcpy({buf}, {b}, {n} * 8); const uint64_t *v_ = {v}; tlx_bset({buf}, {}, {}, {}, v_[0]); (const uint64_t *){buf}; }})",
                             pos.word, pos.shift, pos.bits
                         )
                     }
@@ -58,10 +58,10 @@ impl CGen<'_> {
                 let v = self.expr(value)?;
                 match *slot {
                     SlotLayout::Words(elem_words) => format!(
-                        "({{ int64_t sl_ = {sl}; memcpy({buf}, {b}, {n} * 8); if (sl_ >= 0) {{ const uint64_t *v_ = {v}; memcpy({buf} + sl_ * {elem_words}, v_, {elem_words} * 8); }} {buf}; }})"
+                        "({{ memcpy({buf}, {b}, {n} * 8); int64_t sl_ = {sl}; if (sl_ >= 0) {{ const uint64_t *v_ = {v}; memcpy({buf} + sl_ * {elem_words}, v_, {elem_words} * 8); }} {buf}; }})"
                     ),
                     SlotLayout::Bits { bits, top } => format!(
-                        "({{ int64_t sl_ = {sl}; memcpy({buf}, {b}, {n} * 8); if (sl_ >= 0) {{ const uint64_t *v_ = {v}; tlx_sset({buf}, {bits}, {top}, (uint64_t)sl_, v_[0]); }} (const uint64_t *){buf}; }})"
+                        "({{ memcpy({buf}, {b}, {n} * 8); int64_t sl_ = {sl}; if (sl_ >= 0) {{ const uint64_t *v_ = {v}; tlx_sset({buf}, {bits}, {top}, (uint64_t)sl_, v_[0]); }} (const uint64_t *){buf}; }})"
                     ),
                 }
             }

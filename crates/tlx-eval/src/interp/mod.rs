@@ -388,6 +388,10 @@ impl Drop for Interp {
 
 impl Interp {
     pub fn new(mut prog: Program, cfg: Config) -> EResult<Arc<Interp>> {
+        // Record whether the user's module closure loaded `Integers` before
+        // `intern_sources` / `tlc_constant_defn_order` pull in `TLCExt`
+        // (which has `LOCAL INSTANCE Integers`).
+        let div_floor = prog.has_module("Integers");
         cfg::intern_cfg(&cfg);
         cfg::intern_sources(&mut prog);
         let constant_defns = prog.tlc_constant_defn_order();
@@ -395,7 +399,6 @@ impl Interp {
         if let Some(e) = prog.take_errors().first() {
             return Err(EvalError::at(e.message.clone(), e.span));
         }
-        let div_floor = prog.has_module("Integers");
         let builtin_override =
             def_value.keys().chain(def_redirect.keys()).filter_map(|d| prog.defs[d.idx()].builtin.map(|b| (b, *d))).collect();
         let def_value = DefTable::new(prog.defs.len(), def_value);

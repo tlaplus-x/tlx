@@ -185,7 +185,7 @@ Next == Start \/ Pick \/ Put
     assert!(!dump.contains("interp "), "Put fell back to the interpreter:\n{dump}");
     assert!(dump.contains("not a function"), "no arm error branch:\n{dump}");
     let taken = dump.find("Concat").unwrap_or_else(|| panic!("no arm branch:\n{dump}"));
-    let value = dump.find("DivFloor").unwrap_or_else(|| panic!("no replacement:\n{dump}"));
+    let value = dump.find("DivNat").unwrap_or_else(|| panic!("no replacement:\n{dump}"));
     assert!(value > taken, "the replacement is not inside the arm's branch:\n{dump}");
     let mut report = h.run_reachable(30);
     h.run_random(&mut tlx_testkit::Rng::new(919), 200, &mut report);

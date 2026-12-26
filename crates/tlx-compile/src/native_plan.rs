@@ -30,6 +30,8 @@ use crate::lower::Lowerer;
 use crate::types::Typing;
 
 pub use build::build_plan;
+#[cfg(feature = "jit")]
+pub(crate) use build::visit_plan_leaves;
 pub(crate) use build::StackBudget;
 pub(crate) use expr::{encode_const_words, union_field_descs, union_field_int_descs, UnionFieldDescs};
 pub(crate) use unrank::{plan_unrank, UnrankFieldTarget, UnrankKind, UnrankNode};

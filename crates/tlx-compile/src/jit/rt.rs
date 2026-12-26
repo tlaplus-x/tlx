@@ -93,19 +93,9 @@ fn out(v: tlx_value::Result<i64>, r: i64) -> i64 {
     1
 }
 
-/// `tlx_divn`: `\div` of Naturals (truncation quirk); result through `r`.
+/// `tlx_divn` (`arith::div_naturals`); result through `r`.
 pub extern "C" fn divn(a: i64, b: i64, r: i64) -> i64 {
-    if b == 0 {
-        return 0;
-    }
-    let mut q = a.wrapping_div(b);
-    if q < 0 && q.wrapping_mul(b) != a {
-        q -= 1;
-    }
-    // SAFETY: r is the aligned exclusive one-word result slot; raw writing
-    // accepts its initially uninitialized contents and retains no reference.
-    unsafe { *(r as *mut i64) = q };
-    1
+    out(arith::div_naturals(a, b), r)
 }
 
 /// `tlx_pow` (`arith::pow`); result through `r`.
@@ -525,6 +515,27 @@ pub(super) unsafe extern "C" fn order_bit_indices(keys: i64, s: i64, nw: i64, ou
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn divn_matches_arith_div_naturals_on_32bit_boundaries() {
+        let vals = [i32::MIN as i64, i32::MIN as i64 + 1, -7, -2, -1, 0, 1, 2, 7, i32::MAX as i64];
+        for &a in &vals {
+            for &b in &vals {
+                let mut out_val = 0x5555_5555i64;
+                let rc = divn(a, b, std::ptr::addr_of_mut!(out_val) as i64);
+                match arith::div_naturals(a, b) {
+                    Ok(expected) => {
+                        assert_eq!(rc, 1, "divn({a}, {b}) should succeed");
+                        assert_eq!(out_val, expected, "divn({a}, {b})");
+                    }
+                    Err(_) => {
+                        assert_eq!(rc, 0, "divn({a}, {b}) should fail");
+                        assert_eq!(out_val, 0x5555_5555i64, "divn({a}, {b}) should not write on error");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn subsets_init_initializes_the_entire_slot() {

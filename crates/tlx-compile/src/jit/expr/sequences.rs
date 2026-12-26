@@ -39,8 +39,8 @@ impl Gen<'_, '_, '_> {
                 let Ty::Enc(bsid) = e.ty else { return no("boxed EXCEPT") };
                 let Ty::Enc(vsid) = value.ty else { return no("boxed EXCEPT value") };
                 let (n, vn) = (self.words_of(bsid), self.words_of(vsid));
-                let v = self.expr(value)?;
                 let b = self.expr(base)?;
+                let v = self.expr(value)?;
                 match *loc {
                     FieldLoc::Words(offset) => {
                         let off = offset;
