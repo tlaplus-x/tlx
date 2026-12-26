@@ -1,5 +1,5 @@
-//! Operator parameter binding, strict-prefix analysis, and shifted-state
-//! taint analysis for action statement lowering.
+//! Operator parameter binding and strict-prefix refinement for action and
+//! expression lowering (shifted-state taint analysis lives in [`super::shifted`]).
 
 use tlx_sema::builtins::Builtin as B;
 use tlx_sema::hir::{self, DefKind, ExprKind as H, LocalId, OpRef};
@@ -100,222 +100,6 @@ impl Lowerer<'_> {
         Ok((out, lets))
     }
 
-    /// Whether local `l` can ever be evaluated in a shifted state context
-    /// (`'`, `UNCHANGED`, `ENABLED`, `\cdot` right-hand side, action brackets,
-    /// temporal operators, or inside an operator that shifts its parameter).
-    fn local_used_in_shifted_state(&self, body: &hir::Expr, l: LocalId) -> bool {
-        let mut seen = Vec::new();
-        let mut clean = tlx_base::hash::FxSet::default();
-        self.local_shifted_in(body, l, false, &[], &mut seen, &mut clean)
-    }
-
-    /// Whether `e` mentions local `l` (as a value or higher-order operator
-    /// parameter) or any tainted `LET` definition (including enclosing `LET`
-    /// definitions not listed in `taint`) closing over `l`.
-    fn expr_mentions_tainted(&self, e: &hir::Expr, l: LocalId, taint: &[hir::DefId]) -> bool {
-        !tlx_eval::check_let_scoped(
-            self.ip,
-            e,
-            tlx_eval::LetWalkLimits::let_depth(None),
-            &mut |_| true,
-            &mut |rd| !taint.contains(&rd),
-            &mut |x| x != l,
-        )
-    }
-
-    /// Check whether an enclosing `LET` definition `rd` references `l` in a
-    /// shifted state (or under `shifted == true`, references `l` at all).
-    fn let_def_shifted(
-        &self,
-        rd: hir::DefId,
-        l: LocalId,
-        shifted: bool,
-        taint: &[hir::DefId],
-        seen: &mut Vec<(hir::DefId, usize)>,
-        clean: &mut tlx_base::hash::FxSet<(hir::DefId, bool)>,
-    ) -> bool {
-        if !self.ip.prog.def_is_let(rd) || clean.contains(&(rd, shifted)) {
-            return false;
-        }
-        let key = (rd, usize::MAX);
-        if seen.contains(&key) {
-            return shifted;
-        }
-        seen.push(key);
-        let hit = match &self.ip.prog.defs[rd.idx()].kind {
-            DefKind::Op(b) => self.local_shifted_in(b, l, shifted, taint, seen, clean),
-            DefKind::Fn { bounds, body: b } => {
-                bounds.iter().any(|bnd| self.local_shifted_in(&bnd.set, l, shifted, taint, seen, clean))
-                    || self.local_shifted_in(b, l, shifted, taint, seen, clean)
-            }
-            DefKind::Pending => true,
-        };
-        seen.pop();
-        if !hit {
-            clean.insert((rd, shifted));
-        }
-        hit
-    }
-
-    #[allow(clippy::too_many_arguments)] // internal recursive walker threading `(l, shifted, taint, seen, clean)`
-    fn builtin_shifted_in(
-        &self,
-        op: B,
-        args: &[hir::Expr],
-        l: LocalId,
-        shifted: bool,
-        taint: &[hir::DefId],
-        seen: &mut Vec<(hir::DefId, usize)>,
-        clean: &mut tlx_base::hash::FxSet<(hir::DefId, bool)>,
-    ) -> bool {
-        match op {
-            B::Prime | B::Unchanged | B::Enabled | B::Always | B::Eventually | B::LeadsTo | B::WhilePlus => {
-                args.iter().any(|a| self.local_shifted_in(a, l, true, taint, seen, clean))
-            }
-            B::Compose => {
-                args.first().is_some_and(|a| self.local_shifted_in(a, l, shifted, taint, seen, clean))
-                    || args[1..].iter().any(|a| self.local_shifted_in(a, l, true, taint, seen, clean))
-            }
-            _ => args.iter().any(|a| self.local_shifted_in(a, l, shifted, taint, seen, clean)),
-        }
-    }
-
-    fn local_shifted_in(
-        &self,
-        e: &hir::Expr,
-        l: LocalId,
-        shifted: bool,
-        taint: &[hir::DefId],
-        seen: &mut Vec<(hir::DefId, usize)>,
-        clean: &mut tlx_base::hash::FxSet<(hir::DefId, bool)>,
-    ) -> bool {
-        match &*e.kind {
-            H::Local(x) | H::OpArg(OpRef::Param(x)) if *x == l => return shifted,
-            H::OpArg(OpRef::Def(d)) => {
-                let rd = self.ip.redirect_def(*d);
-                return if taint.contains(&rd) { shifted } else { self.let_def_shifted(rd, l, shifted, taint, seen, clean) };
-            }
-            H::Builtin { op, args } => return self.builtin_shifted_in(*op, args, l, shifted, taint, seen, clean),
-            H::BoxAction { action, sub } | H::AngleAction { action, sub } => {
-                return self.local_shifted_in(action, l, shifted, taint, seen, clean)
-                    || self.local_shifted_in(sub, l, true, taint, seen, clean);
-            }
-            H::Fairness { action, sub, enabled, .. } => {
-                return self.local_shifted_in(action, l, true, taint, seen, clean)
-                    || self.local_shifted_in(sub, l, true, taint, seen, clean)
-                    || enabled.as_ref().is_some_and(|x| self.local_shifted_in(x, l, true, taint, seen, clean));
-            }
-            H::TemporalQuant { body, .. } => return self.local_shifted_in(body, l, true, taint, seen, clean),
-            H::Let { defs, body } => {
-                // Compute the transitive closure of LET definitions that mention
-                // `l` or an already-tainted LET definition so chained LETs,
-                // LET functions, and LETs forwarded to helpers stay tracked.
-                let mut next_taint = taint.to_vec();
-                loop {
-                    let before = next_taint.len();
-                    for &d in defs {
-                        let rd = self.ip.redirect_def(d);
-                        if next_taint.contains(&rd) {
-                            continue;
-                        }
-                        let mentions = match &self.ip.prog.defs[rd.idx()].kind {
-                            DefKind::Op(b) => self.expr_mentions_tainted(b, l, &next_taint),
-                            DefKind::Fn { bounds, body: b } => {
-                                bounds.iter().any(|bnd| self.expr_mentions_tainted(&bnd.set, l, &next_taint))
-                                    || self.expr_mentions_tainted(b, l, &next_taint)
-                            }
-                            DefKind::Pending => true,
-                        };
-                        if mentions {
-                            next_taint.push(rd);
-                        }
-                    }
-                    if next_taint.len() == before {
-                        break;
-                    }
-                }
-                let mut inner_clean = tlx_base::hash::FxSet::default();
-                let active_clean = if next_taint.len() == taint.len() { clean } else { &mut inner_clean };
-                for &d in defs {
-                    let rd = self.ip.redirect_def(d);
-                    if active_clean.contains(&(rd, shifted)) {
-                        continue;
-                    }
-                    match &self.ip.prog.defs[rd.idx()].kind {
-                        DefKind::Op(b) => {
-                            if self.local_shifted_in(b, l, shifted, &next_taint, seen, active_clean) {
-                                return true;
-                            }
-                        }
-                        DefKind::Fn { bounds, body: b } => {
-                            if bounds.iter().any(|bnd| self.local_shifted_in(&bnd.set, l, shifted, &next_taint, seen, active_clean))
-                                || self.local_shifted_in(b, l, shifted, &next_taint, seen, active_clean)
-                            {
-                                return true;
-                            }
-                        }
-                        DefKind::Pending => return true,
-                    }
-                    active_clean.insert((rd, shifted));
-                }
-                return self.local_shifted_in(body, l, shifted, &next_taint, seen, active_clean);
-            }
-            H::Apply { op: OpRef::Builtin(op), args } => return self.builtin_shifted_in(*op, args, l, shifted, taint, seen, clean),
-            H::Apply { op: OpRef::Def(d), args } => {
-                let rd = self.ip.redirect_def(*d);
-                if taint.contains(&rd) {
-                    if shifted {
-                        return true;
-                    }
-                } else if self.let_def_shifted(rd, l, shifted, taint, seen, clean) {
-                    return true;
-                }
-                let def = &self.ip.prog.defs[rd.idx()];
-                for (i, arg) in args.iter().enumerate() {
-                    if self.local_shifted_in(arg, l, shifted, taint, seen, clean) {
-                        return true;
-                    }
-                    if !shifted && self.expr_mentions_tainted(arg, l, taint) {
-                        if def.builtin.is_some() || self.ip.has_def_value(rd) {
-                            continue;
-                        }
-                        let (DefKind::Op(dbody), Some(&param)) = (&def.kind, def.params.get(i)) else {
-                            return true;
-                        };
-                        if seen.contains(&(rd, i)) {
-                            return false;
-                        }
-                        seen.push((rd, i));
-                        let mut callee_clean = tlx_base::hash::FxSet::default();
-                        let bad = self.local_shifted_in(dbody, param, false, &[], seen, &mut callee_clean);
-                        seen.pop();
-                        if bad {
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            }
-            H::Apply { op: OpRef::Param(x), args } => {
-                if shifted && *x == l {
-                    return true;
-                }
-                return args.iter().any(|arg| {
-                    self.local_shifted_in(arg, l, shifted, taint, seen, clean) || (!shifted && self.expr_mentions_tainted(arg, l, taint))
-                });
-            }
-            H::Apply { op: OpRef::Const(_), args } => {
-                return args.iter().any(|arg| {
-                    self.local_shifted_in(arg, l, shifted, taint, seen, clean) || (!shifted && self.expr_mentions_tainted(arg, l, taint))
-                });
-            }
-            _ => {}
-        }
-        let mut found = false;
-        tlx_sema::visit::children(e, &mut |c| found = found || self.local_shifted_in(c, l, shifted, taint, seen, clean));
-        found
-    }
-
     /// Collect value-parameter indices of `params` guaranteed to be evaluated
     /// unconditionally at entry of value expression `body`, in exact
     /// left-to-right evaluation order before any branch, guard, short-circuit,
@@ -329,7 +113,8 @@ impl Lowerer<'_> {
             .collect();
         let mut out = Vec::new();
         if !eligible.is_empty() {
-            let _ = walk_strict_expr(self.ip, body, !st.init, &eligible, &[], &mut out, None, 0);
+            let ctx = StrictCtx { ip: self.ip, vars_defined: !st.init, eligible: &eligible, known_ir: &[], keep_lazy_safe: &[] };
+            let _ = walk_strict_expr(&ctx, body, &mut out, None, false, 0);
         }
         out
     }
@@ -345,15 +130,88 @@ impl Lowerer<'_> {
             params.iter().enumerate().filter(|(_, p)| self.ip.prog.locals[p.idx()].arity == 0).map(|(idx, p)| (*p, idx)).collect();
         let mut out = Vec::new();
         if !eligible.is_empty() {
-            let _ = walk_strict_expr(self.ip, body, !st.init, &eligible, &[], &mut out, None, 0);
+            let ctx = StrictCtx { ip: self.ip, vars_defined: !st.init, eligible: &eligible, known_ir: &[], keep_lazy_safe: &[] };
+            let _ = walk_strict_expr(&ctx, body, &mut out, None, false, 0);
         }
         out
     }
 
+    /// Whether evaluating `e` in `env` yields the exact same value or error
+    /// under `keep_lazy = true` and `keep_lazy = false` (cannot construct,
+    /// carry, or short-circuit a `LazyFcn` differently between modes).
+    fn is_keep_lazy_invariant(&self, e: &hir::Expr, env: &LEnv, st: &St, safe_locals: &[LocalId], depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match &*e.kind {
+            H::Bool(_) | H::Num(_) | H::Str(_) | H::CfgLiteral(_) => true,
+            H::Var(v) => !st.init || st.assigned[v.idx()],
+            H::Const(_) => self.const_value(e, env).is_some(),
+            H::Local(l) => {
+                if safe_locals.contains(l) {
+                    return true;
+                }
+                match env.lookup(*l, &self.ip.prog) {
+                    Some(LBind::Ir(x)) => x.ty != Ty::Val,
+                    Some(LBind::Thunk(te, tenv)) => self.is_keep_lazy_invariant(&te, &tenv, st, &[], depth + 1),
+                    _ => false,
+                }
+            }
+            H::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
+                let rd = self.ip.redirect_def(*d);
+                if self.ip.has_def_value(rd)
+                    || (!self.primed
+                        && matches!(env.lookup(tlx_eval::env::let_cache_key(rd), &self.ip.prog), Some(LBind::Ir(x)) if x.ty != Ty::Val))
+                {
+                    return true;
+                }
+                if self.ip.prog.def_is_let(rd) && !self.ip.is_recursive(rd) {
+                    if let DefKind::Op(b) = &self.ip.prog.defs[rd.idx()].kind {
+                        return self.is_keep_lazy_invariant(b, env, st, safe_locals, depth + 1);
+                    }
+                }
+                false
+            }
+            H::Field { record, .. } => self.is_keep_lazy_invariant(record, env, st, safe_locals, depth + 1),
+            H::FnApp { func, args } => {
+                self.is_keep_lazy_invariant(func, env, st, safe_locals, depth + 1)
+                    && args.iter().all(|a| self.is_keep_lazy_invariant(a, env, st, safe_locals, depth + 1))
+            }
+            H::Builtin { op, args }
+                if !self.ip.is_builtin_overridden(*op)
+                    && matches!(
+                        op,
+                        B::Plus
+                            | B::Minus
+                            | B::Neg
+                            | B::Mul
+                            | B::Div
+                            | B::Mod
+                            | B::Pow
+                            | B::Lt
+                            | B::Le
+                            | B::Gt
+                            | B::Ge
+                            | B::Eq
+                            | B::Neq
+                            | B::Not
+                            | B::Len
+                            | B::Head
+                            | B::Tail
+                            | B::Cardinality
+                    ) =>
+            {
+                args.iter().all(|a| self.is_keep_lazy_invariant(a, env, st, safe_locals, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
     /// Build the per-call-site deferred-argument plan (`strict_order`,
     /// pre-lowered `SetMode::Exact` expressions, and cached totality results)
-    /// once in `inline_apply_mode`, refining conditional `IF`/`CASE` strictness
-    /// using the already-lowered types of strict parameters when safe.
+    /// once in `inline_apply_mode`, refining conditional `IF`/`CASE` and
+    /// `FnApp` strictness using already-lowered strict or statically total
+    /// non-lazy-fn arguments when safe.
     #[allow(clippy::too_many_arguments)]
     pub(in super::super) fn prepare_defer_plan(
         &mut self,
@@ -365,9 +223,11 @@ impl Lowerer<'_> {
         st: &St,
         skip_refine: bool,
     ) -> DeferPlan {
-        let mut strict_order = self.strict_expr_params(body, params, st);
-        let mut prelowered: Vec<Option<Expr>> = vec![None; params.len()];
-        let arg_total: Vec<Option<bool>> = vec![None; params.len()];
+        let mut plan = DeferPlan {
+            strict_order: self.strict_expr_params(body, params, st),
+            prelowered: vec![None; params.len()],
+            arg_total: vec![None; params.len()],
+        };
         let eligible: Vec<(LocalId, usize)> = params
             .iter()
             .enumerate()
@@ -378,56 +238,116 @@ impl Lowerer<'_> {
         if skip_refine
             || self.probing_totality
             || self.expr_unwind
-            || strict_order.len() >= value_count
-            || !has_conditional_on_spine(self.ip, body, 0)
+            || plan.strict_order.len() >= value_count
+            || !has_refinable_spine(self.ip, body, 0)
         {
-            return DeferPlan { strict_order, prelowered, arg_total };
+            return plan;
         }
-        for _ in 0..value_count {
-            for &idx in &strict_order {
-                if prelowered[idx].is_some() {
+        let mut seeded_total: Vec<usize> = Vec::new();
+        let mut seeded = false;
+        let keep_lazy_safe: Vec<LocalId> =
+            eligible.iter().filter(|(_, idx)| self.is_keep_lazy_invariant(&args[*idx], env, st, &[], 0)).map(|(p, _)| *p).collect();
+        let base_bound = collect_bound_ir_locals(base);
+        for _ in 0..=value_count {
+            for &idx in &plan.strict_order {
+                if plan.prelowered[idx].is_some() {
                     continue;
                 }
                 let p = params[idx];
                 let a = &args[idx];
                 let uses = super::super::expr::local_uses(&self.ip.prog, body, p);
-                if (self.constructs(a, env) && (uses <= 1 || self.is_product_literal(a, env))) || self.is_lazy_fn_ref(a, env) {
+                if (self.constructs(a, env) && (uses <= 1 || self.is_product_literal(a, env))) || self.is_lazy_fn_target(a, env) {
                     continue;
                 }
-                prelowered[idx] = Some(self.expr(a, env, st));
+                plan.prelowered[idx] = Some(self.expr(a, env, st));
                 if self.expr_unwind {
-                    return DeferPlan { strict_order, prelowered, arg_total };
+                    return plan;
                 }
             }
-            let prev_len = strict_order.len();
+            if !seeded && plan.strict_order.is_empty() && base_bound.is_empty() {
+                seeded = true;
+                self.seed_total_non_strict_args(&eligible, args, body, env, st, &mut plan, &mut seeded_total);
+                if seeded_total.is_empty() {
+                    break;
+                }
+            }
+            let prev_len = plan.strict_order.len();
             let mark = self.frame.snapshot();
             let mut probe_env = base.clone();
-            let mut probe_bound = Vec::new();
-            for (l, b) in base.binds.iter() {
-                if matches!(b, LBind::Ir(_)) && !probe_bound.contains(l) {
-                    probe_bound.push(*l);
+            let mut probe_bound = base_bound.clone();
+            for &idx in plan.strict_order.iter().chain(&seeded_total) {
+                if probe_bound.contains(&params[idx]) {
+                    continue;
                 }
-            }
-            for &idx in &strict_order {
-                if let Some(x) = &prelowered[idx] {
+                if let Some(x) = &plan.prelowered[idx] {
                     let t = self.temp(x.ty);
                     self.note_temp(t, x);
                     probe_env = probe_env.bind(params[idx], LBind::Ir(temp_ref(x.ty, t)));
-                    if !probe_bound.contains(&params[idx]) {
-                        probe_bound.push(params[idx]);
-                    }
+                    probe_bound.push(params[idx]);
                 }
             }
-            let mut next_order = strict_order.clone();
-            let mut oracle = TotalOracle { lowerer: self, probe_env: &probe_env, bound_locals: &probe_bound, st };
-            let _ = walk_strict_expr(oracle.lowerer.ip, body, !st.init, &eligible, &probe_bound, &mut next_order, Some(&mut oracle), 0);
+            let mut next_order = plan.strict_order.clone();
+            let mut oracle =
+                TotalOracle { lowerer: self, probe_env: &probe_env, bound_locals: &probe_bound, keep_lazy_safe: &keep_lazy_safe, st };
+            let ctx = StrictCtx {
+                ip: oracle.lowerer.ip,
+                vars_defined: !st.init,
+                eligible: &eligible,
+                known_ir: &probe_bound,
+                keep_lazy_safe: &keep_lazy_safe,
+            };
+            let _ = walk_strict_expr(&ctx, body, &mut next_order, Some(&mut oracle), false, 0);
             self.frame.restore(mark);
-            strict_order = next_order;
-            if strict_order.len() == prev_len || strict_order.len() >= value_count {
+            plan.strict_order = next_order;
+            if plan.strict_order.len() >= value_count {
                 break;
             }
+            if plan.strict_order.len() == prev_len {
+                if seeded {
+                    break;
+                }
+                seeded = true;
+                let before_seed = seeded_total.len();
+                self.seed_total_non_strict_args(&eligible, args, body, env, st, &mut plan, &mut seeded_total);
+                if seeded_total.len() == before_seed {
+                    break;
+                }
+            }
         }
-        DeferPlan { strict_order, prelowered, arg_total }
+        plan
+    }
+
+    /// Probe non-strict eligible call-site arguments for static totality
+    /// (excluding unused params, deferred constructors, lazy function targets,
+    /// volatile expressions, and string-creating expressions), caching total
+    /// results in `plan` and recording their indices in `seeded_total`.
+    #[allow(clippy::too_many_arguments)]
+    fn seed_total_non_strict_args(
+        &mut self,
+        eligible: &[(LocalId, usize)],
+        args: &[hir::Expr],
+        body: &hir::Expr,
+        env: &LEnv,
+        st: &St,
+        plan: &mut DeferPlan,
+        seeded_total: &mut Vec<usize>,
+    ) {
+        for &(p, idx) in eligible {
+            if plan.strict_order.contains(&idx) || seeded_total.contains(&idx) {
+                continue;
+            }
+            let a = &args[idx];
+            let uses = super::super::expr::local_uses(&self.ip.prog, body, p);
+            if uses == 0 {
+                continue;
+            }
+            if (self.constructs(a, env) && (uses <= 1 || self.is_product_literal(a, env))) || self.is_lazy_fn_target(a, env) {
+                continue;
+            }
+            if !self.volatile_expr(a, env) && !self.expr_makes_strings(a, env) && self.probe_arg_total(idx, a, env, st, plan) {
+                seeded_total.push(idx);
+            }
+        }
     }
 
     /// Speculatively lower `f` strictly (`keep_lazy = false`) inside a
@@ -668,8 +588,9 @@ impl Lowerer<'_> {
         let eligible: Vec<(LocalId, usize)> = candidates.iter().enumerate().map(|(i, (l, ..))| (*l, i)).collect();
         let mut then_strict = Vec::new();
         let mut else_strict = Vec::new();
-        let _ = walk_strict_expr(self.ip, then, !st.init, &eligible, &known_ir, &mut then_strict, None, 0);
-        let _ = walk_strict_expr(self.ip, els, !st.init, &eligible, &known_ir, &mut else_strict, None, 0);
+        let ctx = StrictCtx { ip: self.ip, vars_defined: !st.init, eligible: &eligible, known_ir: &known_ir, keep_lazy_safe: &[] };
+        let _ = walk_strict_expr(&ctx, then, &mut then_strict, None, false, 0);
+        let _ = walk_strict_expr(&ctx, els, &mut else_strict, None, false, 0);
         let joint_len = then_strict.iter().zip(&else_strict).take_while(|(a, b)| a == b).count();
         let mut outer_lets = Vec::new();
         let mut env_both = env.clone();
@@ -754,12 +675,42 @@ pub(in super::super) struct IfThunkPlan {
     pub(in super::super) else_env: LEnv,
 }
 
+/// Read-only context threaded through strict-prefix expression walks.
+struct StrictCtx<'a> {
+    ip: &'a tlx_eval::Interp,
+    vars_defined: bool,
+    eligible: &'a [(LocalId, usize)],
+    known_ir: &'a [LocalId],
+    /// Eligible locals whose call-site expressions are provably invariant
+    /// across `keep_lazy = true` and `keep_lazy = false`, so they may be
+    /// recorded as strict even when encountered inside an `H::FnApp` receiver.
+    keep_lazy_safe: &'a [LocalId],
+}
+
+/// Collect locals whose active binding in `env.binds` is an already-evaluated
+/// `LBind::Ir(_)` (scanning in reverse to respect lexical shadowing).
+fn collect_bound_ir_locals(env: &LEnv) -> Vec<LocalId> {
+    let mut seen = Vec::new();
+    let mut bound = Vec::new();
+    for (l, b) in env.binds.iter().rev() {
+        if seen.contains(l) {
+            continue;
+        }
+        seen.push(*l);
+        if matches!(b, LBind::Ir(_)) {
+            bound.push(*l);
+        }
+    }
+    bound
+}
+
 /// Typed-condition and subexpression totality oracle used during call-site
 /// strictness refinement in `prepare_defer_plan`.
 struct TotalOracle<'a, 'b> {
     lowerer: &'a mut Lowerer<'b>,
     probe_env: &'a LEnv,
     bound_locals: &'a [LocalId],
+    keep_lazy_safe: &'a [LocalId],
     st: &'a St,
 }
 
@@ -799,41 +750,52 @@ fn expr_locals_subset(ip: &tlx_eval::Interp, e: &hir::Expr, allowed: &[LocalId])
     )
 }
 
-/// Whether `e` has an `H::If` or `H::Case` reachable along its strict spine
-/// (so conditional strictness refinement may discover additional strict params).
-fn has_conditional_on_spine(ip: &tlx_eval::Interp, e: &hir::Expr, depth: usize) -> bool {
+/// Whether `e` has an `H::If`, `H::Case`, or `H::FnApp` reachable along its
+/// strict spine (so call-site strictness refinement may discover additional
+/// strict parameters).
+fn has_refinable_spine(ip: &tlx_eval::Interp, e: &hir::Expr, depth: usize) -> bool {
+    use super::super::analysis::strict::{strict_expr_prefix, ExprPrefix};
+
     if depth > 12 {
         return false;
     }
     match &*e.kind {
-        H::If { .. } | H::Case { .. } => true,
-        H::Let { body, .. } => has_conditional_on_spine(ip, body, depth + 1),
+        H::If { .. } | H::Case { .. } | H::FnApp { .. } => true,
+        H::Let { body, .. } => has_refinable_spine(ip, body, depth + 1),
         H::Apply { op: OpRef::Def(d), args } => {
             let rd = ip.redirect_def(*d);
             let def = &ip.prog.defs[rd.idx()];
             if args.is_empty() && ip.prog.def_is_let(rd) {
-                return matches!(&def.kind, DefKind::Op(b) if has_conditional_on_spine(ip, b, depth + 1));
+                return matches!(&def.kind, DefKind::Op(b) if has_refinable_spine(ip, b, depth + 1));
             }
-            if args.iter().any(|a| has_conditional_on_spine(ip, a, depth + 1)) {
+            if args.iter().any(|a| has_refinable_spine(ip, a, depth)) {
                 return true;
             }
             def.builtin.is_none()
                 && !ip.has_def_value(rd)
                 && !ip.is_const_def(rd)
                 && !ip.is_recursive(rd)
-                && matches!(&def.kind, DefKind::Op(b) if has_conditional_on_spine(ip, b, depth + 1))
+                && matches!(&def.kind, DefKind::Op(b) if has_refinable_spine(ip, b, depth + 1))
         }
-        H::Builtin { args, .. } | H::Tuple(args) | H::SetEnum(args) => args.iter().any(|a| has_conditional_on_spine(ip, a, depth + 1)),
-        H::Field { record, .. } => has_conditional_on_spine(ip, record, depth + 1),
-        H::Record(fs) => fs.iter().any(|(_, v)| has_conditional_on_spine(ip, v, depth + 1)),
-        _ => false,
+        _ => match strict_expr_prefix(e) {
+            ExprPrefix::Single(child) | ExprPrefix::Implies(child) | ExprPrefix::Field { record: child, .. } => {
+                has_refinable_spine(ip, child, depth)
+            }
+            ExprPrefix::Builtin { op, args } if op.is_strict_value_op() || matches!(op, B::Not | B::Eq | B::Neq) => {
+                args.iter().any(|a| has_refinable_spine(ip, a, depth))
+            }
+            ExprPrefix::SeqLiteral(es) => es.iter().any(|a| has_refinable_spine(ip, a, depth)),
+            ExprPrefix::RecordLiteral(fs) => fs.iter().any(|(_, v)| has_refinable_spine(ip, v, depth)),
+            ExprPrefix::FnApp { .. } => true,
+            ExprPrefix::Builtin { .. } | ExprPrefix::None => false,
+        },
     }
 }
 
 /// Refine a non-recursive callee's strict parameter order using the caller's
-/// `TotalOracle` so wrapper/CASE calls like `WrapAdd(a, b) == Add(a, b)` or
-/// `CASE p = Zero -> q [] OTHER -> Add(p, q)` inherit conditional strictness
-/// compositionally from the callee.
+/// `TotalOracle` so wrapper/CASE/indexed-helper calls like `WrapAdd(a, b) ==
+/// Add(a, b)` or `Helper(ledger, h) == ledger[h].balance` inherit conditional
+/// and `FnApp` strictness compositionally from the callee.
 #[allow(clippy::too_many_arguments)]
 fn refine_callee_strict(
     caller: &mut TotalOracle<'_, '_>,
@@ -844,6 +806,7 @@ fn refine_callee_strict(
     vars_defined: bool,
     callee_elig: &[(LocalId, usize)],
     callee_strict: &mut Vec<usize>,
+    in_keep_lazy: bool,
     depth: usize,
 ) {
     if depth > 12 || caller.lowerer.expr_unwind {
@@ -853,10 +816,31 @@ fn refine_callee_strict(
     let mark = caller.lowerer.frame.snapshot();
     let prev_unwind = caller.lowerer.expr_unwind;
     let mut callee_env = caller.lowerer.def_env(callee_def, caller.probe_env);
-    let mut callee_bound: Vec<LocalId> = Vec::new();
-    for (l, b) in callee_env.binds.iter() {
-        if matches!(b, LBind::Ir(_)) && !callee_bound.contains(l) {
-            callee_bound.push(*l);
+    let mut callee_bound = collect_bound_ir_locals(&callee_env);
+    let mut callee_keep_lazy_safe: Vec<LocalId> = Vec::new();
+    for &(cp, i) in callee_elig {
+        let a = &args[i];
+        if caller.lowerer.is_keep_lazy_invariant(a, caller.probe_env, caller.st, caller.keep_lazy_safe, 0) {
+            callee_keep_lazy_safe.push(cp);
+        }
+        if callee_strict.contains(&i) || callee_bound.contains(&cp) {
+            continue;
+        }
+        if super::super::expr::local_uses(&ip.prog, callee_body, cp) == 0 {
+            continue;
+        }
+        if !expr_locals_subset(ip, a, caller.bound_locals)
+            || caller.lowerer.is_lazy_fn_target(a, caller.probe_env)
+            || caller.lowerer.volatile_expr(a, caller.probe_env)
+            || caller.lowerer.expr_makes_strings(a, caller.probe_env)
+        {
+            continue;
+        }
+        if let Some(x) = caller.lowerer.try_probe_total_expr(|this| this.expr(a, caller.probe_env, caller.st)) {
+            let t = caller.lowerer.temp(x.ty);
+            caller.lowerer.note_temp(t, &x);
+            callee_env = callee_env.bind(cp, LBind::Ir(temp_ref(x.ty, t)));
+            callee_bound.push(cp);
         }
     }
     for _ in 0..callee_params.len() {
@@ -868,6 +852,7 @@ fn refine_callee_strict(
             }
             let a = &args[i];
             if !expr_locals_subset(ip, a, caller.bound_locals)
+                || caller.lowerer.is_lazy_fn_target(a, caller.probe_env)
                 || caller.lowerer.volatile_expr(a, caller.probe_env)
                 || caller.lowerer.expr_makes_strings(a, caller.probe_env)
             {
@@ -886,17 +871,16 @@ fn refine_callee_strict(
             callee_bound.push(cp);
         }
         let mut next_strict = callee_strict.clone();
-        let mut child_oracle = TotalOracle { lowerer: caller.lowerer, probe_env: &callee_env, bound_locals: &callee_bound, st: caller.st };
-        let _ = walk_strict_expr(
-            ip,
-            callee_body,
-            vars_defined,
-            callee_elig,
-            &callee_bound,
-            &mut next_strict,
-            Some(&mut child_oracle),
-            depth + 1,
-        );
+        let mut child_oracle = TotalOracle {
+            lowerer: caller.lowerer,
+            probe_env: &callee_env,
+            bound_locals: &callee_bound,
+            keep_lazy_safe: &callee_keep_lazy_safe,
+            st: caller.st,
+        };
+        let child_ctx =
+            StrictCtx { ip, vars_defined, eligible: callee_elig, known_ir: &callee_bound, keep_lazy_safe: &callee_keep_lazy_safe };
+        let _ = walk_strict_expr(&child_ctx, callee_body, &mut next_strict, Some(&mut child_oracle), in_keep_lazy, depth + 1);
         *callee_strict = next_strict;
         if callee_strict.len() == prev_len || callee_strict.len() >= callee_params.len() {
             break;
@@ -939,22 +923,23 @@ fn expr_is_compound(prog: &tlx_sema::Program, e: &hir::Expr, env: &LEnv, depth: 
 fn walk_strict_stmt(ip: &tlx_eval::Interp, e: &hir::Expr, vars_defined: bool, eligible: &[(LocalId, usize)], out: &mut Vec<usize>) {
     use super::super::analysis::strict::{strict_stmt_entry, StmtEntry};
 
+    let ctx = StrictCtx { ip, vars_defined, eligible, known_ir: &[], keep_lazy_safe: &[] };
     match strict_stmt_entry(e) {
         StmtEntry::AndFirst(first) => walk_strict_stmt(ip, first, vars_defined, eligible, out),
         StmtEntry::Expr(x) | StmtEntry::Implies(x) => {
-            let _ = walk_strict_expr(ip, x, vars_defined, eligible, &[], out, None, 0);
+            let _ = walk_strict_expr(&ctx, x, out, None, false, 0);
         }
         StmtEntry::AssignOrRel { lhs, rhs, .. } => {
             let primed_var = vars_defined
                 && matches!(&*lhs.kind, H::Builtin { op: B::Prime, args: p } if matches!(p.first().map(|x| &*x.kind), Some(H::Var(_))));
             if primed_var {
-                let _ = walk_strict_expr(ip, rhs, vars_defined, eligible, &[], out, None, 0);
+                let _ = walk_strict_expr(&ctx, rhs, out, None, false, 0);
             } else {
-                let _ = walk_strict_expr(ip, e, vars_defined, eligible, &[], out, None, 0);
+                let _ = walk_strict_expr(&ctx, e, out, None, false, 0);
             }
         }
         StmtEntry::StrictBuiltin(_) => {
-            let _ = walk_strict_expr(ip, e, vars_defined, eligible, &[], out, None, 0);
+            let _ = walk_strict_expr(&ctx, e, out, None, false, 0);
         }
         StmtEntry::LetBody(_) | StmtEntry::None => {}
     }
@@ -962,24 +947,22 @@ fn walk_strict_stmt(ip: &tlx_eval::Interp, e: &hir::Expr, vars_defined: bool, el
 
 /// Walk a `Def` application in `walk_strict_expr`: follows 0-ary `LET` defs,
 /// eager overrides, and non-recursive user operators (inheriting conditional
-/// strictness through `oracle` when present).
-#[allow(clippy::too_many_arguments)]
+/// and `FnApp` strictness through `oracle` when present).
 fn walk_strict_apply(
-    ip: &tlx_eval::Interp,
+    ctx: &StrictCtx<'_>,
     d: hir::DefId,
     args: &[hir::Expr],
-    vars_defined: bool,
-    eligible: &[(LocalId, usize)],
-    known_ir: &[LocalId],
     out: &mut Vec<usize>,
     mut oracle: Option<&mut TotalOracle<'_, '_>>,
+    in_keep_lazy: bool,
     depth: usize,
 ) {
+    let ip = ctx.ip;
     let rd = ip.redirect_def(d);
     let def = &ip.prog.defs[rd.idx()];
     if args.is_empty() && ip.prog.def_is_let(rd) {
         if let DefKind::Op(b) = &def.kind {
-            let _ = walk_strict_expr(ip, b, vars_defined, eligible, known_ir, out, oracle, depth + 1);
+            let _ = walk_strict_expr(ctx, b, out, oracle, in_keep_lazy, depth + 1);
         }
     } else if !ip.defers_arg_errors(rd)
         && !ip.has_def_value(rd)
@@ -987,7 +970,7 @@ fn walk_strict_apply(
         && def.params.iter().all(|p| ip.prog.locals[p.idx()].arity == 0)
     {
         for a in args {
-            if !walk_strict_expr(ip, a, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth + 1) {
+            if !walk_strict_expr(ctx, a, out, oracle.as_deref_mut(), in_keep_lazy, depth + 1) {
                 break;
             }
         }
@@ -1001,14 +984,26 @@ fn walk_strict_apply(
         if let DefKind::Op(b) = &def.kind {
             let callee_elig: Vec<(LocalId, usize)> = def.params.iter().enumerate().map(|(i, p)| (*p, i)).collect();
             let mut callee_strict = Vec::new();
-            let _ = walk_strict_expr(ip, b, vars_defined, &callee_elig, &[], &mut callee_strict, None, depth + 1);
+            let callee_ctx = StrictCtx { ip, vars_defined: ctx.vars_defined, eligible: &callee_elig, known_ir: &[], keep_lazy_safe: &[] };
+            let _ = walk_strict_expr(&callee_ctx, b, &mut callee_strict, None, in_keep_lazy, depth + 1);
             if let Some(o) = oracle.as_deref_mut() {
-                if callee_strict.len() < def.params.len() && has_conditional_on_spine(ip, b, 0) {
-                    refine_callee_strict(o, rd, &def.params, b, args, vars_defined, &callee_elig, &mut callee_strict, depth + 1);
+                if callee_strict.len() < def.params.len() && has_refinable_spine(ip, b, 0) {
+                    refine_callee_strict(
+                        o,
+                        rd,
+                        &def.params,
+                        b,
+                        args,
+                        ctx.vars_defined,
+                        &callee_elig,
+                        &mut callee_strict,
+                        in_keep_lazy,
+                        depth + 1,
+                    );
                 }
             }
             for i in callee_strict {
-                if !walk_strict_expr(ip, &args[i], vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth + 1) {
+                if !walk_strict_expr(ctx, &args[i], out, oracle.as_deref_mut(), in_keep_lazy, depth + 1) {
                     break;
                 }
             }
@@ -1018,22 +1013,19 @@ fn walk_strict_apply(
 
 /// Append the longest common strict prefix shared across every exhaustive
 /// branch of an `IF` or `CASE` whose guards were proven total by `oracle`.
-#[allow(clippy::too_many_arguments)]
 fn walk_strict_branches<'a>(
-    ip: &tlx_eval::Interp,
+    ctx: &StrictCtx<'_>,
     branches: impl IntoIterator<Item = &'a hir::Expr>,
-    vars_defined: bool,
-    eligible: &[(LocalId, usize)],
-    known_ir: &[LocalId],
     out: &mut Vec<usize>,
     oracle: &mut TotalOracle<'_, '_>,
+    in_keep_lazy: bool,
     depth: usize,
 ) {
     let start = out.len();
     let mut common: Option<Vec<usize>> = None;
     for body in branches {
         let mut b_out = out.clone();
-        let _ = walk_strict_expr(ip, body, vars_defined, eligible, known_ir, &mut b_out, Some(oracle), depth + 1);
+        let _ = walk_strict_expr(ctx, body, &mut b_out, Some(oracle), in_keep_lazy, depth + 1);
         let branch = b_out[start..].to_vec();
         common = Some(match common {
             None => branch,
@@ -1051,15 +1043,12 @@ fn walk_strict_branches<'a>(
 /// Walk the strict left-to-right evaluation prefix of value expression `e`.
 /// Returns `true` only when `e` is guaranteed to finish without failing before
 /// subsequent sibling operands (or is itself an eligible/already-bound local).
-#[allow(clippy::too_many_arguments)]
 fn walk_strict_expr(
-    ip: &tlx_eval::Interp,
+    ctx: &StrictCtx<'_>,
     e: &hir::Expr,
-    vars_defined: bool,
-    eligible: &[(LocalId, usize)],
-    known_ir: &[LocalId],
     out: &mut Vec<usize>,
     mut oracle: Option<&mut TotalOracle<'_, '_>>,
+    in_keep_lazy: bool,
     depth: usize,
 ) -> bool {
     use super::super::analysis::strict::{strict_expr_prefix, ExprPrefix};
@@ -1071,68 +1060,77 @@ fn walk_strict_expr(
     let done = match &*e.kind {
         H::Bool(_) => true,
         H::Num(n) => i32::try_from(*n).is_ok(),
-        H::Var(_) => vars_defined,
+        H::Var(_) => ctx.vars_defined,
         H::Local(l) => {
-            if let Some(&(_, idx)) = eligible.iter().find(|(p, _)| p == l) {
-                if !out.contains(&idx) {
-                    out.push(idx);
+            if let Some(&(_, idx)) = ctx.eligible.iter().find(|(p, _)| p == l) {
+                if !in_keep_lazy || ctx.keep_lazy_safe.contains(l) {
+                    if !out.contains(&idx) {
+                        out.push(idx);
+                    }
+                    true
+                } else {
+                    ctx.known_ir.contains(l)
                 }
-                true
             } else {
-                known_ir.contains(l)
+                ctx.known_ir.contains(l)
             }
         }
         H::Let { body, .. } => {
-            let _ = walk_strict_expr(ip, body, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth + 1);
+            let _ = walk_strict_expr(ctx, body, out, oracle.as_deref_mut(), in_keep_lazy, depth + 1);
             false
         }
         H::Apply { op: OpRef::Def(d), args } => {
-            walk_strict_apply(ip, *d, args, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
+            walk_strict_apply(ctx, *d, args, out, oracle.as_deref_mut(), in_keep_lazy, depth);
             false
         }
         _ => {
             match strict_expr_prefix(e) {
                 ExprPrefix::Single(child) => {
-                    let _ = walk_strict_expr(ip, child, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
+                    let _ = walk_strict_expr(ctx, child, out, oracle.as_deref_mut(), in_keep_lazy, depth);
                     if let Some(o) = oracle.as_deref_mut() {
                         match &*e.kind {
                             H::If { cond, then, els } if o.is_total(cond, true) => {
-                                walk_strict_branches(ip, [then, els], vars_defined, eligible, known_ir, out, o, depth);
+                                walk_strict_branches(ctx, [then, els], out, o, in_keep_lazy, depth);
                             }
                             H::Case { arms, other: Some(other_body) } if arms.iter().all(|(g, _)| o.is_total(g, true)) => {
                                 let bodies = arms.iter().map(|(_, b)| b).chain(std::iter::once(other_body));
-                                walk_strict_branches(ip, bodies, vars_defined, eligible, known_ir, out, o, depth);
+                                walk_strict_branches(ctx, bodies, out, o, in_keep_lazy, depth);
                             }
                             _ => {}
                         }
                     }
                 }
                 ExprPrefix::Field { record, .. } => {
-                    let _ = walk_strict_expr(ip, record, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
+                    let _ = walk_strict_expr(ctx, record, out, oracle.as_deref_mut(), in_keep_lazy, depth);
                 }
                 ExprPrefix::Implies(lhs) => {
-                    let _ = walk_strict_expr(ip, lhs, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth);
+                    let _ = walk_strict_expr(ctx, lhs, out, oracle.as_deref_mut(), in_keep_lazy, depth);
                 }
                 ExprPrefix::Builtin { op, args } if op.is_strict_value_op() || matches!(op, B::Not | B::Eq | B::Neq) => {
                     for a in args {
-                        if !walk_strict_expr(ip, a, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
+                        if !walk_strict_expr(ctx, a, out, oracle.as_deref_mut(), in_keep_lazy, depth) {
                             break;
                         }
                     }
                 }
                 ExprPrefix::FnApp { func, args } => {
-                    // `func` is evaluated under `KeepLazy = true`, so parameters
-                    // appearing inside `func` must not be eagerly forced strictly;
-                    // only when `func` is trivially total without reading an eligible
-                    // parameter may strict analysis continue into `args`.
+                    // `func` is evaluated under `KeepLazy = true`, so bare
+                    // parameter receivers `H::Local(p)` must never be pushed
+                    // into `out`; compound receivers (e.g. `f[k1][k2]` or
+                    // `LET row == f[k] IN row[1]`) may still record inner
+                    // `keep_lazy_safe` operands. Continue into `args` only when
+                    // `func` is guaranteed total without forcing a lazy fn.
+                    if !matches!(&*func.kind, H::Var(_) | H::Local(_)) {
+                        let _ = walk_strict_expr(ctx, func, out, oracle.as_deref_mut(), true, depth + 1);
+                    }
                     let func_strict_total = match &*func.kind {
-                        H::Var(_) => vars_defined,
-                        H::Local(l) => !eligible.iter().any(|(p, _)| p == l) && known_ir.contains(l),
-                        _ => false,
+                        H::Var(_) => ctx.vars_defined,
+                        H::Local(l) => ctx.known_ir.contains(l),
+                        _ => oracle.as_deref_mut().is_some_and(|o| o.is_total(func, false)),
                     };
                     if func_strict_total {
                         for a in args {
-                            if !walk_strict_expr(ip, a, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
+                            if !walk_strict_expr(ctx, a, out, oracle.as_deref_mut(), in_keep_lazy, depth) {
                                 break;
                             }
                         }
@@ -1140,14 +1138,14 @@ fn walk_strict_expr(
                 }
                 ExprPrefix::SeqLiteral(es) => {
                     for x in es {
-                        if !walk_strict_expr(ip, x, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
+                        if !walk_strict_expr(ctx, x, out, oracle.as_deref_mut(), in_keep_lazy, depth) {
                             break;
                         }
                     }
                 }
                 ExprPrefix::RecordLiteral(fs) => {
                     for (_, v) in fs {
-                        if !walk_strict_expr(ip, v, vars_defined, eligible, known_ir, out, oracle.as_deref_mut(), depth) {
+                        if !walk_strict_expr(ctx, v, out, oracle.as_deref_mut(), in_keep_lazy, depth) {
                             break;
                         }
                     }

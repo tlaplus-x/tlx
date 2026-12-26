@@ -1174,6 +1174,13 @@ impl Lowerer<'_> {
         bounds.iter().all(|b| self.const_value(&b.set, &benv).is_some())
     }
 
+    /// Whether `e` denotes any non-precomputed function definition (`DefKind::Fn`,
+    /// constant or dynamic bounds) or function constructor (`H::FnConstruct`)
+    /// behind 0-ary definitions, thunks, or prime.
+    pub(super) fn is_lazy_fn_target(&self, e: &hir::Expr, env: &LEnv) -> bool {
+        self.fn_target_of(e, env, true).is_some()
+    }
+
     /// The function definition `f[x \in S] == ...` (not precomputed) that
     /// `func` denotes (through 0-ary definitions and by-name arguments), and
     /// the environment of its use.
