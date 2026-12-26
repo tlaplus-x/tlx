@@ -13,7 +13,7 @@
 //! they are checked like any other definition; the substitutions themselves
 //! are checked against the declarations they replace (`check_levels`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use tlx_front::ast::Span;
@@ -27,7 +27,7 @@ pub(super) const ACTION: u8 = 2;
 pub(super) const TEMPORAL: u8 = 3;
 
 /// The level of an expression and what it depends on.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Info {
     level: u8,
     /// Parameters (locals) the level depends on.
@@ -88,7 +88,7 @@ fn constrain(cons: &mut BTreeMap<LocalId, u8>, p: LocalId, max: u8) {
 
 /// SANY's view of an operator: level, and per argument the maximum level
 /// and the weight.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub(super) struct Summary {
     level: u8,
     weights: Vec<bool>,
@@ -204,7 +204,14 @@ pub(super) struct Checker<'p> {
     p: &'p Program,
     memo: Vec<Option<Arc<Summary>>>,
     in_progress: Vec<bool>,
-    errors: Vec<SemaError>,
+    /// Definitions participating in an active recursive summary cycle.
+    cycle_members: BTreeSet<DefId>,
+    /// Definitions whose recursive cycle failed to converge (prevents reuse
+    /// of provisional summaries and repeated non-convergent retries).
+    failed_cycles: BTreeSet<DefId>,
+    /// Collected errors tagged with the active definition (so fixed-point
+    /// re-evaluation refreshes only errors owned by cycle members).
+    errors: Vec<(Option<DefId>, SemaError)>,
     /// Levels of the EXCEPT bases (for `@`).
     at: Vec<Info>,
     /// Definitions being summarized (innermost last).
@@ -212,16 +219,27 @@ pub(super) struct Checker<'p> {
     /// Instance contexts with level errors in their substitutions: errors
     /// in their (substituted) definitions are consequences, not reported.
     muted: Vec<bool>,
+    /// Declared levels for proof-local `NEW` bindings (`CONSTANT`..`TEMPORAL`).
+    local_levels: Option<&'p HashMap<LocalId, u8>>,
 }
 
 impl Checker<'_> {
+    fn local_level(&self, l: LocalId) -> u8 {
+        self.local_levels.and_then(|m| m.get(&l).copied()).unwrap_or(CONSTANT)
+    }
+
+    fn take_errors(&mut self) -> Vec<SemaError> {
+        std::mem::take(&mut self.errors).into_iter().map(|(_, e)| e).collect()
+    }
+
     fn error(&mut self, span: Span, msg: String) {
-        if let Some(d) = self.stack.last() {
+        let owner = self.stack.last().copied();
+        if let Some(d) = owner {
             if self.muted.get(self.p.def_src[d.idx()].ctx).copied().unwrap_or(false) {
                 return;
             }
         }
-        self.errors.push(err(span, msg));
+        self.errors.push((owner, err(span, msg)));
     }
 
     fn arg_error(&mut self, span: Span, op: &str, i: usize) {
@@ -239,18 +257,8 @@ impl Checker<'_> {
         }
     }
 
-    pub(super) fn summary(&mut self, d: DefId) -> Arc<Summary> {
-        if let Some(s) = &self.memo[d.idx()] {
-            return s.clone();
-        }
+    fn eval_def_summary(&mut self, d: DefId) -> Arc<Summary> {
         let def = &self.p.defs[d.idx()];
-        if self.in_progress[d.idx()] || def.builtin.is_some() {
-            // Recursion: assume nothing (SANY checks recursive definitions
-            // with similar leniency).
-            return Arc::new(Summary::lenient(def.params.len()));
-        }
-        self.in_progress[d.idx()] = true;
-        self.stack.push(d);
         let mut info = match &def.kind {
             DefKind::Pending => Info::default(),
             DefKind::Op(e) => self.expr(e),
@@ -264,11 +272,89 @@ impl Checker<'_> {
                 constrain(&mut info.cons, p, *max);
             }
         }
-        let s = Arc::new(self.summarize(&def.params, info));
+        Arc::new(self.summarize(&def.params, info))
+    }
+
+    /// Iterate summaries for the recursive cycle rooted at `d` until all
+    /// cycle members stabilize. Returns `Some(stable)` on convergence, or
+    /// `None` on budget exhaustion after discarding provisional memos and
+    /// reporting an explicit analysis failure.
+    fn solve_cycle_summary(&mut self, d: DefId, mut s: Arc<Summary>) -> Option<Arc<Summary>> {
+        let members: Vec<DefId> = self.cycle_members.iter().copied().collect();
+        let total_params: usize = members.iter().map(|m| self.p.defs[m.idx()].params.len()).sum();
+        let max_iters = (total_params + members.len()) * 4 + 16;
+        self.memo[d.idx()] = Some(s.clone());
+        let mut converged = false;
+        for _ in 0..max_iters {
+            let prev_memos: Vec<Option<Arc<Summary>>> = members.iter().map(|m| self.memo[m.idx()].clone()).collect();
+            for &m in &members {
+                if m != d {
+                    self.memo[m.idx()] = None;
+                }
+            }
+            self.errors.retain(|(owner, _)| !owner.is_some_and(|id| members.contains(&id)));
+            let next = self.eval_def_summary(d);
+            self.memo[d.idx()] = Some(next.clone());
+            let changed = next != s || members.iter().zip(&prev_memos).any(|(&m, prev)| m != d && self.memo[m.idx()] != *prev);
+            s = next;
+            if !changed {
+                converged = true;
+                break;
+            }
+        }
+        for &m in &members {
+            self.cycle_members.remove(&m);
+        }
+        if !converged {
+            for &m in &members {
+                self.memo[m.idx()] = None;
+                self.failed_cycles.insert(m);
+            }
+            let def = &self.p.defs[d.idx()];
+            self.error(def.span, format!("Level checking of recursive operator {} did not converge.", def.name));
+            return None;
+        }
+        Some(s)
+    }
+
+    fn failed_summary(&self, d: DefId) -> Arc<Summary> {
+        let mut failed = Summary::lenient(self.p.defs[d.idx()].params.len());
+        failed.free.bad = true;
+        Arc::new(failed)
+    }
+
+    pub(super) fn summary(&mut self, d: DefId) -> Arc<Summary> {
+        let def = &self.p.defs[d.idx()];
+        if def.builtin.is_some() {
+            return Arc::new(Summary::lenient(def.params.len()));
+        }
+        if self.failed_cycles.contains(&d) {
+            return self.failed_summary(d);
+        }
+        if self.in_progress[d.idx()] {
+            if let Some(pos) = self.stack.iter().position(|&x| x == d) {
+                self.cycle_members.extend(self.stack[pos..].iter().copied());
+            }
+            return self.memo[d.idx()].clone().unwrap_or_else(|| Arc::new(Summary::lenient(def.params.len())));
+        }
+        if let Some(s) = &self.memo[d.idx()] {
+            return s.clone();
+        }
+        self.in_progress[d.idx()] = true;
+        self.stack.push(d);
+        let initial = self.eval_def_summary(d);
+        let is_cycle_root =
+            self.cycle_members.contains(&d) && !self.stack[..self.stack.len() - 1].iter().any(|x| self.cycle_members.contains(x));
+        let stable = if is_cycle_root { self.solve_cycle_summary(d, initial) } else { Some(initial) };
         self.stack.pop();
         self.in_progress[d.idx()] = false;
-        self.memo[d.idx()] = Some(s.clone());
-        s
+        match stable {
+            Some(s) => {
+                self.memo[d.idx()] = Some(s.clone());
+                s
+            }
+            None => self.failed_summary(d),
+        }
     }
 
     /// Summary of an operator with parameters `params` whose body has `info`.
@@ -343,6 +429,18 @@ impl Checker<'_> {
                 for &q in &pi.params {
                     constrain(&mut out.cons, q, max);
                 }
+                if fs.nonleibniz.get(j).copied().unwrap_or(false) {
+                    out.nonleibniz.extend(pi.params.iter().copied());
+                }
+                for &(g, k, wp) in &fs.free_arg_params {
+                    if wp == j {
+                        for &q in &pi.params {
+                            out.arg_params.insert((g, k, q));
+                        }
+                        let e = out.arg_cons.entry((g, k)).or_insert(pi.level);
+                        *e = (*e).max(pi.level);
+                    }
+                }
             }
         }
         for &(g, j, p) in &s.free_arg_params {
@@ -359,6 +457,14 @@ impl Checker<'_> {
                 out.arg_params.insert((*g, j, p));
             } else if let Some(fs) = self.op_summary(fa) {
                 constrain(&mut out.cons, p, fs.max(j));
+                if fs.nonleibniz.get(j).copied().unwrap_or(false) {
+                    out.nonleibniz.insert(p);
+                }
+                for &(g, k, wp) in &fs.free_arg_params {
+                    if wp == j {
+                        out.arg_params.insert((g, k, p));
+                    }
+                }
             }
         }
         for (i, (a, ai)) in args.iter().zip(infos).enumerate() {
@@ -391,6 +497,12 @@ impl Checker<'_> {
                                     j + 1
                                 ),
                             );
+                        }
+                        for &(g, k, wp) in &arg.free_arg_params {
+                            if wp == j {
+                                let e = out.arg_cons.entry((g, k)).or_insert(m);
+                                *e = (*e).max(m);
+                            }
                         }
                     }
                 }
@@ -622,7 +734,7 @@ impl Checker<'_> {
                 i
             }
             ExprKind::Local(l) => {
-                let mut i = Info::default();
+                let mut i = Info::at(self.local_level(*l));
                 i.params.insert(*l);
                 i
             }
@@ -635,7 +747,7 @@ impl Checker<'_> {
                     i
                 }
                 OpRef::Param(l) => {
-                    let mut i = Info::default();
+                    let mut i = Info::at(self.local_level(*l));
                     i.params.insert(*l);
                     i
                 }
@@ -651,7 +763,7 @@ impl Checker<'_> {
             }
             ExprKind::Apply { op, args } => match op {
                 OpRef::Param(l) if !args.is_empty() => {
-                    let mut out = Info::default();
+                    let mut out = Info::at(self.local_level(*l));
                     out.params.insert(*l);
                     for (j, a) in args.iter().enumerate() {
                         let ai = self.expr(a);
@@ -675,7 +787,7 @@ impl Checker<'_> {
                 // The `!args.is_empty()` arm above takes every applied
                 // parameter, so `args` is empty here: nothing to absorb.
                 OpRef::Param(l) => {
-                    let mut out = Info::default();
+                    let mut out = Info::at(self.local_level(*l));
                     out.params.insert(*l);
                     out
                 }
@@ -755,10 +867,23 @@ impl Program {
     /// (constants by constant-level expressions, variables by state-level
     /// ones). Errors go to `self.errors`; definition levels are recorded.
     pub(super) fn check_levels(&mut self) {
-        self.check_levels_from(0, 0);
+        self.check_levels_range(0, 0, true, &[], &BTreeSet::new());
+        self.check_standalone_modules();
     }
 
     pub(super) fn check_levels_from(&mut self, start_ctx: usize, start_def: usize) {
+        self.check_levels_range(start_ctx, start_def, start_def == 0, &[], &BTreeSet::new());
+        self.check_standalone_modules();
+    }
+
+    fn check_levels_range(
+        &mut self,
+        start_ctx: usize,
+        start_def: usize,
+        check_root_assumes: bool,
+        extra_assumes: &[Expr],
+        skip_inst_assume_ctxs: &BTreeSet<usize>,
+    ) {
         // The substitution for each declaration of each instance context.
         // (context, substitution, declaration is a VARIABLE, its name, the
         // module, the INSTANCE, whether its level is checked)
@@ -799,13 +924,15 @@ impl Program {
                     substs.push((ctx, e, var, name, mname.clone(), span, !constant || var));
                 }
             }
-            let ast = self.mods[target].ast.clone();
-            for u in &ast.units {
-                if let tlx_front::ast::Unit::Assume { body, .. } = u {
-                    let mut env = super::Env::new(ctx, target);
-                    env.inst_args = vals.clone();
-                    if let Ok(e) = self.expr(&mut env, body) {
-                        inst_assumes.push((ctx, e));
+            if !skip_inst_assume_ctxs.contains(&ctx) {
+                let ast = self.mods[target].ast.clone();
+                for u in &ast.units {
+                    if let tlx_front::ast::Unit::Assume { body, .. } = u {
+                        let mut env = super::Env::new(ctx, target);
+                        env.inst_args = vals.clone();
+                        if let Ok(e) = self.expr(&mut env, body) {
+                            inst_assumes.push((ctx, e));
+                        }
                     }
                 }
             }
@@ -821,10 +948,13 @@ impl Program {
             p: self,
             memo,
             in_progress: vec![false; n],
+            cycle_members: BTreeSet::new(),
+            failed_cycles: BTreeSet::new(),
             errors: Vec::new(),
             at: Vec::new(),
             stack: Vec::new(),
             muted: vec![false; self.ctxs.len()],
+            local_levels: None,
         };
         for (ctx, e, var, name, module, span, check) in &substs {
             if matches!(&*e.kind, ExprKind::OpArg(_) | ExprKind::Lambda { .. }) {
@@ -874,37 +1004,39 @@ impl Program {
                 }
             }
         }
-        if start_def == 0 {
+        if check_root_assumes {
             for a in &self.assumes {
                 c.check_assume(a);
             }
         }
+        for a in extra_assumes {
+            c.check_assume(a);
+        }
         let memo = std::mem::take(&mut c.memo);
-        let errors = std::mem::take(&mut c.errors);
+        let errors = c.take_errors();
         self.level_memo = memo;
         self.errors.extend(errors);
-        self.check_standalone_module_assumes();
     }
 
-    /// Check SANY's constant-level requirement (`AssumeNode.levelCheck`) on
-    /// every `ASSUME` in modules outside the root module's `EXTENDS` closure
-    /// (instantiated modules, modules extended by instantiated modules, and
-    /// un-instantiated nested submodules) at each module's own standalone
-    /// declaration levels.
+    /// Semantically resolve and level-check every loaded module outside the
+    /// root module's `EXTENDS` closure (instantiated modules, modules extended
+    /// by instantiated modules, and un-instantiated nested submodules) at each
+    /// module's own standalone declaration levels (SANY's `ModuleNode.levelCheck`).
     ///
     /// Checking in a standalone context (where the module's own `CONSTANT`s
-    /// have level 0 and `VARIABLE`s have level 1) matches SANY's
-    /// `ModuleNode.levelCheck`:
-    /// - a non-constant `ASSUME y = 0` inside an instantiated module is
-    ///   rejected even when `y` is substituted with a constant (`y <- 0`);
-    /// - a constant `ASSUME K = 0` inside a constant module remains accepted
-    ///   even when instantiated with a state/action expression (`K <- x`);
-    /// - declaration-free instantiated modules and un-instantiated nested
-    ///   submodules are checked uniformly.
+    /// have level 0 and `VARIABLE`s have level 1) catches:
+    /// - illegal expressions (`(x')'`, `[](x' = x)`), primed `RECURSIVE`
+    ///   parameters, and non-constant `ASSUME`s in un-instantiated nested
+    ///   modules or unreferenced definitions of standalone modules;
+    /// - illegal `INSTANCE ... WITH` substitutions (e.g. substituting a
+    ///   `VARIABLE` for a `CONSTANT` of a non-constant module) inside an
+    ///   instantiated module even when an outer `INSTANCE` substitutes that
+    ///   variable with a constant;
+    /// - proof-level errors inside standalone and nested modules.
     ///
     /// Temporary scopes, contexts, and definitions created for this check are
-    /// rolled back before returning so the program's HIR tables stay clean.
-    fn check_standalone_module_assumes(&mut self) {
+    /// rolled back via RAII before returning so root runtime tables stay clean.
+    fn check_standalone_modules(&mut self) {
         let mut root_extends = BTreeSet::new();
         let mut stack = vec![self.root_mod];
         while let Some(m) = stack.pop() {
@@ -918,11 +1050,7 @@ impl Program {
             }
         }
 
-        let target_mods: Vec<super::ModIdx> = (0..self.mods.len())
-            .filter(|m| {
-                !root_extends.contains(m) && self.mods[*m].ast.units.iter().any(|u| matches!(u, tlx_front::ast::Unit::Assume { .. }))
-            })
-            .collect();
+        let target_mods: Vec<super::ModIdx> = (0..self.mods.len()).filter(|m| !root_extends.contains(m)).collect();
         if target_mods.is_empty() {
             return;
         }
@@ -935,6 +1063,8 @@ impl Program {
             ctxs: usize,
             scopes: usize,
             insts: usize,
+            level_memo: usize,
+            orig_nested_keys: BTreeSet<(usize, usize)>,
         }
         impl Drop for StandaloneRollback<'_> {
             fn drop(&mut self) {
@@ -942,14 +1072,16 @@ impl Program {
                 self.p.def_src.truncate(self.defs);
                 self.p.def_inst.truncate(self.defs);
                 self.p.def_subst_bounds.truncate(self.defs);
+                self.p.level_memo.truncate(self.level_memo);
                 self.p.locals.truncate(self.locals);
                 self.p.inst_vars.truncate(self.inst_vars);
                 self.p.ctxs.truncate(self.ctxs);
                 self.p.scopes.truncate(self.scopes);
                 self.p.insts.truncate(self.insts);
+                self.p.worklist.clear();
                 self.p.scope_of.retain(|&(ctx, _), &mut sid| ctx < self.ctxs && sid < self.scopes);
                 self.p.anon_inst_ctx.retain(|&(ctx, _, _), &mut c| ctx < self.ctxs && c < self.ctxs);
-                self.p.nested_prefix.retain(|&(ctx, _), _| ctx < self.ctxs);
+                self.p.nested_prefix.retain(|k, _| self.orig_nested_keys.contains(k));
                 self.p.inst_var_slot.retain(|&(ctx, _), &mut slot| ctx < self.ctxs && (slot as usize) < self.inst_vars);
                 self.p.subexpr_defs.retain(|_, &mut d| d.idx() < self.defs);
                 self.p.entry_of.retain(|&k, &mut v| k.idx() < self.defs && v.idx() < self.defs);
@@ -957,62 +1089,57 @@ impl Program {
             }
         }
 
-        let errors = {
-            let guard = StandaloneRollback {
-                defs: self.defs.len(),
-                locals: self.locals.len(),
-                inst_vars: self.inst_vars.len(),
-                ctxs: self.ctxs.len(),
-                scopes: self.scopes.len(),
-                insts: self.insts.len(),
-                p: self,
-            };
+        let orig_nested_keys: BTreeSet<(usize, usize)> = self.nested_prefix.keys().copied().collect();
+        let guard = StandaloneRollback {
+            defs: self.defs.len(),
+            locals: self.locals.len(),
+            inst_vars: self.inst_vars.len(),
+            ctxs: self.ctxs.len(),
+            scopes: self.scopes.len(),
+            insts: self.insts.len(),
+            level_memo: self.level_memo.len(),
+            orig_nested_keys,
+            p: self,
+        };
 
-            let mut standalone_ctxs: std::collections::HashMap<super::ModIdx, super::CtxId> = std::collections::HashMap::new();
-            let mut standalone_assumes: Vec<Expr> = Vec::new();
-            for m in target_mods {
-                let sctx = guard.p.standalone_assume_ctx(m, &mut standalone_ctxs, &root_extends);
-                let ast = guard.p.mods[m].ast.clone();
-                for u in &ast.units {
-                    if let tlx_front::ast::Unit::Assume { body, .. } = u {
-                        let mut env = super::Env::new(sctx, m);
-                        if let Ok(e) = guard.p.expr(&mut env, body) {
-                            standalone_assumes.push(e);
-                        }
+        let start_ctx = guard.ctxs;
+        let start_def = guard.defs;
+        let start_scope = guard.scopes;
+        let start_inst = guard.insts;
+
+        let mut standalone_ctxs: HashMap<super::ModIdx, super::CtxId> = HashMap::new();
+        let mut standalone_assumes: Vec<Expr> = Vec::new();
+        for &m in &target_mods {
+            let sctx = guard.p.standalone_module_ctx(m, &mut standalone_ctxs, &root_extends);
+            guard.p.scope(sctx, m);
+            let ast = guard.p.mods[m].ast.clone();
+            for u in &ast.units {
+                if let tlx_front::ast::Unit::Assume { body, .. } = u {
+                    let mut env = super::Env::new(sctx, m);
+                    if let Ok(e) = guard.p.expr(&mut env, body) {
+                        standalone_assumes.push(e);
                     }
                 }
             }
-            guard.p.drain_worklist();
-
-            let n = guard.p.defs.len();
-            let mut memo = guard.p.level_memo.clone();
-            memo.resize(n, None);
-            let mut c = Checker {
-                p: guard.p,
-                memo,
-                in_progress: vec![false; n],
-                errors: Vec::new(),
-                at: Vec::new(),
-                stack: Vec::new(),
-                muted: vec![false; guard.p.ctxs.len()],
-            };
-            for a in &standalone_assumes {
-                c.check_assume(a);
+        }
+        guard.p.resolve_everything_from(start_scope, start_inst);
+        let standalone_root_ctxs: BTreeSet<usize> = standalone_ctxs.values().copied().collect();
+        guard.p.check_levels_range(start_ctx, start_def, false, &standalone_assumes, &standalone_root_ctxs);
+        for &m in &target_mods {
+            if let Some(&sctx) = standalone_ctxs.get(&m) {
+                guard.p.check_proof_levels_in(sctx, m);
             }
-            std::mem::take(&mut c.errors)
-        };
-
-        self.errors.extend(errors);
+        }
     }
 
     /// Build or reuse a temporary standalone context for module `m` where its
     /// own `CONSTANT` declarations resolve at level 0 and `VARIABLE`
     /// declarations resolve at level 1, preserving enclosing scopes for nested
     /// submodules.
-    fn standalone_assume_ctx(
+    fn standalone_module_ctx(
         &mut self,
         m: super::ModIdx,
-        cache: &mut std::collections::HashMap<super::ModIdx, super::CtxId>,
+        cache: &mut HashMap<super::ModIdx, super::CtxId>,
         root_extends: &BTreeSet<super::ModIdx>,
     ) -> super::CtxId {
         if root_extends.contains(&m) {
@@ -1023,7 +1150,7 @@ impl Program {
         }
         let (outer_ctx, outer_mod) = match self.mods[m].parent {
             Some(parent) => {
-                let pctx = self.standalone_assume_ctx(parent, cache, root_extends);
+                let pctx = self.standalone_module_ctx(parent, cache, root_extends);
                 self.scope(pctx, parent);
                 (pctx, parent)
             }
@@ -1031,15 +1158,7 @@ impl Program {
         };
         let span = self.mods[m].ast.name.span;
         let sctx = self.ctxs.len();
-        let subst = super::SubstInfo {
-            outer_ctx,
-            outer_mod,
-            outer_inst: 0,
-            explicit: std::collections::HashMap::new(),
-            target: m,
-            span,
-            captured: None,
-        };
+        let subst = super::SubstInfo { outer_ctx, outer_mod, outer_inst: 0, explicit: HashMap::new(), target: m, span, captured: None };
         self.ctxs.push(super::Ctx { inst_params: Vec::new(), subst: Some(subst), uses_capture: false, fresh: None, copy_of: None });
         cache.insert(m, sctx);
 
@@ -1074,6 +1193,12 @@ impl Program {
     /// The level of an expression of the program (its parameters taken as
     /// constants).
     pub fn expr_level(&self, e: &Expr) -> u8 {
+        self.expr_level_with_locals(e, None).0
+    }
+
+    /// The level of `e` with optional per-local declared levels (used for
+    /// proof-local `NEW` bindings), plus any level errors found in `e`.
+    pub(super) fn expr_level_with_locals(&self, e: &Expr, local_levels: Option<&HashMap<LocalId, u8>>) -> (u8, Vec<SemaError>) {
         let n = self.defs.len();
         let mut memo = self.level_memo.clone();
         memo.resize(n, None);
@@ -1081,12 +1206,16 @@ impl Program {
             p: self,
             memo,
             in_progress: vec![false; n],
+            cycle_members: BTreeSet::new(),
+            failed_cycles: BTreeSet::new(),
             errors: Vec::new(),
             at: Vec::new(),
             stack: Vec::new(),
             muted: Vec::new(),
+            local_levels,
         };
-        c.expr(e).level
+        let level = c.expr(e).level;
+        (level, c.take_errors())
     }
 
     /// TLC's checks of the levels of the definitions named by the
@@ -1270,10 +1399,13 @@ mod tests {
             p,
             memo: vec![None; n],
             in_progress: vec![false; n],
+            cycle_members: BTreeSet::new(),
+            failed_cycles: BTreeSet::new(),
             errors: Vec::new(),
             at: Vec::new(),
             stack: Vec::new(),
             muted: vec![false; p.ctxs.len()],
+            local_levels: None,
         }
     }
 

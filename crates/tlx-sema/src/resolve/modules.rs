@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use tlx_front::ast::{self, FileId};
 
-use super::{err, Env, ModIdx, ModInfo, ModuleOrigin, Program, SemaError, SourceFile, Sym, ROOT_CTX};
+use super::{err, Env, InstId, ModIdx, ModInfo, ModuleOrigin, Program, SemaError, SourceFile, Sym, ROOT_CTX};
 use crate::builtins::{COMMUNITY_MODULES, STD_MODULES};
 use crate::hir::{DefId, RootSymbol};
 
@@ -236,6 +236,30 @@ impl Program {
         }
     }
 
+    /// Find the `InstId` corresponding to a specific named `INSTANCE` unit in
+    /// scope `sc` (distinguishing duplicate named instances by their unit
+    /// module and span) together with the set of `DefId`s that actually won
+    /// export under `name` in `sc.qualified`.
+    fn named_instance_unit_winners(&self, sc: usize, m: ModIdx, name: &ast::Ident, span: ast::Span) -> Option<(InstId, HashSet<DefId>)> {
+        let qmap = self.scopes[sc].qualified.get(&name.name)?;
+        let mut matched: Option<InstId> = match self.scopes[sc].names.get(&name.name) {
+            Some(&Sym::Instance(id)) if self.insts[id.0].module == m && self.insts[id.0].ast.span == span => Some(id),
+            _ => None,
+        };
+        let mut winners = HashSet::new();
+        for slot in qmap.values() {
+            let Some(&first_inst) = slot.value.insts.first() else { continue };
+            let info = &self.insts[first_inst.0];
+            if info.module == m && info.ast.span == span {
+                matched.get_or_insert(first_inst);
+                if let Sym::Def(d) = slot.value.sym {
+                    winners.insert(d);
+                }
+            }
+        }
+        matched.map(|id| (id, winners))
+    }
+
     /// The 0-ary definitions of module `m` as they appear in scope `sc` (the
     /// module's own scope, or one that imports them through INSTANCE), in
     /// declaration order: a 0-ary named INSTANCE contributes the instance's
@@ -274,10 +298,21 @@ impl Program {
                     };
                     match &i.name {
                         Some(n) => {
-                            let Some(&Sym::Instance(id)) = self.scopes[sc].names.get(&n.name) else { continue };
+                            let Some((id, winners)) = self.named_instance_unit_winners(sc, m, n, i.span) else { continue };
                             let Some(t) = self.named_instance(id) else { continue };
+                            if t.1 != im {
+                                continue;
+                            }
                             let isc = self.scope(t.0, t.1);
-                            self.unit_defns(isc, im, false, &mut Vec::new(), seen, out);
+                            let mut sub_out = Vec::new();
+                            self.unit_defns(isc, im, false, &mut Vec::new(), &mut HashSet::new(), &mut sub_out);
+                            for sym in sub_out {
+                                if let RootSymbol::Def(d) = sym {
+                                    if winners.contains(&d) && seen.insert(d) {
+                                        out.push(RootSymbol::Def(d));
+                                    }
+                                }
+                            }
                         }
                         None => self.unit_defns(sc, im, false, mods, seen, out),
                     }

@@ -713,3 +713,359 @@ fn syntactic_perturbation_duplicate_variables() {
     assert!(ws[0].contains("Multiple declarations or definitions for symbol v."), "{ws:?}");
     assert_eq!(p.vars.len(), 1, "the duplicate variable must not allocate a second state slot");
 }
+
+#[test]
+fn higher_order_nonleibniz_propagation() {
+    let cmod1 = "---- MODULE C ----\nCONSTANT Op(_)\n====\n";
+    let cmod2 = "---- MODULE C2 ----\nCONSTANT Op(_, _)\n====\n";
+    let nonleib_err = "A non-Leibniz operator substituted for 'Op'";
+
+    let check_nonleib = |c_name: &str, c_src: &str, body: &str| {
+        let m = format!("---- MODULE M ----\nEXTENDS Naturals, Sequences\nVARIABLE x\n{body}\n====\n");
+        let es = load(&[("M", &m), (c_name, c_src)]).err().unwrap_or_else(|| panic!("expected non-Leibniz rejection:\n{body}"));
+        assert!(es.iter().any(|e| e.contains(nonleib_err)), "expected `{nonleib_err}`, got {es:?}:\n{body}");
+    };
+
+    // Direct higher-order application: Apply(PrimeOp, a).
+    check_nonleib("C", cmod1, "PrimeOp(z) == z'\nApply(F(_), a) == F(a)\nNonLeib(a) == Apply(PrimeOp, a)\nINSTANCE C WITH Op <- NonLeib");
+    // 2-hop higher-order forwarding: Outer -> Apply -> PrimeOp.
+    check_nonleib(
+        "C",
+        cmod1,
+        "PrimeOp(z) == z'\nApply(F(_), a) == F(a)\nOuter(G(_), a) == Apply(G, a)\nNonLeib(a) == Outer(PrimeOp, a)\nINSTANCE C WITH Op <- NonLeib",
+    );
+    // 2-hop forwarding through a capturing LAMBDA.
+    check_nonleib(
+        "C",
+        cmod1,
+        "PrimeOp(z) == z'\nApply(F(_), a) == F(a)\nOuter(G(_), a) == Apply(LAMBDA z : G(z), a)\nNonLeib(a) == Outer(PrimeOp, a)\nINSTANCE C WITH Op <- NonLeib",
+    );
+    // Direct non-Leibniz LAMBDA argument.
+    check_nonleib("C", cmod1, "Apply(F(_), a) == F(a)\nNonLeib(a) == Apply(LAMBDA z : z', a)\nINSTANCE C WITH Op <- NonLeib");
+    // LET-local higher-order helper (bound_arg_free) with named op and LAMBDA.
+    check_nonleib("C", cmod1, "PrimeOp(z) == z'\nNonLeib(a) == LET Apply(F(_)) == F(a) IN Apply(PrimeOp)\nINSTANCE C WITH Op <- NonLeib");
+    check_nonleib("C", cmod1, "NonLeib(a) == LET Apply(F(_)) == F(a) IN Apply(LAMBDA z : z')\nINSTANCE C WITH Op <- NonLeib");
+    // LET-local captured-op helper (free_arg_params) forwarded across 2 hops.
+    check_nonleib(
+        "C",
+        cmod1,
+        "PrimeOp(z) == z'\nOuter(F(_), a) == LET Helper(b) == F(b) IN Helper(a)\nNonLeib(a) == Outer(PrimeOp, a)\nINSTANCE C WITH Op <- NonLeib",
+    );
+    // Builtin higher-order operator (SelectSeq).
+    check_nonleib("C", cmod1, "PrimeOp(z) == z' = z\nNonLeib(s) == SelectSeq(s, PrimeOp)\nINSTANCE C WITH Op <- NonLeib");
+    // Recursive parameter-swapping non-Leibniz operator (fixed-point propagation),
+    // including an 18-parameter cyclic rotation proving dynamic convergence past 16.
+    check_nonleib("C2", cmod2, "RECURSIVE R(_, _)\nR(a, b) == IF a = 0 THEN ENABLED (b = 0) ELSE R(b, a - 1)\nINSTANCE C2 WITH Op <- R");
+    let cmod18 = "---- MODULE C18 ----\nCONSTANT Op(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _)\n====\n";
+    check_nonleib(
+        "C18",
+        cmod18,
+        "RECURSIVE Rot(_, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _, _)\n\
+         Rot(a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18) ==\n\
+         IF a1 = 0 THEN ENABLED (a18 = 0) ELSE Rot(a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a1 - 1)\n\
+         INSTANCE C18 WITH Op <- Rot",
+    );
+
+    // Positive controls: Leibniz higher-order application and non-Leibniz only in unused/constant position.
+    let ok_leib = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nIdOp(z) == z + 1\nApply(F(_), a) == F(a)\nLeib(a) == Apply(IdOp, a)\nSecondPrime(u, v) == u + v'\nApply2(F(_, _), a, b) == F(a, b)\nLeibFirst(a) == Apply2(SecondPrime, a, 0)\nI1 == INSTANCE C WITH Op <- Leib\nI2 == INSTANCE C WITH Op <- LeibFirst\n====\n";
+    assert!(load(&[("M", ok_leib), ("C", cmod1)]).is_ok());
+}
+
+#[test]
+fn standalone_nested_modules_and_stray_at() {
+    // Stray `@` outside EXCEPT update values is rejected across root, EXCEPT keys, and nested modules.
+    rejects("A == @", "@ used where its meaning is not defined.");
+    rejects("A == [x EXCEPT ![@] = 1]", "@ used where its meaning is not defined.");
+    rejects("---- MODULE Inner ----\nA == @\n====", "@ used where its meaning is not defined.");
+    // Valid `@` inside EXCEPT update values (including LET and nested EXCEPT) and V!@ subexpr selector.
+    accepts("A == [x EXCEPT ![1] = @]");
+    accepts("A == [x EXCEPT ![1] = LET y == @ IN y]");
+    accepts("A == [x EXCEPT ![1] = [@ EXCEPT ![2] = @]]");
+
+    // Chained proof-step `@` (SANY `N_InfixExpr` LHS chaining).
+    accepts("THEOREM TRUE\n<1>1. 1 = 2 OBVIOUS\n<1>2. @ = 3 OBVIOUS\n<1>3. @ = 4 OBVIOUS\n<1> QED OBVIOUS");
+    accepts("THEOREM TRUE\n<1>1. (TRUE) /\\ FALSE OBVIOUS\n<1>2. @ /\\ TRUE OBVIOUS\n<1> QED OBVIOUS");
+    accepts("a \\oplus b == a = b\nTHEOREM TRUE\n<1>1. 1 \\oplus 2 OBVIOUS\n<1>2. @ \\oplus 3 OBVIOUS\n<1> QED OBVIOUS");
+    accepts("THEOREM TRUE\n<1>1. 1 = 2\n  <2>1. TRUE OBVIOUS\n  <2> QED OBVIOUS\n<1>2. @ = 3 OBVIOUS\n<1> QED OBVIOUS");
+    accepts("THEOREM TRUE\n<1>1. (* ( *) 1 = 2 OBVIOUS\n<1>2. (* ( *) @ = 2 OBVIOUS\n<1> QED OBVIOUS");
+    accepts("THEOREM TRUE\n<1>1. 1 = 2 OBVIOUS\n<1>2. @ = [x EXCEPT ![1] = @] OBVIOUS\n<1> QED OBVIOUS");
+    rejects("THEOREM TRUE\n<1>1. @ = 1 OBVIOUS\n<1> QED OBVIOUS", "@ used where its meaning is not defined.");
+    rejects("THEOREM TRUE\n<1>1. TRUE OBVIOUS\n<1>2. @ = TRUE OBVIOUS\n<1> QED OBVIOUS", "@ used where its meaning is not defined.");
+    rejects("THEOREM TRUE\n<1>1. 1 = 2 OBVIOUS\n<1>2. (@ = 2) OBVIOUS\n<1> QED OBVIOUS", "@ used where its meaning is not defined.");
+    rejects("THEOREM TRUE\n<1>1. (1 = 2) OBVIOUS\n<1>2. @ = 2 OBVIOUS\n<1> QED OBVIOUS", "@ used where its meaning is not defined.");
+    rejects("THEOREM TRUE\n<1>1. 1 = 2 OBVIOUS\n<1>2. (@) = 2 OBVIOUS\n<1> QED OBVIOUS", "@ used where its meaning is not defined.");
+    rejects("THEOREM TRUE\n<1>1. 1 = 2 OBVIOUS\n<1>2. 2 = @ OBVIOUS\n<1> QED OBVIOUS", "@ used where its meaning is not defined.");
+    rejects("THEOREM TRUE\n<1>1. 1 = 2 OBVIOUS\n<1>2. @ = @ OBVIOUS\n<1> QED OBVIOUS", "@ used where its meaning is not defined.");
+    rejects(
+        "THEOREM TRUE\n<1>1. 1 = 2 OBVIOUS\n<1>2. HAVE TRUE\n<1>3. @ = 2 OBVIOUS\n<1> QED OBVIOUS",
+        "@ used where its meaning is not defined.",
+    );
+    rejects(
+        "THEOREM TRUE\n<1>1. 1 = 2\n  <2>1. @ = 2 OBVIOUS\n  <2> QED OBVIOUS\n<1> QED OBVIOUS",
+        "@ used where its meaning is not defined.",
+    );
+    rejects(
+        "THEOREM TRUE\n<1>1. /\\ TRUE\n      /\\ FALSE\n  OBVIOUS\n<1>2. @ = FALSE OBVIOUS\n<1> QED OBVIOUS",
+        "@ used where its meaning is not defined.",
+    );
+    rejects(
+        "F(a, b) == a = b\nTHEOREM TRUE\n<1>1. F(1, 2) OBVIOUS\n<1>2. @ = 2 OBVIOUS\n<1> QED OBVIOUS",
+        "@ used where its meaning is not defined.",
+    );
+    rejects("THEOREM TRUE\n<1>1. {1} \\X {2} OBVIOUS\n<1>2. @ = {2} OBVIOUS\n<1> QED OBVIOUS", "@ used where its meaning is not defined.");
+
+    // Un-instantiated nested module level errors: double prime, bare action under [], primed RECURSIVE param.
+    rejects("---- MODULE Inner ----\nBad == (x')'\n====", "Level error in applying operator ':");
+    rejects("---- MODULE Inner ----\nBad == [](x' = x)\n====", "[] followed by action not of form [A]_v.");
+    rejects("---- MODULE Inner ----\nRECURSIVE R(_)\nR(a) == R(a')\n====", "Argument 1 of recursive operator R is primed");
+    rejects("---- MODULE Inner ----\nTHEOREM (x')'\n====", "Level error in applying operator ':");
+
+    // Nested module inside nested module.
+    rejects("---- MODULE Outer ----\nVARIABLE y\n---- MODULE Inner ----\nBad == (y')'\n====\n====", "Level error in applying operator ':");
+    rejects("---- MODULE Outer ----\n---- MODULE Inner ----\nBad == @\n====\n====", "@ used where its meaning is not defined.");
+    rejects(
+        "---- MODULE Outer ----\n---- MODULE Inner ----\nTHEOREM ASSUME NEW TEMPORAL F, NEW z \\in F PROVE TRUE\n====\n====",
+        "Temporal formula used as set.",
+    );
+
+    // Outer constant-for-variable INSTANCE (`x <- 0`) must not mask Sub's own illegal `K <- x`
+    // into non-constant module `NonConst`.
+    let nonconst = "---- MODULE NonConst ----\nCONSTANT K\nVARIABLE v\nOp == v' = K\n====\n";
+    let sub = "---- MODULE Sub ----\nVARIABLE x, v\nJ == INSTANCE NonConst WITH K <- x, v <- v\n====\n";
+    let root = "---- MODULE M ----\nVARIABLE v\nI == INSTANCE Sub WITH x <- 0, v <- v\nInit == v = 0\n====\n";
+    let es = load(&[("M", root), ("Sub", sub), ("NonConst", nonconst)]).err().expect("outer x <- 0 must not mask Sub's K <- x level error");
+    assert!(es.iter().any(|e| e.contains("substituted for 'K'") && e.contains("must be at most 0.")), "{es:?}");
+
+    // Unreferenced bad definition inside an instantiated standalone module is still checked.
+    let sub_bad = "---- MODULE Sub ----\nVARIABLE v\nGood == v = 0\nBad == (v')'\n====\n";
+    let root_only_good = "---- MODULE M ----\nVARIABLE v\nI == INSTANCE Sub WITH v <- v\nInit == I!Good\n====\n";
+    let es = load(&[("M", root_only_good), ("Sub", sub_bad)]).err().expect("unreferenced Bad in Sub must fail");
+    assert!(es.iter().any(|e| e.contains("Level error in applying operator ':")), "{es:?}");
+
+    // Valid un-instantiated nested module must not pollute root vars, consts, or tlc_constant_defn_order.
+    let mut prog = load(&[(
+        "M",
+        "---- MODULE M ----\nVARIABLE x\n---- MODULE Inner ----\nCONSTANT K\nVARIABLE y\nOp == y' = K\n====\nInit == x = 0\n====\n",
+    )])
+    .expect("valid nested module must load cleanly");
+    assert_eq!(prog.vars.len(), 1);
+    assert_eq!(prog.consts.len(), 0);
+    assert!(prog.tlc_constant_defn_order().iter().all(|s| match s {
+        RootSymbol::Def(d) => &*prog.defs[d.idx()].name != "Op",
+        _ => true,
+    }));
+}
+
+#[test]
+fn duplicate_higher_order_and_instance_constant_order() {
+    // Duplicate local operator definitions remain hard errors even when parameter
+    // signatures differ (`Op(x)` vs `Op(F(_))`).
+    rejects("Op(x) == x\nOp(F(_)) == F(0)", "Multiple declarations or definitions for symbol Op.");
+
+    // Duplicate higher-order imports / named instances with matching total arity
+    // warn and retain first-winner semantics (matching SANY), rejecting invalid
+    // arguments at the call site while accepting valid calls to the first winner.
+    let mod_a = "---- MODULE A ----\nCONSTANT k\nOpA == k\n====\n";
+    let mod_b = "---- MODULE B ----\nCONSTANT G(_)\nOpB == G(1)\n====\n";
+    let dup_inst_ok =
+        "---- MODULE M ----\nId(z) == z\nJ(c) == INSTANCE A WITH k <- c\nJ(F(_)) == INSTANCE B WITH G <- F\nX == J(1)!OpA\n====\n";
+    let (_, ws) = load_warnings(&[("M", dup_inst_ok), ("A", mod_a), ("B", mod_b)]);
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert!(ws[0].contains("Multiple declarations or definitions for symbol J."), "{ws:?}");
+
+    let dup_inst_bad_op =
+        "---- MODULE M ----\nId(z) == z\nJ(c) == INSTANCE A WITH k <- c\nJ(F(_)) == INSTANCE B WITH G <- F\nX == J(Id)!OpB\n====\n";
+    let es = load(&[("M", dup_inst_bad_op), ("A", mod_a), ("B", mod_b)])
+        .err()
+        .expect("J(Id)!OpB must fail under first-winner J(c) parameter signature");
+    assert!(es.iter().any(|e| e.contains("The operator Id requires 1 arguments.")), "{es:?}");
+
+    let dup_inst_bad_val =
+        "---- MODULE M ----\nId(z) == z\nJ(c) == INSTANCE A WITH k <- c\nJ(F(_)) == INSTANCE B WITH G <- F\nX == J(1)!OpB\n====\n";
+    let es =
+        load(&[("M", dup_inst_bad_val), ("A", mod_a), ("B", mod_b)]).err().expect("J(1)!OpB must fail against B's operator parameter G(_)");
+    assert!(es.iter().any(|e| e.contains("An operator of arity 1 is required.")), "{es:?}");
+
+    // Duplicate named instances or EXTENDS importing same-arity operators with
+    // differing higher-order parameter signatures warn and keep the first winner.
+    let ho_a = "---- MODULE A ----\nOp(x) == x\n====\n";
+    let ho_b = "---- MODULE B ----\nOp(F(_)) == F(0)\n====\n";
+    let dup_export_ho_ok = "---- MODULE M ----\nJ == INSTANCE A\nJ == INSTANCE B\nX == J!Op(1)\n====\n";
+    let (_, ws) = load_warnings(&[("M", dup_export_ho_ok), ("A", ho_a), ("B", ho_b)]);
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert!(ws[0].contains("Multiple declarations or definitions for symbol J."), "{ws:?}");
+
+    let dup_export_ho_bad = "---- MODULE M ----\nId(z) == z\nJ == INSTANCE A\nJ == INSTANCE B\nX == J!Op(Id)\n====\n";
+    let es = load(&[("M", dup_export_ho_bad), ("A", ho_a), ("B", ho_b)]).err().expect("J!Op(Id) must fail against first-winner A!Op(x)");
+    assert!(es.iter().any(|e| e.contains("An expression is required") || e.contains("requires 1 arguments")), "{es:?}");
+
+    let dup_ext_ok = "---- MODULE M ----\nEXTENDS A, B\nX == Op(1)\n====\n";
+    let (_, ws) = load_warnings(&[("M", dup_ext_ok), ("A", ho_a), ("B", ho_b)]);
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert!(ws[0].contains("Multiple declarations or definitions for symbol Op."), "{ws:?}");
+
+    let dup_ext_bad = "---- MODULE M ----\nEXTENDS A, B\nId(z) == z\nX == Op(Id)\n====\n";
+    let es = load(&[("M", dup_ext_bad), ("A", ho_a), ("B", ho_b)])
+        .err()
+        .expect("Op(Id) under EXTENDS A, B must fail against first-winner A!Op(x)");
+    assert!(es.iter().any(|e| e.contains("The operator Id requires 1 arguments.")), "{es:?}");
+
+    // Matching higher-order signatures warn and merge both exports cleanly.
+    let mod_b1 = "---- MODULE B1 ----\nCONSTANT G(_)\nOpA == G(1)\n====\n";
+    let mod_b2 = "---- MODULE B2 ----\nCONSTANT G(_)\nOpB == G(2)\n====\n";
+    let dup_ho_ok =
+        "---- MODULE M ----\nId(z) == z\nJ(F(_)) == INSTANCE B1 WITH G <- F\nJ(H(_)) == INSTANCE B2 WITH G <- H\nX == J(Id)!OpA\nY == J(Id)!OpB\n====\n";
+    let (_, ws) = load_warnings(&[("M", dup_ho_ok), ("B1", mod_b1), ("B2", mod_b2)]);
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    assert!(ws[0].contains("Multiple declarations or definitions for symbol J."), "{ws:?}");
+
+    // Duplicate 0-ary named instances preserve both winning constant definitions in
+    // `tlc_constant_defn_order` without pairing `isc_A` with `mod_B` or keeping shadowed `B!Op`.
+    let ca = "---- MODULE A ----\nCONSTANT k\nOp == k\n====\n";
+    let cb = "---- MODULE B ----\nCONSTANT k\nOp == k\nOpB == k\n====\n";
+    let root = "---- MODULE M ----\nI == INSTANCE A WITH k <- 1\nI == INSTANCE B WITH k <- 2\nX == I!Op\nY == I!OpB\n====\n";
+    let (mut p, ws) = load_warnings(&[("M", root), ("A", ca), ("B", cb)]);
+    assert_eq!(ws.len(), 1, "{ws:?}");
+    let order_names: Vec<String> = p
+        .tlc_constant_defn_order()
+        .into_iter()
+        .filter_map(|s| match s {
+            RootSymbol::Def(d) => Some(p.def_qualified_name(d).to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(order_names, vec!["I!Op", "I!OpB", "X", "Y"]);
+}
+
+#[test]
+fn proof_levels_all_new_kinds() {
+    let have_err = "Non-constant TAKE, WITNESS, or HAVE for temporal goal.";
+    let case_err = "Non-constant CASE for temporal goal.";
+    let set_err = "Temporal formula used as set.";
+
+    // NEW CONSTANT (level 0): allowed in HAVE under temporal goal.
+    accepts("THEOREM ASSUME NEW CONSTANT c PROVE []TRUE\n<1>1. HAVE c = c\n<1> QED");
+    // NEW VARIABLE (level 1) and NEW STATE (level 1): non-constant under temporal goal.
+    rejects("THEOREM ASSUME NEW VARIABLE v PROVE []TRUE\n<1>1. HAVE v = v\n<1> QED", have_err);
+    rejects("THEOREM ASSUME NEW STATE s PROVE []TRUE\n<1>1. HAVE s = s\n<1> QED", have_err);
+    rejects("THEOREM ASSUME NEW STATE s PROVE []TRUE\n<1>1. WITNESS s\n<1> QED", have_err);
+    rejects("THEOREM ASSUME NEW STATE s PROVE []TRUE\n<1>1. TAKE y \\in s\n<1> QED", have_err);
+    rejects("THEOREM ASSUME NEW STATE s PROVE []TRUE\n<1>1. CASE s = 0\n<1> QED", case_err);
+    // NEW ACTION (level 2): non-constant under temporal goal, allowed as set bound.
+    rejects("THEOREM ASSUME NEW ACTION a PROVE []TRUE\n<1>1. HAVE a\n<1> QED", have_err);
+    rejects("THEOREM ASSUME NEW ACTION a PROVE []TRUE\n<1>1. TAKE y \\in a\n<1> QED", have_err);
+    accepts("THEOREM ASSUME NEW ACTION a, NEW y \\in a PROVE TRUE");
+    // NEW TEMPORAL (level 3): raises assume/prove goal level to temporal and rejects temporal set.
+    rejects("THEOREM ASSUME NEW TEMPORAL F PROVE F\n<1>1. HAVE x = x\n<1> QED", have_err);
+    rejects("THEOREM ASSUME NEW TEMPORAL F PROVE TRUE\n<1>1. HAVE x = x\n<1> QED", have_err);
+    rejects("THEOREM ASSUME NEW TEMPORAL F, NEW y \\in F PROVE TRUE", set_err);
+    // Higher-order NEW STATE / NEW TEMPORAL operators propagate their declared level.
+    rejects("THEOREM ASSUME NEW STATE F(_) PROVE []TRUE\n<1>1. HAVE F(0)\n<1> QED", have_err);
+    rejects("THEOREM ASSUME NEW TEMPORAL F(_), NEW y \\in F(0) PROVE TRUE", set_err);
+}
+
+#[test]
+fn qualified_proof_paths() {
+    let leaf = "---- MODULE Leaf ----\nCONSTANT SomeConst\nOp == L :: 1\nFoo(x) == Lf :: (x = x)\nTHEOREM Thm == L2 :: TRUE\n====\n";
+    let mid = "---- MODULE Mid ----\nCONSTANT SomeConst\nOp == L :: 1\nFoo(x) == Lf :: (x = x)\nTHEOREM Thm == Lt :: TRUE\nSub == INSTANCE Leaf WITH SomeConst <- SomeConst\n====\n";
+
+    let check_err = |body: &str, expected: &str| {
+        let m = format!("---- MODULE M ----\nCONSTANT K\nI == INSTANCE Mid WITH SomeConst <- K\n{body}\n====\n");
+        let es = load(&[("M", &m), ("Mid", mid), ("Leaf", leaf)]).err().unwrap_or_else(|| panic!("expected `{expected}`:\n{body}"));
+        assert!(es.iter().any(|e| e.contains(expected)), "expected `{expected}`, got {es:?}:\n{body}");
+    };
+    let check_ok = |body: &str| {
+        let m = format!("---- MODULE M ----\nCONSTANT K\nI == INSTANCE Mid WITH SomeConst <- K\n{body}\n====\n");
+        if let Err(es) = load(&[("M", &m), ("Mid", mid), ("Leaf", leaf)]) {
+            panic!("rejected unexpectedly: {es:?}:\n{body}");
+        }
+    };
+
+    // Single-segment qualified paths in BY / USE / HIDE / DEF.
+    check_err("USE DEF I!DoesNotExist", "Unknown operator: `I!DoesNotExist'.");
+    check_err("USE DEF I!SomeConst", "DEF clause entry should describe a defined operator.");
+    check_err("HIDE I!Op", "The only expression allowed as a fact in a HIDE is");
+    check_err("THEOREM TRUE BY I!AlsoMissing", "Unknown operator: `I!AlsoMissing'.");
+    check_err("THEOREM TRUE BY I!Missing(1)", "Unknown operator: `I!Missing'.");
+    check_err("THEOREM TRUE BY I!Missing = 1", "Unknown operator: `I!Missing'.");
+    check_err("THEOREM TRUE BY I!SomeConst", "Unknown operator: `I!SomeConst'.");
+    check_err("THEOREM TRUE BY I!Foo", "The operator I!Foo requires 1 arguments.");
+    check_err("THEOREM TRUE BY I!Foo(1, 2)", "The operator I!Foo requires 1 arguments.");
+    check_err("THEOREM TRUE BY I!Foo!Lf", "The operator I!Foo requires 1 arguments.");
+    check_err("THEOREM TRUE BY I!Op!Missing", "Cannot find label `Missing'.");
+    check_err("THEOREM TRUE BY I!Thm!NoSuch", "Cannot find label `NoSuch'.");
+    check_ok(
+        "USE DEF I!Op\nUSE DEF I!Foo\nUSE DEF I!Thm\nUSE DEF I!Sub\nHIDE I!Thm\n\
+         THEOREM TRUE BY I!Op, I!Foo(1), I!Foo(1)!Lf, I!Thm, I!Thm!Lt, I!Op!L",
+    );
+
+    // Parameterized instance in proof facts vs DEF clause.
+    check_err("P(c) == INSTANCE Mid WITH SomeConst <- c\nTHEOREM TRUE BY P!Op", "The operator P requires 1 arguments.");
+    check_err("P(c) == INSTANCE Mid WITH SomeConst <- c\nUSE DEF P(1)!Op", "Selector `P' should not have argument(s).");
+    check_ok("P(c) == INSTANCE Mid WITH SomeConst <- c\nUSE DEF P!Op\nTHEOREM TRUE BY P(1)!Op, P(1)!Foo(2)!Lf");
+
+    // Local operator and proof-step label lookup in BY.
+    check_err("LocalOp == Loc :: TRUE\nTHEOREM TRUE BY LocalOp!Missing", "Cannot find label `Missing'.");
+    check_ok("LocalOp == Loc :: TRUE\nTHEOREM TRUE BY LocalOp!Loc");
+    check_err("THEOREM TRUE\n<1>1. StepL :: TRUE\n<1> QED BY <1>1!Missing", "Cannot find label `Missing'.");
+    check_ok("THEOREM TRUE\n<1>1. StepL :: TRUE\n<1> QED BY <1>1!StepL");
+
+    // Multi-segment qualified paths (`I!Sub!...`).
+    check_err("USE DEF I!Sub!DoesNotExist", "Unknown operator: `I!Sub!DoesNotExist'.");
+    check_err("USE DEF I!Sub!SomeConst", "DEF clause entry should describe a defined operator.");
+    check_err("HIDE I!Sub!Op", "The only expression allowed as a fact in a HIDE is");
+    check_err("HIDE I!Sub!Thm!L2", "The only expression allowed as a fact in a HIDE is");
+    check_err("THEOREM TRUE BY I!Sub!AlsoMissing", "Unknown operator: `I!Sub!AlsoMissing'.");
+    check_err("THEOREM TRUE BY I!Sub!Foo", "The operator I!Sub!Foo requires 1 arguments.");
+    check_err("THEOREM TRUE BY I!Sub!Op!Missing", "Cannot find label `Missing'.");
+    check_err("USE DEF I!Sub!Op!L", "DEF clause entry should describe a defined operator.");
+    check_ok("USE DEF I!Sub!Op\nUSE DEF I!Sub!Foo\nHIDE I!Sub!Thm\nTHEOREM TRUE BY I!Sub!Op, I!Sub!Foo(1), I!Sub!Thm, I!Sub!Op!L");
+
+    // Proof-local named instance (`<1> P == INSTANCE Mid ...`).
+    check_err("THEOREM TRUE\n<1> P == INSTANCE Mid WITH SomeConst <- K\n<1> QED BY P!Missing", "Unknown operator: `P!Missing'.");
+    check_err("THEOREM TRUE\n<1> P == INSTANCE Mid WITH SomeConst <- K\n<1> QED BY P!Foo", "The operator P!Foo requires 1 arguments.");
+    check_err("THEOREM TRUE\n<1> P == INSTANCE Mid WITH SomeConst <- K\n<1> QED BY P!Op!Missing", "Cannot find label `Missing'.");
+    check_err(
+        "THEOREM TRUE\n<1> P == INSTANCE Mid WITH SomeConst <- K\n<1> QED BY DEF P!SomeConst",
+        "DEF clause entry should describe a defined operator.",
+    );
+    check_err(
+        "THEOREM TRUE\n<1> P == INSTANCE Mid WITH SomeConst <- K\n<1> HIDE P!Op\n<1> QED",
+        "The only expression allowed as a fact in a HIDE is",
+    );
+
+    // LET-local instances and labeled definitions inside proofs (positive + negative controls).
+    check_ok("THEOREM TRUE BY LET P == INSTANCE Mid WITH SomeConst <- K IN P!Op");
+    check_ok("THEOREM TRUE BY LET Q == Lab :: TRUE IN Q!Lab");
+    check_ok("THEOREM TRUE BY LET f[i \\in {1}] == Lf(i) :: i IN f!Lf(1)");
+    check_err("THEOREM TRUE BY LET P == INSTANCE Mid WITH SomeConst <- K IN P!Missing", "Unknown operator: `P!Missing'.");
+    check_err("THEOREM TRUE BY LET Q == Lab :: TRUE IN Q!Missing", "Cannot find label `Missing'.");
+    check_err("THEOREM TRUE BY LET f[i \\in {1}] == Lf(i) :: i IN f!Missing", "Cannot find label `Missing'.");
+
+    // Qualified operator arguments in proofs: arity, higher-order, label, and parameterized-instance checks.
+    check_ok("Apply(F(_)) == F(TRUE)\nTHEOREM TRUE BY Apply(I!Foo)");
+    check_ok("Apply(F(_)) == F(TRUE)\nS(c) == INSTANCE Mid WITH SomeConst <- c\nTHEOREM TRUE BY Apply(S!Op), Apply(S!Op!L)");
+    check_ok("Apply(F(_)) == F(TRUE)\nTHEOREM TRUE BY LET P == INSTANCE Mid WITH SomeConst <- K IN Apply(P!Foo)");
+    check_err("Apply(F(_)) == F(TRUE)\nTHEOREM TRUE BY Apply(I!Missing)", "Unknown operator: `I!Missing'.");
+    check_err("Apply(F(_)) == F(TRUE)\nTHEOREM TRUE BY Apply(I!Op)", "Expected arity 1 but found operator of arity 0.");
+    check_err("Apply(F(_)) == F(TRUE)\nTHEOREM TRUE BY Apply(I!SomeConst)", "Unknown operator: `I!SomeConst'.");
+    check_err("Apply(F(_)) == F(TRUE)\nTHEOREM TRUE BY Apply(I!Sub)", "Operator name I!Sub is incomplete.");
+    check_err(
+        "Apply(F(_)) == F(TRUE)\nS(c) == INSTANCE Mid WITH SomeConst <- c\nTHEOREM TRUE BY Apply(S!Foo)",
+        "Expected arity 1 but found operator of arity 2.",
+    );
+    check_err(
+        "Apply(F(_)) == F(TRUE)\nS(c) == INSTANCE Mid WITH SomeConst <- c\nTHEOREM TRUE BY Apply(S(1)!Foo)",
+        "Selector `S' should not have argument(s).",
+    );
+    check_err("Apply(F(_)) == F(TRUE)\nTHEOREM TRUE BY Apply(I!Op!Missing)", "Cannot find label `Missing'.");
+    check_err("Apply(F(_)) == F(TRUE)\nTHEOREM TRUE BY Apply(I!Op!L)", "Expected arity 1 but found operator of arity 0.");
+    check_err(
+        "Apply(F(_)) == F(TRUE)\nTHEOREM TRUE BY LET P == INSTANCE Mid WITH SomeConst <- K IN Apply(P!Missing)",
+        "Unknown operator: `P!Missing'.",
+    );
+    check_err(
+        "Apply(F(_)) == F(TRUE)\nTHEOREM TRUE BY LET P == INSTANCE Mid WITH SomeConst <- K IN Apply(P!Op)",
+        "Expected arity 1 but found operator of arity 0.",
+    );
+}

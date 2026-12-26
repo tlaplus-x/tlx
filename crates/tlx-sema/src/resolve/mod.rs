@@ -713,7 +713,10 @@ impl Program {
     /// Resolve every definition of every module in every context it is used
     /// in (instantiating every named instance).
     fn resolve_everything(&mut self) {
-        let (mut nscopes, mut ninsts) = (0, 0);
+        self.resolve_everything_from(0, 0);
+    }
+
+    pub(super) fn resolve_everything_from(&mut self, mut nscopes: usize, mut ninsts: usize) {
         while nscopes < self.scopes.len() || ninsts < self.insts.len() {
             while ninsts < self.insts.len() {
                 if let Some((c, m)) = self.named_instance(InstId(ninsts)) {

@@ -20,7 +20,7 @@ use tlx_front::ast;
 use crate::hir::*;
 
 use super::level::{Info, ACTION, TEMPORAL};
-use super::names::{bound_vars, fn_def_entry, instance_entry, op_def_entry, pos, simple_entry, Entry, Kind, NameScope, Origin};
+use super::names::{bound_vars, pos, simple_entry, Entry, Kind, NameScope, Origin};
 
 impl super::names::Checker<'_> {
     /// `label(params):: body`: the parameters of labels inside are the
@@ -92,11 +92,13 @@ impl super::names::Checker<'_> {
                 }
                 ast::Unit::OpDef(od) => {
                     self.op_def(sc, od);
-                    self.bind_own(sc, &od.name.name, op_def_entry(od, Origin::Local, &mname), true);
+                    let entry = self.local_op_def_entry(od, &mname);
+                    self.bind_own(sc, &od.name.name, entry, true);
                     pending.retain(|(n, _)| *n != od.name.name);
                 }
                 ast::Unit::FnDef(fd) => {
-                    self.bind_own(sc, &fd.name.name, fn_def_entry(fd, Origin::Local, &mname), true);
+                    let entry = self.local_fn_def_entry(fd, &mname);
+                    self.bind_own(sc, &fd.name.name, entry, true);
                     pending.retain(|(n, _)| *n != fd.name.name);
                     self.fn_def(sc, fd);
                 }
@@ -115,7 +117,7 @@ impl super::names::Checker<'_> {
                     }
                     self.instance(sc, m, inst);
                     if let Some(n) = &inst.name {
-                        let e = instance_entry(inst, n.span, Origin::Local, &mname);
+                        let e = self.local_instance_entry(m, inst, n.span, &mname);
                         self.bind_own(sc, &n.name, e, true);
                     }
                 }
