@@ -232,3 +232,73 @@ fn history_certificates_support_zero_and_multiple_monitors() {
         assert!(text.contains("namespace TlxOptimization.GeneratedHistory"));
     }
 }
+
+#[test]
+fn int_scalarset_unreachable_branch_declines_broken_cert_and_verifies_valid_cert() {
+    let cfg = "CONSTANT Proc = {1, 2, 3}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let bad_if_spec = r#"---- MODULE IntUnreachBadIf ----
+EXTENDS Naturals
+CONSTANT Proc
+VARIABLES flag, owner
+Init == flag = 0 /\ owner \in Proc
+Next == UNCHANGED <<flag, owner>>
+Inv == (IF flag = 1 THEN 0 ELSE owner) \in Proc
+====
+"#;
+    let bad_case_spec = r#"---- MODULE IntUnreachBadCase ----
+EXTENDS Naturals
+CONSTANT Proc
+VARIABLES flag, owner
+Init == flag = 0 /\ owner \in Proc
+Next == UNCHANGED <<flag, owner>>
+Inv == CASE flag = 1 -> owner < 2 [] OTHER -> owner \in Proc
+====
+"#;
+    for (name, spec) in [("IntUnreachBadIf", bad_if_spec), ("IntUnreachBadCase", bad_case_spec)] {
+        for tier in ["-interp", "-compile"] {
+            let dir = tlx_testkit::TempDir::with_spec(&format!("lean-{name}-{tier}"), spec, cfg);
+            let run = tlx_testkit::tlx_default!()
+                .check(format!("{name}.tla"))
+                .args([tier])
+                .env("TLX_PROOF_DIR", dir.join("proofs"))
+                .dir(&dir)
+                .run();
+            assert_eq!(run.code, 0, "{name} {tier}:\n{}", run.text());
+            if dir.join("proofs").exists() {
+                for path in artifacts(&dir) {
+                    let text = std::fs::read_to_string(&path).unwrap();
+                    assert!(
+                        !text.contains("theorem sorts_valid"),
+                        "{name} {tier} must not emit an Int scalarset certificate with broken sorts_valid"
+                    );
+                }
+            }
+        }
+    }
+
+    let good_spec = r#"---- MODULE IntUnreachGood ----
+EXTENDS Naturals
+CONSTANT Proc
+VARIABLES flag, owner
+Init == flag = 0 /\ owner \in Proc
+Next == flag' = 0 /\ owner' \in Proc
+Inv ==
+  /\ (IF flag = 1 THEN owner ELSE owner) \in Proc
+  /\ (CASE flag = 1 -> owner = owner [] OTHER -> owner \in Proc)
+====
+"#;
+    let dir = tlx_testkit::TempDir::with_spec("lean-int-unreach-good", good_spec, cfg);
+    let run =
+        tlx_testkit::tlx_default!().check("IntUnreachGood.tla").args(["-interp"]).env("TLX_PROOF_DIR", dir.join("proofs")).dir(&dir).run();
+    assert_eq!(run.code, 0, "{}", run.text());
+    let paths = artifacts(&dir);
+    assert!(!paths.is_empty(), "expected emitted Int scalarset Lean certificate:\n{}", run.text());
+    let text = std::fs::read_to_string(&paths[0]).unwrap();
+    assert!(text.contains("namespace TlxOptimization.GeneratedEquivSymmetry"), "{text}");
+    assert!(text.contains("theorem sorts_valid"), "{text}");
+    tlx_testkit::lean::verify_standalone_if_available(
+        "cli-int-unreach-good",
+        &text,
+        &["sorts_valid", "optimization_correct", "orbit_key_equivalent"],
+    );
+}

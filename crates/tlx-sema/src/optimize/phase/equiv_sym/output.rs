@@ -3,13 +3,30 @@
 
 use std::fmt::Write;
 
-use super::{lower::LowerCtx, AtomKey, GroupInfo};
+use super::{
+    ir::FormId,
+    lower::LowerCtx,
+    sort_check::{self, SortTy},
+    AtomKey, GroupInfo,
+};
 use crate::{
     hir::Expr,
     optimize::lean::literal,
     optimize::phase::{ScalarsetLayout, SymGroupKind},
     Program,
 };
+
+#[derive(Clone, Copy, Debug)]
+pub(in crate::optimize::phase) struct SafetyFormIds {
+    pub(in crate::optimize::phase) init: FormId,
+    pub(in crate::optimize::phase) next: FormId,
+    pub(in crate::optimize::phase) obs: FormId,
+    pub(in crate::optimize::phase) init_obs: FormId,
+    pub(in crate::optimize::phase) constraint: FormId,
+    pub(in crate::optimize::phase) action_constraint: FormId,
+    pub(in crate::optimize::phase) action_obs: FormId,
+    pub(in crate::optimize::phase) constrained: bool,
+}
 
 pub(in crate::optimize::phase) struct Forms<'a> {
     pub(in crate::optimize::phase) init: &'a str,
@@ -114,35 +131,17 @@ pub(in crate::optimize::phase) fn write_common_header(
     }
 }
 
-pub(in crate::optimize::phase) fn render_sort_ty(layout: &ScalarsetLayout, ctx: &mut LowerCtx<'_>) -> Option<String> {
-    match layout {
-        ScalarsetLayout::Plain => Some("SortTy.anyKeyFree".to_string()),
-        ScalarsetLayout::IntKey(gi) => Some(format!("(SortTy.key ⟨{gi}, by decide⟩)")),
-        ScalarsetLayout::Set(e) => Some(format!("(SortTy.set {})", render_sort_ty(e, ctx)?)),
-        ScalarsetLayout::Seq(e) => Some(format!("(SortTy.seq {})", render_sort_ty(e, ctx)?)),
-        ScalarsetLayout::Tuple(ts) => {
-            let parts: Vec<String> = ts.iter().map(|t| render_sort_ty(t, ctx)).collect::<Option<_>>()?;
-            Some(format!("(SortTy.tup [{}])", parts.join(", ")))
-        }
-        ScalarsetLayout::Record(fs) => {
-            let mut parts = Vec::with_capacity(fs.len());
-            for (k, v) in fs {
-                let fid = ctx.atom_id_of(AtomKey::Str(k.clone()));
-                parts.push(format!("({fid}, {})", render_sort_ty(v, ctx)?));
-            }
-            Some(format!("(SortTy.record [{}])", parts.join(", ")))
-        }
-        ScalarsetLayout::Func { dom, range } => Some(format!("(SortTy.fn {} {})", render_sort_ty(dom, ctx)?, render_sort_ty(range, ctx)?)),
-        ScalarsetLayout::Union(_) => None,
+pub(in crate::optimize::phase) fn build_var_sorts(
+    var_layouts: Option<&[ScalarsetLayout]>,
+    ctx: &mut LowerCtx<'_>,
+) -> Option<Option<Vec<SortTy>>> {
+    match var_layouts {
+        Some(ls) => Some(Some(ls.iter().map(|l| SortTy::from_layout(l, ctx)).collect::<Option<Vec<_>>>()?)),
+        None => Some(None),
     }
 }
 
-pub(in crate::optimize::phase) fn write_sort_defs(
-    out: &mut String,
-    groups: &[GroupInfo],
-    rendered_var_sorts: &[String],
-    atoms: &[AtomKey],
-) {
+pub(in crate::optimize::phase) fn write_sort_defs(out: &mut String, groups: &[GroupInfo], var_sorts: &[SortTy], atoms: &[AtomKey]) {
     out.push_str("def groupIsInt (g : Fin GroupCount) : Bool :=\n  match g.val with\n");
     for (i, g) in groups.iter().enumerate() {
         let is_int = g.kind == SymGroupKind::Int;
@@ -150,8 +149,8 @@ pub(in crate::optimize::phase) fn write_sort_defs(
     }
     out.push_str("  | _ => false\n");
     out.push_str("def varSort (v : VarId) : SortTy GroupCount :=\n  match v.val with\n");
-    for (i, s) in rendered_var_sorts.iter().enumerate() {
-        writeln!(out, "  | {i} => {s}").unwrap();
+    for (i, s) in var_sorts.iter().enumerate() {
+        writeln!(out, "  | {i} => {}", s.to_lean()).unwrap();
     }
     out.push_str("  | _ => SortTy.anyKeyFree\n");
     out.push_str("def atomPos (id : Nat) : Option Nat :=\n  match id with\n");
@@ -245,10 +244,10 @@ pub(super) fn render(
     groups: &[GroupInfo],
     ctx: &mut LowerCtx<'_>,
     initial: &Expr,
-    forms: &Forms<'_>,
+    form_ids: &SafetyFormIds,
     var_layouts: Option<&[ScalarsetLayout]>,
 ) -> Option<super::super::OpenCert> {
-    render_with_mode(program, groups, ctx, initial, forms, var_layouts, false)
+    render_with_mode(program, groups, ctx, initial, form_ids, var_layouts, false)
 }
 
 pub(super) fn render_partial(
@@ -256,10 +255,10 @@ pub(super) fn render_partial(
     groups: &[GroupInfo],
     ctx: &mut LowerCtx<'_>,
     initial: &Expr,
-    forms: &Forms<'_>,
+    form_ids: &SafetyFormIds,
     var_layouts: Option<&[ScalarsetLayout]>,
 ) -> Option<super::super::OpenCert> {
-    render_with_mode(program, groups, ctx, initial, forms, var_layouts, true)
+    render_with_mode(program, groups, ctx, initial, form_ids, var_layouts, true)
 }
 
 fn render_with_mode(
@@ -267,14 +266,18 @@ fn render_with_mode(
     groups: &[GroupInfo],
     ctx: &mut LowerCtx<'_>,
     initial: &Expr,
-    forms: &Forms<'_>,
+    form_ids: &SafetyFormIds,
     var_layouts: Option<&[ScalarsetLayout]>,
     partial: bool,
 ) -> Option<super::super::OpenCert> {
-    let rendered_var_sorts: Option<Vec<String>> = match var_layouts {
-        Some(ls) => Some(ls.iter().map(|l| render_sort_ty(l, ctx)).collect::<Option<Vec<_>>>()?),
-        None => None,
-    };
+    let var_sorts = build_var_sorts(var_layouts, ctx)?;
+    if let Some(ref vs) = var_sorts {
+        if !sort_check::check_model_sorts(&ctx.ir, groups, &ctx.atoms, vs, None, form_ids, &[]) {
+            return None;
+        }
+    }
+    let owned_forms = ctx.render_safety_forms(form_ids)?;
+    let forms = owned_forms.as_forms();
     let mut out = String::from(include_str!("../../EquivSymCertificate.lean"));
     if partial {
         out.push_str(include_str!("../../OrbitQuotient.lean"));
@@ -289,7 +292,7 @@ fn render_with_mode(
          set_option maxRecDepth 20000\n",
     );
     write_common_header(&mut out, groups, program.vars.len(), ctx, initial);
-    if let Some(ref vs) = rendered_var_sorts {
+    if let Some(ref vs) = var_sorts {
         write_sort_defs(&mut out, groups, vs, &ctx.atoms);
     }
     if partial {
@@ -307,10 +310,10 @@ fn render_with_mode(
              abbrev Semantics (A : Type) := EquivRule.AtomOps A\n",
         );
     }
-    write_safety_forms(&mut out, "VarId", forms);
+    write_safety_forms(&mut out, "VarId", &forms);
     let model_ty = if partial { "EquivRule.PartialModel" } else { "EquivRule.Model" };
     if forms.constrained {
-        if rendered_var_sorts.is_some() {
+        if var_sorts.is_some() {
             write_sorts_valid_theorem(&mut out, false, true);
         }
         writeln!(
@@ -328,7 +331,7 @@ fn render_with_mode(
         )
         .unwrap();
     } else {
-        if rendered_var_sorts.is_some() {
+        if var_sorts.is_some() {
             write_sorts_valid_theorem(&mut out, false, false);
         }
         writeln!(
@@ -397,17 +400,21 @@ pub(super) fn render_subgroup(
     generators: &[Vec<Vec<usize>>],
     ctx: &mut LowerCtx<'_>,
     initial: &Expr,
-    forms: &Forms<'_>,
+    form_ids: &SafetyFormIds,
     var_layouts: Option<&[ScalarsetLayout]>,
 ) -> Option<super::super::OpenCert> {
     // Render constant values and variable sort annotations first so any key-free
     // atoms inside them are interned into `ctx.atoms` before `write_common_header`.
     let lowered_consts = ctx.lowered_consts.clone();
     let rendered_consts: Vec<String> = lowered_consts.iter().map(|c| c.to_lean(&mut |k| ctx.atom_id_of(k))).collect();
-    let rendered_var_sorts: Option<Vec<String>> = match var_layouts {
-        Some(ls) => Some(ls.iter().map(|l| render_sort_ty(l, ctx)).collect::<Option<Vec<_>>>()?),
-        None => None,
-    };
+    let var_sorts = build_var_sorts(var_layouts, ctx)?;
+    if let Some(ref vs) = var_sorts {
+        if !sort_check::check_model_sorts(&ctx.ir, groups, &ctx.atoms, vs, Some(&lowered_consts), form_ids, &[]) {
+            return None;
+        }
+    }
+    let owned_forms = ctx.render_safety_forms(form_ids)?;
+    let forms = owned_forms.as_forms();
 
     let mut out = String::from(include_str!("../../EquivSymCertificate.lean"));
     out.push_str(include_str!("../../OrbitQuotient.lean"));
@@ -420,7 +427,7 @@ pub(super) fn render_subgroup(
          set_option maxRecDepth 20000\n",
     );
     write_common_header(&mut out, groups, program.vars.len(), ctx, initial);
-    if let Some(ref vs) = rendered_var_sorts {
+    if let Some(ref vs) = var_sorts {
         write_sort_defs(&mut out, groups, vs, &ctx.atoms);
     }
     writeln!(
@@ -442,9 +449,9 @@ pub(super) fn render_subgroup(
          abbrev Semantics (A : Type) := EquivRule.AtomOps A\n",
     );
     write_subgroup_consts_and_generators(&mut out, &rendered_consts, generators);
-    write_safety_forms(&mut out, "ExtVar", forms);
+    write_safety_forms(&mut out, "ExtVar", &forms);
     if forms.constrained {
-        if rendered_var_sorts.is_some() {
+        if var_sorts.is_some() {
             write_sorts_valid_theorem(&mut out, true, true);
         }
         out.push_str(
@@ -460,7 +467,7 @@ pub(super) fn render_subgroup(
              \x20 actionObsForm := actionObsForm\n",
         );
     } else {
-        if rendered_var_sorts.is_some() {
+        if var_sorts.is_some() {
             write_sorts_valid_theorem(&mut out, true, false);
         }
         out.push_str(

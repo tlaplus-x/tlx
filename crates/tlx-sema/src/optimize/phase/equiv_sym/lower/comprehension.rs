@@ -1,6 +1,7 @@
 //! `EXCEPT` path updates, multi-binder function/set comprehensions, and
 //! key-free `CHOOSE` expression lowering for `equiv_sym`.
 
+use super::super::ir::{ExprId, RuleExpr};
 use super::{AtomKind, LowerCtx, Shape};
 use crate::hir::*;
 
@@ -11,13 +12,13 @@ impl LowerCtx<'_> {
         updates: &[(Vec<ExceptKey>, Expr)],
         allow_prime: bool,
         in_prime: bool,
-    ) -> Option<String> {
+    ) -> Option<ExprId> {
         let base_e = self.lower_expr_rec(base, allow_prime, in_prime)?;
         let at_shapes = self.totality.except_at_shapes(base, updates, in_prime, &self.check_env);
         self.lower_except_seq(base_e, updates, &at_shapes, allow_prime, in_prime)
     }
 
-    pub(super) fn lower_set_filter_expr(&mut self, bound: &Bound, pred: &Expr, allow_prime: bool, in_prime: bool) -> Option<String> {
+    pub(super) fn lower_set_filter_expr(&mut self, bound: &Bound, pred: &Expr, allow_prime: bool, in_prime: bool) -> Option<ExprId> {
         let dom = self.lower_expr_rec(&bound.set, allow_prime, in_prime)?;
         match &bound.vars {
             BoundVars::Many(ids) if ids.len() == 1 => {
@@ -29,7 +30,7 @@ impl LowerCtx<'_> {
                     }
                     scope.bind_local_raw(ids[0], ak, elem_shape, dom_origin);
                     let f = scope.lower_form_rec(pred, allow_prime, in_prime, false)?;
-                    scope.charge(format!("(Expr.setFilter {dom} {f})"))
+                    scope.expr(RuleExpr::SetFilter(dom, f))
                 })
             }
             BoundVars::Tuple(ids) => {
@@ -41,7 +42,7 @@ impl LowerCtx<'_> {
                     scope.push_temp();
                     let f =
                         scope.bind_tuple_for_form(ids, &elem_shapes, 0, |ctx| ctx.lower_form_rec(pred, allow_prime, in_prime, false))?;
-                    scope.charge(format!("(Expr.setFilter {dom} {f})"))
+                    scope.expr(RuleExpr::SetFilter(dom, f))
                 })
             }
             _ => None,
@@ -55,7 +56,7 @@ impl LowerCtx<'_> {
         body: &Expr,
         allow_prime: bool,
         in_prime: bool,
-    ) -> Option<String> {
+    ) -> Option<ExprId> {
         let s = set?;
         if self.recheck_choose_key_free {
             self.totality.check_choose_key_free_at(vars, Some(s), body, allow_prime, in_prime, &self.check_env)?;
@@ -70,14 +71,14 @@ impl LowerCtx<'_> {
                 let ak = self.elem_atom_kind(s);
                 let pred =
                     self.with_local_slot(ids[0], ak, elem_shape, dom_origin, |ctx| ctx.lower_form_rec(body, allow_prime, in_prime, false))?;
-                self.charge(format!("(Expr.chooseKeyFree {dom} {pred})"))
+                self.expr(RuleExpr::ChooseKeyFree(dom, pred))
             }
             BoundVars::Tuple(ids) => {
                 let elem_shapes = self.totality.prove_tuple_set_arity(s, ids.len(), in_prime, &self.check_env)?;
                 let pred = self.with_temp_local(|ctx| {
                     ctx.bind_tuple_for_form(ids, &elem_shapes, 0, |ctx| ctx.lower_form_rec(body, allow_prime, in_prime, false))
                 })?;
-                self.charge(format!("(Expr.chooseKeyFree {dom} {pred})"))
+                self.expr(RuleExpr::ChooseKeyFree(dom, pred))
             }
             _ => None,
         }
@@ -85,12 +86,12 @@ impl LowerCtx<'_> {
 
     fn lower_except_seq(
         &mut self,
-        base: String,
+        base: ExprId,
         updates: &[(Vec<ExceptKey>, Expr)],
         at_shapes: &[Shape],
         allow_prime: bool,
         in_prime: bool,
-    ) -> Option<String> {
+    ) -> Option<ExprId> {
         if updates.is_empty() {
             return Some(base);
         }
@@ -102,19 +103,19 @@ impl LowerCtx<'_> {
             let upd = ctx.lower_except_path(0, path, rhs, at_shape, allow_prime, in_prime)?;
             ctx.lower_except_seq(upd, rest, rest_shapes, allow_prime, in_prime)
         })?;
-        Some(format!("(Expr.letBind {base} {result})"))
+        self.expr(RuleExpr::LetBind(base, result))
     }
 
-    fn lower_except_key(&mut self, key: &ExceptKey, allow_prime: bool, in_prime: bool) -> Option<String> {
+    fn lower_except_key(&mut self, key: &ExceptKey, allow_prime: bool, in_prime: bool) -> Option<ExprId> {
         match key {
             ExceptKey::Field(name) => {
                 let fid = self.str_atom_id(name)?;
-                Some(format!("(Expr.atom {fid})"))
+                self.expr(RuleExpr::Atom(fid))
             }
             ExceptKey::Index(args) if args.len() == 1 => self.lower_expr_rec(&args[0], allow_prime, in_prime),
             ExceptKey::Index(args) => {
                 let items: Vec<_> = args.iter().map(|a| self.lower_expr_rec(a, allow_prime, in_prime)).collect::<Option<_>>()?;
-                Some(format!("(Expr.seqLit [{}])", items.join(", ")))
+                self.expr(RuleExpr::SeqLit(items))
             }
         }
     }
@@ -127,7 +128,7 @@ impl LowerCtx<'_> {
         at_shape: Option<Shape>,
         allow_prime: bool,
         in_prime: bool,
-    ) -> Option<String> {
+    ) -> Option<ExprId> {
         if path.is_empty() {
             return None;
         }
@@ -143,23 +144,24 @@ impl LowerCtx<'_> {
                 }
                 let mut acc = scope.lower_except_path_hoisted(target_slot, &key_slots, rhs, at_shape, allow_prime, in_prime)?;
                 for ke in hoisted_keys.into_iter().rev() {
-                    acc = scope.charge(format!("(Expr.letBind {ke} {acc})"))?;
+                    acc = scope.expr(RuleExpr::LetBind(ke, acc))?;
                 }
                 Some(acc)
             });
         }
         let key_e = self.lower_except_key(&path[0], allow_prime, in_prime)?;
         let body = self.with_temp_local(|ctx| {
-            let target_ref = format!("(Expr.localVar {})", target_depth + 1);
+            let target_ref = ctx.expr(RuleExpr::LocalVar(target_depth + 1))?;
+            let key_ref = ctx.expr(RuleExpr::LocalVar(0))?;
             if path.len() == 1 {
                 let r = ctx.with_at_local_shape(at_shape, |ctx| ctx.lower_expr_rec(rhs, allow_prime, in_prime))?;
-                Some(format!("(Expr.except {target_ref} (Expr.localVar 0) {r})"))
+                ctx.expr(RuleExpr::Except(target_ref, key_ref, r))
             } else {
                 let s = ctx.with_temp_local(|ctx| ctx.lower_except_path(0, &path[1..], rhs, at_shape, allow_prime, in_prime))?;
-                Some(format!("(Expr.except {target_ref} (Expr.localVar 0) {s})"))
+                ctx.expr(RuleExpr::Except(target_ref, key_ref, s))
             }
         })?;
-        self.charge(format!("(Expr.letBind {key_e} {body})"))
+        self.expr(RuleExpr::LetBind(key_e, body))
     }
 
     fn lower_except_path_hoisted(
@@ -170,24 +172,24 @@ impl LowerCtx<'_> {
         at_shape: Option<Shape>,
         allow_prime: bool,
         in_prime: bool,
-    ) -> Option<String> {
+    ) -> Option<ExprId> {
         let target_depth = self.locals.len() - 1 - target_slot;
         let key_depth = self.locals.len() - 1 - key_slots[0];
-        let target_ref = format!("(Expr.localVar {target_depth})");
-        let key_ref = format!("(Expr.localVar {key_depth})");
+        let target_ref = self.expr(RuleExpr::LocalVar(target_depth))?;
+        let key_ref = self.expr(RuleExpr::LocalVar(key_depth))?;
         if key_slots.len() == 1 {
             let r = self.with_at_local_shape(at_shape, |ctx| ctx.lower_expr_rec(rhs, allow_prime, in_prime))?;
-            self.charge(format!("(Expr.except {target_ref} {key_ref} {r})"))
+            self.expr(RuleExpr::Except(target_ref, key_ref, r))
         } else {
             let s = self.with_scope(|scope| {
                 let sub_target_slot = scope.push_temp();
                 scope.lower_except_path_hoisted(sub_target_slot, &key_slots[1..], rhs, at_shape, allow_prime, in_prime)
             })?;
-            self.charge(format!("(Expr.except {target_ref} {key_ref} {s})"))
+            self.expr(RuleExpr::Except(target_ref, key_ref, s))
         }
     }
 
-    pub(super) fn lower_fn_construct(&mut self, bounds: &[Bound], body: &Expr, allow_prime: bool, in_prime: bool) -> Option<String> {
+    pub(super) fn lower_fn_construct(&mut self, bounds: &[Bound], body: &Expr, allow_prime: bool, in_prime: bool) -> Option<ExprId> {
         if bounds.len() == 1 {
             let b = &bounds[0];
             match &b.vars {
@@ -201,7 +203,7 @@ impl LowerCtx<'_> {
                         }
                         scope.bind_local_raw(ids[0], ak, elem_shape, dom_origin);
                         let eb = scope.lower_expr_rec(body, allow_prime, in_prime)?;
-                        scope.charge(format!("(Expr.fnConstruct {dom} {eb})"))
+                        scope.expr(RuleExpr::FnConstruct(dom, eb))
                     });
                 }
                 BoundVars::Tuple(ids) => {
@@ -214,7 +216,7 @@ impl LowerCtx<'_> {
                         scope.push_temp();
                         let eb =
                             scope.bind_tuple_expr_step(ids, &elem_shapes, 0, 0, |ctx| ctx.lower_expr_rec(body, allow_prime, in_prime))?;
-                        scope.charge(format!("(Expr.fnConstruct {dom} {eb})"))
+                        scope.expr(RuleExpr::FnConstruct(dom, eb))
                     });
                 }
                 _ => {}
@@ -230,7 +232,7 @@ impl LowerCtx<'_> {
                     let (es, _) = self.totality.bound_elem_info(&b.set, in_prime, &self.check_env);
                     all_key_free &= self.totality.is_shape_key_free(&es);
                     for &id in ids {
-                        doms.push(d.clone());
+                        doms.push(d);
                         vars.push((BoundVars::Many(vec![id]), vec![es.clone()]));
                     }
                 }
@@ -242,14 +244,14 @@ impl LowerCtx<'_> {
                 }
             }
         }
-        let cart = self.charge(format!("(Expr.cartesian [{}])", doms.join(", ")))?;
+        let cart = self.expr(RuleExpr::Cartesian(doms))?;
         self.with_scope(|scope| {
             if !all_key_free {
                 scope.set_partial_key_free(false);
             }
             scope.push_temp();
             let eb = scope.bind_fn_multi(&vars, 0, 0, body, allow_prime, in_prime)?;
-            scope.charge(format!("(Expr.fnConstruct {cart} {eb})"))
+            scope.expr(RuleExpr::FnConstruct(cart, eb))
         })
     }
 
@@ -261,18 +263,19 @@ impl LowerCtx<'_> {
         body: &Expr,
         allow_prime: bool,
         in_prime: bool,
-    ) -> Option<String> {
+    ) -> Option<ExprId> {
         if idx == vars.len() {
             return self.lower_expr_rec(body, allow_prime, in_prime);
         }
-        let one_based = self.int_expr((idx + 1) as i128);
-        let proj = format!("(Expr.fnApp (Expr.localVar {tuple_depth}) {one_based})");
+        let one_based = self.int_expr((idx + 1) as i128)?;
+        let tup_var = self.expr(RuleExpr::LocalVar(tuple_depth))?;
+        let proj = self.expr(RuleExpr::FnApp(tup_var, one_based))?;
         match &vars[idx].0 {
             BoundVars::Many(ids) if ids.len() == 1 => {
                 let inner = self.with_local_slot(ids[0], AtomKind::Unknown, vars[idx].1[0].clone(), None, |ctx| {
                     ctx.bind_fn_multi(vars, idx + 1, tuple_depth + 1, body, allow_prime, in_prime)
                 })?;
-                self.charge(format!("(Expr.letBind {proj} {inner})"))
+                self.expr(RuleExpr::LetBind(proj, inner))
             }
             BoundVars::Tuple(ids) => {
                 let inner = self.with_temp_local(|ctx| {
@@ -280,13 +283,13 @@ impl LowerCtx<'_> {
                         ctx.bind_fn_multi(vars, idx + 1, tuple_depth + 1 + ids.len(), body, allow_prime, in_prime)
                     })
                 })?;
-                self.charge(format!("(Expr.letBind {proj} {inner})"))
+                self.expr(RuleExpr::LetBind(proj, inner))
             }
             _ => None,
         }
     }
 
-    pub(super) fn lower_set_map(&mut self, expr: &Expr, bounds: &[Bound], allow_prime: bool, in_prime: bool) -> Option<String> {
+    pub(super) fn lower_set_map(&mut self, expr: &Expr, bounds: &[Bound], allow_prime: bool, in_prime: bool) -> Option<ExprId> {
         let hoist = self.check_env.is_partial_key_free() && bounds.len() >= 2;
         self.with_scope(|scope| {
             let mut hoisted_exprs = Vec::new();
@@ -316,7 +319,7 @@ impl LowerCtx<'_> {
             }
             let mut acc = scope.lower_set_map_step(expr, &flat, allow_prime, in_prime)?;
             for e in hoisted_exprs.into_iter().rev() {
-                acc = scope.charge(format!("(Expr.letBind {e} {acc})"))?;
+                acc = scope.expr(RuleExpr::LetBind(e, acc))?;
             }
             Some(acc)
         })
@@ -328,12 +331,12 @@ impl LowerCtx<'_> {
         flat: &[(&Expr, BoundVars, Option<usize>)],
         allow_prime: bool,
         in_prime: bool,
-    ) -> Option<String> {
+    ) -> Option<ExprId> {
         let (set, vars, hoisted_slot) = &flat[0];
         let dom = match hoisted_slot {
             Some(slot) => {
                 let depth = self.locals.len() - 1 - slot;
-                format!("(Expr.localVar {depth})")
+                self.expr(RuleExpr::LocalVar(depth))?
             }
             None => self.lower_expr_rec(set, allow_prime, in_prime)?,
         };
@@ -352,7 +355,7 @@ impl LowerCtx<'_> {
                     } else {
                         scope.lower_set_map_step(expr, &flat[1..], allow_prime, in_prime)?
                     };
-                    scope.charge(format!("(Expr.setMap {dom} {inner})"))
+                    scope.expr(RuleExpr::SetMap(dom, inner))
                 })?
             }
             BoundVars::Tuple(ids) => {
@@ -369,7 +372,7 @@ impl LowerCtx<'_> {
                             ctx.lower_set_map_step(expr, &flat[1..], allow_prime, in_prime)
                         }
                     })?;
-                    scope.charge(format!("(Expr.setMap {dom} {inner})"))
+                    scope.expr(RuleExpr::SetMap(dom, inner))
                 })?
             }
             _ => return None,
@@ -377,7 +380,7 @@ impl LowerCtx<'_> {
         if is_last {
             Some(mapped)
         } else {
-            self.charge(format!("(Expr.union {mapped})"))
+            self.expr(RuleExpr::Union(mapped))
         }
     }
 }

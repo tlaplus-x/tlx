@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use tlx_front::cfg::CfgValue;
 
+use super::super::ir::{ExprId, RuleExpr, RuleForm, RuleSetPred};
 use super::{AtomKey, AtomKind, GroupMask, LowerCtx};
 use crate::optimize::phase::sym_norm::{classify_ac_op, AcOpKind};
 use crate::optimize::phase::SymGroupKind;
@@ -20,7 +21,7 @@ struct KSubsetStratum {
 }
 
 impl LowerCtx<'_> {
-    pub(super) fn lower_set_enum(&mut self, e: &Expr, es: &[Expr], allow_prime: bool, in_prime: bool) -> Option<String> {
+    pub(super) fn lower_set_enum(&mut self, e: &Expr, es: &[Expr], allow_prime: bool, in_prime: bool) -> Option<ExprId> {
         if let Some(cfg_set) = self.try_const_set_enum(es) {
             if self.try_group_set(&cfg_set).is_some_and(|(mask, _)| mask != 0) {
                 return self.lower_cfg_value(&cfg_set);
@@ -32,90 +33,94 @@ impl LowerCtx<'_> {
             }
         }
         if self.subgroup_generators.is_some() && self.int_groups_mask() != 0 {
-            if let Some(s) = self.try_lower_subgroup_const(e, true) {
-                return Some(s);
+            if let Some(id) = self.try_lower_subgroup_const(e, true) {
+                return Some(id);
             }
         }
         let items: Vec<_> = es.iter().map(|x| self.lower_expr_rec(x, allow_prime, in_prime)).collect::<Option<_>>()?;
-        Some(format!("(Expr.setEnum [{}])", items.join(", ")))
+        self.expr(RuleExpr::SetEnum(items))
     }
 
-    pub(super) fn lower_set_builtin(&mut self, op: B, args: &[Expr], allow_prime: bool, in_prime: bool) -> Option<String> {
+    pub(super) fn lower_set_builtin(&mut self, op: B, args: &[Expr], allow_prime: bool, in_prime: bool) -> Option<ExprId> {
         match (op, args) {
             (B::Cup, [a, b]) => {
                 let ea = self.lower_expr_rec(a, allow_prime, in_prime)?;
                 let eb = self.lower_expr_rec(b, allow_prime, in_prime)?;
-                Some(format!("(Expr.cup {ea} {eb})"))
+                self.expr(RuleExpr::Cup(ea, eb))
             }
             (B::Cap, [a, b]) => {
                 let ea = self.lower_expr_rec(a, allow_prime, in_prime)?;
                 let eb = self.lower_expr_rec(b, allow_prime, in_prime)?;
-                Some(format!("(Expr.cap {ea} {eb})"))
+                self.expr(RuleExpr::Cap(ea, eb))
             }
             (B::SetMinus, [a, b]) => {
                 let ea = self.lower_expr_rec(a, allow_prime, in_prime)?;
                 let eb = self.lower_expr_rec(b, allow_prime, in_prime)?;
-                Some(format!("(Expr.setMinus {ea} {eb})"))
+                self.expr(RuleExpr::SetMinus(ea, eb))
             }
             (B::Union, [s]) => {
                 let es = self.lower_expr_rec(s, allow_prime, in_prime)?;
-                Some(format!("(Expr.union {es})"))
+                self.expr(RuleExpr::Union(es))
             }
             (B::Subset, [s]) => {
                 let es = self.lower_expr_rec(s, allow_prime, in_prime)?;
-                Some(format!("(Expr.powerset {es})"))
+                self.expr(RuleExpr::Powerset(es))
             }
             (B::KSubset, [k, s]) => {
                 let es = self.lower_expr_rec(s, allow_prime, in_prime)?;
                 let ek = self.with_temp_local(|ctx| ctx.lower_expr_rec(k, allow_prime, in_prime))?;
-                Some(format!("(Expr.setFilter (Expr.powerset {es}) (Form.eq (Expr.card (Expr.localVar 0)) {ek}))"))
+                let pow = self.expr(RuleExpr::Powerset(es))?;
+                let l0 = self.expr(RuleExpr::LocalVar(0))?;
+                let card = self.expr(RuleExpr::Card(l0))?;
+                let pred = self.form(RuleForm::Eq(card, ek))?;
+                self.expr(RuleExpr::SetFilter(pow, pred))
             }
             (B::Times, ds) if !ds.is_empty() => {
                 let items: Vec<_> = ds.iter().map(|d| self.lower_expr_rec(d, allow_prime, in_prime)).collect::<Option<_>>()?;
-                Some(format!("(Expr.cartesian [{}])", items.join(", ")))
+                self.expr(RuleExpr::Cartesian(items))
             }
             (B::Cardinality, [s]) => {
                 let es = self.lower_expr_rec(s, allow_prime, in_prime)?;
-                Some(format!("(Expr.card {es})"))
+                self.expr(RuleExpr::Card(es))
             }
             _ => None,
         }
     }
 
-    pub(super) fn lower_bag_builtin(&mut self, op: B, args: &[Expr], allow_prime: bool, in_prime: bool) -> Option<String> {
+    pub(super) fn lower_bag_builtin(&mut self, op: B, args: &[Expr], allow_prime: bool, in_prime: bool) -> Option<ExprId> {
         match (op, args) {
-            (B::EmptyBag, []) => Some("(Expr.recLit [])".to_string()),
+            (B::EmptyBag, []) => self.expr(RuleExpr::RecLit(Vec::new())),
             (B::SetToBag, [s]) => {
                 let es = self.lower_expr_rec(s, allow_prime, in_prime)?;
-                let one = self.int_expr(1);
-                Some(format!("(Expr.fnConstruct {es} {one})"))
+                let one = self.int_expr(1)?;
+                self.expr(RuleExpr::FnConstruct(es, one))
             }
             (B::BagToSet, [b]) => {
                 let eb = self.lower_expr_rec(b, allow_prime, in_prime)?;
-                Some(format!("(Expr.domain {eb})"))
+                self.expr(RuleExpr::Domain(eb))
             }
             (B::CopiesIn, [elem, b]) => {
                 let ee = self.lower_expr_rec(elem, allow_prime, in_prime)?;
                 let eb = self.lower_expr_rec(b, allow_prime, in_prime)?;
-                Some(format!("(Expr.copiesIn {ee} {eb})"))
+                self.expr(RuleExpr::CopiesIn(ee, eb))
             }
             (B::BagCup, [b1, b2]) => {
                 let e1 = self.lower_expr_rec(b1, allow_prime, in_prime)?;
                 let e2 = self.lower_expr_rec(b2, allow_prime, in_prime)?;
-                Some(format!("(Expr.bagCup {e1} {e2})"))
+                self.expr(RuleExpr::BagCup(e1, e2))
             }
             (B::BagDiff, [b1, b2]) => {
                 let e1 = self.lower_expr_rec(b1, allow_prime, in_prime)?;
                 let e2 = self.lower_expr_rec(b2, allow_prime, in_prime)?;
-                Some(format!("(Expr.bagDiff {e1} {e2})"))
+                self.expr(RuleExpr::BagDiff(e1, e2))
             }
             (B::BagUnion, [s]) => {
                 let es = self.lower_expr_rec(s, allow_prime, in_prime)?;
-                Some(format!("(Expr.bagUnion {es})"))
+                self.expr(RuleExpr::BagUnion(es))
             }
             (B::BagCardinality, [b]) => {
                 let eb = self.lower_expr_rec(b, allow_prime, in_prime)?;
-                Some(format!("(Expr.bagCard {eb})"))
+                self.expr(RuleExpr::BagCard(eb))
             }
             (B::BagOfAll, [f_lam, bag]) => {
                 let ExprKind::Lambda { params, body } = &*f_lam.kind else { return None };
@@ -125,13 +130,13 @@ impl LowerCtx<'_> {
                 let ef = self.with_local_slot(*p, AtomKind::Unknown, dom_shape, Some((bag.clone(), in_prime)), |ctx| {
                     ctx.lower_expr_rec(body, allow_prime, in_prime)
                 })?;
-                self.charge(format!("(Expr.bagOfAll {eb} {ef})"))
+                self.expr(RuleExpr::BagOfAll(eb, ef))
             }
             (B::FoldBag, [op_lam, base, bag]) => {
                 let ac = classify_ac_op(op_lam)?;
                 let eb = self.lower_expr_rec(bag, allow_prime, in_prime)?;
                 let ebase = self.lower_expr_rec(base, allow_prime, in_prime)?;
-                self.charge(format!("(Expr.foldBag {} {eb} {ebase})", ac.lean_ctor()))
+                self.expr(RuleExpr::FoldBag { op: ac, bag: eb, base: ebase })
             }
             _ => None,
         }
@@ -155,7 +160,7 @@ impl LowerCtx<'_> {
     /// A stratum lowers to `{Q \cup F : Q \in SUBSET Group_g, Cardinality(Q) \in
     /// sizes}` and the strata combine with `\cup`, so no new certificate
     /// definition is needed.
-    pub(super) fn try_symmetric_k_subsets(&mut self, elems: &[CfgValue]) -> Option<String> {
+    pub(super) fn try_symmetric_k_subsets(&mut self, elems: &[CfgValue]) -> Option<ExprId> {
         if elems.is_empty() {
             return None;
         }
@@ -222,71 +227,80 @@ impl LowerCtx<'_> {
                 return None;
             }
         }
-        let mut parts: Vec<String> = Vec::with_capacity(strata.len());
+        let mut parts: Vec<ExprId> = Vec::with_capacity(strata.len());
         for (fixed, stratum) in &strata {
-            let fixed_exprs: Vec<String> = fixed
-                .iter()
-                .map(|k| {
-                    let id = self.atom_id_of(k.clone());
-                    format!("(Expr.atom {id})")
-                })
-                .collect();
+            let mut fixed_exprs = Vec::with_capacity(fixed.len());
+            for k in fixed {
+                let id = self.atom_id_of(k.clone());
+                fixed_exprs.push(self.expr(RuleExpr::Atom(id))?);
+            }
             let Some(gi) = stratum.group else {
                 // A stratum of one fixed-only set: `{{F}}`, with no group read.
-                parts.push(format!("(Expr.setEnum [(Expr.setEnum [{}])])", fixed_exprs.join(", ")));
+                let inner = self.expr(RuleExpr::SetEnum(fixed_exprs))?;
+                parts.push(self.expr(RuleExpr::SetEnum(vec![inner]))?);
                 continue;
             };
-            self.used_groups |= 1 << gi;
-            let m = self.mask_lean(1 << gi);
+            let mask: GroupMask = 1 << gi;
+            self.used_groups |= mask;
             let sizes: BTreeSet<usize> = stratum.moved.iter().map(BTreeSet::len).collect();
-            let size_exprs: Vec<String> = sizes.iter().map(|&k| self.int_expr(k as i128)).collect();
-            let filtered = format!(
-                "(Expr.setFilter (Expr.powerset (Expr.groupSet {m})) (Form.mem (Expr.card (Expr.localVar 0)) (SetPred.enum [{}])))",
-                size_exprs.join(", ")
-            );
+            let size_exprs: Vec<ExprId> = sizes.iter().map(|&k| self.int_expr(k as i128)).collect::<Option<_>>()?;
+            let gset = self.expr(RuleExpr::GroupSet(mask))?;
+            let pow = self.expr(RuleExpr::Powerset(gset))?;
+            let l0 = self.expr(RuleExpr::LocalVar(0))?;
+            let card = self.expr(RuleExpr::Card(l0))?;
+            let sizes_sp = self.set_pred(RuleSetPred::Enum(size_exprs))?;
+            let pred = self.form(RuleForm::Mem(card, sizes_sp))?;
+            let filtered = self.expr(RuleExpr::SetFilter(pow, pred))?;
             if fixed.is_empty() {
                 parts.push(filtered);
             } else {
-                parts.push(format!("(Expr.setMap {filtered} (Expr.cup (Expr.localVar 0) (Expr.setEnum [{}])))", fixed_exprs.join(", ")));
+                let l0_map = self.expr(RuleExpr::LocalVar(0))?;
+                let fixed_set = self.expr(RuleExpr::SetEnum(fixed_exprs))?;
+                let union = self.expr(RuleExpr::Cup(l0_map, fixed_set))?;
+                parts.push(self.expr(RuleExpr::SetMap(filtered, union))?);
             }
         }
         let mut combined = parts.pop()?;
         while let Some(part) = parts.pop() {
-            combined = format!("(Expr.cup {part} {combined})");
+            combined = self.expr(RuleExpr::Cup(part, combined))?;
         }
         Some(combined)
     }
 
-    pub(super) fn lower_cfg_value(&mut self, val: &CfgValue) -> Option<String> {
+    pub(super) fn lower_cfg_value(&mut self, val: &CfgValue) -> Option<ExprId> {
         self.bump()?;
         if let Some(atom) = super::super::cfg_value_as_key_free_atom(val, self.all_keys) {
-            return Some(match atom {
+            return match atom {
                 AtomKey::Int(n) => self.int_expr(n),
-                other => format!("(Expr.atom {})", self.atom_id(other)),
-            });
+                other => {
+                    let id = self.atom_id(other);
+                    self.expr(RuleExpr::Atom(id))
+                }
+            };
         }
         match val {
             CfgValue::Tuple(es) => {
                 let items: Vec<_> = es.iter().map(|e| self.lower_cfg_value(e)).collect::<Option<_>>()?;
-                Some(format!("(Expr.seqLit [{}])", items.join(", ")))
+                self.expr(RuleExpr::SeqLit(items))
             }
             CfgValue::Set(elems) => {
                 if let Some((mask, fixed)) = self.try_group_set(val) {
                     if mask != 0 {
                         self.used_groups |= mask;
-                        let g = format!("(Expr.groupSet {})", self.mask_lean(mask));
+                        let g = self.expr(RuleExpr::GroupSet(mask))?;
                         if fixed.is_empty() {
                             return Some(g);
                         }
                         let fixed_exprs: Vec<_> = fixed.iter().map(|e| self.lower_cfg_value(e)).collect::<Option<_>>()?;
-                        return Some(format!("(Expr.cup {g} (Expr.setEnum [{}]))", fixed_exprs.join(", ")));
+                        let fixed_set = self.expr(RuleExpr::SetEnum(fixed_exprs))?;
+                        return self.expr(RuleExpr::Cup(g, fixed_set));
                     }
                 }
                 if let Some(ksub) = self.try_symmetric_k_subsets(elems) {
                     return Some(ksub);
                 }
                 let items: Vec<_> = elems.iter().map(|e| self.lower_cfg_value(e)).collect::<Option<_>>()?;
-                Some(format!("(Expr.setEnum [{}])", items.join(", ")))
+                self.expr(RuleExpr::SetEnum(items))
             }
             _ => None,
         }

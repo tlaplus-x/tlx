@@ -508,6 +508,9 @@ impl<'a> TotalityChecker<'a> {
     ) -> Option<Shape> {
         let sa = self.check_expr(a, allow_prime, in_prime, env, steps)?;
         let sb = self.check_expr(b, allow_prime, in_prime, env, steps)?;
+        if !is_int_shape(&sa) || !is_int_shape(&sb) {
+            return None;
+        }
         if matches!(sa, Shape::Bottom) || matches!(sb, Shape::Bottom) {
             return Some(Shape::Bottom);
         }
@@ -516,7 +519,7 @@ impl<'a> TotalityChecker<'a> {
                 return Some(Shape::Int(Some(res)));
             }
         }
-        if env.partial_key_free && is_int_shape(&sa) && is_int_shape(&sb) {
+        if env.partial_key_free {
             return Some(Shape::Int(None));
         }
         None

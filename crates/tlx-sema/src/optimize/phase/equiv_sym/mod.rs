@@ -7,8 +7,10 @@
 
 pub(in crate::optimize::phase) mod const_eval;
 pub use const_eval::{is_closed_expr, ConstOracle, IntLeafCollector, PosStep, RawConst, MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_SET_CARD};
+pub(in crate::optimize::phase) mod ir;
 pub(in crate::optimize::phase) mod lower;
 pub(in crate::optimize::phase) mod output;
+pub(in crate::optimize::phase) mod sort_check;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
@@ -228,29 +230,37 @@ pub(in crate::optimize::phase) fn fold_form_conj(forms: impl IntoIterator<Item =
 }
 
 /// Lower a slice of normalized state (`action = false`) or action (`action = true`)
+/// predicates into one conjoined [`ir::FormId`] in `ctx.ir`, defaulting to `Truth(true)`.
+pub(in crate::optimize::phase) fn lower_form_conj_ir(ctx: &mut lower::LowerCtx<'_>, es: &[Expr], action: bool) -> Option<ir::FormId> {
+    let forms: Vec<ir::FormId> =
+        es.iter().map(|e| if action { ctx.lower_action_pred_ir(e) } else { ctx.lower_form_ir(e, false) }).collect::<Option<_>>()?;
+    ctx.ir.fold_form_conj(forms)
+}
+
+/// Lower a slice of normalized state (`action = false`) or action (`action = true`)
 /// predicates into one conjoined `EquivRule.Form`, defaulting to `(Form.truth true)`.
 pub(in crate::optimize::phase) fn lower_form_conj(ctx: &mut lower::LowerCtx<'_>, es: &[Expr], action: bool) -> Option<String> {
-    let forms: Vec<String> =
-        es.iter().map(|e| if action { ctx.lower_action_pred(e) } else { ctx.lower_form(e, false) }).collect::<Option<_>>()?;
-    Some(fold_form_conj(forms))
+    let id = lower_form_conj_ir(ctx, es, action)?;
+    ctx.render_form_committed(id)
 }
 
 /// Lower `Init`, `Next`, and all five `CheckSpec` safety/admission predicate lists
-/// through one shared owner, routing state vs. action predicates uniformly.
+/// through one shared owner into [`output::SafetyFormIds`], routing state vs. action
+/// predicates uniformly.
 pub(in crate::optimize::phase) fn lower_safety_forms(
     ctx: &mut lower::LowerCtx<'_>,
     init_norm: &Expr,
     next_norm: &Expr,
     norm_spec: CheckSpec<'_>,
-) -> Option<output::OwnedForms> {
-    Some(output::OwnedForms {
-        init: ctx.lower_init_form(init_norm)?,
-        next: ctx.lower_form(next_norm, true)?,
-        obs: lower_form_conj(ctx, norm_spec.invariants, false)?,
-        init_obs: lower_form_conj(ctx, norm_spec.init_props, false)?,
-        constraint: lower_form_conj(ctx, norm_spec.constraints, false)?,
-        action_constraint: lower_form_conj(ctx, norm_spec.action_constraints, true)?,
-        action_obs: lower_form_conj(ctx, norm_spec.action_props, true)?,
+) -> Option<output::SafetyFormIds> {
+    Some(output::SafetyFormIds {
+        init: ctx.lower_init_form_ir(init_norm)?,
+        next: ctx.lower_form_ir(next_norm, true)?,
+        obs: lower_form_conj_ir(ctx, norm_spec.invariants, false)?,
+        init_obs: lower_form_conj_ir(ctx, norm_spec.init_props, false)?,
+        constraint: lower_form_conj_ir(ctx, norm_spec.constraints, false)?,
+        action_constraint: lower_form_conj_ir(ctx, norm_spec.action_constraints, true)?,
+        action_obs: lower_form_conj_ir(ctx, norm_spec.action_props, true)?,
         constrained: norm_spec.is_constrained(),
     })
 }
@@ -349,7 +359,7 @@ fn symmetry_certificate_inner(
     if let Some(plan) = init_plan {
         ctx.enable_partial_mode(plan);
     }
-    let owned_forms = lower_safety_forms(&mut ctx, &init_norm, &next_norm, norm_spec)?;
+    let form_ids = lower_safety_forms(&mut ctx, &init_norm, &next_norm, norm_spec)?;
 
     // Refuse if any group in the product is never referenced by the spec.
     let full_mask: GroupMask = ((1u32 << groups.len()) - 1) as GroupMask;
@@ -357,11 +367,10 @@ fn symmetry_certificate_inner(
         return None;
     }
 
-    let forms = owned_forms.as_forms();
     let open = if partial {
-        output::render_partial(program, &groups, &mut ctx, init, &forms, var_layouts.as_deref())?
+        output::render_partial(program, &groups, &mut ctx, init, &form_ids, var_layouts.as_deref())?
     } else {
-        output::render(program, &groups, &mut ctx, init, &forms, var_layouts.as_deref())?
+        output::render(program, &groups, &mut ctx, init, &form_ids, var_layouts.as_deref())?
     };
     let cert = norm.attach_const_subst(open)?;
     Some(CertifiedSymmetry { kind: super::ProofCertKind::EquivSymmetry, certificate: cert, var_layouts })
@@ -416,7 +425,7 @@ pub fn subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
     let has_int = groups.iter().any(|g| g.kind == SymGroupKind::Int);
     let var_layouts: Option<Vec<ScalarsetLayout>> = if has_int { Some(totality.extract_var_layouts()?) } else { None };
     let mut ctx = lower::LowerCtx::for_subgroup(program, &groups, &all_keys, &const_bindings, &totality, &generators, oracle);
-    let owned_forms = lower_safety_forms(&mut ctx, &init_norm, &next_norm, norm_spec)?;
+    let form_ids = lower_safety_forms(&mut ctx, &init_norm, &next_norm, norm_spec)?;
 
     // Refuse if any sort in the subgroup is never referenced by the spec.
     let full_mask: GroupMask = ((1u32 << groups.len()) - 1) as GroupMask;
@@ -424,8 +433,7 @@ pub fn subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
         return None;
     }
 
-    let forms = owned_forms.as_forms();
-    let open = output::render_subgroup(program, &groups, &generators, &mut ctx, init, &forms, var_layouts.as_deref())?;
+    let open = output::render_subgroup(program, &groups, &generators, &mut ctx, init, &form_ids, var_layouts.as_deref())?;
     let cert = norm.attach_const_subst(open)?;
     Some(CertifiedSymmetry { kind: super::ProofCertKind::SubgroupSymmetry, certificate: cert, var_layouts })
 }

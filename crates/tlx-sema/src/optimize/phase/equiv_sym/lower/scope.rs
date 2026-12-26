@@ -290,8 +290,8 @@ impl<'a> LowerCtx<'a> {
         let active_rec = self.active_rec.take();
         let mut guard =
             EmptyVarGuard { ctx: self, var_map, locals, check_env, used_groups, in_verified_quant, active_rec, committed: false };
-        let out = guard.ctx.lower_expr_rec(e, false, false)?;
-        let out = guard.ctx.commit_bytes(out)?;
+        let id = guard.ctx.lower_expr_rec(e, false, false)?;
+        let out = guard.ctx.render_expr_committed(id)?;
         guard.committed = true;
         Some(out)
     }
@@ -313,7 +313,8 @@ impl<'a> LowerCtx<'a> {
                         continue;
                     }
                     let dom = scope.lower_set_pred_rec(&b.set, allow_prime, false)?;
-                    doms.push(dom);
+                    let dom_str = scope.render_set_pred_committed(dom)?;
+                    doms.push(dom_str);
                     scope.bind_local(id, Some(&b.set));
                 }
             }

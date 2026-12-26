@@ -590,7 +590,7 @@ impl<'a> TotalityChecker<'a> {
                     if !self.apply_fact_checked(c, true, in_prime, &mut arm_env, steps) {
                         return false;
                     }
-                    if !arm_env.unreachable && !self.check_form(b, allow_prime, in_prime, &arm_env, steps) {
+                    if (!arm_env.unreachable || self.has_int_groups()) && !self.check_form(b, allow_prime, in_prime, &arm_env, steps) {
                         return false;
                     }
                     if !self.apply_fact_checked(c, false, in_prime, &mut rem_env, steps) {
@@ -598,7 +598,9 @@ impl<'a> TotalityChecker<'a> {
                     }
                 }
                 match other {
-                    Some(o) => rem_env.unreachable || self.check_form(o, allow_prime, in_prime, &rem_env, steps),
+                    Some(o) => {
+                        (!self.has_int_groups() && rem_env.unreachable) || self.check_form(o, allow_prime, in_prime, &rem_env, steps)
+                    }
                     None => !arms.is_empty() && rem_env.unreachable,
                 }
             }
@@ -870,12 +872,20 @@ impl<'a> TotalityChecker<'a> {
                 if !self.apply_fact_checked(cond, true, in_prime, &mut t_env, steps) {
                     return None;
                 }
-                let a = if t_env.unreachable { Shape::Bottom } else { self.check_expr(then, allow_prime, in_prime, &t_env, steps)? };
+                let a = if t_env.unreachable && !self.has_int_groups() {
+                    Shape::Bottom
+                } else {
+                    self.check_expr(then, allow_prime, in_prime, &t_env, steps)?
+                };
                 let mut e_env = env.clone();
                 if !self.apply_fact_checked(cond, false, in_prime, &mut e_env, steps) {
                     return None;
                 }
-                let b = if e_env.unreachable { Shape::Bottom } else { self.check_expr(els, allow_prime, in_prime, &e_env, steps)? };
+                let b = if e_env.unreachable && !self.has_int_groups() {
+                    Shape::Bottom
+                } else {
+                    self.check_expr(els, allow_prime, in_prime, &e_env, steps)?
+                };
                 let joined = join_shape(&a, &b);
                 if self.has_int_groups() && shape_contains_top(&joined) {
                     return None;
@@ -893,7 +903,7 @@ impl<'a> TotalityChecker<'a> {
                     if !self.apply_fact_checked(c, true, in_prime, &mut arm_env, steps) {
                         return None;
                     }
-                    if !arm_env.unreachable {
+                    if !arm_env.unreachable || self.has_int_groups() {
                         let s = self.check_expr(b, allow_prime, in_prime, &arm_env, steps)?;
                         acc = join_shape(&acc, &s);
                     }
@@ -903,7 +913,7 @@ impl<'a> TotalityChecker<'a> {
                 }
                 match other {
                     Some(o) => {
-                        if !rem_env.unreachable {
+                        if !rem_env.unreachable || self.has_int_groups() {
                             let s = self.check_expr(o, allow_prime, in_prime, &rem_env, steps)?;
                             acc = join_shape(&acc, &s);
                         }
