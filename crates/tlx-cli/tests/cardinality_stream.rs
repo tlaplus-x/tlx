@@ -872,3 +872,174 @@ fn choose_stream_errors_match_across_tiers() {
         }
     }
 }
+
+/// `ASSUME (CHOOSE x \in 1..411248002 : TRUE) = 1` (`tlc-006-repro`) plus
+/// runtime `Init`/`Next`/`Inv` covering negative/0-based intervals, non-trivial
+/// predicates, helper-wrapped intervals, dynamic boxed `Ty::Val` intervals in
+/// `CHOOSE` (closure executor `ValIter::Normalized`), and dynamic boxed
+/// `Ty::Val` intervals in `Stmt::ForEach` (mixed-mode native `MixedCx::elems`
+/// bailout + streaming fallback).
+const CHOOSE_INTERVAL_STREAM_SPEC: &str = r#"---- MODULE CardStreamChooseInterval ----
+EXTENDS Integers
+
+VARIABLE x
+
+Dom(n) == 0..n
+Pick(S, k) == CHOOSE z \in S : z > k
+
+ASSUME (CHOOSE y \in 1..411248002 : TRUE) = 1
+
+Init == x = (CHOOSE i \in 1..411248002 : i > 10)
+
+Next ==
+    IF x = 11 THEN
+        x' = (CHOOSE i \in 1..411248002 : i > 11)
+    ELSE
+        x' = x
+
+Inv ==
+    /\ (CHOOSE i \in -500000000..500000000 : i >= -499999995) = -499999995
+    /\ (CHOOSE i \in 1..411248002 : i * i > 100) = 11
+    /\ Pick(Dom(411248002), x) = x + 1
+    /\ (LET S == IF x = 11 THEN 0..411248002 ELSE {"a"}
+        IN CHOOSE y \in S : IF x = 11 THEN y = 3 ELSE y = "a") = IF x = 11 THEN 3 ELSE "a"
+    /\ ENABLED (LET S == IF x = 11 THEN 0..411248002 ELSE {"a"}
+        IN \E y \in S : (IF x = 11 THEN y = 3 ELSE y = "a") /\ x' = 12)
+====
+"#;
+
+const CHOOSE_INTERVAL_TUPLE_SPEC: &str = r#"---- MODULE CardStreamChooseIntervalTuple ----
+EXTENDS Integers
+
+VARIABLE x
+
+Init == x = 1
+Next == IF x = 1 THEN x' = 2 ELSE x' = x
+Inv == (CHOOSE <<a, b>> \in 1..411248002 : TRUE) = <<x, x>>
+====
+"#;
+
+const CHOOSE_INTERVAL_EMPTY_SPEC: &str = r#"---- MODULE CardStreamChooseIntervalEmpty ----
+EXTENDS Integers
+
+VARIABLE x
+
+Init == x = 1
+Next == IF x = 1 THEN x' = 2 ELSE x' = x
+Inv == (CHOOSE i \in 10..5 : TRUE) = x
+====
+"#;
+
+const CHOOSE_INTERVAL_OVERFLOW_ASSUME_SPEC: &str = r#"---- MODULE CardStreamChooseIntervalOverflowAssume ----
+EXTENDS Integers
+
+VARIABLE x
+
+ASSUME (CHOOSE i \in 0..2147483647 : TRUE) = 0
+
+Init == x = 0
+Next == x' = x
+Inv == x = 0
+====
+"#;
+
+const CHOOSE_INTERVAL_OVERFLOW_INV_SPEC: &str = r#"---- MODULE CardStreamChooseIntervalOverflowInv ----
+EXTENDS Integers
+
+VARIABLE x
+
+Init == x = 1
+Next == IF x = 1 THEN x' = 2 ELSE x' = x
+Inv == x = 1 \/ (CHOOSE i \in 0..2147483647 : TRUE) = 0
+====
+"#;
+
+const CHOOSE_INTERVAL_CUP_LIMIT_SPEC: &str = r#"---- MODULE CardStreamChooseIntervalCupLimit ----
+EXTENDS Integers
+
+VARIABLE x
+
+Init == x = 1
+Next == IF x = 1 THEN x' = 2 ELSE x' = x
+Inv == (CHOOSE i \in (1..2000000) \cup {} : TRUE) = x
+====
+"#;
+
+const CHOOSE_INTERVAL_FILTER_LIMIT_SPEC: &str = r#"---- MODULE CardStreamChooseIntervalFilterLimit ----
+EXTENDS Integers
+
+VARIABLE x
+
+Init == x = 1
+Next == IF x = 1 THEN x' = 2 ELSE x' = x
+Inv == (CHOOSE i \in {j \in 1..2000000 : TRUE} : TRUE) = x
+====
+"#;
+
+#[test]
+fn choose_streams_normalized_intervals_across_tiers() {
+    let dir = tlx_testkit::TempDir::with_spec("card_stream_choose_interval", CHOOSE_INTERVAL_STREAM_SPEC, CFG);
+    let (code, plain) = run(&dir, "CardStreamChooseInterval.tla", true, &[], &[]);
+    assert_eq!(code, 0, "{plain}");
+    assert_eq!(
+        counts(&plain),
+        ["3 states generated, 2 distinct states found, 0 states left on queue.", "The depth of the complete state graph search is 2."]
+    );
+    for (default_tier, args) in [(false, &[][..]), (true, &["-interp"][..]), (true, &["-compile"][..])] {
+        let (code, out) = run(&dir, "CardStreamChooseInterval.tla", default_tier, args, &[]);
+        assert_eq!((code, counts(&out)), (0, counts(&plain)), "default_tier={default_tier} {args:?}:\n{out}");
+    }
+    for env in PARANOID_MODES {
+        let (code, out) = run(&dir, "CardStreamChooseInterval.tla", true, &["-compile"], env);
+        assert_eq!((code, counts(&out)), (0, counts(&plain)), "{env:?}:\n{out}");
+    }
+}
+
+#[test]
+fn choose_interval_errors_match_across_tiers() {
+    let cases = [
+        ("card_stream_choose_iv_tuple", "CardStreamChooseIntervalTuple.tla", CHOOSE_INTERVAL_TUPLE_SPEC, 75, "non-tuple"),
+        ("card_stream_choose_iv_empty", "CardStreamChooseIntervalEmpty.tla", CHOOSE_INTERVAL_EMPTY_SPEC, 75, "no element of S satisfied P"),
+        (
+            "card_stream_choose_iv_ovf_assume",
+            "CardStreamChooseIntervalOverflowAssume.tla",
+            CHOOSE_INTERVAL_OVERFLOW_ASSUME_SPEC,
+            10,
+            "maximum representable size",
+        ),
+        (
+            "card_stream_choose_iv_ovf_inv",
+            "CardStreamChooseIntervalOverflowInv.tla",
+            CHOOSE_INTERVAL_OVERFLOW_INV_SPEC,
+            76,
+            "maximum representable size",
+        ),
+        (
+            "card_stream_choose_iv_cup_limit",
+            "CardStreamChooseIntervalCupLimit.tla",
+            CHOOSE_INTERVAL_CUP_LIMIT_SPEC,
+            75,
+            "Attempted to construct a set with too many elements (>1000000)",
+        ),
+        (
+            "card_stream_choose_iv_filter_limit",
+            "CardStreamChooseIntervalFilterLimit.tla",
+            CHOOSE_INTERVAL_FILTER_LIMIT_SPEC,
+            75,
+            "Attempted to construct a set with too many elements (>1000000)",
+        ),
+    ];
+    for (tag, file, spec, want_code, needle) in cases {
+        let dir = tlx_testkit::TempDir::with_spec(tag, spec, CFG);
+        for (default_tier, args) in [(false, &[][..]), (true, &[][..]), (true, &["-interp"][..]), (true, &["-compile"][..])] {
+            let (code, out) = run(&dir, file, default_tier, args, &[]);
+            assert_eq!(code, want_code, "{file} default_tier={default_tier} {args:?}:\n{out}");
+            assert!(out.contains(needle), "{file} default_tier={default_tier} {args:?}:\n{out}");
+        }
+        for env in PARANOID_MODES {
+            let (code, out) = run(&dir, file, true, &["-compile"], env);
+            assert_eq!(code, want_code, "{file} {env:?}:\n{out}");
+            assert!(out.contains(needle), "{file} {env:?}:\n{out}");
+        }
+    }
+}

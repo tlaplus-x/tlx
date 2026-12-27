@@ -289,21 +289,22 @@ pub struct MixedCx {
     pub last_error: Option<String>,
 }
 
-/// Maximum element count of a streaming set domain (`SUBSET S`, `kSubset(k, S)`)
-/// that batch compiled execution (mixed-mode `h->elems` and IR closure
-/// action/Init batches) materializes or buffers inline. Larger or statically
-/// unsized streaming domains bail out so the caller delegates to the streaming
-/// interpreter (`InterpModel`), which applies `exists_subset` pruning and
-/// streams successors directly into the worker sink in O(1) memory.
+/// Maximum element count of a streamable set domain (`SUBSET S`,
+/// `kSubset(k, S)`, or `Value::Interval`) that batch compiled execution
+/// (mixed-mode `h->elems` and IR closure action/Init batches) materializes or
+/// buffers inline. Larger or statically unsized/overflowing domains bail out so
+/// the caller delegates to the streaming closure executor or interpreter
+/// (`InterpModel`), which applies `exists_subset` pruning and streams in O(1)
+/// memory.
 pub const INLINE_STREAM_CAP: i64 = 256;
 
-/// Whether `s` is a streaming set domain (`SUBSET S`, `kSubset(k, S)`) whose
-/// size exceeds [`INLINE_STREAM_CAP`] (or is statically unknown/overflowing), so
-/// inline batch execution must bail out to the streaming interpreter.
+/// Whether `s` is a streamable set domain ([`ops::can_stream_normalized`]:
+/// `Value::Interval`, `SUBSET S`, or `kSubset(k, S)`) whose size exceeds
+/// [`INLINE_STREAM_CAP`] (or is statically unknown/overflowing), so inline
+/// batch execution must bail out to the streaming executor / interpreter.
 #[inline]
 pub fn exceeds_inline_stream_cap(s: &Value) -> bool {
-    ops::bound_kind(s) == ops::BoundKind::Stream
-        && !matches!(ops::size_fact(s), ops::SizeFact::Known(n) if (0..=INLINE_STREAM_CAP).contains(&n))
+    ops::can_stream_normalized(s) && !matches!(ops::size_fact(s), ops::SizeFact::Known(n) if (0..=INLINE_STREAM_CAP).contains(&n))
 }
 
 /// Whether the number of subsets of an `n`-element base with cardinalities in
@@ -369,9 +370,10 @@ impl MixedCx {
 
     /// `host->elems`: push the elements of set handle `set`; returns the
     /// handle of the first one and their number. Refuses overflowing domains
-    /// and streaming domains (`SUBSET S`, `kSubset(k, S)`) above
-    /// [`INLINE_STREAM_CAP`] (or with statically unknown size) in O(1) memory
-    /// so the caller falls back to the streaming interpreter.
+    /// and streamable domains (`Value::Interval`, `SUBSET S`, `kSubset(k, S)`)
+    /// above [`INLINE_STREAM_CAP`] (or with statically unknown/overflowing
+    /// size) in O(1) memory so the caller falls back to the streaming executor
+    /// / interpreter.
     pub(crate) fn elems(&mut self, set: u64, sorted: bool) -> Result<(u64, u64), RegionError> {
         let s = self.arena.get(set);
         if exceeds_inline_stream_cap(s) {
@@ -530,7 +532,19 @@ mod tests {
         let (_, n) = cx.elems(small_ksub, false).expect("kSubset(2, 1..10) fits inline cap");
         assert_eq!(n, 45);
 
-        // Streaming domains above INLINE_STREAM_CAP, overflowing, or unknown-size,
+        // Empty and small intervals (<= INLINE_STREAM_CAP) run inline in both modes.
+        for (lo, hi, want) in [(5, 1, 0u64), (1, 1, 1), (-5, 5, 11), (1, INLINE_STREAM_CAP, INLINE_STREAM_CAP as u64)] {
+            for sorted in [false, true] {
+                cx.end_call();
+                let iv = Value::Interval(lo, hi);
+                assert!(!exceeds_inline_stream_cap(&iv), "{lo}..{hi} must fit inline cap");
+                let h = cx.push(iv);
+                let (_, n) = cx.elems(h, sorted).expect("small/empty interval fits inline cap");
+                assert_eq!(n, want);
+            }
+        }
+
+        // Streamable domains above INLINE_STREAM_CAP, overflowing, or unknown-size,
         // and overflowing non-streaming domains bail out with zero arena allocations.
         let refused = [
             Value::LazySet(Arc::new(LazySet::Subset(Value::Interval(1, 9)))),
@@ -539,14 +553,20 @@ mod tests {
             Value::LazySet(Arc::new(LazySet::Subset(Value::LazySet(Arc::new(LazySet::Nat))))),
             Value::LazySet(Arc::new(LazySet::KSubset(13, Value::Interval(1, 27)))),
             Value::LazySet(Arc::new(LazySet::FcnSet(Value::Interval(1, 100), Value::Interval(1, 100)))),
+            Value::Interval(1, INLINE_STREAM_CAP + 1),
+            Value::Interval(1, 411_248_002),
+            Value::Interval(-500_000_000, 500_000_000),
+            Value::Interval(0, i64::from(i32::MAX)),
         ];
         for (idx, val) in refused.into_iter().enumerate() {
-            cx.end_call();
-            let h = cx.push(val);
-            let live_before = cx.live_values();
-            let err = cx.elems(h, false).expect_err(&format!("case {idx} must bail out"));
-            assert!(!err.0.is_empty());
-            assert_eq!(cx.live_values(), live_before, "case {idx} must not allocate into the arena");
+            for sorted in [false, true] {
+                cx.end_call();
+                let h = cx.push(val.clone());
+                let live_before = cx.live_values();
+                let err = cx.elems(h, sorted).expect_err(&format!("case {idx} (sorted={sorted}) must bail out"));
+                assert!(!err.0.is_empty());
+                assert_eq!(cx.live_values(), live_before, "case {idx} (sorted={sorted}) must not allocate into the arena");
+            }
         }
     }
 

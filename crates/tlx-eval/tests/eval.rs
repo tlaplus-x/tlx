@@ -1324,3 +1324,63 @@ CheckInnerLetQuantGuardEffect ==
         }
     }
 }
+
+#[test]
+fn choose_streams_normalized_intervals() {
+    let body = "\
+EXTENDS Integers\n\
+Dom(n) == 0..n\n\
+Pick(S, k) == CHOOSE z \\in S : z > k\n\
+ReproTrue == CHOOSE x \\in 1..411248002 : TRUE\n\
+PickGt10 == CHOOSE i \\in 1..411248002 : i > 10\n\
+PickNeg == CHOOSE i \\in -500000000..500000000 : i >= -499999995\n\
+PickSq == CHOOSE i \\in 1..411248002 : i * i > 100\n\
+PickHelper == Pick(Dom(411248002), 5)\n\
+PickShortCircuit == CHOOSE i \\in 1..411248002 : IF i = 3 THEN TRUE ELSE IF i < 3 THEN FALSE ELSE (1 \\div 0 = 0)\n\
+PickMaxValid == CHOOSE x \\in 1..2147483647 : TRUE\n\
+PickEmpty == CHOOSE x \\in 10..5 : TRUE\n\
+PickOverflow == CHOOSE x \\in 0..2147483647 : TRUE\n\
+PickTuple == CHOOSE <<a, b>> \\in 1..411248002 : TRUE\n\
+PickCupLimit == CHOOSE x \\in (1..2000000) \\cup {} : TRUE\n\
+PickFilterLimit == CHOOSE x \\in {i \\in 1..2000000 : TRUE} : TRUE\n\
+PickFar == CHOOSE i \\in 1..411248002 : i > 1000\n";
+    let (_dir, path) = write_spec("ChooseInterval", body);
+    for paranoid in [false, true] {
+        let prog = Program::load(&path, &[]).unwrap_or_else(|e| panic!("{e:?}"));
+        let mut ip = Interp::new(prog, Default::default()).unwrap_or_else(|e| panic!("{e}"));
+        Arc::get_mut(&mut ip).unwrap().set_paranoid(paranoid);
+        let eval_def = |name: &str| {
+            let d = ip.root_def(name).unwrap();
+            let e = tlx_sema::hir::Expr::new(ExprKind::Apply { op: OpRef::Def(d), args: vec![] }, Default::default());
+            ip.eval(&e, &Env::default(), &Ctx::NONE)
+        };
+        for (name, want) in [
+            ("ReproTrue", "1"),
+            ("PickGt10", "11"),
+            ("PickNeg", "-499999995"),
+            ("PickSq", "11"),
+            ("PickHelper", "6"),
+            ("PickShortCircuit", "3"),
+            ("PickMaxValid", "1"),
+        ] {
+            let got = eval_def(name).unwrap_or_else(|e| panic!("{name} (paranoid={paranoid}): {e}"));
+            assert_eq!(got.to_string(), want, "{name} (paranoid={paranoid})");
+        }
+        for (name, needle) in [
+            ("PickEmpty", "no element of S satisfied P"),
+            ("PickOverflow", "maximum representable size"),
+            ("PickTuple", "non-tuple"),
+            ("PickCupLimit", "Attempted to construct a set with too many elements (>1000000)"),
+            ("PickFilterLimit", "Attempted to construct a set with too many elements (>1000000)"),
+        ] {
+            let err = eval_def(name).expect_err(&format!("{name} (paranoid={paranoid}) must fail"));
+            assert!(err.to_string().contains(needle), "{name} (paranoid={paranoid}): {err}");
+        }
+        // Fuel accounting stops unbounded interval scans deterministically while
+        // allowing early-witness picks within the same budget.
+        let ok = ip.with_eval_fuel(100, || eval_def("PickShortCircuit")).unwrap();
+        assert_eq!(ok.to_string(), "3", "budgeted PickShortCircuit (paranoid={paranoid})");
+        let exhausted = ip.with_eval_fuel(100, || eval_def("PickFar")).expect_err("PickFar must hit eval fuel");
+        assert!(exhausted.is_fuel_exhausted(), "PickFar (paranoid={paranoid}): {exhausted}");
+    }
+}

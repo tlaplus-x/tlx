@@ -614,6 +614,20 @@ pub fn streams_normalized(s: &Value) -> bool {
     matches!(s, Value::LazySet(l) if matches!(**l, LazySet::Subset(_) | LazySet::KSubset(..)))
 }
 
+/// Whether `s` can be streamed in TLC's normalized order via
+/// [`for_each_enumerated`] without materializing a `Vec<Value>`:
+/// `Value::Interval(..)` (already canonically ordered `lo..=hi`, enforcing
+/// `interval_len` `i32::MAX` overflow parity upfront) and `SUBSET S` /
+/// `kSubset(k, S)` ([`streams_normalized`]).
+///
+/// Unlike [`streams_normalized`], this includes intervals so `CHOOSE` and
+/// `ValIter::Normalized` avoid `O(n)` allocations while keeping [`bound_kind`]
+/// (`BoundKind::Share` for intervals) and [`materializes_under_growth_limit`]
+/// unchanged.
+pub fn can_stream_normalized(s: &Value) -> bool {
+    matches!(s, Value::Interval(..)) || streams_normalized(s)
+}
+
 /// Whether `enumerate(s)` materializes `s` into a growing vector subject to
 /// [`crate::limits::growth_limit`] (TLC's `ValueVec` growth check).
 /// `Value::Set` and `Value::Interval` are already sized, `SUBSET`/`kSubset`
