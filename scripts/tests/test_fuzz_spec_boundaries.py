@@ -8,15 +8,18 @@ from pathlib import Path
 import sys
 import subprocess
 import random
+import re
 import shutil
 import tempfile
 import time
 import unittest
 import ast
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import fuzz_spec as fs
 import tracecheck
+from modelcheck.fuzz_expr import hetero as fx_hetero
 from modelcheck.fuzz_spec import (artifacts, model as fs_model,
                                   generation as fs_generation, judgment as fs_judgment,
                                   minimization as fs_minimization, render as fs_render,
@@ -108,9 +111,9 @@ def digest(parts):
 class SeededReceipts(unittest.TestCase):
     def test_seed_render_bytes(self):
         expected = {
-            1: "6af4f30f8f95f9fd83debdb513fe2cc94ba7de3fe7ee16339cc5dd903273fb43",
-            17: "f9897e695803b276f5bdad25ba580d560fc3800cb3ca3ffc214a530512b39cad",
-            2026: "a1968089d16fe47082070717213499319c1d359c3d5912f9c967dc842669365d",
+            1: "7ca607358a0f13f49fb78b94cc1c8c88544decf0c4720d5360307f9e74e9ee8e",
+            17: "0b117990d83025caade19d4c4f4e312bd99e2e98e3ba63fff472a5c4ea0581df",
+            2026: "886916d8fe259a51a499dad084ed14e0fa58aa824e1f594cc7fbec5b844a1e3a",
         }
         for seed, want in expected.items():
             with self.subTest(seed=seed):
@@ -119,9 +122,9 @@ class SeededReceipts(unittest.TestCase):
 
     def test_minimization_candidate_bytes_and_order(self):
         expected = (
-            (6, 3, 67, "764cbda2715777f52f483ad0cb0fe02b3142793dec15eba31541509ccdc2ad01"),
-            (9, 6, 35, "4f6ff5ce51b2fa7e61307bbfffaa4bf1f4575648d44501a48e641beb9be01127"),
-            (21, 10, 43, "9e86592aad2845d761af5247531e483799e5617ed43560dbba8217c2899d1fd2"),
+            (6, 3, 68, "e21ead4285272fdd4f8b38fd44b9a44f92ddd9ae6fe8bfb83908aaaba8c38f92"),
+            (9, 6, 20, "48061343a3a9f4700643136ac202850153f3396c551319955d2cea6485b81168"),
+            (21, 10, 22, "539cc476b859fd29fa792fac61a428deb0a3b1679f7fa771cfb007b8cfa67aa1"),
         )
         for seed, index, count, want in expected:
             with self.subTest(seed=seed, index=index):
@@ -139,8 +142,261 @@ class SeededReceipts(unittest.TestCase):
         shrinker = Accept(None, {"mode": "interp", "diffs": ["distinct"]}, fs_generation.SpecGen(21, 10).spec(),
                           "/nonexistent", time.time() + 60)
         small = shrinker.run()
-        self.assertEqual((shrinker.tries, fs_minimization.spec_size(small)), (8, 675))
-        self.assertEqual(digest(fs_render.render(small)), "752b753b9d2d17c6f9670295ae1e5f766e23995edf4733f06b6ddfb1843dde95")
+        self.assertEqual((shrinker.tries, fs_minimization.spec_size(small)), (8, 609))
+        self.assertEqual(digest(fs_render.render(small)), "269b04b173bb0f19bad3a66d903d0dce41a010596a9b3338d0d8214d9ad1606e")
+
+
+class Stage2GeneratorCoverage(unittest.TestCase):
+    """Value invariants on adversarial probes and the new generator slices."""
+
+    def probe_specs(self, n=1400, seed=17):
+        found = {}
+        for i in range(n):
+            s = fs_generation.SpecGen(seed, i).spec()
+            for family in ("keep_lazy_defer", "totality_and_hoist", "value_parity"):
+                variant = s.features.get(family)
+                if variant:
+                    found.setdefault(f"{family}:{variant}", s)
+                    break
+        return found
+
+    def test_non_erroring_adversarial_probes_attach_value_invariants(self):
+        found = self.probe_specs()
+        expected = {}
+        for family, variants in (
+                ("keep_lazy_defer", fx_hetero.KEEP_LAZY_VARIANTS),
+                ("totality_and_hoist", fx_hetero.TOTALITY_VARIANTS),
+                ("value_parity", fx_hetero.VALUE_PARITY_VARIANTS)):
+            for variant in variants:
+                tag = f"{family}:{variant}"
+                value = fx_hetero.probe_expected(SimpleNamespace(tag=tag, ty=("bool",)))
+                if value is not None:
+                    expected[tag] = value
+        self.assertEqual(set(expected), set(fx_hetero._PROBE_EXPECTED))
+        for tag in expected:
+            self.assertIn(tag, found)
+        for tag, spec in found.items():
+            tla, _ = fs_render.render(spec)
+            if tag in expected:
+                self.assertTrue(spec.invariants, tag)
+                name, inv = spec.invariants[0]
+                self.assertEqual(name, "Inv1", tag)
+                text = inv.render()
+                self.assertIn("r = ", text, tag)
+                self.assertIn(expected[tag].render(), text, tag)
+                self.assertIn(f"Inv1 == {text}", tla, tag)
+            else:
+                self.assertFalse(any(name == "Inv1" for name, _ in spec.invariants), tag)
+
+    def test_keep_lazy_lifted_specs_thread_v0_into_the_tested_call(self):
+        keep = {tag: s for tag, s in self.probe_specs().items()
+                if tag.startswith("keep_lazy_defer:")}
+        for tag, spec in keep.items():
+            tla, _ = fs_render.render(spec)
+            self.assertIn("v0", dict(spec.vars), tag)
+            update = next(line for line in tla.splitlines() if "r' =" in line)
+            self.assertIn("v0", update, tag)
+        rec = fs_render.render(keep["keep_lazy_defer:rec_receiver"])[0]
+        self.assertIn("v0 = 7", rec)
+        self.assertIn('(R(v0))["b"]', rec)
+        div = fs_render.render(keep["keep_lazy_defer:div_receiver"])[0]
+        self.assertIn("v0 = [k \\in {1, 2} |-> k]", div)
+        self.assertIn("Wrap(v0, 1 \\div 0)", div)
+
+    def test_unpinned_scalarset_slice_is_pin_free_and_deterministic(self):
+        self.assertFalse(fs_generation.SpecGen(0, 0).spec().unpinned_scalarset)
+        for seed in range(0, 201):
+            kinds = set()
+            for index in (2, 6, 10):
+                spec = fs_generation.SpecGen(seed, index).spec()
+                self.assertTrue(spec.unpinned_scalarset)
+                self.assertIn("unpinned_scalarset", fs_render.features(spec))
+                kind = spec.features["unpinned_scalarset"]
+                kinds.add(kind)
+                tla, cfg = fs_render.render(spec)
+                self.assertEqual(cfg.splitlines()[0], {
+                    "model": "CONSTANTS SetC = {m1, m2}" if spec.consts[0][2] == "{m1, m2}"
+                    else "CONSTANTS SetC = {m1, m2, m3}",
+                    "str": 'CONSTANTS SetC = {"k1", "k2"}',
+                    "int": "CONSTANTS SetC = {1, 2}",
+                }[kind], (seed, index))
+                self.assertNotRegex(cfg, r"\bm[123]\s*=", (seed, index))
+                self.assertNotRegex(cfg, r"(?m)^CONSTANTS?\s+m[123]\b", (seed, index))
+                self.assertNotRegex(tla, r"\bm[123]\b", (seed, index))
+                self.assertIn("CONSTANTS SetC", tla)
+                self.assertIn("SetC", tla)
+                self.assertIn("\\in SetC", tla)
+                again = fs_generation.SpecGen(seed, index).spec()
+                self.assertEqual(fs_render.render(again), fs_render.render(spec))
+            self.assertEqual(kinds, {"model", "str", "int"}, seed)
+
+    def walk_node(self, node):
+        yield node
+        for kid in node.kids:
+            yield from self.walk_node(kid)
+
+    def test_wrap_action_formals_and_state_dependent_call_sites(self):
+        valid_calls, invalid_calls = 0, 0
+        primed_formals = unchanged_formals = distinct_updates = 0
+        for seed in range(0, 201):
+            for index in range(0, 12):
+                spec = fs_generation.SpecGen(seed, index).spec()
+                states = {v for v, _ in spec.vars}
+                for action in spec.actions:
+                    if not action.fn_app:
+                        continue
+                    fn = action.fn_app
+                    binders = fn[1] if fn[0] == "inline" else fn[2]
+                    names = re.findall(r"[A-Za-z_][A-Za-z0-9_]*", binders)
+                    if fn[0] == "named":
+                        body = fs_render.fn_def(spec, action).split("==", 1)[1]
+                    else:
+                        body = fs_render.render_action(spec, action).split("|->", 1)[1]
+                    for name in names:
+                        self.assertRegex(body, rf"\b{re.escape(name)}\b", (spec.name, action.name))
+                    if re.search(rf"\b{re.escape(names[0])}'", body):
+                        primed_formals += 1
+                    for none in re.findall(r"UNCHANGED <<([^>]*)>>", body):
+                        if any(re.search(rf"\b{re.escape(name)}\b", none) for name in names):
+                            unchanged_formals += 1
+                            break
+                    for _, node in action.updates.values():
+                        for child in self.walk_node(node):
+                            if child.parts and child.parts[0] == "(IF " and len(child.kids) == 3:
+                                cond = child.kids[0].render()
+                                if any(re.search(rf"\b{re.escape(name)}\b", cond) for name in names):
+                                    self.assertNotEqual(child.kids[1].render(), child.kids[2].render(),
+                                                        (spec.name, action.name, cond))
+                                    distinct_updates += 1
+                    args = fn[-1]
+                    if all(not arg.free for arg in args):
+                        invalid_calls += 1
+                        self.assertIn(tuple(arg.render() for arg in args), {
+                            ("3",), ("m3",), ("1", "3"), ("<<1, 2, 3>>",)})
+                    else:
+                        valid_calls += 1
+                        for arg in args:
+                            self.assertTrue(arg.free & states, (spec.name, action.name, arg.render()))
+                        if not spec.features.get("higher_order_override"):
+                            self.assertIn("ENABLED (", " ".join(arg.render() for arg in args))
+        self.assertGreater(valid_calls, 0)
+        self.assertGreater(invalid_calls, 0)
+        self.assertGreater(primed_formals, 0)
+        self.assertGreater(unchanged_formals, 0)
+        self.assertGreater(distinct_updates, 0)
+
+    def test_wrap_formals_select_observable_distinct_outcomes(self):
+        spec = fs_generation.SpecGen(0, 9).spec()
+        tla, _ = fs_render.render(spec)
+        self.assertIn("[b \\in SUBSET (-3..3) |-> st' = (IF st = {} THEN {1} ELSE {})", tla)
+        self.assertIn("n' = (IF b' = b THEN 1 ELSE 2)", tla)
+        self.assertIn("n' = (IF UNCHANGED <<b>> THEN (IF b = {} THEN 1 ELSE 2) ELSE 0)", tla)
+        self.assertIn("])[st]", tla)
+        # The formal's shifted read selects 1 vs 2, and the UNCHANGED formal
+        # selects 1/2 vs 0, with the varying argument st.
+        self.assertIn("st = {1, 2}", tla)
+        self.assertIn("IF st = {} THEN {1} ELSE {}", tla)
+
+    def test_unpinned_symmetry_variants_emit_coupled_and_fresh_allocator_specs(self):
+        found = {}
+        for seed in range(0, 6):
+            for index in (11, 35, 59):
+                spec = fs_generation.SpecGen(seed, index).spec()
+                variant = spec.features.get("symmetry_variant")
+                if variant:
+                    found.setdefault(variant, (spec, *fs_render.render(spec)))
+        self.assertEqual(set(found), {"coupled", "freshalloc"})
+        coupled, ctla, ccfg = found["coupled"]
+        self.assertIn("Rel == c1 :> k1 @@ c2 :> k2", ctla)
+        self.assertIn("CONSTANTS SetC = {c1, c2}", ccfg)
+        self.assertIn("SetK = {k1, k2}", ccfg)
+        self.assertIn("owned' = [owned EXCEPT ![c] = @ \\cup {Rel[c]}]", ctla)
+        self.assertNotRegex(ctla, r"\bm[123]\b")
+        self.assertNotRegex(ccfg, r"\bm[123]\s*=")
+        fresh, ftla, fcfg = found["freshalloc"]
+        self.assertIn("HashOf(v) == IF \\E h \\in SetC : tbl[h] = v", ftla)
+        self.assertIn("ELSE CHOOSE h \\in SetC : tbl[h] = Empty", ftla)
+        self.assertIn("Init ==", ftla)
+        self.assertIn("tbl = [h \\in SetC |-> Empty]", ftla)
+        self.assertIn("CONSTANTS SetC = {h1, h2, h3} Empty = Empty Token = Token", fcfg)
+        self.assertNotRegex(ftla, r"\bm[123]\b")
+        self.assertNotRegex(fcfg, r"\bm[123]\s*=")
+        for spec in (coupled, fresh):
+            again = fs_generation.SpecGen(int(spec.name.split("_")[0][1:]),
+                                         int(spec.name.split("_")[1])).spec()
+            self.assertEqual(fs_render.render(again), fs_render.render(spec))
+
+    def test_representative_certificates_match_autosym_fixture_kinds(self):
+        binary = _engine_binary()
+        if binary is None:
+            self.skipTest("tlx binary unavailable")
+        coupled = next(fs_generation.SpecGen(seed, index).spec()
+                       for seed in range(0, 12) for index in (11, 35, 59)
+                       if fs_generation.SpecGen(seed, index).spec().features.get("symmetry_variant") == "coupled")
+        fresh = next(fs_generation.SpecGen(seed, index).spec()
+                     for seed in range(0, 12) for index in (11, 35, 59)
+                     if fs_generation.SpecGen(seed, index).spec().features.get("symmetry_variant") == "freshalloc")
+        expectations = (
+            (coupled, "Aut(SetC, SetK; order 2)", "GeneratedSubgroupSymmetry"),
+            (fresh, "Permutations(SetC)", "GeneratedFreshAllocSymmetry"),
+        )
+        for spec, group, namespace in expectations:
+            with self.subTest(variant=spec.features["symmetry_variant"]), tempfile.TemporaryDirectory() as work:
+                fs_render.write_spec(work, spec)
+                proofdir = os.path.join(work, "proofs")
+                env = {**os.environ, "NO_COLOR": "1"}
+                p = subprocess.run(
+                    [binary, "check", spec.name + ".tla", "-interp", "-stats",
+                     "-proofdir", proofdir],
+                    cwd=work, env=env, capture_output=True, text=True, timeout=60)
+                out = p.stdout + p.stderr
+                self.assertEqual(p.returncode, 0, out)
+                self.assertIn(f"Optimizations: symmetry {group}", out)
+                self.assertIn("certificate generated", out)
+                self.assertIn("(symmetry-reduced)", out)
+                lean = []
+                for root, _, files in os.walk(proofdir):
+                    lean += [os.path.join(root, f) for f in files if f.endswith(".lean")]
+                self.assertTrue(lean, out)
+                source = Path(lean[0]).read_text()
+                self.assertIn(f"namespace TlxOptimization.{namespace}", source)
+
+    def test_recent_spec_templates_cover_optimization_surfaces(self):
+        for seed in range(0, 201):
+            for index in (3, 5, 9):
+                spec = fs_generation.SpecGen(seed, index).spec()
+                tla, cfg = fs_render.render(spec)
+                if index == 3:
+                    self.assertTrue(spec.features.get("guarded_disjunction"))
+                    guard = spec.actions[0].guards[0].render()
+                    self.assertTrue(guard.startswith("(((") and ") \\/ (" in guard
+                                    and ")) /\\ " in guard, guard)
+                elif index == 5:
+                    self.assertTrue(spec.features.get("conjunctive_fairness"))
+                    self.assertIn("WF_vars((A1 \\/ A2) /\\ ", tla)
+                    self.assertIn("Fair ==", tla)
+                else:
+                    self.assertTrue(spec.features.get("higher_order_override"))
+                    self.assertIn("Apply(F(_), x) == F(x)", tla)
+                    self.assertIn("Apply(Op, n)", tla)
+                    self.assertIn("CONSTANTS m1, m2, m3, Op(_)", tla)
+                    self.assertIn("CONSTANT Op <- OpImpl", cfg)
+                    self.assertIn("OpImpl(x) == x + 1", tla)
+                    self.assertIn("RECURSIVE Build(_)", tla)
+                    self.assertIn("LET x == CHOOSE y \\in T : TRUE IN <<G(x)>> \\o Build(T \\ {x})", tla)
+                    self.assertIn("Extremum(S) == CHOOSE x \\in S : \\A y \\in S : x >= y", tla)
+                    self.assertIn("SubsetWitness(S) == \\E x \\in SUBSET {e \\in S : e # 0}", tla)
+                    self.assertIn("SubsetComplement(T) == \\E x \\in SUBSET {e \\in {1, 2, 3} : e # 0}", tla)
+                    self.assertIn("MultiMap(S, T) == {x + y : x \\in S, y \\in T}", tla)
+                    self.assertIn("MultiUnion(S, T) == UNION {{x + y} : x \\in S, y \\in T}", tla)
+                    self.assertIn("MultiFn(S, T) == [x \\in S, y \\in T |-> x + y]", tla)
+                    self.assertIn("TupleBind(P) == \\E <<x, y>> \\in ((1..2) \\X (1..2))", tla)
+                    self.assertIn("WF_vars((A1 \\/ A2) /\\ (st = st))", tla)
+                    self.assertIn("Live == <>(n <= 3)", tla)
+                    self.assertIn("IF b' = b THEN 1 ELSE 2", tla)
+                    self.assertIn("IF UNCHANGED <<b>> THEN (IF b = {} THEN 1 ELSE 2) ELSE 0", tla)
+                    again = fs_generation.SpecGen(seed, index).spec()
+                    self.assertEqual(fs_render.render(again), (tla, cfg))
 
 
 class ExecutionFixtures(unittest.TestCase):

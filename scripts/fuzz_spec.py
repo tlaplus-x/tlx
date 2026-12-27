@@ -25,7 +25,13 @@ variables (and parameters, and earlier primed variables) in scope. Every
 variable's update is guarded by `OkV(v')`, a membership predicate of its
 bounded shape, so that every state space is finite; specs whose tlx
 interpreter run exceeds a few seconds or whose TLC run times out are
-discarded ("too big").
+discarded ("too big"). A deterministic slice of the ordinary indices declares
+only the unpinned scalarset constant SetC (model values, opaque strings, or
+sort-separated integers) with symmetric OkV bounds over SetC; dedicated slices
+also emit guarded-disjunction actions, conjunctive fairness, higher-order Apply
+with a cfg operator override, set-to-sequence CHOOSE recursions, multi-bound
+maps/functions, tuple binders, filtered-base SUBSET existentials, and
+sets-of-small-sets domains.
 
 Modes (--modes, default all; each compared with TLC by the tiers of the
 contract, scripts/contract.py, docs/compat.md section 0; a counterexample
@@ -35,15 +41,16 @@ that differs from TLC's must be valid for TLC, scripts/tracecheck.py):
             tiny state spaces; JIT tiering by default)
   paranoid  -compile with TLX_PARANOID=1 (every compiled successor and
             predicate cross-checked against the interpreter); per spec
-            one of C, TLX_JIT=1, C with TLX_PRERUN=1 (layout misses), or
-            C with TLX_LIVE_CHECK_FIRST=2 (periodic mid-search liveness)
-  w4        -workers 4, -compile or interpreter (per spec); multi-worker
-            early stops permit different same-level violations with valid traces (D-3)
+            one of C, TLX_JIT=1, C with TLX_PRERUN=1 (layout misses),
+            C with TLX_LIVE_CHECK_FIRST=2 (periodic mid-search liveness),
+            or C with TLX_NO_NATIVE=1
+  w4        -workers 4, -compile or interpreter (per spec); a differing
+            same-level violation is validated with tracecheck.py (D-3)
   recover   end the run after its first checkpoint (TLX_CHECKPOINT_STATES,
             TLX_CHECKPOINT_ABORT) and continue it with -recover; interpreter
             or -compile, 1 or 4 workers (per spec)
   default   default mode without -tlc (automatic symmetry / Class-A
-            projections / tau-confluence, isolated -proofdir), plain or
+            projections / tau-confluence, isolated -proofdir), -interp or
             -compile per spec, with TLX_PARANOID=1 and TLX_SYMMETRY_PARANOID=1
   simulate  seeded random walk (-simulate or -generate num=6 -depth 16
             -seed 1, interpreter or -compile per spec) with TLX_PARANOID=1,

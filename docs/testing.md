@@ -782,7 +782,7 @@ rejection, and a depth-1 liveness error under `VIEW` on a larger domain (#722 /
 `VIEW`/`SYMMETRY` early halting). KeepLazy variants cover `Wrap` strict and
 receiver positions, strict `card_strict` versus `card_receiver` with
 `Cardinality([Int -> {1, 2}])`, finite partial functions, and outlined
-`RECURSIVE R(7)` receivers (`(R(7))["b"]`) with module-level definitions.
+`RECURSIVE R(v0)` receivers (lifted from `v0 = 7`, `(R(v0))["b"]`) with module-level definitions.
 Totality/hoisting probes vary empty/non-enumerable bounds, filter membership
 and sibling/CHOOSE/0-ary helper shapes with real state variables. Specialization
 cliffs cover constant `\E i \in 1..2500`/`1..5000` parameterized split actions,
@@ -804,23 +804,39 @@ Besides those templates, an action with bounded probability applies its updates
 through an action-level function: an inline constructor (`[b \in D |-> ...][a]`),
 a module-level action function (`ActFn[b \in D] == ...` applied as `ActFn[a]`,
 `DefKind::Fn`), two binders, or tuple destructuring; every third spec applies an
-argument outside the domain or with the wrong tuple arity. A disjunctive guard
-can be wrapped in the same shape, which is the `-tlc` branch-counting path
-(#471). The oracle runs a module that mentions `\cdot` with TLC's action
-composition feature, as `spectest.py` and `tracecheck.py` do.
+argument outside the domain or with the wrong tuple arity. The wrapper's formal
+binders are referenced inside the update body (unshifted, primed, and actual
+`UNCHANGED <<formal>>` forms) and select between two distinct legal update
+values; valid call sites pass varying state-dependent expressions (including
+`ENABLED`/state conditionals). A disjunctive guard can be wrapped in
+the same shape, which is the `-tlc` branch-counting path (#471). Deterministic
+ordinary-index slices also emit guarded-disjunction actions
+(`((B_1 \/ B_2) /\ Tail)`), conjunctive fairness
+(`WF_vars((A1 \/ A2) /\ Guard)`), `Apply(Op, x)` with a cfg operator override
+`CONSTANT Op <- OpImpl`, set-to-sequence `CHOOSE` recursions, multi-bound maps
+and functions, tuple binders, filtered-base `SUBSET` witness/complement
+existentials, and sets-of-small-sets domains; a 25% ordinary slice declares only
+the unpinned scalarset constant `SetC` (`{m1, m2[, m3]}`, `{"k1", "k2"}`, or
+`{1, 2}`) with symmetric quantifiers and `OkV` bounds over `SetC` so `autosym`
+has an unpinned candidate group, and additional bounded variants declare a
+coupled constant relation (`Aut(SetC, SetK; order 2)`) and an injective memo
+table with an `Empty` slot marker (`FreshAllocSym`) so the subgroup and
+fresh-allocator certificate families are exercised too. The oracle runs a module that mentions `\cdot`
+with TLC's action composition feature, as `spectest.py` and `tracecheck.py` do.
 
 Every spec runs in seven modes, each compared with TLC by the contract tiers (a differing
 counterexample must pass `tracecheck.py`): `interp` (`-interp` with `TLX_PARANOID=1` witness
-checks); `compile` (`-compile`, `TLX_PRERUN_REUSE=0`); `paranoid` (`TLX_PARANOID=1`, per spec the C
-tier, the JIT, `TLX_PRERUN=1`, or `TLX_LIVE_CHECK_FIRST=2` for periodic mid-search liveness); `w4`
-(`-workers 4`, compiled or interpreted); `recover` (ended after its first checkpoint and continued
-with `-recover`); `default` (default mode without `-tlc`, isolated `-proofdir`, `TLX_PARANOID=1`
-and `TLX_SYMMETRY_PARANOID=1`, compared with `optimized=True`); and `simulate` (`-simulate` or
-`-generate` `num=6 -depth 16 -seed 1`, compiled or interpreted, with `TLX_PARANOID=1`, checked for
-soundness against the exhaustive BFS oracle). A mismatch, crash, paranoid failure or tlx timeout fails the run. A multi-worker verdict
-that differs from TLC's single-worker one is checked against TLC with as many workers: when two
-different violations are found at the same BFS level, TLC with several workers can report the other
-one too (D-3), and then tlx's verdict is accepted if it is TLC's. The first `--shrink`
+checks); `compile` (`-compile`, `TLX_PRERUN_REUSE=0`); `paranoid` (`TLX_PARANOID=1`, per spec one of
+the C tier, the JIT `TLX_JIT=1`, `TLX_PRERUN=1`, `TLX_LIVE_CHECK_FIRST=2` for periodic mid-search
+liveness, or `TLX_NO_NATIVE=1`); `w4` (`-workers 4`, compiled or interpreted); `recover` (ended
+after its first checkpoint and continued with `-recover`); `default` (default mode without `-tlc`,
+isolated `-proofdir`, `TLX_PARANOID=1` and `TLX_SYMMETRY_PARANOID=1`, `-interp` or `-compile` per
+spec, compared with `optimized=True`); and `simulate` (`-simulate` or `-generate` `num=6 -depth 16
+-seed 1`, compiled or interpreted, with `TLX_PARANOID=1`, checked for soundness against the
+exhaustive BFS oracle). A mismatch, crash, paranoid failure or tlx timeout fails the run. A
+multi-worker verdict that differs from TLC's single-worker one is accepted only when
+`tracecheck.py` validates tlx's concrete counterexample against the specification and TLC's
+reported violation (D-3); TLC is not re-run with extra workers. The first `--shrink`
 findings (one per spec and signature) are minimized: cfg features, actions, variables, parameters,
 guards and updates are dropped and expressions shrunk while the same kind of mismatch remains (a
 compiled-tier mismatch whose interpreter run agrees with TLC is shrunk against the interpreter,

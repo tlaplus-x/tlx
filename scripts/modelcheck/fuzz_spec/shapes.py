@@ -71,13 +71,25 @@ def size(t):
 
 
 
-def ok_pred(t, x, depth=0):
-    """A predicate: value `x` has bounded shape `t`."""
+def _is_setc_scalar(t, setc):
+    return (setc in ("mv", "model") and t[0] == "mv") or (setc == "str" and t[0] == "str") \
+        or (setc == "int" and t[0] == "int")
+
+
+def ok_pred(t, x, depth=0, setc=None):
+    """A predicate: value `x` has bounded shape `t`.
+
+    With `setc` ("mv", "str", or "int"), scalar values of that scalarset sort
+    range over the unpinned cfg constant `SetC` (`x \\in SetC`) instead of the
+    individual model values or the whole scalar sort.
+    """
     k, y = t[0], f"y{depth}"
     if k == "mixed":
         # Dedicated two-state probes have no shape guards. Their bounds come
         # from pc, rather than a predicate that itself compares mixed values.
         return "TRUE"
+    if setc is not None and _is_setc_scalar(t, setc):
+        return f"{x} \\in SetC"
     if k == "bool":
         return f"{x} \\in BOOLEAN"
     if k == "int":
@@ -87,17 +99,17 @@ def ok_pred(t, x, depth=0):
     if k == "mv":
         return f"{x} \\in {{{', '.join(MVS)}}}"
     if k == "set":
-        return f"(Cardinality({x}) <= {t[2]} /\\ \\A {y} \\in {x} : {ok_pred(t[1], y, depth + 1)})"
+        return f"(Cardinality({x}) <= {t[2]} /\\ \\A {y} \\in {x} : {ok_pred(t[1], y, depth + 1, setc)})"
     if k == "seq":
-        return f"(Len({x}) <= {t[2]} /\\ \\A {y} \\in 1..Len({x}) : {ok_pred(t[1], f'{x}[{y}]', depth + 1)})"
+        return f"(Len({x}) <= {t[2]} /\\ \\A {y} \\in 1..Len({x}) : {ok_pred(t[1], f'{x}[{y}]', depth + 1, setc)})"
     if k == "fcn":
         return (f"(Cardinality(DOMAIN {x}) <= {t[3]} /\\ \\A {y} \\in DOMAIN {x} : "
-                f"{ok_pred(t[1], y, depth + 1)} /\\ {ok_pred(t[2], f'{x}[{y}]', depth + 1)})")
+                f"{ok_pred(t[1], y, depth + 1, setc)} /\\ {ok_pred(t[2], f'{x}[{y}]', depth + 1, setc)})")
     if k == "rec":
-        return "(" + " /\\ ".join(ok_pred(ft, f"{x}.{f}", depth + 1) for f, ft in t[1]) + ")"
+        return "(" + " /\\ ".join(ok_pred(ft, f"{x}.{f}", depth + 1, setc) for f, ft in t[1]) + ")"
     if k == "tup":
-        return "(" + " /\\ ".join(ok_pred(et, f"{x}[{i}]", depth + 1) for i, et in enumerate(t[1], 1)) + ")"
+        return "(" + " /\\ ".join(ok_pred(et, f"{x}[{i}]", depth + 1, setc) for i, et in enumerate(t[1], 1)) + ")"
     if k == "bag":
         return (f"(Cardinality(DOMAIN {x}) <= {t[2]} /\\ \\A {y} \\in DOMAIN {x} : "
-                f"{ok_pred(t[1], y, depth + 1)} /\\ {x}[{y}] \\in 1..{t[2]})")
+                f"{ok_pred(t[1], y, depth + 1, setc)} /\\ {x}[{y}] \\in 1..{t[2]})")
     raise ValueError(t)

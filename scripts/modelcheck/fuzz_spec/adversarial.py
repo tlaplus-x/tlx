@@ -10,7 +10,7 @@ from modelcheck.fuzz_expr.hetero import (ADVERSARIAL_EVERY, ADVERSARIAL_OFFSET,
                                          KEEP_LAZY_DEFS, KEEP_LAZY_VARIANTS,
                                          MIXED, REC_RECEIVER_DEF, TOTALITY_VARIANTS,
                                          VALUE_PARITY_VARIANTS, keep_lazy_defer,
-                                         totality_hoist, value_parity)
+                                         probe_expected, totality_hoist, value_parity)
 from modelcheck.fuzz_expr.node import Node, P
 from .expressions import leaf, text_node
 from .model import Action, Spec
@@ -62,6 +62,17 @@ def _text(text, ty):
 def _eq_action(name, var, ty, update_text, guards=(), param=None):
     return _ax(name, guards=guards, updates={var: ("eq", _text(update_text, ty))},
                order=[var], param=param)
+
+
+def result_invariant(expected):
+    """The probe's invariant `(pc = 0) \\/ (r = expected)` for a value."""
+    return Node(P("(", 0, " = 0) \\/ (", 1, " = ", 2, ")"),
+                [leaf("pc", INT(1)), leaf("r", MIXED), expected], BOOL)
+
+
+def _probe_invariant(probe):
+    expected = probe_expected(probe)
+    return result_invariant(expected) if expected is not None else None
 
 
 def _temporal_spec_core(gen, name, variant):
@@ -247,7 +258,8 @@ def keep_lazy_spec(gen, name, occurrence=None):
     # memo/repeated call shape as a local LET operator.
     module = variant == "rec_receiver" or (variant != "memo_repeated" and slot % 2 == 0)
     probe, inputs = keep_lazy_defer(gen.g, slot, module=module, state=True)
-    s = probe_spec(gen.g, name, probe, inputs, {"keep_lazy_defer": variant})
+    s = probe_spec(gen.g, name, probe, inputs, {"keep_lazy_defer": variant},
+                   invariant=_probe_invariant(probe))
     if module:
         s.defs = list(KEEP_LAZY_DEFS)
         if variant == "rec_receiver":
@@ -262,19 +274,32 @@ def totality_hoist_spec(gen, name, occurrence=None):
     variant = TOTALITY_VARIANTS[slot % len(TOTALITY_VARIANTS)]
     if variant == "def_sid_shortcircuit":
         guard = lambda text: text_node(text, BOOL)  # noqa: E731
+        def act(aname, value, guard_text):
+            return Action(aname, guards=[guard(guard_text)],
+                          updates={"v": ("eq", text_node(value, INT(2))),
+                                   "pc": ("eq", text_node("1", INT(1))),
+                                   "r": ("eq", text_node("TRUE", BOOL))},
+                          order=["v", "pc", "r"])
         actions = [
-            _eq_action("A1", "v", INT(2), "2", guards=[guard("v = 1")]),
-            _eq_action("A2", "v", INT(2), "0", guards=[guard("v = 2")]),
-            _eq_action("A3", "v", INT(2), "0", guards=[guard("v = 0")]),
+            act("A1", "2", "v = 1"),
+            act("A2", "0", "v = 2"),
+            act("A3", "0", "v = 0"),
         ]
         inv = Node(P("(v = 0) \\/ (TenDivV > 1)"), [], BOOL)
+        expected = Node(P("TRUE"), [], BOOL, lit=True)
         return _with_temporal_sibling(Spec(
-            name, [("v", INT(2))], {"v": ("eq", text_node("1", INT(2)))}, actions,
-            invariants=[("Inv1", inv)], defs=["TenDivV == 10 \\div v"],
+            name, [("v", INT(2)), ("pc", INT(1)), ("r", MIXED)],
+            {"v": ("eq", text_node("1", INT(2))),
+             "pc": ("eq", text_node("0", INT(1))),
+             "r": ("eq", text_node("0", INT(1)))}, actions,
+            invariants=[("Inv1", result_invariant(expected)),
+                        ("Inv2", inv)],
+            defs=["TenDivV == 10 \\div v"],
             deadlock=False, ok_guards=False, pool=sorted(gen.g.pool),
             variant=name, features={"totality_and_hoist": variant}), gen.rng)
     probe, inputs = totality_hoist(gen.g, slot, state=True)
-    return probe_spec(gen.g, name, probe, inputs, {"totality_and_hoist": variant})
+    return probe_spec(gen.g, name, probe, inputs, {"totality_and_hoist": variant},
+                      invariant=_probe_invariant(probe))
 
 
 def value_parity_spec(gen, name, occurrence=None):
@@ -283,7 +308,8 @@ def value_parity_spec(gen, name, occurrence=None):
     slot = occurrence
     variant = VALUE_PARITY_VARIANTS[slot % len(VALUE_PARITY_VARIANTS)]
     probe, inputs = value_parity(gen.g, slot, state=True)
-    return probe_spec(gen.g, name, probe, inputs, {"value_parity": variant})
+    return probe_spec(gen.g, name, probe, inputs, {"value_parity": variant},
+                      invariant=_probe_invariant(probe))
 
 
 def _split_exists_spec(gen, name, variant, bound):
