@@ -724,3 +724,112 @@ fn temporal_equiv_and_non_pem_action_forms_rejected_at_startup() {
         assert_all(label, &dir, 77, "tautology");
     }
 }
+
+#[test]
+fn higher_order_const_level_folding_and_negative_controls_match_tlc() {
+    let ok = "Model checking completed. No error has been found.";
+    let wrong_action = "Temporal formulas containing actions must be of forms <>[]A or []<>A.";
+
+    // 1. All 14 FuzzTLA higher-order cases (`manyan-015-{repro,v2..v6}` and
+    //    `everystate-012-{repro,v2,v3,v7..v11}`) fold constant-level operands and exit 0.
+    let positive_cases: &[(&str, &str, &str)] = &[
+        // manyan-015-{repro,v2..v6}
+        ("m015_repro", "Op(P(_)) == FALSE\nL(p) == x", "Op(L) ~> []<><<x' # x>>_x"),
+        ("m015_v2", "Op(P(_)) == FALSE", "Op(LAMBDA p : x) ~> []<><<x' # x>>_x"),
+        ("m015_v3", "Op(P(_)) == FALSE", "(LET L2(p) == x IN Op(L2)) ~> [][x' = x]_x"),
+        ("m015_v4", "Op(P(_)) == FALSE\nL(p) == x", "Op(L) ~> WF_x(x' = x)"),
+        ("m015_v5", "Op(P(_)) == FALSE\nL(p) == x", "Op(L) ~> SF_x(x' = x)"),
+        ("m015_v6", "Op(P(_)) == FALSE\nL(p) == x", "[](Op(L) => []<><<x' # x>>_x)"),
+        // everystate-012-{repro,v2,v3,v7..v11}
+        ("e012_fwd", "Op(P(_)) == FALSE\nOp2(P(_)) == Op(P)\nL(p) == x", "Op2(L) ~> []<><<x' # x>>_x"),
+        ("e012_fwd_lam", "Op(P(_)) == FALSE\nOp2(P(_)) == Op(LAMBDA p : P(p))\nL(p) == x", "Op2(L) ~> []<><<x' # x>>_x"),
+        ("e012_let_op", "Op(P(_)) == LET Q(z) == P(z) IN FALSE\nL(p) == x", "Op(L) ~> []<><<x' # x>>_x"),
+        ("e012_let_val", "Op(P(_)) == LET Q == P(1) IN FALSE\nL(p) == x", "Op(L) ~> []<><<x' # x>>_x"),
+        ("e012_let_fn", "Op(P(_)) == LET Q[z \\in {1}] == P(z) IN FALSE\nL(p) == x", "Op(L) ~> []<><<x' # x>>_x"),
+        ("e012_fwd_let_op", "Op(P(_)) == LET Q(z) == P(z) IN FALSE\nOp2(P(_)) == Op(P)\nL(p) == x", "Op2(L) ~> []<><<x' # x>>_x"),
+        (
+            "e012_fwd_lam_let_val",
+            "Op(P(_)) == LET Q == P(1) IN FALSE\nOp2(P(_)) == Op(LAMBDA p : P(p))\nL(p) == x",
+            "Op2(L) ~> []<><<x' # x>>_x",
+        ),
+        ("e012_let_val_lam_arg", "Op(P(_)) == LET Q == P(1) IN FALSE", "Op(LAMBDA p : x) ~> []<><<x' # x>>_x"),
+        // Named, chained, and 0-ary-wrapped higher-order guards preserve post-unfold unbound-formal checks.
+        ("pert_named_guard", "Op(P(_)) == LET Q == P(1) IN FALSE\nL(p) == x\nGuard == Op(L)", "Guard ~> []<><<x' # x>>_x"),
+        (
+            "pert_named_guard_chain",
+            "Op(P(_)) == LET Q == P(1) IN FALSE\nL(p) == x\nGuard == Op(L)\nGuard2 == Guard",
+            "Guard2 ~> []<><<x' # x>>_x",
+        ),
+        (
+            "pert_named_guard_wrap",
+            "Op(P(_)) == LET Q == P(1) IN FALSE\nL(p) == x\nWrapId(a) == a\nGuard == WrapId(Op(L))",
+            "Guard ~> []<><<x' # x>>_x",
+        ),
+        // Syntactic perturbations: multi-param HO (unused + used), binary/ternary HO, IF cond,
+        // non-propositional / builtin / recursive HO soundness controls (must NOT crash in Ctx::NONE).
+        ("pert_two_ho_const", "Op(P(_), R(_)) == R(1) = 2\nStateOp(p) == x\nConstOp(p) == 1", "Op(StateOp, ConstOp) ~> []<><<x' # x>>_x"),
+        ("pert_bin_ho", "Op(P(_, _)) == FALSE\nL2(a, b) == x + a + b", "Op(L2) ~> []<><<x' # x>>_x"),
+        ("pert_tri_ho_let", "Op(P(_, _, _)) == LET Q == P(1, 2, 3) IN FALSE\nL3(a, b, c) == x + a + b + c", "Op(L3) ~> []<><<x' # x>>_x"),
+        ("pert_if_ho", "Op(P(_)) == TRUE\nL(p) == x", "(IF Op(L) THEN FALSE ELSE x = 1) ~> []<><<x' # x>>_x"),
+        ("sound_apply_eq", "F(P(_)) == P(1)\nL(p) == x", "(F(L) = 0) ~> (x = 0)"),
+        ("sound_named_apply_eq", "F(P(_)) == P(1)\nL(p) == x\nGuard == (F(L) = 0)", "Guard ~> (x = 0)"),
+        ("sound_select_pred", "Pred(a) == a = x", "(SelectSeq(<<0, 1>>, Pred) = <<0>>) ~> (x = 0)"),
+        ("sound_select_lam", "", "(SelectSeq(<<0, 1>>, LAMBDA a : a = x) = <<0>>) ~> (x = 0)"),
+        ("sound_rec_ho", "RECURSIVE Rec(_)\nRec(P(_)) == IF FALSE THEN Rec(P) ELSE P(1) = 0\nL(p) == x", "Rec(L) ~> (x = 0)"),
+    ];
+    for &(label, extra, prop) in positive_cases {
+        let (tla, cfg) = spec(extra, "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-ho-ok-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 0, ok);
+    }
+
+    // 2. Negative controls MUST stay rejected at startup with exit 75 (matching TLC).
+    let negative_cases: &[(&str, &str, &str)] = &[
+        ("m015_v11", "OpU(P(_)) == P(1) /\\ FALSE\nL(p) == x", "OpU(L) ~> []<><<x' # x>>_x"),
+        ("m015_v11_rev", "OpU(P(_)) == FALSE /\\ P(1)\nL(p) == x", "OpU(L) ~> []<><<x' # x>>_x"),
+        ("m015_v12", "OpX(P(_)) == x\nL(p) == x", "OpX(L) ~> []<><<x' # x>>_x"),
+        ("neg_zero_arg", "Op(a) == FALSE", "Op(x) ~> []<><<x' # x>>_x"),
+        ("neg_named_zero_arg", "Op(a) == FALSE\nGuard == Op(x)", "Guard ~> []<><<x' # x>>_x"),
+        ("neg_let_x", "Op == LET Q == x IN FALSE", "Op ~> []<><<x' # x>>_x"),
+        ("neg_eq_let_p", "Op(P(_)) == (LET Q == P(1) IN 1) = 2\nL(p) == x", "Op(L) ~> []<><<x' # x>>_x"),
+        ("neg_named_eq_let_p", "Op(P(_)) == (LET Q == P(1) IN 1) = 2\nL(p) == x\nGuard == Op(L)", "Guard ~> []<><<x' # x>>_x"),
+        ("neg_two_ho_state", "Op(P(_), R(_)) == R(1) = 2\nStateOp(p) == x\nConstOp(p) == 1", "Op(ConstOp, StateOp) ~> []<><<x' # x>>_x"),
+    ];
+    for &(label, extra, prop) in negative_cases {
+        let (tla, cfg) = spec(extra, "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-ho-neg-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 75, wrong_action);
+    }
+
+    // Volatile/effectful operator body MUST NOT fold at startup.
+    let tla_rand = "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n\
+        Op(P(_)) == RandomElement({FALSE})\nL(p) == x\nProp == Op(L) ~> []<><<x' # x>>_x\n====\n";
+    let dir_rand = tlx_testkit::TempDir::with_spec("lco-ho-neg-rand", tla_rand, "INIT Init\nNEXT Next\nPROPERTY Prop\n");
+    assert_modes("neg_rand", &dir_rand, 75, wrong_action);
+
+    // Startup error inside constant-level HO operand is caught even under `/\` with empty Init.
+    let (tla_err, cfg_err) = spec("Op(P(_)) == 1 \\div 0 = 0\nL(p) == x", r"x \in {}", "(Op(L) /\\ (x = 0)) ~> FALSE");
+    let dir_err = tlx_testkit::TempDir::with_spec("lco-ho-const-sub-err", &tla_err, cfg_err);
+    assert_modes("ho_const_sub_err", &dir_err, 75, "\\div");
+
+    // 3. `.cfg` `CONSTANT Op <- Op2` redirections (both positive and negative control).
+    let tla_cfg = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n\
+        L(p) == x\nOp(P(_)) == x\nOpFalse(P(_)) == FALSE\nOp2(P(_)) == OpFalse(P)\nOpUsed(P(_)) == P(1) /\\ FALSE\n\
+        Prop == Op(L) ~> []<><<x' # x>>_x\n====\n";
+    let dir_cfg_ok = tlx_testkit::TempDir::with_spec("lco-ho-cfg-ok", tla_cfg, "CONSTANT Op <- Op2\nINIT Init\nNEXT Next\nPROPERTY Prop\n");
+    assert_modes("ho_cfg_ok", &dir_cfg_ok, 0, ok);
+    let dir_cfg_neg =
+        tlx_testkit::TempDir::with_spec("lco-ho-cfg-neg", tla_cfg, "CONSTANT Op <- OpUsed\nINIT Init\nNEXT Next\nPROPERTY Prop\n");
+    assert_modes("ho_cfg_neg", &dir_cfg_neg, 75, wrong_action);
+
+    // 4. Conditional `SPECIFICATION` fairness `Op(L) => WF_x(Next)` (TRUE enforces fairness; FALSE drops it).
+    let tla_fair = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\n\
+        L(p) == x\nOpTrue(P(_)) == TRUE\nOpFalse(P(_)) == FALSE\n\
+        SpecTrue == Init /\\ [][Next]_x /\\ (OpTrue(L) => WF_x(Next))\n\
+        SpecFalse == Init /\\ [][Next]_x /\\ (OpFalse(L) => WF_x(Next))\n\
+        Prop == []<>(x = 1)\n====\n";
+    let dir_ft = tlx_testkit::TempDir::with_spec("lco-ho-fair-true", tla_fair, "SPECIFICATION SpecTrue\nPROPERTY Prop\n");
+    assert_modes("ho_fair_true", &dir_ft, 0, ok);
+    let dir_ff = tlx_testkit::TempDir::with_spec("lco-ho-fair-false", tla_fair, "SPECIFICATION SpecFalse\nPROPERTY Prop\n");
+    assert_modes("ho_fair_false", &dir_ff, 13, "Temporal property Prop was violated.");
+}

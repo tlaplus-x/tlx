@@ -747,6 +747,7 @@ impl LiveSpec {
 }
 
 mod clauses;
+mod const_level;
 mod steps;
 use clauses::{clauses, clauses_cover_next_safe, clauses_covered, clauses_safe_under_excluded, same_clause_ordered, Clause};
 pub(crate) use steps::evict_steps;
@@ -1234,7 +1235,9 @@ impl<'b> Builder<'b> {
     /// Whether `e` is a state predicate whose value does not depend on the
     /// state (as `formula`: a constant subformula, evaluated now).
     fn foldable(&self, e: &Expr, env: &Env) -> EResult<bool> {
-        Ok(try_is_action_free_in(self.ip, e, env)? && !try_is_temporal_expr_in(self.ip, e, env)? && self.ip.is_constant_in(e, env))
+        Ok(try_is_action_free_in(self.ip, e, env)?
+            && !try_is_temporal_expr_in(self.ip, e, env)?
+            && const_level::liveness_is_constant_in(self.ip, e, env)?)
     }
 
     /// Resolve and expand an operator application (`OpRef::Def`, `OpRef::Param`,
@@ -1258,22 +1261,9 @@ impl<'b> Builder<'b> {
         }
     }
 
-    /// Evaluate a non-temporal `IF` condition in `Ctx::NONE` (TLC `OPCODE_ite`):
-    /// syntactically constant conditions evaluate directly (preserving startup
-    /// errors); non-constant conditions are probed without side effects only
-    /// when effect-free, so pure short-circuiting guards (`1 = 1 \/ x = 1`,
-    /// `\E q \in {} : x = q`) fold without executing or discarding side effects.
+    /// Evaluate a non-temporal `IF` condition in `Ctx::NONE` (TLC `OPCODE_ite`).
     fn eval_const_if_cond(&self, cond: &Expr, env: &Env) -> EResult<Option<bool>> {
-        if try_is_temporal_expr_in(self.ip, cond, env)? {
-            return Ok(None);
-        }
-        if try_is_action_free_in(self.ip, cond, env)? && self.ip.is_constant_in(cond, env) {
-            return Ok(Some(self.ip.eval_bool(cond, env, &Ctx::NONE)?));
-        }
-        if super::spec::exprs_may_have_effects(self.ip, [cond.clone()], env) {
-            return Ok(None);
-        }
-        Ok(self.ip.without_effects(|| self.ip.eval_bool(cond, env, &Ctx::NONE)).ok())
+        const_level::eval_const_if_cond(self.ip, cond, env)
     }
 
     /// Translate a temporal formula following TLC's `Liveness.astToLive` /
@@ -1340,7 +1330,7 @@ impl<'b> Builder<'b> {
         // `ActionAtom` (`level == 2`) after checking constant propositional subformulas.
         if !try_is_temporal_expr_in(self.ip, e, env)? {
             if try_is_action_free_in(self.ip, e, env)? {
-                if self.ip.is_constant_in(e, env) {
+                if const_level::liveness_is_constant_in(self.ip, e, env)? {
                     return Ok(if self.ip.eval_bool(e, env, &Ctx::NONE)? { Ltl::True } else { Ltl::False });
                 }
                 self.check_constant_subformulas(e, env, 0)?;
@@ -1401,7 +1391,7 @@ impl<'b> Builder<'b> {
         if depth >= MAX_EXPANSION_DEPTH || tlx_base::stack::low() {
             return Err(crate::depth::error(e.span));
         }
-        if self.ip.is_constant_in(e, env) {
+        if try_is_action_free_in(self.ip, e, env)? && const_level::liveness_is_constant_in(self.ip, e, env)? {
             self.ip.eval_bool(e, env, &Ctx::NONE)?;
             return Ok(());
         }
