@@ -94,15 +94,23 @@ def action_call(a):
 def render(s):
     """(module text, cfg text) of spec `s`."""
     vs = [v for v, _ in s.vars]
-    lines = [f"---- MODULE {s.name} ----", f"EXTENDS {EXTENDS}", "CONSTANTS " + ", ".join(MVS + [c for c, _, _ in s.consts]),
+    unpinned = bool(getattr(s, "unpinned_scalarset", False))
+    declared = ([] if unpinned else list(MVS)) + [c for c, _, _ in s.consts]
+    declared += [f"{o}(_)" for o, ty, _, _ in s.overrides if ty == "op"]
+    lines = [f"---- MODULE {s.name} ----", f"EXTENDS {EXTENDS}",
+             "CONSTANTS " + ", ".join(declared),
              f"VARIABLES {', '.join(vs)}", f"vars == <<{', '.join(vs)}>>",
              "Pool == <<" + ", ".join(json.dumps(x) for x in s.pool) + ">>", FIELDS_LINE.rstrip("\n"), RECURSIVE_DEFS, *s.defs]
-    for o, _, a, b in s.overrides:
-        lines += [f"{o} == {a}", f"{o}Alt == {b}"]
+    for o, ty, a, b in s.overrides:
+        if ty == "op":
+            lines.append(f"{o}Impl({a}) == {b}")
+        else:
+            lines += [f"{o} == {a}", f"{o}Alt == {b}"]
     if s.instance:
         lines.append(f"I == INSTANCE {s.name}_lib WITH w <- {s.instance[0]}")
+    setc = s.features.get("unpinned_scalarset") if unpinned else None
     for v, t in s.vars:
-        lines.append(f"{ok_name(v)}(x) == {ok_pred(t, 'x')}")
+        lines.append(f"{ok_name(v)}(x) == {ok_pred(t, 'x', setc=setc)}")
     lines.append("TypeOK == " + " /\\ ".join(f"{ok_name(v)}({v})" for v in vs))
     # A function definition with a bound argument cannot reference an operator
     # defined later, so named action functions come after every module-level
@@ -149,8 +157,14 @@ def render(s):
     if s.symmetry:
         lines.append(f"Sym == Permutations({{{', '.join(s.symmetry)}}})")
     lines.append("====")
-    cfg = [CONSTANTS_LINE + "".join(f" {c} = {v}" for c, _, v in s.consts), "SPECIFICATION Spec"]
-    cfg += [f"CONSTANT {o} <- {o}Alt" for o, _, _, _ in s.overrides]
+    if unpinned:
+        cfg = ["CONSTANTS " + " ".join(f"{c} = {v}" for c, _, v in s.consts),
+               "SPECIFICATION Spec"]
+    else:
+        cfg = [CONSTANTS_LINE + "".join(f" {c} = {v}" for c, _, v in s.consts),
+               "SPECIFICATION Spec"]
+    cfg += [f"CONSTANT {o} <- {o}Impl" if ty == "op" else f"CONSTANT {o} <- {o}Alt"
+            for o, ty, _, _ in s.overrides]
     invs = (["TypeOK"] if s.typeok else []) + [n for n, _ in s.invariants]
     if invs:
         cfg.append("INVARIANT " + " ".join(invs))
@@ -230,6 +244,14 @@ def features(s):
         f.append("override")
     if s.instance:
         f.append("instance")
+    for key in ("unpinned_scalarset", "symmetry_variant", "guarded_disjunction",
+                "conjunctive_fairness", "higher_order_override",
+                "seq_choose_recursion", "extremum_choose", "multi_bound",
+                "subset_existentials", "wrap_formal_primed",
+                "wrap_formal_unchanged"):
+        if s.features.get(key):
+            f.append(f"{key}={s.features[key]}" if key != "unpinned_scalarset"
+                     else f"unpinned_scalarset={s.features[key]}")
     return " ".join(f)
 
 

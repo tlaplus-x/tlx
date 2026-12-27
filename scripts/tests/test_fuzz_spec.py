@@ -299,17 +299,21 @@ class FuzztlaFamilies(unittest.TestCase):
         # Whole argument lists, not individual arguments, distinguish valid and
         # invalid calls; every spec's first wrapped action must reach both phases
         # across the ordinary generator slots.
-        valid = {("1",), ("m1",), ("1", "2"), ("<<1, 2>>",)}
         invalid = {("3",), ("m3",), ("1", "3"), ("<<1, 2, 3>>",)}
         first_calls = []
         for s in self.sweep(1600):
+            if s.features.get("higher_order_override"):
+                continue
             for a in s.actions:
                 if a.fn_app:
                     first_calls.append(tuple(arg.render() for arg in a.fn_app[-1]))
                     break
-        self.assertTrue(set(first_calls) & valid, sorted(set(first_calls)))
+        valid_calls = set(first_calls) - invalid
+        self.assertTrue(valid_calls, sorted(set(first_calls)))
         self.assertTrue(set(first_calls) & invalid, sorted(set(first_calls)))
-        self.assertLessEqual(set(first_calls), valid | invalid)
+        # Valid call-site arguments are state-dependent expressions rather than
+        # closed literals; the out-of-domain phase stays a closed literal.
+        self.assertTrue(all("IF " in arg for call in valid_calls for arg in call), sorted(valid_calls)[:5])
         named = [s for s in self.sweep(1600) if any(a.fn_app and a.fn_app[0] == "named" for a in s.actions)]
         self.assertTrue(named)
         for s in named:
@@ -412,7 +416,7 @@ class AdversarialFamilies(unittest.TestCase):
                       '1 = "a"', "Cardinality([Int -> {1, 2}])",
                       "[k \\in {1, 2} |-> CASE k = 1 -> 10]",
                       "F[1] + F[1] + G[1] + G[1]", ")[1]",
-                      "Strict(f) == (f = f)", "RECURSIVE R(_)", '(R(7))["b"]'):
+                      "Strict(f) == (f = f)", "RECURSIVE R(_)", '(R(v0))["b"]'):
             self.assertIn(token, keep_lazy, token)
 
         totality = "\n".join(fs_render.render(s)[0] for s in self.family(specs, "totality_and_hoist"))
@@ -421,7 +425,7 @@ class AdversarialFamilies(unittest.TestCase):
                       "\\E x \\in 1..0, y \\in [Nat -> {0, 1}]",
                       "{y \\in ", "IF y = ", "(10 \\div (y - ", "{y \\in Nat :",
                       "\\E x \\in {0} : (10 \\div x)", "CHOOSE x \\in {1, 2} : (x = 3)",
-                      "TenDivV == 10 \\div v", "Inv1 == (v = 0) \\/ (TenDivV > 1)"):
+                      "TenDivV == 10 \\div v", "Inv2 == (v = 0) \\/ (TenDivV > 1)"):
             self.assertIn(token, totality, token)
 
         specialization = "\n".join(fs_render.render(s)[0] for s in self.family(specs, "specialization_cliff"))

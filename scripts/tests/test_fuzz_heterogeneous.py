@@ -159,6 +159,43 @@ class DedicatedProbes(unittest.TestCase):
             self.assertEqual(tla.count('['), tla.count(']'), s.name)
 
 
+class RecentExpressionTemplates(unittest.TestCase):
+    """The recent optimization-surface expression templates are deterministic."""
+
+    TEMPLATES = {
+        "template:multi_bound_set_map": ("{(x + y) : x \\in 1..2, y \\in 1..2}",),
+        "template:multi_bound_function": ("[x \\in 1..2, y \\in 1..2 |-> (x + y)]",),
+        "template:tuple_binder": ("(\\E <<x, y>> \\in ((1..2) \\X (1..2)) : (x + y) = 3)",),
+        "template:subset_witness": ("\\E x \\in SUBSET {e \\in 1..2 : e >= 1}", "x = {1}"),
+        "template:subset_complement": ("\\E x \\in SUBSET {e \\in 1..3 : e # 2}",
+                                       "{1, 3} = {e \\in 1..3 : e # 2} \\ x"),
+        "template:extremum_choose": ("(CHOOSE x \\in 1..3 : \\A y \\in 1..3 : (x >= y))",),
+        "template:small_sets": ("SUBSET {1, 2, 3}",),
+    }
+
+    def test_templates_emitted_deterministically_across_seeds(self):
+        for seed in range(0, 201):
+            g = fx_generation.Gen(random.Random(seed))
+            seen = {}
+            for _ in range(87):
+                n = g.top()
+                if n.tag.startswith("template:"):
+                    seen.setdefault(n.tag, n)
+            self.assertEqual(set(seen), set(self.TEMPLATES), seed)
+            for tag, node in seen.items():
+                text = node.render()
+                for token in self.TEMPLATES[tag]:
+                    self.assertIn(token, text, (seed, tag))
+                self.assertEqual(fx_node.node_from_json(node.to_json()).render(), text)
+                self.assertEqual(text.count("("), text.count(")"), tag)
+                self.assertEqual(text.count("["), text.count("]"), tag)
+                self.assertEqual(text.count("{"), text.count("}"), tag)
+            one = fx_generation.Gen(random.Random(seed))
+            two = fx_generation.Gen(random.Random(seed))
+            self.assertEqual([one.top().to_json() for _ in range(87)],
+                             [two.top().to_json() for _ in range(87)], seed)
+
+
 class KnownUnionSizeDefect(unittest.TestCase):
     """D-38: TLC sizes an infinite-domain function inside a union; tlx answers TRUE."""
 

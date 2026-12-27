@@ -13,6 +13,11 @@ from .node import FIELDS, INT_MAX, MVS, STRS, Node, P
 EXPR_PROBE_FAMILIES = ("infinite", "poison", "keep_lazy", "totality", "value_parity")
 
 
+def _tag(node, tag):
+    node.tag = tag
+    return node
+
+
 class Gen:
     def __init__(self, rng, p_unsafe=0.06, p_confuse=0.012):
         self.rng = rng
@@ -43,6 +48,8 @@ class Gen:
             if family == "totality":
                 return totality_hoist(self, occurrence)
             return value_parity(self, occurrence)
+        if i % 12 == 2:
+            return self.template((i // 12) % 7)
         t = self.rand_type(2)
         return self.expr(t, self.rng.randint(2, 5))
 
@@ -100,6 +107,73 @@ class Gen:
         if x < 0.97:
             return ("tup", tuple(self.rand_type(d - 1) if r.random() < 0.2 else self.rand_scalar() for _ in range(r.randint(1, 3))))
         return ("bag", self.rand_scalar(small=True), 4)
+
+    # -- deterministic optimization templates --------------------------------
+    def template(self, slot):
+        """One of the recent compiler/sema/eval surface templates."""
+        return (self._t_multi_set_map, self._t_multi_fn, self._t_tuple_binder,
+                self._t_subset_witness, self._t_subset_complement,
+                self._t_extremum_choose, self._t_small_sets)[slot % 7]()
+
+    def _t_multi_set_map(self):
+        S = Node(P("1..2"), [], ("set", INT(2), 2), lit=True)
+        T = Node(P("1..2"), [], ("set", INT(2), 2), lit=True)
+        x = Node(P("x"), [], INT(2), ref="x")
+        y = Node(P("y"), [], INT(2), ref="y")
+        e = Node(P("(", 0, " + ", 1, ")"), [x, y], INT(3))
+        n = Node(P("{", 0, " : x \\in ", 1, ", y \\in ", 2, "}"),
+                 [e, S, T], ("set", INT(3), 4), binds=("x", "y"))
+        return _tag(n, "template:multi_bound_set_map")
+
+    def _t_multi_fn(self):
+        S = Node(P("1..2"), [], ("set", INT(2), 2), lit=True)
+        T = Node(P("1..2"), [], ("set", INT(2), 2), lit=True)
+        x = Node(P("x"), [], INT(2), ref="x")
+        y = Node(P("y"), [], INT(2), ref="y")
+        e = Node(P("(", 0, " + ", 1, ")"), [x, y], INT(3))
+        n = Node(P("[x \\in ", 0, ", y \\in ", 1, " |-> ", 2, "]"),
+                 [S, T, e], ("fcn", ("tup", (INT(2), INT(2))), INT(3), 4),
+                 binds=("x", "y"))
+        return _tag(n, "template:multi_bound_function")
+
+    def _t_tuple_binder(self):
+        S = Node(P("((1..2) \\X (1..2))"), [], ("set", ("tup", (INT(2), INT(2))), 4), lit=True)
+        x = Node(P("x"), [], INT(2), ref="x")
+        y = Node(P("y"), [], INT(2), ref="y")
+        p = Node(P("(", 0, " + ", 1, ") = 3"), [x, y], BOOL)
+        n = Node(P("(\\E <<x, y>> \\in ", 0, " : ", 1, ")"), [S, p], BOOL,
+                 binds=("x", "y"))
+        return _tag(n, "template:tuple_binder")
+
+    def _t_subset_witness(self):
+        base = Node(P("{e \\in 1..2 : e >= 1}"), [], ("set", INT(2), 2), lit=True)
+        x = Node(P("x"), [], ("set", INT(2), 2), ref="x")
+        guard = Node(P("((", 0, " \\subseteq 1..2) /\\ (", 0, " # {}))"), [x], BOOL)
+        e = Node(P("{1}"), [], ("set", INT(2), 1), lit=True)
+        n = Node(P("(\\E x \\in SUBSET ", 0, " : ", 1, " /\\ x = ", 2, ")"),
+                 [base, guard, e], BOOL, binds=("x",))
+        return _tag(n, "template:subset_witness")
+
+    def _t_subset_complement(self):
+        base = Node(P("{e \\in 1..3 : e # 2}"), [], ("set", INT(3), 2), lit=True)
+        x = Node(P("x"), [], ("set", INT(3), 2), ref="x")
+        guard = Node(P("((", 0, " \\subseteq 1..3) /\\ (", 0, " # {}))"), [x], BOOL)
+        n = Node(P("(\\E x \\in SUBSET ", 0, " : ", 1, " /\\ {1, 3} = ", 2, " \\ x)"),
+                 [base, guard, base], BOOL, binds=("x",))
+        return _tag(n, "template:subset_complement")
+
+    def _t_extremum_choose(self):
+        S = Node(P("1..3"), [], ("set", INT(3), 3), lit=True)
+        x = Node(P("x"), [], INT(3), ref="x")
+        y = Node(P("y"), [], INT(3), ref="y")
+        comp = Node(P("(", 0, " >= ", 1, ")"), [x, y], BOOL)
+        forall = Node(P("\\A y \\in ", 0, " : ", 1), [S, comp], BOOL, binds=("y",))
+        n = Node(P("(CHOOSE x \\in ", 0, " : ", 1, ")"), [S, forall], INT(3), binds=("x",))
+        return _tag(n, "template:extremum_choose")
+
+    def _t_small_sets(self):
+        n = Node(P("SUBSET {1, 2, 3}"), [], ("set", ("set", INT(3), 3), 8), lit=True)
+        return _tag(n, "template:small_sets")
 
     # -- environment --------------------------------------------------------
     def with_var(self, name, ty, f):
@@ -304,7 +378,13 @@ class Gen:
     # -- productions per type ----------------------------------------------------
     def p_bool(self, t, d):
         r = self.rng
-        c = r.randrange(16)
+        c = r.randrange(19)
+        if c == 16:
+            return self._t_tuple_binder()
+        if c == 17:
+            return self._t_subset_witness()
+        if c == 18:
+            return self._t_subset_complement()
         b = lambda: self.expr(BOOL, d - 1)  # noqa: E731
         if c == 0:
             return Node(P("~(", 0, ")"), [b()], BOOL)
@@ -373,7 +453,11 @@ class Gen:
     def p_int(self, t, d):
         r = self.rng
         b = t[1]
-        c = r.randrange(16)
+        c = r.randrange(17)
+        if c == 16:
+            if b is None or b >= 3:
+                return self._t_extremum_choose()
+            return None
         if c in (0, 1):
             op = r.choice(["+", "-", "*"])
             if b is None:
@@ -473,7 +557,11 @@ class Gen:
     def p_set(self, t, d):
         r = self.rng
         et, n = t[1], t[2]
-        c = r.randrange(18)
+        c = r.randrange(19)
+        if c == 18:
+            if et[0] == "int" and (et[1] is None or et[1] >= 3):
+                return self._t_multi_set_map()
+            return None
         if c == 0:
             k = r.randint(0, min(n, 3))
             kids = [self.expr(et, d - 1) for _ in range(k)]

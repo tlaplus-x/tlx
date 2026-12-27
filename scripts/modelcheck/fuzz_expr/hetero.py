@@ -301,6 +301,45 @@ VALUE_PARITY_VARIANTS = ("reflexive_rec_tuple", "reflexive_let_tuple",
                          "multi_use_let_shortcircuit", "conditional_except_absent",
                          "lazy_fcn_field_total")
 
+# Expected result expressions of the non-erroring dedicated probes. The labels
+# `v0` name the first lifted state-variable input (see `_stateify_root`).
+# Probes whose evaluation is expected to fail (div_strict, oob_strict,
+# cmp_strict, card_strict, lazy_fn_both, empty_* ongoing divergence probes,
+# reflexive_* lazy errors, lazy_fcn_field) intentionally have no entry: their
+# invariant would never be reached because the update fails first.
+_PROBE_EXPECTED = {
+    "keep_lazy_defer:div_receiver": "v0",
+    "keep_lazy_defer:oob_receiver": "v0",
+    "keep_lazy_defer:cmp_receiver": "v0",
+    "keep_lazy_defer:card_receiver": "v0",
+    "keep_lazy_defer:memo_repeated": "6",
+    "keep_lazy_defer:rec_receiver": "42",
+    "totality_and_hoist:def_sid_shortcircuit": "TRUE",
+    "totality_and_hoist:filter_lazy": "TRUE",
+    "value_parity:subset_interval_huge": "TRUE",
+    "value_parity:subset_partial_filter": "FALSE",
+    "value_parity:lazy_fcn_field_total": "TRUE",
+    "value_parity:record_unselected_field": "42",
+    "value_parity:seq_non_set": "TRUE",
+    "value_parity:record_set_non_set": "FALSE",
+    "value_parity:multi_use_let_shortcircuit": "TRUE",
+    "value_parity:conditional_except_absent": "TRUE",
+}
+
+
+def probe_expected(node):
+    """Expected result Node of a non-erroring dedicated probe, or None.
+
+    A probe that fails during evaluation leaves `r` at its initial value, so it
+    has no expected result and no invariant is emitted for it.
+    """
+    text = _PROBE_EXPECTED.get(node.tag)
+    if text is None:
+        return None
+    if text == "v0":
+        return Node(P("v0"), [], MIXED, ref="v0")
+    return Node(P(text), [], node.ty, lit=True)
+
 _PROBE_TOKEN = re.compile(r"\$(\d+)\$")
 
 
@@ -375,7 +414,7 @@ def keep_lazy_defer(g, index, module=False, state=False):
     oob = _literal("<<>>[1]", INT(None), lit=False)
     cmp_bad = _literal('1 = "a"', BOOL, lit=False)
     card = _literal("Cardinality([Int -> {1, 2}])", INT(None), lit=False)
-    fn12 = Node(P("[k \\in {1, 2} |-> k]"), [], ("fcn", INT(2), INT(2), 2), lit=False)
+    fn12 = Node(P("[k \\in {1, 2} |-> k]"), [], ("fcn", INT(2), INT(2), 2), lit=True)
     partial = Node(P("[k \\in {1, 2} |-> CASE k = 1 -> 10]"), [], ("fcn", INT(2), INT(10), 2), lit=False)
     if name == "memo_repeated":
         template = ("(LET Wrap(a, b) == [i \\in {1, 2} |-> IF i = 1 THEN a ELSE b] "
@@ -383,7 +422,7 @@ def keep_lazy_defer(g, index, module=False, state=False):
                     "F[1] + F[1] + G[1] + G[1])")
         return done(_probe_node(template, [n1, div0, n2, oob], INT(None), tag))
     if name == "rec_receiver":
-        n7 = _literal("7", INT(7), lit=False)
+        n7 = _literal("7", INT(7), lit=True)
         if module:
             return done(_probe_node("(R($0$))[\"b\"]", [n7], INT(42), tag))
         template = ("(LET RECURSIVE R(_) R(n) == IF n = 0 THEN "

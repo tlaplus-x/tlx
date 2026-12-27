@@ -1,6 +1,7 @@
 """Seeded generation of finite whole-state specifications."""
 import math
 import random
+import re
 from modelcheck.fuzz_expr.node import MVS
 from modelcheck.fuzz_expr.exprtypes import BOOL, INT, MV, SCALAR, STR
 from modelcheck.fuzz_expr.hetero import (ADVERSARIAL_EVERY, ADVERSARIAL_OFFSET, HETERO_EVERY,
@@ -44,6 +45,12 @@ class SpecGen:
         self.fn_apps = 0
 
     def spec(self):
+        s = self._spec()
+        if not hasattr(s, "unpinned_scalarset"):
+            s.unpinned_scalarset = False
+        return s
+
+    def _spec(self):
         r = self.rng
         symmetric = r.random() < .3
         self.g = g = StateGen(r, symmetric)
@@ -69,6 +76,22 @@ class SpecGen:
             if family == "specialization":
                 return adversarial.specialization_cliff_spec(self, name, occurrence)
             return adversarial.value_parity_spec(self, name, occurrence)
+        # Deterministic feature slices on the ordinary random slots:
+        # 2, 6, 10 (25% of specs) use an unpinned SetC scalarset constant;
+        # 9, 11 use the recent optimization surface template; 3 and 5 keep
+        # the random spec and inject guarded-disjunction / conjunctive-fairness
+        # uses. Every other slot stays the legacy random shape stream.
+        if self.index % 12 in (2, 6, 10):
+            return self.unpinned_scalarset_spec(name)
+        if self.index % 12 == 9:
+            return self.recent_template_spec(name)
+        if self.index % 12 == 11:
+            variant = (self.seed + self.index // 24) % 3
+            if variant == 0:
+                return self.unpinned_symmetry_variant(name, "coupled")
+            if variant == 1:
+                return self.unpinned_symmetry_variant(name, "freshalloc")
+            return self.recent_template_spec(name)
         nv = r.choice([1, 2, 2, 3, 3, 4])
         for _ in range(30):
             types = [state_type(r) for _ in range(nv)]
@@ -120,6 +143,10 @@ class SpecGen:
         s.deadlock = r.random() < .6
         s.pool = sorted(g.pool)
         r.shuffle(s.pool)
+        if self.index % 12 == 3:
+            self._add_guarded_disjunction(s)
+        elif self.index % 12 == 5:
+            self._add_conjunctive_fairness(s)
         return s
 
     def heterogeneous_spec(self, name):
@@ -130,6 +157,312 @@ class SpecGen:
             "heterogeneous": probe.tag.split(":")[1],
             "heterogeneous_kinds": sorted({n.ty[0] for e in inputs.values()
                                            for n in [e, *descendants(e)] if n.tag == "heterogeneous-element"})})
+
+    # -- deterministic optimization / symmetry templates ---------------------
+    def _formula(self, text, ty):
+        return Node(P(text), [], ty, lit=False)
+
+    def _vars_formula(self, text, ty, variables):
+        """A formula whose whole-word state-variable references are structured.
+
+        The rendered text is unchanged, while `free` and expression shrinking
+        see the variables as ordinary leaves (so `drop_var` can substitute
+        them instead of keeping a dangling identifier)."""
+        names = sorted(variables, key=len, reverse=True)
+        if not names:
+            return self._formula(text, ty)
+        pattern = re.compile(r"\b(?:" + "|".join(re.escape(n) for n in names) + r")\b")
+        parts, kids, pos = [], [], 0
+        for m in pattern.finditer(text):
+            if m.start() > pos:
+                parts.append(text[pos:m.start()])
+            name = m.group(0)
+            parts.append(len(kids))
+            kids.append(leaf(name, variables[name]))
+            pos = m.end()
+        if pos < len(text):
+            parts.append(text[pos:])
+        return Node(parts if parts else [text], kids, ty, lit=False)
+
+    def unpinned_scalarset_spec(self, name):
+        """A small spec whose safety graph is symmetric over an unpinned SetC.
+
+        The module declares only `CONSTANT SetC` (cfg `SetC = {m1, m2}` /
+        `{m1, m2, m3}`, `{"k1", "k2"}`, or `{1, 2}`); no individual model-value
+        constants appear in the module and OkV bounds every scalarset position
+        by `SetC`, so `autosym` has an unpinned candidate group to certify.
+        """
+        kind = ("model", "str", "int")[(self.seed + self.index) % 3]
+        slot = self.index // 12
+        if kind == "model":
+            scalar_ty = MV
+            size = 2 + slot % 2
+            cfg_val = "{m1, m2}" if size == 2 else "{m1, m2, m3}"
+        elif kind == "str":
+            scalar_ty, size, cfg_val = STR, 2, '{"k1", "k2"}'
+        else:
+            scalar_ty, size, cfg_val = INT(2), 2, "{1, 2}"
+        set_ty = ("set", scalar_ty, size)
+        fcn_ty = ("fcn", scalar_ty, BOOL, size)
+        variant = (self.seed // 3 + slot) % 3
+        if variant == 0:
+            vs = [("f", fcn_ty), ("seen", set_ty)]
+            vmap = dict(vs)
+            init = {"f": ("eq", self._vars_formula("[p \\in SetC |-> FALSE]", fcn_ty, vmap)),
+                    "seen": ("eq", self._vars_formula("{}", set_ty, vmap))}
+            actions = [
+                Action("A1",
+                       guards=[self._vars_formula("\\E p \\in SetC : ~f[p]", BOOL, vmap)],
+                       updates={"f": ("in", self._vars_formula(
+                           "{g \\in [SetC -> BOOLEAN] : \\E p \\in SetC : ~f[p] /\\ "
+                           "g = [f EXCEPT ![p] = TRUE]}", fcn_ty, vmap))},
+                       order=["f"]),
+                Action("A2",
+                       guards=[self._vars_formula("\\E p \\in SetC : p \\notin seen", BOOL, vmap)],
+                       updates={"seen": ("in", self._vars_formula(
+                           "{t \\in SUBSET SetC : \\E p \\in SetC : p \\notin seen /\\ "
+                           "t = seen \\cup {p}}", set_ty, vmap))},
+                       order=["seen"]),
+            ]
+            invs = [("Inv1", self._vars_formula(f"Cardinality(seen) <= {size}", BOOL, vmap))]
+        elif variant == 1:
+            vs = [("f", fcn_ty), ("cur", scalar_ty)]
+            vmap = dict(vs)
+            init = {"f": ("eq", self._vars_formula("[p \\in SetC |-> FALSE]", fcn_ty, vmap)),
+                    "cur": ("in", self._vars_formula("SetC", set_ty, vmap))}
+            chooser = "CHOOSE p \\in SetC : p = cur"
+            actions = [
+                Action("A1",
+                       guards=[self._vars_formula("f[cur] = FALSE", BOOL, vmap)],
+                       updates={"f": ("eq", self._vars_formula(
+                           f"[f EXCEPT ![{chooser}] = TRUE]", fcn_ty, vmap)),
+                                "cur": ("eq", self._vars_formula(chooser, scalar_ty, vmap))},
+                       order=["f", "cur"]),
+                Action("A2",
+                       guards=[self._vars_formula("f[cur] = TRUE", BOOL, vmap)],
+                       updates={"cur": ("eq", self._vars_formula(chooser, scalar_ty, vmap))},
+                       order=["cur"]),
+            ]
+            invs = [("Inv1", self._vars_formula(
+                "Cardinality({p \\in SetC : f[p]}) <= 1", BOOL, vmap))]
+        else:
+            vs = [("used", set_ty), ("cur", scalar_ty)]
+            vmap = dict(vs)
+            init = {"used": ("eq", self._vars_formula("{}", set_ty, vmap)),
+                    "cur": ("in", self._vars_formula("SetC", set_ty, vmap))}
+            fresh = "CHOOSE p \\in SetC : p \\notin used"
+            actions = [
+                Action("A1",
+                       guards=[self._vars_formula(f"Cardinality(used) < {size}", BOOL, vmap)],
+                       updates={"cur": ("eq", self._vars_formula(fresh, scalar_ty, vmap)),
+                                "used": ("eq", self._vars_formula(
+                                    f"used \\cup {{{fresh}}}", set_ty, vmap))},
+                       order=["cur", "used"]),
+                Action("A2",
+                       guards=[self._vars_formula(f"Cardinality(used) = {size}", BOOL, vmap)],
+                       updates={"cur": ("eq", self._vars_formula(
+                           "CHOOSE p \\in SetC : p = cur", scalar_ty, vmap))},
+                       order=["cur"]),
+            ]
+            invs = [("Inv1", self._vars_formula(
+                f"Cardinality(used) <= {size}", BOOL, vmap))]
+        s = Spec(name, vs, init, actions, invariants=invs, typeok=True,
+                 deadlock=False, ok_guards=True, pool=sorted(self.g.pool),
+                 variant=name, features={"unpinned_scalarset": kind},
+                 consts=[("SetC", set_ty, cfg_val)])
+        s.unpinned_scalarset = True
+        return s
+
+    def unpinned_symmetry_variant(self, name, variant):
+        """Bounded coupled-subgroup and fresh-allocator symmetry templates.
+
+        These complement the SetC-only cases with the two constant kinds the
+        autosym certifiers require: a coupled constant relation (`Rel`) over
+        two unpinned model-value sets, and an injective memo table with a
+        pinned empty-slot marker (`Empty`) and allocator `CHOOSE`.
+        """
+        if variant == "coupled":
+            set_ty = ("set", INT(1), 2)
+            owned_ty = ("fcn", INT(1), ("set", INT(1), 2), 2)
+            vs = [("owned", owned_ty)]
+            vmap = dict(vs)
+            init = {"owned": ("eq", self._vars_formula(
+                "[c \\in SetC |-> {}]", owned_ty, vmap))}
+            actions = [Action(
+                "A1", param=("c", INT(1), text_node("SetC", set_ty)),
+                updates={"owned": ("eq", self._vars_formula(
+                    "[owned EXCEPT ![c] = @ \\cup {Rel[c]}]", owned_ty, vmap))},
+                order=["owned"])]
+            invs = [("Inv1", self._vars_formula(
+                "\\A c \\in SetC : owned[c] \\subseteq SetK", BOOL, vmap))]
+            consts = [("SetC", set_ty, "{c1, c2}"),
+                      ("SetK", set_ty, "{k1, k2}"),
+                      ("c1", MV, "c1"), ("c2", MV, "c2"),
+                      ("k1", MV, "k1"), ("k2", MV, "k2")]
+            defs = ["Rel == c1 :> k1 @@ c2 :> k2"]
+            feats = {"unpinned_scalarset": "coupled",
+                     "symmetry_variant": "coupled"}
+        else:
+            last_ty = STR
+            tbl_ty = ("fcn", INT(1), STR, 2)
+            vs = [("last", last_ty), ("tbl", tbl_ty)]
+            vmap = dict(vs)
+            init = {
+                "last": ("eq", self._vars_formula("Empty", last_ty, vmap)),
+                "tbl": ("eq", self._vars_formula(
+                    "[h \\in SetC |-> Empty]", tbl_ty, vmap)),
+            }
+            actions = [Action(
+                "A1",
+                updates={"last": ("eq", Node(P("HashOf(Token)"), [], last_ty)),
+                         "tbl": ("eq", self._vars_formula(
+                             "[tbl EXCEPT ![HashOf(Token)] = Token]", tbl_ty, vmap))},
+                order=["last", "tbl"])]
+            invs = [("Inv1", self._vars_formula(
+                "(\\A h \\in SetC : (tbl[h] = Empty \\/ tbl[h] = Token)) /\\ "
+                "(last = Empty \\/ last \\in SetC)", BOOL, vmap))]
+            consts = [("SetC", ("set", MV, 3), "{h1, h2, h3}"),
+                      ("Empty", MV, "Empty"), ("Token", MV, "Token")]
+            defs = [
+                "HashOf(v) == IF \\E h \\in SetC : tbl[h] = v "
+                "THEN CHOOSE h \\in SetC : tbl[h] = v "
+                "ELSE CHOOSE h \\in SetC : tbl[h] = Empty",
+            ]
+            feats = {"unpinned_scalarset": "freshalloc",
+                     "symmetry_variant": "freshalloc"}
+        s = Spec(name, vs, init, actions, invariants=invs, defs=defs,
+                 typeok=False, deadlock=False, ok_guards=False,
+                 pool=sorted(self.g.pool), variant=name,
+                 consts=consts, features=feats)
+        s.unpinned_scalarset = True
+        return s
+
+    def recent_template_spec(self, name):
+        """A bounded spec exercising the recent lowering/optimization surface:
+        higher-order Apply + a cfg operator override, set-to-sequence CHOOSE
+        recursion, integer extremum CHOOSE, multi-bound map/function, tuple
+        binders, filtered-base SUBSET witness/complement existentials, guarded
+        disjunction actions, and conjunctive fairness."""
+        n_ty, int_ty = INT(3), INT(3)
+        s_ty, sq_ty = ("set", int_ty, 2), ("seq", int_ty, 2)
+        vs = [("n", n_ty), ("st", s_ty), ("sq", sq_ty)]
+        vmap = dict(vs)
+        init = {
+            "n": ("eq", text_node("0", n_ty)),
+            "st": ("eq", text_node("{1, 2}", s_ty)),
+            "sq": ("eq", text_node("Build({1, 2})", sq_ty)),
+        }
+        subset_domain = text_node("SUBSET (-3..3)", ("set", ("set", INT(3), 3), 16))
+        a4 = Action("A4",
+                    updates={"st": ("eq", self._vars_formula(
+                                 "(IF st = {} THEN {1} ELSE {})", s_ty, vmap)),
+                             "n": ("eq", Node(P("(IF b' = b THEN 1 ELSE 2)"), [], n_ty))},
+                    order=["st", "n"])
+        a4.fn_app = ("inline", "b", subset_domain, [leaf("st", s_ty)])
+        a5 = Action("A5",
+                    updates={"n": ("eq", Node(P(
+                        "(IF UNCHANGED <<b>> THEN (IF b = {} THEN 1 ELSE 2) ELSE 0)"),
+                        [], n_ty))},
+                    order=["n"])
+        a5.fn_app = ("inline", "b", subset_domain, [leaf("st", s_ty)])
+        actions = [
+            Action("A1", guards=[self._vars_formula("n < 3", BOOL, vmap)],
+                   updates={"n": ("eq", Node(P("Apply(Op, ", 0, ")"),
+                                            [leaf("n", n_ty)], n_ty))},
+                   order=["n"]),
+            Action("A2", guards=[self._vars_formula("st # {}", BOOL, vmap)],
+                   updates={"st": ("eq", self._vars_formula("st \\ {Extremum(st)}", s_ty, vmap)),
+                            "sq": ("eq", self._vars_formula("Build(st)", sq_ty, vmap))},
+                   order=["st", "sq"]),
+            Action("A3",
+                   guards=[self._vars_formula("((n = 0 \\/ n # 0) /\\ (n <= 3))", BOOL, vmap)],
+                   updates={"n": ("eq", leaf("n", n_ty))},
+                   order=["n"]),
+            a4, a5,
+        ]
+        invs = [
+            ("Inv1", self._vars_formula("SubsetWitness(st) /\\ SubsetComplement(st)", BOOL, vmap)),
+            ("Inv2", self._vars_formula(
+                "DOMAIN MultiFn(st, {1, 2}) = (st \\X {1, 2})", BOOL, vmap)),
+            ("Inv3", self._vars_formula(
+                "Cardinality(MultiMap(st, {1, 2})) <= 8 /\\ "
+                "Cardinality(MultiUnion(st, {1, 2})) <= 8 /\\ "
+                "Cardinality(SUBSET {1, 2, 3}) = 8 /\\ TupleBind(3)", BOOL, vmap)),
+        ]
+        defs = [
+            "Apply(F(_), x) == F(x)",
+            "G(x) == x + 1",
+            "RECURSIVE Build(_)\nBuild(T) == IF T = {} THEN <<>> ELSE "
+            "LET x == CHOOSE y \\in T : TRUE IN <<G(x)>> \\o Build(T \\ {x})",
+            "Extremum(S) == CHOOSE x \\in S : \\A y \\in S : x >= y",
+            "SubsetWitness(S) == \\E x \\in SUBSET {e \\in S : e # 0} : "
+            "TRUE /\\ x = {}",
+            "SubsetComplement(T) == \\E x \\in SUBSET {e \\in {1, 2, 3} : e # 0} : "
+            "(T \\subseteq {1, 2, 3}) /\\ T = {1, 2, 3} \\ x",
+            "MultiMap(S, T) == {x + y : x \\in S, y \\in T}",
+            "MultiUnion(S, T) == UNION {{x + y} : x \\in S, y \\in T}",
+            "MultiFn(S, T) == [x \\in S, y \\in T |-> x + y]",
+            "TupleBind(P) == \\E <<x, y>> \\in ((1..2) \\X (1..2)) : x + y = P",
+        ]
+        overrides = [("Op", "op", "x", "x + 1")]
+        raw = ["WF_vars((A1 \\/ A2) /\\ (st = st))"]
+        live = ("<>", self._vars_formula("n <= 3", BOOL, vmap), self._vars_formula("TRUE", BOOL, vmap))
+        return Spec(name, vs, init, actions, invariants=invs, typeok=True,
+                    live=live, raw_fairness=raw, defs=defs, overrides=overrides,
+                    deadlock=False, ok_guards=True, pool=sorted(self.g.pool),
+                    variant=name, features={
+                        "higher_order_override": "Apply(Op, n)",
+                        "seq_choose_recursion": "Build(st)",
+                        "extremum_choose": "Extremum(st)",
+                        "multi_bound": "MultiMap/MultiUnion/MultiFn/TupleBind",
+                        "subset_existentials": "witness+complement",
+                        "guarded_disjunction": "leading_conjunct",
+                        "conjunctive_fairness": "wf_disjunction",
+                        "wrap_formal_primed": "b' = b",
+                        "wrap_formal_unchanged": "UNCHANGED <<b>>",
+                    })
+
+    def _state_pred_on(self, v, t):
+        n = self.g.scoped([(v, t)], lambda: self.g.expr(BOOL, 1))
+        if v in n.free:
+            return n
+        vv = leaf(v, t)
+        return Node(P("(", 0, " = ", 0, ") /\\ (", 1, ")"), [vv, n], BOOL)
+
+    def _add_guarded_disjunction(self, s):
+        if not s.actions:
+            return
+        a = s.actions[0]
+        v, t = s.vars[0]
+        b1 = self._state_pred_on(v, t)
+        b2 = self._state_pred_on(v, t)
+        vv = leaf(v, t)
+        tail = Node(P("((", 0, " = ", 0, ") \\/ ~(", 0, " = ", 0, "))"),
+                    [vv], BOOL)
+        g = Node(P("(((", 0, ") \\/ (", 1, ")) /\\ ", 2, ")"), [b1, b2, tail], BOOL)
+        a.guards.insert(0, g)
+        s.features["guarded_disjunction"] = "leading_conjunct"
+
+    def _add_conjunctive_fairness(self, s):
+        v, t = s.vars[-1]
+        guard = self._state_pred_on(v, t)
+        stutters = []
+        for i in range(2):
+            g = self._state_pred_on(v, t)
+            stutters.append(Action(f"FairAux{i + 1}", guards=[g],
+                                   updates={}, order=[]))
+        # Prepend two state-guarded stutter actions so the fairness formula
+        # always has the plain A1/A2 shape, then renumber all actions in order
+        # (fairness indices shift with the old actions).
+        s.actions = stutters + s.actions
+        s.fairness = [(k, None if j is None else j + 2) for k, j in s.fairness]
+        for i, a in enumerate(s.actions):
+            a.name = f"A{i + 1}"
+        s.raw_fairness.append(
+            f"WF_vars((A1 \\/ A2) /\\ ({guard.render()}))")
+        if s.live is None:
+            s.live = self.liveness()
+        s.features["conjunctive_fairness"] = "wf_disjunction"
 
     def probe_spec(self, name, probe, inputs, features, invariant=None):
         """A two-state spec that evaluates `probe` in Next.
@@ -253,41 +586,141 @@ class SpecGen:
                     invariants=[("Inv1", inv)], deadlock=False, ok_guards=False, pool=sorted(g.pool), variant=name,
                     features={"wide_collection_chain": f"steps={steps} width={width} peak={peak} chunk={chunk}"})
 
-    def wrap_action(self, a):
+    def _varying_pred(self, v, t):
+        """A state predicate on variable `v` that changes with its value."""
+        x = leaf(v, t)
+        k = t[0]
+        if k == "bool":
+            return x
+        if k == "int":
+            return Node(P("(", 0, " = 0)"), [x], BOOL)
+        if k == "str":
+            return Node(P("(", 0, ' = "a")'), [x], BOOL)
+        if k == "mv":
+            return Node(P("(", 0, " = m1)"), [x], BOOL)
+        if k == "set":
+            return Node(P("(Cardinality(", 0, ") = 0)"), [x], BOOL)
+        if k == "seq":
+            return Node(P("(Len(", 0, ") = 0)"), [x], BOOL)
+        if k == "bag":
+            return Node(P("(BagCardinality(", 0, ") = 0)"), [x], BOOL)
+        if k == "fcn":
+            return Node(P("(DOMAIN ", 0, " = {})"), [x], BOOL)
+        return self._state_pred_on(v, t)
+
+    def _distinct_literal(self, old, ty):
+        for _ in range(8):
+            lit = self.g.literal(ty)
+            if lit.render() != old.render():
+                return lit
+        return None
+
+    def wrap_action(self, a, s=None):
         """Apply the action's updates through an action-level function (#471).
 
-        Cycled shapes: a single integer binder, a model-value binder, two
-        binders applied with two arguments, and tuple destructuring, each as an
-        inline constructor or as a module-level action function (`DefKind::Fn`)
-        applied to the same arguments. Every `FN_APP_EVERY`-th spec applies an
-        argument outside the domain (or with the wrong tuple arity) so both
-        tiers must also agree on the failure.
+        The wrapper's formal parameters are referenced observably: the
+        condition selects between two distinct legal update values (never the
+        same expression on both IF branches), with unshifted, primed `'`, and
+        actual `UNCHANGED <<...>>` formal uses. Valid call sites pass varying
+        state-dependent conditional arguments; every `FN_APP_EVERY`-th spec
+        still calls outside the domain (or wrong tuple arity) so both tiers
+        must agree on that failure.
         """
         g = self.g
         self.fn_apps += 1
         x, y = g.fresh("f"), g.fresh("f")
-        kind = self.rng.randrange(4)
+        kind = (self.index + self.fn_apps) % 4
+        vars_ = list(s.vars) if s is not None else list(self.state_env)
+        order = list(a.order)
+        mode = (self.index + self.fn_apps) % 3
+        first = vars_[0][0] if len(vars_) > 1 else None
+        targets = [v for v in reversed(order) if v in a.updates]
+        chosen = None
+        for tgt in targets:
+            pool = [(v, t) for i, (v, t) in enumerate(vars_)
+                    if (first is None or i > 0) and v != tgt]
+            if not pool:
+                if len(vars_) == 1 and vars_[0][0] == tgt:
+                    pool = [(tgt, dict(vars_)[tgt])]
+                else:
+                    continue
+            if mode == 2:
+                rest_pool = [p for p in pool if p[0] not in order]
+                arg_var, arg_ty = (rest_pool or pool)[0]
+            elif mode == 1:
+                upd_pool = [p for p in pool if p[0] in order]
+                arg_var, arg_ty = (upd_pool or pool)[0]
+            else:
+                arg_var, arg_ty = pool[0]
+            uk, old = a.updates[tgt]
+            other = self._distinct_literal(old, old.ty)
+            if other is not None:
+                chosen = (tgt, uk, old, other, arg_var, arg_ty)
+                break
+        if chosen is None:
+            return
+        tgt, uk, old, other, arg_var, arg_ty = chosen
+        vleaf = leaf(arg_var, arg_ty)
+        varying = self._varying_pred(arg_var, arg_ty)
+        # Keep ENABLED in the valid argument condition while pairing it with a
+        # genuinely state-varying predicate (not an always-enabled stutter).
+        arg_pred = Node(P("ENABLED (", 0, "' = ", 0, ") /\\ (", 1, ")"),
+                        [vleaf, varying], BOOL)
+
+        def choose(a_, b_, ty):
+            return Node(P("(IF ", 0, " THEN ", 1, " ELSE ", 2, ")"),
+                        [arg_pred, a_, b_], ty)
+
         if kind == 0:
-            binders, domain = x, text_node("1..2", ("set", INT(2), 2))
-            good, bad = [text_node("1", INT(2))], [text_node("3", INT(2))]
+            ty = INT(2)
+            binders, domain = x, text_node("1..2", ("set", ty, 2))
+            good, bad = [choose(text_node("1", ty), text_node("2", ty), ty)], [text_node("3", ty)]
         elif kind == 1:
             binders, domain = x, text_node("{m1, m2}", ("set", MV, 2))
-            good, bad = [text_node("m1", MV)], [text_node("m3", MV)]
+            good = [choose(text_node("m1", MV), text_node("m2", MV), MV)]
+            bad = [text_node("m3", MV)]
         elif kind == 2:
-            binders, domain = f"{x}, {y}", text_node("1..2", ("set", INT(2), 2))
-            good = [text_node("1", INT(2)), text_node("2", INT(2))]
-            bad = [text_node("1", INT(2)), text_node("3", INT(2))]
+            ty = INT(2)
+            binders, domain = f"{x}, {y}", text_node("1..2", ("set", ty, 2))
+            good = [choose(text_node("1", ty), text_node("2", ty), ty),
+                    choose(text_node("1", ty), text_node("2", ty), ty)]
+            bad = [text_node("1", ty), text_node("3", ty)]
         else:
             pair, longer = ("tup", (INT(2), INT(2))), ("tup", (INT(2), INT(2), INT(2)))
             binders, domain = f"<<{x}, {y}>>", text_node("{<<1, 2>>, <<2, 1>>}", ("set", pair, 2))
-            good, bad = [text_node("<<1, 2>>", pair)], [text_node("<<1, 2, 3>>", longer)]
-        # Cycle invalid arguments over the groups of 12 indices (one group
-        # advances per period regardless of which residues are reserved), so a
-        # reserved-residue schedule cannot pin every first call to the same
-        # invalid/valid phase.
+            good = [choose(text_node("<<1, 2>>", pair), text_node("<<2, 1>>", pair), pair)]
+            bad = [text_node("<<1, 2, 3>>", longer)]
         args = bad if (self.index // FN_APP_PERIOD + self.fn_apps) % FN_APP_EVERY == 0 else good
+        cond_mode = mode
+        if cond_mode == 2 and arg_var in order:
+            cond_mode = 0
+        if arg_var == tgt:
+            cond_mode = 0
+        names = [x] if kind in (0, 1) else [x, y]
+        def comparisons(prime=""):
+            if kind == 1:
+                return f"{names[0]}{prime} = m1"
+            if len(names) == 1:
+                return f"{names[0]}{prime} = 1"
+            return (f"({names[0]}{prime} = 1) /\\ "
+                    f"({names[1]}{prime} = 2)")
+        cmp_text = comparisons()
+        if cond_mode == 1:
+            cond_text = comparisons("'")
+        elif cond_mode == 2:
+            cond_text = f"UNCHANGED <<{', '.join(names)}>> /\\ ({cmp_text})"
+        else:
+            cond_text = cmp_text
+        cond = Node(P(cond_text), [], BOOL)
+        new_rhs = Node(P("(IF ", 0, " THEN ", 1, " ELSE ", 2, ")"),
+                       [cond, old, other], old.ty)
+        a.updates[tgt] = (uk, new_rhs)
+        if cond_mode == 1 and arg_var in order and tgt in order and arg_var != tgt:
+            order.remove(arg_var)
+            order.insert(order.index(tgt), arg_var)
+            a.order = order
         # A module-level action function cannot see the calling action's
-        # parameter or inner `\E` variable, so those bodies stay inline.
+        # parameter or inner `\\E` variable, so those bodies stay inline.
         captured = a.param is not None or a.inner is not None
         if captured or self.rng.random() < .5:
             a.fn_app = ("inline", binders, domain, args)
@@ -410,8 +843,8 @@ class SpecGen:
             a.inner = self.param(s, "q")
             env.append(a.inner[:2])
         a.updates = self.updates(s, a.order, env)
-        if r.random() < .18:
-            self.wrap_action(a)
+        if a.order and r.random() < .22:
+            self.wrap_action(a, s)
         elif r.random() < .12:
             self.counted_fn_app_guard(a)
         if a.order and r.random() < .15:
