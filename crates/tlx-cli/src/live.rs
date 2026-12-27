@@ -326,7 +326,7 @@ pub fn find_error<T: Tier>(
     let saved = crate::report::SavedTraces::capture(m, &mut found.report);
     // (TLC names the violated properties where its search stopped.)
     crate::report::record_search_stats(base, &found.report);
-    let outcome = match rendered(base, fired.result(&input), view, false) {
+    let outcome = match rendered(base, fired.result(&input, &atoms), view, false) {
         Liveness::Violated(properties, counterexample, lasso) => {
             tlx_runtime::Outcome::TemporalViolated { properties, counterexample, lasso: lasso.map(Box::new) }
         }

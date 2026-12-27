@@ -9,7 +9,6 @@
 
 use std::sync::Arc;
 
-use tlx_live::Bits;
 use tlx_sema::hir::Expr;
 use tlx_value::Value;
 
@@ -114,9 +113,6 @@ impl InterpModel {
             }
 
             let need_concrete_eval = !next_volatile && !live_volatile;
-            let mut state_bits = Vec::with_capacity(if need_concrete_eval { states.len() } else { 0 });
-            let mut step_bits = Vec::with_capacity(if need_concrete_eval { states.len() } else { 0 });
-
             for k in 0..states.len() {
                 let next_k = if k + 1 < states.len() { k + 1 } else { cycle };
                 let level = k as u32 + 1;
@@ -125,30 +121,63 @@ impl InterpModel {
                 if !next_volatile && !stuttering {
                     self.verify_step(&plain, &states[k], &states[next_k], level, true, false)?;
                 }
-
-                if need_concrete_eval {
-                    let (sb, ab) = self.eval_concrete_lasso_pos(&states[k], &states[next_k], level)?;
-                    state_bits.push(sb);
-                    step_bits.push(ab);
-                }
             }
 
             if need_concrete_eval {
-                let fairness: Vec<tlx_live::Fairness> = self
-                    .live
-                    .fairness
-                    .iter()
-                    .map(|f| tlx_live::Fairness { strong: f.strong, enabled: f.enabled, taken: f.taken })
-                    .collect();
-                if !tlx_live::eval_fairness(&fairness, &state_bits, &step_bits, cycle) {
-                    return Err("liveness lasso violates specification fairness constraints".into());
+                let mut state_memos = vec![tlx_live::AtomMemo::new(self.live.state_atoms.len()); states.len()];
+                let mut step_memos = vec![tlx_live::AtomMemo::new(self.live.action_atoms.len()); states.len()];
+                let mut eval_formula = |f: &tlx_live::Ltl| -> Result<bool, String> {
+                    tlx_live::try_eval_lasso(
+                        f,
+                        states.len(),
+                        cycle,
+                        &mut |pos, atom| {
+                            let idx = atom as usize;
+                            if idx >= self.live.state_atoms.len() {
+                                return Ok(false);
+                            }
+                            if let Some(b) = state_memos[pos].get(idx) {
+                                return Ok(b);
+                            }
+                            let b = self
+                                .live
+                                .eval_lasso_state_atom(&self.ip, idx, &states[pos], pos as u32 + 1)
+                                .map_err(|e| self.error(e).message)?;
+                            state_memos[pos].set(idx, b);
+                            Ok(b)
+                        },
+                        &mut |pos, atom| {
+                            let idx = atom as usize;
+                            if idx >= self.live.action_atoms.len() {
+                                return Ok(false);
+                            }
+                            if let Some(b) = step_memos[pos].get(idx) {
+                                return Ok(b);
+                            }
+                            let next_k = if pos + 1 < states.len() { pos + 1 } else { cycle };
+                            let b = self
+                                .live
+                                .eval_lasso_action_atom(&self.ip, idx, &states[pos], &states[next_k], pos as u32 + 1)
+                                .map_err(|e| self.error(e).message)?;
+                            step_memos[pos].set(idx, b);
+                            Ok(b)
+                        },
+                    )
+                };
+                for f in &self.live.fairness {
+                    let fair = tlx_live::Fairness { strong: f.strong, enabled: f.enabled, taken: f.taken };
+                    if !eval_formula(&fair.to_ltl())? {
+                        return Err("liveness lasso violates specification fairness constraints".into());
+                    }
                 }
                 for name in properties {
-                    let violated = self.live.props.iter().enumerate().any(|(idx, (p, prop_f))| {
-                        p == name
-                            && !tlx_live::eval_lasso(&self.live.alone[idx], &state_bits, &step_bits, cycle)
-                            && !tlx_live::eval_lasso(prop_f, &state_bits, &step_bits, cycle)
-                    });
+                    let mut violated = false;
+                    for (idx, (p, prop_f)) in self.live.props.iter().enumerate() {
+                        if p == name && !eval_formula(&self.live.alone[idx])? && !eval_formula(prop_f)? {
+                            violated = true;
+                            break;
+                        }
+                    }
                     if !violated {
                         return Err(format!("liveness lasso does not violate reported temporal property `{name}`"));
                     }
@@ -415,19 +444,6 @@ impl InterpModel {
                 Ok(())
             }
         }
-    }
-
-    fn eval_concrete_lasso_pos(&self, src: &Arc<[Value]>, dst: &Arc<[Value]>, level: u32) -> Result<(Bits, Bits), String> {
-        let mut state_memo = tlx_live::AtomMemo::new(self.live.state_atoms.len());
-        let step_words = self.live.eval_action_bits_with(
-            &mut state_memo,
-            |i| self.live.eval_state_atom(&self.ip, i, src, level).map_err(|e| self.error(e).message),
-            |i| self.live.eval_action_atom(&self.ip, i, src, dst, level).map_err(|e| self.error(e).message),
-        )?;
-        let state_words = self.live.eval_state_bits_in(&mut state_memo, |i| {
-            self.live.eval_state_atom(&self.ip, i, src, level).map_err(|e| self.error(e).message)
-        })?;
-        Ok((Bits::from_words(&state_words), Bits::from_words(&step_words)))
     }
 }
 

@@ -69,6 +69,7 @@ mod optimization_ordered;
 mod output;
 mod paranoid;
 mod partial_equiv_sym;
+mod per_solution_livecheck;
 mod phase_projection;
 mod prerun;
 mod property_classify;
@@ -161,6 +162,7 @@ fn all_test_files_registered() {
         "output",
         "paranoid",
         "partial_equiv_sym",
+        "per_solution_livecheck",
         "phase_projection",
         "prerun",
         "property_classify",

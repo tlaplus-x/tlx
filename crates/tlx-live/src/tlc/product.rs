@@ -180,7 +180,17 @@ impl TProduct {
     }
 
     /// Adds the nodes and edges of the next event of the search.
-    pub(super) fn event<X: Expand + ?Sized>(&mut self, ev: &Event, ex: &mut X, pats: &mut Pats) -> Result<(), X::Error> {
+    /// When `stop_on_fire` is true (single-slot early-termination replay),
+    /// stops expanding as soon as an on-demand stuttering self-loop reaches an
+    /// accepting sink (`self.fire.is_some()`), matching TLC's immediate
+    /// `InvariantViolatedException` throw in `TableauLiveChecker.addNextState`.
+    pub(super) fn event<X: Expand + ?Sized>(
+        &mut self,
+        ev: &Event,
+        ex: &mut X,
+        pats: &mut Pats,
+        stop_on_fire: bool,
+    ) -> Result<(), X::Error> {
         let aut = Arc::clone(&self.aut);
         match ev {
             Event::Init { node, conc, bits } => {
@@ -198,11 +208,14 @@ impl TProduct {
                 self.done[*node as usize] = true;
                 if self.tableau {
                     for v in self.nodes_of(*node) {
-                        self.expand(v, Cow::Borrowed(exp), ex, pats)?;
+                        self.expand(v, Cow::Borrowed(exp), ex, pats, stop_on_fire)?;
+                        if stop_on_fire && self.fire.is_some() {
+                            break;
+                        }
                     }
                 } else {
                     let v = self.node(*node, 0).0;
-                    self.expand(v, Cow::Borrowed(exp), ex, pats)?;
+                    self.expand(v, Cow::Borrowed(exp), ex, pats, stop_on_fire)?;
                     self.written[*node as usize] = true;
                 }
             }
@@ -325,7 +338,14 @@ impl TProduct {
     /// Adds the edges of node `v` for the steps of `exp` (TLC's
     /// `addNextState`), expanding new nodes of done graph nodes at once
     /// from their state.
-    fn expand<'e, X: Expand + ?Sized>(&mut self, v: u32, exp: Cow<'e, Expansion>, ex: &mut X, pats: &mut Pats) -> Result<(), X::Error> {
+    fn expand<'e, X: Expand + ?Sized>(
+        &mut self,
+        v: u32,
+        exp: Cow<'e, Expansion>,
+        ex: &mut X,
+        pats: &mut Pats,
+        stop_on_fire: bool,
+    ) -> Result<(), X::Error> {
         let aut = Arc::clone(&self.aut);
         self.bits[v as usize] = pats.id(&exp.bits);
         self.xconc[v as usize] = exp.conc;
@@ -344,11 +364,20 @@ impl TProduct {
                         continue;
                     }
                     // (In a node expanded on demand, the stuttering step is
-                    // the first: TLC's self-loop. TLC stops expanding the
-                    // node there, and its search after the event; the
-                    // product here stays complete for callers that go on.)
+                    // the first: TLC's self-loop. When `stop_on_fire` is set,
+                    // flush ancestor edges and stop immediately as TLC's
+                    // `TableauLiveChecker` throws `InvariantViolatedException`;
+                    // otherwise keep the product complete for callers that go on.)
                     if on_demand && f.sidx == 0 && self.fire.is_none() && self.sinks.get(q2 as usize) == Some(&true) {
                         self.fire = Some(f.v);
+                        if stop_on_fire {
+                            while let Some(f) = stack.pop() {
+                                self.start[f.v as usize] = self.edges.len();
+                                self.len[f.v as usize] = f.out.len() as u32;
+                                self.edges.extend(f.out);
+                            }
+                            return Ok(());
+                        }
                     }
                     let (w, fresh) = self.node(s.node, q2);
                     let add = fresh || (!self.tableau && !self.written[s.node as usize]) || !f.out.iter().any(|e| e.to == w);

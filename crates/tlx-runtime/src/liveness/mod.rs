@@ -16,7 +16,7 @@ mod shape;
 mod trace;
 
 pub use expand::{expand_concrete, par_map, ConcreteExpansion, ConcreteStep, STUTTER};
-pub use search::{find_error, Fired, Found, SearchAtoms};
+pub use search::{find_error, Fired, Found, SearchAtoms, SlotExpansion};
 pub use shape::Lasso;
 pub use trace::check_trace;
 

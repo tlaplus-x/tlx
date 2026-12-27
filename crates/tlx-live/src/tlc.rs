@@ -156,15 +156,48 @@ impl<E> ConcreteChecker<E> {
         ConcreteChecker { slots, pats: Pats::new() }
     }
 
-    /// The next event of the search.
+    /// Number of per-`OrderOfSolution` slots in this checker (aligned 1-to-1
+    /// with [`schedule_solution_checks`]).
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// The next event of the search across all slots (used by `check_concrete`
+    /// under VIEW / SYMMETRY, where the product stays complete).
     pub fn event<X: Expand<Error = E> + ?Sized>(&mut self, ev: &Event, ex: &mut X) {
         for s in &mut self.slots {
             if s.err.is_none() {
-                if let Err(e) = s.p.event(ev, ex, &mut self.pats) {
+                if let Err(e) = s.p.event(ev, ex, &mut self.pats, false) {
                     s.err = Some(e);
                 }
             }
         }
+    }
+
+    /// Feed `ev` (`Event::Init`) to a single `OrderOfSolution` slot.
+    pub fn init_slot<X: Expand<Error = E> + ?Sized>(&mut self, slot: usize, ev: &Event, ex: &mut X) -> Result<(), E> {
+        debug_assert!(matches!(ev, Event::Init { .. }), "init_slot requires Event::Init");
+        let s = &mut self.slots[slot];
+        if s.err.is_none() {
+            s.p.event(ev, ex, &mut self.pats, true)?;
+        }
+        Ok(())
+    }
+
+    /// Feed `ev` (`Event::Next`) to a single `OrderOfSolution` slot, propagating
+    /// any on-demand expansion error directly and returning
+    /// `Ok(Some((prop, lasso)))` immediately when this slot reaches an
+    /// accepting sink with an empty PEM.
+    pub fn next_slot<X: Expand<Error = E> + ?Sized>(&mut self, slot: usize, ev: &Event, ex: &mut X) -> Result<Option<(usize, CLasso)>, E> {
+        debug_assert!(matches!(ev, Event::Next { .. }), "next_slot requires Event::Next");
+        let s = &mut self.slots[slot];
+        if s.err.is_none() {
+            s.p.event(ev, ex, &mut self.pats, true)?;
+        }
+        if s.p.fire.is_some() {
+            return Ok(Some((s.prop, s.p.fire_lasso())));
+        }
+        Ok(None)
     }
 
     /// After an event: the violation TLC reports at once, during its search,
@@ -286,12 +319,14 @@ mod check_trie;
 mod formula;
 mod par_set;
 mod product;
+mod schedule;
 mod tableau;
 
 pub use check_trie::{AtomMemo, LiveLimitError, StateCheckTrie};
 pub use formula::{check_size, referenced_atoms, schedule_checks, tableau_initial_checks, CheckExpr, LiveChecks};
 use formula::{has_pem_free_accepting_sink, solutions, Pem, Solution};
 use product::{Pats, TProduct};
+pub use schedule::{schedule_solution_checks, SolutionChecks, SolutionSchedule};
 use tableau::particle_tableau;
 
 #[cfg(test)]
@@ -687,6 +722,22 @@ mod tests {
                 let want_early =
                     sols.iter().any(|sol| sol.tf.is_some() && sol.pems.iter().any(Pem::is_empty) && automaton(sol).1.iter().any(|&b| b));
                 assert_eq!(reports_early(f, fair), want_early, "reports_early of {f:?} under {fair:?}");
+
+                let got_sched = schedule_solution_checks([f], fair).unwrap();
+                assert_eq!(got_sched.solutions.len(), sols.len(), "schedule_solution_checks count of {f:?} under {fair:?}");
+                for (si, (gs, sol)) in got_sched.solutions.iter().zip(&sols).enumerate() {
+                    let (ws, wa, wp, wi, _) = want_for(std::slice::from_ref(sol), fair);
+                    let as_live = LiveChecks {
+                        check_state: got_sched.fair_state.iter().chain(&gs.check_state).cloned().collect(),
+                        check_action: got_sched.fair_action.iter().chain(&gs.check_action).cloned().collect(),
+                        tableau: gs.tableau.clone(),
+                        referenced_states: Vec::new(),
+                        referenced_actions: Vec::new(),
+                    };
+                    assert_schedule_equiv(&as_live, &ws, &wa, &wp, 2, 1, &format!("solution {si} of {f:?} under {fair:?}"));
+                    assert_trie_equiv(&gs.tableau, &wp, 2, &format!("solution {si} tableau of {f:?} under {fair:?}"));
+                    assert_trie_equiv(&gs.init_tableau, &wi, 2, &format!("solution {si} init_tableau of {f:?} under {fair:?}"));
+                }
             }
         }
         // Negated `(<>p0 \/ <>p1) /\ (<>p2 \/ <>p3)` distributes in TLC solution
@@ -786,6 +837,21 @@ mod tests {
                 let want_early =
                     sols.iter().any(|sol| sol.tf.is_some() && sol.pems.iter().any(Pem::is_empty) && automaton(sol).1.iter().any(|&b| b));
                 assert_eq!(reports_early(mf, fair), want_early, "mixed case {idx} reports_early under {fair:?}");
+                let got_sched = schedule_solution_checks([mf], fair).unwrap();
+                assert_eq!(got_sched.solutions.len(), sols.len(), "mixed case {idx} solution count under {fair:?}");
+                for (si, (gs, sol)) in got_sched.solutions.iter().zip(&sols).enumerate() {
+                    let (ws, wa, wp, wi, _) = want_for(std::slice::from_ref(sol), fair);
+                    let as_live = LiveChecks {
+                        check_state: got_sched.fair_state.iter().chain(&gs.check_state).cloned().collect(),
+                        check_action: got_sched.fair_action.iter().chain(&gs.check_action).cloned().collect(),
+                        tableau: gs.tableau.clone(),
+                        referenced_states: Vec::new(),
+                        referenced_actions: Vec::new(),
+                    };
+                    assert_schedule_equiv(&as_live, &ws, &wa, &wp, 4, 1, &format!("mixed case {idx} sol {si} under {fair:?}"));
+                    assert_trie_equiv(&gs.tableau, &wp, 4, &format!("mixed case {idx} sol {si} tableau under {fair:?}"));
+                    assert_trie_equiv(&gs.init_tableau, &wi, 4, &format!("mixed case {idx} sol {si} init_tableau under {fair:?}"));
+                }
             }
         }
         // 5-atom balanced-tree BFS order regressions: factoring must preserve the
