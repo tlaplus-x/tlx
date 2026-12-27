@@ -455,9 +455,9 @@ impl Interp {
     }
 
     /// `CHOOSE vars \in s : pred` in TLC's normalized order: streams when
-    /// `ops::streams_normalized(s)` holds (`SUBSET S` / `kSubset(k, S)`), and
-    /// materializes via `ops::enumerate_normalized(s)` (or borrows an already
-    /// enumerated `Value::Set`) for all other sets.
+    /// `ops::can_stream_normalized(s)` holds (`Value::Interval`, `SUBSET S`, or
+    /// `kSubset(k, S)`), and materializes via `ops::enumerate_normalized(s)`
+    /// (or borrows an already enumerated `Value::Set`) for all other sets.
     pub(crate) fn choose_in(
         self: &Arc<Self>,
         vars: &BoundVars,
@@ -467,7 +467,7 @@ impl Interp {
         pred: &mut dyn FnMut(&Env) -> EResult<bool>,
     ) -> EResult<Value> {
         let budgeted = crate::interp::eval_fuel_active();
-        if ops::streams_normalized(s) {
+        if ops::can_stream_normalized(s) {
             let mut found = None;
             let mut err = None;
             ops::for_each_enumerated(s, &mut |x| {

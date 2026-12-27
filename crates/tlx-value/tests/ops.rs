@@ -1422,3 +1422,53 @@ fn nested_structural_emptiness_and_incremental_pop_first() {
     .unwrap();
     assert_eq!(got, vec![Value::empty_set()]);
 }
+
+#[test]
+fn can_stream_normalized_covers_intervals_and_matches_enumerate_normalized() {
+    for iv in [ops::interval(5, 3), ops::interval(0, 0), ops::interval(-7, -7), ops::interval(-3, 2), ops::interval(1, 5)] {
+        assert!(ops::can_stream_normalized(&iv), "{iv}");
+        assert!(!ops::streams_normalized(&iv), "streams_normalized must stay false for {iv}");
+        assert_eq!(ops::bound_kind(&iv), ops::BoundKind::Share);
+        assert!(!ops::materializes_under_growth_limit(&iv));
+        let mut streamed = Vec::new();
+        assert!(ops::for_each_enumerated(&iv, &mut |e| {
+            streamed.push(e);
+            Ok(true)
+        })
+        .unwrap());
+        assert_eq!(streamed, ops::enumerate_normalized(&iv).unwrap(), "{iv}");
+    }
+    assert!(ops::can_stream_normalized(&ops::powerset(&ops::interval(1, 4)).unwrap()));
+    assert!(ops::can_stream_normalized(&ops::ksubset(&int(2), &ops::interval(1, 4)).unwrap()));
+    assert!(!ops::can_stream_normalized(&ints(&[1, 2, 3])));
+    assert!(!ops::can_stream_normalized(&ops::fcn_set(&ops::interval(1, 2), &ops::interval(1, 2)).unwrap()));
+
+    // Huge valid intervals stream in normalized order and stop early in O(1) memory.
+    for (iv, want) in [
+        (ops::interval(1, 411_248_002), vec![int(1), int(2), int(3)]),
+        (ops::interval(-500_000_000, 500_000_000), vec![int(-500_000_000), int(-499_999_999), int(-499_999_998)]),
+        (ops::interval(1, i64::from(i32::MAX)), vec![int(1), int(2), int(3)]),
+    ] {
+        assert!(ops::can_stream_normalized(&iv));
+        let mut head = Vec::new();
+        let done = ops::for_each_enumerated(&iv, &mut |e| {
+            head.push(e);
+            Ok(head.len() < 3)
+        })
+        .unwrap();
+        assert!(!done);
+        assert_eq!(head, want);
+    }
+
+    // Overflowing intervals (> i32::MAX elements) fail upfront before yielding any element.
+    let overflow = ops::interval(0, i64::from(i32::MAX));
+    assert!(ops::can_stream_normalized(&overflow));
+    let mut visited = 0usize;
+    let err = ops::for_each_enumerated(&overflow, &mut |_| {
+        visited += 1;
+        Ok(false)
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("maximum representable size"), "{err}");
+    assert_eq!(visited, 0);
+}

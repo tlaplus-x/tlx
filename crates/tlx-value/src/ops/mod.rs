@@ -34,7 +34,7 @@ use crate::Result;
 use crate::{Sym, SymAtom};
 
 pub use enumerate::{
-    bound_kind, enumerate, enumerate_normalized, for_each_constrained_subset, for_each_element, for_each_enumerated,
+    bound_kind, can_stream_normalized, enumerate, enumerate_normalized, for_each_constrained_subset, for_each_element, for_each_enumerated,
     for_each_enumerated_seqs, for_each_enumerated_subsets, materialization_error, materializes_under_growth_limit, normalize_enumerated,
     over_set_bound, size_fact, size_fact_fuel, size_if_known, streams_normalized, BoundKind, SeqsVisitor, SizeFact, SubsetBase,
     SubsetVisitor,

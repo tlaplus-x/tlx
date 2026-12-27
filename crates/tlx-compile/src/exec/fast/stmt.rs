@@ -30,8 +30,9 @@ pub(crate) enum ValIter {
     /// materialized, as in the interpreter).
     Enumerate,
     /// Normalized order, streaming via `ops::for_each_enumerated` when
-    /// `ops::streams_normalized` holds (`SUBSET S` / `kSubset(k, S)`), used by
-    /// `IterMode::Normalized` (`x' \subseteq S`) and `CHOOSE`.
+    /// `ops::can_stream_normalized` holds (`Value::Interval`, `SUBSET S`, or
+    /// `kSubset(k, S)`), used by `IterMode::Normalized` (`x' \subseteq S`) and
+    /// `CHOOSE`.
     Normalized,
 }
 
@@ -181,9 +182,9 @@ impl Src {
 
     /// Statement-level successor loop (`Stmt::ForEach`): in batch action/Init
     /// mode (`fx.batch_emit`), bail out to the streaming interpreter when a
-    /// domain is a streaming powerset/kSubset above `INLINE_STREAM_CAP` instead
-    /// of buffering `O(2^|S|)` states in `StateBatch` or skipping
-    /// `exists_subset` pruning.
+    /// domain is a streamable powerset/kSubset or boxed interval above
+    /// `INLINE_STREAM_CAP` instead of buffering `O(|S|)` states in
+    /// `StateBatch` or skipping `exists_subset` pruning.
     fn run_stmt(&self, fx: &mut Fx, bind: Slot, f: &mut dyn FnMut(&mut Fx) -> R<bool>) -> R<bool> {
         self.run_inner(fx, bind, fx.batch_emit, f)
     }
@@ -448,7 +449,7 @@ impl Src {
                     ValIter::Enumerate => {
                         ops::for_each_enumerated(&v, &mut visit)?;
                     }
-                    ValIter::Normalized if ops::streams_normalized(&v) => {
+                    ValIter::Normalized if ops::can_stream_normalized(&v) => {
                         ops::for_each_enumerated(&v, &mut visit)?;
                     }
                     ValIter::Normalized => {
