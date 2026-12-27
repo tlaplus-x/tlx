@@ -685,24 +685,87 @@ fn post_cap_spec_trivial_conjuncts_reject_on_empty_init() {
 }
 
 #[test]
-fn constant_domain_errors_fail_at_startup_while_state_bounds_defer() {
-    let direct_and_post_cap: &[(&str, &str)] = &[
-        ("direct-div0", r"\A j \in {1 \div 0} : x # j"),
-        ("direct-nat", r"\A j \in Nat : x # j"),
-        ("direct-nonset", r"\A j \in 42 : x # j"),
-        ("direct-tuple-arity", r"\A <<a, b>> \in {1} : x # a"),
-        ("direct-tuple-stream", r"\A <<a, b>> \in SUBSET {1} : x # a"),
-        ("direct-empty-then-div0", r"\A a \in {}, j \in {1 \div 0} : x # j"),
-        ("direct-let-shadow-div0", r"\A j \in {k \in 1..2 : LET G == k IN (1 \div 0) = G} : x # j"),
-        ("postcap-div0", r"\A i \in 1..20000 : \A j \in (IF i = 19999 THEN {1 \div 0} ELSE {1}) : x # j"),
-        ("postcap-nat", r"\A i \in 1..20000 : \A j \in (IF i = 19999 THEN Nat ELSE {1}) : x # j"),
-        ("postcap-nonset", r"\A i \in 1..20000 : \A j \in (IF i = 19999 THEN 42 ELSE {1}) : x # j"),
-        ("postcap-tuple-arity", r"\A i \in 1..20000 : \A <<a, b>> \in (IF i = 19999 THEN {1} ELSE {<<1, 2>>}) : x # a"),
+fn failing_property_forall_domains_defer_to_leaf_with_tuple_exceptions() {
+    let spec_seq = |extra: &str, init: &str, prop: &str| {
+        format!(
+            "---- MODULE P ----\nEXTENDS Integers, Sequences\nVARIABLE x\nInit == {init}\nNext == x' = x\n{extra}\nProp == {prop}\n====\n"
+        )
+    };
+    let cases: &[(&str, &str, &str)] = &[
+        ("direct-tuple-index", "", r"\A q \in {<<1>>[2]} : q = 0"),
+        ("direct-div0", "", r"\A j \in {1 \div 0} : x # j"),
+        ("direct-head-empty", "", r"\A q \in Head(<<>>) : q = 0"),
+        ("direct-head-in-set", "", r"\A q \in {Head(<<>>), x} : q = 0"),
+        ("direct-head-in-set-rev", "", r"\A q \in {x, Head(<<>>)} : q = 0"),
+        ("direct-nat", "", r"\A j \in Nat : x # j"),
+        ("direct-nonset", "", r"\A j \in 42 : x # j"),
+        ("direct-choose-empty", "", r"\A j \in {CHOOSE y \in {} : TRUE} : x # j"),
+        ("direct-empty-then-tuple-index", "", r"\A a \in {}, j \in {<<1>>[2]} : x # j"),
+        ("direct-tuple-index-then-empty", "", r"\A j \in {<<1>>[2]}, a \in {} : x # j"),
+        ("direct-let-tuple-index", "", r"\A j \in {k \in 1..2 : LET G == k IN (<<1>>[2]) = G} : x # j"),
+        ("direct-multi-binder", "", r"\A q, r \in {<<1>>[2]} : q = r"),
+        ("direct-helper", "Wrap(s) == \\A q \\in {<<1>>[2]} : q = s", r"Wrap(0)"),
+        ("direct-let-wrapped", "", r"LET W == \A q \in {<<1>>[2]} : q = 0 IN W"),
+        ("direct-exists", "", r"\E q \in {<<1>>[2]} : q = 0"),
+        ("box-forall-head", "", r"[](\A q \in Head(<<>>) : q = 0)"),
+        ("postcap-tuple-index", "", r"\A i \in 1..20000 : \A j \in (IF i = 19999 THEN {<<1>>[2]} ELSE {1}) : x # j"),
+        ("postcap-zero-based-range", "", r"\A i \in 0..19999 : \A j \in (IF i = 19998 THEN {<<1>>[2]} ELSE {1}) : x # j"),
+        ("postcap-div0", "", r"\A i \in 1..20000 : \A j \in (IF i = 19999 THEN {1 \div 0} ELSE {1}) : x # j"),
+        ("postcap-head", "", r"\A i \in 1..20000 : \A j \in (IF i = 19999 THEN {Head(<<>>)} ELSE {1}) : x # j"),
+        ("postcap-nat", "", r"\A i \in 1..20000 : \A j \in (IF i = 19999 THEN Nat ELSE {1}) : x # j"),
+        ("postcap-nonset", "", r"\A i \in 1..20000 : \A j \in (IF i = 19999 THEN 42 ELSE {1}) : x # j"),
     ];
-    for &(label, prop) in direct_and_post_cap {
-        let (tla, cfg) = spec("", r"x \in {}", prop);
-        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &tla, cfg);
+
+    for &(label, extra, prop) in cases {
+        // State-level quantifier: empty Init never evaluates the leaf.
+        let tla = spec_seq(extra, r"x \in {}", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}-empty"), &tla, "INIT Init\nNEXT Next\nPROPERTY Prop\n");
+        assert_modes(&format!("{label}-empty"), &dir, 0, "Model checking completed. No error has been found.");
+
+        // A failing INVARIANT is checked before the initial property leaf.
+        let tla = spec_seq(&format!("Inv == x = 1\n{extra}"), "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}-inv"), &tla, "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n");
+        assert_modes(&format!("{label}-inv"), &dir, 12, "Error: Invariant Inv is violated by the initial state:");
+
+        // With a valid initial state the deferred leaf evaluates and fails.
+        let tla = spec_seq(extra, "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}-state"), &tla, "INIT Init\nNEXT Next\nPROPERTY Prop\n");
+        assert_modes(&format!("{label}-state"), &dir, 75, "Error:");
+    }
+
+    // Temporal bodies still fail at startup through liveness translation,
+    // even when Init produces no states.
+    for (label, prop) in [
+        ("temporal-forall-tuple-index", r"\A q \in {<<1>>[2]} : [](q = 0)"),
+        ("temporal-forall-head", r"\A q \in Head(<<>>) : [](q = 0)"),
+        ("temporal-forall-nat", r"\A j \in Nat : [](x # j)"),
+        ("temporal-forall-nonset", r"\A j \in 42 : [](x # j)"),
+        ("temporal-forall-div0-eventually", r"\A j \in {1 \div 0} : <>(x = j)"),
+        ("temporal-forall-leads-to", r"\A j \in {1 \div 0} : (x = j) ~> (x = j + 1)"),
+        ("temporal-postcap-tuple-index", r"\A i \in 1..20000 : \A j \in (IF i = 19999 THEN {<<1>>[2]} ELSE {1}) : [](x # j)"),
+    ] {
+        let tla = spec_seq("", r"x \in {}", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &tla, "INIT Init\nNEXT Next\nPROPERTY Prop\n");
         assert_modes(label, &dir, 75, "Error:");
+    }
+
+    // Non-empty closed constant tuple-binder mismatches fail at startup even
+    // with empty Init, while an empty sibling bound reports the tautology first.
+    for (label, prop) in [
+        ("tuple-arity", r"\A <<a, b>> \in {1} : x # a"),
+        ("tuple-stream", r"\A <<a, b>> \in SUBSET {1} : x # a"),
+        ("tuple-postcap", r"\A i \in 1..20000 : \A <<a, b>> \in (IF i = 19999 THEN {1} ELSE {<<1, 2>>}) : x # a"),
+    ] {
+        let tla = spec_seq("", r"x \in {}", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &tla, "INIT Init\nNEXT Next\nPROPERTY Prop\n");
+        assert_modes(label, &dir, 75, "Error:");
+    }
+    for (label, prop) in
+        [("tuple-then-empty", r"\A <<a, b>> \in {1}, c \in {} : x # a"), ("empty-then-tuple", r"\A c \in {}, <<a, b>> \in {1} : x # a")]
+    {
+        let tla = spec_seq("", r"x \in {}", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &tla, "INIT Init\nNEXT Next\nPROPERTY Prop\n");
+        assert_modes(label, &dir, 77, "Error: Temporal formula is a tautology (its negation is unsatisfiable).");
     }
 
     // Genuinely state-dependent domains must stay runtime quantifiers and pass on empty Init.
@@ -711,8 +774,8 @@ fn constant_domain_errors_fail_at_startup_while_state_bounds_defer() {
         ("state-x-then-div0", r"\A a \in {x}, j \in {1 \div 0} : x # j"),
         ("state-postcap-div-x", r"\A i \in 1..20000 : \A j \in (IF i = 19999 THEN {1 \div x} ELSE {1}) : x # j"),
     ] {
-        let (tla, cfg) = spec("", r"x \in {}", prop);
-        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &tla, cfg);
+        let tla = spec_seq("", r"x \in {}", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("pc-{label}"), &tla, "INIT Init\nNEXT Next\nPROPERTY Prop\n");
         assert_modes(label, &dir, 0, "Model checking completed. No error has been found.");
     }
 }

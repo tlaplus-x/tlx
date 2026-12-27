@@ -844,15 +844,18 @@ pub(super) enum ConstBoundsProbe {
     NonEmpty { total: Option<usize> },
     /// Probing stopped on the active deterministic evaluation-step fuel budget.
     Incomplete,
-    /// A closed constant-level bound domain failed evaluation, enumeration, or
-    /// tuple-binder matching in `Ctx::NONE` (startup evaluation error).
+    /// A non-empty closed constant `BoundVars::Tuple` domain failed element
+    /// destructuring in `Ctx::NONE` (TLC `SpecProcessor.processConfigProps`
+    /// `ContextEnumerator.nextElement()` startup evaluation error).
     ConstError(EvalError),
-    /// At least one bound could not be evaluated or validated in `Ctx::NONE`
-    /// because it depends on state/action/effects or an unbound outer local.
+    /// A bound domain could not be evaluated or validated in `Ctx::NONE`
+    /// because it depends on state/action/effects or an unbound outer local, or
+    /// its evaluation/enumeration failed and must be deferred to runtime leaf
+    /// checking (TLC ignores `contexts(...)` failures and falls back to a leaf).
     Failed,
 }
 
-fn classify_bound_err(ip: &Interp, set: &Expr, env: &Env, err: EvalError) -> ConstBoundsProbe {
+fn classify_tuple_bind_err(ip: &Interp, set: &Expr, env: &Env, err: EvalError) -> ConstBoundsProbe {
     if err.is_fuel_exhausted() {
         ConstBoundsProbe::Incomplete
     } else if !err.is_speculative_abort() && is_closed_const_bound_set(ip, set, env) {
@@ -871,9 +874,11 @@ fn classify_bound_err(ip: &Interp, set: &Expr, env: &Env, err: EvalError) -> Con
 /// constructs (`ENABLED`, primes, subscripted actions) even when unrelated
 /// definitions in the module use effects.
 ///
-/// When `compute_details` is `true`, also computes the bounded product
-/// cardinality and validates `BoundVars::Tuple` element shapes when all domains
-/// are non-empty (used by `classify::probe_forall`). When `false`, skips
+/// Domain evaluation/enumeration failures other than fuel exhaustion return
+/// `Failed`, matching TLC's `SpecProcessor.processConfigProps` fallback to the
+/// quantified leaf. When `compute_details` is `true`, also computes the bounded
+/// product cardinality and validates `BoundVars::Tuple` element shapes when all
+/// domains are non-empty (used by `classify::probe_forall`). When `false`, skips
 /// streamed cardinality computation and post-emptiness tuple validation so
 /// non-empty bounds return in `O(1)` (used by `liveness::Builder::formula`).
 pub(super) fn probe_const_bounds(ip: &Arc<Interp>, bounds: &[Bound], env: &Env, compute_details: bool) -> ConstBoundsProbe {
@@ -890,7 +895,8 @@ pub(super) fn probe_const_bounds(ip: &Arc<Interp>, bounds: &[Bound], env: &Env, 
         for b in bounds {
             let elems = match ip.bound_elems(&b.set, env, &Ctx::NONE) {
                 Ok(e) => e,
-                Err(err) => return classify_bound_err(ip, &b.set, env, err),
+                Err(err) if err.is_fuel_exhausted() => return ConstBoundsProbe::Incomplete,
+                Err(_) => return ConstBoundsProbe::Failed,
             };
             let slots = match &b.vars {
                 BoundVars::Many(ls) => ls.len(),
@@ -908,7 +914,7 @@ pub(super) fn probe_const_bounds(ip: &Arc<Interp>, bounds: &[Bound], env: &Env, 
                     let empty = match tlx_value::ops::for_each_enumerated(v, &mut |_| Ok(false)) {
                         Ok(empty) => empty,
                         Err(_) if tlx_value::fuel::is_exhausted() => return ConstBoundsProbe::Incomplete,
-                        Err(err) => return classify_bound_err(ip, &b.set, env, err.into()),
+                        Err(_) => return ConstBoundsProbe::Failed,
                     };
                     if empty {
                         any_empty = true;
@@ -940,11 +946,11 @@ pub(super) fn probe_const_bounds(ip: &Arc<Interp>, bounds: &[Bound], env: &Env, 
                         for i in 0..e.len() {
                             if budgeted {
                                 if let Err(err) = crate::interp::tick_eval_fuel() {
-                                    return classify_bound_err(ip, set, env, err);
+                                    return classify_tuple_bind_err(ip, set, env, err);
                                 }
                             }
                             if let Err(err) = ip.bind_bound_vars(vars, e.get(i), env) {
-                                return classify_bound_err(ip, set, env, err);
+                                return classify_tuple_bind_err(ip, set, env, err);
                             }
                         }
                     }
@@ -958,13 +964,13 @@ pub(super) fn probe_const_bounds(ip: &Arc<Interp>, bounds: &[Bound], env: &Env, 
                             }
                         });
                         if let Some(err) = bind_err {
-                            return classify_bound_err(ip, set, env, err);
+                            return classify_tuple_bind_err(ip, set, env, err);
                         }
                         if let Err(err) = r {
                             if tlx_value::fuel::is_exhausted() {
                                 return ConstBoundsProbe::Incomplete;
                             }
-                            return classify_bound_err(ip, set, env, err.into());
+                            return classify_tuple_bind_err(ip, set, env, err.into());
                         }
                     }
                 }
