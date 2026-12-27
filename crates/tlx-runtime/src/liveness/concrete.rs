@@ -452,22 +452,26 @@ impl<'a, M: Model> Concrete<'a, M> {
         tlx_live::Expansion { conc, bits: tlx_live::Bits::from_words(&e.bits), succ }
     }
 
-    /// The end of an event: its states are no longer needed.
-    fn end_event(&mut self) {
-        self.live.clear();
+    /// Keep `s` and its admitted successors alive for on-demand expansions during
+    /// the current event.
+    pub(super) fn begin_event(&mut self, conc: u32, s: M::State, succ: Vec<M::State>) {
+        self.live.insert(conc, (s, succ));
+    }
+
+    /// Drop cached on-demand expansions when moving to the next `OrderOfSolution`
+    /// slot (each slot evaluates only its own atoms).
+    pub(super) fn clear_slot_cache(&mut self) {
         self.cache.clear();
     }
 
-    pub(super) fn init_event_with(
-        &mut self,
-        checker: &mut tlx_live::ConcreteChecker<ModelError>,
-        node: u32,
-        conc: u32,
-        bits: &[u64],
-        hook: &mut GcHook<'_, M::State>,
-    ) {
-        let mut exp = HookExpand { cx: self, hook };
-        checker.event(&tlx_live::Event::Init { node, conc, bits: tlx_live::Bits::from_words(bits) }, &mut exp);
+    pub(super) fn record_steps(&mut self, n: u64) {
+        self.steps += n;
+    }
+
+    /// The end of an event: its states are no longer needed.
+    pub(super) fn end_event(&mut self) {
+        self.live.clear();
+        self.cache.clear();
     }
 
     /// The event of the search expanding state `conc` (expansion `e`), for
@@ -483,18 +487,6 @@ impl<'a, M: Model> Concrete<'a, M> {
         stats: Option<LiveStats>,
         found: &mut dyn FnMut(u32, M::State, u64),
     ) {
-        self.next_event_with(checker, conc, e, stats, &mut GcHook::Standalone, found);
-    }
-
-    pub(super) fn next_event_with(
-        &mut self,
-        checker: &mut tlx_live::ConcreteChecker<ModelError>,
-        conc: u32,
-        e: ConcreteExpansion<M::State>,
-        stats: Option<LiveStats>,
-        hook: &mut GcHook<'_, M::State>,
-        found: &mut dyn FnMut(u32, M::State, u64),
-    ) {
         let mut new = Vec::new();
         for (k, c) in e.succ[1..].iter().enumerate() {
             if self.find(c.fp) {
@@ -507,7 +499,8 @@ impl<'a, M: Model> Concrete<'a, M> {
         // TLC's expansion of other states puts it first).
         exp.succ.rotate_left(1);
         {
-            let mut expander = HookExpand { cx: self, hook };
+            let mut hook = GcHook::Standalone;
+            let mut expander = HookExpand { cx: self, hook: &mut hook };
             match stats {
                 Some(p) => at_point(p, || checker.event(&tlx_live::Event::Next { node, exp }, &mut expander)),
                 None => checker.event(&tlx_live::Event::Next { node, exp }, &mut expander),
@@ -703,29 +696,88 @@ impl<'a, M: Model> Concrete<'a, M> {
         }
     }
 
-    fn expand_with(&mut self, from: u32, idx: u32, hook: &mut GcHook<'_, M::State>) -> Result<tlx_live::Expansion, ModelError> {
-        if let Some(e) = self.cache.get(&(from, idx)) {
-            return Ok(e.clone());
-        }
-        let t = match self.live.get(&from) {
-            Some((s, succ)) => {
-                if idx == STUTTER {
-                    s.clone()
-                } else {
-                    succ[idx as usize].clone()
-                }
-            }
+    fn resolve_live_target(&self, from: u32, idx: u32, hook: &mut GcHook<'_, M::State>) -> Result<M::State, ModelError> {
+        match self.live.get(&from) {
+            Some((s, succ)) => Ok(if idx == STUTTER { s.clone() } else { succ[idx as usize].clone() }),
             None => {
                 let mut memo = HashMap::new();
                 let s = self.rebuild(from, &mut memo, &[], hook)?;
                 drop(memo);
-                self.successor(&s, idx, None, &[], hook)?
+                self.successor(&s, idx, None, &[], hook)
             }
-        };
+        }
+    }
+
+    fn expand_with(&mut self, from: u32, idx: u32, hook: &mut GcHook<'_, M::State>) -> Result<tlx_live::Expansion, ModelError> {
+        if let Some(e) = self.cache.get(&(from, idx)) {
+            return Ok(e.clone());
+        }
+        let t = self.resolve_live_target(from, idx, hook)?;
         let e = self.expand_concrete_with(&t, &[], hook)?;
         self.on_demand += 1;
         let conc = self.state_id((from, idx));
         let e = self.expansion(conc, e);
+        self.cache.insert((from, idx), e.clone());
+        Ok(e)
+    }
+
+    /// On-demand expansion of successor `(from, idx)` for a single
+    /// `OrderOfSolution` `slot`, evaluating only `slot`'s checks and placing the
+    /// stuttering self-loop first (`idx == STUTTER` at index 0) as required by
+    /// `TProduct::expand` (`TableauLiveChecker.addNextState`).
+    pub(super) fn expand_slot_with(
+        &mut self,
+        from: u32,
+        idx: u32,
+        atoms: &dyn super::SearchAtoms<M::State>,
+        slot: usize,
+        hook: &mut GcHook<'_, M::State>,
+    ) -> Result<tlx_live::Expansion, ModelError> {
+        if let Some(e) = self.cache.get(&(from, idx)) {
+            return Ok(e.clone());
+        }
+        let t = self.resolve_live_target(from, idx, hook)?;
+        let su = self.concrete_successors_with(&t, &[], hook)?;
+        let mut adm_states = Vec::with_capacity(su.admitted.len());
+        let mut adm_meta = Vec::with_capacity(su.admitted.len());
+        for (st, act, fp) in su.admitted {
+            adm_states.push(st);
+            adm_meta.push((act, fp));
+        }
+        let slot_exp = self.retry_with(
+            || atoms.expand_slot(slot, &t, &adm_states, true),
+            |hook, force_drop| {
+                let mut roots = Vec::with_capacity(1 + adm_states.len());
+                roots.push(&t);
+                roots.extend(adm_states.iter());
+                self.collect_with(hook, force_drop, &roots)
+            },
+            hook,
+        )?;
+        let n_adm = adm_states.len();
+        let t_node = self.node(self.m.fingerprint(&t));
+        let mut succ = Vec::with_capacity(n_adm + 1);
+        succ.push(tlx_live::Succ {
+            node: t_node,
+            idx: STUTTER,
+            bits: tlx_live::Bits::from_words(&slot_exp.tab_bits[n_adm]),
+            step: tlx_live::Bits::from_words(&slot_exp.step_bits[n_adm]),
+            label: STUTTER,
+        });
+        for (k, (act, fp)) in adm_meta.into_iter().enumerate() {
+            succ.push(tlx_live::Succ {
+                node: self.node(fp),
+                idx: k as u32,
+                bits: tlx_live::Bits::from_words(&slot_exp.tab_bits[k]),
+                step: tlx_live::Bits::from_words(&slot_exp.step_bits[k]),
+                label: act,
+            });
+        }
+        self.on_demand += 1;
+        self.steps += succ.len() as u64;
+        let conc = self.state_id((from, idx));
+        self.live.insert(conc, (t, adm_states));
+        let e = tlx_live::Expansion { conc, bits: tlx_live::Bits::from_words(&slot_exp.state_bits), succ };
         self.cache.insert((from, idx), e.clone());
         Ok(e)
     }
@@ -1025,18 +1077,22 @@ fn concrete_search<M: Model>(
     Ok(())
 }
 
-/// The violation of part `prop` of `input` with the counterexample `l` of
-/// TLC's algorithm, its states rebuilt by `cx`.
-pub(super) fn violation<M: Model>(input: &LiveInput, prop: usize, l: &tlx_live::CLasso, cx: &Concrete<M>) -> LiveResult<M::State> {
+fn resolve_lasso_states<M: Model>(l: &tlx_live::CLasso, cx: &Concrete<M>) -> Result<Vec<M::State>, ModelError> {
     let mut memo = HashMap::new();
     let mut states = Vec::with_capacity(l.prefix.len() + l.cycle.len());
     for s in l.prefix.iter().chain(&l.cycle) {
-        match cx.resolve(s.conc, &mut memo, &states, &mut GcHook::Standalone) {
-            Ok(st) => states.push(st),
-            Err(e) => return LiveResult::Error(e),
-        }
+        states.push(cx.resolve(s.conc, &mut memo, &states, &mut GcHook::Standalone)?);
     }
-    drop(memo);
+    Ok(states)
+}
+
+/// The violation of part `prop` of `input` with the counterexample `l` of
+/// TLC's algorithm, its states rebuilt by `cx`.
+pub(super) fn violation<M: Model>(input: &LiveInput, prop: usize, l: &tlx_live::CLasso, cx: &Concrete<M>) -> LiveResult<M::State> {
+    let states = match resolve_lasso_states(l, cx) {
+        Ok(s) => s,
+        Err(e) => return LiveResult::Error(e),
+    };
     let seq: Vec<(u32, &M::State, u32)> = l.prefix.iter().chain(&l.cycle).zip(&states).map(|(s, st)| (s.node, st, s.label)).collect();
     let sh = Shape::new(&seq, l.prefix.len());
     // As TLC, the atoms are evaluated on the states shown (with SYMMETRY,
@@ -1081,6 +1137,81 @@ pub(super) fn violation<M: Model>(input: &LiveInput, prop: usize, l: &tlx_live::
     );
     if let Some(e) = state_full.or(step_full) {
         return LiveResult::Error(e);
+    }
+    violated(names, prop, &seq, &sh)
+}
+
+/// Like [`violation`], for an early-sink violation found during `find_error`:
+/// evaluates each property's `alone` formula lazily on the shown lasso states
+/// via `atoms` so an earlier slot's counterexample never evaluates a later
+/// slot's unreached/failing atoms or successor tableau predicates.
+pub(super) fn violation_with_atoms<M: Model>(
+    input: &LiveInput,
+    prop: usize,
+    l: &tlx_live::CLasso,
+    cx: &Concrete<M>,
+    atoms: &dyn super::SearchAtoms<M::State>,
+) -> LiveResult<M::State> {
+    let states = match resolve_lasso_states(l, cx) {
+        Ok(s) => s,
+        Err(e) => return LiveResult::Error(e),
+    };
+    let seq: Vec<(u32, &M::State, u32)> = l.prefix.iter().chain(&l.cycle).zip(&states).map(|(s, st)| (s.node, st, s.label)).collect();
+    let sh = Shape::new(&seq, l.prefix.len());
+    let n_shown = sh.shown.len();
+    let mut state_memos = vec![tlx_live::AtomMemo::default(); n_shown];
+    let mut step_memos = vec![tlx_live::AtomMemo::default(); n_shown];
+    let mut names: Vec<String> = Vec::new();
+    for ((name, _), f) in input.props.iter().zip(input.alone) {
+        if names.contains(name) {
+            continue;
+        }
+        let eval = tlx_live::try_eval_lasso(
+            f,
+            n_shown,
+            sh.cycle,
+            &mut |k, atom| -> Result<bool, ModelError> {
+                let idx = atom as usize;
+                if let Some(b) = state_memos[k].get(idx) {
+                    return Ok(b);
+                }
+                let st = seq[sh.shown[k].pos].1;
+                let b = cx.retry_gc(
+                    || atoms.eval_state_atom(st, atom),
+                    |gc, mark| {
+                        for x in &states {
+                            gc.mark_state(x, mark);
+                        }
+                    },
+                )?;
+                state_memos[k].set(idx, b);
+                Ok(b)
+            },
+            &mut |k, atom| -> Result<bool, ModelError> {
+                let idx = atom as usize;
+                if let Some(b) = step_memos[k].get(idx) {
+                    return Ok(b);
+                }
+                let a = seq[sh.shown[k].pos].1;
+                let b_st = seq[sh.shown[sh.next(k)].pos].1;
+                let holds = cx.retry_gc(
+                    || atoms.eval_action_atom(a, b_st, atom),
+                    |gc, mark| {
+                        for x in &states {
+                            gc.mark_state(x, mark);
+                        }
+                    },
+                )?;
+                step_memos[k].set(idx, holds);
+                Ok(holds)
+            },
+        );
+        match eval {
+            Ok(false) => names.push(name.clone()),
+            Ok(true) => {}
+            Err(e) if e.is_store_full() => return LiveResult::Error(e),
+            Err(_) => {}
+        }
     }
     violated(names, prop, &seq, &sh)
 }

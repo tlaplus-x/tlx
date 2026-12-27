@@ -25,8 +25,9 @@ pub(crate) use graph::CsrView;
 pub use graph::{Bits, Csr, Ids, Offsets, SliceBuf, Stutter};
 pub use normal::{branches, is_tautology, needs_cycle_conditions};
 pub use tlc::{
-    check_concrete, check_size, check_trace, referenced_atoms, reports_early, schedule_checks, tableau_initial_checks, AtomMemo, CLasso,
-    CStep, CheckExpr, Conc, ConcreteChecker, Event, Expand, Expansion, LiveChecks, LiveLimitError, StateCheckTrie, Succ, TraceState,
+    check_concrete, check_size, check_trace, referenced_atoms, reports_early, schedule_checks, schedule_solution_checks,
+    tableau_initial_checks, AtomMemo, CLasso, CStep, CheckExpr, Conc, ConcreteChecker, Event, Expand, Expansion, LiveChecks,
+    LiveLimitError, SolutionChecks, SolutionSchedule, StateCheckTrie, Succ, TraceState,
 };
 
 /// Temporal formula over pre-evaluated atoms (no `Next` operator: TLA+
@@ -235,7 +236,27 @@ pub fn eval_lasso<B1: std::borrow::Borrow<Bits>, B2: std::borrow::Borrow<Bits>>(
     cycle: usize,
 ) -> bool {
     assert!(cycle < states.len() && states.len() == steps.len(), "a lasso with a cycle");
-    eval_at(prop, states, steps, cycle, 0)
+    try_eval_lasso(
+        prop,
+        states.len(),
+        cycle,
+        &mut |pos, a| Ok::<_, std::convert::Infallible>(states[pos].borrow().get(a)),
+        &mut |pos, a| Ok(steps[pos].borrow().get(a)),
+    )
+    .unwrap()
+}
+
+/// Fallible, short-circuiting [`eval_lasso`] evaluating state and action atoms
+/// on demand at `(pos, atom)` via `eval_state` and `eval_action`.
+pub fn try_eval_lasso<E>(
+    prop: &Ltl,
+    len: usize,
+    cycle: usize,
+    eval_state: &mut impl FnMut(usize, u32) -> Result<bool, E>,
+    eval_action: &mut impl FnMut(usize, u32) -> Result<bool, E>,
+) -> Result<bool, E> {
+    assert!(cycle < len, "a lasso with a cycle");
+    eval_at(prop, len, cycle, 0, eval_state, eval_action)
 }
 
 /// Whether every fairness constraint in `fairness` holds on the lasso whose
@@ -266,26 +287,55 @@ pub fn eval_fairness<B1: std::borrow::Borrow<Bits>, B2: std::borrow::Borrow<Bits
     })
 }
 
-fn eval_at<B1: std::borrow::Borrow<Bits>, B2: std::borrow::Borrow<Bits>>(
+fn eval_at<E>(
     f: &Ltl,
-    states: &[B1],
-    steps: &[B2],
+    len: usize,
     cycle: usize,
     pos: usize,
-) -> bool {
+    eval_state: &mut impl FnMut(usize, u32) -> Result<bool, E>,
+    eval_action: &mut impl FnMut(usize, u32) -> Result<bool, E>,
+) -> Result<bool, E> {
     // From a position in the prefix, `[]` and `<>` range over the rest of
     // the prefix and the whole cycle; from one in the cycle, over the cycle.
-    let from = |pos: usize| if pos < cycle { pos } else { cycle };
+    let from = if pos < cycle { pos } else { cycle };
     match f {
-        Ltl::True => true,
-        Ltl::False => false,
-        Ltl::State(i) => states[pos].borrow().get(*i),
-        Ltl::Action(i) => steps[pos].borrow().get(*i),
-        Ltl::Not(x) => !eval_at(x, states, steps, cycle, pos),
-        Ltl::And(xs) => xs.iter().all(|x| eval_at(x, states, steps, cycle, pos)),
-        Ltl::Or(xs) => xs.iter().any(|x| eval_at(x, states, steps, cycle, pos)),
-        Ltl::Always(x) => (from(pos)..states.len()).all(|i| eval_at(x, states, steps, cycle, i)),
-        Ltl::Eventually(x) => (from(pos)..states.len()).any(|i| eval_at(x, states, steps, cycle, i)),
+        Ltl::True => Ok(true),
+        Ltl::False => Ok(false),
+        Ltl::State(i) => eval_state(pos, *i),
+        Ltl::Action(i) => eval_action(pos, *i),
+        Ltl::Not(x) => Ok(!eval_at(x, len, cycle, pos, eval_state, eval_action)?),
+        Ltl::And(xs) => {
+            for x in xs {
+                if !eval_at(x, len, cycle, pos, eval_state, eval_action)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Ltl::Or(xs) => {
+            for x in xs {
+                if eval_at(x, len, cycle, pos, eval_state, eval_action)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Ltl::Always(x) => {
+            for i in from..len {
+                if !eval_at(x, len, cycle, i, eval_state, eval_action)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Ltl::Eventually(x) => {
+            for i in from..len {
+                if eval_at(x, len, cycle, i, eval_state, eval_action)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
     }
 }
 

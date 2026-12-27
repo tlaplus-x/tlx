@@ -2,44 +2,72 @@
 //! them during its search, to find where TLC reports their errors (and the
 //! violations it detects during its search).
 
-use std::any::Any;
+use std::ops::{Deref, DerefMut};
 use std::sync::Mutex;
 
 use tlx_base::hash::IdMap;
 
-use super::concrete::{at_point, violation, Concrete, GcHook, NO_STATE};
-use super::{retry_store_gc, LiveInput, LiveResult};
+use super::concrete::{at_point, violation_with_atoms, Concrete, GcHook, NO_STATE};
+use super::{retry_store_gc, LiveInput, LiveResult, STUTTER};
 use crate::live::LiveStats;
 use crate::{AtomBits, ErrorContext, ExpandedBatch, Model, ModelError, Options, Outcome, Report, SearchObserver, StoreGc};
 
+/// Per-`OrderOfSolution` atom evaluation results for an expanded state `s` and
+/// its admitted successors `succ` (populated only when `need_bits` is true).
+#[derive(Clone, Debug, Default)]
+pub struct SlotExpansion {
+    /// Packed state-atom bits of `s` for this slot.
+    pub state_bits: Vec<u64>,
+    /// Packed action-atom bits of `(s, t)` for each `t` in `succ`, followed by
+    /// the stuttering step `(s, s)` last (`len == succ.len() + 1`).
+    pub step_bits: Vec<Vec<u64>>,
+    /// Packed tableau state-atom bits of each `t` in `succ`, followed by `s`
+    /// last (`len == succ.len() + 1`).
+    pub tab_bits: Vec<Vec<u64>>,
+}
+
 /// The liveness predicates of a spec evaluated on the states of a search as
-/// TLC evaluates them during its search (Worker.doNextCheckLiveness,
-/// `LiveCheck.addInitState` / `addNextState`). Their errors are reported in
-/// context `ErrorContext::Liveness` (`find_error` sets it).
+/// TLC evaluates them during its search (`Worker.doNextCheckLiveness`,
+/// `LiveCheck.addInitState` / `addNextState`), one `OrderOfSolution` slot at a
+/// time. Their errors are reported in context `ErrorContext::Liveness`
+/// (`find_error` sets it).
 pub trait SearchAtoms<S>: Sync {
-    /// On a new initial state in the model: the tableau's state atoms.
-    fn init(&self, s: &S) -> Result<(), ModelError>;
-    /// After the search expanded `s`, with its successors in the model
-    /// `succ`: the action atoms on the stuttering step and the steps to
-    /// `succ`, every state atom (`ENABLED` of fairness directly) on `s`,
-    /// the tableau's state atoms on `succ`.
-    fn expanded(&self, s: &S, succ: &[S]) -> Result<(), ModelError>;
+    /// Number of `OrderOfSolution` slots (aligned 1-to-1 with
+    /// `tlx_live::ConcreteChecker::new`).
+    fn slot_count(&self) -> Result<usize, ModelError>;
+
+    /// On a new initial state `s`, evaluate `slot`'s `init_tableau` checks.
+    /// When `need_bits` is true, returns the packed state-atom bits for `s`.
+    fn init_slot(&self, slot: usize, s: &S, need_bits: bool) -> Result<Vec<u64>, ModelError>;
+
+    /// After the search expanded `s` with admitted successors `succ`, evaluate
+    /// `slot`'s checks in TLC's `LiveCheck.addNextState` order:
+    /// 1. `check_action` on `(s, t)` for `t` in `[succ..., s]` (stuttering last);
+    /// 2. `check_state` on `s`;
+    /// 3. `tableau` on `t` for `t` in `[succ..., s]` (stuttering last).
+    ///
+    /// When `need_bits` is true, returns the packed bitvectors for `ConcreteChecker`.
+    fn expand_slot(&self, slot: usize, s: &S, succ: &[S], need_bits: bool) -> Result<SlotExpansion, ModelError>;
+
+    /// Evaluate a single state atom `atom` on `s` directly (for naming the
+    /// properties violated by an early-fired counterexample lasso).
+    fn eval_state_atom(&self, s: &S, atom: u32) -> Result<bool, ModelError>;
+
+    /// Evaluate a single action atom `atom` on step `s -> t` directly (for
+    /// naming the properties violated by an early-fired counterexample lasso).
+    fn eval_action_atom(&self, s: &S, t: &S, atom: u32) -> Result<bool, ModelError>;
 }
 
 /// An observer of a search of `m` (`crate::SearchObserver`) that evaluates
-/// the liveness predicates as TLC does during its search (`atoms`): on each
-/// new initial state the tableau predicates; after expanding a state whose
-/// successors generated and passed per-successor checks without error,
-/// violation, or deadlock, the steps to its successors in the model and the
-/// stuttering step, every state predicate on the state and the tableau
-/// predicates on its successors. An error stops the search there (context
-/// `Liveness`). Used to find where TLC reports an error of these predicates:
-/// tlx evaluates them only after the search.
-///
-/// With `early`, TLC's products are also built during the search (in its
-/// order: one worker), to find where TLC reports a violation it detects
-/// during the search (`tlx_live::ConcreteChecker::fired`); that stops the
-/// search too.
+/// the liveness predicates as TLC does during its search (`atoms`), one
+/// `OrderOfSolution` slot at a time: on each new initial state the slot's
+/// initial tableau predicates; after expanding a state whose successors
+/// generated and passed per-successor checks without error, violation, or
+/// deadlock, the slot's `check_action` (admitted steps then stuttering),
+/// `check_state`, `tableau` (admitted steps then stuttering), and (with
+/// `early`) that slot's product advancement. Any evaluation error or early
+/// accepting-sink violation stops the search immediately without evaluating
+/// subsequent slots (context `Liveness`).
 struct LiveErrors<'a, M: Model> {
     atoms: &'a dyn SearchAtoms<M::State>,
     early: Option<Mutex<Early<'a, M>>>,
@@ -52,9 +80,6 @@ struct Early<'a, M: Model> {
     checker: tlx_live::ConcreteChecker<ModelError>,
     /// The state id of each state found and not yet expanded, by fingerprint.
     pending: IdMap<u32>,
-    /// The products could not be built (an atom failed; the error is
-    /// reported as TLC does, or not at all): nothing more is detected.
-    off: bool,
     /// The violation found: the property and its counterexample.
     fired: Option<(usize, tlx_live::CLasso)>,
 }
@@ -63,86 +88,158 @@ struct Early<'a, M: Model> {
 /// violation found during the search (not shown).
 const FIRED: &str = "liveness: violation found during the search";
 
-impl<M: Model> Early<'_, M> {
-    /// A new initial state in the model, the `k`-th enumerated.
-    fn init(&mut self, s: &M::State, k: u32) {
-        if self.off {
-            return;
-        }
-        let (m, bits) = (self.cx.m, self.cx.bits);
-        let fp = m.fingerprint(s);
-        self.cx.find(fp);
-        let Ok(b) = bits.tableau_bits(s) else {
-            self.off = true;
-            return;
-        };
-        let conc = self.cx.state_id((NO_STATE, k));
-        self.pending.insert(fp, conc);
-        let node = self.cx.node(fp);
-        self.checker.event(&tlx_live::Event::Init { node, conc, bits: tlx_live::Bits::from_words(&b) }, &mut self.cx);
-    }
+/// RAII guard clearing `Concrete`'s per-event `live` and `cache` tables on
+/// every exit from `LiveErrors::run_expanded` (`CODE-12`).
+struct EndEventGuard<'a, 'b, M: Model>(&'a mut Concrete<'b, M>);
 
-    /// GC-backed `init` routing retries and any on-demand expansion through `park`.
-    fn init_gc(&mut self, s: &M::State, k: u32, park: &mut dyn FnMut(&[&M::State], bool) -> bool) {
-        if self.off {
-            return;
-        }
-        let (m, bits) = (self.cx.m, self.cx.bits);
-        let fp = m.fingerprint(s);
-        self.cx.find(fp);
-        let mut hook = GcHook::Park(park);
-        let Ok(b) = self.cx.retry_with(|| bits.tableau_bits(s), |hook, force_drop| self.cx.collect_with(hook, force_drop, &[s]), &mut hook)
-        else {
-            self.off = true;
-            return;
-        };
-        let conc = self.cx.state_id((NO_STATE, k));
-        self.pending.insert(fp, conc);
-        let node = self.cx.node(fp);
-        self.cx.init_event_with(&mut self.checker, node, conc, &b, &mut hook);
+impl<'b, M: Model> Deref for EndEventGuard<'_, 'b, M> {
+    type Target = Concrete<'b, M>;
+    fn deref(&self) -> &Self::Target {
+        self.0
     }
+}
 
-    /// Expand `s` into `self.checker` reusing the worker's filtered successor
-    /// batch `batch` and routing atom retries and on-demand expansion through
-    /// `park`.
-    fn next_batch(&mut self, s: &M::State, batch: &ExpandedBatch<'_, M::State>, park: &mut dyn FnMut(&[&M::State], bool) -> bool) -> bool {
-        if self.off {
-            return false;
-        }
-        let m = self.cx.m;
-        let Some(conc) = self.pending.remove(&m.fingerprint(s)) else {
-            self.off = true;
-            return false;
-        };
-        let mut hook = GcHook::Park(park);
-        let Ok(e) =
-            self.cx.concrete_bits_with(s, batch.admitted.to_vec(), batch.rejected_staged, batch.rejected_states.to_vec(), &[], &mut hook)
-        else {
-            self.off = true;
-            return false;
-        };
-        let pending = &mut self.pending;
-        self.cx.next_event_with(&mut self.checker, conc, e, None, &mut hook, &mut |id, _, fp| {
-            pending.insert(fp, id);
-        });
-        self.fired = self.checker.fired();
-        self.fired.is_some()
+impl<'b, M: Model> DerefMut for EndEventGuard<'_, 'b, M> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
+
+impl<M: Model> Drop for EndEventGuard<'_, '_, M> {
+    fn drop(&mut self) {
+        self.0.end_event();
+    }
+}
+
+/// Single-slot on-demand expander for `ConcreteChecker::next_slot`: evaluates
+/// only `slot`'s `SearchAtoms` checks (matching TLC's private
+/// `TableauLiveChecker.addNextState` recursion).
+struct SlotExpand<'a, 'b, 'c, M: Model> {
+    cx: &'a mut Concrete<'b, M>,
+    atoms: &'a dyn SearchAtoms<M::State>,
+    slot: usize,
+    hook: &'a mut GcHook<'c, M::State>,
+}
+
+impl<M: Model> tlx_live::Expand for SlotExpand<'_, '_, '_, M> {
+    type Error = ModelError;
+
+    fn expand(&mut self, from: u32, idx: u32) -> Result<tlx_live::Expansion, ModelError> {
+        self.cx.expand_slot_with(from, idx, self.atoms, self.slot, self.hook)
     }
 }
 
 impl<M: Model> LiveErrors<'_, M> {
-    /// The products of `early` after the search expanded `s`: the error
-    /// stopping the search if that completes a violation.
-    fn check_early_gc(
+    fn run_init(&self, s: &M::State, k: u64, mut park: Option<&mut dyn FnMut(&[&M::State], bool) -> bool>) -> Result<(), ModelError> {
+        let n_slots = self.atoms.slot_count().map_err(|e| e.within(ErrorContext::Liveness))?;
+        let mut early = self.early.as_ref().map(|m| m.lock().unwrap());
+        let early_meta = early.as_mut().map(|e| {
+            debug_assert_eq!(n_slots, e.checker.slot_count(), "SearchAtoms slots must match ConcreteChecker");
+            let fp = e.cx.m.fingerprint(s);
+            e.cx.find(fp);
+            let conc = e.cx.state_id((NO_STATE, k as u32));
+            e.pending.insert(fp, conc);
+            let node = e.cx.node(fp);
+            (node, conc)
+        });
+        let roots = [s];
+        for slot in 0..n_slots {
+            let need_bits = early.is_some();
+            let bits = match &mut park {
+                Some(p) => retry_store_gc(self.gc, || self.atoms.init_slot(slot, s, need_bits), |force_drop| p(&roots, force_drop)),
+                None => self.atoms.init_slot(slot, s, need_bits),
+            }
+            .map_err(|e| e.within(ErrorContext::Liveness))?;
+            if let (Some(e), Some((node, conc))) = (&mut early, early_meta) {
+                let Early { cx, checker, .. } = &mut **e;
+                let ev = tlx_live::Event::Init { node, conc, bits: tlx_live::Bits::from_words(&bits) };
+                checker.init_slot(slot, &ev, cx).map_err(|err| err.within(ErrorContext::Liveness))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn run_expanded(
         &self,
         s: &M::State,
+        succ: &[M::State],
         batch: &ExpandedBatch<'_, M::State>,
+        roots: &[&M::State],
         park: &mut dyn FnMut(&[&M::State], bool) -> bool,
     ) -> Result<(), ModelError> {
-        match &self.early {
-            Some(e) if e.lock().unwrap().next_batch(s, batch, park) => Err(ModelError::new(FIRED).within(ErrorContext::Liveness)),
-            _ => Ok(()),
+        let n_slots = self.atoms.slot_count().map_err(|e| e.within(ErrorContext::Liveness))?;
+        let Some(early_mutex) = &self.early else {
+            for slot in 0..n_slots {
+                retry_store_gc(self.gc, || self.atoms.expand_slot(slot, s, succ, false), |force_drop| park(roots, force_drop))
+                    .map_err(|e| e.within(ErrorContext::Liveness))?;
+            }
+            return Ok(());
+        };
+        let mut early = early_mutex.lock().unwrap();
+        let Early { cx, checker, pending, fired } = &mut *early;
+        debug_assert_eq!(n_slots, checker.slot_count(), "SearchAtoms slots must match ConcreteChecker");
+        let s_fp = cx.m.fingerprint(s);
+        let conc = pending.remove(&s_fp).expect("expanded state was discovered in BFS");
+        let mut new = Vec::new();
+        for (k, &(_, _, fp)) in batch.admitted.iter().enumerate() {
+            if cx.find(fp) {
+                new.push((fp, cx.state_id((conc, k as u32))));
+            }
         }
+        let s_node = cx.node(s_fp);
+        let succ_nodes: Vec<u32> = batch.admitted.iter().map(|&(_, _, fp)| cx.node(fp)).collect();
+        cx.begin_event(conc, s.clone(), succ.to_vec());
+        cx.record_steps((succ.len() + 1) as u64);
+        let mut cx = EndEventGuard(cx);
+
+        for slot in 0..n_slots {
+            let slot_exp = retry_store_gc(
+                self.gc,
+                || self.atoms.expand_slot(slot, s, succ, true),
+                |force_drop| cx.collect_with(&mut GcHook::Park(park), force_drop, &[]),
+            )
+            .map_err(|e| e.within(ErrorContext::Liveness))?;
+
+            let mut exp_succ = Vec::with_capacity(succ.len() + 1);
+            for (k, &node) in succ_nodes.iter().enumerate() {
+                exp_succ.push(tlx_live::Succ {
+                    node,
+                    idx: k as u32,
+                    bits: tlx_live::Bits::from_words(&slot_exp.tab_bits[k]),
+                    step: tlx_live::Bits::from_words(&slot_exp.step_bits[k]),
+                    label: batch.admitted[k].1,
+                });
+            }
+            exp_succ.push(tlx_live::Succ {
+                node: s_node,
+                idx: STUTTER,
+                bits: tlx_live::Bits::from_words(&slot_exp.tab_bits[succ.len()]),
+                step: tlx_live::Bits::from_words(&slot_exp.step_bits[succ.len()]),
+                label: STUTTER,
+            });
+            let ev = tlx_live::Event::Next {
+                node: s_node,
+                exp: tlx_live::Expansion { conc, bits: tlx_live::Bits::from_words(&slot_exp.state_bits), succ: exp_succ },
+            };
+            let res = {
+                let mut hook = GcHook::Park(park);
+                let mut expander = SlotExpand { cx: &mut cx, atoms: self.atoms, slot, hook: &mut hook };
+                checker.next_slot(slot, &ev, &mut expander)
+            };
+            cx.clear_slot_cache();
+            match res {
+                Ok(Some((prop, lasso))) => {
+                    *fired = Some((prop, lasso));
+                    return Err(ModelError::new(FIRED).within(ErrorContext::Liveness));
+                }
+                Ok(None) => {}
+                Err(e) => return Err(e.within(ErrorContext::Liveness)),
+            }
+        }
+        for (fp, id) in new {
+            pending.insert(fp, id);
+        }
+        Ok(())
     }
 }
 
@@ -164,31 +261,13 @@ impl<M: Model> SearchObserver<M::State> for LiveErrors<'_, M> {
         true
     }
 
-    fn wants_rejected_staged(&self) -> bool {
-        self.early.as_ref().is_some_and(|e| e.lock().unwrap().cx.bits.has_rejected_action_atoms())
-    }
-
-    fn stage_rejected(&self, t: &M::State) -> Option<Box<dyn Any + Send + Sync>> {
-        self.early.as_ref().and_then(|e| e.lock().unwrap().cx.bits.stage_state(t))
-    }
-
     // TLC checks a new initial state before its invariants.
     fn on_init(&self, s: &M::State, k: u64) -> Result<(), ModelError> {
-        self.atoms.init(s).map_err(|e| e.within(ErrorContext::Liveness))?;
-        if let Some(e) = &self.early {
-            e.lock().unwrap().init(s, k as u32);
-        }
-        Ok(())
+        self.run_init(s, k, None)
     }
 
     fn on_init_gc(&self, s: &M::State, k: u64, park: &mut dyn FnMut(&[&M::State], bool) -> bool) -> Result<(), ModelError> {
-        let roots = [s];
-        retry_store_gc(self.gc, || self.atoms.init(s), |force_drop| park(&roots, force_drop))
-            .map_err(|e| e.within(ErrorContext::Liveness))?;
-        if let Some(e) = &self.early {
-            e.lock().unwrap().init_gc(s, k as u32, park);
-        }
-        Ok(())
+        self.run_init(s, k, Some(park))
     }
 
     fn on_expanded_gc(
@@ -201,15 +280,7 @@ impl<M: Model> SearchObserver<M::State> for LiveErrors<'_, M> {
         let mut roots: Vec<&M::State> = Vec::with_capacity(1 + succ.len());
         roots.push(s);
         roots.extend(succ.iter());
-        let mut check = || {
-            let live = retry_store_gc(self.gc, || self.atoms.expanded(s, &succ), |force_drop| park(&roots, force_drop))
-                .map_err(|e| e.within(ErrorContext::Liveness));
-            if live.is_ok() {
-                self.check_early_gc(s, batch, park)
-            } else {
-                live
-            }
-        };
+        let mut check = || self.run_expanded(s, &succ, batch, &roots, park);
         if batch.deferred_queued > 0 {
             if let Some(p) = crate::live::current() {
                 // `generated`, `distinct`, and `diameter` are already published
@@ -240,18 +311,18 @@ pub struct Fired<'a, M: Model> {
 
 impl<M: Model> Fired<'_, M> {
     /// The violation, its counterexample's states rebuilt by re-executing
-    /// the model.
+    /// the model and its violated property names evaluated lazily via `atoms`.
     ///
     /// Under value-store GC (`Caps::gc`), this sweeps dead store handles
     /// before replaying the lasso, so callers holding encoded states in
     /// `Found::report` (e.g. `-continue` traces) must decode or drop them
     /// first.
-    pub fn result(&self, input: &LiveInput) -> LiveResult<M::State> {
+    pub fn result(&self, input: &LiveInput, atoms: &dyn SearchAtoms<M::State>) -> LiveResult<M::State> {
         let _gc_guard = self.cx.m.caps().gc.map(|gc| gc.enter_scope());
         if let Some(gc) = self.cx.m.caps().gc {
             let _ = gc.collect(&mut |_| Ok(()));
         }
-        violation(input, self.prop, &self.lasso, &self.cx)
+        violation_with_atoms(input, self.prop, &self.lasso, &self.cx, atoms)
     }
 }
 
@@ -273,7 +344,7 @@ pub fn find_error<'a, M: Model>(
 ) -> Option<Found<'a, M>> {
     let early = early.then(|| {
         let checker = tlx_live::ConcreteChecker::new(&input.formulas(), &input.fairness);
-        Mutex::new(Early { cx: Concrete::new(m, bits), checker, pending: IdMap::default(), off: false, fired: None })
+        Mutex::new(Early { cx: Concrete::new(m, bits), checker, pending: IdMap::default(), fired: None })
     });
     let workers = if early.is_some() { 1 } else { opts.workers };
     let lm = LiveErrors { atoms, early, gc: m.caps().gc };
@@ -304,15 +375,27 @@ mod tests {
     use crate::model::{ErrorKind, GcResult};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-    struct TestModel;
+    struct TestModel {
+        acts: Vec<String>,
+    }
+
+    impl TestModel {
+        fn new() -> Self {
+            Self { acts: vec!["Next".into()] }
+        }
+    }
 
     impl Model for TestModel {
         type State = u32;
         crate::model_without_checks!();
-        fn init_states(&self, _out: &mut dyn FnMut(u32)) -> Result<(), ModelError> {
+        fn init_states(&self, out: &mut dyn FnMut(u32)) -> Result<(), ModelError> {
+            out(0);
             Ok(())
         }
-        fn successors(&self, _s: &u32, _out: &mut dyn FnMut(u32, u32) -> bool) -> Result<(), ModelError> {
+        fn successors(&self, s: &u32, out: &mut dyn FnMut(u32, u32) -> bool) -> Result<(), ModelError> {
+            if *s < 3 {
+                let _ = out(s + 1, 0);
+            }
             Ok(())
         }
         fn fingerprint(&self, s: &u32) -> u64 {
@@ -325,10 +408,19 @@ mod tests {
             &[]
         }
         fn action_names(&self) -> &[String] {
-            &[]
+            &self.acts
         }
         fn render(&self, s: &u32) -> String {
             s.to_string()
+        }
+    }
+
+    impl AtomBits<u32> for TestModel {
+        fn state(&self, _s: &u32, _out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
+            Ok(vec![0])
+        }
+        fn action(&self, _s: &u32, _t: &u32) -> Result<Vec<u64>, ModelError> {
+            Ok(vec![0])
         }
     }
 
@@ -366,17 +458,26 @@ mod tests {
     }
 
     impl SearchAtoms<u32> for FirstStoreFullAtoms {
-        fn init(&self, _s: &u32) -> Result<(), ModelError> {
+        fn slot_count(&self) -> Result<usize, ModelError> {
+            Ok(1)
+        }
+        fn init_slot(&self, _slot: usize, _s: &u32, _need_bits: bool) -> Result<Vec<u64>, ModelError> {
             if self.init_calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 return Err(ModelError::of_kind(ErrorKind::StoreFull, "atoms init store full"));
             }
-            Ok(())
+            Ok(Vec::new())
         }
-        fn expanded(&self, _s: &u32, _succ: &[u32]) -> Result<(), ModelError> {
+        fn expand_slot(&self, _slot: usize, _s: &u32, _succ: &[u32], _need_bits: bool) -> Result<SlotExpansion, ModelError> {
             if self.expanded_calls.fetch_add(1, Ordering::SeqCst) == 0 {
                 return Err(ModelError::of_kind(ErrorKind::StoreFull, "atoms expanded store full"));
             }
-            Ok(())
+            Ok(SlotExpansion::default())
+        }
+        fn eval_state_atom(&self, _s: &u32, _atom: u32) -> Result<bool, ModelError> {
+            Ok(false)
+        }
+        fn eval_action_atom(&self, _s: &u32, _t: &u32, _atom: u32) -> Result<bool, ModelError> {
+            Ok(false)
         }
     }
 
@@ -421,5 +522,108 @@ mod tests {
         assert!(err.is_store_full(), "expected StoreFull, got: {err}");
         assert_eq!(err.context, ErrorContext::Liveness);
         assert_eq!(atoms.expanded_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn live_errors_per_slot_early_sink_halts_before_later_slot_error() {
+        use tlx_live::Ltl;
+        // Mirrors `IF x = 1 THEN <>(x > 0 /\ bad) ELSE FALSE`:
+        // atom 0: `x = 1`, atom 1: `x > 0 /\ bad` (errors on `x = 1`).
+        let prop_sink_first = Ltl::Or(vec![
+            Ltl::And(vec![Ltl::State(0), Ltl::Eventually(Box::new(Ltl::State(1)))]),
+            Ltl::And(vec![Ltl::Not(Box::new(Ltl::State(0))), Ltl::False]),
+        ]);
+        // Reversed: `(<>(x > 0 /\ bad) /\ x = 1) \/ FALSE` puts `[]~atom1` in slot 0.
+        let prop_err_first = Ltl::Or(vec![Ltl::And(vec![Ltl::Eventually(Box::new(Ltl::State(1))), Ltl::State(0)]), Ltl::False]);
+
+        struct TwoSlotAtoms {
+            err_slot: usize,
+            slots_expanded: Mutex<Vec<(usize, u32)>>,
+        }
+        impl SearchAtoms<u32> for TwoSlotAtoms {
+            fn slot_count(&self) -> Result<usize, ModelError> {
+                Ok(2)
+            }
+            fn init_slot(&self, slot: usize, s: &u32, need_bits: bool) -> Result<Vec<u64>, ModelError> {
+                let b = if slot == self.err_slot {
+                    if *s > 0 {
+                        return Err(ModelError::new("slot error"));
+                    }
+                    0u64
+                } else {
+                    u64::from(*s == 1)
+                };
+                Ok(if need_bits { vec![b] } else { Vec::new() })
+            }
+            fn expand_slot(&self, slot: usize, s: &u32, succ: &[u32], need_bits: bool) -> Result<SlotExpansion, ModelError> {
+                self.slots_expanded.lock().unwrap().push((slot, *s));
+                let mut tab_bits = Vec::new();
+                for t in succ.iter().chain(std::iter::once(s)) {
+                    let b = if slot == self.err_slot {
+                        if *t > 0 {
+                            return Err(ModelError::new("slot error"));
+                        }
+                        0u64
+                    } else {
+                        u64::from(*t == 1)
+                    };
+                    if need_bits {
+                        tab_bits.push(vec![b]);
+                    }
+                }
+                let step_bits = if need_bits { vec![Vec::new(); succ.len() + 1] } else { Vec::new() };
+                Ok(SlotExpansion { state_bits: Vec::new(), step_bits, tab_bits })
+            }
+            fn eval_state_atom(&self, s: &u32, atom: u32) -> Result<bool, ModelError> {
+                match atom {
+                    0 => Ok(*s == 1),
+                    _ => {
+                        if *s > 0 {
+                            Err(ModelError::new("slot error"))
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                }
+            }
+            fn eval_action_atom(&self, _s: &u32, _t: &u32, _atom: u32) -> Result<bool, ModelError> {
+                Ok(false)
+            }
+        }
+
+        let m = TestModel::new();
+        let opts = Options { workers: 1, check_deadlock: false, ..Default::default() };
+
+        // 1. Sink in slot 0 fires immediately; slot 1 is never expanded.
+        let props = vec![("Prop".to_string(), prop_sink_first.clone())];
+        let alone = vec![prop_sink_first];
+        let input = LiveInput { props: &props, alone: &alone, fairness: Vec::new(), concrete: false };
+        let atoms = TwoSlotAtoms { err_slot: 1, slots_expanded: Mutex::new(Vec::new()) };
+        let found = find_error(&m, &input, &m, &atoms, &opts, true, &|| {}).expect("early sink must stop search");
+        let fired = found.fired.expect("slot 0 must fire early");
+        assert!(
+            atoms.slots_expanded.lock().unwrap().iter().all(|&(slot, _)| slot == 0),
+            "slot 1 must never run after slot 0 fires: {:?}",
+            *atoms.slots_expanded.lock().unwrap()
+        );
+        let LiveResult::Violated(v) = fired.result(&input, &atoms) else {
+            panic!("expected violated result");
+        };
+        assert_eq!(v.names, ["Prop"]);
+        assert_eq!(v.lasso.states, [(0, None)]);
+
+        // 2. Error in slot 0 halts with slot 0's error; slot 1 never runs.
+        let props_rev = vec![("Prop".to_string(), prop_err_first.clone())];
+        let alone_rev = vec![prop_err_first];
+        let input_rev = LiveInput { props: &props_rev, alone: &alone_rev, fairness: Vec::new(), concrete: false };
+        let atoms_rev = TwoSlotAtoms { err_slot: 0, slots_expanded: Mutex::new(Vec::new()) };
+        let found_rev = find_error(&m, &input_rev, &m, &atoms_rev, &opts, true, &|| {}).expect("slot 0 error must stop search");
+        assert!(found_rev.fired.is_none(), "slot 0 error must prevent slot 1 firing");
+        assert!(matches!(&found_rev.report.outcome, Outcome::Error(e) if e.message == "slot error"));
+        assert!(
+            atoms_rev.slots_expanded.lock().unwrap().iter().all(|&(slot, _)| slot == 0),
+            "slot 1 must never run after slot 0 errors: {:?}",
+            *atoms_rev.slots_expanded.lock().unwrap()
+        );
     }
 }

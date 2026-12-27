@@ -118,6 +118,9 @@ pub struct LiveSpec {
     /// Ordered initial-node consistency check trie, built lazily when locating
     /// a liveness evaluation error on an initial state.
     initial_checks: std::sync::OnceLock<Result<tlx_live::StateCheckTrie, tlx_live::LiveLimitError>>,
+    /// Per-`OrderOfSolution` check schedules aligned 1-to-1 with
+    /// `tlx_live::ConcreteChecker::new`, built lazily during `find_error` replay.
+    solution_checks: std::sync::OnceLock<Result<tlx_live::SolutionSchedule, tlx_live::LiveLimitError>>,
     /// Cached result of whether any state or action atom reaches an effectful
     /// builtin (`TLCGet`/`TLCSet`, `Print`/`PrintT`, IO, random, `Trace`).
     pub(super) has_effects: std::sync::OnceLock<bool>,
@@ -294,6 +297,23 @@ impl LiveSpec {
                     .map(|f| tlx_live::Fairness { strong: f.strong, enabled: f.enabled, taken: f.taken })
                     .collect::<Vec<_>>();
                 tlx_live::tableau_initial_checks(self.props.iter().map(|(_, f)| f), &fairness)
+            })
+            .as_ref()
+    }
+
+    /// Per-`OrderOfSolution` check schedules aligned 1-to-1 with
+    /// `tlx_live::ConcreteChecker::new`, computed lazily once.
+    pub fn solution_checks(&self) -> Result<&tlx_live::SolutionSchedule, &tlx_live::LiveLimitError> {
+        self.solution_checks
+            .get_or_init(|| {
+                let fairness = self
+                    .fairness
+                    .iter()
+                    .map(|f| tlx_live::Fairness { strong: f.strong, enabled: f.enabled, taken: f.taken })
+                    .collect::<Vec<_>>();
+                let sched = tlx_live::schedule_solution_checks(self.props.iter().map(|(_, f)| f), &fairness)?;
+                debug_assert!(sched.all_atoms_lt(self.state_atoms.len(), self.action_atoms.len()));
+                Ok(sched)
             })
             .as_ref()
     }
@@ -493,6 +513,16 @@ impl LiveSpec {
         self.eval_state_atom_ctx(ip, i, &Ctx::state(s, level))
     }
 
+    /// State atom `i` on `s` (at `level`) for lasso evaluation over `props` /
+    /// `alone`, returning `Ok(false)` for pruned tail indices
+    /// (`i >= self.state_atoms.len()`, matching `Bits::get`).
+    pub fn eval_lasso_state_atom(&self, ip: &Arc<Interp>, i: usize, s: &[Value], level: u32) -> EResult<bool> {
+        if i >= self.state_atoms.len() {
+            return Ok(false);
+        }
+        self.eval_state_atom(ip, i, s, level)
+    }
+
     /// Whether action atom `i` (including its action body, subscript, and
     /// captured environment) may evaluate an effectful builtin.
     pub(super) fn action_atom_has_effects(&self, ip: &Interp, i: usize) -> bool {
@@ -580,6 +610,16 @@ impl LiveSpec {
     pub fn eval_action_atom(&self, ip: &Arc<Interp>, i: usize, s: &[Value], t: &[Value], level: u32) -> EResult<bool> {
         let t1: Vec<Option<Value>> = t.iter().cloned().map(Some).collect();
         self.eval_action_atom_ctx(ip, i, s, &t1, level)
+    }
+
+    /// Action atom `i` on `s -> t` (`s` at `level`) for lasso evaluation over
+    /// `props` / `alone`, returning `Ok(false)` for pruned tail indices
+    /// (`i >= self.action_atoms.len()`, matching `Bits::get`).
+    pub fn eval_lasso_action_atom(&self, ip: &Arc<Interp>, i: usize, s: &[Value], t: &[Value], level: u32) -> EResult<bool> {
+        if i >= self.action_atoms.len() {
+            return Ok(false);
+        }
+        self.eval_action_atom(ip, i, s, t, level)
     }
 
     /// Evaluate action atom `i` on `s -> t1` (`s` at `level`), matching TLC's
@@ -748,8 +788,10 @@ impl LiveSpec {
 
 mod clauses;
 mod const_level;
+mod search_atoms;
 mod steps;
 use clauses::{clauses, clauses_cover_next_safe, clauses_covered, clauses_safe_under_excluded, same_clause_ordered, Clause};
+pub use search_atoms::InterpSearchAtoms;
 pub(crate) use steps::evict_steps;
 #[cfg(test)]
 use steps::AngleSteps;
@@ -847,6 +889,7 @@ impl LiveSpec {
         debug_assert!(self.next_steps.is_empty());
         debug_assert!(self.action_masks.is_none());
         debug_assert!(self.initial_checks.get().is_none());
+        debug_assert!(self.solution_checks.get().is_none());
 
         let mut live_states = vec![false; self.state_atoms.len()];
         for &i in ref_states {
@@ -1438,39 +1481,6 @@ impl LiveSpec {
             StateAtom::Pred(a) | StateAtom::EnabledVia(_, a) => (&a.expr, &a.env),
         });
         state.chain(self.action_atoms.iter().map(|a| (&a.expr, &a.env)))
-    }
-}
-
-/// The liveness predicates evaluated by the interpreter on the variable
-/// values of a state, where TLC evaluates them during its search
-/// (`tlx_runtime::liveness::find_error`).
-pub struct InterpSearchAtoms<'a, S> {
-    pub base: &'a super::InterpModel,
-    pub values: &'a (dyn Fn(&S) -> Arc<[Value]> + Sync),
-    /// The level of a state (`TLCGet("level")`).
-    pub level: &'a (dyn Fn(&S) -> u32 + Sync),
-}
-
-impl<S> tlx_runtime::liveness::SearchAtoms<S> for InterpSearchAtoms<'_, S> {
-    fn init(&self, s: &S) -> Result<(), tlx_runtime::ModelError> {
-        let vs = (self.values)(s);
-        self.base.live.eval_initial_tableau(&self.base.ip, &vs, (self.level)(s)).map_err(|e| self.base.error(e))
-    }
-
-    fn expanded(&self, s: &S, succ: &[S]) -> Result<(), tlx_runtime::ModelError> {
-        let (live, ip) = (&self.base.live, &self.base.ip);
-        let (vs, ls) = ((self.values)(s), (self.level)(s));
-        let vts: Vec<_> = succ.iter().map(|t| ((self.values)(t), (self.level)(t))).collect();
-        let mut state_memo = tlx_live::AtomMemo::new(live.state_atoms.len());
-        let cx = Ctx::state(&vs, ls);
-        live.eval_state_checks_into(&mut state_memo, &mut |i| live.eval_state_atom_ctx(ip, i, &cx).map_err(|e| self.base.error(e)))?;
-        for vt in std::iter::once(&vs).chain(vts.iter().map(|(v, _)| v)) {
-            live.action_bits_in(ip, &mut state_memo, &vs, vt, ls, None).map_err(|e| self.base.error(e))?;
-        }
-        for (vt, lt) in &vts {
-            live.eval_tableau(ip, vt, *lt).map_err(|e| self.base.error(e))?;
-        }
-        Ok(())
     }
 }
 

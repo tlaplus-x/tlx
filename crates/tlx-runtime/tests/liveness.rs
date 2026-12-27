@@ -1210,17 +1210,26 @@ struct RetryAtoms {
 }
 
 impl SearchAtoms<u32> for RetryAtoms {
-    fn init(&self, _s: &u32) -> Result<(), ModelError> {
+    fn slot_count(&self) -> Result<usize, ModelError> {
+        Ok(1)
+    }
+    fn init_slot(&self, _slot: usize, _s: &u32, _need_bits: bool) -> Result<Vec<u64>, ModelError> {
         if self.init_calls.fetch_add(1, Ordering::SeqCst) == 0 {
             return Err(ModelError::of_kind(ErrorKind::StoreFull, "atoms init store full"));
         }
-        Ok(())
+        Ok(Vec::new())
     }
-    fn expanded(&self, _s: &u32, _succ: &[u32]) -> Result<(), ModelError> {
+    fn expand_slot(&self, _slot: usize, _s: &u32, _succ: &[u32], _need_bits: bool) -> Result<liveness::SlotExpansion, ModelError> {
         if self.expanded_calls.fetch_add(1, Ordering::SeqCst) == 0 {
             return Err(ModelError::of_kind(ErrorKind::StoreFull, "atoms expanded store full"));
         }
-        Ok(())
+        Ok(liveness::SlotExpansion::default())
+    }
+    fn eval_state_atom(&self, _s: &u32, _atom: u32) -> Result<bool, ModelError> {
+        Ok(false)
+    }
+    fn eval_action_atom(&self, _s: &u32, _t: &u32, _atom: u32) -> Result<bool, ModelError> {
+        Ok(false)
     }
 }
 

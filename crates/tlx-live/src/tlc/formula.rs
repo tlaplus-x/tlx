@@ -65,7 +65,7 @@ impl F {
     }
 
     /// Negation normal form of `f` (negated if `neg`): TLC's `pushNeg`.
-    fn nnf(f: &Ltl, neg: bool) -> F {
+    pub(super) fn nnf(f: &Ltl, neg: bool) -> F {
         match f {
             Ltl::True => F::Bool(!neg),
             Ltl::False => F::Bool(neg),
@@ -96,7 +96,7 @@ impl F {
     /// TLC's `simplify`: flattens and folds boolean constants in `And` / `Or`
     /// (`LNConj.simplify` / `LNDisj.simplify`, where empty `And` is `TRUE` and
     /// empty `Or` is `FALSE`) and collapses idempotent `[][]` / `<><>`.
-    fn simplify(self) -> F {
+    pub(super) fn simplify(self) -> F {
         match self {
             F::And(xs) => {
                 let mut out = Vec::new();
@@ -278,7 +278,7 @@ fn unwrap_single(mut f: &F) -> &F {
 
 /// Extract `(body, is_action_level)` from a simplified top-level PEM leaf
 /// (`<>[]body` or `[]<>body` with `body` free of temporal operators).
-fn pem_body(c: &F) -> Option<(&F, bool)> {
+pub(super) fn pem_body(c: &F) -> Option<(&F, bool)> {
     match unwrap_single(c) {
         F::Even(x) => match unwrap_single(x) {
             F::All(y) if y.level() < TEMPORAL_LEVEL => Some((y, y.level() == ACTION_LEVEL)),
@@ -673,6 +673,7 @@ impl CheckExpr {
 pub(super) struct ActionCheckSink<'a> {
     check_action: &'a mut Vec<CheckExpr>,
     seen: &'a mut FxSet<CheckExpr>,
+    extra_seen: Option<&'a FxSet<CheckExpr>>,
     retained_bytes_left: usize,
 }
 
@@ -682,24 +683,50 @@ impl<'a> ActionCheckSink<'a> {
     }
 
     pub(super) fn with_limit(check_action: &'a mut Vec<CheckExpr>, seen: &'a mut FxSet<CheckExpr>, retained_bytes_limit: usize) -> Self {
-        Self { check_action, seen, retained_bytes_left: retained_bytes_limit }
+        Self { check_action, seen, extra_seen: None, retained_bytes_left: retained_bytes_limit }
+    }
+
+    pub(super) fn with_limit_and_seen(
+        check_action: &'a mut Vec<CheckExpr>,
+        seen: &'a mut FxSet<CheckExpr>,
+        extra_seen: &'a FxSet<CheckExpr>,
+        retained_bytes_limit: usize,
+    ) -> Self {
+        Self { check_action, seen, extra_seen: Some(extra_seen), retained_bytes_left: retained_bytes_limit }
+    }
+
+    pub(super) fn retained_bytes_left(&self) -> usize {
+        self.retained_bytes_left
+    }
+
+    pub(super) fn charge_bytes(&mut self, bytes: usize) -> Result<(), LiveLimitError> {
+        if bytes > self.retained_bytes_left {
+            self.retained_bytes_left = 0;
+            return Err(LiveLimitError);
+        }
+        self.retained_bytes_left -= bytes;
+        Ok(())
+    }
+
+    fn contains(&self, expr: &CheckExpr) -> bool {
+        self.extra_seen.is_some_and(|s| s.contains(expr)) || self.seen.contains(expr)
     }
 
     /// Retain a fairness or PEM action check directly (bounded by input spec size).
     pub(super) fn push_unbounded(&mut self, expr: CheckExpr) {
-        if matches!(expr, CheckExpr::Bool(_)) || self.seen.contains(&expr) {
+        if matches!(expr, CheckExpr::Bool(_)) || self.contains(&expr) {
             return;
         }
         self.seen.insert(expr.clone());
         self.check_action.push(expr);
     }
 
-    /// Retain a tableau-extracted action check, charging its deep footprint
-    /// (both `check_action` and `seen` copies, including boxed children)
-    /// against the sink's cumulative retained-storage allowance before
-    /// retaining it. Duplicates cost nothing.
+    /// Retain a tableau-extracted or per-slot action check, charging its deep
+    /// footprint (both `check_action` and `seen` copies, including boxed
+    /// children) against the sink's cumulative retained-storage allowance
+    /// before retaining it. Duplicates cost nothing.
     pub(super) fn push_tableau(&mut self, expr: CheckExpr) -> Result<(), LiveLimitError> {
-        if matches!(expr, CheckExpr::Bool(_)) || self.seen.contains(&expr) {
+        if matches!(expr, CheckExpr::Bool(_)) || self.contains(&expr) {
             return Ok(());
         }
         let bytes = expr.retained_bytes().saturating_mul(2);
@@ -782,6 +809,25 @@ impl LiveChecks {
     }
 }
 
+/// Append deduplicated fairness checks (`SF`: `~enabled` in `check_state`,
+/// `taken` in `check_action`; `WF`: `~enabled \/ taken` in `check_action`) in
+/// TLC's `OrderOfSolution` order.
+pub(super) fn collect_fairness_checks(
+    fairness: &[Fairness],
+    push_state: &mut impl FnMut(CheckExpr),
+    action_sink: &mut ActionCheckSink<'_>,
+) {
+    for f in fairness {
+        if f.strong {
+            push_state(CheckExpr::Not(Box::new(CheckExpr::State(f.enabled))));
+            action_sink.push_unbounded(CheckExpr::Action(f.taken));
+        } else {
+            action_sink
+                .push_unbounded(CheckExpr::Or(vec![CheckExpr::Not(Box::new(CheckExpr::State(f.enabled))), CheckExpr::Action(f.taken)]));
+        }
+    }
+}
+
 /// Compute TLC's exact state- and action-predicate evaluation schedule and
 /// reachable atom sets for `props` under `fairness` in a single traversal.
 ///
@@ -806,15 +852,7 @@ pub fn schedule_checks<'a>(props: impl IntoIterator<Item = &'a Ltl>, fairness: &
         }
     };
     let mut action_sink = ActionCheckSink::new(&mut check_action, &mut seen_action);
-    for f in fairness {
-        if f.strong {
-            push_state(CheckExpr::Not(Box::new(CheckExpr::State(f.enabled))));
-            action_sink.push_unbounded(CheckExpr::Action(f.taken));
-        } else {
-            action_sink
-                .push_unbounded(CheckExpr::Or(vec![CheckExpr::Not(Box::new(CheckExpr::State(f.enabled))), CheckExpr::Action(f.taken)]));
-        }
-    }
+    collect_fairness_checks(fairness, &mut push_state, &mut action_sink);
     let mut trie_builder = TrieBuilder::new();
     let mut limit_err: Option<LiveLimitError> = None;
     for prop in props {

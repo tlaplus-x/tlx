@@ -263,6 +263,10 @@ impl TrieBuilder {
     pub(super) fn finish(self) -> StateCheckTrie {
         self.trie
     }
+
+    pub(super) fn len(&self) -> usize {
+        self.trie.nodes.len()
+    }
 }
 
 /// Per-state or per-step memoization of evaluated atom booleans, stored inline
