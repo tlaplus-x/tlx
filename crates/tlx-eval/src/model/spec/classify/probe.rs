@@ -687,10 +687,10 @@ struct ValidationState {
     evidence: HashMap<Span, bool>,
 }
 
-/// Re-check the startup classification checks (empty domains, constant-domain
-/// errors, trivial `FALSE` conjuncts, concrete false binders, all-`TRUE`
-/// completion, and dependent-domain evidence) of quantifiers whose concrete
-/// element probing was cut short by the shared probe budget. The pass skips
+/// Re-check the startup classification checks (empty domains, non-empty closed
+/// constant tuple-binder mismatches, trivial `FALSE` conjuncts, concrete false
+/// binders, all-`TRUE` completion, and dependent-domain evidence) of quantifiers
+/// whose concrete element probing was cut short by the shared probe budget. The pass skips
 /// enumeration when the body is independent of the bound locals; pure
 /// dependent suffixes and integer-interval subranges are memoized by their
 /// referenced outer binding values so equivalent subtrees are not replayed.
