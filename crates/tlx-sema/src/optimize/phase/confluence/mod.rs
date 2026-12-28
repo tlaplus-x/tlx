@@ -13,7 +13,6 @@
 //! `confluence_deadlock_iff`.
 
 mod analyze;
-mod footprint;
 mod output;
 mod sym_compose;
 mod tau;

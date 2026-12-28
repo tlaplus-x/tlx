@@ -64,6 +64,61 @@ impl SymGroup {
     pub fn int_def(def_name: impl Into<String>, keys: Vec<i32>) -> Self {
         Self { kind: SymGroupKind::Int, keys: keys.into_iter().map(|k| k.to_string()).collect(), source_def: Some(def_name.into()) }
     }
+
+    /// Number of scalarset atoms in this group.
+    pub fn atom_count(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Parse and validate integer keys when `self.kind == SymGroupKind::Int`.
+    /// Returns `None` for non-`Int` groups, unparseable keys, or duplicate
+    /// integer values (e.g. `"1"` and `"01"`).
+    pub fn parsed_int_keys(&self) -> Option<Vec<i32>> {
+        if self.kind != SymGroupKind::Int {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.keys.len());
+        let mut seen = HashSet::with_capacity(self.keys.len());
+        for raw in &self.keys {
+            let val = raw.parse::<i32>().ok()?;
+            if !seen.insert(val) {
+                return None;
+            }
+            out.push(val);
+        }
+        Some(out)
+    }
+
+    /// Validate that `source_def` is only present (and non-empty) on `Int`
+    /// groups and that all keys are well-formed and distinct for `self.kind`.
+    pub fn has_valid_keys(&self) -> bool {
+        if self.kind != SymGroupKind::Int && self.source_def.is_some() {
+            return false;
+        }
+        if self.source_def.as_deref().is_some_and(str::is_empty) {
+            return false;
+        }
+        match self.kind {
+            SymGroupKind::Model | SymGroupKind::Str => {
+                let mut seen = HashSet::with_capacity(self.keys.len());
+                self.keys.iter().all(|k| seen.insert(k.as_str()))
+            }
+            SymGroupKind::Int => self.parsed_int_keys().is_some(),
+        }
+    }
+
+    /// Convert validated keys into typed `domain::Atom`s across `Model`,
+    /// `Str`, and `Int` groups. Returns `None` if [`Self::has_valid_keys`] fails.
+    pub(in crate::optimize::phase) fn to_atoms(&self) -> Option<Vec<super::domain::Atom>> {
+        if !self.has_valid_keys() {
+            return None;
+        }
+        match self.kind {
+            SymGroupKind::Model => Some(self.keys.iter().map(|k| super::domain::Atom::Model(k.as_str().into())).collect()),
+            SymGroupKind::Str => Some(self.keys.iter().map(|k| super::domain::Atom::Str(k.as_str().into())).collect()),
+            SymGroupKind::Int => Some(self.parsed_int_keys()?.into_iter().map(|n| super::domain::Atom::Num(i128::from(n))).collect()),
+        }
+    }
 }
 
 /// Verified per-variable position-directed scalarset layout produced by

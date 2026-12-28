@@ -15,6 +15,7 @@ use tlx_front::cfg::{CfgValue, Config};
 use crate::hir::{Expr, ExprKind, LocalId};
 use crate::Program;
 
+use super::super::action_dep::{SlotRef, SlotTree};
 use super::super::domain::{cfg_atom, Atom};
 use super::super::equiv_sym::{self, lower::LowerCtx, output as sym_out, AtomKey, GroupInfo, GroupMask, MovedKeys};
 use super::super::sym_norm::SymNormalizer;
@@ -22,7 +23,7 @@ use super::super::sym_totality::{collect_const_info, TotalityChecker};
 use super::super::{
     cfg_constants_supported_with_value_defs, try_subst_locals, CheckSpec, ConstOracle, OpenCert, SymGroup, SymGroupKind, SymSubgroup,
 };
-use super::analyze::{ConfluenceAnalysis, NormalizedAction, SlotRef, TauNatOp, VarSlots};
+use super::analyze::{ConfluenceAnalysis, NormalizedAction, TauNatOp};
 use super::output::{emit_slot_spec, emit_slot_tables};
 use super::{prepare_confluence_analysis, ConfluenceActionInput, MAX_ACTIONS};
 use crate::optimize::lean::literal;
@@ -263,27 +264,38 @@ fn build_slot_layout_tags(
 
     for (v_idx, vs) in layout.var_slots.iter().enumerate() {
         match vs {
-            VarSlots::Scalar(sr) => var_layout.push(VarLayoutDesc::Scalar(*sr)),
-            VarSlots::Map(entries) => {
+            SlotTree::Scalar(sr) => {
+                if matches!(sr, SlotRef::Set(_)) {
+                    return None;
+                }
+                var_layout.push(VarLayoutDesc::Scalar(*sr));
+            }
+            SlotTree::Map(_) => {
+                let entries = vs.as_1d_map()?;
                 let mut pairs = Vec::with_capacity(entries.len());
-                for (k_atom, &sr) in entries {
+                for (k_atom, sr) in &entries {
+                    if matches!(sr, SlotRef::Set(_)) {
+                        return None;
+                    }
                     let mk = if let Some(sk) = lookup_sym_key(k_atom, groups) {
                         ctx.mark_group_used(1u16 << sk.0);
                         let tag = Some((v_idx, vec![sk]));
-                        match sr {
+                        match *sr {
                             SlotRef::Phase(i) => phase_info[i] = tag,
                             SlotRef::Data(j) => data_info[j] = tag,
                             SlotRef::Nat(k) => nat_info[k] = tag,
+                            SlotRef::Set(_) => return None,
                         }
                         MapKeyDesc::Key(sk)
                     } else {
                         let ak = AtomKey::from_key_free_atom(k_atom, all_keys)?;
                         MapKeyDesc::Atom(ctx.atom_id_of(ak))
                     };
-                    pairs.push((mk, sr));
+                    pairs.push((mk, *sr));
                 }
                 var_layout.push(VarLayoutDesc::Map(pairs));
             }
+            SlotTree::Record(_) => return None,
         }
     }
 
@@ -365,7 +377,7 @@ fn lower_composed_model(
                     tau_cond_id[a_idx].insert(cid, cf_id);
                 }
                 for (j, slot) in tau_data_id[a_idx].iter_mut().enumerate() {
-                    if analysis.actions[a_idx].writes_data[j] {
+                    if analysis.actions[a_idx].writes_data(j) {
                         let rhs = analysis.tau_data_exprs[a_idx][j].as_ref()?;
                         let d_e = try_subst_locals(rhs, &part.fixed)?;
                         let de = scope.lower_expr(&d_e, false)?;
@@ -373,7 +385,7 @@ fn lower_composed_model(
                     }
                 }
                 for (k, slot) in tau_nat_id[a_idx].iter_mut().enumerate() {
-                    if analysis.actions[a_idx].writes_nat[k] && analysis.tau_nat_ops[a_idx][k] == TauNatOp::Other {
+                    if analysis.actions[a_idx].writes_nat(k) && analysis.tau_nat_ops[a_idx][k] == TauNatOp::Other {
                         let rhs = analysis.tau_nat_exprs[a_idx][k].as_ref()?;
                         let n_e = try_subst_locals(rhs, &part.fixed)?;
                         let ne = scope.lower_expr(&n_e, false)?;
@@ -511,6 +523,7 @@ fn verify_composed_obligations(
                 SlotRef::Phase(i) => model.phase_info[i].is_none(),
                 SlotRef::Data(j) => model.data_info[j].is_none(),
                 SlotRef::Nat(k) => model.nat_info[k].is_none(),
+                SlotRef::Set(_) => false,
             };
             if !unkeyed {
                 return false;
@@ -523,7 +536,7 @@ fn verify_composed_obligations(
     let tau_count = analysis.tau_original_indices.len();
     for (t, phase_exprs) in analysis.tau_phase_exprs.iter().enumerate().take(tau_count) {
         for (i, pe) in phase_exprs.iter().enumerate() {
-            if analysis.actions[t].writes_phase[i] && !pe.all_targets(&|ph| model.phase_atom_id[i].get(ph).copied().flatten().is_some()) {
+            if analysis.actions[t].writes_phase(i) && !pe.all_targets(&|ph| model.phase_atom_id[i].get(ph).copied().flatten().is_some()) {
                 return false;
             }
         }
@@ -536,6 +549,7 @@ fn check_layout_closed(vl: &VarLayoutDesc, p: &[Vec<usize>], p_p: &[usize], p_d:
         SlotRef::Phase(i) => SlotRef::Phase(p_p[i]),
         SlotRef::Data(j) => SlotRef::Data(p_d[j]),
         SlotRef::Nat(k) => SlotRef::Nat(p_n[k]),
+        SlotRef::Set(s) => SlotRef::Set(s),
     };
     match vl {
         VarLayoutDesc::Scalar(_) => true,
@@ -603,19 +617,19 @@ fn check_perm_equiv(analysis: &ConfluenceAnalysis, model: &ComposedModel, p: &[V
         let rw2 = &analysis.actions[a2];
         for (i, &i2) in p_p.iter().enumerate() {
             if rw2.reads_phase[i2] != rw.reads_phase[i]
-                || rw2.writes_phase[i2] != rw.writes_phase[i]
-                || rw2.guard_phase[i2] != rw.guard_phase[i]
+                || rw2.writes_phase(i2) != rw.writes_phase(i)
+                || rw2.phase_eq_guard(i2) != rw.phase_eq_guard(i)
             {
                 return false;
             }
         }
         for (j, &j2) in p_d.iter().enumerate() {
-            if rw2.reads_data[j2] != rw.reads_data[j] || rw2.writes_data[j2] != rw.writes_data[j] {
+            if rw2.reads_data[j2] != rw.reads_data[j] || rw2.writes_data(j2) != rw.writes_data(j) {
                 return false;
             }
         }
         for (k, &k2) in p_n.iter().enumerate() {
-            if rw2.reads_nat[k2] != rw.reads_nat[k] || rw2.writes_nat[k2] != rw.writes_nat[k] {
+            if rw2.reads_nat[k2] != rw.reads_nat[k] || rw2.writes_nat(k2) != rw.writes_nat(k) {
                 return false;
             }
         }
@@ -636,7 +650,7 @@ fn check_perm_equiv(analysis: &ConfluenceAnalysis, model: &ComposedModel, p: &[V
             }
         }
         for (j, &j2) in p_d.iter().enumerate() {
-            if analysis.actions[t].writes_data[j] && model.tau_data_id[t2][j2] != model.tau_data_id[t][j] {
+            if analysis.actions[t].writes_data(j) && model.tau_data_id[t2][j2] != model.tau_data_id[t][j] {
                 return false;
             }
         }
@@ -644,7 +658,7 @@ fn check_perm_equiv(analysis: &ConfluenceAnalysis, model: &ComposedModel, p: &[V
             if analysis.tau_nat_ops[t2][k2] != analysis.tau_nat_ops[t][k] {
                 return false;
             }
-            if analysis.actions[t].writes_nat[k]
+            if analysis.actions[t].writes_nat(k)
                 && analysis.tau_nat_ops[t][k] == TauNatOp::Other
                 && model.tau_nat_id[t2][k2] != model.tau_nat_id[t][k]
             {
@@ -740,6 +754,7 @@ fn fmt_slot_ref(sr: SlotRef) -> String {
         SlotRef::Phase(i) => format!("(.phase ⟨{i}, by decide⟩)"),
         SlotRef::Data(j) => format!("(.data ⟨{j}, by decide⟩)"),
         SlotRef::Nat(k) => format!("(.nat ⟨{k}, by decide⟩)"),
+        SlotRef::Set(_) => unreachable!("confluence_1d layout never emits SlotRef::Set"),
     }
 }
 
@@ -797,7 +812,7 @@ fn emit_layout_and_form_tables(out: &mut String, analysis: &ConfluenceAnalysis, 
     out.push_str("def tauDataId (t : Fin TauCount) (j : Fin DCount) : Nat :=\n  match t.val, j.val with\n");
     for (t_idx, row) in model.tau_data_id.iter().enumerate() {
         for (j, &eid) in row.iter().enumerate() {
-            if analysis.actions[t_idx].writes_data[j] && eid != 0 {
+            if analysis.actions[t_idx].writes_data(j) && eid != 0 {
                 writeln!(out, "  | {t_idx}, {j} => {eid}").unwrap();
             }
         }
@@ -808,7 +823,7 @@ fn emit_layout_and_form_tables(out: &mut String, analysis: &ConfluenceAnalysis, 
     out.push_str("def tauNatId (t : Fin TauCount) (k : Fin NCount) : Nat :=\n  match t.val, k.val with\n");
     for (t_idx, row) in model.tau_nat_id.iter().enumerate() {
         for (k, &eid) in row.iter().enumerate() {
-            if analysis.actions[t_idx].writes_nat[k] && analysis.tau_nat_ops[t_idx][k] == TauNatOp::Other && eid != 0 {
+            if analysis.actions[t_idx].writes_nat(k) && analysis.tau_nat_ops[t_idx][k] == TauNatOp::Other && eid != 0 {
                 writeln!(out, "  | {t_idx}, {k} => {eid}").unwrap();
             }
         }

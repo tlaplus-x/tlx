@@ -439,13 +439,13 @@ pub fn subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
 }
 
 fn validate_group_info(g: &SymGroup, all_keys: &mut MovedKeys, seen_source_defs: &mut HashSet<Arc<str>>) -> Option<GroupInfo> {
-    if g.kind != SymGroupKind::Int && g.source_def.is_some() {
+    if !g.has_valid_keys() {
         return None;
     }
     let source_def = match &g.source_def {
         Some(name) => {
             let arc: Arc<str> = Arc::from(name.as_str());
-            if arc.is_empty() || !seen_source_defs.insert(arc.clone()) {
+            if !seen_source_defs.insert(arc.clone()) {
                 return None;
             }
             Some(arc)
@@ -456,23 +456,23 @@ fn validate_group_info(g: &SymGroup, all_keys: &mut MovedKeys, seen_source_defs:
     let key_set: BTreeSet<Arc<str>> = keys.iter().cloned().collect();
     let (int_keys, int_key_set) = match g.kind {
         SymGroupKind::Model => {
-            if key_set.len() != g.keys.len() || !all_keys.model.is_disjoint(&key_set) {
+            if !all_keys.model.is_disjoint(&key_set) {
                 return None;
             }
             all_keys.model.extend(key_set.iter().cloned());
             (Vec::new(), BTreeSet::new())
         }
         SymGroupKind::Str => {
-            if key_set.len() != g.keys.len() || !all_keys.str.is_disjoint(&key_set) {
+            if !all_keys.str.is_disjoint(&key_set) {
                 return None;
             }
             all_keys.str.extend(key_set.iter().cloned());
             (Vec::new(), BTreeSet::new())
         }
         SymGroupKind::Int => {
-            let ik: Vec<i32> = g.keys.iter().map(|s| s.parse::<i32>().ok()).collect::<Option<_>>()?;
+            let ik = g.parsed_int_keys()?;
             let iks: BTreeSet<i32> = ik.iter().copied().collect();
-            if iks.len() != g.keys.len() || !all_keys.int.is_disjoint(&iks) {
+            if !all_keys.int.is_disjoint(&iks) {
                 return None;
             }
             all_keys.int.extend(iks.iter().copied());
