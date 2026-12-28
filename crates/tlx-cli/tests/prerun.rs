@@ -694,3 +694,99 @@ Poss == x = 1
         }
     }
 }
+
+/// A search that creates no strings and ends within the interpreter probe's
+/// budget (`TLX_PROBE_MS`): a pass, an invariant violation, a deadlock, a
+/// temporal property violated. The probe is the search: nothing is analyzed
+/// or compiled, and the output is the interpreter's and the compiled
+/// search's (`TLX_PROBE_MS=0 TLX_PRERUN_REUSE=0`); not under the conditions
+/// the search's result could differ from the probe's, nor when the probe
+/// runs out of its budget.
+const PROBE_SPEC: &str = r#"---- MODULE Probe ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == \/ x < 6 /\ x' = x + 1 /\ UNCHANGED y
+        \/ y < 6 /\ y' = y + 1 /\ UNCHANGED x
+Inv == x + y < 9
+Prop == <>(x = 7)
+Big == \E i \in 1..2 : x' = (x + i) % 100 /\ y' = (y + x) % 100
+====
+"#;
+
+#[test]
+fn a_search_within_the_probe_budget_is_the_run() {
+    let dir = tlx_testkit::TempDir::with_spec("prerun", PROBE_SPEC, "INIT Init\nNEXT Next\n");
+    let pass = "INIT Init\nNEXT Next\n";
+    let inv = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let big = "INIT Init\nNEXT Big\n";
+    let cases: [(&str, &[&str], &[(&str, &str)], bool); 10] = [
+        (pass, &["-deadlock"], &[], true),
+        (inv, &["-deadlock"], &[], true),
+        (pass, &[], &[], true),
+        ("INIT Init\nNEXT Next\nPROPERTY Prop\n", &["-deadlock"], &[], true),
+        // (One worker probes for several: its result is valid for them, D-3.
+        // A complete search, whose counts several workers give exactly.)
+        (pass, &["-deadlock", "-workers", "2"], &[], true),
+        (inv, &["-deadlock", "-coverage", "1"], &[], false),
+        (inv, &["-deadlock"], &[("TLX_PROBE_MS", "0")], false),
+        (inv, &["-deadlock"], &[("TLX_PRERUN_REUSE", "0")], false),
+        (inv, &["-deadlock"], &[("TLX_PARANOID", "1")], false),
+        // 10,000 states: more than 1 ms of the interpreter.
+        (big, &["-deadlock"], &[("TLX_PROBE_MS", "1")], false),
+    ];
+    for (cfg, args, env, probed) in cases {
+        std::fs::write(dir.join("Probe.cfg"), cfg).unwrap();
+        let run = |extra: &[&str], env: &[(&str, &str)]| {
+            let out = tlx_testkit::tlx!()
+                .args(["check", "Probe.tla", "-config", "Probe.cfg"])
+                .args(args)
+                .args(extra)
+                .envs(env.iter().copied())
+                .dir(&dir)
+                .run();
+            (out.code, out.text())
+        };
+        let probe: Vec<(&str, &str)> = [("TLX_PROBE_MS", "1000")].into_iter().chain(env.iter().copied()).collect();
+        let (code, out) = run(&["-compile"], &probe);
+        let (want_code, want) = run(&["-interp"], &[]);
+        let (compiled_code, compiled) = run(&["-compile"], &[("TLX_PROBE_MS", "0"), ("TLX_PRERUN_REUSE", "0")]);
+        let what = format!("{cfg:?} {args:?} {env:?}:\n{out}");
+        assert_eq!(out.contains("compile: interpreter probe:"), probed, "{what}");
+        assert_eq!(!out.contains("compile: lowering"), probed, "{what}");
+        assert!(compiled.contains("compile: lowering"), "the compiled search did not run:\n{compiled}");
+        let results = |code: i32, out: &str| (code, tlx_testkit::cli::result_lines(out).into_iter().map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(results(code, &out), results(want_code, &want), "{what}\n--- interpreter:\n{want}");
+        assert_eq!(results(code, &out), results(compiled_code, &compiled), "{what}\n--- compiled search:\n{compiled}");
+    }
+}
+
+/// The default mode (without `-tlc`): the probe's result is the compiled
+/// search's there too, generated count included. `R[2]` recurses, so the
+/// compiled tier counts its paths, and both tiers drop the unused `j`.
+#[test]
+fn the_probe_and_the_compiled_search_agree_in_the_default_mode() {
+    let spec = r#"---- MODULE ProbeDefault ----
+EXTENDS Naturals
+VARIABLE x
+R[i \in 1..2] == IF i = 1 THEN \E j \in 1..3 : TRUE ELSE R[i-1]
+Init == x = 0
+Next == R[2] /\ x' = (x + 1) % 2
+====
+"#;
+    let dir = tlx_testkit::TempDir::with_spec("ProbeDefault", spec, "INIT Init\nNEXT Next\n");
+    for (mode, count) in [(&[][..], "3 states generated"), (&["-tlc"][..], "7 states generated")] {
+        for (budget, probed) in [("1000", true), ("0", false)] {
+            let out = tlx_testkit::tlx_default!()
+                .args(["check", "ProbeDefault.tla", "-config", "ProbeDefault.cfg", "-compile"])
+                .args(mode)
+                .env("TLX_PROBE_MS", budget)
+                .dir(&dir)
+                .run();
+            let text = out.text();
+            assert_eq!(out.code, 0, "{mode:?} {budget}:\n{text}");
+            assert_eq!(text.contains("compile: interpreter probe:"), probed, "{mode:?} {budget}:\n{text}");
+            assert!(text.contains(&format!("{count}, 2 distinct states found")), "{mode:?} {budget}:\n{text}");
+        }
+    }
+}

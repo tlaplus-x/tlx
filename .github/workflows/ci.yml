@@ -327,6 +327,9 @@ jobs:
         name: Multi-worker compiled conformance
         if: needs.changes.outputs.spectest == 'true'
         env:
+          # The interpreter probe runs on one worker and would be the whole
+          # run of most cases: this mode tests the compiled parallel search.
+          TLX_PROBE_MS: "0"
           TLX_CACHE: ${{ runner.temp }}/tlx-cache
         run: python3 scripts/spectest.py -j "$CARGO_BUILD_JOBS" --no-build --profile test-release --suite spectest-compile-w8 --extra="-compile -workers 8" --results-json target/ci/compiled-w8.json
       - &conformance-default-mode
