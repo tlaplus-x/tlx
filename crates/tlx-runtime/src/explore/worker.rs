@@ -9,7 +9,7 @@ use super::frontier::{Local, Task};
 use super::history::Shard;
 use super::levels::run_levels;
 use super::live_probe::{LiveProbe, PendingEdge};
-use super::order::OrderLocal;
+use super::order::{is_deferrable_failure, OfferOutcome, OrderLocal};
 use super::pipe::{PipeRing, PIPE_CAP};
 use super::safepoint::STOP;
 use super::sweepline::WorkerSweepLine;
@@ -114,13 +114,12 @@ pub(super) struct WorkerState<'s, 'm, M: Model> {
     pub(super) sweep: Option<WorkerSweepLine<M::State>>,
 }
 
-/// Deferred queue push/offer for multi-worker buffering observed searches so
-/// other workers cannot steal admitted states before `on_expanded` /
-/// `on_expanded_gc` runs.
+/// Deferred queue push for multi-worker buffering observed searches so other
+/// workers cannot steal admitted states before `on_expanded` / `on_expanded_gc`
+/// runs.
 enum DeferredEnqueue {
     None,
     Push { log: LogRef, depth: u32, action: u32, fp: u64 },
-    Offer { fp: u64, action: u32, idx: u64 },
 }
 
 /// Per-expansion state for buffering observed searches passed into
@@ -379,6 +378,9 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
 
     /// Expand `task`, recording a failure.
     pub(super) fn run(&mut self, task: &Task<M::State>) {
+        if self.prepare_order_task(task) {
+            return;
+        }
         self.new_states = 0;
         if self.local.archiving() && task.depth != self.level {
             self.level = task.depth;
@@ -515,9 +517,6 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         task: &Task<M::State>,
     ) -> Result<(), Failure> {
         let model = self.shared.model;
-        if ORDERED {
-            self.order_task(task);
-        }
         let mut count = 0u64;
         let mut failure = None;
         if let Some(mut live) = self.live_eval() {
@@ -539,11 +538,11 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         };
         if let Some(f) = failure {
             self.edge_pending.clear();
-            return Err(f);
+            return self.finish_expand_failure::<ORDERED>(f, count);
         }
         if let Err(e) = res {
             self.edge_pending.clear();
-            return Err((Outcome::Error(e.in_next_state()), task.log));
+            return self.finish_expand_failure::<ORDERED>((Outcome::Error(e.in_next_state()), task.log), count + 1);
         }
         // (The observer stopped the search in the middle of the successors:
         // the state's liveness edges are not complete.)
@@ -555,7 +554,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         // already-seen and constraint-violating successors).
         if count == 0 && self.shared.opts.check_deadlock {
             self.edge_pending.clear();
-            return Err((Outcome::Deadlock, task.log));
+            return self.finish_expand_failure::<ORDERED>((Outcome::Deadlock, task.log), 0);
         }
         if self.defer_edges {
             debug_assert!(!ORDERED, "run::prepare falls back to 1 worker when Order meets effectful liveness atoms");
@@ -1026,7 +1025,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             o.on_expanded(&task.state, &self.obs_pending)
         };
         if observed.is_ok() && buf.defer_enqueue {
-            self.flush_deferred_enqueues::<STATS>(task, filters_rejected, buf.deferred, failure);
+            self.flush_deferred_enqueues(filters_rejected, buf.deferred);
         } else {
             self.obs_admitted.clear();
             self.obs_pending.clear();
@@ -1036,46 +1035,24 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
 
     /// Publish deferred multi-worker enqueues in original generation order
     /// while keeping remaining states rooted on `WorkerState`.
-    fn flush_deferred_enqueues<const STATS: bool>(
-        &mut self,
-        task: &Task<M::State>,
-        filters_rejected: bool,
-        mut deferred: Vec<DeferredEnqueue>,
-        failure: &mut Option<Failure>,
-    ) {
+    fn flush_deferred_enqueues(&mut self, filters_rejected: bool, mut deferred: Vec<DeferredEnqueue>) {
         deferred.reverse();
-        let mut publish = |this: &mut Self, t: M::State, enq: DeferredEnqueue| -> bool {
-            match enq {
-                DeferredEnqueue::None => true,
-                DeferredEnqueue::Push { log, depth, action, fp } => {
-                    this.shared.note_path(log, depth, &t, Some(action), this.path.clone());
-                    this.local.push_new(Task { state: t, log, depth }, fp);
-                    true
-                }
-                DeferredEnqueue::Offer { fp, action, idx } => match this.offer::<STATS>(task, t, fp, action, idx) {
-                    Ok(()) => true,
-                    Err(f) => {
-                        *failure = Some(f);
-                        false
-                    }
-                },
+        let publish = |this: &mut Self, t: M::State, enq: DeferredEnqueue| match enq {
+            DeferredEnqueue::None => {}
+            DeferredEnqueue::Push { log, depth, action, fp } => {
+                this.shared.note_path(log, depth, &t, Some(action), this.path.clone());
+                this.local.push_new(Task { state: t, log, depth }, fp);
             }
         };
         if filters_rejected {
             self.obs_admitted.reverse();
             while let Some((t, ..)) = self.obs_admitted.pop() {
-                if !publish(self, t, deferred.pop().expect("deferred enqueue")) {
-                    self.obs_admitted.clear();
-                    break;
-                }
+                publish(self, t, deferred.pop().expect("deferred enqueue"));
             }
         } else {
             self.obs_pending.reverse();
             while let Some((t, _)) = self.obs_pending.pop() {
-                if !publish(self, t, deferred.pop().expect("deferred enqueue")) {
-                    self.obs_pending.clear();
-                    break;
-                }
+                publish(self, t, deferred.pop().expect("deferred enqueue"));
             }
         }
     }
@@ -1236,8 +1213,18 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         };
         let ordered = ORDERED && in_model;
         let depth = task.depth + 1;
-        let CheckedSuccessor { in_model, new, lr } =
-            self.check_admitted_successor::<STATS, ORDERED, COV, OBS>(task, &t, action, fp, from, in_model)?;
+        let (offer, CheckedSuccessor { in_model, new, lr }) = if ordered {
+            let offer = self.offer_key::<STATS>(task, fp, idx)?;
+            if let Err(f) = self.check_ordered_successor::<STATS, COV, OBS>(task, &t, action, fp, from, offer) {
+                if offer == OfferOutcome::Tentative && is_deferrable_failure(&f.0, self.shared.model) {
+                    self.buffer_candidate(task, t, fp, action, idx, false)?;
+                }
+                return Err(f);
+            }
+            (offer, CheckedSuccessor { in_model: true, new: false, lr: None })
+        } else {
+            (OfferOutcome::Rejected, self.check_admitted_successor::<STATS, ORDERED, COV, OBS>(task, &t, action, fp, from, in_model)?)
+        };
         // Record or probe liveness atoms only after per-successor safety checks
         // (constraints, invariants, action properties) succeed; when liveness
         // atoms may have observable effects (`defer_edges`), defer both
@@ -1273,11 +1260,16 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             }
         }
         if let Some(f) = filter {
-            self.buffer_observed_successor(task, t, action, fp, idx, depth, in_model, ordered, lr, f);
+            if ordered && offer != OfferOutcome::Rejected {
+                self.buffer_candidate(task, t.clone(), fp, action, idx, offer == OfferOutcome::GuaranteedWinner)?;
+            }
+            self.buffer_observed_successor(task, t, action, fp, depth, in_model, lr, f);
             return Ok(());
         }
         if ordered {
-            self.offer::<STATS>(task, t, fp, action, idx)?;
+            if offer != OfferOutcome::Rejected {
+                self.buffer_candidate(task, t, fp, action, idx, offer == OfferOutcome::GuaranteedWinner)?;
+            }
         } else if let (true, Some(log)) = (in_model, lr) {
             self.shared.note_path(log, depth, &t, Some(action), self.path.clone());
             self.local.push_new(Task { state: t, log, depth }, fp);
@@ -1301,10 +1293,8 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         t: M::State,
         action: u32,
         fp: u64,
-        idx: u64,
         depth: u32,
         in_model: bool,
-        ordered: bool,
         lr: Option<LogRef>,
         f: &mut BufferedObs<'m, M::State>,
     ) {
@@ -1330,9 +1320,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             } else {
                 self.obs_pending.push((t, action));
             }
-            if ordered {
-                f.deferred.push(DeferredEnqueue::Offer { fp, action, idx });
-            } else if let (true, Some(log)) = (in_model, lr) {
+            if let (true, Some(log)) = (in_model, lr) {
                 f.deferred.push(DeferredEnqueue::Push { log, depth, action, fp });
                 f.deferred_queued += 1;
             } else {
@@ -1379,6 +1367,7 @@ fn run_worker_in<'s, 'm, M: Model>(
     let mut w = WorkerState::new(shared, me, local, shard);
     if shared.slots.len() > 1 {
         run_levels(&mut w);
+        w.finish_order_failure();
     } else {
         // Exact BFS: level after level, each in FIFO order.
         loop {
