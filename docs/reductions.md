@@ -69,8 +69,10 @@ full symmetry certificate suite (`EquivSymCertificate`, `ChooseSymCertificate`,
 and composed projection+symmetry certificates `ErasedEquivCertificate`,
 `FieldSymCertificate`, and `ThresholdSymCertificate`) in default mode, enforcing strict
 disjointness from unmoved string literals and record field names. Sort-separated position-typed
-`Int` scalarsets (`Key == {1, 2, 3}`) are certified by `EquivSymCertificate` and
-`SubgroupSymCertificate` via a position-directed `ScalarsetLayout`
+`Int` scalarsets (`Key == {1, 2, 3}`) are certified across `EquivSymCertificate`,
+`SubgroupSymCertificate`, `TemporalSymCertificate`, `PartialTemporalSymCertificate`, and the
+composed projection+symmetry certificates (`ErasedEquivCertificate`, `FieldSymCertificate`,
+and `ThresholdSymCertificate`) via a position-directed `ScalarsetLayout`
 (`crates/tlx-value/src/scalarset.rs`): only `Value::Int` positions the layout marks as `IntKey`
 permute, and every other integer is left strictly untouched. When the colored constant hypergraph
 admits a constant-stabilizing subgroup, `SubgroupSymCertificate` additionally covers coupled
@@ -188,9 +190,16 @@ incomplete analysis, or uncertified temporal/VIEW combinations — each reason i
 `-stats`. When temporal properties or fairness obligations are checked, default mode applies
 automatic symmetry (including disjoint full-product groups, constant-hypergraph subgroups, and
 certified `.cfg` `SYMMETRY` supersets) only when a connected Emerson–Sistla temporal certificate
-(`TemporalSymCertificate.lean`: `GeneratedTemporalSymmetry` or `GeneratedTemporalSubgroupSymmetry`)
+(`TemporalSymCertificate.lean`: `GeneratedTemporalSymmetry` or `GeneratedTemporalSubgroupSymmetry`;
+or `PartialTemporalSymCertificate.lean`: `GeneratedPartialTemporalSymmetry` or
+`GeneratedPartialTemporalSubgroupSymmetry` when unchecked arithmetic or partial operations require
+error-equivariant `PartialEval` semantics)
 proves equivariance of every temporal state atom, action atom, and individual `WF`/`SF` obligation
-over the plain state or a bijective full-retention tuple `VIEW`; non-equivariant properties or
+over the plain state or a bijective full-retention tuple `VIEW`, and applies memoryless
+unobserved-variable erasure (including constant record-domain folding, forward-domain `TypeOK`
+discharge, and intra-step primed-scratch erasure) when `ErasedTemporalCertificate.lean`
+(`GeneratedErasedTemporal`) kernel-checks fairness subscript preservation (`fairSubPreserved`) and
+proves 2-unrolling concrete lasso closure; non-equivariant properties or
 per-process fairness (`WF_vars(Act(p1))` or `\A p \in Proc : WF_vars(Act(p))`), omitting views,
 and `-tlc`/`-noautosymmetry` stay unreduced. A
 declared `.cfg` `SYMMETRY` is handled separately (§2.6). A user `VIEW` does not block the
@@ -242,12 +251,15 @@ claiming either. `-checksymmetry -suggest` runs the same bounded check on every 
 ### 2.5 Guarantees
 
 The connected symmetry certificates (`EquivSymCertificate`,
-`ChooseSymCertificate`, `SubgroupSymCertificate`, `TemporalSymCertificate`, and erasure-composed
+`ChooseSymCertificate`, `SubgroupSymCertificate`, `TemporalSymCertificate`,
+`PartialTemporalSymCertificate`, and erasure-composed
 `ErasedEquivCertificate`) preserve **V-safe** and **CEX** across state invariants, implied-init
 properties, `[][A]_sub` action properties, state and action constraints, and admitted-state
-deadlocks; `TemporalSymCertificate` additionally preserves **V-live** and concrete lasso **CEX**
-across recorded quotient behavior graphs by lifting and unrolling quotient counterexample cycles
-up to the finite orbit bound (`MAX_ORBIT_UNROLL = 5,040`) until concrete state closure.
+deadlocks; `TemporalSymCertificate`, `PartialTemporalSymCertificate`, and
+`ErasedTemporalCertificate` additionally preserve **V-live** and concrete lasso **CEX**
+across recorded quotient/reduced behavior graphs by lifting and unrolling counterexample cycles
+until concrete state closure (up to `MAX_ORBIT_UNROLL = 5,040` for orbit quotients, and at most 2
+cycle traversals for memoryless temporal erasure).
 Initialization, transitions, admitted steps, and action observations correspond from every orbit
 representative, and every reduced violation lifts to a concrete witness. Counts and depths
 describe the quotient. Uncertified temporal properties or uncertified `.cfg` `SYMMETRY` keep

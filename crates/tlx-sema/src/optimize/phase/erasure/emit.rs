@@ -9,19 +9,30 @@ use crate::{builtins::Builtin as B, hir::*, optimize::lean::literal, Program};
 
 use super::super::{variable, Branch, CheckSpec, OpenCert};
 use super::record_fields::{
-    branch_record_binding, build_narrowed_record_assign, collect_reads, extract_var_field_read, rewrite_record_domains, HiddenSlot,
-    PartialRecordPlan, ReadCoord, RecordBranchBinding,
+    branch_record_binding, build_narrowed_record_assign, collect_reads, extract_var_field_read, is_var_field_read, rewrite_record_domains,
+    HiddenSlot, PartialRecordPlan, ReadCoord, RecordBranchBinding,
 };
-use super::{branch_hidden_binding, HiddenBinding};
+use super::{branch_hidden_binding_with_prime, resolve_branch_scratch, HiddenBinding};
+
+pub(super) enum ProjectedSlot {
+    Frame,
+    Assign(Expr),
+}
+
+pub(super) struct ProjectedBranch {
+    pub(super) eff_branch: Branch,
+    pub(super) guard_id: usize,
+    pub(super) slot_bindings: Vec<ProjectedSlot>,
+}
 
 pub(super) struct Emitter<'a> {
-    program: &'a Program,
-    omitted_whole: &'a [VarId],
-    partial: &'a BTreeMap<VarId, PartialRecordPlan>,
-    schemas: BTreeMap<VarId, BTreeSet<Arc<str>>>,
-    slots: Vec<HiddenSlot>,
-    opaque_vars: &'a HashMap<DefId, Option<BTreeSet<VarId>>>,
-    atoms: Vec<String>,
+    pub(super) program: &'a Program,
+    pub(super) omitted_whole: &'a [VarId],
+    pub(super) partial: &'a BTreeMap<VarId, PartialRecordPlan>,
+    pub(super) schemas: BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    pub(super) slots: Vec<HiddenSlot>,
+    pub(super) opaque_vars: &'a HashMap<DefId, Option<BTreeSet<VarId>>>,
+    pub(super) atoms: Vec<String>,
 }
 
 impl<'a> Emitter<'a> {
@@ -49,14 +60,14 @@ impl<'a> Emitter<'a> {
         Self { program, omitted_whole, partial, schemas, slots, opaque_vars, atoms: Vec::new() }
     }
 
-    fn slot_name(&self, slot: &HiddenSlot) -> String {
+    pub(super) fn slot_name(&self, slot: &HiddenSlot) -> String {
         match slot {
             HiddenSlot::WholeVar(v) => self.program.vars[v.idx()].name.to_string(),
             HiddenSlot::RecordField(v, f) => format!("{}.{f}", self.program.vars[v.idx()].name),
         }
     }
 
-    fn independent(&self, e: &Expr) -> bool {
+    pub(super) fn independent(&self, e: &Expr) -> bool {
         let mut reads = BTreeSet::new();
         if !collect_reads(e, &self.schemas, self.opaque_vars, true, &mut reads) {
             return false;
@@ -78,7 +89,7 @@ impl<'a> Emitter<'a> {
         true
     }
 
-    fn atom(&mut self, e: &Expr) -> Option<usize> {
+    pub(super) fn atom(&mut self, e: &Expr) -> Option<usize> {
         if !self.independent(e) {
             return None;
         }
@@ -88,13 +99,13 @@ impl<'a> Emitter<'a> {
         Some(id)
     }
 
-    fn hidden_atom(&mut self, desc: String) -> usize {
+    pub(super) fn hidden_atom(&mut self, desc: String) -> usize {
         let id = self.atoms.len();
         self.atoms.push(desc);
         id
     }
 
-    fn frame(&self, e: &Expr) -> Option<Expr> {
+    pub(super) fn frame(&self, e: &Expr) -> Option<Expr> {
         match &*e.kind {
             ExprKind::Var(v) if self.omitted_whole.contains(v) => Some(Expr::new(ExprKind::Tuple(vec![]), e.span)),
             ExprKind::Var(_) => Some(e.clone()),
@@ -141,47 +152,58 @@ impl<'a> Emitter<'a> {
         })
     }
 
-    fn branch(&mut self, b: &Branch, primed: bool) -> Option<(String, String)> {
+    /// Resolve scratch assignments, classify each hidden slot as framed or
+    /// assigned, narrow retained record assignments, rewrite frames/domains,
+    /// and intern the reduced branch guard shared by safety and temporal erasure.
+    pub(super) fn prepare_branch(&mut self, b: &Branch, primed: bool) -> Option<ProjectedBranch> {
+        let (eff_terms, resolved_rhs) =
+            if primed { resolve_branch_scratch(b, self.omitted_whole)? } else { (b.terms.clone(), BTreeMap::new()) };
+        let eff_branch = Branch { bounds: b.bounds.clone(), terms: eff_terms };
         let mut partial_bindings = BTreeMap::new();
         for (&v, plan) in self.partial {
-            partial_bindings.insert(v, branch_record_binding(b, v, &plan.schema, primed)?);
+            partial_bindings.insert(v, branch_record_binding(&eff_branch, v, &plan.schema, primed)?);
         }
 
-        let mut values = Vec::with_capacity(self.slots.len());
-        let slots = self.slots.clone();
-        for (slot_idx, slot) in slots.iter().enumerate() {
-            let val = match slot {
+        let mut slot_bindings = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            let binding = match slot {
                 HiddenSlot::WholeVar(v) => {
-                    if let Some(schema) = self.schemas.get(v).cloned() {
-                        match branch_record_binding(b, *v, &schema, primed)? {
-                            RecordBranchBinding::Unchanged => format!("h ⟨{slot_idx}, by decide⟩"),
+                    if let Some(rhs) = resolved_rhs.get(v) {
+                        ProjectedSlot::Assign(rhs.clone())
+                    } else if let Some(schema) = self.schemas.get(v) {
+                        match branch_record_binding(&eff_branch, *v, schema, primed)? {
+                            RecordBranchBinding::Unchanged => ProjectedSlot::Frame,
                             RecordBranchBinding::Assign { term_idx, .. } => {
-                                let ExprKind::Builtin { op: B::Eq, args } = &*b.terms[term_idx].kind else {
+                                let ExprKind::Builtin { op: B::Eq, args } = &*eff_branch.terms[term_idx].kind else {
                                     return None;
                                 };
-                                self.transfer_rhs(slot, &args[1], primed)?
+                                ProjectedSlot::Assign(args[1].clone())
                             }
                         }
                     } else {
-                        match branch_hidden_binding(b, *v, primed)? {
-                            HiddenBinding::Unchanged => format!("h ⟨{slot_idx}, by decide⟩"),
-                            HiddenBinding::Assign { rhs, .. } => self.transfer_rhs(slot, &rhs, primed)?,
+                        match branch_hidden_binding_with_prime(&eff_branch, *v, primed, primed)? {
+                            HiddenBinding::Unchanged => ProjectedSlot::Frame,
+                            HiddenBinding::Assign { rhs, .. } => ProjectedSlot::Assign(rhs),
                         }
                     }
                 }
                 HiddenSlot::RecordField(v, field) => match &partial_bindings[v] {
-                    RecordBranchBinding::Unchanged => format!("h ⟨{slot_idx}, by decide⟩"),
+                    RecordBranchBinding::Unchanged => ProjectedSlot::Frame,
                     RecordBranchBinding::Assign { decomposed, .. } => {
                         let rhs = decomposed.fields.get(field)?;
-                        self.transfer_rhs(slot, rhs, primed)?
+                        if primed && is_var_field_read(rhs, Some(*v), field) {
+                            ProjectedSlot::Frame
+                        } else {
+                            ProjectedSlot::Assign(rhs.clone())
+                        }
                     }
                 },
             };
-            values.push(val);
+            slot_bindings.push(binding);
         }
 
         let mut terms = Vec::new();
-        for term in &b.terms {
+        for term in &eff_branch.terms {
             match &*term.kind {
                 ExprKind::Builtin { op: B::Eq, args }
                     if args.len() == 2 && variable(&args[0], primed).is_some_and(|v| self.omitted_whole.contains(&v)) => {}
@@ -210,13 +232,29 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
-        if !b.bounds.iter().all(|bnd| self.independent(&bnd.set)) {
+        if !eff_branch.bounds.iter().all(|bnd| self.independent(&bnd.set)) {
             return None;
         }
-        let rewritten_bounds: Vec<Bound> =
-            b.bounds.iter().map(|bnd| Bound { vars: bnd.vars.clone(), set: rewrite_record_domains(&bnd.set, &self.schemas) }).collect();
-        let id = self.atoms.len();
-        self.atoms.push(format!("bounds: {rewritten_bounds:#?}\nterms: {terms:#?}"));
+        let rewritten_bounds: Vec<Bound> = eff_branch
+            .bounds
+            .iter()
+            .map(|bnd| Bound { vars: bnd.vars.clone(), set: rewrite_record_domains(&bnd.set, &self.schemas) })
+            .collect();
+        let guard_id = self.hidden_atom(format!("bounds: {rewritten_bounds:#?}\nterms: {terms:#?}"));
+        Some(ProjectedBranch { eff_branch, guard_id, slot_bindings })
+    }
+
+    pub(super) fn branch(&mut self, b: &Branch, primed: bool) -> Option<(String, String)> {
+        let proj = self.prepare_branch(b, primed)?;
+        let slots = self.slots.clone();
+        let mut values = Vec::with_capacity(slots.len());
+        for (slot_idx, (slot, binding)) in slots.iter().zip(proj.slot_bindings).enumerate() {
+            let val = match binding {
+                ProjectedSlot::Frame => format!("h ⟨{slot_idx}, by decide⟩"),
+                ProjectedSlot::Assign(rhs) => self.transfer_rhs(slot, &rhs, primed)?,
+            };
+            values.push(val);
+        }
         let d = if primed { "d" } else { "c" };
         let mut update = "fun i => match i.val with\n".to_owned();
         for (i, value) in values.iter().enumerate() {
@@ -225,7 +263,7 @@ impl<'a> Emitter<'a> {
         // Unreachable for `Fin HiddenCount`; avoids a dependent match without
         // introducing an inhabitant or correctness premise.
         writeln!(update, "    | _ => {}", values[0]).unwrap();
-        Some((format!("sem.test {id} c {d} choice.2"), update))
+        Some((format!("sem.test {} c {d} choice.2", proj.guard_id), update))
     }
 
     pub(super) fn emit(&mut self, initial: &[Branch], steps: &[Branch], spec: CheckSpec<'_>) -> Option<OpenCert> {

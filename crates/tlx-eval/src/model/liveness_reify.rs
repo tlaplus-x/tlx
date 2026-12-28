@@ -63,24 +63,52 @@ impl LiveSpec {
             action_atoms.push(reify_atom(ip, atom)?);
         }
 
+        fn collect_ltl_state_atoms(ltl: &tlx_live::Ltl, out: &mut std::collections::BTreeSet<u32>) {
+            match ltl {
+                tlx_live::Ltl::True | tlx_live::Ltl::False | tlx_live::Ltl::Action(_) => {}
+                tlx_live::Ltl::State(id) => {
+                    out.insert(*id);
+                }
+                tlx_live::Ltl::Not(inner) | tlx_live::Ltl::Always(inner) | tlx_live::Ltl::Eventually(inner) => {
+                    collect_ltl_state_atoms(inner, out);
+                }
+                tlx_live::Ltl::And(xs) | tlx_live::Ltl::Or(xs) => {
+                    for x in xs {
+                        collect_ltl_state_atoms(x, out);
+                    }
+                }
+            }
+        }
+        let mut prop_state_atoms = std::collections::BTreeSet::new();
+        for (_, ltl) in &self.props {
+            collect_ltl_state_atoms(ltl, &mut prop_state_atoms);
+        }
+        for ltl in &self.alone {
+            collect_ltl_state_atoms(ltl, &mut prop_state_atoms);
+        }
+
         // Reify each state atom once so `Pred` atoms and any `EnabledVia` atoms
-        // used outside `SPECIFICATION` fairness share the same closed HIR.
+        // referenced by `props`/`alone` share the same closed HIR. Atoms created
+        // exclusively for `SPECIFICATION` fairness (never referenced by any
+        // `PROPERTY` tableau) are certified via `fairness[k].enabled_pred` or
+        // `FairEnabledForm.graphStep` rather than duplicated into `state_atoms`.
         let mut reified_states: Vec<Option<Expr>> = Vec::with_capacity(self.state_atoms.len());
         let mut state_atoms = Vec::new();
         for (i, sa) in self.state_atoms.iter().enumerate() {
+            let in_props = prop_state_atoms.contains(&(i as u32));
             match sa {
                 StateAtom::Pred(atom) => {
-                    let expr = reify_atom(ip, atom)?;
-                    state_atoms.push(expr.clone());
-                    reified_states.push(Some(expr));
+                    let only_spec_fair = !in_props && self.fairness.iter().any(|f| f.enabled as usize == i);
+                    if only_spec_fair {
+                        reified_states.push(None);
+                    } else {
+                        let expr = reify_atom(ip, atom)?;
+                        state_atoms.push(expr.clone());
+                        reified_states.push(Some(expr));
+                    }
                 }
                 StateAtom::EnabledVia(t, atom) => {
-                    // `SPECIFICATION` fairness creates a fresh `EnabledVia(taken, _)`
-                    // entry not referenced by `props`; `FairEnabledForm.graphStep`
-                    // proves its equivariance directly from `action_atoms[taken]`.
-                    // Any `EnabledVia` created inside a `PROPERTY` formula is not in
-                    // `self.fairness`, so certify it explicitly as a state atom.
-                    let only_spec_fair = self.fairness.iter().any(|f| f.enabled as usize == i && f.taken == *t);
+                    let only_spec_fair = !in_props && self.fairness.iter().any(|f| f.enabled as usize == i && f.taken == *t);
                     if only_spec_fair {
                         reified_states.push(None);
                     } else {

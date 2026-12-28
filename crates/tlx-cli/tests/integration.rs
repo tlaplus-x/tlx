@@ -48,6 +48,7 @@ mod fresh_alloc_sym;
 mod fuzztla_regressions;
 mod history_projection;
 mod identity_view_pipeline;
+mod int_scalarset_composition;
 mod java_only;
 mod keyed_fd_choose_sym;
 mod labelled_property;
@@ -140,6 +141,7 @@ fn all_test_files_registered() {
         "fuzztla_regressions",
         "history_projection",
         "identity_view_pipeline",
+        "int_scalarset_composition",
         "integration",
         "java_only",
         "keyed_fd_choose_sym",

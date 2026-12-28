@@ -294,13 +294,18 @@ fn observations_and_temporal_checks_keep_the_full_graph() {
         (format!("{CFG}CONSTRAINT Bound\n"), 0),
         (format!("{CFG}ACTION_CONSTRAINT ActionBound\n"), 0),
         (format!("{CFG}VIEW Observed\n"), 0),
-        (format!("{CFG}PROPERTY Live\n"), 13),
     ] {
         let dir = tlx_testkit::TempDir::with_spec("projection-observations", PROJECTION_SPEC, &cfg);
         let run = tlx_testkit::tlx_default!().check("Counter.tla").args(["-optimize", "-interp", "-noautosymmetry"]).dir(&dir).run();
         assert_eq!(run.code, expected, "{}", run.text());
         assert!(!run.stdout.contains("unobserved-state-projection"), "{}", run.text());
     }
+    // Memoryless unobserved `tag` is now certified under `PROPERTY Live` via
+    // `ErasedTemporalCertificate` while preserving the exact liveness violation.
+    let dir = tlx_testkit::TempDir::with_spec("projection-temporal-live", PROJECTION_SPEC, &format!("{CFG}PROPERTY Live\n"));
+    let run = tlx_testkit::tlx_default!().check("Counter.tla").args(["-optimize", "-interp", "-noautosymmetry"]).dir(&dir).run();
+    assert_eq!(run.code, 13, "{}", run.text());
+    assert!(run.stdout.contains("unobserved-state-projection (tag;"), "{}", run.text());
     // A pure, arity-preserving `.cfg` definition override permits a certified
     // projection: `Flip <- Idle` is applied by the lowering, and the unobserved
     // `tag` is erased.

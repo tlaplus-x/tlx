@@ -677,4 +677,41 @@ theorem constrained_certificate :
 
 end Model
 end
+
+def checkBoundsAndGuard {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat)
+    (varSort : V → SortTy d) (env : List (SortTy d)) :
+    List (SetPred d V) → Form d V → Bool
+  | [], g => checkFormSort groupIsInt atomPos varSort env g
+  | dom :: rest, g =>
+      match checkSetPredSortRec groupIsInt atomPos varSort none env dom with
+      | some elem => checkBoundsAndGuard groupIsInt atomPos varSort (elem :: env) rest g
+      | none => false
+
+def keyMaskSort {d : Nat} (groupIsInt : Fin d → Bool) (mask : GroupMask d) : SortTy d :=
+  match (List.finRange d).find? (fun g => mask g && groupIsInt g) with
+  | some g => .key g
+  | none => .atom
+
+def checkFieldSymModelSorts {d branchCount : Nat} {V : Type}
+    (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (keyMask : GroupMask d)
+    (seedValid : Fin branchCount → Bool)
+    (seedBounds : Fin branchCount → List (SetPred d V))
+    (seedGuard : Fin branchCount → Form d V)
+    (stepValid : Fin branchCount → Bool)
+    (stepHasActor : Fin branchCount → Bool)
+    (stepBounds : Fin branchCount → List (SetPred d V))
+    (stepGuard : Fin branchCount → Form d V)
+    (obsForm initObsForm constraintForm actionConstraintForm actionObsForm : Form d V) : Bool :=
+  let actorEnv (b : Fin branchCount) :=
+    if stepHasActor b then [keyMaskSort groupIsInt keyMask] else []
+  (List.finRange branchCount).all (fun b =>
+    (!seedValid b || checkBoundsAndGuard groupIsInt atomPos varSort [] (seedBounds b) (seedGuard b)) &&
+    (!stepValid b || checkBoundsAndGuard groupIsInt atomPos varSort (actorEnv b) (stepBounds b) (stepGuard b))) &&
+  checkFormSort groupIsInt atomPos varSort [] obsForm &&
+  checkFormSort groupIsInt atomPos varSort [] initObsForm &&
+  checkFormSort groupIsInt atomPos varSort [] constraintForm &&
+  checkFormSort groupIsInt atomPos varSort [] actionConstraintForm &&
+  checkFormSort groupIsInt atomPos varSort [] actionObsForm
+
 end TlxOptimization.FieldSymRule

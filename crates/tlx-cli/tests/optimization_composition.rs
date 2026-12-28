@@ -275,9 +275,14 @@ fn erasure_refuses_partial_overflow_multi_binding_and_prunes_iteratively() {
             false,
         ),
         (
-            "primed-rhs",
-            "---- MODULE Refusal ----\nEXTENDS Naturals\nVARIABLES x, h\nInit == x = 0 /\\ h = 0\nNext == x' = 1 - x /\\ h' = x'\nInv == x \\in {0, 1}\n====\n",
-            false,
+            "cyclic-primed-rhs",
+            "---- MODULE Refusal ----\nEXTENDS Naturals\nVARIABLES x, h\nInit == x = 0 /\\ h = 0\nNext == x' = 1 - x /\\ h' = h'\nInv == x \\in {0, 1}\n====\n",
+            true,
+        ),
+        (
+            "partial-primed-rhs",
+            "---- MODULE Refusal ----\nEXTENDS Integers\nVARIABLES x, h\nInit == x = 0 /\\ h = 0\nNext == x' = 1 - x /\\ h' = 1 \\div x'\nInv == x \\in {0, 1}\n====\n",
+            true,
         ),
     ];
     for (label, spec, expect_error) in refusal_cases {

@@ -5,8 +5,9 @@ Given an equivariant `OrbitQuotient sizes S` together with equivariant temporal
 state atoms, action atoms, and individual weak/strong fairness obligations
 (`WF`/`SF`), this module proves:
 - constructive `G`-invariance of `fairEnabled` (both graph-step enabledness
-  `∃ t, admittedOrStutter s t ∧ fairTaken k s t` and raw action enabledness
-  `∃ t, fairTaken k s t`, plus explicit equivariant enabled predicates),
+  `∃ t, rawOrStutter s t ∧ fairTaken k s t` over raw `Next` successors and
+  stuttering and raw action enabledness `∃ t, fairTaken k s t`, plus explicit
+  equivariant enabled predicates),
 - forward projection (`trace_projects`) and backward lifting
   (`quotient_trace_lifts`) of infinite stuttering-closed admitted fair traces,
 - full LTL verdict equivalence (`temporal_optimization_correct`) between
@@ -20,50 +21,6 @@ namespace TlxOptimization.TemporalSymRule
 open TlxOptimization EquivRule
 noncomputable section
 
-/-- Propositional LTL formulas over indexed state and action atoms. -/
-inductive LtlFormula (numState numAction : Nat) where
-  | true_
-  | false_
-  | state (i : Fin numState)
-  | action (j : Fin numAction)
-  | not_ (φ : LtlFormula numState numAction)
-  | and_ (φ ψ : LtlFormula numState numAction)
-  | or_ (φ ψ : LtlFormula numState numAction)
-  | always (φ : LtlFormula numState numAction)
-  | eventually (φ : LtlFormula numState numAction)
-
-/-- Evaluate an `LtlFormula` at position `n` along a trace `σ`, parameterized by
-state-atom truth at each step and action-atom truth at each step index. -/
-def evalLtlAt {numState numAction : Nat}
-    (st : Fin numState → Nat → Prop) (act : Fin numAction → Nat → Prop) :
-    LtlFormula numState numAction → Nat → Prop
-  | .true_, _ => True
-  | .false_, _ => False
-  | .state i, n => st i n
-  | .action j, n => act j n
-  | .not_ φ, n => ¬ evalLtlAt st act φ n
-  | .and_ φ ψ, n => evalLtlAt st act φ n ∧ evalLtlAt st act ψ n
-  | .or_ φ ψ, n => evalLtlAt st act φ n ∨ evalLtlAt st act ψ n
-  | .always φ, n => ∀ m, n ≤ m → evalLtlAt st act φ m
-  | .eventually φ, n => ∃ m, n ≤ m ∧ evalLtlAt st act φ m
-
-theorem evalLtlAt_iff_of_equiv {numState numAction : Nat}
-    {st1 st2 : Fin numState → Nat → Prop} {act1 act2 : Fin numAction → Nat → Prop}
-    (hst : ∀ i k, st1 i k ↔ st2 i k) (hact : ∀ j k, act1 j k ↔ act2 j k) :
-    ∀ (φ : LtlFormula numState numAction) (n : Nat),
-      evalLtlAt st1 act1 φ n ↔ evalLtlAt st2 act2 φ n
-  | .true_, _ => Iff.rfl
-  | .false_, _ => Iff.rfl
-  | .state i, n => hst i n
-  | .action j, n => hact j n
-  | .not_ φ, n => not_congr (evalLtlAt_iff_of_equiv hst hact φ n)
-  | .and_ φ ψ, n => and_congr (evalLtlAt_iff_of_equiv hst hact φ n) (evalLtlAt_iff_of_equiv hst hact ψ n)
-  | .or_ φ ψ, n => or_congr (evalLtlAt_iff_of_equiv hst hact φ n) (evalLtlAt_iff_of_equiv hst hact ψ n)
-  | .always φ, _ =>
-      forall_congr' fun m => imp_congr_right fun _ => evalLtlAt_iff_of_equiv hst hact φ m
-  | .eventually φ, _ =>
-      exists_congr fun m => and_congr_right fun _ => evalLtlAt_iff_of_equiv hst hact φ m
-
 /-- Action- and fairness-atom truth values recorded on a single quotient edge
 (matching `LiveGraph`'s labeled multiedges). -/
 structure StepLabel (numAction numFair : Nat) where
@@ -71,7 +28,10 @@ structure StepLabel (numAction numFair : Nat) where
   fair : Fin numFair → Prop
 
 /-- How fairness enabledness is defined for one `WF`/`SF` obligation:
-- `graphStep`: `∃ t, admittedOrStutter s t ∧ fairTaken k s t` (`StateAtom::EnabledVia`),
+- `graphStep`: `∃ t, rawOrStutter s t ∧ fairTaken k s t` (`StateAtom::EnabledVia`,
+  quantifying over raw `Next` successors and stuttering, including
+  `CONSTRAINT`/`ACTION_CONSTRAINT`-rejected successors, while traces still
+  restrict transitions to `admittedOrStutter`),
 - `rawAction`: `∃ t, fairTaken k s t` (`ENABLED step_k` over unconstrained `t : S`),
 - `rawOther act`: `∃ t, act s t` (`ENABLED other_act` for an equivariant action `act`),
 - `statePred pred`: direct equivariant state predicate `pred s`. -/
@@ -80,28 +40,6 @@ inductive FairEnabledSpec (S : Type) where
   | rawAction
   | rawOther (act : S → S → Prop)
   | statePred (pred : S → Prop)
-
-/-- Weak (`strong = false`) or strong (`strong = true`) fairness condition on a
-trace indexed by `Nat`. -/
-def satisfiesFair (strong : Bool) (enabled taken : Nat → Prop) : Prop :=
-  if strong then
-    (∀ n, ∃ m, n ≤ m ∧ enabled m) → (∀ n, ∃ m, n ≤ m ∧ taken m)
-  else
-    ∀ n, (∀ m, n ≤ m → enabled m) → ∃ m, n ≤ m ∧ taken m
-
-theorem satisfiesFair_iff_of_equiv {strong : Bool} {en1 en2 tk1 tk2 : Nat → Prop}
-    (hen : ∀ m, en1 m ↔ en2 m) (htk : ∀ m, tk1 m ↔ tk2 m) :
-    satisfiesFair strong en1 tk1 ↔ satisfiesFair strong en2 tk2 := by
-  unfold satisfiesFair
-  cases strong
-  · simp only [Bool.false_eq_true, ↓reduceIte]
-    exact forall_congr' fun _ =>
-      imp_congr (forall_congr' fun m => imp_congr_right fun _ => hen m)
-        (exists_congr fun m => and_congr_right fun _ => htk m)
-  · simp only [↓reduceIte]
-    exact imp_congr
-      (forall_congr' fun _ => exists_congr fun m => and_congr_right fun _ => hen m)
-      (forall_congr' fun _ => exists_congr fun m => and_congr_right fun _ => htk m)
 
 /-- Parametric equivariant temporal transition system over an `OrbitQuotient`. -/
 structure TemporalSystem {d : Nat} (sizes : Fin d → Nat) (S : Type) where
@@ -142,6 +80,9 @@ def admittedStep (s t : S) : Prop :=
 def admittedOrStutter (s t : S) : Prop :=
   ts.admittedStep s t ∨ t = s
 
+def rawOrStutter (s t : S) : Prop :=
+  ts.oq.system.toSystem.next s t ∨ t = s
+
 theorem next_rename_iff {p : GroupPerm sizes} (hp : ts.oq.subgroup.mem p) (s t : S) :
     ts.oq.system.toSystem.next (ts.oq.rename p s) (ts.oq.rename p t) ↔ ts.oq.system.toSystem.next s t := by
   constructor
@@ -165,9 +106,14 @@ theorem admittedOrStutter_rename {p : GroupPerm sizes} (hp : ts.oq.subgroup.mem 
   apply or_congr (ts.admittedStep_rename hp s t)
   exact ⟨ts.rename_inj, congrArg (ts.oq.rename p)⟩
 
+theorem rawOrStutter_rename {p : GroupPerm sizes} (hp : ts.oq.subgroup.mem p) (s t : S) :
+    ts.rawOrStutter (ts.oq.rename p s) (ts.oq.rename p t) ↔ ts.rawOrStutter s t := by
+  apply or_congr (ts.next_rename_iff hp s t)
+  exact ⟨ts.rename_inj, congrArg (ts.oq.rename p)⟩
+
 def fairEnabled (k : Fin ts.numFair) (s : S) : Prop :=
   match ts.fairEnabledSpec k with
-  | .graphStep => ∃ t, ts.admittedOrStutter s t ∧ ts.fairTaken k s t
+  | .graphStep => ∃ t, ts.rawOrStutter s t ∧ ts.fairTaken k s t
   | .rawAction => ∃ t, ts.fairTaken k s t
   | .rawOther act => ∃ t, act s t
   | .statePred pred => pred s
@@ -183,12 +129,12 @@ theorem fairEnabled_rename {p : GroupPerm sizes} (hp : ts.oq.subgroup.mem p)
       constructor
       · rintro ⟨t', hstep, htk⟩
         refine ⟨ts.oq.rename p.inverse t', ?_, ?_⟩
-        · have hs := (ts.admittedOrStutter_rename hinv_mem (ts.oq.rename p s) t').mpr hstep
+        · have hs := (ts.rawOrStutter_rename hinv_mem (ts.oq.rename p s) t').mpr hstep
           rwa [ts.oq.rename_inverse p s] at hs
         · have ht := (ts.fairTaken_rename p.inverse hinv_mem k (ts.oq.rename p s) t').mpr htk
           rwa [ts.oq.rename_inverse p s] at ht
       · rintro ⟨t, hstep, htk⟩
-        exact ⟨ts.oq.rename p t, (ts.admittedOrStutter_rename hp s t).mpr hstep,
+        exact ⟨ts.oq.rename p t, (ts.rawOrStutter_rename hp s t).mpr hstep,
           (ts.fairTaken_rename p hp k s t).mpr htk⟩
   | rawAction =>
       constructor
@@ -546,33 +492,6 @@ theorem entryAt_shift (lasso : QuotientLasso ts) (k n : Nat) (hn : lasso.pref.le
   simp only [entryAt, hn1, hn2, ↓reduceDIte, hsub, Nat.add_mul_mod_self_right]
 
 end QuotientLasso
-
-/-- A concrete periodic lasso in `S` with prefix length `prefixLen` and positive
-cycle length `cycleLen`. -/
-structure ConcreteLasso (S : Type) where
-  trace : Nat → S
-  prefixLen : Nat
-  cycleLen : Nat
-  cycleLen_pos : 0 < cycleLen
-  periodic : ∀ n, prefixLen ≤ n → trace (n + cycleLen) = trace n
-
-private def foldPeriodic {S : Type} (σ : Nat → S) (P L : Nat) : Nat → S :=
-  fun n => if n < P then σ n else σ (P + (n - P) % L)
-
-private theorem foldPeriodic_lt {S : Type} (σ : Nat → S) {P L n : Nat} (h : n < P) :
-    foldPeriodic σ P L n = σ n := by
-  simp only [foldPeriodic, h, ↓reduceIte]
-
-private theorem foldPeriodic_ge {S : Type} (σ : Nat → S) {P L n : Nat} (h : P ≤ n) :
-    foldPeriodic σ P L n = σ (P + (n - P) % L) := by
-  have hnot : ¬ (n < P) := by omega
-  simp only [foldPeriodic, hnot, ↓reduceIte]
-
-private theorem foldPeriodic_periodic {S : Type} (σ : Nat → S) (P L : Nat) (n : Nat) (h : P ≤ n) :
-    foldPeriodic σ P L (n + L) = foldPeriodic σ P L n := by
-  rw [foldPeriodic_ge σ (by omega), foldPeriodic_ge σ h]
-  have hsub : n + L - P = (n - P) + L := by omega
-  rw [hsub, Nat.add_mod_right]
 
 /-- Unrolling a fair quotient lasso `(pref, cyc)` at most `orbit_cover.length`
 times produces two concrete cycle-entry indices `i < j ≤ orbit_cover.length`

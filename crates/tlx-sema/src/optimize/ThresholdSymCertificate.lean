@@ -922,4 +922,62 @@ theorem constrained_certificate :
 
 end Model
 end
+
+def checkSymTestSort {d slotCount : Nat} {cap : Fin slotCount → Nat} {V : Type}
+    (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (env : List (SortTy d)) : SymTest d cap V → Bool
+  | .pure f => checkFormSort groupIsInt atomPos varSort env f
+  | .cmpScalar _ _ _ _ => true
+  | .cmpMap _ keyExpr _ _ => (checkExprSortRec groupIsInt atomPos varSort none env keyExpr).isSome
+  | .neg t => checkSymTestSort groupIsInt atomPos varSort env t
+  | .conj t1 t2 =>
+      checkSymTestSort groupIsInt atomPos varSort env t1 &&
+      checkSymTestSort groupIsInt atomPos varSort env t2
+  | .disj t1 t2 =>
+      checkSymTestSort groupIsInt atomPos varSort env t1 &&
+      checkSymTestSort groupIsInt atomPos varSort env t2
+  | .allGroup g body =>
+      let elem := if groupIsInt g then SortTy.key g else SortTy.atom
+      checkSymTestSort groupIsInt atomPos varSort (elem :: env) body
+  | .someGroup g body =>
+      let elem := if groupIsInt g then SortTy.key g else SortTy.atom
+      checkSymTestSort groupIsInt atomPos varSort (elem :: env) body
+  | .allFixed _ body => checkSymTestSort groupIsInt atomPos varSort (SortTy.atom :: env) body
+  | .someFixed _ body => checkSymTestSort groupIsInt atomPos varSort (SortTy.atom :: env) body
+
+def checkBoundsSymTestSort {d slotCount : Nat} {cap : Fin slotCount → Nat} {V : Type}
+    (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (env : List (SortTy d)) : List (SetPred d V) → SymTest d cap V → Bool
+  | [], t => checkSymTestSort groupIsInt atomPos varSort env t
+  | dom :: rest, t =>
+      match checkSetPredSortRec groupIsInt atomPos varSort none env dom with
+      | some elem => checkBoundsSymTestSort groupIsInt atomPos varSort (elem :: env) rest t
+      | none => false
+
+def checkThresholdSymModelSorts {d slotCount branchCount : Nat} {cap : Fin slotCount → Nat} {V : Type}
+    (groupIsInt : Fin d → Bool) (atomPos : Nat → Option Nat) (varSort : V → SortTy d)
+    (initValid : Fin branchCount → Bool)
+    (initBounds : Fin branchCount → List (SetPred d V))
+    (initGuard : Fin branchCount → Form d V)
+    (stepValid : Fin branchCount → Bool)
+    (stepBounds : Fin branchCount → List (SetPred d V))
+    (stepGuard : Fin branchCount → SymTest d cap V)
+    (obsTest initObsTest constraintTest : SymTest d cap V)
+    (actionConstraintForm actionObsForm : Form d V) : Bool :=
+  (List.finRange branchCount).all (fun b =>
+    (!initValid b ||
+      (let rec go (env : List (SortTy d)) : List (SetPred d V) → Bool
+        | [] => checkFormSort groupIsInt atomPos varSort env (initGuard b)
+        | dom :: rest =>
+            match checkSetPredSortRec groupIsInt atomPos varSort none env dom with
+            | some elem => go (elem :: env) rest
+            | none => false
+       go [] (initBounds b))) &&
+    (!stepValid b || checkBoundsSymTestSort groupIsInt atomPos varSort [] (stepBounds b) (stepGuard b))) &&
+  checkSymTestSort groupIsInt atomPos varSort [] obsTest &&
+  checkSymTestSort groupIsInt atomPos varSort [] initObsTest &&
+  checkSymTestSort groupIsInt atomPos varSort [] constraintTest &&
+  checkFormSort groupIsInt atomPos varSort [] actionConstraintForm &&
+  checkFormSort groupIsInt atomPos varSort [] actionObsForm
+
 end TlxOptimization.ThresholdSymRule

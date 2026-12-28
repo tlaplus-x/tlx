@@ -20,12 +20,13 @@ impl LowerCtx<'_> {
 
     pub(super) fn lower_set_filter_expr(&mut self, bound: &Bound, pred: &Expr, allow_prime: bool, in_prime: bool) -> Option<ExprId> {
         let dom = self.lower_expr_rec(&bound.set, allow_prime, in_prime)?;
+        let is_plain = self.totality.is_plain_eager_set(&bound.set, in_prime, &self.check_env);
         match &bound.vars {
             BoundVars::Many(ids) if ids.len() == 1 => {
                 let ak = self.elem_atom_kind(&bound.set);
                 let (elem_shape, dom_origin) = self.totality.bound_elem_info(&bound.set, in_prime, &self.check_env);
                 self.with_scope(|scope| {
-                    if !scope.totality.is_shape_key_free(&elem_shape) {
+                    if !is_plain {
                         scope.set_partial_key_free(false);
                     }
                     scope.bind_local_raw(ids[0], ak, elem_shape, dom_origin);
@@ -36,7 +37,7 @@ impl LowerCtx<'_> {
             BoundVars::Tuple(ids) => {
                 let elem_shapes = self.totality.prove_tuple_set_arity(&bound.set, ids.len(), in_prime, &self.check_env)?;
                 self.with_scope(|scope| {
-                    if !elem_shapes.iter().all(|s| scope.totality.is_shape_key_free(s)) {
+                    if !is_plain {
                         scope.set_partial_key_free(false);
                     }
                     scope.push_temp();
@@ -190,6 +191,7 @@ impl LowerCtx<'_> {
     }
 
     pub(super) fn lower_fn_construct(&mut self, bounds: &[Bound], body: &Expr, allow_prime: bool, in_prime: bool) -> Option<ExprId> {
+        let all_plain = bounds.iter().all(|b| self.totality.is_plain_eager_set(&b.set, in_prime, &self.check_env));
         if bounds.len() == 1 {
             let b = &bounds[0];
             match &b.vars {
@@ -198,7 +200,7 @@ impl LowerCtx<'_> {
                     let ak = self.elem_atom_kind(&b.set);
                     let (elem_shape, dom_origin) = self.totality.bound_elem_info(&b.set, in_prime, &self.check_env);
                     return self.with_scope(|scope| {
-                        if !scope.totality.is_shape_key_free(&elem_shape) {
+                        if !all_plain {
                             scope.set_partial_key_free(false);
                         }
                         scope.bind_local_raw(ids[0], ak, elem_shape, dom_origin);
@@ -210,7 +212,7 @@ impl LowerCtx<'_> {
                     let elem_shapes = self.totality.prove_tuple_set_arity(&b.set, ids.len(), in_prime, &self.check_env)?;
                     let dom = self.lower_expr_rec(&b.set, allow_prime, in_prime)?;
                     return self.with_scope(|scope| {
-                        if !elem_shapes.iter().all(|s| scope.totality.is_shape_key_free(s)) {
+                        if !all_plain {
                             scope.set_partial_key_free(false);
                         }
                         scope.push_temp();
@@ -224,13 +226,11 @@ impl LowerCtx<'_> {
         }
         let mut doms = Vec::new();
         let mut vars: Vec<(BoundVars, Vec<Shape>)> = Vec::new();
-        let mut all_key_free = true;
         for b in bounds {
             let d = self.lower_expr_rec(&b.set, allow_prime, in_prime)?;
             match &b.vars {
                 BoundVars::Many(ids) => {
                     let (es, _) = self.totality.bound_elem_info(&b.set, in_prime, &self.check_env);
-                    all_key_free &= self.totality.is_shape_key_free(&es);
                     for &id in ids {
                         doms.push(d);
                         vars.push((BoundVars::Many(vec![id]), vec![es.clone()]));
@@ -238,7 +238,6 @@ impl LowerCtx<'_> {
                 }
                 BoundVars::Tuple(ids) => {
                     let elem_shapes = self.totality.prove_tuple_set_arity(&b.set, ids.len(), in_prime, &self.check_env)?;
-                    all_key_free &= elem_shapes.iter().all(|s| self.totality.is_shape_key_free(s));
                     doms.push(d);
                     vars.push((BoundVars::Tuple(ids.clone()), elem_shapes));
                 }
@@ -246,7 +245,7 @@ impl LowerCtx<'_> {
         }
         let cart = self.expr(RuleExpr::Cartesian(doms))?;
         self.with_scope(|scope| {
-            if !all_key_free {
+            if !all_plain {
                 scope.set_partial_key_free(false);
             }
             scope.push_temp();
@@ -346,9 +345,6 @@ impl LowerCtx<'_> {
                 let ak = self.elem_atom_kind(set);
                 let (elem_shape, dom_origin) = self.totality.bound_elem_info(set, in_prime, &self.check_env);
                 self.with_scope(|scope| {
-                    if !scope.totality.is_shape_key_free(&elem_shape) {
-                        scope.set_partial_key_free(false);
-                    }
                     scope.bind_local_raw(ids[0], ak, elem_shape, dom_origin);
                     let inner = if is_last {
                         scope.lower_expr_rec(expr, allow_prime, in_prime)?
@@ -361,9 +357,6 @@ impl LowerCtx<'_> {
             BoundVars::Tuple(ids) => {
                 let elem_shapes = self.totality.prove_tuple_set_arity(set, ids.len(), in_prime, &self.check_env)?;
                 self.with_scope(|scope| {
-                    if !elem_shapes.iter().all(|s| scope.totality.is_shape_key_free(s)) {
-                        scope.set_partial_key_free(false);
-                    }
                     scope.push_temp();
                     let inner = scope.bind_tuple_expr_step(ids, &elem_shapes, 0, 0, |ctx| {
                         if is_last {

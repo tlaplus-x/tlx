@@ -183,6 +183,8 @@ impl ScalarsetLayout {
 pub enum ProofCertKind {
     /// Unobserved-variable / record-field erasure (`GeneratedErasure`).
     Erasure,
+    /// Unobserved/intra-step scratch erasure for temporal specs (`GeneratedErasedTemporal`).
+    ErasedTemporal,
     /// Phase-dependent dead-field projection (`GeneratedField`).
     PhaseField,
     /// Sequence-length projection (`GeneratedLength`).
@@ -214,6 +216,10 @@ pub enum ProofCertKind {
     TemporalSymmetry,
     /// Constant-stabilizing temporal subgroup symmetry (`GeneratedTemporalSubgroupSymmetry`).
     TemporalSubgroupSymmetry,
+    /// Error-equivariant partial temporal symmetry (`GeneratedPartialTemporalSymmetry`).
+    PartialTemporalSymmetry,
+    /// Error-equivariant partial temporal subgroup symmetry (`GeneratedPartialTemporalSubgroupSymmetry`).
+    PartialTemporalSubgroupSymmetry,
     /// Composed erasure × equivariant symmetry (`GeneratedErasedEquivSymmetry`).
     ErasedEquivSymmetry,
     /// Composed phase-field projection × equivariant symmetry (`GeneratedFieldSymmetry`).
@@ -224,8 +230,9 @@ pub enum ProofCertKind {
 
 impl ProofCertKind {
     /// Every variant of [`ProofCertKind`], for exhaustive coverage tests.
-    pub const ALL: [Self; 19] = [
+    pub const ALL: [Self; 22] = [
         Self::Erasure,
+        Self::ErasedTemporal,
         Self::PhaseField,
         Self::SequenceLength,
         Self::History,
@@ -241,6 +248,8 @@ impl ProofCertKind {
         Self::FreshAllocSymmetry,
         Self::TemporalSymmetry,
         Self::TemporalSubgroupSymmetry,
+        Self::PartialTemporalSymmetry,
+        Self::PartialTemporalSubgroupSymmetry,
         Self::ErasedEquivSymmetry,
         Self::FieldSymmetry,
         Self::ThresholdSymmetry,
@@ -249,7 +258,14 @@ impl ProofCertKind {
     /// Whether this certificate proves liveness soundness on the recorded
     /// quotient behavior graph.
     pub fn is_temporal(self) -> bool {
-        matches!(self, Self::TemporalSymmetry | Self::TemporalSubgroupSymmetry)
+        matches!(
+            self,
+            Self::ErasedTemporal
+                | Self::TemporalSymmetry
+                | Self::TemporalSubgroupSymmetry
+                | Self::PartialTemporalSymmetry
+                | Self::PartialTemporalSubgroupSymmetry
+        )
     }
 
     /// Whether this certificate proves orbit simulation (not pointwise
@@ -264,6 +280,7 @@ impl ProofCertKind {
     pub fn covers_symmetry(self) -> bool {
         match self {
             Self::Erasure
+            | Self::ErasedTemporal
             | Self::PhaseField
             | Self::SequenceLength
             | Self::History
@@ -279,6 +296,8 @@ impl ProofCertKind {
             | Self::FreshAllocSymmetry
             | Self::TemporalSymmetry
             | Self::TemporalSubgroupSymmetry
+            | Self::PartialTemporalSymmetry
+            | Self::PartialTemporalSubgroupSymmetry
             | Self::ErasedEquivSymmetry
             | Self::FieldSymmetry
             | Self::ThresholdSymmetry => true,

@@ -355,3 +355,455 @@ AsymActionProp == []<>(<<Step(p1)>>_pc)
         assert!(r.stdout.contains("8 distinct states found"), "{label} must explore full 8 states:\n{}", r.text());
     }
 }
+
+#[test]
+fn partial_temporal_sym_full_subgroup_and_perturbations_match_across_tiers() {
+    // 1. Full-product partial temporal symmetry with unchecked arithmetic inside
+    // SetMap & FnConstruct, post-disjunction shared primed filter, and WF_vars.
+    let spec = r#"---- MODULE Spec ----
+EXTENDS Naturals
+CONSTANTS Proc
+VARIABLES pc, delta, pkgs, round
+
+vars == <<pc, delta, pkgs, round>>
+
+Init ==
+  /\ pc = [p \in Proc |-> "idle"]
+  /\ delta = [i \in Proc |-> [j \in Proc |-> 0]]
+  /\ pkgs = {[k |-> p, age |-> 0] : p \in Proc}
+  /\ round = 0
+
+Step(p) ==
+  /\ pc[p] = "idle"
+  /\ pc' = [pc EXCEPT ![p] = "done"]
+  /\ delta' = [delta EXCEPT ![p] = [j \in Proc |-> delta[p][j] + 1]]
+  /\ pkgs' = {[k |-> x.k, age |-> IF x.k = p THEN x.age + 1 ELSE x.age] : x \in pkgs}
+  /\ round' = round
+
+Reset ==
+  /\ \A p \in Proc : pc[p] = "done"
+  /\ pc' = [p \in Proc |-> "idle"]
+  /\ delta' = [i \in Proc |-> [j \in Proc |-> 0]]
+  /\ pkgs' = {[k |-> p, age |-> 0] : p \in Proc}
+  /\ round' = IF round < 2 THEN round + 1 ELSE 0
+
+AnyStep == \E p \in Proc : Step(p)
+Next == (AnyStep \/ Reset) /\ round' <= 2
+Spec == Init /\ [][Next]_vars /\ WF_vars(AnyStep) /\ WF_vars(Reset)
+TypeOK == pc \in [Proc -> {"idle", "done"}] /\ round \in 0..2
+PassLive == []<>(\A p \in Proc : pc[p] = "done")
+FailLive == []<>(round = 0) /\ []<>(round = 3)
+====
+"#;
+    // Syntactic perturbation: swapped disjunct order, reordered variables, helper indirection.
+    let perturbed = r#"---- MODULE Spec ----
+EXTENDS Naturals
+CONSTANTS Proc
+VARIABLES round, pkgs, delta, pc
+
+vars == <<round, pkgs, delta, pc>>
+AllDone == \A p \in Proc : "done" = pc[p]
+
+Init ==
+  /\ round = 0
+  /\ pkgs = {[age |-> 0, k |-> p] : p \in Proc}
+  /\ delta = [i \in Proc |-> [j \in Proc |-> 0]]
+  /\ pc = [p \in Proc |-> "idle"]
+
+DoReset ==
+  /\ AllDone
+  /\ round' = IF round < 2 THEN round + 1 ELSE 0
+  /\ pkgs' = {[age |-> 0, k |-> p] : p \in Proc}
+  /\ delta' = [i \in Proc |-> [j \in Proc |-> 0]]
+  /\ pc' = [p \in Proc |-> "idle"]
+
+DoStep(p) ==
+  /\ "idle" = pc[p]
+  /\ round' = round
+  /\ pkgs' = {[age |-> IF p = x.k THEN x.age + 1 ELSE x.age, k |-> x.k] : x \in pkgs}
+  /\ delta' = [delta EXCEPT ![p] = [j \in Proc |-> delta[p][j] + 1]]
+  /\ pc' = [pc EXCEPT ![p] = "done"]
+
+AnyStep == \E p \in Proc : DoStep(p)
+Next == (DoReset \/ AnyStep) /\ 2 >= round'
+Spec == Init /\ [][Next]_vars /\ WF_vars(DoReset) /\ WF_vars(AnyStep)
+TypeOK == round \in 0..2 /\ pc \in [Proc -> {"idle", "done"}]
+PassLive == []<>AllDone
+FailLive == []<>(round = 3)
+====
+"#;
+    for (label, src, proc_val, expect_int_sorts) in [
+        ("model", spec, "{p1, p2, p3}", false),
+        ("perturbed-str", perturbed, "{\"p1\", \"p2\", \"p3\"}", false),
+        ("int-scalarset", spec, "{1, 2, 3}", true),
+    ] {
+        let pass_cfg =
+            format!("SPECIFICATION Spec\nCONSTANT Proc = {proc_val}\nINVARIANT TypeOK\nPROPERTY PassLive\nCHECK_DEADLOCK FALSE\n");
+        let base = run(src, &pass_cfg, &["-interp", "-tlc"], &[]);
+        assert_eq!(base.code, 0, "{label} -tlc:\n{}", base.text());
+
+        for tier in ["-interp", "-compile"] {
+            let dir = tlx_testkit::TempDir::with_spec(&format!("ptk-{label}"), src, &pass_cfg);
+            let proof_dir = dir.join("proofs");
+            let r = tlx_testkit::tlx_default!()
+                .args(["check", "Spec.tla", tier])
+                .env("TLX_PROOF_DIR", &proof_dir)
+                .env("TLX_PARANOID", "1")
+                .dir(&dir)
+                .timeout(Duration::from_secs(60))
+                .run();
+            assert_eq!(r.code, 0, "{label}/{tier}:\n{}", r.text());
+            assert!(r.stdout.contains("safety and liveness checks"), "{label}/{tier}:\n{}", r.text());
+            assert!(
+                r.stdout.contains("12 distinct states found, 0 states left on queue (symmetry-reduced)."),
+                "{label}/{tier}:\n{}",
+                r.text()
+            );
+            let lean = read_single_lean(&proof_dir);
+            assert!(lean.contains("namespace TlxOptimization.GeneratedPartialTemporalSymmetry"), "{label}/{tier}");
+            assert!(lean.contains("theorem error_free_temporal_optimization_correct"), "{label}/{tier}");
+            if expect_int_sorts {
+                assert!(lean.contains("theorem sorts_valid"), "{label}/{tier}: Int scalarset must emit sorts_valid");
+            }
+            assert!(!lean.contains("sorry"), "{label}/{tier}");
+        }
+
+        // Liveness violation must lift a genuine concrete lasso counterexample.
+        let fail_cfg =
+            format!("SPECIFICATION Spec\nCONSTANT Proc = {proc_val}\nINVARIANT TypeOK\nPROPERTY FailLive\nCHECK_DEADLOCK FALSE\n");
+        for tier in ["-interp", "-compile"] {
+            let r = run(src, &fail_cfg, &[tier], &[("TLX_PARANOID", "1")]);
+            assert_eq!(r.code, 13, "{label}/{tier} fail:\n{}", r.text());
+            assert!(r.stdout.contains("safety and liveness checks"), "{label}/{tier} fail:\n{}", r.text());
+            assert!(r.stdout.contains("Back to state "), "{label}/{tier} fail missing lasso:\n{}", r.text());
+        }
+    }
+
+    // 2. Partial temporal subgroup symmetry (ring Z_3 + unchecked arithmetic).
+    let sub_spec =
+        include_str!("../../../proofs/symmetry/PartialTemporalSubgroup.tla").replace("MODULE PartialTemporalSubgroup", "MODULE Spec");
+    let sub_cfg = include_str!("../../../proofs/symmetry/PartialTemporalSubgroup.cfg");
+    for tier in ["-interp", "-compile"] {
+        let dir = tlx_testkit::TempDir::with_spec("ptk-sub", &sub_spec, sub_cfg);
+        let proof_dir = dir.join("proofs");
+        let r = tlx_testkit::tlx_default!()
+            .args(["check", "Spec.tla", tier])
+            .env("TLX_PROOF_DIR", &proof_dir)
+            .env("TLX_PARANOID", "1")
+            .dir(&dir)
+            .timeout(Duration::from_secs(60))
+            .run();
+        assert_eq!(r.code, 0, "subgroup/{tier}:\n{}", r.text());
+        assert!(r.stdout.contains("safety and liveness checks"), "subgroup/{tier}:\n{}", r.text());
+        assert!(r.stdout.contains("9 distinct states found"), "subgroup/{tier}:\n{}", r.text());
+        let lean = read_single_lean(&proof_dir);
+        assert!(lean.contains("namespace TlxOptimization.GeneratedPartialTemporalSubgroupSymmetry"), "subgroup/{tier}");
+        assert!(lean.contains("theorem generators_valid"), "subgroup/{tier}");
+        assert!(!lean.contains("sorry"), "subgroup/{tier}");
+    }
+}
+
+#[test]
+fn partial_temporal_sym_preserves_runtime_errors_equivariantly() {
+    // Unchecked arithmetic / sequence indexing error reachable only after a
+    // symmetric step must be reported with the exact same non-zero exit code as -tlc.
+    let spec = r#"---- MODULE Spec ----
+EXTENDS Naturals, Sequences
+CONSTANT Proc
+VARIABLES pc, log
+vars == <<pc, log>>
+Init == pc = [p \in Proc |-> 0] /\ log = <<>>
+Step(p) == pc[p] = 0 /\ pc' = [pc EXCEPT ![p] = 1] /\ log' = Append(log, p)
+Crash == (\E p \in Proc : pc[p] = 1) /\ Head(<<>>) = 0 /\ UNCHANGED vars
+Next == (\E p \in Proc : Step(p)) \/ Crash
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Live == <>(\E p \in Proc : pc[p] = 1)
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nCONSTANT Proc = {p1, p2, p3}\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n";
+    let base = run(spec, cfg, &["-interp", "-tlc"], &[]);
+    assert_ne!(base.code, 0, "baseline must fail on Head(<<>>):\n{}", base.text());
+    for tier in ["-interp", "-compile"] {
+        let r = run(spec, cfg, &[tier], &[("TLX_PARANOID", "1")]);
+        assert_eq!(r.code, base.code, "{tier} must preserve runtime error exit code:\n{}", r.text());
+    }
+
+    // Short-circuiting explicit `ENABLED` with order-dependent runtime error
+    // inside moved-key `\E p \in Proc` MUST NOT certify partial temporal symmetry
+    // (neither in a `PROPERTY` state atom nor in a non-`Next`-covered fairness
+    // enabled predicate), preserving the depth-30 division-by-zero error (exit 255).
+    let delayed_spec = r#"---- MODULE Spec ----
+EXTENDS Naturals
+CONSTANT Proc
+VARIABLE owner, pc
+vars == <<owner, pc>>
+Init == owner \in Proc /\ pc = 0
+Next == UNCHANGED owner /\ pc' = IF pc < 30 THEN pc + 1 ELSE 0
+CanRun == \E p \in Proc : /\ (IF p = owner THEN TRUE ELSE 1 \div (30 - pc) = 0)
+                           /\ UNCHANGED owner /\ pc' \in {0, 1}
+Spec == Init /\ [][Next]_vars
+Live == []<>(ENABLED CanRun)
+====
+"#;
+    let delayed_cfg = "SPECIFICATION Spec\nCONSTANT Proc = {p1, p2, p3}\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n";
+    for tier in ["-interp", "-compile"] {
+        let base = run(delayed_spec, delayed_cfg, &[tier, "-noautosymmetry", "-workers", "1"], &[("TLX_PARANOID", "1")]);
+        let auto = run(delayed_spec, delayed_cfg, &[tier, "-workers", "1"], &[("TLX_PARANOID", "1")]);
+        assert_eq!(base.code, 255, "delayed baseline/{tier}:\n{}", base.text());
+        assert_eq!(auto.code, 255, "delayed auto/{tier} must not hide division-by-zero:\n{}", auto.text());
+        assert!(!auto.stdout.contains("Optimizations: symmetry"), "delayed auto/{tier} must refuse symmetry:\n{}", auto.text());
+    }
+
+    let delayed_fair_spec = delayed_spec
+        .replace("Spec == Init /\\ [][Next]_vars", "Spec == Init /\\ [][Next]_vars /\\ WF_vars(CanRun)")
+        .replace("Live == []<>(ENABLED CanRun)", "Live == []<>(pc = 0)");
+    for tier in ["-interp", "-compile"] {
+        let base = run(&delayed_fair_spec, delayed_cfg, &[tier, "-noautosymmetry", "-workers", "1"], &[("TLX_PARANOID", "1")]);
+        let auto = run(&delayed_fair_spec, delayed_cfg, &[tier, "-workers", "1"], &[("TLX_PARANOID", "1")]);
+        assert_eq!(base.code, 255, "delayed-fair baseline/{tier}:\n{}", base.text());
+        assert_eq!(auto.code, 255, "delayed-fair auto/{tier} must not hide division-by-zero:\n{}", auto.text());
+        assert!(!auto.stdout.contains("Optimizations: symmetry"), "delayed-fair auto/{tier} must refuse symmetry:\n{}", auto.text());
+    }
+
+    // Fairness-only `ENABLED <<Pick>>_progress` with a `Next`-covered body under a
+    // shared post-filter (`(Pick \/ Reset) /\ selected' = owner'`) MUST still require
+    // strict totality on `progress'` across all candidate witnesses of `Pick` (even
+    // witnesses discarded by `Next`'s post-filter), refusing partial certification so
+    // the out-of-domain lookup at `pc = 29` (exit 255) is never hidden.
+    let lookup_spec = r#"---- MODULE Spec ----
+EXTENDS Naturals
+CONSTANT Proc
+VARIABLE owner, selected, pc
+vars == <<owner, selected, pc>>
+Init == owner \in Proc /\ selected = owner /\ pc = 0
+Pick == \E p \in Proc : /\ pc < 30 /\ selected' = p /\ UNCHANGED owner /\ pc' = pc + 1
+Reset == pc = 30 /\ pc' = 0 /\ UNCHANGED <<selected, owner>>
+Next == (Pick \/ Reset) /\ selected' = owner'
+progress == IF pc < 30 THEN pc ELSE [p \in {owner} |-> pc][selected]
+Spec == Init /\ [][Next]_vars /\ WF_progress(Pick)
+Live == <>(pc = 30)
+====
+"#;
+    let lookup_cfg = "SPECIFICATION Spec\nCONSTANT Proc = {p1, p2, p3}\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n";
+    for tier in ["-interp", "-compile"] {
+        let tlc = run(lookup_spec, lookup_cfg, &[tier, "-tlc", "-workers", "1"], &[("TLX_PARANOID", "1")]);
+        let base = run(lookup_spec, lookup_cfg, &[tier, "-noautosymmetry", "-workers", "1"], &[("TLX_PARANOID", "1")]);
+        let auto = run(lookup_spec, lookup_cfg, &[tier, "-workers", "1"], &[("TLX_PARANOID", "1")]);
+        assert_eq!(tlc.code, 255, "lookup -tlc/{tier}:\n{}", tlc.text());
+        assert_eq!(base.code, 255, "lookup baseline/{tier}:\n{}", base.text());
+        assert_eq!(auto.code, 255, "lookup auto/{tier} must not hide out-of-domain lookup:\n{}", auto.text());
+        assert!(!auto.stdout.contains("Optimizations: symmetry"), "lookup auto/{tier} must refuse symmetry:\n{}", auto.text());
+    }
+}
+
+#[test]
+fn erased_temporal_scratch_certifies_and_refuses_unsound_cases() {
+    // 1. Positive: ErasedTemporalScratch (record-domain folding + TypeOK discharge +
+    // primed scratch + WF_vars(Next)) + chained scratch + liveness violation lasso.
+    let scratch_spec =
+        include_str!("../../../proofs/symmetry/ErasedTemporalScratch.tla").replace("MODULE ErasedTemporalScratch", "MODULE Spec");
+    let scratch_cfg = include_str!("../../../proofs/symmetry/ErasedTemporalScratch.cfg");
+    for tier in ["-interp", "-compile"] {
+        let dir = tlx_testkit::TempDir::with_spec("erased-temp", &scratch_spec, scratch_cfg);
+        let proof_dir = dir.join("proofs");
+        let r = tlx_testkit::tlx_default!()
+            .args(["check", "Spec.tla", tier, "-optimize", "-noautosymmetry"])
+            .env("TLX_PROOF_DIR", &proof_dir)
+            .env("TLX_PARANOID", "1")
+            .dir(&dir)
+            .timeout(Duration::from_secs(60))
+            .run();
+        assert_eq!(r.code, 0, "scratch/{tier}:\n{}", r.text());
+        assert!(r.stdout.contains("unobserved-state-projection (bus;"), "scratch/{tier}:\n{}", r.text());
+        assert!(r.stdout.contains("3 distinct states found"), "scratch/{tier}:\n{}", r.text());
+        let lean = read_single_lean(&proof_dir);
+        assert!(lean.contains("namespace TlxOptimization.GeneratedErasedTemporal"), "scratch/{tier}");
+        assert!(lean.contains("theorem fairSubPreserved"), "scratch/{tier}");
+        assert!(lean.contains("theorem reduced_lasso_lifts"), "scratch/{tier}");
+        assert!(!lean.contains("sorry"), "scratch/{tier}");
+    }
+
+    // Chained primed scratch (a' = pc /\ b' = a' + 1 /\ pc' = b') + liveness violation lasso.
+    let chain_spec = r#"---- MODULE Spec ----
+EXTENDS Integers
+VARIABLES pc, a, b
+vars == <<pc, a, b>>
+Init == pc = 0 /\ a = 0 /\ b = 0
+Step == pc < 2 /\ a' = pc /\ b' = a' + 1 /\ pc' = b'
+Reset == pc = 2 /\ pc' = 0 /\ UNCHANGED <<a, b>>
+Next == Step \/ Reset
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+TypeOK == pc \in 0..2 /\ a \in Int /\ b \in Int
+PassLive == []<>(pc = 0)
+FailLive == []<>(pc = 3)
+====
+"#;
+    let chain_pass = "SPECIFICATION Spec\nINVARIANT TypeOK\nPROPERTY PassLive\nCHECK_DEADLOCK FALSE\n";
+    let chain_fail = "SPECIFICATION Spec\nINVARIANT TypeOK\nPROPERTY FailLive\nCHECK_DEADLOCK FALSE\n";
+    for tier in ["-interp", "-compile"] {
+        let rp = run(chain_spec, chain_pass, &[tier, "-optimize", "-noautosymmetry"], &[("TLX_PARANOID", "1")]);
+        assert_eq!(rp.code, 0, "chain-pass/{tier}:\n{}", rp.text());
+        assert!(rp.stdout.contains("unobserved-state-projection (a, b;"), "chain-pass/{tier}:\n{}", rp.text());
+        assert!(rp.stdout.contains("3 distinct states found"), "chain-pass/{tier}:\n{}", rp.text());
+
+        let rf = run(chain_spec, chain_fail, &[tier, "-optimize", "-noautosymmetry"], &[("TLX_PARANOID", "1")]);
+        assert_eq!(rf.code, 13, "chain-fail/{tier}:\n{}", rf.text());
+        assert!(rf.stdout.contains("unobserved-state-projection (a, b;"), "chain-fail/{tier}:\n{}", rf.text());
+        assert!(rf.stdout.contains("Back to state "), "chain-fail/{tier} missing concrete lasso:\n{}", rf.text());
+    }
+
+    // 2. Negative (fairSubPreserved): branch writes hidden `bus'` while leaving retained `pc`
+    // UNCHANGED under `WF_vars(Next)` -> MUST refuse erasing `bus`!
+    let bad_sub_spec = r#"---- MODULE Spec ----
+EXTENDS Integers
+VARIABLES pc, bus
+vars == <<pc, bus>>
+Init == pc = 0 /\ bus = 0
+IdleWrite == pc = 0 /\ pc' = pc /\ bus' = 1 - bus
+Advance == pc = 0 /\ pc' = 1 /\ bus' = 0
+Done == pc = 1 /\ pc' = 1 /\ UNCHANGED bus
+Next == IdleWrite \/ Advance \/ Done
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Live == <>(pc = 1)
+====
+"#;
+    let bad_sub_cfg = "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n";
+    let base_bad = run(bad_sub_spec, bad_sub_cfg, &["-interp", "-tlc"], &[]);
+    let opt_bad = run(bad_sub_spec, bad_sub_cfg, &["-interp", "-optimize", "-noautosymmetry"], &[]);
+    assert_eq!(base_bad.code, 13, "baseline should find IdleWrite cycle violating <>(pc=1):\n{}", base_bad.text());
+    assert_eq!(opt_bad.code, 13, "opt must NOT erase bus and miss the IdleWrite cycle:\n{}", opt_bad.text());
+    assert!(!opt_bad.stdout.contains("unobserved-state-projection"), "must refuse fairSubPreserved violation:\n{}", opt_bad.text());
+
+    // 3. Negative (non-memoryless history var): `log' = Append(log, pc)` must refuse ErasedTemporal.
+    let hist_spec = r#"---- MODULE Spec ----
+EXTENDS Naturals, Sequences
+VARIABLES pc, log
+vars == <<pc, log>>
+Init == pc = 0 /\ log = <<>>
+Step == pc < 2 /\ pc' = pc + 1 /\ log' = Append(log, pc)
+Reset == pc = 2 /\ pc' = 0 /\ log' = <<>>
+Next == Step \/ Reset
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Live == []<>(pc = 0)
+====
+"#;
+    let hist_cfg = "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n";
+    let hist_r = run(hist_spec, hist_cfg, &["-interp", "-optimize", "-noautosymmetry"], &[]);
+    assert_eq!(hist_r.code, 0, "{}", hist_r.text());
+    assert!(!hist_r.stdout.contains("unobserved-state-projection"), "must refuse non-memoryless log:\n{}", hist_r.text());
+
+    // 4. Negative (falsifiable TypeOK conjunct): `bus \in [val: 0..1, ...]` is violated when val=2!
+    let bad_type_spec = scratch_spec.replace("bus \\in [val: Int,", "bus \\in [val: 0..1,");
+    let bad_t_base = run(&bad_type_spec, scratch_cfg, &["-interp", "-tlc"], &[]);
+    let bad_t_opt = run(&bad_type_spec, scratch_cfg, &["-interp", "-optimize", "-noautosymmetry"], &[]);
+    assert_eq!(bad_t_base.code, 12, "baseline must catch TypeOK violation:\n{}", bad_t_base.text());
+    assert_eq!(bad_t_opt.code, 12, "opt must NOT discharge falsifiable TypeOK:\n{}", bad_t_opt.text());
+    assert!(!bad_t_opt.stdout.contains("unobserved-state-projection"), "must not erase bus with violated TypeOK:\n{}", bad_t_opt.text());
+}
+
+#[test]
+fn erased_temporal_fair_sub_computed_neg_unchanged_and_constrained_enabled() {
+    let base_cfg = "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n";
+
+    // 1. Computed fairness subscript (`sub == <<x, h /\ y>>`): even though `Tick`
+    // frames `h`, whether `(h /\ y)' ≠ (h /\ y)` depends on unprimed `h`. Must refuse
+    // erasure and preserve the `<>y` violation (exit 13).
+    let computed_sub_spec = r#"---- MODULE Spec ----
+VARIABLES x, y, h
+vars == <<x, y, h>>
+Init == x = FALSE /\ y = FALSE /\ h = FALSE
+Start(v) == x = FALSE /\ x' = TRUE /\ h' = v /\ UNCHANGED y
+Tick == x /\ y' = ~y /\ UNCHANGED <<x, h>>
+Next == Start(TRUE) \/ Start(FALSE) \/ Tick
+sub == <<x, h /\ y>>
+Spec == Init /\ [][Next]_vars /\ WF_sub(Next)
+Live == <>y
+====
+"#;
+    for tier in ["-interp", "-compile"] {
+        let base = run(computed_sub_spec, base_cfg, &[tier, "-noproject", "-noautosymmetry"], &[("TLX_PARANOID", "1")]);
+        let opt = run(computed_sub_spec, base_cfg, &[tier, "-noautosymmetry"], &[("TLX_PARANOID", "1")]);
+        assert_eq!(base.code, 13, "computed-sub baseline/{tier}:\n{}", base.text());
+        assert_eq!(opt.code, 13, "computed-sub/{tier}:\n{}", opt.text());
+        assert!(!opt.stdout.contains("unobserved-state-projection"), "must refuse computed hidden subscript/{tier}:\n{}", opt.text());
+    }
+
+    // 2. Negated tuple UNCHANGED (`~(UNCHANGED <<x, y>>)` under `WF_<<x, h>>`):
+    // changing only `y` satisfies `~(UNCHANGED <<x, y>>)` while leaving `x` unchanged.
+    // Must refuse erasure and pass (exit 0) without unreplayable lassos.
+    let guard_tuple_spec = r#"---- MODULE Spec ----
+VARIABLES x, y, h
+vars == <<x, y, h>>
+Init == x = FALSE /\ y = FALSE /\ h = FALSE
+Tick == ~x /\ UNCHANGED x /\ y' = ~y /\ h' = TRUE /\ ~(UNCHANGED <<x, y>>)
+Advance == ~x /\ x' = TRUE /\ UNCHANGED <<y, h>>
+Next == Tick \/ Advance
+sub == <<x, h>>
+Spec == Init /\ [][Next]_vars /\ WF_sub(Next)
+Live == <>x
+====
+"#;
+    for tier in ["-interp", "-compile"] {
+        let base = run(guard_tuple_spec, base_cfg, &[tier, "-noproject", "-noautosymmetry"], &[("TLX_PARANOID", "1")]);
+        let opt = run(guard_tuple_spec, base_cfg, &[tier, "-noautosymmetry"], &[("TLX_PARANOID", "1")]);
+        assert_eq!(base.code, 0, "guard-tuple baseline/{tier}:\n{}", base.text());
+        assert_eq!(opt.code, 0, "guard-tuple/{tier}:\n{}", opt.text());
+        assert!(!opt.stdout.contains("unobserved-state-projection"), "must refuse partial-tuple ~(UNCHANGED)/{tier}:\n{}", opt.text());
+    }
+
+    // 3. Positive control: `~(UNCHANGED <<x, y>>)` when BOTH `x` and `y` belong
+    // to retained `sub == <<x, y, h>>` validly proves `sub_C' ≠ sub_C`, certifies
+    // `GeneratedErasedTemporal`, and preserves the `<>x` violation with a valid concrete lasso.
+    let valid_tuple_spec = guard_tuple_spec.replace("sub == <<x, h>>", "sub == <<x, y, h>>");
+    for tier in ["-interp", "-compile"] {
+        let base = run(&valid_tuple_spec, base_cfg, &[tier, "-noproject", "-noautosymmetry"], &[("TLX_PARANOID", "1")]);
+        assert_eq!(base.code, 13, "valid-neg-unchanged baseline/{tier}:\n{}", base.text());
+        let dir = tlx_testkit::TempDir::with_spec("valid-neg-unchanged", &valid_tuple_spec, base_cfg);
+        let proof_dir = dir.join("proofs");
+        let r = tlx_testkit::tlx_default!()
+            .args(["check", "Spec.tla", tier, "-noautosymmetry"])
+            .env("TLX_PROOF_DIR", &proof_dir)
+            .env("TLX_PARANOID", "1")
+            .dir(&dir)
+            .timeout(Duration::from_secs(60))
+            .run();
+        assert_eq!(r.code, 13, "valid-neg-unchanged/{tier}:\n{}", r.text());
+        assert!(r.stdout.contains("unobserved-state-projection (h;"), "valid-neg-unchanged/{tier}:\n{}", r.text());
+        assert!(r.stdout.contains("Back to state "), "valid-neg-unchanged/{tier} missing concrete lasso:\n{}", r.text());
+        let lean = read_single_lean(&proof_dir);
+        assert!(lean.contains("namespace TlxOptimization.GeneratedErasedTemporal"), "valid-neg-unchanged/{tier}");
+        assert!(!lean.contains(" ∧ sem.fairSub "), "branchStep must derive change from source guard, not conjoin sem.fairSub");
+    }
+
+    // 4. Constrained fairness enabledness (`CONSTRAINT Limit` rejects the only `Next`
+    // step, which still counts for `ENABLED <<Next>>_vars` via raw successors).
+    let bound_spec = r#"---- MODULE Spec ----
+VARIABLES x, h
+vars == <<x, h>>
+Init == x = FALSE /\ h = FALSE
+Next == x' = ~x /\ h' = x
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Limit == ~x
+Live == <>x
+====
+"#;
+    let bound_cfg = "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\nCONSTRAINT Limit\n";
+    for tier in ["-interp", "-compile"] {
+        let dir = tlx_testkit::TempDir::with_spec("bound-constrained", bound_spec, bound_cfg);
+        let proof_dir = dir.join("proofs");
+        let r = tlx_testkit::tlx_default!()
+            .args(["check", "Spec.tla", tier, "-noautosymmetry"])
+            .env("TLX_PROOF_DIR", &proof_dir)
+            .env("TLX_PARANOID", "1")
+            .dir(&dir)
+            .timeout(Duration::from_secs(60))
+            .run();
+        assert_eq!(r.code, 0, "bound/{tier}:\n{}", r.text());
+        assert!(r.stdout.contains("unobserved-state-projection (h;"), "bound/{tier}:\n{}", r.text());
+        let lean = read_single_lean(&proof_dir);
+        assert!(lean.contains("namespace TlxOptimization.GeneratedErasedTemporal"), "bound/{tier}");
+        assert!(lean.contains("m.rawOrStutterConcrete"), "bound/{tier} must use rawOrStutter for graph-step enabledness");
+        assert!(lean.contains("m.rawOrStutterReduced"), "bound/{tier} must use rawOrStutter for reduced graph-step enabledness");
+        assert!(!lean.contains(" ∧ sem.fairSub "), "bound/{tier} branchStep must not conjoin sem.fairSub");
+    }
+}

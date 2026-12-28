@@ -84,7 +84,10 @@ fn negative_soundness_cases_fail_closed_in_partial_mode() {
     );
 
     // 3. Partial operations inside moved-key value-position quantifiers (\A / \E)
-    //    and comprehensions (SetFilter / SetMap / FnConstruct) MUST fail closed.
+    //    and lazy comprehensions (non-plain SetFilter / FnConstruct or KeepLazy
+    //    FnConstruct head) MUST fail closed, whereas eager plain-domain
+    //    comprehensions evaluate every element without short-circuiting and
+    //    match `PartialEval.lean` error-equivariantly.
     let partial_in_forall = BASE_SPEC.replace("TypeOk ==", "BadQuant == \\A v \\in Vals : Head(toSplit) = root /\\ v = v\nTypeOk ==");
     assert!(
         certify_partial("PartialPointerTree", &partial_in_forall, BASE_CFG, &["BadQuant"], &groups).is_none(),
@@ -97,24 +100,45 @@ fn negative_soundness_cases_fail_closed_in_partial_mode() {
         "partial key-free CHOOSE inside moved-key \\E must fail closed"
     );
 
-    let partial_in_set_filter =
-        BASE_SPEC.replace("TypeOk ==", "BadQuant == {v \\in Vals : Head(toSplit) = root} \\subseteq Vals\nTypeOk ==");
+    let partial_in_lazy_set_filter =
+        BASE_SPEC.replace("TypeOk ==", "BadQuant == {s \\in SUBSET Vals : Head(toSplit) = root} = {}\nTypeOk ==");
     assert!(
-        certify_partial("PartialPointerTree", &partial_in_set_filter, BASE_CFG, &["BadQuant"], &groups).is_none(),
-        "partial Head inside moved-key SetFilter must fail closed"
+        certify_partial("PartialPointerTree", &partial_in_lazy_set_filter, BASE_CFG, &["BadQuant"], &groups).is_none(),
+        "partial Head inside lazy non-plain SetFilter must fail closed"
     );
 
-    let partial_in_set_map = BASE_SPEC.replace("TypeOk ==", "BadQuant == {<<v, PivotKey(root)>> : v \\in Vals} = {}\nTypeOk ==");
+    let partial_in_lazy_fn_construct =
+        BASE_SPEC.replace("TypeOk ==", "BadQuant == [s \\in SUBSET Vals |-> Head(toSplit)] = [s \\in SUBSET Vals |-> root]\nTypeOk ==");
     assert!(
-        certify_partial("PartialPointerTree", &partial_in_set_map, BASE_CFG, &["BadQuant"], &groups).is_none(),
-        "partial key-free CHOOSE inside moved-key SetMap must fail closed"
+        certify_partial("PartialPointerTree", &partial_in_lazy_fn_construct, BASE_CFG, &["BadQuant"], &groups).is_none(),
+        "partial Head inside lazy non-plain FnConstruct must fail closed"
     );
 
-    let partial_in_fn_construct =
-        BASE_SPEC.replace("TypeOk ==", "BadQuant == [v \\in Vals |-> Head(toSplit)] = [v \\in Vals |-> root]\nTypeOk ==");
+    let partial_in_keep_lazy_fn_app =
+        BASE_SPEC.replace("TypeOk ==", "BadQuant == ([v \\in Nodes |-> Head(toSplit)])[root] = root\nTypeOk ==");
     assert!(
-        certify_partial("PartialPointerTree", &partial_in_fn_construct, BASE_CFG, &["BadQuant"], &groups).is_none(),
-        "partial Head inside moved-key FnConstruct must fail closed"
+        certify_partial("PartialPointerTree", &partial_in_keep_lazy_fn_app, BASE_CFG, &["BadQuant"], &groups).is_none(),
+        "partial Head inside KeepLazy FnApp-head FnConstruct must fail closed"
+    );
+
+    let partial_in_eager_set_filter =
+        BASE_SPEC.replace("TypeOk ==", "OkComp == {v \\in Vals : Head(toSplit) = root} \\subseteq Vals\nTypeOk ==");
+    assert!(
+        certify_partial("PartialPointerTree", &partial_in_eager_set_filter, BASE_CFG, &["OkComp"], &groups).is_some(),
+        "partial Head inside eager plain-domain SetFilter is error-equivariant"
+    );
+
+    let partial_in_eager_set_map = BASE_SPEC.replace("TypeOk ==", "OkComp == {<<v, PivotKey(root)>> : v \\in Vals} = {}\nTypeOk ==");
+    assert!(
+        certify_partial("PartialPointerTree", &partial_in_eager_set_map, BASE_CFG, &["OkComp"], &groups).is_some(),
+        "partial key-free CHOOSE inside eager SetMap is error-equivariant"
+    );
+
+    let partial_in_eager_fn_construct =
+        BASE_SPEC.replace("TypeOk ==", "OkComp == [v \\in Vals |-> Head(toSplit)] = [v \\in Vals |-> root]\nTypeOk ==");
+    assert!(
+        certify_partial("PartialPointerTree", &partial_in_eager_fn_construct, BASE_CFG, &["OkComp"], &groups).is_some(),
+        "partial Head inside eager plain-domain FnConstruct is error-equivariant"
     );
 
     // 4. Assert(...) inside partial mode MUST refuse.

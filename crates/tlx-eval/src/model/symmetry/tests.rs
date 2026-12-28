@@ -616,7 +616,7 @@ fn parity_with_brute_across_multi_factor_s3_x_s3_including_nested_maps_and_total
         .unwrap();
         let proj = Value::tuple(vec![sentinel_fcn, mixed_set, Value::ModelValue(k2[m[0]])]);
         let want_total = brute_total_image(perms, &proj).unwrap();
-        let got_total = match fg.least_total_perm(&proj).unwrap() {
+        let got_total = match fg.least_total_perm_with_layout(&proj, None).unwrap() {
             None => proj.clone(),
             Some(p) => p.apply(&proj).unwrap().unwrap_or_else(|| proj.clone()),
         };
@@ -675,12 +675,12 @@ fn large_disjoint_products_scale_without_enumerating_group() {
     assert!(g_prod.least_perm(&mut StateVals::Given(&img_prod), &[0, 1, 2]).unwrap().is_none());
 
     let proj = Value::tuple(vals_prod.to_vec());
-    let img_proj = match g_prod.least_total_perm(&proj).unwrap() {
+    let img_proj = match g_prod.least_total_perm_with_layout(&proj, None).unwrap() {
         None => proj.clone(),
         Some(p) => p.apply(&proj).unwrap().unwrap_or_else(|| proj.clone()),
     };
     assert_eq!(img_proj, Value::tuple(img_prod));
-    assert!(g_prod.least_total_perm(&img_proj).unwrap().is_none());
+    assert!(g_prod.least_total_perm_with_layout(&img_proj, None).unwrap().is_none());
 }
 
 #[test]

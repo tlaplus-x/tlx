@@ -15,8 +15,10 @@ use crate::{builtins::Builtin as B, hir::*, Program};
 use super::super::super::{
     binding,
     domain::{Atom, Domains},
-    equiv_sym::{classify_key_set, fold_form_conj, lower::LowerCtx, AtomKey, GroupInfo, MovedKeys},
-    mentions_local, try_subst_local, Branch, CheckSpec,
+    equiv_sym::{classify_key_set_for_int_group, fold_form_conj, lower::LowerCtx, AtomKey, GroupInfo, MovedKeys},
+    mentions_local,
+    sym_totality::Shape,
+    try_subst_local, Branch, CheckSpec,
 };
 use super::super::{
     lean::{
@@ -383,7 +385,14 @@ impl ThresholdBackend for SymBackend<'_, '_> {
         for b in bounds {
             let BoundVars::Many(ids) = &b.vars else { return None };
             let set_atoms = env.domains.exact_set(&b.set)?;
-            let (sym_groups, fixed_atoms) = classify_key_set(&set_atoms, self.groups, self.all_keys)?;
+            let int_group = match self.ctx.infer_expr_shape(&b.set) {
+                Shape::Set { elem, .. } => match &*elem {
+                    Shape::IntKey { groups: mask } if mask.count_ones() == 1 => Some(mask.trailing_zeros() as usize),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let (sym_groups, fixed_atoms) = classify_key_set_for_int_group(&set_atoms, self.groups, self.all_keys, int_group)?;
             for &gi in &sym_groups {
                 self.ctx.mark_group_used(1u16 << gi);
             }

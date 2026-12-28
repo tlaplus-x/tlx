@@ -121,6 +121,19 @@ impl InterpModel {
         sym_keys: &std::collections::BTreeSet<Arc<str>>,
         mode: ProjectionMode,
     ) -> Option<(&'static str, Vec<String>)> {
+        self.project_state_with_sym_keys_and_ints(sym_keys, &std::collections::BTreeSet::new(), mode)
+    }
+
+    /// Like [`Self::project_state_with_sym_keys`], also avoiding moved
+    /// `SymGroupKind::Int` keys as dead-field sentinels and enabling certified
+    /// temporal erasure (`ErasedTemporalCertificate`) when liveness properties
+    /// are present.
+    pub fn project_state_with_sym_keys_and_ints(
+        &mut self,
+        sym_keys: &std::collections::BTreeSet<Arc<str>>,
+        sym_ints: &std::collections::BTreeSet<i32>,
+        mode: ProjectionMode,
+    ) -> Option<(&'static str, Vec<String>)> {
         let cfg = &self.ip.cfg;
         if self.compatibility {
             return None;
@@ -128,14 +141,45 @@ impl InterpModel {
         if !self.group.is_empty() || cfg.symmetry.is_some() {
             return self.project_unobserved_with_declared_symmetry(sym_keys);
         }
-        if !self.live.is_empty()
-            || self.has_non_identity_view()
+        if self.has_non_identity_view()
             || !self.possible.is_empty()
             || !self.postconditions.is_empty()
             || self.alias.is_some()
             || tlx_value::limits::max_set_size() < tlx_value::limits::DEFAULT_MAX_SET_SIZE
         {
             return None;
+        }
+        if !self.live.is_empty() {
+            if !self.cfg_constants_allow_certification() {
+                return None;
+            }
+            let Ok(Behavior::Full { next, .. }) = behavior(&self.ip, cfg) else {
+                return None;
+            };
+            let reified = self.live.reify_temporal(&self.ip)?;
+            let mut fair_buf = Vec::new();
+            let temporal = reified.as_temporal_spec(&mut fair_buf);
+            let init_props = self.init_prop_exprs();
+            let spec = self.check_spec(&init_props);
+            let projection = tlx_sema::optimize::unobserved_temporal_projection_with_spec_avoiding(
+                &self.ip.prog,
+                cfg,
+                &self.init,
+                &next,
+                spec,
+                temporal,
+                sym_keys,
+            )?;
+            let fields = projection.fields;
+            let stage = AppliedReductionStage::new("unobserved-state-projection", fields.clone(), None, projection.certificate);
+            self.set_single_reduction_stage(stage);
+            self.live.action_masks = None;
+            self.live.next_steps.clear();
+            self.mathematical_counter_arithmetic = false;
+            self.ordered_projection = None;
+            self.view = Some(projection.view);
+            self.state_projection = true;
+            return Some(("unobserved-state-projection", fields));
         }
         let full = mode == ProjectionMode::FullOptimize;
         if self.cfg_constants_allow_certification() {
@@ -177,7 +221,7 @@ impl InterpModel {
                 .chain(std::iter::once_with(|| {
                     (
                         "phase-field-projection",
-                        opt::phase_projection_with_spec_avoiding(&self.ip.prog, cfg, &self.init, &next, spec, sym_keys),
+                        opt::phase_projection_with_spec_avoiding_keys(&self.ip.prog, cfg, &self.init, &next, spec, sym_keys, sym_ints),
                     )
                 }))
                 .chain(std::iter::once_with(|| {
@@ -357,12 +401,15 @@ impl InterpModel {
 
     /// Canonicalize the projected value, so forgotten fields cannot decide
     /// which permutation represents its orbit. Internal sentinels may have
-    /// different types from retained values; use the total structural order.
+    /// different types from retained values; use the total structural order
+    /// while respecting certified `Int`-scalarset layouts.
     pub(super) fn projected_orbit(&self, projected: Value) -> EResult<Value> {
-        let Some(p) = self.group.least_total_perm(&projected)? else {
+        let layout = self.group.var_layouts().and_then(|ls| self.view_scalarset_layout(ls));
+        let Some(p) = self.group.least_total_perm_with_layout(&projected, layout.as_ref())? else {
             return Ok(projected);
         };
-        Ok(p.apply(&projected)?.unwrap_or(projected))
+        let eff = layout.as_ref().unwrap_or(&tlx_value::ScalarsetLayout::Plain);
+        Ok(p.apply_with_layout(&projected, eff)?.unwrap_or(projected))
     }
 
     /// Fast fingerprint for projected symmetry when `view` is a pure tuple of

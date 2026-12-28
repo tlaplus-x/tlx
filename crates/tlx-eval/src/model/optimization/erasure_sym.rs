@@ -7,9 +7,9 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use tlx_sema::optimize::SymGroupKind;
 use tlx_value::SymAtom;
 
+use super::symmetry_cert::convert_var_layouts;
 use super::{behavior, AppliedReductionStage, Behavior, InterpModel, SymmetryCertificate};
 
 impl InterpModel {
@@ -90,11 +90,11 @@ impl InterpModel {
     /// Certify `combined` (declared `.cfg` `SYMMETRY` factors plus optional
     /// disjoint automatic factors) composed with an already-installed
     /// `unobserved-state-projection` `VIEW` via `ErasedEquivCertificate`.
-    pub(super) fn augmented_erasure_symmetry_certificate(&self, combined: &[tlx_sema::optimize::SymGroup]) -> Option<SymmetryCertificate> {
+    pub(super) fn augmented_erasure_symmetry_certificate_with_layout(
+        &self,
+        combined: &[tlx_sema::optimize::SymGroup],
+    ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
         if !self.state_projection || !self.live.is_empty() || self.ip.cfg.symmetry.is_none() {
-            return None;
-        }
-        if combined.iter().any(|g| g.kind == SymGroupKind::Int) {
             return None;
         }
         let declared: Vec<tlx_sema::optimize::SymGroup> =
@@ -102,8 +102,8 @@ impl InterpModel {
         if !declared.iter().all(|factor| combined.contains(factor)) {
             return None;
         }
-        self.with_sym_cert_inputs(true, |next, spec, _| {
-            tlx_sema::optimize::symmetry_projection_certificate_with_typed_groups(
+        let c = self.with_sym_cert_inputs(true, |next, spec, oracle| {
+            tlx_sema::optimize::symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
                 &self.ip.prog,
                 &self.ip.cfg,
                 &self.init,
@@ -111,7 +111,9 @@ impl InterpModel {
                 spec,
                 combined,
                 self.view.as_ref()?,
+                Some(oracle),
             )
-        })
+        })?;
+        Some((SymmetryCertificate::new(c.kind, c.certificate), convert_var_layouts(c.var_layouts)))
     }
 }

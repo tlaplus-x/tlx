@@ -542,8 +542,10 @@ pub(in crate::optimize::phase) fn validate_subgroup(subgroup: &SymSubgroup) -> O
 
 /// Generate a connected `ErasedEquivRule` certificate composing unobserved-variable
 /// and unobserved fixed-schema record-field erasure with recursive equivariant
-/// symmetry over the exact retained `VIEW` tuple.
-pub fn symmetry_projection_certificate_with_typed_groups(
+/// symmetry over the exact retained `VIEW` tuple (including sort-separated
+/// `SymGroupKind::Int` scalarset groups).
+#[allow(clippy::too_many_arguments)]
+pub(in crate::optimize::phase) fn symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
     program: &Program,
     cfg: &Config,
     init: &Expr,
@@ -551,23 +553,22 @@ pub fn symmetry_projection_certificate_with_typed_groups(
     spec: CheckSpec<'_>,
     groups: &[SymGroup],
     view: &Expr,
-) -> Option<String> {
+    oracle: Option<&dyn ConstOracle>,
+) -> Option<CertifiedSymmetry> {
     use super::erasure::record_fields::{parse_erased_view, rewrite_record_domains, simplify_pure_const_with};
 
-    if groups.iter().any(|g| g.kind == SymGroupKind::Int) {
-        return None;
-    }
     let parsed = parse_erased_view(program, view)?;
     let (groups, all_keys) = validate_typed_groups(groups)?;
     let const_bindings = collect_const_bindings(program, cfg)?;
     let const_info = super::sym_totality::collect_const_info(program, cfg);
     let mut norm = SymNormalizer::for_equiv_with_config(program, cfg);
+    norm.install_int_source_defs(&groups, &const_bindings, oracle)?;
     let init_norm = simplify_pure_const_with(&norm.normalize(init)?, &const_info);
     let next_norm = simplify_pure_const_with(&norm.normalize_with_current_state(next)?, &const_info);
     let owned_spec = spec.try_map(|e| norm.normalize_with_current_state(e).map(|x| simplify_pure_const_with(&x, &const_info)))?;
     let norm_spec = owned_spec.as_spec();
 
-    let totality = super::sym_totality::TotalityChecker::with_const_info_and_rec_ops(
+    let totality = super::sym_totality::TotalityChecker::with_const_info_and_rec_ops_and_subgroup(
         program,
         &groups,
         &all_keys,
@@ -576,10 +577,16 @@ pub fn symmetry_projection_certificate_with_typed_groups(
         &next_norm,
         None,
         norm.rec_ops.clone(),
+        None,
+        oracle,
     );
     if !totality.check_all_with_spec(&init_norm, &next_norm, norm_spec, &parsed.omitted_vars) {
         return None;
     }
+
+    let has_int = groups.iter().any(|g| g.kind == SymGroupKind::Int);
+    let var_layouts: Option<Vec<ScalarsetLayout>> =
+        if has_int { Some(totality.extract_var_layouts_for_retained(&parsed.retained_vars)?) } else { None };
 
     let init_raw = super::branches_with_if(&init_norm)?;
     let step_raw = super::branches_with_if(&next_norm)?;
@@ -589,21 +596,52 @@ pub fn symmetry_projection_certificate_with_typed_groups(
 
     let (partial, schemas, slots) = build_erased_equiv_plan(program, &parsed, &all_keys, &totality, &init_raw, &step_raw)?;
 
-    let mut ctx = lower::LowerCtx::with_retained(program, &groups, &all_keys, &const_bindings, &totality, &parsed.retained_vars);
+    let retained_var_layouts: Option<Vec<ScalarsetLayout>> = var_layouts.as_ref().map(|full| {
+        parsed
+            .retained_vars
+            .iter()
+            .map(|&v| {
+                let lay = &full[v.idx()];
+                if let Some(plan) = partial.get(&v) {
+                    if let ScalarsetLayout::Record(fields) = lay {
+                        let kept: BTreeMap<Arc<str>, ScalarsetLayout> =
+                            fields.iter().filter(|(f, _)| plan.live_fields.contains(*f)).map(|(f, l)| (f.clone(), l.clone())).collect();
+                        return if kept.values().any(ScalarsetLayout::has_int_key) {
+                            ScalarsetLayout::Record(kept)
+                        } else {
+                            ScalarsetLayout::Plain
+                        };
+                    }
+                }
+                lay.clone()
+            })
+            .collect()
+    });
+
+    let mut ctx =
+        lower::LowerCtx::with_retained_and_oracle(program, &groups, &all_keys, &const_bindings, &totality, &parsed.retained_vars, oracle);
     let mut hidden_atoms: Vec<String> = Vec::new();
 
+    let mut init_ir = Vec::with_capacity(init_raw.len());
     let mut init_branches = Vec::with_capacity(init_raw.len());
     for b in &init_raw {
         let (hidden, rewritten) =
             prepare_erased_equiv_branch(b, &slots, &parsed.omitted_vars, &partial, &schemas, false, &mut hidden_atoms)?;
-        let (bounds, body) = ctx.lower_erased_branch(&rewritten, &parsed.omitted_vars, false)?;
+        let (doms, body_id) = ctx.lower_erased_branch_ir(&rewritten, &parsed.omitted_vars, false)?;
+        let bounds: Vec<String> = doms.iter().map(|&d| ctx.render_set_pred_committed(d)).collect::<Option<_>>()?;
+        let body = ctx.render_form_committed(body_id)?;
+        init_ir.push((doms, body_id));
         init_branches.push(output::ErasedBranch { bounds, body, hidden });
     }
+    let mut step_ir = Vec::with_capacity(step_raw.len());
     let mut step_branches = Vec::with_capacity(step_raw.len());
     for b in &step_raw {
         let (hidden, rewritten) =
             prepare_erased_equiv_branch(b, &slots, &parsed.omitted_vars, &partial, &schemas, true, &mut hidden_atoms)?;
-        let (bounds, body) = ctx.lower_erased_branch(&rewritten, &parsed.omitted_vars, true)?;
+        let (doms, body_id) = ctx.lower_erased_branch_ir(&rewritten, &parsed.omitted_vars, true)?;
+        let bounds: Vec<String> = doms.iter().map(|&d| ctx.render_set_pred_committed(d)).collect::<Option<_>>()?;
+        let body = ctx.render_form_committed(body_id)?;
+        step_ir.push((doms, body_id));
         step_branches.push(output::ErasedBranch { bounds, body, hidden });
     }
 
@@ -626,11 +664,19 @@ pub fn symmetry_projection_certificate_with_typed_groups(
     let action_constraints = rewrite_obs(norm_spec.action_constraints)?;
     let action_props = rewrite_obs(norm_spec.action_props)?;
 
-    let obs_form = lower_form_conj(&mut ctx, &invs, false)?;
-    let init_obs_form = lower_form_conj(&mut ctx, &init_props, false)?;
-    let constraint_form = lower_form_conj(&mut ctx, &constraints, false)?;
-    let action_constraint_form = lower_form_conj(&mut ctx, &action_constraints, true)?;
-    let action_obs_form = lower_form_conj(&mut ctx, &action_props, true)?;
+    let init_form_id = ctx.branches_to_form_id(&init_ir)?;
+    let next_form_id = ctx.branches_to_form_id(&step_ir)?;
+    let obs_id = lower_form_conj_ir(&mut ctx, &invs, false)?;
+    let init_obs_id = lower_form_conj_ir(&mut ctx, &init_props, false)?;
+    let constraint_id = lower_form_conj_ir(&mut ctx, &constraints, false)?;
+    let action_constraint_id = lower_form_conj_ir(&mut ctx, &action_constraints, true)?;
+    let action_obs_id = lower_form_conj_ir(&mut ctx, &action_props, true)?;
+
+    let obs_form = ctx.render_form_committed(obs_id)?;
+    let init_obs_form = ctx.render_form_committed(init_obs_id)?;
+    let constraint_form = ctx.render_form_committed(constraint_id)?;
+    let action_constraint_form = ctx.render_form_committed(action_constraint_id)?;
+    let action_obs_form = ctx.render_form_committed(action_obs_id)?;
 
     // Refuse if any group in the product is never referenced by the retained spec.
     let full_mask: GroupMask = ((1u32 << groups.len()) - 1) as GroupMask;
@@ -657,7 +703,19 @@ pub fn symmetry_projection_certificate_with_typed_groups(
         action_obs: &action_obs_form,
         constrained: spec.is_constrained(),
     };
-    norm.attach_const_subst(output::render_erased(&groups, &ctx, init, &erased))
+    let form_ids = output::SafetyFormIds {
+        init: init_form_id,
+        next: next_form_id,
+        obs: obs_id,
+        init_obs: init_obs_id,
+        constraint: constraint_id,
+        action_constraint: action_constraint_id,
+        action_obs: action_obs_id,
+        constrained: spec.is_constrained(),
+    };
+    let open = output::render_erased(&groups, &mut ctx, init, &erased, retained_var_layouts.as_deref(), &form_ids)?;
+    let cert = norm.attach_const_subst(open)?;
+    Some(CertifiedSymmetry { kind: super::ProofCertKind::ErasedEquivSymmetry, certificate: cert, var_layouts })
 }
 
 #[allow(clippy::type_complexity)]
@@ -895,13 +953,31 @@ pub(in crate::optimize::phase) fn validate_typed_groups(raw: &[SymGroup]) -> Opt
 }
 
 /// Partition an exact finite atom set into complete symmetric-group indices and
-/// key-free fixed atoms. Fails closed (`None`) if any symmetric group overlaps
-/// partially or if an uncovered moved key remains.
-pub(in crate::optimize::phase) fn classify_key_set(
+/// key-free fixed atoms, using `int_group` (derived from `Shape::IntKey`) to
+/// distinguish a sort-separated `SymGroupKind::Int` domain from plain integers.
+pub(in crate::optimize::phase) fn classify_key_set_for_int_group(
     keys: &BTreeSet<Atom>,
     groups: &[GroupInfo],
     all_keys: &MovedKeys,
+    int_group: Option<usize>,
 ) -> Option<(Vec<usize>, Vec<Atom>)> {
+    if let Some(gi) = int_group {
+        let g = groups.get(gi)?;
+        if g.kind != SymGroupKind::Int {
+            return None;
+        }
+        let ints: BTreeSet<i32> = keys
+            .iter()
+            .map(|k| match k {
+                Atom::Num(n) => i32::try_from(*n).ok(),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        if ints != g.int_key_set {
+            return None;
+        }
+        return Some((vec![gi], Vec::new()));
+    }
     let mut sym_groups = Vec::new();
     let mut covered_model: BTreeSet<Arc<str>> = BTreeSet::new();
     let mut covered_str: BTreeSet<Arc<str>> = BTreeSet::new();
@@ -909,14 +985,14 @@ pub(in crate::optimize::phase) fn classify_key_set(
         let present = match g.kind {
             SymGroupKind::Model => g.keys.iter().filter(|k| keys.contains(&Atom::Model((*k).clone()))).count(),
             SymGroupKind::Str => g.keys.iter().filter(|k| keys.contains(&Atom::Str((*k).clone()))).count(),
-            SymGroupKind::Int => return None,
+            SymGroupKind::Int => 0,
         };
         if present == g.keys.len() {
             sym_groups.push(gi);
             match g.kind {
                 SymGroupKind::Model => covered_model.extend(g.keys.iter().cloned()),
                 SymGroupKind::Str => covered_str.extend(g.keys.iter().cloned()),
-                SymGroupKind::Int => return None,
+                SymGroupKind::Int => unreachable!(),
             }
         } else if present != 0 {
             return None;

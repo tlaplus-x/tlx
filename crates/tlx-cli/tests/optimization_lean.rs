@@ -59,7 +59,7 @@ fn enabled_check_always_emits_and_preserves_previous_runs() {
 #[test]
 fn refusal_emits_a_no_pass_record_but_disabled_mode_does_not() {
     for flags in [vec![], vec!["-optimize", "-tlc"], vec!["-optimize"]] {
-        let spec = SPEC.replace("Inv == x \\in {0, 1}", "Inv == x \\in {0, 1} /\\ tag \\in {\"init\", \"flip\", \"idle\"}");
+        let spec = SPEC.replace("Inv == x \\in {0, 1}", "Inv == x # 2 /\\ tag # \"bad\"");
         let dir = tlx_testkit::TempDir::with_spec("lean-no-pass", &spec, CFG);
         let run = tlx_testkit::tlx_default!()
             .check("ProofOutput.tla")
