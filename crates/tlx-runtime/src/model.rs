@@ -474,6 +474,43 @@ pub trait ProgressMeasure<S>: Sync {
     fn progress(&self, s: &S) -> Result<u32, ModelError>;
 }
 
+/// Maximum number of actions supported by [`TransitionPor`] `u64` bitmasks.
+pub const MAX_POR_ACTIONS: usize = 64;
+
+/// Stubborn action selection returned by [`TransitionPor::select_actions`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PorSelection {
+    /// Bitmask of candidate actions selected for expansion at `s` (`1 << a`).
+    /// `u64::MAX` (masked to `n_actions`) means full expansion (no stubborn reduction).
+    pub stubborn_mask: u64,
+    /// Whether `stubborn_mask` is a strict stubborn reduction requiring the
+    /// GSEA Open/Closed cycle proviso check.
+    pub requires_cycle_proviso: bool,
+}
+
+/// Certified partial-order reduction hooks for BFS stubborn sets, multi-arrival
+/// sleep-set intersection, and the GSEA Open/Closed cycle proviso.
+pub trait TransitionPor<S>: Sync {
+    /// Select a certified stubborn action subset at state `s`.
+    fn select_actions(&self, s: &S) -> Result<PorSelection, ModelError>;
+    /// Certified symmetric independence mask for `action`: bit `b` is 1 iff
+    /// `(action, b)` is certified independent (used for BFS sleep-set propagation).
+    fn independent_with(&self, action: u32) -> u64;
+    /// Whether action indices referenced by [`Self::independent_with`] are
+    /// certified invariant across distinct concrete representatives sharing the
+    /// same `Model::fingerprint` (e.g. certified state projections or
+    /// `G`-invariant actions under Emerson–Jha–Peled orbit POR).
+    ///
+    /// Defaults to `false`: when `Model::coarse_fingerprint()` is `true` and
+    /// this returns `false`, the runtime disables BFS sleep-set propagation
+    /// (keeping stubborn-set reduction and the GSEA cycle proviso active) so an
+    /// un-permuted action bit cannot sleep the sole outgoing transition of a
+    /// differently oriented orbit representative.
+    fn sleep_set_coarse_safe(&self) -> bool {
+        false
+    }
+}
+
 /// The optional capabilities of a model (`Model::caps`): None is "not
 /// supported". The accessors give the defaults of a model without a
 /// capability.
@@ -880,6 +917,14 @@ pub trait Model: Sync {
     /// zero-regress sweep-line frontier stratification and stratum-evictable
     /// fingerprint sets. Defaults to `None` (standard BFS).
     fn progress_measure(&self) -> Option<&dyn ProgressMeasure<Self::State>> {
+        None
+    }
+
+    /// Optional certified partial-order reduction hooks (`TransitionPor`) for
+    /// BFS stubborn sets, multi-arrival sleep-set intersection, and the GSEA
+    /// Open/Closed cycle proviso. Models with `> MAX_POR_ACTIONS` actions return
+    /// `None` (standard BFS).
+    fn transition_por(&self) -> Option<&dyn TransitionPor<Self::State>> {
         None
     }
 

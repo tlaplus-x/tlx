@@ -367,6 +367,9 @@ fn search_memory<'m, M: Model>(
     if let (Some(sl), true) = (&shared.sweepline, on) {
         sl.report_stats(&shared.seen);
     }
+    if let (Some(por), true) = (&shared.por, on) {
+        por.report_stats();
+    }
     on.then(|| {
         shared.budget.sample();
         stats::SearchMem {

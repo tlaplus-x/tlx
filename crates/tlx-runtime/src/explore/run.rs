@@ -19,6 +19,7 @@ use super::frontier::{Frontier, Local};
 use super::history::History;
 use super::levels::Levels;
 use super::order::Order;
+use super::por::PorCoordinator;
 use super::relief::budget_monitor;
 use super::resume::{resume_phase, BaseCounters, Retention};
 use super::safepoint::Safepoint;
@@ -140,18 +141,24 @@ pub(super) fn prepare<'m, M: Model>(
     // (Checkpoints need a way to write the states.)
     let ckpt = opts.checkpoint.clone().filter(|_| model.caps().format.is_some()).map(|c| CkptRun::new(c, nworkers, extra_at_start));
     let store_gc = model.caps().gc;
+    let n_actions = model.action_names().len();
+    let base_reduction_compatible = matches!(from, Start::Init)
+        && observer.is_none()
+        && caps.live_atoms.is_none()
+        && opts.checkpoint.is_none()
+        && !opts.continue_on_violation
+        && !opts.coverage
+        && !model.representative_order()
+        && !model.uses_trace();
+    let por = model
+        .transition_por()
+        .filter(|_| base_reduction_compatible && (1..=crate::model::MAX_POR_ACTIONS).contains(&n_actions))
+        .map(|tp| PorCoordinator::new(tp, n_actions, model.coarse_fingerprint(), opts));
+    // When both `progress_measure()` and `transition_por()` are present,
+    // disable sweep-line so `PorTable` state entries are never evicted mid-run.
     let sweepline = model
         .progress_measure()
-        .filter(|_| {
-            matches!(from, Start::Init)
-                && observer.is_none()
-                && caps.live_atoms.is_none()
-                && opts.checkpoint.is_none()
-                && !opts.continue_on_violation
-                && !opts.coverage
-                && !model.representative_order()
-                && !model.uses_trace()
-        })
+        .filter(|_| por.is_none() && base_reduction_compatible)
         .map(|pm| SweepLine::new(pm, nworkers, caps.format, opts.queue, &opts.spill, store_gc.is_some()));
     let store_gc_guard = store_gc.map(|gc| gc.enter_scope());
     let mut frontier = Frontier::new(nworkers, model.caps().format, opts.queue, &opts.spill);
@@ -175,7 +182,7 @@ pub(super) fn prepare<'m, M: Model>(
         continued: Mutex::new(Vec::new()),
         levels: Levels::new(nworkers),
         order,
-        retention: Retention::new(retain && sweepline.is_none()),
+        retention: Retention::new(retain && sweepline.is_none() && por.is_none()),
         budget: MemBudget::new(opts.maxmem),
         base_generated,
         base_depth,
@@ -202,6 +209,7 @@ pub(super) fn prepare<'m, M: Model>(
         store_gc_in_flight: AtomicBool::new(false),
         store_gc_archive_live: AtomicUsize::new(0),
         sweepline,
+        por,
     };
 
     // Clear prior pressure shrink steps.
@@ -547,5 +555,182 @@ mod tests {
         struct DummyObs;
         impl SearchObserver<u64> for DummyObs {}
         assert!(prepare(&eligible, &base_opts, &Start::Init, false, Some(&DummyObs), now).shared.sweepline.is_none());
+    }
+
+    #[test]
+    fn prepare_gates_por_on_compatible_modes() {
+        struct PorModel {
+            inner: StubModel,
+            actions: Vec<String>,
+            uses_trace: bool,
+            with_progress: bool,
+            coarse_sleep_safe: bool,
+        }
+        impl crate::TransitionPor<u64> for PorModel {
+            fn select_actions(&self, _s: &u64) -> Result<crate::PorSelection, ModelError> {
+                Ok(crate::PorSelection { stubborn_mask: u64::MAX, requires_cycle_proviso: false })
+            }
+            fn independent_with(&self, _action: u32) -> u64 {
+                0
+            }
+            fn sleep_set_coarse_safe(&self) -> bool {
+                self.coarse_sleep_safe
+            }
+        }
+        impl crate::ProgressMeasure<u64> for PorModel {
+            fn progress(&self, s: &u64) -> Result<u32, ModelError> {
+                Ok(*s as u32)
+            }
+        }
+        impl Model for PorModel {
+            type State = u64;
+            crate::model_without_checks!(but coarse_fingerprint);
+            fn init_states(&self, out: &mut dyn FnMut(u64)) -> Result<(), ModelError> {
+                self.inner.init_states(out)
+            }
+            fn successors(&self, s: &u64, out: &mut dyn FnMut(u64, u32) -> bool) -> Result<(), ModelError> {
+                self.inner.successors(s, out)
+            }
+            fn fingerprint(&self, s: &u64) -> u64 {
+                self.inner.fingerprint(s)
+            }
+            fn coarse_fingerprint(&self) -> bool {
+                self.inner.coarse_fingerprint()
+            }
+            fn representative_order(&self) -> bool {
+                self.inner.representative_order()
+            }
+            fn uses_trace(&self) -> bool {
+                self.uses_trace
+            }
+            fn check_invariants(&self, s: &u64) -> Result<Option<usize>, ModelError> {
+                self.inner.check_invariants(s)
+            }
+            fn invariant_names(&self) -> &[String] {
+                self.inner.invariant_names()
+            }
+            fn action_names(&self) -> &[String] {
+                &self.actions
+            }
+            fn render(&self, s: &u64) -> String {
+                self.inner.render(s)
+            }
+            fn caps(&self) -> crate::Caps<'_, u64> {
+                self.inner.caps()
+            }
+            fn progress_measure(&self) -> Option<&dyn crate::ProgressMeasure<u64>> {
+                self.with_progress.then_some(self as _)
+            }
+            fn transition_por(&self) -> Option<&dyn crate::TransitionPor<u64>> {
+                Some(self)
+            }
+        }
+
+        let mk_actions = |n: usize| (0..n).map(|i| format!("A{i}")).collect::<Vec<_>>();
+        let now = Instant::now();
+        let base_opts = Options { workers: 4, fp: crate::FpConfig::fixed(64), ..Default::default() };
+
+        // Plain model without transition_por allocates no PorCoordinator.
+        let plain = StubModel::plain(false, false);
+        assert!(prepare(&plain, &base_opts, &Start::Init, false, None, now).shared.por.is_none());
+
+        // Eligible model (including certified equivariant symmetry: coarse=true, rep_order=false)
+        // activates POR, disables retention, disables sweep-line when both are present, and
+        // disables coarse sleep-set propagation by default unless `sleep_set_coarse_safe()` is true.
+        let eligible = PorModel {
+            inner: StubModel::plain(true, false),
+            actions: mk_actions(4),
+            uses_trace: false,
+            with_progress: true,
+            coarse_sleep_safe: false,
+        };
+        let run = prepare(&eligible, &base_opts, &Start::Init, true, None, now);
+        assert!(run.shared.por.is_some());
+        assert!(run.shared.por.as_ref().unwrap().allocated_bytes() > 0);
+        assert!(!run.shared.por.as_ref().unwrap().sleep_enabled(), "coarse fingerprint must disable sleep sets by default");
+        assert!(run.shared.sweepline.is_none(), "POR must disable sweep-line so PorTable is never evicted mid-run");
+        assert!(!run.archiving, "POR must disable layout-miss archive retention");
+
+        let coarse_opt_in = PorModel { coarse_sleep_safe: true, ..eligible };
+        let run_opt_in = prepare(&coarse_opt_in, &base_opts, &Start::Init, false, None, now);
+        assert!(run_opt_in.shared.por.as_ref().unwrap().sleep_enabled(), "explicit sleep_set_coarse_safe opts into coarse sleep sets");
+
+        // Boundary action counts: 0 and 65 bypass POR; 64 activates POR with u64::MAX mask.
+        let zero_act = PorModel {
+            inner: StubModel::plain(false, false),
+            actions: mk_actions(0),
+            uses_trace: false,
+            with_progress: false,
+            coarse_sleep_safe: false,
+        };
+        assert!(prepare(&zero_act, &base_opts, &Start::Init, false, None, now).shared.por.is_none());
+
+        let max_act = PorModel {
+            inner: StubModel::plain(false, false),
+            actions: mk_actions(64),
+            uses_trace: false,
+            with_progress: false,
+            coarse_sleep_safe: false,
+        };
+        let run64 = prepare(&max_act, &base_opts, &Start::Init, false, None, now);
+        assert_eq!(run64.shared.por.as_ref().map(|p| p.full_mask()), Some(u64::MAX));
+        assert!(run64.shared.por.as_ref().unwrap().sleep_enabled(), "exact fingerprint enables sleep sets");
+
+        let over_act = PorModel {
+            inner: StubModel::plain(false, false),
+            actions: mk_actions(65),
+            uses_trace: false,
+            with_progress: false,
+            coarse_sleep_safe: false,
+        };
+        assert!(prepare(&over_act, &base_opts, &Start::Init, false, None, now).shared.por.is_none());
+
+        // Incompatible options / capabilities bypass POR cleanly.
+        let eligible = PorModel {
+            inner: StubModel::plain(true, false),
+            actions: mk_actions(4),
+            uses_trace: false,
+            with_progress: true,
+            coarse_sleep_safe: false,
+        };
+        let cont_opts = Options { continue_on_violation: true, ..base_opts.clone() };
+        assert!(prepare(&eligible, &cont_opts, &Start::Init, false, None, now).shared.por.is_none());
+
+        let cov_opts = Options { coverage: true, ..base_opts.clone() };
+        assert!(prepare(&eligible, &cov_opts, &Start::Init, false, None, now).shared.por.is_none());
+
+        let ckpt_opts = Options { checkpoint: Some(crate::Checkpointer::new(crate::CheckpointConfig::default())), ..base_opts.clone() };
+        assert!(prepare(&eligible, &ckpt_opts, &Start::Init, false, None, now).shared.por.is_none());
+
+        let rep = PorModel {
+            inner: StubModel::plain(true, true),
+            actions: mk_actions(4),
+            uses_trace: false,
+            with_progress: false,
+            coarse_sleep_safe: false,
+        };
+        assert!(prepare(&rep, &base_opts, &Start::Init, false, None, now).shared.por.is_none());
+
+        let live = PorModel {
+            inner: StubModel { coarse: false, rep_order: false, has_live: true, record_live_graph: true, live_effects: false },
+            actions: mk_actions(4),
+            uses_trace: false,
+            with_progress: false,
+            coarse_sleep_safe: false,
+        };
+        assert!(prepare(&live, &base_opts, &Start::Init, false, None, now).shared.por.is_none());
+
+        let trace_m = PorModel {
+            inner: StubModel::plain(false, false),
+            actions: mk_actions(4),
+            uses_trace: true,
+            with_progress: false,
+            coarse_sleep_safe: false,
+        };
+        assert!(prepare(&trace_m, &base_opts, &Start::Init, false, None, now).shared.por.is_none());
+
+        struct DummyObs;
+        impl SearchObserver<u64> for DummyObs {}
+        assert!(prepare(&eligible, &base_opts, &Start::Init, false, Some(&DummyObs), now).shared.por.is_none());
     }
 }

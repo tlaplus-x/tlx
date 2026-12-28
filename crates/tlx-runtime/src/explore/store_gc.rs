@@ -16,10 +16,45 @@ use std::time::Instant;
 
 use super::frontier::Local;
 use super::resume::Pre;
-use super::{Outcome, Shared, StoreGcInFlightGuard, UnarchivedState, NO_PARENT};
-use crate::model::{GcResult, Model, ModelError, StoreGc};
+use super::{Outcome, Shared, StoreGcInFlightGuard, TransientFallbackGuard, UnarchivedState, NO_PARENT};
+use crate::model::{GcResult, Model, ModelError, StoreGc, StoreGcRetry};
 use crate::queue::codec::XorPrev;
 use crate::queue::{SegCache, StateRef};
+
+/// Retry a value-store-allocating operation across [`StoreGcRetry::STAGES`],
+/// invoking `collect(force_drop_archive)` before each retry stage and enabling
+/// [`TransientFallbackGuard`] on stages that request transient fallback.
+///
+/// Returning `false` from `collect` stops retrying and returns the last
+/// `StoreFull` error without latching [`StoreGc::mark_full`], letting each
+/// caller define root marking and the meaning of an interrupted or failed
+/// collection.
+pub(crate) fn retry_store_gc<S, T>(
+    gc: Option<&dyn StoreGc<S>>,
+    mut op: impl FnMut() -> Result<T, ModelError>,
+    mut collect: impl FnMut(bool) -> bool,
+) -> Result<T, ModelError> {
+    match op() {
+        Err(mut last) if last.is_store_full() => {
+            let Some(gc) = gc else {
+                return Err(last);
+            };
+            for stage in StoreGcRetry::STAGES {
+                if !collect(stage.force_drop_archive) {
+                    return Err(last);
+                }
+                let _fb = stage.transient_fallback.then(|| TransientFallbackGuard::enter(gc));
+                match op() {
+                    Err(e) if e.is_store_full() => last = e,
+                    other => return other,
+                }
+            }
+            gc.mark_full();
+            Err(last)
+        }
+        other => other,
+    }
+}
 
 impl<M: Model> Shared<'_, M> {
     /// The archive-eviction decision shared by every collection: a full store,

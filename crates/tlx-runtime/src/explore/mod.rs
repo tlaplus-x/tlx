@@ -36,6 +36,7 @@ mod observer;
 mod order;
 mod periodic;
 mod pipe;
+mod por;
 mod relief;
 mod resume;
 mod run;
@@ -76,6 +77,7 @@ pub use self::edges::{
 };
 pub use self::observer::{ExpandedBatch, SearchObserver};
 pub use self::resume::{ResumePoint, TranscodeError};
+pub(crate) use self::store_gc::retry_store_gc;
 
 /// Per-source-state liveness memo shared across outgoing steps (`action_in`,
 /// `rejected_action_in`, `action_staged_in`) and `state_in` on one expanded
@@ -552,6 +554,9 @@ struct Shared<'m, M: Model> {
     /// Zero-regress sweep-line frontier coordinator, active only when
     /// `Model::progress_measure()` is present and compatible with the run.
     sweepline: Option<sweepline::SweepLine<'m, M::State>>,
+    /// Partial-order reduction coordinator, active only when
+    /// `Model::transition_por()` is present and compatible with the run.
+    por: Option<por::PorCoordinator<'m, M::State>>,
 }
 
 /// Scoped guard marking `Shared::store_gc_in_flight` active across a safepoint
@@ -1232,6 +1237,9 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
                     // shows in `TLCGet("queue")`).
                     let t = s.clone();
                     shared.note_path(lr, 1, &s, None, None);
+                    if let Some(por) = &shared.por {
+                        por.record_init(fp);
+                    }
                     seed.push_new(Task { state: s, log: lr, depth: 1 }, fp);
                     if let Some(o) = observer {
                         o.on_new_state(&t, fp, 1, None);
@@ -1353,7 +1361,7 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
 }
 
 /// Evaluate `atoms.init_tableau(t)` on a newly admitted initial state during
-/// `init_phase`, delegating `StoreFull` retries to `liveness::retry_store_gc`
+/// `init_phase`, delegating `StoreFull` retries to `store_gc::retry_store_gc`
 /// while keeping `t` rooted across exclusive value-store collections.
 fn init_tableau_gc<M: Model>(
     shared: &Shared<'_, M>,
@@ -1362,7 +1370,7 @@ fn init_tableau_gc<M: Model>(
     t: &M::State,
     io_err: &mut Option<String>,
 ) -> Result<(), ModelError> {
-    crate::liveness::retry_store_gc(
+    retry_store_gc(
         shared.store_gc,
         || atoms.init_tableau(t),
         |force_drop| match shared.gc_store_exclusive(seed, &[t], force_drop) {
