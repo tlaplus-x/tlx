@@ -1094,6 +1094,67 @@ class FetchDepsScript(Layout):
                          "the partial body must not become the final file")
         self.assertIn("failed or empty download", result.stderr)
 
+    def test_private_dest_requires_tests_only_and_rejects_shared_store(self):
+        root = self.main
+        script = self.checkout(root)
+        private = os.path.join(self.tmp.name, "private-dest")
+        env, _ = self.fake_path()
+        env = {**os.environ, **env, **self.pin_envs()}
+        no_tests_only = subprocess.run(["bash", script, "--dest", private], cwd=root,
+                                       capture_output=True, text=True, env=env)
+        self.assertEqual(no_tests_only.returncode, 2)
+        self.assertIn("--dest requires --tests-only", no_tests_only.stderr)
+        for bad in (os.path.join(root, "third_party"), os.path.join(root, "third_party", "nested")):
+            shared_dest = subprocess.run(["bash", script, "--tests-only", "--dest", bad], cwd=root,
+                                         capture_output=True, text=True, env=env)
+            self.assertEqual(shared_dest.returncode, 2)
+            self.assertIn("third_party/", shared_dest.stderr)
+
+    def test_private_dest_with_seed_from_refuses_drifted_community_and_fetches_missing(self):
+        root = self.main
+        script = self.checkout(root)
+        seed = os.path.join(self.tmp.name, "seed")
+        os.makedirs(os.path.join(seed, "community"))
+        os.makedirs(os.path.join(seed, "tlapm", "library"))
+        os.makedirs(os.path.join(seed, "apalache"))
+        with open(os.path.join(seed, "tla2tools.jar"), "wb") as out:
+            out.write(self.jar)
+        with open(os.path.join(seed, "tlapm", "library", "TLAPS.tla"), "w") as out:
+            out.write("---- MODULE TLAPS ----\n====\n")
+        for mod in ("Apalache.tla", "Variants.tla"):
+            with open(os.path.join(seed, "apalache", mod), "w") as out:
+                out.write(f"---- MODULE {mod[:-4]} ----\n====\n")
+        # 1) Drifted seeded modules.jar must be refused before publication.
+        with open(os.path.join(seed, "community", "modules.jar"), "wb") as out:
+            out.write(self.community[:200])
+        private_bad = os.path.join(self.tmp.name, "dest-bad")
+        env, log = self.fake_path()
+        full_env = {**os.environ, **env, **self.pin_envs()}
+        bad = subprocess.run(["bash", script, "--tests-only", "--dest", private_bad, "--seed-from", seed],
+                             cwd=root, capture_output=True, text=True, env=full_env)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("refusing the bytes served by", bad.stderr)
+        self.assertFalse(os.path.exists(os.path.join(private_bad, "community")))
+        # 2) Valid seed (with Option.tla absent) reuses seeds and downloads only Option.tla; relative paths work.
+        with open(os.path.join(seed, "community", "modules.jar"), "wb") as out:
+            out.write(self.community)
+        before_seed = snapshot(seed)
+        if os.path.exists(log):
+            os.unlink(log)
+        ok = subprocess.run(["bash", script, "--tests-only", "--dest", "dest-ok", "--seed-from", "seed"],
+                            cwd=self.tmp.name, capture_output=True, text=True, env=full_env)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        dest_ok = os.path.join(self.tmp.name, "dest-ok")
+        self.assertEqual(snapshot(seed), before_seed, "seed directory must stay read-only")
+        self.assertEqual(snapshot(dest_ok)["community/modules.jar"], self.community)
+        self.assertTrue(os.path.isfile(os.path.join(dest_ok, "tlapm", "library", "TLAPS.tla")))
+        self.assertEqual(sorted(os.listdir(os.path.join(dest_ok, "apalache"))),
+                         ["Apalache.tla", "Option.tla", "Variants.tla"])
+        with open(log) as f:
+            curl_lines = [l for l in f.read().splitlines() if "/curl " in l]
+        self.assertEqual(len(curl_lines), 1, curl_lines)
+        self.assertIn("Option.tla", curl_lines[0])
+
 
 if __name__ == "__main__":
     unittest.main()

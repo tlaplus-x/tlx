@@ -5,6 +5,7 @@ harness upload, detached remote job start/output stream, and required or
 best-effort result copies.  All shell-script text is produced by pure helpers
 here so providers and tests share one definition.
 """
+import concurrent.futures
 import contextlib
 import hashlib
 import json
@@ -16,18 +17,22 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 
 import dependencies
 from tlxlib import ROOT, fmt_secs
 from harness.git import run as run_git
+from harness.process import capture as capture_proc
 from cloud.config import (
-    BENCH_THIRD_PARTY_FILTER, InfraError, ORACLE_FILES, RSPROXY, THIRD_PARTY_FILTER,
+    BENCH_THIRD_PARTY_FILTER, InfraError, ORACLE_FILES, RSPROXY, RUST_MIRRORS, THIRD_PARTY_FILTER,
     TRIPLES, log, warning,
 )
 from cloud.receipt import BENCH_BINS, HEAD_BINARY
-from cloud.transport import RESULT_TRANSFER_RETRY_SECS, RetryClock, copy_back
+from cloud.transport import (
+    NETWORK_RETRY_SECS, RESULT_TRANSFER_RETRY_SECS, RetryClock, copy_back, network_deadline,
+)
 
 
 
@@ -37,23 +42,39 @@ ENV_FILE = "~/tlx-env.sh"   # sourced before verify.py runs
 
 
 RUSTUP_UPSTREAM = "https://sh.rustup.rs"
+CURL_TIMEOUT_FLAGS = "--connect-timeout 15 --max-time 60"
+RUSTUP_KILL_GRACE_SECS = 10
+RUSTUP_MIRROR_ATTEMPT_SECS = 90
+RUSTUP_UPSTREAM_ATTEMPT_SECS = 240
+assert (
+    len(RUST_MIRRORS) * (RUSTUP_MIRROR_ATTEMPT_SECS + RUSTUP_KILL_GRACE_SECS)
+    + RUSTUP_UPSTREAM_ATTEMPT_SECS + RUSTUP_KILL_GRACE_SECS
+    <= NETWORK_RETRY_SECS
+)
+GIT_SEED_ATTEMPT_SECS = 90
+GIT_CHUNK_BYTES = 1 << 20
+GIT_CHUNK_WORKERS = 8
+GIT_CHUNK_ATTEMPTS = 3
+SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
 
 def rust_script(source, toolchain, arch, tarball=None):
     """Remote shell installing Rust `toolchain` and writing ~/tlx-env.sh.
     source: 'upstream' (rustup from static.rust-lang.org), 'mirror' (rustup
-    through rsproxy.cn, falling back to upstream when the mirror serves nothing
-    usable), 'upload' (the standalone tarball `tarball`, already copied to ~,
-    installed without rustup).
+    through ordered China mainland mirrors, falling back to upstream when every
+    mirror fails or times out), 'upload' (the standalone tarball `tarball`,
+    already copied to ~, installed without rustup).
 
-    A mirror answer that is empty (rsproxy.cn served 0 bytes) reads as success
-    to `curl | sh` and installs nothing, so the download is written to a file
-    and required to be non-empty first; a failed or empty mirror install falls
-    back to upstream, writing the upstream environment to ~/tlx-env.sh so no
-    later rustup call revisits the broken mirror (2026-11-28). The components
-    of rust-toolchain.toml come with the toolchain, so that the first cargo run
-    does not have to fetch them (rustup auto-installs missing components of the
-    pinned toolchain, which would stall the verification mid-run)."""
+    A mirror answer that is empty (e.g. 0 bytes) reads as success to
+    `curl | sh` and installs nothing, so the download is written to a file and
+    required to be non-empty first; each mirror attempt (curl + installer
+    together) is bounded by timeout(1) so all mirrors plus the upstream
+    fallback fit strictly inside `NETWORK_RETRY_SECS`, writing only the winning
+    environment to ~/tlx-env.sh so no later rustup call revisits a broken
+    mirror. The components of rust-toolchain.toml come with the toolchain, so
+    that the first cargo run does not have to fetch them (rustup auto-installs
+    missing components of the pinned toolchain, which would stall the
+    verification mid-run)."""
     if source == "upload":
         name = os.path.basename(tarball)
         d = name[:-len(".tar.xz")]
@@ -66,35 +87,52 @@ def rust_script(source, toolchain, arch, tarball=None):
         raise ValueError(f"unknown Rust source {source!r}")
     install = ("-y -q --profile minimal --default-toolchain " + toolchain
                + " -c rustfmt -c clippy")
-    # (The `&&` list is an if/condition position under `set -e`: a failed
-    # download stops the script instead of being masked by the pipeline's last
-    # command.)
-    upstream = (f'curl -sSfL {RUSTUP_UPSTREAM} -o "$init" && [ -s "$init" ]'
-                f' && sh "$init" {install} >/dev/null 2>&1')
-    s = ["set -e"]
-    if source == "mirror":
-        exports = (f"export RUSTUP_DIST_SERVER={RSPROXY['dist']} "
-                   f"RUSTUP_UPDATE_ROOT={RSPROXY['update_root']}")
-        s += [f"mirror_exports={shlex.quote(exports)}",
-              'eval "$mirror_exports"']
-    s += ['init=$(mktemp)']
+    s = ["set -e",
+         "init=$(mktemp)",
+         "errlog=$(mktemp)",
+         "trap 'rm -f \"$init\" \"$errlog\"' EXIT"]
     if source == "upstream":
-        s += [upstream]
+        s += [f'if ! (curl -sSfL {CURL_TIMEOUT_FLAGS} {RUSTUP_UPSTREAM} -o "$init" 2>"$errlog"'
+              f' && [ -s "$init" ] && sh "$init" {install} >>"$errlog" 2>&1); then',
+              '  tail -n 40 "$errlog" >&2',
+              "  exit 1",
+              "fi"]
     else:
-        s += [f'if curl -sSfL {RSPROXY["rustup_init"]} -o "$init" && [ -s "$init" ]'
-              f' && sh "$init" {install} >/dev/null 2>&1; then',
-              '  env_exports="$mirror_exports"',
+        inner = (f'curl -sSfL {CURL_TIMEOUT_FLAGS} "$1" -o "$2" 2>"$3"'
+                 f' && [ -s "$2" ]'
+                 f' && sh "$2" {install} >>"$3" 2>&1')
+        s += ["try_rustup() {",
+              '  url="$1"; dist="$2"; root="$3"; limit="$4"',
+              '  rm -f "$init"',
+              '  if [ -n "$dist" ]; then',
+              '    export RUSTUP_DIST_SERVER="$dist" RUSTUP_UPDATE_ROOT="$root"',
+              '    cand_exports="export RUSTUP_DIST_SERVER=$dist RUSTUP_UPDATE_ROOT=$root"',
+              "  else",
+              "    unset RUSTUP_DIST_SERVER RUSTUP_UPDATE_ROOT",
+              "    cand_exports=''",
+              "  fi",
+              f'  if timeout --signal=TERM --kill-after={RUSTUP_KILL_GRACE_SECS} "$limit"'
+              f' sh -c {shlex.quote(inner)} _ "$url" "$init" "$errlog"; then',
+              '    env_exports="$cand_exports"',
+              "    return 0",
+              "  fi",
+              '  rm -rf "$HOME/.rustup/tmp"',
+              '  echo "WARNING (not a stop condition): $url failed or timed out; trying next Rust source" >&2',
+              "  return 1",
+              "}"]
+        attempts = [
+            f"try_rustup {shlex.quote(m['rustup_init'])} {shlex.quote(m['dist'])} {shlex.quote(m['update_root'])} {RUSTUP_MIRROR_ATTEMPT_SECS}"
+            for m in RUST_MIRRORS
+        ] + [f"try_rustup {shlex.quote(RUSTUP_UPSTREAM)} '' '' {RUSTUP_UPSTREAM_ATTEMPT_SECS}"]
+        s += ["if " + " || ".join(attempts) + "; then",
+              "  :",
               "else",
-              "  echo " + shlex.quote(f"WARNING (not a stop condition): {RSPROXY['rustup_init']} "
-                                    f"failed or served an empty file; installing Rust from {RUSTUP_UPSTREAM}") + " >&2",
-              "  unset RUSTUP_DIST_SERVER RUSTUP_UPDATE_ROOT",
-              "  env_exports=''",
-              "  " + upstream,
+              '  tail -n 40 "$errlog" >&2',
+              "  exit 1",
               "fi"]
     # (Only the source that installed the toolchain goes into the environment
-    # file; a fallback must not leave the broken mirror to a later rustup.)
-    s += ["rm -f \"$init\"",
-          f": > {ENV_FILE}",
+    # file; a fallback must not leave a broken mirror to a later rustup.)
+    s += [f": > {ENV_FILE}",
           f"if [ -n \"${{env_exports:-}}\" ]; then printf '%s\\n' \"$env_exports\" >> {ENV_FILE}; fi",
           f"echo '. ~/.cargo/env' >> {ENV_FILE}",
           f". {ENV_FILE} && rustc --version"]
@@ -239,9 +277,10 @@ def run_bg(fn, name, errors, timings):
 def checked(m, cmd, name, **kw):
     p = m.run(cmd, ssh_step=name, **{"capture_output": True, "text": True, **kw})
     if p.returncode != 0:
-        raise InfraError(f"{name} (exit {p.returncode}): {(p.stdout + p.stderr)[-800:]}"
+        out = (p.stdout or "") + (p.stderr or "")
+        raise InfraError(f"{name} (exit {p.returncode}): {out[-800:]}"
                          + (f"\n{p.ssh_diagnosis}" if hasattr(p, "ssh_diagnosis") else ""))
-    return p.stdout.strip().splitlines()[-1] if p.stdout.strip() else None
+    return p.stdout.strip().splitlines()[-1] if p.stdout and p.stdout.strip() else None
 
 
 def fetch_rust_tarball(toolchain, arch):
@@ -294,24 +333,29 @@ def harness_files(root=ROOT):
     return sorted(files)
 
 
-def remote_third_party_script():
+def remote_third_party_script(tests_only=False):
     """Remote shell installing the pinned third_party/ store from its upstream pins.
 
     The checkout and harness overlay of this tree are already in ~/tlx; the
     script fetches the pinned Examples, tools and external corpora itself from
     GitHub over the instance's datacenter ingress instead of uploading the
-    multi-gigabyte local store over the coordinator's slow outbound link."""
+    multi-gigabyte local store over the coordinator's slow outbound link. When
+    `tests_only` is True (non-corpus suites such as `build`, `cargo-test*`,
+    `spectest*`, `tlcsuite`, or `fuzz*`), omit `Examples` and external corpora."""
+    if tests_only:
+        return "set -e\ncd ~/tlx\nbash scripts/fetch-deps.sh --tests-only\n"
     return ("set -e\ncd ~/tlx\nbash scripts/fetch-deps.sh\n"
             "python3 scripts/fetch-external.py\n")
 
 
-def local_third_party_problems(root=ROOT):
+def local_third_party_problems(root=ROOT, tests_only=False):
     """Why the local third_party/ store cannot seed the remote fallback; [] if valid.
 
     Checks every pinned baseline the store must own (Examples, the TLC oracle and
     CommunityModules jars, the Apalache/tlapm/community module directories) and
-    the pinned external corpora of corpus/external.json. A partial or drifted
-    store is refused before any bytes are copied so an automatic fallback never
+    the pinned external corpora of corpus/external.json (skipping Examples and
+    external corpora when `tests_only` is True). A partial or drifted store is
+    refused before any bytes are copied so an automatic fallback never
     publishes stale files over a verified remote tree."""
     tp = os.path.realpath(os.path.join(root, "third_party"))
     if not os.path.isdir(tp):
@@ -324,7 +368,8 @@ def local_third_party_problems(root=ROOT):
         except (SystemExit, OSError) as e:
             problems.append(f"{label}: {str(e)}")
 
-    verified("Examples", os.path.join(tp, "Examples"), dependencies.verify_examples)
+    if not tests_only:
+        verified("Examples", os.path.join(tp, "Examples"), dependencies.verify_examples)
     verified("tla2tools.jar", os.path.join(tp, "tla2tools.jar"), dependencies.verify_tla2tools)
     verified("community/modules.jar", os.path.join(tp, "community", "modules.jar"),
              dependencies.verify_community_modules)
@@ -340,6 +385,8 @@ def local_third_party_problems(root=ROOT):
     library = os.path.join(tp, "tlapm", "library")
     if not os.path.isdir(library) or not has_tla(library):
         problems.append("missing required corpus modules under tlapm/library/")
+    if tests_only:
+        return problems
     manifest_path = os.path.join(root, "corpus", "external.json")
     try:
         with open(manifest_path, encoding="utf-8") as source:
@@ -415,8 +462,365 @@ def seed_tla2tools(m, sha, timings, root=ROOT):
     return True
 
 
+def remote_origin_url(root=ROOT):
+    """Public credential-free HTTP(S) fetch URL of `origin`, or None."""
+    p = run_git("remote", "get-url", "origin", cwd=root, check=False)
+    if p.returncode != 0:
+        return None
+    url = (p.stdout or "").strip()
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("https", "http") or not parsed.netloc or parsed.username or parsed.password:
+        return None
+    return url
+
+
+def commit_on_origin(sha, root=ROOT):
+    """Whether `sha` is reachable from a local `origin/*` tracking branch."""
+    if not SHA_RE.fullmatch(sha):
+        return False
+    p = run_git("branch", "-r", "--list", "origin/*", "--contains", sha, cwd=root, check=False)
+    return p.returncode == 0 and bool((p.stdout or "").strip())
+
+
+def origin_merge_base(sha, root=ROOT):
+    """Nearest ancestor of `sha` on `origin/main` or `origin/HEAD`, or None."""
+    if not SHA_RE.fullmatch(sha):
+        return None
+    for ref in ("origin/main", "origin/HEAD"):
+        p = run_git("merge-base", sha, ref, cwd=root, check=False)
+        base = (p.stdout or "").strip() if p.returncode == 0 else ""
+        if SHA_RE.fullmatch(base):
+            return base
+    return None
+
+
+def build_shallow_repo_tar(refspecs, root=ROOT):
+    """Build a shallow bare-repo tar containing only the commits in `refspecs`.
+
+    Returns `(tar_bytes, sha256_hex)`. Keeping only depth-1 snapshots shrinks
+    transfer size from full repo history to the target commit(s) while
+    preserving exact commit SHAs for `verify.py` / `git worktree`.
+    """
+    entries = [spec.split(":", 1) for spec in refspecs]
+    by_sha = {}
+    for target_sha, ref in entries:
+        by_sha.setdefault(target_sha, []).append(ref)
+    with tempfile.TemporaryDirectory(prefix="tlx-shallow-seed-") as tmp:
+        bare = os.path.join(tmp, "seed.git")
+        run_git("init", "--bare", "-q", bare, cwd=tmp, check=True)
+        src = "file://" + os.path.realpath(root)
+        for target_sha, refs in by_sha.items():
+            run_git("-C", bare, "fetch", "-q", "--no-tags", "--depth=1", src, target_sha, cwd=tmp, check=True)
+            for ref in refs:
+                run_git("-C", bare, "update-ref", ref, "FETCH_HEAD", cwd=tmp, check=True)
+        tar_path = os.path.join(tmp, "seed.tar")
+        subprocess.run(["tar", "-cf", tar_path, "-C", bare, "."], check=True)
+        with open(tar_path, "rb") as f:
+            data = f.read()
+    return data, hashlib.sha256(data).hexdigest()
+
+
+def _remaining_budget(deadline, what):
+    """Seconds remaining until monotonic `deadline` (or NETWORK_RETRY_SECS when None)."""
+    if deadline is None:
+        return NETWORK_RETRY_SECS
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise InfraError(f"{what}: deadline expired before starting")
+    return left
+
+
+def _upload_chunked_tar(m, data, subdir, tar_name, step_prefix, deadline=None):
+    """Upload `data` to `~/<subdir>/<tar_name>` via parallel retriable 1 MiB SSH chunks.
+
+    Returns `(digest, chunk_count)` after verifying the reassembled file's
+    SHA-256 on the remote host. Over high-RTT, packet-loss cross-border links
+    (e.g. US -> China mainland), splitting across concurrent SSH channels
+    multiplies aggregate throughput and retries only individual dropped chunks.
+    """
+    _remaining_budget(deadline, f"{step_prefix} upload")
+    digest = hashlib.sha256(data).hexdigest()
+    chunks = [data[i:i + GIT_CHUNK_BYTES] for i in range(0, len(data), GIT_CHUNK_BYTES)] or [b""]
+    qsub = shlex.quote(subdir)
+    qtar = shlex.quote(tar_name)
+    m.ssh(f'rm -rf "$HOME"/{qsub} && mkdir -p "$HOME"/{qsub}', step=f"prepare {step_prefix} dir", deadline=deadline)
+
+    def send_chunk(idx, payload):
+        remote_cmd = f'cat > "$HOME"/{qsub}/{idx:04d}.part'
+        last_err = ""
+        for attempt in range(1, GIT_CHUNK_ATTEMPTS + 1):
+            if deadline is not None:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise InfraError(f"{step_prefix} upload deadline expired")
+                chunk_timeout = min(180, left)
+            else:
+                chunk_timeout = 180
+            try:
+                p = m.run(m.ssh_cmd() + [remote_cmd], ssh_step=f"{step_prefix} {idx + 1}/{len(chunks)}",
+                          ssh_deadline=deadline, input=payload, capture_output=True, timeout=chunk_timeout)
+            except subprocess.TimeoutExpired:
+                last_err = f"chunk {idx + 1}/{len(chunks)} attempt {attempt} timed out"
+                continue
+            if p.returncode == 0:
+                return
+            stderr = p.stderr.decode(errors="replace") if isinstance(p.stderr, bytes) else (p.stderr or "")
+            last_err = f"chunk {idx + 1}/{len(chunks)} attempt {attempt} exit {p.returncode}: {stderr[-300:]}"
+        raise InfraError(f"{step_prefix} upload failed: {last_err}")
+
+    workers = min(GIT_CHUNK_WORKERS, len(chunks))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [pool.submit(send_chunk, i, chunk) for i, chunk in enumerate(chunks)]
+        for fut in futs:
+            fut.result()
+
+    m.ssh(
+        "set -e\n"
+        f'cat "$HOME"/{qsub}/*.part > "$HOME"/{qsub}/{qtar}\n'
+        f'printf "%s  %s/%s/%s\\n" {shlex.quote(digest)} "$HOME" {qsub} {qtar} | sha256sum -c - >/dev/null\n',
+        step=f"verify {step_prefix} archive",
+        deadline=deadline,
+    )
+    return digest, len(chunks)
+
+
+def upload_shallow_git(m, refspecs, timings, root=ROOT):
+    """Upload a shallow bare-repo tar via parallel retriable 1 MiB SSH chunks."""
+    t0 = time.time()
+    deadline = network_deadline(getattr(m, "dead_at", None))
+    _remaining_budget(deadline, "git shallow upload")
+    data, _ = build_shallow_repo_tar(refspecs, root=root)
+    _, nchunks = _upload_chunked_tar(m, data, "tlx-seed", "seed.tar", "git chunk", deadline=deadline)
+    verify_shas = sorted({spec.split(":", 1)[0] for spec in refspecs})
+    verify_cmds = " && ".join(
+        f'[ "$(git -C ~/tlx rev-parse --verify {shlex.quote(s)}^{{commit}})" = {shlex.quote(s)} ]'
+        for s in verify_shas
+    )
+    m.ssh(
+        "set -e\n"
+        "rm -rf ~/tlx/.git && mkdir -p ~/tlx/.git\n"
+        "tar -xf ~/tlx-seed/seed.tar -C ~/tlx/.git\n"
+        "git -C ~/tlx config --bool core.bare false\n"
+        "git -C ~/tlx config receive.denyCurrentBranch ignore\n"
+        f"{verify_cmds}\n"
+        "rm -rf ~/tlx-seed\n",
+        step="unpack shallow git repo",
+        deadline=deadline,
+    )
+    elapsed = time.time() - t0
+    timings["git upload"] = elapsed
+    log(f"git shallow upload done ({fmt_secs(elapsed)}; {len(data) / 1048576:.1f} MiB in {nchunks} chunks)")
+
+
+def _tests_only_cache_key(root=ROOT):
+    """Cache key over the pinned CommunityModules digest and shared installer recipe."""
+    pin = dependencies.declared_pin(dependencies.COMMUNITY_MODULES_PIN,
+                                    dependencies.COMMUNITY_PIN_OVERRIDE_ENV)
+    h = hashlib.sha256()
+    h.update(pin["sha256"].encode())
+    with open(os.path.join(root, "scripts", "fetch-deps.sh"), "rb") as f:
+        h.update(b"\0fetch-deps.sh\0")
+        h.update(f.read())
+    return h.hexdigest()[:16]
+
+
+def build_tests_only_third_party_tar(root=ROOT, cache_dir=None, deadline=None):
+    """Build (and cache) a tar of tests-only third_party modules for mainland upload.
+
+    Delegates downloading, verification, empty-download rejection and extraction
+    to the single shared installer (`scripts/fetch-deps.sh --tests-only --dest`,
+    with optional read-only `--seed-from <root>/third_party`), then archives
+    `community/`, `tlapm/library/`, and `apalache/` (~5.4 MiB). `tla2tools.jar`
+    is copied from `tests/deps/tla2tools.jar` on the instance. Never mutates
+    `root/third_party/` (HARNESS-15), bounds the installer and its child process
+    group to `deadline` (HARNESS-08), and invalidates cached archives whenever
+    the CommunityModules pin or `scripts/fetch-deps.sh` changes (CODE-08).
+    """
+    _remaining_budget(deadline, "tests-only third_party staging")
+    key = _tests_only_cache_key(root=root)
+    cache_root = cache_dir or os.path.expanduser("~/.cache/tlx-cloud")
+    cache_path = os.path.join(cache_root, f"tests-only-tp-{key}.tar")
+    if os.path.isfile(cache_path):
+        with open(cache_path, "rb") as f:
+            return f.read()
+    os.makedirs(cache_root, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="tlx-tp-stage-") as tmp:
+        stage = os.path.join(tmp, "tp")
+        cmd = ["bash", os.path.join(root, "scripts", "fetch-deps.sh"), "--tests-only", "--dest", stage]
+        local_tp = os.path.realpath(os.path.join(root, "third_party"))
+        if os.path.isdir(local_tp):
+            cmd += ["--seed-from", local_tp]
+        fetch_timeout = _remaining_budget(deadline, "fetch-deps.sh --tests-only")
+        try:
+            p = capture_proc(cmd, timeout=fetch_timeout, cwd=root, start_new_session=True)
+        except subprocess.TimeoutExpired as e:
+            raise InfraError(f"fetch-deps.sh --tests-only timed out after {fmt_secs(fetch_timeout)}") from e
+        if p.returncode != 0:
+            detail = ((p.stdout or "") + (p.stderr or "")).strip()[-800:]
+            raise InfraError(f"fetch-deps.sh --tests-only failed (exit {p.returncode}): {detail}")
+        tar_timeout = _remaining_budget(deadline, "tar tests-only third_party")
+        part = f"{cache_path}.{os.getpid()}.part"
+        try:
+            tar_p = capture_proc(["tar", "-cf", part, "-C", stage, "community", "tlapm/library", "apalache"],
+                                 timeout=tar_timeout, start_new_session=True)
+            if tar_p.returncode != 0:
+                detail = ((tar_p.stdout or "") + (tar_p.stderr or "")).strip()[-800:]
+                raise InfraError(f"tar tests-only third_party failed (exit {tar_p.returncode}): {detail}")
+            os.replace(part, cache_path)
+        except subprocess.TimeoutExpired as e:
+            if os.path.exists(part):
+                os.unlink(part)
+            raise InfraError(f"tar tests-only third_party timed out after {fmt_secs(tar_timeout)}") from e
+        except BaseException:
+            if os.path.exists(part):
+                os.unlink(part)
+            raise
+    with open(cache_path, "rb") as f:
+        return f.read()
+
+
+def upload_tests_only_third_party(m, sha, timings, root=ROOT, cache_dir=None):
+    """Upload verified tests-only third_party modules via parallel chunks (mainland)."""
+    t0 = time.time()
+    deadline = network_deadline(getattr(m, "dead_at", None))
+    _remaining_budget(deadline, "tests-only third_party upload")
+    seeded = seed_tla2tools(m, sha, timings, root=root)
+    if not seeded and not checkout_has_tla2tools(sha, root):
+        raise InfraError("missing pinned tla2tools.jar for mainland tests-only third_party upload")
+    data = build_tests_only_third_party_tar(root=root, cache_dir=cache_dir, deadline=deadline)
+    _, nchunks = _upload_chunked_tar(m, data, "tlx-tp-seed", "tp.tar", "third_party chunk", deadline=deadline)
+    m.ssh(
+        "set -e\n"
+        "mkdir -p ~/tlx/third_party\n"
+        "tar -xf ~/tlx-tp-seed/tp.tar -C ~/tlx/third_party\n"
+        "cp ~/tlx/tests/deps/tla2tools.jar ~/tlx/third_party/tla2tools.jar\n"
+        "cd ~/tlx\n"
+        "python3 scripts/dependencies.py verify-jar third_party/tla2tools.jar >/dev/null\n"
+        "python3 scripts/dependencies.py verify-community third_party/community/modules.jar >/dev/null\n"
+        "rm -rf ~/tlx-tp-seed\n",
+        step="unpack tests-only third_party",
+        deadline=deadline,
+    )
+    elapsed = time.time() - t0
+    timings["third_party (upload)"] = elapsed
+    log(f"third_party (tests-only) uploaded ({fmt_secs(elapsed)}; {len(data) / 1048576:.1f} MiB in {nchunks} chunks)")
+
+
+def seed_remote_git(m, refspecs, timings, root=ROOT):
+    """Seed ~/tlx directly from public HTTPS `origin` using shallow fetches.
+
+    Returns the subset of `refspecs` that still need to be pushed over SSH.
+    Commits already on `origin/*` are fetched directly by exact SHA and verified
+    against FETCH_HEAD, skipping `git push` completely; local unpushed commits
+    seed their `origin` merge-base so the subsequent `git push` transfers only
+    the small local delta. Any failure falls back to pushing `refspecs` over
+    SSH without aborting setup.
+    """
+    url = remote_origin_url(root)
+    if not url:
+        return list(refspecs)
+    exact_refs = {}
+    base_shas = []
+    for spec in refspecs:
+        target_sha, ref = spec.split(":", 1)
+        if commit_on_origin(target_sha, root):
+            exact_refs.setdefault(target_sha, []).append(ref)
+        else:
+            base = origin_merge_base(target_sha, root)
+            if base and base not in exact_refs and base not in base_shas:
+                base_shas.append(base)
+    fetch_plan = [(s, refs) for s, refs in exact_refs.items()] + [
+        (b, [f"refs/remotes/seed/{b[:12]}"]) for b in base_shas
+    ]
+    if not fetch_plan:
+        return list(refspecs)
+    qurl = shlex.quote(url)
+    lines = [
+        "export GIT_TERMINAL_PROMPT=0",
+        "seed_one() {",
+        '  sha="$1"; shift',
+        f"  if timeout --signal=TERM --kill-after=15 {GIT_SEED_ATTEMPT_SECS}"
+        f" git -C ~/tlx fetch -q --no-tags --depth=1 {qurl} \"$sha\""
+        f" && [ \"$(git -C ~/tlx rev-parse FETCH_HEAD)\" = \"$sha\" ]; then",
+        '    ok=1; for r in "$@"; do git -C ~/tlx update-ref "$r" FETCH_HEAD || ok=0; done',
+        '    if [ "$ok" = 1 ]; then printf \'SEEDED %s\\n\' "$sha"; return 0; fi',
+        "  fi",
+        "  return 1",
+        "}",
+    ]
+    for seed_sha, refs in fetch_plan:
+        args = " ".join(shlex.quote(x) for x in [seed_sha, *refs])
+        lines.append(f"seed_one {args} || true")
+    t0 = time.time()
+    p = m.run(m.ssh_cmd() + ["\n".join(lines) + "\n"], ssh_step="git seed", capture_output=True, text=True)
+    elapsed = time.time() - t0
+    seeded = set()
+    if p.returncode == 0:
+        for line in (p.stdout or "").splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "SEEDED" and SHA_RE.fullmatch(parts[1]):
+                seeded.add(parts[1])
+    if seeded:
+        timings["git seed"] = elapsed
+        log(f"git seed done ({fmt_secs(elapsed)}; {len(seeded)}/{len(fetch_plan)} commit(s))")
+    else:
+        detail = (p.stderr or "").strip()[-200:]
+        suffix = f" ({detail})" if detail else ""
+        warning(f"remote git seed from {url} failed{suffix}; falling back to git push over SSH")
+    done_exact = set(exact_refs) & seeded
+    return [spec for spec in refspecs if spec.split(":", 1)[0] not in done_exact]
+
+
+def _provision_remote_third_party(m, sha, java, rsync, tp, timings, errors,
+                                  *, third_party_tests_only, is_mainland):
+    """Provision `~/tlx/third_party` remotely (or via chunked upload on mainland)."""
+    if is_mainland and third_party_tests_only:
+        try:
+            upload_tests_only_third_party(m, sha, timings, root=ROOT)
+            return True, False
+        except (Exception, dependencies.InstallError) as e:  # noqa: BLE001 - reported with setup errors
+            errors.append(f"tests-only third_party upload failed: {e}")
+            return False, False
+    t0 = time.time()
+    remote_ok = False
+    fallback_ok = False
+    remote_error = None
+    try:
+        seed_tla2tools(m, sha, timings)
+        checked(m, m.ssh_cmd() + [remote_third_party_script(tests_only=third_party_tests_only)],
+                "third_party (remote)")
+        remote_ok = True
+    except Exception as e:  # noqa: BLE001 - fall back to the local store below
+        remote_error = f"{type(e).__name__}: {e}"
+    finally:
+        timings["third_party (remote)"] = time.time() - t0
+    if remote_ok:
+        log(f"third_party fetched remotely ({fmt_secs(timings['third_party (remote)'])})")
+        return True, False
+    problems = local_third_party_problems(ROOT, tests_only=third_party_tests_only)
+    if problems:
+        fallback_error = "invalid local third_party/ store: " + "; ".join(problems)
+        warning(f"remote third_party provisioning failed ({remote_error}); "
+                f"local fallback rejected: {fallback_error}")
+    else:
+        warning(f"remote third_party provisioning failed ({remote_error}); "
+                "falling back to uploading the local third_party/ store")
+        t1 = time.time()
+        try:
+            checked(m, rsync + (BENCH_THIRD_PARTY_FILTER if java else THIRD_PARTY_FILTER)
+                    + [tp + "/", m.remote("tlx/third_party/")], "rsync")
+            timings["third_party upload"] = time.time() - t1
+            fallback_ok = True
+        except Exception as e:  # noqa: BLE001 - reported with the remote failure
+            fallback_error = f"{type(e).__name__}: {e}"
+    if not fallback_ok:
+        errors.append(f"remote third_party provisioning failed ({remote_error}); "
+                      f"local upload fallback failed ({fallback_error})")
+    return remote_ok, fallback_ok
+
+
 def setup_remote(m, sha, toolchain, arch, rust_from, crates_from, timings, bench_refs=None, extra_refs=None, oracle=False,
-                 tlc=False, third_party_from="remote"):
+                 tlc=False, third_party_from="remote", third_party_tests_only=False):
     """Install packages and Rust, upload the revision, third_party and corpus/out.
     With `bench_refs` ({name: sha}, possibly empty; None: not a bench run)
     also Java and the TLC jars, those revisions (as refs/bench/<name>), and
@@ -464,73 +868,61 @@ def setup_remote(m, sha, toolchain, arch, rust_from, crates_from, timings, bench
     log(f"packages installed ({fmt_secs(timings['packages'])})")
     tp = os.path.realpath(os.path.join(ROOT, "third_party"))
     out = os.path.realpath(os.path.join(ROOT, "corpus", "out"))
-    jobs.append(run_bg(lambda: checked(m, rsync + [out + "/", m.remote("tlx/corpus/out/")], "rsync"),
-                       "corpus/out upload", errors, timings))
+    if os.path.isdir(out):
+        jobs.append(run_bg(lambda: checked(m, rsync + [out + "/", m.remote("tlx/corpus/out/")], "rsync"),
+                           "corpus/out upload", errors, timings))
     if third_party_from == "upload":
         jobs.append(run_bg(
             lambda: checked(m, rsync + (BENCH_THIRD_PARTY_FILTER if java else THIRD_PARTY_FILTER)
                             + [tp + "/", m.remote("tlx/third_party/")], "rsync"),
             "third_party upload", errors, timings))
-    t0 = time.time()
     refspecs = ([f"{sha}:refs/heads/verify"] + [f"{s}:refs/bench/{n}" for n, s in (bench_refs or {}).items()]
                 + [f"{s}:refs/extra/{n}" for n, s in (extra_refs or {}).items()])
-    p = m.run(["git", "push", "-q", f"ssh://{m.user}@{m.ip}{home}/tlx", *refspecs],
-              cwd=ROOT, env=dict(m.env, GIT_SSH_COMMAND=m.ssh_transport()), capture_output=True, text=True)
-    pushed = p.returncode == 0
-    if not pushed:
-        errors.append(f"git push failed: {p.stderr[-800:]}"
-                      + (f"\n{p.ssh_diagnosis}" if hasattr(p, "ssh_diagnosis") else ""))
+    is_mainland = bool(getattr(m, "region", None)
+                       and callable(getattr(m.provider, "mainland", None))
+                       and m.provider.mainland(m.region) is True)
+    pushed = False
+    if is_mainland:
+        try:
+            upload_shallow_git(m, refspecs, timings, root=ROOT)
+            pushed = True
+        except Exception as e:  # noqa: BLE001 - reported with setup errors
+            errors.append(f"git shallow upload failed: {e}")
     else:
+        remaining_refspecs = seed_remote_git(m, refspecs, timings, root=ROOT)
+        if remaining_refspecs:
+            t0 = time.time()
+            p = m.run(["git", "push", "-q", f"ssh://{m.user}@{m.ip}{home}/tlx", *remaining_refspecs],
+                      cwd=ROOT, env=dict(m.env, GIT_SSH_COMMAND=m.ssh_transport()), capture_output=True, text=True)
+            pushed = p.returncode == 0
+            if not pushed:
+                errors.append(f"git push failed: {(p.stderr or '')[-800:]}"
+                              + (f"\n{p.ssh_diagnosis}" if hasattr(p, "ssh_diagnosis") else ""))
+            else:
+                timings["git push"] = time.time() - t0
+                log(f"git push done ({fmt_secs(timings['git push'])})")
+        else:
+            pushed = True
+    if pushed:
         m.ssh(f"git -C ~/tlx checkout -q --detach {sha}")
-        timings["git push"] = time.time() - t0
-        log(f"git push done ({fmt_secs(timings['git push'])})")
     # The whole harness (scripts/**/*.py plus scripts/fetch-deps.sh) of this tree, as when
     # verifying an older revision locally: a partial overlay mixed bench.py of this tree with
     # an older bench_profile.py and crashed a measurement run (2026-10-07). The checked engine
     # stays the revision's. -R keeps the source-relative layout, so nested packages land at
     # tlx/scripts/<package>/ instead of being flattened into tlx/scripts/ (HARNESS-13).
-    checked(m, ["rsync", "-aR", "-e", m.ssh_transport(), *harness_files(), m.remote("tlx/")],
+    checked(m, ["rsync", "-z", "-aR", "-e", m.ssh_transport(), *harness_files(), m.remote("tlx/")],
             "harness upload", cwd=ROOT)
     remote_ok = False
     fallback_ok = False
     if third_party_from == "remote" and pushed:
-        t0 = time.time()
-        remote_error = None
-        try:
-            seed_tla2tools(m, sha, timings)
-            checked(m, m.ssh_cmd() + [remote_third_party_script()], "third_party (remote)")
-            remote_ok = True
-        except Exception as e:  # noqa: BLE001 - fall back to the local store below
-            remote_error = f"{type(e).__name__}: {e}"
-        finally:
-            timings["third_party (remote)"] = time.time() - t0
-        if remote_ok:
-            log(f"third_party fetched remotely ({fmt_secs(timings['third_party (remote)'])})")
-        else:
-            problems = local_third_party_problems(ROOT)
-            if problems:
-                fallback_error = "invalid local third_party/ store: " + "; ".join(problems)
-                warning(f"remote third_party provisioning failed ({remote_error}); "
-                        f"local fallback rejected: {fallback_error}")
-            else:
-                warning(f"remote third_party provisioning failed ({remote_error}); "
-                        "falling back to uploading the local third_party/ store")
-                t1 = time.time()
-                try:
-                    checked(m, rsync + (BENCH_THIRD_PARTY_FILTER if java else THIRD_PARTY_FILTER)
-                            + [tp + "/", m.remote("tlx/third_party/")], "rsync")
-                    timings["third_party upload"] = time.time() - t1
-                    fallback_ok = True
-                except Exception as e:  # noqa: BLE001 - reported with the remote failure
-                    fallback_error = f"{type(e).__name__}: {e}"
-            if not fallback_ok:
-                errors.append(f"remote third_party provisioning failed ({remote_error}); "
-                              f"local upload fallback failed ({fallback_error})")
+        remote_ok, fallback_ok = _provision_remote_third_party(
+            m, sha, java, rsync, tp, timings, errors,
+            third_party_tests_only=third_party_tests_only, is_mainland=is_mainland)
     for t in jobs:
         t.join()
     if errors:
         raise InfraError("setup failed:\n" + "\n".join(errors))
-    if not remote_ok and (bench or oracle or fallback_ok):
+    if not remote_ok and not third_party_tests_only and (bench or oracle or fallback_ok):
         # third_party/ is uploaded from the shared store of the main checkout (its
         # realpath) or from a failed remote fetch: apply the checked-out revision's
         # corpus/external/ overlays over it, as a fetch would (2026-10-09: a kraft

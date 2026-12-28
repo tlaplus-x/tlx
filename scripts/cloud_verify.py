@@ -563,7 +563,8 @@ def run_checked(a, cancel):
                       # this machine's preflight did not already cover the tree.
                       skip_head_build=not head_binary_needed(a.bench),
                       skip_remote_clippy=not remote_clippy_needed(ran_clippy),
-                      third_party_from=a.third_party_from)
+                      third_party_from=a.third_party_from,
+                      third_party_tests_only=setup.third_party_tests_only(a))
     log(plan.description())
     if a.dry_run:
         setup.dry_run(a, best, provider, plan.admitter, ledger)

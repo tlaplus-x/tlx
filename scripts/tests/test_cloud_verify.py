@@ -3,7 +3,7 @@
 
 usage: python3 scripts/tests/test_cloud_verify.py [-v]
 """
-import ast, base64, builtins, contextlib, datetime, functools, hashlib, io, json, os, shutil, signal, socket, subprocess, sys, tempfile, time, types, unittest, zipfile
+import ast, base64, builtins, contextlib, datetime, functools, hashlib, io, json, os, shlex, shutil, signal, socket, subprocess, sys, tarfile, tempfile, time, types, unittest, zipfile
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -924,21 +924,102 @@ class Scripts(unittest.TestCase):
 
     def test_rust_mirror(self):
         s = rust_script("mirror", "1.93.0", "arm64")
-        self.assertIn("export RUSTUP_DIST_SERVER=https://rsproxy.cn RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup", s)
-        self.assertIn("curl -sSfL https://rsproxy.cn/rustup-init.sh -o \"$init\"", s)
+        tencent = s.index("https://mirrors.cloud.tencent.com/rustup/rustup/rustup-init.sh")
+        ustc = s.index("https://mirrors.ustc.edu.cn/rust-static/rustup/rustup-init.sh")
+        rsproxy = s.index("https://rsproxy.cn/rustup-init.sh")
+        upstream = s.index("https://sh.rustup.rs")
+        self.assertLess(tencent, ustc)
+        self.assertLess(ustc, rsproxy)
+        self.assertLess(rsproxy, upstream)
+        self.assertIn("--connect-timeout 15 --max-time 60", s)
+        self.assertIn(f"timeout --signal=TERM --kill-after={cloud_staging.RUSTUP_KILL_GRACE_SECS} \"$limit\"", s)
+        total_budget = (
+            len(cloud_config.RUST_MIRRORS)
+            * (cloud_staging.RUSTUP_MIRROR_ATTEMPT_SECS + cloud_staging.RUSTUP_KILL_GRACE_SECS)
+            + cloud_staging.RUSTUP_UPSTREAM_ATTEMPT_SECS + cloud_staging.RUSTUP_KILL_GRACE_SECS
+        )
+        self.assertLessEqual(total_budget, cloud_transport.NETWORK_RETRY_SECS)
+        subprocess.run(["sh", "-n"], input=s, text=True, check=True)
 
     def test_rust_mirror_requires_a_nonempty_file_and_falls_back_upstream(self):
         s = rust_script("mirror", "1.93.0", "arm64")
-        mirror = s.index("curl -sSfL https://rsproxy.cn/rustup-init.sh -o \"$init\"")
-        self.assertLess(mirror, s.index('[ -s "$init" ]'))
-        self.assertLess(s.index('[ -s "$init" ]'), s.index("sh \"$init\""))
-        self.assertIn("WARNING (not a stop condition): https://rsproxy.cn/rustup-init.sh failed", s)
-        fallback = s.index("curl -sSfL https://sh.rustup.rs -o \"$init\"")
-        self.assertLess(mirror, fallback)
-        self.assertLess(s.index("env_exports=''"), fallback)
-        self.assertLess(s.index("unset RUSTUP_DIST_SERVER RUSTUP_UPDATE_ROOT"), fallback)
-        self.assertIn("env_exports=\"$mirror_exports\"", s)
+        curl = s.index('curl -sSfL --connect-timeout 15 --max-time 60 "$1" -o "$2"')
+        self.assertLess(curl, s.index('[ -s "$2" ]'))
+        self.assertLess(s.index('[ -s "$2" ]'), s.index('sh "$2"'))
+        self.assertIn("WARNING (not a stop condition): $url failed or timed out", s)
+        self.assertIn("unset RUSTUP_DIST_SERVER RUSTUP_UPDATE_ROOT", s)
+        self.assertIn("cand_exports=''", s)
+        self.assertIn('env_exports="$cand_exports"', s)
         self.assertNotIn("| sh -s --", s)
+        self.assertIn(f"try_rustup https://sh.rustup.rs '' '' {cloud_staging.RUSTUP_UPSTREAM_ATTEMPT_SECS}", s)
+
+    def test_rust_mirror_stall_falls_back_to_upstream_and_records_winning_env(self):
+        def run_case(succeed_url):
+            with tempfile.TemporaryDirectory(prefix="tlx-rust-stall-") as tmp:
+                home = os.path.join(tmp, "home")
+                fake_bin = os.path.join(tmp, "bin")
+                seen_log = os.path.join(tmp, "seen.log")
+                os.makedirs(home)
+                os.makedirs(fake_bin)
+                curl_path = os.path.join(fake_bin, "curl")
+                with open(curl_path, "w") as out:
+                    out.write(
+                        "#!/bin/sh\n"
+                        "url=''; dst=''\n"
+                        "while [ $# -gt 0 ]; do\n"
+                        "  case \"$1\" in\n"
+                        "    -o) dst=\"$2\"; shift 2 ;;\n"
+                        "    https://*) url=\"$1\"; shift ;;\n"
+                        "    *) shift ;;\n"
+                        "  esac\n"
+                        "done\n"
+                        f"printf '%s|%s|%s\\n' \"$url\" \"${{RUSTUP_DIST_SERVER:-}}\" \"${{RUSTUP_UPDATE_ROOT:-}}\" >> {seen_log}\n"
+                        f"if [ \"$url\" = '{succeed_url}' ]; then\n"
+                        "  cat > \"$dst\" <<'INSTALLER'\n"
+                        "#!/bin/sh\n"
+                        "mkdir -p \"$HOME/.cargo/bin\"\n"
+                        "cat > \"$HOME/.cargo/bin/rustc\" <<'R'\n"
+                        "#!/bin/sh\n"
+                        "echo 'rustc 1.93.0 (fake)'\n"
+                        "R\n"
+                        "chmod +x \"$HOME/.cargo/bin/rustc\"\n"
+                        "echo 'export PATH=\"$HOME/.cargo/bin:$PATH\"' > \"$HOME/.cargo/env\"\n"
+                        "INSTALLER\n"
+                        "  exit 0\n"
+                        "fi\n"
+                        "case \"$url\" in\n"
+                        "  *mirrors.cloud.tencent.com*) sleep 5; exit 0 ;;\n"
+                        "  *mirrors.ustc.edu.cn*) : > \"$dst\"; exit 0 ;;\n"
+                        "  *) exit 22 ;;\n"
+                        "esac\n"
+                    )
+                os.chmod(curl_path, 0o755)
+                with mock.patch.object(cloud_staging, "RUSTUP_MIRROR_ATTEMPT_SECS", 1), \
+                     mock.patch.object(cloud_staging, "RUSTUP_UPSTREAM_ATTEMPT_SECS", 10), \
+                     mock.patch.object(cloud_staging, "RUSTUP_KILL_GRACE_SECS", 1):
+                    script = rust_script("mirror", "1.93.0", "x86_64")
+                env = dict(os.environ, HOME=home, PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+                p = subprocess.run(["sh"], input=script, env=env, capture_output=True, text=True, check=True)
+                env_file = open(os.path.join(home, "tlx-env.sh")).read()
+                seen = open(seen_log).read().splitlines()
+                return p, env_file, seen
+
+        # All 3 mirrors fail (stall, empty file, HTTP error) -> upstream succeeds with clean env.
+        p, env_file, seen = run_case("https://sh.rustup.rs")
+        self.assertIn("rustc 1.93.0 (fake)", p.stdout)
+        self.assertEqual(len(seen), 4)
+        self.assertEqual(seen[-1], "https://sh.rustup.rs||")
+        self.assertNotIn("RUSTUP_DIST_SERVER", env_file)
+        self.assertNotIn("RUSTUP_UPDATE_ROOT", env_file)
+        self.assertIn(". ~/.cargo/env", env_file)
+
+        # Mirror 1 stalls -> mirror 2 succeeds and only mirror 2 is recorded in tlx-env.sh.
+        p2, env_file2, seen2 = run_case("https://mirrors.ustc.edu.cn/rust-static/rustup/rustup-init.sh")
+        self.assertIn("rustc 1.93.0 (fake)", p2.stdout)
+        self.assertEqual(len(seen2), 2)
+        self.assertIn("export RUSTUP_DIST_SERVER=https://mirrors.ustc.edu.cn/rust-static "
+                      "RUSTUP_UPDATE_ROOT=https://mirrors.ustc.edu.cn/rust-static/rustup", env_file2)
+        self.assertNotIn("mirrors.cloud.tencent.com", env_file2)
 
     def test_rust_upstream_and_upload(self):
         self.assertIn("https://sh.rustup.rs", rust_script("upstream", "1.93.0", "x86_64"))
@@ -2589,6 +2670,385 @@ class ThirdPartyProvisioning(unittest.TestCase):
         self.assertTrue(cmd[-2].endswith("tests/deps/tla2tools.jar"))
         with tempfile.TemporaryDirectory() as root:
             self.assertIsNone(cloud_staging.tla2tools_seed(root))
+
+    def test_checked_handles_none_stdout_on_timeout(self):
+        machine = mock.Mock()
+        machine.run.return_value = mock.Mock(returncode=255, stdout=None,
+                                             stderr="ssh transport operation timed out")
+        with self.assertRaises(cloud_config.InfraError) as raised:
+            cloud_staging.checked(machine, ["ssh", "host", "cmd"], "rustup")
+        self.assertIn("ssh transport operation timed out", str(raised.exception))
+
+    def test_setup_remote_skips_missing_corpus_out_and_compresses_harness(self):
+        machine = SetupMachine()
+        root = self.root(valid=False)
+        shutil.rmtree(os.path.join(root, "corpus", "out"))
+        self.provision(machine, root, pins=False)
+        self.assertFalse(any(cmd[0] == "rsync" and cmd[-1].endswith("tlx/corpus/out/")
+                             for cmd, _ in machine.calls))
+        harness = next(cmd for cmd, _ in machine.calls if cmd[0] == "rsync" and "-aR" in cmd)
+        self.assertIn("-z", harness)
+
+    def test_third_party_tests_only_selects_lightweight_remote_fetch(self):
+        self.assertTrue(cloud_setup.third_party_tests_only(
+            cloud_verify.parse_args(["--suites", "build,fuzz-campaign"])))
+        self.assertTrue(cloud_setup.third_party_tests_only(
+            cloud_verify.parse_args(["--suites", "build,spectest", "--then", "--suites fuzz"])))
+        self.assertFalse(cloud_setup.third_party_tests_only(
+            cloud_verify.parse_args(["--quick"])))
+        self.assertFalse(cloud_setup.third_party_tests_only(
+            cloud_verify.parse_args(["--suites", "build,cargo-test"])))
+        self.assertFalse(cloud_setup.third_party_tests_only(
+            cloud_verify.parse_args(["--suites", "build,cargo-test-jit"])))
+        self.assertFalse(cloud_setup.third_party_tests_only(
+            cloud_verify.parse_args(["--suites", "build,fuzz", "--then", "--suites cargo-test"])))
+        self.assertFalse(cloud_setup.third_party_tests_only(
+            cloud_verify.parse_args(["--suites", "build,tlcsuite"])))
+        self.assertFalse(cloud_setup.third_party_tests_only(
+            cloud_verify.parse_args(["--suites", "build,fuzz", "--then", "--suites tlcsuite"])))
+        self.assertFalse(cloud_setup.third_party_tests_only(
+            cloud_verify.parse_args(["--suites", "build,corpus-compile"])))
+        self.assertFalse(cloud_setup.third_party_tests_only(
+            cloud_verify.parse_args(["--suites", "build", "--then", "--suites corpus-default"])))
+        self.assertFalse(cloud_setup.third_party_tests_only(
+            cloud_verify.parse_args(["--bench", "run"])))
+        self.assertFalse(cloud_setup.third_party_tests_only(
+            cloud_verify.parse_args(["--oracle", "tlc"])))
+        machine = SetupMachine()
+        timings = {}
+        with mock.patch.object(cloud_staging, "ROOT", self.root(valid=False)), \
+             mock.patch.object(cloud_staging, "log"), \
+             mock.patch.object(cloud_staging, "warning") as warn:
+            cloud_staging.setup_remote(machine, "a" * 40, "1.90", "x86_64", "upstream", "upstream",
+                                       timings, third_party_from="remote", third_party_tests_only=True)
+        remote_cmd = next(cmd for cmd, _ in machine.calls
+                          if any("bash scripts/fetch-deps.sh" in str(a) for a in cmd))
+        self.assertTrue(any("--tests-only" in str(a) for a in remote_cmd))
+        self.assertFalse(any("fetch-external.py" in str(a) for a in remote_cmd))
+        warn.assert_not_called()
+
+
+class RemoteGitSeeding(unittest.TestCase):
+    """Shallow git seeding avoids pushing full history over slow SSH links."""
+
+    def make_repo(self, origin_url="https://github.com/example/tlx.git"):
+        d = tempfile.mkdtemp(prefix="tlx-git-seed-")
+        self.addCleanup(shutil.rmtree, d, True)
+        env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e",
+                   GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
+        git = lambda *a: subprocess.run(["git", *a], cwd=d, env=env, check=True,
+                                        capture_output=True, text=True).stdout.strip()
+        git("init", "-q", "-b", "main")
+        with open(os.path.join(d, "f"), "w") as out:
+            out.write("base\n")
+        git("add", "f")
+        git("commit", "-q", "-m", "base")
+        base_sha = git("rev-parse", "HEAD")
+        git("remote", "add", "origin", origin_url)
+        git("update-ref", "refs/remotes/origin/main", base_sha)
+        return d, base_sha, git
+
+    def test_remote_origin_url_rejects_non_https_and_credentials(self):
+        for bad in ("git@example.com:owner/tlx.git",
+                    "ssh://git@example.com/owner/tlx.git",
+                    "https://user:secret@example.com/owner/tlx.git",
+                    "/tmp/local-repo"):
+            d, _, _ = self.make_repo(bad)
+            self.assertIsNone(cloud_staging.remote_origin_url(d), bad)
+        d, _, _ = self.make_repo("https://github.com/example/tlx.git")
+        self.assertEqual(cloud_staging.remote_origin_url(d), "https://github.com/example/tlx.git")
+
+    def test_exact_origin_commit_skips_git_push(self):
+        d, base_sha, _ = self.make_repo()
+        machine = SetupMachine()
+        machine.run = mock.Mock(return_value=mock.Mock(returncode=0, stdout=f"SEEDED {base_sha}\n", stderr=""))
+        timings = {}
+        with mock.patch.object(cloud_staging, "log"), mock.patch.object(cloud_staging, "warning") as warn:
+            rem = cloud_staging.seed_remote_git(machine, [f"{base_sha}:refs/heads/verify"], timings, root=d)
+        self.assertEqual(rem, [])
+        self.assertIn("git seed", timings)
+        warn.assert_not_called()
+        script = machine.run.call_args.args[0][-1]
+        self.assertIn("fetch -q --no-tags --depth=1 https://github.com/example/tlx.git", script)
+        self.assertIn('rev-parse FETCH_HEAD)" = "$sha"', script)
+        self.assertIn(f"seed_one {base_sha} refs/heads/verify", script)
+        subprocess.run(["sh", "-n"], input=script, text=True, check=True)
+
+    def test_unpushed_local_commit_seeds_merge_base_and_keeps_delta_push(self):
+        d, base_sha, git = self.make_repo()
+        with open(os.path.join(d, "f"), "w") as out:
+            out.write("local\n")
+        git("commit", "-q", "-am", "local")
+        local_sha = git("rev-parse", "HEAD")
+        machine = SetupMachine()
+        machine.run = mock.Mock(return_value=mock.Mock(returncode=0, stdout=f"SEEDED {base_sha}\n", stderr=""))
+        timings = {}
+        with mock.patch.object(cloud_staging, "log"), mock.patch.object(cloud_staging, "warning") as warn:
+            rem = cloud_staging.seed_remote_git(machine, [f"{local_sha}:refs/heads/verify"], timings, root=d)
+        self.assertEqual(rem, [f"{local_sha}:refs/heads/verify"])
+        self.assertIn("git seed", timings)
+        warn.assert_not_called()
+        script = machine.run.call_args.args[0][-1]
+        self.assertIn(base_sha, script)
+        self.assertIn(f"refs/remotes/seed/{base_sha[:12]}", script)
+        self.assertNotIn(local_sha, script)
+
+    def test_failed_seed_warns_and_falls_back_to_full_push(self):
+        d, base_sha, _ = self.make_repo()
+        machine = SetupMachine()
+        machine.run = mock.Mock(return_value=mock.Mock(returncode=0, stdout="", stderr="fetch failed"))
+        timings = {}
+        with mock.patch.object(cloud_staging, "log"), mock.patch.object(cloud_staging, "warning") as warn:
+            rem = cloud_staging.seed_remote_git(machine, [f"{base_sha}:refs/heads/verify"], timings, root=d)
+        self.assertEqual(rem, [f"{base_sha}:refs/heads/verify"])
+        self.assertNotIn("git seed", timings)
+        warn.assert_called_once()
+
+    def test_upload_shallow_git_chunks_retries_and_verifies_sha256(self):
+        d, base_sha, _ = self.make_repo()
+        machine = SetupMachine()
+        received = {}
+        flaked = set()
+
+        def fake_run(cmd, **kw):
+            remote = cmd[-1]
+            part = remote.rsplit("/", 1)[-1]
+            if part == "0001.part" and part not in flaked:
+                flaked.add(part)
+                return mock.Mock(returncode=255, stdout=b"", stderr=b"transient drop")
+            received[part] = kw["input"]
+            return mock.Mock(returncode=0, stdout=b"", stderr=b"")
+
+        machine.run = fake_run
+        timings = {}
+        with mock.patch.object(cloud_staging, "GIT_CHUNK_BYTES", 2048), \
+             mock.patch.object(cloud_staging, "log"):
+            cloud_staging.upload_shallow_git(machine, [f"{base_sha}:refs/heads/verify"], timings, root=d)
+        self.assertIn("git upload", timings)
+        self.assertGreater(len(received), 1)
+        reassembled = b"".join(received[k] for k in sorted(received))
+        digest = hashlib.sha256(reassembled).hexdigest()
+        verify_script = machine.ssh_scripts[-2]
+        unpack_script = machine.ssh_scripts[-1]
+        self.assertIn(digest, verify_script)
+        self.assertIn(base_sha, unpack_script)
+        subprocess.run(["sh", "-n"], input=verify_script, text=True, check=True)
+        subprocess.run(["sh", "-n"], input=unpack_script, text=True, check=True)
+
+    def _stage_tests_only_checkout(self, root, *, include_option=True):
+        scripts_src = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        scripts_dst = os.path.join(root, "scripts")
+        os.makedirs(scripts_dst)
+        for name in ("fetch-deps.sh", "dependencies.py", "tlxlib.py", "tempdirs.py", "rust_lex.py"):
+            shutil.copy(os.path.join(scripts_src, name), os.path.join(scripts_dst, name))
+        for sub in ("harness", "modelcheck"):
+            shutil.copytree(os.path.join(scripts_src, sub), os.path.join(scripts_dst, sub),
+                            ignore=shutil.ignore_patterns("__pycache__"))
+        rev = "a1b2c3d4" * 5
+        tla_path = os.path.join(root, "tests", "deps", "tla2tools.jar")
+        os.makedirs(os.path.dirname(tla_path))
+        with zipfile.ZipFile(tla_path, "w") as zf:
+            zf.writestr("META-INF/MANIFEST.MF",
+                        f"Manifest-Version: 1.0\r\nX-Git-Revision: {rev}\r\n"
+                        f"X-Git-ShortRevision: {rev[:7]}\r\nImplementation-Version: 2.0 test\r\n"
+                        "Build-TimeStamp: 2026-10-08T00:00:00.0Z\r\n\r\n")
+        with open(tla_path, "rb") as f:
+            tla_sha = hashlib.sha256(f.read()).hexdigest()
+        tp = os.path.join(root, "third_party")
+        os.makedirs(os.path.join(tp, "community"))
+        os.makedirs(os.path.join(tp, "tlapm", "library"))
+        os.makedirs(os.path.join(tp, "apalache"))
+        jar_path = os.path.join(tp, "community", "modules.jar")
+        with zipfile.ZipFile(jar_path, "w") as zf:
+            zf.writestr("FiniteSetsExt.tla", "---- MODULE FiniteSetsExt ----\n====\n")
+        with open(jar_path, "rb") as f:
+            jar_sha = hashlib.sha256(f.read()).hexdigest()
+        with open(os.path.join(tp, "tlapm", "library", "TLAPS.tla"), "w") as out:
+            out.write("---- MODULE TLAPS ----\n====\n")
+        mods = ("Apalache.tla", "Variants.tla", "Option.tla") if include_option else ("Apalache.tla", "Variants.tla")
+        for mod in mods:
+            with open(os.path.join(tp, "apalache", mod), "w") as out:
+                out.write(f"---- MODULE {mod[:-4]} ----\n====\n")
+        return {
+            dependencies.PIN_OVERRIDE_ENV: json.dumps({
+                "sha256": tla_sha, "revision": rev, "short": rev[:7], "version": "2.0 test",
+                "url": "https://example.invalid/tla2tools.jar",
+            }),
+            dependencies.COMMUNITY_PIN_OVERRIDE_ENV: json.dumps({
+                "sha256": jar_sha, "release": "test", "url": "https://example.invalid/m.jar",
+            }),
+        }
+
+    def _write_fake_curl(self, bin_dir, body):
+        os.makedirs(bin_dir, exist_ok=True)
+        path = os.path.join(bin_dir, "curl")
+        with open(path, "w") as out:
+            out.write("#!/bin/sh\n" + body)
+        os.chmod(path, 0o755)
+        return bin_dir + os.pathsep + os.environ["PATH"]
+
+    def test_build_tests_only_third_party_tar_from_local_verified_store(self):
+        with tempfile.TemporaryDirectory(prefix="tlx-tp-test-") as root, \
+             tempfile.TemporaryDirectory(prefix="tlx-tp-cache-") as cache, \
+             tempfile.TemporaryDirectory(prefix="tlx-tp-bin-") as bin_dir:
+            env = self._stage_tests_only_checkout(root, include_option=True)
+            env["PATH"] = self._write_fake_curl(bin_dir, "echo unexpected curl >&2; exit 99\n")
+            with mock.patch.dict(os.environ, env):
+                data = cloud_staging.build_tests_only_third_party_tar(root=root, cache_dir=cache)
+            self.assertGreater(len(data), 0)
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
+                names = set(tf.getnames())
+            self.assertIn("community/modules.jar", names)
+            self.assertIn("community/FiniteSetsExt.tla", names)
+            self.assertIn("tlapm/library/TLAPS.tla", names)
+            self.assertIn("apalache/Apalache.tla", names)
+            self.assertIn("apalache/Option.tla", names)
+            # Read-only seed store must not be mutated or locked (HARNESS-15).
+            self.assertFalse(os.path.exists(os.path.join(root, "third_party", "community", "FiniteSetsExt.tla")))
+            self.assertFalse(os.path.exists(os.path.join(root, "third_party", dependencies.LOCK_NAME)))
+
+    def test_build_tests_only_third_party_tar_fetches_missing_module_and_rejects_empty_download(self):
+        with tempfile.TemporaryDirectory(prefix="tlx-tp-test-") as root, \
+             tempfile.TemporaryDirectory(prefix="tlx-tp-cache-") as cache, \
+             tempfile.TemporaryDirectory(prefix="tlx-tp-bin-") as bin_dir:
+            env = self._stage_tests_only_checkout(root, include_option=False)
+            curl_log = os.path.join(bin_dir, "curl.log")
+            # 1) Empty download for missing Option.tla must fail and publish nothing in cache.
+            env_empty = {**env, "PATH": self._write_fake_curl(
+                bin_dir,
+                'out=""; while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; *) shift ;; esac; done\n'
+                ': > "$out"\n',
+            )}
+            with mock.patch.dict(os.environ, env_empty):
+                with self.assertRaises(cloud_config.InfraError) as raised:
+                    cloud_staging.build_tests_only_third_party_tar(root=root, cache_dir=cache)
+            self.assertIn("failed or empty download", str(raised.exception))
+            self.assertEqual(os.listdir(cache), [])
+            # 2) Valid download for missing Option.tla succeeds via shared fetch-deps.sh without mutating seed.
+            env_ok = {**env, "FAKE_CURL_LOG": curl_log, "PATH": self._write_fake_curl(
+                bin_dir,
+                'out=""; url=""; while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift 2 ;; *) url="$1"; shift ;; esac; done\n'
+                'printf "%s\\n" "$url" >> "$FAKE_CURL_LOG"\n'
+                'printf -- "---- MODULE Option ----\\n====\\n" > "$out"\n',
+            )}
+            with mock.patch.dict(os.environ, env_ok):
+                data = cloud_staging.build_tests_only_third_party_tar(root=root, cache_dir=cache)
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as tf:
+                names = set(tf.getnames())
+                option_bytes = tf.extractfile("apalache/Option.tla").read()
+            self.assertIn("apalache/Option.tla", names)
+            self.assertIn(b"MODULE Option", option_bytes)
+            with open(curl_log) as f:
+                urls = f.read().splitlines()
+            self.assertEqual(len(urls), 1)
+            self.assertTrue(urls[0].endswith("/Option.tla"), urls)
+            self.assertFalse(os.path.exists(os.path.join(root, "third_party", "apalache", "Option.tla")))
+
+    def test_tests_only_cache_key_invalidates_when_fetch_deps_changes(self):
+        with tempfile.TemporaryDirectory(prefix="tlx-tp-test-") as root:
+            env = self._stage_tests_only_checkout(root)
+            with mock.patch.dict(os.environ, env):
+                before = cloud_staging._tests_only_cache_key(root=root)
+                with open(os.path.join(root, "scripts", "fetch-deps.sh"), "a") as out:
+                    out.write("\n# extra module recipe update\n")
+                after = cloud_staging._tests_only_cache_key(root=root)
+            self.assertNotEqual(before, after)
+
+    def test_upload_tests_only_third_party_refuses_expired_and_kills_stalled_download(self):
+        with tempfile.TemporaryDirectory(prefix="tlx-tp-test-") as root, \
+             tempfile.TemporaryDirectory(prefix="tlx-tp-cache-") as cache, \
+             tempfile.TemporaryDirectory(prefix="tlx-tp-bin-") as bin_dir:
+            env = self._stage_tests_only_checkout(root, include_option=False)
+            curl_pid_file = os.path.join(bin_dir, "curl.pid")
+            child_pid_file = os.path.join(bin_dir, "child.pid")
+            env["PATH"] = self._write_fake_curl(
+                bin_dir,
+                f'echo "$$" > {shlex.quote(curl_pid_file)}\n'
+                f'sleep 30 &\n'
+                f'echo "$!" > {shlex.quote(child_pid_file)}\n'
+                'wait\n',
+            )
+            # 1) Already inside the terminate reserve: refuse immediately without starting installer or upload.
+            expired_machine = SetupMachine()
+            expired_machine.dead_at = time.time() + cloud_transport.TERMINATE_RESERVE_SECS - 1.0
+            with mock.patch.dict(os.environ, env), \
+                 mock.patch.object(cloud_staging, "seed_tla2tools", return_value=False), \
+                 mock.patch.object(cloud_staging, "checkout_has_tla2tools", return_value=True):
+                with self.assertRaises(cloud_config.InfraError) as raised:
+                    cloud_staging.upload_tests_only_third_party(
+                        expired_machine, "a" * 40, {}, root=root, cache_dir=cache)
+            self.assertIn("deadline expired", str(raised.exception))
+            self.assertFalse(os.path.exists(curl_pid_file))
+            self.assertEqual(os.listdir(cache), [])
+            self.assertEqual(expired_machine.calls, [])
+            self.assertEqual(expired_machine.ssh_scripts, [])
+
+            # 2) Stalled download past network_deadline(dead_at): kill installer + child group, no cache or upload.
+            stalled_machine = SetupMachine()
+            stalled_machine.dead_at = time.time() + cloud_transport.TERMINATE_RESERVE_SECS + 1.5
+            t0 = time.monotonic()
+            with mock.patch.dict(os.environ, env), \
+                 mock.patch.object(cloud_staging, "seed_tla2tools", return_value=False), \
+                 mock.patch.object(cloud_staging, "checkout_has_tla2tools", return_value=True):
+                with self.assertRaises(cloud_config.InfraError) as raised:
+                    cloud_staging.upload_tests_only_third_party(
+                        stalled_machine, "a" * 40, {}, root=root, cache_dir=cache)
+            elapsed = time.monotonic() - t0
+            self.assertIn("timed out", str(raised.exception))
+            self.assertLess(elapsed, 10.0)
+            self.assertTrue(os.path.exists(curl_pid_file), "fake curl must have started")
+            self.assertTrue(os.path.exists(child_pid_file), "grandchild sleep must have started")
+            pids = []
+            for p in (curl_pid_file, child_pid_file):
+                with open(p) as f:
+                    pids.append(int(f.read().strip()))
+            wait_until = time.monotonic() + 2.0
+            for pid in pids:
+                alive = True
+                while time.monotonic() < wait_until:
+                    try:
+                        os.kill(pid, 0)
+                    except ProcessLookupError:
+                        alive = False
+                        break
+                    time.sleep(0.05)
+                if alive:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.kill(pid, signal.SIGKILL)
+                self.assertFalse(alive, f"stalled download process {pid} survived deadline expiry")
+            self.assertEqual(os.listdir(cache), [])
+            self.assertEqual(stalled_machine.calls, [])
+            self.assertEqual(stalled_machine.ssh_scripts, [])
+
+    def test_setup_remote_mainland_uses_chunked_git_and_tests_only_third_party(self):
+        machine = SetupMachine()
+        machine.region = "ap-shanghai"
+        machine.provider.mainland = lambda r: r == "ap-shanghai"
+        timings = {}
+        with mock.patch.object(cloud_staging, "upload_shallow_git") as git_up, \
+             mock.patch.object(cloud_staging, "upload_tests_only_third_party") as tp_up, \
+             mock.patch.object(cloud_staging, "log"), \
+             mock.patch.object(cloud_staging, "warning") as warn:
+            cloud_staging.setup_remote(machine, "a" * 40, "1.93.0", "x86_64", "mirror", "mirror",
+                                       timings, third_party_from="remote", third_party_tests_only=True)
+        git_up.assert_called_once()
+        tp_up.assert_called_once()
+        self.assertFalse(any(cmd[:2] == ["git", "push"] for cmd, _ in machine.calls))
+        warn.assert_not_called()
+
+    def test_mainland_drifted_community_jar_raises_infra_error_not_system_exit(self):
+        machine = SetupMachine()
+        machine.region = "ap-shanghai"
+        machine.provider.mainland = lambda r: r == "ap-shanghai"
+        timings = {}
+        with mock.patch.object(cloud_staging, "upload_shallow_git"), \
+             mock.patch.object(cloud_staging, "upload_tests_only_third_party",
+                               side_effect=dependencies.InstallError("drifted modules.jar")), \
+             mock.patch.object(cloud_staging, "log"):
+            with self.assertRaises(cloud_config.InfraError) as raised:
+                cloud_staging.setup_remote(machine, "a" * 40, "1.93.0", "x86_64", "mirror", "mirror",
+                                           timings, third_party_from="remote", third_party_tests_only=True)
+        self.assertIn("drifted modules.jar", str(raised.exception))
 
 
 class EntrypointAdapters(testkit.GuardedTestCase):

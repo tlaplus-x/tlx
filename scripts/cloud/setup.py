@@ -40,24 +40,62 @@ def sources(provider, region, rust_from, crates_from):
             crates_from if crates_from != "auto" else ("mirror" if mirror else "upstream"))
 
 
-def verify_runs_tlc(a):
-    """Whether a verify.py pass runs TLC (the fuzz suites, which are in the
-    full tier): then Java and the TLC jars are installed."""
-
-    def runs(suites, tier):
-        names = [s for s in suites.split(",") if s]
-        return any(n.startswith("fuzz") for n in names) if names else tier == "full"
-    if not a.bench and (not a.oracle or a.suites) and runs(a.suites, a.tier):
-        return True
+def _verify_passes(a):
+    """Yield (suite_names, tier) for each verify.py pass in `a`."""
+    if not a.bench and (not a.oracle or a.suites):
+        yield [s for s in (a.suites or "").split(",") if s], a.tier
     for spec in a.then:
         words = shlex.split(spec)
         suites = next((w.split("=", 1)[1] for w in words if w.startswith("--suites=")), "")
         if "--suites" in words[:-1]:
             suites = words[words.index("--suites") + 1]
         tier = "full" if "--full" in words else "quick" if "--quick" in words else a.tier
-        if runs(suites, tier):
+        yield [s for s in suites.split(",") if s], tier
+
+
+def verify_runs_tlc(a):
+    """Whether a verify.py pass runs TLC (the fuzz suites, which are in the
+    full tier): then Java and the TLC jars are installed."""
+    for names, tier in _verify_passes(a):
+        if (any(n.startswith("fuzz") for n in names) if names else tier == "full"):
             return True
     return False
+
+
+# Explicit allowlist of verify.py suites that need only `fetch-deps.sh --tests-only`
+# (no `third_party/Examples` and no `third_party/external/`). Cargo integration tests
+# (e.g. `tlx-sema/tests/resolve.rs`) and `tlcsuite` read `Examples` / external corpora
+# and must keep full provisioning.
+TESTS_ONLY_SUITES = frozenset({
+    "build",
+    "spectest",
+    "spectest-compile",
+    "spectest-paranoid",
+    "spectest-jit-paranoid",
+    "spectest-c",
+    "spectest-compile-w8",
+    "spectest-default",
+    "fuzz",
+    "fuzz-campaign",
+})
+
+
+def third_party_tests_only(a):
+    """Whether every pass in `a` is an explicit allowlisted non-corpus suite.
+
+    Benchmarks, oracle passes, default quick/full tiers, `cargo-test*`,
+    `tlcsuite`, and `corpus*` suites require full `third_party/` provisioning
+    (`Examples` + external corpora).
+    """
+    if a.bench or a.oracle:
+        return False
+    passes = list(_verify_passes(a))
+    if not passes:
+        return False
+    for names, _ in passes:
+        if not names or not all(n in TESTS_ONLY_SUITES for n in names):
+            return False
+    return True
 
 
 def verify_args(a, sha, jobs):
@@ -144,6 +182,7 @@ class Plan:
     skip_head_build: bool = False
     skip_remote_clippy: bool = False
     third_party_from: str = "remote"
+    third_party_tests_only: bool = False
 
     @property
     def offer(self):

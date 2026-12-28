@@ -171,7 +171,8 @@ def prepare(session: SessionState):
         setup_remote(m, plan.sha, plan.toolchain, a.arch, plan.rust, plan.crates, timings,
                      bench_refs={n: s for n, s, _ in plan.bins} if a.bench else None,
                      extra_refs={f"then-{i}": s for i, s in enumerate(plan.then_shas, 1) if s != plan.sha},
-                     oracle=bool(a.oracle), tlc=plan.tlc, third_party_from=plan.third_party_from)
+                     oracle=bool(a.oracle), tlc=plan.tlc, third_party_from=plan.third_party_from,
+                     third_party_tests_only=plan.third_party_tests_only)
     finally:
         session.phases["setup"] = time.time() - t
         session.phases["setup_parts"] = {k: round(v) for k, v in timings.items()}
