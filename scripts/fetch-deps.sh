@@ -8,27 +8,65 @@
 # interrupted fetch never leaves a partial final file (HARNESS-15).
 set -euo pipefail
 tests_only=false
-case "${1:-}" in
-  "") ;;
-  --tests-only) tests_only=true; shift ;;
-  -h|--help) echo "Usage: scripts/fetch-deps.sh [--tests-only] (omit the Examples corpus for CI/spec tests)"; exit 0 ;;
-  *) echo "Unknown option: $1" >&2; exit 2 ;;
-esac
-[ "$#" -eq 0 ] || { echo "Unexpected arguments: $*" >&2; exit 2; }
+dest=""
+seed_from=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --tests-only) tests_only=true; shift ;;
+    --dest)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "fetch-deps: --dest requires a directory" >&2; exit 2; }
+      dest="$2"; shift 2 ;;
+    --seed-from)
+      [ "$#" -ge 2 ] && [ -n "$2" ] || { echo "fetch-deps: --seed-from requires a directory" >&2; exit 2; }
+      seed_from="$2"; shift 2 ;;
+    -h|--help)
+      echo "Usage: scripts/fetch-deps.sh [--tests-only] [--dest DIR] [--seed-from DIR] (omit the Examples corpus for CI/spec tests)"
+      exit 0 ;;
+    *) echo "Unknown option: $1" >&2; exit 2 ;;
+  esac
+done
+orig_pwd="$(pwd)"
 self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 root="$(cd "$(dirname "$self")/.." && pwd)"
+if [ -n "$dest" ]; then
+  dest="$(python3 -c 'import os, sys; print(os.path.abspath(os.path.join(sys.argv[1], sys.argv[2])))' "$orig_pwd" "$dest")"
+fi
+if [ -n "$seed_from" ]; then
+  seed_from="$(python3 -c 'import os, sys; print(os.path.abspath(os.path.join(sys.argv[1], sys.argv[2])))' "$orig_pwd" "$seed_from")"
+fi
 cd "$root"
-if [ -z "${FETCH_DEPS_LOCKED:-}" ]; then
-  if $tests_only; then
-    exec python3 scripts/dependencies.py run -- env FETCH_DEPS_LOCKED=1 bash "$self" --tests-only
+if [ -n "$dest" ]; then
+  if ! $tests_only; then
+    echo "fetch-deps: --dest requires --tests-only" >&2
+    exit 2
   fi
-  exec python3 scripts/dependencies.py run -- env FETCH_DEPS_LOCKED=1 bash "$self"
+  python3 - "$root" "$dest" <<'PY'
+import os, sys
+root, dest = sys.argv[1], sys.argv[2]
+shared = os.path.join(root, "third_party")
+for a, b in ((os.path.realpath(dest), os.path.realpath(shared)),
+             (os.path.abspath(dest), os.path.abspath(shared))):
+    try:
+        if os.path.commonpath([a, b]) == b:
+            sys.stderr.write("fetch-deps: --dest must be a private directory outside third_party/\n")
+            sys.exit(2)
+    except ValueError:
+        pass
+PY
+else
+  if [ -z "${FETCH_DEPS_LOCKED:-}" ]; then
+    reexec=(python3 scripts/dependencies.py run -- env FETCH_DEPS_LOCKED=1 bash "$self")
+    if $tests_only; then reexec+=(--tests-only); fi
+    if [ -n "$seed_from" ]; then reexec+=(--seed-from "$seed_from"); fi
+    exec "${reexec[@]}"
+  fi
+  dest="$root/third_party"
 fi
 
 deps() { python3 "$root/scripts/dependencies.py" "$@"; }
 
-mkdir -p third_party
-cd third_party
+mkdir -p "$dest"
+cd "$dest"
 
 # fetch_url URL FILE: download a URL into FILE, retrying transient failures.
 # GitHub serves release assets through a short-lived signed URL, so a request
@@ -75,6 +113,9 @@ tla2tools() {
   # The upstream release URL is mutable. The repository retains the exact
   # oracle bytes used by the cached results; verify them before publication.
   bundled="$root/tests/deps/tla2tools.jar"
+  if [ ! -f "$bundled" ] && [ -n "$seed_from" ] && [ -f "$seed_from/tla2tools.jar" ]; then
+    bundled="$seed_from/tla2tools.jar"
+  fi
   if [ -f "$bundled" ]; then
     deps verify-jar "$bundled"
     tmp="$(mktemp .tla2tools.XXXXXX)"
@@ -133,14 +174,18 @@ community() {
     return 1
   fi
   url="$(deps pin-community url)"
+  src="$url"
   staged="$(mktemp -d .community.XXXXXX)"
-  if ! download "$url" "$staged/modules.jar"; then
+  if [ -n "$seed_from" ] && [ -f "$seed_from/community/modules.jar" ]; then
+    src="$seed_from/community/modules.jar"
+    cp "$src" "$staged/modules.jar"
+  elif ! download "$url" "$staged/modules.jar"; then
     rm -rf "$staged"
     return 1
   fi
   if ! deps verify-community "$staged/modules.jar"; then
     rm -rf "$staged"
-    echo "fetch-deps: refusing the bytes served by $url for $file" >&2
+    echo "fetch-deps: refusing the bytes served by $src for $file" >&2
     return 1
   fi
   (cd "$staged" && unzip -q -o modules.jar '*.tla' -d .)
@@ -150,13 +195,29 @@ community
 
 if [ ! -d tlapm ]; then
   staged="$(mktemp -d .tlapm.XXXXXX)"
-  download https://github.com/tlaplus/tlapm/archive/main.tar.gz "$staged/main.tar.gz"
-  tar -xzf "$staged/main.tar.gz" -C "$staged"
-  mv "$staged/tlapm-main" tlapm
-  rm -rf "$staged"
+  if [ -n "$seed_from" ] && [ -d "$seed_from/tlapm/library" ] \
+     && find "$seed_from/tlapm/library" -name '*.tla' -print -quit | grep -q .; then
+    cp -R "$seed_from/tlapm/library" "$staged/library"
+    mv "$staged" tlapm
+  else
+    if ! download https://github.com/tlaplus/tlapm/archive/main.tar.gz "$staged/main.tar.gz" \
+       || ! tar -xzf "$staged/main.tar.gz" -C "$staged"; then
+      rm -rf "$staged"
+      exit 1
+    fi
+    mv "$staged/tlapm-main" tlapm
+    rm -rf "$staged"
+  fi
 fi
 
 for m in Apalache Variants Option; do
-  download "https://raw.githubusercontent.com/apalache-mc/apalache/main/src/tla/$m.tla" "apalache/$m.tla"
+  if [ ! -e "apalache/$m.tla" ] && [ -n "$seed_from" ] && [ -s "$seed_from/apalache/$m.tla" ]; then
+    mkdir -p apalache
+    tmp="$(mktemp "apalache/.$m.tla.XXXXXX")"
+    cp "$seed_from/apalache/$m.tla" "$tmp"
+    mv -f "$tmp" "apalache/$m.tla"
+  else
+    download "https://raw.githubusercontent.com/apalache-mc/apalache/main/src/tla/$m.tla" "apalache/$m.tla"
+  fi
 done
 echo ok

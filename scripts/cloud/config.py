@@ -49,6 +49,27 @@ RSPROXY = {
     "index": "sparse+https://rsproxy.cn/index/",
 }
 
+# Ordered China mainland rustup mirrors tried before falling back to upstream
+# (sh.rustup.rs). Tencent's own mirror is fast inside Tencent Cloud mainland
+# VPCs; USTC and rsproxy.cn provide independent backups when one mirror stalls.
+RUST_MIRRORS = (
+    {
+        "rustup_init": "https://mirrors.cloud.tencent.com/rustup/rustup/rustup-init.sh",
+        "dist": "https://mirrors.cloud.tencent.com/rustup",
+        "update_root": "https://mirrors.cloud.tencent.com/rustup/rustup",
+    },
+    {
+        "rustup_init": "https://mirrors.ustc.edu.cn/rust-static/rustup/rustup-init.sh",
+        "dist": "https://mirrors.ustc.edu.cn/rust-static",
+        "update_root": "https://mirrors.ustc.edu.cn/rust-static/rustup",
+    },
+    {
+        "rustup_init": RSPROXY["rustup_init"],
+        "dist": RSPROXY["dist"],
+        "update_root": RSPROXY["update_root"],
+    },
+)
+
 # Environment variables that point subprocesses at a proxy.
 PROXY_VARS = ("https_proxy", "HTTPS_PROXY", "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY", "no_proxy", "NO_PROXY")
 

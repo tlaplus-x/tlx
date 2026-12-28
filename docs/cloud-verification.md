@@ -30,19 +30,27 @@ concurrent JVMs. See [configuration.md](configuration.md) for the heap override 
 marker.
 
 Cloud verification is also the Linux portability check, and `--bench` runs `bench.py` there for
-records on a quiet machine. The launcher pushes the revision with git, uploads `corpus/out/` (the
-TLC oracle is cached, so remote runs need no Java) and the harness scripts, and by default
-provisions `third_party/` on the instance itself: `scripts/fetch-deps.sh` checks out the pinned
-`tlaplus/Examples` baseline and tools, and `scripts/fetch-external.py` fetches the pinned external
-corpora over the instance's fast datacenter ingress instead of uploading the local store over a
-slow outbound link. If that remote fetch fails, the launcher validates the local store (pinned
-`Examples`, TLC and CommunityModules jars, required module files and the pinned external corpora)
-and warns before falling back to uploading it with the same rsync filter as
-`--third-party-from upload`; an incomplete or drifted local store is refused with diagnostics
-instead of being copied. It installs the pinned Rust toolchain (upstream, or through `rsproxy.cn` in a mainland region
-with `--rust-from auto`; a mirror answer that is empty or fails falls back to
-`https://sh.rustup.rs`, and `~/tlx-env.sh` records the source that installed the toolchain), runs
-this tree's `verify.py -j <vCPUs-1>` with the output streamed back, and copies results
+records on a quiet machine. The launcher uploads a depth-1 shallow snapshot in parallel retriable
+SHA-256-verified chunks to mainland instances (or seeds the target revision / `origin` merge-base
+with a shallow fetch from public HTTPS `origin` and pushes any remaining local commits with git
+elsewhere), uploads `corpus/out/` when present locally (the TLC oracle is cached, so remote runs
+need no Java) and the harness scripts, and by default provisions `third_party/` on the instance
+itself:
+`scripts/fetch-deps.sh` checks out the pinned `tlaplus/Examples` baseline and tools (or uses
+`--tests-only` when every requested suite is in the explicit `build` / `spectest*` / `fuzz*`
+allowlist; `cargo-test*`, `tlcsuite`, `corpus*`, `--bench`, and `--oracle` keep full provisioning),
+and `scripts/fetch-external.py` fetches the pinned external corpora for full runs over the
+instance's fast datacenter ingress instead of uploading the local store over a slow outbound link.
+If that remote fetch fails,
+the launcher validates the local store (pinned `Examples`, TLC and CommunityModules jars, required
+module files and the pinned external corpora) and warns before falling back to uploading it with the
+same rsync filter as `--third-party-from upload`; an incomplete or drifted local store is refused
+with diagnostics instead of being copied. It installs the pinned Rust toolchain (upstream, or
+through ordered mainland mirrors — `mirrors.cloud.tencent.com`, `mirrors.ustc.edu.cn`, and
+`rsproxy.cn` — in a mainland region with `--rust-from auto`; each mirror attempt is timeout-bounded
+and an empty, failing, or stalled mirror advances to the next mirror and finally falls back to
+`https://sh.rustup.rs`, and `~/tlx-env.sh` records only the source that installed the toolchain),
+runs this tree's `verify.py -j <vCPUs-1>` with the output streamed back, and copies results
 (`summary.json`, logs, `cloud.json` with instance type, price and phase times) to
 `target/verify/<time>-<rev>-<provider>/`. The exit code is `verify.py`'s (0/1), or one
 of the stop codes below. Provider modules (`scripts/cloud_*.py`) implement identity check, offer
