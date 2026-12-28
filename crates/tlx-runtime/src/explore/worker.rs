@@ -12,6 +12,7 @@ use super::live_probe::{LiveProbe, PendingEdge};
 use super::order::OrderLocal;
 use super::pipe::{PipeRing, PIPE_CAP};
 use super::safepoint::STOP;
+use super::sweepline::WorkerSweepLine;
 use super::tracelog::{log_ref, LogRef, NO_PARENT};
 use super::{fp_set_full, invariant_failure, Failure, Outcome, OutdegreeHist, Shared, SP_GROW};
 use crate::fpset::Full;
@@ -54,7 +55,7 @@ pub(super) struct WorkerState<'s, 'm, M: Model> {
     pub(super) generated: u64,
     pub(super) max_depth: u32,
     /// New states found by the current expansion.
-    new_states: u64,
+    pub(super) new_states: u64,
     pub(super) outdegree: OutdegreeHist,
     /// The depth of the tasks being expanded, and `generated` and
     /// `outdegree` before the first of them (while archiving).
@@ -109,6 +110,8 @@ pub(super) struct WorkerState<'s, 'm, M: Model> {
     /// Failing states already counted in `Model::extra_generated()` whose
     /// `ModelError` was preempted by an earlier buffered failure in `PipeRing`.
     discarded_extra: u64,
+    /// Worker-local sweep-line staging state (`None` when sweep-line is inactive).
+    pub(super) sweep: Option<WorkerSweepLine<M::State>>,
 }
 
 /// Deferred queue push/offer for multi-worker buffering observed searches so
@@ -159,6 +162,12 @@ pub(super) struct WorkerOut<'m, S> {
     pub(super) live_probe_error: Option<ModelError>,
 }
 
+/// Outcome produced by one step of `WorkerState::check_successor_safety`.
+pub(super) enum SafetyHit {
+    Invariant(Outcome),
+    Transition(Outcome),
+}
+
 impl<'s, 'm, M: Model> WorkerState<'s, 'm, M> {
     /// A worker of `shared`, expanding its tasks through `local`, with the
     /// history shard `shard` it writes its trace log to.
@@ -200,6 +209,7 @@ impl<'s, 'm, M: Model> WorkerState<'s, 'm, M> {
             defer_edges,
             edge_pending: Vec::new(),
             discarded_extra: 0,
+            sweep: shared.sweepline.is_some().then(|| WorkerSweepLine::new(me)),
         }
     }
 }
@@ -213,6 +223,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         if self.roots_deposited {
             return;
         }
+        self.flush_sweepline();
         let mut roots = self.shared.gc_roots[self.me].lock();
         let (reader, batch, writer, archive) = self.local.take_gc_parts();
         roots.reader = reader;
@@ -376,7 +387,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
                 self.path = None;
             }
         }
-        self.outdegree.add(self.new_states);
+        self.record_task_outdegree(task.log);
         self.expanded += 1;
         if self.expanded.is_multiple_of(TICK) {
             self.tick();
@@ -394,6 +405,9 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
     fn tick(&mut self) {
         self.maybe_purge_local_heap();
         self.local.spill();
+        if self.shared.sweepline.as_ref().is_some_and(|sl| sl.staging.is_spilling()) {
+            self.flush_sweepline();
+        }
         self.spill_logs(false);
         self.spill_candidates();
         self.check_archive();
@@ -633,7 +647,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         let mut ring: PipeRing<(M::State, u32, u64, u64), PIPE_CAP> = PipeRing::new();
         let mut pending_filtered = (0u64, 0u32);
         let drain_actions = self.shared.slots.len() == 1 || STATS;
-        let probe = (!COV && model.action_property_names().is_empty()).then(|| self.shared.seen.probe());
+        let probe = (!COV && self.sweep.is_none() && model.action_property_names().is_empty()).then(|| self.shared.seen.probe());
         let res = model.successors_pipelined_dedup(&task.state, drain_actions, probe, &mut |ev| match ev {
             crate::model::SuccessorEvent::Emit(t, a) => {
                 if STATS
@@ -765,6 +779,63 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             |collect| model.check_transition_gc(&task.state, t, collect),
             |r| matches!(r, Err(e) if e.is_store_full()),
         )
+    }
+
+    /// Run timed invariant checks for successor `t` (GC-aware when `store_gc`
+    /// is present), returning the mapped `Outcome` on violation or error.
+    #[inline]
+    fn check_successor_invariant<const STATS: bool>(&mut self, task: &Task<M::State>, t: &M::State) -> Option<Outcome> {
+        let span = if STATS { stats::span() } else { stats::Span::Off };
+        let f = if self.shared.store_gc.is_some() {
+            self.invariant_with_store_gc(task, t, NO_PARENT)
+        } else {
+            invariant_failure(self.shared.model, t, NO_PARENT)
+        };
+        span.end(T::Invariants);
+        f.map(|(outcome, _)| outcome)
+    }
+
+    /// Run timed action-property checks for transition `(task.state, t)`
+    /// (GC-aware when `store_gc` is present), mapping violations and errors to
+    /// their named `Outcome`.
+    #[inline]
+    fn check_successor_transition<const STATS: bool>(&mut self, task: &Task<M::State>, t: &M::State) -> Option<Outcome> {
+        let span = if STATS { stats::span() } else { stats::Span::Off };
+        let transition = if self.shared.store_gc.is_some() {
+            self.transition_with_store_gc(task, t)
+        } else {
+            self.shared.model.check_transition(&task.state, t)
+        };
+        span.end(T::Transition);
+        match transition {
+            Ok(None) => None,
+            Ok(Some(i)) => Some(Outcome::ActionPropertyViolated(self.shared.model.action_property_names()[i].clone())),
+            Err(e) => Some(Outcome::Error(e)),
+        }
+    }
+
+    /// Execute the explorer's canonical per-successor safety-check sequence:
+    /// conditional timed invariant check, then unconditional timed
+    /// action-property check (TLC: implied actions). Call sites retain
+    /// eligibility, depth updates, eager vs. deferred trace logging, and
+    /// `-continue` policy via `on_hit`.
+    #[inline]
+    pub(super) fn check_successor_safety<const STATS: bool>(
+        &mut self,
+        task: &Task<M::State>,
+        t: &M::State,
+        check_inv: bool,
+        mut on_hit: impl FnMut(&mut Self, SafetyHit) -> Result<(), Failure>,
+    ) -> Result<(), Failure> {
+        if check_inv {
+            if let Some(outcome) = self.check_successor_invariant::<STATS>(task, t) {
+                on_hit(self, SafetyHit::Invariant(outcome))?;
+            }
+        }
+        if let Some(outcome) = self.check_successor_transition::<STATS>(task, t) {
+            on_hit(self, SafetyHit::Transition(outcome))?;
+        }
+        Ok(())
     }
 
     /// Process successor `t` of `task` by action `a` as it is generated
@@ -1041,6 +1112,14 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             Ok(b) => b,
             Err(e) => return Err((Outcome::Error(e), self.append_log(task.log, fp))),
         };
+        let t = if in_model && self.sweep.is_some() {
+            match self.route_sweepline_successor::<STATS>(task, t, fp)? {
+                Some(t) => t,
+                None => return Ok(()),
+            }
+        } else {
+            t
+        };
         // States outside the model are not added to the seen set, but are
         // checked against the invariants every time they are generated.
         // (At the high watermark, the set asks to grow at a safepoint.)
@@ -1080,45 +1159,36 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
                     self.slot.max_depth.store(depth as u64, Ordering::Relaxed);
                 }
             }
-            let span = if STATS { stats::span() } else { stats::Span::Off };
-            let f =
-                if self.shared.store_gc.is_some() { self.invariant_with_store_gc(task, &t, r) } else { invariant_failure(model, &t, r) };
-            span.end(T::Invariants);
-            let mut inv_violated = false;
-            if let Some(f) = f {
-                if self.shared.opts.continue_on_violation && matches!(f.0, Outcome::InvariantViolated(_)) {
-                    inv_violated = true;
-                    self.shared.record_continued(f.0, f.1, task.depth, false, depth, (!in_model).then_some(&t));
-                } else {
-                    return Err(f);
-                }
-            }
-            if !inv_violated {
-                if let Some(k) = key {
-                    if self.checked_outside.is_empty() {
-                        self.checked_outside = vec![0; CHECKED_OUTSIDE_SLOTS];
-                    }
-                    self.checked_outside[k as usize & (CHECKED_OUTSIDE_SLOTS - 1)] = k;
-                }
-            }
         }
-        // Action properties are checked on every transition (TLC: implied actions).
-        let span = if STATS { stats::span() } else { stats::Span::Off };
-        let transition =
-            if self.shared.store_gc.is_some() { self.transition_with_store_gc(task, &t) } else { model.check_transition(&task.state, &t) };
-        span.end(T::Transition);
-        match transition {
-            Ok(None) => {}
-            Ok(Some(i)) => {
-                let r = lr.unwrap_or_else(|| self.append_log(task.log, fp));
-                let outcome = Outcome::ActionPropertyViolated(model.action_property_names()[i].clone());
-                if self.shared.opts.continue_on_violation {
-                    self.shared.record_continued(outcome, r, task.depth, false, depth, (!in_model || lr.is_none()).then_some(&t));
+        let mut inv_violated = false;
+        self.check_successor_safety::<STATS>(task, &t, new, |w, hit| match hit {
+            SafetyHit::Invariant(outcome) => {
+                let r = lr.unwrap();
+                if w.shared.opts.continue_on_violation && matches!(outcome, Outcome::InvariantViolated(_)) {
+                    inv_violated = true;
+                    w.shared.record_continued(outcome, r, task.depth, false, depth, (!in_model).then_some(&t));
+                    Ok(())
                 } else {
-                    return Err((outcome, r));
+                    Err((outcome, r))
                 }
             }
-            Err(e) => return Err((Outcome::Error(e), lr.unwrap_or_else(|| self.append_log(task.log, fp)))),
+            SafetyHit::Transition(outcome) => {
+                let r = lr.unwrap_or_else(|| w.append_log(task.log, fp));
+                if w.shared.opts.continue_on_violation && matches!(outcome, Outcome::ActionPropertyViolated(_)) {
+                    w.shared.record_continued(outcome, r, task.depth, false, depth, (!in_model || lr.is_none()).then_some(&t));
+                    Ok(())
+                } else {
+                    Err((outcome, r))
+                }
+            }
+        })?;
+        if new && !inv_violated {
+            if let Some(k) = key {
+                if self.checked_outside.is_empty() {
+                    self.checked_outside = vec![0; CHECKED_OUTSIDE_SLOTS];
+                }
+                self.checked_outside[k as usize & (CHECKED_OUTSIDE_SLOTS - 1)] = k;
+            }
         }
         // Record or probe liveness atoms only after per-successor safety checks
         // (constraints, invariants, action properties) succeed; when liveness
@@ -1265,7 +1335,20 @@ fn run_worker_in<'s, 'm, M: Model>(
         // Exact BFS: level after level, each in FIFO order.
         loop {
             w.expand_level(false);
-            if shared.control().stopped() || w.local.next_len() == 0 {
+            if shared.control().stopped() {
+                break;
+            }
+            if w.local.next_len() == 0 {
+                if shared.model.stop_requested() {
+                    shared.control().stop();
+                    break;
+                }
+                if let Some(sl) = &shared.sweepline {
+                    if !sl.advance_stratum_single(&mut w) {
+                        break;
+                    }
+                    continue;
+                }
                 break;
             }
             if let Some(p) = shared.periodic.as_ref().filter(|p| p.due()) {
@@ -1290,6 +1373,7 @@ fn run_worker_in<'s, 'm, M: Model>(
             }
         }
     }
+    w.flush_sweepline();
     w.leave_safepoints();
     w.take_roots();
     w.spill_logs(true);

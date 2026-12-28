@@ -148,7 +148,8 @@ fn insert_dead_bounded(dead: &mut BTreeMap<u64, u64>, lo: u64, hi: u64) {
 
 /// A file of blocks.
 pub struct BlockStore {
-    file: File,
+    id: u64,
+    nocache: bool,
     path: PathBuf,
     /// Filesystem allocation unit (at least `PAGE`).
     unit: u64,
@@ -165,6 +166,18 @@ pub struct BlockStore {
     _dir: DirLease,
 }
 
+fn apply_nocache(file: &File, nocache: bool) {
+    #[cfg(target_os = "macos")]
+    if nocache {
+        use std::os::fd::AsRawFd;
+        // (Best effort: only a hint to the page cache.)
+        // SAFETY: a valid descriptor.
+        unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (file, nocache);
+}
+
 impl BlockStore {
     #[cfg(test)]
     pub(crate) fn dead_intervals_len(&self) -> usize {
@@ -173,25 +186,19 @@ impl BlockStore {
 
     /// A new file at `path`; with `nocache`, written and read past the page
     /// cache where the system allows (macOS).
-    pub(super) fn create(path: PathBuf, dir: DirLease, ctx: Arc<Ctx>, nocache: bool) -> Result<BlockStore, IoError> {
+    pub(super) fn create(id: u64, path: PathBuf, dir: DirLease, ctx: Arc<Ctx>, nocache: bool) -> Result<BlockStore, IoError> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create_new(true)
             .open(&path)
             .map_err(|e| IoError(format!("cannot create the spill file {}: {e}", path.display())))?;
-        #[cfg(target_os = "macos")]
-        if nocache {
-            use std::os::fd::AsRawFd;
-            // (Best effort: only a hint to the page cache.)
-            // SAFETY: a valid descriptor.
-            unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
-        }
-        #[cfg(not(target_os = "macos"))]
-        let _ = nocache;
+        apply_nocache(&file, nocache);
         let unit = fs_info(&path).map_or(PAGE as u64, |(_, _, fr)| fr.max(PAGE as u64));
+        ctx.fd_cache.lock().insert(id, Arc::new(file));
         Ok(BlockStore {
-            file,
+            id,
+            nocache,
             path,
             unit,
             alloc: Mutex::new(AllocState {
@@ -210,6 +217,21 @@ impl BlockStore {
             ctx,
             _dir: dir,
         })
+    }
+
+    /// Borrow an open `File` descriptor for this store from `ctx.fd_cache`,
+    /// reopening `self.path` transparently if it was evicted from the LRU.
+    fn open_file(&self) -> Result<Arc<File>, IoError> {
+        if let Some(f) = self.ctx.fd_cache.lock().get(self.id) {
+            return Ok(f);
+        }
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&self.path)
+            .map_err(|e| IoError(format!("cannot reopen the spill file {}: {e}", self.path.display())))?;
+        apply_nocache(&file, self.nocache);
+        Ok(self.ctx.fd_cache.lock().insert(self.id, Arc::new(file)))
     }
 
     pub fn path(&self) -> &std::path::Path {
@@ -316,8 +338,9 @@ impl BlockStore {
     /// error such as `EFBIG`/`ENOSPC`) retains its physical reservation until
     /// `Drop` unlinks the file.
     fn append_with(&self, len: u64, write_fn: impl FnOnce(&File, u64) -> std::io::Result<()>) -> Result<u64, IoError> {
+        let file = self.open_file()?;
         let (off, used_after) = self.reserve_append(len)?;
-        let res = write_fn(&self.file, off);
+        let res = write_fn(&file, off);
         if len > 0 {
             let mut st = self.alloc.lock();
             st.in_flight_writes -= 1;
@@ -383,7 +406,8 @@ impl BlockStore {
         if data.is_empty() {
             return Ok(());
         }
-        self.file.write_all_at(data, off).map_err(|e| {
+        let file = self.open_file().map_err(|e| self.ctx.fail(e))?;
+        file.write_all_at(data, off).map_err(|e| {
             self.alloc.lock().has_failed_write = true;
             self.ctx.fail(IoError(format!("cannot write the spill file {}: {e}", self.path.display())))
         })
@@ -451,6 +475,63 @@ impl BlockStore {
         }
     }
 
+    /// Append one self-checksummed sequential stream chunk (`[sum: u32][len: u32][data]`)
+    /// so sequential run readers require zero per-block `BlockRef` metadata in RAM.
+    /// Returns the new byte end offset of the store.
+    pub(crate) fn append_stream_chunk(&self, data: &[u8]) -> Result<u64, IoError> {
+        let len = u32::try_from(data.len()).map_err(|_| IoError("stream chunk exceeds u32::MAX".into()))?;
+        let mut hdr = [0u8; 8];
+        hdr[0..4].copy_from_slice(&checksum(data).to_le_bytes());
+        hdr[4..8].copy_from_slice(&len.to_le_bytes());
+        let total = 8u64 + data.len() as u64;
+        match self.append_with(total, |file, off| {
+            file.write_all_at(&hdr, off)?;
+            if !data.is_empty() {
+                file.write_all_at(data, off + 8)?;
+            }
+            Ok(())
+        }) {
+            Ok(off) => Ok(off + total),
+            Err(e) => Err(self.ctx.fail(e)),
+        }
+    }
+
+    /// Read the next self-checksummed sequential stream chunk starting at `*off`
+    /// (up to `end`) into `out`, advancing `*off`. Returns `Ok(false)` at EOF.
+    pub(crate) fn read_stream_chunk(&self, off: &mut u64, end: u64, out: &mut Vec<u8>) -> Result<bool, IoError> {
+        if *off >= end {
+            return Ok(false);
+        }
+        if end - *off < 8 {
+            return Err(self.ctx.fail(IoError(format!("the spill file {} is truncated at offset {}", self.path.display(), *off))));
+        }
+        let file = self.open_file().map_err(|e| self.ctx.fail(e))?;
+        let mut hdr = [0u8; 8];
+        file.read_exact_at(&mut hdr, *off)
+            .map_err(|e| self.ctx.fail(IoError(format!("cannot read the spill file {}: {e}", self.path.display()))))?;
+        let want_sum = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+        let next = *off + 8 + len as u64;
+        if next > end {
+            return Err(self.ctx.fail(IoError(format!("the spill file {} is truncated at offset {}", self.path.display(), *off))));
+        }
+        out.resize(len, 0);
+        if len > 0 {
+            file.read_exact_at(out, *off + 8)
+                .map_err(|e| self.ctx.fail(IoError(format!("cannot read the spill file {}: {e}", self.path.display()))))?;
+        }
+        self.ctx.read.fetch_add(8 + len as u64, Ordering::Relaxed);
+        if checksum(out) != want_sum {
+            return Err(self.ctx.fail(IoError(format!(
+                "the spill file {} is corrupt: checksum mismatch at offset {}",
+                self.path.display(),
+                *off
+            ))));
+        }
+        *off = next;
+        Ok(true)
+    }
+
     /// Read block `r` whole (checksums verified).
     pub fn read(&self, r: &BlockRef) -> Result<Vec<u8>, IoError> {
         let mut out = vec![0u8; r.len];
@@ -497,8 +578,8 @@ impl BlockStore {
     }
 
     fn read_pages(&self, r: &BlockRef, start: usize, buf: &mut [u8]) -> Result<(), IoError> {
-        self.file
-            .read_exact_at(buf, r.off + start as u64)
+        let file = self.open_file().map_err(|e| self.ctx.fail(e))?;
+        file.read_exact_at(buf, r.off + start as u64)
             .map_err(|e| self.ctx.fail(IoError(format!("cannot read the spill file {}: {e}", self.path.display()))))?;
         self.ctx.read.fetch_add(buf.len() as u64, Ordering::Relaxed);
         Ok(())
@@ -531,10 +612,11 @@ impl BlockStore {
         let base = lo / page * page;
         let len = usize::try_from(hi - base)
             .map_err(|_| IoError(format!("cannot map the spill file {}: range too large", self.path.display())))?;
+        let file = self.open_file()?;
         // SAFETY: a valid descriptor; a new read-only mapping (no address given)
         // of bytes the file has.
         let ptr =
-            unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, self.file.as_raw_fd(), base as libc::off_t) };
+            unsafe { libc::mmap(std::ptr::null_mut(), len, libc::PROT_READ, libc::MAP_SHARED, file.as_raw_fd(), base as libc::off_t) };
         if ptr == libc::MAP_FAILED {
             let err = std::io::Error::last_os_error();
             return Err(IoError(format!("cannot map the spill file {}: {err}", self.path.display())));
@@ -581,7 +663,10 @@ impl BlockStore {
         // all data pages—including any whose partial-page dead intervals were
         // evicted from `dead`—and releases extent-tree metadata blocks.
         if st.live_blocks == 0 && st.in_flight_writes == 0 && !st.has_failed_write && st.end > 0 {
-            match self.file.set_len(0) {
+            let trunc = self.open_file().and_then(|file| {
+                file.set_len(0).map_err(|e| IoError(format!("cannot truncate the spill file {}: {e}", self.path.display())))
+            });
+            match trunc {
                 Ok(()) => {
                     let data_sub = st.live_data;
                     let phys_sub = st.live_data + st.worst_meta;
@@ -601,7 +686,7 @@ impl BlockStore {
                     // Truncation failed: keep the physical reservation and
                     // surface the cleanup I/O error.
                     drop(st);
-                    let _ = self.ctx.fail(IoError(format!("cannot truncate the spill file {}: {e}", self.path.display())));
+                    let _ = self.ctx.fail(e);
                     return 0;
                 }
             }
@@ -617,7 +702,8 @@ impl BlockStore {
             insert_dead_bounded(&mut st.dead, lo, hi);
             return 0;
         }
-        if !punch_hole(&self.file, punch_start, punch_end - punch_start) {
+        let punched = self.open_file().is_ok_and(|file| punch_hole(&file, punch_start, punch_end - punch_start));
+        if !punched {
             // Hole punching is unsupported or failing on this store; switch to
             // unlink-only reclamation and drop dead-interval bookkeeping.
             st.punch_disabled = true;
@@ -668,6 +754,7 @@ impl BlockStore {
 
 impl Drop for BlockStore {
     fn drop(&mut self) {
+        self.ctx.fd_cache.lock().remove(self.id);
         self.ctx.used.fetch_sub(self.live.load(Ordering::Relaxed), Ordering::Relaxed);
         let phys = self.phys_live.load(Ordering::Relaxed);
         match std::fs::remove_file(&self.path) {

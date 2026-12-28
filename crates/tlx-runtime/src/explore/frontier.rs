@@ -121,6 +121,14 @@ impl<'m, S> Frontier<'m, S> {
         }
     }
 
+    /// Allow `Block::Objects` in this frontier's queue to pack mixed-depth
+    /// tasks without closing on depth changes (used by sweep-line exploration,
+    /// where checkpoints and archiving are inactive).
+    pub(super) fn with_mixed_depth_objects(mut self) -> Frontier<'m, S> {
+        self.queue = self.queue.with_mixed_depth_objects();
+        self
+    }
+
     /// The part of worker `me` (archiving the states it is done with if
     /// `archiving`).
     pub(super) fn local(&self, me: usize, archiving: bool) -> Local<'_, 'm, S> {
@@ -152,6 +160,22 @@ impl<'m, S> Frontier<'m, S> {
     /// Level-synchronous search, by the barrier leader: make the blocks
     /// submitted by the workers the current level.
     pub(super) fn install(&self) {
+        self.queue.install();
+    }
+
+    /// Open a temporary writer for loading a sweep-line stratum at a barrier.
+    pub(super) fn stratum_writer(&self) -> Writer<S> {
+        self.queue.writer()
+    }
+
+    /// Push a task into a barrier-owned sweep-line stratum writer.
+    pub(super) fn push_stratum(&self, w: &mut Writer<S>, task: Task<S>, fp: u64) {
+        self.queue.push(w, task, fp);
+    }
+
+    /// Install a barrier-owned sweep-line stratum writer as the active level.
+    pub(super) fn install_stratum(&self, w: &mut Writer<S>) {
+        self.queue.submit(0, w);
         self.queue.install();
     }
 

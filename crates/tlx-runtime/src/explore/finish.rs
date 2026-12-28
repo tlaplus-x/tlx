@@ -51,13 +51,17 @@ pub(super) fn finalize<'m, M: Model>(
         stats.left += o.left as u64;
         outdegree.merge(&o.outdegree);
     }
+    if let Some(sl) = &shared.sweepline {
+        outdegree.merge(&sl.finish_outdegree());
+    }
+    stats.left += shared.sweepline_queued();
     stats.outdegree = outdegree.summary();
 
     let discarded_extra: u64 = outs.iter().map(|o| o.discarded_extra).sum();
     let extra = (model.extra_generated() - extra_at_start).saturating_sub(discarded_extra);
     stats.generated = stats.init_generated + shared.worker_generated() + extra;
     let coverage = counting.then(|| shared.coverage());
-    stats.distinct = shared.seen.len() as u64;
+    stats.distinct = shared.total_distinct();
     stats.depth = if in_init { u32::from(stats.generated > 0) } else { shared.depth() as u32 };
 
     let mut failure = shared.failure.lock().take();
@@ -360,6 +364,9 @@ fn search_memory<'m, M: Model>(
     if let (Some(_), true) = (&shared.order, on) {
         stats::set("representative order (VIEW/SYMMETRY)", stats::Metric::Text("active".into()));
     }
+    if let (Some(sl), true) = (&shared.sweepline, on) {
+        sl.report_stats(&shared.seen);
+    }
     on.then(|| {
         shared.budget.sample();
         stats::SearchMem {
@@ -388,7 +395,8 @@ fn report_memory<'m, M: Model>(shared: &Shared<'m, M>, mem: Option<stats::Search
     let c = shared.opts.spill.counters();
     if c.blocks > 0 {
         let (queue_segs, archive_segs) = shared.frontier.spilled_segments();
-        stats::spill_done(c.written, c.read, c.peak, c.blocks, logs_spilled, queue_segs, archive_segs);
+        let sweep_segs = shared.sweepline.as_ref().map_or(0, |sl| sl.staging.spilled_segments());
+        stats::spill_done(c.written, c.read, c.peak, c.blocks, logs_spilled, queue_segs + sweep_segs, archive_segs);
     }
 }
 
@@ -400,7 +408,7 @@ pub(super) fn in_init_failed<'m, M: Model>(run: &Run<'m, M>, e: ModelError) -> R
     let shared = &run.shared;
     let mut stats = run.stats.clone();
     stats.generated = stats.init_generated + (shared.model.extra_generated() - run.extra_at_start);
-    stats.distinct = shared.seen.len() as u64;
+    stats.distinct = shared.total_distinct();
     stats.left = stats.init_distinct;
     stats.depth = u32::from(stats.generated > 0);
     let coverage = shared.opts.coverage.then(|| shared.coverage());

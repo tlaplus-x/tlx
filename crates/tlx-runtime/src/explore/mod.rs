@@ -41,6 +41,7 @@ mod resume;
 mod run;
 pub mod safepoint;
 mod store_gc;
+mod sweepline;
 mod tracelog;
 mod worker;
 
@@ -548,6 +549,9 @@ struct Shared<'m, M: Model> {
     /// `Stage::Frontier` (or after `relieve_archive` drops the archive) even
     /// if little new store growth occurred since the earlier Stage-1 sweep.
     store_gc_archive_live: AtomicUsize,
+    /// Zero-regress sweep-line frontier coordinator, active only when
+    /// `Model::progress_measure()` is present and compatible with the run.
+    sweepline: Option<sweepline::SweepLine<'m, M::State>>,
 }
 
 /// Scoped guard marking `Shared::store_gc_in_flight` active across a safepoint
@@ -838,6 +842,32 @@ impl<M: Model> Shared<'_, M> {
         TEST_SAFEPOINTS.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// Clear `self.seen` at a sweep-line stratum boundary while no worker holds
+    /// any reference into the fingerprint set (before workers start, in single-
+    /// worker mode between strata, or by the level-barrier leader while all
+    /// peer workers are parked at `levels.barrier`).
+    pub(super) fn clear_seen_at_stratum_boundary(&self, shrink_to_initial: bool) {
+        // SAFETY: called only before workers start, on the sole worker between
+        // strata, or by the level-barrier leader while all peer workers are
+        // parked at `levels.barrier` and out of safepoints; monitor threads
+        // read only atomic counters (`len`, `old_bytes`).
+        unsafe { self.seen.clear_exclusive(shrink_to_initial) };
+    }
+
+    /// Total distinct states discovered so far across all strata (equals
+    /// `self.seen.len()` when sweep-line is inactive).
+    pub(super) fn total_distinct(&self) -> u64 {
+        match &self.sweepline {
+            Some(sl) => sl.total_distinct(&self.seen),
+            None => self.seen.len() as u64,
+        }
+    }
+
+    /// States staged in future sweep-line strata (`0` when inactive).
+    pub(super) fn sweepline_queued(&self) -> u64 {
+        self.sweepline.as_ref().map_or(0, |sl| sl.queued_future())
+    }
+
     /// States generated so far by the workers (and before the resume point
     /// this search resumed from, if any).
     fn worker_generated(&self) -> u64 {
@@ -847,7 +877,8 @@ impl<M: Model> Shared<'_, M> {
     /// The deepest level reached so far.
     fn depth(&self) -> u64 {
         let init = (self.init_generated.load(Ordering::Relaxed) > 0) as u64;
-        self.slots.iter().map(|s| s.max_depth.load(Ordering::Relaxed)).max().unwrap_or(0).max(init).max(self.base_depth as u64)
+        let sl = self.sweepline.as_ref().map_or(0, |s| s.max_depth());
+        self.slots.iter().map(|s| s.max_depth.load(Ordering::Relaxed)).max().unwrap_or(0).max(init).max(self.base_depth as u64).max(sl)
     }
 }
 
@@ -880,16 +911,48 @@ impl<M: Model> Shared<'_, M> {
 
 impl<M: Model> live::Source for Shared<'_, M> {
     fn snapshot(&self) -> LiveStats {
-        let queued = self.frontier.queued();
+        let queued = self.frontier.queued() + self.sweepline_queued();
         LiveStats {
             generated: self.init_generated.load(Ordering::Relaxed) + self.worker_generated(),
-            distinct: self.seen.len() as u64,
+            distinct: self.total_distinct(),
             queue: queued,
             // As TLC: 1 while the initial states are computed.
             diameter: self.depth().max(1),
             initial: self.init_distinct.load(Ordering::Relaxed),
             duration_secs: self.start.elapsed().as_secs(),
         }
+    }
+}
+
+/// Check initial state `s` (logged at `at`) during `init_phase`, rooting `s`
+/// through `gc_store_exclusive`, giving collection I/O errors precedence, and
+/// latching value-store exhaustion.
+fn check_init_state_exclusive<M: Model>(
+    shared: &Shared<'_, M>,
+    seed: &mut Local<'_, '_, M::State>,
+    s: &M::State,
+    at: LogRef,
+    unarchived: Option<&M::State>,
+) -> Option<Failure> {
+    let mut io_err = None;
+    if let Some(gc) = shared.store_gc {
+        let f = check_init_state_gc(shared, s, at, unarchived, &mut |force_drop| match shared.gc_store_exclusive(seed, &[s], force_drop) {
+            Ok(()) => true,
+            Err(io) => {
+                io_err = Some(io);
+                false
+            }
+        });
+        if let Some(io) = io_err {
+            Some((Outcome::Io(io), NO_PARENT))
+        } else {
+            if matches!(&f, Some((Outcome::Error(e), _)) if e.is_store_full()) {
+                gc.mark_full();
+            }
+            f
+        }
+    } else {
+        check_init_state_gc(shared, s, at, unarchived, &mut |_| false)
     }
 }
 
@@ -1073,6 +1136,10 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
     let mut seq = Vec::new();
     // Whether an observer stopped the search (`SearchObserver::stop`).
     let mut stopped = false;
+    // Per-init sweep-line duplicate pre-filter & staged counter (used only when
+    // `shared.sweepline` is `Some`).
+    let mut init_filter = sweepline::ExactFilter::default();
+    let mut init_staged = 0u64;
     let keep_enumerating = |err: &Option<Failure>, observed: &Option<ModelError>, stopped: bool| -> bool {
         if stopped || observed.is_some() {
             return false;
@@ -1145,30 +1212,11 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
                 if let Some(o) = observer {
                     o.on_new_state(&s, fp, 1, None);
                 }
-                let mut io_err = None;
-                err = if let Some(gc) = shared.store_gc {
-                    let f = check_init_state_gc(shared, &s, lr, Some(&s), &mut |force_drop| match shared.gc_store_exclusive(
-                        seed,
-                        &[&s],
-                        force_drop,
-                    ) {
-                        Ok(()) => true,
-                        Err(io) => {
-                            io_err = Some(io);
-                            false
-                        }
-                    });
-                    if let Some(io) = io_err {
-                        Some((Outcome::Io(io), NO_PARENT))
-                    } else {
-                        if matches!(&f, Some((Outcome::Error(e), _)) if e.is_store_full()) {
-                            gc.mark_full();
-                        }
-                        f
-                    }
-                } else {
-                    check_init_state_gc(shared, &s, lr, Some(&s), &mut |_| false)
-                };
+                err = check_init_state_exclusive(shared, seed, &s, lr, Some(&s));
+                return keep_enumerating(&err, &observed, stopped);
+            }
+            if let Some(sl) = &shared.sweepline {
+                err = sl.admit_init(shared, seed, &mut log, &mut init_filter, &mut init_staged, s, fp);
                 return keep_enumerating(&err, &observed, stopped);
             }
             // (The workers have not started yet.)
@@ -1234,30 +1282,7 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
                         }
                     }
                     if observed.is_none() && !stopped && err.is_none() {
-                        let mut io_err = None;
-                        err = if let Some(gc) = shared.store_gc {
-                            let f = check_init_state_gc(shared, &t, lr, None, &mut |force_drop| match shared.gc_store_exclusive(
-                                seed,
-                                &[&t],
-                                force_drop,
-                            ) {
-                                Ok(()) => true,
-                                Err(io) => {
-                                    io_err = Some(io);
-                                    false
-                                }
-                            });
-                            if let Some(io) = io_err {
-                                Some((Outcome::Io(io), NO_PARENT))
-                            } else {
-                                if matches!(&f, Some((Outcome::Error(e), _)) if e.is_store_full()) {
-                                    gc.mark_full();
-                                }
-                                f
-                            }
-                        } else {
-                            check_init_state_gc(shared, &t, lr, None, &mut |_| false)
-                        };
+                        err = check_init_state_exclusive(shared, seed, &t, lr, None);
                     }
                     if err.is_none() && shared.store_gc.is_some_and(|gc| gc.needs_gc()) {
                         if let Err(io) = shared.gc_store_exclusive(seed, &[], false) {
@@ -1299,6 +1324,9 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
             if !shared.continued.lock().is_empty() {
                 err = Some((Outcome::Error(e), NO_PARENT));
             } else {
+                if let Some(sl) = &shared.sweepline {
+                    sl.count_init_strata_on_error(shared, stats);
+                }
                 return Err(e);
             }
         } else if let Some(e) = observed {
@@ -1311,6 +1339,15 @@ fn init_phase<M: Model>(shared: &Shared<'_, M>, seed: &mut Local<'_, '_, M::Stat
     }
     if let Some(o) = &shared.order {
         o.start(Arc::new(Positions::of_seq(&seq)));
+    }
+    if let Some(sl) = &shared.sweepline {
+        if err.is_none() && !stopped {
+            if let Err(f) = sl.finalize_init_strata(shared, seed, &mut log, stats) {
+                err = Some(f);
+            }
+        } else {
+            sl.count_init_strata_on_error(shared, stats);
+        }
     }
     Ok((vec![log], err))
 }
@@ -1340,7 +1377,7 @@ fn init_tableau_gc<M: Model>(
 
 /// Initial states between two applications of the memory budget while
 /// they are generated (`init_relieve`).
-const INIT_TICK: u64 = 1 << 14;
+pub(super) const INIT_TICK: u64 = 1 << 14;
 
 /// Report progress at `p.first`, then every `p.every`, until `done`.
 fn progress_monitor<M: Model>(shared: &Shared<'_, M>, p: &Progress, done: &tlx_base::par::Done) {

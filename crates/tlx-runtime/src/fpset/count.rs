@@ -80,6 +80,14 @@ impl Count {
     pub(super) fn get(&self) -> usize {
         self.stripes.iter().fold(self.flushed(), |n, s| n + s.0.load(Ordering::Relaxed))
     }
+
+    /// Reset all counters to zero (caller guarantees no concurrent inserts).
+    pub(super) fn reset(&self) {
+        self.flushed.0.store(0, Ordering::Relaxed);
+        for s in self.stripes.iter() {
+            s.0.store(0, Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(test)]

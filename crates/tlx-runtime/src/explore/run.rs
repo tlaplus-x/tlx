@@ -22,6 +22,7 @@ use super::order::Order;
 use super::relief::budget_monitor;
 use super::resume::{resume_phase, BaseCounters, Retention};
 use super::safepoint::Safepoint;
+use super::sweepline::SweepLine;
 use super::tracelog::TraceLog;
 use super::worker::{run_worker, Slot, WorkerOut};
 use super::{
@@ -139,7 +140,24 @@ pub(super) fn prepare<'m, M: Model>(
     // (Checkpoints need a way to write the states.)
     let ckpt = opts.checkpoint.clone().filter(|_| model.caps().format.is_some()).map(|c| CkptRun::new(c, nworkers, extra_at_start));
     let store_gc = model.caps().gc;
+    let sweepline = model
+        .progress_measure()
+        .filter(|_| {
+            matches!(from, Start::Init)
+                && observer.is_none()
+                && caps.live_atoms.is_none()
+                && opts.checkpoint.is_none()
+                && !opts.continue_on_violation
+                && !opts.coverage
+                && !model.representative_order()
+                && !model.uses_trace()
+        })
+        .map(|pm| SweepLine::new(pm, nworkers, caps.format, opts.queue, &opts.spill, store_gc.is_some()));
     let store_gc_guard = store_gc.map(|gc| gc.enter_scope());
+    let mut frontier = Frontier::new(nworkers, model.caps().format, opts.queue, &opts.spill);
+    if sweepline.is_some() {
+        frontier = frontier.with_mixed_depth_objects();
+    }
     let shared = Shared {
         model,
         opts,
@@ -147,7 +165,7 @@ pub(super) fn prepare<'m, M: Model>(
         quiet,
         halted: AtomicBool::new(false),
         seen: fp_set(opts),
-        frontier: Frontier::new(nworkers, model.caps().format, opts.queue, &opts.spill),
+        frontier,
         safepoint: Safepoint::new(nworkers),
         slots: (0..nworkers).map(|_| Slot { cov: (0..cov_len).map(|_| AtomicU64::new(0)).collect(), ..Slot::default() }).collect(),
         init_generated: AtomicU64::new(0),
@@ -157,7 +175,7 @@ pub(super) fn prepare<'m, M: Model>(
         continued: Mutex::new(Vec::new()),
         levels: Levels::new(nworkers),
         order,
-        retention: Retention::new(retain),
+        retention: Retention::new(retain && sweepline.is_none()),
         budget: MemBudget::new(opts.maxmem),
         base_generated,
         base_depth,
@@ -183,6 +201,7 @@ pub(super) fn prepare<'m, M: Model>(
         store_gc_drop_archive: AtomicBool::new(false),
         store_gc_in_flight: AtomicBool::new(false),
         store_gc_archive_live: AtomicUsize::new(0),
+        sweepline,
     };
 
     // Clear prior pressure shrink steps.
@@ -194,6 +213,10 @@ pub(super) fn prepare<'m, M: Model>(
         // from the start.)
         shared.frontier.squeeze(true);
         shared.frontier.spill_queue(true);
+        if let Some(sl) = &shared.sweepline {
+            sl.staging.squeeze(true);
+            sl.staging.spill_on(true);
+        }
         if shared.retention.on {
             shared.frontier.spill_archive();
         }
@@ -432,5 +455,97 @@ mod tests {
         assert!(r_obs.shared.order.is_none());
         assert!(r_obs.shared.probe_live_atoms.is_none());
         assert!(r_obs.shared.live_atoms.is_none());
+    }
+
+    #[test]
+    fn prepare_gates_sweepline_on_compatible_modes() {
+        struct PmModel {
+            inner: StubModel,
+            uses_trace: bool,
+        }
+        impl crate::ProgressMeasure<u64> for PmModel {
+            fn progress(&self, s: &u64) -> Result<u32, ModelError> {
+                Ok(*s as u32)
+            }
+        }
+        impl Model for PmModel {
+            type State = u64;
+            crate::model_without_checks!(but coarse_fingerprint);
+            fn init_states(&self, out: &mut dyn FnMut(u64)) -> Result<(), ModelError> {
+                self.inner.init_states(out)
+            }
+            fn successors(&self, s: &u64, out: &mut dyn FnMut(u64, u32) -> bool) -> Result<(), ModelError> {
+                self.inner.successors(s, out)
+            }
+            fn fingerprint(&self, s: &u64) -> u64 {
+                self.inner.fingerprint(s)
+            }
+            fn coarse_fingerprint(&self) -> bool {
+                self.inner.coarse_fingerprint()
+            }
+            fn representative_order(&self) -> bool {
+                self.inner.representative_order()
+            }
+            fn uses_trace(&self) -> bool {
+                self.uses_trace
+            }
+            fn check_invariants(&self, s: &u64) -> Result<Option<usize>, ModelError> {
+                self.inner.check_invariants(s)
+            }
+            fn invariant_names(&self) -> &[String] {
+                self.inner.invariant_names()
+            }
+            fn action_names(&self) -> &[String] {
+                self.inner.action_names()
+            }
+            fn render(&self, s: &u64) -> String {
+                self.inner.render(s)
+            }
+            fn caps(&self) -> crate::Caps<'_, u64> {
+                self.inner.caps()
+            }
+            fn progress_measure(&self) -> Option<&dyn crate::ProgressMeasure<u64>> {
+                Some(self)
+            }
+        }
+
+        let now = Instant::now();
+        let base_opts = Options { workers: 4, fp: crate::FpConfig::fixed(64), ..Default::default() };
+
+        // Plain safety model without progress_measure stays standard BFS.
+        let plain = StubModel::plain(false, false);
+        assert!(prepare(&plain, &base_opts, &Start::Init, false, None, now).shared.sweepline.is_none());
+
+        // Eligible model activates sweep-line and disables retention even when `retain = true`.
+        let eligible = PmModel { inner: StubModel::plain(true, false), uses_trace: false };
+        let run = prepare(&eligible, &base_opts, &Start::Init, true, None, now);
+        assert!(run.shared.sweepline.is_some());
+        assert!(!run.archiving, "sweep-line must disable layout-miss archive retention");
+
+        // Incompatible options / capabilities bypass sweep-line.
+        let cont_opts = Options { continue_on_violation: true, ..base_opts.clone() };
+        assert!(prepare(&eligible, &cont_opts, &Start::Init, false, None, now).shared.sweepline.is_none());
+
+        let cov_opts = Options { coverage: true, ..base_opts.clone() };
+        assert!(prepare(&eligible, &cov_opts, &Start::Init, false, None, now).shared.sweepline.is_none());
+
+        let ckpt_opts = Options { checkpoint: Some(crate::Checkpointer::new(crate::CheckpointConfig::default())), ..base_opts.clone() };
+        assert!(prepare(&eligible, &ckpt_opts, &Start::Init, false, None, now).shared.sweepline.is_none());
+
+        let rep = PmModel { inner: StubModel::plain(true, true), uses_trace: false };
+        assert!(prepare(&rep, &base_opts, &Start::Init, false, None, now).shared.sweepline.is_none());
+
+        let live = PmModel {
+            inner: StubModel { coarse: false, rep_order: false, has_live: true, record_live_graph: true, live_effects: false },
+            uses_trace: false,
+        };
+        assert!(prepare(&live, &base_opts, &Start::Init, false, None, now).shared.sweepline.is_none());
+
+        let trace_m = PmModel { inner: StubModel::plain(false, false), uses_trace: true };
+        assert!(prepare(&trace_m, &base_opts, &Start::Init, false, None, now).shared.sweepline.is_none());
+
+        struct DummyObs;
+        impl SearchObserver<u64> for DummyObs {}
+        assert!(prepare(&eligible, &base_opts, &Start::Init, false, Some(&DummyObs), now).shared.sweepline.is_none());
     }
 }

@@ -229,6 +229,61 @@ impl std::fmt::Display for IoError {
     }
 }
 
+/// Maximum number of open `BlockStore` file descriptors retained in `Ctx`'s
+/// LRU cache across all live spill stores, bounding kernel FD usage
+/// independently of how many generational spill files exist on disk.
+const MAX_OPEN_STORE_FDS: usize = 32;
+
+/// Small LRU cache of open `File` descriptors shared by all `BlockStore`s in a
+/// `Spill` context. Stores evicted from the cache stay on disk and reopen
+/// transparently on demand.
+#[derive(Default)]
+pub(crate) struct FdCache {
+    entries: Vec<(u64, Arc<File>)>,
+    peak: usize,
+}
+
+impl FdCache {
+    pub(crate) fn get(&mut self, id: u64) -> Option<Arc<File>> {
+        let pos = self.entries.iter().position(|(k, _)| *k == id)?;
+        let entry = self.entries.remove(pos);
+        let file = entry.1.clone();
+        self.entries.push(entry);
+        Some(file)
+    }
+
+    pub(crate) fn insert(&mut self, id: u64, file: Arc<File>) -> Arc<File> {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == id) {
+            let entry = self.entries.remove(pos);
+            let existing = entry.1.clone();
+            self.entries.push(entry);
+            return existing;
+        }
+        if self.entries.len() >= MAX_OPEN_STORE_FDS {
+            self.entries.remove(0);
+        }
+        self.entries.push((id, file.clone()));
+        self.peak = self.peak.max(self.entries.len());
+        file
+    }
+
+    pub(crate) fn remove(&mut self, id: u64) {
+        if let Some(pos) = self.entries.iter().position(|(k, _)| *k == id) {
+            self.entries.remove(pos);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peak(&self) -> usize {
+        self.peak
+    }
+}
+
 /// What the stores and the IO threads share: the configuration, the first
 /// error and the counters.
 pub(crate) struct Ctx {
@@ -253,6 +308,8 @@ pub(crate) struct Ctx {
     pub(crate) pending_writes: AtomicUsize,
     /// Peak concurrent in-flight asynchronous block writes.
     pub(crate) peak_pending_writes: AtomicUsize,
+    /// Bounded LRU cache of open `BlockStore` file descriptors.
+    pub(crate) fd_cache: Mutex<FdCache>,
 }
 
 impl Ctx {
@@ -337,6 +394,7 @@ impl Spill {
             blocks: AtomicU64::new(0),
             pending_writes: AtomicUsize::new(0),
             peak_pending_writes: AtomicUsize::new(0),
+            fd_cache: Mutex::new(FdCache::default()),
         };
         Spill(Arc::new(Inner {
             ctx: Arc::new(ctx),
@@ -428,7 +486,22 @@ impl Spill {
         let dir = self.dir_lease()?;
         let n = self.0.files.fetch_add(1, Ordering::Relaxed);
         let path = dir.dir().path.join(format!("{name}-{n}.spill"));
-        BlockStore::create(path, dir, self.0.ctx.clone(), nocache).map(Arc::new).map_err(|e| self.0.ctx.fail(e))
+        BlockStore::create(n, path, dir, self.0.ctx.clone(), nocache).map(Arc::new).map_err(|e| self.0.ctx.fail(e))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_store_fds(&self) -> usize {
+        self.0.ctx.fd_cache.lock().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn peak_open_store_fds(&self) -> usize {
+        self.0.ctx.fd_cache.lock().peak()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stores_created(&self) -> u64 {
+        self.0.files.load(Ordering::Relaxed)
     }
 
     fn threads(&self) -> &Threads {
