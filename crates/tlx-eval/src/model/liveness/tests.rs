@@ -799,15 +799,20 @@ fn liveness_builder_unwraps_param_const_collapses_action_compounds_rejects_case_
         Leads(P, Q) == P ~> Q\n\
         Apply(Op(_), arg) == Op(arg)\n\
         Apply2(Op(_, _), a, b) == Op(a, b)\n\
+        WrapUnary(F(_)) == []F(0)\n\
+        EvEq(k) == <>(x = k)\n\
         TemporalOp(P) == []<>P\n\
         WrapLet(P) == LET Q == []P IN Q\n\
         WrapLetAct(A) == LET Q == A IN []<>Q\n\
         PropAlwaysOf == AlwaysOf(<>(x = 0))\n\
         PropAlwaysAct == AlwaysAct(x' = x)\n\
         PropLeadsFold == Leads(\\E q \\in {} : x = q, Head(<<>>) = x)\n\
+        PropLeadsConst == Leads(\\E q \\in {} : 1 = q, Head(<<>>) = x)\n\
         PropApplyParam == Apply(AlwaysOf, <>(x = 0))\n\
         PropApplyLambda == Apply(LAMBDA p : []<>p, x' = x)\n\
         PropApplyBuiltin == Apply2(~>, \\E q \\in {} : x = q, Head(<<>>) = x)\n\
+        PropWrapUnary == WrapUnary(EvEq)\n\
+        PropWrapUnaryLambda == WrapUnary(LAMBDA k : <>(x = k))\n\
         PropConstOpState == C(x = 0)\n\
         PropConstOpAct == C(x' = x)\n\
         PropWrapLet == WrapLet(<>(x = 0))\n\
@@ -834,8 +839,17 @@ fn liveness_builder_unwraps_param_const_collapses_action_compounds_rejects_case_
     };
     let load_prop = |prop: &str| load(&format!("CONSTANT C <- TemporalOp\nINIT Init\nNEXT Next\nPROPERTY {prop}\n"));
 
-    // 1. Parameterized temporal operators (`Local`, `OpRef::Param`, `OpRef::Const`, `LAMBDA`, builtin, `LET`).
-    for prop in ["PropAlwaysOf", "PropApplyParam", "PropConstOpState", "PropWrapLet"] {
+    // 1. Parameterized temporal operators: 0-ary call-by-name `LazyValue` thunks dispatch
+    //    by syntactic level (temporal > 2 rejected; state/action <= 2 kept as monolithic atoms;
+    //    constant == 0 folded), while `arity >= 1` higher-order temporal operators expand.
+    for prop in ["PropAlwaysOf", "PropApplyParam", "PropWrapLet"] {
+        let err = match load_prop(prop) {
+            Ok(_) => panic!("{prop} must be rejected as a temporal 0-ary LazyValue"),
+            Err(e) => e,
+        };
+        assert!(err.to_string().contains("cannot handle the temporal formula"), "{prop}: unexpected error: {err}");
+    }
+    for prop in ["PropConstOpState", "PropWrapUnary", "PropWrapUnaryLambda"] {
         let m = load_prop(prop).unwrap_or_else(|e| panic!("{prop} must build: {e}"));
         assert_eq!(m.live.state_atoms.len(), 1, "{prop}: expected 1 state atom");
         assert!(m.live.action_atoms.is_empty(), "{prop}: expected 0 action atoms");
@@ -847,9 +861,12 @@ fn liveness_builder_unwraps_param_const_collapses_action_compounds_rejects_case_
     }
     for prop in ["PropLeadsFold", "PropApplyBuiltin"] {
         let m = load_prop(prop).unwrap_or_else(|e| panic!("{prop} must build: {e}"));
-        assert!(m.live.state_atoms.is_empty(), "{prop}: folded LHS must prune RHS atom");
+        assert_eq!(m.live.state_atoms.len(), 2, "{prop}: level-1 LazyValue LHS must stay a StateAtom");
         assert!(m.live.action_atoms.is_empty(), "{prop}: expected 0 action atoms");
     }
+    let m_const = load_prop("PropLeadsConst").expect("PropLeadsConst must fold constant-level LHS");
+    assert!(m_const.live.state_atoms.is_empty(), "PropLeadsConst: level-0 LazyValue LHS must fold and prune RHS");
+    assert!(m_const.live.action_atoms.is_empty(), "PropLeadsConst: expected 0 action atoms");
 
     // 2. Level-2 action compounds collapse to a single monolithic `ActionAtom` (never simplified to True/False).
     for prop in ["PropActOr", "PropActAnd", "PropActImp", "PropActEmptyQ", "PropActCase"] {
@@ -877,7 +894,7 @@ fn liveness_builder_unwraps_param_const_collapses_action_compounds_rejects_case_
     for (label, cfg_text) in [
         ("PropHugeForall", "CONSTANT C <- TemporalOp\nINIT Init\nNEXT Next\nPROPERTY PropHugeForall\n"),
         ("PropHugeExists", "CONSTANT C <- TemporalOp\nINIT Init\nNEXT Next\nPROPERTY PropHugeExists\n"),
-        ("SpecHugeFair", "CONSTANT C <- TemporalOp\nSPECIFICATION SpecHugeFair\nPROPERTY PropAlwaysOf\n"),
+        ("SpecHugeFair", "CONSTANT C <- TemporalOp\nSPECIFICATION SpecHugeFair\nPROPERTY PropConstOpState\n"),
     ] {
         let start = std::time::Instant::now();
         let err = match load(cfg_text) {
@@ -965,24 +982,33 @@ fn configured_fairness_dag_invariant_and_exponential_expansion_bounds() {
         Init == x = 0\n\
         Next == x' = 1 - x\n\
         Id(a) == a\n\
+        Id1(F(_)) == F(1)\n\
+        StateOp(k) == x = k\n\
+        TempOp(k) == <>(x = k)\n\
         PropActSibling == []<>(LET d == 0 IN (Id(x = 0) /\\ Id(x' = x)))\n\
-        PropTempSibling == Id(x = 0) \\/ Id(<>(x = 1))\n";
+        PropTempSibling == Id(x = 0) \\/ Id(<>(x = 1))\n\
+        PropTempHoSibling == Id1(StateOp) \\/ Id1(TempOp)\n";
     let alias_path = dir.write("Alias.tla", &tlx_testkit::module("Alias", alias_tla));
     let load_alias = |prop: &str| {
         let cfg = tlx_front::cfg::parse_cfg(&format!("INIT Init\nNEXT Next\nPROPERTY {prop}\n")).unwrap();
         let prog = tlx_sema::Program::load(&alias_path, &[]).unwrap();
         let ip = Interp::new(prog, cfg).unwrap();
-        crate::model::InterpModel::new(ip).unwrap()
+        crate::model::InterpModel::new(ip)
     };
-    let m_act_sib = load_alias("PropActSibling");
+    let m_act_sib = load_alias("PropActSibling").unwrap();
     assert_eq!(m_act_sib.live.action_atoms.len(), 1, "Id(x = 0) /\\ Id(x' = x) must be an ActionAtom, not StateAtom");
     assert!(m_act_sib.live.state_atoms.is_empty());
-    let m_temp_sib = load_alias("PropTempSibling");
-    assert_eq!(m_temp_sib.live.props.len(), 1, "Id(x = 0) \\/ Id(<>(x = 1)) must be temporal");
-    assert_eq!(m_temp_sib.live.state_atoms.len(), 2);
+    let err_temp_sib = match load_alias("PropTempSibling") {
+        Ok(_) => panic!("Id(x = 0) \\/ Id(<>(x = 1)) must reject temporal LazyValue"),
+        Err(e) => e,
+    };
+    assert!(err_temp_sib.to_string().contains("cannot handle the temporal formula"), "unexpected error: {err_temp_sib}");
+    let m_temp_ho = load_alias("PropTempHoSibling").unwrap();
+    assert_eq!(m_temp_ho.live.props.len(), 1, "Id1(StateOp) \\/ Id1(TempOp) must be temporal");
+    assert_eq!(m_temp_ho.live.state_atoms.len(), 2);
 
-    // 3. Exponential by-name thunk duplication (`D(p) == p \/ p`, `D(p) == p /\ p`) must hit
-    //    `MAX_LIVE_FORMULA_NODES` in < 1s without OOM, and temporal `<=>` (`E20`) rejects immediately.
+    // 3. Exponential temporal DAG duplication must hit `MAX_LIVE_FORMULA_NODES`
+    //    in < 1s without OOM, and temporal `<=>` (`E20`) rejects immediately.
     let nest = |depth: usize, op: &str, leaf: &str| {
         let mut s = leaf.to_string();
         for _ in 0..depth {
@@ -992,16 +1018,16 @@ fn configured_fairness_dag_invariant_and_exponential_expansion_bounds() {
     };
     let mut dup_body = format!(
         "EXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n\
-         D(p) == p \\/ p\n\
          DA(p) == p /\\ p\n\
-         DupSmall == <>{}\n\
-         Dup25 == <>{}\n\
+         D0 == <>(x = 0)\n\
          SpecDup25 == Init /\\ [][Next]_x /\\ {}\n\
          E0 == <>(x = 0)\n",
-        nest(4, "D", "<>(x = 0)"),
-        nest(25, "D", "<>(x = 1)"),
         nest(25, "DA", "WF_x(Next)"),
     );
+    for i in 1..=25 {
+        dup_body.push_str(&format!("D{i} == D{} \\/ D{}\n", i - 1, i - 1));
+    }
+    dup_body.push_str("DupSmall == <>D4\nDup25 == <>D25\n");
     for i in 1..=20 {
         dup_body.push_str(&format!("E{i} == E{} <=> E{}\n", i - 1, i - 1));
     }

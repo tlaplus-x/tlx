@@ -340,7 +340,7 @@ pub enum Behavior {
         init: Expr,
         next: Expr,
         /// The temporal conjuncts of the SPECIFICATION.
-        temporal: Vec<Expr>,
+        temporal: Vec<(Expr, Env)>,
         /// The subscript of `[][Next]_vars`.
         sub: Option<Expr>,
         /// `[][Next]_vars` is under the substitutions of the INSTANCE
@@ -354,7 +354,7 @@ pub enum Behavior {
     /// (EC.TLC_STATES_AND_NO_NEXT_ACTION). A labelled temporal conjunct of a
     /// SPECIFICATION (e.g. `L :: [][Next]_x`) is not a next-state action but
     /// keeps its temporal parts.
-    InitOnly { init: Expr, temporal: Vec<Expr>, init_within: Vec<Option<Span>> },
+    InitOnly { init: Expr, temporal: Vec<(Expr, Env)>, init_within: Vec<Option<Span>> },
     /// Neither: TLC only checks the ASSUMEs.
     None,
 }
@@ -434,7 +434,7 @@ struct Properties {
     actions: Vec<(String, Expr)>,
     init: Vec<(String, Expr)>,
     /// Temporal (liveness) parts, with the name of their property.
-    liveness: Vec<(String, Expr)>,
+    liveness: Vec<(String, spec::LiveProp)>,
 }
 
 fn properties(ip: &Arc<Interp>, cfg: &Config) -> EResult<Properties> {
@@ -634,7 +634,9 @@ impl InterpModel {
             ip,
         };
         // Defer `TLCGet("spec")` and `TLCGet("action")` record materialization until first query.
-        model.ip.set_spec_info_inputs(spec_info::prepare(&model, &spec_temporal, &props.liveness));
+        let temporals: Vec<Expr> = spec_temporal.into_iter().map(|(e, _)| e).collect();
+        let implied_temporals: Vec<(String, Expr)> = props.liveness.into_iter().map(|(n, p)| (n, p.expr)).collect();
+        model.ip.set_spec_info_inputs(spec_info::prepare(&model, &temporals, &implied_temporals));
         Ok(model)
     }
 
@@ -642,7 +644,7 @@ impl InterpModel {
     /// them in `TLCGet("spec")`.
     pub fn spec_parts(&self) -> SpecParts {
         let temporals = match behavior(&self.ip, &self.ip.cfg) {
-            Ok(Behavior::Full { temporal, .. } | Behavior::InitOnly { temporal, .. }) => temporal,
+            Ok(Behavior::Full { temporal, .. } | Behavior::InitOnly { temporal, .. }) => temporal.into_iter().map(|(e, _)| e).collect(),
             _ => Vec::new(),
         };
         let p = properties(&self.ip, &self.ip.cfg).unwrap_or_default();
@@ -651,7 +653,7 @@ impl InterpModel {
             implied_inits: p.init,
             implied_invariants: p.invariants,
             implied_actions: p.actions,
-            implied_temporals: p.liveness,
+            implied_temporals: p.liveness.into_iter().map(|(n, lp)| (n, lp.expr)).collect(),
         }
     }
 

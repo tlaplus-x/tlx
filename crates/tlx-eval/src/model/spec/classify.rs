@@ -11,7 +11,7 @@ use tlx_sema::hir::*;
 use tlx_value::Value;
 
 use super::super::{span_location, startup};
-use super::{is_state_level, is_temporal, PropPart, TAUTOLOGY};
+use super::{is_state_level, is_temporal, LiveProp, PropPart, TAUTOLOGY};
 use crate::env::{Binding, Env, OpVal, Thunk};
 use crate::error::{ConfigErrorKind, EResult, EvalError};
 use crate::eval::Ctx;
@@ -119,6 +119,53 @@ enum ClassifyOp {
     Lambda { params: Vec<LocalId>, body: Expr, env: CEnv },
 }
 
+/// Enclosing constant `\A` quantifier layers paired with the classification
+/// environment template for a liveness leaf whose lazy/operator bindings were
+/// created inside those quantifiers.
+pub(in crate::model) struct ScopedLiveProp {
+    /// Kept quantifier layers as `(original_quant_depth, bounds, span)`.
+    quants: Vec<(usize, Vec<Bound>, Span)>,
+    total_depth: usize,
+    env: CEnv,
+}
+
+impl ScopedLiveProp {
+    pub(in crate::model) fn quants(&self) -> &[(usize, Vec<Bound>, Span)] {
+        &self.quants
+    }
+
+    pub(in crate::model) fn total_depth(&self) -> usize {
+        self.total_depth
+    }
+
+    pub(in crate::model) fn layer_slots(bounds: &[Bound], env: &Env) -> Vec<(LocalId, Value)> {
+        bounds
+            .iter()
+            .flat_map(|b| b.vars.locals().iter().copied())
+            .filter_map(|l| match env.lookup(l) {
+                Some(Binding::Val(v)) => Some((l, v.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub(in crate::model) fn materialize(&self, ip: &Interp, quant_slots: &[Vec<(LocalId, Value)>]) -> Env {
+        let mut memo = HashMap::new();
+        self.env.materialize(ip, quant_slots, self.total_depth, &mut memo)
+    }
+}
+
+/// Bind concrete quantifier slots for `from..to` onto `env`.
+fn bind_quant_range(mut env: Env, quant_slots: &[Vec<(LocalId, Value)>], from: usize, to: usize) -> Env {
+    for slot in &quant_slots[from..to] {
+        if !slot.is_empty() {
+            let entries: Vec<(LocalId, Binding)> = slot.iter().map(|(l, v)| (*l, Binding::Val(v.clone()))).collect();
+            env = env.bind_all(entries);
+        }
+    }
+    env
+}
+
 /// The environment `classify` carries alongside the interpreter environment
 /// that evaluating constant domains uses.
 #[derive(Clone, Default)]
@@ -128,9 +175,17 @@ struct CFrame {
     parent: CEnv,
     bindings: Vec<(LocalId, ClassifyBinding)>,
     interp: Env,
+    /// Number of enclosing `Walk::quants` layers active when this frame was pushed.
+    quant_depth: usize,
+    /// Whether this frame or any ancestor/captured binding was created at `quant_depth > 0`.
+    has_quant_capture: bool,
 }
 
 impl CEnv {
+    fn ptr_id(&self) -> usize {
+        self.0.as_ref().map_or(0, |f| Arc::as_ptr(f) as *const () as usize)
+    }
+
     fn lookup(&self, l: LocalId) -> Option<&ClassifyBinding> {
         let mut cur = self;
         while let Some(frame) = &cur.0 {
@@ -149,18 +204,28 @@ impl CEnv {
         }
     }
 
+    fn has_quant_capture(&self) -> bool {
+        self.0.as_ref().is_some_and(|f| f.has_quant_capture)
+    }
+
     /// Extend this environment with bindings whose interpreter values are
     /// built at the binding site (`interp` already contains the parent
     /// bindings).
     fn bind_entries(&self, ip: &Interp, entries: Vec<(LocalId, ClassifyBinding)>) -> CEnv {
+        self.bind_entries_at(ip, entries, 0)
+    }
+
+    fn bind_entries_at(&self, ip: &Interp, entries: Vec<(LocalId, ClassifyBinding)>, quant_depth: usize) -> CEnv {
         if entries.is_empty() {
             return self.clone();
         }
+        let mut has_quant_capture = quant_depth > 0 || self.has_quant_capture();
         let interp_entries: Vec<(LocalId, Binding)> = entries
             .iter()
             .map(|(l, b)| {
                 let binding = match b {
                     ClassifyBinding::Lazy { expr, env, .. } => {
+                        has_quant_capture |= env.has_quant_capture();
                         let aenv = env.interp();
                         match ip.prog.expr_id(expr) {
                             Some(id) => Binding::Name(id, aenv),
@@ -170,14 +235,69 @@ impl CEnv {
                     ClassifyBinding::Value(v) => Binding::Val(v.clone()),
                     ClassifyBinding::Op(op) => Binding::Op(match op {
                         ClassifyOp::Ref(r) => OpVal::Ref(*r),
-                        ClassifyOp::Lambda { params, body, env } => OpVal::lambda(params.clone().into(), body.clone(), env.interp()),
+                        ClassifyOp::Lambda { params, body, env } => {
+                            has_quant_capture |= env.has_quant_capture();
+                            OpVal::lambda(params.clone().into(), body.clone(), env.interp())
+                        }
                     }),
                 };
                 (*l, binding)
             })
             .collect();
         let interp = self.interp().bind_all(interp_entries);
-        CEnv(Some(Arc::new(CFrame { parent: self.clone(), bindings: entries, interp })))
+        CEnv(Some(Arc::new(CFrame { parent: self.clone(), bindings: entries, interp, quant_depth, has_quant_capture })))
+    }
+
+    /// Rebuild an interpreter `Env` from this template by interleaving concrete
+    /// `quant_slots` for `0..target_depth` at each frame's `quant_depth`,
+    /// memoized per concrete quantifier binding by `(frame_ptr, target_depth)`
+    /// (`CODE-11`, `CODE-15`).
+    fn materialize(
+        &self,
+        ip: &Interp,
+        quant_slots: &[Vec<(LocalId, Value)>],
+        target_depth: usize,
+        memo: &mut HashMap<(usize, usize), Env>,
+    ) -> Env {
+        let key = (self.ptr_id(), target_depth);
+        if let Some(cached) = memo.get(&key) {
+            return cached.clone();
+        }
+        let res = match &self.0 {
+            None => bind_quant_range(Env::EMPTY, quant_slots, 0, target_depth),
+            Some(frame) if !frame.has_quant_capture => bind_quant_range(frame.interp.clone(), quant_slots, 0, target_depth),
+            Some(frame) => {
+                let parent_env = frame.parent.materialize(ip, quant_slots, frame.quant_depth, memo);
+                let entries: Vec<(LocalId, Binding)> = frame
+                    .bindings
+                    .iter()
+                    .map(|(l, b)| {
+                        let binding = match b {
+                            ClassifyBinding::Lazy { expr, env, .. } => {
+                                let aenv = env.materialize(ip, quant_slots, frame.quant_depth, memo);
+                                match ip.prog.expr_id(expr) {
+                                    Some(id) => Binding::Name(id, aenv),
+                                    None => Binding::Thunk(Arc::new(Thunk { expr: expr.clone(), env: aenv, memo: None })),
+                                }
+                            }
+                            ClassifyBinding::Value(v) => Binding::Val(v.clone()),
+                            ClassifyBinding::Op(op) => Binding::Op(match op {
+                                ClassifyOp::Ref(r) => OpVal::Ref(*r),
+                                ClassifyOp::Lambda { params, body, env } => {
+                                    let aenv = env.materialize(ip, quant_slots, frame.quant_depth, memo);
+                                    OpVal::lambda(params.clone().into(), body.clone(), aenv)
+                                }
+                            }),
+                        };
+                        (*l, binding)
+                    })
+                    .collect();
+                let bound = parent_env.bind_all(entries);
+                bind_quant_range(bound, quant_slots, frame.quant_depth, target_depth)
+            }
+        };
+        memo.insert(key, res.clone());
+        res
     }
 }
 
@@ -277,25 +397,27 @@ fn classify(ip: &Arc<Interp>, e: &Expr, name: String, subs: bool, env: &CEnv, wa
             }
             _ => classify_leaf(ip, e, name, env, walk, out),
         },
-        ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => match resolve_application(ip, e, subs, env, &walk.active) {
-            Some(resolved) => {
-                let def_name = ip.prog.defs[d.idx()].name.to_string();
-                walk.descend_resolved(&resolved, |walk, resolved| {
-                    classify(ip, &resolved.body, def_name, resolved.subs, &resolved.env, walk, out)
-                })
+        ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
+            match resolve_application_at(ip, e, subs, env, &walk.active, walk.quants.len()) {
+                Some(resolved) => {
+                    let def_name = ip.prog.defs[d.idx()].name.to_string();
+                    walk.descend_resolved(&resolved, |walk, resolved| {
+                        classify(ip, &resolved.body, def_name, resolved.subs, &resolved.env, walk, out)
+                    })
+                }
+                None if walk.active.contains(&ip.redirect_def(*d)) || ip.is_recursive(*d) => classify_leaf(ip, e, name, env, walk, out),
+                None => emit_liveness(ip, e, env, walk, out),
             }
-            None if walk.active.contains(&ip.redirect_def(*d)) || ip.is_recursive(*d) => classify_leaf(ip, e, name, env, walk, out),
-            None => emit_liveness(ip, e, env, walk, out),
-        },
+        }
         ExprKind::Apply { op: OpRef::Def(d), args } if !args.is_empty() => {
-            if let Some(resolved) = resolve_application(ip, e, subs, env, &walk.active) {
+            if let Some(resolved) = resolve_application_at(ip, e, subs, env, &walk.active, walk.quants.len()) {
                 let op_name = ip.prog.defs[d.idx()].name.to_string();
                 return expand_shape(ip, e, &resolved, op_name, env, walk, out);
             }
             classify_leaf(ip, e, name, env, walk, out)
         }
         ExprKind::Apply { op: OpRef::Param(l), .. } => {
-            if let Some(resolved) = resolve_application(ip, e, subs, env, &walk.active) {
+            if let Some(resolved) = resolve_application_at(ip, e, subs, env, &walk.active, walk.quants.len()) {
                 let op_name = ip.prog.locals[l.idx()].name.to_string();
                 return expand_shape(ip, e, &resolved, op_name, env, walk, out);
             }
@@ -351,6 +473,10 @@ impl Walk {
 /// recursion/arity, selects the LET or default body environment, and carries
 /// the effective `subs` flag and optional active definition.
 fn resolve_application(ip: &Interp, e: &Expr, subs: bool, env: &CEnv, active: &[DefId]) -> Option<ResolvedBody> {
+    resolve_application_at(ip, e, subs, env, active, 0)
+}
+
+fn resolve_application_at(ip: &Interp, e: &Expr, subs: bool, env: &CEnv, active: &[DefId], quant_depth: usize) -> Option<ResolvedBody> {
     match &*e.kind {
         ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
             if active.contains(&ip.redirect_def(*d)) || ip.is_recursive(*d) {
@@ -373,7 +499,7 @@ fn resolve_application(ip: &Interp, e: &Expr, subs: bool, env: &CEnv, active: &[
             let entries = bind_params(ip, rd, args, env, active)?;
             let body_subs = subs || ip.prog.def_instance(rd).is_some();
             let base = if ip.prog.def_is_let(rd) { env.clone() } else { CEnv::default() };
-            let body_env = base.bind_entries(ip, entries);
+            let body_env = base.bind_entries_at(ip, entries, quant_depth);
             Some(ResolvedBody { body: body.clone(), env: body_env, subs: body_subs, active: Some(rd) })
         }
         ExprKind::Apply { op: OpRef::Param(l), args } => {
@@ -383,7 +509,7 @@ fn resolve_application(ip: &Interp, e: &Expr, subs: bool, env: &CEnv, active: &[
             let Some(ClassifyBinding::Op(op)) = env.lookup(*l) else { return None };
             let entries = bind_op_params(ip, op, args, env, active)?;
             let (body, base, subdef) = op_body(ip, op, env, active)?;
-            let body_env = base.bind_entries(ip, entries);
+            let body_env = base.bind_entries_at(ip, entries, quant_depth);
             Some(ResolvedBody { body, env: body_env, subs, active: subdef })
         }
         _ => None,
@@ -467,14 +593,7 @@ fn expand_shape(
     });
     match r {
         Ok(()) => {
-            // As TLC's temporal leaf, keep an operator applied to arguments
-            // as one formula when expanding it yielded only liveness parts.
-            if !temp.is_empty() && temp.iter().all(|p| matches!(p, PropPart::Liveness(_))) {
-                let original = lower_expr(ip, e, outer_env).ok_or(ClassifyError::Unlowered)?;
-                out.push(PropPart::Liveness(wrap_quants(ip, walk, original)));
-            } else {
-                out.extend(temp);
-            }
+            out.extend(temp);
             Ok(())
         }
         Err(ClassifyError::Eval(e)) => Err(ClassifyError::Eval(e)),
@@ -511,12 +630,11 @@ fn fallback_expansion(
     if !summary.runtime {
         return Ok(());
     }
-    let original = lower_expr(ip, e, outer_env).ok_or(ClassifyError::Unlowered)?;
-    let wrapped = wrap_quants(ip, walk, original);
     if summary.non_init {
-        out.push(PropPart::Liveness(wrapped));
+        push_liveness(ip, e, outer_env, walk, out);
     } else {
-        out.push(PropPart::Init(name.to_string(), wrapped));
+        let original = lower_expr(ip, e, outer_env).ok_or(ClassifyError::Unlowered)?;
+        out.push(PropPart::Init(name.to_string(), wrap_quants(ip, walk, original)));
     }
     Ok(())
 }
@@ -592,7 +710,52 @@ fn op_from_ref(ip: &Interp, r: OpRef, env: &CEnv) -> Option<ClassifyOp> {
     }
 }
 
-/// Emit a liveness part for `e`, lowered under `env` (or record the probe
+/// Which layers of `quants` must be retained around `(e, env)`: non-constant
+/// layers are always kept; a `constant_nonempty` layer is omitted when neither
+/// `(e, env)` nor any retained inner layer's bounds observes its binders.
+fn needed_quant_layers(ip: &Interp, e: &Expr, env: &CEnv, quants: &[QuantLayer]) -> Vec<bool> {
+    let mut needed = vec![false; quants.len()];
+    let empty = CEnv::default();
+    for i in (0..quants.len()).rev() {
+        if !quants[i].constant_nonempty {
+            needed[i] = true;
+            continue;
+        }
+        let locals: Vec<LocalId> = quants[i].bounds.iter().flat_map(|b| b.vars.locals().iter().copied()).collect();
+        let used_in_body = expr_observes_target(ip, e, env, &locals, &mut Vec::new(), 0);
+        let used_in_inner = (i + 1..quants.len())
+            .filter(|&j| needed[j])
+            .any(|j| quants[j].bounds.iter().any(|b| expr_observes_target(ip, &b.set, &empty, &locals, &mut Vec::new(), 0)));
+        needed[i] = used_in_body || used_in_inner;
+    }
+    needed
+}
+
+/// Push a liveness obligation preserving `env` (TLC's `SpecProcessor` lazy and
+/// operator bindings) and only the needed enclosing `Walk::quants` layers.
+fn push_liveness(ip: &Interp, e: &Expr, env: &CEnv, walk: &Walk, out: &mut Vec<PropPart>) {
+    let part = if walk.quants.is_empty() {
+        LiveProp { expr: e.clone(), env: env.interp(), scoped: None }
+    } else if !env.has_quant_capture() {
+        LiveProp { expr: wrap_quants(ip, walk, e.clone()), env: env.interp(), scoped: None }
+    } else {
+        let needed = needed_quant_layers(ip, e, env, &walk.quants);
+        let kept: Vec<(usize, Vec<Bound>, Span)> =
+            walk.quants.iter().enumerate().filter(|(i, _)| needed[*i]).map(|(i, q)| (i, q.bounds.clone(), q.span)).collect();
+        if kept.is_empty() {
+            LiveProp { expr: e.clone(), env: env.interp(), scoped: None }
+        } else {
+            LiveProp {
+                expr: e.clone(),
+                env: Env::EMPTY,
+                scoped: Some(Box::new(ScopedLiveProp { quants: kept, total_depth: walk.quants.len(), env: env.clone() })),
+            }
+        }
+    };
+    out.push(PropPart::Liveness(part));
+}
+
+/// Emit a liveness part for `e`, preserving `env` (or record the probe
 /// summary without emitting).
 fn emit_liveness(ip: &Arc<Interp>, e: &Expr, env: &CEnv, walk: &mut Walk, out: &mut Vec<PropPart>) -> CResult {
     if walk.probe {
@@ -600,8 +763,7 @@ fn emit_liveness(ip: &Arc<Interp>, e: &Expr, env: &CEnv, walk: &mut Walk, out: &
         walk.summary.non_init = true;
         return Ok(());
     }
-    let resolved = lower_expr(ip, e, env).ok_or(ClassifyError::Unlowered)?;
-    out.push(PropPart::Liveness(wrap_quants(ip, walk, resolved)));
+    push_liveness(ip, e, env, walk, out);
     Ok(())
 }
 
@@ -621,7 +783,7 @@ fn classify_leaf(ip: &Arc<Interp>, e: &Expr, name: String, env: &CEnv, walk: &mu
         out.push(PropPart::Init(name, wrap_quants(ip, walk, resolved)));
         Ok(())
     } else {
-        out.push(PropPart::Liveness(wrap_quants(ip, walk, resolved)));
+        push_liveness(ip, e, env, walk, out);
         Ok(())
     }
 }
@@ -645,6 +807,7 @@ fn handle_always(ip: &Arc<Interp>, e: &Expr, arg0: &Expr, name: String, env: &CE
         } else {
             match &*arg0.kind {
                 ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => ip.prog.defs[d.idx()].name.to_string(),
+                ExprKind::Local(l) => ip.prog.locals[l.idx()].name.to_string(),
                 ExprKind::Var(v) => ip.prog.vars[v.idx()].name.to_string(),
                 ExprKind::Const(c) => ip.prog.consts[c.idx()].name.to_string(),
                 ExprKind::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
@@ -653,8 +816,7 @@ fn handle_always(ip: &Arc<Interp>, e: &Expr, arg0: &Expr, name: String, env: &CE
         };
         out.push(PropPart::Invariant(name, wrap_quants(ip, walk, resolved_arg)));
     } else {
-        let resolved = lower_expr(ip, e, env).ok_or(ClassifyError::Unlowered)?;
-        out.push(PropPart::Liveness(wrap_quants(ip, walk, resolved)));
+        push_liveness(ip, e, env, walk, out);
     }
     Ok(())
 }
