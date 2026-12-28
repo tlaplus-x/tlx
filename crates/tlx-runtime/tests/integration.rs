@@ -11,6 +11,7 @@ mod liveness;
 mod observer;
 mod ordered_edges;
 mod pipeline;
+mod por;
 mod queue;
 mod quotient_liveness;
 mod safepoint;
@@ -33,6 +34,7 @@ fn all_test_files_registered() {
         "observer",
         "ordered_edges",
         "pipeline",
+        "por",
         "queue",
         "quotient_liveness",
         "safepoint",

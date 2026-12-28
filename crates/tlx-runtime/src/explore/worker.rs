@@ -168,6 +168,18 @@ pub(super) enum SafetyHit {
     Transition(Outcome),
 }
 
+/// Result of shared seen-set insertion, logging, depth accounting, and safety
+/// checking for one successor (`WorkerState::check_admitted_successor`).
+pub(super) struct CheckedSuccessor {
+    /// Whether the successor passed `CONSTRAINT` and `ACTION_CONSTRAINT`.
+    pub(super) in_model: bool,
+    /// Whether the state was newly inserted into `FpSet` (for admitted,
+    /// non-ordered states) or newly checked outside the model (`!cached`).
+    pub(super) new: bool,
+    /// Trace log entry appended when `new` was true (`None` otherwise).
+    pub(super) lr: Option<LogRef>,
+}
+
 impl<'s, 'm, M: Model> WorkerState<'s, 'm, M> {
     /// A worker of `shared`, expanding its tasks through `local`, with the
     /// history shard `shard` it writes its trace log to.
@@ -516,6 +528,8 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         }
         let res = if OBS {
             self.observed_successors::<STATS, ORDERED, COV>(task, &mut count, &mut failure)
+        } else if self.shared.por.is_some() {
+            return self.expand_with_por::<STATS>(task);
         } else if self.shared.store_gc.is_some() {
             self.expand_with_store_gc::<STATS, ORDERED, COV>(task, &mut count, &mut failure)
         } else if !ORDERED && self.can_pipeline && !self.has_live_eval() {
@@ -872,6 +886,23 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         self.successor_checked::<STATS, ORDERED, COV, OBS>(task, t, a, fp, count, failure, from, None)
     }
 
+    /// Record generation counters (`count`, `-stats`, `-coverage`, and live
+    /// `generated`) for one generated successor before admission and checks.
+    #[inline(always)]
+    pub(super) fn record_generated_successor<const STATS: bool, const COV: bool>(&mut self, action: u32, count: &mut u64) {
+        *count += 1;
+        if STATS {
+            stats::successor(action);
+        }
+        if COV {
+            bump(&self.slot.cov, generated_at(action));
+        }
+        // Published at once: `TLCGet("generated")` counts the
+        // successor being checked.
+        self.generated += 1;
+        self.slot.generated.store(self.generated, Ordering::Relaxed);
+    }
+
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     fn successor_checked<const STATS: bool, const ORDERED: bool, const COV: bool, const OBS: bool>(
@@ -890,17 +921,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
                 o.on_edge(from, fp, a);
             }
         }
-        *count += 1;
-        if STATS {
-            stats::successor(a);
-        }
-        if COV {
-            bump(&self.slot.cov, generated_at(a));
-        }
-        // Published at once: `TLCGet("generated")` counts the
-        // successor being checked.
-        self.generated += 1;
-        self.slot.generated.store(self.generated, Ordering::Relaxed);
+        self.record_generated_successor::<STATS, COV>(a, count);
         let span = if STATS { stats::span() } else { stats::Span::Off };
         let r = self.add_successor::<STATS, ORDERED, COV, OBS>(task, t, a, fp, *count, from, filter);
         span.end(T::Successor);
@@ -1085,41 +1106,37 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         }
     }
 
-    /// Process successor `t` of `task` (the `idx`th, by action `action`) as
-    /// soon as it is generated (TLC Worker.addElement): constraints, seen
-    /// set, invariants, then action properties. (`from`: the fingerprint of
-    /// `task`'s state if `OBS`.)
+    /// Evaluate `CONSTRAINT` and `ACTION_CONSTRAINT` for successor `t` of `task`
+    /// (timed and GC-aware), logging the successor on constraint errors.
     #[inline]
-    #[allow(clippy::too_many_arguments)]
-    fn add_successor<const STATS: bool, const ORDERED: bool, const COV: bool, const OBS: bool>(
-        &mut self,
-        task: &Task<M::State>,
-        t: M::State,
-        action: u32,
-        fp: u64,
-        idx: u64,
-        from: u64,
-        filter: Option<&mut BufferedObs<'m, M::State>>,
-    ) -> Result<(), Failure> {
-        let model = self.shared.model;
+    pub(super) fn admit_successor<const STATS: bool>(&mut self, task: &Task<M::State>, t: &M::State, fp: u64) -> Result<bool, Failure> {
         let span = if STATS { stats::span() } else { stats::Span::Off };
         // (TLC's trace of an error in a constraint or an action property
         // ends with the successor.)
-        let in_model =
-            if self.shared.store_gc.is_some() { self.admits_with_store_gc(task, &t) } else { crate::model::admits(model, &task.state, &t) };
-        span.end(T::Constraint);
-        let in_model = match in_model {
-            Ok(b) => b,
-            Err(e) => return Err((Outcome::Error(e), self.append_log(task.log, fp))),
-        };
-        let t = if in_model && self.sweep.is_some() {
-            match self.route_sweepline_successor::<STATS>(task, t, fp)? {
-                Some(t) => t,
-                None => return Ok(()),
-            }
+        let in_model = if self.shared.store_gc.is_some() {
+            self.admits_with_store_gc(task, t)
         } else {
-            t
+            crate::model::admits(self.shared.model, &task.state, t)
         };
+        span.end(T::Constraint);
+        in_model.map_err(|e| (Outcome::Error(e), self.append_log(task.log, fp)))
+    }
+
+    /// Shared post-routing successor check phase: seen-set insertion, outside-
+    /// model invariant-cache lookup/update, trace-log append, depth/coverage
+    /// bookkeeping, and per-successor invariant + action-property checks.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_admitted_successor<const STATS: bool, const ORDERED: bool, const COV: bool, const OBS: bool>(
+        &mut self,
+        task: &Task<M::State>,
+        t: &M::State,
+        action: u32,
+        fp: u64,
+        from: u64,
+        in_model: bool,
+    ) -> Result<CheckedSuccessor, Failure> {
+        let model = self.shared.model;
         // States outside the model are not added to the seen set, but are
         // checked against the invariants every time they are generated.
         // (At the high watermark, the set asks to grow at a safepoint.)
@@ -1137,15 +1154,14 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
         let mut lr = None;
         let depth = task.depth + 1;
         // A state outside the model whose invariants were checked already.
-        let key =
-            if !in_model && (!OBS || self.shared.observer.is_none()) { model.invariant_key(&t, fp).filter(|&k| k != 0) } else { None };
+        let key = if !in_model && (!OBS || self.shared.observer.is_none()) { model.invariant_key(t, fp).filter(|&k| k != 0) } else { None };
         let checked = key.is_some_and(|k| self.checked_outside.get(k as usize & (CHECKED_OUTSIDE_SLOTS - 1)) == Some(&k));
         let new = new && !checked;
         if new {
             let r = self.append_log(task.log, fp);
             lr = Some(r);
             if let (true, Some(o)) = (OBS, self.shared.observer) {
-                o.on_new_state(&t, fp, depth, Some(from));
+                o.on_new_state(t, fp, depth, Some(from));
             }
             if in_model {
                 self.new_states += 1;
@@ -1161,12 +1177,12 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             }
         }
         let mut inv_violated = false;
-        self.check_successor_safety::<STATS>(task, &t, new, |w, hit| match hit {
+        self.check_successor_safety::<STATS>(task, t, new, |w, hit| match hit {
             SafetyHit::Invariant(outcome) => {
                 let r = lr.unwrap();
                 if w.shared.opts.continue_on_violation && matches!(outcome, Outcome::InvariantViolated(_)) {
                     inv_violated = true;
-                    w.shared.record_continued(outcome, r, task.depth, false, depth, (!in_model).then_some(&t));
+                    w.shared.record_continued(outcome, r, task.depth, false, depth, (!in_model).then_some(t));
                     Ok(())
                 } else {
                     Err((outcome, r))
@@ -1175,7 +1191,7 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
             SafetyHit::Transition(outcome) => {
                 let r = lr.unwrap_or_else(|| w.append_log(task.log, fp));
                 if w.shared.opts.continue_on_violation && matches!(outcome, Outcome::ActionPropertyViolated(_)) {
-                    w.shared.record_continued(outcome, r, task.depth, false, depth, (!in_model || lr.is_none()).then_some(&t));
+                    w.shared.record_continued(outcome, r, task.depth, false, depth, (!in_model || lr.is_none()).then_some(t));
                     Ok(())
                 } else {
                     Err((outcome, r))
@@ -1190,6 +1206,38 @@ impl<'m, M: Model> WorkerState<'_, 'm, M> {
                 self.checked_outside[k as usize & (CHECKED_OUTSIDE_SLOTS - 1)] = k;
             }
         }
+        Ok(CheckedSuccessor { in_model, new, lr })
+    }
+
+    /// Process successor `t` of `task` (the `idx`th, by action `action`) as
+    /// soon as it is generated (TLC Worker.addElement): constraints, seen
+    /// set, invariants, then action properties. (`from`: the fingerprint of
+    /// `task`'s state if `OBS`.)
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn add_successor<const STATS: bool, const ORDERED: bool, const COV: bool, const OBS: bool>(
+        &mut self,
+        task: &Task<M::State>,
+        t: M::State,
+        action: u32,
+        fp: u64,
+        idx: u64,
+        from: u64,
+        filter: Option<&mut BufferedObs<'m, M::State>>,
+    ) -> Result<(), Failure> {
+        let in_model = self.admit_successor::<STATS>(task, &t, fp)?;
+        let t = if in_model && self.sweep.is_some() {
+            match self.route_sweepline_successor::<STATS>(task, t, fp)? {
+                Some(t) => t,
+                None => return Ok(()),
+            }
+        } else {
+            t
+        };
+        let ordered = ORDERED && in_model;
+        let depth = task.depth + 1;
+        let CheckedSuccessor { in_model, new, lr } =
+            self.check_admitted_successor::<STATS, ORDERED, COV, OBS>(task, &t, action, fp, from, in_model)?;
         // Record or probe liveness atoms only after per-successor safety checks
         // (constraints, invariants, action properties) succeed; when liveness
         // atoms may have observable effects (`defer_edges`), defer both
