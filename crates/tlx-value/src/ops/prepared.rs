@@ -94,11 +94,13 @@ pub struct PreparedEnum {
     advanced: bool,
 }
 
+/// Note: `Interval(cur, hi)` always satisfies `cur <= hi` (empty intervals use
+/// `Empty`), matching TLC's `IntervalValue$Enumerator` without calling `size()`.
 enum PreparedKind {
     Empty,
     Single(Value),
     Set(Arc<[Value]>, usize),
-    Interval(i64, usize),
+    Interval(i64, i64),
     Owned(Vec<Value>, usize),
     Subset { elems: OwnedElems, next: Option<Vec<usize>> },
     ConstrainedSubset { elems: OwnedElems, required: Vec<usize>, optional: Vec<usize>, max_k_opt: usize, next: Option<Vec<usize>> },
@@ -296,7 +298,9 @@ impl EmptyProbe for RetainProbe {
 fn check_empty_structural<P: EmptyProbe>(c: &Value, probe: &mut P) -> Result<(bool, P::Output)> {
     match c {
         Value::Set(es) => Ok((es.is_empty(), P::none())),
-        Value::Interval(lo, hi) => Ok((hi < lo, P::none())),
+        // TLC's `Value.isEmpty()` calls `IntervalValue.size() == 0`, enforcing
+        // the 32-bit interval length bound.
+        Value::Interval(lo, hi) => Ok((interval_len(*lo, *hi)? == 0, P::none())),
         Value::LazySet(l) => match &**l {
             LazySet::Enum(es) => Ok((es.is_empty(), P::none())),
             LazySet::Subset(_) | LazySet::Seq(_) | LazySet::Nat | LazySet::Int | LazySet::StringSet => Ok((false, P::none())),
@@ -453,7 +457,7 @@ fn prepare_inner(s: &Value, stream_custom: bool, probed: Probed) -> Result<Prepa
     }
     match s {
         Value::Set(elems) => Ok(PreparedEnum::new(PreparedKind::Set(elems.clone(), 0))),
-        Value::Interval(lo, hi) => Ok(PreparedEnum::new(PreparedKind::Interval(*lo, interval_len(*lo, *hi)?))),
+        Value::Interval(lo, hi) => Ok(PreparedEnum::new(if lo <= hi { PreparedKind::Interval(*lo, *hi) } else { PreparedKind::Empty })),
         Value::LazySet(l) => match &**l {
             LazySet::Enum(es) => {
                 // TLC's `SetEnumValue$Enumerator` normalizes the set in `<init>`,
@@ -950,7 +954,7 @@ impl PreparedEnum {
         match &self.kind {
             PreparedKind::Set(es, start) => Some(Comp::Slice(&es[*start..])),
             PreparedKind::Owned(es, start) => Some(Comp::Slice(&es[*start..])),
-            PreparedKind::Interval(lo, n) => Some(Comp::Range(*lo, *n)),
+            PreparedKind::Interval(lo, hi) => interval_len(*lo, *hi).ok().map(|n| Comp::Range(*lo, n)),
             _ => None,
         }
     }
@@ -961,7 +965,7 @@ impl PreparedEnum {
             PreparedKind::Single(_) => Ok(false),
             PreparedKind::Set(es, start) => Ok(*start >= es.len()),
             PreparedKind::Owned(es, start) => Ok(*start >= es.len()),
-            PreparedKind::Interval(_, n) => Ok(*n == 0),
+            PreparedKind::Interval(..) => Ok(false),
             PreparedKind::Subset { next, .. } | PreparedKind::ConstrainedSubset { next, .. } => Ok(next.is_none()),
             PreparedKind::KSubset(ks) => Ok(ks.is_empty()),
             PreparedKind::Product(st) | PreparedKind::RecordSet { state: st, .. } | PreparedKind::FcnSet { state: st, .. } => {
@@ -1002,15 +1006,14 @@ impl PreparedEnum {
                     Ok(None)
                 }
             }
-            PreparedKind::Interval(lo, len) => {
-                if *len > 0 {
-                    let v = Value::Int(*lo);
-                    *lo += 1;
-                    *len -= 1;
-                    Ok(Some(v))
+            PreparedKind::Interval(cur, hi) => {
+                let v = Value::Int(*cur);
+                if *cur == *hi {
+                    self.kind = PreparedKind::Empty;
                 } else {
-                    Ok(None)
+                    *cur += 1;
                 }
+                Ok(Some(v))
             }
             PreparedKind::Subset { elems, next } => {
                 let Some(idx) = next.as_mut() else {
@@ -1147,16 +1150,20 @@ impl PreparedEnum {
                 }
                 Ok(true)
             }
-            PreparedKind::Interval(lo, n) => {
-                for i in 0..*n as i64 {
+            PreparedKind::Interval(lo, hi) => {
+                let mut x = *lo;
+                loop {
                     if fueled {
                         crate::fuel::tick()?;
                     }
-                    if !f(Value::Int(lo + i))? {
+                    if !f(Value::Int(x))? {
                         return Ok(false);
                     }
+                    if x == *hi {
+                        return Ok(true);
+                    }
+                    x += 1;
                 }
-                Ok(true)
             }
             PreparedKind::Subset { elems, next } => match next {
                 Some(start) => for_each_subset_from(&elems.as_elems(), start, f),
