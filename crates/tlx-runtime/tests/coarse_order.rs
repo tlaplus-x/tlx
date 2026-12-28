@@ -769,3 +769,453 @@ fn equivariant_coarse_model_skips_order_and_preserves_replay_and_coverage() {
     assert_eq!(cov4.stats.distinct, cov1.stats.distinct);
     assert_eq!(cov4.coverage, cov1.coverage);
 }
+
+/// Tests for eager invariant checking on guaranteed-minimal `pos == 0`
+/// representatives and canonical intra-level / cross-parent failure precedence
+/// under multi-worker `Order` (`coarse_fingerprint() == true`).
+mod eager_and_precedence {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use tlx_runtime::{explore, explore_observed, Model, ModelError, Options, Outcome, SearchObserver};
+
+    /// State `(tag, hidden)` where `fingerprint` depends ONLY on `tag` (modeling
+    /// a `VIEW` that omits `hidden`), while invariants can inspect `hidden`.
+    type S = (u32, u32);
+
+    fn wait_briefly(flag: &AtomicBool) {
+        let deadline = Instant::now() + Duration::from_millis(50);
+        while !flag.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+    }
+
+    fn coarse_fp(tag: u32) -> u64 {
+        (tag as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A
+    }
+
+    /// Single-parent (`pos == 0`) model: `s0` emits `s1` (violating `Inv1` when
+    /// `bad_s1` is true) on action 0, then attempts action 1 (which increments
+    /// `act2_calls` and returns `Err("domain error")` when `err_act2` is true).
+    struct PosZeroModel {
+        bad_s1: bool,
+        err_act2: bool,
+        act2_calls: AtomicUsize,
+        inv_calls: AtomicUsize,
+        inv: Vec<String>,
+        acts: Vec<String>,
+    }
+
+    impl PosZeroModel {
+        fn new(bad_s1: bool, err_act2: bool) -> Self {
+            Self {
+                bad_s1,
+                err_act2,
+                act2_calls: AtomicUsize::new(0),
+                inv_calls: AtomicUsize::new(0),
+                inv: vec!["Inv1".into()],
+                acts: vec!["A1".into(), "A2".into()],
+            }
+        }
+    }
+
+    impl Model for PosZeroModel {
+        type State = S;
+        tlx_runtime::model_without_checks!(but coarse_fingerprint);
+
+        fn init_states(&self, out: &mut dyn FnMut(S)) -> Result<(), ModelError> {
+            out((0, 0));
+            Ok(())
+        }
+
+        fn successors(&self, s: &S, out: &mut dyn FnMut(S, u32) -> bool) -> Result<(), ModelError> {
+            if *s == (0, 0) {
+                if !out((1, if self.bad_s1 { 1 } else { 0 }), 0) {
+                    return Ok(());
+                }
+                self.act2_calls.fetch_add(1, Ordering::SeqCst);
+                if self.err_act2 {
+                    return Err(ModelError::new("domain error"));
+                }
+            }
+            Ok(())
+        }
+
+        fn fingerprint(&self, s: &S) -> u64 {
+            coarse_fp(s.0)
+        }
+
+        fn coarse_fingerprint(&self) -> bool {
+            true
+        }
+
+        fn check_invariants(&self, s: &S) -> Result<Option<usize>, ModelError> {
+            if s.0 == 1 {
+                self.inv_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok((s.1 == 1).then_some(0))
+        }
+
+        fn invariant_names(&self) -> &[String] {
+            &self.inv
+        }
+
+        fn action_names(&self) -> &[String] {
+            &self.acts
+        }
+
+        fn render(&self, s: &S) -> String {
+            format!("/\\ tag = {}\n/\\ hidden = {}", s.0, s.1)
+        }
+    }
+
+    /// Single-parent (`pos == 0`) intra-parent invariant-before-error: action 1
+    /// violates `Inv1` on a guaranteed-minimal representative, so action 2
+    /// (which would error) is never evaluated and `Inv1` is reported at depth 2
+    /// deterministically across 50 repeated multi-worker runs. Also verifies
+    /// passing `pos == 0` representatives are checked exactly once (never
+    /// double-checked in `resolve_kept`).
+    #[test]
+    fn pos_zero_eager_invariant_halts_before_later_error_and_checks_once() {
+        let m1 = PosZeroModel::new(true, true);
+        let r1 = explore(&m1, &Options { workers: 1, check_deadlock: false, ..Default::default() });
+        assert_eq!(r1.outcome, Outcome::InvariantViolated("Inv1".into()));
+        assert_eq!(r1.stats.depth, 2);
+        assert_eq!(r1.trace.iter().map(|t| t.state).collect::<Vec<_>>(), vec![(0, 0), (1, 1)]);
+        assert_eq!(m1.act2_calls.load(Ordering::SeqCst), 0);
+        let inv_calls_1w = m1.inv_calls.load(Ordering::SeqCst);
+
+        for run in 0..50 {
+            let m = PosZeroModel::new(true, true);
+            let r = explore(&m, &Options { workers: 4, check_deadlock: false, ..Default::default() });
+            assert_eq!(r.outcome, Outcome::InvariantViolated("Inv1".into()), "workers=4 run={run}");
+            assert_eq!(r.stats.depth, 2, "workers=4 run={run}");
+            assert_eq!(r.trace.iter().map(|t| t.state).collect::<Vec<_>>(), vec![(0, 0), (1, 1)], "workers=4 run={run}");
+            assert_eq!(m.act2_calls.load(Ordering::SeqCst), 0, "later action must never run (workers=4 run={run})");
+            assert_eq!(m.inv_calls.load(Ordering::SeqCst), inv_calls_1w, "invariant calls match 1w (workers=4 run={run})");
+        }
+
+        // Passing `pos == 0` representative is checked eagerly once and NOT
+        // re-checked during `resolve_kept`.
+        let m = PosZeroModel::new(false, false);
+        let r = explore(&m, &Options { workers: 4, check_deadlock: false, ..Default::default() });
+        assert_eq!(r.outcome, Outcome::Ok);
+        assert_eq!(m.inv_calls.load(Ordering::SeqCst), 1, "pos == 0 candidate must not be double-checked in resolve_kept");
+
+        // Under `-continue`, an eager `pos == 0` violation is recorded once and
+        // expansion still continues to the later error, matching 1-worker BFS.
+        let m_c1 = PosZeroModel::new(true, true);
+        let r_c1 = explore(&m_c1, &Options { workers: 1, check_deadlock: false, continue_on_violation: true, ..Default::default() });
+        let m = PosZeroModel::new(true, true);
+        let r = explore(&m, &Options { workers: 4, check_deadlock: false, continue_on_violation: true, ..Default::default() });
+        assert!(matches!(&r.outcome, Outcome::Error(e) if e.message == "domain error"));
+        assert_eq!(r.continued.len(), 1);
+        assert_eq!(r.continued[0].outcome, Outcome::InvariantViolated("Inv1".into()));
+        assert_eq!(r.continued[0].trace.iter().map(|t| t.state).collect::<Vec<_>>(), vec![(0, 0), (1, 1)]);
+        assert_eq!(m.act2_calls.load(Ordering::SeqCst), m_c1.act2_calls.load(Ordering::SeqCst));
+        assert_eq!(m.inv_calls.load(Ordering::SeqCst), m_c1.inv_calls.load(Ordering::SeqCst));
+        assert_eq!(r_c1.continued.len(), 1);
+    }
+
+    #[derive(Clone, Copy)]
+    enum MultiCase {
+        /// Case A: `p1` produces new `fp` violating `Inv1` at idx 0, then errors at idx 1.
+        IntraParentInvBeforeErr,
+        /// Case B: `p1` errors at idx 0 while `p2` violates `Inv1` at idx 0
+        /// (`p2` finishes before `p1` errors; `(1, 0) < (2, 0)` so `p1`'s error wins).
+        EarlierParentErrBeforeLaterInv,
+        /// Case C: `p1` violates `Inv1` at idx 0 while `p2` errors at idx 0
+        /// (`p2` errors before `p1` emits; `(1, 0) < (2, 0)` so `p1`'s `Inv1` wins).
+        EarlierParentInvBeforeLaterErr,
+        /// Case D: non-`VIEW`-invariant safety: `p0` produces `s_ok` (`fp = X`)
+        /// passing `Inv1` while `p1` produces `s_bad` (`fp = X`) failing `Inv1`
+        /// (`p1` offers first, then `p0` displaces it -> no false positive).
+        SpeculativeDisplacedByPosZero,
+        /// Same-`(pos, idx)` tie-break on `pos > 0`: `p1` produces new `fp`
+        /// violating BOTH `Inv1` and `ActProp` -> `Inv1` wins.
+        SameKeyInvBeatsActionProp,
+        /// Same-`(pos, idx)` when displaced: `p0` claims `fp` with `s_ok` passing
+        /// `Inv1`, `p1` produces `s_both` (`fp`) violating both -> `s_both` is
+        /// displaced so `Inv1` is skipped and `ActProp` wins.
+        DisplacedKeyReportsActionProp,
+    }
+
+    /// Multi-parent model with 1 root at level 0 expanding to 3 parents
+    /// `p0 = (10, 0)`, `p1 = (11, 0)`, `p2 = (12, 0)` at level 1 (when
+    /// `with_root` is true), or starting directly with `[p0, p1, p2]` at level 0
+    /// (guaranteeing parallel expansion on level 0).
+    struct MultiParentModel {
+        case: MultiCase,
+        with_root: bool,
+        sync_flag: AtomicBool,
+        bad_inv_checked: AtomicUsize,
+        inv: Vec<String>,
+        act_props: Vec<String>,
+        acts: Vec<String>,
+    }
+
+    impl MultiParentModel {
+        fn new(case: MultiCase, with_root: bool) -> Self {
+            let act_props = match case {
+                MultiCase::SameKeyInvBeatsActionProp | MultiCase::DisplacedKeyReportsActionProp => vec!["ActProp".into()],
+                _ => Vec::new(),
+            };
+            Self {
+                case,
+                with_root,
+                sync_flag: AtomicBool::new(false),
+                bad_inv_checked: AtomicUsize::new(0),
+                inv: vec!["Inv1".into()],
+                act_props,
+                acts: vec!["Step0".into(), "Step1".into(), "Step2".into()],
+            }
+        }
+    }
+
+    impl Model for MultiParentModel {
+        type State = S;
+
+        fn check_init_property(&self, _s: &S) -> Result<Option<String>, ModelError> {
+            Ok(None)
+        }
+
+        fn constraint(&self, _s: &S) -> Result<bool, ModelError> {
+            Ok(true)
+        }
+
+        fn action_constraint(&self, _s: &S, _t: &S) -> Result<bool, ModelError> {
+            Ok(true)
+        }
+
+        fn extra_generated(&self) -> u64 {
+            0
+        }
+
+        fn stop_requested(&self) -> bool {
+            false
+        }
+
+        fn init_states(&self, out: &mut dyn FnMut(S)) -> Result<(), ModelError> {
+            if self.with_root {
+                out((0, 0));
+            } else {
+                out((10, 0));
+                out((11, 0));
+                out((12, 0));
+            }
+            Ok(())
+        }
+
+        fn successors(&self, s: &S, out: &mut dyn FnMut(S, u32) -> bool) -> Result<(), ModelError> {
+            if *s == (0, 0) {
+                let _ = out((10, 0), 0) && out((11, 0), 1) && out((12, 0), 2);
+                return Ok(());
+            }
+            match (self.case, s.0) {
+                (MultiCase::IntraParentInvBeforeErr, 10) => {
+                    let _ = out((20, 0), 0);
+                }
+                (MultiCase::IntraParentInvBeforeErr, 11) => {
+                    if !out((21, 1), 0) {
+                        return Ok(());
+                    }
+                    return Err(ModelError::new("p1 late error"));
+                }
+                (MultiCase::IntraParentInvBeforeErr, 12) => {
+                    let _ = out((22, 0), 0);
+                }
+                (MultiCase::EarlierParentErrBeforeLaterInv, 10) => {
+                    let _ = out((20, 0), 0);
+                }
+                (MultiCase::EarlierParentErrBeforeLaterInv, 11) => {
+                    wait_briefly(&self.sync_flag);
+                    return Err(ModelError::new("p1 error"));
+                }
+                (MultiCase::EarlierParentErrBeforeLaterInv, 12) => {
+                    let _ = out((22, 1), 0);
+                    self.sync_flag.store(true, Ordering::Release);
+                }
+                (MultiCase::EarlierParentInvBeforeLaterErr, 10) => {
+                    let _ = out((20, 0), 0);
+                }
+                (MultiCase::EarlierParentInvBeforeLaterErr, 11) => {
+                    wait_briefly(&self.sync_flag);
+                    let _ = out((21, 1), 0);
+                }
+                (MultiCase::EarlierParentInvBeforeLaterErr, 12) => {
+                    self.sync_flag.store(true, Ordering::Release);
+                    return Err(ModelError::new("p2 error"));
+                }
+                (MultiCase::SpeculativeDisplacedByPosZero, 10) => {
+                    wait_briefly(&self.sync_flag);
+                    let _ = out((99, 0), 0);
+                }
+                (MultiCase::SpeculativeDisplacedByPosZero, 11) => {
+                    let _ = out((99, 1), 0);
+                    self.sync_flag.store(true, Ordering::Release);
+                }
+                (MultiCase::SpeculativeDisplacedByPosZero, 12) => {
+                    let _ = out((22, 0), 0);
+                }
+                (MultiCase::SameKeyInvBeatsActionProp, 10) => {
+                    let _ = out((20, 0), 0);
+                }
+                (MultiCase::SameKeyInvBeatsActionProp, 11) => {
+                    let _ = out((99, 1), 0);
+                }
+                (MultiCase::DisplacedKeyReportsActionProp, 10) => {
+                    wait_briefly(&self.sync_flag);
+                    let _ = out((99, 0), 0);
+                }
+                (MultiCase::DisplacedKeyReportsActionProp, 11) => {
+                    let _ = out((99, 1), 0);
+                    self.sync_flag.store(true, Ordering::Release);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+
+        fn fingerprint(&self, s: &S) -> u64 {
+            coarse_fp(s.0)
+        }
+
+        fn coarse_fingerprint(&self) -> bool {
+            true
+        }
+
+        fn check_invariants(&self, s: &S) -> Result<Option<usize>, ModelError> {
+            if s.1 == 1 {
+                self.bad_inv_checked.fetch_add(1, Ordering::SeqCst);
+                return Ok(Some(0));
+            }
+            Ok(None)
+        }
+
+        fn check_transition(&self, _s: &S, t: &S) -> Result<Option<usize>, ModelError> {
+            if !self.act_props.is_empty() && *t == (99, 1) {
+                return Ok(Some(0));
+            }
+            Ok(None)
+        }
+
+        fn invariant_names(&self) -> &[String] {
+            &self.inv
+        }
+
+        fn action_property_names(&self) -> &[String] {
+            &self.act_props
+        }
+
+        fn action_names(&self) -> &[String] {
+            &self.acts
+        }
+
+        fn render(&self, s: &S) -> String {
+            format!("/\\ tag = {}\n/\\ hidden = {}", s.0, s.1)
+        }
+    }
+
+    #[test]
+    fn multi_parent_canonical_precedence_and_speculative_safety() {
+        for with_root in [false, true] {
+            for workers in [1, 4] {
+                let runs = if workers == 4 { 15 } else { 1 };
+                for run in 0..runs {
+                    // Case A: p1 violates Inv1 on idx 0, then errors on idx 1 -> Inv1 wins.
+                    let m = MultiParentModel::new(MultiCase::IntraParentInvBeforeErr, with_root);
+                    let r = explore(&m, &Options { workers, check_deadlock: false, ..Default::default() });
+                    assert_eq!(
+                        r.outcome,
+                        Outcome::InvariantViolated("Inv1".into()),
+                        "Case A with_root={with_root} workers={workers} run={run}"
+                    );
+                    assert_eq!(r.trace.last().map(|t| t.state), Some((21, 1)));
+
+                    // Case B: p1 errors at idx 0 while p2 violates Inv1 at idx 0 -> p1 error wins.
+                    let m = MultiParentModel::new(MultiCase::EarlierParentErrBeforeLaterInv, with_root);
+                    let r = explore(&m, &Options { workers, check_deadlock: false, ..Default::default() });
+                    assert!(
+                        matches!(&r.outcome, Outcome::Error(e) if e.message == "p1 error"),
+                        "Case B with_root={with_root} workers={workers} run={run}: {:?}",
+                        r.outcome
+                    );
+                    assert_eq!(r.trace.last().map(|t| t.state), Some((11, 0)));
+
+                    // Case C: p1 violates Inv1 at idx 0 while p2 errors first -> p1 Inv1 wins.
+                    let m = MultiParentModel::new(MultiCase::EarlierParentInvBeforeLaterErr, with_root);
+                    let r = explore(&m, &Options { workers, check_deadlock: false, ..Default::default() });
+                    assert_eq!(
+                        r.outcome,
+                        Outcome::InvariantViolated("Inv1".into()),
+                        "Case C with_root={with_root} workers={workers} run={run}"
+                    );
+                    assert_eq!(r.trace.last().map(|t| t.state), Some((21, 1)));
+
+                    // Case D: p0's s_ok displaces p1's s_bad with same VIEW fp -> Ok, s_bad never checked.
+                    let m = MultiParentModel::new(MultiCase::SpeculativeDisplacedByPosZero, with_root);
+                    let r = explore(&m, &Options { workers, check_deadlock: false, ..Default::default() });
+                    assert_eq!(r.outcome, Outcome::Ok, "Case D with_root={with_root} workers={workers} run={run}");
+                    assert_eq!(m.bad_inv_checked.load(Ordering::SeqCst), 0, "displaced non-VIEW-invariant state must never be checked");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn multi_parent_same_key_invariant_vs_action_property_precedence() {
+        for with_root in [false, true] {
+            for workers in [1, 4] {
+                let runs = if workers == 4 { 10 } else { 1 };
+                for run in 0..runs {
+                    let m = MultiParentModel::new(MultiCase::SameKeyInvBeatsActionProp, with_root);
+                    let r = explore(&m, &Options { workers, check_deadlock: false, ..Default::default() });
+                    assert_eq!(
+                        r.outcome,
+                        Outcome::InvariantViolated("Inv1".into()),
+                        "same-key Inv beats ActProp (with_root={with_root} workers={workers} run={run})"
+                    );
+
+                    let m = MultiParentModel::new(MultiCase::DisplacedKeyReportsActionProp, with_root);
+                    let r = explore(&m, &Options { workers, check_deadlock: false, ..Default::default() });
+                    assert_eq!(
+                        r.outcome,
+                        Outcome::ActionPropertyViolated("ActProp".into()),
+                        "displaced duplicate skips Inv and reports ActProp (with_root={with_root} workers={workers} run={run})"
+                    );
+                    assert_eq!(m.bad_inv_checked.load(Ordering::SeqCst), 0);
+                }
+            }
+        }
+    }
+
+    struct BufferingObserver {
+        expanded: AtomicUsize,
+    }
+
+    impl SearchObserver<S> for BufferingObserver {
+        fn buffers(&self) -> bool {
+            true
+        }
+
+        fn on_expanded(&self, _s: &S, _succ: &[(S, u32)]) -> Result<(), ModelError> {
+            self.expanded.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ordered_buffering_observer_preserves_eager_check_and_precedence() {
+        let m = PosZeroModel::new(true, true);
+        let obs = BufferingObserver { expanded: AtomicUsize::new(0) };
+        let r = explore_observed(&m, &Options { workers: 4, check_deadlock: false, ..Default::default() }, &obs);
+        assert_eq!(r.outcome, Outcome::InvariantViolated("Inv1".into()));
+        assert_eq!(m.act2_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(obs.expanded.load(Ordering::SeqCst), 0, "on_expanded must not run after eager violation");
+
+        let m = MultiParentModel::new(MultiCase::IntraParentInvBeforeErr, false);
+        let obs = BufferingObserver { expanded: AtomicUsize::new(0) };
+        let r = explore_observed(&m, &Options { workers: 4, check_deadlock: false, ..Default::default() }, &obs);
+        assert_eq!(r.outcome, Outcome::InvariantViolated("Inv1".into()));
+    }
+}

@@ -33,7 +33,7 @@ fn cleared_candidates_keep_capacity_until_pressure_reclaims_it() {
     let mut local = OrderLocal::new(Some(&codec), 1 << 20);
     for i in 0..5000 {
         let at = local.store.push(vec![i, i * 2, i * 3], i, Meta { parent: 0, depth: 1, action: 0 }, None).expect("in-memory push");
-        local.cands.push((i, 0), at, i);
+        local.cands.push((i, 0), at, i, false);
     }
     let full_cands_cap = local.cands.keys.capacity();
     let full_store_cap = local.store.cur_capacity();
@@ -85,7 +85,7 @@ fn compacted_metadata_representations() {
     let mut cands = CandBuf::default();
     let n = 4096usize;
     for i in 0..n as u64 {
-        cands.push((i, 3), i as u32, i);
+        cands.push((i, 3), i as u32, i, false);
     }
     assert!(!cands.has_overflow());
     assert_eq!(cands.keys.capacity(), n);
@@ -205,7 +205,7 @@ fn cand_buf_overflow_retain_and_sort_order() {
     ];
     for (at, &(fp, key, _)) in entries.iter().enumerate() {
         insert_best(fp, key);
-        cands.push(key, at as u32, fp);
+        cands.push(key, at as u32, fp, false);
     }
 
     cands.retain_best(&order);
@@ -228,7 +228,7 @@ fn cand_buf_overflow_retain_and_sort_order() {
     let mut mixed = CandBuf::default();
     let mixed_keys = [(6, 0), (5, huge_idx), (4, 9), (5, big_idx), (5, 2)];
     for (i, &k) in mixed_keys.iter().enumerate() {
-        mixed.push(k, i as u32, 200 + i as u64);
+        mixed.push(k, i as u32, 200 + i as u64, false);
     }
     let counts = Counts::zeros(7);
     let mut outdegree = OutdegreeHist::new();
@@ -371,7 +371,7 @@ fn early_release_drops_metadata_before_resolve() {
                         .store
                         .push(vec![c, rev, 0], fp, Meta { parent: parent_refs[parent_pos as usize], depth: 2, action: 0 }, None)
                         .expect("in-memory push");
-                    locals[w].cands.push(key, at, fp);
+                    locals[w].cands.push(key, at, fp, parent_pos == 0);
                 }
             }
 
@@ -443,4 +443,86 @@ fn early_release_drops_metadata_before_resolve() {
             assert_eq!(order.current().len, classes);
         }
     }
+}
+
+#[test]
+fn cand_buf_inv_checked_tracks_retain_best_and_clear() {
+    let order = Order::new(2);
+    let insert_best = |fp: u64, key: Key| {
+        let s = shard(fp);
+        let mut best = order.best[s].lock();
+        let p = pack_key(key);
+        if best.update_if_less(fp, key, p).is_none() {
+            best.insert_new(fp, key, p);
+        }
+    };
+
+    let mut cands = CandBuf::default();
+    // Mix of checked (pos == 0) and unchecked (pos > 0), winning and losing.
+    let entries: &[(u64, Key, bool, bool)] = &[
+        (10, (0, 1), true, true),   // checked, wins -> kept idx 0
+        (11, (2, 1), false, false), // unchecked, loses to (1, 1)
+        (12, (0, 2), true, true),   // checked, wins -> kept idx 1
+        (13, (1, 1), false, true),  // unchecked, wins -> kept idx 2
+        (14, (3, 1), false, false), // unchecked, loses to (0, 3)
+        (14, (0, 3), true, true),   // checked, wins -> kept idx 3
+    ];
+    insert_best(11, (1, 1));
+    for (at, &(fp, key, checked, _)) in entries.iter().enumerate() {
+        insert_best(fp, key);
+        cands.push(key, at as u32, fp, checked);
+    }
+
+    cands.retain_best(&order);
+    let expected: Vec<(Key, bool)> = entries.iter().filter(|e| e.3).map(|e| (e.1, e.2)).collect();
+    assert_eq!(cands.len(), expected.len());
+    let mut cur = 0usize;
+    for (i, &(key, want_checked)) in expected.iter().enumerate() {
+        assert_eq!(cands.key_at(i), key);
+        assert_eq!(cands.take_inv_checked(i, &mut cur), want_checked, "kept idx {i}");
+    }
+    assert_eq!(cur, cands.inv_checked.len());
+
+    cands.clear();
+    assert!(cands.inv_checked.is_empty());
+    cands.shrink_to_fit();
+    assert_eq!(cands.inv_checked.capacity(), 0);
+}
+
+#[test]
+fn order_level_failure_precedence_and_level_reset() {
+    let order = Order::new(2);
+    assert!(!order.has_level_failure());
+    assert_eq!(order.min_fail_pos(), u64::MAX);
+    assert_eq!(order.level_fail_bound(), None);
+
+    // Later key does not replace earlier key; earlier key replaces later key.
+    order.record_level_failure((2, 1), FailPhase::Expand, (Outcome::Deadlock, 20));
+    assert!(order.has_level_failure());
+    assert_eq!(order.min_fail_pos(), 2);
+    assert_eq!(order.level_fail_bound(), Some(((2, 1), FailPhase::Expand)));
+
+    order.record_level_failure((3, 0), FailPhase::Invariant, (Outcome::InvariantViolated("Late".into()), 30));
+    assert_eq!(order.level_fail_bound(), Some(((2, 1), FailPhase::Expand)));
+
+    // At identical (pos, idx), FailPhase::Invariant strictly beats FailPhase::Expand.
+    order.record_level_failure((1, 2), FailPhase::Expand, (Outcome::ActionPropertyViolated("Act".into()), 12));
+    assert_eq!(order.min_fail_pos(), 1);
+    assert_eq!(order.level_fail_bound(), Some(((1, 2), FailPhase::Expand)));
+    order.record_level_failure((1, 2), FailPhase::Invariant, (Outcome::InvariantViolated("Inv".into()), 11));
+    assert_eq!(order.level_fail_bound(), Some(((1, 2), FailPhase::Invariant)));
+
+    let taken = order.take_level_failure().expect("recorded failure");
+    assert_eq!(taken, (Outcome::InvariantViolated("Inv".into()), 11));
+    assert!(!order.has_level_failure());
+    assert_eq!(order.take_level_failure(), None);
+
+    // start() and advance() reset any leftover level failure cleanly.
+    order.record_level_failure((4, 1), FailPhase::Expand, (Outcome::Deadlock, 40));
+    order.start(Arc::new(Positions::of_seq(&[log_ref(0, 0)])));
+    assert!(!order.has_level_failure());
+    order.record_level_failure((1, 1), FailPhase::Expand, (Outcome::Deadlock, 10));
+    order.advance();
+    assert!(!order.has_level_failure());
+    assert_eq!(order.min_fail_pos(), u64::MAX);
 }

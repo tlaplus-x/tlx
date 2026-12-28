@@ -15,8 +15,15 @@
 //! (`Order::best`, which the seen-set insertion is serialized with). A
 //! worker buffers its candidates that had the least key when offered; once
 //! all workers have expanded level k, each keeps those whose key is still
-//! the least (`WorkerState::resolve`): they are logged, checked against the
-//! invariants and queued as one worker would have done.
+//! the least (`WorkerState::filter_candidates`, `WorkerState::resolve_kept`):
+//! they are logged, checked against the invariants and queued as one worker
+//! would have done. Candidates from the first parent of a level (`pos == 0`)
+//! that win `Order::best` cannot be displaced by any smaller key, so their
+//! invariants are checked eagerly during expansion (halting before any later
+//! action on `pos == 0` can error) and skipped in `resolve_kept`. Non-system
+//! expansion failures on `pos > 0` parents are deferred on `Order` so earlier
+//! parents finish and `resolve_kept` resolves winning candidates with smaller
+//! `(pos, idx)` keys before reporting the canonical earliest failure.
 //!
 //! Positions: the states of a level are numbered in BFS order, i.e. by key.
 //! Resolving a level records, for every state kept, its parent's position
@@ -70,7 +77,7 @@
 mod positions;
 mod store;
 
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -85,8 +92,8 @@ use store::Meta;
 use super::coverage::{bump, generated_at};
 use super::frontier::Task;
 use super::live_probe::edge_error;
-use super::tracelog::NO_PARENT;
-use super::worker::WorkerState;
+use super::tracelog::{LogRef, NO_PARENT};
+use super::worker::{SafetyHit, WorkerState};
 use super::{fp_set_full, invariant_failure, Failure, Outcome, OutdegreeHist, SP_GROW};
 use crate::fpset::Full;
 use crate::model::Model;
@@ -97,6 +104,62 @@ use crate::stats::{self, T};
 /// the parent's level, and the index of the successor among the parent's
 /// successors (as generated).
 type Key = (u64, u64);
+
+/// Result of offering a successor `(pos, idx)` for class `fp` to [`Order`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum OfferOutcome {
+    /// Class `fp` was seen at an earlier level or already has a strictly
+    /// smaller key at this level.
+    Rejected,
+    /// Class `fp` is new at this level and currently holds the least key at
+    /// `pos > 0`, but an earlier parent (`pos' < pos`) may still displace it.
+    Tentative,
+    /// Class `fp` is new at this level at `pos == 0`: no smaller key can
+    /// arrive, so this state is the guaranteed final BFS representative.
+    GuaranteedWinner,
+}
+
+/// Intra-`(pos, idx)` ordering between a kept representative's invariant check
+/// and expansion-time failures at the same successor index.
+///
+/// In single-worker BFS, checking invariants on a newly discovered successor
+/// `(pos, idx)` happens strictly before checking its transition / action
+/// property at `(pos, idx)`, which happens strictly before `(pos, idx + 1)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum FailPhase {
+    /// Invariant check on a kept representative at `(pos, idx)`.
+    Invariant = 0,
+    /// Expansion-time failure (constraint error, outside-model invariant,
+    /// action property, `Next` evaluation error, deadlock, or observer error)
+    /// at `(pos, idx)`.
+    Expand = 1,
+}
+
+/// Earliest canonical failure recorded during an ordered BFS level.
+struct LevelFailure {
+    key: Key,
+    phase: FailPhase,
+    failure: Failure,
+}
+
+/// Whether `outcome` can be deferred to [`Order`]'s level-end canonical
+/// resolution when raised by a `pos > 0` parent.
+///
+/// Resource/system limits (`FpSetFull`, `Io`, `StoreFull`) and restartable
+/// layout misses (`Caps::interrupts`) always halt immediately.
+#[inline]
+pub(super) fn is_deferrable_failure<M: Model>(outcome: &Outcome, model: &M) -> bool {
+    match outcome {
+        Outcome::InvariantViolated(_) | Outcome::ActionPropertyViolated(_) | Outcome::Deadlock => true,
+        Outcome::Error(e) => !e.is_store_full() && !model.caps().interrupts(e),
+        Outcome::Ok
+        | Outcome::InitPropertyViolated(_)
+        | Outcome::TemporalViolated { .. }
+        | Outcome::FpSetFull { .. }
+        | Outcome::Io(_)
+        | Outcome::NoInitInConstraint => false,
+    }
+}
 
 /// Low bits reserved for `succ_idx` inside a packed `u64` key `(pos << 24) | idx`.
 const IDX_BITS: u32 = 24;
@@ -234,10 +297,18 @@ pub(super) struct Order {
     counts: Mutex<Option<Arc<Counts>>>,
     /// Per worker, its table of the states of the next level.
     next: Mutex<Vec<Option<Arc<Table>>>>,
-    shrink: std::sync::atomic::AtomicBool,
+    /// Smallest parent BFS position that has recorded a deferred failure on
+    /// the current level (`u64::MAX` when no deferred failure has occurred).
+    /// Always written under `level_fail`'s lock so readers using `Acquire`
+    /// observe a consistent upper bound without taking the mutex on the hot path.
+    min_fail_pos: AtomicU64,
+    /// Earliest canonical deferred failure on the current level (reset at
+    /// `start` / `advance`).
+    level_fail: Mutex<Option<LevelFailure>>,
+    shrink: AtomicBool,
     /// Memory pressure: the workers write their full segments of
     /// candidates to disk (`CandStore`), while over the budget.
-    spill: std::sync::atomic::AtomicBool,
+    spill: AtomicBool,
     workers: usize,
 }
 
@@ -249,10 +320,56 @@ impl Order {
             current: Mutex::new(None),
             counts: Mutex::new(None),
             next: Mutex::new(vec![None; workers]),
-            shrink: std::sync::atomic::AtomicBool::new(false),
-            spill: std::sync::atomic::AtomicBool::new(false),
+            min_fail_pos: AtomicU64::new(u64::MAX),
+            level_fail: Mutex::new(None),
+            shrink: AtomicBool::new(false),
+            spill: AtomicBool::new(false),
             workers,
         }
+    }
+
+    #[inline]
+    fn min_fail_pos(&self) -> u64 {
+        self.min_fail_pos.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn has_level_failure(&self) -> bool {
+        self.min_fail_pos() != u64::MAX
+    }
+
+    fn level_fail_bound(&self) -> Option<(Key, FailPhase)> {
+        self.level_fail.lock().as_ref().map(|f| (f.key, f.phase))
+    }
+
+    fn record_level_failure(&self, key: Key, phase: FailPhase, failure: Failure) {
+        let mut guard = self.level_fail.lock();
+        let better = match guard.as_ref() {
+            None => true,
+            Some(cur) => (key, phase) < (cur.key, cur.phase),
+        };
+        if better {
+            *guard = Some(LevelFailure { key, phase, failure });
+            self.min_fail_pos.store(key.0, Ordering::Release);
+        }
+    }
+
+    fn take_level_failure(&self) -> Option<Failure> {
+        if !self.has_level_failure() {
+            return None;
+        }
+        let mut guard = self.level_fail.lock();
+        let fail = guard.take().map(|f| f.failure);
+        if fail.is_some() {
+            self.min_fail_pos.store(u64::MAX, Ordering::Release);
+        }
+        fail
+    }
+
+    fn reset_level_failure(&self) {
+        let mut guard = self.level_fail.lock();
+        *guard = None;
+        self.min_fail_pos.store(u64::MAX, Ordering::Release);
     }
 
     pub(super) fn shrink(&self) {
@@ -277,6 +394,7 @@ impl Order {
     /// Start with the states of the first level at `positions` (before the
     /// workers start).
     pub(super) fn start(&self, positions: Arc<Positions>) {
+        self.reset_level_failure();
         *self.counts.lock() = Some(Counts::zeros(positions.len));
         *self.new.lock() = Some(Arc::new(NewClasses::new(positions.len)));
         *self.current.lock() = Some(positions);
@@ -326,6 +444,7 @@ impl Order {
     /// Make the next level (resolved by every worker) the current one:
     /// called by a single worker, the others waiting.
     pub(super) fn advance(&self) {
+        self.reset_level_failure();
         // Drop old `current` (if kept for layout-miss resume) and old `counts`
         // before allocating next-level `first`, `Counts`, and `NewClasses`.
         *self.current.lock() = None;
@@ -347,7 +466,8 @@ const RESOLVE_TICK: usize = 1024;
 /// Structure-of-arrays buffer of one worker's candidate metadata for a level:
 /// 20 bytes per candidate (`keys` 8 B + `ats` 4 B + `fps` 8 B), plus a cold
 /// side table of exact `(u64, u64)` keys for candidates whose packed key is
-/// `OVERFLOW_KEY`.
+/// `OVERFLOW_KEY` and a compact sorted index list of candidates whose
+/// invariants were already checked eagerly (`pos == 0` guaranteed winners).
 #[derive(Default)]
 struct CandBuf {
     /// Packed BFS keys `(pos << 24) | idx`, or `OVERFLOW_KEY`.
@@ -356,6 +476,10 @@ struct CandBuf {
     ats: Vec<u32>,
     /// Class fingerprints.
     fps: Vec<u64>,
+    /// Strictly ascending candidate indices whose invariants already ran
+    /// eagerly during expansion (non-empty only on the worker that expanded
+    /// `pos == 0`, so zero allocation on all other workers).
+    inv_checked: Vec<u32>,
     /// Exact keys for candidate indices whose `keys[i] == OVERFLOW_KEY`.
     overflow: Option<Box<FxMap<usize, Key>>>,
 }
@@ -367,14 +491,30 @@ impl CandBuf {
     }
 
     #[inline]
-    fn push(&mut self, key: Key, at: u32, fp: u64) {
+    fn push(&mut self, key: Key, at: u32, fp: u64, inv_checked: bool) {
+        let index = self.keys.len();
         let packed = pack_key(key);
         if packed == OVERFLOW_KEY {
-            self.overflow.get_or_insert_with(Default::default).insert(self.keys.len(), key);
+            self.overflow.get_or_insert_with(Default::default).insert(index, key);
+        }
+        if inv_checked {
+            self.inv_checked.push(u32::try_from(index).expect("candidate count fits in u32"));
         }
         self.keys.push(packed);
         self.ats.push(at);
         self.fps.push(fp);
+    }
+
+    /// Report whether candidate `i` (queried in strictly ascending `i` order)
+    /// already had its invariants checked eagerly during expansion.
+    #[inline]
+    fn take_inv_checked(&self, i: usize, cursor: &mut usize) -> bool {
+        if self.inv_checked.get(*cursor).is_some_and(|&idx| idx as usize == i) {
+            *cursor += 1;
+            true
+        } else {
+            false
+        }
     }
 
     #[inline]
@@ -413,12 +553,18 @@ impl CandBuf {
     }
 
     /// Keep only candidates whose key still matches `order.best`, compacting
-    /// the parallel vectors and remapping any surviving overflow indices.
+    /// the parallel vectors and remapping any surviving overflow/checked indices.
     fn retain_best(&mut self, order: &Order) {
         let len = self.keys.len();
         let mut kept_overflow = Vec::new();
         let mut write = 0usize;
+        let mut chk_r = 0usize;
+        let mut chk_w = 0usize;
         for read in 0..len {
+            let was_checked = self.inv_checked.get(chk_r).is_some_and(|&idx| idx as usize == read);
+            if was_checked {
+                chk_r += 1;
+            }
             let packed = self.keys[read];
             let fp = self.fps[read];
             let keep = if packed != OVERFLOW_KEY {
@@ -438,12 +584,17 @@ impl CandBuf {
                     self.ats[write] = self.ats[read];
                     self.fps[write] = fp;
                 }
+                if was_checked {
+                    self.inv_checked[chk_w] = write as u32;
+                    chk_w += 1;
+                }
                 write += 1;
             }
         }
         self.keys.truncate(write);
         self.ats.truncate(write);
         self.fps.truncate(write);
+        self.inv_checked.truncate(chk_w);
         if let Some(ov) = &mut self.overflow {
             ov.clear();
             ov.extend(kept_overflow);
@@ -454,6 +605,7 @@ impl CandBuf {
         self.keys.clear();
         self.ats.clear();
         self.fps.clear();
+        self.inv_checked.clear();
         if let Some(ov) = &mut self.overflow {
             ov.clear();
         }
@@ -463,6 +615,7 @@ impl CandBuf {
         self.keys.shrink_to_fit();
         self.ats.shrink_to_fit();
         self.fps.shrink_to_fit();
+        self.inv_checked.shrink_to_fit();
         if self.overflow.as_ref().is_some_and(|ov| ov.is_empty()) {
             self.overflow = None;
         } else if let Some(ov) = &mut self.overflow {
@@ -599,7 +752,7 @@ impl<'m, S> OrderLocal<'m, S> {
     }
 }
 
-impl<M: Model> WorkerState<'_, '_, M> {
+impl<'m, M: Model> WorkerState<'_, 'm, M> {
     /// Before expanding a level: latch its positions, counts, and new-class filter.
     pub(super) fn order_level(&mut self) {
         if let (Some(o), Some(order)) = (&mut self.order, &self.shared.order) {
@@ -636,27 +789,61 @@ impl<M: Model> WorkerState<'_, '_, M> {
         }
     }
 
-    /// Before expanding `task`: its position.
+    /// Before expanding `task`: latch its BFS position and return `true` if a
+    /// strictly earlier parent on this level has already recorded a deferred
+    /// failure (so `task` can be skipped without expanding).
     #[inline]
-    pub(super) fn order_task(&mut self, task: &Task<M::State>) {
-        if let Some(o) = &mut self.order {
-            o.pos = o.positions.as_ref().expect("level positions active").pos(task.log);
+    pub(super) fn prepare_order_task(&mut self, task: &Task<M::State>) -> bool {
+        let (Some(o), Some(order)) = (&mut self.order, &self.shared.order) else {
+            return false;
+        };
+        let pos = o.positions.as_ref().expect("level positions active").pos(task.log);
+        o.pos = pos;
+        pos >= order.min_fail_pos()
+    }
+
+    /// Under `ORDERED`, defer a non-system failure from a `pos > 0` parent to
+    /// `Order`'s canonical level-failure coordinator so strictly earlier
+    /// parents (`pos' < pos`) and earlier buffered candidates of the same
+    /// parent (`(pos, idx') <= (pos, fail_idx)`) are resolved first.
+    ///
+    /// At `pos == 0`, every earlier candidate was already checked eagerly and
+    /// no earlier parent exists, so failures halt the search immediately.
+    /// System/restartable failures (`FpSetFull`, `Io`, `StoreFull`, layout
+    /// miss) also halt immediately.
+    #[inline]
+    pub(super) fn finish_expand_failure<const ORDERED: bool>(&self, failure: Failure, fail_idx: u64) -> Result<(), Failure> {
+        if !ORDERED {
+            return Err(failure);
+        }
+        let (Some(o), Some(order)) = (&self.order, &self.shared.order) else {
+            return Err(failure);
+        };
+        if o.pos == 0 || !is_deferrable_failure(&failure.0, self.shared.model) {
+            return Err(failure);
+        }
+        order.record_level_failure((o.pos, fail_idx), FailPhase::Expand, failure);
+        Ok(())
+    }
+
+    /// After `run_levels` finishes all level barriers, commit any canonical
+    /// deferred failure recorded on the terminating level into `shared.failure`.
+    pub(super) fn finish_order_failure(&self) {
+        if let Some(order) = &self.shared.order {
+            if let Some((outcome, at)) = order.take_level_failure() {
+                self.shared.fail(outcome, at);
+            }
         }
     }
 
-    /// Offer successor `t` (fingerprint `fp`, generated by `action`, index
-    /// `idx` among the successors of `task`, satisfying the constraints) as
-    /// the representative of its class, inserting the class into the seen
-    /// set if new. Buffers it if it is the least key of a class new at this
-    /// level so far.
-    pub(super) fn offer<const STATS: bool>(
-        &mut self,
-        task: &Task<M::State>,
-        t: M::State,
-        fp: u64,
-        action: u32,
-        idx: u64,
-    ) -> Result<(), Failure> {
+    /// Offer class `fp` at key `(o.pos, idx)` to `Order::best` and the shared
+    /// seen set without consuming the successor state yet.
+    ///
+    /// Returns [`OfferOutcome::GuaranteedWinner`] iff `o.pos == 0` and `(0, idx)`
+    /// won `Order::best` (either as a new insertion or by displacing a concurrent
+    /// `pos > 0` arrival): no smaller key can arrive on this level, so the
+    /// caller may check invariants eagerly.
+    pub(super) fn offer_key<const STATS: bool>(&mut self, task: &Task<M::State>, fp: u64, idx: u64) -> Result<OfferOutcome, Failure> {
         let shared = self.shared;
         let order = shared.order.as_ref().expect("ordered search");
         let o = self.order.as_mut().expect("ordered search");
@@ -670,7 +857,7 @@ impl<M: Model> WorkerState<'_, '_, M> {
         // A class found at an earlier level, told without writing shared
         // memory (see `NewClasses`; the disk tier is asked by `insert` only).
         if !seen.spilling() && seen.contains(fp) && !new.may_hold(fp) {
-            return Ok(());
+            return Ok(OfferOutcome::Rejected);
         }
         let high = || shared.control().request(SP_GROW);
         let mut parked = false;
@@ -706,18 +893,96 @@ impl<M: Model> WorkerState<'_, '_, M> {
                 }
             }
         };
-        if keep {
-            // (Under memory pressure, the full segments of candidates go to
-            // the disk as they roll over: no blocking settle happens here, and
-            // no `BestShard` lock is held.)
-            let spill = order.spilling().then_some(&shared.opts.spill);
-            let meta = Meta { parent: task.log, depth: task.depth + 1, action };
-            let at = match o.store.push(t, fp, meta, spill) {
-                Ok(at) => at,
-                Err(e) => return Err((Outcome::Io(e.0), NO_PARENT)),
-            };
-            o.cands.push(key, at, fp);
+        if !keep {
+            Ok(OfferOutcome::Rejected)
+        } else if key.0 == 0 {
+            Ok(OfferOutcome::GuaranteedWinner)
+        } else {
+            Ok(OfferOutcome::Tentative)
         }
+    }
+
+    /// Check safety properties for an admitted (`in_model`) successor under
+    /// `Order`: eager invariant + transition check for `GuaranteedWinner`
+    /// (`pos == 0`), and transition check only for `Tentative` / `Rejected`
+    /// (whose invariants, if kept, run at level end in `resolve_kept`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn check_ordered_successor<const STATS: bool, const COV: bool, const OBS: bool>(
+        &mut self,
+        task: &Task<M::State>,
+        t: &M::State,
+        action: u32,
+        fp: u64,
+        from: u64,
+        offer: OfferOutcome,
+    ) -> Result<(), Failure> {
+        let depth = task.depth + 1;
+        let check_inv = offer == OfferOutcome::GuaranteedWinner;
+        if check_inv && depth > self.max_depth {
+            self.max_depth = depth;
+            self.slot.max_depth.store(depth as u64, Ordering::Relaxed);
+        }
+        self.check_successor_safety::<STATS>(task, t, check_inv, |w, hit| match hit {
+            SafetyHit::Invariant(outcome) => {
+                let r = w.append_log(task.log, fp);
+                if w.shared.opts.continue_on_violation && matches!(outcome, Outcome::InvariantViolated(_)) {
+                    w.shared.record_continued(outcome, r, task.depth, false, depth, Some(t));
+                    Ok(())
+                } else {
+                    if COV {
+                        bump(&w.slot.cov, generated_at(action) + 1);
+                    }
+                    if let (true, Some(o)) = (OBS, w.shared.observer) {
+                        o.on_new_state(t, fp, depth, Some(from));
+                    }
+                    Err((outcome, r))
+                }
+            }
+            SafetyHit::Transition(outcome) => {
+                let r = w.append_log(task.log, fp);
+                if w.shared.opts.continue_on_violation && matches!(outcome, Outcome::ActionPropertyViolated(_)) {
+                    w.shared.record_continued(outcome, r, task.depth, false, depth, Some(t));
+                    Ok(())
+                } else {
+                    if check_inv {
+                        if COV {
+                            bump(&w.slot.cov, generated_at(action) + 1);
+                        }
+                        if let (true, Some(o)) = (OBS, w.shared.observer) {
+                            o.on_new_state(t, fp, depth, Some(from));
+                        }
+                    }
+                    Err((outcome, r))
+                }
+            }
+        })
+    }
+
+    /// Buffer a winning/tentative candidate state into this worker's
+    /// `CandStore` and `CandBuf`, recording whether its invariants already ran
+    /// eagerly (`inv_checked`).
+    pub(super) fn buffer_candidate(
+        &mut self,
+        task: &Task<M::State>,
+        t: M::State,
+        fp: u64,
+        action: u32,
+        idx: u64,
+        inv_checked: bool,
+    ) -> Result<(), Failure> {
+        let shared = self.shared;
+        let order = shared.order.as_ref().expect("ordered search");
+        let o = self.order.as_mut().expect("ordered search");
+        // (Under memory pressure, the full segments of candidates go to
+        // the disk as they roll over: no blocking settle happens here, and
+        // no `BestShard` lock is held.)
+        let spill = order.spilling().then_some(&shared.opts.spill);
+        let meta = Meta { parent: task.log, depth: task.depth + 1, action };
+        let at = match o.store.push(t, fp, meta, spill) {
+            Ok(at) => at,
+            Err(e) => return Err((Outcome::Io(e.0), NO_PARENT)),
+        };
+        o.cands.push((o.pos, idx), at, fp, inv_checked);
         Ok(())
     }
 
@@ -733,6 +998,120 @@ impl<M: Model> WorkerState<'_, '_, M> {
         }
     }
 
+    /// Poll safepoints / stop flag during `resolve_kept`, temporarily restoring
+    /// `store` into `self.order` so `deposit_roots` can scan it for `StoreGc`.
+    fn resolve_safepoint(&mut self, store: &mut CandStore<'m, M::State>) -> bool {
+        let shared = self.shared;
+        if shared.store_gc.is_some() {
+            if shared.store_gc.is_some_and(|gc| gc.needs_gc()) {
+                shared.control().request(super::SP_STORE_GC);
+            }
+            if shared.control().get() != 0 {
+                let taken = std::mem::replace(store, CandStore::new(None, 0));
+                self.order.as_mut().unwrap().restore_store(taken);
+                let go = self.proceed();
+                *store = self.order.as_mut().unwrap().take_store();
+                return go;
+            }
+            true
+        } else {
+            !shared.control().stopped()
+        }
+    }
+
+    /// Run timed (and GC-aware) invariant checks for a kept candidate during
+    /// `resolve_kept`, restoring `store` across any mid-check GC safepoint.
+    fn check_candidate_invariant(
+        &mut self,
+        store: &mut CandStore<'m, M::State>,
+        state: &M::State,
+        parent: LogRef,
+        r: LogRef,
+    ) -> Option<Failure> {
+        let shared = self.shared;
+        let model = shared.model;
+        let span = stats::span();
+        // (`TLCExt!Trace` on the state: its parent's path and the state.)
+        let f = if let Some(gc) = shared.store_gc {
+            let mut store_opt = Some(std::mem::replace(store, CandStore::new(None, 0)));
+            let mut stopped = false;
+            let res = shared.with_path_of(parent, || {
+                super::invariant_failure_gc(model, state, r, &mut |force_drop| {
+                    self.order.as_mut().unwrap().restore_store(store_opt.take().unwrap());
+                    self.park_for_store_gc(&[state], force_drop);
+                    store_opt = Some(self.order.as_mut().unwrap().take_store());
+                    stopped = shared.control().stopped();
+                    !stopped
+                })
+            });
+            *store = store_opt.unwrap();
+            if matches!(&res, Some((Outcome::Error(e), _)) if e.is_store_full()) && !stopped {
+                gc.mark_full();
+            }
+            res
+        } else {
+            shared.with_path_of(parent, || invariant_failure(model, state, r))
+        };
+        span.end(T::Invariants);
+        f
+    }
+
+    /// Resolve only kept candidates that precede the earliest deferred failure
+    /// on this level (`(key, Invariant) < (bound_key, bound_phase)`), skipping
+    /// candidates already checked eagerly (`inv_checked`) and leaving the next
+    /// level empty so workers terminate cleanly at the outer level barrier.
+    fn resolve_kept_on_failure(&mut self, cands: &CandBuf, store: &mut CandStore<'m, M::State>) {
+        let shared = self.shared;
+        let order = shared.order.as_ref().expect("ordered search");
+        let model = shared.model;
+        let mut chk = 0usize;
+        for i in 0..cands.len() {
+            if !self.resolve_safepoint(store) {
+                break;
+            }
+            let inv_checked = cands.take_inv_checked(i, &mut chk);
+            if inv_checked || cands.pos_at(i) > order.min_fail_pos() {
+                continue;
+            }
+            let Some((bound_key, bound_phase)) = order.level_fail_bound() else {
+                break;
+            };
+            let key = cands.key_at(i);
+            if (key, FailPhase::Invariant) >= (bound_key, bound_phase) {
+                continue;
+            }
+            let at = cands.at(i);
+            let fp = cands.fp(i);
+            let (state, Meta { parent, depth, action }) = match store.get(at, fp, &shared.opts.spill) {
+                Ok(x) => x,
+                Err(e) => {
+                    shared.fail(Outcome::Io(e.0), NO_PARENT);
+                    break;
+                }
+            };
+            let r = self.append_log(parent, fp);
+            bump(&self.slot.cov, generated_at(action) + 1);
+            if depth > self.max_depth {
+                self.max_depth = depth;
+                self.slot.max_depth.store(depth as u64, Ordering::Relaxed);
+            }
+            let parent_fp = self.order.as_ref().and_then(|o| o.parent_fps.get(&parent)).copied();
+            if let Some(obs) = shared.observer {
+                obs.on_new_state(&state, fp, depth, parent_fp);
+            }
+            if let Some((outcome, at)) = self.check_candidate_invariant(store, &state, parent, r) {
+                if shared.opts.continue_on_violation && matches!(outcome, Outcome::InvariantViolated(_)) {
+                    shared.record_continued(outcome, at, depth - 1, false, depth, None);
+                } else if !is_deferrable_failure(&outcome, model) {
+                    shared.fail(outcome, at);
+                    break;
+                } else {
+                    order.record_level_failure(key, FailPhase::Invariant, (outcome, at));
+                }
+            }
+        }
+    }
+
     /// Phase 2 of representative resolution (after `Order::clear_best()` has
     /// released `Order::best`): rank the kept candidates in BFS order, log,
     /// count (outdegrees, depth, coverage), check and queue them, and install
@@ -744,6 +1123,23 @@ impl<M: Model> WorkerState<'_, '_, M> {
         let mut cands = std::mem::take(&mut o.cands);
         let counts = o.counts.take().expect("level counts active");
         let mut store = std::mem::replace(&mut o.store, CandStore::new(None, 0));
+        if order.has_level_failure() {
+            drop(counts);
+            self.resolve_kept_on_failure(&cands, &mut store);
+            store.clear();
+            cands.clear();
+            if order.shrinking() || order.spilling() {
+                store.shrink();
+                cands.shrink_to_fit();
+            }
+            if let Some(o) = &mut self.order {
+                o.cands = cands;
+                o.store = store;
+                o.parent_fps.clear();
+            }
+            self.maybe_purge_local_heap();
+            return;
+        }
         // The successors kept per parent: their ranks, counts, and the
         // outdegrees of the parents (counted as 0 when expanded). The
         // candidates are visited by key (as by one worker); their states,
@@ -755,22 +1151,12 @@ impl<M: Model> WorkerState<'_, '_, M> {
         let resolve_tableau = self.should_probe_tableau_in_resolve();
         let start = self.shard.log.len();
         let mut entries = TableEntries::with_capacity(cands.len(), wide_table);
+        let mut chk = 0usize;
         for i in 0..cands.len() {
-            if shared.store_gc.is_some() {
-                if shared.store_gc.is_some_and(|gc| gc.needs_gc()) {
-                    shared.control().request(super::SP_STORE_GC);
-                }
-                if shared.control().get() != 0 {
-                    self.order.as_mut().unwrap().restore_store(store);
-                    let go = self.proceed();
-                    store = self.order.as_mut().unwrap().take_store();
-                    if !go {
-                        break;
-                    }
-                }
-            } else if shared.control().stopped() {
+            if !self.resolve_safepoint(&mut store) {
                 break;
             }
+            let inv_checked = cands.take_inv_checked(i, &mut chk);
             let at = cands.at(i);
             let fp = cands.fp(i);
             let pos = cands.pos_at(i);
@@ -796,35 +1182,14 @@ impl<M: Model> WorkerState<'_, '_, M> {
             if let Some(obs) = shared.observer {
                 obs.on_new_state(&state, fp, depth, parent_fp);
             }
-            let span = stats::span();
-            // (`TLCExt!Trace` on the state: its parent's path and the state.)
-            let f = if let Some(gc) = shared.store_gc {
-                let mut store_opt = Some(store);
-                let mut stopped = false;
-                let res = shared.with_path_of(parent, || {
-                    super::invariant_failure_gc(model, &state, r, &mut |force_drop| {
-                        self.order.as_mut().unwrap().restore_store(store_opt.take().unwrap());
-                        self.park_for_store_gc(&[&state], force_drop);
-                        store_opt = Some(self.order.as_mut().unwrap().take_store());
-                        stopped = shared.control().stopped();
-                        !stopped
-                    })
-                });
-                store = store_opt.unwrap();
-                if matches!(&res, Some((Outcome::Error(e), _)) if e.is_store_full()) && !stopped {
-                    gc.mark_full();
-                }
-                res
-            } else {
-                shared.with_path_of(parent, || invariant_failure(model, &state, r))
-            };
-            span.end(T::Invariants);
-            if let Some((outcome, at)) = f {
-                if shared.opts.continue_on_violation && matches!(outcome, Outcome::InvariantViolated(_)) {
-                    shared.record_continued(outcome, at, depth - 1, false, depth, None);
-                } else {
-                    shared.fail(outcome, at);
-                    break;
+            if !inv_checked {
+                if let Some((outcome, at)) = self.check_candidate_invariant(&mut store, &state, parent, r) {
+                    if shared.opts.continue_on_violation && matches!(outcome, Outcome::InvariantViolated(_)) {
+                        shared.record_continued(outcome, at, depth - 1, false, depth, None);
+                    } else {
+                        shared.fail(outcome, at);
+                        break;
+                    }
                 }
             }
             // Evaluate tableau atoms on the kept representative after safety
