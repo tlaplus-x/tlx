@@ -44,19 +44,32 @@ fn an_exact_reordered_tuple_view_composes_with_symmetry() {
     let mut plain = 0;
     for tier in ["-interp", "-compile"] {
         let env = [("TLX_PARANOID", "1"), ("TLX_SYMMETRY_PARANOID", "1")];
-        let r = run(&dir, "ExactView", &[tier], &env);
+        // Pure symmetry over full-retention tuple VIEW (`-noproject`):
+        let r = run(&dir, "ExactView", &[tier, "-noproject"], &env);
         assert_eq!(r.code, 0, "{tier}: {}", r.text());
         assert!(r.stdout.contains("Optimizations: symmetry Permutations(Proc) (certificate generated"), "{tier}: {}", r.text());
         assert!(r.stdout.contains("(symmetry-reduced)"), "{tier}: {}", r.text());
         assert!(r.stdout.contains("Lean output:"), "{tier}: {}", r.text());
-        let reduced = distinct(&r.stdout);
-        let full = run(&dir, "ExactView", &[tier, "-noautosymmetry"], &env);
+        let sym_only = distinct(&r.stdout);
+        let full = run(&dir, "ExactView", &[tier, "-noautosymmetry", "-noproject"], &env);
         assert_eq!(full.code, 0, "{tier}: {}", full.text());
         plain = distinct(&full.stdout);
-        assert!(reduced < plain, "{tier}: {reduced} not fewer than {plain}\n{}", r.text());
-        let parallel = run(&dir, "ExactView", &[tier, "-workers", "2"], &env);
+        assert!(sym_only < plain, "{tier}: {sym_only} not fewer than {plain}\n{}", r.text());
+        let parallel = run(&dir, "ExactView", &[tier, "-noproject", "-workers", "2"], &env);
         assert_eq!(parallel.code, 0, "{tier}: {}", parallel.text());
-        assert_eq!(distinct(&parallel.stdout), reduced, "{tier}: multi-worker reduced count differs\n{}", parallel.text());
+        assert_eq!(distinct(&parallel.stdout), sym_only, "{tier}: multi-worker reduced count differs\n{}", parallel.text());
+
+        // Default mode additionally unblocks `unobserved-state-projection` over the
+        // bijective `IdentityTuple` VIEW and composes it with `Permutations(Proc)`.
+        let composed = run(&dir, "ExactView", &[tier], &env);
+        assert_eq!(composed.code, 0, "{tier}: {}", composed.text());
+        assert!(
+            composed.stdout.contains("Optimizations: unobserved-state-projection (phase; certificate generated; safety checks only), composed with symmetry Permutations(Proc)."),
+            "{tier}: {}",
+            composed.text()
+        );
+        assert!(composed.stdout.contains("(optimization-reduced)"), "{tier}: {}", composed.text());
+        assert!(distinct(&composed.stdout) < sym_only, "{tier}: composed should reduce further than symmetry alone");
     }
     // `-tlc` applies nothing; it only reports the now-certifiable suggestion.
     let tlc = run(&dir, "ExactView", &["-tlc"], &[]);
@@ -218,13 +231,24 @@ fn nested_variable_group_definitions_compose_in_full_retention() {
     let dir = spec("GroupFullView", GROUP_FULL_BODY, &cfg);
     for tier in ["-interp", "-compile"] {
         let env = [("TLX_PARANOID", "1"), ("TLX_SYMMETRY_PARANOID", "1")];
-        let r = run(&dir, "GroupFullView", &[tier], &env);
+        let r = run(&dir, "GroupFullView", &[tier, "-noproject"], &env);
         assert_eq!(r.code, 0, "{tier}: {}", r.text());
         assert!(r.stdout.contains("Optimizations: symmetry Permutations(Proc) (certificate generated"), "{tier}: {}", r.text());
-        let reduced = distinct(&r.stdout);
-        let full = run(&dir, "GroupFullView", &[tier, "-noautosymmetry"], &[]);
+        let sym_only = distinct(&r.stdout);
+        let full = run(&dir, "GroupFullView", &[tier, "-noautosymmetry", "-noproject"], &[]);
         assert_eq!(full.code, 0, "{tier}: {}", full.text());
-        assert!(reduced < distinct(&full.stdout), "{tier}: {reduced} not fewer than {}\n{}", distinct(&full.stdout), r.text());
+        assert!(sym_only < distinct(&full.stdout), "{tier}: {sym_only} not fewer than {}\n{}", distinct(&full.stdout), r.text());
+
+        // Default mode additionally unblocks `unobserved-state-projection` over the
+        // nested `IdentityTuple` VIEW and composes it with `Permutations(Proc)`.
+        let composed = run(&dir, "GroupFullView", &[tier], &env);
+        assert_eq!(composed.code, 0, "{tier}: {}", composed.text());
+        assert!(
+            composed.stdout.contains("Optimizations: unobserved-state-projection (role, phase; certificate generated; safety checks only), composed with symmetry Permutations(Proc)."),
+            "{tier}: {}",
+            composed.text()
+        );
+        assert!(distinct(&composed.stdout) < sym_only, "{tier}: composed should reduce further than symmetry alone");
     }
 }
 

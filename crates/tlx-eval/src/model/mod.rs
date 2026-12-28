@@ -40,7 +40,10 @@ use crate::env::Env;
 use crate::error::{ConfigErrorKind, EResult, EvalError};
 use crate::eval::{same_rep, Ctx, DefCache, StateMemo};
 use crate::interp::Interp;
-pub use optimization::{ProjectionMode, ProofCertKind, ReducedProbe, SymmetryCertificate};
+pub use optimization::{
+    AppliedReductionStage, PreservedGuarantees, ProjectionMode, ProofCertKind, ReducedProbe, ReductionPipeline, ReductionScope,
+    SymmetryCertificate, ViewKind,
+};
 pub(crate) use report::fmt_state;
 pub use report::{location_record, ActionInfo, StateRenderOpts};
 pub use runtime_adapter::{restore_strings, strings_snapshot, STRINGS_FILE};
@@ -206,9 +209,10 @@ pub struct InterpModel {
     /// the composed certificate's key.
     view_projection: bool,
     ordered_projection: Option<Arc<tlx_sema::optimize::OrderedPlan>>,
-    /// Optional Lean certificate emitted with the accepted projection or
-    /// symmetry reduction, paired with its exhaustive [`ProofCertKind`].
-    projection_certificate: Option<(ProofCertKind, Arc<str>)>,
+    /// Active composable pipeline of certified reductions and their connected
+    /// Lean rule-IR certificates (shared behind `Arc` so worker/probe clones
+    /// stay O(1)).
+    reduction_pipeline: Arc<ReductionPipeline>,
     /// True when the active threshold-counter projection relies on mathematical
     /// natural-number semantics rather than proved-in-range machine arithmetic.
     mathematical_counter_arithmetic: bool,
@@ -617,7 +621,7 @@ impl InterpModel {
             state_projection: false,
             view_projection: false,
             ordered_projection: None,
-            projection_certificate: None,
+            reduction_pipeline: Arc::new(ReductionPipeline::default()),
             mathematical_counter_arithmetic: false,
             alias,
             postconditions,
@@ -718,12 +722,12 @@ impl InterpModel {
     /// Whether the active symmetry group was certified for temporal/liveness
     /// checking via `TemporalSymCertificate`.
     pub fn has_certified_temporal_symmetry(&self) -> bool {
-        !self.live.is_empty() && self.projection_cert_kind().is_some_and(ProofCertKind::is_temporal)
+        !self.live.is_empty() && self.reduction_pipeline.is_temporal()
     }
 
-    /// Exhaustive typed family of the installed Lean certificate, if any.
+    /// Exhaustive typed family of the primary installed Lean certificate, if any.
     pub fn projection_cert_kind(&self) -> Option<ProofCertKind> {
-        self.projection_certificate.as_ref().map(|(kind, _)| *kind)
+        self.reduction_pipeline.primary_stage().map(|s| s.certificate.kind)
     }
 
     /// Number of leading actions (`0..tau_action_count`) certified for
@@ -767,7 +771,7 @@ impl InterpModel {
         self.group = group;
         // Any prior projection-only certificate no longer covers the combined
         // reduction until the caller records the new composed certificate.
-        self.projection_certificate = None;
+        self.clear_reduction_pipeline();
         self.claim = claim;
         self.fp_mode = FpMode::Reduced;
         Ok(())
@@ -788,7 +792,7 @@ impl InterpModel {
         if self.ip.cfg.symmetry.is_none() {
             return Err(EvalError::new("install_augmented_symmetry requires a declared SYMMETRY"));
         }
-        if (self.state_projection && !self.live.is_empty()) || (self.has_view() && !self.state_projection && !self.view_retains_all()) {
+        if (self.state_projection && !self.live.is_empty()) || (!self.state_projection && self.has_non_identity_view()) {
             return Err(EvalError::new("install_augmented_symmetry cannot be combined with a non-bijective VIEW or liveness projection"));
         }
         self.live.action_masks = None;
@@ -826,7 +830,7 @@ impl InterpModel {
     pub fn check_symmetry_claim(&self, s: &State) {
         let Some(c) = &self.claim else { return };
         // (An evaluation error is the search's to report.)
-        let mismatch = if self.projection_cert_kind().is_some_and(ProofCertKind::is_orbit_simulation) {
+        let mismatch = if self.reduction_pipeline.is_orbit_simulation() {
             symcheck::compare_state_orbit(&c.plain, self, s, &c.gens, usize::MAX)
         } else {
             symcheck::compare_state(&c.plain, s, &c.gens, c.var_layouts.as_deref(), c.tau_count, usize::MAX)
@@ -871,17 +875,17 @@ impl InterpModel {
         if !self.has_view_or_symmetry() {
             return false;
         }
-        if self.compatibility || self.projection_certificate.is_none() {
+        if self.compatibility || self.reduction_pipeline.is_empty() {
             return true;
         }
         if !self.live.is_empty() && !self.has_certified_temporal_symmetry() {
             return true;
         }
-        if !self.group.is_empty() && !self.projection_cert_kind().is_some_and(ProofCertKind::covers_symmetry) {
+        if !self.group.is_empty() && !self.reduction_pipeline.covers_symmetry() {
             return true;
         }
         if self.has_view() {
-            !(self.state_projection || (!self.group.is_empty() && (self.view_projection || self.view_retains_all())))
+            !(self.state_projection || self.view_retains_all() || (!self.group.is_empty() && self.view_projection))
         } else {
             false
         }

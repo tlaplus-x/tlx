@@ -47,6 +47,7 @@ mod fpset_full;
 mod fresh_alloc_sym;
 mod fuzztla_regressions;
 mod history_projection;
+mod identity_view_pipeline;
 mod java_only;
 mod keyed_fd_choose_sym;
 mod labelled_property;
@@ -138,6 +139,7 @@ fn all_test_files_registered() {
         "fresh_alloc_sym",
         "fuzztla_regressions",
         "history_projection",
+        "identity_view_pipeline",
         "integration",
         "java_only",
         "keyed_fd_choose_sym",

@@ -586,7 +586,7 @@ pub(crate) fn check_orbit_perms(model: &InterpModel, perms: Vec<Perm>, bounds: &
     }
     let mut canon = model.clone();
     canon.apply_symmetry(perms.clone()).map_err(|e| model.error(e))?;
-    if canon.tuple_view_vars().is_some() && !canon.view_retains_all() {
+    if matches!(canon.classify_view(), crate::model::ViewKind::OmittingTuple(_)) {
         canon.install_view_projection();
     }
     run_cross_check(model, perms, CrossCheckMode::Orbit { canon: &canon }, bounds)

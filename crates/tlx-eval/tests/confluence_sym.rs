@@ -74,14 +74,15 @@ fn staged_pipeline_composes_confluence_with_full_product_symmetry() {
 
     let mut sym_only = load_model("StagedSymOnly", &tla, &cfg);
     let sym_res = autosym::apply_reductions(&mut sym_only, &ReductionOptions { noproject: true, ..Default::default() }).unwrap();
-    assert!(matches!(sym_res.kind, ReductionKind::Applied { projection: None, symmetry: Some(_) }));
+    assert!(matches!(sym_res.kind, ReductionKind::Applied { ref pipeline, symmetry: Some(_) } if pipeline.primary_projection().is_none()));
     let (sym_out, sym_gen, sym_dist) = explore_counts(&sym_only);
     assert!(matches!(sym_out, Outcome::Ok));
 
     let mut composed = load_model("StagedComposed", &tla, &cfg);
     let comp_res = autosym::apply_reductions(&mut composed, &ReductionOptions { optimize: true, ..Default::default() }).unwrap();
     match comp_res.kind {
-        ReductionKind::Applied { projection: Some(p), symmetry: Some(s) } => {
+        ReductionKind::Applied { pipeline, symmetry: Some(s) } => {
+            let p = pipeline.primary_projection().expect("expected tau-confluence stage");
             assert_eq!(p.rule, "tau-confluence-prioritization");
             assert_eq!(s.group, "Permutations(Workers)");
         }
@@ -125,13 +126,14 @@ fn confluence_subgroup_composes_and_lifts_counterexample() {
 
     let mut sym_only = load_model("ConfSubSymOnly", &tla, &cfg);
     let sym_res = autosym::apply_reductions(&mut sym_only, &ReductionOptions { noproject: true, ..Default::default() }).unwrap();
-    assert!(matches!(sym_res.kind, ReductionKind::Applied { projection: None, symmetry: Some(_) }));
+    assert!(matches!(sym_res.kind, ReductionKind::Applied { ref pipeline, symmetry: Some(_) } if pipeline.primary_projection().is_none()));
     let (_, sym_gen, sym_dist) = explore_counts(&sym_only);
 
     let mut composed = load_model("ConfSubComposed", &tla, &cfg);
     let comp_res = autosym::apply_reductions(&mut composed, &ReductionOptions { optimize: true, ..Default::default() }).unwrap();
     match comp_res.kind {
-        ReductionKind::Applied { projection: Some(p), symmetry: Some(s) } => {
+        ReductionKind::Applied { pipeline, symmetry: Some(s) } => {
+            let p = pipeline.primary_projection().expect("expected tau-confluence stage");
             assert_eq!(p.rule, "tau-confluence-prioritization");
             assert!(s.group.contains("Aut("), "expected subgroup symmetry, got {}", s.group);
         }
@@ -151,7 +153,7 @@ fn confluence_subgroup_composes_and_lifts_counterexample() {
     let concrete = load_model("ConfSubBugConcrete", &bad_tla, &cfg);
     let mut buggy = load_model("ConfSubBugComposed", &bad_tla, &cfg);
     let bug_res = autosym::apply_reductions(&mut buggy, &ReductionOptions { optimize: true, ..Default::default() }).unwrap();
-    assert!(matches!(bug_res.kind, ReductionKind::Applied { projection: Some(_), symmetry: Some(_) }));
+    assert!(matches!(bug_res.kind, ReductionKind::Applied { ref pipeline, symmetry: Some(_) } if pipeline.primary_projection().is_some()));
 
     let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
     let res = explore(&buggy, &opts);
@@ -194,7 +196,8 @@ fn slush_like_coupled_three_sort_ring_composes_and_verifies_lean() {
     let mut composed = load_model("SlushRingComp", tla, SLUSH_RING_CFG);
     let comp_res = autosym::apply_reductions(&mut composed, &ReductionOptions { optimize: true, ..Default::default() }).unwrap();
     match comp_res.kind {
-        ReductionKind::Applied { projection: Some(p), symmetry: Some(s) } => {
+        ReductionKind::Applied { pipeline, symmetry: Some(s) } => {
+            let p = pipeline.primary_projection().expect("expected tau-confluence stage");
             assert_eq!(p.rule, "tau-confluence-prioritization");
             assert!(s.group.contains("Aut("), "expected 3-sort ring/color subgroup, got {}", s.group);
         }
@@ -307,7 +310,8 @@ Safety == shared < 2
         let mut composed = load_model(label, tla, cfg);
         let res = autosym::apply_reductions(&mut composed, &ReductionOptions { optimize: true, ..Default::default() }).unwrap();
         match res.kind {
-            ReductionKind::Applied { projection: Some(p), symmetry: Some(s) } => {
+            ReductionKind::Applied { pipeline, symmetry: Some(s) } => {
+                let p = pipeline.primary_projection().expect("expected tau-confluence stage");
                 assert_eq!(p.rule, "tau-confluence-prioritization", "{label}");
                 assert_eq!(s.group, "Permutations(Workers)", "{label}");
             }
@@ -430,7 +434,8 @@ Safety == shared < 3 /\ mode \in {"a", "b", "c"}
     let mut composed = load_model("UnequalComp", tla, cfg);
     let res = autosym::apply_reductions(&mut composed, &ReductionOptions { optimize: true, ..Default::default() }).unwrap();
     match res.kind {
-        ReductionKind::Applied { projection: Some(p), symmetry: Some(s) } => {
+        ReductionKind::Applied { pipeline, symmetry: Some(s) } => {
+            let p = pipeline.primary_projection().expect("expected tau-confluence stage");
             assert_eq!(p.rule, "tau-confluence-prioritization");
             assert_eq!(s.group, "Permutations(Workers)");
         }

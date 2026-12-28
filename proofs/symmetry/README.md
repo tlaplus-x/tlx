@@ -138,9 +138,11 @@ emitters:
   counterexample replay.
 - [TupleView.tla](TupleView.tla) ([TupleView.cfg](TupleView.cfg)): a nested,
   reordered **declared** tuple `VIEW` built from zero-arity variable-group
-  definitions (`View == <<logVars, serverVars>>`) that retains every variable, so
-  `EquivSymCertificate` covers it and the runtime keeps TLC's
-  VIEW-of-least-state fingerprint. 54 concrete states become 20 classes.
+  definitions (`View == <<logVars, serverVars>>`) that retains every variable.
+  With `-noproject`, `EquivSymCertificate` covers the bijective tuple view and
+  reduces 54 concrete states to 20 classes; in default mode, the identity tuple
+  view additionally unblocks `unobserved-state-projection` composed with
+  symmetry under `ErasedEquivCertificate` (10 classes).
 - [TupleViewErased.tla](TupleViewErased.tla)
   ([TupleViewErased.cfg](TupleViewErased.cfg)): a declared tuple `VIEW` built
   from zero-arity variable-group definitions in non-declaration order that omits
@@ -195,6 +197,7 @@ cargo build --release
 ./target/release/tlx check proofs/symmetry/CfgValueOverride.tla -interp
 ./target/release/tlx check proofs/symmetry/FixedAtomSubsets.tla -interp
 ./target/release/tlx check proofs/symmetry/ChooseSym.tla -compile
+./target/release/tlx check proofs/symmetry/TupleView.tla -interp -noproject
 ./target/release/tlx check proofs/symmetry/TupleView.tla -interp
 ./target/release/tlx check proofs/symmetry/TupleViewErased.tla -interp
 ./target/release/tlx check proofs/symmetry/TupleViewEquiv.tla -interp

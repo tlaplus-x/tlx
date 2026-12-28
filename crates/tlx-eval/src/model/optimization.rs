@@ -1,21 +1,26 @@
-//! Apply frontend state-reduction proofs through the existing VIEW machinery.
+//! Apply frontend state-reduction proofs through the existing VIEW machinery
+//! and coordinate [`ReductionPipeline`] stage installation.
 
 mod confluence;
 mod const_oracle;
 mod erasure_sym;
+mod pipeline;
+mod probe_select;
+mod symmetry_cert;
+mod view_kind;
 
-use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-use tlx_runtime::ModelError;
+pub use pipeline::{arithmetic_note_for_rule, AppliedReductionStage, PreservedGuarantees, ReductionPipeline, ReductionScope};
+pub use probe_select::ReducedProbe;
 use tlx_sema::hir::*;
 pub use tlx_sema::optimize::{ProofCertKind, ProofCertificate as SymmetryCertificate};
 use tlx_value::Value;
+pub use view_kind::ViewKind;
 
 use crate::{env::Env, error::EResult, eval::Ctx};
 
-use super::probe::{self, Admit, BfsVisitor, Visit};
-use super::{behavior, Behavior, FpMode, InterpModel, State};
-use const_oracle::InterpConstOracle;
+use super::{behavior, Behavior, InterpModel};
 
 /// Which certified state-projection and partial-order reductions may be applied.
 ///
@@ -37,19 +42,6 @@ pub enum ProjectionMode {
     FullOptimize,
 }
 
-/// Bounded BFS summary of a model's reduced state space, used to compare
-/// mutually exclusive certified reductions (such as `phase-field-projection`
-/// vs. automatic symmetry) without guessing from static counts alone.
-#[derive(Clone, Debug)]
-pub struct ReducedProbe {
-    /// Total distinct reduced states discovered (including initial states).
-    pub distinct: usize,
-    /// Whether the entire reachable reduced graph finished within the budget.
-    pub completed: bool,
-    /// Cumulative distinct reduced states after each completed BFS level `0..=d`.
-    pub cumulative_by_depth: Vec<usize>,
-}
-
 /// Extract variable values directly when `view` is a flat tuple of unprimed
 /// state variables (`<<v1, v2, ...>>`), avoiding general expression evaluation.
 fn tuple_var_values(view: &Expr, values: &[Value]) -> Option<Vec<Value>> {
@@ -60,32 +52,6 @@ fn tuple_var_values(view: &Expr, values: &[Value]) -> Option<Vec<Value>> {
             _ => None,
         })
         .collect()
-}
-
-/// Convert a `tlx-sema` per-variable scalarset layout into a runtime
-/// `tlx-value` layout (interning field symbols and collapsing `IntKey`-free
-/// subtrees to `Plain`).
-fn convert_scalarset_layout(layout: &tlx_sema::optimize::ScalarsetLayout) -> tlx_value::ScalarsetLayout {
-    use tlx_sema::optimize::ScalarsetLayout as S;
-    use tlx_value::ScalarsetLayout as V;
-    match layout {
-        S::Plain => V::Plain,
-        S::IntKey(_) => V::IntKey,
-        S::Set(e) => V::Set(Box::new(convert_scalarset_layout(e))),
-        S::Seq(e) => V::Seq(Box::new(convert_scalarset_layout(e))),
-        S::Tuple(es) => V::Tuple(es.iter().map(convert_scalarset_layout).collect()),
-        S::Record(fs) => V::Record(fs.iter().map(|(k, v)| (tlx_value::Sym::new(k), convert_scalarset_layout(v))).collect()),
-        S::Func { dom, range } => {
-            V::Func { dom: Box::new(convert_scalarset_layout(dom)), range: Box::new(convert_scalarset_layout(range)) }
-        }
-        S::Union(arms) => V::Union(arms.iter().map(convert_scalarset_layout).collect()),
-    }
-    .normalize()
-}
-
-/// Convert `Option<Vec<tlx_sema::optimize::ScalarsetLayout>>` to runtime layouts.
-fn convert_var_layouts(layouts: Option<Vec<tlx_sema::optimize::ScalarsetLayout>>) -> Option<Vec<tlx_value::ScalarsetLayout>> {
-    layouts.map(|ls| ls.iter().map(convert_scalarset_layout).collect())
 }
 
 fn value_to_cfg_scalar(v: &Value) -> Option<tlx_front::cfg::CfgValue> {
@@ -138,198 +104,11 @@ impl InterpModel {
         }
     }
 
-    /// Bound on the merge probe: admitted states and enumerated states (initial
-    /// states plus generated successors). Both budgets are charged during
-    /// enumeration, so no batch is queued before its states are checked.
-    const MERGE_PROBE_STATES: usize = 4096;
-    const MERGE_PROBE_ENUM: usize = 65_536;
-
-    /// Whether the candidate projection identifies at least two distinct
-    /// admitted states within a bounded exploration.
-    ///
-    /// A certified projection that merges no admitted state cannot reduce the
-    /// search, so a rule whose action-check support made it applicable declines
-    /// instead of installing a reduction that changes nothing. Initial states
-    /// and successors share one admission path, both budgets are charged while
-    /// enumerating, and every admitted state's projected key is compared as soon
-    /// as it is generated (only unseen concrete states are queued), so a merge
-    /// in a large fan-out is witnessed before the enumeration budget runs out.
-    /// The bound is conservative in one direction: a merge beyond it is not
-    /// observed and the projection declines. An evaluation error before a
-    /// witness also declines the candidate, leaving the ordinary search to
-    /// report the error. The probe suppresses `-stats` collection and restores
-    /// the generated-state counter, so it changes no report.
-    fn projection_merges(&self, projection: &tlx_sema::optimize::FieldProjection) -> bool {
-        let mut reduced = self.clone();
-        reduced.view = Some(projection.view.clone());
-        reduced.ordered_projection = projection.ordered.clone().map(std::sync::Arc::new);
-        reduced.state_projection = true;
-        reduced.fp_mode = FpMode::Reduced;
-
-        struct MergeVisitor<'a> {
-            reduced: &'a InterpModel,
-            view: &'a Expr,
-            keys: HashMap<u64, u64>,
-            enumerated: usize,
-            admitted: usize,
-            witness: bool,
-        }
-        impl BfsVisitor for MergeVisitor<'_> {
-            fn on_candidate(
-                &mut self,
-                m: &InterpModel,
-                parent: Option<(usize, &State, u32)>,
-                s: &State,
-                _seen: &HashSet<u64>,
-            ) -> Result<Admit, ModelError> {
-                self.enumerated += 1;
-                if self.enumerated > InterpModel::MERGE_PROBE_ENUM {
-                    return Ok(Admit::StopAll);
-                }
-                if !probe::state_admitted(m, parent.map(|(_, p, _)| p), s)? {
-                    return Ok(Admit::Skip);
-                }
-                self.admitted += 1;
-                if self.admitted > InterpModel::MERGE_PROBE_STATES {
-                    return Ok(Admit::StopAll);
-                }
-                let Ok(projected) = self.reduced.projected_value(self.view, &s.vals, s.level) else {
-                    return Ok(Admit::StopAll);
-                };
-                let Ok(key) = tlx_value::fingerprint::fingerprint(&projected) else {
-                    return Ok(Admit::StopAll);
-                };
-                match self.keys.get(&key) {
-                    Some(&full) if full != s.fp => {
-                        self.witness = true;
-                        return Ok(Admit::StopAll);
-                    }
-                    Some(_) => {}
-                    None => {
-                        self.keys.insert(key, s.fp);
-                    }
-                }
-                Ok(Admit::Enqueue)
-            }
-
-            fn on_visit(
-                &mut self,
-                _m: &InterpModel,
-                _idx: usize,
-                _s: &State,
-                _depth: u32,
-                _seen_count: usize,
-            ) -> Result<Visit, ModelError> {
-                Ok(Visit::Expand)
-            }
-        }
-
-        let mut visitor =
-            MergeVisitor { reduced: &reduced, view: &projection.view, keys: HashMap::new(), enumerated: 0, admitted: 0, witness: false };
-        let _ = probe::bfs(self, FpMode::Plain, &mut visitor);
-        visitor.witness
-    }
-
-    /// Bounded level-by-level BFS of this model's reduced state space (`VIEW`
-    /// and/or symmetry). Runs under [`probe::ProbeScope`] so probing never
-    /// alters search metrics; returns `None` on evaluation error.
-    pub fn probe_reduced_size(
-        &self,
-        max_states: usize,
-        max_depth: u32,
-        max_edges: usize,
-        max_time: std::time::Duration,
-    ) -> Option<ReducedProbe> {
-        struct ReducedSizeVisitor {
-            started: std::time::Instant,
-            max_states: usize,
-            max_depth: u32,
-            max_edges: usize,
-            max_time: std::time::Duration,
-            total_edges: usize,
-            distinct: usize,
-            completed: bool,
-            cumulative_by_depth: Vec<usize>,
-        }
-        impl BfsVisitor for ReducedSizeVisitor {
-            fn on_candidate(
-                &mut self,
-                m: &InterpModel,
-                parent: Option<(usize, &State, u32)>,
-                s: &State,
-                seen: &HashSet<u64>,
-            ) -> Result<Admit, ModelError> {
-                if parent.is_some() {
-                    self.total_edges += 1;
-                    if self.total_edges > self.max_edges {
-                        return Ok(Admit::StopAll);
-                    }
-                }
-                if self.started.elapsed() >= self.max_time {
-                    return Ok(Admit::StopAll);
-                }
-                if seen.contains(&s.fp) {
-                    return Ok(Admit::Skip);
-                }
-                if !probe::state_admitted(m, parent.map(|(_, p, _)| p), s)? {
-                    return Ok(Admit::Skip);
-                }
-                if seen.len() + 1 > self.max_states {
-                    Ok(Admit::EnqueueStopAll)
-                } else {
-                    Ok(Admit::Enqueue)
-                }
-            }
-
-            fn on_enqueued(&mut self, _idx: usize, _parent: Option<(usize, u32)>, _s: &State) {
-                self.distinct += 1;
-            }
-
-            fn on_visit(
-                &mut self,
-                _m: &InterpModel,
-                _idx: usize,
-                _s: &State,
-                _depth: u32,
-                _seen_count: usize,
-            ) -> Result<Visit, ModelError> {
-                if self.started.elapsed() >= self.max_time {
-                    Ok(Visit::Stop)
-                } else {
-                    Ok(Visit::Expand)
-                }
-            }
-
-            fn on_level_done(&mut self, depth: u32, seen_count: usize, next_empty: bool) -> bool {
-                self.cumulative_by_depth.push(seen_count);
-                if next_empty {
-                    self.completed = true;
-                    return false;
-                }
-                depth < self.max_depth
-            }
-        }
-
-        let mut visitor = ReducedSizeVisitor {
-            started: std::time::Instant::now(),
-            max_states,
-            max_depth,
-            max_edges,
-            max_time,
-            total_edges: 0,
-            distinct: 0,
-            completed: false,
-            cumulative_by_depth: Vec::new(),
-        };
-        probe::bfs(self, FpMode::Reduced, &mut visitor).ok()?;
-        Some(ReducedProbe { distinct: visitor.distinct, completed: visitor.completed, cumulative_by_depth: visitor.cumulative_by_depth })
-    }
-
     /// Forget proved irrelevant values in fingerprints, retaining concrete
     /// values and original actions for execution and counterexample replay.
     /// Runs the full `-optimize` rule suite (`ProjectionMode::FullOptimize`);
     /// certified mathematical allocation may eliminate eventual overflow.
-    /// Safety only. Existing VIEWs and symmetry exclude automatic projection.
+    /// Safety only. Non-identity VIEWs and symmetry exclude automatic projection.
     pub fn project_state(&mut self) -> Option<(&'static str, Vec<String>)> {
         self.project_state_with_sym_keys(&std::collections::BTreeSet::new(), ProjectionMode::FullOptimize)
     }
@@ -339,15 +118,18 @@ impl InterpModel {
     /// phase-field `VIEW` stays equivariant under permutations moving `sym_keys`.
     pub fn project_state_with_sym_keys(
         &mut self,
-        sym_keys: &std::collections::BTreeSet<std::sync::Arc<str>>,
+        sym_keys: &std::collections::BTreeSet<Arc<str>>,
         mode: ProjectionMode,
     ) -> Option<(&'static str, Vec<String>)> {
         let cfg = &self.ip.cfg;
+        if self.compatibility {
+            return None;
+        }
         if !self.group.is_empty() || cfg.symmetry.is_some() {
             return self.project_unobserved_with_declared_symmetry(sym_keys);
         }
         if !self.live.is_empty()
-            || self.has_view()
+            || self.has_non_identity_view()
             || !self.possible.is_empty()
             || !self.postconditions.is_empty()
             || self.alias.is_some()
@@ -424,175 +206,19 @@ impl InterpModel {
                     if needs_merge_witness && !self.projection_merges(&projection) {
                         continue;
                     }
-                    self.projection_certificate = Some((projection.certificate.kind, projection.certificate.lean.into()));
+                    let note = arithmetic_note_for_rule(rule, projection.mathematical_counter_arithmetic);
+                    let fields = projection.fields;
+                    let stage = AppliedReductionStage::new(rule, fields.clone(), note, projection.certificate);
+                    self.set_single_reduction_stage(stage);
                     self.mathematical_counter_arithmetic = projection.mathematical_counter_arithmetic;
                     self.ordered_projection = projection.ordered.map(Into::into);
                     self.view = Some(projection.view);
                     self.state_projection = true;
-                    return Some((rule, projection.fields));
+                    return Some((rule, fields));
                 }
             }
         }
         self.apply_confluence_avoiding(sym_keys)
-    }
-
-    /// The next-state relation a symmetry certificate covers. `declared`
-    /// permits a group installed from the cfg's `SYMMETRY` declaration: the
-    /// caller certifies the combined product that includes the declared one
-    /// (`augmented_symmetry_certificate`).
-    fn symmetry_cert_next_with(&self, declared: bool) -> Option<Expr> {
-        let cfg = &self.ip.cfg;
-        if (!self.live.is_empty() && (self.state_projection || (self.has_view() && !self.view_retains_all())))
-            || (self.has_view() && !self.state_projection && self.tuple_view_vars().is_none())
-            || self.ordered_projection.is_some()
-            || (self.tau_action_count > 0 && (declared || !self.confluence_symmetry_eligible()))
-            || (!declared && (!self.group.is_empty() || cfg.symmetry.is_some()))
-            || !self.possible.is_empty()
-            || !self.postconditions.is_empty()
-            || self.alias.is_some()
-            || !self.cfg_constants_allow_symmetry()
-        {
-            return None;
-        }
-        let Ok(Behavior::Full { next, .. }) = behavior(&self.ip, cfg) else { return None };
-        Some(next)
-    }
-
-    /// The maximum nesting of `VIEW` variable-group definitions resolved
-    /// before the declared view fails closed.
-    const VIEW_GROUP_RESOLUTION_LIMIT: usize = 64;
-
-    /// Flatten the declared cfg `VIEW` when it is exactly an unprimed state
-    /// variable or a (possibly nested) tuple of distinct state variables, in
-    /// the order the user wrote them. Zero-arity variable-group definitions
-    /// (`serverVars == <<pc, log>>`, `View == <<serverVars, logVars>>`) expand
-    /// recursively after `.cfg` `Def <- OtherDef` redirects. This is the single
-    /// cfg-aware resolver: the certificate emitter is handed the retained list
-    /// it returns, so eligibility and emission cannot disagree.
-    ///
-    /// Any other `VIEW` returns `None`, so automatic symmetry fails closed
-    /// while the declared `VIEW` search stays exactly as it was: computed or
-    /// primed subexpressions, repeated variables (including across groups),
-    /// empty tuples, parameterized or function definitions, builtins, a
-    /// definition assigned a `.cfg` value (`serverVars = <<1, 2>>`), and a
-    /// definition-reference cycle.
-    pub fn tuple_view_vars(&self) -> Option<Vec<VarId>> {
-        let mut retained = Vec::new();
-        let mut stack = Vec::new();
-        self.fold_tuple_view(self.view.as_ref()?, &mut stack, 0, &mut |v| (!retained.contains(&v)).then(|| retained.push(v)), &mut |_| {
-            Some(())
-        })?;
-        (!retained.is_empty()).then_some(retained)
-    }
-
-    /// Build the exact [`tlx_value::ScalarsetLayout`] matching the declared cfg `VIEW` expression
-    /// structure (preserving nested tuples and single-variable views), using the same
-    /// 0-ary pure-definition expansion as [`Self::tuple_view_vars`].
-    pub fn view_scalarset_layout(&self, var_layouts: &[tlx_value::ScalarsetLayout]) -> Option<tlx_value::ScalarsetLayout> {
-        let mut stack = Vec::new();
-        self.fold_tuple_view(
-            self.view.as_ref()?,
-            &mut stack,
-            0,
-            &mut |v| Some(var_layouts.get(v.idx()).cloned().unwrap_or(tlx_value::ScalarsetLayout::Plain)),
-            &mut |parts| Some(tlx_value::ScalarsetLayout::Tuple(parts.into_boxed_slice()).normalize()),
-        )
-    }
-
-    /// Single cfg-aware recursive resolver for pure tuple-of-variables `VIEW`
-    /// expressions (`ExprKind::Var`, non-empty `ExprKind::Tuple`, and 0-ary
-    /// pure variable-group definitions after `.cfg` `Def <- OtherDef`
-    /// redirects). Consumers fold leaves and tuples on the fly so distinctness
-    /// checks reject immediately on the first repeated variable without
-    /// materializing an expanded tree.
-    fn fold_tuple_view<T>(
-        &self,
-        e: &Expr,
-        stack: &mut Vec<DefId>,
-        depth: usize,
-        on_var: &mut impl FnMut(VarId) -> Option<T>,
-        on_tuple: &mut impl FnMut(Vec<T>) -> Option<T>,
-    ) -> Option<T> {
-        if depth > Self::VIEW_GROUP_RESOLUTION_LIMIT {
-            return None;
-        }
-        match &*e.kind {
-            ExprKind::Var(v) => (v.idx() < self.ip.prog.vars.len()).then_some(*v).and_then(on_var),
-            ExprKind::Tuple(es) => {
-                if es.is_empty() {
-                    return None;
-                }
-                let mut items = Vec::with_capacity(es.len());
-                for item in es {
-                    items.push(self.fold_tuple_view(item, stack, depth + 1, on_var, on_tuple)?);
-                }
-                on_tuple(items)
-            }
-            ExprKind::Apply { op: OpRef::Def(d), args } if args.is_empty() => {
-                // `name = value` in the cfg replaces the definition with a
-                // value; it is not a variable group, before or after redirect.
-                if self.ip.has_def_value(*d) {
-                    return None;
-                }
-                let d = self.ip.redirect_def(*d);
-                if self.ip.has_def_value(d) || stack.contains(&d) {
-                    return None;
-                }
-                let def = &self.ip.prog.defs[d.idx()];
-                if !def.params.is_empty() || def.builtin.is_some() {
-                    return None;
-                }
-                let DefKind::Op(body) = &def.kind else { return None };
-                stack.push(d);
-                let out = self.fold_tuple_view(body, stack, depth + 1, on_var, on_tuple);
-                stack.pop();
-                out
-            }
-            _ => None,
-        }
-    }
-
-    /// Whether the declared tuple `VIEW` retains every state variable (a
-    /// permutation of them), so a plain symmetry certificate covers it: the
-    /// view is then a bijection on states and the orbit quotient is unchanged.
-    pub fn view_retains_all(&self) -> bool {
-        self.tuple_view_vars().is_some_and(|retained| retained.len() == self.ip.prog.vars.len())
-    }
-
-    /// Whether the declared `VIEW` is a pure (possibly nested) tuple of
-    /// unprimed state variables retaining every state variable at least once
-    /// (allowing repeated variables), with no `ordered_projection` or
-    /// `has_projected_symmetry`.
-    ///
-    /// Such a `VIEW` is injective on concrete states and cannot raise an
-    /// evaluation error, so under `SYMMETRY` it induces the exact same orbit
-    /// quotient as plain symmetry reduction whenever TLC orbit comparison
-    /// cannot raise an incomparable-value error.
-    pub fn view_is_bijective_tuple(&self) -> bool {
-        if self.view.is_none() || self.ordered_projection().is_some() || self.has_projected_symmetry() {
-            return false;
-        }
-        let nvars = self.ip.prog.vars.len();
-        if nvars == 0 {
-            return false;
-        }
-        let mut retained = Vec::new();
-        let mut stack = Vec::new();
-        let ok = self
-            .fold_tuple_view(
-                self.view.as_ref().unwrap(),
-                &mut stack,
-                0,
-                &mut |v| {
-                    if !retained.contains(&v) {
-                        retained.push(v);
-                    }
-                    Some(())
-                },
-                &mut |_| Some(()),
-            )
-            .is_some();
-        ok && retained.len() == nvars
     }
 
     /// Canonicalize the declared tuple `VIEW`'s projected value at the
@@ -605,357 +231,101 @@ impl InterpModel {
         self.view_projection = true;
     }
 
-    /// Certify a disjoint product of full key permutation groups. This does not install it.
-    pub fn symmetry_certificate(&self, groups: &[tlx_sema::optimize::SymGroup]) -> Option<SymmetryCertificate> {
-        self.symmetry_certificate_with_layout(groups).map(|(cert, _)| cert)
+    /// The active composable [`ReductionPipeline`] on this model.
+    pub fn reduction_pipeline(&self) -> &ReductionPipeline {
+        &self.reduction_pipeline
     }
 
-    /// Certify a disjoint product of full key permutation groups, returning the
-    /// connected Lean certificate (with its exhaustive [`ProofCertKind`]) and
-    /// optional per-variable `ScalarsetLayout`s (present whenever any group has
-    /// `SymGroupKind::Int`).
-    pub fn symmetry_certificate_with_layout(
-        &self,
-        groups: &[tlx_sema::optimize::SymGroup],
-    ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
-        self.symmetry_certificate_with_layout_opts(groups, true)
-    }
-
-    fn certify_full_symmetry_groups(
-        &self,
-        next: &Expr,
-        spec: tlx_sema::optimize::CheckSpec<'_>,
-        groups: &[tlx_sema::optimize::SymGroup],
-        oracle: &dyn tlx_sema::optimize::ConstOracle,
-    ) -> Option<tlx_sema::optimize::CertifiedSymmetry> {
-        let cfg = &self.ip.cfg;
-        tlx_sema::optimize::symmetry_certificate_with_typed_groups_and_layout_with_oracle(
-            &self.ip.prog,
-            cfg,
-            &self.init,
-            next,
-            spec,
-            groups,
-            Some(oracle),
-        )
-        .or_else(|| {
-            tlx_sema::optimize::partial_equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle(
-                &self.ip.prog,
-                cfg,
-                &self.init,
-                next,
-                spec,
-                groups,
-                Some(oracle),
-            )
-        })
-    }
-
-    /// Build the shared symmetry-certification inputs (`next`, `CheckSpec`,
-    /// `InterpConstOracle`) once and invoke `f` with them.
-    pub(super) fn with_sym_cert_inputs<R>(
-        &self,
-        allow_declared_sym: bool,
-        f: impl FnOnce(&Expr, tlx_sema::optimize::CheckSpec<'_>, &InterpConstOracle<'_>) -> Option<R>,
-    ) -> Option<R> {
-        let next = self.symmetry_cert_next_with(allow_declared_sym)?;
-        let init_props = self.init_prop_exprs();
-        let spec = self.check_spec(&init_props);
-        let oracle = InterpConstOracle::new(&self.ip);
-        f(&next, spec, &oracle)
-    }
-
-    /// Build `FreshAllocSymCertificate` inputs (`retained_vars`, `next`, `spec`,
-    /// `oracle`) shared by full-product and subgroup fresh-allocator certifiers.
-    fn with_fresh_alloc_inputs<R>(
-        &self,
-        f: impl FnOnce(&Expr, tlx_sema::optimize::CheckSpec<'_>, Option<&[VarId]>, &InterpConstOracle<'_>) -> Option<R>,
-    ) -> Option<R> {
-        if !self.live.is_empty() || self.state_projection || self.tau_action_count > 0 {
-            return None;
+    /// Append an orthogonal certified reduction stage to this model's
+    /// [`ReductionPipeline`].
+    pub fn push_reduction_stage(&mut self, stage: AppliedReductionStage) {
+        if !self.live.is_empty() && stage.certificate.kind.is_temporal() {
+            self.warnings.retain(|w| w.kind != super::WarningKind::LivenessSymmetry);
         }
-        let retained_vars: Option<Vec<VarId>> =
-            if self.has_view() && !self.view_retains_all() { Some(self.tuple_view_vars()?) } else { None };
-        self.with_sym_cert_inputs(false, |next, spec, oracle| f(next, spec, retained_vars.as_deref(), oracle))
+        Arc::make_mut(&mut self.reduction_pipeline).push(stage);
     }
 
-    pub(crate) fn fresh_alloc_symmetry_certificate(&self, groups: &[tlx_sema::optimize::SymGroup]) -> Option<SymmetryCertificate> {
-        let lean = self.with_fresh_alloc_inputs(|next, spec, retained, oracle| {
-            tlx_sema::optimize::fresh_alloc_symmetry_certificate_with_spec(
-                &self.ip.prog,
-                &self.ip.cfg,
-                &self.init,
-                next,
-                spec,
-                groups,
-                retained,
-                Some(oracle),
-            )
-        })?;
-        Some(SymmetryCertificate::new(ProofCertKind::FreshAllocSymmetry, lean))
+    /// Replace the active [`ReductionPipeline`] with a single certified stage.
+    pub(super) fn set_single_reduction_stage(&mut self, stage: AppliedReductionStage) {
+        let pipe = Arc::make_mut(&mut self.reduction_pipeline);
+        pipe.clear();
+        pipe.push(stage);
     }
 
-    fn fresh_alloc_subgroup_symmetry_certificate(&self, subgroup: &tlx_sema::optimize::SymSubgroup) -> Option<SymmetryCertificate> {
-        let lean = self.with_fresh_alloc_inputs(|next, spec, retained, oracle| {
-            tlx_sema::optimize::fresh_alloc_subgroup_symmetry_certificate_with_spec(
-                &self.ip.prog,
-                &self.ip.cfg,
-                &self.init,
-                next,
-                spec,
-                subgroup,
-                retained,
-                Some(oracle),
-            )
-        })?;
-        Some(SymmetryCertificate::new(ProofCertKind::FreshAllocSymmetry, lean))
-    }
-
-    pub(super) fn symmetry_certificate_with_layout_opts(
-        &self,
-        groups: &[tlx_sema::optimize::SymGroup],
-        allow_orbit: bool,
-    ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
-        let has_int = groups.iter().any(|g| g.kind == tlx_sema::optimize::SymGroupKind::Int);
-        self.with_sym_cert_inputs(false, |next, spec, oracle| {
-            if self.tau_action_count > 0 {
-                if has_int {
-                    return None;
-                }
-                return self.confluence_symmetry_certificate(next, groups).map(|cert| (cert, None));
-            }
-            let cfg = &self.ip.cfg;
-            if !self.live.is_empty() {
-                let reified = self.live.reify_temporal(&self.ip)?;
-                let mut fair_buf = Vec::new();
-                let temporal = reified.as_temporal_spec(&mut fair_buf);
-                let certified = tlx_sema::optimize::temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle(
-                    &self.ip.prog,
-                    cfg,
-                    &self.init,
-                    next,
-                    spec,
-                    temporal,
-                    groups,
-                    Some(oracle),
-                )?;
-                return Some((SymmetryCertificate::new(certified.kind, certified.certificate), convert_var_layouts(certified.var_layouts)));
-            }
-            if self.state_projection {
-                if has_int {
-                    return None;
-                }
-                let cert = tlx_sema::optimize::symmetry_projection_certificate_with_typed_groups(
-                    &self.ip.prog,
-                    cfg,
-                    &self.init,
-                    next,
-                    spec,
-                    groups,
-                    self.view.as_ref()?,
-                )?;
-                Some((cert, None))
-            } else if let Some(retained) = self.tuple_view_vars() {
-                if has_int && retained.len() < self.ip.prog.vars.len() {
-                    return None;
-                }
-                if has_int {
-                    let certified = self.certify_full_symmetry_groups(next, spec, groups, oracle)?;
-                    return Some((
-                        SymmetryCertificate::new(certified.kind, certified.certificate),
-                        convert_var_layouts(certified.var_layouts),
-                    ));
-                }
-                let span = self.view.as_ref()?.span;
-                if let Some(cert) = tlx_sema::optimize::symmetry_view_certificate_with_typed_groups(
-                    &self.ip.prog,
-                    cfg,
-                    &self.init,
-                    next,
-                    spec,
-                    groups,
-                    &retained,
-                    span,
-                ) {
-                    return Some((cert, None));
-                }
-                if allow_orbit {
-                    self.fresh_alloc_symmetry_certificate(groups).map(|c| (c, None))
-                } else {
-                    None
-                }
-            } else {
-                if let Some(certified) = self.certify_full_symmetry_groups(next, spec, groups, oracle) {
-                    return Some((
-                        SymmetryCertificate::new(certified.kind, certified.certificate),
-                        convert_var_layouts(certified.var_layouts),
-                    ));
-                }
-                if allow_orbit {
-                    self.fresh_alloc_symmetry_certificate(groups).map(|c| (c, None))
-                } else {
-                    None
-                }
-            }
-        })
-    }
-
-    /// Certify a constant-stabilizing permutation subgroup (`SubgroupSymCertificate.lean`,
-    /// or `FreshAllocSymCertificate.lean` when fresh-slot allocator `CHOOSE` / omitting
-    /// reconstructible tuple `VIEW` is present), also returning certified per-variable
-    /// `ScalarsetLayout`s whenever any sort has `SymGroupKind::Int`. Does not install.
-    #[doc(hidden)]
-    pub fn subgroup_symmetry_certificate_with_layout(
-        &self,
-        subgroup: &tlx_sema::optimize::SymSubgroup,
-    ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
-        self.subgroup_symmetry_certificate_with_layout_opts(subgroup, true)
-    }
-
-    pub(super) fn subgroup_symmetry_certificate_with_layout_opts(
-        &self,
-        subgroup: &tlx_sema::optimize::SymSubgroup,
-        allow_orbit: bool,
-    ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
-        if self.state_projection {
-            return None;
-        }
-        if self.has_view() && !self.view_retains_all() {
-            return if allow_orbit { self.fresh_alloc_subgroup_symmetry_certificate(subgroup).map(|c| (c, None)) } else { None };
-        }
-        self.with_sym_cert_inputs(false, |next, spec, oracle| {
-            if self.tau_action_count > 0 {
-                return self.confluence_subgroup_symmetry_certificate(next, subgroup).map(|cert| (cert, None));
-            }
-            let cfg = &self.ip.cfg;
-            if !self.live.is_empty() {
-                let reified = self.live.reify_temporal(&self.ip)?;
-                let mut fair_buf = Vec::new();
-                let temporal = reified.as_temporal_spec(&mut fair_buf);
-                let c = tlx_sema::optimize::temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
-                    &self.ip.prog,
-                    cfg,
-                    &self.init,
-                    next,
-                    spec,
-                    temporal,
-                    subgroup,
-                    Some(oracle),
-                )?;
-                return Some((SymmetryCertificate::new(c.kind, c.certificate), convert_var_layouts(c.var_layouts)));
-            }
-            if let Some(c) = tlx_sema::optimize::subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
-                &self.ip.prog,
-                cfg,
-                &self.init,
-                next,
-                spec,
-                subgroup,
-                Some(oracle),
-            ) {
-                return Some((SymmetryCertificate::new(c.kind, c.certificate), convert_var_layouts(c.var_layouts)));
-            }
-            if allow_orbit {
-                self.fresh_alloc_subgroup_symmetry_certificate(subgroup).map(|c| (c, None))
-            } else {
-                None
-            }
-        })
-    }
-
-    /// Certify `combined` — the declared `.cfg` `SYMMETRY` factors plus extra
-    /// disjoint full symmetric groups — as one connected product. Fails closed
-    /// unless the declared group factors into full symmetric groups and every
-    /// one of those factors appears verbatim in `combined`, so the certificate
-    /// covers the group actually installed. This does not install it.
-    pub fn augmented_symmetry_certificate(&self, combined: &[tlx_sema::optimize::SymGroup]) -> Option<SymmetryCertificate> {
-        if self.state_projection {
-            return self.augmented_erasure_symmetry_certificate(combined);
-        }
-        if (self.has_view() && !self.view_retains_all()) || self.ip.cfg.symmetry.is_none() {
-            return None;
-        }
-        let declared: Vec<tlx_sema::optimize::SymGroup> =
-            self.symmetry_factors()?.into_iter().map(super::autosym::sym_group_from_atoms).collect::<Option<_>>()?;
-        if !declared.iter().all(|factor| combined.contains(factor)) {
-            return None;
-        }
-        self.with_sym_cert_inputs(true, |next, spec, oracle| {
-            if !self.live.is_empty() {
-                let reified = self.live.reify_temporal(&self.ip)?;
-                let mut fair_buf = Vec::new();
-                let temporal = reified.as_temporal_spec(&mut fair_buf);
-                return tlx_sema::optimize::temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle(
-                    &self.ip.prog,
-                    &self.ip.cfg,
-                    &self.init,
-                    next,
-                    spec,
-                    temporal,
-                    combined,
-                    Some(oracle),
-                )
-                .map(|c| SymmetryCertificate::new(c.kind, c.certificate));
-            }
-            self.certify_full_symmetry_groups(next, spec, combined, oracle).map(|c| SymmetryCertificate::new(c.kind, c.certificate))
-        })
-    }
-
-    /// Certify a disjoint product of full key permutation groups via the
-    /// choice-symmetry certificate (`ChooseSymCertificate`), which proves
-    /// `Init` equivariance as well as `CHOOSE` invariance. This does not install it.
-    pub fn choose_symmetry_certificate(&self, groups: &[tlx_sema::optimize::SymGroup]) -> Option<SymmetryCertificate> {
-        self.choose_symmetry_certificate_opts(groups, true)
-    }
-
-    pub(super) fn choose_symmetry_certificate_opts(
-        &self,
-        groups: &[tlx_sema::optimize::SymGroup],
-        allow_orbit: bool,
-    ) -> Option<SymmetryCertificate> {
-        if !self.live.is_empty() || self.state_projection || self.tau_action_count > 0 {
-            return None;
-        }
-        if !self.has_view() || self.view_retains_all() {
-            if let Some(cert) = self.with_sym_cert_inputs(false, |next, spec, _| {
-                tlx_sema::optimize::choose_symmetry_certificate_with_typed_groups(
-                    &self.ip.prog,
-                    &self.ip.cfg,
-                    &self.init,
-                    next,
-                    spec,
-                    groups,
-                )
-            }) {
-                return Some(cert);
-            }
-        }
-        if allow_orbit {
-            self.fresh_alloc_symmetry_certificate(groups)
-        } else {
-            None
-        }
+    /// Clear all recorded stages from the active [`ReductionPipeline`].
+    pub(super) fn clear_reduction_pipeline(&mut self) {
+        Arc::make_mut(&mut self.reduction_pipeline).clear();
     }
 
     /// Retain the proof of the automatic group actually installed by the caller.
+    ///
+    /// If a state projection or tau-confluence stage is already active and this
+    /// certificate covers the composed reduction (`ErasedEquivSymmetry`,
+    /// `FieldSymmetry`, `ThresholdSymmetry`, `ConfluenceSymmetry`), upgrades
+    /// that stage's certificate in place; otherwise records a standalone
+    /// `"keyed-symmetry"` stage.
     pub fn record_symmetry_certificate(&mut self, certificate: SymmetryCertificate) {
+        self.record_symmetry_stage(Vec::new(), certificate);
+    }
+
+    /// Like [`Self::record_symmetry_certificate`], attaching the group's
+    /// display details (e.g. `Permutations(Proc)`) when recording a standalone
+    /// `"keyed-symmetry"` stage.
+    pub(super) fn record_symmetry_stage(&mut self, details: Vec<String>, certificate: SymmetryCertificate) {
         debug_assert!(certificate.kind.covers_symmetry(), "symmetry certificate kind {:?} does not cover symmetry", certificate.kind);
         let temporal = !self.live.is_empty() && certificate.kind.is_temporal();
         if temporal {
             self.warnings.retain(|w| w.kind != super::WarningKind::LivenessSymmetry);
         }
-        self.projection_certificate = Some((certificate.kind, certificate.lean.into()));
+        let preserved = if temporal { PreservedGuarantees::safety_and_temporal() } else { PreservedGuarantees::safety() };
+        let pipe = Arc::make_mut(&mut self.reduction_pipeline);
+        if (self.state_projection || self.tau_action_count > 0) && pipe.len() == 1 && !pipe.stages[0].is_standalone_symmetry() {
+            let stage = &mut pipe.stages[0];
+            stage.certificate = certificate;
+            stage.preserved = preserved;
+            stage.scope = preserved.scope;
+        } else {
+            pipe.clear();
+            pipe.push(AppliedReductionStage::with_preserved("keyed-symmetry", details, preserved, None, certificate));
+        }
     }
 
-    /// The accepted pass's generated proof; generation never invokes Lean.
+    /// Record a composed symmetry certificate over a previously captured
+    /// projection or tau-confluence stage (used after `apply_symmetry_with_layout`
+    /// cleared the uncomposed stage).
+    pub(super) fn record_composed_symmetry_stage(&mut self, mut stage: AppliedReductionStage, certificate: SymmetryCertificate) {
+        debug_assert!(certificate.kind.covers_symmetry(), "symmetry certificate kind {:?} does not cover symmetry", certificate.kind);
+        let temporal = !self.live.is_empty() && certificate.kind.is_temporal();
+        if temporal {
+            self.warnings.retain(|w| w.kind != super::WarningKind::LivenessSymmetry);
+        }
+        let preserved = if temporal { PreservedGuarantees::safety_and_temporal() } else { PreservedGuarantees::safety() };
+        stage.certificate = certificate;
+        stage.preserved = preserved;
+        stage.scope = preserved.scope;
+        self.set_single_reduction_stage(stage);
+    }
+
+    /// Update the primary stage's details when a standalone `"keyed-symmetry"`
+    /// stage was installed without group text (e.g. via `install_augmented_symmetry`).
+    pub(super) fn set_standalone_symmetry_details(&mut self, details: Vec<String>) {
+        let pipe = Arc::make_mut(&mut self.reduction_pipeline);
+        if let Some(stage) = pipe.stages.first_mut() {
+            if stage.is_standalone_symmetry() {
+                stage.details = details;
+            }
+        }
+    }
+
+    /// The primary accepted pass's generated proof; generation never invokes Lean.
     pub fn projection_certificate(&self) -> Option<&str> {
-        self.projection_certificate.as_ref().map(|(_, s)| s.as_ref())
+        self.reduction_pipeline.primary_stage().map(|s| s.certificate.lean.as_str())
     }
 
-    /// The accepted pass's generated proof paired with its exhaustive
+    /// The primary accepted pass's generated proof paired with its exhaustive
     /// [`ProofCertKind`].
     pub fn projection_certificate_with_kind(&self) -> Option<(ProofCertKind, &str)> {
-        self.projection_certificate.as_ref().map(|(kind, s)| (*kind, s.as_ref()))
+        self.reduction_pipeline.primary_stage().map(|s| (s.certificate.kind, s.certificate.lean.as_str()))
     }
 
     pub fn mathematical_counter_arithmetic(&self) -> bool {
@@ -1069,293 +439,8 @@ Inv == /\ clock \in Nat /\ records \in [{1} -> [created: Nat, payload: {"x"}] \c
         let (rule, _) = m.project_state().unwrap();
         assert_eq!(rule, "relative-age-projection");
         assert!(m.projection_certificate().unwrap().contains("GeneratedAgeHistory"));
-    }
-
-    const DECLARED: &str = r#"---- MODULE Declared ----
-EXTENDS TLC, Naturals, FiniteSets
-CONSTANTS TxId, Key
-VARIABLES tx, key
-Init == tx = [t \in TxId |-> 0] /\ key = [k \in Key |-> 0]
-Next == \/ \E t \in TxId : tx[t] < 1 /\ tx' = [tx EXCEPT ![t] = 1] /\ UNCHANGED key
-        \/ \E k \in Key : key[k] < 1 /\ key' = [key EXCEPT ![k] = 1] /\ UNCHANGED tx
-Inv == \A t \in TxId : tx[t] <= 1 /\ \A k \in Key : key[k] <= 1
-Syn == Permutations(TxId)
-====
-"#;
-
-    #[test]
-    fn an_augmented_certificate_must_cover_the_declared_factors() {
-        let cfg =
-            "CONSTANTS\n  TxId = {t1, t2}\n  Key = {k1, k2}\nSYMMETRY Syn\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-        let dir = tlx_testkit::TempDir::with_spec("declared-augment", DECLARED, cfg);
-        let p = Program::load(&dir.join("Declared.tla"), &[]).unwrap();
-        let ip = Interp::new(p, tlx_front::cfg::parse_cfg(cfg).unwrap()).unwrap();
-        let m = InterpModel::new(ip).unwrap();
-        let declared: Vec<tlx_sema::optimize::SymGroup> = m
-            .symmetry_factors()
-            .expect("the declared group factors")
-            .into_iter()
-            .filter_map(crate::model::autosym::sym_group_from_atoms)
-            .collect();
-        assert_eq!(declared.len(), 1);
-        assert_eq!(declared[0].keys.len(), 2);
-        let mut combined = declared.clone();
-        combined.push(tlx_sema::optimize::SymGroup::model(vec!["k1".to_owned(), "k2".to_owned()]));
-        assert!(m.augmented_symmetry_certificate(&combined).is_some());
-        // The certificate must cover every declared factor: dropping one is refused.
-        assert!(m.augmented_symmetry_certificate(&combined[1..]).is_none());
-        // Without a declared SYMMETRY the certificate is refused outright.
-        let plain = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANTS TxId = {t1, t2} Key = {k1, k2}\n";
-        let p = Program::load(&dir.join("Declared.tla"), &[]).unwrap();
-        let ip = Interp::new(p, tlx_front::cfg::parse_cfg(plain).unwrap()).unwrap();
-        assert!(InterpModel::new(ip).unwrap().augmented_symmetry_certificate(&combined[1..]).is_none());
-    }
-
-    const NESTED_VIEW: &str = r#"---- MODULE NestedView ----
-EXTENDS TLC, Naturals, FiniteSets
-CONSTANT Proc
-VARIABLES pc, phase, ghost
-serverVars == <<pc>>
-logVars == <<phase>>
-ghostVars == <<ghost>>
-Init == pc = [p \in Proc |-> 0] /\ phase = FALSE /\ ghost = FALSE
-Next == UNCHANGED <<pc, phase, ghost>>
-Inv == TRUE
-View == <<logVars, serverVars>>
-====
-"#;
-
-    fn nested_view_model(cfg: &str) -> InterpModel {
-        let dir = tlx_testkit::TempDir::with_spec("nested-view", NESTED_VIEW, cfg);
-        let program = Program::load(&dir.join("NestedView.tla"), &[]).unwrap();
-        let ip = Interp::new(program, tlx_front::cfg::parse_cfg(cfg).unwrap()).unwrap();
-        InterpModel::new(ip).unwrap()
-    }
-
-    #[test]
-    fn declared_view_group_definitions_resolve_recursively_and_fail_closed() {
-        let cfg = "CONSTANT Proc = {p1, p2}\nINIT Init\nNEXT Next\nVIEW View\n";
-        // `<<logVars, serverVars>>` expands to `<<phase, pc>>` in that order.
-        assert_eq!(nested_view_model(cfg).tuple_view_vars(), Some(vec![VarId(1), VarId(0)]));
-        // A `.cfg` value assignment replaces the group with a value.
-        let value = "CONSTANT Proc = {p1, p2}\nCONSTANT serverVars = <<1, 2>>\nINIT Init\nNEXT Next\nVIEW View\n";
-        assert!(nested_view_model(value).tuple_view_vars().is_none());
-        // A `.cfg` `Def <- OtherDef` redirect is followed to the replacement group.
-        let redirect = "CONSTANT Proc = {p1, p2}\nCONSTANT serverVars <- ghostVars\nINIT Init\nNEXT Next\nVIEW View\n";
-        assert_eq!(nested_view_model(redirect).tuple_view_vars(), Some(vec![VarId(1), VarId(2)]));
-    }
-
-    #[test]
-    fn shared_subgroup_view_rejects_duplicate_early_without_tree_blowup() {
-        // 28 levels of doubling shared definitions (`2^28` leaves if fully
-        // expanded) sit comfortably inside `VIEW_GROUP_RESOLUTION_LIMIT` (64).
-        // First verify the same nesting depth without duplicates is accepted,
-        // then verify `tuple_view_vars` rejects the doubling DAG immediately at
-        // the first repeated variable rather than materializing an expanded tree.
-        let mut defs = String::from("h0 == <<pc>>\ng0 == <<pc>>\n");
-        for i in 1..=28 {
-            defs.push_str(&format!("h{i} == <<h{}>>\n", i - 1));
-            defs.push_str(&format!("g{i} == <<g{}, g{}>>\n", i - 1, i - 1));
-        }
-        let spec = format!(
-            "---- MODULE SharedView ----\nVARIABLE pc\n{defs}Init == pc = 0\nNext == UNCHANGED pc\nViewOk == h28\nViewDup == g28\n====\n"
-        );
-        let dir = tlx_testkit::TempDir::new("shared-view-dag");
-        let path = dir.write("SharedView.tla", &spec);
-        let ok_cfg = "INIT Init\nNEXT Next\nVIEW ViewOk\n";
-        let ok_prog = Program::load(&path, &[]).unwrap();
-        let ok_model = InterpModel::new(Interp::new(ok_prog, tlx_front::cfg::parse_cfg(ok_cfg).unwrap()).unwrap()).unwrap();
-        assert_eq!(ok_model.tuple_view_vars(), Some(vec![VarId(0)]));
-
-        let dup_cfg = "INIT Init\nNEXT Next\nVIEW ViewDup\n";
-        let dup_prog = Program::load(&path, &[]).unwrap();
-        let dup_model = InterpModel::new(Interp::new(dup_prog, tlx_front::cfg::parse_cfg(dup_cfg).unwrap()).unwrap()).unwrap();
-        assert_eq!(dup_model.tuple_view_vars(), None);
-    }
-
-    #[test]
-    fn representative_order_reflects_certified_reductions_and_compatibility() {
-        use tlx_runtime::Model;
-
-        // 1. Plain model without VIEW or SYMMETRY never needs Order.
-        let plain_cfg = "CONSTANTS\n  TxId = {t1, t2}\n  Key = {k1, k2}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-        let dir = tlx_testkit::TempDir::with_spec("rep-order-decl", DECLARED, plain_cfg);
-        let load = |cfg: &str| {
-            let p = Program::load(&dir.join("Declared.tla"), &[]).unwrap();
-            let ip = Interp::new(p, tlx_front::cfg::parse_cfg(cfg).unwrap()).unwrap();
-            InterpModel::new(ip).unwrap()
-        };
-        let plain = load(plain_cfg);
-        assert!(!plain.coarse_fingerprint());
-        assert!(!plain.representative_order());
-
-        // 2. Uncertified declared .cfg SYMMETRY retains Order.
-        let sym_cfg =
-            "CONSTANTS\n  TxId = {t1, t2}\n  Key = {k1, k2}\nSYMMETRY Syn\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-        let mut decl_sym = load(sym_cfg);
-        assert!(decl_sym.coarse_fingerprint());
-        assert!(decl_sym.representative_order());
-
-        // 3. Certified superset augmentation of declared .cfg SYMMETRY skips Order,
-        //    unless compatibility mode (`-tlc`) is set.
-        let mv = |s: &str| tlx_value::SymAtom::Model(tlx_value::Sym::new(s));
-        let factors: Vec<Vec<tlx_value::SymAtom>> = vec![vec![mv("t1"), mv("t2")], vec![mv("k1"), mv("k2")]];
-        let groups: Vec<tlx_sema::optimize::SymGroup> =
-            factors.iter().map(|f| crate::model::autosym::sym_group_from_atoms(f).unwrap()).collect();
-        let cert = decl_sym.augmented_symmetry_certificate(&groups).expect("certified superset");
-        decl_sym.install_augmented_symmetry(factors, Vec::new(), cert).unwrap();
-        assert!(decl_sym.coarse_fingerprint());
-        assert!(!decl_sym.representative_order());
-        decl_sym.compatibility = true;
-        assert!(decl_sym.representative_order());
-
-        // 4. Certified automatic symmetry skips Order; uncertified `apply_symmetry`
-        //    (without a recorded certificate) retains Order.
-        let mut auto_sym = load(plain_cfg);
-        let sym_groups = vec![tlx_sema::optimize::SymGroup::model(vec!["t1".to_owned(), "t2".to_owned()])];
-        let sym_cert = auto_sym.symmetry_certificate(&sym_groups).expect("certified autosym");
-        let swap = std::collections::HashMap::from([
-            (mv("t1"), Value::ModelValue(tlx_value::Sym::new("t2"))),
-            (mv("t2"), Value::ModelValue(tlx_value::Sym::new("t1"))),
-        ]);
-        auto_sym.apply_symmetry(vec![swap.clone()]).unwrap();
-        assert!(auto_sym.representative_order(), "apply_symmetry without certificate must stay conservative");
-        auto_sym.record_symmetry_certificate(sym_cert);
-        assert!(!auto_sym.representative_order());
-        auto_sym.compatibility = true;
-        assert!(auto_sym.representative_order());
-
-        // 5. Certified -optimize projection skips Order; calling apply_symmetry
-        //    clears the projection-only certificate until a composed cert is recorded.
-        let age_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
-        let age_dir = tlx_testkit::TempDir::with_spec("rep-order-age", AGE, age_cfg);
-        let p = Program::load(&age_dir.join("Age.tla"), &[]).unwrap();
-        let ip = Interp::new(p, tlx_front::cfg::parse_cfg(age_cfg).unwrap()).unwrap();
-        let mut age = InterpModel::new(ip).unwrap();
-        assert!(age.project_state().is_some());
-        assert!(age.coarse_fingerprint());
-        assert!(!age.representative_order());
-        age.compatibility = true;
-        assert!(age.representative_order());
-        age.compatibility = false;
-        age.apply_symmetry(vec![swap]).unwrap();
-        assert!(age.representative_order(), "stale projection cert must be cleared by apply_symmetry");
-
-        // 6. Declared omitting & bijective tuple VIEWs: uncertified retains Order;
-        //    certified composition skips Order unless compatibility is set.
-        let view_omit_cfg = "CONSTANT Proc = {p1, p2}\nINIT Init\nNEXT Next\nVIEW View\n";
-        let mut omit_view = nested_view_model(view_omit_cfg);
-        assert!(omit_view.representative_order());
-        let p_swap = std::collections::HashMap::from([
-            (mv("p1"), Value::ModelValue(tlx_value::Sym::new("p2"))),
-            (mv("p2"), Value::ModelValue(tlx_value::Sym::new("p1"))),
-        ]);
-        let p_groups = vec![tlx_sema::optimize::SymGroup::model(vec!["p1".to_owned(), "p2".to_owned()])];
-        let omit_cert = omit_view.symmetry_certificate(&p_groups).expect("certified erased+sym view");
-        omit_view.apply_symmetry(vec![p_swap.clone()]).unwrap();
-        omit_view.install_view_projection();
-        omit_view.record_symmetry_certificate(omit_cert);
-        assert!(!omit_view.representative_order());
-        omit_view.compatibility = true;
-        assert!(omit_view.representative_order());
-
-        let bij_spec = NESTED_VIEW.replace("View == <<logVars, serverVars>>", "View == <<logVars, serverVars, ghostVars>>");
-        let bij_dir = tlx_testkit::TempDir::with_spec("rep-order-bij", &bij_spec, view_omit_cfg);
-        let bij_prog = Program::load(&bij_dir.join("NestedView.tla"), &[]).unwrap();
-        let mut bij_view = InterpModel::new(Interp::new(bij_prog, tlx_front::cfg::parse_cfg(view_omit_cfg).unwrap()).unwrap()).unwrap();
-        assert!(bij_view.view_retains_all());
-        assert!(bij_view.representative_order(), "uncertified bijective VIEW must retain Order");
-        let bij_cert = bij_view.symmetry_certificate(&p_groups).expect("certified bijective view+sym");
-        bij_view.apply_symmetry(vec![p_swap]).unwrap();
-        bij_view.record_symmetry_certificate(bij_cert);
-        assert!(!bij_view.representative_order());
-        bij_view.compatibility = true;
-        assert!(bij_view.representative_order());
-
-        // 7. Computed (non-tuple) VIEW always retains Order even if a certificate
-        //    string were manually attached.
-        let comp_spec = NESTED_VIEW.replace("View == <<logVars, serverVars>>", "View == IF phase THEN 1 ELSE 0");
-        let comp_dir = tlx_testkit::TempDir::with_spec("rep-order-comp", &comp_spec, view_omit_cfg);
-        let comp_prog = Program::load(&comp_dir.join("NestedView.tla"), &[]).unwrap();
-        let mut comp_view = InterpModel::new(Interp::new(comp_prog, tlx_front::cfg::parse_cfg(view_omit_cfg).unwrap()).unwrap()).unwrap();
-        comp_view.record_symmetry_certificate(SymmetryCertificate::new(ProofCertKind::EquivSymmetry, "-- synthetic".into()));
-        assert!(comp_view.representative_order());
-    }
-
-    #[test]
-    fn temporal_symmetry_controls_recorded_edges_and_representative_order() {
-        use crate::model::WarningKind;
-        use tlx_runtime::Model;
-
-        const LIVE_SPEC: &str = r#"---- MODULE TempSymUnit ----
-EXTENDS TLC, Naturals
-CONSTANT Proc
-VARIABLE pc
-Init == pc = [p \in Proc |-> 0]
-Step == \E p \in Proc : pc[p] = 0 /\ pc' = [pc EXCEPT ![p] = 1]
-Next == Step \/ UNCHANGED pc
-Spec == Init /\ [][Next]_pc /\ WF_pc(Step)
-Live == <>(\E p \in Proc : pc[p] = 1)
-Sym == Permutations(Proc)
-====
-"#;
-        let plain_cfg = "CONSTANT Proc = {p1, p2}\nSPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n";
-        let sym_cfg = "CONSTANT Proc = {p1, p2}\nSYMMETRY Sym\nSPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n";
-        let dir = tlx_testkit::TempDir::with_spec("temp-sym-unit", LIVE_SPEC, plain_cfg);
-        let load = |cfg: &str| {
-            let p = Program::load(&dir.join("TempSymUnit.tla"), &[]).unwrap();
-            let ip = Interp::new(p, tlx_front::cfg::parse_cfg(cfg).unwrap()).unwrap();
-            InterpModel::new(ip).unwrap()
-        };
-
-        // 1. Plain temporal model records live edges and needs no representative order.
-        let plain = load(plain_cfg);
-        assert!(plain.records_live_edges());
-        assert!(!plain.representative_order());
-        assert!(!plain.liveness_input().concrete);
-        assert!(!plain.has_certified_temporal_symmetry());
-
-        // 2. Uncertified .cfg SYMMETRY disables recorded edges and retains Order + warning.
-        let decl_sym = load(sym_cfg);
-        assert!(!decl_sym.records_live_edges());
-        assert!(decl_sym.representative_order());
-        assert!(decl_sym.liveness_input().concrete);
-        assert!(decl_sym.warnings.iter().any(|w| w.kind == WarningKind::LivenessSymmetry));
-
-        // 3. Certified temporal symmetry enables recorded edges, clears Order and
-        //    `LivenessSymmetry`, clears compiled action_masks/next_steps, and survives `with_fp_mode`.
-        let mut m = load(plain_cfg);
-        let groups = vec![tlx_sema::optimize::SymGroup::model(vec!["p1".to_owned(), "p2".to_owned()])];
-        let cert = m.symmetry_certificate(&groups).expect("certified temporal symmetry");
-        assert_eq!(cert.kind, ProofCertKind::TemporalSymmetry);
-        assert!(cert.contains("GeneratedTemporalSymmetry"), "{}", cert.lean);
-        let mv = |s: &str| tlx_value::SymAtom::Model(tlx_value::Sym::new(s));
-        let swap = std::collections::HashMap::from([
-            (mv("p1"), Value::ModelValue(tlx_value::Sym::new("p2"))),
-            (mv("p2"), Value::ModelValue(tlx_value::Sym::new("p1"))),
-        ]);
-        m.apply_symmetry(vec![swap]).unwrap();
-        assert!(m.live.action_masks.is_none());
-        assert!(m.live.next_steps.is_empty());
-        assert!(!m.records_live_edges(), "uncertified symmetry must stay conservative");
-        assert!(m.representative_order());
-
-        m.record_symmetry_certificate(cert);
-        assert!(m.has_certified_temporal_symmetry());
-        assert!(m.records_live_edges());
-        assert!(!m.representative_order());
-        assert!(!m.liveness_input().concrete);
-        assert!(!m.warnings.iter().any(|w| w.kind == WarningKind::LivenessSymmetry));
-
-        // `with_fp_mode(FpMode::Plain)` preserves `certified_temporal_symmetry`.
-        let plain_fp = m.with_fp_mode(FpMode::Plain);
-        assert!(plain_fp.has_certified_temporal_symmetry());
-
-        // Compatibility mode (`-tlc`) restores concrete TLC checking and representative order.
-        m.compatibility = true;
-        assert!(!m.records_live_edges());
-        assert!(m.representative_order());
-        assert!(m.liveness_input().concrete);
+        assert_eq!(m.reduction_pipeline().len(), 1);
+        assert_eq!(m.reduction_pipeline().stages[0].arithmetic_note, Some("mathematical clock arithmetic"));
     }
 
     #[test]
