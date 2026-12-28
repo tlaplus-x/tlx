@@ -1325,7 +1325,7 @@ Next == y' = y
         let (_, call) = def_body_and_params(&m.ip, "Call");
         let H::Apply { args, .. } = &*call.kind else { panic!("expected Apply in Call") };
         let env = LEnv::new(Env::default());
-        let st = St { init: false, assigned: vec![false; m.ip.prog.vars.len()], depth: 0, partial: false };
+        let st = St { init: false, assigned: vec![false; m.ip.prog.vars.len()], depth: 0, partial: false, pending_volatile: false };
 
         // Under `keep_lazy = true`, probing the non-total argument `V(y)` via
         // both `probe_arg_total` (with a `DeferPlan`) and `bind_inline_params`

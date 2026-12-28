@@ -116,13 +116,7 @@ impl Lowerer<'_> {
         // already handle unused binders in `quant_opt::prune_unused_bounds`).
         // Only a *prefix* of unused binders can be elided: later domains are
         // evaluated under earlier bindings, and TLC evaluates them in order.
-        let mut elide_prefix = !expr_ctx
-            && !self.compatibility
-            && !self.paranoid
-            && !st.partial
-            && !self.hir_volatile(&body, env, 0)
-            && !super::stmt::cont_volatile(self, k)
-            && !bounds.iter().any(|b| self.hir_volatile(&b.set, env, 0));
+        let mut elide_prefix = !expr_ctx && self.may_elide_binders(bounds, &body, env, st) && !super::stmt::cont_volatile(self, k);
         for (i, b) in bounds.iter().enumerate() {
             let BoundVars::Many(ls) = &b.vars else {
                 elide_prefix = false;
@@ -165,6 +159,56 @@ impl Lowerer<'_> {
             narrow[i] = n;
         }
         (narrow, body)
+    }
+
+    /// Whether the unused leading binders of an action's `\E` may be dropped,
+    /// as far as the mode and the effects of its domains and body tell (the
+    /// caller checks the pending conjuncts): the conditions of
+    /// `Enumerator::exists`.
+    fn may_elide_binders(&self, bounds: &[hir::Bound], body: &hir::Expr, env: &LEnv, st: &St) -> bool {
+        !self.compatibility
+            && !self.paranoid
+            && !st.partial
+            && !self.hir_volatile(body, env, 0)
+            && !bounds.iter().any(|b| self.hir_volatile(&b.set, env, 0))
+    }
+
+    /// The number of leading binders of `\E bounds : body` that path counting
+    /// drops: those that `Enumerator::exists` and statement lowering
+    /// (`narrow_exists`, `bind_bounds`) drop, so that every tier generates the
+    /// same number of transitions.
+    pub(super) fn elided_prefix(&self, bounds: &[hir::Bound], body: &hir::Expr, env: &LEnv, st: &St) -> usize {
+        if st.pending_volatile || !self.may_elide_binders(bounds, body, env, st) {
+            return 0;
+        }
+        let unused = |i: usize| {
+            let BoundVars::Many(ls) = &bounds[i].vars else { return false };
+            let [x] = ls.as_slice() else { return false };
+            !local_used_in_body(&self.ip.prog, body, *x)
+                && !bounds[i + 1..].iter().any(|later| local_used_in_body(&self.ip.prog, &later.set, *x))
+        };
+        let n = (0..bounds.len()).take_while(|&i| unused(i)).count();
+        // (One decision for the whole prefix, see `bind_bounds`.)
+        if bounds[..n].iter().all(|b| self.ip.bound_is_static_finite(&b.set)) {
+            n
+        } else {
+            0
+        }
+    }
+
+    /// The check of a bound domain `set` before the binders are dropped:
+    /// whether it is nonempty. The domain of a dropped binder is validated
+    /// whole (not just its first element, so a later element's error is not
+    /// hidden); a kept one only needs the bounded probe that validates a
+    /// streamed base and preserves the empty-product order.
+    pub(super) fn elision_probe(&mut self, set: &Expr, ety: Ty, dropped: bool) -> Expr {
+        let bind = self.iter_temp(ety, set);
+        let nonempty = Expr::new(Ty::Bool, ExprKind::Exists { bind, set: set.clone(), body: bool_lit(true) });
+        if !dropped {
+            return nonempty;
+        }
+        let valid = Expr::new(Ty::Bool, ExprKind::Forall { bind, set: set.clone(), body: bool_lit(true) });
+        Expr::new(Ty::Bool, ExprKind::And(vec![valid, nonempty]))
     }
 
     /// The necessary size bounds on `x` inferred from the leading conjuncts
