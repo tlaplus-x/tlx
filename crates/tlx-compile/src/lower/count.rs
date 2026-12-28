@@ -25,8 +25,13 @@ impl Lowerer<'_> {
             H::And(es) => {
                 // Later conjuncts are only enumerated on the paths of the
                 // earlier ones: a product that stops at zero.
-                let mut acc = self.path_count(&es[0], env, st)?;
-                for c in &es[1..] {
+                // (`pending[i]`: `st` for conjunct `i`, which the rest follows.)
+                let mut pending = vec![st.clone(); es.len()];
+                for i in (1..es.len()).rev() {
+                    pending[i - 1].pending_volatile = pending[i].pending_volatile || self.hir_volatile(&es[i], env, 0);
+                }
+                let mut acc = self.path_count(&es[0], env, &pending[0])?;
+                for (c, st) in es.iter().zip(&pending).skip(1) {
                     let n = self.path_count(c, env, st)?;
                     let (a, bind) = self.share(acc);
                     let zero = eq(a.clone(), int_lit(0));
@@ -63,7 +68,11 @@ impl Lowerer<'_> {
                 let mut upfront: Vec<(Temp, Expr)> = Vec::new();
                 let mut env2 = env.clone();
                 let multi = bounds.len() > 1;
-                for b in bounds {
+                // Default mode: unused leading binders are dropped as `go`
+                // and the interpreter drop them, every domain checked first.
+                let dropped = if product { 0 } else { self.elided_prefix(bounds, body, env, st) };
+                let mut nonempty = Vec::new();
+                for (i, b) in bounds.iter().enumerate() {
                     let set = self.action_iter_set_expr(&b.set, env, st);
                     let (set, ety) = self.typed_iter(set);
                     let set = if multi {
@@ -81,6 +90,15 @@ impl Lowerer<'_> {
                     } else {
                         set
                     };
+                    if dropped > 0 {
+                        let probe = self.elision_probe(&set, ety, i < dropped);
+                        let chk = self.temp(Ty::Bool);
+                        upfront.push((chk, probe));
+                        nonempty.push(temp_ref(Ty::Bool, chk));
+                    }
+                    if i < dropped {
+                        continue;
+                    }
                     match &b.vars {
                         BoundVars::Many(ls) => {
                             for l in ls {
@@ -104,7 +122,8 @@ impl Lowerer<'_> {
                     let body = binders::checked(check, n);
                     Expr::new(Ty::Int, ExprKind::Fold { product, bind, set, body })
                 });
-                Ok(let_in(upfront.into_iter().rev(), folded))
+                let counted = if dropped > 0 { Expr::new(Ty::Int, ExprKind::If(and(nonempty), folded, int_lit(0))) } else { folded };
+                Ok(let_in(upfront.into_iter().rev(), counted))
             }
             H::If { cond, then, els } => {
                 if let Some(b) = self.const_bool(cond, env) {

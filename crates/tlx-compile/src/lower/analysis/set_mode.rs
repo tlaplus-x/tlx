@@ -416,7 +416,7 @@ impl Lowerer<'_> {
                 continue;
             };
             let st = if key.ctx == DemandCtx::Stmt {
-                St { init: key.init, assigned: key.assigned.to_vec(), depth: 0, partial: false }
+                St { init: key.init, assigned: key.assigned.to_vec(), depth: 0, partial: false, pending_volatile: false }
             } else {
                 St::new(self.nvars(), false, false)
             };

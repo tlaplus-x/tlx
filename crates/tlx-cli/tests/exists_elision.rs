@@ -420,3 +420,55 @@ fn an_unused_streamed_domain_is_probed_not_enumerated() {
         assert!(counts(&text).iter().any(|l| l.starts_with("1 states generated, 1 distinct states found")), "{args:?}:\n{text}");
     }
 }
+
+/// Guards that assign nothing are lowered to path counts, not enumerated
+/// (before a nontrivial rest, or when a recursion exceeds the statement
+/// budget): a count must drop the binders the interpreter drops. `y` is in
+/// `Inv` so that every mode explores the same states.
+fn counted_guard(module: &str, defs: &str, guard: &str) -> String {
+    format!(
+        "---- MODULE {module} ----\nEXTENDS Integers, TLC\nVARIABLES x, y\n{defs}\nInit == x = 0 /\\ y = 0\n\
+         Next == {guard} /\\ x' = (x + 1) % 4 /\\ y' = (y + x) % 5\nInv == x + y < 99\n====\n"
+    )
+}
+
+#[test]
+fn path_counting_drops_the_binders_the_interpreter_drops() {
+    let recursive = "RECURSIVE S(_)\nS(n) == IF n = 0 THEN TRUE ELSE \\E j \\in 1..2, k \\in {n, n+1} : k > 0 /\\ S(n-1)";
+    // (module, definitions, guard, default-mode count, `-tlc` count)
+    let cases = [
+        ("CountSingle", "", r"(\E j \in 1..3 : x < 9)", 21, 61),
+        ("CountPrefix", "", r"(\E j \in 1..3, i \in 1..(x+1) : i < 3)", 36, 106),
+        ("CountSuffix", "", r"(\E i \in 1..3, j \in 1..2 : i > 0)", 121, 121),
+        ("CountNested", "", r"(\E j \in 1..3 : x < 9 \/ y < 9) /\ (\E a \in 1..2, b \in 1..2 : y < 9)", 41, 481),
+        ("CountRecursive", recursive, "S(x)", 76, 426),
+        // An empty dropped domain leaves no path.
+        ("CountEmpty", "", r"(\E j \in 1..x : y < 9)", 1, 1),
+        // An effect in the counted conjunct's continuation keeps the binder.
+        ("CountEffect", "", r"(\E j \in 1..3 : x < 9) /\ TLCSet(1, 0)", 61, 61),
+    ];
+    for (module, defs, guard, default, tlc) in cases {
+        let dir = tlx_testkit::TempDir::with_spec(
+            module,
+            &counted_guard(module, defs, guard),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        for (args, generated) in MODES.into_iter().zip([default, default, tlc, tlc]) {
+            let (code, text) = run(dir.path(), &format!("{module}.tla"), &format!("{module}.cfg"), args, Duration::from_secs(30));
+            assert_eq!(code, 0, "{module} {args:?}:\n{text}");
+            let prefix = format!("{generated} states generated, ");
+            assert!(counts(&text).iter().any(|l| l.starts_with(&prefix)), "{module} {args:?}: expected {prefix}\n{text}");
+        }
+    }
+}
+
+/// A dropped binder's domain is still validated whole when paths are counted.
+#[test]
+fn path_counting_keeps_the_domain_error_of_a_dropped_binder() {
+    let spec = counted_guard("CountError", "", r"(\E j \in {1, 2}, k \in {1, 1 \div x} : y < 9)");
+    let dir = tlx_testkit::TempDir::with_spec("CountError", &spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+    for args in MODES {
+        let (code, text) = run(dir.path(), "CountError.tla", "CountError.cfg", args, Duration::from_secs(30));
+        assert_ne!(code, 0, "{args:?}: the division by zero was hidden:\n{text}");
+    }
+}

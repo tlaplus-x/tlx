@@ -216,11 +216,14 @@ struct St {
     /// Enumerating for `ENABLED`: the end of a path emits even if some
     /// variables are not assigned.
     partial: bool,
+    /// Counting paths (`count`): a conjunct still pending after the counted
+    /// one is volatile, so that no binder may be dropped (`may_elide_binders`).
+    pending_volatile: bool,
 }
 
 impl St {
     fn new(nvars: usize, init: bool, assigned: bool) -> St {
-        St { init, assigned: vec![assigned; nvars], depth: 0, partial: false }
+        St { init, assigned: vec![assigned; nvars], depth: 0, partial: false, pending_volatile: false }
     }
 
     fn all_assigned(&self) -> bool {

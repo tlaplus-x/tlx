@@ -192,6 +192,11 @@ impl Lowerer<'_> {
         unsupported("recursive action deeper than compiled unrolling")
     }
 
+    /// `st` for counting the paths through a conjunct that `k` continues.
+    fn counting(&self, k: &Cont, st: &St) -> St {
+        St { pending_volatile: cont_volatile(self, k), ..st.clone() }
+    }
+
     /// Enumerate `e` as an action conjunct, then continue with `k`.
     pub(super) fn go(&mut self, e: &hir::Expr, env: &LEnv, k: &Cont, st: &St) -> LResult<Stmt> {
         self.count()?;
@@ -204,7 +209,7 @@ impl Lowerer<'_> {
         }
         if self.counts_paths(e, env, st) {
             // The continuation, once per path through `e`.
-            let n = self.path_count(e, env, st)?;
+            let n = self.path_count(e, env, &self.counting(k, st))?;
             let rest = self.cont(k, st)?;
             return Ok(self.repeat_n(n, rest));
         }
@@ -217,7 +222,7 @@ impl Lowerer<'_> {
         {
             let mark = self.frame.snapshot();
             let saved_stmts = self.stmts;
-            match self.path_count(e, env, st) {
+            match self.path_count(e, env, &self.counting(k, st)) {
                 Ok(n) if native_path_count(&n) => {
                     let rest = self.cont(k, st)?;
                     return Ok(self.repeat_n(n, rest));
@@ -1283,25 +1288,8 @@ impl Lowerer<'_> {
         for (idx, (b, (raw, tset, ety))) in bounds.iter().zip(sets).enumerate() {
             let is_last = idx + 1 == bounds.len();
             if elide {
-                let dummy = self.iter_temp(ety, &tset);
+                let probe = self.elision_probe(&tset, ety, elide_flags[idx]);
                 let chk = self.temp(Ty::Bool);
-                // A dropped binder must both validate the whole domain (not
-                // just its first element, so a later element's error is not
-                // hidden) and be non-empty (an empty domain yields no
-                // successor). A kept binder only needs the bounded probe that
-                // validates a streamed base and preserves the empty-product
-                // order.
-                let probe = if elide_flags[idx] {
-                    Expr::new(
-                        Ty::Bool,
-                        ExprKind::And(vec![
-                            Expr::new(Ty::Bool, ExprKind::Forall { bind: dummy, set: tset.clone(), body: bool_lit(true) }),
-                            Expr::new(Ty::Bool, ExprKind::Exists { bind: dummy, set: tset.clone(), body: bool_lit(true) }),
-                        ]),
-                    )
-                } else {
-                    Expr::new(Ty::Bool, ExprKind::Exists { bind: dummy, set: tset.clone(), body: bool_lit(true) })
-                };
                 guards.upfront.push((chk, probe));
                 guards.earlier_guards.push(temp_ref(Ty::Bool, chk));
             }
