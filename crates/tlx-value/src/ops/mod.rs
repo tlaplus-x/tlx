@@ -114,25 +114,6 @@ pub fn is_empty_checked(s: &Value) -> Result<bool> {
     prepared::is_empty_checked(s)
 }
 
-/// Cheap emptiness test (TLC `isEmpty`); unknown cases count as non-empty.
-pub(super) fn is_empty_set(s: &Value) -> bool {
-    match s {
-        Value::Set(e) => e.is_empty(),
-        Value::Interval(lo, hi) => hi < lo,
-        Value::LazySet(l) => match &**l {
-            LazySet::Enum(es) => es.is_empty(),
-            LazySet::Subset(_) | LazySet::Seq(_) | LazySet::Nat | LazySet::Int | LazySet::StringSet | LazySet::Any => false,
-            LazySet::FcnSet(d, r) => !is_empty_set(d) && is_empty_set(r),
-            LazySet::Product(sets) => sets.iter().any(is_empty_set),
-            LazySet::RecordSet(fields) => fields.iter().any(|(_, s)| is_empty_set(s)),
-            LazySet::Cup(a, b) => is_empty_set(a) && is_empty_set(b),
-            LazySet::KSubset(k, base) => ksubset::no_elements(*k, base).unwrap_or(false),
-            _ => matches!(cardinality(s), Ok(0)),
-        },
-        _ => false,
-    }
-}
-
 // ---- symmetry ----
 
 #[derive(Clone, Copy)]

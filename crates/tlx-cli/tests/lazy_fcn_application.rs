@@ -593,10 +593,11 @@ Next == x < 2 /\ x' = x + 1
     }
 }
 
-/// `ops::subseteq` must enforce TLC's 32-bit LHS interval bound on
-/// `Interval \subseteq Interval` and materialize/normalize `A` up front on
-/// `(SUBSET A) \subseteq (SUBSET B)` across `-tlc`, default mode, `-interp`,
-/// `-compile`, and `TLX_PARANOID=1`.
+/// `ops::subseteq` must match TLC's lazy `IntervalValue.isSubsetEq` (no 32-bit
+/// `size()` check) and `SubsetValue.isSubsetEq` (direct delegation to
+/// `A \subseteq B` on `(SUBSET A) \subseteq (SUBSET B)`, while non-`SUBSET` RHS
+/// still materializes `A` via `SubsetValue.elements()`) across `-tlc`, default
+/// mode, `-interp`, `-compile`, and `TLX_PARANOID=1`.
 #[test]
 fn subseteq_interval_and_subset_parity_across_modes() {
     let header = r#"---- MODULE M ----
@@ -611,18 +612,22 @@ FailOnEmptyB == {s \in SUBSET {1, 2} : IF s = {} THEN 1 \div 0 = 0 ELSE FALSE}
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
 
     let const_cases: &[(&str, &str, i32)] = &[
-        ("interval-huge-self", "Inv == (-2000000000..2000000000) \\subseteq (-2000000000..2000000000)", 75),
-        ("interval-max-plus-one", "Inv == (0..2147483647) \\subseteq (-1..2147483647)", 75),
+        ("interval-huge-self", "Inv == (-2000000000..2000000000) \\subseteq (-2000000000..2000000000)", 0),
+        ("interval-max-plus-one", "Inv == (0..2147483647) \\subseteq (-1..2147483647)", 0),
+        ("interval-huge-false", "Inv == ~((0..2147483647) \\subseteq (0..0))", 0),
         ("interval-empty-in-huge", "Inv == (1..0) \\subseteq (-2000000000..2000000000)", 0),
         ("interval-small-in-huge", "Inv == (1..5) \\subseteq (-2000000000..2000000000)", 0),
-        ("subset-fail-filter", "Inv == (SUBSET FailFilter) \\subseteq (SUBSET {})", 75),
-        ("subset-max-set-size", "Inv == (SUBSET ((1..1001) \\X (1..1001))) \\subseteq (SUBSET {})", 75),
-        ("subset-incomparable", "Inv == (SUBSET ({x \\in {1} : TRUE} \\cup {\"a\"})) \\subseteq (SUBSET {})", 75),
-        ("subset-norm-order", "Inv == (SUBSET UnnormA) \\subseteq (SUBSET FailOnEmptyB)", 75),
+        ("subset-fail-filter", "Inv == ~((SUBSET FailFilter) \\subseteq (SUBSET {}))", 0),
+        ("subset-fail-filter-non-subset-rhs", "Inv == (SUBSET FailFilter) \\subseteq { {} }", 75),
+        ("subset-max-set-size", "Inv == ~((SUBSET ((1..1001) \\X (1..1001))) \\subseteq (SUBSET {}))", 0),
+        ("subset-incomparable-eager", "Inv == (SUBSET ({x \\in {1} : TRUE} \\cup {\"a\"})) \\subseteq (SUBSET {})", 75),
+        ("subset-incomparable-lazy", "Inv == ~((SUBSET (SUBSET {1} \\cup {\"a\"})) \\subseteq (SUBSET {}))", 0),
+        ("subset-norm-order", "Inv == ~((SUBSET UnnormA) \\subseteq (SUBSET FailOnEmptyB))", 0),
         ("subset-nested-30-ok", "Inv == (SUBSET (SUBSET (1..30))) \\subseteq (SUBSET (SUBSET (1..31)))", 0),
         ("subset-nested-30-false", "Inv == ~((SUBSET (SUBSET (1..30))) \\subseteq (SUBSET {}))", 0),
         ("subset-nested-prod-30-false", "Inv == ~((SUBSET (SUBSET ((1..5) \\X (1..6)))) \\subseteq (SUBSET {}))", 0),
-        ("subset-nested-overflow", "Inv == (SUBSET (SUBSET (1..31))) \\subseteq (SUBSET (SUBSET (1..31)))", 75),
+        ("subset-nested-31-ok", "Inv == (SUBSET (SUBSET (1..31))) \\subseteq (SUBSET (SUBSET (1..31)))", 0),
+        ("subset-nested-31-non-subset-rhs", "Inv == (SUBSET (SUBSET (1..31))) \\subseteq { {} }", 75),
         ("subset-non-enumerable", "Inv == (SUBSET Int) \\subseteq (SUBSET Int)", 75),
         ("subset-fast-large", "Inv == (SUBSET (1..25)) \\subseteq (SUBSET (1..30))", 0),
     ];
@@ -633,17 +638,23 @@ FailOnEmptyB == {s \in SUBSET {1, 2} : IF s = {} THEN 1 \div 0 = 0 ELSE FALSE}
 
     // State-dependent variants exercise compiled lowering (not constant-folded).
     let dyn_cases: &[(&str, &str, i32)] = &[
-        ("dyn-interval-huge", "Inv == ((-2000000000 + y)..2000000000) \\subseteq (-2000000000..2000000000)", 75),
+        ("dyn-interval-huge", "Inv == ((-2000000000 + y)..2000000000) \\subseteq (-2000000000..2000000000)", 0),
+        ("dyn-interval-huge-false", "Inv == ~(((0 + y)..2147483647) \\subseteq (0..0))", 0),
         ("dyn-interval-small-in-huge", "Inv == ((1 + y)..(5 + y)) \\subseteq (-2000000000..2000000000)", 0),
         (
             "dyn-subset-fail-filter",
-            "Inv == (SUBSET {k \\in SUBSET {y} : IF k = {} THEN TRUE ELSE 1 \\div 0 = 0}) \\subseteq (SUBSET {})",
+            "Inv == ~((SUBSET {k \\in SUBSET {y} : IF k = {} THEN TRUE ELSE 1 \\div 0 = 0}) \\subseteq (SUBSET {}))",
+            0,
+        ),
+        (
+            "dyn-subset-fail-filter-non-subset-rhs",
+            "Inv == (SUBSET {k \\in SUBSET {y} : IF k = {} THEN TRUE ELSE 1 \\div 0 = 0}) \\subseteq { {} }",
             75,
         ),
         (
             "dyn-subset-norm-order",
-            "Inv == (SUBSET ({{y + 2}} \\cup SUBSET {y + 1})) \\subseteq (SUBSET {s \\in SUBSET {y + 1, y + 2} : IF s = {} THEN 1 \\div 0 = 0 ELSE FALSE})",
-            75,
+            "Inv == ~((SUBSET ({{y + 2}} \\cup SUBSET {y + 1})) \\subseteq (SUBSET {s \\in SUBSET {y + 1, y + 2} : IF s = {} THEN 1 \\div 0 = 0 ELSE FALSE}))",
+            0,
         ),
         ("dyn-subset-fast-large", "Inv == (SUBSET ((1 + y)..(25 + y))) \\subseteq (SUBSET (1..30))", 0),
     ];

@@ -1,6 +1,7 @@
-//! Regression tests for `ops::subseteq` (`Interval` 32-bit length bounds and
-//! `SUBSET` base normalization / nested powerset recursion) and `ops::field`
-//! (`LazyFcn` materialization vs. `Value::Record` laziness).
+//! Regression tests for `ops::subseteq` (lazy `IntervalValue` and `SubsetValue`
+//! parity with TLC, nested powerset recursion, fuel-bounded streaming, and
+//! container `isEmpty` / `elements` parity) and `ops::field` (`LazyFcn`
+//! materialization vs. `Value::Record` laziness).
 
 mod common;
 
@@ -33,7 +34,12 @@ impl CustomSet for FailSecond {
     }
 
     fn enumerate(&self) -> tlx_value::Result<Option<Vec<Value>>> {
-        Ok(None)
+        let mut out = Vec::new();
+        self.for_each(&mut |v| {
+            out.push(v);
+            Ok(true)
+        })?;
+        Ok(Some(out))
     }
 
     fn prepare_enumerable(&self, _: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
@@ -46,6 +52,37 @@ impl CustomSet for FailSecond {
         } else {
             Ok(Some(false))
         }
+    }
+}
+
+/// Custom set yielding `prefix` tuples of arity `arity` before failing on the
+/// next step — models a lazy multi-binder comprehension `{<<x, ...>> \in ... : P}`
+/// whose predicate fails after the first matching element.
+#[derive(Debug)]
+struct FailAfterPrefix {
+    prefix: Vec<Value>,
+}
+
+impl CustomSet for FailAfterPrefix {
+    fn contains(&self, v: &Value) -> tlx_value::Result<bool> {
+        Ok(self.prefix.contains(v))
+    }
+
+    fn enumerate(&self) -> tlx_value::Result<Option<Vec<Value>>> {
+        Err(ValueError::new("predicate failed after prefix"))
+    }
+
+    fn prepare_enumerable(&self, _: &Value) -> tlx_value::Result<Option<ops::PreparedEnum>> {
+        Ok(None)
+    }
+
+    fn for_each(&self, f: &mut dyn FnMut(Value) -> tlx_value::Result<bool>) -> tlx_value::Result<Option<bool>> {
+        for v in &self.prefix {
+            if !f(v.clone())? {
+                return Ok(Some(false));
+            }
+        }
+        Err(ValueError::new("predicate failed after prefix"))
     }
 }
 
@@ -72,27 +109,79 @@ impl LazyFcn for FieldLazy {
 
 #[test]
 fn subseteq_interval_and_subset_parity() {
+    let iv_zero_max = ops::interval(0, i32::MAX as i64);
+    let iv_min_max = ops::interval(i32::MIN as i64, i32::MAX as i64);
     let huge = ops::interval(-2_000_000_000, 2_000_000_000);
-    assert!(err_msg(ops::subseteq(&huge, &huge)).contains("32bits"));
-    assert!(err_msg(ops::subseteq(&ops::interval(0, i32::MAX as i64), &ops::interval(-1, i32::MAX as i64))).contains("32bits"));
+    let shifted = ops::interval(-10, i32::MAX as i64 - 10);
+
+    // Interval \subseteq Interval never enforces the 32-bit `IntervalValue.size()` bound.
+    assert!(!ops::subseteq(&iv_zero_max, &ops::interval(0, 0)).unwrap());
+    assert!(ops::subseteq(&iv_zero_max, &ops::interval(-1, i32::MAX as i64)).unwrap());
+    assert!(!tlx_value::fuel::with_fuel(100, || ops::subseteq(&iv_zero_max, &ops::interval(-1, i32::MAX as i64 - 1))).unwrap());
+    assert!(ops::subseteq(&iv_min_max, &iv_min_max).unwrap());
+    assert!(!ops::subseteq(&iv_min_max, &set(vec![int(i32::MIN as i64)])).unwrap());
+    assert!(ops::subseteq(&huge, &huge).unwrap());
+    assert!(ops::subseteq(&ops::interval(1, 0), &ops::interval(5, 6)).unwrap());
+    assert!(ops::subseteq(&ops::interval(i32::MAX as i64, i32::MIN as i64), &Value::empty_set()).unwrap());
+    assert!(ops::subseteq(&ops::interval(1, 0), &int(42)).unwrap());
     assert!(ops::subseteq(&ops::interval(1, 0), &huge).unwrap());
     assert!(ops::subseteq(&ops::interval(1, 5), &huge).unwrap());
     assert!(ops::subseteq(&ops::interval(1, i32::MAX as i64), &ops::interval(0, i32::MAX as i64)).unwrap());
-    assert!(ops::subseteq(&pow(&huge), &pow(&huge)).is_err());
+    assert!(!ops::subseteq(&shifted, &ops::interval(-10, -10)).unwrap());
+    assert!(ops::subseteq(&shifted, &ops::interval(-11, i32::MAX as i64 - 10)).unwrap());
+    assert!(!ops::subseteq(&shifted, &set(vec![int(-10)])).unwrap());
+
+    // Non-set or incomparable RHS still errors on the first streamed element.
+    assert!(ops::subseteq(&iv_zero_max, &set(vec![s("a")])).is_err());
+    assert!(ops::subseteq(&iv_zero_max, &int(42)).is_err());
+
+    // Fuel exhaustion cleanly stops huge interval streaming against infinite RHS.
+    let fuel_err = tlx_value::fuel::with_fuel(100, || ops::subseteq(&iv_zero_max, &lazy(LazySet::Nat))).unwrap_err();
+    assert_eq!(fuel_err.to_string(), tlx_value::fuel::FUEL_EXHAUSTED_MSG);
+
+    // Direct quantifier/materialization enumeration of an overflowing interval still errors.
+    assert!(err_msg(ops::for_each_element(&iv_zero_max, &mut |_| Ok(false))).contains("32bits"));
+    assert!(err_msg(ops::for_each_enumerated(&iv_zero_max, &mut |_| Ok(false))).contains("32bits"));
+
+    // `(SUBSET A) \subseteq (SUBSET B)` delegates lazily to `A \subseteq B`.
+    let empty_pow = pow(&Value::empty_set());
+    let singleton_empty = set(vec![Value::empty_set()]);
+    assert!(ops::subseteq(&pow(&huge), &pow(&huge)).unwrap());
+    assert!(!ops::subseteq(&pow(&iv_zero_max), &pow(&ops::interval(0, 0))).unwrap());
+    assert!(err_msg(ops::subseteq(&pow(&iv_zero_max), &singleton_empty)).contains("32bits"));
 
     let fail_set = lazy(LazySet::Custom(Box::new(FailSecond)));
-    let empty_pow = pow(&Value::empty_set());
-    assert!(err_msg(ops::subseteq(&pow(&fail_set), &empty_pow)).contains("second element fails"));
+    assert!(!ops::subseteq(&pow(&fail_set), &empty_pow).unwrap());
+    assert!(err_msg(ops::subseteq(&pow(&fail_set), &singleton_empty)).contains("second element fails"));
+
+    // Multi-binder (2-tuple and 3-tuple) lazy comprehension bases short-circuit identically.
+    let pair_base = lazy(LazySet::Custom(Box::new(FailAfterPrefix { prefix: vec![tup(vec![int(0), int(1)])] })));
+    let triple_base = lazy(LazySet::Custom(Box::new(FailAfterPrefix { prefix: vec![tup(vec![int(0), int(1), int(2)])] })));
+    assert!(!ops::subseteq(&pow(&pair_base), &empty_pow).unwrap());
+    assert!(!ops::subseteq(&pow(&triple_base), &empty_pow).unwrap());
+    assert!(err_msg(ops::subseteq(&pow(&pair_base), &singleton_empty)).contains("predicate failed after prefix"));
+    assert!(err_msg(ops::subseteq(&pow(&triple_base), &singleton_empty)).contains("predicate failed after prefix"));
+
+    // Large product and incomparable union bases short-circuit on `(SUBSET A) \subseteq (SUBSET {})`,
+    // while non-`SUBSET` RHS still materializes and normalizes `A` via `SubsetValue.elements()`.
     let big_prod = ops::product(vec![ops::interval(1, 1001), ops::interval(1, 1001)]).unwrap();
-    assert!(err_msg(ops::subseteq(&pow(&big_prod), &empty_pow)).contains("too many elements"));
+    assert!(!ops::subseteq(&pow(&big_prod), &empty_pow).unwrap());
+    assert!(err_msg(ops::subseteq(&pow(&big_prod), &singleton_empty)).contains("too many elements"));
     let incomp = lazy(LazySet::Cup(ints(&[1]), set(vec![s("a")])));
-    assert!(ops::subseteq(&pow(&incomp), &empty_pow).is_err());
+    assert!(!ops::subseteq(&pow(&incomp), &empty_pow).unwrap());
+    assert!(ops::subseteq(&pow(&incomp), &singleton_empty).is_err());
 
-    // Unnormalized `{{2}} \cup SUBSET {1}` must normalize to `{}, {1}, {2}` before probing `B`.
-    let unnorm = lazy(LazySet::Cup(set(vec![ints(&[2])]), pow(&ints(&[1]))));
-    assert!(err_msg(ops::subseteq(&pow(&unnorm), &pow(&fail_set))).contains("probed empty set"));
+    // Enumeration order of `A` is preserved without eager normalization: `{{2}} \cup SUBSET {1}`
+    // probes `{2}` first (not `{}`), whereas `SUBSET {1} \cup {{2}}` probes `{}` first.
+    let cup_two_first = lazy(LazySet::Cup(set(vec![ints(&[2])]), pow(&ints(&[1]))));
+    assert!(!ops::subseteq(&pow(&cup_two_first), &pow(&fail_set)).unwrap());
+    let cup_empty_first = lazy(LazySet::Cup(pow(&ints(&[1])), set(vec![ints(&[2])])));
+    assert!(err_msg(ops::subseteq(&pow(&cup_empty_first), &pow(&fail_set))).contains("probed empty set"));
 
+    // Non-enumerable LHS bases still fail on `(SUBSET A) \subseteq (SUBSET B)`.
+    let nat_pow = pow(&lazy(LazySet::Nat));
     let int_pow = pow(&lazy(LazySet::Int));
+    assert!(ops::subseteq(&nat_pow, &nat_pow).is_err());
     assert!(ops::subseteq(&int_pow, &int_pow).is_err());
 
     let t0 = Instant::now();
@@ -100,51 +189,72 @@ fn subseteq_interval_and_subset_parity() {
     assert!(t0.elapsed() < Duration::from_millis(100));
 }
 
-/// Nested powersets over already-normalized sets or intervals recurse without
-/// allocating `2^|inner|` subsets while still enforcing the 32-bit overflow
-/// boundary on the inner powerset. Bounded fuel guarantees a regression fails
-/// immediately rather than exhausting memory.
+/// Nested powersets delegate recursively without allocating or sizing intermediate
+/// powerset layers when both operands are `SUBSET`, while non-`SUBSET` RHS still
+/// falls through to `SubsetValue.elements()` (enforcing base materialization and
+/// 32-bit overflow on inner powersets).
 #[test]
-fn subseteq_nested_powerset_bounded_fuel_and_overflow() {
+fn subseteq_nested_powerset_and_huge_interval_containers() {
+    let iv_zero_max = ops::interval(0, i32::MAX as i64);
+    let empty_pow = pow(&Value::empty_set());
+    let singleton_empty = set(vec![Value::empty_set()]);
+
+    // Nested powersets over huge and >30-element bases delegate without overflow.
+    assert!(!tlx_value::fuel::with_fuel(1_000, || ops::subseteq(&pow(&pow(&iv_zero_max)), &pow(&pow(&ops::interval(0, 0))))).unwrap());
+    assert!(
+        tlx_value::fuel::with_fuel(1_000, || ops::subseteq(&pow(&pow(&ops::interval(1, 40))), &pow(&pow(&ops::interval(1, 40))))).unwrap()
+    );
+
     let nested30 = pow(&pow(&ops::interval(1, 30)));
     let nested31 = pow(&pow(&ops::interval(1, 31)));
-    let empty_pow = pow(&Value::empty_set());
-
     assert!(tlx_value::fuel::with_fuel(1_000, || ops::subseteq(&nested30, &nested31)).unwrap());
     assert!(!tlx_value::fuel::with_fuel(1_000, || ops::subseteq(&nested30, &empty_pow)).unwrap());
-    assert!(err_msg(ops::subseteq(&nested31, &nested31)).starts_with("Overflow"));
-    assert!(err_msg(ops::subseteq(&nested31, &empty_pow)).starts_with("Overflow"));
+    assert!(tlx_value::fuel::with_fuel(1_000, || ops::subseteq(&nested31, &nested31)).unwrap());
+    assert!(!tlx_value::fuel::with_fuel(1_000, || ops::subseteq(&nested31, &empty_pow)).unwrap());
+    assert!(!ops::subseteq(&pow(&ops::interval(1, 31)), &singleton_empty).unwrap());
+    assert!(err_msg(ops::subseteq(&nested31, &singleton_empty)).starts_with("Overflow"));
 
-    // Eager `Value::Set` inner bases of size 30 vs 31 obey the same boundary.
-    let s30 = set((1..=30).map(int).collect());
+    // Eager `Value::Set` inner bases and 3-level nesting obey the same delegation rule.
     let s31 = set((1..=31).map(int).collect());
-    assert!(tlx_value::fuel::with_fuel(1_000, || ops::subseteq(&pow(&pow(&s30)), &pow(&pow(&s31)))).unwrap());
-    assert!(err_msg(ops::subseteq(&pow(&pow(&s31)), &pow(&pow(&s31)))).starts_with("Overflow"));
+    assert!(tlx_value::fuel::with_fuel(1_000, || ops::subseteq(&pow(&pow(&s31)), &pow(&pow(&s31)))).unwrap());
+    assert!(err_msg(ops::subseteq(&pow(&pow(&s31)), &singleton_empty)).starts_with("Overflow"));
 
-    // Three-level nesting: `2^4 = 16 < 31` succeeds under tight fuel; `2^5 = 32 >= 31` overflows.
-    let deep4 = pow(&pow(&pow(&ops::interval(1, 4))));
     let deep5 = pow(&pow(&pow(&ops::interval(1, 5))));
-    assert!(tlx_value::fuel::with_fuel(1_000, || ops::subseteq(&deep4, &deep5)).unwrap());
-    assert!(err_msg(ops::subseteq(&deep5, &deep5)).starts_with("Overflow"));
+    assert!(tlx_value::fuel::with_fuel(1_000, || ops::subseteq(&deep5, &deep5)).unwrap());
+    assert!(err_msg(ops::subseteq(&deep5, &singleton_empty)).starts_with("Overflow"));
 
-    // Cartesian-product lazy base of 30 elements (`(1..5) \X (1..6)`): only the
-    // 30 base tuples are normalized and stored, never `2^30` subsets.
-    let prod30 = ops::product(vec![ops::interval(1, 5), ops::interval(1, 6)]).unwrap();
-    let prod36 = ops::product(vec![ops::interval(1, 6), ops::interval(1, 6)]).unwrap();
-    assert!(!tlx_value::fuel::with_fuel(10_000, || ops::subseteq(&pow(&pow(&prod30)), &empty_pow)).unwrap());
-    assert!(tlx_value::fuel::with_fuel(10_000, || ops::subseteq(&pow(&pow(&prod30)), &pow(&pow(&prod36)))).unwrap());
-    assert!(err_msg(ops::subseteq(&pow(&pow(&prod36)), &empty_pow)).starts_with("Overflow"));
-
-    // Compositional overflow (`(1..1001) \X (1..1001)` inside nested `SUBSET`)
-    // fails with `Overflow` before enumerating the product.
+    // Product and fallible lazy bases inside nested `SUBSET`:
+    // matching `SUBSET` depth delegates lazily; mismatching depth enumerates the inner `SUBSET`.
     let big_prod = ops::product(vec![ops::interval(1, 1001), ops::interval(1, 1001)]).unwrap();
-    assert!(err_msg(tlx_value::fuel::with_fuel(1_000, || ops::subseteq(&pow(&pow(&big_prod)), &empty_pow))).starts_with("Overflow"));
+    assert!(!tlx_value::fuel::with_fuel(1_000, || ops::subseteq(&pow(&pow(&big_prod)), &pow(&empty_pow))).unwrap());
+    assert!(err_msg(ops::subseteq(&pow(&pow(&big_prod)), &empty_pow)).contains("too many elements"));
 
-    // A nested powerset over a fallible lazy base still surfaces the base error,
-    // and over a non-enumerable base still fails as non-enumerable.
     let fail_set = lazy(LazySet::Custom(Box::new(FailSecond)));
+    assert!(!ops::subseteq(&pow(&pow(&fail_set)), &pow(&empty_pow)).unwrap());
     assert!(err_msg(ops::subseteq(&pow(&pow(&fail_set)), &empty_pow)).contains("second element fails"));
     assert!(ops::subseteq(&pow(&pow(&lazy(LazySet::Int))), &empty_pow).is_err());
+
+    // Lazy containers wrapping huge intervals match TLC's `elements()` vs `isEmpty()` split:
+    // - `UNION {0..2147483647}` calls `IntervalValue.elements()` (no 32-bit size error).
+    let union_huge = ops::big_union(&set(vec![iv_zero_max.clone()])).unwrap();
+    assert!(!ops::subseteq(&union_huge, &ops::interval(0, 0)).unwrap());
+    // - `Product`, `RecordSet`, `FcnSet` call `isEmpty()` left-to-right (32-bit error on huge interval
+    //   unless short-circuited by an earlier empty component / empty domain).
+    let prod_huge = ops::product(vec![iv_zero_max.clone(), ints(&[0])]).unwrap();
+    assert!(err_msg(ops::subseteq(&prod_huge, &Value::empty_set())).contains("32bits"));
+    let prod_huge_then_empty = ops::product(vec![iv_zero_max.clone(), Value::empty_set()]).unwrap();
+    assert!(err_msg(ops::subseteq(&prod_huge_then_empty, &Value::empty_set())).contains("32bits"));
+    let prod_empty_then_huge = ops::product(vec![Value::empty_set(), iv_zero_max.clone()]).unwrap();
+    assert!(ops::subseteq(&prod_empty_then_huge, &Value::empty_set()).unwrap());
+    let rcd_huge = ops::record_set(vec![(Sym::new("a"), iv_zero_max.clone())]).unwrap();
+    assert!(err_msg(ops::subseteq(&rcd_huge, &Value::empty_set())).contains("32bits"));
+    let fcn_range_huge = ops::fcn_set(&ints(&[1]), &iv_zero_max).unwrap();
+    assert!(err_msg(ops::subseteq(&fcn_range_huge, &Value::empty_set())).contains("32bits"));
+    let fcn_empty_dom_huge = ops::fcn_set(&Value::empty_set(), &iv_zero_max).unwrap();
+    assert!(!ops::subseteq(&fcn_empty_dom_huge, &Value::empty_set()).unwrap());
+    // - `IntervalValue.cup` calls `this.size() == 0` up front regardless of operand order.
+    assert!(err_msg(ops::union(&iv_zero_max, &pow(&ints(&[0])))).contains("32bits"));
+    assert!(err_msg(ops::union(&pow(&ints(&[0])), &iv_zero_max)).contains("32bits"));
 }
 
 #[test]
