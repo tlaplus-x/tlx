@@ -27,8 +27,8 @@ overwrite the results here. Then runs the suites of the tier in order:
   spectest-jit-paranoid x     x     TLX_JIT=1 TLX_PARANOID=1 scripts/spectest.py --extra=-compile (JIT only)
   spectest-c                  x     TLX_JIT=0 TLX_PRERUN_REUSE=0 scripts/spectest.py --extra=-compile
                                     (C only; never the pre-run's interpreter result)
-  spectest-compile-w8         x     scripts/spectest.py --extra="-compile -workers 8" (verdicts and
-                                    names; counts only for success)
+  spectest-compile-w8         x     TLX_PROBE_MS=0 scripts/spectest.py --extra="-compile -workers 8"
+                                    (verdicts and names; counts only for success)
   corpus-compile        q     x     scripts/difftest.py --extra=-compile
   corpus-interp         q     x     scripts/difftest.py (interpreter; --timeout 300 in full)
   corpus-compile-w8           x     scripts/difftest.py --extra=-compile --workers 8 (-j N-1)
@@ -178,7 +178,7 @@ SUITES = [
     ("spectest-paranoid", "qf", "spec", ["--extra=-compile"], {"TLX_PARANOID": "1"}),
     ("spectest-jit-paranoid", "qf", "spec", ["--extra=-compile"], {"TLX_JIT": "1", "TLX_PARANOID": "1"}),
     ("spectest-c", "f", "spec", ["--extra=-compile"], {"TLX_JIT": "0", "TLX_PRERUN_REUSE": "0"}),
-    ("spectest-compile-w8", "f", "spec", ["--extra=-compile -workers 8"], {}),
+    ("spectest-compile-w8", "f", "spec", ["--extra=-compile -workers 8"], {"TLX_PROBE_MS": "0"}),
     ("corpus-compile", "qf", "corpus", ["--extra=-compile", "--tag=-compile"], {}),
     ("corpus-interp", "qf", "corpus", [], {}),
     # The default mode (no -tlc) compared with TLC by verdict (docs/reductions.md §1.2).

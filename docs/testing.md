@@ -61,7 +61,8 @@ interpreter (`-interp`), compiled with default tiering, paranoid compiled (`TLX_
 tier), paranoid JIT compiled (`TLX_JIT=1 TLX_PARANOID=1`, Cranelift codegen), C-only without
 pre-run reuse (`TLX_JIT=0 TLX_PRERUN_REUSE=0 TLX_NATIVE_SYNC=1`, run after the paranoid suite has
 built the C libraries into the shared cache, which the synchronous load then reuses), multi-worker
-compiled (`-compile -workers 8`), and default mode
+compiled (`-compile -workers 8`, with `TLX_PROBE_MS=0`: the interpreter probe runs on one worker and
+would be the whole run of most cases), and default mode
 (`--default-mode`, automatic symmetry with its Lean certificates written to an isolated
 `TLX_PROOF_DIR`). Each mode writes its own report under `target/ci/`, uploaded with the run.
 Retention is best-effort evidence collection: an upload failure is reported by its step but does
