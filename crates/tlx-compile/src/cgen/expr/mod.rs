@@ -9,7 +9,7 @@ use tlx_layout::layout::{bitset_universe, MapDims};
 use tlx_layout::scalar::{TAG_BITS, TAG_BOOL, TAG_INT, TAG_MASK};
 use tlx_layout::Shape;
 
-use super::{no, temp, CGen, Unsupported, R};
+use super::{no, temp, CGen, Unsupported, CI64, R};
 use crate::enc::mixed::RegionCtx;
 use crate::ir::visit::EncodedFamily;
 use crate::ir::*;
@@ -54,8 +54,9 @@ impl CGen<'_> {
             (Ty::Int, Shape::Int { lo, hi }) => {
                 let v = self.expr(e)?;
                 let b = self.buf(1)?;
+                let (lo, hi) = (CI64(lo), CI64(hi));
                 Ok(format!(
-                    "({{ int64_t v_ = {v}; if (v_ < {lo}LL || v_ > {hi}LL) return TLX_ERR; {b}[0] = (uint64_t)(v_ - ({lo}LL)); {b}; }})"
+                    "({{ int64_t v_ = {v}; if (v_ < {lo} || v_ > {hi}) return TLX_ERR; {b}[0] = (uint64_t)v_ - (uint64_t){lo}; {b}; }})"
                 ))
             }
             (Ty::Bool, Shape::Bool) => {
@@ -69,7 +70,10 @@ impl CGen<'_> {
                 let v = self.expr(e)?;
                 let n = self.words(sid);
                 let b = self.buf(n)?;
-                Ok(format!("({{ int64_t v_ = {v}; if (v_ < {lo}LL || v_ > {hi}LL) return TLX_ERR; memset({b}, 0, {n} * 8); {b}[0] = {k}; {b}[1] = (uint64_t)(v_ - ({lo}LL)); {b}; }})"))
+                let (lo, hi) = (CI64(lo), CI64(hi));
+                Ok(format!(
+                    "({{ int64_t v_ = {v}; if (v_ < {lo} || v_ > {hi}) return TLX_ERR; memset({b}, 0, {n} * 8); {b}[0] = {k}; {b}[1] = (uint64_t)v_ - (uint64_t){lo}; {b}; }})"
+                ))
             }
             // The host encodes it.
             _ if self.mixing => self.region_at(&Expr::new(Ty::Enc(sid), ExprKind::Convert(e.clone())), crate::native_plan::site(e, true)),
@@ -103,7 +107,7 @@ impl CGen<'_> {
         Ok(match &*e.kind {
             ExprKind::Const(v) => match (e.ty, v) {
                 (Ty::Bool, tlx_value::Value::Bool(b)) => (if *b { "1" } else { "0" }).to_string(),
-                (Ty::Int, tlx_value::Value::Int(i)) => format!("({i}LL)"),
+                (Ty::Int, tlx_value::Value::Int(i)) => CI64(*i).to_string(),
                 (Ty::Enc(sid), v) => {
                     let w = encode_const_words(self.ty, sid, v).map_err(|m| Unsupported(m.into()))?;
                     self.static_words(&w)
@@ -232,10 +236,13 @@ impl CGen<'_> {
             },
             ExprKind::Convert(x) => match (x.ty, e.ty) {
                 (Ty::Enc(sid), Ty::Int) => match self.ty.shape(sid) {
-                    Shape::Int { lo, .. } => match self.packed_var_bget(x) {
-                        Some(r) => format!("((int64_t)({r}) + ({lo}LL))"),
-                        None => format!("((int64_t)({})[0] + ({lo}LL))", self.expr(x)?),
-                    },
+                    Shape::Int { lo, .. } => {
+                        let lo = CI64(*lo);
+                        match self.packed_var_bget(x) {
+                            Some(r) => format!("((int64_t)((uint64_t)({r}) + (uint64_t){lo}))"),
+                            None => format!("((int64_t)((uint64_t)({})[0] + (uint64_t){lo}))", self.expr(x)?),
+                        }
+                    }
                     Shape::Dyn => {
                         let k = self.fresh();
                         let h = format!("({})[0]", self.expr(x)?);
@@ -373,7 +380,14 @@ impl CGen<'_> {
         match map {
             IndexMap::IntRange { lo, n } => {
                 let a = self.int_expr(arg)?;
-                Ok(format!("({{ int64_t a_ = {a} - ({lo}LL); if (a_ < 0 || a_ >= {n}) {{ {miss} }} a_; }})"))
+                if *n == 0 {
+                    return Ok(format!("({{ (void)({a}); int64_t a_ = 0; {miss} a_; }})"));
+                }
+                let hi = lo.saturating_add(i64::from(*n - 1));
+                let (lo_c, hi_c) = (CI64(*lo), CI64(hi));
+                Ok(format!(
+                    "({{ int64_t k_ = {a}; int64_t a_; if (k_ < {lo_c} || k_ > {hi_c}) {{ {miss} }} else {{ a_ = (int64_t)((uint64_t)k_ - (uint64_t){lo_c}); }} a_; }})"
+                ))
             }
             IndexMap::Table(t) => {
                 let Ty::Enc(_) = arg.ty else { return no("boxed function argument") };

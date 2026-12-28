@@ -9,6 +9,7 @@ mod action_let_setmode;
 mod action_templates;
 mod atom_equality;
 mod bags;
+mod cgen_i64_bounds;
 mod composition;
 mod const_op_peel_and_multi_union;
 mod const_product_lowering;
@@ -76,6 +77,7 @@ fn all_test_files_registered() {
         "action_templates",
         "atom_equality",
         "bags",
+        "cgen_i64_bounds",
         "composition",
         "const_op_peel_and_multi_union",
         "const_product_lowering",

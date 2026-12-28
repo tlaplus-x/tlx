@@ -319,7 +319,7 @@ fn set_family_c_keeps_the_guards() {
         unions.contains("if (d_ < 0) return TLX_ERR;") && unions.contains("(uint64_t)d_ >> 16"),
         "UnionField has no wrong-arm error or bitfield descriptor read"
     );
-    assert!(unions.contains("(int64_t)v_ + "), "UnionFieldInt does not add its low word");
+    assert!(unions.contains("(int64_t)(v_ + (uint64_t)"), "UnionFieldInt does not add its low word");
     assert!(unions.contains("static const int64_t"), "UnionFieldInt has no low-word table");
     assert!(unions.contains("(int64_t)("), "Rank is not the first word read inline");
 

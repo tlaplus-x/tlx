@@ -27,6 +27,9 @@ mod expr;
 mod region;
 mod stmt;
 
+#[cfg(test)]
+mod cgen_i64_tests;
+
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -126,6 +129,25 @@ pub struct CGen<'a> {
 /// C name of an IR temporary.
 fn temp(t: Temp) -> String {
     format!("t{t}")
+}
+
+/// Format a signed 64-bit integer as a C expression with signed 64-bit type.
+///
+/// In C99/C11 (§6.4.4.1), decimal literal `9223372036854775808LL` exceeds
+/// `LLONG_MAX` and promotes to `unsigned long long` (`uint64_t`), giving
+/// `-9223372036854775808LL` unsigned type. Emit `INT64_MIN` for `i64::MIN`,
+/// `({v}LL)` for other negative values, and `{v}LL` for non-negative values.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CI64(pub(super) i64);
+
+impl std::fmt::Display for CI64 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            i64::MIN => f.write_str("INT64_MIN"),
+            v if v < 0 => write!(f, "({v}LL)"),
+            v => write!(f, "{v}LL"),
+        }
+    }
 }
 
 impl<'a> CGen<'a> {

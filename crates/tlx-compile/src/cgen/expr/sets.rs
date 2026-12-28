@@ -4,7 +4,7 @@
 
 use tlx_layout::Shape;
 
-use super::super::{no, CGen, Unsupported, R};
+use super::super::{no, CGen, Unsupported, CI64, R};
 use crate::ir::encoding::{RecodeTable, UnionArms, UNION_DESC_BIT_SHIFT, UNION_DESC_FIELD_MASK, UNION_DESC_MISSING, UNION_DESC_WORD_SHIFT};
 use crate::ir::*;
 use crate::native_plan::{union_field_descs, union_field_int_descs, UnionFieldDescs};
@@ -201,7 +201,7 @@ impl CGen<'_> {
                 ))
             }
             UnionFieldDescs::Packed(descs) => {
-                let items: Vec<String> = descs.iter().map(|d| format!("{d}LL")).collect();
+                let items: Vec<String> = descs.iter().map(|&d| CI64(d).to_string()).collect();
                 let tbl = self.static_array("uo", "int64_t", &items, "-1");
                 let b = self.expr(base)?;
                 let buf = self.buf(1)?;
@@ -216,14 +216,14 @@ impl CGen<'_> {
 
     fn cgen_union_field_int(&mut self, base: &Expr, entries: &[Option<(FieldLoc, i64)>]) -> R<String> {
         let (descs, los) = union_field_int_descs(entries).map_err(|m| Unsupported(m.into()))?;
-        let desc_items: Vec<String> = descs.iter().map(|d| format!("{d}LL")).collect();
-        let lo_items: Vec<String> = los.iter().map(|l| format!("{l}LL")).collect();
+        let desc_items: Vec<String> = descs.iter().map(|&d| CI64(d).to_string()).collect();
+        let lo_items: Vec<String> = los.iter().map(|&l| CI64(l).to_string()).collect();
         let to = self.static_array("ufo", "int64_t", &desc_items, "-1");
         let tl = self.static_array("ufl", "int64_t", &lo_items, "0");
         let b = self.expr(base)?;
         let extract = c_union_scalar_extract("u_", "d_");
         Ok(format!(
-            "({{ const uint64_t *u_ = {b}; int64_t d_ = u_[0] < {} ? {to}[u_[0]] : {UNION_DESC_MISSING}; if (d_ < 0) return TLX_ERR; uint64_t v_ = {extract}; (int64_t)v_ + {tl}[u_[0]]; }})",
+            "({{ const uint64_t *u_ = {b}; int64_t d_ = u_[0] < {} ? {to}[u_[0]] : {UNION_DESC_MISSING}; if (d_ < 0) return TLX_ERR; uint64_t v_ = {extract}; (int64_t)(v_ + (uint64_t){tl}[u_[0]]); }})",
             desc_items.len()
         ))
     }
