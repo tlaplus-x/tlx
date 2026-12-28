@@ -308,19 +308,12 @@ fn effectful_if_and_quant_bounds_preserve_effects_and_pure_siblings_fold() {
 #[test]
 fn parameterized_temporal_ops_param_const_and_spec_assumptions_match_tlc() {
     let pass_cases: &[(&str, &str, &str)] = &[
-        ("always_of", "AlwaysOf(P) == []P", "AlwaysOf(<>(x = 0))"),
+        ("always_of_ho", "AlwaysOf(P(_)) == []P(0)\nEv(k) == <>(x = k)", "AlwaysOf(Ev)"),
         ("always_act", "AlwaysAct(A) == []<>A", "AlwaysAct(x' = x)"),
-        ("leads_fold", "Leads(P, Q) == P ~> Q", r"Leads(\E q \in {} : x = q, Head(<<>>) = x)"),
-        ("apply_param_always", "AlwaysOf(P) == []P\nApply(Op(_), arg) == Op(arg)", "Apply(AlwaysOf, <>(x = 0))"),
+        ("apply_param_always_ho", "Ev(k) == <>(x = k)\nApply(Op(_), k) == []Op(k)", "Apply(Ev, 0)"),
         ("apply_param_act", "AlwaysAct(A) == []<>A\nApply(Op(_), arg) == Op(arg)", "Apply(AlwaysAct, x' = x)"),
         ("apply_lambda_act", "Apply(Op(_), arg) == Op(arg)", "Apply(LAMBDA p : []<>p, x' = x)"),
-        (
-            "apply2_param_leads",
-            "Leads(P, Q) == P ~> Q\nApply2(Op(_, _), a, b) == Op(a, b)",
-            r"Apply2(Leads, \E q \in {} : x = q, Head(<<>>) = x)",
-        ),
-        ("apply2_builtin_leads", "Apply2(Op(_, _), a, b) == Op(a, b)", r"Apply2(~>, \E q \in {} : x = q, Head(<<>>) = x)"),
-        ("let_capture_temp", "WrapLet(P) == LET Q == []P IN Q", "WrapLet(<>(x = 0))"),
+        ("let_capture_temp_ho", "WrapLet(P(_)) == LET Q == []P(0) IN Q\nEv(k) == <>(x = k)", "WrapLet(Ev)"),
         ("let_capture_act", "WrapLetAct(A) == LET Q == A IN []<>Q", "WrapLetAct(x' = x)"),
     ];
     for &(label, extra, prop) in pass_cases {
@@ -329,10 +322,40 @@ fn parameterized_temporal_ops_param_const_and_spec_assumptions_match_tlc() {
         assert_modes(label, &dir, 0, "Model checking completed. No error has been found.");
     }
 
+    // 0-ary call-by-name temporal `LazyValue` arguments inside temporal operators
+    // are rejected at startup (exit 75, matching TLC `Liveness.astToLiveAppl`).
+    let reject_lazy_temp_cases: &[(&str, &str, &str)] = &[
+        ("always_of_lazy_temp", "AlwaysOf(P) == []P", "AlwaysOf(<>(x = 0))"),
+        ("apply_param_always_lazy_temp", "AlwaysOf(P) == []P\nApply(Op(_), arg) == Op(arg)", "Apply(AlwaysOf, <>(x = 0))"),
+        ("let_capture_lazy_temp", "WrapLet(P) == LET Q == []P IN Q", "WrapLet(<>(x = 0))"),
+    ];
+    for &(label, extra, prop) in reject_lazy_temp_cases {
+        let (tla, cfg) = spec(extra, "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-param-rej-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 75, "TLC cannot handle the temporal formula");
+    }
+
+    // 0-ary call-by-name level-1 `LazyValue` arguments stay monolithic `StateAtom`s
+    // (no empty-`\E` fold inside the thunk), so `Head(<<>>)` fails at runtime (exit 255).
+    let lazy_state_head_cases: &[(&str, &str, &str)] = &[
+        ("leads_lazy_state", "Leads(P, Q) == P ~> Q", r"Leads(\E q \in {} : x = q, Head(<<>>) = x)"),
+        (
+            "apply2_param_leads_lazy_state",
+            "Leads(P, Q) == P ~> Q\nApply2(Op(_, _), a, b) == Op(a, b)",
+            r"Apply2(Leads, \E q \in {} : x = q, Head(<<>>) = x)",
+        ),
+        ("apply2_builtin_leads_lazy_state", "Apply2(Op(_, _), a, b) == Op(a, b)", r"Apply2(~>, \E q \in {} : x = q, Head(<<>>) = x)"),
+    ];
+    for &(label, extra, prop) in lazy_state_head_cases {
+        let (tla, cfg) = spec(extra, "x = 0", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lco-param-head-{label}"), &tla, cfg);
+        assert_modes(label, &dir, 255, "Head");
+    }
+
     // Violated negative controls prove parameterized temporal properties are checked, not dropped.
     for &(label, extra, prop) in &[
-        ("always_of_violated", "AlwaysOf(P) == []P", "AlwaysOf(<>(x = 1))"),
-        ("apply_param_violated", "AlwaysOf(P) == []P\nApply(Op(_), arg) == Op(arg)", "Apply(AlwaysOf, <>(x = 1))"),
+        ("always_of_ho_violated", "AlwaysOf(P(_)) == []P(1)\nEv(k) == <>(x = k)", "AlwaysOf(Ev)"),
+        ("apply_param_ho_violated", "Ev(k) == <>(x = k)\nApply(Op(_), k) == []Op(k)", "Apply(Ev, 1)"),
     ] {
         let (tla, cfg) = spec(extra, "x = 0", prop);
         let dir = tlx_testkit::TempDir::with_spec(&format!("lco-param-fail-{label}"), &tla, cfg);
@@ -343,7 +366,7 @@ fn parameterized_temporal_ops_param_const_and_spec_assumptions_match_tlc() {
     for &(label, target, prop, expected_code, expected_text) in &[
         ("const_op_state", "TemporalOp", "C(x = 0)", 0, "Model checking completed. No error has been found."),
         ("const_op_act", "TemporalAct", "C(x = 0)", 0, "Model checking completed. No error has been found."),
-        ("const_op_nested", "TemporalOp", "C(<>(x = 0))", 0, "Model checking completed. No error has been found."),
+        ("const_op_nested_lazy_temp", "TemporalOp", "C(<>(x = 0))", 75, "TLC cannot handle the temporal formula"),
         ("const_op_violated", "TemporalOp", "C(x = 1)", 13, "Temporal property Prop was violated."),
     ] {
         let tla = format!(
@@ -408,17 +431,22 @@ fn action_level_compounds_collapse_to_single_atom_and_check_const_subformulas() 
         assert_modes(label, &dir, 0, "Model checking completed. No error has been found.");
     }
 
-    // 3. Action-level `IF`, propositional compounds, and `Local` thunks check constant subformulas at startup (exit 75).
+    // 3. Action-level `IF`, propositional compounds, and level-0 `Local` thunks check constant subformulas at startup (exit 75),
+    //    while level-1 `Local` thunks are NOT descended into (matching TLC's `Liveness.astToLiveAppl`).
     let startup_div0_cases: &[(&str, &str, &str)] = &[
         ("act_if_const_err", "", r"[]<>(LET d == 0 IN (IF x' = 1 THEN (1 \div 0 = 1) ELSE TRUE))"),
         ("act_or_const_err", "", r"[]<>(LET d == 0 IN ((1 \div 0 = 1) \/ (x' = 1)))"),
-        ("act_local_const_err", "ActAnd(A, B) == []<>(LET d == 0 IN (A /\\ B))", r"ActAnd(x' = 1, (1 \div 0 = 1) /\ (x = 0))"),
+        ("act_local_const_pure", "ActAnd(A, B) == []<>(LET d == 0 IN (A /\\ B))", r"ActAnd(x' = 1, 1 \div 0 = 1)"),
     ];
     for &(label, extra, prop) in startup_div0_cases {
         let (tla, cfg) = spec(extra, r"x \in {}", prop);
         let dir = tlx_testkit::TempDir::with_spec(&format!("lco-act-start-{label}"), &tla, cfg);
         assert_modes(label, &dir, 75, "\\div");
     }
+    let (tla_lazy_st, cfg_lazy_st) =
+        spec("ActAnd(A, B) == []<>(LET d == 0 IN (A /\\ B))", r"x \in {}", r"ActAnd(x' = 1, (1 \div 0 = 1) /\ (x = 0))");
+    let dir_lazy_st = tlx_testkit::TempDir::with_spec("lco-act-start-lazy-state", &tla_lazy_st, cfg_lazy_st);
+    assert_modes("act_local_lazy_state_no_startup_err", &dir_lazy_st, 0, "Model checking completed. No error has been found.");
 }
 
 #[test]
@@ -493,20 +521,17 @@ fn temporal_case_rejected_at_startup_and_huge_quantifiers_capped() {
     let dir_dag = tlx_testkit::TempDir::with_spec("lco-dag-inv", &dag_tla, "INIT Init\nNEXT Next\nPROPERTY Big\n");
     assert_modes("dag_inv_violation", &dir_dag, 12, "Invariant B16 is violated.");
 
-    // 5. Exponential by-name thunk duplication fails deterministically in < 1s without OOM,
+    // 5. Exponential temporal DAG duplication fails deterministically in < 1s without OOM,
     //    while a small passing control succeeds across all 5 modes.
-    let nest = |depth: usize, leaf: &str| {
-        let mut s = leaf.to_string();
-        for _ in 0..depth {
-            s = format!("D({s})");
-        }
-        s
-    };
-    let (tla_small, cfg_small) = spec("D(p) == p \\/ p", "x = 0", &format!("<>{}", nest(4, "<>(x = 0)")));
+    let mut dup_defs = String::from("D0 == <>(x = 0)\n");
+    for i in 1..=25 {
+        dup_defs.push_str(&format!("D{i} == D{} \\/ D{}\n", i - 1, i - 1));
+    }
+    let (tla_small, cfg_small) = spec(&dup_defs, "x = 0", "<>D4");
     let dir_small = tlx_testkit::TempDir::with_spec("lco-dup-small", &tla_small, cfg_small);
     assert_modes("dup_small_control", &dir_small, 0, "Model checking completed. No error has been found.");
 
-    let (tla_dup25, cfg_dup25) = spec("D(p) == p \\/ p", "x = 0", &format!("<>{}", nest(25, "<>(x = 1)")));
+    let (tla_dup25, cfg_dup25) = spec(&dup_defs, "x = 0", "<>D25");
     let dir_dup25 = tlx_testkit::TempDir::with_spec("lco-dup-25", &tla_dup25, cfg_dup25);
     for &(mode, args, envs) in MODES {
         let start = std::time::Instant::now();
@@ -630,8 +655,8 @@ fn temporal_equiv_and_non_pem_action_forms_rejected_at_startup() {
         ("ev_box_act_and_ev_st", "", "<>([]([x' = x]_x) /\\ <>(x = 0))"),
         ("ae_st_and_ev_act", "", "[]<>((x = 0) /\\ <><<x' = x>>_x)"),
         ("merged_ae_act_and_temp", "", "~([]<><<x' = x>>_x \\/ []<>([] (x = 0)))"),
-        // Syntactic perturbations: operator indirection, LET, IF TRUE, 2 variables.
-        ("leadsto_op_wrap", "Leads(A, B) == A ~> B", "Leads(SF_x(x' = x), x = 0)"),
+        // Syntactic perturbations: higher-order operator indirection, LET, IF TRUE, 2 variables.
+        ("leadsto_ho_wrap", "Leads(A(_), B) == A(0) ~> B\nSF0(k) == SF_x(x' = x)", "Leads(SF0, x = 0)"),
         ("let_wrap_ev_act", "", "LET P == <><<x' = x>>_x IN P"),
         ("if_true_wrap_box_box", "", "IF TRUE THEN []([]([x' = x]_x)) ELSE TRUE"),
     ];
@@ -642,6 +667,14 @@ fn temporal_equiv_and_non_pem_action_forms_rejected_at_startup() {
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n";
         let dir = tlx_testkit::TempDir::with_spec(&format!("lco-actform-{label}"), &tla, cfg);
         assert_all(label, &dir, 75, wrong_action);
+    }
+
+    // 0-ary `Leads(SF_x(x' = x), x = 0)` passes a temporal argument to a 0-ary formal
+    // parameter and rejects with TLC error 2213 at startup (before invariant checks).
+    {
+        let tla = "---- MODULE M ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == UNCHANGED <<x, y>>\nInv == x # 0\nLeads(A, B) == A ~> B\nProp == Leads(SF_x(x' = x), x = 0)\n====\n";
+        let dir = tlx_testkit::TempDir::with_spec("lco-actform-leadsto-0ary", tla, "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\n");
+        assert_all("leadsto_0ary_lazy_temp", &dir, 75, bad_formula);
     }
 
     // 2. Temporal `<=>` fails at startup before tautology/invariant checks (including operator/LET/IF wrappers).

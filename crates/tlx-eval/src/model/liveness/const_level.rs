@@ -73,6 +73,43 @@ pub(super) fn eval_const_if_cond(ip: &Arc<Interp>, cond: &Expr, env: &Env) -> ER
     Ok(ip.without_effects(|| ip.eval_bool(cond, env, &Ctx::NONE)).ok())
 }
 
+/// `Liveness.astToLiveAppl` visits propositional children under `/\`, `\/`,
+/// `~`, `=>`, `LET`, and `IF` before collapsing a state- or action-level
+/// formula into one `LNStateAST` / `LNAction`, so a constant boolean child
+/// there can fail at startup even when no initial state exists. `<=>`
+/// (`OPCODE_equiv`) is not in TLC's propositional switch, and 0-ary
+/// call-by-name `Local` thunks (`LazyValue`) collapse directly by level
+/// without recursing `astToLiveAppl` into their body. Do not descend into
+/// `Local` thunks, `<=>`, `CASE`, `CHOOSE`, or operator calls.
+pub(super) fn check_constant_subformulas(ip: &Arc<Interp>, e: &Expr, env: &Env, depth: u32) -> EResult<()> {
+    if depth >= MAX_EXPANSION_DEPTH || tlx_base::stack::low() {
+        return Err(crate::depth::error(e.span));
+    }
+    if try_is_action_free_in(ip, e, env)? && liveness_is_constant_in(ip, e, env)? {
+        ip.eval_bool(e, env, &Ctx::NONE)?;
+        return Ok(());
+    }
+    match &*e.kind {
+        ExprKind::And(xs) | ExprKind::Or(xs) | ExprKind::Builtin { op: B::Not | B::Implies, args: xs } => {
+            for x in xs {
+                check_constant_subformulas(ip, x, env, depth)?;
+            }
+        }
+        ExprKind::Let { body, .. } => check_constant_subformulas(ip, body, env, depth)?,
+        ExprKind::If { cond, then, els } => {
+            if let Some(b) = eval_const_if_cond(ip, cond, env)? {
+                check_constant_subformulas(ip, if b { then } else { els }, env, depth)?;
+            } else {
+                for x in [cond, then, els] {
+                    check_constant_subformulas(ip, x, env, depth)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 struct ConstChecker<'a> {
     ip: &'a Arc<Interp>,
     steps: usize,
@@ -116,7 +153,7 @@ impl<'a> ConstChecker<'a> {
             ExprKind::Local(l) => match env.lookup(*l) {
                 Some(Binding::Val(v)) => !self.ip.value_may_have_effects(v),
                 Some(b) => match b.by_name(&self.ip.prog) {
-                    Some((target, target_env)) => self.is_const(target, target_env, depth + 1)?,
+                    Some((target, target_env)) => self.level_bound_zero(target, target_env),
                     None => false,
                 },
                 None => false,
@@ -313,6 +350,13 @@ struct LevelBoundChecker<'a> {
     seen_lambdas: Vec<usize>,
     shadowed: Vec<LocalId>,
     shadow_base: usize,
+    /// Higher-order formal parameters freshly bound while checking a callee body
+    /// under `bind_ho == true`: shadowed only during unused-`LET` declaration
+    /// checks (`check_def_decl`) so TLC's `Specs.getLevel` + `getLevelBound`
+    /// unused-`LET` behavior matches while reachable `LET` uses still observe
+    /// the bound operator argument.
+    ho_bound_params: Vec<LocalId>,
+    ho_bound_base: usize,
     clean: HashSet<(usize, usize, bool)>,
     kept_envs: HashMap<usize, Env>,
     hit_cycle: bool,
@@ -328,6 +372,8 @@ impl<'a> LevelBoundChecker<'a> {
             seen_lambdas: Vec::new(),
             shadowed: Vec::new(),
             shadow_base: 0,
+            ho_bound_params: Vec::new(),
+            ho_bound_base: 0,
             clean: HashSet::new(),
             kept_envs: HashMap::new(),
             hit_cycle: false,
@@ -340,10 +386,14 @@ impl<'a> LevelBoundChecker<'a> {
 
     fn with_fresh_scope(&mut self, f: impl FnOnce(&mut Self) -> bool) -> bool {
         let prev_base = self.shadow_base;
+        let prev_ho_base = self.ho_bound_base;
         self.shadow_base = self.shadowed.len();
+        self.ho_bound_base = self.ho_bound_params.len();
         let ok = f(self);
         self.shadowed.truncate(self.shadow_base);
+        self.ho_bound_params.truncate(self.ho_bound_base);
         self.shadow_base = prev_base;
+        self.ho_bound_base = prev_ho_base;
         ok
     }
 
@@ -543,15 +593,21 @@ impl<'a> LevelBoundChecker<'a> {
     }
 
     /// Check a `LET` definition declaration in its lexical `env` (without call
-    /// arguments), shadowing its own formal parameters while preserving outer
+    /// arguments), shadowing its own formal parameters (and any freshly-bound
+    /// callee HO parameters, which `Specs.getLevel` only propagates when the
+    /// `LET` def is actually referenced by the body) while preserving outer
     /// bindings in `env`.
     fn check_def_decl(&mut self, d: DefId, env: &Env, allow_unbound: bool) -> bool {
-        match resolve_def_target(self.ip, d, true) {
+        let mark = self.shadowed.len();
+        self.shadowed.extend_from_slice(&self.ho_bound_params[self.ho_bound_base..]);
+        let ok = match resolve_def_target(self.ip, d, true) {
             OpTarget::Value(v) => !self.ip.value_may_have_effects(v),
             OpTarget::Builtin(b) => self.ip.constant_level_builtin(b),
             OpTarget::Def(t) => self.check_def_body(t, env, allow_unbound, false, &[]),
             _ => false,
-        }
+        };
+        self.shadowed.truncate(mark);
+        ok
     }
 
     fn check_lambda_call(&mut self, lam: &Arc<Lambda>, args: &[Expr], env: &Env, allow_unbound: bool) -> bool {
@@ -572,9 +628,10 @@ impl<'a> LevelBoundChecker<'a> {
             Some(pair) => pair,
             None => return false,
         };
-        let shadow_params: Vec<LocalId> = lam.params.iter().copied().filter(|p| !ho_entries.iter().any(|(id, _)| id == p)).collect();
+        let bound_ho: Vec<LocalId> = ho_entries.iter().map(|(id, _)| *id).collect();
+        let shadow_params: Vec<LocalId> = lam.params.iter().copied().filter(|p| !bound_ho.contains(p)).collect();
         let body_env = if ho_entries.is_empty() { lam.env.clone() } else { lam.env.bind_all(ho_entries) };
-        self.check_lambda_body(lam, &body_env, &shadow_params, allow_unbound)
+        self.check_lambda_body_with_ho(lam, &body_env, &shadow_params, &bound_ho, allow_unbound)
     }
 
     fn collect_ho_bindings(
@@ -591,6 +648,12 @@ impl<'a> LevelBoundChecker<'a> {
         let mut unbound_ho = false;
         for (&p, a) in params.iter().zip(args) {
             if self.ip.prog.locals[p.idx()].arity > 0 {
+                if let ExprKind::OpArg(OpRef::Param(l)) = &*a.kind {
+                    if self.active_shadowed().contains(l) {
+                        unbound_ho = true;
+                        continue;
+                    }
+                }
                 match self.ip.op_val(a, env) {
                     Ok(ov) => entries.push((p, Binding::Op(ov))),
                     Err(_) if allow_unbound => unbound_ho = true,
@@ -612,6 +675,8 @@ impl<'a> LevelBoundChecker<'a> {
         }
         self.seen_defs.push(t);
         let mark = self.shadowed.len();
+        let ho_mark = self.ho_bound_params.len();
+        self.ho_bound_params.extend_from_slice(bound_ho);
         if !allow_unbound_params {
             for &p in &def.params {
                 if !bound_ho.contains(&p) {
@@ -635,11 +700,23 @@ impl<'a> LevelBoundChecker<'a> {
             DefKind::Pending => false,
         };
         self.shadowed.truncate(mark);
+        self.ho_bound_params.truncate(ho_mark);
         self.seen_defs.pop();
         ok
     }
 
     fn check_lambda_body(&mut self, lam: &Arc<Lambda>, body_env: &Env, shadow_params: &[LocalId], allow_unbound: bool) -> bool {
+        self.check_lambda_body_with_ho(lam, body_env, shadow_params, &[], allow_unbound)
+    }
+
+    fn check_lambda_body_with_ho(
+        &mut self,
+        lam: &Arc<Lambda>,
+        body_env: &Env,
+        shadow_params: &[LocalId],
+        bound_ho: &[LocalId],
+        allow_unbound: bool,
+    ) -> bool {
         let lam_ptr = Arc::as_ptr(lam) as usize;
         if self.seen_lambdas.contains(&lam_ptr) {
             self.hit_cycle = true;
@@ -648,6 +725,7 @@ impl<'a> LevelBoundChecker<'a> {
         self.seen_lambdas.push(lam_ptr);
         let ok = self.with_fresh_scope(|this| {
             this.shadowed.extend_from_slice(shadow_params);
+            this.ho_bound_params.extend_from_slice(bound_ho);
             this.expr(&lam.body, body_env, allow_unbound)
         });
         self.seen_lambdas.pop();

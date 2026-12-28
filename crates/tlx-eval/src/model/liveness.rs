@@ -800,20 +800,29 @@ use steps::{Steps, STEPS};
 /// Translate the temporal property parts (with names) under the temporal
 /// conjuncts of the SPECIFICATION (fairness and other assumptions).
 /// `next` is the next-state relation.
-pub(super) fn live_spec(ip: &Arc<Interp>, props: &[(String, Expr)], spec_temporal: &[Expr], next: &Expr) -> EResult<LiveSpec> {
+pub(super) fn live_spec(
+    ip: &Arc<Interp>,
+    props: &[(String, super::spec::LiveProp)],
+    spec_temporal: &[(Expr, Env)],
+    next: &Expr,
+) -> EResult<LiveSpec> {
     let next_clauses = if props.is_empty() { Vec::new() } else { clauses(ip, next, &Env::default()) };
     let mut b = Builder { ip, next_clauses, spec: LiveSpec::default(), expanding: 0, quant_bindings: 0, formula_nodes: 0 };
     if props.is_empty() {
         return Ok(b.spec);
     }
     let mut assumptions = Vec::new();
-    for e in spec_temporal {
-        b.assumption(e, &Env::default(), &mut assumptions).map_err(|e| e.with_config(ConfigErrorKind::Eval))?;
+    for (e, env) in spec_temporal {
+        b.assumption(e, env, &mut assumptions).map_err(|e| e.with_config(ConfigErrorKind::Eval))?;
     }
-    for (name, e) in props {
-        let f = b.formula(e, &Env::default()).map_err(|e| e.with_config(ConfigErrorKind::Eval))?;
+    for (name, prop) in props {
+        let f = match &prop.scoped {
+            None => b.formula(&prop.expr, &prop.env),
+            Some(scoped) => b.unroll_scoped_live(&prop.expr, scoped, 0, &Env::EMPTY, &mut vec![Vec::new(); scoped.total_depth()]),
+        }
+        .map_err(|e| e.with_config(ConfigErrorKind::Eval))?;
         let extra = ltl_size_bounded(&f, b.remaining_nodes());
-        b.charge_nodes(extra, e.span).map_err(|e| e.with_config(ConfigErrorKind::Eval))?;
+        b.charge_nodes(extra, prop.expr.span).map_err(|e| e.with_config(ConfigErrorKind::Eval))?;
         b.spec.alone.push(f.clone());
         // Non-fairness temporal conjuncts of the spec become antecedents.
         let f = if assumptions.is_empty() {
@@ -823,7 +832,7 @@ pub(super) fn live_spec(ip: &Arc<Interp>, props: &[(String, Expr)], spec_tempora
             for a in &assumptions {
                 extra_a = extra_a.saturating_add(ltl_size_bounded(a, b.remaining_nodes().saturating_sub(extra_a)));
             }
-            b.charge_nodes(extra_a, e.span).map_err(|e| e.with_config(ConfigErrorKind::Eval))?;
+            b.charge_nodes(extra_a, prop.expr.span).map_err(|e| e.with_config(ConfigErrorKind::Eval))?;
             Ltl::Or(vec![Ltl::Not(Box::new(Ltl::And(assumptions.clone()))), f])
         };
         b.spec.props.push((name.clone(), f));
@@ -1206,13 +1215,21 @@ impl<'b> Builder<'b> {
     /// A temporal conjunct of the SPECIFICATION: fairness becomes a
     /// constraint of the checker; anything else an assumption formula.
     fn assumption(&mut self, e: &Expr, env: &Env, out: &mut Vec<Ltl>) -> EResult<()> {
+        self.assumption_in(e, env, out, true)
+    }
+
+    fn assumption_in(&mut self, e: &Expr, env: &Env, out: &mut Vec<Ltl>, allow_lazy_unwrap: bool) -> EResult<()> {
         self.charge_nodes(1, e.span)?;
         match &*e.kind {
             ExprKind::Local(l) => match env.lookup(*l) {
                 Some(b) => match b.by_name(&self.ip.prog) {
-                    Some((target, target_env)) => {
+                    Some((target, target_env)) if allow_lazy_unwrap => {
                         let (target, target_env) = (target.clone(), target_env.clone());
-                        self.with_expansion_depth(e.span, |this| this.assumption(&target, &target_env, out))
+                        self.with_expansion_depth(e.span, |this| this.assumption_in(&target, &target_env, out, true))
+                    }
+                    Some((target, target_env)) => {
+                        out.push(self.lower_lazy_param_leaf(e, env, target, target_env)?);
+                        Ok(())
                     }
                     None => {
                         if !self.ip.eval_bool(e, env, &Ctx::NONE)? {
@@ -1226,11 +1243,11 @@ impl<'b> Builder<'b> {
                     Ok(())
                 }
             },
-            ExprKind::And(es) => es.iter().try_for_each(|c| self.assumption(c, env, out)),
-            ExprKind::Let { body, .. } => self.assumption(body, env, out),
+            ExprKind::And(es) => es.iter().try_for_each(|c| self.assumption_in(c, env, out, allow_lazy_unwrap)),
+            ExprKind::Let { body, .. } => self.assumption_in(body, env, out, allow_lazy_unwrap),
             ExprKind::Quant { kind: QuantKind::Forall, bounds, body } if try_is_temporal_expr_in(self.ip, e, env)? => {
                 let envs = self.collect_quant_bindings(bounds, env, e.span)?;
-                envs.iter().try_for_each(|env2| self.assumption(body, env2, out))
+                envs.iter().try_for_each(|env2| self.assumption_in(body, env2, out, false))
             }
             ExprKind::Fairness { kind, sub, action, enabled } => {
                 let (enabled, taken) = self.fairness_atoms(sub, action, enabled.as_ref(), e.span, env);
@@ -1243,14 +1260,16 @@ impl<'b> Builder<'b> {
             // does before `simplify()` removes it.
             ExprKind::Builtin { op: B::Implies, args } if args.len() == 2 && self.foldable(&args[0], env)? => {
                 if self.ip.eval_bool(&args[0], env, &Ctx::NONE)? {
-                    self.assumption(&args[1], env, out)
+                    self.assumption_in(&args[1], env, out, false)
                 } else {
                     self.validate_discarded_formula(&args[1], env)
                 }
             }
             ExprKind::Const(c) if try_is_temporal_expr_in(self.ip, e, env)? => match self.ip.const_def(*c) {
                 Some(d) => match self.expand_op(OpRef::Def(d), &[], env, e.span)? {
-                    Some((body, env2)) => self.with_expansion_depth(e.span, |this| this.assumption(&body, &env2, out)),
+                    Some((body, env2)) => {
+                        self.with_expansion_depth(e.span, |this| this.assumption_in(&body, &env2, out, allow_lazy_unwrap))
+                    }
                     None => {
                         out.push(self.formula(e, env)?);
                         Ok(())
@@ -1262,7 +1281,7 @@ impl<'b> Builder<'b> {
                 }
             },
             ExprKind::Apply { op, args } if try_is_temporal_expr_in(self.ip, e, env)? => match self.expand_op(*op, args, env, e.span)? {
-                Some((body, env2)) => self.with_expansion_depth(e.span, |this| this.assumption(&body, &env2, out)),
+                Some((body, env2)) => self.with_expansion_depth(e.span, |this| this.assumption_in(&body, &env2, out, allow_lazy_unwrap)),
                 None => {
                     out.push(self.formula(e, env)?);
                     Ok(())
@@ -1304,33 +1323,67 @@ impl<'b> Builder<'b> {
         }
     }
 
-    /// Evaluate a non-temporal `IF` condition in `Ctx::NONE` (TLC `OPCODE_ite`).
-    fn eval_const_if_cond(&self, cond: &Expr, env: &Env) -> EResult<Option<bool>> {
-        const_level::eval_const_if_cond(self.ip, cond, env)
+    fn unroll_scoped_live(
+        &mut self,
+        expr: &Expr,
+        scoped: &super::spec::ScopedLiveProp,
+        idx: usize,
+        quant_env: &Env,
+        slots: &mut [Vec<(LocalId, Value)>],
+    ) -> EResult<Ltl> {
+        let Some((depth, bounds, span)) = scoped.quants().get(idx) else {
+            return self.formula(expr, &scoped.materialize(self.ip, slots));
+        };
+        let envs = self.collect_quant_bindings(bounds, quant_env, *span)?;
+        if envs.is_empty() {
+            return Ok(Ltl::True);
+        }
+        let mut parts = Vec::with_capacity(envs.len());
+        for env2 in &envs {
+            slots[*depth] = super::spec::ScopedLiveProp::layer_slots(bounds, env2);
+            let part = self.unroll_scoped_live(expr, scoped, idx + 1, env2, slots);
+            slots[*depth].clear();
+            parts.push(part?);
+        }
+        Ok(Ltl::And(parts))
+    }
+
+    /// Lower a 0-ary call-by-name formal parameter (`LazyValue`) by TLC level:
+    /// reject temporal (`> 2`), fold syntactic level 0, or wrap as a leaf atom.
+    fn lower_lazy_param_leaf(&mut self, site: &Expr, env: &Env, target: &Expr, target_env: &Env) -> EResult<Ltl> {
+        if try_is_temporal_expr_in(self.ip, target, target_env)? {
+            return Err(EvalError::at("TLC cannot handle the temporal formula.", site.span));
+        }
+        if try_is_action_free_in(self.ip, target, target_env)? {
+            if const_level::liveness_is_constant_in(self.ip, site, env)? {
+                return Ok(if self.ip.eval_bool(site, env, &Ctx::NONE)? { Ltl::True } else { Ltl::False });
+            }
+            return Ok(self.state_atom(site.clone(), env));
+        }
+        Ok(self.action_atom(site.clone(), env))
     }
 
     /// Translate a temporal formula following TLC's `Liveness.astToLive` /
-    /// `astToLiveAppl`: unwrap `Local` bindings, descend through `LET`, fold
-    /// constant-evaluatable `IF` conditions and empty constant `\E`/`\A` bounds
-    /// before leaf collapse, check constant propositional subformulas, collapse
-    /// non-temporal state (`level <= 1`) and action (`level == 2`) compounds
-    /// into single `StateAtom`/`ActionAtom`s, and reject unsupported temporal
-    /// forms (`<=>`, `CASE`).
+    /// `astToLiveAppl`: dispatch 0-ary call-by-name `Local` thunks by level,
+    /// descend through `LET`, fold constant-evaluatable `IF` conditions and empty
+    /// constant `\E`/`\A` bounds before leaf collapse, check constant
+    /// propositional subformulas, collapse non-temporal state (`level <= 1`) and
+    /// action (`level == 2`) compounds into single `StateAtom`/`ActionAtom`s, and
+    /// reject unsupported temporal forms (`<=>`, `CASE`).
     fn formula(&mut self, e: &Expr, env: &Env) -> EResult<Ltl> {
         self.charge_nodes(1, e.span)?;
         match &*e.kind {
             ExprKind::Local(l) => {
                 if let Some(b) = env.lookup(*l) {
                     if let Some((target, target_env)) = b.by_name(&self.ip.prog) {
-                        let (target, target_env) = (target.clone(), target_env.clone());
-                        return self.with_expansion_depth(e.span, |this| this.formula(&target, &target_env));
+                        return self.lower_lazy_param_leaf(e, env, target, target_env);
                     }
                     return Ok(if self.ip.eval_bool(e, env, &Ctx::NONE)? { Ltl::True } else { Ltl::False });
                 }
             }
             ExprKind::Let { body, .. } => return self.formula(body, env),
             ExprKind::If { cond, then, els } => {
-                if let Some(b) = self.eval_const_if_cond(cond, env)? {
+                if let Some(b) = const_level::eval_const_if_cond(self.ip, cond, env)? {
                     return self.formula(if b { then } else { els }, env);
                 }
                 if try_is_temporal_expr_in(self.ip, cond, env)?
@@ -1345,7 +1398,7 @@ impl<'b> Builder<'b> {
                 }
                 // Guard already failed constant probing: check children once without re-probing `cond`.
                 for x in [cond, then, els] {
-                    self.check_constant_subformulas(x, env, 0)?;
+                    const_level::check_constant_subformulas(self.ip, x, env, 0)?;
                 }
                 if try_is_action_free_in(self.ip, e, env)? {
                     return Ok(self.state_atom(e.clone(), env));
@@ -1376,10 +1429,10 @@ impl<'b> Builder<'b> {
                 if const_level::liveness_is_constant_in(self.ip, e, env)? {
                     return Ok(if self.ip.eval_bool(e, env, &Ctx::NONE)? { Ltl::True } else { Ltl::False });
                 }
-                self.check_constant_subformulas(e, env, 0)?;
+                const_level::check_constant_subformulas(self.ip, e, env, 0)?;
                 return Ok(self.state_atom(e.clone(), env));
             }
-            self.check_constant_subformulas(e, env, 0)?;
+            const_level::check_constant_subformulas(self.ip, e, env, 0)?;
             return Ok(self.action_atom(e.clone(), env));
         }
         Ok(match &*e.kind {
@@ -1419,50 +1472,6 @@ impl<'b> Builder<'b> {
             _ => return Err(EvalError::at("TLC cannot handle the temporal formula.", e.span)),
         })
     }
-
-    /// `Liveness.astToLiveAppl` visits propositional children under `/\`, `\/`,
-    /// `~`, `=>`, `LET`, and `IF` (and `Local` thunks bound by operator
-    /// expansion) before collapsing a state- or action-level formula into one
-    /// `LNStateAST` / `LNAction`, so a constant boolean child there can fail at
-    /// startup even when no initial state exists. `<=>` (`OPCODE_equiv`) is not
-    /// in TLC's propositional switch: it falls through to the level-based
-    /// default branch (`LNStateAST` for state-level, `LNAction` for
-    /// action-level) without visiting its children unless the entire `<=>` is
-    /// constant. Do not descend into `<=>`, `CASE`, `CHOOSE`, or operator calls:
-    /// their evaluation is deferred to state/action evaluation.
-    fn check_constant_subformulas(&self, e: &Expr, env: &Env, depth: u32) -> EResult<()> {
-        if depth >= MAX_EXPANSION_DEPTH || tlx_base::stack::low() {
-            return Err(crate::depth::error(e.span));
-        }
-        if try_is_action_free_in(self.ip, e, env)? && const_level::liveness_is_constant_in(self.ip, e, env)? {
-            self.ip.eval_bool(e, env, &Ctx::NONE)?;
-            return Ok(());
-        }
-        match &*e.kind {
-            ExprKind::Local(l) => {
-                if let Some((target, target_env)) = env.lookup(*l).and_then(|b| b.by_name(&self.ip.prog)) {
-                    self.check_constant_subformulas(target, target_env, depth + 1)?;
-                }
-            }
-            ExprKind::And(xs) | ExprKind::Or(xs) | ExprKind::Builtin { op: B::Not | B::Implies, args: xs } => {
-                for x in xs {
-                    self.check_constant_subformulas(x, env, depth)?;
-                }
-            }
-            ExprKind::Let { body, .. } => self.check_constant_subformulas(body, env, depth)?,
-            ExprKind::If { cond, then, els } => {
-                if let Some(b) = self.eval_const_if_cond(cond, env)? {
-                    self.check_constant_subformulas(if b { then } else { els }, env, depth)?;
-                } else {
-                    for x in [cond, then, els] {
-                        self.check_constant_subformulas(x, env, depth)?;
-                    }
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
 }
 
 fn neg(f: Ltl) -> Ltl {
@@ -1484,5 +1493,7 @@ impl LiveSpec {
     }
 }
 
+#[cfg(test)]
+mod lazy_param_tests;
 #[cfg(test)]
 mod tests;
