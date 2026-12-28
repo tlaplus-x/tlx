@@ -70,22 +70,14 @@ pub(super) fn validate_typed_groups(raw: &[SymGroup]) -> Option<(Vec<GroupInfo>,
     let mut all_keys = BTreeSet::new();
     let mut order: u128 = 1;
     for g in raw {
-        if !(2..=super::super::AUTOSYM_MAX_KEYS).contains(&g.keys.len()) || g.source_def.is_some() {
+        if g.kind == SymGroupKind::Int || !(2..=super::super::AUTOSYM_MAX_KEYS).contains(&g.atom_count()) {
             return None;
         }
-        let keys: BTreeSet<Atom> = g
-            .keys
-            .iter()
-            .map(|k| match g.kind {
-                SymGroupKind::Model => Some(Atom::Model(k.as_str().into())),
-                SymGroupKind::Str => Some(Atom::Str(k.as_str().into())),
-                SymGroupKind::Int => None,
-            })
-            .collect::<Option<_>>()?;
-        if keys.len() != g.keys.len() || !domain::compatible(&keys) || !all_keys.is_disjoint(&keys) {
+        let keys: BTreeSet<Atom> = g.to_atoms()?.into_iter().collect();
+        if !domain::compatible(&keys) || !all_keys.is_disjoint(&keys) {
             return None;
         }
-        order = order.checked_mul((1..=g.keys.len() as u128).product())?;
+        order = order.checked_mul((1..=g.atom_count() as u128).product())?;
         if order > super::super::AUTOSYM_MAX_ORDER {
             return None;
         }

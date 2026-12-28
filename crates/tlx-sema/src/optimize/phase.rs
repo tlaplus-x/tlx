@@ -5,8 +5,10 @@
 //! supporting items its children import from `super`: check specifications and
 //! retained views (`spec`), `.cfg` substitutions and definition-override redirects (`const_subst`), Lean
 //! certificate bodies and symmetry dispatch (`cert`), disjunctive branch
-//! splitting (`branch`), and shared structural HIR walkers (`hir_util`).
+//! splitting (`branch`), multi-dimensional action dependency analysis
+//! (`action_dep`), and shared structural HIR walkers (`hir_util`).
 
+pub(in crate::optimize::phase) mod action_dep;
 mod age;
 mod branch;
 pub(in crate::optimize) mod cert;

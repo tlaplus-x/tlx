@@ -1,8 +1,9 @@
 //! Deterministic tau-action recognition for tau-confluence.
 //!
-//! Unlike [`super::footprint`], which must conservatively over-approximate every
-//! sibling action in `Next`, this module screens only a restricted deterministic
-//! update grammar for tau candidates and rejects (`None`) any action outside it.
+//! Unlike [`super::super::action_dep`], which must conservatively
+//! over-approximate every sibling action in `Next`, this module screens only a
+//! restricted deterministic update grammar for tau candidates and rejects
+//! (`None`) any action outside it.
 
 use std::collections::BTreeMap;
 
@@ -10,12 +11,13 @@ use crate::builtins::Builtin as B;
 use crate::hir::*;
 use crate::Program;
 
+use super::super::action_dep::{ActionFootprint, SlotLayout, SlotRef, SlotTree};
 use super::super::domain::Atom;
 use super::super::{
     collect_unchanged_vars, eval_const_atom, guards_imply_ge, guards_imply_upper_bound, is_scalar_add_sub, mentions_prime_or_unchanged,
     ordinary_unchanged, unwrap_tlc_eval, variable, EvalCtx,
 };
-use super::analyze::{ActionRw, NormalizedAction, PhaseExpr, SlotLayout, SlotRef, TauNatOp, VarSlots};
+use super::analyze::{NormalizedAction, PhaseExpr, TauNatOp};
 
 const MAX_TAU_PATHS: usize = 16;
 
@@ -211,7 +213,7 @@ pub(super) fn extract_tau_candidate(
     layout: &SlotLayout,
     orig_index: usize,
     act: &NormalizedAction,
-    rw: &ActionRw,
+    rw: &ActionFootprint,
 ) -> Option<TauCandidate> {
     let mut next_cond_id = 0usize;
     let mut leaves = 0usize;
@@ -232,7 +234,7 @@ pub(super) fn extract_tau_candidate(
         let first = leaf_nat_ops[0][k];
         if !leaf_nat_ops[1..].iter().all(|ops| ops[k] == first) {
             // Fall back to `Other` if written inconsistently across branches, else fail.
-            if rw.writes_nat[k] {
+            if rw.writes_nat(k) {
                 nat_ops[k] = TauNatOpWithBound::Other;
             } else {
                 return None;
@@ -260,7 +262,7 @@ fn eval_tau_tree(
     layout: &SlotLayout,
     tree: &TauTree,
     aliases: &BTreeMap<LocalId, Atom>,
-    rw: &ActionRw,
+    rw: &ActionFootprint,
     next_cond_id: &mut usize,
     cond_exprs: &mut BTreeMap<usize, Expr>,
     leaf_nat_ops: &mut Vec<Vec<TauNatOpWithBound>>,
@@ -282,7 +284,7 @@ fn eval_tau_tree(
             let no = eval_tau_tree(program, ctx, layout, els_branch, aliases, rw, next_cond_id, cond_exprs, leaf_nat_ops)?;
             let mut merged_phase = Vec::with_capacity(yes.phase_exprs.len());
             for (i, (y, n)) in yes.phase_exprs.into_iter().zip(no.phase_exprs.into_iter()).enumerate() {
-                if !rw.writes_phase[i] {
+                if !rw.writes_phase(i) {
                     merged_phase.push(PhaseExpr::Const(0));
                 } else {
                     merged_phase.push(PhaseExpr::Ite { cond_id: *cond_id, yes: Box::new(y), no: Box::new(n) });
@@ -315,7 +317,7 @@ fn analyze_tau_leaf(
     layout: &SlotLayout,
     terms: &[Expr],
     aliases: &BTreeMap<LocalId, Atom>,
-    rw: &ActionRw,
+    rw: &ActionFootprint,
     next_cond_id: &mut usize,
     cond_exprs: &mut BTreeMap<usize, Expr>,
 ) -> Option<LeafAnalysis> {
@@ -383,7 +385,7 @@ fn classify_leaf_rhs(ctx: EvalCtx<'_>, layout: &SlotLayout, v: VarId, rhs: &Expr
     }
     if let ExprKind::Except { base, updates } = &*rhs.kind {
         if matches!(&*unwrap_tlc_eval(base).kind, ExprKind::Var(bv) if *bv == v) {
-            if let VarSlots::Map(map) = &layout.var_slots[v.idx()] {
+            if let Some(map) = layout.var_slots[v.idx()].as_1d_map() {
                 let mut key_updates = BTreeMap::new();
                 let mut all_single_key = true;
                 for (path, val) in updates {
@@ -438,7 +440,7 @@ fn extract_leaf_updates(
     bindings: Vec<LeafBinding>,
     guards: &[&Expr],
     aliases: &BTreeMap<LocalId, Atom>,
-    rw: &ActionRw,
+    rw: &ActionFootprint,
     next_cond_id: &mut usize,
     cond_exprs: &mut BTreeMap<usize, Expr>,
 ) -> Option<LeafAnalysis> {
@@ -449,18 +451,18 @@ fn extract_leaf_updates(
 
     for (v_idx, binding) in bindings.into_iter().enumerate() {
         let vid = VarId(v_idx as u32);
-        match (&layout.var_slots[v_idx], binding) {
-            (var_slot, LeafBinding::Unchanged) => match var_slot {
-                VarSlots::Scalar(slot) => {
-                    record_unchanged_slot(vid, None, *slot, aliases, rw, &mut phase_exprs, &mut data_exprs, &mut nat_exprs)?
+        let var_tree = &layout.var_slots[v_idx];
+        match (var_tree, binding) {
+            (SlotTree::Scalar(slot), LeafBinding::Unchanged) => {
+                record_unchanged_slot(vid, None, *slot, aliases, rw, &mut phase_exprs, &mut data_exprs, &mut nat_exprs)?;
+            }
+            (SlotTree::Map(_), LeafBinding::Unchanged) => {
+                let map = var_tree.as_1d_map()?;
+                for (k, slot) in &map {
+                    record_unchanged_slot(vid, Some(k), *slot, aliases, rw, &mut phase_exprs, &mut data_exprs, &mut nat_exprs)?;
                 }
-                VarSlots::Map(map) => {
-                    for (k, &slot) in map {
-                        record_unchanged_slot(vid, Some(k), slot, aliases, rw, &mut phase_exprs, &mut data_exprs, &mut nat_exprs)?;
-                    }
-                }
-            },
-            (VarSlots::Scalar(slot), LeafBinding::Assign(rhs)) => {
+            }
+            (SlotTree::Scalar(slot), LeafBinding::Assign(rhs)) => {
                 extract_slot_update(
                     ctx,
                     layout,
@@ -479,15 +481,16 @@ fn extract_leaf_updates(
                     &mut nat_exprs,
                 )?;
             }
-            (VarSlots::Map(map), LeafBinding::ExceptMap(updates)) => {
-                for (k, &slot) in map {
+            (SlotTree::Map(_), LeafBinding::ExceptMap(updates)) => {
+                let map = var_tree.as_1d_map()?;
+                for (k, slot) in &map {
                     if let Some((_, rhs)) = updates.get(k) {
                         extract_slot_update(
                             ctx,
                             layout,
                             vid,
                             Some(k),
-                            slot,
+                            *slot,
                             rhs,
                             guards,
                             aliases,
@@ -500,31 +503,32 @@ fn extract_leaf_updates(
                             &mut nat_exprs,
                         )?;
                     } else {
-                        record_unchanged_slot(vid, Some(k), slot, aliases, rw, &mut phase_exprs, &mut data_exprs, &mut nat_exprs)?;
+                        record_unchanged_slot(vid, Some(k), *slot, aliases, rw, &mut phase_exprs, &mut data_exprs, &mut nat_exprs)?;
                     }
                 }
             }
-            (VarSlots::Map(map), LeafBinding::Assign(rhs)) => {
+            (SlotTree::Map(_), LeafBinding::Assign(rhs)) => {
                 // Whole-map assignment: allowed only for pure Data/Nat slots.
-                for (k, &slot) in map {
+                let map = var_tree.as_1d_map()?;
+                for (k, slot) in &map {
                     let elem_rhs = Expr::new(ExprKind::FnApp { func: rhs.clone(), args: vec![atom_key_expr(k, aliases)] }, rhs.span);
-                    match slot {
+                    match *slot {
                         SlotRef::Data(j) => {
-                            if rw.writes_data[j] {
+                            if rw.writes_data(j) {
                                 data_exprs[j] = Some(elem_rhs);
                             }
                         }
-                        SlotRef::Phase(_) => return None,
+                        SlotRef::Phase(_) | SlotRef::Set(_) => return None,
                         SlotRef::Nat(n) => {
                             nat_ops[n] = TauNatOpWithBound::Other;
-                            if rw.writes_nat[n] {
+                            if rw.writes_nat(n) {
                                 nat_exprs[n] = Some(elem_rhs);
                             }
                         }
                     }
                 }
             }
-            (VarSlots::Scalar(_), LeafBinding::ExceptMap(_)) => return None,
+            (SlotTree::Scalar(_), LeafBinding::ExceptMap(_)) | (SlotTree::Record(_), _) => return None,
         }
     }
 
@@ -542,29 +546,30 @@ fn record_unchanged_slot(
     key: Option<&Atom>,
     slot: SlotRef,
     aliases: &BTreeMap<LocalId, Atom>,
-    rw: &ActionRw,
+    rw: &ActionFootprint,
     phase_exprs: &mut [PhaseExpr],
     data_exprs: &mut [Option<Expr>],
     nat_exprs: &mut [Option<Expr>],
 ) -> Option<()> {
     match slot {
         SlotRef::Phase(p) => {
-            if rw.writes_phase[p] {
+            if rw.writes_phase(p) {
                 // Unchanged on this branch, written on another branch -> needs `guardPhase`.
-                let src = rw.guard_phase[p]?;
+                let src = rw.phase_eq_guard(p)?;
                 phase_exprs[p] = PhaseExpr::Const(src);
             }
         }
         SlotRef::Data(j) => {
-            if rw.writes_data[j] {
+            if rw.writes_data(j) {
                 data_exprs[j] = Some(slot_read_expr(vid, key, aliases));
             }
         }
         SlotRef::Nat(k) => {
-            if rw.writes_nat[k] {
+            if rw.writes_nat(k) {
                 nat_exprs[k] = Some(slot_read_expr(vid, key, aliases));
             }
         }
+        SlotRef::Set(_) => return None,
     }
     Some(())
 }
@@ -579,7 +584,7 @@ fn extract_slot_update(
     rhs: &Expr,
     guards: &[&Expr],
     aliases: &BTreeMap<LocalId, Atom>,
-    rw: &ActionRw,
+    rw: &ActionFootprint,
     next_cond_id: &mut usize,
     cond_exprs: &mut BTreeMap<usize, Expr>,
     phase_exprs: &mut [PhaseExpr],
@@ -589,20 +594,20 @@ fn extract_slot_update(
 ) -> Option<()> {
     match slot {
         SlotRef::Phase(p) => {
-            if !rw.writes_phase[p] {
+            if !rw.writes_phase(p) {
                 return Some(());
             }
             phase_exprs[p] = extract_phase_expr(ctx, layout, p, rhs, aliases, next_cond_id, cond_exprs, 0)?;
             Some(())
         }
         SlotRef::Data(j) => {
-            if rw.writes_data[j] {
+            if rw.writes_data(j) {
                 data_exprs[j] = Some(rhs.clone());
             }
             Some(())
         }
         SlotRef::Nat(k) => {
-            if !rw.writes_nat[k] {
+            if !rw.writes_nat(k) {
                 return Some(());
             }
             nat_exprs[k] = Some(rhs.clone());
@@ -621,6 +626,7 @@ fn extract_slot_update(
             nat_ops[k] = TauNatOpWithBound::Other;
             Some(())
         }
+        SlotRef::Set(_) => None,
     }
 }
 

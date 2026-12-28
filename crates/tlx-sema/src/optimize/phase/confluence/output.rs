@@ -46,12 +46,12 @@ pub(super) fn emit_slot_tables(out: &mut String, analysis: &ConfluenceAnalysis) 
     writeln!(out, "  | _ => \"\"\n").unwrap();
 
     // Slot read/write masks.
-    emit_bool_matrix(out, "readsPhase", "ActCount", "PCount", &analysis.actions, |rw| &rw.reads_phase);
-    emit_bool_matrix(out, "writesPhase", "ActCount", "PCount", &analysis.actions, |rw| &rw.writes_phase);
-    emit_bool_matrix(out, "readsData", "ActCount", "DCount", &analysis.actions, |rw| &rw.reads_data);
-    emit_bool_matrix(out, "writesData", "ActCount", "DCount", &analysis.actions, |rw| &rw.writes_data);
-    emit_bool_matrix(out, "readsNat", "ActCount", "NCount", &analysis.actions, |rw| &rw.reads_nat);
-    emit_bool_matrix(out, "writesNat", "ActCount", "NCount", &analysis.actions, |rw| &rw.writes_nat);
+    emit_bool_matrix(out, "readsPhase", "ActCount", "PCount", &analysis.actions, layout.phase_slot_count(), |fp, i| fp.reads_phase[i]);
+    emit_bool_matrix(out, "writesPhase", "ActCount", "PCount", &analysis.actions, layout.phase_slot_count(), |fp, i| fp.writes_phase(i));
+    emit_bool_matrix(out, "readsData", "ActCount", "DCount", &analysis.actions, layout.data_count, |fp, j| fp.reads_data[j]);
+    emit_bool_matrix(out, "writesData", "ActCount", "DCount", &analysis.actions, layout.data_count, |fp, j| fp.writes_data(j));
+    emit_bool_matrix(out, "readsNat", "ActCount", "NCount", &analysis.actions, layout.nat_count, |fp, k| fp.reads_nat[k]);
+    emit_bool_matrix(out, "writesNat", "ActCount", "NCount", &analysis.actions, layout.nat_count, |fp, k| fp.writes_nat(k));
 
     emit_guard_and_measure_tables(out, analysis);
     emit_tau_and_obs_tables(out, analysis);
@@ -86,11 +86,12 @@ pub(super) fn emit_slot_spec(out: &mut String) {
 
 fn emit_guard_and_measure_tables(out: &mut String, analysis: &ConfluenceAnalysis) {
     // Exact phase guards per action & phase slot.
+    let p_count = analysis.layout.phase_slot_count();
     writeln!(out, "def guardPhase (a : Fin ActCount) (i : Fin PCount) : Option (Fin PhaseCount) :=").unwrap();
     writeln!(out, "  match a.val, i.val with").unwrap();
-    for (a_idx, rw) in analysis.actions.iter().enumerate() {
-        for (p_idx, &g) in rw.guard_phase.iter().enumerate() {
-            if let Some(ph) = g {
+    for (a_idx, fp) in analysis.actions.iter().enumerate() {
+        for p_idx in 0..p_count {
+            if let Some(ph) = fp.phase_eq_guard(p_idx) {
                 writeln!(out, "  | {a_idx}, {p_idx} => some ⟨{ph}, by decide⟩").unwrap();
             }
         }
@@ -128,7 +129,7 @@ fn emit_tau_and_obs_tables(out: &mut String, analysis: &ConfluenceAnalysis) {
     writeln!(out, "  match t.val, i.val with").unwrap();
     for (t_idx, exprs) in analysis.tau_phase_exprs.iter().enumerate() {
         for (p_idx, pe) in exprs.iter().enumerate() {
-            if analysis.actions[t_idx].writes_phase[p_idx] {
+            if analysis.actions[t_idx].writes_phase(p_idx) {
                 writeln!(out, "  | {t_idx}, {p_idx} => {}", format_phase_expr(pe)).unwrap();
             }
         }
@@ -227,12 +228,20 @@ fn format_phase_expr(pe: &PhaseExpr) -> String {
     }
 }
 
-fn emit_bool_matrix<T>(out: &mut String, name: &str, rows_ty: &str, cols_ty: &str, items: &[T], get: impl Fn(&T) -> &[bool]) {
+fn emit_bool_matrix<T>(
+    out: &mut String,
+    name: &str,
+    rows_ty: &str,
+    cols_ty: &str,
+    items: &[T],
+    cols: usize,
+    get: impl Fn(&T, usize) -> bool,
+) {
     writeln!(out, "def {name} (a : Fin {rows_ty}) (i : Fin {cols_ty}) : Bool :=").unwrap();
     writeln!(out, "  match a.val, i.val with").unwrap();
     for (r, item) in items.iter().enumerate() {
-        for (c, &b) in get(item).iter().enumerate() {
-            if b {
+        for c in 0..cols {
+            if get(item, c) {
                 writeln!(out, "  | {r}, {c} => true").unwrap();
             }
         }
