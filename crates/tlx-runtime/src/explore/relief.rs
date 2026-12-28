@@ -74,7 +74,10 @@ impl<M: Model> Shared<'_, M> {
             let room = |others: usize| self.budget.total().saturating_sub(others);
             let mut others = self.budget.used().saturating_sub(old);
             if peak > room(others) {
-                let freed = self.frontier.queue_mem().clear_pool();
+                let mut freed = self.frontier.queue_mem().clear_pool();
+                if let Some(sl) = &self.sweepline {
+                    freed += sl.staging.clear_pool();
+                }
                 if freed > 0 || self.budget.stage() != Stage::None {
                     self.budget.request_worker_purge();
                 }
@@ -98,6 +101,9 @@ impl<M: Model> Shared<'_, M> {
                 }
                 if peak > room(others) {
                     self.frontier.squeeze(true);
+                    if let Some(sl) = &self.sweepline {
+                        sl.staging.squeeze(true);
+                    }
                     self.spill_candidates();
                     self.budget.reach(Stage::Frontier);
                     let _ = self.spill_frontier();
@@ -143,7 +149,10 @@ impl<M: Model> Shared<'_, M> {
     /// `ROTATE_MIN_SLOTS` (or the set's limit, if less), at most the limit.
     /// An IO error stops the search.
     fn rotate_seen(&self, crew: Option<&Crew<'_>>, threads: usize) {
-        let freed = self.frontier.queue_mem().clear_pool();
+        let mut freed = self.frontier.queue_mem().clear_pool();
+        if let Some(sl) = &self.sweepline {
+            freed += sl.staging.clear_pool();
+        }
         if freed > 0 && self.budget.limited() {
             self.budget.request_worker_purge();
             self.budget.sample();
@@ -232,11 +241,21 @@ impl<M: Model> Shared<'_, M> {
     /// goes now). Whether they do.
     fn spill_frontier(&self) -> bool {
         let f = &self.frontier;
+        let mut spilling = false;
         if f.queue_spilling() || f.spill_queue(true) {
             f.spill_tail();
-            return true;
+            spilling = true;
         }
-        false
+        if let Some(sl) = &self.sweepline {
+            if sl.staging.spill_on(true) {
+                sl.staging.spill_existing(sl.cur_stratum());
+                spilling = true;
+            }
+            if sl.spill_outdegree() {
+                spilling = true;
+            }
+        }
+        spilling
     }
 
     /// Stage 4 of memory pressure: the workers write the full segments of
@@ -319,6 +338,9 @@ impl<M: Model> Shared<'_, M> {
         let total = b.total();
         if used > total {
             let _ = self.frontier.queue_mem().clear_pool();
+            if let Some(sl) = &self.sweepline {
+                let _ = sl.staging.clear_pool();
+            }
             // Return idle buffers and allocator-retained pages to the OS
             // before escalating pressure stages: on this thread now, and on
             // every worker at its next low-frequency boundary (a purge only
@@ -334,6 +356,10 @@ impl<M: Model> Shared<'_, M> {
                 if self.frontier.squeezed() {
                     self.frontier.squeeze(false);
                     self.frontier.spill_queue(false);
+                    if let Some(sl) = &self.sweepline {
+                        sl.staging.squeeze(false);
+                        sl.staging.spill_on(false);
+                    }
                 }
                 // (As the queue: candidates already on disk stay there.)
                 if let Some(o) = &self.order {
@@ -384,6 +410,9 @@ impl<M: Model> Shared<'_, M> {
         }
         if !self.frontier.squeezed() {
             self.frontier.squeeze(true);
+            if let Some(sl) = &self.sweepline {
+                sl.staging.squeeze(true);
+            }
             return;
         }
         let already_spilling = self.frontier.queue_spilling();

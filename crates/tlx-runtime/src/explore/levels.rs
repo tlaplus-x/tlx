@@ -418,6 +418,7 @@ pub(super) fn run_levels<M: Model>(w: &mut WorkerState<'_, '_, M>) {
         let width = w.local.next_len();
         levels.tasks[level % 2].fetch_add(width as u64, Ordering::SeqCst);
         w.local.submit();
+        w.flush_sweepline();
         w.leave_safepoints();
         let me = w.me;
         // The leader (the last to arrive) prepares the next level before
@@ -425,7 +426,7 @@ pub(super) fn run_levels<M: Model>(w: &mut WorkerState<'_, '_, M>) {
         barrier_wait_then(shared, me, || {
             // Every worker has counted its tasks; the other counter was read
             // by all at the previous level.
-            let total = levels.tasks[level % 2].load(Ordering::SeqCst);
+            let mut total = levels.tasks[level % 2].load(Ordering::SeqCst);
             levels.tasks[(level + 1) % 2].store(0, Ordering::SeqCst);
             // (Also when the search stops: the tasks left are counted,
             // or retained, from the current level.)
@@ -435,6 +436,11 @@ pub(super) fn run_levels<M: Model>(w: &mut WorkerState<'_, '_, M>) {
             }
             if shared.live_atom_failed() {
                 shared.halt_on_live_error();
+            }
+            if total == 0 && !shared.control().stopped() {
+                if let Some(sl) = &shared.sweepline {
+                    total = sl.advance_stratum_barrier(shared, &mut w.shard);
+                }
             }
             // (Not when the search stops: a resumed search expands this
             // level again.)

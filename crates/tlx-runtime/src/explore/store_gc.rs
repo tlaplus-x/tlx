@@ -188,6 +188,9 @@ impl<M: Model> Shared<'_, M> {
                 StateRef::Words(w) => gc.mark_words(w, mark),
             };
             self.visit_frontier(include_archive, |i| self.gc_roots[i].lock().archive.is_some(), &mut cache, &mut prev, &mut visit)?;
+            if let Some(sl) = &self.sweepline {
+                sl.staging.visit_states(&mut cache, &mut prev, &mut visit).map_err(|e| e.0)?;
+            }
             for slot in self.gc_roots.iter() {
                 let mut roots = slot.lock();
                 if let Some(r) = &roots.reader {
@@ -250,6 +253,9 @@ impl<M: Model> Shared<'_, M> {
                 StateRef::Words(w) => gc.mark_words(w, mark),
             };
             self.visit_frontier(include_archive, |_| seed.archiving(), &mut cache, &mut prev, &mut visit)?;
+            if let Some(sl) = &self.sweepline {
+                sl.staging.visit_states(&mut cache, &mut prev, &mut visit).map_err(|e| e.0)?;
+            }
             seed.visit_local(include_archive, &mut cache, &mut prev, &mut visit).map_err(|e| e.0)?;
             for &s in extra {
                 visit(StateRef::Obj(s));

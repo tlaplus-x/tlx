@@ -146,6 +146,12 @@ impl Seg {
         }
     }
 
+    /// Whether this segment's bytes are currently resident in memory (not yet
+    /// handed to disk).
+    pub(crate) fn is_mem(&self) -> bool {
+        matches!(*self.state.lock(), State::Mem(_))
+    }
+
     /// Write the segment to `store` (on the writer thread) if it is in
     /// memory and nobody reads it. Whether it was handed over.
     pub(crate) fn spill(&self, spill: &Spill, store: &Arc<BlockStore>) -> Spilled {

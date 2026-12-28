@@ -83,6 +83,13 @@ impl<S> Writer<S> {
         self.blocks.len()
     }
 
+    /// Move all already-sealed blocks out of this writer without closing its
+    /// currently open block or segment.
+    pub(crate) fn take_sealed(&mut self) -> Vec<Block<S>> {
+        self.spilled = 0;
+        std::mem::take(&mut self.blocks)
+    }
+
     /// Append `t` (with its precomputed fingerprint `fp` for `StateFormat::Bytes`).
     #[inline]
     pub(super) fn push(&mut self, q: &Queue<'_, S>, t: Task<S>, fp: u64) {
@@ -135,7 +142,7 @@ impl<S> Writer<S> {
             }
         } else if !self.fallback_objects {
             if let Some(l) = self.tasks.last() {
-                if self.tasks.len() < BLOCK && l.depth == depth {
+                if self.tasks.len() < BLOCK && (q.mixed_depth_objects || l.depth == depth) {
                     return false;
                 }
             }
@@ -153,10 +160,10 @@ impl<S> Writer<S> {
             self.close_block();
             self.freeze_and_spill(q);
         }
-        if self.tasks.len() == BLOCK || self.tasks.last().is_some_and(|l| l.depth != t.depth) {
+        if self.tasks.len() == BLOCK || (!q.mixed_depth_objects && self.tasks.last().is_some_and(|l| l.depth != t.depth)) {
             self.close_objects();
         }
-        if self.tasks.capacity() == 0 {
+        if !q.mixed_depth_objects && self.tasks.capacity() == 0 {
             self.tasks.reserve_exact(BLOCK);
         }
         self.fallback_objects = false;
@@ -168,7 +175,7 @@ impl<S> Writer<S> {
             self.close_block();
             self.freeze_and_spill(q);
         }
-        if self.tasks.len() == BLOCK || self.tasks.last().is_some_and(|l| l.depth != t.depth) {
+        if self.tasks.len() == BLOCK || (!q.mixed_depth_objects && self.tasks.last().is_some_and(|l| l.depth != t.depth)) {
             self.close_objects();
         }
         self.fallback_objects = true;
@@ -339,6 +346,11 @@ impl<S> Writer<S> {
         self.close_objects();
         self.close_block();
         self.freeze(q);
+        if q.mixed_depth_objects {
+            if let Some(last) = self.blocks.last_mut() {
+                last.shrink_objects();
+            }
+        }
         self.len = 0;
         self.spilled = 0;
         self.kept = 0;

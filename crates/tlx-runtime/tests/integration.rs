@@ -15,6 +15,7 @@ mod queue;
 mod quotient_liveness;
 mod safepoint;
 mod spill;
+mod sweepline;
 mod view_trace;
 
 #[test]
@@ -36,6 +37,7 @@ fn all_test_files_registered() {
         "quotient_liveness",
         "safepoint",
         "spill",
+        "sweepline",
         "view_trace",
     ];
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");

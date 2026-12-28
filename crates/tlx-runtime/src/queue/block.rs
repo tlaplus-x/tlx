@@ -156,6 +156,35 @@ impl<S> Block<S> {
         }
     }
 
+    /// Shrink spare vector capacity on a sparsely populated object block.
+    pub(crate) fn shrink_objects(&mut self) {
+        if let Block::Objects { tasks } = self {
+            if tasks.capacity() > tasks.len().saturating_mul(2) {
+                tasks.shrink_to_fit();
+            }
+        }
+    }
+
+    /// Coalesce consecutive sparse `Block::Objects` entries into `dst` (up to
+    /// `BLOCK` tasks per block), shrinking any trailing sparse vector so depth
+    /// changes or flushes do not retain 256-slot vectors per single task.
+    pub(crate) fn push_compacted(dst: &mut Vec<Block<S>>, mut block: Block<S>) {
+        if let Block::Objects { tasks } = &mut block {
+            if let Some(Block::Objects { tasks: prev }) = dst.last_mut() {
+                let space = BLOCK.saturating_sub(prev.len());
+                if space > 0 && !tasks.is_empty() {
+                    let take = space.min(tasks.len());
+                    prev.extend(tasks.drain(..take));
+                }
+            }
+            if tasks.is_empty() {
+                return;
+            }
+            block.shrink_objects();
+        }
+        dst.push(block);
+    }
+
     /// Map the states of a block of objects with `f`; an encoded block is
     /// kept as it is.
     pub(crate) fn try_map<T, E>(self, f: impl Fn(S) -> Result<T, E>) -> Result<Block<T>, E> {
@@ -304,6 +333,11 @@ impl<S> Block<S> {
             Block::Objects { .. } => None,
             Block::Encoded { seg, .. } => Some(seg),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn resident_seg_ptr(&self) -> Option<usize> {
+        self.seg().filter(|s| s.is_mem()).map(|s| Arc::as_ptr(s) as usize)
     }
 
     /// Whether `split_last` can split this block.

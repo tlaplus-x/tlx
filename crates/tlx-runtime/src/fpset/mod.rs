@@ -227,6 +227,10 @@ pub struct FpSet {
     table: Padded<UnsafeCell<Table>>,
     /// The number of entries.
     count: Count,
+    /// Configured initial home slots (used when shrinking on stratum clear).
+    initial: usize,
+    /// Hard cap on displacement-overflow segment bytes (`FpConfig::overflow_cap`).
+    overflow_cap: usize,
     /// The most home slots (`FpConfig::limit`, or less after `cap`).
     limit: AtomicUsize,
     shards: usize,
@@ -286,8 +290,11 @@ impl FpSet {
     pub fn with_config(config: FpConfig) -> FpSet {
         let ovf_cap = config.overflow_cap.unwrap_or(usize::MAX);
         let t = Table::new(config.initial.max(MIN_SLOTS), 0, ovf_cap);
+        let initial = t.n;
         let peak = t.bytes();
         let s = FpSet {
+            initial,
+            overflow_cap: ovf_cap,
             limit: AtomicUsize::new(config.limit.max(t.n)),
             shards: 1 << config.bits.min(MAX_BITS),
             table: Padded(UnsafeCell::new(t)),
@@ -771,6 +778,44 @@ impl FpSet {
         }
     }
 
+    /// Clear all fingerprints from both the in-memory table and any spilled
+    /// disk runs, resetting `len()` to `0` for the next sweep-line stratum
+    /// while preserving `limit`, `shards`, and `overflow_cap`.
+    ///
+    /// When `shrink_to_initial` is true (e.g. under memory pressure or after
+    /// disk rotation), the replacement table resets to the configured initial
+    /// slot count (clamped to `limit`); otherwise it keeps the current slot
+    /// count so similarly-sized strata avoid redundant growth.
+    ///
+    /// # Safety
+    /// Exclusive access (as `grow`): no other thread may read or write the set
+    /// concurrently (except reading atomic counters like `len` and `old_bytes`).
+    pub unsafe fn clear_exclusive(&self, shrink_to_initial: bool) {
+        self.peak_bytes.fetch_max(self.bytes(), Ordering::Relaxed);
+        // Drop any disk tier first: cancels/joins background merges, drops the
+        // old table, and deletes all spilled run blocks on disk.
+        // SAFETY: exclusive access (this function's contract).
+        let prev_disk = unsafe { (*self.disk.get()).take() };
+        drop(prev_disk);
+        self.old_mapped_bytes.store(0, Ordering::Relaxed);
+        let limit = self.limit();
+        let target_slots = if shrink_to_initial { self.initial.clamp(MIN_SLOTS, limit) } else { self.table().n.clamp(MIN_SLOTS, limit) };
+        let fresh = Table::new(target_slots, 0, self.overflow_cap);
+        // SAFETY: exclusive access (this function's contract); the previous
+        // table is no longer referenced by any thread.
+        let prev_table = unsafe { std::mem::replace(&mut *self.table.0.get(), fresh) };
+        drop(prev_table);
+        self.count.reset();
+        self.account();
+    }
+
+    /// Clear all fingerprints for the next sweep-line stratum under exclusive
+    /// mutable ownership (safe wrapper around [`Self::clear_exclusive`]).
+    pub fn clear_for_next_stratum(&mut self, shrink_to_initial: bool) {
+        // SAFETY: `&mut self` guarantees exclusive access to `self`.
+        unsafe { self.clear_exclusive(shrink_to_initial) };
+    }
+
     /// Publish the old table size and synchronize mapped slot-array bytes with
     /// `tlx_base::heap::anon_mmap_bytes` (after tables changed, with exclusive
     /// access). Displacement-overflow segments report their own anonymous
@@ -1138,6 +1183,23 @@ mod anon_mmap_tests {
             unsafe { set.rotate(None, 0, 1 << 18, false) }.unwrap();
             let rotated2_mapped = set.table().mapped_array_bytes();
             assert_eq!(tlx_base::heap::anon_mmap_bytes(), baseline + rotated2_mapped);
+
+            // Clear for next stratum (preserving grown capacity, dropping disk runs).
+            // SAFETY: single-threaded test has exclusive access to `set`.
+            unsafe { set.clear_exclusive(false) };
+            assert_eq!(set.len(), 0);
+            assert!(!set.spilling());
+            assert_eq!(set.old_bytes(), 0);
+            assert_eq!(set.run_count(), 0);
+            assert!(set.try_insert(0xDEAD_BEEF_CAFE_BABE).unwrap(), "cleared fp must be re-insertable");
+            assert_eq!(tlx_base::heap::anon_mmap_bytes(), baseline + set.table().mapped_array_bytes());
+
+            // Clear with shrink back to initial slots.
+            // SAFETY: single-threaded test has exclusive access to `set`.
+            unsafe { set.clear_exclusive(true) };
+            assert_eq!(set.len(), 0);
+            assert_eq!(set.slots(), 1 << 18);
+            assert_eq!(tlx_base::heap::anon_mmap_bytes(), baseline + initial_mapped);
         }
         spill.wait_for_writes();
         spill.wait_for_reads();

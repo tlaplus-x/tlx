@@ -235,6 +235,10 @@ pub(crate) struct Queue<'c, S> {
     spills: AtomicU64,
     /// Segments read ahead per list.
     window: usize,
+    /// Allow `Block::Objects` to pack tasks of differing depths (used by
+    /// sweep-line stratification, where checkpoints/archives are inactive and
+    /// each `Task` preserves its own `depth`).
+    pub(super) mixed_depth_objects: bool,
 }
 
 impl<'c, S> Queue<'c, S> {
@@ -283,7 +287,15 @@ impl<'c, S> Queue<'c, S> {
             spilled: AtomicBool::new(false),
             spills: AtomicU64::new(0),
             window,
+            mixed_depth_objects: false,
         }
+    }
+
+    /// Allow `Block::Objects` to pack tasks of differing depths without closing
+    /// on depth changes or eagerly reserving full 256-slot vectors.
+    pub(crate) fn with_mixed_depth_objects(mut self) -> Queue<'c, S> {
+        self.mixed_depth_objects = true;
+        self
     }
 
     /// This queue's encoded segments may go to disk (`spill_on`), in a file
@@ -315,6 +327,11 @@ impl<'c, S> Queue<'c, S> {
     /// A reader's scratch for this queue.
     pub(crate) fn scratch(&self) -> XorPrev {
         XorPrev::new(self.words)
+    }
+
+    /// Open a reader over a standalone block taken from a writer (`Queue::take`).
+    pub(crate) fn reader(&self, block: Block<S>, prev: &mut XorPrev) -> Reader<S> {
+        Reader::new(block, prev)
     }
 
     /// The segment buffer pool of this queue.
@@ -430,6 +447,27 @@ impl<'c, S> Queue<'c, S> {
                 last = Some(s);
             }
         }
+    }
+
+    /// Offer the resident segments of `blocks` to caller-managed generational
+    /// stores supplied by `pick_store` (called once per unique in-memory
+    /// segment). Returns the number of segments newly handed to disk.
+    pub(crate) fn spill_blocks_to(spill: &Spill, blocks: &[Block<S>], mut pick_store: impl FnMut() -> Option<Arc<BlockStore>>) -> u64 {
+        let mut last: Option<&Arc<Seg>> = None;
+        let mut count = 0u64;
+        for s in blocks.iter().filter_map(|b| b.seg()) {
+            if !last.is_some_and(|l| Arc::ptr_eq(l, s)) {
+                last = Some(s);
+                if !s.is_mem() {
+                    continue;
+                }
+                let Some(store) = pick_store() else { break };
+                if s.spill(spill, &store) == Spilled::Now {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     /// While spilling: offer the segments of the current level beyond the

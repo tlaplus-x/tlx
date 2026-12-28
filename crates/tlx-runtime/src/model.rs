@@ -468,6 +468,12 @@ pub fn sweep_actions_pipelined<M: Model + ?Sized>(
     Ok(())
 }
 
+/// Certified monotonic progress measure `Ψ(s)` for zero-regress sweep-line
+/// safety exploration (`∀ (s, t) ∈ Next, progress(s) <= progress(t)`).
+pub trait ProgressMeasure<S>: Sync {
+    fn progress(&self, s: &S) -> Result<u32, ModelError>;
+}
+
 /// The optional capabilities of a model (`Model::caps`): None is "not
 /// supported". The accessors give the defaults of a model without a
 /// capability.
@@ -868,6 +874,13 @@ pub trait Model: Sync {
     /// The optional capabilities of the model (see `Caps`).
     fn caps(&self) -> Caps<'_, Self::State> {
         Caps::default()
+    }
+
+    /// Optional certified monotonic progress measure (`ProgressMeasure`) for
+    /// zero-regress sweep-line frontier stratification and stratum-evictable
+    /// fingerprint sets. Defaults to `None` (standard BFS).
+    fn progress_measure(&self) -> Option<&dyn ProgressMeasure<Self::State>> {
+        None
     }
 
     fn invariant_names(&self) -> &[String];
