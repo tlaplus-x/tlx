@@ -5,7 +5,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from modelcheck.fuzz_spec import campaign, minimization, artifacts
-import math, os, random, re, tempfile, time, tracecheck, unittest
+import math, os, random, re, tempfile, tempdirs, time, tracecheck, unittest
 
 import cloud_verify
 import verify
@@ -909,6 +909,90 @@ class Comparison(unittest.TestCase):
             with patch.object(tracecheck, "check_against", return_value=("valid", "")):
                 self.assertEqual(fs_judgment.judge(root, "S", self.WANT, other, 1, {}, mode="default"), ([], "trace differs, valid"))
 
+
+
+    def test_simulate_generate_error_oracle(self):
+        want_ok = {"result": "success", "distinct": 10, "generated": 20, "depth": 4, "exit": 0}
+        error_out = ("Error: TLC threw an unexpected exception.\n"
+                     ": Probabilistic evaluation of next-state relation not implemented for CASE yet.\n")
+        got = {"result": "error", "exit": 75, "out": error_out, "error_class": "runtime",
+               "pre_init": False, "sim_flag": "-generate"}
+        calls = []
+
+        def oracle(d, name, extra_args=()):
+            calls.append((d, name, tuple(extra_args)))
+            return error_out, 255, 0.1
+
+        for label, out in (("direct CASE", error_out),
+                           ("function-lambda CASE", error_out + "in [f \\in S |-> CASE]\n")):
+            diffs, note = fs_judgment.judge("dir", "S", want_ok, {**got, "out": out}, 1, {},
+                                            mode="simulate", tlc_generate=oracle)
+            self.assertEqual(diffs, [], label)
+            self.assertIn("confirmed by TLC -generate oracle", note)
+        self.assertEqual(calls[0], ("dir", "S", ("-generate", "num=24", "-depth", "16", "-seed", "1")))
+        # Fail closed without an oracle or when the oracle succeeds or disagrees.
+        self.assertEqual(fs_judgment.judge("dir", "S", want_ok, got, 1, {}, mode="simulate")[0], ["result"])
+        ok_oracle = lambda d, name, extra_args=(): ("Model checking completed. No error has been found.\n", 0, 0.1)
+        self.assertEqual(fs_judgment.judge("dir", "S", want_ok, got, 1, {}, mode="simulate",
+                                           tlc_generate=ok_oracle)[0], ["result"])
+        other_class = lambda d, name, extra_args=(): ("Error: Temporal formula is a tautology.\n", 77, 0.1)
+        self.assertEqual(fs_judgment.judge("dir", "S", want_ok, got, 1, {}, mode="simulate",
+                                           tlc_generate=other_class)[0], ["error_class"])
+        want_live = {**want_ok, "result": "liveness failure", "violated": "Live", "exit": 12}
+        self.assertEqual(fs_judgment.judge("dir", "S", want_live, got, 1, {}, mode="simulate",
+                                           tlc_generate=oracle), ([], "confirmed by TLC -generate oracle"))
+
+    def test_simulate_constraint_and_quotient_fallthrough(self):
+        want_ok = {"result": "success", "distinct": 10, "generated": 20, "depth": 4, "exit": 0}
+        got = self.got(result="safety failure", violated="Inv1", exit=12, out="")
+        got_live = {"result": "liveness failure", "violated": "Live", "exit": 12, "out": "",
+                    "lasso": ([[("x", "0")]], 1), "trace": [("1: <Initial predicate>", "/\\ x = 0")]}
+        got_dead = {"result": "deadlock", "violated": None, "exit": 11, "out": "",
+                    "lasso": ([[("x", "0")]], None), "trace": [("1: <Initial predicate>", "/\\ x = 0")]}
+        with tempdirs.TemporaryDirectory(prefix="tlx-test-") as root:
+            for name, extra in (("Plain", ""), ("Constrained", "CONSTRAINT C\n"),
+                                ("AConstrained", "ACTION_CONSTRAINT AC\n"), ("Viewed", "VIEW V\n"),
+                                ("Symmetric", "SYMMETRY Sym\n"), ("Live", "PROPERTY Live\n")):
+                with open(os.path.join(root, name + ".cfg"), "w") as f:
+                    f.write("SPECIFICATION Spec\nINVARIANT Inv1\n" + extra)
+
+            with patch.object(tracecheck, "check", return_value=("valid", "")) as check:
+                self.assertEqual(fs_judgment.judge(root, "Plain", want_ok, got, 1, {}, mode="simulate")[0],
+                                 ["result"])
+                check.assert_not_called()
+                for name in ("Constrained", "AConstrained", "Viewed", "Symmetric"):
+                    with self.subTest(name=name):
+                        self.assertEqual(fs_judgment.judge(root, name, want_ok, got, 1, {},
+                                                           mode="simulate")[0], [])
+                self.assertTrue(check.call_args.kwargs["simulation"])
+                self.assertEqual(fs_judgment.judge(root, "Plain", want_ok, got_dead, 1, {},
+                                                   mode="simulate")[0], ["result"])
+                self.assertEqual(fs_judgment.judge(root, "Viewed", want_ok, got_dead, 1, {},
+                                                   mode="simulate")[0], ["result"])
+                self.assertEqual(fs_judgment.judge(root, "Constrained", want_ok, got_dead, 1, {},
+                                                   mode="simulate")[0], [])
+                self.assertEqual(fs_judgment.judge(root, "Live", want_ok, got_live, 1, {},
+                                                   mode="simulate")[0], ["result"])
+                self.assertEqual(fs_judgment.judge(root, "Constrained", want_ok, got_live, 1, {},
+                                                   mode="simulate")[0], [])
+                self.assertEqual(fs_judgment.judge(root, "Viewed", want_ok, got_live, 1, {},
+                                                   mode="simulate")[0], [])
+                init_prop = {"result": "init property failure", "violated": "P", "exit": 12, "out": "",
+                             "lasso": ([[("x", "0")]], None), "trace": [("1: <Initial predicate>", "/\\ x = 0")]}
+                self.assertEqual(fs_judgment.judge(root, "Constrained", want_ok, init_prop, 1, {},
+                                                   mode="simulate")[0], ["result"])
+            with patch.object(tracecheck, "check", return_value=("invalid", "not a transition")):
+                diffs, note = fs_judgment.judge(root, "Viewed", want_ok, got, 1, {}, mode="simulate")
+                self.assertEqual(diffs, ["trace"])
+                self.assertIn("invalid", note)
+            for inconclusive in (("unchecked", "TLC timed out after 300 s"),
+                                 ("unchecked", "cannot find the action of AP")):
+                with patch.object(tracecheck, "check", return_value=inconclusive):
+                    diffs, note = fs_judgment.judge(root, "Constrained", want_ok, got, 1, {},
+                                                    mode="simulate")
+                    self.assertEqual(diffs, ["trace"])
+                    self.assertIn("unchecked", note)
+
     def test_simulate_mode_judgment(self):
         want_ok = {"result": "success", "distinct": 10, "generated": 20, "depth": 4, "exit": 0}
         want_deep_viol = {**self.WANT, "depth": 8}
@@ -1020,6 +1104,19 @@ class Comparison(unittest.TestCase):
                 self.assertEqual(fs_judgment.judge(root, "LivePlain", want_live, bad, 1, {}, mode="simulate")[0], ["trace"])
             for bad in (malformed_safety_loop, malformed_init_prop, malformed_empty_trace):
                 self.assertEqual(fs_judgment.judge(root, "Plain", want_deep_viol, bad, 1, {}, mode="simulate")[0], ["trace"])
+
+    def test_run_tlx_records_sim_flag(self):
+        seen = set()
+        with patch.object(state_runner, "parity_args", side_effect=lambda binary, flags: flags), \
+                patch.object(state_runner, "tlx_env", return_value={}), \
+                patch.object(state_runner, "tlx_once", return_value={"result": "success", "out": ""}):
+            for i in range(64):
+                flags, _, _ = state_runner.mode_variant(f"F1_{i}", "simulate")
+                got = state_runner.run_tlx("binary", "/nonexistent", "S", "simulate", 60, key=f"F1_{i}")
+                self.assertIn(got["sim_flag"], ("-simulate", "-generate"))
+                self.assertIn(got["sim_flag"], flags)
+                seen.add(got["sim_flag"])
+        self.assertEqual(seen, {"-simulate", "-generate"})
 
 
 class Regressions(unittest.TestCase):
@@ -1302,6 +1399,279 @@ class FailClosedJudgmentAndReplay(unittest.TestCase):
                 cases = fs_replay.replay(runner, [spec.name], ["compile"], work)
             self.assertEqual(cases[0].status, "fail")
             self.assertIn("exit", cases[0].details["differs"])
+
+
+@unittest.skipUnless(tracecheck.java_available(), "no java")
+class SimulationTraceIntegration(unittest.TestCase):
+    """Judge + tracecheck end to end against pinned TLC for simulation semantics."""
+
+    @staticmethod
+    def write(d, tla, cfg):
+        with open(os.path.join(d, "S.tla"), "w") as f:
+            f.write(tla)
+        with open(os.path.join(d, "S.cfg"), "w") as f:
+            f.write(cfg)
+
+    def test_constraints_accept_final_violation_and_reject_intermediate(self):
+        tla = """---- MODULE S ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+Next == x' = x + 1 /\\ y' \\in {0, 1}
+Spec == Init /\\ [][Next]_<<x, y>>
+Inv == x < 2
+AP == [][x' = x]_<<x, y>>
+C == y = 0
+AC == y' = 0
+====
+"""
+        good = [[("x", "0"), ("y", "0")], [("x", "1"), ("y", "0")], [("x", "2"), ("y", "1")]]
+        bad = [[("x", "0"), ("y", "0")], [("x", "1"), ("y", "1")], [("x", "2"), ("y", "0")]]
+        want_ok = {"result": "success", "distinct": 10, "generated": 20, "depth": 4, "exit": 0}
+        with tempdirs.TemporaryDirectory(prefix="tlx-test-") as root:
+            cases = (
+                ("safety failure", "Inv", "CONSTRAINT C\n"),
+                ("property failure", "AP", "PROPERTY AP\nACTION_CONSTRAINT AC\n"),
+            )
+            for kind, name, extra in cases:
+                self.write(root, tla, "SPECIFICATION Spec\nINVARIANT Inv\n" + extra)
+                for states, verdict in ((good, []), (bad, ["trace"])):
+                    self.write(root, tla, "SPECIFICATION Spec\nINVARIANT Inv\n" + extra)
+                    got = {"result": kind, "violated": name, "exit": 12, "out": "",
+                           "lasso": (states, None), "trace": [("1:", "/\\ x = %s" % states[0][0][1])]}
+                    diffs, note = fs_judgment.judge(root, "S", want_ok, got, 1, {}, mode="simulate")
+                    self.assertEqual(diffs, verdict, (kind, states, note))
+
+    def test_view_and_symmetry_accept_concrete_trace_and_reject_unreachable(self):
+        tla = """---- MODULE S ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+Next == x' = x + 1 /\\ y' = y
+Spec == Init /\\ [][Next]_<<x, y>>
+Inv == x = 0
+View == x
+Sym == {}
+====
+"""
+        good = [[("x", "0"), ("y", "0")], [("x", "1"), ("y", "0")]]
+        bad = [[("x", "0"), ("y", "0")], [("x", "2"), ("y", "0")]]
+        want_ok = {"result": "success", "distinct": 10, "generated": 20, "depth": 4, "exit": 0}
+        with tempdirs.TemporaryDirectory(prefix="tlx-test-") as root:
+            for spec in ("VIEW View\n", "SYMMETRY Sym\n"):
+                cfg = "SPECIFICATION Spec\nINVARIANT Inv\n" + spec
+                self.write(root, tla, cfg)
+                for states, verdict in ((good, []), (bad, ["trace"])):
+                    got = {"result": "safety failure", "violated": "Inv", "exit": 12, "out": "",
+                           "lasso": (states, None), "trace": [("1:", "/\\ x = %s" % states[0][0][1])]}
+                    diffs, note = fs_judgment.judge(root, "S", want_ok, got, 1, {}, mode="simulate")
+                    self.assertEqual(diffs, verdict, (spec, states, note))
+            # A BFS-success spec without VIEW/SYMMETRY/CONSTRAINT still rejects up front.
+            self.write(root, tla, "SPECIFICATION Spec\nINVARIANT Inv\n")
+            got = {"result": "safety failure", "violated": "Inv", "exit": 12, "out": "",
+                   "lasso": (good, None), "trace": [("1:", "/\\ x = 0")]}
+            self.assertEqual(fs_judgment.judge(root, "S", want_ok, got, 1, {}, mode="simulate")[0],
+                             ["result"])
+
+    def test_generate_oracle_against_pinned_tlc(self):
+        variants = {
+            "direct CASE": "Next == CASE x = 0 -> x' = 1 [] OTHER -> x' = 0",
+            "function-lambda CASE": ("Next == ([f \\in {1} |-> (f = 1 \\/ "
+                                     "(CASE x = 0 -> TRUE [] OTHER -> FALSE))])[1] /\\ x' = 1 - x"),
+        }
+        want_ok = {"result": "success", "distinct": 10, "generated": 20, "depth": 4, "exit": 0}
+        with tempdirs.TemporaryDirectory(prefix="tlx-test-") as root:
+            for label, decl in variants.items():
+                tla = ("---- MODULE S ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\n"
+                       + decl + "\nSpec == Init /\\ [][Next]_x\n====\n")
+                self.write(root, tla, "SPECIFICATION Spec\n")
+                out, rc, _ = state_runner.run_tlc(
+                    root, "S", timeout=60, extra_args=("-generate", "num=24", "-depth", "16", "-seed", "1"))
+                self.assertIsNotNone(out)
+                got = tracecheck.must(out, rc)
+                got["out"], got["sim_flag"] = out, "-generate"
+                self.assertEqual(got["result"], "error", label)
+                self.assertIn("Probabilistic evaluation", out, label)
+                diffs, note = fs_judgment.judge(root, "S", want_ok, got, 1, {}, mode="simulate",
+                                                tlc_generate=state_runner.run_tlc)
+                self.assertEqual(diffs, [], label)
+                self.assertIn("confirmed by TLC -generate oracle", note)
+            tla = ("---- MODULE S ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\n"
+                   "Next == x' = 1 - x\nSpec == Init /\\ [][Next]_x\n====\n")
+            self.write(root, tla, "SPECIFICATION Spec\n")
+            got = {"result": "error", "exit": 75, "out": "Error: Probabilistic evaluation of CASE yet.\n",
+                   "error_class": "runtime", "pre_init": False, "sim_flag": "-generate"}
+            diffs, _ = fs_judgment.judge(root, "S", want_ok, got, 1, {}, mode="simulate",
+                                         tlc_generate=state_runner.run_tlc)
+            self.assertEqual(diffs, ["result"])
+
+    def test_scoped_action_guard_and_judge_negative_control(self):
+        tla = """---- MODULE S ----
+EXTENDS Integers
+VARIABLES x
+ActFn[i \\in 1..2] == i
+Init == x = 0
+Crash == ActFn[3] = 3 /\\ x' = x
+Branch == IF x = 0 THEN x' = 1 ELSE x' = 0 \\/ x' = 2
+Next == Crash \\/ Branch
+Spec == Init /\\ [][Next]_x
+Inv == x = 0
+C == x >= 0
+====
+"""
+        cfg = "SPECIFICATION Spec\nINVARIANT Inv\nCONSTRAINT C\n"
+        want_ok = {"result": "success", "distinct": 2, "generated": 2, "depth": 1, "exit": 0}
+        nested = tla.replace(
+            "Next == Crash \\/ Branch",
+            "Next ==\n"
+            "    \\/ Crash\n"
+            "    \\/ /\\ x = 1\n"
+            "       /\\ x' = 1 \\/ x' = 2\n"
+            "    \\/ x' = 1")
+        with tempdirs.TemporaryDirectory(prefix="tlx-test-") as root:
+            for label, module in (("inline", tla), ("nested-bullet", nested)):
+                self.write(root, module, cfg)
+                for states, verdict in (([[("x", "0")], [("x", "1")]], []),
+                                        ([[("x", "0")], [("x", "2")]], ["trace"])):
+                    got = {"result": "safety failure", "violated": "Inv", "exit": 12, "out": "",
+                           "lasso": (states, None), "trace": [("1:", "/\\ x = 0")]}
+                    diffs, note = fs_judgment.judge(root, "S", want_ok, got, 1, {}, mode="simulate")
+                    self.assertEqual(diffs, verdict, (label, note))
+
+    def test_simulation_liveness_enforces_constraints_and_action_constraints(self):
+        tla = """---- MODULE S ----
+EXTENDS Integers
+VARIABLES x
+Init == x \\in {0, 1}
+Next == x' = 1 - x
+Spec == Init /\\ [][Next]_x
+Live == []<>(x = 0)
+C == x = 0
+AC == x' = x
+====
+"""
+        want_ok = {"result": "success", "distinct": 2, "generated": 2, "depth": 1, "exit": 0}
+        cases = (
+            ([[("x", "1")]], "CONSTRAINT C\n"),                 # initial state fails C
+            ([[("x", "0")], [("x", "1")]], "CONSTRAINT C\n"),    # walk step fails C'
+            ([[("x", "0")], [("x", "1")]], "ACTION_CONSTRAINT AC\n"),  # walk step fails AC
+        )
+        with tempdirs.TemporaryDirectory(prefix="tlx-test-") as root:
+            for states, extra in cases:
+                self.write(root, tla, "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n" + extra)
+                got = {"result": "liveness failure", "violated": "Live", "exit": 13, "out": "",
+                       "lasso": (states, "stutter"), "trace": [("1:", "/\\ x = %s" % states[0][0][1])]}
+                diffs, note = fs_judgment.judge(root, "S", want_ok, got, 1, {}, mode="simulate")
+                self.assertEqual(diffs, ["trace"], (states, extra, note))
+
+    def test_simulation_liveness_return_edge_checks_action_constraint(self):
+        base = """---- MODULE S ----
+EXTENDS Integers
+VARIABLES x
+Init == x = 0
+Next == x' = 1 - x
+Spec == Init /\\ [][Next]_x
+AC == %s
+Live == (<>[](x = 1)) \\/ (<>[](x = 0))
+====
+"""
+        cfg = ("SPECIFICATION Spec\nPROPERTY Live\nACTION_CONSTRAINT AC\n"
+               "CHECK_DEADLOCK FALSE\n")
+        states = [[("x", "0")], [("x", "1")]]
+        want_ok = {"result": "success", "distinct": 2, "generated": 2, "depth": 2, "exit": 0}
+        got = {"result": "liveness failure", "violated": "Live", "exit": 13, "out": "",
+               "lasso": (states, 1), "trace": [("1:", "/\\ x = 0")]}
+        with tempdirs.TemporaryDirectory(prefix="tlx-test-") as root:
+            # The non-stuttering closing edge 1 -> 0 violates AC == x' = 1.
+            self.write(root, base % "x' = 1", cfg)
+            diffs, note = fs_judgment.judge(root, "S", want_ok, got, 1, {}, mode="simulate")
+            self.assertEqual(diffs, ["trace"], note)
+            # An allowed cycle with the same lasso and a satisfied AC validates.
+            self.write(root, base % "x' # x", cfg)
+            diffs, note = fs_judgment.judge(root, "S", want_ok, got, 1, {}, mode="simulate")
+            self.assertEqual(diffs, [], note)
+
+    def test_configured_operator_overrides_remain_opaque_for_judge(self):
+        base = """---- MODULE S ----
+EXTENDS Integers
+VARIABLES x
+ActFn[i \\in 1..2] == i
+Init == x = 0
+Crash == ActFn[3] = 3 /\\ x' = x
+Good == x' = 1
+Old == x' = 2
+%s
+Spec == Init /\\ [][Next]_x
+Inv == x = 0
+C == x >= 0
+====
+"""
+        cfg = "CONSTANT Old <- Good\nSPECIFICATION Spec\nINVARIANT Inv\nCONSTRAINT C\n"
+        want_ok = {"result": "success", "distinct": 1, "generated": 2, "depth": 2, "exit": 0}
+        variants = (("direct", "Next == Crash \\/ Old"),
+                    ("wrapped", "Wrap == Old\nNext == Crash \\/ Wrap"))
+        with tempdirs.TemporaryDirectory(prefix="tlx-test-") as root:
+            for label, decl in variants:
+                self.write(root, base % decl, cfg)
+                for states, verdict in (([[("x", "0")], [("x", "1")]], []),
+                                        ([[("x", "0")], [("x", "2")]], ["trace"])):
+                    got = {"result": "safety failure", "violated": "Inv", "exit": 12, "out": "",
+                           "lasso": (states, None), "trace": [("1:", "/\\ x = 0")]}
+                    diffs, note = fs_judgment.judge(root, "S", want_ok, got, 1, {}, mode="simulate")
+                    self.assertEqual(diffs, verdict, (label, states, note))
+
+    def test_same_line_first_bullet_layout_for_judge(self):
+        tla = """---- MODULE S ----
+EXTENDS Integers
+VARIABLES x
+ActFn[i \\in 1..2] == i
+Init == x = 0
+Crash == ActFn[3] = 3 /\\ x' = x
+Good == x' = 1
+Next == \\/ Crash
+        \\/ Good
+Spec == Init /\\ [][Next]_x
+Inv == x = 0
+C == x >= 0
+====
+"""
+        cfg = "SPECIFICATION Spec\nINVARIANT Inv\nCONSTRAINT C\n"
+        want_ok = {"result": "success", "distinct": 1, "generated": 2, "depth": 2, "exit": 0}
+        with tempdirs.TemporaryDirectory(prefix="tlx-test-") as root:
+            self.write(root, tla, cfg)
+            for states, verdict in (([[("x", "0")], [("x", "1")]], []),
+                                    ([[("x", "0")], [("x", "2")]], ["trace"])):
+                got = {"result": "safety failure", "violated": "Inv", "exit": 12, "out": "",
+                       "lasso": (states, None), "trace": [("1:", "/\\ x = 0")]}
+                diffs, note = fs_judgment.judge(root, "S", want_ok, got, 1, {}, mode="simulate")
+                self.assertEqual(diffs, verdict, (states, note))
+
+    def test_property_alias_wrapper_is_resolved_and_unchecked_is_rejected(self):
+        base = """---- MODULE S ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+Spec == Init /\\ [][Next]_x
+Prop == %s
+AP == Prop
+C == x = 0
+====
+"""
+        cfg = "SPECIFICATION Spec\nPROPERTY AP\nCONSTRAINT C\n"
+        want_ok = {"result": "success", "distinct": 1, "generated": 1, "depth": 1, "exit": 0}
+        with tempdirs.TemporaryDirectory(prefix="tlx-test-") as root:
+            # The wrapper resolves, and the spoofed transition violates Next.
+            self.write(root, base % "[][x' = 1]_x", cfg)
+            got = {"result": "property failure", "violated": "AP", "exit": 13, "out": "",
+                   "lasso": ([[("x", "0")], [("x", "2")]], None), "trace": [("1:", "/\\ x = 0")]}
+            diffs, note = fs_judgment.judge(root, "S", want_ok, got, 1, {}, mode="simulate")
+            self.assertEqual(diffs, ["trace"], note)
+            # A genuine action-property violation through the same alias validates.
+            self.write(root, base % "[][x' = 2]_x", cfg)
+            valid = {**got, "lasso": ([[("x", "0")], [("x", "1")]], None)}
+            diffs, note = fs_judgment.judge(root, "S", want_ok, valid, 1, {}, mode="simulate")
+            self.assertEqual(diffs, [], note)
 
 
 if __name__ == "__main__":

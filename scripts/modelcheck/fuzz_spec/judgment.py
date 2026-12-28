@@ -80,6 +80,27 @@ def deadlock_disabled(d, name):
     return any(v.upper() == "FALSE" for v in cfg_names(cfg_sections(cfg), "CHECK_DEADLOCK"))
 
 
+GENERATE_ORACLE_ARGS = ("-generate", "num=24", "-depth", "16", "-seed", "1")
+
+
+def _confirm_generate_error(d, name, got, tlc_generate):
+    """Confirm a `tlx -generate` evaluation error against pinned TLC in
+    `-generate` mode; fail closed on timeout, a different verdict or class."""
+    if tlc_generate is None:
+        return ["result"], "simulation -generate error has no TLC -generate oracle"
+    out, rc, _ = tlc_generate(d, name, extra_args=GENERATE_ORACLE_ARGS)
+    if out is None:
+        return ["result"], "TLC -generate oracle timed out on simulation error"
+    oracle = _annotate(must(out, rc), out)
+    if oracle.get("result") != "error":
+        return ["result"], f"TLC -generate did not confirm simulation error ({oracle.get('result')})"
+    if (got.get("error_class") is not None and oracle.get("error_class") is not None
+            and got.get("error_class") != oracle.get("error_class")):
+        return ["error_class"], (f"simulation error class {got.get('error_class')} differs from "
+                                 f"TLC -generate {oracle.get('error_class')}")
+    return [], "confirmed by TLC -generate oracle"
+
+
 def _is_startup_or_init_error(d, name, want, tlc_out):
     """Whether a TLC BFS error occurred during startup/config or Init (before
     finishing initial-state computation), so simulation must also error."""
@@ -102,7 +123,7 @@ def _is_startup_or_init_error(d, name, want, tlc_out):
     return True
 
 
-def judge_simulation(d, name, want, got, validated, interp=None, tlc_out=None):
+def judge_simulation(d, name, want, got, validated, interp=None, tlc_out=None, tlc_generate=None):
     """Soundness contract for seeded incomplete random walks (`-simulate`/`-generate`)
     against an exhaustive BFS oracle `want`."""
     want = _annotate(want, tlc_out if tlc_out is not None else want.get("out"))
@@ -128,12 +149,18 @@ def judge_simulation(d, name, want, got, validated, interp=None, tlc_out=None):
             return ["result"], "simulation missed startup/initial-state error"
         return [], ""
     if gres == "error":
+        sim_flag = got.get("sim_flag")
         if wres == "success":
             if (want.get("distinct") == 0
                     and "no state satisfying the initial state predicate" in got.get("out", "").lower()):
                 return [], "simulation reports empty initial state set (BFS distinct=0)"
+            if sim_flag == "-generate":
+                return _confirm_generate_error(d, name, got, tlc_generate)
             return ["result"], "simulation reported error on BFS-success spec"
         if is_startup_error(got) and wres != "error":
+            if sim_flag == "-generate" and wres not in ("error", "safety failure", "property failure",
+                                                        "init property failure"):
+                return _confirm_generate_error(d, name, got, tlc_generate)
             return ["result"], "simulation reported a startup error on a spec whose BFS oracle parsed and explored it"
         # BFS that stopped before exploring every reachable state (an
         # evaluation error, a safety/action-property violation, or an
@@ -142,6 +169,8 @@ def judge_simulation(d, name, want, got, validated, interp=None, tlc_out=None):
         # A completed graph (success, deadlock, liveness, postcondition) has
         # no such unexplored states: an evaluation error there is a difference.
         if wres not in ("error", "safety failure", "property failure", "init property failure"):
+            if sim_flag == "-generate":
+                return _confirm_generate_error(d, name, got, tlc_generate)
             return ["result"], f"simulation reported error on BFS-{wres} spec"
         return [], ""
     if gres in SAFETY or gres == "liveness failure":
@@ -161,11 +190,19 @@ def judge_simulation(d, name, want, got, validated, interp=None, tlc_out=None):
         states, loop = got.get("lasso") or ([], None)
         if reason := tracecheck.structural_error(gres, states, loop, names):
             return ["trace"], reason
+        # A BFS-success exception needs a positive TLC certificate: unchecked
+        # capabilities and timeouts are trace differences, not acceptance.
+        strict_certificate = False
         if wres == "success":
             has_constraint = bool(cfg_names(sections, "CONSTRAINT", "CONSTRAINTS",
                                             "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS"))
-            if gres != "deadlock" or not has_constraint:
+            quotiented = has_view_or_symmetry(cfg)
+            allowed = ((gres == "deadlock" and has_constraint) or
+                       (gres in ("safety failure", "property failure", "liveness failure")
+                        and (has_constraint or quotiented)))
+            if not allowed:
                 return ["result"], f"simulation reported {gres} on BFS-success spec"
+            strict_certificate = True
         elif (got.get("trace") and gres == wres
               and got.get("violated") == want.get("violated")
               and got.get("trace") == want.get("trace")):
@@ -174,7 +211,7 @@ def judge_simulation(d, name, want, got, validated, interp=None, tlc_out=None):
             return [], ""
         verdict, why = tracecheck.check(d, name, cfg, gres, states, loop, names,
                                         simulation=True, cache=validated)
-        if verdict in ("valid", "unchecked"):
+        if verdict == "valid" or (verdict == "unchecked" and not strict_certificate):
             return [], f"simulation trace {verdict}" + (f": {why}" if why else "")
         return ["trace"], f"simulation trace {verdict}: {why}"
     if wres == "success" or gres != wres:
@@ -182,7 +219,7 @@ def judge_simulation(d, name, want, got, validated, interp=None, tlc_out=None):
     return [], ""
 
 
-def judge(d, name, want, got, workers, validated, interp=None, mode="interp", tlc_out=None):
+def judge(d, name, want, got, workers, validated, interp=None, mode="interp", tlc_out=None, tlc_generate=None):
     """The differences between `want` (TLC's result, or the interpreter's)
     and `got` by the contract's tiers: (differences, note). A counterexample
     that differs from TLC's must be valid for TLC, with any worker count."""
@@ -196,7 +233,8 @@ def judge(d, name, want, got, workers, validated, interp=None, mode="interp", tl
     want = _annotate(want, tlc_out if tlc_out is not None else want.get("out"))
     got = _annotate(got, got.get("out"))
     if mode == "simulate":
-        return judge_simulation(d, name, want, got, validated, interp=interp, tlc_out=tlc_out)
+        return judge_simulation(d, name, want, got, validated, interp=interp, tlc_out=tlc_out,
+                                tlc_generate=tlc_generate)
     result = got.get("result")
     if result == "liveness failure":
         reason = trace_structure_error(result, got)

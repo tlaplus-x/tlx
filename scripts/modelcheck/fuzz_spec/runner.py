@@ -54,7 +54,7 @@ def mode_variant(name, mode):
 
 
 
-def run_tlc(d, name, timeout=TLC_TIMEOUT, workers=1):
+def run_tlc(d, name, timeout=TLC_TIMEOUT, workers=1, extra_args=()):
     """TLC's -tool output, exit code and wall time (None output: timeout).
 
     Action composition (`\\cdot`) needs its JVM feature, as in `spectest.py` and
@@ -68,7 +68,8 @@ def run_tlc(d, name, timeout=TLC_TIMEOUT, workers=1):
         # A caller without the module (a command-line/cleanup fixture) gets no
         # feature hint; TLC reports the missing module itself.
         features = ()
-    cmd = tlc_cmd(name + ".tla", ["-config", name + ".cfg", "-workers", str(workers), "-tool", "-fp", "0"],
+    args = ["-config", name + ".cfg", "-workers", str(workers), *extra_args, "-tool", "-fp", "0"]
+    cmd = tlc_cmd(name + ".tla", args,
                   features=features, jvm_extra=["-Xmx1g"],
                   state_dir=tempdirs.mkdtemp(prefix="tlc-states-", dir=d))
     p = run_proc(cmd, timeout, cwd=d, raise_timeout=False)
@@ -92,7 +93,10 @@ def run_tlx(binary, d, name, mode, timeout, distinct=None, key=None):
         with tempdirs.TemporaryDirectory(prefix="proofs-", dir=d) as proofdir:
             return tlx_once(cmd + ["-proofdir", proofdir], d, env, timeout)
     if mode != "recover":
-        return tlx_once(cmd, d, env, timeout)
+        r = tlx_once(cmd, d, env, timeout)
+        if mode == "simulate":
+            r["sim_flag"] = next(flag for flag in ("-simulate", "-generate") if flag in flags)
+        return r
     md = tempfile.mkdtemp(prefix="recover-", dir=d)
     try:
         every = max(1, (distinct or 3) // 3)
@@ -141,7 +145,8 @@ class Runner:
 
     def compare(self, d, name, want, got, workers, mode="interp", tlc_out=None, interp=None):
         """The same contract for generated specs and saved regressions."""
-        diffs, note = judge(d, name, want, got, workers, self.validated, mode=mode, tlc_out=tlc_out, interp=interp)
+        diffs, note = judge(d, name, want, got, workers, self.validated, mode=mode, tlc_out=tlc_out,
+                            interp=interp, tlc_generate=run_tlc)
         if (diffs and workers > 1 and set(diffs) <= {"result", "violated"}
                 and want.get("result") in SAFETY and got.get("result") in SAFETY
                 and not is_startup_error(want) and want.get("distinct") is not None
