@@ -112,11 +112,12 @@ pub(super) fn derive(
     branches: (&[Branch], &[(Branch, Vec<usize>)]),
     spec: CheckSpec<'_>,
     avoid_keys: Option<&BTreeSet<Arc<str>>>,
+    avoid_ints: Option<&BTreeSet<i32>>,
 ) -> Option<(Expr, Vec<String>, OpenCert)> {
     let (initial, step_pos) = branches;
     let a = derive_analysis(domains, control, phases, keys, branches, spec)?;
     let steps: Vec<Branch> = step_pos.iter().map(|(b, _)| b.clone()).collect();
-    let (view, fields) = a.view(program, initial, avoid_keys)?;
+    let (view, fields) = a.view(program, initial, avoid_keys, avoid_ints)?;
     let cert = lean::emit(&a, initial, &steps, spec)?;
     Some((view, fields, cert))
 }

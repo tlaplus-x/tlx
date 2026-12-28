@@ -395,18 +395,43 @@ impl Group {
     }
 
     /// Canonicalize a single projected value under `try_total_cmp` (used by
-    /// `InterpModel::projected_orbit` when internal sentinels may mix types).
-    pub(super) fn least_total_perm(&self, val: &Value) -> EResult<Option<ChosenPerm<'_>>> {
+    /// `InterpModel::projected_orbit` when internal sentinels may mix types),
+    /// respecting an optional `ScalarsetLayout` for `SymGroupKind::Int` groups.
+    pub(super) fn least_total_perm_with_layout(
+        &self,
+        val: &Value,
+        layout: Option<&tlx_value::ScalarsetLayout>,
+    ) -> EResult<Option<ChosenPerm<'_>>> {
+        let lay_slice = layout.map(std::slice::from_ref);
         match &self.kind {
             GroupKind::Empty => Ok(None),
-            GroupKind::Factorized(_) | GroupKind::SemiFactorized(_) => {
+            GroupKind::Factorized(fg) => {
                 let slice = std::slice::from_ref(val);
-                self.choose_perm(&mut StateVals::Given(slice), &[0], CmpMode::Total, false)
+                let mut sv = StateVals::Given(slice);
+                match self
+                    .choose_factorized_with_layouts(fg, &mut sv, &[0], CmpMode::Total, false, lay_slice, |win| fg.to_chosen_perm(win))?
+                {
+                    FactorChoice::Done(p) => Ok(p),
+                    FactorChoice::FallbackOrdered => {
+                        Ok(choose_factorized_lazy_ordered(fg, &mut sv, &[0], lay_slice)?.map(|img| ChosenPerm::factor_heap(fg, img)))
+                    }
+                }
+            }
+            GroupKind::SemiFactorized(semi) => {
+                let slice = std::slice::from_ref(val);
+                let mut sv = StateVals::Given(slice);
+                let Some((coset_idx, f_img)) =
+                    self.choose_semi_factorized_with_layouts(semi, &mut sv, &[0], CmpMode::Total, false, lay_slice)?
+                else {
+                    return Ok(None);
+                };
+                Ok(semi.to_chosen_perm(coset_idx, f_img))
             }
             GroupKind::Explicit { perms, .. } => {
+                let eff = layout.unwrap_or(&ScalarsetLayout::Plain);
                 let mut best: Option<(usize, Value)> = None;
                 for (i, p) in perms.iter().enumerate() {
-                    let Some(image) = p.apply(val)? else { continue };
+                    let Some(image) = p.apply_with_layout(val, eff)? else { continue };
                     let cur = best.as_ref().map_or(val, |(_, v)| v);
                     if try_total_cmp(&image, cur)?.is_lt() {
                         best = Some((i, image));
@@ -515,18 +540,31 @@ impl Group {
         mode: CmpMode,
         cache_bags: bool,
     ) -> EResult<Option<(Option<usize>, Option<Vec<u16>>)>> {
+        self.choose_semi_factorized_with_layouts(semi, vals, order, mode, cache_bags, self.var_layouts())
+    }
+
+    fn choose_semi_factorized_with_layouts(
+        &self,
+        semi: &SemiFactorizedGroup,
+        vals: &mut StateVals,
+        order: &[usize],
+        mode: CmpMode,
+        cache_bags: bool,
+        layouts: Option<&[tlx_value::ScalarsetLayout]>,
+    ) -> EResult<Option<(Option<usize>, Option<Vec<u16>>)>> {
+        let layout_at = |var: usize| layouts.and_then(|ls| ls.get(var)).unwrap_or(&ScalarsetLayout::Plain);
         if mode == CmpMode::Tlc {
-            let safe = order.iter().all(|&var| is_orbit_cmp_safe_by(vals.get(var), self.var_layout(var), &|a| semi.is_moved(a)));
+            let safe = order.iter().all(|&var| is_orbit_cmp_safe_by(vals.get(var), layout_at(var), &|a| semi.is_moved(a)));
             if !safe {
-                return choose_semi_factorized_lazy_ordered(semi, vals, order, self.var_layouts());
+                return choose_semi_factorized_lazy_ordered(semi, vals, order, layouts);
             }
         }
         let mut best_h: Option<usize> = None;
         let mut best_f: Option<Vec<u16>> =
-            match self.choose_factorized(&semi.fg, vals, order, mode, cache_bags, |win| semi.extract_img(win))? {
+            match self.choose_factorized_with_layouts(&semi.fg, vals, order, mode, cache_bags, layouts, |win| semi.extract_img(win))? {
                 FactorChoice::Done(img) => img,
                 FactorChoice::FallbackOrdered => {
-                    return choose_semi_factorized_lazy_ordered(semi, vals, order, self.var_layouts());
+                    return choose_semi_factorized_lazy_ordered(semi, vals, order, layouts);
                 }
             };
 
@@ -535,7 +573,7 @@ impl Group {
             let mut changed = false;
             for &var in order {
                 let v = vals.get(var);
-                match h.apply_with_layout(v, self.var_layout(var))? {
+                match h.apply_with_layout(v, layout_at(var))? {
                     Some(hv) => {
                         h_vals[var] = hv;
                         changed = true;
@@ -546,19 +584,25 @@ impl Group {
             if !changed {
                 continue;
             }
-            let cand_f = match self
-                .choose_factorized(&semi.fg, &mut StateVals::Given(&h_vals), order, mode, cache_bags, |win| semi.extract_img(win))?
-            {
+            let cand_f = match self.choose_factorized_with_layouts(
+                &semi.fg,
+                &mut StateVals::Given(&h_vals),
+                order,
+                mode,
+                cache_bags,
+                layouts,
+                |win| semi.extract_img(win),
+            )? {
                 FactorChoice::Done(img) => img,
                 FactorChoice::FallbackOrdered => {
-                    return choose_semi_factorized_lazy_ordered(semi, vals, order, self.var_layouts());
+                    return choose_semi_factorized_lazy_ordered(semi, vals, order, layouts);
                 }
             };
             let cand_pm = PermMap::from_semi(Some(h), &semi.fg, cand_f.as_deref());
             let best_pm = PermMap::from_semi(best_h.map(|bi| &semi.cosets[bi]), &semi.fg, best_f.as_deref());
             for &var in order {
                 let v = vals.get(var);
-                match cmp_images_mode(mode, cand_pm, v, best_pm, v, self.var_layout(var))? {
+                match cmp_images_mode(mode, cand_pm, v, best_pm, v, layout_at(var))? {
                     Ordering::Greater => break,
                     Ordering::Equal => {}
                     Ordering::Less => {
@@ -581,6 +625,20 @@ impl Group {
         cache_bags: bool,
         finish: impl FnOnce(&Partition) -> R,
     ) -> EResult<FactorChoice<R>> {
+        self.choose_factorized_with_layouts(fg, vals, order, mode, cache_bags, self.var_layouts(), finish)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn choose_factorized_with_layouts<R>(
+        &self,
+        fg: &FactorizedGroup,
+        vals: &mut StateVals,
+        order: &[usize],
+        mode: CmpMode,
+        cache_bags: bool,
+        layouts: Option<&[tlx_value::ScalarsetLayout]>,
+        finish: impl FnOnce(&Partition) -> R,
+    ) -> EResult<FactorChoice<R>> {
         let check_cmp_safe = mode == CmpMode::Tlc;
         LEAST_BUF.with(|b| {
             let mut b = b.borrow_mut();
@@ -591,7 +649,7 @@ impl Group {
             let mut cands: Option<Vec<Partition>> = None;
 
             for &var in order {
-                let layout = self.var_layout(var);
+                let layout = layouts.and_then(|ls| ls.get(var)).unwrap_or(&ScalarsetLayout::Plain);
                 if let Some(cs) = &mut cands {
                     if cs.len() == 1 {
                         let only = cs.pop().unwrap();

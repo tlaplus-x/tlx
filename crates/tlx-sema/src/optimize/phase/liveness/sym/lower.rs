@@ -12,8 +12,13 @@ use crate::{builtins::Builtin as B, hir::*, Program};
 use super::super::super::{
     collect_unchanged_excluding,
     domain::Atom,
-    equiv_sym::{classify_key_set, fold_form_conj, lower::LowerCtx, AtomKey, GroupInfo, GroupMask, MovedKeys},
-    sym_totality, Branch, CheckSpec, OpenCert,
+    equiv_sym::{
+        classify_key_set_for_int_group, fold_form_conj, lower::LowerCtx, output as equiv_out, AtomKey, ConstOracle, GroupInfo, GroupMask,
+        MovedKeys,
+    },
+    spec::ScalarsetLayout,
+    sym_totality::{self, Shape},
+    Branch, CheckSpec, OpenCert,
 };
 use super::super::lean::{
     extract_seed, is_managed_assignment,
@@ -41,6 +46,8 @@ pub(super) fn emit_composed(
     steps: &[Branch],
     spec: CheckSpec<'_>,
     orig_init: &Expr,
+    oracle: Option<&dyn ConstOracle>,
+    var_layouts: Option<&[ScalarsetLayout]>,
 ) -> Option<OpenCert> {
     let fields: Vec<Slot> = a.data_slots();
     let phases: Vec<Atom> = a.phases.iter().cloned().collect();
@@ -48,7 +55,35 @@ pub(super) fn emit_composed(
         return None;
     }
 
-    let mut ctx = LowerCtx::new(program, groups, all_keys, const_bindings, totality);
+    let ctrl_shape = totality.var_shapes().get(a.control.var().idx())?;
+    let control_int_group = match ctrl_shape {
+        Shape::Func { dom, .. } => match &**dom {
+            Shape::IntKey { groups: mask } if mask.count_ones() == 1 => Some(mask.trailing_zeros() as usize),
+            _ => None,
+        },
+        _ => None,
+    };
+    let phase_shape = match &a.control {
+        Control::Var { .. } => match ctrl_shape {
+            Shape::Func { range, .. } if a.keys.is_some() => &**range,
+            other => other,
+        },
+        Control::RecordField { field, .. } => {
+            let rec = match ctrl_shape {
+                Shape::Func { range, .. } if a.keys.is_some() => &**range,
+                other => other,
+            };
+            match rec {
+                Shape::Record(fs) => fs.get(field)?,
+                _ => return None,
+            }
+        }
+    };
+    if !totality.is_shape_key_free(phase_shape) {
+        return None;
+    }
+
+    let mut ctx = LowerCtx::new_with_oracle(program, groups, all_keys, const_bindings, totality, oracle);
 
     // Phases must be key-free atoms so `phaseVal` is invariant under `GroupPerm`.
     let mut phase_atom_ids = Vec::with_capacity(phases.len());
@@ -64,7 +99,7 @@ pub(super) fn emit_composed(
             (false, vec![dummy_id], 0u16, "Sum.inl ⟨0, by decide⟩".to_string())
         }
         Some(ks) => {
-            let (sym_groups, fixed_atoms) = classify_key_set(ks, groups, all_keys)?;
+            let (sym_groups, fixed_atoms) = classify_key_set_for_int_group(ks, groups, all_keys, control_int_group)?;
             let mut mask: GroupMask = 0;
             for &gi in &sym_groups {
                 mask |= 1u16 << gi;
@@ -96,7 +131,7 @@ pub(super) fn emit_composed(
         let is_dead_somewhere = a.live.get(slot).is_some_and(|ps| ps.len() < phases.len());
         let sentinel = match installed_sentinels.get(slot) {
             Some(s) => s.clone(),
-            None => a.sentinel_for_slot(slot, initial, Some(&avoid_keys), orig_init.span)?,
+            None => a.sentinel_for_slot(slot, initial, Some(&avoid_keys), Some(&all_keys.int), orig_init.span)?,
         };
         match ctx.lower_empty_var_expr(&sentinel) {
             Some(expr) => sentinel_exprs.push(expr),
@@ -188,6 +223,7 @@ pub(super) fn emit_composed(
     }
 
     let branch_count = seeds.len().max(cases.len());
+    let var_sorts = equiv_out::build_var_sorts(var_layouts, &mut ctx)?;
     Some(output::render(&RenderSpec {
         program,
         groups,
@@ -216,6 +252,7 @@ pub(super) fn emit_composed(
         action_obs_form: &action_obs_form,
         fallback_expr: &fallback_expr,
         constrained: spec.is_constrained(),
+        var_sorts: var_sorts.as_deref(),
     }))
 }
 

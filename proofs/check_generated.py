@@ -37,6 +37,9 @@ SUPPORTED_NAMESPACES = (
     "GeneratedThresholdSymmetry",
     "GeneratedTemporalSymmetry",
     "GeneratedTemporalSubgroupSymmetry",
+    "GeneratedPartialTemporalSymmetry",
+    "GeneratedPartialTemporalSubgroupSymmetry",
+    "GeneratedErasedTemporal",
     "GeneratedConfluence",
     "GeneratedConfluenceSymmetry",
 )
@@ -94,6 +97,9 @@ DEFAULT_CASES = (
     ("GeneratedSubgroupSymmetry", "check", "proofs/symmetry/RingAut.tla", None, ("-interp",), (0,)),
     ("GeneratedTemporalSymmetry", "check", "proofs/symmetry/TemporalKeyed.tla", None, ("-interp",), (0,)),
     ("GeneratedTemporalSubgroupSymmetry", "check", "proofs/symmetry/TemporalSubgroup.tla", None, ("-interp",), (0,)),
+    ("GeneratedPartialTemporalSymmetry", "check", "proofs/symmetry/PartialTemporalKeyed.tla", None, ("-interp",), (0,)),
+    ("GeneratedPartialTemporalSubgroupSymmetry", "check", "proofs/symmetry/PartialTemporalSubgroup.tla", None, ("-interp",), (0,)),
+    ("GeneratedErasedTemporal", "check", "proofs/symmetry/ErasedTemporalScratch.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/TupleView.tla", None, ("-interp",), (0,)),
     ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/TupleViewErased.tla", None, ("-interp",), (0,)),
     ("GeneratedChooseSymmetry", "check", "proofs/symmetry/ChooseSym.tla", None, ("-interp",), (0,)),
@@ -189,6 +195,30 @@ DEFAULT_CASES = (
         "check",
         "proofs/counter/ThresholdProtocol.tla",
         "INIT Init\nNEXT Next\nCONSTANT Actor = {\"a1\", \"a2\", \"a3\"}\nINVARIANTS\n  TypeOK\n  EscalatedImpliesRetries\n  DegradedImpliesFailure\nCONSTRAINT TypeOK\nCHECK_DEADLOCK TRUE\n",
+        ("-interp", "-optimize"),
+        (0,),
+    ),
+    (
+        "GeneratedErasedEquivSymmetry",
+        "check",
+        "proofs/symmetry/Erased.tla",
+        "CONSTANTS Proc = {1, 2, 3}\n  Limit = 2\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ("-interp", "-optimize"),
+        (0,),
+    ),
+    (
+        "GeneratedFieldSymmetry",
+        "check",
+        "proofs/field/ActionChecks.tla",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT Actors = {0, 1, 2}\nCONSTANT Rounds = 2\nCONSTANT Values = {5, 6}\nCHECK_DEADLOCK FALSE\n",
+        ("-interp", "-optimize"),
+        (0,),
+    ),
+    (
+        "GeneratedThresholdSymmetry",
+        "check",
+        "proofs/counter/ThresholdProtocol.tla",
+        "INIT Init\nNEXT Next\nCONSTANT Actor = {1, 2, 3}\nINVARIANTS\n  TypeOK\n  EscalatedImpliesRetries\n  DegradedImpliesFailure\nCONSTRAINT TypeOK\nCHECK_DEADLOCK TRUE\n",
         ("-interp", "-optimize"),
         (0,),
     ),
@@ -368,6 +398,49 @@ MUTATION_RULES = {
     "GeneratedTemporalSubgroupSymmetry": (
         KEY_RENAME_MUTATION + SUBGROUP_CORE_MUTATIONS + _sim_quotient_mutations("temporal subgroup quotient") + TEMPORAL_COMMON_MUTATIONS
     ),
+    "GeneratedPartialTemporalSymmetry": (
+        RAW_RENAME_MUTATIONS
+        + RAW_NO_KEY_MUTATION
+        + _sim_quotient_mutations("partial temporal quotient")
+        + TEMPORAL_COMMON_MUTATIONS
+        + (
+            ("def errorAt (s : S) : Prop :=\n  m.initErr s ∨ m.stepErr s ∨ m.obsErr s ∨ m.temporalErr s",
+             "def errorAt (s : S) : Prop :=\n  False ∧ (m.initErr s ∨ m.stepErr s ∨ m.obsErr s ∨ m.temporalErr s)",
+             "dropped partial temporal error obligations"),
+            ("def temporalErr (s : S) : Prop :=\n  m.temporalStateErr s ∨ ∃ t : S, m.toTemporalSystem.admittedOrStutter s t ∧ m.temporalStepErr s t",
+             "def temporalErr (s : S) : Prop :=\n  False ∧ (m.temporalStateErr s ∨ ∃ t : S, m.toTemporalSystem.admittedOrStutter s t ∧ m.temporalStepErr s t)",
+             "dropped temporal atom/fairness evaluation error obligations"),
+        )
+    ),
+    "GeneratedPartialTemporalSubgroupSymmetry": (
+        RAW_RENAME_MUTATIONS
+        + RAW_NO_KEY_MUTATION
+        + SUBGROUP_CORE_MUTATIONS
+        + _sim_quotient_mutations("partial temporal subgroup quotient")
+        + TEMPORAL_COMMON_MUTATIONS
+        + (
+            ("def errorAt (s : S) : Prop :=\n  m.initErr s ∨ m.stepErr s ∨ m.obsErr s ∨ m.temporalErr s",
+             "def errorAt (s : S) : Prop :=\n  False ∧ (m.initErr s ∨ m.stepErr s ∨ m.obsErr s ∨ m.temporalErr s)",
+             "dropped partial temporal error obligations"),
+            ("def temporalErr (s : S) : Prop :=\n  m.temporalStateErr s ∨ ∃ t : S, m.toTemporalSystem.admittedOrStutter s t ∧ m.temporalStepErr s t",
+             "def temporalErr (s : S) : Prop :=\n  False ∧ (m.temporalStateErr s ∨ ∃ t : S, m.toTemporalSystem.admittedOrStutter s t ∧ m.temporalStepErr s t)",
+             "dropped temporal atom/fairness evaluation error obligations"),
+        )
+    ),
+    "GeneratedErasedTemporal": (
+        ("fun i => match m.slotUpdate i b c d w with\n    | none => h i\n    | some v => v",
+         "fun i => match m.slotUpdate i b c d w with\n    | none => h i\n    | some _ => h i",
+         "dropped hidden slot overwrite in applyBranch"),
+        ("step c d choice := m.branchStep choice.1 c d choice.2",
+         "step c d choice := False ∧ m.branchStep choice.1 c d choice.2",
+         "removed erased temporal reduced successors"),
+        ("fun n => if n < P then σ n else σ (P + (n - P) % L)",
+         "fun n => if n < P then σ n else σ P",
+         "collapsed periodic lasso cycle to constant state"),
+        ("∃ d, m.rawOrStutterReduced c d ∧ m.reducedFairTaken k c d",
+         "∃ d, m.admittedOrStutterReduced c d ∧ m.reducedFairTaken k c d",
+         "restricted reduced graph-step fairness enabledness to admitted steps only"),
+    ),
     "GeneratedConfluence": CONFLUENCE_PRIO_MUTATION + (
         ("∃ t : Fin TauCount, m.tauStep t s u ∧ ∀ t' : Fin TauCount, t'.val < t.val → ¬ m.tauEnabled t' s", "∃ t : Fin TauCount, m.tauStep t s u", "dropped deterministic priority ordering on tauPrio"),
         ("next s t := ∃ a : Fin ActCount, m.actionStep a s t", "next s t := False ∧ ∃ a : Fin ActCount, m.actionStep a s t", "discarded concrete action transitions"),
@@ -428,6 +501,17 @@ def invoke(lean, path):
 
 
 MIN_CACHE_PREFIX_BYTES = 40_000
+MIN_KERNEL_PREFIX_BYTES = 10_000
+REJECTION_ERROR_MARKERS = (
+    "error: Tactic",
+    "error: 'change' tactic failed",
+    "error: Type mismatch",
+    "error: type mismatch",
+    "error: Application type mismatch",
+    "error: unsolved goals",
+    "error: omega could not prove the goal",
+    "error: invalid `▸` notation",
+)
 GENERATED_META_RE = re.compile(
     r"(?m)^namespace TlxOptimization\.Generated\n.*?^end TlxOptimization\.Generated\n",
     flags=re.S,
@@ -533,12 +617,44 @@ def split_cacheable_prefix(orig, mutated, min_bytes=MIN_CACHE_PREFIX_BYTES):
     return cache_prefix, body
 
 
-class PreambleCache:
-    """Compile each repeated unchanged certificate prefix once into a temporary `.olean`.
+def extract_mutated_kernel_prefix(orig, mutated, min_bytes=MIN_KERNEL_PREFIX_BYTES):
+    """Return the shortest closed top-level prefix of `mutated` containing the entire mutation
+    when followed by later top-level blocks (e.g. `PartialEval`, `Generated...`).
 
-    Used ONLY for negative mutations when at least `min_uses` mutations share the same
-    unchanged top-level prefix. Positive certificate checks always invoke Lean on the
-    exact standalone file with zero imports.
+    By Lean 4's sequential top-to-bottom elaboration, if a closed prefix fails with a valid
+    proof error (and no malformed scope/identifier error), any full certificate extending
+    that prefix fails identically. Stripping unreferenced `TlxOptimization.Generated`
+    metadata lets certificates sharing the same static kernel reuse one verified rejection.
+    """
+    common_suffix = 0
+    max_s = min(len(orig), len(mutated))
+    while common_suffix < max_s and orig[len(orig) - 1 - common_suffix] == mutated[len(mutated) - 1 - common_suffix]:
+        common_suffix += 1
+    diff_end = len(mutated) - common_suffix
+    end_after_diff = None
+    for end_offset, _, is_close, depth, comment_depth in _iter_lean_scope_lines(mutated):
+        if depth < 0:
+            return None
+        if is_close and depth == 0 and comment_depth == 0 and end_offset >= diff_end:
+            end_after_diff = end_offset
+            break
+    if end_after_diff is None or end_after_diff >= len(mutated):
+        return None
+    prefix = mutated[:end_after_diff]
+    m = GENERATED_META_RE.search(prefix)
+    if m and "Generated." not in prefix[:m.start()] and "Generated." not in prefix[m.end():]:
+        prefix = prefix[:m.start()] + prefix[m.end():]
+    if len(prefix) < min_bytes:
+        return None
+    return prefix
+
+
+class PreambleCache:
+    """Compile each repeated unchanged certificate prefix once into a temporary `.olean`,
+    and cache verified proof rejections of repeated mutated closed kernel prefixes.
+
+    Used ONLY for negative mutations. Positive certificate checks always invoke Lean on the
+    exact standalone file with zero imports and zero truncation.
     """
 
     def __init__(self, lean, root_dir):
@@ -548,6 +664,8 @@ class PreambleCache:
         self._key_locks = {}
         self._modules = {}
         self._directives = {}
+        self._kernel_locks = {}
+        self._kernel_rejections = {}
 
     def _key(self, preamble):
         return hashlib.sha256(preamble.encode("utf-8")).hexdigest()[:16]
@@ -615,6 +733,38 @@ class PreambleCache:
             env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             timeout=600, check=False,
         )
+
+    def invoke_kernel_rejection(self, path, kernel_prefix, full_source):
+        key = self._key(kernel_prefix)
+        with self._lock:
+            if key in self._kernel_rejections:
+                cached = self._kernel_rejections[key]
+                if cached is not None:
+                    return cached
+                cached_miss = True
+            else:
+                cached_miss = False
+                klock = self._kernel_locks.setdefault(key, threading.Lock())
+        if not cached_miss:
+            with klock:
+                with self._lock:
+                    if key in self._kernel_rejections:
+                        cached = self._kernel_rejections[key]
+                        if cached is not None:
+                            return cached
+                        cached_miss = True
+                if not cached_miss:
+                    path.write_text(kernel_prefix)
+                    res = invoke(self.lean, path)
+                    is_malformed = any(m in res.stdout for m in MALFORMED_ERROR_MARKERS)
+                    is_rejected = res.returncode != 0 and any(m in res.stdout for m in REJECTION_ERROR_MARKERS)
+                    stored = res if (is_malformed or is_rejected) else None
+                    with self._lock:
+                        self._kernel_rejections[key] = stored
+                    if stored is not None:
+                        return stored
+        path.write_text(full_source)
+        return invoke(self.lean, path)
 
 
 def has_decl_line(block, line):
@@ -761,18 +911,28 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
     if namespace in {
         "GeneratedEquivSymmetry",
         "GeneratedErasedEquivSymmetry", "GeneratedFieldSymmetry", "GeneratedThresholdSymmetry",
-        "GeneratedTemporalSymmetry",
+        "GeneratedTemporalSymmetry", "GeneratedPartialTemporalSymmetry",
     }:
         theorems |= {"orbit_key_equivalent"}
     if is_partial:
         theorems |= {"init_error_preserved", "error_preserved", "error_reachable_preserved"}
         if is_constrained:
             theorems |= {"constrained_error_reachable_preserved"}
+    if namespace in {"GeneratedPartialTemporalSymmetry", "GeneratedPartialTemporalSubgroupSymmetry"}:
+        theorems |= {
+            "init_error_preserved",
+            "error_preserved",
+            "error_reachable_preserved",
+            "temporal_error_reachable_preserved",
+            "error_free_temporal_optimization_correct",
+        }
+        if is_constrained:
+            theorems |= {"constrained_error_reachable_preserved"}
     if namespace in {"GeneratedChooseSymmetry", "GeneratedKeyedChooseSymmetry"}:
         theorems |= {"inductive_invariant", "orbit_key_equivalent"}
     if namespace == "GeneratedFreshAllocSymmetry":
         theorems |= {"generators_valid", "generated_subgroup_sound", "inductive_invariant", "orbit_key_equivalent"}
-    if namespace in {"GeneratedSubgroupSymmetry", "GeneratedTemporalSubgroupSymmetry"}:
+    if namespace in {"GeneratedSubgroupSymmetry", "GeneratedTemporalSubgroupSymmetry", "GeneratedPartialTemporalSubgroupSymmetry"}:
         theorems |= {"generators_valid", "generated_subgroup_sound", "orbit_key_equivalent"}
     if namespace == "GeneratedConfluenceSymmetry":
         theorems |= {
@@ -782,13 +942,27 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
             "quotient_confluence_certificate",
             "orbit_key_equivalent",
         }
-    if namespace in {"GeneratedTemporalSymmetry", "GeneratedTemporalSubgroupSymmetry"}:
+    if namespace in {
+        "GeneratedTemporalSymmetry",
+        "GeneratedTemporalSubgroupSymmetry",
+        "GeneratedPartialTemporalSymmetry",
+        "GeneratedPartialTemporalSubgroupSymmetry",
+    }:
         theorems |= {
             "trace_projects",
             "quotient_trace_lifts",
             "temporal_optimization_correct",
             "quotient_lasso_lifts",
             "orbit_finite",
+        }
+    if namespace == "GeneratedErasedTemporal":
+        theorems |= {
+            "hiddenWritesConsistent",
+            "fairSubPreserved",
+            "trace_projects",
+            "reduced_trace_lifts",
+            "temporal_optimization_correct",
+            "reduced_lasso_lifts",
         }
     if has_int_sorts:
         theorems |= {"sorts_valid"}
@@ -836,7 +1010,8 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
 
         def add_mutation(mutated_full, label):
             cache_prefix, body = split_cacheable_prefix(source, mutated_full)
-            mutated_sources.append((body, label, cache_prefix))
+            kernel_prefix = extract_mutated_kernel_prefix(source, mutated_full) if cache_prefix is None else None
+            mutated_sources.append((body, label, cache_prefix, kernel_prefix))
 
         def add_preamble_mutation(before, after, label):
             new_preamble = replace_once_in(preamble, before, after, path, label)
@@ -1009,56 +1184,140 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 if int_group_match is None:
                     raise RuntimeError(f"{path}: groupIsInt has no Int scalarset group")
                 int_gi = int(int_group_match.group(1))
+                is_threshold = namespace == "GeneratedThresholdSymmetry"
+                obs_pat = (
+                    r"^(def obsTest : SymTest GroupCount cap CoreVar := )([^\n]+)$"
+                    if is_threshold
+                    else r"^(def obsForm : Form GroupCount [^\n]+ := )([^\n]+)$"
+                )
+                def _wrap_bad_form(m, bad_form, threshold=is_threshold):
+                    if threshold:
+                        return f"{m.group(1)}(SymTest.conj (SymTest.pure ({bad_form})) ({m.group(2)}))"
+                    return f"{m.group(1)}(Form.conj ({bad_form}) {m.group(2)})"
                 add_gen_decl_mutation(
-                    r"^(def obsForm : Form GroupCount [^\n]+ := )([^\n]+)$",
-                    lambda m, gi=int_gi: (
-                        f"{m.group(1)}(Form.conj (Form.all (SetPred.group (fun g => g.val == {gi})) "
-                        f"(Form.eq (Expr.localVar 0) (Expr.atom 0))) {m.group(2)})"
+                    obs_pat,
+                    lambda m, gi=int_gi: _wrap_bad_form(
+                        m,
+                        f"Form.all (SetPred.group (fun g => g.val == {gi})) (Form.eq (Expr.localVar 0) (Expr.atom 0))",
                     ),
                     "cross-sort equality between Int scalarset key and plain atom",
                 )
                 add_gen_decl_mutation(
-                    r"^(def obsForm : Form GroupCount [^\n]+ := )([^\n]+)$",
-                    lambda m, gi=int_gi: (
-                        f"{m.group(1)}(Form.conj (Form.all (SetPred.group (fun g => g.val == {gi})) "
-                        f"(Form.eq (Expr.atomOp 0 [(Expr.localVar 0), (Expr.atom 0)]) (Expr.atom 0))) {m.group(2)})"
+                    obs_pat,
+                    lambda m, gi=int_gi: _wrap_bad_form(
+                        m,
+                        f"Form.all (SetPred.group (fun g => g.val == {gi})) (Form.eq (Expr.atomOp 0 [(Expr.localVar 0), (Expr.atom 0)]) (Expr.atom 0))",
                     ),
                     "cross-sort arithmetic on Int scalarset key",
                 )
                 add_gen_decl_mutation(
-                    r"^(def obsForm : Form GroupCount [^\n]+ := )([^\n]+)$",
-                    lambda m, gi=int_gi: (
-                        f"{m.group(1)}(Form.conj (Form.all (SetPred.group (fun g => g.val == {gi})) "
-                        f"(Form.atomRel 0 [(Expr.localVar 0), (Expr.atom 0)])) {m.group(2)})"
+                    obs_pat,
+                    lambda m, gi=int_gi: _wrap_bad_form(
+                        m,
+                        f"Form.all (SetPred.group (fun g => g.val == {gi})) (Form.atomRel 0 [(Expr.localVar 0), (Expr.atom 0)])",
                     ),
                     "cross-sort order comparison on Int scalarset key",
                 )
                 add_gen_decl_mutation(
-                    r"^(def obsForm : Form GroupCount [^\n]+ := )([^\n]+)$",
-                    lambda m, gi=int_gi: (
-                        f"{m.group(1)}(Form.conj (Form.all (SetPred.group (fun g => g.val == {gi})) "
-                        f"(Form.isABag (Expr.recLit [(0, (Expr.localVar 0))]))) {m.group(2)})"
+                    obs_pat,
+                    lambda m, gi=int_gi: _wrap_bad_form(
+                        m,
+                        f"Form.all (SetPred.group (fun g => g.val == {gi})) (Form.isABag (Expr.recLit [(0, (Expr.localVar 0))]))",
                     ),
                     "Bags!IsABag inspecting Int scalarset key in range",
                 )
-                def _corrupt_var_sort(m):
-                    body = m.group(2)
-                    corrupted, count = re.subn(
-                        r"(?m)^(  \| \d+ => )[^\n]*SortTy\.key[^\n]*$",
-                        r"\1SortTy.anyKeyFree",
-                        body,
-                        count=1,
+                var_sort_block = gen_block.split("def varSort", 1)[1].split("\n\n", 1)[0]
+                if "SortTy.key" in var_sort_block:
+                    def _corrupt_var_sort(m):
+                        body = m.group(2)
+                        corrupted, count = re.subn(
+                            r"(?m)^(  \| \d+ => )[^\n]*SortTy\.key[^\n]*$",
+                            r"\1SortTy.anyKeyFree",
+                            body,
+                            count=1,
+                        )
+                        if count != 1:
+                            raise RuntimeError(f"{path}: varSort has no IntKey-bearing variable to corrupt")
+                        return m.group(1) + corrupted
+                    add_gen_decl_mutation(
+                        r"^(def varSort \(v : VarId\) : SortTy GroupCount :=\n  match v\.val with\n)((?:  \| [^\n]+\n)+)",
+                        _corrupt_var_sort,
+                        "corrupted varSort hiding an IntKey variable as anyKeyFree",
                     )
-                    if count != 1:
-                        raise RuntimeError(f"{path}: varSort has no IntKey-bearing variable to corrupt")
-                    return m.group(1) + corrupted
-                add_gen_decl_mutation(
-                    r"^(def varSort \(v : VarId\) : SortTy GroupCount :=\n  match v\.val with\n)((?:  \| [^\n]+\n)+)",
-                    _corrupt_var_sort,
-                    "corrupted varSort hiding an IntKey variable as anyKeyFree",
-                )
 
-            if namespace in {"GeneratedSubgroupSymmetry", "GeneratedTemporalSubgroupSymmetry"}:
+            if namespace == "GeneratedErasedTemporal":
+                # 1. Mutate the source guard/update witness in `branchStep` while keeping `branchWritesHidden = true` -> breaks `fairSubPreserved`.
+                bstep_sec = gen_block.split("def branchStep", 1)[1].split("def slotUpdate", 1)[0]
+                if re.search(r"some \(n \+ \(-?\d+\)\)", bstep_sec):
+                    def _zero_shift(m):
+                        body = m.group(2)
+                        mutated, count = re.subn(r"some \(n \+ \(-?\d+\)\)", "some (n + (0))", body, count=1)
+                        if count != 1:
+                            raise RuntimeError(f"{path}: branchStep has no arithmetic shift witness to zero")
+                        return m.group(1) + mutated
+                    add_gen_decl_mutation(
+                        r"^(def branchStep [^\n]+\n  match b\.val with\n)((?:  \| [^\n]+\n)+)",
+                        _zero_shift,
+                        "mutated source arithmetic shift to zero while keeping hidden write",
+                    )
+                if re.search(r"sem\.asInt \([^)]+\) = some \((-?\d+)\) ∧ sem\.asInt \([^)]+\) = some \((-?\d+)\)", bstep_sec):
+                    def _same_lit(m):
+                        body = m.group(2)
+                        mutated, count = re.subn(
+                            r"(sem\.asInt \([^)]+\) = some \((-?\d+)\) ∧ sem\.asInt \([^)]+\) = )some \((-?\d+)\)",
+                            r"\1some (\2)",
+                            body,
+                            count=1,
+                        )
+                        if count != 1:
+                            raise RuntimeError(f"{path}: branchStep has no distinct-int-lit witness to collapse")
+                        return m.group(1) + mutated
+                    add_gen_decl_mutation(
+                        r"^(def branchStep [^\n]+\n  match b\.val with\n)((?:  \| [^\n]+\n)+)",
+                        _same_lit,
+                        "mutated source post-value to equal pre-value while keeping hidden write",
+                    )
+                if "some (!bv)" in bstep_sec:
+                    def _noop_toggle(m):
+                        body = m.group(2)
+                        mutated, count = re.subn(r"some \(!bv\)", "some bv", body, count=1)
+                        if count != 1:
+                            raise RuntimeError(f"{path}: branchStep has no bool toggle witness to collapse")
+                        return m.group(1) + mutated
+                    add_gen_decl_mutation(
+                        r"^(def branchStep [^\n]+\n  match b\.val with\n)((?:  \| [^\n]+\n)+)",
+                        _noop_toggle,
+                        "mutated source boolean toggle to no-op while keeping hidden write",
+                    )
+                # 2. Flip a `branchWritesHidden` true entry to false -> breaks `hiddenWritesConsistent` / `fairSubPreserved`.
+                bwh_sec = gen_block.split("def branchWritesHidden", 1)[1].split("def branchStep", 1)[0]
+                if re.search(r"(?m)^  \| \d+ => true$", bwh_sec):
+                    def _flip_writes_hidden(m):
+                        body = m.group(2)
+                        flipped, count = re.subn(r"(?m)^(  \| \d+ => )true$", r"\1false", body, count=1)
+                        if count != 1:
+                            raise RuntimeError(f"{path}: branchWritesHidden has no true branch to flip")
+                        return m.group(1) + flipped
+                    add_gen_decl_mutation(
+                        r"^(def branchWritesHidden \(b : Fin BranchCount\) : Bool :=\n  match b\.val with\n)((?:  \| [^\n]+\n)+)",
+                        _flip_writes_hidden,
+                        "claimed hidden-writing branch does not write hidden state",
+                    )
+                # 3. Mutate a `none` entry in `slotUpdate` on a non-writing branch -> breaks `hiddenWritesConsistent`.
+                nowrite_m = re.search(r"(?m)^  \| (\d+) => false$", bwh_sec)
+                if nowrite_m is not None:
+                    nw_idx = nowrite_m.group(1)
+                    add_gen_decl_mutation(
+                        rf"^(def slotUpdate [^\n]+\n  let w := choice\.2\n  match b\.val with\n(?:[\s\S]*?))(  \| {nw_idx} => )none$",
+                        lambda m: f"{m.group(1)}{m.group(2)}some (sem.boolean false)",
+                        "wrote hidden slot on branch declared non-writing",
+                    )
+
+            if namespace in {
+                "GeneratedSubgroupSymmetry",
+                "GeneratedTemporalSubgroupSymmetry",
+                "GeneratedPartialTemporalSubgroupSymmetry",
+            }:
                 group_count = int(re.search(r"(?m)^abbrev GroupCount : Nat := (\d+)$", gen_block)[1])
                 sizes = [int(sz) for _, sz in re.findall(r"(?m)^  \| (\d+) => (\d+)$", gen_block.split("def groupSizes", 1)[1].split("abbrev VarId", 1)[0])]
                 if group_count >= 2:
@@ -1214,20 +1473,20 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
 
 
 def check_mutation(lean, path, item, preamble_cache=None):
-    mutated, label, unchanged_preamble = item
+    mutated, label, unchanged_preamble, *rest = item
+    kernel_prefix = rest[0] if rest else None
     with tempfile.TemporaryDirectory(prefix="tlx-generated-proof-") as tmp:
         bad = Path(tmp) / "Broken.lean"
         if unchanged_preamble is not None and preamble_cache is not None:
             rejected = preamble_cache.invoke_with_preamble(bad, unchanged_preamble, mutated)
+        elif kernel_prefix is not None and preamble_cache is not None:
+            rejected = preamble_cache.invoke_kernel_rejection(bad, kernel_prefix, mutated)
         else:
             bad.write_text((unchanged_preamble or "") + mutated)
             rejected = invoke(lean, bad)
     if any(marker in rejected.stdout for marker in MALFORMED_ERROR_MARKERS):
         raise RuntimeError(f"{path}: mutation produced malformed Lean error (bad split or scope): {label}\n{rejected.stdout}")
-    if rejected.returncode == 0 or not any(
-        marker in rejected.stdout for marker in
-        ("error: Tactic", "error: 'change' tactic failed", "error: Type mismatch", "error: type mismatch", "error: Application type mismatch", "error: unsolved goals", "error: omega could not prove the goal", "error: invalid `▸` notation")
-    ):
+    if rejected.returncode == 0 or not any(marker in rejected.stdout for marker in REJECTION_ERROR_MARKERS):
         raise RuntimeError(f"{path}: mutation was not rejected: {label}\n{rejected.stdout}")
     return {"change": label, "diagnostic": rejected.stdout}
 
@@ -1257,16 +1516,21 @@ def partition_sharded_tasks(spec_sizes, tasks, shard_total):
     """
     pos = []
     cached_groups = {}
+    kernel_groups = {}
     standalone_neg = []
     for task in tasks:
         kind, cert_idx, payload = task
         if kind == "pos":
             pos.append((spec_sizes[cert_idx], cert_idx, task))
         else:
-            body, label, pre = payload
+            body, label, pre, *rest = payload
+            kpre = rest[0] if rest else None
             if pre is not None:
                 key = hashlib.sha256(pre.encode("utf-8")).hexdigest()[:16]
                 cached_groups.setdefault(key, []).append(task)
+            elif kpre is not None:
+                key = hashlib.sha256(kpre.encode("utf-8")).hexdigest()[:16]
+                kernel_groups.setdefault(key, []).append(task)
             else:
                 standalone_neg.append((len(body), cert_idx, label, task))
 
@@ -1286,11 +1550,15 @@ def partition_sharded_tasks(spec_sizes, tasks, shard_total):
             standalone_neg.append((len(t[2][0]) + pre_sz, t[1], t[2][1], t))
             continue
         weight = pre_sz + sum(len(t[2][0]) for t in items)
-        chunks.append((weight, key, items))
-    for weight, _, items in sorted(chunks, key=lambda x: (-x[0], x[1])):
+        chunks.append((weight, f"p:{key}", items, False))
+    for key, items in sorted(kernel_groups.items()):
+        kpre_sz = len(items[0][2][3])
+        chunks.append((kpre_sz, f"k:{key}", items, True))
+    for weight, _, items, is_kernel in sorted(chunks, key=lambda x: (-x[0], x[1])):
         shard = min(range(shard_total), key=lambda i: (loads[i], i))
-        for t in items:
-            buckets[shard].append((len(t[2][0]), 1, t[1], t[2][1], t))
+        for idx, t in enumerate(items):
+            item_sz = (len(t[2][3]) if idx == 0 else 0) if is_kernel else len(t[2][0])
+            buckets[shard].append((item_sz, 1, t[1], t[2][1], t))
         loads[shard] += weight
 
     for sz, cert_idx, label, task in sorted(standalone_neg, key=lambda x: (-x[0], x[1], x[2])):

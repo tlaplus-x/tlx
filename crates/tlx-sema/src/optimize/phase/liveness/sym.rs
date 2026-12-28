@@ -23,8 +23,9 @@ use crate::{hir::*, Program};
 use super::super::{
     branches_positioned, branches_with_if_positioned,
     domain::{Atom, Domains},
-    equiv_sym::{collect_const_bindings, validate_typed_groups},
+    equiv_sym::{collect_const_bindings, validate_typed_groups, ConstOracle},
     expr_alpha_eq, expr_alpha_eq_with_locals,
+    spec::{CertifiedSymmetry, ProofCertKind, ScalarsetLayout, SymGroupKind},
     sym_norm::{desugar_except_at, SymNormalizer},
     sym_totality, Branch, CheckSpec, SymGroup,
 };
@@ -68,7 +69,8 @@ impl LivenessCase for StepCase {
 /// symmetry for the exact installed `VIEW` expression. Fails closed (`None`)
 /// whenever any step, sentinel, phase, key set, or observation falls outside
 /// the certified composed IR.
-pub(in crate::optimize::phase) fn symmetry_projection_certificate_with_typed_groups(
+#[allow(clippy::too_many_arguments)]
+pub(in crate::optimize::phase) fn symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
     program: &Program,
     cfg: &Config,
     init: &Expr,
@@ -76,23 +78,39 @@ pub(in crate::optimize::phase) fn symmetry_projection_certificate_with_typed_gro
     spec: CheckSpec<'_>,
     groups: &[SymGroup],
     installed_view: &Expr,
-) -> Option<String> {
+    oracle: Option<&dyn ConstOracle>,
+) -> Option<CertifiedSymmetry> {
     if !super::super::cfg_constants_supported(program, cfg) {
         return None;
     }
     let (groups, all_keys) = validate_typed_groups(groups)?;
     let const_bindings = collect_const_bindings(program, cfg)?;
     let mut norm = SymNormalizer::for_equiv_with_config(program, cfg);
+    norm.install_int_source_defs(&groups, &const_bindings, oracle)?;
     let init_norm = norm.normalize(init)?;
     let next_norm = norm.normalize(next)?;
     let owned_spec = spec.try_map(|e| norm.normalize(e))?;
     let norm_spec = owned_spec.as_spec();
 
     let const_info = sym_totality::collect_const_info(program, cfg);
-    let totality = sym_totality::TotalityChecker::with_const_info(program, &groups, &all_keys, const_info, &init_norm, &next_norm, None);
+    let totality = sym_totality::TotalityChecker::with_const_info_and_rec_ops_and_subgroup(
+        program,
+        &groups,
+        &all_keys,
+        const_info,
+        &init_norm,
+        &next_norm,
+        None,
+        norm.rec_ops.clone(),
+        None,
+        oracle,
+    );
     if !totality.check_all_with_spec(&init_norm, &next_norm, norm_spec, &[]) {
         return None;
     }
+
+    let has_int = groups.iter().any(|g| g.kind == SymGroupKind::Int);
+    let var_layouts: Option<Vec<ScalarsetLayout>> = if has_int { Some(totality.extract_var_layouts()?) } else { None };
 
     let init_desugared = desugar_except_at(&init_norm)?;
     let next_desugared = desugar_except_at(&next_norm)?;
@@ -113,7 +131,7 @@ pub(in crate::optimize::phase) fn symmetry_projection_certificate_with_typed_gro
     // sentinels actually installed in `installed_view`).
     let avoid_keys = all_keys.all_names();
     let (matched, installed_sentinels) =
-        find_matching_analysis(program, &domains, (&initial, &step_pos), norm_spec, &avoid_keys, installed_view, init.span)?;
+        find_matching_analysis(program, &domains, (&initial, &step_pos), norm_spec, &avoid_keys, &all_keys.int, installed_view, init.span)?;
 
     let cert = lower::emit_composed(
         program,
@@ -127,16 +145,21 @@ pub(in crate::optimize::phase) fn symmetry_projection_certificate_with_typed_gro
         &steps,
         norm_spec,
         init,
+        oracle,
+        var_layouts.as_deref(),
     )?;
-    norm.attach_const_subst(cert)
+    let certificate = norm.attach_const_subst(cert)?;
+    Some(CertifiedSymmetry { kind: ProofCertKind::FieldSymmetry, certificate, var_layouts })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_matching_analysis<'a>(
     program: &Program,
     domains: &'a Domains,
     branches: (&[Branch], &[(Branch, Vec<usize>)]),
     spec: CheckSpec<'_>,
     all_keys: &BTreeSet<Arc<str>>,
+    avoid_ints: &BTreeSet<i32>,
     installed_view: &Expr,
     span: Span,
 ) -> Option<(Analysis<'a>, BTreeMap<Slot, Expr>)> {
@@ -144,7 +167,7 @@ fn find_matching_analysis<'a>(
     let try_candidate =
         |control: Control, phases: &'a BTreeSet<Atom>, keys: Option<&'a BTreeSet<Atom>>| -> Option<(Analysis<'a>, BTreeMap<Slot, Expr>)> {
             let a = derive_analysis(domains, control, phases, keys, branches, spec)?;
-            let (view, _) = a.view(program, initial, Some(all_keys))?;
+            let (view, _) = a.view(program, initial, Some(all_keys), Some(avoid_ints))?;
             if expr_alpha_eq(&view, installed_view) {
                 return Some((a, BTreeMap::new()));
             }

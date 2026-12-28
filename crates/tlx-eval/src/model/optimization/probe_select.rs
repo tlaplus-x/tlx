@@ -26,6 +26,22 @@ pub struct ReducedProbe {
     pub cumulative_by_depth: Vec<usize>,
 }
 
+impl ReducedProbe {
+    /// Return `true` only when the bounded probes affirmatively show that `self`
+    /// explores strictly fewer states than `other`. Ties, timeouts, and
+    /// inconclusive incomplete prefixes return `false`.
+    pub(crate) fn strictly_smaller_than(&self, other: &Self) -> bool {
+        match (self.completed, other.completed) {
+            (true, true) | (true, false) => self.distinct < other.distinct,
+            (false, true) => false,
+            (false, false) => {
+                let shared = self.cumulative_by_depth.len().min(other.cumulative_by_depth.len());
+                shared > 0 && self.cumulative_by_depth[shared - 1] < other.cumulative_by_depth[shared - 1]
+            }
+        }
+    }
+}
+
 impl InterpModel {
     /// Bound on the merge probe: admitted states and enumerated states (initial
     /// states plus generated successors). Both budgets are charged during

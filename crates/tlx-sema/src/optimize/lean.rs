@@ -79,6 +79,12 @@ pub fn projection_lean(
 /// exhaustively by [`ProofCertKind`] without scraping rendered Lean text.
 pub(crate) fn projection_mechanism(cert_kind: Option<ProofCertKind>, ordered: bool) -> &'static str {
     match cert_kind {
+        Some(ProofCertKind::PartialTemporalSubgroupSymmetry) => {
+            "The certified error-equivariant constant-stabilizing temporal permutation subgroup is closed and canonicalized at the fingerprint boundary via PartialTemporalSymCertificate."
+        }
+        Some(ProofCertKind::PartialTemporalSymmetry) => {
+            "The certified error-equivariant full temporal key-permutation group is closed and canonicalized at the fingerprint boundary via PartialTemporalSymCertificate."
+        }
         Some(ProofCertKind::TemporalSubgroupSymmetry) => {
             "The certified constant-stabilizing temporal permutation subgroup is closed and canonicalized at the fingerprint boundary via TemporalSymCertificate."
         }
@@ -120,6 +126,7 @@ pub(crate) fn projection_mechanism(cert_kind: Option<ProofCertKind>, ordered: bo
         }
         Some(
             ProofCertKind::Erasure
+            | ProofCertKind::ErasedTemporal
             | ProofCertKind::PhaseField
             | ProofCertKind::SequenceLength
             | ProofCertKind::History

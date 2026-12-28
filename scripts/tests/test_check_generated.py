@@ -316,6 +316,71 @@ class LeanConcurrency(unittest.TestCase):
         self.assertEqual(len(pre_b_shards), 1)
         self.assertEqual(buckets, checker.partition_sharded_tasks(spec_sizes, tasks, 4))
 
+    def test_extract_mutated_kernel_prefix_and_rejection_cache(self):
+        orig_a = "\n".join([
+            "set_option autoImplicit false",
+            "namespace TlxOptimization.Generated",
+            'def rule : String := "spec-a"',
+            "end TlxOptimization.Generated",
+            "namespace TlxOptimization.Kernel",
+            "def f := 1",
+            "end TlxOptimization.Kernel",
+            "namespace TlxOptimization.Tail",
+            "def g := 2",
+            "end TlxOptimization.Tail",
+        ]) + "\n"
+        orig_b = orig_a.replace('"spec-a"', '"spec-b"')
+        mut_a = orig_a.replace("def f := 1", "def f := 9")
+        mut_b = orig_b.replace("def f := 1", "def f := 9")
+        kp_a = checker.extract_mutated_kernel_prefix(orig_a, mut_a, min_bytes=10)
+        kp_b = checker.extract_mutated_kernel_prefix(orig_b, mut_b, min_bytes=10)
+        self.assertIsNotNone(kp_a)
+        self.assertEqual(kp_a, kp_b)
+        self.assertNotIn("TlxOptimization.Generated", kp_a)
+        self.assertNotIn("TlxOptimization.Tail", kp_a)
+        self.assertIn("def f := 9", kp_a)
+        # Mutation in the final top-level block is not truncated.
+        mut_tail = orig_a.replace("def g := 2", "def g := 8")
+        self.assertIsNone(checker.extract_mutated_kernel_prefix(orig_a, mut_tail, min_bytes=10))
+
+        with TemporaryDirectory() as tmp:
+            cache = checker.PreambleCache("fake-lean", Path(tmp) / "cache")
+            bad = Path(tmp) / "Broken.lean"
+            calls = []
+
+            def fake_invoke(_lean, p):
+                text = p.read_text()
+                calls.append(text)
+                if "def f := 9" in text:
+                    return subprocess.CompletedProcess([], 1, "error: unsolved goals")
+                if "TlxOptimization.Tail" in text:
+                    return subprocess.CompletedProcess([], 1, "error: type mismatch")
+                return subprocess.CompletedProcess([], 0, "")
+
+            with patch.object(checker, "invoke", side_effect=fake_invoke):
+                # Identical rejected kernel prefix runs Lean once across two certificates.
+                r1 = cache.invoke_kernel_rejection(bad, kp_a, mut_a)
+                r2 = cache.invoke_kernel_rejection(bad, kp_b, mut_b)
+                self.assertEqual((r1.returncode, r2.returncode), (1, 1))
+                self.assertEqual(len(calls), 1)
+                # When prefix alone succeeds, falls back to full mutated certificate.
+                kp_ok = kp_a.replace("def f := 9", "def f := 1")
+                r3 = cache.invoke_kernel_rejection(bad, kp_ok, orig_a)
+                self.assertEqual(r3.returncode, 1)
+                self.assertIn("error: type mismatch", r3.stdout)
+                self.assertEqual(len(calls), 3)
+
+        # Sharding co-locates identical kernel_prefix mutations on one shard.
+        kpre = "K" * 20_000
+        ktasks = [
+            ("pos", 0, None),
+            ("pos", 1, None),
+            ("neg", 0, ("full_0", "k1", None, kpre)),
+            ("neg", 1, ("full_1", "k1", None, kpre)),
+        ]
+        kbuckets = checker.partition_sharded_tasks([50_000, 50_000], ktasks, 2)
+        k_shards = {i for i, b in enumerate(kbuckets) for t in b if t[0] == "neg" and t[2][3] == kpre}
+        self.assertEqual(len(k_shards), 1)
 
 
 if __name__ == "__main__":

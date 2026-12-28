@@ -8,7 +8,12 @@ use crate::{hir::Expr, optimize::lean::literal, Program};
 
 use super::super::super::{
     domain::Atom,
-    equiv_sym::{lower::LowerCtx, output::write_common_header, GroupInfo, GroupMask},
+    equiv_sym::{
+        lower::LowerCtx,
+        output::{write_common_header, write_sort_defs},
+        sort_check::SortTy,
+        GroupInfo, GroupMask,
+    },
     OpenCert,
 };
 use super::super::lean::output::{write_liveness_tables, write_seed_phase_table, TableTypes};
@@ -43,6 +48,7 @@ pub(super) struct RenderSpec<'a> {
     pub(super) action_obs_form: &'a str,
     pub(super) fallback_expr: &'a str,
     pub(super) constrained: bool,
+    pub(super) var_sorts: Option<&'a [SortTy]>,
 }
 
 pub(super) fn render(spec: &RenderSpec<'_>) -> OpenCert {
@@ -58,6 +64,9 @@ pub(super) fn render(spec: &RenderSpec<'_>) -> OpenCert {
          set_option maxRecDepth 20000\n",
     );
     write_common_header(&mut out, spec.groups, spec.program.vars.len(), spec.ctx, spec.orig_init);
+    if let Some(vs) = spec.var_sorts {
+        write_sort_defs(&mut out, spec.groups, vs, &spec.ctx.atoms);
+    }
     writeln!(out, "abbrev FullVar := VarId").unwrap();
     writeln!(out, "abbrev CoreVar := Fin {}", spec.core_count).unwrap();
     writeln!(out, "abbrev FixedCount : Nat := {}", spec.fixed_atom_ids.len()).unwrap();
@@ -179,6 +188,22 @@ pub(super) fn render(spec: &RenderSpec<'_>) -> OpenCert {
         writeln!(out, "def constraintForm : Form GroupCount FullVar := {}", spec.constraint_form).unwrap();
         writeln!(out, "def actionConstraintForm : Form GroupCount FullVar := {}", spec.action_constraint_form).unwrap();
         writeln!(out, "def actionObsForm : Form GroupCount FullVar := {}", spec.action_obs_form).unwrap();
+    }
+    if spec.var_sorts.is_some() {
+        let extra = if spec.constrained {
+            "initObsForm constraintForm actionConstraintForm actionObsForm"
+        } else {
+            "(Form.truth true) (Form.truth true) (Form.truth true) (Form.truth true)"
+        };
+        writeln!(
+            out,
+            "theorem sorts_valid :\n\
+             \x20 checkFieldSymModelSorts groupIsInt atomPos varSort keyMask\n\
+             \x20   seedValid seedBounds seedGuard stepValid stepHasActor stepBounds stepGuard\n\
+             \x20   obsForm {extra} = true := by decide\n\
+             #print axioms sorts_valid"
+        )
+        .unwrap();
     }
     writeln!(
         out,

@@ -84,18 +84,74 @@ impl InterpModel {
         (!retained.is_empty()).then_some(retained)
     }
 
-    /// Build the exact [`tlx_value::ScalarsetLayout`] matching the declared cfg `VIEW` expression
-    /// structure (preserving nested tuples and single-variable views), using the same
-    /// 0-ary pure-definition expansion as [`Self::tuple_view_vars`].
+    /// Build the exact [`tlx_value::ScalarsetLayout`] matching the installed `VIEW` expression
+    /// structure (preserving nested tuples, single-variable views, partial fixed-schema record
+    /// projections `[f_1 |-> v.f_1, ...]`, and in-place `FieldSym`/`ThresholdSym` projections),
+    /// using the same 0-ary pure-definition expansion as [`Self::tuple_view_vars`].
     pub fn view_scalarset_layout(&self, var_layouts: &[tlx_value::ScalarsetLayout]) -> Option<tlx_value::ScalarsetLayout> {
+        let view = self.view.as_ref()?;
         let mut stack = Vec::new();
-        self.fold_tuple_view(
-            self.view.as_ref()?,
+        if let Some(layout) = self.fold_tuple_view(
+            view,
             &mut stack,
             0,
             &mut |v| Some(var_layouts.get(v.idx()).cloned().unwrap_or(tlx_value::ScalarsetLayout::Plain)),
             &mut |parts| Some(tlx_value::ScalarsetLayout::Tuple(parts.into_boxed_slice()).normalize()),
-        )
+        ) {
+            return Some(layout);
+        }
+        if !self.state_projection {
+            return None;
+        }
+        let ExprKind::Tuple(items) = &*view.kind else {
+            return None;
+        };
+        let mut parts = Vec::with_capacity(items.len());
+        for (idx, item) in items.iter().enumerate() {
+            match &*item.kind {
+                ExprKind::Var(v) => {
+                    parts.push(var_layouts.get(v.idx())?.clone());
+                }
+                ExprKind::Record(fs) if !fs.is_empty() => {
+                    // Partial fixed-schema record projection `[f_1 |-> v.f_1, ...]`.
+                    let mut src_var = None;
+                    let mut field_names = Vec::with_capacity(fs.len());
+                    for (fname, fval) in fs {
+                        if let ExprKind::Field { record, field } = &*fval.kind {
+                            if let ExprKind::Var(v) = &*record.kind {
+                                if field == fname && src_var.is_none_or(|prev| prev == *v) {
+                                    src_var = Some(*v);
+                                    field_names.push(tlx_value::Sym::new(fname));
+                                    continue;
+                                }
+                            }
+                        }
+                        src_var = None;
+                        break;
+                    }
+                    if let Some(v) = src_var {
+                        let narrowed = match var_layouts.get(v.idx())? {
+                            tlx_value::ScalarsetLayout::Record(map) => {
+                                let kept = map.iter().filter(|(k, _)| field_names.contains(k)).map(|(k, l)| (*k, l.clone())).collect();
+                                tlx_value::ScalarsetLayout::Record(kept).normalize()
+                            }
+                            other => other.clone(),
+                        };
+                        parts.push(narrowed);
+                    } else if items.len() == var_layouts.len() {
+                        parts.push(var_layouts[idx].clone());
+                    } else {
+                        return None;
+                    }
+                }
+                _ if items.len() == var_layouts.len() => {
+                    // In-place projection (`FieldSym`, `ThresholdSym`) preserves variable slot order.
+                    parts.push(var_layouts[idx].clone());
+                }
+                _ => return None,
+            }
+        }
+        Some(tlx_value::ScalarsetLayout::Tuple(parts.into_boxed_slice()).normalize())
     }
 
     /// Single cfg-aware recursive resolver for pure tuple-of-variables `VIEW`

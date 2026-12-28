@@ -86,6 +86,9 @@ pub(crate) fn coverage_description(kind: Option<ProofCertKind>, has_projected_sy
             "parametric unobserved-state rule-IR certificate composed with declared cfg SYMMETRY; declared SYMMETRY, lowering and runtime remain trusted"
         }
         Some(ProofCertKind::Erasure) => "parametric unobserved-state rule-IR certificate; lowering and runtime remain trusted",
+        Some(ProofCertKind::ErasedTemporal) => {
+            "parametric temporal unobserved-state rule-IR certificate; lowering and runtime remain trusted"
+        }
         Some(ProofCertKind::PhaseField) => "parametric phase-field rule-IR certificate; lowering and runtime remain trusted",
         Some(ProofCertKind::SequenceLength) => "parametric sequence-length rule-IR certificate; lowering and runtime remain trusted",
         Some(ProofCertKind::History) => "parametric history rule-IR certificate; lowering and runtime remain trusted",
@@ -119,6 +122,12 @@ pub(crate) fn coverage_description(kind: Option<ProofCertKind>, has_projected_sy
         }
         Some(ProofCertKind::TemporalSubgroupSymmetry) => {
             "parametric constant-stabilizing temporal subgroup-symmetry rule-IR certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::PartialTemporalSymmetry) => {
+            "parametric error-equivariant temporal symmetry rule-IR certificate; lowering, error-equivariance gating, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::PartialTemporalSubgroupSymmetry) => {
+            "parametric error-equivariant constant-stabilizing temporal subgroup-symmetry rule-IR certificate; lowering, error-equivariance gating, group closure and runtime remain trusted"
         }
         Some(ProofCertKind::ErasedEquivSymmetry) => {
             "parametric erasure/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"

@@ -502,7 +502,20 @@ pub(super) fn render_subgroup(
     )
 }
 
-pub(super) fn render_erased(groups: &[GroupInfo], ctx: &LowerCtx<'_>, initial: &Expr, spec: &ErasedSpec<'_>) -> super::super::OpenCert {
+pub(super) fn render_erased(
+    groups: &[GroupInfo],
+    ctx: &mut LowerCtx<'_>,
+    initial: &Expr,
+    spec: &ErasedSpec<'_>,
+    retained_var_layouts: Option<&[ScalarsetLayout]>,
+    form_ids: &SafetyFormIds,
+) -> Option<super::super::OpenCert> {
+    let var_sorts = build_var_sorts(retained_var_layouts, ctx)?;
+    if let Some(ref vs) = var_sorts {
+        if !sort_check::check_model_sorts(&ctx.ir, groups, &ctx.atoms, vs, None, form_ids, &[]) {
+            return None;
+        }
+    }
     let mut out = String::from(include_str!("../../EquivSymCertificate.lean"));
     out.push_str(include_str!("../../ErasedEquivCertificate.lean"));
     out.push_str("\nnamespace TlxOptimization.GeneratedErasedEquivSymmetry\n");
@@ -513,6 +526,9 @@ pub(super) fn render_erased(groups: &[GroupInfo], ctx: &LowerCtx<'_>, initial: &
          set_option maxRecDepth 20000\n",
     );
     write_common_header(&mut out, groups, spec.retained_count, ctx, initial);
+    if let Some(ref vs) = var_sorts {
+        write_sort_defs(&mut out, groups, vs, &ctx.atoms);
+    }
     writeln!(out, "def erasedVariables : String := {}", literal(spec.erased_desc)).unwrap();
     for (i, atom) in spec.hidden_atoms.iter().enumerate() {
         writeln!(out, "def hiddenAtom{i}HIR : String := {}", literal(atom)).unwrap();
@@ -546,6 +562,19 @@ pub(super) fn render_erased(groups: &[GroupInfo], ctx: &LowerCtx<'_>, initial: &
         writeln!(out, "def constraintForm : Form GroupCount VarId := {}", spec.constraint).unwrap();
         writeln!(out, "def actionConstraintForm : Form GroupCount VarId := {}", spec.action_constraint).unwrap();
         writeln!(out, "def actionObsForm : Form GroupCount VarId := {}", spec.action_obs).unwrap();
+    }
+    if var_sorts.is_some() {
+        let extra = if spec.constrained {
+            "initObsForm constraintForm actionConstraintForm actionObsForm"
+        } else {
+            "(Form.truth true) (Form.truth true) (Form.truth true) (Form.truth true)"
+        };
+        writeln!(
+            out,
+            "theorem sorts_valid : checkModelSorts groupIsInt atomPos varSort (branchesToForm initBranches) (branchesToForm stepBranches) obsForm {extra} = true := by decide\n\
+             #print axioms sorts_valid"
+        )
+        .unwrap();
     }
     out.push_str(
         "variable {A H : Type} [HasNatAtom A] (sem : Semantics A H)\n\
@@ -589,16 +618,18 @@ pub(super) fn render_erased(groups: &[GroupInfo], ctx: &LowerCtx<'_>, initial: &
              \x20 actionObsForm := actionObsForm\n",
         );
     }
-    super::super::OpenCert::standard(out, "GeneratedErasedEquivSymmetry", "(model sem).Source", spec.constrained)
-        .with_erasure_constrained()
-        .with_extra(
-            "def intermediate := (model sem).erased.concrete\n\
-             def erase := (model sem).erase\n\
-             theorem erasure_certificate : Certificate (before sem) (intermediate sem) (erase sem) :=\n\
-             \x20 (model sem).erasure_certificate\n\
-             theorem orbit_key_equivalent (s t : (model sem).Source) :\n\
-             \x20 project sem s = project sem t ↔ Orbit s.1 t.1 :=\n\
-             \x20 (model sem).orbit_key_equivalent s t\n",
-            &["erasure_certificate", "orbit_key_equivalent"],
-        )
+    Some(
+        super::super::OpenCert::standard(out, "GeneratedErasedEquivSymmetry", "(model sem).Source", spec.constrained)
+            .with_erasure_constrained()
+            .with_extra(
+                "def intermediate := (model sem).erased.concrete\n\
+                 def erase := (model sem).erase\n\
+                 theorem erasure_certificate : Certificate (before sem) (intermediate sem) (erase sem) :=\n\
+                 \x20 (model sem).erasure_certificate\n\
+                 theorem orbit_key_equivalent (s t : (model sem).Source) :\n\
+                 \x20 project sem s = project sem t ↔ Orbit s.1 t.1 :=\n\
+                 \x20 (model sem).orbit_key_equivalent s t\n",
+                &["erasure_certificate", "orbit_key_equivalent"],
+            ),
+    )
 }

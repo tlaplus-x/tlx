@@ -4,19 +4,23 @@
 
 mod emit;
 pub(in crate::optimize::phase) mod record_fields;
+mod temporal;
+mod temporal_witness;
 
-use std::collections::{BTreeMap, BTreeSet};
+pub use temporal::unobserved_temporal_projection_with_spec_avoiding;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use tlx_front::cfg::Config;
 
 use super::{
-    branches_with_if, mentions_phase_var, mentions_var, ordinary_unchanged,
+    branches_with_if, collect_free_locals, collect_phase_vars, mentions_phase_var, mentions_var, ordinary_unchanged,
     sym_norm::SymNormalizer,
-    sym_totality::{collect_const_info, CheckEnv, TotalityChecker},
-    unchanged, variable, Branch, CheckSpec, FieldProjection,
+    sym_totality::{collect_const_info, CheckEnv, ConstInfo, TotalityChecker},
+    unchanged, variable, Branch, CheckSpec, FieldProjection, OpenCert, ProofCertKind, ProofCertificate,
 };
-use crate::{builtins::Builtin as B, hir::*, Program};
+use crate::{builtins::Builtin as B, hir::*, visit, Program};
 use emit::Emitter;
 use record_fields::{
     branch_record_binding, discover_fixed_record_schemas, extract_var_field_read, simplify_pure_const_with, FieldLivenessGraph,
@@ -38,6 +42,18 @@ pub(in crate::optimize::phase) enum HiddenBinding {
 /// equalities (`e = v'`), non-deterministic `v' \in S` / `v' \subseteq S`,
 /// and primed reads inside `rhs`.
 pub(in crate::optimize::phase) fn branch_hidden_binding(branch: &Branch, v: VarId, primed: bool) -> Option<HiddenBinding> {
+    branch_hidden_binding_with_prime(branch, v, primed, false)
+}
+
+/// Like [`branch_hidden_binding`], optionally allowing `rhs` on `Next` branches
+/// to read primed variables `u'` of *other* variables (`u != v`) for intra-step
+/// primed-scratch bindings `v' = rhs(C, C')`.
+pub(in crate::optimize::phase) fn branch_hidden_binding_with_prime(
+    branch: &Branch,
+    v: VarId,
+    primed: bool,
+    allow_other_primed: bool,
+) -> Option<HiddenBinding> {
     let mut count = 0usize;
     let mut found = None;
     for (idx, term) in branch.terms.iter().enumerate() {
@@ -46,7 +62,9 @@ pub(in crate::optimize::phase) fn branch_hidden_binding(branch: &Branch, v: VarI
                 if variable(&args[0], primed) == Some(v) {
                     count += 1;
                     found = Some(HiddenBinding::Assign { term_idx: idx, rhs: args[1].clone() });
-                } else if variable(&args[1], primed) == Some(v) {
+                } else if variable(&args[1], primed) == Some(v)
+                    && !(allow_other_primed && primed && count == 1 && variable(&args[0], true).is_some_and(|u| u != v))
+                {
                     return None;
                 }
             }
@@ -70,24 +88,264 @@ pub(in crate::optimize::phase) fn branch_hidden_binding(branch: &Branch, v: VarI
     }
     let binding = found?;
     if let HiddenBinding::Assign { ref rhs, .. } = binding {
-        if mentions_phase_var(rhs, true) {
+        if allow_other_primed && primed {
+            let mut pvars = BTreeSet::new();
+            collect_phase_vars(rhs, true, &mut pvars);
+            if pvars.contains(&v) {
+                return None;
+            }
+        } else if mentions_phase_var(rhs, true) {
             return None;
         }
     }
     Some(binding)
 }
 
-/// Derive a connected `ErasureRule` projection while refusing to partially
-/// erase any fixed-schema record variable whose schema contains a string field
-/// name moved by an active symmetry group (`avoid_str_keys`).
-pub fn unobserved_projection_with_spec_avoiding(
+const MAX_SCRATCH_SUBST_NODES: usize = 16_384;
+const MAX_SCRATCH_SUBST_DEPTH: usize = 96;
+
+/// Capture-avoiding, node-budgeted substitution of primed `v'` with `rhs` inside `e`.
+pub(super) fn subst_primed_var(e: &Expr, v: VarId, rhs: &Expr) -> Option<Expr> {
+    let mut free = BTreeSet::new();
+    collect_free_locals(rhs, &mut free);
+    let mut budget = MAX_SCRATCH_SUBST_NODES;
+    subst_primed_rec(e, v, rhs, &free, &mut Vec::new(), false, 0, &mut budget)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subst_primed_rec(
+    e: &Expr,
+    v: VarId,
+    rhs: &Expr,
+    rhs_free: &BTreeSet<LocalId>,
+    shadowed: &mut Vec<LocalId>,
+    in_prime: bool,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<Expr> {
+    if depth >= MAX_SCRATCH_SUBST_DEPTH || *budget == 0 {
+        return None;
+    }
+    *budget -= 1;
+    match &*e.kind {
+        ExprKind::Var(u) if in_prime && *u == v => {
+            if rhs_free.iter().any(|lid| shadowed.contains(lid)) {
+                return None;
+            }
+            Some(rhs.clone())
+        }
+        ExprKind::Builtin { op: B::Prime, args } if args.len() == 1 => {
+            if matches!(&*args[0].kind, ExprKind::Var(u) if *u == v) {
+                if rhs_free.iter().any(|lid| shadowed.contains(lid)) {
+                    return None;
+                }
+                return Some(rhs.clone());
+            }
+            let inner = subst_primed_rec(&args[0], v, rhs, rhs_free, shadowed, true, depth + 1, budget)?;
+            Some(Expr::new(ExprKind::Builtin { op: B::Prime, args: vec![inner] }, e.span))
+        }
+        ExprKind::Let { .. } => {
+            // `SymNormalizer` expands non-recursive `LET`s before erasure.
+            if mentions_var(e, v) {
+                return None;
+            }
+            Some(e.clone())
+        }
+        _ => {
+            let mut out = Expr::new((*e.kind).clone(), e.span);
+            let ok = visit::for_each_scoped_child_mut(&mut out, shadowed, &mut |child, sh| {
+                if let Some(nc) = subst_primed_rec(child, v, rhs, rhs_free, sh, in_prime, depth + 1, budget) {
+                    *child = nc;
+                    true
+                } else {
+                    false
+                }
+            });
+            ok.then_some(out)
+        }
+    }
+}
+
+/// Resolve intra-step primed scratch bindings (`v' = rhs(C, C')`) on a `Next`
+/// branch left-to-right, substituting `rhs` for primed reads `v'` in strictly
+/// later terms (including later scratch variables' RHSes).
+pub(super) fn resolve_branch_scratch(branch: &Branch, omitted_whole: &[VarId]) -> Option<(Vec<Expr>, BTreeMap<VarId, Expr>)> {
+    let mut active: Vec<(VarId, Expr)> = Vec::new();
+    let mut resolved_rhs: BTreeMap<VarId, Expr> = BTreeMap::new();
+    let mut out_terms = Vec::with_capacity(branch.terms.len());
+    for term in &branch.terms {
+        let mut cur = term.clone();
+        let mut substituted = false;
+        for (sv, srhs) in &active {
+            if mentions_var(&cur, *sv) {
+                cur = subst_primed_var(&cur, *sv, srhs)?;
+                substituted = true;
+            }
+        }
+        if substituted {
+            cur = simplify_pure_const_with(&cur, &BTreeMap::new());
+        }
+        if let ExprKind::Builtin { op: B::Eq, args } = &*cur.kind {
+            if args.len() == 2 {
+                if let Some(v) = variable(&args[0], true) {
+                    if omitted_whole.contains(&v) {
+                        let rhs = args[1].clone();
+                        resolved_rhs.insert(v, rhs.clone());
+                        if !mentions_var(&rhs, v) {
+                            active.push((v, rhs));
+                        }
+                        out_terms.push(cur);
+                        continue;
+                    }
+                }
+            }
+        }
+        out_terms.push(cur);
+    }
+    Some((out_terms, resolved_rhs))
+}
+
+fn flatten_and_conjuncts(e: &Expr, out: &mut Vec<Expr>) {
+    match &*e.kind {
+        ExprKind::And(es) => {
+            for item in es {
+                flatten_and_conjuncts(item, out);
+            }
+        }
+        _ => out.push(e.clone()),
+    }
+}
+
+/// True iff `e` mentions unprimed `v` anywhere (ignoring primed subtrees `e'`).
+fn mentions_unprimed_var(e: &Expr, v: VarId) -> bool {
+    match &*e.kind {
+        ExprKind::Var(u) => *u == v,
+        ExprKind::Builtin { op: B::Prime, .. } => false,
+        _ => {
+            let mut found = false;
+            visit::children(e, &mut |c| {
+                if !found && mentions_unprimed_var(c, v) {
+                    found = true;
+                }
+            });
+            found
+        }
+    }
+}
+
+/// True iff `v` is an intra-step primed-scratch variable in `steps`: unprimed
+/// `v` is never read anywhere in `steps` (outside ordinary `UNCHANGED`), AND
+/// primed `v'` is read in at least one term of `steps` outside `v`'s own
+/// binding `v' = rhs` and `UNCHANGED`. Restricting forward-domain `TypeOK`
+/// discharge to genuine intra-step scratch variables prevents stripping
+/// user-authored type invariants from ordinary write-only / state-machine
+/// variables (or collapsing single-variable specs) while still freeing
+/// communication/scratch wires guarded by `TypeOK`.
+fn is_primed_scratch_var_in_steps(v: VarId, steps: &[Branch]) -> bool {
+    let mut saw_primed_read = false;
+    let mut pvars = BTreeSet::new();
+    for b in steps {
+        if b.bounds.iter().any(|bnd| mentions_unprimed_var(&bnd.set, v)) {
+            return false;
+        }
+        for term in &b.terms {
+            match &*term.kind {
+                ExprKind::Builtin { op: B::Unchanged, args } if args.len() == 1 && ordinary_unchanged(&args[0]) => {}
+                ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 && variable(&args[0], true) == Some(v) => {
+                    if mentions_unprimed_var(&args[1], v) {
+                        return false;
+                    }
+                }
+                _ => {
+                    if mentions_unprimed_var(term, v) {
+                        return false;
+                    }
+                    if !saw_primed_read {
+                        pvars.clear();
+                        collect_phase_vars(term, true, &mut pvars);
+                        if pvars.contains(&v) {
+                            saw_primed_read = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    saw_primed_read
+}
+
+/// Forward-domain discharge: strip inductively proved, closed, strictly total
+/// `v \in D` / `v \subseteq D` conjuncts from state invariants for intra-step
+/// primed-scratch variables `v` (zero unprimed reads and at least one primed
+/// read in `Next`) so `TypeOK` guards do not keep otherwise-dead scratch wires
+/// live.
+pub(super) fn discharge_inductive_type_conjuncts(totality: &TotalityChecker<'_>, invariants: &[Expr], steps: &[Branch]) -> Vec<Expr> {
+    let obs_env = CheckEnv::default();
+    let mut out = Vec::with_capacity(invariants.len());
+    for inv in invariants {
+        let mut conjuncts = Vec::new();
+        flatten_and_conjuncts(inv, &mut conjuncts);
+        let mut kept = Vec::with_capacity(conjuncts.len());
+        for c in conjuncts {
+            let discharged = match &*c.kind {
+                ExprKind::Builtin { op: op @ (B::In | B::SubsetEq), args } if args.len() == 2 => {
+                    if let Some(v) = variable(&args[0], false) {
+                        let dom = &args[1];
+                        is_primed_scratch_var_in_steps(v, steps)
+                            && !mentions_phase_var(dom, false)
+                            && !mentions_phase_var(dom, true)
+                            && totality.check_form_total(&c, false, false, &obs_env)
+                            && totality.prove_var_domain_membership(v, *op == B::SubsetEq, dom)
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if !discharged {
+                kept.push(c);
+            }
+        }
+        let rebuilt = match kept.len() {
+            0 => Expr::new(ExprKind::Bool(true), inv.span),
+            1 => kept.into_iter().next().unwrap(),
+            _ => Expr::new(ExprKind::And(kept), inv.span),
+        };
+        out.push(rebuilt);
+    }
+    out
+}
+
+/// Shared erasure planning, iterative whole/field pruning, emission, and
+/// `FieldProjection` assembly used by both safety (`Erasure`) and temporal
+/// (`ErasedTemporal`) erasure.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn run_erasure_pipeline<Extra, Prep, Prune, Emit>(
     program: &Program,
     cfg: &Config,
     init: &Expr,
     next: &Expr,
     spec: CheckSpec<'_>,
     avoid_str_keys: &BTreeSet<Arc<str>>,
-) -> Option<FieldProjection> {
+    cert_kind: ProofCertKind,
+    prepare_extra: Prep,
+    mut extra_prune: Prune,
+    emit: Emit,
+) -> Option<FieldProjection>
+where
+    Prep: FnOnce(&mut SymNormalizer<'_>, &BTreeMap<ConstId, ConstInfo<'_>>, &Expr) -> Option<(Extra, Vec<Expr>)>,
+    Prune: FnMut(
+        &Extra,
+        &[VarId],
+        &BTreeMap<VarId, PartialRecordPlan>,
+        &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+        &HashMap<DefId, Option<BTreeSet<VarId>>>,
+        &TotalityChecker<'_>,
+        &[Branch],
+        &mut BTreeSet<ReadCoord>,
+    ) -> Option<bool>,
+    Emit: FnOnce(&mut Emitter<'_>, &Extra, &[Branch], &[Branch], CheckSpec<'_>, &TotalityChecker<'_>) -> Option<OpenCert>,
+{
     if !super::cfg_constants_supported(program, cfg) {
         return None;
     }
@@ -97,6 +355,7 @@ pub fn unobserved_projection_with_spec_avoiding(
     let next_norm = simplify_pure_const_with(&expand.normalize(next)?, &const_info);
     let norm = spec.try_map(|e| expand.normalize(e).map(|x| simplify_pure_const_with(&x, &const_info)))?;
     let norm_spec = norm.as_spec();
+    let (extra, extra_obs) = prepare_extra(&mut expand, &const_info, &next_norm)?;
     let initial = branches_with_if(&init_norm)?;
     let steps = branches_with_if(&next_norm)?;
     if initial.is_empty() || steps.is_empty() {
@@ -109,11 +368,15 @@ pub fn unobserved_projection_with_spec_avoiding(
         return None;
     }
 
+    let discharged_invs = discharge_inductive_type_conjuncts(&totality, norm_spec.invariants, &steps);
+    let effective_spec = CheckSpec { invariants: &discharged_invs, ..norm_spec };
+
     let mut schemas = discover_fixed_record_schemas(program, &initial, &steps);
     if !avoid_str_keys.is_empty() {
         schemas.retain(|_, fields| fields.iter().all(|f| !avoid_str_keys.contains(f)));
     }
-    let all_obs: Vec<Expr> = norm_spec.all_exprs().cloned().collect();
+    let mut all_obs: Vec<Expr> = effective_spec.all_exprs().cloned().collect();
+    all_obs.extend(extra_obs);
     let graph = FieldLivenessGraph::build(program, &initial, &steps, &all_obs, schemas.clone(), expand.opaque_vars_cache())?;
 
     // Iteratively prune any uncertifiable candidate variable or record field
@@ -127,7 +390,7 @@ pub fn unobserved_projection_with_spec_avoiding(
         }
         let mut pruned_any = false;
         for &v in &dead_whole {
-            if let Some(schema) = schemas.get(&v) {
+            if let Some(schema) = schemas.get(&v).filter(|_| !graph.scratch_read_vars.contains(&v)) {
                 // Validate fixed-schema all-dead records per field so schema-only
                 // `DOMAIN v` reads and retained-prime `u'` reads are handled
                 // uniformly; prune only failing fields so certifiable fields survive.
@@ -137,7 +400,7 @@ pub fn unobserved_projection_with_spec_avoiding(
                         pruned_any = true;
                     }
                 }
-            } else if !whole_var_certifiable(&totality, v, &dead_whole, &dead_partial, &initial, &steps) {
+            } else if !whole_var_certifiable(&totality, v, &dead_whole, &dead_partial, &graph.scratch_read_vars, &initial, &steps) {
                 forced_live.insert(ReadCoord::Whole(v));
                 pruned_any = true;
             }
@@ -151,12 +414,17 @@ pub fn unobserved_projection_with_spec_avoiding(
             }
         }
         if !pruned_any {
+            pruned_any |=
+                extra_prune(&extra, &dead_whole, &dead_partial, &schemas, expand.opaque_vars_cache(), &totality, &steps, &mut forced_live)?;
+        }
+        if !pruned_any {
             break (dead_whole, dead_partial);
         }
     };
 
     let mut emitter = Emitter::new(program, &omitted_whole, &partial, &schemas, expand.opaque_vars_cache());
-    let certificate = expand.attach_const_subst(emitter.emit(&initial, &steps, norm_spec)?)?;
+    let open = emit(&mut emitter, &extra, &initial, &steps, effective_spec, &totality)?;
+    let certificate = expand.attach_const_subst(open)?;
     let view = build_erasure_view(program, &omitted_whole, &partial, init.span);
     let mut fields = Vec::new();
     for &v in &omitted_whole {
@@ -170,13 +438,43 @@ pub fn unobserved_projection_with_spec_avoiding(
     Some(FieldProjection {
         view,
         fields,
-        certificate: super::ProofCertificate::new(super::ProofCertKind::Erasure, certificate),
+        certificate: ProofCertificate::new(cert_kind, certificate),
         ordered: None,
         mathematical_counter_arithmetic: false,
     })
 }
 
-fn build_erasure_view(program: &Program, omitted_whole: &[VarId], partial: &BTreeMap<VarId, PartialRecordPlan>, span: Span) -> Expr {
+/// Derive a connected `ErasureRule` projection while refusing to partially
+/// erase any fixed-schema record variable whose schema contains a string field
+/// name moved by an active symmetry group (`avoid_str_keys`).
+pub fn unobserved_projection_with_spec_avoiding(
+    program: &Program,
+    cfg: &Config,
+    init: &Expr,
+    next: &Expr,
+    spec: CheckSpec<'_>,
+    avoid_str_keys: &BTreeSet<Arc<str>>,
+) -> Option<FieldProjection> {
+    run_erasure_pipeline(
+        program,
+        cfg,
+        init,
+        next,
+        spec,
+        avoid_str_keys,
+        ProofCertKind::Erasure,
+        |_, _, _| Some(((), Vec::new())),
+        |_, _, _, _, _, _, _, _| Some(false),
+        |emitter, _, initial, steps, effective_spec, _| emitter.emit(initial, steps, effective_spec),
+    )
+}
+
+pub(super) fn build_erasure_view(
+    program: &Program,
+    omitted_whole: &[VarId],
+    partial: &BTreeMap<VarId, PartialRecordPlan>,
+    span: Span,
+) -> Expr {
     let retained = program
         .vars
         .iter()
@@ -201,7 +499,7 @@ fn build_erasure_view(program: &Program, omitted_whole: &[VarId], partial: &BTre
     Expr::new(ExprKind::Tuple(retained), span)
 }
 
-fn constrained_observations_total(totality: &TotalityChecker<'_>, spec: CheckSpec<'_>) -> bool {
+pub(super) fn constrained_observations_total(totality: &TotalityChecker<'_>, spec: CheckSpec<'_>) -> bool {
     let obs_env = CheckEnv::default();
     for obs in spec.init_props.iter().chain(spec.constraints.iter()) {
         if !totality.check_form_total(obs, false, false, &obs_env) {
@@ -218,24 +516,36 @@ fn constrained_observations_total(totality: &TotalityChecker<'_>, spec: CheckSpe
 
 /// Verify that whole candidate omitted variable `v` is single-bound, pure,
 /// total, 32-bit overflow-free, and unreferenced by retained terms/bounds on
-/// every `Init` and `Next` branch.
-fn whole_var_certifiable(
+/// every `Init` and `Next` branch (after resolving intra-step primed scratch
+/// bindings `v' = rhs(C, C')`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn whole_var_certifiable(
     totality: &TotalityChecker<'_>,
     v: VarId,
     omitted_whole: &[VarId],
     partial: &BTreeMap<VarId, PartialRecordPlan>,
+    scratch_read_vars: &BTreeSet<VarId>,
     initial: &[Branch],
     steps: &[Branch],
 ) -> bool {
+    let is_scratch = scratch_read_vars.contains(&v);
     for (branches, primed) in [(initial, false), (steps, true)] {
         for b in branches {
-            let Some(bind) = branch_hidden_binding(b, v, primed) else {
+            let Some(bind) = branch_hidden_binding_with_prime(b, v, primed, primed) else {
                 return false;
             };
             if b.bounds.iter().any(|bnd| mentions_var(&bnd.set, v)) {
                 return false;
             }
-            for term in &b.terms {
+            let (check_terms, resolved_rhs_map) = if primed {
+                let Some(res) = resolve_branch_scratch(b, omitted_whole) else {
+                    return false;
+                };
+                res
+            } else {
+                (b.terms.clone(), BTreeMap::new())
+            };
+            for term in &check_terms {
                 match &*term.kind {
                     ExprKind::Builtin { op: B::Eq, args }
                         if args.len() == 2 && variable(&args[0], primed).is_some_and(|u| omitted_whole.contains(&u)) => {}
@@ -252,7 +562,12 @@ fn whole_var_certifiable(
                 }
             }
             if let HiddenBinding::Assign { term_idx, rhs } = bind {
-                if !check_hidden_term_total(totality, b, term_idx, &rhs, primed, false, false, omitted_whole, partial) {
+                let eff_rhs = if primed { resolved_rhs_map.get(&v).unwrap_or(&rhs) } else { &rhs };
+                if is_scratch && primed && mentions_var(eff_rhs, v) {
+                    return false;
+                }
+                let check_branch = Branch { bounds: b.bounds.clone(), terms: check_terms };
+                if !check_hidden_term_total(totality, &check_branch, term_idx, eff_rhs, primed, primed, false, omitted_whole, partial) {
                     return false;
                 }
             }
@@ -448,11 +763,16 @@ Inv == x \in {0, 1}
         assert!(proof.contains("sem.initExpr"));
         assert!(proof.contains("sem.updateExpr"));
 
+        let primed_scratch = "---- MODULE Erase ----\nEXTENDS Naturals\nVARIABLE x, scratch\nInit == x = 0 /\\ scratch = 0\nNext == x' = 1 - x /\\ scratch' = x'\nInv == x \\in {0, 1}\n====";
+        let scratch_proj = candidate(primed_scratch).expect("total primed retained-var RHS must certify");
+        assert_eq!(scratch_proj.fields, ["scratch"]);
+
         for bad in [
             "---- MODULE Erase ----\nEXTENDS Integers\nVARIABLE x, bad\nInit == x = 0 /\\ bad = 0\nNext == x' = 1 - x /\\ bad' = 1 \\div 0\nInv == x \\in {0, 1}\n====",
             "---- MODULE Erase ----\nEXTENDS Naturals, Sequences\nVARIABLE x, bad\nInit == x = 0 /\\ bad = <<>>\nNext == x' = 1 - x /\\ bad' = bad[1]\nInv == x \\in {0, 1}\n====",
             "---- MODULE Erase ----\nEXTENDS Naturals\nVARIABLE x, bad\nInit == x = 0 /\\ bad = 0\nNext == x' = 1 - x /\\ bad' = bad + 1\nInv == x \\in {0, 1}\n====",
-            "---- MODULE Erase ----\nEXTENDS Naturals\nVARIABLE x, bad\nInit == x = 0 /\\ bad = 0\nNext == x' = 1 - x /\\ bad' = x'\nInv == x \\in {0, 1}\n====",
+            "---- MODULE Erase ----\nEXTENDS Naturals\nVARIABLE x, bad\nInit == x = 0 /\\ bad = 0\nNext == x' = 1 - x /\\ bad' = bad'\nInv == x \\in {0, 1}\n====",
+            "---- MODULE Erase ----\nEXTENDS Naturals, Sequences\nVARIABLE x, bad\nInit == x = 0 /\\ bad = 0\nNext == x' = 1 - x /\\ bad' = <<1>>[x']\nInv == x \\in {0, 1}\n====",
         ] {
             assert!(candidate(bad).is_none(), "must refuse: {bad}");
         }

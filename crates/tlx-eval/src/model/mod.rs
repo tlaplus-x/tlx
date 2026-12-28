@@ -791,6 +791,16 @@ impl InterpModel {
         gens: Vec<std::collections::HashMap<SymAtom, Value>>,
         certificate: SymmetryCertificate,
     ) -> EResult<()> {
+        self.install_augmented_symmetry_with_layout(factors, gens, None, certificate)
+    }
+
+    pub fn install_augmented_symmetry_with_layout(
+        &mut self,
+        factors: Vec<Vec<SymAtom>>,
+        gens: Vec<std::collections::HashMap<SymAtom, Value>>,
+        var_layouts: Option<Vec<tlx_value::ScalarsetLayout>>,
+        certificate: SymmetryCertificate,
+    ) -> EResult<()> {
         if self.ip.cfg.symmetry.is_none() {
             return Err(EvalError::new("install_augmented_symmetry requires a declared SYMMETRY"));
         }
@@ -802,9 +812,18 @@ impl InterpModel {
         let every = tlx_base::knobs::Env::process().opt_num("TLX_SYMMETRY_PARANOID").ok().flatten();
         let claim = every.filter(|n| *n > 0).map(|every| {
             let plain = InterpModel { claim: None, tau_action_count: 0, ..self.with_fp_mode(FpMode::Plain) };
-            Arc::new(Claim { plain, tau_count: 0, gens, var_layouts: None, every, seen: Default::default() })
+            Arc::new(Claim {
+                plain,
+                tau_count: 0,
+                gens,
+                var_layouts: var_layouts.as_deref().map(Arc::from),
+                every,
+                seen: Default::default(),
+            })
         });
-        self.group = symmetry::Group::from_factor_sets(factors)?;
+        let mut group = symmetry::Group::from_factor_sets(factors)?;
+        group.set_var_layouts(var_layouts);
+        self.group = group;
         if self.state_projection {
             self.install_view_projection();
         }

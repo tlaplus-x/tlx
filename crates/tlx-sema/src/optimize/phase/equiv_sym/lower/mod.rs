@@ -116,19 +116,20 @@ impl<'a> LowerCtx<'a> {
         Self::with_var_map(var_map, groups, all_keys, consts, totality, Some(generators), const_oracle)
     }
 
-    pub(in crate::optimize::phase) fn with_retained(
+    pub(in crate::optimize::phase) fn with_retained_and_oracle(
         program: &'a Program,
         groups: &'a [GroupInfo],
         all_keys: &'a MovedKeys,
         consts: &'a BTreeMap<ConstId, &'a CfgValue>,
         totality: &'a TotalityChecker<'a>,
         retained: &[VarId],
+        const_oracle: Option<&'a dyn ConstOracle>,
     ) -> Self {
         let mut var_map = vec![None; program.vars.len()];
         for (slot, &v) in retained.iter().enumerate() {
             var_map[v.idx()] = Some(slot);
         }
-        Self::with_var_map(var_map, groups, all_keys, consts, totality, None, None)
+        Self::with_var_map(var_map, groups, all_keys, consts, totality, None, const_oracle)
     }
 
     fn with_var_map(
@@ -490,6 +491,62 @@ impl<'a> LowerCtx<'a> {
         self.with_used_groups_rollback(|ctx| ctx.lower_form_rec(e, true, false, false))
     }
 
+    /// Lower a top-level temporal action atom or fairness step matching TLC's
+    /// `LNAction.eval` evaluation order: for top-level `<<A>>_v`, check `v' # v`
+    /// first and short-circuit `A` on stuttering steps (`v' = v`).
+    /// Pass `in_action_pos = true` only when `A` has been verified covered by
+    /// `Next` in partial mode (so `¬ stepErr s` rules out witness-order errors).
+    pub(in crate::optimize::phase) fn lower_liveness_action_atom_ir(&mut self, e: &Expr, in_action_pos: bool) -> Option<FormId> {
+        self.with_used_groups_rollback(|ctx| {
+            if let ExprKind::AngleAction { action, sub } = &*e.kind {
+                let fu = ctx.lower_unchanged(sub)?;
+                let neg_fu = ctx.form(RuleForm::Neg(fu))?;
+                let fa = ctx.lower_form_rec(action, true, false, in_action_pos)?;
+                ctx.form(RuleForm::Conj(neg_fu, fa))
+            } else {
+                ctx.lower_form_rec(e, true, false, in_action_pos)
+            }
+        })
+    }
+
+    /// Lower an action inside explicit `ENABLED(e)`.
+    /// When `allow_partial == false`, resets `partial_key_free = false` so the
+    /// lowered action is strictly total (required for short-circuiting
+    /// `Interp::enabled` whenever witness-order independence is not proved).
+    /// Even when `allow_partial == true`, any `<<A>>_sub` / `[A]_sub` subscript
+    /// is lowered strictly total to match `check_enabled_action_with_mode`.
+    pub(in crate::optimize::phase) fn lower_enabled_ir(&mut self, e: &Expr, allow_partial: bool) -> Option<FormId> {
+        self.with_used_groups_rollback(|ctx| {
+            if allow_partial {
+                match &*e.kind {
+                    ExprKind::AngleAction { action, sub } => {
+                        let fa = ctx.lower_form_rec(action, true, false, true)?;
+                        let fu = ctx.with_scope(|scope| {
+                            scope.set_partial_key_free(false);
+                            scope.lower_unchanged(sub)
+                        })?;
+                        let neg_fu = ctx.form(RuleForm::Neg(fu))?;
+                        ctx.form(RuleForm::Conj(fa, neg_fu))
+                    }
+                    ExprKind::BoxAction { action, sub } => {
+                        let fa = ctx.lower_form_rec(action, true, false, false)?;
+                        let fu = ctx.with_scope(|scope| {
+                            scope.set_partial_key_free(false);
+                            scope.lower_unchanged(sub)
+                        })?;
+                        ctx.form(RuleForm::Disj(fa, fu))
+                    }
+                    _ => ctx.lower_form_rec(e, true, false, true),
+                }
+            } else {
+                ctx.with_scope(|scope| {
+                    scope.set_partial_key_free(false);
+                    scope.lower_form_rec(e, true, false, false)
+                })
+            }
+        })
+    }
+
     pub(in crate::optimize::phase) fn lower_form(&mut self, e: &Expr, allow_prime: bool) -> Option<String> {
         self.with_used_groups_rollback(|ctx| {
             let id = ctx.lower_form_rec(e, allow_prime, false, allow_prime)?;
@@ -619,7 +676,7 @@ impl<'a> LowerCtx<'a> {
                 if !allow_prime || in_prime {
                     return None;
                 }
-                let fa = self.lower_form_rec(action, allow_prime, false, false)?;
+                let fa = self.lower_form_rec(action, allow_prime, false, in_action_pos)?;
                 let fu = self.lower_unchanged(sub)?;
                 let neg_fu = self.form(RuleForm::Neg(fu))?;
                 self.form(RuleForm::Conj(fa, neg_fu))
@@ -797,19 +854,29 @@ impl<'a> LowerCtx<'a> {
         }
     }
 
-    pub(super) fn lower_erased_branch(
+    pub(super) fn lower_erased_branch_ir(
         &mut self,
         b: &crate::optimize::phase::Branch,
         omitted: &[VarId],
         allow_prime: bool,
-    ) -> Option<(Vec<String>, String)> {
+    ) -> Option<(Vec<SetPredId>, FormId)> {
         self.with_scope(|scope| {
             let mut doms = Vec::new();
             let body_id = scope.lower_erased_bounds(&b.bounds, &b.terms, omitted, allow_prime, &mut doms)?;
-            let body = scope.render_form_committed(body_id)?;
-            let dom_strs: Vec<String> = doms.into_iter().map(|d| scope.render_set_pred_committed(d)).collect::<Option<_>>()?;
-            Some((dom_strs, body))
+            Some((doms, body_id))
         })
+    }
+
+    pub(super) fn branches_to_form_id(&mut self, branches: &[(Vec<SetPredId>, FormId)]) -> Option<FormId> {
+        let mut acc = self.form(RuleForm::Truth(false))?;
+        for (doms, body) in branches.iter().rev() {
+            let mut bform = *body;
+            for &d in doms.iter().rev() {
+                bform = self.form(RuleForm::Some(d, bform))?;
+            }
+            acc = self.form(RuleForm::Disj(bform, acc))?;
+        }
+        Some(acc)
     }
 
     fn lower_erased_bounds(

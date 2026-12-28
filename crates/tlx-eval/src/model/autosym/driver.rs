@@ -204,6 +204,14 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
     let sym_eligible = !opts.noautosymmetry && not_applicable(model, &an).is_none();
     let eligible_sets = if sym_eligible { eligible_proven(&an) } else { Vec::new() };
     let sym_keys = collect_sym_keys(&eligible_sets, sym_eligible, &an);
+    let sym_ints: std::collections::BTreeSet<i32> = eligible_sets
+        .iter()
+        .flat_map(|s| s.candidate.elems.iter())
+        .filter_map(|v| match v {
+            tlx_value::Value::Int(n) => i32::try_from(*n).ok(),
+            _ => None,
+        })
+        .collect();
 
     let proj_mode = if opts.optimize {
         Some(ProjectionMode::FullOptimize)
@@ -216,7 +224,8 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
     let unprojected =
         (proj_mode.is_some() && (!eligible_sets.is_empty() || (sym_eligible && !an.subgroups.is_empty()))).then(|| model.clone());
     let declared_unprojected = (proj_mode.is_some() && model.ip.cfg.symmetry.is_some()).then(|| model.clone());
-    let mut projected = proj_mode.and_then(|mode| model.project_state_with_sym_keys(&sym_keys, mode)).map(|(rule, _)| rule);
+    let mut projected =
+        proj_mode.and_then(|mode| model.project_state_with_sym_keys_and_ints(&sym_keys, &sym_ints, mode)).map(|(rule, _)| rule);
     let reusable = if projected.is_none() { precertified.take() } else { None };
     let forced_refs: Vec<&str> = opts.forced.iter().map(String::as_str).collect();
     let sym_policy = SymApplyPolicy { off: opts.noautosymmetry, allow_orbit, fast_orbit_only, forced: &forced_refs };
@@ -394,14 +403,7 @@ fn race_projection_vs_symmetry(
 /// symmetry. Ties, timeouts, and inconclusive incomplete prefixes keep the
 /// default certified symmetry.
 pub(crate) fn projection_beats_sym(proj: &ReducedProbe, sym: &ReducedProbe) -> bool {
-    match (proj.completed, sym.completed) {
-        (true, true) | (true, false) => proj.distinct < sym.distinct,
-        (false, true) => false,
-        (false, false) => {
-            let shared = proj.cumulative_by_depth.len().min(sym.cumulative_by_depth.len());
-            shared > 0 && proj.cumulative_by_depth[shared - 1] < sym.cumulative_by_depth[shared - 1]
-        }
-    }
+    proj.strictly_smaller_than(sym)
 }
 
 /// Probe which eligible candidate groups move at least one admitted state

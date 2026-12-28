@@ -238,20 +238,29 @@ pub(in crate::optimize::phase) fn mentions_any_local(e: &Expr) -> bool {
     found
 }
 
-fn mentions_free_local_rec(e: &Expr, shadowed: &mut Vec<LocalId>, pred: &mut impl FnMut(LocalId) -> bool) -> bool {
+fn visit_free_locals_rec(e: &Expr, shadowed: &mut Vec<LocalId>, f: &mut impl FnMut(LocalId) -> bool) -> bool {
     if let Some(id) = expr_local_ref(e) {
-        if !shadowed.contains(&id) && pred(id) {
-            return true;
+        if !shadowed.contains(&id) && !f(id) {
+            return false;
         }
     }
-    !visit::for_each_scoped_child(e, shadowed, &mut |child, sh| !mentions_free_local_rec(child, sh, pred))
+    visit::for_each_scoped_child(e, shadowed, &mut |child, sh| visit_free_locals_rec(child, sh, f))
 }
 
 /// Whether `e` contains a free occurrence of bound variable or operator
 /// parameter `target` (`None` matches any free local or operator parameter),
 /// respecting all HIR binder scopes via [`visit::for_each_scoped_child`].
 pub(in crate::optimize::phase) fn mentions_free_local(e: &Expr, target: Option<LocalId>) -> bool {
-    mentions_free_local_rec(e, &mut Vec::new(), &mut |id| target.is_none_or(|t| id == t))
+    !visit_free_locals_rec(e, &mut Vec::new(), &mut |id| target.is_some_and(|t| id != t))
+}
+
+/// Collect every free bound variable or operator parameter referenced in `e`,
+/// respecting all HIR binder scopes via [`visit::for_each_scoped_child`].
+pub(in crate::optimize::phase) fn collect_free_locals(e: &Expr, out: &mut BTreeSet<LocalId>) {
+    visit_free_locals_rec(e, &mut Vec::new(), &mut |id| {
+        out.insert(id);
+        true
+    });
 }
 
 /// The highest `LocalId` used by `e` (including operator parameters) or

@@ -1,5 +1,6 @@
 //! Checked 32-bit interval arithmetic, shape lattice operations, and place helpers.
 
+mod domain_prove;
 mod layout;
 mod queries;
 

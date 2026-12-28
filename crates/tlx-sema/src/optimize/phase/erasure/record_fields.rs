@@ -4,6 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
+use tlx_front::cfg::CfgValue;
+
 use crate::{
     builtins::{Builtin as B, Effect},
     hir::*,
@@ -66,6 +68,49 @@ pub(in crate::optimize::phase) enum RecordBranchBinding {
 /// comprehension / function / bounded-`CHOOSE` locals are infallible), and
 /// `SetEnum` with `>= 2` elements (element comparison during set normalization
 /// can error on incomparable values).
+fn const_i32(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>) -> Option<i32> {
+    match &*e.kind {
+        ExprKind::Num(n) => i32::try_from(*n).ok(),
+        ExprKind::Builtin { op: B::Neg, args } if args.len() == 1 => const_i32(&args[0], const_info)?.checked_neg(),
+        ExprKind::Const(cid) => match const_info.get(cid) {
+            Some(ConstInfo::Value(CfgValue::Int(n))) => i32::try_from(*n).ok(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn is_homogeneous_scalar_set(es: &[Expr], const_info: &BTreeMap<ConstId, ConstInfo<'_>>) -> bool {
+    if es.len() <= 1 {
+        return false;
+    }
+    let all_int = es.iter().all(|x| const_i32(x, const_info).is_some());
+    let all_str = es.iter().all(|x| match &*x.kind {
+        ExprKind::Str(_) => true,
+        ExprKind::Const(cid) => matches!(const_info.get(cid), Some(ConstInfo::Value(CfgValue::Str(_)))),
+        _ => false,
+    });
+    let all_bool = es.iter().all(|x| match &*x.kind {
+        ExprKind::Bool(_) => true,
+        ExprKind::Const(cid) => matches!(const_info.get(cid), Some(ConstInfo::Value(CfgValue::Bool(_)))),
+        _ => false,
+    });
+    all_int || all_str || all_bool
+}
+
+fn const_string_set_keys(e: &Expr) -> Option<BTreeSet<Arc<str>>> {
+    let ExprKind::SetEnum(es) = &*e.kind else { return None };
+    if es.len() > MAX_SCHEMA_FIELDS {
+        return None;
+    }
+    let mut keys = BTreeSet::new();
+    for item in es {
+        let ExprKind::Str(s) = &*item.kind else { return None };
+        keys.insert(s.clone());
+    }
+    Some(keys)
+}
+
 fn is_provably_infallible(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>, bound_locals: &[LocalId], depth: usize) -> bool {
     if depth >= MAX_SIMPLIFY_DEPTH {
         return false;
@@ -76,10 +121,90 @@ fn is_provably_infallible(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>
         ExprKind::Const(cid) => matches!(const_info.get(cid), Some(ConstInfo::Value(_))),
         ExprKind::Num(n) => i32::try_from(*n).is_ok(),
         ExprKind::Tuple(es) => es.iter().all(|x| is_provably_infallible(x, const_info, bound_locals, depth + 1)),
-        ExprKind::SetEnum(es) => es.len() <= 1 && es.iter().all(|x| is_provably_infallible(x, const_info, bound_locals, depth + 1)),
+        ExprKind::SetEnum(es) => {
+            (es.len() <= 1 && es.iter().all(|x| is_provably_infallible(x, const_info, bound_locals, depth + 1)))
+                || is_homogeneous_scalar_set(es, const_info)
+        }
         ExprKind::Record(fs) => fs.iter().all(|(_, v)| is_provably_infallible(v, const_info, bound_locals, depth + 1)),
+        ExprKind::Builtin { op: B::DotDot, args } if args.len() == 2 => {
+            matches!(
+                (const_i32(&args[0], const_info), const_i32(&args[1], const_info)),
+                (Some(lo), Some(hi)) if hi.saturating_sub(lo) <= 10_000
+            )
+        }
+        ExprKind::Builtin { op: B::ColonGt, args } if args.len() == 2 => {
+            is_provably_infallible(&args[0], const_info, bound_locals, depth + 1)
+                && is_provably_infallible(&args[1], const_info, bound_locals, depth + 1)
+        }
+        ExprKind::Builtin { op: B::AtAt, args } if args.len() == 2 => decompose_fixed_record(e, None).is_some_and(|dec| {
+            dec.conds.is_empty()
+                && dec.fields.values().all(|v| is_provably_infallible(v, const_info, bound_locals, depth + 1))
+                && dec.shadowed.iter().all(|v| is_provably_infallible(v, const_info, bound_locals, depth + 1))
+        }),
+        ExprKind::Except { .. } => decompose_fixed_record(e, None).is_some_and(|dec| {
+            dec.conds.is_empty()
+                && dec.fields.values().all(|v| is_provably_infallible(v, const_info, bound_locals, depth + 1))
+                && dec.shadowed.iter().all(|v| is_provably_infallible(v, const_info, bound_locals, depth + 1))
+        }),
+        ExprKind::FnConstruct { bounds, body } if bounds.len() == 1 => {
+            if let BoundVars::Many(ids) = &bounds[0].vars {
+                if ids.len() == 1 && const_string_set_keys(&bounds[0].set).is_some() {
+                    let mut extended = bound_locals.to_vec();
+                    extended.push(ids[0]);
+                    return is_provably_infallible(body, const_info, &extended, depth + 1);
+                }
+            }
+            false
+        }
         _ => false,
     }
+}
+
+fn constant_record_domain_keys(
+    rec: &Expr,
+    const_info: &BTreeMap<ConstId, ConstInfo<'_>>,
+    bound_locals: &[LocalId],
+) -> Option<BTreeSet<Arc<str>>> {
+    if let Some(dec) = decompose_fixed_record(rec, None) {
+        if dec.conds.is_empty()
+            && dec.fields.values().all(|v| is_provably_infallible(v, const_info, bound_locals, 0))
+            && dec.shadowed.iter().all(|v| is_provably_infallible(v, const_info, bound_locals, 0))
+        {
+            return Some(dec.fields.into_keys().collect());
+        }
+    }
+    if let ExprKind::FnConstruct { bounds, body } = &*rec.kind {
+        if bounds.len() == 1 {
+            if let BoundVars::Many(ids) = &bounds[0].vars {
+                if ids.len() == 1 {
+                    if let Some(keys) = const_string_set_keys(&bounds[0].set) {
+                        let mut extended = bound_locals.to_vec();
+                        extended.push(ids[0]);
+                        if is_provably_infallible(body, const_info, &extended, 0) {
+                            return Some(keys);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn fold_constant_record_field(
+    rec: &Expr,
+    field: &str,
+    const_info: &BTreeMap<ConstId, ConstInfo<'_>>,
+    bound_locals: &[LocalId],
+) -> Option<Expr> {
+    let dec = decompose_fixed_record(rec, None)?;
+    if !dec.conds.is_empty() {
+        return None;
+    }
+    let val = dec.fields.get(field)?.clone();
+    let others_ok = dec.fields.iter().all(|(f, v)| &**f == field || is_provably_infallible(v, const_info, bound_locals, 0));
+    let shadowed_ok = dec.shadowed.iter().all(|v| is_provably_infallible(v, const_info, bound_locals, 0));
+    (others_ok && shadowed_ok).then_some(val)
 }
 
 /// Whether `e` is syntactically guaranteed to yield a boolean whenever it
@@ -209,15 +334,29 @@ fn simplify_rec(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>, bound_l
         ExprKind::Builtin { op: op @ (B::In | B::NotIn), args } if args.len() == 2 => {
             if let (ExprKind::Str(key), ExprKind::Builtin { op: B::Domain, args: dargs }) = (&*args[0].kind, &*args[1].kind) {
                 if let [rec] = dargs.as_slice() {
-                    if let ExprKind::Record(fs) = &*rec.kind {
-                        if fs.iter().all(|(_, v)| is_provably_infallible(v, const_info, bound_locals, 0)) {
-                            let member = fs.iter().any(|(f, _)| f == key);
-                            return Expr::new(ExprKind::Bool(if *op == B::In { member } else { !member }), span);
-                        }
+                    if let Some(keys) = constant_record_domain_keys(rec, const_info, bound_locals) {
+                        let member = keys.contains(key);
+                        return Expr::new(ExprKind::Bool(if *op == B::In { member } else { !member }), span);
                     }
                 }
             }
         }
+        ExprKind::Builtin { op: B::Implies, args } if args.len() == 2 => match &*args[0].kind {
+            ExprKind::Bool(false) => return Expr::new(ExprKind::Bool(true), span),
+            ExprKind::Bool(true) if is_syntactically_boolean(&args[1], 0) => return args[1].clone(),
+            _ => {}
+        },
+        ExprKind::Builtin { op: B::Equiv, args } if args.len() == 2 => match (&*args[0].kind, &*args[1].kind) {
+            (ExprKind::Bool(true), _) if is_syntactically_boolean(&args[1], 0) => return args[1].clone(),
+            (_, ExprKind::Bool(true)) if is_syntactically_boolean(&args[0], 0) => return args[0].clone(),
+            (ExprKind::Bool(false), _) if is_syntactically_boolean(&args[1], 0) => {
+                return Expr::new(ExprKind::Builtin { op: B::Not, args: vec![args[1].clone()] }, span);
+            }
+            (_, ExprKind::Bool(false)) if is_syntactically_boolean(&args[0], 0) => {
+                return Expr::new(ExprKind::Builtin { op: B::Not, args: vec![args[0].clone()] }, span);
+            }
+            _ => {}
+        },
         ExprKind::If { cond, then, els } => match &*cond.kind {
             ExprKind::Bool(true) => return then.clone(),
             ExprKind::Bool(false) => return els.clone(),
@@ -250,22 +389,16 @@ fn simplify_rec(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>, bound_l
                     }
                 }
             }
-            (ExprKind::Record(fs), ExprKind::Str(field)) => {
-                if let Some(pos) = fs.iter().position(|(f, _)| f == field) {
-                    if fs.iter().enumerate().all(|(i, (_, v))| i == pos || is_provably_infallible(v, const_info, bound_locals, 0)) {
-                        return fs[pos].1.clone();
-                    }
+            (_, ExprKind::Str(field)) => {
+                if let Some(val) = fold_constant_record_field(func, field, const_info, bound_locals) {
+                    return val;
                 }
             }
             _ => {}
         },
         ExprKind::Field { record, field } => {
-            if let ExprKind::Record(fs) = &*record.kind {
-                if let Some(pos) = fs.iter().position(|(f, _)| f == field) {
-                    if fs.iter().enumerate().all(|(i, (_, v))| i == pos || is_provably_infallible(v, const_info, bound_locals, 0)) {
-                        return fs[pos].1.clone();
-                    }
-                }
+            if let Some(val) = fold_constant_record_field(record, field, const_info, bound_locals) {
+                return val;
             }
         }
         ExprKind::And(es) if !es.is_empty() => {
@@ -284,6 +417,24 @@ fn simplify_rec(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>, bound_l
             }
             if kept.len() != es.len() {
                 return Expr::new(ExprKind::And(kept), span);
+            }
+        }
+        ExprKind::Or(es) if !es.is_empty() => {
+            if matches!(&*es[0].kind, ExprKind::Bool(true)) {
+                return Expr::new(ExprKind::Bool(true), span);
+            }
+            let kept: Vec<Expr> = es.iter().filter(|x| !matches!(&*x.kind, ExprKind::Bool(false))).cloned().collect();
+            if kept.is_empty() {
+                return Expr::new(ExprKind::Bool(false), span);
+            }
+            if kept.len() == 1 {
+                if is_syntactically_boolean(&kept[0], 0) {
+                    return kept.into_iter().next().unwrap();
+                }
+                return rebuilt;
+            }
+            if kept.len() != es.len() {
+                return Expr::new(ExprKind::Or(kept), span);
             }
         }
         _ => {}
@@ -603,25 +754,48 @@ pub(in crate::optimize::phase) fn collect_reads(
     allow_output: bool,
     out: &mut BTreeSet<ReadCoord>,
 ) -> bool {
-    collect_reads_rec(e, schemas, opaque_vars, allow_output, out, 0)
+    let empty_scratch = BTreeMap::new();
+    let mut unused = BTreeSet::new();
+    collect_reads_rec(e, schemas, opaque_vars, allow_output, false, &empty_scratch, &mut unused, out, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_reads_with_scratch(
+    e: &Expr,
+    schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
+    allow_output: bool,
+    scratch: &BTreeMap<VarId, BTreeSet<ReadCoord>>,
+    used_scratch: &mut BTreeSet<VarId>,
+    out: &mut BTreeSet<ReadCoord>,
+) -> bool {
+    collect_reads_rec(e, schemas, opaque_vars, allow_output, false, scratch, used_scratch, out, 0)
 }
 
 fn var_unwrapped_prime(e: &Expr) -> Option<VarId> {
+    var_with_prime_flag(e, false).map(|(v, _)| v)
+}
+
+fn var_with_prime_flag(e: &Expr, in_prime: bool) -> Option<(VarId, bool)> {
     match &*e.kind {
-        ExprKind::Var(v) => Some(*v),
+        ExprKind::Var(v) => Some((*v, in_prime)),
         ExprKind::Builtin { op: B::Prime, args } if args.len() == 1 => match &*args[0].kind {
-            ExprKind::Var(v) => Some(*v),
+            ExprKind::Var(v) => Some((*v, true)),
             _ => None,
         },
         _ => None,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_reads_rec(
     e: &Expr,
     schemas: &BTreeMap<VarId, BTreeSet<Arc<str>>>,
     opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
     allow_output: bool,
+    in_prime: bool,
+    scratch: &BTreeMap<VarId, BTreeSet<ReadCoord>>,
+    used_scratch: &mut BTreeSet<VarId>,
     out: &mut BTreeSet<ReadCoord>,
     depth: usize,
 ) -> bool {
@@ -630,11 +804,28 @@ fn collect_reads_rec(
     }
     match &*e.kind {
         ExprKind::Var(v) => {
+            if in_prime {
+                if let Some(rhs_reads) = scratch.get(v) {
+                    used_scratch.insert(*v);
+                    out.extend(rhs_reads.iter().cloned());
+                    return true;
+                }
+            }
             out.insert(ReadCoord::Whole(*v));
             true
         }
+        ExprKind::Builtin { op: B::Prime, args } if args.len() == 1 => {
+            collect_reads_rec(&args[0], schemas, opaque_vars, allow_output, true, scratch, used_scratch, out, depth + 1)
+        }
         ExprKind::Field { record, field } => {
-            if let Some(v) = var_unwrapped_prime(record) {
+            if let Some((v, is_primed)) = var_with_prime_flag(record, in_prime) {
+                if is_primed {
+                    if let Some(rhs_reads) = scratch.get(&v) {
+                        used_scratch.insert(v);
+                        out.extend(rhs_reads.iter().cloned());
+                        return true;
+                    }
+                }
                 if let Some(schema) = schemas.get(&v) {
                     if schema.contains(field) {
                         out.insert(ReadCoord::Field(v, field.clone()));
@@ -644,10 +835,27 @@ fn collect_reads_rec(
                     return true;
                 }
             }
-            collect_reads_rec(record, schemas, opaque_vars, allow_output, out, depth + 1)
+            collect_reads_rec(record, schemas, opaque_vars, allow_output, in_prime, scratch, used_scratch, out, depth + 1)
         }
         ExprKind::FnApp { func, args } if args.len() == 1 => {
-            if let Some(v) = var_unwrapped_prime(func) {
+            if let Some((v, is_primed)) = var_with_prime_flag(func, in_prime) {
+                if is_primed {
+                    if let Some(rhs_reads) = scratch.get(&v) {
+                        used_scratch.insert(v);
+                        out.extend(rhs_reads.iter().cloned());
+                        return collect_reads_rec(
+                            &args[0],
+                            schemas,
+                            opaque_vars,
+                            allow_output,
+                            in_prime,
+                            scratch,
+                            used_scratch,
+                            out,
+                            depth + 1,
+                        );
+                    }
+                }
                 if let Some(schema) = schemas.get(&v) {
                     if let ExprKind::Str(field) = &*args[0].kind {
                         if schema.contains(field) {
@@ -656,24 +864,45 @@ fn collect_reads_rec(
                         }
                     }
                     out.insert(ReadCoord::Whole(v));
-                    return collect_reads_rec(&args[0], schemas, opaque_vars, allow_output, out, depth + 1);
+                    return collect_reads_rec(
+                        &args[0],
+                        schemas,
+                        opaque_vars,
+                        allow_output,
+                        in_prime,
+                        scratch,
+                        used_scratch,
+                        out,
+                        depth + 1,
+                    );
                 }
             }
-            collect_reads_rec(func, schemas, opaque_vars, allow_output, out, depth + 1)
-                && args.iter().all(|a| collect_reads_rec(a, schemas, opaque_vars, allow_output, out, depth + 1))
+            collect_reads_rec(func, schemas, opaque_vars, allow_output, in_prime, scratch, used_scratch, out, depth + 1)
+                && args
+                    .iter()
+                    .all(|a| collect_reads_rec(a, schemas, opaque_vars, allow_output, in_prime, scratch, used_scratch, out, depth + 1))
         }
         ExprKind::Builtin { op: B::Domain, args } if args.len() == 1 => {
-            if let Some(v) = var_unwrapped_prime(&args[0]) {
+            if let Some((v, is_primed)) = var_with_prime_flag(&args[0], in_prime) {
+                if is_primed {
+                    if let Some(rhs_reads) = scratch.get(&v) {
+                        used_scratch.insert(v);
+                        out.extend(rhs_reads.iter().cloned());
+                        return true;
+                    }
+                }
                 if schemas.contains_key(&v) {
                     return true;
                 }
             }
-            collect_reads_rec(&args[0], schemas, opaque_vars, allow_output, out, depth + 1)
+            collect_reads_rec(&args[0], schemas, opaque_vars, allow_output, in_prime, scratch, used_scratch, out, depth + 1)
         }
         ExprKind::Builtin { op, args } => {
             let eff = op.metadata().effect;
             let ok = eff == Effect::Pure || (allow_output && eff == Effect::Output);
-            ok && args.iter().all(|a| collect_reads_rec(a, schemas, opaque_vars, allow_output, out, depth + 1))
+            ok && args
+                .iter()
+                .all(|a| collect_reads_rec(a, schemas, opaque_vars, allow_output, in_prime, scratch, used_scratch, out, depth + 1))
         }
         ExprKind::Apply { op, args } => {
             match op {
@@ -693,7 +922,7 @@ fn collect_reads_rec(
                 }
                 OpRef::Const(_) | OpRef::Param(_) => return false,
             }
-            args.iter().all(|a| collect_reads_rec(a, schemas, opaque_vars, allow_output, out, depth + 1))
+            args.iter().all(|a| collect_reads_rec(a, schemas, opaque_vars, allow_output, in_prime, scratch, used_scratch, out, depth + 1))
         }
         ExprKind::QuantUnbounded { .. }
         | ExprKind::TemporalQuant { .. }
@@ -704,7 +933,7 @@ fn collect_reads_rec(
             let mut ok = true;
             visit::children(e, &mut |c| {
                 if ok {
-                    ok &= collect_reads_rec(c, schemas, opaque_vars, allow_output, out, depth + 1);
+                    ok &= collect_reads_rec(c, schemas, opaque_vars, allow_output, in_prime, scratch, used_scratch, out, depth + 1);
                 }
             });
             ok
@@ -720,6 +949,9 @@ pub(in crate::optimize::phase) struct FieldLivenessGraph {
     schemas: BTreeMap<VarId, BTreeSet<Arc<str>>>,
     base_live: BTreeSet<ReadCoord>,
     deps: BTreeMap<ReadCoord, BTreeSet<ReadCoord>>,
+    /// Whole variables whose primed value `v'` was read by a subsequent conjunct
+    /// on at least one `Next` branch (requiring intra-step scratch substitution).
+    pub(in crate::optimize::phase) scratch_read_vars: BTreeSet<VarId>,
 }
 
 impl FieldLivenessGraph {
@@ -733,6 +965,7 @@ impl FieldLivenessGraph {
     ) -> Option<Self> {
         let mut base_live = BTreeSet::new();
         let mut deps: BTreeMap<ReadCoord, BTreeSet<ReadCoord>> = BTreeMap::new();
+        let mut scratch_read_vars = BTreeSet::new();
 
         for obs in observations {
             if !collect_reads(obs, &schemas, opaque_vars, true, &mut base_live) {
@@ -741,15 +974,16 @@ impl FieldLivenessGraph {
         }
 
         // Track whole variables that have a unique deterministic binding on
-        // every Init/Next branch (required to be whole-variable candidates).
+        // every Init/Next branch (allowing primed reads of other variables on
+        // Next branches for intra-step scratch bindings).
         let mut whole_single_bound = vec![true; program.vars.len()];
         for (vi, slot) in whole_single_bound.iter_mut().enumerate() {
             let v = VarId(vi as u32);
             if schemas.contains_key(&v) {
                 continue;
             }
-            let ok = initial.iter().all(|b| super::branch_hidden_binding(b, v, false).is_some())
-                && steps.iter().all(|b| super::branch_hidden_binding(b, v, true).is_some());
+            let ok = initial.iter().all(|b| super::branch_hidden_binding_with_prime(b, v, false, false).is_some())
+                && steps.iter().all(|b| super::branch_hidden_binding_with_prime(b, v, true, true).is_some());
             *slot = ok;
             if !ok {
                 base_live.insert(ReadCoord::Whole(v));
@@ -763,59 +997,144 @@ impl FieldLivenessGraph {
                         return None;
                     }
                 }
-                // Identify the single assignment term index (if any) for each
-                // fixed-schema variable and each single-bound whole variable.
-                let mut handled_terms: BTreeMap<usize, VarId> = BTreeMap::new();
+                let mut record_assigns: BTreeMap<usize, (VarId, DecomposedRecord, Expr)> = BTreeMap::new();
                 for (&v, schema) in &schemas {
                     match branch_record_binding(b, v, schema, primed)? {
                         RecordBranchBinding::Unchanged => {}
                         RecordBranchBinding::Assign { term_idx, decomposed } => {
-                            handled_terms.insert(term_idx, v);
-                            for c in &decomposed.conds {
-                                if !collect_reads(c, &schemas, opaque_vars, true, &mut base_live) {
-                                    return None;
-                                }
-                            }
-                            for sh in &decomposed.shadowed {
-                                if !collect_reads(sh, &schemas, opaque_vars, true, &mut base_live) {
-                                    return None;
-                                }
-                            }
-                            for (field, rhs) in &decomposed.fields {
-                                let coord = ReadCoord::Field(v, field.clone());
-                                let mut rhs_reads = BTreeSet::new();
-                                if !collect_reads(rhs, &schemas, opaque_vars, false, &mut rhs_reads) {
-                                    base_live.insert(coord);
-                                    if !collect_reads(rhs, &schemas, opaque_vars, true, &mut base_live) {
-                                        return None;
-                                    }
-                                } else {
-                                    deps.entry(coord).or_default().extend(rhs_reads);
-                                }
-                            }
+                            let ExprKind::Builtin { op: B::Eq, args } = &*b.terms[term_idx].kind else { return None };
+                            record_assigns.insert(term_idx, (v, decomposed, args[1].clone()));
                         }
                     }
                 }
+                let mut whole_assigns: BTreeMap<usize, (VarId, Expr)> = BTreeMap::new();
                 for (vi, &ok) in whole_single_bound.iter().enumerate() {
                     let v = VarId(vi as u32);
                     if !ok || schemas.contains_key(&v) {
                         continue;
                     }
-                    if let Some(super::HiddenBinding::Assign { term_idx, rhs }) = super::branch_hidden_binding(b, v, primed) {
-                        handled_terms.insert(term_idx, v);
+                    if let Some(super::HiddenBinding::Assign { term_idx, rhs }) =
+                        super::branch_hidden_binding_with_prime(b, v, primed, primed)
+                    {
+                        whole_assigns.insert(term_idx, (v, rhs));
+                    }
+                }
+
+                // Walk branch terms left-to-right so scratch bindings `v' = rhs`
+                // only intercept primed reads `v'` in strictly later conjuncts.
+                let mut active_scratch: BTreeMap<VarId, BTreeSet<ReadCoord>> = BTreeMap::new();
+                for (idx, term) in b.terms.iter().enumerate() {
+                    if let Some((v, decomposed, raw_rhs)) = record_assigns.get(&idx) {
+                        let mut all_reads = BTreeSet::new();
+                        let mut all_pure = true;
+                        for c in &decomposed.conds {
+                            if !collect_reads_with_scratch(
+                                c,
+                                &schemas,
+                                opaque_vars,
+                                true,
+                                &active_scratch,
+                                &mut scratch_read_vars,
+                                &mut base_live,
+                            ) {
+                                return None;
+                            }
+                            all_pure &= collect_reads_with_scratch(
+                                c,
+                                &schemas,
+                                opaque_vars,
+                                false,
+                                &active_scratch,
+                                &mut scratch_read_vars,
+                                &mut all_reads,
+                            );
+                        }
+                        for sh in &decomposed.shadowed {
+                            if !collect_reads_with_scratch(
+                                sh,
+                                &schemas,
+                                opaque_vars,
+                                true,
+                                &active_scratch,
+                                &mut scratch_read_vars,
+                                &mut base_live,
+                            ) {
+                                return None;
+                            }
+                            all_pure &= collect_reads_with_scratch(
+                                sh,
+                                &schemas,
+                                opaque_vars,
+                                false,
+                                &active_scratch,
+                                &mut scratch_read_vars,
+                                &mut all_reads,
+                            );
+                        }
+                        for (field, rhs) in &decomposed.fields {
+                            let coord = ReadCoord::Field(*v, field.clone());
+                            let mut rhs_reads = BTreeSet::new();
+                            if !collect_reads_with_scratch(
+                                rhs,
+                                &schemas,
+                                opaque_vars,
+                                false,
+                                &active_scratch,
+                                &mut scratch_read_vars,
+                                &mut rhs_reads,
+                            ) {
+                                all_pure = false;
+                                base_live.insert(coord);
+                                if !collect_reads_with_scratch(
+                                    rhs,
+                                    &schemas,
+                                    opaque_vars,
+                                    true,
+                                    &active_scratch,
+                                    &mut scratch_read_vars,
+                                    &mut base_live,
+                                ) {
+                                    return None;
+                                }
+                            } else {
+                                all_reads.extend(rhs_reads.iter().cloned());
+                                deps.entry(coord).or_default().extend(rhs_reads);
+                            }
+                        }
+                        if primed && all_pure && !mentions_var(raw_rhs, *v) {
+                            active_scratch.insert(*v, all_reads);
+                        }
+                        continue;
+                    }
+                    if let Some((v, rhs)) = whole_assigns.get(&idx) {
                         let mut rhs_reads = BTreeSet::new();
-                        if !collect_reads(&rhs, &schemas, opaque_vars, false, &mut rhs_reads) {
-                            base_live.insert(ReadCoord::Whole(v));
-                            if !collect_reads(&rhs, &schemas, opaque_vars, true, &mut base_live) {
+                        if !collect_reads_with_scratch(
+                            rhs,
+                            &schemas,
+                            opaque_vars,
+                            false,
+                            &active_scratch,
+                            &mut scratch_read_vars,
+                            &mut rhs_reads,
+                        ) {
+                            base_live.insert(ReadCoord::Whole(*v));
+                            if !collect_reads_with_scratch(
+                                rhs,
+                                &schemas,
+                                opaque_vars,
+                                true,
+                                &active_scratch,
+                                &mut scratch_read_vars,
+                                &mut base_live,
+                            ) {
                                 return None;
                             }
                         } else {
-                            deps.entry(ReadCoord::Whole(v)).or_default().extend(rhs_reads);
+                            deps.entry(ReadCoord::Whole(*v)).or_default().extend(rhs_reads.iter().cloned());
+                            if primed && !mentions_var(rhs, *v) {
+                                active_scratch.insert(*v, rhs_reads);
+                            }
                         }
-                    }
-                }
-                for (idx, term) in b.terms.iter().enumerate() {
-                    if handled_terms.contains_key(&idx) {
                         continue;
                     }
                     if let ExprKind::Builtin { op: B::Unchanged, args } = &*term.kind {
@@ -823,14 +1142,22 @@ impl FieldLivenessGraph {
                             continue;
                         }
                     }
-                    if !collect_reads(term, &schemas, opaque_vars, true, &mut base_live) {
+                    if !collect_reads_with_scratch(
+                        term,
+                        &schemas,
+                        opaque_vars,
+                        true,
+                        &active_scratch,
+                        &mut scratch_read_vars,
+                        &mut base_live,
+                    ) {
                         return None;
                     }
                 }
             }
         }
 
-        Some(Self { num_vars: program.vars.len(), schemas, base_live, deps })
+        Some(Self { num_vars: program.vars.len(), schemas, base_live, deps, scratch_read_vars })
     }
 
     /// Compute the least fixed point of live coordinates given `forced_live`,
@@ -883,7 +1210,7 @@ impl FieldLivenessGraph {
                 }
                 if live_fields.is_empty() {
                     dead_whole.push(v);
-                } else {
+                } else if !self.scratch_read_vars.contains(&v) {
                     partial.insert(v, PartialRecordPlan { var: v, schema: schema.clone(), live_fields, dead_fields });
                 }
             } else if !live.contains(&ReadCoord::Whole(v)) {

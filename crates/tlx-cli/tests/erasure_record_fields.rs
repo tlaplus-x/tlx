@@ -203,3 +203,60 @@ Inv == x \in {0, 1} /\ rec.live = 0
         }
     }
 }
+
+#[test]
+fn constant_record_domain_folding_erases_guarded_fields_and_refuses_partial_siblings() {
+    // Constant record forms: Record, :> / @@, EXCEPT, DotDot, homogeneous SetEnum, FnConstruct.
+    let spec = r#"---- MODULE DomainFold ----
+EXTENDS Naturals, TLC
+VARIABLES x, recorder
+ParamsRec == [mode |-> "fast", range |-> 1..3, tags |-> {"a", "b"}]
+ParamsAt == ("mode" :> "fast") @@ ("limit" :> 2)
+ParamsExc == [ParamsRec EXCEPT !.mode = "safe"]
+ParamsFn == [k \in {"mode", "limit"} |-> 1]
+Init == x = 0 /\ recorder = [live |-> 0, maxEpoch |-> 0]
+Next ==
+  /\ x' = 1 - x
+  /\ recorder' = [live |-> x', maxEpoch |-> IF "MaxEpoch" \in DOMAIN ParamsRec THEN recorder.maxEpoch + 1 ELSE 0]
+Inv ==
+  /\ x \in {0, 1}
+  /\ recorder.live \in {0, 1}
+  /\ ("MaxEpoch" \in DOMAIN ParamsRec => recorder.maxEpoch <= 1)
+  /\ ("MaxEpoch" \in DOMAIN ParamsAt => recorder.maxEpoch <= 1)
+  /\ ("MaxEpoch" \in DOMAIN ParamsExc => recorder.maxEpoch <= 1)
+  /\ ("MaxEpoch" \in DOMAIN ParamsFn => recorder.maxEpoch <= 1)
+  /\ ("mode" \in DOMAIN ParamsRec)
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let dir = tlx_testkit::TempDir::with_spec("domain-fold", spec, cfg);
+    for tier in ["-interp", "-compile"] {
+        let proof_dir = dir.join(format!("proofs-{tier}"));
+        let run = tlx_testkit::tlx_default!()
+            .check("DomainFold.tla")
+            .args([tier, "-optimize", "-noautosymmetry"])
+            .env("TLX_PROOF_DIR", &proof_dir)
+            .env("TLX_PARANOID", "1")
+            .dir(&dir)
+            .run();
+        assert_eq!(run.code, 0, "{tier}: {}", run.text());
+        assert!(run.stdout.contains("unobserved-state-projection (recorder.maxEpoch;"), "{tier}: {}", run.text());
+        assert!(run.stdout.contains("2 distinct states found"), "{tier}: {}", run.text());
+    }
+
+    // Negative: sibling field has a partial `1 \div 0` -> must NOT fold DOMAIN away and must preserve error!
+    let bad_spec = r#"---- MODULE BadDomainFold ----
+EXTENDS Naturals
+VARIABLES x, dead
+BadParams == [mode |-> "fast", boom |-> 1 \div 0]
+Init == x = 0 /\ dead = 0
+Next == x' = 1 - x /\ dead' = x
+Inv == x \in {0, 1} /\ ("MaxEpoch" \in DOMAIN BadParams => dead = 0)
+====
+"#;
+    let bad_dir = tlx_testkit::TempDir::with_spec("bad-domain-fold", bad_spec, cfg);
+    let base = tlx_testkit::tlx_default!().check("BadDomainFold.tla").args(["-interp", "-tlc"]).dir(&bad_dir).run();
+    let opt = tlx_testkit::tlx_default!().check("BadDomainFold.tla").args(["-interp", "-optimize", "-noautosymmetry"]).dir(&bad_dir).run();
+    assert_ne!(base.code, 0, "baseline must fail on 1 \\div 0:\n{}", base.text());
+    assert_eq!(opt.code, base.code, "opt must preserve sibling eval error:\n{}", opt.text());
+}

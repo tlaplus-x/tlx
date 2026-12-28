@@ -8,7 +8,12 @@ use std::fmt::Write;
 use crate::{hir::Expr, optimize::lean::literal};
 
 use super::super::super::{
-    equiv_sym::{lower::LowerCtx, output::write_common_header, GroupInfo},
+    equiv_sym::{
+        lower::LowerCtx,
+        output::{write_common_header, write_sort_defs},
+        sort_check::SortTy,
+        GroupInfo,
+    },
     OpenCert,
 };
 use super::{InitBranchData, SlotInfo, StepBranchData};
@@ -29,6 +34,7 @@ pub(super) struct RenderSpec<'a> {
     pub(super) action_constraint_form: &'a str,
     pub(super) action_obs_form: &'a str,
     pub(super) constrained: bool,
+    pub(super) var_sorts: Option<&'a [SortTy]>,
 }
 
 pub(super) fn render(spec: &RenderSpec<'_>) -> OpenCert {
@@ -44,6 +50,9 @@ pub(super) fn render(spec: &RenderSpec<'_>) -> OpenCert {
          set_option maxRecDepth 20000\n",
     );
     write_common_header(&mut out, spec.groups, spec.core_count, spec.ctx, spec.orig_init);
+    if let Some(vs) = spec.var_sorts {
+        write_sort_defs(&mut out, spec.groups, vs, &spec.ctx.atoms);
+    }
     writeln!(out, "abbrev CoreVar := VarId").unwrap();
     writeln!(out, "abbrev SlotCount : Nat := {}", spec.slots.len()).unwrap();
     writeln!(out, "abbrev TemplateCount : Nat := {}", spec.template_count).unwrap();
@@ -58,6 +67,22 @@ pub(super) fn render(spec: &RenderSpec<'_>) -> OpenCert {
         writeln!(out, "def constraintTest : SymTest GroupCount cap CoreVar := {}", spec.constraint_test).unwrap();
         writeln!(out, "def actionConstraintForm : Form GroupCount CoreVar := {}", spec.action_constraint_form).unwrap();
         writeln!(out, "def actionObsForm : Form GroupCount CoreVar := {}", spec.action_obs_form).unwrap();
+    }
+    if spec.var_sorts.is_some() {
+        let extra = if spec.constrained {
+            "initObsTest constraintTest actionConstraintForm actionObsForm"
+        } else {
+            "(SymTest.pure (Form.truth true)) (SymTest.pure (Form.truth true)) (Form.truth true) (Form.truth true)"
+        };
+        writeln!(
+            out,
+            "theorem sorts_valid :\n\
+             \x20 checkThresholdSymModelSorts groupIsInt atomPos varSort\n\
+             \x20   initValid initBounds initGuard stepValid stepBounds stepGuard\n\
+             \x20   obsTest {extra} = true := by decide\n\
+             #print axioms sorts_valid"
+        )
+        .unwrap();
     }
 
     out.push_str(

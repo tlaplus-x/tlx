@@ -492,6 +492,23 @@ impl<'a> TotalityChecker<'a> {
         self.var_shapes.iter().map(shape_to_scalarset_layout).collect()
     }
 
+    /// Like [`Self::extract_var_layouts`], but requires layout extraction to
+    /// succeed only on `retained` variables (used by `ErasedEquivCertificate`
+    /// where omitted variables are erased before symmetry acts and may carry
+    /// heterogeneous unions such as `Bool ∪ [IntKey -> ...]`).
+    pub(crate) fn extract_var_layouts_for_retained(&self, retained: &[VarId]) -> Option<Vec<super::ScalarsetLayout>> {
+        let mut out = Vec::with_capacity(self.var_shapes.len());
+        for (i, shape) in self.var_shapes.iter().enumerate() {
+            let vid = VarId(i as u32);
+            if retained.contains(&vid) {
+                out.push(shape_to_scalarset_layout(shape)?);
+            } else {
+                out.push(shape_to_scalarset_layout(shape).unwrap_or(super::ScalarsetLayout::Plain));
+            }
+        }
+        Some(out)
+    }
+
     pub(super) fn str_groups_mask(&self) -> GroupMask {
         let mut mask: GroupMask = 0;
         for (gi, g) in self.groups.iter().enumerate() {
@@ -800,14 +817,19 @@ impl<'a> TotalityChecker<'a> {
         })
     }
 
-    /// Check an action expression appearing inside `ENABLED(e)`: verifies strict
-    /// action-predicate totality on `e`, checks the unwrapped action body with
-    /// `check_action_formula` so unenumerable primed memberships such as
-    /// `x' \in Nat` fail closed, and verifies that any subscript `sub` of
-    /// `<<A>>_sub` / `[A]_sub` only reads primed variables definitely bound by `A`.
-    pub(crate) fn check_enabled_action(&self, e: &Expr) -> bool {
-        let obs_env = CheckEnv::default();
-        if !self.check_form_total(e, true, false, &obs_env) {
+    /// Check an action expression appearing inside `ENABLED(e)` or a
+    /// `Next`-covered temporal action atom:
+    /// - When `partial_key_free == false`: enforces strict totality across the
+    ///   action (zero runtime errors possible for any witness), required for
+    ///   short-circuiting `Interp::enabled` unless witness-order independence is
+    ///   established separately.
+    /// - When `partial_key_free == true`: permits error-equivariant partial
+    ///   evaluation (`evalActionP`, including `(A_1 \/ ... \/ A_k) /\ P_primed`),
+    ///   valid only for exhaustive `Next`-covered enumeration or deterministic
+    ///   single-branch `ENABLED` actions.
+    pub(crate) fn check_enabled_action_with_mode(&self, e: &Expr, partial_key_free: bool) -> bool {
+        let obs_env = if partial_key_free { CheckEnv::partial_default() } else { CheckEnv::default() };
+        if !partial_key_free && !self.check_form_total(e, true, false, &obs_env) {
             return false;
         }
         let (inner, sub) = match &*e.kind {
@@ -816,12 +838,37 @@ impl<'a> TotalityChecker<'a> {
         };
         let mut steps = MAX_STEPS;
         let _scope = self.inference_work.enter(steps);
-        let mut act_env = CheckEnv::with_var_tracking(true);
+        let mut act_env = CheckEnv::with_var_tracking_partial(true, partial_key_free);
         let mut bound = BTreeSet::new();
         if !self.check_action_formula(inner, true, &mut act_env, &mut bound, None, &mut steps) {
             return false;
         }
-        sub.is_none_or(|s| self.check_expr(s, true, true, &act_env, &mut steps).is_some())
+        let Some(s) = sub else {
+            return true;
+        };
+        // Even when `inner` is covered by exhaustive `Next` enumeration (partial mode),
+        // `Next` never evaluates `sub'` on candidate witnesses that `Next`'s post-filter
+        // discards, and `LNAction` evaluates `sub'` on every `Next` edge before `inner`.
+        // Require strict totality (and comparability + safe set cardinalities) for `sub`
+        // across both all candidate witnesses of `inner` (`strict_act_env`) and arbitrary
+        // reachable/successor states (`strict_obs_env`).
+        let strict_obs_env = CheckEnv::default();
+        let mut strict_act_env = act_env.clone();
+        strict_act_env.partial_key_free = false;
+        let Some(s0) = self.check_expr(s, true, false, &strict_obs_env, &mut steps) else {
+            return false;
+        };
+        let Some(s1_act) = self.check_expr(s, true, true, &strict_act_env, &mut steps) else {
+            return false;
+        };
+        let Some(s1_global) = self.check_expr(s, true, true, &strict_obs_env, &mut steps) else {
+            return false;
+        };
+        shapes_comparable(&s0, &s1_act)
+            && shapes_comparable(&s0, &s1_global)
+            && shape_has_safe_set_cards(&s0, self.groups)
+            && shape_has_safe_set_cards(&s1_act, self.groups)
+            && shape_has_safe_set_cards(&s1_global, self.groups)
     }
 
     /// Action-level `\E` enumerator check: ONLY called in genuine action-enumeration

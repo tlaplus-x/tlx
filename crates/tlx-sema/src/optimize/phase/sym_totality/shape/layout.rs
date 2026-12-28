@@ -72,11 +72,67 @@ pub(in crate::optimize::phase::sym_totality) fn shape_to_scalarset_layout(s: &Sh
             })
         }
         Shape::Union(us) => {
-            if us.iter().any(|u| shape_has_int_key(u) || shape_contains_top(u)) {
-                None
-            } else {
-                Some(ScalarsetLayout::Plain)
+            if us.iter().any(shape_contains_top) {
+                return None;
             }
+            if !us.iter().any(shape_has_int_key) {
+                return Some(ScalarsetLayout::Plain);
+            }
+            // Allow tag-disjoint unions (e.g. `Bool ∪ [IntKey -> Record]`) where
+            // every runtime `Value` matches at most one arm and plain `Int`
+            // never coexists with `IntKey`.
+            let mut has_plain_int = false;
+            let mut has_int_key = false;
+            let mut set_count = 0usize;
+            let mut seq_or_tuple_or_func = 0usize;
+            let mut rec_schemas: Vec<std::collections::BTreeSet<&str>> = Vec::new();
+            let mut arms = Vec::with_capacity(us.len());
+            for u in us.iter() {
+                match u {
+                    Shape::Bottom => continue,
+                    Shape::Bool | Shape::Str { .. } | Shape::Model { .. } => {
+                        arms.push(ScalarsetLayout::Plain);
+                    }
+                    Shape::Int(_) => {
+                        has_plain_int = true;
+                        arms.push(ScalarsetLayout::Plain);
+                    }
+                    Shape::IntKey { .. } => {
+                        if has_int_key {
+                            return None;
+                        }
+                        has_int_key = true;
+                        arms.push(shape_to_scalarset_layout(u)?);
+                    }
+                    Shape::Set { .. } => {
+                        set_count += 1;
+                        if set_count > 1 {
+                            return None;
+                        }
+                        arms.push(shape_to_scalarset_layout(u)?);
+                    }
+                    Shape::Seq { .. } | Shape::Tuple(_) | Shape::Func { .. } => {
+                        seq_or_tuple_or_func += 1;
+                        if seq_or_tuple_or_func > 1 {
+                            return None;
+                        }
+                        arms.push(shape_to_scalarset_layout(u)?);
+                    }
+                    Shape::Record(fs) => {
+                        let keys: std::collections::BTreeSet<&str> = fs.keys().map(|k| k.as_ref()).collect();
+                        if rec_schemas.contains(&keys) {
+                            return None;
+                        }
+                        rec_schemas.push(keys);
+                        arms.push(shape_to_scalarset_layout(u)?);
+                    }
+                    Shape::Top | Shape::Union(_) => return None,
+                }
+            }
+            if has_plain_int && has_int_key {
+                return None;
+            }
+            Some(ScalarsetLayout::Union(arms))
         }
     }
 }

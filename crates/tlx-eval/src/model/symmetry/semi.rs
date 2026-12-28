@@ -395,9 +395,11 @@ mod tests {
                             assert_eq!(got_tot, want_tot, "least_total_state_perm mismatch for k={k_len}");
 
                             let tup = Value::tuple(st.to_vec());
-                            let got_one = apply_chosen(semi.least_total_perm(&tup).unwrap(), std::slice::from_ref(&tup), None);
-                            let want_one = apply_chosen(exp.least_total_perm(&tup).unwrap(), std::slice::from_ref(&tup), None);
-                            assert_eq!(got_one, want_one, "least_total_perm mismatch for k={k_len}");
+                            let got_one =
+                                apply_chosen(semi.least_total_perm_with_layout(&tup, None).unwrap(), std::slice::from_ref(&tup), None);
+                            let want_one =
+                                apply_chosen(exp.least_total_perm_with_layout(&tup, None).unwrap(), std::slice::from_ref(&tup), None);
+                            assert_eq!(got_one, want_one, "least_total_perm_with_layout mismatch for k={k_len}");
                         }
                     }
                 }

@@ -34,7 +34,10 @@ mod temporal_sym;
 mod threshold;
 
 pub use age::age_projection_with_spec;
-pub use cert::{symmetry_certificate_with_typed_groups_and_layout_with_oracle, symmetry_projection_certificate_with_typed_groups};
+pub use cert::{
+    symmetry_certificate_with_typed_groups_and_layout_with_oracle, symmetry_projection_certificate_with_typed_groups,
+    symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle,
+};
 pub use choose_sym::choose_symmetry_certificate_with_typed_groups;
 pub use confluence::{
     confluence_reduction_avoiding, confluence_subgroup_symmetry_certificate, confluence_symmetry_certificate, ConfluenceActionInput,
@@ -45,7 +48,7 @@ pub use equiv_sym::{
     subgroup_symmetry_certificate_with_spec_and_layout_with_oracle, ConstOracle, IntLeafCollector, PosStep, RawConst, MAX_CONST_DEPTH,
     MAX_CONST_NODES, MAX_SET_CARD,
 };
-pub use erasure::unobserved_projection_with_spec_avoiding;
+pub use erasure::{unobserved_projection_with_spec_avoiding, unobserved_temporal_projection_with_spec_avoiding};
 pub use fresh_alloc_sym::{fresh_alloc_subgroup_symmetry_certificate_with_spec, fresh_alloc_symmetry_certificate_with_spec};
 pub use hir_util::unwrap_tlc_eval;
 pub use history::history_projection_with_spec;
@@ -59,6 +62,8 @@ pub use spec::{
 pub use sym_norm::{classify_ac_op_body, match_rec_fold_let, SymNormalizer};
 pub use sym_totality::{cfg_constants_supported, cfg_constants_supported_with_value_defs};
 pub use temporal_sym::{
+    partial_temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle,
+    partial_temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
     temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle,
     temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
 };
@@ -80,10 +85,11 @@ pub(in crate::optimize::phase) use cfg_override::{
 pub(in crate::optimize::phase) use const_eval::{eval_const_atom, eval_const_exact_set, EvalCtx};
 pub(in crate::optimize) use hir_util::flatten_conjuncts;
 pub(in crate::optimize::phase) use hir_util::{
-    atom_nat, collect_unchanged_excluding, collect_unchanged_vars, compute_dag_ranks, def_body, def_is_recursive, expr_alpha_eq,
-    expr_alpha_eq_with_bindings, expr_alpha_eq_with_locals, expr_has_choose, expr_structurally_eq, max_local, mentions_any_local,
-    mentions_any_var, mentions_free_local, mentions_local, mentions_prime_or_unchanged, mentions_var, mentions_var_where, mentions_vars,
-    next_fresh_local, ordinary_unchanged, subst_primed_var, try_subst_at_bounded, try_subst_local, try_subst_locals, MAX_SUBST_DEPTH,
+    atom_nat, collect_free_locals, collect_unchanged_excluding, collect_unchanged_vars, compute_dag_ranks, def_body, def_is_recursive,
+    expr_alpha_eq, expr_alpha_eq_with_bindings, expr_alpha_eq_with_locals, expr_has_choose, expr_structurally_eq, max_local,
+    mentions_any_local, mentions_any_var, mentions_free_local, mentions_local, mentions_prime_or_unchanged, mentions_var,
+    mentions_var_where, mentions_vars, next_fresh_local, ordinary_unchanged, subst_primed_var, try_subst_at_bounded, try_subst_local,
+    try_subst_locals, MAX_SUBST_DEPTH,
 };
 pub(in crate::optimize::phase) use nonneg::{
     detect_nat_counter_vars, guards_imply_ge, guards_imply_upper_bound, is_inductively_nonneg, is_scalar_add_sub,
@@ -112,6 +118,18 @@ pub fn phase_projection_with_spec_avoiding(
     spec: CheckSpec<'_>,
     avoid_keys: &BTreeSet<Arc<str>>,
 ) -> Option<FieldProjection> {
+    phase_projection_with_spec_avoiding_keys(program, cfg, init, next, spec, avoid_keys, &BTreeSet::new())
+}
+
+pub fn phase_projection_with_spec_avoiding_keys(
+    program: &Program,
+    cfg: &Config,
+    init: &Expr,
+    next: &Expr,
+    spec: CheckSpec<'_>,
+    avoid_keys: &BTreeSet<Arc<str>>,
+    avoid_ints: &BTreeSet<i32>,
+) -> Option<FieldProjection> {
     if !cfg_constants_supported(program, cfg) {
         return None;
     }
@@ -126,10 +144,11 @@ pub fn phase_projection_with_spec_avoiding(
     let norm_spec = norm.as_spec();
     let domains = Domains::infer(program, cfg, &initial, &steps)?;
     let avoid = (!avoid_keys.is_empty()).then_some(avoid_keys);
+    let avoid_int = (!avoid_ints.is_empty()).then_some(avoid_ints);
     let mut best: Option<(Expr, Vec<String>, OpenCert)> = None;
     for (control, phases, keys) in liveness::control_candidates(&domains, init.span) {
         if let Some((view, fields, cert)) =
-            liveness::derive(program, &domains, control, phases, keys, (&initial, &step_pos), norm_spec, avoid)
+            liveness::derive(program, &domains, control, phases, keys, (&initial, &step_pos), norm_spec, avoid, avoid_int)
         {
             // A Boolean flag can be a valid but unhelpful control field.
             // Prefer more forgotten fields; the proof is independent of this

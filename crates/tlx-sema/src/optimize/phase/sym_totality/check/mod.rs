@@ -5,6 +5,7 @@ mod choose;
 mod member;
 mod nonempty;
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::super::ordinary_unchanged;
@@ -13,6 +14,26 @@ use super::narrow::{extract_local_offset, extract_seq_len_offset};
 use super::shape::*;
 use super::{CheckEnv, ConstInfo, InitEvalPlan, MvType, Shape, TotalityChecker, MAX_I32_U32};
 use crate::{builtins::Builtin as B, hir::*};
+
+const MAX_DISTRIBUTED_OR_ARMS: usize = 16;
+
+/// Find the first bounded disjunction followed by trailing conjuncts in `es`,
+/// returning `(prefix, distributed_arms)` where each arm conjoins the disjunct
+/// with the trailing suffix.
+fn split_distributed_or<'a>(es: &'a [Expr], span: Span) -> Option<(&'a [Expr], impl Iterator<Item = Expr> + 'a)> {
+    let or_idx = es.iter().enumerate().position(|(i, it)| {
+        i + 1 < es.len() && matches!(&*it.kind, ExprKind::Or(arms) if !arms.is_empty() && arms.len() <= MAX_DISTRIBUTED_OR_ARMS)
+    })?;
+    let ExprKind::Or(arms) = &*es[or_idx].kind else { unreachable!() };
+    let suffix = &es[or_idx + 1..];
+    let iter = arms.iter().map(move |arm| {
+        let mut combined = Vec::with_capacity(1 + suffix.len());
+        combined.push(arm.clone());
+        combined.extend_from_slice(suffix);
+        Expr::new(ExprKind::And(combined), span)
+    });
+    Some((&es[..or_idx], iter))
+}
 
 fn merge_branch_bound_vars(acc: &mut Option<Option<(bool, BTreeSet<VarId>)>>, branch: Option<(bool, BTreeSet<VarId>)>) {
     match acc {
@@ -120,77 +141,8 @@ impl<'a> TotalityChecker<'a> {
                 }
                 true
             }
-            ExprKind::And(es) => {
-                let mut local_env = env.clone();
-                let mut sub_plans = init_plan.is_some().then(|| Vec::with_capacity(es.len()));
-                for item in es {
-                    let mut child_plan = InitEvalPlan::ActionLeaf;
-                    let slot = sub_plans.is_some().then_some(&mut child_plan);
-                    if !self.check_action_formula(item, allow_prime, &mut local_env, bound_targets, slot, steps) {
-                        return false;
-                    }
-                    if let Some(ps) = &mut sub_plans {
-                        ps.push(child_plan);
-                    }
-                    if !self.apply_fact_checked(item, true, false, &mut local_env, steps) {
-                        return false;
-                    }
-                }
-                if let (Some(slot), Some(ps)) = (init_plan, sub_plans) {
-                    *slot = InitEvalPlan::And(ps);
-                }
-                if allow_prime {
-                    propagate_prime_overrides(env, &local_env);
-                }
-                env.bound_vars = local_env.bound_vars;
-                env.unreachable |= local_env.unreachable;
-                true
-            }
-            ExprKind::Or(es) => {
-                let mut out_bound = bound_targets.clone();
-                let mut def_bound = None;
-                let mut joined_primes = None;
-                let mut all_unreachable = !es.is_empty();
-                let mut sub_plans = init_plan.is_some().then(|| Vec::with_capacity(es.len()));
-                for item in es {
-                    let mut branch_bound = bound_targets.clone();
-                    let mut branch_env = env.clone();
-                    let mut child_plan = InitEvalPlan::ActionLeaf;
-                    let slot = sub_plans.is_some().then_some(&mut child_plan);
-                    if !self.check_action_formula(item, allow_prime, &mut branch_env, &mut branch_bound, slot, steps) {
-                        return false;
-                    }
-                    if let Some(ps) = &mut sub_plans {
-                        ps.push(child_plan);
-                    }
-                    out_bound.extend(branch_bound);
-                    if !allow_prime {
-                        merge_branch_bound_vars(&mut def_bound, branch_env.bound_vars);
-                        if !branch_env.unreachable {
-                            all_unreachable = false;
-                        }
-                    } else if !branch_env.unreachable {
-                        all_unreachable = false;
-                        merge_branch_prime_overrides(&mut joined_primes, &branch_env);
-                        merge_branch_bound_vars(&mut def_bound, branch_env.bound_vars);
-                    }
-                }
-                if let (Some(slot), Some(ps)) = (init_plan, sub_plans) {
-                    *slot = InitEvalPlan::Or(ps);
-                }
-                *bound_targets = out_bound;
-                if all_unreachable {
-                    env.unreachable = true;
-                } else {
-                    if let Some(db) = def_bound {
-                        env.bound_vars = db;
-                    }
-                    if allow_prime {
-                        apply_joined_prime_overrides(env, joined_primes);
-                    }
-                }
-                true
-            }
+            ExprKind::And(es) => self.check_action_and(e.span, es, allow_prime, env, bound_targets, init_plan, steps),
+            ExprKind::Or(es) => self.check_action_or(es, allow_prime, env, bound_targets, init_plan, steps),
             ExprKind::Quant { kind: QuantKind::Exists, bounds, body } => {
                 let mut local_env = env.clone();
                 for b in bounds {
@@ -288,6 +240,14 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::Case { arms, other } => {
                 self.check_action_case(arms, other.as_ref(), allow_prime, env, bound_targets, init_plan.as_deref_mut(), steps)
             }
+            ExprKind::AngleAction { action, sub } if allow_prime && init_plan.is_none() => {
+                if !self.check_action_formula(action, true, env, bound_targets, None, steps) {
+                    return false;
+                }
+                let Some(s0) = self.check_expr(sub, true, false, env, steps) else { return false };
+                let Some(s1) = self.check_expr(sub, true, true, env, steps) else { return false };
+                shapes_comparable(&s0, &s1) && shape_has_safe_set_cards(&s0, self.groups) && shape_has_safe_set_cards(&s1, self.groups)
+            }
             ExprKind::Builtin { op: B::Unchanged | B::Eq | B::In | B::SubsetEq, .. } => {
                 if let Some(slot) = init_plan {
                     *slot = InitEvalPlan::ActionLeaf;
@@ -302,6 +262,141 @@ impl<'a> TotalityChecker<'a> {
                 self.check_form(e, allow_prime, false, env, steps)
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_action_and(
+        &self,
+        span: Span,
+        es: &[Expr],
+        allow_prime: bool,
+        env: &mut CheckEnv,
+        bound_targets: &mut BTreeSet<VarId>,
+        init_plan: Option<&mut InitEvalPlan>,
+        steps: &mut usize,
+    ) -> bool {
+        let mut local_env = env.clone();
+        let mut local_bound = bound_targets.clone();
+        let mut sub_plans = init_plan.is_some().then(|| Vec::with_capacity(es.len()));
+        let mut failed = false;
+        for item in es {
+            let mut child_plan = InitEvalPlan::ActionLeaf;
+            let slot = sub_plans.is_some().then_some(&mut child_plan);
+            if !self.check_action_formula(item, allow_prime, &mut local_env, &mut local_bound, slot, steps) {
+                failed = true;
+                break;
+            }
+            if let Some(ps) = &mut sub_plans {
+                ps.push(child_plan);
+            }
+            if !self.apply_fact_checked(item, true, false, &mut local_env, steps) {
+                failed = true;
+                break;
+            }
+        }
+        if !failed {
+            if let (Some(slot), Some(ps)) = (init_plan, sub_plans) {
+                *slot = InitEvalPlan::And(ps);
+            }
+            *bound_targets = local_bound;
+            if allow_prime {
+                propagate_prime_overrides(env, &local_env);
+            }
+            env.bound_vars = local_env.bound_vars;
+            env.unreachable |= local_env.unreachable;
+            return true;
+        }
+        // Distribute post-disjunction shared primed filters `(A_1 \/ ... \/ A_k) /\ P_primed`
+        // so arm-specific primed bindings and facts flow into trailing conjuncts.
+        if allow_prime && init_plan.is_none() {
+            if let Some((prefix, dist_arms)) = split_distributed_or(es, span) {
+                let mut prefix_env = env.clone();
+                let mut prefix_bound = bound_targets.clone();
+                for item in prefix {
+                    if !self.check_action_formula(item, allow_prime, &mut prefix_env, &mut prefix_bound, None, steps)
+                        || !self.apply_fact_checked(item, true, false, &mut prefix_env, steps)
+                    {
+                        return false;
+                    }
+                }
+                if !self.check_action_or(dist_arms, allow_prime, &mut prefix_env, &mut prefix_bound, None, steps) {
+                    return false;
+                }
+                *bound_targets = prefix_bound;
+                if prefix_env.unreachable {
+                    env.unreachable = true;
+                } else {
+                    propagate_prime_overrides(env, &prefix_env);
+                    env.bound_vars = prefix_env.bound_vars;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_action_or<I, E>(
+        &self,
+        arms: I,
+        allow_prime: bool,
+        env: &mut CheckEnv,
+        bound_targets: &mut BTreeSet<VarId>,
+        init_plan: Option<&mut InitEvalPlan>,
+        steps: &mut usize,
+    ) -> bool
+    where
+        I: IntoIterator<Item = E>,
+        E: Borrow<Expr>,
+    {
+        let mut out_bound = bound_targets.clone();
+        let mut def_bound = None;
+        let mut joined_primes = None;
+        let mut all_unreachable = true;
+        let mut saw_any = false;
+        let mut sub_plans = init_plan.is_some().then(Vec::new);
+        for item in arms {
+            saw_any = true;
+            let mut branch_bound = bound_targets.clone();
+            let mut branch_env = env.clone();
+            let mut child_plan = InitEvalPlan::ActionLeaf;
+            let slot = sub_plans.is_some().then_some(&mut child_plan);
+            if !self.check_action_formula(item.borrow(), allow_prime, &mut branch_env, &mut branch_bound, slot, steps) {
+                return false;
+            }
+            if let Some(ps) = &mut sub_plans {
+                ps.push(child_plan);
+            }
+            out_bound.extend(branch_bound);
+            if !allow_prime {
+                merge_branch_bound_vars(&mut def_bound, branch_env.bound_vars);
+                if !branch_env.unreachable {
+                    all_unreachable = false;
+                }
+            } else if !branch_env.unreachable {
+                all_unreachable = false;
+                merge_branch_prime_overrides(&mut joined_primes, &branch_env);
+                merge_branch_bound_vars(&mut def_bound, branch_env.bound_vars);
+            }
+        }
+        if !saw_any {
+            all_unreachable = false;
+        }
+        if let (Some(slot), Some(ps)) = (init_plan, sub_plans) {
+            *slot = InitEvalPlan::Or(ps);
+        }
+        *bound_targets = out_bound;
+        if all_unreachable {
+            env.unreachable = true;
+        } else {
+            if let Some(db) = def_bound {
+                env.bound_vars = db;
+            }
+            if allow_prime {
+                apply_joined_prime_overrides(env, joined_primes);
+            }
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -544,15 +639,34 @@ impl<'a> TotalityChecker<'a> {
             ExprKind::Bool(_) => true,
             ExprKind::And(es) => {
                 let mut local_env = env.clone();
+                let mut failed = false;
                 for (idx, item) in es.iter().enumerate() {
                     if !self.check_form(item, allow_prime, in_prime, &local_env, steps) {
-                        return false;
+                        failed = true;
+                        break;
                     }
                     if idx + 1 < es.len() && !self.apply_fact_checked(item, true, in_prime, &mut local_env, steps) {
-                        return false;
+                        failed = true;
+                        break;
                     }
                 }
-                true
+                if !failed {
+                    return true;
+                }
+                if allow_prime && !in_prime {
+                    if let Some((prefix, mut dist_arms)) = split_distributed_or(es, e.span) {
+                        let mut prefix_env = env.clone();
+                        for item in prefix {
+                            if !self.check_form(item, allow_prime, in_prime, &prefix_env, steps)
+                                || !self.apply_fact_checked(item, true, in_prime, &mut prefix_env, steps)
+                            {
+                                return false;
+                            }
+                        }
+                        return dist_arms.all(|dist| self.check_form(&dist, allow_prime, in_prime, &prefix_env, steps));
+                    }
+                }
+                false
             }
             ExprKind::Or(es) => {
                 let mut local_env = env.clone();
@@ -987,12 +1101,12 @@ impl<'a> TotalityChecker<'a> {
     /// True iff `set` is guaranteed to evaluate to a plain `Value::Set(_)` or
     /// `Value::Interval(..)` (never a `LazySet`), so `tlx-eval` builds
     /// `FnConstruct` (outside `KeepLazy`) and `SetFilter` eagerly.
-    fn is_plain_eager_set(&self, set: &Expr, in_prime: bool, env: &CheckEnv) -> bool {
+    pub(in crate::optimize::phase) fn is_plain_eager_set(&self, set: &Expr, in_prime: bool, env: &CheckEnv) -> bool {
         fn is_plain_scalar_elem(s: &Shape) -> bool {
             matches!(s, Shape::Bottom | Shape::Bool | Shape::Int(_) | Shape::IntKey { .. } | Shape::Str { .. } | Shape::Model { .. })
         }
         match &*set.kind {
-            ExprKind::Builtin { op: B::DotDot | B::Boolean, .. } => true,
+            ExprKind::SetEnum(_) | ExprKind::SetMap { .. } | ExprKind::Builtin { op: B::DotDot | B::Boolean, .. } => true,
             ExprKind::Builtin { op: B::TLCEval, args } if args.len() == 1 => self.is_plain_eager_set(&args[0], in_prime, env),
             ExprKind::SetFilter { bound, .. } => self.is_plain_eager_set(&bound.set, in_prime, env),
             ExprKind::Builtin { op: B::Cup | B::Cap | B::SetMinus, args } => args.iter().all(|a| self.is_plain_eager_set(a, in_prime, env)),
@@ -1001,9 +1115,7 @@ impl<'a> TotalityChecker<'a> {
                 arms.iter().all(|(_, b)| self.is_plain_eager_set(b, in_prime, env))
                     && other.as_ref().is_some_and(|o| self.is_plain_eager_set(o, in_prime, env))
             }
-            ExprKind::SetEnum(_)
-            | ExprKind::SetMap { .. }
-            | ExprKind::Const(_)
+            ExprKind::Const(_)
             | ExprKind::CfgLiteral(_)
             | ExprKind::Var(_)
             | ExprKind::Local(_)
@@ -1032,9 +1144,10 @@ impl<'a> TotalityChecker<'a> {
         let mut local_env = env.clone();
         // `tlx-eval` builds a lazy filter over non-plain sets (`SUBSET S`,
         // `S \X T`, etc.), while `PartialEval.lean` evaluates `pred` eagerly over
-        // all domain elements. Require strict totality when the domain is not
-        // provably plain/eager or contains moved keys.
-        if !shape_is_key_free(&elem) || !self.is_plain_eager_set(&bound.set, in_prime, env) {
+        // all domain elements. When the domain is provably plain/eager, `tlx-eval`
+        // evaluates `pred` for every element without short-circuiting, matching
+        // `PartialEval.lean` even when elements contain moved keys.
+        if !self.is_plain_eager_set(&bound.set, in_prime, env) {
             local_env.partial_key_free = false;
         }
         if self.inference_work.exceeded() {
@@ -1070,9 +1183,6 @@ impl<'a> TotalityChecker<'a> {
         let mut card: Option<u32> = Some(1);
         for b in bounds {
             let (elem, c) = self.check_enumerable_set(&b.set, allow_prime, in_prime, env, steps)?;
-            if !shape_is_key_free(&elem) {
-                local_env.partial_key_free = false;
-            }
             self.bind_bound_vars_checked(&b.vars, &b.set, elem, in_prime, &mut local_env)?;
             if self.inference_work.exceeded() {
                 *steps = 0;
@@ -1107,11 +1217,9 @@ impl<'a> TotalityChecker<'a> {
         let mut local_env = env.clone();
         let mut doms = Vec::new();
         let mut max_dom: Option<u32> = Some(1);
-        let mut all_key_free = true;
         let mut all_plain = true;
         for b in bounds {
             let (elem, c) = self.check_enumerable_set(&b.set, allow_prime, in_prime, env, steps)?;
-            all_key_free &= shape_is_key_free(&elem);
             all_plain &= self.is_plain_eager_set(&b.set, in_prime, env);
             if self.inference_work.exceeded() {
                 *steps = 0;
@@ -1138,8 +1246,10 @@ impl<'a> TotalityChecker<'a> {
         // `tlx-eval` keeps functions lazy under `KeepLazy` (`FnApp` head) or
         // non-plain domains (`SUBSET S`, `S \X T`), evaluating only applied points,
         // while `PartialEval.lean` evaluates `body` eagerly across the domain.
-        // Require strict totality whenever lazy evaluation or moved keys apply.
-        if env.in_fn_app_head || !all_plain || !all_key_free {
+        // For eager plain-domain functions, `tlx-eval` evaluates `body` on every
+        // domain element without short-circuiting, matching `PartialEval.lean`
+        // even when keys are moved.
+        if env.in_fn_app_head || !all_plain {
             local_env.partial_key_free = false;
         }
         let exact_dom = bounds.iter().all(|b| self.is_exact_static_set(&b.set));
