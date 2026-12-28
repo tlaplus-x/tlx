@@ -46,13 +46,13 @@ usage: scripts/tracecheck.py   (runs nothing; see scripts/tests/test_tracecheck.
 """
 import tempdirs
 
-import hashlib, itertools, math, os, re, shutil, subprocess
+import hashlib, itertools, math, os, re, shutil, subprocess, time
 
 from modelcheck import structure
 from tlc import JAVA, jvm_env, parse, tlc_cmd
 from tlxlib import run_proc
 
-CACHE_FORMAT = "1"
+CACHE_FORMAT = "3"
 
 
 def read(path):
@@ -161,25 +161,7 @@ cfg_names = structure.cfg_names
 
 def split_conjuncts(text):
     """The top-level `/\\` conjuncts of a formula (outside brackets)."""
-    out, depth, cur, i = [], 0, "", 0
-    while i < len(text):
-        c = text[i]
-        if c in "([{" or text.startswith("<<", i):
-            depth += 1
-        elif c in ")]}" or text.startswith(">>", i):
-            depth -= 1
-        if depth == 0 and text.startswith("/\\", i):
-            out.append(cur)
-            cur, i = "", i + 2
-            continue
-        if text.startswith("<<", i) or text.startswith(">>", i):
-            cur += text[i:i + 2]
-            i += 2
-            continue
-        cur += c
-        i += 1
-    out.append(cur)
-    return [" ".join(c.split()) for c in out if c.strip()]
+    return [" ".join(c.split()) for c in structure.split_top_level(text, "/\\") if c.strip()]
 
 
 def init_next(spec_dir, name, sections):
@@ -269,6 +251,12 @@ def model_values(states, sections, variables):
 def assigned_constants(sections):
     """The names the cfg assigns (`N = ...`, `N <- ...`)."""
     return set(re.findall(r"(\w+)\s*(?:=|<-)", " ".join(b for k, b in sections if k.startswith("CONSTANT"))))
+
+
+def overridden_operators(sections):
+    """The operator names the cfg overrides (`N <- Alt`)."""
+    return {m.group(1) for k, b in sections if k.startswith("CONSTANT")
+            for m in re.finditer(r"(\w+)\s*<-", b)}
 
 
 def model_value_sets(sections):
@@ -379,139 +367,181 @@ def structural_error(kind, states, loop=None, names=None, variables=None):
     return None
 
 
-def trace_module(spec_dir, name, cfg, kind, states, loop=None, names=None, variables=None, simulation=False):
-    """The trace-check module and cfg, and what TLC must report on them:
-    (tla, cfg, expected); (None, reason, None) for a capability limitation
-    (`unchecked`), or (False, reason, None) for a structurally malformed
-    counterexample (`invalid`)."""
-    sections = cfg_sections(cfg)
-    if kind not in KINDS:
-        return None, f"no counterexample to check for {kind}", None
-    if reason := structural_error(kind, states, loop, names, variables):
-        return False, reason, None
-    if variables is None:
-        if cfg_names(sections, "ALIAS"):
-            return None, "ALIAS: the printed states are not the variables", None
-        variables = [k for k, _ in states[0]]
+def _assigner(variables):
+    def assign(idx, primed):
+        p = "'" if primed else ""
+        return " /\\ ".join(f"{v}{p} = tlx_T[{idx}][{i + 1}]" for i, v in enumerate(variables))
+    return assign
+
+
+def _module_head(name, states, sections, variables, extra_mvs=()):
     rows = []
     for st in states:
         d = dict(st)
         rows.append("<< " + ", ".join(d[v] for v in variables) + " >>")
-    # (Only the variables: an ALIAS prints other fields too.)
     states = [[(v, dict(st)[v]) for v in variables] for st in states]
-    n = len(states)
     mvs = model_values(states, sections, variables)
-    if kind == "liveness failure" and cfg_names(sections, "SYMMETRY") and not cfg_names(sections, "VIEW"):
-        # (The permuted states of the closing step name the other model
-        # values of their sets.)
-        assigned = assigned_constants(sections)
-        mvs += [m for ms in model_value_sets(sections) for m in ms if m not in mvs and m not in assigned]
+    mvs += [m for m in extra_mvs if m not in mvs]
     extends = ", ".join([name] + modules_needed(states))
     allvars = "<<" + ", ".join(variables + ["tlx_pc"]) + ">>"
     vars_ = "<<" + ", ".join(variables) + ">>"
-    constraints = cfg_names(sections, "CONSTRAINT", "CONSTRAINTS")
-    aconstraints = cfg_names(sections, "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS")
-
-    def assign(idx, primed):
-        p = "'" if primed else ""
-        return " /\\ ".join(f"{v}{p} = tlx_T[{idx}][{i + 1}]" for i, v in enumerate(variables))
-
-    head = [f"---- MODULE tlxTC ----", f"EXTENDS {extends}"]
+    head = ["---- MODULE tlxTC ----", f"EXTENDS {extends}"]
     if mvs:
         head.append("CONSTANTS " + ", ".join(mvs))
     head += ["VARIABLE tlx_pc", "tlx_T == << " + ",\n  ".join(rows) + " >>"]
     consts = "".join(f"{k} {b.strip()}\n" for k, b in sections if k.startswith("CONSTANT"))
     if mvs:
         consts += "CONSTANTS " + " ".join(f"{m} = {m}" for m in mvs) + "\n"
-    if kind == "liveness failure":
-        back = n if loop == "stutter" else loop
-        nxt = ", ".join(str(i + 2) for i in range(n - 1)) + (", " if n > 1 else "") + str(back)
-        spec = cfg_names(sections, "SPECIFICATION")
-        if spec:
-            orig = spec[0]
-        else:
-            init, nx = cfg_names(sections, "INIT"), cfg_names(sections, "NEXT")
-            if not (init and nx):
-                return None, "no SPECIFICATION and no INIT / NEXT", None
-            orig = f"{init[0]} /\\ [][{nx[0]}]_{vars_}"
-        props = names if names else cfg_names(sections, "PROPERTY", "PROPERTIES")
-        if not props:
-            return None, "no property to check", None
-        bad = " /\\ ".join(f"~({p})" for p in props) if names else "~(" + " /\\ ".join(f"({p})" for p in props) + ")"
-        extra = []
-        view = cfg_names(sections, "VIEW")
-        if view:
-            # The INSTANCE below instantiates the spec module afresh, which
-            # loses `.cfg` `CONSTANT Op <- Alt` overrides; leave that case to
-            # the capability skip rather than falsely rejecting/accepting.
-            if any(re.search(r"\w+\s*<-", body) for k, body in sections if k.startswith("CONSTANT")):
-                return None, "VIEW with CONSTANT <- overrides cannot be encoded", None
-            # Valid modulo the VIEW (docs/compat.md D-10): the step closing
-            # the lasso need not be a step of the spec, only go to a state
-            # with the VIEW of a successor of the last state (the behavior
-            # graph's nodes are VIEW classes; TLC's own lassos close so too).
-            parts = spec_parts(spec_dir, name, sections, vars_)
-            if parts is None:
-                return None, "VIEW: cannot find the spec's Init, Next and fairness", None
-            init, nx, sub, fair = parts
-            subst = ", ".join(f"{v} <- tlx_T[{back}][{i + 1}]" for i, v in enumerate(variables))
-            extra = [f"tlx_B == INSTANCE {name} WITH {subst}",
-                     f"tlx_Close == tlx_pc = {n} /\\ tlx_pc' = {back} /\\ ENABLED (({nx}) /\\ ({view[0]})' = tlx_B!{view[0]})"]
-            orig = " /\\ ".join([f"({init})", f"[][({nx}) \\/ tlx_Close]_{sub}"] + [f"({f})" for f in fair])
-        elif cfg_names(sections, "SYMMETRY"):
-            # Valid modulo the symmetry, as under VIEW: the closing step may
-            # go to a state that a permutation in the SYMMETRY set (or a
-            # product of such permutations of different sets of model
-            # values) maps to a successor of the last state.
-            sym = cfg_names(sections, "SYMMETRY")[0]
-            parts = spec_parts(spec_dir, name, sections, vars_)
-            if parts is None:
-                return None, "SYMMETRY: cannot find the spec's Init, Next and fairness", None
-            init, nx, sub, fair = parts
-            perms = permutations_of(model_value_sets(sections))
-            if perms is None:
-                return None, f"SYMMETRY: more than {MAX_PERMUTATIONS} permutations of the model values", None
-            target = dict(states[back - 1])
-            comps, images = [], []
-            for cs, perm in perms:
-                comps.append("{" + ", ".join(
-                    "(" + " @@ ".join(f"{a} :> {b}" for a, b in zip(s, img)) + ")" for s, img in cs) + "}")
-                images.append("<< " + ", ".join(permute_value(target[v], perm) for v in variables) + " >>")
-            if "TLC" not in extends.split(", "):
-                head[1] += ", TLC"
-            extra = [f"tlx_Perm == << " + ",\n  ".join(comps) + " >>",
-                     f"tlx_Img == << " + ",\n  ".join(images) + " >>",
-                     f"tlx_Close == tlx_pc = {n} /\\ tlx_pc' = {back} /\\ \\E i \\in DOMAIN tlx_Img :"
-                     f" (\\A p \\in tlx_Perm[i] : p \\in {sym}) /\\ ENABLED (({nx}) /\\ {vars_}' = tlx_Img[i])"]
-            orig = " /\\ ".join([f"({init})", f"[][({nx}) \\/ tlx_Close]_{sub}"] + [f"({f})" for f in fair])
-        tla = "\n".join(head + extra + [
-            f"tlx_Nxt == <<{nxt}>>",
-            f"tlx_Init == tlx_pc = 1 /\\ {assign(1, False)}",
-            f"tlx_Next == tlx_pc' = tlx_Nxt[tlx_pc] /\\ {assign('tlx_pc' + chr(39), True)}",
-            f"tlx_Spec == tlx_Init /\\ [][tlx_Next]_{allvars} /\\ WF_{allvars}(tlx_Next)",
-            f"tlx_Valid == ({orig}) /\\ {bad}",
-            "===="]) + "\n"
-        return tla, consts + "SPECIFICATION tlx_Spec\nPROPERTY tlx_Valid\n", {"result": "success"}
+    return states, len(states), mvs, extends, allvars, vars_, head, consts
+
+
+def _liveness_trace_module(spec_dir, name, cfg, kind, states, loop, names, variables, sections,
+                           n, allvars, vars_, head, consts, simulation):
+    assign = _assigner(variables)
+    back = n if loop == "stutter" else loop
+    nxt = ", ".join(str(i + 2) for i in range(n - 1)) + (", " if n > 1 else "") + str(back)
+    spec = cfg_names(sections, "SPECIFICATION")
+    if spec:
+        orig = spec[0]
+    else:
+        init, nx = cfg_names(sections, "INIT"), cfg_names(sections, "NEXT")
+        if not (init and nx):
+            return None, "no SPECIFICATION and no INIT / NEXT", None
+        orig = f"{init[0]} /\\ [][{nx[0]}]_{vars_}"
+    props = names if names else cfg_names(sections, "PROPERTY", "PROPERTIES")
+    if not props:
+        return None, "no property to check", None
+    bad = " /\\ ".join(f"~({p})" for p in props) if names else "~(" + " /\\ ".join(f"({p})" for p in props) + ")"
+    extra = []
+    view = [] if simulation else cfg_names(sections, "VIEW")
+    if view:
+        # The INSTANCE below instantiates the spec module afresh, which
+        # loses `.cfg` `CONSTANT Op <- Alt` overrides; leave that case to
+        # the capability skip rather than falsely rejecting/accepting.
+        if any(re.search(r"\w+\s*<-", body) for k, body in sections if k.startswith("CONSTANT")):
+            return None, "VIEW with CONSTANT <- overrides cannot be encoded", None
+        # Valid modulo the VIEW (docs/compat.md D-10): the step closing
+        # the lasso need not be a step of the spec, only go to a state
+        # with the VIEW of a successor of the last state (the behavior
+        # graph's nodes are VIEW classes; TLC's own lassos close so too).
+        parts = spec_parts(spec_dir, name, sections, vars_)
+        if parts is None:
+            return None, "VIEW: cannot find the spec's Init, Next and fairness", None
+        init, nx, sub, fair = parts
+        subst = ", ".join(f"{v} <- tlx_T[{back}][{i + 1}]" for i, v in enumerate(variables))
+        extra = [f"tlx_B == INSTANCE {name} WITH {subst}",
+                 f"tlx_Close == tlx_pc = {n} /\\ tlx_pc' = {back} /\\ ENABLED (({nx}) /\\ ({view[0]})' = tlx_B!{view[0]})"]
+        orig = " /\\ ".join([f"({init})", f"[][({nx}) \\/ tlx_Close]_{sub}"] + [f"({f})" for f in fair])
+    elif not simulation and cfg_names(sections, "SYMMETRY"):
+        # Valid modulo the symmetry, as under VIEW: the closing step may
+        # go to a state that a permutation in the SYMMETRY set (or a
+        # product of such permutations of different sets of model
+        # values) maps to a successor of the last state.
+        sym = cfg_names(sections, "SYMMETRY")[0]
+        parts = spec_parts(spec_dir, name, sections, vars_)
+        if parts is None:
+            return None, "SYMMETRY: cannot find the spec's Init, Next and fairness", None
+        init, nx, sub, fair = parts
+        perms = permutations_of(model_value_sets(sections))
+        if perms is None:
+            return None, f"SYMMETRY: more than {MAX_PERMUTATIONS} permutations of the model values", None
+        target = dict(states[back - 1])
+        comps, images = [], []
+        for cs, perm in perms:
+            comps.append("{" + ", ".join(
+                "(" + " @@ ".join(f"{a} :> {b}" for a, b in zip(s, img)) + ")" for s, img in cs) + "}")
+            images.append("<< " + ", ".join(permute_value(target[v], perm) for v in variables) + " >>")
+        if "TLC" not in head[1].split(", "):
+            head[1] += ", TLC"
+        extra = [f"tlx_Perm == << " + ",\n  ".join(comps) + " >>",
+                 f"tlx_Img == << " + ",\n  ".join(images) + " >>",
+                 f"tlx_Close == tlx_pc = {n} /\\ tlx_pc' = {back} /\\ \\E i \\in DOMAIN tlx_Img :"
+                 f" (\\A p \\in tlx_Perm[i] : p \\in {sym}) /\\ ENABLED (({nx}) /\\ {vars_}' = tlx_Img[i])"]
+        orig = " /\\ ".join([f"({init})", f"[][({nx}) \\/ tlx_Close]_{sub}"] + [f"({f})" for f in fair])
+    # Simulation walks retain only states satisfying CONSTRAINT and successors
+    # satisfying ACTION_CONSTRAINT. A stuttering closing lasso edge is not a
+    # worker transition and is exempt; a non-stuttering return edge must
+    # satisfy the same constraints as the walk. Quotient closure stays
+    # exclusive to exhaustive checks.
+    constraints = cfg_names(sections, "CONSTRAINT", "CONSTRAINTS") if simulation else []
+    aconstraints = cfg_names(sections, "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS") if simulation else []
+    closing_stutters = (loop == "stutter" or states[back - 1] == states[n - 1])
+    closing = f"tlx_pc = {n} \\/ " if closing_stutters else ""
+    next_constraints = "".join(
+        [f" /\\ ({closing}({c})')" for c in constraints]
+        + [f" /\\ ({closing}({c}))" for c in aconstraints])
+    valid_constraints = "".join(f" /\\ []({c})" for c in constraints)
+    tla = "\n".join(head + extra + [
+        f"tlx_Nxt == <<{nxt}>>",
+        f"tlx_Init == tlx_pc = 1 /\\ {assign(1, False)}",
+        f"tlx_Next == tlx_pc' = tlx_Nxt[tlx_pc] /\\ {assign('tlx_pc' + chr(39), True)}{next_constraints}",
+        f"tlx_Spec == tlx_Init /\\ [][tlx_Next]_{allvars} /\\ WF_{allvars}(tlx_Next)",
+        f"tlx_Valid == ({orig}) /\\ {bad}{valid_constraints}",
+        "===="]) + "\n"
+    return tla, consts + "SPECIFICATION tlx_Spec\nPROPERTY tlx_Valid\n", {"result": "success"}
+
+
+def _safety_trace_module(spec_dir, name, cfg, kind, states, loop, names, variables, sections,
+                         n, allvars, vars_, head, consts, simulation, step_actions):
     inn = init_next(spec_dir, name, sections)
     if inn is None:
         return None, "cannot find the spec's Init and Next", None
     init, nx = inn
+    if step_actions is not None and len(step_actions) != n - 1:
+        return None, "step_actions must name one action per transition", None
+    assign = _assigner(variables)
     steps = "{" + ", ".join(str(i + 1) for i in range(n - 1)) + "}"
     nxt = ", ".join(str(i + 2) for i in range(n - 1))
     # (Junction lists: the bullets of a list in the same column.)
     ors, ands = " " * len("tlx_Next == "), " " * len("tlx_Next == \\/ ")
+    constraints = cfg_names(sections, "CONSTRAINT", "CONSTRAINTS")
+    aconstraints = cfg_names(sections, "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS")
     enforce_constraints = kind in ("safety failure", "property failure", "init property failure")
-    init_constraints = "".join(f" /\\ ({c})" for c in constraints) if enforce_constraints else ""
+    simulation_safety = simulation and kind in ("safety failure", "property failure")
+    # In simulation TLC checks initial-state invariants before filtering Init
+    # states by CONSTRAINT (Simulator.simulate), while longer walks start from
+    # isInModel-filtered states. Intermediate transitions satisfy CONSTRAINT'
+    # and ACTION_CONSTRAINT; the final violating transition is checked first
+    # by SimulationWorker.addElement and is exempt.
+    init_constraints = "" if simulation_safety and n == 1 else (
+        "".join(f" /\\ ({c})" for c in constraints) if enforce_constraints else "")
+    if kind == "deadlock" and simulation:
+        # (In simulation TLC reports a deadlock when no successor
+        # satisfies the constraints.)
+        nx += "".join(f" /\\ ({c})'" for c in constraints)
+        nx += "".join(f" /\\ {c}" for c in aconstraints)
+
+    def constraint_lines(indent):
+        if not enforce_constraints:
+            return []
+        if simulation_safety:
+            if n < 2:
+                return []
+            return ([f"{indent}/\\ (tlx_pc = {n - 1} \\/ ({c})')" for c in constraints]
+                    + [f"{indent}/\\ (tlx_pc = {n - 1} \\/ ({c}))" for c in aconstraints])
+        return ([f"{indent}/\\ ({c})'" for c in constraints]
+                + [f"{indent}/\\ ({c})" for c in aconstraints])
+
     body = [f"tlx_Nxt == <<{nxt}>>",
-            f"tlx_Init == {init} /\\ tlx_pc = 1 /\\ {assign(1, False)}{init_constraints}",
-            f"tlx_Next == \\/ /\\ tlx_pc \\in {steps}",
-            f"{ands}/\\ {nx}",
-            f"{ands}/\\ tlx_pc' = tlx_Nxt[tlx_pc]",
-            f"{ands}/\\ {assign('tlx_pc' + chr(39), True)}"]
-    if enforce_constraints:
-        body += [f"{ands}/\\ ({c})'" for c in constraints]
-        body += [f"{ands}/\\ ({c})" for c in aconstraints]
-    body.append(f"{ors}\\/ tlx_pc = {n} /\\ UNCHANGED {allvars}")
+            f"tlx_Init == {init} /\\ tlx_pc = 1 /\\ {assign(1, False)}{init_constraints}"]
+    if step_actions is None:
+        body += [f"tlx_Next == \\/ /\\ tlx_pc \\in {steps}",
+                 f"{ands}/\\ {nx}",
+                 f"{ands}/\\ tlx_pc' = tlx_Nxt[tlx_pc]",
+                 f"{ands}/\\ {assign('tlx_pc' + chr(39), True)}",
+                 *constraint_lines(ands),
+                 f"{ors}\\/ tlx_pc = {n} /\\ UNCHANGED {allvars}"]
+    else:
+        body.append("tlx_Next ==")
+        for i, action in enumerate(step_actions, start=1):
+            lines = constraint_lines(ands)
+            if simulation_safety and i == n - 1:
+                lines = []
+            body += [f"\\/ /\\ tlx_pc = {i}",
+                     f"{ands}/\\ ({action})",
+                     f"{ands}/\\ tlx_pc' = tlx_Nxt[tlx_pc]",
+                     f"{ands}/\\ {assign('tlx_pc' + chr(39), True)}", *lines]
+        body.append(f"\\/ tlx_pc = {n} /\\ UNCHANGED {allvars}")
     out = consts + "INIT tlx_Init\nNEXT tlx_Next\n"
     # tlx_Reached: violated only in the last state (step) of the trace, and
     # only if it is a violation of the spec's property. (TLC's own trace of
@@ -522,11 +552,6 @@ def trace_module(spec_dir, name, cfg, kind, states, loop=None, names=None, varia
         body.append(f"tlx_Reached == ~(tlx_pc = {n} /\\ ~({names[0]}))")
         out += "INVARIANT tlx_Reached\n"
     elif kind == "deadlock":
-        if simulation:
-            # (In simulation TLC reports a deadlock when no successor
-            # satisfies the constraints.)
-            nx += "".join(f" /\\ ({c})'" for c in cfg_names(sections, "CONSTRAINT", "CONSTRAINTS"))
-            nx += "".join(f" /\\ {c}" for c in cfg_names(sections, "ACTION_CONSTRAINT", "ACTION_CONSTRAINTS"))
         body.append(f"tlx_Reached == ~(tlx_pc = {n} /\\ ~ENABLED ({nx}))")
         out += "INVARIANT tlx_Reached\n"
     elif kind == "property failure":
@@ -545,18 +570,144 @@ def trace_module(spec_dir, name, cfg, kind, states, loop=None, names=None, varia
     return "\n".join(head + body + ["===="]) + "\n", out, expected
 
 
+def trace_module(spec_dir, name, cfg, kind, states, loop=None, names=None, variables=None, simulation=False,
+                 step_actions=None):
+    """The trace-check module and cfg, and what TLC must report on them:
+    (tla, cfg, expected); (None, reason, None) for a capability limitation
+    (`unchecked`), or (False, reason, None) for a structurally malformed
+    counterexample (`invalid`). `step_actions`, when given for a safety or
+    property failure, names the action expression to use at each transition."""
+    sections = cfg_sections(cfg)
+    if kind not in KINDS:
+        return None, f"no counterexample to check for {kind}", None
+    if reason := structural_error(kind, states, loop, names, variables):
+        return False, reason, None
+    if variables is None:
+        if cfg_names(sections, "ALIAS"):
+            return None, "ALIAS: the printed states are not the variables", None
+        variables = [k for k, _ in states[0]]
+    extra_mvs = []
+    if (not simulation and kind == "liveness failure" and cfg_names(sections, "SYMMETRY")
+            and not cfg_names(sections, "VIEW")):
+        # (The permuted states of the closing step name the other model
+        # values of their sets.)
+        assigned = assigned_constants(sections)
+        extra_mvs = [m for ms in model_value_sets(sections) for m in ms if m not in assigned]
+    states, n, mvs, extends, allvars, vars_, head, consts = _module_head(
+        name, states, sections, variables, extra_mvs=extra_mvs)
+    if kind == "liveness failure":
+        return _liveness_trace_module(spec_dir, name, cfg, kind, states, loop, names, variables,
+                                      sections, n, allvars, vars_, head, consts, simulation)
+    return _safety_trace_module(spec_dir, name, cfg, kind, states, loop, names, variables,
+                                sections, n, allvars, vars_, head, consts, simulation, step_actions)
+
+
 def box_action(spec_dir, name, prop):
-    """(A, v) of the definition `prop == [][A]_v` in the spec's module, or
-    None."""
-    body = structure.definition(read(os.path.join(spec_dir, name + ".tla")), prop)
-    if body is None:
-        return None
-    am = re.fullmatch(r"\[\]\s*\[(.*)\]_(\w+|<<.*>>)", " ".join(body.split()))
-    return (am.group(1), am.group(2)) if am else None
+    """(A, v) of the definition `prop == [][A]_v` in the spec's module,
+    following 0-ary definition aliases with a cycle guard, or None."""
+    text = read(os.path.join(spec_dir, name + ".tla"))
+    seen = set()
+    while prop not in seen:
+        seen.add(prop)
+        body = structure.definition(text, prop)
+        if body is None:
+            return None
+        normalized = structure.strip_outer_parens(" ".join(body.split())).strip()
+        alias = structure.IDENT.fullmatch(normalized)
+        if alias:
+            prop = alias.group(0)
+            continue
+        am = re.fullmatch(r"\[\]\s*\[(.*)\]_(\w+|<<.*>>)", normalized)
+        return (am.group(1), am.group(2)) if am else None
+    return None
 
 
 def java_available():
     return os.path.exists(JAVA) or shutil.which(JAVA) is not None
+
+
+def _run_tlc_module(spec_dir, name, cfg, tla, tcfg, expected, deadline, spec_text=None):
+    """Run TLC on one trace-check module within the shared `deadline`:
+    (verdict, out, rc)."""
+    if deadline - time.monotonic() <= 0:
+        return ("unchecked", "TLC validation timed out before launch"), None, None
+    if spec_text is None:
+        spec_text = read(os.path.join(spec_dir, name + ".tla"))
+    with tempdirs.TemporaryDirectory(prefix="tlx-tracecheck-") as tmp:
+        d = os.path.join(tmp, "specs")
+        shutil.copytree(spec_dir, d, ignore=shutil.ignore_patterns("tlc", "*.out", "*_TTrace_*", "states"))
+        write(os.path.join(d, "tlxTC.tla"), tla)
+        write(os.path.join(d, "tlxTC.cfg"), tcfg)
+        features = ["action composition"] if "\\cdot" in spec_text else []
+        cmd = tlc_cmd("tlxTC.tla", ["-workers", "1", "-tool", "-config", "tlxTC.cfg"], features,
+                      state_dir=os.path.join(tmp, "states"))
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return ("unchecked", "TLC validation timed out before launch"), None, None
+        try:
+            p = run_proc(cmd, remaining, cwd=d, env=jvm_env())
+        except subprocess.TimeoutExpired:
+            return ("unchecked", f"TLC timed out after {remaining:.1f} s"), None, None
+    out = p.stdout + p.stderr
+    return judge(out, p.returncode, expected), out, p.returncode
+
+
+def _step_probe_module(name, cfg, prev_state, next_state, action, variables):
+    """A two-state trace-check module fixed to `prev_state` -> `next_state`
+    via `action`, to find an action disjunct that performs one trace step."""
+    sections = cfg_sections(cfg)
+    _, _, _, _, allvars, _, head, consts = _module_head(
+        name, [prev_state, next_state], sections, variables)
+    assign = _assigner(variables)
+    tla = "\n".join(head + [
+        f"tlx_Init == tlx_pc = 1 /\\ {assign(1, False)}",
+        "tlx_Next ==",
+        "    \\/ /\\ tlx_pc = 1",
+        f"       /\\ ({action})",
+        "       /\\ tlx_pc' = 2",
+        f"       /\\ {assign(2, True)}",
+        "    \\/ /\\ tlx_pc = 2",
+        f"       /\\ UNCHANGED {allvars}",
+        f"tlx_Reached == ~(tlx_pc = 2)",
+        "===="]) + "\n"
+    tcfg = consts + "INIT tlx_Init\nNEXT tlx_Next\nINVARIANT tlx_Reached\n"
+    return tla, tcfg, {"result": "safety failure", "violated": "tlx_Reached"}
+
+
+def _simulation_step_fallback(spec_dir, name, cfg, kind, states, names, variables, deadline, spec_text):
+    """Certify a simulation safety/property trace through its action disjuncts
+    when TLC's monolithic Next evaluation hit an untaken crashing disjunct."""
+    sections = cfg_sections(cfg)
+    inn = init_next(spec_dir, name, sections)
+    if inn is None:
+        return None
+    _, nx = inn
+    disjuncts = structure.action_disjuncts(nx, spec_text, opaque=overridden_operators(sections))
+    if len(disjuncts) <= 1:
+        return None
+    variables = variables or [k for k, _ in states[0]]
+    chosen = []
+    for i in range(len(states) - 1):
+        found = None
+        for action in disjuncts:
+            tla, tcfg, expected = _step_probe_module(name, cfg, states[i], states[i + 1], action, variables)
+            verdict, _, _ = _run_tlc_module(spec_dir, name, cfg, tla, tcfg, expected, deadline, spec_text)
+            if verdict[0] == "unchecked":
+                return verdict
+            if verdict[0] == "valid":
+                found = action
+                break
+        if found is None:
+            return "invalid", f"no action disjunct transitions step {i + 1} of the trace"
+        chosen.append(found)
+    tla, tcfg, expected = trace_module(spec_dir, name, cfg, kind, states, None, names, variables=variables,
+                                       simulation=True, step_actions=chosen)
+    if tla is None:
+        return "unchecked", tcfg
+    if tla is False:
+        return "invalid", tcfg
+    verdict, _, _ = _run_tlc_module(spec_dir, name, cfg, tla, tcfg, expected, deadline, spec_text)
+    return verdict
 
 
 def _check(spec_dir, name, cfg, kind, states, loop=None, names=None, *, variables=None, simulation=False, cache=None,
@@ -568,25 +719,21 @@ def _check(spec_dir, name, cfg, kind, states, loop=None, names=None, *, variable
     if tla is False:
         return "invalid", tcfg, True
     spec_text = read(os.path.join(spec_dir, name + ".tla"))
-    key = hashlib.sha1("\0".join([CACHE_FORMAT, spec_text, cfg, tla, tcfg]).encode()).hexdigest()[:20]
+    key = hashlib.sha1("\0".join([CACHE_FORMAT, "simulation" if simulation else "exhaustive",
+                                   spec_text, cfg, tla, tcfg]).encode()).hexdigest()[:20]
     if cache is not None and key in cache:
         verdict, detail = cache[key]
         return verdict, detail, False
     if not java_available():
         return "unchecked", "no java (set TLX_JAVA)", False
-    with tempdirs.TemporaryDirectory(prefix="tlx-tracecheck-") as tmp:
-        d = os.path.join(tmp, "specs")
-        shutil.copytree(spec_dir, d, ignore=shutil.ignore_patterns("tlc", "*.out", "*_TTrace_*", "states"))
-        write(os.path.join(d, "tlxTC.tla"), tla)
-        write(os.path.join(d, "tlxTC.cfg"), tcfg)
-        features = ["action composition"] if "\\cdot" in spec_text else []
-        cmd = tlc_cmd("tlxTC.tla", ["-workers", "1", "-tool", "-config", "tlxTC.cfg"], features, state_dir=os.path.join(tmp, "states"))
-        try:
-            p = run_proc(cmd, timeout, cwd=d, env=jvm_env())
-        except subprocess.TimeoutExpired:
-            return "unchecked", f"TLC timed out after {timeout} s", False
-    out = p.stdout + p.stderr
-    verdict = judge(out, p.returncode, expected)
+    deadline = time.monotonic() + timeout
+    verdict, out, rc = _run_tlc_module(spec_dir, name, cfg, tla, tcfg, expected, deadline, spec_text)
+    if (verdict[0] == "invalid" and simulation and kind in ("safety failure", "property failure")
+            and out is not None and parse(out, 0, rc).get("result") == "error"):
+        fallback = _simulation_step_fallback(spec_dir, name, cfg, kind, states, names,
+                                             variables, deadline, spec_text)
+        if fallback is not None:
+            verdict = fallback
     if cache is not None and verdict[0] in ("valid", "invalid"):
         cache[key] = list(verdict)
     return verdict[0], verdict[1], False

@@ -6,12 +6,12 @@ TLC runs need java (skipped without it); each starts one JVM.
 
 usage: python3 scripts/tests/test_tracecheck.py [-v]
 """
-import os, re, sys, unittest
+import os, re, subprocess, sys, unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-import spectest, tracecheck
+import tempdirs, spectest, tracecheck
 from modelcheck import structure
 from tlc import parse
 
@@ -109,9 +109,78 @@ class Structure(unittest.TestCase):
         self.assertEqual(structure.definition(text, "Other"), " 1\n")
         self.assertIsNone(structure.definition(text, "Missing"))
 
+    def test_action_disjuncts_keep_scoped_expressions_intact(self):
+        text = ("Next == Crash \\/ Branch\n"
+                "Branch == IF x = 0 THEN x' = 1 ELSE x' = 0 \\/ x' = 2\n"
+                "LetNext == LET y == 1 IN x' = y \\/ x' = 2\n"
+                "CaseNext == CASE x = 0 -> x' = 1 [] OTHER -> x' = 0 \\/ x' = 2\n")
+        self.assertEqual(structure.action_disjuncts("Next", text),
+                         ["Crash", "IF x = 0 THEN x' = 1 ELSE x' = 0 \\/ x' = 2"])
+        self.assertEqual(structure.action_disjuncts("LetNext", text),
+                         ["LET y == 1 IN x' = y \\/ x' = 2"])
+        self.assertEqual(structure.action_disjuncts("CaseNext", text),
+                         ["CASE x = 0 -> x' = 1 [] OTHER -> x' = 0 \\/ x' = 2"])
+        bulleted = ("Next ==\n"
+                    "    \\/ Crash\n"
+                    "    \\/ /\\ x = 1\n"
+                    "       /\\ x' = 1 \\/ x' = 2\n"
+                    "    \\/ x' = 1\n")
+        self.assertEqual(structure.action_disjuncts("Next", bulleted),
+                         ["Crash", "(x = 1) /\\ (x' = 1 \\/ x' = 2)", "x' = 1"])
+
+    def test_action_disjuncts_keep_overrides_opaque_and_same_line_bullets(self):
+        spec = ("Next == Crash \\/ Old\n"
+                "Old == x' = 2\n"
+                "Good == x' = 1\n"
+                "Crash == F[3] = 3\n"
+                "Wrapped == Old\n"
+                "Next2 == Crash \\/ Wrapped\n"
+                "Same == \\/ Crash\n"
+                "        \\/ Good\n")
+        opaque = frozenset({"Old"})
+        self.assertEqual(structure.action_disjuncts("Next", spec, opaque=opaque),
+                         ["F[3] = 3", "Old"])
+        self.assertEqual(structure.action_disjuncts("Next2", spec, opaque=opaque),
+                         ["F[3] = 3", "Old"])
+        self.assertEqual(structure.action_disjuncts("Same", spec), ["F[3] = 3", "x' = 1"])
+        same = "Same == \\/ Crash\n        \\/ Good\n"
+        self.assertEqual(structure.definition(same, "Same"), " \\/ Crash\n        \\/ Good\n")
+        self.assertEqual(structure.definition(same, "Same", preserve_columns=True),
+                         "        \\/ Crash\n        \\/ Good\n")
+
     def test_definition_body_drops_a_line_comment(self):
         text = "---- MODULE M ----\nSpec == Init /\\ [][Next]_x \\* the root\nOther == 1\n"
         self.assertEqual(structure.definition(text, "Spec"), " Init /\\ [][Next]_x \n")
+
+    def test_action_disjuncts_split_expand_and_distribute(self):
+        text = ("Next ==\n"
+                "    \\/ A1\n"
+                "    \\/ \\E k \\in {1, 2} : Branch1(k) \\/ CrashingBranch(k)\n"
+                "SubNext == A1 \\/ A2\n"
+                "Expr == \\E k \\in {1, 2} : Branch1(k) \\/ CrashingBranch(k)\n"
+                "CycleA == CycleB\n"
+                "CycleB == CycleA\n"
+                "Conj ==\n"
+                "    /\\ \\/ A1\n"
+                "       \\/ A2\n"
+                "    /\\ B\n")
+        self.assertEqual(structure.action_disjuncts("Next", text), [
+            "A1",
+            "\\E k \\in {1, 2} : (Branch1(k))",
+            "\\E k \\in {1, 2} : (CrashingBranch(k))",
+        ])
+        self.assertEqual(structure.action_disjuncts("SubNext", text), ["A1", "A2"])
+        self.assertEqual(structure.action_disjuncts("Expr", text), [
+            "\\E k \\in {1, 2} : (Branch1(k))",
+            "\\E k \\in {1, 2} : (CrashingBranch(k))",
+        ])
+        self.assertEqual(structure.action_disjuncts("CycleA", text), ["CycleA"])
+        conj = structure.action_disjuncts("Conj", text)
+        self.assertEqual(len(conj), 1)
+        self.assertIn("(B)", conj[0])
+        self.assertEqual(structure.action_disjuncts("A1 \\/ A2", text), ["A1", "A2"])
+        bullet_def = "A1 ==\n    /\\ x = 0\n    /\\ x' = 1\n"
+        self.assertEqual(structure.action_disjuncts("A1", bullet_def), ["(x = 0) /\\ (x' = 1)"])
 
 
 @unittest.skipUnless(tracecheck.java_available(), "no java")
@@ -297,6 +366,52 @@ class StructuralAndConstraintChecks(unittest.TestCase):
         self.assertIn("(C)'", tla)
         self.assertIn("(AC)", tla)
 
+    def test_simulation_constraints_apply_to_intermediate_steps_only(self):
+        cfg = self.cfg + "CONSTRAINT C\nACTION_CONSTRAINT AC\n"
+        three = self.states + [[("x", "2")]]
+        tla, _, _ = tracecheck.trace_module(self.tmp.name, "S", cfg, "safety failure", three, None,
+                                            ["Inv"], simulation=True)
+        self.assertIn("(tlx_pc = 2 \\/ (C)')", tla)
+        self.assertIn("(tlx_pc = 2 \\/ (AC))", tla)
+        self.assertNotIn("(tlx_pc = 1 \\/ (C)')", tla)
+        # A one-state simulation safety trace skips initial CONSTRAINT (TLC
+        # Simulator checks initial invariants before isInModel filtering).
+        one, _, _ = tracecheck.trace_module(self.tmp.name, "S", cfg, "safety failure", self.states[:1],
+                                            None, ["Inv"], simulation=True)
+        init_line = next(line for line in one.splitlines() if line.startswith("tlx_Init =="))
+        self.assertNotIn("(C)", init_line)
+        exhaustive, _, _ = tracecheck.trace_module(self.tmp.name, "S", cfg, "safety failure", three, None,
+                                                   ["Inv"])
+        self.assertNotIn("tlx_pc = 2 \\/ (C)'", exhaustive)
+        self.assertIn("(C)'", exhaustive)
+        dispatch, _, _ = tracecheck.trace_module(self.tmp.name, "S", cfg, "safety failure", three, None,
+                                                 ["Inv"], simulation=True, step_actions=["A1", "A2"])
+        self.assertIn("\\/ /\\ tlx_pc = 1", dispatch)
+        self.assertIn("/\\ (A1)", dispatch)
+        self.assertIn("/\\ (A2)", dispatch)
+
+    def test_simulation_liveness_constraints_and_no_quotient_closure(self):
+        cfg = self.cfg + ("CONSTRAINT C\nACTION_CONSTRAINT AC\n"
+                          "VIEW V\nSYMMETRY Sym\n")
+        tla, _, _ = tracecheck.trace_module(self.tmp.name, "S", cfg, "liveness failure",
+                                            self.states, "stutter", ["AP"], simulation=True)
+        next_line = next(line for line in tla.splitlines() if line.startswith("tlx_Next =="))
+        valid_line = next(line for line in tla.splitlines() if line.startswith("tlx_Valid =="))
+        self.assertIn("(tlx_pc = 2 \\/ (C)')", next_line)
+        self.assertIn("(tlx_pc = 2 \\/ (AC))", next_line)
+        self.assertIn("[](C)", valid_line)
+        self.assertNotIn("tlx_B ==", tla)
+        self.assertNotIn("tlx_Perm", tla)
+        nonstutter, _, _ = tracecheck.trace_module(self.tmp.name, "S", cfg, "liveness failure",
+                                                   self.states, 1, ["AP"], simulation=True)
+        loop_line = next(line for line in nonstutter.splitlines() if line.startswith("tlx_Next =="))
+        self.assertNotIn("tlx_pc = 2 \\/", loop_line)
+        self.assertIn("(C)'", loop_line)
+        self.assertIn("(AC)", loop_line)
+        exhaustive, _, _ = tracecheck.trace_module(self.tmp.name, "S", cfg, "liveness failure",
+                                                   self.states, 1, ["AP"])
+        self.assertIn("tlx_B ==", exhaustive)
+
     def test_view_with_operator_override_is_unchecked(self):
         cfg = "SPECIFICATION Spec\nPROPERTY Prop\nVIEW View\nCONSTANT Op <- Alt\n"
         verdict, why = self.check("liveness failure", self.states, 1, ["Prop"], cfg=cfg)
@@ -310,6 +425,66 @@ class StructuralAndConstraintChecks(unittest.TestCase):
         self.assertEqual(self.check("property failure", self.states[:1], None, ["AP"], cfg=no_init_cfg)[0], "invalid")
         missing_later = [[("x", "0")], [("x", "1"), ("y", "2")]]
         self.assertEqual(self.check("safety failure", missing_later, None, ["Inv"])[0], "invalid")
+
+    def test_validation_deadline_is_shared_and_expired_runs_stay_uncached(self):
+        tla = """---- MODULE S ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Inv == TRUE
+A1 == x' = 1
+A2 == x' = 2
+A3 == x' = 3
+A4 == x' = 4
+Next == A1 \\/ A2 \\/ A3 \\/ A4
+====
+"""
+        cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n"
+        states = [[("x", "0")], [("x", "1")]]
+        failure = SimpleNamespace(stdout="Error: boom\n", stderr="", returncode=75)
+        with tempdirs.TemporaryDirectory(prefix="tlx-test-") as d:
+            with open(os.path.join(d, "S.tla"), "w") as f:
+                f.write(tla)
+            with open(os.path.join(d, "S.cfg"), "w") as f:
+                f.write(cfg)
+            now = [0.0]
+            timeouts = []
+
+            def fake_run(cmd, timeout, cwd=None, env=None):
+                timeouts.append(timeout)
+                now[0] += 3.0
+                return failure
+
+            cache = {}
+            with patch.object(tracecheck, "java_available", return_value=True), \
+                    patch.object(tracecheck.time, "monotonic", side_effect=lambda: now[0]), \
+                    patch.object(tracecheck, "run_proc", side_effect=fake_run):
+                verdict, detail = tracecheck.check(d, "S", cfg, "safety failure", states, None,
+                                                   ["Inv"], simulation=True, cache=cache, timeout=10)
+            self.assertEqual(verdict, "unchecked")
+            self.assertIn("timed out", detail)
+            self.assertEqual(timeouts, [10.0, 7.0, 4.0, 1.0])
+            self.assertEqual(cache, {})
+
+            # A timed-out probe is inconclusive, not a failed candidate.
+            probe_timeouts = []
+
+            def fake_timeout(cmd, timeout, cwd=None, env=None):
+                probe_timeouts.append(timeout)
+                if len(probe_timeouts) == 1:
+                    return failure
+                raise subprocess.TimeoutExpired(cmd, timeout)
+
+            cache = {}
+            with patch.object(tracecheck, "java_available", return_value=True), \
+                    patch.object(tracecheck.time, "monotonic", return_value=0.0), \
+                    patch.object(tracecheck, "run_proc", side_effect=fake_timeout):
+                verdict, detail = tracecheck.check(d, "S", cfg, "safety failure", states, None,
+                                                   ["Inv"], simulation=True, cache=cache, timeout=10)
+            self.assertEqual(verdict, "unchecked")
+            self.assertIn("timed out", detail)
+            self.assertEqual(len(probe_timeouts), 2)
+            self.assertEqual(cache, {})
 
     def test_uncached_tlc_validation_returns_flat_verdict(self):
         cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT C\n"
@@ -376,6 +551,146 @@ class SpectestStructural(unittest.TestCase):
             diff, note, _ = spectest.compare("S", want, got, False, False, {}, optimized=True, cfg=cfg)
         self.assertEqual(diff, [])
         self.assertEqual(note, "trace differs, valid")
+
+
+@unittest.skipUnless(tracecheck.java_available(), "no java")
+class SimulationActionFallback(unittest.TestCase):
+    """TLC validates a simulation trace through individual action disjuncts
+    when an untaken sibling disjunct crashes under monolithic Next evaluation."""
+
+    BASE = """---- MODULE S ----
+EXTENDS Integers
+VARIABLES x, y
+ActFn[i \\in 1..2] == i
+Init == x = 0 /\\ y = 0
+A1 ==
+    /\\ x = 0
+    /\\ x' = 1
+    /\\ y' = 0
+A2 ==
+    /\\ x = 1
+    /\\ x' = 1
+    /\\ y' = 1
+A3 == FALSE
+A4 == ActFn[3] = 3 /\\ x' = x /\\ y' = y
+%s
+Spec == Init /\\ [][Next]_<<x, y>>
+Inv == x + y < 2
+====
+"""
+    CFG = "SPECIFICATION Spec\nINVARIANT Inv\n"
+
+    def test_untaken_crashing_siblings_and_perturbations(self):
+        variants = {
+            "inline": "Next == A1 \\/ A2 \\/ A3 \\/ A4",
+            "bulleted": "Next ==\n    \\/ A1\n    \\/ A2\n    \\/ A3\n    \\/ A4",
+            "wrapper": "SubNext == A1 \\/ A2\nNext == SubNext \\/ A3 \\/ A4",
+            "existential": ("Branch1(k) == (x = 0 /\\ k = 1 /\\ x' = 1 /\\ y' = 0) \\/ "
+                            "(x = 0 /\\ k = 2 /\\ x' = 1 /\\ y' = 0) \\/ "
+                            "(x = 1 /\\ k = 2 /\\ x' = 1 /\\ y' = 1)\n"
+                            "CrashingBranch(k) == ActFn[3] = k /\\ x' = x /\\ y' = y\n"
+                            "Next == \\E k \\in {1, 2} : Branch1(k) \\/ CrashingBranch(k)"),
+        }
+        good = [[("x", "0"), ("y", "0")], [("x", "1"), ("y", "0")], [("x", "1"), ("y", "1")]]
+        with tempdirs.TemporaryDirectory(prefix="tlx-test-") as d:
+            for label, decl in variants.items():
+                with open(os.path.join(d, "S.tla"), "w") as f:
+                    f.write(self.BASE % decl)
+                verdict, why = tracecheck.check(d, "S", self.CFG, "safety failure", good, None,
+                                                ["Inv"], simulation=True)
+                self.assertEqual(verdict, "valid", (label, why))
+            # A mutated State 2 that no non-crashing disjunct produces stays invalid.
+            bad = [[("x", "0"), ("y", "0")], [("x", "2"), ("y", "0")], [("x", "1"), ("y", "1")]]
+            with open(os.path.join(d, "S.tla"), "w") as f:
+                f.write(self.BASE % variants["inline"])
+            verdict, why = tracecheck.check(d, "S", self.CFG, "safety failure", bad, None,
+                                            ["Inv"], simulation=True)
+            self.assertEqual(verdict, "invalid")
+            self.assertIn("no action disjunct", why)
+
+
+    def test_guard_preserving_disjunct_fallback(self):
+        spec = """---- MODULE S ----
+EXTENDS Integers
+VARIABLES x
+ActFn[i \\in 1..2] == i
+Init == x = 0
+Crash == ActFn[3] = 3 /\\ x' = x
+Branch == IF x = 0 THEN x' = 1 ELSE x' = 0 \\/ x' = 2
+Next == Crash \\/ Branch
+Spec == Init /\\ [][Next]_x
+Inv == x = 0
+C == x >= 0
+====
+"""
+        cfg = "SPECIFICATION Spec\nINVARIANT Inv\nCONSTRAINT C\n"
+        with tempdirs.TemporaryDirectory(prefix="tlx-test-") as d:
+            with open(os.path.join(d, "S.tla"), "w") as f:
+                f.write(spec)
+            good = [[("x", "0")], [("x", "1")]]
+            bad = [[("x", "0")], [("x", "2")]]
+            self.assertEqual(tracecheck.check(d, "S", cfg, "safety failure", good, None,
+                                              ["Inv"], simulation=True)[0], "valid")
+            verdict, why = tracecheck.check(d, "S", cfg, "safety failure", bad, None,
+                                            ["Inv"], simulation=True)
+            self.assertEqual(verdict, "invalid")
+            self.assertIn("no action disjunct", why)
+            # Removing the crashing sibling makes TLC reject the same spoofed walk.
+            with open(os.path.join(d, "S.tla"), "w") as f:
+                f.write(spec.replace("Next == Crash \\/ Branch", "Next == Branch"))
+            self.assertEqual(tracecheck.check(d, "S", cfg, "safety failure", bad, None,
+                                              ["Inv"], simulation=True)[0], "invalid")
+            nested = spec.replace(
+                "Next == Crash \\/ Branch",
+                "Next ==\n"
+                "    \\/ Crash\n"
+                "    \\/ /\\ x = 1\n"
+                "       /\\ x' = 1 \\/ x' = 2\n"
+                "    \\/ x' = 1")
+            with open(os.path.join(d, "S.tla"), "w") as f:
+                f.write(nested)
+            self.assertEqual(tracecheck.check(d, "S", cfg, "safety failure", good, None,
+                                              ["Inv"], simulation=True)[0], "valid")
+            self.assertEqual(tracecheck.check(d, "S", cfg, "safety failure", bad, None,
+                                              ["Inv"], simulation=True)[0], "invalid")
+            with open(os.path.join(d, "S.tla"), "w") as f:
+                f.write(nested.replace("    \\/ Crash\n", ""))
+            self.assertEqual(tracecheck.check(d, "S", cfg, "safety failure", bad, None,
+                                              ["Inv"], simulation=True)[0], "invalid")
+
+    def test_simulation_and_exhaustive_cache_entries_are_distinct(self):
+        spec = """---- MODULE S ----
+EXTENDS Integers
+VARIABLES x
+ActFn[i \\in 1..2] == i
+Init == x = 0
+Crash == ActFn[3] = 3 /\\ x' = x
+A1 == x = 0 /\\ x' = 1
+Next == Crash \\/ A1
+Spec == Init /\\ [][Next]_x
+Inv == x = 0
+====
+"""
+        cfg = "SPECIFICATION Spec\nINVARIANT Inv\n"
+        states = [[("x", "0")], [("x", "1")]]
+        with tempdirs.TemporaryDirectory(prefix="tlx-test-") as d:
+            with open(os.path.join(d, "S.tla"), "w") as f:
+                f.write(spec)
+            first = {}
+            sim_first = tracecheck.check(d, "S", cfg, "safety failure", states, None,
+                                         ["Inv"], simulation=True, cache=first)
+            exh_after_sim = tracecheck.check(d, "S", cfg, "safety failure", states, None,
+                                             ["Inv"], simulation=False, cache=first)
+            second = {}
+            exh_cold = tracecheck.check(d, "S", cfg, "safety failure", states, None,
+                                        ["Inv"], simulation=False, cache=second)
+            sim_after_exh = tracecheck.check(d, "S", cfg, "safety failure", states, None,
+                                             ["Inv"], simulation=True, cache=second)
+        self.assertEqual(sim_first[0], "valid")
+        self.assertEqual(exh_after_sim, exh_cold)
+        self.assertEqual(exh_cold[0], "invalid")
+        self.assertEqual(sim_after_exh, sim_first)
+        self.assertEqual(sim_after_exh[0], "valid")
 
 
 if __name__ == "__main__":
