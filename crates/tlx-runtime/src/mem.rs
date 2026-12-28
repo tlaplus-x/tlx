@@ -526,6 +526,32 @@ fn machine_bytes() -> usize {
             return (pages as usize).saturating_mul(page as usize);
         }
     }
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemoryStatusEx {
+            dw_length: u32,
+            dw_memory_load: u32,
+            ull_total_phys: u64,
+            ull_avail_phys: u64,
+            ull_total_page_file: u64,
+            ull_avail_page_file: u64,
+            ull_total_virtual: u64,
+            ull_avail_virtual: u64,
+            ull_avail_extended_virtual: u64,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GlobalMemoryStatusEx(lp_buffer: *mut MemoryStatusEx) -> i32;
+        }
+        // SAFETY: `MemoryStatusEx` is plain-old-data with `dw_length` set to
+        // its byte size as required by `GlobalMemoryStatusEx`.
+        let mut status: MemoryStatusEx = unsafe { std::mem::zeroed() };
+        status.dw_length = std::mem::size_of::<MemoryStatusEx>() as u32;
+        if unsafe { GlobalMemoryStatusEx(&mut status) } != 0 && status.ull_total_phys > 0 {
+            return usize::try_from(status.ull_total_phys).unwrap_or(usize::MAX);
+        }
+    }
     4 << 30
 }
 

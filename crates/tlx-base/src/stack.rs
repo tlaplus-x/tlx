@@ -112,7 +112,21 @@ fn bounds() -> Option<(usize, usize)> {
     }
 }
 
-#[cfg(all(not(miri), not(any(target_vendor = "apple", target_os = "linux", target_os = "android"))))]
+/// Bounds of the current thread's stack: (lowest usable address, size), or
+/// `None` where the platform does not tell.
+#[cfg(all(not(miri), windows))]
+fn bounds() -> Option<(usize, usize)> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentThreadStackLimits(low_limit: *mut usize, high_limit: *mut usize);
+    }
+    let (mut low, mut high) = (0usize, 0usize);
+    // SAFETY: plain query about the calling thread; writes two `usize` outputs.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    (high > low).then_some((low, high - low))
+}
+
+#[cfg(all(not(miri), not(any(target_vendor = "apple", target_os = "linux", target_os = "android", windows))))]
 fn bounds() -> Option<(usize, usize)> {
     None
 }

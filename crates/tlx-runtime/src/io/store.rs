@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::os::unix::fs::FileExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -10,6 +9,58 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 
 use super::{disk_reserve, disk_space, fs_info, Ctx, DirLease, IoError};
+
+fn file_write_all_at(file: &File, buf: &[u8], off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(buf, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut rest = buf;
+        let mut pos = off;
+        while !rest.is_empty() {
+            match file.seek_write(rest, pos) {
+                Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "failed to write whole buffer")),
+                Ok(n) => {
+                    rest = &rest[n..];
+                    pos += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn file_read_exact_at(file: &File, buf: &mut [u8], off: u64) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.read_exact_at(buf, off)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut rest = buf;
+        let mut pos = off;
+        while !rest.is_empty() {
+            match file.seek_read(rest, pos) {
+                Ok(0) => return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "failed to fill whole buffer")),
+                Ok(n) => {
+                    rest = &mut rest[n..];
+                    pos += n as u64;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+}
 
 /// The unit of checksums: every page of a block has one.
 pub const PAGE: usize = 4096;
@@ -350,7 +401,7 @@ impl BlockStore {
     /// Append a block; where it is. Several threads may append at once.
     pub fn append(&self, data: &[u8]) -> Result<BlockRef, IoError> {
         let len = data.len() as u64;
-        match self.append_with(len, |file, off| file.write_all_at(data, off)) {
+        match self.append_with(len, |file, off| file_write_all_at(file, data, off)) {
             Ok(off) => Ok(BlockRef { off, len: data.len(), sums: data.chunks(PAGE).map(checksum).collect() }),
             Err(e) => Err(self.ctx.fail(e)),
         }
@@ -383,7 +434,7 @@ impl BlockStore {
         if data.is_empty() {
             return Ok(());
         }
-        self.file.write_all_at(data, off).map_err(|e| {
+        file_write_all_at(&self.file, data, off).map_err(|e| {
             self.alloc.lock().has_failed_write = true;
             self.ctx.fail(IoError(format!("cannot write the spill file {}: {e}", self.path.display())))
         })
@@ -405,15 +456,15 @@ impl BlockStore {
         let r = self.append_with(plen, |file, off| {
             debug_assert_eq!(off % PAGE as u64, 0, "append_paged requires a page-aligned store");
             if !header.is_empty() {
-                file.write_all_at(header, off)?;
+                file_write_all_at(file, header, off)?;
                 after_header();
             }
             if !body.is_empty() {
-                file.write_all_at(body, off + header.len() as u64)?;
+                file_write_all_at(file, body, off + header.len() as u64)?;
             }
             if pad_len > 0 {
                 let zeros = [0u8; PAGE];
-                file.write_all_at(&zeros[..pad_len], off + raw_len as u64)?;
+                file_write_all_at(file, &zeros[..pad_len], off + raw_len as u64)?;
             }
             Ok(())
         });
@@ -497,8 +548,7 @@ impl BlockStore {
     }
 
     fn read_pages(&self, r: &BlockRef, start: usize, buf: &mut [u8]) -> Result<(), IoError> {
-        self.file
-            .read_exact_at(buf, r.off + start as u64)
+        file_read_exact_at(&self.file, buf, r.off + start as u64)
             .map_err(|e| self.ctx.fail(IoError(format!("cannot read the spill file {}: {e}", self.path.display()))))?;
         self.ctx.read.fetch_add(buf.len() as u64, Ordering::Relaxed);
         Ok(())
@@ -508,19 +558,34 @@ impl BlockStore {
     /// a range of blocks), if the system gives one. Reading it may stop the
     /// process (SIGBUS) where reading the file would fail.
     pub fn map(&self, lo: u64, hi: u64) -> Option<Mapping> {
-        // Lookups read single pages at random: a page fault that is not
-        // in the page cache should read that page, not the system's
-        // read-around window (on Linux 128 KiB: 32 times the bytes read,
-        // and the pages read around evict others; best effort).
-        self.map_with_advice(lo, hi, libc::MADV_RANDOM).ok()
+        #[cfg(unix)]
+        {
+            // Lookups read single pages at random: a page fault that is not
+            // in the page cache should read that page, not the system's
+            // read-around window (on Linux 128 KiB: 32 times the bytes read,
+            // and the pages read around evict others; best effort).
+            self.map_with_advice(lo, hi, libc::MADV_RANDOM).ok()
+        }
+        #[cfg(windows)]
+        {
+            self.map_windows(lo, hi).ok()
+        }
     }
 
     /// A read-only mapping of the bytes `lo..hi` of the file with
     /// `MADV_SEQUENTIAL` read-ahead advice for streaming CSR scans.
     pub(crate) fn map_sequential(&self, lo: u64, hi: u64) -> Result<Mapping, IoError> {
-        self.map_with_advice(lo, hi, libc::MADV_SEQUENTIAL).map_err(|e| self.ctx.fail(e))
+        #[cfg(unix)]
+        {
+            self.map_with_advice(lo, hi, libc::MADV_SEQUENTIAL).map_err(|e| self.ctx.fail(e))
+        }
+        #[cfg(windows)]
+        {
+            self.map_windows(lo, hi).map_err(|e| self.ctx.fail(e))
+        }
     }
 
+    #[cfg(unix)]
     fn map_with_advice(&self, lo: u64, hi: u64, advice: libc::c_int) -> Result<Mapping, IoError> {
         use std::os::fd::AsRawFd;
         if hi <= lo {
@@ -541,6 +606,37 @@ impl BlockStore {
         }
         // SAFETY: advice on the mapping just made (best effort).
         unsafe { libc::madvise(ptr, len, advice) };
+        Ok(Mapping { ptr: ptr.cast(), len, base })
+    }
+
+    #[cfg(windows)]
+    fn map_windows(&self, lo: u64, hi: u64) -> Result<Mapping, IoError> {
+        use std::os::windows::io::AsRawHandle;
+        if hi <= lo {
+            return Err(IoError(format!("cannot map an empty range of {}", self.path.display())));
+        }
+        let gran = win_alloc_granularity();
+        let base = lo / gran * gran;
+        let len = usize::try_from(hi - base)
+            .map_err(|_| IoError(format!("cannot map the spill file {}: range too large", self.path.display())))?;
+        // SAFETY: `self.file` is a valid open file handle with bytes through
+        // `hi`; `CreateFileMappingW` / `MapViewOfFile` return null on failure
+        // and the mapping handle may be closed immediately after creating a view.
+        let ptr = unsafe {
+            let mapping =
+                win32::CreateFileMappingW(self.file.as_raw_handle(), std::ptr::null(), win32::PAGE_READONLY, 0, 0, std::ptr::null());
+            if mapping.is_null() {
+                let err = std::io::Error::last_os_error();
+                return Err(IoError(format!("cannot map the spill file {}: {err}", self.path.display())));
+            }
+            let view = win32::MapViewOfFile(mapping, win32::FILE_MAP_READ, (base >> 32) as u32, base as u32, len);
+            win32::CloseHandle(mapping);
+            if view.is_null() {
+                let err = std::io::Error::last_os_error();
+                return Err(IoError(format!("cannot map the spill file {}: {err}", self.path.display())));
+            }
+            view
+        };
         Ok(Mapping { ptr: ptr.cast(), len, base })
     }
 
@@ -712,9 +808,74 @@ impl Mapping {
 
 impl Drop for Mapping {
     fn drop(&mut self) {
+        #[cfg(unix)]
         // SAFETY: the mapping made by `BlockStore::map`; no borrow of it
         // outlives `self`.
-        unsafe { libc::munmap(self.ptr as *mut libc::c_void, self.len) };
+        unsafe {
+            libc::munmap(self.ptr as *mut libc::c_void, self.len);
+        }
+        #[cfg(windows)]
+        // SAFETY: the view returned by `MapViewOfFile` in `map_windows`; no
+        // borrow of it outlives `self`.
+        unsafe {
+            win32::UnmapViewOfFile(self.ptr.cast());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn win_alloc_granularity() -> u64 {
+    static GRAN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *GRAN.get_or_init(|| {
+        // SAFETY: `SYSTEM_INFO` is plain-old-data and `GetSystemInfo` writes
+        // into the provided pointer.
+        let mut info: win32::SYSTEM_INFO = unsafe { std::mem::zeroed() };
+        unsafe { win32::GetSystemInfo(&mut info) };
+        (info.dw_allocation_granularity as u64).max(4096)
+    })
+}
+
+#[cfg(windows)]
+mod win32 {
+    use std::ffi::c_void;
+
+    pub const PAGE_READONLY: u32 = 0x02;
+    pub const FILE_MAP_READ: u32 = 0x04;
+
+    #[repr(C)]
+    pub struct SYSTEM_INFO {
+        pub oem_id: u32,
+        pub dw_page_size: u32,
+        pub lp_minimum_application_address: *mut c_void,
+        pub lp_maximum_application_address: *mut c_void,
+        pub dw_active_processor_mask: usize,
+        pub dw_number_of_processors: u32,
+        pub dw_processor_type: u32,
+        pub dw_allocation_granularity: u32,
+        pub w_processor_level: u16,
+        pub w_processor_revision: u16,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetSystemInfo(lp_system_info: *mut SYSTEM_INFO);
+        pub fn CreateFileMappingW(
+            h_file: *mut c_void,
+            lp_file_mapping_attributes: *const c_void,
+            fl_protect: u32,
+            dw_maximum_size_high: u32,
+            dw_maximum_size_low: u32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        pub fn MapViewOfFile(
+            h_file_mapping_object: *mut c_void,
+            dw_desired_access: u32,
+            dw_file_offset_high: u32,
+            dw_file_offset_low: u32,
+            dw_number_of_bytes_to_map: usize,
+        ) -> *mut c_void;
+        pub fn UnmapViewOfFile(lp_base_address: *const c_void) -> i32;
+        pub fn CloseHandle(h_object: *mut c_void) -> i32;
     }
 }
 
@@ -730,6 +891,7 @@ fn size(b: u64) -> String {
 /// Give back the space of `len` bytes at `off` (page aligned), keeping the
 /// file's size; returns whether the operating system reported success.
 fn punch_hole(file: &File, off: u64, len: u64) -> bool {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     use std::os::fd::AsRawFd;
     #[cfg(target_os = "macos")]
     {

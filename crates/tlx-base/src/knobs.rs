@@ -672,7 +672,9 @@ mod tests {
                 "invalid value of TLX_SPILL: \"always\" (expected auto, off or always)"
             );
         });
-        with(&[("TLX_PATH", "a:b"), ("CC", "clang"), ("TLX_IR_DUMP", "")], |e| {
+        let joined = std::env::join_paths(["a", "b"]).unwrap();
+        let joined = joined.to_str().unwrap();
+        with(&[("TLX_PATH", joined), ("CC", "clang"), ("TLX_IR_DUMP", "")], |e| {
             assert_eq!(e.paths("TLX_PATH"), [PathBuf::from("a"), PathBuf::from("b")]);
             assert!(e.paths("TLX_CLASSPATH").is_empty());
             assert_eq!(e.string_or_default("CC"), "clang");

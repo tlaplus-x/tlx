@@ -62,17 +62,24 @@ pub fn phase(key: &str, d: Duration) {
 
 /// The peak resident set size of the process, in bytes.
 fn peak_rss() -> Option<u64> {
-    // SAFETY: getrusage only writes the struct it is given.
-    let ru = unsafe {
-        let mut ru: libc::rusage = std::mem::zeroed();
-        if libc::getrusage(libc::RUSAGE_SELF, &mut ru) != 0 {
-            return None;
-        }
-        ru
-    };
-    let max = ru.ru_maxrss as u64;
-    // (Bytes on macOS, KiB elsewhere.)
-    Some(if cfg!(target_os = "macos") { max } else { max * 1024 })
+    #[cfg(unix)]
+    {
+        // SAFETY: getrusage only writes the struct it is given.
+        let ru = unsafe {
+            let mut ru: libc::rusage = std::mem::zeroed();
+            if libc::getrusage(libc::RUSAGE_SELF, &mut ru) != 0 {
+                return None;
+            }
+            ru
+        };
+        let max = ru.ru_maxrss as u64;
+        // (Bytes on macOS, KiB elsewhere.)
+        Some(if cfg!(target_os = "macos") { max } else { max * 1024 })
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 /// Record the peak RSS so far as memory metric `key` (if on).
@@ -92,6 +99,7 @@ pub fn finish(started: Instant) {
 
 /// Called on the shutdown output thread, not from an asynchronous signal handler.
 /// Live worker snapshots may lag; end-of-search-only metrics may be absent.
+#[cfg(unix)]
 pub fn interrupted() {
     report(stats::since_start(), true);
 }

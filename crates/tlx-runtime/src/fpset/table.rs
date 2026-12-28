@@ -42,6 +42,7 @@ use crate::io::IoError;
 /// Tables of at least this many bytes are mapped from the OS directly so
 /// untouched pages stay non-resident and completed chunks can be released
 /// physically during parallel rehash.
+#[cfg(unix)]
 const MAP_BYTES: usize = 1 << 20;
 
 /// Home-slot threshold from which 48-bit cache-line quotiented slots

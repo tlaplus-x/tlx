@@ -329,11 +329,16 @@ pub use tlx_base::format::commas;
 pub fn now() -> String {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
     // SAFETY: an all-zero `tm` is valid (integers and a nullable `tm_zone`
-    // pointer); `localtime_r` is thread-safe and only writes the `tm` it is
-    // given, and `t` and `tm` outlive the call.
+    // pointer); `localtime_r`/`localtime_s` is thread-safe and only writes the
+    // `tm` it is given, and `t` and `tm` outlive the call.
     let tm = unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
+        #[cfg(unix)]
         if libc::localtime_r(&t, &mut tm).is_null() {
+            return String::new();
+        }
+        #[cfg(windows)]
+        if libc::localtime_s(&mut tm, &t) != 0 {
             return String::new();
         }
         tm

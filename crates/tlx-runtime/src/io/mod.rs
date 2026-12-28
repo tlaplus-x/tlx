@@ -841,11 +841,16 @@ fn fresh_dir(parent: &Path, stamp: &str) -> Option<PathBuf> {
 /// The local time as TLC names its metadirs: `yy-MM-dd-HH-mm-ss`.
 fn timestamp() -> String {
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
-    // SAFETY: an all-zero `tm` is valid; `localtime_r` only writes the `tm`
-    // it is given.
+    // SAFETY: an all-zero `tm` is valid; `localtime_r`/`localtime_s` only
+    // writes the `tm` it is given.
     let tm = unsafe {
         let mut tm: libc::tm = std::mem::zeroed();
+        #[cfg(unix)]
         if libc::localtime_r(&t, &mut tm).is_null() {
+            return format!("{t}");
+        }
+        #[cfg(windows)]
+        if libc::localtime_s(&mut tm, &t) != 0 {
             return format!("{t}");
         }
         tm
