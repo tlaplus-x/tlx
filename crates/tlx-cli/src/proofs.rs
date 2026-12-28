@@ -6,29 +6,75 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tlx_eval::model::{InterpModel, ProofCertKind};
+use tlx_eval::model::{InterpModel, ProofCertKind, ReductionPipeline};
 
 use crate::out::{self, code};
 
-pub(crate) fn emit(model: &InterpModel, proofdir: Option<&Path>, applied: Option<(&str, &[String])>) -> Result<(), std::process::ExitCode> {
-    let (rule, fields) = applied.map_or((None, &[][..]), |(rule, fields)| (Some(rule), fields));
-    let contents = tlx_sema::optimize::projection_lean(
-        &model.ip.prog,
-        &model.ip.cfg,
-        rule,
-        fields,
-        model.view_expr(),
-        model.projection_certificate_with_kind(),
-        model.ordered_projection(),
-        model.mathematical_counter_arithmetic(),
-    );
-    let path = write(proofdir, &contents).map_err(|e| {
-        out::error(code::GENERAL, &format!("Cannot write mandatory optimization Lean output: {e}"));
-        std::process::ExitCode::from(2)
-    })?;
-    let coverage = coverage_description(model.projection_cert_kind(), model.has_projected_symmetry());
-    out::info(code::GENERAL, &format!("Lean output: {} (not verified; {coverage}).", path.display()));
-    Ok(())
+/// Persist every stage's mandatory Lean certificate in `pipeline` under
+/// `proofdir` (or the default content-addressed cache).
+///
+/// For `0` or `1` stage, emits the exact `Optimization.lean` layout and
+/// `Lean output: ...` line. For `>= 2` orthogonal stages, persists stage 0 as
+/// `Optimization.lean` and each subsequent stage `idx` deterministically as
+/// `<idx>_<rule>.lean`, reporting every emitted path.
+pub(crate) fn emit_pipeline(
+    model: &InterpModel,
+    proofdir: Option<&Path>,
+    pipeline: &ReductionPipeline,
+) -> Result<Vec<PathBuf>, std::process::ExitCode> {
+    if pipeline.is_empty() {
+        let contents = tlx_sema::optimize::projection_lean(
+            &model.ip.prog,
+            &model.ip.cfg,
+            None,
+            &[],
+            model.view_expr(),
+            None,
+            model.ordered_projection(),
+            model.mathematical_counter_arithmetic(),
+        );
+        let path = write_named(proofdir, "Optimization.lean", &contents).map_err(|e| {
+            out::error(code::GENERAL, &format!("Cannot write mandatory optimization Lean output: {e}"));
+            std::process::ExitCode::from(2)
+        })?;
+        let coverage = coverage_description(None, model.has_projected_symmetry());
+        out::info(code::GENERAL, &format!("Lean output: {} (not verified; {coverage}).", path.display()));
+        return Ok(vec![path]);
+    }
+
+    let single = pipeline.len() == 1;
+    let mut paths = Vec::with_capacity(pipeline.len());
+    for (idx, stage) in pipeline.stages.iter().enumerate() {
+        let filename = stage_filename(idx, stage.rule);
+        let ordered = (single || stage.certificate.kind == ProofCertKind::OrderedAllocation).then(|| model.ordered_projection()).flatten();
+        let math_counter = stage.uses_mathematical_counter_arithmetic() || (single && model.mathematical_counter_arithmetic());
+        let contents = tlx_sema::optimize::projection_lean(
+            &model.ip.prog,
+            &model.ip.cfg,
+            Some(stage.rule),
+            &stage.details,
+            model.view_expr(),
+            Some((stage.certificate.kind, stage.certificate.lean.as_str())),
+            ordered,
+            math_counter,
+        );
+        let path = write_named(proofdir, &filename, &contents).map_err(|e| {
+            out::error(code::GENERAL, &format!("Cannot write mandatory optimization Lean output: {e}"));
+            std::process::ExitCode::from(2)
+        })?;
+        let coverage = coverage_description(Some(stage.certificate.kind), model.has_projected_symmetry());
+        out::info(code::GENERAL, &format!("Lean output: {} (not verified; {coverage}).", path.display()));
+        paths.push(path);
+    }
+    Ok(paths)
+}
+
+fn stage_filename(idx: usize, rule: &str) -> String {
+    if idx == 0 {
+        return "Optimization.lean".into();
+    }
+    let sanitized: String = rule.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    format!("{idx}_{sanitized}.lean")
 }
 
 /// Human-readable coverage line for `Lean output: ...`, driven exhaustively by
@@ -86,26 +132,26 @@ pub(crate) fn coverage_description(kind: Option<ProofCertKind>, has_projected_sy
     }
 }
 
-/// Persist `contents` under `proofdir` (when explicitly given) or under the
-/// default content-addressed cache (`$TLX_CACHE/proofs`, else
+/// Persist `contents` as `filename` under `proofdir` (when explicitly given) or
+/// under the default content-addressed cache (`$TLX_CACHE/proofs`, else
 /// `~/.cache/tlx/proofs`, falling back to a private per-user directory
 /// `$TMPDIR/tlx-proofs-<uid>` with mode `0700` on Unix, or `$TMPDIR/tlx-proofs`
 /// elsewhere, if the default cache location is unwritable).
-fn write(proofdir: Option<&Path>, contents: &str) -> io::Result<PathBuf> {
+fn write_named(proofdir: Option<&Path>, filename: &str, contents: &str) -> io::Result<PathBuf> {
     if let Some(dir) = proofdir {
-        return write_in(dir, contents);
+        return write_in_named(dir, filename, contents);
     }
     let env = tlx_base::knobs::Env::process();
     if let Some(cache) = env.path("TLX_CACHE") {
-        return write_in(&cache.join("proofs"), contents);
+        return write_in_named(&cache.join("proofs"), filename, contents);
     }
     let primary = tlx_base::paths::home().map(|home| home.join(".cache").join("tlx").join("proofs"));
     if let Some(dir) = primary {
-        match write_in(&dir, contents) {
+        match write_in_named(&dir, filename, contents) {
             Ok(path) => return Ok(path),
             Err(first) => {
                 let fallback = tlx_base::paths::private_tmp_dir("tlx-proofs")?;
-                if let Ok(path) = write_in(&fallback, contents) {
+                if let Ok(path) = write_in_named(&fallback, filename, contents) {
                     return Ok(path);
                 }
                 return Err(first);
@@ -113,26 +159,26 @@ fn write(proofdir: Option<&Path>, contents: &str) -> io::Result<PathBuf> {
         }
     }
     let fallback = tlx_base::paths::private_tmp_dir("tlx-proofs")?;
-    write_in(&fallback, contents)
+    write_in_named(&fallback, filename, contents)
 }
 
-/// Content-addressed write under `base/<key>/Optimization.lean`.
+/// Content-addressed write under `base/<key>/<filename>`.
 /// Identical certificates reuse the existing slot; distinct certificates never
 /// overwrite an existing file (even on hash collision or concurrent runs).
-fn write_in(base: &Path, contents: &str) -> io::Result<PathBuf> {
+fn write_in_named(base: &Path, filename: &str, contents: &str) -> io::Result<PathBuf> {
     std::fs::create_dir_all(base)?;
     let key = content_key(contents.as_bytes());
     for suffix in 0u32..10_000 {
         let slot = if suffix == 0 { base.join(&key) } else { base.join(format!("{key}-{suffix}")) };
         std::fs::create_dir_all(&slot)?;
-        let path = slot.join("Optimization.lean");
+        let path = slot.join(filename);
         if let Ok(existing) = std::fs::read(&path) {
             if existing == contents.as_bytes() {
                 return Ok(path);
             }
             continue;
         }
-        let tmp = write_exclusive_tmp(&slot, contents.as_bytes())?;
+        let tmp = write_exclusive_tmp(&slot, filename, contents.as_bytes())?;
         if link_or_create_new(&tmp, &path, contents.as_bytes(), |src, dst| std::fs::hard_link(src, dst))? {
             return Ok(path);
         }
@@ -213,9 +259,9 @@ fn link_or_create_new(
     }
 }
 
-fn write_exclusive_tmp(slot: &Path, contents: &[u8]) -> io::Result<PathBuf> {
+fn write_exclusive_tmp(slot: &Path, filename: &str, contents: &[u8]) -> io::Result<PathBuf> {
     for _ in 0..1_000 {
-        let tmp = unique_tmp(slot);
+        let tmp = unique_tmp(slot, filename);
         let mut opts = OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
@@ -238,10 +284,10 @@ fn write_exclusive_tmp(slot: &Path, contents: &[u8]) -> io::Result<PathBuf> {
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot reserve a fresh temporary Lean output file"))
 }
 
-fn unique_tmp(slot: &Path) -> PathBuf {
+fn unique_tmp(slot: &Path, filename: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    slot.join(format!("Optimization.lean.tmp.{}.{n}", std::process::id()))
+    slot.join(format!("{filename}.tmp.{}.{n}", std::process::id()))
 }
 
 /// 128-bit content hash (32 lowercase hex chars) from two independent 64-bit
@@ -337,11 +383,73 @@ mod tests {
             decoys.push(decoy);
         }
 
-        let path = write_in(root.path(), contents).expect("write_in retries past existing tmp");
+        let path = write_in_named(root.path(), "Optimization.lean", contents).expect("write_in_named retries past existing tmp");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
         for decoy in decoys {
             assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "do-not-truncate", "pre-existing temp file must not be truncated");
         }
+    }
+
+    #[test]
+    fn emit_pipeline_persists_single_and_multi_stage_certificates_deterministically() {
+        use tlx_eval::model::{AppliedReductionStage, SymmetryCertificate};
+
+        let spec = "---- MODULE PipeEmit ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x = 0\n====\n";
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        let spec_dir = tlx_testkit::TempDir::with_spec("proofs-pipeline-spec", spec, cfg);
+        let prog = tlx_sema::Program::load(&spec_dir.join("PipeEmit.tla"), &[]).unwrap();
+        let ip = tlx_eval::Interp::new(prog, tlx_front::cfg::parse_cfg(cfg).unwrap()).unwrap();
+        let model = InterpModel::new(ip).unwrap();
+        let out_dir = tlx_testkit::TempDir::new("proofs-pipeline-emit");
+
+        // 0-stage emits Optimization.lean with rule = "none".
+        let empty = ReductionPipeline::default();
+        let zero_paths = emit_pipeline(&model, Some(out_dir.path()), &empty).expect("0-stage emit");
+        assert_eq!(zero_paths.len(), 1);
+        assert_eq!(zero_paths[0].file_name().unwrap(), "Optimization.lean");
+        let zero_text = std::fs::read_to_string(&zero_paths[0]).unwrap();
+        assert!(zero_text.contains(r#"def rule : String := "none""#), "{zero_text}");
+
+        // 1-stage emits Optimization.lean preserving the exact legacy layout.
+        let mut single = ReductionPipeline::default();
+        single.push(AppliedReductionStage::new(
+            "phase-field-projection",
+            vec!["buf".into()],
+            None,
+            SymmetryCertificate::new(ProofCertKind::PhaseField, "\n-- phase cert payload\n".into()),
+        ));
+        let single_dir = tlx_testkit::TempDir::new("proofs-pipeline-single");
+        let one_paths = emit_pipeline(&model, Some(single_dir.path()), &single).expect("1-stage emit");
+        assert_eq!(one_paths.len(), 1);
+        assert_eq!(one_paths[0].file_name().unwrap(), "Optimization.lean");
+        let one_text = std::fs::read_to_string(&one_paths[0]).unwrap();
+        assert!(one_text.contains(r#"def rule : String := "phase-field-projection""#), "{one_text}");
+        assert!(one_text.contains("-- phase cert payload"), "{one_text}");
+
+        // 2-stage persists stage 0 as Optimization.lean and stage 1 as 1_<rule>.lean.
+        let mut multi = single;
+        multi.push(AppliedReductionStage::new(
+            "tau-confluence-prioritization",
+            vec!["Prep".into()],
+            None,
+            SymmetryCertificate::new(ProofCertKind::Confluence, "\n-- confluence cert payload\n".into()),
+        ));
+        let multi_dir = tlx_testkit::TempDir::new("proofs-pipeline-multi");
+        let two_paths = emit_pipeline(&model, Some(multi_dir.path()), &multi).expect("2-stage emit");
+        assert_eq!(two_paths.len(), 2);
+        assert_eq!(two_paths[0].file_name().unwrap(), "Optimization.lean");
+        assert_eq!(two_paths[1].file_name().unwrap(), "1_tau-confluence-prioritization.lean");
+        assert_ne!(two_paths[0], two_paths[1]);
+        let stage0 = std::fs::read_to_string(&two_paths[0]).unwrap();
+        let stage1 = std::fs::read_to_string(&two_paths[1]).unwrap();
+        assert!(stage0.contains(r#"def rule : String := "phase-field-projection""#), "{stage0}");
+        assert!(stage0.contains("-- phase cert payload"), "{stage0}");
+        assert!(stage1.contains(r#"def rule : String := "tau-confluence-prioritization""#), "{stage1}");
+        assert!(stage1.contains("-- confluence cert payload"), "{stage1}");
+
+        // Re-emitting the exact same pipeline deduplicates to identical paths.
+        let repeat_paths = emit_pipeline(&model, Some(multi_dir.path()), &multi).expect("idempotent re-emit");
+        assert_eq!(repeat_paths, two_paths);
     }
 
     #[test]
@@ -351,7 +459,7 @@ mod tests {
             let contents = b"-- lean certificate payload\n";
 
             // 1. Fresh destination succeeds via create_new fallback and removes tmp.
-            let tmp = write_exclusive_tmp(root.path(), contents).unwrap();
+            let tmp = write_exclusive_tmp(root.path(), "Optimization.lean", contents).unwrap();
             let dst = root.join("Optimization.lean");
             let published = link_or_create_new(&tmp, &dst, contents, |_, _| Err(io::Error::new(kind, "no hard links")))
                 .expect("fallback create_new should succeed");
@@ -365,7 +473,7 @@ mod tests {
             }
 
             // 2. Identical existing destination deduplicates without error and removes tmp.
-            let tmp2 = write_exclusive_tmp(root.path(), contents).unwrap();
+            let tmp2 = write_exclusive_tmp(root.path(), "Optimization.lean", contents).unwrap();
             let deduped = link_or_create_new(&tmp2, &dst, contents, |_, _| Err(io::Error::new(kind, "no hard links")))
                 .expect("matching-bytes dedup should succeed");
             assert!(deduped, "expected Ok(true) for matching-bytes dedup ({kind:?})");
@@ -374,7 +482,7 @@ mod tests {
 
             // 3. Distinct existing destination is never overwritten; returns Ok(false).
             let other = b"-- distinct certificate payload\n";
-            let tmp3 = write_exclusive_tmp(root.path(), other).unwrap();
+            let tmp3 = write_exclusive_tmp(root.path(), "Optimization.lean", other).unwrap();
             let collided = link_or_create_new(&tmp3, &dst, other, |_, _| Err(io::Error::new(kind, "no hard links")))
                 .expect("distinct-bytes collision should return Ok(false)");
             assert!(!collided, "expected Ok(false) on distinct existing bytes ({kind:?})");
@@ -382,7 +490,7 @@ mod tests {
             assert_eq!(std::fs::read(&dst).unwrap(), contents, "existing distinct file must never be overwritten ({kind:?})");
 
             // 4. Error from fallback create_new is propagated cleanly (missing parent -> NotFound).
-            let tmp4 = write_exclusive_tmp(root.path(), contents).unwrap();
+            let tmp4 = write_exclusive_tmp(root.path(), "Optimization.lean", contents).unwrap();
             let missing_dst = root.join("missing-dir").join("Optimization.lean");
             let err = link_or_create_new(&tmp4, &missing_dst, contents, |_, _| Err(io::Error::new(kind, "no hard links")))
                 .expect_err("create_new failure must propagate");
@@ -401,7 +509,7 @@ mod tests {
                 std::fs::create_dir(&ro_dir).unwrap();
                 std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
                 let contents = b"-- lean certificate payload\n";
-                let tmp = write_exclusive_tmp(root.path(), contents).unwrap();
+                let tmp = write_exclusive_tmp(root.path(), "Optimization.lean", contents).unwrap();
                 let dst = ro_dir.join("Optimization.lean");
                 let err = link_or_create_new(&tmp, &dst, contents, |_, _| {
                     Err(io::Error::new(io::ErrorKind::PermissionDenied, "EPERM from link(2)"))

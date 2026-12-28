@@ -203,7 +203,7 @@ fn probe_movement_with_layout_wires_real_int_scalarset_layouts() {
     // as inert, and select `Permutations(Prod)` instead of `Permutations(BigInt)`.
     let outcome = autosym::apply_reductions(&mut model, &ReductionOptions::default()).expect("no cross-check witness");
     match outcome.kind {
-        ReductionKind::Applied { projection: None, symmetry: Some(applied) } => {
+        ReductionKind::Applied { pipeline, symmetry: Some(applied) } if pipeline.primary_projection().is_none() => {
             assert_eq!(applied.group, "Permutations(Prod)");
         }
         other => panic!("expected Permutations(Prod) to win over inert BigInt, got {other:?}"),
@@ -241,7 +241,7 @@ fn product_selection_is_invariant_under_reordered_cfg_constants() {
         let mut model = load_model("ProductPerturb", PRODUCT_PERTURB_SPEC, cfg);
         let outcome = autosym::apply_reductions(&mut model, &ReductionOptions::default()).expect("no witness");
         let applied = match outcome.kind {
-            ReductionKind::Applied { projection: None, symmetry: Some(a) } => a,
+            ReductionKind::Applied { pipeline, symmetry: Some(a) } if pipeline.primary_projection().is_none() => a,
             other => panic!("expected applied symmetry, got {other:?}"),
         };
         let mut factors: Vec<String> = applied.group.split(" x ").map(str::to_owned).collect();
@@ -289,7 +289,7 @@ fn competing_equal_order_factors_are_invariant_under_reordered_cfg_constants() {
         let mut model = load_model("ProductCompeting", PRODUCT_COMPETING_SPEC, cfg);
         let outcome = autosym::apply_reductions(&mut model, &ReductionOptions::default()).expect("no witness");
         let applied = match outcome.kind {
-            ReductionKind::Applied { projection: None, symmetry: Some(a) } => a,
+            ReductionKind::Applied { pipeline, symmetry: Some(a) } if pipeline.primary_projection().is_none() => a,
             other => panic!("expected applied symmetry, got {other:?}"),
         };
         let mut factors: Vec<String> = applied.group.split(" x ").map(str::to_owned).collect();
@@ -338,7 +338,7 @@ fn subgroup_selection_is_invariant_under_reordered_cfg_constants() {
         let mut model = load_model("SubgroupPerturb", &tla, cfg);
         let outcome = autosym::apply_reductions(&mut model, &sym_only_opts).expect("no witness");
         let applied = match outcome.kind {
-            ReductionKind::Applied { projection: None, symmetry: Some(a) } => a,
+            ReductionKind::Applied { pipeline, symmetry: Some(a) } if pipeline.primary_projection().is_none() => a,
             other => panic!("expected applied subgroup symmetry, got {other:?}"),
         };
         let is_subgroup_cert = model.projection_certificate().is_some_and(|c| c.contains("GeneratedSubgroupSymmetry"));
@@ -399,7 +399,7 @@ fn projection_vs_symmetry_selection_is_invariant_under_reordered_cfg_constants()
             outcome.report.phases
         );
         match outcome.kind {
-            ReductionKind::Applied { projection: None, symmetry: Some(sym) } => {
+            ReductionKind::Applied { pipeline, symmetry: Some(sym) } if pipeline.primary_projection().is_none() => {
                 assert_eq!(sym.group, "Permutations(Actors)");
             }
             other => panic!("expected certified symmetry to beat uncomposable projection, got {other:?}"),
@@ -428,7 +428,8 @@ fn projection_vs_symmetry_selection_is_invariant_under_reordered_cfg_constants()
             outcome.report.phases
         );
         match outcome.kind {
-            ReductionKind::Applied { projection: Some(proj), symmetry: None } => {
+            ReductionKind::Applied { pipeline, symmetry: None } => {
+                let proj = pipeline.primary_projection().expect("expected phase-field-projection stage");
                 assert_eq!(proj.rule, "phase-field-projection");
             }
             other => panic!("expected phase-field-projection to beat 2-actor symmetry, got {other:?}"),
@@ -485,14 +486,15 @@ Inv == log \in Seq({0, 1})
         let mut def_model = load_model(module, tla, cfg);
         let def_out = autosym::apply_reductions(&mut def_model, &default_no_sym).expect("no witness");
         match def_out.kind {
-            ReductionKind::Applied { projection: None, symmetry: None } => {}
+            ReductionKind::Applied { pipeline, symmetry: None } if pipeline.is_empty() => {}
             other => panic!("{module}: default mode must not apply OptimizeOnly rule {rule}, got {other:?}"),
         }
 
         let mut opt_model = load_model(module, tla, cfg);
         let opt_out = autosym::apply_reductions(&mut opt_model, &full_no_sym).expect("no witness");
         match opt_out.kind {
-            ReductionKind::Applied { projection: Some(proj), symmetry: None } => {
+            ReductionKind::Applied { pipeline, symmetry: None } => {
+                let proj = pipeline.primary_projection().expect("expected projection stage");
                 assert_eq!(proj.rule, *rule, "{module}");
             }
             other => panic!("{module}: -optimize should apply {rule}, got {other:?}"),
@@ -524,7 +526,7 @@ Inv == st \in [Actors -> {0, 1}]
         race_out.report.phases
     );
     match race_out.kind {
-        ReductionKind::Applied { projection: None, symmetry: Some(sym) } => {
+        ReductionKind::Applied { pipeline, symmetry: Some(sym) } if pipeline.primary_projection().is_none() => {
             assert_eq!(sym.group, "Permutations(Actors)");
         }
         other => panic!("expected stronger Permutations(Actors) to beat uncomposable 2x erasure, got {other:?}"),
@@ -548,7 +550,8 @@ Inv == pc \in {"idle", "busy"} /\ buf \in {0, 1}
     let mut nm_opt = load_model("NoMergePhase", no_merge, nm_cfg);
     let nm_opt_out = autosym::apply_reductions(&mut nm_opt, &full_no_sym).expect("no witness");
     match nm_opt_out.kind {
-        ReductionKind::Applied { projection: Some(proj), symmetry: None } => {
+        ReductionKind::Applied { pipeline, symmetry: None } => {
+            let proj = pipeline.primary_projection().expect("expected phase-field-projection stage");
             assert_eq!(proj.rule, "phase-field-projection");
         }
         other => panic!("expected FullOptimize to certify NoMergePhase, got {other:?}"),
@@ -556,7 +559,7 @@ Inv == pc \in {"idle", "busy"} /\ buf \in {0, 1}
     let mut nm_model = load_model("NoMergePhase", no_merge, nm_cfg);
     let nm_out = autosym::apply_reductions(&mut nm_model, &default_no_sym).expect("no witness");
     match nm_out.kind {
-        ReductionKind::Applied { projection: None, symmetry: None } => {}
+        ReductionKind::Applied { pipeline, symmetry: None } if pipeline.is_empty() => {}
         other => panic!("expected DefaultSafe to decline non-merging phase-field-projection, got {other:?}"),
     }
 }

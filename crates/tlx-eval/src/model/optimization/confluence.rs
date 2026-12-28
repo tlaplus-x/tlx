@@ -8,7 +8,7 @@ use std::sync::Arc;
 use tlx_sema::hir::Expr;
 
 use super::const_oracle::InterpConstOracle;
-use super::{value_to_cfg_scalar, ProofCertKind, SymmetryCertificate};
+use super::{value_to_cfg_scalar, AppliedReductionStage, ProofCertKind, SymmetryCertificate};
 use crate::model::probe;
 use crate::model::{behavior, Behavior, FpMode, InterpModel, State};
 
@@ -16,8 +16,9 @@ impl InterpModel {
     /// Whether this model (with installed `tau_action_count > 0`) satisfies all
     /// unconstrained-safety preconditions for composed tau-confluence × symmetry.
     pub(super) fn confluence_symmetry_eligible(&self) -> bool {
-        self.live.is_empty()
-            && !self.has_view()
+        !self.compatibility
+            && self.live.is_empty()
+            && !self.has_non_identity_view()
             && !self.state_projection
             && !self.has_constraints()
             && !self.has_action_constraints()
@@ -171,8 +172,10 @@ impl InterpModel {
         self.actions = order.iter().map(|&i| opt_actions[i].take().unwrap()).collect();
         self.action_names = order.iter().map(|&i| opt_names[i].take().unwrap()).collect();
         self.tau_action_count = plan.tau_actions.len();
-        self.projection_certificate = Some((plan.cert_kind, plan.certificate.into()));
-        Some(("tau-confluence-prioritization", plan.names))
+        let names = plan.names;
+        let cert = SymmetryCertificate::new(plan.cert_kind, plan.certificate);
+        self.set_single_reduction_stage(AppliedReductionStage::new("tau-confluence-prioritization", names.clone(), None, cert));
+        Some(("tau-confluence-prioritization", names))
     }
 
     /// Bounded BFS probe verifying that at least one reachable state has both

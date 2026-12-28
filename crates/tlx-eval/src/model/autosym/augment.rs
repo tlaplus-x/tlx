@@ -166,5 +166,6 @@ pub(super) fn apply_augmented(
         notes.push(format!("not applied: {}", e.message));
         return Ok(None);
     }
+    model.set_standalone_symmetry_details(vec![group_text.clone()]);
     Ok(Some(Applied { group: group_text }))
 }

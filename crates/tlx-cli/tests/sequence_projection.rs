@@ -14,6 +14,7 @@ TypeOK == log \in Seq({0, 1})
 Safe == Len(log) < 3
 Temporal == []<>TypeOK
 Observed == log
+CustomView == <<log, Len(log)>>
 ====
 "#;
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
@@ -52,7 +53,7 @@ fn content_observations_and_conflicting_bindings_refuse_projection() {
         (SPEC.replace("log' = Append(log, tx)", "log' = Append(log, tx) /\\ log' = Append(log, 0)"), CFG.to_owned(), 0),
         (SPEC.replace("log' = Append(log, tx)", "log' = Append(log, tx) /\\ UNCHANGED log"), format!("{CFG}CHECK_DEADLOCK FALSE\n"), 0),
         (SPEC.to_owned(), format!("{CFG}ALIAS Observed\n"), 0),
-        (SPEC.to_owned(), format!("{CFG}VIEW Observed\n"), 0),
+        (SPEC.to_owned(), format!("{CFG}VIEW CustomView\n"), 0),
         (SPEC.to_owned(), format!("{CFG}PROPERTY Temporal\n"), 0),
     ] {
         let dir = tlx_testkit::TempDir::with_spec("sequence-content", &spec, &cfg);

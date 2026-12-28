@@ -23,9 +23,7 @@ mod shape;
 mod subgroup;
 
 pub use aut::{SubgroupResult, MAX_SUBGROUP_ORDER, MAX_UNIVERSE};
-pub use driver::{
-    apply_reductions, Applied, CrossCheckFailure, ProjectionApplied, ReductionKind, ReductionOptions, ReductionOutcome, ReductionReport,
-};
+pub use driver::{apply_reductions, Applied, CrossCheckFailure, ReductionKind, ReductionOptions, ReductionOutcome, ReductionReport};
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;

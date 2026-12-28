@@ -224,7 +224,7 @@ Live == <> (x = 1)
 TagInv == tag /= "idle"
 Bound == tag = "init"
 ActionBound == tag' /= "idle"
-Observed == <<x, tag>>
+Observed == <<x + 1, tag>>
 ====
 "#;
 

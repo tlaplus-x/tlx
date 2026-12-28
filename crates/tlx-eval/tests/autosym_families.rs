@@ -249,11 +249,12 @@ mod erasure_symmetry {
         let mut model = load_model("UncertDecl", tla, cfg);
         let base_distinct = explore_distinct(&model);
         let out = autosym::apply_reductions(&mut model, &ReductionOptions::default()).expect("apply_reductions");
-        let ReductionKind::Applied { projection: Some(proj), .. } = out.kind else {
+        let ReductionKind::Applied { pipeline, .. } = out.kind else {
             panic!("expected composed projection, got {:?}", out.kind);
         };
+        let proj = pipeline.primary_projection().expect("expected projection stage");
         assert_eq!(proj.rule, "unobserved-state-projection");
-        assert_eq!(proj.omitted, vec!["rec.pc"]);
+        assert_eq!(proj.details, vec!["rec.pc"]);
         let cert = model.projection_certificate().expect("expected GeneratedErasure certificate");
         assert!(cert.contains("namespace TlxOptimization.GeneratedErasure"));
         assert!(model.has_projected_symmetry());
@@ -269,11 +270,12 @@ mod erasure_symmetry {
         let cfg = "CONSTANT Server = {s1, s2, s3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
         let mut model = load_model("ErasedRecordFieldsSym", &tla_with_sym, cfg);
         let out = autosym::apply_reductions(&mut model, &ReductionOptions::default()).expect("apply_reductions");
-        let ReductionKind::Applied { projection: Some(proj), .. } = out.kind else {
+        let ReductionKind::Applied { pipeline, .. } = out.kind else {
             panic!("expected composed projection, got {:?}", out.kind);
         };
+        let proj = pipeline.primary_projection().expect("expected projection stage");
         assert_eq!(proj.rule, "unobserved-state-projection");
-        assert_eq!(proj.omitted, vec!["meta.pc", "meta.step"]);
+        assert_eq!(proj.details, vec!["meta.pc", "meta.step"]);
         let cert = model.projection_certificate().expect("expected GeneratedErasedEquivSymmetry certificate");
         assert!(cert.contains("namespace TlxOptimization.GeneratedErasedEquivSymmetry"));
         assert!(!model.needs_representative_order(), "certified GeneratedErasedEquivSymmetry does not need representative order");
@@ -301,10 +303,10 @@ mod erasure_symmetry {
         let cfg = "CONSTANTS Server = {s1, s2, s3}\n  s1 = s1\nINIT Init\nNEXT Next\nINVARIANT Inv\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
         let mut model = load_model("BrokenDecl", tla, cfg);
         let out = autosym::apply_reductions(&mut model, &ReductionOptions::default()).expect("apply_reductions");
-        let ReductionKind::Applied { projection, .. } = out.kind else {
+        let ReductionKind::Applied { pipeline, .. } = out.kind else {
             panic!("expected Applied outcome, got {:?}", out.kind);
         };
-        assert!(projection.is_none(), "broken declared SYMMETRY must revert composed erasure: {projection:?}");
+        assert!(pipeline.primary_projection().is_none(), "broken declared SYMMETRY must revert composed erasure: {pipeline:?}");
         assert!(!model.has_projected_symmetry());
     }
 

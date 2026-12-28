@@ -19,7 +19,7 @@ use super::product::{
 use super::subgroup::{certify_subgroups, CertifiedSubgroup};
 use super::{analyze, sym_group_from_candidate, Analysis, SetResult, Verdict};
 use crate::model::symcheck::{self, Bounds};
-use crate::model::{InterpModel, ProjectionMode, ReducedProbe};
+use crate::model::{InterpModel, ProjectionMode, ReducedProbe, ReductionPipeline, ViewKind};
 
 /// The time the bounded cross-check of an applied group may take.
 pub(super) const CROSS_CHECK_TIME: Duration = Duration::from_millis(20);
@@ -67,13 +67,6 @@ pub struct Applied {
     pub group: String,
 }
 
-/// An automatically certified state projection installed on the model.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProjectionApplied {
-    pub rule: &'static str,
-    pub omitted: Vec<String>,
-}
-
 /// Structured diagnostics and phase timings produced during reduction selection.
 #[derive(Clone, Debug, Default)]
 pub struct ReductionReport {
@@ -103,8 +96,9 @@ impl ReductionReport {
 pub enum ReductionKind {
     /// `-tlc` mode: no reduction applied, with an optional user-facing suggestion line.
     Suggestion(Option<String>),
-    /// Default / `-optimize` mode: any certified projection and/or symmetry installed.
-    Applied { projection: Option<ProjectionApplied>, symmetry: Option<Applied> },
+    /// Default / `-optimize` mode: composable pipeline of certified reductions
+    /// plus optional installed symmetry summary.
+    Applied { pipeline: ReductionPipeline, symmetry: Option<Applied> },
 }
 
 /// Successful outcome of [`apply_reductions`].
@@ -222,10 +216,8 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
     let unprojected =
         (proj_mode.is_some() && (!eligible_sets.is_empty() || (sym_eligible && !an.subgroups.is_empty()))).then(|| model.clone());
     let declared_unprojected = (proj_mode.is_some() && model.ip.cfg.symmetry.is_some()).then(|| model.clone());
-    let mut projection = proj_mode
-        .and_then(|mode| model.project_state_with_sym_keys(&sym_keys, mode))
-        .map(|(rule, omitted)| ProjectionApplied { rule, omitted });
-    let reusable = if projection.is_none() { precertified.take() } else { None };
+    let mut projected = proj_mode.and_then(|mode| model.project_state_with_sym_keys(&sym_keys, mode)).map(|(rule, _)| rule);
+    let reusable = if projected.is_none() { precertified.take() } else { None };
     let forced_refs: Vec<&str> = opts.forced.iter().map(String::as_str).collect();
     let sym_policy = SymApplyPolicy { off: opts.noautosymmetry, allow_orbit, fast_orbit_only, forced: &forced_refs };
 
@@ -246,7 +238,7 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
     // `.cfg` `SYMMETRY` (`applied.is_none()`), run a bounded `symcheck` sanity
     // probe if no `declared_broken` choice blocked static checking: revert to
     // the verbatim declared search if the user's `SYMMETRY` is violated.
-    if applied.is_none() && projection.is_some() && model.ip.cfg.symmetry.is_some() {
+    if applied.is_none() && projected.is_some() && model.ip.cfg.symmetry.is_some() {
         let should_probe = an.declared_broken.as_deref().is_none_or(|why| !why.contains("CHOOSE"));
         if should_probe {
             let bounds = Bounds { time: Some(CROSS_CHECK_TIME), ..Bounds::default() };
@@ -261,15 +253,14 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
                 if let Some(orig) = declared_unprojected {
                     *model = orig;
                 }
-                projection = None;
+                projected = None;
                 apply_notes.push(format!("unobserved-state-projection: not composed with declared SYMMETRY ({why})"));
             }
         }
     }
 
-    if applied.is_none() && projection.is_some() {
-        if let Some(sym_model) = unprojected {
-            let proj_rule = projection.as_ref().map_or("projection", |p| p.rule);
+    if applied.is_none() {
+        if let (Some(proj_rule), Some(sym_model)) = (projected, unprojected) {
             let mut sym_report = ReductionReport::default();
             let race_policy = SymApplyPolicy { off: false, allow_orbit, fast_orbit_only, forced: &forced_refs };
             let race = race_projection_vs_symmetry(model, sym_model, proj_rule, &an, race_policy, precertified, &mut sym_report);
@@ -277,7 +268,6 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
             match race {
                 Ok(Some((sym_model, sym_applied))) => {
                     *model = sym_model;
-                    projection = None;
                     applied = Some(sym_applied);
                     apply_notes = sym_report.stats_lines;
                 }
@@ -295,7 +285,7 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
             report.stats_lines.push(note);
         }
     }
-    Ok(ReductionOutcome { kind: ReductionKind::Applied { projection, symmetry: applied }, report })
+    Ok(ReductionOutcome { kind: ReductionKind::Applied { pipeline: model.reduction_pipeline().clone(), symmetry: applied }, report })
 }
 
 fn record_analysis_lines(an: &Analysis, lines: &mut Vec<String>) {
@@ -317,7 +307,7 @@ fn tlc_suggestion(model: &InterpModel, an: &Analysis, precertified: Option<&Prec
     // state: only a full-retention tuple is a bijection. An omitting tuple's
     // certified composition is a default-mode reduction, not advice to
     // declare the group, so it gets no suggestion.
-    if model.has_view() && !model.view_retains_all() {
+    if model.has_non_identity_view() {
         return None;
     }
     let cert_group = if model.live.is_empty() {
@@ -564,9 +554,7 @@ fn apply_symmetry(
         Some(Precertified::Subgroup(sub)) => (None, Some(sub)),
         None => (None, None),
     };
-    let subgroups_allowed = has_subgroups
-        && !model.has_automatic_projection()
-        && (!model.has_view() || model.view_retains_all() || model.tuple_view_vars().is_some());
+    let subgroups_allowed = has_subgroups && !model.has_automatic_projection() && !matches!(model.classify_view(), ViewKind::Custom);
     let max_full_order = eligible.iter().fold(1u128, |o, s| o.saturating_mul(s.group_order()));
 
     let mut pending_notes = Vec::new();
@@ -632,6 +620,9 @@ fn apply_symmetry(
             return Ok(None);
         }
     }
+    let prior_stage = (model.has_automatic_projection() || model.tau_action_count() > 0)
+        .then(|| model.reduction_pipeline().primary_stage().cloned())
+        .flatten();
     if let Err(e) = model.apply_symmetry_with_layout(gens, var_layouts) {
         notes.push(format!("not applied: {}", e.message));
         return Ok(None);
@@ -640,10 +631,14 @@ fn apply_symmetry(
     // by the orbit of the projected value (the composed certificate's key)
     // instead of a whole-state least representative, which would refine the
     // certified quotient and could lose counterexample replay.
-    if model.tuple_view_vars().is_some() && !model.view_retains_all() {
+    if matches!(model.classify_view(), ViewKind::OmittingTuple(_)) {
         model.install_view_projection();
     }
-    model.record_symmetry_certificate(certificate);
+    if let Some(stage) = prior_stage {
+        model.record_composed_symmetry_stage(stage, certificate);
+    } else {
+        model.record_symmetry_stage(vec![text.clone()], certificate);
+    }
     Ok(Some(Applied { group: text }))
 }
 
@@ -700,7 +695,7 @@ fn promote_certified_choices(
     // subgroup certification when it satisfies the default-mode fast-orbit
     // guard (or `-optimize` is active), threading `CertifiedSubgroup` through
     // `Precertified` so `apply_symmetry` does not re-run it.
-    if !an.subgroups.is_empty() && (!model.has_view() || model.view_retains_all() || model.tuple_view_vars().is_some()) {
+    if !an.subgroups.is_empty() && !matches!(model.classify_view(), ViewKind::Custom) {
         let base_order = eligible_proven(an).iter().fold(1u128, |o, s| o.saturating_mul(s.group_order()));
         if let Some(sub) = certify_subgroups(model, &trial.subgroups, &eligible, base_order, true) {
             if orbit_group_allowed(&sub.gens, &sub.certificate, fast_orbit_only) {
@@ -735,21 +730,27 @@ fn not_applicable_with(model: &InterpModel, an: &Analysis, allow_declared: bool)
     if !allow_declared && (model.has_symmetry() || model.ip.cfg.symmetry.is_some()) {
         return Some("the cfg declares a SYMMETRY".into());
     }
-    if model.has_view() && !model.has_automatic_projection() {
+    if !model.has_automatic_projection() {
         // A declared tuple `VIEW` that is a permutation of the state variables
         // is a bijection on states, and one that omits variables composes with
         // certified erasure; both are certified below. Under a declared `.cfg`
         // `SYMMETRY`, only a full-retention bijective tuple `VIEW` is eligible
         // for certification; any other view keeps the original search.
-        if model.ip.cfg.symmetry.is_some() {
-            if !model.view_retains_all() {
+        match model.classify_view() {
+            ViewKind::None | ViewKind::IdentityTuple(_) => {}
+            ViewKind::OmittingTuple(_) if model.ip.cfg.symmetry.is_some() => {
                 return Some("the cfg has a non-bijective VIEW".into());
             }
-        } else if model.tuple_view_vars().is_none() {
-            return Some("the cfg VIEW is not a tuple of distinct state variables".into());
+            ViewKind::OmittingTuple(_) => {}
+            ViewKind::Custom if model.ip.cfg.symmetry.is_some() => {
+                return Some("the cfg has a non-bijective VIEW".into());
+            }
+            ViewKind::Custom => {
+                return Some("the cfg VIEW is not a tuple of distinct state variables".into());
+            }
         }
     }
-    if !model.live.is_empty() && model.has_view() && !model.view_retains_all() {
+    if !model.live.is_empty() && model.has_non_identity_view() {
         return Some("the cfg VIEW omits state variables (not supported for temporal symmetry)".into());
     }
     if let Some(e) = an.effects.first() {

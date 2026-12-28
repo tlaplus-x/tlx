@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tlx_sema::optimize::SymGroupKind;
 use tlx_value::SymAtom;
 
-use super::{behavior, Behavior, InterpModel, SymmetryCertificate};
+use super::{behavior, AppliedReductionStage, Behavior, InterpModel, SymmetryCertificate};
 
 impl InterpModel {
     /// Collect every string atom moved by `self.group` plus `extra_keys`, so
@@ -53,8 +53,9 @@ impl InterpModel {
         sym_keys: &BTreeSet<Arc<str>>,
     ) -> Option<(&'static str, Vec<String>)> {
         let cfg = &self.ip.cfg;
-        if !self.live.is_empty()
-            || self.has_view()
+        if self.compatibility
+            || !self.live.is_empty()
+            || self.has_non_identity_view()
             || !self.possible.is_empty()
             || !self.postconditions.is_empty()
             || self.alias.is_some()
@@ -71,13 +72,19 @@ impl InterpModel {
         let avoid_str_keys = self.moved_str_keys(sym_keys);
         let projection =
             tlx_sema::optimize::unobserved_projection_with_spec_avoiding(&self.ip.prog, cfg, &self.init, &next, spec, &avoid_str_keys)?;
-        self.projection_certificate = Some((projection.certificate.kind, projection.certificate.lean.into()));
+        let fields = projection.fields;
+        self.set_single_reduction_stage(AppliedReductionStage::new(
+            "unobserved-state-projection",
+            fields.clone(),
+            None,
+            projection.certificate,
+        ));
         self.mathematical_counter_arithmetic = false;
         self.ordered_projection = None;
         self.view = Some(projection.view);
         self.state_projection = true;
         self.install_view_projection();
-        Some(("unobserved-state-projection", projection.fields))
+        Some(("unobserved-state-projection", fields))
     }
 
     /// Certify `combined` (declared `.cfg` `SYMMETRY` factors plus optional
