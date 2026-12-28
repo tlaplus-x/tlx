@@ -5,7 +5,7 @@ use std::fmt::Write;
 use tlx_layout::layout::bitset_universe;
 use tlx_layout::Shape;
 
-use super::{no, temp, CGen, R};
+use super::{no, temp, CGen, CI64, R};
 use crate::inplace::Plan;
 use crate::ir::*;
 
@@ -192,9 +192,10 @@ impl CGen<'_> {
                         (Ty::Int, Shape::Int { lo, hi }) => {
                             let k = self.fresh();
                             let v = self.expr(value)?;
+                            let (lo, hi) = (CI64(lo), CI64(hi));
                             writeln!(
                                 out,
-                                "{pad}{{ int64_t v{k} = {v}; if (v{k} < {lo}LL || v{k} > {hi}LL) return TLX_ERR; tlx_bset(s1, {}, {}, {}, (uint64_t)(v{k} - ({lo}LL))); }}",
+                                "{pad}{{ int64_t v{k} = {v}; if (v{k} < {lo} || v{k} > {hi}) return TLX_ERR; tlx_bset(s1, {}, {}, {}, (uint64_t)v{k} - (uint64_t){lo}); }}",
                                 pos.word, pos.shift, pos.bits
                             )
                             .unwrap();
@@ -455,7 +456,10 @@ impl CGen<'_> {
         }
         if let ExprKind::IntRange(lo, hi) = &*set.kind {
             let (lo, hi) = (self.int_expr(lo)?, self.int_expr(hi)?);
-            return Ok(format!("{pad}for (int64_t {t} = {lo}, {t}_hi = {hi}; {t} <= {t}_hi; {t}++) {{\n{body}{pad}}}\n"));
+            let k = self.fresh();
+            return Ok(format!(
+                "{pad}{{ int64_t rlo{k} = {lo}, rhi{k} = {hi};\n{pad}if (rlo{k} <= rhi{k}) for (int64_t {t} = rlo{k}; ; {t}++) {{\n{body}{pad}  if ({t} == rhi{k}) break;\n{pad}}} }}\n"
+            ));
         }
         if let ExprKind::Subsets { set: x, min_card, max_card } = &*set.kind {
             // Ranks of the elements, then each k-combination of them in

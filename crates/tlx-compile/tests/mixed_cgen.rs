@@ -359,3 +359,334 @@ Inv == (CHOOSE s \in SUBSET (1..31) : x \in s) = {x}"#,
         lib.plan.regions.len()
     );
 }
+
+fn compile_ir_c(
+    typing: &tlx_compile::types::Typing,
+    init: Option<&tlx_compile::ir::ActionFn>,
+    actions: &[Option<tlx_compile::ir::ActionFn>],
+    invs: &[tlx_compile::ir::PredFn],
+    tag: &str,
+) -> (String, NativeLib) {
+    let verified = tlx_compile::verify::Program::new(typing, init, actions, invs, &[]).expect("verified IR");
+    let plan = tlx_compile::native_plan::build_plan(&verified, None, None);
+    let act_names: Vec<String> = (0..actions.len()).map(|i| format!("A{i}")).collect();
+    let inv_names: Vec<String> = invs.iter().map(|p| p.name.to_string()).collect();
+    let src = tlx_compile::cgen::CGen::new(&verified).library(&plan, &act_names, &inv_names).expect("C codegen succeeds");
+    assert!(!src.contains("9223372036854775808LL"), "raw unsigned-promoted i64::MIN literal emitted:\n{src}");
+    let dir = tlx_testkit::TempDir::new(tag);
+    let opts = BuildOptions { cache_dir: dir.path().to_path_buf(), ..Default::default() };
+    let path = tlx_native::build::build(&src, &opts).expect("generated C compiles cleanly under -O2");
+    // SAFETY: `src` is `CGen` output from verified IR with no regions or refops;
+    // the test compiler and cache directory are trusted.
+    let lib = unsafe { NativeLib::load(&path) }.expect("native library loads");
+    (src, lib)
+}
+
+fn ir_int(v: i64) -> tlx_compile::ir::Expr {
+    tlx_compile::ir::Expr::new(tlx_compile::ir::Ty::Int, tlx_compile::ir::ExprKind::Const(tlx_value::Value::Int(v)))
+}
+
+fn ir_var_int(typing: &tlx_compile::types::Typing, var: u32) -> tlx_compile::ir::Expr {
+    use tlx_compile::ir::{Expr, ExprKind, Ty};
+    let sid = typing.var_sid[var as usize];
+    Expr::new(Ty::Int, ExprKind::Convert(Expr::new(Ty::Enc(sid), ExprKind::Var(var))))
+}
+
+#[test]
+fn unbounded_int_decode_encode_and_packed_min_bounds() {
+    use tlx_compile::ir::{ActionFn, CmpOp, Expr, ExprKind, PredFn, Stmt, Ty};
+    use tlx_layout::{Layout, Shape};
+    use tlx_native::native::OK;
+    use tlx_value::Value;
+
+    let wide = Shape::Int { lo: i64::MIN, hi: i64::MAX };
+    let packed_min = Shape::Int { lo: i64::MIN, hi: i64::MIN + 3 };
+    let layout = Arc::new(Layout::new(vec![wide, packed_min]));
+    let typing = tlx_compile::types::Typing::new(layout.clone());
+
+    let x = ir_var_int(&typing, 0);
+    let p = ir_var_int(&typing, 1);
+    let inv0 = PredFn {
+        name: "InUnit".into(),
+        temps: vec![],
+        body: Expr::new(
+            Ty::Bool,
+            ExprKind::And(vec![
+                Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, x.clone(), ir_int(-1))),
+                Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, x.clone(), ir_int(1))),
+            ]),
+        ),
+    };
+    let inv1 = PredFn { name: "PackedEq".into(), temps: vec![], body: Expr::new(Ty::Bool, ExprKind::Eq(p.clone(), ir_int(i64::MIN + 2))) };
+    let act0 = ActionFn {
+        name: "Copy".into(),
+        params: vec![],
+        temps: vec![],
+        body: Stmt::Assign { var: 0, value: x, body: Box::new(Stmt::Assign { var: 1, value: p, body: Box::new(Stmt::Emit) }) },
+    };
+
+    let (src, lib) = compile_ir_c(&typing, None, &[Some(act0)], &[inv0, inv1], "cgen-i64-encode-decode");
+    assert!(src.contains("+ (uint64_t)INT64_MIN"), "expected unbounded i64::MIN decode in generated C");
+
+    for (xv, pv, want_unit, want_packed) in [
+        (0, i64::MIN + 2, 1, 1),
+        (-1, i64::MIN, 1, 0),
+        (1, i64::MIN + 3, 1, 0),
+        (-2, i64::MIN + 1, 0, 0),
+        (i64::MIN, i64::MIN + 2, 0, 1),
+        (i64::MAX, i64::MIN, 0, 0),
+    ] {
+        let mut s = vec![0u64; layout.words];
+        layout.encode_state(&[Value::Int(xv), Value::Int(pv)], &mut s).unwrap();
+        assert_eq!(lib.invariant_raw(&s, 0), want_unit, "InUnit({xv})");
+        assert_eq!(lib.invariant_raw(&s, 1), want_packed, "PackedEq({pv})");
+
+        let mut out = Vec::new();
+        let res = lib.next_flat(&s, 0, &mut out);
+        assert_eq!((res.rc, res.states), (OK, 1), "round-trip ({xv}, {pv})");
+        assert_eq!(layout.decode_state(&out), vec![Value::Int(xv), Value::Int(pv)]);
+    }
+}
+
+#[test]
+fn union_field_int_decodes_unbounded_i64_arm_without_ub() {
+    use tlx_compile::ir::{CmpOp, Expr, ExprKind, FieldLoc, PredFn, Ty};
+    use tlx_layout::{Layout, Shape};
+    use tlx_value::Value;
+
+    let u_shape = Shape::Union(Arc::from([Shape::Int { lo: i64::MIN, hi: i64::MAX }, Shape::Bool]));
+    let layout = Arc::new(Layout::new(vec![u_shape]));
+    let typing = tlx_compile::types::Typing::new(layout.clone());
+    let u_var = Expr::new(Ty::Enc(typing.var_sid[0]), ExprKind::Var(0));
+    let extracted =
+        Expr::new(Ty::Int, ExprKind::UnionFieldInt { base: u_var, entries: Arc::from([Some((FieldLoc::Words(0), i64::MIN)), None]) });
+    let inv_ge_neg1 = PredFn {
+        name: "GeNeg1".into(),
+        temps: vec![],
+        body: Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, extracted.clone(), ir_int(-1))),
+    };
+    let inv_eq_min = PredFn { name: "EqMin".into(), temps: vec![], body: Expr::new(Ty::Bool, ExprKind::Eq(extracted, ir_int(i64::MIN))) };
+
+    let (_, lib) = compile_ir_c(&typing, None, &[], &[inv_ge_neg1, inv_eq_min], "cgen-union-field-int");
+    for (v, want_ge, want_min) in [(0i64, 1, 0), (-1, 1, 0), (-2, 0, 0), (i64::MIN, 0, 1), (i64::MAX, 1, 0)] {
+        let mut s = vec![0u64; layout.words];
+        layout.encode_state(&[Value::Int(v)], &mut s).unwrap();
+        assert_eq!(lib.invariant_raw(&s, 0), want_ge, "UnionFieldInt({v}) >= -1");
+        assert_eq!(lib.invariant_raw(&s, 1), want_min, "UnionFieldInt({v}) == i64::MIN");
+    }
+}
+
+#[test]
+fn slot_or_handles_extreme_negative_wide_and_empty_bounds() {
+    use tlx_compile::ir::{Expr, ExprKind, IndexMap, PredFn, SlotLayout, Ty};
+    use tlx_layout::{Layout, Shape};
+    use tlx_native::native::ERR;
+    use tlx_value::Value;
+
+    let wide = Shape::Int { lo: i64::MIN, hi: i64::MAX };
+    let tup = Shape::Tuple(Arc::from([wide.clone(), wide.clone(), wide.clone()]));
+    let layout = Arc::new(Layout::new(vec![tup, wide]));
+    let typing = tlx_compile::types::Typing::new(layout.clone());
+
+    let f_var = Expr::new(Ty::Enc(typing.var_sid[0]), ExprKind::Var(0));
+    let k_var = ir_var_int(&typing, 1);
+    let wide_sid = typing.var_sid[1];
+
+    let strict_eq = |name: &str, lo: i64, n: u32, want: i64| PredFn {
+        name: name.into(),
+        temps: vec![],
+        body: Expr::new(
+            Ty::Bool,
+            ExprKind::Eq(
+                Expr::new(
+                    Ty::Int,
+                    ExprKind::Convert(Expr::new(
+                        Ty::Enc(wide_sid),
+                        ExprKind::Index {
+                            base: f_var.clone(),
+                            arg: k_var.clone(),
+                            map: IndexMap::IntRange { lo, n },
+                            slot: SlotLayout::Words(1),
+                        },
+                    )),
+                ),
+                ir_int(want),
+            ),
+        ),
+    };
+    let except_eq = |name: &str, lo: i64, n: u32| PredFn {
+        name: name.into(),
+        temps: vec![],
+        body: Expr::new(
+            Ty::Bool,
+            ExprKind::Eq(
+                Expr::new(
+                    Ty::Enc(typing.var_sid[0]),
+                    ExprKind::ExceptIndex {
+                        base: f_var.clone(),
+                        arg: k_var.clone(),
+                        map: IndexMap::IntRange { lo, n },
+                        slot: SlotLayout::Words(1),
+                        value: Expr::new(Ty::Enc(wide_sid), ExprKind::Convert(ir_int(99))),
+                    },
+                ),
+                f_var.clone(),
+            ),
+        ),
+    };
+
+    let invs = vec![
+        strict_eq("StrictMin", i64::MIN, 3, 42),
+        except_eq("ExceptMin", i64::MIN, 3),
+        strict_eq("StrictHi", i64::MAX - 3, 3, 42),
+        strict_eq("EmptyStrict", i64::MIN, 0, 0),
+        except_eq("EmptyFallback", i64::MIN, 0),
+    ];
+    let (_, lib) = compile_ir_c(&typing, None, &[], &invs, "cgen-slot-or-bounds");
+
+    let tup_val = Value::Tuple(Arc::from([Value::Int(42), Value::Int(7), Value::Int(42)]));
+    let encode_k = |k: i64| {
+        let mut s = vec![0u64; layout.words];
+        layout.encode_state(&[tup_val.clone(), Value::Int(k)], &mut s).unwrap();
+        s
+    };
+
+    assert_eq!(lib.invariant_raw(&encode_k(i64::MIN), 0), 1);
+    assert_eq!(lib.invariant_raw(&encode_k(i64::MIN + 1), 0), 0);
+    assert_eq!(lib.invariant_raw(&encode_k(i64::MIN + 2), 0), 1);
+    for oob in [i64::MIN + 3, -1, 0, 1, i64::MAX] {
+        assert_eq!(lib.invariant_raw(&encode_k(oob), 0), ERR, "StrictMin OOB({oob})");
+        assert_eq!(lib.invariant_raw(&encode_k(oob), 1), 1, "ExceptMin OOB({oob})");
+    }
+    assert_eq!(lib.invariant_raw(&encode_k(i64::MIN), 1), 0);
+
+    assert_eq!(lib.invariant_raw(&encode_k(i64::MAX - 3), 2), 1);
+    assert_eq!(lib.invariant_raw(&encode_k(i64::MAX - 2), 2), 0);
+    assert_eq!(lib.invariant_raw(&encode_k(i64::MAX - 1), 2), 1);
+    for oob in [i64::MIN, -1, 0, i64::MAX - 4, i64::MAX] {
+        assert_eq!(lib.invariant_raw(&encode_k(oob), 2), ERR, "StrictHi OOB({oob})");
+    }
+
+    assert_eq!(lib.invariant_raw(&encode_k(i64::MIN), 3), ERR);
+    assert_eq!(lib.invariant_raw(&encode_k(i64::MIN), 4), 1);
+}
+
+#[test]
+fn int_range_loop_terminates_at_i64_max_and_i64_min() {
+    use tlx_compile::ir::{CmpOp, Expr, ExprKind, PredFn, Ty};
+    use tlx_layout::{Layout, Shape};
+    use tlx_value::Value;
+
+    let wide = Shape::Int { lo: i64::MIN, hi: i64::MAX };
+    let layout = Arc::new(Layout::new(vec![wide.clone(), wide]));
+    let typing = tlx_compile::types::Typing::new(layout.clone());
+    let (lo, hi) = (ir_var_int(&typing, 0), ir_var_int(&typing, 1));
+
+    let inv_has_hi = PredFn {
+        name: "HasHi".into(),
+        temps: vec![Ty::Int],
+        body: Expr::new(
+            Ty::Bool,
+            ExprKind::Exists {
+                bind: 0,
+                set: Expr::new(Ty::Int, ExprKind::IntRange(lo.clone(), hi.clone())),
+                body: Expr::new(Ty::Bool, ExprKind::Eq(Expr::new(Ty::Int, ExprKind::Temp(0)), hi.clone())),
+            },
+        ),
+    };
+    let inv_all_in = PredFn {
+        name: "AllIn".into(),
+        temps: vec![Ty::Int],
+        body: Expr::new(
+            Ty::Bool,
+            ExprKind::Forall {
+                bind: 0,
+                set: Expr::new(Ty::Int, ExprKind::IntRange(lo.clone(), hi.clone())),
+                body: Expr::new(
+                    Ty::Bool,
+                    ExprKind::And(vec![
+                        Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Ge, Expr::new(Ty::Int, ExprKind::Temp(0)), lo)),
+                        Expr::new(Ty::Bool, ExprKind::IntCmp(CmpOp::Le, Expr::new(Ty::Int, ExprKind::Temp(0)), hi)),
+                    ]),
+                ),
+            },
+        ),
+    };
+
+    let (_, lib) = compile_ir_c(&typing, None, &[], &[inv_has_hi, inv_all_in], "cgen-intrange-i64-max");
+    for (a, b, want_exists) in [
+        (i64::MAX, i64::MAX, 1),
+        (i64::MAX - 2, i64::MAX, 1),
+        (i64::MIN, i64::MIN, 1),
+        (i64::MIN, i64::MIN + 2, 1),
+        (i64::MAX, i64::MIN, 0),
+        (i32::MAX as i64 - 1, i32::MAX as i64, 1),
+    ] {
+        let mut s = vec![0u64; layout.words];
+        layout.encode_state(&[Value::Int(a), Value::Int(b)], &mut s).unwrap();
+        assert_eq!(lib.invariant_raw(&s, 0), want_exists, "Exists in {a}..{b}");
+        assert_eq!(lib.invariant_raw(&s, 1), 1, "Forall in {a}..{b}");
+    }
+}
+
+#[test]
+fn runtime_arith_helpers_reject_i64_overflows_without_ub() {
+    use tlx_compile::ir::{Expr, ExprKind, IntOp, PredFn, Ty};
+    use tlx_layout::{Layout, Shape};
+    use tlx_native::native::ERR;
+    use tlx_value::Value;
+
+    let wide = Shape::Int { lo: i64::MIN, hi: i64::MAX };
+    let layout = Arc::new(Layout::new(vec![wide.clone(), wide.clone(), wide]));
+    let typing = tlx_compile::types::Typing::new(layout.clone());
+    let (a, b, exp) = (ir_var_int(&typing, 0), ir_var_int(&typing, 1), ir_var_int(&typing, 2));
+
+    let mk_bin = |name: &str, op: IntOp| PredFn {
+        name: name.into(),
+        temps: vec![],
+        body: Expr::new(Ty::Bool, ExprKind::Eq(Expr::new(Ty::Int, ExprKind::IntBin(op, a.clone(), b.clone())), exp.clone())),
+    };
+    let invs = vec![
+        mk_bin("Add", IntOp::Add),
+        mk_bin("Sub", IntOp::Sub),
+        mk_bin("Mul", IntOp::Mul),
+        mk_bin("DivF", IntOp::DivFloor),
+        mk_bin("Pow", IntOp::Pow),
+        mk_bin("Mod", IntOp::Mod),
+        PredFn { name: "Neg".into(), temps: vec![], body: Expr::new(Ty::Bool, ExprKind::Eq(Expr::new(Ty::Int, ExprKind::Neg(a)), exp)) },
+    ];
+    let (_, lib) = compile_ir_c(&typing, None, &[], &invs, "cgen-arith-overflow");
+    let run = |idx: u32, x: i64, y: i64, e: i64| {
+        let mut s = vec![0u64; layout.words];
+        layout.encode_state(&[Value::Int(x), Value::Int(y), Value::Int(e)], &mut s).unwrap();
+        lib.invariant_raw(&s, idx)
+    };
+
+    assert_eq!(run(0, i64::MAX, 1, 0), ERR);
+    assert_eq!(run(0, i64::MIN, -1, 0), ERR);
+    assert_eq!(run(0, i64::MAX, i64::MIN, -1), 1);
+    assert_eq!(run(0, i32::MAX as i64, 1, 0), ERR);
+
+    assert_eq!(run(1, i64::MIN, 1, 0), ERR);
+    assert_eq!(run(1, 0, i64::MIN, 0), ERR);
+    assert_eq!(run(1, i64::MIN, i64::MIN, 0), 1);
+
+    assert_eq!(run(2, i64::MAX, 2, 0), ERR);
+    assert_eq!(run(2, i64::MIN, -1, 0), ERR);
+    assert_eq!(run(2, i64::MIN, 0, 0), 1);
+    assert_eq!(run(2, i32::MAX as i64, 2, 0), ERR);
+
+    assert_eq!(run(3, i64::MIN, -1, 0), ERR);
+    assert_eq!(run(3, i32::MIN as i64, -1, 0), ERR);
+    assert_eq!(run(3, i64::MIN, i64::MIN, 1), 1);
+
+    assert_eq!(run(4, i64::MAX, 1, 0), ERR);
+    assert_eq!(run(4, -2, 31, i32::MIN as i64), 1);
+    assert_eq!(run(4, 2, 31, 0), ERR);
+
+    assert_eq!(run(5, i64::MIN, 3, 1), 1);
+
+    assert_eq!(run(6, i64::MIN, 0, 0), ERR);
+    assert_eq!(run(6, i32::MIN as i64, 0, 0), ERR);
+    assert_eq!(run(6, -7, 0, 7), 1);
+}

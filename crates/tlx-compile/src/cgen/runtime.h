@@ -1,9 +1,9 @@
 #define TLX_I32(v) ((v) >= -2147483648LL && (v) <= 2147483647LL)
-static inline int tlx_add(int64_t a, int64_t b, int64_t *r) { *r = a + b; return TLX_I32(*r); }
-static inline int tlx_sub(int64_t a, int64_t b, int64_t *r) { *r = a - b; return TLX_I32(*r); }
-static inline int tlx_mul(int64_t a, int64_t b, int64_t *r) { *r = a * b; return TLX_I32(*r); }
+static inline int tlx_add(int64_t a, int64_t b, int64_t *r) { return !__builtin_add_overflow(a, b, r) && TLX_I32(*r); }
+static inline int tlx_sub(int64_t a, int64_t b, int64_t *r) { return !__builtin_sub_overflow(a, b, r) && TLX_I32(*r); }
+static inline int tlx_mul(int64_t a, int64_t b, int64_t *r) { return !__builtin_mul_overflow(a, b, r) && TLX_I32(*r); }
 static inline int tlx_divf(int64_t a, int64_t b, int64_t *r) {
-  if (b == 0) return 0;
+  if (b == 0 || (a == INT64_MIN && b == -1)) return 0;
   int64_t q = a / b; if ((a % b != 0) && ((a < 0) != (b < 0))) q--; *r = q; return TLX_I32(q);
 }
 static inline int tlx_divn(int64_t a, int64_t b, int64_t *r) {
@@ -22,7 +22,7 @@ static inline int tlx_pow(int64_t a, int64_t b, int64_t *r) {
   if (a == 0 || a == 1) { *r = a; return 1; }
   if (a == -1) { *r = (b % 2 == 0) ? 1 : -1; return 1; }
   int64_t x = 1; /* |a| >= 2: overflows within 32 steps */
-  for (int64_t i = 0; i < b; i++) { x *= a; if (x < INT32_MIN || x > INT32_MAX) return 0; }
+  for (int64_t i = 0; i < b; i++) { if (__builtin_mul_overflow(x, a, &x) || !TLX_I32(x)) return 0; }
   *r = x; return 1;
 }
 static inline int tlx_gcd(int64_t a, int64_t b, int64_t *r) {

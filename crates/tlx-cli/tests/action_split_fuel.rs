@@ -25,8 +25,12 @@ const MODES: &[(&str, &[&str], &[(&str, &str)])] = &[
 ];
 
 fn run_check(dir: &Path, extra_args: &[&str], args: &[&str], envs: &[(&str, &str)]) -> Run {
+    run_check_with_timeout(dir, extra_args, args, envs, Duration::from_secs(15))
+}
+
+fn run_check_with_timeout(dir: &Path, extra_args: &[&str], args: &[&str], envs: &[(&str, &str)], timeout: Duration) -> Run {
     let mut cmd = tlx_testkit::tlx_default!();
-    cmd.check("M.tla").args(extra_args).args(args).envs(envs.iter().copied()).dir(dir).timeout(Duration::from_secs(15));
+    cmd.check("M.tla").args(extra_args).args(args).envs(envs.iter().copied()).dir(dir).timeout(timeout);
     cmd.run()
 }
 
@@ -340,19 +344,21 @@ InvOk == y <= 500
 
 /// All 5 rows of upstream large constant-`\E` split scaling (`1..40000`,
 /// `1..200 \X 1..200`, dynamic `1..(40000 + x)`, `y' \in 1..40000`, `1..4000`)
-/// must complete quickly (`< 5 s`) and agree with `-tlc -interp` across
-/// closure (`TLX_NO_NATIVE=1`), Cranelift JIT (`TLX_JIT=only`), and C
-/// (`TLX_JIT=0 TLX_NATIVE_SYNC=1`).
+/// must complete quickly (`< 5 s` for interp/closure/JIT; `< 30 s` for cold
+/// synchronous `clang -O2` C builds under parallel CI contention, plus the
+/// deterministic `(1 templates)` check on split rows) and agree with
+/// `-tlc -interp` across closure (`TLX_NO_NATIVE=1`), Cranelift JIT
+/// (`TLX_JIT=only`), and C (`TLX_JIT=0 TLX_NATIVE_SYNC=1`).
 #[test]
 fn large_const_exists_action_templates_all_rows_and_backends() {
     use std::time::Instant;
 
-    let rows: &[(&str, &str)] = &[
-        ("row1_1_40000", r"\E p \in 1..40000 : x < 2 /\ y' = p /\ x' = x + 1"),
-        ("row2_200x200", r"\E a \in 1..200, b \in 1..200 : x < 2 /\ y' = a * 200 + b /\ x' = x + 1"),
-        ("row3_dynamic_bound", r"\E p \in 1..(40000 + x) : x < 2 /\ y' = p /\ x' = x + 1"),
-        ("row4_prime_in", r"x < 2 /\ y' \in 1..40000 /\ x' = x + 1"),
-        ("row5_1_4000", r"\E p \in 1..4000 : x < 2 /\ y' = p /\ x' = x + 1"),
+    let rows: &[(&str, &str, bool)] = &[
+        ("row1_1_40000", r"\E p \in 1..40000 : x < 2 /\ y' = p /\ x' = x + 1", true),
+        ("row2_200x200", r"\E a \in 1..200, b \in 1..200 : x < 2 /\ y' = a * 200 + b /\ x' = x + 1", true),
+        ("row3_dynamic_bound", r"\E p \in 1..(40000 + x) : x < 2 /\ y' = p /\ x' = x + 1", false),
+        ("row4_prime_in", r"x < 2 /\ y' \in 1..40000 /\ x' = x + 1", false),
+        ("row5_1_4000", r"\E p \in 1..4000 : x < 2 /\ y' = p /\ x' = x + 1", true),
     ];
     let modes: &[(&str, &[&str], &[(&str, &str)])] = &[
         ("tlc-interp", &["-tlc", "-interp"], &[]),
@@ -361,7 +367,7 @@ fn large_const_exists_action_templates_all_rows_and_backends() {
         ("tlc-c", &["-tlc", "-compile"], &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1")]),
     ];
 
-    for &(label, next_body) in rows {
+    for &(label, next_body, expect_single_template) in rows {
         let tla = format!(
             "\
 ---- MODULE M ----
@@ -375,15 +381,21 @@ Inv == y = 0
         );
         let dir = tlx_testkit::TempDir::with_spec(&format!("tpl-{label}"), &tla, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
         for &(mode, args, envs) in modes {
+            let budget = if mode == "tlc-c" { Duration::from_secs(30) } else { Duration::from_secs(5) };
+            let timeout = if mode == "tlc-c" { Duration::from_secs(35) } else { Duration::from_secs(15) };
             let t0 = Instant::now();
-            let out = run_check(&dir, &["-deadlock"], args, envs);
+            let out = run_check_with_timeout(&dir, &["-deadlock"], args, envs, timeout);
             let elapsed = t0.elapsed();
             assert_eq!(out.code, 12, "{label} ({mode}): expected exit 12\n{}", out.text());
             assert!(out.text().contains("Invariant Inv is violated."), "{label} ({mode}): missing violation\n{}", out.text());
+            if expect_single_template && matches!(mode, "tlc-c" | "tlc-jit") {
+                assert!(out.text().contains("(1 templates)"), "{label} ({mode}): expected single parameterized template\n{}", out.text());
+            }
             assert!(
-                elapsed < Duration::from_secs(5),
-                "{label} ({mode}) took {:.2}s (expected < 5s)\n{}",
+                elapsed < budget,
+                "{label} ({mode}) took {:.2}s (expected < {}s)\n{}",
                 elapsed.as_secs_f64(),
+                budget.as_secs(),
                 out.text()
             );
         }
