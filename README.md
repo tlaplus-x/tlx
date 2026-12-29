@@ -38,59 +38,9 @@ Core design and architecture:
 [docs/reductions.md](docs/reductions.md) explain these mechanisms and the guarded interpreter
 fallback.
 
-The current `SA5.4XLARGE32` benchmark store publishes **both** warm-cache steady-state and
-out-of-the-box **cold-cache** (empty `TLX_CACHE` on every timed run, zero warm-ups) results measured
-at the same revision (`ff535c76`) against TLC. Across the **192 paired corpus configurations**
-(**167** from [tlaplus/Examples](https://github.com/tlaplus/Examples) plus **25** repository-local
-`bench/*` configurations, including 22 reduced `bench/Repr*` fixtures), `tlx` achieves **14.71× warm
-/ 13.21× cold median wall-time speedup and 5.08× median peak-memory reduction over TLC at 1 worker**
-(and **13.33× warm / 12.09× cold wall, 3.71× peak RSS at 16 workers**), and across **26 paired
-industrial specifications**, **10.94× warm / 9.81× cold wall and 7.59× peak RSS at 1 worker** (and
-**10.47× warm / 9.49× cold wall, 5.80× peak RSS at 16 workers**):
-
-| Cohort (`SA5.4XLARGE32`) | Workers | Warm-cache `default` (paired / full summary) | Cold-cache `default` (paired / full summary) | Exact-state `-tlc` (full summary) | Median peak RSS (warm) |
-|---|---:|---:|---:|---:|---:|
-| **TLA+ Examples** (`corpus`) | `1w` | **14.71×** (192) / 14.51× (194) | **13.21×** (192) / 13.14× (194) | 7.96× (179) | **5.08×** |
-| **TLA+ Examples** (`corpus`) | `16w` | **13.33×** (192) / 13.53× (196) | **12.09×** (192) / 12.11× (196) | 8.43× (176) | **3.71×** |
-| **Industrial Specs** (`external`) | `1w` | **10.94×** (26) / 10.06× (33) | **9.81×** (26) / 7.68× (33) | 6.64× (32) | **7.59×** |
-| **Industrial Specs** (`external`) | `16w` | **10.47×** (26) / 10.47× (28) | **9.49×** (26) / 9.75× (28) | 8.59× (27) | **5.80×** |
-
 ![tlx vs. TLC benchmark summary on Tencent SA5.4XLARGE32](docs/assets/performance.svg)
 
-Benchmark suites shown above (default-mode `tlx check` runs comparing identical matched model sets
-at `1w` and `16w` from the [full performance report](docs/performance.md)):
-
-- **TLA+ Examples (`1w` / `16w`):** the **192** matched configurations in the `corpus` cohort —
-  **167** upstream [tlaplus/Examples](https://github.com/tlaplus/Examples) specifications plus
-  **25** repository-local `bench/*` configurations (22 reduced `bench/Repr*` fixtures from
-  [bench/repr-models.toml](bench/repr-models.toml) and 3 stress/scaling models) — compared over
-  the exact same **192**-model set at both worker counts and both cache modes (`ff535c76` warm and
-  cold).
-- **Industrial Specs (`1w` / `16w`):** open-source industrial TLA+ specifications from real
-  distributed systems — including MongoDB, Microsoft CCF, Apache Cassandra (Accord), Apache
-  Kafka/KRaft, etcd (`etcd-raft`), ZooKeeper, TiKV/PingCAP, BookKeeper, Elastic, and Neon —
-  tracked in [corpus/external.json](corpus/external.json); both worker counts compare the exact
-  same **26** matched specifications (full summary totals also include `1w`-only / `16w`-only
-  paired models: `33` at `1w` and `28` at `16w`).
-
-Measurements run on Tencent SA5.4XLARGE32 instances (AMD EPYC 9754, 16 vCPU, 32 GB), pairing each
-configuration with its matching TLC baseline on the same input, machine class, and worker count.
-Warm-cache `default` times are the median of three timed runs after one discarded warm-up;
-cold-cache `default` (`default (cold)`) times are the median of three timed runs with zero warm-ups
-and a fresh empty `TLX_CACHE` and `TLX_PROOF_DIR` on every sample (exercising Cranelift JIT and
-background `cc` tiering end-to-end). Across all same-revision (`ff535c76`) warm-vs-cold pairs
-(`241` at `1w`, `237` at `16w`), cold-cache startup adds a median `+8–13 ms` (`1.09–1.11×`).
-Configurations where either tool times out or does not complete are excluded from the chart's
-medians rather than counted as lower bounds — including verified `tlx` completions where TLC timed
-out (such as `CarTalkPuzzle/.../Model_3/MC` in 56.83 s warm / 56.35 s cold at `1w` vs. TLC
-14,400 s, `bench/RaftMongoT4` in 23.87 s warm / 24.30 s cold at `1w` vs. 1,800 s,
-`KeyValueStore/MCKVSSafetyLarge` in 114.65 s warm / 114.38 s cold at `16w` vs. 7,200 s, and
-`ext/vanlightly-kafka/kraft_kip_853_small` in 36.51 s warm / 36.39 s cold at `16w` vs. 360 s) as
-well as large models that still time out or hit memory limits in `tlx` today. See the
-[full performance report](docs/performance.md) for per-model evidence and methodology,
-[bench/](bench/README.md) to reproduce the report from a fresh clone,
-[docs/benchmarking.md](docs/benchmarking.md) for the protocol, and [open issues](docs/issues.md)
-for remaining gaps and timeouts.
+> **Benchmark note (`SA5.4XLARGE32`, revision `ff535c76`):** Default-mode (`tlx check`) runs on Tencent `SA5.4XLARGE32` (AMD EPYC 9754, 16 vCPU, 32 GB) paired against TLC on identical matched model sets at `1w` and `16w` — **TLA+ Examples** (upstream [tlaplus/Examples](https://github.com/tlaplus/Examples) plus repository-local `bench/*` configurations including reduced [bench/repr-models.toml](bench/repr-models.toml) fixtures) and **Industrial Specs** (MongoDB, Microsoft CCF, Apache Cassandra/Accord, Apache Kafka/KRaft, etcd, ZooKeeper, TiKV/PingCAP, BookKeeper, Elastic, and Neon in [corpus/external.json](corpus/external.json)). Bars show warm-cache medians (3 timed runs after 1 warm-up); white diamonds show out-of-the-box cold-cache medians (3 timed runs, 0 warm-ups, fresh empty `TLX_CACHE` and `TLX_PROOF_DIR` per sample; `+8–13 ms` median startup). Runs where either tool times out or does not complete (both TLC timeouts finished by `tlx` and large models where `tlx` still hits time or memory limits) are excluded from the medians; see [docs/performance.md](docs/performance.md) for exact-state `-tlc` summaries and per-model records, [bench/README.md](bench/README.md) and [docs/benchmarking.md](docs/benchmarking.md) for reproduction and protocol, and [docs/issues.md](docs/issues.md) for remaining gaps.
 
 TLC is the semantic oracle: `-tlc` enforces TLC-identical verdicts and state-space statistics,
 while the default mode preserves verdicts and counterexample validity ([Compatibility with TLC](#compatibility-with-tlc),

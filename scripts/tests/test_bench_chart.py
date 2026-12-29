@@ -134,9 +134,11 @@ class BenchmarkChartTest(unittest.TestCase):
         ratios = re.findall(r'class="val-(?:wall|rss)">([^<]+)(?:<tspan[^>]*>[^<]*</tspan>)?</text>', committed)
         self.assertEqual(len(ratios), 8, f'expected 8 wall/RSS medians in {performance_doc.CHART_PATH}, got {ratios}')
         cold_ratios = re.findall(r'class="val-wall">[^<]+<tspan[^>]*>\s*\(cold ([^)]+)\)</tspan></text>', committed)
+        self.assertEqual(len(cold_ratios), 4, f'expected 4 cold wall medians in {performance_doc.CHART_PATH}, got {cold_ratios}')
         readme = (ROOT / 'README.md').read_text(encoding='utf-8')
-        for ratio in ratios + cold_ratios:
-            self.assertIn(ratio, readme, f'README.md missing headline ratio {ratio} from {performance_doc.CHART_PATH}')
+        self.assertIn('(docs/assets/performance.svg)', readme, 'README.md must embed the benchmark chart')
+        self.assertIn('(docs/performance.md)', readme, 'README.md must link the performance report')
+        self.assertNotIn('| Cohort (`SA5.4XLARGE32`) |', readme, 'README.md must not duplicate the generated summary table')
         self.assertNotIn('Compiled', committed)
         self.assertNotIn('Recorded optimization', committed)
         self.assertNotIn('opt.)', committed)
