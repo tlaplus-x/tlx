@@ -91,12 +91,16 @@ pub fn prerun_shapes(
     layout: &Layouts,
     search: Option<&Options>,
 ) -> Result<Result<Prerun, ModelError>, String> {
-    // The pre-run is not the search: Print/PrintT must not print (the
-    // search prints those lines, as TLC does), files it writes (CSVWrite)
-    // are restored.
+    without_effects(base, || prerun_shapes_inner(base, budget, hints, defs, layout, search))
+}
+
+/// Runs `f`, which evaluates the model before the search does (the pre-run,
+/// the interpreter probe): Print/PrintT must not print (the search prints
+/// those lines, as TLC does), files it writes (CSVWrite) are restored.
+fn without_effects<R>(base: &InterpModel, f: impl FnOnce() -> R) -> Result<R, String> {
     let (r, restored) = base.ip.with_suppressed_print(|| {
         base.ip.effects_active(true);
-        let r = prerun_shapes_inner(base, budget, hints, defs, layout, search);
+        let r = f();
         // (Undone as a run started over; the results of the programs it ran
         // are kept for the search.)
         let restored = base.ip.effects_finish_prerun();
@@ -243,6 +247,23 @@ pub fn probe_search(base: &InterpModel, search: &Options, budget: Duration) -> R
     }
     let probe =
         Probe { live: base.records_live_edges(), start: Instant::now(), start_cpu: process_cpu(), budget, stopped: AtomicBool::new(false) };
+    let (r, is_search) = without_effects(base, || explore_as_search(base, search, &probe, &probe.stopped))?;
+    Ok(is_search.then_some(r))
+}
+
+/// The search with options `search` in the interpreter, on one worker,
+/// watched by `observer`, which sets `stopped` when it stops the search. Also
+/// whether the report is that search's, given `reuse_ok`: `observer` did not
+/// stop it, and the search would not have taken a checkpoint by then.
+///
+/// Shared by the interpreter probe and the faithful pre-run: a search option
+/// that can change the report is passed on here, or refused by `reuse_ok`.
+fn explore_as_search(
+    base: &InterpModel,
+    search: &Options,
+    observer: &dyn SearchObserver<State>,
+    stopped: &AtomicBool,
+) -> (Report<State>, bool) {
     let opts = Options {
         workers: 1,
         check_deadlock: search.check_deadlock,
@@ -250,15 +271,9 @@ pub fn probe_search(base: &InterpModel, search: &Options, budget: Duration) -> R
         continue_on_violation: search.continue_on_violation,
         ..Options::default()
     };
-    // As in `prerun_shapes`: nothing is printed, the effects are undone.
-    let (r, restored) = base.ip.with_suppressed_print(|| {
-        base.ip.effects_active(true);
-        let r = explore_observed(base, &opts, &probe);
-        (r, base.ip.effects_finish_prerun())
-    });
-    restored?;
-    // (Not if the search would have taken a checkpoint by then.)
-    Ok((!probe.stopped.load(Ordering::Relaxed) && checkpoint_not_due(search, r.stats.distinct)).then_some(r))
+    let r = explore_observed(base, &opts, observer);
+    let is_search = !stopped.load(Ordering::Relaxed) && checkpoint_not_due(search, r.stats.distinct);
+    (r, is_search)
 }
 
 /// Watches the interpreter probe (`probe_search`).
@@ -337,28 +352,21 @@ fn faithful_prerun<'a>(
         stopped: AtomicBool::new(false),
         stopped_in_init: AtomicBool::new(false),
     };
-    // (Not stopping at a deadlock unless the pre-run may be the search:
-    // the states after it, which the search does not reach, cannot change
-    // the order of the strings it creates; their shapes are observed, as
-    // they were before the pre-run became the search.)
-    let opts = match reuse {
-        Some(o) => Options {
-            workers: 1,
-            check_deadlock: o.check_deadlock,
-            fp: o.fp,
-            continue_on_violation: o.continue_on_violation,
-            ..Options::default()
-        },
-        None => Options { workers: 1, check_deadlock: false, continue_on_violation, ..Options::default() },
-    };
-    let r = explore_observed(base, &opts, &watcher);
-    if let Some(o) = reuse {
-        // (Not if the search would have taken a checkpoint by then.)
-        if !watcher.stopped.load(Ordering::Relaxed) && checkpoint_not_due(o, r.stats.distinct) {
-            let obs = watcher.obs.into_inner().unwrap();
-            let states = r.stats.distinct as usize;
-            return Ok(Prerun { report: Some(r), ..result(&obs.watch, hints, &chooser.bounds, states, false) });
+    let (r, is_search) = match reuse {
+        Some(o) => explore_as_search(base, o, &watcher, &watcher.stopped),
+        // (Not stopping at a deadlock: the states after it, which the search
+        // does not reach, cannot change the order of the strings it creates;
+        // their shapes are observed, as they were before the pre-run became
+        // the search.)
+        None => {
+            let opts = Options { workers: 1, check_deadlock: false, continue_on_violation, ..Options::default() };
+            (explore_observed(base, &opts, &watcher), false)
         }
+    };
+    if is_search {
+        let obs = watcher.obs.into_inner().unwrap();
+        let states = r.stats.distinct as usize;
+        return Ok(Prerun { report: Some(r), ..result(&obs.watch, hints, &chooser.bounds, states, false) });
     }
     if let Some(e) = generation_error(&r) {
         if r.stats.distinct == 0 {
