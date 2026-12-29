@@ -45,6 +45,8 @@ negative mutation checks are explicit.
 | Reduction | Connected certificate | Current behavior |
 |---|---|---|
 | Unobserved variables | `ErasureCertificate.lean` (safety) and `ErasedTemporalCertificate.lean` (safety + temporal/liveness, over `TemporalLogic.lean`): proved-total pure deterministic initializations and updates (scalars, records, functions, sets, sequences, conditionals, quantifiers, `EXCEPT`), copy cycles, constant record-domain folding (`"f" \in DOMAIN ConstRecord`), forward-domain `TypeOK` discharge, intra-step primed-scratch erasure (`v' = rhs(C, C')`), and iterative pruning of uncertifiable dead dependency cones; for temporal checking, memoryless overwrite-or-frame updates, kernel-checked fairness subscript soundness (`fairSubPreserved`), and 2-unrolling concrete lasso closure (`reduced_lasso_lifts`) | Enabled in default mode (disabled by `-noproject`) and under `-optimize` |
+| Inductively derived state | `DerivedStateCertificate.lean` (`GeneratedDerivedState`, over `PipelineCertificate.lean` + `Rules.lean`): exact reachable-state bijection (`reconstruct_project_of_valid`, `project_reconstruct`, `certificate`, `constrained_certificate`) eliminating whole variables, keyed maps `v[k] = g(C, k)`, and fixed-schema record fields `r.f = f(C)` inductively proved from every `Init` and `Next` branch without trusting user `INVARIANT`s, with kernel-checked (`decide`) dependency/update preservation tables | Class-A `derived-state-projection` enabled in default mode (disabled by `-noproject`) and under `-optimize`; standalone installation is gated on eliminating at least one state-dependent compound/heap-allocated slot and runs after state-merging projections and `tau-confluence` (unchanged constants and scalar-only derived slots still feed downstream `Erasure`/`PhaseField` when they unlock additional reductions) |
+| Sequential multi-stage projection | `GeneratedSequentialProjection` and `GeneratedSequentialSymmetry` (composing `DerivedStateCertificate.lean`, `ErasureCertificate.lean`, `FieldCertificate.lean`, `FieldSymCertificate.lean`, `EquivSymCertificate.lean`, and `OrbitQuotient.lean` directly via `Rules.lean`'s `compose` / `composeConstrained` and `PipelineCertificate.lean`'s `liftReachableCertificate`, with zero pairwise certificate files): fuses `DerivedState -> Erasure -> PhaseField` into one projected `VIEW` and optionally composes `OrbitQuotient` over automatic or active declared `.cfg` `SYMMETRY` | Enabled as `sequential-state-projection` in default mode (disabled by `-noproject`) and under `-optimize`, including over `IdentityTuple` `VIEW`s and active declared `.cfg` `SYMMETRY` (empty declared `SYMMETRY` does not block reductions) |
 | Finite history summary | `HistoryCertificate.lean`: seen-set + prefix-monitor summaries; Boolean hole feedback into guards, retained updates, event values and conditional transfers | Enabled as `history-summary-projection` (`-optimize`) |
 | Relative ages | `AgeCertificate.lean`: single logical clock, fixed-domain timestamp maps, keep/reset/erase transfers, capped deadlines, `Decision` trees, and `Test.select` finite/dynamic-bound filters and quantifiers | Enabled as `relative-age-projection` (`-optimize`) |
 | Combined age/history | `AgeHistoryCertificate.lean`: one relative-age clock and one finite history over a shared retained core, with `Decision` and `Test.select`/`Test.bind` continuations | Enabled under `-optimize`; falls back to standalone age or history when composition declines |
@@ -89,10 +91,10 @@ leaf instead of running the shadowed body, and records one obligation per applie
 projection emitters, and module-scoped, doubly-bound, impure, recursive or arity-changing
 overrides, remain outside the certified subset. `ACTION_CONSTRAINT`
 predicates and `[][A]_sub` action `PROPERTY` conjuncts are additionally covered by
-`ErasureCertificate`, `EquivSymCertificate`, `ChooseSymCertificate`, `FreshAllocSymCertificate`,
+`DerivedStateCertificate`, `ErasureCertificate`, `EquivSymCertificate`, `ChooseSymCertificate`, `FreshAllocSymCertificate`,
 `ErasedEquivCertificate`, `FieldCertificate`, `FieldSymCertificate`,
 `OrderedCertificate`, `NestedCertificate`, `LiveCertificate`, `ThresholdCounterCertificate`, and
-`ThresholdSymCertificate`
+`ThresholdSymCertificate` (as well as sequential `GeneratedSequentialProjection` / `GeneratedSequentialSymmetry` compositions)
 when every action check factors through the retained representative. `Field` and `FieldSym`
 certify checks whose unprimed and primed field reads are recorded, and record each such field
 as globally observed so its value survives at both endpoints. `Ordered`, `Nested`, `Live`,
@@ -105,21 +107,29 @@ Temporal/liveness properties are certified for memoryless unobserved-variable er
 `POSTCONDITION`, `_POSSIBLE`, `Def = value` overrides (which only the equivariant symmetry emitter
 lowers), and module-scoped/cyclic/impure/arity-changing `<-` overrides remain outside the certified
 projection subset.
-Explicit user `VIEW` and `SYMMETRY` declarations retain TLC's contract and decline automatic
-projection. A user `VIEW` that is a (possibly nested) tuple of distinct state variables may still
+Explicit non-identity user `VIEW` declarations retain TLC's contract and decline automatic
+projection, while a full-retention bijective `IdentityTuple` `VIEW` (such as `View == <<vars>>`)
+is treated identically to no `VIEW` for projections and symmetry. A user `VIEW` that is a
+(possibly nested) tuple of distinct state variables may still
 compose with **automatic symmetry** in the default mode: a full-retention tuple is certified by the
 plain symmetry certificate, and a tuple that omits variables composes certified erasure over the
-exact retained tuple. Computed or duplicated views, views that omit guard-live variables, and views
-under a declared `SYMMETRY` keep the declared search and report the refusal under `-stats`. (A
-declared `SYMMETRY` may still be enlarged in the default mode by certified automatic symmetry when
-no `VIEW` is present; see [reductions.md](reductions.md) sections 2.4 and 2.6.)
+exact retained tuple. Computed or duplicated views, views that omit guard-live variables, and
+non-bijective views under an active declared `SYMMETRY` keep the declared search and report the
+refusal under `-stats`. An active declared `.cfg` `SYMMETRY` (without a non-identity `VIEW`) runs
+the sequential `DerivedState -> Erasure -> PhaseField` projection pipeline and composes it with
+`OrbitQuotient` when a connected symmetry certificate covers the projected `VIEW` (falling back
+to `Erasure`-only or unprojected declared symmetry if certification fails); an empty declared
+`SYMMETRY` (evaluating to zero permutations) does not block projections or automatic symmetry.
 
-When `-optimize` runs, `InterpModel::project_state` tries projection families in priority order —
-unobserved variables, relative ages (including combined age/history), standalone finite history,
-ordered allocation, threshold counters, phase-dependent fields, and sequence lengths — followed by
-well-founded tau-confluence action prioritization (`apply_confluence`) when no state projection
-applies, and installs the first candidate that produces a connected certificate; an uncertified
-candidate never preempts a certified later rule. For tau-confluence prioritization, a bounded skip
+When `-optimize` runs, `InterpModel::project_state` runs the sequential `DerivedState -> Erasure -> PhaseField`
+pass once — installing `unobserved-state-projection` or `sequential-state-projection` when erasure
+or composed derived+field stages fire — followed by relative ages
+(including combined age/history), standalone finite history, ordered allocation, threshold counters,
+standalone phase-dependent fields, sequence lengths, well-founded tau-confluence
+action prioritization (`apply_confluence`), and finally standalone `derived-state-projection`
+(a zero-merge reachable bijection) when no state-merging reduction applies, installing the first
+candidate that produces a connected certificate; an uncertified candidate never preempts a
+certified later rule. For tau-confluence prioritization, a bounded skip
 probe (`<= 1,024` states, `<= 20,000` edges, `20 ms`) additionally confirms at least one reachable
 state enables both a certified `tau` action and a sibling action so prioritization never installs as
 a no-op. Selection is certificate-based; it does not compare state counts between a
@@ -294,6 +304,54 @@ projections are insufficient:
 | Capped relative ages + history | Pragmatic Formal Modeling's `storage-cleaner-improved` stores creation times, advances `time`, tests `created + 2 <= time`, and logs `operations`. | Certified by `AgeCertificate.lean` and `AgeHistoryCertificate.lean`, including dynamic-bound age filters and quotient-observable `Decision` trees. |
 | Parameterized history witness tables | Business-logic subscription and billing specifications query whether a specific user has a prior trial or subscription event. | Prefix monitors currently reject free state and local parameters; those models also observe exact event counts, month numbers, and billing indices. |
 | Arbitrary ticket allocation and lag | Bakery/Boulangerie mutual exclusion (`Nat` choices, `max + 1`) and replicated-log follower catch-up lag. | Rank-only keys (`OrderedCertificate` / `NestedCertificate`) cover monotone frontier allocation, copies, and anchors, not arbitrary `Nat` choices or `max + 1` arithmetic; follower lag determines catch-up step counts and requires simulation/refinement rather than independent counter caps. |
+
+## Inductively derived state and sequential composition
+
+`DerivedStateCertificate.lean` (`TlxOptimization.DerivedStateRule`,
+[proofs/derived/README.md](../proofs/derived/README.md)) eliminates redundant state coordinates
+that are inductively determined by retained core coordinates across every reachable state:
+whole variables `v = f(C)`, keyed maps `v[k] = g(C, k)` (such as `cachedQuorum[n] = IsQuorum(votes[n], cfg[n])`),
+and fixed-schema record fields `r.f = f(C)` (such as inductively constant `recorder.nTimeout = 0`).
+
+- **Inductive proof without trusting invariants:** `INVARIANT` formulas and `Init`/`Next`
+  assignments may mine candidate equations, including reversing sibling single-key `EXCEPT`
+  updates on `Next` branches, but every candidate must be proved inductively across every `Init`
+  and `Next` branch. Branches that forget to update a derived coordinate (e.g., a `Restart` action
+  leaving `cachedQuorum'[n]` stale) refuse certification.
+- **Exact reachable bijection:** `DerivedStateRule.Model.certificate` instantiates
+  `PipelineRule.Application` over reachable states (`valid s := s.2 = m.derive s.1`), proving
+  `project_reconstruct`, `reconstruct_project_of_valid`, observation agreement, counterexample
+  lifting, deadlock preservation, and `ConstrainedCertificate` preservation. Kernel-checked
+  (`decide`) dependency and update tables (`initScalarPreserved`, `initMapPreserved`,
+  `stepScalarPreserved`, `stepMapPreserved`) reject forged `.stale` updates.
+- **Compound-slot standalone gate:** standalone `derived-state-projection` installs only after
+  state-merging projections and `tau-confluence` decline, and only when at least one record field
+  or state-dependent compound/heap-allocated whole variable (map, record, set, or sequence) is
+  eliminated. Unchanged zero-dependency constant whole variables and scalar-only derived slots are
+  skipped standalone (and dropped from compositions unless they strictly unlock additional
+  downstream `Erasure` or `PhaseField` slots) so they never add pure `VIEW` overhead or replace
+  plain `Erasure`/`PhaseField`. Unobserved/dead coordinates are left to `Erasure`.
+- **Sequential multi-stage composition (zero pairwise certificate files):**
+  `sequential_projection_with_spec_avoiding_keys` (`crates/tlx-sema/src/optimize/phase/compose/`)
+  runs `DerivedState -> Erasure -> PhaseField` in sequence, rewriting the residual branches and
+  observations after each stage, fuses the active stages into one projected `VIEW` tuple, and
+  emits one sequentially composed Lean certificate (`GeneratedSequentialProjection`, or
+  `GeneratedSequentialSymmetry` when composed with `OrbitQuotient`) using `TlxOptimization.compose`
+  / `composeConstrained` and `PipelineRule.liftReachableCertificate`. When only one stage fires, it
+  emits the corresponding standalone certificate (`GeneratedDerivedState`, `GeneratedErasure`, or
+  `GeneratedField`).
+- **Refusals and TCB:** cyclic dependencies among derived slots, non-total or overflowing
+  derived expressions, bare reads of partially derived records, moved symmetry string keys on
+  record schemas, and uncertified declared `.cfg` `SYMMETRY` compositions fail closed. In
+  `GeneratedSequentialSymmetry` (`crates/tlx-sema/src/optimize/phase/compose/sym.rs`), composing
+  `DerivedState` with `FieldSym` requires zero core and keyed-map dependencies (for example
+  inductively constant derived slots such as `recorder.nTimeout = 0`), while composing
+  `DerivedState` with `EquivRule` without `FieldSym` refuses actor-keyed `EXCEPT` writes
+  (`kmapWritesActor`), record-field core dependencies (`CoreCoord::RecordField`), and branches
+  whose un-written core or keyed-map frame is not syntactically discharged by
+  `EquivRule.formPreservesVar` (such as rebuilt-record identity assignments). HIR
+  lowering, totality/algebraic simplification checks, leaf interpretation, and runtime `VIEW` /
+  orbit canonicalization remain in the TCB.
 
 <a id="certified-keyed-symmetry"></a>
 ## Certified automatic symmetry

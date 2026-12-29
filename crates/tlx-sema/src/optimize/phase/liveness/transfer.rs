@@ -22,7 +22,7 @@ enum CompanionWrite {
     Written { actor: Option<LocalId>, rhs: Expr },
 }
 
-pub(in crate::optimize::phase::liveness) fn derive_analysis<'a>(
+pub(in crate::optimize::phase) fn derive_analysis<'a>(
     domains: &'a Domains,
     control: Control,
     phases: &'a BTreeSet<Atom>,

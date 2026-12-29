@@ -223,9 +223,16 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
 
     let unprojected =
         (proj_mode.is_some() && (!eligible_sets.is_empty() || (sym_eligible && !an.subgroups.is_empty()))).then(|| model.clone());
-    let declared_unprojected = (proj_mode.is_some() && model.ip.cfg.symmetry.is_some()).then(|| model.clone());
-    let mut projected =
-        proj_mode.and_then(|mode| model.project_state_with_sym_keys_and_ints(&sym_keys, &sym_ints, mode)).map(|(rule, _)| rule);
+    let declared_unprojected = (proj_mode.is_some() && model.has_symmetry()).then(|| model.clone());
+    let mut projected = proj_mode
+        .and_then(|mode| {
+            if model.has_symmetry() {
+                model.project_with_declared_symmetry(&sym_keys, &sym_ints, mode)
+            } else {
+                model.project_state_with_sym_keys_and_ints(&sym_keys, &sym_ints, mode)
+            }
+        })
+        .map(|(rule, _)| rule);
     let reusable = if projected.is_none() { precertified.take() } else { None };
     let forced_refs: Vec<&str> = opts.forced.iter().map(String::as_str).collect();
     let sym_policy = SymApplyPolicy { off: opts.noautosymmetry, allow_orbit, fast_orbit_only, forced: &forced_refs };
@@ -243,11 +250,40 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
         }
     };
 
+    // If a non-`Erasure` projection (`phase-field-projection`,
+    // `derived-state-projection`, or `sequential-state-projection`) over an
+    // active declared `.cfg` `SYMMETRY` did not receive a connected composed
+    // symmetry certificate (`applied.is_none()`), fail closed rather than
+    // running an uncertified projection under `SYMMETRY`: revert and retry
+    // `Erasure`-only fallback (which preserves the existing sanity-probed
+    // declared-symmetry path) or stay on the verbatim declared search.
+    if applied.is_none() && projected.is_some_and(|r| r != "unobserved-state-projection") && model.has_symmetry() {
+        let failed_rule = projected.unwrap();
+        if let Some(orig) = declared_unprojected.clone() {
+            *model = orig;
+        }
+        projected = model.project_unobserved_with_declared_symmetry(&sym_keys).map(|(rule, _)| rule);
+        apply_notes.push(format!("{failed_rule}: not composed with declared SYMMETRY (no connected symmetry certificate)"));
+        if projected.is_some() {
+            applied = match apply_symmetry(model, &mut an, sym_policy, None, &mut apply_notes, &mut report.phases) {
+                Ok(a) => a,
+                Err(w) => {
+                    for note in apply_notes {
+                        if !report.stats_lines.contains(&note) {
+                            report.stats_lines.push(note);
+                        }
+                    }
+                    return Err(Box::new(CrossCheckFailure::from_witness(w, report)));
+                }
+            };
+        }
+    }
+
     // When `unobserved-state-projection` composed with an uncertified declared
     // `.cfg` `SYMMETRY` (`applied.is_none()`), run a bounded `symcheck` sanity
     // probe if no `declared_broken` choice blocked static checking: revert to
     // the verbatim declared search if the user's `SYMMETRY` is violated.
-    if applied.is_none() && projected.is_some() && model.ip.cfg.symmetry.is_some() {
+    if applied.is_none() && projected.is_some() && model.has_symmetry() {
         let should_probe = an.declared_broken.as_deref().is_none_or(|why| !why.contains("CHOOSE"));
         if should_probe {
             let bounds = Bounds { time: Some(CROSS_CHECK_TIME), ..Bounds::default() };
@@ -537,7 +573,7 @@ fn apply_symmetry(
         return Ok(None);
     }
     an.force(policy.forced);
-    if model.ip.cfg.symmetry.is_some() {
+    if model.has_symmetry() {
         if let Some(why) = not_applicable_with(model, an, true) {
             notes.push(format!("not applied: {why}"));
             return Ok(None);
@@ -739,22 +775,22 @@ fn not_applicable(model: &InterpModel, an: &Analysis) -> Option<String> {
 /// `SYMMETRY` when the caller certifies it (alone or as a superset) instead of
 /// keeping the declaration uncertified.
 fn not_applicable_with(model: &InterpModel, an: &Analysis, allow_declared: bool) -> Option<String> {
-    if !allow_declared && (model.has_symmetry() || model.ip.cfg.symmetry.is_some()) {
+    if !allow_declared && model.has_symmetry() {
         return Some("the cfg declares a SYMMETRY".into());
     }
     if !model.has_automatic_projection() {
         // A declared tuple `VIEW` that is a permutation of the state variables
         // is a bijection on states, and one that omits variables composes with
-        // certified erasure; both are certified below. Under a declared `.cfg`
-        // `SYMMETRY`, only a full-retention bijective tuple `VIEW` is eligible
-        // for certification; any other view keeps the original search.
+        // certified erasure; both are certified below. Under an active declared
+        // `.cfg` `SYMMETRY`, only a full-retention bijective tuple `VIEW` is
+        // eligible for certification; any other view keeps the original search.
         match model.classify_view() {
             ViewKind::None | ViewKind::IdentityTuple(_) => {}
-            ViewKind::OmittingTuple(_) if model.ip.cfg.symmetry.is_some() => {
+            ViewKind::OmittingTuple(_) if model.has_symmetry() => {
                 return Some("the cfg has a non-bijective VIEW".into());
             }
             ViewKind::OmittingTuple(_) => {}
-            ViewKind::Custom if model.ip.cfg.symmetry.is_some() => {
+            ViewKind::Custom if model.has_symmetry() => {
                 return Some("the cfg has a non-bijective VIEW".into());
             }
             ViewKind::Custom => {

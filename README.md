@@ -245,6 +245,12 @@ that application:
    `i32`-bounded `threshold-counter-projection`, and `tau-confluence-prioritization`; disabled by
    `-noproject`); `-optimize` adds mathematical-integer threshold saturation and the heavier
    structural projections below:
+   - *Inductively derived state & sequential composition:* [eliminates inductively determined](proofs/derived/README.md)
+     compound variables, keyed maps, and fixed-schema record fields (`DerivedStateCertificate.lean`),
+     and composes `DerivedState -> Erasure -> PhaseField -> OrbitQuotient` sequentially into one
+     projected `VIEW` and one composed Lean certificate (`GeneratedSequentialProjection` /
+     `GeneratedSequentialSymmetry`), including over active declared `.cfg` `SYMMETRY` and
+     `IdentityTuple` `VIEW`s.
    - *Unobserved variables:* erases dead variables with literal/copy/frame updates (and can
      [compose with equivariant symmetry](proofs/symmetry/README.md) through one shared source model as
      `ErasedEquivCertificate`).

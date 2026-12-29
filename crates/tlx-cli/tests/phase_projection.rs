@@ -149,11 +149,14 @@ fn declared_symmetry_stays_separate_while_automatic_symmetry_composes() {
         for (tier, args, env) in tlx_testkit::cli::TIERS {
             // Four local states give ten multisets; projecting idle data
             // leaves three local states (9 concrete projected states) and
-            // six multisets of two actors when composed with automatic symmetry.
+            // six multisets of two actors when composed with certified
+            // symmetry (both automatic and declared `.cfg` `SYMMETRY`).
+            // Under `-noautosymmetry`, declared `SYMMETRY` is not certified,
+            // so `phase-field-projection` fails closed to the verbatim 10 orbits.
             for (flags, count, expect_composed) in [
                 (vec!["-noproject"], 10, false),
-                (vec![], if declared { 10 } else { 6 }, !declared),
-                (vec!["-optimize"], if declared { 10 } else { 6 }, !declared),
+                (vec![], 6, true),
+                (vec!["-optimize"], 6, true),
                 (vec!["-optimize", "-noautosymmetry"], if declared { 10 } else { 9 }, false),
                 (vec!["-optimize", "-tlc"], if declared { 10 } else { 16 }, false),
             ] {
@@ -264,21 +267,24 @@ fn refused_composition_keeps_concrete_counterexample_steps() {
     let cfg = format!("{CFG}CONSTANT Actors = {{a, b}}\nSYMMETRY Sym\nINVARIANT Bad\n");
     let dir = tlx_testkit::TempDir::with_spec("composed-replay", &spec, &cfg);
     for (tier, args, env) in tlx_testkit::cli::TIERS {
-        let run = tlx_testkit::tlx_default!()
-            .check("Phase.tla")
-            .args(args)
-            .args(["-optimize", "-workers", "2"])
-            .envs(env.iter().copied())
-            .env("TLX_PARANOID", "1")
-            .dir(&dir)
-            .timeout(Duration::from_secs(60))
-            .run();
-        assert_eq!(run.code, 12, "{tier}: {}", run.text());
-        assert!(!run.stdout.contains("composed with symmetry"), "{tier}: {}", run.text());
-        assert!(!run.stdout.contains("trace cannot be reconstructed"), "{tier}: {}", run.text());
-        let steps: Vec<_> = run.stdout.lines().filter(|s| s.starts_with("/\\ k = ")).collect();
-        assert_eq!(steps, ["/\\ k = 0", "/\\ k = 1", "/\\ k = 2", "/\\ k = 3", "/\\ k = 4"], "{tier}: {}", run.text());
-        assert!(!run.stdout.contains("data |-> FALSE"), "{tier}: {}", run.text());
+        for (extra, expect_composed) in [(&[][..], true), (&["-noautosymmetry"][..], false)] {
+            let run = tlx_testkit::tlx_default!()
+                .check("Phase.tla")
+                .args(args)
+                .args(["-optimize", "-workers", "2"])
+                .args(extra)
+                .envs(env.iter().copied())
+                .env("TLX_PARANOID", "1")
+                .dir(&dir)
+                .timeout(Duration::from_secs(60))
+                .run();
+            assert_eq!(run.code, 12, "{tier}: {}", run.text());
+            assert_eq!(run.stdout.contains("composed with symmetry"), expect_composed, "{tier}: {}", run.text());
+            assert!(!run.stdout.contains("trace cannot be reconstructed"), "{tier}: {}", run.text());
+            let steps: Vec<_> = run.stdout.lines().filter(|s| s.starts_with("/\\ k = ")).collect();
+            assert_eq!(steps, ["/\\ k = 0", "/\\ k = 1", "/\\ k = 2", "/\\ k = 3", "/\\ k = 4"], "{tier}: {}", run.text());
+            assert!(!run.stdout.contains("data |-> FALSE"), "{tier}: {}", run.text());
+        }
     }
 }
 
@@ -289,8 +295,8 @@ EXTENDS TLC
 CONSTANT Actors
 VARIABLES x, pad, y, tag
 Init == x \in Actors /\ pad = <<>> /\ y \in Actors /\ tag = "init"
-Next == x' \in Actors /\ pad' = <<>> /\ y' \in Actors /\ (tag' = "one" \/ tag' = "two")
-Inv == x \in Actors /\ pad = <<>> /\ y \in Actors
+Next == x' \in Actors /\ pad' \in {<<>>, <<1>>} /\ y' \in Actors /\ (tag' = "one" \/ tag' = "two")
+Inv == x \in Actors /\ pad \in {<<>>, <<1>>} /\ y \in Actors
 Sym == Permutations(Actors)
 ===="#;
     let cfg = format!("{CFG}CONSTANT Actors = {{a, b}}\n");
@@ -306,7 +312,7 @@ Sym == Permutations(Actors)
             .timeout(Duration::from_secs(60))
             .run();
         assert_eq!(run.code, 0, "{tier}: {}", run.text());
-        assert!(run.stdout.contains("2 distinct states found"), "{tier}: {}", run.text());
+        assert!(run.stdout.contains("4 distinct states found"), "{tier}: {}", run.text());
         assert!(run.stdout.contains("unobserved-state-projection"), "{tier}: {}", run.text());
         assert!(run.stdout.contains("composed with symmetry Permutations(Actors)"), "{tier}: {}", run.text());
     }

@@ -144,11 +144,16 @@ impl InterpModel {
                         return None;
                     }
                 }
-                _ if items.len() == var_layouts.len() => {
-                    // In-place projection (`FieldSym`, `ThresholdSym`) preserves variable slot order.
-                    parts.push(var_layouts[idx].clone());
+                _ => {
+                    if let Some(v) = projected_item_source_var(item) {
+                        parts.push(var_layouts.get(v.idx())?.clone());
+                    } else if items.len() == var_layouts.len() {
+                        // In-place projection (`FieldSym`, `ThresholdSym`) preserves variable slot order.
+                        parts.push(var_layouts[idx].clone());
+                    } else {
+                        return None;
+                    }
                 }
-                _ => return None,
             }
         }
         Some(tlx_value::ScalarsetLayout::Tuple(parts.into_boxed_slice()).normalize())
@@ -248,6 +253,28 @@ impl InterpModel {
             )
             .is_some();
         ok && retained.len() == nvars
+    }
+}
+
+/// Recover the source state variable of a single `PhaseField`-masked item in a
+/// projected `VIEW` tuple (`[k \in DOMAIN v |-> ...]`, `[v EXCEPT ...]`, or
+/// `IF cond THEN v ELSE sentinel`), so `view_scalarset_layout` preserves exact
+/// per-slot `ScalarsetLayout`s even when upstream `DerivedState`/`Erasure`
+/// omits other variables (`items.len() < var_layouts.len()`).
+fn projected_item_source_var(e: &Expr) -> Option<VarId> {
+    match &*e.kind {
+        ExprKind::Var(v) => Some(*v),
+        ExprKind::Except { base, .. } => projected_item_source_var(base),
+        ExprKind::FnConstruct { bounds, .. } if bounds.len() == 1 => {
+            if let ExprKind::Builtin { op: tlx_sema::builtins::Builtin::Domain, args } = &*bounds[0].set.kind {
+                if args.len() == 1 {
+                    return projected_item_source_var(&args[0]);
+                }
+            }
+            None
+        }
+        ExprKind::If { then, els, .. } => projected_item_source_var(then).or_else(|| projected_item_source_var(els)),
+        _ => None,
     }
 }
 

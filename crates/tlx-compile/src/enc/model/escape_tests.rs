@@ -144,7 +144,9 @@ Inv == r \in [mode: {"idle", "busy"}, data: {0, 1}]
             let fingerprint =
                 |mode, data, tag| model.encode(&VState::new(vec![value(mode, data), Value::Int(tag)].into(), 1, 0)).unwrap().fp;
             assert_eq!(fingerprint("idle", 0, 0), fingerprint("idle", 0, 1));
-            assert_ne!(fingerprint("idle", 0, 0), fingerprint("idle", 1, 0));
+            // Sequential `Erasure (tag) + PhaseField (r.data)` masks dead `r.data` in `"idle"`
+            // while keeping live `r.data` in `"busy"` and `"idle"` vs `"busy"` distinct.
+            assert_eq!(fingerprint("idle", 0, 0), fingerprint("idle", 1, 0));
             assert_ne!(fingerprint("busy", 0, 0), fingerprint("busy", 1, 0));
             assert_ne!(fingerprint("idle", 0, 0), fingerprint("busy", 0, 0));
         }

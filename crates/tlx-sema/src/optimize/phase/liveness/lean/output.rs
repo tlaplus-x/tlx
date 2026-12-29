@@ -87,7 +87,7 @@ pub(in crate::optimize::phase::liveness) fn write_seed_phase_table(
 
 impl Emitter<'_, '_> {
     #[allow(clippy::too_many_arguments)] // combines seed/step liveness tables and state-level check vectors in one emitter pass
-    pub(super) fn output(
+    pub(super) fn render_body(
         &self,
         seeds: Vec<Seed>,
         cases: Vec<Case>,
@@ -98,10 +98,9 @@ impl Emitter<'_, '_> {
         action_constraints: Vec<String>,
         action_props: Vec<String>,
         constrained: bool,
-    ) -> super::super::super::OpenCert {
+    ) -> String {
         let keys = self.a.keys.map_or(1, |keys| keys.len());
-        let mut out = String::from(include_str!("../../../FieldCertificate.lean"));
-        out.push_str("\nnamespace TlxOptimization.GeneratedField\nopen TlxOptimization FieldRule\nnoncomputable section\nset_option linter.unusedVariables false\nset_option maxRecDepth 10000\nset_option maxHeartbeats 0\nattribute [local instance] Classical.propDecidable\n");
+        let mut out = String::new();
         writeln!(
             out,
             "abbrev Key := Fin {keys}\nabbrev Phase := Fin {}\nabbrev Field := Fin {}\nabbrev BranchId := Fin {}",
@@ -169,7 +168,7 @@ impl Emitter<'_, '_> {
         if constrained {
             out.push_str("  initObserve := initObserve sem\n  constraint := constraint sem\n  actionConstraint := actionConstraint sem\n  actionObserve := actionObserve sem\n");
         }
-        super::super::super::OpenCert::standard(out, "GeneratedField", "State C Key Phase Field V", constrained)
+        out
     }
 
     fn seeds(&self, out: &mut String, params: &str, seeds: &[Seed], tys: TableTypes<'_>) {

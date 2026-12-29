@@ -51,13 +51,15 @@ not guarantee a finite state space.
 
 ## Composition with automatic symmetry (`FieldSymCertificate.lean`)
 
-When automatic symmetry is enabled alongside `-optimize` (without `-noautosymmetry`),
-`phase-field-projection` composes directly with certified equivariant symmetry via
-`FieldSymCertificate.lean` (`GeneratedFieldSymmetry`, reusing `OrbitQuotient.lean`)
-over one shared concrete source model (`Rules.lean`'s `compose` and
-`composeConstrained`). Dead-field sentinels avoid moved symmetric keys so
-`FieldRule.mask` commutes with `GroupPerm`, and `tlx` projects first before
-canonicalizing the projected orbit (`projected_orbit`).
+When automatic or active declared `.cfg` `SYMMETRY` is enabled alongside default mode or
+`-optimize` (without `-noautosymmetry`), `phase-field-projection` composes directly with certified
+equivariant symmetry via `FieldSymCertificate.lean` (`GeneratedFieldSymmetry`, reusing
+`OrbitQuotient.lean`) — and when paired with upstream `DerivedState` and/or `Erasure`, via
+`GeneratedSequentialProjection` / `GeneratedSequentialSymmetry`
+([proofs/derived/README.md](../derived/README.md)) — over one shared concrete source model
+(`Rules.lean`'s `compose` and `composeConstrained`). Dead-field sentinels avoid moved symmetric
+keys so `FieldRule.mask` commutes with `GroupPerm`, and `tlx` projects first before canonicalizing
+the projected orbit (`projected_orbit`).
 
 For example, on `ActionChecks.tla` (with `CONSTRAINT`, `ACTION_CONSTRAINT`, and
 `PROPERTY [][A]_sub`), `tlx check proofs/field/ActionChecks.tla -optimize` emits a

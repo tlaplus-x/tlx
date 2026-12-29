@@ -2,7 +2,7 @@
 //! fields of fixed-schema record variables with proved-total pure deterministic
 //! updates over structured TLA+ values.
 
-mod emit;
+pub(in crate::optimize::phase) mod emit;
 pub(in crate::optimize::phase) mod record_fields;
 mod temporal;
 mod temporal_witness;
@@ -18,7 +18,7 @@ use super::{
     branches_with_if, collect_free_locals, collect_phase_vars, mentions_phase_var, mentions_var, ordinary_unchanged,
     sym_norm::SymNormalizer,
     sym_totality::{collect_const_info, CheckEnv, ConstInfo, TotalityChecker},
-    unchanged, variable, Branch, CheckSpec, FieldProjection, OpenCert, ProofCertKind, ProofCertificate,
+    variable, Branch, CheckSpec, FieldProjection, OpenCert, ProofCertKind, ProofCertificate,
 };
 use crate::{builtins::Builtin as B, hir::*, visit, Program};
 use emit::Emitter;
@@ -54,51 +54,22 @@ pub(in crate::optimize::phase) fn branch_hidden_binding_with_prime(
     primed: bool,
     allow_other_primed: bool,
 ) -> Option<HiddenBinding> {
-    let mut count = 0usize;
-    let mut found = None;
-    for (idx, term) in branch.terms.iter().enumerate() {
-        match &*term.kind {
-            ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 => {
-                if variable(&args[0], primed) == Some(v) {
-                    count += 1;
-                    found = Some(HiddenBinding::Assign { term_idx: idx, rhs: args[1].clone() });
-                } else if variable(&args[1], primed) == Some(v)
-                    && !(allow_other_primed && primed && count == 1 && variable(&args[0], true).is_some_and(|u| u != v))
-                {
+    let policy = if allow_other_primed { super::ReversedEqPolicy::IgnoreAfterBoundOtherPrimed } else { super::ReversedEqPolicy::Reject };
+    match super::scan_unique_branch_binding(branch, v, primed, policy)? {
+        super::UniqueBranchBinding::Unchanged { .. } => Some(HiddenBinding::Unchanged),
+        super::UniqueBranchBinding::Assign { term_idx, rhs, .. } => {
+            if allow_other_primed && primed {
+                let mut pvars = BTreeSet::new();
+                collect_phase_vars(&rhs, true, &mut pvars);
+                if pvars.contains(&v) {
                     return None;
                 }
-            }
-            ExprKind::Builtin { op: B::In | B::SubsetEq, args } if args.len() == 2 => {
-                if variable(&args[0], primed) == Some(v) {
-                    return None;
-                }
-            }
-            ExprKind::Builtin { op: B::Unchanged, args } if primed && args.len() == 1 => {
-                let n = unchanged(&args[0], v);
-                if n > 0 {
-                    count += n;
-                    found = Some(HiddenBinding::Unchanged);
-                }
-            }
-            _ => {}
-        }
-    }
-    if count != 1 {
-        return None;
-    }
-    let binding = found?;
-    if let HiddenBinding::Assign { ref rhs, .. } = binding {
-        if allow_other_primed && primed {
-            let mut pvars = BTreeSet::new();
-            collect_phase_vars(rhs, true, &mut pvars);
-            if pvars.contains(&v) {
+            } else if mentions_phase_var(&rhs, true) {
                 return None;
             }
-        } else if mentions_phase_var(rhs, true) {
-            return None;
+            Some(HiddenBinding::Assign { term_idx, rhs })
         }
     }
-    Some(binding)
 }
 
 const MAX_SCRATCH_SUBST_NODES: usize = 16_384;
@@ -169,7 +140,10 @@ fn subst_primed_rec(
 /// Resolve intra-step primed scratch bindings (`v' = rhs(C, C')`) on a `Next`
 /// branch left-to-right, substituting `rhs` for primed reads `v'` in strictly
 /// later terms (including later scratch variables' RHSes).
-pub(super) fn resolve_branch_scratch(branch: &Branch, omitted_whole: &[VarId]) -> Option<(Vec<Expr>, BTreeMap<VarId, Expr>)> {
+pub(in crate::optimize::phase) fn resolve_branch_scratch(
+    branch: &Branch,
+    omitted_whole: &[VarId],
+) -> Option<(Vec<Expr>, BTreeMap<VarId, Expr>)> {
     let mut active: Vec<(VarId, Expr)> = Vec::new();
     let mut resolved_rhs: BTreeMap<VarId, Expr> = BTreeMap::new();
     let mut out_terms = Vec::with_capacity(branch.terms.len());
@@ -279,7 +253,11 @@ fn is_primed_scratch_var_in_steps(v: VarId, steps: &[Branch]) -> bool {
 /// primed-scratch variables `v` (zero unprimed reads and at least one primed
 /// read in `Next`) so `TypeOK` guards do not keep otherwise-dead scratch wires
 /// live.
-pub(super) fn discharge_inductive_type_conjuncts(totality: &TotalityChecker<'_>, invariants: &[Expr], steps: &[Branch]) -> Vec<Expr> {
+pub(in crate::optimize::phase) fn discharge_inductive_type_conjuncts(
+    totality: &TotalityChecker<'_>,
+    invariants: &[Expr],
+    steps: &[Branch],
+) -> Vec<Expr> {
     let obs_env = CheckEnv::default();
     let mut out = Vec::with_capacity(invariants.len());
     for inv in invariants {
@@ -314,6 +292,149 @@ pub(super) fn discharge_inductive_type_conjuncts(totality: &TotalityChecker<'_>,
         out.push(rebuilt);
     }
     out
+}
+
+/// Certified whole-variable and partial fixed-schema record erasure plan over
+/// pre-normalized branches, shared by standalone `Erasure` and sequential
+/// multi-stage composition.
+#[derive(Clone, Debug)]
+pub(in crate::optimize::phase) struct ErasurePlan {
+    pub(in crate::optimize::phase) omitted_whole: Vec<VarId>,
+    pub(in crate::optimize::phase) partial: BTreeMap<VarId, PartialRecordPlan>,
+    pub(in crate::optimize::phase) schemas: BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    pub(in crate::optimize::phase) discharged_invs: Vec<Expr>,
+}
+
+impl ErasurePlan {
+    pub(in crate::optimize::phase) fn field_labels(&self, program: &Program) -> Vec<String> {
+        let mut fields = Vec::new();
+        for &v in &self.omitted_whole {
+            fields.push(program.vars[v.idx()].name.to_string());
+        }
+        for (&v, plan) in &self.partial {
+            for f in &plan.dead_fields {
+                fields.push(format!("{}.{f}", program.vars[v.idx()].name));
+            }
+        }
+        fields
+    }
+}
+
+/// Plan whole-variable and partial fixed-schema record erasure on pre-normalized
+/// `(initial, steps, spec)`, excluding `excluded_vars` (variables already
+/// eliminated by an upstream stage such as `DerivedState`).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(in crate::optimize::phase) fn plan_erasure_on_branches<Prune>(
+    program: &Program,
+    initial: &[Branch],
+    steps: &[Branch],
+    norm_spec: CheckSpec<'_>,
+    extra_obs: &[Expr],
+    avoid_str_keys: &BTreeSet<Arc<str>>,
+    excluded_vars: &BTreeSet<VarId>,
+    opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
+    totality: &TotalityChecker<'_>,
+    mut extra_prune: Prune,
+) -> Option<ErasurePlan>
+where
+    Prune: FnMut(
+        &[VarId],
+        &BTreeMap<VarId, PartialRecordPlan>,
+        &BTreeMap<VarId, BTreeSet<Arc<str>>>,
+        &HashMap<DefId, Option<BTreeSet<VarId>>>,
+        &TotalityChecker<'_>,
+        &[Branch],
+        &mut BTreeSet<ReadCoord>,
+    ) -> Option<bool>,
+{
+    if initial.is_empty() || steps.is_empty() {
+        return None;
+    }
+    let discharged_invs = discharge_inductive_type_conjuncts(totality, norm_spec.invariants, steps);
+    let effective_spec = CheckSpec { invariants: &discharged_invs, ..norm_spec };
+
+    let mut schemas = discover_fixed_record_schemas(program, initial, steps);
+    schemas.retain(|v, _| !excluded_vars.contains(v));
+    if !avoid_str_keys.is_empty() {
+        schemas.retain(|_, fields| fields.iter().all(|f| !avoid_str_keys.contains(f)));
+    }
+    let mut all_obs: Vec<Expr> = effective_spec.all_exprs().cloned().collect();
+    all_obs.extend(extra_obs.iter().cloned());
+    let graph = FieldLivenessGraph::build(program, initial, steps, &all_obs, schemas.clone(), opaque_vars)?;
+
+    // Seed `forced_live` with already-eliminated upstream variables so
+    // `dead_plan` never tries to re-erase them (they have no deps in the
+    // residual branches, so marking them in `forced_live` cannot pollute live
+    // coordinates of retained variables).
+    let mut forced_live: BTreeSet<ReadCoord> = excluded_vars.iter().map(|&v| ReadCoord::Whole(v)).collect();
+    let (omitted_whole, partial) = loop {
+        let (dead_whole, dead_partial) = graph.dead_plan(&forced_live);
+        if dead_whole.is_empty() && dead_partial.is_empty() {
+            return None;
+        }
+        let mut pruned_any = false;
+        for &v in &dead_whole {
+            if let Some(schema) = schemas.get(&v).filter(|_| !graph.scratch_read_vars.contains(&v)) {
+                for f in schema {
+                    if !record_field_certifiable(totality, v, schema, f, &dead_whole, &dead_partial, initial, steps) {
+                        forced_live.insert(ReadCoord::Field(v, f.clone()));
+                        pruned_any = true;
+                    }
+                }
+            } else if !whole_var_certifiable(totality, v, &dead_whole, &dead_partial, &graph.scratch_read_vars, initial, steps) {
+                forced_live.insert(ReadCoord::Whole(v));
+                pruned_any = true;
+            }
+        }
+        for (&v, plan) in &dead_partial {
+            for f in &plan.dead_fields {
+                if !record_field_certifiable(totality, v, &plan.schema, f, &dead_whole, &dead_partial, initial, steps) {
+                    forced_live.insert(ReadCoord::Field(v, f.clone()));
+                    pruned_any = true;
+                }
+            }
+        }
+        if !pruned_any {
+            pruned_any |= extra_prune(&dead_whole, &dead_partial, &schemas, opaque_vars, totality, steps, &mut forced_live)?;
+        }
+        if !pruned_any {
+            break (dead_whole, dead_partial);
+        }
+    };
+    Some(ErasurePlan { omitted_whole, partial, schemas, discharged_invs })
+}
+
+/// Rewrite `(initial, steps, spec)` into the post-`Erasure` residual branches
+/// and observations by reusing [`Emitter::prepare_branch`] and
+/// [`record_fields::rewrite_record_domains`].
+pub(in crate::optimize::phase) fn rewrite_after_erasure(
+    program: &Program,
+    plan: &ErasurePlan,
+    initial: &[Branch],
+    steps: &[Branch],
+    spec: CheckSpec<'_>,
+    opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
+) -> Option<(Vec<Branch>, Vec<Branch>, super::OwnedCheckSpec)> {
+    let mut emitter = Emitter::new(program, &plan.omitted_whole, &plan.partial, &plan.schemas, opaque_vars);
+    let new_init: Vec<Branch> =
+        initial.iter().map(|b| emitter.prepare_branch(b, false).map(|p| p.rewritten_branch)).collect::<Option<_>>()?;
+    let new_steps: Vec<Branch> =
+        steps.iter().map(|b| emitter.prepare_branch(b, true).map(|p| p.rewritten_branch)).collect::<Option<_>>()?;
+    let rewrite_obs = |e: &Expr| -> Option<Expr> {
+        if !emitter.independent(e) {
+            return None;
+        }
+        Some(record_fields::rewrite_record_domains(e, &emitter.schemas))
+    };
+    let effective_spec = CheckSpec { invariants: &plan.discharged_invs, ..spec };
+    let new_spec = super::OwnedCheckSpec {
+        invariants: effective_spec.invariants.iter().map(rewrite_obs).collect::<Option<_>>()?,
+        init_props: effective_spec.init_props.iter().map(rewrite_obs).collect::<Option<_>>()?,
+        constraints: effective_spec.constraints.iter().map(rewrite_obs).collect::<Option<_>>()?,
+        action_constraints: effective_spec.action_constraints.iter().map(rewrite_obs).collect::<Option<_>>()?,
+        action_props: effective_spec.action_props.iter().map(rewrite_obs).collect::<Option<_>>()?,
+    };
+    Some((new_init, new_steps, new_spec))
 }
 
 /// Shared erasure planning, iterative whole/field pruning, emission, and
@@ -368,73 +489,24 @@ where
         return None;
     }
 
-    let discharged_invs = discharge_inductive_type_conjuncts(&totality, norm_spec.invariants, &steps);
-    let effective_spec = CheckSpec { invariants: &discharged_invs, ..norm_spec };
-
-    let mut schemas = discover_fixed_record_schemas(program, &initial, &steps);
-    if !avoid_str_keys.is_empty() {
-        schemas.retain(|_, fields| fields.iter().all(|f| !avoid_str_keys.contains(f)));
-    }
-    let mut all_obs: Vec<Expr> = effective_spec.all_exprs().cloned().collect();
-    all_obs.extend(extra_obs);
-    let graph = FieldLivenessGraph::build(program, &initial, &steps, &all_obs, schemas.clone(), expand.opaque_vars_cache())?;
-
-    // Iteratively prune any uncertifiable candidate variable or record field
-    // and re-close the live cone so one uncertifiable coordinate never blocks
-    // erasing genuinely certifiable dead variables or fields.
-    let mut forced_live: BTreeSet<ReadCoord> = BTreeSet::new();
-    let (omitted_whole, partial) = loop {
-        let (dead_whole, dead_partial) = graph.dead_plan(&forced_live);
-        if dead_whole.is_empty() && dead_partial.is_empty() {
-            return None;
-        }
-        let mut pruned_any = false;
-        for &v in &dead_whole {
-            if let Some(schema) = schemas.get(&v).filter(|_| !graph.scratch_read_vars.contains(&v)) {
-                // Validate fixed-schema all-dead records per field so schema-only
-                // `DOMAIN v` reads and retained-prime `u'` reads are handled
-                // uniformly; prune only failing fields so certifiable fields survive.
-                for f in schema {
-                    if !record_field_certifiable(&totality, v, schema, f, &dead_whole, &dead_partial, &initial, &steps) {
-                        forced_live.insert(ReadCoord::Field(v, f.clone()));
-                        pruned_any = true;
-                    }
-                }
-            } else if !whole_var_certifiable(&totality, v, &dead_whole, &dead_partial, &graph.scratch_read_vars, &initial, &steps) {
-                forced_live.insert(ReadCoord::Whole(v));
-                pruned_any = true;
-            }
-        }
-        for (&v, plan) in &dead_partial {
-            for f in &plan.dead_fields {
-                if !record_field_certifiable(&totality, v, &plan.schema, f, &dead_whole, &dead_partial, &initial, &steps) {
-                    forced_live.insert(ReadCoord::Field(v, f.clone()));
-                    pruned_any = true;
-                }
-            }
-        }
-        if !pruned_any {
-            pruned_any |=
-                extra_prune(&extra, &dead_whole, &dead_partial, &schemas, expand.opaque_vars_cache(), &totality, &steps, &mut forced_live)?;
-        }
-        if !pruned_any {
-            break (dead_whole, dead_partial);
-        }
-    };
-
-    let mut emitter = Emitter::new(program, &omitted_whole, &partial, &schemas, expand.opaque_vars_cache());
+    let plan = plan_erasure_on_branches(
+        program,
+        &initial,
+        &steps,
+        norm_spec,
+        &extra_obs,
+        avoid_str_keys,
+        &BTreeSet::new(),
+        expand.opaque_vars_cache(),
+        &totality,
+        |dw, dp, sch, ov, tot, st, fl| extra_prune(&extra, dw, dp, sch, ov, tot, st, fl),
+    )?;
+    let effective_spec = CheckSpec { invariants: &plan.discharged_invs, ..norm_spec };
+    let mut emitter = Emitter::new(program, &plan.omitted_whole, &plan.partial, &plan.schemas, expand.opaque_vars_cache());
     let open = emit(&mut emitter, &extra, &initial, &steps, effective_spec, &totality)?;
     let certificate = expand.attach_const_subst(open)?;
-    let view = build_erasure_view(program, &omitted_whole, &partial, init.span);
-    let mut fields = Vec::new();
-    for &v in &omitted_whole {
-        fields.push(program.vars[v.idx()].name.to_string());
-    }
-    for (&v, plan) in &partial {
-        for f in &plan.dead_fields {
-            fields.push(format!("{}.{f}", program.vars[v.idx()].name));
-        }
-    }
+    let view = build_erasure_view(program, &plan.omitted_whole, &plan.partial, init.span);
+    let fields = plan.field_labels(program);
     Some(FieldProjection {
         view,
         fields,
@@ -499,7 +571,7 @@ pub(super) fn build_erasure_view(
     Expr::new(ExprKind::Tuple(retained), span)
 }
 
-pub(super) fn constrained_observations_total(totality: &TotalityChecker<'_>, spec: CheckSpec<'_>) -> bool {
+pub(in crate::optimize::phase) fn constrained_observations_total(totality: &TotalityChecker<'_>, spec: CheckSpec<'_>) -> bool {
     let obs_env = CheckEnv::default();
     for obs in spec.init_props.iter().chain(spec.constraints.iter()) {
         if !totality.check_form_total(obs, false, false, &obs_env) {

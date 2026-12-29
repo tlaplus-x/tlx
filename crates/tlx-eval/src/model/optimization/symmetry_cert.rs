@@ -72,7 +72,7 @@ impl InterpModel {
             || (!self.state_projection && matches!(self.classify_view(), ViewKind::Custom))
             || self.ordered_projection.is_some()
             || (self.tau_action_count > 0 && (declared || !self.confluence_symmetry_eligible()))
-            || (!declared && (!self.group.is_empty() || cfg.symmetry.is_some()))
+            || (!declared && !self.group.is_empty())
             || !self.possible.is_empty()
             || !self.postconditions.is_empty()
             || self.alias.is_some()

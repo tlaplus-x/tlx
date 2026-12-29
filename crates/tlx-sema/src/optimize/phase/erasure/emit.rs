@@ -14,29 +14,30 @@ use super::record_fields::{
 };
 use super::{branch_hidden_binding_with_prime, resolve_branch_scratch, HiddenBinding};
 
-pub(super) enum ProjectedSlot {
+pub(in crate::optimize::phase) enum ProjectedSlot {
     Frame,
     Assign(Expr),
 }
 
-pub(super) struct ProjectedBranch {
-    pub(super) eff_branch: Branch,
-    pub(super) guard_id: usize,
-    pub(super) slot_bindings: Vec<ProjectedSlot>,
+pub(in crate::optimize::phase) struct ProjectedBranch {
+    pub(in crate::optimize::phase) eff_branch: Branch,
+    pub(in crate::optimize::phase) rewritten_branch: Branch,
+    pub(in crate::optimize::phase) guard_id: usize,
+    pub(in crate::optimize::phase) slot_bindings: Vec<ProjectedSlot>,
 }
 
-pub(super) struct Emitter<'a> {
-    pub(super) program: &'a Program,
-    pub(super) omitted_whole: &'a [VarId],
-    pub(super) partial: &'a BTreeMap<VarId, PartialRecordPlan>,
-    pub(super) schemas: BTreeMap<VarId, BTreeSet<Arc<str>>>,
-    pub(super) slots: Vec<HiddenSlot>,
-    pub(super) opaque_vars: &'a HashMap<DefId, Option<BTreeSet<VarId>>>,
-    pub(super) atoms: Vec<String>,
+pub(in crate::optimize::phase) struct Emitter<'a> {
+    pub(in crate::optimize::phase) program: &'a Program,
+    pub(in crate::optimize::phase) omitted_whole: &'a [VarId],
+    pub(in crate::optimize::phase) partial: &'a BTreeMap<VarId, PartialRecordPlan>,
+    pub(in crate::optimize::phase) schemas: BTreeMap<VarId, BTreeSet<Arc<str>>>,
+    pub(in crate::optimize::phase) slots: Vec<HiddenSlot>,
+    pub(in crate::optimize::phase) opaque_vars: &'a HashMap<DefId, Option<BTreeSet<VarId>>>,
+    pub(in crate::optimize::phase) atoms: Vec<String>,
 }
 
 impl<'a> Emitter<'a> {
-    pub(super) fn new(
+    pub(in crate::optimize::phase) fn new(
         program: &'a Program,
         omitted_whole: &'a [VarId],
         partial: &'a BTreeMap<VarId, PartialRecordPlan>,
@@ -89,7 +90,7 @@ impl<'a> Emitter<'a> {
         true
     }
 
-    pub(super) fn atom(&mut self, e: &Expr) -> Option<usize> {
+    pub(in crate::optimize::phase) fn atom(&mut self, e: &Expr) -> Option<usize> {
         if !self.independent(e) {
             return None;
         }
@@ -155,7 +156,7 @@ impl<'a> Emitter<'a> {
     /// Resolve scratch assignments, classify each hidden slot as framed or
     /// assigned, narrow retained record assignments, rewrite frames/domains,
     /// and intern the reduced branch guard shared by safety and temporal erasure.
-    pub(super) fn prepare_branch(&mut self, b: &Branch, primed: bool) -> Option<ProjectedBranch> {
+    pub(in crate::optimize::phase) fn prepare_branch(&mut self, b: &Branch, primed: bool) -> Option<ProjectedBranch> {
         let (eff_terms, resolved_rhs) =
             if primed { resolve_branch_scratch(b, self.omitted_whole)? } else { (b.terms.clone(), BTreeMap::new()) };
         let eff_branch = Branch { bounds: b.bounds.clone(), terms: eff_terms };
@@ -241,10 +242,11 @@ impl<'a> Emitter<'a> {
             .map(|bnd| Bound { vars: bnd.vars.clone(), set: rewrite_record_domains(&bnd.set, &self.schemas) })
             .collect();
         let guard_id = self.hidden_atom(format!("bounds: {rewritten_bounds:#?}\nterms: {terms:#?}"));
-        Some(ProjectedBranch { eff_branch, guard_id, slot_bindings })
+        let rewritten_branch = Branch { bounds: rewritten_bounds, terms };
+        Some(ProjectedBranch { eff_branch, rewritten_branch, guard_id, slot_bindings })
     }
 
-    pub(super) fn branch(&mut self, b: &Branch, primed: bool) -> Option<(String, String)> {
+    pub(in crate::optimize::phase) fn branch(&mut self, b: &Branch, primed: bool) -> Option<(String, String)> {
         let proj = self.prepare_branch(b, primed)?;
         let slots = self.slots.clone();
         let mut values = Vec::with_capacity(slots.len());
@@ -266,7 +268,7 @@ impl<'a> Emitter<'a> {
         Some((format!("sem.test {} c {d} choice.2", proj.guard_id), update))
     }
 
-    pub(super) fn emit(&mut self, initial: &[Branch], steps: &[Branch], spec: CheckSpec<'_>) -> Option<OpenCert> {
+    pub(in crate::optimize::phase) fn emit(&mut self, initial: &[Branch], steps: &[Branch], spec: CheckSpec<'_>) -> Option<OpenCert> {
         if self.slots.is_empty() {
             return None;
         }

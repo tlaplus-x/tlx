@@ -295,13 +295,18 @@ and `stats` values in counterexample and deadlock traces:
 TLX_PARANOID=1 TLX_SYMMETRY_PARANOID=1 ./target/release/tlx check proofs/symmetry/ErasedMultiKey.tla -optimize -compile
 ```
 
-The installed projection must be the exact retained-variable tuple. Unknown,
+The installed projection must be the exact retained-variable tuple (or a sequential
+`DerivedState -> Erasure -> PhaseField` projection certified via `GeneratedSequentialSymmetry`;
+see [proofs/derived/README.md](../derived/README.md)). Unknown,
 partial, overflowing, primed-RHS, or multi-binding hidden updates, reads of omitted
 variables, unsupported symmetry shapes and other projection kinds refuse
 composition. A declared tuple `VIEW` over distinct state variables uses the same gate: a
-full-retention tuple keeps the TLC fingerprint under the plain certificate, and a tuple that omits
+full-retention tuple keeps the TLC fingerprint under the plain certificate (and unblocks
+projections and symmetry identically to no `VIEW`), and a tuple that omits
 certified-erasable variables composes erasure with the orbit quotient (see the `TupleView`
-examples above); other user `VIEW` and `SYMMETRY` declarations retain the TLC path. Source
+examples above); active declared `.cfg` `SYMMETRY` composes with certified sequential
+projections (and empty declared `SYMMETRY` does not block reductions), while non-bijective user
+`VIEW`s under an active declared `SYMMETRY` retain the TLC path. Source
 lowering, domain/totality inference (`sym_totality`), independent semantic leaves,
 group closure and runtime projection/canonicalization remain trusted.
 

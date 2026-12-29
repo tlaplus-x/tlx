@@ -133,7 +133,6 @@ impl InterpModel {
             || !self.postconditions.is_empty()
             || self.alias.is_some()
             || !self.group.is_empty()
-            || cfg.symmetry.is_some()
             || !self.cfg_constants_allow_symmetry()
         {
             return None;

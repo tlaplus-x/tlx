@@ -677,6 +677,84 @@ pub(in crate::optimize::phase) fn visit_except_hoist_children<'a, T>(
     None
 }
 
+/// Policy for reversed equalities (`lhs = v` or `lhs = v'`) during
+/// [`scan_unique_branch_binding`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::optimize::phase) enum ReversedEqPolicy {
+    /// Reject any reversed equality targeting `v`.
+    Reject,
+    /// Accept `lhs = v` / `lhs = v'` as an assignment when `lhs` is not itself a
+    /// variable of the target phase (`DerivedState`).
+    AcceptNonVarLhs,
+    /// Ignore a trailing `u' = v'` (`u != v`) after `v'` is already uniquely
+    /// bound, for intra-step primed-scratch bindings (`Erasure`).
+    IgnoreAfterBoundOtherPrimed,
+}
+
+/// Deterministic unique binding discovered by [`scan_unique_branch_binding`].
+#[derive(Clone, Debug)]
+pub(in crate::optimize::phase) enum UniqueBranchBinding {
+    Assign { term_idx: usize, rhs: Expr },
+    Unchanged { ordinary: bool },
+}
+
+/// Scan `branch` for the unique deterministic binding (`v = rhs`, `v' = rhs`,
+/// or `UNCHANGED`) to `v`, rejecting membership constraints (`v \in S`,
+/// `v \subseteq S`) and duplicate/missing bindings.
+pub(in crate::optimize::phase) fn scan_unique_branch_binding(
+    branch: &Branch,
+    v: VarId,
+    primed: bool,
+    reversed_eq: ReversedEqPolicy,
+) -> Option<UniqueBranchBinding> {
+    let mut count = 0usize;
+    let mut found = None;
+    for (idx, term) in branch.terms.iter().enumerate() {
+        match &*term.kind {
+            ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 => {
+                if variable(&args[0], primed) == Some(v) {
+                    count += 1;
+                    found = Some(UniqueBranchBinding::Assign { term_idx: idx, rhs: args[1].clone() });
+                } else if variable(&args[1], primed) == Some(v) {
+                    match reversed_eq {
+                        ReversedEqPolicy::Reject => return None,
+                        ReversedEqPolicy::AcceptNonVarLhs => {
+                            if variable(&args[0], primed).is_none() {
+                                count += 1;
+                                found = Some(UniqueBranchBinding::Assign { term_idx: idx, rhs: args[0].clone() });
+                            } else {
+                                return None;
+                            }
+                        }
+                        ReversedEqPolicy::IgnoreAfterBoundOtherPrimed => {
+                            if !(primed && count == 1 && variable(&args[0], true).is_some_and(|u| u != v)) {
+                                return None;
+                            }
+                        }
+                    }
+                }
+            }
+            ExprKind::Builtin { op: B::In | B::SubsetEq, args } if args.len() == 2 => {
+                if variable(&args[0], primed) == Some(v) {
+                    return None;
+                }
+            }
+            ExprKind::Builtin { op: B::Unchanged, args } if primed && args.len() == 1 => {
+                let n = unchanged(&args[0], v);
+                if n > 0 {
+                    count += n;
+                    found = Some(UniqueBranchBinding::Unchanged { ordinary: super::ordinary_unchanged(&args[0]) });
+                }
+            }
+            _ => {}
+        }
+    }
+    if count != 1 {
+        return None;
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

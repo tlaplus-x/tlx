@@ -14,7 +14,6 @@ use super::super::super::{
         sort_check::SortTy,
         GroupInfo, GroupMask,
     },
-    OpenCert,
 };
 use super::super::lean::output::{write_liveness_tables, write_seed_phase_table, TableTypes};
 use super::super::{Analysis, Slot};
@@ -51,18 +50,8 @@ pub(super) struct RenderSpec<'a> {
     pub(super) var_sorts: Option<&'a [SortTy]>,
 }
 
-pub(super) fn render(spec: &RenderSpec<'_>) -> OpenCert {
-    let mut out = String::from(include_str!("../../../FieldCertificate.lean"));
-    out.push_str(include_str!("../../../EquivSymCertificate.lean"));
-    out.push_str(include_str!("../../../OrbitQuotient.lean"));
-    out.push_str(include_str!("../../../FieldSymCertificate.lean"));
-    out.push_str("\nnamespace TlxOptimization.GeneratedFieldSymmetry\n");
-    out.push_str(
-        "open TlxOptimization FieldRule EquivRule FieldSymRule\n\
-         noncomputable section\n\
-         set_option linter.unusedVariables false\n\
-         set_option maxRecDepth 20000\n",
-    );
+pub(super) fn render_body(spec: &RenderSpec<'_>) -> String {
+    let mut out = String::new();
     write_common_header(&mut out, spec.groups, spec.program.vars.len(), spec.ctx, spec.orig_init);
     if let Some(vs) = spec.var_sorts {
         write_sort_defs(&mut out, spec.groups, vs, &spec.ctx.atoms);
@@ -264,6 +253,5 @@ pub(super) fn render(spec: &RenderSpec<'_>) -> OpenCert {
         writeln!(out, "    | {i}, _ => {tactic}").unwrap();
     }
     writeln!(out, "    | _ + {}, h => exact absurd h (by omega)", spec.var_roles.len()).unwrap();
-
-    OpenCert::composed(out, "GeneratedFieldSymmetry", spec.constrained, "field", "fieldProject", "(model sem).FState", "FieldOrbit")
+    out
 }

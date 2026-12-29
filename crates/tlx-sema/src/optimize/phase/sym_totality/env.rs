@@ -133,11 +133,18 @@ impl CheckEnv {
     }
 
     pub(super) fn has_bound_all_vars(&self, num_vars: usize) -> bool {
+        self.has_bound_all_vars_except(num_vars, &[])
+    }
+
+    pub(super) fn has_bound_all_vars_except(&self, num_vars: usize, omitted: &[VarId]) -> bool {
         if self.unreachable {
             return true;
         }
         match &self.bound_vars {
-            Some((_, bv)) => (0..num_vars).all(|i| bv.contains(&VarId(i as u32))),
+            Some((_, bv)) => (0..num_vars).all(|i| {
+                let vid = VarId(i as u32);
+                omitted.contains(&vid) || bv.contains(&vid)
+            }),
             None => false,
         }
     }
