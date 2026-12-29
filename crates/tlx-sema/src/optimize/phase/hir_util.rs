@@ -330,12 +330,13 @@ pub(in crate::optimize::phase) fn try_subst_locals(e: &Expr, map: &HashMap<Local
     visit::subst_locals_bounded(&mut out, map, MAX_SUBST_DEPTH).then_some(out)
 }
 
-fn subst_at_in_place(e: &mut Expr, replacement: &Expr, depth: usize, max_depth: usize) -> bool {
+fn subst_at_in_place(e: &mut Expr, replacement: &Expr, depth: usize, max_depth: usize, replaced: &mut bool) -> bool {
     if depth >= max_depth {
         return false;
     }
     match &*e.kind {
         ExprKind::At => {
+            *replaced = true;
             let mut next = replacement.clone();
             if e.labeled {
                 next.labeled = true;
@@ -349,14 +350,14 @@ fn subst_at_in_place(e: &mut Expr, replacement: &Expr, depth: usize, max_depth: 
             // `EXCEPT`'s base, while `base` and `ExceptKey::Index` expressions
             // remain in the outer `@` scope.
             if let ExprKind::Except { base, updates } = std::sync::Arc::make_mut(&mut e.kind) {
-                if !subst_at_in_place(base, replacement, depth + 1, max_depth) {
+                if !subst_at_in_place(base, replacement, depth + 1, max_depth, replaced) {
                     return false;
                 }
                 for (path, _rhs) in updates.iter_mut() {
                     for seg in path.iter_mut() {
                         if let ExceptKey::Index(args) = seg {
                             for arg in args.iter_mut() {
-                                if !subst_at_in_place(arg, replacement, depth + 1, max_depth) {
+                                if !subst_at_in_place(arg, replacement, depth + 1, max_depth, replaced) {
                                     return false;
                                 }
                             }
@@ -368,23 +369,24 @@ fn subst_at_in_place(e: &mut Expr, replacement: &Expr, depth: usize, max_depth: 
         }
         _ => {
             let mut ok = true;
-            visit::children_mut(e, &mut |child| {
-                if ok && !subst_at_in_place(child, replacement, depth + 1, max_depth) {
-                    ok = false;
-                }
-            });
+            visit::children_mut(e, &mut |c| ok = ok && subst_at_in_place(c, replacement, depth + 1, max_depth, replaced));
             ok
         }
     }
 }
 
-/// Replace every free `ExprKind::At` (`@`) in `e` with `replacement`, stopping
-/// before nested `ExprKind::Except` update values (which rebind `@`) while
-/// rewriting `Except.base` and `ExceptKey::Index` expressions. Fails closed
-/// (`None`) if expression nesting reaches `max_depth`.
-pub(in crate::optimize::phase) fn try_subst_at_bounded(e: &Expr, replacement: &Expr, max_depth: usize) -> Option<Expr> {
+/// Replace every free `ExprKind::At` (`@`) in `e` with `replacement`, also
+/// reporting whether at least one free `@` was actually replaced. Stops before
+/// nested `ExprKind::Except` update values and fails closed at `max_depth`.
+pub(in crate::optimize::phase) fn try_subst_at_bounded_tracked(e: &Expr, replacement: &Expr, max_depth: usize) -> Option<(Expr, bool)> {
     let mut out = e.clone();
-    subst_at_in_place(&mut out, replacement, 0, max_depth).then_some(out)
+    let mut replaced = false;
+    subst_at_in_place(&mut out, replacement, 0, max_depth, &mut replaced).then_some((out, replaced))
+}
+
+/// Like [`try_subst_at_bounded_tracked`], discarding the replacement flag.
+pub(in crate::optimize::phase) fn try_subst_at_bounded(e: &Expr, replacement: &Expr, max_depth: usize) -> Option<Expr> {
+    try_subst_at_bounded_tracked(e, replacement, max_depth).map(|(out, _)| out)
 }
 
 /// Whether a normalized HIR expression contains only pure, non-temporal,

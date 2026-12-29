@@ -1,10 +1,8 @@
-//! Fixed-schema record decomposition, sound pure-constant simplification, and
-//! field-level backward liveness for `ErasureRule` and `ErasedEquivRule`.
+//! Fixed-schema record decomposition and field-level backward liveness for
+//! `ErasureRule` and `ErasedEquivRule`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-
-use tlx_front::cfg::CfgValue;
 
 use crate::{
     builtins::{Builtin as B, Effect},
@@ -13,13 +11,12 @@ use crate::{
 };
 
 use super::super::{
-    expr_structurally_eq, mentions_phase_var, mentions_var, ordinary_unchanged, sym_totality::ConstInfo, try_subst_at_bounded, variable,
-    Branch, MAX_SUBST_DEPTH,
+    expr_structurally_eq, mentions_phase_var, mentions_var, ordinary_unchanged, try_subst_at_bounded_tracked, variable, Branch,
+    MAX_SUBST_DEPTH,
 };
 
-const MAX_SIMPLIFY_DEPTH: usize = 96;
 const MAX_DECOMPOSE_DEPTH: usize = 64;
-const MAX_SCHEMA_FIELDS: usize = 64;
+pub(in crate::optimize::phase) const MAX_SCHEMA_FIELDS: usize = 64;
 
 /// A single erased coordinate: either a whole state variable or one dead field
 /// of a variable proven to maintain an invariant fixed record schema.
@@ -49,6 +46,10 @@ pub(in crate::optimize::phase) struct DecomposedRecord {
     pub(in crate::optimize::phase) conds: Vec<Expr>,
     /// Shadowed expressions in `@@` / `EXCEPT` still evaluated at runtime.
     pub(in crate::optimize::phase) shadowed: Vec<Expr>,
+    /// Surviving fields whose value incorporates an actual free-`@`
+    /// substitution from an `EXCEPT` update, which may expose newly foldable
+    /// constant expressions inside those fields only.
+    pub(in crate::optimize::phase) substituted_at_fields: BTreeSet<Arc<str>>,
 }
 
 /// Per-branch record-variable binding for a fixed-schema variable.
@@ -56,395 +57,6 @@ pub(in crate::optimize::phase) struct DecomposedRecord {
 pub(in crate::optimize::phase) enum RecordBranchBinding {
     Unchanged,
     Assign { term_idx: usize, decomposed: DecomposedRecord },
-}
-
-/// Whether `e` is statically guaranteed to evaluate without runtime error in
-/// any well-scoped state (so dropping it when selecting a sibling tuple/record
-/// element or checking `k \in DOMAIN rec` cannot suppress an evaluation error).
-///
-/// Rejects `Var(_)` (may be unassigned during `Init`), unassigned or
-/// operator-substituted `Const(_)` (only `.cfg` value-bound constants are
-/// infallible), unbound `Local(_)` (only in-scope value-bound quantifier /
-/// comprehension / function / bounded-`CHOOSE` locals are infallible), and
-/// `SetEnum` with `>= 2` elements (element comparison during set normalization
-/// can error on incomparable values).
-fn const_i32(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>) -> Option<i32> {
-    match &*e.kind {
-        ExprKind::Num(n) => i32::try_from(*n).ok(),
-        ExprKind::Builtin { op: B::Neg, args } if args.len() == 1 => const_i32(&args[0], const_info)?.checked_neg(),
-        ExprKind::Const(cid) => match const_info.get(cid) {
-            Some(ConstInfo::Value(CfgValue::Int(n))) => i32::try_from(*n).ok(),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn is_homogeneous_scalar_set(es: &[Expr], const_info: &BTreeMap<ConstId, ConstInfo<'_>>) -> bool {
-    if es.len() <= 1 {
-        return false;
-    }
-    let all_int = es.iter().all(|x| const_i32(x, const_info).is_some());
-    let all_str = es.iter().all(|x| match &*x.kind {
-        ExprKind::Str(_) => true,
-        ExprKind::Const(cid) => matches!(const_info.get(cid), Some(ConstInfo::Value(CfgValue::Str(_)))),
-        _ => false,
-    });
-    let all_bool = es.iter().all(|x| match &*x.kind {
-        ExprKind::Bool(_) => true,
-        ExprKind::Const(cid) => matches!(const_info.get(cid), Some(ConstInfo::Value(CfgValue::Bool(_)))),
-        _ => false,
-    });
-    all_int || all_str || all_bool
-}
-
-fn const_string_set_keys(e: &Expr) -> Option<BTreeSet<Arc<str>>> {
-    let ExprKind::SetEnum(es) = &*e.kind else { return None };
-    if es.len() > MAX_SCHEMA_FIELDS {
-        return None;
-    }
-    let mut keys = BTreeSet::new();
-    for item in es {
-        let ExprKind::Str(s) = &*item.kind else { return None };
-        keys.insert(s.clone());
-    }
-    Some(keys)
-}
-
-pub(in crate::optimize::phase) fn is_provably_infallible(
-    e: &Expr,
-    const_info: &BTreeMap<ConstId, ConstInfo<'_>>,
-    bound_locals: &[LocalId],
-    depth: usize,
-) -> bool {
-    if depth >= MAX_SIMPLIFY_DEPTH {
-        return false;
-    }
-    match &*e.kind {
-        ExprKind::Bool(_) | ExprKind::Str(_) | ExprKind::CfgLiteral(_) => true,
-        ExprKind::Local(lid) => bound_locals.contains(lid),
-        ExprKind::Const(cid) => matches!(const_info.get(cid), Some(ConstInfo::Value(_))),
-        ExprKind::Num(n) => i32::try_from(*n).is_ok(),
-        ExprKind::Tuple(es) => es.iter().all(|x| is_provably_infallible(x, const_info, bound_locals, depth + 1)),
-        ExprKind::SetEnum(es) => {
-            (es.len() <= 1 && es.iter().all(|x| is_provably_infallible(x, const_info, bound_locals, depth + 1)))
-                || is_homogeneous_scalar_set(es, const_info)
-        }
-        ExprKind::Record(fs) => fs.iter().all(|(_, v)| is_provably_infallible(v, const_info, bound_locals, depth + 1)),
-        ExprKind::Builtin { op: B::DotDot, args } if args.len() == 2 => {
-            matches!(
-                (const_i32(&args[0], const_info), const_i32(&args[1], const_info)),
-                (Some(lo), Some(hi)) if hi.saturating_sub(lo) <= 10_000
-            )
-        }
-        ExprKind::Builtin { op: B::ColonGt, args } if args.len() == 2 => {
-            is_provably_infallible(&args[0], const_info, bound_locals, depth + 1)
-                && is_provably_infallible(&args[1], const_info, bound_locals, depth + 1)
-        }
-        ExprKind::Builtin { op: B::AtAt, args } if args.len() == 2 => decompose_fixed_record(e, None).is_some_and(|dec| {
-            dec.conds.is_empty()
-                && dec.fields.values().all(|v| is_provably_infallible(v, const_info, bound_locals, depth + 1))
-                && dec.shadowed.iter().all(|v| is_provably_infallible(v, const_info, bound_locals, depth + 1))
-        }),
-        ExprKind::Except { .. } => decompose_fixed_record(e, None).is_some_and(|dec| {
-            dec.conds.is_empty()
-                && dec.fields.values().all(|v| is_provably_infallible(v, const_info, bound_locals, depth + 1))
-                && dec.shadowed.iter().all(|v| is_provably_infallible(v, const_info, bound_locals, depth + 1))
-        }),
-        ExprKind::FnConstruct { bounds, body } if bounds.len() == 1 => {
-            if let BoundVars::Many(ids) = &bounds[0].vars {
-                if ids.len() == 1 && const_string_set_keys(&bounds[0].set).is_some() {
-                    let mut extended = bound_locals.to_vec();
-                    extended.push(ids[0]);
-                    return is_provably_infallible(body, const_info, &extended, depth + 1);
-                }
-            }
-            false
-        }
-        _ => false,
-    }
-}
-
-fn constant_record_domain_keys(
-    rec: &Expr,
-    const_info: &BTreeMap<ConstId, ConstInfo<'_>>,
-    bound_locals: &[LocalId],
-) -> Option<BTreeSet<Arc<str>>> {
-    if let Some(dec) = decompose_fixed_record(rec, None) {
-        if dec.conds.is_empty()
-            && dec.fields.values().all(|v| is_provably_infallible(v, const_info, bound_locals, 0))
-            && dec.shadowed.iter().all(|v| is_provably_infallible(v, const_info, bound_locals, 0))
-        {
-            return Some(dec.fields.into_keys().collect());
-        }
-    }
-    if let ExprKind::FnConstruct { bounds, body } = &*rec.kind {
-        if bounds.len() == 1 {
-            if let BoundVars::Many(ids) = &bounds[0].vars {
-                if ids.len() == 1 {
-                    if let Some(keys) = const_string_set_keys(&bounds[0].set) {
-                        let mut extended = bound_locals.to_vec();
-                        extended.push(ids[0]);
-                        if is_provably_infallible(body, const_info, &extended, 0) {
-                            return Some(keys);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
-fn fold_constant_record_field(
-    rec: &Expr,
-    field: &str,
-    const_info: &BTreeMap<ConstId, ConstInfo<'_>>,
-    bound_locals: &[LocalId],
-) -> Option<Expr> {
-    let dec = decompose_fixed_record(rec, None)?;
-    if !dec.conds.is_empty() {
-        return None;
-    }
-    let val = dec.fields.get(field)?.clone();
-    let others_ok = dec.fields.iter().all(|(f, v)| &**f == field || is_provably_infallible(v, const_info, bound_locals, 0));
-    let shadowed_ok = dec.shadowed.iter().all(|v| is_provably_infallible(v, const_info, bound_locals, 0));
-    (others_ok && shadowed_ok).then_some(val)
-}
-
-/// Whether `e` is syntactically guaranteed to yield a boolean whenever it
-/// evaluates without error, so stripping a redundant `TRUE` conjunct from
-/// `e /\ TRUE` cannot suppress a TLC non-boolean runtime error.
-fn is_syntactically_boolean(e: &Expr, depth: usize) -> bool {
-    if depth >= MAX_SIMPLIFY_DEPTH {
-        return false;
-    }
-    match &*e.kind {
-        ExprKind::Bool(_) | ExprKind::And(_) | ExprKind::Or(_) | ExprKind::Quant { .. } => true,
-        ExprKind::Builtin { op, .. } => matches!(
-            op,
-            B::Eq
-                | B::Neq
-                | B::Lt
-                | B::Le
-                | B::Gt
-                | B::Ge
-                | B::In
-                | B::NotIn
-                | B::SubsetEq
-                | B::Not
-                | B::Implies
-                | B::Equiv
-                | B::Unchanged
-                | B::Enabled
-        ),
-        ExprKind::If { then, els, .. } => is_syntactically_boolean(then, depth + 1) && is_syntactically_boolean(els, depth + 1),
-        _ => false,
-    }
-}
-
-/// Sound, error-preserving constant simplification for pure literal
-/// equalities, static record `DOMAIN` checks, `IF`/`CASE` on boolean literals,
-/// and infallible-sibling tuple/record projections, gated on `.cfg`-assigned
-/// constants in `const_info` and value-bound locals in scope.
-pub(in crate::optimize::phase) fn simplify_pure_const_with(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>) -> Expr {
-    let mut bound_locals = Vec::new();
-    simplify_rec(e, const_info, &mut bound_locals, 0)
-}
-
-#[cfg(test)]
-fn simplify_pure_const(e: &Expr) -> Expr {
-    simplify_pure_const_with(e, &BTreeMap::new())
-}
-
-/// Recursively simplify every child of `rebuilt`, pushing value-bound locals
-/// onto `bound_locals` only while descending into their scopes (and never into
-/// a binder's own domain set or call-by-name `LAMBDA` parameters).
-fn simplify_children(rebuilt: &mut Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>, bound_locals: &mut Vec<LocalId>, depth: usize) {
-    match Arc::make_mut(&mut rebuilt.kind) {
-        ExprKind::Quant { bounds, body, .. } | ExprKind::FnConstruct { bounds, body } => {
-            for b in bounds.iter_mut() {
-                b.set = simplify_rec(&b.set, const_info, bound_locals, depth);
-            }
-            let mark = bound_locals.len();
-            for b in bounds.iter() {
-                bound_locals.extend_from_slice(b.vars.locals());
-            }
-            *body = simplify_rec(body, const_info, bound_locals, depth);
-            bound_locals.truncate(mark);
-        }
-        ExprKind::SetMap { expr, bounds } => {
-            for b in bounds.iter_mut() {
-                b.set = simplify_rec(&b.set, const_info, bound_locals, depth);
-            }
-            let mark = bound_locals.len();
-            for b in bounds.iter() {
-                bound_locals.extend_from_slice(b.vars.locals());
-            }
-            *expr = simplify_rec(expr, const_info, bound_locals, depth);
-            bound_locals.truncate(mark);
-        }
-        ExprKind::SetFilter { bound, pred } => {
-            bound.set = simplify_rec(&bound.set, const_info, bound_locals, depth);
-            let mark = bound_locals.len();
-            bound_locals.extend_from_slice(bound.vars.locals());
-            *pred = simplify_rec(pred, const_info, bound_locals, depth);
-            bound_locals.truncate(mark);
-        }
-        ExprKind::Choose { vars, set, body } => {
-            let has_set = if let Some(s) = set {
-                *s = simplify_rec(s, const_info, bound_locals, depth);
-                true
-            } else {
-                false
-            };
-            let mark = bound_locals.len();
-            if has_set {
-                bound_locals.extend_from_slice(vars.locals());
-            }
-            *body = simplify_rec(body, const_info, bound_locals, depth);
-            bound_locals.truncate(mark);
-        }
-        _ => {
-            visit::children_mut(rebuilt, &mut |c| *c = simplify_rec(c, const_info, bound_locals, depth));
-        }
-    }
-}
-
-fn simplify_rec(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>, bound_locals: &mut Vec<LocalId>, depth: usize) -> Expr {
-    if depth >= MAX_SIMPLIFY_DEPTH {
-        return e.clone();
-    }
-    let span = e.span;
-    let mut rebuilt = Expr::new((*e.kind).clone(), span);
-    simplify_children(&mut rebuilt, const_info, bound_locals, depth + 1);
-
-    match &*rebuilt.kind {
-        ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => {
-            if let ExprKind::Bool(b) = &*args[0].kind {
-                return Expr::new(ExprKind::Bool(!b), span);
-            }
-        }
-        ExprKind::Builtin { op: op @ (B::Eq | B::Neq), args } if args.len() == 2 => {
-            let eq = match (&*args[0].kind, &*args[1].kind) {
-                (ExprKind::Str(a), ExprKind::Str(b)) => Some(a == b),
-                (ExprKind::Bool(a), ExprKind::Bool(b)) => Some(a == b),
-                (ExprKind::Num(a), ExprKind::Num(b)) if i32::try_from(*a).is_ok() && i32::try_from(*b).is_ok() => Some(a == b),
-                _ => None,
-            };
-            if let Some(eq) = eq {
-                return Expr::new(ExprKind::Bool(if *op == B::Eq { eq } else { !eq }), span);
-            }
-        }
-        ExprKind::Builtin { op: op @ (B::In | B::NotIn), args } if args.len() == 2 => {
-            if let (ExprKind::Str(key), ExprKind::Builtin { op: B::Domain, args: dargs }) = (&*args[0].kind, &*args[1].kind) {
-                if let [rec] = dargs.as_slice() {
-                    if let Some(keys) = constant_record_domain_keys(rec, const_info, bound_locals) {
-                        let member = keys.contains(key);
-                        return Expr::new(ExprKind::Bool(if *op == B::In { member } else { !member }), span);
-                    }
-                }
-            }
-        }
-        ExprKind::Builtin { op: B::Implies, args } if args.len() == 2 => match &*args[0].kind {
-            ExprKind::Bool(false) => return Expr::new(ExprKind::Bool(true), span),
-            ExprKind::Bool(true) if is_syntactically_boolean(&args[1], 0) => return args[1].clone(),
-            _ => {}
-        },
-        ExprKind::Builtin { op: B::Equiv, args } if args.len() == 2 => match (&*args[0].kind, &*args[1].kind) {
-            (ExprKind::Bool(true), _) if is_syntactically_boolean(&args[1], 0) => return args[1].clone(),
-            (_, ExprKind::Bool(true)) if is_syntactically_boolean(&args[0], 0) => return args[0].clone(),
-            (ExprKind::Bool(false), _) if is_syntactically_boolean(&args[1], 0) => {
-                return Expr::new(ExprKind::Builtin { op: B::Not, args: vec![args[1].clone()] }, span);
-            }
-            (_, ExprKind::Bool(false)) if is_syntactically_boolean(&args[0], 0) => {
-                return Expr::new(ExprKind::Builtin { op: B::Not, args: vec![args[0].clone()] }, span);
-            }
-            _ => {}
-        },
-        ExprKind::If { cond, then, els } => match &*cond.kind {
-            ExprKind::Bool(true) => return then.clone(),
-            ExprKind::Bool(false) => return els.clone(),
-            _ => {}
-        },
-        ExprKind::Case { arms, other } => {
-            let mut kept = Vec::with_capacity(arms.len());
-            for (g, b) in arms {
-                match &*g.kind {
-                    ExprKind::Bool(false) => continue,
-                    ExprKind::Bool(true) if kept.is_empty() => return b.clone(),
-                    _ => kept.push((g.clone(), b.clone())),
-                }
-            }
-            if kept.is_empty() {
-                if let Some(o) = other {
-                    return o.clone();
-                }
-            } else if kept.len() != arms.len() {
-                return Expr::new(ExprKind::Case { arms: kept, other: other.clone() }, span);
-            }
-        }
-        ExprKind::FnApp { func, args } if args.len() == 1 => match (&*func.kind, &*args[0].kind) {
-            (ExprKind::Tuple(es), ExprKind::Num(n)) => {
-                if let Ok(idx) = usize::try_from(*n) {
-                    if (1..=es.len()).contains(&idx)
-                        && es.iter().enumerate().all(|(i, x)| i + 1 == idx || is_provably_infallible(x, const_info, bound_locals, 0))
-                    {
-                        return es[idx - 1].clone();
-                    }
-                }
-            }
-            (_, ExprKind::Str(field)) => {
-                if let Some(val) = fold_constant_record_field(func, field, const_info, bound_locals) {
-                    return val;
-                }
-            }
-            _ => {}
-        },
-        ExprKind::Field { record, field } => {
-            if let Some(val) = fold_constant_record_field(record, field, const_info, bound_locals) {
-                return val;
-            }
-        }
-        ExprKind::And(es) if !es.is_empty() => {
-            if matches!(&*es[0].kind, ExprKind::Bool(false)) {
-                return Expr::new(ExprKind::Bool(false), span);
-            }
-            let kept: Vec<Expr> = es.iter().filter(|x| !matches!(&*x.kind, ExprKind::Bool(true))).cloned().collect();
-            if kept.is_empty() {
-                return Expr::new(ExprKind::Bool(true), span);
-            }
-            if kept.len() == 1 {
-                if is_syntactically_boolean(&kept[0], 0) {
-                    return kept.into_iter().next().unwrap();
-                }
-                return rebuilt;
-            }
-            if kept.len() != es.len() {
-                return Expr::new(ExprKind::And(kept), span);
-            }
-        }
-        ExprKind::Or(es) if !es.is_empty() => {
-            if matches!(&*es[0].kind, ExprKind::Bool(true)) {
-                return Expr::new(ExprKind::Bool(true), span);
-            }
-            let kept: Vec<Expr> = es.iter().filter(|x| !matches!(&*x.kind, ExprKind::Bool(false))).cloned().collect();
-            if kept.is_empty() {
-                return Expr::new(ExprKind::Bool(false), span);
-            }
-            if kept.len() == 1 {
-                if is_syntactically_boolean(&kept[0], 0) {
-                    return kept.into_iter().next().unwrap();
-                }
-                return rebuilt;
-            }
-            if kept.len() != es.len() {
-                return Expr::new(ExprKind::Or(kept), span);
-            }
-        }
-        _ => {}
-    }
-    rebuilt
 }
 
 /// Check if `e` is `v.field` or `v["field"]` for the given state variable `v`.
@@ -485,6 +97,52 @@ pub(in crate::optimize::phase) fn decompose_fixed_record(
     decompose_rec(e, base_var, 0)
 }
 
+fn merge_conditional_records(
+    span: Span,
+    cond_arms: Vec<(Expr, DecomposedRecord)>,
+    fallback: DecomposedRecord,
+    is_if: bool,
+) -> Option<DecomposedRecord> {
+    let mut conds = Vec::new();
+    let mut shadowed = fallback.shadowed;
+    let mut arm_records = Vec::with_capacity(cond_arms.len());
+    for (guard, rec) in cond_arms {
+        if rec.fields.len() != fallback.fields.len() || !rec.fields.keys().eq(fallback.fields.keys()) {
+            return None;
+        }
+        conds.push(guard.clone());
+        conds.extend(rec.conds);
+        shadowed.extend(rec.shadowed);
+        arm_records.push((guard, rec.fields, rec.substituted_at_fields));
+    }
+    conds.extend(fallback.conds);
+    let mut fields = BTreeMap::new();
+    let mut substituted_at_fields = BTreeSet::new();
+    for (k, fb_val) in fallback.fields {
+        let all_same = arm_records.iter().all(|(_, m, _)| expr_structurally_eq(&m[&k], &fb_val));
+        let (merged, has_subst) = if all_same {
+            let sat = if is_if { arm_records[0].2.contains(&k) } else { fallback.substituted_at_fields.contains(&k) };
+            let val = if is_if { arm_records[0].1[&k].clone() } else { fb_val };
+            (val, sat)
+        } else {
+            let sat = fallback.substituted_at_fields.contains(&k) || arm_records.iter().any(|(_, _, s)| s.contains(&k));
+            let expr = if is_if {
+                let (cond, m, _) = &arm_records[0];
+                Expr::new(ExprKind::If { cond: cond.clone(), then: m[&k].clone(), els: fb_val }, span)
+            } else {
+                let field_arms = arm_records.iter().map(|(g, m, _)| (g.clone(), m[&k].clone())).collect();
+                Expr::new(ExprKind::Case { arms: field_arms, other: Some(fb_val) }, span)
+            };
+            (expr, sat)
+        };
+        if has_subst {
+            substituted_at_fields.insert(k.clone());
+        }
+        fields.insert(k, merged);
+    }
+    Some(DecomposedRecord { fields, conds, shadowed, substituted_at_fields })
+}
+
 fn decompose_rec(e: &Expr, base_var: Option<(VarId, &BTreeSet<Arc<str>>)>, depth: usize) -> Option<DecomposedRecord> {
     if depth >= MAX_DECOMPOSE_DEPTH {
         return None;
@@ -499,7 +157,7 @@ fn decompose_rec(e: &Expr, base_var: Option<(VarId, &BTreeSet<Arc<str>>)>, depth
                 .iter()
                 .map(|f| (f.clone(), Expr::new(ExprKind::Field { record: Expr::new(ExprKind::Var(v), e.span), field: f.clone() }, e.span)))
                 .collect();
-            Some(DecomposedRecord { fields, conds: Vec::new(), shadowed: Vec::new() })
+            Some(DecomposedRecord { fields, conds: Vec::new(), shadowed: Vec::new(), substituted_at_fields: BTreeSet::new() })
         }
         ExprKind::Record(fs) if !fs.is_empty() && fs.len() <= MAX_SCHEMA_FIELDS => {
             let mut fields = BTreeMap::new();
@@ -508,11 +166,16 @@ fn decompose_rec(e: &Expr, base_var: Option<(VarId, &BTreeSet<Arc<str>>)>, depth
                     return None;
                 }
             }
-            Some(DecomposedRecord { fields, conds: Vec::new(), shadowed: Vec::new() })
+            Some(DecomposedRecord { fields, conds: Vec::new(), shadowed: Vec::new(), substituted_at_fields: BTreeSet::new() })
         }
         ExprKind::Builtin { op: B::ColonGt, args } if args.len() == 2 => {
             let ExprKind::Str(field) = &*args[0].kind else { return None };
-            Some(DecomposedRecord { fields: BTreeMap::from([(field.clone(), args[1].clone())]), conds: Vec::new(), shadowed: Vec::new() })
+            Some(DecomposedRecord {
+                fields: BTreeMap::from([(field.clone(), args[1].clone())]),
+                conds: Vec::new(),
+                shadowed: Vec::new(),
+                substituted_at_fields: BTreeSet::new(),
+            })
         }
         ExprKind::Builtin { op: B::AtAt, args } if args.len() == 2 => {
             let left = decompose_rec(&args[0], base_var, depth + 1)?;
@@ -525,17 +188,23 @@ fn decompose_rec(e: &Expr, base_var: Option<(VarId, &BTreeSet<Arc<str>>)>, depth
             shadowed.extend(right.shadowed);
             let mut conds = left.conds;
             conds.extend(right.conds);
+            let mut substituted_at_fields = right.substituted_at_fields;
             for (k, val) in left.fields {
                 if let Some(old) = right.fields.insert(k.clone(), val) {
                     if !is_var_field_read(&old, base_id, &k) {
                         shadowed.push(old);
                     }
                 }
+                if left.substituted_at_fields.contains(&k) {
+                    substituted_at_fields.insert(k);
+                } else {
+                    substituted_at_fields.remove(&k);
+                }
             }
             if right.fields.len() > MAX_SCHEMA_FIELDS {
                 return None;
             }
-            Some(DecomposedRecord { fields: right.fields, conds, shadowed })
+            Some(DecomposedRecord { fields: right.fields, conds, shadowed, substituted_at_fields })
         }
         ExprKind::Except { base, updates } if !updates.is_empty() => {
             let mut rec = decompose_rec(base, base_var, depth + 1)?;
@@ -551,7 +220,12 @@ fn decompose_rec(e: &Expr, base_var: Option<(VarId, &BTreeSet<Arc<str>>)>, depth
                     _ => return None,
                 };
                 let old = rec.fields.get(&field)?.clone();
-                let resolved = try_subst_at_bounded(rhs, &old, MAX_SUBST_DEPTH)?;
+                let (resolved, did_subst) = try_subst_at_bounded_tracked(rhs, &old, MAX_SUBST_DEPTH)?;
+                if did_subst {
+                    rec.substituted_at_fields.insert(field.clone());
+                } else {
+                    rec.substituted_at_fields.remove(&field);
+                }
                 if !is_var_field_read(&old, base_id, &field) {
                     rec.shadowed.push(old);
                 }
@@ -562,54 +236,15 @@ fn decompose_rec(e: &Expr, base_var: Option<(VarId, &BTreeSet<Arc<str>>)>, depth
         ExprKind::If { cond, then, els } => {
             let t = decompose_rec(then, base_var, depth + 1)?;
             let f = decompose_rec(els, base_var, depth + 1)?;
-            if t.fields.len() != f.fields.len() || !t.fields.keys().eq(f.fields.keys()) {
-                return None;
-            }
-            let mut conds = vec![cond.clone()];
-            conds.extend(t.conds);
-            conds.extend(f.conds);
-            let mut shadowed = t.shadowed;
-            shadowed.extend(f.shadowed);
-            let mut fields = BTreeMap::new();
-            for (k, tv) in t.fields {
-                let fv = &f.fields[&k];
-                let merged = if expr_structurally_eq(&tv, fv) {
-                    tv
-                } else {
-                    Expr::new(ExprKind::If { cond: cond.clone(), then: tv, els: fv.clone() }, e.span)
-                };
-                fields.insert(k, merged);
-            }
-            Some(DecomposedRecord { fields, conds, shadowed })
+            merge_conditional_records(e.span, vec![(cond.clone(), t)], f, true)
         }
         ExprKind::Case { arms, other: Some(oth) } if !arms.is_empty() => {
             let oth_rec = decompose_rec(oth, base_var, depth + 1)?;
-            let mut arm_recs = Vec::with_capacity(arms.len());
-            let mut conds = Vec::new();
-            let mut shadowed = oth_rec.shadowed;
+            let mut cond_arms = Vec::with_capacity(arms.len());
             for (guard, body) in arms {
-                let rec = decompose_rec(body, base_var, depth + 1)?;
-                if rec.fields.len() != oth_rec.fields.len() || !rec.fields.keys().eq(oth_rec.fields.keys()) {
-                    return None;
-                }
-                conds.push(guard.clone());
-                conds.extend(rec.conds);
-                shadowed.extend(rec.shadowed);
-                arm_recs.push((guard.clone(), rec.fields));
+                cond_arms.push((guard.clone(), decompose_rec(body, base_var, depth + 1)?));
             }
-            conds.extend(oth_rec.conds);
-            let mut fields = BTreeMap::new();
-            for (k, oth_val) in oth_rec.fields {
-                let all_same = arm_recs.iter().all(|(_, m)| expr_structurally_eq(&m[&k], &oth_val));
-                let merged = if all_same {
-                    oth_val
-                } else {
-                    let field_arms = arm_recs.iter().map(|(g, m)| (g.clone(), m[&k].clone())).collect();
-                    Expr::new(ExprKind::Case { arms: field_arms, other: Some(oth_val) }, e.span)
-                };
-                fields.insert(k, merged);
-            }
-            Some(DecomposedRecord { fields, conds, shadowed })
+            merge_conditional_records(e.span, cond_arms, oth_rec, false)
         }
         _ => None,
     }
@@ -1297,129 +932,4 @@ pub(in crate::optimize::phase) fn build_narrowed_record_assign(
     let live_entries = plan.live_fields.iter().map(|f| (f.clone(), decomposed.fields[f].clone())).collect();
     let rhs = Expr::new(ExprKind::Record(live_entries), span);
     Expr::new(ExprKind::Builtin { op: B::Eq, args: vec![lhs, rhs] }, span)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tlx_front::cfg::CfgValue;
-
-    fn sp() -> Span {
-        Span::default()
-    }
-
-    fn num(n: i128) -> Expr {
-        Expr::new(ExprKind::Num(n), sp())
-    }
-
-    fn str_e(s: &str) -> Expr {
-        Expr::new(ExprKind::Str(Arc::from(s)), sp())
-    }
-
-    fn rec_field_proj(a_val: Expr) -> Expr {
-        let rec = Expr::new(ExprKind::Record(vec![(Arc::from("a"), a_val), (Arc::from("b"), num(2))]), sp());
-        Expr::new(ExprKind::Field { record: rec, field: Arc::from("b") }, sp())
-    }
-
-    fn rec_domain_check(a_val: Expr) -> Expr {
-        let rec = Expr::new(ExprKind::Record(vec![(Arc::from("a"), a_val), (Arc::from("b"), num(2))]), sp());
-        let dom = Expr::new(ExprKind::Builtin { op: B::Domain, args: vec![rec] }, sp());
-        Expr::new(ExprKind::Builtin { op: B::In, args: vec![str_e("b"), dom] }, sp())
-    }
-
-    fn tuple_proj(first: Expr) -> Expr {
-        let tup = Expr::new(ExprKind::Tuple(vec![first, num(2)]), sp());
-        Expr::new(ExprKind::FnApp { func: tup, args: vec![num(2)] }, sp())
-    }
-
-    #[test]
-    fn simplify_gates_consts_on_cfg_value_bindings() {
-        let c = ConstId(0);
-        let c_expr = Expr::new(ExprKind::Const(c), sp());
-
-        // Empty const_info rejects all Const(_) expressions.
-        for e in [rec_field_proj(c_expr.clone()), rec_domain_check(c_expr.clone()), tuple_proj(c_expr.clone())] {
-            let out = simplify_pure_const(&e);
-            assert!(!matches!(&*out.kind, ExprKind::Num(2) | ExprKind::Bool(true)), "must not simplify unassigned const: {out:?}");
-        }
-
-        // ConstInfo::Subst and ConstInfo::Builtin must NOT be treated as infallible values.
-        for bad_info in [ConstInfo::Subst(DefId(0)), ConstInfo::Builtin(B::Nat)] {
-            let map = BTreeMap::from([(c, bad_info)]);
-            let out = simplify_pure_const_with(&rec_field_proj(c_expr.clone()), &map);
-            assert!(matches!(&*out.kind, ExprKind::Field { .. }), "must not simplify non-value const: {out:?}");
-        }
-
-        // ConstInfo::Value simplifies record projections, DOMAIN checks, and tuple projections.
-        let val = CfgValue::Int(5);
-        let assigned = BTreeMap::from([(c, ConstInfo::Value(&val))]);
-        assert!(matches!(&*simplify_pure_const_with(&rec_field_proj(c_expr.clone()), &assigned).kind, ExprKind::Num(2)));
-        assert!(matches!(&*simplify_pure_const_with(&rec_domain_check(c_expr.clone()), &assigned).kind, ExprKind::Bool(true)));
-        assert!(matches!(&*simplify_pure_const_with(&tuple_proj(c_expr), &assigned).kind, ExprKind::Num(2)));
-    }
-
-    #[test]
-    fn simplify_gates_locals_on_in_scope_value_binders() {
-        let k = LocalId(0);
-        let k_expr = Expr::new(ExprKind::Local(k), sp());
-        let set_12 = Expr::new(ExprKind::SetEnum(vec![num(1), num(2)]), sp());
-        let bound = Bound { vars: BoundVars::Many(vec![k]), set: set_12.clone() };
-
-        // Unbound local is NOT simplified.
-        assert!(matches!(&*simplify_pure_const(&rec_field_proj(k_expr.clone())).kind, ExprKind::Field { .. }));
-
-        // Value-bound locals inside Quant, FnConstruct, SetMap, SetFilter, and bounded Choose simplify.
-        let quant =
-            Expr::new(ExprKind::Quant { kind: QuantKind::Forall, bounds: vec![bound.clone()], body: rec_field_proj(k_expr.clone()) }, sp());
-        let ExprKind::Quant { body, .. } = &*simplify_pure_const(&quant).kind else { panic!() };
-        assert!(matches!(&*body.kind, ExprKind::Num(2)));
-
-        let fnc = Expr::new(ExprKind::FnConstruct { bounds: vec![bound.clone()], body: rec_field_proj(k_expr.clone()) }, sp());
-        let ExprKind::FnConstruct { body, .. } = &*simplify_pure_const(&fnc).kind else { panic!() };
-        assert!(matches!(&*body.kind, ExprKind::Num(2)));
-
-        let smap = Expr::new(ExprKind::SetMap { expr: rec_field_proj(k_expr.clone()), bounds: vec![bound.clone()] }, sp());
-        let ExprKind::SetMap { expr, .. } = &*simplify_pure_const(&smap).kind else { panic!() };
-        assert!(matches!(&*expr.kind, ExprKind::Num(2)));
-
-        let sfilt = Expr::new(ExprKind::SetFilter { bound: bound.clone(), pred: rec_domain_check(k_expr.clone()) }, sp());
-        let ExprKind::SetFilter { pred, .. } = &*simplify_pure_const(&sfilt).kind else { panic!() };
-        assert!(matches!(&*pred.kind, ExprKind::Bool(true)));
-
-        let bchoose =
-            Expr::new(ExprKind::Choose { vars: BoundVars::Many(vec![k]), set: Some(set_12), body: rec_domain_check(k_expr.clone()) }, sp());
-        let ExprKind::Choose { body, .. } = &*simplify_pure_const(&bchoose).kind else { panic!() };
-        assert!(matches!(&*body.kind, ExprKind::Bool(true)));
-
-        // Non-value binders (Lambda, unbounded Choose, QuantUnbounded, TemporalQuant) and
-        // references inside a bound's own set expression must NOT treat the local as infallible.
-        let lam = Expr::new(ExprKind::Lambda { params: vec![k], body: rec_field_proj(k_expr.clone()) }, sp());
-        let ExprKind::Lambda { body, .. } = &*simplify_pure_const(&lam).kind else { panic!() };
-        assert!(matches!(&*body.kind, ExprKind::Field { .. }));
-
-        let uchoose = Expr::new(ExprKind::Choose { vars: BoundVars::Many(vec![k]), set: None, body: rec_field_proj(k_expr.clone()) }, sp());
-        let ExprKind::Choose { body, .. } = &*simplify_pure_const(&uchoose).kind else { panic!() };
-        assert!(matches!(&*body.kind, ExprKind::Field { .. }));
-
-        let uquant =
-            Expr::new(ExprKind::QuantUnbounded { kind: QuantKind::Forall, vars: vec![k], body: rec_field_proj(k_expr.clone()) }, sp());
-        let ExprKind::QuantUnbounded { body, .. } = &*simplify_pure_const(&uquant).kind else { panic!() };
-        assert!(matches!(&*body.kind, ExprKind::Field { .. }));
-
-        let tquant =
-            Expr::new(ExprKind::TemporalQuant { kind: QuantKind::Exists, vars: vec![k], body: rec_field_proj(k_expr.clone()) }, sp());
-        let ExprKind::TemporalQuant { body, .. } = &*simplify_pure_const(&tquant).kind else { panic!() };
-        assert!(matches!(&*body.kind, ExprKind::Field { .. }));
-
-        let sibling_set = Expr::new(
-            ExprKind::Quant {
-                kind: QuantKind::Forall,
-                bounds: vec![bound, Bound { vars: BoundVars::Many(vec![LocalId(1)]), set: rec_field_proj(k_expr) }],
-                body: Expr::new(ExprKind::Bool(true), sp()),
-            },
-            sp(),
-        );
-        let ExprKind::Quant { bounds, .. } = &*simplify_pure_const(&sibling_set).kind else { panic!() };
-        assert!(matches!(&*bounds[1].set.kind, ExprKind::Field { .. }));
-    }
 }

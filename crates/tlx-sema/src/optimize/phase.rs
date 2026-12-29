@@ -17,6 +17,7 @@ mod choose_sym;
 mod compose;
 mod confluence;
 mod const_eval;
+mod const_fold;
 mod const_subst;
 mod derived;
 mod domain;
@@ -89,13 +90,14 @@ pub(in crate::optimize::phase) use cfg_override::{
     CfgOverrideResolver, CfgRedirects, ConstSubstTarget,
 };
 pub(in crate::optimize::phase) use const_eval::{eval_const_atom, eval_const_exact_set, EvalCtx};
+pub(in crate::optimize::phase) use const_fold::simplify_pure_const_with;
 pub(in crate::optimize) use hir_util::flatten_conjuncts;
 pub(in crate::optimize::phase) use hir_util::{
     atom_nat, collect_free_locals, collect_unchanged_excluding, collect_unchanged_vars, compute_dag_ranks, def_body, def_is_recursive,
     expr_alpha_eq, expr_alpha_eq_with_bindings, expr_alpha_eq_with_locals, expr_has_choose, expr_structurally_eq, max_local,
     mentions_any_local, mentions_any_var, mentions_free_local, mentions_local, mentions_prime_or_unchanged, mentions_var,
-    mentions_var_where, mentions_vars, next_fresh_local, ordinary_unchanged, subst_primed_var, try_subst_at_bounded, try_subst_local,
-    try_subst_locals, MAX_SUBST_DEPTH,
+    mentions_var_where, mentions_vars, next_fresh_local, ordinary_unchanged, subst_primed_var, try_subst_at_bounded,
+    try_subst_at_bounded_tracked, try_subst_local, try_subst_locals, MAX_SUBST_DEPTH,
 };
 pub(in crate::optimize::phase) use nonneg::{
     detect_nat_counter_vars, guards_imply_ge, guards_imply_upper_bound, is_inductively_nonneg, is_scalar_add_sub,
