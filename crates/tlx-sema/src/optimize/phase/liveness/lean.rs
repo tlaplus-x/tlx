@@ -160,12 +160,24 @@ pub(super) fn validate_liveness<C: LivenessCase>(
     Some(())
 }
 
-pub(super) fn emit(
+/// Prepared `FieldRule.Model` stage data shared by standalone `GeneratedField`
+/// and sequential multi-stage composition (`GeneratedSequentialProjection`).
+pub(in crate::optimize::phase) struct PreparedFieldStage {
+    pub(in crate::optimize::phase) body: String,
+    pub(in crate::optimize::phase) case_branches: Vec<usize>,
+    pub(in crate::optimize::phase) branch_count: usize,
+    pub(in crate::optimize::phase) constrained: bool,
+}
+
+/// Prepare and validate the `FieldRule.Model` Lean body (inside any namespace
+/// that opens `TlxOptimization FieldRule`), returning the source-branch mapping
+/// `case_branches` needed by upstream `ErasureRule` / `DerivedStateRule` stages.
+pub(in crate::optimize::phase) fn prepare_field_stage(
     a: &Analysis<'_>,
     initial: &[Branch],
     steps: &[Branch],
     spec: super::super::CheckSpec<'_>,
-) -> Option<super::super::OpenCert> {
+) -> Option<PreparedFieldStage> {
     let fields: Vec<Slot> = a.data_slots();
     let phases: Vec<Atom> = a.phases.iter().cloned().collect();
     let mut e = Emitter { a, fields, phases, atoms: vec![] };
@@ -189,7 +201,24 @@ pub(super) fn emit(
         spec.action_constraints.iter().map(|o| e.action_leaf(o, "actionConstraint", &mut observed)).collect::<Option<Vec<_>>>()?;
     let action_props = spec.action_props.iter().map(|o| e.action_leaf(o, "actionObserve", &mut observed)).collect::<Option<Vec<_>>>()?;
     validate_liveness(a, &e.fields, &e.phases, &cases, &observed)?;
-    Some(e.output(seeds, cases, observed, observations, init_obs, constraints, action_constraints, action_props, spec.is_constrained()))
+    let case_branches: Vec<usize> = cases.iter().map(|c| c.branch).collect();
+    let branch_count = cases.len().max(seeds.len());
+    let constrained = spec.is_constrained();
+    let body = e.render_body(seeds, cases, observed, observations, init_obs, constraints, action_constraints, action_props, constrained);
+    Some(PreparedFieldStage { body, case_branches, branch_count, constrained })
+}
+
+pub(super) fn emit(
+    a: &Analysis<'_>,
+    initial: &[Branch],
+    steps: &[Branch],
+    spec: super::super::CheckSpec<'_>,
+) -> Option<super::super::OpenCert> {
+    let stage = prepare_field_stage(a, initial, steps, spec)?;
+    let mut out = String::from(include_str!("../../FieldCertificate.lean"));
+    out.push_str("\nnamespace TlxOptimization.GeneratedField\nopen TlxOptimization FieldRule\nnoncomputable section\nset_option linter.unusedVariables false\nset_option maxRecDepth 10000\nset_option maxHeartbeats 0\nattribute [local instance] Classical.propDecidable\n");
+    out.push_str(&stage.body);
+    Some(super::super::OpenCert::standard(out, "GeneratedField", "State C Key Phase Field V", stage.constrained))
 }
 
 struct Emitter<'a, 'd> {

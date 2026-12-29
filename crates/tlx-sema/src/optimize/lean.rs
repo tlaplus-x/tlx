@@ -121,6 +121,15 @@ pub(crate) fn projection_mechanism(cert_kind: Option<ProofCertKind>, ordered: bo
         Some(ProofCertKind::SweepLine) => {
             "States are stratified by a certified zero-regress monotonic progress measure Ψ(s) = min(u32::MAX, Σ m_j(s)); completed strata < p are evicted from FpSet without re-exploration."
         }
+        Some(ProofCertKind::DerivedState) => {
+            "The afterViewHIR expression omits inductively determined derived variables/fields proved reconstructible from retained core state via DerivedStateCertificate."
+        }
+        Some(ProofCertKind::SequentialProjection) => {
+            "The afterViewHIR expression composes inductively derived omission, unobserved erasure, and phase-dead field masking sequentially via TlxOptimization.compose."
+        }
+        Some(ProofCertKind::SequentialSymmetry) => {
+            "The afterViewHIR expression composes inductively derived omission, unobserved erasure, and phase-dead field masking before full-group orbit canonicalization via TlxOptimization.compose."
+        }
         Some(ProofCertKind::Confluence) => {
             "Certified well-founded tau actions are evaluated first; when any prioritized tau action yields its unique successor, remaining Next disjuncts are skipped on that state."
         }

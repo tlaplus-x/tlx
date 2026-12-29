@@ -10,7 +10,7 @@
 //!   state/action observation lowering, and liveness validation;
 //! - [`output`]: standalone `GeneratedFieldSymmetry` Lean rendering.
 
-mod lower;
+pub(in crate::optimize::phase) mod lower;
 mod output;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,6 +40,7 @@ pub(super) struct SeedData {
 }
 
 pub(super) struct StepCase {
+    pub(super) branch: usize,
     pub(super) source: usize,
     pub(super) target: usize,
     pub(super) has_actor: bool,
@@ -182,6 +183,61 @@ fn find_matching_analysis<'a>(
     None
 }
 
+/// Match installed masked expressions `installed_by_var` against the expected
+/// masked expressions `expected_masked` for `a`, extracting any custom
+/// dead-field sentinels installed in `installed_by_var`.
+/// Shared by standalone `FieldSymRule` and sequential `SequentialSymmetry`.
+pub(in crate::optimize::phase) fn extract_custom_sentinels_for_masked_vars(
+    a: &Analysis<'_>,
+    expected_masked: &BTreeMap<VarId, Expr>,
+    installed_by_var: &BTreeMap<VarId, Expr>,
+) -> Option<BTreeMap<Slot, Expr>> {
+    let mut sentinels = BTreeMap::new();
+    match &a.control {
+        Control::RecordField { var, .. } => {
+            let ev = expected_masked.get(var)?;
+            let iv = installed_by_var.get(var)?;
+            if expr_alpha_eq(ev, iv) {
+                return Some(sentinels);
+            }
+            let (e_exc, i_exc, locals) = unwrap_optional_keyed_fn(ev, iv, a.keys.is_some())?;
+            let (ExprKind::Except { base: eb, updates: eu }, ExprKind::Except { base: ib, updates: iu }) = (&*e_exc.kind, &*i_exc.kind)
+            else {
+                return None;
+            };
+            if !expr_alpha_eq_with_locals(eb, ib, &locals) || eu.len() != iu.len() {
+                return None;
+            }
+            for ((ep, eval), (ip, ival)) in eu.iter().zip(iu) {
+                let ([ExceptKey::Field(ef)], [ExceptKey::Field(ifld)]) = (ep.as_slice(), ip.as_slice()) else {
+                    return None;
+                };
+                if ef != ifld {
+                    return None;
+                }
+                let slot = Slot::RecordField(ef.clone());
+                let live = a.live.get(&slot)?;
+                let s = extract_masked_sentinel(eval, ival, live, a.phases, &locals)?;
+                sentinels.insert(slot, s);
+            }
+        }
+        Control::Var { .. } => {
+            for (&vid, ev) in expected_masked {
+                let iv = installed_by_var.get(&vid)?;
+                if expr_alpha_eq(ev, iv) {
+                    continue;
+                }
+                let slot = Slot::CompanionVar(vid);
+                let live = a.live.get(&slot).filter(|ps| ps.len() < a.phases.len())?;
+                let (ebody, ibody, locals) = unwrap_optional_keyed_fn(ev, iv, a.keys.is_some())?;
+                let s = extract_masked_sentinel(ebody, ibody, live, a.phases, &locals)?;
+                sentinels.insert(slot, s);
+            }
+        }
+    }
+    Some(sentinels)
+}
+
 /// Verify that `installed` matches `expected` identically everywhere except
 /// dead-field sentinel expressions, returning the exact per-slot sentinels
 /// installed in `installed` so `ctx.lower_empty_var_expr` certifies them.
@@ -197,58 +253,22 @@ fn match_view_with_custom_sentinels(
     if exp_vars.len() != program.vars.len() || inst_vars.len() != program.vars.len() {
         return None;
     }
-    let mut sentinels = BTreeMap::new();
-    match &a.control {
-        Control::RecordField { var, .. } => {
-            for (i, (ev, iv)) in exp_vars.iter().zip(inst_vars).enumerate() {
-                if i != var.idx() {
-                    if !expr_alpha_eq(ev, iv) {
-                        return None;
-                    }
-                    continue;
-                }
-                let (e_exc, i_exc, locals) = unwrap_optional_keyed_fn(ev, iv, a.keys.is_some())?;
-                let (ExprKind::Except { base: eb, updates: eu }, ExprKind::Except { base: ib, updates: iu }) = (&*e_exc.kind, &*i_exc.kind)
-                else {
-                    return None;
-                };
-                if !expr_alpha_eq_with_locals(eb, ib, &locals) || eu.len() != iu.len() {
-                    return None;
-                }
-                for ((ep, eval), (ip, ival)) in eu.iter().zip(iu) {
-                    let ([ExceptKey::Field(ef)], [ExceptKey::Field(ifld)]) = (ep.as_slice(), ip.as_slice()) else {
-                        return None;
-                    };
-                    if ef != ifld {
-                        return None;
-                    }
-                    let slot = Slot::RecordField(ef.clone());
-                    let live = a.live.get(&slot)?;
-                    let s = extract_masked_sentinel(eval, ival, live, a.phases, &locals)?;
-                    sentinels.insert(slot, s);
-                }
-            }
-        }
-        Control::Var { .. } => {
-            for (i, (ev, iv)) in exp_vars.iter().zip(inst_vars).enumerate() {
-                let vid = VarId(i as u32);
-                let slot = Slot::CompanionVar(vid);
-                let Some(live) = a.live.get(&slot).filter(|ps| ps.len() < a.phases.len()) else {
-                    if !expr_alpha_eq(ev, iv) {
-                        return None;
-                    }
-                    continue;
-                };
-                if expr_alpha_eq(ev, iv) {
-                    continue;
-                }
-                let (ebody, ibody, locals) = unwrap_optional_keyed_fn(ev, iv, a.keys.is_some())?;
-                let s = extract_masked_sentinel(ebody, ibody, live, a.phases, &locals)?;
-                sentinels.insert(slot, s);
-            }
+    let mut expected_masked = BTreeMap::new();
+    let mut installed_by_var = BTreeMap::new();
+    for (i, (ev, iv)) in exp_vars.iter().zip(inst_vars).enumerate() {
+        let vid = VarId(i as u32);
+        let is_masked = match &a.control {
+            Control::RecordField { var, .. } => *var == vid,
+            Control::Var { .. } => a.live.get(&Slot::CompanionVar(vid)).is_some_and(|ps| ps.len() < a.phases.len()),
+        };
+        if is_masked {
+            expected_masked.insert(vid, ev.clone());
+            installed_by_var.insert(vid, iv.clone());
+        } else if !expr_alpha_eq(ev, iv) {
+            return None;
         }
     }
-    Some(sentinels)
+    extract_custom_sentinels_for_masked_vars(a, &expected_masked, &installed_by_var)
 }
 
 fn unwrap_optional_keyed_fn<'a>(ev: &'a Expr, iv: &'a Expr, keyed: bool) -> Option<(&'a Expr, &'a Expr, Vec<(LocalId, LocalId)>)> {

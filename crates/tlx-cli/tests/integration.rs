@@ -80,6 +80,7 @@ mod representative_order;
 mod resume_effects;
 mod sema_value_fixes;
 mod sequence_projection;
+mod sequential_reductions;
 #[cfg(unix)]
 mod signals;
 mod sim_liveness;
@@ -176,6 +177,7 @@ fn all_test_files_registered() {
         "resume_effects",
         "sema_value_fixes",
         "sequence_projection",
+        "sequential_reductions",
         "signals",
         "sim_liveness",
         "subset_bound_stream",

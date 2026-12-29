@@ -140,7 +140,7 @@ impl InterpModel {
         if self.compatibility {
             return None;
         }
-        if !self.group.is_empty() || cfg.symmetry.is_some() {
+        if !self.group.is_empty() {
             return self.project_unobserved_with_declared_symmetry(sym_keys);
         }
         if self.has_non_identity_view()
@@ -184,54 +184,89 @@ impl InterpModel {
             return Some(("unobserved-state-projection", fields));
         }
         let full = mode == ProjectionMode::FullOptimize;
+        let mut standalone_derived: Option<tlx_sema::optimize::FieldProjection> = None;
         if self.cfg_constants_allow_certification() {
             if let Ok(Behavior::Full { next, .. }) = behavior(&self.ip, cfg) {
                 let init_props = self.init_prop_exprs();
                 let spec = self.check_spec(&init_props);
                 use tlx_sema::optimize as opt;
-                let candidates = std::iter::once_with(|| {
-                    (
-                        "unobserved-state-projection",
-                        opt::unobserved_projection_with_spec_avoiding(&self.ip.prog, cfg, &self.init, &next, spec, sym_keys),
-                    )
-                })
-                .chain(std::iter::once_with(|| {
-                    (
-                        "relative-age-projection",
-                        full.then(|| opt::age_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)).flatten(),
-                    )
-                }))
-                .chain(std::iter::once_with(|| {
-                    (
-                        "history-summary-projection",
-                        full.then(|| opt::history_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)).flatten(),
-                    )
-                }))
-                .chain(std::iter::once_with(|| {
-                    (
-                        "ordered-allocation-projection",
-                        full.then(|| opt::ordered_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)).flatten(),
-                    )
-                }))
-                .chain(std::iter::once_with(|| {
-                    (
-                        "threshold-counter-projection",
-                        opt::threshold_counter_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)
-                            .filter(|p| full || !p.mathematical_counter_arithmetic),
-                    )
-                }))
-                .chain(std::iter::once_with(|| {
-                    (
-                        "phase-field-projection",
-                        opt::phase_projection_with_spec_avoiding_keys(&self.ip.prog, cfg, &self.init, &next, spec, sym_keys, sym_ints),
-                    )
-                }))
-                .chain(std::iter::once_with(|| {
-                    (
-                        "sequence-length-projection",
-                        full.then(|| opt::sequence_length_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)).flatten(),
-                    )
-                }));
+                let seq =
+                    opt::sequential_projection_with_spec_avoiding_keys(&self.ip.prog, cfg, &self.init, &next, spec, sym_keys, sym_ints);
+                let (seq_primary, seq_field_only) = match seq {
+                    Some(res) if res.has_erasure || (res.has_derived && res.has_field) => {
+                        match self.gate_sequential_projection(res, &next, spec, sym_keys, full) {
+                            Some(("derived-state-projection", proj)) => {
+                                standalone_derived = Some(proj);
+                                (None, None)
+                            }
+                            other => (other, None),
+                        }
+                    }
+                    Some(res) if res.has_field => (None, Some(res.projection)),
+                    Some(res) => {
+                        standalone_derived = Some(res.projection);
+                        (None, None)
+                    }
+                    None => (None, None),
+                };
+                let (seq_rule, seq_proj) = match seq_primary {
+                    Some((rule, proj)) => (rule, Some(proj)),
+                    None => ("sequential-state-projection", None),
+                };
+                let candidates = std::iter::once((seq_rule, seq_proj))
+                    .chain(std::iter::once_with(|| {
+                        (
+                            "relative-age-projection",
+                            full.then(|| opt::age_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)).flatten(),
+                        )
+                    }))
+                    .chain(std::iter::once_with(|| {
+                        (
+                            "history-summary-projection",
+                            full.then(|| opt::history_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)).flatten(),
+                        )
+                    }))
+                    .chain(std::iter::once_with(|| {
+                        (
+                            "ordered-allocation-projection",
+                            full.then(|| opt::ordered_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)).flatten(),
+                        )
+                    }))
+                    .chain(std::iter::once_with(|| {
+                        (
+                            "threshold-counter-projection",
+                            opt::threshold_counter_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)
+                                .filter(|p| full || !p.mathematical_counter_arithmetic),
+                        )
+                    }))
+                    .chain(std::iter::once_with(|| {
+                        (
+                            "phase-field-projection",
+                            seq_field_only.or_else(|| {
+                                // When `DerivedState` depended on a `PhaseField` variable and
+                                // refused composition, still give an independent `PhaseField` on
+                                // the original branches priority over standalone `DerivedState`
+                                // (falling back to `standalone_derived` if the merge gate declines).
+                                standalone_derived.as_ref().and_then(|_| {
+                                    opt::phase_projection_with_spec_avoiding_keys(
+                                        &self.ip.prog,
+                                        cfg,
+                                        &self.init,
+                                        &next,
+                                        spec,
+                                        sym_keys,
+                                        sym_ints,
+                                    )
+                                })
+                            }),
+                        )
+                    }))
+                    .chain(std::iter::once_with(|| {
+                        (
+                            "sequence-length-projection",
+                            full.then(|| opt::sequence_length_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)).flatten(),
+                        )
+                    }));
                 for (rule, candidate) in candidates {
                     let Some(projection) = candidate else { continue };
                     // The projections this rule change newly enables with action checks
@@ -264,7 +299,56 @@ impl InterpModel {
                 }
             }
         }
-        self.apply_confluence_avoiding(sym_keys)
+        if let Some(res) = self.apply_confluence_avoiding(sym_keys) {
+            return Some(res);
+        }
+        // Standalone `derived-state-projection` is an exact reachable bijection
+        // (zero state merges), so install it only after all state-merging
+        // projections and `tau-confluence` prioritization decline.
+        if let Some(projection) = standalone_derived {
+            let fields = projection.fields;
+            let stage = AppliedReductionStage::new("derived-state-projection", fields.clone(), None, projection.certificate);
+            self.set_single_reduction_stage(stage);
+            self.mathematical_counter_arithmetic = false;
+            self.ordered_projection = None;
+            self.view = Some(projection.view);
+            self.state_projection = true;
+            return Some(("derived-state-projection", fields));
+        }
+        None
+    }
+
+    /// Apply the `PhaseField` merge-witness gate whenever `PhaseField` is the
+    /// only state-merging stage (`has_field && !has_erasure`, including
+    /// `DerivedState + PhaseField`). If the merge witness fails while
+    /// `DerivedState` fired, falls back to standalone `derived-state-projection`
+    /// so eligible compound derived projections are preserved while scalar-only
+    /// derived constants with non-merging `PhaseField` decline cleanly.
+    pub(super) fn gate_sequential_projection(
+        &self,
+        res: tlx_sema::optimize::SequentialProjectionResult,
+        next: &tlx_sema::hir::Expr,
+        spec: tlx_sema::optimize::CheckSpec<'_>,
+        avoid_keys: &std::collections::BTreeSet<Arc<str>>,
+        full: bool,
+    ) -> Option<(&'static str, tlx_sema::optimize::FieldProjection)> {
+        let field_only_merging = res.has_field && !res.has_erasure;
+        let needs_merge_witness = field_only_merging && (!full || spec.has_action_checks());
+        if needs_merge_witness && !self.projection_merges(&res.projection) {
+            if res.has_derived {
+                let fallback = tlx_sema::optimize::derived_projection_with_spec_avoiding(
+                    &self.ip.prog,
+                    &self.ip.cfg,
+                    &self.init,
+                    next,
+                    spec,
+                    avoid_keys,
+                )?;
+                return Some(("derived-state-projection", fallback));
+            }
+            return None;
+        }
+        Some((res.rule_name(), res.projection))
     }
 
     /// Canonicalize the declared tuple `VIEW`'s projected value at the

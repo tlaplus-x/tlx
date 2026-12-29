@@ -43,6 +43,9 @@ SUPPORTED_NAMESPACES = (
     "GeneratedConfluence",
     "GeneratedConfluenceSymmetry",
     "GeneratedSweepLine",
+    "GeneratedDerivedState",
+    "GeneratedSequentialProjection",
+    "GeneratedSequentialSymmetry",
 )
 # Representative tracked specifications covering every supported generated
 # certificate namespace when check_generated.py is invoked without explicit files.
@@ -234,6 +237,11 @@ DEFAULT_CASES = (
         ("-interp", "-optimize"),
         (0,),
     ),
+    ("GeneratedDerivedState", "check", "proofs/derived/CachedQuorum.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    ("GeneratedSequentialProjection", "check", "proofs/derived/ZabComposed.tla", "CONSTANT Server = {s1, s2, s3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n", ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    ("GeneratedSequentialProjection", "check", "proofs/derived/ZabComposed.tla", "CONSTANT Server = {s1, s2, s3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Inv\nCHECK_DEADLOCK FALSE\n", ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    ("GeneratedSequentialSymmetry", "check", "proofs/derived/ZabComposed.tla", None, ("-interp", "-optimize"), (0,)),
+    ("GeneratedSequentialSymmetry", "check", "proofs/derived/ZabComposed.tla", "CONSTANT Server = {s1, s2, s3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Inv\nCHECK_DEADLOCK FALSE\n", ("-interp", "-optimize"), (0,)),
 )
 THEOREMS = {
     "certificate", "optimization_correct", "specification_correct",
@@ -468,6 +476,13 @@ MUTATION_RULES = {
         ("| .domShrink => false", "| .domShrink => true", "accepted domain shrink in DomOp.isMonotone"),
         ("  | .assign => false\n\ninductive SetOp", "  | .assign => true\n\ninductive SetOp", "accepted arbitrary integer assignment in NatOp.isMonotone"),
     ),
+    "GeneratedDerivedState": (
+        ("| .recompute => post = m.deriveScalar i d", "| .recompute => True", "dropped scalar recomputation relation"),
+        ("| .pointUpdate => post a = m.deriveMap j d a ∧ ∀ k : K, k ≠ a → post k = pre k", "| .pointUpdate => True ∧ ∀ k : K, k ≠ a → post k = pre k", "dropped point-update actor recomputation"),
+        ("next c d := ∃ (sb : Fin StepCount) (w : W), m.stepGuard sb c d w ∧ m.coreFrame sb (m.actor sb w) c d", "next c d := False ∧ ∃ (sb : Fin StepCount) (w : W), m.stepGuard sb c d w ∧ m.coreFrame sb (m.actor sb w) c d", "removed reduced derived-state successors"),
+    ),
+    "GeneratedSequentialProjection": (),
+    "GeneratedSequentialSymmetry": (),
 }
 
 
@@ -913,6 +928,10 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
     is_constrained = (
         has_decl_line(gen_block, "def constrainedAfter := (model sem).constrainedReduced")
         or (namespace == "GeneratedSweepLine" and has_decl_line(gen_block, "def constrainedAfter := (model sem).constrainedConcrete"))
+        or (
+            namespace in {"GeneratedDerivedState", "GeneratedSequentialProjection", "GeneratedSequentialSymmetry"}
+            and re.search(r"(?m)^def constrainedAfter := ", gen_block) is not None
+        )
     )
     is_partial = namespace == "GeneratedEquivSymmetry" and has_preamble_decl(preamble, "structure PartialModel")
     has_int_sorts = has_decl_line(gen_block, "def groupIsInt (g : Fin GroupCount) : Bool :=")
@@ -929,6 +948,8 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
     theorems = THEOREMS | ({"runtime_key_equivalent"} if namespace in {"GeneratedOrdered", "GeneratedNested", "GeneratedLive"} else set())
     if namespace == "GeneratedErasure":
         theorems |= {"project_equivariant", "reduced_automorphism_of_concrete"}
+    if namespace == "GeneratedDerivedState":
+        theorems |= {"reconstruct_project_of_valid", "project_reconstruct"}
     if namespace in {
         "GeneratedEquivSymmetry",
         "GeneratedErasedEquivSymmetry", "GeneratedFieldSymmetry", "GeneratedThresholdSymmetry",
@@ -1116,8 +1137,60 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 ))
             if namespace == "GeneratedAgeHistory" and has_commutes:
                 preamble_changes.append(("m.change s.1.1 d w (presence s.1.2) s.2 k", "m.change s.1.1 d w (presence s.1.2) (History.summary m.predicate History.empty) k", "discarded timestamp history feedback"))
+            if namespace in {"GeneratedSequentialProjection", "GeneratedSequentialSymmetry"}:
+                for candidate_rule in (
+                    MUTATION_RULES["GeneratedDerivedState"]
+                    + MUTATION_RULES["GeneratedErasure"]
+                    + FIELD_MUTATIONS
+                    + (KEY_RENAME_MUTATION if namespace == "GeneratedSequentialSymmetry" else ())
+                ):
+                    if candidate_rule[0] in preamble:
+                        preamble_changes.append(candidate_rule)
             for before, after, label in preamble_changes:
                 add_preamble_mutation(before, after, label)
+
+            if namespace in {"GeneratedDerivedState", "GeneratedSequentialProjection", "GeneratedSequentialSymmetry"}:
+                scount_m = re.search(r"(?m)^abbrev SCount : Nat := (\d+)$", gen_block)
+                mcount_m = re.search(r"(?m)^abbrev MCount : Nat := (\d+)$", gen_block)
+                has_derived_tables = namespace == "GeneratedDerivedState" or scount_m is not None or mcount_m is not None
+                if has_derived_tables:
+                    if scount_m is None or mcount_m is None:
+                        raise RuntimeError(f"{path}: missing SCount/MCount in {namespace}")
+                    scount = int(scount_m[1])
+                    mcount = int(mcount_m[1])
+                    if scount + mcount == 0:
+                        raise RuntimeError(f"{path}: empty derived table (SCount=0, MCount=0) in {namespace}")
+                    mutated_kinds = 0
+                    if scount > 0:
+                        tbls = list(re.finditer(r"(?m)^def stepScalarUpd\b[\s\S]*?(?=\ndef |\nend |\Z)", gen_block))
+                        if len(tbls) != 1:
+                            raise RuntimeError(f"{path}: expected unique active def stepScalarUpd for SCount={scount}, found {len(tbls)}")
+                        if not re.search(r"(?m)^\s*stepScalarUpd := (?:\w+\.)*stepScalarUpd$", gen_block):
+                            raise RuntimeError(f"{path}: derivedModel does not reference stepScalarUpd")
+                        tbl = tbls[0]
+                        row = re.search(r"(?m)^(  \| \d+, \d+ => )(?:\.|ScalarUpdate\.)(recompute|frame)\b", tbl[0])
+                        if row is None:
+                            raise RuntimeError(f"{path}: no active stepScalarUpd row matched for SCount={scount}")
+                        mutated_tbl = tbl[0][:row.start()] + f"{row[1]}.stale" + tbl[0][row.end():]
+                        new_gen = replace_once_in(gen_block, tbl[0], mutated_tbl, path, "forged stale scalar derived update")
+                        add_mutation(preamble + ns_open + new_gen + ns_close + suffix, "forged stale scalar derived update")
+                        mutated_kinds += 1
+                    if mcount > 0:
+                        tbls = list(re.finditer(r"(?m)^def stepMapUpd\b[\s\S]*?(?=\ndef |\nend |\Z)", gen_block))
+                        if len(tbls) != 1:
+                            raise RuntimeError(f"{path}: expected unique active def stepMapUpd for MCount={mcount}, found {len(tbls)}")
+                        if not re.search(r"(?m)^\s*stepMapUpd := (?:\w+\.)*stepMapUpd$", gen_block):
+                            raise RuntimeError(f"{path}: derivedModel does not reference stepMapUpd")
+                        tbl = tbls[0]
+                        row = re.search(r"(?m)^(  \| \d+, \d+ => )(?:\.|MapUpdate\.)(recomputeAll|frameAll|pointUpdate)\b", tbl[0])
+                        if row is None:
+                            raise RuntimeError(f"{path}: no active stepMapUpd row matched for MCount={mcount}")
+                        mutated_tbl = tbl[0][:row.start()] + f"{row[1]}.stale" + tbl[0][row.end():]
+                        new_gen = replace_once_in(gen_block, tbl[0], mutated_tbl, path, "forged stale map derived update")
+                        add_mutation(preamble + ns_open + new_gen + ns_close + suffix, "forged stale map derived update")
+                        mutated_kinds += 1
+                    if mutated_kinds == 0:
+                        raise RuntimeError(f"{path}: expected at least one derived stale-branch mutation")
 
             if namespace in {"GeneratedField", "GeneratedFieldSymmetry"}:
                 # A dead-to-live write is the frame obligation's sharpest case:
@@ -1515,7 +1588,14 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     lambda _: "def after := { (model sem).reduced with initial := fun _ => False }",
                     "discarded quotient initialization",
                 )
-            if namespace == "GeneratedConfluenceSymmetry":
+            if namespace in {"GeneratedDerivedState", "GeneratedSequentialProjection", "GeneratedSequentialSymmetry"}:
+                if not is_constrained:
+                    add_gen_decl_mutation(
+                        r"^def after := (.+)$",
+                        lambda m: f"def after := {{ ({m.group(1)}) with safe := fun _ => True }}",
+                        "changed reduced observation",
+                    )
+            elif namespace == "GeneratedConfluenceSymmetry":
                 add_gen_decl_mutation(
                     r"^(def after \(rep : Quotient \(model sem\)\.orbitQuotient\.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount\) :=\n)  \(model sem\)\.reduced rep$",
                     lambda m: f"{m.group(1)}  {{ (model sem).reduced rep with safe := fun _ => True }}",
@@ -1531,23 +1611,36 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     "changed reduced observation",
                 )
             if is_constrained:
-                constrained_base = "(model sem).constrainedConcrete" if namespace == "GeneratedSweepLine" else "(model sem).constrainedReduced"
-                constrained_pat = (
-                    r"^def constrainedAfter := \(model sem\)\.constrainedConcrete$"
-                    if namespace == "GeneratedSweepLine"
-                    else r"^def constrainedAfter := \(model sem\)\.constrainedReduced$"
-                )
-                for field_expr, label in (
-                    (f"constraint := fun a => ¬ {constrained_base}.constraint a", "negated reduced state constraint"),
-                    (f"initSafe := fun a => ¬ {constrained_base}.initSafe a", "negated reduced initSafe"),
-                    (f"actionSafe := fun a b => ¬ {constrained_base}.actionSafe a b", "negated reduced actionSafe"),
-                    (f"actionConstraint := fun a b => ¬ {constrained_base}.actionConstraint a b", "negated reduced actionConstraint"),
-                ):
-                    add_gen_decl_mutation(
-                        constrained_pat,
-                        lambda _, fe=field_expr, base=constrained_base: f"def constrainedAfter := {{ {base} with {fe} }}",
-                        label,
+                if namespace in {"GeneratedDerivedState", "GeneratedSequentialProjection", "GeneratedSequentialSymmetry"}:
+                    for field_name, args_sig, label in (
+                        ("constraint", "a", "negated reduced state constraint"),
+                        ("initSafe", "a", "negated reduced initSafe"),
+                        ("actionSafe", "a b", "negated reduced actionSafe"),
+                        ("actionConstraint", "a b", "negated reduced actionConstraint"),
+                    ):
+                        add_gen_decl_mutation(
+                            r"^def constrainedAfter := (.+)$",
+                            lambda m, fn=field_name, sig=args_sig: f"def constrainedAfter := {{ ({m.group(1)}) with {fn} := fun {sig} => ¬ ({m.group(1)}).{fn} {sig} }}",
+                            label,
+                        )
+                else:
+                    constrained_base = "(model sem).constrainedConcrete" if namespace == "GeneratedSweepLine" else "(model sem).constrainedReduced"
+                    constrained_pat = (
+                        r"^def constrainedAfter := \(model sem\)\.constrainedConcrete$"
+                        if namespace == "GeneratedSweepLine"
+                        else r"^def constrainedAfter := \(model sem\)\.constrainedReduced$"
                     )
+                    for field_expr, label in (
+                        (f"constraint := fun a => ¬ {constrained_base}.constraint a", "negated reduced state constraint"),
+                        (f"initSafe := fun a => ¬ {constrained_base}.initSafe a", "negated reduced initSafe"),
+                        (f"actionSafe := fun a b => ¬ {constrained_base}.actionSafe a b", "negated reduced actionSafe"),
+                        (f"actionConstraint := fun a b => ¬ {constrained_base}.actionConstraint a b", "negated reduced actionConstraint"),
+                    ):
+                        add_gen_decl_mutation(
+                            constrained_pat,
+                            lambda _, fe=field_expr, base=constrained_base: f"def constrainedAfter := {{ {base} with {fe} }}",
+                            label,
+                        )
             if has_const_expanded:
                 add_gen_decl_mutation(
                     r'^(def constSubstExpanded \(i : Fin ConstSubstCount\) : String :=\n(?:  .*\n)*?  *if i\.val = 0 then )"((?:[^"\\]|\\.)*)"( else "")$',

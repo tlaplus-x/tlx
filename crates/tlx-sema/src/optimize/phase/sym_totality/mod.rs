@@ -679,7 +679,20 @@ impl<'a> TotalityChecker<'a> {
     /// Check complete observations, constraints, action predicates, value-position expressions
     /// in `Init`/`Next`, and runtime orbit-canonicalizer comparability of all retained state variables.
     pub(crate) fn check_all_with_spec(&self, init_norm: &Expr, next_norm: &Expr, spec: super::CheckSpec<'_>, omitted: &[VarId]) -> bool {
-        self.check_all_with_spec_mode(init_norm, next_norm, spec, omitted, false, None)
+        self.check_all_with_spec_mode(init_norm, next_norm, spec, omitted, false, false, None)
+    }
+
+    /// Like [`Self::check_all_with_spec`], when `init_norm` and `next_norm`
+    /// have already been rewritten to drop `omitted` variables (used by
+    /// `GeneratedSequentialSymmetry` after upstream `DerivedState`/`Erasure`).
+    pub(crate) fn check_all_retained_with_spec(
+        &self,
+        init_norm: &Expr,
+        next_norm: &Expr,
+        spec: super::CheckSpec<'_>,
+        omitted: &[VarId],
+    ) -> bool {
+        self.check_all_with_spec_mode(init_norm, next_norm, spec, omitted, false, true, None)
     }
 
     /// Error-equivariant partial variant of [`Self::check_all_with_spec`] targeting
@@ -698,9 +711,10 @@ impl<'a> TotalityChecker<'a> {
         omitted: &[VarId],
     ) -> Option<InitEvalPlan> {
         let mut init_plan = InitEvalPlan::ActionLeaf;
-        self.check_all_with_spec_mode(init_norm, next_norm, spec, omitted, true, Some(&mut init_plan)).then_some(init_plan)
+        self.check_all_with_spec_mode(init_norm, next_norm, spec, omitted, true, false, Some(&mut init_plan)).then_some(init_plan)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_all_with_spec_mode(
         &self,
         init_norm: &Expr,
@@ -708,6 +722,7 @@ impl<'a> TotalityChecker<'a> {
         spec: super::CheckSpec<'_>,
         omitted: &[VarId],
         partial_key_free: bool,
+        allow_omitted_unbound: bool,
         init_plan: Option<&mut InitEvalPlan>,
     ) -> bool {
         // Runtime orbit canonicalization compares `state` with `π(state)` across all
@@ -736,17 +751,18 @@ impl<'a> TotalityChecker<'a> {
         let mut steps = MAX_STEPS;
         let _scope = self.inference_work.enter(steps);
         let num_vars = self.program.vars.len();
+        let unbound_ok: &[VarId] = if allow_omitted_unbound { omitted } else { &[] };
         let mut init_env = CheckEnv::with_var_tracking_partial(false, partial_key_free);
         let mut init_bound = BTreeSet::new();
         if !self.check_action_formula(init_norm, false, &mut init_env, &mut init_bound, init_plan, &mut steps)
-            || !init_env.has_bound_all_vars(num_vars)
+            || !init_env.has_bound_all_vars_except(num_vars, unbound_ok)
         {
             return false;
         }
         let mut next_env = CheckEnv::with_var_tracking_partial(true, partial_key_free);
         let mut next_bound = BTreeSet::new();
         self.check_action_formula(next_norm, true, &mut next_env, &mut next_bound, None, &mut steps)
-            && next_env.has_bound_all_vars(num_vars)
+            && next_env.has_bound_all_vars_except(num_vars, unbound_ok)
     }
 
     pub(crate) fn check_form_total(&self, e: &Expr, allow_prime: bool, in_prime: bool, env: &CheckEnv) -> bool {

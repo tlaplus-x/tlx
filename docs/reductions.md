@@ -44,11 +44,16 @@ registers, `RandomElement` at state level, IO) is not reduced, with a one-line n
 
 - **Class A, default-eligible.** Sound, exhaustive, machine-integer-preserving, and proven to
   apply with a connected Lean certificate. Certified automatic symmetry (`-noautosymmetry`) and
-  Class-A state reductions (`unobserved-state-projection`, merge-witnessed `phase-field-projection`,
-  statically `i32`-bounded `threshold-counter-projection`, and `tau-confluence-prioritization`,
-  disabled independently with `-noproject`) are enabled in the default mode; projections compose
-  with automatic symmetry when certified and otherwise race against it on a bounded probe so they
-  never displace a stronger certified symmetry. Mathematical-integer overflow-eliminating reductions,
+  Class-A state reductions (`derived-state-projection` via `DerivedStateCertificate.lean` for
+  state-dependent compound/heap-allocated derived coordinates, `unobserved-state-projection`, merge-witnessed
+  `phase-field-projection`, their sequential composition `sequential-state-projection`, statically
+  `i32`-bounded `threshold-counter-projection`, and `tau-confluence-prioritization`, disabled
+  independently with `-noproject`) are enabled in the default mode; projections compose with
+  automatic or active declared `.cfg` symmetry when certified (`GeneratedSequentialSymmetry`,
+  `FieldSymCertificate`, `ErasedEquivCertificate`, `ThresholdSymCertificate`) and otherwise race
+  against automatic symmetry on a bounded probe so they never displace a stronger certified
+  symmetry (while an empty declared `.cfg` `SYMMETRY` does not block projections or automatic
+  symmetry). Mathematical-integer overflow-eliminating reductions,
   heavier structural projections, and orthogonal zero-regress sweep-line progress measures
   (`sweep-line-progress`, `SweepLineCertificate.lean`, which evict closed lower strata from the
   fingerprint set while preserving **V-safe**, genuine concrete **CEX** — not necessarily shortest

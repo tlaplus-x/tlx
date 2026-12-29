@@ -230,6 +230,24 @@ impl Analysis<'_> {
         }
     }
 
+    /// Return the map `{var -> masked_expr}` for every state variable masked by
+    /// this phase-liveness analysis, plus the human-readable masked field names.
+    /// Shared by standalone `PhaseField` and sequential multi-stage composition.
+    pub(in crate::optimize::phase) fn view_masked_vars(
+        &self,
+        program: &Program,
+        initial: &[Branch],
+        avoid_keys: Option<&BTreeSet<Arc<str>>>,
+        avoid_ints: Option<&BTreeSet<i32>>,
+    ) -> Option<(BTreeMap<VarId, Expr>, Vec<String>)> {
+        match &self.control {
+            Control::RecordField { var, field: ctrl_field } => {
+                self.masked_record_field(program, *var, ctrl_field, initial, avoid_keys, avoid_ints)
+            }
+            Control::Var { var: ctrl } => self.masked_companion_vars(program, *ctrl, initial, avoid_keys, avoid_ints),
+        }
+    }
+
     pub(in crate::optimize::phase::liveness) fn view(
         &self,
         program: &Program,
@@ -237,15 +255,21 @@ impl Analysis<'_> {
         avoid_keys: Option<&BTreeSet<Arc<str>>>,
         avoid_ints: Option<&BTreeSet<i32>>,
     ) -> Option<(Expr, Vec<String>)> {
-        match &self.control {
-            Control::RecordField { var, field: ctrl_field } => {
-                self.view_record_field(program, *var, ctrl_field, initial, avoid_keys, avoid_ints)
-            }
-            Control::Var { var: ctrl } => self.view_companion_vars(program, *ctrl, initial, avoid_keys, avoid_ints),
-        }
+        let (masked, fields) = self.view_masked_vars(program, initial, avoid_keys, avoid_ints)?;
+        let span = program.vars[self.control.var().idx()].span;
+        let values = program
+            .vars
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let vid = VarId(i as u32);
+                masked.get(&vid).cloned().unwrap_or_else(|| Expr::new(ExprKind::Var(vid), v.span))
+            })
+            .collect();
+        Some((Expr::new(ExprKind::Tuple(values), span), fields))
     }
 
-    fn view_record_field(
+    fn masked_record_field(
         &self,
         program: &Program,
         var: VarId,
@@ -253,7 +277,7 @@ impl Analysis<'_> {
         initial: &[Branch],
         avoid_keys: Option<&BTreeSet<Arc<str>>>,
         avoid_ints: Option<&BTreeSet<i32>>,
-    ) -> Option<(Expr, Vec<String>)> {
+    ) -> Option<(BTreeMap<VarId, Expr>, Vec<String>)> {
         let span = program.vars[var.idx()].span;
         let var_expr = Expr::new(ExprKind::Var(var), span);
         let local = LocalId(program.locals.len() as u32);
@@ -290,23 +314,17 @@ impl Analysis<'_> {
             projected =
                 Expr::new(ExprKind::FnConstruct { bounds: vec![Bound { vars: BoundVars::Many(vec![local]), set }], body: projected }, span);
         }
-        let values = program
-            .vars
-            .iter()
-            .enumerate()
-            .map(|(i, v)| if i == var.idx() { projected.clone() } else { Expr::new(ExprKind::Var(VarId(i as u32)), v.span) })
-            .collect();
-        Some((Expr::new(ExprKind::Tuple(values), span), fields))
+        Some((BTreeMap::from([(var, projected)]), fields))
     }
 
-    fn view_companion_vars(
+    fn masked_companion_vars(
         &self,
         program: &Program,
         ctrl: VarId,
         initial: &[Branch],
         avoid_keys: Option<&BTreeSet<Arc<str>>>,
         avoid_ints: Option<&BTreeSet<i32>>,
-    ) -> Option<(Expr, Vec<String>)> {
+    ) -> Option<(BTreeMap<VarId, Expr>, Vec<String>)> {
         let mut next_local = program.locals.len() as u32;
         let ctrl_span = program.vars[ctrl.idx()].span;
         let ctrl_var_expr = Expr::new(ExprKind::Var(ctrl), ctrl_span);
@@ -343,15 +361,6 @@ impl Analysis<'_> {
         if projected_vars.is_empty() {
             return None;
         }
-        let values = program
-            .vars
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let vid = VarId(i as u32);
-                projected_vars.get(&vid).cloned().unwrap_or_else(|| Expr::new(ExprKind::Var(vid), v.span))
-            })
-            .collect();
-        Some((Expr::new(ExprKind::Tuple(values), ctrl_span), fields))
+        Some((projected_vars, fields))
     }
 }

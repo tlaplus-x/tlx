@@ -6141,4 +6141,44 @@ def checkModelSorts {d : Nat} {V : Type} (groupIsInt : Fin d → Bool) (atomPos 
   checkFormSort groupIsInt atomPos varSort [] actionConstraintForm &&
   checkFormSort groupIsInt atomPos varSort [] actionObsForm
 
+/-! ### Frame and single-key update preservation for sequential `DerivedState` composition -/
+
+def formPreservesVar {d : Nat} {V : Type} [BEq V] (v : V) : Form d V → Bool
+  | .conj a b => formPreservesVar v a || formPreservesVar v b
+  | .eq (.primeVar u1) (.var u2) => u1 == v && u2 == v
+  | .eq (.var u1) (.primeVar u2) => u1 == v && u2 == v
+  | .some _ body => formPreservesVar v body
+  | _ => false
+
+theorem evalFormRec_preservesVar {d : Nat} {sizes : Fin d → Nat} {V A : Type} [DecidableEq V] [HasNatAtom A]
+    (ops : AtomOps A) (s t : State V sizes A) (recFn : Val sizes A → Val sizes A) (v : V)
+    (f : Form d V) (env : Env sizes A) (hc : formPreservesVar v f = true)
+    (he : evalFormRec ops s t recFn env f) : s v = t v := by
+  match f with
+  | .conj a b =>
+    simp only [formPreservesVar, Bool.or_eq_true] at hc
+    rcases he with ⟨ha, hb⟩
+    rcases hc with hca | hcb
+    · exact evalFormRec_preservesVar ops s t recFn v a env hca ha
+    · exact evalFormRec_preservesVar ops s t recFn v b env hcb hb
+  | .eq a b =>
+    cases a <;> cases b <;> simp [formPreservesVar] at hc
+    · rcases hc with ⟨rfl, rfl⟩
+      exact he
+    · rcases hc with ⟨rfl, rfl⟩
+      exact he.symm
+  | .some _ body =>
+    simp only [formPreservesVar] at hc
+    rcases he with ⟨x, _, hb⟩
+    exact evalFormRec_preservesVar ops s t recFn v body (push env x) hc hb
+  | .truth _ | .ofExpr _ | .mem _ _ | .subsetEq _ _ | .isFiniteSet _ | .isABag _
+  | .bagIn _ _ | .sqSubseteq _ _ | .disj _ _ | .neg _ | .impl _ _ | .iff _ _
+  | .ite _ _ _ | .letBind _ _ | .all _ _ | .atomRel _ _ =>
+    simp [formPreservesVar] at hc
+
+theorem evalForm_preservesVar {d : Nat} {sizes : Fin d → Nat} {V A : Type} [DecidableEq V] [HasNatAtom A]
+    (ops : AtomOps A) (s t : State V sizes A) (v : V) (f : Form d V) (env : Env sizes A)
+    (hc : formPreservesVar v f = true) (he : evalForm ops s t env f) : s v = t v :=
+  evalFormRec_preservesVar ops s t (fun _ => Val.err) v f env hc he
+
 end TlxOptimization.EquivRule

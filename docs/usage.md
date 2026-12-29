@@ -781,11 +781,22 @@ are marked `symmetry-reduced`. With no certified automatic reduction, it reports
 ### 6.4. Certified state projections (`-optimize` and `tlx optimize`)
 
 In the default mode (without `-tlc` or `-noproject`), safety runs automatically apply Class-A
-machine-integer-preserving certified reductions: `unobserved-state-projection`, merge-witnessed
-`phase-field-projection`, statically `i32`-bounded `threshold-counter-projection`, and
-`tau-confluence-prioritization`. Each composes with automatic symmetry when certified and otherwise
-races against it on a bounded probe so it never displaces a stronger symmetry group. Pass
-`-noproject` to disable automatic default-mode projections while keeping automatic symmetry active.
+machine-integer-preserving certified reductions: `derived-state-projection` (for state-dependent
+compound derived coordinates, installed after state-merging projections and `tau-confluence`),
+`unobserved-state-projection`, merge-witnessed `phase-field-projection`, their
+sequential composition `sequential-state-projection` (applying the same merge-witness gate when
+`phase-field-projection` is the only state-merging stage alongside `derived-state-projection`),
+statically `i32`-bounded `threshold-counter-projection`, and `tau-confluence-prioritization`. Each
+composes with automatic symmetry when certified, and otherwise races against automatic symmetry on a
+bounded probe so it never displaces a stronger symmetry group. An active declared `.cfg` `SYMMETRY`
+runs the sequential `DerivedState -> Erasure -> PhaseField` planner (not
+`threshold-counter-projection` or `tau-confluence-prioritization`) and composes it with the declared
+symmetry group when a connected symmetry certificate covers the projected `VIEW` (falling back to
+`Erasure`-only or unprojected declared symmetry otherwise). An empty declared `.cfg` `SYMMETRY`
+(evaluating to zero permutations) does not block projections or automatic symmetry, and a
+full-retention bijective `IdentityTuple` `VIEW` (`View == <<vars>>`) is handled identically to no
+`VIEW`. Pass `-noproject` to disable automatic default-mode projections while keeping automatic
+symmetry active.
 
 `tlx check Spec.tla -optimize [-proofdir DIR]` enables the full rule-based certified state
 projection suite for safety and deadlock checking, adding mathematical-integer counter saturation
@@ -796,9 +807,12 @@ tlx check Spec.tla -optimize
 tlx check Spec.tla -optimize -proofdir proofs/
 ```
 
-- **Default-mode Class-A rules (machine-integer-preserving)**: unobserved-variable erasure,
-  merge-witnessed phase-dependent field masking, statically `i32`-bounded threshold-counter
-  saturation, and well-founded tau-confluence action prioritization (unconstrained safety).
+- **Default-mode Class-A rules (machine-integer-preserving)**: inductively derived state
+  elimination (`DerivedStateCertificate.lean`), unobserved-variable erasure, merge-witnessed
+  phase-dependent field masking, sequential multi-stage composition
+  (`DerivedState -> Erasure -> PhaseField`, fused into one projected `VIEW` and one composed Lean
+  certificate), statically `i32`-bounded threshold-counter saturation, and well-founded
+  tau-confluence action prioritization (unconstrained safety).
 - **Additional `-optimize`-only rules**: mathematical-integer threshold-counter saturation (which
   may eliminate eventual 32-bit overflow under [compat.md](compat.md) section 0), relative ages,
   finite histories, sequence lengths, scalar or fixed-nested ordered allocation with supported
@@ -807,11 +821,11 @@ tlx check Spec.tla -optimize -proofdir proofs/
   preserving safety verdicts, genuine concrete counterexamples — not necessarily shortest or the
   same first violation as plain BFS — and completed-search counts over the same underlying graph;
   skipped when `-noproject` is passed). Concrete state values are retained for execution and
-  counterexample traces; certified unobserved-variable erasure, phase-field masking, and
-  threshold-counter saturation can compose with automatic equivariant symmetry
-  (`ErasedEquivCertificate`, `FieldSymCertificate`, `ThresholdSymCertificate`) over one shared
-  source model, and `sweep-line-progress` composes orthogonally with symmetry and `VIEW`-compatible
-  projections.
+  counterexample traces; certified derived-state elimination, unobserved-variable erasure,
+  phase-field masking (individually or sequentially composed), and threshold-counter saturation can
+  compose with equivariant symmetry (`ErasedEquivCertificate`, `FieldSymCertificate`,
+  `ThresholdSymCertificate`, and `GeneratedSequentialSymmetry`) over one shared source model, and
+  `sweep-line-progress` composes orthogonally with symmetry and `VIEW`-compatible projections.
 - **Lean certificate output**: every applied certified reduction (default mode or `-optimize`) and
   every `-optimize` run (including a no-pass record when no rule applies) writes standalone Lean
   output under `-proofdir` (default `$TLX_CACHE/proofs/<hash>/Optimization.lean` or
@@ -820,8 +834,11 @@ tlx check Spec.tla -optimize -proofdir proofs/
   invoking Lean.
 - **Scope and exclusions**: disabled by `-tlc` (regardless of argument order); automatic
   default-mode projections are disabled by `-noproject`; skipped when the configuration uses
-  temporal properties, `ALIAS`, `_POSSIBLE`, `POSTCONDITION`, declared `VIEW`/`SYMMETRY`, or a
-  constraint/action-property shape the connected `ConstrainedCertificate` cannot lower. State
+  temporal properties (except memoryless unobserved-variable erasure), `ALIAS`, `_POSSIBLE`,
+  `POSTCONDITION`, a non-identity declared `VIEW`, or a constraint/action-property shape the
+  connected `ConstrainedCertificate` cannot lower. Under an active declared `.cfg` `SYMMETRY`,
+  sequential projections apply when certified jointly with the declared symmetry (falling back to
+  erasure-only or unprojected declared symmetry when certification fails). State
   `CONSTRAINT`, implied-init `PROPERTY` conjuncts, `ACTION_CONSTRAINT` and `[][A]_v`
   action-property conjuncts are accepted when their checks factor through the retained
   representative. Explicit `-optimize` is incompatible with simulation (`-simulate`, `-generate`),

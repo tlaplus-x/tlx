@@ -14,9 +14,11 @@ mod branch;
 pub(in crate::optimize) mod cert;
 mod cfg_override;
 mod choose_sym;
+mod compose;
 mod confluence;
 mod const_eval;
 mod const_subst;
+mod derived;
 mod domain;
 mod equiv_sym;
 mod erasure;
@@ -40,9 +42,11 @@ pub use cert::{
     symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle,
 };
 pub use choose_sym::choose_symmetry_certificate_with_typed_groups;
+pub use compose::{sequential_projection_with_spec_avoiding_keys, SequentialProjectionResult};
 pub use confluence::{
     confluence_reduction_avoiding, confluence_subgroup_symmetry_certificate, confluence_symmetry_certificate, ConfluenceActionInput,
 };
+pub use derived::derived_projection_with_spec_avoiding;
 pub use equiv_sym::{
     is_closed_expr,
     partial_symmetry_certificate_with_typed_groups_and_layout_with_oracle as partial_equiv_symmetry_certificate_with_typed_groups_and_layout_with_oracle,
@@ -76,8 +80,8 @@ pub use threshold::threshold_counter_projection_with_spec;
 pub(in crate::optimize::phase) use branch::{
     binding, binding_with_index, branches, branches_positioned, branches_with_hooks, branches_with_if, branches_with_if_positioned,
     collect_phase_vars, is_short_circuit_hoist_barrier, is_state_modal_barrier, map_hoist_children_guarded, mentions_phase_var,
-    split_aliased_branches, unchanged, variable, visit_except_hoist_children, AliasedBranch, Branch, BranchBindings, BranchSplitHooks,
-    ExceptChild, ExceptPos, ExistsHandling,
+    scan_unique_branch_binding, split_aliased_branches, unchanged, variable, visit_except_hoist_children, AliasedBranch, Branch,
+    BranchBindings, BranchSplitHooks, ExceptChild, ExceptPos, ExistsHandling, ReversedEqPolicy, UniqueBranchBinding,
 };
 pub(in crate::optimize::phase) use cert::OpenCert;
 pub(in crate::optimize::phase) use cfg_override::{

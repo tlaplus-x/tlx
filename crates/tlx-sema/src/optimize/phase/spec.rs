@@ -228,11 +228,17 @@ pub enum ProofCertKind {
     ThresholdSymmetry,
     /// Zero-regress monotonic sweep-line progress measure (`GeneratedSweepLine`).
     SweepLine,
+    /// Inductively determined derived-state projection (`GeneratedDerivedState`).
+    DerivedState,
+    /// Sequentially composed `DerivedState -> Erasure -> PhaseField` projection (`GeneratedSequentialProjection`).
+    SequentialProjection,
+    /// Sequentially composed `DerivedState -> Erasure -> PhaseField -> OrbitQuotient` (`GeneratedSequentialSymmetry`).
+    SequentialSymmetry,
 }
 
 impl ProofCertKind {
     /// Every variant of [`ProofCertKind`], for exhaustive coverage tests.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 26] = [
         Self::Erasure,
         Self::ErasedTemporal,
         Self::PhaseField,
@@ -256,6 +262,9 @@ impl ProofCertKind {
         Self::FieldSymmetry,
         Self::ThresholdSymmetry,
         Self::SweepLine,
+        Self::DerivedState,
+        Self::SequentialProjection,
+        Self::SequentialSymmetry,
     ];
 
     /// Whether this certificate proves liveness soundness on the recorded
@@ -291,7 +300,9 @@ impl ProofCertKind {
             | Self::OrderedAllocation
             | Self::ThresholdCounter
             | Self::Confluence
-            | Self::SweepLine => false,
+            | Self::SweepLine
+            | Self::DerivedState
+            | Self::SequentialProjection => false,
             Self::ConfluenceSymmetry
             | Self::EquivSymmetry
             | Self::SubgroupSymmetry
@@ -304,7 +315,8 @@ impl ProofCertKind {
             | Self::PartialTemporalSubgroupSymmetry
             | Self::ErasedEquivSymmetry
             | Self::FieldSymmetry
-            | Self::ThresholdSymmetry => true,
+            | Self::ThresholdSymmetry
+            | Self::SequentialSymmetry => true,
         }
     }
 }

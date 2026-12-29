@@ -13,8 +13,8 @@ use crate::{
 };
 
 use super::super::{
-    expr_structurally_eq, mentions_phase_var, mentions_var, ordinary_unchanged, sym_totality::ConstInfo, try_subst_at_bounded, unchanged,
-    variable, Branch, MAX_SUBST_DEPTH,
+    expr_structurally_eq, mentions_phase_var, mentions_var, ordinary_unchanged, sym_totality::ConstInfo, try_subst_at_bounded, variable,
+    Branch, MAX_SUBST_DEPTH,
 };
 
 const MAX_SIMPLIFY_DEPTH: usize = 96;
@@ -111,7 +111,12 @@ fn const_string_set_keys(e: &Expr) -> Option<BTreeSet<Arc<str>>> {
     Some(keys)
 }
 
-fn is_provably_infallible(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>, bound_locals: &[LocalId], depth: usize) -> bool {
+pub(in crate::optimize::phase) fn is_provably_infallible(
+    e: &Expr,
+    const_info: &BTreeMap<ConstId, ConstInfo<'_>>,
+    bound_locals: &[LocalId],
+    depth: usize,
+) -> bool {
     if depth >= MAX_SIMPLIFY_DEPTH {
         return false;
     }
@@ -633,47 +638,16 @@ pub(in crate::optimize::phase) fn branch_record_binding(
     expected_schema: &BTreeSet<Arc<str>>,
     primed: bool,
 ) -> Option<RecordBranchBinding> {
-    let mut count = 0usize;
-    let mut found = None;
-    for (idx, term) in branch.terms.iter().enumerate() {
-        match &*term.kind {
-            ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 => {
-                if variable(&args[0], primed) == Some(v) {
-                    count += 1;
-                    found = Some((idx, args[1].clone()));
-                } else if variable(&args[1], primed) == Some(v) {
-                    return None;
-                }
+    match super::super::scan_unique_branch_binding(branch, v, primed, super::super::ReversedEqPolicy::Reject)? {
+        super::super::UniqueBranchBinding::Unchanged { ordinary } => (primed && ordinary).then_some(RecordBranchBinding::Unchanged),
+        super::super::UniqueBranchBinding::Assign { term_idx, rhs, .. } => {
+            if !primed && (mentions_var(&rhs, v) || mentions_phase_var(&rhs, true)) {
+                return None;
             }
-            ExprKind::Builtin { op: B::In | B::SubsetEq, args } if args.len() == 2 => {
-                if variable(&args[0], primed) == Some(v) {
-                    return None;
-                }
-            }
-            ExprKind::Builtin { op: B::Unchanged, args } if primed && args.len() == 1 => {
-                let n = unchanged(&args[0], v);
-                if n > 0 {
-                    if !ordinary_unchanged(&args[0]) {
-                        return None;
-                    }
-                    count += n;
-                    found = None;
-                }
-            }
-            _ => {}
+            let decomposed = decompose_exact_record(&rhs, expected_schema, primed.then_some(v))?;
+            Some(RecordBranchBinding::Assign { term_idx, decomposed })
         }
     }
-    if count != 1 {
-        return None;
-    }
-    let Some((term_idx, rhs)) = found else {
-        return primed.then_some(RecordBranchBinding::Unchanged);
-    };
-    if !primed && (mentions_var(&rhs, v) || mentions_phase_var(&rhs, true)) {
-        return None;
-    }
-    let decomposed = decompose_exact_record(&rhs, expected_schema, primed.then_some(v))?;
-    Some(RecordBranchBinding::Assign { term_idx, decomposed })
 }
 
 /// Discover every state variable `v` whose value is inductively proven to be a

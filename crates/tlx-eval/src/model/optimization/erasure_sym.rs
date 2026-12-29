@@ -1,8 +1,8 @@
-//! Composition of `unobserved-state-projection` with declared `.cfg` `SYMMETRY`.
+//! Composition of certified state projections (`DerivedState`, `Erasure`,
+//! `PhaseField`, and sequential compositions) with declared `.cfg` `SYMMETRY`.
 //!
 //! Keeps `optimization.rs` within `CODE-02` size bounds while centralizing the
-//! declared-symmetry erasure projection gate and `ErasedEquivCertificate`
-//! augmentation hook.
+//! declared-symmetry projection gate and composed symmetry certification hook.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -10,45 +10,117 @@ use std::sync::Arc;
 use tlx_value::SymAtom;
 
 use super::symmetry_cert::convert_var_layouts;
-use super::{behavior, AppliedReductionStage, Behavior, InterpModel, SymmetryCertificate};
+use super::{behavior, AppliedReductionStage, Behavior, InterpModel, ProjectionMode, SymmetryCertificate};
 
 impl InterpModel {
-    /// Collect every string atom moved by `self.group` plus `extra_keys`, so
-    /// partial fixed-schema record erasure never projects a record whose field
-    /// names could be permuted by symmetry.
-    fn moved_str_keys(&self, extra_keys: &BTreeSet<Arc<str>>) -> BTreeSet<Arc<str>> {
-        let mut avoid = extra_keys.clone();
+    /// Collect every model/string atom and integer atom moved by `self.group`
+    /// plus `extra_keys` / `extra_ints`, so partial fixed-schema record
+    /// erasure and `PhaseField` dead-field sentinels never pick an atom moved
+    /// by symmetry.
+    fn moved_sym_keys_and_ints(&self, extra_keys: &BTreeSet<Arc<str>>, extra_ints: &BTreeSet<i32>) -> (BTreeSet<Arc<str>>, BTreeSet<i32>) {
+        let mut avoid_keys = extra_keys.clone();
+        let mut avoid_ints = extra_ints.clone();
+        let mut record = |atom: &SymAtom| match atom {
+            SymAtom::Model(s) | SymAtom::Str(s) => {
+                avoid_keys.insert(Arc::from(s.as_str()));
+            }
+            SymAtom::Int(n) => {
+                avoid_ints.insert(*n);
+            }
+        };
         if let Some(factors) = self.symmetry_factors() {
             for factor in factors {
                 for atom in factor {
-                    if let SymAtom::Str(s) = atom {
-                        avoid.insert(Arc::from(s.as_str()));
-                    }
+                    record(atom);
                 }
             }
         } else {
             for map in self.symmetry_maps() {
                 for atom in map.keys() {
-                    if let SymAtom::Str(s) = atom {
-                        avoid.insert(Arc::from(s.as_str()));
-                    }
+                    record(atom);
                 }
             }
         }
-        avoid
+        (avoid_keys, avoid_ints)
     }
 
-    /// Install certified `unobserved-state-projection` over a model with a
-    /// user-declared `.cfg` `SYMMETRY` (`!self.group.is_empty()` or
-    /// `cfg.symmetry.is_some()`).
+    /// Install a certified sequential (`DerivedState -> Erasure -> PhaseField`)
+    /// or single-stage projection over a model with an active user-declared
+    /// `.cfg` `SYMMETRY` (`!self.group.is_empty()`).
     ///
-    /// Keeps the certificate kind as `ProofCertKind::Erasure` (where
-    /// `covers_symmetry()` is `false`) so `needs_representative_order()`
-    /// stays `true` unless a subsequent symmetry certifier upgrades the
-    /// certificate to a full composed symmetry certificate (`GeneratedErasedEquivSymmetry`).
-    /// Installs `view_projection = true` so
-    /// fingerprinting canonicalizes `orbit_G(VIEW(s))`.
-    pub(super) fn project_unobserved_with_declared_symmetry(
+    /// Installs `view_projection = true` so fingerprinting canonicalizes
+    /// `orbit_G(VIEW(s))`. Downstream `apply_reductions` upgrades the
+    /// certificate via `apply_augmented` (`GeneratedSequentialSymmetry`,
+    /// `GeneratedFieldSymmetry`, `GeneratedErasedEquivSymmetry`); if no
+    /// composed symmetry certificate covers a non-`Erasure` projection,
+    /// `apply_reductions` falls back safely to `Erasure`-only or unprojected
+    /// declared symmetry.
+    pub(crate) fn project_with_declared_symmetry(
+        &mut self,
+        sym_keys: &BTreeSet<Arc<str>>,
+        sym_ints: &BTreeSet<i32>,
+        mode: ProjectionMode,
+    ) -> Option<(&'static str, Vec<String>)> {
+        let cfg = &self.ip.cfg;
+        if self.compatibility
+            || !self.live.is_empty()
+            || self.has_non_identity_view()
+            || !self.possible.is_empty()
+            || !self.postconditions.is_empty()
+            || self.alias.is_some()
+            || tlx_value::limits::max_set_size() < tlx_value::limits::DEFAULT_MAX_SET_SIZE
+            || !self.cfg_constants_allow_certification()
+        {
+            return None;
+        }
+        let Ok(Behavior::Full { next, .. }) = behavior(&self.ip, cfg) else {
+            return None;
+        };
+        let init_props = self.init_prop_exprs();
+        let spec = self.check_spec(&init_props);
+        let (avoid_keys, avoid_ints) = self.moved_sym_keys_and_ints(sym_keys, sym_ints);
+        let res = tlx_sema::optimize::sequential_projection_with_spec_avoiding_keys(
+            &self.ip.prog,
+            cfg,
+            &self.init,
+            &next,
+            spec,
+            &avoid_keys,
+            &avoid_ints,
+        )?;
+        let full = mode == ProjectionMode::FullOptimize;
+        let (mut rule, mut projection) = self.gate_sequential_projection(res, &next, spec, &avoid_keys, full)?;
+        if rule == "derived-state-projection" {
+            if let Some(fp) = tlx_sema::optimize::phase_projection_with_spec_avoiding_keys(
+                &self.ip.prog,
+                cfg,
+                &self.init,
+                &next,
+                spec,
+                &avoid_keys,
+                &avoid_ints,
+            ) {
+                let needs_merge_witness = !full || spec.has_action_checks();
+                if !needs_merge_witness || self.projection_merges(&fp) {
+                    rule = "phase-field-projection";
+                    projection = fp;
+                }
+            }
+        }
+        let fields = projection.fields;
+        self.set_single_reduction_stage(AppliedReductionStage::new(rule, fields.clone(), None, projection.certificate));
+        self.mathematical_counter_arithmetic = false;
+        self.ordered_projection = None;
+        self.view = Some(projection.view);
+        self.state_projection = true;
+        self.install_view_projection();
+        Some((rule, fields))
+    }
+
+    /// Install certified `unobserved-state-projection` alone over an active
+    /// declared `.cfg` `SYMMETRY` (used as fallback when a richer composed
+    /// projection has no connected symmetry certificate over the declared group).
+    pub(crate) fn project_unobserved_with_declared_symmetry(
         &mut self,
         sym_keys: &BTreeSet<Arc<str>>,
     ) -> Option<(&'static str, Vec<String>)> {
@@ -69,9 +141,9 @@ impl InterpModel {
         };
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
-        let avoid_str_keys = self.moved_str_keys(sym_keys);
+        let (avoid_keys, _) = self.moved_sym_keys_and_ints(sym_keys, &BTreeSet::new());
         let projection =
-            tlx_sema::optimize::unobserved_projection_with_spec_avoiding(&self.ip.prog, cfg, &self.init, &next, spec, &avoid_str_keys)?;
+            tlx_sema::optimize::unobserved_projection_with_spec_avoiding(&self.ip.prog, cfg, &self.init, &next, spec, &avoid_keys)?;
         let fields = projection.fields;
         self.set_single_reduction_stage(AppliedReductionStage::new(
             "unobserved-state-projection",
@@ -88,13 +160,14 @@ impl InterpModel {
     }
 
     /// Certify `combined` (declared `.cfg` `SYMMETRY` factors plus optional
-    /// disjoint automatic factors) composed with an already-installed
-    /// `unobserved-state-projection` `VIEW` via `ErasedEquivCertificate`.
+    /// disjoint automatic factors) composed with an already-installed state
+    /// projection `VIEW` via `ErasedEquiv`, `FieldSym`, `ThresholdSym`, or
+    /// `GeneratedSequentialSymmetry`.
     pub(super) fn augmented_erasure_symmetry_certificate_with_layout(
         &self,
         combined: &[tlx_sema::optimize::SymGroup],
     ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
-        if !self.state_projection || !self.live.is_empty() || self.ip.cfg.symmetry.is_none() {
+        if !self.state_projection || !self.live.is_empty() || !self.has_symmetry() {
             return None;
         }
         let declared: Vec<tlx_sema::optimize::SymGroup> =

@@ -15,7 +15,7 @@
 //! - [`sym`]: composed `FieldSymCertificate` emission with equivariant symmetry.
 
 mod dataflow;
-mod lean;
+pub(super) mod lean;
 pub(super) mod sym;
 mod transfer;
 mod view;
@@ -29,8 +29,8 @@ use super::domain::{Atom, Domain, Domains};
 use super::{Branch, CheckSpec, OpenCert};
 
 use dataflow::{ActionRead, ObsContext, ObsSink};
-pub(super) use transfer::control_candidates;
-use transfer::{derive_analysis, Transfer};
+use transfer::Transfer;
+pub(super) use transfer::{control_candidates, derive_analysis};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Control {

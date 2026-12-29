@@ -317,8 +317,8 @@ mod erasure_symmetry {
     CONSTANT Keys
     VARIABLES x, rec
     Init == x \in Keys /\ rec = [live |-> 0, dead |-> "a"]
-    Next == x' \in Keys /\ rec' = ("dead" :> "b") @@ rec
-    Inv == x \in Keys /\ rec.live = 0
+    Next == x' \in Keys /\ rec' = ("dead" :> "b") @@ [rec EXCEPT !.live = 1 - @]
+    Inv == x \in Keys /\ rec.live \in {0, 1}
     ====
     "#;
         let cfg = "CONSTANT Keys = {\"dead\", \"other\"}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
@@ -331,6 +331,25 @@ mod erasure_symmetry {
 
         let allowed = model.project_state_with_sym_keys(&std::collections::BTreeSet::new(), tlx_eval::model::ProjectionMode::DefaultSafe);
         assert_eq!(allowed, Some(("unobserved-state-projection", vec!["rec.dead".to_owned()])));
+
+        // When `rec.live` is also inductively constant (`0`), moving `"dead"` still
+        // blocks the composed `DerivedState + Erasure` record projection, while empty
+        // moved keys eliminate both `rec.live` and `rec`.
+        let tla_const = r#"---- MODULE StrKeyMoveConst ----
+    EXTENDS Naturals, TLC
+    CONSTANT Keys
+    VARIABLES x, rec
+    Init == x \in Keys /\ rec = [live |-> 0, dead |-> "a"]
+    Next == x' \in Keys /\ rec' = ("dead" :> "b") @@ rec
+    Inv == x \in Keys /\ rec.live = 0
+    ====
+    "#;
+        let mut model_const = load_model("StrKeyMoveConst", tla_const, cfg);
+        assert!(model_const.project_state_with_sym_keys(&moved, tlx_eval::model::ProjectionMode::DefaultSafe).is_none());
+        assert_eq!(
+            model_const.project_state_with_sym_keys(&std::collections::BTreeSet::new(), tlx_eval::model::ProjectionMode::DefaultSafe),
+            Some(("sequential-state-projection", vec!["rec.live".to_owned(), "rec".to_owned()])),
+        );
     }
 }
 

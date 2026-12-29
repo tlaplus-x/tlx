@@ -71,7 +71,8 @@ pub fn run(model: &mut InterpModel, a: &Args) -> Result<Option<Applied>, ExitCod
             if !pipeline.is_empty() || a.optimize {
                 crate::proofs::emit_pipeline(model, a.proofdir.as_deref(), &pipeline)?;
             }
-            emit_labels(&pipeline, symmetry.as_ref(), model.ip.cfg.symmetry.as_deref());
+            let declared_sym = model.has_symmetry().then(|| model.ip.cfg.symmetry.as_deref()).flatten();
+            emit_labels(&pipeline, symmetry.as_ref(), declared_sym);
             Ok(symmetry)
         }
     }

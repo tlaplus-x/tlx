@@ -8,7 +8,7 @@ use crate::hir::Expr;
 use crate::Program;
 
 use super::spec::{CertifiedSymmetry, CheckSpec, ProofCertificate, SymGroup, SymGroupKind};
-use super::{choose_sym, equiv_sym, liveness, threshold};
+use super::{choose_sym, compose, equiv_sym, liveness, threshold};
 
 /// Standard safety, stuttering, counterexample-lifting, and deadlock theorems
 /// audited with `#print axioms` on every generated certificate.
@@ -23,6 +23,7 @@ pub(in crate::optimize::phase) enum CertKind {
     Composed { stage_prefix: &'static str, stage_project: &'static str, state_ty: &'static str, orbit_rel: &'static str },
     Confluence,
     SweepLine,
+    DerivedState,
 }
 
 /// An emitted Lean certificate body whose `TlxOptimization.<namespace>` section
@@ -100,6 +101,23 @@ impl OpenCert {
         Self { body, extra_decls: decls.to_owned(), extra_axioms: extra_axioms.to_vec(), namespace, constrained, kind: CertKind::SweepLine }
     }
 
+    pub(in crate::optimize::phase) fn derived(
+        body: String,
+        decls: &str,
+        extra_axioms: &[&'static str],
+        namespace: &'static str,
+        constrained: bool,
+    ) -> Self {
+        Self {
+            body,
+            extra_decls: decls.to_owned(),
+            extra_axioms: extra_axioms.to_vec(),
+            namespace,
+            constrained,
+            kind: CertKind::DerivedState,
+        }
+    }
+
     /// Override the default `def project := (model sem).project` line on a
     /// `Standard` certificate.
     pub(in crate::optimize::phase) fn with_project(mut self, project_def: &'static str) -> Self {
@@ -150,7 +168,7 @@ impl OpenCert {
                 CertKind::Composed { stage_prefix, stage_project, .. } => {
                     push_composed_constrained_theorems(&mut out, stage_prefix, stage_project);
                 }
-                CertKind::Confluence => {}
+                CertKind::Confluence | CertKind::DerivedState => {}
                 CertKind::SweepLine => {
                     push_sweepline_constrained_theorems(&mut out);
                 }
@@ -279,7 +297,7 @@ fn push_unconstrained_footer(out: &mut String, kind: CertKind, extra_decls: &str
             push_print_axioms(out, &["symmetry_certificate", "orbit_key_equivalent"]);
             push_print_axioms(out, &STANDARD_AXIOMS);
         }
-        CertKind::Confluence | CertKind::SweepLine => {
+        CertKind::Confluence | CertKind::SweepLine | CertKind::DerivedState => {
             if !extra_decls.is_empty() {
                 out.push_str(extra_decls);
                 ensure_newline(out);
@@ -293,7 +311,7 @@ fn push_unconstrained_footer(out: &mut String, kind: CertKind, extra_decls: &str
 /// Standard constrained safety, counterexample-lifting, and deadlock theorems
 /// audited with `#print axioms` whenever a certificate has `.cfg` constraints or
 /// action/init properties.
-const CONSTRAINED_AXIOMS: [&str; 5] = [
+pub(in crate::optimize::phase) const CONSTRAINED_AXIOMS: [&str; 5] = [
     "constrained_certificate",
     "constrained_optimization_correct",
     "constrained_init_counterexample_lifts",
@@ -301,22 +319,20 @@ const CONSTRAINED_AXIOMS: [&str; 5] = [
     "admitted_deadlock_preserved",
 ];
 
-fn push_common_constrained_theorems(out: &mut String, cert_proof: &str) {
-    writeln!(
-        out,
-        "theorem constrained_certificate :\n\
-         \x20 ConstrainedCertificate (constrainedBefore sem) (constrainedAfter sem) (project sem) :=\n\
-         \x20 {cert_proof}\n\
-         theorem constrained_optimization_correct :\n\
+/// Emit the four standard constrained safety, counterexample-lifting, and
+/// admitted-deadlock corollaries deriving from `constrained_certificate sem`.
+pub(in crate::optimize::phase) fn push_constrained_corollaries(out: &mut String) {
+    out.push_str(
+        "theorem constrained_optimization_correct :\n\
          \x20 ConstrainedSafe (constrainedBefore sem) ↔ ConstrainedSafe (constrainedAfter sem) :=\n\
          \x20 TlxOptimization.constrained_safety_iff (constrained_certificate sem)\n\
-         theorem constrained_init_counterexample_lifts {{a}}\n\
+         theorem constrained_init_counterexample_lifts {a}\n\
          \x20 (ha : (constrainedAfter sem).initial a)\n\
          \x20 (bad : ¬ ((constrainedAfter sem).safe a ∧ (constrainedAfter sem).initSafe a)) :\n\
          \x20 ∃ s, (constrainedBefore sem).initial s ∧ project sem s = a ∧\n\
          \x20   ¬ ((constrainedBefore sem).safe s ∧ (constrainedBefore sem).initSafe s) :=\n\
          \x20 TlxOptimization.constrained_init_counterexample_lifts (constrained_certificate sem) ha bad\n\
-         theorem constrained_step_counterexample_lifts {{a b}}\n\
+         theorem constrained_step_counterexample_lifts {a b}\n\
          \x20 (ha : AdmittedReachable (constrainedAfter sem) a)\n\
          \x20 (hab : (constrainedAfter sem).next a b)\n\
          \x20 (bad : ¬ ((constrainedAfter sem).safe b ∧ (constrainedAfter sem).actionSafe a b)) :\n\
@@ -327,9 +343,19 @@ fn push_common_constrained_theorems(out: &mut String, cert_proof: &str) {
          theorem admitted_deadlock_preserved :\n\
          \x20 (∃ s, AdmittedReachable (constrainedBefore sem) s ∧ ¬ ∃ t, (constrainedBefore sem).next s t) ↔\n\
          \x20 (∃ a, AdmittedReachable (constrainedAfter sem) a ∧ ¬ ∃ b, (constrainedAfter sem).next a b) :=\n\
-         \x20 TlxOptimization.constrained_deadlock_iff (constrained_certificate sem)"
+         \x20 TlxOptimization.constrained_deadlock_iff (constrained_certificate sem)\n",
+    );
+}
+
+fn push_common_constrained_theorems(out: &mut String, cert_proof: &str) {
+    writeln!(
+        out,
+        "theorem constrained_certificate :\n\
+         \x20 ConstrainedCertificate (constrainedBefore sem) (constrainedAfter sem) (project sem) :=\n\
+         \x20 {cert_proof}"
     )
     .unwrap();
+    push_constrained_corollaries(out);
 }
 
 fn push_composed_constrained_theorems(out: &mut String, stage_prefix: &str, stage_project: &str) {
@@ -479,6 +505,11 @@ pub fn symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
     })
     .or_else(|| {
         threshold::sym::symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
+            program, cfg, init, next, spec, groups, view, oracle,
+        )
+    })
+    .or_else(|| {
+        compose::sym::symmetry_sequential_projection_certificate_with_typed_groups_and_layout_with_oracle(
             program, cfg, init, next, spec, groups, view, oracle,
         )
     })

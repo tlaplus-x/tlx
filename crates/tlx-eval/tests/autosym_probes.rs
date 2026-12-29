@@ -199,16 +199,27 @@ fn probe_movement_with_layout_wires_real_int_scalarset_layouts() {
         symcheck::probe_movement_with_layout(&model, &[vec![int_swap]], Some(&[Some(&num_as_key_layout)]), &bounds).unwrap();
     assert_eq!(moved_when_num_keyed, vec![true], "IntKey at num position must detect movement");
 
-    // End-to-end `apply_reductions` must wire real Int layouts, detect `BigInt`
-    // as inert, and select `Permutations(Prod)` instead of `Permutations(BigInt)`.
-    let outcome = autosym::apply_reductions(&mut model, &ReductionOptions::default()).expect("no cross-check witness");
+    // End-to-end `apply_reductions` with `-noproject` must wire real Int layouts,
+    // detect `BigInt` as inert, and select `Permutations(Prod)` instead of `Permutations(BigInt)`.
+    let mut no_proj_model = model.clone();
+    let outcome = autosym::apply_reductions(&mut no_proj_model, &ReductionOptions { noproject: true, ..ReductionOptions::default() })
+        .expect("no cross-check witness");
     match outcome.kind {
         ReductionKind::Applied { pipeline, symmetry: Some(applied) } if pipeline.primary_projection().is_none() => {
             assert_eq!(applied.group, "Permutations(Prod)");
         }
         other => panic!("expected Permutations(Prod) to win over inert BigInt, got {other:?}"),
     }
-    assert_eq!(explore_distinct(&model), 5, "S_4 reduces 2^4 = 16 states to 5 orbits");
+    assert_eq!(explore_distinct(&no_proj_model), 5, "S_4 reduces 2^4 = 16 states to 5 orbits");
+
+    // In default mode, `derived-state-projection` also eliminates constant `inert_map`
+    // and `num` while composing with `Permutations(Prod)` for the exact same 5 orbits.
+    let def_out = autosym::apply_reductions(&mut model, &ReductionOptions::default()).expect("no cross-check witness");
+    match def_out.kind {
+        ReductionKind::Applied { symmetry: Some(applied), .. } => assert_eq!(applied.group, "Permutations(Prod)"),
+        other => panic!("expected Permutations(Prod) in default mode, got {other:?}"),
+    }
+    assert_eq!(explore_distinct(&model), 5, "composed DerivedState + S_4 also yields 5 orbits");
 }
 
 // ---------------------------------------------------------------------------

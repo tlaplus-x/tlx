@@ -47,6 +47,18 @@ theorem compose {S A T : Type} {b : System S} {a : System A} {t : System T}
   · intro s
     exact (first.observe s).trans (second.observe (p s))
 
+theorem iffCertificate {S : Type} {b a : System S}
+    (hInit : ∀ s, b.initial s ↔ a.initial s)
+    (hNext : ∀ s t, b.next s t ↔ a.next s t)
+    (hSafe : ∀ s, b.safe s ↔ a.safe s) :
+    Certificate b a id := by
+  constructor
+  · intro s
+    exact ⟨fun hs => ⟨s, (hInit s).mpr hs, rfl⟩, fun ⟨x, hx, he⟩ => he ▸ (hInit x).mp hx⟩
+  · intro s t
+    exact ⟨fun ht => ⟨t, (hNext s t).mpr ht, rfl⟩, fun ⟨u, hu, he⟩ => he ▸ (hNext s u).mp hu⟩
+  · exact hSafe
+
 theorem reachable_forward {S A : Type} {b : System S} {a : System A}
     {p : S → A} (c : Certificate b a p) {s} (h : Reachable b s) :
     Reachable a (p s) := by
@@ -265,6 +277,17 @@ theorem constrainedOfProjectedAction {S A : Type}
     · intro hall t hstep hproject
       subst hproject
       exact (hSafe s t).mpr (hall ((base.next s (p t)).mpr ⟨t, hstep, rfl⟩))
+
+theorem iffConstrainedCertificate {S : Type} {b a : ConstrainedSystem S}
+    (hInit : ∀ s, b.initial s ↔ a.initial s)
+    (hNext : ∀ s t, b.next s t ↔ a.next s t)
+    (hSafe : ∀ s, b.safe s ↔ a.safe s)
+    (hInitSafe : ∀ s, b.initSafe s ↔ a.initSafe s)
+    (hCons : ∀ s, b.constraint s ↔ a.constraint s)
+    (hActCons : ∀ s t, b.actionConstraint s t ↔ a.actionConstraint s t)
+    (hActSafe : ∀ s t, b.actionSafe s t ↔ a.actionSafe s t) :
+    ConstrainedCertificate b a id :=
+  constrainedOfProjectedAction (iffCertificate hInit hNext hSafe) hInitSafe hCons hActCons hActSafe
 
 theorem admitted_reachable_forward {S A : Type}
     {b : ConstrainedSystem S} {a : ConstrainedSystem A} {p : S → A}

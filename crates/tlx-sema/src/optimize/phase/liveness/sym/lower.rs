@@ -33,8 +33,17 @@ use super::{SeedData, StepCase};
 
 const MAX_CASES: usize = 128;
 
+/// Prepared `FieldSymRule.Model` stage body and metadata shared by standalone
+/// `GeneratedFieldSymmetry` and `GeneratedSequentialSymmetry`.
+pub(in crate::optimize::phase) struct PreparedFieldSymStage {
+    pub(in crate::optimize::phase) body: String,
+    pub(in crate::optimize::phase) case_branches: Vec<usize>,
+    pub(in crate::optimize::phase) branch_count: usize,
+    pub(in crate::optimize::phase) constrained: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_composed(
+pub(in crate::optimize::phase) fn prepare_field_sym_stage(
     program: &Program,
     groups: &[GroupInfo],
     all_keys: &MovedKeys,
@@ -48,7 +57,7 @@ pub(super) fn emit_composed(
     orig_init: &Expr,
     oracle: Option<&dyn ConstOracle>,
     var_layouts: Option<&[ScalarsetLayout]>,
-) -> Option<OpenCert> {
+) -> Option<PreparedFieldSymStage> {
     let fields: Vec<Slot> = a.data_slots();
     let phases: Vec<Atom> = a.phases.iter().cloned().collect();
     if fields.is_empty() || phases.is_empty() || a.keys.is_some_and(|ks| ks.len() > 256) {
@@ -148,8 +157,8 @@ pub(super) fn emit_composed(
 
     // Lower Next step cases.
     let mut cases = Vec::new();
-    for b in steps {
-        cases.extend(lower_step_cases(&mut ctx, a, &fields, &phases, b, &fallback_expr)?);
+    for (bi, b) in steps.iter().enumerate() {
+        cases.extend(lower_step_cases(&mut ctx, a, &fields, &phases, bi, b, &fallback_expr)?);
         if cases.len() > MAX_CASES {
             return None;
         }
@@ -224,7 +233,9 @@ pub(super) fn emit_composed(
 
     let branch_count = seeds.len().max(cases.len());
     let var_sorts = equiv_out::build_var_sorts(var_layouts, &mut ctx)?;
-    Some(output::render(&RenderSpec {
+    let case_branches: Vec<usize> = cases.iter().map(|c| c.branch).collect();
+    let constrained = spec.is_constrained();
+    let body = output::render_body(&RenderSpec {
         program,
         groups,
         ctx: &ctx,
@@ -251,9 +262,56 @@ pub(super) fn emit_composed(
         action_constraint_form: &action_constraint_form,
         action_obs_form: &action_obs_form,
         fallback_expr: &fallback_expr,
-        constrained: spec.is_constrained(),
+        constrained,
         var_sorts: var_sorts.as_deref(),
-    }))
+    });
+    Some(PreparedFieldSymStage { body, case_branches, branch_count, constrained })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_composed(
+    program: &Program,
+    groups: &[GroupInfo],
+    all_keys: &MovedKeys,
+    const_bindings: &BTreeMap<ConstId, &tlx_front::cfg::CfgValue>,
+    totality: &sym_totality::TotalityChecker<'_>,
+    a: &Analysis<'_>,
+    installed_sentinels: &BTreeMap<Slot, Expr>,
+    initial: &[Branch],
+    steps: &[Branch],
+    spec: CheckSpec<'_>,
+    orig_init: &Expr,
+    oracle: Option<&dyn ConstOracle>,
+    var_layouts: Option<&[ScalarsetLayout]>,
+) -> Option<OpenCert> {
+    let stage = prepare_field_sym_stage(
+        program,
+        groups,
+        all_keys,
+        const_bindings,
+        totality,
+        a,
+        installed_sentinels,
+        initial,
+        steps,
+        spec,
+        orig_init,
+        oracle,
+        var_layouts,
+    )?;
+    let mut out = String::from(include_str!("../../../FieldCertificate.lean"));
+    out.push_str(include_str!("../../../EquivSymCertificate.lean"));
+    out.push_str(include_str!("../../../OrbitQuotient.lean"));
+    out.push_str(include_str!("../../../FieldSymCertificate.lean"));
+    out.push_str("\nnamespace TlxOptimization.GeneratedFieldSymmetry\n");
+    out.push_str(
+        "open TlxOptimization FieldRule EquivRule FieldSymRule\n\
+         noncomputable section\n\
+         set_option linter.unusedVariables false\n\
+         set_option maxRecDepth 20000\n",
+    );
+    out.push_str(&stage.body);
+    Some(OpenCert::composed(out, "GeneratedFieldSymmetry", stage.constrained, "field", "fieldProject", "(model sem).FState", "FieldOrbit"))
 }
 
 /// Preserving leaf handler for `FieldSymRule`: keeps managed AST nodes intact
@@ -360,6 +418,7 @@ fn lower_step_cases(
     a: &Analysis<'_>,
     fields: &[Slot],
     phases: &[Atom],
+    branch_idx: usize,
     b: &Branch,
     fallback_expr: &str,
 ) -> Option<Vec<StepCase>> {
@@ -428,6 +487,7 @@ fn lower_step_cases(
                 }
             }
             Some(StepCase {
+                branch: branch_idx,
                 source,
                 target,
                 has_actor: plan.transfer.actor.is_some(),
