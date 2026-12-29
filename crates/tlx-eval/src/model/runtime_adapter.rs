@@ -193,6 +193,10 @@ impl Model for InterpModel {
         }
     }
 
+    fn progress_measure(&self) -> Option<&dyn tlx_runtime::ProgressMeasure<State>> {
+        self.has_progress_measure().then_some(self as &dyn tlx_runtime::ProgressMeasure<State>)
+    }
+
     fn action_names(&self) -> &[String] {
         &self.action_names
     }
@@ -207,6 +211,12 @@ impl Model for InterpModel {
 
     fn state_eq(&self, a: &State, b: &State) -> bool {
         a.vals == b.vals
+    }
+}
+
+impl tlx_runtime::ProgressMeasure<State> for InterpModel {
+    fn progress(&self, s: &State) -> Result<u32, ModelError> {
+        self.eval_progress(&s.vals)
     }
 }
 

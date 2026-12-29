@@ -84,6 +84,7 @@ mod sequence_projection;
 mod signals;
 mod sim_liveness;
 mod subset_bound_stream;
+mod sweepline_progress;
 mod symcheck;
 mod tableau_short_circuit;
 mod temporal_probes;
@@ -178,6 +179,7 @@ fn all_test_files_registered() {
         "signals",
         "sim_liveness",
         "subset_bound_stream",
+        "sweepline_progress",
         "symcheck",
         "tableau_short_circuit",
         "temporal_probes",

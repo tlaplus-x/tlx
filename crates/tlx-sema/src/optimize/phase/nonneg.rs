@@ -8,8 +8,9 @@ use crate::builtins::Builtin as B;
 use crate::hir::*;
 use crate::visit;
 
+use super::action_dep::SlotStep;
 use super::const_eval::{eval_const_atom, matches_slot_expr, EvalCtx};
-use super::domain::{Atom, Domains};
+use super::domain::{Atom, Domain, Domains};
 use super::{
     collect_unchanged_vars, mentions_prime_or_unchanged, ordinary_unchanged, split_aliased_branches, unwrap_tlc_eval, variable,
     AliasedBranch, Branch, BranchBindings,
@@ -51,6 +52,19 @@ pub(in crate::optimize::phase) fn init_establishes_nonneg(
     vid: VarId,
     is_map_slot: bool,
 ) -> bool {
+    let path: &[SlotStep] = if is_map_slot { &[SlotStep::Index(Atom::Num(0))] } else { &[] };
+    init_establishes_nonneg_path(domains, init_branches, vid, path)
+}
+
+/// Whether every `Init` branch establishes a non-negative integer value (`>= 0`)
+/// at the structural `path` inside variable `vid` (supporting scalars, 1D/2D
+/// maps, records, and maps of records).
+pub(in crate::optimize::phase) fn init_establishes_nonneg_path(
+    domains: &Domains,
+    init_branches: &[Branch],
+    vid: VarId,
+    path: &[SlotStep],
+) -> bool {
     if init_branches.is_empty() {
         return false;
     }
@@ -58,9 +72,9 @@ pub(in crate::optimize::phase) fn init_establishes_nonneg(
         let binds = BranchBindings::new(b, false);
         let locals = domains.locals(&b.bounds);
         let ok = if let Some(rhs) = binds.get_or_reversed(vid) {
-            domains.value(&rhs, &locals).slot_is_nonneg_int(is_map_slot)
+            domain_at_path(&domains.value(&rhs, &locals), path).is_some_and(Domain::is_nonneg_int)
         } else {
-            b.terms.iter().any(|t| init_membership_nonneg(domains, t, vid, is_map_slot))
+            b.terms.iter().any(|t| init_membership_nonneg_path(domains, t, vid, path))
         };
         if !ok {
             return false;
@@ -69,23 +83,88 @@ pub(in crate::optimize::phase) fn init_establishes_nonneg(
     true
 }
 
-fn init_membership_nonneg(domains: &Domains, term: &Expr, vid: VarId, is_map_slot: bool) -> bool {
+/// Whether every `Init` branch initializes `vid` to a finite function, record,
+/// tuple, sequence, or bag (guaranteeing `DOMAIN vid` is well-defined).
+pub(in crate::optimize::phase) fn init_establishes_func(domains: &Domains, init_branches: &[Branch], vid: VarId) -> bool {
+    if init_branches.is_empty() {
+        return false;
+    }
+    for b in init_branches {
+        let binds = BranchBindings::new(b, false);
+        let locals = domains.locals(&b.bounds);
+        let ok = if let Some(rhs) = binds.get_or_reversed(vid) {
+            let rhs = unwrap_tlc_eval(&rhs);
+            is_func_domain(&domains.value(rhs, &locals)) || is_syntactic_func_expr(rhs)
+        } else {
+            b.terms.iter().any(|t| {
+                let ExprKind::Builtin { op: B::In, args } = &*unwrap_tlc_eval(t).kind else {
+                    return false;
+                };
+                args.len() == 2
+                    && variable(&args[0], false) == Some(vid)
+                    && matches!(&*unwrap_tlc_eval(&args[1]).kind, ExprKind::FnSet { .. } | ExprKind::RecordSet(_))
+            })
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_func_domain(dom: &Domain) -> bool {
+    matches!(dom, Domain::Function(_, _) | Domain::Mapping(_) | Domain::Record(_) | Domain::Records(_) | Domain::Seq(_))
+}
+
+fn is_syntactic_func_expr(e: &Expr) -> bool {
+    match &*e.kind {
+        ExprKind::FnConstruct { .. } | ExprKind::Record(_) | ExprKind::Tuple(_) => true,
+        ExprKind::Builtin { op: B::EmptyBag | B::SetToBag | B::ColonGt | B::AtAt | B::BagCup | B::BagUnion, .. } => true,
+        ExprKind::If { then, els, .. } => is_syntactic_func_expr(unwrap_tlc_eval(then)) && is_syntactic_func_expr(unwrap_tlc_eval(els)),
+        _ => false,
+    }
+}
+
+fn domain_at_path<'a>(mut dom: &'a Domain, path: &[SlotStep]) -> Option<&'a Domain> {
+    for step in path {
+        dom = match (dom, step) {
+            (Domain::Function(_, range) | Domain::Mapping(range), SlotStep::Index(_)) => range.as_ref(),
+            (Domain::Record(fields), SlotStep::Field(f)) => fields.get(f)?,
+            (Domain::Record(fields), SlotStep::Index(Atom::Str(f))) => fields.get(f)?,
+            _ => return None,
+        };
+    }
+    Some(dom)
+}
+
+fn init_membership_nonneg_path(domains: &Domains, term: &Expr, vid: VarId, path: &[SlotStep]) -> bool {
     let ExprKind::Builtin { op: B::In, args } = &*unwrap_tlc_eval(term).kind else {
         return false;
     };
     if args.len() != 2 || variable(&args[0], false) != Some(vid) {
         return false;
     }
-    let set = unwrap_tlc_eval(&args[1]);
-    let set_nonneg = |s: &Expr| {
-        matches!(&*s.kind, ExprKind::Builtin { op: B::Nat, args } if args.is_empty())
-            || domains.exact_set(s).is_some_and(|atoms| !atoms.is_empty() && atoms.iter().all(|a| matches!(a, Atom::Num(n) if *n >= 0)))
-    };
-    if is_map_slot {
-        matches!(&*set.kind, ExprKind::FnSet { range, .. } if set_nonneg(unwrap_tlc_eval(range)))
-    } else {
-        set_nonneg(set)
+    let mut set = unwrap_tlc_eval(&args[1]);
+    for step in path {
+        set = match (&*set.kind, step) {
+            (ExprKind::FnSet { range, .. }, SlotStep::Index(_)) => unwrap_tlc_eval(range),
+            (ExprKind::RecordSet(fields), SlotStep::Field(f)) => {
+                let Some((_, fset)) = fields.iter().find(|(k, _)| k == f) else {
+                    return false;
+                };
+                unwrap_tlc_eval(fset)
+            }
+            (ExprKind::RecordSet(fields), SlotStep::Index(Atom::Str(f))) => {
+                let Some((_, fset)) = fields.iter().find(|(k, _)| k == f) else {
+                    return false;
+                };
+                unwrap_tlc_eval(fset)
+            }
+            _ => return false,
+        };
     }
+    matches!(&*set.kind, ExprKind::Builtin { op: B::Nat, args } if args.is_empty())
+        || domains.exact_set(set).is_some_and(|atoms| !atoms.is_empty() && atoms.iter().all(|a| matches!(a, Atom::Num(n) if *n >= 0)))
 }
 
 fn actions_preserve_nonneg<'a>(
@@ -203,9 +282,11 @@ fn scan_nat_counter_updates(ctx: EvalCtx<'_>, e: &Expr, aliases: &BTreeMap<Local
                     if is_scalar_add_sub(ctx, v, None, rhs, aliases).is_some() {
                         out.insert(v);
                     } else if let ExprKind::Except { base, updates } = &*rhs.kind {
-                        if matches!(&*base.kind, ExprKind::Var(bv) if *bv == v) {
+                        if matches!(&*unwrap_tlc_eval(base).kind, ExprKind::Var(bv) if *bv == v) {
                             for (path, val) in updates {
-                                if let [ExceptKey::Index(ixs)] = path.as_slice() {
+                                if is_at_add_sub(ctx, val, aliases) {
+                                    out.insert(v);
+                                } else if let [ExceptKey::Index(ixs)] = path.as_slice() {
                                     if ixs.len() == 1 {
                                         if let Some(k) = eval_const_atom(ctx, &ixs[0], aliases) {
                                             if is_scalar_add_sub(ctx, v, Some(&k), val, aliases).is_some() {
@@ -222,6 +303,21 @@ fn scan_nat_counter_updates(ctx: EvalCtx<'_>, e: &Expr, aliases: &BTreeMap<Local
         }
     }
     visit::children(e, &mut |c| scan_nat_counter_updates(ctx, c, aliases, out, depth + 1));
+}
+
+fn is_at_add_sub(ctx: EvalCtx<'_>, rhs: &Expr, aliases: &BTreeMap<LocalId, Atom>) -> bool {
+    let rhs = unwrap_tlc_eval(rhs);
+    let ExprKind::Builtin { op: op @ (B::Plus | B::Minus), args } = &*rhs.kind else {
+        return false;
+    };
+    if args.len() != 2 {
+        return false;
+    }
+    let check_delta = |e: &Expr| matches!(eval_const_atom(ctx, e, aliases), Some(Atom::Num(d)) if d >= 1 && d <= i128::from(i32::MAX));
+    if matches!(&*unwrap_tlc_eval(&args[0]).kind, ExprKind::At) && check_delta(&args[1]) {
+        return true;
+    }
+    *op == B::Plus && matches!(&*unwrap_tlc_eval(&args[1]).kind, ExprKind::At) && check_delta(&args[0])
 }
 
 /// Returns `Some((is_inc, delta))` if `rhs` is `slot + delta` (`is_inc = true`)

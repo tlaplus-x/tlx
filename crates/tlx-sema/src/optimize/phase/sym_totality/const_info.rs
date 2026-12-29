@@ -281,120 +281,14 @@ pub(in crate::optimize::phase) fn def_is_pure(
     root_def: DefId,
     budget: &mut usize,
 ) -> bool {
-    use crate::builtins::Effect;
-    let mut visited_defs = BTreeSet::new();
-    let mut visited_consts = BTreeSet::new();
-    let mut stack: Vec<Expr> = Vec::new();
-
-    let push_def = |did: DefId, visited_defs: &mut BTreeSet<DefId>, stack: &mut Vec<Expr>| -> bool {
-        let did = *redirect.defs.get(&did).unwrap_or(&did);
-        // `Def = value` runs the configured literal instead of the body.
-        if redirect.values.contains_key(&did) {
-            return true;
-        }
-        let d = &program.defs[did.idx()];
-        if let Some(op) = d.builtin {
-            return op.metadata().effect == Effect::Pure;
-        }
-        if !visited_defs.insert(did) {
-            return true;
-        }
-        match &d.kind {
-            DefKind::Op(body) => {
-                stack.push(body.clone());
-                true
-            }
-            DefKind::Fn { bounds, body } => {
-                for b in bounds {
-                    stack.push(b.set.clone());
-                }
-                stack.push(body.clone());
-                true
-            }
-            DefKind::Pending => false,
-        }
-    };
-
-    if !push_def(root_def, &mut visited_defs, &mut stack) {
-        return false;
-    }
-
-    while let Some(e) = stack.pop() {
-        if *budget == 0 {
-            return false;
-        }
-        *budget -= 1;
-        match &*e.kind {
-            ExprKind::Builtin { op, .. } => {
-                if op.metadata().effect != Effect::Pure {
-                    return false;
-                }
-            }
-            ExprKind::Apply { op, .. } | ExprKind::OpArg(op) => match op {
-                OpRef::Builtin(b) => {
-                    if b.metadata().effect != Effect::Pure {
-                        return false;
-                    }
-                }
-                OpRef::Def(d) => {
-                    if !push_def(*d, &mut visited_defs, &mut stack) {
-                        return false;
-                    }
-                }
-                OpRef::Const(c) => {
-                    let arity = program.consts[c.idx()].arity;
-                    let name = &program.consts[c.idx()].name;
-                    let Some(target) = cfg.last_constant_subst(name) else {
-                        return false;
-                    };
-                    if visited_consts.insert(*c) {
-                        match super::super::resolve_override_name(program, target) {
-                            // A parameterized `CONSTANT C(...) <- G` accepts only a
-                            // definition of exactly that arity.
-                            Some(super::super::ConstSubstTarget::Def(d)) if program.defs[d.idx()].params.len() == arity => {
-                                if !push_def(d, &mut visited_defs, &mut stack) {
-                                    return false;
-                                }
-                            }
-                            Some(super::super::ConstSubstTarget::PureBuiltin(..) | super::super::ConstSubstTarget::Const(_))
-                                if arity == 0 => {}
-                            _ => return false,
-                        }
-                    }
-                }
-                OpRef::Param(_) => {}
-            },
-            ExprKind::Let { defs, .. } => {
-                for &d in defs {
-                    if !push_def(d, &mut visited_defs, &mut stack) {
-                        return false;
-                    }
-                }
-            }
-            ExprKind::Const(c) => {
-                if program.consts[c.idx()].arity == 0
-                    && visited_consts.insert(*c)
-                    && cfg.last_constant_subst(&program.consts[c.idx()].name).is_some()
-                {
-                    match super::super::resolve_const_subst_target(program, cfg, *c) {
-                        Some(super::super::ConstSubstTarget::PureBuiltin(_, _)) => {}
-                        Some(super::super::ConstSubstTarget::Def(d)) => {
-                            if !push_def(d, &mut visited_defs, &mut stack) {
-                                return false;
-                            }
-                        }
-                        Some(super::super::ConstSubstTarget::Const(other)) => {
-                            stack.push(Expr::new(ExprKind::Const(other), e.span));
-                        }
-                        None => return false,
-                    }
-                }
-            }
-            _ => {}
-        }
-        crate::visit::children(&e, &mut |child| stack.push(child.clone()));
-    }
-    true
+    super::super::hir_util::def_is_transitively_pure(
+        program,
+        cfg,
+        redirect,
+        root_def,
+        super::super::hir_util::PurityPolicy { reject_temporal: false },
+        budget,
+    )
 }
 
 /// True iff every constant binding in `cfg` is either an unqualified value binding on a

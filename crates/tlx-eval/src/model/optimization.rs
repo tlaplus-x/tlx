@@ -6,6 +6,7 @@ mod const_oracle;
 mod erasure_sym;
 mod pipeline;
 mod probe_select;
+mod sweepline;
 mod symmetry_cert;
 mod view_kind;
 
@@ -13,6 +14,7 @@ use std::sync::Arc;
 
 pub use pipeline::{arithmetic_note_for_rule, AppliedReductionStage, PreservedGuarantees, ReductionPipeline, ReductionScope};
 pub use probe_select::ReducedProbe;
+pub use sweepline::EvalProgressPlan;
 use tlx_sema::hir::*;
 pub use tlx_sema::optimize::{ProofCertKind, ProofCertificate as SymmetryCertificate};
 use tlx_value::Value;

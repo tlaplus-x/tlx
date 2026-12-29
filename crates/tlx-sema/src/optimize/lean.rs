@@ -118,6 +118,9 @@ pub(crate) fn projection_mechanism(cert_kind: Option<ProofCertKind>, ordered: bo
         Some(ProofCertKind::ConfluenceSymmetry) => {
             "Certified well-founded tau actions are evaluated first on canonical symmetry orbit representatives; when any prioritized tau action yields its unique successor, remaining Next disjuncts are skipped before orbit canonicalization."
         }
+        Some(ProofCertKind::SweepLine) => {
+            "States are stratified by a certified zero-regress monotonic progress measure Ψ(s) = min(u32::MAX, Σ m_j(s)); completed strata < p are evicted from FpSet without re-exploration."
+        }
         Some(ProofCertKind::Confluence) => {
             "Certified well-founded tau actions are evaluated first; when any prioritized tau action yields its unique successor, remaining Next disjuncts are skipped on that state."
         }

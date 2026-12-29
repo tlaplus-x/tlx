@@ -801,16 +801,23 @@ tlx check Spec.tla -optimize -proofdir proofs/
   saturation, and well-founded tau-confluence action prioritization (unconstrained safety).
 - **Additional `-optimize`-only rules**: mathematical-integer threshold-counter saturation (which
   may eliminate eventual 32-bit overflow under [compat.md](compat.md) section 0), relative ages,
-  finite histories, sequence lengths, and scalar or fixed-nested ordered allocation with supported
-  immutable-version collection. Concrete state values are retained for execution and counterexample
-  traces; certified unobserved-variable erasure, phase-field masking, and threshold-counter
-  saturation can compose with automatic equivariant symmetry (`ErasedEquivCertificate`,
-  `FieldSymCertificate`, `ThresholdSymCertificate`) over one shared source
-  model.
-- **Lean certificate output**: every applied certified projection (default mode or `-optimize`) and
-  every `-optimize` run (including a no-pass record when no rule applies) writes standalone
-  `Optimization.lean` under `-proofdir` (default `$TLX_CACHE/proofs/<hash>/Optimization.lean` or
-  `~/.cache/tlx/proofs/<hash>/Optimization.lean`) and prints its path without invoking Lean.
+  finite histories, sequence lengths, scalar or fixed-nested ordered allocation with supported
+  immutable-version collection, and orthogonal zero-regress sweep-line progress measures
+  (`sweep-line-progress`, `SweepLineCertificate.lean`, evicting closed `FpSet` strata while
+  preserving safety verdicts, genuine concrete counterexamples — not necessarily shortest or the
+  same first violation as plain BFS — and completed-search counts over the same underlying graph;
+  skipped when `-noproject` is passed). Concrete state values are retained for execution and
+  counterexample traces; certified unobserved-variable erasure, phase-field masking, and
+  threshold-counter saturation can compose with automatic equivariant symmetry
+  (`ErasedEquivCertificate`, `FieldSymCertificate`, `ThresholdSymCertificate`) over one shared
+  source model, and `sweep-line-progress` composes orthogonally with symmetry and `VIEW`-compatible
+  projections.
+- **Lean certificate output**: every applied certified reduction (default mode or `-optimize`) and
+  every `-optimize` run (including a no-pass record when no rule applies) writes standalone Lean
+  output under `-proofdir` (default `$TLX_CACHE/proofs/<hash>/Optimization.lean` or
+  `~/.cache/tlx/proofs/<hash>/Optimization.lean`, plus `<hash>/<idx>_<rule>.lean` siblings in the
+  same bundle directory when orthogonal stages compose) and prints the written path(s) without
+  invoking Lean.
 - **Scope and exclusions**: disabled by `-tlc` (regardless of argument order); automatic
   default-mode projections are disabled by `-noproject`; skipped when the configuration uses
   temporal properties, `ALIAS`, `_POSSIBLE`, `POSTCONDITION`, declared `VIEW`/`SYMMETRY`, or a

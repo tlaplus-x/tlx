@@ -289,6 +289,16 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
         }
     }
 
+    // Install an orthogonal certified zero-regress sweep-line progress measure
+    // under `-optimize` after any state projection and symmetry have settled.
+    if opts.optimize && !opts.tlc && !opts.noproject {
+        let t0 = Instant::now();
+        if let Some(terms) = model.install_sweep_line(opts.optimize, opts.tlc, opts.noproject) {
+            report.phases.push(("sweep-line progress synthesis", t0.elapsed()));
+            apply_notes.push(format!("sweep-line-progress: {}", terms.join(" + ")));
+        }
+    }
+
     for note in apply_notes {
         if !report.stats_lines.contains(&note) {
             report.stats_lines.push(note);

@@ -151,16 +151,6 @@ impl Domain {
         self.integer_min().is_some_and(|lo| lo >= 0)
     }
 
-    /// Whether a scalar (`is_map_slot == false`) or map-range
-    /// (`is_map_slot == true`) value in this domain is a non-negative integer.
-    pub(super) fn slot_is_nonneg_int(&self, is_map_slot: bool) -> bool {
-        if is_map_slot {
-            matches!(self, Self::Function(_, range) | Self::Mapping(range) if range.is_nonneg_int())
-        } else {
-            self.is_nonneg_int()
-        }
-    }
-
     fn range(&self) -> Option<&Self> {
         match self {
             Self::Seq(d) | Self::Function(_, d) | Self::Mapping(d) => Some(d),

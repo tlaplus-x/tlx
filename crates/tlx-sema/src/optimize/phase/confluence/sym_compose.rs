@@ -15,6 +15,7 @@ use tlx_front::cfg::{CfgValue, Config};
 use crate::hir::{Expr, ExprKind, LocalId};
 use crate::Program;
 
+use super::super::action_dep::{convert_action_bindings, NormalizedAction};
 use super::super::action_dep::{SlotRef, SlotTree};
 use super::super::domain::{cfg_atom, Atom};
 use super::super::equiv_sym::{self, lower::LowerCtx, output as sym_out, AtomKey, GroupInfo, GroupMask, MovedKeys};
@@ -23,7 +24,7 @@ use super::super::sym_totality::{collect_const_info, TotalityChecker};
 use super::super::{
     cfg_constants_supported_with_value_defs, try_subst_locals, CheckSpec, ConstOracle, OpenCert, SymGroup, SymGroupKind, SymSubgroup,
 };
-use super::analyze::{ConfluenceAnalysis, NormalizedAction, TauNatOp};
+use super::analyze::{ConfluenceAnalysis, TauNatOp};
 use super::output::{emit_slot_spec, emit_slot_tables};
 use super::{prepare_confluence_analysis, ConfluenceActionInput, MAX_ACTIONS};
 use crate::optimize::lean::literal;
@@ -151,10 +152,7 @@ fn build_composed_certificate(
     let mut partitions = Vec::with_capacity(actions.len());
     for act in actions {
         let expr = norm.normalize_with_current_state(&act.expr)?;
-        let mut aliases = BTreeMap::new();
-        for (lid, val) in &act.bindings {
-            aliases.insert(*lid, cfg_atom(val)?);
-        }
+        let aliases = convert_action_bindings(&act.bindings)?;
         partitions.push(partition_action_bindings(&act.bindings, groups, all_keys)?);
         norm_actions.push(NormalizedAction { name: act.name.clone(), expr, aliases });
     }

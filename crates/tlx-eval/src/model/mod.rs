@@ -209,6 +209,9 @@ pub struct InterpModel {
     /// the composed certificate's key.
     view_projection: bool,
     ordered_projection: Option<Arc<tlx_sema::optimize::OrderedPlan>>,
+    /// Certified zero-regress sweep-line progress measure (`SweepLineCertificate.lean`),
+    /// shared behind `Arc` so worker/probe clones stay O(1).
+    progress_plan: Option<Arc<optimization::EvalProgressPlan>>,
     /// Active composable pipeline of certified reductions and their connected
     /// Lean rule-IR certificates (shared behind `Arc` so worker/probe clones
     /// stay O(1)).
@@ -621,6 +624,7 @@ impl InterpModel {
             state_projection: false,
             view_projection: false,
             ordered_projection: None,
+            progress_plan: None,
             reduction_pipeline: Arc::new(ReductionPipeline::default()),
             mathematical_counter_arithmetic: false,
             alias,
@@ -880,6 +884,25 @@ impl InterpModel {
 
     pub fn has_view_or_symmetry(&self) -> bool {
         self.view.is_some() || !self.group.is_empty()
+    }
+
+    /// The installed certified sweep-line progress plan, if any.
+    /// Installed lowered sweep-line progress plan (shared by `InterpModel` and
+    /// compiled `EncModel`), or `None` when none is active.
+    pub fn eval_progress_plan(&self) -> Option<&optimization::EvalProgressPlan> {
+        self.progress_plan.as_deref()
+    }
+
+    /// Whether a certified zero-regress sweep-line progress measure is installed.
+    pub fn has_progress_measure(&self) -> bool {
+        self.progress_plan.is_some()
+    }
+
+    /// Evaluate the installed sweep-line progress measure on concrete variable
+    /// values `vals` (`TLX_PARANOID=1` reference oracle for compiled execution).
+    pub fn eval_progress(&self, vals: &[Value]) -> Result<u32, ModelError> {
+        let plan = self.progress_plan.as_deref().ok_or_else(|| ModelError::new("no sweep-line progress measure installed"))?;
+        plan.eval(vals)
     }
 
     /// Whether multi-worker exploration must choose each fingerprint class's

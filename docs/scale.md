@@ -311,6 +311,13 @@ barrier is one such moment but a level can take minutes, so there are mid-level 
 - **Entry count** is not a shared counter (a single contended cache line more than doubled the insert cost
   at 8 threads): 64 stripes (by worker number) each flush into the shared count at 64 entries; near the
   marks the shared count is used directly, so high-water and hard limit decisions are exact.
+- **Stratum eviction under `ProgressMeasure`** (`explore/sweepline/`, [design.md](design.md) section 7.3,
+  [optimization.md](optimization.md#zero-regress-sweep-line-progress-measures)): when a certified
+  zero-regress progress measure is active, the fingerprint set only holds states of the active
+  stratum `p_cur`. At each closed stratum barrier, `FpSet` is cleared (and any rotated disk runs
+  from `p_cur` are dropped) before loading the next minimum non-empty staged stratum `p_next > p_cur`,
+  bounding peak resident fingerprint memory by the peak single-stratum distinct count rather than
+  cumulative distinct states across the whole search.
 - Fingerprints themselves: unchanged from design.md §7.2; a successful run reports TLC's
   optimistic collision estimate.
 

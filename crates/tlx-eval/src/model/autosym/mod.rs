@@ -425,6 +425,38 @@ fn checked_parts(model: &InterpModel) -> (Vec<Expr>, bool) {
     (out, reify_failed)
 }
 
+#[derive(Clone, Copy)]
+enum EffectPolicy {
+    /// Runtime-history/volatile effects (`TLCExt!Trace`, non-`"level"`/`"config"`
+    /// `TLCGet`, `TLCSet`, randomness, external I/O), excluding `Print`/`PrintT`
+    /// (suppressed deterministically by `Interp::without_effects`). Optionally
+    /// counts `TLCGet("level")`.
+    Volatile { include_level: bool },
+    /// Any exploration-order-dependent or stateful effect, including `Print`,
+    /// `PrintT`, and `TLCGet("level")`.
+    OrderSensitive,
+}
+
+fn has_effects_under_policy(model: &InterpModel, entries: &[Expr], policy: EffectPolicy) -> bool {
+    if entries.is_empty() {
+        return false;
+    }
+    let mask_of = |_: SymAtom| 0;
+    let empty_defs = HashMap::new();
+    let empty_consts = HashSet::new();
+    let mut an = analyze::Analyzer::new(&model.ip, &mask_of, 0, 0, &[], &[], &empty_defs, &empty_consts);
+    an.run(entries);
+    if an.overflow {
+        return true;
+    }
+    match policy {
+        EffectPolicy::Volatile { include_level } => {
+            (include_level && an.uses_level) || an.effects.iter().any(|e| !matches!(e.what.as_str(), "Print" | "PrintT"))
+        }
+        EffectPolicy::OrderSensitive => an.uses_level || !an.effects.is_empty(),
+    }
+}
+
 /// Whether `entries` may evaluate a runtime-history/volatile operator
 /// (`TLCExt!Trace`, non-`"level"`/`"config"` `TLCGet`, `TLCSet`,
 /// randomness, or external I/O) or overflowed static effect analysis.
@@ -434,15 +466,23 @@ fn checked_parts(model: &InterpModel) -> (Vec<Expr>, bool) {
 /// excluded because `Interp::without_effects` suppresses their side effects
 /// deterministically.
 pub(super) fn has_volatile_effects(model: &InterpModel, entries: &[Expr], treat_level_as_volatile: bool) -> bool {
-    if entries.is_empty() {
-        return false;
+    has_effects_under_policy(model, entries, EffectPolicy::Volatile { include_level: treat_level_as_volatile })
+}
+
+/// Whether any checked expression in `model` (including `Init`, `Next`,
+/// invariants, constraints, action constraints, properties, and `VIEW`)
+/// transitively evaluates an exploration-order-dependent or stateful effect
+/// (`TLCGet("level")`, `TLCGet`/`TLCSet`, `Print`/`PrintT`, randomness,
+/// `Trace`, `JavaTime`, I/O), or overflows the interprocedural effect analysis.
+pub(in crate::model) fn has_order_sensitive_effects(model: &InterpModel) -> bool {
+    let (mut entries, reify_failed) = checked_parts(model);
+    if reify_failed {
+        return true;
     }
-    let mask_of = |_: SymAtom| 0;
-    let empty_defs = HashMap::new();
-    let empty_consts = HashSet::new();
-    let mut an = analyze::Analyzer::new(&model.ip, &mask_of, 0, 0, &[], &[], &empty_defs, &empty_consts);
-    an.run(entries);
-    an.overflow || (treat_level_as_volatile && an.uses_level) || an.effects.iter().any(|e| !matches!(e.what.as_str(), "Print" | "PrintT"))
+    if let Some(v) = model.view_expr() {
+        entries.push(v.clone());
+    }
+    has_effects_under_policy(model, &entries, EffectPolicy::OrderSensitive)
 }
 
 /// Reuse the interprocedural effect analysis only after a coarse trace fails.

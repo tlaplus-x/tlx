@@ -28,6 +28,7 @@ mod nonneg;
 mod ordered;
 mod sequence;
 mod spec;
+mod sweepline;
 pub(crate) mod sym_norm;
 mod sym_totality;
 mod temporal_sym;
@@ -59,6 +60,7 @@ pub use spec::{
     SymGroupKind, SymSubgroup, TemporalFairness, TemporalSpec, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, SUBGROUP_MAX_ORDER,
     SUBGROUP_MAX_UNIVERSE,
 };
+pub use sweepline::{synthesize_progress_plan, ProgressPlan, ProgressTerm, SweepLineFilter, SweepLinePlan, SweepLineSymContext};
 pub use sym_norm::{classify_ac_op_body, match_rec_fold_let, SymNormalizer};
 pub use sym_totality::{cfg_constants_supported, cfg_constants_supported_with_value_defs};
 pub use temporal_sym::{

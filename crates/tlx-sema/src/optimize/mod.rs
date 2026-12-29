@@ -19,13 +19,14 @@ pub use phase::{
     phase_projection_with_spec_avoiding_keys, sequence_length_projection_with_spec,
     subgroup_symmetry_certificate_with_spec_and_layout_with_oracle, symmetry_certificate_with_typed_groups_and_layout_with_oracle,
     symmetry_projection_certificate_with_typed_groups, symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle,
-    symmetry_view_certificate_with_typed_groups, temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle,
+    symmetry_view_certificate_with_typed_groups, synthesize_progress_plan,
+    temporal_subgroup_symmetry_certificate_with_spec_and_layout_with_oracle,
     temporal_symmetry_certificate_with_typed_groups_and_layout_with_oracle, threshold_counter_projection_with_spec,
     unobserved_projection_with_spec_avoiding, unobserved_temporal_projection_with_spec_avoiding, unwrap_tlc_eval, CertifiedSymmetry,
     CheckSpec, ConfluenceActionInput, ConstOracle, FieldProjection, IntLeafCollector, OrderedHistory, OrderedPlan, OrderedShape, PosStep,
-    ProofCertKind, ProofCertificate, RawConst, ScalarsetLayout, SymGroup, SymGroupKind, SymNormalizer, SymSubgroup, TemporalFairness,
-    TemporalSpec, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_SET_CARD,
-    SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
+    ProgressPlan, ProgressTerm, ProofCertKind, ProofCertificate, RawConst, ScalarsetLayout, SweepLineFilter, SweepLinePlan,
+    SweepLineSymContext, SymGroup, SymGroupKind, SymNormalizer, SymSubgroup, TemporalFairness, TemporalSpec, AUTOSYM_MAX_GROUPS,
+    AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER, MAX_CONST_DEPTH, MAX_CONST_NODES, MAX_SET_CARD, SUBGROUP_MAX_ORDER, SUBGROUP_MAX_UNIVERSE,
 };
 mod certify;
 mod emit;

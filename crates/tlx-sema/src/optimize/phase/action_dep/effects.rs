@@ -11,12 +11,13 @@ use crate::builtins::Builtin as B;
 use crate::hir::*;
 use crate::{visit, Program};
 
-use super::super::domain::{Atom, Domain, Locals};
+use super::super::domain::Atom;
 use super::super::{
-    collect_unchanged_vars, eval_const_atom, eval_const_exact_set, mentions_prime_or_unchanged, ordinary_unchanged, split_aliased_branches,
-    unwrap_tlc_eval, variable, EvalCtx,
+    collect_unchanged_vars, eval_const_exact_set, mentions_prime_or_unchanged, ordinary_unchanged, split_aliased_branches, unwrap_tlc_eval,
+    variable, EvalCtx,
 };
 use super::guards::{extract_leading_guards, guards_mutually_exclusive, GuardAtom};
+use super::monotone::{classify_leaf_rhs, collect_branch_guards, GuardFact, LeafTarget};
 use super::slots::{peel_projection_spine, ProjStep, SlotLayout, SlotRef, SlotTree};
 
 /// Cumulative HIR node budget for conservative read extraction (`CODE-15`).
@@ -30,11 +31,20 @@ pub(in crate::optimize::phase) enum SlotEffect {
     /// Verified non-overflowing constant integer delta `slot' = slot + d` with
     /// `d in min_delta..=max_delta` across all disjunctive branches.
     NatDelta { min_delta: i32, max_delta: i32 },
+    /// Verified monotone non-decreasing integer update `slot' >= slot` without
+    /// a fixed constant upper delta (e.g., guarded `m.term > slot` or `slot + e`
+    /// with `e >= 0`).
+    NatMonotone,
     /// Monotone set-union update `slot' = slot \cup rhs` where `rhs` is proved
     /// set-valued; `added_record_type_tags` is `Some(tags)` when every added
     /// element is a record with constant `type` field in `tags`, or `None` when
     /// unconstrained.
     SetUnion { added_record_type_tags: Option<BTreeSet<Atom>> },
+    /// Monotone function/bag domain-growing update (`DOMAIN slot \subseteq DOMAIN slot'`,
+    /// e.g. `v @@ g`, `[x \in DOMAIN v \cup S |-> ...]`, `[v EXCEPT ...]`, or `v (+) b`).
+    /// `may_grow` is `true` for domain-extending ops (`@@`, `DOMAIN v \cup S`, `BagCup`,
+    /// `BagUnion`) and `false` for domain-preserving `EXCEPT` updates.
+    FuncDomGrow { may_grow: bool },
     /// Deterministic full replacement `slot' = rhs` not reading primed variables.
     Assign,
     /// Nondeterministic (`v' \in S`), partial/dynamic, or unrecognized write.
@@ -48,11 +58,11 @@ impl SlotEffect {
     }
 
     /// Whether this effect is guaranteed monotone non-decreasing on its slot
-    /// (`Unchanged`, `NatDelta` with `min_delta >= 0`, or `SetUnion`).
-    #[allow(dead_code)] // Stage-2 sweep-line/progress query; exercised by `action_dep::tests`
+    /// (`Unchanged`, `NatDelta` with `min_delta >= 0`, `NatMonotone`, `SetUnion`,
+    /// or `FuncDomGrow`).
     pub(in crate::optimize::phase) fn is_monotone_non_decreasing(&self) -> bool {
         match self {
-            Self::Unchanged | Self::SetUnion { .. } => true,
+            Self::Unchanged | Self::NatMonotone | Self::SetUnion { .. } | Self::FuncDomGrow { .. } => true,
             Self::NatDelta { min_delta, .. } => *min_delta >= 0,
             Self::Assign | Self::OpaqueWrite => false,
         }
@@ -70,9 +80,21 @@ impl SlotEffect {
             (Self::Unchanged, Self::NatDelta { min_delta, max_delta }) | (Self::NatDelta { min_delta, max_delta }, Self::Unchanged) => {
                 Self::NatDelta { min_delta: (*min_delta).min(0), max_delta: (*max_delta).max(0) }
             }
+            (Self::Unchanged, Self::NatMonotone) | (Self::NatMonotone, Self::Unchanged) | (Self::NatMonotone, Self::NatMonotone) => {
+                Self::NatMonotone
+            }
+            (Self::NatDelta { min_delta, .. }, Self::NatMonotone) | (Self::NatMonotone, Self::NatDelta { min_delta, .. })
+                if *min_delta >= 0 =>
+            {
+                Self::NatMonotone
+            }
             (Self::Unchanged, Self::SetUnion { added_record_type_tags }) | (Self::SetUnion { added_record_type_tags }, Self::Unchanged) => {
                 Self::SetUnion { added_record_type_tags: added_record_type_tags.clone() }
             }
+            (Self::Unchanged, Self::FuncDomGrow { may_grow }) | (Self::FuncDomGrow { may_grow }, Self::Unchanged) => {
+                Self::FuncDomGrow { may_grow: *may_grow }
+            }
+            (Self::FuncDomGrow { may_grow: a }, Self::FuncDomGrow { may_grow: b }) => Self::FuncDomGrow { may_grow: *a || *b },
             (Self::Unchanged, Self::Assign) | (Self::Assign, Self::Unchanged) => Self::Assign,
             (Self::OpaqueWrite, _) | (_, Self::OpaqueWrite) => Self::OpaqueWrite,
             (Self::NatDelta { min_delta: a_min, max_delta: a_max }, Self::NatDelta { min_delta: b_min, max_delta: b_max }) => {
@@ -308,13 +330,14 @@ pub(in crate::optimize::phase) fn analyze_action_footprint(
     let mut any_exhausted = false;
     for branch in &branches {
         let mut st = BranchState::new(program.vars.len());
+        let branch_guards = collect_branch_guards(&branch.terms);
         for r in &branch.extra_reads {
             if !record_reads_for_policy(ctx, layout, r, &branch.aliases, None, &mut fp, &mut read_budget) {
                 st.budget_exhausted = true;
             }
         }
         for term in &branch.terms {
-            analyze_branch_term(ctx, layout, term, &branch.aliases, &mut fp, &mut st, &mut read_budget);
+            analyze_branch_term(ctx, layout, term, &branch.aliases, &branch_guards, &mut fp, &mut st, &mut read_budget);
         }
         if st.budget_exhausted {
             any_exhausted = true;
@@ -393,11 +416,13 @@ fn collect_all_layout_slots(layout: &SlotLayout) -> Vec<SlotRef> {
     out
 }
 
-fn analyze_branch_term(
+#[allow(clippy::too_many_arguments)]
+fn analyze_branch_term<'a>(
     ctx: EvalCtx<'_>,
     layout: &SlotLayout,
-    term: &Expr,
+    term: &'a Expr,
     aliases: &BTreeMap<LocalId, Atom>,
+    guards: &[GuardFact<'a>],
     fp: &mut ActionFootprint,
     st: &mut BranchState,
     read_budget: &mut usize,
@@ -431,7 +456,14 @@ fn analyze_branch_term(
                 if let ExprKind::Except { base, updates } = &*rhs.kind {
                     if matches!(&*unwrap_tlc_eval(base).kind, ExprKind::Var(bv) if *bv == v) {
                         st.var_has_frame[v.idx()] = true;
-                        analyze_except_updates(ctx, layout, v, updates, aliases, fp, st, read_budget);
+                        let root = &layout.var_slots[v.idx()];
+                        if let SlotTree::Scalar(slot @ SlotRef::Data(_)) = root {
+                            if !layout.config.mark_identity_except_as_write {
+                                analyze_whole_var_data_except(ctx, layout, *slot, updates, aliases, fp, st, read_budget);
+                                return;
+                            }
+                        }
+                        analyze_except_updates(ctx, layout, v, root, updates, aliases, guards, fp, st, read_budget, 0);
                         return;
                     }
                 }
@@ -440,18 +472,7 @@ fn analyze_branch_term(
                     st.budget_exhausted = true;
                 }
                 st.var_has_frame[v.idx()] = true;
-                match &layout.var_slots[v.idx()] {
-                    SlotTree::Scalar(slot) => {
-                        let eff = classify_leaf_rhs(ctx, layout, *slot, rhs, aliases, false, 0);
-                        st.record_leaf_effect(*slot, eff);
-                    }
-                    tree => {
-                        let eff = if mentions_prime_or_unchanged(rhs) { SlotEffect::OpaqueWrite } else { SlotEffect::Assign };
-                        for s in tree.all_slots() {
-                            st.record_leaf_effect(s, eff.clone());
-                        }
-                    }
-                }
+                classify_tree_rhs(ctx, layout, &layout.var_slots[v.idx()], rhs, aliases, guards, Some(v), st, 0);
                 return;
             }
         }
@@ -462,10 +483,112 @@ fn analyze_branch_term(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn analyze_whole_var_data_except(
+    ctx: EvalCtx<'_>,
+    layout: &SlotLayout,
+    slot: SlotRef,
+    updates: &[(Vec<ExceptKey>, Expr)],
+    aliases: &BTreeMap<LocalId, Atom>,
+    fp: &mut ActionFootprint,
+    st: &mut BranchState,
+    read_budget: &mut usize,
+) {
+    fp.mark_read(slot);
+    let mut has_prime = false;
+    for (path, val) in updates {
+        for pk in path {
+            if let ExceptKey::Index(ixs) = pk {
+                for ix in ixs {
+                    if mentions_prime_or_unchanged(ix) {
+                        has_prime = true;
+                    }
+                    if !record_reads_for_policy(ctx, layout, ix, aliases, None, fp, read_budget) {
+                        st.budget_exhausted = true;
+                    }
+                }
+            }
+        }
+        if mentions_prime_or_unchanged(val) {
+            has_prime = true;
+        }
+        if !record_reads_for_policy(ctx, layout, val, aliases, Some(&[slot]), fp, read_budget) {
+            st.budget_exhausted = true;
+        }
+    }
+    let eff = if has_prime { SlotEffect::OpaqueWrite } else { SlotEffect::FuncDomGrow { may_grow: false } };
+    st.record_leaf_effect(slot, eff);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_tree_rhs<'a>(
+    ctx: EvalCtx<'_>,
+    layout: &SlotLayout,
+    tree: &SlotTree,
+    rhs: &'a Expr,
+    aliases: &BTreeMap<LocalId, Atom>,
+    guards: &[GuardFact<'a>],
+    whole_var: Option<VarId>,
+    st: &mut BranchState,
+    depth: usize,
+) {
+    let rhs = unwrap_tlc_eval(rhs);
+    match tree {
+        SlotTree::Scalar(slot) => {
+            let eff =
+                classify_leaf_rhs(ctx, layout, LeafTarget::Static { slot: *slot, allow_at: false, whole_var }, rhs, aliases, guards, 0);
+            st.record_leaf_effect(*slot, eff);
+        }
+        SlotTree::Record(fields) if !layout.config.mark_identity_except_as_write && depth < 8 && !mentions_prime_or_unchanged(rhs) => {
+            if let ExprKind::Record(rhs_fields) = &*rhs.kind {
+                if rhs_fields.len() == fields.len() && rhs_fields.iter().all(|(k, _)| fields.contains_key(k)) {
+                    for (fname, fval) in rhs_fields {
+                        classify_tree_rhs(ctx, layout, &fields[fname], fval, aliases, guards, None, st, depth + 1);
+                    }
+                    return;
+                }
+            }
+            for s in tree.all_slots() {
+                st.record_leaf_effect(s, SlotEffect::Assign);
+            }
+        }
+        SlotTree::Map(entries) if !layout.config.mark_identity_except_as_write && depth < 8 && !mentions_prime_or_unchanged(rhs) => {
+            if let ExprKind::FnConstruct { bounds, body } = &*rhs.kind {
+                if let [b] = bounds.as_slice() {
+                    if let BoundVars::Many(ls) = &b.vars {
+                        if ls.len() == 1 {
+                            if let Some(dom_atoms) = eval_const_exact_set(ctx, &b.set, aliases) {
+                                if dom_atoms.len() == entries.len() && dom_atoms.iter().all(|a| entries.contains_key(a)) {
+                                    let lid = ls[0];
+                                    for (k, child) in entries {
+                                        let mut inner = aliases.clone();
+                                        inner.insert(lid, k.clone());
+                                        classify_tree_rhs(ctx, layout, child, body, &inner, guards, None, st, depth + 1);
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for s in tree.all_slots() {
+                st.record_leaf_effect(s, SlotEffect::Assign);
+            }
+        }
+        _ => {
+            let eff = if mentions_prime_or_unchanged(rhs) { SlotEffect::OpaqueWrite } else { SlotEffect::Assign };
+            for s in tree.all_slots() {
+                st.record_leaf_effect(s, eff.clone());
+            }
+        }
+    }
+}
+
 enum ExceptPathResolution<'a> {
     ExactLeaf(SlotRef),
     PartialBeyondLeaf(SlotRef),
-    Subtree(&'a SlotTree),
+    Subtree(&'a SlotTree, usize),
 }
 
 fn resolve_except_path<'a>(
@@ -479,22 +602,71 @@ fn resolve_except_path<'a>(
     match node {
         SlotTree::Scalar(s) if consumed == steps.len() => ExceptPathResolution::ExactLeaf(*s),
         SlotTree::Scalar(s) => ExceptPathResolution::PartialBeyondLeaf(*s),
-        other => ExceptPathResolution::Subtree(other),
+        other => ExceptPathResolution::Subtree(other, consumed),
+    }
+}
+
+/// Collect all leaf slots reachable from `node` by following `suffix` where
+/// unresolved `Index` steps fan out across every key of a `SlotTree::Map`.
+/// Returns `None` if any branch fails to reach a scalar leaf at the exact end
+/// of `suffix` or if leaves mix incompatible slot categories.
+fn collect_dynamic_except_leaves(
+    ctx: EvalCtx<'_>,
+    node: &SlotTree,
+    suffix: &[ExceptKey],
+    aliases: &BTreeMap<LocalId, Atom>,
+    out: &mut Vec<SlotRef>,
+) -> Option<()> {
+    let Some((first, rest)) = suffix.split_first() else {
+        return match node {
+            SlotTree::Scalar(s) => {
+                out.push(*s);
+                Some(())
+            }
+            _ => None,
+        };
+    };
+    match (node, first) {
+        (SlotTree::Map(entries), ExceptKey::Index(ixs)) if ixs.len() == 1 => {
+            if let Some(atom) = super::super::eval_const_atom(ctx, &ixs[0], aliases) {
+                let child = entries.get(&atom)?;
+                collect_dynamic_except_leaves(ctx, child, rest, aliases, out)
+            } else {
+                for child in entries.values() {
+                    collect_dynamic_except_leaves(ctx, child, rest, aliases, out)?;
+                }
+                Some(())
+            }
+        }
+        (SlotTree::Record(fields), ExceptKey::Field(f)) => {
+            let child = fields.get(f)?;
+            collect_dynamic_except_leaves(ctx, child, rest, aliases, out)
+        }
+        (SlotTree::Record(fields), ExceptKey::Index(ixs)) if ixs.len() == 1 => {
+            let Some(Atom::Str(f)) = super::super::eval_const_atom(ctx, &ixs[0], aliases) else {
+                return None;
+            };
+            let child = fields.get(&f)?;
+            collect_dynamic_except_leaves(ctx, child, rest, aliases, out)
+        }
+        _ => None,
     }
 }
 
 #[allow(clippy::too_many_arguments)] // passes per-branch RW/effect accumulators and cumulative read budget directly
-fn analyze_except_updates(
+fn analyze_except_updates<'a>(
     ctx: EvalCtx<'_>,
     layout: &SlotLayout,
     v: VarId,
-    updates: &[(Vec<ExceptKey>, Expr)],
+    root: &SlotTree,
+    updates: &'a [(Vec<ExceptKey>, Expr)],
     aliases: &BTreeMap<LocalId, Atom>,
+    guards: &[GuardFact<'a>],
     fp: &mut ActionFootprint,
     st: &mut BranchState,
     read_budget: &mut usize,
+    depth: usize,
 ) {
-    let root = &layout.var_slots[v.idx()];
     let mut seen_in_except: BTreeSet<SlotRef> = BTreeSet::new();
     for (path, val) in updates {
         // Always record reads from every index expression in the update path.
@@ -513,7 +685,15 @@ fn analyze_except_updates(
                     st.budget_exhausted = true;
                 }
                 let eff = if seen_in_except.insert(slot) {
-                    let classified = classify_leaf_rhs(ctx, layout, slot, val, aliases, true, 0);
+                    let classified = classify_leaf_rhs(
+                        ctx,
+                        layout,
+                        LeafTarget::Static { slot, allow_at: true, whole_var: None },
+                        val,
+                        aliases,
+                        guards,
+                        0,
+                    );
                     if layout.config.mark_identity_except_as_write && !classified.is_write() {
                         SlotEffect::Assign
                     } else {
@@ -532,10 +712,73 @@ fn analyze_except_updates(
                 seen_in_except.insert(slot);
                 st.record_leaf_effect(slot, SlotEffect::OpaqueWrite);
             }
-            ExceptPathResolution::Subtree(sub) => {
+            ExceptPathResolution::Subtree(sub, consumed) => {
                 let sub_slots = sub.all_slots();
+                let val_u = unwrap_tlc_eval(val);
+                // Nested `[sub EXCEPT ...]` where `base` is `@` (exact subtree hit).
+                if consumed == path.len() && !layout.config.mark_identity_except_as_write && depth < 8 {
+                    if let ExprKind::Except { base, updates: inner } = &*val_u.kind {
+                        if matches!(&*unwrap_tlc_eval(base).kind, ExprKind::At) && sub_slots.iter().all(|s| !seen_in_except.contains(s)) {
+                            for &s in &sub_slots {
+                                seen_in_except.insert(s);
+                            }
+                            analyze_except_updates(ctx, layout, v, sub, inner, aliases, guards, fp, st, read_budget, depth + 1);
+                            continue;
+                        }
+                    }
+                    if let (SlotTree::Record(fields), ExprKind::Record(rhs_fields)) = (sub, &*val_u.kind) {
+                        if rhs_fields.len() == fields.len()
+                            && rhs_fields.iter().all(|(k, _)| fields.contains_key(k))
+                            && !mentions_prime_or_unchanged(val_u)
+                            && sub_slots.iter().all(|s| !seen_in_except.contains(s))
+                        {
+                            if !record_reads_for_policy(ctx, layout, val, aliases, Some(&sub_slots), fp, read_budget) {
+                                st.budget_exhausted = true;
+                            }
+                            for &s in &sub_slots {
+                                seen_in_except.insert(s);
+                            }
+                            classify_tree_rhs(ctx, layout, sub, val_u, aliases, guards, None, st, depth + 1);
+                            continue;
+                        }
+                    }
+                }
                 if !record_reads_for_policy(ctx, layout, val, aliases, Some(&sub_slots), fp, read_budget) {
                     st.budget_exhausted = true;
+                }
+                // Dynamic map-key monotone `EXCEPT` (e.g. `[term EXCEPT ![dyn] = @ + 1]`
+                // or `[durableState EXCEPT ![dyn].currentTerm = @ + 1]`): when every key
+                // resolves `path[consumed..]` to a uniform leaf category and `val` is
+                // monotone non-decreasing, join `Unchanged ⊔ eff` on only the matched leaves.
+                if consumed < path.len() && !layout.config.mark_identity_except_as_write && depth == 0 {
+                    let mut matched = Vec::new();
+                    if collect_dynamic_except_leaves(ctx, sub, &path[consumed..], aliases, &mut matched).is_some()
+                        && !matched.is_empty()
+                        && matched.iter().all(|s| !seen_in_except.contains(s))
+                    {
+                        let all_set = matched.iter().all(|s| matches!(s, SlotRef::Set(_)));
+                        let all_nat_or_data = matched.iter().all(|s| matches!(s, SlotRef::Nat(_) | SlotRef::Data(_)));
+                        if all_set || all_nat_or_data {
+                            let eff = classify_leaf_rhs(
+                                ctx,
+                                layout,
+                                LeafTarget::Dynamic { var: v, path, is_set: all_set },
+                                val,
+                                aliases,
+                                guards,
+                                0,
+                            );
+                            if eff.is_monotone_non_decreasing() {
+                                let joined = SlotEffect::Unchanged.join(&eff);
+                                fp.mark_slots_read(&matched);
+                                for &s in &matched {
+                                    seen_in_except.insert(s);
+                                    st.record_leaf_effect(s, joined.clone());
+                                }
+                                continue;
+                            }
+                        }
+                    }
                 }
                 for &s in &sub_slots {
                     seen_in_except.insert(s);
@@ -543,277 +786,6 @@ fn analyze_except_updates(
                 st.record_subtree_opaque(sub, fp);
             }
         }
-    }
-}
-
-// =========================================================================
-// Algebraic Leaf Effect Classification (`NatDelta` / `SetUnion` / `Assign`)
-// =========================================================================
-
-fn expr_matches_leaf(
-    ctx: EvalCtx<'_>,
-    layout: &SlotLayout,
-    slot: SlotRef,
-    expr: &Expr,
-    aliases: &BTreeMap<LocalId, Atom>,
-    allow_at: bool,
-) -> bool {
-    let expr = unwrap_tlc_eval(expr);
-    if allow_at && matches!(&*expr.kind, ExprKind::At) {
-        return true;
-    }
-    layout.resolve_leaf_slot(ctx, expr, aliases) == Some(slot)
-}
-
-fn classify_leaf_rhs(
-    ctx: EvalCtx<'_>,
-    layout: &SlotLayout,
-    slot: SlotRef,
-    rhs: &Expr,
-    aliases: &BTreeMap<LocalId, Atom>,
-    allow_at: bool,
-    depth: usize,
-) -> SlotEffect {
-    if depth >= 16 || mentions_prime_or_unchanged(rhs) {
-        return SlotEffect::OpaqueWrite;
-    }
-    let rhs = unwrap_tlc_eval(rhs);
-    if expr_matches_leaf(ctx, layout, slot, rhs, aliases, allow_at) {
-        return SlotEffect::Unchanged;
-    }
-    if let ExprKind::If { then, els, .. } = &*rhs.kind {
-        let e1 = classify_leaf_rhs(ctx, layout, slot, then, aliases, allow_at, depth + 1);
-        let e2 = classify_leaf_rhs(ctx, layout, slot, els, aliases, allow_at, depth + 1);
-        return e1.join(&e2);
-    }
-    if matches!(slot, SlotRef::Nat(_)) {
-        if let Some(delta) = match_nat_delta(ctx, layout, slot, rhs, aliases, allow_at) {
-            return SlotEffect::NatDelta { min_delta: delta, max_delta: delta };
-        }
-    }
-    if matches!(slot, SlotRef::Set(_)) {
-        if let Some(tags) = match_set_union(ctx, layout, slot, rhs, aliases, allow_at) {
-            return SlotEffect::SetUnion { added_record_type_tags: tags };
-        }
-    }
-    SlotEffect::Assign
-}
-
-fn match_nat_delta(
-    ctx: EvalCtx<'_>,
-    layout: &SlotLayout,
-    slot: SlotRef,
-    rhs: &Expr,
-    aliases: &BTreeMap<LocalId, Atom>,
-    allow_at: bool,
-) -> Option<i32> {
-    let ExprKind::Builtin { op: op @ (B::Plus | B::Minus), args } = &*rhs.kind else {
-        return None;
-    };
-    if args.len() != 2 {
-        return None;
-    }
-    if expr_matches_leaf(ctx, layout, slot, &args[0], aliases, allow_at) {
-        let Atom::Num(d) = eval_const_atom(ctx, &args[1], aliases)? else { return None };
-        let signed = if *op == B::Plus { d } else { d.checked_neg()? };
-        return i32::try_from(signed).ok();
-    }
-    if *op == B::Plus && expr_matches_leaf(ctx, layout, slot, &args[1], aliases, allow_at) {
-        let Atom::Num(d) = eval_const_atom(ctx, &args[0], aliases)? else { return None };
-        return i32::try_from(d).ok();
-    }
-    None
-}
-
-fn match_set_union(
-    ctx: EvalCtx<'_>,
-    layout: &SlotLayout,
-    slot: SlotRef,
-    rhs: &Expr,
-    aliases: &BTreeMap<LocalId, Atom>,
-    allow_at: bool,
-) -> Option<Option<BTreeSet<Atom>>> {
-    let mut added = Vec::new();
-    if !extract_set_union_added(ctx, layout, slot, rhs, aliases, allow_at, &mut added, 0) || added.is_empty() {
-        return None;
-    }
-    if !added.iter().all(|e| is_proved_set_expr(ctx, layout, e, aliases, 0)) {
-        return None;
-    }
-    let mut combined: Option<BTreeSet<Atom>> = Some(BTreeSet::new());
-    for e in added {
-        match (&mut combined, extract_set_record_type_tags(ctx, e, aliases, 0)) {
-            (Some(acc), Some(tags)) => acc.extend(tags),
-            _ => {
-                combined = None;
-                break;
-            }
-        }
-    }
-    Some(combined)
-}
-
-#[allow(clippy::too_many_arguments)] // recursive union decomposition carries layout/slot context directly
-fn extract_set_union_added<'a>(
-    ctx: EvalCtx<'_>,
-    layout: &SlotLayout,
-    slot: SlotRef,
-    rhs: &'a Expr,
-    aliases: &BTreeMap<LocalId, Atom>,
-    allow_at: bool,
-    added: &mut Vec<&'a Expr>,
-    depth: usize,
-) -> bool {
-    if depth >= 16 {
-        return false;
-    }
-    let rhs = unwrap_tlc_eval(rhs);
-    let ExprKind::Builtin { op: B::Cup, args } = &*rhs.kind else {
-        return false;
-    };
-    if args.len() != 2 {
-        return false;
-    }
-    if expr_matches_leaf(ctx, layout, slot, &args[0], aliases, allow_at) {
-        added.push(&args[1]);
-        return true;
-    }
-    if expr_matches_leaf(ctx, layout, slot, &args[1], aliases, allow_at) {
-        added.push(&args[0]);
-        return true;
-    }
-    if extract_set_union_added(ctx, layout, slot, &args[0], aliases, allow_at, added, depth + 1) {
-        added.push(&args[1]);
-        return true;
-    }
-    if extract_set_union_added(ctx, layout, slot, &args[1], aliases, allow_at, added, depth + 1) {
-        added.push(&args[0]);
-        return true;
-    }
-    false
-}
-
-fn is_proved_set_expr(ctx: EvalCtx<'_>, layout: &SlotLayout, e: &Expr, aliases: &BTreeMap<LocalId, Atom>, depth: usize) -> bool {
-    if depth >= 16 {
-        return false;
-    }
-    let e = unwrap_tlc_eval(e);
-    match &*e.kind {
-        ExprKind::SetEnum(_) | ExprKind::SetMap { .. } | ExprKind::SetFilter { .. } | ExprKind::RecordSet(_) | ExprKind::FnSet { .. } => {
-            true
-        }
-        ExprKind::If { then, els, .. } => {
-            is_proved_set_expr(ctx, layout, then, aliases, depth + 1) && is_proved_set_expr(ctx, layout, els, aliases, depth + 1)
-        }
-        ExprKind::Case { arms, other } => {
-            !arms.is_empty()
-                && arms.iter().all(|(_, body)| is_proved_set_expr(ctx, layout, body, aliases, depth + 1))
-                && other.as_ref().is_none_or(|o| is_proved_set_expr(ctx, layout, o, aliases, depth + 1))
-        }
-        ExprKind::Builtin { op, args } => match op {
-            B::Subset | B::Union | B::Domain | B::DotDot | B::Times | B::Boolean | B::Nat | B::Int => true,
-            B::Cup | B::Cap | B::SetMinus if args.len() == 2 => {
-                is_proved_set_expr(ctx, layout, &args[0], aliases, depth + 1)
-                    && is_proved_set_expr(ctx, layout, &args[1], aliases, depth + 1)
-            }
-            _ => false,
-        },
-        _ => {
-            matches!(layout.resolve_leaf_slot(ctx, e, aliases), Some(SlotRef::Set(_)))
-                || eval_const_exact_set(ctx, e, aliases).is_some()
-                || matches!(ctx.domains.value(e, &Locals::new()), Domain::Set(_))
-        }
-    }
-}
-
-fn extract_set_record_type_tags(ctx: EvalCtx<'_>, e: &Expr, aliases: &BTreeMap<LocalId, Atom>, depth: usize) -> Option<BTreeSet<Atom>> {
-    if depth >= 16 {
-        return None;
-    }
-    let e = unwrap_tlc_eval(e);
-    match &*e.kind {
-        ExprKind::SetEnum(elems) => {
-            let mut out = BTreeSet::new();
-            for elem in elems {
-                out.extend(extract_record_elem_type_tags(ctx, elem, aliases, depth + 1)?);
-            }
-            Some(out)
-        }
-        ExprKind::SetMap { expr, bounds } => {
-            let mut inner = aliases.clone();
-            for b in bounds {
-                for &lid in b.vars.locals() {
-                    inner.remove(&lid);
-                }
-            }
-            extract_record_elem_type_tags(ctx, expr, &inner, depth + 1)
-        }
-        ExprKind::SetFilter { bound, .. } => extract_set_record_type_tags(ctx, &bound.set, aliases, depth + 1),
-        ExprKind::RecordSet(fields) => {
-            let (_, type_set) = fields.iter().find(|(k, _)| k.as_ref() == "type")?;
-            eval_const_exact_set(ctx, type_set, aliases)
-        }
-        ExprKind::Builtin { op: B::Cup, args } if args.len() == 2 => {
-            let mut a = extract_set_record_type_tags(ctx, &args[0], aliases, depth + 1)?;
-            a.extend(extract_set_record_type_tags(ctx, &args[1], aliases, depth + 1)?);
-            Some(a)
-        }
-        ExprKind::Builtin { op: B::SetMinus, args } if args.len() == 2 => extract_set_record_type_tags(ctx, &args[0], aliases, depth + 1),
-        ExprKind::Builtin { op: B::Cap, args } if args.len() == 2 => {
-            let a = extract_set_record_type_tags(ctx, &args[0], aliases, depth + 1);
-            let b = extract_set_record_type_tags(ctx, &args[1], aliases, depth + 1);
-            match (a, b) {
-                (Some(sa), Some(sb)) => Some(sa.intersection(&sb).cloned().collect()),
-                (Some(s), None) | (None, Some(s)) => Some(s),
-                (None, None) => None,
-            }
-        }
-        ExprKind::If { then, els, .. } => {
-            let mut a = extract_set_record_type_tags(ctx, then, aliases, depth + 1)?;
-            a.extend(extract_set_record_type_tags(ctx, els, aliases, depth + 1)?);
-            Some(a)
-        }
-        ExprKind::Case { arms, other } if !arms.is_empty() => {
-            let mut out = BTreeSet::new();
-            for (_, body) in arms {
-                out.extend(extract_set_record_type_tags(ctx, body, aliases, depth + 1)?);
-            }
-            if let Some(o) = other {
-                out.extend(extract_set_record_type_tags(ctx, o, aliases, depth + 1)?);
-            }
-            Some(out)
-        }
-        _ => None,
-    }
-}
-
-fn extract_record_elem_type_tags(ctx: EvalCtx<'_>, elem: &Expr, aliases: &BTreeMap<LocalId, Atom>, depth: usize) -> Option<BTreeSet<Atom>> {
-    if depth >= 16 {
-        return None;
-    }
-    let elem = unwrap_tlc_eval(elem);
-    match &*elem.kind {
-        ExprKind::Record(fields) => {
-            let (_, val) = fields.iter().find(|(k, _)| k.as_ref() == "type")?;
-            let atom = eval_const_atom(ctx, val, aliases)?;
-            Some(BTreeSet::from([atom]))
-        }
-        ExprKind::If { then, els, .. } => {
-            let mut a = extract_record_elem_type_tags(ctx, then, aliases, depth + 1)?;
-            a.extend(extract_record_elem_type_tags(ctx, els, aliases, depth + 1)?);
-            Some(a)
-        }
-        ExprKind::Case { arms, other } if !arms.is_empty() => {
-            let mut out = BTreeSet::new();
-            for (_, body) in arms {
-                out.extend(extract_record_elem_type_tags(ctx, body, aliases, depth + 1)?);
-            }
-            if let Some(o) = other {
-                out.extend(extract_record_elem_type_tags(ctx, o, aliases, depth + 1)?);
-            }
-            Some(out)
-        }
-        _ => None,
     }
 }
 

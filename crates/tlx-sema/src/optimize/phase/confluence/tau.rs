@@ -11,13 +11,14 @@ use crate::builtins::Builtin as B;
 use crate::hir::*;
 use crate::Program;
 
+use super::super::action_dep::NormalizedAction;
 use super::super::action_dep::{ActionFootprint, SlotLayout, SlotRef, SlotTree};
 use super::super::domain::Atom;
 use super::super::{
     collect_unchanged_vars, eval_const_atom, guards_imply_ge, guards_imply_upper_bound, is_scalar_add_sub, mentions_prime_or_unchanged,
     ordinary_unchanged, unwrap_tlc_eval, variable, EvalCtx,
 };
-use super::analyze::{NormalizedAction, PhaseExpr, TauNatOp};
+use super::analyze::{PhaseExpr, TauNatOp};
 
 const MAX_TAU_PATHS: usize = 16;
 

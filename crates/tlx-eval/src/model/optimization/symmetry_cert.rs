@@ -34,6 +34,33 @@ pub(super) fn convert_var_layouts(layouts: Option<Vec<tlx_sema::optimize::Scalar
     layouts.map(|ls| ls.iter().map(convert_scalarset_layout).collect())
 }
 
+fn convert_scalarset_layout_to_sema(layout: &tlx_value::ScalarsetLayout) -> tlx_sema::optimize::ScalarsetLayout {
+    use tlx_sema::optimize::ScalarsetLayout as S;
+    use tlx_value::ScalarsetLayout as V;
+    match layout {
+        V::Plain => S::Plain,
+        V::IntKey => S::IntKey(0),
+        V::Set(e) => S::Set(Box::new(convert_scalarset_layout_to_sema(e))),
+        V::Seq(e) => S::Seq(Box::new(convert_scalarset_layout_to_sema(e))),
+        V::Tuple(es) => S::Tuple(es.iter().map(convert_scalarset_layout_to_sema).collect()),
+        V::Record(fs) => {
+            S::Record(fs.iter().map(|(k, v)| (std::sync::Arc::from(k.as_str()), convert_scalarset_layout_to_sema(v))).collect())
+        }
+        V::Func { dom, range } => {
+            S::Func { dom: Box::new(convert_scalarset_layout_to_sema(dom)), range: Box::new(convert_scalarset_layout_to_sema(range)) }
+        }
+        V::Union(arms) => S::Union(arms.iter().map(convert_scalarset_layout_to_sema).collect()),
+    }
+    .normalize()
+}
+
+/// Convert runtime `Option<&[tlx_value::ScalarsetLayout]>` back to `tlx-sema` layouts.
+pub(super) fn convert_var_layouts_to_sema(
+    layouts: Option<&[tlx_value::ScalarsetLayout]>,
+) -> Option<Vec<tlx_sema::optimize::ScalarsetLayout>> {
+    layouts.map(|ls| ls.iter().map(convert_scalarset_layout_to_sema).collect())
+}
+
 impl InterpModel {
     /// The next-state relation a symmetry certificate covers. `declared`
     /// permits a group installed from the cfg's `SYMMETRY` declaration: the

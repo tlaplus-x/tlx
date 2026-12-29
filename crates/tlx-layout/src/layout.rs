@@ -246,6 +246,19 @@ impl Layout {
         }
     }
 
+    /// Evaluate a compact progress-measure query directly against variable `i`
+    /// in `state_words` without decoding unrelated state variables.
+    pub fn eval_var_progress(&self, i: usize, state_words: &[u64], query: tlx_value::ProgressQuery<'_>) -> Result<u64, String> {
+        let n = &self.nodes[i];
+        match self.locs[i] {
+            FieldLoc::Words(o) => n.eval_progress(&state_words[o..], query),
+            FieldLoc::Bits(pos) => {
+                let tmp = [pos.extract(state_words)];
+                n.eval_progress(&tmp, query)
+            }
+        }
+    }
+
     /// Decode variable `i` from trusted `state_words`.
     ///
     /// # Safety

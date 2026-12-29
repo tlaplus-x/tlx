@@ -801,3 +801,67 @@ fn pending_outdegree_kway_merge_bounds_memory_through_finish() {
     let exp_sum = expected.summary();
     assert_eq!((got_sum.min, got_sum.max, got_sum.mean, got_sum.p95), (exp_sum.min, exp_sum.max, exp_sum.mean, exp_sum.p95));
 }
+
+#[test]
+fn future_stratum_violation_counts_violating_distinct_state() {
+    struct ChainViolation {
+        with_measure: bool,
+        limit: u32,
+        invs: Vec<String>,
+        acts: Vec<String>,
+    }
+    impl ProgressMeasure<u32> for ChainViolation {
+        fn progress(&self, s: &u32) -> Result<u32, ModelError> {
+            Ok(*s)
+        }
+    }
+    impl Model for ChainViolation {
+        type State = u32;
+        crate::model_without_checks!();
+        fn init_states(&self, out: &mut dyn FnMut(u32)) -> Result<(), ModelError> {
+            out(0);
+            Ok(())
+        }
+        fn successors(&self, s: &u32, out: &mut dyn FnMut(u32, u32) -> bool) -> Result<(), ModelError> {
+            if *s <= self.limit {
+                out(*s + 1, 0);
+            }
+            Ok(())
+        }
+        fn fingerprint(&self, s: &u32) -> u64 {
+            (*s as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xBEEF
+        }
+        fn check_invariants(&self, s: &u32) -> Result<Option<usize>, ModelError> {
+            Ok((*s >= self.limit).then_some(0))
+        }
+        fn invariant_names(&self) -> &[String] {
+            &self.invs
+        }
+        fn action_names(&self) -> &[String] {
+            &self.acts
+        }
+        fn render(&self, s: &u32) -> String {
+            format!("x = {s}")
+        }
+        fn progress_measure(&self) -> Option<&dyn ProgressMeasure<u32>> {
+            self.with_measure.then_some(self as &dyn ProgressMeasure<u32>)
+        }
+    }
+
+    let invs = vec!["Inv".into()];
+    let acts = vec!["Step".into()];
+    let bfs_m = ChainViolation { with_measure: false, limit: 5, invs: invs.clone(), acts: acts.clone() };
+    let sl_m = ChainViolation { with_measure: true, limit: 5, invs, acts };
+    for workers in [1, 4] {
+        let opts = Options { workers, check_deadlock: false, ..Default::default() };
+        let bfs = explore(&bfs_m, &opts);
+        let sl = explore(&sl_m, &opts);
+        assert_eq!(sl.outcome, Outcome::InvariantViolated("Inv".into()), "workers={workers}");
+        assert_eq!(sl.outcome, bfs.outcome, "workers={workers}");
+        assert_eq!(sl.stats.distinct, 6, "workers={workers}");
+        assert_eq!(sl.stats.distinct, bfs.stats.distinct, "workers={workers}");
+        assert_eq!(sl.stats.depth, bfs.stats.depth, "workers={workers}");
+        assert_eq!(sl.stats.generated, bfs.stats.generated, "workers={workers}");
+        assert_eq!(sl.trace.len(), bfs.trace.len(), "workers={workers}");
+    }
+}

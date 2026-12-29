@@ -347,6 +347,42 @@ fn write_subst_lifting_theorems(
          \x20 intro i; rfl"
     )
     .unwrap();
+    if matches!(kind, CertKind::SweepLine) {
+        writeln!(
+            body,
+            "theorem {prefix}_sound {{{val_ty} : Type}}\n\
+             \x20 (eval : String → {val_ty})\n\
+             \x20 (sys : (Fin {count} → {val_ty}) → System _)\n\
+             \x20 (hModel : sys (fun i => eval ({applied_fn} i)) = before sem) :\n\
+             \x20 SweepLineCert (sys (fun i => eval ({declared_fn} i))) (valid sem) (progress sem) :=\n\
+             \x20 const_subst_sweepline_certificate sys (valid sem) (progress sem)\n\
+             \x20   (fun i => eval ({declared_fn} i))\n\
+             \x20   (fun i => eval ({applied_fn} i))\n\
+             \x20   (fun i => congrArg eval ({prefix}_bindings_match i))\n\
+             \x20   (hModel ▸ sweepline_certificate sem)\n\
+             #print axioms {prefix}_bindings_match\n\
+             #print axioms {prefix}_sound"
+        )
+        .unwrap();
+        if constrained {
+            writeln!(
+                body,
+                "theorem {prefix}_constrained_sound {{{val_ty} : Type}}\n\
+                 \x20 (eval : String → {val_ty})\n\
+                 \x20 (sys : (Fin {count} → {val_ty}) → ConstrainedSystem _)\n\
+                 \x20 (hModel : sys (fun i => eval ({applied_fn} i)) = constrainedBefore sem) :\n\
+                 \x20 SweepLineCert (sys (fun i => eval ({declared_fn} i))).toSystem (valid sem) (progress sem) :=\n\
+                 \x20 const_subst_sweepline_constrained_certificate sys (valid sem) (progress sem)\n\
+                 \x20   (fun i => eval ({declared_fn} i))\n\
+                 \x20   (fun i => eval ({applied_fn} i))\n\
+                 \x20   (fun i => congrArg eval ({prefix}_bindings_match i))\n\
+                 \x20   (hModel ▸ sweepline_certificate sem)\n\
+                 #print axioms {prefix}_constrained_sound"
+            )
+            .unwrap();
+        }
+        return;
+    }
     if matches!(kind, CertKind::Confluence) {
         writeln!(
             body,
@@ -490,6 +526,16 @@ fn write_def_subst_obligations(out: &mut String, rows: &[OverrideRow], kind: Cer
         kind,
         constrained,
     );
+    if matches!(kind, CertKind::SweepLine) {
+        out.push_str(
+            "theorem certificate_with_overrides :\n\
+             \x20 SweepLineCert (before sem) (valid sem) (progress sem) ∧\n\
+             \x20 (∀ i : Fin DefSubstCount, defSubstDeclared i = defSubstAppliedCanonical i) :=\n\
+             \x20 ⟨sweepline_certificate sem, def_subst_bindings_match⟩\n\
+             #print axioms certificate_with_overrides\n",
+        );
+        return;
+    }
     if matches!(kind, CertKind::Confluence) {
         out.push_str(
             "theorem certificate_with_overrides :\n\
