@@ -448,7 +448,9 @@ by the native tests only.
 
 - tests using files, disk or FFI: `mem::tests` (this substring also filters `cache_mem::tests`,
   which has no `unsafe`), the `io::tests`, `io::durable`, `io::spillvec` and `explore::checkpoint`
-  modules (file-backed stores, directory commits, checkpoint sorting), `a_corrupt_page_of_a_run_is_detected`,
+  modules (file-backed stores, directory commits, checkpoint sorting), `explore::sweepline::tests`
+  (disk-backed stratum spills and multi-thousand-state sweeps over mapped fingerprint tables; the
+  module has no `unsafe`, so Miri adds no coverage there), `a_corrupt_page_of_a_run_is_detected`,
   `pressure_drains_idle_queue_segments`, `first_rotation_at_slot_limit_drains_idle_queue_segments`,
   `relieve_requests_drop_old_while_frontier_spills`, `encoded_candidates_roundtrip`,
   `pending_and_failed_writes_track_in_flight_and_preserve_data`, `drained_non_aligned_queue_levels_reclaim_quota`,

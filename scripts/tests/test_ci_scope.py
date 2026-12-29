@@ -78,6 +78,21 @@ def java_setup_problems(text: str, *, expected_steps: int) -> list[str]:
     return problems
 
 
+def inline_run_scalar_problems(text: str) -> list[str]:
+    """Report unquoted inline `run:` scalars YAML rejects for a `: ` sequence."""
+    problems = []
+    for number, line in enumerate(text.splitlines(), 1):
+        match = re.match(r"^\s*(?:-\s+)?run:\s*(.*)$", line)
+        if not match:
+            continue
+        value = match.group(1)
+        if not value or value[0] in "|>'\"":
+            continue
+        if ": " in value:
+            problems.append(f"line {number}: unquoted colon-space in run scalar")
+    return problems
+
+
 class ClassifyPathsTest(unittest.TestCase):
     def test_empty_paths_disables_heavy_jobs(self):
         self.assertEqual(ci_scope.classify_paths([]), ci_scope.all_disabled())
@@ -428,6 +443,17 @@ class WorkflowWiringTest(unittest.TestCase):
         self.assertNotEqual(java_setup_problems(bad, expected_steps=4), [])
         repaired = bad.replace("distribution: temurin", "distribution: microsoft", 1)
         self.assertEqual(java_setup_problems(repaired, expected_steps=4), [])
+
+    def test_workflow_inline_run_scalars_are_valid_yaml(self):
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(inline_run_scalar_problems(text), [], path.name)
+
+    def test_inline_run_scalar_guard_rejects_and_accepts_quoted_colon_space(self):
+        bad = "        run: echo sanitizer_selftest:: -- --ignored\n"
+        self.assertNotEqual(inline_run_scalar_problems(bad), [])
+        repaired = '        run: "echo sanitizer_selftest:: -- --ignored"\n'
+        self.assertEqual(inline_run_scalar_problems(repaired), [])
 
     def test_ci_retry_workflow_runs_trusted_policy_only(self):
         self.assertTrue(RETRY_WORKFLOW.is_file())

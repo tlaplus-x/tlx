@@ -592,7 +592,14 @@ mod tests {
         }
 
         let m = TestModel::new();
-        let opts = Options { workers: 1, check_deadlock: false, ..Default::default() };
+        let opts = Options {
+            workers: 1,
+            check_deadlock: false,
+            // Avoid the 1 MiB mapped-table path under Miri, which cannot model
+            // partial munmap of the over-mapped buffer.
+            fp: if cfg!(miri) { crate::FpConfig::fixed(64) } else { Default::default() },
+            ..Default::default()
+        };
 
         // 1. Sink in slot 0 fires immediately; slot 1 is never expanded.
         let props = vec![("Prop".to_string(), prop_sink_first.clone())];
