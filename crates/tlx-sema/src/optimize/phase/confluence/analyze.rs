@@ -9,7 +9,7 @@ use crate::hir::*;
 use crate::Program;
 
 use super::super::action_dep::{
-    analyze_action_footprint, record_expr_reads, ActionFootprint, SlotLayout, SlotLayoutConfig, SlotRef, MAX_QUANT_UNROLL,
+    analyze_action_footprint, record_expr_reads, ActionFootprint, NormalizedAction, SlotLayout, SlotLayoutConfig, SlotRef, MAX_QUANT_UNROLL,
 };
 use super::super::domain::{atoms_mutually_comparable, Atom};
 use super::super::equiv_sym::MovedKeys;
@@ -17,13 +17,6 @@ use super::super::{compute_dag_ranks, eval_const_atom, eval_const_exact_set, unw
 use super::tau::{extract_tau_candidate, TauCandidate, TauNatOpWithBound};
 
 const MAX_OBS_WORK: usize = 256;
-
-#[derive(Clone, Debug)]
-pub(super) struct NormalizedAction {
-    pub name: String,
-    pub expr: Expr,
-    pub aliases: BTreeMap<LocalId, Atom>,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum PhaseExpr {

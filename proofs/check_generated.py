@@ -42,6 +42,7 @@ SUPPORTED_NAMESPACES = (
     "GeneratedErasedTemporal",
     "GeneratedConfluence",
     "GeneratedConfluenceSymmetry",
+    "GeneratedSweepLine",
 )
 # Representative tracked specifications covering every supported generated
 # certificate namespace when check_generated.py is invoked without explicit files.
@@ -125,6 +126,17 @@ DEFAULT_CASES = (
     ("GeneratedConfluence", "check", "proofs/confluence/StagedPipeline.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedConfluenceSymmetry", "check", "proofs/confluence/StagedPipeline.tla", None, ("-interp", "-optimize"), (0,)),
     ("GeneratedConfluenceSymmetry", "check", "proofs/symmetry/ConfluenceSubgroup.tla", None, ("-interp", "-optimize"), (0,)),
+    ("GeneratedSweepLine", "check", "proofs/sweepline/MonotoneConsensus.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    ("GeneratedSweepLine", "check", "proofs/sweepline/MonotoneConsensus.tla", None, ("-interp", "-optimize"), (0,)),
+    (
+        "GeneratedSweepLine",
+        "check",
+        "proofs/sweepline/MonotoneConsensus.tla",
+        "CONSTANTS\n  Nodes = {n1, n2}\n  MaxTerm = 1\nINIT Init\nNEXT Next\nINVARIANTS\n  TypeOK\n  DurableLeVolatile\nCONSTRAINT TypeOK\nCHECK_DEADLOCK FALSE\n",
+        ("-interp", "-optimize", "-noautosymmetry"),
+        (0,),
+    ),
+    ("GeneratedSweepLine", "check", "proofs/sweepline/MonotoneBag.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedFieldSymmetry", "check", "proofs/field/ActionChecks.tla", None, ("-interp", "-optimize"), (0,)),
     (
         "GeneratedFieldSymmetry",
@@ -450,6 +462,12 @@ MUTATION_RULES = {
         ("∃ a b, oq.symProject a = q ∧ tauAll a b ∧ oq.symProject b = r", "False ∧ ∃ a b, oq.symProject a = q ∧ tauAll a b ∧ oq.symProject b = r", "discarded quotient tauAll transitions"),
         ("∃ u, tauPrio (rep q) u ∧ oq.symProject u = r", "False ∧ ∃ u, tauPrio (rep q) u ∧ oq.symProject u = r", "discarded quotient tauPrio transitions"),
     ) + SUBGROUP_FIXES_CONSTS_MUTATION + SUBGROUP_FINPERM_MUTATION + CONFLUENCE_PRIO_MUTATION + _sim_quotient_mutations("orbit quotient"),
+    "GeneratedSweepLine": (
+        ("| .addConst d => decide (0 ≤ d)", "| .addConst _ => true", "accepted negative integer delta in NatOp.isMonotone"),
+        ("| .setDiff => false", "| .setDiff => true", "accepted set difference in SetOp.isMonotone"),
+        ("| .domShrink => false", "| .domShrink => true", "accepted domain shrink in DomOp.isMonotone"),
+        ("  | .assign => false\n\ninductive SetOp", "  | .assign => true\n\ninductive SetOp", "accepted arbitrary integer assignment in NatOp.isMonotone"),
+    ),
 }
 
 
@@ -892,7 +910,10 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
     has_select = has_preamble_decl(preamble, "def Test.select")
     has_bind = has_preamble_decl(preamble, "theorem Test.bind_concrete")
     has_commutes = has_preamble_decl(preamble, "theorem Decision.commutes")
-    is_constrained = has_decl_line(gen_block, "def constrainedAfter := (model sem).constrainedReduced")
+    is_constrained = (
+        has_decl_line(gen_block, "def constrainedAfter := (model sem).constrainedReduced")
+        or (namespace == "GeneratedSweepLine" and has_decl_line(gen_block, "def constrainedAfter := (model sem).constrainedConcrete"))
+    )
     is_partial = namespace == "GeneratedEquivSymmetry" and has_preamble_decl(preamble, "structure PartialModel")
     has_int_sorts = has_decl_line(gen_block, "def groupIsInt (g : Fin GroupCount) : Bool :=")
     has_erasure_constrained = has_decl_line(gen_block, "def constrainedIntermediate := (model sem).erased.constrainedConcrete")
@@ -942,6 +963,14 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
             "quotient_confluence_certificate",
             "orbit_key_equivalent",
         }
+    if namespace == "GeneratedSweepLine":
+        theorems |= {
+            "sweepline_certificate",
+            "progress_monotone",
+            "no_regress_reachable",
+            "stratum_closed_unreachable",
+            "progress_orbit_invariant",
+        }
     if namespace in {
         "GeneratedTemporalSymmetry",
         "GeneratedTemporalSubgroupSymmetry",
@@ -990,6 +1019,8 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
             theorems |= {"field_constrained_certificate", "symmetry_constrained_certificate"}
         if namespace == "GeneratedThresholdSymmetry":
             theorems |= {"threshold_constrained_certificate", "symmetry_constrained_certificate"}
+        if namespace == "GeneratedSweepLine":
+            theorems |= {"admitted_no_regress", "admitted_stratum_closed_unreachable"}
     if has_erasure_constrained:
         theorems |= {"erasure_constrained_certificate"}
     if has_const_declared:
@@ -1397,12 +1428,82 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     "corrupted emptyAtom allocator sentinel",
                 )
 
+            if namespace == "GeneratedSweepLine":
+                # 1. Negative delta (`+ d` -> `- 1`) breaks `natMonoOk`.
+                if re.search(r"\.addConst \(\d+\)", gen_block):
+                    def _neg_delta(m):
+                        body = m.group(2)
+                        mutated, count = re.subn(r"\.addConst \(\d+\)", ".addConst (-1)", body, count=1)
+                        if count != 1:
+                            raise RuntimeError(f"{path}: actNatOp has no positive addConst to negate")
+                        return m.group(1) + mutated
+                    add_gen_decl_mutation(
+                        r"^(def actNatOp [^\n]+\n  match a\.val, k\.val with\n)((?:  \| [^\n]+\n)+)",
+                        _neg_delta,
+                        "regressing integer delta (.addConst (-1)) in actNatOp",
+                    )
+                # 2. Set shrink (`.setUnion` -> `.setDiff`) breaks `setMonoOk`.
+                if ".setUnion" in gen_block:
+                    def _set_diff(m):
+                        body = m.group(2)
+                        mutated, count = re.subn(r"\.setUnion", ".setDiff", body, count=1)
+                        if count != 1:
+                            raise RuntimeError(f"{path}: actSetOp has no .setUnion to mutate")
+                        return m.group(1) + mutated
+                    add_gen_decl_mutation(
+                        r"^(def actSetOp [^\n]+\n  match a\.val, j\.val with\n)((?:  \| [^\n]+\n)+)",
+                        _set_diff,
+                        "shrinking set operation (.setDiff) in actSetOp",
+                    )
+                # 3. Domain shrink (`.domGrow` -> `.domShrink`) breaks `domMonoOk`.
+                if ".domGrow" in gen_block:
+                    def _dom_shrink(m):
+                        body = m.group(2)
+                        mutated, count = re.subn(r"\.domGrow", ".domShrink", body, count=1)
+                        if count != 1:
+                            raise RuntimeError(f"{path}: actDomOp has no .domGrow to mutate")
+                        return m.group(1) + mutated
+                    add_gen_decl_mutation(
+                        r"^(def actDomOp [^\n]+\n  match a\.val, f\.val with\n)((?:  \| [^\n]+\n)+)",
+                        _dom_shrink,
+                        "shrinking function domain (.domShrink) in actDomOp",
+                    )
+                # 4. Unproved initial non-negativity (`true` -> `false`) breaks `initNonNegOk`.
+                if re.search(r"^def initNatNonNeg [^\n]+\n  match k\.val with\n  \| 0 => true$", gen_block, flags=re.MULTILINE):
+                    add_gen_decl_mutation(
+                        r"^(def initNatNonNeg [^\n]+\n  match k\.val with\n  \| 0 => )true$",
+                        lambda m: f"{m.group(1)}false",
+                        "unproved initial non-negativity in initNatNonNeg",
+                    )
+                # 5. Forward and inverse permutation corruption (when GCount > 0 and natPerm moves a slot).
+                moved_nat = re.search(r"(?m)^def natPerm [^\n]+\n  match g\.val, i\.val with\n  \| \d+, (\d+) => ⟨(\d+), by decide⟩$", gen_block)
+                if moved_nat is not None:
+                    slot_idx = moved_nat.group(1)
+                    add_gen_decl_mutation(
+                        r"^(def natPerm [^\n]+\n  match g\.val, i\.val with\n  \| \d+, \d+ => )⟨\d+, by decide⟩$",
+                        lambda m, idx=slot_idx: f"{m.group(1)}⟨{idx}, by decide⟩",
+                        "corrupted non-bijective natPerm forward permutation",
+                    )
+                    add_gen_decl_mutation(
+                        r"^(def natPermInv [^\n]+\n  match g\.val, i\.val with\n  \| \d+, (\d+) => )⟨\d+, by decide⟩$",
+                        lambda m: f"{m.group(1)}⟨{m.group(2)}, by decide⟩",
+                        "corrupted natPermInv bijection inverse",
+                    )
+
             after_pat = (
                 r"^def after := reduced \(before sem\) \(tauPrio sem\)$"
                 if namespace == "GeneratedConfluence"
-                else r"^def after := \(model sem\)\.reduced$"
+                else (
+                    r"^def after := \(model sem\)\.concrete$"
+                    if namespace == "GeneratedSweepLine"
+                    else r"^def after := \(model sem\)\.reduced$"
+                )
             )
-            after_base = "reduced (before sem) (tauPrio sem)" if namespace == "GeneratedConfluence" else "(model sem).reduced"
+            after_base = (
+                "reduced (before sem) (tauPrio sem)"
+                if namespace == "GeneratedConfluence"
+                else ("(model sem).concrete" if namespace == "GeneratedSweepLine" else "(model sem).reduced")
+            )
             if namespace in {"GeneratedLive", "GeneratedFreshAllocSymmetry"} or is_partial:
                 add_gen_decl_mutation(
                     after_pat,
@@ -1430,16 +1531,21 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     "changed reduced observation",
                 )
             if is_constrained:
-                constrained_pat = r"^def constrainedAfter := \(model sem\)\.constrainedReduced$"
+                constrained_base = "(model sem).constrainedConcrete" if namespace == "GeneratedSweepLine" else "(model sem).constrainedReduced"
+                constrained_pat = (
+                    r"^def constrainedAfter := \(model sem\)\.constrainedConcrete$"
+                    if namespace == "GeneratedSweepLine"
+                    else r"^def constrainedAfter := \(model sem\)\.constrainedReduced$"
+                )
                 for field_expr, label in (
-                    ("constraint := fun a => ¬ (model sem).constrainedReduced.constraint a", "negated reduced state constraint"),
-                    ("initSafe := fun a => ¬ (model sem).constrainedReduced.initSafe a", "negated reduced initSafe"),
-                    ("actionSafe := fun a b => ¬ (model sem).constrainedReduced.actionSafe a b", "negated reduced actionSafe"),
-                    ("actionConstraint := fun a b => ¬ (model sem).constrainedReduced.actionConstraint a b", "negated reduced actionConstraint"),
+                    (f"constraint := fun a => ¬ {constrained_base}.constraint a", "negated reduced state constraint"),
+                    (f"initSafe := fun a => ¬ {constrained_base}.initSafe a", "negated reduced initSafe"),
+                    (f"actionSafe := fun a b => ¬ {constrained_base}.actionSafe a b", "negated reduced actionSafe"),
+                    (f"actionConstraint := fun a b => ¬ {constrained_base}.actionConstraint a b", "negated reduced actionConstraint"),
                 ):
                     add_gen_decl_mutation(
                         constrained_pat,
-                        lambda _, fe=field_expr: f"def constrainedAfter := {{ (model sem).constrainedReduced with {fe} }}",
+                        lambda _, fe=field_expr, base=constrained_base: f"def constrainedAfter := {{ {base} with {fe} }}",
                         label,
                     )
             if has_const_expanded:
@@ -1677,9 +1783,13 @@ def generate_default_certificates(tlx, workdir):
                 cmd.extend(["-config", str(cfg_path)])
             cmd.extend(["-proofdir", str(proof_dir), *extra_args])
             result = _run_tlx(cmd, namespace, "check", ok_codes)
-            certs = sorted(proof_dir.glob("*/Optimization.lean"))
+            all_certs = sorted(proof_dir.glob("*/*.lean"))
+            certs = [c for c in all_certs if re.search(rf"(?m)^namespace TlxOptimization\.{re.escape(namespace)}$", c.read_text())]
             if len(certs) != 1:
-                raise RuntimeError(f"{namespace}: expected 1 generated certificate under {proof_dir}, found {len(certs)}\n{result.stdout}")
+                raise RuntimeError(
+                    f"{namespace}: expected 1 generated certificate with namespace TlxOptimization.{namespace} under {proof_dir}, "
+                    f"found {len(certs)} (all: {all_certs})\n{result.stdout}"
+                )
             cert = certs[0]
         if not re.search(rf"(?m)^namespace TlxOptimization\.{re.escape(namespace)}$", cert.read_text()):
             raise RuntimeError(f"{namespace}: generated {cert} does not contain expected namespace TlxOptimization.{namespace}")

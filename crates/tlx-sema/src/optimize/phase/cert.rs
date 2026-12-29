@@ -22,6 +22,7 @@ pub(in crate::optimize::phase) enum CertKind {
     ValidState,
     Composed { stage_prefix: &'static str, stage_project: &'static str, state_ty: &'static str, orbit_rel: &'static str },
     Confluence,
+    SweepLine,
 }
 
 /// An emitted Lean certificate body whose `TlxOptimization.<namespace>` section
@@ -89,6 +90,16 @@ impl OpenCert {
         }
     }
 
+    pub(in crate::optimize::phase) fn sweepline(
+        body: String,
+        decls: &str,
+        extra_axioms: &[&'static str],
+        namespace: &'static str,
+        constrained: bool,
+    ) -> Self {
+        Self { body, extra_decls: decls.to_owned(), extra_axioms: extra_axioms.to_vec(), namespace, constrained, kind: CertKind::SweepLine }
+    }
+
     /// Override the default `def project := (model sem).project` line on a
     /// `Standard` certificate.
     pub(in crate::optimize::phase) fn with_project(mut self, project_def: &'static str) -> Self {
@@ -140,6 +151,9 @@ impl OpenCert {
                     push_composed_constrained_theorems(&mut out, stage_prefix, stage_project);
                 }
                 CertKind::Confluence => {}
+                CertKind::SweepLine => {
+                    push_sweepline_constrained_theorems(&mut out);
+                }
             }
         }
         append_obligations(&mut out, self.kind, self.constrained);
@@ -265,7 +279,7 @@ fn push_unconstrained_footer(out: &mut String, kind: CertKind, extra_decls: &str
             push_print_axioms(out, &["symmetry_certificate", "orbit_key_equivalent"]);
             push_print_axioms(out, &STANDARD_AXIOMS);
         }
-        CertKind::Confluence => {
+        CertKind::Confluence | CertKind::SweepLine => {
             if !extra_decls.is_empty() {
                 out.push_str(extra_decls);
                 ensure_newline(out);
@@ -287,21 +301,22 @@ const CONSTRAINED_AXIOMS: [&str; 5] = [
     "admitted_deadlock_preserved",
 ];
 
-fn push_common_constrained_theorems(out: &mut String) {
-    out.push_str(
+fn push_common_constrained_theorems(out: &mut String, cert_proof: &str) {
+    writeln!(
+        out,
         "theorem constrained_certificate :\n\
          \x20 ConstrainedCertificate (constrainedBefore sem) (constrainedAfter sem) (project sem) :=\n\
-         \x20 (model sem).constrained_certificate\n\
+         \x20 {cert_proof}\n\
          theorem constrained_optimization_correct :\n\
          \x20 ConstrainedSafe (constrainedBefore sem) ↔ ConstrainedSafe (constrainedAfter sem) :=\n\
          \x20 TlxOptimization.constrained_safety_iff (constrained_certificate sem)\n\
-         theorem constrained_init_counterexample_lifts {a}\n\
+         theorem constrained_init_counterexample_lifts {{a}}\n\
          \x20 (ha : (constrainedAfter sem).initial a)\n\
          \x20 (bad : ¬ ((constrainedAfter sem).safe a ∧ (constrainedAfter sem).initSafe a)) :\n\
          \x20 ∃ s, (constrainedBefore sem).initial s ∧ project sem s = a ∧\n\
          \x20   ¬ ((constrainedBefore sem).safe s ∧ (constrainedBefore sem).initSafe s) :=\n\
          \x20 TlxOptimization.constrained_init_counterexample_lifts (constrained_certificate sem) ha bad\n\
-         theorem constrained_step_counterexample_lifts {a b}\n\
+         theorem constrained_step_counterexample_lifts {{a b}}\n\
          \x20 (ha : AdmittedReachable (constrainedAfter sem) a)\n\
          \x20 (hab : (constrainedAfter sem).next a b)\n\
          \x20 (bad : ¬ ((constrainedAfter sem).safe b ∧ (constrainedAfter sem).actionSafe a b)) :\n\
@@ -312,8 +327,9 @@ fn push_common_constrained_theorems(out: &mut String) {
          theorem admitted_deadlock_preserved :\n\
          \x20 (∃ s, AdmittedReachable (constrainedBefore sem) s ∧ ¬ ∃ t, (constrainedBefore sem).next s t) ↔\n\
          \x20 (∃ a, AdmittedReachable (constrainedAfter sem) a ∧ ¬ ∃ b, (constrainedAfter sem).next a b) :=\n\
-         \x20 TlxOptimization.constrained_deadlock_iff (constrained_certificate sem)\n",
-    );
+         \x20 TlxOptimization.constrained_deadlock_iff (constrained_certificate sem)"
+    )
+    .unwrap();
 }
 
 fn push_composed_constrained_theorems(out: &mut String, stage_prefix: &str, stage_project: &str) {
@@ -330,8 +346,29 @@ fn push_composed_constrained_theorems(out: &mut String, stage_prefix: &str, stag
          \x20 (model sem).symmetry_constrained_certificate"
     )
     .unwrap();
-    push_common_constrained_theorems(out);
+    push_common_constrained_theorems(out, "(model sem).constrained_certificate");
     writeln!(out, "#print axioms {stage_prefix}_constrained_certificate\n#print axioms symmetry_constrained_certificate").unwrap();
+    push_print_axioms(out, &CONSTRAINED_AXIOMS);
+}
+
+fn push_sweepline_constrained_theorems(out: &mut String) {
+    out.push_str(
+        "def constrainedBefore := (model sem).constrainedConcrete\n\
+         def constrainedAfter := (model sem).constrainedConcrete\n",
+    );
+    push_common_constrained_theorems(out, "identity_constrained_certificate (constrainedBefore sem)");
+    out.push_str(
+        "theorem admitted_no_regress (s t : (model sem).PState)\n\
+         \x20 (hr : AdmittedReachable (constrainedBefore sem) s) (hnext : (constrainedBefore sem).next s t) :\n\
+         \x20 progress sem s ≤ progress sem t :=\n\
+         \x20 TlxOptimization.SweepLineRule.admitted_no_regress (sweepline_certificate sem) hr hnext\n\
+         theorem admitted_stratum_closed_unreachable (p : Nat) (s t : (model sem).PState)\n\
+         \x20 (hr : AdmittedReachable (constrainedBefore sem) s) (hp : progress sem s ≥ p)\n\
+         \x20 (hpath : ReachableFrom (constrainedBefore sem).toSystem s t) :\n\
+         \x20 progress sem t ≥ p :=\n\
+         \x20 TlxOptimization.SweepLineRule.admitted_stratum_closed_unreachable (sweepline_certificate sem) p hr hp hpath\n",
+    );
+    push_print_axioms(out, &["admitted_no_regress", "admitted_stratum_closed_unreachable"]);
     push_print_axioms(out, &CONSTRAINED_AXIOMS);
 }
 
@@ -380,7 +417,7 @@ fn push_constrained_theorems(out: &mut String, include_erasure_cert: bool, is_ch
                  \x20 (model sem).erasure_constrained_certificate\n",
             );
         }
-        push_common_constrained_theorems(out);
+        push_common_constrained_theorems(out, "(model sem).constrained_certificate");
         if include_erasure_cert {
             out.push_str("#print axioms erasure_constrained_certificate\n");
         }

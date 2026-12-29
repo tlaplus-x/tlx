@@ -777,6 +777,14 @@ pub(in crate::optimize::phase) fn effect_can_enable(guard: &GuardAtom, writer: &
             },
             _ => true,
         },
+        SlotEffect::NatMonotone => match *guard {
+            GuardAtom::NatCmp { op, .. } => match op {
+                CmpOp::Lt | CmpOp::Le => false,
+                CmpOp::Gt | CmpOp::Ge | CmpOp::Eq | CmpOp::Neq => true,
+            },
+            _ => true,
+        },
+        SlotEffect::FuncDomGrow { .. } => true,
         SlotEffect::SetUnion { added_record_type_tags } => match guard {
             GuardAtom::SetNonEmpty { tag_filter: None, .. } => !added_record_type_tags.as_ref().is_some_and(BTreeSet::is_empty),
             GuardAtom::SetNonEmpty { tag_filter: Some(tag), .. } | GuardAtom::SetMemTag { tag, .. } => {
@@ -804,6 +812,14 @@ pub(in crate::optimize::phase) fn effect_can_disable(guard: &GuardAtom, writer: 
             },
             _ => true,
         },
+        SlotEffect::NatMonotone => match *guard {
+            GuardAtom::NatCmp { op, .. } => match op {
+                CmpOp::Gt | CmpOp::Ge => false,
+                CmpOp::Lt | CmpOp::Le | CmpOp::Eq | CmpOp::Neq => true,
+            },
+            _ => true,
+        },
+        SlotEffect::FuncDomGrow { .. } => true,
         SlotEffect::SetUnion { .. } => !matches!(guard, GuardAtom::SetNonEmpty { .. } | GuardAtom::SetMemTag { .. }),
     }
 }

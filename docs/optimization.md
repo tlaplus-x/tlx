@@ -55,6 +55,7 @@ negative mutation checks are explicit.
 | Phase-dependent fields | `FieldCertificate.lean`: finite control phases over records, fixed-domain maps of records, scalar phase variables with scalar companions, or fixed-domain phase maps with parallel companion maps; whole-record/`EXCEPT`/singleton-`FnConstruct` transfers; phase-indexed observations (`observed : P → F → Bool`), per-slot monomorphic sentinels, kernel-checked (`decide`) liveness tables, and constrained action checks over both endpoints | Class-A merge-witnessed subset enabled in default mode (disabled by `-noproject`); full rule under `-optimize` |
 | Threshold counters | `ThresholdCounterCertificate.lean`: one or more monotone/resettable scalar natural counters or fixed-domain per-actor counter maps `[Actor -> Nat]` saturated in `VIEW` at `min(n_i, cap_i)` alongside arbitrary retained TLA+ state, with constrained state checks and counter-independent action checks | Statically `i32`-bounded subset enabled in default mode (disabled by `-noproject`); mathematical-integer saturation under `-optimize` |
 | Well-founded tau-confluence prioritization | `ConfluenceCertificate.lean`: deterministic top-level `Next` disjuncts (`tau`) that preserve checked invariants, commute with every sibling disjunct (leading mutually exclusive phase guards or disjoint phase/data/nat slot footprints), and strictly decrease a well-founded finite phase-rank or direct/bounded natural-counter measure; evaluated first with remaining disjuncts skipped once a `tau` fires | Enabled in default mode for unconstrained safety (disabled by `-noproject`) and under `-optimize` |
+| Zero-regress sweep-line progress measure | `SweepLineCertificate.lean`: inductive non-negativity (`valid`), per-action algebraic monotonicity (`NatOp` `+ d` / `+ nonneg` / guarded `>=`, `SetOp` `\cup`, `DomOp` function/bag domain growth via `@@` / `DOMAIN v \cup S` / `(+)` / `BagUnion`), clamped additive progress `min(2^32 - 1, sum m_j(s))`, stratum-closed unreachability (`stratum_closed_unreachable`, `admitted_stratum_closed_unreachable`), and generator permutation invariance (`progress_orbit_invariant`) over scalars, record fields, fixed-key/1D/2D maps, map-of-record fields, sets, and finite functions/bags | Enabled as an orthogonal `-optimize` stage (disabled by `-noproject` or `-tlc`) once a bounded BFS witness confirms `>= 2` reachable strata; composes with certified symmetry and state projections whose `VIEW` factors every selected progress component |
 | Automatic equivariant symmetry | `EquivSymCertificate.lean` (plus `PartialEval.lean` + `PartialEquivSymCertificate.lean` for error-equivariant `PartialModel`): disjoint products of full groups (2–7 model values, opaque strings, or sort-separated position-typed `Int` scalarsets each, product order `<= 5040`) over closed recursive finite values and keyed state (fixed/mixed maps, scalar/optional key slots, key sets, key-valued/nested maps, single- and multi-key records, bounded sequences/tuples, sets, comprehensions, `KSubset`, fixed-atom stratified `k`-subset constants, `IsInjective`, standard `Bags` multisets `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll` plus pure `BagsExt` helpers, commutative-associative finite folds `FoldSet`/`FoldFunction`/`FoldFunctionOnSet`/`MapThenFoldSet`/`FoldBag`/recursive `CHOOSE` `+`/`*`/`\cup`/`\cap` folds, index-ordered sequence folds `FoldSeq`/`FoldLeft`/`FoldRight`/`FoldLeftDomain`/`FoldRightDomain`, and error-equivariant key-free `CHOOSE`/pointer-chasing `IterRec` via `PartialModel` with `error_preserved` and `error_reachable_preserved`) | Enabled in default mode when no non-fold `CHOOSE` over keys is used; delegates `CHOOSE`-bearing models to the choice certificates below |
 | Automatic choice-irrelevant symmetry | `ChooseSymCertificate.lean`: disjoint products of full groups (model values or opaque strings) with unique-witness key `CHOOSE`, uniform/constant projected-value `CHOOSE`, and recursive `CHOOSE` integer set-sum folds (`chooseFoldAdd`) | Enabled in default mode when `CHOOSE` is used within this certified subset |
 | Automatic constant-hypergraph symmetry | `SubgroupSymCertificate.lean`: constant-stabilizing subgroups (order `<= 720`, universe `<= 24` moved model values, opaque strings, or position-typed `Int` atoms) of the colored constant hypergraph `Aut(C)`, covering coupled multi-sort mappings and cyclic/dihedral ring automorphisms, with `generatorsValid` checked in Lean | Enabled in default mode when `autosym` deduces candidate subgroups and no certified projection or non-retaining tuple `VIEW` is installed (omitting reconstructible tuple `VIEW`s with fresh-slot allocators fall back to `FreshAllocSymCertificate.lean`) |
@@ -139,7 +140,15 @@ The bound is conservative in one direction: a merge beyond it is not observed an
 declines. An evaluation error before a witness also declines the candidate, leaving the ordinary
 search to report the error. Apart from the threshold saturation, which always needs a witness, a
 configuration without action checks keeps the plain certificate-based selection, and a projection
-whose merges do occur within the bound is installed exactly as before.
+whose merges do occur within the bound is installed exactly as before. After any state projection and
+symmetry group have settled under `-optimize` (when `-noproject` and `-tlc` are off),
+`InterpModel::install_sweep_line` synthesizes and certifies a zero-regress monotonic progress measure
+(`sweep-line-progress`, `SweepLineCertificate.lean`) restricted to `VIEW`-retained, `G`-invariant
+components when its bounded multi-strata BFS probe witnesses at least two distinct reachable strata,
+installing it as an orthogonal `ReductionPipeline` stage backed by `tlx_runtime::ProgressMeasure`
+across both `-interp` and `-compile` (see
+[Zero-regress sweep-line progress measures](#zero-regress-sweep-line-progress-measures) for the
+exact probe bounds, supported components, refusals, and TCB).
 
 ### Certificate goal and soundness boundary
 
@@ -973,7 +982,7 @@ two-stage immutable-pass export pipeline:
 | `verify.rs`, `verify_cleanup.rs` | Independently check IR structure, before/after correspondence, full-domain comparison partitions, complete update vectors, and whole-model finite-domain closure |
 | `certify.rs`, `certify/`, `PipelineCertificate.lean` | Emit closed natural-valued before/after state predicates for every committed pass, prove inductive singleton/interval domains and `alpha` correspondence in Lean arithmetic, and compose passes |
 | `emit.rs` | Emit collision-free `Optimized.tla`, `Optimized.cfg`, and `optimization.txt` (written last after all checks succeed) |
-| `phase.rs`, `phase/`, `lean.rs`, `OrbitQuotient.lean` | Checking projections (`phase/erasure/`, `phase/history/`, `phase/age/`, `phase/ordered/`, `phase/sequence/`, `phase/liveness/`, `phase/threshold/`, `phase/fresh_alloc_sym/`, `phase/confluence/`) and symmetry certificates (`phase/equiv_sym/`, `phase/choose_sym/`, `phase/temporal_sym.rs`, `phase/sym_totality/`, `SubgroupSymCertificate.lean`) |
+| `phase.rs`, `phase/`, `lean.rs`, `OrbitQuotient.lean` | Checking projections (`phase/erasure/`, `phase/history/`, `phase/age/`, `phase/ordered/`, `phase/sequence/`, `phase/liveness/`, `phase/threshold/`, `phase/fresh_alloc_sym/`, `phase/confluence/`, `phase/sweepline/`) and symmetry certificates (`phase/equiv_sym/`, `phase/choose_sym/`, `phase/temporal_sym.rs`, `phase/sym_totality/`, `SubgroupSymCertificate.lean`) |
 
 Each export pass has an independent validator and closed Lean proof obligation:
 
@@ -1048,15 +1057,71 @@ actions are reordered to leading action indices `0..tau_action_count`, and whene
   analysis, leading-guard extraction, runtime prioritized dispatch, and offline Lean checking remain
   in the TCB.
 
+## Zero-regress sweep-line progress measures
+
+When a specification has monotone non-negative integer counters, append-only sets, or growing
+function/bag domains (`crates/tlx-sema/src/optimize/phase/sweepline/`), `tlx check -optimize`
+synthesizes and Lean-certifies a zero-regress monotonic progress measure
+`Ψ(s) = min(u32::MAX, Σ m_j(s))` backed by `tlx_runtime::ProgressMeasure` across both `-interp` and
+`-compile` (`TLX_PARANOID=1` cross-checks encoded layout evaluation against dynamic-value
+evaluation on every state). Instead of quotienting states, sweep-line partitions BFS exploration by
+stratum `Ψ(s)` and clears the active `FpSet` at each closed stratum barrier, bounding resident
+fingerprint memory by the peak single-stratum distinct count while preserving exact safety
+verdicts (`V-safe`), genuine concrete counterexamples (`CEX`, which need not be BFS-shortest or the
+same first violation as plain BFS), complete state coverage (`Complete`), and completed-search
+distinct and generated counts over the same underlying graph (matching `N-dist` and `N-gen` against
+`-tlc` on completed runs without quotienting, or matching the active symmetry/projection quotient's
+completed counts when composed; early stops on a violation may report lower `distinct` if safe
+forward-stratum successors were staged before the violation and their stratum never opened; see
+[reductions.md](reductions.md) and [proofs/sweepline/README.md](../proofs/sweepline/README.md)).
+
+- **Supported monotone components:** inductively non-negative scalar variables (`x`), fixed-schema
+  record fields (`r.epoch`), fixed-domain 1D/2D map sums (`sum(m[*])`, `sum(m[*][*])`), 1D/2D
+  map-of-records field sums (`sum(m[*].term)`, `sum(m[*][*].cnt)`), symmetry-fixed 1D map entries
+  (`m[k]`), monotone append-only set cardinalities (`|s|`, `sum(|m[*]|)`, `sum(|m[*][*]|)`), and
+  growing function/bag domain cardinalities (`|DOMAIN f|`). Monotonicity covers `UNCHANGED`,
+  non-negative additive increments (`+ c`, `+ nonneg`), `IF`-encoded `max` / guarded `>=`
+  assignments, monotone set unions, and domain-growing `@@` / `BagCup` / `BagUnion` updates.
+- **Certificate (`SweepLineCertificate.lean`, `GeneratedSweepLine`):** models unit-weight
+  `rawProgress` over `Int`-typed numeric slots (preventing saturating-`Nat` subtraction loopholes),
+  finite-set slots, domain slots, and full residual state `DCount` so equal-progress states remain
+  distinguishable. Kernel-checked (`by decide`) finite tables discharge `nonEmptyMeasure`,
+  `initNonNegOk`, `natMonoOk`, `setMonoOk`, `domMonoOk`, and per-generator permutation bijections
+  (`natPermLeftInv`/`RightInv`, `setPermLeftInv`/`RightInv`, `domPermLeftInv`/`RightInv`), proving
+  `progress_monotone`, `no_regress_reachable`, `stratum_closed_unreachable`,
+  `admitted_stratum_closed_unreachable`, `progress_orbit_invariant` (via `finSum_perm`), and
+  identity `Certificate` / `ConstrainedCertificate` preservation over both `System` and
+  `ConstrainedSystem`.
+- **Orthogonal composition:** runs after state projection and symmetry selection settle. Candidate
+  terms are restricted by `SweepLineSymContext` (`G`-invariance across active `Model`, `Str`, and
+  `Int` symmetry groups and explicit generators) and `SweepLineFilter::from_view` (retaining only
+  whole variables, tuples, scalar record fields, and full-domain 1D/2D map-of-records fields that
+  factor identically through any installed `VIEW`, such as `PhaseField` or `Erasure`). Installed as
+  an orthogonal `ReductionPipeline` stage only when the bounded BFS probe (`<= 4,096` admitted
+  states, `<= 65,536` enumerated states, `25 ms`) witnesses at least two reachable strata.
+- **Refusals & Trusted Computing Base (TCB):** fails closed on `-tlc`, `-noproject`, temporal /
+  liveness properties, representative-ordered runs, `TLCExt!Trace`, `_POSSIBLE`, `POSTCONDITION`,
+  `ALIAS`, `OrderedProjection`, lowered `-maxSetSize`, `.cfg` zero-arity `Def = value` bindings,
+  transitive order-sensitive/stateful effects (`TLCGet("level")`, `TLCGet`/`TLCSet`, `Print`,
+  randomness, I/O) in `Init`/`Next`/checks/`VIEW`, constant (single-stratum) measures, and any
+  runtime regress (which aborts fail-closed with a concrete `ModelError` trace). HIR lowering and
+  slot-effect inference (`phase/action_dep/`, `phase/nonneg.rs`, `phase/sweepline/`), shared runtime
+  progress evaluation (`tlx-value`, `tlx-layout`, `tlx-eval`, `tlx-compile`), `tlx-runtime`
+  stratum staging/eviction, and offline Lean checking remain in the TCB.
+
 ## Lean output for checking
 
 Default-mode certified reductions (automatic symmetry and Class-A projections) and explicit `-optimize` checking write standalone Lean 4
 source (`crates/tlx-cli/src/proofs.rs`) before state exploration begins. Output paths (`-proofdir`
 or `$TLX_CACHE/proofs` / `~/.cache/tlx/proofs`, with private per-user fallback) and write-failure
 exit behavior are documented in
-[configuration.md](configuration.md#command-line-options-tlx-check-spectla-options). When `-optimize`
-selects no applicable projection and no symmetry applies, `tlx` still writes a valid Lean file
-containing `Rules.lean` and an explicit record that no reduction was applied.
+[configuration.md](configuration.md#command-line-options-tlx-check-spectla-options). When a single
+reduction applies (or when `-optimize` selects no applicable rule, writing a valid `Rules.lean`
+no-pass record), `tlx` writes `<hash>/Optimization.lean`. When orthogonal `ReductionPipeline` stages
+compose (for example `phase-field-projection` + symmetry plus `sweep-line-progress`), all stage
+certificates are written into one content-addressed bundle directory: `<hash>/Optimization.lean` for
+stage 0 and `<hash>/<idx>_<rule>.lean` siblings (such as `1_sweep-line-progress.lean`) for each
+subsequent stage, with every path printed before exploration starts.
 
 Each generated file is self-contained (requiring only core Lean 4, tested with Lean 4.34.1, with no
 Lake project, Mathlib, or network access): it embeds `Rules.lean`, the active `*Certificate.lean`

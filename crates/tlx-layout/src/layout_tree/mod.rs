@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 mod order;
+mod progress;
 mod static_order;
 mod transcode;
 mod validate;

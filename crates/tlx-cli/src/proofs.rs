@@ -43,7 +43,7 @@ pub(crate) fn emit_pipeline(
     }
 
     let single = pipeline.len() == 1;
-    let mut paths = Vec::with_capacity(pipeline.len());
+    let mut rendered = Vec::with_capacity(pipeline.len());
     for (idx, stage) in pipeline.stages.iter().enumerate() {
         let filename = stage_filename(idx, stage.rule);
         let ordered = (single || stage.certificate.kind == ProofCertKind::OrderedAllocation).then(|| model.ordered_projection()).flatten();
@@ -58,13 +58,15 @@ pub(crate) fn emit_pipeline(
             ordered,
             math_counter,
         );
-        let path = write_named(proofdir, &filename, &contents).map_err(|e| {
-            out::error(code::GENERAL, &format!("Cannot write mandatory optimization Lean output: {e}"));
-            std::process::ExitCode::from(2)
-        })?;
+        rendered.push((filename, contents));
+    }
+    let paths = write_bundle(proofdir, &rendered).map_err(|e| {
+        out::error(code::GENERAL, &format!("Cannot write mandatory optimization Lean output: {e}"));
+        std::process::ExitCode::from(2)
+    })?;
+    for (stage, path) in pipeline.stages.iter().zip(paths.iter()) {
         let coverage = coverage_description(Some(stage.certificate.kind), model.has_projected_symmetry());
         out::info(code::GENERAL, &format!("Lean output: {} (not verified; {coverage}).", path.display()));
-        paths.push(path);
     }
     Ok(paths)
 }
@@ -138,61 +140,99 @@ pub(crate) fn coverage_description(kind: Option<ProofCertKind>, has_projected_sy
         Some(ProofCertKind::ThresholdSymmetry) => {
             "parametric threshold-counter/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
         }
+        Some(ProofCertKind::SweepLine) => {
+            "parametric zero-regress sweep-line progress-measure rule-IR certificate; lowering and runtime remain trusted"
+        }
     }
 }
 
-/// Persist `contents` as `filename` under `proofdir` (when explicitly given) or
-/// under the default content-addressed cache (`$TLX_CACHE/proofs`, else
-/// `~/.cache/tlx/proofs`, falling back to a private per-user directory
-/// `$TMPDIR/tlx-proofs-<uid>` with mode `0700` on Unix, or `$TMPDIR/tlx-proofs`
-/// elsewhere, if the default cache location is unwritable).
-fn write_named(proofdir: Option<&Path>, filename: &str, contents: &str) -> io::Result<PathBuf> {
+/// Persist one or more Lean stage files together in one content-addressed slot
+/// directory (`Optimization.lean` plus any `1_<rule>.lean` siblings) under
+/// `proofdir` (when explicitly given) or under the default content-addressed
+/// cache (`$TLX_CACHE/proofs`, else `~/.cache/tlx/proofs`, falling back to a
+/// private per-user directory `$TMPDIR/tlx-proofs-<uid>` with mode `0700` on
+/// Unix, or `$TMPDIR/tlx-proofs` elsewhere, if the default cache location is
+/// unwritable).
+fn write_bundle(proofdir: Option<&Path>, files: &[(String, String)]) -> io::Result<Vec<PathBuf>> {
     if let Some(dir) = proofdir {
-        return write_in_named(dir, filename, contents);
+        return write_in_bundle(dir, files);
     }
     let env = tlx_base::knobs::Env::process();
     if let Some(cache) = env.path("TLX_CACHE") {
-        return write_in_named(&cache.join("proofs"), filename, contents);
+        return write_in_bundle(&cache.join("proofs"), files);
     }
     let primary = tlx_base::paths::home().map(|home| home.join(".cache").join("tlx").join("proofs"));
     if let Some(dir) = primary {
-        match write_in_named(&dir, filename, contents) {
-            Ok(path) => return Ok(path),
+        match write_in_bundle(&dir, files) {
+            Ok(paths) => return Ok(paths),
             Err(first) => {
                 let fallback = tlx_base::paths::private_tmp_dir("tlx-proofs")?;
-                if let Ok(path) = write_in_named(&fallback, filename, contents) {
-                    return Ok(path);
+                if let Ok(paths) = write_in_bundle(&fallback, files) {
+                    return Ok(paths);
                 }
                 return Err(first);
             }
         }
     }
     let fallback = tlx_base::paths::private_tmp_dir("tlx-proofs")?;
-    write_in_named(&fallback, filename, contents)
+    write_in_bundle(&fallback, files)
 }
 
-/// Content-addressed write under `base/<key>/<filename>`.
-/// Identical certificates reuse the existing slot; distinct certificates never
-/// overwrite an existing file (even on hash collision or concurrent runs).
-fn write_in_named(base: &Path, filename: &str, contents: &str) -> io::Result<PathBuf> {
+fn write_named(proofdir: Option<&Path>, filename: &str, contents: &str) -> io::Result<PathBuf> {
+    let mut paths = write_bundle(proofdir, &[(filename.to_owned(), contents.to_owned())])?;
+    Ok(paths.remove(0))
+}
+
+/// Content-addressed write under `base/<key>/<filename>` for all files in a
+/// pipeline bundle. Identical bundles reuse the existing slot; distinct bundles
+/// never overwrite an existing file (even on hash collision or concurrent runs).
+fn write_in_bundle(base: &Path, files: &[(String, String)]) -> io::Result<Vec<PathBuf>> {
     std::fs::create_dir_all(base)?;
-    let key = content_key(contents.as_bytes());
-    for suffix in 0u32..10_000 {
+    let key = bundle_content_key(files);
+    'slots: for suffix in 0u32..10_000 {
         let slot = if suffix == 0 { base.join(&key) } else { base.join(format!("{key}-{suffix}")) };
         std::fs::create_dir_all(&slot)?;
-        let path = slot.join(filename);
-        if let Ok(existing) = std::fs::read(&path) {
-            if existing == contents.as_bytes() {
-                return Ok(path);
+        for (filename, contents) in files {
+            let path = slot.join(filename);
+            if let Ok(existing) = std::fs::read(&path) {
+                if existing != contents.as_bytes() {
+                    continue 'slots;
+                }
             }
-            continue;
         }
-        let tmp = write_exclusive_tmp(&slot, filename, contents.as_bytes())?;
-        if link_or_create_new(&tmp, &path, contents.as_bytes(), |src, dst| std::fs::hard_link(src, dst))? {
-            return Ok(path);
+        let mut paths = Vec::with_capacity(files.len());
+        for (filename, contents) in files {
+            let path = slot.join(filename);
+            if let Ok(existing) = std::fs::read(&path) {
+                if existing == contents.as_bytes() {
+                    paths.push(path);
+                    continue;
+                }
+                continue 'slots;
+            }
+            let tmp = write_exclusive_tmp(&slot, filename, contents.as_bytes())?;
+            if !link_or_create_new(&tmp, &path, contents.as_bytes(), |src, dst| std::fs::hard_link(src, dst))? {
+                continue 'slots;
+            }
+            paths.push(path);
         }
+        return Ok(paths);
     }
     Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot reserve a fresh Lean output directory"))
+}
+
+fn bundle_content_key(files: &[(String, String)]) -> String {
+    if files.len() == 1 {
+        return content_key(files[0].1.as_bytes());
+    }
+    let mut combined = Vec::new();
+    for (name, contents) in files {
+        combined.extend_from_slice(&(name.len() as u64).to_le_bytes());
+        combined.extend_from_slice(name.as_bytes());
+        combined.extend_from_slice(&(contents.len() as u64).to_le_bytes());
+        combined.extend_from_slice(contents.as_bytes());
+    }
+    content_key(&combined)
 }
 
 fn acquire_slot_lock(path: &Path) -> io::Result<std::fs::File> {
@@ -392,7 +432,7 @@ mod tests {
             decoys.push(decoy);
         }
 
-        let path = write_in_named(root.path(), "Optimization.lean", contents).expect("write_in_named retries past existing tmp");
+        let path = write_named(Some(root.path()), "Optimization.lean", contents).expect("write_named retries past existing tmp");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
         for decoy in decoys {
             assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "do-not-truncate", "pre-existing temp file must not be truncated");

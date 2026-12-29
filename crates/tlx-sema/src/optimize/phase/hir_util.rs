@@ -11,7 +11,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use super::domain::{Atom, Domains};
-use crate::builtins::Builtin as B;
+use crate::builtins::{Builtin as B, Effect};
 use crate::hir::*;
 use crate::{visit, Program};
 
@@ -385,6 +385,48 @@ fn subst_at_in_place(e: &mut Expr, replacement: &Expr, depth: usize, max_depth: 
 pub(in crate::optimize::phase) fn try_subst_at_bounded(e: &Expr, replacement: &Expr, max_depth: usize) -> Option<Expr> {
     let mut out = e.clone();
     subst_at_in_place(&mut out, replacement, 0, max_depth).then_some(out)
+}
+
+/// Whether a normalized HIR expression contains only pure, non-temporal,
+/// statically supported constructs within the bounded nesting depth (`128`),
+/// rejecting impure builtins (including `TLCGet`/`TLCSet` via `Effect::Run`),
+/// temporal/enabled operators, decimals, unbounded quantifiers, unexpanded
+/// applications/lambdas/lets, `InstVar`, and free `@` (`CODE-08`).
+pub(in crate::optimize::phase) fn is_supported_normalized_hir(e: &Expr) -> bool {
+    fn check(e: &Expr, depth: usize, ok: &mut bool) {
+        if !*ok || depth >= 128 {
+            *ok = false;
+            return;
+        }
+        match &*e.kind {
+            ExprKind::Builtin { op, .. } => {
+                if op.metadata().effect != Effect::Pure || matches!(op, B::Enabled | B::Always | B::Eventually | B::LeadsTo) {
+                    *ok = false;
+                    return;
+                }
+            }
+            ExprKind::Decimal(_)
+            | ExprKind::BoxAction { .. }
+            | ExprKind::AngleAction { .. }
+            | ExprKind::Fairness { .. }
+            | ExprKind::QuantUnbounded { .. }
+            | ExprKind::TemporalQuant { .. }
+            | ExprKind::InstVar { .. }
+            | ExprKind::Apply { .. }
+            | ExprKind::OpArg(_)
+            | ExprKind::Lambda { .. }
+            | ExprKind::Let { .. }
+            | ExprKind::At => {
+                *ok = false;
+                return;
+            }
+            _ => {}
+        }
+        visit::children(e, &mut |c| check(c, depth + 1, ok));
+    }
+    let mut ok = true;
+    check(e, 0, &mut ok);
+    ok
 }
 
 /// First fresh `LocalId` strictly above both `program.locals` and every local
@@ -880,6 +922,144 @@ pub(in crate::optimize::phase) fn compute_dag_ranks(adj: &[BTreeSet<usize>]) -> 
         let cycle_nodes: BTreeSet<usize> = out_deg.iter().enumerate().filter_map(|(u, &d)| (d > 0).then_some(u)).collect();
         Err(cycle_nodes)
     }
+}
+
+/// Policy controlling which builtins/AST forms transitive purity checks accept.
+#[derive(Clone, Copy)]
+pub(in crate::optimize::phase) struct PurityPolicy {
+    /// Reject temporal builtins (`Enabled`, `Always`, `Eventually`, `LeadsTo`) and temporal AST nodes.
+    pub(in crate::optimize::phase) reject_temporal: bool,
+}
+
+fn builtin_is_pure(op: B, policy: PurityPolicy) -> bool {
+    op.metadata().effect == Effect::Pure && (!policy.reject_temporal || !matches!(op, B::Enabled | B::Always | B::Eventually | B::LeadsTo))
+}
+
+fn push_pure_def(
+    program: &Program,
+    redirect: &super::CfgRedirects,
+    policy: PurityPolicy,
+    did: DefId,
+    visited_defs: &mut BTreeSet<DefId>,
+    stack: &mut Vec<Expr>,
+) -> bool {
+    if redirect.value_of(did).is_some() {
+        return true;
+    }
+    let did = *redirect.defs.get(&did).unwrap_or(&did);
+    if !visited_defs.insert(did) {
+        return true;
+    }
+    let d = &program.defs[did.idx()];
+    if let Some(op) = d.builtin {
+        return match redirect.builtins.get(&op) {
+            Some(&(_, target)) => push_pure_def(program, redirect, policy, target, visited_defs, stack),
+            None => builtin_is_pure(op, policy),
+        };
+    }
+    match &d.kind {
+        DefKind::Op(body) => stack.push(body.clone()),
+        DefKind::Fn { bounds, body } => {
+            stack.extend(bounds.iter().map(|b| b.set.clone()));
+            stack.push(body.clone());
+        }
+        DefKind::Pending => return false,
+    }
+    true
+}
+
+fn check_purity_worklist(
+    program: &Program,
+    cfg: &tlx_front::cfg::Config,
+    redirect: &super::CfgRedirects,
+    policy: PurityPolicy,
+    budget: &mut usize,
+    mut stack: Vec<Expr>,
+    mut visited_defs: BTreeSet<DefId>,
+) -> bool {
+    let mut visited_consts = BTreeSet::new();
+    let check_builtin = |op: B, vdefs: &mut BTreeSet<DefId>, st: &mut Vec<Expr>| match redirect.builtins.get(&op) {
+        Some(&(_, target)) => push_pure_def(program, redirect, policy, target, vdefs, st),
+        None => builtin_is_pure(op, policy),
+    };
+    let check_target = |t: Option<super::ConstSubstTarget>, arity: usize, span: Span, vd: &mut BTreeSet<DefId>, st: &mut Vec<Expr>| match t
+    {
+        Some(super::ConstSubstTarget::Def(d)) if program.defs[d.idx()].params.len() == arity => {
+            push_pure_def(program, redirect, policy, d, vd, st)
+        }
+        Some(super::ConstSubstTarget::PureBuiltin(b, _)) if arity == 0 => builtin_is_pure(b, policy),
+        Some(super::ConstSubstTarget::Const(other)) if arity == 0 => {
+            st.push(Expr::new(ExprKind::Const(other), span));
+            true
+        }
+        _ => false,
+    };
+    while let Some(e) = stack.pop() {
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        let ok = match &*e.kind {
+            ExprKind::Builtin { op, .. } => check_builtin(*op, &mut visited_defs, &mut stack),
+            ExprKind::Apply { op, .. } | ExprKind::OpArg(op) => match op {
+                OpRef::Builtin(b) => check_builtin(*b, &mut visited_defs, &mut stack),
+                OpRef::Def(d) => push_pure_def(program, redirect, policy, *d, &mut visited_defs, &mut stack),
+                OpRef::Const(c) => {
+                    let info = &program.consts[c.idx()];
+                    let Some(target) = cfg.last_constant_subst(&info.name) else { return false };
+                    !visited_consts.insert(*c)
+                        || check_target(super::resolve_override_name(program, target), info.arity, e.span, &mut visited_defs, &mut stack)
+                }
+                OpRef::Param(_) => true,
+            },
+            ExprKind::Let { defs, .. } => defs.iter().all(|&d| push_pure_def(program, redirect, policy, d, &mut visited_defs, &mut stack)),
+            ExprKind::Const(c)
+                if program.consts[c.idx()].arity == 0
+                    && visited_consts.insert(*c)
+                    && cfg.last_constant_subst(&program.consts[c.idx()].name).is_some() =>
+            {
+                check_target(super::resolve_const_subst_target(program, cfg, *c), 0, e.span, &mut visited_defs, &mut stack)
+            }
+            ExprKind::BoxAction { .. } | ExprKind::AngleAction { .. } | ExprKind::Fairness { .. } | ExprKind::TemporalQuant { .. }
+                if policy.reject_temporal =>
+            {
+                false
+            }
+            _ => true,
+        };
+        if !ok {
+            return false;
+        }
+        visit::children(&e, &mut |child| stack.push(child.clone()));
+    }
+    true
+}
+
+/// Iterative, work-budgeted transitive purity check starting from definition `root_def`.
+pub(in crate::optimize::phase) fn def_is_transitively_pure(
+    program: &Program,
+    cfg: &tlx_front::cfg::Config,
+    redirect: &super::CfgRedirects,
+    root_def: DefId,
+    policy: PurityPolicy,
+    budget: &mut usize,
+) -> bool {
+    let mut visited_defs = BTreeSet::new();
+    let mut stack = Vec::new();
+    push_pure_def(program, redirect, policy, root_def, &mut visited_defs, &mut stack)
+        && check_purity_worklist(program, cfg, redirect, policy, budget, stack, visited_defs)
+}
+
+/// Iterative, work-budgeted transitive purity check across a slice of root expressions.
+pub(in crate::optimize::phase) fn exprs_are_transitively_pure(
+    program: &Program,
+    cfg: &tlx_front::cfg::Config,
+    redirect: &super::CfgRedirects,
+    exprs: &[&Expr],
+    policy: PurityPolicy,
+    budget: &mut usize,
+) -> bool {
+    check_purity_worklist(program, cfg, redirect, policy, budget, exprs.iter().map(|e| (*e).clone()).collect(), BTreeSet::new())
 }
 
 #[cfg(test)]

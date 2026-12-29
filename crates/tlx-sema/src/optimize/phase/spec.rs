@@ -226,11 +226,13 @@ pub enum ProofCertKind {
     FieldSymmetry,
     /// Composed threshold-counter projection × equivariant symmetry (`GeneratedThresholdSymmetry`).
     ThresholdSymmetry,
+    /// Zero-regress monotonic sweep-line progress measure (`GeneratedSweepLine`).
+    SweepLine,
 }
 
 impl ProofCertKind {
     /// Every variant of [`ProofCertKind`], for exhaustive coverage tests.
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 23] = [
         Self::Erasure,
         Self::ErasedTemporal,
         Self::PhaseField,
@@ -253,6 +255,7 @@ impl ProofCertKind {
         Self::ErasedEquivSymmetry,
         Self::FieldSymmetry,
         Self::ThresholdSymmetry,
+        Self::SweepLine,
     ];
 
     /// Whether this certificate proves liveness soundness on the recorded
@@ -287,7 +290,8 @@ impl ProofCertKind {
             | Self::RelativeAge
             | Self::OrderedAllocation
             | Self::ThresholdCounter
-            | Self::Confluence => false,
+            | Self::Confluence
+            | Self::SweepLine => false,
             Self::ConfluenceSymmetry
             | Self::EquivSymmetry
             | Self::SubgroupSymmetry

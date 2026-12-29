@@ -110,6 +110,10 @@ pub(super) struct SweepLine<'m, S> {
     evicted_distinct: AtomicU64,
     /// Distinct initial states still sitting in unopened future strata `> p_cur`.
     unopened_init_distinct: AtomicU64,
+    /// Distinct future-stratum states (`> p_cur`) that halted exploration on a
+    /// safety check before their stratum opened (cold failure path only).
+    halted_future_distinct: AtomicU64,
+    halted_future_fps: Mutex<Vec<(u32, u64)>>,
     /// Per-worker tasks currently buffered in `WorkerSweepLine::pending`.
     held_future: Box<[Padded<AtomicU64>]>,
     /// Maximum depth reached by any state admitted from future-stratum staging.
@@ -138,6 +142,8 @@ impl<'m, S> SweepLine<'m, S> {
             cur_stratum: AtomicU32::new(0),
             evicted_distinct: AtomicU64::new(0),
             unopened_init_distinct: AtomicU64::new(0),
+            halted_future_distinct: AtomicU64::new(0),
+            halted_future_fps: Mutex::new(Vec::new()),
             held_future: (0..nworkers.max(1)).map(|_| Padded(AtomicU64::new(0))).collect(),
             max_depth: AtomicU64::new(0),
             peak_stratum_distinct: AtomicU64::new(0),
@@ -216,10 +222,25 @@ impl<'m, S> SweepLine<'m, S> {
         None
     }
 
+    /// Record a newly discovered future-stratum state (`p_succ > p_cur`) that
+    /// halted exploration on a safety check before its stratum opened, keeping
+    /// `total_distinct` aligned with BFS's insert-before-check accounting while
+    /// deduplicating concurrent worker hits on the same `(stratum, norm_fp)`.
+    fn record_halted_future(&self, stratum: u32, norm_fp: u64) {
+        let mut seen = self.halted_future_fps.lock();
+        if !seen.contains(&(stratum, norm_fp)) {
+            seen.push((stratum, norm_fp));
+            self.halted_future_distinct.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Cumulative distinct states across evicted strata, active stratum `seen`,
-    /// and unopened future-stratum initial states.
+    /// unopened future-stratum initial states, and halted future-stratum states.
     pub(super) fn total_distinct(&self, seen: &FpSet) -> u64 {
-        self.evicted_distinct.load(Ordering::Relaxed) + seen.len() as u64 + self.unopened_init_distinct.load(Ordering::Relaxed)
+        self.evicted_distinct.load(Ordering::Relaxed)
+            + seen.len() as u64
+            + self.unopened_init_distinct.load(Ordering::Relaxed)
+            + self.halted_future_distinct.load(Ordering::Relaxed)
     }
 
     /// Total tasks currently staged for future strata (committed + worker-held).
@@ -738,6 +759,11 @@ impl<M: Model> WorkerState<'_, '_, M> {
             if update_depth && depth > w.max_depth {
                 w.max_depth = depth;
                 w.slot.max_depth.store(depth as u64, Ordering::Relaxed);
+            }
+            if !already_staged && update_depth {
+                if let Some(sl) = w.shared.sweepline.as_ref() {
+                    sl.record_halted_future(p_succ, norm_fp);
+                }
             }
             let outcome = match hit {
                 SafetyHit::Invariant(o) | SafetyHit::Transition(o) => o,

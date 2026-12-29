@@ -358,6 +358,10 @@ impl Model for EncModel {
             gc: self.value_store().map(|_| self as &dyn tlx_runtime::StoreGc<EState>),
         }
     }
+
+    fn progress_measure(&self) -> Option<&dyn tlx_runtime::ProgressMeasure<EState>> {
+        self.base.has_progress_measure().then_some(self as &dyn tlx_runtime::ProgressMeasure<EState>)
+    }
     fn invariant_names(&self) -> &[String] {
         self.base.invariant_names()
     }

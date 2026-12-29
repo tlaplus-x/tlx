@@ -48,8 +48,15 @@ registers, `RandomElement` at state level, IO) is not reduced, with a one-line n
   statically `i32`-bounded `threshold-counter-projection`, and `tau-confluence-prioritization`,
   disabled independently with `-noproject`) are enabled in the default mode; projections compose
   with automatic symmetry when certified and otherwise race against it on a bounded probe so they
-  never displace a stronger certified symmetry. Mathematical-integer overflow-eliminating reductions
-  and heavier structural projections remain opt-in under `-optimize`.
+  never displace a stronger certified symmetry. Mathematical-integer overflow-eliminating reductions,
+  heavier structural projections, and orthogonal zero-regress sweep-line progress measures
+  (`sweep-line-progress`, `SweepLineCertificate.lean`, which evict closed lower strata from the
+  fingerprint set while preserving **V-safe**, genuine concrete **CEX** — not necessarily shortest
+  or the same first violation as plain BFS — and **Complete** for safety checks, preserving the
+  underlying graph's completed distinct/generated counts — matching **N-dist** and **N-gen** on
+  completed runs without quotienting, or the active symmetry/projection quotient's completed counts
+  when composed, while early stops may differ when safe forward-stratum successors remain staged)
+  remain opt-in under `-optimize` (disabled by `-noproject`).
 - **Class B, explicit.** Gives up exhaustiveness, or rests on an unproven assumption. It needs a
   flag that names what is given up, and a "no violation found" result is labelled incomplete. No
   class B technique is implemented, so no such flag exists today (§5).

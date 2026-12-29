@@ -229,4 +229,95 @@ impl InterpModel {
         probe::bfs(self, FpMode::Reduced, &mut visitor).ok()?;
         Some(ReducedProbe { distinct: visitor.distinct, completed: visitor.completed, cumulative_by_depth: visitor.cumulative_by_depth })
     }
+
+    /// Bounded BFS non-triviality witness for a candidate sweep-line progress
+    /// plan: returns `true` iff at least two distinct `Ψ(s)` values are observed
+    /// on admitted reachable states with zero errors and zero regress edges.
+    pub(super) fn progress_has_multiple_strata(&self, plan: &super::sweepline::EvalProgressPlan) -> bool {
+        struct ProgressWitnessVisitor<'a> {
+            plan: &'a super::sweepline::EvalProgressPlan,
+            started: std::time::Instant,
+            enumerated: usize,
+            admitted: usize,
+            first: Option<u32>,
+            saw_multiple: bool,
+            failed: bool,
+        }
+        impl BfsVisitor for ProgressWitnessVisitor<'_> {
+            fn on_candidate(
+                &mut self,
+                m: &InterpModel,
+                parent: Option<(usize, &State, u32)>,
+                s: &State,
+                _seen: &HashSet<u64>,
+            ) -> Result<Admit, ModelError> {
+                self.enumerated += 1;
+                if self.enumerated > InterpModel::MERGE_PROBE_ENUM || self.started.elapsed() >= std::time::Duration::from_millis(25) {
+                    return Ok(Admit::StopAll);
+                }
+                if !probe::state_admitted(m, parent.map(|(_, p, _)| p), s)? {
+                    return Ok(Admit::Skip);
+                }
+                self.admitted += 1;
+                if self.admitted > InterpModel::MERGE_PROBE_STATES {
+                    return Ok(Admit::StopAll);
+                }
+                let Ok(p) = self.plan.eval(&s.vals) else {
+                    self.failed = true;
+                    return Ok(Admit::StopAll);
+                };
+                if let Some((_, parent_state, _)) = parent {
+                    match self.plan.eval(&parent_state.vals) {
+                        Ok(pp) if p < pp => {
+                            self.failed = true;
+                            return Ok(Admit::StopAll);
+                        }
+                        Err(_) => {
+                            self.failed = true;
+                            return Ok(Admit::StopAll);
+                        }
+                        Ok(_) => {}
+                    }
+                }
+                match self.first {
+                    None => self.first = Some(p),
+                    Some(f) if f != p => {
+                        self.saw_multiple = true;
+                        return Ok(Admit::StopAll);
+                    }
+                    Some(_) => {}
+                }
+                Ok(Admit::Enqueue)
+            }
+
+            fn on_visit(
+                &mut self,
+                _m: &InterpModel,
+                _idx: usize,
+                _s: &State,
+                _depth: u32,
+                _seen_count: usize,
+            ) -> Result<Visit, ModelError> {
+                if self.started.elapsed() >= std::time::Duration::from_millis(25) {
+                    Ok(Visit::Stop)
+                } else {
+                    Ok(Visit::Expand)
+                }
+            }
+        }
+
+        let mut visitor = ProgressWitnessVisitor {
+            plan,
+            started: std::time::Instant::now(),
+            enumerated: 0,
+            admitted: 0,
+            first: None,
+            saw_multiple: false,
+            failed: false,
+        };
+        if probe::bfs(self, FpMode::Reduced, &mut visitor).is_err() {
+            return false;
+        }
+        visitor.saw_multiple && !visitor.failed
+    }
 }

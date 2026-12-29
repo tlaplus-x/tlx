@@ -24,11 +24,12 @@ use std::sync::Arc;
 
 use tlx_front::cfg::{CfgValue, Config};
 
-use crate::builtins::Effect;
-use crate::hir::{Expr, ExprKind, LocalId};
-use crate::{visit, Program};
+use crate::hir::{Expr, LocalId};
+use crate::Program;
 
-use super::domain::{cfg_atom, Domains};
+use super::action_dep::{normalize_actions, NormalizedAction};
+use super::domain::Domains;
+use super::hir_util::is_supported_normalized_hir;
 use super::sym_norm::SymNormalizer;
 use super::{branches, branches_with_if, cfg_constants_supported_with_value_defs, CheckSpec, ConstOracle, EvalCtx};
 
@@ -90,17 +91,7 @@ pub fn confluence_reduction_avoiding(
     let init_norm = expand.normalize(init)?;
     let next_norm = expand.normalize(next)?;
     let invs_norm: Vec<Expr> = spec.invariants.iter().map(|e| expand.normalize(e)).collect::<Option<_>>()?;
-
-    let mut norm_actions = Vec::with_capacity(actions.len());
-    for act in actions {
-        let expr = expand.normalize(&act.expr)?;
-        let mut aliases = BTreeMap::new();
-        for (lid, val) in &act.bindings {
-            let atom = cfg_atom(val)?;
-            aliases.insert(*lid, atom);
-        }
-        norm_actions.push(analyze::NormalizedAction { name: act.name.clone(), expr, aliases });
-    }
+    let norm_actions = normalize_actions(&mut expand, actions)?;
 
     let moved = if avoid_phase_keys.is_empty() {
         None
@@ -129,16 +120,16 @@ fn prepare_confluence_analysis(
     init_norm: &Expr,
     next_norm: &Expr,
     invs_norm: &[Expr],
-    norm_actions: &[analyze::NormalizedAction],
+    norm_actions: &[NormalizedAction],
     oracle: Option<&dyn ConstOracle>,
     avoid_phase_keys: Option<&super::equiv_sym::MovedKeys>,
 ) -> Option<analyze::ConfluenceAnalysis> {
     // Fail closed on impure, temporal, or unsupported HIR constructs anywhere
     // in the normalized model.
-    if !is_supported_hir(init_norm)
-        || !is_supported_hir(next_norm)
-        || !invs_norm.iter().all(is_supported_hir)
-        || !norm_actions.iter().all(|a| is_supported_hir(&a.expr))
+    if !is_supported_normalized_hir(init_norm)
+        || !is_supported_normalized_hir(next_norm)
+        || !invs_norm.iter().all(is_supported_normalized_hir)
+        || !norm_actions.iter().all(|a| is_supported_normalized_hir(&a.expr))
     {
         return None;
     }
@@ -168,50 +159,4 @@ fn summarize_action_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Vec<S
             n => format!("{name} (x{n})"),
         })
         .collect()
-}
-
-fn is_supported_hir(e: &Expr) -> bool {
-    let mut ok = true;
-    check_supported_hir(e, 0, &mut ok);
-    ok
-}
-
-fn check_supported_hir(e: &Expr, depth: usize, ok: &mut bool) {
-    if !*ok || depth >= 128 {
-        *ok = false;
-        return;
-    }
-    match &*e.kind {
-        ExprKind::Builtin { op, .. } => {
-            if op.metadata().effect != Effect::Pure
-                || matches!(
-                    op,
-                    crate::builtins::Builtin::Enabled
-                        | crate::builtins::Builtin::Always
-                        | crate::builtins::Builtin::Eventually
-                        | crate::builtins::Builtin::LeadsTo
-                )
-            {
-                *ok = false;
-                return;
-            }
-        }
-        ExprKind::Decimal(_)
-        | ExprKind::BoxAction { .. }
-        | ExprKind::AngleAction { .. }
-        | ExprKind::Fairness { .. }
-        | ExprKind::QuantUnbounded { .. }
-        | ExprKind::TemporalQuant { .. }
-        | ExprKind::InstVar { .. }
-        | ExprKind::Apply { .. }
-        | ExprKind::OpArg(_)
-        | ExprKind::Lambda { .. }
-        | ExprKind::Let { .. }
-        | ExprKind::At => {
-            *ok = false;
-            return;
-        }
-        _ => {}
-    }
-    visit::children(e, &mut |c| check_supported_hir(c, depth + 1, ok));
 }

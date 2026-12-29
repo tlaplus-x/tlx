@@ -317,6 +317,14 @@ that application:
      comparison (`ThresholdCounterCertificate`), keeping concrete un-capped counter values in traces
      (forgetting a monotone counter no accepted predicate reads, `K = 0`, and composing with
      automatic equivariant symmetry as `ThresholdSymCertificate` over one shared source model).
+   - *Zero-regress sweep-line progress measures:* [synthesizes and certifies](proofs/sweepline/README.md)
+     monotonic non-negative progress measures (`SweepLineCertificate`, over scalar counters, record
+     fields, 1D/2D map sums, append-only set cardinalities, and growing function/bag domain
+     cardinalities) under `-optimize` (unless `-noproject` is passed), evicting closed `FpSet`
+     strata at each progress barrier while preserving safety verdicts, genuine concrete
+     counterexamples (not necessarily shortest or the same first violation as plain BFS), and
+     completed-search counts over the same underlying graph, and composing orthogonally with
+     symmetry and `VIEW`-compatible projections.
 3. **[Counter export](proofs/counter/README.md) (`tlx optimize`).** Emits closed Lean proofs
    for each actual cleanup and threshold-saturation pass plus their composition. The generated
    finite model can be checked separately; export does not itself check safety.
@@ -330,9 +338,10 @@ Unsupported candidates stay unapplied; another certified rule may still apply. E
 See [the coverage inventory](docs/optimization.md#proof-coverage).
 
 Optimized checking and certified automatic symmetry always write standalone Lean
-(cached under `~/.cache/tlx/proofs` or `-proofdir`) and print its path; they never
-invoke Lean. If `-optimize` finds no certified rule, the file records that no
-reduction was applied.
+(cached under `~/.cache/tlx/proofs/<hash>/Optimization.lean` or `-proofdir`, plus
+`<hash>/<idx>_<rule>.lean` siblings in the same bundle directory when orthogonal stages compose)
+and print the path(s); they never invoke Lean. If `-optimize` finds no certified rule, the file
+records that no reduction was applied.
 Development of a new or changed reduction requires explicit Lean verification, an axiom
 audit and negative tests. Verification is optional during ordinary checking.
 
