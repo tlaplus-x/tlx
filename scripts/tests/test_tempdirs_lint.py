@@ -49,6 +49,19 @@ class RustTestTempDirTest(unittest.TestCase):
             write(root, SRC_FILE, CALL)
             self.assertEqual(problems(root), [])
 
+    def test_broader_cfg_test_match_and_stacked_attributes_are_preserved(self):
+        with tempdirs.TemporaryDirectory(prefix='tlx-tempdirs-') as tmp:
+            root = Path(tmp)
+            source = ('#[allow(dead_code)]\n'
+                      '#[cfg(any(test, feature = "x"))]\n'
+                      'mod tests {\n'
+                      '    fn t() { let p = std::env::temp_dir(); }\n'
+                      '}\n')
+            write(root, SRC_FILE, source)
+            self.assertTrue(any('unallowlisted' in problem for problem in problems(root)))
+            write(root, SRC_FILE, source.replace('std::env::temp_dir()', 'tlx_testkit::TempDir::new("scratch")'))
+            self.assertEqual(problems(root), [])
+
     def test_comments_doc_comments_and_literals_are_ignored(self):
         with tempdirs.TemporaryDirectory(prefix='tlx-tempdirs-') as tmp:
             root = Path(tmp)

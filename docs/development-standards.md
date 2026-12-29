@@ -288,7 +288,7 @@ the rule or claim that a proposed mechanism already exists.
 
 - **Rule:** Update comments and documentation with the attached item's current ownership, inputs, strategy and guarantees when behavior or location changes.
 - **Rationale:** Recently moved comments can describe another method, old defaults or nonexistent memoization.
-- **Checked by:** Manual code/claim review, doctests where available and relevant behavior tests; [cli_contract.py](../scripts/cli_contract.py) mechanically refutes one class of stale claim - a documented command or option its owning parser does not accept - and a static link does not prove the rest.
+- **Checked by:** Manual code/claim review, doctests where available and relevant behavior tests; [cli_contract.py](../scripts/cli_contract.py) mechanically refutes one class of stale claim - a documented command or option its owning parser does not accept; [reduction_inventory.py](../scripts/reduction_inventory.py) (called by [doccheck.py](../scripts/doccheck.py)) requires every `crates/tlx-sema/src/optimize/*Certificate.lean` module to be named in `docs/optimization.md` and every user-visible reduction rule literal passed to `AppliedReductionStage::new(...)` or paired in a `candidates` table under `crates/tlx-eval/src/model/optimization*` to appear in `docs/configuration.md` and in at least one of `docs/optimization.md`/`docs/reductions.md`, skipping absent sources or owning docs; [test_doccheck.py](../scripts/tests/test_doccheck.py) exercises both refusals and repairs. A static link or inventory entry does not prove the rest.
 - **Example:** Good: “formatted when requested”; bad: “built on first use” for an uncached closure.
 
 ### DOC-03
@@ -351,7 +351,7 @@ the rule or claim that a proposed mechanism already exists.
 
 - **Rule:** Check every public Markdown entry point and report missing prerequisites, skipped checks and validation limits explicitly.
 - **Rationale:** A link-only pass or omitted contributor page cannot establish all examples or prose are correct.
-- **Checked by:** [doccheck.py](../scripts/doccheck.py) checks public links, references, documented paths and environment names, and `--require-examples` requires parsing complete TLA+ examples. [cli_contract.py](../scripts/cli_contract.py) checks its declared command coverage and reports missing inputs. A link check alone does not verify examples.
+- **Checked by:** [doccheck.py](../scripts/doccheck.py) checks public links, references, documented paths and environment names across public entry points including tracked `proofs/**/*.md`, requires `README.md` in every `proofs/<family>/` containing a `.tla`/`.lean` fixture, runs [reduction_inventory.py](../scripts/reduction_inventory.py)'s certificate and reduction-rule coverage checks, and `--require-examples` requires parsing complete TLA+ examples. [cli_contract.py](../scripts/cli_contract.py) checks its declared command coverage and reports missing inputs. A link check alone does not verify examples; synthetic checkouts without `proofs/`, `crates/tlx-sema/src/optimize`, or the inventory's owning documents skip the corresponding checks.
 - **Example:** Good: report “links checked; module parsing skipped”; bad: “all examples verified” without a binary.
 
 

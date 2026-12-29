@@ -1,11 +1,13 @@
 """Rust lexical spans shared by the source scans (leaf module).
 
 `unsafe_inventory.py` needs to see comments/literals as non-code, and
-`tempdirs.py` needs to blank those spans while preserving offsets and line
-numbers. Both used to carry their own Rust tokenizer; one lexical fix then had
-to be ported to the other (docs/development-standards.md CODE-08). This module
-is the single owner of the token boundaries: a trivial iterator over
-``Token(kind, start, end)`` spans that covers every character exactly once.
+`tempdirs.py` and `reduction_inventory.py` need to blank those spans while
+preserving offsets and line numbers. They used to carry their own Rust
+tokenizer and attributed-item walkers; one lexical fix then had to be ported
+to the other (docs/development-standards.md CODE-08). This module is the single
+owner of the token boundaries and attributed-item spans: a trivial iterator
+over ``Token(kind, start, end)`` spans that covers every character exactly
+once.
 
 It is deliberately a leaf: no imports from the other ``scripts/`` modules.
 """
@@ -32,6 +34,18 @@ class Token(NamedTuple):
     kind: str
     start: int
     end: int
+
+
+class AttributedItem(NamedTuple):
+    """Character spans of one item and its contiguous outer attributes.
+
+    `attributes` holds the `(start, end)` span of each `#[...]` attribute in
+    source order; `item_start` and `item_end` delimit the decorated item, with
+    `item_end` just past its terminating `;` or matched `}`.
+    """
+    attributes: tuple
+    item_start: int
+    item_end: int
 
 
 _RAW_STRING_START = re.compile(r'(?<!\w)(?:br|cr|r)(?P<hashes>#*)"')
@@ -107,3 +121,87 @@ def tokens(source):
                                 end += 1
         yield Token(kind, pos, end)
         pos = end
+
+
+def _matching_token(tokens_, index, opening, closing):
+    depth = 0
+    for pos in range(index, len(tokens_)):
+        kind, text, _, _ = tokens_[pos]
+        if kind != OTHER:
+            continue
+        if text == opening:
+            depth += 1
+        elif text == closing:
+            depth -= 1
+            if depth == 0:
+                return pos
+    return None
+
+
+def _item_end_index(tokens_, start):
+    parens = brackets = 0
+    for pos in range(start, len(tokens_)):
+        kind, text, _, _ = tokens_[pos]
+        if kind != OTHER:
+            continue
+        if text == '(':
+            parens += 1
+        elif text == ')':
+            parens = max(parens - 1, 0)
+        elif text == '[':
+            brackets += 1
+        elif text == ']':
+            brackets = max(brackets - 1, 0)
+        elif parens == 0 and brackets == 0:
+            if text == ';':
+                return pos
+            if text == '{':
+                close = _matching_token(tokens_, pos, '{', '}')
+                if close is None:
+                    return None
+                if (close + 1 < len(tokens_) and tokens_[close + 1][0] == OTHER
+                        and tokens_[close + 1][1] == ';'):
+                    return close + 1
+                return close
+    return None
+
+
+def attributed_items(source):
+    """Yield an :class:`AttributedItem` for every outer-attributed item.
+
+    Stacked attributes are one contiguous block, and punctuation inside later
+    attributes, comments or literals does not start the item body. Item
+    boundaries cover `;` declarations (including array-type semicolons inside
+    brackets) and balanced `{...}` bodies. Scanning continues inside bodies so
+    nested attributed items are yielded too.
+    """
+    toks = [(token.kind, source[token.start:token.end], token.start, token.end)
+            for token in tokens(source)
+            if token.kind not in (LINE_COMMENT, BLOCK_COMMENT)
+            and not (token.kind == OTHER and source[token.start:token.end].isspace())]
+    index = 0
+    while index < len(toks):
+        if not (toks[index][0] == OTHER and toks[index][1] == '#'
+                and index + 1 < len(toks)
+                and toks[index + 1][0] == OTHER and toks[index + 1][1] == '['):
+            index += 1
+            continue
+        attributes = []
+        cursor = index
+        while (cursor + 1 < len(toks)
+               and toks[cursor][0] == OTHER and toks[cursor][1] == '#'
+               and toks[cursor + 1][0] == OTHER and toks[cursor + 1][1] == '['):
+            close = _matching_token(toks, cursor + 1, '[', ']')
+            if close is None:
+                break
+            attributes.append((toks[cursor][2], toks[close][3]))
+            cursor = close + 1
+        if not attributes:
+            index += 1
+            continue
+        if cursor >= len(toks):
+            break
+        end = _item_end_index(toks, cursor)
+        if end is not None:
+            yield AttributedItem(tuple(attributes), toks[cursor][2], toks[end][3])
+        index = cursor

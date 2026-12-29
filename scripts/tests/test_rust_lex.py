@@ -55,6 +55,38 @@ class TokensTest(unittest.TestCase):
         self.assertEqual(source[spans[1].start:spans[1].end], '\n')
         self.assertEqual(unsafe_lines(source), [2])
 
+    def test_attributed_items_cover_stacked_attributes_and_balanced_items(self):
+        source = (
+            '#[allow(dead_code)]\n'
+            '#[cfg(test)]\n'
+            '#[some(flag; {nested})]\n'
+            'mod tests {\n'
+            '    fn helper() { let s = "}"; }\n'
+            '}\n'
+            '#[cfg(feature = "x")]\n'
+            'mod other;\n'
+            '#[cfg(test)]\n'
+            'const WIDTHS: [u8; 2] = [0; 2];\n'
+        )
+        items = list(rust_lex.attributed_items(source))
+        self.assertEqual(len(items), 3)
+        self.assertEqual([source[start:end] for start, end in items[0].attributes],
+                         ['#[allow(dead_code)]', '#[cfg(test)]', '#[some(flag; {nested})]'])
+        self.assertEqual(source[items[0].item_start:items[0].item_end],
+                         'mod tests {\n    fn helper() { let s = "}"; }\n}')
+        self.assertEqual([source[start:end] for start, end in items[1].attributes],
+                         ['#[cfg(feature = "x")]'])
+        self.assertEqual(source[items[1].item_start:items[1].item_end], 'mod other;')
+        self.assertEqual(source[items[2].item_start:items[2].item_end],
+                         'const WIDTHS: [u8; 2] = [0; 2];')
+
+    def test_attributed_items_include_nested_attributed_items(self):
+        source = 'mod outer {\n    #[cfg(test)]\n    fn inner() {}\n}\n'
+        items = list(rust_lex.attributed_items(source))
+        self.assertEqual(len(items), 1)
+        self.assertEqual([source[start:end] for start, end in items[0].attributes], ['#[cfg(test)]'])
+        self.assertEqual(source[items[0].item_start:items[0].item_end], 'fn inner() {}')
+
 
 class StripTest(unittest.TestCase):
     def test_strip_blanks_comments_and_literals_without_moving_offsets(self):

@@ -13,6 +13,7 @@ import doccheck
 SCRIPT = Path(__file__).resolve().parent.parent / "doccheck.py"
 KNOWN = "TLX_" + "KNOWN"
 MISSING = "TLX_" + "NO_SUCH_KNOB"
+BOGUS = "TLX_" + "BOGUS"
 NEW_TOPIC = "docs/" + "new-topic.md"
 
 
@@ -251,6 +252,131 @@ class DoccheckTest(unittest.TestCase):
         bad = run_doccheck(files)
         self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
         self.assertIn(f"README.md:1: unknown variable {MISSING}", bad.stdout)
+
+    def test_proofs_markdown_is_fully_checked_and_repaired(self):
+        cases = [
+            ("[broken](missing.md)\n", "proofs/example/README.md:1: broken link missing.md", "# Example\n"),
+            (f"uses {BOGUS}\n", f"proofs/example/README.md:1: unknown variable {BOGUS}", f"uses {KNOWN}\n"),
+        ]
+        for bad_text, expected, good_text in cases:
+            with self.subTest(expected=expected):
+                files = {"proofs/example/README.md": bad_text}
+                bad = run_doccheck(files)
+                self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+                self.assertIn(expected, bad.stdout)
+                files["proofs/example/README.md"] = good_text
+                good = run_doccheck(files)
+                self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+
+    def test_proof_family_requires_readme_and_repairs(self):
+        cases = [
+            ("proofs/new_family/Spec.tla", "---- MODULE Spec ----\n====\n"),
+            ("proofs/new_lean/Check.lean", "theorem t : True := trivial\n"),
+        ]
+        for fixture, text in cases:
+            family = fixture.split("/")[1]
+            with self.subTest(family=family):
+                files = {fixture: text}
+                bad = run_doccheck(files)
+                self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+                self.assertIn(f"proofs/{family}: missing README.md", bad.stdout)
+                files[f"proofs/{family}/README.md"] = f"# {family}\n"
+                good = run_doccheck(files)
+                self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+
+    def test_certificate_inventory_refuses_missing_and_repairs(self):
+        cert = "crates/tlx-sema/src/optimize/NewRuleCertificate.lean"
+        files = {
+            cert: "theorem t : True := trivial\n",
+            "docs/optimization.md": "# Optimization\n\nExisting coverage.\n",
+        }
+        bad = run_doccheck(files)
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+        self.assertIn(f"docs/optimization.md: missing coverage entry for {cert}", bad.stdout)
+        files["docs/optimization.md"] += "NewRuleCertificate coverage.\n"
+        good = run_doccheck(files)
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+        files["docs/optimization.md"] = "# Optimization\nNewRuleCertificate doccheck: ignore\n"
+        ignored = run_doccheck(files)
+        self.assertEqual(ignored.returncode, 1, ignored.stdout + ignored.stderr)
+        self.assertIn(f"docs/optimization.md: missing coverage entry for {cert}", ignored.stdout)
+
+    def test_reduction_rule_inventory_refuses_missing_and_repairs(self):
+        code = (
+            "fn install() {\n"
+            "    let _ = AppliedReductionStage::new(\"new-rule-projection\", Vec::new(), None, cert);\n"
+            "}\n"
+            "fn candidates() {\n"
+            "    let candidates = std::iter::once_with(|| {\n"
+            "        (\"table-rule-projection\", opt::unobserved_projection())\n"
+            "    });\n"
+            "}\n"
+        )
+        files = {
+            "crates/tlx-eval/src/model/optimization.rs": code,
+            "docs/configuration.md": "# Configuration\n",
+            "docs/optimization.md": "# Optimization\n",
+            "docs/reductions.md": "# Reductions\n",
+        }
+        bad = run_doccheck(files)
+        self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
+        self.assertIn("docs/configuration.md: missing reduction rule new-rule-projection", bad.stdout)
+        self.assertIn("docs/configuration.md: missing reduction rule table-rule-projection", bad.stdout)
+        self.assertIn("missing reduction rule new-rule-projection (not in docs/optimization.md or docs/reductions.md)",
+                      bad.stdout)
+        files["docs/configuration.md"] = (
+            "# Configuration\n\n`new-rule-projection` and `table-rule-projection`.\n"
+        )
+        files["docs/optimization.md"] = "# Optimization\n\n`new-rule-projection`.\n"
+        files["docs/reductions.md"] = "# Reductions\n\n`table-rule-projection`.\n"
+        good = run_doccheck(files)
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+
+    def test_reduction_inventory_ignores_comments_and_cfg_test_blocks(self):
+        files = {
+            "crates/tlx-eval/src/model/optimization.rs": (
+                "// AppliedReductionStage::new(\"comment-rule-projection\", x)\n"
+                "/* (\"comment-table-projection\", opt::x()) */\n"
+                "#[allow(dead_code)]\n"
+                "#[cfg(test)]\n"
+                "#[some(flag; {nested})]\n"
+                "mod tests {\n"
+                "    fn helper() {\n"
+                "        let _ = AppliedReductionStage::new(\"test-rule-projection\", x);\n"
+                "        let candidates = vec![(\"test-table-projection\", opt::x())];\n"
+                "    }\n"
+                "}\n"
+            ),
+            "docs/configuration.md": "# Configuration\n",
+            "docs/optimization.md": "# Optimization\n",
+            "docs/reductions.md": "# Reductions\n",
+        }
+        good = run_doccheck(files)
+        self.assertEqual(good.returncode, 0, good.stdout + good.stderr)
+        cert_only = {"crates/tlx-sema/src/optimize/NewRuleCertificate.lean": "theorem t : True := trivial\n"}
+        no_doc = run_doccheck(cert_only)
+        self.assertEqual(no_doc.returncode, 0, no_doc.stdout + no_doc.stderr)
+
+    def test_reduction_inventory_requires_all_three_owning_docs(self):
+        files = {
+            "crates/tlx-eval/src/model/optimization.rs": (
+                "fn install() {\n"
+                "    let _ = AppliedReductionStage::new(\"new-rule-projection\", x);\n"
+                "}\n"
+            ),
+            "docs/configuration.md": "# Configuration\n",
+            "docs/optimization.md": "# Optimization\n",
+            "docs/reductions.md": "# Reductions\n",
+        }
+        control = run_doccheck(files)
+        self.assertEqual(control.returncode, 1, control.stdout + control.stderr)
+        self.assertIn("missing reduction rule new-rule-projection", control.stdout)
+        for missing in ("docs/configuration.md", "docs/optimization.md", "docs/reductions.md"):
+            with self.subTest(missing=missing):
+                partial = {name: text for name, text in files.items() if name != missing}
+                skipped = run_doccheck(partial)
+                self.assertEqual(skipped.returncode, 0, skipped.stdout + skipped.stderr)
+                self.assertNotIn("missing reduction rule", skipped.stdout)
 
     def test_check_library_does_not_change_cwd(self):
         original = os.getcwd()
