@@ -2,10 +2,11 @@
 //! projections (and with `OrbitQuotient` via `sym.rs`) using
 //! `TlxOptimization.compose` and `TlxOptimization.composeConstrained`.
 
+mod bridge;
 mod emit;
 pub(in crate::optimize::phase) mod sym;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use tlx_front::cfg::Config;
@@ -17,17 +18,17 @@ use super::{
     derived::{analyze_derived, plan_eliminates_compound_slot, rewrite_after_derived, CoreCoord, DerivedPlan},
     domain::{Domain, Domains},
     erasure::{
-        constrained_observations_total, emit::Emitter as ErasureEmitter, plan_erasure_on_branches, record_fields::simplify_pure_const_with,
-        rewrite_after_erasure, ErasurePlan,
+        constrained_observations_total, emit::Emitter as ErasureEmitter, plan_erasure_on_branches, rewrite_after_erasure, ErasurePlan,
     },
     liveness::{
         control_candidates, derive_analysis,
         lean::{prepare_field_stage, PreparedFieldStage},
         Analysis,
     },
+    simplify_pure_const_with,
     sym_norm::SymNormalizer,
     sym_totality::{collect_const_info, TotalityChecker},
-    variable, Branch, CheckSpec, FieldProjection, ProofCertKind, ProofCertificate,
+    variable, Branch, CheckSpec, FieldProjection, OpenCert, ProofCertKind, ProofCertificate,
 };
 
 /// Result of the sequential `DerivedState -> Erasure -> PhaseField` planner,
@@ -429,6 +430,126 @@ fn run_erasure_and_field_stages(
     (erasure_plan, field_res)
 }
 
+/// Decide whether to retain Stage 1 (`DerivedState`) or fall back to running
+/// `Erasure -> PhaseField` directly on `state0`.
+///
+/// Standalone `DerivedState` only installs when eliminating at least one
+/// state-dependent compound/heap-allocated slot. When composed with
+/// `Erasure`/`PhaseField`, drops `DerivedState` if:
+/// 1. it would eliminate every remaining state variable (empty `VIEW` tuple), or
+/// 2. it contains no state-dependent compound slot and does not strictly unlock
+///    more downstream `Erasure`/`PhaseField` slots than running on `state0`
+///    without `DerivedState`.
+#[allow(clippy::too_many_arguments)]
+fn resolve_derived_stage_retention(
+    program: &Program,
+    cfg: &Config,
+    state0: &ResidualStageState,
+    const_info: &BTreeMap<ConstId, super::sym_totality::ConstInfo<'_>>,
+    totality0: &TotalityChecker<'_>,
+    opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
+    avoid_keys: &BTreeSet<Arc<str>>,
+    avoid_ints: &BTreeSet<i32>,
+    init_span: Span,
+    next_span: Span,
+    derived_plan: &mut Option<DerivedPlan>,
+    state1: &mut ResidualStageState,
+    erasure_plan: &mut Option<ErasurePlan>,
+    field_res: &mut Option<FieldStageResult>,
+) -> bool {
+    let Some(dp) = derived_plan.as_ref() else {
+        return true;
+    };
+    let active_count = 1 + usize::from(erasure_plan.is_some()) + usize::from(field_res.is_some());
+    let orig_domains = Domains::infer(program, cfg, &state0.init, &state0.steps);
+    let compound_derived = plan_eliminates_compound_slot(dp, orig_domains.as_ref());
+    let empty_view = active_count > 1 && {
+        let field_view_ref = field_res.as_ref().map(|(_, m, ls)| (m, ls.as_slice()));
+        build_composed_view_parts(program, derived_plan.as_ref(), erasure_plan.as_ref(), field_view_ref, init_span)
+            .retained_order
+            .is_empty()
+    };
+    let run_fallback = || {
+        run_erasure_and_field_stages(
+            program,
+            cfg,
+            state0,
+            const_info,
+            None,
+            totality0,
+            opaque_vars,
+            avoid_keys,
+            avoid_ints,
+            init_span,
+            next_span,
+        )
+    };
+    let fallback_opt = if (active_count == 1 && !compound_derived) || empty_view {
+        Some(run_fallback())
+    } else if active_count > 1 && !compound_derived {
+        let (fb_ep, fb_field) = run_fallback();
+        (downstream_slot_count(erasure_plan.as_ref(), field_res.as_ref()) <= downstream_slot_count(fb_ep.as_ref(), fb_field.as_ref()))
+            .then_some((fb_ep, fb_field))
+    } else {
+        None
+    };
+    if let Some((fb_ep, fb_field)) = fallback_opt {
+        *derived_plan = None;
+        *state1 = state0.clone();
+        *erasure_plan = fb_ep;
+        *field_res = fb_field;
+        return erasure_plan.is_some() || field_res.is_some();
+    }
+    true
+}
+
+/// Emit either a single-stage certificate (`DerivedState`, `Erasure`, or
+/// `PhaseField`) or a composed `GeneratedSequentialProjection` certificate.
+#[allow(clippy::too_many_arguments)]
+fn emit_single_or_composed_open_cert(
+    program: &Program,
+    state0: &ResidualStageState,
+    state1: &ResidualStageState,
+    derived_plan: Option<&DerivedPlan>,
+    erasure_plan: Option<&ErasurePlan>,
+    field_res: Option<&FieldStageResult>,
+    opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
+    constrained: bool,
+) -> Option<(ProofCertKind, OpenCert)> {
+    let active_count = usize::from(derived_plan.is_some()) + usize::from(erasure_plan.is_some()) + usize::from(field_res.is_some());
+    let spec0 = state0.spec.as_spec();
+    let spec1 = state1.spec.as_spec();
+    if active_count == 1 {
+        if let Some(dp) = derived_plan {
+            let open = super::derived::emit::emit_standalone(program, dp, &state0.init, &state0.steps, spec0)?;
+            Some((ProofCertKind::DerivedState, open))
+        } else if let Some(ep) = erasure_plan {
+            let eff_spec = CheckSpec { invariants: &ep.discharged_invs, ..spec1 };
+            let mut em = ErasureEmitter::new(program, &ep.omitted_whole, &ep.partial, &ep.schemas, opaque_vars);
+            let open = em.emit(&state1.init, &state1.steps, eff_spec)?;
+            Some((ProofCertKind::Erasure, open))
+        } else {
+            let (prep, _, _) = field_res?;
+            let mut out = String::from(include_str!("../../FieldCertificate.lean"));
+            out.push_str("\nnamespace TlxOptimization.GeneratedField\nopen TlxOptimization FieldRule\nnoncomputable section\nset_option linter.unusedVariables false\nset_option maxRecDepth 10000\nset_option maxHeartbeats 0\nattribute [local instance] Classical.propDecidable\n");
+            out.push_str(&prep.body);
+            Some((ProofCertKind::PhaseField, OpenCert::standard(out, "GeneratedField", "State C Key Phase Field V", prep.constrained)))
+        }
+    } else if let Some(dp) = derived_plan {
+        let erasure_arg = erasure_plan
+            .map(|ep| (ep, state1.init.as_slice(), state1.steps.as_slice(), CheckSpec { invariants: &ep.discharged_invs, ..spec1 }));
+        let field_arg = field_res.map(|(p, _, _)| p);
+        let open = emit::emit_derived_composed(program, dp, erasure_arg, opaque_vars, field_arg, constrained)?;
+        Some((ProofCertKind::SequentialProjection, open))
+    } else {
+        // Erasure + PhaseField
+        let ep = erasure_plan?;
+        let (prep, _, _) = field_res?;
+        let open = emit::emit_erasure_field(program, ep, &state1.init, &state1.steps, opaque_vars, prep)?;
+        Some((ProofCertKind::SequentialProjection, open))
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn sequential_projection_with_spec_avoiding_keys(
     program: &Program,
@@ -463,12 +584,8 @@ pub fn sequential_projection_with_spec_avoiding_keys(
     }
 
     let state0 = ResidualStageState { init: initial0, steps: steps0, step_pos: step_pos0, spec: norm, excluded: BTreeSet::new() };
-
-    // Stage 1: DerivedState
     let (mut derived_plan, mut state1) =
         run_derived_stage(program, &state0, &const_info, expand.opaque_vars_cache(), &totality0, avoid_keys);
-
-    // Stages 2 & 3: Erasure -> PhaseField on residual `state1`.
     let (mut erasure_plan, mut field_res) = run_erasure_and_field_stages(
         program,
         cfg,
@@ -482,118 +599,43 @@ pub fn sequential_projection_with_spec_avoiding_keys(
         init.span,
         next.span,
     );
-
-    let mut has_derived = derived_plan.is_some();
-    let mut active_count = usize::from(has_derived) + usize::from(erasure_plan.is_some()) + usize::from(field_res.is_some());
-    if active_count == 0 {
+    if derived_plan.is_none() && erasure_plan.is_none() && field_res.is_none() {
         return None;
     }
-
-    // Standalone DerivedState only installs when eliminating at least one
-    // state-dependent compound/heap-allocated slot. When composed with
-    // Erasure/PhaseField, drop DerivedState if:
-    //  1. it would eliminate every remaining state variable (empty VIEW tuple), or
-    //  2. it contains no state-dependent compound slot and does not strictly
-    //     unlock more downstream Erasure/PhaseField slots than running on `state0`
-    //     without DerivedState (so unchanged constant variables do not replace
-    //     plain Erasure or PhaseField with a composed rule).
-    if has_derived {
-        let dp = derived_plan.as_ref()?;
-        let orig_domains = Domains::infer(program, cfg, &state0.init, &state0.steps);
-        let compound_derived = plan_eliminates_compound_slot(dp, orig_domains.as_ref());
-        let empty_view = active_count > 1 && {
-            let field_view_ref = field_res.as_ref().map(|(_, m, ls)| (m, ls.as_slice()));
-            build_composed_view_parts(program, derived_plan.as_ref(), erasure_plan.as_ref(), field_view_ref, init.span)
-                .retained_order
-                .is_empty()
-        };
-        let fallback_opt = if (active_count == 1 && !compound_derived) || empty_view {
-            Some(run_erasure_and_field_stages(
-                program,
-                cfg,
-                &state0,
-                &const_info,
-                None,
-                &totality0,
-                expand.opaque_vars_cache(),
-                avoid_keys,
-                avoid_ints,
-                init.span,
-                next.span,
-            ))
-        } else if active_count > 1 && !compound_derived {
-            let (fb_ep, fb_field) = run_erasure_and_field_stages(
-                program,
-                cfg,
-                &state0,
-                &const_info,
-                None,
-                &totality0,
-                expand.opaque_vars_cache(),
-                avoid_keys,
-                avoid_ints,
-                init.span,
-                next.span,
-            );
-            (downstream_slot_count(erasure_plan.as_ref(), field_res.as_ref()) <= downstream_slot_count(fb_ep.as_ref(), fb_field.as_ref()))
-                .then_some((fb_ep, fb_field))
-        } else {
-            None
-        };
-        if let Some((fb_ep, fb_field)) = fallback_opt {
-            derived_plan = None;
-            has_derived = false;
-            state1 = state0.clone();
-            erasure_plan = fb_ep;
-            field_res = fb_field;
-            active_count = usize::from(erasure_plan.is_some()) + usize::from(field_res.is_some());
-            if active_count == 0 {
-                return None;
-            }
-        }
+    if !resolve_derived_stage_retention(
+        program,
+        cfg,
+        &state0,
+        &const_info,
+        &totality0,
+        expand.opaque_vars_cache(),
+        avoid_keys,
+        avoid_ints,
+        init.span,
+        next.span,
+        &mut derived_plan,
+        &mut state1,
+        &mut erasure_plan,
+        &mut field_res,
+    ) {
+        return None;
     }
-    let has_erasure = erasure_plan.is_some();
-    let has_field = field_res.is_some();
-    let spec0 = state0.spec.as_spec();
-    let spec1 = state1.spec.as_spec();
 
     let field_view_ref = field_res.as_ref().map(|(_, m, ls)| (m, ls.as_slice()));
     let parts = build_composed_view_parts(program, derived_plan.as_ref(), erasure_plan.as_ref(), field_view_ref, init.span);
     if parts.retained_order.is_empty() {
         return None;
     }
-
-    let (cert_kind, open) = if active_count == 1 {
-        if let Some(ref dp) = derived_plan {
-            let open = super::derived::emit::emit_standalone(program, dp, &state0.init, &state0.steps, spec0)?;
-            (ProofCertKind::DerivedState, open)
-        } else if let Some(ref ep) = erasure_plan {
-            let eff_spec = CheckSpec { invariants: &ep.discharged_invs, ..spec1 };
-            let mut em = ErasureEmitter::new(program, &ep.omitted_whole, &ep.partial, &ep.schemas, expand.opaque_vars_cache());
-            let open = em.emit(&state1.init, &state1.steps, eff_spec)?;
-            (ProofCertKind::Erasure, open)
-        } else {
-            let (prep, _, _) = field_res.as_ref()?;
-            let mut out = String::from(include_str!("../../FieldCertificate.lean"));
-            out.push_str("\nnamespace TlxOptimization.GeneratedField\nopen TlxOptimization FieldRule\nnoncomputable section\nset_option linter.unusedVariables false\nset_option maxRecDepth 10000\nset_option maxHeartbeats 0\nattribute [local instance] Classical.propDecidable\n");
-            out.push_str(&prep.body);
-            (ProofCertKind::PhaseField, super::OpenCert::standard(out, "GeneratedField", "State C Key Phase Field V", prep.constrained))
-        }
-    } else if let Some(ref dp) = derived_plan {
-        let erasure_arg = erasure_plan
-            .as_ref()
-            .map(|ep| (ep, state1.init.as_slice(), state1.steps.as_slice(), CheckSpec { invariants: &ep.discharged_invs, ..spec1 }));
-        let field_arg = field_res.as_ref().map(|(p, _, _)| p);
-        let open = emit::emit_derived_composed(program, dp, erasure_arg, expand.opaque_vars_cache(), field_arg, spec.is_constrained())?;
-        (ProofCertKind::SequentialProjection, open)
-    } else {
-        // Erasure + PhaseField
-        let ep = erasure_plan.as_ref()?;
-        let (prep, _, _) = field_res.as_ref()?;
-        let open = emit::emit_erasure_field(program, ep, &state1.init, &state1.steps, expand.opaque_vars_cache(), prep)?;
-        (ProofCertKind::SequentialProjection, open)
-    };
-
+    let (cert_kind, open) = emit_single_or_composed_open_cert(
+        program,
+        &state0,
+        &state1,
+        derived_plan.as_ref(),
+        erasure_plan.as_ref(),
+        field_res.as_ref(),
+        expand.opaque_vars_cache(),
+        spec.is_constrained(),
+    )?;
     let certificate = expand.attach_const_subst(open)?;
     Some(SequentialProjectionResult {
         projection: FieldProjection {
@@ -603,9 +645,9 @@ pub fn sequential_projection_with_spec_avoiding_keys(
             ordered: None,
             mathematical_counter_arithmetic: false,
         },
-        has_derived,
-        has_erasure,
-        has_field,
+        has_derived: derived_plan.is_some(),
+        has_erasure: erasure_plan.is_some(),
+        has_field: field_res.is_some(),
     })
 }
 
@@ -744,5 +786,95 @@ Inv == \A s \in Server : state[s] = "BUSY" => payload[s] \in {0, 1}
         .expect("Erasure + PhaseField + Symmetry should certify");
         assert_eq!(sym1.kind, ProofCertKind::SequentialSymmetry);
         verify_lean_if_available(&sym1.certificate, "ef-seq-sym");
+    }
+
+    #[test]
+    fn derived_planner_folds_leading_identities_before_short_circuit_and_refuses_partial_prefix() {
+        let and_spec = r#"---- MODULE Compose ----
+VARIABLES a, b, c, cache
+Init == a = TRUE /\ b = FALSE /\ c \in {TRUE, FALSE} /\ cache = <<FALSE>>
+Next == a' = ~a /\ b' = ~b /\ c' = ~c /\ cache' = <<a' /\ b' /\ c'>>
+Inv == cache = <<a /\ b /\ c>>
+===="#;
+        let (_d1, p1, c1, i1, n1, inv1) = load_spec(and_spec, "");
+        let res_and = sequential_projection_with_spec_avoiding_keys(
+            &p1,
+            &c1,
+            &i1,
+            &n1,
+            CheckSpec::invariants_only(&inv1),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+        .expect("AND with leading TRUE before FALSE should select derived-state-projection");
+        assert!(res_and.has_derived && !res_and.has_erasure && !res_and.has_field);
+        assert_eq!(res_and.rule_name(), "derived-state-projection");
+
+        let or_spec = r#"---- MODULE Compose ----
+VARIABLES a, b, c, cache
+Init == a = FALSE /\ b = TRUE /\ c \in {TRUE, FALSE} /\ cache = <<TRUE>>
+Next == a' = ~a /\ b' = ~b /\ c' = ~c /\ cache' = <<a' \/ b' \/ c'>>
+Inv == cache = <<a \/ b \/ c>>
+===="#;
+        let (_d2, p2, c2, i2, n2, inv2) = load_spec(or_spec, "");
+        let res_or = sequential_projection_with_spec_avoiding_keys(
+            &p2,
+            &c2,
+            &i2,
+            &n2,
+            CheckSpec::invariants_only(&inv2),
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+        .expect("OR with leading FALSE before TRUE should select derived-state-projection");
+        assert!(res_or.has_derived && !res_or.has_erasure && !res_or.has_field);
+        assert_eq!(res_or.rule_name(), "derived-state-projection");
+
+        // Partial-prefix refusal controls: a potentially partial operand (`m[x]` where
+        // `x = 0` is out of domain `{1}`) preceding `FALSE` / `TRUE` must NOT be
+        // short-circuited away, so `derived-state-projection` must decline.
+        let and_partial = r#"---- MODULE Compose ----
+EXTENDS Naturals
+VARIABLES a, b, x, m, cache
+Init == a = TRUE /\ b = FALSE /\ x \in {0, 1} /\ m \in {[k \in {1} |-> TRUE], [k \in {1} |-> FALSE]} /\ cache = <<FALSE>>
+Next == a' = ~a /\ b' = ~b /\ x' = 1 - x /\ m' = [k \in {1} |-> ~m[1]] /\ cache' = <<a' /\ m'[x'] /\ b'>>
+Inv == cache = <<a /\ m[x] /\ b>>
+===="#;
+        let (_d3, p3, c3, i3, n3, inv3) = load_spec(and_partial, "");
+        assert!(
+            sequential_projection_with_spec_avoiding_keys(
+                &p3,
+                &c3,
+                &i3,
+                &n3,
+                CheckSpec::invariants_only(&inv3),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            )
+            .is_none(),
+            "AND with partial operand before FALSE must not short-circuit or derive cache"
+        );
+
+        let or_partial = r#"---- MODULE Compose ----
+EXTENDS Naturals
+VARIABLES a, b, x, m, cache
+Init == a = FALSE /\ b = TRUE /\ x \in {0, 1} /\ m \in {[k \in {1} |-> TRUE], [k \in {1} |-> FALSE]} /\ cache = <<TRUE>>
+Next == a' = ~a /\ b' = ~b /\ x' = 1 - x /\ m' = [k \in {1} |-> ~m[1]] /\ cache' = <<a' \/ m'[x'] \/ b'>>
+Inv == cache = <<a \/ m[x] \/ b>>
+===="#;
+        let (_d4, p4, c4, i4, n4, inv4) = load_spec(or_partial, "");
+        assert!(
+            sequential_projection_with_spec_avoiding_keys(
+                &p4,
+                &c4,
+                &i4,
+                &n4,
+                CheckSpec::invariants_only(&inv4),
+                &BTreeSet::new(),
+                &BTreeSet::new(),
+            )
+            .is_none(),
+            "OR with partial operand before TRUE must not short-circuit or derive cache"
+        );
     }
 }

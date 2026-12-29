@@ -24,7 +24,7 @@ use crate::{hir::*, Program};
 use super::{
     branches_with_if,
     domain::Domains,
-    erasure::record_fields::simplify_pure_const_with,
+    simplify_pure_const_with,
     sym_norm::SymNormalizer,
     sym_totality::{collect_const_info, TotalityChecker},
     CheckSpec, FieldProjection, ProofCertKind, ProofCertificate,

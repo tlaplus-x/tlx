@@ -199,19 +199,83 @@ fn write_derived_step_tables(out: &mut String, plan: &DerivedPlan, prefix: &str,
     out.push_str("  | _, _ => .recomputeAll\n");
 }
 
-/// Emit a standalone `GeneratedDerivedState` certificate instantiating
-/// `DerivedStateCertificate.lean` over `PipelineCertificate.lean` and `Rules.lean`.
-pub(in crate::optimize::phase) fn emit_standalone(
-    program: &Program,
-    plan: &DerivedPlan,
-    initial: &[Branch],
-    steps: &[Branch],
-    spec: CheckSpec<'_>,
-) -> Option<OpenCert> {
-    if plan.is_empty() || initial.is_empty() || steps.is_empty() {
-        return None;
+const STANDALONE_BASE_DECLS: &str = "\
+def rawBefore := (model sem).concrete
+def rawAfter := (model sem).reduced
+def rawProject := (model sem).project
+def before := reachableSystem (rawBefore sem)
+def after := reachableSystem (rawAfter sem)
+def project := (model sem).reachProject
+theorem reconstruct_project_of_valid {s : (model sem).DState} (hv : (model sem).valid s) :
+  (model sem).reconstruct (rawProject sem s) = s :=
+  (model sem).reconstruct_project_of_valid hv
+theorem project_reconstruct (c : CoreState) :
+  rawProject sem ((model sem).reconstruct c) = c :=
+  (model sem).project_reconstruct c
+theorem certificate : Certificate (before sem) (after sem) (project sem) :=
+  (model sem).certificate
+theorem optimization_correct :
+  (∀ s, Reachable (rawBefore sem) s → (rawBefore sem).safe s) ↔
+  (∀ a, Reachable (rawAfter sem) a → (rawAfter sem).safe a) :=
+  (model sem).optimization_correct
+theorem specification_correct :
+  (∀ s, Reachable (withStuttering (rawBefore sem)) s → (rawBefore sem).safe s) ↔
+  (∀ a, Reachable (withStuttering (rawAfter sem)) a → (rawAfter sem).safe a) :=
+  (model sem).specification_correct
+theorem counterexample_lifts {a} (ha : Reachable (rawAfter sem) a) (bad : ¬ (rawAfter sem).safe a) :
+  ∃ s, Reachable (rawBefore sem) s ∧ rawProject sem s = a ∧ ¬ (rawBefore sem).safe s :=
+  (model sem).counterexample_lifts ha bad
+theorem deadlock_preserved (s : {x // Reachable (rawBefore sem) x}) :
+  (¬ ∃ t, (rawBefore sem).next s.val t) ↔ (¬ ∃ a, (rawAfter sem).next (rawProject sem s.val) a) :=
+  (model sem).deadlock_preserved s
+";
+
+const STANDALONE_CONSTRAINED_DECLS: &str = "\
+def rawConstrainedBefore := (model sem).constrainedConcrete
+def rawConstrainedAfter := (model sem).constrainedReduced
+def constrainedBefore := reachableConstrainedSystem (rawConstrainedBefore sem)
+def constrainedAfter := reachableConstrainedSystem (rawConstrainedAfter sem)
+theorem constrained_certificate :
+  ConstrainedCertificate (constrainedBefore sem) (constrainedAfter sem) (project sem) :=
+  (model sem).constrained_certificate
+theorem constrained_optimization_correct :
+  ConstrainedSafe (rawConstrainedBefore sem) ↔ ConstrainedSafe (rawConstrainedAfter sem) :=
+  (model sem).constrained_optimization_correct
+theorem constrained_init_counterexample_lifts {a}
+  (ha : (rawConstrainedAfter sem).initial a)
+  (bad : ¬ ((rawConstrainedAfter sem).safe a ∧ (rawConstrainedAfter sem).initSafe a)) :
+  ∃ s, (rawConstrainedBefore sem).initial s ∧ rawProject sem s = a ∧
+    ¬ ((rawConstrainedBefore sem).safe s ∧ (rawConstrainedBefore sem).initSafe s) :=
+  (model sem).constrained_init_counterexample_lifts ha bad
+theorem constrained_step_counterexample_lifts {a b}
+  (ha : AdmittedReachable (rawConstrainedAfter sem) a)
+  (hab : (rawConstrainedAfter sem).next a b)
+  (bad : ¬ ((rawConstrainedAfter sem).safe b ∧ (rawConstrainedAfter sem).actionSafe a b)) :
+  ∃ s t, AdmittedReachable (rawConstrainedBefore sem) s ∧ (rawConstrainedBefore sem).next s t ∧
+    rawProject sem s = a ∧ rawProject sem t = b ∧
+    ¬ ((rawConstrainedBefore sem).safe t ∧ (rawConstrainedBefore sem).actionSafe s t) :=
+  (model sem).constrained_step_counterexample_lifts ha hab bad
+theorem admitted_deadlock_preserved :
+  (∃ s, AdmittedReachable (rawConstrainedBefore sem) s ∧ ¬ ∃ t, (rawConstrainedBefore sem).next s t) ↔
+  (∃ a, AdmittedReachable (rawConstrainedAfter sem) a ∧ ¬ ∃ b, (rawConstrainedAfter sem).next a b) :=
+  (model sem).admitted_deadlock_preserved
+";
+
+struct StandaloneDerivedAtoms {
+    init_branches: Vec<String>,
+    step_branches: Vec<String>,
+    invariants: Vec<String>,
+}
+
+fn lower_standalone_derived_atoms(initial: &[Branch], steps: &[Branch], spec: CheckSpec<'_>) -> StandaloneDerivedAtoms {
+    StandaloneDerivedAtoms {
+        init_branches: initial.iter().map(|b| literal(&format!("bounds: {:#?}\nterms: {:#?}", b.bounds, b.terms))).collect(),
+        step_branches: steps.iter().map(|b| literal(&format!("bounds: {:#?}\nterms: {:#?}", b.bounds, b.terms))).collect(),
+        invariants: spec.invariants.iter().map(|e| literal(&format!("{e:#?}"))).collect(),
     }
-    let constrained = spec.is_constrained();
+}
+
+fn render_standalone_derived_lean(program: &Program, plan: &DerivedPlan, atoms: &StandaloneDerivedAtoms, constrained: bool) -> OpenCert {
     let mut out = String::from(include_str!("../../PipelineCertificate.lean"));
     out.push_str(include_str!("../../DerivedStateCertificate.lean"));
     out.push_str(
@@ -222,18 +286,17 @@ pub(in crate::optimize::phase) fn emit_standalone(
          set_option maxRecDepth 20000\n",
     );
 
-    let identity_map: Vec<usize> = (0..steps.len()).collect();
-    write_derived_spec_tables(&mut out, program, plan, "", initial.len(), &identity_map);
+    let identity_map: Vec<usize> = (0..atoms.step_branches.len()).collect();
+    write_derived_spec_tables(&mut out, program, plan, "", atoms.init_branches.len(), &identity_map);
 
-    // Record HIR metadata for every branch and observation.
-    for (i, b) in initial.iter().enumerate() {
-        writeln!(out, "def initBranch{i}HIR : String := {}", literal(&format!("bounds: {:#?}\nterms: {:#?}", b.bounds, b.terms))).unwrap();
+    for (i, lit) in atoms.init_branches.iter().enumerate() {
+        writeln!(out, "def initBranch{i}HIR : String := {lit}").unwrap();
     }
-    for (i, b) in steps.iter().enumerate() {
-        writeln!(out, "def stepBranch{i}HIR : String := {}", literal(&format!("bounds: {:#?}\nterms: {:#?}", b.bounds, b.terms))).unwrap();
+    for (i, lit) in atoms.step_branches.iter().enumerate() {
+        writeln!(out, "def stepBranch{i}HIR : String := {lit}").unwrap();
     }
-    for (i, e) in spec.invariants.iter().enumerate() {
-        writeln!(out, "def inv{i}HIR : String := {}", literal(&format!("{e:#?}"))).unwrap();
+    for (i, lit) in atoms.invariants.iter().enumerate() {
+        writeln!(out, "def inv{i}HIR : String := {lit}").unwrap();
     }
 
     out.push_str(
@@ -297,69 +360,27 @@ pub(in crate::optimize::phase) fn emit_standalone(
         );
     }
 
-    let decls = "def rawBefore := (model sem).concrete\n\
-                 def rawAfter := (model sem).reduced\n\
-                 def rawProject := (model sem).project\n\
-                 def before := reachableSystem (rawBefore sem)\n\
-                 def after := reachableSystem (rawAfter sem)\n\
-                 def project := (model sem).reachProject\n\
-                 theorem reconstruct_project_of_valid {s : (model sem).DState} (hv : (model sem).valid s) :\n\
-                 \x20 (model sem).reconstruct (rawProject sem s) = s :=\n\
-                 \x20 (model sem).reconstruct_project_of_valid hv\n\
-                 theorem project_reconstruct (c : CoreState) :\n\
-                 \x20 rawProject sem ((model sem).reconstruct c) = c :=\n\
-                 \x20 (model sem).project_reconstruct c\n\
-                 theorem certificate : Certificate (before sem) (after sem) (project sem) :=\n\
-                 \x20 (model sem).certificate\n\
-                 theorem optimization_correct :\n\
-                 \x20 (∀ s, Reachable (rawBefore sem) s → (rawBefore sem).safe s) ↔\n\
-                 \x20 (∀ a, Reachable (rawAfter sem) a → (rawAfter sem).safe a) :=\n\
-                 \x20 (model sem).optimization_correct\n\
-                 theorem specification_correct :\n\
-                 \x20 (∀ s, Reachable (withStuttering (rawBefore sem)) s → (rawBefore sem).safe s) ↔\n\
-                 \x20 (∀ a, Reachable (withStuttering (rawAfter sem)) a → (rawAfter sem).safe a) :=\n\
-                 \x20 (model sem).specification_correct\n\
-                 theorem counterexample_lifts {a} (ha : Reachable (rawAfter sem) a) (bad : ¬ (rawAfter sem).safe a) :\n\
-                 \x20 ∃ s, Reachable (rawBefore sem) s ∧ rawProject sem s = a ∧ ¬ (rawBefore sem).safe s :=\n\
-                 \x20 (model sem).counterexample_lifts ha bad\n\
-                 theorem deadlock_preserved (s : {x // Reachable (rawBefore sem) x}) :\n\
-                 \x20 (¬ ∃ t, (rawBefore sem).next s.val t) ↔ (¬ ∃ a, (rawAfter sem).next (rawProject sem s.val) a) :=\n\
-                 \x20 (model sem).deadlock_preserved s\n";
-
-    let mut extra_decls = decls.to_owned();
+    let mut extra_decls = STANDALONE_BASE_DECLS.to_owned();
     let mut extra_axioms: Vec<&'static str> = vec!["reconstruct_project_of_valid", "project_reconstruct"];
     if constrained {
-        extra_decls.push_str(
-            "def rawConstrainedBefore := (model sem).constrainedConcrete\n\
-             def rawConstrainedAfter := (model sem).constrainedReduced\n\
-             def constrainedBefore := reachableConstrainedSystem (rawConstrainedBefore sem)\n\
-             def constrainedAfter := reachableConstrainedSystem (rawConstrainedAfter sem)\n\
-             theorem constrained_certificate :\n\
-             \x20 ConstrainedCertificate (constrainedBefore sem) (constrainedAfter sem) (project sem) :=\n\
-             \x20 (model sem).constrained_certificate\n\
-             theorem constrained_optimization_correct :\n\
-             \x20 ConstrainedSafe (rawConstrainedBefore sem) ↔ ConstrainedSafe (rawConstrainedAfter sem) :=\n\
-             \x20 (model sem).constrained_optimization_correct\n\
-             theorem constrained_init_counterexample_lifts {a}\n\
-             \x20 (ha : (rawConstrainedAfter sem).initial a)\n\
-             \x20 (bad : ¬ ((rawConstrainedAfter sem).safe a ∧ (rawConstrainedAfter sem).initSafe a)) :\n\
-             \x20 ∃ s, (rawConstrainedBefore sem).initial s ∧ rawProject sem s = a ∧\n\
-             \x20   ¬ ((rawConstrainedBefore sem).safe s ∧ (rawConstrainedBefore sem).initSafe s) :=\n\
-             \x20 (model sem).constrained_init_counterexample_lifts ha bad\n\
-             theorem constrained_step_counterexample_lifts {a b}\n\
-             \x20 (ha : AdmittedReachable (rawConstrainedAfter sem) a)\n\
-             \x20 (hab : (rawConstrainedAfter sem).next a b)\n\
-             \x20 (bad : ¬ ((rawConstrainedAfter sem).safe b ∧ (rawConstrainedAfter sem).actionSafe a b)) :\n\
-             \x20 ∃ s t, AdmittedReachable (rawConstrainedBefore sem) s ∧ (rawConstrainedBefore sem).next s t ∧\n\
-             \x20   rawProject sem s = a ∧ rawProject sem t = b ∧\n\
-             \x20   ¬ ((rawConstrainedBefore sem).safe t ∧ (rawConstrainedBefore sem).actionSafe s t) :=\n\
-             \x20 (model sem).constrained_step_counterexample_lifts ha hab bad\n\
-             theorem admitted_deadlock_preserved :\n\
-             \x20 (∃ s, AdmittedReachable (rawConstrainedBefore sem) s ∧ ¬ ∃ t, (rawConstrainedBefore sem).next s t) ↔\n\
-             \x20 (∃ a, AdmittedReachable (rawConstrainedAfter sem) a ∧ ¬ ∃ b, (rawConstrainedAfter sem).next a b) :=\n\
-             \x20 (model sem).admitted_deadlock_preserved\n",
-        );
+        extra_decls.push_str(STANDALONE_CONSTRAINED_DECLS);
         extra_axioms.extend(super::super::cert::CONSTRAINED_AXIOMS);
     }
-    Some(OpenCert::derived(out, &extra_decls, &extra_axioms, "GeneratedDerivedState", constrained))
+    OpenCert::derived(out, &extra_decls, &extra_axioms, "GeneratedDerivedState", constrained)
+}
+
+/// Emit a standalone `GeneratedDerivedState` certificate instantiating
+/// `DerivedStateCertificate.lean` over `PipelineCertificate.lean` and `Rules.lean`.
+pub(in crate::optimize::phase) fn emit_standalone(
+    program: &Program,
+    plan: &DerivedPlan,
+    initial: &[Branch],
+    steps: &[Branch],
+    spec: CheckSpec<'_>,
+) -> Option<OpenCert> {
+    if plan.is_empty() || initial.is_empty() || steps.is_empty() {
+        return None;
+    }
+    let atoms = lower_standalone_derived_atoms(initial, steps, spec);
+    Some(render_standalone_derived_lean(program, plan, &atoms, spec.is_constrained()))
 }

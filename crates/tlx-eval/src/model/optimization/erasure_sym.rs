@@ -91,20 +91,9 @@ impl InterpModel {
         let full = mode == ProjectionMode::FullOptimize;
         let (mut rule, mut projection) = self.gate_sequential_projection(res, &next, spec, &avoid_keys, full)?;
         if rule == "derived-state-projection" {
-            if let Some(fp) = tlx_sema::optimize::phase_projection_with_spec_avoiding_keys(
-                &self.ip.prog,
-                cfg,
-                &self.init,
-                &next,
-                spec,
-                &avoid_keys,
-                &avoid_ints,
-            ) {
-                let needs_merge_witness = !full || spec.has_action_checks();
-                if !needs_merge_witness || self.projection_merges(&fp) {
-                    rule = "phase-field-projection";
-                    projection = fp;
-                }
+            if let Some(fp) = self.prefer_merging_phase_field_over_derived(&next, spec, &avoid_keys, &avoid_ints, full) {
+                rule = "phase-field-projection";
+                projection = fp;
             }
         }
         let fields = projection.fields;

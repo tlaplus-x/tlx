@@ -1,18 +1,19 @@
-//! Pure expression simplification, capture-avoiding state-variable / record-field
-//! substitution, and post-`DerivedState` residual rewriting.
+//! Capture-avoiding state-variable / record-field substitution, totality-gated
+//! non-negativity simplification, and post-`DerivedState` residual rewriting.
+//!
+//! Pure constant folding (`simplify_derived_expr`) is owned by
+//! `phase::const_fold`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use tlx_front::cfg::CfgValue;
-
 use crate::{builtins::Builtin as B, hir::*, visit, Program};
 
+pub(in crate::optimize::phase) use super::super::const_fold::simplify_derived_expr;
 use super::super::{
     collect_free_locals, collect_phase_vars,
-    erasure::record_fields::{
-        decompose_exact_record, is_provably_infallible, is_var_field_read, rewrite_record_domains, simplify_pure_const_with,
-    },
+    const_fold::{const_int, const_prim, const_set_elems, ConstPrim},
+    erasure::record_fields::{decompose_exact_record, is_var_field_read, rewrite_record_domains},
     expr_alpha_eq,
     sym_totality::{CheckEnv, ConstInfo, Shape, TotalityChecker},
     try_subst_local, variable, Branch, CheckSpec, OwnedCheckSpec,
@@ -127,140 +128,6 @@ fn simplify_nonneg_cmp(
     rebuilt
 }
 
-/// Sound, error-preserving pure constant simplification for derived-state
-/// analysis and rewriting: extends `simplify_pure_const_with` with deduplicated
-/// homogeneous constant `Cardinality`, infallible-tuple `Len`, `i32`-checked
-/// constant integer arithmetic/comparisons, and boolean `IF`/`~` folding.
-/// Never eliminates partial function applications or `EXCEPT` lookups.
-pub(in crate::optimize::phase) fn simplify_derived_expr(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>) -> Expr {
-    let base = simplify_pure_const_with(e, const_info);
-    let mut bound_locals = Vec::new();
-    simplify_derived_rec(&base, const_info, &mut bound_locals, 0)
-}
-
-fn const_int(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>) -> Option<i32> {
-    match &*e.kind {
-        ExprKind::Num(n) => i32::try_from(*n).ok(),
-        ExprKind::Builtin { op: B::Neg, args } if args.len() == 1 => const_int(&args[0], const_info)?.checked_neg(),
-        ExprKind::Const(cid) => match const_info.get(cid) {
-            Some(ConstInfo::Value(CfgValue::Int(n))) => i32::try_from(*n).ok(),
-            _ => None,
-        },
-        ExprKind::CfgLiteral(v) => match &**v {
-            CfgValue::Int(n) => i32::try_from(*n).ok(),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum ConstPrim {
-    Int(i32),
-    Str(Arc<str>),
-    Bool(bool),
-    Model(Arc<str>),
-}
-
-fn const_prim_of_cfg(v: &CfgValue) -> Option<ConstPrim> {
-    match v {
-        CfgValue::Int(n) => Some(ConstPrim::Int(i32::try_from(*n).ok()?)),
-        CfgValue::Str(s) => Some(ConstPrim::Str(Arc::from(s.as_str()))),
-        CfgValue::Bool(b) => Some(ConstPrim::Bool(*b)),
-        CfgValue::ModelValue(m) => Some(ConstPrim::Model(Arc::from(m.as_str()))),
-        _ => None,
-    }
-}
-
-fn const_prim(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>) -> Option<ConstPrim> {
-    if let Some(n) = const_int(e, const_info) {
-        return Some(ConstPrim::Int(n));
-    }
-    match &*e.kind {
-        ExprKind::Str(s) => Some(ConstPrim::Str(s.clone())),
-        ExprKind::Bool(b) => Some(ConstPrim::Bool(*b)),
-        ExprKind::Const(cid) => match const_info.get(cid) {
-            Some(ConstInfo::Value(v)) => const_prim_of_cfg(v),
-            _ => None,
-        },
-        ExprKind::CfgLiteral(v) => const_prim_of_cfg(v),
-        _ => None,
-    }
-}
-
-fn same_prim_kind(a: &ConstPrim, b: &ConstPrim) -> bool {
-    matches!(
-        (a, b),
-        (ConstPrim::Int(_), ConstPrim::Int(_))
-            | (ConstPrim::Str(_), ConstPrim::Str(_))
-            | (ConstPrim::Bool(_), ConstPrim::Bool(_))
-            | (ConstPrim::Model(_), ConstPrim::Model(_))
-    )
-}
-
-/// Deduplicated runtime-equivalent cardinality for a configured `.cfg` set
-/// (`CfgValue::Set`), failing closed on mixed-kind or compound elements.
-fn cfg_set_elems(elems: &[CfgValue]) -> Option<BTreeSet<ConstPrim>> {
-    let mut set = BTreeSet::new();
-    let mut first: Option<ConstPrim> = None;
-    for item in elems {
-        let prim = const_prim_of_cfg(item)?;
-        if let Some(ref f) = first {
-            if !same_prim_kind(f, &prim) {
-                return None;
-            }
-        } else {
-            first = Some(prim.clone());
-        }
-        set.insert(prim);
-    }
-    Some(set)
-}
-
-fn const_set_elems(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>) -> Option<BTreeSet<ConstPrim>> {
-    match &*e.kind {
-        ExprKind::SetEnum(es) => {
-            let mut set = BTreeSet::new();
-            let mut first: Option<ConstPrim> = None;
-            for item in es {
-                let prim = const_prim(item, const_info)?;
-                if let Some(ref f) = first {
-                    if !same_prim_kind(f, &prim) {
-                        return None;
-                    }
-                } else {
-                    first = Some(prim.clone());
-                }
-                set.insert(prim);
-            }
-            Some(set)
-        }
-        ExprKind::Const(cid) => match const_info.get(cid) {
-            Some(ConstInfo::Value(CfgValue::Set(elems))) => cfg_set_elems(elems),
-            _ => None,
-        },
-        ExprKind::CfgLiteral(v) => match &**v {
-            CfgValue::Set(elems) => cfg_set_elems(elems),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn const_set_card(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>) -> Option<i32> {
-    if let Some(set) = const_set_elems(e, const_info) {
-        return i32::try_from(set.len()).ok();
-    }
-    if let ExprKind::Builtin { op: B::DotDot, args } = &*e.kind {
-        if args.len() == 2 {
-            let lo = const_int(&args[0], const_info)?;
-            let hi = const_int(&args[1], const_info)?;
-            return if hi < lo { Some(0) } else { hi.checked_sub(lo)?.checked_add(1) };
-        }
-    }
-    None
-}
-
 /// Whether `arg` is proved total and a member of `domain_set`, either because
 /// `arg` is a value-bound local whose innermost enclosing domain alpha-equals
 /// `domain_set`, or because `arg` is a constant primitive statically contained
@@ -291,127 +158,6 @@ fn arg_in_domain(
         }
     }
     false
-}
-
-fn simplify_derived_children(
-    rebuilt: &mut Expr,
-    const_info: &BTreeMap<ConstId, ConstInfo<'_>>,
-    bound_locals: &mut Vec<LocalId>,
-    depth: usize,
-) {
-    match Arc::make_mut(&mut rebuilt.kind) {
-        ExprKind::Quant { bounds, body, .. } | ExprKind::FnConstruct { bounds, body } => {
-            for b in bounds.iter_mut() {
-                b.set = simplify_derived_rec(&b.set, const_info, bound_locals, depth);
-            }
-            let mark = bound_locals.len();
-            for b in bounds.iter() {
-                bound_locals.extend_from_slice(b.vars.locals());
-            }
-            *body = simplify_derived_rec(body, const_info, bound_locals, depth);
-            bound_locals.truncate(mark);
-        }
-        ExprKind::SetMap { expr, bounds } => {
-            for b in bounds.iter_mut() {
-                b.set = simplify_derived_rec(&b.set, const_info, bound_locals, depth);
-            }
-            let mark = bound_locals.len();
-            for b in bounds.iter() {
-                bound_locals.extend_from_slice(b.vars.locals());
-            }
-            *expr = simplify_derived_rec(expr, const_info, bound_locals, depth);
-            bound_locals.truncate(mark);
-        }
-        ExprKind::SetFilter { bound, pred } => {
-            bound.set = simplify_derived_rec(&bound.set, const_info, bound_locals, depth);
-            let mark = bound_locals.len();
-            bound_locals.extend_from_slice(bound.vars.locals());
-            *pred = simplify_derived_rec(pred, const_info, bound_locals, depth);
-            bound_locals.truncate(mark);
-        }
-        ExprKind::Choose { vars, set, body } => {
-            let has_set = if let Some(s) = set {
-                *s = simplify_derived_rec(s, const_info, bound_locals, depth);
-                true
-            } else {
-                false
-            };
-            let mark = bound_locals.len();
-            if has_set {
-                bound_locals.extend_from_slice(vars.locals());
-            }
-            *body = simplify_derived_rec(body, const_info, bound_locals, depth);
-            bound_locals.truncate(mark);
-        }
-        _ => {
-            visit::children_mut(rebuilt, &mut |c| *c = simplify_derived_rec(c, const_info, bound_locals, depth));
-        }
-    }
-}
-
-fn simplify_derived_rec(e: &Expr, const_info: &BTreeMap<ConstId, ConstInfo<'_>>, bound_locals: &mut Vec<LocalId>, depth: usize) -> Expr {
-    if depth >= MAX_EVAL_DEPTH {
-        return e.clone();
-    }
-    let span = e.span;
-    let mut rebuilt = Expr::new((*e.kind).clone(), span);
-    simplify_derived_children(&mut rebuilt, const_info, bound_locals, depth + 1);
-
-    match &*rebuilt.kind {
-        ExprKind::Builtin { op: B::Cardinality, args } if args.len() == 1 => {
-            if let Some(n) = const_set_card(&args[0], const_info) {
-                return Expr::new(ExprKind::Num(i128::from(n)), span);
-            }
-        }
-        ExprKind::Builtin { op: B::Len, args } if args.len() == 1 => {
-            if let ExprKind::Tuple(es) = &*args[0].kind {
-                if es.iter().all(|el| is_provably_infallible(el, const_info, bound_locals, 0)) {
-                    if let Ok(n) = i32::try_from(es.len()) {
-                        return Expr::new(ExprKind::Num(i128::from(n)), span);
-                    }
-                }
-            }
-        }
-        ExprKind::Builtin { op: op @ (B::Plus | B::Minus | B::Mul), args } if args.len() == 2 => {
-            if let (Some(a), Some(b)) = (const_int(&args[0], const_info), const_int(&args[1], const_info)) {
-                let res = match op {
-                    B::Plus => a.checked_add(b),
-                    B::Minus => a.checked_sub(b),
-                    B::Mul => a.checked_mul(b),
-                    _ => None,
-                };
-                if let Some(v) = res {
-                    return Expr::new(ExprKind::Num(i128::from(v)), span);
-                }
-            }
-        }
-        ExprKind::Builtin { op: op @ (B::Lt | B::Le | B::Gt | B::Ge | B::Eq | B::Neq), args } if args.len() == 2 => {
-            if let (Some(a), Some(b)) = (const_int(&args[0], const_info), const_int(&args[1], const_info)) {
-                let bval = match op {
-                    B::Lt => a < b,
-                    B::Le => a <= b,
-                    B::Gt => a > b,
-                    B::Ge => a >= b,
-                    B::Eq => a == b,
-                    B::Neq => a != b,
-                    _ => unreachable!(),
-                };
-                return Expr::new(ExprKind::Bool(bval), span);
-            }
-        }
-        ExprKind::If { cond, then, els } => match &*cond.kind {
-            ExprKind::Bool(true) => return then.clone(),
-            ExprKind::Bool(false) => return els.clone(),
-            _ => {}
-        },
-        ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => {
-            if let ExprKind::Bool(b) = &*args[0].kind {
-                return Expr::new(ExprKind::Bool(!b), span);
-            }
-        }
-        _ => {}
-    }
-    simplify_pure_const_with(&rebuilt, const_info)
 }
 
 fn no_local_capture(rep: &Expr, shadowed: &[LocalId]) -> bool {
@@ -473,6 +219,103 @@ fn push_bound_domains(bounds: &[Bound], domains: &mut Vec<(LocalId, Option<Expr>
     }
 }
 
+/// Reduce a substituted single-argument `FnApp(Var(v) | Var(v)', [arg])` via
+/// domain-checked `FnConstruct` beta-reduction or verified-in-domain `EXCEPT`
+/// lookup. Returns `None` on capture/budget failure, `Some(None)` if `func` is
+/// not a substituted state variable, and `Some(Some(expr))` on substitution.
+#[allow(clippy::too_many_arguments)]
+fn try_beta_or_except_reduce_fn_app(
+    func: &Expr,
+    arg: &Expr,
+    span: Span,
+    unprimed: &BTreeMap<VarId, Expr>,
+    primed: &BTreeMap<VarId, Expr>,
+    opts: &SubstOpts<'_>,
+    shadowed: &mut Vec<LocalId>,
+    domains: &mut Vec<(LocalId, Option<Expr>)>,
+    in_prime: bool,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<Option<Expr>> {
+    let target_var = match &*func.kind {
+        ExprKind::Var(v) => Some((*v, in_prime)),
+        ExprKind::Builtin { op: B::Prime, args: pargs } if !in_prime && pargs.len() == 1 => {
+            if let ExprKind::Var(v) = &*pargs[0].kind {
+                Some((*v, true))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let Some((v, is_primed)) = target_var else {
+        return Some(None);
+    };
+    let map = if is_primed { primed } else { unprimed };
+    let Some(rep) = map.get(&v) else {
+        return Some(None);
+    };
+    if !no_local_capture(rep, shadowed) {
+        return None;
+    }
+    let arg_sub = subst_state_vars_rec(arg, unprimed, primed, opts, shadowed, domains, in_prime, depth + 1, budget)?;
+    if let ExprKind::FnConstruct { bounds, body } = &*rep.kind {
+        if let [b] = bounds.as_slice() {
+            if let BoundVars::Many(ids) = &b.vars {
+                if let [id] = ids.as_slice() {
+                    if arg_in_domain(&arg_sub, &b.set, domains, opts.const_info) {
+                        if let Some(beta) = try_subst_local(body, *id, &arg_sub) {
+                            return Some(Some(beta));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if opts.verified_except_vars.is_some_and(|vs| vs.contains(&v)) {
+        if let ExprKind::Except { updates, .. } = &*rep.kind {
+            if let [(path, rhs)] = updates.as_slice() {
+                if let [ExceptKey::Index(iargs)] = path.as_slice() {
+                    if iargs.len() == 1 && expr_alpha_eq(&iargs[0], &arg_sub) && no_local_capture(rhs, shadowed) {
+                        return Some(Some(rhs.clone()));
+                    }
+                }
+            }
+        }
+    }
+    Some(Some(Expr::new(ExprKind::FnApp { func: rep.clone(), args: vec![arg_sub] }, span)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn subst_bound_list_and_body(
+    bounds: &[Bound],
+    body: &Expr,
+    unprimed: &BTreeMap<VarId, Expr>,
+    primed: &BTreeMap<VarId, Expr>,
+    opts: &SubstOpts<'_>,
+    shadowed: &mut Vec<LocalId>,
+    domains: &mut Vec<(LocalId, Option<Expr>)>,
+    in_prime: bool,
+    depth: usize,
+    budget: &mut usize,
+) -> Option<(Vec<Bound>, Expr)> {
+    let mut new_bounds = Vec::with_capacity(bounds.len());
+    for b in bounds {
+        let s = subst_state_vars_rec(&b.set, unprimed, primed, opts, shadowed, domains, in_prime, depth + 1, budget)?;
+        new_bounds.push(Bound { vars: b.vars.clone(), set: s });
+    }
+    let sh_mark = shadowed.len();
+    let dm_mark = domains.len();
+    for b in &new_bounds {
+        shadowed.extend_from_slice(b.vars.locals());
+    }
+    push_bound_domains(&new_bounds, domains);
+    let new_body = subst_state_vars_rec(body, unprimed, primed, opts, shadowed, domains, in_prime, depth + 1, budget);
+    shadowed.truncate(sh_mark);
+    domains.truncate(dm_mark);
+    Some((new_bounds, new_body?))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn subst_state_vars_rec(
     e: &Expr,
@@ -493,20 +336,14 @@ fn subst_state_vars_rec(
         ExprKind::Var(v) => {
             let map = if in_prime { primed } else { unprimed };
             if let Some(rep) = map.get(v) {
-                if !no_local_capture(rep, shadowed) {
-                    return None;
-                }
-                return Some(rep.clone());
+                return no_local_capture(rep, shadowed).then(|| rep.clone());
             }
             Some(e.clone())
         }
         ExprKind::Builtin { op: B::Prime, args } if args.len() == 1 => {
             if let ExprKind::Var(v) = &*args[0].kind {
                 if let Some(rep) = primed.get(v) {
-                    if !no_local_capture(rep, shadowed) {
-                        return None;
-                    }
-                    return Some(rep.clone());
+                    return no_local_capture(rep, shadowed).then(|| rep.clone());
                 }
                 return Some(e.clone());
             }
@@ -514,117 +351,44 @@ fn subst_state_vars_rec(
             Some(Expr::new(ExprKind::Builtin { op: B::Prime, args: vec![inner] }, e.span))
         }
         ExprKind::FnApp { func, args } if args.len() == 1 => {
-            let target_var = match &*func.kind {
-                ExprKind::Var(v) => Some((*v, in_prime)),
-                ExprKind::Builtin { op: B::Prime, args: pargs } if !in_prime && pargs.len() == 1 => {
-                    if let ExprKind::Var(v) = &*pargs[0].kind {
-                        Some((*v, true))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
-            if let Some((v, is_primed)) = target_var {
-                let map = if is_primed { primed } else { unprimed };
-                if let Some(rep) = map.get(&v) {
-                    if !no_local_capture(rep, shadowed) {
-                        return None;
-                    }
-                    let arg_sub = subst_state_vars_rec(&args[0], unprimed, primed, opts, shadowed, domains, in_prime, depth + 1, budget)?;
-                    if let ExprKind::FnConstruct { bounds, body } = &*rep.kind {
-                        if let [b] = bounds.as_slice() {
-                            if let BoundVars::Many(ids) = &b.vars {
-                                if let [id] = ids.as_slice() {
-                                    if arg_in_domain(&arg_sub, &b.set, domains, opts.const_info) {
-                                        if let Some(beta) = try_subst_local(body, *id, &arg_sub) {
-                                            return Some(beta);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if opts.verified_except_vars.is_some_and(|vs| vs.contains(&v)) {
-                        if let ExprKind::Except { updates, .. } = &*rep.kind {
-                            if let [(path, rhs)] = updates.as_slice() {
-                                if let [ExceptKey::Index(iargs)] = path.as_slice() {
-                                    if iargs.len() == 1 && expr_alpha_eq(&iargs[0], &arg_sub) && no_local_capture(rhs, shadowed) {
-                                        return Some(rhs.clone());
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    return Some(Expr::new(ExprKind::FnApp { func: rep.clone(), args: vec![arg_sub] }, e.span));
-                }
+            if let Some(reduced) = try_beta_or_except_reduce_fn_app(
+                func, &args[0], e.span, unprimed, primed, opts, shadowed, domains, in_prime, depth, budget,
+            )? {
+                return Some(reduced);
             }
             let f_sub = subst_state_vars_rec(func, unprimed, primed, opts, shadowed, domains, in_prime, depth + 1, budget)?;
             let a_sub = subst_state_vars_rec(&args[0], unprimed, primed, opts, shadowed, domains, in_prime, depth + 1, budget)?;
             Some(Expr::new(ExprKind::FnApp { func: f_sub, args: vec![a_sub] }, e.span))
         }
         ExprKind::Quant { kind, bounds, body } => {
-            let mut new_bounds = Vec::with_capacity(bounds.len());
-            for b in bounds {
-                let s = subst_state_vars_rec(&b.set, unprimed, primed, opts, shadowed, domains, in_prime, depth + 1, budget)?;
-                new_bounds.push(Bound { vars: b.vars.clone(), set: s });
-            }
-            let sh_mark = shadowed.len();
-            let dm_mark = domains.len();
-            for b in &new_bounds {
-                shadowed.extend_from_slice(b.vars.locals());
-            }
-            push_bound_domains(&new_bounds, domains);
-            let new_body = subst_state_vars_rec(body, unprimed, primed, opts, shadowed, domains, in_prime, depth + 1, budget);
-            shadowed.truncate(sh_mark);
-            domains.truncate(dm_mark);
-            Some(Expr::new(ExprKind::Quant { kind: *kind, bounds: new_bounds, body: new_body? }, e.span))
+            let (new_bounds, new_body) =
+                subst_bound_list_and_body(bounds, body, unprimed, primed, opts, shadowed, domains, in_prime, depth, budget)?;
+            Some(Expr::new(ExprKind::Quant { kind: *kind, bounds: new_bounds, body: new_body }, e.span))
         }
         ExprKind::FnConstruct { bounds, body } => {
-            let mut new_bounds = Vec::with_capacity(bounds.len());
-            for b in bounds {
-                let s = subst_state_vars_rec(&b.set, unprimed, primed, opts, shadowed, domains, in_prime, depth + 1, budget)?;
-                new_bounds.push(Bound { vars: b.vars.clone(), set: s });
-            }
-            let sh_mark = shadowed.len();
-            let dm_mark = domains.len();
-            for b in &new_bounds {
-                shadowed.extend_from_slice(b.vars.locals());
-            }
-            push_bound_domains(&new_bounds, domains);
-            let new_body = subst_state_vars_rec(body, unprimed, primed, opts, shadowed, domains, in_prime, depth + 1, budget);
-            shadowed.truncate(sh_mark);
-            domains.truncate(dm_mark);
-            Some(Expr::new(ExprKind::FnConstruct { bounds: new_bounds, body: new_body? }, e.span))
+            let (new_bounds, new_body) =
+                subst_bound_list_and_body(bounds, body, unprimed, primed, opts, shadowed, domains, in_prime, depth, budget)?;
+            Some(Expr::new(ExprKind::FnConstruct { bounds: new_bounds, body: new_body }, e.span))
         }
         ExprKind::SetMap { expr, bounds } => {
-            let mut new_bounds = Vec::with_capacity(bounds.len());
-            for b in bounds {
-                let s = subst_state_vars_rec(&b.set, unprimed, primed, opts, shadowed, domains, in_prime, depth + 1, budget)?;
-                new_bounds.push(Bound { vars: b.vars.clone(), set: s });
-            }
-            let sh_mark = shadowed.len();
-            let dm_mark = domains.len();
-            for b in &new_bounds {
-                shadowed.extend_from_slice(b.vars.locals());
-            }
-            push_bound_domains(&new_bounds, domains);
-            let new_expr = subst_state_vars_rec(expr, unprimed, primed, opts, shadowed, domains, in_prime, depth + 1, budget);
-            shadowed.truncate(sh_mark);
-            domains.truncate(dm_mark);
-            Some(Expr::new(ExprKind::SetMap { expr: new_expr?, bounds: new_bounds }, e.span))
+            let (new_bounds, new_expr) =
+                subst_bound_list_and_body(bounds, expr, unprimed, primed, opts, shadowed, domains, in_prime, depth, budget)?;
+            Some(Expr::new(ExprKind::SetMap { expr: new_expr, bounds: new_bounds }, e.span))
         }
         ExprKind::SetFilter { bound, pred } => {
-            let s = subst_state_vars_rec(&bound.set, unprimed, primed, opts, shadowed, domains, in_prime, depth + 1, budget)?;
-            let new_bound = Bound { vars: bound.vars.clone(), set: s };
-            let sh_mark = shadowed.len();
-            let dm_mark = domains.len();
-            shadowed.extend_from_slice(new_bound.vars.locals());
-            push_bound_domains(std::slice::from_ref(&new_bound), domains);
-            let new_pred = subst_state_vars_rec(pred, unprimed, primed, opts, shadowed, domains, in_prime, depth + 1, budget);
-            shadowed.truncate(sh_mark);
-            domains.truncate(dm_mark);
-            Some(Expr::new(ExprKind::SetFilter { bound: new_bound, pred: new_pred? }, e.span))
+            let (mut new_bounds, new_pred) = subst_bound_list_and_body(
+                std::slice::from_ref(bound),
+                pred,
+                unprimed,
+                primed,
+                opts,
+                shadowed,
+                domains,
+                in_prime,
+                depth,
+                budget,
+            )?;
+            Some(Expr::new(ExprKind::SetFilter { bound: new_bounds.pop().unwrap(), pred: new_pred }, e.span))
         }
         ExprKind::Choose { vars, set, body } => {
             let new_set = match set {
@@ -730,6 +494,48 @@ fn subst_keyed_point_update_rec(
     ok.then_some(out)
 }
 
+/// Match an unprimed or primed record-field read (`var.field` / `var["field"]`)
+/// and return its capture-checked replacement if present.
+/// Returns `None` on capture failure, `Some(None)` if `e` does not match, and
+/// `Some(Some(rep))` on a matched replacement.
+fn try_reduce_record_field(
+    e: &Expr,
+    var: VarId,
+    field: &str,
+    unprimed_rep: Option<&Expr>,
+    primed_rep: Option<&Expr>,
+    shadowed: &[LocalId],
+    in_prime: bool,
+) -> Option<Option<Expr>> {
+    if !in_prime {
+        if is_var_field_read(e, Some(var), field) {
+            if let Some(rep) = unprimed_rep {
+                return no_local_capture(rep, shadowed).then(|| Some(rep.clone()));
+            }
+        }
+        match &*e.kind {
+            ExprKind::Field { record, field: f } if &**f == field && variable(record, true) == Some(var) => {
+                if let Some(rep) = primed_rep {
+                    return no_local_capture(rep, shadowed).then(|| Some(rep.clone()));
+                }
+            }
+            ExprKind::FnApp { func, args }
+                if args.len() == 1 && variable(func, true) == Some(var) && matches!(&*args[0].kind, ExprKind::Str(f) if &**f == field) =>
+            {
+                if let Some(rep) = primed_rep {
+                    return no_local_capture(rep, shadowed).then(|| Some(rep.clone()));
+                }
+            }
+            _ => {}
+        }
+    } else if is_var_field_read(e, Some(var), field) {
+        if let Some(rep) = primed_rep {
+            return no_local_capture(rep, shadowed).then(|| Some(rep.clone()));
+        }
+    }
+    Some(None)
+}
+
 /// Substitute record field reads `r.f` / `r["f"]` (unprimed or primed) for a
 /// specific record field coordinate `(var, field)`.
 pub(super) fn subst_record_field(
@@ -759,31 +565,8 @@ fn subst_record_field_rec(
         return None;
     }
     *budget -= 1;
-    if !in_prime {
-        if is_var_field_read(e, Some(var), field) {
-            if let Some(rep) = unprimed_rep {
-                return no_local_capture(rep, shadowed).then(|| rep.clone());
-            }
-        }
-        match &*e.kind {
-            ExprKind::Field { record, field: f } if &**f == field && variable(record, true) == Some(var) => {
-                if let Some(rep) = primed_rep {
-                    return no_local_capture(rep, shadowed).then(|| rep.clone());
-                }
-            }
-            ExprKind::FnApp { func, args }
-                if args.len() == 1 && variable(func, true) == Some(var) && matches!(&*args[0].kind, ExprKind::Str(f) if &**f == field) =>
-            {
-                if let Some(rep) = primed_rep {
-                    return no_local_capture(rep, shadowed).then(|| rep.clone());
-                }
-            }
-            _ => {}
-        }
-    } else if is_var_field_read(e, Some(var), field) {
-        if let Some(rep) = primed_rep {
-            return no_local_capture(rep, shadowed).then(|| rep.clone());
-        }
+    if let Some(rep) = try_reduce_record_field(e, var, field, unprimed_rep, primed_rep, shadowed, in_prime)? {
+        return Some(rep);
     }
     match &*e.kind {
         ExprKind::Builtin { op: B::Prime, args } if args.len() == 1 => {
@@ -839,6 +622,137 @@ fn rewrite_unchanged_omitting(e: &Expr, omitted: &BTreeSet<VarId>) -> Expr {
     }
 }
 
+struct DerivedRewriteSubst<'a> {
+    whole_unprimed: BTreeMap<VarId, Expr>,
+    field_unprimed: Vec<(VarId, Arc<str>, Expr)>,
+    touched_vars: BTreeSet<VarId>,
+    const_info: &'a BTreeMap<ConstId, ConstInfo<'a>>,
+}
+
+impl<'a> DerivedRewriteSubst<'a> {
+    fn new(plan: &DerivedPlan, const_info: &'a BTreeMap<ConstId, ConstInfo<'a>>) -> Self {
+        let mut whole_unprimed = BTreeMap::new();
+        let mut field_unprimed = Vec::new();
+        let mut touched_vars = BTreeSet::new();
+        for entry in plan.scalar_entries.iter().chain(plan.map_entries.iter()) {
+            let rep = entry.kind.as_expr();
+            match &entry.slot {
+                DerivedSlot::WholeVar(v) => {
+                    whole_unprimed.insert(*v, rep);
+                    touched_vars.insert(*v);
+                }
+                DerivedSlot::RecordField(v, f) => {
+                    field_unprimed.push((*v, f.clone(), rep));
+                    touched_vars.insert(*v);
+                }
+            }
+        }
+        Self { whole_unprimed, field_unprimed, touched_vars, const_info }
+    }
+
+    fn subst_expr(&self, e: &Expr, next_var_map: Option<&BTreeMap<VarId, Expr>>, domains: &[(LocalId, Option<Expr>)]) -> Option<Expr> {
+        let mut unprimed_vars = BTreeSet::new();
+        let mut primed_vars = BTreeSet::new();
+        collect_phase_vars(e, false, &mut unprimed_vars);
+        collect_phase_vars(e, true, &mut primed_vars);
+        if !self.touched_vars.iter().any(|v| unprimed_vars.contains(v) || primed_vars.contains(v)) {
+            return Some(e.clone());
+        }
+        let mut cur = e.clone();
+        let opts = SubstOpts { const_info: self.const_info, initial_domains: domains, verified_except_vars: None };
+        if !self.whole_unprimed.is_empty() {
+            let mut whole_primed = BTreeMap::new();
+            if let Some(nmap) = next_var_map {
+                for (&v, rep) in &self.whole_unprimed {
+                    if primed_vars.contains(&v) {
+                        let p_rep = subst_state_vars_with(rep, nmap, &BTreeMap::new(), &opts)?;
+                        whole_primed.insert(v, simplify_derived_expr(&p_rep, self.const_info));
+                    }
+                }
+            }
+            cur = subst_state_vars_with(&cur, &self.whole_unprimed, &whole_primed, &opts)?;
+        }
+        for (v, f, rep) in &self.field_unprimed {
+            let p_rep = if let Some(nmap) = next_var_map.filter(|_| primed_vars.contains(v)) {
+                Some(simplify_derived_expr(&subst_state_vars_with(rep, nmap, &BTreeMap::new(), &opts)?, self.const_info))
+            } else {
+                None
+            };
+            cur = subst_record_field(&cur, *v, f, Some(rep), p_rep.as_ref())?;
+        }
+        Some(simplify_derived_expr(&cur, self.const_info))
+    }
+}
+
+fn rewrite_derived_branch(
+    program: &Program,
+    plan: &DerivedPlan,
+    subst: &DerivedRewriteSubst<'_>,
+    b: &Branch,
+    primed: bool,
+) -> Option<Branch> {
+    let span = b.terms.first().map(|t| t.span).unwrap_or_default();
+    let nmap = primed.then(|| {
+        let nb = extract_next_bindings(program, b, &plan.schemas);
+        build_next_var_map(program, &nb.next_exprs, span)
+    });
+    let mut new_bounds = Vec::with_capacity(b.bounds.len());
+    let mut bnd_domains = Vec::new();
+    for bnd in &b.bounds {
+        let new_set = subst.subst_expr(&bnd.set, nmap.as_ref(), &bnd_domains)?;
+        let nb = Bound { vars: bnd.vars.clone(), set: new_set };
+        push_bound_domains(std::slice::from_ref(&nb), &mut bnd_domains);
+        new_bounds.push(nb);
+    }
+    let mut new_terms = Vec::with_capacity(b.terms.len());
+    for term in &b.terms {
+        match &*term.kind {
+            ExprKind::Builtin { op: B::Eq, args }
+                if args.len() == 2
+                    && (variable(&args[0], primed).is_some_and(|v| plan.derived_whole_vars.contains(&v))
+                        || variable(&args[1], primed)
+                            .is_some_and(|v| plan.derived_whole_vars.contains(&v) && variable(&args[0], primed).is_none())) =>
+            {
+                continue;
+            }
+            ExprKind::Builtin { op: B::Eq, args }
+                if args.len() == 2 && variable(&args[0], primed).is_some_and(|v| plan.partial_records.contains_key(&v)) =>
+            {
+                let v = variable(&args[0], primed)?;
+                let (schema, derived_fs) = &plan.partial_records[&v];
+                let dec = decompose_exact_record(&args[1], schema, primed.then_some(v))?;
+                if !dec.shadowed.is_empty() {
+                    return None;
+                }
+                let mut live_entries = Vec::new();
+                for f in schema {
+                    if !derived_fs.contains(f) {
+                        live_entries.push((f.clone(), subst.subst_expr(&dec.fields[f], nmap.as_ref(), &bnd_domains)?));
+                    }
+                }
+                let lhs = if primed {
+                    Expr::new(ExprKind::Builtin { op: B::Prime, args: vec![Expr::new(ExprKind::Var(v), term.span)] }, term.span)
+                } else {
+                    Expr::new(ExprKind::Var(v), term.span)
+                };
+                new_terms.push(Expr::new(
+                    ExprKind::Builtin { op: B::Eq, args: vec![lhs, Expr::new(ExprKind::Record(live_entries), term.span)] },
+                    term.span,
+                ));
+            }
+            ExprKind::Builtin { op: B::Unchanged, args } if primed && args.len() == 1 => {
+                let framed = rewrite_unchanged_omitting(&args[0], &plan.derived_whole_vars);
+                new_terms.push(Expr::new(ExprKind::Builtin { op: B::Unchanged, args: vec![framed] }, term.span));
+            }
+            _ => {
+                let rewritten = subst.subst_expr(term, nmap.as_ref(), &bnd_domains)?;
+                new_terms.push(rewrite_record_domains(&rewritten, &plan.schemas));
+            }
+        }
+    }
+    Some(Branch { bounds: new_bounds, terms: new_terms })
+}
+
 /// Rewrite `(init_branches, step_branches, spec)` into the post-`DerivedState`
 /// residual representation (substituting all derived slot reads with `f(C)` /
 /// `f(C')`, stripping derived whole-var bindings and `UNCHANGED` entries, and
@@ -854,138 +768,17 @@ pub(in crate::optimize::phase) fn rewrite_after_derived(
     spec: CheckSpec<'_>,
     const_info: &BTreeMap<ConstId, ConstInfo<'_>>,
 ) -> Option<(Vec<Branch>, Vec<Branch>, OwnedCheckSpec)> {
-    let mut whole_unprimed: BTreeMap<VarId, Expr> = BTreeMap::new();
-    let mut field_unprimed: Vec<(VarId, Arc<str>, Expr)> = Vec::new();
-    let mut touched_vars: BTreeSet<VarId> = BTreeSet::new();
-    for entry in plan.scalar_entries.iter().chain(plan.map_entries.iter()) {
-        let rep = entry.kind.as_expr();
-        match &entry.slot {
-            DerivedSlot::WholeVar(v) => {
-                whole_unprimed.insert(*v, rep);
-                touched_vars.insert(*v);
-            }
-            DerivedSlot::RecordField(v, f) => {
-                field_unprimed.push((*v, f.clone(), rep));
-                touched_vars.insert(*v);
-            }
-        }
-    }
-
-    let subst_expr = |e: &Expr, next_var_map: Option<&BTreeMap<VarId, Expr>>, domains: &[(LocalId, Option<Expr>)]| -> Option<Expr> {
-        let mut unprimed_vars = BTreeSet::new();
-        let mut primed_vars = BTreeSet::new();
-        collect_phase_vars(e, false, &mut unprimed_vars);
-        collect_phase_vars(e, true, &mut primed_vars);
-        if !touched_vars.iter().any(|v| unprimed_vars.contains(v) || primed_vars.contains(v)) {
-            return Some(e.clone());
-        }
-        let mut cur = e.clone();
-        let opts = SubstOpts { const_info, initial_domains: domains, verified_except_vars: None };
-        if !whole_unprimed.is_empty() {
-            let mut whole_primed = BTreeMap::new();
-            if let Some(nmap) = next_var_map {
-                for (&v, rep) in &whole_unprimed {
-                    if primed_vars.contains(&v) {
-                        let p_rep = subst_state_vars_with(rep, nmap, &BTreeMap::new(), &opts)?;
-                        whole_primed.insert(v, simplify_derived_expr(&p_rep, const_info));
-                    }
-                }
-            }
-            cur = subst_state_vars_with(&cur, &whole_unprimed, &whole_primed, &opts)?;
-        }
-        for (v, f, rep) in &field_unprimed {
-            let p_rep = if let Some(nmap) = next_var_map.filter(|_| primed_vars.contains(v)) {
-                Some(simplify_derived_expr(&subst_state_vars_with(rep, nmap, &BTreeMap::new(), &opts)?, const_info))
-            } else {
-                None
-            };
-            cur = subst_record_field(&cur, *v, f, Some(rep), p_rep.as_ref())?;
-        }
-        Some(simplify_derived_expr(&cur, const_info))
-    };
-
-    let rewrite_branches = |branches: &[Branch], primed: bool| -> Option<Vec<Branch>> {
-        let mut out = Vec::with_capacity(branches.len());
-        for b in branches {
-            let span = b.terms.first().map(|t| t.span).unwrap_or_default();
-            let nmap = primed.then(|| {
-                let nb = extract_next_bindings(program, b, &plan.schemas);
-                build_next_var_map(program, &nb.next_exprs, span)
-            });
-            let mut new_bounds = Vec::with_capacity(b.bounds.len());
-            let mut bnd_domains = Vec::new();
-            for bnd in &b.bounds {
-                let new_set = subst_expr(&bnd.set, nmap.as_ref(), &bnd_domains)?;
-                let nb = Bound { vars: bnd.vars.clone(), set: new_set };
-                push_bound_domains(std::slice::from_ref(&nb), &mut bnd_domains);
-                new_bounds.push(nb);
-            }
-            let mut new_terms = Vec::with_capacity(b.terms.len());
-            for term in &b.terms {
-                match &*term.kind {
-                    ExprKind::Builtin { op: B::Eq, args }
-                        if args.len() == 2
-                            && (variable(&args[0], primed).is_some_and(|v| plan.derived_whole_vars.contains(&v))
-                                || variable(&args[1], primed)
-                                    .is_some_and(|v| plan.derived_whole_vars.contains(&v) && variable(&args[0], primed).is_none())) =>
-                    {
-                        continue;
-                    }
-                    ExprKind::Builtin { op: B::Eq, args }
-                        if args.len() == 2 && variable(&args[0], primed).is_some_and(|v| plan.partial_records.contains_key(&v)) =>
-                    {
-                        let v = variable(&args[0], primed)?;
-                        let (schema, derived_fs) = &plan.partial_records[&v];
-                        let dec = decompose_exact_record(&args[1], schema, primed.then_some(v))?;
-                        if !dec.shadowed.is_empty() {
-                            return None;
-                        }
-                        let mut live_entries = Vec::new();
-                        for f in schema {
-                            if !derived_fs.contains(f) {
-                                live_entries.push((f.clone(), subst_expr(&dec.fields[f], nmap.as_ref(), &bnd_domains)?));
-                            }
-                        }
-                        let lhs = if primed {
-                            Expr::new(ExprKind::Builtin { op: B::Prime, args: vec![Expr::new(ExprKind::Var(v), term.span)] }, term.span)
-                        } else {
-                            Expr::new(ExprKind::Var(v), term.span)
-                        };
-                        new_terms.push(Expr::new(
-                            ExprKind::Builtin { op: B::Eq, args: vec![lhs, Expr::new(ExprKind::Record(live_entries), term.span)] },
-                            term.span,
-                        ));
-                    }
-                    ExprKind::Builtin { op: B::Unchanged, args } if primed && args.len() == 1 => {
-                        let framed = rewrite_unchanged_omitting(&args[0], &plan.derived_whole_vars);
-                        new_terms.push(Expr::new(ExprKind::Builtin { op: B::Unchanged, args: vec![framed] }, term.span));
-                    }
-                    _ => {
-                        let rewritten = subst_expr(term, nmap.as_ref(), &bnd_domains)?;
-                        new_terms.push(rewrite_record_domains(&rewritten, &plan.schemas));
-                    }
-                }
-            }
-            out.push(Branch { bounds: new_bounds, terms: new_terms });
-        }
-        Some(out)
-    };
-
-    let new_init = rewrite_branches(initial, false)?;
-    let new_steps = rewrite_branches(steps, true)?;
-    let rewrite_obs = |e: &Expr| -> Option<Expr> { Some(rewrite_record_domains(&subst_expr(e, None, &[])?, &plan.schemas)) };
+    let subst = DerivedRewriteSubst::new(plan, const_info);
+    let new_init = initial.iter().map(|b| rewrite_derived_branch(program, plan, &subst, b, false)).collect::<Option<_>>()?;
+    let new_steps = steps.iter().map(|b| rewrite_derived_branch(program, plan, &subst, b, true)).collect::<Option<_>>()?;
+    let rewrite_obs = |e: &Expr| -> Option<Expr> { Some(rewrite_record_domains(&subst.subst_expr(e, None, &[])?, &plan.schemas)) };
     let rewrite_act = |e: &Expr| -> Option<Expr> {
         let mut pvars = BTreeSet::new();
         collect_phase_vars(e, true, &mut pvars);
-        for entry in plan.scalar_entries.iter().chain(plan.map_entries.iter()) {
-            let v = match &entry.slot {
-                DerivedSlot::WholeVar(v) | DerivedSlot::RecordField(v, _) => *v,
-            };
-            if pvars.contains(&v) {
-                return None;
-            }
+        if subst.touched_vars.iter().any(|v| pvars.contains(v)) {
+            return None;
         }
-        Some(rewrite_record_domains(&subst_expr(e, None, &[])?, &plan.schemas))
+        Some(rewrite_record_domains(&subst.subst_expr(e, None, &[])?, &plan.schemas))
     };
     let new_spec = OwnedCheckSpec {
         invariants: spec.invariants.iter().map(rewrite_obs).collect::<Option<_>>()?,

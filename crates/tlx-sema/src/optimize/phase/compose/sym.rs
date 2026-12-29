@@ -2,13 +2,13 @@
 //! `DerivedState? -> Erasure? -> PhaseField? -> OrbitQuotient` via
 //! `TlxOptimization.compose` / `TlxOptimization.composeConstrained`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write;
 use std::sync::Arc;
 
 use tlx_front::cfg::Config;
 
-use crate::{hir::*, optimize::lean::literal, Program};
+use crate::{hir::*, Program};
 
 use super::super::{
     branches_positioned, branches_with_if_positioned,
@@ -23,7 +23,7 @@ use super::super::{
         sort_check::{self, SortTy},
         validate_typed_groups, ConstOracle, GroupInfo, GroupMask, MovedKeys,
     },
-    erasure::{emit::Emitter as ErasureEmitter, record_fields::simplify_pure_const_with, ErasurePlan},
+    erasure::ErasurePlan,
     expr_alpha_eq,
     liveness::{
         control_candidates, derive_analysis,
@@ -33,18 +33,35 @@ use super::super::{
         },
         Analysis, Slot,
     },
+    simplify_pure_const_with,
     spec::{CertifiedSymmetry, ProofCertKind, ScalarsetLayout, SymGroup, SymGroupKind},
     sym_norm::{desugar_except_at, SymNormalizer},
     sym_totality, Branch, CheckSpec, OpenCert,
 };
-use super::emit::{
-    write_cert_footer, write_derived_model_body, write_derived_stage_namespace, DerivedModelSpec, FIELD_INIT_IFF_CURRIED,
+use super::bridge::{
+    prepare_erasure_stage, write_cert_footer, write_derived_model_body, write_derived_stage_namespace, write_erasure_as_top_level,
+    write_erasure_atom_defs, write_erasure_downstream_bridge, DerivedModelSpec, ErasureBridgeSpec, FIELD_INIT_IFF_CURRIED,
     FIELD_INIT_IFF_PROD,
 };
 use super::{
     branches_to_expr, build_composed_view_parts, derived_deps_disjoint_from_field, infer_residual_domains, run_derived_stage,
     run_erasure_stage, ComposedViewParts, ResidualStageState,
 };
+
+struct SymCertEnv<'a> {
+    program: &'a Program,
+    cfg: &'a Config,
+    groups: &'a [GroupInfo],
+    all_keys: &'a MovedKeys,
+    avoid_keys: &'a BTreeSet<Arc<str>>,
+    const_bindings: &'a BTreeMap<ConstId, &'a tlx_front::cfg::CfgValue>,
+    const_info: &'a BTreeMap<ConstId, sym_totality::ConstInfo<'a>>,
+    tot0: &'a sym_totality::TotalityChecker<'a>,
+    init: &'a Expr,
+    next_span: Span,
+    installed_view: &'a Expr,
+    oracle: Option<&'a dyn ConstOracle>,
+}
 
 /// Certify a sequential composition of `DerivedState`, `Erasure`, and/or
 /// `PhaseField` followed by `OrbitQuotient` for the exact `installed_view`.
@@ -100,6 +117,20 @@ pub(in crate::optimize::phase) fn symmetry_sequential_projection_certificate_wit
     }
 
     let state0 = ResidualStageState { init: initial0, steps: steps0, step_pos: step_pos0, spec: owned_spec0, excluded: BTreeSet::new() };
+    let env = SymCertEnv {
+        program,
+        cfg,
+        groups: &groups,
+        all_keys: &all_keys,
+        avoid_keys: &avoid_keys,
+        const_bindings: &const_bindings,
+        const_info: &const_info,
+        tot0: &tot0,
+        init,
+        next_span: next.span,
+        installed_view,
+        oracle,
+    };
 
     // Stage 1: DerivedState via shared residual stage runner.
     // Try certifying with `DerivedState` active first; if `installed_view` does
@@ -109,130 +140,114 @@ pub(in crate::optimize::phase) fn symmetry_sequential_projection_certificate_wit
     let attempts: Vec<(Option<&DerivedPlan>, &ResidualStageState)> =
         if derived_plan.is_some() { vec![(derived_plan.as_ref(), &state1), (None, &state0)] } else { vec![(None, &state0)] };
     for (dp_opt, st1) in attempts {
-        let (erasure_plan, state2) = run_erasure_stage(
-            program,
-            st1,
-            &const_info,
-            norm.opaque_vars_cache(),
-            &tot0,
-            dp_opt.is_some(),
-            &avoid_keys,
-            init.span,
-            next.span,
-        );
-        let spec2 = state2.spec.as_spec();
-
-        // Run symmetry TotalityChecker on the innermost residual spec `state2`.
-        let res_init_expr = branches_to_expr(&state2.init, init.span);
-        let res_next_expr = branches_to_expr(&state2.steps, next.span);
-        let sym_totality = sym_totality::TotalityChecker::with_const_info_and_rec_ops_and_subgroup(
-            program,
-            &groups,
-            &all_keys,
-            const_info.clone(),
-            &res_init_expr,
-            &res_next_expr,
-            None,
-            norm.rec_ops.clone(),
-            None,
-            oracle,
-        );
-        let excluded_vec: Vec<VarId> = state2.excluded.iter().copied().collect();
-        if !sym_totality.check_all_retained_with_spec(&res_init_expr, &res_next_expr, spec2, &excluded_vec) {
-            continue;
+        if let Some(cert) = try_certify_sequential_sym_attempt(&env, &norm, dp_opt, st1) {
+            return Some(cert);
         }
-        let retained_vars: Vec<VarId> = (0..program.vars.len()).map(|i| VarId(i as u32)).filter(|v| !state2.excluded.contains(v)).collect();
-        let has_int = groups.iter().any(|g| g.kind == SymGroupKind::Int);
-        let var_layouts: Option<Vec<ScalarsetLayout>> = if has_int {
-            let Some(layouts) = sym_totality.extract_var_layouts_for_retained(&retained_vars) else {
-                continue;
-            };
-            Some(layouts)
-        } else {
-            None
-        };
-
-        // Try matching `installed_view` with `PhaseField` active first.
-        let domains_opt = infer_residual_domains(program, cfg, &state2);
-        if let Some(ref domains) = domains_opt {
-            if let Some((analysis, sentinels)) = find_matching_composed_field(
-                program,
-                domains,
-                &state2.init,
-                &state2.step_pos,
-                spec2,
-                &avoid_keys,
-                &all_keys.int,
-                dp_opt,
-                erasure_plan.as_ref(),
-                installed_view,
-                init.span,
-            ) {
-                if dp_opt.is_none() && erasure_plan.is_none() {
-                    // Handled by standalone `FieldSymmetry`.
-                    continue;
-                }
-                let Some(field_sym) = prepare_field_sym_stage(
-                    program,
-                    &groups,
-                    &all_keys,
-                    &const_bindings,
-                    &sym_totality,
-                    &analysis,
-                    &sentinels,
-                    &state2.init,
-                    &state2.steps,
-                    spec2,
-                    init,
-                    oracle,
-                    var_layouts.as_deref(),
-                ) else {
-                    continue;
-                };
-                let Some(open) = emit_field_sym_composed(
-                    program,
-                    dp_opt,
-                    erasure_plan.as_ref().map(|ep| (ep, st1.init.as_slice(), st1.steps.as_slice())),
-                    norm.opaque_vars_cache(),
-                    &field_sym,
-                ) else {
-                    continue;
-                };
-                let certificate = norm.attach_const_subst(open)?;
-                return Some(CertifiedSymmetry { kind: ProofCertKind::SequentialSymmetry, certificate, var_layouts });
-            }
-        }
-
-        // Otherwise check `DerivedState (+ Erasure?) + OrbitQuotient` without `PhaseField`.
-        let Some(dp) = dp_opt else {
-            continue;
-        };
-        let parts = build_composed_view_parts(program, Some(dp), erasure_plan.as_ref(), None, init.span);
-        if !expr_alpha_eq(&parts.view, installed_view) {
-            continue;
-        }
-        let Some(open) = emit_equiv_sym_composed(
-            program,
-            &groups,
-            &all_keys,
-            &const_bindings,
-            &sym_totality,
-            dp,
-            erasure_plan.as_ref().map(|ep| (ep, st1.init.as_slice(), st1.steps.as_slice())),
-            norm.opaque_vars_cache(),
-            &state2.init,
-            &state2.steps,
-            spec2,
-            init,
-            oracle,
-            var_layouts.as_deref(),
-        ) else {
-            continue;
-        };
-        let certificate = norm.attach_const_subst(open)?;
-        return Some(CertifiedSymmetry { kind: ProofCertKind::SequentialSymmetry, certificate, var_layouts });
     }
     None
+}
+
+fn try_certify_sequential_sym_attempt(
+    env: &SymCertEnv<'_>,
+    norm: &SymNormalizer<'_>,
+    dp_opt: Option<&DerivedPlan>,
+    st1: &ResidualStageState,
+) -> Option<CertifiedSymmetry> {
+    let (erasure_plan, state2) = run_erasure_stage(
+        env.program,
+        st1,
+        env.const_info,
+        norm.opaque_vars_cache(),
+        env.tot0,
+        dp_opt.is_some(),
+        env.avoid_keys,
+        env.init.span,
+        env.next_span,
+    );
+    let spec2 = state2.spec.as_spec();
+
+    let res_init_expr = branches_to_expr(&state2.init, env.init.span);
+    let res_next_expr = branches_to_expr(&state2.steps, env.next_span);
+    let sym_totality = sym_totality::TotalityChecker::with_const_info_and_rec_ops_and_subgroup(
+        env.program,
+        env.groups,
+        env.all_keys,
+        env.const_info.clone(),
+        &res_init_expr,
+        &res_next_expr,
+        None,
+        norm.rec_ops.clone(),
+        None,
+        env.oracle,
+    );
+    let excluded_vec: Vec<VarId> = state2.excluded.iter().copied().collect();
+    if !sym_totality.check_all_retained_with_spec(&res_init_expr, &res_next_expr, spec2, &excluded_vec) {
+        return None;
+    }
+    let retained_vars: Vec<VarId> = (0..env.program.vars.len()).map(|i| VarId(i as u32)).filter(|v| !state2.excluded.contains(v)).collect();
+    let has_int = env.groups.iter().any(|g| g.kind == SymGroupKind::Int);
+    let var_layouts = if has_int { Some(sym_totality.extract_var_layouts_for_retained(&retained_vars)?) } else { None };
+    let erasure_arg = erasure_plan.as_ref().map(|ep| (ep, st1.init.as_slice(), st1.steps.as_slice()));
+
+    // Try matching `installed_view` with `PhaseField` active first.
+    if let Some(domains) = infer_residual_domains(env.program, env.cfg, &state2) {
+        if let Some((analysis, sentinels)) = find_matching_composed_field(
+            env.program,
+            &domains,
+            &state2.init,
+            &state2.step_pos,
+            spec2,
+            env.avoid_keys,
+            &env.all_keys.int,
+            dp_opt,
+            erasure_plan.as_ref(),
+            env.installed_view,
+            env.init.span,
+        ) {
+            if dp_opt.is_none() && erasure_plan.is_none() {
+                // Handled by standalone `FieldSymmetry`.
+                return None;
+            }
+            let field_sym = prepare_field_sym_stage(
+                env.program,
+                env.groups,
+                env.all_keys,
+                env.const_bindings,
+                &sym_totality,
+                &analysis,
+                &sentinels,
+                &state2.init,
+                &state2.steps,
+                spec2,
+                env.init,
+                env.oracle,
+                var_layouts.as_deref(),
+            )?;
+            let open = emit_field_sym_composed(env.program, dp_opt, erasure_arg, norm.opaque_vars_cache(), &field_sym)?;
+            let certificate = norm.attach_const_subst(open)?;
+            return Some(CertifiedSymmetry { kind: ProofCertKind::SequentialSymmetry, certificate, var_layouts });
+        }
+    }
+
+    // Otherwise check `DerivedState (+ Erasure?) + OrbitQuotient` without `PhaseField`.
+    let dp = dp_opt?;
+    let parts = build_composed_view_parts(env.program, Some(dp), erasure_plan.as_ref(), None, env.init.span);
+    if !expr_alpha_eq(&parts.view, env.installed_view) {
+        return None;
+    }
+    let open = emit_equiv_sym_composed(
+        env,
+        &sym_totality,
+        dp,
+        erasure_arg,
+        norm.opaque_vars_cache(),
+        &state2.init,
+        &state2.steps,
+        spec2,
+        var_layouts.as_deref(),
+    )?;
+    let certificate = norm.attach_const_subst(open)?;
+    Some(CertifiedSymmetry { kind: ProofCertKind::SequentialSymmetry, certificate, var_layouts })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -290,6 +305,67 @@ fn match_composed_custom_sentinels(a: &Analysis<'_>, parts: &ComposedViewParts, 
     extract_custom_sentinels_for_masked_vars(a, &parts.masked_by_var, &installed_masked)
 }
 
+fn write_field_sym_derived_wrapper(out: &mut String, step_pfx: &str, has_erasure: bool, constrained: bool) {
+    let (core_ty, core_init, core_step, ds_sys, ds_after, ds_proj, ds_cert, ds_csys, ds_cafter, ds_ccert, init_iff, step_iff) =
+        if has_erasure {
+            (
+                "FState A × (Fin HiddenCount → V)",
+                "((fm sem).fieldModel.initial c.1.1 ib w ∧ c.1 = (fm sem).fieldModel.seed c.1.1 ib w) ∧ c.2 = erasureSeed sem c.1 (ib, w)",
+                "((fm sem).fieldModel.enabled c.1 d.1.1 sb w ∧ d.1 = (fm sem).fieldModel.advance c.1 d.1.1 sb w) ∧ d.2 = erasureUpdate sem c.1 d.1 (sb, w) c.2",
+                "(erasureModel sem).concrete",
+                "(fm sem).reduced",
+                "erasureSymProject sem",
+                "erasure_sym_cert sem",
+                "(erasureModel sem).constrainedConcrete",
+                "(fm sem).constrainedReduced",
+                "erasure_sym_constrained_cert sem",
+                "fun _ => ⟨fun ⟨ib, w, hi, hs⟩ => ⟨(ib, w), hi, hs⟩, fun ⟨⟨ib, w⟩, hi, hs⟩ => ⟨ib, w, hi, hs⟩⟩",
+                "fun _ _ => ⟨fun ⟨sb, w, ⟨hs, hu⟩, _⟩ => ⟨(sb, w), hs, hu⟩, fun ⟨⟨sb, w⟩, hs, hu⟩ => ⟨sb, w, ⟨hs, hu⟩, ⟨fun idx _ => Fin.elim0 idx, fun idx _ _ _ => Fin.elim0 idx⟩⟩⟩",
+            )
+        } else {
+            (
+                "FState A",
+                "(fm sem).fieldModel.initial c.1 ib w ∧ c = (fm sem).fieldModel.seed c.1 ib w",
+                "(fm sem).fieldModel.enabled c d.1 sb w ∧ d = (fm sem).fieldModel.advance c d.1 sb w",
+                "(fm sem).concrete",
+                "(fm sem).reduced",
+                "(fm sem).project",
+                "(fm sem).certificate",
+                "(fm sem).constrainedConcrete",
+                "(fm sem).constrainedReduced",
+                "(fm sem).constrained_certificate",
+                FIELD_INIT_IFF_CURRIED,
+                "fun _ _ => ⟨fun ⟨sb, w, ⟨he, ha⟩, _⟩ => ⟨sb, w, he, ha⟩, fun ⟨sb, w, he, ha⟩ => ⟨sb, w, ⟨he, ha⟩, ⟨fun idx _ => Fin.elim0 idx, fun idx _ _ _ => Fin.elim0 idx⟩⟩⟩",
+            )
+        };
+    write_derived_model_body(
+        out,
+        &DerivedModelSpec {
+            step_pfx,
+            core_state_ty: core_ty,
+            key_ty: "K",
+            val_ty: "V",
+            witness_ty: "FWitness A",
+            default_val: "sem.defaultVal",
+            read_scalar: "fun _ idx => Fin.elim0 idx",
+            read_kmap: "fun _ idx _ => Fin.elim0 idx",
+            actor: "fun _ _ => sem.defaultKey",
+            core_init_expr: core_init,
+            core_step_expr: core_step,
+            downstream_sys: ds_sys,
+            downstream_after: ds_after,
+            downstream_proj: ds_proj,
+            downstream_cert: ds_cert,
+            downstream_csys: ds_csys,
+            downstream_cafter: ds_cafter,
+            downstream_ccert: ds_ccert,
+            init_iff_proof: init_iff,
+            step_iff_proof: step_iff,
+            constrained,
+        },
+    );
+}
+
 /// Emit `GeneratedSequentialSymmetry` wrapping `FieldSymRule` with `ErasureRule`
 /// and/or `DerivedStateRule`.
 #[allow(clippy::too_many_arguments)]
@@ -297,7 +373,7 @@ fn emit_field_sym_composed(
     program: &Program,
     derived: Option<&DerivedPlan>,
     erasure: Option<(&ErasurePlan, &[Branch], &[Branch])>,
-    opaque_vars: &std::collections::HashMap<DefId, Option<BTreeSet<VarId>>>,
+    opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
     field_sym: &PreparedFieldSymStage,
 ) -> Option<OpenCert> {
     if let Some(dp) = derived {
@@ -309,9 +385,13 @@ fn emit_field_sym_composed(
             return None;
         }
     }
+    let prepared_erasure = match erasure {
+        Some((ep, e_init, e_steps)) => Some(prepare_erasure_stage(program, ep, e_init, e_steps, opaque_vars)?),
+        None => None,
+    };
     let constrained = field_sym.constrained;
     let has_derived = derived.is_some();
-    let has_erasure = erasure.is_some();
+    let has_erasure = prepared_erasure.is_some();
 
     let mut out = String::new();
     if has_derived {
@@ -354,19 +434,6 @@ fn emit_field_sym_composed(
         "DerivedStage."
     };
 
-    let mut erasure_meta: Option<(usize, Vec<String>, Vec<String>, Vec<String>)> = None;
-    if let Some((ep, e_init, e_steps)) = erasure {
-        let mut em = ErasureEmitter::new(program, &ep.omitted_whole, &ep.partial, &ep.schemas, opaque_vars);
-        if em.slots.is_empty() {
-            return None;
-        }
-        let ip: Vec<(String, String)> = e_init.iter().map(|b| em.branch(b, false)).collect::<Option<_>>()?;
-        let sp: Vec<(String, String)> = e_steps.iter().map(|b| em.branch(b, true)).collect::<Option<_>>()?;
-        let init_upds: Vec<String> = ip.into_iter().map(|(_, u)| u).collect();
-        let step_upds: Vec<String> = sp.into_iter().map(|(_, u)| u).collect();
-        erasure_meta = Some((em.slots.len(), em.atoms, init_upds, step_upds));
-    }
-
     out.push_str(
         "abbrev FState (A : Type) [HasNatAtom A] :=\n\
          \x20 FieldRule.State (FieldSymStage.CoreVar → Val FieldSymStage.groupSizes A)\n\
@@ -375,16 +442,10 @@ fn emit_field_sym_composed(
          abbrev FWitness (A : Type) [HasNatAtom A] :=\n\
          \x20 KeyElem FieldSymStage.groupSizes FieldSymStage.FixedCount FieldSymStage.keyMask × List (Val FieldSymStage.groupSizes A)\n",
     );
-
-    if let Some((hcount, ref atoms, _, _)) = erasure_meta {
-        writeln!(out, "abbrev HiddenCount : Nat := {hcount}").unwrap();
-        for (i, a) in atoms.iter().enumerate() {
-            writeln!(out, "def erasureAtom{i}HIR : String := {}", literal(a)).unwrap();
-        }
+    if let Some(ref er) = prepared_erasure {
+        write_erasure_atom_defs(&mut out, er);
     }
 
-    // Semantics structure bundling `FieldSymStage.Semantics A` plus abstract
-    // hidden/derived value evaluators.
     out.push_str("structure Semantics (A K V : Type) [HasNatAtom A] where\n  sym : FieldSymStage.Semantics A\n");
     if has_derived {
         out.push_str(
@@ -408,157 +469,50 @@ fn emit_field_sym_composed(
     writeln!(out, "variable {params}").unwrap();
     out.push_str("def fm := FieldSymStage.model sem.sym\n");
 
-    if let Some((_, _, ref init_upds, ref step_upds)) = erasure_meta {
-        writeln!(
-            out,
-            "def erasureSeed {params} (c : FState A) (choice : Fin FieldSymStage.BranchCount × FWitness A) : Fin HiddenCount → V :=\n  match choice.1.val with"
-        )
-        .unwrap();
-        for (i, u) in init_upds.iter().enumerate() {
-            writeln!(out, "  | {i} => {u}").unwrap();
-        }
-        out.push_str("  | _ => fun _ => sem.boolean false\n");
-        writeln!(
-            out,
-            "def erasureUpdate {params} (c d : FState A) (choice : Fin FieldSymStage.BranchCount × FWitness A) (h : Fin HiddenCount → V) : Fin HiddenCount → V :=\n  match choice.1.val with"
-        )
-        .unwrap();
-        for (ci, &orig_b) in field_sym.case_branches.iter().enumerate() {
-            writeln!(out, "  | {ci} => {}", step_upds[orig_b]).unwrap();
-        }
-        out.push_str("  | _ => fun _ => sem.boolean false\n");
-        out.push_str(
-            "def erasureModel : ErasureRule.Model (FState A) (Fin HiddenCount → V) (Fin FieldSymStage.BranchCount × FWitness A) where\n\
-             \x20 initial := fun f w => (fm sem).fieldModel.initial f.1 w.1 w.2 ∧ f = (fm sem).fieldModel.seed f.1 w.1 w.2\n\
-             \x20 seed := erasureSeed sem\n\
-             \x20 step := fun f f' w => (fm sem).fieldModel.enabled f f'.1 w.1 w.2 ∧ f' = (fm sem).fieldModel.advance f f'.1 w.1 w.2\n\
-             \x20 update := erasureUpdate sem\n\
-             \x20 observe := fun f => (fm sem).concrete.safe f\n",
+    if let Some(ref er) = prepared_erasure {
+        write_erasure_downstream_bridge(
+            &mut out,
+            er,
+            &ErasureBridgeSpec {
+                params,
+                state_ty: "FState A",
+                seed_choice_ty: "Fin FieldSymStage.BranchCount × FWitness A",
+                update_choice_ty: "Fin FieldSymStage.BranchCount × FWitness A",
+                step_case_branches: Some(&field_sym.case_branches),
+                model_choice_ty: "Fin FieldSymStage.BranchCount × FWitness A",
+                model_initial: "fun f w => (fm sem).fieldModel.initial f.1 w.1 w.2 ∧ f = (fm sem).fieldModel.seed f.1 w.1 w.2",
+                model_seed: "erasureSeed sem",
+                model_step: "fun f f' w => (fm sem).fieldModel.enabled f f'.1 w.1 w.2 ∧ f' = (fm sem).fieldModel.advance f f'.1 w.1 w.2",
+                model_update: "erasureUpdate sem",
+                downstream_model: "(fm sem)",
+                downstream_proj: "(fm sem).project",
+                bridge_suffix: "fieldsym",
+                composed_proj_name: "erasureSymProject",
+                composed_cert_name: "erasure_sym_cert",
+                composed_ccert_name: "erasure_sym_constrained_cert",
+                init_iff_proof: FIELD_INIT_IFF_PROD,
+                step_iff_proof: "fun _ _ => Prod.exists",
+                constrained,
+            },
         );
-        if constrained {
-            out.push_str(
-                "  initObserve := fun f => (fm sem).constrainedConcrete.initSafe f\n\
-                 \x20 constraint := fun f => (fm sem).constrainedConcrete.constraint f\n\
-                 \x20 actionConstraint := fun f f' => (fm sem).constrainedConcrete.actionConstraint f f'\n\
-                 \x20 actionObserve := fun f f' => (fm sem).constrainedConcrete.actionSafe f f'\n",
-            );
-        }
-        writeln!(
-            out,
-            "theorem erasure_to_fieldsym_cert :\n\
-             \x20 Certificate (erasureModel sem).reduced (fm sem).concrete id :=\n\
-             \x20 iffCertificate\n\
-             \x20   ({FIELD_INIT_IFF_PROD}) (fun _ _ => Prod.exists) (fun _ => Iff.rfl)\n\
-             abbrev erasureSymProject (s : FState A × (Fin HiddenCount → V)) := (fm sem).project (id ((erasureModel sem).project s))\n\
-             theorem erasure_sym_cert :\n\
-             \x20 Certificate (erasureModel sem).concrete (fm sem).reduced (erasureSymProject sem) := by\n\
-             \x20 let c := compose (erasureModel sem).certificate (compose (erasure_to_fieldsym_cert sem) (fm sem).certificate)\n\
-             \x20 exact c"
-        )
-        .unwrap();
-        if constrained {
-            writeln!(
-                out,
-                "theorem erasure_to_fieldsym_constrained_cert :\n\
-                 \x20 ConstrainedCertificate (erasureModel sem).constrainedReduced (fm sem).constrainedConcrete id :=\n\
-                 \x20 iffConstrainedCertificate\n\
-                 \x20   ({FIELD_INIT_IFF_PROD}) (fun _ _ => Prod.exists) (fun _ => Iff.rfl)\n\
-                 \x20   (fun _ => Iff.rfl) (fun _ => Iff.rfl) (fun _ _ => Iff.rfl) (fun _ _ => Iff.rfl)\n\
-                 theorem erasure_sym_constrained_cert :\n\
-                 \x20 ConstrainedCertificate (erasureModel sem).constrainedConcrete (fm sem).constrainedReduced (erasureSymProject sem) := by\n\
-                 \x20 let c := composeConstrained (erasureModel sem).constrained_certificate\n\
-                 \x20   (composeConstrained (erasure_to_fieldsym_constrained_cert sem) (fm sem).constrained_certificate)\n\
-                 \x20 exact c"
-            )
-            .unwrap();
-        }
     }
 
-    if !has_derived {
-        // Erasure + FieldSym
-        out.push_str(
-            "def before := (erasureModel sem).concrete\n\
-             def after := (fm sem).reduced\n\
-             abbrev project := erasureSymProject sem\n\
-             theorem certificate : Certificate (before sem) (after sem) (project sem) := erasure_sym_cert sem\n",
-        );
-        if constrained {
-            out.push_str(
-                "def constrainedBefore := (erasureModel sem).constrainedConcrete\n\
-                 def constrainedAfter := (fm sem).constrainedReduced\n\
-                 theorem constrained_certificate :\n\
-                 \x20 ConstrainedCertificate (constrainedBefore sem) (constrainedAfter sem) (project sem) :=\n\
-                 \x20 erasure_sym_constrained_cert sem\n",
-            );
-        }
-        let mut decls = String::new();
-        write_cert_footer(&mut decls, "FState A × (Fin HiddenCount → V)", constrained, false);
-        let axioms: &[&str] = if constrained { &CONSTRAINED_AXIOMS } else { &[] };
-        return Some(OpenCert::derived(out, &decls, axioms, "GeneratedSequentialSymmetry", constrained));
-    }
-
-    // DerivedState wrapping either `erasureModel` or `fm` directly!
-    let (core_ty, core_init, core_step, ds_sys, ds_after, ds_proj, ds_cert, ds_csys, ds_cafter, ds_ccert, init_iff, step_iff) =
-        if has_erasure {
-            (
-                "FState A × (Fin HiddenCount → V)",
-                "((fm sem).fieldModel.initial c.1.1 ib w ∧ c.1 = (fm sem).fieldModel.seed c.1.1 ib w) ∧ c.2 = erasureSeed sem c.1 (ib, w)",
-                "((fm sem).fieldModel.enabled c.1 d.1.1 sb w ∧ d.1 = (fm sem).fieldModel.advance c.1 d.1.1 sb w) ∧ d.2 = erasureUpdate sem c.1 d.1 (sb, w) c.2",
-                "(erasureModel sem).concrete",
-                "(fm sem).reduced",
-                "erasureSymProject sem",
-                "erasure_sym_cert sem",
-                "(erasureModel sem).constrainedConcrete",
-                "(fm sem).constrainedReduced",
-                "erasure_sym_constrained_cert sem",
-                "fun _ => ⟨fun ⟨ib, w, hi, hs⟩ => ⟨(ib, w), hi, hs⟩, fun ⟨⟨ib, w⟩, hi, hs⟩ => ⟨ib, w, hi, hs⟩⟩",
-                "fun _ _ => ⟨fun ⟨sb, w, ⟨hs, hu⟩, _⟩ => ⟨(sb, w), hs, hu⟩, fun ⟨⟨sb, w⟩, hs, hu⟩ => ⟨sb, w, ⟨hs, hu⟩, ⟨fun idx _ => Fin.elim0 idx, fun idx _ _ _ => Fin.elim0 idx⟩⟩⟩",
-            )
-        } else {
-            (
-                "FState A",
-                "(fm sem).fieldModel.initial c.1 ib w ∧ c = (fm sem).fieldModel.seed c.1 ib w",
-                "(fm sem).fieldModel.enabled c d.1 sb w ∧ d = (fm sem).fieldModel.advance c d.1 sb w",
-                "(fm sem).concrete",
-                "(fm sem).reduced",
-                "(fm sem).project",
-                "(fm sem).certificate",
-                "(fm sem).constrainedConcrete",
-                "(fm sem).constrainedReduced",
-                "(fm sem).constrained_certificate",
-                FIELD_INIT_IFF_CURRIED,
-                "fun _ _ => ⟨fun ⟨sb, w, ⟨he, ha⟩, _⟩ => ⟨sb, w, he, ha⟩, fun ⟨sb, w, he, ha⟩ => ⟨sb, w, ⟨he, ha⟩, ⟨fun idx _ => Fin.elim0 idx, fun idx _ _ _ => Fin.elim0 idx⟩⟩⟩",
-            )
-        };
-
-    write_derived_model_body(
-        &mut out,
-        &DerivedModelSpec {
-            step_pfx,
-            core_state_ty: core_ty,
-            key_ty: "K",
-            val_ty: "V",
-            witness_ty: "FWitness A",
-            default_val: "sem.defaultVal",
-            read_scalar: "fun _ idx => Fin.elim0 idx",
-            read_kmap: "fun _ idx _ => Fin.elim0 idx",
-            actor: "fun _ _ => sem.defaultKey",
-            core_init_expr: core_init,
-            core_step_expr: core_step,
-            downstream_sys: ds_sys,
-            downstream_after: ds_after,
-            downstream_proj: ds_proj,
-            downstream_cert: ds_cert,
-            downstream_csys: ds_csys,
-            downstream_cafter: ds_cafter,
-            downstream_ccert: ds_ccert,
-            init_iff_proof: init_iff,
-            step_iff_proof: step_iff,
+    let state_ty = if !has_derived {
+        write_erasure_as_top_level(
+            &mut out,
+            "(fm sem)",
+            "erasureSymProject",
+            "erasure_sym_cert",
+            "erasure_sym_constrained_cert",
             constrained,
-        },
-    );
+        );
+        "FState A × (Fin HiddenCount → V)"
+    } else {
+        write_field_sym_derived_wrapper(&mut out, step_pfx, has_erasure, constrained);
+        "(derivedModel sem).DState"
+    };
     let mut decls = String::new();
-    write_cert_footer(&mut decls, "(derivedModel sem).DState", constrained, true);
+    write_cert_footer(&mut decls, state_ty, constrained, has_derived);
     let axioms: &[&str] = if constrained { &CONSTRAINED_AXIOMS } else { &[] };
     Some(OpenCert::derived(out, &decls, axioms, "GeneratedSequentialSymmetry", constrained))
 }
@@ -628,26 +582,38 @@ fn ir_form_preserves_var(ir: &RuleIr, v: usize, fid: FormId) -> bool {
     }
 }
 
-/// Emit `GeneratedSequentialSymmetry` for `DerivedState (+ Erasure?) -> EquivRule`
-/// (no `PhaseField`), proving `coreWrites_sound` / `kmapWritesGlobal_sound` via
-/// `EquivRule.evalForm_preservesVar` (or `Fin.elim0` when zero deps).
+/// Validated `EquivStage` IR lowering and sort-check payload for
+/// `DerivedState (+ Erasure?) -> EquivRule` composition.
+struct PreparedEquivSymStage<'a> {
+    ctx: LowerCtx<'a>,
+    core_var_ids: Vec<usize>,
+    kmap_var_ids: Vec<usize>,
+    init_forms: Vec<String>,
+    step_forms: Vec<String>,
+    obs_form: String,
+    init_obs_form: String,
+    constraint_form: String,
+    action_constraint_form: String,
+    action_obs_form: String,
+    var_sorts: Option<Vec<SortTy>>,
+}
+
+impl PreparedEquivSymStage<'_> {
+    fn has_deps(&self) -> bool {
+        !self.core_var_ids.is_empty() || !self.kmap_var_ids.is_empty()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn emit_equiv_sym_composed(
-    program: &Program,
-    groups: &[GroupInfo],
-    all_keys: &MovedKeys,
-    const_bindings: &BTreeMap<ConstId, &tlx_front::cfg::CfgValue>,
-    totality: &sym_totality::TotalityChecker<'_>,
+fn prepare_equiv_sym_stage<'a>(
+    env: &'a SymCertEnv<'a>,
+    totality: &'a sym_totality::TotalityChecker<'a>,
     derived: &DerivedPlan,
-    erasure: Option<(&ErasurePlan, &[Branch], &[Branch])>,
-    opaque_vars: &std::collections::HashMap<DefId, Option<BTreeSet<VarId>>>,
     init2: &[Branch],
     steps2: &[Branch],
     spec2: CheckSpec<'_>,
-    orig_init: &Expr,
-    oracle: Option<&dyn ConstOracle>,
     var_layouts: Option<&[ScalarsetLayout]>,
-) -> Option<OpenCert> {
+) -> Option<PreparedEquivSymStage<'a>> {
     // Every `DerivedPlan` dependency must be a whole variable (for `evalForm_preservesVar`),
     // and we currently require no `PointUpdate` actor indexing in `EquivStage` unless zero-dep.
     if derived.branches.iter().any(|b| b.kmap_writes_actor.iter().any(|&w| w)) {
@@ -662,39 +628,28 @@ fn emit_equiv_sym_composed(
     }
     let kmap_var_ids: Vec<usize> = derived.kmap_vars.iter().map(|v| v.idx()).collect();
 
-    let mut ctx = LowerCtx::new_with_oracle(program, groups, all_keys, const_bindings, totality, oracle);
-    let init_forms: Vec<String> = init2
-        .iter()
-        .map(|b| {
-            let b_expr = branches_to_expr(std::slice::from_ref(b), orig_init.span);
-            ctx.lower_form(&b_expr, false)
-        })
-        .collect::<Option<_>>()?;
+    let mut ctx = LowerCtx::new_with_oracle(env.program, env.groups, env.all_keys, env.const_bindings, totality, env.oracle);
+    let init_forms: Vec<String> =
+        init2.iter().map(|b| ctx.lower_form(&branches_to_expr(std::slice::from_ref(b), env.init.span), false)).collect::<Option<_>>()?;
     let mut step_form_ids: Vec<FormId> = Vec::with_capacity(steps2.len());
     let mut step_forms: Vec<String> = Vec::with_capacity(steps2.len());
     for b in steps2 {
-        let b_expr = branches_to_expr(std::slice::from_ref(b), orig_init.span);
+        let b_expr = branches_to_expr(std::slice::from_ref(b), env.init.span);
         let fid = ctx.lower_form_ir(&b_expr, true)?;
         let rendered = ctx.render_form_committed(fid)?;
         step_form_ids.push(fid);
         step_forms.push(rendered);
     }
-    let has_deps = !core_var_ids.is_empty() || !kmap_var_ids.is_empty();
-    if has_deps {
+    if !core_var_ids.is_empty() || !kmap_var_ids.is_empty() {
         if derived.branches.len() != step_form_ids.len() {
             return None;
         }
         for (sb, br) in derived.branches.iter().enumerate() {
             let fid = step_form_ids[sb];
-            for (ci, &w) in br.core_writes.iter().enumerate() {
-                if !w && !ir_form_preserves_var(&ctx.ir, core_var_ids[ci], fid) {
-                    return None;
-                }
-            }
-            for (mi, &w) in br.kmap_writes_global.iter().enumerate() {
-                if !w && !ir_form_preserves_var(&ctx.ir, kmap_var_ids[mi], fid) {
-                    return None;
-                }
+            if br.core_writes.iter().enumerate().any(|(ci, &w)| !w && !ir_form_preserves_var(&ctx.ir, core_var_ids[ci], fid))
+                || br.kmap_writes_global.iter().enumerate().any(|(mi, &w)| !w && !ir_form_preserves_var(&ctx.ir, kmap_var_ids[mi], fid))
+            {
+                return None;
             }
         }
     }
@@ -708,22 +663,22 @@ fn emit_equiv_sym_composed(
     let action_constraint_form = lower_conj(&mut ctx, spec2.action_constraints, true)?;
     let action_obs_form = lower_conj(&mut ctx, spec2.action_props, true)?;
 
-    let full_mask: GroupMask = ((1u32 << groups.len()) - 1) as GroupMask;
+    let full_mask: GroupMask = ((1u32 << env.groups.len()) - 1) as GroupMask;
     if ctx.used_groups != full_mask {
         return None;
     }
     let var_sorts: Option<Vec<SortTy>> = equiv_out::build_var_sorts(var_layouts, &mut ctx)?;
     if let Some(ref vs) = var_sorts {
-        let init_e = branches_to_expr(init2, orig_init.span);
-        let next_e = branches_to_expr(steps2, orig_init.span);
+        let init_e = branches_to_expr(init2, env.init.span);
+        let next_e = branches_to_expr(steps2, env.init.span);
         let conj_expr = |es: &[Expr]| -> Expr {
             match es.len() {
-                0 => Expr::new(ExprKind::Bool(true), orig_init.span),
+                0 => Expr::new(ExprKind::Bool(true), env.init.span),
                 1 => es[0].clone(),
-                _ => Expr::new(ExprKind::And(es.to_vec()), orig_init.span),
+                _ => Expr::new(ExprKind::And(es.to_vec()), env.init.span),
             }
         };
-        let mut sctx = LowerCtx::new_with_oracle(program, groups, all_keys, const_bindings, totality, oracle);
+        let mut sctx = LowerCtx::new_with_oracle(env.program, env.groups, env.all_keys, env.const_bindings, totality, env.oracle);
         let form_ids = equiv_out::SafetyFormIds {
             init: sctx.lower_form_ir(&init_e, false)?,
             next: sctx.lower_form_ir(&next_e, true)?,
@@ -734,57 +689,51 @@ fn emit_equiv_sym_composed(
             action_obs: sctx.lower_form_ir(&conj_expr(spec2.action_props), true)?,
             constrained: spec2.is_constrained(),
         };
-        if !sort_check::check_model_sorts(&sctx.ir, groups, &sctx.atoms, vs, None, &form_ids, &[]) {
+        if !sort_check::check_model_sorts(&sctx.ir, env.groups, &sctx.atoms, vs, None, &form_ids, &[]) {
             return None;
         }
     }
+    Some(PreparedEquivSymStage {
+        ctx,
+        core_var_ids,
+        kmap_var_ids,
+        init_forms,
+        step_forms,
+        obs_form,
+        init_obs_form,
+        constraint_form,
+        action_constraint_form,
+        action_obs_form,
+        var_sorts,
+    })
+}
 
-    let constrained = spec2.is_constrained();
-    let has_erasure = erasure.is_some();
-
-    let mut out = String::from(include_str!("../../PipelineCertificate.lean"));
-    out.push_str(include_str!("../../DerivedStateCertificate.lean"));
-    if has_erasure {
-        out.push_str(include_str!("../../ErasureCertificate.lean"));
+fn write_equiv_stage_namespace(out: &mut String, env: &SymCertEnv<'_>, stage: &PreparedEquivSymStage<'_>, constrained: bool) {
+    out.push_str("namespace EquivStage\n");
+    equiv_out::write_common_header(out, env.groups, env.program.vars.len(), &stage.ctx, env.init);
+    if let Some(ref vs) = stage.var_sorts {
+        equiv_out::write_sort_defs(out, env.groups, vs, &stage.ctx.atoms);
     }
-    out.push_str(include_str!("../../EquivSymCertificate.lean"));
-    out.push_str(include_str!("../../OrbitQuotient.lean"));
-    out.push_str("\nnamespace TlxOptimization.GeneratedSequentialSymmetry\nopen TlxOptimization PipelineRule DerivedStateRule");
-    if has_erasure {
-        out.push_str(" ErasureRule");
-    }
-    out.push_str(
-        " EquivRule\n\
-         noncomputable section\n\
-         set_option linter.unusedVariables false\n\
-         set_option maxRecDepth 20000\n\
-         set_option maxHeartbeats 0\n\
-         namespace EquivStage\n",
-    );
-    equiv_out::write_common_header(&mut out, groups, program.vars.len(), &ctx, orig_init);
-    if let Some(ref vs) = var_sorts {
-        equiv_out::write_sort_defs(&mut out, groups, vs, &ctx.atoms);
-    }
-    writeln!(out, "def initBranchForm (i : Fin {}) : Form GroupCount VarId :=\n  match i.val with", init_forms.len()).unwrap();
-    for (i, f) in init_forms.iter().enumerate() {
+    writeln!(out, "def initBranchForm (i : Fin {}) : Form GroupCount VarId :=\n  match i.val with", stage.init_forms.len()).unwrap();
+    for (i, f) in stage.init_forms.iter().enumerate() {
         writeln!(out, "  | {i} => {f}").unwrap();
     }
     out.push_str("  | _ => Form.truth false\n");
-    writeln!(out, "def stepBranchForm (i : Fin {}) : Form GroupCount VarId :=\n  match i.val with", step_forms.len()).unwrap();
-    for (i, f) in step_forms.iter().enumerate() {
+    writeln!(out, "def stepBranchForm (i : Fin {}) : Form GroupCount VarId :=\n  match i.val with", stage.step_forms.len()).unwrap();
+    for (i, f) in stage.step_forms.iter().enumerate() {
         writeln!(out, "  | {i} => {f}").unwrap();
     }
     out.push_str("  | _ => Form.truth false\n");
-    writeln!(out, "def initForm : Form GroupCount VarId := {}", fold_or_lean(&init_forms)).unwrap();
-    writeln!(out, "def nextForm : Form GroupCount VarId := {}", fold_or_lean(&step_forms)).unwrap();
-    writeln!(out, "def obsForm : Form GroupCount VarId := {obs_form}").unwrap();
+    writeln!(out, "def initForm : Form GroupCount VarId := {}", fold_or_lean(&stage.init_forms)).unwrap();
+    writeln!(out, "def nextForm : Form GroupCount VarId := {}", fold_or_lean(&stage.step_forms)).unwrap();
+    writeln!(out, "def obsForm : Form GroupCount VarId := {}", stage.obs_form).unwrap();
     if constrained {
-        writeln!(out, "def initObsForm : Form GroupCount VarId := {init_obs_form}").unwrap();
-        writeln!(out, "def constraintForm : Form GroupCount VarId := {constraint_form}").unwrap();
-        writeln!(out, "def actionConstraintForm : Form GroupCount VarId := {action_constraint_form}").unwrap();
-        writeln!(out, "def actionObsForm : Form GroupCount VarId := {action_obs_form}").unwrap();
+        writeln!(out, "def initObsForm : Form GroupCount VarId := {}", stage.init_obs_form).unwrap();
+        writeln!(out, "def constraintForm : Form GroupCount VarId := {}", stage.constraint_form).unwrap();
+        writeln!(out, "def actionConstraintForm : Form GroupCount VarId := {}", stage.action_constraint_form).unwrap();
+        writeln!(out, "def actionObsForm : Form GroupCount VarId := {}", stage.action_obs_form).unwrap();
     }
-    if var_sorts.is_some() {
+    if stage.var_sorts.is_some() {
         let extra = if constrained {
             "initObsForm constraintForm actionConstraintForm actionObsForm"
         } else {
@@ -815,164 +764,39 @@ fn emit_equiv_sym_composed(
         );
     }
     out.push_str("end EquivStage\n");
+}
 
-    let identity_map: Vec<usize> = (0..steps2.len()).collect();
-    write_derived_stage_namespace(&mut out, program, derived, init2.len(), steps2.len(), &identity_map);
-
-    if has_deps {
-        out.push_str("def coreVarOf (ci : Fin DerivedStage.CoreCount) : EquivStage.VarId :=\n  match ci.val with\n");
-        for (i, &vi) in core_var_ids.iter().enumerate() {
-            writeln!(out, "  | {i} => ⟨{vi}, by decide⟩").unwrap();
-        }
-        out.push_str("  | _ => ⟨0, by decide⟩\n");
-        out.push_str("def kmapVarOf (m : Fin DerivedStage.KMapCount) : EquivStage.VarId :=\n  match m.val with\n");
-        for (i, &vi) in kmap_var_ids.iter().enumerate() {
-            writeln!(out, "  | {i} => ⟨{vi}, by decide⟩").unwrap();
-        }
-        out.push_str("  | _ => ⟨0, by decide⟩\n");
-        out.push_str(
-            "theorem coreWrites_forms_valid :\n\
-             \x20 ∀ (sb : Fin DerivedStage.StepCount) (ci : Fin DerivedStage.CoreCount),\n\
-             \x20   DerivedStage.coreWrites sb ci = false →\n\
-             \x20   EquivRule.formPreservesVar (coreVarOf ci) (EquivStage.stepBranchForm sb) = true := by decide\n\
-             theorem kmapGlobal_forms_valid :\n\
-             \x20 ∀ (sb : Fin DerivedStage.StepCount) (m : Fin DerivedStage.KMapCount),\n\
-             \x20   DerivedStage.kmapWritesGlobal sb m = false →\n\
-             \x20   DerivedStage.kmapWritesActor sb m = false →\n\
-             \x20   EquivRule.formPreservesVar (kmapVarOf m) (EquivStage.stepBranchForm sb) = true := by decide\n",
-        );
+fn write_equiv_derived_frame_proofs(out: &mut String, stage: &PreparedEquivSymStage<'_>) {
+    if !stage.has_deps() {
+        return;
     }
-
-    let mut erasure_meta: Option<(usize, Vec<String>, Vec<String>, Vec<String>)> = None;
-    if let Some((ep, e_init, e_steps)) = erasure {
-        let mut em = ErasureEmitter::new(program, &ep.omitted_whole, &ep.partial, &ep.schemas, opaque_vars);
-        if em.slots.is_empty() {
-            return None;
-        }
-        let ip: Vec<(String, String)> = e_init.iter().map(|b| em.branch(b, false)).collect::<Option<_>>()?;
-        let sp: Vec<(String, String)> = e_steps.iter().map(|b| em.branch(b, true)).collect::<Option<_>>()?;
-        erasure_meta = Some((em.slots.len(), em.atoms, ip.into_iter().map(|(_, u)| u).collect(), sp.into_iter().map(|(_, u)| u).collect()));
+    out.push_str("def coreVarOf (ci : Fin DerivedStage.CoreCount) : EquivStage.VarId :=\n  match ci.val with\n");
+    for (i, &vi) in stage.core_var_ids.iter().enumerate() {
+        writeln!(out, "  | {i} => ⟨{vi}, by decide⟩").unwrap();
     }
-    if let Some((hcount, ref atoms, _, _)) = erasure_meta {
-        writeln!(out, "abbrev HiddenCount : Nat := {hcount}").unwrap();
-        for (i, a) in atoms.iter().enumerate() {
-            writeln!(out, "def erasureAtom{i}HIR : String := {}", literal(a)).unwrap();
-        }
+    out.push_str("  | _ => ⟨0, by decide⟩\n");
+    out.push_str("def kmapVarOf (m : Fin DerivedStage.KMapCount) : EquivStage.VarId :=\n  match m.val with\n");
+    for (i, &vi) in stage.kmap_var_ids.iter().enumerate() {
+        writeln!(out, "  | {i} => ⟨{vi}, by decide⟩").unwrap();
     }
-
+    out.push_str("  | _ => ⟨0, by decide⟩\n");
     out.push_str(
-        "abbrev EVal (A : Type) [HasNatAtom A] := Val EquivStage.groupSizes A\n\
-         abbrev EState (A : Type) [HasNatAtom A] := EquivStage.VarId → EVal A\n\
-         structure Semantics (A V W : Type) [HasNatAtom A] where\n\
-         \x20 sym : EquivStage.Semantics A\n\
-         \x20 evalScalar : Fin DerivedStage.SCount → (Fin DerivedStage.CoreCount → EVal A) → (Fin DerivedStage.KMapCount → EVal A → EVal A) → EVal A\n\
-         \x20 evalMap : Fin DerivedStage.MCount → (Fin DerivedStage.CoreCount → EVal A) → (Fin DerivedStage.KMapCount → EVal A → EVal A) → EVal A → EVal A\n",
+        "theorem coreWrites_forms_valid :\n\
+         \x20 ∀ (sb : Fin DerivedStage.StepCount) (ci : Fin DerivedStage.CoreCount),\n\
+         \x20   DerivedStage.coreWrites sb ci = false →\n\
+         \x20   EquivRule.formPreservesVar (coreVarOf ci) (EquivStage.stepBranchForm sb) = true := by decide\n\
+         theorem kmapGlobal_forms_valid :\n\
+         \x20 ∀ (sb : Fin DerivedStage.StepCount) (m : Fin DerivedStage.KMapCount),\n\
+         \x20   DerivedStage.kmapWritesGlobal sb m = false →\n\
+         \x20   DerivedStage.kmapWritesActor sb m = false →\n\
+         \x20   EquivRule.formPreservesVar (kmapVarOf m) (EquivStage.stepBranchForm sb) = true := by decide\n\
+         theorem kmapWritesActor_all_false :\n\
+         \x20 ∀ (sb : Fin DerivedStage.StepCount) (m : Fin DerivedStage.KMapCount),\n\
+         \x20   DerivedStage.kmapWritesActor sb m = false := by decide\n",
     );
-    if has_erasure {
-        out.push_str(
-            "  value : Nat → EState A → V\n\
-             \x20 initExpr : Nat → EState A → W → V\n\
-             \x20 updateExpr : Nat → EState A → EState A → W → (Fin HiddenCount → V) → V\n\
-             \x20 number : Int → V\n\
-             \x20 string : String → V\n\
-             \x20 boolean : Bool → V\n",
-        );
-    }
-    let sem_sig = if has_erasure {
-        "{A V : Type} [HasNatAtom A] (sem : Semantics A V Unit)"
-    } else {
-        "{A V W : Type} [HasNatAtom A] (sem : Semantics A V W)"
-    };
-    writeln!(out, "variable {sem_sig}").unwrap();
-    out.push_str("def em := EquivStage.model sem.sym\n");
+}
 
-    write_fold_or_iff_proof(
-        &mut out,
-        "init_fold_iff",
-        init_forms.len(),
-        "EquivStage.initBranchForm",
-        "EquivStage.initForm",
-        &format!("{sem_sig} (s t : EState A)"),
-    );
-    write_fold_or_iff_proof(
-        &mut out,
-        "step_fold_iff",
-        step_forms.len(),
-        "EquivStage.stepBranchForm",
-        "EquivStage.nextForm",
-        &format!("{sem_sig} (s t : EState A)"),
-    );
-
-    if let Some((_, _, ref init_upds, ref step_upds)) = erasure_meta {
-        out.push_str("abbrev EChoice := Fin DerivedStage.InitCount ⊕ Fin DerivedStage.StepCount\n");
-        writeln!(
-            out,
-            "def erasureSeed {sem_sig} (c : EState A) (choice : Fin DerivedStage.InitCount × Unit) : Fin HiddenCount → V :=\n  match choice.1.val with"
-        )
-        .unwrap();
-        for (i, u) in init_upds.iter().enumerate() {
-            writeln!(out, "  | {i} => {u}").unwrap();
-        }
-        out.push_str("  | _ => fun _ => sem.boolean false\n");
-        writeln!(
-            out,
-            "def erasureUpdate {sem_sig} (c d : EState A) (choice : Fin DerivedStage.StepCount × Unit) (h : Fin HiddenCount → V) : Fin HiddenCount → V :=\n  match choice.1.val with"
-        )
-        .unwrap();
-        for (i, u) in step_upds.iter().enumerate() {
-            writeln!(out, "  | {i} => {u}").unwrap();
-        }
-        out.push_str("  | _ => fun _ => sem.boolean false\n");
-        out.push_str(
-            "def erasureModel : ErasureRule.Model (EState A) (Fin HiddenCount → V) EChoice where\n\
-             \x20 initial := fun c ch => match ch with | .inl ib => evalForm sem.sym c c emptyEnv (EquivStage.initBranchForm ib) | .inr _ => False\n\
-             \x20 seed := fun c ch => match ch with | .inl ib => erasureSeed sem c (ib, ()) | .inr _ => fun _ => sem.boolean false\n\
-             \x20 step := fun c d ch => match ch with | .inl _ => False | .inr sb => evalForm sem.sym c d emptyEnv (EquivStage.stepBranchForm sb)\n\
-             \x20 update := fun c d ch h => match ch with | .inl _ => h | .inr sb => erasureUpdate sem c d (sb, ()) h\n\
-             \x20 observe := fun c => (em sem).concrete.safe c\n",
-        );
-        if constrained {
-            out.push_str(
-                "  initObserve := fun c => (em sem).constrainedConcrete.initSafe c\n\
-                 \x20 constraint := fun c => (em sem).constrainedConcrete.constraint c\n\
-                 \x20 actionConstraint := fun c d => (em sem).constrainedConcrete.actionConstraint c d\n\
-                 \x20 actionObserve := fun c d => (em sem).constrainedConcrete.actionSafe c d\n",
-            );
-        }
-        out.push_str(
-            "theorem erasure_to_equiv_cert :\n\
-             \x20 Certificate (erasureModel sem).reduced (em sem).concrete id :=\n\
-             \x20 iffCertificate\n\
-             \x20   (fun s => ⟨fun ⟨(ch : EChoice), h⟩ => match ch with | Sum.inl ib => (init_fold_iff sem s s).mp ⟨ib, h⟩ | Sum.inr _ => False.elim h,\n\
-             \x20     fun h => let ⟨ib, hb⟩ := (init_fold_iff sem s s).mpr h; ⟨Sum.inl ib, hb⟩⟩)\n\
-             \x20   (fun s t => ⟨fun ⟨(ch : EChoice), h⟩ => match ch with | Sum.inl _ => False.elim h | Sum.inr sb => (step_fold_iff sem s t).mp ⟨sb, h⟩,\n\
-             \x20     fun h => let ⟨sb, hb⟩ := (step_fold_iff sem s t).mpr h; ⟨Sum.inr sb, hb⟩⟩)\n\
-             \x20   (fun _ => Iff.rfl)\n\
-             abbrev erasureEquivProject (s : EState A × (Fin HiddenCount → V)) := EquivRule.project (id ((erasureModel sem).project s))\n\
-             theorem erasure_equiv_cert :\n\
-             \x20 Certificate (erasureModel sem).concrete (em sem).reduced (erasureEquivProject sem) := by\n\
-             \x20 let c := compose (erasureModel sem).certificate (compose (erasure_to_equiv_cert sem) (em sem).certificate)\n\
-             \x20 exact c\n",
-        );
-        if constrained {
-            out.push_str(
-                "theorem erasure_to_equiv_constrained_cert :\n\
-                 \x20 ConstrainedCertificate (erasureModel sem).constrainedReduced (em sem).constrainedConcrete id :=\n\
-                 \x20 iffConstrainedCertificate\n\
-                 \x20   (fun s => ⟨fun ⟨(ch : EChoice), h⟩ => match ch with | Sum.inl ib => (init_fold_iff sem s s).mp ⟨ib, h⟩ | Sum.inr _ => False.elim h,\n\
-                 \x20     fun h => let ⟨ib, hb⟩ := (init_fold_iff sem s s).mpr h; ⟨Sum.inl ib, hb⟩⟩)\n\
-                 \x20   (fun s t => ⟨fun ⟨(ch : EChoice), h⟩ => match ch with | Sum.inl _ => False.elim h | Sum.inr sb => (step_fold_iff sem s t).mp ⟨sb, h⟩,\n\
-                 \x20     fun h => let ⟨sb, hb⟩ := (step_fold_iff sem s t).mpr h; ⟨Sum.inr sb, hb⟩⟩)\n\
-                 \x20   (fun _ => Iff.rfl) (fun _ => Iff.rfl) (fun _ => Iff.rfl) (fun _ _ => Iff.rfl) (fun _ _ => Iff.rfl)\n\
-                 theorem erasure_equiv_constrained_cert :\n\
-                 \x20 ConstrainedCertificate (erasureModel sem).constrainedConcrete (em sem).constrainedReduced (erasureEquivProject sem) := by\n\
-                 \x20 let c := composeConstrained (erasureModel sem).constrained_certificate\n\
-                 \x20   (composeConstrained (erasure_to_equiv_constrained_cert sem) (em sem).constrained_certificate)\n\
-                 \x20 exact c\n",
-            );
-        }
-    }
-
+fn write_equiv_sym_derived_wrapper(out: &mut String, has_deps: bool, has_erasure: bool, constrained: bool) {
     let (core_ty, state_of, core_init, core_step, ds_sys, ds_after, ds_proj, ds_cert, ds_csys, ds_cafter, ds_ccert, init_iff) =
         if has_erasure {
             (
@@ -1005,7 +829,6 @@ fn emit_equiv_sym_composed(
                 "fun s => ⟨fun ⟨ib, _, h⟩ => (init_fold_iff sem s s).mp ⟨ib, h⟩, fun h => let ⟨ib, hb⟩ := (init_fold_iff sem s s).mpr h; ⟨ib, (), hb⟩⟩",
             )
         };
-
     let (cr, kr, frame_proof) = if has_deps {
         let hstep = if has_erasure { "hs" } else { "hb" };
         (
@@ -1036,15 +859,8 @@ fn emit_equiv_sym_composed(
              fun h => let ⟨sb, hb⟩ := (step_fold_iff sem s t).mpr h; ⟨sb, (), hb, {frame_proof}⟩⟩"
         )
     };
-    if has_deps {
-        out.push_str(
-            "theorem kmapWritesActor_all_false :\n\
-             \x20 ∀ (sb : Fin DerivedStage.StepCount) (m : Fin DerivedStage.KMapCount),\n\
-             \x20   DerivedStage.kmapWritesActor sb m = false := by decide\n",
-        );
-    }
     write_derived_model_body(
-        &mut out,
+        out,
         &DerivedModelSpec {
             step_pfx: "DerivedStage.",
             core_state_ty: core_ty,
@@ -1069,6 +885,131 @@ fn emit_equiv_sym_composed(
             constrained,
         },
     );
+}
+
+/// Emit `GeneratedSequentialSymmetry` for `DerivedState (+ Erasure?) -> EquivRule`
+/// (no `PhaseField`), proving `coreWrites_sound` / `kmapWritesGlobal_sound` via
+/// `EquivRule.evalForm_preservesVar` (or `Fin.elim0` when zero deps).
+#[allow(clippy::too_many_arguments)]
+fn emit_equiv_sym_composed(
+    env: &SymCertEnv<'_>,
+    totality: &sym_totality::TotalityChecker<'_>,
+    derived: &DerivedPlan,
+    erasure: Option<(&ErasurePlan, &[Branch], &[Branch])>,
+    opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
+    init2: &[Branch],
+    steps2: &[Branch],
+    spec2: CheckSpec<'_>,
+    var_layouts: Option<&[ScalarsetLayout]>,
+) -> Option<OpenCert> {
+    let stage = prepare_equiv_sym_stage(env, totality, derived, init2, steps2, spec2, var_layouts)?;
+    let prepared_erasure = match erasure {
+        Some((ep, e_init, e_steps)) => Some(prepare_erasure_stage(env.program, ep, e_init, e_steps, opaque_vars)?),
+        None => None,
+    };
+    let constrained = spec2.is_constrained();
+    let has_erasure = prepared_erasure.is_some();
+
+    let mut out = String::from(include_str!("../../PipelineCertificate.lean"));
+    out.push_str(include_str!("../../DerivedStateCertificate.lean"));
+    if has_erasure {
+        out.push_str(include_str!("../../ErasureCertificate.lean"));
+    }
+    out.push_str(include_str!("../../EquivSymCertificate.lean"));
+    out.push_str(include_str!("../../OrbitQuotient.lean"));
+    out.push_str("\nnamespace TlxOptimization.GeneratedSequentialSymmetry\nopen TlxOptimization PipelineRule DerivedStateRule");
+    if has_erasure {
+        out.push_str(" ErasureRule");
+    }
+    out.push_str(
+        " EquivRule\n\
+         noncomputable section\n\
+         set_option linter.unusedVariables false\n\
+         set_option maxRecDepth 20000\n\
+         set_option maxHeartbeats 0\n",
+    );
+    write_equiv_stage_namespace(&mut out, env, &stage, constrained);
+    let identity_map: Vec<usize> = (0..steps2.len()).collect();
+    write_derived_stage_namespace(&mut out, env.program, derived, init2.len(), steps2.len(), &identity_map);
+    write_equiv_derived_frame_proofs(&mut out, &stage);
+    if let Some(ref er) = prepared_erasure {
+        write_erasure_atom_defs(&mut out, er);
+    }
+
+    out.push_str(
+        "abbrev EVal (A : Type) [HasNatAtom A] := Val EquivStage.groupSizes A\n\
+         abbrev EState (A : Type) [HasNatAtom A] := EquivStage.VarId → EVal A\n\
+         structure Semantics (A V W : Type) [HasNatAtom A] where\n\
+         \x20 sym : EquivStage.Semantics A\n\
+         \x20 evalScalar : Fin DerivedStage.SCount → (Fin DerivedStage.CoreCount → EVal A) → (Fin DerivedStage.KMapCount → EVal A → EVal A) → EVal A\n\
+         \x20 evalMap : Fin DerivedStage.MCount → (Fin DerivedStage.CoreCount → EVal A) → (Fin DerivedStage.KMapCount → EVal A → EVal A) → EVal A → EVal A\n",
+    );
+    if has_erasure {
+        out.push_str(
+            "  value : Nat → EState A → V\n\
+             \x20 initExpr : Nat → EState A → W → V\n\
+             \x20 updateExpr : Nat → EState A → EState A → W → (Fin HiddenCount → V) → V\n\
+             \x20 number : Int → V\n\
+             \x20 string : String → V\n\
+             \x20 boolean : Bool → V\n",
+        );
+    }
+    let sem_sig = if has_erasure {
+        "{A V : Type} [HasNatAtom A] (sem : Semantics A V Unit)"
+    } else {
+        "{A V W : Type} [HasNatAtom A] (sem : Semantics A V W)"
+    };
+    writeln!(out, "variable {sem_sig}").unwrap();
+    out.push_str("def em := EquivStage.model sem.sym\n");
+
+    let fold_args = format!("{sem_sig} (s t : EState A)");
+    write_fold_or_iff_proof(
+        &mut out,
+        "init_fold_iff",
+        stage.init_forms.len(),
+        "EquivStage.initBranchForm",
+        "EquivStage.initForm",
+        &fold_args,
+    );
+    write_fold_or_iff_proof(
+        &mut out,
+        "step_fold_iff",
+        stage.step_forms.len(),
+        "EquivStage.stepBranchForm",
+        "EquivStage.nextForm",
+        &fold_args,
+    );
+
+    if let Some(ref er) = prepared_erasure {
+        out.push_str("abbrev EChoice := Fin DerivedStage.InitCount ⊕ Fin DerivedStage.StepCount\n");
+        write_erasure_downstream_bridge(
+            &mut out,
+            er,
+            &ErasureBridgeSpec {
+                params: sem_sig,
+                state_ty: "EState A",
+                seed_choice_ty: "Fin DerivedStage.InitCount × Unit",
+                update_choice_ty: "Fin DerivedStage.StepCount × Unit",
+                step_case_branches: None,
+                model_choice_ty: "EChoice",
+                model_initial: "fun c ch => match ch with | .inl ib => evalForm sem.sym c c emptyEnv (EquivStage.initBranchForm ib) | .inr _ => False",
+                model_seed: "fun c ch => match ch with | .inl ib => erasureSeed sem c (ib, ()) | .inr _ => fun _ => sem.boolean false",
+                model_step: "fun c d ch => match ch with | .inl _ => False | .inr sb => evalForm sem.sym c d emptyEnv (EquivStage.stepBranchForm sb)",
+                model_update: "fun c d ch h => match ch with | .inl _ => h | .inr sb => erasureUpdate sem c d (sb, ()) h",
+                downstream_model: "(em sem)",
+                downstream_proj: "EquivRule.project",
+                bridge_suffix: "equiv",
+                composed_proj_name: "erasureEquivProject",
+                composed_cert_name: "erasure_equiv_cert",
+                composed_ccert_name: "erasure_equiv_constrained_cert",
+                init_iff_proof: "fun s => ⟨fun ⟨(ch : EChoice), h⟩ => match ch with | Sum.inl ib => (init_fold_iff sem s s).mp ⟨ib, h⟩ | Sum.inr _ => False.elim h, fun h => let ⟨ib, hb⟩ := (init_fold_iff sem s s).mpr h; ⟨Sum.inl ib, hb⟩⟩",
+                step_iff_proof: "fun s t => ⟨fun ⟨(ch : EChoice), h⟩ => match ch with | Sum.inl _ => False.elim h | Sum.inr sb => (step_fold_iff sem s t).mp ⟨sb, h⟩, fun h => let ⟨sb, hb⟩ := (step_fold_iff sem s t).mpr h; ⟨Sum.inr sb, hb⟩⟩",
+                constrained,
+            },
+        );
+    }
+
+    write_equiv_sym_derived_wrapper(&mut out, stage.has_deps(), has_erasure, constrained);
     let mut decls = String::new();
     write_cert_footer(&mut decls, "(derivedModel sem).DState", constrained, true);
     let axioms: &[&str] = if constrained { &CONSTRAINED_AXIOMS } else { &[] };

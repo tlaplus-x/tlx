@@ -555,7 +555,8 @@ pub(in crate::optimize::phase) fn symmetry_projection_certificate_with_typed_gro
     view: &Expr,
     oracle: Option<&dyn ConstOracle>,
 ) -> Option<CertifiedSymmetry> {
-    use super::erasure::record_fields::{parse_erased_view, rewrite_record_domains, simplify_pure_const_with};
+    use super::erasure::record_fields::{parse_erased_view, rewrite_record_domains};
+    use super::simplify_pure_const_with;
 
     let parsed = parse_erased_view(program, view)?;
     let (groups, all_keys) = validate_typed_groups(groups)?;

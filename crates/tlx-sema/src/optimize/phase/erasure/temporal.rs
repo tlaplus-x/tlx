@@ -10,12 +10,12 @@ use std::sync::Arc;
 use tlx_front::cfg::Config;
 
 use super::super::{
-    expr_alpha_eq, sym_totality::TotalityChecker, Branch, CheckSpec, FieldProjection, OpenCert, ProofCertKind, TemporalSpec,
+    expr_alpha_eq, simplify_pure_const_with, sym_totality::TotalityChecker, Branch, CheckSpec, FieldProjection, OpenCert, ProofCertKind,
+    TemporalSpec,
 };
 use super::emit::{Emitter, ProjectedSlot};
 use super::record_fields::{
-    branch_record_binding, extract_var_field_read, is_var_field_read, simplify_pure_const_with, HiddenSlot, PartialRecordPlan, ReadCoord,
-    RecordBranchBinding,
+    branch_record_binding, extract_var_field_read, is_var_field_read, HiddenSlot, PartialRecordPlan, ReadCoord, RecordBranchBinding,
 };
 use super::temporal_witness::{
     analyze_fair_sub, find_branch_change_witness, reads_independent_of_hidden, ChangeWitness, LeanWitness, SubAnalysis, SubAtom,

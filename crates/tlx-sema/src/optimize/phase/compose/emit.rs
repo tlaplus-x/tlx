@@ -2,121 +2,38 @@
 //! `Erasure`, and `PhaseField` sequentially via `TlxOptimization.compose` and
 //! `TlxOptimization.composeConstrained` (zero pairwise certificate files).
 
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write;
 
-use crate::{optimize::lean::literal, Program};
-
-use super::super::{
-    cert::{push_constrained_corollaries, CONSTRAINED_AXIOMS},
-    derived::{emit::write_derived_spec_tables, DerivedPlan},
-    erasure::{emit::Emitter as ErasureEmitter, ErasurePlan},
-    liveness::lean::PreparedFieldStage,
-    Branch, CheckSpec, OpenCert,
+use crate::{
+    hir::{DefId, VarId},
+    Program,
 };
 
-pub(super) const FIELD_INIT_IFF_PROD: &str =
-    "fun s => ⟨fun ⟨⟨b, w⟩, hi, hs⟩ => ⟨s.1, b, w, hi, hs⟩, fun ⟨c, b, w, hi, hs⟩ => by have hc : s.1 = c := congrArg Prod.fst hs; subst hc; exact ⟨(b, w), hi, hs⟩⟩";
+use super::super::{
+    cert::CONSTRAINED_AXIOMS, derived::DerivedPlan, erasure::ErasurePlan, liveness::lean::PreparedFieldStage, Branch, CheckSpec, OpenCert,
+};
+use super::bridge::{
+    prepare_erasure_stage, prepare_erasure_stage_with_obs, write_cert_footer, write_derived_frame_cond, write_derived_model_body,
+    write_derived_stage_namespace, write_erasure_as_top_level, write_erasure_atom_defs, write_erasure_downstream_bridge,
+    write_erasure_seed_and_update, write_framed_field_model, DerivedModelSpec, ErasureBridgeSpec, PreparedErasureObs, PreparedErasureStage,
+    FIELD_INIT_IFF_CURRIED, FIELD_INIT_IFF_PROD,
+};
 
-pub(super) const FIELD_INIT_IFF_CURRIED: &str =
-    "fun s => ⟨fun ⟨b, w, hi, hs⟩ => ⟨s.1, b, w, hi, hs⟩, fun ⟨c, b, w, hi, hs⟩ => by have hc : s.1 = c := congrArg Prod.fst hs; subst hc; exact ⟨b, w, hi, hs⟩⟩";
+const SEQ_PROJ_PREAMBLE: &str = "\
+noncomputable section
+set_option linter.unusedVariables false
+set_option maxRecDepth 20000
+set_option maxHeartbeats 0
+attribute [local instance] Classical.propDecidable
+";
 
-pub(super) fn write_cert_footer(out: &mut String, state_ty: &str, constrained: bool, has_derived: bool) {
-    let (opt_correct, deadlock_state_ty) = if has_derived {
-        (
-            "theorem optimization_correct :\n\
-             \x20 (∀ s, Reachable (rawBefore sem) s → (rawBefore sem).safe s) ↔\n\
-             \x20 (∀ a, Reachable (rawAfter sem) a → (rawAfter sem).safe a) :=\n\
-             \x20 DerivedStateRule.reachable_optimization_correct (certificate sem)",
-            format!("{{ x : {state_ty} // Reachable (rawBefore sem) x }}"),
-        )
-    } else {
-        (
-            "theorem optimization_correct :\n\
-             \x20 (∀ s, Reachable (before sem) s → (before sem).safe s) ↔\n\
-             \x20 (∀ a, Reachable (after sem) a → (after sem).safe a) :=\n\
-             \x20 TlxOptimization.safety_iff (certificate sem)",
-            state_ty.to_string(),
-        )
-    };
-    writeln!(
-        out,
-        "{opt_correct}\n\
-         theorem specification_correct :\n\
-         \x20 (∀ s, Reachable (withStuttering (before sem)) s → (before sem).safe s) ↔\n\
-         \x20 (∀ a, Reachable (withStuttering (after sem)) a → (after sem).safe a) := by\n\
-         \x20 simp only [stuttering_reachable_iff]\n\
-         \x20 exact TlxOptimization.safety_iff (certificate sem)\n\
-         theorem counterexample_lifts {{a}} (ha : Reachable (after sem) a) (bad : ¬ (after sem).safe a) :\n\
-         \x20 ∃ s, Reachable (before sem) s ∧ project sem s = a ∧ ¬ (before sem).safe s := by\n\
-         \x20 obtain ⟨s, hs, hp⟩ := TlxOptimization.reachable_backward (certificate sem) ha\n\
-         \x20 exact ⟨s, hs, hp, fun ok => bad (hp ▸ ((certificate sem).observe s).mp ok)⟩\n\
-         theorem deadlock_preserved (s : {deadlock_state_ty}) :\n\
-         \x20 (¬ ∃ t, (before sem).next s t) ↔ (¬ ∃ a, (after sem).next (project sem s) a) := by\n\
-         \x20 constructor\n\
-         \x20 · intro no ⟨a, ha⟩\n\
-         \x20   obtain ⟨t, ht, _⟩ := ((certificate sem).next s a).mp ha\n\
-         \x20   exact no ⟨t, ht⟩\n\
-         \x20 · intro no ⟨t, ht⟩\n\
-         \x20   exact no ⟨project sem t, ((certificate sem).next s (project sem t)).mpr ⟨t, ht, rfl⟩⟩"
-    )
-    .unwrap();
-    if constrained {
-        push_constrained_corollaries(out);
+fn pad_field_branch_map(field: &PreparedFieldStage) -> Vec<usize> {
+    let mut branch_to_orig = field.case_branches.clone();
+    while branch_to_orig.len() < field.branch_count {
+        branch_to_orig.push(0);
     }
-}
-
-pub(super) fn write_derived_stage_namespace(
-    out: &mut String,
-    program: &Program,
-    derived_plan: &DerivedPlan,
-    init_count: usize,
-    step_count: usize,
-    branch_to_orig: &[usize],
-) -> &'static str {
-    let step_map: Vec<usize> = if branch_to_orig.len() == step_count {
-        branch_to_orig.to_vec()
-    } else {
-        (0..step_count).map(|i| branch_to_orig.get(i).copied().unwrap_or(0)).collect()
-    };
-    out.push_str("namespace DerivedStage\n");
-    write_derived_spec_tables(out, program, derived_plan, "", init_count, &step_map);
-    out.push_str("end DerivedStage\n");
-    "DerivedStage."
-}
-
-#[allow(clippy::too_many_arguments)]
-fn write_erasure_transfer_defs(
-    out: &mut String,
-    emitter: &mut ErasureEmitter<'_>,
-    initial: &[Branch],
-    steps: &[Branch],
-    case_branches: &[usize],
-    c_ty: &str,
-    choice_ty: &str,
-    params: &str,
-) -> Option<()> {
-    let init_pairs: Vec<(String, String)> = initial.iter().map(|b| emitter.branch(b, false)).collect::<Option<_>>()?;
-    let step_pairs: Vec<(String, String)> = steps.iter().map(|b| emitter.branch(b, true)).collect::<Option<_>>()?;
-    for (i, atom) in emitter.atoms.iter().enumerate() {
-        writeln!(out, "def erasureAtom{i}HIR : String := {}", literal(atom)).unwrap();
-    }
-    writeln!(out, "def erasureSeed {params} (c : {c_ty}) (choice : {choice_ty}) : Fin HiddenCount → V :=\n  match choice.1.val with")
-        .unwrap();
-    for (i, (_, upd)) in init_pairs.iter().enumerate() {
-        writeln!(out, "  | {i} => {upd}").unwrap();
-    }
-    out.push_str("  | _ => fun _ => sem.boolean false\n");
-
-    writeln!(
-        out,
-        "def erasureUpdate {params} (c d : {c_ty}) (choice : {choice_ty}) (h : Fin HiddenCount → V) : Fin HiddenCount → V :=\n  match choice.1.val with"
-    )
-    .unwrap();
-    for (ci, &orig_b) in case_branches.iter().enumerate() {
-        writeln!(out, "  | {ci} => {}", step_pairs[orig_b].1).unwrap();
-    }
-    out.push_str("  | _ => fun _ => sem.boolean false\n");
-    Some(())
+    branch_to_orig
 }
 
 /// Emit `GeneratedSequentialProjection` for `Erasure -> PhaseField` (2 stages).
@@ -126,31 +43,21 @@ pub(super) fn emit_erasure_field(
     erasure_plan: &ErasurePlan,
     erasure_initial: &[Branch],
     erasure_steps: &[Branch],
-    opaque_vars: &std::collections::HashMap<crate::hir::DefId, Option<std::collections::BTreeSet<crate::hir::VarId>>>,
+    opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
     field: &PreparedFieldStage,
 ) -> Option<OpenCert> {
-    let mut emitter = ErasureEmitter::new(program, &erasure_plan.omitted_whole, &erasure_plan.partial, &erasure_plan.schemas, opaque_vars);
-    if emitter.slots.is_empty() {
-        return None;
-    }
+    let erasure = prepare_erasure_stage(program, erasure_plan, erasure_initial, erasure_steps, opaque_vars)?;
     let constrained = field.constrained;
     let mut out = String::from(include_str!("../../ErasureCertificate.lean"));
     out.push_str(include_str!("../../FieldCertificate.lean"));
-    out.push_str(
-        "\nnamespace TlxOptimization.GeneratedSequentialProjection\n\
-         open TlxOptimization ErasureRule FieldRule\n\
-         noncomputable section\n\
-         set_option linter.unusedVariables false\n\
-         set_option maxRecDepth 20000\n\
-         set_option maxHeartbeats 0\n\
-         attribute [local instance] Classical.propDecidable\n\
-         namespace FieldStage\n",
-    );
+    out.push_str("\nnamespace TlxOptimization.GeneratedSequentialProjection\nopen TlxOptimization ErasureRule FieldRule\n");
+    out.push_str(SEQ_PROJ_PREAMBLE);
+    out.push_str("namespace FieldStage\n");
     out.push_str(&field.body);
     out.push_str("end FieldStage\n");
 
-    writeln!(out, "abbrev FState (C V : Type) := FieldRule.State C FieldStage.Key FieldStage.Phase FieldStage.Field V").unwrap();
-    writeln!(out, "abbrev HiddenCount : Nat := {}", emitter.slots.len()).unwrap();
+    out.push_str("abbrev FState (C V : Type) := FieldRule.State C FieldStage.Key FieldStage.Phase FieldStage.Field V\n");
+    write_erasure_atom_defs(&mut out, &erasure);
     out.push_str(
         "structure Semantics (C V W : Type) where\n\
          \x20 field : FieldStage.Semantics C V W\n\
@@ -163,64 +70,39 @@ pub(super) fn emit_erasure_field(
     );
     let params = "{C V W : Type} (sem : Semantics C V W)";
     writeln!(out, "variable {params}").unwrap();
-    write_erasure_transfer_defs(
+    write_erasure_downstream_bridge(
         &mut out,
-        &mut emitter,
-        erasure_initial,
-        erasure_steps,
-        &field.case_branches,
-        "FState C V",
-        "FieldStage.BranchId × W",
-        params,
-    )?;
-
-    out.push_str(
-        "def erasureModel : ErasureRule.Model (FState C V) (Fin HiddenCount → V) (FieldStage.BranchId × W) where\n\
-         \x20 initial := fun f w => (FieldStage.model sem.field).initial f.1 w.1 w.2 ∧ f = (FieldStage.model sem.field).seed f.1 w.1 w.2\n\
-         \x20 seed := erasureSeed sem\n\
-         \x20 step := fun f f' w => (FieldStage.model sem.field).enabled f f'.1 w.1 w.2 ∧ f' = (FieldStage.model sem.field).advance f f'.1 w.1 w.2\n\
-         \x20 update := erasureUpdate sem\n\
-         \x20 observe := fun f => (FieldStage.model sem.field).concrete.safe f\n",
+        &erasure,
+        &ErasureBridgeSpec {
+            params,
+            state_ty: "FState C V",
+            seed_choice_ty: "FieldStage.BranchId × W",
+            update_choice_ty: "FieldStage.BranchId × W",
+            step_case_branches: Some(&field.case_branches),
+            model_choice_ty: "FieldStage.BranchId × W",
+            model_initial: "fun f w => (FieldStage.model sem.field).initial f.1 w.1 w.2 ∧ f = (FieldStage.model sem.field).seed f.1 w.1 w.2",
+            model_seed: "erasureSeed sem",
+            model_step: "fun f f' w => (FieldStage.model sem.field).enabled f f'.1 w.1 w.2 ∧ f' = (FieldStage.model sem.field).advance f f'.1 w.1 w.2",
+            model_update: "erasureUpdate sem",
+            downstream_model: "(FieldStage.model sem.field)",
+            downstream_proj: "(FieldStage.model sem.field).project",
+            bridge_suffix: "field",
+            composed_proj_name: "erasureFieldProject",
+            composed_cert_name: "erasure_field_cert",
+            composed_ccert_name: "erasure_field_constrained_cert",
+            init_iff_proof: FIELD_INIT_IFF_PROD,
+            step_iff_proof: "fun _ _ => Prod.exists",
+            constrained,
+        },
     );
-    if constrained {
-        out.push_str(
-            "  initObserve := fun f => (FieldStage.model sem.field).constrainedConcrete.initSafe f\n\
-             \x20 constraint := fun f => (FieldStage.model sem.field).constrainedConcrete.constraint f\n\
-             \x20 actionConstraint := fun f f' => (FieldStage.model sem.field).constrainedConcrete.actionConstraint f f'\n\
-             \x20 actionObserve := fun f f' => (FieldStage.model sem.field).constrainedConcrete.actionSafe f f'\n",
-        );
-    }
-    writeln!(
-        out,
-        "theorem erasure_to_field_cert :\n\
-         \x20 Certificate (erasureModel sem).reduced (FieldStage.model sem.field).concrete id :=\n\
-         \x20 iffCertificate ({FIELD_INIT_IFF_PROD}) (fun _ _ => Prod.exists) (fun _ => Iff.rfl)\n\
-         def before := (erasureModel sem).concrete\n\
-         def after := (FieldStage.model sem.field).reduced\n\
-         abbrev project (s : FState C V × (Fin HiddenCount → V)) : FState C V :=\n\
-         \x20 (FieldStage.model sem.field).project (id ((erasureModel sem).project s))\n\
-         theorem certificate : Certificate (before sem) (after sem) (project sem) := by\n\
-         \x20 let c := compose (erasureModel sem).certificate (compose (erasure_to_field_cert sem) (FieldStage.model sem.field).certificate)\n\
-         \x20 exact c"
-    )
-    .unwrap();
-    if constrained {
-        writeln!(
-            out,
-            "theorem erasure_to_field_constrained_cert :\n\
-             \x20 ConstrainedCertificate (erasureModel sem).constrainedReduced (FieldStage.model sem.field).constrainedConcrete id :=\n\
-             \x20 iffConstrainedCertificate ({FIELD_INIT_IFF_PROD}) (fun _ _ => Prod.exists) (fun _ => Iff.rfl)\n\
-             \x20   (fun _ => Iff.rfl) (fun _ => Iff.rfl) (fun _ _ => Iff.rfl) (fun _ _ => Iff.rfl)\n\
-             def constrainedBefore := (erasureModel sem).constrainedConcrete\n\
-             def constrainedAfter := (FieldStage.model sem.field).constrainedReduced\n\
-             theorem constrained_certificate :\n\
-             \x20 ConstrainedCertificate (constrainedBefore sem) (constrainedAfter sem) (project sem) := by\n\
-             \x20 let c := composeConstrained (erasureModel sem).constrained_certificate\n\
-             \x20   (composeConstrained (erasure_to_field_constrained_cert sem) (FieldStage.model sem.field).constrained_certificate)\n\
-             \x20 exact c"
-        )
-        .unwrap();
-    }
+    write_erasure_as_top_level(
+        &mut out,
+        "(FieldStage.model sem.field)",
+        "erasureFieldProject",
+        "erasure_field_cert",
+        "erasure_field_constrained_cert",
+        constrained,
+    );
     let mut decls = String::new();
     write_cert_footer(&mut decls, "FState C V × (Fin HiddenCount → V)", constrained, false);
     let axioms: &[&str] = if constrained { &CONSTRAINED_AXIOMS } else { &[] };
@@ -234,7 +116,7 @@ pub(super) fn emit_derived_composed(
     program: &Program,
     derived_plan: &DerivedPlan,
     erasure: Option<(&ErasurePlan, &[Branch], &[Branch], CheckSpec<'_>)>,
-    opaque_vars: &std::collections::HashMap<crate::hir::DefId, Option<std::collections::BTreeSet<crate::hir::VarId>>>,
+    opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
     field: Option<&PreparedFieldStage>,
     constrained: bool,
 ) -> Option<OpenCert> {
@@ -253,127 +135,35 @@ pub(super) fn emit_derived_composed(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn emit_derived_erasure(
-    program: &Program,
-    derived_plan: &DerivedPlan,
-    eplan: &ErasurePlan,
-    e_init: &[Branch],
-    e_steps: &[Branch],
-    e_spec: CheckSpec<'_>,
-    opaque_vars: &std::collections::HashMap<crate::hir::DefId, Option<std::collections::BTreeSet<crate::hir::VarId>>>,
+fn write_standalone_erasure_for_derived(
+    out: &mut String,
+    erasure: &PreparedErasureStage,
+    obs: &PreparedErasureObs,
+    params: &str,
+    frame_clause: &str,
     constrained: bool,
-) -> Option<OpenCert> {
-    let mut emitter = ErasureEmitter::new(program, &eplan.omitted_whole, &eplan.partial, &eplan.schemas, opaque_vars);
-    if emitter.slots.is_empty() {
-        return None;
-    }
-    let has_deps = !derived_plan.core_coords.is_empty() || !derived_plan.kmap_vars.is_empty();
-    let init_pairs: Vec<(String, String)> = e_init.iter().map(|b| emitter.branch(b, false)).collect::<Option<_>>()?;
-    let step_pairs: Vec<(String, String)> = e_steps.iter().map(|b| emitter.branch(b, true)).collect::<Option<_>>()?;
-    let obs_terms: Vec<String> =
-        e_spec.invariants.iter().map(|e| Some(format!("sem.observe {} c", emitter.atom(e)?))).collect::<Option<_>>()?;
-    let init_obs_terms: Vec<String> =
-        e_spec.init_props.iter().map(|e| Some(format!("sem.observe {} c", emitter.atom(e)?))).collect::<Option<_>>()?;
-    let constr_terms: Vec<String> =
-        e_spec.constraints.iter().map(|e| Some(format!("sem.observe {} c", emitter.atom(e)?))).collect::<Option<_>>()?;
-    let aconstr_terms: Vec<String> =
-        e_spec.action_constraints.iter().map(|e| Some(format!("sem.actionObserve {} c d", emitter.atom(e)?))).collect::<Option<_>>()?;
-    let aobs_terms: Vec<String> =
-        e_spec.action_props.iter().map(|e| Some(format!("sem.actionObserve {} c d", emitter.atom(e)?))).collect::<Option<_>>()?;
-
-    let mut out = String::from(include_str!("../../PipelineCertificate.lean"));
-    out.push_str(include_str!("../../DerivedStateCertificate.lean"));
-    out.push_str(include_str!("../../ErasureCertificate.lean"));
-    out.push_str(
-        "\nnamespace TlxOptimization.GeneratedSequentialProjection\n\
-         open TlxOptimization PipelineRule DerivedStateRule ErasureRule\n\
-         noncomputable section\n\
-         set_option linter.unusedVariables false\n\
-         set_option maxRecDepth 20000\n\
-         set_option maxHeartbeats 0\n\
-         attribute [local instance] Classical.propDecidable\n",
-    );
-    let step_map: Vec<usize> = (0..e_steps.len()).collect();
-    let step_pfx = write_derived_stage_namespace(&mut out, program, derived_plan, e_init.len(), e_steps.len(), &step_map);
-    writeln!(out, "abbrev HiddenCount : Nat := {}", emitter.slots.len()).unwrap();
-    for (i, atom) in emitter.atoms.iter().enumerate() {
-        writeln!(out, "def erasureAtom{i}HIR : String := {}", literal(atom)).unwrap();
-    }
-    out.push_str(
-        "structure Semantics (C K V W : Type) where\n\
-         \x20 defaultVal : V\n\
-         \x20 actor : Fin DerivedStage.StepCount → W → K\n\
-         \x20 evalScalar : Fin DerivedStage.SCount → (Fin DerivedStage.CoreCount → V) → (Fin DerivedStage.KMapCount → K → V) → V\n\
-         \x20 evalMap : Fin DerivedStage.MCount → (Fin DerivedStage.CoreCount → V) → (Fin DerivedStage.KMapCount → K → V) → K → V\n\
-         \x20 test : Nat → C → C → W → Prop\n\
-         \x20 value : Nat → C → V\n\
-         \x20 initExpr : Nat → C → W → V\n\
-         \x20 updateExpr : Nat → C → C → W → (Fin HiddenCount → V) → V\n\
-         \x20 observe : Nat → C → Prop\n",
-    );
-    if constrained {
-        out.push_str("  actionObserve : Nat → C → C → Prop\n");
-    }
-    if has_deps {
-        out.push_str(
-            "  readScalar : C → Fin DerivedStage.CoreCount → V\n\
-             \x20 readKMap : C → Fin DerivedStage.KMapCount → K → V\n",
-        );
-    }
-    out.push_str("  number : Int → V\n  string : String → V\n  boolean : Bool → V\n");
-
-    let params = "{C K V W : Type} (sem : Semantics C K V W)";
-    writeln!(out, "variable {params}").unwrap();
-    let frame_clause = if has_deps {
-        writeln!(
-            out,
-            "def derivedFrameCond (sb : Fin DerivedStage.StepCount) (c d : C) (w : W) : Prop :=\n\
-             \x20 (∀ idx : Fin DerivedStage.CoreCount, {step_pfx}coreWrites sb idx = false → sem.readScalar d idx = sem.readScalar c idx) ∧\n\
-             \x20 (∀ idx : Fin DerivedStage.KMapCount, ∀ k : K,\n\
-             \x20   {step_pfx}kmapWritesGlobal sb idx = false → (k ≠ sem.actor sb w ∨ {step_pfx}kmapWritesActor sb idx = false) →\n\
-             \x20   sem.readKMap d idx k = sem.readKMap c idx k)"
-        )
-        .unwrap();
-        " ∧ derivedFrameCond sem choice.1 c d choice.2"
-    } else {
-        ""
-    };
-
+) {
     writeln!(out, "def erasureInitial {params} (c : C) (choice : Fin DerivedStage.InitCount × W) : Prop :=\n  match choice.1.val with")
         .unwrap();
-    for (i, (g, _)) in init_pairs.iter().enumerate() {
+    for (i, g) in erasure.init_guards.iter().enumerate() {
         writeln!(out, "  | {i} => {g}").unwrap();
     }
     out.push_str("  | _ => False\n");
-    writeln!(
-        out,
-        "def erasureSeed {params} (c : C) (choice : Fin DerivedStage.InitCount × W) : Fin HiddenCount → V :=\n  match choice.1.val with"
-    )
-    .unwrap();
-    for (i, (_, u)) in init_pairs.iter().enumerate() {
-        writeln!(out, "  | {i} => {u}").unwrap();
-    }
-    out.push_str("  | _ => fun _ => sem.boolean false\n");
     writeln!(out, "def erasureStep {params} (c d : C) (choice : Fin DerivedStage.StepCount × W) : Prop :=\n  (match choice.1.val with")
         .unwrap();
-    for (i, (g, _)) in step_pairs.iter().enumerate() {
+    for (i, g) in erasure.step_guards.iter().enumerate() {
         writeln!(out, "  | {i} => {g}").unwrap();
     }
     writeln!(out, "  | _ => False){frame_clause}").unwrap();
-    writeln!(out, "def erasureUpdate {params} (c d : C) (choice : Fin DerivedStage.StepCount × W) (h : Fin HiddenCount → V) : Fin HiddenCount → V :=\n  match choice.1.val with").unwrap();
-    for (i, (_, u)) in step_pairs.iter().enumerate() {
-        writeln!(out, "  | {i} => {u}").unwrap();
-    }
-    out.push_str("  | _ => fun _ => sem.boolean false\n");
+    write_erasure_seed_and_update(out, erasure, params, "C", "Fin DerivedStage.InitCount × W", "Fin DerivedStage.StepCount × W", None);
 
     let join_conj = |xs: &[String]| if xs.is_empty() { "True".to_string() } else { xs.join(" ∧ ") };
-    writeln!(out, "def erasureObserve {params} (c : C) : Prop := {}", join_conj(&obs_terms)).unwrap();
+    writeln!(out, "def erasureObserve {params} (c : C) : Prop := {}", join_conj(&obs.obs)).unwrap();
     if constrained {
-        writeln!(out, "def erasureInitObserve {params} (c : C) : Prop := {}", join_conj(&init_obs_terms)).unwrap();
-        writeln!(out, "def erasureConstraint {params} (c : C) : Prop := {}", join_conj(&constr_terms)).unwrap();
-        writeln!(out, "def erasureActionConstraint {params} (c d : C) : Prop := {}", join_conj(&aconstr_terms)).unwrap();
-        writeln!(out, "def erasureActionObserve {params} (c d : C) : Prop := {}", join_conj(&aobs_terms)).unwrap();
+        writeln!(out, "def erasureInitObserve {params} (c : C) : Prop := {}", join_conj(&obs.init_obs)).unwrap();
+        writeln!(out, "def erasureConstraint {params} (c : C) : Prop := {}", join_conj(&obs.constraints)).unwrap();
+        writeln!(out, "def erasureActionConstraint {params} (c d : C) : Prop := {}", join_conj(&obs.action_constraints)).unwrap();
+        writeln!(out, "def erasureActionObserve {params} (c d : C) : Prop := {}", join_conj(&obs.action_obs)).unwrap();
     }
 
     out.push_str(
@@ -393,6 +183,62 @@ fn emit_derived_erasure(
              \x20 actionObserve := erasureActionObserve sem\n",
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_derived_erasure(
+    program: &Program,
+    derived_plan: &DerivedPlan,
+    eplan: &ErasurePlan,
+    e_init: &[Branch],
+    e_steps: &[Branch],
+    e_spec: CheckSpec<'_>,
+    opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
+    constrained: bool,
+) -> Option<OpenCert> {
+    let (erasure, obs) = prepare_erasure_stage_with_obs(program, eplan, e_init, e_steps, e_spec, opaque_vars)?;
+    let has_deps = !derived_plan.core_coords.is_empty() || !derived_plan.kmap_vars.is_empty();
+
+    let mut out = String::from(include_str!("../../PipelineCertificate.lean"));
+    out.push_str(include_str!("../../DerivedStateCertificate.lean"));
+    out.push_str(include_str!("../../ErasureCertificate.lean"));
+    out.push_str(
+        "\nnamespace TlxOptimization.GeneratedSequentialProjection\nopen TlxOptimization PipelineRule DerivedStateRule ErasureRule\n",
+    );
+    out.push_str(SEQ_PROJ_PREAMBLE);
+
+    let step_map: Vec<usize> = (0..e_steps.len()).collect();
+    let step_pfx = write_derived_stage_namespace(&mut out, program, derived_plan, e_init.len(), e_steps.len(), &step_map);
+    write_erasure_atom_defs(&mut out, &erasure);
+    out.push_str(
+        "structure Semantics (C K V W : Type) where\n\
+         \x20 defaultVal : V\n\
+         \x20 actor : Fin DerivedStage.StepCount → W → K\n\
+         \x20 evalScalar : Fin DerivedStage.SCount → (Fin DerivedStage.CoreCount → V) → (Fin DerivedStage.KMapCount → K → V) → V\n\
+         \x20 evalMap : Fin DerivedStage.MCount → (Fin DerivedStage.CoreCount → V) → (Fin DerivedStage.KMapCount → K → V) → K → V\n\
+         \x20 test : Nat → C → C → W → Prop\n\
+         \x20 value : Nat → C → V\n\
+         \x20 initExpr : Nat → C → W → V\n\
+         \x20 updateExpr : Nat → C → C → W → (Fin HiddenCount → V) → V\n\
+         \x20 observe : Nat → C → Prop\n",
+    );
+    if constrained {
+        out.push_str("  actionObserve : Nat → C → C → Prop\n");
+    }
+    if has_deps {
+        out.push_str("  readScalar : C → Fin DerivedStage.CoreCount → V\n  readKMap : C → Fin DerivedStage.KMapCount → K → V\n");
+    }
+    out.push_str("  number : Int → V\n  string : String → V\n  boolean : Bool → V\n");
+
+    let params = "{C K V W : Type} (sem : Semantics C K V W)";
+    writeln!(out, "variable {params}").unwrap();
+    let frame_clause = if has_deps {
+        write_derived_frame_cond(&mut out, step_pfx);
+        " ∧ derivedFrameCond sem choice.1 c d choice.2"
+    } else {
+        ""
+    };
+    write_standalone_erasure_for_derived(&mut out, &erasure, &obs, params, frame_clause, constrained);
 
     let frame_from_step = if has_deps { "hs.2" } else { "⟨fun idx _ => Fin.elim0 idx, fun idx _ _ _ => Fin.elim0 idx⟩" };
     write_derived_model_body(
@@ -433,24 +279,16 @@ fn emit_derived_field(program: &Program, derived_plan: &DerivedPlan, field: &Pre
     out.push_str(include_str!("../../DerivedStateCertificate.lean"));
     out.push_str(include_str!("../../FieldCertificate.lean"));
     out.push_str(
-        "\nnamespace TlxOptimization.GeneratedSequentialProjection\n\
-         open TlxOptimization PipelineRule DerivedStateRule FieldRule\n\
-         noncomputable section\n\
-         set_option linter.unusedVariables false\n\
-         set_option maxRecDepth 20000\n\
-         set_option maxHeartbeats 0\n\
-         attribute [local instance] Classical.propDecidable\n\
-         namespace FieldStage\n",
+        "\nnamespace TlxOptimization.GeneratedSequentialProjection\nopen TlxOptimization PipelineRule DerivedStateRule FieldRule\n",
     );
+    out.push_str(SEQ_PROJ_PREAMBLE);
+    out.push_str("namespace FieldStage\n");
     out.push_str(&field.body);
     out.push_str("end FieldStage\n");
 
-    let mut branch_to_orig = field.case_branches.clone();
-    while branch_to_orig.len() < field.branch_count {
-        branch_to_orig.push(0);
-    }
+    let branch_to_orig = pad_field_branch_map(field);
     let step_pfx = write_derived_stage_namespace(&mut out, program, derived_plan, field.branch_count, field.branch_count, &branch_to_orig);
-    writeln!(out, "abbrev FState (C V : Type) := FieldRule.State C FieldStage.Key FieldStage.Phase FieldStage.Field V").unwrap();
+    out.push_str("abbrev FState (C V : Type) := FieldRule.State C FieldStage.Key FieldStage.Phase FieldStage.Field V\n");
     out.push_str(
         "structure Semantics (C K V W : Type) where\n\
          \x20 defaultVal : V\n\
@@ -460,30 +298,10 @@ fn emit_derived_field(program: &Program, derived_plan: &DerivedPlan, field: &Pre
          \x20 evalMap : Fin DerivedStage.MCount → (Fin DerivedStage.CoreCount → V) → (Fin DerivedStage.KMapCount → K → V) → K → V\n",
     );
     if has_deps {
-        out.push_str(
-            "  readScalar : C → Fin DerivedStage.CoreCount → V\n\
-             \x20 readKMap : C → Fin DerivedStage.KMapCount → K → V\n",
-        );
+        out.push_str("  readScalar : C → Fin DerivedStage.CoreCount → V\n  readKMap : C → Fin DerivedStage.KMapCount → K → V\n");
     }
-    let params = "{C K V W : Type} (sem : Semantics C K V W)";
-    writeln!(out, "variable {params}").unwrap();
-
-    if has_deps {
-        writeln!(
-            out,
-            "def derivedFrameCond (sb : Fin DerivedStage.StepCount) (c d : C) (w : W) : Prop :=\n\
-             \x20 (∀ idx : Fin DerivedStage.CoreCount, {step_pfx}coreWrites sb idx = false → sem.readScalar d idx = sem.readScalar c idx) ∧\n\
-             \x20 (∀ idx : Fin DerivedStage.KMapCount, ∀ k : K,\n\
-             \x20   {step_pfx}kmapWritesGlobal sb idx = false → (k ≠ sem.actor sb w ∨ {step_pfx}kmapWritesActor sb idx = false) →\n\
-             \x20   sem.readKMap d idx k = sem.readKMap c idx k)\n\
-             def framedFieldModel : FieldRule.Model C FieldStage.Key FieldStage.Phase FieldStage.Field V FieldStage.BranchId W :=\n\
-             \x20 {{ FieldStage.model sem.field with\n\
-             \x20   guard := fun b c d w p inp => (FieldStage.model sem.field).guard b c d w p inp ∧ derivedFrameCond sem b c d w }}"
-        )
-        .unwrap();
-    } else {
-        out.push_str("def framedFieldModel := FieldStage.model sem.field\n");
-    }
+    writeln!(out, "variable {{C K V W : Type}} (sem : Semantics C K V W)").unwrap();
+    write_framed_field_model(&mut out, step_pfx, has_deps);
 
     let frame_from_step = if has_deps { "he.2.2" } else { "⟨fun idx _ => Fin.elim0 idx, fun idx _ _ _ => Fin.elim0 idx⟩" };
     write_derived_model_body(
@@ -527,14 +345,11 @@ fn emit_derived_erasure_field(
     eplan: &ErasurePlan,
     e_init: &[Branch],
     e_steps: &[Branch],
-    opaque_vars: &std::collections::HashMap<crate::hir::DefId, Option<std::collections::BTreeSet<crate::hir::VarId>>>,
+    opaque_vars: &HashMap<DefId, Option<BTreeSet<VarId>>>,
     field: &PreparedFieldStage,
     constrained: bool,
 ) -> Option<OpenCert> {
-    let mut emitter = ErasureEmitter::new(program, &eplan.omitted_whole, &eplan.partial, &eplan.schemas, opaque_vars);
-    if emitter.slots.is_empty() {
-        return None;
-    }
+    let erasure = prepare_erasure_stage(program, eplan, e_init, e_steps, opaque_vars)?;
     let has_deps = !derived_plan.core_coords.is_empty() || !derived_plan.kmap_vars.is_empty();
     let mut out = String::from(include_str!("../../PipelineCertificate.lean"));
     out.push_str(include_str!("../../DerivedStateCertificate.lean"));
@@ -542,24 +357,17 @@ fn emit_derived_erasure_field(
     out.push_str(include_str!("../../FieldCertificate.lean"));
     out.push_str(
         "\nnamespace TlxOptimization.GeneratedSequentialProjection\n\
-         open TlxOptimization PipelineRule DerivedStateRule ErasureRule FieldRule\n\
-         noncomputable section\n\
-         set_option linter.unusedVariables false\n\
-         set_option maxRecDepth 20000\n\
-         set_option maxHeartbeats 0\n\
-         attribute [local instance] Classical.propDecidable\n\
-         namespace FieldStage\n",
+         open TlxOptimization PipelineRule DerivedStateRule ErasureRule FieldRule\n",
     );
+    out.push_str(SEQ_PROJ_PREAMBLE);
+    out.push_str("namespace FieldStage\n");
     out.push_str(&field.body);
     out.push_str("end FieldStage\n");
 
-    let mut branch_to_orig = field.case_branches.clone();
-    while branch_to_orig.len() < field.branch_count {
-        branch_to_orig.push(0);
-    }
+    let branch_to_orig = pad_field_branch_map(field);
     let step_pfx = write_derived_stage_namespace(&mut out, program, derived_plan, field.branch_count, field.branch_count, &branch_to_orig);
-    writeln!(out, "abbrev FState (C V : Type) := FieldRule.State C FieldStage.Key FieldStage.Phase FieldStage.Field V").unwrap();
-    writeln!(out, "abbrev HiddenCount : Nat := {}", emitter.slots.len()).unwrap();
+    out.push_str("abbrev FState (C V : Type) := FieldRule.State C FieldStage.Key FieldStage.Phase FieldStage.Field V\n");
+    write_erasure_atom_defs(&mut out, &erasure);
     out.push_str(
         "structure Semantics (C K V W : Type) where\n\
          \x20 defaultVal : V\n\
@@ -575,85 +383,36 @@ fn emit_derived_erasure_field(
          \x20 boolean : Bool → V\n",
     );
     if has_deps {
-        out.push_str(
-            "  readScalar : C → Fin DerivedStage.CoreCount → V\n\
-             \x20 readKMap : C → Fin DerivedStage.KMapCount → K → V\n",
-        );
+        out.push_str("  readScalar : C → Fin DerivedStage.CoreCount → V\n  readKMap : C → Fin DerivedStage.KMapCount → K → V\n");
     }
     let params = "{C K V W : Type} (sem : Semantics C K V W)";
     writeln!(out, "variable {params}").unwrap();
-    write_erasure_transfer_defs(
+    write_framed_field_model(&mut out, step_pfx, has_deps);
+    write_erasure_downstream_bridge(
         &mut out,
-        &mut emitter,
-        e_init,
-        e_steps,
-        &field.case_branches,
-        "FState C V",
-        "FieldStage.BranchId × W",
-        params,
-    )?;
-
-    if has_deps {
-        writeln!(
-            out,
-            "def derivedFrameCond (sb : Fin DerivedStage.StepCount) (c d : C) (w : W) : Prop :=\n\
-             \x20 (∀ idx : Fin DerivedStage.CoreCount, {step_pfx}coreWrites sb idx = false → sem.readScalar d idx = sem.readScalar c idx) ∧\n\
-             \x20 (∀ idx : Fin DerivedStage.KMapCount, ∀ k : K,\n\
-             \x20   {step_pfx}kmapWritesGlobal sb idx = false → (k ≠ sem.actor sb w ∨ {step_pfx}kmapWritesActor sb idx = false) →\n\
-             \x20   sem.readKMap d idx k = sem.readKMap c idx k)\n\
-             def framedFieldModel : FieldRule.Model C FieldStage.Key FieldStage.Phase FieldStage.Field V FieldStage.BranchId W :=\n\
-             \x20 {{ FieldStage.model sem.field with\n\
-             \x20   guard := fun b c d w p inp => (FieldStage.model sem.field).guard b c d w p inp ∧ derivedFrameCond sem b c d w }}"
-        )
-        .unwrap();
-    } else {
-        out.push_str("def framedFieldModel := FieldStage.model sem.field\n");
-    }
-
-    out.push_str(
-        "def erasureModel : ErasureRule.Model (FState C V) (Fin HiddenCount → V) (FieldStage.BranchId × W) where\n\
-         \x20 initial := fun f w => (framedFieldModel sem).initial f.1 w.1 w.2 ∧ f = (framedFieldModel sem).seed f.1 w.1 w.2\n\
-         \x20 seed := erasureSeed sem\n\
-         \x20 step := fun f f' w => (framedFieldModel sem).enabled f f'.1 w.1 w.2 ∧ f' = (framedFieldModel sem).advance f f'.1 w.1 w.2\n\
-         \x20 update := erasureUpdate sem\n\
-         \x20 observe := fun f => (framedFieldModel sem).concrete.safe f\n",
+        &erasure,
+        &ErasureBridgeSpec {
+            params,
+            state_ty: "FState C V",
+            seed_choice_ty: "FieldStage.BranchId × W",
+            update_choice_ty: "FieldStage.BranchId × W",
+            step_case_branches: Some(&field.case_branches),
+            model_choice_ty: "FieldStage.BranchId × W",
+            model_initial: "fun f w => (framedFieldModel sem).initial f.1 w.1 w.2 ∧ f = (framedFieldModel sem).seed f.1 w.1 w.2",
+            model_seed: "erasureSeed sem",
+            model_step: "fun f f' w => (framedFieldModel sem).enabled f f'.1 w.1 w.2 ∧ f' = (framedFieldModel sem).advance f f'.1 w.1 w.2",
+            model_update: "erasureUpdate sem",
+            downstream_model: "(framedFieldModel sem)",
+            downstream_proj: "(framedFieldModel sem).project",
+            bridge_suffix: "field",
+            composed_proj_name: "erasureFieldProject",
+            composed_cert_name: "erasure_field_cert",
+            composed_ccert_name: "erasure_field_constrained_cert",
+            init_iff_proof: FIELD_INIT_IFF_PROD,
+            step_iff_proof: "fun _ _ => Prod.exists",
+            constrained,
+        },
     );
-    if constrained {
-        out.push_str(
-            "  initObserve := fun f => (framedFieldModel sem).constrainedConcrete.initSafe f\n\
-             \x20 constraint := fun f => (framedFieldModel sem).constrainedConcrete.constraint f\n\
-             \x20 actionConstraint := fun f f' => (framedFieldModel sem).constrainedConcrete.actionConstraint f f'\n\
-             \x20 actionObserve := fun f f' => (framedFieldModel sem).constrainedConcrete.actionSafe f f'\n",
-        );
-    }
-    writeln!(
-        out,
-        "theorem erasure_to_field_cert :\n\
-         \x20 Certificate (erasureModel sem).reduced (framedFieldModel sem).concrete id :=\n\
-         \x20 iffCertificate ({FIELD_INIT_IFF_PROD}) (fun _ _ => Prod.exists) (fun _ => Iff.rfl)\n\
-         abbrev erasureFieldProject (s : FState C V × (Fin HiddenCount → V)) : FState C V :=\n\
-         \x20 (framedFieldModel sem).project (id ((erasureModel sem).project s))\n\
-         theorem erasure_field_cert :\n\
-         \x20 Certificate (erasureModel sem).concrete (framedFieldModel sem).reduced (erasureFieldProject sem) := by\n\
-         \x20 let c := compose (erasureModel sem).certificate (compose (erasure_to_field_cert sem) (framedFieldModel sem).certificate)\n\
-         \x20 exact c"
-    )
-    .unwrap();
-    if constrained {
-        writeln!(
-            out,
-            "theorem erasure_to_field_constrained_cert :\n\
-             \x20 ConstrainedCertificate (erasureModel sem).constrainedReduced (framedFieldModel sem).constrainedConcrete id :=\n\
-             \x20 iffConstrainedCertificate ({FIELD_INIT_IFF_PROD}) (fun _ _ => Prod.exists) (fun _ => Iff.rfl)\n\
-             \x20   (fun _ => Iff.rfl) (fun _ => Iff.rfl) (fun _ _ => Iff.rfl) (fun _ _ => Iff.rfl)\n\
-             theorem erasure_field_constrained_cert :\n\
-             \x20 ConstrainedCertificate (erasureModel sem).constrainedConcrete (framedFieldModel sem).constrainedReduced (erasureFieldProject sem) := by\n\
-             \x20 let c := composeConstrained (erasureModel sem).constrained_certificate\n\
-             \x20   (composeConstrained (erasure_to_field_constrained_cert sem) (framedFieldModel sem).constrained_certificate)\n\
-             \x20 exact c"
-        )
-        .unwrap();
-    }
 
     let frame_from_step = if has_deps { "hs.1.2.2" } else { "⟨fun idx _ => Fin.elim0 idx, fun idx _ _ _ => Fin.elim0 idx⟩" };
     write_derived_model_body(
@@ -686,135 +445,4 @@ fn emit_derived_erasure_field(
     write_cert_footer(&mut decls, "(derivedModel sem).DState", constrained, true);
     let axioms: &[&str] = if constrained { &CONSTRAINED_AXIOMS } else { &[] };
     Some(OpenCert::derived(out, &decls, axioms, "GeneratedSequentialProjection", constrained))
-}
-
-pub(super) struct DerivedModelSpec<'a> {
-    pub(super) step_pfx: &'a str,
-    pub(super) core_state_ty: &'a str,
-    pub(super) key_ty: &'a str,
-    pub(super) val_ty: &'a str,
-    pub(super) witness_ty: &'a str,
-    pub(super) default_val: &'a str,
-    pub(super) read_scalar: &'a str,
-    pub(super) read_kmap: &'a str,
-    pub(super) actor: &'a str,
-    pub(super) core_init_expr: &'a str,
-    pub(super) core_step_expr: &'a str,
-    pub(super) downstream_sys: &'a str,
-    pub(super) downstream_after: &'a str,
-    pub(super) downstream_proj: &'a str,
-    pub(super) downstream_cert: &'a str,
-    pub(super) downstream_csys: &'a str,
-    pub(super) downstream_cafter: &'a str,
-    pub(super) downstream_ccert: &'a str,
-    pub(super) init_iff_proof: &'a str,
-    pub(super) step_iff_proof: &'a str,
-    pub(super) constrained: bool,
-}
-
-pub(super) fn write_derived_model_body(out: &mut String, s: &DerivedModelSpec<'_>) {
-    writeln!(
-        out,
-        "def derivedModel : DerivedStateRule.Model ({}) ({}) ({}) ({})\n\
-         \x20   DerivedStage.CoreCount DerivedStage.KMapCount DerivedStage.SCount DerivedStage.MCount\n\
-         \x20   DerivedStage.InitCount DerivedStage.StepCount where\n\
-         \x20 scalarDeps := DerivedStage.scalarDeps\n\
-         \x20 scalarKMapDeps := DerivedStage.scalarKMapDeps\n\
-         \x20 mapScalarDeps := DerivedStage.mapScalarDeps\n\
-         \x20 mapKeyedDeps := DerivedStage.mapKeyedDeps\n\
-         \x20 mapGlobalKMapDeps := DerivedStage.mapGlobalKMapDeps\n\
-         \x20 initScalarOk := DerivedStage.initScalarOk\n\
-         \x20 initMapOk := DerivedStage.initMapOk\n\
-         \x20 coreWrites := {}coreWrites\n\
-         \x20 kmapWritesActor := {}kmapWritesActor\n\
-         \x20 kmapWritesGlobal := {}kmapWritesGlobal\n\
-         \x20 stepScalarUpd := {}stepScalarUpd\n\
-         \x20 stepMapUpd := {}stepMapUpd\n\
-         \x20 nonEmpty := by decide\n\
-         \x20 initScalarPreserved := by decide\n\
-         \x20 initMapPreserved := by decide\n\
-         \x20 stepScalarPreserved := by decide\n\
-         \x20 stepMapPreserved := by decide\n\
-         \x20 defaultVal := {}\n\
-         \x20 readScalar := {}\n\
-         \x20 readKMap := {}\n\
-         \x20 evalScalar := sem.evalScalar\n\
-         \x20 evalMap := sem.evalMap\n\
-         \x20 initGuard := fun ib c w => {}\n\
-         \x20 stepGuard := fun sb c d w => {}\n\
-         \x20 actor := {}\n\
-         \x20 observe := fun c _ => ({}).safe c",
-        s.core_state_ty,
-        s.key_ty,
-        s.val_ty,
-        s.witness_ty,
-        s.step_pfx,
-        s.step_pfx,
-        s.step_pfx,
-        s.step_pfx,
-        s.step_pfx,
-        s.default_val,
-        s.read_scalar,
-        s.read_kmap,
-        s.core_init_expr,
-        s.core_step_expr,
-        s.actor,
-        s.downstream_sys,
-    )
-    .unwrap();
-    if s.constrained {
-        writeln!(
-            out,
-            "  initObserve := fun c _ => ({}).initSafe c\n\
-             \x20 constraint := fun c _ => ({}).constraint c\n\
-             \x20 actionConstraint := fun c d _ _ => ({}).actionConstraint c d\n\
-             \x20 actionObserve := fun c d _ _ => ({}).actionSafe c d",
-            s.downstream_csys, s.downstream_csys, s.downstream_csys, s.downstream_csys,
-        )
-        .unwrap();
-    }
-    writeln!(
-        out,
-        "theorem derived_to_downstream_raw :\n\
-         \x20 Certificate (derivedModel sem).reduced ({}) id :=\n\
-         \x20 iffCertificate ({}) ({}) (fun _ => Iff.rfl)\n\
-         def rawBefore := (derivedModel sem).concrete\n\
-         def before := PipelineRule.reachableSystem (rawBefore sem)\n\
-         def rawAfter := {}\n\
-         def after := PipelineRule.reachableSystem (rawAfter sem)\n\
-         theorem stageDownstreamCert : Certificate (derivedModel sem).reduced (rawAfter sem) (fun c => ({}) (id c)) := by\n\
-         \x20 let c := compose (derived_to_downstream_raw sem) ({})\n\
-         \x20 exact c\n\
-         abbrev project (s : {{ x : (derivedModel sem).DState // Reachable (rawBefore sem) x }}) :\n\
-         \x20   {{ y // Reachable (rawAfter sem) y }} :=\n\
-         \x20 PipelineRule.liftProject (stageDownstreamCert sem) ((derivedModel sem).reachProject s)\n\
-         theorem certificate : Certificate (before sem) (after sem) (project sem) := by\n\
-         \x20 let c := compose (derivedModel sem).certificate (PipelineRule.liftReachableCertificate (stageDownstreamCert sem))\n\
-         \x20 exact c",
-        s.downstream_sys, s.init_iff_proof, s.step_iff_proof, s.downstream_after, s.downstream_proj, s.downstream_cert,
-    )
-    .unwrap();
-    if s.constrained {
-        writeln!(
-            out,
-            "theorem derived_to_downstream_constrained_raw :\n\
-             \x20 ConstrainedCertificate (derivedModel sem).constrainedReduced ({}) id :=\n\
-             \x20 iffConstrainedCertificate ({}) ({}) (fun _ => Iff.rfl)\n\
-             \x20   (fun _ => Iff.rfl) (fun _ => Iff.rfl) (fun _ _ => Iff.rfl) (fun _ _ => Iff.rfl)\n\
-             def constrainedBefore := PipelineRule.reachableConstrainedSystem (derivedModel sem).constrainedConcrete\n\
-             def constrainedRawAfter := {}\n\
-             def constrainedAfter := PipelineRule.reachableConstrainedSystem (constrainedRawAfter sem)\n\
-             theorem stageDownstreamCCert :\n\
-             \x20 ConstrainedCertificate (derivedModel sem).constrainedReduced (constrainedRawAfter sem) (fun c => ({}) (id c)) := by\n\
-             \x20 let c := composeConstrained (derived_to_downstream_constrained_raw sem) ({})\n\
-             \x20 exact c\n\
-             theorem constrained_certificate :\n\
-             \x20 ConstrainedCertificate (constrainedBefore sem) (constrainedAfter sem) (project sem) := by\n\
-             \x20 let c := composeConstrained (derivedModel sem).constrained_certificate\n\
-             \x20   (PipelineRule.liftReachableConstrainedCertificate (stageDownstreamCCert sem))\n\
-             \x20 exact c",
-            s.downstream_csys, s.init_iff_proof, s.step_iff_proof, s.downstream_cafter, s.downstream_proj, s.downstream_ccert,
-        )
-        .unwrap();
-    }
 }

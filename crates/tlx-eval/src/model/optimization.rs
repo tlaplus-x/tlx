@@ -152,36 +152,7 @@ impl InterpModel {
             return None;
         }
         if !self.live.is_empty() {
-            if !self.cfg_constants_allow_certification() {
-                return None;
-            }
-            let Ok(Behavior::Full { next, .. }) = behavior(&self.ip, cfg) else {
-                return None;
-            };
-            let reified = self.live.reify_temporal(&self.ip)?;
-            let mut fair_buf = Vec::new();
-            let temporal = reified.as_temporal_spec(&mut fair_buf);
-            let init_props = self.init_prop_exprs();
-            let spec = self.check_spec(&init_props);
-            let projection = tlx_sema::optimize::unobserved_temporal_projection_with_spec_avoiding(
-                &self.ip.prog,
-                cfg,
-                &self.init,
-                &next,
-                spec,
-                temporal,
-                sym_keys,
-            )?;
-            let fields = projection.fields;
-            let stage = AppliedReductionStage::new("unobserved-state-projection", fields.clone(), None, projection.certificate);
-            self.set_single_reduction_stage(stage);
-            self.live.action_masks = None;
-            self.live.next_steps.clear();
-            self.mathematical_counter_arithmetic = false;
-            self.ordered_projection = None;
-            self.view = Some(projection.view);
-            self.state_projection = true;
-            return Some(("unobserved-state-projection", fields));
+            return self.project_temporal_unobserved(sym_keys);
         }
         let full = mode == ProjectionMode::FullOptimize;
         let mut standalone_derived: Option<tlx_sema::optimize::FieldProjection> = None;
@@ -242,22 +213,10 @@ impl InterpModel {
                     .chain(std::iter::once_with(|| {
                         (
                             "phase-field-projection",
-                            seq_field_only.or_else(|| {
-                                // When `DerivedState` depended on a `PhaseField` variable and
-                                // refused composition, still give an independent `PhaseField` on
-                                // the original branches priority over standalone `DerivedState`
-                                // (falling back to `standalone_derived` if the merge gate declines).
-                                standalone_derived.as_ref().and_then(|_| {
-                                    opt::phase_projection_with_spec_avoiding_keys(
-                                        &self.ip.prog,
-                                        cfg,
-                                        &self.init,
-                                        &next,
-                                        spec,
-                                        sym_keys,
-                                        sym_ints,
-                                    )
-                                })
+                            seq_field_only.filter(|fp| self.phase_field_passes_merge_gate(fp, spec, full)).or_else(|| {
+                                standalone_derived
+                                    .as_ref()
+                                    .and_then(|_| self.prefer_merging_phase_field_over_derived(&next, spec, sym_keys, sym_ints, full))
                             }),
                         )
                     }))
@@ -273,17 +232,14 @@ impl InterpModel {
                     // additionally require that the quotient actually merges admitted
                     // states: one that merges nothing cannot reduce the search. Rules
                     // that already supported action checks keep their selection.
-                    let newly_enabled =
-                        matches!(rule, "phase-field-projection" | "ordered-allocation-projection" | "threshold-counter-projection");
+                    // (`phase-field-projection` already passed `phase_field_passes_merge_gate`.)
+                    let newly_enabled = matches!(rule, "ordered-allocation-projection" | "threshold-counter-projection");
                     // A saturation whose caps no reachable counter value exceeds merges
                     // nothing, so its `VIEW` is pure overhead. The static bound on Init,
                     // `Next` and `CONSTRAINT` cannot see guards that bound a counter only
                     // in some control phases, so threshold counters always require a
-                    // bounded merge witness; in `DefaultSafe` mode, `phase-field-projection`
-                    // also requires a merge witness so non-merging views are never installed.
-                    let needs_merge_witness = (newly_enabled && spec.has_action_checks())
-                        || rule == "threshold-counter-projection"
-                        || (!full && rule == "phase-field-projection");
+                    // bounded merge witness.
+                    let needs_merge_witness = (newly_enabled && spec.has_action_checks()) || rule == "threshold-counter-projection";
                     if needs_merge_witness && !self.projection_merges(&projection) {
                         continue;
                     }
@@ -318,6 +274,78 @@ impl InterpModel {
         None
     }
 
+    fn project_temporal_unobserved(&mut self, sym_keys: &std::collections::BTreeSet<Arc<str>>) -> Option<(&'static str, Vec<String>)> {
+        let cfg = &self.ip.cfg;
+        if !self.cfg_constants_allow_certification() {
+            return None;
+        }
+        let Ok(Behavior::Full { next, .. }) = behavior(&self.ip, cfg) else {
+            return None;
+        };
+        let reified = self.live.reify_temporal(&self.ip)?;
+        let mut fair_buf = Vec::new();
+        let temporal = reified.as_temporal_spec(&mut fair_buf);
+        let init_props = self.init_prop_exprs();
+        let spec = self.check_spec(&init_props);
+        let projection = tlx_sema::optimize::unobserved_temporal_projection_with_spec_avoiding(
+            &self.ip.prog,
+            cfg,
+            &self.init,
+            &next,
+            spec,
+            temporal,
+            sym_keys,
+        )?;
+        let fields = projection.fields;
+        let stage = AppliedReductionStage::new("unobserved-state-projection", fields.clone(), None, projection.certificate);
+        self.set_single_reduction_stage(stage);
+        self.live.action_masks = None;
+        self.live.next_steps.clear();
+        self.mathematical_counter_arithmetic = false;
+        self.ordered_projection = None;
+        self.view = Some(projection.view);
+        self.state_projection = true;
+        Some(("unobserved-state-projection", fields))
+    }
+
+    /// Merge-witness gate shared by standalone `phase-field-projection` and
+    /// `PhaseField`-only-merging sequential compositions (`DefaultSafe` mode or
+    /// action checks require a bounded reachable merge witness).
+    fn phase_field_passes_merge_gate(
+        &self,
+        projection: &tlx_sema::optimize::FieldProjection,
+        spec: tlx_sema::optimize::CheckSpec<'_>,
+        full: bool,
+    ) -> bool {
+        let needs_merge_witness = !full || spec.has_action_checks();
+        !needs_merge_witness || self.projection_merges(projection)
+    }
+
+    /// When `DerivedState` depended on a `PhaseField`-managed variable and
+    /// declined sequential composition, probe an independent `PhaseField`
+    /// projection on the original branches and return it if it passes the
+    /// mode/action-check merge-witness gate (giving state-merging `PhaseField`
+    /// priority over zero-merge standalone `DerivedState`).
+    pub(super) fn prefer_merging_phase_field_over_derived(
+        &self,
+        next: &tlx_sema::hir::Expr,
+        spec: tlx_sema::optimize::CheckSpec<'_>,
+        sym_keys: &std::collections::BTreeSet<Arc<str>>,
+        sym_ints: &std::collections::BTreeSet<i32>,
+        full: bool,
+    ) -> Option<tlx_sema::optimize::FieldProjection> {
+        let fp = tlx_sema::optimize::phase_projection_with_spec_avoiding_keys(
+            &self.ip.prog,
+            &self.ip.cfg,
+            &self.init,
+            next,
+            spec,
+            sym_keys,
+            sym_ints,
+        )?;
+        self.phase_field_passes_merge_gate(&fp, spec, full).then_some(fp)
+    }
+
     /// Apply the `PhaseField` merge-witness gate whenever `PhaseField` is the
     /// only state-merging stage (`has_field && !has_erasure`, including
     /// `DerivedState + PhaseField`). If the merge witness fails while
@@ -333,8 +361,7 @@ impl InterpModel {
         full: bool,
     ) -> Option<(&'static str, tlx_sema::optimize::FieldProjection)> {
         let field_only_merging = res.has_field && !res.has_erasure;
-        let needs_merge_witness = field_only_merging && (!full || spec.has_action_checks());
-        if needs_merge_witness && !self.projection_merges(&res.projection) {
+        if field_only_merging && !self.phase_field_passes_merge_gate(&res.projection, spec, full) {
             if res.has_derived {
                 let fallback = tlx_sema::optimize::derived_projection_with_spec_avoiding(
                     &self.ip.prog,

@@ -16,6 +16,7 @@ use tlx_front::cfg::Config;
 
 use super::{
     branches_with_if, collect_free_locals, collect_phase_vars, mentions_phase_var, mentions_var, ordinary_unchanged,
+    simplify_pure_const_with,
     sym_norm::SymNormalizer,
     sym_totality::{collect_const_info, CheckEnv, ConstInfo, TotalityChecker},
     variable, Branch, CheckSpec, FieldProjection, OpenCert, ProofCertKind, ProofCertificate,
@@ -23,8 +24,8 @@ use super::{
 use crate::{builtins::Builtin as B, hir::*, visit, Program};
 use emit::Emitter;
 use record_fields::{
-    branch_record_binding, discover_fixed_record_schemas, extract_var_field_read, simplify_pure_const_with, FieldLivenessGraph,
-    PartialRecordPlan, ReadCoord, RecordBranchBinding,
+    branch_record_binding, discover_fixed_record_schemas, extract_var_field_read, FieldLivenessGraph, PartialRecordPlan, ReadCoord,
+    RecordBranchBinding,
 };
 
 /// Single deterministic binding of an omitted variable on one normalized branch.
