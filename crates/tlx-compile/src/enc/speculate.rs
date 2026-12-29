@@ -91,15 +91,23 @@ pub fn prerun_shapes(
     layout: &Layouts,
     search: Option<&Options>,
 ) -> Result<Result<Prerun, ModelError>, String> {
-    without_effects(base, || prerun_shapes_inner(base, budget, hints, defs, layout, search))
+    with_rolled_back_effects(base, || prerun_shapes_inner(base, budget, hints, defs, layout, search))
 }
 
 /// Runs `f`, which evaluates the model before the search does (the pre-run,
 /// the interpreter probe): Print/PrintT must not print (the search prints
-/// those lines, as TLC does), files it writes (CSVWrite) are restored.
-fn without_effects<R>(base: &InterpModel, f: impl FnOnce() -> R) -> Result<R, String> {
+/// those lines, as TLC does), files it writes (CSVWrite) are restored, and
+/// `effects_active` is cleared even if `f` unwinds or rollback fails.
+fn with_rolled_back_effects<R>(base: &InterpModel, f: impl FnOnce() -> R) -> Result<R, String> {
+    struct EffectsActiveGuard<'a>(&'a tlx_eval::Interp);
+    impl Drop for EffectsActiveGuard<'_> {
+        fn drop(&mut self) {
+            self.0.effects_active(false);
+        }
+    }
     let (r, restored) = base.ip.with_suppressed_print(|| {
         base.ip.effects_active(true);
+        let _guard = EffectsActiveGuard(&base.ip);
         let r = f();
         // (Undone as a run started over; the results of the programs it ran
         // are kept for the search.)
@@ -247,7 +255,7 @@ pub fn probe_search(base: &InterpModel, search: &Options, budget: Duration) -> R
     }
     let probe =
         Probe { live: base.records_live_edges(), start: Instant::now(), start_cpu: process_cpu(), budget, stopped: AtomicBool::new(false) };
-    let (r, is_search) = without_effects(base, || explore_as_search(base, search, &probe, &probe.stopped))?;
+    let (r, is_search) = with_rolled_back_effects(base, || explore_as_search(base, search, &probe, &probe.stopped))?;
     Ok(is_search.then_some(r))
 }
 
@@ -256,20 +264,42 @@ pub fn probe_search(base: &InterpModel, search: &Options, budget: Duration) -> R
 /// whether the report is that search's, given `reuse_ok`: `observer` did not
 /// stop it, and the search would not have taken a checkpoint by then.
 ///
-/// Shared by the interpreter probe and the faithful pre-run: a search option
-/// that can change the report is passed on here, or refused by `reuse_ok`.
+/// Shared by the interpreter probe and the faithful pre-run: destructures
+/// `search` exhaustively so any option added to `Options` forces an explicit
+/// forwarding or refusal decision here or in `reuse_ok`.
 fn explore_as_search(
     base: &InterpModel,
     search: &Options,
     observer: &dyn SearchObserver<State>,
     stopped: &AtomicBool,
 ) -> (Report<State>, bool) {
+    let Options {
+        workers: _,
+        check_deadlock,
+        fp,
+        progress: _,
+        safepoint_every: _,
+        queue,
+        maxmem,
+        ref spill,
+        checkpoint: _,
+        coverage: _,
+        coverage_report: _,
+        continue_on_violation,
+    } = *search;
     let opts = Options {
         workers: 1,
-        check_deadlock: search.check_deadlock,
-        fp: search.fp,
-        continue_on_violation: search.continue_on_violation,
-        ..Options::default()
+        check_deadlock,
+        fp,
+        progress: None,
+        safepoint_every: 0,
+        queue,
+        maxmem,
+        spill: spill.clone(),
+        checkpoint: None,
+        coverage: false,
+        coverage_report: None,
+        continue_on_violation,
     };
     let r = explore_observed(base, &opts, observer);
     let is_search = !stopped.load(Ordering::Relaxed) && checkpoint_not_due(search, r.stats.distinct);
@@ -1106,15 +1136,21 @@ fn live_makes_strings(base: &InterpModel, strings: &StringMakers) -> bool {
     base.live.atoms().any(|(e, env)| strings.expr_in(e, env))
 }
 
-/// Whether the report of a faithful pre-run that ends before its budget is
-/// the report of the search with options `opts`: a search on one
-/// worker, without -coverage, nor the disk from the start (`-spill always`,
-/// testing), nor a fingerprint set of a fixed size (the pre-run gets the
-/// search's growing one: it fills up as the search's), in which nothing
-/// volatile is evaluated (output, registers, files, programs, random
-/// choices: the pre-run's are undone, see `prerun_shapes`), the liveness
-/// atoms included. (Checkpoints: see `faithful_prerun`; the behavior graph:
-/// `Faithful::complete_results`.)
+/// Whether the report of an observed single-worker interpreter search
+/// (`probe_search` or `faithful_prerun`, sharing `explore_as_search`) that
+/// ends before its budget is the report of the search with options `opts`: a
+/// search on one worker, without `-coverage`, nor the disk from the start
+/// (`-spill always`, testing), nor a fingerprint set of a fixed size (the
+/// observed run gets `search`'s growable fingerprint set, `-maxmem`, `-spill`,
+/// and queue config so it hits the same resource bounds), in which nothing
+/// volatile is evaluated (output, registers, files, external commands, and
+/// random choices are excluded from reuse; non-reused shape pre-runs suppress
+/// output, restore journaled files, and retain `IOExec` results for replay
+/// via `with_rolled_back_effects` while the driver restores registers),
+/// liveness atoms included, and with no observer-incompatible runtime
+/// reduction active (`SweepLine` progress measure or transition POR).
+/// (Checkpoints: `explore_as_search`; behavior graph: `Probe::complete_results`
+/// / `Faithful::complete_results`.)
 fn reuse_ok(base: &InterpModel, opts: &Options) -> bool {
     opts.workers == 1
         && !opts.coverage
@@ -1122,6 +1158,8 @@ fn reuse_ok(base: &InterpModel, opts: &Options) -> bool {
         && !opts.fp.fixed
         && !base.search_is_volatile()
         && !base.live_atoms_have_effects()
+        && !base.has_progress_measure()
+        && tlx_runtime::Model::transition_por(base).is_none()
 }
 
 /// Whether no checkpoint is already due at `distinct` states (shared by

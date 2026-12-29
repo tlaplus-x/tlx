@@ -439,6 +439,8 @@ fn path_counting_drops_the_binders_the_interpreter_drops() {
     let cases = [
         ("CountSingle", "", r"(\E j \in 1..3 : x < 9)", 21, 61),
         ("CountPrefix", "", r"(\E j \in 1..3, i \in 1..(x+1) : i < 3)", 36, 106),
+        ("CountPrefixThreeZeroBased", "", r"(\E a \in 0..1, b \in 0..2, i \in 0..x : i < 2)", 36, 211),
+        ("CountHelperDomain", "Dom == 0..2", r"(\E j \in Dom : x < 9)", 21, 61),
         ("CountSuffix", "", r"(\E i \in 1..3, j \in 1..2 : i > 0)", 121, 121),
         ("CountNested", "", r"(\E j \in 1..3 : x < 9 \/ y < 9) /\ (\E a \in 1..2, b \in 1..2 : y < 9)", 41, 481),
         ("CountRecursive", recursive, "S(x)", 76, 426),
@@ -459,16 +461,45 @@ fn path_counting_drops_the_binders_the_interpreter_drops() {
             let prefix = format!("{generated} states generated, ");
             assert!(counts(&text).iter().any(|l| l.starts_with(&prefix)), "{module} {args:?}: expected {prefix}\n{text}");
         }
+        // `TLX_PARANOID=1` disables default-mode binder elision in both tiers
+        // to cross-check compiled transitions against the unpruned reference.
+        let mut paranoid = tlx_testkit::tlx_default!();
+        paranoid
+            .args(["check", &format!("{module}.tla"), "-config", &format!("{module}.cfg"), "-compile"])
+            .env("TLX_PARANOID", "1")
+            .dir(dir.path())
+            .timeout(Duration::from_secs(30));
+        let out = paranoid.run();
+        let text = out.text();
+        assert_eq!(out.code, 0, "{module} paranoid:\n{text}");
+        let prefix = format!("{tlc} states generated, ");
+        assert!(counts(&text).iter().any(|l| l.starts_with(&prefix)), "{module} paranoid: expected {prefix}\n{text}");
     }
 }
 
-/// A dropped binder's domain is still validated whole when paths are counted.
+/// A dropped binder's domain is still validated whole when paths are counted
+/// (both multi-binder and single-binder `multi == false` shapes).
 #[test]
 fn path_counting_keeps_the_domain_error_of_a_dropped_binder() {
-    let spec = counted_guard("CountError", "", r"(\E j \in {1, 2}, k \in {1, 1 \div x} : y < 9)");
-    let dir = tlx_testkit::TempDir::with_spec("CountError", &spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
-    for args in MODES {
-        let (code, text) = run(dir.path(), "CountError.tla", "CountError.cfg", args, Duration::from_secs(30));
-        assert_ne!(code, 0, "{args:?}: the division by zero was hidden:\n{text}");
+    for (module, guard) in
+        [("CountErrorMulti", r"(\E j \in {1, 2}, k \in {1, 1 \div x} : y < 9)"), ("CountErrorSingle", r"(\E j \in {1, 1 \div x} : y < 9)")]
+    {
+        let spec = counted_guard(module, "", guard);
+        let dir = tlx_testkit::TempDir::with_spec(module, &spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+        for args in MODES {
+            let (code, text) = run(dir.path(), &format!("{module}.tla"), &format!("{module}.cfg"), args, Duration::from_secs(30));
+            assert_ne!(code, 0, "{module} {args:?}: the division by zero was hidden:\n{text}");
+            assert!(text.contains("The second argument of \\div is 0."), "{module} {args:?}:\n{text}");
+        }
+        let mut paranoid = tlx_testkit::tlx_default!();
+        paranoid
+            .args(["check", &format!("{module}.tla"), "-config", &format!("{module}.cfg"), "-compile"])
+            .env("TLX_PARANOID", "1")
+            .dir(dir.path())
+            .timeout(Duration::from_secs(30));
+        let out = paranoid.run();
+        let text = out.text();
+        assert_ne!(out.code, 0, "{module} paranoid: the division by zero was hidden:\n{text}");
+        assert!(text.contains("The second argument of \\div is 0."), "{module} paranoid:\n{text}");
     }
 }

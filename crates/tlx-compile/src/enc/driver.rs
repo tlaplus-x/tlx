@@ -53,17 +53,18 @@ pub enum Checked {
     /// The compiled search's model and report.
     Compiled(EncModel, Report<EState>),
     /// The report of an interpreted search returned without compiling a
-    /// model: either a faithful pre-run reused directly (`TLX_PRERUN_REUSE`,
-    /// see `Prerun::report`) or an empty-`Init` fast exit where a
-    /// non-volatile pre-run proved 0 initial states and `tlx_runtime::explore`
-    /// ran directly on the reference interpreter model.
+    /// model: the interpreter probe (`TLX_PROBE_MS`, see
+    /// `speculate::probe_search`), a faithful pre-run reused directly
+    /// (`TLX_PRERUN_REUSE`, see `Prerun::report`), or a verified-empty-`Init`
+    /// fast exit where a non-volatile pre-run proved 0 initial states and
+    /// `tlx_runtime::explore` ran directly on the reference interpreter model.
     Interpreted(Report<State>),
 }
 
-/// Whether compiled-tier pre-run shortcuts (`Checked::Interpreted`: faithful
-/// pre-run report reuse or the verified-empty-`Init` compilation bypass) are
-/// allowed under `settings`: disabled by `TLX_PRERUN_REUSE=0` or
-/// `TLX_PARANOID=1`.
+/// Whether compiled-tier interpreted shortcuts (`Checked::Interpreted`:
+/// interpreter probe, faithful pre-run report reuse, or verified-empty-`Init`
+/// compilation bypass) are allowed under `settings`: disabled by
+/// `TLX_PRERUN_REUSE=0` or `TLX_PARANOID=1`.
 fn prerun_shortcut_allowed(settings: &Settings) -> bool {
     settings.prerun_reuse && !settings.paranoid
 }
@@ -83,19 +84,19 @@ fn empty_init_bypass_ok(allow_shortcuts: bool, settings: &Settings, spec: &Specu
 /// the `Dyn` interner of the checkpointed run are restored (no pre-run), so
 /// that states are encoded as there. Err: the checkpoint cannot be used
 /// (its compiled-tier files are missing or do not fit). Unless
-/// `TLX_PRERUN_REUSE=0` or `TLX_PARANOID`, the pre-run may be the search
-/// (`Checked::Interpreted`), and a deterministically verified empty-`Init`
-/// pre-run (`TLX_PRERUN > 0`, `!search_is_volatile()`, no checkpoint due at
-/// 0 states) may bypass `Next` compilation and run `tlx_runtime::explore`
-/// directly.
+/// `TLX_PRERUN_REUSE=0` or `TLX_PARANOID`, the interpreter probe or a
+/// faithful pre-run may be the search (`Checked::Interpreted`), and a
+/// deterministically verified empty-`Init` pre-run (`TLX_PRERUN > 0`,
+/// `!search_is_volatile()`, no checkpoint due at 0 states) may bypass `Next`
+/// compilation and run `tlx_runtime::explore` directly.
 pub fn check_from(base: Arc<InterpModel>, opts: &Options, max_restarts: usize, recover: Option<&Recovery>) -> Result<Checked, String> {
     let settings = Settings::global();
     run_check(base, opts, max_restarts, recover, prerun_shortcut_allowed(settings))
 }
 
 /// `check_from`; `allow_shortcuts`: the caller permits `Checked::Interpreted`
-/// pre-run shortcuts (faithful report reuse and verified-empty-`Init`
-/// compilation bypass; false for `check`).
+/// shortcuts (interpreter probe, faithful report reuse, and
+/// verified-empty-`Init` compilation bypass; false for `check`).
 fn run_check(
     base: Arc<InterpModel>,
     opts: &Options,
@@ -159,9 +160,14 @@ fn run_check(
                 (spec, 0)
             }
             Err(SpeculationError::Effects(e)) => return Err(e),
-            Err(SpeculationError::Search(r)) => {
+            Err(SpeculationError::Search(source, r)) => {
                 let r = *r;
-                stats::add_count("pre-run reused as the search", 1);
+                let stat = match source {
+                    InterpretedSource::Probe => "interpreter probe used as the search",
+                    InterpretedSource::Prerun => "pre-run reused as the search",
+                };
+                stats::add_count(stat, 1);
+                base.ip.restore_registers(&registers);
                 base.ip.effects_finish();
                 // (As the search reports its initial states.)
                 if let (Some(p), false) = (&opts.progress, r.in_init) {
@@ -402,7 +408,7 @@ fn simulate_with_settings<S>(
     let mut spec = match Speculation::new(&base, settings, depth.max(1), 1, None) {
         Ok(spec) => spec,
         Err(SpeculationError::Effects(e)) => return Err(e),
-        Err(SpeculationError::Search(_)) => unreachable!("the pre-run is not the simulation"),
+        Err(SpeculationError::Search(_, _)) => unreachable!("the pre-run is not the simulation"),
     };
     if settings.value_store && !settings.escape {
         spec.store = Some(StoreRef::new(settings.value_store_bytes(maxmem)));
@@ -435,10 +441,17 @@ fn simulate_with_settings<S>(
     unreachable!()
 }
 
-/// A pre-run may complete the search or fail to restore its effects.
-/// Restoration errors are fatal; ordinary shape-probing errors may fall back.
+/// Which interpreted shortcut completed the search without compiling a model.
+enum InterpretedSource {
+    Probe,
+    Prerun,
+}
+
+/// An interpreter probe or pre-run may complete the search or fail to restore
+/// its effects. Restoration errors are fatal; ordinary shape-probing errors
+/// may fall back.
 enum SpeculationError {
-    Search(Box<Report<State>>),
+    Search(InterpretedSource, Box<Report<State>>),
     Effects(String),
 }
 
@@ -599,7 +612,8 @@ impl Speculation {
     }
 
     /// `walk_depth`, `workers`: see `PrerunBudget`; `search`: see
-    /// `prerun_shapes` (Err: the pre-run's report is the search's).
+    /// `prerun_shapes` (Err: the probe or faithful pre-run completed the
+    /// search, or effect rollback failed).
     fn new(
         base: &InterpModel,
         settings: &Settings,
@@ -617,7 +631,7 @@ impl Speculation {
                     t0.elapsed().as_secs_f64(),
                     r.stats.distinct
                 ));
-                return Err(SpeculationError::Search(Box::new(r)));
+                return Err(SpeculationError::Search(InterpretedSource::Probe, Box::new(r)));
             }
         }
         let hints = hints(base);
@@ -1080,7 +1094,7 @@ fn speculate(
         Err(_) => log(format_args!("pre-run: {:.2}s", dt.as_secs_f64())),
     }
     match pre {
-        Ok(Prerun { report: Some(r), .. }) => Err(SpeculationError::Search(Box::new(r))),
+        Ok(Prerun { report: Some(r), .. }) => Err(SpeculationError::Search(InterpretedSource::Prerun, Box::new(r))),
         Ok(p) => {
             let empty_init_verified = p.empty_init_verified;
             let (shapes, defs, notes) = layouts(base, &cands, p, &orbits);

@@ -790,3 +790,147 @@ Next == R[2] /\ x' = (x + 1) % 2
         }
     }
 }
+
+/// Parse the final JSON stats object emitted on stderr by `-stats json`.
+fn parse_stats_json(stderr: &str) -> serde_json::Value {
+    let line = stderr
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with('{'))
+        .unwrap_or_else(|| panic!("missing JSON stats line on stderr:\n{stderr}"));
+    serde_json::from_str(line).unwrap_or_else(|e| panic!("invalid JSON stats ({e}):\n{line}"))
+}
+
+/// The interpreter probe must forward `-maxmem` and `-spill off` (including
+/// `-metadir`), hitting `FULL_BUDGET` instead of running with unbounded
+/// `Options::default()` memory and creating zero spill directories.
+#[test]
+fn probe_enforces_maxmem_and_spill_off_bounds() {
+    let spec = "---- MODULE ProbeBudget ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..125000\nNext == FALSE\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("prerun-probe-budget", spec, "INIT Init\nNEXT Next\n");
+    let full_budget = "The fingerprint set is full: it cannot grow within the memory budget; rerun with a larger -maxmem.";
+
+    let run = |label: &str, extra: &[&str], env: &[(&str, &str)]| {
+        let meta = dir.join(format!("meta-{label}"));
+        let out = tlx_testkit::tlx!()
+            .args(["check", "ProbeBudget.tla", "-config", "ProbeBudget.cfg", "-deadlock", "-maxmem", "1", "-spill", "off", "-metadir"])
+            .arg(&meta)
+            .args(extra)
+            .envs(env.iter().copied())
+            .dir(&dir)
+            .run();
+        assert!(!meta.exists(), "{label}: -spill off must not create metadir {}", meta.display());
+        (out.code, out.text())
+    };
+
+    let (probe_code, probe_text) = run("probe", &["-compile"], &[("TLX_PROBE_MS", "1000")]);
+    let (interp_code, interp_text) = run("interp", &["-interp"], &[]);
+    let (compiled_code, compiled_text) = run("compiled", &["-compile"], &[("TLX_PROBE_MS", "0"), ("TLX_PRERUN_REUSE", "0")]);
+
+    for (label, code, text) in
+        [("probe", probe_code, &probe_text), ("interp", interp_code, &interp_text), ("compiled", compiled_code, &compiled_text)]
+    {
+        assert_eq!(code, 255, "{label} expected exit 255:\n{text}");
+        assert!(text.contains(full_budget), "{label} missing FULL_BUDGET:\n{text}");
+    }
+    assert!(probe_text.contains("compile: interpreter probe:"), "probe did not complete the search:\n{probe_text}");
+    assert!(!probe_text.contains("compile: lowering"), "probe unexpectedly compiled:\n{probe_text}");
+    assert!(compiled_text.contains("compile: lowering"), "compiled control did not compile:\n{compiled_text}");
+    let results = |text: &str| tlx_testkit::cli::result_lines(text).into_iter().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(results(&probe_text), results(&interp_text), "probe vs interp:\n{probe_text}\n---\n{interp_text}");
+    assert_eq!(results(&probe_text), results(&compiled_text), "probe vs compiled:\n{probe_text}\n---\n{compiled_text}");
+}
+
+/// Models with an active `SweepLine` progress measure decline `reuse_ok` so
+/// the interpreter probe does not bypass stratum eviction or omit sweep-line
+/// `-stats json` metrics.
+#[test]
+fn probe_declines_sweepline_model_and_reports_strata_metrics() {
+    let spec = include_str!("../../../proofs/sweepline/MonotoneConsensus.tla");
+    let cfg = include_str!("../../../proofs/sweepline/MonotoneConsensus.cfg");
+    let dir = tlx_testkit::TempDir::with_spec("prerun-probe-sweepline", spec, cfg);
+    let proof_dir = dir.join("proofs");
+    let cache_dir = dir.join("cache");
+
+    let out = tlx_testkit::tlx_default!()
+        .check("MonotoneConsensus.tla")
+        .args(["-optimize", "-noautosymmetry", "-compile", "-stats", "json"])
+        .env("TLX_PROBE_MS", "1000")
+        .env("TLX_PROOF_DIR", &proof_dir)
+        .env("TLX_CACHE", &cache_dir)
+        .dir(&dir)
+        .run();
+    let text = out.text();
+    assert_eq!(out.code, 0, "{text}");
+    assert!(!text.contains("compile: interpreter probe:"), "probe must decline active SweepLine:\n{text}");
+    assert!(text.contains("compile: lowering"), "compiled SweepLine search must run:\n{text}");
+    assert!(out.stdout.contains("sweep-line-progress ("), "SweepLine reduction must apply:\n{text}");
+
+    let stats = parse_stats_json(&out.stderr);
+    let phases = stats["phases"].as_object().unwrap_or_else(|| panic!("missing phases object:\n{stats}"));
+    assert!(
+        phases.get("sweep-line strata").and_then(|v| v.as_u64()).is_some_and(|n| n > 1),
+        "expected sweep-line strata > 1 in stats JSON:\n{stats}"
+    );
+    assert!(
+        phases.get("sweep-line peak stratum distinct").and_then(|v| v.as_u64()).is_some_and(|n| n > 0),
+        "expected sweep-line peak stratum distinct > 0 in stats JSON:\n{stats}"
+    );
+    assert!(phases.get("interpreter probe used as the search").is_none(), "unexpected probe stat:\n{stats}");
+    assert!(phases.get("pre-run reused as the search").is_none(), "unexpected prerun reuse stat:\n{stats}");
+}
+
+/// `-stats json` attributes interpreter-probe completion to
+/// `"interpreter probe used as the search"` and faithful pre-run completion
+/// to `"pre-run reused as the search"`.
+#[test]
+fn stats_json_distinguishes_probe_from_faithful_prerun_reuse() {
+    let probe_dir = tlx_testkit::TempDir::with_spec("prerun-stats-probe", PROBE_SPEC, "INIT Init\nNEXT Next\n");
+    let probe_out = tlx_testkit::tlx!()
+        .args(["check", "Probe.tla", "-config", "Probe.cfg", "-compile", "-deadlock", "-stats", "json"])
+        .env("TLX_PROBE_MS", "1000")
+        .dir(&probe_dir)
+        .run();
+    let probe_text = probe_out.text();
+    assert_eq!(probe_out.code, 0, "{probe_text}");
+    assert!(probe_text.contains("compile: interpreter probe:"), "{probe_text}");
+    assert!(!probe_text.contains("compile: lowering"), "{probe_text}");
+    let probe_stats = parse_stats_json(&probe_out.stderr);
+    let probe_phases = probe_stats["phases"].as_object().unwrap_or_else(|| panic!("missing phases:\n{probe_stats}"));
+    assert_eq!(
+        probe_phases.get("interpreter probe used as the search").and_then(|v| v.as_u64()),
+        Some(1),
+        "expected probe counter = 1:\n{probe_stats}"
+    );
+    assert!(
+        probe_phases.get("pre-run reused as the search").is_none(),
+        "probe run must not increment prerun reuse counter:\n{probe_stats}"
+    );
+
+    let faithful_dir = tlx_testkit::TempDir::with_spec("prerun-stats-faithful", FAITHFUL_SPEC, "INIT Init\nNEXT Next\n");
+    let faithful_out = tlx_testkit::tlx!()
+        .args(["check", "Faithful.tla", "-config", "Faithful.cfg", "-compile", "-workers", "1", "-stats", "json"])
+        .env("TLX_PROBE_MS", "0")
+        .env("TLX_PRERUN", "1000")
+        .env("TLX_PRERUN_SETTLE", "0")
+        .env("TLX_PRERUN_MS", "60000")
+        .env("TLX_PRERUN_REUSE", "1")
+        .dir(&faithful_dir)
+        .run();
+    let faithful_text = faithful_out.text();
+    assert_eq!(faithful_out.code, 0, "{faithful_text}");
+    assert!(!faithful_text.contains("compile: interpreter probe:"), "{faithful_text}");
+    assert!(faithful_text.contains("(the search: its result is the run's)"), "{faithful_text}");
+    assert!(!faithful_text.contains("compile: lowering"), "{faithful_text}");
+    let faithful_stats = parse_stats_json(&faithful_out.stderr);
+    let faithful_phases = faithful_stats["phases"].as_object().unwrap_or_else(|| panic!("missing phases:\n{faithful_stats}"));
+    assert_eq!(
+        faithful_phases.get("pre-run reused as the search").and_then(|v| v.as_u64()),
+        Some(1),
+        "expected prerun reuse counter = 1:\n{faithful_stats}"
+    );
+    assert!(
+        faithful_phases.get("interpreter probe used as the search").is_none(),
+        "faithful prerun must not increment probe counter:\n{faithful_stats}"
+    );
+}
