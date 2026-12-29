@@ -18,7 +18,7 @@ import re
 import shlex
 import tempfile
 
-from rust_lex import NON_CODE, tokens
+from rust_lex import NON_CODE, attributed_items, tokens
 
 ROOT = Path(__file__).resolve().parents[1]
 MARKER = '.tlx-temp-owner.json'
@@ -140,49 +140,21 @@ def strip_rust(source):
     return ''.join(out)
 
 
-def _matching(text, start, opening, closing):
-    depth = 0
-    for index in range(start, len(text)):
-        if text[index] == opening:
-            depth += 1
-        elif text[index] == closing:
-            depth -= 1
-            if depth == 0:
-                return index
-    return -1
+def _cfg_attribute_names_test(text):
+    return _CFG_ATTR.search(text) is not None and re.search(r'\btest\b', text) is not None
 
 
 def _cfg_test_regions(code):
     """1-based ``(first, last)`` lines of items under a ``cfg`` attribute naming test."""
     regions = []
-    for attr in _CFG_ATTR.finditer(code):
-        bracket = code.find('[', attr.start())
-        close = _matching(code, bracket, '[', ']')
-        if close < 0 or not re.search(r'\btest\b', code[attr.start():close + 1]):
+    for item in attributed_items(code):
+        starts = [start for start, end in item.attributes
+                  if _cfg_attribute_names_test(code[start:end])]
+        if not starts:
             continue
-        first = code.count('\n', 0, attr.start()) + 1
-        item = close + 1
-        while True:
-            while item < len(code) and code[item].isspace():
-                item += 1
-            if code.startswith('#[', item):
-                inner = _matching(code, item + 1, '[', ']')
-                if inner < 0:
-                    break
-                item = inner + 1
-            else:
-                break
-        brace = code.find('{', item)
-        semi = code.find(';', item)
-        if brace < 0 or (0 <= semi < brace):
-            if semi < 0:
-                continue
-            end = semi
-        else:
-            end = _matching(code, brace, '{', '}')
-            if end < 0:
-                continue
-        regions.append((first, code.count('\n', 0, end) + 1))
+        first = code.count('\n', 0, starts[0]) + 1
+        last = code.count('\n', 0, item.item_end) + 1
+        regions.append((first, last))
     return regions
 
 

@@ -3,7 +3,8 @@
 
 Usage (from the repository root): python3 scripts/doccheck.py [ROOT] [--require-examples]
 
-Checks README, AGENTS, CONTRIBUTING, docs, tracked skills and public bench Markdown.
+Checks README, AGENTS, CONTRIBUTING, docs, tracked skills, proofs, and public bench
+Markdown, including proof-family README presence and certificate/rule doc inventories.
 By default missing example-parsing prerequisites are reported as skips; --require-examples
 rejects them. Example validation is parse-only, never model execution.
 Process documents live in the untracked work/ directory and are not checked; § references to them
@@ -111,13 +112,13 @@ def current_docs(root):
         if (root / name).is_file():
             out.append(name)
     out.extend(sorted(p.relative_to(root).as_posix() for p in (root / 'docs').glob('**/*.md')))
-    tracked = run_git('ls-files', '-z', '--', '.agents/skills', 'bench', cwd=root, text=True)
+    tracked = run_git('ls-files', '-z', '--', '.agents/skills', 'bench', 'proofs', cwd=root, text=True)
     # Standalone source archives have no index; check all their Markdown instead.
     if tracked.returncode == 0:
         extra = tracked.stdout.split('\0')
     else:
         extra = [p.relative_to(root).as_posix()
-                 for pat in ('.agents/skills/**/*.md', 'bench/**/*.md')
+                 for pat in ('.agents/skills/**/*.md', 'bench/**/*.md', 'proofs/**/*.md')
                  for p in root.glob(pat)]
     out.extend(sorted(p for p in extra if p.endswith('.md') and (root / p).is_file()))
     return out
@@ -354,9 +355,24 @@ def check_code(path, root, state):
                 problems.append(f'{path}:{ln}: missing path {m.group(1)}')
 
 
+def check_proof_readmes(root):
+    """Require README.md for every proofs/<family>/ with a TLA or Lean fixture."""
+    proofs = root / 'proofs'
+    if not proofs.is_dir():
+        return []
+    problems = []
+    for family in sorted(path for path in proofs.iterdir() if path.is_dir()):
+        if not any(path.is_file() and path.suffix in ('.tla', '.lean')
+                   for path in family.rglob('*')):
+            continue
+        if not (family / 'README.md').is_file():
+            problems.append(f'{family.relative_to(root).as_posix()}: missing README.md')
+    return problems
+
+
 def collect_code(root):
     code = set()
-    for d in ('crates', 'scripts', 'tests', '.agents', 'bench'):
+    for d in ('crates', 'scripts', 'tests', '.agents', 'bench', 'proofs'):
         base = root / d
         if not base.is_dir():
             continue
@@ -431,6 +447,11 @@ def analyze(root, require_examples=False, note=lambda _: None):
     if schema_line:
         note(schema_line)
     check_topic_map(root, problems)
+    problems.extend(check_proof_readmes(root))
+    from reduction_inventory import check as reduction_check, summary as reduction_summary
+    reduction_problems, reduction_counts = reduction_check(root)
+    problems.extend(reduction_problems)
+    note(reduction_summary(reduction_counts))
     from unsafe_inventory import check as unsafe_check, summary as unsafe_summary
     unsafe_problems, unsafe_counts = unsafe_check(root)
     problems.extend(unsafe_problems)
