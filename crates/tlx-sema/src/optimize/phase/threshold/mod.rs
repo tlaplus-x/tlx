@@ -214,6 +214,7 @@ pub fn threshold_counter_projection_with_spec(
         fields,
         certificate: super::ProofCertificate::new(super::ProofCertKind::ThresholdCounter, certificate),
         mathematical_counter_arithmetic,
+        view_layout: None,
     })
 }
 

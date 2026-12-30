@@ -457,8 +457,8 @@ MUTATION_RULES = {
         ("fun n => if n < P then σ n else σ (P + (n - P) % L)",
          "fun n => if n < P then σ n else σ P",
          "collapsed periodic lasso cycle to constant state"),
-        ("∃ d, m.rawOrStutterReduced c d ∧ m.reducedFairTaken k c d",
-         "∃ d, m.admittedOrStutterReduced c d ∧ m.reducedFairTaken k c d",
+        ("∃ b, tp.rawOrStutterReduced a b ∧ tp.reducedFairTaken k a b",
+         "∃ b, tp.admittedOrStutterReduced a b ∧ tp.reducedFairTaken k a b",
          "restricted reduced graph-step fairness enabledness to admitted steps only"),
     ),
     "GeneratedConfluence": CONFLUENCE_PRIO_MUTATION + (

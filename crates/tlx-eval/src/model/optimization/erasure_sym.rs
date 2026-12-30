@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use tlx_value::SymAtom;
 
-use super::symmetry_cert::convert_var_layouts;
-use super::{behavior, AppliedReductionStage, Behavior, InterpModel, ProjectionMode, SymmetryCertificate};
+use super::symmetry_cert::convert_sym_layouts;
+use super::{behavior, Behavior, InterpModel, ProjectionMode, SymmetryCertificate};
+use crate::model::SymLayoutSpec;
 
 impl InterpModel {
     /// Collect every model/string atom and integer atom moved by `self.group`
@@ -96,13 +97,7 @@ impl InterpModel {
                 projection = fp;
             }
         }
-        let fields = projection.fields;
-        self.set_single_reduction_stage(AppliedReductionStage::new(rule, fields.clone(), None, projection.certificate));
-        self.mathematical_counter_arithmetic = false;
-        self.ordered_projection = None;
-        self.view = Some(projection.view);
-        self.state_projection = true;
-        self.install_view_projection();
+        let fields = self.install_automatic_projection(rule, projection, true);
         Some((rule, fields))
     }
 
@@ -133,18 +128,7 @@ impl InterpModel {
         let (avoid_keys, _) = self.moved_sym_keys_and_ints(sym_keys, &BTreeSet::new());
         let projection =
             tlx_sema::optimize::unobserved_projection_with_spec_avoiding(&self.ip.prog, cfg, &self.init, &next, spec, &avoid_keys)?;
-        let fields = projection.fields;
-        self.set_single_reduction_stage(AppliedReductionStage::new(
-            "unobserved-state-projection",
-            fields.clone(),
-            None,
-            projection.certificate,
-        ));
-        self.mathematical_counter_arithmetic = false;
-        self.ordered_projection = None;
-        self.view = Some(projection.view);
-        self.state_projection = true;
-        self.install_view_projection();
+        let fields = self.install_automatic_projection("unobserved-state-projection", projection, true);
         Some(("unobserved-state-projection", fields))
     }
 
@@ -152,11 +136,11 @@ impl InterpModel {
     /// disjoint automatic factors) composed with an already-installed state
     /// projection `VIEW` via `ErasedEquiv`, `FieldSym`, `ThresholdSym`, or
     /// `GeneratedSequentialSymmetry`.
-    pub(super) fn augmented_erasure_symmetry_certificate_with_layout(
+    pub(super) fn augmented_projected_symmetry_certificate_with_spec(
         &self,
         combined: &[tlx_sema::optimize::SymGroup],
-    ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
-        if !self.state_projection || !self.live.is_empty() || !self.has_symmetry() {
+    ) -> Option<(SymmetryCertificate, SymLayoutSpec)> {
+        if !self.has_automatic_projection() || (!self.live.is_empty() && !self.has_temporal_state_projection()) || !self.has_symmetry() {
             return None;
         }
         let declared: Vec<tlx_sema::optimize::SymGroup> =
@@ -165,6 +149,12 @@ impl InterpModel {
             return None;
         }
         let c = self.with_sym_cert_inputs(true, |next, spec, oracle| {
+            if !self.live.is_empty() {
+                // Composed temporal projection × declared symmetry dispatches
+                // here once a temporal projection-symmetry certifier is wired;
+                // fail closed rather than calling safety-only certifiers.
+                return None;
+            }
             tlx_sema::optimize::symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
                 &self.ip.prog,
                 &self.ip.cfg,
@@ -176,6 +166,7 @@ impl InterpModel {
                 Some(oracle),
             )
         })?;
-        Some((SymmetryCertificate::new(c.kind, c.certificate), convert_var_layouts(c.var_layouts)))
+        let layouts = convert_sym_layouts(&c);
+        Some((SymmetryCertificate::new(c.kind, c.certificate), layouts))
     }
 }

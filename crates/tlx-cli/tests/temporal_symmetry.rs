@@ -802,8 +802,8 @@ Live == <>x
         assert!(r.stdout.contains("unobserved-state-projection (h;"), "bound/{tier}:\n{}", r.text());
         let lean = read_single_lean(&proof_dir);
         assert!(lean.contains("namespace TlxOptimization.GeneratedErasedTemporal"), "bound/{tier}");
-        assert!(lean.contains("m.rawOrStutterConcrete"), "bound/{tier} must use rawOrStutter for graph-step enabledness");
-        assert!(lean.contains("m.rawOrStutterReduced"), "bound/{tier} must use rawOrStutter for reduced graph-step enabledness");
+        assert!(lean.contains("tp.rawOrStutterConcrete"), "bound/{tier} must use rawOrStutter for graph-step enabledness");
+        assert!(lean.contains("tp.rawOrStutterReduced"), "bound/{tier} must use rawOrStutter for reduced graph-step enabledness");
         assert!(!lean.contains(" ∧ sem.fairSub "), "bound/{tier} branchStep must not conjoin sem.fairSub");
     }
 }

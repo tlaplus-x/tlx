@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use tlx_front::cfg::Config;
 
+use super::super::temporal_util::{split_angle_step, unwrap_enabled};
 use super::super::{
     expr_alpha_eq, simplify_pure_const_with, sym_totality::TotalityChecker, Branch, CheckSpec, FieldProjection, OpenCert, ProofCertKind,
     TemporalSpec,
@@ -21,7 +22,7 @@ use super::temporal_witness::{
     analyze_fair_sub, find_branch_change_witness, reads_independent_of_hidden, ChangeWitness, LeanWitness, SubAnalysis, SubAtom,
 };
 use super::{resolve_branch_scratch, run_erasure_pipeline};
-use crate::{builtins::Builtin as B, hir::*, optimize::lean::literal, Program};
+use crate::{hir::*, optimize::lean::literal, Program};
 
 enum FairActionKind {
     WholeNext,
@@ -39,13 +40,6 @@ struct AnalyzedFair {
     action: FairActionKind,
     sub: Option<Expr>,
     enabled: FairEnabledKind,
-}
-
-fn unwrap_enabled(e: &Expr) -> Option<&Expr> {
-    match &*e.kind {
-        ExprKind::Builtin { op: B::Enabled, args } if args.len() == 1 => Some(&args[0]),
-        _ => None,
-    }
 }
 
 struct PreparedTemporal {
@@ -84,25 +78,21 @@ pub fn unobserved_temporal_projection_with_spec_avoiding(
             let mut action_atoms = Vec::with_capacity(norm_temporal.action_atoms.len());
             for aa in &norm_temporal.action_atoms {
                 let covered_by_fair = norm_temporal.fairness.iter().any(|f| expr_alpha_eq(&f.step, aa));
-                match &*aa.kind {
-                    ExprKind::AngleAction { action, .. } if covered_by_fair && expr_alpha_eq(action, next_norm) => {
-                        // This `<<Next>>_sub` action atom is the exact taken-step of a
-                        // fairness obligation whose `fairSubPreserved` is kernel-checked
-                        // in `GeneratedErasedTemporal`.
-                        action_atoms.push(FairActionKind::WholeNext);
-                    }
-                    _ => {
-                        extra_obs.push(aa.clone());
-                        action_atoms.push(FairActionKind::Other(aa.clone()));
-                    }
+                let (action, sub) = split_angle_step(aa);
+                if sub.is_some() && covered_by_fair && expr_alpha_eq(action, next_norm) {
+                    // This `<<Next>>_sub` action atom is the exact taken-step of a
+                    // fairness obligation whose `fairSubPreserved` is kernel-checked
+                    // in `GeneratedErasedTemporal`.
+                    action_atoms.push(FairActionKind::WholeNext);
+                } else {
+                    extra_obs.push(aa.clone());
+                    action_atoms.push(FairActionKind::Other(aa.clone()));
                 }
             }
             let mut fair = Vec::with_capacity(norm_temporal.fairness.len());
             for f in &norm_temporal.fairness {
-                let (act_expr, sub_opt) = match &*f.step.kind {
-                    ExprKind::AngleAction { action, sub } => (action, Some(sub.clone())),
-                    _ => (&f.step, None),
-                };
+                let (act_expr, sub_opt) = split_angle_step(&f.step);
+                let sub_opt = sub_opt.cloned();
                 let is_whole_next = expr_alpha_eq(act_expr, next_norm);
                 let action = if is_whole_next {
                     FairActionKind::WholeNext
@@ -781,6 +771,7 @@ fn emit_erased_temporal(
     let tables = build_erased_temporal_tables(emitter, initial, steps, spec, state_atoms, action_atoms, fairness, totality)?;
     let mut out = String::from(include_str!("../../ErasureCertificate.lean"));
     out.push_str(include_str!("../../TemporalLogic.lean"));
+    out.push_str(include_str!("../../TemporalProjection.lean"));
     out.push_str(include_str!("../../ErasedTemporalCertificate.lean"));
     write_erased_temporal_header(&mut out, emitter, &tables);
     write_erased_temporal_transitions(&mut out, &tables);

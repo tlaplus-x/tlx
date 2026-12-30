@@ -514,6 +514,7 @@ where
         certificate: ProofCertificate::new(cert_kind, certificate),
         ordered: None,
         mathematical_counter_arithmetic: false,
+        view_layout: None,
     })
 }
 

@@ -66,9 +66,7 @@ impl InterpModel {
     /// the generated-state counter, so it changes no report.
     pub(super) fn projection_merges(&self, projection: &tlx_sema::optimize::FieldProjection) -> bool {
         let mut reduced = self.clone();
-        reduced.view = Some(projection.view.clone());
-        reduced.ordered_projection = projection.ordered.clone().map(std::sync::Arc::new);
-        reduced.state_projection = true;
+        reduced.install_probe_projection(projection);
         reduced.fp_mode = FpMode::Reduced;
 
         struct MergeVisitor<'a> {

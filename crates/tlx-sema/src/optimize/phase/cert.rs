@@ -473,6 +473,7 @@ pub fn symmetry_certificate_with_typed_groups_and_layout_with_oracle(
             kind: c.kind,
             certificate: c.lean,
             var_layouts: None,
+            view_layout: None,
         })
     })
 }

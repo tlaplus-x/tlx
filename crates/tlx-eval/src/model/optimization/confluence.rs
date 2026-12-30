@@ -19,7 +19,7 @@ impl InterpModel {
         !self.compatibility
             && self.live.is_empty()
             && !self.has_non_identity_view()
-            && !self.state_projection
+            && !self.has_automatic_projection()
             && !self.has_constraints()
             && !self.has_action_constraints()
             && self.action_props.is_empty()

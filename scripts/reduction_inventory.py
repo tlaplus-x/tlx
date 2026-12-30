@@ -32,7 +32,9 @@ OPTIMIZATION_DOC = 'docs/optimization.md'
 REDUCTIONS_DOC = 'docs/reductions.md'
 
 RULE_LITERAL = r'"([a-z][a-z0-9]*(?:-[a-z0-9]+)+)"'
-STAGE_NEW = re.compile(r'AppliedReductionStage\s*::\s*new\s*\(\s*' + RULE_LITERAL)
+STAGE_NEW = re.compile(
+    r'(?:AppliedReductionStage\s*::\s*new|install_automatic_projection)\s*\(\s*' + RULE_LITERAL
+)
 CANDIDATES_START = re.compile(r'\blet\s+candidates\s*=')
 CANDIDATES_ENTRY = re.compile(r'\(\s*' + RULE_LITERAL + r'\s*,')
 CFG_TEST_ATTR = re.compile(r'#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]')

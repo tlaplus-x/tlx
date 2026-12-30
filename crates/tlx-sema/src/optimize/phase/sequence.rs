@@ -83,6 +83,7 @@ pub fn sequence_length_projection_with_spec(
         certificate,
         fields: projected.iter().map(|v| format!("{}.contents", program.vars[v.idx()].name)).collect(),
         mathematical_counter_arithmetic: false,
+        view_layout: None,
     })
 }
 

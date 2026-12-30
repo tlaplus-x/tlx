@@ -644,6 +644,7 @@ pub fn sequential_projection_with_spec_avoiding_keys(
             certificate: ProofCertificate::new(cert_kind, certificate),
             ordered: None,
             mathematical_counter_arithmetic: false,
+            view_layout: None,
         },
         has_derived: derived_plan.is_some(),
         has_erasure: erasure_plan.is_some(),

@@ -225,7 +225,7 @@ fn try_certify_sequential_sym_attempt(
             )?;
             let open = emit_field_sym_composed(env.program, dp_opt, erasure_arg, norm.opaque_vars_cache(), &field_sym)?;
             let certificate = norm.attach_const_subst(open)?;
-            return Some(CertifiedSymmetry { kind: ProofCertKind::SequentialSymmetry, certificate, var_layouts });
+            return Some(CertifiedSymmetry { kind: ProofCertKind::SequentialSymmetry, certificate, var_layouts, view_layout: None });
         }
     }
 
@@ -247,7 +247,7 @@ fn try_certify_sequential_sym_attempt(
         var_layouts.as_deref(),
     )?;
     let certificate = norm.attach_const_subst(open)?;
-    Some(CertifiedSymmetry { kind: ProofCertKind::SequentialSymmetry, certificate, var_layouts })
+    Some(CertifiedSymmetry { kind: ProofCertKind::SequentialSymmetry, certificate, var_layouts, view_layout: None })
 }
 
 #[allow(clippy::too_many_arguments)]

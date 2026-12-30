@@ -488,7 +488,7 @@ impl InterpModel {
         // (`-optimize` installs a synthetic state projection in `view`; it
         // is not a user VIEW and must not be shown: concrete states stay
         // concrete in counterexamples, docs/configuration.md.)
-        if self.state_projection {
+        if self.has_automatic_projection() {
             return None;
         }
         let view = self.view.as_ref()?;

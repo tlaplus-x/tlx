@@ -232,6 +232,7 @@ pub fn derived_projection_with_spec_avoiding(
         certificate: ProofCertificate::new(ProofCertKind::DerivedState, certificate),
         ordered: None,
         mathematical_counter_arithmetic: false,
+        view_layout: None,
     })
 }
 
