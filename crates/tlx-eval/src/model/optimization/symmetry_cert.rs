@@ -83,7 +83,7 @@ impl InterpModel {
         if temporal_blocked
             || (!self.has_automatic_projection() && matches!(self.classify_view(), ViewKind::Custom))
             || self.ordered_projection().is_some()
-            || (self.tau_action_count > 0 && (declared || !self.confluence_symmetry_eligible()))
+            || (self.tau_action_count > 0 && !self.confluence_symmetry_eligible())
             || (!declared && !self.group.is_empty())
             || !self.possible.is_empty()
             || !self.postconditions.is_empty()
@@ -213,10 +213,7 @@ impl InterpModel {
         let has_int = groups.iter().any(|g| g.kind == tlx_sema::optimize::SymGroupKind::Int);
         self.with_sym_cert_inputs(false, |next, spec, oracle| {
             if self.tau_action_count > 0 {
-                if has_int {
-                    return None;
-                }
-                return self.confluence_symmetry_certificate(next, groups).map(|cert| (cert, SymLayoutSpec::default()));
+                return self.confluence_symmetry_certificate(next, groups);
             }
             let cfg = &self.ip.cfg;
             if !self.live.is_empty() {
@@ -329,7 +326,7 @@ impl InterpModel {
         }
         self.with_sym_cert_inputs(false, |next, spec, oracle| {
             if self.tau_action_count > 0 {
-                return self.confluence_subgroup_symmetry_certificate(next, subgroup).map(|cert| (cert, SymLayoutSpec::default()));
+                return self.confluence_subgroup_symmetry_certificate(next, subgroup);
             }
             let cfg = &self.ip.cfg;
             if !self.live.is_empty() {
@@ -409,10 +406,13 @@ impl InterpModel {
         }
         let declared: Vec<tlx_sema::optimize::SymGroup> =
             self.symmetry_factors()?.into_iter().map(crate::model::autosym::sym_group_from_atoms).collect::<Option<_>>()?;
-        if !declared.iter().all(|factor| combined.contains(factor)) {
+        if !declared.iter().all(|factor| combined.iter().any(|g| g.kind == factor.kind && g.keys == factor.keys)) {
             return None;
         }
         self.with_sym_cert_inputs(true, |next, spec, oracle| {
+            if self.tau_action_count > 0 {
+                return self.confluence_symmetry_certificate(next, combined);
+            }
             if !self.live.is_empty() {
                 let reified = self.live.reify_temporal(&self.ip)?;
                 let mut fair_buf = Vec::new();

@@ -359,9 +359,11 @@ Searching the CLI option table and the tree for the spellings of the rest of the
 them: `-nosleep`, `-nopor`, `-maxlevel`, `-swarm`, `-bitstate`, `-recheck` and `-symmetry trust` are
 not options (an unknown option is rejected with exit 2), and there is no sleep set, general
 partial-order reduction, bounded search, swarm mode, bitstate storage or incremental re-check in any
-crate. (Default mode and `-optimize` include Lean-certified well-founded tau-confluence action
-prioritization for unconstrained safety via `ConfluenceCertificate.lean`, disabled by `-noproject`
-or `-tlc`; see
+crate. (Default mode and `-optimize` include Lean-certified well-founded tau-confluence and
+Lipton right-mover action prioritization for unconstrained and constrained safety via
+`ConfluenceCertificate.lean` and `ConfluenceSymCertificate.lean`; `-noproject` disables
+automatic default-mode prioritization while explicit `-optimize` still enables it, and `-tlc`
+disables both; see
 [optimization.md](optimization.md#well-founded-tau-confluence-action-prioritization).) The
 incomplete-search exit code 4 that a class B technique would use is likewise a proposal: it is unused
 by TLC and by tlx, and no code produces it. Sleep sets, partial-order reduction and bounded search

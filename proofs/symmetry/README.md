@@ -173,8 +173,11 @@ emitters:
   `Prep`/`Drain` tau steps compose with the diagonal automorphism subgroup
   `Aut(Worker, Slot; order 6)` under `ConfluenceSymCertificate.lean`
   (`GeneratedConfluenceSymmetry`), lifting well-founded tau-confluence onto
-  `EquivRule.OrbitQuotient` for both full-product (`../confluence/StagedPipeline.tla`)
-  and constant-stabilizing subgroup symmetry.
+  `EquivRule.OrbitQuotient` for full-product (`../confluence/StagedPipeline.tla`),
+  constant-stabilizing subgroup (`ConfluenceSubgroup.tla`), and constrained 2D +
+  `SetUnion` + declared `.cfg` `SYMMETRY` / sort-separated `SymGroupKind::Int`
+  (`../confluence/ConstrainedSetClock.tla`, discharging `symmetry_constrained_certificate`
+  and `sorts_valid`) specifications.
 
 A declared `.cfg` `SYMMETRY` that already factors into disjoint `Permutations(...)`
 groups is enlarged by the same certified analysis in the default mode

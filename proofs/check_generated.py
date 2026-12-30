@@ -128,7 +128,24 @@ DEFAULT_CASES = (
     ("GeneratedErasedEquivSymmetry", "check", "proofs/symmetry/TupleViewEquiv.tla", None, ("-interp",), (0,)),
     ("GeneratedThresholdCounter", "check", "proofs/counter/ThresholdProtocol.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedConfluence", "check", "proofs/confluence/StagedPipeline.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    (
+        "GeneratedConfluence",
+        "check",
+        "proofs/confluence/ConstrainedSetClock.tla",
+        "CONSTANTS\n  Proc = {p1, p2, p3}\n  MaxClock = 1\nINIT Init\nNEXT Next\nCONSTRAINT ClockConstraint\nACTION_CONSTRAINT StepConstraint\nINVARIANTS\n  TypeOK\n  ClockBounded\nCHECK_DEADLOCK FALSE\n",
+        ("-interp", "-optimize", "-noautosymmetry"),
+        (0,),
+    ),
     ("GeneratedConfluenceSymmetry", "check", "proofs/confluence/StagedPipeline.tla", None, ("-interp", "-optimize"), (0,)),
+    ("GeneratedConfluenceSymmetry", "check", "proofs/confluence/ConstrainedSetClock.tla", None, ("-interp", "-optimize"), (0,)),
+    (
+        "GeneratedConfluenceSymmetry",
+        "check",
+        "proofs/confluence/ConstrainedSetClock.tla",
+        "CONSTANTS\n  Proc = {1, 2, 3}\n  MaxClock = 1\nINIT Init\nNEXT Next\nCONSTRAINT ClockConstraint\nACTION_CONSTRAINT StepConstraint\nINVARIANTS\n  TypeOK\n  ClockBounded\nCHECK_DEADLOCK FALSE\n",
+        ("-interp", "-optimize"),
+        (0,),
+    ),
     ("GeneratedConfluenceSymmetry", "check", "proofs/symmetry/ConfluenceSubgroup.tla", None, ("-interp", "-optimize"), (0,)),
     ("GeneratedSweepLine", "check", "proofs/sweepline/MonotoneConsensus.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedSweepLine", "check", "proofs/sweepline/MonotoneConsensus.tla", None, ("-interp", "-optimize"), (0,)),
@@ -469,11 +486,20 @@ MUTATION_RULES = {
     "GeneratedConfluence": CONFLUENCE_PRIO_MUTATION + (
         ("∃ t : Fin TauCount, m.tauStep t s u ∧ ∀ t' : Fin TauCount, t'.val < t.val → ¬ m.tauEnabled t' s", "∃ t : Fin TauCount, m.tauStep t s u", "dropped deterministic priority ordering on tauPrio"),
         ("next s t := ∃ a : Fin ActCount, m.actionStep a s t", "next s t := False ∧ ∃ a : Fin ActCount, m.actionStep a s t", "discarded concrete action transitions"),
-        ("foldlAdd (fun i => m.phaseRank i (s.1 i)) (List.finRange PCount) +\n  foldlAdd (fun k => (m.natMeasureKind k).eval (s.2.2 k)) (List.finRange NCount)", "0", "dropped well-founded measure function"),
+        ("foldlAdd (fun i => m.phaseRank i (s.1 i)) (List.finRange PCount) +\n  foldlAdd (fun k => (m.natMeasureKind k).eval (s.2.2.1 k)) (List.finRange NCount)", "0", "dropped well-founded measure function"),
+        ("| .union, .keep => !readsSet a l", "| .union, .keep => true", "dropped non-monotone set read exclusion under SetUnion"),
+        ("!(antiMonoObsSet l && (setOp ta l == .other))", "!(antiMonoObsSet l && (setOp ta l == .union))", "dropped anti-monotone set invariant preservation under non-union write"),
+        ("tau_constraint_iff : ∀ s u, tauAll s u → (m.constraint s ↔ m.constraint u)", "tau_constraint_iff : ∀ s u, tauAll s u → True", "allowed tau step to cross CONSTRAINT boundary"),
+        ("tau_safe_bwd : ∀ s u, tauAll s u → m.safe u → m.safe s", "tau_safe_bwd : ∀ s u, tauAll s u → True", "allowed tau step to mask invariant failure on boundary successor"),
+        ("def reducedConstrained {S : Type} (m : ConstrainedSystem S) (tauPrio : S → S → Prop) : ConstrainedSystem S where\n  toSystem := reduced m.toSystem tauPrio",
+         "def reducedConstrained {S : Type} (m : ConstrainedSystem S) (tauPrio : S → S → Prop) : ConstrainedSystem S where\n  toSystem := { reduced m.toSystem tauPrio with safe := fun a => m.constraint a → m.safe a }",
+         "relaxed reducedConstrained safety only outside CONSTRAINT while preserving admitted-state checks"),
     ),
     "GeneratedConfluenceSymmetry": (
         ("∃ a b, oq.symProject a = q ∧ tauAll a b ∧ oq.symProject b = r", "False ∧ ∃ a b, oq.symProject a = q ∧ tauAll a b ∧ oq.symProject b = r", "discarded quotient tauAll transitions"),
         ("∃ u, tauPrio (rep q) u ∧ oq.symProject u = r", "False ∧ ∃ u, tauPrio (rep q) u ∧ oq.symProject u = r", "discarded quotient tauPrio transitions"),
+        ("| .union, .keep => !readsSet a l", "| .union, .keep => true", "dropped non-monotone set read exclusion under SetUnion"),
+        ("tau_constraint_iff : ∀ s u, tauAll s u → (m.constraint s ↔ m.constraint u)", "tau_constraint_iff : ∀ s u, tauAll s u → True", "allowed tau step to cross CONSTRAINT boundary"),
     ) + SUBGROUP_FIXES_CONSTS_MUTATION + SUBGROUP_FINPERM_MUTATION + CONFLUENCE_PRIO_MUTATION + _sim_quotient_mutations("orbit quotient"),
     "GeneratedSweepLine": (
         ("| .addConst d => decide (0 ≤ d)", "| .addConst _ => true", "accepted negative integer delta in NatOp.isMonotone"),
@@ -939,6 +965,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
     is_constrained = (
         has_decl_line(gen_block, "def constrainedAfter := (model sem).constrainedReduced")
         or (namespace == "GeneratedSweepLine" and has_decl_line(gen_block, "def constrainedAfter := (model sem).constrainedConcrete"))
+        or (namespace == "GeneratedConfluenceSymmetry" and has_decl_line(gen_block, "def constrainedBefore := (model sem).constrainedConcrete"))
         or (
             namespace in {"GeneratedDerivedState", "GeneratedSequentialProjection", "GeneratedSequentialSymmetry", "GeneratedMessageCount"}
             and re.search(r"(?m)^def constrainedAfter := ", gen_block) is not None
@@ -1061,6 +1088,8 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
             theorems |= {"field_constrained_certificate", "symmetry_constrained_certificate"}
         if namespace == "GeneratedThresholdSymmetry":
             theorems |= {"threshold_constrained_certificate", "symmetry_constrained_certificate"}
+        if namespace == "GeneratedConfluenceSymmetry":
+            theorems |= {"symmetry_constrained_certificate"}
         if namespace == "GeneratedSweepLine":
             theorems |= {"admitted_no_regress", "admitted_stratum_closed_unreachable"}
     if has_erasure_constrained:
@@ -1281,8 +1310,8 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 # 1. Non-commuting actions: force every action to read every slot so
                 #    disjointness fails on every non-mutex sibling pair.
                 add_gen_decl_mutation(
-                    r"^  readsPhase := readsPhase\n  writesPhase := writesPhase\n  readsData := readsData\n  writesData := writesData\n  readsNat := readsNat$",
-                    lambda _: "  readsPhase := fun _ _ => true\n  writesPhase := writesPhase\n  readsData := fun _ _ => true\n  writesData := writesData\n  readsNat := fun _ _ => true",
+                    r"^  readsPhase := readsPhase\n  writesPhase := writesPhase\n  readsData := readsData\n  writesData := writesData\n  readsNat := readsNat\n  writesNat := writesNat\n  readsSet := readsSet$",
+                    lambda _: "  readsPhase := fun _ _ => true\n  writesPhase := writesPhase\n  readsData := fun _ _ => true\n  writesData := writesData\n  readsNat := fun _ _ => true\n  writesNat := writesNat\n  readsSet := fun _ _ => true",
                     "non-commuting slot reads across actions",
                 )
                 # 2. Cyclic / non-decreasing tau measure: flatten phase ranks and
@@ -1295,10 +1324,18 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                 # 3. Invariant-hiding diamond: mark every slot fully observed so
                 #    tau transitions violate observation preservation.
                 add_gen_decl_mutation(
-                    r"^  obsPhaseClass := obsPhaseClass\n  obsData := obsData\n  obsNat := obsNat$",
-                    lambda _: "  obsPhaseClass := fun _ p => p.val\n  obsData := fun _ => true\n  obsNat := fun _ => true",
+                    r"^  obsPhaseClass := obsPhaseClass\n  obsData := obsData\n  obsNat := obsNat\n  obsSet := obsSet$",
+                    lambda _: "  obsPhaseClass := fun _ p => p.val\n  obsData := fun _ => true\n  obsNat := fun _ => true\n  obsSet := fun _ => true",
                     "invariant-hiding tau diamond",
                 )
+                # 4. Constrained boundary crossing: mark every slot observed by
+                #    CONSTRAINT so tau transitions violate `allConsPreserved`.
+                if is_constrained:
+                    add_gen_decl_mutation(
+                        r"^  consPhaseClass := consPhaseClass\n  consData := consData\n  consNat := consNat\n  consSet := consSet$",
+                        lambda _: "  consPhaseClass := fun _ p => p.val\n  consData := fun _ => true\n  consNat := fun _ => true\n  consSet := fun _ => true",
+                        "tau step crossing CONSTRAINT boundary",
+                    )
 
             def add_decouple_first_gen_mutation(label="decoupled non-automorphic generator violating coupled constants", *, min_moved=0, required=True):
                 new_gen = decouple_first_lean_generator(gen_block, path, label, min_moved=min_moved)
@@ -1650,11 +1687,12 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                         "changed reduced observation",
                     )
             elif namespace == "GeneratedConfluenceSymmetry":
-                add_gen_decl_mutation(
-                    r"^(def after \(rep : Quotient \(model sem\)\.orbitQuotient\.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount\) :=\n)  \(model sem\)\.reduced rep$",
-                    lambda m: f"{m.group(1)}  {{ (model sem).reduced rep with safe := fun _ => True }}",
-                    "changed reduced observation",
-                )
+                if not is_constrained:
+                    add_gen_decl_mutation(
+                        r"^(def after \(rep : Quotient \(model sem\)\.orbitQuotient\.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount SCount\) :=\n)  \(model sem\)\.reduced rep$",
+                        lambda m: f"{m.group(1)}  {{ (model sem).reduced rep with safe := fun _ => True }}",
+                        "changed reduced observation",
+                    )
             elif not is_constrained:
                 # A constrained certificate's obligations run through
                 # `constrainedAfter`; the uncoupled `after` record may be unused
@@ -1677,6 +1715,20 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                             lambda m, fn=field_name, sig=args_sig: f"def constrainedAfter := {{ ({m.group(1)}) with {fn} := fun {sig} => ¬ ({m.group(1)}).{fn} {sig} }}",
                             label,
                         )
+                elif namespace == "GeneratedConfluenceSymmetry":
+                    cs_pat = r"^(def constrainedAfter \(rep : Quotient \(model sem\)\.orbitQuotient\.setoid → SlotState groupSizes A PCount PhaseCount DCount NCount SCount\) :=\n)  \(model sem\)\.constrainedReduced rep$"
+                    for field_expr, label in (
+                        ("constraint := fun a => ¬ ((model sem).constrainedReduced rep).constraint a", "negated reduced state constraint"),
+                        ("initSafe := fun a => ¬ ((model sem).constrainedReduced rep).initSafe a", "negated reduced initSafe"),
+                        ("actionSafe := fun a b => ¬ ((model sem).constrainedReduced rep).actionSafe a b", "negated reduced actionSafe"),
+                        ("actionConstraint := fun a b => ¬ ((model sem).constrainedReduced rep).actionConstraint a b", "negated reduced actionConstraint"),
+                        ("toSystem := { ((model sem).constrainedReduced rep).toSystem with safe := fun a => ((model sem).constrainedReduced rep).constraint a → ((model sem).constrainedReduced rep).safe a }", "relaxed reduced safety outside CONSTRAINT while preserving admitted-state checks"),
+                    ):
+                        add_gen_decl_mutation(
+                            cs_pat,
+                            lambda m, fe=field_expr: f"{m.group(1)}  {{ (model sem).constrainedReduced rep with {fe} }}",
+                            label,
+                        )
                 else:
                     constrained_base = "(model sem).constrainedConcrete" if namespace == "GeneratedSweepLine" else "(model sem).constrainedReduced"
                     constrained_pat = (
@@ -1684,12 +1736,18 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                         if namespace == "GeneratedSweepLine"
                         else r"^def constrainedAfter := \(model sem\)\.constrainedReduced$"
                     )
-                    for field_expr, label in (
+                    constrained_fields = [
                         (f"constraint := fun a => ¬ {constrained_base}.constraint a", "negated reduced state constraint"),
                         (f"initSafe := fun a => ¬ {constrained_base}.initSafe a", "negated reduced initSafe"),
                         (f"actionSafe := fun a b => ¬ {constrained_base}.actionSafe a b", "negated reduced actionSafe"),
                         (f"actionConstraint := fun a b => ¬ {constrained_base}.actionConstraint a b", "negated reduced actionConstraint"),
-                    ):
+                    ]
+                    if namespace == "GeneratedConfluence":
+                        constrained_fields.append((
+                            f"toSystem := {{ {constrained_base}.toSystem with safe := fun a => {constrained_base}.constraint a → {constrained_base}.safe a }}",
+                            "relaxed reduced safety outside CONSTRAINT while preserving admitted-state checks",
+                        ))
+                    for field_expr, label in constrained_fields:
                         add_gen_decl_mutation(
                             constrained_pat,
                             lambda _, fe=field_expr, base=constrained_base: f"def constrainedAfter := {{ {base} with {fe} }}",

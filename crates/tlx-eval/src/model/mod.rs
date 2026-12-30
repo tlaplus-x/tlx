@@ -851,9 +851,10 @@ impl InterpModel {
         let var_layouts = group.var_layouts_arc();
         let view_layout = group.view_layout_arc();
         let every = tlx_base::knobs::Env::process().opt_num("TLX_SYMMETRY_PARANOID").ok().flatten();
+        let tau_count = self.tau_action_count;
         let claim = every.filter(|n| *n > 0).map(|every| {
             let plain = InterpModel { claim: None, tau_action_count: 0, ..self.with_fp_mode(FpMode::Plain) };
-            Arc::new(Claim { plain, tau_count: 0, gens, var_layouts, view_layout, every, seen: Default::default() })
+            Arc::new(Claim { plain, tau_count, gens, var_layouts, view_layout, every, seen: Default::default() })
         });
         self.group = group;
         if self.has_automatic_projection() {

@@ -522,8 +522,9 @@ Next == BumpMbal
     assert!(fp_raw.reads(mbal_d1_p1));
     assert_eq!(fp_raw.effect(bal_d1_p1), &SlotEffect::Unchanged);
 
-    // 1D layout treats `![D1][P1].mbal` as a partial update beyond leaf `disk[D1]`.
-    let layout_1d = fix.layout(SlotLayoutConfig::confluence_1d());
+    // Depth-1 layout treats `![D1][P1].mbal` as a partial update beyond leaf `disk[D1]`.
+    let layout_1d =
+        fix.layout(SlotLayoutConfig { max_depth: 1, expand_records: false, classify_sets: false, ..SlotLayoutConfig::multi_dim() });
     let d1_leaf = layout_1d.subtree_slots(v_disk, &[SlotStep::Index(Atom::Model("D1".into()))]).expect("1D disk[D1]")[0];
     let d2_leaf = layout_1d.subtree_slots(v_disk, &[SlotStep::Index(Atom::Model("D2".into()))]).expect("1D disk[D2]")[0];
     let fp_1d = fix.footprint(&layout_1d, "BumpMbal");
@@ -727,7 +728,8 @@ Next == Step \/ Flip
     assert!(run_confluence("conf-parity-direct", tla_direct).is_some());
     assert!(run_confluence("conf-parity-neg", tla_neg).is_none());
 
-    // 2. Three 32-key Boolean maps declared before `pc` and `x` exhaust 96 slots in 1D mode and decline.
+    // 2. Three 32-key Boolean maps declared before `pc` and `x` reserve leaf slots for later
+    //    variables under `multi_dim()` so `Step` and `Flip` certify cleanly.
     let tla_maps = r#"
 ---- MODULE Conf96Maps ----
 EXTENDS Naturals
@@ -743,10 +745,9 @@ Flip == x' = ~x /\ UNCHANGED <<m1, m2, m3, pc>>
 Next == Step \/ Flip
 ====
 "#;
-    assert!(run_confluence("conf-parity-96maps", tla_maps).is_none());
+    assert!(run_confluence("conf-parity-96maps", tla_maps).is_some());
 
-    // 3. Identity EXCEPT update `[m EXCEPT ![1] = m[1]]` preserves write mask in `confluence_1d()`
-    //    while reporting `Unchanged` in `multi_dim()`.
+    // 3. Identity EXCEPT update `[m EXCEPT ![1] = m[1]]` reports `Unchanged` in `multi_dim()`.
     let tla_id = r#"
 ---- MODULE IdExcept ----
 EXTENDS Naturals
@@ -757,14 +758,11 @@ Next == IdUpdate
 ====
 "#;
     let fix_id = Fixture::load("action-dep-id-except", tla_id, "INIT Init\nNEXT Next\n", &["IdUpdate"]);
-    let layout_1d = fix_id.layout(SlotLayoutConfig::confluence_1d());
     let layout_md = fix_id.layout(SlotLayoutConfig::multi_dim());
-    let m1_1d = layout_1d.subtree_slots(fix_id.var_id("m"), &[SlotStep::Index(Atom::Num(1))]).unwrap()[0];
     let m1_md = layout_md.subtree_slots(fix_id.var_id("m"), &[SlotStep::Index(Atom::Num(1))]).unwrap()[0];
-    assert!(fix_id.footprint(&layout_1d, "IdUpdate").writes(m1_1d));
     assert_eq!(fix_id.footprint(&layout_md, "IdUpdate").effect(m1_md), &SlotEffect::Unchanged);
 
-    // 4. Per-expression read budget in `confluence_1d()` does not exhaust on > MAX_READ_WORK trivial conjuncts.
+    // 4. Exhausting the cumulative read budget fails closed to all-read + `OpaqueWrite`.
     let sp = Span::default();
     let mut terms = Vec::with_capacity(MAX_READ_WORK + 8);
     for _ in 0..(MAX_READ_WORK + 4) {
@@ -772,6 +770,96 @@ Next == IdUpdate
     }
     terms.push(Expr::new(ExprKind::Builtin { op: B::Unchanged, args: vec![Expr::new(ExprKind::Var(VarId(0)), sp)] }, sp));
     let huge = Expr::new(ExprKind::And(terms), sp);
-    let fp_1d = analyze_action_footprint(&fix_id.program, fix_id.ctx(), &layout_1d, &huge, &BTreeMap::new());
-    assert!(!fp_1d.writes(m1_1d) && !fp_1d.reads(m1_1d));
+    let fp_md = analyze_action_footprint(&fix_id.program, fix_id.ctx(), &layout_md, &huge, &BTreeMap::new());
+    assert!(fp_md.writes(m1_md) && fp_md.reads(m1_md));
+}
+
+#[test]
+fn guard_restriction_set_normalizes_exclusions_and_projects_nat_bounds() {
+    // `x /= 0` lifts `lo` to 1; combining with `x <= 0` is unsatisfiable `(1, Some(0))`.
+    let g_ne0 = [GuardAtom::NatCmp { slot: 0, op: CmpOp::Neq, bound: 0 }];
+    let r_ne0 = GuardRestrictionSet::from_guards(&g_ne0);
+    assert_eq!(r_ne0.nat[&0].project_nat_bounds(), (1, None));
+
+    let g_le0 = [GuardAtom::NatCmp { slot: 0, op: CmpOp::Le, bound: 0 }];
+    assert!(guards_mutually_exclusive(&g_ne0, &g_le0));
+
+    // Interior exclusion (`x >= 2 /\ x <= 5 /\ x /= 3`) stays mutex against `x = 3` in the
+    // general query while projecting conservatively to `(2, Some(5))` for Lean interval tables.
+    let g_interior = [
+        GuardAtom::NatCmp { slot: 0, op: CmpOp::Ge, bound: 2 },
+        GuardAtom::NatCmp { slot: 0, op: CmpOp::Le, bound: 5 },
+        GuardAtom::NatCmp { slot: 0, op: CmpOp::Neq, bound: 3 },
+    ];
+    let g_eq3 = [GuardAtom::NatCmp { slot: 0, op: CmpOp::Eq, bound: 3 }];
+    assert!(guards_mutually_exclusive(&g_interior, &g_eq3));
+    let r_int = GuardRestrictionSet::from_guards(&g_interior);
+    assert_eq!(r_int.nat[&0].project_nat_bounds(), (2, Some(5)));
+
+    // Negative upper bound projects cleanly to unsatisfiable `(1, Some(0))`.
+    let g_lt0 = [GuardAtom::NatCmp { slot: 0, op: CmpOp::Lt, bound: 0 }];
+    assert_eq!(GuardRestrictionSet::from_guards(&g_lt0).nat[&0].project_nat_bounds(), (1, Some(0)));
+
+    // Phase mask intersection + exclusion.
+    let g_phase = [GuardAtom::PhaseIn { slot: 0, mask: 0b110 }, GuardAtom::PhaseNe { slot: 0, phase_idx: 1 }];
+    let r_phase = GuardRestrictionSet::from_guards(&g_phase).phase[&0];
+    assert!(r_phase.is_narrowed());
+    assert!(!r_phase.allows(0) && !r_phase.allows(1) && r_phase.allows(2));
+    assert!(guards_mutually_exclusive(&g_phase, &[GuardAtom::PhaseEq { slot: 0, phase_idx: 1 }]));
+    assert!(!guards_mutually_exclusive(&g_phase, &[GuardAtom::PhaseEq { slot: 0, phase_idx: 2 }]));
+}
+
+#[test]
+fn shared_walk_except_prefix_and_scoped_leaf_hook_reads() {
+    let tla = r#"
+---- MODULE ScopedHook ----
+EXTENDS Naturals
+VARIABLES s, x
+Init ==
+  /\ s = [i \in {1, 2} |-> {}]
+  /\ x = 0
+UnionOne == s' = [s EXCEPT ![1] = @ \cup {x}] /\ UNCHANGED x
+NestedAt == s' = [s EXCEPT ![1] = @ \cup {1}] /\ x' = x
+Next == UnionOne \/ NestedAt
+====
+"#;
+    let fix = Fixture::load("action-dep-scoped-hook", tla, "INIT Init\nNEXT Next\n", &["UnionOne"]);
+    let layout = fix.layout(SlotLayoutConfig::multi_dim());
+    let v_s = fix.var_id("s");
+    let v_x = fix.var_id("x");
+    let s1 = layout.subtree_slots(v_s, &[SlotStep::Index(Atom::Num(1))]).unwrap()[0];
+    let s2 = layout.subtree_slots(v_s, &[SlotStep::Index(Atom::Num(2))]).unwrap()[0];
+    let sx = layout.subtree_slots(v_x, &[]).unwrap()[0];
+
+    let sp = Span::default();
+    let exact = [ExceptKey::Index(vec![Expr::new(ExprKind::Num(1), sp)])];
+    let (node, steps) = layout.var_slots[v_s.idx()].walk_except_prefix(fix.ctx(), &exact, &BTreeMap::new());
+    assert_eq!(node, &SlotTree::Scalar(s1));
+    assert_eq!(steps, vec![SlotStep::Index(Atom::Num(1))]);
+
+    let mut fp = ActionFootprint::empty(&layout);
+    let act_expr = &fix.defs["UnionOne"];
+    record_action_reads_with_leaf_hook(
+        fix.ctx(),
+        &layout,
+        act_expr,
+        &BTreeMap::new(),
+        &mut fp,
+        |slot, allow_at, rhs, aliases, fp, budget| {
+            if slot == s1 {
+                let added = extract_static_set_union_added(fix.ctx(), &layout, slot, allow_at, rhs, aliases)?;
+                let slot_slice = [slot];
+                let at_scope = allow_at.then_some(&slot_slice[..]);
+                let mut ok = true;
+                for a in added {
+                    ok &= record_expr_reads_scoped(fix.ctx(), &layout, a, aliases, at_scope, fp, budget);
+                }
+                return Some(ok);
+            }
+            None
+        },
+    );
+    assert!(!fp.reads(s1), "union hook should skip target LHS @ read on s[1]");
+    assert!(!fp.reads(s2), "unrelated sibling s[2] must not be marked read");
+    assert!(fp.reads(sx), "added payload x must be recorded as read");
 }

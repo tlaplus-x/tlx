@@ -277,12 +277,24 @@ Bad == Cardinality({s \in Server : a[s] = 2}) < 2
             assert_eq!(one.code, 0, "{view} {tier} 1w: {}", one.text());
             assert_eq!(four.code, 0, "{view} {tier} 4w: {}", four.text());
             assert!(
-                four.stdout.contains("Optimizations: symmetry Permutations(Server) (certificate generated"),
+                four.stdout.contains("Optimizations: tau-confluence-prioritization (Next (x3); certificate generated; safety checks only), composed with symmetry Permutations(Server)"),
                 "{view} {tier}: {}",
                 four.text()
             );
+            assert!(four.stdout.contains("Lean output:"), "{view} {tier}: {}", four.text());
             assert_eq!(distinct(&four.stdout), distinct(&one.stdout), "{view} {tier}");
             assert!(!four.text().contains(ORDER_STATS_KEY), "{view} {tier} 4w must bypass Order:\n{}", four.text());
+
+            // `-noproject` disables automatic default-mode prioritization while
+            // still certifying standalone declared symmetry without Order.
+            let (np, _) = run_named("BijDecl", tla, &ok_cfg, &[tier, "-noproject", "-workers", "4", "-stats"], env);
+            assert_eq!(np.code, 0, "{view} {tier} -noproject: {}", np.text());
+            assert!(
+                np.stdout.contains("Optimizations: symmetry Permutations(Server) (certificate generated"),
+                "{view} {tier} -noproject: {}",
+                np.text()
+            );
+            assert!(!np.text().contains(ORDER_STATS_KEY), "{view} {tier} -noproject must bypass Order:\n{}", np.text());
 
             // Counterexample lifts cleanly on 4w without Order.
             let (bad, _) = run_named("BijDecl", tla, &bad_cfg, &[tier, "-workers", "4", "-stats"], env);

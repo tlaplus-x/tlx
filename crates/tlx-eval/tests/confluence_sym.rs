@@ -98,10 +98,9 @@ fn staged_pipeline_composes_confluence_with_full_product_symmetry() {
 
     // Negative mutation: breaking tauGuardId symmetry must be rejected by Lean.
     let cert = composed.projection_certificate().unwrap();
-    let bad_guard = cert.replace(
-        "def tauGuardId (i : Fin TauCount) : Nat :=\n  match i.val with\n  | _ => 0",
-        "def tauGuardId (i : Fin TauCount) : Nat :=\n  i.val",
-    );
+    let start = cert.find("def tauGuardId ").expect("expected tauGuardId definition");
+    let end = cert[start..].find("def tauGuardForms ").expect("expected tauGuardForms after tauGuardId") + start;
+    let bad_guard = format!("{}def tauGuardId (i : Fin TauCount) : Nat :=\n  i.val\n{}", &cert[..start], &cert[end..]);
     assert_ne!(bad_guard, cert, "expected tauGuardId table to mutate");
     let standalone = projection_lean(
         &composed.ip.prog,
@@ -474,16 +473,17 @@ Safety == shared < 3 /\ mode \in {"a", "b", "c"}
          open TlxOptimization EquivRule ConfluenceSymRule\n\
          noncomputable section PaddedWitnessCheck\n\
          variable {A : Type} [HasNatAtom A] (sem : Semantics A)\n\
-         def paddedWitness : SlotState groupSizes A PCount PhaseCount DCount NCount :=\n\
+         def paddedWitness : SlotState groupSizes A PCount PhaseCount DCount NCount SCount :=\n\
          \x20 (fun i => if i.val < 3 then ⟨2, by decide⟩ else ⟨0, by decide⟩,\n\
          \x20  fun _ => Val.err,\n\
-         \x20  fun k => if k.val < 3 then 2 else 0)\n\
+         \x20  fun k => if k.val < 3 then 2 else 0,\n\
+         \x20  fun _ => SetVal.empty)\n\
          theorem padded_witness_not_initial : ¬ (before sem).initial (paddedWitness (A := A)) := by\n\
          \x20 rintro ⟨hvalid, _⟩\n\
          \x20 have h0 := hvalid ⟨0, by decide⟩\n\
          \x20 simp [model, paddedWitness, phaseAtomId] at h0\n\
-         theorem padded_witness_not_act_witness (a : Fin ActCount) (mp md mn) :\n\
-         \x20 ¬ (model sem).toSlotModel.actGuard a (paddedWitness (A := A)) mp md mn := by\n\
+         theorem padded_witness_not_act_witness (a : Fin ActCount) (ms) :\n\
+         \x20 ¬ (model sem).toSlotModel.actGuard a (paddedWitness (A := A), []) ms := by\n\
          \x20 rintro ⟨hvalid, _⟩\n\
          \x20 have h0 := hvalid ⟨0, by decide⟩\n\
          \x20 simp [model, paddedWitness, phaseAtomId] at h0\n\
@@ -495,4 +495,86 @@ Safety == shared < 3 /\ mode \in {"a", "b", "c"}
     let mut expected: Vec<&str> = COMPOSED_THEOREMS.to_vec();
     expected.extend(["padded_witness_not_initial", "padded_witness_not_act_witness"]);
     tlx_testkit::lean::verify_standalone_if_available("unequal-phase-padded-witness", &standalone, &expected);
+}
+
+#[test]
+fn constrained_set_clock_composes_declared_and_int_scalarset_and_verifies_lean() {
+    let tla = std::fs::read_to_string(repo_root().join("proofs/confluence/ConstrainedSetClock.tla")).unwrap();
+    let decl_cfg = std::fs::read_to_string(repo_root().join("proofs/confluence/ConstrainedSetClock.cfg")).unwrap();
+    let int_1_cfg = "CONSTANTS\n  Proc = {1, 2, 3}\n  MaxClock = 1\nINIT Init\nNEXT Next\nCONSTRAINT ClockConstraint\nACTION_CONSTRAINT StepConstraint\nPROPERTY StepProp\nINVARIANTS\n  TypeOK\n  ClockBounded\nCHECK_DEADLOCK FALSE\n";
+    let int_0_cfg = "CONSTANTS\n  Proc = {0, 1, 2}\n  MaxClock = 1\nINIT Init\nNEXT Next\nCONSTRAINT ClockConstraint\nACTION_CONSTRAINT StepConstraint\nPROPERTY StepProp\nINVARIANTS\n  TypeOK\n  ClockBounded\nCHECK_DEADLOCK FALSE\n";
+
+    let int_10_cfg = "CONSTANTS\n  Proc = {10, 11, 12}\n  MaxClock = 1\nINIT Init\nNEXT Next\nCONSTRAINT ClockConstraint\nACTION_CONSTRAINT StepConstraint\nPROPERTY StepProp\nINVARIANTS\n  TypeOK\n  ClockBounded\nCHECK_DEADLOCK FALSE\n";
+
+    let mut expected_counts = None;
+    let mut models_to_verify = Vec::new();
+    for (tag, cfg, is_int) in [
+        ("csc-decl", decl_cfg.as_str(), false),
+        ("csc-int-1", int_1_cfg, true),
+        ("csc-int-0", int_0_cfg, true),
+        ("csc-int-10", int_10_cfg, true),
+    ] {
+        let mut model = load_model(tag, &tla, cfg);
+        let res = autosym::apply_reductions(&mut model, &ReductionOptions { optimize: true, ..Default::default() }).unwrap();
+        match res.kind {
+            ReductionKind::Applied { pipeline, symmetry: Some(s) } => {
+                let p = pipeline.primary_projection().unwrap_or_else(|| panic!("{tag}: expected tau-confluence stage"));
+                assert_eq!(p.rule, "tau-confluence-prioritization", "{tag}");
+                assert!(s.group.contains("Proc"), "{tag}: unexpected group {}", s.group);
+            }
+            other => panic!("{tag}: expected composed confluence x symmetry, got {other:?}; notes={:?}", res.report.stats_lines),
+        }
+        let (out, gen, dist) = explore_counts(&model);
+        assert!(matches!(out, Outcome::Ok), "{tag}: {out:?}");
+        if let Some(prev) = expected_counts {
+            assert_eq!((gen, dist), prev, "{tag}: counts must match");
+        } else {
+            expected_counts = Some((gen, dist));
+        }
+        // Verify Lean on declared SYMMETRY (`csc-decl`) and 0-based Int scalarset (`csc-int-0`,
+        // which exercises `lowered_consts` + `sorts_valid` + `ConstrainedSystem`).
+        if matches!(tag, "csc-decl" | "csc-int-0") {
+            models_to_verify.push((tag, is_int, model));
+        } else {
+            let (kind, cert) = model.projection_certificate_with_kind().expect("expected composed Lean certificate");
+            assert_eq!(kind, ProofCertKind::ConfluenceSymmetry, "{tag}");
+            assert!(cert.contains("theorem sorts_valid :"), "{tag}");
+            assert!(!cert.contains("sorry"), "{tag}");
+        }
+    }
+    for (tag, is_int, model) in models_to_verify {
+        let (kind, cert) = model.projection_certificate_with_kind().expect("expected composed Lean certificate");
+        assert_eq!(kind, ProofCertKind::ConfluenceSymmetry, "{tag}");
+        assert!(cert.contains("theorem constrained_optimization_correct"), "{tag}");
+        assert!(cert.contains("theorem symmetry_constrained_certificate"), "{tag}");
+        if is_int {
+            assert!(cert.contains("theorem sorts_valid :"), "{tag}");
+        }
+        let standalone = projection_lean(
+            &model.ip.prog,
+            &model.ip.cfg,
+            Some("tau-confluence-prioritization"),
+            &[],
+            model.view_expr(),
+            Some((kind, cert)),
+            model.ordered_projection(),
+            model.mathematical_counter_arithmetic(),
+        );
+        let mut thms: Vec<&str> = vec![
+            "generators_valid",
+            "generated_subgroup_sound",
+            "symmetry_constrained_certificate",
+            "constrained_certificate",
+            "quotient_confluence_certificate",
+            "constrained_optimization_correct",
+            "constrained_init_counterexample_lifts",
+            "constrained_step_counterexample_lifts",
+            "admitted_deadlock_preserved",
+            "orbit_key_equivalent",
+        ];
+        if is_int {
+            thms.push("sorts_valid");
+        }
+        tlx_testkit::lean::verify_standalone_if_available(tag, &standalone, &thms);
+    }
 }

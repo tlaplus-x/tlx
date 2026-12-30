@@ -1,6 +1,6 @@
-//! Well-founded tau-confluence action prioritization installation, bounded
-//! skip-witness probing, and composed confluence × symmetry certificate
-//! dispatch on [`InterpModel`].
+//! Well-founded tau-confluence and Lipton right-mover action prioritization
+//! installation, bounded skip-witness probing, and composed confluence ×
+//! symmetry certificate dispatch on [`InterpModel`].
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
@@ -8,22 +8,20 @@ use std::sync::Arc;
 use tlx_sema::hir::Expr;
 
 use super::const_oracle::InterpConstOracle;
-use super::{value_to_cfg_scalar, AppliedReductionStage, ProofCertKind, SymmetryCertificate};
+use super::symmetry_cert::convert_sym_layouts;
+use super::{value_to_cfg_scalar, AppliedReductionStage, SymmetryCertificate};
 use crate::model::probe;
-use crate::model::{behavior, Behavior, FpMode, InterpModel, State};
+use crate::model::{behavior, Behavior, FpMode, InterpModel, State, SymLayoutSpec};
 
 impl InterpModel {
     /// Whether this model (with installed `tau_action_count > 0`) satisfies all
-    /// unconstrained-safety preconditions for composed tau-confluence × symmetry.
+    /// safety preconditions (unconstrained or constrained) for composed
+    /// tau-confluence × symmetry (`ConfluenceSymCertificate.lean`).
     pub(super) fn confluence_symmetry_eligible(&self) -> bool {
         !self.compatibility
             && self.live.is_empty()
             && !self.has_non_identity_view()
             && !self.has_automatic_projection()
-            && !self.has_constraints()
-            && !self.has_action_constraints()
-            && self.action_props.is_empty()
-            && self.init_props.is_empty()
             && self.actions.len() >= 2
             && !self.actions.iter().any(|a| a.at.is_some())
             && tlx_value::limits::max_set_size() >= tlx_value::limits::DEFAULT_MAX_SET_SIZE
@@ -48,25 +46,22 @@ impl InterpModel {
     /// Shared guard & input setup for composed tau-confluence × symmetry certification.
     fn with_confluence_sym_inputs(
         &self,
-        groups: &[tlx_sema::optimize::SymGroup],
         f: impl FnOnce(
             &[tlx_sema::optimize::ConfluenceActionInput],
             tlx_sema::optimize::CheckSpec<'_>,
             &InterpConstOracle<'_>,
-        ) -> Option<String>,
-    ) -> Option<SymmetryCertificate> {
-        if self.tau_action_count == 0
-            || !self.confluence_symmetry_eligible()
-            || groups.iter().any(|g| g.kind == tlx_sema::optimize::SymGroupKind::Int)
-        {
+        ) -> Option<tlx_sema::optimize::CertifiedSymmetry>,
+    ) -> Option<(SymmetryCertificate, SymLayoutSpec)> {
+        if self.tau_action_count == 0 || !self.confluence_symmetry_eligible() {
             return None;
         }
         let inputs = self.confluence_action_inputs()?;
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
         let oracle = InterpConstOracle::new(&self.ip);
-        let lean = f(&inputs, spec, &oracle)?;
-        Some(SymmetryCertificate::new(ProofCertKind::ConfluenceSymmetry, lean))
+        let certified = f(&inputs, spec, &oracle)?;
+        let layouts = convert_sym_layouts(&certified);
+        Some((SymmetryCertificate::new(certified.kind, certified.certificate), layouts))
     }
 
     /// Certify composed well-founded tau-confluence prioritization × full-product
@@ -76,8 +71,8 @@ impl InterpModel {
         &self,
         next: &Expr,
         groups: &[tlx_sema::optimize::SymGroup],
-    ) -> Option<SymmetryCertificate> {
-        self.with_confluence_sym_inputs(groups, |inputs, spec, oracle| {
+    ) -> Option<(SymmetryCertificate, SymLayoutSpec)> {
+        self.with_confluence_sym_inputs(|inputs, spec, oracle| {
             tlx_sema::optimize::confluence_symmetry_certificate(
                 &self.ip.prog,
                 &self.ip.cfg,
@@ -99,8 +94,8 @@ impl InterpModel {
         &self,
         next: &Expr,
         subgroup: &tlx_sema::optimize::SymSubgroup,
-    ) -> Option<SymmetryCertificate> {
-        self.with_confluence_sym_inputs(&subgroup.groups, |inputs, spec, oracle| {
+    ) -> Option<(SymmetryCertificate, SymLayoutSpec)> {
+        self.with_confluence_sym_inputs(|inputs, spec, oracle| {
             tlx_sema::optimize::confluence_subgroup_symmetry_certificate(
                 &self.ip.prog,
                 &self.ip.cfg,
@@ -116,23 +111,33 @@ impl InterpModel {
     }
 
     /// Derive and install certified well-founded tau-confluence action
-    /// prioritization for unconstrained safety models. Reorders certified tau
-    /// actions to leading indices `0..tau_action_count` so both `-interp` and
-    /// `-compile` skip remaining `Next` disjuncts whenever a tau action fires.
+    /// prioritization for unconstrained or constrained safety models. Reorders
+    /// certified tau actions to leading indices `0..tau_action_count` so both
+    /// `-interp` and `-compile` skip remaining `Next` disjuncts whenever a tau
+    /// action fires.
     pub fn apply_confluence(&mut self) -> Option<(&'static str, Vec<String>)> {
-        self.apply_confluence_avoiding(&BTreeSet::new())
+        self.apply_confluence_avoiding_keys(&BTreeSet::new(), false)
     }
 
-    /// Like [`Self::apply_confluence`], keeping moved symmetry keys out of
-    /// phase-slot value domains so downstream `GeneratedConfluenceSymmetry`
-    /// composition sees matching `Data` slots.
-    pub(super) fn apply_confluence_avoiding(&mut self, avoid_phase_keys: &BTreeSet<Arc<str>>) -> Option<(&'static str, Vec<String>)> {
+    /// Like [`Self::apply_confluence`], keeping moved globally-typed symmetry
+    /// keys (`Model`/`Str`) out of phase-slot value domains so downstream
+    /// `GeneratedConfluenceSymmetry` composition sees matching `Data` slots.
+    ///
+    /// When `allow_declared` is true, permits an active declared `.cfg` `SYMMETRY`
+    /// (`!self.group.is_empty()`): downstream `apply_reductions` then requires a
+    /// connected `ConfluenceSymmetry` certificate covering the declared group and
+    /// reverts to verbatim declared search if none is produced.
+    pub(super) fn apply_confluence_avoiding_keys(
+        &mut self,
+        avoid_phase_keys: &BTreeSet<Arc<str>>,
+        allow_declared: bool,
+    ) -> Option<(&'static str, Vec<String>)> {
         let cfg = &self.ip.cfg;
         if !self.confluence_symmetry_eligible()
             || !self.possible.is_empty()
             || !self.postconditions.is_empty()
             || self.alias.is_some()
-            || !self.group.is_empty()
+            || (!allow_declared && !self.group.is_empty())
             || !self.cfg_constants_allow_symmetry()
         {
             return None;
@@ -177,11 +182,12 @@ impl InterpModel {
         Some(("tau-confluence-prioritization", names))
     }
 
-    /// Bounded BFS probe verifying that at least one reachable state has both
-    /// a prioritized tau action and at least one other action enabled (so
-    /// prioritization actually skips work rather than acting as a no-op).
-    /// Runs under [`probe::ProbeScope`] so counters and `-stats` are always
-    /// restored on every exit path (`CODE-12`).
+    /// Bounded BFS probe verifying that at least one admitted reachable state
+    /// has both a prioritized tau action and at least one other action enabled
+    /// (so prioritization actually skips work rather than acting as a no-op).
+    /// Respects `CONSTRAINT` and `ACTION_CONSTRAINT` admission and runs under
+    /// [`probe::ProbeScope`] so counters and `-stats` are always restored on
+    /// every exit path (`CODE-12`).
     fn confluence_skips(&self, tau_actions: &[usize]) -> bool {
         use std::time::{Duration, Instant};
         use tlx_runtime::Model;
@@ -197,19 +203,30 @@ impl InterpModel {
         let mut seen: HashSet<u64> = HashSet::new();
         let mut queue: VecDeque<State> = VecDeque::new();
         let mut hit_budget = false;
+        let mut constraint_err = false;
         if plain
             .init_states_while(&mut |s| {
                 if started.elapsed() >= MAX_TIME || seen.len() >= MAX_STATES {
                     hit_budget = true;
                     return false;
                 }
-                if seen.insert(s.fp) {
-                    queue.push_back(s);
+                match plain.constraint(&s) {
+                    Ok(true) => {
+                        if seen.insert(s.fp) {
+                            queue.push_back(s);
+                        }
+                        true
+                    }
+                    Ok(false) => true,
+                    Err(_) => {
+                        constraint_err = true;
+                        false
+                    }
                 }
-                true
             })
             .is_err()
             || hit_budget
+            || constraint_err
         {
             return false;
         }
@@ -236,7 +253,7 @@ impl InterpModel {
                 }
             }
             if let Some((t_idx, u)) = fired_tau {
-                // Check whether any other action is also enabled on `s`.
+                // Check whether any other action is also enabled on admitted state `s`.
                 for b_idx in 0..plain.actions.len() {
                     if b_idx == t_idx {
                         continue;
@@ -257,7 +274,11 @@ impl InterpModel {
                         return true;
                     }
                 }
-                if seen.len() < MAX_STATES && seen.insert(u.fp) {
+                let admitted = match (plain.constraint(&u), plain.action_constraint(&s, &u)) {
+                    (Ok(c), Ok(ac)) => c && ac,
+                    _ => return false,
+                };
+                if admitted && seen.len() < MAX_STATES && seen.insert(u.fp) {
                     queue.push_back(u);
                 }
             } else {
@@ -268,14 +289,24 @@ impl InterpModel {
                     if started.elapsed() >= MAX_TIME || edges >= MAX_EDGES {
                         return false;
                     }
+                    let mut step_err = false;
                     let r = plain.successors_of(&s, b_idx, &mut |t, _| {
                         edges += 1;
-                        if seen.len() < MAX_STATES && seen.insert(t.fp) {
-                            queue.push_back(t);
+                        match (plain.constraint(&t), plain.action_constraint(&s, &t)) {
+                            (Ok(true), Ok(true)) => {
+                                if seen.len() < MAX_STATES && seen.insert(t.fp) {
+                                    queue.push_back(t);
+                                }
+                            }
+                            (Ok(_), Ok(_)) => {}
+                            _ => {
+                                step_err = true;
+                                return false;
+                            }
                         }
                         edges < MAX_EDGES && started.elapsed() < MAX_TIME
                     });
-                    if r.is_err() {
+                    if r.is_err() || step_err {
                         return false;
                     }
                 }

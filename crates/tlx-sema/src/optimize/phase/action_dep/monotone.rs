@@ -32,10 +32,9 @@ pub(super) enum LeafTarget<'a> {
 }
 
 impl LeafTarget<'_> {
-    fn is_nat_eligible(&self, allow_data_nat: bool) -> bool {
+    fn is_nat_eligible(&self) -> bool {
         match *self {
-            Self::Static { slot: SlotRef::Nat(_), .. } => true,
-            Self::Static { slot: SlotRef::Data(_), .. } => allow_data_nat,
+            Self::Static { slot: SlotRef::Nat(_) | SlotRef::Data(_), .. } => true,
             Self::Dynamic { is_set, .. } => !is_set,
             _ => false,
         }
@@ -113,12 +112,11 @@ pub(super) fn classify_leaf_rhs<'a>(
         let e2 = classify_leaf_rhs(ctx, layout, target, els, aliases, &els_guards, depth + 1);
         return e1.join(&e2);
     }
-    let allow_extended = !layout.config.mark_identity_except_as_write;
-    if target.is_nat_eligible(allow_extended) {
+    if target.is_nat_eligible() {
         if let Some(delta) = match_nat_delta(ctx, layout, target, rhs, aliases) {
             return SlotEffect::NatDelta { min_delta: delta, max_delta: delta };
         }
-        if allow_extended && match_nat_monotone(ctx, layout, target, rhs, aliases, guards) {
+        if match_nat_monotone(ctx, layout, target, rhs, aliases, guards) {
             return SlotEffect::NatMonotone;
         }
     }
@@ -127,11 +125,9 @@ pub(super) fn classify_leaf_rhs<'a>(
             return SlotEffect::SetUnion { added_record_type_tags: tags };
         }
     }
-    if allow_extended {
-        if let LeafTarget::Static { slot: SlotRef::Data(_), whole_var: Some(v), .. } = target {
-            if match_func_dom_grow(ctx, layout, v, rhs, aliases) {
-                return SlotEffect::FuncDomGrow { may_grow: true };
-            }
+    if let LeafTarget::Static { slot: SlotRef::Data(_), whole_var: Some(v), .. } = target {
+        if match_func_dom_grow(ctx, layout, v, rhs, aliases) {
+            return SlotEffect::FuncDomGrow { may_grow: true };
         }
     }
     SlotEffect::Assign
@@ -484,7 +480,35 @@ fn extract_set_union_added<'a>(
     false
 }
 
-pub(super) fn is_proved_set_expr(ctx: EvalCtx<'_>, layout: &SlotLayout, e: &Expr, aliases: &BTreeMap<LocalId, Atom>, depth: usize) -> bool {
+/// If `rhs` is a verified set-union update `slot \cup A_1 \cup ... \cup A_m`
+/// (with every `A_i` proved set-valued), return `[A_1, ..., A_m]`.
+/// Shared single owner between `action_dep` and `confluence` (`CODE-08`).
+pub(in crate::optimize::phase) fn extract_static_set_union_added<'a>(
+    ctx: EvalCtx<'_>,
+    layout: &SlotLayout,
+    slot: SlotRef,
+    allow_at: bool,
+    rhs: &'a Expr,
+    aliases: &BTreeMap<LocalId, Atom>,
+) -> Option<Vec<&'a Expr>> {
+    let target = LeafTarget::Static { slot, allow_at, whole_var: None };
+    let mut added = Vec::new();
+    if !extract_set_union_added(ctx, layout, target, rhs, aliases, &mut added, 0) || added.is_empty() {
+        return None;
+    }
+    if !added.iter().all(|e| is_proved_set_expr(ctx, layout, e, aliases, 0)) {
+        return None;
+    }
+    Some(added)
+}
+
+pub(in crate::optimize::phase) fn is_proved_set_expr(
+    ctx: EvalCtx<'_>,
+    layout: &SlotLayout,
+    e: &Expr,
+    aliases: &BTreeMap<LocalId, Atom>,
+    depth: usize,
+) -> bool {
     if depth >= 16 {
         return false;
     }
