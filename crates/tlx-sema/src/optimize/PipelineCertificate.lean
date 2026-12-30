@@ -73,6 +73,36 @@ theorem certificate : Certificate (reachableSystem b) (reachableSystem a) c.proj
       exact h
   · intro s
     exact c.observe s.val (c.valid_reachable s.property)
+
+theorem optimization_correct :
+    (∀ s, Reachable b s → b.safe s) ↔ (∀ y, Reachable a y → a.safe y) := by
+  rw [reachableSystem_safety b, reachableSystem_safety a]
+  exact safety_iff c.certificate
+
+theorem specification_correct :
+    (∀ s, Reachable (withStuttering b) s → b.safe s) ↔
+    (∀ y, Reachable (withStuttering a) y → a.safe y) := by
+  simpa only [stuttering_reachable_iff] using c.optimization_correct
+
+theorem counterexample_lifts {y} (hy : Reachable a y) (bad : ¬ a.safe y) :
+    ∃ s, Reachable b s ∧ p s = y ∧ ¬ b.safe s := by
+  obtain ⟨s, _, he⟩ := reachable_backward c.certificate (reachableSystem_all a ⟨y, hy⟩)
+  have hval : p s.val = y := congrArg Subtype.val he
+  refine ⟨s.val, s.property, hval, ?_⟩
+  intro good
+  apply bad
+  rw [← hval]
+  exact (c.certificate.observe s).mp good
+
+theorem deadlock_preserved (s : {x // Reachable b x}) :
+    (¬ ∃ t, b.next s.val t) ↔ (¬ ∃ y, a.next (p s.val) y) := by
+  have hv : c.valid s.val := c.valid_reachable s.property
+  constructor
+  · intro noStep ⟨y, hy⟩
+    obtain ⟨t, ht, _⟩ := c.backward s.val y hv hy
+    exact noStep ⟨t, ht⟩
+  · intro noStep ⟨t, ht⟩
+    exact noStep ⟨p t, c.forward s.val t hv ht⟩
 end Application
 
 def liftProject {S A : Type} {b : System S} {a : System A} {p : S → A}
@@ -158,5 +188,60 @@ theorem liftReachableConstrainedCertificate {S A : Type}
       exact h ⟨t, .step s.property ht⟩ ht (Subtype.ext hpt)
     · intro h t ht he
       exact (c.actionObserve s.val y.val).mpr h t.val ht (congrArg Subtype.val he)
+
+theorem reachableConstrained_optimization_correct {S A : Type}
+    {b : ConstrainedSystem S} {a : ConstrainedSystem A}
+    {rp : {x // Reachable b.toSystem x} → {y // Reachable a.toSystem y}}
+    (c : ConstrainedCertificate (reachableConstrainedSystem b) (reachableConstrainedSystem a) rp) :
+    ConstrainedSafe b ↔ ConstrainedSafe a := by
+  rw [reachableConstrainedSystem_safe b, reachableConstrainedSystem_safe a]
+  exact constrained_safety_iff c
+
+theorem reachableConstrained_init_counterexample_lifts {S A : Type}
+    {b : ConstrainedSystem S} {a : ConstrainedSystem A} {p : S → A}
+    {rp : {x // Reachable b.toSystem x} → {y // Reachable a.toSystem y}}
+    (c : ConstrainedCertificate (reachableConstrainedSystem b) (reachableConstrainedSystem a) rp)
+    (hrp : ∀ s, (rp s).val = p s.val)
+    {y} (hy : a.initial y) (bad : ¬ (a.safe y ∧ a.initSafe y)) :
+    ∃ s, b.initial s ∧ p s = y ∧ ¬ (b.safe s ∧ b.initSafe s) := by
+  obtain ⟨s, hs, hp, hbad⟩ :=
+    TlxOptimization.constrained_init_counterexample_lifts c (x := ⟨y, .initial hy⟩) hy bad
+  exact ⟨s.val, hs, (hrp s).symm.trans (congrArg Subtype.val hp), hbad⟩
+
+theorem reachableConstrained_step_counterexample_lifts {S A : Type}
+    {b : ConstrainedSystem S} {a : ConstrainedSystem A} {p : S → A}
+    {rp : {x // Reachable b.toSystem x} → {y // Reachable a.toSystem y}}
+    (c : ConstrainedCertificate (reachableConstrainedSystem b) (reachableConstrainedSystem a) rp)
+    (hrp : ∀ s, (rp s).val = p s.val)
+    {x y} (hx : AdmittedReachable a x) (hxy : a.next x y)
+    (bad : ¬ (a.safe y ∧ a.actionSafe x y)) :
+    ∃ s t, AdmittedReachable b s ∧ b.next s t ∧ p s = x ∧ p t = y ∧
+      ¬ (b.safe t ∧ b.actionSafe s t) := by
+  have hrx : AdmittedReachable (reachableConstrainedSystem a) ⟨x, admitted_implies_reachable _ hx⟩ :=
+    admitted_raw_to_reachableConstrained hx
+  obtain ⟨s, t, hs, hst, hps, hpt, hbad⟩ :=
+    TlxOptimization.constrained_step_counterexample_lifts c hrx
+      (y := ⟨y, .step (admitted_implies_reachable _ hx) hxy⟩) hxy bad
+  exact ⟨s.val, t.val, admitted_reachableConstrained_to_raw hs, hst,
+    (hrp s).symm.trans (congrArg Subtype.val hps),
+    (hrp t).symm.trans (congrArg Subtype.val hpt), hbad⟩
+
+theorem reachableConstrained_admitted_deadlock_preserved {S A : Type}
+    {b : ConstrainedSystem S} {a : ConstrainedSystem A}
+    {rp : {x // Reachable b.toSystem x} → {y // Reachable a.toSystem y}}
+    (c : ConstrainedCertificate (reachableConstrainedSystem b) (reachableConstrainedSystem a) rp) :
+    (∃ s, AdmittedReachable b s ∧ ¬ ∃ t, b.next s t) ↔
+    (∃ y, AdmittedReachable a y ∧ ¬ ∃ z, a.next y z) := by
+  constructor
+  · rintro ⟨s, hs, hno⟩
+    have h1 := (TlxOptimization.constrained_deadlock_iff c).mp
+      ⟨⟨s, admitted_implies_reachable _ hs⟩, admitted_raw_to_reachableConstrained hs, fun ⟨t, ht⟩ => hno ⟨t.val, ht⟩⟩
+    obtain ⟨y, hy, hnoy⟩ := h1
+    refine ⟨y.val, admitted_reachableConstrained_to_raw hy, fun ⟨z, hz⟩ => hnoy ⟨⟨z, .step y.property hz⟩, hz⟩⟩
+  · rintro ⟨y, hy, hno⟩
+    have h1 := (TlxOptimization.constrained_deadlock_iff c).mpr
+      ⟨⟨y, admitted_implies_reachable _ hy⟩, admitted_raw_to_reachableConstrained hy, fun ⟨z, hz⟩ => hno ⟨z.val, hz⟩⟩
+    obtain ⟨s, hs, hnos⟩ := h1
+    refine ⟨s.val, admitted_reachableConstrained_to_raw hs, fun ⟨t, ht⟩ => hnos ⟨⟨t, .step s.property ht⟩, ht⟩⟩
 
 end TlxOptimization.PipelineRule

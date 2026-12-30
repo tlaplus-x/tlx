@@ -321,51 +321,10 @@ private theorem liftTraceOf_periodic_cycle
     ∃ F : Fin HiddenCount → V → V,
       (∀ i, IsOverwriteOrId (F i)) ∧
       ∀ base, P ≤ base → (base - P) % L = 0 →
-        ∀ i, (m.liftTraceOf τ hinit (base + L)).2 i = F i ((m.liftTraceOf τ hinit base).2 i) := by
-  suffices hrec : ∀ k, k ≤ L →
-      ∃ F : Fin HiddenCount → V → V,
-        (∀ i, IsOverwriteOrId (F i)) ∧
-        ∀ base, P ≤ base → (base - P) % L = 0 →
-          ∀ i, (m.liftTraceOf τ hinit (base + k)).2 i =
-               F i ((m.liftTraceOf τ hinit base).2 i) from hrec L (Nat.le_refl L)
-  intro k hk
-  induction k with
-  | zero =>
-    exact ⟨fun _ x => x, fun _ => isOverwriteOrId_id, fun base _ _ i => rfl⟩
-  | succ k ih =>
-    obtain ⟨Fk, hFk, hEqk⟩ := ih (Nat.le_of_succ_le hk)
-    have hcoord : ∀ i, ∃ g : V → V, IsOverwriteOrId g ∧
-        ∀ h, m.liftHiddenStep (τ (P + k)) (τ (P + k + 1)) h i = g (h i) :=
-      fun i => m.liftHiddenStep_coord_overwriteOrId (τ (P + k)) (τ (P + k + 1)) i
-    let g : Fin HiddenCount → V → V := fun i => Classical.choose (hcoord i)
-    have hg_ow : ∀ i, IsOverwriteOrId (g i) := fun i => (Classical.choose_spec (hcoord i)).1
-    have hg_eq : ∀ i h, m.liftHiddenStep (τ (P + k)) (τ (P + k + 1)) h i = g i (h i) :=
-      fun i => (Classical.choose_spec (hcoord i)).2
-    refine ⟨fun i x => g i (Fk i x), fun i => isOverwriteOrId_comp (hFk i) (hg_ow i), ?_⟩
-    intro base hP hmod i
-    have hper_mul : ∀ q m, P ≤ m → τ (m + q * L) = τ m := by
-      intro q
-      induction q with
-      | zero => intro m _; simp
-      | succ q ihq =>
-        intro m hm
-        have h1 : m + (q + 1) * L = (m + q * L) + L := by rw [Nat.succ_mul, Nat.add_assoc]
-        rw [h1, hper (m + q * L) (by omega), ihq m hm]
-    have hbase_eq : base = P + ((base - P) / L) * L := by
-      have hdiv := Nat.div_add_mod (base - P) L
-      rw [hmod, Nat.add_zero, Nat.mul_comm] at hdiv
-      omega
-    have hτ0 : τ (base + k) = τ (P + k) := by
-      have h1 : base + k = (P + k) + ((base - P) / L) * L := by omega
-      rw [h1]
-      exact hper_mul ((base - P) / L) (P + k) (by omega)
-    have hτ1 : τ (base + k + 1) = τ (P + k + 1) := by
-      have h1 : base + k + 1 = (P + k + 1) + ((base - P) / L) * L := by omega
-      rw [h1]
-      exact hper_mul ((base - P) / L) (P + k + 1) (by omega)
-    change m.liftHiddenStep (τ (base + k)) (τ (base + k + 1))
-      (m.liftTraceOf τ hinit (base + k)).2 i = g i (Fk i ((m.liftTraceOf τ hinit base).2 i))
-    rw [hτ0, hτ1, hg_eq i, hEqk base hP hmod i]
+        ∀ i, (m.liftTraceOf τ hinit (base + L)).2 i = F i ((m.liftTraceOf τ hinit base).2 i) :=
+  periodic_coord_cycle_map IsOverwriteOrId isOverwriteOrId_id isOverwriteOrId_comp
+    τ P L hper m.liftHiddenStep (fun n => (m.liftTraceOf τ hinit n).2)
+    (fun _ => rfl) m.liftHiddenStep_coord_overwriteOrId
 
 /-- Every fair reduced lasso `(pref, cyc)` lifts to a genuine concrete fair
 lasso closing after at most 2 cycle traversals (`prefixLen = pref.length + cyc.length`,

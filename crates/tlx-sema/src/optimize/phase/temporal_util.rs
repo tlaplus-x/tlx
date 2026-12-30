@@ -24,6 +24,123 @@ pub(in crate::optimize::phase) fn split_angle_step(e: &Expr) -> (&Expr, Option<&
     }
 }
 
+/// Match `action` against `next_norm` on non-stuttering steps under `sub`:
+/// returns `None` if `<<action>>_sub` and `<<next_norm>>_sub` are not proved
+/// equivalent on non-stuttering steps; otherwise returns `Some(dropped)` where
+/// `dropped` lists every action-side stuttering branch discarded from `action`
+/// (empty when `action` is alpha-equivalent to `next_norm` or adds no
+/// stuttering branches).
+///
+/// Callers MUST verify every branch in `dropped` against their projection's
+/// observation and strict totality checks (including its bounds), because TLX
+/// still evaluates the original `action` on changing steps and in `ENABLED`.
+pub(in crate::optimize::phase) fn action_equiv_next_under_sub(
+    action: &Expr,
+    next_norm: &Expr,
+    next_branches: &[super::Branch],
+    sub: &Expr,
+) -> Option<Vec<Expr>> {
+    if super::expr_alpha_eq(action, next_norm) {
+        return Some(Vec::new());
+    }
+    if push_prime_to_vars(sub).is_none() || contains_empty_or(action) {
+        return None;
+    }
+    let mut sub_vars = std::collections::BTreeSet::new();
+    super::collect_phase_vars(sub, false, &mut sub_vars);
+    if sub_vars.is_empty() {
+        return None;
+    }
+    let act_branches = super::branches_with_hooks(action, &ActionEquivSplitHooks)?;
+    let fallback_span = next_norm.span;
+    let mut act_live = Vec::new();
+    let mut act_stutter = Vec::new();
+    for b in &act_branches {
+        let e = branch_to_expr(b, fallback_span);
+        if branch_stutters_on_vars(b, &sub_vars) {
+            act_stutter.push(e);
+        } else {
+            act_live.push(e);
+        }
+    }
+    let next_live: Vec<Expr> =
+        next_branches.iter().filter(|b| !branch_stutters_on_vars(b, &sub_vars)).map(|b| branch_to_expr(b, fallback_span)).collect();
+    if act_live.is_empty() || next_live.is_empty() {
+        return None;
+    }
+    let equiv = act_live.iter().all(|a| next_live.iter().any(|n| super::expr_alpha_eq(a, n)))
+        && next_live.iter().all(|n| act_live.iter().any(|a| super::expr_alpha_eq(a, n)));
+    equiv.then_some(act_stutter)
+}
+
+struct ActionEquivSplitHooks;
+
+impl super::BranchSplitHooks for ActionEquivSplitHooks {
+    fn split_if(&self) -> bool {
+        true
+    }
+
+    fn allow_empty_and_factor(&self, _prior: &super::Branch) -> bool {
+        false
+    }
+
+    fn allow_and_join(&self, prior: &super::Branch, next: &super::Branch) -> bool {
+        for b1 in &prior.bounds {
+            for id in b1.vars.locals() {
+                if next.bounds.iter().any(|b2| b2.vars.locals().contains(id)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn allow_if_split(&self, _cond: &Expr, then_empty: bool, els_empty: bool, _then_has_bounds: bool, _els_has_bounds: bool) -> bool {
+        !then_empty && !els_empty
+    }
+}
+
+fn contains_empty_or(e: &Expr) -> bool {
+    if matches!(&*e.kind, ExprKind::Or(es) if es.is_empty()) {
+        return true;
+    }
+    let mut found = false;
+    crate::visit::children(e, &mut |c| found |= contains_empty_or(c));
+    found
+}
+
+fn branch_stutters_on_vars(branch: &super::Branch, sub_vars: &std::collections::BTreeSet<VarId>) -> bool {
+    sub_vars.iter().all(|&v| {
+        branch.terms.iter().any(|t| {
+            let u = super::unwrap_tlc_eval(t);
+            if super::hir_util::is_ordinary_unchanged_of(u, v) {
+                return true;
+            }
+            matches!(
+                &*u.kind,
+                ExprKind::Builtin { op: B::Eq, args }
+                    if args.len() == 2
+                        && ((super::variable(&args[0], true) == Some(v) && super::variable(&args[1], false) == Some(v))
+                            || (super::variable(&args[1], true) == Some(v) && super::variable(&args[0], false) == Some(v)))
+            )
+        })
+    })
+}
+
+fn branch_to_expr(b: &super::Branch, fallback_span: Span) -> Expr {
+    let span = b.terms.first().map(|t| t.span).or_else(|| b.bounds.first().map(|x| x.set.span)).unwrap_or(fallback_span);
+    let body = match b.terms.as_slice() {
+        [] => Expr::new(ExprKind::Bool(true), span),
+        [one] => one.clone(),
+        many => Expr::new(ExprKind::And(many.to_vec()), span),
+    };
+    if b.bounds.is_empty() {
+        body
+    } else {
+        Expr::new(ExprKind::Quant { kind: tlx_front::ast::QuantKind::Exists, bounds: b.bounds.clone(), body }, span)
+    }
+}
+
 /// Lowered temporal state atom backed by shared `RuleIr` [`FormId`]s so sort
 /// checking and Lean rendering consume one representation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,12 +171,10 @@ impl LoweredStateAtom {
 /// action modalities, non-pure or volatile builtins, unexpanded `Apply`/`Let`/`OpArg`,
 /// `InstVar`, unbounded quantifiers/`CHOOSE`, bare `@` outside an `EXCEPT` RHS,
 /// or depth/node budget exhaustion (`CODE-15`, `CODE-18`).
-#[allow(dead_code)] // Shared temporal projection helper; exercised by `temporal_util::tests`
 pub(in crate::optimize::phase) fn push_prime_to_vars(e: &Expr) -> Option<Expr> {
     prime_push::run(e)
 }
 
-#[allow(dead_code)] // Private implementation for `push_prime_to_vars`
 mod prime_push {
     use super::*;
 
@@ -268,6 +383,41 @@ mod tests {
         let (a2, s2) = split_angle_step(&act);
         assert!(expr_alpha_eq(a2, &act));
         assert!(s2.is_none());
+    }
+
+    #[test]
+    fn action_equiv_next_under_sub_reports_dropped_action_side_stutters() {
+        let sub = mk(ExprKind::Tuple(vec![var(0), var(1)]));
+        let work = mk(ExprKind::And(vec![
+            mk(ExprKind::Builtin { op: B::Eq, args: vec![primed_var(0), num(1)] }),
+            mk(ExprKind::Builtin { op: B::Unchanged, args: vec![var(1)] }),
+        ]));
+        let stutter = mk(ExprKind::Builtin { op: B::Unchanged, args: vec![sub.clone()] });
+        let next_with_stutter = mk(ExprKind::Or(vec![work.clone(), stutter.clone()]));
+        let next_branches = super::super::branches_with_if(&next_with_stutter).unwrap();
+
+        // Next adds plain UNCHANGED vars (MiniC1cs shape): zero action-side branches dropped.
+        let dropped = action_equiv_next_under_sub(&work, &next_with_stutter, &next_branches, &sub).unwrap();
+        assert!(dropped.is_empty());
+
+        // Action adds a guarded stuttering disjunct: must be returned in `dropped` with its bounds.
+        let idle = mk(ExprKind::And(vec![
+            mk(ExprKind::Quant {
+                kind: QuantKind::Exists,
+                bounds: vec![Bound { vars: BoundVars::Many(vec![LocalId(7)]), set: var(0) }],
+                body: mk(ExprKind::Builtin { op: B::Eq, args: vec![local(7), num(1)] }),
+            }),
+            stutter.clone(),
+        ]));
+        let work_branches = super::super::branches_with_if(&work).unwrap();
+        let act_with_idle = mk(ExprKind::Or(vec![idle, work.clone()]));
+        let dropped_idle = action_equiv_next_under_sub(&act_with_idle, &work, &work_branches, &sub).unwrap();
+        assert_eq!(dropped_idle.len(), 1);
+        assert!(matches!(&*dropped_idle[0].kind, ExprKind::Quant { kind: QuantKind::Exists, bounds, .. } if bounds.len() == 1));
+
+        // Action containing an empty Or fails closed rather than silently dropping terms.
+        let bad_empty_or = mk(ExprKind::Or(vec![mk(ExprKind::And(vec![var(0), mk(ExprKind::Or(vec![]))])), work.clone()]));
+        assert!(action_equiv_next_under_sub(&bad_empty_or, &work, &work_branches, &sub).is_none());
     }
 
     #[test]

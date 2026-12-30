@@ -964,6 +964,54 @@ impl<'a> TotalityChecker<'a> {
         (acc_shape, item_shape)
     }
 
+    pub(crate) fn set_allow_unbounded_seq_len(&mut self, allow: bool) {
+        self.allow_unbounded_seq_len = allow;
+    }
+
+    /// Bind a quantifier/comprehension `Bound` into `env` using inferred element
+    /// shape and exact domain origins.
+    pub(crate) fn bind_bound_into_env(&self, b: &Bound, in_prime: bool, env: &mut CheckEnv) -> bool {
+        let _scope = self.inference_work.enter(MAX_STEPS);
+        let (elem, _) = self.bound_elem_info(&b.set, in_prime, env);
+        if self.inference_work.exceeded() {
+            return false;
+        }
+        self.bind_bound_vars_checked(&b.vars, &b.set, elem, in_prime, env).is_some() && !self.inference_work.exceeded()
+    }
+
+    /// Tighten a certified finite message-buffer variable's `max_card` override
+    /// in `env` without widening its element shape (so sparse large-integer atom
+    /// domains stay enumerable while checked arithmetic overflow still fires).
+    pub(crate) fn tighten_buf_var_max_card(&self, buf_var: VarId, max_card: u32, env: &mut CheckEnv) {
+        let Some(base) = self.var_shapes.get(buf_var.idx()) else { return };
+        let tightened = match base {
+            Shape::Set { elem, finite: true, max_card: prev } => {
+                Shape::Set { elem: elem.clone(), finite: true, max_card: tighten_card(*prev, Some(max_card)) }
+            }
+            Shape::Func { dom, exact_dom, range, max_dom } => match &**range {
+                Shape::Set { elem, finite: true, max_card: prev } => Shape::Func {
+                    dom: dom.clone(),
+                    exact_dom: *exact_dom,
+                    range: Box::new(Shape::Set { elem: elem.clone(), finite: true, max_card: tighten_card(*prev, Some(max_card)) }),
+                    max_dom: *max_dom,
+                },
+                _ => return,
+            },
+            _ => return,
+        };
+        env.bind_var_override(buf_var, false, tightened.clone());
+        env.bind_var_override(buf_var, true, tightened);
+    }
+
+    /// Element shape of a scalar (`Set`) or process-indexed (`Func -> Set`) buffer variable.
+    pub(crate) fn var_buf_elem_shape(&self, buf_var: VarId) -> Option<Shape> {
+        match self.var_shapes.get(buf_var.idx())? {
+            Shape::Set { elem, .. } => Some((**elem).clone()),
+            Shape::Func { range, .. } => set_elem_of_shape(range),
+            _ => None,
+        }
+    }
+
     pub(crate) fn apply_positive_fact(&self, cond: &Expr, in_prime: bool, env: &mut CheckEnv) {
         self.apply_fact(cond, true, in_prime, env);
     }

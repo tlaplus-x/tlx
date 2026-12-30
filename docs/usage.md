@@ -781,17 +781,19 @@ are marked `symmetry-reduced`. With no certified automatic reduction, it reports
 
 ### 6.4. Certified state projections (`-optimize` and `tlx optimize`)
 
-In the default mode (without `-tlc` or `-noproject`), safety runs automatically apply Class-A
+In the default mode (without `-tlc` or `-noproject`), runs automatically apply Class-A
 machine-integer-preserving certified reductions: `derived-state-projection` (for state-dependent
 compound derived coordinates, installed after state-merging projections and `tau-confluence`),
-`unobserved-state-projection`, merge-witnessed `phase-field-projection`, their
+`unobserved-state-projection` (safety and temporal), merge-witnessed `phase-field-projection`, their
 sequential composition `sequential-state-projection` (applying the same merge-witness gate when
 `phase-field-projection` is the only state-merging stage alongside `derived-state-projection`),
+merge-witnessed standalone `message-count-projection` (safety, constrained safety, and `WF`/`SF`
+fair temporal liveness, without symmetry composition),
 statically `i32`-bounded `threshold-counter-projection`, and `tau-confluence-prioritization`. Each
 composes with automatic symmetry when certified, and otherwise races against automatic symmetry on a
 bounded probe so it never displaces a stronger symmetry group. An active declared `.cfg` `SYMMETRY`
 runs the sequential `DerivedState -> Erasure -> PhaseField` planner (not
-`threshold-counter-projection` or `tau-confluence-prioritization`) and composes it with the declared
+`message-count-projection`, `threshold-counter-projection`, or `tau-confluence-prioritization`) and composes it with the declared
 symmetry group when a connected symmetry certificate covers the projected `VIEW` (falling back to
 `Erasure`-only or unprojected declared symmetry otherwise). An empty declared `.cfg` `SYMMETRY`
 (evaluating to zero permutations) does not block projections or automatic symmetry, and a
@@ -809,10 +811,12 @@ tlx check Spec.tla -optimize -proofdir proofs/
 ```
 
 - **Default-mode Class-A rules (machine-integer-preserving)**: inductively derived state
-  elimination (`DerivedStateCertificate.lean`), unobserved-variable erasure, merge-witnessed
-  phase-dependent field masking, sequential multi-stage composition
+  elimination (`DerivedStateCertificate.lean`), unobserved-variable erasure (safety and temporal),
+  merge-witnessed phase-dependent field masking, sequential multi-stage composition
   (`DerivedState -> Erasure -> PhaseField`, fused into one projected `VIEW` and one composed Lean
-  certificate), statically `i32`-bounded threshold-counter saturation, and well-founded
+  certificate), merge-witnessed standalone sender-anonymous message-count projection
+  (`MessageCountCertificate.lean`, safety, constrained safety, and `WF`/`SF` fair temporal liveness),
+  statically `i32`-bounded threshold-counter saturation, and well-founded
   tau-confluence action prioritization (unconstrained safety).
 - **Additional `-optimize`-only rules**: mathematical-integer threshold-counter saturation (which
   may eliminate eventual 32-bit overflow under [compat.md](compat.md) section 0), relative ages,
@@ -835,7 +839,9 @@ tlx check Spec.tla -optimize -proofdir proofs/
   invoking Lean.
 - **Scope and exclusions**: disabled by `-tlc` (regardless of argument order); automatic
   default-mode projections are disabled by `-noproject`; skipped when the configuration uses
-  temporal properties (except memoryless unobserved-variable erasure), `ALIAS`, `_POSSIBLE`,
+  temporal properties (except standalone memoryless unobserved-variable erasure and
+  sender-anonymous message-count projection, both of which preserve fair temporal liveness and
+  lift concrete lassos in at most 2 cycle traversals), `ALIAS`, `_POSSIBLE`,
   `POSTCONDITION`, a non-identity declared `VIEW`, or a constraint/action-property shape the
   connected `ConstrainedCertificate` cannot lower. Under an active declared `.cfg` `SYMMETRY`,
   sequential projections apply when certified jointly with the declared symmetry (falling back to

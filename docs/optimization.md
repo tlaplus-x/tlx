@@ -56,6 +56,7 @@ negative mutation checks are explicit.
 | Sequence length | `LengthCertificate.lean`: multiple sequences, tuple/copy/append/conditional transfers, and current-length feedback | Enabled as `sequence-length-projection` (`-optimize`) |
 | Phase-dependent fields | `FieldCertificate.lean`: finite control phases over records, fixed-domain maps of records, scalar phase variables with scalar companions, or fixed-domain phase maps with parallel companion maps; whole-record/`EXCEPT`/singleton-`FnConstruct` transfers; phase-indexed observations (`observed : P → F → Bool`), per-slot monomorphic sentinels, kernel-checked (`decide`) liveness tables, and constrained action checks over both endpoints | Class-A merge-witnessed subset enabled in default mode (disabled by `-noproject`); full rule under `-optimize` |
 | Threshold counters | `ThresholdCounterCertificate.lean`: one or more monotone/resettable scalar natural counters or fixed-domain per-actor counter maps `[Actor -> Nat]` saturated in `VIEW` at `min(n_i, cap_i)` alongside arbitrary retained TLA+ state, with constrained state checks and counter-independent action checks | Statically `i32`-bounded subset enabled in default mode (disabled by `-noproject`); mathematical-integer saturation under `-optimize` |
+| Message-count projection | `MessageCountCertificate.lean` (over `FiniteBagPrelude.lean`, `PipelineCertificate.lean`, `TemporalLogic.lean`, and `TemporalProjection.lean`): standalone Konnov–Widder sender-anonymous bucket-count projection for a subset-monotone scalar (`SUBSET Elem`) or indexed (`[Idx -> SUBSET Elem]`) buffer `R ⊆ B` over flat records or direct-arity flat tuples (`MAX_ELEM_FIELDS = 16`, `MAX_TAG_FIELDS = 4`, `MAX_TAG_DOMAIN_SIZE = 64`, `|D_U| >= 2`), covering safety, constrained safety (`CONSTRAINT`, `ACTION_CONSTRAINT`, `[][A]_sub`), deadlocks, and `WF`/`SF` fair temporal liveness with 2-round periodic concrete lasso lifting (`reduced_lasso_lifts`) | Class-A merge-witnessed `message-count-projection` enabled in default mode (disabled by `-noproject`) and under `-optimize` for standalone (non-symmetry) checking; when automatic symmetry is also eligible, `autosym` races standalone `message-count-projection` against certified symmetry on its bounded probe (no symmetry composition yet) |
 | Well-founded tau-confluence prioritization | `ConfluenceCertificate.lean`: deterministic top-level `Next` disjuncts (`tau`) that preserve checked invariants, commute with every sibling disjunct (leading mutually exclusive phase guards or disjoint phase/data/nat slot footprints), and strictly decrease a well-founded finite phase-rank or direct/bounded natural-counter measure; evaluated first with remaining disjuncts skipped once a `tau` fires | Enabled in default mode for unconstrained safety (disabled by `-noproject`) and under `-optimize` |
 | Composed tau-confluence × symmetry | `ConfluenceSymCertificate.lean` (`GeneratedConfluenceSymmetry`): lifts well-founded tau-confluence prioritization onto equivariant full-product and constant-stabilizing subgroup orbit quotients (`EquivRule.OrbitQuotient`), proving orbit-level confluence preservation, invariant/observation preservation, counterexample lifting, and composed `ConfluenceSymmetry` certificates over one shared `SlotModel` | Enabled in default mode (disabled by `-noproject`) and under `-optimize` for unconstrained safety models with an eligible symmetry group (a full product or constant-stabilizing subgroup of model-value or opaque-string sorts); direct composition applies only when the joint `GeneratedConfluenceSymmetry` certificate succeeds, otherwise `autosym` races tau-confluence against standalone certified symmetry on its bounded probe (symmetry wins ties and inconclusive probes) |
 | Zero-regress sweep-line progress measure | `SweepLineCertificate.lean`: inductive non-negativity (`valid`), per-action algebraic monotonicity (`NatOp` `+ d` / `+ nonneg` / guarded `>=`, `SetOp` `\cup`, `DomOp` function/bag domain growth via `@@` / `DOMAIN v \cup S` / `(+)` / `BagUnion`), clamped additive progress `min(2^32 - 1, sum m_j(s))`, stratum-closed unreachability (`stratum_closed_unreachable`, `admitted_stratum_closed_unreachable`), and generator permutation invariance (`progress_orbit_invariant`) over scalars, record fields, fixed-key/1D/2D maps, map-of-record fields, sets, and finite functions/bags | Enabled as an orthogonal `-optimize` stage (disabled by `-noproject` or `-tlc`) once a bounded BFS witness confirms `>= 2` reachable strata; composes with certified symmetry and state projections whose `VIEW` factors every selected progress component |
@@ -93,8 +94,8 @@ overrides, remain outside the certified subset. `ACTION_CONSTRAINT`
 predicates and `[][A]_sub` action `PROPERTY` conjuncts are additionally covered by
 `DerivedStateCertificate`, `ErasureCertificate`, `EquivSymCertificate`, `ChooseSymCertificate`, `FreshAllocSymCertificate`,
 `ErasedEquivCertificate`, `FieldCertificate`, `FieldSymCertificate`,
-`OrderedCertificate`, `NestedCertificate`, `LiveCertificate`, `ThresholdCounterCertificate`, and
-`ThresholdSymCertificate` (as well as sequential `GeneratedSequentialProjection` / `GeneratedSequentialSymmetry` compositions)
+`OrderedCertificate`, `NestedCertificate`, `LiveCertificate`, `ThresholdCounterCertificate`,
+`ThresholdSymCertificate`, and `MessageCountCertificate` (as well as sequential `GeneratedSequentialProjection` / `GeneratedSequentialSymmetry` compositions)
 when every action check factors through the retained representative. `Field` and `FieldSym`
 certify checks whose unprimed and primed field reads are recorded, and record each such field
 as globally observed so its value survives at both endpoints. `Ordered`, `Nested`, `Live`,
@@ -103,7 +104,8 @@ retained core state, refusing any read of a projected allocation magnitude, rank
 live-version table, or projected counter. `Length`, `History`, `Age`, and
 `AgeHistory` still fail closed when action constraints or action properties are present.
 Temporal/liveness properties are certified for memoryless unobserved-variable erasure
-(`ErasedTemporalCertificate.lean`) and remain outside the other state-projection families; `ALIAS`,
+(`ErasedTemporalCertificate.lean`) and standalone Konnov–Widder message counting
+(`MessageCountCertificate.lean`), and remain outside the other state-projection families; `ALIAS`,
 `POSTCONDITION`, `_POSSIBLE`, `Def = value` overrides (which only the equivariant symmetry emitter
 lowers), and module-scoped/cyclic/impure/arity-changing `<-` overrides remain outside the certified
 projection subset.
@@ -125,7 +127,8 @@ When `-optimize` runs, `InterpModel::project_state` runs the sequential `Derived
 pass once — installing `unobserved-state-projection` or `sequential-state-projection` when erasure
 or composed derived+field stages fire — followed by relative ages
 (including combined age/history), standalone finite history, ordered allocation, threshold counters,
-standalone phase-dependent fields, sequence lengths, well-founded tau-confluence
+standalone phase-dependent fields, standalone message-count projection (`message-count-projection`),
+sequence lengths, well-founded tau-confluence
 action prioritization (`apply_confluence`), and finally standalone `derived-state-projection`
 (a zero-merge reachable bijection) when no state-merging reduction applies, installing the first
 candidate that produces a connected certificate; an uncertified candidate never preempts a
@@ -1180,6 +1183,76 @@ forward-stratum successors were staged before the violation and their stratum ne
   slot-effect inference (`phase/action_dep/`, `phase/nonneg.rs`, `phase/sweepline/`), shared runtime
   progress evaluation (`tlx-value`, `tlx-layout`, `tlx-eval`, `tlx-compile`), `tlx-runtime`
   stratum staging/eviction, and offline Lean checking remain in the TCB.
+
+## Sender-anonymous message-count projection
+
+`message-count-projection` (`crates/tlx-sema/src/optimize/phase/msg_count/`,
+[proofs/msg_count/README.md](../proofs/msg_count/README.md)) implements standalone Konnov–Widder
+message-counting abstraction for fault-tolerant distributed protocols whose per-process received
+message buffer `R \in [Idx -> SUBSET Elem]` (or scalar `R \in SUBSET Elem`) is bounded inductively
+by a broadcast pool `B` (`R ⊆ B`), where each message carries observed tag fields `T` alongside
+unobserved sender/identity fields `U`. Replacing `R` in the fingerprint `VIEW` with nested curried
+per-tag bucket cardinalities (`[i \in Idx |-> [t_1 \in D_1 |-> ... Cardinality({m \in R[i] : ...})]]`)
+yields an exact non-stuttering strong bisimulation while preserving full concrete states for action
+execution and counterexample replay.
+
+- **Exact static bounds & element shapes:**
+  - `MAX_ELEM_FIELDS = 16`, `MAX_TAG_FIELDS = 4`, `MAX_TAG_DOMAIN_SIZE = 64` (`∏_{f ∈ T} |D_f| <= 64`),
+    unobserved domain size `|D_U| = ∏_{f ∈ U} |D_f| >= 2`, and indexed buffer domain `|Idx| <= 64`
+    mutually comparable atoms.
+  - Elements `Elem` are either a single fixed-schema record `[f_1 : D_1, ..., f_m : D_m]` (`2 <= m <= 16`)
+    or a direct-arity flat tuple `D_1 \X ... \X D_m` over non-empty finite comparable atom sets.
+    Nested non-atomic Cartesian products such as `({1, 2} \X {1, 2}) \X {0}` (actual arity 2, not 3)
+    are refused in both element-shape inference and `TypeOK` discharge.
+  - Constant pools (`PoolSpec::ConstExpr`) must pass `const_eval::is_closed_pure_expr` under a
+    strict non-modal policy (rejecting `Var`, `ENABLED`, `Prime`, `Unchanged`, `CHOOSE`, lambdas,
+    `@`, volatile builtins, unexpanded `Apply`/`Let`, and free locals).
+- **Inductive subset, pool monotonicity & point-update soundness:**
+  - Every `Init` branch establishes `R ⊆ B` (`empty`, `eqPool`, or `subsetPool`), requiring
+    single-variable `BoundVars::Many([_])` comprehensions.
+  - Every `Next` branch classifies `R'` as `frame`, `insertFresh`, `insertAny`, `insertSubset`,
+    `resetIdx`, or `resetAll`, stripping `R` from arbitrarily nested `UNCHANGED` tuples via
+    `collect_unchanged_excluding` (failing closed on non-variable `UNCHANGED` expressions).
+  - Pool monotonicity (`B ⊆ B'`) is kernel-checked (`stepOk`) on every non-`resetAll` branch;
+    only `resetAll` permits simultaneous pool shrinking (`B' = B \ {m}` alongside `R' = [i \in Idx |-> {}]`).
+  - Point updates (`[R EXCEPT ![ix] = ...]` and `[j \in Dom |-> IF j = ix THEN ... ELSE R[j]]`)
+    reject binder-dependent target indices (`mentions_local(&ix, j)`, refusing multi-receiver
+    fixed-point writes such as `IF j = route[j] THEN ...`), substitute `j -> ix` before `j` leaves
+    scope, and require `is_idx_guaranteed_in_domain` (proving `ix ∈ Idx` via static domain or
+    explicit branch guards, refusing unguarded out-of-domain indices such as `i \in 0..2` over
+    `Proc = {1, 2}`).
+- **Tag-only observation & fair temporal liveness:**
+  - Proved-inductive `R ⊆ B` and direct-arity `TypeOK` domain-membership conjuncts are forward-discharged
+    in state predicates (`INVARIANT`, `init_props`, `CONSTRAINT`, temporal state atoms).
+  - Every remaining read of `R` (and receipt element `m` in `m \in B \ R[i]` or `m \in B /\ m \notin R[i]`,
+    as well as state-only existential receipt guards `\E m \in R[i] : P(m)` in `Next`) must depend
+    solely on `m|_T` via `DOMAIN R`, `Cardinality`, `= {}` / `/= {}`, `\E` / `\A`, or tag-only
+    `SetMap` (refusing `CHOOSE` over buffer sets, raw set equality `R[i] = R[j]`, target indices
+    referencing a `SUBSET` batch binder, or any read of `m|_U`). Every buffer-iterating quantifier,
+    filtered buffer set, tag-only `SetMap`, and hoisted buffer guard must additionally pass strict
+    `sym_totality::TotalityChecker` verification (32-bit overflow-free, domain-safe, and total from
+    `Init`/`Next` alone) so concrete set iteration order cannot hide runtime errors.
+  - `WF_sub(A)` / `SF_sub(A)` and `<<A>>_sub` / `[][A]_sub` subscripts are decomposed recursively
+    via `decompose_fair_subscript` and `temporal_util::push_prime_to_vars`: computed tag-only leaves
+    (such as `WF_<<Cardinality(R[1])>>(Next)`) rewrite to count expressions (`MapThenFoldSet` sums),
+    while bare buffer leaves (`R` or constant `R[c]`) additionally require kernel-checked
+    `stepBufPreservesBufEq` on every `Next` branch (refusing nondeterministic `subsetPool` resets).
+- **Certificate, merge-witness gating & standalone scope:**
+  - Instantiates `MessageCountCertificate.lean` (`GeneratedMessageCount`, over `FiniteBagPrelude.lean`,
+    `PipelineCertificate.lean`, `TemporalLogic.lean`, and `TemporalProjection.lean`), proving
+    `certificate`, `optimization_correct`, `specification_correct`, `counterexample_lifts`,
+    `deadlock_preserved`, constrained counterparts when constrained, and `trace_projects`,
+    `reduced_trace_lifts`, `temporal_optimization_correct`, and 2-round `reduced_lasso_lifts` when
+    temporal.
+  - Enabled in default mode (`ProjectionMode::DefaultSafe`, disabled by `-noproject` or `-tlc`)
+    subject to the bounded merge-witness probe (`projection_merges`), and under `-optimize`
+    (requiring a merge witness when action checks are active). Preserves checked 32-bit machine
+    arithmetic.
+  - **Standalone scope:** applies only when no active declared `.cfg` `SYMMETRY` is installed;
+    composition of `MessageCountCertificate` with equivariant / temporal symmetry is not yet
+    implemented (when automatic symmetry is also eligible, `autosym` races standalone
+    `message-count-projection` against certified symmetry on its bounded probe). HIR lowering,
+    totality checks, and runtime `VIEW` evaluation remain in the TCB.
 
 ## Lean output for checking
 

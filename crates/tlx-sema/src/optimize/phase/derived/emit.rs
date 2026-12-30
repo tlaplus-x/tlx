@@ -199,66 +199,13 @@ fn write_derived_step_tables(out: &mut String, plan: &DerivedPlan, prefix: &str,
     out.push_str("  | _, _ => .recomputeAll\n");
 }
 
-const STANDALONE_BASE_DECLS: &str = "\
-def rawBefore := (model sem).concrete
-def rawAfter := (model sem).reduced
-def rawProject := (model sem).project
-def before := reachableSystem (rawBefore sem)
-def after := reachableSystem (rawAfter sem)
-def project := (model sem).reachProject
+const RECONSTRUCT_DECLS: &str = "\
 theorem reconstruct_project_of_valid {s : (model sem).DState} (hv : (model sem).valid s) :
   (model sem).reconstruct (rawProject sem s) = s :=
   (model sem).reconstruct_project_of_valid hv
 theorem project_reconstruct (c : CoreState) :
   rawProject sem ((model sem).reconstruct c) = c :=
   (model sem).project_reconstruct c
-theorem certificate : Certificate (before sem) (after sem) (project sem) :=
-  (model sem).certificate
-theorem optimization_correct :
-  (∀ s, Reachable (rawBefore sem) s → (rawBefore sem).safe s) ↔
-  (∀ a, Reachable (rawAfter sem) a → (rawAfter sem).safe a) :=
-  (model sem).optimization_correct
-theorem specification_correct :
-  (∀ s, Reachable (withStuttering (rawBefore sem)) s → (rawBefore sem).safe s) ↔
-  (∀ a, Reachable (withStuttering (rawAfter sem)) a → (rawAfter sem).safe a) :=
-  (model sem).specification_correct
-theorem counterexample_lifts {a} (ha : Reachable (rawAfter sem) a) (bad : ¬ (rawAfter sem).safe a) :
-  ∃ s, Reachable (rawBefore sem) s ∧ rawProject sem s = a ∧ ¬ (rawBefore sem).safe s :=
-  (model sem).counterexample_lifts ha bad
-theorem deadlock_preserved (s : {x // Reachable (rawBefore sem) x}) :
-  (¬ ∃ t, (rawBefore sem).next s.val t) ↔ (¬ ∃ a, (rawAfter sem).next (rawProject sem s.val) a) :=
-  (model sem).deadlock_preserved s
-";
-
-const STANDALONE_CONSTRAINED_DECLS: &str = "\
-def rawConstrainedBefore := (model sem).constrainedConcrete
-def rawConstrainedAfter := (model sem).constrainedReduced
-def constrainedBefore := reachableConstrainedSystem (rawConstrainedBefore sem)
-def constrainedAfter := reachableConstrainedSystem (rawConstrainedAfter sem)
-theorem constrained_certificate :
-  ConstrainedCertificate (constrainedBefore sem) (constrainedAfter sem) (project sem) :=
-  (model sem).constrained_certificate
-theorem constrained_optimization_correct :
-  ConstrainedSafe (rawConstrainedBefore sem) ↔ ConstrainedSafe (rawConstrainedAfter sem) :=
-  (model sem).constrained_optimization_correct
-theorem constrained_init_counterexample_lifts {a}
-  (ha : (rawConstrainedAfter sem).initial a)
-  (bad : ¬ ((rawConstrainedAfter sem).safe a ∧ (rawConstrainedAfter sem).initSafe a)) :
-  ∃ s, (rawConstrainedBefore sem).initial s ∧ rawProject sem s = a ∧
-    ¬ ((rawConstrainedBefore sem).safe s ∧ (rawConstrainedBefore sem).initSafe s) :=
-  (model sem).constrained_init_counterexample_lifts ha bad
-theorem constrained_step_counterexample_lifts {a b}
-  (ha : AdmittedReachable (rawConstrainedAfter sem) a)
-  (hab : (rawConstrainedAfter sem).next a b)
-  (bad : ¬ ((rawConstrainedAfter sem).safe b ∧ (rawConstrainedAfter sem).actionSafe a b)) :
-  ∃ s t, AdmittedReachable (rawConstrainedBefore sem) s ∧ (rawConstrainedBefore sem).next s t ∧
-    rawProject sem s = a ∧ rawProject sem t = b ∧
-    ¬ ((rawConstrainedBefore sem).safe t ∧ (rawConstrainedBefore sem).actionSafe s t) :=
-  (model sem).constrained_step_counterexample_lifts ha hab bad
-theorem admitted_deadlock_preserved :
-  (∃ s, AdmittedReachable (rawConstrainedBefore sem) s ∧ ¬ ∃ t, (rawConstrainedBefore sem).next s t) ↔
-  (∃ a, AdmittedReachable (rawConstrainedAfter sem) a ∧ ¬ ∃ b, (rawConstrainedAfter sem).next a b) :=
-  (model sem).admitted_deadlock_preserved
 ";
 
 struct StandaloneDerivedAtoms {
@@ -360,10 +307,11 @@ fn render_standalone_derived_lean(program: &Program, plan: &DerivedPlan, atoms: 
         );
     }
 
-    let mut extra_decls = STANDALONE_BASE_DECLS.to_owned();
+    let mut extra_decls = super::super::cert::REACHABLE_MODEL_BASE_DECLS.to_owned();
+    extra_decls.push_str(RECONSTRUCT_DECLS);
     let mut extra_axioms: Vec<&'static str> = vec!["reconstruct_project_of_valid", "project_reconstruct"];
     if constrained {
-        extra_decls.push_str(STANDALONE_CONSTRAINED_DECLS);
+        extra_decls.push_str(super::super::cert::REACHABLE_MODEL_CONSTRAINED_DECLS);
         extra_axioms.extend(super::super::cert::CONSTRAINED_AXIOMS);
     }
     OpenCert::derived(out, &extra_decls, &extra_axioms, "GeneratedDerivedState", constrained)

@@ -165,6 +165,7 @@ pub(super) struct Domains {
     exact_const_sets: HashMap<ConstId, BTreeSet<Atom>>,
     total_const_atoms: HashMap<ConstId, Atom>,
     fold_vars: Option<HashSet<LocalId>>,
+    bounded_choose: bool,
 }
 
 pub(super) type Locals = HashMap<LocalId, Domain>;
@@ -278,7 +279,14 @@ impl Domains {
     }
 
     pub fn infer(program: &Program, cfg: &Config, init: &[Branch], next: &[Branch]) -> Option<Self> {
-        Self::infer_inner(program, cfg, init, next, None)
+        Self::infer_inner(program, cfg, init, next, None, false)
+    }
+
+    /// Infer may-value domains preserving the finite element domain of
+    /// successful bounded `CHOOSE x \in S : P` expressions (for passes whose
+    /// definedness / `CHOOSE`-over-hidden-state gates run separately).
+    pub fn infer_with_bounded_choose(program: &Program, cfg: &Config, init: &[Branch], next: &[Branch]) -> Option<Self> {
+        Self::infer_inner(program, cfg, init, next, None, true)
     }
 
     pub fn infer_with_folds(
@@ -288,10 +296,17 @@ impl Domains {
         next: &[Branch],
         fold_vars: &HashMap<LocalId, Option<Expr>>,
     ) -> Option<Self> {
-        Self::infer_inner(program, cfg, init, next, Some(fold_vars.keys().copied().collect()))
+        Self::infer_inner(program, cfg, init, next, Some(fold_vars.keys().copied().collect()), true)
     }
 
-    fn infer_inner(program: &Program, cfg: &Config, init: &[Branch], next: &[Branch], fold_vars: Option<HashSet<LocalId>>) -> Option<Self> {
+    fn infer_inner(
+        program: &Program,
+        cfg: &Config,
+        init: &[Branch],
+        next: &[Branch],
+        fold_vars: Option<HashSet<LocalId>>,
+        bounded_choose: bool,
+    ) -> Option<Self> {
         let mut constants = HashMap::new();
         let mut exact_const_sets = HashMap::new();
         let mut total_const_atoms = HashMap::new();
@@ -312,7 +327,14 @@ impl Domains {
             }
         }
         let allow_reversed = fold_vars.is_none();
-        let mut out = Self { vars: vec![Domain::Bottom; program.vars.len()], constants, exact_const_sets, total_const_atoms, fold_vars };
+        let mut out = Self {
+            vars: vec![Domain::Bottom; program.vars.len()],
+            constants,
+            exact_const_sets,
+            total_const_atoms,
+            fold_vars,
+            bounded_choose,
+        };
         out.resolve_const_substs(program, cfg);
         // Each iteration joins Init and Next images. Equality establishes a
         // post-fixed point; a budget miss discards the candidate analysis.
@@ -627,10 +649,14 @@ impl Domains {
             ExprKind::SetMap { .. } | ExprKind::RecordSet(_) | ExprKind::FnSet { .. } => {
                 D::Set(Box::new(self.element_domain(e, locals, depth + 1)))
             }
-            ExprKind::Choose { vars: BoundVars::Many(ids), set: Some(s), .. } if ids.len() == 1 => match &self.fold_vars {
-                Some(fvars) if fvars.contains(&ids[0]) => D::Integer(i128::from(i32::MIN)),
-                Some(_) => self.element_domain(s, locals, depth + 1),
-                None => D::Top,
+            // A successful bounded `CHOOSE` always returns a member of `s`;
+            // witness existence and predicate definedness are checked separately,
+            // as for `SetFilter` above (gated on `bounded_choose` to preserve
+            // default `Domains::infer` widening to `Top`).
+            ExprKind::Choose { vars, set: Some(s), .. } => match (&self.fold_vars, vars) {
+                (Some(fvars), BoundVars::Many(ids)) if ids.len() == 1 && fvars.contains(&ids[0]) => D::Integer(i128::from(i32::MIN)),
+                _ if self.bounded_choose => self.element_domain(s, locals, depth + 1),
+                _ => D::Top,
             },
             ExprKind::Tuple(es) => D::Seq(Box::new(es.iter().fold(D::Bottom, |d, e| d.join(&val(e))))),
             ExprKind::Record(fs) => D::Record(fs.iter().map(|(k, e)| (k.clone(), val(e))).collect()),

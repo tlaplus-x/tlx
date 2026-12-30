@@ -27,6 +27,7 @@ mod fresh_alloc_sym;
 mod hir_util;
 mod history;
 mod liveness;
+mod msg_count;
 mod nonneg;
 mod ordered;
 mod sequence;
@@ -59,6 +60,7 @@ pub use erasure::{unobserved_projection_with_spec_avoiding, unobserved_temporal_
 pub use fresh_alloc_sym::{fresh_alloc_subgroup_symmetry_certificate_with_spec, fresh_alloc_symmetry_certificate_with_spec};
 pub use hir_util::unwrap_tlc_eval;
 pub use history::history_projection_with_spec;
+pub use msg_count::{message_count_projection_with_spec, message_count_temporal_projection_with_spec};
 pub use ordered::{ordered_projection_with_spec, OrderedHistory, OrderedPlan, OrderedShape};
 pub use sequence::sequence_length_projection_with_spec;
 pub use spec::{
