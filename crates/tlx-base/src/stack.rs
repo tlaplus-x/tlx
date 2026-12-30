@@ -21,6 +21,46 @@ to compute the function or its application to an element in its putative domain.
 /// Evaluation-error exit status used when a stack fault cannot be unwound.
 pub const OVERFLOW_EXIT: u8 = 75;
 
+/// Scoped guard for the calling thread's fatal stack-overflow fallback.
+///
+/// Dropping the guard restores the previous alternate signal stack if this
+/// call performed the installation and no other caller replaced or disabled
+/// it. The guard is `!Send` and `!Sync` so teardown always runs on the
+/// thread that installed the stack.
+#[must_use = "dropping the guard immediately uninstalls the overflow fallback"]
+pub struct OverflowGuard {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+    owns: bool,
+    _not_send_sync: std::marker::PhantomData<*mut ()>,
+}
+
+impl Drop for OverflowGuard {
+    fn drop(&mut self) {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+        if self.owns {
+            overflow::uninstall();
+        }
+    }
+}
+
+/// Install the fatal overflow fallback for the calling thread until the
+/// returned guard is dropped.
+///
+/// Prefer this over [`install_current`] whenever the caller has a lexical
+/// scope (such as `main` or a thread entry wrapper): dropping the guard
+/// before the thread returns preserves LIFO alternate-stack restoration ahead
+/// of `std`'s thread teardown. Calling this while a registration is already
+/// active on the calling thread returns a no-op guard.
+pub fn install_guard() -> std::io::Result<OverflowGuard> {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+    let owns = overflow::install()?;
+    Ok(OverflowGuard {
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+        owns,
+        _not_send_sync: std::marker::PhantomData,
+    })
+}
+
 /// Install the fatal overflow fallback for the calling thread, once. Call
 /// this before work on a foreign thread; tlx's spawn helpers do it for you.
 /// Unsupported platforms keep their existing stack-overflow behavior.
@@ -37,7 +77,7 @@ where
     T: Send + 'static,
 {
     builder.spawn(move || {
-        install_current().expect("failed to install stack-overflow fallback");
+        let _overflow = install_guard().expect("failed to install stack-overflow fallback");
         f()
     })
 }
@@ -53,7 +93,7 @@ where
     T: Send + 'scope,
 {
     builder.spawn_scoped(scope, move || {
-        install_current().expect("failed to install stack-overflow fallback");
+        let _overflow = install_guard().expect("failed to install stack-overflow fallback");
         f()
     })
 }
