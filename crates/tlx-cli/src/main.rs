@@ -243,7 +243,7 @@ fn progress_reporter(every: Duration) -> Progress {
 }
 
 fn main() -> ExitCode {
-    tlx_base::stack::install_current().expect("failed to install stack-overflow fallback");
+    let _overflow = tlx_base::stack::install_guard().expect("failed to install stack-overflow fallback");
     tlx_base::diag::install_progress(progress_line);
     // Signals, the panic hook and the allocator (mimalloc): the process-wide
     // setup lives in `process`, which `main` runs before any other thread or
