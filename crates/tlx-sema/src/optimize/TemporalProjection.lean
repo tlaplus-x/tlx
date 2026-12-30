@@ -461,5 +461,73 @@ theorem reduced_lasso_lifts_of_two_round_closure
           hproj_cl k, hproj_cl (k + 1)]) φ 0
 
 end TemporalProjection
+
+/-- Generic periodic coordinatewise cycle-composition induction: given a
+trace `τ : Nat → A` periodic from `P` with period `L`, a lifted hidden-state
+sequence `hidden : Nat → (I → W)` evolving via `step (τ n) (τ (n + 1))`, and
+a coordinate-map predicate `MapProp : (W → W) → Prop` closed under identity and
+composition that each single coordinate step satisfies, `L` consecutive cycle
+steps starting at any cycle boundary `base` (`P ≤ base`, `(base - P) % L = 0`)
+act coordinatewise via a single fixed map `F : I → W → W` satisfying `MapProp`. -/
+theorem periodic_coord_cycle_map
+    {A I W : Type}
+    (MapProp : (W → W) → Prop)
+    (hId : MapProp (fun x => x))
+    (hComp : ∀ {f g : W → W}, MapProp f → MapProp g → MapProp (fun x => g (f x)))
+    (τ : Nat → A) (P L : Nat)
+    (hper : ∀ n, P ≤ n → τ (n + L) = τ n)
+    (step : A → A → (I → W) → (I → W))
+    (hidden : Nat → (I → W))
+    (hstep_rec : ∀ n, hidden (n + 1) = step (τ n) (τ (n + 1)) (hidden n))
+    (hstep_coord : ∀ a b i, ∃ g : W → W, MapProp g ∧ ∀ h, step a b h i = g (h i)) :
+    ∃ F : I → W → W,
+      (∀ i, MapProp (F i)) ∧
+      ∀ base, P ≤ base → (base - P) % L = 0 →
+        ∀ i, hidden (base + L) i = F i (hidden base i) := by
+  have hper_mul : ∀ q m0, P ≤ m0 → τ (m0 + q * L) = τ m0 := by
+    intro q
+    induction q with
+    | zero => intro m0 _; simp
+    | succ q ihq =>
+      intro m0 hm0
+      have h1 : m0 + (q + 1) * L = (m0 + q * L) + L := by rw [Nat.succ_mul, Nat.add_assoc]
+      rw [h1, hper (m0 + q * L) (by omega), ihq m0 hm0]
+  suffices hrec : ∀ k, k ≤ L →
+      ∃ F : I → W → W,
+        (∀ i, MapProp (F i)) ∧
+        ∀ base, P ≤ base → (base - P) % L = 0 →
+          ∀ i, hidden (base + k) i = F i (hidden base i) from hrec L (Nat.le_refl L)
+  intro k hk
+  induction k with
+  | zero =>
+    exact ⟨fun _ x => x, fun _ => hId, fun _ _ _ _ => rfl⟩
+  | succ k ih =>
+    obtain ⟨Fk, hFk, hEqk⟩ := ih (Nat.le_of_succ_le hk)
+    have hcoord : ∀ i, ∃ g : W → W, MapProp g ∧
+        ∀ h, step (τ (P + k)) (τ (P + k + 1)) h i = g (h i) :=
+      fun i => hstep_coord (τ (P + k)) (τ (P + k + 1)) i
+    let g : I → W → W := fun i => Classical.choose (hcoord i)
+    have hg_prop : ∀ i, MapProp (g i) := fun i => (Classical.choose_spec (hcoord i)).1
+    have hg_eq : ∀ i h, step (τ (P + k)) (τ (P + k + 1)) h i = g i (h i) :=
+      fun i => (Classical.choose_spec (hcoord i)).2
+    refine ⟨fun i x => g i (Fk i x), fun i => hComp (hFk i) (hg_prop i), ?_⟩
+    intro base hP hmod i
+    have hbase_eq : base = P + ((base - P) / L) * L := by
+      have hdiv := Nat.div_add_mod (base - P) L
+      rw [hmod, Nat.add_zero, Nat.mul_comm] at hdiv
+      omega
+    have hτ0 : τ (base + k) = τ (P + k) := by
+      have h1 : base + k = (P + k) + ((base - P) / L) * L := by omega
+      rw [h1]
+      exact hper_mul ((base - P) / L) (P + k) (by omega)
+    have hτ1 : τ (base + k + 1) = τ (P + k + 1) := by
+      have h1 : base + k + 1 = (P + k + 1) + ((base - P) / L) * L := by omega
+      rw [h1]
+      exact hper_mul ((base - P) / L) (P + k + 1) (by omega)
+    have hstep_at : hidden (base + (k + 1)) i = step (τ (base + k)) (τ (base + k + 1)) (hidden (base + k)) i := by
+      have hidx : base + (k + 1) = (base + k) + 1 := by omega
+      rw [hidx, hstep_rec (base + k)]
+    rw [hstep_at, hτ0, hτ1, hg_eq i, hEqk base hP hmod i]
+
 end
 end TlxOptimization.TemporalProjectionRule

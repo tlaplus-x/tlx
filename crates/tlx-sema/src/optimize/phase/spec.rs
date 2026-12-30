@@ -234,11 +234,15 @@ pub enum ProofCertKind {
     SequentialProjection,
     /// Sequentially composed `DerivedState -> Erasure -> PhaseField -> OrbitQuotient` (`GeneratedSequentialSymmetry`).
     SequentialSymmetry,
+    /// Standalone Konnov–Widder sender-anonymous message-counting projection (`GeneratedMessageCount`).
+    MessageCount,
+    /// Standalone fair temporal Konnov–Widder message-counting projection (`GeneratedMessageCount`).
+    MessageCountTemporal,
 }
 
 impl ProofCertKind {
     /// Every variant of [`ProofCertKind`], for exhaustive coverage tests.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 28] = [
         Self::Erasure,
         Self::ErasedTemporal,
         Self::PhaseField,
@@ -265,6 +269,8 @@ impl ProofCertKind {
         Self::DerivedState,
         Self::SequentialProjection,
         Self::SequentialSymmetry,
+        Self::MessageCount,
+        Self::MessageCountTemporal,
     ];
 
     /// Whether this certificate proves liveness soundness on the recorded
@@ -273,6 +279,7 @@ impl ProofCertKind {
         matches!(
             self,
             Self::ErasedTemporal
+                | Self::MessageCountTemporal
                 | Self::TemporalSymmetry
                 | Self::TemporalSubgroupSymmetry
                 | Self::PartialTemporalSymmetry
@@ -302,7 +309,9 @@ impl ProofCertKind {
             | Self::Confluence
             | Self::SweepLine
             | Self::DerivedState
-            | Self::SequentialProjection => false,
+            | Self::SequentialProjection
+            | Self::MessageCount
+            | Self::MessageCountTemporal => false,
             Self::ConfluenceSymmetry
             | Self::EquivSymmetry
             | Self::SubgroupSymmetry

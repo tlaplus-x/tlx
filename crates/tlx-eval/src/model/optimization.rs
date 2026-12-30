@@ -37,7 +37,8 @@ pub enum ProjectionMode {
     /// Class-A default-mode certified reductions that preserve exact 32-bit
     /// machine-integer overflow semantics: `unobserved-state-projection`,
     /// statically `i32`-bounded `threshold-counter-projection` (with merge
-    /// witness), `phase-field-projection` (with merge witness), and
+    /// witness), `phase-field-projection` (with merge witness),
+    /// `message-count-projection` (with merge witness), and
     /// `tau-confluence-prioritization`.
     DefaultSafe,
     /// Full `-optimize` suite, additionally permitting mathematical-integer
@@ -155,7 +156,7 @@ impl InterpModel {
             return None;
         }
         if !self.live.is_empty() {
-            return self.project_temporal_unobserved(sym_keys);
+            return self.project_temporal_state(sym_keys, mode);
         }
         let full = mode == ProjectionMode::FullOptimize;
         let mut standalone_derived: Option<tlx_sema::optimize::FieldProjection> = None;
@@ -224,6 +225,9 @@ impl InterpModel {
                         )
                     }))
                     .chain(std::iter::once_with(|| {
+                        ("message-count-projection", opt::message_count_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec))
+                    }))
+                    .chain(std::iter::once_with(|| {
                         (
                             "sequence-length-projection",
                             full.then(|| opt::sequence_length_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)).flatten(),
@@ -236,13 +240,17 @@ impl InterpModel {
                     // states: one that merges nothing cannot reduce the search. Rules
                     // that already supported action checks keep their selection.
                     // (`phase-field-projection` already passed `phase_field_passes_merge_gate`.)
-                    let newly_enabled = matches!(rule, "ordered-allocation-projection" | "threshold-counter-projection");
+                    let newly_enabled =
+                        matches!(rule, "ordered-allocation-projection" | "threshold-counter-projection" | "message-count-projection");
                     // A saturation whose caps no reachable counter value exceeds merges
                     // nothing, so its `VIEW` is pure overhead. The static bound on Init,
                     // `Next` and `CONSTRAINT` cannot see guards that bound a counter only
                     // in some control phases, so threshold counters always require a
-                    // bounded merge witness.
-                    let needs_merge_witness = (newly_enabled && spec.has_action_checks()) || rule == "threshold-counter-projection";
+                    // bounded merge witness. Likewise, `message-count-projection` requires
+                    // a merge witness in default mode (and with action checks).
+                    let needs_merge_witness = (newly_enabled && spec.has_action_checks())
+                        || rule == "threshold-counter-projection"
+                        || (!full && rule == "message-count-projection");
                     if needs_merge_witness && !self.projection_merges(&projection) {
                         continue;
                     }
@@ -264,7 +272,11 @@ impl InterpModel {
         None
     }
 
-    fn project_temporal_unobserved(&mut self, sym_keys: &std::collections::BTreeSet<Arc<str>>) -> Option<(&'static str, Vec<String>)> {
+    fn project_temporal_state(
+        &mut self,
+        sym_keys: &std::collections::BTreeSet<Arc<str>>,
+        mode: ProjectionMode,
+    ) -> Option<(&'static str, Vec<String>)> {
         let cfg = &self.ip.cfg;
         if !self.cfg_constants_allow_certification() {
             return None;
@@ -277,7 +289,7 @@ impl InterpModel {
         let temporal = reified.as_temporal_spec(&mut fair_buf);
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
-        let projection = tlx_sema::optimize::unobserved_temporal_projection_with_spec_avoiding(
+        if let Some(projection) = tlx_sema::optimize::unobserved_temporal_projection_with_spec_avoiding(
             &self.ip.prog,
             cfg,
             &self.init,
@@ -285,9 +297,19 @@ impl InterpModel {
             spec,
             temporal,
             sym_keys,
-        )?;
-        let fields = self.install_automatic_projection("unobserved-state-projection", projection, false);
-        Some(("unobserved-state-projection", fields))
+        ) {
+            let fields = self.install_automatic_projection("unobserved-state-projection", projection, false);
+            return Some(("unobserved-state-projection", fields));
+        }
+        let full = mode == ProjectionMode::FullOptimize;
+        let projection =
+            tlx_sema::optimize::message_count_temporal_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec, temporal)?;
+        let needs_merge_witness = !full || spec.has_action_checks();
+        if needs_merge_witness && !self.projection_merges(&projection) {
+            return None;
+        }
+        let fields = self.install_automatic_projection("message-count-projection", projection, false);
+        Some(("message-count-projection", fields))
     }
 
     /// Install a certified automatic state projection onto this model, recording

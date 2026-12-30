@@ -136,6 +136,9 @@ pub(crate) fn projection_mechanism(cert_kind: Option<ProofCertKind>, ordered: bo
         Some(ProofCertKind::OrderedAllocation) => {
             "The structuralOrderPlan replaces the identity afterViewHIR at the fingerprint boundary."
         }
+        Some(ProofCertKind::MessageCount | ProofCertKind::MessageCountTemporal) => {
+            "The afterViewHIR expression projects sender-anonymous message buffers to per-tag bucket counts via MessageCountCertificate."
+        }
         Some(
             ProofCertKind::Erasure
             | ProofCertKind::ErasedTemporal

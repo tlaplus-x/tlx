@@ -413,34 +413,21 @@ theorem certificate :
 
 theorem optimization_correct :
     (∀ s, Reachable m.concrete s → m.concrete.safe s) ↔
-    (∀ a, Reachable m.reduced a → m.reduced.safe a) := by
-  rw [reachableSystem_safety m.concrete, reachableSystem_safety m.reduced]
-  exact safety_iff m.certificate
+    (∀ a, Reachable m.reduced a → m.reduced.safe a) :=
+  m.application.optimization_correct
 
 theorem specification_correct :
     (∀ s, Reachable (withStuttering m.concrete) s → m.concrete.safe s) ↔
-    (∀ a, Reachable (withStuttering m.reduced) a → m.reduced.safe a) := by
-  simpa only [stuttering_reachable_iff] using m.optimization_correct
+    (∀ a, Reachable (withStuttering m.reduced) a → m.reduced.safe a) :=
+  m.application.specification_correct
 
 theorem counterexample_lifts {a} (ha : Reachable m.reduced a) (bad : ¬ m.reduced.safe a) :
-    ∃ s, Reachable m.concrete s ∧ m.project s = a ∧ ¬ m.concrete.safe s := by
-  obtain ⟨s, _, he⟩ := reachable_backward m.certificate (reachableSystem_all m.reduced ⟨a, ha⟩)
-  have hval : m.project s.val = a := congrArg Subtype.val he
-  refine ⟨s.val, s.property, hval, ?_⟩
-  intro good
-  apply bad
-  rw [← hval]
-  exact (m.certificate.observe s).mp good
+    ∃ s, Reachable m.concrete s ∧ m.project s = a ∧ ¬ m.concrete.safe s :=
+  m.application.counterexample_lifts ha bad
 
 theorem deadlock_preserved (s : {x // Reachable m.concrete x}) :
-    (¬ ∃ t, m.concrete.next s.val t) ↔ (¬ ∃ a, m.reduced.next (m.project s.val) a) := by
-  have hv : m.valid s.val := m.application.valid_reachable s.property
-  constructor
-  · intro noStep ⟨a, ha⟩
-    obtain ⟨t, ht, _⟩ := m.application.backward s.val a hv ha
-    exact noStep ⟨t, ht⟩
-  · intro noStep ⟨t, ht⟩
-    exact noStep ⟨m.project t, m.application.forward s.val t hv ht⟩
+    (¬ ∃ t, m.concrete.next s.val t) ↔ (¬ ∃ a, m.reduced.next (m.project s.val) a) :=
+  m.application.deadlock_preserved s
 
 def constrainedConcrete : ConstrainedSystem m.DState where
   toSystem := m.concrete
@@ -478,45 +465,28 @@ theorem constrained_certificate :
     rw [m.application.valid_reachable s.property, m.application.valid_reachable t.property]
 
 theorem constrained_optimization_correct :
-    ConstrainedSafe m.constrainedConcrete ↔ ConstrainedSafe m.constrainedReduced := by
-  rw [reachableConstrainedSystem_safe m.constrainedConcrete, reachableConstrainedSystem_safe m.constrainedReduced]
-  exact constrained_safety_iff m.constrained_certificate
+    ConstrainedSafe m.constrainedConcrete ↔ ConstrainedSafe m.constrainedReduced :=
+  reachableConstrained_optimization_correct m.constrained_certificate
 
 theorem constrained_init_counterexample_lifts {a}
     (ha : m.constrainedReduced.initial a)
     (bad : ¬ (m.constrainedReduced.safe a ∧ m.constrainedReduced.initSafe a)) :
     ∃ s, m.constrainedConcrete.initial s ∧ m.project s = a ∧
-      ¬ (m.constrainedConcrete.safe s ∧ m.constrainedConcrete.initSafe s) := by
-  obtain ⟨s, hs, hp, hbad⟩ :=
-    TlxOptimization.constrained_init_counterexample_lifts m.constrained_certificate (x := ⟨a, .initial ha⟩) ha bad
-  exact ⟨s.val, hs, congrArg Subtype.val hp, hbad⟩
+      ¬ (m.constrainedConcrete.safe s ∧ m.constrainedConcrete.initSafe s) :=
+  reachableConstrained_init_counterexample_lifts m.constrained_certificate (fun _ => rfl) ha bad
 
 theorem constrained_step_counterexample_lifts {a b}
     (ha : AdmittedReachable m.constrainedReduced a) (hab : m.constrainedReduced.next a b)
     (bad : ¬ (m.constrainedReduced.safe b ∧ m.constrainedReduced.actionSafe a b)) :
     ∃ s t, AdmittedReachable m.constrainedConcrete s ∧ m.constrainedConcrete.next s t ∧
       m.project s = a ∧ m.project t = b ∧
-      ¬ (m.constrainedConcrete.safe t ∧ m.constrainedConcrete.actionSafe s t) := by
-  have hra : AdmittedReachable (reachableConstrainedSystem m.constrainedReduced) ⟨a, admitted_implies_reachable _ ha⟩ :=
-    admitted_raw_to_reachableConstrained ha
-  obtain ⟨s, t, hs, hst, hps, hpt, hbad⟩ :=
-    TlxOptimization.constrained_step_counterexample_lifts m.constrained_certificate hra (y := ⟨b, .step (admitted_implies_reachable _ ha) hab⟩) hab bad
-  exact ⟨s.val, t.val, admitted_reachableConstrained_to_raw hs, hst, congrArg Subtype.val hps, congrArg Subtype.val hpt, hbad⟩
+      ¬ (m.constrainedConcrete.safe t ∧ m.constrainedConcrete.actionSafe s t) :=
+  reachableConstrained_step_counterexample_lifts m.constrained_certificate (fun _ => rfl) ha hab bad
 
 theorem admitted_deadlock_preserved :
     (∃ s, AdmittedReachable m.constrainedConcrete s ∧ ¬ ∃ t, m.constrainedConcrete.next s t) ↔
-    (∃ a, AdmittedReachable m.constrainedReduced a ∧ ¬ ∃ b, m.constrainedReduced.next a b) := by
-  constructor
-  · rintro ⟨s, hs, hno⟩
-    have h1 := (TlxOptimization.constrained_deadlock_iff m.constrained_certificate).mp
-      ⟨⟨s, admitted_implies_reachable _ hs⟩, admitted_raw_to_reachableConstrained hs, fun ⟨t, ht⟩ => hno ⟨t.val, ht⟩⟩
-    obtain ⟨a, ha, hnoa⟩ := h1
-    refine ⟨a.val, admitted_reachableConstrained_to_raw ha, fun ⟨b, hb⟩ => hnoa ⟨⟨b, .step a.property hb⟩, hb⟩⟩
-  · rintro ⟨a, ha, hno⟩
-    have h1 := (TlxOptimization.constrained_deadlock_iff m.constrained_certificate).mpr
-      ⟨⟨a, admitted_implies_reachable _ ha⟩, admitted_raw_to_reachableConstrained ha, fun ⟨b, hb⟩ => hno ⟨b.val, hb⟩⟩
-    obtain ⟨s, hs, hnos⟩ := h1
-    refine ⟨s.val, admitted_reachableConstrained_to_raw hs, fun ⟨t, ht⟩ => hnos ⟨⟨t, .step s.property ht⟩, ht⟩⟩
+    (∃ a, AdmittedReachable m.constrainedReduced a ∧ ¬ ∃ b, m.constrainedReduced.next a b) :=
+  reachableConstrained_admitted_deadlock_preserved m.constrained_certificate
 
 end Model
 
