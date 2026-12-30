@@ -792,10 +792,11 @@ fair temporal liveness, without symmetry composition),
 statically `i32`-bounded `threshold-counter-projection`, and `tau-confluence-prioritization`. Each
 composes with automatic symmetry when certified, and otherwise races against automatic symmetry on a
 bounded probe so it never displaces a stronger symmetry group. An active declared `.cfg` `SYMMETRY`
-runs the sequential `DerivedState -> Erasure -> PhaseField` planner (not
-`message-count-projection`, `threshold-counter-projection`, or `tau-confluence-prioritization`) and composes it with the declared
-symmetry group when a connected symmetry certificate covers the projected `VIEW` (falling back to
-`Erasure`-only or unprojected declared symmetry otherwise). An empty declared `.cfg` `SYMMETRY`
+runs the sequential `DerivedState -> Erasure -> PhaseField` planner or (when sequential projection
+does not apply) `tau-confluence-prioritization` (not `message-count-projection` or
+`threshold-counter-projection`) and composes it with the declared symmetry group when a connected
+symmetry certificate covers the projected `VIEW` or prioritized `SlotModel` (falling back to
+`Erasure`-only or verbatim declared symmetry otherwise). An empty declared `.cfg` `SYMMETRY`
 (evaluating to zero permutations) does not block projections or automatic symmetry, and a
 full-retention bijective `IdentityTuple` `VIEW` (`View == <<vars>>`) is handled identically to no
 `VIEW`. Pass `-noproject` to disable automatic default-mode projections while keeping automatic
@@ -817,7 +818,8 @@ tlx check Spec.tla -optimize -proofdir proofs/
   certificate), merge-witnessed standalone sender-anonymous message-count projection
   (`MessageCountCertificate.lean`, safety, constrained safety, and `WF`/`SF` fair temporal liveness),
   statically `i32`-bounded threshold-counter saturation, and well-founded
-  tau-confluence action prioritization (unconstrained safety).
+  tau-confluence / right-mover action prioritization (unconstrained and constrained safety,
+  supporting 1D/2D/3D slots and `SetUnion` + upward-monotone set guards).
 - **Additional `-optimize`-only rules**: mathematical-integer threshold-counter saturation (which
   may eliminate eventual 32-bit overflow under [compat.md](compat.md) section 0), relative ages,
   finite histories, sequence lengths, scalar or fixed-nested ordered allocation with supported
@@ -827,9 +829,11 @@ tlx check Spec.tla -optimize -proofdir proofs/
   same first violation as plain BFS — and completed-search counts over the same underlying graph;
   skipped when `-noproject` is passed). Concrete state values are retained for execution and
   counterexample traces; certified derived-state elimination, unobserved-variable erasure,
-  phase-field masking (individually or sequentially composed), and threshold-counter saturation can
-  compose with equivariant symmetry (`ErasedEquivCertificate`, `FieldSymCertificate`,
-  `ThresholdSymCertificate`, and `GeneratedSequentialSymmetry`) over one shared source model, and
+  phase-field masking (individually or sequentially composed), threshold-counter saturation, and
+  tau-confluence action prioritization can compose with equivariant symmetry
+  (`ErasedEquivCertificate`, `FieldSymCertificate`, `ThresholdSymCertificate`,
+  `GeneratedSequentialSymmetry`, and `ConfluenceSymCertificate` — including declared `.cfg`
+  `SYMMETRY` and sort-separated `Int` scalarsets) over one shared source model, and
   `sweep-line-progress` composes orthogonally with symmetry and `VIEW`-compatible projections.
 - **Lean certificate output**: every applied certified reduction (default mode or `-optimize`) and
   every `-optimize` run (including a no-pass record when no rule applies) writes standalone Lean
@@ -843,13 +847,14 @@ tlx check Spec.tla -optimize -proofdir proofs/
   sender-anonymous message-count projection, both of which preserve fair temporal liveness and
   lift concrete lassos in at most 2 cycle traversals), `ALIAS`, `_POSSIBLE`,
   `POSTCONDITION`, a non-identity declared `VIEW`, or a constraint/action-property shape the
-  connected `ConstrainedCertificate` cannot lower. Under an active declared `.cfg` `SYMMETRY`,
-  sequential projections apply when certified jointly with the declared symmetry (falling back to
-  erasure-only or unprojected declared symmetry when certification fails). State
-  `CONSTRAINT`, implied-init `PROPERTY` conjuncts, `ACTION_CONSTRAINT` and `[][A]_v`
-  action-property conjuncts are accepted when their checks factor through the retained
-  representative. Explicit `-optimize` is incompatible with simulation (`-simulate`, `-generate`),
-  `-checksymmetry`, `-coverage`, and checkpoints or `-recover` (exit 2).
+  connected `ConstrainedCertificate` / `ConstrainedConfluenceCert` cannot lower. Under an active
+  declared `.cfg` `SYMMETRY`, sequential projections and `tau-confluence-prioritization` apply when
+  certified jointly with the declared symmetry (falling back to erasure-only or verbatim declared
+  symmetry when certification fails). State `CONSTRAINT`, implied-init `PROPERTY` conjuncts,
+  `ACTION_CONSTRAINT` and `[][A]_v` action-property conjuncts are accepted when their checks factor
+  through the retained representative (or are preserved and stutter-accepting under
+  `tau-confluence-prioritization`). Explicit `-optimize` is incompatible with simulation (`-simulate`,
+  `-generate`), `-checksymmetry`, `-coverage`, and checkpoints or `-recover` (exit 2).
 
 To export a standalone finite TLA+ abstraction without running model checking, use `tlx optimize`:
 

@@ -80,7 +80,8 @@ impl InterpModel {
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
         let (avoid_keys, avoid_ints) = self.moved_sym_keys_and_ints(sym_keys, sym_ints);
-        let res = tlx_sema::optimize::sequential_projection_with_spec_avoiding_keys(
+        let mut standalone_derived: Option<tlx_sema::optimize::FieldProjection> = None;
+        if let Some(res) = tlx_sema::optimize::sequential_projection_with_spec_avoiding_keys(
             &self.ip.prog,
             cfg,
             &self.init,
@@ -88,17 +89,29 @@ impl InterpModel {
             spec,
             &avoid_keys,
             &avoid_ints,
-        )?;
-        let full = mode == ProjectionMode::FullOptimize;
-        let (mut rule, mut projection) = self.gate_sequential_projection(res, &next, spec, &avoid_keys, full)?;
-        if rule == "derived-state-projection" {
-            if let Some(fp) = self.prefer_merging_phase_field_over_derived(&next, spec, &avoid_keys, &avoid_ints, full) {
-                rule = "phase-field-projection";
-                projection = fp;
+        ) {
+            let full = mode == ProjectionMode::FullOptimize;
+            if let Some((rule, projection)) = self.gate_sequential_projection(res, &next, spec, &avoid_keys, full) {
+                if rule == "derived-state-projection" {
+                    if let Some(fp) = self.prefer_merging_phase_field_over_derived(&next, spec, &avoid_keys, &avoid_ints, full) {
+                        let fields = self.install_automatic_projection("phase-field-projection", fp, true);
+                        return Some(("phase-field-projection", fields));
+                    }
+                    standalone_derived = Some(projection);
+                } else {
+                    let fields = self.install_automatic_projection(rule, projection, true);
+                    return Some((rule, fields));
+                }
             }
         }
-        let fields = self.install_automatic_projection(rule, projection, true);
-        Some((rule, fields))
+        if let Some(res) = self.apply_confluence_avoiding_keys(&avoid_keys, true) {
+            return Some(res);
+        }
+        if let Some(projection) = standalone_derived {
+            let fields = self.install_automatic_projection("derived-state-projection", projection, true);
+            return Some(("derived-state-projection", fields));
+        }
+        None
     }
 
     /// Install certified `unobserved-state-projection` alone over an active
@@ -145,7 +158,7 @@ impl InterpModel {
         }
         let declared: Vec<tlx_sema::optimize::SymGroup> =
             self.symmetry_factors()?.into_iter().map(super::super::autosym::sym_group_from_atoms).collect::<Option<_>>()?;
-        if !declared.iter().all(|factor| combined.contains(factor)) {
+        if !declared.iter().all(|factor| combined.iter().any(|g| g.kind == factor.kind && g.keys == factor.keys)) {
             return None;
         }
         let c = self.with_sym_cert_inputs(true, |next, spec, oracle| {

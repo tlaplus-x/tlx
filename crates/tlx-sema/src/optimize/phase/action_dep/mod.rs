@@ -57,8 +57,13 @@ pub(in crate::optimize::phase) fn normalize_actions(
     Some(out)
 }
 
-pub(in crate::optimize::phase) use effects::{analyze_action_footprint, record_expr_reads, ActionFootprint, SlotEffect};
-pub(in crate::optimize::phase) use guards::MAX_QUANT_UNROLL;
+pub(in crate::optimize::phase) use effects::{
+    analyze_action_footprint, record_action_reads_with_leaf_hook, record_expr_reads, record_expr_reads_scoped, ActionFootprint, SlotEffect,
+};
+pub(in crate::optimize::phase) use guards::{
+    action_expr_stutter_accepts_total, is_total_guard_expr_with_locals, GuardRestrictionSet, MAX_QUANT_UNROLL,
+};
+pub(in crate::optimize::phase) use monotone::{extract_static_set_union_added, is_proved_set_expr};
 pub(in crate::optimize::phase) use slots::{SlotLayout, SlotLayoutConfig, SlotRef, SlotStep, SlotTree};
 
 // Stage-2 shared `action_dep` API surface (consumed by upcoming mover and

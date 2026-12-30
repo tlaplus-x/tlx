@@ -278,6 +278,12 @@ that application:
      comparison (`ThresholdCounterCertificate`), keeping concrete un-capped counter values in traces
      (forgetting a monotone counter no accepted predicate reads, `K = 0`, and composing with
      automatic equivariant symmetry as `ThresholdSymCertificate` over one shared source model).
+   - *Well-founded tau-confluence and right-mover prioritization:* [prioritizes deterministic
+     confluent and right-moving](proofs/confluence/README.md) `Next` disjuncts over unconstrained
+     and constrained safety models (`ConfluenceCertificate`, `ConfluenceSymCertificate`),
+     supporting 1D/2D/3D flattened slots, associative-commutative `SetUnion` writes with
+     upward-monotone set guards and anti-monotone set invariants, and composing with full-product,
+     subgroup, declared `.cfg` `SYMMETRY`, and sort-separated `Int` scalarset symmetry.
    - *Zero-regress sweep-line progress measures:* [synthesizes and certifies](proofs/sweepline/README.md)
      monotonic non-negative progress measures (`SweepLineCertificate`, over scalar counters, record
      fields, 1D/2D map sums, append-only set cardinalities, and growing function/bag domain

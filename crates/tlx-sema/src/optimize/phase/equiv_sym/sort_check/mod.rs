@@ -12,7 +12,7 @@ mod eval;
 use std::collections::BTreeMap;
 
 use super::const_eval::ConstVal;
-use super::ir::{FormId, RuleIr};
+use super::ir::{ExprId, FormId, RuleIr, SetPredId};
 use super::lower::LowerCtx;
 use super::output::SafetyFormIds;
 use super::{AtomKey, GroupInfo, GroupMask};
@@ -626,7 +626,6 @@ fn build_sort_check_inputs(groups: &[GroupInfo], atoms: &[AtomKey], consts: Opti
 /// Validate a single `FormId` directly on the shared [`RuleIr`] arena under a
 /// head-first De Bruijn local sort environment (matching Lean 4's
 /// `checkFormSort`, where `env_head_first[0]` is `LocalVar(0)`).
-#[allow(dead_code)] // Shared sort-check entrypoint under caller-supplied local environments; exercised by `sort_check::tests`
 pub(in crate::optimize::phase) fn check_form_sort(
     ir: &RuleIr,
     groups: &[GroupInfo],
@@ -641,6 +640,44 @@ pub(in crate::optimize::phase) fn check_form_sort(
     };
     let ctx = eval::SortCheckCtx { ir, group_is_int: &group_is_int, atoms, var_sorts, const_sorts: &const_sorts };
     ctx.check_form_id_with_env(root, env_head_first)
+}
+
+/// Validate a single `ExprId` directly on the shared [`RuleIr`] arena under a
+/// head-first De Bruijn local sort environment (matching Lean 4's
+/// `checkExprSortRec` returning `some ty` with `!ty.isTop`).
+pub(in crate::optimize::phase) fn check_expr_sort(
+    ir: &RuleIr,
+    groups: &[GroupInfo],
+    atoms: &[AtomKey],
+    var_sorts: &[SortTy],
+    consts: Option<&[ConstVal]>,
+    env_head_first: &[SortTy],
+    root: ExprId,
+) -> bool {
+    let Some((group_is_int, const_sorts)) = build_sort_check_inputs(groups, atoms, consts) else {
+        return false;
+    };
+    let ctx = eval::SortCheckCtx { ir, group_is_int: &group_is_int, atoms, var_sorts, const_sorts: &const_sorts };
+    ctx.check_expr_id_with_env(root, env_head_first)
+}
+
+/// Validate a single `SetPredId` directly on the shared [`RuleIr`] arena under a
+/// head-first De Bruijn local sort environment (matching Lean 4's
+/// `checkSetPredSortRec` returning `some ty` with `!ty.isTop`).
+pub(in crate::optimize::phase) fn check_set_pred_sort(
+    ir: &RuleIr,
+    groups: &[GroupInfo],
+    atoms: &[AtomKey],
+    var_sorts: &[SortTy],
+    consts: Option<&[ConstVal]>,
+    env_head_first: &[SortTy],
+    root: SetPredId,
+) -> bool {
+    let Some((group_is_int, const_sorts)) = build_sort_check_inputs(groups, atoms, consts) else {
+        return false;
+    };
+    let ctx = eval::SortCheckCtx { ir, group_is_int: &group_is_int, atoms, var_sorts, const_sorts: &const_sorts };
+    ctx.check_set_pred_id_with_env(root, env_head_first)
 }
 
 /// Validate `checkModelSorts` (or `checkSubgroupModelSorts` when `consts` is `Some`)

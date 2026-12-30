@@ -57,8 +57,8 @@ negative mutation checks are explicit.
 | Phase-dependent fields | `FieldCertificate.lean`: finite control phases over records, fixed-domain maps of records, scalar phase variables with scalar companions, or fixed-domain phase maps with parallel companion maps; whole-record/`EXCEPT`/singleton-`FnConstruct` transfers; phase-indexed observations (`observed : P → F → Bool`), per-slot monomorphic sentinels, kernel-checked (`decide`) liveness tables, and constrained action checks over both endpoints | Class-A merge-witnessed subset enabled in default mode (disabled by `-noproject`); full rule under `-optimize` |
 | Threshold counters | `ThresholdCounterCertificate.lean`: one or more monotone/resettable scalar natural counters or fixed-domain per-actor counter maps `[Actor -> Nat]` saturated in `VIEW` at `min(n_i, cap_i)` alongside arbitrary retained TLA+ state, with constrained state checks and counter-independent action checks | Statically `i32`-bounded subset enabled in default mode (disabled by `-noproject`); mathematical-integer saturation under `-optimize` |
 | Message-count projection | `MessageCountCertificate.lean` (over `FiniteBagPrelude.lean`, `PipelineCertificate.lean`, `TemporalLogic.lean`, and `TemporalProjection.lean`): standalone Konnov–Widder sender-anonymous bucket-count projection for a subset-monotone scalar (`SUBSET Elem`) or indexed (`[Idx -> SUBSET Elem]`) buffer `R ⊆ B` over flat records or direct-arity flat tuples (`MAX_ELEM_FIELDS = 16`, `MAX_TAG_FIELDS = 4`, `MAX_TAG_DOMAIN_SIZE = 64`, `|D_U| >= 2`), covering safety, constrained safety (`CONSTRAINT`, `ACTION_CONSTRAINT`, `[][A]_sub`), deadlocks, and `WF`/`SF` fair temporal liveness with 2-round periodic concrete lasso lifting (`reduced_lasso_lifts`) | Class-A merge-witnessed `message-count-projection` enabled in default mode (disabled by `-noproject`) and under `-optimize` for standalone (non-symmetry) checking; when automatic symmetry is also eligible, `autosym` races standalone `message-count-projection` against certified symmetry on its bounded probe (no symmetry composition yet) |
-| Well-founded tau-confluence prioritization | `ConfluenceCertificate.lean`: deterministic top-level `Next` disjuncts (`tau`) that preserve checked invariants, commute with every sibling disjunct (leading mutually exclusive phase guards or disjoint phase/data/nat slot footprints), and strictly decrease a well-founded finite phase-rank or direct/bounded natural-counter measure; evaluated first with remaining disjuncts skipped once a `tau` fires | Enabled in default mode for unconstrained safety (disabled by `-noproject`) and under `-optimize` |
-| Composed tau-confluence × symmetry | `ConfluenceSymCertificate.lean` (`GeneratedConfluenceSymmetry`): lifts well-founded tau-confluence prioritization onto equivariant full-product and constant-stabilizing subgroup orbit quotients (`EquivRule.OrbitQuotient`), proving orbit-level confluence preservation, invariant/observation preservation, counterexample lifting, and composed `ConfluenceSymmetry` certificates over one shared `SlotModel` | Enabled in default mode (disabled by `-noproject`) and under `-optimize` for unconstrained safety models with an eligible symmetry group (a full product or constant-stabilizing subgroup of model-value or opaque-string sorts); direct composition applies only when the joint `GeneratedConfluenceSymmetry` certificate succeeds, otherwise `autosym` races tau-confluence against standalone certified symmetry on its bounded probe (symmetry wins ties and inconclusive probes) |
+| Well-founded tau-confluence prioritization | `ConfluenceCertificate.lean`: deterministic top-level `Next` disjuncts (`tau`) over unconstrained (`System State`) and constrained (`ConstrainedSystem State`) safety models with multi-dimensional flattened `SlotTree` Phase/Data/Nat/Set slots (1D/2D/3D maps and fixed-schema records) that preserve checked invariants (including anti-monotone set invariants under `SetUnion`), state `CONSTRAINT`s, and stutter-accepting `ACTION_CONSTRAINT` / `[][A]_sub` action properties (preserving boundary-check semantics on un-admitted successors), commute with every sibling disjunct (via generalized `guardPhaseAllow` / `guardNatLo` / `guardNatHi` mutual exclusion, disjoint slot footprints, or one-sided right-mover `SetUnion` writes against upward-monotone `MonoGuard` set reads and hoisted non-tau existential witnesses), and strictly decrease a well-founded finite phase-rank or direct/bounded natural-counter measure; evaluated first with remaining disjuncts skipped once a `tau` fires | Enabled in default mode for unconstrained and constrained safety (disabled by `-noproject`) and under `-optimize` |
+| Composed tau-confluence × symmetry | `ConfluenceSymCertificate.lean` (`GeneratedConfluenceSymmetry`): lifts well-founded tau-confluence prioritization onto equivariant full-product, declared `.cfg` `SYMMETRY`, and constant-stabilizing subgroup orbit quotients (`EquivRule.OrbitQuotient`) over both `System` and `ConstrainedSystem`, supporting recursive 2D/3D `VarLayout` maps/records, `SetUnion` + `SymMonoGuard`, anti-monotone set invariants, and sort-separated `SymGroupKind::Int` scalarsets (`sorts_valid`), proving orbit-level confluence preservation, invariant/constraint/observation preservation, boundary-check counterexample lifting, and composed `ConfluenceSymmetry` certificates over one shared `SlotModel` | Enabled in default mode (disabled by `-noproject`) and under `-optimize` for unconstrained and constrained safety models with an eligible automatic or declared `.cfg` symmetry group (full product, declared `Permutations(...)`, or constant-stabilizing subgroup over `Model`, `Str`, or sort-separated `Int` scalarsets); direct composition applies only when the joint `GeneratedConfluenceSymmetry` certificate succeeds (declared `.cfg` `SYMMETRY` fails closed to verbatim declared search if uncertified; otherwise `autosym` races tau-confluence against standalone certified symmetry on its bounded probe, where symmetry wins ties and inconclusive probes) |
 | Zero-regress sweep-line progress measure | `SweepLineCertificate.lean`: inductive non-negativity (`valid`), per-action algebraic monotonicity (`NatOp` `+ d` / `+ nonneg` / guarded `>=`, `SetOp` `\cup`, `DomOp` function/bag domain growth via `@@` / `DOMAIN v \cup S` / `(+)` / `BagUnion`), clamped additive progress `min(2^32 - 1, sum m_j(s))`, stratum-closed unreachability (`stratum_closed_unreachable`, `admitted_stratum_closed_unreachable`), and generator permutation invariance (`progress_orbit_invariant`) over scalars, record fields, fixed-key/1D/2D maps, map-of-record fields, sets, and finite functions/bags | Enabled as an orthogonal `-optimize` stage (disabled by `-noproject` or `-tlc`) once a bounded BFS witness confirms `>= 2` reachable strata; composes with certified symmetry and state projections whose `VIEW` factors every selected progress component |
 | Automatic equivariant symmetry | `EquivSymCertificate.lean` (plus `PartialEval.lean` + `PartialEquivSymCertificate.lean` for error-equivariant `PartialModel`): disjoint products of full groups (2–7 model values, opaque strings, or sort-separated position-typed `Int` scalarsets each, product order `<= 5040`) over closed recursive finite values and keyed state (fixed/mixed maps, scalar/optional key slots, key sets, key-valued/nested maps, single- and multi-key records, bounded sequences/tuples, sets, comprehensions, `KSubset`, fixed-atom stratified `k`-subset constants, `IsInjective`, standard `Bags` multisets `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll` plus pure `BagsExt` helpers, commutative-associative finite folds `FoldSet`/`FoldFunction`/`FoldFunctionOnSet`/`MapThenFoldSet`/`FoldBag`/recursive `CHOOSE` `+`/`*`/`\cup`/`\cap` folds, index-ordered sequence folds `FoldSeq`/`FoldLeft`/`FoldRight`/`FoldLeftDomain`/`FoldRightDomain`, and error-equivariant key-free `CHOOSE`/pointer-chasing `IterRec` via `PartialModel` with `error_preserved` and `error_reachable_preserved`) | Enabled in default mode when no non-fold `CHOOSE` over keys is used; delegates `CHOOSE`-bearing models to the choice certificates below |
 | Automatic choice-irrelevant symmetry | `ChooseSymCertificate.lean`: disjoint products of full groups (model values or opaque strings) with unique-witness key `CHOOSE`, uniform/constant projected-value `CHOOSE`, and recursive `CHOOSE` integer set-sum folds (`chooseFoldAdd`) | Enabled in default mode when `CHOOSE` is used within this certified subset |
@@ -1090,47 +1090,77 @@ an external specification before adding shared abstractions.
 
 ## Well-founded tau-confluence action prioritization
 
-When a specification has deterministic local staging or countdown actions (`tau`) that commute with
-sibling `Next` disjuncts, `tlx check -optimize` can reduce explored interleavings without changing
-state fingerprints (`crates/tlx-sema/src/optimize/phase/confluence/`). Unlike state projections,
-tau-confluence prioritization restricts the transition relation `nextRed` directly: certified `tau`
-actions are reordered to leading action indices `0..tau_action_count`, and whenever a prioritized
-`tau` action yields its unique successor on a state `s`, remaining `Next` disjuncts are skipped on
-`s` identically in `-interp`, `-compile`, and value-store GC loops (`Model::prioritized_action_count`).
+When a specification has deterministic local staging, countdown, 2D single-writer, or monotone
+set-accumulation right-mover actions (`tau`) that commute with sibling `Next` disjuncts, `tlx`
+(default mode unless `-noproject` is passed, and `-optimize`) can reduce explored interleavings
+without changing state fingerprints (`crates/tlx-sema/src/optimize/phase/confluence/`). Unlike state
+projections, tau-confluence prioritization restricts the transition relation `nextRed` directly:
+certified `tau` actions are reordered to leading action indices `0..tau_action_count`, and whenever a
+prioritized `tau` action yields its unique successor on a state `s`, remaining `Next` disjuncts are
+skipped on `s` identically in `-interp`, `-compile`, and value-store GC loops
+(`Model::prioritized_action_count`).
 
+- **Multi-dimensional slots, `SetUnion`, and one-sided right-movers:** consumes
+  `phase/action_dep`'s shared `SlotLayout` (`SlotTree`) to flatten finite 1D/2D/3D nested maps and
+  fixed-schema records into leaf `Phase`, `Data`, `Nat`, and `Set` slots (`SCount`). Alongside
+  symmetric disjointness and generalized leading mutual-exclusion guards (`guardPhaseAllow` for
+  `PhaseEq`/`PhaseNe`/`PhaseIn`, and `guardNatLo`/`guardNatHi` for `NatCmp`), `Set` slots classify
+  updates as `keep` / `union` (`SetUnion`) / `other`: associative-commutative `SetUnion` writes
+  commute with each other and right-commute one-sidedly with sibling upward-monotone set guards
+  (`MonoGuard` / `SymMonoGuard`: `x \in S`, `\E x \in S : P(x)`, `T \subseteq S`,
+  `Cardinality({x \in S : P(x)}) >= k`, `\land`, `\lor`, plus hoisted non-tau existential witnesses
+  `ActWitness`). Anti-monotone set invariants (`S \in SUBSET T`, `S \subseteq T`,
+  `\A x \in S : P(x)`, `x \notin S`, `S = {}`) are tracked via `antiMonoObsSet` so backward safety
+  (`safe u -> safe s`) holds across `SetUnion` steps without requiring invariance of the set slot.
 - **Certificate (`ConfluenceCertificate.lean`):** proves `confluence_safety_iff`,
   `confluence_specification_iff`, `confluence_counterexample_lifts`, and `confluence_deadlock_iff`
-  directly over `System State` (`Rules.lean`). Separation of `tauAll` (union of certified `tau`
-  actions) from `tauPrio` (least-index enabled `tau`) lets well-founded normalization terminate at
-  a `tauPrio` normal form and close 1-step diamonds cleanly without circular premises. Each lowered
-  `SlotModel` discharges `guardReadsOk`, `tauNatConsistent`, `allCommute`, `allMeasureDecrease`, and
-  `allObsPreserved` in Lean's kernel via `by decide`.
+  over `System State`, and lifts the same theory to `ConstrainedSystem State` (`Rules.lean`) via
+  `ConstrainedConfluenceCert`, proving `constrained_optimization_correct`,
+  `constrained_init_counterexample_lifts`, `constrained_step_counterexample_lifts`, and
+  `admitted_deadlock_preserved`. `ConstrainedConfluenceCert` preserves `tlx-runtime`'s exact
+  boundary-check semantics (`ConstrainedSafe` checks `safe t /\ actionSafe s t` on every successor
+  `t` of an `AdmittedReachable` state `s`, even when `~constraint t` or `~actionConstraint s t`) by
+  requiring `tau_constraint_iff` (tau actions never cross `CONSTRAINT`), `tau_actionConstraint`,
+  `tau_actionSafe`, and `tau_safe_bwd`. Separation of `tauAll` from `tauPrio` (least-index enabled
+  `tau`) lets well-founded normalization terminate at a `tauPrio` normal form and close 1-step
+  diamonds cleanly without circular premises. Each lowered `SlotModel` discharges `guardReadsOk`,
+  `tauNatConsistent`, `allCommute`, `allMeasureDecrease`, `allObsPreserved`, `allConsPreserved`,
+  `allActConsPreserved`, and `allActSafePreserved` in Lean's kernel via `by decide`.
 - **Composed certificate (`ConfluenceSymCertificate.lean`, `GeneratedConfluenceSymmetry`):**
-  when the joint certificate succeeds, lifts the same well-founded tau-confluence proof onto
-  equivariant full-product and constant-stabilizing subgroup orbit quotients
-  (`EquivRule.OrbitQuotient`), discharging orbit-level confluence preservation and
-  invariant/observation preservation over one shared `SlotModel`.
+  when the joint certificate succeeds, lifts both unconstrained and constrained well-founded
+  tau-confluence onto equivariant full-product, declared `.cfg` `SYMMETRY`, and constant-stabilizing
+  subgroup orbit quotients (`EquivRule.OrbitQuotient`) with recursive 2D/3D `VarLayout` maps/records,
+  `SetUnion` + `SymMonoGuard`, anti-monotone set invariants, and sort-separated `SymGroupKind::Int`
+  scalarsets (`theorem sorts_valid : checkConfluenceSymModelSorts ... = true := by decide`),
+  discharging `symmetry_constrained_certificate`, `constrained_certificate`,
+  `constrained_optimization_correct`, and `orbit_key_equivalent` over one shared `SlotModel`.
 - **Evidence:** see [proofs/confluence/README.md](../proofs/confluence/README.md) for the tracked
-  `StagedPipeline.tla` example and the unchanged upstream `SlushProtocol/Slush.tla`
-  (`SlushSmall.cfg`) release benchmark (1,621,541 -> 1,026,459 generated, 274,678 -> 255,302
-  distinct, 1.44x compiled / 1.52x interpreted single-worker speedup).
-- **Refusals & TCB:** fails closed on `CONSTRAINT`, `ACTION_CONSTRAINT`, implied-init or
-  `[][A]_sub` `PROPERTY`, temporal/liveness properties, `VIEW`, `SYMMETRY`, `ALIAS`,
-  `POSTCONDITION`, `_POSSIBLE`, `-tlc`, nondeterministic `tau` actions, cyclic measures,
-  invariant-distinguishing `tau` transitions, and sibling mutex guards preceded by non-total
-  conjuncts (so runtime evaluation errors in skipped siblings are never hidden). Eligible symmetry
-  groups for direct composition are full products and constant-stabilizing subgroups of
-  model-value or opaque-string sorts (`Int` scalarsets and fresh-slot allocator/`CHOOSE`
-  orbit-simulation groups are outside that subset). Eligibility alone does not install a joint
-  reduction: `ConfluenceSymCertificate.lean` (`GeneratedConfluenceSymmetry`) composes directly only
-  when the joint certificate succeeds (normalization recovers exactly the installed leading tau
-  actions, every moved sort is used in lowering, and the composed obligations pass). If the joint
-  certificate declines while standalone certified symmetry still succeeds, `autosym` compares the
-  tau-confluence graph against the symmetry-only graph on its bounded probe (`1,024` states, depth
-  `8`, `20,000` edges, `20 ms`) and keeps the symmetry-only graph unless the projection probe is
-  strictly smaller (symmetry wins ties and inconclusive probes). HIR lowering, domain and
-  inductive non-negativity analysis, leading-guard extraction, runtime prioritized dispatch, and
-  offline Lean checking remain in the TCB.
+  `StagedPipeline.tla` (`577 -> 43` standalone / `25` composed generated states via `Prep` + `Drain`),
+  `ConstrainedSetClock.tla` (constrained 2D channels + `SetUnion` + declared `.cfg` `SYMMETRY` /
+  `SymGroupKind::Int`, `5,809 -> 55` generated, `1,331 -> 34` distinct states), and the unchanged
+  upstream `SlushProtocol/Slush.tla` (`SlushSmall.cfg`) release benchmark (1,621,541 -> 1,026,459
+  generated, 274,678 -> 255,302 distinct, 1.44x compiled / 1.52x interpreted single-worker speedup).
+- **Refusals & TCB:** fails closed on non-reflexive `ACTION_CONSTRAINT` or `AngleAction` (`<<A>>_v`),
+  temporal/liveness properties, non-identity `VIEW`, `ALIAS`, `POSTCONDITION`, `_POSSIBLE`, `-tlc`,
+  nondeterministic `tau` actions, cyclic measures, `tau` actions that cross `CONSTRAINT` or
+  distinguish checked invariants/action constraints/action properties, non-monotone sibling reads of
+  `SetUnion`-updated set slots, and sibling mutex guards preceded by non-total conjuncts (so runtime
+  evaluation errors in skipped siblings are never hidden). Eligible symmetry groups for direct
+  composition are full products, declared `.cfg` `SYMMETRY` groups, and constant-stabilizing
+  subgroups of `Model`, opaque `Str`, or sort-separated `Int` scalarsets (fresh-slot allocator /
+  `CHOOSE` orbit-simulation groups remain outside that subset). Eligibility alone does not install a
+  joint reduction: `ConfluenceSymCertificate.lean` (`GeneratedConfluenceSymmetry`) composes directly
+  only when the joint certificate succeeds (normalization recovers exactly the installed leading tau
+  actions, every moved sort is used in lowering, sort-separation passes for `Int` groups, and all
+  composed obligations pass). Under an active declared `.cfg` `SYMMETRY`, failing joint
+  certification reverts cleanly to verbatim declared search (never leaving an uncertified
+  prioritization installed over `SYMMETRY`). For automatic symmetry, if the joint certificate
+  declines while standalone certified symmetry still succeeds, `autosym` compares the tau-confluence
+  graph against the symmetry-only graph on its bounded probe (`1,024` states, depth `8`, `20,000`
+  edges, `20 ms`) and keeps the symmetry-only graph unless the projection probe is strictly smaller
+  (symmetry wins ties and inconclusive probes). HIR lowering, domain and inductive non-negativity
+  analysis, leading-guard extraction, runtime prioritized dispatch, and offline Lean checking remain
+  in the TCB.
 
 ## Zero-regress sweep-line progress measures
 

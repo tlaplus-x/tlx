@@ -321,11 +321,11 @@ fn is_at_add_sub(ctx: EvalCtx<'_>, rhs: &Expr, aliases: &BTreeMap<LocalId, Atom>
 }
 
 /// Returns `Some((is_inc, delta))` if `rhs` is `slot + delta` (`is_inc = true`)
-/// or `slot - delta` (`is_inc = false`) with constant `delta in 1..=i32::MAX`.
-pub(in crate::optimize::phase) fn is_scalar_add_sub(
+/// or `slot - delta` (`is_inc = false`) with constant `delta in 1..=i32::MAX`,
+/// matching the target slot via `matches_slot`.
+pub(in crate::optimize::phase) fn is_scalar_add_sub_matching(
     ctx: EvalCtx<'_>,
-    v: VarId,
-    key: Option<&Atom>,
+    matches_slot: impl Fn(&Expr) -> bool,
     rhs: &Expr,
     aliases: &BTreeMap<LocalId, Atom>,
 ) -> Option<(bool, u32)> {
@@ -340,23 +340,34 @@ pub(in crate::optimize::phase) fn is_scalar_add_sub(
         let Atom::Num(d) = eval_const_atom(ctx, e, aliases)? else { return None };
         (d >= 1 && d <= i128::from(i32::MAX)).then_some(d as u32)
     };
-    if matches_slot_expr(ctx, &args[0], v, key, aliases) {
+    if matches_slot(&args[0]) {
         let d = check_delta(&args[1])?;
         return Some((*op == B::Plus, d));
     }
-    if *op == B::Plus && matches_slot_expr(ctx, &args[1], v, key, aliases) {
+    if *op == B::Plus && matches_slot(&args[1]) {
         let d = check_delta(&args[0])?;
         return Some((true, d));
     }
     None
 }
 
-/// Checks whether any top-level guard proves `slot >= delta` (assuming
-/// `slot >= 0` already holds inductively).
-pub(in crate::optimize::phase) fn guards_imply_ge(
+/// Returns `Some((is_inc, delta))` if `rhs` is `slot + delta` (`is_inc = true`)
+/// or `slot - delta` (`is_inc = false`) with constant `delta in 1..=i32::MAX`.
+pub(in crate::optimize::phase) fn is_scalar_add_sub(
     ctx: EvalCtx<'_>,
-    vid: VarId,
+    v: VarId,
     key: Option<&Atom>,
+    rhs: &Expr,
+    aliases: &BTreeMap<LocalId, Atom>,
+) -> Option<(bool, u32)> {
+    is_scalar_add_sub_matching(ctx, |e| matches_slot_expr(ctx, e, v, key, aliases), rhs, aliases)
+}
+
+/// Checks whether any top-level guard proves `slot >= delta` (assuming
+/// `slot >= 0` already holds inductively), matching `slot` via `matches_slot`.
+pub(in crate::optimize::phase) fn guards_imply_ge_matching(
+    ctx: EvalCtx<'_>,
+    matches_slot: impl Fn(&Expr) -> bool,
     delta: u32,
     guards: &[&Expr],
     aliases: &BTreeMap<LocalId, Atom>,
@@ -368,8 +379,8 @@ pub(in crate::optimize::phase) fn guards_imply_ge(
         if args.len() != 2 {
             continue;
         }
-        let is_slot_0 = matches_slot_expr(ctx, &args[0], vid, key, aliases);
-        let is_slot_1 = matches_slot_expr(ctx, &args[1], vid, key, aliases);
+        let is_slot_0 = matches_slot(&args[0]);
+        let is_slot_1 = matches_slot(&args[1]);
         match op {
             B::Ge if is_slot_0 => {
                 if let Some(Atom::Num(c)) = eval_const_atom(ctx, &args[1], aliases) {
@@ -411,12 +422,24 @@ pub(in crate::optimize::phase) fn guards_imply_ge(
     false
 }
 
-/// Checks whether any top-level guard proves `slot + delta <= B` for some
-/// constant `B <= i32::MAX`.
-pub(in crate::optimize::phase) fn guards_imply_upper_bound(
+/// Checks whether any top-level guard proves `slot >= delta` (assuming
+/// `slot >= 0` already holds inductively).
+pub(in crate::optimize::phase) fn guards_imply_ge(
     ctx: EvalCtx<'_>,
     vid: VarId,
     key: Option<&Atom>,
+    delta: u32,
+    guards: &[&Expr],
+    aliases: &BTreeMap<LocalId, Atom>,
+) -> bool {
+    guards_imply_ge_matching(ctx, |e| matches_slot_expr(ctx, e, vid, key, aliases), delta, guards, aliases)
+}
+
+/// Checks whether any top-level guard proves `slot + delta <= B` for some
+/// constant `B <= i32::MAX`, matching `slot` via `matches_slot`.
+pub(in crate::optimize::phase) fn guards_imply_upper_bound_matching(
+    ctx: EvalCtx<'_>,
+    matches_slot: impl Fn(&Expr) -> bool,
     delta: u32,
     guards: &[&Expr],
     aliases: &BTreeMap<LocalId, Atom>,
@@ -430,8 +453,8 @@ pub(in crate::optimize::phase) fn guards_imply_upper_bound(
         if args.len() != 2 {
             continue;
         }
-        let is_slot_0 = matches_slot_expr(ctx, &args[0], vid, key, aliases);
-        let is_slot_1 = matches_slot_expr(ctx, &args[1], vid, key, aliases);
+        let is_slot_0 = matches_slot(&args[0]);
+        let is_slot_1 = matches_slot(&args[1]);
         let candidate = match op {
             B::Lt if is_slot_0 => eval_const_atom(ctx, &args[1], aliases).and_then(|a| match a {
                 Atom::Num(c) if c >= 1 && c - 1 + delta <= max_i32 => Some((c - 1 + delta) as u32),

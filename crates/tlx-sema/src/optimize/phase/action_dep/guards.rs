@@ -9,7 +9,7 @@ use crate::builtins::Builtin as B;
 use crate::hir::*;
 
 use super::super::domain::{atoms_mutually_comparable, Atom, Domain};
-use super::super::{eval_const_atom, eval_const_exact_set, is_short_circuit_hoist_barrier, unwrap_tlc_eval, EvalCtx};
+use super::super::{eval_const_atom, eval_const_exact_set, unwrap_tlc_eval, EvalCtx};
 use super::effects::{ActionFootprint, SlotEffect};
 use super::slots::{SlotLayout, SlotRef};
 
@@ -424,7 +424,7 @@ fn match_membership_guard(
             if let ExprKind::Record(fields) = &*lhs.kind {
                 if let Some((_, val)) = fields.iter().find(|(k, _)| k.as_ref() == "type") {
                     if let Some(tag) = eval_const_atom(ctx, val, aliases) {
-                        if let Some(rec_dom) = value_expr_domain_if_total(ctx, layout, lhs, aliases, 0) {
+                        if let Some(rec_dom) = value_expr_domain_if_total(ctx, layout, lhs, aliases, &BTreeMap::new(), false, 0) {
                             if set_slot_record_comparable(layout, s, &rec_dom) {
                                 return Some((GuardAtom::SetMemTag { slot: s, tag }, false));
                             }
@@ -564,38 +564,141 @@ fn record_type_field_comparable(fs: &BTreeMap<Arc<str>, Domain>, tag: &Atom) -> 
 
 /// Infer a conservative [`Domain`] for `e` ONLY when evaluating `e` is proved
 /// guaranteed total on every reachable state (no partial ops such as `Head`,
-/// `Div`, `Mod`, dynamic indexing, or overflowing arithmetic).
+/// `Tail`, `Div`, `Mod`, dynamic indexing, missing record fields, or checked
+/// `i32` arithmetic that may overflow).
+///
+/// When `allow_prime_as_stutter` is `true`, evaluates `e` on a stuttering pair
+/// `(s, s)` where primed subexpressions `(x)'` denote the same reachable value
+/// as `x` in `s`.
 fn value_expr_domain_if_total(
     ctx: EvalCtx<'_>,
     layout: &SlotLayout,
     e: &Expr,
     aliases: &BTreeMap<LocalId, Atom>,
+    local_doms: &BTreeMap<LocalId, Domain>,
+    allow_prime_as_stutter: bool,
     depth: usize,
 ) -> Option<Domain> {
     if depth >= 16 {
         return None;
     }
     let e = unwrap_tlc_eval(e);
+    if allow_prime_as_stutter {
+        if let ExprKind::Builtin { op: B::Prime, args } = &*e.kind {
+            if args.len() == 1 {
+                return value_expr_domain_if_total(ctx, layout, &args[0], aliases, local_doms, true, depth + 1);
+            }
+        }
+    }
     if let Some(a) = eval_const_atom(ctx, e, aliases) {
         return Some(Domain::Atoms(BTreeSet::from([a])));
     }
-    if let Some(slot) = layout.resolve_leaf_slot(ctx, e, aliases) {
-        return match slot {
-            SlotRef::Phase(p) => Some(Domain::Atoms(layout.phase_domains[p].iter().cloned().collect())),
-            SlotRef::Nat(_) => Some(Domain::Integer(0)),
-            SlotRef::Set(s) => layout.set_domains.get(s).cloned(),
-            SlotRef::Data(_) => None,
-        };
-    }
-    if let ExprKind::Record(fields) = &*e.kind {
-        let mut map = BTreeMap::new();
-        for (k, v) in fields {
-            let dom = value_expr_domain_if_total(ctx, layout, v, aliases, depth + 1)?;
-            map.insert(k.clone(), dom);
+    if let ExprKind::Local(l) = &*e.kind {
+        if !aliases.contains_key(l) {
+            return local_doms.get(l).cloned().filter(|d| !matches!(d, Domain::Top));
         }
-        return Some(Domain::Record(map));
     }
-    None
+    if let Some(slot) = layout.resolve_leaf_slot(ctx, e, aliases) {
+        match slot {
+            SlotRef::Phase(p) => return Some(Domain::Atoms(layout.phase_domains[p].iter().cloned().collect())),
+            SlotRef::Nat(_) => return Some(Domain::Integer(0)),
+            SlotRef::Set(s) => return layout.set_domains.get(s).cloned(),
+            SlotRef::Data(_) => {}
+        }
+    }
+    match &*e.kind {
+        ExprKind::Var(vid) => ctx.domains.vars.get(vid.idx()).cloned().filter(|d| !matches!(d, Domain::Top)),
+        ExprKind::Record(fields) => {
+            let mut map = BTreeMap::new();
+            for (k, v) in fields {
+                let dom = value_expr_domain_if_total(ctx, layout, v, aliases, local_doms, allow_prime_as_stutter, depth + 1)?;
+                map.insert(k.clone(), dom);
+            }
+            Some(Domain::Record(map))
+        }
+        ExprKind::Field { record, field } => {
+            let rec_dom = value_expr_domain_if_total(ctx, layout, record, aliases, local_doms, allow_prime_as_stutter, depth + 1)?;
+            match rec_dom {
+                Domain::Bottom => Some(Domain::Bottom),
+                Domain::Record(fs) => fs.get(field).cloned().filter(|d| !matches!(d, Domain::Top)),
+                Domain::Records(rs) if !rs.is_empty() => {
+                    let mut acc = Domain::Bottom;
+                    for fs in &rs {
+                        let fdom = fs.get(field)?;
+                        acc = acc.join(fdom);
+                    }
+                    (!matches!(acc, Domain::Top)).then_some(acc)
+                }
+                _ => None,
+            }
+        }
+        ExprKind::FnApp { func, args } if args.len() == 1 => {
+            let fdom = value_expr_domain_if_total(ctx, layout, func, aliases, local_doms, allow_prime_as_stutter, depth + 1)?;
+            let adom = value_expr_domain_if_total(ctx, layout, &args[0], aliases, local_doms, allow_prime_as_stutter, depth + 1)?;
+            fn_app_domain_if_total(&fdom, &adom)
+        }
+        ExprKind::Tuple(es) => {
+            let mut elem = Domain::Bottom;
+            for item in es {
+                let d = value_expr_domain_if_total(ctx, layout, item, aliases, local_doms, allow_prime_as_stutter, depth + 1)?;
+                elem = elem.join(&d);
+                if matches!(elem, Domain::Top) {
+                    return None;
+                }
+            }
+            Some(Domain::Seq(Box::new(elem)))
+        }
+        ExprKind::SetEnum(es) => {
+            let mut elem = Domain::Bottom;
+            for item in es {
+                let d = value_expr_domain_if_total(ctx, layout, item, aliases, local_doms, allow_prime_as_stutter, depth + 1)?;
+                if !domains_mutually_comparable(&elem, &d) {
+                    return None;
+                }
+                elem = elem.join(&d);
+            }
+            Some(Domain::Set(Box::new(elem)))
+        }
+        ExprKind::Builtin { op: B::Len, args } if args.len() == 1 => {
+            let arg_dom = value_expr_domain_if_total(ctx, layout, &args[0], aliases, local_doms, allow_prime_as_stutter, depth + 1)?;
+            matches!(arg_dom, Domain::Seq(_)).then_some(Domain::Integer(0))
+        }
+        _ => None,
+    }
+}
+
+fn fn_app_domain_if_total(fdom: &Domain, adom: &Domain) -> Option<Domain> {
+    let Domain::Atoms(ak) = adom else {
+        return matches!(fdom, Domain::Bottom).then_some(Domain::Bottom);
+    };
+    if ak.is_empty() {
+        return None;
+    }
+    match fdom {
+        Domain::Bottom => Some(Domain::Bottom),
+        Domain::Function(ks, range) if ak.is_subset(ks) && atoms_mutually_comparable(ks) && !matches!(range.as_ref(), Domain::Top) => {
+            Some((**range).clone())
+        }
+        Domain::Record(fs) => {
+            let mut acc = Domain::Bottom;
+            for a in ak {
+                let Atom::Str(k) = a else { return None };
+                acc = acc.join(fs.get(k)?);
+            }
+            (!matches!(acc, Domain::Top)).then_some(acc)
+        }
+        Domain::Records(rs) if !rs.is_empty() => {
+            let mut acc = Domain::Bottom;
+            for fs in rs {
+                for a in ak {
+                    let Atom::Str(k) = a else { return None };
+                    acc = acc.join(fs.get(k)?);
+                }
+            }
+            (!matches!(acc, Domain::Top)).then_some(acc)
+        }
+        _ => None,
+    }
 }
 
 fn set_slot_record_comparable(layout: &SlotLayout, slot: usize, rec_dom: &Domain) -> bool {
@@ -613,6 +716,7 @@ fn domains_mutually_comparable(a: &Domain, b: &Domain) -> bool {
             atoms_mutually_comparable(&u)
         }
         (Domain::Integer(_), x) | (x, Domain::Integer(_)) => x.integer_min().is_some(),
+        (Domain::Seq(ea), Domain::Seq(eb)) => domains_mutually_comparable(ea, eb),
         (Domain::Record(fa), Domain::Record(fb)) => {
             // In TLC, records with distinct field-name sets compare unequal
             // immediately without comparing field values.
@@ -621,9 +725,245 @@ fn domains_mutually_comparable(a: &Domain, b: &Domain) -> bool {
         (Domain::Record(fa), Domain::Records(rs)) | (Domain::Records(rs), Domain::Record(fa)) => {
             rs.iter().all(|fb| fa.keys().ne(fb.keys()) || fa.iter().all(|(k, va)| domains_mutually_comparable(va, &fb[k])))
         }
-        (Domain::Set(ea), Domain::Set(eb)) => domains_mutually_comparable(ea, eb),
+        (Domain::Records(ra), Domain::Records(rb)) => ra
+            .iter()
+            .all(|fa| rb.iter().all(|fb| fa.keys().ne(fb.keys()) || fa.iter().all(|(k, va)| domains_mutually_comparable(va, &fb[k])))),
+        (Domain::Function(ka, ra), Domain::Function(kb, rb)) => {
+            let u: BTreeSet<Atom> = ka.union(kb).cloned().collect();
+            atoms_mutually_comparable(&u) && (ka != kb || domains_mutually_comparable(ra, rb))
+        }
+        // Unproved-finite `Domain::Set` values can denote infinite/lazy sets
+        // (`Nat`, `SUBSET Nat`, lazy filters) whose equality comparison errors;
+        // finite materialized set comparisons are handled via `finite_set_elem_domain_if_total`.
         _ => false,
     }
+}
+
+/// Whether `eq_tlc(v, v)` is guaranteed total (never enumerates an infinite or
+/// lazy set/function) for every reachable concrete value `v` in `d`.
+fn domain_self_eq_total(d: &Domain) -> bool {
+    match d {
+        Domain::Bottom | Domain::Atoms(_) | Domain::Integer(_) => true,
+        Domain::Seq(elem) => domain_self_eq_total(elem),
+        Domain::Record(fs) => fs.values().all(domain_self_eq_total),
+        Domain::Records(rs) => !rs.is_empty() && rs.iter().all(|fs| fs.values().all(domain_self_eq_total)),
+        Domain::Function(ks, range) => atoms_mutually_comparable(ks) && domain_self_eq_total(range),
+        Domain::Set(_) | Domain::Mapping(_) | Domain::Top => false,
+    }
+}
+
+/// Return `Some(elem_dom)` ONLY when `e` is a provably finite materialized set
+/// expression (`SetEnum` or constant exact atom set, never an unproved-finite
+/// `Domain::Set` variable).
+fn finite_set_elem_domain_if_total(
+    ctx: EvalCtx<'_>,
+    layout: &SlotLayout,
+    e: &Expr,
+    aliases: &BTreeMap<LocalId, Atom>,
+    local_doms: &BTreeMap<LocalId, Domain>,
+    allow_prime_as_stutter: bool,
+) -> Option<Domain> {
+    let e = unwrap_tlc_eval(e);
+    let inner = if allow_prime_as_stutter { unwrap_prime(e) } else { e };
+    if let Some(set) = eval_const_exact_set(ctx, inner, aliases) {
+        return Some(if set.is_empty() { Domain::Bottom } else { Domain::Atoms(set) });
+    }
+    if matches!(&*inner.kind, ExprKind::SetEnum(_)) {
+        if let Some(Domain::Set(elem)) = value_expr_domain_if_total(ctx, layout, inner, aliases, local_doms, allow_prime_as_stutter, 0) {
+            return Some(*elem);
+        }
+    }
+    None
+}
+
+fn quant_bound_elem_domain(
+    ctx: EvalCtx<'_>,
+    layout: &SlotLayout,
+    set_expr: &Expr,
+    aliases: &BTreeMap<LocalId, Atom>,
+    local_doms: &BTreeMap<LocalId, Domain>,
+    allow_prime_as_stutter: bool,
+) -> Option<Domain> {
+    let e = unwrap_tlc_eval(set_expr);
+    let inner = if allow_prime_as_stutter { unwrap_prime(e) } else { e };
+    if let Some(set) = eval_const_exact_set(ctx, inner, aliases) {
+        return Some(if set.is_empty() { Domain::Bottom } else { Domain::Atoms(set) });
+    }
+    if let ExprKind::Builtin { op: B::Domain, args } = &*inner.kind {
+        if args.len() == 1 {
+            return match value_expr_domain_if_total(ctx, layout, &args[0], aliases, local_doms, allow_prime_as_stutter, 0)? {
+                Domain::Function(ks, _) if atoms_mutually_comparable(&ks) => {
+                    Some(if ks.is_empty() { Domain::Bottom } else { Domain::Atoms(ks) })
+                }
+                Domain::Record(fs) => {
+                    let ks: BTreeSet<Atom> = fs.keys().cloned().map(Atom::Str).collect();
+                    Some(if ks.is_empty() { Domain::Bottom } else { Domain::Atoms(ks) })
+                }
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// Whether evaluating `e` on a stuttering pair `(s, s)` and checking self-equality
+/// (`eq_tlc(val(e, s), val(e, s))`) is guaranteed runtime-error-free.
+fn expr_stutter_self_eq_total(
+    ctx: EvalCtx<'_>,
+    layout: &SlotLayout,
+    e: &Expr,
+    aliases: &BTreeMap<LocalId, Atom>,
+    local_doms: &BTreeMap<LocalId, Domain>,
+    depth: usize,
+) -> bool {
+    if depth >= 32 {
+        return false;
+    }
+    let e = unwrap_tlc_eval(e);
+    if let ExprKind::Builtin { op: B::Prime, args } = &*e.kind {
+        if args.len() == 1 {
+            return expr_stutter_self_eq_total(ctx, layout, &args[0], aliases, local_doms, depth + 1);
+        }
+    }
+    match &*e.kind {
+        ExprKind::Tuple(es) => es.iter().all(|x| expr_stutter_self_eq_total(ctx, layout, x, aliases, local_doms, depth + 1)),
+        ExprKind::Record(fs) => fs.iter().all(|(_, v)| expr_stutter_self_eq_total(ctx, layout, v, aliases, local_doms, depth + 1)),
+        ExprKind::SetEnum(_) => {
+            finite_set_elem_domain_if_total(ctx, layout, e, aliases, local_doms, true).is_some_and(|elem| domain_self_eq_total(&elem))
+        }
+        _ => {
+            if let Some(set) = eval_const_exact_set(ctx, e, aliases) {
+                return atoms_mutually_comparable(&set);
+            }
+            value_expr_domain_if_total(ctx, layout, e, aliases, local_doms, true, 0).is_some_and(|d| domain_self_eq_total(&d))
+        }
+    }
+}
+
+fn unwrap_prime(mut e: &Expr) -> &Expr {
+    while let ExprKind::Builtin { op: B::Prime, args } = &*e.kind {
+        if args.len() == 1 {
+            e = unwrap_tlc_eval(&args[0]);
+        } else {
+            break;
+        }
+    }
+    e
+}
+
+/// Whether `a` and `b` are syntactically identical once `Prime` and `TLCEval`
+/// wrappers are stripped (guaranteeing identical values on every stuttering
+/// step `(s, s)` whenever evaluation succeeds).
+fn expr_stutter_eq(a: &Expr, b: &Expr, depth: usize) -> bool {
+    if depth >= 64 {
+        return false;
+    }
+    let a = unwrap_prime(unwrap_tlc_eval(a));
+    let b = unwrap_prime(unwrap_tlc_eval(b));
+    match (&*a.kind, &*b.kind) {
+        (ExprKind::Bool(x), ExprKind::Bool(y)) => x == y,
+        (ExprKind::Num(x), ExprKind::Num(y)) => x == y,
+        (ExprKind::Str(x), ExprKind::Str(y)) => x == y,
+        (ExprKind::Var(x), ExprKind::Var(y)) => x == y,
+        (ExprKind::Const(x), ExprKind::Const(y)) => x == y,
+        (ExprKind::Local(x), ExprKind::Local(y)) => x == y,
+        (ExprKind::CfgLiteral(x), ExprKind::CfgLiteral(y)) => x == y,
+        (ExprKind::Tuple(xs), ExprKind::Tuple(ys)) | (ExprKind::SetEnum(xs), ExprKind::SetEnum(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| expr_stutter_eq(x, y, depth + 1))
+        }
+        (ExprKind::Record(xs), ExprKind::Record(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|((kx, vx), (ky, vy))| kx == ky && expr_stutter_eq(vx, vy, depth + 1))
+        }
+        (ExprKind::Field { record: r1, field: f1 }, ExprKind::Field { record: r2, field: f2 }) => {
+            f1 == f2 && expr_stutter_eq(r1, r2, depth + 1)
+        }
+        (ExprKind::FnApp { func: f1, args: a1 }, ExprKind::FnApp { func: f2, args: a2 }) => {
+            a1.len() == a2.len() && expr_stutter_eq(f1, f2, depth + 1) && a1.iter().zip(a2).all(|(x, y)| expr_stutter_eq(x, y, depth + 1))
+        }
+        (ExprKind::Builtin { op: op1, args: a1 }, ExprKind::Builtin { op: op2, args: a2 }) => {
+            op1 == op2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| expr_stutter_eq(x, y, depth + 1))
+        }
+        _ => false,
+    }
+}
+
+/// Sound evaluation-order-aware check that an action formula (`ACTION_CONSTRAINT`
+/// or `[][A]_v` `PROPERTY`) evaluates without runtime error to `TRUE` on every
+/// reachable stuttering pair `(s, s)`.
+///
+/// Accounts for strict left-to-right short-circuiting in `tlx-eval` and
+/// `tlx-compile`: `[A]_v` evaluates `A` before `UNCHANGED v`, disjunctions
+/// evaluate all arms preceding the stutter-accepting arm, and equality /
+/// `UNCHANGED` evaluate their operands and compare them before returning `TRUE`.
+pub(in crate::optimize::phase) fn action_expr_stutter_accepts_total(ctx: EvalCtx<'_>, layout: &SlotLayout, e: &Expr) -> bool {
+    let mut budget = MAX_GUARD_WORK;
+    action_stutter_accepts_rec(ctx, layout, e, &BTreeMap::new(), &BTreeMap::new(), &mut budget, 0)
+}
+
+fn action_stutter_accepts_rec(
+    ctx: EvalCtx<'_>,
+    layout: &SlotLayout,
+    e: &Expr,
+    aliases: &BTreeMap<LocalId, Atom>,
+    local_doms: &BTreeMap<LocalId, Domain>,
+    budget: &mut usize,
+    depth: usize,
+) -> bool {
+    if depth >= 32 || *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
+    let e = unwrap_tlc_eval(e);
+    match &*e.kind {
+        ExprKind::Bool(b) => *b,
+        ExprKind::And(es) => es.iter().all(|x| action_stutter_accepts_rec(ctx, layout, x, aliases, local_doms, budget, depth + 1)),
+        ExprKind::Or(es) => {
+            for x in es {
+                if action_stutter_accepts_rec(ctx, layout, x, aliases, local_doms, budget, depth + 1) {
+                    return true;
+                }
+                if !is_total_guard_expr_rec(ctx, layout, x, aliases, local_doms, true, budget, depth + 1) {
+                    return false;
+                }
+            }
+            false
+        }
+        ExprKind::BoxAction { action, sub } => {
+            if action_stutter_accepts_rec(ctx, layout, action, aliases, local_doms, budget, depth + 1) {
+                return true;
+            }
+            is_total_guard_expr_rec(ctx, layout, action, aliases, local_doms, true, budget, depth + 1)
+                && expr_stutter_self_eq_total(ctx, layout, sub, aliases, local_doms, 0)
+        }
+        ExprKind::Builtin { op: B::Unchanged, args } if args.len() == 1 => {
+            expr_stutter_self_eq_total(ctx, layout, &args[0], aliases, local_doms, 0)
+        }
+        ExprKind::Builtin { op: B::Eq, args } if args.len() == 2 => {
+            expr_stutter_eq(&args[0], &args[1], 0)
+                && expr_stutter_self_eq_total(ctx, layout, &args[0], aliases, local_doms, 0)
+                && expr_stutter_self_eq_total(ctx, layout, &args[1], aliases, local_doms, 0)
+        }
+        ExprKind::Builtin { op: B::Implies, args } if args.len() == 2 => {
+            is_total_guard_expr_rec(ctx, layout, &args[0], aliases, local_doms, true, budget, depth + 1)
+                && action_stutter_accepts_rec(ctx, layout, &args[1], aliases, local_doms, budget, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+/// Conservative check that a boolean guard predicate cannot raise a runtime
+/// evaluation error (including checked `i32` overflow, division by zero,
+/// missing record fields, out-of-domain indexing, or incomparable comparisons)
+/// under `aliases` and typed bound-local domains `local_doms`.
+pub(in crate::optimize::phase) fn is_total_guard_expr_with_locals(
+    ctx: EvalCtx<'_>,
+    layout: &SlotLayout,
+    e: &Expr,
+    aliases: &BTreeMap<LocalId, Atom>,
+    local_doms: &BTreeMap<LocalId, Domain>,
+) -> bool {
+    let mut budget = MAX_GUARD_WORK;
+    is_total_guard_expr_rec(ctx, layout, e, aliases, local_doms, false, &mut budget, 0)
 }
 
 /// Conservative check that a guard predicate cannot raise a runtime error on any
@@ -637,6 +977,20 @@ fn is_total_guard_expr(
     budget: &mut usize,
     depth: usize,
 ) -> bool {
+    is_total_guard_expr_rec(ctx, layout, e, aliases, &BTreeMap::new(), false, budget, depth)
+}
+
+#[allow(clippy::too_many_arguments)] // recursive totality checker threading evaluation mode and budget
+fn is_total_guard_expr_rec(
+    ctx: EvalCtx<'_>,
+    layout: &SlotLayout,
+    e: &Expr,
+    aliases: &BTreeMap<LocalId, Atom>,
+    local_doms: &BTreeMap<LocalId, Domain>,
+    allow_prime_as_stutter: bool,
+    budget: &mut usize,
+    depth: usize,
+) -> bool {
     if depth >= 32 || *budget == 0 {
         return false;
     }
@@ -644,120 +998,263 @@ fn is_total_guard_expr(
     let e = unwrap_tlc_eval(e);
     match &*e.kind {
         ExprKind::Bool(_) => true,
-        ExprKind::And(es) | ExprKind::Or(es) => es.iter().all(|x| is_total_guard_expr(ctx, layout, x, aliases, budget, depth + 1)),
-        _ if is_short_circuit_hoist_barrier(e) => false,
-        ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => is_total_guard_expr(ctx, layout, &args[0], aliases, budget, depth + 1),
+        ExprKind::And(es) => {
+            es.iter().all(|x| is_total_guard_expr_rec(ctx, layout, x, aliases, local_doms, allow_prime_as_stutter, budget, depth + 1))
+        }
+        ExprKind::Or(es) => {
+            for x in es {
+                if allow_prime_as_stutter && action_stutter_accepts_rec(ctx, layout, x, aliases, local_doms, budget, depth + 1) {
+                    return true;
+                }
+                if !is_total_guard_expr_rec(ctx, layout, x, aliases, local_doms, allow_prime_as_stutter, budget, depth + 1) {
+                    return false;
+                }
+            }
+            true
+        }
+        ExprKind::BoxAction { action, sub } if allow_prime_as_stutter => {
+            action_stutter_accepts_rec(ctx, layout, action, aliases, local_doms, budget, depth + 1)
+                || (is_total_guard_expr_rec(ctx, layout, action, aliases, local_doms, true, budget, depth + 1)
+                    && expr_stutter_self_eq_total(ctx, layout, sub, aliases, local_doms, 0))
+        }
+        ExprKind::Builtin { op: B::Prime, args } if allow_prime_as_stutter && args.len() == 1 => {
+            is_total_guard_expr_rec(ctx, layout, &args[0], aliases, local_doms, true, budget, depth + 1)
+        }
+        ExprKind::Builtin { op: B::Unchanged, args } if allow_prime_as_stutter && args.len() == 1 => {
+            expr_stutter_self_eq_total(ctx, layout, &args[0], aliases, local_doms, 0)
+        }
+        ExprKind::Builtin { op: B::Not, args } if args.len() == 1 => {
+            is_total_guard_expr_rec(ctx, layout, &args[0], aliases, local_doms, allow_prime_as_stutter, budget, depth + 1)
+        }
+        ExprKind::Builtin { op: B::Implies | B::Equiv, args } if args.len() == 2 => {
+            is_total_guard_expr_rec(ctx, layout, &args[0], aliases, local_doms, allow_prime_as_stutter, budget, depth + 1)
+                && is_total_guard_expr_rec(ctx, layout, &args[1], aliases, local_doms, allow_prime_as_stutter, budget, depth + 1)
+        }
         ExprKind::Builtin { op: B::Eq | B::Neq, args } if args.len() == 2 => {
-            for (lhs, rhs) in [(&args[0], &args[1]), (&args[1], &args[0])] {
-                if let Some(SlotRef::Phase(p)) = layout.resolve_leaf_slot(ctx, lhs, aliases) {
-                    if let Some(atom) = eval_const_atom(ctx, rhs, aliases) {
-                        let mut u: BTreeSet<Atom> = layout.phase_domains[p].iter().cloned().collect();
-                        u.insert(atom);
-                        if atoms_mutually_comparable(&u) {
-                            return true;
-                        }
-                    }
-                }
-                if let Some(SlotRef::Nat(_)) = layout.resolve_leaf_slot(ctx, lhs, aliases) {
-                    if matches!(eval_const_atom(ctx, rhs, aliases), Some(Atom::Num(_))) {
-                        return true;
-                    }
-                }
-                if let Some(SlotRef::Set(_)) = layout.resolve_leaf_slot(ctx, lhs, aliases) {
-                    if is_empty_set_literal(rhs) {
-                        return true;
-                    }
-                }
+            if allow_prime_as_stutter
+                && expr_stutter_eq(&args[0], &args[1], 0)
+                && expr_stutter_self_eq_total(ctx, layout, &args[0], aliases, local_doms, 0)
+                && expr_stutter_self_eq_total(ctx, layout, &args[1], aliases, local_doms, 0)
+            {
+                return true;
+            }
+            if let (Some(ea), Some(eb)) = (
+                finite_set_elem_domain_if_total(ctx, layout, &args[0], aliases, local_doms, allow_prime_as_stutter),
+                finite_set_elem_domain_if_total(ctx, layout, &args[1], aliases, local_doms, allow_prime_as_stutter),
+            ) {
+                return domains_mutually_comparable(&ea, &eb);
+            }
+            if let (Some(da), Some(db)) = (
+                value_expr_domain_if_total(ctx, layout, &args[0], aliases, local_doms, allow_prime_as_stutter, 0),
+                value_expr_domain_if_total(ctx, layout, &args[1], aliases, local_doms, allow_prime_as_stutter, 0),
+            ) {
+                return domains_mutually_comparable(&da, &db);
             }
             false
         }
         ExprKind::Builtin { op: B::Lt | B::Le | B::Gt | B::Ge, args } if args.len() == 2 => {
             let is_int_term = |x: &Expr| {
-                matches!(layout.resolve_leaf_slot(ctx, x, aliases), Some(SlotRef::Nat(_)))
-                    || matches!(eval_const_atom(ctx, x, aliases), Some(Atom::Num(_)))
+                value_expr_domain_if_total(ctx, layout, x, aliases, local_doms, allow_prime_as_stutter, 0)
+                    .is_some_and(|d| d.integer_min().is_some())
             };
             is_int_term(&args[0]) && is_int_term(&args[1])
         }
         ExprKind::Builtin { op: B::In | B::NotIn, args } if args.len() == 2 => {
-            if let Some(SlotRef::Phase(p)) = layout.resolve_leaf_slot(ctx, &args[0], aliases) {
-                if let Some(set) = eval_const_exact_set(ctx, &args[1], aliases) {
-                    let mut u: BTreeSet<Atom> = layout.phase_domains[p].iter().cloned().collect();
-                    u.extend(set);
-                    return atoms_mutually_comparable(&u);
-                }
+            let Some(da) = value_expr_domain_if_total(ctx, layout, &args[0], aliases, local_doms, allow_prime_as_stutter, 0) else {
+                return false;
+            };
+            if let Some(set) = eval_const_exact_set(ctx, &args[1], aliases) {
+                return domains_mutually_comparable(&da, &Domain::Atoms(set));
+            }
+            if let Some(Domain::Set(elem)) =
+                value_expr_domain_if_total(ctx, layout, &args[1], aliases, local_doms, allow_prime_as_stutter, 0)
+            {
+                return domains_mutually_comparable(&da, &elem);
             }
             false
         }
-        _ => {
-            // Boolean-valued phase slot used directly as a predicate (e.g., `hungry[self]`).
-            if let Some(SlotRef::Phase(p)) = layout.resolve_leaf_slot(ctx, e, aliases) {
-                return layout.phase_domains[p].iter().all(|a| matches!(a, Atom::Bool(_)));
+        ExprKind::Builtin { op: B::SubsetEq, args } if args.len() == 2 => {
+            // `lhs \subseteq rhs` enumerates `lhs`, so require `lhs` to be a
+            // provably finite set literal or constant exact set (never `Nat`/`Int`/`Seq`).
+            let lhs_elem = finite_set_elem_domain_if_total(ctx, layout, &args[0], aliases, local_doms, allow_prime_as_stutter);
+            let rhs_elem = if let Some(set) = eval_const_exact_set(ctx, &args[1], aliases) {
+                Some(Domain::Atoms(set))
+            } else {
+                match value_expr_domain_if_total(ctx, layout, &args[1], aliases, local_doms, allow_prime_as_stutter, 0) {
+                    Some(Domain::Set(elem)) => Some(*elem),
+                    _ => None,
+                }
+            };
+            match (lhs_elem, rhs_elem) {
+                (Some(ea), Some(eb)) => domains_mutually_comparable(&ea, &eb),
+                _ => false,
             }
-            false
+        }
+        ExprKind::Quant { kind: QuantKind::Forall | QuantKind::Exists, bounds, body } if !bounds.is_empty() => {
+            let mut inner_aliases = aliases.clone();
+            let mut inner_doms = local_doms.clone();
+            for b in bounds {
+                let BoundVars::Many(ids) = &b.vars else { return false };
+                let Some(elem_dom) = quant_bound_elem_domain(ctx, layout, &b.set, &inner_aliases, &inner_doms, allow_prime_as_stutter)
+                else {
+                    return false;
+                };
+                for &lid in ids {
+                    inner_aliases.remove(&lid);
+                    inner_doms.insert(lid, elem_dom.clone());
+                }
+            }
+            is_total_guard_expr_rec(ctx, layout, body, &inner_aliases, &inner_doms, allow_prime_as_stutter, budget, depth + 1)
+        }
+        _ => {
+            // Boolean-valued slot or record field used directly as a predicate (e.g., `hungry[self]`, `m.ok`).
+            matches!(
+                value_expr_domain_if_total(ctx, layout, e, aliases, local_doms, allow_prime_as_stutter, 0),
+                Some(Domain::Atoms(atoms)) if !atoms.is_empty() && atoms.iter().all(|a| matches!(a, Atom::Bool(_)))
+            )
         }
     }
 }
 
 // =========================================================================
-// Guard Dependency Queries (Mutex / NES / NDS)
+// Normalized Guard Restrictions & Dependency Queries (Mutex / NES / NDS)
 // =========================================================================
+
+/// Normalized phase-slot bitmask restriction folded from [`GuardAtom`]s:
+/// `allowed_mask` intersects `PhaseEq`/`PhaseIn` masks (`None` = unconstrained),
+/// and `forbidden_mask` unions `PhaseNe` bits.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::optimize::phase) struct PhaseRestriction {
+    pub allowed_mask: Option<u64>,
+    pub forbidden_mask: u64,
+}
+
+impl PhaseRestriction {
+    pub(in crate::optimize::phase) fn is_narrowed(self) -> bool {
+        self.allowed_mask.is_some() || self.forbidden_mask != 0
+    }
+
+    pub(in crate::optimize::phase) fn allows(self, phase_idx: usize) -> bool {
+        let bit = 1u64 << phase_idx;
+        self.allowed_mask.is_none_or(|m| (m & bit) != 0) && (self.forbidden_mask & bit) == 0
+    }
+
+    pub(in crate::optimize::phase) fn is_empty(self) -> bool {
+        self.allowed_mask.is_some_and(|a| (a & !self.forbidden_mask) == 0)
+    }
+}
+
+/// Normalized signed integer interval `[lo, hi]` with explicit point exclusions
+/// folded from `GuardAtom::NatCmp` over a non-negative (`>= 0`) `Nat` slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::optimize::phase) struct NatRestriction {
+    pub lo: i64,
+    pub hi: i64,
+    pub excluded: BTreeSet<i64>,
+}
+
+impl Default for NatRestriction {
+    fn default() -> Self {
+        Self { lo: 0, hi: i64::MAX, excluded: BTreeSet::new() }
+    }
+}
+
+impl NatRestriction {
+    /// Tighten `[lo, hi]` past any consecutive point exclusions at the lower or
+    /// upper endpoint (including `!= 0` lifting `lo = 0` to `1`).
+    fn tightened_endpoints(&self) -> (i64, i64) {
+        let mut lo = self.lo;
+        let mut hi = self.hi;
+        while lo <= hi && self.excluded.contains(&lo) {
+            lo += 1;
+        }
+        if hi < i64::MAX {
+            while lo <= hi && self.excluded.contains(&hi) {
+                hi -= 1;
+            }
+        }
+        (lo, hi)
+    }
+
+    /// Whether no non-negative integer satisfies this restriction.
+    pub(in crate::optimize::phase) fn is_empty(&self) -> bool {
+        let (lo, hi) = self.tightened_endpoints();
+        lo > hi
+    }
+
+    /// Project this restriction onto Lean-representable `Nat` bounds
+    /// `(guardNatLo, guardNatHi)` (`(1, Some(0))` encodes any unsatisfiable guard).
+    pub(in crate::optimize::phase) fn project_nat_bounds(&self) -> (u32, Option<u32>) {
+        let (lo, hi) = self.tightened_endpoints();
+        if lo > hi {
+            return (1, Some(0));
+        }
+        let lo_u32 = u32::try_from(lo).unwrap_or(u32::MAX);
+        let hi_opt = if hi == i64::MAX { None } else { Some(u32::try_from(hi).unwrap_or(u32::MAX)) };
+        (lo_u32, hi_opt)
+    }
+}
+
+/// Single-owner normalized summary folded from [`GuardAtom`] slices (`CODE-08`),
+/// shared by [`guards_mutually_exclusive`] (which retains full point exclusions)
+/// and `confluence::analyze` (which projects onto Lean-representable tables).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::optimize::phase) struct GuardRestrictionSet {
+    pub phase: BTreeMap<usize, PhaseRestriction>,
+    pub nat: BTreeMap<usize, NatRestriction>,
+}
+
+impl GuardRestrictionSet {
+    pub(in crate::optimize::phase) fn from_guards(guards: &[GuardAtom]) -> Self {
+        let mut out = Self::default();
+        out.fold_guards(guards);
+        out
+    }
+
+    pub(in crate::optimize::phase) fn fold_guards(&mut self, guards: &[GuardAtom]) {
+        for g in guards {
+            match *g {
+                GuardAtom::PhaseEq { slot, phase_idx } => {
+                    let bit = 1u64 << phase_idx;
+                    let entry = self.phase.entry(slot).or_default();
+                    entry.allowed_mask = Some(entry.allowed_mask.unwrap_or(u64::MAX) & bit);
+                }
+                GuardAtom::PhaseIn { slot, mask } => {
+                    let entry = self.phase.entry(slot).or_default();
+                    entry.allowed_mask = Some(entry.allowed_mask.unwrap_or(u64::MAX) & mask);
+                }
+                GuardAtom::PhaseNe { slot, phase_idx } => {
+                    self.phase.entry(slot).or_default().forbidden_mask |= 1u64 << phase_idx;
+                }
+                GuardAtom::NatCmp { slot, op, bound } => {
+                    let b = i64::from(bound);
+                    let entry = self.nat.entry(slot).or_default();
+                    match op {
+                        CmpOp::Lt => entry.hi = entry.hi.min(b - 1),
+                        CmpOp::Le => entry.hi = entry.hi.min(b),
+                        CmpOp::Gt => entry.lo = entry.lo.max(b + 1),
+                        CmpOp::Ge => entry.lo = entry.lo.max(b),
+                        CmpOp::Eq => {
+                            entry.lo = entry.lo.max(b);
+                            entry.hi = entry.hi.min(b);
+                        }
+                        CmpOp::Neq => {
+                            entry.excluded.insert(b);
+                        }
+                    }
+                }
+                GuardAtom::SetNonEmpty { .. } | GuardAtom::SetMemTag { .. } => {}
+            }
+        }
+    }
+}
 
 /// Returns `true` when `g1` and `g2` cannot both hold simultaneously in any
 /// reachable state.
 pub(in crate::optimize::phase) fn guards_mutually_exclusive(g1: &[GuardAtom], g2: &[GuardAtom]) -> bool {
-    let mut phase_allowed: BTreeMap<usize, Option<u64>> = BTreeMap::new();
-    let mut phase_forbidden: BTreeMap<usize, u64> = BTreeMap::new();
-    let mut nat_bounds: BTreeMap<usize, (i64, i64, BTreeSet<i64>)> = BTreeMap::new();
-
-    for g in g1.iter().chain(g2.iter()) {
-        match *g {
-            GuardAtom::PhaseEq { slot, phase_idx } => {
-                let bit = 1u64 << phase_idx;
-                let entry = phase_allowed.entry(slot).or_insert(None);
-                *entry = Some(entry.unwrap_or(u64::MAX) & bit);
-            }
-            GuardAtom::PhaseIn { slot, mask } => {
-                let entry = phase_allowed.entry(slot).or_insert(None);
-                *entry = Some(entry.unwrap_or(u64::MAX) & mask);
-            }
-            GuardAtom::PhaseNe { slot, phase_idx } => {
-                *phase_forbidden.entry(slot).or_insert(0) |= 1u64 << phase_idx;
-            }
-            GuardAtom::NatCmp { slot, op, bound } => {
-                let b = i64::from(bound);
-                let (lo, hi, excl) = nat_bounds.entry(slot).or_insert_with(|| (0, i64::MAX, BTreeSet::new()));
-                match op {
-                    CmpOp::Lt => *hi = (*hi).min(b - 1),
-                    CmpOp::Le => *hi = (*hi).min(b),
-                    CmpOp::Gt => *lo = (*lo).max(b + 1),
-                    CmpOp::Ge => *lo = (*lo).max(b),
-                    CmpOp::Eq => {
-                        *lo = (*lo).max(b);
-                        *hi = (*hi).min(b);
-                    }
-                    CmpOp::Neq => {
-                        excl.insert(b);
-                    }
-                }
-            }
-            GuardAtom::SetNonEmpty { .. } | GuardAtom::SetMemTag { .. } => {}
-        }
-    }
-
-    for (slot, allowed) in phase_allowed {
-        if let Some(a) = allowed {
-            let forb = phase_forbidden.get(&slot).copied().unwrap_or(0);
-            if (a & !forb) == 0 {
-                return true;
-            }
-        }
-    }
-    for (lo, hi, excl) in nat_bounds.values() {
-        if lo > hi || (lo == hi && excl.contains(lo)) {
-            return true;
-        }
-    }
-    false
+    let mut combined = GuardRestrictionSet::from_guards(g1);
+    combined.fold_guards(g2);
+    combined.phase.values().any(|p| p.is_empty()) || combined.nat.values().any(NatRestriction::is_empty)
 }
 
 /// Conservative Necessary Enabling Set (NES) query: returns `false` only when

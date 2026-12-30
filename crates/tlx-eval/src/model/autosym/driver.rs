@@ -204,7 +204,7 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
     let sym_eligible = !opts.noautosymmetry && not_applicable(model, &an).is_none();
     let eligible_sets = if sym_eligible { eligible_proven(&an) } else { Vec::new() };
     let sym_keys = collect_sym_keys(&eligible_sets, sym_eligible, &an);
-    let sym_ints: std::collections::BTreeSet<i32> = eligible_sets
+    let mut sym_ints: std::collections::BTreeSet<i32> = eligible_sets
         .iter()
         .flat_map(|s| s.candidate.elems.iter())
         .filter_map(|v| match v {
@@ -212,6 +212,17 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
             _ => None,
         })
         .collect();
+    if sym_eligible {
+        for sg in &an.subgroups {
+            for sort in &sg.sorts {
+                for atom in sort {
+                    if let tlx_value::SymAtom::Int(n) = atom {
+                        sym_ints.insert(*n);
+                    }
+                }
+            }
+        }
+    }
 
     let proj_mode = if opts.optimize {
         Some(ProjectionMode::FullOptimize)
@@ -321,6 +332,15 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
                     report.stats_lines.extend(sym_report.stats_lines);
                     return Err(Box::new(CrossCheckFailure::from_witness(w, report)));
                 }
+            }
+        } else if projected.is_none() && !model.has_symmetry() && (!sym_keys.is_empty() || !sym_ints.is_empty()) {
+            // Symmetry certification declined; retry standalone projection /
+            // confluence without symmetry-key phase avoidance so an uncertifiable
+            // symmetry candidate never suppresses a valid standalone reduction.
+            if let Some(mode) = proj_mode {
+                let empty_keys = std::collections::BTreeSet::new();
+                let empty_ints = std::collections::BTreeSet::new();
+                let _ = model.project_state_with_sym_keys_and_ints(&empty_keys, &empty_ints, mode);
             }
         }
     }

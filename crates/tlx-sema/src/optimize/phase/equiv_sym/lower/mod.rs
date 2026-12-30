@@ -487,6 +487,14 @@ impl<'a> LowerCtx<'a> {
         self.with_used_groups_rollback(|ctx| ctx.lower_form_rec(e, allow_prime, false, allow_prime))
     }
 
+    pub(in crate::optimize::phase) fn lower_expr_ir(&mut self, e: &Expr, allow_prime: bool) -> Option<ExprId> {
+        self.with_used_groups_rollback(|ctx| ctx.lower_expr_rec(e, allow_prime, false))
+    }
+
+    pub(in crate::optimize::phase) fn lower_set_pred_ir(&mut self, e: &Expr, allow_prime: bool) -> Option<SetPredId> {
+        self.with_used_groups_rollback(|ctx| ctx.lower_set_pred_rec(e, allow_prime, false))
+    }
+
     pub(in crate::optimize::phase) fn lower_action_pred_ir(&mut self, e: &Expr) -> Option<FormId> {
         self.with_used_groups_rollback(|ctx| ctx.lower_form_rec(e, true, false, false))
     }

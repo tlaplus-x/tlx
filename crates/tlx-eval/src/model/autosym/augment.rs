@@ -9,7 +9,7 @@ use tlx_value::{SymAtom, Value};
 
 use super::driver::{Applied, CrossCheckWitness, CROSS_CHECK_TIME};
 use super::product::{candidate_keys, cmp_natural, MAX_KEYS, MAX_ORDER};
-use super::{factorial, sym_group_from_atoms, transpositions, Analysis, SetResult};
+use super::{factorial, sym_group_from_atoms, sym_group_from_candidate, transpositions, Analysis, SetResult};
 use crate::model::symcheck::{self, Bounds};
 use crate::model::InterpModel;
 
@@ -66,20 +66,34 @@ pub(super) fn apply_augmented(
         return Ok(None);
     }
     let declared_atoms: HashSet<SymAtom> = declared_factors.iter().flatten().copied().collect();
-    let Some(declared_groups): Option<Vec<(SymGroup, String)>> =
-        declared_factors.iter().map(|keys| Some((sym_group_from_atoms(keys)?, declared_factor_text(an, keys)))).collect()
+    let Some(declared_groups): Option<Vec<(SymGroup, String)>> = declared_factors
+        .iter()
+        .map(|keys| {
+            let named = an.sets.iter().find(|s| {
+                s.candidate.elems.len() == keys.len()
+                    && s.candidate.elems.iter().all(|e| SymAtom::from_value(e).is_some_and(|a| keys.contains(&a)))
+            });
+            let group = match named {
+                Some(s) => sym_group_from_candidate(&model.ip, &s.candidate, keys)?,
+                None => sym_group_from_atoms(keys)?,
+            };
+            Some((group, declared_factor_text(an, keys)))
+        })
+        .collect()
     else {
         notes.push("not applied: the declared SYMMETRY has a factor with mixed atom kinds".into());
         return Ok(None);
     };
-    // Proven full candidates whose elements the declared group does not move.
+    // Proven full candidates whose elements the declared group does not move
+    // (including disjoint `SymGroupKind::Int` scalarsets alongside declared
+    // model-value `SYMMETRY` factors, without widening declared `.cfg` syntax).
     let mut extra: Vec<&SetResult> = an
         .proven()
         .filter(|s| {
             s.full()
                 && s.candidate.elems.len() <= MAX_KEYS
                 && (2..=MAX_ORDER).contains(&s.group_order())
-                && s.candidate.elems.iter().all(|e| SymAtom::from_value(e).is_some_and(|a| !declared_atoms.contains(&a)))
+                && s.candidate.elems.iter().all(|e| SymAtom::from_any_value(e).is_some_and(|a| !declared_atoms.contains(&a)))
         })
         .collect();
     // Prefer the largest groups, breaking ties by canonical natural name so
@@ -108,7 +122,7 @@ pub(super) fn apply_augmented(
         let mut valid_extra = true;
         for s in &chosen {
             let keys = candidate_keys(s);
-            let Some(group) = sym_group_from_atoms(&keys) else {
+            let Some(group) = sym_group_from_candidate(&model.ip, &s.candidate, &keys) else {
                 valid_extra = false;
                 break;
             };

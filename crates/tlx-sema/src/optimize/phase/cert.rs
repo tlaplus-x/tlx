@@ -80,13 +80,14 @@ impl OpenCert {
         decls: &str,
         extra_axioms: &[&'static str],
         namespace: &'static str,
+        constrained: bool,
     ) -> Self {
         Self {
             body,
             extra_decls: decls.to_owned(),
             extra_axioms: extra_axioms.to_vec(),
             namespace,
-            constrained: false,
+            constrained,
             kind: CertKind::Confluence,
         }
     }
@@ -707,7 +708,7 @@ Inv == x \in K
             ),
             (
                 "confluence",
-                OpenCert::confluence("def model := ()\n".into(), "def before := ()\n", &["extra_conf"], "GeneratedConf"),
+                OpenCert::confluence("def model := ()\n".into(), "def before := ()\n", &["extra_conf"], "GeneratedConf", false),
                 &[
                     "def before := ()\n",
                     "#print axioms extra_conf\n",

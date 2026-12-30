@@ -259,7 +259,7 @@ impl InterpModel {
                 }
             }
         }
-        if let Some(res) = self.apply_confluence_avoiding(sym_keys) {
+        if let Some(res) = self.apply_confluence_avoiding_keys(sym_keys, false) {
             return Some(res);
         }
         // Standalone `derived-state-projection` is an exact reachable bijection

@@ -103,7 +103,7 @@ pub(in crate::optimize::phase) use hir_util::{
     try_subst_at_bounded_tracked, try_subst_local, try_subst_locals, MAX_SUBST_DEPTH,
 };
 pub(in crate::optimize::phase) use nonneg::{
-    detect_nat_counter_vars, guards_imply_ge, guards_imply_upper_bound, is_inductively_nonneg, is_scalar_add_sub,
+    detect_nat_counter_vars, guards_imply_ge_matching, guards_imply_upper_bound_matching, is_inductively_nonneg, is_scalar_add_sub_matching,
 };
 pub(in crate::optimize::phase) use spec::{ObsBundle, OwnedCheckSpec};
 pub(in crate::optimize) use sym_norm::block_non_target;
