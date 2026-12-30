@@ -16,6 +16,7 @@ use super::equiv_sym::{
 use super::spec::{CertifiedSymmetry, CheckSpec, OwnedTemporalSpec, ScalarsetLayout, SymGroup, SymGroupKind, SymSubgroup, TemporalSpec};
 use super::sym_norm::SymNormalizer;
 use super::sym_totality::{self, CheckEnv, TotalityChecker};
+use super::temporal_util::{split_angle_step, unwrap_enabled, LoweredStateAtom};
 use super::{expr_alpha_eq, OpenCert};
 use crate::builtins::Builtin as B;
 use crate::hir::{Expr, ExprKind};
@@ -28,26 +29,6 @@ struct LoweredTemporal {
     state_atoms: Vec<LoweredStateAtom>,
     action_atoms: Vec<FormId>,
     fairness: Vec<LoweredFair>,
-}
-
-enum LoweredStateAtom {
-    Pred(FormId),
-    Enabled(FormId),
-}
-
-impl LoweredStateAtom {
-    fn form_id(&self) -> FormId {
-        match self {
-            Self::Pred(id) | Self::Enabled(id) => *id,
-        }
-    }
-
-    fn render_lean(&self, ctx: &mut LowerCtx<'_>) -> Option<String> {
-        match self {
-            Self::Pred(id) => Some(format!("(StateAtomForm.pred {})", ctx.render_form_committed(*id)?)),
-            Self::Enabled(id) => Some(format!("(StateAtomForm.enabled {})", ctx.render_form_committed(*id)?)),
-        }
-    }
 }
 
 enum LoweredFairEnabled {
@@ -84,7 +65,7 @@ struct LoweredFair {
 impl LoweredTemporal {
     fn extra_form_ids(&self) -> Vec<FormId> {
         let mut out = Vec::with_capacity(self.state_atoms.len() + self.action_atoms.len() + self.fairness.len() * 2);
-        out.extend(self.state_atoms.iter().map(LoweredStateAtom::form_id));
+        out.extend(self.state_atoms.iter().copied().map(LoweredStateAtom::form_id));
         out.extend(self.action_atoms.iter().copied());
         for fair in &self.fairness {
             out.push(fair.step_form);
@@ -270,14 +251,7 @@ fn certify_temporal_core(
         (true, false) => super::ProofCertKind::PartialTemporalSymmetry,
         (true, true) => super::ProofCertKind::PartialTemporalSubgroupSymmetry,
     };
-    Some(CertifiedSymmetry { kind, certificate: cert, var_layouts })
-}
-
-fn unwrap_enabled(e: &Expr) -> Option<&Expr> {
-    match &*e.kind {
-        ExprKind::Builtin { op: B::Enabled, args } if args.len() == 1 => Some(&args[0]),
-        _ => None,
-    }
+    Some(CertifiedSymmetry { kind, certificate: cert, var_layouts, view_layout: None })
 }
 
 fn action_covered_by_next(action: &Expr, next_norm: &Expr) -> bool {
@@ -353,11 +327,7 @@ fn enabled_allows_partial(inner: &Expr, next_norm: &Expr, is_fair_only: bool, pa
         return true;
     }
     if is_fair_only {
-        let body = match &*inner.kind {
-            ExprKind::AngleAction { action, .. } => action,
-            _ => inner,
-        };
-        return action_covered_by_next(body, next_norm);
+        return action_covered_by_next(split_angle_step(inner).0, next_norm);
     }
     false
 }
@@ -378,11 +348,7 @@ fn check_temporal_totality(totality: &TotalityChecker<'_>, next_norm: &Expr, tem
             return true;
         }
         if partial {
-            let inner = match &*e.kind {
-                ExprKind::AngleAction { action, .. } => action,
-                _ => e,
-            };
-            return action_covered_by_next(inner, next_norm) && totality.check_enabled_action_with_mode(e, true);
+            return action_covered_by_next(split_angle_step(e).0, next_norm) && totality.check_enabled_action_with_mode(e, true);
         }
         false
     };
@@ -422,13 +388,7 @@ fn lower_temporal(ctx: &mut LowerCtx<'_>, next_norm: &Expr, temporal: &OwnedTemp
         state_atoms.push(lowered);
     }
 
-    let is_covered = |e: &Expr| -> bool {
-        let inner = match &*e.kind {
-            ExprKind::AngleAction { action, .. } => action,
-            _ => e,
-        };
-        action_covered_by_next(inner, next_norm)
-    };
+    let is_covered = |e: &Expr| -> bool { action_covered_by_next(split_angle_step(e).0, next_norm) };
 
     let mut action_atoms = Vec::with_capacity(temporal.action_atoms.len());
     for aa in &temporal.action_atoms {

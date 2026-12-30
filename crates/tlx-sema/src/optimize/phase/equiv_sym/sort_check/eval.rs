@@ -129,8 +129,11 @@ struct EvalState {
 }
 
 impl EvalState {
-    fn new(root: FormId) -> Self {
-        Self { work: vec![Step::Form(root)], vals: Vec::new(), env: Vec::new(), rec_stack: vec![None] }
+    fn with_env(root: FormId, env_head_first: &[SortTy]) -> Self {
+        // Lean's `checkFormSort` stores locals head-first (`env[0]` is De Bruijn 0),
+        // whereas `EvalState.env` is a stack whose top (`last`) is De Bruijn 0.
+        let env = env_head_first.iter().rev().cloned().collect();
+        Self { work: vec![Step::Form(root)], vals: Vec::new(), env, rec_stack: vec![None] }
     }
 
     fn push_val(&mut self, ty: SortTy) -> Option<()> {
@@ -163,7 +166,11 @@ impl EvalState {
 
 impl<'a> SortCheckCtx<'a> {
     pub(super) fn check_form_id(&self, root: FormId) -> bool {
-        self.eval_form(root).is_some()
+        self.check_form_id_with_env(root, &[])
+    }
+
+    pub(super) fn check_form_id_with_env(&self, root: FormId, env_head_first: &[SortTy]) -> bool {
+        self.eval_form_with_env(root, env_head_first).is_some()
     }
 
     fn atom_pos(&self, id: usize) -> Option<usize> {
@@ -180,8 +187,9 @@ impl<'a> SortCheckCtx<'a> {
         }
     }
 
-    fn eval_form(&self, root: FormId) -> Option<()> {
-        let mut st = EvalState::new(root);
+    fn eval_form_with_env(&self, root: FormId, env_head_first: &[SortTy]) -> Option<()> {
+        let initial_env_len = env_head_first.len();
+        let mut st = EvalState::with_env(root, env_head_first);
         let mut steps = 0usize;
         while let Some(step) = st.work.pop() {
             steps += 1;
@@ -194,6 +202,9 @@ impl<'a> SortCheckCtx<'a> {
                 Step::SetPred(id) => self.expand_set_pred(id, &mut st)?,
                 Step::PopEnv(n) => {
                     let new_len = st.env.len().checked_sub(n)?;
+                    if new_len < initial_env_len {
+                        return None;
+                    }
                     st.env.truncate(new_len);
                 }
                 Step::PopRec => {
@@ -204,7 +215,7 @@ impl<'a> SortCheckCtx<'a> {
                 Step::FinishExpr(cont) => self.finish_expr(cont, &mut st)?,
             }
         }
-        (st.vals.is_empty() && st.env.is_empty()).then_some(())
+        (st.vals.is_empty() && st.env.len() == initial_env_len).then_some(())
     }
 
     fn expand_form(&self, id: FormId, st: &mut EvalState) {

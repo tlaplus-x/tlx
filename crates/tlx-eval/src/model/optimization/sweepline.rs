@@ -188,7 +188,7 @@ impl InterpModel {
             || !self.possible.is_empty()
             || !self.postconditions.is_empty()
             || self.alias.is_some()
-            || self.ordered_projection.is_some()
+            || self.ordered_projection().is_some()
             || !self.cfg_constants_allow_symmetry()
             || tlx_value::limits::max_set_size() < tlx_value::limits::DEFAULT_MAX_SET_SIZE
             || crate::model::autosym::has_order_sensitive_effects(self)

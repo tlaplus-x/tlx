@@ -19,7 +19,7 @@ use super::product::{
 use super::subgroup::{certify_subgroups, CertifiedSubgroup};
 use super::{analyze, sym_group_from_candidate, Analysis, SetResult, Verdict};
 use crate::model::symcheck::{self, Bounds};
-use crate::model::{InterpModel, ProjectionMode, ReducedProbe, ReductionPipeline, ViewKind};
+use crate::model::{InterpModel, ProjectionMode, ReducedProbe, ReductionPipeline, SymLayoutSpec, ViewKind};
 
 /// The time the bounded cross-check of an applied group may take.
 pub(super) const CROSS_CHECK_TIME: Duration = Duration::from_millis(20);
@@ -516,7 +516,7 @@ fn select_full_product<'a>(
                     .iter()
                     .map(|name| remaining.iter().copied().find(|s| s.candidate.name == *name))
                     .collect::<Option<Vec<_>>>()?;
-                Some((sel, CertifiedProduct { certificate: pc.certificate, var_layouts: None }))
+                Some((sel, CertifiedProduct { certificate: pc.certificate, layouts: SymLayoutSpec::default() }))
             })
         } else {
             None
@@ -629,8 +629,8 @@ fn apply_symmetry(
         }
     }
 
-    let (gens, text, certificate, var_layouts) = if let Some(sub) = sub_choice {
-        (sub.gens, sub.text, sub.certificate, sub.var_layouts)
+    let (gens, text, certificate, layouts) = if let Some(sub) = sub_choice {
+        (sub.gens, sub.text, sub.certificate, sub.layouts)
     } else if let Some((selected, cert)) = full_choice {
         let gens: Vec<_> = selected.iter().flat_map(|s| s.generators()).collect();
         let text = selected.iter().filter_map(|s| s.group_text()).collect::<Vec<_>>().join(" x ");
@@ -639,7 +639,7 @@ fn apply_symmetry(
             return Ok(None);
         }
         notes.extend(pending_notes);
-        (gens, text, cert.certificate, cert.var_layouts)
+        (gens, text, cert.certificate, cert.layouts)
     } else {
         if model.has_view() {
             notes.push("not applied: no connected Lean certificate covers automatic symmetry over the cfg VIEW (an omitted variable may be live in a retained predicate or update)".into());
@@ -654,7 +654,7 @@ fn apply_symmetry(
     let check = if certificate.kind.is_orbit_simulation() {
         symcheck::check_orbit_perms(model, gens.clone(), &bounds)
     } else {
-        symcheck::check_perms_with_layout(model, gens.clone(), var_layouts.as_deref(), &bounds)
+        symcheck::check_perms_with_spec(model, gens.clone(), layouts.as_ref(), &bounds)
     };
     phases.push(("auto symmetry cross-check", t0.elapsed()));
     match check {
@@ -671,7 +671,7 @@ fn apply_symmetry(
     let prior_stage = (model.has_automatic_projection() || model.tau_action_count() > 0)
         .then(|| model.reduction_pipeline().primary_stage().cloned())
         .flatten();
-    if let Err(e) = model.apply_symmetry_with_layout(gens, var_layouts) {
+    if let Err(e) = model.apply_symmetry_with_spec(gens, layouts) {
         notes.push(format!("not applied: {}", e.message));
         return Ok(None);
     }
@@ -798,7 +798,10 @@ fn not_applicable_with(model: &InterpModel, an: &Analysis, allow_declared: bool)
             }
         }
     }
-    if !model.live.is_empty() && model.has_non_identity_view() {
+    if !model.live.is_empty()
+        && !model.has_temporal_state_projection()
+        && (model.has_automatic_projection() || model.has_non_identity_view())
+    {
         return Some("the cfg VIEW omits state variables (not supported for temporal symmetry)".into());
     }
     if let Some(e) = an.effects.first() {

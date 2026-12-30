@@ -115,6 +115,7 @@ pub fn age_projection_with_spec(
             fields,
             certificate: super::ProofCertificate::new(super::ProofCertKind::RelativeAge, certificate),
             mathematical_counter_arithmetic: false,
+            view_layout: None,
         });
     }
     None

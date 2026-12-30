@@ -4,11 +4,11 @@
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use tlx_sema::optimize::{SymGroup, AUTOSYM_MAX_GROUPS, AUTOSYM_MAX_KEYS, AUTOSYM_MAX_ORDER};
-use tlx_value::{ScalarsetLayout, SymAtom};
+use tlx_value::SymAtom;
 
 use super::{sym_group_from_atoms, sym_group_from_candidate, Analysis, SetResult};
 use crate::interp::Interp;
-use crate::model::{InterpModel, SymmetryCertificate};
+use crate::model::{InterpModel, SymLayoutSpec, SymmetryCertificate};
 
 /// The largest certified group applied, and the largest factor it may have:
 /// the certificate emitters' own bounds (`AUTOSYM_MAX_ORDER`,
@@ -24,10 +24,11 @@ pub(super) const MAX_KEYS: usize = AUTOSYM_MAX_KEYS;
 const MAX_USED_KEYS: usize = 24;
 
 /// A certified product of full symmetric groups, together with optional
-/// per-variable `ScalarsetLayout`s when `Int` scalarsets are present.
+/// per-variable and transformed `VIEW` `ScalarsetLayout`s when `Int`
+/// scalarsets are present.
 pub(super) struct CertifiedProduct {
     pub(super) certificate: SymmetryCertificate,
-    pub(super) var_layouts: Option<Vec<ScalarsetLayout>>,
+    pub(super) layouts: SymLayoutSpec,
 }
 
 pub(super) fn eligible_proven(an: &Analysis) -> Vec<&SetResult> {
@@ -391,8 +392,8 @@ pub(super) fn certify_groups<'a>(
 ) -> Option<(Vec<&'a SetResult>, CertifiedProduct)> {
     certify_groups_with_interp(Some(&model.ip), chosen, 16_384, 1_024, |groups| {
         model
-            .symmetry_certificate_with_layout_opts(groups, allow_orbit)
-            .map(|(certificate, var_layouts)| CertifiedProduct { certificate, var_layouts })
+            .symmetry_certificate_with_spec_opts(groups, allow_orbit)
+            .map(|(certificate, layouts)| CertifiedProduct { certificate, layouts })
     })
 }
 

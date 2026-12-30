@@ -6,12 +6,12 @@ use tlx_sema::hir::{Expr, VarId};
 
 use super::const_oracle::InterpConstOracle;
 use super::{ProofCertKind, SymmetryCertificate, ViewKind};
-use crate::model::{behavior, Behavior, InterpModel};
+use crate::model::{behavior, Behavior, InterpModel, SymLayoutSpec};
 
 /// Convert a `tlx-sema` per-variable scalarset layout into a runtime
 /// `tlx-value` layout (interning field symbols and collapsing `IntKey`-free
 /// subtrees to `Plain`).
-fn convert_scalarset_layout(layout: &tlx_sema::optimize::ScalarsetLayout) -> tlx_value::ScalarsetLayout {
+pub(super) fn convert_scalarset_layout(layout: &tlx_sema::optimize::ScalarsetLayout) -> tlx_value::ScalarsetLayout {
     use tlx_sema::optimize::ScalarsetLayout as S;
     use tlx_value::ScalarsetLayout as V;
     match layout {
@@ -30,8 +30,17 @@ fn convert_scalarset_layout(layout: &tlx_sema::optimize::ScalarsetLayout) -> tlx
 }
 
 /// Convert `Option<Vec<tlx_sema::optimize::ScalarsetLayout>>` to runtime layouts.
-pub(super) fn convert_var_layouts(layouts: Option<Vec<tlx_sema::optimize::ScalarsetLayout>>) -> Option<Vec<tlx_value::ScalarsetLayout>> {
+fn convert_var_layouts(layouts: Option<&[tlx_sema::optimize::ScalarsetLayout]>) -> Option<Vec<tlx_value::ScalarsetLayout>> {
     layouts.map(|ls| ls.iter().map(convert_scalarset_layout).collect())
+}
+
+/// Convert `CertifiedSymmetry`'s optional `var_layouts` and `view_layout` into
+/// one unified runtime [`SymLayoutSpec`].
+pub(super) fn convert_sym_layouts(c: &tlx_sema::optimize::CertifiedSymmetry) -> SymLayoutSpec {
+    SymLayoutSpec {
+        var_layouts: convert_var_layouts(c.var_layouts.as_deref()),
+        view_layout: c.view_layout.as_ref().map(convert_scalarset_layout),
+    }
 }
 
 fn convert_scalarset_layout_to_sema(layout: &tlx_value::ScalarsetLayout) -> tlx_sema::optimize::ScalarsetLayout {
@@ -68,9 +77,12 @@ impl InterpModel {
     /// (`augmented_symmetry_certificate`).
     fn symmetry_cert_next_with(&self, declared: bool) -> Option<Expr> {
         let cfg = &self.ip.cfg;
-        if (!self.live.is_empty() && (self.state_projection || self.has_non_identity_view()))
-            || (!self.state_projection && matches!(self.classify_view(), ViewKind::Custom))
-            || self.ordered_projection.is_some()
+        let temporal_blocked = !self.live.is_empty()
+            && !self.has_temporal_state_projection()
+            && (self.has_automatic_projection() || self.has_non_identity_view());
+        if temporal_blocked
+            || (!self.has_automatic_projection() && matches!(self.classify_view(), ViewKind::Custom))
+            || self.ordered_projection().is_some()
             || (self.tau_action_count > 0 && (declared || !self.confluence_symmetry_eligible()))
             || (!declared && !self.group.is_empty())
             || !self.possible.is_empty()
@@ -86,7 +98,7 @@ impl InterpModel {
 
     /// Certify a disjoint product of full key permutation groups. This does not install it.
     pub fn symmetry_certificate(&self, groups: &[tlx_sema::optimize::SymGroup]) -> Option<SymmetryCertificate> {
-        self.symmetry_certificate_with_layout(groups).map(|(cert, _)| cert)
+        self.symmetry_certificate_with_spec_opts(groups, true).map(|(cert, _)| cert)
     }
 
     /// Certify a disjoint product of full key permutation groups, returning the
@@ -97,7 +109,7 @@ impl InterpModel {
         &self,
         groups: &[tlx_sema::optimize::SymGroup],
     ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
-        self.symmetry_certificate_with_layout_opts(groups, true)
+        self.symmetry_certificate_with_spec_opts(groups, true).map(|(cert, layouts)| (cert, layouts.var_layouts))
     }
 
     fn certify_full_symmetry_groups(
@@ -150,7 +162,7 @@ impl InterpModel {
         &self,
         f: impl FnOnce(&Expr, tlx_sema::optimize::CheckSpec<'_>, Option<&[VarId]>, &InterpConstOracle<'_>) -> Option<R>,
     ) -> Option<R> {
-        if !self.live.is_empty() || self.state_projection || self.tau_action_count > 0 {
+        if !self.live.is_empty() || self.has_automatic_projection() || self.tau_action_count > 0 {
             return None;
         }
         let retained_vars: Option<Vec<VarId>> = match self.classify_view() {
@@ -193,21 +205,28 @@ impl InterpModel {
         Some(SymmetryCertificate::new(ProofCertKind::FreshAllocSymmetry, lean))
     }
 
-    pub(in crate::model) fn symmetry_certificate_with_layout_opts(
+    pub(in crate::model) fn symmetry_certificate_with_spec_opts(
         &self,
         groups: &[tlx_sema::optimize::SymGroup],
         allow_orbit: bool,
-    ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
+    ) -> Option<(SymmetryCertificate, SymLayoutSpec)> {
         let has_int = groups.iter().any(|g| g.kind == tlx_sema::optimize::SymGroupKind::Int);
         self.with_sym_cert_inputs(false, |next, spec, oracle| {
             if self.tau_action_count > 0 {
                 if has_int {
                     return None;
                 }
-                return self.confluence_symmetry_certificate(next, groups).map(|cert| (cert, None));
+                return self.confluence_symmetry_certificate(next, groups).map(|cert| (cert, SymLayoutSpec::default()));
             }
             let cfg = &self.ip.cfg;
             if !self.live.is_empty() {
+                if self.has_automatic_projection() {
+                    // Composed temporal projection × symmetry dispatches here
+                    // once a temporal projection-symmetry certifier is wired;
+                    // fail closed rather than certifying unprojected
+                    // `TemporalSym` over a projected `VIEW`.
+                    return None;
+                }
                 let reified = self.live.reify_temporal(&self.ip)?;
                 let mut fair_buf = Vec::new();
                 let temporal = reified.as_temporal_spec(&mut fair_buf);
@@ -233,9 +252,10 @@ impl InterpModel {
                         Some(oracle),
                     )
                 })?;
-                return Some((SymmetryCertificate::new(certified.kind, certified.certificate), convert_var_layouts(certified.var_layouts)));
+                let layouts = convert_sym_layouts(&certified);
+                return Some((SymmetryCertificate::new(certified.kind, certified.certificate), layouts));
             }
-            if self.state_projection {
+            if self.has_automatic_projection() {
                 let certified = tlx_sema::optimize::symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
                     &self.ip.prog,
                     cfg,
@@ -246,7 +266,8 @@ impl InterpModel {
                     self.view.as_ref()?,
                     Some(oracle),
                 )?;
-                return Some((SymmetryCertificate::new(certified.kind, certified.certificate), convert_var_layouts(certified.var_layouts)));
+                let layouts = convert_sym_layouts(&certified);
+                return Some((SymmetryCertificate::new(certified.kind, certified.certificate), layouts));
             }
             match self.classify_view() {
                 ViewKind::OmittingTuple(retained) => {
@@ -264,18 +285,16 @@ impl InterpModel {
                         &retained,
                         span,
                     ) {
-                        return Some((cert, None));
+                        return Some((cert, SymLayoutSpec::default()));
                     }
-                    allow_orbit.then(|| self.fresh_alloc_symmetry_certificate(groups).map(|c| (c, None))).flatten()
+                    allow_orbit.then(|| self.fresh_alloc_symmetry_certificate(groups).map(|c| (c, SymLayoutSpec::default()))).flatten()
                 }
                 ViewKind::None | ViewKind::IdentityTuple(_) | ViewKind::Custom => {
                     if let Some(certified) = self.certify_full_symmetry_groups(next, spec, groups, oracle) {
-                        return Some((
-                            SymmetryCertificate::new(certified.kind, certified.certificate),
-                            convert_var_layouts(certified.var_layouts),
-                        ));
+                        let layouts = convert_sym_layouts(&certified);
+                        return Some((SymmetryCertificate::new(certified.kind, certified.certificate), layouts));
                     }
-                    allow_orbit.then(|| self.fresh_alloc_symmetry_certificate(groups).map(|c| (c, None))).flatten()
+                    allow_orbit.then(|| self.fresh_alloc_symmetry_certificate(groups).map(|c| (c, SymLayoutSpec::default()))).flatten()
                 }
             }
         })
@@ -290,23 +309,27 @@ impl InterpModel {
         &self,
         subgroup: &tlx_sema::optimize::SymSubgroup,
     ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
-        self.subgroup_symmetry_certificate_with_layout_opts(subgroup, true)
+        self.subgroup_symmetry_certificate_with_spec_opts(subgroup, true).map(|(cert, layouts)| (cert, layouts.var_layouts))
     }
 
-    pub(in crate::model) fn subgroup_symmetry_certificate_with_layout_opts(
+    pub(in crate::model) fn subgroup_symmetry_certificate_with_spec_opts(
         &self,
         subgroup: &tlx_sema::optimize::SymSubgroup,
         allow_orbit: bool,
-    ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
-        if self.state_projection {
+    ) -> Option<(SymmetryCertificate, SymLayoutSpec)> {
+        if self.has_automatic_projection() {
             return None;
         }
         if self.has_non_identity_view() {
-            return if allow_orbit { self.fresh_alloc_subgroup_symmetry_certificate(subgroup).map(|c| (c, None)) } else { None };
+            return if allow_orbit {
+                self.fresh_alloc_subgroup_symmetry_certificate(subgroup).map(|c| (c, SymLayoutSpec::default()))
+            } else {
+                None
+            };
         }
         self.with_sym_cert_inputs(false, |next, spec, oracle| {
             if self.tau_action_count > 0 {
-                return self.confluence_subgroup_symmetry_certificate(next, subgroup).map(|cert| (cert, None));
+                return self.confluence_subgroup_symmetry_certificate(next, subgroup).map(|cert| (cert, SymLayoutSpec::default()));
             }
             let cfg = &self.ip.cfg;
             if !self.live.is_empty() {
@@ -335,7 +358,8 @@ impl InterpModel {
                         Some(oracle),
                     )
                 })?;
-                return Some((SymmetryCertificate::new(c.kind, c.certificate), convert_var_layouts(c.var_layouts)));
+                let layouts = convert_sym_layouts(&c);
+                return Some((SymmetryCertificate::new(c.kind, c.certificate), layouts));
             }
             if let Some(c) = tlx_sema::optimize::subgroup_symmetry_certificate_with_spec_and_layout_with_oracle(
                 &self.ip.prog,
@@ -346,10 +370,11 @@ impl InterpModel {
                 subgroup,
                 Some(oracle),
             ) {
-                return Some((SymmetryCertificate::new(c.kind, c.certificate), convert_var_layouts(c.var_layouts)));
+                let layouts = convert_sym_layouts(&c);
+                return Some((SymmetryCertificate::new(c.kind, c.certificate), layouts));
             }
             if allow_orbit {
-                self.fresh_alloc_subgroup_symmetry_certificate(subgroup).map(|c| (c, None))
+                self.fresh_alloc_subgroup_symmetry_certificate(subgroup).map(|c| (c, SymLayoutSpec::default()))
             } else {
                 None
             }
@@ -362,15 +387,22 @@ impl InterpModel {
     /// one of those factors appears verbatim in `combined`, so the certificate
     /// covers the group actually installed. This does not install it.
     pub fn augmented_symmetry_certificate(&self, combined: &[tlx_sema::optimize::SymGroup]) -> Option<SymmetryCertificate> {
-        self.augmented_symmetry_certificate_with_layout(combined).map(|(cert, _)| cert)
+        self.augmented_symmetry_certificate_with_spec(combined).map(|(cert, _)| cert)
     }
 
     pub fn augmented_symmetry_certificate_with_layout(
         &self,
         combined: &[tlx_sema::optimize::SymGroup],
     ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
-        if self.state_projection {
-            return self.augmented_erasure_symmetry_certificate_with_layout(combined);
+        self.augmented_symmetry_certificate_with_spec(combined).map(|(cert, layouts)| (cert, layouts.var_layouts))
+    }
+
+    pub(in crate::model) fn augmented_symmetry_certificate_with_spec(
+        &self,
+        combined: &[tlx_sema::optimize::SymGroup],
+    ) -> Option<(SymmetryCertificate, SymLayoutSpec)> {
+        if self.has_automatic_projection() {
+            return self.augmented_projected_symmetry_certificate_with_spec(combined);
         }
         if self.has_non_identity_view() || self.ip.cfg.symmetry.is_none() {
             return None;
@@ -407,10 +439,12 @@ impl InterpModel {
                         Some(oracle),
                     )
                 })?;
-                return Some((SymmetryCertificate::new(c.kind, c.certificate), convert_var_layouts(c.var_layouts)));
+                let layouts = convert_sym_layouts(&c);
+                return Some((SymmetryCertificate::new(c.kind, c.certificate), layouts));
             }
             let c = self.certify_full_symmetry_groups(next, spec, combined, oracle)?;
-            Some((SymmetryCertificate::new(c.kind, c.certificate), convert_var_layouts(c.var_layouts)))
+            let layouts = convert_sym_layouts(&c);
+            Some((SymmetryCertificate::new(c.kind, c.certificate), layouts))
         })
     }
 
@@ -426,7 +460,7 @@ impl InterpModel {
         groups: &[tlx_sema::optimize::SymGroup],
         allow_orbit: bool,
     ) -> Option<SymmetryCertificate> {
-        if !self.live.is_empty() || self.state_projection || self.tau_action_count > 0 {
+        if !self.live.is_empty() || self.has_automatic_projection() || self.tau_action_count > 0 {
             return None;
         }
         if !self.has_non_identity_view() {

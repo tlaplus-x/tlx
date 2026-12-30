@@ -63,6 +63,7 @@ pub fn history_projection_with_spec(
             fields: vec![format!("{}.history", program.vars[i].name)],
             certificate,
             mathematical_counter_arithmetic: false,
+            view_layout: None,
         });
     }
     None

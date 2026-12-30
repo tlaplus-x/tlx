@@ -12,9 +12,12 @@ mod view_kind;
 
 use std::sync::Arc;
 
-pub use pipeline::{arithmetic_note_for_rule, AppliedReductionStage, PreservedGuarantees, ReductionPipeline, ReductionScope};
+pub use pipeline::{
+    arithmetic_note_for_rule, AppliedReductionStage, InstalledProjection, PreservedGuarantees, ReductionPipeline, ReductionScope,
+};
 pub use probe_select::ReducedProbe;
 pub use sweepline::EvalProgressPlan;
+use symmetry_cert::convert_scalarset_layout;
 use tlx_sema::hir::*;
 pub use tlx_sema::optimize::{ProofCertKind, ProofCertificate as SymmetryCertificate};
 use tlx_value::Value;
@@ -243,14 +246,7 @@ impl InterpModel {
                     if needs_merge_witness && !self.projection_merges(&projection) {
                         continue;
                     }
-                    let note = arithmetic_note_for_rule(rule, projection.mathematical_counter_arithmetic);
-                    let fields = projection.fields;
-                    let stage = AppliedReductionStage::new(rule, fields.clone(), note, projection.certificate);
-                    self.set_single_reduction_stage(stage);
-                    self.mathematical_counter_arithmetic = projection.mathematical_counter_arithmetic;
-                    self.ordered_projection = projection.ordered.map(Into::into);
-                    self.view = Some(projection.view);
-                    self.state_projection = true;
+                    let fields = self.install_automatic_projection(rule, projection, false);
                     return Some((rule, fields));
                 }
             }
@@ -262,13 +258,7 @@ impl InterpModel {
         // (zero state merges), so install it only after all state-merging
         // projections and `tau-confluence` prioritization decline.
         if let Some(projection) = standalone_derived {
-            let fields = projection.fields;
-            let stage = AppliedReductionStage::new("derived-state-projection", fields.clone(), None, projection.certificate);
-            self.set_single_reduction_stage(stage);
-            self.mathematical_counter_arithmetic = false;
-            self.ordered_projection = None;
-            self.view = Some(projection.view);
-            self.state_projection = true;
+            let fields = self.install_automatic_projection("derived-state-projection", projection, false);
             return Some(("derived-state-projection", fields));
         }
         None
@@ -296,16 +286,47 @@ impl InterpModel {
             temporal,
             sym_keys,
         )?;
-        let fields = projection.fields;
-        let stage = AppliedReductionStage::new("unobserved-state-projection", fields.clone(), None, projection.certificate);
-        self.set_single_reduction_stage(stage);
-        self.live.action_masks = None;
-        self.live.next_steps.clear();
-        self.mathematical_counter_arithmetic = false;
-        self.ordered_projection = None;
-        self.view = Some(projection.view);
-        self.state_projection = true;
+        let fields = self.install_automatic_projection("unobserved-state-projection", projection, false);
         Some(("unobserved-state-projection", fields))
+    }
+
+    /// Install a certified automatic state projection onto this model, recording
+    /// its [`AppliedReductionStage`], [`InstalledProjection`] metadata, and `VIEW`
+    /// expression in one place (`CODE-08`, `CODE-12`).
+    pub(super) fn install_automatic_projection(
+        &mut self,
+        rule: &'static str,
+        projection: tlx_sema::optimize::FieldProjection,
+        install_view_proj: bool,
+    ) -> Vec<String> {
+        let note = arithmetic_note_for_rule(rule, projection.mathematical_counter_arithmetic);
+        let fields = projection.fields;
+        let is_temporal = projection.certificate.kind.is_temporal();
+        let stage = AppliedReductionStage::new(rule, fields.clone(), note, projection.certificate);
+        self.set_single_reduction_stage(stage);
+        if is_temporal && !self.live.is_empty() {
+            self.live.action_masks = None;
+            self.live.next_steps.clear();
+        }
+        self.installed_projection = Some(InstalledProjection {
+            ordered: projection.ordered.map(Arc::new),
+            view_layout: projection.view_layout.as_ref().map(convert_scalarset_layout),
+            mathematical_counter_arithmetic: projection.mathematical_counter_arithmetic,
+        });
+        self.view = Some(projection.view);
+        self.view_projection = install_view_proj;
+        fields
+    }
+
+    /// Install a candidate projection's `VIEW` and [`InstalledProjection`]
+    /// metadata on a scratch probe model without cloning its Lean certificate.
+    pub(super) fn install_probe_projection(&mut self, projection: &tlx_sema::optimize::FieldProjection) {
+        self.installed_projection = Some(InstalledProjection {
+            ordered: projection.ordered.clone().map(Arc::new),
+            view_layout: projection.view_layout.as_ref().map(convert_scalarset_layout),
+            mathematical_counter_arithmetic: projection.mathematical_counter_arithmetic,
+        });
+        self.view = Some(projection.view.clone());
     }
 
     /// Merge-witness gate shared by standalone `phase-field-projection` and
@@ -435,8 +456,9 @@ impl InterpModel {
             self.warnings.retain(|w| w.kind != super::WarningKind::LivenessSymmetry);
         }
         let preserved = if temporal { PreservedGuarantees::safety_and_temporal() } else { PreservedGuarantees::safety() };
+        let has_proj = self.has_automatic_projection();
         let pipe = Arc::make_mut(&mut self.reduction_pipeline);
-        if (self.state_projection || self.tau_action_count > 0) && pipe.len() == 1 && !pipe.stages[0].is_standalone_symmetry() {
+        if (has_proj || self.tau_action_count > 0) && pipe.len() == 1 && !pipe.stages[0].is_standalone_symmetry() {
             let stage = &mut pipe.stages[0];
             stage.certificate = certificate;
             stage.preserved = preserved;
@@ -486,15 +508,21 @@ impl InterpModel {
     }
 
     pub fn mathematical_counter_arithmetic(&self) -> bool {
-        self.mathematical_counter_arithmetic
+        self.installed_projection.as_ref().is_some_and(|p| p.mathematical_counter_arithmetic)
     }
 
     pub fn ordered_projection(&self) -> Option<&tlx_sema::optimize::OrderedPlan> {
-        self.ordered_projection.as_deref()
+        self.installed_projection.as_ref().and_then(|p| p.ordered.as_deref())
+    }
+
+    /// Explicit `Int`-scalarset layout attached to the installed automatic
+    /// projection's transformed `VIEW`, if any.
+    pub fn projection_view_layout(&self) -> Option<&tlx_value::ScalarsetLayout> {
+        self.installed_projection.as_ref().and_then(|p| p.view_layout.as_ref())
     }
 
     pub(super) fn projected_value(&self, view: &Expr, values: &[Value], level: u32) -> EResult<Value> {
-        if let Some(plan) = &self.ordered_projection {
+        if let Some(plan) = self.ordered_projection() {
             super::ordered::project(plan, values)
         } else if let Some(parts) = tuple_var_values(view, values) {
             Ok(Value::tuple(parts))
@@ -505,11 +533,22 @@ impl InterpModel {
 
     /// An automatically certified projection, distinct from a declared VIEW.
     pub fn has_automatic_projection(&self) -> bool {
-        self.state_projection
+        self.installed_projection.is_some()
     }
 
     pub fn has_projected_symmetry(&self) -> bool {
-        (self.state_projection || self.view_projection) && !self.group.is_empty()
+        (self.has_automatic_projection() || self.view_projection) && !self.group.is_empty()
+    }
+
+    /// Effective `Int`-scalarset layout for canonicalizing the installed `VIEW`
+    /// value: prefers an explicit certified `view_layout` on `self.group` or
+    /// `self.installed_projection`, falling back to structural derivation from
+    /// `self.group.var_layouts()`.
+    fn effective_view_layout(&self) -> Option<std::borrow::Cow<'_, tlx_value::ScalarsetLayout>> {
+        if let Some(vl) = self.group.view_layout().or_else(|| self.projection_view_layout()) {
+            return Some(std::borrow::Cow::Borrowed(vl));
+        }
+        self.group.var_layouts().and_then(|ls| self.view_scalarset_layout(ls)).map(std::borrow::Cow::Owned)
     }
 
     /// Canonicalize the projected value, so forgotten fields cannot decide
@@ -517,11 +556,11 @@ impl InterpModel {
     /// different types from retained values; use the total structural order
     /// while respecting certified `Int`-scalarset layouts.
     pub(super) fn projected_orbit(&self, projected: Value) -> EResult<Value> {
-        let layout = self.group.var_layouts().and_then(|ls| self.view_scalarset_layout(ls));
-        let Some(p) = self.group.least_total_perm_with_layout(&projected, layout.as_ref())? else {
+        let layout = self.effective_view_layout();
+        let Some(p) = self.group.least_total_perm_with_layout(&projected, layout.as_deref())? else {
             return Ok(projected);
         };
-        let eff = layout.as_ref().unwrap_or(&tlx_value::ScalarsetLayout::Plain);
+        let eff = layout.as_deref().unwrap_or(&tlx_value::ScalarsetLayout::Plain);
         Ok(p.apply_with_layout(&projected, eff)?.unwrap_or(projected))
     }
 
@@ -532,7 +571,7 @@ impl InterpModel {
     /// falls back to `least_total_state_perm` if TLC comparison encounters
     /// mixed types.
     pub(super) fn projected_orbit_fp(&self, view: &Expr, vals: &[Value], level: u32) -> EResult<u64> {
-        if self.ordered_projection.is_none() {
+        if self.ordered_projection().is_none() && self.group.view_layout().is_none() && self.projection_view_layout().is_none() {
             if let Some(vars) = self.tuple_view_vars() {
                 let order: Vec<usize> = vars.iter().map(|v| v.idx()).collect();
                 let opt_p = match self.group.least_perm(&mut super::symmetry::StateVals::Given(vals), &order) {
@@ -618,5 +657,166 @@ Inv == /\ clock \in Nat /\ records \in [{1} -> [created: Nat, payload: {"x"}] \c
         assert_eq!(rule, "relative-age-projection");
         assert!(model.projection_certificate().unwrap().contains("Test.select"));
         assert!(model.projection_certificate().unwrap().contains("GeneratedAgeHistory"));
+    }
+
+    #[test]
+    fn installed_projection_lifecycle_and_temporal_augmented_gating() {
+        let spec = r#"---- MODULE TempProjGate ----
+EXTENDS Naturals, TLC
+CONSTANTS Proc
+VARIABLE pc, aux
+Sym == Permutations(Proc)
+Init == pc = [p \in Proc |-> 0] /\ aux = 0
+Next == (\E p \in Proc : pc[p] = 0 /\ pc' = [pc EXCEPT ![p] = 1] /\ aux' = aux) \/ UNCHANGED <<pc, aux>>
+Live == []<>(\E p \in Proc : pc[p] = 1)
+====
+"#;
+        let cfg = "CONSTANTS\n  Proc = {p1, p2}\nINIT Init\nNEXT Next\nSYMMETRY Sym\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n";
+        let dir = tlx_testkit::TempDir::with_spec("temp-proj-gate", spec, cfg);
+        let p = Program::load(&dir.join("TempProjGate.tla"), &[]).unwrap();
+        let ip = Interp::new(p, tlx_front::cfg::parse_cfg(cfg).unwrap()).unwrap();
+        let mut m = InterpModel::new(ip).unwrap();
+
+        assert!(!m.has_automatic_projection());
+        assert!(!m.has_temporal_state_projection());
+        assert!(m.projection_view_layout().is_none());
+        assert!(m.ordered_projection().is_none());
+        assert!(!m.mathematical_counter_arithmetic());
+
+        let view_expr = Expr::new(ExprKind::Var(VarId(0)), Span::default());
+        let safety_proj = tlx_sema::optimize::FieldProjection {
+            view: view_expr.clone(),
+            fields: vec!["aux".into()],
+            certificate: SymmetryCertificate::new(ProofCertKind::Erasure, String::new()),
+            ordered: None,
+            view_layout: Some(tlx_sema::optimize::ScalarsetLayout::Plain),
+            mathematical_counter_arithmetic: true,
+        };
+        m.install_automatic_projection("unobserved-state-projection", safety_proj, true);
+        assert!(m.has_automatic_projection());
+        assert!(!m.has_temporal_state_projection());
+        assert_eq!(m.projection_view_layout(), Some(&tlx_value::ScalarsetLayout::Plain));
+        assert!(m.mathematical_counter_arithmetic());
+
+        // Installing a temporal projection atomically replaces metadata & flips `has_temporal_state_projection`.
+        let temporal_proj = tlx_sema::optimize::FieldProjection {
+            view: view_expr,
+            fields: vec!["aux".into()],
+            certificate: SymmetryCertificate::new(ProofCertKind::ErasedTemporal, String::new()),
+            ordered: None,
+            view_layout: Some(tlx_sema::optimize::ScalarsetLayout::IntKey(0)),
+            mathematical_counter_arithmetic: false,
+        };
+        m.install_automatic_projection("unobserved-state-projection", temporal_proj, false);
+        assert!(m.has_automatic_projection());
+        assert!(m.has_temporal_state_projection());
+        assert_eq!(m.projection_view_layout(), Some(&tlx_value::ScalarsetLayout::IntKey));
+        assert!(!m.mathematical_counter_arithmetic());
+
+        // `install_augmented_symmetry_with_spec` must refuse a safety-only symmetry certificate on a
+        // live model with an installed temporal state projection.
+        let p1 = tlx_value::SymAtom::Model(tlx_value::Sym::new("p1"));
+        let p2 = tlx_value::SymAtom::Model(tlx_value::Sym::new("p2"));
+        let swap = std::collections::HashMap::from([
+            (p1, Value::ModelValue(tlx_value::Sym::new("p2"))),
+            (p2, Value::ModelValue(tlx_value::Sym::new("p1"))),
+        ]);
+        let safety_cert = SymmetryCertificate::new(ProofCertKind::ErasedEquivSymmetry, String::new());
+        let err = m
+            .install_augmented_symmetry_with_spec(
+                vec![vec![p1, p2]],
+                vec![swap.clone()],
+                super::super::SymLayoutSpec::default(),
+                safety_cert,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("liveness projection"), "unexpected error: {err}");
+
+        // A temporal symmetry certificate IS permitted through the unified gate.
+        let temporal_cert = SymmetryCertificate::new(ProofCertKind::TemporalSymmetry, String::new());
+        m.install_augmented_symmetry_with_spec(vec![vec![p1, p2]], vec![swap], super::super::SymLayoutSpec::default(), temporal_cert)
+            .expect("temporal symmetry cert over temporal state projection must pass gate");
+        assert!(m.has_projected_symmetry());
+    }
+
+    #[test]
+    fn sym_layout_spec_view_layout_canonicalizes_transformed_int_key_view_and_honors_plain_override() {
+        use std::collections::HashMap;
+        use tlx_value::{ScalarsetLayout, SymAtom};
+
+        let spec = r#"---- MODULE ViewLayout ----
+EXTENDS Naturals
+CONSTANTS P
+VARIABLES x, tag
+Init == x \in [P -> {0, 1}] /\ tag \in {1, 2}
+Next == UNCHANGED <<x, tag>>
+RecView == [count |-> tag, m |-> x]
+PlainView == IF x[1] = x[2] THEN 1 ELSE 2
+====
+"#;
+        let int_swap = vec![HashMap::from([(SymAtom::Int(1), Value::Int(2)), (SymAtom::Int(2), Value::Int(1))])];
+        let var_layouts = vec![
+            ScalarsetLayout::Func { dom: Box::new(ScalarsetLayout::IntKey), range: Box::new(ScalarsetLayout::Plain) },
+            ScalarsetLayout::Plain,
+        ];
+
+        // 1. Computed record VIEW `[count |-> tag, m |-> x]` with explicit `view_layout`:
+        //    `m`'s domain is IntKey (permuted by S_2), while `count` is Plain Int (unpermuted).
+        let cfg_rec = "CONSTANTS\n  P = {1, 2}\nINIT Init\nNEXT Next\nVIEW RecView\nCHECK_DEADLOCK FALSE\n";
+        let dir = tlx_testkit::TempDir::with_spec("view-layout-rec", spec, cfg_rec);
+        let p = Program::load(&dir.join("ViewLayout.tla"), &[]).unwrap();
+        let ip = Interp::new(p, tlx_front::cfg::parse_cfg(cfg_rec).unwrap()).unwrap();
+        let mut m = InterpModel::new(ip).unwrap();
+        let view_layout = ScalarsetLayout::Record(Box::from([
+            (tlx_value::Sym::new("count"), ScalarsetLayout::Plain),
+            (
+                tlx_value::Sym::new("m"),
+                ScalarsetLayout::Func { dom: Box::new(ScalarsetLayout::IntKey), range: Box::new(ScalarsetLayout::Plain) },
+            ),
+        ]))
+        .normalize();
+        // Structural derivation from `var_layouts` alone cannot synthesize a Record VIEW layout.
+        assert!(m.view_scalarset_layout(&var_layouts).is_none());
+        m.apply_symmetry_with_spec(
+            int_swap.clone(),
+            super::super::SymLayoutSpec { var_layouts: Some(var_layouts.clone()), view_layout: Some(view_layout.clone()) },
+        )
+        .unwrap();
+        m.install_view_projection();
+        assert_eq!(m.view_scalarset_layout(&var_layouts), Some(view_layout));
+
+        let fn_10 =
+            Value::Fcn(Arc::from(vec![(Value::Int(1), Value::Int(1)), (Value::Int(2), Value::Int(0))]), tlx_value::FcnDom::Enumerated);
+        let fn_01 =
+            Value::Fcn(Arc::from(vec![(Value::Int(1), Value::Int(0)), (Value::Int(2), Value::Int(1))]), tlx_value::FcnDom::Enumerated);
+        let s1 = Arc::from([fn_10.clone(), Value::Int(2)]);
+        let s2 = Arc::from([fn_01, Value::Int(2)]);
+        let s_tag1 = Arc::from([fn_10, Value::Int(1)]);
+
+        let v_expr = m.view.clone().unwrap();
+        let p1 = m.projected_orbit(m.projected_value(&v_expr, &s1, 0).unwrap()).unwrap();
+        let p2 = m.projected_orbit(m.projected_value(&v_expr, &s2, 0).unwrap()).unwrap();
+        let p_tag1 = m.projected_orbit(m.projected_value(&v_expr, &s_tag1, 0).unwrap()).unwrap();
+        assert_eq!(p1, p2, "symmetric concrete states must share canonical transformed VIEW value");
+        assert_ne!(p1, p_tag1, "Plain `count` field must NOT be permuted by IntKey swap");
+        assert_eq!(m.compute_fp(&s1, 0, None).unwrap(), m.compute_fp(&s2, 0, None).unwrap());
+        assert_ne!(m.compute_fp(&s1, 0, None).unwrap(), m.compute_fp(&s_tag1, 0, None).unwrap());
+
+        // 2. Explicit `view_layout = Some(ScalarsetLayout::Plain)` overrides `IntKey`-bearing `var_layouts`
+        //    so plain integer summary `PlainView` is never permuted.
+        let cfg_plain = "CONSTANTS\n  P = {1, 2}\nINIT Init\nNEXT Next\nVIEW PlainView\nCHECK_DEADLOCK FALSE\n";
+        let dir2 = tlx_testkit::TempDir::with_spec("view-layout-plain", spec, cfg_plain);
+        let p2_prog = Program::load(&dir2.join("ViewLayout.tla"), &[]).unwrap();
+        let ip2 = Interp::new(p2_prog, tlx_front::cfg::parse_cfg(cfg_plain).unwrap()).unwrap();
+        let mut m2 = InterpModel::new(ip2).unwrap();
+        m2.apply_symmetry_with_spec(
+            int_swap,
+            super::super::SymLayoutSpec { var_layouts: Some(var_layouts.clone()), view_layout: Some(ScalarsetLayout::Plain) },
+        )
+        .unwrap();
+        m2.install_view_projection();
+        assert_eq!(m2.view_scalarset_layout(&var_layouts), Some(ScalarsetLayout::Plain));
+        let pv = m2.projected_orbit(Value::Int(2)).unwrap();
+        assert_eq!(pv, Value::Int(2), "Some(Plain) view_layout must keep plain Int VIEW value unpermuted");
     }
 }

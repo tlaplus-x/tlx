@@ -349,14 +349,16 @@ impl AsRef<str> for ProofCertificate {
     }
 }
 
-/// A certified symmetry proof together with its typed [`ProofCertKind`] and
+/// A certified symmetry proof together with its typed [`ProofCertKind`],
 /// optional position-directed per-variable layouts (present whenever any
-/// `SymGroupKind::Int` group is active).
+/// `SymGroupKind::Int` group is active), and optional explicit transformed
+/// `VIEW` layout (when a projection rewrites the `VIEW` value shape).
 #[derive(Clone, Debug)]
 pub struct CertifiedSymmetry {
     pub kind: ProofCertKind,
     pub certificate: String,
     pub var_layouts: Option<Vec<ScalarsetLayout>>,
+    pub view_layout: Option<ScalarsetLayout>,
 }
 
 /// A sort-preserving permutation subgroup `G <= prod_i Sym(S_i)` specified by
@@ -585,4 +587,7 @@ pub struct FieldProjection {
     /// natural-number semantics (at least one projected counter is not
     /// statically proved `<= i32::MAX`).
     pub mathematical_counter_arithmetic: bool,
+    /// Optional explicit position-directed `Int`-scalarset layout for a
+    /// transformed `VIEW` value whose shape differs from concrete state slots.
+    pub view_layout: Option<ScalarsetLayout>,
 }

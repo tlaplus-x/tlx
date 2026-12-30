@@ -607,6 +607,42 @@ fn const_val_sort(group_is_int: &[bool], atom_ids: &BTreeMap<&AtomKey, usize>, c
     }
 }
 
+fn build_sort_check_inputs(groups: &[GroupInfo], atoms: &[AtomKey], consts: Option<&[ConstVal]>) -> Option<(Vec<bool>, Vec<SortTy>)> {
+    let group_is_int: Vec<bool> = groups.iter().map(|g| g.kind == SymGroupKind::Int).collect();
+    let atom_ids: BTreeMap<&AtomKey, usize> = atoms.iter().enumerate().map(|(i, a)| (a, i)).collect();
+    let const_sorts: Vec<SortTy> = match consts {
+        Some(cs) => {
+            let sorts: Vec<SortTy> = cs.iter().map(|c| const_val_sort(&group_is_int, &atom_ids, c)).collect();
+            if sorts.iter().any(SortTy::is_top) {
+                return None;
+            }
+            sorts
+        }
+        None => Vec::new(),
+    };
+    Some((group_is_int, const_sorts))
+}
+
+/// Validate a single `FormId` directly on the shared [`RuleIr`] arena under a
+/// head-first De Bruijn local sort environment (matching Lean 4's
+/// `checkFormSort`, where `env_head_first[0]` is `LocalVar(0)`).
+#[allow(dead_code)] // Shared sort-check entrypoint under caller-supplied local environments; exercised by `sort_check::tests`
+pub(in crate::optimize::phase) fn check_form_sort(
+    ir: &RuleIr,
+    groups: &[GroupInfo],
+    atoms: &[AtomKey],
+    var_sorts: &[SortTy],
+    consts: Option<&[ConstVal]>,
+    env_head_first: &[SortTy],
+    root: FormId,
+) -> bool {
+    let Some((group_is_int, const_sorts)) = build_sort_check_inputs(groups, atoms, consts) else {
+        return false;
+    };
+    let ctx = eval::SortCheckCtx { ir, group_is_int: &group_is_int, atoms, var_sorts, const_sorts: &const_sorts };
+    ctx.check_form_id_with_env(root, env_head_first)
+}
+
 /// Validate `checkModelSorts` (or `checkSubgroupModelSorts` when `consts` is `Some`)
 /// plus any additional temporal `FormId`s directly on the shared [`RuleIr`] arena
 /// in exact lockstep with Lean 4.
@@ -619,17 +655,8 @@ pub(in crate::optimize::phase) fn check_model_sorts(
     forms: &SafetyFormIds,
     extra_forms: &[FormId],
 ) -> bool {
-    let group_is_int: Vec<bool> = groups.iter().map(|g| g.kind == SymGroupKind::Int).collect();
-    let atom_ids: BTreeMap<&AtomKey, usize> = atoms.iter().enumerate().map(|(i, a)| (a, i)).collect();
-    let const_sorts: Vec<SortTy> = match consts {
-        Some(cs) => {
-            let sorts: Vec<SortTy> = cs.iter().map(|c| const_val_sort(&group_is_int, &atom_ids, c)).collect();
-            if sorts.iter().any(SortTy::is_top) {
-                return false;
-            }
-            sorts
-        }
-        None => Vec::new(),
+    let Some((group_is_int, const_sorts)) = build_sort_check_inputs(groups, atoms, consts) else {
+        return false;
     };
     let ctx = eval::SortCheckCtx { ir, group_is_int: &group_is_int, atoms, var_sorts, const_sorts: &const_sorts };
     let mut all_forms: Vec<FormId> = Vec::with_capacity(7 + extra_forms.len());
@@ -797,5 +824,55 @@ mod tests {
         let pow_obs = ir.push_form(RuleForm::IsFiniteSet(deep_pow)).unwrap();
         let forms_pow = base_forms(&mut ir, init, next, pow_obs);
         assert!(!check_model_sorts(&ir, &groups, &atoms, &var_sorts, None, &forms_pow, &[]));
+    }
+
+    #[test]
+    fn check_form_sort_respects_head_first_local_env() {
+        let groups = [int_group(&[1, 2, 3])];
+        let atoms = [AtomKey::Int(0), AtomKey::Int(1)];
+        let var_sorts = [SortTy::AnyKeyFree, SortTy::Key(0)];
+        let mut ir = RuleIr::new();
+        let l0 = ir.push_expr(RuleExpr::LocalVar(0)).unwrap();
+        let l1 = ir.push_expr(RuleExpr::LocalVar(1)).unwrap();
+        let l2 = ir.push_expr(RuleExpr::LocalVar(2)).unwrap();
+        let v1 = ir.push_expr(RuleExpr::Var(RuleVar::State(1))).unwrap();
+        let a0 = ir.push_expr(RuleExpr::Atom(0)).unwrap();
+        let a1 = ir.push_expr(RuleExpr::Atom(1)).unwrap();
+        let g0 = ir.push_set_pred(RuleSetPred::Group(1)).unwrap();
+
+        // Head-first env: LocalVar(0) : Key(0), LocalVar(1) : AnyKeyFree.
+        let env = [SortTy::Key(0), SortTy::AnyKeyFree];
+        let f_mem_l0 = ir.push_form(RuleForm::Mem(l0, g0)).unwrap();
+        let f_eq_l0_v1 = ir.push_form(RuleForm::Eq(l0, v1)).unwrap();
+        let f_rel_l1 = ir.push_form(RuleForm::AtomRel { id: 0, args: vec![l1, a0] }).unwrap();
+        assert!(check_form_sort(&ir, &groups, &atoms, &var_sorts, None, &env, f_mem_l0));
+        assert!(check_form_sort(&ir, &groups, &atoms, &var_sorts, None, &env, f_eq_l0_v1));
+        assert!(check_form_sort(&ir, &groups, &atoms, &var_sorts, None, &env, f_rel_l1));
+
+        // Under an inner `\A x \in Group(1)`, De Bruijn shifts:
+        // LocalVar(0) = new Key(0), LocalVar(1) = outer Key(0), LocalVar(2) = outer AnyKeyFree.
+        let f_eq_l0_l1 = ir.push_form(RuleForm::Eq(l0, l1)).unwrap();
+        let f_forall_key = ir.push_form(RuleForm::All(g0, f_eq_l0_l1)).unwrap();
+        let f_rel_l2 = ir.push_form(RuleForm::AtomRel { id: 0, args: vec![l2, a1] }).unwrap();
+        let f_forall_plain = ir.push_form(RuleForm::All(g0, f_rel_l2)).unwrap();
+        assert!(check_form_sort(&ir, &groups, &atoms, &var_sorts, None, &env, f_forall_key));
+        assert!(check_form_sort(&ir, &groups, &atoms, &var_sorts, None, &env, f_forall_plain));
+
+        // Reversing the head-first environment flips LocalVar(0) and LocalVar(1), proving
+        // index 0 is genuinely the head (not stack bottom).
+        let swapped = [SortTy::AnyKeyFree, SortTy::Key(0)];
+        assert!(!check_form_sort(&ir, &groups, &atoms, &var_sorts, None, &swapped, f_mem_l0));
+        assert!(!check_form_sort(&ir, &groups, &atoms, &var_sorts, None, &swapped, f_rel_l1));
+        assert!(!check_form_sort(&ir, &groups, &atoms, &var_sorts, None, &swapped, f_forall_key));
+        assert!(!check_form_sort(&ir, &groups, &atoms, &var_sorts, None, &swapped, f_forall_plain));
+
+        // Out-of-bounds local, Key-vs-Atom equality, and AtomOp on Key(0) all fail closed.
+        let f_oob = ir.push_form(RuleForm::AtomRel { id: 0, args: vec![l2, a0] }).unwrap();
+        let f_eq_bad = ir.push_form(RuleForm::Eq(l0, a0)).unwrap();
+        let e_op_bad = ir.push_expr(RuleExpr::AtomOp { id: 0, args: vec![l0, a1] }).unwrap();
+        let f_op_bad = ir.push_form(RuleForm::Eq(e_op_bad, a0)).unwrap();
+        assert!(!check_form_sort(&ir, &groups, &atoms, &var_sorts, None, &env, f_oob));
+        assert!(!check_form_sort(&ir, &groups, &atoms, &var_sorts, None, &env, f_eq_bad));
+        assert!(!check_form_sort(&ir, &groups, &atoms, &var_sorts, None, &env, f_op_bad));
     }
 }

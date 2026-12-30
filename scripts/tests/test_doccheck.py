@@ -305,6 +305,7 @@ class DoccheckTest(unittest.TestCase):
         code = (
             "fn install() {\n"
             "    let _ = AppliedReductionStage::new(\"new-rule-projection\", Vec::new(), None, cert);\n"
+            "    let _ = self.install_automatic_projection(\"auto-rule-projection\", proj, false);\n"
             "}\n"
             "fn candidates() {\n"
             "    let candidates = std::iter::once_with(|| {\n"
@@ -321,13 +322,14 @@ class DoccheckTest(unittest.TestCase):
         bad = run_doccheck(files)
         self.assertEqual(bad.returncode, 1, bad.stdout + bad.stderr)
         self.assertIn("docs/configuration.md: missing reduction rule new-rule-projection", bad.stdout)
+        self.assertIn("docs/configuration.md: missing reduction rule auto-rule-projection", bad.stdout)
         self.assertIn("docs/configuration.md: missing reduction rule table-rule-projection", bad.stdout)
         self.assertIn("missing reduction rule new-rule-projection (not in docs/optimization.md or docs/reductions.md)",
                       bad.stdout)
         files["docs/configuration.md"] = (
-            "# Configuration\n\n`new-rule-projection` and `table-rule-projection`.\n"
+            "# Configuration\n\n`new-rule-projection`, `auto-rule-projection`, and `table-rule-projection`.\n"
         )
-        files["docs/optimization.md"] = "# Optimization\n\n`new-rule-projection`.\n"
+        files["docs/optimization.md"] = "# Optimization\n\n`new-rule-projection` and `auto-rule-projection`.\n"
         files["docs/reductions.md"] = "# Reductions\n\n`table-rule-projection`.\n"
         good = run_doccheck(files)
         self.assertEqual(good.returncode, 0, good.stdout + good.stderr)

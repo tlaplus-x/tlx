@@ -35,6 +35,7 @@ mod sweepline;
 pub(crate) mod sym_norm;
 mod sym_totality;
 mod temporal_sym;
+mod temporal_util;
 mod threshold;
 
 pub use age::age_projection_with_spec;
@@ -171,7 +172,7 @@ pub fn phase_projection_with_spec_avoiding_keys(
         return None;
     }
     let certificate = ProofCertificate::new(ProofCertKind::PhaseField, expand.attach_const_subst(cert)?);
-    Some(FieldProjection { ordered: None, view, fields, certificate, mathematical_counter_arithmetic: false })
+    Some(FieldProjection { ordered: None, view, fields, certificate, mathematical_counter_arithmetic: false, view_layout: None })
 }
 
 /// Certify a declared tuple `VIEW`, described by the exact retained variable

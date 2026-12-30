@@ -1,5 +1,6 @@
 /- Connected temporal erasure certificate (`ErasedTemporalRule`) over
-`Rules.lean`, `ErasureCertificate.lean`, and `TemporalLogic.lean`.
+`Rules.lean`, `ErasureCertificate.lean`, `TemporalLogic.lean`, and
+`TemporalProjection.lean`.
 
 Covers erasing unobserved variables (including intra-step primed-scratch
 variables `v' = rhs(C, C')`) and unobserved fields of fixed-schema records
@@ -11,15 +12,15 @@ proving:
   fairness subscript `sub` mentions erased coordinates, no hidden-writing
   branch can satisfy `fairAction k c d` without also changing retained `sub_C`,
 - exact equivalence of concrete and reduced fairness taken/enabled predicates,
-- forward projection (`trace_projects`) and backward lifting
-  (`reduced_trace_lifts`) of stuttering-closed admitted fair traces,
-- full LTL verdict equivalence (`temporal_optimization_correct`), and
+  trace projection/lifting, and full LTL verdict equivalence by delegating to
+  `TemporalProjectionRule.TemporalProjection`, and
 - concrete lasso closure in at most 2 cycle unrollings (`reduced_lasso_lifts`)
-  via coordinatewise overwrite-or-identity idempotence (`F (F h) = F h`),
-  holding even over infinite hidden value domains `V`. -/
+  via coordinatewise overwrite-or-identity idempotence (`F (F h) = F h`) and
+  `TemporalProjection.reduced_lasso_lifts_of_two_round_closure`, holding even
+  over infinite hidden value domains `V`. -/
 set_option autoImplicit false
 namespace TlxOptimization.ErasedTemporalRule
-open TlxOptimization ErasureRule
+open TlxOptimization ErasureRule TemporalProjectionRule
 noncomputable section
 
 /-- A single-coordinate map `V → V` is memoryless overwrite-or-identity if it
@@ -150,34 +151,12 @@ theorem constrained_certificate :
     ConstrainedCertificate m.constrainedConcrete m.constrainedReduced m.project :=
   m.toErasureModel.constrained_certificate
 
-/-! ### Admitted Temporal Traces & Subscript Soundness -/
+/-! ### Subscript Soundness & Delegation to `TemporalProjectionRule` -/
 
-def admittedInitConcrete (s : C × (Fin HiddenCount → V)) : Prop :=
-  m.concrete.initial s ∧ m.constraint s.1
-
-def admittedStepConcrete (s t : C × (Fin HiddenCount → V)) : Prop :=
-  m.concrete.next s t ∧ m.constraint t.1 ∧ m.actionConstraint s.1 t.1
-
-def admittedOrStutterConcrete (s t : C × (Fin HiddenCount → V)) : Prop :=
-  m.admittedStepConcrete s t ∨ s = t
-
-def rawOrStutterConcrete (s t : C × (Fin HiddenCount → V)) : Prop :=
+abbrev rawOrStutterConcrete (s t : C × (Fin HiddenCount → V)) : Prop :=
   m.concrete.next s t ∨ s = t
 
-theorem admittedOrStutterConcrete_imp_raw {s t : C × (Fin HiddenCount → V)}
-    (h : m.admittedOrStutterConcrete s t) : m.rawOrStutterConcrete s t :=
-  h.elim (fun ha => Or.inl ha.1) Or.inr
-
-def admittedInitReduced (c : C) : Prop :=
-  m.reduced.initial c ∧ m.constraint c
-
-def admittedStepReduced (c d : C) : Prop :=
-  m.reduced.next c d ∧ m.constraint d ∧ m.actionConstraint c d
-
-def admittedOrStutterReduced (c d : C) : Prop :=
-  m.admittedStepReduced c d ∨ c = d
-
-def rawOrStutterReduced (c d : C) : Prop :=
+abbrev rawOrStutterReduced (c d : C) : Prop :=
   m.reduced.next c d ∨ c = d
 
 /-- Concrete fairness taken predicate: `fairAction k s.1 t.1` together with
@@ -205,94 +184,94 @@ theorem fairTaken_iff_of_step {k : Fin m.fairCount} {s t : C × (Fin HiddenCount
   · rintro ⟨hact, hsub⟩
     exact ⟨hact, Or.inl hsub⟩
 
-/-- Graph-step fairness enabledness quantifies over raw `Next` successors and
-stuttering (including `CONSTRAINT`/`ACTION_CONSTRAINT`-rejected successors),
-matching TLC and `tlx-eval`'s `StateAtom::EnabledVia` while traces still
-restrict steps to `admittedOrStutterConcrete` / `admittedOrStutterReduced`. -/
-def concreteFairEnabled (k : Fin m.fairCount) (s : C × (Fin HiddenCount → V)) : Prop :=
-  if m.fairEnabledIsGraph k then
-    ∃ t, m.rawOrStutterConcrete s t ∧ m.concreteFairTaken k s t
-  else
-    m.fairRawEnabled k s.1
+def toTemporalProjection :
+    TemporalProjection (C × (Fin HiddenCount → V)) C m.stateAtomCount m.actionAtomCount m.fairCount where
+  concrete := m.constrainedConcrete
+  reduced := m.constrainedReduced
+  project := m.project
+  valid := fun _ => True
+  initialValid := fun _ _ => trivial
+  closed := fun _ _ _ _ => trivial
+  initial := m.certificate.initial
+  forward := fun s t _ h => (m.certificate.next s t.1).mpr ⟨t, h, rfl⟩
+  backward := fun s a _ h => (m.certificate.next s a).mp h
+  constraint_iff := fun _ _ => Iff.rfl
+  actionConstraint_iff := fun _ _ _ _ => Iff.rfl
+  concreteStateAtom := fun i s => m.stateAtom i s.1
+  reducedStateAtom := m.stateAtom
+  stateAtom_iff := fun _ _ _ => Iff.rfl
+  concreteActionAtom := fun j s t => m.actionAtom j s.1 t.1
+  reducedActionAtom := m.actionAtom
+  actionAtom_iff := fun _ _ _ _ _ => Iff.rfl
+  fairStrong := m.fairStrong
+  fairEnabledIsGraph := m.fairEnabledIsGraph
+  concreteFairTaken := m.concreteFairTaken
+  reducedFairTaken := m.reducedFairTaken
+  concreteFairRawEnabled := fun k s => m.fairRawEnabled k s.1
+  reducedFairRawEnabled := m.fairRawEnabled
+  fairTaken_iff_of_step := fun _ _ _ _ hstep => m.fairTaken_iff_of_step hstep
+  fairRawEnabled_iff := fun _ _ _ => Iff.rfl
 
-def reducedFairEnabled (k : Fin m.fairCount) (c : C) : Prop :=
-  if m.fairEnabledIsGraph k then
-    ∃ d, m.rawOrStutterReduced c d ∧ m.reducedFairTaken k c d
-  else
-    m.fairRawEnabled k c
+abbrev ConcreteFairTrace (σ : Nat → C × (Fin HiddenCount → V)) : Prop :=
+  m.toTemporalProjection.ConcreteFairTrace σ
+
+abbrev ReducedFairTrace (τ : Nat → C) : Prop :=
+  m.toTemporalProjection.ReducedFairTrace τ
+
+abbrev evalConcreteLtl (φ : LtlFormula m.stateAtomCount m.actionAtomCount)
+    (σ : Nat → C × (Fin HiddenCount → V)) (n : Nat) : Prop :=
+  m.toTemporalProjection.evalConcreteLtl φ σ n
+
+abbrev evalReducedLtl (φ : LtlFormula m.stateAtomCount m.actionAtomCount)
+    (τ : Nat → C) (n : Nat) : Prop :=
+  m.toTemporalProjection.evalReducedLtl φ τ n
+
+abbrev concreteFairEnabled (k : Fin m.fairCount) (s : C × (Fin HiddenCount → V)) : Prop :=
+  m.toTemporalProjection.concreteFairEnabled k s
+
+abbrev reducedFairEnabled (k : Fin m.fairCount) (c : C) : Prop :=
+  m.toTemporalProjection.reducedFairEnabled k c
 
 theorem fairEnabled_iff (k : Fin m.fairCount) (s : C × (Fin HiddenCount → V)) :
-    m.concreteFairEnabled k s ↔ m.reducedFairEnabled k s.1 := by
-  unfold concreteFairEnabled reducedFairEnabled
-  cases h : m.fairEnabledIsGraph k
-  · simp only [Bool.false_eq_true, ↓reduceIte]
-  · simp only [↓reduceIte]
-    constructor
-    · rintro ⟨t, hst, htk⟩
-      refine ⟨t.1, ?_, (m.fairTaken_iff_of_step hst).mp htk⟩
-      rcases hst with ⟨choice, hbr, _⟩ | heq
-      · exact Or.inl ⟨choice, hbr⟩
-      · exact Or.inr (congrArg Prod.fst heq)
-    · rintro ⟨d, hcd, htk⟩
-      rcases hcd with ⟨choice, hbr⟩ | heq
-      · let t : C × (Fin HiddenCount → V) := (d, m.applyBranch choice.1 s.1 d choice.2 s.2)
-        have hst : m.rawOrStutterConcrete s t :=
-          Or.inl ⟨choice, hbr, rfl⟩
-        exact ⟨t, hst, (m.fairTaken_iff_of_step hst).mpr htk⟩
-      · subst heq
-        exact ⟨s, Or.inr rfl, (m.fairTaken_iff_of_step (Or.inr rfl)).mpr htk⟩
-
-def ConcreteFairTrace (σ : Nat → C × (Fin HiddenCount → V)) : Prop :=
-  m.admittedInitConcrete (σ 0) ∧
-  (∀ n, m.admittedOrStutterConcrete (σ n) (σ (n + 1))) ∧
-  ∀ k : Fin m.fairCount,
-    satisfiesFair (m.fairStrong k)
-      (fun n => m.concreteFairEnabled k (σ n))
-      (fun n => m.concreteFairTaken k (σ n) (σ (n + 1)))
-
-def ReducedFairTrace (τ : Nat → C) : Prop :=
-  m.admittedInitReduced (τ 0) ∧
-  (∀ n, m.admittedOrStutterReduced (τ n) (τ (n + 1))) ∧
-  ∀ k : Fin m.fairCount,
-    satisfiesFair (m.fairStrong k)
-      (fun n => m.reducedFairEnabled k (τ n))
-      (fun n => m.reducedFairTaken k (τ n) (τ (n + 1)))
-
-def evalConcreteLtl (φ : LtlFormula m.stateAtomCount m.actionAtomCount)
-    (σ : Nat → C × (Fin HiddenCount → V)) (n : Nat) : Prop :=
-  evalLtlAt (fun i k => m.stateAtom i (σ k).1) (fun j k => m.actionAtom j (σ k).1 (σ (k + 1)).1) φ n
-
-def evalReducedLtl (φ : LtlFormula m.stateAtomCount m.actionAtomCount)
-    (τ : Nat → C) (n : Nat) : Prop :=
-  evalLtlAt (fun i k => m.stateAtom i (τ k)) (fun j k => m.actionAtom j (τ k) (τ (k + 1))) φ n
+    m.concreteFairEnabled k s ↔ m.reducedFairEnabled k s.1 :=
+  m.toTemporalProjection.fairEnabled_iff k s trivial
 
 theorem trace_projects (σ : Nat → C × (Fin HiddenCount → V)) (hσ : m.ConcreteFairTrace σ) :
     let τ : Nat → C := fun n => m.project (σ n)
     m.ReducedFairTrace τ ∧
-      ∀ φ n, m.evalConcreteLtl φ σ n ↔ m.evalReducedLtl φ τ n := by
-  rcases hσ with ⟨⟨⟨choice0, hinit0, _⟩, hc0⟩, hstep, hfair⟩
-  refine ⟨⟨⟨⟨choice0, hinit0⟩, hc0⟩, ?_, ?_⟩, fun φ n => Iff.rfl⟩
-  · intro n
-    rcases hstep n with ⟨⟨choice, hbr, _⟩, hc, hac⟩ | heq
-    · exact Or.inl ⟨⟨choice, hbr⟩, hc, hac⟩
-    · exact Or.inr (congrArg Prod.fst heq)
-  · intro k
-    exact (satisfiesFair_iff_of_equiv
-      (fun n => m.fairEnabled_iff k (σ n))
-      (fun n => m.fairTaken_iff_of_step (m.admittedOrStutterConcrete_imp_raw (hstep n)))).mp (hfair k)
+      ∀ φ n, m.evalConcreteLtl φ σ n ↔ m.evalReducedLtl φ τ n :=
+  m.toTemporalProjection.trace_projects σ hσ
+
+theorem reduced_trace_lifts (τ : Nat → C) (hτ : m.ReducedFairTrace τ) :
+    ∃ σ : Nat → C × (Fin HiddenCount → V),
+      m.ConcreteFairTrace σ ∧
+      (∀ n, m.project (σ n) = τ n) ∧
+      (∀ φ n, m.evalConcreteLtl φ σ n ↔ m.evalReducedLtl φ τ n) :=
+  m.toTemporalProjection.reduced_trace_lifts τ hτ
+
+theorem temporal_optimization_correct (φ : LtlFormula m.stateAtomCount m.actionAtomCount) :
+    (∀ σ, m.ConcreteFairTrace σ → m.evalConcreteLtl φ σ 0) ↔
+    (∀ τ, m.ReducedFairTrace τ → m.evalReducedLtl φ τ 0) :=
+  m.toTemporalProjection.temporal_optimization_correct φ
+
+/-! ### Bounded 2-Unrolling Concrete Lasso Closure -/
+
+abbrev ReducedLasso (_m : Model C V W HiddenCount BranchCount) :=
+  TemporalProjectionRule.ReducedLasso C
 
 private def liftHiddenStep (c d : C) (h : Fin HiddenCount → V) : Fin HiddenCount → V :=
-  @dite _ (m.admittedStepReduced c d) (Classical.propDecidable _)
+  @dite _ (m.toTemporalProjection.admittedStepReduced c d) (Classical.propDecidable _)
     (fun hstep =>
       let choice := Classical.choose hstep.1
       m.applyBranch choice.1 c d choice.2 h)
     (fun _ => h)
 
-private theorem liftHiddenStep_sound (c d : C) (hcd : m.admittedOrStutterReduced c d)
+private theorem liftHiddenStep_sound (c d : C)
+    (hcd : m.toTemporalProjection.admittedOrStutterReduced c d)
     (h : Fin HiddenCount → V) :
-    m.admittedOrStutterConcrete (c, h) (d, m.liftHiddenStep c d h) := by
+    m.toTemporalProjection.admittedOrStutterConcrete (c, h) (d, m.liftHiddenStep c d h) := by
   unfold liftHiddenStep
-  by_cases hstep : m.admittedStepReduced c d
+  by_cases hstep : m.toTemporalProjection.admittedStepReduced c d
   · simp only [hstep, ↓reduceDIte]
     exact Or.inl ⟨⟨Classical.choose hstep.1, Classical.choose_spec hstep.1, rfl⟩, hstep.2.1, hstep.2.2⟩
   · simp only [hstep, ↓reduceDIte]
@@ -303,7 +282,7 @@ private theorem liftHiddenStep_sound (c d : C) (hcd : m.admittedOrStutterReduced
 private theorem liftHiddenStep_coord_overwriteOrId (c d : C) (i : Fin HiddenCount) :
     ∃ f : V → V, IsOverwriteOrId f ∧ ∀ h, m.liftHiddenStep c d h i = f (h i) := by
   unfold liftHiddenStep
-  by_cases hstep : m.admittedStepReduced c d
+  by_cases hstep : m.toTemporalProjection.admittedStepReduced c d
   · simp only [hstep, ↓reduceDIte]
     let choice := Classical.choose hstep.1
     exact ⟨_, m.applyBranch_coord_overwriteOrId choice.1 c d choice.2 i, fun _ => rfl⟩
@@ -321,8 +300,9 @@ private theorem liftTraceOf_fst (τ : Nat → C) (hinit : m.reduced.initial (τ 
   | _ + 1 => rfl
 
 private theorem liftTraceOf_step (τ : Nat → C) (hinit : m.reduced.initial (τ 0))
-    (hstep : ∀ n, m.admittedOrStutterReduced (τ n) (τ (n + 1))) (n : Nat) :
-    m.admittedOrStutterConcrete (m.liftTraceOf τ hinit n) (m.liftTraceOf τ hinit (n + 1)) := by
+    (hstep : ∀ n, m.toTemporalProjection.admittedOrStutterReduced (τ n) (τ (n + 1))) (n : Nat) :
+    m.toTemporalProjection.admittedOrStutterConcrete
+      (m.liftTraceOf τ hinit n) (m.liftTraceOf τ hinit (n + 1)) := by
   have hfst := m.liftTraceOf_fst τ hinit n
   cases hσ : m.liftTraceOf τ hinit n with
   | mk c h =>
@@ -331,67 +311,6 @@ private theorem liftTraceOf_step (τ : Nat → C) (hinit : m.reduced.initial (τ
     dsimp only [liftTraceOf]
     rw [hσ]
     exact m.liftHiddenStep_sound (τ n) (τ (n + 1)) (hstep n) h
-
-theorem reduced_trace_lifts (τ : Nat → C) (hτ : m.ReducedFairTrace τ) :
-    ∃ σ : Nat → C × (Fin HiddenCount → V),
-      m.ConcreteFairTrace σ ∧
-      (∀ n, m.project (σ n) = τ n) ∧
-      (∀ φ n, m.evalConcreteLtl φ σ n ↔ m.evalReducedLtl φ τ n) := by
-  rcases hτ with ⟨⟨hinit, hc0⟩, hstep, hfair⟩
-  let σ := m.liftTraceOf τ hinit
-  have hproj : ∀ n, (σ n).1 = τ n := m.liftTraceOf_fst τ hinit
-  have hst : ∀ n, m.admittedOrStutterConcrete (σ n) (σ (n + 1)) := m.liftTraceOf_step τ hinit hstep
-  refine ⟨σ, ⟨⟨⟨Classical.choose hinit, Classical.choose_spec hinit, rfl⟩, hc0⟩, hst, ?_⟩, hproj, ?_⟩
-  · intro k
-    exact (satisfiesFair_iff_of_equiv
-      (fun n => by rw [m.fairEnabled_iff k (σ n), hproj n])
-      (fun n => by rw [m.fairTaken_iff_of_step (m.admittedOrStutterConcrete_imp_raw (hst n)), hproj n, hproj (n + 1)])).mpr (hfair k)
-  · intro φ n
-    exact evalLtlAt_iff_of_equiv
-      (fun i k => by rw [hproj k])
-      (fun j k => by rw [hproj k, hproj (k + 1)]) φ n
-
-theorem temporal_optimization_correct (φ : LtlFormula m.stateAtomCount m.actionAtomCount) :
-    (∀ σ, m.ConcreteFairTrace σ → m.evalConcreteLtl φ σ 0) ↔
-    (∀ τ, m.ReducedFairTrace τ → m.evalReducedLtl φ τ 0) := by
-  constructor
-  · intro hconc τ hτ
-    obtain ⟨σ, hσ, _, heval⟩ := m.reduced_trace_lifts τ hτ
-    exact (heval φ 0).mp (hconc σ hσ)
-  · intro hred σ hσ
-    obtain ⟨hτ, heval⟩ := m.trace_projects σ hσ
-    exact (heval φ 0).mpr (hred _ hτ)
-
-/-! ### Bounded 2-Unrolling Concrete Lasso Closure -/
-
-/-- A periodic lasso in the reduced state space `C`. -/
-structure ReducedLasso (m : Model C V W HiddenCount BranchCount) where
-  pref : List C
-  cyc : List C
-  cyc_ne : cyc ≠ []
-
-namespace ReducedLasso
-variable {m : Model C V W HiddenCount BranchCount} (lasso : ReducedLasso m)
-
-theorem cycLenPos : 0 < lasso.cyc.length :=
-  Nat.pos_of_ne_zero (fun h => lasso.cyc_ne (List.eq_nil_of_length_eq_zero h))
-
-def trace (n : Nat) : C :=
-  if h : n < lasso.pref.length then
-    lasso.pref[n]
-  else
-    lasso.cyc[(n - lasso.pref.length) % lasso.cyc.length]'(Nat.mod_lt _ lasso.cycLenPos)
-
-theorem trace_periodic (n : Nat) (h : lasso.pref.length ≤ n) :
-    lasso.trace (n + lasso.cyc.length) = lasso.trace n := by
-  unfold trace
-  have h1 : ¬ (n + lasso.cyc.length < lasso.pref.length) := by omega
-  have h2 : ¬ (n < lasso.pref.length) := by omega
-  simp only [h1, h2, ↓reduceDIte]
-  have hsub : n + lasso.cyc.length - lasso.pref.length = (n - lasso.pref.length) + lasso.cyc.length := by omega
-  simp only [hsub, Nat.add_mod_right]
-
-end ReducedLasso
 
 /-- Applying `L` consecutive cycle steps starting at any cycle boundary `base`
 acts coordinatewise via a fixed overwrite-or-identity map `F i`. -/
@@ -460,92 +379,28 @@ theorem reduced_lasso_lifts
       m.ConcreteFairTrace cl.trace ∧
       (∀ n, m.project (cl.trace n) = lasso.trace n) ∧
       (∀ φ, m.evalConcreteLtl φ cl.trace 0 ↔ m.evalReducedLtl φ lasso.trace 0) := by
-  rcases hfair with ⟨⟨hinit, hc0⟩, hstep, hfair_cond⟩
   let P := lasso.pref.length
   let L := lasso.cyc.length
-  have hL : 0 < L := lasso.cycLenPos
+  let hinit := hfair.1.1
   let σ := m.liftTraceOf lasso.trace hinit
-  have hproj : ∀ n, (σ n).1 = lasso.trace n := m.liftTraceOf_fst lasso.trace hinit
-  have hst : ∀ n, m.admittedOrStutterConcrete (σ n) (σ (n + 1)) := m.liftTraceOf_step lasso.trace hinit hstep
+  have hproj : ∀ n, m.project (σ n) = lasso.trace n := m.liftTraceOf_fst lasso.trace hinit
+  have hinit_σ : m.toTemporalProjection.admittedInitConcrete (σ 0) :=
+    ⟨⟨Classical.choose hinit, Classical.choose_spec hinit, rfl⟩, hfair.1.2⟩
+  have hstep_σ : ∀ n, m.toTemporalProjection.admittedOrStutterConcrete (σ n) (σ (n + 1)) :=
+    m.liftTraceOf_step lasso.trace hinit hfair.2.1
   obtain ⟨F, hF_ow, hF_eq⟩ := m.liftTraceOf_periodic_cycle lasso.trace P L lasso.trace_periodic hinit
   have hclose : σ (P + L + L) = σ (P + L) := by
     apply Prod.ext
-    · rw [hproj (P + L + L), hproj (P + L)]
+    · change m.project (σ (P + L + L)) = m.project (σ (P + L))
+      rw [hproj (P + L + L), hproj (P + L)]
       exact lasso.trace_periodic (P + L) (by omega)
     · funext i
       have h1 := hF_eq P (Nat.le_refl P) (by simp) i
       have h2 := hF_eq (P + L) (by omega) (by rw [Nat.add_sub_cancel_left, Nat.mod_self]) i
       rw [h2, h1]
       exact isOverwriteOrId_idempotent (hF_ow i) ((σ P).2 i)
-  let P' := P + L
-  let cl : ConcreteLasso (C × (Fin HiddenCount → V)) := {
-    trace := foldPeriodic σ P' L
-    prefixLen := P'
-    cycleLen := L
-    cycleLen_pos := hL
-    periodic := foldPeriodic_periodic σ P' L
-  }
-  have hproj_cl : ∀ n, (cl.trace n).1 = lasso.trace n := by
-    intro n
-    dsimp only [cl]
-    by_cases hlt : n < P'
-    · rw [foldPeriodic_lt σ hlt, hproj n]
-    · have hge : P' ≤ n := by omega
-      rw [foldPeriodic_ge σ hge, hproj]
-      have h1 : ¬ (P' + (n - P') % L < lasso.pref.length) := by omega
-      have h2 : ¬ (n < lasso.pref.length) := by omega
-      unfold ReducedLasso.trace
-      simp only [h1, h2, ↓reduceDIte]
-      have hmod : (P' + (n - P') % L - lasso.pref.length) % lasso.cyc.length =
-          (n - lasso.pref.length) % lasso.cyc.length := by
-        have ha : P' + (n - P') % L - lasso.pref.length = (n - P') % L + L := by omega
-        have hb : n - lasso.pref.length = (n - P') + L := by omega
-        change (P' + (n - P') % L - lasso.pref.length) % L = (n - lasso.pref.length) % L
-        rw [ha, hb, Nat.add_mod_right, Nat.add_mod_right, Nat.mod_mod]
-      simp only [hmod]
-  have hstep_cl : ∀ n, m.admittedOrStutterConcrete (cl.trace n) (cl.trace (n + 1)) := by
-    intro n
-    dsimp only [cl]
-    by_cases h1 : n + 1 < P'
-    · rw [foldPeriodic_lt σ (by omega), foldPeriodic_lt σ h1]
-      exact hst n
-    · by_cases h2 : n + 1 = P'
-      · rw [foldPeriodic_lt σ (by omega), foldPeriodic_ge σ (by omega)]
-        have hzero : (n + 1 - P') % L = 0 := by rw [h2, Nat.sub_self, Nat.zero_mod]
-        rw [hzero, Nat.add_zero, ← h2]
-        exact hst n
-      · have hge : P' ≤ n := by omega
-        rw [foldPeriodic_ge σ hge, foldPeriodic_ge σ (by omega)]
-        let r := (n - P') % L
-        have hr_lt : r < L := Nat.mod_lt _ hL
-        have hsub : n + 1 - P' = (n - P') + 1 := by omega
-        have hmod_step : (n + 1 - P') % L = (r + 1) % L := by
-          rw [hsub, Nat.add_mod, Nat.add_mod r 1 L, Nat.mod_mod]
-        by_cases hlast : r + 1 < L
-        · have hnext : (n + 1 - P') % L = r + 1 := by rw [hmod_step, Nat.mod_eq_of_lt hlast]
-          rw [hnext, ← Nat.add_assoc]
-          exact hst (P' + r)
-        · have hr_eq : r + 1 = L := by omega
-          have hnext : (n + 1 - P') % L = 0 := by rw [hmod_step, hr_eq, Nat.mod_self]
-          rw [hnext, Nat.add_zero, ← hclose]
-          have hidx : P' + L = P' + r + 1 := by omega
-          rw [hidx]
-          exact hst (P' + r)
-  have h0_eq : cl.trace 0 = σ 0 := by
-    dsimp only [cl]
-    have hpos : 0 < P' := by omega
-    exact foldPeriodic_lt σ hpos
-  refine ⟨cl, rfl, rfl, ⟨?_, hstep_cl, ?_⟩, hproj_cl, ?_⟩
-  · rw [h0_eq]
-    exact ⟨⟨Classical.choose hinit, Classical.choose_spec hinit, rfl⟩, hc0⟩
-  · intro k
-    exact (satisfiesFair_iff_of_equiv
-      (fun n => by rw [m.fairEnabled_iff k (cl.trace n), hproj_cl n])
-      (fun n => by rw [m.fairTaken_iff_of_step (m.admittedOrStutterConcrete_imp_raw (hstep_cl n)), hproj_cl n, hproj_cl (n + 1)])).mpr (hfair_cond k)
-  · intro φ
-    exact evalLtlAt_iff_of_equiv
-      (fun i k => by rw [hproj_cl k])
-      (fun j k => by rw [hproj_cl k, hproj_cl (k + 1)]) φ 0
+  exact m.toTemporalProjection.reduced_lasso_lifts_of_two_round_closure
+    lasso hfair σ hinit_σ hstep_σ hproj hclose
 
 end Model
 end

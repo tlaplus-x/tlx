@@ -90,6 +90,9 @@ impl InterpModel {
     /// using the same 0-ary pure-definition expansion as [`Self::tuple_view_vars`].
     pub fn view_scalarset_layout(&self, var_layouts: &[tlx_value::ScalarsetLayout]) -> Option<tlx_value::ScalarsetLayout> {
         let view = self.view.as_ref()?;
+        if let Some(vl) = self.group.view_layout().or_else(|| self.projection_view_layout()) {
+            return Some(vl.clone());
+        }
         let mut stack = Vec::new();
         if let Some(layout) = self.fold_tuple_view(
             view,
@@ -100,7 +103,7 @@ impl InterpModel {
         ) {
             return Some(layout);
         }
-        if !self.state_projection {
+        if !self.has_automatic_projection() {
             return None;
         }
         let ExprKind::Tuple(items) = &*view.kind else {

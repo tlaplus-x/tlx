@@ -2,7 +2,19 @@
 //! (`docs/reductions.md` §1.1), shared between `tlx-eval` and `tlx-cli`
 //! (`ARCH-01`, `ARCH-02`).
 
+use std::sync::Arc;
+
 use super::{ProofCertKind, SymmetryCertificate};
+
+/// Active automatically certified state-projection metadata installed on an
+/// [`crate::model::InterpModel`], unifying projection-owned sidecars in one
+/// scoped record (`CODE-03`, `CODE-12`).
+#[derive(Clone, Debug, Default)]
+pub struct InstalledProjection {
+    pub ordered: Option<Arc<tlx_sema::optimize::OrderedPlan>>,
+    pub view_layout: Option<tlx_value::ScalarsetLayout>,
+    pub mathematical_counter_arithmetic: bool,
+}
 
 /// Checking scope preserved by a certified reduction stage
 /// (`docs/reductions.md` §1.1, §3).

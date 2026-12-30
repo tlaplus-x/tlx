@@ -226,7 +226,7 @@ fn state_difference(
     s: &State,
     ps: &State,
     p: &symmetry::FastPerm,
-    layouts: Option<&[ScalarsetLayout]>,
+    layouts: SymLayoutRef<'_>,
     initial: bool,
 ) -> Result<Option<String>, ModelError> {
     let eval = |e: &Expr, s: &State| {
@@ -242,7 +242,9 @@ fn state_difference(
     }
     if let Some(v) = &m.view {
         let view = m.projected_value(v, &s.vals, s.level).map_err(|e| m.error(e))?;
-        let image = if let Some(ls) = layouts {
+        let image = if let Some(vl) = layouts.view_layout.or_else(|| m.projection_view_layout()) {
+            p.apply_with_layout(&view, vl).map_err(|e| ModelError::new(e.to_string()))?.unwrap_or(view)
+        } else if let Some(ls) = layouts.var_layouts {
             let Some(vl) = m.view_scalarset_layout(ls) else {
                 return Ok(Some("VIEW does not have a supported tuple scalarset layout".into()));
             };
@@ -300,12 +302,12 @@ fn compare(
     s: &State,
     ts: &[(State, u32)],
     f: &symmetry::FastPerm,
-    layouts: Option<&[ScalarsetLayout]>,
+    layouts: SymLayoutRef<'_>,
     initial: bool,
     tau_count: usize,
     edges: usize,
 ) -> Result<Option<Mismatch>, ModelError> {
-    let ps = image(m, s, f, layouts)?;
+    let ps = image(m, s, f, layouts.var_layouts)?;
     if let Some(part) = state_difference(m, s, &ps, f, layouts, initial)? {
         return Ok(Some(Mismatch { part, image: ps, edge: None }));
     }
@@ -317,7 +319,7 @@ fn compare(
             return Ok(Some(Mismatch { part: "temporal action atom differs on stuttering step".into(), image: ps, edge: None }));
         }
     }
-    let pts = ts.iter().map(|(t, a)| Ok((image(m, t, f, layouts)?, *a))).collect::<Result<Vec<_>, ModelError>>()?;
+    let pts = ts.iter().map(|(t, a)| Ok((image(m, t, f, layouts.var_layouts)?, *a))).collect::<Result<Vec<_>, ModelError>>()?;
     let us = successors(m, &ps, edges)?;
     let actual: HashSet<_> = us.iter().map(|(u, _)| u.fp).collect();
     let expected: HashSet<_> = pts.iter().map(|(u, _)| u.fp).collect();
@@ -395,7 +397,7 @@ fn compare_orbit(
     edges: usize,
 ) -> Result<Option<Mismatch>, ModelError> {
     let ps = image(m, s, f, None)?;
-    if let Some(part) = state_difference(m, s, &ps, f, None, initial)? {
+    if let Some(part) = state_difference(m, s, &ps, f, SymLayoutRef::default(), initial)? {
         return Ok(Some(Mismatch { part, image: ps, edge: None }));
     }
     let us = successors(m, &ps, edges)?;
@@ -490,7 +492,7 @@ pub(super) fn compare_state_orbit(
 }
 
 enum CrossCheckMode<'a> {
-    Pointwise { layouts: Option<&'a [ScalarsetLayout]>, tau_count: usize },
+    Pointwise { layouts: SymLayoutRef<'a>, tau_count: usize },
     Orbit { canon: &'a InterpModel },
 }
 
@@ -598,7 +600,7 @@ pub(super) fn compare_state(
     m: &InterpModel,
     s: &State,
     perms: &[Perm],
-    layouts: Option<&[ScalarsetLayout]>,
+    layouts: SymLayoutRef<'_>,
     tau_count: usize,
     edges: usize,
 ) -> Result<Option<(String, Mismatch)>, ModelError> {
@@ -625,7 +627,7 @@ pub fn check(model: &InterpModel, bounds: &Bounds) -> Result<Report, ModelError>
 /// `check` of the given permutations (generators of a group) instead of
 /// the declared SYMMETRY.
 pub fn check_perms(model: &InterpModel, perms: Vec<Perm>, bounds: &Bounds) -> Result<Report, ModelError> {
-    check_perms_with_layout(model, perms, None, bounds)
+    check_perms_with_spec(model, perms, SymLayoutRef::default(), bounds)
 }
 
 /// Like [`check_perms`], using position-directed `ScalarsetLayout`s when `Int`
@@ -635,6 +637,17 @@ pub fn check_perms_with_layout(
     model: &InterpModel,
     perms: Vec<Perm>,
     layouts: Option<&[ScalarsetLayout]>,
+    bounds: &Bounds,
+) -> Result<Report, ModelError> {
+    check_perms_with_spec(model, perms, SymLayoutRef::from_var_layouts(layouts), bounds)
+}
+
+/// Like [`check_perms`], accepting both per-variable layouts and an optional
+/// explicit transformed `VIEW` layout via [`SymLayoutRef`].
+pub fn check_perms_with_spec(
+    model: &InterpModel,
+    perms: Vec<Perm>,
+    layouts: SymLayoutRef<'_>,
     bounds: &Bounds,
 ) -> Result<Report, ModelError> {
     if bounds.states == 0 || bounds.edges == 0 {
@@ -834,5 +847,60 @@ Inv == shared < 2
         let bad = check_perms_with_layout(&model, p1_p2_swap(), None, &Bounds::default()).unwrap();
         let w = bad.witness.expect("asymmetric tau_count = 1 must be caught by symcheck");
         assert!(w.part.contains("prioritized tau successor"), "unexpected witness: {}", w.part);
+    }
+
+    #[test]
+    fn check_perms_with_spec_validates_transformed_int_key_view_layout_and_plain_override() {
+        let int_swap = vec![HashMap::from([(tlx_value::SymAtom::Int(1), Value::Int(2)), (tlx_value::SymAtom::Int(2), Value::Int(1))])];
+        let var_layouts = vec![
+            ScalarsetLayout::Func { dom: Box::new(ScalarsetLayout::IntKey), range: Box::new(ScalarsetLayout::Plain) },
+            ScalarsetLayout::Plain,
+        ];
+        let rec_view_layout = ScalarsetLayout::Record(Box::from([
+            (tlx_value::Sym::new("count"), ScalarsetLayout::Plain),
+            (
+                tlx_value::Sym::new("m"),
+                ScalarsetLayout::Func { dom: Box::new(ScalarsetLayout::IntKey), range: Box::new(ScalarsetLayout::Plain) },
+            ),
+        ]))
+        .normalize();
+
+        let spec = r#"---- MODULE Spec ----
+EXTENDS Naturals
+CONSTANTS P
+VARIABLES x, tag
+Init == x \in [P -> {0, 1}] /\ tag \in {1, 2}
+Next == (\E p \in P : x' = [x EXCEPT ![p] = 1 - x[p]] /\ UNCHANGED tag) \/ UNCHANGED <<x, tag>>
+GoodRecView == [count |-> tag, m |-> x]
+BadRecView == [count |-> x[1], m |-> x]
+PlainSummaryView == IF x[1] = x[2] THEN 1 ELSE 2
+====
+"#;
+        let cfg = |view: &str| format!("CONSTANTS\n  P = {{1, 2}}\nINIT Init\nNEXT Next\nVIEW {view}\nCHECK_DEADLOCK FALSE\n");
+
+        // 1. Equivariant transformed record VIEW passes with explicit `view_layout`,
+        //    and fails when `view_layout` is omitted (Plain fallback cannot match `p(x)`).
+        let good = load(spec, &cfg("GoodRecView"));
+        let with_vl = SymLayoutRef { var_layouts: Some(&var_layouts), view_layout: Some(&rec_view_layout) };
+        let ok = check_perms_with_spec(&good, int_swap.clone(), with_vl, &Bounds::default()).unwrap();
+        assert!(ok.witness.is_none(), "equivariant transformed VIEW with view_layout must pass: {:?}", ok.witness.map(|w| w.part));
+
+        let without_vl = SymLayoutRef::from_var_layouts(Some(&var_layouts));
+        let missing = check_perms_with_spec(&good, int_swap.clone(), without_vl, &Bounds::default()).unwrap();
+        let w = missing.witness.expect("omitting view_layout on IntKey record VIEW must produce mismatch witness");
+        assert!(w.part.contains("VIEW"), "unexpected witness: {}", w.part);
+
+        // 2. Non-equivariant transformed record VIEW (`count |-> x[1]`) is caught even with `view_layout`.
+        let bad = load(spec, &cfg("BadRecView"));
+        let caught = check_perms_with_spec(&bad, int_swap.clone(), with_vl, &Bounds::default()).unwrap();
+        let w_bad = caught.witness.expect("asymmetric transformed VIEW must be caught");
+        assert!(w_bad.part.contains("VIEW"), "unexpected witness: {}", w_bad.part);
+
+        // 3. Explicit `Some(Plain)` `view_layout` validates a plain-Int symmetric summary VIEW
+        //    without permuting its integer result `1 <-> 2`.
+        let plain_summary = load(spec, &cfg("PlainSummaryView"));
+        let plain_vl = SymLayoutRef { var_layouts: Some(&var_layouts), view_layout: Some(&ScalarsetLayout::Plain) };
+        let ok_plain = check_perms_with_spec(&plain_summary, int_swap, plain_vl, &Bounds::default()).unwrap();
+        assert!(ok_plain.witness.is_none(), "Some(Plain) view_layout must pass symcheck: {:?}", ok_plain.witness.map(|w| w.part));
     }
 }

@@ -82,6 +82,7 @@ pub fn ordered_projection_with_spec(
         certificate: c.certificate?,
         ordered: Some(c.plan),
         mathematical_counter_arithmetic: false,
+        view_layout: None,
     })
 }
 

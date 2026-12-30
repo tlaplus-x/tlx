@@ -41,8 +41,8 @@ use crate::error::{ConfigErrorKind, EResult, EvalError};
 use crate::eval::{same_rep, Ctx, DefCache, StateMemo};
 use crate::interp::Interp;
 pub use optimization::{
-    AppliedReductionStage, PreservedGuarantees, ProjectionMode, ProofCertKind, ReducedProbe, ReductionPipeline, ReductionScope,
-    SymmetryCertificate, ViewKind,
+    AppliedReductionStage, InstalledProjection, PreservedGuarantees, ProjectionMode, ProofCertKind, ReducedProbe, ReductionPipeline,
+    ReductionScope, SymmetryCertificate, ViewKind,
 };
 pub(crate) use report::fmt_state;
 pub use report::{location_record, ActionInfo, StateRenderOpts};
@@ -51,8 +51,8 @@ pub(crate) use spec::try_is_action_free_in;
 use spec::PropPart;
 pub use spec::TAUTOLOGY;
 pub use startup::SpecInit;
-pub use symmetry::StateVals;
 use symmetry::{ChosenPerm, Group, Perm};
+pub use symmetry::{StateVals, SymLayoutRef, SymLayoutSpec};
 pub use witness::SafetyWitnessKind;
 
 /// States whose definition memos a thread keeps (the state being expanded
@@ -202,13 +202,13 @@ pub struct InterpModel {
     pub compatibility: bool,
     /// VIEW: states are fingerprinted by the value of this expression.
     view: Option<Expr>,
-    /// A proved state projection is canonicalized before symmetry.
-    state_projection: bool,
+    /// Active automatically certified state projection metadata (replacing
+    /// scattered projection sidecar fields).
+    installed_projection: Option<InstalledProjection>,
     /// A declared tuple `VIEW` that omits variables and was certified erased+
     /// symmetric: the fingerprint canonicalizes the projected value, matching
     /// the composed certificate's key.
     view_projection: bool,
-    ordered_projection: Option<Arc<tlx_sema::optimize::OrderedPlan>>,
     /// Certified zero-regress sweep-line progress measure (`SweepLineCertificate.lean`),
     /// shared behind `Arc` so worker/probe clones stay O(1).
     progress_plan: Option<Arc<optimization::EvalProgressPlan>>,
@@ -216,9 +216,6 @@ pub struct InterpModel {
     /// Lean rule-IR certificates (shared behind `Arc` so worker/probe clones
     /// stay O(1)).
     reduction_pipeline: Arc<ReductionPipeline>,
-    /// True when the active threshold-counter projection relies on mathematical
-    /// natural-number semantics rather than proved-in-range machine arithmetic.
-    mathematical_counter_arithmetic: bool,
     /// ALIAS: error-trace states are displayed as this record.
     alias: Option<Expr>,
     /// POSTCONDITIONs (name, definition), checked after model checking.
@@ -251,9 +248,17 @@ struct Claim {
     gens: Vec<Perm>,
     /// Position-directed layouts when `Int` scalarsets are active.
     var_layouts: Option<Arc<[tlx_value::ScalarsetLayout]>>,
+    /// Optional explicit transformed `VIEW` layout when a projection rewrites `VIEW`.
+    view_layout: Option<Arc<tlx_value::ScalarsetLayout>>,
     /// One expanded state in `every` is checked.
     every: u64,
     seen: std::sync::atomic::AtomicU64,
+}
+
+impl Claim {
+    fn layouts_ref(&self) -> SymLayoutRef<'_> {
+        SymLayoutRef { var_layouts: self.var_layouts.as_deref(), view_layout: self.view_layout.as_deref() }
+    }
 }
 
 /// A `_POSSIBLE` predicate: TLC (SpecProcessor.processConfigPossible) tracks
@@ -621,12 +626,10 @@ impl InterpModel {
             group,
             fp_mode: if reduce { FpMode::Reduced } else { FpMode::Plain },
             view,
-            state_projection: false,
+            installed_projection: None,
             view_projection: false,
-            ordered_projection: None,
             progress_plan: None,
             reduction_pipeline: Arc::new(ReductionPipeline::default()),
-            mathematical_counter_arithmetic: false,
             alias,
             postconditions,
             possible,
@@ -736,6 +739,12 @@ impl InterpModel {
         self.reduction_pipeline.primary_stage().map(|s| s.certificate.kind)
     }
 
+    /// Whether an automatically certified state projection that preserves
+    /// temporal liveness checking is currently installed.
+    pub fn has_temporal_state_projection(&self) -> bool {
+        self.has_automatic_projection() && self.projection_cert_kind().is_some_and(ProofCertKind::is_temporal)
+    }
+
     /// Number of leading actions (`0..tau_action_count`) certified for
     /// well-founded tau-confluence prioritization.
     pub fn tau_action_count(&self) -> usize {
@@ -749,7 +758,7 @@ impl InterpModel {
     /// `TLX_SYMMETRY_PARANOID=N` one expanded state in N is checked against
     /// it (`check_symmetry_claim`).
     pub fn apply_symmetry(&mut self, gens: Vec<std::collections::HashMap<SymAtom, Value>>) -> EResult<()> {
-        self.apply_symmetry_with_layout(gens, None)
+        self.apply_symmetry_with_spec(gens, SymLayoutSpec::default())
     }
 
     /// Like [`Self::apply_symmetry`], installing certified per-variable
@@ -759,6 +768,16 @@ impl InterpModel {
         gens: Vec<std::collections::HashMap<SymAtom, Value>>,
         layouts: Option<Vec<tlx_value::ScalarsetLayout>>,
     ) -> EResult<()> {
+        self.apply_symmetry_with_spec(gens, SymLayoutSpec::from_var_layouts(layouts))
+    }
+
+    /// Like [`Self::apply_symmetry`], installing both optional per-variable
+    /// layouts and an optional explicit transformed `VIEW` layout.
+    pub fn apply_symmetry_with_spec(
+        &mut self,
+        gens: Vec<std::collections::HashMap<SymAtom, Value>>,
+        layouts: SymLayoutSpec,
+    ) -> EResult<()> {
         assert!(self.group.is_empty(), "apply_symmetry with a declared SYMMETRY");
         // Under symmetry, split action masks and `next_steps` shortcuts are
         // unsound because distinct concrete actions can reach the same orbit;
@@ -766,13 +785,14 @@ impl InterpModel {
         self.live.action_masks = None;
         self.live.next_steps.clear();
         let mut group = Group::from_generators(gens.clone())?;
-        group.set_var_layouts(layouts);
-        let var_layouts = group.var_layouts().map(|ls| Arc::from(ls.to_vec()));
+        group.set_layouts(layouts);
+        let var_layouts = group.var_layouts_arc();
+        let view_layout = group.view_layout_arc();
         let tau_count = self.tau_action_count;
         let every = tlx_base::knobs::Env::process().opt_num("TLX_SYMMETRY_PARANOID").ok().flatten();
         let claim = every.filter(|n| *n > 0).map(|every| {
             let plain = InterpModel { claim: None, tau_action_count: 0, ..self.with_fp_mode(FpMode::Plain) };
-            Arc::new(Claim { plain, tau_count, gens, var_layouts, every, seen: Default::default() })
+            Arc::new(Claim { plain, tau_count, gens, var_layouts, view_layout, every, seen: Default::default() })
         });
         self.group = group;
         // Any prior projection-only certificate no longer covers the combined
@@ -795,7 +815,7 @@ impl InterpModel {
         gens: Vec<std::collections::HashMap<SymAtom, Value>>,
         certificate: SymmetryCertificate,
     ) -> EResult<()> {
-        self.install_augmented_symmetry_with_layout(factors, gens, None, certificate)
+        self.install_augmented_symmetry_with_spec(factors, gens, SymLayoutSpec::default(), certificate)
     }
 
     pub fn install_augmented_symmetry_with_layout(
@@ -805,30 +825,38 @@ impl InterpModel {
         var_layouts: Option<Vec<tlx_value::ScalarsetLayout>>,
         certificate: SymmetryCertificate,
     ) -> EResult<()> {
+        self.install_augmented_symmetry_with_spec(factors, gens, SymLayoutSpec::from_var_layouts(var_layouts), certificate)
+    }
+
+    pub fn install_augmented_symmetry_with_spec(
+        &mut self,
+        factors: Vec<Vec<SymAtom>>,
+        gens: Vec<std::collections::HashMap<SymAtom, Value>>,
+        layouts: SymLayoutSpec,
+        certificate: SymmetryCertificate,
+    ) -> EResult<()> {
         if self.ip.cfg.symmetry.is_none() {
             return Err(EvalError::new("install_augmented_symmetry requires a declared SYMMETRY"));
         }
-        if (self.state_projection && !self.live.is_empty()) || (!self.state_projection && self.has_non_identity_view()) {
+        let temporal_proj_blocked = !self.live.is_empty()
+            && self.has_automatic_projection()
+            && (!self.has_temporal_state_projection() || !certificate.kind.is_temporal());
+        if temporal_proj_blocked || (!self.has_automatic_projection() && self.has_non_identity_view()) {
             return Err(EvalError::new("install_augmented_symmetry cannot be combined with a non-bijective VIEW or liveness projection"));
         }
         self.live.action_masks = None;
         self.live.next_steps.clear();
+        let mut group = symmetry::Group::from_factor_sets(factors)?;
+        group.set_layouts(layouts);
+        let var_layouts = group.var_layouts_arc();
+        let view_layout = group.view_layout_arc();
         let every = tlx_base::knobs::Env::process().opt_num("TLX_SYMMETRY_PARANOID").ok().flatten();
         let claim = every.filter(|n| *n > 0).map(|every| {
             let plain = InterpModel { claim: None, tau_action_count: 0, ..self.with_fp_mode(FpMode::Plain) };
-            Arc::new(Claim {
-                plain,
-                tau_count: 0,
-                gens,
-                var_layouts: var_layouts.as_deref().map(Arc::from),
-                every,
-                seen: Default::default(),
-            })
+            Arc::new(Claim { plain, tau_count: 0, gens, var_layouts, view_layout, every, seen: Default::default() })
         });
-        let mut group = symmetry::Group::from_factor_sets(factors)?;
-        group.set_var_layouts(var_layouts);
         self.group = group;
-        if self.state_projection {
+        if self.has_automatic_projection() {
             self.install_view_projection();
         }
         self.record_symmetry_certificate(certificate);
@@ -858,7 +886,7 @@ impl InterpModel {
         let mismatch = if self.reduction_pipeline.is_orbit_simulation() {
             symcheck::compare_state_orbit(&c.plain, self, s, &c.gens, usize::MAX)
         } else {
-            symcheck::compare_state(&c.plain, s, &c.gens, c.var_layouts.as_deref(), c.tau_count, usize::MAX)
+            symcheck::compare_state(&c.plain, s, &c.gens, c.layouts_ref(), c.tau_count, usize::MAX)
         };
         if let Ok(Some((perm, d))) = mismatch {
             let edge = match &d.edge {
@@ -929,7 +957,7 @@ impl InterpModel {
             return true;
         }
         if self.has_view() {
-            !(self.state_projection || self.view_retains_all() || (!self.group.is_empty() && self.view_projection))
+            !(self.has_automatic_projection() || self.view_retains_all() || (!self.group.is_empty() && self.view_projection))
         } else {
             false
         }

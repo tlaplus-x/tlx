@@ -340,7 +340,7 @@ mod tests {
 
     fn brute_explicit_group(gens: &[Perm], layouts: Option<Vec<ScalarsetLayout>>) -> Group {
         let mut g = Group::explicit(super::super::closure(gens.to_vec()));
-        g.set_var_layouts(layouts);
+        g.set_layouts(super::super::SymLayoutSpec::from_var_layouts(layouts));
         g
     }
 
@@ -482,7 +482,7 @@ mod tests {
         let layouts = vec![ScalarsetLayout::Plain, ScalarsetLayout::IntKey, ScalarsetLayout::Plain];
 
         let mut semi = Group::from_generators(gens.clone()).unwrap();
-        semi.set_var_layouts(Some(layouts.clone()));
+        semi.set_layouts(super::super::SymLayoutSpec::from_var_layouts(Some(layouts.clone())));
         let exp = brute_explicit_group(&gens, Some(layouts.clone()));
         assert!(matches!(semi.kind, GroupKind::SemiFactorized(_)));
 
