@@ -27,6 +27,7 @@ mod fresh_alloc_sym;
 mod hir_util;
 mod history;
 mod liveness;
+mod msg_count;
 mod nonneg;
 mod ordered;
 mod sequence;
@@ -58,6 +59,11 @@ pub use erasure::{unobserved_projection_with_spec_avoiding, unobserved_temporal_
 pub use fresh_alloc_sym::{fresh_alloc_subgroup_symmetry_certificate_with_spec, fresh_alloc_symmetry_certificate_with_spec};
 pub use hir_util::unwrap_tlc_eval;
 pub use history::history_projection_with_spec;
+pub use msg_count::{
+    message_count_projection_with_spec, message_count_temporal_projection_with_spec,
+    sym::temporal_symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle as temporal_symmetry_msg_count_projection_certificate_with_typed_groups_and_layout_with_oracle,
+    MsgCountLayoutPlan, MsgCountTagField,
+};
 pub use ordered::{ordered_projection_with_spec, OrderedHistory, OrderedPlan, OrderedShape};
 pub use sequence::sequence_length_projection_with_spec;
 pub use spec::{
@@ -171,7 +177,7 @@ pub fn phase_projection_with_spec_avoiding_keys(
         return None;
     }
     let certificate = ProofCertificate::new(ProofCertKind::PhaseField, expand.attach_const_subst(cert)?);
-    Some(FieldProjection { ordered: None, view, fields, certificate, mathematical_counter_arithmetic: false })
+    Some(FieldProjection { ordered: None, msg_count_layout: None, view, fields, certificate, mathematical_counter_arithmetic: false })
 }
 
 /// Certify a declared tuple `VIEW`, described by the exact retained variable

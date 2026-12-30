@@ -61,6 +61,7 @@ mod liveness_const_operand;
 mod max_set_size;
 mod maxmem;
 mod module_resolution;
+mod msg_count_projection;
 mod next_fn_fingerprint_exit;
 mod optimization_composition;
 mod optimization_confluence;
@@ -157,6 +158,7 @@ fn all_test_files_registered() {
         "max_set_size",
         "maxmem",
         "module_resolution",
+        "msg_count_projection",
         "next_fn_fingerprint_exit",
         "optimization",
         "optimization_composition",

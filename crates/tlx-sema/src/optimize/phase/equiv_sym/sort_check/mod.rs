@@ -646,6 +646,22 @@ pub(in crate::optimize::phase) fn check_model_sorts(
     all_forms.into_iter().all(|id| ctx.check_form_id(id))
 }
 
+/// Check a single `RuleIr` formula against `var_sorts` and an initial De Bruijn
+/// local environment `env_head_first` (matching Lean's `checkFormSort` list order).
+pub(in crate::optimize::phase) fn check_form_sort(
+    ir: &RuleIr,
+    groups: &[GroupInfo],
+    atoms: &[AtomKey],
+    var_sorts: &[SortTy],
+    env_head_first: &[SortTy],
+    root: FormId,
+) -> bool {
+    let group_is_int: Vec<bool> = groups.iter().map(|g| g.kind == SymGroupKind::Int).collect();
+    let const_sorts = Vec::new();
+    let ctx = eval::SortCheckCtx { ir, group_is_int: &group_is_int, atoms, var_sorts, const_sorts: &const_sorts };
+    ctx.check_form_id_with_env(env_head_first, root)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};

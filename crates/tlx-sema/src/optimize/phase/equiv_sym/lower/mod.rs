@@ -180,6 +180,30 @@ impl<'a> LowerCtx<'a> {
         self.recheck_choose_key_free = true;
     }
 
+    pub(in crate::optimize::phase) fn all_keys(&self) -> &MovedKeys {
+        self.all_keys
+    }
+
+    pub(in crate::optimize::phase) fn form_truth(&mut self, value: bool) -> Option<FormId> {
+        self.ir.push_form(RuleForm::Truth(value))
+    }
+
+    /// Lower a pure expression using `retained` as the temporary `Fin N` state
+    /// variable mapping, restoring the original `var_map` on every exit path.
+    pub(in crate::optimize::phase) fn lower_expr_ir_with_vars(&mut self, e: &Expr, retained: &[VarId]) -> Option<ExprId> {
+        let mut temp_map = vec![None; self.var_map.len()];
+        for (slot, &v) in retained.iter().enumerate() {
+            if v.idx() >= temp_map.len() {
+                return None;
+            }
+            temp_map[v.idx()] = Some(slot);
+        }
+        let saved = std::mem::replace(&mut self.var_map, temp_map);
+        let res = self.lower_expr_rec(e, false, false);
+        self.var_map = saved;
+        res
+    }
+
     pub(in crate::optimize::phase) fn enable_partial_mode(&mut self, init_plan: InitEvalPlan) {
         self.check_env.set_partial_key_free(true);
         self.init_eval_plan = Some(init_plan);

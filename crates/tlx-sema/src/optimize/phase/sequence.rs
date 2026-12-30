@@ -79,6 +79,7 @@ pub fn sequence_length_projection_with_spec(
         .collect();
     Some(FieldProjection {
         ordered: None,
+        msg_count_layout: None,
         view: Expr::new(ExprKind::Tuple(values), init.span),
         certificate,
         fields: projected.iter().map(|v| format!("{}.contents", program.vars[v.idx()].name)).collect(),

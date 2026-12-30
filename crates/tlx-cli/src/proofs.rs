@@ -150,6 +150,18 @@ pub(crate) fn coverage_description(kind: Option<ProofCertKind>, has_projected_sy
         Some(ProofCertKind::SweepLine) => {
             "parametric zero-regress sweep-line progress-measure rule-IR certificate; lowering and runtime remain trusted"
         }
+        Some(ProofCertKind::MessageCount) => {
+            "parametric Konnov-Widder message-counting rule-IR certificate; lowering and runtime remain trusted"
+        }
+        Some(ProofCertKind::MessageCountTemporal) => {
+            "parametric temporal Konnov-Widder message-counting rule-IR certificate; lowering and runtime remain trusted"
+        }
+        Some(ProofCertKind::MessageCountSymmetry) => {
+            "parametric Konnov-Widder message-counting/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
+        }
+        Some(ProofCertKind::MessageCountTemporalSymmetry) => {
+            "parametric temporal Konnov-Widder message-counting/equivariant-symmetry composition certificate; lowering, totality, group closure and runtime remain trusted"
+        }
     }
 }
 

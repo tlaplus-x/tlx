@@ -101,7 +101,7 @@ pub(super) fn apply_augmented(
     }
     let declared_only_groups: Vec<SymGroup> = declared_groups.iter().map(|(g, _)| g.clone()).collect();
     let declared_text: Vec<String> = declared_groups.into_iter().map(|(_, t)| t).collect();
-    let (factors, text, certificate, var_layouts) = if !chosen.is_empty() {
+    let (factors, text, certificate, var_layouts, view_layout) = if !chosen.is_empty() {
         let mut combined_groups = declared_only_groups.clone();
         let mut combined_text = declared_text.clone();
         let mut combined_factors = declared_factors.clone();
@@ -117,24 +117,30 @@ pub(super) fn apply_augmented(
             combined_factors.push(keys);
         }
         if valid_extra {
-            if let Some((certificate, var_layouts)) = model.augmented_symmetry_certificate_with_layout(&combined_groups) {
-                (combined_factors, combined_text, certificate, var_layouts)
-            } else if let Some((certificate, var_layouts)) = model.augmented_symmetry_certificate_with_layout(&declared_only_groups) {
+            if let Some((certificate, var_layouts, view_layout)) = model.augmented_symmetry_certificate_with_view_layout(&combined_groups) {
+                (combined_factors, combined_text, certificate, var_layouts, view_layout)
+            } else if let Some((certificate, var_layouts, view_layout)) =
+                model.augmented_symmetry_certificate_with_view_layout(&declared_only_groups)
+            {
                 notes.push("declared SYMMETRY certified alone (no connected Lean certificate for the larger superset)".into());
-                (declared_factors, declared_text, certificate, var_layouts)
+                (declared_factors, declared_text, certificate, var_layouts, view_layout)
             } else {
                 notes.push("not applied: no connected Lean certificate for the declared SYMMETRY superset".into());
                 return Ok(None);
             }
-        } else if let Some((certificate, var_layouts)) = model.augmented_symmetry_certificate_with_layout(&declared_only_groups) {
+        } else if let Some((certificate, var_layouts, view_layout)) =
+            model.augmented_symmetry_certificate_with_view_layout(&declared_only_groups)
+        {
             notes.push("declared SYMMETRY certified alone (candidate group has mixed atom kinds)".into());
-            (declared_factors, declared_text, certificate, var_layouts)
+            (declared_factors, declared_text, certificate, var_layouts, view_layout)
         } else {
             notes.push("not applied: candidate group has mixed atom kinds".into());
             return Ok(None);
         }
-    } else if let Some((certificate, var_layouts)) = model.augmented_symmetry_certificate_with_layout(&declared_only_groups) {
-        (declared_factors, declared_text, certificate, var_layouts)
+    } else if let Some((certificate, var_layouts, view_layout)) =
+        model.augmented_symmetry_certificate_with_view_layout(&declared_only_groups)
+    {
+        (declared_factors, declared_text, certificate, var_layouts, view_layout)
     } else {
         notes.push("not applied: no connected Lean certificate for the declared SYMMETRY".into());
         return Ok(None);
@@ -149,7 +155,7 @@ pub(super) fn apply_augmented(
         .collect();
     let bounds = Bounds { time: Some(CROSS_CHECK_TIME), ..Bounds::default() };
     let t0 = Instant::now();
-    let check = symcheck::check_perms_with_layout(model, gens.clone(), var_layouts.as_deref(), &bounds);
+    let check = symcheck::check_perms_with_view_layout(model, gens.clone(), var_layouts.as_deref(), view_layout.as_ref(), &bounds);
     phases.push(("auto symmetry cross-check", t0.elapsed()));
     match check {
         Ok(r) => {
@@ -162,7 +168,7 @@ pub(super) fn apply_augmented(
             return Ok(None);
         }
     }
-    if let Err(e) = model.install_augmented_symmetry_with_layout(factors, gens, var_layouts, certificate) {
+    if let Err(e) = model.install_augmented_symmetry_with_view_layout(factors, gens, var_layouts, view_layout, certificate) {
         notes.push(format!("not applied: {}", e.message));
         return Ok(None);
     }

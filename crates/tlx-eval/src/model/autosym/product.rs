@@ -28,6 +28,7 @@ const MAX_USED_KEYS: usize = 24;
 pub(super) struct CertifiedProduct {
     pub(super) certificate: SymmetryCertificate,
     pub(super) var_layouts: Option<Vec<ScalarsetLayout>>,
+    pub(super) view_layout: Option<ScalarsetLayout>,
 }
 
 pub(super) fn eligible_proven(an: &Analysis) -> Vec<&SetResult> {
@@ -391,8 +392,8 @@ pub(super) fn certify_groups<'a>(
 ) -> Option<(Vec<&'a SetResult>, CertifiedProduct)> {
     certify_groups_with_interp(Some(&model.ip), chosen, 16_384, 1_024, |groups| {
         model
-            .symmetry_certificate_with_layout_opts(groups, allow_orbit)
-            .map(|(certificate, var_layouts)| CertifiedProduct { certificate, var_layouts })
+            .symmetry_certificate_with_view_layout_opts(groups, allow_orbit)
+            .map(|(certificate, var_layouts, view_layout)| CertifiedProduct { certificate, var_layouts, view_layout })
     })
 }
 

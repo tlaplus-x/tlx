@@ -209,6 +209,7 @@ pub struct InterpModel {
     /// the composed certificate's key.
     view_projection: bool,
     ordered_projection: Option<Arc<tlx_sema::optimize::OrderedPlan>>,
+    msg_count_layout: Option<Arc<tlx_sema::optimize::MsgCountLayoutPlan>>,
     /// Certified zero-regress sweep-line progress measure (`SweepLineCertificate.lean`),
     /// shared behind `Arc` so worker/probe clones stay O(1).
     progress_plan: Option<Arc<optimization::EvalProgressPlan>>,
@@ -251,6 +252,8 @@ struct Claim {
     gens: Vec<Perm>,
     /// Position-directed layouts when `Int` scalarsets are active.
     var_layouts: Option<Arc<[tlx_value::ScalarsetLayout]>>,
+    /// Certified projected `VIEW` layout when symmetry covers a transformed `VIEW`.
+    view_layout: Option<tlx_value::ScalarsetLayout>,
     /// One expanded state in `every` is checked.
     every: u64,
     seen: std::sync::atomic::AtomicU64,
@@ -624,6 +627,7 @@ impl InterpModel {
             state_projection: false,
             view_projection: false,
             ordered_projection: None,
+            msg_count_layout: None,
             progress_plan: None,
             reduction_pipeline: Arc::new(ReductionPipeline::default()),
             mathematical_counter_arithmetic: false,
@@ -759,6 +763,15 @@ impl InterpModel {
         gens: Vec<std::collections::HashMap<SymAtom, Value>>,
         layouts: Option<Vec<tlx_value::ScalarsetLayout>>,
     ) -> EResult<()> {
+        self.apply_symmetry_with_view_layout(gens, layouts, None)
+    }
+
+    pub(crate) fn apply_symmetry_with_view_layout(
+        &mut self,
+        gens: Vec<std::collections::HashMap<SymAtom, Value>>,
+        layouts: Option<Vec<tlx_value::ScalarsetLayout>>,
+        view_layout: Option<tlx_value::ScalarsetLayout>,
+    ) -> EResult<()> {
         assert!(self.group.is_empty(), "apply_symmetry with a declared SYMMETRY");
         // Under symmetry, split action masks and `next_steps` shortcuts are
         // unsound because distinct concrete actions can reach the same orbit;
@@ -767,12 +780,14 @@ impl InterpModel {
         self.live.next_steps.clear();
         let mut group = Group::from_generators(gens.clone())?;
         group.set_var_layouts(layouts);
+        group.set_view_layout(view_layout);
         let var_layouts = group.var_layouts().map(|ls| Arc::from(ls.to_vec()));
+        let claim_view_layout = group.view_layout().cloned();
         let tau_count = self.tau_action_count;
         let every = tlx_base::knobs::Env::process().opt_num("TLX_SYMMETRY_PARANOID").ok().flatten();
         let claim = every.filter(|n| *n > 0).map(|every| {
             let plain = InterpModel { claim: None, tau_action_count: 0, ..self.with_fp_mode(FpMode::Plain) };
-            Arc::new(Claim { plain, tau_count, gens, var_layouts, every, seen: Default::default() })
+            Arc::new(Claim { plain, tau_count, gens, var_layouts, view_layout: claim_view_layout, every, seen: Default::default() })
         });
         self.group = group;
         // Any prior projection-only certificate no longer covers the combined
@@ -795,7 +810,7 @@ impl InterpModel {
         gens: Vec<std::collections::HashMap<SymAtom, Value>>,
         certificate: SymmetryCertificate,
     ) -> EResult<()> {
-        self.install_augmented_symmetry_with_layout(factors, gens, None, certificate)
+        self.install_augmented_symmetry_with_view_layout(factors, gens, None, None, certificate)
     }
 
     pub fn install_augmented_symmetry_with_layout(
@@ -805,14 +820,32 @@ impl InterpModel {
         var_layouts: Option<Vec<tlx_value::ScalarsetLayout>>,
         certificate: SymmetryCertificate,
     ) -> EResult<()> {
+        self.install_augmented_symmetry_with_view_layout(factors, gens, var_layouts, None, certificate)
+    }
+
+    pub(crate) fn install_augmented_symmetry_with_view_layout(
+        &mut self,
+        factors: Vec<Vec<SymAtom>>,
+        gens: Vec<std::collections::HashMap<SymAtom, Value>>,
+        var_layouts: Option<Vec<tlx_value::ScalarsetLayout>>,
+        view_layout: Option<tlx_value::ScalarsetLayout>,
+        certificate: SymmetryCertificate,
+    ) -> EResult<()> {
         if self.ip.cfg.symmetry.is_none() {
             return Err(EvalError::new("install_augmented_symmetry requires a declared SYMMETRY"));
         }
-        if (self.state_projection && !self.live.is_empty()) || (!self.state_projection && self.has_non_identity_view()) {
+        if (self.state_projection && !self.live.is_empty() && !certificate.kind.is_temporal())
+            || (!self.state_projection && self.has_non_identity_view())
+        {
             return Err(EvalError::new("install_augmented_symmetry cannot be combined with a non-bijective VIEW or liveness projection"));
         }
         self.live.action_masks = None;
         self.live.next_steps.clear();
+        let mut group = symmetry::Group::from_factor_sets(factors)?;
+        group.set_var_layouts(var_layouts);
+        group.set_view_layout(view_layout);
+        let claim_var_layouts = group.var_layouts().map(|ls| Arc::from(ls.to_vec()));
+        let claim_view_layout = group.view_layout().cloned();
         let every = tlx_base::knobs::Env::process().opt_num("TLX_SYMMETRY_PARANOID").ok().flatten();
         let claim = every.filter(|n| *n > 0).map(|every| {
             let plain = InterpModel { claim: None, tau_action_count: 0, ..self.with_fp_mode(FpMode::Plain) };
@@ -820,13 +853,12 @@ impl InterpModel {
                 plain,
                 tau_count: 0,
                 gens,
-                var_layouts: var_layouts.as_deref().map(Arc::from),
+                var_layouts: claim_var_layouts,
+                view_layout: claim_view_layout,
                 every,
                 seen: Default::default(),
             })
         });
-        let mut group = symmetry::Group::from_factor_sets(factors)?;
-        group.set_var_layouts(var_layouts);
         self.group = group;
         if self.state_projection {
             self.install_view_projection();
@@ -858,7 +890,7 @@ impl InterpModel {
         let mismatch = if self.reduction_pipeline.is_orbit_simulation() {
             symcheck::compare_state_orbit(&c.plain, self, s, &c.gens, usize::MAX)
         } else {
-            symcheck::compare_state(&c.plain, s, &c.gens, c.var_layouts.as_deref(), c.tau_count, usize::MAX)
+            symcheck::compare_state(&c.plain, s, &c.gens, c.var_layouts.as_deref(), c.view_layout.as_ref(), c.tau_count, usize::MAX)
         };
         if let Ok(Some((perm, d))) = mismatch {
             let edge = match &d.edge {

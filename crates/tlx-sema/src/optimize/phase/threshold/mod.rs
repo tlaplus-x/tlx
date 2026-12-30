@@ -210,6 +210,7 @@ pub fn threshold_counter_projection_with_spec(
 
     Some(FieldProjection {
         ordered: None,
+        msg_count_layout: None,
         view,
         fields,
         certificate: super::ProofCertificate::new(super::ProofCertKind::ThresholdCounter, certificate),

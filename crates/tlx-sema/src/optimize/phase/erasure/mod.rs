@@ -513,6 +513,7 @@ where
         fields,
         certificate: ProofCertificate::new(cert_kind, certificate),
         ordered: None,
+        msg_count_layout: None,
         mathematical_counter_arithmetic: false,
     })
 }

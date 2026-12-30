@@ -68,6 +68,7 @@ impl InterpModel {
         let mut reduced = self.clone();
         reduced.view = Some(projection.view.clone());
         reduced.ordered_projection = projection.ordered.clone().map(std::sync::Arc::new);
+        reduced.msg_count_layout = projection.msg_count_layout.clone().map(std::sync::Arc::new);
         reduced.state_projection = true;
         reduced.fp_mode = FpMode::Reduced;
 

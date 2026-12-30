@@ -643,6 +643,7 @@ pub fn sequential_projection_with_spec_avoiding_keys(
             fields: parts.fields,
             certificate: ProofCertificate::new(cert_kind, certificate),
             ordered: None,
+            msg_count_layout: None,
             mathematical_counter_arithmetic: false,
         },
         has_derived: derived_plan.is_some(),

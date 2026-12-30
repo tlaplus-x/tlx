@@ -232,127 +232,31 @@ impl ConstVal {
 /// no state variables, no primed/action/temporal constructs, no unexpanded
 /// `Apply`/`Let`/`OpArg`, and no free locals or free `@`.
 pub fn is_closed_expr(e: &Expr) -> bool {
-    let mut bound = Vec::new();
-    is_closed_rec(e, &mut bound, false)
-}
-
-fn is_closed_rec(e: &Expr, bound: &mut Vec<LocalId>, allow_at: bool) -> bool {
-    match &*e.kind {
-        ExprKind::Num(_)
-        | ExprKind::BigNum(_)
-        | ExprKind::Decimal(_)
-        | ExprKind::Str(_)
-        | ExprKind::Bool(_)
-        | ExprKind::Const(_)
-        | ExprKind::CfgLiteral(_) => true,
-        ExprKind::Var(_)
-        | ExprKind::InstVar { .. }
-        | ExprKind::Apply { .. }
-        | ExprKind::OpArg(_)
-        | ExprKind::QuantUnbounded { .. }
-        | ExprKind::TemporalQuant { .. }
-        | ExprKind::Let { .. }
-        | ExprKind::BoxAction { .. }
-        | ExprKind::AngleAction { .. }
-        | ExprKind::Fairness { .. } => false,
-        ExprKind::Local(l) => bound.contains(l),
-        ExprKind::At => allow_at,
-        ExprKind::Lambda { params, body } => {
-            let mark = bound.len();
-            bound.extend(params.iter().copied());
-            let ok = is_closed_rec(body, bound, allow_at);
-            bound.truncate(mark);
-            ok
-        }
-        ExprKind::Choose { vars, set, body } => {
-            let Some(set) = set else { return false };
-            if !is_closed_rec(set, bound, allow_at) {
-                return false;
-            }
-            let mark = bound.len();
-            bound.extend(vars.locals());
-            let ok = is_closed_rec(body, bound, allow_at);
-            bound.truncate(mark);
-            ok
-        }
-        ExprKind::Tuple(es) | ExprKind::SetEnum(es) | ExprKind::And(es) | ExprKind::Or(es) => {
-            es.iter().all(|x| is_closed_rec(x, bound, allow_at))
-        }
-        ExprKind::Record(fs) | ExprKind::RecordSet(fs) => fs.iter().all(|(_, v)| is_closed_rec(v, bound, allow_at)),
-        ExprKind::Field { record, .. } => is_closed_rec(record, bound, allow_at),
-        ExprKind::FnApp { func, args } => is_closed_rec(func, bound, allow_at) && args.iter().all(|a| is_closed_rec(a, bound, allow_at)),
-        ExprKind::FnSet { domain, range } => is_closed_rec(domain, bound, allow_at) && is_closed_rec(range, bound, allow_at),
-        ExprKind::If { cond, then, els } => {
-            is_closed_rec(cond, bound, allow_at) && is_closed_rec(then, bound, allow_at) && is_closed_rec(els, bound, allow_at)
-        }
-        ExprKind::Case { arms, other } => {
-            arms.iter().all(|(c, b)| is_closed_rec(c, bound, allow_at) && is_closed_rec(b, bound, allow_at))
-                && other.as_ref().is_none_or(|o| is_closed_rec(o, bound, allow_at))
-        }
-        ExprKind::Except { base, updates } => {
-            if !is_closed_rec(base, bound, allow_at) {
-                return false;
-            }
-            for (path, value) in updates {
-                for key in path {
-                    if let ExceptKey::Index(ixs) = key {
-                        if !ixs.iter().all(|x| is_closed_rec(x, bound, allow_at)) {
-                            return false;
-                        }
-                    }
-                }
-                if !is_closed_rec(value, bound, true) {
-                    return false;
-                }
-            }
-            true
-        }
-        ExprKind::SetFilter { bound: b, pred } => {
-            if !is_closed_rec(&b.set, bound, allow_at) {
-                return false;
-            }
-            let mark = bound.len();
-            bound.extend(b.vars.locals());
-            let ok = is_closed_rec(pred, bound, allow_at);
-            bound.truncate(mark);
-            ok
-        }
-        ExprKind::SetMap { expr, bounds } | ExprKind::FnConstruct { bounds, body: expr } | ExprKind::Quant { bounds, body: expr, .. } => {
-            let mark = bound.len();
-            for b in bounds {
-                if !is_closed_rec(&b.set, bound, allow_at) {
-                    bound.truncate(mark);
-                    return false;
-                }
-                bound.extend(b.vars.locals());
-            }
-            let ok = is_closed_rec(expr, bound, allow_at);
-            bound.truncate(mark);
-            ok
-        }
-        ExprKind::Builtin { op, args } => {
-            if op.metadata().effect != Effect::Pure
-                || op.is_volatile()
-                || matches!(
-                    op,
-                    B::Prime
-                        | B::Unchanged
-                        | B::Enabled
-                        | B::Always
-                        | B::Eventually
-                        | B::LeadsTo
-                        | B::Compose
-                        | B::Assert
-                        | B::AssertError
-                        | B::IOEnv
-                        | B::TLCCache
-                )
-            {
-                return false;
-            }
-            args.iter().all(|a| is_closed_rec(a, bound, allow_at))
-        }
-    }
+    const POLICY: super::super::const_eval::ClosedExprPolicy = super::super::const_eval::ClosedExprPolicy {
+        max_depth: None,
+        unwrap_tlc_eval: false,
+        allow_lambda: true,
+        allow_choose: true,
+        allow_except_at: true,
+    };
+    super::super::const_eval::is_closed_pure_expr(e, POLICY, |op| {
+        op.metadata().effect == Effect::Pure
+            && !op.is_volatile()
+            && !matches!(
+                op,
+                B::Prime
+                    | B::Unchanged
+                    | B::Enabled
+                    | B::Always
+                    | B::Eventually
+                    | B::LeadsTo
+                    | B::Compose
+                    | B::Assert
+                    | B::AssertError
+                    | B::IOEnv
+                    | B::TLCCache
+            )
+    })
 }
 
 /// Return `true` iff `val` is fixed by every subgroup generator when subgroup

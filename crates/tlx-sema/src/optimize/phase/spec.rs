@@ -234,11 +234,19 @@ pub enum ProofCertKind {
     SequentialProjection,
     /// Sequentially composed `DerivedState -> Erasure -> PhaseField -> OrbitQuotient` (`GeneratedSequentialSymmetry`).
     SequentialSymmetry,
+    /// Konnov–Widder sender-anonymous message-counting projection for safety specs (`GeneratedMessageCount`).
+    MessageCount,
+    /// Konnov–Widder sender-anonymous message-counting projection for temporal specs (`GeneratedMessageCount`).
+    MessageCountTemporal,
+    /// Composed Konnov–Widder message-counting × equivariant symmetry (`GeneratedMessageCountSymmetry`).
+    MessageCountSymmetry,
+    /// Composed Konnov–Widder message-counting × temporal equivariant symmetry (`GeneratedMessageCountTemporalSymmetry`).
+    MessageCountTemporalSymmetry,
 }
 
 impl ProofCertKind {
     /// Every variant of [`ProofCertKind`], for exhaustive coverage tests.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 30] = [
         Self::Erasure,
         Self::ErasedTemporal,
         Self::PhaseField,
@@ -265,6 +273,10 @@ impl ProofCertKind {
         Self::DerivedState,
         Self::SequentialProjection,
         Self::SequentialSymmetry,
+        Self::MessageCount,
+        Self::MessageCountTemporal,
+        Self::MessageCountSymmetry,
+        Self::MessageCountTemporalSymmetry,
     ];
 
     /// Whether this certificate proves liveness soundness on the recorded
@@ -277,6 +289,8 @@ impl ProofCertKind {
                 | Self::TemporalSubgroupSymmetry
                 | Self::PartialTemporalSymmetry
                 | Self::PartialTemporalSubgroupSymmetry
+                | Self::MessageCountTemporal
+                | Self::MessageCountTemporalSymmetry
         )
     }
 
@@ -302,7 +316,9 @@ impl ProofCertKind {
             | Self::Confluence
             | Self::SweepLine
             | Self::DerivedState
-            | Self::SequentialProjection => false,
+            | Self::SequentialProjection
+            | Self::MessageCount
+            | Self::MessageCountTemporal => false,
             Self::ConfluenceSymmetry
             | Self::EquivSymmetry
             | Self::SubgroupSymmetry
@@ -316,7 +332,9 @@ impl ProofCertKind {
             | Self::ErasedEquivSymmetry
             | Self::FieldSymmetry
             | Self::ThresholdSymmetry
-            | Self::SequentialSymmetry => true,
+            | Self::SequentialSymmetry
+            | Self::MessageCountSymmetry
+            | Self::MessageCountTemporalSymmetry => true,
         }
     }
 }
@@ -349,14 +367,18 @@ impl AsRef<str> for ProofCertificate {
     }
 }
 
-/// A certified symmetry proof together with its typed [`ProofCertKind`] and
-/// optional position-directed per-variable layouts (present whenever any
-/// `SymGroupKind::Int` group is active).
+/// A certified symmetry proof together with its typed [`ProofCertKind`],
+/// optional position-directed per-variable concrete layouts (present whenever
+/// any `SymGroupKind::Int` group is active), and optional projected `VIEW`
+/// layout when the proof certifies a transformed `VIEW` whose structure
+/// differs from the concrete state variables (such as message-counting
+/// projections).
 #[derive(Clone, Debug)]
 pub struct CertifiedSymmetry {
     pub kind: ProofCertKind,
     pub certificate: String,
     pub var_layouts: Option<Vec<ScalarsetLayout>>,
+    pub view_layout: Option<ScalarsetLayout>,
 }
 
 /// A sort-preserving permutation subgroup `G <= prod_i Sym(S_i)` specified by
@@ -581,6 +603,10 @@ pub struct FieldProjection {
     pub certificate: ProofCertificate,
     /// When present, replaces the identity VIEW with a structural runtime key.
     pub ordered: Option<OrderedPlan>,
+    /// When present, describes the projected count-map layout of a certified
+    /// message-counting `VIEW` so runtime `Int`-scalarset layout derivation
+    /// uses the single `tlx-sema` builder without reverse-engineering HIR.
+    pub msg_count_layout: Option<super::msg_count::MsgCountLayoutPlan>,
     /// True when a threshold-counter projection relies on mathematical
     /// natural-number semantics (at least one projected counter is not
     /// statically proved `<= i32::MAX`).

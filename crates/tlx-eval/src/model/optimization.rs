@@ -34,7 +34,8 @@ pub enum ProjectionMode {
     /// Class-A default-mode certified reductions that preserve exact 32-bit
     /// machine-integer overflow semantics: `unobserved-state-projection`,
     /// statically `i32`-bounded `threshold-counter-projection` (with merge
-    /// witness), `phase-field-projection` (with merge witness), and
+    /// witness), `message-count-projection` (with merge witness),
+    /// `phase-field-projection` (with merge witness), and
     /// `tau-confluence-prioritization`.
     DefaultSafe,
     /// Full `-optimize` suite, additionally permitting mathematical-integer
@@ -152,7 +153,9 @@ impl InterpModel {
             return None;
         }
         if !self.live.is_empty() {
-            return self.project_temporal_unobserved(sym_keys);
+            return self
+                .project_temporal_unobserved(sym_keys)
+                .or_else(|| self.project_temporal_message_count(mode == ProjectionMode::FullOptimize));
         }
         let full = mode == ProjectionMode::FullOptimize;
         let mut standalone_derived: Option<tlx_sema::optimize::FieldProjection> = None;
@@ -211,6 +214,9 @@ impl InterpModel {
                         )
                     }))
                     .chain(std::iter::once_with(|| {
+                        ("message-count-projection", opt::message_count_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec))
+                    }))
+                    .chain(std::iter::once_with(|| {
                         (
                             "phase-field-projection",
                             seq_field_only.filter(|fp| self.phase_field_passes_merge_gate(fp, spec, full)).or_else(|| {
@@ -233,13 +239,17 @@ impl InterpModel {
                     // states: one that merges nothing cannot reduce the search. Rules
                     // that already supported action checks keep their selection.
                     // (`phase-field-projection` already passed `phase_field_passes_merge_gate`.)
-                    let newly_enabled = matches!(rule, "ordered-allocation-projection" | "threshold-counter-projection");
+                    let newly_enabled =
+                        matches!(rule, "ordered-allocation-projection" | "threshold-counter-projection" | "message-count-projection");
                     // A saturation whose caps no reachable counter value exceeds merges
                     // nothing, so its `VIEW` is pure overhead. The static bound on Init,
                     // `Next` and `CONSTRAINT` cannot see guards that bound a counter only
                     // in some control phases, so threshold counters always require a
-                    // bounded merge witness.
-                    let needs_merge_witness = (newly_enabled && spec.has_action_checks()) || rule == "threshold-counter-projection";
+                    // bounded merge witness; `message-count-projection` requires a merge
+                    // witness in default mode (`DefaultSafe`) and with action checks.
+                    let needs_merge_witness = (newly_enabled && spec.has_action_checks())
+                        || rule == "threshold-counter-projection"
+                        || (!full && rule == "message-count-projection");
                     if needs_merge_witness && !self.projection_merges(&projection) {
                         continue;
                     }
@@ -249,6 +259,7 @@ impl InterpModel {
                     self.set_single_reduction_stage(stage);
                     self.mathematical_counter_arithmetic = projection.mathematical_counter_arithmetic;
                     self.ordered_projection = projection.ordered.map(Into::into);
+                    self.msg_count_layout = projection.msg_count_layout.map(Into::into);
                     self.view = Some(projection.view);
                     self.state_projection = true;
                     return Some((rule, fields));
@@ -267,6 +278,7 @@ impl InterpModel {
             self.set_single_reduction_stage(stage);
             self.mathematical_counter_arithmetic = false;
             self.ordered_projection = None;
+            self.msg_count_layout = None;
             self.view = Some(projection.view);
             self.state_projection = true;
             return Some(("derived-state-projection", fields));
@@ -303,9 +315,41 @@ impl InterpModel {
         self.live.next_steps.clear();
         self.mathematical_counter_arithmetic = false;
         self.ordered_projection = None;
+        self.msg_count_layout = None;
         self.view = Some(projection.view);
         self.state_projection = true;
         Some(("unobserved-state-projection", fields))
+    }
+
+    pub(super) fn project_temporal_message_count(&mut self, full: bool) -> Option<(&'static str, Vec<String>)> {
+        let cfg = &self.ip.cfg;
+        if !self.cfg_constants_allow_certification() {
+            return None;
+        }
+        let Ok(Behavior::Full { next, .. }) = behavior(&self.ip, cfg) else {
+            return None;
+        };
+        let reified = self.live.reify_temporal(&self.ip)?;
+        let mut fair_buf = Vec::new();
+        let temporal = reified.as_temporal_spec(&mut fair_buf);
+        let init_props = self.init_prop_exprs();
+        let spec = self.check_spec(&init_props);
+        let projection =
+            tlx_sema::optimize::message_count_temporal_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec, temporal)?;
+        if (!full || spec.has_action_checks()) && !self.projection_merges(&projection) {
+            return None;
+        }
+        let fields = projection.fields;
+        let stage = AppliedReductionStage::new("message-count-projection", fields.clone(), None, projection.certificate);
+        self.set_single_reduction_stage(stage);
+        self.live.action_masks = None;
+        self.live.next_steps.clear();
+        self.mathematical_counter_arithmetic = false;
+        self.ordered_projection = None;
+        self.msg_count_layout = projection.msg_count_layout.map(Into::into);
+        self.view = Some(projection.view);
+        self.state_projection = true;
+        Some(("message-count-projection", fields))
     }
 
     /// Merge-witness gate shared by standalone `phase-field-projection` and
@@ -517,7 +561,7 @@ impl InterpModel {
     /// different types from retained values; use the total structural order
     /// while respecting certified `Int`-scalarset layouts.
     pub(super) fn projected_orbit(&self, projected: Value) -> EResult<Value> {
-        let layout = self.group.var_layouts().and_then(|ls| self.view_scalarset_layout(ls));
+        let layout = self.group.view_layout().cloned().or_else(|| self.group.var_layouts().and_then(|ls| self.view_scalarset_layout(ls)));
         let Some(p) = self.group.least_total_perm_with_layout(&projected, layout.as_ref())? else {
             return Ok(projected);
         };

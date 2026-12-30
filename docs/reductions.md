@@ -46,11 +46,13 @@ registers, `RandomElement` at state level, IO) is not reduced, with a one-line n
   apply with a connected Lean certificate. Certified automatic symmetry (`-noautosymmetry`) and
   Class-A state reductions (`derived-state-projection` via `DerivedStateCertificate.lean` for
   state-dependent compound/heap-allocated derived coordinates, `unobserved-state-projection`, merge-witnessed
-  `phase-field-projection`, their sequential composition `sequential-state-projection`, statically
+  `phase-field-projection`, their sequential composition `sequential-state-projection`,
+  merge-witnessed `message-count-projection` via `MessageCountCertificate.lean`, statically
   `i32`-bounded `threshold-counter-projection`, and `tau-confluence-prioritization`, disabled
   independently with `-noproject`) are enabled in the default mode; projections compose with
   automatic or active declared `.cfg` symmetry when certified (`GeneratedSequentialSymmetry`,
-  `FieldSymCertificate`, `ErasedEquivCertificate`, `ThresholdSymCertificate`) and otherwise race
+  `FieldSymCertificate`, `ErasedEquivCertificate`, `MessageCountSymCertificate`,
+  `ThresholdSymCertificate`) and otherwise race
   against automatic symmetry on a bounded probe so they never displace a stronger certified
   symmetry (while an empty declared `.cfg` `SYMMETRY` does not block projections or automatic
   symmetry). Mathematical-integer overflow-eliminating reductions,
@@ -207,11 +209,14 @@ or `PartialTemporalSymCertificate.lean`: `GeneratedPartialTemporalSymmetry` or
 `GeneratedPartialTemporalSubgroupSymmetry` when unchecked arithmetic or partial operations require
 error-equivariant `PartialEval` semantics)
 proves equivariance of every temporal state atom, action atom, and individual `WF`/`SF` obligation
-over the plain state or a bijective full-retention tuple `VIEW`, and applies memoryless
+over the plain state or a bijective full-retention tuple `VIEW`, applies memoryless
 unobserved-variable erasure (including constant record-domain folding, forward-domain `TypeOK`
 discharge, and intra-step primed-scratch erasure) when `ErasedTemporalCertificate.lean`
 (`GeneratedErasedTemporal`) kernel-checks fairness subscript preservation (`fairSubPreserved`) and
-proves 2-unrolling concrete lasso closure; non-equivariant properties or
+proves 2-unrolling concrete lasso closure, and applies sender-anonymous message counting
+(`message-count-projection`, `MessageCountCertificate.lean` / `MessageCountSymCertificate.lean`,
+composing with temporal symmetry over `OrbitQuotient` + `TemporalSymCertificate` with constructive
+periodic lasso lifting `reduced_lasso_lifts` / `quotient_lasso_lifts`); non-equivariant properties or
 per-process fairness (`WF_vars(Act(p1))` or `\A p \in Proc : WF_vars(Act(p))`), omitting views,
 and `-tlc`/`-noautosymmetry` stay unreduced. A
 declared `.cfg` `SYMMETRY` is handled separately (§2.6). A user `VIEW` does not block the
@@ -267,8 +272,9 @@ The connected symmetry certificates (`EquivSymCertificate`,
 `PartialTemporalSymCertificate`, and erasure-composed
 `ErasedEquivCertificate`) preserve **V-safe** and **CEX** across state invariants, implied-init
 properties, `[][A]_sub` action properties, state and action constraints, and admitted-state
-deadlocks; `TemporalSymCertificate`, `PartialTemporalSymCertificate`, and
-`ErasedTemporalCertificate` additionally preserve **V-live** and concrete lasso **CEX**
+deadlocks; `TemporalSymCertificate`, `PartialTemporalSymCertificate`,
+`ErasedTemporalCertificate`, `MessageCountCertificate`, and `MessageCountSymCertificate`
+additionally preserve **V-live** and concrete lasso **CEX**
 across recorded quotient/reduced behavior graphs by lifting and unrolling counterexample cycles
 until concrete state closure (up to `MAX_ORBIT_UNROLL = 5,040` for orbit quotients, and at most 2
 cycle traversals for memoryless temporal erasure).

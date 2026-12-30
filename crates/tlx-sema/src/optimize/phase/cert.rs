@@ -8,7 +8,7 @@ use crate::hir::Expr;
 use crate::Program;
 
 use super::spec::{CertifiedSymmetry, CheckSpec, ProofCertificate, SymGroup, SymGroupKind};
-use super::{choose_sym, compose, equiv_sym, liveness, threshold};
+use super::{choose_sym, compose, equiv_sym, liveness, msg_count, threshold};
 
 /// Standard safety, stuttering, counterexample-lifting, and deadlock theorems
 /// audited with `#print axioms` on every generated certificate.
@@ -473,6 +473,7 @@ pub fn symmetry_certificate_with_typed_groups_and_layout_with_oracle(
             kind: c.kind,
             certificate: c.lean,
             var_layouts: None,
+            view_layout: None,
         })
     })
 }
@@ -510,6 +511,11 @@ pub fn symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
     })
     .or_else(|| {
         compose::sym::symmetry_sequential_projection_certificate_with_typed_groups_and_layout_with_oracle(
+            program, cfg, init, next, spec, groups, view, oracle,
+        )
+    })
+    .or_else(|| {
+        msg_count::sym::symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
             program, cfg, init, next, spec, groups, view, oracle,
         )
     })

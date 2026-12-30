@@ -111,6 +111,7 @@ pub fn age_projection_with_spec(
         };
         return Some(FieldProjection {
             ordered: None,
+            msg_count_layout: None,
             view,
             fields,
             certificate: super::ProofCertificate::new(super::ProofCertKind::RelativeAge, certificate),

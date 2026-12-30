@@ -153,6 +153,9 @@ pub(super) struct Group {
     /// Optional per-variable position-directed scalarset layouts when an
     /// `Int` scalarset is active (`None` for pure ModelValue/Str groups).
     var_layouts: Option<Arc<[ScalarsetLayout]>>,
+    /// Optional certified projected `VIEW` scalarset layout when symmetry is
+    /// composed with a transformed `VIEW` (e.g. message-counting projection).
+    view_layout: Option<ScalarsetLayout>,
     /// Cache keys must not alias another group (or a rebuilt model).
     id: u64,
 }
@@ -193,6 +196,7 @@ impl Group {
             kind: GroupKind::Factorized(FactorizedGroup::new(factors, fallback)?),
             maps: Arc::new(OnceLock::new()),
             var_layouts: None,
+            view_layout: None,
             id: Self::next_id(),
         })
     }
@@ -209,7 +213,13 @@ impl Group {
             let mut fg = FactorizedGroup::new(factors, FallbackOrder::DisjointFull)?;
             let flat_gens: Vec<Vec<u16>> = gens.iter().filter(|p| !p.is_empty()).map(|p| fg.perm_to_img(p)).collect();
             fg.set_fallback(FallbackOrder::ExplicitGens(flat_gens));
-            return Ok(Group { kind: GroupKind::Factorized(fg), maps: Arc::new(OnceLock::new()), var_layouts: None, id: Self::next_id() });
+            return Ok(Group {
+                kind: GroupKind::Factorized(fg),
+                maps: Arc::new(OnceLock::new()),
+                var_layouts: None,
+                view_layout: None,
+                id: Self::next_id(),
+            });
         }
         if let Some((raw_cosets, full_factors)) = decompose_semi_factorized(&gens) {
             let semi = SemiFactorizedGroup::new(&gens, raw_cosets, full_factors)?;
@@ -217,6 +227,7 @@ impl Group {
                 kind: GroupKind::SemiFactorized(Box::new(semi)),
                 maps: Arc::new(OnceLock::new()),
                 var_layouts: None,
+                view_layout: None,
                 id: Self::next_id(),
             });
         }
@@ -249,8 +260,16 @@ impl Group {
             .map(|ls| ls.into_iter().map(ScalarsetLayout::normalize).collect::<Vec<_>>().into());
     }
 
+    pub(super) fn set_view_layout(&mut self, layout: Option<ScalarsetLayout>) {
+        self.view_layout = layout.map(ScalarsetLayout::normalize).filter(ScalarsetLayout::has_int_key);
+    }
+
     pub(super) fn var_layouts(&self) -> Option<&[ScalarsetLayout]> {
         self.var_layouts.as_deref()
+    }
+
+    pub(super) fn view_layout(&self) -> Option<&ScalarsetLayout> {
+        self.view_layout.as_ref()
     }
 
     #[inline]
@@ -264,7 +283,13 @@ impl Group {
         }
         let perms: Vec<FastPerm> = raw.iter().map(FastPerm::new).collect();
         let spec = ExplicitGroupSpec::from_perms(raw);
-        Group { kind: GroupKind::Explicit { spec, perms }, maps: Arc::new(OnceLock::new()), var_layouts: None, id: Self::next_id() }
+        Group {
+            kind: GroupKind::Explicit { spec, perms },
+            maps: Arc::new(OnceLock::new()),
+            var_layouts: None,
+            view_layout: None,
+            id: Self::next_id(),
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {

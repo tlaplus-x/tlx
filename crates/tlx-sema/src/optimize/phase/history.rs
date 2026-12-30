@@ -59,6 +59,7 @@ pub fn history_projection_with_spec(
             .collect();
         return Some(FieldProjection {
             ordered: None,
+            msg_count_layout: None,
             view: Expr::new(ExprKind::Tuple(values), span),
             fields: vec![format!("{}.history", program.vars[i].name)],
             certificate,

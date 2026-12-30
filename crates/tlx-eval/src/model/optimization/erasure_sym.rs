@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use tlx_value::SymAtom;
 
-use super::symmetry_cert::convert_var_layouts;
+use super::symmetry_cert::{convert_var_layouts, convert_view_layout};
 use super::{behavior, AppliedReductionStage, Behavior, InterpModel, ProjectionMode, SymmetryCertificate};
 
 impl InterpModel {
@@ -63,7 +63,6 @@ impl InterpModel {
     ) -> Option<(&'static str, Vec<String>)> {
         let cfg = &self.ip.cfg;
         if self.compatibility
-            || !self.live.is_empty()
             || self.has_non_identity_view()
             || !self.possible.is_empty()
             || !self.postconditions.is_empty()
@@ -73,13 +72,19 @@ impl InterpModel {
         {
             return None;
         }
+        let full = mode == ProjectionMode::FullOptimize;
+        if !self.live.is_empty() {
+            let (rule, fields) = self.project_temporal_message_count(full)?;
+            self.install_view_projection();
+            return Some((rule, fields));
+        }
         let Ok(Behavior::Full { next, .. }) = behavior(&self.ip, cfg) else {
             return None;
         };
         let init_props = self.init_prop_exprs();
         let spec = self.check_spec(&init_props);
         let (avoid_keys, avoid_ints) = self.moved_sym_keys_and_ints(sym_keys, sym_ints);
-        let res = tlx_sema::optimize::sequential_projection_with_spec_avoiding_keys(
+        let seq_pick = tlx_sema::optimize::sequential_projection_with_spec_avoiding_keys(
             &self.ip.prog,
             cfg,
             &self.init,
@@ -87,19 +92,32 @@ impl InterpModel {
             spec,
             &avoid_keys,
             &avoid_ints,
-        )?;
-        let full = mode == ProjectionMode::FullOptimize;
-        let (mut rule, mut projection) = self.gate_sequential_projection(res, &next, spec, &avoid_keys, full)?;
-        if rule == "derived-state-projection" {
-            if let Some(fp) = self.prefer_merging_phase_field_over_derived(&next, spec, &avoid_keys, &avoid_ints, full) {
-                rule = "phase-field-projection";
-                projection = fp;
+        )
+        .and_then(|res| self.gate_sequential_projection(res, &next, spec, &avoid_keys, full))
+        .map(|(mut rule, mut projection)| {
+            if rule == "derived-state-projection" {
+                if let Some(fp) = self.prefer_merging_phase_field_over_derived(&next, spec, &avoid_keys, &avoid_ints, full) {
+                    rule = "phase-field-projection";
+                    projection = fp;
+                }
             }
-        }
+            (rule, projection)
+        });
+        let (rule, projection) = match seq_pick {
+            Some(pair) => pair,
+            None => {
+                let mc = tlx_sema::optimize::message_count_projection_with_spec(&self.ip.prog, cfg, &self.init, &next, spec)?;
+                if (!full || spec.has_action_checks()) && !self.projection_merges(&mc) {
+                    return None;
+                }
+                ("message-count-projection", mc)
+            }
+        };
         let fields = projection.fields;
         self.set_single_reduction_stage(AppliedReductionStage::new(rule, fields.clone(), None, projection.certificate));
         self.mathematical_counter_arithmetic = false;
         self.ordered_projection = None;
+        self.msg_count_layout = projection.msg_count_layout.map(Into::into);
         self.view = Some(projection.view);
         self.state_projection = true;
         self.install_view_projection();
@@ -142,6 +160,7 @@ impl InterpModel {
         ));
         self.mathematical_counter_arithmetic = false;
         self.ordered_projection = None;
+        self.msg_count_layout = projection.msg_count_layout.map(Into::into);
         self.view = Some(projection.view);
         self.state_projection = true;
         self.install_view_projection();
@@ -150,19 +169,47 @@ impl InterpModel {
 
     /// Certify `combined` (declared `.cfg` `SYMMETRY` factors plus optional
     /// disjoint automatic factors) composed with an already-installed state
-    /// projection `VIEW` via `ErasedEquiv`, `FieldSym`, `ThresholdSym`, or
-    /// `GeneratedSequentialSymmetry`.
-    pub(super) fn augmented_erasure_symmetry_certificate_with_layout(
+    /// projection `VIEW` via `ErasedEquiv`, `FieldSym`, `ThresholdSym`,
+    /// `GeneratedMessageCountSymmetry`, `GeneratedMessageCountTemporalSymmetry`,
+    /// or `GeneratedSequentialSymmetry`.
+    #[allow(clippy::type_complexity)]
+    pub(super) fn augmented_erasure_symmetry_certificate_with_view_layout(
         &self,
         combined: &[tlx_sema::optimize::SymGroup],
-    ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>)> {
-        if !self.state_projection || !self.live.is_empty() || !self.has_symmetry() {
+    ) -> Option<(SymmetryCertificate, Option<Vec<tlx_value::ScalarsetLayout>>, Option<tlx_value::ScalarsetLayout>)> {
+        if !self.state_projection || !self.has_symmetry() {
             return None;
         }
         let declared: Vec<tlx_sema::optimize::SymGroup> =
             self.symmetry_factors()?.into_iter().map(super::super::autosym::sym_group_from_atoms).collect::<Option<_>>()?;
         if !declared.iter().all(|factor| combined.contains(factor)) {
             return None;
+        }
+        if !self.live.is_empty() {
+            if self.projection_cert_kind() != Some(super::ProofCertKind::MessageCountTemporal) {
+                return None;
+            }
+            let reified = self.live.reify_temporal(&self.ip)?;
+            let mut fair_buf = Vec::new();
+            let temporal = reified.as_temporal_spec(&mut fair_buf);
+            let c = self.with_sym_cert_inputs(true, |next, spec, oracle| {
+                tlx_sema::optimize::temporal_symmetry_msg_count_projection_certificate_with_typed_groups_and_layout_with_oracle(
+                    &self.ip.prog,
+                    &self.ip.cfg,
+                    &self.init,
+                    next,
+                    spec,
+                    temporal,
+                    combined,
+                    self.view.as_ref()?,
+                    Some(oracle),
+                )
+            })?;
+            return Some((
+                SymmetryCertificate::new(c.kind, c.certificate),
+                convert_var_layouts(c.var_layouts),
+                convert_view_layout(c.view_layout),
+            ));
         }
         let c = self.with_sym_cert_inputs(true, |next, spec, oracle| {
             tlx_sema::optimize::symmetry_projection_certificate_with_typed_groups_and_layout_with_oracle(
@@ -176,6 +223,6 @@ impl InterpModel {
                 Some(oracle),
             )
         })?;
-        Some((SymmetryCertificate::new(c.kind, c.certificate), convert_var_layouts(c.var_layouts)))
+        Some((SymmetryCertificate::new(c.kind, c.certificate), convert_var_layouts(c.var_layouts), convert_view_layout(c.view_layout)))
     }
 }

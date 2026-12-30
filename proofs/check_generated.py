@@ -46,6 +46,9 @@ SUPPORTED_NAMESPACES = (
     "GeneratedDerivedState",
     "GeneratedSequentialProjection",
     "GeneratedSequentialSymmetry",
+    "GeneratedMessageCount",
+    "GeneratedMessageCountSymmetry",
+    "GeneratedMessageCountTemporalSymmetry",
 )
 # Representative tracked specifications covering every supported generated
 # certificate namespace when check_generated.py is invoked without explicit files.
@@ -242,6 +245,11 @@ DEFAULT_CASES = (
     ("GeneratedSequentialProjection", "check", "proofs/derived/ZabComposed.tla", "CONSTANT Server = {s1, s2, s3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Inv\nCHECK_DEADLOCK FALSE\n", ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedSequentialSymmetry", "check", "proofs/derived/ZabComposed.tla", None, ("-interp", "-optimize"), (0,)),
     ("GeneratedSequentialSymmetry", "check", "proofs/derived/ZabComposed.tla", "CONSTANT Server = {s1, s2, s3}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT Inv\nCHECK_DEADLOCK FALSE\n", ("-interp", "-optimize"), (0,)),
+    ("GeneratedMessageCount", "check", "proofs/msg_count/ConsensusSafety.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    ("GeneratedMessageCountSymmetry", "check", "proofs/msg_count/ConsensusSafety.tla", None, ("-interp", "-optimize"), (0,)),
+    ("GeneratedMessageCount", "check", "proofs/msg_count/ConsensusLiveness.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    ("GeneratedMessageCountTemporalSymmetry", "check", "proofs/msg_count/ConsensusLiveness.tla", None, ("-interp", "-optimize"), (0,)),
+    ("GeneratedMessageCountSymmetry", "check", "proofs/msg_count/TupleTwoTags.tla", None, ("-interp", "-optimize"), (0,)),
 )
 THEOREMS = {
     "certificate", "optimization_correct", "specification_correct",
@@ -483,6 +491,21 @@ MUTATION_RULES = {
     ),
     "GeneratedSequentialProjection": (),
     "GeneratedSequentialSymmetry": (),
+    "GeneratedMessageCount": (
+        ("| .frame | .insertFresh | .insertAny | .insertSubset _ _ | .resetIdx => poolMono", "| .frame | .insertFresh | .insertAny | .insertSubset _ _ | .resetIdx => true", "dropped pool monotonicity requirement in stepOk"),
+        ("| .subsetPool => ∀ i, subset (R i) (m.pool c)", "| .subsetPool => True", "dropped pool containment requirement on subsetPool init"),
+        ("| .insertFresh =>\n      K idx tag < poolCount tag", "| .insertFresh =>\n      True", "dropped pool-count capacity guard on insertFresh"),
+    ),
+    "GeneratedMessageCountSymmetry": (
+        ("| .frame | .insertFresh | .insertAny | .insertSubset _ _ | .resetIdx => poolMono", "| .frame | .insertFresh | .insertAny | .insertSubset _ _ | .resetIdx => true", "dropped pool monotonicity requirement in stepOk"),
+        ("| .subsetPool => ∀ i, subset (R i) (m.pool c)", "| .subsetPool => True", "dropped pool containment requirement on subsetPool init"),
+        ("| .insertFresh =>\n      K idx tag < poolCount tag", "| .insertFresh =>\n      True", "dropped pool-count capacity guard on insertFresh"),
+    ) + KEY_RENAME_MUTATION + _sim_quotient_mutations("orbit quotient"),
+    "GeneratedMessageCountTemporalSymmetry": (
+        ("| .frame | .insertFresh | .insertAny | .insertSubset _ _ | .resetIdx => poolMono", "| .frame | .insertFresh | .insertAny | .insertSubset _ _ | .resetIdx => true", "dropped pool monotonicity requirement in stepOk"),
+        ("| .subsetPool => ∀ i, subset (R i) (m.pool c)", "| .subsetPool => True", "dropped pool containment requirement on subsetPool init"),
+        ("| .insertFresh =>\n      K idx tag < poolCount tag", "| .insertFresh =>\n      True", "dropped pool-count capacity guard on insertFresh"),
+    ) + KEY_RENAME_MUTATION + _sim_quotient_mutations("temporal quotient") + TEMPORAL_COMMON_MUTATIONS,
 }
 
 
@@ -929,7 +952,14 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         has_decl_line(gen_block, "def constrainedAfter := (model sem).constrainedReduced")
         or (namespace == "GeneratedSweepLine" and has_decl_line(gen_block, "def constrainedAfter := (model sem).constrainedConcrete"))
         or (
-            namespace in {"GeneratedDerivedState", "GeneratedSequentialProjection", "GeneratedSequentialSymmetry"}
+            namespace in {
+                "GeneratedDerivedState",
+                "GeneratedSequentialProjection",
+                "GeneratedSequentialSymmetry",
+                "GeneratedMessageCount",
+                "GeneratedMessageCountSymmetry",
+                "GeneratedMessageCountTemporalSymmetry",
+            }
             and re.search(r"(?m)^def constrainedAfter := ", gen_block) is not None
         )
     )
@@ -954,8 +984,13 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         "GeneratedEquivSymmetry",
         "GeneratedErasedEquivSymmetry", "GeneratedFieldSymmetry", "GeneratedThresholdSymmetry",
         "GeneratedTemporalSymmetry", "GeneratedPartialTemporalSymmetry",
+        "GeneratedMessageCountSymmetry", "GeneratedMessageCountTemporalSymmetry",
     }:
         theorems |= {"orbit_key_equivalent"}
+    if namespace in {"GeneratedMessageCountSymmetry", "GeneratedMessageCountTemporalSymmetry"}:
+        theorems |= {"msg_count_certificate", "sym_certificate"}
+    if namespace == "GeneratedMessageCount" and re.search(r"(?m)^theorem reduced_lasso_lifts\b", gen_block) is not None:
+        theorems |= {"trace_projects", "reduced_trace_lifts", "temporal_optimization_correct", "reduced_lasso_lifts"}
     if is_partial:
         theorems |= {"init_error_preserved", "error_preserved", "error_reachable_preserved"}
         if is_constrained:
@@ -997,6 +1032,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
         "GeneratedTemporalSubgroupSymmetry",
         "GeneratedPartialTemporalSymmetry",
         "GeneratedPartialTemporalSubgroupSymmetry",
+        "GeneratedMessageCountTemporalSymmetry",
     }:
         theorems |= {
             "trace_projects",
@@ -1588,7 +1624,36 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     lambda _: "def after := { (model sem).reduced with initial := fun _ => False }",
                     "discarded quotient initialization",
                 )
-            if namespace in {"GeneratedDerivedState", "GeneratedSequentialProjection", "GeneratedSequentialSymmetry"}:
+            if namespace in {
+                "GeneratedMessageCount",
+                "GeneratedMessageCountSymmetry",
+                "GeneratedMessageCountTemporalSymmetry",
+            }:
+                add_gen_decl_mutation(
+                    r"^(def initKind \(ib : Fin InitCount\) : InitBufKind :=\n  match ib\.val with\n  \| 0 => )(\.[a-zA-Z]+)$",
+                    lambda m: f"{m.group(1)}.bad",
+                    "forged bad InitBufKind in initKind",
+                )
+                add_gen_decl_mutation(
+                    r"^(def stepKind \(sb : Fin StepCount\) : StepBufKind :=\n  match sb\.val with\n  \| 0 => )(\.[^\n]+)$",
+                    lambda m: f"{m.group(1)}.bad",
+                    "forged bad StepBufKind in stepKind",
+                )
+                if re.search(r"(?m)^def poolMonotone \(sb : Fin StepCount\) : Bool :=\n  match sb\.val with\n  \| 0 => true$", gen_block):
+                    add_gen_decl_mutation(
+                        r"^(def poolMonotone \(sb : Fin StepCount\) : Bool :=\n  match sb\.val with\n  \| 0 => )true$",
+                        lambda m: f"{m.group(1)}false",
+                        "forged non-monotone pool in poolMonotone",
+                    )
+
+            if namespace in {
+                "GeneratedDerivedState",
+                "GeneratedSequentialProjection",
+                "GeneratedSequentialSymmetry",
+                "GeneratedMessageCount",
+                "GeneratedMessageCountSymmetry",
+                "GeneratedMessageCountTemporalSymmetry",
+            }:
                 if not is_constrained:
                     add_gen_decl_mutation(
                         r"^def after := (.+)$",
@@ -1611,7 +1676,14 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                     "changed reduced observation",
                 )
             if is_constrained:
-                if namespace in {"GeneratedDerivedState", "GeneratedSequentialProjection", "GeneratedSequentialSymmetry"}:
+                if namespace in {
+                    "GeneratedDerivedState",
+                    "GeneratedSequentialProjection",
+                    "GeneratedSequentialSymmetry",
+                    "GeneratedMessageCount",
+                    "GeneratedMessageCountSymmetry",
+                    "GeneratedMessageCountTemporalSymmetry",
+                }:
                     for field_name, args_sig, label in (
                         ("constraint", "a", "negated reduced state constraint"),
                         ("initSafe", "a", "negated reduced initSafe"),

@@ -409,7 +409,7 @@ impl Domains {
         locals
     }
 
-    fn bind_bound(&self, b: &Bound, locals: &mut Locals, depth: usize) {
+    pub(in crate::optimize::phase) fn bind_bound(&self, b: &Bound, locals: &mut Locals, depth: usize) {
         match &b.vars {
             BoundVars::Many(ids) => {
                 let value = self.element_domain(&b.set, locals, depth + 1);
@@ -601,7 +601,7 @@ impl Domains {
         self.eval(e, locals, 0)
     }
 
-    fn eval(&self, e: &Expr, locals: &Locals, depth: usize) -> Domain {
+    pub(in crate::optimize::phase) fn eval(&self, e: &Expr, locals: &Locals, depth: usize) -> Domain {
         use Domain as D;
         if depth >= 32 {
             return D::Top;

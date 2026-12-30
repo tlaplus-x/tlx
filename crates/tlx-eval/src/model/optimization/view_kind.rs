@@ -90,6 +90,10 @@ impl InterpModel {
     /// using the same 0-ary pure-definition expansion as [`Self::tuple_view_vars`].
     pub fn view_scalarset_layout(&self, var_layouts: &[tlx_value::ScalarsetLayout]) -> Option<tlx_value::ScalarsetLayout> {
         let view = self.view.as_ref()?;
+        if let Some(ref mc) = self.msg_count_layout {
+            let sema_layouts = super::symmetry_cert::convert_var_layouts_to_sema(Some(var_layouts))?;
+            return mc.view_layout(&sema_layouts).as_ref().map(super::symmetry_cert::convert_scalarset_layout);
+        }
         let mut stack = Vec::new();
         if let Some(layout) = self.fold_tuple_view(
             view,

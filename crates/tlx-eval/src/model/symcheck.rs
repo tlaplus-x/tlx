@@ -227,6 +227,7 @@ fn state_difference(
     ps: &State,
     p: &symmetry::FastPerm,
     layouts: Option<&[ScalarsetLayout]>,
+    view_layout: Option<&ScalarsetLayout>,
     initial: bool,
 ) -> Result<Option<String>, ModelError> {
     let eval = |e: &Expr, s: &State| {
@@ -242,7 +243,9 @@ fn state_difference(
     }
     if let Some(v) = &m.view {
         let view = m.projected_value(v, &s.vals, s.level).map_err(|e| m.error(e))?;
-        let image = if let Some(ls) = layouts {
+        let image = if let Some(vl) = view_layout.cloned() {
+            p.apply_with_layout(&view, &vl).map_err(|e| ModelError::new(e.to_string()))?.unwrap_or(view)
+        } else if let Some(ls) = layouts {
             let Some(vl) = m.view_scalarset_layout(ls) else {
                 return Ok(Some("VIEW does not have a supported tuple scalarset layout".into()));
             };
@@ -301,12 +304,13 @@ fn compare(
     ts: &[(State, u32)],
     f: &symmetry::FastPerm,
     layouts: Option<&[ScalarsetLayout]>,
+    view_layout: Option<&ScalarsetLayout>,
     initial: bool,
     tau_count: usize,
     edges: usize,
 ) -> Result<Option<Mismatch>, ModelError> {
     let ps = image(m, s, f, layouts)?;
-    if let Some(part) = state_difference(m, s, &ps, f, layouts, initial)? {
+    if let Some(part) = state_difference(m, s, &ps, f, layouts, view_layout, initial)? {
         return Ok(Some(Mismatch { part, image: ps, edge: None }));
     }
     let check_live_actions = !m.live.is_empty() && !m.live.action_atoms.is_empty();
@@ -330,7 +334,7 @@ fn compare(
         let action = &m.action_names[*a as usize];
         // Check constraints on raw edges, including edges that the
         // constrained search will not admit.
-        if let Some(part) = state_difference(m, t, pt, f, layouts, false)? {
+        if let Some(part) = state_difference(m, t, pt, f, layouts, view_layout, false)? {
             return Ok(Some(at_edge(format!("{part} at successor (action {action})"), t, pt)));
         }
         for (i, e) in m.action_constraints.iter().enumerate() {
@@ -395,7 +399,7 @@ fn compare_orbit(
     edges: usize,
 ) -> Result<Option<Mismatch>, ModelError> {
     let ps = image(m, s, f, None)?;
-    if let Some(part) = state_difference(m, s, &ps, f, None, initial)? {
+    if let Some(part) = state_difference(m, s, &ps, f, None, None, initial)? {
         return Ok(Some(Mismatch { part, image: ps, edge: None }));
     }
     let us = successors(m, &ps, edges)?;
@@ -490,7 +494,7 @@ pub(super) fn compare_state_orbit(
 }
 
 enum CrossCheckMode<'a> {
-    Pointwise { layouts: Option<&'a [ScalarsetLayout]>, tau_count: usize },
+    Pointwise { layouts: Option<&'a [ScalarsetLayout]>, view_layout: Option<&'a ScalarsetLayout>, tau_count: usize },
     Orbit { canon: &'a InterpModel },
 }
 
@@ -553,8 +557,8 @@ fn run_cross_check(target: &InterpModel, perms: Vec<Perm>, mode: CrossCheckMode<
             let is_initial = self.nodes[idx].parent.is_none();
             for (p, f) in self.perms.iter().zip(&self.fast) {
                 let mismatch = match self.mode {
-                    CrossCheckMode::Pointwise { layouts, tau_count } => {
-                        compare(m, s, &ts, f, layouts, is_initial, tau_count, self.bounds.edges)?
+                    CrossCheckMode::Pointwise { layouts, view_layout, tau_count } => {
+                        compare(m, s, &ts, f, layouts, view_layout, is_initial, tau_count, self.bounds.edges)?
                     }
                     CrossCheckMode::Orbit { canon } => compare_orbit(m, canon, s, &ts, f, is_initial, self.bounds.edges)?,
                 };
@@ -599,12 +603,13 @@ pub(super) fn compare_state(
     s: &State,
     perms: &[Perm],
     layouts: Option<&[ScalarsetLayout]>,
+    view_layout: Option<&ScalarsetLayout>,
     tau_count: usize,
     edges: usize,
 ) -> Result<Option<(String, Mismatch)>, ModelError> {
     let ts = successors(m, s, edges)?;
     for p in perms {
-        if let Some(d) = compare(m, s, &ts, &symmetry::FastPerm::new(p), layouts, s.level <= 1, tau_count, edges)? {
+        if let Some(d) = compare(m, s, &ts, &symmetry::FastPerm::new(p), layouts, view_layout, s.level <= 1, tau_count, edges)? {
             return Ok(Some((label(p), d)));
         }
     }
@@ -637,13 +642,23 @@ pub fn check_perms_with_layout(
     layouts: Option<&[ScalarsetLayout]>,
     bounds: &Bounds,
 ) -> Result<Report, ModelError> {
+    check_perms_with_view_layout(model, perms, layouts, None, bounds)
+}
+
+pub(crate) fn check_perms_with_view_layout(
+    model: &InterpModel,
+    perms: Vec<Perm>,
+    layouts: Option<&[ScalarsetLayout]>,
+    view_layout: Option<&ScalarsetLayout>,
+    bounds: &Bounds,
+) -> Result<Report, ModelError> {
     if bounds.states == 0 || bounds.edges == 0 {
         return Err(ModelError::new("symmetry limits must be positive"));
     }
     let tau_count = model.tau_action_count;
     let unprioritized = (tau_count > 0).then(|| InterpModel { tau_action_count: 0, ..model.clone() });
     let target = unprioritized.as_ref().unwrap_or(model);
-    run_cross_check(target, perms, CrossCheckMode::Pointwise { layouts, tau_count }, bounds)
+    run_cross_check(target, perms, CrossCheckMode::Pointwise { layouts, view_layout, tau_count }, bounds)
 }
 
 /// Explore at most `bounds.states` admitted states (filtered by state and

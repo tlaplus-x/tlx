@@ -274,5 +274,5 @@ pub(in crate::optimize::phase) fn symmetry_projection_certificate_with_typed_gro
         var_sorts: var_sorts.as_deref(),
     });
     let certificate = norm.attach_const_subst(cert)?;
-    Some(CertifiedSymmetry { kind: ProofCertKind::ThresholdSymmetry, certificate, var_layouts })
+    Some(CertifiedSymmetry { kind: ProofCertKind::ThresholdSymmetry, certificate, var_layouts, view_layout: None })
 }

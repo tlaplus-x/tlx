@@ -130,6 +130,15 @@ pub(crate) fn projection_mechanism(cert_kind: Option<ProofCertKind>, ordered: bo
         Some(ProofCertKind::SequentialSymmetry) => {
             "The afterViewHIR expression composes inductively derived omission, unobserved erasure, and phase-dead field masking before full-group orbit canonicalization via TlxOptimization.compose."
         }
+        Some(ProofCertKind::MessageCount | ProofCertKind::MessageCountTemporal) => {
+            "The afterViewHIR expression projects sender-anonymous subset buffers to per-tag bucket counts via MessageCountCertificate."
+        }
+        Some(ProofCertKind::MessageCountSymmetry) => {
+            "The afterViewHIR expression projects sender-anonymous subset buffers to per-tag bucket counts before full-group orbit canonicalization via MessageCountSymCertificate."
+        }
+        Some(ProofCertKind::MessageCountTemporalSymmetry) => {
+            "The afterViewHIR expression projects sender-anonymous subset buffers to per-tag bucket counts before Emerson-Sistla temporal full-group orbit canonicalization via MessageCountSymCertificate."
+        }
         Some(ProofCertKind::Confluence) => {
             "Certified well-founded tau actions are evaluated first; when any prioritized tau action yields its unique successor, remaining Next disjuncts are skipped on that state."
         }

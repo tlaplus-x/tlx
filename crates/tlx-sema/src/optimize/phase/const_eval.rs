@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tlx_front::cfg::CfgValue;
 
+use crate::builtins::Builtin as B;
 use crate::hir::*;
 use crate::visit;
 
@@ -124,5 +125,153 @@ pub(in crate::optimize::phase) fn matches_slot_expr(
             }
             _ => false,
         },
+    }
+}
+
+/// Policy knobs controlling [`is_closed_pure_expr`].
+#[derive(Clone, Copy, Debug)]
+pub(in crate::optimize::phase) struct ClosedExprPolicy {
+    pub max_depth: Option<usize>,
+    pub unwrap_tlc_eval: bool,
+    pub allow_lambda: bool,
+    pub allow_choose: bool,
+    pub allow_except_at: bool,
+}
+
+/// Shared fail-closed traversal checking that `e` is a closed, pure,
+/// state-independent normalized HIR expression with no free locals, state
+/// variables, or modal/action constructs, parameterized by [`ClosedExprPolicy`]
+/// and `builtin_ok`.
+pub(in crate::optimize::phase) fn is_closed_pure_expr(e: &Expr, policy: ClosedExprPolicy, builtin_ok: impl Fn(B) -> bool) -> bool {
+    let mut bound = Vec::new();
+    is_closed_pure_expr_rec(e, &mut bound, false, 0, policy, &builtin_ok)
+}
+
+fn is_closed_pure_expr_rec(
+    e: &Expr,
+    bound: &mut Vec<LocalId>,
+    allow_at: bool,
+    depth: usize,
+    policy: ClosedExprPolicy,
+    builtin_ok: &impl Fn(B) -> bool,
+) -> bool {
+    if policy.max_depth.is_some_and(|limit| depth >= limit) {
+        return false;
+    }
+    let e = if policy.unwrap_tlc_eval { unwrap_tlc_eval(e) } else { e };
+    match &*e.kind {
+        ExprKind::Num(_)
+        | ExprKind::BigNum(_)
+        | ExprKind::Decimal(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Const(_)
+        | ExprKind::CfgLiteral(_) => true,
+        ExprKind::Var(_)
+        | ExprKind::InstVar { .. }
+        | ExprKind::Apply { .. }
+        | ExprKind::OpArg(_)
+        | ExprKind::QuantUnbounded { .. }
+        | ExprKind::TemporalQuant { .. }
+        | ExprKind::Let { .. }
+        | ExprKind::BoxAction { .. }
+        | ExprKind::AngleAction { .. }
+        | ExprKind::Fairness { .. } => false,
+        ExprKind::Local(l) => bound.contains(l),
+        ExprKind::At => policy.allow_except_at && allow_at,
+        ExprKind::Lambda { params, body } => {
+            if !policy.allow_lambda {
+                return false;
+            }
+            let mark = bound.len();
+            bound.extend(params.iter().copied());
+            let ok = is_closed_pure_expr_rec(body, bound, allow_at, depth + 1, policy, builtin_ok);
+            bound.truncate(mark);
+            ok
+        }
+        ExprKind::Choose { vars, set, body } => {
+            if !policy.allow_choose {
+                return false;
+            }
+            let Some(set) = set else { return false };
+            if !is_closed_pure_expr_rec(set, bound, allow_at, depth + 1, policy, builtin_ok) {
+                return false;
+            }
+            let mark = bound.len();
+            bound.extend(vars.locals());
+            let ok = is_closed_pure_expr_rec(body, bound, allow_at, depth + 1, policy, builtin_ok);
+            bound.truncate(mark);
+            ok
+        }
+        ExprKind::Tuple(es) | ExprKind::SetEnum(es) | ExprKind::And(es) | ExprKind::Or(es) => {
+            es.iter().all(|x| is_closed_pure_expr_rec(x, bound, allow_at, depth + 1, policy, builtin_ok))
+        }
+        ExprKind::Record(fs) | ExprKind::RecordSet(fs) => {
+            fs.iter().all(|(_, v)| is_closed_pure_expr_rec(v, bound, allow_at, depth + 1, policy, builtin_ok))
+        }
+        ExprKind::Field { record, .. } => is_closed_pure_expr_rec(record, bound, allow_at, depth + 1, policy, builtin_ok),
+        ExprKind::FnApp { func, args } => {
+            is_closed_pure_expr_rec(func, bound, allow_at, depth + 1, policy, builtin_ok)
+                && args.iter().all(|a| is_closed_pure_expr_rec(a, bound, allow_at, depth + 1, policy, builtin_ok))
+        }
+        ExprKind::FnSet { domain, range } => {
+            is_closed_pure_expr_rec(domain, bound, allow_at, depth + 1, policy, builtin_ok)
+                && is_closed_pure_expr_rec(range, bound, allow_at, depth + 1, policy, builtin_ok)
+        }
+        ExprKind::If { cond, then, els } => {
+            is_closed_pure_expr_rec(cond, bound, allow_at, depth + 1, policy, builtin_ok)
+                && is_closed_pure_expr_rec(then, bound, allow_at, depth + 1, policy, builtin_ok)
+                && is_closed_pure_expr_rec(els, bound, allow_at, depth + 1, policy, builtin_ok)
+        }
+        ExprKind::Case { arms, other } => {
+            arms.iter().all(|(c, b)| {
+                is_closed_pure_expr_rec(c, bound, allow_at, depth + 1, policy, builtin_ok)
+                    && is_closed_pure_expr_rec(b, bound, allow_at, depth + 1, policy, builtin_ok)
+            }) && other.as_ref().is_none_or(|o| is_closed_pure_expr_rec(o, bound, allow_at, depth + 1, policy, builtin_ok))
+        }
+        ExprKind::Except { base, updates } => {
+            if !is_closed_pure_expr_rec(base, bound, allow_at, depth + 1, policy, builtin_ok) {
+                return false;
+            }
+            for (path, value) in updates {
+                for key in path {
+                    if let ExceptKey::Index(ixs) = key {
+                        if !ixs.iter().all(|x| is_closed_pure_expr_rec(x, bound, allow_at, depth + 1, policy, builtin_ok)) {
+                            return false;
+                        }
+                    }
+                }
+                if !is_closed_pure_expr_rec(value, bound, policy.allow_except_at, depth + 1, policy, builtin_ok) {
+                    return false;
+                }
+            }
+            true
+        }
+        ExprKind::SetFilter { bound: b, pred } => {
+            if !is_closed_pure_expr_rec(&b.set, bound, allow_at, depth + 1, policy, builtin_ok) {
+                return false;
+            }
+            let mark = bound.len();
+            bound.extend(b.vars.locals());
+            let ok = is_closed_pure_expr_rec(pred, bound, allow_at, depth + 1, policy, builtin_ok);
+            bound.truncate(mark);
+            ok
+        }
+        ExprKind::SetMap { expr, bounds } | ExprKind::FnConstruct { bounds, body: expr } | ExprKind::Quant { bounds, body: expr, .. } => {
+            let mark = bound.len();
+            for b in bounds {
+                if !is_closed_pure_expr_rec(&b.set, bound, allow_at, depth + 1, policy, builtin_ok) {
+                    bound.truncate(mark);
+                    return false;
+                }
+                bound.extend(b.vars.locals());
+            }
+            let ok = is_closed_pure_expr_rec(expr, bound, allow_at, depth + 1, policy, builtin_ok);
+            bound.truncate(mark);
+            ok
+        }
+        ExprKind::Builtin { op, args } => {
+            builtin_ok(*op) && args.iter().all(|a| is_closed_pure_expr_rec(a, bound, allow_at, depth + 1, policy, builtin_ok))
+        }
     }
 }

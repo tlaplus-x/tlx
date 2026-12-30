@@ -241,16 +241,21 @@ that application:
    while keeping concrete states and transitions intact for counterexample replay; each certificate
    proves initialization, successor correspondence, observations, counterexample lifting and
    deadlock preservation. Default mode applies the Class-A machine-integer-preserving subset
-   (`unobserved-state-projection`, merge-witnessed `phase-field-projection`, statically
-   `i32`-bounded `threshold-counter-projection`, and `tau-confluence-prioritization`; disabled by
-   `-noproject`); `-optimize` adds mathematical-integer threshold saturation and the heavier
-   structural projections below:
+   (`unobserved-state-projection`, merge-witnessed `phase-field-projection`, merge-witnessed
+   `message-count-projection`, statically `i32`-bounded `threshold-counter-projection`, and
+   `tau-confluence-prioritization`; disabled by `-noproject`); `-optimize` adds
+   mathematical-integer threshold saturation and the heavier structural projections below:
    - *Inductively derived state & sequential composition:* [eliminates inductively determined](proofs/derived/README.md)
      compound variables, keyed maps, and fixed-schema record fields (`DerivedStateCertificate.lean`),
      and composes `DerivedState -> Erasure -> PhaseField -> OrbitQuotient` sequentially into one
      projected `VIEW` and one composed Lean certificate (`GeneratedSequentialProjection` /
      `GeneratedSequentialSymmetry`), including over active declared `.cfg` `SYMMETRY` and
      `IdentityTuple` `VIEW`s.
+   - *Sender-anonymous message counting:* [projects global-pool subset buffers](proofs/msg_count/README.md)
+     to nested per-tag bucket counts (`MessageCountCertificate.lean`), covering safety,
+     constrained safety, and `WF`/`SF`/LTL temporal liveness with constructive periodic lasso
+     lifting, and composes directly with full-product symmetry (`MessageCountSymCertificate.lean`,
+     including `Int` scalarsets and temporal symmetry).
    - *Unobserved variables:* erases dead variables with literal/copy/frame updates (and can
      [compose with equivariant symmetry](proofs/symmetry/README.md) through one shared source model as
      `ErasedEquivCertificate`).
