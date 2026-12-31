@@ -91,9 +91,10 @@ pub enum DefKind {
 /// expression; `span` is then the outer label span. Labels have no runtime
 /// meaning, but TLC's `SpecProcessor` never decomposes a `LabelNode` while
 /// splitting `SPECIFICATION` or classifying `PROPERTY` parts, so the
-/// `tlx_eval::model` startup and spec analysis must stop at a labelled
-/// expression. Rewrites of an existing `Expr` preserve this flag; synthesized
-/// wrappers leave it `false`.
+/// `tlx_eval::model` startup and spec analysis keep labelled expressions
+/// opaque (except labelled `[][A]_v` action properties in `PROPERTY`
+/// classification; see `docs/compat.md` D-40). Rewrites of an existing `Expr`
+/// preserve this flag; synthesized wrappers leave it `false`.
 #[derive(Clone, Debug)]
 pub struct Expr {
     pub kind: Arc<ExprKind>,

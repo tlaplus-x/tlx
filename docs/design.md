@@ -317,7 +317,7 @@ All `TLX_*` variables are declared once in the `KNOBS` table (`tlx-base/src/knob
 
 Follows TLC's `ModelConfig`: `CONSTANT(S)` (`c = v`, `c = [M] v`, `F <- G`, `F <- [M] G`; values are integers, strings, booleans, model values, finite sets), `INIT`, `NEXT`, `SPECIFICATION`, `INVARIANT(S)`, `PROPERTY/PROPERTIES`, `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, `SYMMETRY`, `VIEW`, `ALIAS`, `POSTCONDITION(S)`, `CHECK_DEADLOCK`. As in TLC, commas are not accepted. Also `_POSSIBLE`, `F(args) = value` and operator symbols in substitutions; a `.tla` file's `---- CONFIG Name ----` section (`config_section`). Extensions (TLC rejects them): negative integers, tuples, `F(_, _) <- G`. Deviations: string escapes are decoded; internal keywords such as `_PERIODIC` are parsed and ignored (see the module comment of `cfg/mod.rs`).
 
-With `SPECIFICATION Spec`, `tlx-eval/src/model/spec.rs` splits `Init /\ [][Next]_vars /\ WF.../SF...` into Init, Next and the temporal conjuncts (fairness etc.). A PROPERTY is split into: state predicates (checked on initial states only; TLC's implied-init, with TLC's state-level warning), `[]P` (checked as an invariant), `[][A]_v` (an action property), and the remaining temporal part (liveness, §7.4).
+With `SPECIFICATION Spec`, `tlx-eval/src/model/spec.rs` splits `Init /\ [][Next]_vars /\ WF.../SF...` into Init, Next and the temporal conjuncts (fairness etc.). A PROPERTY is split into: state predicates (checked on initial states only; TLC's implied-init, with TLC's state-level warning), `[]P` (checked as an invariant), `[][A]_v` (an action property, including labelled `lbl :: [][A]_v`, [compat.md](compat.md) D-40; other labels remain opaque), and the remaining temporal part (liveness, §7.4).
 
 ---
 

@@ -398,3 +398,67 @@ fn streamed_validation_detects_empty_domain_above_growth_limit() {
     let od_inv = model(&init_next(r"Prop == \A i \in 1..2000 : \A j \in 1..i : \A k \in {i + j} : [](x # k)")).expect("outer-dep inv");
     assert!(od_inv.invariants.len() == 1 && od_inv.live.is_empty());
 }
+
+#[test]
+fn labelled_boxed_action_properties_classify_as_actions_only() {
+    // Labelled `[][A]_v` variants (plain, renamed, nested parenthesized/bare,
+    // LET inside/outside, parameterized helper, quantified, dependent/post-cap
+    // quantified) route through `handle_always` to `PropPart::Action` with no
+    // liveness obligation.
+    let action_cases = [
+        ("plain", "", "lbl :: [][x' >= x]_x", "Prop"),
+        ("renamed", "", "mono_check :: [][x' >= x]_x", "Prop"),
+        ("nested_parens", "", "l1 :: (l2 :: [][x' >= x]_x)", "Prop"),
+        ("nested_bare", "", "l1 :: l2 :: [][x' >= x]_x", "Prop"),
+        ("let_inside_action", "", "lbl :: [][LET d == x' - x IN d >= 0]_x", "Prop"),
+        ("let_outside_label", "", "LET A == x' >= x IN lbl :: [][A]_x", "Prop"),
+        ("param_helper", "Check(v) == lbl :: [][LET d == v' - v IN d >= 0]_v\n", "Check(x)", "Check"),
+        ("const_action_sub", "", "lbl :: [][FALSE]_FALSE", "Prop"),
+        ("quant_wrapped", "", r"\A i \in {0, 1} : lbl(i) :: [][x' >= x - i]_x", "line 6, col 27"),
+        ("dependent_quant", "", r"\A S \in {{0}, {1}} : \A i \in S : lbl(S, i) :: [][x' >= x - i]_x", "line 6, col 44"),
+        ("post_cap_dependent_quant", "", r"\A i \in 1..20000 : \A j \in {i} : lbl(i, j) :: [][x' >= x - j]_x", "line 6, col 44"),
+    ];
+    for (label, extra, prop, expected_name_prefix) in action_cases {
+        let m = model(&init_next(&format!("{extra}Prop == {prop}"))).unwrap_or_else(|e| panic!("{label}: {e}"));
+        assert_eq!(m.action_props.len(), 1, "{label}: expected one action property");
+        assert!(m.invariants.is_empty(), "{label}: unexpected invariant");
+        assert!(m.init_props.is_empty(), "{label}: unexpected init property");
+        assert!(m.live.is_empty(), "{label}: labelled boxed action must not enter liveness");
+        assert!(
+            m.action_prop_names[0].starts_with(expected_name_prefix),
+            "{label}: unexpected action property name {:?}",
+            m.action_prop_names[0]
+        );
+    }
+
+    // Tuple subscript over multiple variables classifies identically.
+    let tuple_tla = "---- MODULE M ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == x' = x /\\ y' = y\nProp == lbl :: [][x' >= x /\\ y' = y]_<<x, y>>\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nPROPERTY Prop\n";
+    let dir = tlx_testkit::TempDir::with_spec("spec-classify-tuple-sub", tuple_tla, cfg);
+    let prog = tlx_sema::Program::load(&dir.join("M.tla"), &[]).unwrap_or_else(|e| panic!("load: {e:?}"));
+    let parsed_cfg = tlx_front::cfg::parse_cfg(cfg).expect("cfg");
+    let tuple_m = InterpModel::new(Interp::new(prog, parsed_cfg).unwrap()).expect("tuple subscript action property");
+    assert_eq!(tuple_m.action_props.len(), 1);
+    assert_eq!(tuple_m.action_prop_names, vec!["Prop"]);
+    assert!(tuple_m.live.is_empty());
+
+    // Negative controls: labelled state `[]P` stays temporal, and labelled
+    // non-boxed temporal actions remain rejected by liveness validation.
+    let state_m = model(&init_next("Prop == lbl :: [](x = 1)")).expect("labelled state always stays temporal");
+    assert!(state_m.action_props.is_empty());
+    assert!(state_m.invariants.is_empty());
+    assert_eq!(state_m.live.props.len(), 1);
+
+    for (label, extra, prop) in [
+        ("ev_angle", "", "lbl :: <><<x' = x>>_x"),
+        ("nested_always_box", "", "lbl :: [][][x' >= x]_x"),
+        ("param_box_arg", "Wrap(A) == lbl :: []A\n", "Wrap([x' >= x]_x)"),
+    ] {
+        let err = model(&init_next(&format!("{extra}Prop == {prop}"))).err().unwrap_or_else(|| panic!("{label}: expected rejection"));
+        assert_eq!(err.config, Some(ConfigErrorKind::Eval), "{label}: {err}");
+        assert!(
+            err.message.contains("Temporal formulas containing actions must be of forms <>[]A or []<>A."),
+            "{label}: unexpected error: {err}"
+        );
+    }
+}

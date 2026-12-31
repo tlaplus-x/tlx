@@ -40,8 +40,11 @@ use probe::{
 /// literal, boolean constant, or 0-ary constant-level definition is a value
 /// for TLC: TRUE adds nothing, FALSE is an error (TLC_CONFIG_SPEC_IS_TRIVIAL).
 /// A labelled expression is SANY's `LabelNode`, which `SpecProcessor` never
-/// decomposes: it is classified whole by the leaf rule (init predicate,
-/// action property, or liveness obligation).
+/// decomposes: it stays opaque and is classified whole by the leaf rule,
+/// except for a labelled `[][A]_v` (`Always` with a `BoxAction` operand),
+/// which routes through `handle_always` to `PropPart::Action` so it preserves
+/// the unlabelled action check instead of TLC's error 2214 rejection
+/// (`docs/compat.md` D-40).
 pub(crate) fn classify_property(ip: &Arc<Interp>, e: &Expr, name: &str, out: &mut Vec<PropPart>) -> EResult<()> {
     let env = CEnv::default();
     let mut walk = Walk {
@@ -355,6 +358,16 @@ fn classify(ip: &Arc<Interp>, e: &Expr, name: String, subs: bool, env: &CEnv, wa
         walk.probe_remaining = walk.probe_remaining.saturating_sub(1);
     }
     let loc = |x: &Expr| span_location(ip, x.span);
+    // Share the `[]` dispatch for unlabelled `Always` and labelled `[][A]_v`
+    // (`Always` with a `BoxAction` operand, `docs/compat.md` D-40); every
+    // other labelled expression stays an opaque leaf.
+    if let ExprKind::Builtin { op: B::Always, args } = &*e.kind {
+        if let [arg0] = args.as_slice() {
+            if !e.labeled || matches!(&*arg0.kind, ExprKind::BoxAction { .. }) {
+                return handle_always(ip, e, arg0, name, env, walk, out);
+            }
+        }
+    }
     if e.labeled {
         return classify_leaf(ip, e, name, env, walk, out);
     }
@@ -424,7 +437,6 @@ fn classify(ip: &Arc<Interp>, e: &Expr, name: String, subs: bool, env: &CEnv, wa
             classify_leaf(ip, e, name, env, walk, out)
         }
         ExprKind::Quant { kind: QuantKind::Forall, bounds, body } => handle_forall(ip, e, bounds, body, name, subs, env, walk, out),
-        ExprKind::Builtin { op: B::Always, args } => handle_always(ip, e, &args[0], name, env, walk, out),
         _ => classify_leaf(ip, e, name, env, walk, out),
     }
 }
