@@ -34,6 +34,265 @@ INIT Init
 NEXT Next
 ";
 
+// Shared TLA+ body for the Accord model-value and string-scalarset fixtures.  The
+// module header and topology suffix are spliced in byte-for-byte.
+const ACCORD_MODEL_BODY: &str = r#"EXTENDS Integers, FiniteSets, Sequences
+CONSTANTS
+    CmdEntries, KeyEntries, NumTasks, TaskTxns, TaskKeys, TaskParent,
+    MinBatch, BlockedLimit, PAlwaysReady, PModelLoading, PAllowAdoption,
+    PPartialRounds, PUpgradeOnStart, PSubmitBeforeRelease,
+    PAllowUnseqIncrWithTxn, PAllowFifoAdoption, PAllowDoubleLock, PBagInterleaves
+
+Tasks == 1..NumTasks
+Entries == CmdEntries \cup KeyEntries
+
+VARIABLES cfg, phase, pending, adopted, fifoAt, plog, loading, clock
+
+Kinds == {"ATOMIC", "PRIORITY", "UNSEQ"}
+Loads == {"SYNC", "ASYNC", "INCR"}
+Phases == {"New", "Claimed", "Started", "Done"}
+ConfigDomain == [kind: Kinds, load: Loads]
+
+IsChild(t) == TaskParent[t] # 0
+HoldsAcrossRuns(t) == cfg[t].load = "INCR" /\ TaskTxns[t] # {}
+
+LegalConfigFor(t, c) ==
+    /\ (c.load = "INCR" /\ c.kind = "UNSEQ" /\ TaskTxns[t] # {}) => PAllowUnseqIncrWithTxn
+    /\ (c.kind = "ATOMIC" /\ IsChild(t)) =>
+           /\ TaskTxns[t] \subseteq TaskTxns[TaskParent[t]]
+           /\ (c.load = "SYNC") => TaskKeys[t] \subseteq TaskKeys[TaskParent[t]]
+
+IsFifo(t) == fifoAt[t] > 0
+Region(t) == IF IsFifo(t) THEN "FIFO" ELSE IF cfg[t].kind = "UNSEQ" THEN "BAG" ELSE "ORD"
+FifoKey(t) == fifoAt[t] * (NumTasks + 1) + t
+
+HoldsPos(t, e) ==
+    IF e \in CmdEntries
+    THEN /\ e \in TaskTxns[t]
+         /\ \/ phase[t] = "Claimed"
+            \/ (phase[t] = "Started" /\ HoldsAcrossRuns(t))
+    ELSE e \in pending[t] /\ phase[t] \in {"Claimed", "Started"}
+
+HoldsLock(t, e) ==
+    e \in CmdEntries /\ e \in TaskTxns[t] /\ phase[t] = "Started" /\ HoldsAcrossRuns(t)
+
+Occupies(t, e, X, A) ==
+    /\ t \notin X
+    /\ \/ HoldsPos(t, e)
+       \/ /\ t \in A
+          /\ (IF e \in CmdEntries THEN e \in TaskTxns[t] ELSE e \in pending[t])
+
+LeastStamped(f) == CHOOSE t \in f : \A u \in f : FifoKey(t) <= FifoKey(u)
+
+Prefix(e, X, A, L) ==
+    IF (~L) /\ PModelLoading /\ e \in loading
+    THEN {}
+    ELSE LET occ == {t \in Tasks : Occupies(t, e, X, A)}
+             f == {t \in occ : Region(t) = "FIFO"}
+             o == {t \in occ : Region(t) = "ORD"}
+             bag == {t \in occ : Region(t) = "BAG"}
+             lk == {t \in f : HoldsLock(t, e)}
+             extra == IF PBagInterleaves THEN bag ELSE {}
+         IN IF lk # {} THEN {CHOOSE t \in lk : TRUE} \cup extra
+            ELSE IF f # {} THEN {LeastStamped(f)} \cup extra
+            ELSE IF o # {} THEN {CHOOSE t \in o : \A u \in o : t <= u} \cup extra
+            ELSE bag
+
+Leads(t, e) == t \in Prefix(e, {}, {}, FALSE)
+WLeads(t, e, X) == t \in Prefix(e, X, {t}, TRUE)
+Min2(a, b) == IF a < b THEN a ELSE b
+
+NeedsAlwaysReady(t) ==
+    /\ cfg[t].kind = "ATOMIC" /\ cfg[t].load # "SYNC" /\ IsChild(t)
+    /\ ~(TaskKeys[t] \subseteq TaskKeys[TaskParent[t]])
+
+AlwaysReady(t) ==
+    CASE PAlwaysReady = "NEVER"     -> FALSE
+      [] PAlwaysReady = "ALWAYS"    -> cfg[t].load # "SYNC"
+      [] PAlwaysReady = "FIRST_RUN" -> NeedsAlwaysReady(t) /\ phase[t] # "Started"
+      [] OTHER                      -> NeedsAlwaysReady(t)
+
+Threshold(t) ==
+    IF cfg[t].load = "SYNC" THEN Cardinality(pending[t])
+    ELSE Min2(Cardinality(pending[t]), IF AlwaysReady(t) THEN 1 ELSE MinBatch)
+
+LedKeys(t, X) == {e \in pending[t] : WLeads(t, e, X)}
+BlockedKeys(t, X) ==
+    {e \in LedKeys(t, X) : \E u \in Tasks \ (X \cup {t}) : HoldsPos(u, e)}
+
+KeyReady(t, X) ==
+    \/ Cardinality(LedKeys(t, X)) >= Threshold(t)
+    \/ (cfg[t].load # "SYNC" /\ BlockedLimit > 0 /\ Cardinality(BlockedKeys(t, X)) >= BlockedLimit)
+
+TxnReady(t, X) ==
+    \A e \in TaskTxns[t] :
+        WLeads(t, e, X) /\ ~\E u \in Tasks \ (X \cup {t}) : HoldsLock(u, e)
+
+LeadsAllTxns(t) == \A e \in TaskTxns[t] : Leads(t, e)
+NoForeignLock(t) == \A e \in TaskTxns[t] : ~\E u \in Tasks \ {t} : HoldsLock(u, e)
+
+CanRun(t) ==
+    /\ phase[t] \in {"Claimed", "Started"}
+    /\ LeadsAllTxns(t) /\ (PAllowDoubleLock \/ NoForeignLock(t))
+    /\ LET led == {e \in pending[t] : Leads(t, e)}
+           blk == {e \in led : \E u \in Tasks \ {t} : HoldsPos(u, e)}
+       IN \/ Cardinality(led) >= Threshold(t)
+          \/ (cfg[t].load # "SYNC" /\ BlockedLimit > 0 /\ Cardinality(blk) >= BlockedLimit)
+
+InheritedStamp(t, at) == IF fifoAt[TaskParent[t]] > 0 THEN fifoAt[TaskParent[t]] ELSE at
+
+Setup(t) ==
+    /\ phase[t] = "New"
+    /\ IsChild(t) => /\ phase[TaskParent[t]] \in {"Started", "Done"}
+                     /\ (cfg[t].kind = "ATOMIC") => ~PSubmitBeforeRelease
+    /\ fifoAt' = IF cfg[t].kind = "ATOMIC" /\ IsChild(t)
+                 THEN [fifoAt EXCEPT ![t] = InheritedStamp(t, clock)]
+                 ELSE fifoAt
+    /\ clock' = clock + 1
+    /\ phase' = [phase EXCEPT ![t] = "Claimed"]
+    /\ UNCHANGED << cfg, pending, adopted, plog, loading >>
+
+Run(t) ==
+    /\ CanRun(t)
+    /\ LET firstRun == phase[t] # "Started"
+           upgrade == /\ firstRun /\ PUpgradeOnStart /\ fifoAt[t] = 0
+                      /\ cfg[t].load = "INCR"
+                      /\ (TaskTxns[t] # {} \/ cfg[t].kind = "ATOMIC")
+           led == {e \in pending[t] : Leads(t, e)}
+           batches == IF pending[t] = {} THEN {{}}
+                      ELSE IF PPartialRounds /\ cfg[t].load = "INCR"
+                      THEN (SUBSET led) \ {{}}
+                      ELSE {led}
+       IN \E batch \in batches :
+            LET rest == pending[t] \ batch
+                fin == rest = {} \/ cfg[t].load # "INCR"
+                newKids == IF PSubmitBeforeRelease
+                           THEN {c \in Tasks : TaskParent[c] = t /\ phase[c] = "New" /\ cfg[c].kind = "ATOMIC"}
+                           ELSE {}
+                fa1 == [u \in Tasks |->
+                          IF u = t /\ upgrade THEN clock
+                          ELSE IF u \in newKids
+                          THEN (IF fifoAt[t] > 0 THEN fifoAt[t] ELSE clock)
+                          ELSE fifoAt[u]]
+            IN /\ pending' = [pending EXCEPT ![t] = IF fin THEN {} ELSE rest]
+               /\ fifoAt' = fa1
+               /\ clock' = clock + 1
+               /\ plog' = [e \in Entries |->
+                             IF e \in batch \/ (e \in TaskTxns[t] /\ firstRun)
+                             THEN Append(plog[e], t) ELSE plog[e]]
+               /\ phase' = [u \in Tasks |->
+                              IF u = t THEN (IF fin THEN "Done" ELSE "Started")
+                              ELSE IF u \in newKids THEN "Claimed" ELSE phase[u]]
+    /\ UNCHANGED << cfg, adopted, loading >>
+
+LoadCompletes(e) ==
+    /\ PModelLoading
+    /\ e \in loading
+    /\ loading' = loading \ {e}
+    /\ UNCHANGED << cfg, phase, pending, adopted, fifoAt, plog, clock >>
+
+Adopt(t, e) ==
+    /\ PAllowAdoption
+    /\ e \in KeyEntries /\ e \notin TaskKeys[t] /\ e \notin adopted[t]
+    /\ ~(PModelLoading /\ e \in loading)
+    /\ phase[t] \in {"Claimed", "Started"}
+    /\ PAllowFifoAdoption \/ ~IsFifo(t)
+    /\ adopted' = [adopted EXCEPT ![t] = @ \cup {e}]
+    /\ pending' = [pending EXCEPT ![t] = @ \cup {e}]
+    /\ UNCHANGED << cfg, phase, fifoAt, plog, loading, clock >>
+
+TaskNext(t) == Setup(t) \/ Run(t) \/ (\E e \in KeyEntries : Adopt(t, e))
+Next == (\E t \in Tasks : TaskNext(t)) \/ (\E e \in Entries : LoadCompletes(e))
+
+Init ==
+    /\ cfg \in [Tasks -> ConfigDomain]
+    /\ \A t \in Tasks : LegalConfigFor(t, cfg[t])
+    /\ phase = [t \in Tasks |-> "New"]
+    /\ pending = [t \in Tasks |-> TaskKeys[t]]
+    /\ adopted = [t \in Tasks |-> {}]
+    /\ fifoAt = [t \in Tasks |-> 0]
+    /\ plog = [e \in Entries |-> << >>]
+    /\ loading \in (IF PModelLoading THEN SUBSET Entries ELSE {{}})
+    /\ clock = 1
+
+WaitsFor(a, b) ==
+    /\ a # b
+    /\ \E e \in Entries :
+         /\ ~(PModelLoading /\ e \in loading)
+         /\ HoldsPos(a, e)
+         /\ \/ (a \notin Prefix(e,{},{},FALSE) /\ b \in Prefix(e,{},{},FALSE))
+            \/ HoldsLock(b, e)
+
+Live == {t \in Tasks : phase[t] # "Done"}
+
+RECURSIVE EventuallyRunnable(_)
+EventuallyRunnable(S) ==
+    LET nxt == S \cup {t \in Live \ S : TxnReady(t, S) /\ KeyReady(t, S)}
+    IN IF nxt = S THEN S ELSE EventuallyRunnable(nxt)
+
+NoStuck == Live \subseteq EventuallyRunnable({})
+
+Layer(t) == IF IsFifo(t) THEN 0 ELSE IF cfg[t].kind = "UNSEQ" THEN 2 ELSE 1
+RankKey(t) == IF IsFifo(t) THEN FifoKey(t) ELSE IF Layer(t) = 2 THEN 0 ELSE t
+RankLt(x, y) == Layer(x) < Layer(y) \/ (Layer(x) = Layer(y) /\ RankKey(x) < RankKey(y))
+RankOK == \A a, b \in Tasks : WaitsFor(a, b) => RankLt(b, a)
+
+RECURSIVE TransClose(_)
+TransClose(R) ==
+    LET nxt == R \cup {<<a,c>> \in Tasks \X Tasks :
+                          \E b \in Tasks : <<a,b>> \in R /\ <<b,c>> \in R}
+    IN IF nxt = R THEN R ELSE TransClose(nxt)
+
+NoCycle == \A t \in Tasks : <<t,t>> \notin TransClose({<<a,b>> \in Tasks \X Tasks : WaitsFor(a,b)})
+
+TypeOK ==
+    /\ cfg \in [Tasks -> ConfigDomain]
+    /\ phase \in [Tasks -> Phases]
+    /\ pending \in [Tasks -> SUBSET KeyEntries]
+    /\ adopted \in [Tasks -> SUBSET KeyEntries]
+    /\ fifoAt \in [Tasks -> Nat]
+    /\ DOMAIN plog = Entries
+    /\ \A e \in Entries : \A i \in 1..Len(plog[e]) : plog[e][i] \in Tasks
+    /\ clock \in Nat
+    /\ loading \subseteq Entries
+
+Inv_LockerIsFifo ==
+    \A t \in Tasks : (phase[t] = "Started" /\ HoldsAcrossRuns(t)) => IsFifo(t)
+
+Inv_LockLeads ==
+    \A t \in Tasks : \A e \in Entries :
+        HoldsLock(t, e) =>
+            \/ (PModelLoading /\ e \in loading)
+            \/ LET f == {u \in Tasks : Occupies(u, e, {}, {}) /\ Region(u) = "FIFO"}
+               IN t \in f /\ LeastStamped(f) = t
+
+Inv_OneProspectiveLocker ==
+    \A e \in CmdEntries :
+        ~\E t, u \in Tasks :
+            /\ t # u
+            /\ HoldsAcrossRuns(t) /\ e \in TaskTxns[t]
+            /\ HoldsAcrossRuns(u) /\ e \in TaskTxns[u]
+            /\ t \in Prefix(e,{},{},FALSE) /\ u \in Prefix(e,{},{},FALSE)
+
+Inv_AtMostOneLock ==
+    \A e \in Entries : \A t, u \in Tasks : (HoldsLock(t, e) /\ HoldsLock(u, e)) => t = u
+
+RECURSIVE UnitOf(_)
+UnitOf(t) == IF IsChild(t) /\ cfg[t].kind = "ATOMIC" THEN UnitOf(TaskParent[t]) ELSE t
+
+Inv_Isolation ==
+    \A e \in Entries :
+        ~\E i, j, k \in 1..Len(plog[e]) :
+            /\ i < j /\ j < k
+            /\ LET a == plog[e][i] x == plog[e][j] b == plog[e][k]
+               IN a # b /\ UnitOf(a) = UnitOf(b) /\ UnitOf(x) # UnitOf(a)
+
+"#;
+
+fn accord_spec(name: &str, topology: &str) -> String {
+    ["---- MODULE ", name, " ----\n", ACCORD_MODEL_BODY, topology].concat()
+}
+
 fn certify(name: &str, spec: &str, cfg: &str, groups: &[Vec<String>]) -> Option<String> {
     let p = load_single(name, spec);
     let roots = ["Init", "Next", "Inv"].map(|root| root_call(&p, root));
@@ -1521,259 +1780,9 @@ Inv == owner \in Proc
 
 #[test]
 fn key_free_choose_recursive_and_progress_certify_accord_faithful_model() {
-    let spec = r#"---- MODULE AccordModelValue ----
-EXTENDS Integers, FiniteSets, Sequences
-CONSTANTS
-    CmdEntries, KeyEntries, NumTasks, TaskTxns, TaskKeys, TaskParent,
-    MinBatch, BlockedLimit, PAlwaysReady, PModelLoading, PAllowAdoption,
-    PPartialRounds, PUpgradeOnStart, PSubmitBeforeRelease,
-    PAllowUnseqIncrWithTxn, PAllowFifoAdoption, PAllowDoubleLock, PBagInterleaves
-
-Tasks == 1..NumTasks
-Entries == CmdEntries \cup KeyEntries
-
-VARIABLES cfg, phase, pending, adopted, fifoAt, plog, loading, clock
-
-Kinds == {"ATOMIC", "PRIORITY", "UNSEQ"}
-Loads == {"SYNC", "ASYNC", "INCR"}
-Phases == {"New", "Claimed", "Started", "Done"}
-ConfigDomain == [kind: Kinds, load: Loads]
-
-IsChild(t) == TaskParent[t] # 0
-HoldsAcrossRuns(t) == cfg[t].load = "INCR" /\ TaskTxns[t] # {}
-
-LegalConfigFor(t, c) ==
-    /\ (c.load = "INCR" /\ c.kind = "UNSEQ" /\ TaskTxns[t] # {}) => PAllowUnseqIncrWithTxn
-    /\ (c.kind = "ATOMIC" /\ IsChild(t)) =>
-           /\ TaskTxns[t] \subseteq TaskTxns[TaskParent[t]]
-           /\ (c.load = "SYNC") => TaskKeys[t] \subseteq TaskKeys[TaskParent[t]]
-
-IsFifo(t) == fifoAt[t] > 0
-Region(t) == IF IsFifo(t) THEN "FIFO" ELSE IF cfg[t].kind = "UNSEQ" THEN "BAG" ELSE "ORD"
-FifoKey(t) == fifoAt[t] * (NumTasks + 1) + t
-
-HoldsPos(t, e) ==
-    IF e \in CmdEntries
-    THEN /\ e \in TaskTxns[t]
-         /\ \/ phase[t] = "Claimed"
-            \/ (phase[t] = "Started" /\ HoldsAcrossRuns(t))
-    ELSE e \in pending[t] /\ phase[t] \in {"Claimed", "Started"}
-
-HoldsLock(t, e) ==
-    e \in CmdEntries /\ e \in TaskTxns[t] /\ phase[t] = "Started" /\ HoldsAcrossRuns(t)
-
-Occupies(t, e, X, A) ==
-    /\ t \notin X
-    /\ \/ HoldsPos(t, e)
-       \/ /\ t \in A
-          /\ (IF e \in CmdEntries THEN e \in TaskTxns[t] ELSE e \in pending[t])
-
-LeastStamped(f) == CHOOSE t \in f : \A u \in f : FifoKey(t) <= FifoKey(u)
-
-Prefix(e, X, A, L) ==
-    IF (~L) /\ PModelLoading /\ e \in loading
-    THEN {}
-    ELSE LET occ == {t \in Tasks : Occupies(t, e, X, A)}
-             f == {t \in occ : Region(t) = "FIFO"}
-             o == {t \in occ : Region(t) = "ORD"}
-             bag == {t \in occ : Region(t) = "BAG"}
-             lk == {t \in f : HoldsLock(t, e)}
-             extra == IF PBagInterleaves THEN bag ELSE {}
-         IN IF lk # {} THEN {CHOOSE t \in lk : TRUE} \cup extra
-            ELSE IF f # {} THEN {LeastStamped(f)} \cup extra
-            ELSE IF o # {} THEN {CHOOSE t \in o : \A u \in o : t <= u} \cup extra
-            ELSE bag
-
-Leads(t, e) == t \in Prefix(e, {}, {}, FALSE)
-WLeads(t, e, X) == t \in Prefix(e, X, {t}, TRUE)
-Min2(a, b) == IF a < b THEN a ELSE b
-
-NeedsAlwaysReady(t) ==
-    /\ cfg[t].kind = "ATOMIC" /\ cfg[t].load # "SYNC" /\ IsChild(t)
-    /\ ~(TaskKeys[t] \subseteq TaskKeys[TaskParent[t]])
-
-AlwaysReady(t) ==
-    CASE PAlwaysReady = "NEVER"     -> FALSE
-      [] PAlwaysReady = "ALWAYS"    -> cfg[t].load # "SYNC"
-      [] PAlwaysReady = "FIRST_RUN" -> NeedsAlwaysReady(t) /\ phase[t] # "Started"
-      [] OTHER                      -> NeedsAlwaysReady(t)
-
-Threshold(t) ==
-    IF cfg[t].load = "SYNC" THEN Cardinality(pending[t])
-    ELSE Min2(Cardinality(pending[t]), IF AlwaysReady(t) THEN 1 ELSE MinBatch)
-
-LedKeys(t, X) == {e \in pending[t] : WLeads(t, e, X)}
-BlockedKeys(t, X) ==
-    {e \in LedKeys(t, X) : \E u \in Tasks \ (X \cup {t}) : HoldsPos(u, e)}
-
-KeyReady(t, X) ==
-    \/ Cardinality(LedKeys(t, X)) >= Threshold(t)
-    \/ (cfg[t].load # "SYNC" /\ BlockedLimit > 0 /\ Cardinality(BlockedKeys(t, X)) >= BlockedLimit)
-
-TxnReady(t, X) ==
-    \A e \in TaskTxns[t] :
-        WLeads(t, e, X) /\ ~\E u \in Tasks \ (X \cup {t}) : HoldsLock(u, e)
-
-LeadsAllTxns(t) == \A e \in TaskTxns[t] : Leads(t, e)
-NoForeignLock(t) == \A e \in TaskTxns[t] : ~\E u \in Tasks \ {t} : HoldsLock(u, e)
-
-CanRun(t) ==
-    /\ phase[t] \in {"Claimed", "Started"}
-    /\ LeadsAllTxns(t) /\ (PAllowDoubleLock \/ NoForeignLock(t))
-    /\ LET led == {e \in pending[t] : Leads(t, e)}
-           blk == {e \in led : \E u \in Tasks \ {t} : HoldsPos(u, e)}
-       IN \/ Cardinality(led) >= Threshold(t)
-          \/ (cfg[t].load # "SYNC" /\ BlockedLimit > 0 /\ Cardinality(blk) >= BlockedLimit)
-
-InheritedStamp(t, at) == IF fifoAt[TaskParent[t]] > 0 THEN fifoAt[TaskParent[t]] ELSE at
-
-Setup(t) ==
-    /\ phase[t] = "New"
-    /\ IsChild(t) => /\ phase[TaskParent[t]] \in {"Started", "Done"}
-                     /\ (cfg[t].kind = "ATOMIC") => ~PSubmitBeforeRelease
-    /\ fifoAt' = IF cfg[t].kind = "ATOMIC" /\ IsChild(t)
-                 THEN [fifoAt EXCEPT ![t] = InheritedStamp(t, clock)]
-                 ELSE fifoAt
-    /\ clock' = clock + 1
-    /\ phase' = [phase EXCEPT ![t] = "Claimed"]
-    /\ UNCHANGED << cfg, pending, adopted, plog, loading >>
-
-Run(t) ==
-    /\ CanRun(t)
-    /\ LET firstRun == phase[t] # "Started"
-           upgrade == /\ firstRun /\ PUpgradeOnStart /\ fifoAt[t] = 0
-                      /\ cfg[t].load = "INCR"
-                      /\ (TaskTxns[t] # {} \/ cfg[t].kind = "ATOMIC")
-           led == {e \in pending[t] : Leads(t, e)}
-           batches == IF pending[t] = {} THEN {{}}
-                      ELSE IF PPartialRounds /\ cfg[t].load = "INCR"
-                      THEN (SUBSET led) \ {{}}
-                      ELSE {led}
-       IN \E batch \in batches :
-            LET rest == pending[t] \ batch
-                fin == rest = {} \/ cfg[t].load # "INCR"
-                newKids == IF PSubmitBeforeRelease
-                           THEN {c \in Tasks : TaskParent[c] = t /\ phase[c] = "New" /\ cfg[c].kind = "ATOMIC"}
-                           ELSE {}
-                fa1 == [u \in Tasks |->
-                          IF u = t /\ upgrade THEN clock
-                          ELSE IF u \in newKids
-                          THEN (IF fifoAt[t] > 0 THEN fifoAt[t] ELSE clock)
-                          ELSE fifoAt[u]]
-            IN /\ pending' = [pending EXCEPT ![t] = IF fin THEN {} ELSE rest]
-               /\ fifoAt' = fa1
-               /\ clock' = clock + 1
-               /\ plog' = [e \in Entries |->
-                             IF e \in batch \/ (e \in TaskTxns[t] /\ firstRun)
-                             THEN Append(plog[e], t) ELSE plog[e]]
-               /\ phase' = [u \in Tasks |->
-                              IF u = t THEN (IF fin THEN "Done" ELSE "Started")
-                              ELSE IF u \in newKids THEN "Claimed" ELSE phase[u]]
-    /\ UNCHANGED << cfg, adopted, loading >>
-
-LoadCompletes(e) ==
-    /\ PModelLoading
-    /\ e \in loading
-    /\ loading' = loading \ {e}
-    /\ UNCHANGED << cfg, phase, pending, adopted, fifoAt, plog, clock >>
-
-Adopt(t, e) ==
-    /\ PAllowAdoption
-    /\ e \in KeyEntries /\ e \notin TaskKeys[t] /\ e \notin adopted[t]
-    /\ ~(PModelLoading /\ e \in loading)
-    /\ phase[t] \in {"Claimed", "Started"}
-    /\ PAllowFifoAdoption \/ ~IsFifo(t)
-    /\ adopted' = [adopted EXCEPT ![t] = @ \cup {e}]
-    /\ pending' = [pending EXCEPT ![t] = @ \cup {e}]
-    /\ UNCHANGED << cfg, phase, fifoAt, plog, loading, clock >>
-
-TaskNext(t) == Setup(t) \/ Run(t) \/ (\E e \in KeyEntries : Adopt(t, e))
-Next == (\E t \in Tasks : TaskNext(t)) \/ (\E e \in Entries : LoadCompletes(e))
-
-Init ==
-    /\ cfg \in [Tasks -> ConfigDomain]
-    /\ \A t \in Tasks : LegalConfigFor(t, cfg[t])
-    /\ phase = [t \in Tasks |-> "New"]
-    /\ pending = [t \in Tasks |-> TaskKeys[t]]
-    /\ adopted = [t \in Tasks |-> {}]
-    /\ fifoAt = [t \in Tasks |-> 0]
-    /\ plog = [e \in Entries |-> << >>]
-    /\ loading \in (IF PModelLoading THEN SUBSET Entries ELSE {{}})
-    /\ clock = 1
-
-WaitsFor(a, b) ==
-    /\ a # b
-    /\ \E e \in Entries :
-         /\ ~(PModelLoading /\ e \in loading)
-         /\ HoldsPos(a, e)
-         /\ \/ (a \notin Prefix(e,{},{},FALSE) /\ b \in Prefix(e,{},{},FALSE))
-            \/ HoldsLock(b, e)
-
-Live == {t \in Tasks : phase[t] # "Done"}
-
-RECURSIVE EventuallyRunnable(_)
-EventuallyRunnable(S) ==
-    LET nxt == S \cup {t \in Live \ S : TxnReady(t, S) /\ KeyReady(t, S)}
-    IN IF nxt = S THEN S ELSE EventuallyRunnable(nxt)
-
-NoStuck == Live \subseteq EventuallyRunnable({})
-
-Layer(t) == IF IsFifo(t) THEN 0 ELSE IF cfg[t].kind = "UNSEQ" THEN 2 ELSE 1
-RankKey(t) == IF IsFifo(t) THEN FifoKey(t) ELSE IF Layer(t) = 2 THEN 0 ELSE t
-RankLt(x, y) == Layer(x) < Layer(y) \/ (Layer(x) = Layer(y) /\ RankKey(x) < RankKey(y))
-RankOK == \A a, b \in Tasks : WaitsFor(a, b) => RankLt(b, a)
-
-RECURSIVE TransClose(_)
-TransClose(R) ==
-    LET nxt == R \cup {<<a,c>> \in Tasks \X Tasks :
-                          \E b \in Tasks : <<a,b>> \in R /\ <<b,c>> \in R}
-    IN IF nxt = R THEN R ELSE TransClose(nxt)
-
-NoCycle == \A t \in Tasks : <<t,t>> \notin TransClose({<<a,b>> \in Tasks \X Tasks : WaitsFor(a,b)})
-
-TypeOK ==
-    /\ cfg \in [Tasks -> ConfigDomain]
-    /\ phase \in [Tasks -> Phases]
-    /\ pending \in [Tasks -> SUBSET KeyEntries]
-    /\ adopted \in [Tasks -> SUBSET KeyEntries]
-    /\ fifoAt \in [Tasks -> Nat]
-    /\ DOMAIN plog = Entries
-    /\ \A e \in Entries : \A i \in 1..Len(plog[e]) : plog[e][i] \in Tasks
-    /\ clock \in Nat
-    /\ loading \subseteq Entries
-
-Inv_LockerIsFifo ==
-    \A t \in Tasks : (phase[t] = "Started" /\ HoldsAcrossRuns(t)) => IsFifo(t)
-
-Inv_LockLeads ==
-    \A t \in Tasks : \A e \in Entries :
-        HoldsLock(t, e) =>
-            \/ (PModelLoading /\ e \in loading)
-            \/ LET f == {u \in Tasks : Occupies(u, e, {}, {}) /\ Region(u) = "FIFO"}
-               IN t \in f /\ LeastStamped(f) = t
-
-Inv_OneProspectiveLocker ==
-    \A e \in CmdEntries :
-        ~\E t, u \in Tasks :
-            /\ t # u
-            /\ HoldsAcrossRuns(t) /\ e \in TaskTxns[t]
-            /\ HoldsAcrossRuns(u) /\ e \in TaskTxns[u]
-            /\ t \in Prefix(e,{},{},FALSE) /\ u \in Prefix(e,{},{},FALSE)
-
-Inv_AtMostOneLock ==
-    \A e \in Entries : \A t, u \in Tasks : (HoldsLock(t, e) /\ HoldsLock(u, e)) => t = u
-
-RECURSIVE UnitOf(_)
-UnitOf(t) == IF IsChild(t) /\ cfg[t].kind = "ATOMIC" THEN UnitOf(TaskParent[t]) ELSE t
-
-Inv_Isolation ==
-    \A e \in Entries :
-        ~\E i, j, k \in 1..Len(plog[e]) :
-            /\ i < j /\ j < k
-            /\ LET a == plog[e][i] x == plog[e][j] b == plog[e][k]
-               IN a # b /\ UnitOf(a) = UnitOf(b) /\ UnitOf(x) # UnitOf(a)
-
-MCTaskTxnsTwo == <<CmdEntries, CmdEntries>>
+    let spec = accord_spec(
+        "AccordModelValue",
+        r#"MCTaskTxnsTwo == <<CmdEntries, CmdEntries>>
 MCTaskKeysTwo == <<KeyEntries, KeyEntries>>
 MCTaskParentTwo == <<0, 0>>
 
@@ -1781,7 +1790,8 @@ MCTaskTxnsDeep == <<{}, {}, {}, {}>>
 MCTaskKeysDeep == <<KeyEntries, KeyEntries, KeyEntries, KeyEntries>>
 MCTaskParentDeep == <<0, 0, 2, 3>>
 ====
-"#;
+"#,
+    );
 
     // Topology 1: two lockers with loading, adoption, partial rounds, and product of 2 groups.
     let cfg_two = format!(
@@ -1789,7 +1799,7 @@ MCTaskParentDeep == <<0, 0, 2, 3>>
     );
     let proof_two = certify_roots(
         "AccordModelValue",
-        spec,
+        &spec,
         &cfg_two,
         "Init",
         "Next",
@@ -1815,7 +1825,7 @@ MCTaskParentDeep == <<0, 0, 2, 3>>
     let cfg_deep = format!(
         "CONSTANTS\n  CmdEntries = {{c1}}\n  KeyEntries = {{k1, k2}}\n  NumTasks = 4\n  TaskTxns <- MCTaskTxnsDeep\n  TaskKeys <- MCTaskKeysDeep\n  TaskParent <- MCTaskParentDeep\n  BlockedLimit = 0\n  PModelLoading = FALSE\n  PAllowAdoption = TRUE\n{ACCORD_CFG_TAIL}"
     );
-    let proof_deep = certify_roots("AccordModelValue", spec, &cfg_deep, "Init", "Next", ACCORD_INVS, &[vec!["k1".into(), "k2".into()]])
+    let proof_deep = certify_roots("AccordModelValue", &spec, &cfg_deep, "Init", "Next", ACCORD_INVS, &[vec!["k1".into(), "k2".into()]])
         .expect("AccordExec-faithful ModelValue deep-chain spec must certify");
     assert!(proof_deep.contains("Expr.chooseKeyFree"));
     assert!(proof_deep.contains("Expr.fixSet"));
@@ -2210,267 +2220,18 @@ Inv == \A n \in Nodes : DOMAIN owner[n] = Keys /\ (\A k \in Keys : k \in STRING)
 
     // 5. AccordExec-faithful Accord_baseline__two_lockers with Str KeyEntries = {"k1", "k2"}
     //    and expanded SetEnum constant `MCTaskKeys == <<{"k1", "k2"}, {"k1", "k2"}>>`!
-    let accord_str_spec = r#"---- MODULE AccordStrTwoLockers ----
-EXTENDS Integers, FiniteSets, Sequences
-CONSTANTS
-    CmdEntries, KeyEntries, NumTasks, TaskTxns, TaskKeys, TaskParent,
-    MinBatch, BlockedLimit, PAlwaysReady, PModelLoading, PAllowAdoption,
-    PPartialRounds, PUpgradeOnStart, PSubmitBeforeRelease,
-    PAllowUnseqIncrWithTxn, PAllowFifoAdoption, PAllowDoubleLock, PBagInterleaves
-
-Tasks == 1..NumTasks
-Entries == CmdEntries \cup KeyEntries
-
-VARIABLES cfg, phase, pending, adopted, fifoAt, plog, loading, clock
-
-Kinds == {"ATOMIC", "PRIORITY", "UNSEQ"}
-Loads == {"SYNC", "ASYNC", "INCR"}
-Phases == {"New", "Claimed", "Started", "Done"}
-ConfigDomain == [kind: Kinds, load: Loads]
-
-IsChild(t) == TaskParent[t] # 0
-HoldsAcrossRuns(t) == cfg[t].load = "INCR" /\ TaskTxns[t] # {}
-
-LegalConfigFor(t, c) ==
-    /\ (c.load = "INCR" /\ c.kind = "UNSEQ" /\ TaskTxns[t] # {}) => PAllowUnseqIncrWithTxn
-    /\ (c.kind = "ATOMIC" /\ IsChild(t)) =>
-           /\ TaskTxns[t] \subseteq TaskTxns[TaskParent[t]]
-           /\ (c.load = "SYNC") => TaskKeys[t] \subseteq TaskKeys[TaskParent[t]]
-
-IsFifo(t) == fifoAt[t] > 0
-Region(t) == IF IsFifo(t) THEN "FIFO" ELSE IF cfg[t].kind = "UNSEQ" THEN "BAG" ELSE "ORD"
-FifoKey(t) == fifoAt[t] * (NumTasks + 1) + t
-
-HoldsPos(t, e) ==
-    IF e \in CmdEntries
-    THEN /\ e \in TaskTxns[t]
-         /\ \/ phase[t] = "Claimed"
-            \/ (phase[t] = "Started" /\ HoldsAcrossRuns(t))
-    ELSE e \in pending[t] /\ phase[t] \in {"Claimed", "Started"}
-
-HoldsLock(t, e) ==
-    e \in CmdEntries /\ e \in TaskTxns[t] /\ phase[t] = "Started" /\ HoldsAcrossRuns(t)
-
-Occupies(t, e, X, A) ==
-    /\ t \notin X
-    /\ \/ HoldsPos(t, e)
-       \/ /\ t \in A
-          /\ (IF e \in CmdEntries THEN e \in TaskTxns[t] ELSE e \in pending[t])
-
-LeastStamped(f) == CHOOSE t \in f : \A u \in f : FifoKey(t) <= FifoKey(u)
-
-Prefix(e, X, A, L) ==
-    IF (~L) /\ PModelLoading /\ e \in loading
-    THEN {}
-    ELSE LET occ == {t \in Tasks : Occupies(t, e, X, A)}
-             f == {t \in occ : Region(t) = "FIFO"}
-             o == {t \in occ : Region(t) = "ORD"}
-             bag == {t \in occ : Region(t) = "BAG"}
-             lk == {t \in f : HoldsLock(t, e)}
-             extra == IF PBagInterleaves THEN bag ELSE {}
-         IN IF lk # {} THEN {CHOOSE t \in lk : TRUE} \cup extra
-            ELSE IF f # {} THEN {LeastStamped(f)} \cup extra
-            ELSE IF o # {} THEN {CHOOSE t \in o : \A u \in o : t <= u} \cup extra
-            ELSE bag
-
-Leads(t, e) == t \in Prefix(e, {}, {}, FALSE)
-WLeads(t, e, X) == t \in Prefix(e, X, {t}, TRUE)
-Min2(a, b) == IF a < b THEN a ELSE b
-
-NeedsAlwaysReady(t) ==
-    /\ cfg[t].kind = "ATOMIC" /\ cfg[t].load # "SYNC" /\ IsChild(t)
-    /\ ~(TaskKeys[t] \subseteq TaskKeys[TaskParent[t]])
-
-AlwaysReady(t) ==
-    CASE PAlwaysReady = "NEVER"     -> FALSE
-      [] PAlwaysReady = "ALWAYS"    -> cfg[t].load # "SYNC"
-      [] PAlwaysReady = "FIRST_RUN" -> NeedsAlwaysReady(t) /\ phase[t] # "Started"
-      [] OTHER                      -> NeedsAlwaysReady(t)
-
-Threshold(t) ==
-    IF cfg[t].load = "SYNC" THEN Cardinality(pending[t])
-    ELSE Min2(Cardinality(pending[t]), IF AlwaysReady(t) THEN 1 ELSE MinBatch)
-
-LedKeys(t, X) == {e \in pending[t] : WLeads(t, e, X)}
-BlockedKeys(t, X) ==
-    {e \in LedKeys(t, X) : \E u \in Tasks \ (X \cup {t}) : HoldsPos(u, e)}
-
-KeyReady(t, X) ==
-    \/ Cardinality(LedKeys(t, X)) >= Threshold(t)
-    \/ (cfg[t].load # "SYNC" /\ BlockedLimit > 0 /\ Cardinality(BlockedKeys(t, X)) >= BlockedLimit)
-
-TxnReady(t, X) ==
-    \A e \in TaskTxns[t] :
-        WLeads(t, e, X) /\ ~\E u \in Tasks \ (X \cup {t}) : HoldsLock(u, e)
-
-LeadsAllTxns(t) == \A e \in TaskTxns[t] : Leads(t, e)
-NoForeignLock(t) == \A e \in TaskTxns[t] : ~\E u \in Tasks \ {t} : HoldsLock(u, e)
-
-CanRun(t) ==
-    /\ phase[t] \in {"Claimed", "Started"}
-    /\ LeadsAllTxns(t) /\ (PAllowDoubleLock \/ NoForeignLock(t))
-    /\ LET led == {e \in pending[t] : Leads(t, e)}
-           blk == {e \in led : \E u \in Tasks \ {t} : HoldsPos(u, e)}
-       IN \/ Cardinality(led) >= Threshold(t)
-          \/ (cfg[t].load # "SYNC" /\ BlockedLimit > 0 /\ Cardinality(blk) >= BlockedLimit)
-
-InheritedStamp(t, at) == IF fifoAt[TaskParent[t]] > 0 THEN fifoAt[TaskParent[t]] ELSE at
-
-Setup(t) ==
-    /\ phase[t] = "New"
-    /\ IsChild(t) => /\ phase[TaskParent[t]] \in {"Started", "Done"}
-                     /\ (cfg[t].kind = "ATOMIC") => ~PSubmitBeforeRelease
-    /\ fifoAt' = IF cfg[t].kind = "ATOMIC" /\ IsChild(t)
-                 THEN [fifoAt EXCEPT ![t] = InheritedStamp(t, clock)]
-                 ELSE fifoAt
-    /\ clock' = clock + 1
-    /\ phase' = [phase EXCEPT ![t] = "Claimed"]
-    /\ UNCHANGED << cfg, pending, adopted, plog, loading >>
-
-Run(t) ==
-    /\ CanRun(t)
-    /\ LET firstRun == phase[t] # "Started"
-           upgrade == /\ firstRun /\ PUpgradeOnStart /\ fifoAt[t] = 0
-                      /\ cfg[t].load = "INCR"
-                      /\ (TaskTxns[t] # {} \/ cfg[t].kind = "ATOMIC")
-           led == {e \in pending[t] : Leads(t, e)}
-           batches == IF pending[t] = {} THEN {{}}
-                      ELSE IF PPartialRounds /\ cfg[t].load = "INCR"
-                      THEN (SUBSET led) \ {{}}
-                      ELSE {led}
-       IN \E batch \in batches :
-            LET rest == pending[t] \ batch
-                fin == rest = {} \/ cfg[t].load # "INCR"
-                newKids == IF PSubmitBeforeRelease
-                           THEN {c \in Tasks : TaskParent[c] = t /\ phase[c] = "New" /\ cfg[c].kind = "ATOMIC"}
-                           ELSE {}
-                fa1 == [u \in Tasks |->
-                          IF u = t /\ upgrade THEN clock
-                          ELSE IF u \in newKids
-                          THEN (IF fifoAt[t] > 0 THEN fifoAt[t] ELSE clock)
-                          ELSE fifoAt[u]]
-            IN /\ pending' = [pending EXCEPT ![t] = IF fin THEN {} ELSE rest]
-               /\ fifoAt' = fa1
-               /\ clock' = clock + 1
-               /\ plog' = [e \in Entries |->
-                             IF e \in batch \/ (e \in TaskTxns[t] /\ firstRun)
-                             THEN Append(plog[e], t) ELSE plog[e]]
-               /\ phase' = [u \in Tasks |->
-                              IF u = t THEN (IF fin THEN "Done" ELSE "Started")
-                              ELSE IF u \in newKids THEN "Claimed" ELSE phase[u]]
-    /\ UNCHANGED << cfg, adopted, loading >>
-
-LoadCompletes(e) ==
-    /\ PModelLoading
-    /\ e \in loading
-    /\ loading' = loading \ {e}
-    /\ UNCHANGED << cfg, phase, pending, adopted, fifoAt, plog, clock >>
-
-Adopt(t, e) ==
-    /\ PAllowAdoption
-    /\ e \in KeyEntries /\ e \notin TaskKeys[t] /\ e \notin adopted[t]
-    /\ ~(PModelLoading /\ e \in loading)
-    /\ phase[t] \in {"Claimed", "Started"}
-    /\ PAllowFifoAdoption \/ ~IsFifo(t)
-    /\ adopted' = [adopted EXCEPT ![t] = @ \cup {e}]
-    /\ pending' = [pending EXCEPT ![t] = @ \cup {e}]
-    /\ UNCHANGED << cfg, phase, fifoAt, plog, loading, clock >>
-
-TaskNext(t) == Setup(t) \/ Run(t) \/ (\E e \in KeyEntries : Adopt(t, e))
-Next == (\E t \in Tasks : TaskNext(t)) \/ (\E e \in Entries : LoadCompletes(e))
-
-Init ==
-    /\ cfg \in [Tasks -> ConfigDomain]
-    /\ \A t \in Tasks : LegalConfigFor(t, cfg[t])
-    /\ phase = [t \in Tasks |-> "New"]
-    /\ pending = [t \in Tasks |-> TaskKeys[t]]
-    /\ adopted = [t \in Tasks |-> {}]
-    /\ fifoAt = [t \in Tasks |-> 0]
-    /\ plog = [e \in Entries |-> << >>]
-    /\ loading \in (IF PModelLoading THEN SUBSET Entries ELSE {{}})
-    /\ clock = 1
-
-WaitsFor(a, b) ==
-    /\ a # b
-    /\ \E e \in Entries :
-         /\ ~(PModelLoading /\ e \in loading)
-         /\ HoldsPos(a, e)
-         /\ \/ (a \notin Prefix(e,{},{},FALSE) /\ b \in Prefix(e,{},{},FALSE))
-            \/ HoldsLock(b, e)
-
-Live == {t \in Tasks : phase[t] # "Done"}
-
-RECURSIVE EventuallyRunnable(_)
-EventuallyRunnable(S) ==
-    LET nxt == S \cup {t \in Live \ S : TxnReady(t, S) /\ KeyReady(t, S)}
-    IN IF nxt = S THEN S ELSE EventuallyRunnable(nxt)
-
-NoStuck == Live \subseteq EventuallyRunnable({})
-
-Layer(t) == IF IsFifo(t) THEN 0 ELSE IF cfg[t].kind = "UNSEQ" THEN 2 ELSE 1
-RankKey(t) == IF IsFifo(t) THEN FifoKey(t) ELSE IF Layer(t) = 2 THEN 0 ELSE t
-RankLt(x, y) == Layer(x) < Layer(y) \/ (Layer(x) = Layer(y) /\ RankKey(x) < RankKey(y))
-RankOK == \A a, b \in Tasks : WaitsFor(a, b) => RankLt(b, a)
-
-RECURSIVE TransClose(_)
-TransClose(R) ==
-    LET nxt == R \cup {<<a,c>> \in Tasks \X Tasks :
-                          \E b \in Tasks : <<a,b>> \in R /\ <<b,c>> \in R}
-    IN IF nxt = R THEN R ELSE TransClose(nxt)
-
-NoCycle == \A t \in Tasks : <<t,t>> \notin TransClose({<<a,b>> \in Tasks \X Tasks : WaitsFor(a,b)})
-
-TypeOK ==
-    /\ cfg \in [Tasks -> ConfigDomain]
-    /\ phase \in [Tasks -> Phases]
-    /\ pending \in [Tasks -> SUBSET KeyEntries]
-    /\ adopted \in [Tasks -> SUBSET KeyEntries]
-    /\ fifoAt \in [Tasks -> Nat]
-    /\ DOMAIN plog = Entries
-    /\ \A e \in Entries : \A i \in 1..Len(plog[e]) : plog[e][i] \in Tasks
-    /\ clock \in Nat
-    /\ loading \subseteq Entries
-
-Inv_LockerIsFifo ==
-    \A t \in Tasks : (phase[t] = "Started" /\ HoldsAcrossRuns(t)) => IsFifo(t)
-
-Inv_LockLeads ==
-    \A t \in Tasks : \A e \in Entries :
-        HoldsLock(t, e) =>
-            \/ (PModelLoading /\ e \in loading)
-            \/ LET f == {u \in Tasks : Occupies(u, e, {}, {}) /\ Region(u) = "FIFO"}
-               IN t \in f /\ LeastStamped(f) = t
-
-Inv_OneProspectiveLocker ==
-    \A e \in CmdEntries :
-        ~\E t, u \in Tasks :
-            /\ t # u
-            /\ HoldsAcrossRuns(t) /\ e \in TaskTxns[t]
-            /\ HoldsAcrossRuns(u) /\ e \in TaskTxns[u]
-            /\ t \in Prefix(e,{},{},FALSE) /\ u \in Prefix(e,{},{},FALSE)
-
-Inv_AtMostOneLock ==
-    \A e \in Entries : \A t, u \in Tasks : (HoldsLock(t, e) /\ HoldsLock(u, e)) => t = u
-
-RECURSIVE UnitOf(_)
-UnitOf(t) == IF IsChild(t) /\ cfg[t].kind = "ATOMIC" THEN UnitOf(TaskParent[t]) ELSE t
-
-Inv_Isolation ==
-    \A e \in Entries :
-        ~\E i, j, k \in 1..Len(plog[e]) :
-            /\ i < j /\ j < k
-            /\ LET a == plog[e][i] x == plog[e][j] b == plog[e][k]
-               IN a # b /\ UnitOf(a) = UnitOf(b) /\ UnitOf(x) # UnitOf(a)
-
-MCTaskTxns == <<{"c1"}, {"c1"}>>
+    let accord_str_spec = accord_spec(
+        "AccordStrTwoLockers",
+        r#"MCTaskTxns == <<{"c1"}, {"c1"}>>
 MCTaskKeys == <<{"k1", "k2"}, {"k1", "k2"}>>
 MCTaskParent == <<0, 0>>
 ====
-"#;
+"#,
+    );
     let accord_cfg = format!(
         "CONSTANTS\n  CmdEntries = {{\"c1\"}}\n  KeyEntries = {{\"k1\", \"k2\"}}\n  NumTasks = 2\n  TaskTxns <- MCTaskTxns\n  TaskKeys <- MCTaskKeys\n  TaskParent <- MCTaskParent\n  BlockedLimit = 0\n  PModelLoading = FALSE\n  PAllowAdoption = FALSE\n{ACCORD_CFG_TAIL}"
     );
-    let proof_accord = certify_typed_roots("AccordStrTwoLockers", accord_str_spec, &accord_cfg, "Init", "Next", ACCORD_INVS, &str2_groups)
+    let proof_accord = certify_typed_roots("AccordStrTwoLockers", &accord_str_spec, &accord_cfg, "Init", "Next", ACCORD_INVS, &str2_groups)
         .expect("Accord_baseline__two_lockers with Str KeyEntries must certify");
     for needle in [
         "namespace TlxOptimization.GeneratedEquivSymmetry",
