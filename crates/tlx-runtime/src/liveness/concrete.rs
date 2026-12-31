@@ -811,7 +811,10 @@ pub(super) fn check_concrete<M: Model>(
         let _ = gc.collect(&mut |_| Ok(()));
     }
     let guard = guard.with_concrete_slack();
-    let mut checker = tlx_live::ConcreteChecker::new(&input.formulas(), &input.fairness);
+    let mut checker = match tlx_live::ConcreteChecker::new(&input.formulas(), &input.fairness) {
+        Ok(c) => c,
+        Err(e) => return LiveResult::Error(ModelError::new(e.to_string())),
+    };
     let mut cx = Concrete::new(m, bits);
     cx.enable_gc();
     if let Err(e) = concrete_search(&mut cx, &mut checker, workers, expanded, guard) {
@@ -823,13 +826,35 @@ pub(super) fn check_concrete<M: Model>(
     crate::stats::add_secs("liveness: behavior graph and products (TLC's algorithm)", t0.elapsed());
     record_tlc_liveness(cx.found, cx.steps, cx.on_demand, checker.size());
     let t0 = std::time::Instant::now();
-    let r = match checker.finish() {
-        Ok(None) => LiveResult::Holds,
-        Ok(Some((i, l))) => violation(input, i, &l, &cx),
-        Err(e) => LiveResult::Error(e),
-    };
+    let r = finish_concrete(checker, guard, input, &cx);
     crate::stats::add_secs("liveness: check (TLC's algorithm)", t0.elapsed());
     r
+}
+
+fn finish_concrete<M: Model>(
+    checker: tlx_live::ConcreteChecker<ModelError>,
+    guard: RssGuard,
+    input: &LiveInput,
+    cx: &Concrete<M>,
+) -> LiveResult<M::State> {
+    let (nodes, edges) = checker.size();
+    let mut mem_err: Option<String> = None;
+    let mut within = |reserve_bytes: usize| {
+        if let Err(msg) =
+            guard.check_reserve(reserve_bytes, &|| format!("the concrete liveness cycle search ({nodes} nodes, {edges} edges)"))
+        {
+            mem_err = Some(msg);
+            return false;
+        }
+        true
+    };
+    match checker.finish_within(&mut within) {
+        Ok(None) => LiveResult::Holds,
+        Ok(Some((i, l))) => violation(input, i, &l, cx),
+        Err(tlx_live::ConcreteError::Expand(e)) => LiveResult::Error(e),
+        Err(tlx_live::ConcreteError::Limit(e)) => LiveResult::Error(ModelError::new(e.to_string())),
+        Err(tlx_live::ConcreteError::Memory) => LiveResult::OutOfMemory(mem_err.unwrap_or_default()),
+    }
 }
 
 /// `f` with `stats` as the search statistics on this thread: TLC's
@@ -1254,5 +1279,88 @@ mod tests {
         }));
         assert!(r.is_err());
         assert_eq!(crate::live::current(), None);
+    }
+
+    // Reads OS RSS (`/proc/self/statm`) when `CountingAlloc` is inactive, which
+    // Miri isolation rejects; native ring regression stays intact.
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn concrete_finish_respects_tight_rss_guard_after_bfs_succeeds() {
+        const RING_LEN: u32 = 65_536;
+        struct RingModel;
+        impl Model for RingModel {
+            type State = u32;
+            crate::model_without_checks!();
+            fn init_states(&self, out: &mut dyn FnMut(u32)) -> Result<(), ModelError> {
+                out(0);
+                Ok(())
+            }
+            fn successors(&self, s: &u32, out: &mut dyn FnMut(u32, u32) -> bool) -> Result<(), ModelError> {
+                let _ = out((*s + 1) % RING_LEN, 0);
+                Ok(())
+            }
+            fn check_invariants(&self, _s: &u32) -> Result<Option<usize>, ModelError> {
+                Ok(None)
+            }
+            fn fingerprint(&self, s: &u32) -> u64 {
+                *s as u64 + 1
+            }
+            fn invariant_names(&self) -> &[String] {
+                &[]
+            }
+            fn action_names(&self) -> &[String] {
+                &[]
+            }
+            fn render(&self, s: &u32) -> String {
+                s.to_string()
+            }
+        }
+        impl AtomBits<u32> for RingModel {
+            fn state(&self, _s: &u32, _out: &[&[u64]]) -> Result<Vec<u64>, ModelError> {
+                Ok(vec![1])
+            }
+            fn action(&self, _s: &u32, _t: &u32) -> Result<Vec<u64>, ModelError> {
+                Ok(Vec::new())
+            }
+        }
+
+        let wf = tlx_live::Fairness { strong: false, enabled: 0, taken: 0 }.to_ltl();
+        let prop = tlx_live::Ltl::Always(Box::new(wf));
+        let props = vec![("Prop".to_string(), prop.clone())];
+        let alone = vec![prop];
+        let input = LiveInput { props: &props, alone: &alone, fairness: Vec::new(), concrete: true };
+        let m = RingModel;
+        let mut checker = tlx_live::ConcreteChecker::new(&input.formulas(), &input.fairness).unwrap();
+        let mut cx = Concrete::new(&m, &m);
+        // BFS succeeds under an unbounded guard on a 65,536-node ring (131,072 edges).
+        concrete_search(&mut cx, &mut checker, 1, usize::MAX, RssGuard::new(usize::MAX, 0)).expect("BFS must succeed");
+        // Headroom strictly between the old 12*V + bitsets estimate (~800 KiB)
+        // and Tarjan's actual live-buffer peak (~2.5 MiB before capacity rounding;
+        // conservative reservation ~4.8 MiB) must reject before allocating.
+        let n = RING_LEN as usize;
+        let base_bytes = if tlx_base::heap::is_tracking_active() {
+            tlx_base::heap::flush_current_thread();
+            tlx_base::heap::live_allocated_bytes()
+        } else {
+            crate::mem::purge();
+            crate::mem::rss_bytes().unwrap_or(0)
+        };
+        let mid_headroom = 24 * n; // ~1.5 MiB: above 12*V + bitsets, below Tarjan actual peak
+        let tight = RssGuard::new(base_bytes.saturating_add(mid_headroom), base_bytes.saturating_add(mid_headroom));
+        match finish_concrete(checker, tight, &input, &cx) {
+            LiveResult::OutOfMemory(msg) => {
+                assert!(msg.starts_with(crate::explore::LIVENESS_MEMORY), "unexpected OOM message: {msg}");
+                assert!(msg.contains("concrete liveness cycle search"), "expected cycle-search context: {msg}");
+            }
+            other => panic!(
+                "expected OutOfMemory from post-BFS RssGuard between 12*V and Tarjan peak, got {}",
+                match other {
+                    LiveResult::Holds => "Holds",
+                    LiveResult::Violated(_) => "Violated",
+                    LiveResult::Error(_) => "Error",
+                    LiveResult::OutOfMemory(_) => unreachable!(),
+                }
+            ),
+        }
     }
 }

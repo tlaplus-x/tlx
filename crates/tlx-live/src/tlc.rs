@@ -104,6 +104,34 @@ pub struct CLasso {
     pub cycle: Vec<CStep>,
 }
 
+/// Error returned by [`ConcreteChecker::finish`], [`ConcreteChecker::finish_within`],
+/// or [`check_concrete`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConcreteError<E> {
+    /// On-demand concrete state expansion failed while building a product.
+    Expand(E),
+    /// Building or searching compact cycle conditions exceeded the bounded
+    /// work or static formula limit (`CODE-15`).
+    Limit(LiveLimitError),
+    /// Cycle search exceeded the caller's live memory guard (`-maxmem`).
+    Memory,
+}
+
+impl<E> From<LiveLimitError> for ConcreteError<E> {
+    fn from(err: LiveLimitError) -> Self {
+        ConcreteError::Limit(err)
+    }
+}
+
+impl<E> From<pem_search::PemSearchError> for ConcreteError<E> {
+    fn from(err: pem_search::PemSearchError) -> Self {
+        match err {
+            pem_search::PemSearchError::Limit(e) => ConcreteError::Limit(e),
+            pem_search::PemSearchError::Memory => ConcreteError::Memory,
+        }
+    }
+}
+
 /// Check `prop` under `fairness` TLC's way on the behavior graph given by
 /// `events`; `Ok(Err(lasso))` if it is violated.
 pub fn check_concrete<X: Expand + ?Sized>(
@@ -111,8 +139,8 @@ pub fn check_concrete<X: Expand + ?Sized>(
     ex: &mut X,
     prop: &Ltl,
     fairness: &[Fairness],
-) -> Result<Result<(), CLasso>, X::Error> {
-    let mut c = ConcreteChecker::new(std::slice::from_ref(prop), fairness);
+) -> Result<Result<(), CLasso>, ConcreteError<X::Error>> {
+    let mut c = ConcreteChecker::new(std::slice::from_ref(prop), fairness)?;
     for ev in events {
         c.event(ev, ex);
     }
@@ -134,26 +162,59 @@ pub struct ConcreteChecker<E = String> {
 
 struct Slot<E> {
     prop: usize,
-    pems: Vec<Pem>,
+    pem: PemExpr,
     p: TProduct,
     /// An expansion failed while building the product.
     err: Option<E>,
 }
 
 impl<E> ConcreteChecker<E> {
-    pub fn new(props: &[Ltl], fairness: &[Fairness]) -> ConcreteChecker<E> {
+    /// Build a concrete checker for `props` under `fairness`, keeping pure-PEM
+    /// cycle conditions compact and enforcing the startup resource budget
+    /// before materializing slots (`CODE-15`).
+    pub fn new(props: &[Ltl], fairness: &[Fairness]) -> Result<ConcreteChecker<E>, LiveLimitError> {
+        let mut budget = CheckBudget::default();
+        Self::new_with_budget(props, fairness, &mut budget, true)
+    }
+
+    /// Build a concrete checker solely for early accepting-sink replay during
+    /// search (`init_slot` / `next_slot`, never calling `finish`), tracking
+    /// `has_empty_pem` per slot without retaining cloned [`PemExpr`] trees so
+    /// its budget aligns 1-to-1 with [`schedule_solution_checks`].
+    pub fn new_early(props: &[Ltl], fairness: &[Fairness]) -> Result<ConcreteChecker<E>, LiveLimitError> {
         let mut slots = Vec::new();
         for (prop, f) in props.iter().enumerate() {
-            for sol in solutions(f, fairness) {
+            let mut budget = CheckBudget::default();
+            for sol in solutions_with_budget(f, fairness, &mut budget, false)? {
                 let (aut, sinks) = automaton(&sol);
                 let mut p = TProduct::new(Arc::new(aut), sol.tf.is_some());
-                if sol.pems.iter().any(Pem::is_empty) {
+                if sol.has_empty_pem {
                     p.sinks = sinks;
                 }
-                slots.push(Slot { prop, p, pems: sol.pems, err: None });
+                slots.push(Slot { prop, p, pem: sol.pem, err: None });
             }
         }
-        ConcreteChecker { slots, pats: Pats::new() }
+        Ok(ConcreteChecker { slots, pats: Pats::new() })
+    }
+
+    fn new_with_budget(
+        props: &[Ltl],
+        fairness: &[Fairness],
+        budget: &mut CheckBudget,
+        retain_pem: bool,
+    ) -> Result<ConcreteChecker<E>, LiveLimitError> {
+        let mut slots = Vec::new();
+        for (prop, f) in props.iter().enumerate() {
+            for sol in solutions_with_budget(f, fairness, budget, retain_pem)? {
+                let (aut, sinks) = automaton(&sol);
+                let mut p = TProduct::new(Arc::new(aut), sol.tf.is_some());
+                if sol.has_empty_pem {
+                    p.sinks = sinks;
+                }
+                slots.push(Slot { prop, p, pem: sol.pem, err: None });
+            }
+        }
+        Ok(ConcreteChecker { slots, pats: Pats::new() })
     }
 
     /// Number of per-`OrderOfSolution` slots in this checker (aligned 1-to-1
@@ -230,20 +291,37 @@ impl<E> ConcreteChecker<E> {
     }
 
     /// After the last event: the first property violated (in the order of
-    /// `props`) with a counterexample, or the first expansion error, checking
-    /// the properties in order as TLC (a violation of an earlier property
-    /// wins over an error building the product of a later one).
-    pub fn finish(self) -> Result<Option<(usize, CLasso)>, E> {
+    /// `props`) with a counterexample, or the first expansion/limit error,
+    /// checking the properties in order as TLC (a violation of an earlier
+    /// property wins over an error building the product of a later one).
+    pub fn finish(self) -> Result<Option<(usize, CLasso)>, ConcreteError<E>> {
+        self.finish_within(&mut |_| true)
+    }
+
+    /// Like [`ConcreteChecker::finish`], reserving each slot's peak cycle-search
+    /// scratch (leaf bitsets, initial and recursive `Ea` masks, subsumption
+    /// masks, DFS/cycle stacks, and Tarjan `Search` buffers) against `within`
+    /// before allocating and returning `Err(ConcreteError::Memory)` if declined.
+    pub fn finish_within(self, within: &mut dyn FnMut(usize) -> bool) -> Result<Option<(usize, CLasso)>, ConcreteError<E>> {
+        let mut budget = CheckBudget::default();
+        self.finish_with_budget(&mut budget, within)
+    }
+
+    fn finish_with_budget(
+        self,
+        budget: &mut CheckBudget,
+        within: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<Option<(usize, CLasso)>, ConcreteError<E>> {
         let pats = self.pats;
         for mut s in self.slots {
             if let Some(e) = s.err {
-                return Err(e);
+                return Err(ConcreteError::Expand(e));
             }
             s.p.finish();
-            for pem in &s.pems {
-                if let Some(l) = s.p.search(pem, &pats) {
-                    return Ok(Some((s.prop, l)));
-                }
+            let view = TProductView { p: &s.p, pats: &pats };
+            if let Some((v0, cycle)) = pem_search::search_pem(&view, &s.pem, &[], budget, within)? {
+                let lasso = s.p.lasso_from_within(v0, cycle, within).map_err(|()| ConcreteError::Memory)?;
+                return Ok(Some((s.prop, lasso)));
             }
         }
         Ok(None)
@@ -270,23 +348,40 @@ pub struct TraceState {
 pub const STUTTER: u32 = u32::MAX;
 
 /// Check `prop` under `fairness` TLC's way on one simulated behavior (TLC's
-/// simulator: `LiveCheck1.checkTrace`); `Some(lasso)` if it is violated.
-pub fn check_trace(trace: &[TraceState], prop: &Ltl, fairness: &[Fairness]) -> Option<CLasso> {
+/// simulator: `LiveCheck1.checkTrace`); `Ok(Some(lasso))` if it is violated,
+/// or `Err(LiveLimitError)` if compact PEM construction/search exceeds the
+/// bounded resource budget (`CODE-15`).
+pub fn check_trace(trace: &[TraceState], prop: &Ltl, fairness: &[Fairness]) -> Result<Option<CLasso>, LiveLimitError> {
+    let mut budget = CheckBudget::default();
+    check_trace_with_budget(trace, prop, fairness, &mut budget)
+}
+
+fn check_trace_with_budget(
+    trace: &[TraceState],
+    prop: &Ltl,
+    fairness: &[Fairness],
+    budget: &mut CheckBudget,
+) -> Result<Option<CLasso>, LiveLimitError> {
     if trace.is_empty() {
-        return None;
+        return Ok(None);
     }
-    for sol in solutions(prop, fairness) {
+    for sol in solutions_with_budget(prop, fairness, budget, true)? {
         let mut pats = Pats::new();
         let mut p = TProduct::new(Arc::new(automaton(&sol).0), sol.tf.is_some());
         p.build_trace(trace, &mut pats);
         p.finish();
-        for pem in &sol.pems {
-            if let Some(l) = p.search(pem, &pats) {
-                return Some(l);
+        let view = TProductView { p: &p, pats: &pats };
+        match pem_search::search_pem(&view, &sol.pem, &[], budget, &mut |_| true) {
+            Ok(Some((v0, cycle))) => {
+                let lasso = p.lasso_from_within(v0, cycle, &mut |_| true).expect("unbounded trace guard never declines");
+                return Ok(Some(lasso));
             }
+            Ok(None) => {}
+            Err(pem_search::PemSearchError::Limit(e)) => return Err(e),
+            Err(pem_search::PemSearchError::Memory) => unreachable!("unbounded trace guard never declines"),
         }
     }
-    None
+    Ok(None)
 }
 
 /// The automaton of a solution, and which of its states are TLC's accepting
@@ -318,20 +413,25 @@ pub fn reports_early(prop: &Ltl, fairness: &[Fairness]) -> bool {
 mod check_trie;
 mod formula;
 mod par_set;
+pub(crate) mod pem_search;
 mod product;
 mod schedule;
 mod tableau;
 
+pub(crate) use check_trie::CheckBudget;
 pub use check_trie::{AtomMemo, LiveLimitError, StateCheckTrie};
+#[cfg(test)]
+pub(crate) use formula::solutions_count_ref;
 pub use formula::{check_size, referenced_atoms, schedule_checks, tableau_initial_checks, CheckExpr, LiveChecks};
-use formula::{has_pem_free_accepting_sink, solutions, Pem, Solution};
-use product::{Pats, TProduct};
+pub(crate) use formula::{count_branches, has_cycle_conditions, simplify_negated, PemExpr, PemLeaf, F};
+use formula::{has_pem_free_accepting_sink, solutions_with_budget, Solution};
+use product::{Pats, TProduct, TProductView};
 pub use schedule::{schedule_solution_checks, SolutionChecks, SolutionSchedule};
 use tableau::particle_tableau;
 
 #[cfg(test)]
 mod tests {
-    use super::formula::F;
+    use super::formula::{ref_solutions, solutions, PemLeaf, RefPem, RefSolution, F};
     use super::*;
 
     fn st(i: u32) -> Ltl {
@@ -341,13 +441,13 @@ mod tests {
     #[test]
     fn decomposition() {
         // ¬[]<>p = <>[]¬p: one error model, no tableau.
-        let s = solutions(&Ltl::Always(Box::new(Ltl::Eventually(Box::new(st(0))))), &[]);
+        let s = solutions(&Ltl::Always(Box::new(Ltl::Eventually(Box::new(st(0))))), &[]).unwrap();
         assert_eq!(s.len(), 1);
         assert!(s[0].tf.is_none());
-        assert_eq!(s[0].pems[0].ea.len(), 1);
+        assert!(matches!(s[0].pem, PemExpr::Leaf(PemLeaf::Ea(_))));
         // ¬<>p = []¬p: a tableau.
-        let s = solutions(&Ltl::Eventually(Box::new(st(0))), &[]);
-        assert!(s[0].tf.is_some() && s[0].pems.len() == 1);
+        let s = solutions(&Ltl::Eventually(Box::new(st(0))), &[]).unwrap();
+        assert!(s[0].tf.is_some() && s[0].pem == PemExpr::True);
         // ¬(<>[]p \/ <>[]q) = []<>¬p /\ []<>¬q.
         let s = solutions(
             &Ltl::Or(vec![
@@ -355,8 +455,15 @@ mod tests {
                 Ltl::Eventually(Box::new(Ltl::Always(Box::new(st(1))))),
             ]),
             &[],
-        );
-        assert_eq!(s[0].pems[0].ae_state.len(), 2);
+        )
+        .unwrap();
+        match &s[0].pem {
+            PemExpr::And(xs) => {
+                assert_eq!(xs.len(), 2);
+                assert!(xs.iter().all(|x| matches!(x, PemExpr::Leaf(PemLeaf::AeState(_)))));
+            }
+            other => panic!("expected And of two AeState leaves, got {other:?}"),
+        }
     }
 
     #[test]
@@ -412,7 +519,7 @@ mod tests {
         }
         let fair_cases: [&[Fairness]; 3] =
             [&[], &[Fairness { strong: false, enabled: 1, taken: 0 }], &[Fairness { strong: true, enabled: 1, taken: 0 }]];
-        let want_for = |sols: &[Solution], fair: &[Fairness]| {
+        let want_for = |sols: &[RefSolution], fair: &[Fairness]| {
             let mut want_check_state: Vec<CheckExpr> = Vec::new();
             let mut want_check_action: Vec<CheckExpr> = Vec::new();
             let push_expr = |dst: &mut Vec<CheckExpr>, expr: CheckExpr| {
@@ -693,7 +800,17 @@ mod tests {
         }
         for f in &all {
             for fair in fair_cases {
-                let sols = solutions(f, fair);
+                let sols = ref_solutions(f, fair);
+                let compact = solutions(f, fair).expect("small formula stays within default budget");
+                assert_eq!(compact.len(), sols.len(), "compact slot count mismatch for {f:?} under {fair:?}");
+                for (c, r) in compact.iter().zip(&sols) {
+                    assert_eq!(c.tf, r.tf, "compact tf mismatch for {f:?} under {fair:?}");
+                    assert_eq!(
+                        c.pem.has_empty_pem(),
+                        r.pems.iter().any(RefPem::is_empty),
+                        "compact has_empty_pem mismatch for {f:?} under {fair:?}"
+                    );
+                }
                 let action_free_tfs = sols.iter().all(|s| s.tf.as_ref().is_none_or(|tf| !tf.contains_action()));
                 match check_size(f, fair) {
                     Ok(()) => assert!(action_free_tfs, "check_size accepted non-PEM action formula {f:?} under {fair:?}"),
@@ -720,8 +837,9 @@ mod tests {
                 assert_eq!(referenced_atoms([f], fair).unwrap(), want_ref, "referenced_atoms of {f:?} under {fair:?}");
 
                 let want_early =
-                    sols.iter().any(|sol| sol.tf.is_some() && sol.pems.iter().any(Pem::is_empty) && automaton(sol).1.iter().any(|&b| b));
+                    compact.iter().any(|sol| sol.tf.is_some() && sol.pem.has_empty_pem() && automaton(sol).1.iter().any(|&b| b));
                 assert_eq!(reports_early(f, fair), want_early, "reports_early of {f:?} under {fair:?}");
+                assert_eq!(count_branches([f]), sols.len().max(1), "count_branches of {f:?} under {fair:?}");
 
                 let got_sched = schedule_solution_checks([f], fair).unwrap();
                 assert_eq!(got_sched.solutions.len(), sols.len(), "schedule_solution_checks count of {f:?} under {fair:?}");
@@ -818,7 +936,13 @@ mod tests {
         let mixed_fairs: &[&[Fairness]] = if cfg!(miri) { &fair_cases[..1] } else { &fair_cases[..] };
         for (idx, mf) in mixed_cases.iter().enumerate() {
             for &fair in mixed_fairs {
-                let sols = solutions(mf, fair);
+                let sols = ref_solutions(mf, fair);
+                let compact = solutions(mf, fair).unwrap();
+                assert_eq!(compact.len(), sols.len(), "mixed case {idx} compact count under {fair:?}");
+                for (c, r) in compact.iter().zip(&sols) {
+                    assert_eq!(c.tf, r.tf, "mixed case {idx} compact tf under {fair:?}");
+                    assert_eq!(c.pem.has_empty_pem(), r.pems.iter().any(RefPem::is_empty));
+                }
                 let (want_check_state, want_check_action, want_particles, want_init, want_ref) = want_for(&sols, fair);
                 let got = schedule_checks([mf], fair).unwrap();
                 assert_schedule_equiv(
@@ -835,7 +959,7 @@ mod tests {
                 assert_trie_equiv(&got_init, &want_init, 4, &format!("mixed case {idx} init checks under {fair:?}"));
                 assert_eq!(referenced_atoms([mf], fair).unwrap(), want_ref, "mixed case {idx} referenced under {fair:?}");
                 let want_early =
-                    sols.iter().any(|sol| sol.tf.is_some() && sol.pems.iter().any(Pem::is_empty) && automaton(sol).1.iter().any(|&b| b));
+                    compact.iter().any(|sol| sol.tf.is_some() && sol.pem.has_empty_pem() && automaton(sol).1.iter().any(|&b| b));
                 assert_eq!(reports_early(mf, fair), want_early, "mixed case {idx} reports_early under {fair:?}");
                 let got_sched = schedule_solution_checks([mf], fair).unwrap();
                 assert_eq!(got_sched.solutions.len(), sols.len(), "mixed case {idx} solution count under {fair:?}");
@@ -865,7 +989,8 @@ mod tests {
             nt(ev(Ltl::And(vec![al(st(0)), al(st(4)), ev(st(1)), ev(st(2)), ev(st(3))]))),
         ];
         for (idx, mf) in five_atom_cases.iter().enumerate() {
-            let sols = solutions(mf, &[]);
+            let sols = ref_solutions(mf, &[]);
+            let compact = solutions(mf, &[]).unwrap();
             let (want_check_state, want_check_action, want_particles, want_init, want_ref) = want_for(&sols, &[]);
             let got = schedule_checks([mf], &[]).unwrap();
             assert_eq!(got.check_state, want_check_state, "5-atom case {idx} check_state");
@@ -874,8 +999,7 @@ mod tests {
             let got_init = tableau_initial_checks([mf], &[]).unwrap();
             assert_trie_equiv(&got_init, &want_init, 5, &format!("5-atom case {idx} init checks"));
             assert_eq!(referenced_atoms([mf], &[]).unwrap(), want_ref, "5-atom case {idx} referenced");
-            let want_early =
-                sols.iter().any(|sol| sol.tf.is_some() && sol.pems.iter().any(Pem::is_empty) && automaton(sol).1.iter().any(|&b| b));
+            let want_early = compact.iter().any(|sol| sol.tf.is_some() && sol.pem.has_empty_pem() && automaton(sol).1.iter().any(|&b| b));
             assert_eq!(reports_early(mf, &[]), want_early, "5-atom case {idx} reports_early");
         }
         assert_eq!(schedule_checks([&mixed_cases[0]], &[]).unwrap().check_state, vec![CheckExpr::Not(Box::new(CheckExpr::State(1)))]);
@@ -911,7 +1035,7 @@ mod tests {
         }
         let p = Ltl::Always(Box::new(Ltl::Or(vec![st(0), Ltl::Always(Box::new(st(0)))])));
         let q = Ltl::Eventually(Box::new(Ltl::Always(Box::new(Ltl::Or(vec![st(1), Ltl::Eventually(Box::new(st(0)))])))));
-        let mut checker: ConcreteChecker<ErrKind> = ConcreteChecker::new(&[p, q], &[]);
+        let mut checker: ConcreteChecker<ErrKind> = ConcreteChecker::new(&[p, q], &[]).unwrap();
         let mut ex = PerSlotErr(0);
         let b0 = Bits::from_words(&[1]);
         let b1 = Bits::from_words(&[0]);
@@ -945,7 +1069,7 @@ mod tests {
             &mut ex,
         );
         assert_eq!(ex.0, 2, "both property slots should trigger on-demand expansion");
-        assert_eq!(checker.finish(), Err(ErrKind::First));
+        assert_eq!(checker.finish(), Err(ConcreteError::Expand(ErrKind::First)));
     }
 
     #[test]
@@ -965,12 +1089,12 @@ mod tests {
 
         // 0 -> 1 -> 2, settling in state 2 where P holds and Step is disabled.
         let settles_ok = [state(0, 0, 0b100, 0), state(1, 1, 0b100, 1), state(2, 2, 0b001, 1)];
-        assert!(check_trace(&settles_ok, &ev_al(st(0)), &wf).is_none(), "<>[]P holds when stuttering in P");
-        assert!(check_trace(&settles_ok, &ev_al(st(0)), &sf).is_none(), "<>[]P holds under SF too");
+        assert!(check_trace(&settles_ok, &ev_al(st(0)), &wf).unwrap().is_none(), "<>[]P holds when stuttering in P");
+        assert!(check_trace(&settles_ok, &ev_al(st(0)), &sf).unwrap().is_none(), "<>[]P holds under SF too");
 
         // Without fairness, stuttering at state 1 (where ~P holds) violates
         // <>[]P — must NOT blame state 2 where P holds.
-        let no_fair = check_trace(&settles_ok, &ev_al(st(0)), &[]).expect("stuttering at ~P violates <>[]P");
+        let no_fair = check_trace(&settles_ok, &ev_al(st(0)), &[]).unwrap().expect("stuttering at ~P violates <>[]P");
         assert_eq!(no_fair.cycle.len(), 1);
         assert_eq!(no_fair.cycle[0].node, 1);
         assert_eq!(no_fair.cycle[0].conc, Conc::State(1));
@@ -978,7 +1102,7 @@ mod tests {
         // Two-state trace 0 -> 1 where P holds in 1 (LZS2 shape): without
         // fairness, violates <>[]P by stuttering at state 0, not state 1.
         let two_step = [state(0, 0, 0b100, 0), state(1, 1, 0b001, 1)];
-        let no_fair2 = check_trace(&two_step, &ev_al(st(0)), &[]).expect("stuttering at 0 violates <>[]P");
+        let no_fair2 = check_trace(&two_step, &ev_al(st(0)), &[]).unwrap().expect("stuttering at 0 violates <>[]P");
         assert!(no_fair2.prefix.is_empty());
         assert_eq!(no_fair2.cycle.len(), 1);
         assert_eq!(no_fair2.cycle[0].node, 0);
@@ -986,7 +1110,7 @@ mod tests {
 
         // 0 -> 1 -> 2, leaving P at state 2 where Step is disabled: violates <>[]P.
         let settles_bad = [state(0, 0, 0b101, 0), state(1, 1, 0b101, 1), state(2, 2, 0b000, 1)];
-        let bad = check_trace(&settles_bad, &ev_al(st(0)), &wf).expect("stuttering at ~P violates <>[]P");
+        let bad = check_trace(&settles_bad, &ev_al(st(0)), &wf).unwrap().expect("stuttering at ~P violates <>[]P");
         assert_eq!(bad.cycle.len(), 1);
         assert_eq!(bad.cycle[0].node, 2);
         assert_eq!(bad.cycle[0].conc, Conc::State(2));
@@ -994,13 +1118,238 @@ mod tests {
         // Multiple ae_state conjuncts: <>[]P \/ <>[]Q (negation: []<>~P /\ []<>~Q).
         let prop_or = Ltl::Or(vec![ev_al(st(0)), ev_al(st(1))]);
         let settles_q = [state(0, 0, 0b100, 0), state(1, 1, 0b100, 1), state(2, 2, 0b010, 1)];
-        assert!(check_trace(&settles_q, &prop_or, &wf).is_none(), "terminal Q satisfies <>[]P \\/ <>[]Q");
-        assert!(check_trace(&settles_bad, &prop_or, &wf).is_some(), "terminal ~(P \\/ Q) violates <>[]P \\/ <>[]Q");
+        assert!(check_trace(&settles_q, &prop_or, &wf).unwrap().is_none(), "terminal Q satisfies <>[]P \\/ <>[]Q");
+        assert!(check_trace(&settles_bad, &prop_or, &wf).unwrap().is_some(), "terminal ~(P \\/ Q) violates <>[]P \\/ <>[]Q");
 
         // Cyclic trace 0 -> 1 -> 0 where P holds only in 0: violates <>[]P under WF.
         let cyclic = [state(0, 0, 0b101, 0), state(1, 1, 0b100, 1), state(0, 2, 0b101, 1)];
-        let cyc = check_trace(&cyclic, &ev_al(st(0)), &wf).expect("alternating 0 <-> 1 violates <>[]P");
+        let cyc = check_trace(&cyclic, &ev_al(st(0)), &wf).unwrap().expect("alternating 0 <-> 1 violates <>[]P");
         let cyc_nodes: Vec<u32> = cyc.cycle.iter().map(|s| s.node).collect();
         assert!(cyc_nodes.contains(&0) && cyc_nodes.contains(&1), "unexpected cycle {cyc:?}");
+    }
+
+    fn grouped_wf_or(k: u32) -> Ltl {
+        let wf = |i: u32| Fairness { strong: false, enabled: i, taken: i }.to_ltl();
+        Ltl::Or((0..k).map(|i| Ltl::Always(Box::new(Ltl::And(vec![wf(2 * i), wf(2 * i + 1)])))).collect())
+    }
+
+    struct NoExpand;
+    impl Expand for NoExpand {
+        type Error = ();
+        fn expand(&mut self, _from: u32, _idx: u32) -> Result<Expansion, ()> {
+            unreachable!("no tableau on pure-PEM WF group")
+        }
+    }
+
+    #[test]
+    fn compact_pem_checks_below_overflow_wf_products_within_bounded_budget() {
+        let prop24 = grouped_wf_or(24);
+        let prop30 = grouped_wf_or(30);
+        let prop31 = grouped_wf_or(31);
+        assert!(check_size(&prop24, &[]).is_ok());
+        assert!(check_size(&prop30, &[]).is_ok());
+        let overflow_err = check_size(&prop31, &[]).expect_err("2^31 must overflow i32 DNF limit");
+        assert!(overflow_err.contains("disjunctive normal form"), "unexpected overflow diagnostic: {overflow_err}");
+
+        // Compact construction stays within a 64 KiB budget for both k = 24 and k = 30
+        // (1 slot, zero 2^k row allocation), while a 64-byte budget rejects cleanly.
+        assert_eq!(
+            ConcreteChecker::<()>::new_with_budget(std::slice::from_ref(&prop24), &[], &mut CheckBudget::with_limits(1_024, 64), true)
+                .err(),
+            Some(LiveLimitError)
+        );
+        let c30: ConcreteChecker<()> =
+            ConcreteChecker::new_with_budget(std::slice::from_ref(&prop30), &[], &mut CheckBudget::with_limits(1_024, 64 * 1024), true)
+                .expect("k = 30 stays compact");
+        assert_eq!(c30.slot_count(), 1);
+
+        let all48 = Bits::from_u64((1u64 << 48) - 1);
+        let even48 = Bits::from_u64(0x5555_5555_5555u64);
+        let odd48 = Bits::from_u64(0xAAAA_AAAA_AAAAu64);
+        let mut no_ex = NoExpand;
+
+        // 1. Violating 2-state toggle graph (all WFs enabled, none taken on stutters).
+        let mut c_viol: ConcreteChecker<()> =
+            ConcreteChecker::new_with_budget(std::slice::from_ref(&prop24), &[], &mut CheckBudget::with_limits(1_024, 64 * 1024), true)
+                .unwrap();
+        c_viol.event(&Event::Init { node: 0, conc: 0, bits: all48.clone() }, &mut no_ex);
+        for (node, other) in [(0u32, 1u32), (1, 0)] {
+            c_viol.event(
+                &Event::Next {
+                    node,
+                    exp: Expansion {
+                        conc: node,
+                        bits: all48.clone(),
+                        succ: vec![
+                            Succ { node, idx: 0, bits: all48.clone(), step: Bits::new(), label: 0 },
+                            Succ { node: other, idx: 1, bits: all48.clone(), step: Bits::new(), label: 1 },
+                        ],
+                    },
+                },
+                &mut no_ex,
+            );
+        }
+        assert!(c_viol.finish_with_budget(&mut CheckBudget::with_limits(1_024, 64 * 1024), &mut |_| true).unwrap().is_some());
+        let viol_trace = [
+            TraceState { node: 0, conc: 0, bits: all48.clone(), stutter: Bits::new(), step: Bits::new(), label: 0 },
+            TraceState { node: 1, conc: 1, bits: all48, stutter: Bits::new(), step: Bits::new(), label: 1 },
+        ];
+        assert!(check_trace_with_budget(&viol_trace, &prop24, &[], &mut CheckBudget::with_limits(1_024, 64 * 1024)).unwrap().is_some());
+
+        // 2. Holding 2-state toggle graph: every `Ea` restriction leaves an acyclic subgraph.
+        let mut c_hold: ConcreteChecker<()> =
+            ConcreteChecker::new_with_budget(std::slice::from_ref(&prop24), &[], &mut CheckBudget::with_limits(1_024, 64 * 1024), true)
+                .unwrap();
+        c_hold.event(&Event::Init { node: 0, conc: 0, bits: even48.clone() }, &mut no_ex);
+        for (node, other, mine, theirs) in [(0u32, 1u32, &even48, &odd48), (1, 0, &odd48, &even48)] {
+            c_hold.event(
+                &Event::Next {
+                    node,
+                    exp: Expansion {
+                        conc: node,
+                        bits: mine.clone(),
+                        succ: vec![
+                            Succ { node, idx: 0, bits: mine.clone(), step: mine.clone(), label: 0 },
+                            Succ { node: other, idx: 1, bits: theirs.clone(), step: Bits::new(), label: 1 },
+                        ],
+                    },
+                },
+                &mut no_ex,
+            );
+        }
+        assert_eq!(c_hold.finish_with_budget(&mut CheckBudget::with_limits(1_024, 64 * 1024), &mut |_| true), Ok(None));
+        let hold_trace = [
+            TraceState { node: 0, conc: 0, bits: even48.clone(), stutter: even48.clone(), step: Bits::new(), label: 0 },
+            TraceState { node: 1, conc: 1, bits: odd48.clone(), stutter: odd48, step: Bits::new(), label: 1 },
+            TraceState { node: 0, conc: 2, bits: even48.clone(), stutter: even48, step: Bits::new(), label: 1 },
+        ];
+        assert_eq!(check_trace_with_budget(&hold_trace, &prop24, &[], &mut CheckBudget::with_limits(1_024, 64 * 1024)), Ok(None));
+    }
+
+    #[test]
+    fn compact_pem_adversarial_below_overflow_product_stops_at_step_budget() {
+        // Adversarial unsatisfiable k = 24 WF product over 16 self-loops: for each loop j,
+        // A_j excludes {j, (j+1)%16} and B_j excludes {j, (j+2)%16}, so no loop survives all
+        // 16 pairs while every prefix leaves cycles and incomparable masks.
+        let prop24 = grouped_wf_or(24);
+        let all48 = Bits::from_u64((1u64 << 48) - 1);
+        let mut no_ex = NoExpand;
+        let mut c_adv: ConcreteChecker<()> =
+            ConcreteChecker::new_with_budget(std::slice::from_ref(&prop24), &[], &mut CheckBudget::with_limits(1_024, 64 * 1024), true)
+                .unwrap();
+        let loop_bits = |j: u32| -> Bits {
+            let mut mask = (1u64 << 48) - 1;
+            for i in 0..16u32 {
+                if j == i || j == (i + 1) % 16 {
+                    mask &= !(1u64 << (2 * i));
+                }
+                if j == i || j == (i + 2) % 16 {
+                    mask &= !(1u64 << (2 * i + 1));
+                }
+            }
+            Bits::from_u64(mask)
+        };
+        let mut adv_trace = Vec::new();
+        for j in 0..16u32 {
+            let b = loop_bits(j);
+            if j == 0 {
+                c_adv.event(&Event::Init { node: 0, conc: 0, bits: b.clone() }, &mut no_ex);
+            }
+            let next_node = (j + 1) % 16;
+            let next_b = loop_bits(next_node);
+            c_adv.event(
+                &Event::Next {
+                    node: j,
+                    exp: Expansion {
+                        conc: j,
+                        bits: b.clone(),
+                        succ: vec![
+                            Succ { node: j, idx: 0, bits: b.clone(), step: Bits::new(), label: 0 },
+                            Succ { node: next_node, idx: 1, bits: next_b, step: all48.clone(), label: 1 },
+                        ],
+                    },
+                },
+                &mut no_ex,
+            );
+            adv_trace.push(TraceState { node: j, conc: j, bits: b, stutter: Bits::new(), step: all48.clone(), label: 1 });
+        }
+        assert_eq!(
+            c_adv.finish_with_budget(&mut CheckBudget::with_limits(128, 64 * 1024), &mut |_| true),
+            Err(ConcreteError::Limit(LiveLimitError)),
+            "adversarial below-overflow product must hit bounded step limit cleanly"
+        );
+        assert_eq!(
+            check_trace_with_budget(&adv_trace, &prop24, &[], &mut CheckBudget::with_limits(128, 64 * 1024)),
+            Err(LiveLimitError),
+            "trace check on adversarial below-overflow product must hit bounded step limit cleanly"
+        );
+    }
+
+    #[test]
+    fn concrete_finish_within_reserves_peak_scratch_after_bfs_succeeds() {
+        // 64 distinct WF obligations on a 4,096-node / 8,192-edge ring: BFS
+        // succeeds, then `finish_within` must reserve leaf masks, working/frame
+        // masks, iterative stacks, and Tarjan `Search` live buffers (`region`,
+        // `index`, `low`, `live`, `flat`, plus capacity-rounded `stack`, `call`,
+        // and `bounds`).
+        let n = if cfg!(miri) { 64usize } else { 4_096 };
+        let wfs = if cfg!(miri) { 16u32 } else { 64 };
+        let wf = |i: u32| Fairness { strong: false, enabled: i, taken: i }.to_ltl();
+        let prop = Ltl::Always(Box::new(Ltl::And((0..wfs).map(wf).collect())));
+        let build = || {
+            let mut c: ConcreteChecker<()> = ConcreteChecker::new(std::slice::from_ref(&prop), &[]).unwrap();
+            let mut no_ex = NoExpand;
+            let bits = Bits::from_words(&[u64::MAX]);
+            c.event(&Event::Init { node: 0, conc: 0, bits: bits.clone() }, &mut no_ex);
+            for node in 0..n as u32 {
+                let next = (node + 1) % n as u32;
+                c.event(
+                    &Event::Next {
+                        node,
+                        exp: Expansion {
+                            conc: node,
+                            bits: bits.clone(),
+                            succ: vec![
+                                Succ { node, idx: 0, bits: bits.clone(), step: Bits::new(), label: 0 },
+                                Succ { node: next, idx: 1, bits: bits.clone(), step: Bits::new(), label: 1 },
+                            ],
+                        },
+                    },
+                    &mut no_ex,
+                );
+            }
+            c
+        };
+
+        let mut reserved = 0usize;
+        let refused = build().finish_within(&mut |bytes| {
+            reserved = bytes;
+            false
+        });
+        assert_eq!(refused, Err(ConcreteError::Memory));
+        // 64 distinct edge masks (64 * 1024 B) + working mask (1024 B) +
+        // Tarjan Search live buffers (`FAIR_CYCLE_PEAK_BYTES_PER_NODE * n`).
+        let ew_bytes = (2 * n).div_ceil(64) * std::mem::size_of::<u64>();
+        let wf_count = wfs as usize;
+        let old_estimate = wf_count * ew_bytes + ew_bytes + n * 12;
+        let tarjan_min_live = wf_count * ew_bytes + ew_bytes + n * (12 + 4 + 4 + 4 + std::mem::size_of::<(u32, usize)>());
+        let expected_min = wf_count * ew_bytes + ew_bytes + n * pem_search::FAIR_CYCLE_PEAK_BYTES_PER_NODE;
+        assert!(
+            reserved >= expected_min,
+            "reservation {reserved} must cover Tarjan live buffers (>= {expected_min}, old estimate was {old_estimate})"
+        );
+        // A budget strictly between the old 12*V estimate and actual Tarjan peak
+        // (`old_estimate < limit < tarjan_min_live`) must still be rejected.
+        let between = (old_estimate + tarjan_min_live) / 2;
+        assert!(between > old_estimate && between < tarjan_min_live);
+        assert_eq!(
+            build().finish_within(&mut |bytes| bytes <= between),
+            Err(ConcreteError::Memory),
+            "budget between 12*V estimate ({old_estimate}) and actual Tarjan peak ({tarjan_min_live}) must be refused"
+        );
+
+        // Admitting the exact conservative reservation succeeds and finds the violation.
+        let admitted = build().finish_within(&mut |bytes| bytes <= reserved);
+        assert!(matches!(admitted, Ok(Some(_))));
     }
 }

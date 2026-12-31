@@ -261,25 +261,24 @@ impl<'a, P: Prod> Search<'a, P> {
 
     /// Builds the cycle of the lasso for a fair accepting SCC `scc` (region
     /// `r`) the way TLC does (`LiveWorker.printTrace`), from its start `v0`
-    /// (returned with it), the node of the SCC nearest to the roots (the
-    /// prefix is the BFS-tree path to it); from `v0`, a greedy depth-first walk
-    /// (`dfsPostFix`) collects the cycle's conditions — at each node, those
-    /// the node satisfies; then the first edge satisfying a condition not met
-    /// yet is taken, else the walk goes on to an unvisited successor (the
-    /// last one; when there is none it backtracks, taking the first unvisited
-    /// successor of the node it returns to); the visited marks are cleared
-    /// whenever a step meets a condition. Finally a shortest path closes the
-    /// cycle back to `v0` (`bfsPostFix`). A condition met on the way is not
-    /// looked for again, so the cycle does not go around twice.
-    pub(super) fn cycle(&self, scc: &[u32], r: u32) -> (u32, Vec<(u32, usize)>) {
+    /// (returned with it), guarding `Walk` and closing-BFS buffer growth
+    /// against `within` and returning `Err(())` before allocating if declined.
+    pub(super) fn cycle_within(&self, scc: &[u32], r: u32, within: &mut dyn FnMut(usize) -> bool) -> Result<(u32, Vec<(u32, usize)>), ()> {
         let v0 = *scc.iter().min().expect("non-empty SCC");
-        (v0, self.cycle_at(scc, r, v0))
+        Ok((v0, self.cycle_at_within(scc, r, v0, within)?))
     }
 
     /// The cycle of the lasso for a fair accepting SCC `scc` (region `r`)
-    /// whose start `v0` is a node of `scc` (see [`Search::cycle`]).
-    pub(super) fn cycle_at(&self, scc: &[u32], r: u32, v0: u32) -> Vec<(u32, usize)> {
-        Walk::new(self, scc).run(self, r, v0)
+    /// whose start `v0` is a node of `scc`, guarding `Walk` and closing-BFS
+    /// buffer growth against `within` (see [`Search::cycle_within`]).
+    pub(super) fn cycle_at_within(
+        &self,
+        scc: &[u32],
+        r: u32,
+        v0: u32,
+        within: &mut dyn FnMut(usize) -> bool,
+    ) -> Result<Vec<(u32, usize)>, ()> {
+        Walk::new(self, scc).run_within(self, r, v0, within)
     }
 }
 

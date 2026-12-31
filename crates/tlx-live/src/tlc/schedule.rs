@@ -2,10 +2,10 @@
 //! [`super::ConcreteChecker`] slots for TLC `LiveCheck.addInitState` /
 //! `addNextState` replay (`LiveErrors`).
 
-use tlx_base::hash::{FxMap, FxSet};
+use tlx_base::hash::FxSet;
 
 use super::check_trie::{CheckBudget, LiveLimitError, StateCheckTrie, TrieBuilder, MAX_CHECK_ACTION_BYTES, MAX_CHECK_TRIE_NODES};
-use super::formula::{collect_fairness_checks, merge_ae_or, pem_body, ActionCheckSink, CheckExpr, F};
+use super::formula::{collect_fairness_checks, for_each_solution_slot, merge_ae_or, ActionCheckSink, CheckExpr, F};
 use crate::{Fairness, Ltl};
 
 /// Per-`OrderOfSolution` check schedule aligned 1-to-1 with the slots of
@@ -93,96 +93,6 @@ impl SolutionSchedule {
     }
 }
 
-/// Propositional spine of a simplified, `merge_ae_or`-normalized formula with
-/// pure-PEM subtrees collapsed so distributing `And` over `Or` never expands
-/// `2^k` pure-PEM combinations while preserving the exact first-occurrence
-/// order of distinct tableau formulas (`tf`) and each solution's PEM checks.
-enum Collapsed<'a> {
-    PurePem(Vec<(&'a F, bool)>),
-    Leaf(&'a F),
-    And(Vec<Collapsed<'a>>),
-    Or(Vec<Collapsed<'a>>),
-}
-
-impl<'a> Collapsed<'a> {
-    fn from_f(f: &'a F) -> Self {
-        if let Some((body, is_action)) = pem_body(f) {
-            return Collapsed::PurePem(vec![(body, is_action)]);
-        }
-        match f {
-            F::And(xs) => {
-                let mut children = Vec::with_capacity(xs.len());
-                let mut all_pem = true;
-                for x in xs {
-                    match Self::from_f(x) {
-                        Collapsed::And(ys) => {
-                            for y in ys {
-                                if !matches!(y, Collapsed::PurePem(_)) {
-                                    all_pem = false;
-                                }
-                                children.push(y);
-                            }
-                        }
-                        y => {
-                            if !matches!(y, Collapsed::PurePem(_)) {
-                                all_pem = false;
-                            }
-                            children.push(y);
-                        }
-                    }
-                }
-                if all_pem {
-                    let mut pems = Vec::new();
-                    for c in children {
-                        if let Collapsed::PurePem(ps) = c {
-                            pems.extend(ps);
-                        }
-                    }
-                    Collapsed::PurePem(pems)
-                } else {
-                    Collapsed::And(children)
-                }
-            }
-            F::Or(xs) => {
-                let mut children: Vec<Collapsed<'a>> = Vec::with_capacity(xs.len());
-                let mut all_pem = true;
-                let mut push_or = |c: Collapsed<'a>| match (children.last_mut(), c) {
-                    (Some(Collapsed::PurePem(prev)), Collapsed::PurePem(ps)) => prev.extend(ps),
-                    (_, c) => {
-                        if !matches!(c, Collapsed::PurePem(_)) {
-                            all_pem = false;
-                        }
-                        children.push(c);
-                    }
-                };
-                for x in xs {
-                    match Self::from_f(x) {
-                        Collapsed::Or(ys) => ys.into_iter().for_each(&mut push_or),
-                        y => push_or(y),
-                    }
-                }
-                if all_pem {
-                    match children.pop() {
-                        Some(p @ Collapsed::PurePem(_)) => p,
-                        _ => Collapsed::PurePem(Vec::new()),
-                    }
-                } else {
-                    Collapsed::Or(children)
-                }
-            }
-            _ => Collapsed::Leaf(f),
-        }
-    }
-}
-
-fn classify_collapsed<'a, 'b>(c: &'b Collapsed<'a>) -> crate::normal::Node<'b, Collapsed<'a>> {
-    match c {
-        Collapsed::And(xs) => crate::normal::Node::And(xs),
-        Collapsed::Or(xs) => crate::normal::Node::Or(xs),
-        Collapsed::Leaf(_) | Collapsed::PurePem(_) => crate::normal::Node::Leaf,
-    }
-}
-
 struct SolEntry<'a> {
     tf_row: Vec<&'a F>,
     pems: Vec<(&'a F, bool)>,
@@ -228,54 +138,29 @@ pub fn schedule_solution_checks<'a>(
             continue;
         }
         let m = merge_ae_or(g);
-        let collapsed = Collapsed::from_f(&m);
         let mut budget = CheckBudget::default();
-        let mut sol_idx: FxMap<Vec<&F>, usize> = FxMap::default();
         let mut entries: Vec<SolEntry<'_>> = Vec::new();
-        let mut tfs_buf: Vec<&F> = Vec::new();
         let mut pems_buf: Vec<(&F, bool)> = Vec::new();
-        let mut limit_err: Option<LiveLimitError> = None;
-        crate::normal::each_cartesian_row(&collapsed, classify_collapsed, &mut |row| {
-            if let Err(err) = budget.step() {
-                limit_err = Some(err);
-                return false;
-            }
-            tfs_buf.clear();
+        for_each_solution_slot(&m, &mut budget, |idx, is_new, tfs, pems, budget| {
             pems_buf.clear();
-            for leaf in row {
-                match leaf {
-                    Collapsed::Leaf(f) => tfs_buf.push(f),
-                    Collapsed::PurePem(ps) => pems_buf.extend_from_slice(ps),
-                    Collapsed::And(_) | Collapsed::Or(_) => unreachable!("each_cartesian_row only yields leaves"),
-                }
+            for p in pems {
+                p.for_each_body(&mut |body, is_action| pems_buf.push((body, is_action)));
             }
-            let res = if let Some(&idx) = sol_idx.get(&tfs_buf) {
-                budget.charge_bytes(pems_buf.len().saturating_mul(std::mem::size_of::<(&F, bool)>())).map(|()| {
-                    entries[idx].pems.extend_from_slice(&pems_buf);
-                })
+            if !is_new {
+                budget.charge_bytes(pems_buf.len().saturating_mul(std::mem::size_of::<(&F, bool)>()))?;
+                entries[idx].pems.extend_from_slice(&pems_buf);
             } else {
-                let bytes = tfs_buf
+                debug_assert_eq!(idx, entries.len());
+                let bytes = tfs
                     .len()
-                    .saturating_mul(2)
                     .saturating_mul(std::mem::size_of::<&F>())
                     .saturating_add(pems_buf.len().saturating_mul(std::mem::size_of::<(&F, bool)>()))
                     .saturating_add(std::mem::size_of::<SolEntry<'_>>());
-                budget.charge_bytes(bytes).map(|()| {
-                    let key = tfs_buf.clone();
-                    let idx = entries.len();
-                    sol_idx.insert(key.clone(), idx);
-                    entries.push(SolEntry { tf_row: key, pems: pems_buf.clone() });
-                })
-            };
-            if let Err(err) = res {
-                limit_err = Some(err);
-                return false;
+                budget.charge_bytes(bytes)?;
+                entries.push(SolEntry { tf_row: tfs.to_vec(), pems: pems_buf.clone() });
             }
-            true
-        });
-        if let Some(err) = limit_err {
-            return Err(err);
-        }
+            Ok(())
+        })?;
 
         for entry in entries {
             let mut check_state = Vec::new();
@@ -339,7 +224,7 @@ mod tests {
     fn solution_checks_align_with_concrete_checker_and_remap_atoms() {
         // `IF x = 1 THEN <>p1 ELSE FALSE` == `(p0 /\ <>p1) \/ (~p0 /\ FALSE)`.
         let prop = Ltl::Or(vec![Ltl::And(vec![st(0), ev(st(1))]), Ltl::And(vec![not(st(0)), Ltl::False])]);
-        let checker: ConcreteChecker<()> = ConcreteChecker::new(std::slice::from_ref(&prop), &[]);
+        let checker: ConcreteChecker<()> = ConcreteChecker::new(std::slice::from_ref(&prop), &[]).unwrap();
         let mut sched = schedule_solution_checks([&prop], &[]).unwrap();
         assert_eq!(sched.solutions.len(), 2);
         assert_eq!(sched.solutions.len(), checker.slot_count());
@@ -401,12 +286,12 @@ mod tests {
         let wf = [Fairness { strong: false, enabled: 1, taken: 0 }];
 
         let sched_no_fair = schedule_solution_checks(&props, &[]).unwrap();
-        let checker_no_fair: ConcreteChecker<()> = ConcreteChecker::new(&props, &[]);
+        let checker_no_fair: ConcreteChecker<()> = ConcreteChecker::new(&props, &[]).unwrap();
         assert_eq!(sched_no_fair.solutions.len(), checker_no_fair.slot_count());
         assert_eq!(sched_no_fair.solutions.len(), 2); // True -> 0 slots, False -> 1 slot, <>p0 -> 1 slot.
 
         let sched_wf = schedule_solution_checks(&props, &wf).unwrap();
-        let checker_wf: ConcreteChecker<()> = ConcreteChecker::new(&props, &wf);
+        let checker_wf: ConcreteChecker<()> = ConcreteChecker::new(&props, &wf).unwrap();
         assert_eq!(sched_wf.solutions.len(), checker_wf.slot_count());
         assert_eq!(sched_wf.solutions.len(), 2);
         assert_eq!(sched_wf.fair_action.len(), 1);

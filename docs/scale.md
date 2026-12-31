@@ -196,7 +196,7 @@ when `CountingAlloc` tracking is active, `mem::live_base` flushes the calling th
 `tlx_base::heap::live_allocated_bytes()` without calling `mem::purge` or `/proc/self/statm`, and
 `RssGuard::check` reads `live_allocated_bytes()` with two relaxed atomic loads (flushing the calling thread's
 `TLS_SLACK` only within 256 KiB of `limit`), adding only upcoming pre-allocation reservations (`GraphBfs`,
-`NodeMap`, and post-build SCC `Search` buffers) without structural product byte estimators; when tracking is
+`NodeMap`, compact `PemExpr` cycle-search scratch, and post-build SCC `Search` buffers) without structural product byte estimators; when tracking is
 inactive (standalone library test binaries), both fall back to `mem::purge` + `rss_bytes()`. The limit
 counts only what liveness adds: it takes the baseline at liveness start as `base` (`mem::live_base`) and
 allows `max(budget, base + budget/4)` (`mem::live_limit`) for recorded-graph tableau and product checking
@@ -230,18 +230,24 @@ has queued in a pre-sized bitset. It takes at most about 12.25 B per graph state
 of 16 B) and about 16.375 B at its peak (instead of 20 B), on every graph topology: a chain or ring whose BFS
 depth equals its state count costs the same as a shallow expander.
 
-A part with one non-waiting tableau state builds no `Product` at all (design.md §7.4): the search runs on the
+A part with one non-waiting tableau state and no compact `PemExpr` cycle tree (`ck.pem.is_none()`; see §8.4)
+builds no `Product` at all (design.md §7.4): the search runs on the
 graph's own CSR, so the budget charges a reachability bitset (`n / 8`), the Tarjan `Search` arrays (`12 B` per
 graph state) and, only when a counterexample is found, the prefix BFS tree (`8 B` per graph state plus
-`n / 8`). The retained edges are read from `tgt`/`edge_pat` (also when they are `SliceBuf::Mapped`, with no
-anonymous heap bytes) instead of being copied into a product's `tgt`/`gedge`, so this path's memory does not
-grow with the number of edges. When any of those reservations is declined (the reachability bitset, a
-graph part's graph-sized SCC arrays, or the counterexample prefix tree), the direct attempt releases what it
-allocated and the part is built as the materialized product instead, whose arrays cover only its reachable
-states: a budget that admitted the part before still does, and raising the cap cannot lose a found
-counterexample. For a fully reachable part the graph-sized SCC-array reservation is mandatory (the
-materialized product would be larger), and a parallel worker's refusal stops the whole search so the
-coordinator retries it serially.
+`n / 8`), the guarded cycle-walk `Bfs` scratch (`20 B` per graph state) and `steps` growth (`Walk::run_within`),
+and the converted cycle vector (`8 B` per cycle step, after dropping `Search` and the reachability bitset). The
+retained edges are read from `tgt`/`edge_pat` (also when they are `SliceBuf::Mapped`, with no
+anonymous heap bytes) instead of being copied into a product's `tgt`/`gedge`, so this direct path's memory does not
+grow with the number of edges. Parts carrying a compact `PemExpr` (`ck.pem.is_some()`, from the `> 64`-disjunct
+recorded-graph fallback) bypass this direct path even for a universal one-state automaton and materialize a
+`Product` (copying retained edges into `tgt` and `gedge` under `RssGuard`) before reserving `pem_search` scratch
+(§8.4). When any of those direct reservations is declined on a sparse part (the reachability bitset, a
+graph part's graph-sized SCC arrays, the counterexample prefix tree, or the guarded cycle walk/conversion), the
+direct attempt releases what it allocated and the part is built as the materialized product instead, whose arrays
+cover only its reachable states: a budget that admitted the part before still does, and raising the cap cannot lose
+a found counterexample. For a fully reachable part the graph-sized SCC-array, cycle-walk, and cycle-conversion
+reservations are mandatory (the materialized product would be larger), and a parallel worker's refusal stops the
+whole search so the coordinator retries it serially.
 
 The fingerprints of the graph's states (`8 B` per node) are not needed to build or search the product: only
 the nodes along a counterexample lasso are read, to seed the replay and to check each replayed step. Under
@@ -595,8 +601,23 @@ tlx replays TLC's algorithm: after the search it runs one more BFS in TLC's orde
 the products of all properties (`tlx_live::ConcreteChecker`; design.md §7.4). Memory is bounded by the
 current and next level (released in blocks), the current event, 8 B per expanded concrete state (origin and
 successor index; counterexample states are recovered by re-execution), the fingerprint-to-node table and the
-products (about 32 B per node, 16 B per edge, interned bit sets). On one large model this cut the peak from
-5.5 GB to 2.1 GB and liveness time from 9.3 s to 4.0 s.
+products (about 32 B per node, 16 B per edge, interned bit sets). Pure cycle-condition subtrees (`[]<>A`,
+`<>[]A`, fairness, and normalized distributive WF groups) stay compact as `O(|F|)` `PemExpr` trees instead
+of materializing `2^k` DNF rows. During `ConcreteChecker::finish_within` (and in the recorded-graph `> 64`-disjunct
+`PemExpr` fallback in `search.rs`, where `Product::build` first materializes the reachable `Product` — copying
+retained edges into `tgt` and `gedge` under `RssGuard` instead of using §2.4's edge-copy-free direct path even
+for a universal one-state automaton), `pem_search` computes a conservative peak scratch reservation before allocating
+any bitsets — distinct node/edge leaf bitsets (`n_ae_state * ceil(V/64)*8 + (n_ae_action + n_ea) * ceil(E/64)*8`),
+working and `Or`-depth-pooled `Ea` edge masks (`(max_or_depth + 1) * ceil(E/64)*8`), capped
+per-`Or` subsumption masks (at most 16 masks / 4 KiB plus frame overhead per active `Or` frame), iterative
+expression/pending/undo/cycle stacks, and Tarjan `Search` live buffers (`region`/`index`/`low`, `live`, `flat`,
+plus capacity-rounded `stack`/`call`/`bounds`: `76 * V` B on 64-bit hosts, also bounding `Walk::run`'s single
+reused `Bfs` scratch) — and reserves the total against `mem::RssGuard` (`-maxmem`, failing with
+`liveness needs more memory: ...` before allocation if headroom is insufficient) while charging PEM-specific
+formula scratch against the bounded `CheckBudget` step/memory cap (`LiveLimitError`). Feasibility pruning checks
+`Search::find` alone without building a witness walk, and actual witness construction guards `Walk::run_within`
+step growth, closing-BFS growth, and `Lasso`/`CLasso` conversion against the same live memory guard. On one large model the streaming concrete replay cut the
+peak from 5.5 GB to 2.1 GB and liveness time from 9.3 s to 4.0 s.
 
 ### 8.5 Not done
 

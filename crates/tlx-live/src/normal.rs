@@ -2,9 +2,9 @@
 //! its search: the number of its "branches" and whether a property takes
 //! cycle conditions (`tlc2.tool.liveness.Liveness`, `OrderOfSolution`).
 //!
-//! The top-level DNF is a traversal, not a value: [`each_disjunct`] emits one
-//! disjunct (its conjuncts) at a time and reuses one accumulator, so neither
-//! metadata consumer below materializes the exponential Cartesian
+//! The top-level DNF is a traversal, not a value: [`each_cartesian_row`] emits
+//! one disjunct (its conjuncts) at a time and reuses one accumulator, so
+//! neither metadata consumer materializes the exponential Cartesian
 //! intermediate the negation produces. The number of disjuncts itself still
 //! grows exponentially in the top-level conjunctions - TLC counts the same
 //! disjuncts - but the traversal holds at most one disjunct's conjuncts, and
@@ -18,13 +18,7 @@ use crate::Ltl;
 /// disjunct of the negated property has a conjunct `[]<>P` or `<>[]P` (P
 /// without temporal operators), or a `<>` whose body has a `[]`.
 pub fn needs_cycle_conditions(prop: &Ltl) -> bool {
-    let neg = nnf(prop, true);
-    let mut found = false;
-    each_cartesian_row(&neg, classify_ltl, &mut |c| {
-        found = c.iter().any(|x| pem(x) || box_in_promise(x));
-        !found
-    });
-    found
+    crate::tlc::has_cycle_conditions(prop)
 }
 
 /// Whether TLC finds the temporal properties `props` (each under the
@@ -71,97 +65,9 @@ pub fn is_tautology<'a>(props: impl IntoIterator<Item = &'a Ltl>) -> bool {
 /// (`Liveness.processLiveness`: its `OrderOfSolution`s): the disjuncts of
 /// the DNF of their negation, grouped by the conjunction of their conjuncts
 /// other than `[]<>P` and `<>[]P` (the formula that takes a tableau). The
-/// fairness conjuncts never take one, so they do not matter. (TLC also
-/// folds constant-level predicates to TRUE / FALSE first; here they are
-/// atoms, so e.g. `C => <>[]P` counts one branch too many.)
+/// fairness conjuncts never take one, so they do not matter.
 pub fn branches<'a>(props: impl IntoIterator<Item = &'a Ltl>) -> usize {
-    let neg = collapse_pem_only(Ltl::Or(props.into_iter().map(|p| nnf(p, true)).collect()));
-    // The tableau key is the ordered conjuncts that take one; comparing the
-    // conjuncts themselves keeps identity structural and preserves both the
-    // order and the multiplicity TLC distinguishes (CODE-13).
-    let mut tableaux: std::collections::HashSet<Vec<&Ltl>> = std::collections::HashSet::new();
-    each_cartesian_row(&neg, classify_ltl, &mut |c| {
-        if c.iter().any(|x| matches!(x, Ltl::False)) {
-            return true;
-        }
-        let key: Vec<&Ltl> = c.iter().copied().filter(|x| !pem(x) && !matches!(x, Ltl::True)).collect();
-        tableaux.insert(key);
-        true
-    });
-    tableaux.len().max(1)
-}
-
-/// Fold pure-PEM boolean subtrees bottom-up in one linear pass: PEM leaves
-/// (`[]<>P` / `<>[]P`) become `TRUE` (an empty tableau contribution), and a
-/// junction whose transformed children are all `TRUE` / `FALSE` folds to a
-/// single constant (`TRUE` if satisfiable, `FALSE` otherwise), while mixed
-/// junctions preserve their exact structure and child order (including
-/// `TRUE \/ ordinary_atom`, which represents two distinct tableau keys).
-fn collapse_pem_only(f: Ltl) -> Ltl {
-    match f {
-        c if pem(&c) => Ltl::True,
-        Ltl::And(xs) => {
-            let ys: Vec<Ltl> = xs.into_iter().map(collapse_pem_only).collect();
-            if ys.iter().all(|y| matches!(y, Ltl::True | Ltl::False)) {
-                if ys.iter().all(|y| matches!(y, Ltl::True)) {
-                    Ltl::True
-                } else {
-                    Ltl::False
-                }
-            } else {
-                Ltl::And(ys)
-            }
-        }
-        Ltl::Or(xs) => {
-            let ys: Vec<Ltl> = xs.into_iter().map(collapse_pem_only).collect();
-            if ys.iter().all(|y| matches!(y, Ltl::True | Ltl::False)) {
-                if ys.iter().any(|y| matches!(y, Ltl::True)) {
-                    Ltl::True
-                } else {
-                    Ltl::False
-                }
-            } else {
-                Ltl::Or(ys)
-            }
-        }
-        other => other,
-    }
-}
-
-/// Negation normal form of `f`, negated if `neg`, collapsing idempotent
-/// temporal operators (`[][]X -> []X`, `<><>X -> <>X`) as TLC's
-/// `LNAll.simplify` / `LNEven.simplify` do.
-fn nnf(f: &Ltl, neg: bool) -> Ltl {
-    match (f, neg) {
-        (Ltl::Not(x), _) => nnf(x, !neg),
-        (Ltl::True, true) => Ltl::False,
-        (Ltl::False, true) => Ltl::True,
-        (Ltl::State(_) | Ltl::Action(_), true) => Ltl::Not(Box::new(f.clone())),
-        (Ltl::And(xs), true) => Ltl::Or(xs.iter().map(|x| nnf(x, true)).collect()),
-        (Ltl::Or(xs), true) => Ltl::And(xs.iter().map(|x| nnf(x, true)).collect()),
-        (Ltl::And(xs), false) => Ltl::And(xs.iter().map(|x| nnf(x, false)).collect()),
-        (Ltl::Or(xs), false) => Ltl::Or(xs.iter().map(|x| nnf(x, false)).collect()),
-        (Ltl::Always(x), _) => match (neg, nnf(x, neg)) {
-            (true, y @ Ltl::Eventually(_)) | (false, y @ Ltl::Always(_)) => y,
-            (true, y) => Ltl::Eventually(Box::new(y)),
-            (false, y) => Ltl::Always(Box::new(y)),
-        },
-        (Ltl::Eventually(x), _) => match (neg, nnf(x, neg)) {
-            (true, y @ Ltl::Always(_)) | (false, y @ Ltl::Eventually(_)) => y,
-            (true, y) => Ltl::Always(Box::new(y)),
-            (false, y) => Ltl::Eventually(Box::new(y)),
-        },
-        _ => f.clone(),
-    }
-}
-
-fn temporal(f: &Ltl) -> bool {
-    match f {
-        Ltl::Always(_) | Ltl::Eventually(_) => true,
-        Ltl::Not(x) => temporal(x),
-        Ltl::And(xs) | Ltl::Or(xs) => xs.iter().any(temporal),
-        _ => false,
-    }
+    crate::tlc::count_branches(props)
 }
 
 /// Formula node classification for [`each_cartesian_row`].
@@ -169,14 +75,6 @@ pub(crate) enum Node<'a, T> {
     And(&'a [T]),
     Or(&'a [T]),
     Leaf,
-}
-
-fn classify_ltl(f: &Ltl) -> Node<'_, Ltl> {
-    match f {
-        Ltl::And(xs) => Node::And(xs),
-        Ltl::Or(xs) => Node::Or(xs),
-        _ => Node::Leaf,
-    }
 }
 
 /// Iteratively enumerate the top-level Cartesian DNF rows of `f` in TLC's
@@ -252,36 +150,6 @@ pub(crate) fn each_cartesian_row<'a, T>(
     }
 }
 
-/// Whether `f` has a `[]` at its top level or under `<>`, `!`, `/\` or `\/`.
-fn has_always(f: &Ltl) -> bool {
-    match f {
-        Ltl::Always(_) => true,
-        Ltl::Eventually(x) | Ltl::Not(x) => has_always(x),
-        Ltl::And(xs) | Ltl::Or(xs) => xs.iter().any(has_always),
-        _ => false,
-    }
-}
-
-/// A promise (`<>` subformula) whose body has a `[]`.
-fn box_in_promise(f: &Ltl) -> bool {
-    match f {
-        Ltl::Eventually(x) => has_always(x) || box_in_promise(x),
-        Ltl::Always(x) | Ltl::Not(x) => box_in_promise(x),
-        Ltl::And(xs) | Ltl::Or(xs) => xs.iter().any(box_in_promise),
-        _ => false,
-    }
-}
-
-/// A conjunct `[]<>P` or `<>[]P` (P without temporal operators): checked
-/// on the state graph, without a tableau (TLC: a possible error model).
-fn pem(c: &Ltl) -> bool {
-    match c {
-        Ltl::Always(x) => matches!(&**x, Ltl::Eventually(y) if !temporal(y)),
-        Ltl::Eventually(x) => matches!(&**x, Ltl::Always(y) if !temporal(y)),
-        _ => false,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +162,73 @@ mod tests {
     }
     fn eventually(f: Ltl) -> Ltl {
         Ltl::Eventually(Box::new(f))
+    }
+
+    fn classify_ltl(f: &Ltl) -> Node<'_, Ltl> {
+        match f {
+            Ltl::And(xs) => Node::And(xs),
+            Ltl::Or(xs) => Node::Or(xs),
+            _ => Node::Leaf,
+        }
+    }
+
+    fn nnf_ref(f: &Ltl, neg: bool) -> Ltl {
+        match (f, neg) {
+            (Ltl::Not(x), _) => nnf_ref(x, !neg),
+            (Ltl::True, true) => Ltl::False,
+            (Ltl::False, true) => Ltl::True,
+            (Ltl::State(_) | Ltl::Action(_), true) => Ltl::Not(Box::new(f.clone())),
+            (Ltl::And(xs), true) => Ltl::Or(xs.iter().map(|x| nnf_ref(x, true)).collect()),
+            (Ltl::Or(xs), true) => Ltl::And(xs.iter().map(|x| nnf_ref(x, true)).collect()),
+            (Ltl::And(xs), false) => Ltl::And(xs.iter().map(|x| nnf_ref(x, false)).collect()),
+            (Ltl::Or(xs), false) => Ltl::Or(xs.iter().map(|x| nnf_ref(x, false)).collect()),
+            (Ltl::Always(x), _) => match (neg, nnf_ref(x, neg)) {
+                (true, y @ Ltl::Eventually(_)) | (false, y @ Ltl::Always(_)) => y,
+                (true, y) => Ltl::Eventually(Box::new(y)),
+                (false, y) => Ltl::Always(Box::new(y)),
+            },
+            (Ltl::Eventually(x), _) => match (neg, nnf_ref(x, neg)) {
+                (true, y @ Ltl::Always(_)) | (false, y @ Ltl::Eventually(_)) => y,
+                (true, y) => Ltl::Always(Box::new(y)),
+                (false, y) => Ltl::Eventually(Box::new(y)),
+            },
+            _ => f.clone(),
+        }
+    }
+
+    fn temporal(f: &Ltl) -> bool {
+        match f {
+            Ltl::Always(_) | Ltl::Eventually(_) => true,
+            Ltl::Not(x) => temporal(x),
+            Ltl::And(xs) | Ltl::Or(xs) => xs.iter().any(temporal),
+            _ => false,
+        }
+    }
+
+    fn has_always(f: &Ltl) -> bool {
+        match f {
+            Ltl::Always(_) => true,
+            Ltl::Eventually(x) | Ltl::Not(x) => has_always(x),
+            Ltl::And(xs) | Ltl::Or(xs) => xs.iter().any(has_always),
+            _ => false,
+        }
+    }
+
+    fn box_in_promise(f: &Ltl) -> bool {
+        match f {
+            Ltl::Eventually(x) => has_always(x) || box_in_promise(x),
+            Ltl::Always(x) | Ltl::Not(x) => box_in_promise(x),
+            Ltl::And(xs) | Ltl::Or(xs) => xs.iter().any(box_in_promise),
+            _ => false,
+        }
+    }
+
+    fn pem(c: &Ltl) -> bool {
+        match c {
+            Ltl::Always(x) => matches!(&**x, Ltl::Eventually(y) if !temporal(y)),
+            Ltl::Eventually(x) => matches!(&**x, Ltl::Always(y) if !temporal(y)),
+            _ => false,
+        }
     }
 
     /// The pre-refactor eager DNF, kept here as the differential oracle for
@@ -321,22 +256,8 @@ mod tests {
         rows
     }
 
-    fn branches_one_eager(f: &Ltl) -> usize {
-        let mut tableaux: Vec<Vec<Ltl>> = Vec::new();
-        for conj in dnf_eager(&nnf(f, true)) {
-            if conj.iter().any(|c| matches!(c, Ltl::False)) {
-                continue;
-            }
-            let key: Vec<Ltl> = conj.iter().filter(|c| !pem(c) && !matches!(c, Ltl::True)).cloned().collect();
-            if !tableaux.contains(&key) {
-                tableaux.push(key);
-            }
-        }
-        tableaux.len().max(1)
-    }
-
     fn needs_cycle_conditions_eager(f: &Ltl) -> bool {
-        dnf_eager(&nnf(f, true)).iter().flatten().any(|c| pem(c) || box_in_promise(c))
+        dnf_eager(&nnf_ref(f, true)).iter().flatten().any(|c| pem(c) || box_in_promise(c))
     }
 
     /// Every small formula over two state atoms and one action atom (plus
@@ -383,7 +304,7 @@ mod tests {
     fn metadata_matches_the_eager_reference_exhaustively() {
         let fs = small_formulas();
         for f in &fs {
-            assert_eq!(branches([f]), branches_one_eager(f), "branches of {f:?}");
+            assert_eq!(branches([f]), crate::tlc::solutions_count_ref(f), "branches of {f:?}");
             assert_eq!(needs_cycle_conditions(f), needs_cycle_conditions_eager(f), "cycle conditions of {f:?}");
         }
     }
@@ -408,8 +329,7 @@ mod tests {
             assert_eq!(visits, 1 << n, "disjuncts of the {n}-way product");
             assert_eq!((min_len, max_len), (n, n), "each disjunct has exactly the {n} conjuncts");
 
-            // A visit that returns false stops immediately, which is what
-            // `needs_cycle_conditions` relies on to stop at the first witness.
+            // A visit that returns false stops immediately.
             let mut early = 0usize;
             let mut visit = |_: &[&Ltl]| -> bool {
                 early += 1;
@@ -442,13 +362,13 @@ mod tests {
         let dup = Ltl::And(vec![Ltl::Or(vec![p(0), p(1)]), Ltl::Or(vec![p(0), p(1)])]);
         assert_eq!(branches([&dup]), 1);
         // Conjunct order and multiplicity are structural: the four rows of
-        // /\ (¬p0 \/ ¬p1) x (¬p1 \/ ¬p0) stay distinct.
+        // /\ (~p0 \/ ~p1) x (~p1 \/ ~p0) stay distinct.
         let swapped = Ltl::Or(vec![Ltl::And(vec![p(0), p(1)]), Ltl::And(vec![p(1), p(0)])]);
         assert_eq!(branches([&swapped]), 4);
         // Mixed `pem \/ ordinary_atom` keeps both the empty tableau key and
         // the atom's tableau key, matching the eager oracle.
         let mixed = Ltl::Or(vec![Ltl::And(vec![eventually(always(p(0))), p(1)]), eventually(p(2))]);
-        assert_eq!(branches([&mixed]), branches_one_eager(&mixed));
+        assert_eq!(branches([&mixed]), crate::tlc::solutions_count_ref(&mixed));
         assert_eq!(branches([&mixed]), 2);
         // Deep mixed chain with PEM siblings at every layer and one ordinary
         // atom at the bottom runs in linear time without quadratic re-scans.
@@ -482,7 +402,7 @@ mod tests {
     }
 
     #[test]
-    fn boxed_weak_fairness_collapses_idempotently() {
+    fn boxed_weak_fairness_and_distributive_groups_metadata() {
         let wf = |enabled: u32, taken: u32| crate::Fairness { strong: false, enabled, taken }.to_ltl();
         let boxed1 = always(wf(0, 0));
         let boxed2 = always(wf(1, 1));
@@ -492,8 +412,25 @@ mod tests {
         assert_eq!(branches([&nested]), 1);
         assert_eq!(branches([&boxed1, &boxed2]), 1);
         assert_eq!(branches([&nested, &boxed2]), 1);
-        assert_eq!(branches([&Ltl::And(vec![boxed1.clone(), boxed2])]), 1);
+        assert_eq!(branches([&Ltl::And(vec![boxed1.clone(), boxed2.clone()])]), 1);
         assert!(needs_cycle_conditions(&boxed1));
         assert!(needs_cycle_conditions(&nested));
+
+        // Grouped `[](WF /\ WF)` and dual `<>(<>[]P \/ <>[]A)` match their distributed forms.
+        let grouped_wf = always(Ltl::And(vec![wf(0, 0), wf(1, 1)]));
+        assert_eq!(branches([&grouped_wf]), 1);
+        assert!(needs_cycle_conditions(&grouped_wf));
+
+        let grouped_mixed = always(Ltl::And(vec![wf(0, 0), eventually(always(p(2)))]));
+        assert_eq!(branches([&grouped_mixed]), 2);
+        assert!(needs_cycle_conditions(&grouped_mixed));
+
+        let dual_group = eventually(Ltl::Or(vec![eventually(always(p(0))), eventually(always(Ltl::Action(0)))]));
+        assert_eq!(branches([&dual_group]), 1);
+        assert!(needs_cycle_conditions(&dual_group));
+
+        let antecedent_group = Ltl::Or(vec![Ltl::Not(Box::new(grouped_wf)), Ltl::False]);
+        assert_eq!(branches([&antecedent_group]), 1);
+        assert!(needs_cycle_conditions(&antecedent_group));
     }
 }

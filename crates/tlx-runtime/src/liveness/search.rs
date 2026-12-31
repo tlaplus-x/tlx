@@ -68,9 +68,19 @@ pub trait SearchAtoms<S>: Sync {
 /// `early`) that slot's product advancement. Any evaluation error or early
 /// accepting-sink violation stops the search immediately without evaluating
 /// subsequent slots (context `Liveness`).
+enum EarlyState<'a, M: Model> {
+    Off,
+    Active(Box<Mutex<Early<'a, M>>>),
+    /// Constructing the early-sink concrete checker exceeded the startup
+    /// resource limit; propagate explicitly instead of silently skipping
+    /// `next_slot` (which could let a later slot error replace an earlier
+    /// temporal violation).
+    Limit(tlx_live::LiveLimitError),
+}
+
 struct LiveErrors<'a, M: Model> {
     atoms: &'a dyn SearchAtoms<M::State>,
-    early: Option<Mutex<Early<'a, M>>>,
+    early: EarlyState<'a, M>,
     gc: Option<&'a dyn StoreGc<M::State>>,
 }
 
@@ -131,8 +141,15 @@ impl<M: Model> tlx_live::Expand for SlotExpand<'_, '_, '_, M> {
 
 impl<M: Model> LiveErrors<'_, M> {
     fn run_init(&self, s: &M::State, k: u64, mut park: Option<&mut dyn FnMut(&[&M::State], bool) -> bool>) -> Result<(), ModelError> {
+        if let EarlyState::Limit(err) = &self.early {
+            return Err(ModelError::new(err.to_string()).within(ErrorContext::Liveness));
+        }
         let n_slots = self.atoms.slot_count().map_err(|e| e.within(ErrorContext::Liveness))?;
-        let mut early = self.early.as_ref().map(|m| m.lock().unwrap());
+        let mut early = match &self.early {
+            EarlyState::Active(m) => Some(m.lock().unwrap()),
+            EarlyState::Off => None,
+            EarlyState::Limit(_) => unreachable!(),
+        };
         let early_meta = early.as_mut().map(|e| {
             debug_assert_eq!(n_slots, e.checker.slot_count(), "SearchAtoms slots must match ConcreteChecker");
             let fp = e.cx.m.fingerprint(s);
@@ -167,14 +184,19 @@ impl<M: Model> LiveErrors<'_, M> {
         roots: &[&M::State],
         park: &mut dyn FnMut(&[&M::State], bool) -> bool,
     ) -> Result<(), ModelError> {
-        let n_slots = self.atoms.slot_count().map_err(|e| e.within(ErrorContext::Liveness))?;
-        let Some(early_mutex) = &self.early else {
-            for slot in 0..n_slots {
-                retry_store_gc(self.gc, || self.atoms.expand_slot(slot, s, succ, false), |force_drop| park(roots, force_drop))
-                    .map_err(|e| e.within(ErrorContext::Liveness))?;
+        let early_mutex = match &self.early {
+            EarlyState::Limit(err) => return Err(ModelError::new(err.to_string()).within(ErrorContext::Liveness)),
+            EarlyState::Active(m) => m,
+            EarlyState::Off => {
+                let n_slots = self.atoms.slot_count().map_err(|e| e.within(ErrorContext::Liveness))?;
+                for slot in 0..n_slots {
+                    retry_store_gc(self.gc, || self.atoms.expand_slot(slot, s, succ, false), |force_drop| park(roots, force_drop))
+                        .map_err(|e| e.within(ErrorContext::Liveness))?;
+                }
+                return Ok(());
             }
-            return Ok(());
         };
+        let n_slots = self.atoms.slot_count().map_err(|e| e.within(ErrorContext::Liveness))?;
         let mut early = early_mutex.lock().unwrap();
         let Early { cx, checker, pending, fired } = &mut *early;
         debug_assert_eq!(n_slots, checker.slot_count(), "SearchAtoms slots must match ConcreteChecker");
@@ -342,11 +364,30 @@ pub fn find_error<'a, M: Model>(
     early: bool,
     before_search: &dyn Fn(),
 ) -> Option<Found<'a, M>> {
-    let early = early.then(|| {
-        let checker = tlx_live::ConcreteChecker::new(&input.formulas(), &input.fairness);
-        Mutex::new(Early { cx: Concrete::new(m, bits), checker, pending: IdMap::default(), fired: None })
-    });
-    let workers = if early.is_some() { 1 } else { opts.workers };
+    let early = if early {
+        match tlx_live::ConcreteChecker::new_early(&input.formulas(), &input.fairness) {
+            Ok(checker) => EarlyState::Active(Box::new(Mutex::new(Early {
+                cx: Concrete::new(m, bits),
+                checker,
+                pending: IdMap::default(),
+                fired: None,
+            }))),
+            Err(err) => EarlyState::Limit(err),
+        }
+    } else {
+        EarlyState::Off
+    };
+    find_error_with_early(m, atoms, opts, early, before_search)
+}
+
+fn find_error_with_early<'a, M: Model>(
+    m: &'a M,
+    atoms: &'a dyn SearchAtoms<M::State>,
+    opts: &Options,
+    early: EarlyState<'a, M>,
+    before_search: &dyn Fn(),
+) -> Option<Found<'a, M>> {
+    let workers = if matches!(early, EarlyState::Off) { opts.workers } else { 1 };
     let lm = LiveErrors { atoms, early, gc: m.caps().gc };
     let is_live_error = |r: &Report<M::State>| matches!(&r.outcome, Outcome::Error(e) if matches!(e.context, ErrorContext::Liveness));
     before_search();
@@ -361,11 +402,14 @@ pub fn find_error<'a, M: Model>(
     if !is_live_error(&r) {
         return None;
     }
-    let fired = lm.early.and_then(|e| {
-        let Early { mut cx, fired, .. } = e.into_inner().unwrap();
-        cx.enable_gc();
-        fired.map(|(prop, lasso)| Fired { cx, prop, lasso })
-    });
+    let fired = match lm.early {
+        EarlyState::Active(e) => {
+            let Early { mut cx, fired, .. } = (*e).into_inner().unwrap();
+            cx.enable_gc();
+            fired.map(|(prop, lasso)| Fired { cx, prop, lasso })
+        }
+        EarlyState::Off | EarlyState::Limit(_) => None,
+    };
     Some(Found { report: r, fired })
 }
 
@@ -485,7 +529,7 @@ mod tests {
     fn live_errors_retries_atoms_through_park_with_all_roots() {
         let atoms = FirstStoreFullAtoms::new();
         let gc = MockGc { marked_full: AtomicBool::new(false) };
-        let lm = LiveErrors::<TestModel> { atoms: &atoms, early: None, gc: Some(&gc) };
+        let lm = LiveErrors::<TestModel> { atoms: &atoms, early: EarlyState::Off, gc: Some(&gc) };
 
         let parks = std::cell::RefCell::new(Vec::<Vec<u32>>::new());
         let mut park = |roots: &[&u32], _force_drop: bool| {
@@ -508,7 +552,7 @@ mod tests {
     fn live_errors_reports_liveness_store_full_when_park_refuses() {
         let atoms = FirstStoreFullAtoms::new();
         let gc = MockGc { marked_full: AtomicBool::new(false) };
-        let lm = LiveErrors::<TestModel> { atoms: &atoms, early: None, gc: Some(&gc) };
+        let lm = LiveErrors::<TestModel> { atoms: &atoms, early: EarlyState::Off, gc: Some(&gc) };
         let mut park = |_roots: &[&u32], _force_drop: bool| false;
 
         let err = lm.on_init_gc(&5, 0, &mut park).expect_err("park refusal propagates StoreFull");
@@ -632,5 +676,122 @@ mod tests {
             "slot 1 must never run after slot 0 errors: {:?}",
             *atoms_rev.slots_expanded.lock().unwrap()
         );
+    }
+
+    #[test]
+    fn live_errors_early_sink_preserves_large_companion_and_propagates_limit() {
+        use tlx_live::{Fairness, Ltl};
+
+        let ev = |f: Ltl| Ltl::Eventually(Box::new(f));
+        let prop_sink_first =
+            Ltl::Or(vec![Ltl::And(vec![Ltl::State(0), ev(Ltl::State(1))]), Ltl::And(vec![Ltl::Not(Box::new(Ltl::State(0))), Ltl::False])]);
+        // `\E i \in 0..k : (WF(A_i) /\ <>P_i /\ WF(B_i))` with distinct atoms:
+        // negated is `And` of k 3-way `Or([~WF_A, []~P, ~WF_B])` = `3^k` rows, `2^k` slots.
+        let companion = |k: u32| {
+            Ltl::Or(
+                (0..k)
+                    .map(|i| {
+                        let base = 2 + 3 * i;
+                        Ltl::And(vec![
+                            Fairness { strong: false, enabled: base, taken: base }.to_ltl(),
+                            ev(Ltl::State(base + 1)),
+                            Fairness { strong: false, enabled: base + 2, taken: base + 2 }.to_ltl(),
+                        ])
+                    })
+                    .collect(),
+            )
+        };
+
+        struct MultiSlotAtoms {
+            n_slots: usize,
+            slots_expanded: Mutex<Vec<(usize, u32)>>,
+        }
+        impl SearchAtoms<u32> for MultiSlotAtoms {
+            fn slot_count(&self) -> Result<usize, ModelError> {
+                Ok(self.n_slots)
+            }
+            fn init_slot(&self, slot: usize, s: &u32, need_bits: bool) -> Result<Vec<u64>, ModelError> {
+                if slot == 1 && *s > 0 {
+                    return Err(ModelError::new("slot error"));
+                }
+                let b = u64::from(slot == 0 && *s == 1);
+                Ok(if need_bits { vec![b] } else { Vec::new() })
+            }
+            fn expand_slot(&self, slot: usize, s: &u32, succ: &[u32], need_bits: bool) -> Result<SlotExpansion, ModelError> {
+                self.slots_expanded.lock().unwrap().push((slot, *s));
+                let mut tab_bits = Vec::new();
+                for t in succ.iter().chain(std::iter::once(s)) {
+                    if slot == 1 && *t > 0 {
+                        return Err(ModelError::new("slot error"));
+                    }
+                    if need_bits {
+                        tab_bits.push(vec![u64::from(slot == 0 && *t == 1)]);
+                    }
+                }
+                let step_bits = if need_bits { vec![Vec::new(); succ.len() + 1] } else { Vec::new() };
+                Ok(SlotExpansion { state_bits: Vec::new(), step_bits, tab_bits })
+            }
+            fn eval_state_atom(&self, s: &u32, atom: u32) -> Result<bool, ModelError> {
+                match atom {
+                    0 => Ok(*s == 1),
+                    1 => {
+                        if *s > 0 {
+                            Err(ModelError::new("slot error"))
+                        } else {
+                            Ok(false)
+                        }
+                    }
+                    _ => Ok(false),
+                }
+            }
+            fn eval_action_atom(&self, _s: &u32, _t: &u32, _atom: u32) -> Result<bool, ModelError> {
+                Ok(false)
+            }
+        }
+
+        let m = TestModel::new();
+        let opts = Options {
+            workers: 1,
+            check_deadlock: false,
+            fp: if cfg!(miri) { crate::FpConfig::fixed(64) } else { Default::default() },
+            ..Default::default()
+        };
+
+        // 1. Companion with k = 11 (2,050 total slots, `reports_early == true`, valid schedule):
+        //    `ConcreteChecker::new_early` succeeds and slot 0's early sink fires before slot 1.
+        let comp11 = companion(if cfg!(miri) { 4 } else { 11 });
+        let sched = tlx_live::schedule_solution_checks([&prop_sink_first, &comp11], &[]).expect("k=11 schedule succeeds");
+        let props11 = vec![("Prop0".to_string(), prop_sink_first.clone()), ("Prop1".to_string(), comp11.clone())];
+        let alone11 = vec![prop_sink_first.clone(), comp11];
+        let input11 = LiveInput { props: &props11, alone: &alone11, fairness: Vec::new(), concrete: false };
+        assert!(input11.reports_early());
+        let atoms11 = MultiSlotAtoms { n_slots: sched.solutions.len(), slots_expanded: Mutex::new(Vec::new()) };
+        let found11 = find_error(&m, &input11, &m, &atoms11, &opts, true, &|| {}).expect("early sink must fire");
+        assert!(found11.fired.is_some(), "slot 0 must fire early instead of falling back to slot 1 error");
+        assert!(atoms11.slots_expanded.lock().unwrap().iter().all(|&(slot, _)| slot == 0));
+
+        // 2. Over-limit companion (k = 14 -> 3^14 > 1,000,000 rows natively;
+        //    injected `EarlyState::Limit` under Miri to avoid 1M-step interpreter cost):
+        //    `find_error` MUST propagate that limit explicitly and never silently
+        //    disable early checking or reach slot 1's predicate error.
+        let atoms14 = MultiSlotAtoms { n_slots: 2, slots_expanded: Mutex::new(Vec::new()) };
+        let found14 = if cfg!(miri) {
+            find_error_with_early(&m, &atoms14, &opts, EarlyState::Limit(tlx_live::LiveLimitError), &|| {})
+        } else {
+            let comp14 = companion(14);
+            let props14 = vec![("Prop0".to_string(), prop_sink_first.clone()), ("Prop1".to_string(), comp14.clone())];
+            let alone14 = vec![prop_sink_first, comp14];
+            let input14 = LiveInput { props: &props14, alone: &alone14, fairness: Vec::new(), concrete: false };
+            find_error(&m, &input14, &m, &atoms14, &opts, true, &|| {})
+        }
+        .expect("limit must stop search");
+        assert!(found14.fired.is_none());
+        let want_msg = tlx_live::LiveLimitError.to_string();
+        assert!(
+            matches!(&found14.report.outcome, Outcome::Error(e) if matches!(e.context, ErrorContext::Liveness) && e.message == want_msg),
+            "expected explicit LiveLimitError, got {:?}",
+            found14.report.outcome
+        );
+        assert!(atoms14.slots_expanded.lock().unwrap().is_empty(), "must never silently run slot 1 after limit");
     }
 }

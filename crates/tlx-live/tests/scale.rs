@@ -36,14 +36,14 @@ fn large_ring() {
     let t = Instant::now();
     // Jumps can avoid p forever, so []<>p is violated even under WF(A).
     let prop = always(eventually(st(0)));
-    let l = check_lasso(&g, &prop, &[wf(1, 0)]).expect_err("jumps can avoid p");
+    let l = check_lasso(&g, &prop, &[wf(1, 0)]).expect("not exhausted").expect_err("jumps can avoid p");
     assert!(lasso_error(&g, &prop, &[wf(1, 0)], &l).is_none());
     let t1 = t.elapsed();
     // Passing checks explore the whole product.
     let t = Instant::now();
-    assert!(check_lasso(&g, &leads_to(st(1), st(1)), &[wf(1, 0)]).is_ok());
+    assert!(check_lasso(&g, &leads_to(st(1), st(1)), &[wf(1, 0)]).expect("not exhausted").is_ok());
     // Under WF(A) every behavior takes A infinitely often.
-    assert!(check_lasso(&g, &always(eventually(act(0))), &[wf(1, 0)]).is_ok());
+    assert!(check_lasso(&g, &always(eventually(act(0))), &[wf(1, 0)]).expect("not exhausted").is_ok());
     let t2 = t.elapsed();
     eprintln!("{n} states: violation {t1:?}, two passing checks {t2:?}");
 }
@@ -154,7 +154,7 @@ fn waiting_states_are_not_built() {
     // entries), and then until q_i (the commitments): far fewer than n.
     assert!(peak < n as usize, "{peak} product nodes for {n} states");
     // Without fairness the ring may stutter where q_i fails: a violation.
-    let l = tlx_live::check_lasso(&g, &prop, &[]).expect_err("stuttering before q_i");
+    let l = tlx_live::check_lasso(&g, &prop, &[]).expect("not exhausted").expect_err("stuttering before q_i");
     assert!(lasso_error(&g, &prop, &[], &l).is_none());
 }
 
@@ -598,10 +598,12 @@ fn dense_promotion_and_budget_declined_sparse_fallback() {
     }
 
     // Without budget pressure the same sparse part is searched directly: its
-    // reservations are the reachability bitset (`n / 8`) and the SCC arrays
-    // over the graph's node space (`12 * n`), independent of the retained
-    // edges. It reports the same product size as the materialized path (15,500
-    // reachable nodes) and its own valid counterexample.
+    // reservations are the reachability bitset (`n / 8`), the SCC arrays over
+    // the graph's node space (`12 * n`), and—because this part finds a
+    // counterexample—the prefix tree (`8 * n + n / 8`) and cycle-walk `Bfs`
+    // scratch (`(4 + sizeof((u32, usize))) * n`), all independent of the
+    // retained edges. It reports the same product size as the materialized
+    // path (15,500 reachable nodes) and its own valid counterexample.
     let mut direct_peak = 0usize;
     let mut direct_stats = CheckStats::default();
     let direct = check_lasso_csr_stats(
@@ -619,7 +621,8 @@ fn dense_promotion_and_budget_declined_sparse_fallback() {
     .expect_err("same verdict");
     assert_eq!((direct_stats.waiting_states, direct_stats.tableau_states, direct_stats.parts), (0, 2, 2));
     assert_eq!(direct_stats.product_nodes, active);
-    assert_eq!(direct_peak, n * 12, "direct reservations: bitset and SCC arrays only, {direct_peak}");
+    let expected_direct_peak = n * (std::mem::size_of::<u32>() + std::mem::size_of::<(u32, usize)>()).max(12);
+    assert_eq!(direct_peak, expected_direct_peak, "direct reservations: node-sized arrays only, {direct_peak}");
     assert!(!direct.cycle.is_empty());
 }
 

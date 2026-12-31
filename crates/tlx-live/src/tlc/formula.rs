@@ -1,13 +1,20 @@
+mod modal;
+mod pem;
+
 use tlx_base::hash::FxSet;
 
 use super::check_trie::{CheckBudget, LiveLimitError, StateCheckTrie, TrieBuilder, MAX_CHECK_ACTION_BYTES};
 use crate::{Bits, Fairness, Ltl};
+#[cfg(test)]
+pub(super) use pem::solutions;
+pub(super) use pem::{for_each_solution_slot, is_pem, pem_body, solutions_with_budget, Solution};
+pub(crate) use pem::{PemExpr, PemLeaf};
 
 // ---------------------------------------------------------------------------
 // Formulas (TLC's LiveExprNode) and their decomposition.
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) enum F {
+pub(crate) enum F {
     Bool(bool),
     Lit { action: bool, atom: u32, pos: bool },
     And(Vec<F>),
@@ -37,7 +44,7 @@ impl F {
     }
 
     /// Whether this formula contains any action literal (`LiveExprNode.containAction`).
-    pub(super) fn contains_action(&self) -> bool {
+    pub(crate) fn contains_action(&self) -> bool {
         match self {
             F::Lit { action, .. } => *action,
             F::Bool(_) => false,
@@ -64,82 +71,6 @@ impl F {
         }
     }
 
-    /// Negation normal form of `f` (negated if `neg`): TLC's `pushNeg`.
-    pub(super) fn nnf(f: &Ltl, neg: bool) -> F {
-        match f {
-            Ltl::True => F::Bool(!neg),
-            Ltl::False => F::Bool(neg),
-            Ltl::State(a) => F::Lit { action: false, atom: *a, pos: !neg },
-            Ltl::Action(a) => F::Lit { action: true, atom: *a, pos: !neg },
-            Ltl::Not(g) => F::nnf(g, !neg),
-            Ltl::And(gs) => F::junction(!neg, gs.iter().map(|g| F::nnf(g, neg))),
-            Ltl::Or(gs) => F::junction(neg, gs.iter().map(|g| F::nnf(g, neg))),
-            Ltl::Always(g) => {
-                let b = Box::new(F::nnf(g, neg));
-                if neg {
-                    F::Even(b)
-                } else {
-                    F::All(b)
-                }
-            }
-            Ltl::Eventually(g) => {
-                let b = Box::new(F::nnf(g, neg));
-                if neg {
-                    F::All(b)
-                } else {
-                    F::Even(b)
-                }
-            }
-        }
-    }
-
-    /// TLC's `simplify`: flattens and folds boolean constants in `And` / `Or`
-    /// (`LNConj.simplify` / `LNDisj.simplify`, where empty `And` is `TRUE` and
-    /// empty `Or` is `FALSE`) and collapses idempotent `[][]` / `<><>`.
-    pub(super) fn simplify(self) -> F {
-        match self {
-            F::And(xs) => {
-                let mut out = Vec::new();
-                for x in xs {
-                    match x.simplify() {
-                        F::Bool(false) => return F::Bool(false),
-                        F::Bool(true) => {}
-                        y => out.push(y),
-                    }
-                }
-                match out.len() {
-                    0 => F::Bool(true),
-                    1 => out.pop().unwrap(),
-                    _ => F::junction(true, out),
-                }
-            }
-            F::Or(xs) => {
-                let mut out = Vec::new();
-                for x in xs {
-                    match x.simplify() {
-                        F::Bool(true) => return F::Bool(true),
-                        F::Bool(false) => {}
-                        y => out.push(y),
-                    }
-                }
-                match out.len() {
-                    0 => F::Bool(false),
-                    1 => out.pop().unwrap(),
-                    _ => F::junction(false, out),
-                }
-            }
-            F::All(x) => match x.simplify() {
-                F::All(y) => F::All(y),
-                y => F::All(Box::new(y)),
-            },
-            F::Even(x) => match x.simplify() {
-                F::Even(y) => F::Even(y),
-                y => F::Even(Box::new(y)),
-            },
-            f => f,
-        }
-    }
-
     /// Whether this is `[]<>A`.
     fn is_ae(&self) -> bool {
         matches!(self, F::All(x) if matches!(&**x, F::Even(_)))
@@ -156,10 +87,9 @@ impl F {
         }
     }
 
-    /// TLC's `toDNF` (which does not look below temporal operators and
-    /// merges `[]<>A \/ []<>B` into `[]<>(A \/ B)`). Err when a
-    /// conjunction has more disjuncts than TLC's `int` can count
-    /// (`LNConj.toDNF`'s `Math.multiplyExact`).
+    /// TLC's `toDNF` (test-only reference oracle; production uses compact
+    /// `Collapsed` + `PemExpr` without eager `2^k` row materialization).
+    #[cfg(test)]
     fn into_dnf(self) -> Result<F, DnfTooLarge> {
         Ok(match self {
             F::And(xs) => {
@@ -238,33 +168,6 @@ impl F {
     }
 }
 
-/// A possible error model: conditions on a cycle.
-#[derive(Debug, Default)]
-pub(super) struct Pem {
-    /// `[]<>A`, A a state predicate: some state of the cycle satisfies A.
-    pub(super) ae_state: Vec<F>,
-    /// `[]<>A`, A an action: some step of the cycle satisfies A.
-    pub(super) ae_action: Vec<F>,
-    /// `<>[]A`: every step of the cycle satisfies A.
-    pub(super) ea: Vec<F>,
-}
-
-impl Pem {
-    /// No condition on cycles: a disjunct of the negated property that a
-    /// finite behavior (stuttering at its end) can satisfy.
-    pub(super) fn is_empty(&self) -> bool {
-        self.ae_state.is_empty() && self.ae_action.is_empty() && self.ea.is_empty()
-    }
-}
-
-/// TLC's `OrderOfSolution`: a tableau formula (None: no tableau) and the
-/// error models checked with it.
-#[derive(Debug)]
-pub(super) struct Solution {
-    pub(super) tf: Option<F>,
-    pub(super) pems: Vec<Pem>,
-}
-
 fn unwrap_single(mut f: &F) -> &F {
     while let F::And(xs) | F::Or(xs) = f {
         if xs.len() == 1 {
@@ -274,29 +177,6 @@ fn unwrap_single(mut f: &F) -> &F {
         }
     }
     f
-}
-
-/// Extract `(body, is_action_level)` from a simplified top-level PEM leaf
-/// (`<>[]body` or `[]<>body` with `body` free of temporal operators).
-pub(super) fn pem_body(c: &F) -> Option<(&F, bool)> {
-    match unwrap_single(c) {
-        F::Even(x) => match unwrap_single(x) {
-            F::All(y) if y.level() < TEMPORAL_LEVEL => Some((y, y.level() == ACTION_LEVEL)),
-            _ => None,
-        },
-        F::All(x) => match unwrap_single(x) {
-            F::Even(y) if y.level() <= ACTION_LEVEL => Some((y, y.level() == ACTION_LEVEL)),
-            _ => None,
-        },
-        _ => None,
-    }
-}
-
-/// Whether a simplified top-level conjunct `c` is a cycle condition (`<>[]A`
-/// or `[]<>A` with `A` free of temporal operators) rather than a tableau
-/// formula (`solutions`).
-pub(super) fn is_pem(c: &F) -> bool {
-    pem_body(c).is_some()
 }
 
 /// Flatten `Or` children, collect `[]<>A` disjuncts by moving their boxed
@@ -957,7 +837,8 @@ fn negated_simplified(prop: &Ltl, fairness: &[Fairness]) -> F {
 }
 
 /// The disjunctive normal form of the negation of `prop` under `fairness`
-/// (see `solutions`).
+/// (test-only reference oracle).
+#[cfg(test)]
 fn negated_dnf(prop: &Ltl, fairness: &[Fairness]) -> Result<F, DnfTooLarge> {
     negated_simplified(prop, fairness).into_dnf()
 }
@@ -1046,8 +927,32 @@ pub fn check_size(prop: &Ltl, fairness: &[Fairness]) -> Result<(), String> {
     Ok(())
 }
 
-/// Decompose an already-computed DNF formula into `OrderOfSolution`s.
-pub(super) fn solutions_of_dnf(dnf: F) -> Vec<Solution> {
+#[cfg(test)]
+#[derive(Debug, Default)]
+pub(super) struct RefPem {
+    pub(super) ae_state: Vec<F>,
+    pub(super) ae_action: Vec<F>,
+    pub(super) ea: Vec<F>,
+}
+
+#[cfg(test)]
+impl RefPem {
+    pub(super) fn is_empty(&self) -> bool {
+        self.ae_state.is_empty() && self.ae_action.is_empty() && self.ea.is_empty()
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(super) struct RefSolution {
+    pub(super) tf: Option<F>,
+    pub(super) pems: Vec<RefPem>,
+}
+
+/// Decompose an already-computed DNF formula into `OrderOfSolution`s
+/// (test-only reference oracle verified against compact `solutions`).
+#[cfg(test)]
+pub(super) fn solutions_of_dnf(dnf: F) -> Vec<RefSolution> {
     if dnf == F::Bool(false) {
         return Vec::new();
     }
@@ -1055,9 +960,9 @@ pub(super) fn solutions_of_dnf(dnf: F) -> Vec<Solution> {
         F::Or(ds) => ds,
         d => vec![d],
     };
-    let mut sols: Vec<Solution> = Vec::new();
+    let mut sols: Vec<RefSolution> = Vec::new();
     for d in disjuncts {
-        let mut pem = Pem::default();
+        let mut pem = RefPem::default();
         let mut tfs = Vec::new();
         let conjuncts = match d.flatten_single() {
             F::And(cs) => cs,
@@ -1096,18 +1001,14 @@ pub(super) fn solutions_of_dnf(dnf: F) -> Vec<Solution> {
         };
         match sols.iter_mut().find(|s| s.tf == tf) {
             Some(s) => s.pems.push(pem),
-            None => sols.push(Solution { tf, pems: vec![pem] }),
+            None => sols.push(RefSolution { tf, pems: vec![pem] }),
         }
     }
     sols
 }
 
-/// The decomposition of the negation of `prop` under `fairness`
-/// (`Liveness.processLiveness`). As TLC, fairness is part of the formula:
-/// `WF_v(A)` is `[]<>(~ENABLED <<A>>_v \/ <<A>>_v)` (one `[]<>` condition
-/// on steps, `ENABLED` evaluated on their first state),
-/// `SF_v(A)` is `<>[]~ENABLED <<A>>_v \/ []<><<A>>_v`.
-pub(super) fn solutions(prop: &Ltl, fairness: &[Fairness]) -> Vec<Solution> {
+#[cfg(test)]
+pub(super) fn ref_solutions(prop: &Ltl, fairness: &[Fairness]) -> Vec<RefSolution> {
     let dnf = negated_dnf(prop, fairness).expect("the size of the formula is checked by check_size");
     solutions_of_dnf(dnf)
 }
@@ -1132,224 +1033,73 @@ pub(super) fn has_pem_free_accepting_sink(prop: &Ltl) -> bool {
     found
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn al(f: Ltl) -> Ltl {
-        Ltl::Always(Box::new(f))
-    }
-
-    fn not(f: Ltl) -> Ltl {
-        Ltl::Not(Box::new(f))
-    }
-
-    fn wf(en: u32, taken: u32) -> Ltl {
-        Fairness { strong: false, enabled: en, taken }.to_ltl()
-    }
-
-    fn sf(en: u32, taken: u32) -> Ltl {
-        Fairness { strong: true, enabled: en, taken }.to_ltl()
-    }
-
-    #[test]
-    fn boxed_weak_fairness_simplifies_to_tableau_free_pem() {
-        let base = wf(0, 0);
-        let boxed = al(base.clone());
-        let nested = al(boxed.clone());
-        let want_body = F::And(vec![F::Lit { action: false, atom: 0, pos: true }, F::Lit { action: true, atom: 0, pos: false }]);
-        let want_simplified = F::Even(Box::new(F::All(Box::new(want_body.clone()))));
-
-        let want_action_check = CheckExpr::And(vec![CheckExpr::State(0), CheckExpr::Not(Box::new(CheckExpr::Action(0)))]);
-        for prop in [&base, &boxed, &nested] {
-            assert_eq!(F::nnf(prop, true).simplify(), want_simplified);
-            let sols = solutions(prop, &[]);
-            assert_eq!(sols.len(), 1);
-            assert!(sols[0].tf.is_none());
-            assert_eq!(sols[0].pems.len(), 1);
-            assert!(sols[0].pems[0].ae_state.is_empty());
-            assert!(sols[0].pems[0].ae_action.is_empty());
-            assert_eq!(sols[0].pems[0].ea, vec![want_body.clone()]);
-            let checks = schedule_checks([prop], &[]).unwrap();
-            assert!(checks.check_state.is_empty());
-            assert_eq!(checks.check_action, vec![want_action_check.clone()]);
-            assert!(checks.tableau.is_empty());
-            assert!(tableau_initial_checks([prop], &[]).unwrap().is_empty());
-            assert!(!super::super::reports_early(prop, &[]));
-            assert_eq!(referenced_atoms([prop], &[]).unwrap(), (vec![0], vec![0]));
-        }
-
-        // Conjunction of boxed WFs shares one tableau-free solution with two PEMs.
-        let conj = Ltl::And(vec![al(wf(0, 0)), al(wf(1, 1))]);
-        let sols = solutions(&conj, &[]);
-        assert_eq!(sols.len(), 1);
-        assert!(sols[0].tf.is_none());
-        assert_eq!(sols[0].pems.len(), 2);
-        let conj_checks = schedule_checks([&conj], &[]).unwrap();
-        assert!(conj_checks.check_state.is_empty());
-        assert_eq!(
-            conj_checks.check_action,
-            vec![want_action_check.clone(), CheckExpr::And(vec![CheckExpr::State(1), CheckExpr::Not(Box::new(CheckExpr::Action(1)))]),]
-        );
-        assert!(conj_checks.tableau.is_empty());
-        assert!(tableau_initial_checks([&conj], &[]).unwrap().is_empty());
-
-        // Implication `P => [](WF)` keeps only `P` in the tableau, not `WF`'s ENABLED atom.
-        let guarded = Ltl::Or(vec![not(Ltl::State(2)), al(wf(0, 0))]);
-        let sols = solutions(&guarded, &[]);
-        assert_eq!(sols.len(), 1);
-        assert_eq!(sols[0].tf, Some(F::Lit { action: false, atom: 2, pos: true }));
-        assert_eq!(sols[0].pems.len(), 1);
-        assert_eq!(sols[0].pems[0].ea, vec![want_body]);
-        let guarded_checks = schedule_checks([&guarded], &[]).unwrap();
-        assert!(guarded_checks.check_state.is_empty());
-        assert_eq!(guarded_checks.check_action, vec![want_action_check]);
-        assert_eq!(guarded_checks.tableau, StateCheckTrie::from_particles([[(2, true)]]));
-        assert_eq!(tableau_initial_checks([&guarded], &[]).unwrap(), StateCheckTrie::from_particles([[(2, true)]]));
-
-        // Boxed SF still produces a tableau containing `en`.
-        let boxed_sf = al(sf(0, 0));
-        let sf_sols = solutions(&boxed_sf, &[]);
-        assert_eq!(sf_sols.len(), 1);
-        assert!(sf_sols[0].tf.is_some());
-        let sf_checks = schedule_checks([&boxed_sf], &[]).unwrap();
-        assert!(sf_checks.check_state.is_empty());
-        assert_eq!(sf_checks.tableau, StateCheckTrie::from_particles([[(0, true)]]));
-        assert!(!tableau_initial_checks([&boxed_sf], &[]).unwrap().is_empty());
-    }
-
-    #[test]
-    fn schedule_checks_distinguishes_guarded_box_from_beta_eventually_box() {
-        let al = |f: Ltl| Ltl::Always(Box::new(f));
-        let ev = |f: Ltl| Ltl::Eventually(Box::new(f));
-        let leads_to = |a: Ltl, b: Ltl| al(Ltl::Or(vec![not(a), ev(b)]));
-        let b = Ltl::State(0);
-        let q = Ltl::State(1);
-
-        // `[]b ~> Q`: every particle containing `~Q` checks `(b, true)` first.
-        let box_leads = leads_to(al(b.clone()), q.clone());
-        let checks = schedule_checks([&box_leads], &[]).unwrap();
-        assert!(checks.check_state.is_empty());
-        assert_eq!(checks.tableau, StateCheckTrie::from_particles([[(0, true), (1, false)]]));
-
-        // `[]b => <>Q`: same ordered particle `[(b, true), (Q, false)]`.
-        let box_imp_ev = Ltl::Or(vec![not(al(b.clone())), ev(q.clone())]);
-        let imp_checks = schedule_checks([&box_imp_ev], &[]).unwrap();
-        assert!(imp_checks.check_state.is_empty());
-        assert_eq!(imp_checks.tableau, StateCheckTrie::from_particles([[(0, true), (1, false)]]));
-
-        // `<>[]b ~> Q`: beta expansion of `<>[]b` creates a particle `[(Q, false)]`
-        // unguarded by `b`, so `Q` MUST be evaluated even when `b = FALSE`.
-        let ev_box_leads = leads_to(ev(al(b.clone())), q.clone());
-        let ev_checks = schedule_checks([&ev_box_leads], &[]).unwrap();
-        assert!(ev_checks.check_state.is_empty());
-        let mut seen = Vec::new();
-        ev_checks
-            .tableau
-            .eval(|atom, pos| -> Result<bool, ()> {
-                seen.push((atom, pos));
-                Ok(false)
-            })
-            .unwrap();
-        assert!(seen.contains(&(1, false)), "Q must be evaluated when b=FALSE: {seen:?}");
-
-        // `[]<>b => []<>Q`: pure PEM (`[]<>b /\ <>[]~Q`), both atoms in `check_state`.
-        let pem_imp = Ltl::Or(vec![not(al(ev(b))), al(ev(q))]);
-        let pem_checks = schedule_checks([&pem_imp], &[]).unwrap();
-        assert_eq!(pem_checks.check_state, vec![CheckExpr::State(0), CheckExpr::Not(Box::new(CheckExpr::State(1)))]);
-        assert!(pem_checks.check_action.is_empty());
-        assert!(pem_checks.tableau.is_empty());
-    }
-
-    #[test]
-    fn check_expr_collect_guard_actions_keeps_tail_atoms_maskable() {
-        let collect = |expr: &CheckExpr| {
-            let mut out = Vec::new();
-            expr.collect_guard_actions(&mut out);
-            out
-        };
-        let not_expr = |e: CheckExpr| CheckExpr::Not(Box::new(e));
-
-        // Standalone action literals and WF / ~WF keep their action atom in tail position.
-        assert!(collect(&CheckExpr::Action(0)).is_empty());
-        assert!(collect(&not_expr(CheckExpr::Action(0))).is_empty());
-        assert!(collect(&CheckExpr::Or(vec![not_expr(CheckExpr::State(0)), CheckExpr::Action(0)])).is_empty());
-        assert!(collect(&CheckExpr::And(vec![CheckExpr::State(0), not_expr(CheckExpr::Action(0))])).is_empty());
-
-        // Non-tail action atoms in disjunctions, tableau particles, nested junctions, and negations are guards.
-        assert_eq!(collect(&CheckExpr::Or(vec![CheckExpr::Action(0), CheckExpr::Action(1)])), vec![0]);
-        assert_eq!(collect(&CheckExpr::And(vec![CheckExpr::State(0), CheckExpr::Action(1), CheckExpr::Action(2)])), vec![1]);
-        assert_eq!(
-            collect(&CheckExpr::Or(vec![CheckExpr::And(vec![CheckExpr::State(0), CheckExpr::Action(1)]), CheckExpr::Action(2),])),
-            vec![1]
-        );
-        assert_eq!(collect(&CheckExpr::And(vec![not_expr(CheckExpr::Action(3)), CheckExpr::State(0)])), vec![3]);
-    }
-
-    #[test]
-    fn empty_junction_simplification_and_schedule_checks() {
-        assert_eq!(F::And(vec![]).simplify(), F::Bool(true));
-        assert_eq!(F::Or(vec![]).simplify(), F::Bool(false));
-        assert_eq!(F::nnf(&Ltl::Or(vec![]), false).simplify(), F::Bool(false));
-        assert_eq!(F::nnf(&Ltl::And(vec![]), true).simplify(), F::Bool(false));
-        assert_eq!(F::nnf(&Ltl::And(vec![]), false).simplify(), F::Bool(true));
-        assert_eq!(F::nnf(&Ltl::Or(vec![]), true).simplify(), F::Bool(true));
-
-        // `(\E q \in {} : ...) ~> Q` with an empty disjunction on the LHS must
-        // simplify its negated property to `<>FALSE`, pruning `Q` completely.
-        let prop = al(Ltl::Or(vec![not(Ltl::Or(vec![])), Ltl::Eventually(Box::new(Ltl::State(0)))]));
-        let checks = schedule_checks([&prop], &[]).unwrap();
-        assert!(checks.referenced_states.is_empty());
-        assert!(checks.referenced_actions.is_empty());
-        assert!(checks.check_state.is_empty());
-        assert!(checks.check_action.is_empty());
-        assert!(checks.tableau.is_empty());
-    }
-
-    #[test]
-    fn check_size_rejects_non_pem_action_forms_and_keeps_pems_and_tautologies() {
-        let ev = |f: Ltl| Ltl::Eventually(Box::new(f));
-        let leads_to = |a: Ltl, b: Ltl| al(Ltl::Or(vec![not(a), ev(b)]));
-        let p = Ltl::State(0);
-        let a = Ltl::Action(0);
-
-        // Invalid non-PEM action forms (rejected with TLC's exact classifyExpr error).
-        let invalid = [
-            ("ev_act", ev(a.clone())),
-            ("box_box_act", al(al(a.clone()))),
-            ("sf_leadsto", leads_to(sf(0, 0), p.clone())),
-            ("wf_leadsto", leads_to(wf(0, 0), p.clone())),
-            ("ev_sf", ev(sf(0, 0))),
-            ("box_sf", al(sf(0, 0))),
-            ("ev_box_act_and_ev_p", ev(Ltl::And(vec![al(a.clone()), ev(p.clone())]))),
-            ("ae_p_and_ev_act", al(ev(Ltl::And(vec![p.clone(), ev(a.clone())])))),
-            // Negated `~([]<>A \/ []<>[]P)` merges into `[]<>(A \/ []P)` in `merge_ae_or`.
-            ("merged_ae_act_and_temp", not(Ltl::Or(vec![al(ev(a.clone())), al(ev(al(p.clone())))]))),
-        ];
-        for (name, prop) in invalid {
-            let err = check_size(&prop, &[]).expect_err(&format!("{name} must be rejected"));
-            assert_eq!(err, WRONG_ACTION_FORM_ERR, "{name}");
-        }
-
-        // Valid PEM action forms and tautologies pass `check_size`.
-        let valid = [
-            ("ae_act", al(ev(a.clone()))),
-            ("ea_act", ev(al(a.clone()))),
-            ("wf", wf(0, 0)),
-            ("box_wf", al(wf(0, 0))),
-            ("sf", sf(0, 0)),
-            ("ae_act_or_ae_p", Ltl::Or(vec![al(ev(a.clone())), al(ev(p.clone()))])),
-            ("ae_act_or_ae_box_p", Ltl::Or(vec![al(ev(a.clone())), al(ev(al(p.clone())))])),
-            ("taut_false_imp", Ltl::Or(vec![not(Ltl::False), ev(a.clone())])),
-            ("taut_true_or", Ltl::Or(vec![Ltl::True, ev(a.clone())])),
-        ];
-        for (name, prop) in valid {
-            assert!(check_size(&prop, &[]).is_ok(), "{name} must pass check_size");
-        }
-
-        // DNF size overflow runs before action-form validation without materializing DNF.
-        let huge_sf: Vec<Fairness> = (0..32).map(|i| Fairness { strong: true, enabled: i, taken: i }).collect();
-        let err = check_size(&ev(a), &huge_sf).expect_err("DNF overflow must be rejected");
-        assert!(err.contains("disjunctive normal form"), "unexpected error: {err}");
+fn has_all(f: &F) -> bool {
+    match f {
+        F::All(_) => true,
+        F::Even(x) => has_all(x),
+        F::And(xs) | F::Or(xs) => xs.iter().any(has_all),
+        F::Bool(_) | F::Lit { .. } => false,
     }
 }
+
+fn box_in_promise(f: &F) -> bool {
+    match f {
+        F::Even(x) => has_all(x) || box_in_promise(x),
+        F::All(x) => box_in_promise(x),
+        F::And(xs) | F::Or(xs) => xs.iter().any(box_in_promise),
+        F::Bool(_) | F::Lit { .. } => false,
+    }
+}
+
+fn spine_has_cycle_condition(f: &F) -> bool {
+    match f {
+        F::And(xs) | F::Or(xs) => xs.iter().any(spine_has_cycle_condition),
+        c => is_pem(c) || box_in_promise(c),
+    }
+}
+
+/// Negate `prop` into NNF and apply the shared boolean, idempotent, and
+/// targeted distributive modal simplification (`F::simplify`).
+pub(crate) fn simplify_negated(prop: &Ltl) -> F {
+    F::nnf(prop, true).simplify()
+}
+
+/// Whether checking `prop` takes cycle conditions (a top-level PEM `[]<>P` /
+/// `<>[]P` or a `<>` promise containing a `[]` after [`F::simplify`]), matching
+/// TLC's `!OrderOfSolution.hasEmptyPEMAndBoxFreePromises` stuttering warning.
+pub(crate) fn has_cycle_conditions(prop: &Ltl) -> bool {
+    let g = F::nnf(prop, true).simplify();
+    if matches!(g, F::Bool(_)) {
+        return false;
+    }
+    spine_has_cycle_condition(&g)
+}
+
+/// Count TLC's distinct `OrderOfSolution` branches for `props` without
+/// materializing DNF, sharing the same [`F::simplify`] and `merge_ae_or`
+/// normalization used by `check_size`, `schedule_checks`, and `solutions`.
+pub(crate) fn count_branches<'a>(props: impl IntoIterator<Item = &'a Ltl>) -> usize {
+    let g = F::junction(false, props.into_iter().map(|p| F::nnf(p, true))).simplify();
+    if matches!(g, F::Bool(_)) {
+        return 1;
+    }
+    let h = fold_tableau_pems(merge_ae_or(g));
+    if h == F::Bool(true) {
+        return 1;
+    }
+    let mut tableaux: std::collections::HashSet<Vec<&F>> = std::collections::HashSet::new();
+    crate::normal::each_cartesian_row(&h, classify_f, &mut |row| {
+        let key: Vec<&F> = row.iter().copied().filter(|c| !matches!(c, F::Bool(true))).collect();
+        tableaux.insert(key);
+        true
+    });
+    tableaux.len().max(1)
+}
+
+#[cfg(test)]
+pub(crate) fn solutions_count_ref(prop: &Ltl) -> usize {
+    ref_solutions(prop, &[]).len().max(1)
+}
+
+#[cfg(test)]
+mod tests;

@@ -581,3 +581,554 @@ Prop == ~([]<>(x >= 0) \\/ WF_Bad(TRUE))
         assert!(text.contains("Temporal property Prop was violated"), "sim_viol [{mode}]:\n{text}");
     }
 }
+
+const DISTRIB_MODES: &[(&str, &[&str], &[(&str, &str)])] = &[
+    ("-tlc -interp", &["-tlc", "-interp", "-workers", "1", "-deadlock"], &[]),
+    (
+        "-tlc -compile (c)",
+        &["-tlc", "-compile", "-workers", "1", "-deadlock"],
+        &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1"), ("TLX_PRERUN_REUSE", "0")],
+    ),
+    ("-tlc -compile (jit)", &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[("TLX_JIT", "only"), ("TLX_PRERUN_REUSE", "0")]),
+    ("-tlc -compile (closure)", &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[("TLX_NO_NATIVE", "1"), ("TLX_PRERUN_REUSE", "0")]),
+    ("-tlc -compile (paranoid)", &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[("TLX_PARANOID", "1")]),
+    ("default -interp", &["-interp", "-workers", "1", "-deadlock"], &[]),
+    ("default -compile", &["-compile", "-workers", "1", "-deadlock"], &[]),
+    ("default -compile (paranoid)", &["-compile", "-workers", "1", "-deadlock"], &[("TLX_PARANOID", "1")]),
+];
+
+fn assert_distrib_case(tag: &str, name: &str, tla: &str, cfg: &str, want_code: i32, needles: &[&str], tlc_needles: &[&str]) {
+    let dir = write_spec(&format!("dist-{tag}"), name, tla, cfg);
+    for &(mode, args, env) in DISTRIB_MODES {
+        let (code, text) = run(dir.path(), name, args, env);
+        assert_eq!(code, want_code, "{tag} [{mode}]: exit {code} != {want_code}\n{text}");
+        for needle in needles {
+            assert!(text.contains(needle), "{tag} [{mode}]: missing {needle:?}\n{text}");
+        }
+        if args.contains(&"-tlc") {
+            for needle in tlc_needles {
+                assert!(text.contains(needle), "{tag} [{mode}]: missing -tlc needle {needle:?}\n{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn distributive_temporal_groups_match_distributed_controls() {
+    let toggle_spec = |prop: &str| {
+        format!(
+            "---- MODULE BoxFairConj ----\n\
+             EXTENDS Integers\n\
+             VARIABLE x\n\
+             Next == x' = 1 - x\n\
+             Spec == x = 0 /\\ [][Next]_x /\\ WF_x(Next)\n\
+             Prop == {prop}\n\
+             ====\n"
+        )
+    };
+    let toggle_cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    let ok = &["Model checking completed. No error has been found."];
+    let counts_3_2_2 =
+        &["1 branches.", "3 states generated, 2 distinct states found", "The depth of the complete state graph search is 2."];
+
+    // Exact tlc-023 repro pair, quantified WF, dual <> over \/, helper/LET/nested wrappers, and <><<Next>>_x pair.
+    let toggle_pass: &[(&str, &str)] = &[
+        ("wf_pair_grouped", "[](WF_x(Next) /\\ WF_x(Next))"),
+        ("wf_pair_dist", "[]WF_x(Next) /\\ []WF_x(Next)"),
+        ("wf_quant_3_grouped", "[](\\A q \\in {1, 2, 3} : WF_x(Next))"),
+        ("wf_quant_3_dist", "\\A q \\in {1, 2, 3} : []WF_x(Next)"),
+        ("wf_nested_box_grouped", "[]([](WF_x(Next) /\\ WF_x(Next)) /\\ WF_x(Next))"),
+        ("wf_let_grouped", "LET F == WF_x(Next) IN [](F /\\ F)"),
+        ("ae_angle_pair_grouped", "[]([]<><<Next>>_x /\\ []<><<Next>>_x)"),
+        ("ev_angle_pair_grouped", "[](<><<Next>>_x /\\ <><<Next>>_x)"),
+        ("dual_ea_grouped", "<>(<>[](x \\in {0, 1}) \\/ <>[][Next]_x)"),
+        ("dual_ea_dist", "<>(<>[](x \\in {0, 1})) \\/ <>(<>[][Next]_x)"),
+    ];
+    for &(tag, prop) in toggle_pass {
+        assert_distrib_case(tag, "BoxFairConj", &toggle_spec(prop), toggle_cfg, EXIT_OK, ok, counts_3_2_2);
+    }
+
+    // Distinct actions (2-way and 3-way) plus higher-order operator wrapper perturbation.
+    let three_act_tla = |prop: &str| {
+        format!(
+            "---- MODULE ThreeAct ----\n\
+             EXTENDS Integers\n\
+             VARIABLE x\n\
+             A == x = 0 /\\ x' = 1\n\
+             B == x = 1 /\\ x' = 2\n\
+             C == x = 2 /\\ x' = 0\n\
+             Next == A \\/ B \\/ C\n\
+             Spec == x = 0 /\\ [][Next]_x /\\ WF_x(A) /\\ WF_x(B) /\\ WF_x(C)\n\
+             Pair(F(_), G(_)) == [](F(0) /\\ G(0))\n\
+             WFA(k) == WF_x(A)\n\
+             WFB(k) == WF_x(B)\n\
+             Prop == {prop}\n\
+             ====\n"
+        )
+    };
+    let counts_4_3_3 =
+        &["1 branches.", "4 states generated, 3 distinct states found", "The depth of the complete state graph search is 3."];
+    for &(tag, prop) in &[
+        ("distinct_2_grouped", "[](WF_x(A) /\\ WF_x(B))"),
+        ("distinct_2_dist", "[]WF_x(A) /\\ []WF_x(B)"),
+        ("distinct_2_ho_helper", "Pair(WFA, WFB)"),
+        ("distinct_3_grouped", "[](WF_x(A) /\\ WF_x(B) /\\ WF_x(C))"),
+        ("distinct_3_dist", "[]WF_x(A) /\\ []WF_x(B) /\\ []WF_x(C)"),
+        ("distinct_3_nested", "[](WF_x(A) /\\ (WF_x(B) /\\ WF_x(C)))"),
+    ] {
+        assert_distrib_case(tag, "ThreeAct", &three_act_tla(prop), toggle_cfg, EXIT_OK, ok, counts_4_3_3);
+    }
+
+    // Grouped WF in SPECIFICATION temporal assumptions (All(And) path).
+    let spec_group_tla = "\
+---- MODULE SpecGroup ----
+EXTENDS Integers
+VARIABLE x
+A == x = 0 /\\ x' = 1
+B == x = 1 /\\ x' = 0
+Next == A \\/ B
+Spec == x = 0 /\\ [][Next]_x /\\ [](WF_x(A) /\\ WF_x(B))
+Prop == []<>(x = 1)
+====
+";
+    assert_distrib_case("spec_grouped_wf", "SpecGroup", spec_group_tla, toggle_cfg, EXIT_OK, ok, counts_3_2_2);
+
+    // Passing mixed WF/state case `[](WF_x(Next) /\ (x \in {0, 1}))` (temporal: 2 branches).
+    assert_distrib_case(
+        "mixed_wf_state_ok",
+        "BoxFairConj",
+        &toggle_spec("[](WF_x(Next) /\\ (x \\in {0, 1}))"),
+        toggle_cfg,
+        EXIT_OK,
+        ok,
+        &["2 branches.", "3 states generated, 2 distinct states found", "The depth of the complete state graph search is 2."],
+    );
+}
+
+#[test]
+fn distributive_temporal_groups_mixed_safety_and_false_conjuncts() {
+    let toggle_cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+
+    // 1. Grouped mixed WF/state violation `[](WF_x(Next) /\ (x = 0))` reports a real TEMPORAL
+    //    violation (exit 13, reaching `x = 1`), whereas distributed `[]WF_x(Next) /\ [](x = 0)`
+    //    splits `[](x = 0)` into a SAFETY invariant violation on State 2 (exit 12, 2/2/2).
+    let mixed_grouped_tla = "\
+---- MODULE MixedViol ----
+EXTENDS Integers
+VARIABLE x
+Next == x' = 1 - x
+Spec == x = 0 /\\ [][Next]_x /\\ WF_x(Next)
+Prop == [](WF_x(Next) /\\ (x = 0))
+====
+";
+    assert_distrib_case(
+        "mixed_wf_state_viol_grouped",
+        "MixedViol",
+        mixed_grouped_tla,
+        toggle_cfg,
+        EXIT_TEMPORAL,
+        &["Temporal property Prop was violated.", "x = 1"],
+        &["2 branches.", "3 states generated, 2 distinct states found", "The depth of the complete state graph search is 2."],
+    );
+
+    let mixed_dist_tla = "\
+---- MODULE MixedDist ----
+EXTENDS Integers
+VARIABLE x
+Next == x' = 1 - x
+Spec == x = 0 /\\ [][Next]_x /\\ WF_x(Next)
+Prop == []WF_x(Next) /\\ [](x = 0)
+====
+";
+    assert_distrib_case(
+        "mixed_wf_state_viol_dist_safety",
+        "MixedDist",
+        mixed_dist_tla,
+        toggle_cfg,
+        EXIT_INVARIANT,
+        &["Invariant ", "is violated.", "x = 1"],
+        &["1 branches.", "2 states generated, 2 distinct states found", "The depth of the complete state graph search is 2."],
+    );
+
+    // 2. False conjuncts: constant FALSE (`[](WF /\ FALSE)`) and unsatisfied second WF conjunct.
+    let false_const_tla = "\
+---- MODULE FalseConst ----
+EXTENDS Integers
+VARIABLE x
+Next == x' = 1 - x
+Spec == x = 0 /\\ [][Next]_x /\\ WF_x(Next)
+Prop == [](WF_x(Next) /\\ FALSE)
+====
+";
+    assert_distrib_case(
+        "wf_and_false_const",
+        "FalseConst",
+        false_const_tla,
+        toggle_cfg,
+        EXIT_TEMPORAL,
+        &["Temporal property Prop was violated."],
+        &["1 branches.", "3 states generated, 2 distinct states found", "The depth of the complete state graph search is 2."],
+    );
+
+    let unfair_second_tla = "\
+---- MODULE UnfairSecond ----
+EXTENDS Integers
+VARIABLE x
+A == x = 0 /\\ x' = 1
+B == x = 1 /\\ x' = 0
+Next == A \\/ B
+Spec == x = 0 /\\ [][Next]_x /\\ WF_x(A)
+Prop == [](WF_x(A) /\\ WF_x(B))
+====
+";
+    assert_distrib_case(
+        "wf_unfair_second_conjunct",
+        "UnfairSecond",
+        unfair_second_tla,
+        toggle_cfg,
+        EXIT_TEMPORAL,
+        &["Temporal property Prop was violated.", "x = 1", "Stuttering"],
+        &["1 branches.", "3 states generated, 2 distinct states found", "The depth of the complete state graph search is 2."],
+    );
+}
+
+#[test]
+fn distributive_temporal_groups_stuttering_dual_and_antecedent_violations() {
+    let toggle_cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+
+    // 1. Omitted fairness with stuttering counterexample (both Even(Or) and All(And) groups).
+    let no_fair_wf_tla = "\
+---- MODULE NoFairWf ----
+EXTENDS Integers
+VARIABLE x
+Next == x' = 1 - x
+Spec == x = 0 /\\ [][Next]_x
+Prop == [](WF_x(Next) /\\ WF_x(Next))
+====
+";
+    assert_distrib_case(
+        "omitted_fairness_grouped_wf",
+        "NoFairWf",
+        no_fair_wf_tla,
+        toggle_cfg,
+        EXIT_TEMPORAL,
+        &["Temporal property Prop was violated.", "Stuttering", "fairness constraint"],
+        &["1 branches.", "3 states generated, 2 distinct states found", "The depth of the complete state graph search is 2."],
+    );
+
+    let no_fair_antecedent_tla = "\
+---- MODULE NoFairAntecedent ----
+EXTENDS Integers
+VARIABLE x
+Next == x < 1 /\\ x' = 1
+Spec == x = 0 /\\ [][Next]_x
+Prop == [](WF_x(FALSE) /\\ WF_x(FALSE)) => FALSE
+====
+";
+    assert_distrib_case(
+        "omitted_fairness_antecedent_all_and_group",
+        "NoFairAntecedent",
+        no_fair_antecedent_tla,
+        toggle_cfg,
+        EXIT_TEMPORAL,
+        &["Temporal property Prop was violated.", "Stuttering", "fairness constraint"],
+        &["1 branches.", "2 states generated, 2 distinct states found", "The depth of the complete state graph search is 2."],
+    );
+
+    let dual_viol_tla = "\
+---- MODULE DualViol ----
+EXTENDS Integers
+VARIABLE x
+Next == x' = 1 - x
+Spec == x = 0 /\\ [][Next]_x /\\ WF_x(Next)
+Prop == <>(<>[](x = 99) \\/ <>[][FALSE]_x)
+====
+";
+    assert_distrib_case(
+        "dual_group_violated_fair_cycle",
+        "DualViol",
+        dual_viol_tla,
+        toggle_cfg,
+        EXIT_TEMPORAL,
+        &["Temporal property Prop was violated.", "Back to state"],
+        &["1 branches.", "3 states generated, 2 distinct states found", "The depth of the complete state graph search is 2."],
+    );
+
+    // 4. Grouped antecedent `[](WF /\ WF) => FALSE` (All(And) negation path) violates with genuine lasso.
+    let imp_false_tla = "\
+---- MODULE ImpFalse ----
+EXTENDS Integers
+VARIABLE x
+Next == x' = 1 - x
+Spec == x = 0 /\\ [][Next]_x /\\ WF_x(Next)
+Prop == [](WF_x(Next) /\\ WF_x(Next)) => FALSE
+====
+";
+    assert_distrib_case(
+        "grouped_wf_implies_false",
+        "ImpFalse",
+        imp_false_tla,
+        toggle_cfg,
+        EXIT_TEMPORAL,
+        &["Temporal property Prop was violated.", "Back to state"],
+        &["1 branches.", "3 states generated, 2 distinct states found", "The depth of the complete state graph search is 2."],
+    );
+}
+
+#[test]
+fn distributive_temporal_groups_partial_predicates_precedence_and_rejections() {
+    // 1. Reachable state-dependent partial predicate inside grouped mixed WF/state reports eval error at x = 1.
+    let partial_state_tla = "\
+---- MODULE PartialState ----
+EXTENDS Integers
+VARIABLE x
+Next == x' = 1 - x
+Spec == x = 0 /\\ [][Next]_x /\\ WF_x(Next)
+Prop == [](WF_x(Next) /\\ (IF x = 1 THEN (1 \\div (x - 1) = 0) ELSE TRUE))
+====
+";
+    assert_distrib_case(
+        "reachable_partial_state_pred",
+        "PartialState",
+        partial_state_tla,
+        "SPECIFICATION Spec\nPROPERTY Prop\n",
+        EXIT_EVAL,
+        &["\\div is 0"],
+        &["2 branches.", "2 states generated, 2 distinct states found"],
+    );
+
+    // 2. Safety precedence + reachable partial WF predicate + disabled WF short-circuiting + operand error order.
+    let wf_partial_tla = "\
+---- MODULE PartialWf ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+InvFail == x # 0
+InvOk == TRUE
+Bad == Head(<<>>)
+PropCase == [](WF_x(Next) /\\ WF_x(CASE FALSE -> TRUE))
+PropDisabled == [](WF_Bad(FALSE) /\\ WF_x(Next))
+PropDivFirst == [](WF_x(1 \\div 0 = 0) /\\ WF_x(CASE FALSE -> TRUE))
+PropCaseFirst == [](WF_x(CASE FALSE -> TRUE) /\\ WF_x(1 \\div 0 = 0))
+====
+";
+    assert_distrib_case(
+        "grouped_wf_safety_precedence",
+        "PartialWf",
+        wf_partial_tla,
+        "INIT Init\nNEXT Next\nINVARIANT InvFail\nPROPERTY PropCase\n",
+        EXIT_INVARIANT,
+        &["Invariant InvFail is violated"],
+        &["1 branches."],
+    );
+    assert_distrib_case(
+        "grouped_wf_partial_case_error",
+        "PartialWf",
+        wf_partial_tla,
+        "INIT Init\nNEXT Next\nINVARIANT InvOk\nPROPERTY PropCase\n",
+        EXIT_EVAL,
+        &["CASE"],
+        &["1 branches."],
+    );
+    assert_distrib_case(
+        "grouped_wf_disabled_short_circuit",
+        "PartialWf",
+        wf_partial_tla,
+        "INIT Init\nNEXT Next\nPROPERTY PropDisabled\n",
+        EXIT_OK,
+        &["Model checking completed. No error has been found."],
+        &["1 branches."],
+    );
+    assert_distrib_case(
+        "grouped_wf_error_order_div_first",
+        "PartialWf",
+        wf_partial_tla,
+        "INIT Init\nNEXT Next\nPROPERTY PropDivFirst\n",
+        EXIT_EVAL,
+        &["\\div is 0"],
+        &["1 branches."],
+    );
+    assert_distrib_case(
+        "grouped_wf_error_order_case_first",
+        "PartialWf",
+        wf_partial_tla,
+        "INIT Init\nNEXT Next\nPROPERTY PropCaseFirst\n",
+        EXIT_EVAL,
+        &["CASE"],
+        &["1 branches."],
+    );
+
+    // 3. Invalid non-distributive and unsupported grouped forms stay rejected at startup (exit 75).
+    let wrong_action = "Temporal formulas containing actions must be of forms <>[]A or []<>A.";
+    for &(tag, prop) in &[
+        ("reject_box_or_wf", "[](WF_x(Next) \\/ WF_x(Next))"),
+        ("reject_ev_or_wf", "<>(WF_x(Next) \\/ WF_x(Next))"),
+        ("reject_ev_and_ea", "<>(<>[](x \\in {0, 1}) /\\ <>[][Next]_x)"),
+        ("reject_box_wf_and_sf", "[](WF_x(Next) /\\ SF_x(Next))"),
+        ("reject_box_wf_and_box_act", "[](WF_x(Next) /\\ [][Next]_x)"),
+    ] {
+        let tla = format!(
+            "---- MODULE BadGroup ----\n\
+             EXTENDS Integers\n\
+             VARIABLE x\n\
+             Next == x' = 1 - x\n\
+             Inv == x # 0\n\
+             Spec == x = 0 /\\ [][Next]_x /\\ WF_x(Next)\n\
+             Prop == {prop}\n\
+             ====\n"
+        );
+        assert_distrib_case(tag, "BadGroup", &tla, "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n", 75, &[wrong_action], &[]);
+    }
+}
+
+#[test]
+fn distributive_temporal_groups_view_symmetry_and_simulate() {
+    // VIEW, SYMMETRY, and -simulate (`ConcreteChecker` and `check_trace` paths).
+    let view_tla = "\
+---- MODULE ViewGroup ----
+EXTENDS Integers
+VARIABLES x, y
+Next == x' = 1 - x /\\ y' = y
+View == x
+Spec == x = 0 /\\ y = 0 /\\ [][Next]_<<x, y>> /\\ WF_<<x, y>>(Next)
+Prop == [](WF_<<x, y>>(Next) /\\ WF_<<x, y>>(Next))
+PropDual == <>(<>[](x \\in {0, 1}) \\/ <>[][Next]_<<x, y>>)
+====
+";
+    assert_distrib_case(
+        "view_grouped_wf_and_dual",
+        "ViewGroup",
+        view_tla,
+        "SPECIFICATION Spec\nVIEW View\nPROPERTY Prop\nPROPERTY PropDual\n",
+        EXIT_OK,
+        &["Model checking completed. No error has been found."],
+        &["1 branches."],
+    );
+
+    let sym_tla = "\
+---- MODULE SymGroup ----
+EXTENDS Integers, TLC
+CONSTANTS a, b
+VARIABLES p, x
+Sym == Permutations({a, b})
+Next == (p = a /\\ p' = b /\\ x' = 1) \\/ (p = b /\\ p' = a /\\ x' = 0)
+Spec == p = a /\\ x = 0 /\\ [][Next]_<<p, x>> /\\ WF_<<p, x>>(Next)
+Prop == [](WF_<<p, x>>(Next) /\\ WF_<<p, x>>(Next))
+====
+";
+    assert_distrib_case(
+        "sym_grouped_wf",
+        "SymGroup",
+        sym_tla,
+        "CONSTANTS a = a b = b\nSPECIFICATION Spec\nSYMMETRY Sym\nPROPERTY Prop\n",
+        EXIT_OK,
+        &["Model checking completed. No error has been found."],
+        &["1 branches."],
+    );
+
+    let sim_dir = write_spec(
+        "dist-sim",
+        "SimGroup",
+        "---- MODULE SimGroup ----\nEXTENDS Integers\nVARIABLE x\nNext == x' = 1 - x\nSpec == x = 0 /\\ [][Next]_x /\\ WF_x(Next)\nProp == [](WF_x(Next) /\\ WF_x(Next))\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\n",
+    );
+    for &(mode, args, env) in &[
+        ("sim -interp", &["-interp", "-simulate", "num=3", "-depth", "5", "-seed", "1", "-deadlock"][..], &[][..]),
+        ("sim -compile", &["-compile", "-simulate", "num=3", "-depth", "5", "-seed", "1", "-deadlock"], &[]),
+        ("sim -compile paranoid", &["-compile", "-simulate", "num=3", "-depth", "5", "-seed", "1", "-deadlock"], &[("TLX_PARANOID", "1")]),
+    ] {
+        let (code, text) = run(sim_dir.path(), "SimGroup", args, env);
+        assert_eq!(code, EXIT_OK, "sim_group [{mode}]:\n{text}");
+    }
+}
+
+#[test]
+fn distributive_temporal_groups_bounded_dual_and_compact_wf_product() {
+    // 1. Recorded-graph dual `<>(\E i \in 1..7 : [][x' = i + 1]_x)` must stay 1-state tableau
+    //    (matching distributed `\E i \in 1..7 : <>[][x' = i + 1]_x`), never building 2^7 states.
+    let dual_tla = "\
+---- MODULE DualScale ----
+EXTENDS Integers
+VARIABLE x
+Next == x' = 1 - x
+Spec == x = 0 /\\ [][Next]_x
+PropGrouped == <>(\\E i \\in 1..7 : [][x' = i + 1]_x)
+PropDist == \\E i \\in 1..7 : <>[][x' = i + 1]_x
+====
+";
+    for (tag, prop) in [("grouped_dual_7", "PropGrouped"), ("dist_dual_7", "PropDist")] {
+        let dir = write_spec(tag, "DualScale", dual_tla, &format!("SPECIFICATION Spec\nPROPERTY {prop}\n"));
+        let (code, text) = run(dir.path(), "DualScale", &["-interp", "-deadlock", "-stats"], &[]);
+        assert_eq!(code, 13, "{tag}:\n{text}");
+        assert!(text.contains(&format!("Temporal property {prop} was violated.")), "{tag}:\n{text}");
+        let has_stat = |label: &str, val: &str| {
+            text.lines().any(|line| line.trim_start().starts_with(label) && line.split_whitespace().last() == Some(val))
+        };
+        assert!(has_stat("liveness: tableau states (largest)", "1"), "{tag} must use 1-state recurrence tableau (not 2^7):\n{text}");
+        assert!(has_stat("liveness: product edges (largest)", "4"), "{tag} must use 4 product edges (not 33,024):\n{text}");
+    }
+
+    // 2. Below-overflow 24-group WF product `\E i \in 1..24 : [](WF_x(A(i)) /\ WF_x(B(i)))`:
+    //    ordinary recorded checking (preserving separate WF(Next)), VIEW, SYMMETRY, and -simulate
+    //    must stay compact (1-state tableau / 1 slot, zero 2^24 DNF or 4^24 GPVW expansion) on
+    //    both holding and violating specs, while k = 32 preserves TLC's DNF overflow diagnostic.
+    let wf24_tla = "\
+---- MODULE Wf24 ----
+EXTENDS Integers, TLC
+CONSTANTS a, b
+VARIABLES p, x
+Sym == Permutations({a, b})
+View == <<p, x>>
+Next == (p = a /\\ p' = b /\\ x' = 1) \\/ (p = b /\\ p' = a /\\ x' = 0)
+A(i) == p = a /\\ p' = b /\\ x = 0 /\\ x' = 1 /\\ i = i
+B(i) == p = b /\\ p' = a /\\ x = 1 /\\ x' = 0 /\\ i = i
+SpecHold == p = a /\\ x = 0 /\\ [][Next]_<<p, x>> /\\ WF_<<p, x>>(Next)
+SpecViol == p = a /\\ x = 0 /\\ [][Next]_<<p, x>>
+Prop24 == \\E i \\in 1..24 : [](WF_<<p, x>>(A(i)) /\\ WF_<<p, x>>(B(i)))
+Prop32 == \\E i \\in 1..32 : [](WF_<<p, x>>(A(i)) /\\ WF_<<p, x>>(B(i)))
+====
+";
+    let has_stat = |text: &str, label: &str, val: &str| {
+        text.lines().any(|line| line.trim_start().starts_with(label) && line.split_whitespace().last() == Some(val))
+    };
+    let dir_rec_hold = write_spec("wf24-rec-hold", "Wf24", wf24_tla, "CONSTANTS a = a b = b\nSPECIFICATION SpecHold\nPROPERTY Prop24\n");
+    let (code, text) = run(dir_rec_hold.path(), "Wf24", &["-interp", "-deadlock", "-stats"], &[]);
+    assert_eq!(code, EXIT_OK, "wf24 recorded hold:\n{text}");
+    assert!(has_stat(&text, "liveness: tableau states (largest)", "1"), "wf24 recorded hold must use 1-state tableau:\n{text}");
+    assert!(has_stat(&text, "liveness: product edges (largest)", "4"), "wf24 recorded hold must use 4 product edges:\n{text}");
+
+    let dir_rec_viol = write_spec("wf24-rec-viol", "Wf24", wf24_tla, "CONSTANTS a = a b = b\nSPECIFICATION SpecViol\nPROPERTY Prop24\n");
+    let (code, text) = run(dir_rec_viol.path(), "Wf24", &["-interp", "-deadlock", "-stats"], &[]);
+    assert_eq!(code, 13, "wf24 recorded viol:\n{text}");
+    assert!(text.contains("Temporal property Prop24 was violated."), "wf24 recorded viol:\n{text}");
+    assert!(has_stat(&text, "liveness: tableau states (largest)", "1"), "wf24 recorded viol must use 1-state tableau:\n{text}");
+    assert!(has_stat(&text, "liveness: product edges (largest)", "4"), "wf24 recorded viol must use 4 product edges:\n{text}");
+
+    let dir_view_hold =
+        write_spec("wf24-view-hold", "Wf24", wf24_tla, "CONSTANTS a = a b = b\nSPECIFICATION SpecHold\nVIEW View\nPROPERTY Prop24\n");
+    let (code, text) = run(dir_view_hold.path(), "Wf24", &["-interp", "-deadlock"], &[]);
+    assert_eq!(code, EXIT_OK, "wf24 view hold:\n{text}");
+
+    let dir_view_viol =
+        write_spec("wf24-view-viol", "Wf24", wf24_tla, "CONSTANTS a = a b = b\nSPECIFICATION SpecViol\nVIEW View\nPROPERTY Prop24\n");
+    let (code, text) = run(dir_view_viol.path(), "Wf24", &["-interp", "-deadlock"], &[]);
+    assert_eq!(code, 13, "wf24 view viol:\n{text}");
+    assert!(text.contains("Temporal property Prop24 was violated."), "wf24 view viol:\n{text}");
+
+    let dir_sym_hold =
+        write_spec("wf24-sym-hold", "Wf24", wf24_tla, "CONSTANTS a = a b = b\nSPECIFICATION SpecHold\nSYMMETRY Sym\nPROPERTY Prop24\n");
+    let (code, text) = run(dir_sym_hold.path(), "Wf24", &["-interp", "-deadlock"], &[]);
+    assert_eq!(code, EXIT_OK, "wf24 sym hold:\n{text}");
+
+    let (code, text) = run(dir_view_hold.path(), "Wf24", &["-interp", "-simulate", "num=2", "-depth", "4", "-seed", "1", "-deadlock"], &[]);
+    assert_eq!(code, EXIT_OK, "wf24 sim hold:\n{text}");
+
+    let dir_ovf = write_spec("wf32-ovf", "Wf24", wf24_tla, "CONSTANTS a = a b = b\nSPECIFICATION SpecHold\nVIEW View\nPROPERTY Prop32\n");
+    let (code, text) = run(dir_ovf.path(), "Wf24", &["-interp", "-deadlock"], &[]);
+    assert_eq!(code, 75, "wf32 overflow:\n{text}");
+    assert!(
+        text.contains("exceeds the maximum supported size in disjunctive normal form"),
+        "wf32 overflow must preserve DNF diagnostic:\n{text}"
+    );
+}

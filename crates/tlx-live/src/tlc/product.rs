@@ -3,7 +3,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use super::*;
-use crate::search::{find_fair_cycle, lits_hold, PLasso, Prod, NONE};
+use crate::search::{lits_hold, NONE};
 use crate::tableau::Automaton;
 use crate::Bits;
 
@@ -439,34 +439,56 @@ impl TProduct {
     }
 
     #[inline]
-    fn out(&self, v: u32) -> Range<usize> {
+    pub(super) fn out(&self, v: u32) -> Range<usize> {
         let s = self.start[v as usize];
         s..s + self.len[v as usize] as usize
     }
 
-    /// A fair cycle satisfying the error model `pem` and the tableau's
-    /// promises, if any.
-    pub(super) fn search(&self, pem: &Pem, pats: &Pats) -> Option<CLasso> {
-        if self.init.is_empty() {
-            return None;
-        }
-        let empty = &Bits::new();
-        let node_cond = self.bits.iter().flat_map(|&b| pem.ae_state.iter().map(move |f| f.eval(&pats.pats[b as usize], empty))).collect();
-        let (m, need) = (self.edges.len(), pem.ae_action.len());
-        let (mut allowed, mut edge_cond) = (vec![false; m], vec![false; m * need]);
-        for v in 0..self.gnode.len() as u32 {
-            for e in self.out(v) {
-                let src = &pats.pats[if self.trace { self.esrc[e] } else { self.bits[v as usize] } as usize];
-                let step = &pats.pats[self.edges[e].step as usize];
-                allowed[e] = pem.ea.iter().all(|f| f.eval(src, step));
-                for (i, f) in pem.ae_action.iter().enumerate() {
-                    edge_cond[e * need + i] = f.eval(src, step);
-                }
-            }
-        }
-        let view = View { p: self, pats, allowed, node_cond, edge_cond, need: (pem.ae_state.len(), pem.ae_action.len()) };
-        let l = find_fair_cycle(&view, &[], &|v| self.parent[v as usize])?;
-        Some(self.lasso(&l))
+    #[inline]
+    pub(super) fn has_init(&self) -> bool {
+        !self.init.is_empty()
+    }
+
+    #[inline]
+    pub(super) fn node_count(&self) -> usize {
+        self.gnode.len()
+    }
+
+    #[inline]
+    pub(super) fn edge_count(&self) -> usize {
+        self.edges.len()
+    }
+
+    #[inline]
+    pub(super) fn edge_target(&self, e: usize) -> u32 {
+        self.edges[e].to
+    }
+
+    #[inline]
+    pub(super) fn node_acc(&self, v: u32) -> &[bool] {
+        &self.aut.states[self.aq[v as usize] as usize].acc
+    }
+
+    #[inline]
+    pub(super) fn num_acc(&self) -> usize {
+        self.aut.num_acc
+    }
+
+    #[inline]
+    pub(super) fn node_state_bits<'p>(&self, v: u32, pats: &'p Pats) -> &'p Bits {
+        &pats.pats[self.bits[v as usize] as usize]
+    }
+
+    #[inline]
+    pub(super) fn edge_action_bits<'p>(&self, e: usize, pats: &'p Pats) -> &'p Bits {
+        &pats.pats[self.edges[e].step as usize]
+    }
+
+    #[inline]
+    pub(super) fn edge_eval_bits<'p>(&self, v: u32, e: usize, pats: &'p Pats) -> (&'p Bits, &'p Bits) {
+        let src = &pats.pats[if self.trace { self.esrc[e] } else { self.bits[v as usize] } as usize];
+        let step = &pats.pats[self.edges[e].step as usize];
+        (src, step)
     }
 
     /// The counterexample of the violation found at product node `fire`: a
@@ -492,37 +514,77 @@ impl TProduct {
         CLasso { prefix, cycle: vec![CStep { node: self.gnode[v as usize], conc, label: STUTTER }] }
     }
 
-    fn lasso(&self, l: &PLasso) -> CLasso {
-        // The concrete state at each position: the initial one, then the
-        // successor of each step.
-        let first = l.prefix.first().or(l.cycle.first()).map(|s| s.0);
-        let mut conc = Conc::State(self.init.iter().find(|&&(v, _)| Some(v) == first).map_or(0, |&(_, c)| c));
-        let mut step = |&(v, e): &(u32, usize)| {
-            let s = CStep { node: self.gnode[v as usize], conc, label: self.edges[e].label };
+    /// Convert `(v0, cycle)` into a concrete [`CLasso`], guarding each prefix
+    /// and cycle buffer allocation against `within` while the source buffers
+    /// remain live (`Err(())` if declined).
+    pub(super) fn lasso_from_within(&self, v0: u32, cycle: Vec<(u32, usize)>, within: &mut dyn FnMut(usize) -> bool) -> Result<CLasso, ()> {
+        let mut prefix_len = 0usize;
+        let mut v = v0;
+        while self.parent[v as usize].0 != NONE {
+            prefix_len += 1;
+            v = self.parent[v as usize].0;
+        }
+        let prefix_raw_bytes = prefix_len.saturating_mul(std::mem::size_of::<(u32, usize)>());
+        if prefix_raw_bytes > 0 && !within(prefix_raw_bytes) {
+            return Err(());
+        }
+        let mut prefix_raw = Vec::with_capacity(prefix_len);
+        let mut v = v0;
+        while self.parent[v as usize].0 != NONE {
+            let (u, e) = self.parent[v as usize];
+            prefix_raw.push((u, e));
+            v = u;
+        }
+        prefix_raw.reverse();
+
+        let first = prefix_raw.first().or(cycle.first()).map(|s| s.0);
+        let mut conc = Conc::State(self.init.iter().find(|&&(w, _)| Some(w) == first).map_or(0, |&(_, c)| c));
+        let mut make_step = |(node, e): (u32, usize)| {
+            let s = CStep { node: self.gnode[node as usize], conc, label: self.edges[e].label };
             let idx = self.edges[e].idx;
-            conc = if self.trace { Conc::State(idx) } else { Conc::Succ { from: self.xconc[v as usize], idx } };
+            conc = if self.trace { Conc::State(idx) } else { Conc::Succ { from: self.xconc[node as usize], idx } };
             s
         };
-        let prefix = l.prefix.iter().map(&mut step).collect();
-        let cycle = l.cycle.iter().map(&mut step).collect();
-        CLasso { prefix, cycle }
+
+        let prefix_bytes = prefix_raw.len().saturating_mul(std::mem::size_of::<CStep>());
+        if prefix_bytes > 0 && !within(prefix_bytes) {
+            return Err(());
+        }
+        let mut prefix = Vec::with_capacity(prefix_raw.len());
+        for pair in prefix_raw {
+            prefix.push(make_step(pair));
+        }
+
+        let cycle_bytes = cycle.len().saturating_mul(std::mem::size_of::<CStep>());
+        if cycle_bytes > 0 && !within(cycle_bytes) {
+            return Err(());
+        }
+        let mut cycle_steps = Vec::with_capacity(cycle.len());
+        for pair in cycle {
+            cycle_steps.push(make_step(pair));
+        }
+        Ok(CLasso { prefix, cycle: cycle_steps })
     }
 }
 
-/// The product with the conditions of one error model, for the search.
-struct View<'p> {
-    p: &'p TProduct,
-    pats: &'p Pats,
-    allowed: Vec<bool>,
-    /// `[]<>` conditions per node / edge (`need.0` / `need.1` each).
-    node_cond: Vec<bool>,
-    edge_cond: Vec<bool>,
-    need: (usize, usize),
+/// View of [`TProduct`] with its interned bit-pattern table for shared
+/// [`super::pem_search::search_pem`].
+pub(super) struct TProductView<'a> {
+    pub(super) p: &'a TProduct,
+    pub(super) pats: &'a Pats,
 }
 
-impl Prod for View<'_> {
-    fn len(&self) -> usize {
-        self.p.gnode.len()
+impl super::pem_search::PemGraph for TProductView<'_> {
+    fn has_init(&self) -> bool {
+        self.p.has_init()
+    }
+
+    fn node_count(&self) -> usize {
+        self.p.node_count()
+    }
+
+    fn edge_count(&self) -> usize {
+        self.p.edge_count()
     }
 
     #[inline]
@@ -531,39 +593,27 @@ impl Prod for View<'_> {
     }
 
     #[inline]
-    fn tgt(&self, _v: u32, e: usize) -> u32 {
-        self.p.edges[e].to
+    fn edge_target(&self, e: usize) -> u32 {
+        self.p.edge_target(e)
     }
 
-    fn acc(&self, v: u32) -> &[bool] {
-        &self.p.aut.states[self.p.aq[v as usize] as usize].acc
+    fn node_acc(&self, v: u32) -> &[bool] {
+        self.p.node_acc(v)
     }
 
     fn num_acc(&self) -> usize {
-        self.p.aut.num_acc
+        self.p.num_acc()
     }
 
-    fn node_bits(&self, v: u32) -> &Bits {
-        &self.pats.pats[self.p.bits[v as usize] as usize]
+    fn node_state_bits(&self, v: u32) -> &Bits {
+        self.p.node_state_bits(v, self.pats)
     }
 
-    fn edge_bits(&self, _v: u32, e: usize) -> &Bits {
-        &self.pats.pats[self.p.edges[e].step as usize]
+    fn edge_action_bits(&self, _v: u32, e: usize) -> &Bits {
+        self.p.edge_action_bits(e, self.pats)
     }
 
-    fn allowed(&self, _v: u32, e: usize) -> bool {
-        self.allowed[e]
-    }
-
-    fn need(&self) -> (usize, usize) {
-        self.need
-    }
-
-    fn node_cond(&self, v: u32, i: usize) -> bool {
-        self.node_cond[v as usize * self.need.0 + i]
-    }
-
-    fn edge_cond(&self, _v: u32, e: usize, i: usize) -> bool {
-        self.edge_cond[e * self.need.1 + i]
+    fn edge_eval_bits(&self, v: u32, e: usize) -> (&Bits, &Bits) {
+        self.p.edge_eval_bits(v, e, self.pats)
     }
 }

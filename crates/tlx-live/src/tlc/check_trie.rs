@@ -40,7 +40,7 @@ pub(super) const MAX_CHECK_ACTION_BYTES: usize = 16 * 1024 * 1024;
 /// Charges storage *before* allocating or cloning particles so wide irreducible
 /// formulas return [`LiveLimitError`] cleanly without exhausting memory.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct CheckBudget {
+pub(crate) struct CheckBudget {
     pub(super) steps_left: usize,
     pub(super) row_bytes_left: usize,
     pub(super) max_closure_pars: usize,
@@ -59,6 +59,30 @@ impl Default for CheckBudget {
 }
 
 impl CheckBudget {
+    pub(crate) fn with_step_limit(steps_left: usize) -> Self {
+        Self { steps_left, ..Self::default() }
+    }
+
+    #[inline]
+    pub(crate) fn steps_left(&self) -> usize {
+        self.steps_left
+    }
+
+    #[inline]
+    pub(crate) fn charge_steps(&mut self, steps: usize) -> Result<(), LiveLimitError> {
+        if steps > self.steps_left {
+            self.steps_left = 0;
+            return Err(LiveLimitError);
+        }
+        self.steps_left -= steps;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_limits(steps_left: usize, row_bytes_left: usize) -> Self {
+        Self { steps_left, row_bytes_left, ..Self::default() }
+    }
+
     /// Reset the per-row working-memory allowance once a previous row's arena,
     /// BFS queue, and particles have been dropped; `steps_left` stays cumulative
     /// across all rows of the property.
