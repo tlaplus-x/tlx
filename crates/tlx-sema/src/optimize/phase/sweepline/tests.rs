@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::hir::{ExprKind, OpRef, RootSymbol};
+use crate::optimize::SymGroup;
 use tlx_front::cfg::parse_cfg;
 
 fn synth(name: &str, spec: &str, cfg_src: &str, sym: &SweepLineSymContext, filter: &SweepLineFilter) -> Option<SweepLinePlan> {

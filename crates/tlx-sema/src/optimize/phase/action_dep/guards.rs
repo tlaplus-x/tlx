@@ -1260,7 +1260,6 @@ pub(in crate::optimize::phase) fn guards_mutually_exclusive(g1: &[GuardAtom], g2
 /// Conservative Necessary Enabling Set (NES) query: returns `false` only when
 /// `writer` can never turn `guard` from `false` in the pre-state to `true` in
 /// the post-state.
-#[allow(dead_code)] // Stage-2 NES stubborn-POR query; exercised by `action_dep::tests`
 pub(in crate::optimize::phase) fn effect_can_enable(guard: &GuardAtom, writer: &ActionFootprint) -> bool {
     let eff = writer.effect(guard.slot());
     match eff {

@@ -150,6 +150,9 @@ pub(crate) fn coverage_description(kind: Option<ProofCertKind>, has_projected_sy
         Some(ProofCertKind::SweepLine) => {
             "parametric zero-regress sweep-line progress-measure rule-IR certificate; lowering and runtime remain trusted"
         }
+        Some(ProofCertKind::StubbornPor) => {
+            "parametric guard-based stubborn-set and BFS sleep-set POR rule-IR certificate; lowering and runtime remain trusted"
+        }
         Some(ProofCertKind::MessageCount) => {
             "parametric message-count projection rule-IR certificate; lowering and runtime remain trusted"
         }

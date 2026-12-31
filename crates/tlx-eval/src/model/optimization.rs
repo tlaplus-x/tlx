@@ -5,6 +5,7 @@ mod confluence;
 mod const_oracle;
 mod erasure_sym;
 mod pipeline;
+mod por;
 mod probe_select;
 mod sweepline;
 mod symmetry_cert;
@@ -15,6 +16,7 @@ use std::sync::Arc;
 pub use pipeline::{
     arithmetic_note_for_rule, AppliedReductionStage, InstalledProjection, PreservedGuarantees, ReductionPipeline, ReductionScope,
 };
+pub use por::EvalPorPlan;
 pub use probe_select::ReducedProbe;
 pub use sweepline::EvalProgressPlan;
 use symmetry_cert::convert_scalarset_layout;

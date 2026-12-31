@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 mod order;
+mod por_guard;
 mod progress;
 mod static_order;
 mod transcode;
@@ -506,6 +507,17 @@ impl LayoutNode {
         match &self.kind {
             Kind::Bool | Kind::Int { .. } | Kind::Atom(_) => self.unrank_finite(r),
             _ => self.values.get_or_init(|| (0..self.card.unwrap()).map(|i| self.unrank_finite(i)).collect())[r as usize].clone(),
+        }
+    }
+
+    /// Borrow rank `r` from the cached universe table for compound bitset
+    /// element shapes without cloning (`None` for scalar shapes whose values
+    /// are not stored in `self.values`).
+    #[inline]
+    pub(super) fn universe_value_ref(&self, r: u64) -> Option<&Value> {
+        match &self.kind {
+            Kind::Bool | Kind::Int { .. } | Kind::Atom(_) => None,
+            _ => self.values.get_or_init(|| (0..self.card.unwrap()).map(|i| self.unrank_finite(i)).collect()).get(r as usize),
         }
     }
 

@@ -556,3 +556,72 @@ Inv == epoch = 2 => pending /= {}
         assert!(files[0].1.contains("abbrev DCount : Nat := 1\n"), "{label}: omitted `pending` slot must be retained in DCount");
     }
 }
+
+#[test]
+fn action_property_box_action_certifies_and_catches_violations_across_tiers() {
+    let ok_spec = r#"---- MODULE SweepActPropOk ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x < 3 /\ x' = x + 1 /\ y' = y
+Inv == x \in 0..3 /\ y = 0
+Stable == [][ y' = y ]_y
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Stable\nCHECK_DEADLOCK FALSE\n";
+    let ok_dir = tlx_testkit::TempDir::with_spec("sweepline-actprop-ok", ok_spec, cfg);
+    let ok_tlc = tlx_testkit::tlx_default!()
+        .check("SweepActPropOk.tla")
+        .args(["-tlc", "-interp", "-workers", "1"])
+        .dir(&ok_dir)
+        .timeout(Duration::from_secs(60))
+        .run();
+    assert_eq!(ok_tlc.code, 0, "tlc: {}", ok_tlc.text());
+
+    for (label, tier_args) in [("interp", &["-interp"][..]), ("compile", &["-compile"][..])] {
+        let proof_dir = ok_dir.join(format!("proofs-{label}"));
+        let run = tlx_testkit::tlx_default!()
+            .check("SweepActPropOk.tla")
+            .args(["-optimize", "-noautosymmetry", "-workers", "1"])
+            .args(tier_args)
+            .env("TLX_PARANOID", "1")
+            .env("TLX_PRERUN_REUSE", "0")
+            .env("TLX_PROOF_DIR", &proof_dir)
+            .dir(&ok_dir)
+            .timeout(Duration::from_secs(120))
+            .run();
+        assert_eq!(run.code, 0, "ok/{label}: {}", run.text());
+        assert!(run.stdout.contains("sweep-line-progress (x;"), "ok/{label}: {}", run.text());
+        assert_eq!(extract_counts(&run.stdout), extract_counts(&ok_tlc.stdout), "ok/{label}");
+        let files = collect_lean_files(&proof_dir);
+        assert_eq!(files.len(), 1, "ok/{label}");
+        assert!(files[0].1.contains("theorem constrained_certificate :"), "ok/{label}");
+    }
+
+    let bad_spec = r#"---- MODULE SweepActPropBad ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next ==
+  \/ (x < 3 /\ x' = x + 1 /\ y' = y)
+  \/ (x = 2 /\ x' = x + 1 /\ y' = 1)
+Inv == x \in 0..3 /\ y \in 0..1
+Stable == [][ y' = y ]_y
+====
+"#;
+    let bad_dir = tlx_testkit::TempDir::with_spec("sweepline-actprop-bad", bad_spec, cfg);
+    for (label, tier_args) in [("interp", &["-interp"][..]), ("compile", &["-compile"][..])] {
+        let run = tlx_testkit::tlx_default!()
+            .check("SweepActPropBad.tla")
+            .args(["-optimize", "-noautosymmetry", "-workers", "1"])
+            .args(tier_args)
+            .env("TLX_PARANOID", "1")
+            .env("TLX_PRERUN_REUSE", "0")
+            .dir(&bad_dir)
+            .timeout(Duration::from_secs(120))
+            .run();
+        assert_eq!(run.code, 13, "bad/{label}: {}", run.text());
+        assert!(run.stdout.contains("sweep-line-progress (x;"), "bad/{label}: {}", run.text());
+        assert!(run.stdout.contains("Action property Stable is violated."), "bad/{label}: {}", run.text());
+    }
+}

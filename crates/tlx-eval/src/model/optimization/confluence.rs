@@ -13,6 +13,23 @@ use super::{value_to_cfg_scalar, AppliedReductionStage, SymmetryCertificate};
 use crate::model::probe;
 use crate::model::{behavior, Behavior, FpMode, InterpModel, State, SymLayoutSpec};
 
+/// Lower a slice of ground `Next` actions (preserving exact order) into
+/// [`tlx_sema::optimize::ConfluenceActionInput`] descriptors (`CODE-08`, shared
+/// by `confluence`, `sweepline`, and `por`).
+pub(super) fn actions_to_inputs(actions: &[crate::enumerate::Action]) -> Option<Vec<tlx_sema::optimize::ConfluenceActionInput>> {
+    let mut inputs = Vec::with_capacity(actions.len());
+    for act in actions {
+        let val_bindings = act.env.value_bindings()?;
+        let mut bindings = Vec::with_capacity(val_bindings.len());
+        for (lid, val) in val_bindings {
+            let cfg_val = value_to_cfg_scalar(&val)?;
+            bindings.push((lid, cfg_val));
+        }
+        inputs.push(tlx_sema::optimize::ConfluenceActionInput { name: act.name.to_string(), expr: act.expr.clone(), bindings });
+    }
+    Some(inputs)
+}
+
 impl InterpModel {
     /// Whether this model (with installed `tau_action_count > 0`) satisfies all
     /// safety preconditions (unconstrained or constrained) for composed
@@ -30,17 +47,7 @@ impl InterpModel {
     /// Lower the model's current ground `Next` actions (preserving exact
     /// runtime action order) into `ConfluenceActionInput` descriptors.
     pub fn confluence_action_inputs(&self) -> Option<Vec<tlx_sema::optimize::ConfluenceActionInput>> {
-        let mut inputs = Vec::with_capacity(self.actions.len());
-        for (act, name) in self.actions.iter().zip(&self.action_names) {
-            let val_bindings = act.env.value_bindings()?;
-            let mut bindings = Vec::with_capacity(val_bindings.len());
-            for (lid, val) in val_bindings {
-                let cfg_val = value_to_cfg_scalar(&val)?;
-                bindings.push((lid, cfg_val));
-            }
-            inputs.push(tlx_sema::optimize::ConfluenceActionInput { name: name.clone(), expr: act.expr.clone(), bindings });
-        }
-        Some(inputs)
+        actions_to_inputs(&self.actions)
     }
 
     /// Shared guard & input setup for composed tau-confluence × symmetry certification.

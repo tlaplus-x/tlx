@@ -11,6 +11,7 @@ mod effects;
 mod guards;
 mod monotone;
 mod slots;
+mod sym;
 #[cfg(test)]
 mod tests;
 
@@ -58,22 +59,23 @@ pub(in crate::optimize::phase) fn normalize_actions(
 }
 
 pub(in crate::optimize::phase) use effects::{
-    analyze_action_footprint, record_action_reads_with_leaf_hook, record_expr_reads, record_expr_reads_scoped, ActionFootprint, SlotEffect,
+    analyze_action_footprint, record_expr_reads, record_non_union_set_reads, ActionFootprint, SlotEffect,
 };
 pub(in crate::optimize::phase) use guards::{
-    action_expr_stutter_accepts_total, is_total_guard_expr_with_locals, GuardRestrictionSet, MAX_QUANT_UNROLL,
+    action_expr_stutter_accepts_total, effect_can_enable, is_total_guard_expr_with_locals, CmpOp, GuardAtom, GuardRestrictionSet,
+    MAX_QUANT_UNROLL,
 };
 pub(in crate::optimize::phase) use monotone::{extract_static_set_union_added, is_proved_set_expr};
-pub(in crate::optimize::phase) use slots::{SlotLayout, SlotLayoutConfig, SlotRef, SlotStep, SlotTree};
+pub(in crate::optimize::phase) use slots::{SlotLayout, SlotLayoutConfig, SlotPath, SlotRef, SlotStep, SlotTree};
+pub(in crate::optimize::phase) use sym::{
+    atom_to_cfg, build_sym_generators, leaf_is_plain_int, map_dom_allows_int_perm, spec_checks_are_pure, AtomPerm, SymContext,
+};
 
-// Stage-2 shared `action_dep` API surface (consumed by upcoming mover and
-// stubborn-POR passes; exercised directly by unit tests).
 #[allow(unused_imports)]
-pub(in crate::optimize::phase) use effects::MAX_READ_WORK;
+pub(in crate::optimize::phase) use effects::{record_action_reads_with_leaf_hook, record_expr_reads_scoped, MAX_READ_WORK};
 #[allow(unused_imports)]
 pub(in crate::optimize::phase) use guards::{
-    effect_can_disable, effect_can_enable, extract_leading_guards, extract_leading_guards_bounded, guards_mutually_exclusive, CmpOp,
-    GuardAtom, MAX_GUARD_WORK,
+    effect_can_disable, extract_leading_guards, extract_leading_guards_bounded, guards_mutually_exclusive, MAX_GUARD_WORK,
 };
 #[allow(unused_imports)]
 pub(in crate::optimize::phase) use slots::{SlotTarget, MAX_MAP_KEYS, MAX_PHASES, MAX_SLOT_DEPTH, MAX_TOTAL_SLOTS};

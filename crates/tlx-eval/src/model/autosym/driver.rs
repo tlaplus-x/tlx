@@ -56,6 +56,11 @@ pub struct ReductionOptions {
     /// `-optimize`: enable the full certified state-projection suite (including
     /// mathematical-integer reductions).
     pub optimize: bool,
+    /// Disable explorer-level reductions (`stubborn-por`, `sweep-line-progress`)
+    /// when the primary exploration cannot run them (e.g. `-interp -dump`
+    /// observed search, `-recover`, or `-coverage`), so applied-stage reporting
+    /// and emitted certificates match the traversal that actually runs.
+    pub skip_explorer_reductions: bool,
     /// Testing override (`TLX_AUTOSYM_FORCE`): candidate names treated as proven.
     pub forced: Vec<String>,
 }
@@ -345,13 +350,40 @@ pub fn apply_reductions(model: &mut InterpModel, opts: &ReductionOptions) -> Res
         }
     }
 
-    // Install an orthogonal certified zero-regress sweep-line progress measure
-    // under `-optimize` after any state projection and symmetry have settled.
-    if opts.optimize && !opts.tlc && !opts.noproject {
-        let t0 = Instant::now();
-        if let Some(terms) = model.install_sweep_line(opts.optimize, opts.tlc, opts.noproject) {
-            report.phases.push(("sweep-line progress synthesis", t0.elapsed()));
-            apply_notes.push(format!("sweep-line-progress: {}", terms.join(" + ")));
+    // Install certified guard-based stubborn-set / BFS sleep-set POR
+    // (`StubbornPorCertificate.lean`) or an orthogonal zero-regress sweep-line
+    // progress measure (`SweepLineCertificate.lean`) under `-optimize` after
+    // any state projection and symmetry have settled.
+    //
+    // Precedence: active stubborn-set reduction (`stubborn_active`) takes
+    // priority over sweep-line; otherwise sweep-line takes priority over
+    // sleep-sets-only POR (since `tlx-runtime` disables sweep-line whenever
+    // `TransitionPor` is active).
+    if opts.optimize && !opts.tlc && !opts.noproject && !opts.skip_explorer_reductions {
+        let t_por = Instant::now();
+        let prepared_por = model.prepare_stubborn_por(opts.optimize, opts.tlc, opts.noproject);
+        if let Some(por) = prepared_por {
+            if por.stubborn_active {
+                let details = model.commit_stubborn_por(por);
+                report.phases.push(("stubborn POR synthesis", t_por.elapsed()));
+                apply_notes.push(format!("stubborn-por: {}", details.join(", ")));
+            } else {
+                let t_sw = Instant::now();
+                if let Some(terms) = model.install_sweep_line(opts.optimize, opts.tlc, opts.noproject) {
+                    report.phases.push(("sweep-line progress synthesis", t_sw.elapsed()));
+                    apply_notes.push(format!("sweep-line-progress: {}", terms.join(" + ")));
+                } else if por.sleep_enabled {
+                    let details = model.commit_stubborn_por(por);
+                    report.phases.push(("stubborn POR synthesis", t_por.elapsed()));
+                    apply_notes.push(format!("stubborn-por: {}", details.join(", ")));
+                }
+            }
+        } else {
+            let t_sw = Instant::now();
+            if let Some(terms) = model.install_sweep_line(opts.optimize, opts.tlc, opts.noproject) {
+                report.phases.push(("sweep-line progress synthesis", t_sw.elapsed()));
+                apply_notes.push(format!("sweep-line-progress: {}", terms.join(" + ")));
+            }
         }
     }
 

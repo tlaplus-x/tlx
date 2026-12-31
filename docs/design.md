@@ -32,10 +32,14 @@ The [rule-based optimizer](optimization.md) is documented separately from execut
 Two other documents cover bounded or archived subjects: the value store
 ([value-store.md](value-store.md)) is on by default (`TLX_VALUE_STORE=1`) and uses safepoint
 mark-and-sweep reclamation ([value-store.md §6.1](value-store.md#61-safepoint-live-root-reclamation);
-[scale.md §3](scale.md)), and unimplemented default-mode search reductions (sleep sets, partial-order
-reduction, bounded and swarm search, bitstate storage, incremental re-checking;
-[reductions.md](reductions.md) section 5) together with earlier state-representation surveys were
-archived outside current documentation.
+[scale.md §3](scale.md)), and unimplemented search reductions (bounded and swarm search, bitstate
+storage, incremental re-checking; [reductions.md](reductions.md) section 5) together with earlier
+state-representation surveys were archived outside current documentation. Certified guard-based
+stubborn-set and BFS sleep-set partial-order reduction (`StubbornPorCertificate.lean`) runs under
+`-optimize` via `tlx_runtime::TransitionPor` over a shared guard evaluator (`tlx_value::por_guard`,
+`tlx_layout::layout_tree::por_guard`, `tlx_eval::EvalPorPlan`, and `EncModel`'s `TransitionPor`
+adapter cross-checked under `TLX_PARANOID=1`); see
+[optimization.md](optimization.md#guard-based-stubborn-sets-and-bfs-sleep-set-por).
 
 ---
 

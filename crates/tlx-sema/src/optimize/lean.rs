@@ -121,6 +121,9 @@ pub(crate) fn projection_mechanism(cert_kind: Option<ProofCertKind>, ordered: bo
         Some(ProofCertKind::SweepLine) => {
             "States are stratified by a certified zero-regress monotonic progress measure Ψ(s) = min(u32::MAX, Σ m_j(s)); completed strata < p are evicted from FpSet without re-exploration."
         }
+        Some(ProofCertKind::StubbornPor) => {
+            "Transitions are reduced at expansion time via certified guard-based NES/NDS stubborn sets with the GSEA Open/Closed cycle proviso and multi-arrival BFS sleep-set intersection."
+        }
         Some(ProofCertKind::DerivedState) => {
             "The afterViewHIR expression omits inductively determined derived variables/fields proved reconstructible from retained core state via DerivedStateCertificate."
         }

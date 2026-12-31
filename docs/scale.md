@@ -318,6 +318,22 @@ barrier is one such moment but a level can take minutes, so there are mid-level 
   from `p_cur` are dropped) before loading the next minimum non-empty staged stratum `p_next > p_cur`,
   bounding peak resident fingerprint memory by the peak single-stratum distinct count rather than
   cumulative distinct states across the whole search.
+- **POR state table (`PorTable`) and sweep-line interaction** (`explore/por.rs`,
+  [optimization.md](optimization.md#guard-based-stubborn-sets-and-bfs-sleep-set-por)): when
+  `TransitionPor` (`stubborn-por`) is active, exploration routes through `PorCoordinator` instead
+  of sweep-line stratum eviction (`FpSet` retains visited fingerprints across the whole search so
+  the GSEA Open/Closed cycle proviso and multi-arrival sleep-set delta wakeups remain exact;
+  `autosym/driver.rs` therefore preempts `sweep-line-progress` only when bounded probing witnesses
+  active stubborn-set pruning, letting sweep-line run whenever only sleep-set transition savings
+  would apply). `PorTable` stores one 32-byte `PorSlot` (`fp`, `scheduled`, `dispatched`, `flags`)
+  per tracked fingerprint across 64 independently locked hash shards (initial capacity 64 slots per
+  shard, doubling at 75% load), bounded by a hard slot-storage cap of `max_bytes = opts.maxmem / 2`
+  (unbounded only when `opts.maxmem == usize::MAX`). If doubling a shard would exceed `max_bytes`,
+  that shard sets `frozen = true` and stops inserting new entries: any subsequent untracked
+  fingerprint falls back safely to `FpSet` uniqueness and `Claim::Untracked` full unslept expansion
+  (`is_closed = true` for GSEA, with fallback count reported as `POR: budget-frozen fallbacks`
+  alongside `POR: tracked states` and `POR: table memory` in `-stats`), keeping memory bounded
+  without spilling `PorTable` or risking unsound pruning.
 - Fingerprints themselves: unchanged from design.md §7.2; a successful run reports TLC's
   optimistic collision estimate.
 

@@ -212,6 +212,9 @@ pub struct InterpModel {
     /// Certified zero-regress sweep-line progress measure (`SweepLineCertificate.lean`),
     /// shared behind `Arc` so worker/probe clones stay O(1).
     progress_plan: Option<Arc<optimization::EvalProgressPlan>>,
+    /// Certified guard-based stubborn-set and BFS sleep-set POR plan
+    /// (`StubbornPorCertificate.lean`), shared behind `Arc` so worker/probe clones stay O(1).
+    por_plan: Option<Arc<optimization::EvalPorPlan>>,
     /// Active composable pipeline of certified reductions and their connected
     /// Lean rule-IR certificates (shared behind `Arc` so worker/probe clones
     /// stay O(1)).
@@ -629,6 +632,7 @@ impl InterpModel {
             installed_projection: None,
             view_projection: false,
             progress_plan: None,
+            por_plan: None,
             reduction_pipeline: Arc::new(ReductionPipeline::default()),
             alias,
             postconditions,
@@ -932,6 +936,24 @@ impl InterpModel {
     pub fn eval_progress(&self, vals: &[Value]) -> Result<u32, ModelError> {
         let plan = self.progress_plan.as_deref().ok_or_else(|| ModelError::new("no sweep-line progress measure installed"))?;
         plan.eval(vals)
+    }
+
+    /// Installed lowered stubborn-POR plan (shared by `InterpModel` and
+    /// compiled `EncModel`), or `None` when none is active.
+    pub fn eval_por_plan(&self) -> Option<&optimization::EvalPorPlan> {
+        self.por_plan.as_deref()
+    }
+
+    /// Whether a certified guard-based stubborn-set / BFS sleep-set POR plan is installed.
+    pub fn has_stubborn_por(&self) -> bool {
+        self.por_plan.is_some()
+    }
+
+    /// Select certified stubborn actions on concrete variable values `vals`
+    /// (`TLX_PARANOID=1` reference oracle for compiled execution).
+    pub fn eval_por_select(&self, vals: &[Value]) -> Result<tlx_runtime::PorSelection, ModelError> {
+        let plan = self.por_plan.as_deref().ok_or_else(|| ModelError::new("no stubborn-POR plan installed"))?;
+        plan.select_actions(vals)
     }
 
     /// Whether multi-worker exploration must choose each fingerprint class's

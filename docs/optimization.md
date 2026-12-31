@@ -60,6 +60,7 @@ negative mutation checks are explicit.
 | Well-founded tau-confluence prioritization | `ConfluenceCertificate.lean`: deterministic top-level `Next` disjuncts (`tau`) over unconstrained (`System State`) and constrained (`ConstrainedSystem State`) safety models with multi-dimensional flattened `SlotTree` Phase/Data/Nat/Set slots (1D/2D/3D maps and fixed-schema records) that preserve checked invariants (including anti-monotone set invariants under `SetUnion`), state `CONSTRAINT`s, and stutter-accepting `ACTION_CONSTRAINT` / `[][A]_sub` action properties (preserving boundary-check semantics on un-admitted successors), commute with every sibling disjunct (via generalized `guardPhaseAllow` / `guardNatLo` / `guardNatHi` mutual exclusion, disjoint slot footprints, or one-sided right-mover `SetUnion` writes against upward-monotone `MonoGuard` set reads and hoisted non-tau existential witnesses), and strictly decrease a well-founded finite phase-rank or direct/bounded natural-counter measure; evaluated first with remaining disjuncts skipped once a `tau` fires | Enabled in default mode for unconstrained and constrained safety (disabled by `-noproject`) and under `-optimize` |
 | Composed tau-confluence × symmetry | `ConfluenceSymCertificate.lean` (`GeneratedConfluenceSymmetry`): lifts well-founded tau-confluence prioritization onto equivariant full-product, declared `.cfg` `SYMMETRY`, and constant-stabilizing subgroup orbit quotients (`EquivRule.OrbitQuotient`) over both `System` and `ConstrainedSystem`, supporting recursive 2D/3D `VarLayout` maps/records, `SetUnion` + `SymMonoGuard`, anti-monotone set invariants, and sort-separated `SymGroupKind::Int` scalarsets (`sorts_valid`), proving orbit-level confluence preservation, invariant/constraint/observation preservation, boundary-check counterexample lifting, and composed `ConfluenceSymmetry` certificates over one shared `SlotModel` | Enabled in default mode (disabled by `-noproject`) and under `-optimize` for unconstrained and constrained safety models with an eligible automatic or declared `.cfg` symmetry group (full product, declared `Permutations(...)`, or constant-stabilizing subgroup over `Model`, `Str`, or sort-separated `Int` scalarsets); direct composition applies only when the joint `GeneratedConfluenceSymmetry` certificate succeeds (declared `.cfg` `SYMMETRY` fails closed to verbatim declared search if uncertified; otherwise `autosym` races tau-confluence against standalone certified symmetry on its bounded probe, where symmetry wins ties and inconclusive probes) |
 | Zero-regress sweep-line progress measure | `SweepLineCertificate.lean`: inductive non-negativity (`valid`), per-action algebraic monotonicity (`NatOp` `+ d` / `+ nonneg` / guarded `>=`, `SetOp` `\cup`, `DomOp` function/bag domain growth via `@@` / `DOMAIN v \cup S` / `(+)` / `BagUnion`), clamped additive progress `min(2^32 - 1, sum m_j(s))`, stratum-closed unreachability (`stratum_closed_unreachable`, `admitted_stratum_closed_unreachable`), and generator permutation invariance (`progress_orbit_invariant`) over scalars, record fields, fixed-key/1D/2D maps, map-of-record fields, sets, and finite functions/bags | Enabled as an orthogonal `-optimize` stage (disabled by `-noproject` or `-tlc`) once a bounded BFS witness confirms `>= 2` reachable strata; composes with certified symmetry and state projections whose `VIEW` factors every selected progress component |
+| Guard-based stubborn sets & BFS sleep-set POR | `StubbornPorCertificate.lean` (`GeneratedStubbornPor`): multi-dimensional flattened `SlotTree` Phase/Data/Nat/Set footprint and guard analysis (`<= 64` ground actions, with fine-grained guarded-prefix and pure-`IF` action splitting) backed by compact bitmask tables, proving pairwise independence (`independent_diamond` via disjoint footprints, commutative `SetUnion` appends without reads, and non-enabling mutually exclusive guards), NES enabling soundness (`nes_sound` including `SetHasTag` tagged record membership), visibility preservation, symmetry orbit equivariance (`orbit_equivariant`, Emerson–Jha–Peled across `Model`, `Str`, and `Int` groups), standalone BFS sleep-set reachability/deadlock preservation (`sleep_sets_preserve_reachable_and_deadlock`), standalone stubborn-set + GSEA preservation (`stubborn_gsea_preserves_safety_and_deadlock`), and unified combined stubborn-set + multi-arrival BFS sleep-set + delta-wakeup + GSEA cycle-proviso safety/deadlock preservation (`combined_stubborn_sleep_gsea_preserves_safety_and_deadlock` and `constrained_combined_stubborn_sleep_gsea_preserves_safety_and_deadlock`) over both `System` and `ConstrainedSystem` and supported certified quotients | Enabled as an orthogonal `-optimize` stage (disabled by `-noproject`, `-tlc`, or active `tau-confluence`): active stubborn-set reduction (witnessed on a bounded probe by a strict selection whose selected actions admit a non-closed successor while an unselected action admits a distinct transition) takes priority over `sweep-line-progress`, while `sweep-line-progress` takes priority over sleep-sets-only POR (which disables strict stubborn selection at runtime); composes orthogonally with certified symmetry and certified state projections |
 | Automatic equivariant symmetry | `EquivSymCertificate.lean` (plus `PartialEval.lean` + `PartialEquivSymCertificate.lean` for error-equivariant `PartialModel`): disjoint products of full groups (2–7 model values, opaque strings, or sort-separated position-typed `Int` scalarsets each, product order `<= 5040`) over closed recursive finite values and keyed state (fixed/mixed maps, scalar/optional key slots, key sets, key-valued/nested maps, single- and multi-key records, bounded sequences/tuples, sets, comprehensions, `KSubset`, fixed-atom stratified `k`-subset constants, `IsInjective`, standard `Bags` multisets `EmptyBag`/`SetToBag`/`BagToSet`/`IsABag`/`BagIn`/`CopiesIn`/`(+)`/`(-)`/`BagUnion`/`\sqsubseteq`/`BagCardinality`/`BagOfAll` plus pure `BagsExt` helpers, commutative-associative finite folds `FoldSet`/`FoldFunction`/`FoldFunctionOnSet`/`MapThenFoldSet`/`FoldBag`/recursive `CHOOSE` `+`/`*`/`\cup`/`\cap` folds, index-ordered sequence folds `FoldSeq`/`FoldLeft`/`FoldRight`/`FoldLeftDomain`/`FoldRightDomain`, and error-equivariant key-free `CHOOSE`/pointer-chasing `IterRec` via `PartialModel` with `error_preserved` and `error_reachable_preserved`) | Enabled in default mode when no non-fold `CHOOSE` over keys is used; delegates `CHOOSE`-bearing models to the choice certificates below |
 | Automatic choice-irrelevant symmetry | `ChooseSymCertificate.lean`: disjoint products of full groups (model values or opaque strings) with unique-witness key `CHOOSE`, uniform/constant projected-value `CHOOSE`, and recursive `CHOOSE` integer set-sum folds (`chooseFoldAdd`) | Enabled in default mode when `CHOOSE` is used within this certified subset |
 | Automatic constant-hypergraph symmetry | `SubgroupSymCertificate.lean`: constant-stabilizing subgroups (order `<= 720`, universe `<= 24` moved model values, opaque strings, or position-typed `Int` atoms) of the colored constant hypergraph `Aut(C)`, covering coupled multi-sort mappings and cyclic/dihedral ring automorphisms, with `generatorsValid` checked in Lean | Enabled in default mode when `autosym` deduces candidate subgroups and no certified projection or non-retaining tuple `VIEW` is installed (omitting reconstructible tuple `VIEW`s with fresh-slot allocators fall back to `FreshAllocSymCertificate.lean`) |
@@ -155,14 +156,25 @@ declines. An evaluation error before a witness also declines the candidate, leav
 search to report the error. Apart from the threshold saturation, which always needs a witness, a
 configuration without action checks keeps the plain certificate-based selection, and a projection
 whose merges do occur within the bound is installed exactly as before. After any state projection and
-symmetry group have settled under `-optimize` (when `-noproject` and `-tlc` are off),
-`InterpModel::install_sweep_line` synthesizes and certifies a zero-regress monotonic progress measure
-(`sweep-line-progress`, `SweepLineCertificate.lean`) restricted to `VIEW`-retained, `G`-invariant
-components when its bounded multi-strata BFS probe witnesses at least two distinct reachable strata,
-installing it as an orthogonal `ReductionPipeline` stage backed by `tlx_runtime::ProgressMeasure`
-across both `-interp` and `-compile` (see
-[Zero-regress sweep-line progress measures](#zero-regress-sweep-line-progress-measures) for the
-exact probe bounds, supported components, refusals, and TCB).
+symmetry group have settled under `-optimize` (when `-noproject` and `-tlc` are off), `tlx`
+attempts two orthogonal runtime-hooked stages (mutually exclusive at runtime because `tlx-runtime`
+routes `TransitionPor` separately from `SweepLine`): `InterpModel::prepare_stubborn_por`
+synthesizes and certifies guard-based stubborn sets and BFS sleep-set POR (`stubborn-por`,
+`StubbornPorCertificate.lean`) and `InterpModel::install_sweep_line` synthesizes and certifies a
+zero-regress monotonic progress measure (`sweep-line-progress`, `SweepLineCertificate.lean`). When
+`stubborn-por` witnesses active stubborn-set pruning on its bounded probe — a reachable admitted
+state where strict stubborn selection both admits a non-closed selected successor (passing the GSEA
+cycle proviso rather than looping on an already-closed state or self-loop) and excludes an
+unselected action that admits a distinct successor — and no `tau-confluence` stage is active,
+`stubborn-por` commits; otherwise `sweep-line-progress` runs first when its bounded probe witnesses
+at least two reachable strata, falling back to sleep-sets-only `stubborn-por` (with strict stubborn
+selection disabled at runtime) when `sweep-line-progress` declines and sleep sets are enabled. Both
+install as
+orthogonal `ReductionPipeline` stages backed by `tlx_runtime::TransitionPor` /
+`tlx_runtime::ProgressMeasure` across both `-interp` and `-compile` (see
+[Guard-based stubborn sets and BFS sleep-set POR](#guard-based-stubborn-sets-and-bfs-sleep-set-por)
+and [Zero-regress sweep-line progress measures](#zero-regress-sweep-line-progress-measures) for exact
+probe bounds, supported patterns, refusals, and TCB).
 
 ### Certificate goal and soundness boundary
 
@@ -1214,6 +1226,93 @@ forward-stratum successors were staged before the violation and their stratum ne
   progress evaluation (`tlx-value`, `tlx-layout`, `tlx-eval`, `tlx-compile`), `tlx-runtime`
   stratum staging/eviction, and offline Lean checking remain in the TCB.
 
+## Guard-based stubborn sets and BFS sleep-set POR
+
+`stubborn-por` (`crates/tlx-sema/src/optimize/phase/por/`,
+[proofs/por/README.md](../proofs/por/README.md)) synthesizes and Lean-certifies guard-based
+necessary-enabling-set (NES) stubborn sets combined with multi-arrival BFS sleep-set propagation
+and the parallel GSEA Open/Closed cycle proviso (`tlx_runtime::TransitionPor`) under `-optimize`
+(unless `-tlc` or `-noproject` is passed). Unlike state-projection quotients, POR reduces both
+generated transitions and intermediate distinct states by pruning commutative interleavings while
+preserving safety invariants, state/action constraints, action properties, and deadlock verdicts
+across `1w`–`16w` and across both `-interp` and `-compile` (`TLX_PARANOID=1`).
+
+- **Fine-grained action splitting (`<= 64` ground actions):** before POR synthesis,
+  `Interp::split_actions_for_por` extends TLC-style top-level splitting by also distributing
+  multi-branch conjuncts after pure action-free leading guards (`g_0 /\ ... /\ B /\ tail`) and
+  pure action-free `IF cond THEN A ELSE B` branches while preserving exact evaluation and
+  error-short-circuit order. Split actions are installed onto the model only if `stubborn-por`
+  commits; exceeding `MAX_POR_ACTIONS = 64` or encountering non-constant domains falls back cleanly.
+- **Shared dependency algebra & NES precision:** reuses `phase::action_dep` (`SlotLayout`,
+  `ActionFootprint`, `record_non_union_set_reads`, `effect_can_enable`, `SymContext`) over
+  multi-dimensional flattened Phase, Data, Nat, and Set slots (including 2D/3D maps such as
+  `disk[d][p]` and append-only message sets `msgs \cup {[type |-> "1a", ...]}`). Pairwise
+  independence holds whenever two distinct actions have disjoint read/write slot footprints, perform
+  pure commutative `SetUnion` appends without reading the set, or carry mutually exclusive leading
+  guards where neither action can enable the other's guard (preserving unconditional BFS sleep-set
+  soundness). `SetHasTag` NES analysis tracks static record `type` tags added by `SetUnion` so
+  unrelated senders are excluded from a receiver's necessary enabling set.
+- **Certificate (`StubbornPorCertificate.lean`, `GeneratedStubbornPor`):** kernel-checked
+  (`by decide`) compact bitmask tables and balanced binary dispatch discharge `writesNatMaskOk`,
+  `writesSetMaskOk`, `unionSetMaskOk`, `phaseWritersOk`, `hasIndepPair`, `indepIrrefl`,
+  `indepSymm`, `indepSound`, `nesSound`, `interferenceSound`, `invisibleSound`, `guardReadsOk`,
+  and symmetry bijection and equivariance obligations (`actPermLeftInv`, `actPermRightInv`,
+  `indepEquiv`, `invisibleEquiv`) across the full `<= 64`-action range, proving
+  `independent_diamond`, `nes_sound`, `orbit_equivariant`,
+  `sleep_sets_preserve_reachable_and_deadlock`, `stubborn_gsea_preserves_safety_and_deadlock`,
+  and the unified combined search theorems
+  `combined_stubborn_sleep_gsea_preserves_safety_and_deadlock` and
+  `constrained_combined_stubborn_sleep_gsea_preserves_safety_and_deadlock` (covering combined
+  stubborn selection, multi-arrival BFS sleep-set propagation, delta wakeups, GSEA cycle proviso,
+  and supported certified quotients) over both `System` and `ConstrainedSystem` (the latter
+  requiring stutter-accepting `ACTION_CONSTRAINT` / `ACTION_PROP` and constraint preservation on
+  independent pairs).
+- **Runtime selection, shared guard evaluator & precedence:** `EvalPorPlan` compiles guard atoms
+  once and evaluates them through a single semantic owner (`tlx_value::por_guard` for `-interp`,
+  direct encoded-word and `ValueStore`-handle `tlx_layout::layout_tree::por_guard` for `-compile`,
+  cross-checked per state under `TLX_PARANOID=1`). In `-compile`, scalar (`Bool`/`Int`/`Atom`),
+  `Fcn`, `Record`, `Tuple`, `Seq`, `Union`, `Set` (both enumerated and bitset — the latter borrowing
+  from the node's one-time cached element universe table on `SetHasRecordTag`), `Map` (`Dense`
+  with scalar/rankable keys and `Sorted` with scalar keys), and immediate `Ref` paths avoid full
+  value decoding and per-call heap allocation; rare `Kind::Dyn`, non-immediate `Ref` index keys,
+  and non-scalar leaf equality comparisons fall back to decoding/thawing that leaf value. Guard
+  evaluation fails open (`true`, potentially enabled) on unexpected shapes or missing keys/fields
+  so POR never hides a TLA+ runtime error. At each state (when strict stubborn selection is
+  enabled), stubborn closure starts from potentially enabled invisible seeds, adding
+  minimum-cardinality falsified-guard `nes_masks` for guard-disabled actions (which need not be
+  invisible) and `interference_masks` for potentially enabled invisible actions. Bounded probing
+  (`<= 1,024` admitted states, `20 ms`, under RAII `ProbeScope`) checks whether strict stubborn
+  selection witnesses a state where a selected action admits a non-closed successor and an
+  unselected action admits a distinct successor:
+  - Active `tau-confluence` (`tau_action_count > 0`) stays in place (`stubborn-por` declines).
+  - Active stubborn-set pruning (`stubborn_active == true`) takes priority over
+    `sweep-line-progress` (reporting `stubborn+sleep` when sleep sets are enabled or `stubborn-only`
+    when coarse fingerprints/symmetry disable raw sleep masks).
+  - Otherwise `sweep-line-progress` runs first; sleep-sets-only `stubborn-por` installs only when
+    `sweep-line-progress` declines and sleep sets are enabled (`!coarse_fingerprint() ||
+    sleep_set_coarse_safe()`), disabling strict stubborn selection at runtime
+    (`stubborn_enabled = false`) and reporting `sleep-sets`.
+  - See [scale.md](scale.md) section 4.1 for `PorTable`'s half-`-maxmem` slot cap, frozen-shard
+    full-expansion fallback, and mutual exclusion with sweep-line stratum eviction.
+- **Symmetry, `VIEW`, refusals & Trusted Computing Base (TCB):** composes orthogonally with
+  certified symmetry (`Model`, `Str`, `Int` groups and explicit generators via Emerson–Jha–Peled
+  orbit equivariance; when any generator permutes action indices, `sleep_set_coarse_safe()` returns
+  `false` so raw sleep masks stay off while stubborn sets + GSEA remain active) and with certified
+  state projections (except `OrderedProjection`; sleep sets stay enabled on bijective
+  `IdentityTuple` `VIEW`s and `unobserved-state-projection` / `derived-state-projection`, and
+  disable conservatively on other quotients). Fails closed on `-tlc`, `-noproject`, uncertified /
+  lossy user `VIEW`s (`OmittingTuple`, `Custom`), temporal/liveness properties, representative-ordered
+  runs, `TLCExt!Trace`, `_POSSIBLE`, `POSTCONDITION`, `ALIAS`, lowered `-maxSetSize`, non-stuttering
+  `ACTION_CONSTRAINT` / `ACTION_PROP`, and order-sensitive/stateful effects (`TLCGet`/`TLCSet`,
+  `Print`, randomness, I/O). Observed `-dump` traversals bypass `stubborn-por` (and
+  `sweep-line-progress`): under `-interp -optimize -dump` neither stage is installed or reported,
+  while under `-compile -optimize -dump` the main search uses POR and the separate dump replay runs
+  without POR (potentially traversing a much larger graph than the reduced main search, with a dump
+  header matching only reductions active during the dump pass; see [usage.md](usage.md) section
+  9.1). HIR lowering, fine-grained action splitting, shared guard evaluation,
+  `tlx-runtime`'s `PorTable` / GSEA cycle-proviso driver, and offline Lean checking remain in the
+  TCB.
+
 ## Sender-anonymous message-count projection
 
 `message-count-projection` (`crates/tlx-sema/src/optimize/phase/msg_count/`,
@@ -1293,9 +1392,11 @@ exit behavior are documented in
 [configuration.md](configuration.md#command-line-options-tlx-check-spectla-options). When a single
 reduction applies (or when `-optimize` selects no applicable rule, writing a valid `Rules.lean`
 no-pass record), `tlx` writes `<hash>/Optimization.lean`. When orthogonal `ReductionPipeline` stages
-compose (for example `phase-field-projection` + symmetry plus `sweep-line-progress`), all stage
+compose (for example `phase-field-projection` + symmetry plus `sweep-line-progress`, or symmetry
+plus `stubborn-por`), all stage
 certificates are written into one content-addressed bundle directory: `<hash>/Optimization.lean` for
-stage 0 and `<hash>/<idx>_<rule>.lean` siblings (such as `1_sweep-line-progress.lean`) for each
+stage 0 and `<hash>/<idx>_<rule>.lean` siblings (such as `1_sweep-line-progress.lean` or
+`1_stubborn-por.lean`) for each
 subsequent stage, with every path printed before exploration starts.
 
 Each generated file is self-contained (requiring only core Lean 4, tested with Lean 4.34.1, with no

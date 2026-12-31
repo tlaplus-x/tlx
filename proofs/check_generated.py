@@ -47,6 +47,7 @@ SUPPORTED_NAMESPACES = (
     "GeneratedSequentialProjection",
     "GeneratedSequentialSymmetry",
     "GeneratedMessageCount",
+    "GeneratedStubbornPor",
 )
 # Representative tracked specifications covering every supported generated
 # certificate namespace when check_generated.py is invoked without explicit files.
@@ -264,6 +265,17 @@ DEFAULT_CASES = (
     ("GeneratedMessageCount", "check", "proofs/msg_count/BroadcastConstrained.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedMessageCount", "check", "proofs/msg_count/BroadcastLiveness.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
     ("GeneratedMessageCount", "check", "proofs/msg_count/FlatTupleBuffer.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    ("GeneratedStubbornPor", "check", "proofs/por/DiskDiamond.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
+    ("GeneratedStubbornPor", "check", "proofs/por/DiskDiamond.tla", None, ("-interp", "-optimize"), (0,)),
+    (
+        "GeneratedStubbornPor",
+        "check",
+        "proofs/por/DiskDiamond.tla",
+        "CONSTANTS\n  Proc = {p1, p2}\n  Disk = {d1, d2}\nINIT Init\nNEXT Next\nINVARIANT Agreement\nCONSTRAINT Agreement\nCHECK_DEADLOCK FALSE\n",
+        ("-interp", "-optimize", "-noautosymmetry"),
+        (0,),
+    ),
+    ("GeneratedStubbornPor", "check", "proofs/por/MsgDiamond.tla", None, ("-interp", "-optimize", "-noautosymmetry"), (0,)),
 )
 THEOREMS = {
     "certificate", "optimization_correct", "specification_correct",
@@ -519,6 +531,13 @@ MUTATION_RULES = {
         ("| .subsetPool => ∀ i, subset (buf i) pool", "| .subsetPool => True", "dropped subsetPool initial containment"),
         ("pre ix k < src k ∧\n      post ix = incBucket (pre ix) k ∧", "True ∧\n      post ix = incBucket (pre ix) k ∧", "dropped insertFresh capacity guard in stepBufReducedRel"),
         ("| .resetIdx .subsetPool => false", "| .resetIdx .subsetPool => true", "accepted subsetPool reset in stepBufPreservesBufEq"),
+    ),
+    "GeneratedStubbornPor": (
+        ("!(writesPhase a i && writesPhase b i))", "true)", "accepted conflicting phase writers in slotDisjointIndep"),
+        ("(sa.isUnion && sb.isUnion && !readsSet a l && !readsSet b l))", "(sa.isUnion && sb.isUnion))", "dropped non-read check for commutative SetUnion in slotDisjointIndep"),
+        ("| .union (some ts) => ts.contains t", "| .union (some ts) => ts.contains (t + 1)", "shifted tagged SetUnion enabling tag check in guardCanEnable"),
+        ("| .gt | .ge => decide (0 < hi)", "| .gt | .ge => decide (1 < hi)", "off-by-one positive delta enabling check in guardCanEnable"),
+        ("finAll PCount (fun i => !(wPhase i && oPhase i))", "true", "dropped phase observation check in maskSlotPreserved"),
     ),
 }
 
@@ -964,7 +983,7 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
     has_commutes = has_preamble_decl(preamble, "theorem Decision.commutes")
     is_constrained = (
         has_decl_line(gen_block, "def constrainedAfter := (model sem).constrainedReduced")
-        or (namespace == "GeneratedSweepLine" and has_decl_line(gen_block, "def constrainedAfter := (model sem).constrainedConcrete"))
+        or (namespace in {"GeneratedSweepLine", "GeneratedStubbornPor"} and has_decl_line(gen_block, "def constrainedAfter := (model sem).constrainedConcrete"))
         or (namespace == "GeneratedConfluenceSymmetry" and has_decl_line(gen_block, "def constrainedBefore := (model sem).constrainedConcrete"))
         or (
             namespace in {"GeneratedDerivedState", "GeneratedSequentialProjection", "GeneratedSequentialSymmetry", "GeneratedMessageCount"}
@@ -1030,6 +1049,15 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
             "stratum_closed_unreachable",
             "progress_orbit_invariant",
         }
+    if namespace == "GeneratedStubbornPor":
+        theorems |= {
+            "independent_diamond",
+            "nes_sound",
+            "orbit_equivariant",
+            "sleep_sets_preserve_reachable_and_deadlock",
+            "stubborn_gsea_preserves_safety_and_deadlock",
+            "combined_stubborn_sleep_gsea_preserves_safety_and_deadlock",
+        }
     if namespace in {
         "GeneratedTemporalSymmetry",
         "GeneratedTemporalSubgroupSymmetry",
@@ -1092,6 +1120,12 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
             theorems |= {"symmetry_constrained_certificate"}
         if namespace == "GeneratedSweepLine":
             theorems |= {"admitted_no_regress", "admitted_stratum_closed_unreachable"}
+        if namespace == "GeneratedStubbornPor":
+            theorems |= {
+                "constrained_sleep_sets_preserve_reachable_and_deadlock",
+                "constrained_stubborn_gsea_preserves_safety_and_deadlock",
+                "constrained_combined_stubborn_sleep_gsea_preserves_safety_and_deadlock",
+            }
     if has_erasure_constrained:
         theorems |= {"erasure_constrained_certificate"}
     if has_const_declared:
@@ -1654,19 +1688,148 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                         "corrupted natPermInv bijection inverse",
                     )
 
+            if namespace == "GeneratedStubbornPor":
+                def _eval_nat_dispatch(expr: str, var: str, count: int) -> list[int]:
+                    tokens = re.findall(r"\(|\)|if|then|else|<|[A-Za-z_][A-Za-z0-9_.]*|0x[0-9a-fA-F]+|\d+", expr)
+                    pos = 0
+
+                    def parse_node():
+                        nonlocal pos
+                        if pos >= len(tokens):
+                            raise RuntimeError(f"{path}: unexpected end of dispatch expression: {expr}")
+                        if tokens[pos] == "(":
+                            pos += 1
+                            val = parse_node()
+                            if pos >= len(tokens) or tokens[pos] != ")":
+                                raise RuntimeError(f"{path}: missing ')' in dispatch expression: {expr}")
+                            pos += 1
+                            return val
+                        if tokens[pos] == "if":
+                            pos += 1
+                            if pos + 2 >= len(tokens) or tokens[pos] != f"{var}.val" or tokens[pos + 1] != "<":
+                                raise RuntimeError(f"{path}: unexpected if-condition in dispatch expression: {expr}")
+                            mid = int(tokens[pos + 2], 0)
+                            pos += 3
+                            if pos >= len(tokens) or tokens[pos] != "then":
+                                raise RuntimeError(f"{path}: missing 'then' in dispatch expression: {expr}")
+                            pos += 1
+                            lo_fn = parse_node()
+                            if pos >= len(tokens) or tokens[pos] != "else":
+                                raise RuntimeError(f"{path}: missing 'else' in dispatch expression: {expr}")
+                            pos += 1
+                            hi_fn = parse_node()
+                            return lambda i, m=mid, lf=lo_fn, hf=hi_fn: lf(i) if i < m else hf(i)
+                        lit = int(tokens[pos], 0)
+                        pos += 1
+                        return lambda _i, v=lit: v
+
+                    fn = parse_node()
+                    if pos != len(tokens):
+                        raise RuntimeError(f"{path}: trailing tokens in dispatch expression: {expr}")
+                    return [fn(i) for i in range(count)]
+
+                act_count_m = re.search(r"(?m)^abbrev ActCount : Nat := (\d+)$", gen_block)
+                inv_m = re.search(r"(?m)^(def invisibleMask : Nat := )([^\n]+)$", gen_block)
+                nes_m = re.search(r"(?m)^(def nesMask [^\n]+\n  )([^\n]+)$", gen_block)
+                indep_m = re.search(r"(?m)^(def independentMask \()_?(a : Fin ActCount\) : Nat :=\n  )([^\n]+)$", gen_block)
+                int_m = re.search(r"(?m)^(def interferenceMask [^\n]+\n  )([^\n]+)$", gen_block)
+                if act_count_m is None or inv_m is None:
+                    raise RuntimeError(f"{path}: missing ActCount or invisibleMask in GeneratedStubbornPor")
+                if nes_m is None:
+                    raise RuntimeError(f"{path}: missing def nesMask in GeneratedStubbornPor")
+                if indep_m is None:
+                    raise RuntimeError(f"{path}: missing def independentMask in GeneratedStubbornPor")
+                if int_m is None or "0x" not in int_m.group(2):
+                    raise RuntimeError(f"{path}: missing non-empty interferenceMask in GeneratedStubbornPor")
+
+                act_count = int(act_count_m.group(1))
+                all_acts_mask = (1 << act_count) - 1
+
+                # 1. Drop a true enabler from `nesMask` -> `nesSound` must fail
+                #    (inapplicable when all NES masks are legitimately zero, e.g. guard-free
+                #    or upper-bound-only monotonic-counter plans).
+                if "0x" in nes_m.group(2):
+                    def _drop_nes_enabler(m):
+                        body = m.group(2)
+                        mutated, count = re.subn(r"0x[0-9a-f]+", "0", body, count=1)
+                        if count != 1:
+                            raise RuntimeError(f"{path}: failed to zero a non-empty nesMask entry")
+                        return m.group(1) + mutated
+                    add_gen_decl_mutation(
+                        r"^(def nesMask [^\n]+\n  )([^\n]+)$",
+                        _drop_nes_enabler,
+                        "dropped true enabler from nesMask",
+                    )
+
+                # 2. Corrupt `independentMask`: mark conflicting writers independent when at least
+                #    one distinct pair is dependent (`indepSound` must fail); when every distinct
+                #    pair is already independent, mark self-actions independent (`indepIrrefl` must fail).
+                indep_vals = _eval_nat_dispatch(indep_m.group(3), "a", act_count)
+                has_dependent_pair = any(indep_vals[i] != (all_acts_mask ^ (1 << i)) for i in range(act_count))
+                if has_dependent_pair:
+                    add_gen_decl_mutation(
+                        r"^(def independentMask \()_?(a : Fin ActCount\) : Nat :=\n  )([^\n]+)$",
+                        lambda m: f"{m.group(1)}{m.group(2)}(2 ^ ActCount - 1) ^^^ (1 <<< a.val)",
+                        "marked conflicting writers independent",
+                    )
+                else:
+                    add_gen_decl_mutation(
+                        r"^(def independentMask \()_?(a : Fin ActCount\) : Nat :=\n  )([^\n]+)$",
+                        lambda m, full=all_acts_mask: f"{m.group(1)}_{m.group(2)}0x{full:x}",
+                        "marked self-action independent",
+                    )
+
+                # 3. Mark visible actions invisible -> `invisibleSound` must fail
+                #    (inapplicable when all actions are already invisible).
+                if int(inv_m.group(2), 0) != all_acts_mask:
+                    add_gen_decl_mutation(
+                        r"^(def invisibleMask : Nat := )([^\n]+)$",
+                        lambda m, full=all_acts_mask: f"{m.group(1)}0x{full:x}",
+                        "marked visible action invisible",
+                    )
+
+                # 4. Drop a dependent action from `interferenceMask` -> `interferenceSound` must fail
+                #    (always applicable because every action interferes with itself).
+                def _drop_interference(m):
+                    body = m.group(2)
+                    mutated, count = re.subn(r"0x[0-9a-f]+", "0", body, count=1)
+                    if count != 1:
+                        raise RuntimeError(f"{path}: failed to clear an interferenceMask entry")
+                    return m.group(1) + mutated
+                add_gen_decl_mutation(
+                    r"^(def interferenceMask [^\n]+\n  )([^\n]+)$",
+                    _drop_interference,
+                    "dropped dependent action from interferenceMask",
+                )
+
+                # 5. Corrupt `actPerm` when symmetry generators permute actions -> bijection/equivariance must fail.
+                ap_m = re.search(r"(?m)^(def actPerm [^\n]+\n  )([^\n]+)$", gen_block)
+                if ap_m is not None and "by decide" in ap_m.group(2):
+                    def _corrupt_act_perm(m):
+                        body = m.group(2)
+                        mutated, count = re.subn(r"⟨\d+, by decide⟩", "a", body, count=1)
+                        if count != 1:
+                            raise RuntimeError(f"{path}: failed to corrupt moved actPerm entry")
+                        return m.group(1) + mutated
+                    add_gen_decl_mutation(
+                        r"^(def actPerm [^\n]+\n  )([^\n]+)$",
+                        _corrupt_act_perm,
+                        "corrupted non-bijective actPerm action permutation",
+                    )
+
             after_pat = (
                 r"^def after := reduced \(before sem\) \(tauPrio sem\)$"
                 if namespace == "GeneratedConfluence"
                 else (
                     r"^def after := \(model sem\)\.concrete$"
-                    if namespace == "GeneratedSweepLine"
+                    if namespace in {"GeneratedSweepLine", "GeneratedStubbornPor"}
                     else r"^def after := \(model sem\)\.reduced$"
                 )
             )
             after_base = (
                 "reduced (before sem) (tauPrio sem)"
                 if namespace == "GeneratedConfluence"
-                else ("(model sem).concrete" if namespace == "GeneratedSweepLine" else "(model sem).reduced")
+                else ("(model sem).concrete" if namespace in {"GeneratedSweepLine", "GeneratedStubbornPor"} else "(model sem).reduced")
             )
             if namespace in {"GeneratedLive", "GeneratedFreshAllocSymmetry"} or is_partial:
                 add_gen_decl_mutation(
@@ -1730,10 +1893,14 @@ def plan_certificate(lean, path, negative, lean_pool=None, run_positive=True):
                             label,
                         )
                 else:
-                    constrained_base = "(model sem).constrainedConcrete" if namespace == "GeneratedSweepLine" else "(model sem).constrainedReduced"
+                    constrained_base = (
+                        "(model sem).constrainedConcrete"
+                        if namespace in {"GeneratedSweepLine", "GeneratedStubbornPor"}
+                        else "(model sem).constrainedReduced"
+                    )
                     constrained_pat = (
                         r"^def constrainedAfter := \(model sem\)\.constrainedConcrete$"
-                        if namespace == "GeneratedSweepLine"
+                        if namespace in {"GeneratedSweepLine", "GeneratedStubbornPor"}
                         else r"^def constrainedAfter := \(model sem\)\.constrainedReduced$"
                     )
                     constrained_fields = [

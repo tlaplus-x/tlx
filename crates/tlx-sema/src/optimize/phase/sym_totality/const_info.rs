@@ -286,7 +286,7 @@ pub(in crate::optimize::phase) fn def_is_pure(
         cfg,
         redirect,
         root_def,
-        super::super::hir_util::PurityPolicy { reject_temporal: false },
+        super::super::hir_util::PurityPolicy { reject_temporal: false, allow_box_action: true },
         budget,
     )
 }

@@ -8,13 +8,14 @@ use crate::hir::{Expr, LocalId, VarId};
 use crate::Program;
 
 use super::super::action_dep::{
-    analyze_action_footprint, ActionFootprint, NormalizedAction, SlotEffect, SlotLayout, SlotLayoutConfig, SlotRef, SlotStep, SlotTree,
+    analyze_action_footprint, atom_to_cfg, build_sym_generators, leaf_is_plain_int, map_dom_allows_int_perm, ActionFootprint, AtomPerm,
+    NormalizedAction, SlotEffect, SlotLayout, SlotLayoutConfig, SlotRef, SlotStep, SlotTree,
 };
-use super::super::domain::{cfg_atom, Atom};
+use super::super::domain::Atom;
 use super::super::nonneg::{init_establishes_func, init_establishes_nonneg_path};
-use super::super::spec::{full_product_generators, ScalarsetLayout, SymGroupKind};
+use super::super::spec::SymGroupKind;
 use super::super::{Branch, EvalCtx};
-use super::{atom_to_cfg, ProgressPlan, ProgressTerm, SweepLineFilter, SweepLineSymContext};
+use super::{ProgressPlan, ProgressTerm, SweepLineFilter, SweepLineSymContext};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum LeanNatOp {
@@ -109,50 +110,6 @@ pub(super) struct SweepLineAnalysis {
     pub set_perm_inv: Vec<Vec<usize>>,
     pub dom_perm: Vec<Vec<usize>>,
     pub dom_perm_inv: Vec<Vec<usize>>,
-}
-
-/// One atom-level symmetry generator bijection.
-#[derive(Clone, Debug)]
-struct AtomPerm {
-    fwd: BTreeMap<Atom, Atom>,
-    inv: BTreeMap<Atom, Atom>,
-}
-
-impl AtomPerm {
-    fn from_pairs(pairs: Vec<(Atom, Atom)>) -> Option<Self> {
-        let mut fwd = BTreeMap::new();
-        let mut inv = BTreeMap::new();
-        for (a, b) in pairs {
-            if fwd.insert(a.clone(), b.clone()).is_some() || inv.insert(b, a).is_some() {
-                return None;
-            }
-        }
-        // Every mapped image must also appear in the domain so `fwd` is closed.
-        if fwd.keys().count() != inv.keys().count() || !fwd.values().all(|v| fwd.contains_key(v)) {
-            return None;
-        }
-        Some(Self { fwd, inv })
-    }
-
-    fn apply(&self, atom: &Atom, allow_int: bool) -> Atom {
-        match atom {
-            Atom::Bool(_) => atom.clone(),
-            Atom::Num(_) if !allow_int => atom.clone(),
-            _ => self.fwd.get(atom).cloned().unwrap_or_else(|| atom.clone()),
-        }
-    }
-
-    fn apply_inv(&self, atom: &Atom, allow_int: bool) -> Atom {
-        match atom {
-            Atom::Bool(_) => atom.clone(),
-            Atom::Num(_) if !allow_int => atom.clone(),
-            _ => self.inv.get(atom).cloned().unwrap_or_else(|| atom.clone()),
-        }
-    }
-
-    fn moves_int(&self) -> bool {
-        self.fwd.keys().any(|a| matches!(a, Atom::Num(_)))
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -261,44 +218,6 @@ pub(super) fn analyze(
     })
 }
 
-fn build_sym_generators(sym: &SweepLineSymContext) -> Option<Vec<AtomPerm>> {
-    let mut gens = Vec::new();
-    let mut group_atoms: Vec<Vec<Atom>> = Vec::new();
-    for g in &sym.groups {
-        let atoms = g.to_atoms()?;
-        if atoms.len() >= 2 {
-            group_atoms.push(atoms);
-        }
-    }
-    if !group_atoms.is_empty() {
-        let sizes: Vec<usize> = group_atoms.iter().map(Vec::len).collect();
-        for gen_tables in full_product_generators(&sizes)? {
-            let mut pairs = Vec::new();
-            for (atoms, table) in group_atoms.iter().zip(gen_tables.iter()) {
-                for (i, &img) in table.iter().enumerate() {
-                    if img != i {
-                        pairs.push((atoms[i].clone(), atoms[img].clone()));
-                    }
-                }
-            }
-            if !pairs.is_empty() {
-                gens.push(AtomPerm::from_pairs(pairs)?);
-            }
-        }
-    }
-    for raw_gen in &sym.extra_generators {
-        if raw_gen.is_empty() {
-            continue;
-        }
-        let mut pairs = Vec::with_capacity(raw_gen.len());
-        for (a, b) in raw_gen {
-            pairs.push((cfg_atom(a)?, cfg_atom(b)?));
-        }
-        gens.push(AtomPerm::from_pairs(pairs)?);
-    }
-    Some(gens)
-}
-
 fn build_slot_perms(slots: &[SelectedSlot], gens: &[AtomPerm]) -> Option<(Vec<Vec<usize>>, Vec<Vec<usize>>)> {
     let mut index_of: BTreeMap<&SlotCoord, usize> = BTreeMap::new();
     for (idx, s) in slots.iter().enumerate() {
@@ -334,47 +253,6 @@ fn build_slot_perms(slots: &[SelectedSlot], gens: &[AtomPerm]) -> Option<(Vec<Ve
         inv_all.push(inv);
     }
     Some((fwd_all, inv_all))
-}
-
-fn leaf_is_plain_int(sym: &SweepLineSymContext, has_int_sym: bool, var: VarId, path: &[SlotStep]) -> bool {
-    if !has_int_sym {
-        return true;
-    }
-    let Some(layouts) = &sym.var_layouts else {
-        return false;
-    };
-    let Some(mut cur) = layouts.get(var.idx()) else {
-        return false;
-    };
-    for step in path {
-        cur = match (cur, step) {
-            (ScalarsetLayout::Plain, _) => return true,
-            (ScalarsetLayout::Func { range, .. }, SlotStep::Index(_)) => range.as_ref(),
-            (ScalarsetLayout::Record(fs), SlotStep::Field(f)) => fs.get(f).unwrap_or(&ScalarsetLayout::Plain),
-            _ => return false,
-        };
-    }
-    matches!(cur, ScalarsetLayout::Plain)
-}
-
-fn map_dom_allows_int_perm(sym: &SweepLineSymContext, has_int_sym: bool, var: VarId, depth_idx: usize) -> Option<bool> {
-    if !has_int_sym {
-        return Some(false);
-    }
-    let layouts = sym.var_layouts.as_ref()?;
-    let mut cur = layouts.get(var.idx())?;
-    for _ in 0..depth_idx {
-        cur = match cur {
-            ScalarsetLayout::Plain => return Some(false),
-            ScalarsetLayout::Func { range, .. } => range.as_ref(),
-            _ => return None,
-        };
-    }
-    match cur {
-        ScalarsetLayout::Plain => Some(false),
-        ScalarsetLayout::Func { dom, .. } => Some(dom.has_int_key()),
-        _ => None,
-    }
 }
 
 fn keys_closed_under_gens(keys: &BTreeSet<Atom>, gens: &[AtomPerm], allow_int: bool) -> bool {
