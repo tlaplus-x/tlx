@@ -493,7 +493,7 @@ impl<'a> SubsetBase<'a> {
     /// `(lo, hi)` when the base is a non-empty integer interval `lo..hi`.
     pub fn as_interval(&self) -> Option<(i64, i64)> {
         match self.0 {
-            crate::repr::Elems::Range(lo, len) if len > 0 => Some((lo, lo + len as i64 - 1)),
+            crate::repr::Elems::Range(lo, len) if len > 0 => Some((lo, lo + (len as i64 - 1))),
             _ => None,
         }
     }
@@ -913,6 +913,55 @@ mod tests {
         .unwrap_err();
         assert_eq!(e.to_string(), "first error");
         assert_eq!(visits, 1, "the first error ends the enumeration");
+    }
+
+    #[test]
+    fn subset_base_interval_endpoint_at_i64_max() {
+        let hi = i64::MAX;
+        let s = crate::ops::powerset(&Value::Interval(hi, hi)).unwrap();
+        let p = crate::ops::prepare_enumerated(&s).unwrap();
+        assert_eq!(p.next_subset_base().unwrap().as_interval(), Some((hi, hi)));
+    }
+
+    #[test]
+    fn subset_base_reports_inclusive_interval_endpoints_and_controls() {
+        let ranges = [(i64::MAX, i64::MAX), (i64::MAX - 1, i64::MAX), (i64::MIN, i64::MIN), (-3, 4), (0, 0)];
+        for (lo, hi) in ranges {
+            let s = crate::ops::powerset(&Value::Interval(lo, hi)).unwrap();
+            let p = crate::ops::prepare_enumerated(&s).unwrap();
+            let base = p.next_subset_base().unwrap();
+            assert_eq!(base.as_interval(), Some((lo, hi)), "{lo}..{hi}");
+            assert_eq!(base.get(0).as_int().unwrap(), lo, "first of {lo}..{hi}");
+            assert_eq!(base.get(base.len() - 1).as_int().unwrap(), hi, "last of {lo}..{hi}");
+        }
+
+        let empty_interval = crate::ops::powerset(&Value::Interval(1, 0)).unwrap();
+        let empty_interval_base = crate::ops::prepare_enumerated(&empty_interval).unwrap();
+        let empty_interval_base = empty_interval_base.next_subset_base().unwrap();
+        assert!(empty_interval_base.is_empty());
+        assert_eq!(empty_interval_base.as_interval(), None);
+
+        let empty_set = crate::ops::powerset(&Value::empty_set()).unwrap();
+        let empty_base = crate::ops::prepare_enumerated(&empty_set).unwrap();
+        assert_eq!(empty_base.next_subset_base().unwrap().as_interval(), None);
+
+        let explicit = crate::ops::powerset(&Value::set_from(vec![Value::Int(1), Value::Int(3)]).unwrap()).unwrap();
+        let explicit_base = crate::ops::prepare_enumerated(&explicit).unwrap();
+        assert_eq!(explicit_base.next_subset_base().unwrap().as_interval(), None);
+    }
+
+    #[test]
+    fn subset_base_rejects_an_overwide_interval() {
+        let overwide = crate::ops::powerset(&Value::Interval(i64::MIN, i64::MAX)).unwrap();
+        let e = match crate::ops::prepare_enumerated(&overwide) {
+            Ok(_) => panic!("an overwide interval must be rejected"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            e.to_string(),
+            "Size of interval value exceeds the maximum representable size (32bits): \
+-9223372036854775808..9223372036854775807."
+        );
     }
 
     /// `SUBSET S` over a base that `is_enumerable` accepts but that cannot be
