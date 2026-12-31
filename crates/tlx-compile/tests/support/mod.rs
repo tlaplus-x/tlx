@@ -11,7 +11,7 @@ use tlx_layout::{Layout, Shape};
 use tlx_runtime::fpset::MIN_SLOTS;
 use tlx_runtime::{explore, FpConfig, Model, Options, Outcome, Report};
 use tlx_testkit::diff::{expr_kinds, stmt_kinds, Harness};
-use tlx_testkit::spec;
+use tlx_testkit::{seed, spec};
 
 /// Compiled backend configurations (`ir`, `c`, and `jit` when enabled) for
 /// normal or `TLX_PARANOID=1` exploration.
@@ -77,6 +77,55 @@ pub(crate) fn assert_native_and_agree(h: &Harness, what: &str, seed: u64) {
     assert_eq!(native.unsupported, 0, "{what}: {}", report.render());
     assert!(ir.agree > 0 && native.agree > 0, "{what}: {}", report.render());
     assert_all_tiers_agree(h, what, 2_000, false);
+}
+
+/// Assert `h` reaches native agreement and that default-mode and compatibility
+/// (`-tlc`) exploration agree across the interpreter and every compiled backend,
+/// including both normal and `TLX_PARANOID=1` settings.
+pub(crate) fn assert_default_and_tlc_agree(name: &str, tla: &str, cfg: &str, h: &Harness, seed_val: u64) {
+    assert_native_and_agree(h, name, seed(seed_val));
+    for paranoid in [false, true] {
+        for (backend, settings) in backends(paranoid) {
+            let base = Arc::new(spec::load(tla, cfg));
+            let model = EncModel::new(base.clone(), h.layout.clone(), vec![], &settings);
+            let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
+            let interp = explore(base.as_ref(), &opts);
+            let compiled = explore(&model, &opts);
+            assert_eq!(compiled.outcome, interp.outcome, "{name} [{backend}, paranoid={paranoid}] default outcome");
+            assert_eq!(compiled.stats.distinct, interp.stats.distinct, "{name} [{backend}, paranoid={paranoid}] default distinct");
+        }
+    }
+    assert_explore_all_backends_and_paranoid(tla, cfg, &h.layout, name);
+}
+
+/// Assert that the interpreter and every compiled backend reject `tla`/`cfg`
+/// with an error containing `msg_substr` in both default and compatibility
+/// modes, and that bounded reachable checking agrees across all tiers.
+pub(crate) fn assert_both_error_all_backends(name: &str, tla: &str, cfg: &str, msg_substr: &str) {
+    let base = Arc::new(spec::load(tla, cfg));
+    let h = Harness::new(tla, cfg);
+    let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
+    for compatibility in [false, true] {
+        base.ip.set_compatibility(compatibility);
+        let interp = explore(base.as_ref(), &opts);
+        assert!(
+            matches!(&interp.outcome, Outcome::Error(e) if e.message.contains(msg_substr)),
+            "{name} (compat={compatibility}): expected interpreter error containing {msg_substr:?}, got {:?}",
+            interp.outcome
+        );
+        for paranoid in [false, true] {
+            for (backend, settings) in backends(paranoid) {
+                let model = EncModel::new(base.clone(), h.layout.clone(), vec![], &settings);
+                let compiled = explore(&model, &opts);
+                assert!(
+                    matches!(&compiled.outcome, Outcome::Error(e) if e.message.contains(msg_substr)),
+                    "{name} (compat={compatibility}, {backend}, paranoid={paranoid}): expected error containing {msg_substr:?}, got {:?}",
+                    compiled.outcome
+                );
+            }
+        }
+    }
+    assert_all_tiers_agree(&h, name, 64, true);
 }
 
 /// Observe all reachable states of `base` via BFS and finalize their inferred

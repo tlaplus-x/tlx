@@ -16,51 +16,14 @@ use tlx_runtime::{explore, Options, Outcome};
 use tlx_testkit::diff::Harness;
 use tlx_testkit::{module, seed, spec, Rng};
 
-use crate::support::{all_kinds, assert_all_tiers_agree, assert_explore_all_backends_and_paranoid, assert_native_and_agree, backends};
+use crate::support::{
+    all_kinds, assert_all_tiers_agree, assert_both_error_all_backends, assert_default_and_tlc_agree,
+    assert_explore_all_backends_and_paranoid, backends,
+};
 
-fn assert_zero_host_regions_and_all_backends(name: &str, tla: &str, cfg: &str, h: &Harness, seed_val: u64) {
+fn assert_zero_host_regions(name: &str, h: &Harness) {
     assert!(h.notes.is_empty(), "{name}: lowering notes: {:?}", h.notes);
     assert_eq!(h.lib.as_ref().expect("native C library built").n_regions(), 0, "{name}: expected 0 host regions");
-    assert_native_and_agree(h, name, seed(seed_val));
-    for paranoid in [false, true] {
-        for (backend, settings) in backends(paranoid) {
-            let base = Arc::new(spec::load(tla, cfg));
-            let model = EncModel::new(base.clone(), h.layout.clone(), vec![], &settings);
-            let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
-            let interp = explore(base.as_ref(), &opts);
-            let compiled = explore(&model, &opts);
-            assert_eq!(compiled.outcome, interp.outcome, "{name} [{backend}, paranoid={paranoid}] default outcome");
-            assert_eq!(compiled.stats.distinct, interp.stats.distinct, "{name} [{backend}, paranoid={paranoid}] default distinct");
-        }
-    }
-    assert_explore_all_backends_and_paranoid(tla, cfg, &h.layout, name);
-}
-
-fn assert_both_error_all_backends(name: &str, tla: &str, cfg: &str, msg_substr: &str) {
-    let base = Arc::new(spec::load(tla, cfg));
-    let h = Harness::new(tla, cfg);
-    let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
-    for compatibility in [false, true] {
-        base.ip.set_compatibility(compatibility);
-        let interp = explore(base.as_ref(), &opts);
-        assert!(
-            matches!(&interp.outcome, Outcome::Error(e) if e.message.contains(msg_substr)),
-            "{name} (compat={compatibility}): expected interpreter error containing {msg_substr:?}, got {:?}",
-            interp.outcome
-        );
-        for paranoid in [false, true] {
-            for (backend, settings) in backends(paranoid) {
-                let model = EncModel::new(base.clone(), h.layout.clone(), vec![], &settings);
-                let compiled = explore(&model, &opts);
-                assert!(
-                    matches!(&compiled.outcome, Outcome::Error(e) if e.message.contains(msg_substr)),
-                    "{name} (compat={compatibility}, {backend}, paranoid={paranoid}): expected error containing {msg_substr:?}, got {:?}",
-                    compiled.outcome
-                );
-            }
-        }
-    }
-    assert_all_tiers_agree(&h, name, 64, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -114,7 +77,8 @@ Inv ==
     let h = Harness::new(&tla, cfg);
     let kinds = all_kinds(&h);
     assert!(kinds.contains("UnionFold"), "expected native UnionFold in lowered IR, got {kinds:?}");
-    assert_zero_host_regions_and_all_backends("diskpaxos_shaped_inv", &tla, cfg, &h, 0x4131);
+    assert_zero_host_regions("diskpaxos_shaped_inv", &h);
+    assert_default_and_tlc_agree("diskpaxos_shaped_inv", &tla, cfg, &h, 0x4131);
 
     // Also verify `enc::check` runs cleanly on multi-worker exploration.
     let base = Arc::new(spec::load(&tla, cfg));
@@ -168,7 +132,8 @@ Inv ==
     let kinds = all_kinds(&h);
     assert!(kinds.contains("UnionFold"), "expected UnionFold in lowered IR, got {kinds:?}");
     assert!(kinds.contains("MapSet"), "expected MapSet in lowered IR, got {kinds:?}");
-    assert_zero_host_regions_and_all_backends("multi_bound_spellings", &tla, cfg, &h, 0x4132);
+    assert_zero_host_regions("multi_bound_spellings", &h);
+    assert_default_and_tlc_agree("multi_bound_spellings", &tla, cfg, &h, 0x4132);
 }
 
 #[test]
@@ -193,7 +158,8 @@ Inv ==
     let cfg = "CONSTANT BaseSet <- BaseSetImpl\nCONSTANT Ballot <- BallotImpl\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     let tla = module("ConstAndHigherOrderPeel", src);
     let h = Harness::new(&tla, cfg);
-    assert_zero_host_regions_and_all_backends("const_and_higher_order_peel", &tla, cfg, &h, 0x4133);
+    assert_zero_host_regions("const_and_higher_order_peel", &h);
+    assert_default_and_tlc_agree("const_and_higher_order_peel", &tla, cfg, &h, 0x4133);
 }
 
 #[test]
@@ -214,7 +180,8 @@ Inv == \E b \in AllBallots : b = v
         "CONSTANT AllBallots <- AllBallotsImpl\nCONSTANT Ballot <- BallotImpl\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     let tla = module("ZeroArityConstUnionPeel", src);
     let h = Harness::new(&tla, cfg);
-    assert_zero_host_regions_and_all_backends("zero_arity_const_union_peel", &tla, cfg, &h, 0x4134);
+    assert_zero_host_regions("zero_arity_const_union_peel", &h);
+    assert_default_and_tlc_agree("zero_arity_const_union_peel", &tla, cfg, &h, 0x4134);
 }
 
 // ---------------------------------------------------------------------------
@@ -308,7 +275,8 @@ Inv ==
         Shape::Int { lo: 0, hi: 1 },
     ];
     let h_dyn = Harness::with_shapes(&tla_dyn, cfg, shapes);
-    assert_zero_host_regions_and_all_backends("empty_inner_tuple_dynamic", &tla_dyn, cfg, &h_dyn, 0x4135);
+    assert_zero_host_regions("empty_inner_tuple_dynamic", &h_dyn);
+    assert_default_and_tlc_agree("empty_inner_tuple_dynamic", &tla_dyn, cfg, &h_dyn, 0x4135);
 
     // 3. When BOTH domains are non-empty and the sequence has wrong length (`<<1>>`),
     //    the tuple-destructuring error MUST still fire in every backend.

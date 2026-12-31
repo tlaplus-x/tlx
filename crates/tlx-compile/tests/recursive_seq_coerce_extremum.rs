@@ -15,10 +15,10 @@ use tlx_compile::enc::{self, EncModel};
 use tlx_layout::{Layout, Shape};
 use tlx_runtime::{explore, Options, Outcome};
 use tlx_testkit::diff::{expr_kinds, host_callbacks, Harness, HOST_OPERATION_CALLBACKS};
-use tlx_testkit::{module, seed, spec};
+use tlx_testkit::{module, spec};
 use tlx_value::{Sym, Value};
 
-use crate::support::{all_kinds, assert_all_tiers_agree, assert_explore_all_backends_and_paranoid, assert_native_and_agree, backends};
+use crate::support::{all_kinds, assert_both_error_all_backends, assert_default_and_tlc_agree, backends};
 
 fn all_kinds_including_funcs(h: &Harness) -> std::collections::BTreeSet<&'static str> {
     let mut kinds = all_kinds(h);
@@ -46,50 +46,6 @@ fn assert_fully_typed_zero_host(h: &Harness, what: &str) {
     let callbacks = host_callbacks(&h.c_src);
     let delegated: Vec<&String> = callbacks.iter().filter(|c| HOST_OPERATION_CALLBACKS.contains(&c.as_str())).collect();
     assert!(delegated.is_empty(), "{what}: generated C delegates to host: {delegated:?}");
-}
-
-fn assert_default_and_tlc_all_backends(name: &str, tla: &str, cfg: &str, h: &Harness, seed_val: u64) {
-    assert_fully_typed_zero_host(h, name);
-    assert_native_and_agree(h, name, seed(seed_val));
-    for paranoid in [false, true] {
-        for (backend, settings) in backends(paranoid) {
-            let base = Arc::new(spec::load(tla, cfg));
-            let model = EncModel::new(base.clone(), h.layout.clone(), vec![], &settings);
-            let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
-            let interp = explore(base.as_ref(), &opts);
-            let compiled = explore(&model, &opts);
-            assert_eq!(compiled.outcome, interp.outcome, "{name} [{backend}, paranoid={paranoid}] default outcome");
-            assert_eq!(compiled.stats.distinct, interp.stats.distinct, "{name} [{backend}, paranoid={paranoid}] default distinct");
-        }
-    }
-    assert_explore_all_backends_and_paranoid(tla, cfg, &h.layout, name);
-}
-
-fn assert_both_error_all_backends(name: &str, tla: &str, cfg: &str, msg_substr: &str) {
-    let base = Arc::new(spec::load(tla, cfg));
-    let h = Harness::new(tla, cfg);
-    let opts = Options { workers: 1, check_deadlock: false, ..Options::default() };
-    for compatibility in [false, true] {
-        base.ip.set_compatibility(compatibility);
-        let interp = explore(base.as_ref(), &opts);
-        assert!(
-            matches!(&interp.outcome, Outcome::Error(e) if e.message.contains(msg_substr)),
-            "{name} (compat={compatibility}): expected interpreter error containing {msg_substr:?}, got {:?}",
-            interp.outcome
-        );
-        for paranoid in [false, true] {
-            for (backend, settings) in backends(paranoid) {
-                let model = EncModel::new(base.clone(), h.layout.clone(), vec![], &settings);
-                let compiled = explore(&model, &opts);
-                assert!(
-                    matches!(&compiled.outcome, Outcome::Error(e) if e.message.contains(msg_substr)),
-                    "{name} (compat={compatibility}, {backend}, paranoid={paranoid}): expected error containing {msg_substr:?}, got {:?}",
-                    compiled.outcome
-                );
-            }
-        }
-    }
-    assert_all_tiers_agree(&h, name, 64, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -167,7 +123,8 @@ Inv ==
     assert!(kinds_direct.contains("Collect"), "expected native Collect for OrderSet inside Linearize, got {kinds_direct:?}");
     assert!(!kinds_direct.contains("Interp"), "unexpected Interp in direct Linearize: {kinds_direct:?}");
     assert!(!kinds_direct.contains("ValOp"), "unexpected ValOp in direct Linearize: {kinds_direct:?}");
-    assert_default_and_tlc_all_backends("linearize_direct", &direct_tla, cfg, &h_direct, 0x4141);
+    assert_fully_typed_zero_host(&h_direct, "linearize_direct");
+    assert_default_and_tlc_agree("linearize_direct", &direct_tla, cfg, &h_direct, 0x4141);
 
     // (b) `LET`-bound (`into == None`): `LET s == Linearize(d2, <<n, r>>) IN log' = [log EXCEPT ![self] = s]`
     let let_tla = module("LinearizeLet", &make_spec("LET s == Linearize(d2, <<n, r>>) IN log' = [log EXCEPT ![self] = s]"));
@@ -177,7 +134,8 @@ Inv ==
     assert!(kinds_let.contains("Collect"), "expected native Collect for OrderSet inside Linearize, got {kinds_let:?}");
     assert!(!kinds_let.contains("Interp"), "unexpected Interp in LET-bound Linearize: {kinds_let:?}");
     assert!(!kinds_let.contains("ValOp"), "unexpected ValOp in LET-bound Linearize: {kinds_let:?}");
-    assert_default_and_tlc_all_backends("linearize_let", &let_tla, cfg, &h_let, 0x4142);
+    assert_fully_typed_zero_host(&h_let, "linearize_let");
+    assert_default_and_tlc_agree("linearize_let", &let_tla, cfg, &h_let, 0x4142);
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +200,8 @@ Inv ==
     let kinds = all_kinds(&h);
     assert!(kinds.contains("Call"), "expected compiled recursive Call, got {kinds:?}");
     assert!(!kinds.contains("Interp"), "unexpected Interp in recursive seq perturbations: {kinds:?}");
-    assert_default_and_tlc_all_backends("recursive_seq_perturbations", &tla, cfg, &h, 0x4143);
+    assert_fully_typed_zero_host(&h, "recursive_seq_perturbations");
+    assert_default_and_tlc_agree("recursive_seq_perturbations", &tla, cfg, &h, 0x4143);
 }
 
 #[test]
@@ -271,7 +230,8 @@ Inv == pair[1] >= 1 /\ pair[2] = pair[1] + 1 /\ pair[1] <= 4
     assert!(kinds.contains("Call"), "expected compiled recursive Call for Build, got {kinds:?}");
     assert!(!kinds.contains("ValOp"), "unexpected boxed ValOp in Build: {kinds:?}");
     assert!(!kinds.contains("Interp"), "unexpected Interp in Build: {kinds:?}");
-    assert_default_and_tlc_all_backends("state_dep_seq_into_tuple", &tla, cfg, &h, 0x4147);
+    assert_fully_typed_zero_host(&h, "state_dep_seq_into_tuple");
+    assert_default_and_tlc_agree("state_dep_seq_into_tuple", &tla, cfg, &h, 0x4147);
     let report = h.run_reachable(64);
     report.assert_ok("state_dep_seq_into_tuple_zero_bailout");
     let (ir, native) = report.totals();
@@ -316,7 +276,8 @@ Inv ==
         Shape::Int { lo: 0, hi: 2 },
     ];
     let h = Harness::with_shapes(&tla, cfg, shapes);
-    assert_default_and_tlc_all_backends("seq_small_to_wide_coerce", &tla, cfg, &h, 0x4144);
+    assert_fully_typed_zero_host(&h, "seq_small_to_wide_coerce");
+    assert_default_and_tlc_agree("seq_small_to_wide_coerce", &tla, cfg, &h, 0x4144);
     let interp = explore(&h.base, &Options { workers: 1, check_deadlock: false, ..Options::default() });
     assert_eq!(interp.outcome, Outcome::Ok);
     assert_eq!(interp.stats.distinct, 3);
@@ -429,7 +390,8 @@ Inv == step = 0 \/ (Len(dst) = Len(src) /\ \A i \in 1..Len(dst) : dst[i] = src[i
     ];
     let union_to_pair_layout = Arc::new(Layout::new(union_to_pair_shapes.clone()));
     let h_pad = Harness::with_shapes(&pad_tla, cfg, union_to_pair_shapes.clone());
-    assert_default_and_tlc_all_backends("seq_union_padding_ok", &pad_tla, cfg, &h_pad, 0x4145);
+    assert_fully_typed_zero_host(&h_pad, "seq_union_padding_ok");
+    assert_default_and_tlc_agree("seq_union_padding_ok", &pad_tla, cfg, &h_pad, 0x4145);
 
     // (b) An active element `i <= n` actually IS `<<>>` (disallowed union arm):
     //     must trigger layout-miss widening and match `-interp` (never corrupt!).
@@ -535,7 +497,8 @@ Inv ==
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
     let tla = module("UniqueExtremumPerturbations", src);
     let h = Harness::new(&tla, cfg);
-    assert_default_and_tlc_all_backends("unique_extremum_perturbations", &tla, cfg, &h, 0x4146);
+    assert_fully_typed_zero_host(&h, "unique_extremum_perturbations");
+    assert_default_and_tlc_agree("unique_extremum_perturbations", &tla, cfg, &h, 0x4146);
 }
 
 #[test]
