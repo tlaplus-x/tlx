@@ -46,6 +46,10 @@ required-features = ["interpreted", "values"]
 name = "layout_ser_corpus"
 required-features = ["interpreted", "values"]
 
+[[test]]
+name = "guarded_write_confluence"
+required-features = ["interpreted"]
+
 [dependencies]
 tlx-base.workspace = true
 serde_json = { version = "1", optional = true }
