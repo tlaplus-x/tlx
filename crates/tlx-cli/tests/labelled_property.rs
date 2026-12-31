@@ -1,7 +1,9 @@
 //! Expressions wrapped in TLA+ labels (`lbl :: e`) remain SANY `LabelNode`
-//! leaves during `PROPERTY` classification and `SPECIFICATION` splitting, so
-//! labelled constant/temporal/action properties match TLC across compatibility
-//! (`-tlc`) and default modes and every executor.
+//! leaves during `PROPERTY` classification and `SPECIFICATION` splitting,
+//! except that a labelled `[][A]_v` in a `PROPERTY` routes through the
+//! existing action-property checker (`docs/compat.md` D-40) instead of
+//! reproducing TLC's error 2214 rejection. All modes and executors share the
+//! same classification boundary.
 
 use std::path::Path;
 use std::time::Duration;
@@ -243,4 +245,386 @@ fn reviewer_round_2_labelled_next_initial_state_handling() {
         75,
         &["No next state actions defined to generate successor states from."],
     );
+}
+
+/// Execution matrix for labelled boxed-action properties (`CODE-19`, `CODE-20`):
+/// covers `-interp` and `-compile` in both `-tlc` and default modes, plus
+/// `TLX_NO_NATIVE=1` (closure IR) and `TLX_PARANOID=1` compiled cross-checks
+/// with `TLX_PRERUN_REUSE=0` so small bounded models enter compiled execution.
+/// `(name, is_tlc_mode, args, envs)`
+const ACTION_PROP_MODES: &[(&str, bool, &[&str], &[(&str, &str)])] = &[
+    ("tlc-interp", true, &["-tlc", "-interp", "-workers", "1", "-deadlock"], &[]),
+    ("tlc-compile", true, &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[]),
+    ("default-interp", false, &["-interp", "-workers", "1", "-deadlock"], &[]),
+    ("default-compile", false, &["-compile", "-workers", "1", "-deadlock"], &[]),
+    ("tlc-no-native", true, &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[("TLX_NO_NATIVE", "1"), ("TLX_PRERUN_REUSE", "0")]),
+    ("default-no-native", false, &["-compile", "-workers", "1", "-deadlock"], &[("TLX_NO_NATIVE", "1"), ("TLX_PRERUN_REUSE", "0")]),
+    ("tlc-paranoid", true, &["-tlc", "-compile", "-workers", "1", "-deadlock"], &[("TLX_PARANOID", "1"), ("TLX_PRERUN_REUSE", "0")]),
+    ("default-paranoid", false, &["-compile", "-workers", "1", "-deadlock"], &[("TLX_PARANOID", "1"), ("TLX_PRERUN_REUSE", "0")]),
+];
+
+struct ActionPropExpect<'a> {
+    code: i32,
+    all_mode_text: &'a [&'a str],
+    tlc_only_text: &'a [&'a str],
+}
+
+fn check_with_cfg(dir: &Path, module: &str, cfg: &str, args: &[&str], envs: &[(&str, &str)]) -> Run {
+    let mut cmd = tlx_testkit::tlx_default!();
+    cmd.check(format!("{module}.tla"))
+        .args(["-config", cfg])
+        .args(args)
+        .envs(envs.iter().copied())
+        .dir(dir)
+        .timeout(Duration::from_secs(60));
+    cmd.run()
+}
+
+fn assert_action_modes(label: &str, dir: &Path, module: &str, cfg: &str, expect: &ActionPropExpect<'_>) {
+    for &(mode, is_tlc, args, envs) in ACTION_PROP_MODES {
+        let out = check_with_cfg(dir, module, cfg, args, envs);
+        let text = out.text();
+        assert_eq!(out.code, expect.code, "{label} ({mode}): unexpected exit code\n{text}");
+        for expected in expect.all_mode_text {
+            assert!(text.contains(expected), "{label} ({mode}): missing {expected:?}\n{text}");
+        }
+        if is_tlc {
+            for expected in expect.tlc_only_text {
+                assert!(text.contains(expected), "{label} ({mode}): missing -tlc expectation {expected:?}\n{text}");
+            }
+        }
+    }
+}
+
+fn inc_graph_spec(extra: &str, prop: &str) -> (String, &'static str) {
+    let tla = format!(
+        "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x\n{extra}Prop == {prop}\n====\n"
+    );
+    (tla, "SPECIFICATION Spec\nPROPERTY Prop\n")
+}
+
+#[test]
+fn labelled_boxed_action_passes_and_matches_unlabelled_control() {
+    let pass_4_4 = ActionPropExpect {
+        code: 0,
+        all_mode_text: &["Model checking completed. No error has been found."],
+        tlc_only_text: &[
+            "4 states generated, 4 distinct states found, 0 states left on queue.",
+            "The depth of the complete state graph search is 4.",
+        ],
+    };
+
+    // Upstream repro, unlabelled control, renamed/nested labels, LET inside
+    // and outside the action, parameterized helper, constant subscript/action,
+    // and quantified wrappers.
+    let cases: &[(&str, &str, &str)] = &[
+        ("upstream_labelled", "", "lbl :: [][x' >= x]_x"),
+        ("upstream_unlabelled_control", "", "[][x' >= x]_x"),
+        ("renamed_label", "", "mono_check :: [][x' >= x]_x"),
+        ("nested_parens", "", "l1 :: (l2 :: [][x' >= x]_x)"),
+        ("nested_bare", "", "l1 :: l2 :: [][x' >= x]_x"),
+        ("let_inside_action", "", "lbl :: [][LET d == x' - x IN d >= 0]_x"),
+        ("let_outside_label", "", "LET A == x' >= x IN lbl :: [][A]_x"),
+        ("param_helper_let", "Check(v) == lbl :: [][LET d == v' - v IN d >= 0]_v\n", "Check(x)"),
+        ("const_action_sub", "", "lbl :: [][FALSE]_FALSE"),
+        ("quant_wrapper", "", r"\A i \in {0, 1} : lbl(i) :: [][x' >= x - i]_x"),
+        ("dependent_quant_wrapper", "", r"\A S \in {{0}, {1}} : \A i \in S : lbl(S, i) :: [][x' >= x - i]_x"),
+    ];
+    for &(label, extra, prop) in cases {
+        let (tla, cfg) = inc_graph_spec(extra, prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lp-act-pass-{label}"), &tla, cfg);
+        assert_action_modes(label, &dir, "M", "M.cfg", &pass_4_4);
+    }
+
+    // Tuple subscript passing case.
+    let tuple_pass = "---- MODULE M ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == x < 3 /\\ x' = x + 1 /\\ y' = y\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == lbl :: [][x' >= x /\\ y' = y]_<<x, y>>\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("lp-act-tuple-pass", tuple_pass, "SPECIFICATION Spec\nPROPERTY Prop\n");
+    assert_action_modes("tuple_sub_pass", &dir, "M", "M.cfg", &pass_4_4);
+
+    // Exported through an INSTANCE.
+    let inst = tlx_testkit::TempDir::new("lp-act-instance");
+    inst.write_modules(&[
+        ("I", "---- MODULE I ----\nEXTENDS Integers\nVARIABLE y\nIProp == lbl :: [][y' >= y]_y\n====\n"),
+        (
+            "M",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nI == INSTANCE I WITH y <- x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x\nProp == I!IProp\n====\n",
+        ),
+    ]);
+    inst.write("M.cfg", "SPECIFICATION Spec\nPROPERTY Prop\n");
+    assert_action_modes("instance_labelled_box_action", &inst, "M", "M.cfg", &pass_4_4);
+}
+
+#[test]
+fn labelled_boxed_action_violations_and_part_names_match_controls() {
+    // Violating action property `lbl :: [][x' = x]_x` matches its unlabelled
+    // control on the incrementing graph: Prop violated on 0 -> 1, exit 13,
+    // 2 generated / 2 distinct / depth 2.
+    let fail_prop = ActionPropExpect {
+        code: 13,
+        all_mode_text: &["Error: Action property Prop is violated.", "State 1: <Initial predicate>", "x = 0", "State 2: <Next", "x = 1"],
+        tlc_only_text: &[
+            "2 states generated, 2 distinct states found, 0 states left on queue.",
+            "The depth of the complete state graph search is 2.",
+        ],
+    };
+    for (label, prop) in [("labelled_fail", "lbl :: [][x' = x]_x"), ("unlabelled_fail_control", "[][x' = x]_x")] {
+        let (tla, cfg) = inc_graph_spec("", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lp-act-{label}"), &tla, cfg);
+        assert_action_modes(label, &dir, "M", "M.cfg", &fail_prop);
+    }
+
+    // Tuple subscript violation preserves Prop name and 0 -> 1 witness.
+    let tuple_fail = "---- MODULE M ----\nEXTENDS Integers\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == x < 2 /\\ x' = x + 1 /\\ y' = y + 1\nSpec == Init /\\ [][Next]_<<x, y>>\nProp == lbl :: [][x' = x]_<<x, y>>\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("lp-act-tuple-fail", tuple_fail, "SPECIFICATION Spec\nPROPERTY Prop\n");
+    assert_action_modes("tuple_sub_fail", &dir, "M", "M.cfg", &fail_prop);
+
+    // Helper name, conjunct label span, and quantified label span match part-naming rules.
+    let (tla, cfg) = inc_graph_spec("Check(v) == lbl :: [][v' = v]_v\n", "Check(x)");
+    let dir = tlx_testkit::TempDir::with_spec("lp-act-helper-fail", &tla, cfg);
+    assert_action_modes(
+        "helper_fail_name",
+        &dir,
+        "M",
+        "M.cfg",
+        &ActionPropExpect {
+            code: 13,
+            all_mode_text: &["Error: Action property Check is violated.", "x = 0", "x = 1"],
+            tlc_only_text: &[
+                "2 states generated, 2 distinct states found, 0 states left on queue.",
+                "The depth of the complete state graph search is 2.",
+            ],
+        },
+    );
+
+    let (tla, cfg) = inc_graph_spec("", r"[](x >= 0) /\ lbl :: [][x' = x]_x");
+    let dir = tlx_testkit::TempDir::with_spec("lp-act-conj-fail", &tla, cfg);
+    assert_action_modes(
+        "conj_fail_label_span",
+        &dir,
+        "M",
+        "M.cfg",
+        &ActionPropExpect {
+            code: 13,
+            all_mode_text: &["Error: Action property line 7, col 23 to line 7, col 41 of module M is violated.", "x = 0", "x = 1"],
+            tlc_only_text: &[
+                "2 states generated, 2 distinct states found, 0 states left on queue.",
+                "The depth of the complete state graph search is 2.",
+            ],
+        },
+    );
+
+    let (tla, cfg) = inc_graph_spec("", r"\A i \in {0, 1} : lbl(i) :: [][x' = x + i]_x");
+    let dir = tlx_testkit::TempDir::with_spec("lp-act-quant-fail", &tla, cfg);
+    assert_action_modes(
+        "quant_fail_label_span",
+        &dir,
+        "M",
+        "M.cfg",
+        &ActionPropExpect {
+            code: 13,
+            all_mode_text: &["Error: Action property line 7, col 27 to line 7, col 52 of module M is violated.", "x = 0", "x = 1"],
+            tlc_only_text: &[
+                "2 states generated, 2 distinct states found, 0 states left on queue.",
+                "The depth of the complete state graph search is 2.",
+            ],
+        },
+    );
+}
+
+#[test]
+fn labelled_boxed_action_stuttering_and_error_order_match_controls() {
+    // Stuttering semantics: pure stutter and mixed stutter + increment both hold.
+    let pure_stutter = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nProp == lbl :: [][FALSE]_x\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("lp-act-stutter-pure", pure_stutter, "SPECIFICATION Spec\nPROPERTY Prop\n");
+    assert_action_modes(
+        "stutter_pure",
+        &dir,
+        "M",
+        "M.cfg",
+        &ActionPropExpect {
+            code: 0,
+            all_mode_text: &["Model checking completed. No error has been found."],
+            tlc_only_text: &[
+                "2 states generated, 1 distinct states found, 0 states left on queue.",
+                "The depth of the complete state graph search is 1.",
+            ],
+        },
+    );
+
+    let mixed_stutter = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x \\/ (x < 3 /\\ x' = x + 1)\nSpec == Init /\\ [][Next]_x\nProp == lbl :: [][x' > x]_x\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("lp-act-stutter-mixed", mixed_stutter, "SPECIFICATION Spec\nPROPERTY Prop\n");
+    assert_action_modes(
+        "stutter_mixed",
+        &dir,
+        "M",
+        "M.cfg",
+        &ActionPropExpect {
+            code: 0,
+            all_mode_text: &["Model checking completed. No error has been found."],
+            tlc_only_text: &[
+                "8 states generated, 4 distinct states found, 0 states left on queue.",
+                "The depth of the complete state graph search is 4.",
+            ],
+        },
+    );
+
+    // Reachable action evaluation error on transition 1 -> 2 matches unlabelled control.
+    let err_expect = ActionPropExpect {
+        code: 75,
+        all_mode_text: &["Error: Evaluating action property Prop failed.", "x = 0", "x = 1", "x = 2"],
+        tlc_only_text: &[
+            "3 states generated, 3 distinct states found, 0 states left on queue.",
+            "The depth of the complete state graph search is 3.",
+        ],
+    };
+    for (label, prop) in [
+        ("reachable_error_labelled", r"lbl :: [][IF x = 1 THEN 1 \div 0 = 0 ELSE x' >= x]_x"),
+        ("reachable_error_unlabelled_control", r"[][IF x = 1 THEN 1 \div 0 = 0 ELSE x' >= x]_x"),
+    ] {
+        let (tla, cfg) = inc_graph_spec("", prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lp-act-{label}"), &tla, cfg);
+        assert_action_modes(label, &dir, "M", "M.cfg", &err_expect);
+    }
+
+    // Error ordering: invariant violation precedes same-transition action property error,
+    // and `[A]_v` evaluates `A` before the stuttering check `v' = v`.
+    let (tla, _) = inc_graph_spec("Inv == x # 1\n", r"lbl :: [][1 \div 0 = 0]_x");
+    let inv_cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
+    let dir = tlx_testkit::TempDir::with_spec("lp-act-inv-before-err", &tla, inv_cfg);
+    assert_action_modes(
+        "invariant_before_action_error",
+        &dir,
+        "M",
+        "M.cfg",
+        &ActionPropExpect {
+            code: 12,
+            all_mode_text: &["Error: Invariant Inv is violated.", "x = 0", "x = 1"],
+            tlc_only_text: &[
+                "2 states generated, 2 distinct states found, 0 states left on queue.",
+                "The depth of the complete state graph search is 2.",
+            ],
+        },
+    );
+
+    let act_before_sub = "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nProp == lbl :: [][1 \\div 0 = 0]_x\n====\n";
+    let dir = tlx_testkit::TempDir::with_spec("lp-act-before-sub", act_before_sub, "SPECIFICATION Spec\nPROPERTY Prop\n");
+    assert_action_modes(
+        "action_eval_before_stutter_sub",
+        &dir,
+        "M",
+        "M.cfg",
+        &ActionPropExpect {
+            code: 75,
+            all_mode_text: &["Error: Evaluating action property Prop failed.", "x = 0"],
+            tlc_only_text: &[
+                "2 states generated, 1 distinct states found, 0 states left on queue.",
+                "The depth of the complete state graph search is 1.",
+            ],
+        },
+    );
+}
+
+#[test]
+fn labelled_boxed_action_rejects_non_boxed_temporal_actions_and_empty_quant() {
+    // Retained rejections: `lbl :: <><<A>>_v`, nested temporal `lbl :: [][][A]_v`,
+    // parameterized non-syntactic `BoxAction`, and empty quantifier tautology.
+    for (label, extra, prop) in [
+        ("labelled_ev_angle", "", "lbl :: <><<x' = x>>_x"),
+        ("labelled_nested_always", "", "lbl :: [][][x' >= x]_x"),
+        ("labelled_param_always_action", "Wrap(A) == lbl :: []A\n", "Wrap([x' >= x]_x)"),
+    ] {
+        let (tla, cfg) = inc_graph_spec(extra, prop);
+        let dir = tlx_testkit::TempDir::with_spec(&format!("lp-act-reject-{label}"), &tla, cfg);
+        assert_action_modes(
+            label,
+            &dir,
+            "M",
+            "M.cfg",
+            &ActionPropExpect {
+                code: 75,
+                all_mode_text: &["Error: Temporal formulas containing actions must be of forms <>[]A or []<>A."],
+                tlc_only_text: &[],
+            },
+        );
+    }
+
+    let (tla, cfg) = inc_graph_spec("", r"\A i \in {} : lbl(i) :: [][x' >= x]_x");
+    let dir = tlx_testkit::TempDir::with_spec("lp-act-empty-quant", &tla, cfg);
+    assert_action_modes(
+        "empty_quant_tautology",
+        &dir,
+        "M",
+        "M.cfg",
+        &ActionPropExpect {
+            code: 77,
+            all_mode_text: &["Error: Temporal formula is a tautology (its negation is unsatisfiable)."],
+            tlc_only_text: &[],
+        },
+    );
+}
+
+#[test]
+fn labelled_boxed_action_participates_in_closure_jit_c_mixed_and_paranoid_executors() {
+    // Verify actual compiled-tier participation (`CODE-19`) on the upstream
+    // passing model, a mixed-mode host-region action property, and the
+    // violating incrementing model across closure IR, Cranelift JIT, generated
+    // C, and `TLX_PARANOID=1`.
+    let (pass_tla, cfg) = inc_graph_spec("", "lbl :: [][x' >= x]_x");
+    let pass_dir = tlx_testkit::TempDir::with_spec("lp-act-exec-pass", &pass_tla, cfg);
+    for (label, envs, marker, calls_marker) in [
+        ("closure_ir", &[("TLX_NO_NATIVE", "1"), ("TLX_PRERUN_REUSE", "0")][..], "compile: IR action properties: 1 lowered", r#""ir":3"#),
+        (
+            "jit",
+            &[("TLX_JIT", "only"), ("TLX_JIT_VERIFY", "1"), ("TLX_PRERUN_REUSE", "0")][..],
+            "compile: native code (JIT) ready",
+            r#""native":3"#,
+        ),
+        (
+            "cgen",
+            &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1"), ("TLX_PRERUN_REUSE", "0")][..],
+            "compile: native code (-O2) ready",
+            r#""native":3"#,
+        ),
+        (
+            "paranoid",
+            &[("TLX_PARANOID", "1"), ("TLX_PRERUN_REUSE", "0")][..],
+            "compile: native code: 1/1 actions, 0/0 invariants, Init, 1/1 action properties",
+            r#""native":3"#,
+        ),
+    ] {
+        let out = check_with_cfg(&pass_dir, "M", "M.cfg", &["-tlc", "-compile", "-workers", "1", "-deadlock", "-stats", "json"], envs);
+        let text = out.text();
+        assert_eq!(out.code, 0, "{label}: unexpected exit code\n{text}");
+        assert!(text.contains(marker), "{label}: missing {marker:?}\n{text}");
+        assert!(text.contains(calls_marker), "{label}: missing stats count {calls_marker:?}\n{text}");
+        assert!(text.contains("4 states generated, 4 distinct states found, 0 states left on queue."), "{label}:\n{text}");
+    }
+
+    // Mixed-mode host-region fallback through C (`ToString` inside labelled action property).
+    let mixed_tla = "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x\nProp == lbl :: [][ToString(x') # \"\" /\\ x' >= x]_x\n====\n";
+    let mixed_dir = tlx_testkit::TempDir::with_spec("lp-act-exec-mixed", mixed_tla, cfg);
+    let out = check_with_cfg(
+        &mixed_dir,
+        "M",
+        "M.cfg",
+        &["-tlc", "-compile", "-workers", "1", "-deadlock", "-stats", "json"],
+        &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1"), ("TLX_PRERUN_REUSE", "0")],
+    );
+    let text = out.text();
+    assert_eq!(out.code, 0, "mixed_fallback: unexpected exit code\n{text}");
+    assert!(text.contains(r#""mixed":3"#), "mixed_fallback: expected mixed execution stats\n{text}");
+
+    // Violating action property through JIT and C as well.
+    let (fail_tla, cfg) = inc_graph_spec("", "lbl :: [][x' = x]_x");
+    let fail_dir = tlx_testkit::TempDir::with_spec("lp-act-exec-fail", &fail_tla, cfg);
+    for (label, envs) in [
+        ("fail_jit", &[("TLX_JIT", "only"), ("TLX_JIT_VERIFY", "1"), ("TLX_PRERUN_REUSE", "0")][..]),
+        ("fail_cgen", &[("TLX_JIT", "0"), ("TLX_NATIVE_SYNC", "1"), ("TLX_PRERUN_REUSE", "0")][..]),
+    ] {
+        let out = check_with_cfg(&fail_dir, "M", "M.cfg", &["-tlc", "-compile", "-workers", "1", "-deadlock"], envs);
+        let text = out.text();
+        assert_eq!(out.code, 13, "{label}: unexpected exit code\n{text}");
+        assert!(text.contains("Error: Action property Prop is violated."), "{label}:\n{text}");
+        assert!(text.contains("2 states generated, 2 distinct states found, 0 states left on queue."), "{label}:\n{text}");
+    }
 }
