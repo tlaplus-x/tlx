@@ -80,6 +80,53 @@ fn apply_joined_prime_overrides(env: &mut CheckEnv, joined: Option<HashMap<VarId
     }
 }
 
+/// Accumulates per-branch assigned targets, definite bindings, reachability, and
+/// primed shape overrides across sibling `Or` / `Case` arms, committing to the
+/// caller's environment only on [`Self::finish`].
+struct ActionBranchJoin {
+    allow_prime: bool,
+    out_bound: BTreeSet<VarId>,
+    def_bound: Option<Option<(bool, BTreeSet<VarId>)>>,
+    joined_primes: Option<HashMap<VarId, Shape>>,
+    all_unreachable: bool,
+    saw_any: bool,
+}
+
+impl ActionBranchJoin {
+    fn new(base_bound: &BTreeSet<VarId>, allow_prime: bool) -> Self {
+        Self { allow_prime, out_bound: base_bound.clone(), def_bound: None, joined_primes: None, all_unreachable: true, saw_any: false }
+    }
+
+    fn observe(&mut self, branch_env: CheckEnv, branch_bound: BTreeSet<VarId>) {
+        self.saw_any = true;
+        self.out_bound.extend(branch_bound);
+        if !self.allow_prime {
+            merge_branch_bound_vars(&mut self.def_bound, branch_env.bound_vars);
+            if !branch_env.unreachable {
+                self.all_unreachable = false;
+            }
+        } else if !branch_env.unreachable {
+            self.all_unreachable = false;
+            merge_branch_prime_overrides(&mut self.joined_primes, &branch_env);
+            merge_branch_bound_vars(&mut self.def_bound, branch_env.bound_vars);
+        }
+    }
+
+    fn finish(self, env: &mut CheckEnv, bound_targets: &mut BTreeSet<VarId>) {
+        *bound_targets = self.out_bound;
+        if self.saw_any && self.all_unreachable {
+            env.unreachable = true;
+        } else {
+            if let Some(db) = self.def_bound {
+                env.bound_vars = db;
+            }
+            if self.allow_prime {
+                apply_joined_prime_overrides(env, self.joined_primes);
+            }
+        }
+    }
+}
+
 fn propagate_prime_overrides(dst: &mut CheckEnv, src: &CheckEnv) {
     for (&(v, primed), sh) in &src.var_overrides {
         if primed {
@@ -335,7 +382,6 @@ impl<'a> TotalityChecker<'a> {
         false
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn check_action_or<I, E>(
         &self,
         arms: I,
@@ -349,14 +395,9 @@ impl<'a> TotalityChecker<'a> {
         I: IntoIterator<Item = E>,
         E: Borrow<Expr>,
     {
-        let mut out_bound = bound_targets.clone();
-        let mut def_bound = None;
-        let mut joined_primes = None;
-        let mut all_unreachable = true;
-        let mut saw_any = false;
+        let mut join = ActionBranchJoin::new(bound_targets, allow_prime);
         let mut sub_plans = init_plan.is_some().then(Vec::new);
         for item in arms {
-            saw_any = true;
             let mut branch_bound = bound_targets.clone();
             let mut branch_env = env.clone();
             let mut child_plan = InitEvalPlan::ActionLeaf;
@@ -367,35 +408,12 @@ impl<'a> TotalityChecker<'a> {
             if let Some(ps) = &mut sub_plans {
                 ps.push(child_plan);
             }
-            out_bound.extend(branch_bound);
-            if !allow_prime {
-                merge_branch_bound_vars(&mut def_bound, branch_env.bound_vars);
-                if !branch_env.unreachable {
-                    all_unreachable = false;
-                }
-            } else if !branch_env.unreachable {
-                all_unreachable = false;
-                merge_branch_prime_overrides(&mut joined_primes, &branch_env);
-                merge_branch_bound_vars(&mut def_bound, branch_env.bound_vars);
-            }
-        }
-        if !saw_any {
-            all_unreachable = false;
+            join.observe(branch_env, branch_bound);
         }
         if let (Some(slot), Some(ps)) = (init_plan, sub_plans) {
             *slot = InitEvalPlan::Or(ps);
         }
-        *bound_targets = out_bound;
-        if all_unreachable {
-            env.unreachable = true;
-        } else {
-            if let Some(db) = def_bound {
-                env.bound_vars = db;
-            }
-            if allow_prime {
-                apply_joined_prime_overrides(env, joined_primes);
-            }
-        }
+        join.finish(env, bound_targets);
         true
     }
 
@@ -411,10 +429,7 @@ impl<'a> TotalityChecker<'a> {
         steps: &mut usize,
     ) -> bool {
         let Some(o) = other else { return false };
-        let mut out_bound = bound_targets.clone();
-        let mut def_bound = None;
-        let mut joined_primes = None;
-        let mut all_unreachable = true;
+        let mut join = ActionBranchJoin::new(bound_targets, allow_prime);
         let mut arm_plans = init_plan.is_some().then(|| Vec::with_capacity(arms.len()));
         for (c, b) in arms {
             if !self.check_form(c, allow_prime, false, env, steps) {
@@ -430,17 +445,7 @@ impl<'a> TotalityChecker<'a> {
             if let Some(ps) = &mut arm_plans {
                 ps.push(arm_plan);
             }
-            out_bound.extend(arm_bound);
-            if !allow_prime {
-                merge_branch_bound_vars(&mut def_bound, arm_env.bound_vars);
-                if !arm_env.unreachable {
-                    all_unreachable = false;
-                }
-            } else if !arm_env.unreachable {
-                all_unreachable = false;
-                merge_branch_prime_overrides(&mut joined_primes, &arm_env);
-                merge_branch_bound_vars(&mut def_bound, arm_env.bound_vars);
-            }
+            join.observe(arm_env, arm_bound);
         }
         let mut other_bound = bound_targets.clone();
         let mut other_env = env.clone();
@@ -449,31 +454,11 @@ impl<'a> TotalityChecker<'a> {
         if !self.check_action_formula(o, allow_prime, &mut other_env, &mut other_bound, o_slot, steps) {
             return false;
         }
+        join.observe(other_env, other_bound);
         if let (Some(slot), Some(ps)) = (init_plan, arm_plans) {
             *slot = InitEvalPlan::Case { arms: ps, other: Box::new(other_plan) };
         }
-        out_bound.extend(other_bound);
-        if !allow_prime {
-            merge_branch_bound_vars(&mut def_bound, other_env.bound_vars);
-            if !other_env.unreachable {
-                all_unreachable = false;
-            }
-        } else if !other_env.unreachable {
-            all_unreachable = false;
-            merge_branch_prime_overrides(&mut joined_primes, &other_env);
-            merge_branch_bound_vars(&mut def_bound, other_env.bound_vars);
-        }
-        *bound_targets = out_bound;
-        if all_unreachable {
-            env.unreachable = true;
-        } else {
-            if let Some(db) = def_bound {
-                env.bound_vars = db;
-            }
-            if allow_prime {
-                apply_joined_prime_overrides(env, joined_primes);
-            }
-        }
+        join.finish(env, bound_targets);
         true
     }
 
