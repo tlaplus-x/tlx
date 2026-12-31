@@ -22,12 +22,12 @@ use crate::builtins::Builtin as B;
 use crate::hir::{BoundVars, ExceptKey, Expr, ExprKind, LocalId, VarId};
 use crate::Program;
 
-use super::action_dep::{normalize_actions, NormalizedAction};
+use super::action_dep::{normalize_actions, spec_checks_are_pure, NormalizedAction, SymContext};
 use super::confluence::ConfluenceActionInput;
 use super::const_eval::eval_const_exact_set;
 use super::domain::{Atom, Domains};
 use super::hir_util::is_supported_normalized_hir;
-use super::spec::{CheckSpec, ProofCertKind, ScalarsetLayout, SymGroup};
+use super::spec::{CheckSpec, ProofCertKind};
 use super::sym_norm::SymNormalizer;
 use super::{branches, branches_with_if, cfg_constants_supported, ConstOracle, EvalCtx};
 
@@ -78,18 +78,8 @@ pub struct SweepLinePlan {
 }
 
 /// Active symmetry group context supplied when synthesizing a `G`-invariant
-/// progress measure.
-#[derive(Clone, Debug, Default)]
-pub struct SweepLineSymContext {
-    /// Certified full permutation groups (`Model`, `Str`, `Int`).
-    pub groups: Vec<SymGroup>,
-    /// Explicit atom-level permutation generators (for constant-stabilizing
-    /// subgroups or explicit symmetry groups). Each entry lists `(a, pi(a))`.
-    pub extra_generators: Vec<Vec<(CfgValue, CfgValue)>>,
-    /// Per-variable `Int`-scalarset layouts when any `SymGroupKind::Int` group
-    /// is active (`None` means no `Int` positions permute).
-    pub var_layouts: Option<Vec<ScalarsetLayout>>,
-}
+/// progress measure (re-exported from `action_dep::SymContext`, `CODE-08`).
+pub type SweepLineSymContext = SymContext;
 
 /// Per-level domain-coverage requirement extracted from a `FnConstruct` `VIEW`.
 #[derive(Clone, Debug)]
@@ -348,30 +338,4 @@ fn build_normalized_actions(expand: &mut SymNormalizer<'_>, next_norm: &Expr, ac
         }
     }
     vec![NormalizedAction { name: "Next".to_owned(), expr: next_norm.clone(), aliases: BTreeMap::new() }]
-}
-
-fn spec_checks_are_pure(program: &Program, cfg: &Config, spec: CheckSpec<'_>) -> bool {
-    let Some(redirect) = super::cfg_def_redirects(program, cfg) else {
-        return false;
-    };
-    let exprs: Vec<&Expr> =
-        [spec.invariants, spec.init_props, spec.constraints, spec.action_constraints, spec.action_props].into_iter().flatten().collect();
-    let mut budget = 4096usize;
-    super::hir_util::exprs_are_transitively_pure(
-        program,
-        cfg,
-        &redirect,
-        &exprs,
-        super::hir_util::PurityPolicy { reject_temporal: true },
-        &mut budget,
-    )
-}
-
-pub(super) fn atom_to_cfg(atom: &Atom) -> Option<CfgValue> {
-    match atom {
-        Atom::Num(n) => i64::try_from(*n).ok().map(CfgValue::Int),
-        Atom::Bool(b) => Some(CfgValue::Bool(*b)),
-        Atom::Str(s) => Some(CfgValue::Str(s.as_ref().to_owned())),
-        Atom::Model(m) => Some(CfgValue::ModelValue(m.as_ref().to_owned())),
-    }
 }

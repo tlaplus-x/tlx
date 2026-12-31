@@ -228,6 +228,8 @@ pub enum ProofCertKind {
     ThresholdSymmetry,
     /// Zero-regress monotonic sweep-line progress measure (`GeneratedSweepLine`).
     SweepLine,
+    /// Guard-based NES/NDS stubborn sets and BFS sleep-set POR (`GeneratedStubbornPor`).
+    StubbornPor,
     /// Inductively determined derived-state projection (`GeneratedDerivedState`).
     DerivedState,
     /// Sequentially composed `DerivedState -> Erasure -> PhaseField` projection (`GeneratedSequentialProjection`).
@@ -242,7 +244,7 @@ pub enum ProofCertKind {
 
 impl ProofCertKind {
     /// Every variant of [`ProofCertKind`], for exhaustive coverage tests.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 29] = [
         Self::Erasure,
         Self::ErasedTemporal,
         Self::PhaseField,
@@ -266,6 +268,7 @@ impl ProofCertKind {
         Self::FieldSymmetry,
         Self::ThresholdSymmetry,
         Self::SweepLine,
+        Self::StubbornPor,
         Self::DerivedState,
         Self::SequentialProjection,
         Self::SequentialSymmetry,
@@ -308,6 +311,7 @@ impl ProofCertKind {
             | Self::ThresholdCounter
             | Self::Confluence
             | Self::SweepLine
+            | Self::StubbornPor
             | Self::DerivedState
             | Self::SequentialProjection
             | Self::MessageCount

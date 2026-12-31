@@ -85,6 +85,7 @@ mod sequential_reductions;
 #[cfg(unix)]
 mod signals;
 mod sim_liveness;
+mod stubborn_por;
 mod subset_bound_stream;
 mod sweepline_progress;
 mod symcheck;
@@ -182,6 +183,7 @@ fn all_test_files_registered() {
         "sequential_reductions",
         "signals",
         "sim_liveness",
+        "stubborn_por",
         "subset_bound_stream",
         "sweepline_progress",
         "symcheck",

@@ -292,6 +292,13 @@ that application:
      counterexamples (not necessarily shortest or the same first violation as plain BFS), and
      completed-search counts over the same underlying graph, and composing orthogonally with
      symmetry and `VIEW`-compatible projections.
+   - *Guard-based stubborn sets and BFS sleep-set POR:* [synthesizes and certifies](proofs/por/README.md)
+     guard-based NES stubborn sets, multi-arrival BFS sleep-set propagation, and the parallel GSEA
+     Open/Closed cycle proviso (`StubbornPorCertificate`, over `<= 64` ground actions with
+     fine-grained guarded-prefix action splitting, 2D/3D disjoint slots, commutative `SetUnion`,
+     and `SetHasTag` NES precision) under `-optimize` (unless `-noproject` is passed), reducing
+     both generated transitions and intermediate distinct states while preserving safety and
+     deadlock verdicts and composing orthogonally with certified symmetry and state projections.
 3. **[Counter export](proofs/counter/README.md) (`tlx optimize`).** Emits closed Lean proofs
    for each actual cleanup and threshold-saturation pass plus their composition. The generated
    finite model can be checked separately; export does not itself check safety.

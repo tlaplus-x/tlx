@@ -362,6 +362,10 @@ impl Model for EncModel {
     fn progress_measure(&self) -> Option<&dyn tlx_runtime::ProgressMeasure<EState>> {
         self.base.has_progress_measure().then_some(self as &dyn tlx_runtime::ProgressMeasure<EState>)
     }
+
+    fn transition_por(&self) -> Option<&dyn tlx_runtime::TransitionPor<EState>> {
+        self.base.has_stubborn_por().then_some(self as &dyn tlx_runtime::TransitionPor<EState>)
+    }
     fn invariant_names(&self) -> &[String] {
         self.base.invariant_names()
     }

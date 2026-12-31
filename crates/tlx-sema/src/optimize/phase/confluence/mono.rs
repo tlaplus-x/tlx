@@ -12,8 +12,7 @@ use crate::builtins::Builtin as B;
 use crate::hir::*;
 
 use super::super::action_dep::{
-    extract_static_set_union_added, is_total_guard_expr_with_locals, record_action_reads_with_leaf_hook, record_expr_reads,
-    record_expr_reads_scoped, ActionFootprint, SlotEffect, SlotLayout, SlotRef,
+    is_total_guard_expr_with_locals, record_expr_reads, record_non_union_set_reads, ActionFootprint, SlotEffect, SlotLayout, SlotRef,
 };
 use super::super::domain::{Atom, Domain};
 use super::super::{eval_const_atom, mentions_prime_or_unchanged, unwrap_tlc_eval, EvalCtx};
@@ -470,20 +469,6 @@ fn record_stripped_action_set_reads(
     set_ops: &[SetOp],
     fp: &mut ActionFootprint,
 ) {
-    record_action_reads_with_leaf_hook(ctx, layout, stripped_expr, aliases, fp, |slot, allow_at, rhs, br_aliases, fp, budget| {
-        if let SlotRef::Set(l) = slot {
-            if set_ops[l] == SetOp::Union {
-                if let Some(added) = extract_static_set_union_added(ctx, layout, slot, allow_at, rhs, br_aliases) {
-                    let slot_slice = [slot];
-                    let at_scope = allow_at.then_some(&slot_slice[..]);
-                    let mut ok = true;
-                    for a in added {
-                        ok &= record_expr_reads_scoped(ctx, layout, a, br_aliases, at_scope, fp, budget);
-                    }
-                    return Some(ok);
-                }
-            }
-        }
-        None
-    });
+    let is_union: Vec<bool> = set_ops.iter().map(|&op| op == SetOp::Union).collect();
+    record_non_union_set_reads(ctx, layout, stripped_expr, aliases, &is_union, fp);
 }

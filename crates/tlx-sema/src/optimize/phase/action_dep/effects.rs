@@ -252,13 +252,25 @@ impl ActionFootprint {
 
 struct BranchState {
     var_has_frame: Vec<bool>,
+    var_has_unchanged: Vec<bool>,
+    var_write_terms: Vec<usize>,
     leaf_effects: BTreeMap<SlotRef, SlotEffect>,
     budget_exhausted: bool,
 }
 
 impl BranchState {
     fn new(var_count: usize) -> Self {
-        Self { var_has_frame: vec![false; var_count], leaf_effects: BTreeMap::new(), budget_exhausted: false }
+        Self {
+            var_has_frame: vec![false; var_count],
+            var_has_unchanged: vec![false; var_count],
+            var_write_terms: vec![0; var_count],
+            leaf_effects: BTreeMap::new(),
+            budget_exhausted: false,
+        }
+    }
+
+    fn is_conflicted_var(&self, v_idx: usize) -> bool {
+        (self.var_has_unchanged[v_idx] && self.var_write_terms[v_idx] > 0) || self.var_write_terms[v_idx] > 1
     }
 
     fn record_leaf_effect(&mut self, slot: SlotRef, eff: SlotEffect) {
@@ -328,10 +340,24 @@ pub(in crate::optimize::phase) fn analyze_action_footprint(
             any_exhausted = true;
         }
         for (v_idx, &framed) in st.var_has_frame.iter().enumerate() {
+            let var = VarId(v_idx as u32);
             if !framed {
                 // Unconstrained primed variable in TLA+ can change arbitrarily.
-                for s in layout.all_slots_of(VarId(v_idx as u32)) {
+                for s in layout.all_slots_of(var) {
                     st.leaf_effects.insert(s, SlotEffect::OpaqueWrite);
+                }
+            } else if st.is_conflicted_var(v_idx) {
+                // Conjoining a write (`v' = rhs` / `EXCEPT`) with `v' = v` /
+                // `v = v'` / `UNCHANGED v` or with a second write to `v'`
+                // constrains pre-state `v` (e.g. `msgs' = msgs \cup {1} /\ msgs = msgs'`
+                // requires `1 \in msgs`), so every slot of `v` is read and
+                // algebraic effects (`SetUnion`, `NatDelta`, etc.) do not apply.
+                let slots = layout.all_slots_of(var);
+                fp.mark_slots_read(&slots);
+                for s in slots {
+                    if st.var_write_terms[v_idx] > 1 || st.leaf_effects.contains_key(&s) {
+                        st.leaf_effects.insert(s, SlotEffect::OpaqueWrite);
+                    }
                 }
             }
         }
@@ -462,13 +488,16 @@ fn analyze_branch_term<'a>(
             collect_unchanged_vars(arg, &mut vars);
             for v in vars {
                 st.var_has_frame[v.idx()] = true;
+                st.var_has_unchanged[v.idx()] = true;
             }
         }
         BranchTermKind::SelfAssign(v) => {
             st.var_has_frame[v.idx()] = true;
+            st.var_has_unchanged[v.idx()] = true;
         }
         BranchTermKind::SelfExcept { var, updates } => {
             st.var_has_frame[var.idx()] = true;
+            st.var_write_terms[var.idx()] += 1;
             let root = &layout.var_slots[var.idx()];
             if let SlotTree::Scalar(slot @ SlotRef::Data(_)) = root {
                 analyze_whole_var_data_except(ctx, layout, *slot, updates, aliases, fp, st, read_budget);
@@ -481,6 +510,7 @@ fn analyze_branch_term<'a>(
                 st.budget_exhausted = true;
             }
             st.var_has_frame[var.idx()] = true;
+            st.var_write_terms[var.idx()] += 1;
             classify_tree_rhs(ctx, layout, &layout.var_slots[var.idx()], rhs, aliases, guards, Some(var), st, 0);
         }
         BranchTermKind::Other(t) => {
@@ -864,24 +894,70 @@ pub(in crate::optimize::phase) fn record_action_reads_with_leaf_hook<F>(
                 exhausted = true;
             }
         }
+        let var_count = layout.var_slots.len();
+        let mut var_has_unchanged = vec![false; var_count];
+        let mut var_write_terms = vec![0usize; var_count];
+        for term in &branch.terms {
+            match classify_branch_term(term) {
+                BranchTermKind::OrdinaryUnchanged(arg) => {
+                    let mut vars = Vec::new();
+                    collect_unchanged_vars(arg, &mut vars);
+                    for v in vars {
+                        var_has_unchanged[v.idx()] = true;
+                    }
+                }
+                BranchTermKind::SelfAssign(v) => var_has_unchanged[v.idx()] = true,
+                BranchTermKind::SelfExcept { var, .. } | BranchTermKind::Assign { var, .. } => {
+                    var_write_terms[var.idx()] += 1;
+                }
+                BranchTermKind::Other(_) => {}
+            }
+        }
+        let conflicted_var = |v: VarId| (var_has_unchanged[v.idx()] && var_write_terms[v.idx()] > 0) || var_write_terms[v.idx()] > 1;
+        for v_idx in 0..var_count {
+            let v = VarId(v_idx as u32);
+            if conflicted_var(v) {
+                fp.mark_slots_read(&layout.all_slots_of(v));
+            }
+        }
         for term in &branch.terms {
             let ok = match classify_branch_term(term) {
                 BranchTermKind::OrdinaryUnchanged(_) | BranchTermKind::SelfAssign(_) => true,
-                BranchTermKind::SelfExcept { var, updates } => record_except_reads_with_hook(
-                    ctx,
-                    layout,
-                    &layout.var_slots[var.idx()],
-                    updates,
-                    &branch.aliases,
-                    fp,
-                    &mut budget,
-                    0,
-                    &mut on_leaf_write,
-                ),
+                BranchTermKind::SelfExcept { var, updates } => {
+                    if conflicted_var(var) {
+                        record_except_reads_with_hook(
+                            ctx,
+                            layout,
+                            &layout.var_slots[var.idx()],
+                            updates,
+                            &branch.aliases,
+                            fp,
+                            &mut budget,
+                            0,
+                            &mut |_, _, _, _, _, _| None,
+                        )
+                    } else {
+                        record_except_reads_with_hook(
+                            ctx,
+                            layout,
+                            &layout.var_slots[var.idx()],
+                            updates,
+                            &branch.aliases,
+                            fp,
+                            &mut budget,
+                            0,
+                            &mut on_leaf_write,
+                        )
+                    }
+                }
                 BranchTermKind::Assign { var, rhs } => {
-                    if let SlotTree::Scalar(slot) = layout.var_slots[var.idx()] {
-                        on_leaf_write(slot, false, rhs, &branch.aliases, fp, &mut budget)
-                            .unwrap_or_else(|| record_expr_reads_scoped(ctx, layout, rhs, &branch.aliases, None, fp, &mut budget))
+                    if !conflicted_var(var) {
+                        if let SlotTree::Scalar(slot) = layout.var_slots[var.idx()] {
+                            on_leaf_write(slot, false, rhs, &branch.aliases, fp, &mut budget)
+                                .unwrap_or_else(|| record_expr_reads_scoped(ctx, layout, rhs, &branch.aliases, None, fp, &mut budget))
+                        } else {
+                            record_expr_reads_scoped(ctx, layout, rhs, &branch.aliases, None, fp, &mut budget)
+                        }
                     } else {
                         record_expr_reads_scoped(ctx, layout, rhs, &branch.aliases, None, fp, &mut budget)
                     }
@@ -1072,4 +1148,34 @@ fn record_expr_reads_rec(
             visit::children(e, &mut |c| record_expr_reads_rec(ctx, layout, c, aliases, at_slots, fp, budget, depth + 1, exhausted));
         }
     }
+}
+
+/// Conservatively record every slot read in `expr`, skipping ONLY the target
+/// base `S_l` (or `@`) of a verified `SetUnion` update `S_l' = S_l \cup added`
+/// for set slots where `is_union_slot[l]` is `true`. Shared by `confluence::mono`
+/// and `por::analyze` (`CODE-08`).
+pub(in crate::optimize::phase) fn record_non_union_set_reads(
+    ctx: EvalCtx<'_>,
+    layout: &SlotLayout,
+    expr: &Expr,
+    aliases: &BTreeMap<LocalId, Atom>,
+    is_union_slot: &[bool],
+    fp: &mut ActionFootprint,
+) {
+    record_action_reads_with_leaf_hook(ctx, layout, expr, aliases, fp, |slot, allow_at, rhs, br_aliases, fp, budget| {
+        if let SlotRef::Set(l) = slot {
+            if is_union_slot.get(l).copied().unwrap_or(false) {
+                if let Some(added) = super::monotone::extract_static_set_union_added(ctx, layout, slot, allow_at, rhs, br_aliases) {
+                    let slot_slice = [slot];
+                    let at_scope = allow_at.then_some(&slot_slice[..]);
+                    let mut ok = true;
+                    for a in added {
+                        ok &= record_expr_reads_scoped(ctx, layout, a, br_aliases, at_scope, fp, budget);
+                    }
+                    return Some(ok);
+                }
+            }
+        }
+        None
+    });
 }

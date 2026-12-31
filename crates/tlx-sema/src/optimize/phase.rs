@@ -30,6 +30,7 @@ mod liveness;
 mod msg_count;
 mod nonneg;
 mod ordered;
+mod por;
 mod sequence;
 mod spec;
 mod sweepline;
@@ -62,6 +63,7 @@ pub use hir_util::unwrap_tlc_eval;
 pub use history::history_projection_with_spec;
 pub use msg_count::{message_count_projection_with_spec, message_count_temporal_projection_with_spec};
 pub use ordered::{ordered_projection_with_spec, OrderedHistory, OrderedPlan, OrderedShape};
+pub use por::{synthesize_por_plan, PorCmpOp, PorGuardAtom, PorGuardPred, PorPlan, PorSlotStep, MAX_POR_ACTIONS};
 pub use sequence::sequence_length_projection_with_spec;
 pub use spec::{
     bounded_perm_group_order, CertifiedSymmetry, CheckSpec, FieldProjection, ProofCertKind, ProofCertificate, ScalarsetLayout, SymGroup,

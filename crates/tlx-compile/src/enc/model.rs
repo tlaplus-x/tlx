@@ -36,6 +36,7 @@ mod exec;
 mod fingerprint;
 pub(super) mod fp_paranoid;
 mod liveness;
+mod por;
 mod progress;
 mod runtime_adapter;
 mod sem;

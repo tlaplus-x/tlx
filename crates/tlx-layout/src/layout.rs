@@ -259,6 +259,25 @@ impl Layout {
         }
     }
 
+    /// Evaluate a certified POR guard atom directly against variable `i` in
+    /// `state_words` without decoding unrelated state variables.
+    pub fn eval_var_guard(
+        &self,
+        i: usize,
+        state_words: &[u64],
+        path: &[tlx_value::GuardStep],
+        pred: &tlx_value::GuardLeafPredicate,
+    ) -> bool {
+        let n = &self.nodes[i];
+        match self.locs[i] {
+            FieldLoc::Words(o) => n.eval_guard(&state_words[o..], path, pred),
+            FieldLoc::Bits(pos) => {
+                let tmp = [pos.extract(state_words)];
+                n.eval_guard(&tmp, path, pred)
+            }
+        }
+    }
+
     /// Decode variable `i` from trusted `state_words`.
     ///
     /// # Safety

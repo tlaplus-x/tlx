@@ -23,6 +23,7 @@ pub(in crate::optimize::phase) enum CertKind {
     Composed { stage_prefix: &'static str, stage_project: &'static str, state_ty: &'static str, orbit_rel: &'static str },
     Confluence,
     SweepLine,
+    StubbornPor,
     DerivedState,
 }
 
@@ -102,6 +103,23 @@ impl OpenCert {
         Self { body, extra_decls: decls.to_owned(), extra_axioms: extra_axioms.to_vec(), namespace, constrained, kind: CertKind::SweepLine }
     }
 
+    pub(in crate::optimize::phase) fn stubborn_por(
+        body: String,
+        decls: &str,
+        extra_axioms: &[&'static str],
+        namespace: &'static str,
+        constrained: bool,
+    ) -> Self {
+        Self {
+            body,
+            extra_decls: decls.to_owned(),
+            extra_axioms: extra_axioms.to_vec(),
+            namespace,
+            constrained,
+            kind: CertKind::StubbornPor,
+        }
+    }
+
     pub(in crate::optimize::phase) fn derived(
         body: String,
         decls: &str,
@@ -172,6 +190,9 @@ impl OpenCert {
                 CertKind::Confluence | CertKind::DerivedState => {}
                 CertKind::SweepLine => {
                     push_sweepline_constrained_theorems(&mut out);
+                }
+                CertKind::StubbornPor => {
+                    push_stubborn_por_constrained_theorems(&mut out);
                 }
             }
         }
@@ -298,7 +319,7 @@ fn push_unconstrained_footer(out: &mut String, kind: CertKind, extra_decls: &str
             push_print_axioms(out, &["symmetry_certificate", "orbit_key_equivalent"]);
             push_print_axioms(out, &STANDARD_AXIOMS);
         }
-        CertKind::Confluence | CertKind::SweepLine | CertKind::DerivedState => {
+        CertKind::Confluence | CertKind::SweepLine | CertKind::StubbornPor | CertKind::DerivedState => {
             if !extra_decls.is_empty() {
                 out.push_str(extra_decls);
                 ensure_newline(out);
@@ -456,6 +477,71 @@ fn push_sweepline_constrained_theorems(out: &mut String) {
          \x20 TlxOptimization.SweepLineRule.admitted_stratum_closed_unreachable (sweepline_certificate sem) p hr hp hpath\n",
     );
     push_print_axioms(out, &["admitted_no_regress", "admitted_stratum_closed_unreachable"]);
+    push_print_axioms(out, &CONSTRAINED_AXIOMS);
+}
+
+fn push_stubborn_por_constrained_theorems(out: &mut String) {
+    out.push_str(
+        "def constrainedBefore := (model sem).constrainedConcrete\n\
+         def constrainedAfter := (model sem).constrainedConcrete\n",
+    );
+    push_common_constrained_theorems(out, "(model sem).identity_constrained_certificate");
+    out.push_str(
+        "theorem constrained_sleep_sets_preserve_reachable_and_deadlock\n\
+         \x20 {R : (model sem).MState → Prop} {sleep : (model sem).MState → Fin ActCount → Prop}\n\
+         \x20 {ord : (model sem).MState → Fin ActCount → Nat}\n\
+         \x20 (hc : (model sem).ConstrainedSleepClosed R sleep ord) :\n\
+         \x20 (∀ s, AdmittedReachable (constrainedBefore sem) s → R s) ∧\n\
+         \x20 (ConstrainedSafe (constrainedBefore sem) ↔\n\
+         \x20   ((∀ s, (constrainedBefore sem).initial s → (constrainedBefore sem).safe s ∧ (constrainedBefore sem).initSafe s) ∧\n\
+         \x20    (∀ s a t, R s → AdmittedReachable (constrainedBefore sem) s → ¬ sleep s a →\n\
+         \x20       (model sem).actionStep a s t → (constrainedBefore sem).safe t ∧ (constrainedBefore sem).actionSafe s t))) ∧\n\
+         \x20 (∀ s, AdmittedReachable (constrainedBefore sem) s →\n\
+         \x20   ((¬ ∃ t, (constrainedBefore sem).next s t) ↔\n\
+         \x20    (¬ ∃ a t, ¬ sleep s a ∧ (model sem).actionStep a s t) ∧\n\
+         \x20    (¬ ∃ a t, sleep s a ∧ (model sem).actionStep a s t))) :=\n\
+         \x20 (model sem).constrained_sleep_sets_preserve_reachable_and_deadlock hc\n\
+         theorem constrained_stubborn_gsea_preserves_safety_and_deadlock\n\
+         \x20 {Q : Type} {abs : ConstrainedSystem Q} {proj : (model sem).MState → Q}\n\
+         \x20 {cert : ConstrainedCertificate (constrainedBefore sem) abs proj}\n\
+         \x20 {R : Q → Prop} {rep : Q → (model sem).MState} {T : (model sem).MState → Fin ActCount → Prop}\n\
+         \x20 {rank : Q → Nat} {maxRank : Nat}\n\
+         \x20 (hg : (model sem).ConstrainedGseaClosed abs proj cert R rep T rank maxRank) :\n\
+         \x20 (ConstrainedSafe (constrainedBefore sem) ↔\n\
+         \x20   ((∀ s, (constrainedBefore sem).initial s → (constrainedBefore sem).safe s ∧ (constrainedBefore sem).initSafe s) ∧\n\
+         \x20    (∀ q a t, R q → T (rep q) a → (model sem).actionStep a (rep q) t →\n\
+         \x20       (constrainedBefore sem).safe t ∧ (constrainedBefore sem).actionSafe (rep q) t))) ∧\n\
+         \x20 ((∃ s, AdmittedReachable (constrainedBefore sem) s ∧ ¬ ∃ t, (constrainedBefore sem).next s t) ↔\n\
+         \x20  (∃ q, R q ∧ ¬ ∃ a t, T (rep q) a ∧ (model sem).actionStep a (rep q) t)) :=\n\
+         \x20 (model sem).constrained_stubborn_gsea_preserves_safety_and_deadlock hg\n\
+         theorem constrained_combined_stubborn_sleep_gsea_preserves_safety_and_deadlock\n\
+         \x20 {Q : Type} {abs : ConstrainedSystem Q} {proj : (model sem).MState → Q}\n\
+         \x20 {cert : ConstrainedCertificate (constrainedBefore sem) abs proj}\n\
+         \x20 {R : Q → Prop} {rep : Q → (model sem).MState}\n\
+         \x20 {T : (model sem).MState → Fin ActCount → Prop}\n\
+         \x20 {expanded : Q → Fin ActCount → Prop}\n\
+         \x20 {sleep : Q → Fin ActCount → Prop}\n\
+         \x20 {ord : Q → Fin ActCount → Nat}\n\
+         \x20 {rank : Q → Nat} {maxRank : Nat}\n\
+         \x20 (hc : (model sem).ConstrainedCombinedPorClosed abs proj cert R rep T expanded sleep ord rank maxRank) :\n\
+         \x20 (ConstrainedSafe (constrainedBefore sem) ↔\n\
+         \x20   ((∀ s, (constrainedBefore sem).initial s → (constrainedBefore sem).safe s ∧ (constrainedBefore sem).initSafe s) ∧\n\
+         \x20    (∀ q a t, R q → expanded q a → (model sem).actionStep a (rep q) t →\n\
+         \x20       (constrainedBefore sem).safe t ∧ (constrainedBefore sem).actionSafe (rep q) t))) ∧\n\
+         \x20 ((∃ s, AdmittedReachable (constrainedBefore sem) s ∧ ¬ ∃ t, (constrainedBefore sem).next s t) ↔\n\
+         \x20  (∃ q, R q ∧\n\
+         \x20    (¬ ∃ a t, expanded q a ∧ (model sem).actionStep a (rep q) t) ∧\n\
+         \x20    (¬ ∃ a t, sleep q a ∧ (model sem).actionStep a (rep q) t))) :=\n\
+         \x20 (model sem).constrained_combined_stubborn_sleep_gsea_preserves_safety_and_deadlock hc\n",
+    );
+    push_print_axioms(
+        out,
+        &[
+            "constrained_sleep_sets_preserve_reachable_and_deadlock",
+            "constrained_stubborn_gsea_preserves_safety_and_deadlock",
+            "constrained_combined_stubborn_sleep_gsea_preserves_safety_and_deadlock",
+        ],
+    );
     push_print_axioms(out, &CONSTRAINED_AXIOMS);
 }
 

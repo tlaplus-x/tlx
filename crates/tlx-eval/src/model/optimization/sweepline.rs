@@ -90,7 +90,7 @@ impl EvalProgressPlan {
     }
 }
 
-fn cfg_to_value(v: &CfgValue) -> Option<Value> {
+pub(super) fn cfg_to_value(v: &CfgValue) -> Option<Value> {
     match v {
         CfgValue::Int(n) => Some(Value::Int(*n)),
         CfgValue::Bool(b) => Some(Value::Bool(*b)),
@@ -123,7 +123,9 @@ fn perm_to_pairs(perm: &crate::model::symmetry::Perm) -> Option<Vec<(CfgValue, C
 }
 
 impl InterpModel {
-    fn build_sweepline_sym_context(&self) -> Option<SweepLineSymContext> {
+    /// Extract the active symmetry group context for orbit-compatible
+    /// reductions (`sweep-line-progress` and `stubborn-por`, `CODE-08`).
+    pub(super) fn build_sym_context(&self) -> Option<SweepLineSymContext> {
         if self.group.is_empty() {
             return Some(SweepLineSymContext::default());
         }
@@ -199,7 +201,7 @@ impl InterpModel {
             return None;
         };
 
-        let sym = self.build_sweepline_sym_context()?;
+        let sym = self.build_sym_context()?;
         let filter = SweepLineFilter::from_view(self.view.as_ref(), self.view_retains_all());
         let actions = self.confluence_action_inputs().unwrap_or_default();
         let init_props = self.init_prop_exprs();

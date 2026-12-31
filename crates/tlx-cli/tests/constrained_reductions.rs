@@ -982,9 +982,21 @@ fn field_projection_zero_gain_action_constraint_keeps_counts_and_verdict() {
         let tier = &tr.tier;
         assert_eq!(tr.run.code, 0, "{tier}: {}", tr.run.text());
         // The bounded merge probe finds no admitted pair with the same
-        // projected key, so the structurally applicable rule declines.
+        // projected key, so the structurally applicable field projection
+        // declines. Orthogonal `sweep-line-progress (count)` may still run on
+        // the monotone `count` variable now that pure `BoxAction` action
+        // properties are accepted, while preserving exact unreduced counts.
         assert!(!tr.run.stdout.contains("phase-field-projection"), "{tier}: {}", tr.run.text());
-        assert!(!tr.run.stdout.contains("(optimization-reduced)"), "{tier}: {}", tr.run.text());
+        assert!(
+            read_generated_field_certificate(&tr.proof_dir).is_none(),
+            "{tier}: zero-gain field projection must not emit a GeneratedField certificate"
+        );
+        assert!(
+            !tr.run.stdout.contains("(optimization-reduced)")
+                || tr.run.stdout.lines().any(|line| line.starts_with("Optimizations: sweep-line-progress (") && !line.contains(" + ")),
+            "{tier}: unexpected non-sweepline optimization installed: {}",
+            tr.run.text()
+        );
         let reduced_counts: Vec<String> =
             tlx_testkit::cli::counts(&tr.run.stdout.replace(" (optimization-reduced).", ".")).into_iter().map(str::to_owned).collect();
         assert_eq!(reduced_counts, baseline_counts, "{tier}: {}", tr.run.text());

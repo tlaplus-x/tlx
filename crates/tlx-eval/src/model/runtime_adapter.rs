@@ -197,6 +197,10 @@ impl Model for InterpModel {
         self.has_progress_measure().then_some(self as &dyn tlx_runtime::ProgressMeasure<State>)
     }
 
+    fn transition_por(&self) -> Option<&dyn tlx_runtime::TransitionPor<State>> {
+        self.has_stubborn_por().then_some(self as &dyn tlx_runtime::TransitionPor<State>)
+    }
+
     fn action_names(&self) -> &[String] {
         &self.action_names
     }
@@ -217,6 +221,20 @@ impl Model for InterpModel {
 impl tlx_runtime::ProgressMeasure<State> for InterpModel {
     fn progress(&self, s: &State) -> Result<u32, ModelError> {
         self.eval_progress(&s.vals)
+    }
+}
+
+impl tlx_runtime::TransitionPor<State> for InterpModel {
+    fn select_actions(&self, s: &State) -> Result<tlx_runtime::PorSelection, ModelError> {
+        self.eval_por_select(&s.vals)
+    }
+
+    fn independent_with(&self, action: u32) -> u64 {
+        self.eval_por_plan().map_or(0, |p| p.independent_with(action))
+    }
+
+    fn sleep_set_coarse_safe(&self) -> bool {
+        self.eval_por_plan().is_some_and(optimization::EvalPorPlan::sleep_coarse_safe)
     }
 }
 

@@ -121,7 +121,7 @@ fn eval_fcn_progress(
     }
 }
 
-fn find_fcn_key(dom: &[Value], key_variants: &[(usize, std::sync::Arc<[Value]>)], key: &Value) -> Option<usize> {
+pub(super) fn find_fcn_key(dom: &[Value], key_variants: &[(usize, std::sync::Arc<[Value]>)], key: &Value) -> Option<usize> {
     dom.iter().position(|k| k == key).or_else(|| key_variants.iter().find_map(|(p, vs)| vs.iter().any(|v| v == key).then_some(*p)))
 }
 

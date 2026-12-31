@@ -57,7 +57,12 @@ registers, `RandomElement` at state level, IO) is not reduced, with a one-line n
   against automatic symmetry on a bounded probe so they never displace a stronger certified
   symmetry (while an empty declared `.cfg` `SYMMETRY` does not block projections or automatic
   symmetry). Mathematical-integer overflow-eliminating reductions,
-  heavier structural projections, and orthogonal zero-regress sweep-line progress measures
+  heavier structural projections, orthogonal guard-based stubborn-set and BFS sleep-set
+  partial-order reduction (`stubborn-por`, `StubbornPorCertificate.lean`, which prunes commutative
+  interleavings via `tlx_runtime::TransitionPor` + the parallel GSEA Open/Closed cycle proviso
+  while preserving **V-safe**, genuine concrete **CEX**, deadlock verdicts, and **Complete** for
+  unconstrained and constrained safety checks, composing orthogonally with certified symmetry and
+  certified state projections), and orthogonal zero-regress sweep-line progress measures
   (`sweep-line-progress`, `SweepLineCertificate.lean`, which evict closed lower strata from the
   fingerprint set while preserving **V-safe**, genuine concrete **CEX** — not necessarily shortest
   or the same first violation as plain BFS — and **Complete** for safety checks, preserving the
@@ -357,17 +362,20 @@ unless the caller asked for the default mode; then it compares only the verdict 
 
 Searching the CLI option table and the tree for the spellings of the rest of the design finds none of
 them: `-nosleep`, `-nopor`, `-maxlevel`, `-swarm`, `-bitstate`, `-recheck` and `-symmetry trust` are
-not options (an unknown option is rejected with exit 2), and there is no sleep set, general
-partial-order reduction, bounded search, swarm mode, bitstate storage or incremental re-check in any
-crate. (Default mode and `-optimize` include Lean-certified well-founded tau-confluence and
-Lipton right-mover action prioritization for unconstrained and constrained safety via
-`ConfluenceCertificate.lean` and `ConfluenceSymCertificate.lean`; `-noproject` disables
-automatic default-mode prioritization while explicit `-optimize` still enables it, and `-tlc`
-disables both; see
-[optimization.md](optimization.md#well-founded-tau-confluence-action-prioritization).) The
+not options (an unknown option is rejected with exit 2), and there is no bounded search, swarm mode,
+bitstate storage or incremental re-check in any crate. (For certified partial-order reductions,
+default mode and `-optimize` include Lean-certified well-founded tau-confluence and Lipton
+right-mover action prioritization via `ConfluenceCertificate.lean` and
+`ConfluenceSymCertificate.lean`, and `-optimize` additionally includes Lean-certified guard-based
+stubborn sets and multi-arrival BFS sleep-set partial-order reduction via
+`StubbornPorCertificate.lean` and `tlx_runtime::TransitionPor`; `-noproject` disables automatic
+default-mode prioritization and `-optimize` POR/sweep-line synthesis, and `-tlc` disables all
+reductions; see
+[optimization.md](optimization.md#well-founded-tau-confluence-action-prioritization) and
+[optimization.md](optimization.md#guard-based-stubborn-sets-and-bfs-sleep-set-por).) The
 incomplete-search exit code 4 that a class B technique would use is likewise a proposal: it is unused
-by TLC and by tlx, and no code produces it. Sleep sets, partial-order reduction and bounded search
-were measured and ranked in an archived design study, not in current documentation.
+by TLC and by tlx, and no code produces it. Bounded search, swarm mode, bitstate storage, and
+incremental re-check remain unimplemented proposals outside current documentation.
 
 ## 6. Tests
 

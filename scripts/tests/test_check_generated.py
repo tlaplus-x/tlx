@@ -382,6 +382,86 @@ class LeanConcurrency(unittest.TestCase):
         k_shards = {i for i, b in enumerate(kbuckets) for t in b if t[0] == "neg" and t[2][3] == kpre}
         self.assertEqual(len(k_shards), 1)
 
+    def test_stubborn_por_negative_mutations_distinguish_inapplicable_from_missing(self):
+        preamble = "\n".join([
+            "!(writesPhase a i && writesPhase b i))",
+            "(sa.isUnion && sb.isUnion && !readsSet a l && !readsSet b l))",
+            "| .union (some ts) => ts.contains t",
+            "| .gt | .ge => decide (0 < hi)",
+            "finAll PCount (fun i => !(wPhase i && oPhase i))",
+        ]) + "\n"
+
+        def make_cert(act_count, nes_line, indep_line, int_line, inv_hex):
+            return "\n".join([
+                preamble,
+                "namespace TlxOptimization.GeneratedStubbornPor",
+                f"abbrev ActCount : Nat := {act_count}",
+                indep_line,
+                int_line,
+                nes_line,
+                f"def invisibleMask : Nat := {inv_hex}",
+                "def after := (model sem).concrete",
+                "end TlxOptimization.GeneratedStubbornPor",
+            ]) + "\n"
+
+        with TemporaryDirectory() as tmp:
+            # 1. Witnessed plan (non-zero nesMask + dependent pair): both targeted mutations scheduled.
+            p_wit = Path(tmp) / "Witness.lean"
+            p_wit.write_text(make_cert(
+                3,
+                "def nesMask (a : Fin ActCount) (gi : Nat) : Nat :=\n  (if a.val < 1 then 0x2 else 0)",
+                "def independentMask (a : Fin ActCount) : Nat :=\n  (if a.val < 1 then 0x2 else (if a.val < 2 then 0x1 else 0))",
+                "def interferenceMask (a : Fin ActCount) : Nat :=\n  (if a.val < 1 then 0x5 else (if a.val < 2 then 0x6 else 0x7))",
+                "0x1",
+            ))
+            _, _, _, muts = checker.plan_certificate("fake-lean", p_wit, negative=True, run_positive=False)
+            labels = {m[1] for m in muts}
+            self.assertIn("dropped true enabler from nesMask", labels)
+            self.assertIn("marked conflicting writers independent", labels)
+            self.assertIn("marked visible action invisible", labels)
+            self.assertIn("dropped dependent action from interferenceMask", labels)
+
+            # 2. Upper-bound monotonic counter plan (Channels shape: all-zero nesMask, some dependent pair):
+            #    NES deletion is inapplicable and skipped, while remaining mutations run.
+            p_chan = Path(tmp) / "Channels.lean"
+            p_chan.write_text(make_cert(
+                4,
+                "def nesMask (_a : Fin ActCount) (_gi : Nat) : Nat :=\n  0",
+                "def independentMask (a : Fin ActCount) : Nat :=\n  (if a.val < 2 then 0xc else 0x3)",
+                "def interferenceMask (a : Fin ActCount) : Nat :=\n  (if a.val < 2 then 0x3 else 0xc)",
+                "0x3",
+            ))
+            _, _, _, muts_chan = checker.plan_certificate("fake-lean", p_chan, negative=True, run_positive=False)
+            labels_chan = {m[1] for m in muts_chan}
+            self.assertNotIn("dropped true enabler from nesMask", labels_chan)
+            self.assertIn("marked conflicting writers independent", labels_chan)
+            self.assertIn("marked visible action invisible", labels_chan)
+            self.assertIn("dropped dependent action from interferenceMask", labels_chan)
+
+            # 3. Fully independent distinct pairs (Flags / Toggle shape): switches to self-independence
+            #    corruption (`indepIrrefl`) instead of a no-op distinct-pair mutation.
+            p_flags = Path(tmp) / "Flags.lean"
+            p_flags.write_text(make_cert(
+                2,
+                "def nesMask (_a : Fin ActCount) (_gi : Nat) : Nat :=\n  0",
+                "def independentMask (a : Fin ActCount) : Nat :=\n  (if a.val < 1 then 0x2 else 0x1)",
+                "def interferenceMask (a : Fin ActCount) : Nat :=\n  (if a.val < 1 then 0x1 else 0x2)",
+                "0",
+            ))
+            _, _, _, muts_flags = checker.plan_certificate("fake-lean", p_flags, negative=True, run_positive=False)
+            labels_flags = {m[1] for m in muts_flags}
+            self.assertNotIn("dropped true enabler from nesMask", labels_flags)
+            self.assertNotIn("marked conflicting writers independent", labels_flags)
+            self.assertIn("marked self-action independent", labels_flags)
+            self.assertIn("marked visible action invisible", labels_flags)
+            self.assertIn("dropped dependent action from interferenceMask", labels_flags)
+
+            # 4. Missing required declaration still fails loudly.
+            p_missing = Path(tmp) / "Missing.lean"
+            p_missing.write_text(p_wit.read_text().replace("def nesMask", "def renamedNesMask"))
+            with self.assertRaises(RuntimeError):
+                checker.plan_certificate("fake-lean", p_missing, negative=True, run_positive=False)
+
 
 if __name__ == "__main__":
     unittest.main()

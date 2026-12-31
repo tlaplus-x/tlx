@@ -619,7 +619,7 @@ pub(in crate::optimize::phase) fn expr_alpha_eq_with_bindings_budget(
     fold_vars: Option<&HashMap<LocalId, Option<Expr>>>,
     budget: usize,
 ) -> bool {
-    let ctx = AlphaEqCtx { distribute_prime: true, fold_vars };
+    let ctx = AlphaEqCtx { distribute_prime: true, strip_tlc_eval: true, fold_vars, atom_cmp: None };
     let mut state = AlphaEqState { map: locals.to_vec(), budget };
     expr_alpha_eq_rec(a, false, b, false, &ctx, &mut state)
 }
@@ -628,7 +628,17 @@ pub(in crate::optimize::phase) fn expr_alpha_eq_with_bindings_budget(
 /// that treats `Prime` as a strict syntactic boundary (never distributing `'`
 /// across operator calls or operator parameters).
 fn expr_alpha_eq_strict_prime(a: &Expr, b: &Expr) -> bool {
-    let ctx = AlphaEqCtx { distribute_prime: false, fold_vars: None };
+    let ctx = AlphaEqCtx { distribute_prime: false, strip_tlc_eval: true, fold_vars: None, atom_cmp: None };
+    let mut state = AlphaEqState { map: Vec::new(), budget: DEFAULT_ALPHA_EQ_BUDGET };
+    expr_alpha_eq_rec(a, false, b, false, &ctx, &mut state)
+}
+
+/// Strict syntactic alpha-equivalence (`distribute_prime = false`,
+/// `strip_tlc_eval = false`) with a caller-supplied leaf comparator for
+/// `Const`, `Str`, and `CfgLiteral` nodes so symmetry-permuted action matching
+/// reuses the shared binder-aware HIR comparator (`CODE-08`, `CODE-13`).
+pub(in crate::optimize::phase) fn expr_alpha_eq_strict_atoms(a: &Expr, b: &Expr, atom_cmp: &dyn Fn(&Expr, &Expr) -> bool) -> bool {
+    let ctx = AlphaEqCtx { distribute_prime: false, strip_tlc_eval: false, fold_vars: None, atom_cmp: Some(atom_cmp) };
     let mut state = AlphaEqState { map: Vec::new(), budget: DEFAULT_ALPHA_EQ_BUDGET };
     expr_alpha_eq_rec(a, false, b, false, &ctx, &mut state)
 }
@@ -636,14 +646,18 @@ fn expr_alpha_eq_strict_prime(a: &Expr, b: &Expr) -> bool {
 /// Budgeted, bijective, prime-context-aware alpha-equivalent structural equality on HIR
 /// expressions (ignoring spans and transparent `TLCEval` wrappers).
 pub(in crate::optimize::phase) fn expr_alpha_eq_primed(a: &Expr, ap: bool, b: &Expr, bp: bool, locals: &[(LocalId, LocalId)]) -> bool {
-    let ctx = AlphaEqCtx { distribute_prime: true, fold_vars: None };
+    let ctx = AlphaEqCtx { distribute_prime: true, strip_tlc_eval: true, fold_vars: None, atom_cmp: None };
     let mut state = AlphaEqState { map: locals.to_vec(), budget: DEFAULT_ALPHA_EQ_BUDGET };
     expr_alpha_eq_rec(a, ap, b, bp, &ctx, &mut state)
 }
 
+type AtomLeafCmp<'a> = &'a dyn Fn(&Expr, &Expr) -> bool;
+
 struct AlphaEqCtx<'a> {
     distribute_prime: bool,
+    strip_tlc_eval: bool,
     fold_vars: Option<&'a HashMap<LocalId, Option<Expr>>>,
+    atom_cmp: Option<AtomLeafCmp<'a>>,
 }
 
 struct AlphaEqState {
@@ -725,14 +739,16 @@ fn expr_alpha_eq_rec(a: &Expr, ap: bool, b: &Expr, bp: bool, ctx: &AlphaEqCtx<'_
         return false;
     }
     state.budget -= 1;
-    if let ExprKind::Builtin { op: B::TLCEval, args } = &*a.kind {
-        if args.len() == 1 {
-            return expr_alpha_eq_rec(&args[0], ap, b, bp, ctx, state);
+    if ctx.strip_tlc_eval {
+        if let ExprKind::Builtin { op: B::TLCEval, args } = &*a.kind {
+            if args.len() == 1 {
+                return expr_alpha_eq_rec(&args[0], ap, b, bp, ctx, state);
+            }
         }
-    }
-    if let ExprKind::Builtin { op: B::TLCEval, args } = &*b.kind {
-        if args.len() == 1 {
-            return expr_alpha_eq_rec(a, ap, &args[0], bp, ctx, state);
+        if let ExprKind::Builtin { op: B::TLCEval, args } = &*b.kind {
+            if args.len() == 1 {
+                return expr_alpha_eq_rec(a, ap, &args[0], bp, ctx, state);
+            }
         }
     }
     if ctx.distribute_prime && !ap {
@@ -760,13 +776,22 @@ fn expr_alpha_eq_rec(a: &Expr, ap: bool, b: &Expr, bp: bool, ctx: &AlphaEqCtx<'_
     match &*a.kind {
         ExprKind::Var(v1) => matches!(&*b.kind, ExprKind::Var(v2) if v1 == v2 && ap == bp),
         ExprKind::Local(l1) => matches!(&*b.kind, ExprKind::Local(l2) if locals_alpha_eq(*l1, *l2, &state.map)),
-        ExprKind::Const(c1) => matches!(&*b.kind, ExprKind::Const(c2) if c1 == c2),
+        ExprKind::Const(c1) => match ctx.atom_cmp {
+            Some(cmp) => cmp(a, b),
+            None => matches!(&*b.kind, ExprKind::Const(c2) if c1 == c2),
+        },
         ExprKind::Num(n1) => matches!(&*b.kind, ExprKind::Num(n2) if n1 == n2),
         ExprKind::BigNum(n1) => matches!(&*b.kind, ExprKind::BigNum(n2) if n1 == n2),
         ExprKind::Decimal(d1) => matches!(&*b.kind, ExprKind::Decimal(d2) if d1 == d2),
-        ExprKind::Str(s1) => matches!(&*b.kind, ExprKind::Str(s2) if s1 == s2),
+        ExprKind::Str(s1) => match ctx.atom_cmp {
+            Some(cmp) => cmp(a, b),
+            None => matches!(&*b.kind, ExprKind::Str(s2) if s1 == s2),
+        },
         ExprKind::Bool(b1) => matches!(&*b.kind, ExprKind::Bool(b2) if b1 == b2),
-        ExprKind::CfgLiteral(v1) => matches!(&*b.kind, ExprKind::CfgLiteral(v2) if v1 == v2),
+        ExprKind::CfgLiteral(v1) => match ctx.atom_cmp {
+            Some(cmp) => cmp(a, b),
+            None => matches!(&*b.kind, ExprKind::CfgLiteral(v2) if v1 == v2),
+        },
         ExprKind::At => matches!(&*b.kind, ExprKind::At) && ap == bp,
         ExprKind::OpArg(op1) => matches!(&*b.kind, ExprKind::OpArg(op2) if ap == bp && op_refs_alpha_eq(*op1, *op2, &state.map)),
         ExprKind::InstVar { slot: s1, subst: e1 } => {
@@ -963,6 +988,9 @@ pub(in crate::optimize::phase) fn compute_dag_ranks(adj: &[BTreeSet<usize>]) -> 
 pub(in crate::optimize::phase) struct PurityPolicy {
     /// Reject temporal builtins (`Enabled`, `Always`, `Eventually`, `LeadsTo`) and temporal AST nodes.
     pub(in crate::optimize::phase) reject_temporal: bool,
+    /// Permit `[A]_v` (`ExprKind::BoxAction`) inside action-level checks (`ACTION_CONSTRAINT` / `PROPERTY [][A]_v`)
+    /// while still rejecting all other temporal operators.
+    pub(in crate::optimize::phase) allow_box_action: bool,
 }
 
 fn builtin_is_pure(op: B, policy: PurityPolicy) -> bool {
@@ -1054,11 +1082,8 @@ fn check_purity_worklist(
             {
                 check_target(super::resolve_const_subst_target(program, cfg, *c), 0, e.span, &mut visited_defs, &mut stack)
             }
-            ExprKind::BoxAction { .. } | ExprKind::AngleAction { .. } | ExprKind::Fairness { .. } | ExprKind::TemporalQuant { .. }
-                if policy.reject_temporal =>
-            {
-                false
-            }
+            ExprKind::BoxAction { .. } if policy.reject_temporal && !policy.allow_box_action => false,
+            ExprKind::AngleAction { .. } | ExprKind::Fairness { .. } | ExprKind::TemporalQuant { .. } if policy.reject_temporal => false,
             _ => true,
         };
         if !ok {

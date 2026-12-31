@@ -46,8 +46,8 @@ Version-specific measurements and analyses are collected in `research/`.
 
 ## Archived material
 
-Earlier exploratory notes on unimplemented search reductions (partial-order reduction, sleep sets,
-bitstate hashing, 128-bit fingerprints) and superseded state-representation roadmaps were
+Earlier exploratory notes on unimplemented search reductions (bounded/swarm search, bitstate
+hashing, 128-bit fingerprints) and superseded state-representation roadmaps were
 intentionally left out of the active design documentation. Current contracts and architecture live
 in [reductions.md](reductions.md), [optimization.md](optimization.md), and
 [value-store.md](value-store.md).

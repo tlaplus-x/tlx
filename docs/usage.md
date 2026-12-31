@@ -823,8 +823,13 @@ tlx check Spec.tla -optimize -proofdir proofs/
 - **Additional `-optimize`-only rules**: mathematical-integer threshold-counter saturation (which
   may eliminate eventual 32-bit overflow under [compat.md](compat.md) section 0), relative ages,
   finite histories, sequence lengths, scalar or fixed-nested ordered allocation with supported
-  immutable-version collection, and orthogonal zero-regress sweep-line progress measures
-  (`sweep-line-progress`, `SweepLineCertificate.lean`, evicting closed `FpSet` strata while
+  immutable-version collection, orthogonal guard-based stubborn-set and BFS sleep-set partial-order
+  reduction (`stubborn-por`, `StubbornPorCertificate.lean`, reducing generated transitions and
+  intermediate distinct states across `1w`–`16w` while preserving safety and deadlock verdicts;
+  declines when `tau-confluence` is active, takes priority over `sweep-line-progress` when stubborn
+  sets actively prune, and falls back to sleep-sets-only POR only when `sweep-line-progress`
+  declines; skipped when `-noproject` is passed), and orthogonal zero-regress sweep-line progress
+  measures (`sweep-line-progress`, `SweepLineCertificate.lean`, evicting closed `FpSet` strata while
   preserving safety verdicts, genuine concrete counterexamples — not necessarily shortest or the
   same first violation as plain BFS — and completed-search counts over the same underlying graph;
   skipped when `-noproject` is passed). Concrete state values are retained for execution and
@@ -833,7 +838,8 @@ tlx check Spec.tla -optimize -proofdir proofs/
   tau-confluence action prioritization can compose with equivariant symmetry
   (`ErasedEquivCertificate`, `FieldSymCertificate`, `ThresholdSymCertificate`,
   `GeneratedSequentialSymmetry`, and `ConfluenceSymCertificate` — including declared `.cfg`
-  `SYMMETRY` and sort-separated `Int` scalarsets) over one shared source model, and
+  `SYMMETRY` and sort-separated `Int` scalarsets) over one shared source model, `stubborn-por`
+  composes orthogonally with certified symmetry and certified state projections, and
   `sweep-line-progress` composes orthogonally with symmetry and `VIEW`-compatible projections.
 - **Lean certificate output**: every applied certified reduction (default mode or `-optimize`) and
   every `-optimize` run (including a no-pass record when no rule applies) writes standalone Lean
@@ -985,6 +991,15 @@ Things to know:
   (their values differ from TLC's).
 - In the compiled tier the whole search is **run a second time** after the check to write the file (the
   compiled search may restart midway), which roughly doubles the time.
+- `-dump` observes states during traversal and therefore bypasses explorer-level reductions
+  (`stubborn-por` and `sweep-line-progress` under `-optimize`):
+  - Under `-interp -optimize -dump`, the single observed search skips installing those explorer-level
+    reductions, so `Optimizations:`, `-stats json`, and the dump header reflect only active
+    model-level stages (such as symmetry or state projections).
+  - Under `-compile -optimize -dump`, the main compiled search uses `stubborn-por` or
+    `sweep-line-progress` while the separate `-dump` replay traversal runs without them, so the dump
+    pass can traverse and write a much larger state graph than the reduced main search (its file
+    header reflects only reductions active during the dump traversal itself).
 - `-dump` is silently ignored in simulation (`-simulate`, `-generate`).
 
 ### 9.2 `-dumpTrace`

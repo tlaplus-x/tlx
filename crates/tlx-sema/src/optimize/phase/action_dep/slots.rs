@@ -41,6 +41,13 @@ pub(in crate::optimize::phase) enum SlotStep {
     Field(Arc<str>),
 }
 
+/// Resolved variable and projection-step path locating one leaf [`SlotRef`].
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(in crate::optimize::phase) struct SlotPath {
+    pub var: VarId,
+    pub steps: Vec<SlotStep>,
+}
+
 /// Recursive fixed-domain slot decomposition of a single state variable.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::optimize::phase) enum SlotTree {
@@ -508,6 +515,38 @@ impl SlotLayout {
 
     pub(in crate::optimize::phase) fn atom_index(&self, p: usize, atom: &Atom) -> Option<usize> {
         self.phase_domains[p].iter().position(|a| a == atom)
+    }
+
+    /// Map every leaf [`SlotRef`] in this layout to its `(VarId, Vec<SlotStep>)`
+    /// path for runtime guard evaluation and symmetry slot-permutation queries.
+    pub(in crate::optimize::phase) fn slot_paths(&self) -> BTreeMap<SlotRef, SlotPath> {
+        fn walk(tree: &SlotTree, var: VarId, cur: &mut Vec<SlotStep>, out: &mut BTreeMap<SlotRef, SlotPath>) {
+            match tree {
+                SlotTree::Scalar(slot) => {
+                    out.insert(*slot, SlotPath { var, steps: cur.clone() });
+                }
+                SlotTree::Map(entries) => {
+                    for (k, child) in entries {
+                        cur.push(SlotStep::Index(k.clone()));
+                        walk(child, var, cur, out);
+                        cur.pop();
+                    }
+                }
+                SlotTree::Record(fields) => {
+                    for (f, child) in fields {
+                        cur.push(SlotStep::Field(f.clone()));
+                        walk(child, var, cur, out);
+                        cur.pop();
+                    }
+                }
+            }
+        }
+        let mut out = BTreeMap::new();
+        let mut cur = Vec::new();
+        for (idx, tree) in self.var_slots.iter().enumerate() {
+            walk(tree, VarId(idx as u32), &mut cur, &mut out);
+        }
+        out
     }
 
     /// Return all leaf slots under variable `v` at `prefix_path`, or `None` if

@@ -347,6 +347,32 @@ fn run(prepared: Prepared, started: Instant) -> ExitCode {
     finish(&model, r, &run)
 }
 
+/// Reduction label for the `-dump` header: `explore_observed` bypasses
+/// explorer-level reductions (`stubborn-por`, `sweep-line-progress`), so the
+/// dump header reflects only model-level stages (symmetry, state projections,
+/// tau-confluence) active during the dump traversal itself.
+fn dump_reduced_kind(base: &InterpModel) -> Option<&'static str> {
+    let mut has_sym = false;
+    let mut has_opt = false;
+    for stage in &base.reduction_pipeline().stages {
+        if matches!(stage.rule, "stubborn-por" | "sweep-line-progress") {
+            continue;
+        }
+        if stage.is_standalone_symmetry() {
+            has_sym = true;
+        } else {
+            has_opt = true;
+        }
+    }
+    if has_opt {
+        Some("optimization")
+    } else if has_sym {
+        Some("symmetry")
+    } else {
+        None
+    }
+}
+
 /// Explore (from checkpoint `recover` if given), writing the states to the
 /// `-dump` file if requested.
 fn explore_dumping<M: Tier>(
@@ -359,11 +385,11 @@ fn explore_dumping<M: Tier>(
         return tlx_runtime::explore_from(m, opts, tlx_runtime::Start::Recover(r), false).0;
     }
     let Some((path, o)) = dump else { return explore(m, opts) };
-    let o = tlx_runtime::DumpOptions { reduced: out::reduced(), ..*o };
+    let base = m.base();
+    let o = tlx_runtime::DumpOptions { reduced: dump_reduced_kind(base), ..*o };
     // TLC's `-view` rendering of the states; the observer derives the
     // `-difftrace` labels from these full texts (its parent state need not be
     // resident).
-    let base = m.base();
     let render_opts = StateRenderOpts { use_view: o.use_view, difftrace: false };
     let render = move |s: &M::State| {
         let vals = m.values(s);
